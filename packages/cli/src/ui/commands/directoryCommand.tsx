@@ -286,7 +286,7 @@ export const directoryCommand: SlashCommand = {
           if (added.length > 0) {
             try {
               // 【補足】安全モードでは、追加ディレクトリ内のメモリーファイル（QWEN.md 等）を読み込まない
-              // （信頼していない内容をプロンプトに注入しないため）。それ以外で設定
+              // （信頼していない内容をプロンプトに注入しないため【推測】）。それ以外で設定
               // （shouldLoadMemoryFromIncludeDirectories）が有効なら、全ワークスペースディレクトリを対象に
               // 階層メモリーを読み直し、Config と UI（メモリーファイル数の表示）を更新する。
               // 条件付きルール（conditionalRules: 特定のパスに対してだけ適用されるルール）のレジストリも作り直す。

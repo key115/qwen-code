@@ -459,9 +459,9 @@ export function runAbDrive(args: AbDriveArgs): AbDriveReport {
     );
   }
 
-  const tmux = (...a: string[]) => exec('tmux', ['-L', args.server, ...a]);
   // 【補足】`-L <server>` で専用ソケットの tmux サーバーを使い、ユーザーの通常の tmux や並行実行と混ざらないようにする。
   // `...a` は可変長引数（Java の String... a に相当）。
+  const tmux = (...a: string[]) => exec('tmux', ['-L', args.server, ...a]);
   // tmux resolves a bare `-t <name>` by PREFIX match, so a same-uid driven
   // script (it inherits $TMUX and so the socket) can forge the session-liveness
   // channel by creating a DECOY session whose name has ours as a prefix — not a
@@ -474,8 +474,8 @@ export function runAbDrive(args: AbDriveArgs): AbDriveReport {
   // チャネルを偽装できる。これはファイルではないので、センチネルの代わりにセッションを読んでも塞がらない。
   // `=<name>` は完全一致を強制し、1 つのセッションだけを指す唯一の書き方。
   const exact = (name: string) => `=${name}`;
-  const killedStale = tmux('kill-server').status === 0;
   // 【補足】同名サーバーが前回の実行から残っていれば終了させる。成功（=残骸があった）かどうかをレポートに記録する。
+  const killedStale = tmux('kill-server').status === 0;
 
   // mkdtemp at BOTH levels, not a server-keyed fixed path. The run dir: a
   // predictable name in the shared temp dir is the symlink-planting vector

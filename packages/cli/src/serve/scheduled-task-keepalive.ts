@@ -347,7 +347,8 @@ async function bindAndNameSessions(
       });
       if (!matched) {
         // Task was deleted between read and write — roll back the orphan.
-        // 読み込みと書き込みの間にタスクが削除された（または他で紐付け／無効化された）―― 孤児をロールバックする。
+        // 読み込みと書き込みの間にタスクが削除された ―― 孤児をロールバックする。
+        // 【補足】実際には、他プロセスに紐付け／無効化された場合も matched は false のままここに来る。
         throw new Error(`task ${task.id} no longer on disk`);
       }
       log.debug(
@@ -379,7 +380,8 @@ async function bindAndNameSessions(
 }
 
 // 【補足】startScheduledTaskKeepalive() の戻り値。activeWork は tick 実行中・復帰中・紐付け中のいずれかが
-// あれば true で、server.ts がデーモン停止時などに「スケジュール関連の処理が進行中か」を判定するのに使う。
+// あれば true で、server.ts がワークスペースランタイムの削除時に「スケジュール関連の処理が進行中か」を
+// 判定する（scheduledWorkActive）のに使う。
 export interface ScheduledTaskKeepalive {
   readonly activeWork: boolean;
   /** Stops the periodic heartbeat. Idempotent. （定期ハートビートを止める。冪等。） */
@@ -616,7 +618,7 @@ export function startScheduledTaskKeepalive(
   };
   // 【補足】tick は tickInRuntime を実行するラッパー。runtimeBaseDir 指定時は
   // Storage.runWithResolvedRuntimeBaseDir で「このワークスペースのセッション保存先」を
-  // 非同期コンテキスト（AsyncLocalStorage 相当）に設定した状態で実行する。【推測】
+  // 非同期コンテキスト（AsyncLocalStorage）に設定した状態で実行する。
   // activeTicks は実行中の tick 数で、activeWork の判定に使う。
   let activeTicks = 0;
   const tick = async (): Promise<void> => {

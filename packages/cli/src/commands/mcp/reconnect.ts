@@ -171,8 +171,9 @@ async function createMinimalConfig(): Promise<Config> {
   // where that background pass re-arms health-check timers after
   // `config.shutdown()` and leaves the process hanging (issue #9944).
   // このコマンドは後で discoverToolsForServer を使い、指定したサーバーを個別に検出する。
-  // initialize() が通常起動するバックグラウンドの増分検出は不要。
-  // 省略すれば config.shutdown() の後でヘルスチェックのタイマーを再設定してしまう競合がなくなり、プロセスが終了できる（#9944）。
+  // そのため initialize() が通常起動するバックグラウンドの増分検出は不要。
+  // それを省略することで、バックグラウンド検出が config.shutdown() の後にヘルスチェックのタイマーを再設定し、
+  // プロセスが終了しないまま残るという競合をなくしている（#9944）。
   await config.initialize({
     skipMcpDiscovery: true,
     skipFileWatching: true,
@@ -290,8 +291,9 @@ function describeSkippedConnectionReason(
  * user WHY instead of a bare status enum.
  */
 // サーバー1台の検出を実行し、実際に接続できたかを確かめる。
-// discoverToolsForServer は接続エラーがあっても戻るため、状態を確かめないと、別のセッションが唯一の HTTP 接続枠を使っている場合やサーバー自体が止まっている場合でも「Reconnected successfully」と表示してしまう（#9944）。
-// 検出処理がエラーを処理する前にクライアントが原因を状態レジストリに記録するので、検証失敗時は getMCPServerLastError から ECONNREFUSED、OAuth の 401、起動エラーなどを取り出せる。
+// discoverToolsForServer はベストエフォートで接続エラーを握りつぶすため、状態を確かめないと、一度も到達できなかったサーバーについても「Reconnected successfully」と表示してしまう。
+// 例: 唯一のセッションを実行中の Qwen Code セッションが占有している単一セッション型の HTTP サーバーや、単に停止しているサーバー（#9944）。
+// 検出処理の catch がエラーを握りつぶす前にクライアントが原因を状態レジストリに記録するので、検証失敗時は getMCPServerLastError から ECONNREFUSED、OAuth の 401、起動エラーなどを取り出せる。
 // 状態の値だけでなく原因も失敗出力に添える。
 async function discoverAndVerifyConnection(
   config: Config,
@@ -422,7 +424,8 @@ async function reconnectAllMcpServers(): Promise<void> {
   // `qwen mcp reconnect --all || alert` would never alert.
   // サーバー別のエラーはここに来る前に捕捉・報告する。
   // ここで例外を出さないとハンドラーの process.exit(exitCode) が呼ばれず、--all では一部またはすべての検証が失敗しても0で終了してしまう。
-  // 同じ失敗なら単一指定では1で終了し、qwen mcp reconnect --all || alert のようなスクリプトにも失敗が伝わる必要がある。
+  // 単一サーバー指定の経路は同じ失敗で終了コード1になる。
+  // 0で終了すると、qwen mcp reconnect --all || alert を実行するラッパースクリプトは決して警告を出さない。
   if (failedCount > 0) {
     throw createReconnectError(
       `Failed to reconnect ${failedCount} of ${serverNames.length} configured server(s).`,

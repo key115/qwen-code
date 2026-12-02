@@ -431,7 +431,8 @@ export function serializedArgsNamePath(
  * 埋まり、省略するとそのフィールドは 0 のまま。
  * 【補足】処理の概要: JSONL を 1 行ずつ JSON.parse し、(1) agentId / agentName / sessionId を拾い、(2) 最初の user
  * レコードを起動プロンプトとし、(3) functionCall と functionResponse を id（無ければ出現順）で対応付けて成功数を数え、
- * (4) 最後のアシスタントテキストとその後のツール通信の有無から returned を決める。
+ * (4) 最後のアシスタントテキスト、その後のツール通信の有無、`.meta.json` サイドカー（diedPerSidecar()）から
+ * returned を決める。agentId が無い場合とセッション刻印が矛盾する場合は null を返す。
  */
 function parseTranscript(file: string, diffPath?: string): AgentRecord | null {
   let raw: string;

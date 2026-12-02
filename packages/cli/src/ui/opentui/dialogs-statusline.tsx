@@ -172,7 +172,7 @@ export function OpenTuiStatusLineDialog({
   });
   // 【補足】本体の描画。full のときだけ見出し・検索欄・プレビュー・操作ヒントを出す。
   // `<>...</>` は React のフラグメント（余分なラッパー要素を作らないグループ化）。
-  // attributes={1} は太字、{2} は薄字（dim）を表す OpenTUI のテキスト属性ビット【推測】。
+  // attributes={1} は太字（TextAttributes.BOLD）、{2} は薄字（TextAttributes.DIM）を表す OpenTUI のテキスト属性ビット。
   const body = (
     <>
       {full && (

@@ -11,7 +11,7 @@ import type { SlashCommand } from './types.js';
 import { CommandKind } from './types.js';
 
 // 【補足】このファイルの役割: スラッシュコマンド `/dream` の定義。自動メモリー（managed auto-memory）の
-// トピックファイルを整理・統合（consolidate）する。「夢を見て記憶を整理する」比喩からの命名。
+// トピックファイルを整理・統合（consolidate）する。「夢を見て記憶を整理する」比喩からの命名【推測】。
 // 処理は 2 通り:
 // 1. 構造化想起モード（memory recall mode = 'structured'）: MemoryManager.runManualDream() で
 //    ランタイム側が別エージェント（forked agent）を使って統合まで完了させ、結果メッセージを返す。

@@ -1,5 +1,13 @@
 'use client';
 
+// 【補足】このファイルの役割: セレクトボックス（ドロップダウンから 1 つ選ぶ入力部品）の UI 部品群（shadcn/ui ベース、
+// Radix UI の Select を使用）。ネイティブ <select> ではなく、テーマに合わせて描画したリストボックスで、
+// キーボード操作・型入力による項目ジャンプ・ARIA 属性は Radix が担う。
+// 構成: Select（ルート、value / onValueChange）/ SelectTrigger（開閉ボタン）/ SelectValue（選択中の値の表示）/
+// SelectContent（候補リスト、ポータル描画）/ SelectGroup / SelectLabel / SelectItem / SelectSeparator /
+// SelectScrollUpButton・SelectScrollDownButton（リストが長いときのスクロールボタン）。
+// 利用例: data-table.tsx の DataTablePagination（1 ページあたりの行数選択）など。
+// 'use client' は React Server Components 向けディレクティブ（shadcn 生成コードの名残【推測】）。
 import * as React from 'react';
 import { Select as SelectPrimitive } from 'radix-ui';
 
@@ -32,12 +40,16 @@ function SelectValue({
   return <SelectPrimitive.Value data-slot="select-value" {...props} />;
 }
 
+// 【補足】Trigger の props に高さのバリエーション size（'sm' = 28px / 'default' = 32px）を加えた型。
 type SelectTriggerProps = React.ComponentProps<
   typeof SelectPrimitive.Trigger
 > & {
   size?: 'sm' | 'default';
 };
 
+// 【補足】開閉ボタン。children（通常は SelectValue）の右に下向き矢印アイコンを置く。
+// 未選択時は Radix が data-placeholder を付けるので、プレースホルダーを薄い文字色で表示する。
+// 選択値表示は line-clamp-1 で 1 行に収める。forwardRef はフォーム部品として ref でフォーカス等を扱えるようにするため。
 const SelectTrigger = React.forwardRef<
   React.ComponentRef<typeof SelectPrimitive.Trigger>,
   SelectTriggerProps
@@ -64,6 +76,12 @@ const SelectTrigger = React.forwardRef<
   );
 });
 
+// 【補足】候補リスト。useWebShellPortalRoot() のポータルに描画する（container の上書き口は無い）。
+// position:
+// - 'item-aligned'（既定）: 選択中の項目が trigger と重なる位置にリストを開く（macOS ネイティブ風）。
+//   この場合は位置が動的に決まるため data-align-trigger=true でアニメーションを無効化する。
+// - 'popper': trigger の上下に浮かせて表示し、表示側に応じて 4px ずらし、Viewport を trigger の幅・高さ基準にする。
+// 【補足】Viewport の cn() 第 2 引数 `position === 'popper' && ''` は空文字を足すだけで実質的な効果は無い（生成コードの名残）。
 function SelectContent({
   className,
   children,
@@ -116,6 +134,8 @@ function SelectLabel({
   );
 }
 
+// 【補足】候補項目。ItemText の内容が SelectValue に表示される値として使われる。
+// 選択中の項目は右端に CheckIcon（ItemIndicator）を表示する。
 function SelectItem({
   className,
   children,
@@ -153,6 +173,7 @@ function SelectSeparator({
   );
 }
 
+// 【補足】リストが表示領域に収まらないとき上端/下端に出るスクロールボタン（ホバーで自動スクロール）。
 function SelectScrollUpButton({
   className,
   ...props

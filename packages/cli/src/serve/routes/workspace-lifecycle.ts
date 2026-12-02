@@ -20,9 +20,11 @@ import type { WorkspaceRegistry } from '../workspace-registry.js';
 
 // 【補足】このファイルの役割: ワークスペースの「ライフサイクル」系ルート（初期化・設定再読み込み）を登録する。
 // - `POST /workspace/init` / `POST /workspaces/:workspace/init`
-//     ワークスペースに QWEN.md（コンテキストファイル）を雛形生成する。force=true なら既存を上書き。
+//     ワークスペースルートにコンテキストファイル（既定は QWEN.md）を空ファイルとして作成する。
+//     既に内容がある場合は競合エラー、force=true なら内容を 0 バイトに切り詰める（テンプレート本文は書かない）。
 // - `POST /workspace/reload` / `POST /workspaces/:workspace/reload`
-//     設定全体（環境変数・モデル・権限・ツール・メモリ）を再読み込みする。
+//     デーモン側の環境変数（.env / settings.env）を読み直し、ACP 子プロセスに workspaceReload を送って
+//     子側の設定・セッションを更新させる（設定全体の再読み込み）。
 // - `POST /workspaces/:workspace/models/reload`
 //     モデルプロバイダーの登録情報と起動環境だけを再読み込みする。
 // 実処理は ../workspace-service/index.ts の DaemonWorkspaceService（initWorkspace / reload /

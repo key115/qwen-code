@@ -18,7 +18,7 @@ import { CommandKind, type SlashCommand } from './types.js';
 export const MAX_STACKED_SKILLS = 5;
 
 // 【補足】parseSlashCommand() の戻り値の型。canonicalPath は別名（altNames）ではなく
-// 正式名で表したコマンドの経路（例: `/mem add` → ['memory', 'add']）。
+// 正式名で表したコマンドの経路（例: `/arena choose` → ['arena', 'select']。choose は select の別名）。
 export type ParsedSlashCommand = {
   commandToExecute: SlashCommand | undefined;
   args: string;
@@ -92,8 +92,10 @@ export const isValidStackedSkillPrefix = (
  *      一致しない、またはサブコマンドが無ければそこで打ち切る。
  *   4. 最後に一致したトークンより後ろの元テキストを引数とする（空白の並びをそのまま保つため
  *      indexOf で元の位置を求めている）。
- *   例: `/memory add 重要なメモ` → commandToExecute=add サブコマンド, args='重要なメモ',
- *       canonicalPath=['memory', 'add']。
+ *   例: `/arena start --models a,b タスク` → commandToExecute=start サブコマンド,
+ *       args='--models a,b タスク', canonicalPath=['arena', 'start']。
+ *   【注意: 実装との差異】英語コメントの例 ['memory', 'add'] は説明用で、現在の /memory には
+ *   add サブコマンドは無い。
  *
  * @param query The raw input string, e.g., "/config set theme dark" or "/help".（生の入力文字列）
  * @param commands The list of available top-level slash commands.（利用可能なトップレベルのスラッシュコマンド一覧）

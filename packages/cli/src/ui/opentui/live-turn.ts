@@ -464,7 +464,7 @@ export function useOpenTuiLiveTurn(
   // the busy edge and fail the same way in a loop, as ink's does.
   // Mod のプロンプトがターンを開始できずに戻された場合、次のターン（または Mod が次に投入する
   // プロンプト）まで待ち、ビジー解除の瞬間にすぐ再試行して同じ失敗をループで繰り返すことはしない
-  // （原文 "as ink's does" は Ink 版も同様に待つという意味と解釈【推測】）。
+  // （"as ink's does" は Ink 版も同様に待つという意味。hooks/use-llm-stream.ts の onAdmissionFailed 参照）。
   // 【補足】下の useEffect で Mod の新規プロンプト投入を購読し、投入があれば保留を解除する。
   // useEffect のコールバックが返す関数（ここでは subscribePrompts の購読解除）はアンマウント時に呼ばれる。
   const modPromptHeldRef = useRef(false);
@@ -1614,7 +1614,8 @@ export function useOpenTuiLiveTurn(
   );
 
   // 【補足】指定したユーザー行より前までトランスクリプトを巻き戻す（/rewind 等）。折りたたみ要約行は除き、
-  // 復元時に抑止すべき情報を取り除いた（stripSuppressOnRestore）項目を残す。
+  // 各項目から「復元時に非表示」フラグ suppressOnRestore を外して（stripSuppressOnRestore）見える状態で残す。
+  // 呼び出し元: opentui-app-shell.tsx の rewind()（onRewindTranscript 経由）。
   const rewindTranscript = useCallback(
     (userId: string) => {
       const index = itemsRef.current.findIndex((item) => item.id === userId);

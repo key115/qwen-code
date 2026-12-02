@@ -14,7 +14,7 @@
 // LLM エージェントが判断したとき、/autofix-pr スキルから `qwen autofix-pr rerun <pr> <run-id>` として呼ばれる。
 // packages/cli/src/commands/autofix-pr.ts で withRefusals() に包まれてサブコマンド登録される。
 // 「先端（head）」は PR ブランチの先頭コミット SHA。再実行枠は「チェックの識別子@head SHA@基準チェック実行」
-// という文字列キーで状態ファイル（state.ts の rerunChecks / heldChecks）に記録され、snapshot.ts の
+// という文字列キーで状態ファイル（state.ts の rerunChecks。延期中の確保分は先頭に「run ID:」を付けて heldChecks）に記録され、snapshot.ts の
 // rerunFrom()/checkEvents() が同じキーを読んで「再実行済みか」「後発の実行が結果を出したか」を判断する。
 // 出力は RerunOutcome の JSON 1 行で、スキル側がそれを読んで次の行動（resync・延期・人に任せる）を決める。
 
@@ -168,8 +168,8 @@ function rerunLocked(
   // Each with the check run the re-run's runs come after, the run's holds
   // included: a check it held that no longer fails in the run (a job
   // re-run on its own since) had its re-run all the same.
-  // 再実行するジョブの基準となるチェック実行を、その実行が確保中の分も含めてそれぞれに対応付ける。
-  // 個別に再実行されたため現在は失敗していないチェックも、確保した再実行には該当する。
+  // 各チェックに、再実行で起きる実行がそれより後になる基準のチェック実行（floor）を付けて記録する。この実行が確保していた分も含める。
+  // 確保していたチェックのうち、その後ジョブが個別に再実行されて今は実行内で失敗していないものも、再実行枠は使ったものとして扱う。
   const reran = [
     ...new Set([
       ...(state.rerunChecks ?? []),

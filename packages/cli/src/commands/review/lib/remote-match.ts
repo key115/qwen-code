@@ -22,6 +22,7 @@
 //   parseRemoteUrl があり、そちらは認証情報の除去など Aone 向けに厳格。混同に注意）。
 // - isAoneHostFamily() / isAoneCanonicalHost(): platform/registry.ts と platform/aone.ts のプラットフォーム判定、
 //   parse-args.ts の引数検証で共有される。hostsEquivalent() は lib/authorization.ts でも使われる。
+//   submit.ts は書き込み先の検査で parseRemoteUrl / isAoneCanonicalHost / hostsEquivalent をまとめて使う。
 
 export interface RemoteIdentity {
   host: string;

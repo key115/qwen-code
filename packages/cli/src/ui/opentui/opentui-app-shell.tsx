@@ -2221,8 +2221,9 @@ export function OpenTuiApp(props: OpenTuiAppProps) {
   //   [スクロール領域: バナー / トランスクリプト（renderMain）/ 更新通知 / 一時通知]
   //   [操作部: MCP 承認 > フック承認 > ツール確認 > モーダル確認 > ダイアログ > 入力欄 の
   //    優先順で 1 つだけ表示 + フッター]
-  // id の 'screen-reader-dialog' / 'screen-reader-composer' は、screen-reader-presentation.ts が
-  // findDescendantById で探し、スクリーンリーダー向け出力でいまどの領域が操作対象かを識別する。
+  // 操作部の id（'screen-reader-dialog' / 'screen-reader-composer'）のうち 'screen-reader-dialog' は、
+  // screen-reader-presentation.ts が findDescendantById で探し、ダイアログの開閉をスクリーンリーダー
+  // 向け出力で告知するのに使う。
   return (
     <OpenTuiErrorBoundary
       recordForExitEcho

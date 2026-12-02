@@ -6,7 +6,7 @@
 
 // 【補足】このファイルの役割: /theme コマンドとテーマ選択ダイアログの状態・操作をまとめたフック。
 // 呼び出し元: ui/AppContainer.tsx の useThemeCommand(...)。戻り値はテーマダイアログ
-// （ui/components/ThemeDialog.tsx【推測】）に渡され、カーソル移動でのプレビュー（highlight）、
+// （ui/components/ThemeDialog.tsx）に渡され、カーソル移動でのプレビュー（highlight）、
 // 確定（select）、キャンセル（themeName === undefined）を処理する。
 // 実際のテーマ切り替えは ui/themes/theme-manager.ts の themeManager、設定の永続化は LoadedSettings.setValue が行う。
 import { useState, useCallback } from 'react';

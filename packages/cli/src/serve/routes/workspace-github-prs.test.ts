@@ -4,6 +4,16 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: routes/workspace-github-prs.ts の registerWorkspaceQualifiedGitHubPrsRoutes()
+// が登録する GitHub PR 関連ルートの単体テスト。
+// - `GET  /workspaces/:workspace/github/prs`（PR 一覧）
+// - `POST /workspaces/:workspace/github/prs/create`（PR 作成）
+// - `GET  /workspaces/:workspace/github/prs/:number/files`（PR の変更ファイル一覧）
+// - `GET  /workspaces/:workspace/github/default-branch`（既定ブランチ）
+// 実処理は core の gh（GitHub CLI）ラッパー関数で、ここではすべてモックする。主な検証観点:
+// ワークスペースの解決・信頼チェック、gh の結果種別（ok / not_a_repo / cli_unavailable / failed）の
+// HTTP 応答への変換、エラーメッセージからのホストのパス情報の除去（リモートクライアントに
+// ホストのディレクトリ構成を漏らさない）、同時リクエストの集約（coalescing）とキャッシュ。
 import express from 'express';
 import request from 'supertest';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
@@ -24,6 +34,7 @@ import {
 } from '../workspace-registry.js';
 import { registerWorkspaceQualifiedGitHubPrsRoutes } from './workspace-github-prs.js';
 
+// 【補足】core パッケージのうち gh を実行する 4 関数だけをモックに差し替え、他は実物を使う。
 vi.mock('@qwen-code/qwen-code-core', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@qwen-code/qwen-code-core')>()),
   createGitHubPullRequest: vi.fn(),
@@ -32,6 +43,9 @@ vi.mock('@qwen-code/qwen-code-core', async (importOriginal) => ({
   getDefaultBranch: vi.fn(),
 }));
 
+// 【補足】vi.hoisted() は vi.mock() のファクトリより先に評価される値を作る（vi.mock は巻き上げられるため、
+// 通常の const はファクトリ実行時点ではまだ未初期化になる）。ルートが生の gh エラーを
+// サーバー側デバッグログに出したかを検証するために使う。
 const mockDebugLogger = vi.hoisted(() => ({
   debug: vi.fn(),
   warn: vi.fn(),
@@ -45,9 +59,12 @@ const fetchGitHubPullRequestsMock = vi.mocked(fetchGitHubPullRequests);
 const fetchGitHubPullRequestFilesMock = vi.mocked(fetchGitHubPullRequestFiles);
 const getDefaultBranchMock = vi.mocked(getDefaultBranch);
 
+// 【補足】認可ゲート mutate を素通しにするスタブ。`as never` は型検査を通すためだけのキャスト。
 const passthroughMutate = () =>
   ((_req: unknown, _res: unknown, next: () => void) => next()) as never;
 
+// 【補足】テスト用ランタイム。effectiveEnv を渡すと、そのワークスペース固有の実効環境変数
+// （例: GH_TOKEN）を持つ構成を再現する。未指定時はキー自体を含めない（デーモン本体の環境を使う扱い）。
 function runtime(
   workspaceId: string,
   workspaceCwd: string,
@@ -72,6 +89,8 @@ function registry(runtimes: WorkspaceRuntime[]): WorkspaceRegistry {
   return createWorkspaceRegistry(runtimes);
 }
 
+// 【補足】プライマリ 1 つだけのレジストリでルートを登録した express アプリを返す簡易ヘルパー。
+// cacheTtlMs（PR 一覧キャッシュの有効期間）を上書きできる。
 function mount(deps: { cacheTtlMs?: number } = {}) {
   const app = express();
   registerWorkspaceQualifiedGitHubPrsRoutes(app, {
@@ -83,6 +102,7 @@ function mount(deps: { cacheTtlMs?: number } = {}) {
   return app;
 }
 
+// 【補足】テストで使う PR 一覧の 1 件分のサンプルデータ。
 const PR = {
   number: 42,
   title: 'Add a thing',
@@ -96,10 +116,12 @@ const PR = {
 };
 
 describe('workspace GitHub PR routes', () => {
+  // 【補足】モックの呼び出し履歴をテストごとにリセットする（実装の差し替えは各テストで設定する）。
   beforeEach(() => {
     vi.clearAllMocks();
   });
 
+  // 【補足】選択したワークスペース（secondary）の cwd で gh が呼ばれ、`{ v, workspaceCwd, available: true, pullRequests }` 形式で返ることを検証する。
   it('lists pull requests for the selected trusted workspace', async () => {
     fetchGitHubPullRequestsMock.mockResolvedValue({
       kind: 'ok',
@@ -129,6 +151,7 @@ describe('workspace GitHub PR routes', () => {
     );
   });
 
+  // 【補足】Git リポジトリでない場合はエラーにせず available:false と空配列を 200 で返すことを検証する（UI 側で「PR 機能なし」として扱える）。
   it('returns available:false when the workspace is not a git repository', async () => {
     fetchGitHubPullRequestsMock.mockResolvedValue({ kind: 'not_a_repo' });
     const app = express();
@@ -149,6 +172,7 @@ describe('workspace GitHub PR routes', () => {
     });
   });
 
+  // 【補足】未信頼ワークスペースは gh を実行する前に 403 で拒否することを検証する。
   it('rejects an untrusted workspace before calling gh', async () => {
     const app = express();
     registerWorkspaceQualifiedGitHubPrsRoutes(app, {
@@ -167,6 +191,7 @@ describe('workspace GitHub PR routes', () => {
     expect(fetchGitHubPullRequestsMock).not.toHaveBeenCalled();
   });
 
+  // 【補足】未知のワークスペース ID は 400 workspace_mismatch とし、プライマリにフォールバックしないことを検証する。
   it('rejects an unknown workspace before calling gh', async () => {
     const app = express();
     registerWorkspaceQualifiedGitHubPrsRoutes(app, {
@@ -182,6 +207,7 @@ describe('workspace GitHub PR routes', () => {
     expect(fetchGitHubPullRequestsMock).not.toHaveBeenCalled();
   });
 
+  // 【補足】gh コマンドが見つからない場合は 502 github_cli_unavailable になることを検証する。
   it('maps a missing gh binary to github_cli_unavailable', async () => {
     fetchGitHubPullRequestsMock.mockResolvedValue({
       kind: 'cli_unavailable',
@@ -199,6 +225,7 @@ describe('workspace GitHub PR routes', () => {
     expect(response.body.code).toBe('github_cli_unavailable');
   });
 
+  // 【補足】gh 失敗時は 502 github_prs_failed とし、エラーメッセージ中のワークスペースパスを `<workspace>` に置換することを検証する。
   it('maps gh failures to github_prs_failed and sanitizes workspace paths', async () => {
     fetchGitHubPullRequestsMock.mockResolvedValue({
       kind: 'failed',
@@ -222,10 +249,14 @@ describe('workspace GitHub PR routes', () => {
     expect(response.body.error).not.toContain('/work/main');
   });
 
+  // 【補足】spawn 失敗メッセージに含まれる gh の絶対パスが `<path>` に置換されることを検証する。
   it('sweeps an absolute gh binary path out of a spawn failure', async () => {
     // The resolver can hand the child an absolute install path; Node embeds
     // it in the spawn error, and this body is what remote clients read. Only
     // a fail-closed absolute-path sweep keeps the host layout out.
+    // リゾルバーは子プロセスに絶対パスのインストール先を渡すことがあり、Node はそれを spawn エラーに埋め込む。
+    // この本文はリモートクライアントが読むものなので、安全側に倒した（fail-closed）絶対パスの一掃だけが
+    // ホストのディレクトリ構成の漏洩を防げる。
     fetchGitHubPullRequestsMock.mockResolvedValue({
       kind: 'failed',
       message: 'spawn /Users/alice/.local/bin/gh EACCES',
@@ -246,9 +277,12 @@ describe('workspace GitHub PR routes', () => {
     expect(response.body.error).not.toContain('/Users/alice');
   });
 
+  // 【補足】空白を含む gh のパスでも、結果の binary フィールドの値で丸ごと置換されることを検証する。
   it('redacts the resolved fallback binary even when its path has spaces', async () => {
     // A whitespace-bounded token sweep cannot own `/Users/John Smith/...`; the
     // producer's exact value is the only thing that can.
+    // 空白区切りのトークン単位の一掃では `/Users/John Smith/...` を丸ごと扱えない。
+    // それができるのは生成元（producer）が持つ正確な値だけである。
     const binary = '/Users/John Smith/.local/bin/gh';
     fetchGitHubPullRequestsMock.mockResolvedValue({
       kind: 'failed',
@@ -266,6 +300,7 @@ describe('workspace GitHub PR routes', () => {
     expect(response.body.error).not.toContain('.local');
   });
 
+  // 【補足】`=` やバッククォートの直後に連結されたパスも置換対象になることを検証する。
   it('sweeps paths glued after = and a backtick', async () => {
     fetchGitHubPullRequestsMock.mockResolvedValue({
       kind: 'failed',
@@ -282,9 +317,12 @@ describe('workspace GitHub PR routes', () => {
     expect(response.body.error).toContain('<path>');
   });
 
+  // 【補足】Windows 形式（`C:\...` のドライブレター、`\\host\share` の UNC パス）も置換されることを検証する。
   it('sweeps drive-letter and UNC paths', async () => {
     // gh's own stderr is the producer here; the Windows shapes the sweep
     // names must not survive on a Windows daemon host.
+    // ここでの生成元は gh 自身の stderr。Windows 上のデーモンホストでは、一掃処理が対象とする
+    // Windows 形式のパスが残ってはならない。
     fetchGitHubPullRequestsMock.mockResolvedValue({
       kind: 'failed',
       message:
@@ -301,6 +339,7 @@ describe('workspace GitHub PR routes', () => {
     expect(response.body.error).toContain('<path>');
   });
 
+  // 【補足】PR 作成ルートでも spawn 失敗のパスが置換されることを検証する。
   it('sweeps an absolute path out of a PR create spawn failure', async () => {
     createGitHubPullRequestMock.mockResolvedValue({
       kind: 'failed',
@@ -324,6 +363,7 @@ describe('workspace GitHub PR routes', () => {
     expect(response.body.error).not.toContain('/Users/alice');
   });
 
+  // 【補足】応答本文はパスを伏せる一方、デバッグログには生のメッセージを残す（運用者が原因調査できる）ことを検証する。
   it('logs the raw gh failure server-side while redacting the body', async () => {
     const raw = 'spawn /Users/alice/.local/bin/gh EACCES';
     fetchGitHubPullRequestsMock.mockResolvedValue({
@@ -346,10 +386,13 @@ describe('workspace GitHub PR routes', () => {
     expect(response.body.error).not.toContain('/Users/alice');
   });
 
+  // 【補足】表示上限（512 文字）をまたぐ位置にあるパスも、切り詰めの前に置換されることを検証する（先に切ると途中までのパスが残る）。
   it('sanitizes a path straddling the display cap before truncating', async () => {
     const gitRoot = '/work/main';
     // Place the git root across the 512-char display boundary; the route must
     // redact it before truncating, not cut it off mid-token.
+    // Git ルートを 512 文字の表示境界をまたぐ位置に置く。ルートはトークンの途中で切るのではなく、
+    // 切り詰める前に伏せ字にしなければならない。
     const message = 'e'.repeat(505) + gitRoot + ' denied';
     fetchGitHubPullRequestsMock.mockResolvedValue({
       kind: 'failed',
@@ -371,9 +414,12 @@ describe('workspace GitHub PR routes', () => {
     expect(response.body.error.length).toBeLessThanOrEqual(512);
   });
 
+  // 【補足】ワークスペース cwd の親にある Git ルートのパスも置換されることを検証する。
   it('sanitizes the git root (not just the workspace cwd) on PR create failure', async () => {
     // gh runs at the git root, which may be a parent of the workspace cwd; a
     // failure message can embed that root, so it must be redacted too.
+    // gh は Git ルートで実行され、そのルートはワークスペース cwd の親であることがある。失敗メッセージに
+    // そのルートが埋め込まれうるので、それも伏せ字にしなければならない。
     createGitHubPullRequestMock.mockResolvedValue({
       kind: 'failed',
       message: 'fatal: /work is not a GitHub remote',
@@ -399,6 +445,7 @@ describe('workspace GitHub PR routes', () => {
     expect(response.body.error).not.toContain('/work');
   });
 
+  // 【補足】PR 作成で Git リポジトリでない場合は 404 not_a_git_repository になることを検証する。
   it('maps a not-a-repo result to 404 on PR create', async () => {
     createGitHubPullRequestMock.mockResolvedValue({ kind: 'not_a_repo' });
     const app = express();
@@ -417,6 +464,7 @@ describe('workspace GitHub PR routes', () => {
     expect(response.body).toEqual({ error: 'not_a_git_repository' });
   });
 
+  // 【補足】PR 作成で gh が無い場合も 502 github_cli_unavailable になることを検証する。
   it('maps a missing gh binary to 502 on PR create', async () => {
     createGitHubPullRequestMock.mockResolvedValue({
       kind: 'cli_unavailable',
@@ -437,6 +485,7 @@ describe('workspace GitHub PR routes', () => {
     expect(response.body.code).toBe('github_cli_unavailable');
   });
 
+  // 【補足】core 関数が想定外の例外を投げた場合は sendBridgeError（汎用エラー変換）に任せて 500 になることを検証する。
   it('falls back to the bridge error mapper on unexpected throws', async () => {
     fetchGitHubPullRequestsMock.mockRejectedValue(new Error('boom'));
     const app = express();
@@ -452,6 +501,7 @@ describe('workspace GitHub PR routes', () => {
     expect(response.body.error).toBe('boom');
   });
 
+  // 【補足】世代が閉じたランタイムでは default-branch ルートが 503 workspace_runtime_unavailable を返すことを検証する。
   it('returns runtime-unavailable on default-branch when the generation is closed', async () => {
     const generationGuard = createWorkspaceGenerationGuard();
     generationGuard.close();
@@ -474,6 +524,7 @@ describe('workspace GitHub PR routes', () => {
     expect(response.body.code).toBe('workspace_runtime_unavailable');
   });
 
+  // 【補足】PR 作成成功時に 201 と url / number を返し、ボディの title 等が core 関数に渡ることを検証する。
   it('creates a pull request and returns 201 with url and number', async () => {
     createGitHubPullRequestMock.mockResolvedValue({
       kind: 'ok',
@@ -509,6 +560,7 @@ describe('workspace GitHub PR routes', () => {
     );
   });
 
+  // 【補足】既定ブランチ（例: origin/main）を返すことを検証する。
   it('returns the default branch for a trusted workspace', async () => {
     getDefaultBranchMock.mockResolvedValue('origin/main');
     const app = express();
@@ -527,6 +579,7 @@ describe('workspace GitHub PR routes', () => {
     expect(getDefaultBranchMock).toHaveBeenCalledWith('/work/main', undefined);
   });
 
+  // 【補足】既定ブランチが判定できない（null）場合は origin/main を返すことを検証する。
   it('falls back to origin/main when getDefaultBranch returns null', async () => {
     getDefaultBranchMock.mockResolvedValue(null);
     const app = express();
@@ -544,6 +597,7 @@ describe('workspace GitHub PR routes', () => {
     expect(response.body).toEqual({ branch: 'origin/main' });
   });
 
+  // 【補足】PR の変更ファイル一覧と規模（追加・削除行数、headSha）を返し、Cache-Control: no-store が付くことを検証する。
   it('returns a PR file list and scale for a trusted workspace', async () => {
     fetchGitHubPullRequestFilesMock.mockResolvedValue({
       kind: 'ok',
@@ -581,9 +635,11 @@ describe('workspace GitHub PR routes', () => {
     );
   });
 
+  // 【補足】同時リクエストの集約キーに cwd が含まれることを検証する。gates 配列に resolve 関数を溜めて gh 呼び出しを保留させ、2 件とも別々に呼ばれたことを確認してから順に解決する。
   it('keeps concurrent same-number requests in different workspaces separate', async () => {
     // The coalescing key's cwd component: the same PR number in two
     // workspaces is two different probes and two different gh calls.
+    // 集約キーの cwd 成分: 2 つのワークスペースにある同じ PR 番号は、別々の問い合わせであり別々の gh 呼び出しになる。
     const gates: Array<(r: FetchGitHubPullRequestFilesResult) => void> = [];
     fetchGitHubPullRequestFilesMock.mockImplementation(
       () =>
@@ -654,6 +710,7 @@ describe('workspace GitHub PR routes', () => {
     );
   });
 
+  // 【補足】`?repo=owner/repo`（別リポジトリの PR を見る指定）が core 関数に渡ることを検証する。
   it('forwards the repo query parameter to the core helper', async () => {
     fetchGitHubPullRequestFilesMock.mockResolvedValue({
       kind: 'ok',
@@ -680,9 +737,12 @@ describe('workspace GitHub PR routes', () => {
     );
   });
 
+  // 【補足】repo クエリが複数指定された場合は 400 parse_error で拒否することを検証する。
   it('rejects a repeated repo query key with 400 before calling gh', async () => {
     // Express's simple parser turns a repeated key into an array; dropping it
     // silently would answer with a same-numbered local PR instead.
+    // Express の simple パーサーは重複したキーを配列に変換する。それを黙って捨てると、代わりに
+    // 同じ番号のローカルリポジトリの PR で応答してしまう。
     const app = mount();
     const response = await request(app).get(
       '/workspaces/primary/github/prs/42/files?repo=a%2Fb&repo=c%2Fd',
@@ -692,6 +752,7 @@ describe('workspace GitHub PR routes', () => {
     expect(fetchGitHubPullRequestFilesMock).not.toHaveBeenCalled();
   });
 
+  // 【補足】空の repo 指定は 400 parse_error で拒否することを検証する。
   it('rejects an empty repo query value with 400 before calling gh', async () => {
     const app = mount();
     const response = await request(app).get(
@@ -702,12 +763,17 @@ describe('workspace GitHub PR routes', () => {
     expect(fetchGitHubPullRequestFilesMock).not.toHaveBeenCalled();
   });
 
+  // 【補足】core が reason: 'invalid_repo' を返した場合は 502 ではなく 400 parse_error に変換することを検証する。
   it('maps a malformed repo slug to 400, not a gh failure', async () => {
     // A slug the core validator refuses (three path segments) is a caller
     // error, not a gh failure. (`../..` is NOT such a case: '.' is in the slug
     // charset, so it is valid-format and resolves via gh like any other repo.)
     // The route classifies by the machine-readable reason the core test pins,
     // not the prose — rewording the message must not turn this into a 502.
+    // コアのバリデーターが拒否するスラッグ（パス区切りが 3 つ）は呼び出し側のエラーであり、gh の失敗ではない。
+    // （`../..` はこれに該当しない: '.' はスラッグの文字集合に含まれるので形式上は有効で、他のリポジトリと
+    // 同様に gh 経由で解決される。）ルートは文章ではなく、コア側のテストが固定している機械可読な reason で
+    // 分類する — メッセージの言い回しを変えても 502 になってはならない。
     fetchGitHubPullRequestFilesMock.mockResolvedValue({
       kind: 'failed',
       message: 'invalid pull request repository',
@@ -728,9 +794,12 @@ describe('workspace GitHub PR routes', () => {
     );
   });
 
+  // 【補足】ワークスペース固有の環境変数（GH_TOKEN を含む）が core 関数の第 3 引数として渡ることを検証する。
   it('forwards the workspace effectiveEnv to the PR files helper', async () => {
     // A workspace whose GH_TOKEN comes from its overlay must run gh under that
     // identity, not the daemon host's; pin the env argument is the overlay.
+    // GH_TOKEN がオーバーレイ（ワークスペース固有の環境変数）から来るワークスペースでは、デーモンホストではなく
+    // その ID で gh を実行しなければならない。env 引数がオーバーレイであることを固定（検証）する。
     fetchGitHubPullRequestFilesMock.mockResolvedValue({
       kind: 'ok',
       files: {
@@ -764,9 +833,12 @@ describe('workspace GitHub PR routes', () => {
     );
   });
 
+  // 【補足】PR ファイル一覧ルートでも空白を含む gh のパスが丸ごと置換されることを検証する。
   it('redacts the resolved fallback binary with spaces for PR files', async () => {
     // A whitespace-bounded sweep cannot own `/Users/John Smith/...`; only the
     // producer's exact binary value redacts it whole out of the 502 body.
+    // 空白区切りの一掃では `/Users/John Smith/...` を扱えない。502 の本文から丸ごと伏せられるのは、
+    // 生成元が持つ正確な binary の値だけである。
     const binary = '/Users/John Smith/.local/bin/gh';
     fetchGitHubPullRequestFilesMock.mockResolvedValue({
       kind: 'failed',
@@ -786,6 +858,7 @@ describe('workspace GitHub PR routes', () => {
     expect(response.body.error).not.toContain('.local');
   });
 
+  // 【補足】同じ PR への同時リクエストは実行中の 1 つの gh 呼び出しを共有する（集約される）ことを検証する。
   it('coalesces concurrent same-PR files requests into one gh call', async () => {
     let resolveLoad: (r: FetchGitHubPullRequestFilesResult) => void = () => {};
     const gate = new Promise<FetchGitHubPullRequestFilesResult>((r) => {
@@ -818,9 +891,12 @@ describe('workspace GitHub PR routes', () => {
     expect(fetchGitHubPullRequestFilesMock).toHaveBeenCalledTimes(1);
   });
 
+  // 【補足】集約キーに PR 番号が含まれ、別番号の同時リクエストが混ざらないことを検証する。
   it('keeps concurrent requests for different PR numbers separate', async () => {
     // The coalescing key must discriminate on number: collapsing it to cwd
     // would hand the second caller the first PR's files under its own request.
+    // 集約キーは番号で区別しなければならない: cwd だけに潰すと、2 番目の呼び出し元に、
+    // 自分の要求に対する応答として 1 番目の PR のファイルを渡してしまう。
     const gates: Array<(r: FetchGitHubPullRequestFilesResult) => void> = [];
     fetchGitHubPullRequestFilesMock.mockImplementation(
       () =>
@@ -883,9 +959,11 @@ describe('workspace GitHub PR routes', () => {
     );
   });
 
+  // 【補足】集約キーに repo が含まれ、同じ番号でも別リポジトリなら別々に取得することを検証する。
   it('keeps concurrent requests for the same number in different repos separate', async () => {
     // The coalescing key must discriminate on repo: a same-numbered PR in
     // another repository is a different PR with its own files and head.
+    // 集約キーは repo で区別しなければならない: 別リポジトリの同じ番号の PR は、独自のファイルと head を持つ別の PR である。
     const gates: Array<(r: FetchGitHubPullRequestFilesResult) => void> = [];
     fetchGitHubPullRequestFilesMock.mockImplementation(
       () =>
@@ -948,10 +1026,14 @@ describe('workspace GitHub PR routes', () => {
     );
   });
 
+  // 【補足】完了後の逐次リクエストは集約されず、毎回新しく取得することを検証する。
   it('re-reads fresh data on a sequential repeat request', async () => {
     // The in-flight entry must clear once settled, or a later open serves a
     // frozen snapshot for the daemon's lifetime. Deleting the clear leaves the
     // second request reusing the settled promise (one call instead of two).
+    // 実行中エントリは完了したら消さなければならない。さもないと、後の取得がデーモンの稼働中ずっと
+    // 固まったスナップショットを返してしまう。消す処理を削除すると、2 回目の要求が完了済みの Promise を
+    // 再利用する（呼び出しが 2 回ではなく 1 回になる）。
     fetchGitHubPullRequestFilesMock.mockResolvedValue({
       kind: 'ok',
       files: {
@@ -974,6 +1056,7 @@ describe('workspace GitHub PR routes', () => {
     expect(fetchGitHubPullRequestFilesMock).toHaveBeenCalledTimes(2);
   });
 
+  // 【補足】存在しない `?cwd=` 指定は gh を呼ぶ前に 400 で拒否することを検証する。
   it('rejects an invalid cwd query with 400 before calling gh', async () => {
     const app = mount();
     const response = await request(app).get(
@@ -983,6 +1066,7 @@ describe('workspace GitHub PR routes', () => {
     expect(fetchGitHubPullRequestFilesMock).not.toHaveBeenCalled();
   });
 
+  // 【補足】Git リポジトリ外では PR ファイル一覧も available:false と空配列を返すことを検証する。
   it('returns available:false for a PR files request outside a git repo', async () => {
     fetchGitHubPullRequestFilesMock.mockResolvedValue({ kind: 'not_a_repo' });
     const app = mount();
@@ -996,6 +1080,7 @@ describe('workspace GitHub PR routes', () => {
     expect(response.body.files).toEqual([]);
   });
 
+  // 【補足】PR 番号が正の整数でない（'abc' / '0' / '-3' / '1.5'）場合は 400 parse_error で拒否することを検証する。
   it('rejects a non-integer PR number before calling gh', async () => {
     const app = mount();
 
@@ -1009,6 +1094,7 @@ describe('workspace GitHub PR routes', () => {
     expect(fetchGitHubPullRequestFilesMock).not.toHaveBeenCalled();
   });
 
+  // 【補足】未信頼ワークスペースでは PR ファイル一覧も 403 で拒否することを検証する。
   it('rejects an untrusted workspace before fetching PR files', async () => {
     const app = express();
     registerWorkspaceQualifiedGitHubPrsRoutes(app, {
@@ -1029,6 +1115,7 @@ describe('workspace GitHub PR routes', () => {
     expect(fetchGitHubPullRequestFilesMock).not.toHaveBeenCalled();
   });
 
+  // 【補足】PR ファイル一覧でも gh が無い場合は 502 github_cli_unavailable になることを検証する。
   it('maps a missing gh binary to github_cli_unavailable for PR files', async () => {
     fetchGitHubPullRequestFilesMock.mockResolvedValue({
       kind: 'cli_unavailable',
@@ -1043,6 +1130,7 @@ describe('workspace GitHub PR routes', () => {
     expect(response.body.code).toBe('github_cli_unavailable');
   });
 
+  // 【補足】PR ファイル一覧の失敗時、応答はパスを伏せ、デバッグログには生のメッセージを残すことを検証する。
   it('redacts a gh failure message and logs it server-side', async () => {
     const raw = 'spawn /Users/alice/.local/bin/gh EACCES';
     fetchGitHubPullRequestFilesMock.mockResolvedValue({
@@ -1071,11 +1159,13 @@ describe('workspace GitHub PR routes', () => {
   });
 });
 
+// 【補足】PR 一覧のキャッシュ（cacheTtlMs）と実行中リクエストの集約を検証するグループ。
 describe('workspace GitHub PR routes — caching', () => {
   beforeEach(() => {
     vi.clearAllMocks();
   });
 
+  // 【補足】TTL 内の 2 回目の一覧取得はキャッシュから返し、gh を再実行しないことを検証する。
   it('serves a cached ok result within the TTL without re-running gh', async () => {
     fetchGitHubPullRequestsMock.mockResolvedValue({
       kind: 'ok',
@@ -1092,6 +1182,7 @@ describe('workspace GitHub PR routes — caching', () => {
     expect(fetchGitHubPullRequestsMock).toHaveBeenCalledTimes(1);
   });
 
+  // 【補足】TTL 0 ではキャッシュせず毎回 gh を実行することを検証する。
   it('reloads on every request when the TTL is 0', async () => {
     fetchGitHubPullRequestsMock.mockResolvedValue({
       kind: 'ok',
@@ -1105,6 +1196,7 @@ describe('workspace GitHub PR routes — caching', () => {
     expect(fetchGitHubPullRequestsMock).toHaveBeenCalledTimes(2);
   });
 
+  // 【補足】失敗結果はキャッシュしない（gh 未ログインを直した後の次の取得で再試行される）ことを検証する。
   it('does not cache a failed result (the next open retries gh)', async () => {
     fetchGitHubPullRequestsMock
       .mockResolvedValueOnce({
@@ -1125,6 +1217,7 @@ describe('workspace GitHub PR routes — caching', () => {
     expect(fetchGitHubPullRequestsMock).toHaveBeenCalledTimes(2);
   });
 
+  // 【補足】TTL 0 でも、実行中の読み込みは同時リクエスト間で共有され gh が 1 回だけ呼ばれることを検証する。
   it('coalesces concurrent opens onto a single in-flight gh load', async () => {
     let calls = 0;
     let resolveLoad: (r: {
@@ -1144,6 +1237,9 @@ describe('workspace GitHub PR routes — caching', () => {
     // shared so two concurrent opens spawn gh once. `.then` forces supertest to
     // send now (it is otherwise lazy), so both handlers reach getPullRequests
     // while the single load is still pending.
+    // TTL 0 なら通常は要求ごとに再読み込みするが、保留中の読み込みは共有され、同時に 2 回開いても gh は
+    // 1 回しか起動しないはずである。`.then` は supertest に即座に送信させる（そうしないと遅延実行される）ので、
+    // 単一の読み込みが保留中のうちに両方のハンドラーが getPullRequests に到達する。
     const app = mount({ cacheTtlMs: 0 });
 
     const p1 = request(app)

@@ -1,6 +1,13 @@
 import type { WebShellLanguage } from '../i18n';
 
+// 【補足】このファイルの役割: Workflow モードのトグル（チャット入力欄 composer 専用）で使う
+// 表示文言を言語ごと（英語 / 簡体字中国語 / 繁体字中国語 / ロシア語）に定義する。
+// 呼び出し元は ./workflow-mode-control-state.ts の getWorkflowModeControlState() など。
+// 共通の i18n 辞書に入れず別ファイルにしているのは、下記コメントのとおりトランスクリプト
+// （読み取り専用の会話ログ表示）用バンドルのサイズを増やさないため。
+
 // Composer-only messages must not grow the read-only transcript renderer.
+// composer 専用の文言で、読み取り専用のトランスクリプト描画（transcript renderer）のサイズを増やしてはならない。
 const EN = {
   label: 'Workflow mode',
   menuDescription: 'Let new tasks use workflows',
@@ -30,6 +37,7 @@ const EN = {
   clickToTurnOff: 'Click to turn off.',
 };
 
+// 【補足】`typeof EN` で英語版オブジェクトの型をそのまま流用し、キーの過不足をコンパイル時に検出する。
 const ZH: typeof EN = {
   label: 'Workflow 模式',
   menuDescription: '新任务可交给 workflow 执行',
@@ -115,6 +123,7 @@ const RU: typeof EN = {
   clickToTurnOff: 'Нажмите, чтобы выключить.',
 };
 
+// 【補足】言語コードから文言セットを選ぶ。未対応の言語（日本語など）は英語にフォールバックする。
 export function getWorkflowModeMessages(language: WebShellLanguage) {
   if (language === 'zh-TW') return ZH_TW;
   return language === 'zh-CN' ? ZH : language === 'ru' ? RU : EN;

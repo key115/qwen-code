@@ -26,7 +26,7 @@ import { getTuiRendererOfRecord } from './tui-renderer-of-record.js';
 // システム情報（CLI バージョン、OS、Node/npm バージョン、サンドボックス、モデル、認証方式、
 // セッション ID、LSP 状態、エージェントループ経路など）を収集する。
 // 主な呼び出し元: commands/aboutCommand.ts と commands/bugCommand.ts の getExtendedSystemInfo()、
-// components/SettingsDialog.tsx と opentui/dialogs-settings.tsx、commands/doctorChecks.ts（npm/git の版確認）。
+// components/SettingsDialog.tsx と opentui/dialogs-settings.tsx、commands/doctorChecks.ts と serve/daemon-status-provider.ts（npm/git の版確認）。
 // 収集結果の表示用整形は ./systemInfoFields.ts が担う。
 
 const debugLogger = createDebugLogger('STATUS');

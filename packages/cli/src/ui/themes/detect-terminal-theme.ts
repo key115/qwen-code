@@ -11,7 +11,7 @@
 //   2. OSC 11 エスケープシーケンスでターミナルに背景色を問い合わせる（非同期・最大 200ms）
 //   3. macOS のシステム外観設定（`defaults read` を子プロセスで実行。同期）
 // 呼び出し元: ui/themes/theme-manager.ts（detectTerminalTheme / detectTerminalThemeAsync）。
-// ui/opentui/theme-auto.ts も同じ判定順序を参考にしている。
+// ui/opentui/theme-auto.ts（OpenTUI 版）も detectFromColorFgBg / detectMacOSTheme / OSC11_TIMEOUT_MS を import して再利用する。
 import { execSync } from 'node:child_process';
 import process from 'node:process';
 import { createDebugLogger } from '@qwen-code/qwen-code-core';

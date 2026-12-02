@@ -17,7 +17,7 @@ import {
 // 【補足】このファイルの役割: スラッシュコマンド `/copy [N] [<lang>|code|latex|mermaid] [<index>]` の定義
 // （対話モード専用）。AI の応答（モデルの発言）またはその一部をクリップボードにコピーする。
 //   - `/copy`            : 直近の AI 応答全体（思考（thought）部分は除く）
-//   - `/copy 2`          : 2 つ前の AI 応答（N=1 が最新）
+//   - `/copy 2`          : 2 番目に新しい AI 応答（N=1 が最新）
 //   - `/copy ts`         : 直近応答内の最後の ts コードブロック。`/copy ts 2` は 2 個目の ts ブロック
 //   - `/copy code 3`     : 言語を問わず 3 番目のコードブロック
 //   - `/copy latex [i]`  : `$$ ... $$` の LaTeX ブロック。`/copy inline-latex` や `/copy latex inline` は

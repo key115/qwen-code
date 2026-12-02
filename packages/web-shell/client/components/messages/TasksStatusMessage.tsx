@@ -844,7 +844,7 @@ export function TasksStatusMessage({
   );
 
   // 【補足】グローバルなキー操作（hooks/useDelayedGlobalKeyDown.ts で document に登録される）。
-  // - Esc: 取り消し確認を解除 → 詳細なら一覧へ → 一覧ならパネルを閉じる。← も同様（確認解除は兼ねる）。
+  // - Esc: 取り消し確認を解除 → 詳細なら一覧へ → 一覧ならパネルを閉じる。←: 詳細なら一覧へ、一覧なら閉じる。
   // - ↑↓: 一覧で選択を移動（端で止まる）。Enter: 一覧なら詳細を開く（埋め込みのモニターは別パネル）、詳細なら閉じる。
   // - Space（詳細時）: 閉じる。x: 選択中のタスクを停止（Ctrl/Cmd 付きは除外）。
   // 計画ビュー内の操作要素（data-plan-interactive）にフォーカスがあるときは Esc 以外を横取りしない。
@@ -1312,6 +1312,7 @@ export function TasksStatusMessage({
   );
 }
 
+// 【補足】詳細表示の見出し（「種類 › 名前」）。エージェントはサブエージェント種別名を国際化して表示する。
 function detailTitle(
   task: DaemonSessionTaskStatus,
   t: ReturnType<typeof useI18n>['t'],
@@ -1328,6 +1329,8 @@ function detailTitle(
   }
 }
 
+// 【補足】モニタータスク（コマンドの出力を監視してイベントとして通知する常駐タスク）の詳細表示。
+// ArtifactPanel.tsx の右パネルなどで使われる。actions を渡さなければコンテキストの useActions() を使う。
 export function MonitorTaskDetail({
   task,
   actions: providedActions,
@@ -1342,6 +1345,8 @@ export function MonitorTaskDetail({
   const [busy, setBusy] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
 
+  // 【補足】親から新しい task が渡されたら反映する。ただし、このコンポーネント内で既に停止済みにした
+  // タスクについて、親が古い「実行中」の値を渡してきた場合は巻き戻さない（停止直後の表示のちらつき防止）。
   useEffect(() => {
     setCurrentTask((current) =>
       current.id === task.id &&
@@ -1356,6 +1361,8 @@ export function MonitorTaskDetail({
     setActionError(null);
   }, [task.id, task.status]);
 
+  // 【補足】停止ボタン。成功したらまず楽観的に「取り消し済み」にし（Date.now() を終了時刻に）、
+  // その後一覧を取り直してデーモン側の正式な最終状態で上書きする。再取得の失敗は警告ログだけにする。
   const handleCancel = useCallback(async () => {
     if (busy || currentTask.status !== 'running') return;
     setActionError(null);
@@ -1475,6 +1482,9 @@ export function MonitorTaskDetail({
   );
 }
 
+// 【補足】バックグラウンドのシェルタスクの詳細表示。コマンド、作業ディレクトリ、出力ファイル、
+// 開始/終了時刻、PID、終了コード、メモリ使用量、出力の末尾（tail）を表示し、停止とコピーができる。
+// 実行時情報（runtime: 出力の末尾・サイズ・メモリ）は getTaskRuntime() で取得し、実行中は 3 秒ごとに更新する。
 export function ShellTaskDetail({
   task,
   actions: providedActions,
@@ -1513,6 +1523,14 @@ export function ShellTaskDetail({
     setStopRequested(false);
   }, [task.id, task.status]);
 
+  // 【補足】実行時情報の読み込み。
+  // 1. タスクが変わったら前のタスクの情報を捨てる。
+  // 2. 停止要求済みでまだ「実行中」なら、まず一覧を取り直し、終了していれば状態を更新してこの回は終える
+  //    （状態が変わると effect が再実行される）。
+  // 3. getTaskRuntime() で出力の末尾などを取得。失敗したら runtimeFailed を立てる。
+  // 実行中なら setInterval で繰り返す。cancelled フラグは、effect の後始末後に届いた古い応答で
+  // state を更新しないためのもの（アンマウント後の更新や競合の防止）。pending は多重実行防止。
+  // runtimeRefreshKey を増やすと（「再試行」ボタン）、この effect が再実行される。
   useEffect(() => {
     let cancelled = false;
     let pending = false;
@@ -1581,6 +1599,8 @@ export function ShellTaskDetail({
     stopRequested,
   ]);
 
+  // 【補足】シェルの停止はすぐ終わるとは限らないので、成功しても状態は変えず stopRequested を立てるだけにし、
+  // 上の effect のポーリングで実際に終了したことを確認してから表示を更新する。
   const handleCancel = useCallback(async () => {
     if (busy || stopRequested || currentTask.status !== 'running') return;
     setActionError(null);
@@ -1800,6 +1820,8 @@ export function ShellTaskDetail({
   );
 }
 
+// 【補足】バイト数を 1024 単位で読みやすく整形する。例: 512 → '512 B'、1536 → '1.5 KB'、
+// 150 * 1024 * 1024 → '150 MB'（100 以上は小数なし）。不正値は '—'。
 function formatBytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes < 0) return '—';
   if (bytes < 1024) return `${bytes} B`;
@@ -1813,6 +1835,7 @@ function formatBytes(bytes: number): string {
   return `${value >= 100 ? value.toFixed(0) : value.toFixed(1)} ${units[unit]}`;
 }
 
+// 【補足】時刻表示。今日なら時刻のみ、別の日なら日付付きで、UI の言語（language）のロケール書式にする。
 function formatClockTime(timestamp: number, language: string): string {
   const date = new Date(timestamp);
   if (!Number.isFinite(timestamp)) return '—';
@@ -1825,6 +1848,16 @@ function formatClockTime(timestamp: number, language: string): string {
  * Tab title for a shell task. The full command is unreadable once the tab
  * truncates it, so use the executable's basename (`/opt/homebrew/.../mariadbd`
  * becomes `mariadbd`) and fall back to the first line.
+ *
+ * 日本語
+ * シェルタスクのタブのタイトル。タブで切り詰められるとコマンド全体は読めなくなるので、
+ * 実行ファイルのベース名（`/opt/homebrew/.../mariadbd` なら `mariadbd`）を使い、取れなければ 1 行目にフォールバックする。
+ *
+ * 【補足】処理の流れ:
+ * 1. 1 行目を取り出し、空白区切りでトークン化する（"..." / '...' のクォート内の空白は区切らない）。
+ * 2. 先頭の `FOO=bar` 形式（環境変数の代入）をスキップする。
+ * 3. 次のトークンの前後のクォートを外し、`/` で区切った最後の要素を返す。
+ * 例: `NODE_ENV=prod "/usr/local/bin/node" server.js` → `node`。
  */
 export function shellTaskPanelTitle(command: string): string {
   const firstLine = command.split(/\r?\n/, 1)[0]?.trim() ?? '';
@@ -1850,6 +1883,7 @@ function CopyValueButton({ value, label }: { value: string; label: string }) {
       flash();
     } catch {
       // Clipboard access can be denied outside a secure context.
+      // 安全なコンテキスト（HTTPS 等）以外ではクリップボードへのアクセスが拒否されることがある。
     }
   }, [value, flash]);
   return (
@@ -1870,6 +1904,7 @@ function CopyValueButton({ value, label }: { value: string; label: string }) {
   );
 }
 
+// 【補足】ラベルと値の小さな表示部品。InlineMetric は横並び、MonitorMetric は値を大きく出すカード型。
 function InlineMetric({ label, value }: { label: string; value: string }) {
   return (
     <span className={styles.monitorInlineMetric}>
@@ -1888,6 +1923,10 @@ function MonitorMetric({ label, value }: { label: string; value: string }) {
   );
 }
 
+// 【補足】タスク 1 件の詳細（パネル内の詳細表示、または埋め込み時の行内展開）。種類ごとの情報欄、
+// 操作ボタン（停止/放棄、ワークフローの一時停止/再開/再試行/再実行）と 2 段階確認 UI を描く。
+// ワークフローは WorkflowExecutionView（実行グラフ）に委ね、操作ボタンもそちらのツールバーに渡す。
+// hideHeader=true（埋め込み時）は見出しの代わりにコンパクトな要約行を出す。
 function TaskDetail({
   task,
   onOpenSubagent,
@@ -1921,6 +1960,10 @@ function TaskDetail({
   // Restarting a run restored from history is a daemon capability: an older
   // daemon answers those actions with `{changed: false}`, so without the flag
   // the controls stay hidden for history the way they were before it existed.
+  // 履歴から復元した実行の再起動はデーモンの機能に依存する: 古いデーモンはそれらの操作に
+  // `{changed: false}` と答えるので、このフラグが無い場合は、機能が無かった頃と同じく
+  // 履歴に対する操作ボタンを隠したままにする。
+  // 【補足】フラグは接続時にデーモンが申告する supportedCommands（機能一覧）から読む。
   const retryHistorical =
     useConnection().supportedCommands?.workflowToolFeatures?.retryHistorical ===
     true;
@@ -1945,6 +1988,13 @@ function TaskDetail({
   // `argsOmitted` is still read beside it: a daemon older than
   // `argsUnavailable` sends only that one, and dropping it would put back a
   // Retry this client had learned to hide.
+  //
+  // 履歴から復元した実行も、動作中の実行と同じように再起動できる。ただし、デーモンが履歴への
+  // それらの操作を受け付け、かつ履歴に起動用の引数が残っている場合に限る — これで、引数が大きすぎて
+  // 保存できなかった実行と、引数を保存するようになる前に記録された実行の両方をカバーする。
+  //
+  // `argsOmitted` も並べて読んでいる: `argsUnavailable` より古いデーモンはそちらしか送らないので、
+  // それを外すと、このクライアントが隠すようになっていた再試行ボタンが復活してしまう。
   const canRestart =
     task.kind === 'workflow' &&
     (!task.isHistorical ||
@@ -1952,6 +2002,8 @@ function TaskDetail({
   // Withholding the buttons takes away the only place the daemon's reason
   // used to appear: it arrived by pressing Retry and being refused. Say it
   // without the failed round trip.
+  // ボタンを出さないと、デーモンの理由説明が表示される唯一の場所が無くなる: 以前は再試行を押して
+  // 拒否されることでその説明が出ていた。失敗する往復通信をせずに、その旨を表示する。
   const restartWithheld =
     task.kind === 'workflow' &&
     task.isHistorical === true &&
@@ -1969,6 +2021,8 @@ function TaskDetail({
   const confirmLabel = isAbandonable
     ? t('tasks.action.confirmAbandon')
     : t('tasks.action.confirmStop');
+  // 【補足】subtitleParts: 見出し下に「実行時間 · トークン数 · ツール呼び出し数 · pid …」と並べる要素。
+  // compactFields: 埋め込み表示のコンパクトな要約行に出す「ラベル 値」の組。
   const subtitleParts = [formatRuntime(task.runtimeMs)];
   const compactFields = [
     {
@@ -1977,6 +2031,9 @@ function TaskDetail({
     },
   ];
 
+  // 【補足】エージェントの出力トークン数。stats に outputTokens があればそれを、無ければ totalTokens を使う。
+  // 【推測】outputTokens は型定義に無い（新しいデーモンだけが送る）ため、Record<string, unknown> に
+  // キャストしてから読んでいる。
   const agentOutputTokens =
     task.kind === 'agent'
       ? (((task.stats as Record<string, unknown> | undefined)?.[
@@ -1999,6 +2056,9 @@ function TaskDetail({
     // Subtitle only: compactFields is read from `headerContent`, which
     // short-circuits to null for workflow tasks before it looks at the
     // array — a compact entry here renders in no state.
+    // サブタイトルのみに追加する: compactFields は `headerContent` から読まれるが、
+    // ワークフローのタスクでは配列を見る前に null へ短絡するので、ここでコンパクト項目を足しても
+    // どの状態でも表示されない。
     subtitleParts.push(
       t('tasks.detail.tokens', {
         count: formatContextTokens(task.tokensSpent),
@@ -2041,6 +2101,9 @@ function TaskDetail({
     }
   }
 
+  // 【補足】actionControls: 停止・ワークフロー操作のボタン群（document モードでは出さない）。
+  // showCancelConfirm のときは「本当に停止しますか」の確認ボタンと取り消しボタンに置き換わる。
+  // data-plan-interactive を付け、ここにフォーカスがある間はグローバルなキー操作が横取りしないようにする。
   const promptLines =
     task.kind === 'agent' && task.prompt ? task.prompt.split('\n') : [];
   const actionControls =
@@ -2149,8 +2212,14 @@ function TaskDetail({
 
   // Workflow controls live in the execution graph's own toolbar, next to the
   // metrics they act on, instead of floating above the card.
+  // ワークフローの操作ボタンは、カードの上に浮かべるのではなく、操作対象の指標の隣、
+  // つまり実行グラフ自身のツールバーに置く。
   const topActions = task.kind === 'workflow' ? null : actionControls;
 
+  // 【補足】以下の JSX の主な分岐: シェル（作業ディレクトリ・出力ファイル）、モニター（コマンド）、
+  // エージェント（種類・入れ子の深さ・直近の進捗・プロンプト先頭 5 行・出力ファイル・再開できない理由）、
+  // ワークフロー（WorkflowExecutionView）、共通のエラー欄（モニターが失敗以外で止まった場合は
+  // 「停止理由」として警告色で表示）。document モードでは進捗・プロンプトを省略せずに全部出す。
   return (
     <div className={styles.detail}>
       {(headerContent || topActions) && (
@@ -2192,6 +2261,8 @@ function TaskDetail({
             // User-facing level = launch depth + 1 (depth 0 = spawned by
             // the top-level session). Unlike the row indent, this is the
             // absolute launch level, unaffected by departed ancestors.
+            // ユーザーに見せる階層 = 起動時の深さ + 1（深さ 0 = トップレベルのセッションが起動したもの）。
+            // 行のインデントとは異なり、これは起動時の絶対的な階層で、既に終了した祖先の影響を受けない。
             task.parentName
               ? t('tasks.detail.nestingValue', {
                   level: (task.depth ?? 0) + 1,
@@ -2312,6 +2383,7 @@ function TaskDetail({
   );
 }
 
+// 【補足】詳細表示の「ラベル + 内容」の 1 欄。
 function DetailField({ label, value }: { label: string; value: string }) {
   return (
     <div className={styles.detailField}>
@@ -2321,4 +2393,5 @@ function DetailField({ label, value }: { label: string; value: string }) {
   );
 }
 
+// 【補足】ACTIVE_EVENT を別名で公開する（hooks/useBackgroundTasks.ts がパネル表示中はポーリングを任せるために購読する）。
 export { ACTIVE_EVENT as TASKS_STATUS_ACTIVE_EVENT };

@@ -165,7 +165,7 @@ export async function removeWorkspaceLibraryArtifacts(
   assertCanMutate();
   if (isLive(runtime, sessionId)) {
     const results: ArtifactLibraryRemovalResult[] = [];
-    // 【補足】ループの各回で再確認するのは、await の間にランタイムが閉じられる可能性があるため。
+    // 【補足】ループの各回で再確認するのは、await の間にランタイムが閉じられる可能性があるため【推測】。
     for (const artifactId of artifactIds) {
       assertCanMutate();
       try {

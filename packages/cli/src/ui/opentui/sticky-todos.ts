@@ -23,8 +23,8 @@
 // 【補足】このファイルの役割: 履歴の中から最新の TODO リスト（todo_write ツールの結果）を探し、
 // 画面下部に固定表示すべきかどうかを判定する。スクロールで TODO が画面外に流れた後も、
 // 未完了の TODO を見えるようにするための仕組み。
-// 【推測】呼び出し元は OpenTUI の画面コンポーネントだが、現時点で本番コードからの import は見当たらない
-// （テストのみから参照されている可能性がある）。
+// 現時点で本番コードからの import は無く、sticky-todos.test.ts からのみ参照されている
+// （【推測】OpenTUI 画面への組み込みは今後の予定）。
 import type { LiveHistoryItem } from './live-session-model.js';
 import type { TodoItem } from '../components/TodoDisplay.js';
 

@@ -119,7 +119,6 @@ export const PR_WATCH_PENDING_CAP = 16;
  * 日本語
  * 閉じた（追加されない）遷移の語彙。オペレーター設定の検証と、永続化されたエントリのチェックが
  * ずれないように export している。
- * 【補足】TEMP_FILE_PATTERN は書き込み途中でクラッシュした一時ファイル（`.<40桁hex>.json.<UUID>.tmp`）の名前パターン。
  */
 export const PR_TRANSITION_TYPES: ReadonlySet<PrTransitionType> =
   new Set<PrTransitionType>([
@@ -134,6 +133,7 @@ const ROLE_GROUPS = new Set<PrWatchRoleGroup>([
   'fix',
   'untyped',
 ]);
+// 【補足】TEMP_FILE_PATTERN は書き込み途中でクラッシュした一時ファイル（`.<40桁hex>.json.<UUID>.tmp`）の名前パターン。
 const TEMP_FILE_PATTERN = /^\.[0-9a-f]{40}\.json\.[0-9a-f-]+\.tmp$/;
 
 // 【補足】既定のウォッチディレクトリ: <グローバル Qwen ディレクトリ（通常 ~/.qwen）>/serve/pr-watch。

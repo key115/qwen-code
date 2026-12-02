@@ -32,7 +32,7 @@
  */
 
 // 【補足】このファイルの役割:
-// OpenTUI 版スラッシュコマンド実行（commands-dispatch.ts の dispatchOpenTuiSlashCommand 系）が
+// OpenTUI 版スラッシュコマンド実行（commands-dispatch.ts の OpenTuiSlashDispatcher）が
 // コマンド結果を履歴に積むときに使う変換ヘルパー群。
 // - messageToHistoryItem: コマンドの `addMessage` で渡される Message を履歴アイテムに変換
 // - commandMessageItem: info/warning/error/success の単純なテキスト履歴アイテムを作る

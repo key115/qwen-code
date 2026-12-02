@@ -4,6 +4,19 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: http-managed-session-store.ts（Managed Session のジャーナルと
+// リソースをリモート HTTP ストアに保存するクライアント）の大規模な単体テスト。
+// - 本物の Java ストアの代わりに、ファイル末尾の FakeManagedSessionStore（メモリ上の偽サーバー）を
+//   fetchFn として注入し、createHttpManagedSessionStores() の挙動を HTTP レベルで検証する。
+// - 主な検証テーマ: ライター・リース（writer lease）の取得/更新/封印（seal）、アクティベーション
+//   ・リース更新と再取得（reacquire）の競合、リトライ（一時的 5xx・テナントガード競合・応答喪失）と
+//   共有タイムアウト予算、コミットとリソース閉包（closure）、OSS 外部化、ジャーナル読み取り時の
+//   改ざん/不整合検出（fail closed）、コールドリストア（cold restore）、メモリ/自動化/承認ポリシー等の
+//   付随ルート。
+// - 多くのテストで vi.useFakeTimers() により時刻とタイマーを手動で進め、レース条件を再現している。
+// - ファイル末尾には collectNestedResourceRefs() 単体の describe もある。
+// 関連: managed-session-assembly.ts（openManagedSession）、managed-session-storage.ts、
+// managed-session-records.ts、managed-session-store-contract.test.ts（共通契約テスト）。
 import { createHash, randomUUID } from 'node:crypto';
 import { LocalManagedSessionAuthority } from './managed-session-authority.js';
 import { readFileSync, writeFileSync } from 'node:fs';
@@ -55,6 +68,10 @@ import {
 import { MANAGED_TOOL_RESULT_KINDS } from './managed-tool-result.js';
 
 // monitor_run is enabled by H3; the Stage H case below runs ahead of it.
+// monitor_run ドメインは H3 で有効化される予定だが、下の Stage H のケースはそれより先に動かす。
+// 【補足】そのため assertManagedSessionDomainEnabled をモックし、monitor_run だけ有効判定を
+// スキップする（他のドメインは本物の判定に委譲）。vi.mock はファイル先頭に巻き上げ（hoist）られ、
+// import より前に適用される。importOriginal で本物のモジュールを取得し一部だけ差し替える部分モック。
 vi.mock('./managed-session-records.js', async (importOriginal) => {
   const actual =
     await importOriginal<typeof import('./managed-session-records.js')>();
@@ -71,6 +88,10 @@ vi.mock('./managed-session-records.js', async (importOriginal) => {
 });
 
 // The Stage H golden case needs the IDs a writer draws to repeat.
+// Stage H のゴールデン（期待出力固定）ケースでは、ライターが生成する ID が毎回同じである必要がある。
+// 【補足】ids.fixed を true にしている間だけ randomUUID() を連番の決定的 UUID に置き換える。
+// vi.hoisted() は vi.mock のファクトリーより前に評価される値を作るための仕組みで、
+// 巻き上げられた vi.mock から参照できるようにするために必要。
 const ids = vi.hoisted(() => ({ fixed: false, next: 0 }));
 vi.mock('node:crypto', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:crypto')>();
@@ -83,6 +104,8 @@ vi.mock('node:crypto', async (importOriginal) => {
   };
 });
 
+// 【補足】全テスト共通のセッションキー（テナント/ワークスペース/セッション）と、ライタートークン。
+// TOKEN_A / TOKEN_B は 32 文字の資格情報で、別ライター（別プロセス）を表現するのに使い分ける。
 const SESSION_KEY: ManagedSessionKey = {
   tenantId: 'tenant-a',
   workspaceId: 'workspace-a',
@@ -92,8 +115,12 @@ const TOKEN_A = 'a'.repeat(32);
 const TOKEN_B = 'b'.repeat(32);
 
 describe('HTTP Managed Session store', () => {
+  // 【補足】テスト中に作る一時ディレクトリの一覧（afterEach で削除する想定）。
   const temporaryDirectories: string[] = [];
 
+  // 【補足】個人メモリ（/memory:query）は、ライター取得前は拒否され、取得後はライター ID・世代・
+  // ワークスペースで範囲付け（scope）されて送られることを検証。プロバイダー選択子などの余計な
+  // フィールドを送らないことも、本文の完全一致（toEqual）で確認している。
   it('scopes personal memory operations to the acquired writer and never sends provider selectors', async () => {
     const server = new FakeManagedSessionStore();
     const fetchFn = vi.fn<typeof fetch>(async (input, init) =>
@@ -146,6 +173,8 @@ describe('HTTP Managed Session store', () => {
     }
   });
 
+  // 【補足】メモリ書き込み（remember）の応答が失われた（fetch が TypeError）場合、
+  // 二重書き込みを避けるため自動リトライせず、1 回だけ送って TransportError を返すことを検証。
   it('does not automatically retry a personal memory write after a lost reply', async () => {
     const server = new FakeManagedSessionStore();
     const fetchFn = vi.fn<typeof fetch>(async (input, init) => {
@@ -183,6 +212,8 @@ describe('HTTP Managed Session store', () => {
   it.each([
     ['synthetic-private-invalid-json', 'invalid JSON'],
     ['x'.repeat(65537), 'byte limit'],
+    // 【補足】不正 JSON と 64KiB 超過の応答それぞれで、エラーに理由は含めるが応答本文そのものは
+    // 含めない（秘匿情報を漏らさない＝redact）ことを検証。it.each は Java の @ParameterizedTest に相当。
   ])(
     'bounds and redacts invalid personal memory responses',
     async (body, reason) => {
@@ -211,6 +242,8 @@ describe('HTTP Managed Session store', () => {
     },
   );
 
+  // 【補足】/loop（固定間隔の自動化）の create / list / retire ルートのテスト群。
+  // automation はサーバーの応答形（snake_case）、parsedAutomation はクライアントが変換した後の形。
   describe('fixed-interval loop automation routes', () => {
     const automation = {
       id: 'asch_abc',
@@ -250,6 +283,8 @@ describe('HTTP Managed Session store', () => {
         fetchFn,
       });
 
+    // 【補足】作成リクエストがライター束縛（writerId・世代）付きの本文と、呼び出し側が渡した
+    // 冪等性キー（Idempotency-Key）ヘッダーで送られることを検証。
     it('creates a definition with the writer binding and the derived Idempotency-Key', async () => {
       const server = new FakeManagedSessionStore();
       const fetchFn = vi.fn<typeof fetch>(async (input, init) =>
@@ -292,6 +327,8 @@ describe('HTTP Managed Session store', () => {
       }
     });
 
+    // 【補足】作成の応答が失われてもクライアント自身はリトライしない（1 回だけ送る）ことを検証。
+    // 再実行は上位が同じ冪等性キーで行い、サーバー側で重複作成を防ぐ設計。
     it('does not retry a create whose reply was lost; the re-drive reuses the key', async () => {
       const server = new FakeManagedSessionStore();
       const fetchFn = vi.fn<typeof fetch>(async (input, init) => {
@@ -322,6 +359,7 @@ describe('HTTP Managed Session store', () => {
       }
     });
 
+    // 【補足】一覧取得が cursor / limit を送り、has_more / next_cursor を camelCase に変換して返すことを検証。
     it('lists a page of the bound Session definitions with the cursor contract', async () => {
       const server = new FakeManagedSessionStore();
       const fetchFn = vi.fn<typeof fetch>(async (input, init) =>
@@ -359,6 +397,8 @@ describe('HTTP Managed Session store', () => {
       }
     });
 
+    // 【補足】退役（retire）も作成と同様にライター束縛と冪等性キーで送られ、replayed（再送扱い）が
+    // 結果に反映されることを検証。
     it('retires a definition with the writer binding and the derived Idempotency-Key', async () => {
       const server = new FakeManagedSessionStore();
       const fetchFn = vi.fn<typeof fetch>(async (input, init) =>
@@ -400,6 +440,9 @@ describe('HTTP Managed Session store', () => {
     });
   });
 
+  // 【補足】モデル設定（API キーを含みうる秘匿情報）は、ライター取得前と不正なダイジェスト指定では
+  // 送信前に拒否し、正しい sha256 ダイジェストを expectedDigest として束縛して問い合わせることを検証。
+  // 第 2 引数 'legacy-close' で kind が付くことも確認している。
   it('reads a model configuration only with an acquired writer and a bound digest', async () => {
     const server = new FakeManagedSessionStore();
     const digest = `sha256:${'a'.repeat(64)}`;
@@ -450,6 +493,8 @@ describe('HTTP Managed Session store', () => {
       'Model configuration response is invalid JSON.',
     ],
     ['x'.repeat(17000), 'Model configuration response exceeds its byte limit.'],
+    // 【補足】モデル設定応答が不正 JSON / サイズ超過のとき、定型メッセージで失敗し、
+    // 応答本文（秘密を含みうる）をエラー文字列に含めないことを検証。
   ])(
     'bounds and redacts an invalid private model response',
     async (body, message) => {
@@ -478,6 +523,8 @@ describe('HTTP Managed Session store', () => {
     },
   );
 
+  // 【補足】応答ボディの読み取り中にストリームが例外を出す場合、読み取り系として計 3 回試行し、
+  // 最終的に TransportError に分類しつつ、下層の例外メッセージを露出しないことを検証。
   it('retries and classifies private model response stream failures without exposing transport details', async () => {
     const server = new FakeManagedSessionStore();
     const fetchFn = vi.fn<typeof fetch>(async (input, init) =>
@@ -518,6 +565,8 @@ describe('HTTP Managed Session store', () => {
     }
   });
 
+  // 【補足】キューに溜まったユーザーメッセージの取得（claim）が、現在のライター束縛・promptId・
+  // initialOnly フラグ付きで送られ、応答がそのまま返ることを検証（initialOnly の両値で実行）。
   it.each([false, true])(
     'claims user messages with the current writer and initialOnly=%s',
     async (initialOnly) => {
@@ -565,6 +614,8 @@ describe('HTTP Managed Session store', () => {
     },
   );
 
+  // 【補足】後方互換: ルート自体を知らない古いストア（404 not_found）なら空配列として扱うが、
+  // 404 でもセッション不在（session_not_found）や 409（フェンスによる拒否）は隠さずエラーにすることを検証。
   it('keeps old stores compatible without hiding a fenced queue refusal', async () => {
     const server = new FakeManagedSessionStore();
     let status = 404;
@@ -607,6 +658,8 @@ describe('HTTP Managed Session store', () => {
     },
     { mode: 'yolo', revision: 3 },
     null,
+    // 【補足】承認ポリシー（approval mode と permissionRules）の問い合わせが POST・ライター資格情報付きで
+    // 送られ、正常な選択はそのまま、null は undefined（未設定）として返ることを検証。
   ])(
     'queries the current approval policy with the active writer credential: %j',
     async (selection) => {
@@ -664,6 +717,9 @@ describe('HTTP Managed Session store', () => {
     { mode: 'yolo', revision: '1' },
     { mode: 'yolo', revision: Number.MAX_SAFE_INTEGER + 1 },
     { mode: 'yolo', revision: 1, extra: true },
+    // 【補足】不正な承認ポリシー（大文字モード、非 default での revision 0、パス付きルール、
+    // 負数・文字列・安全整数超過の revision、未知フィールド）をすべて拒否する（fail closed）ことを検証。
+    // 権限を緩める方向に誤解釈しないための安全側の検証。
   ])('fails closed on malformed approval policy %j', async (selection) => {
     const server = new FakeManagedSessionStore();
     const stores = createHttpManagedSessionStores({
@@ -686,6 +742,8 @@ describe('HTTP Managed Session store', () => {
     }
   });
 
+  // 【補足】承認ポリシー問い合わせへの 409 writer_conflict（ライターが締め出された）を握りつぶさず、
+  // status と remoteCode を持つエラーとして呼び出し元へ伝播することを検証。
   it('propagates an approval-query writer fencing refusal', async () => {
     const server = new FakeManagedSessionStore();
     const stores = createHttpManagedSessionStores({
@@ -717,6 +775,10 @@ describe('HTTP Managed Session store', () => {
     }
   });
 
+  // 【補足】同じ偽サーバー・同じ一時ディレクトリに対して、ライター ID / トークンを変えながら
+  // openManagedSession() でセッションを開く関数を返すヘルパー（クロージャー）。
+  // 'harness-a' のときだけ定義・ルートスナップショットを公開して新規作成（create）し、
+  // それ以外のライターは既存セッションを引き継ぐ（再オープン）扱いになる。
   async function createSessionOpener(server: FakeManagedSessionStore) {
     const runtimeBaseDir = await mkdtemp(
       path.join(tmpdir(), 'managed-http-store-'),
@@ -761,6 +823,10 @@ describe('HTTP Managed Session store', () => {
     };
   }
 
+  // 【補足】エージェント定義（definition）が入れ子で参照する instructions / skills リソースが、
+  // (1) 作成時の最初のコミットに同梱され、(2) 後のコミットでも「既存リソース」として
+  // （bytesBase64 無しの参照のみで）閉包に含まれ続け、(3) 別ライター（harness-b）で
+  // 再オープンしても読めることを検証。定義がステージ領域から外れた後も参照が落ちないことが要点。
   it.each(['instructions', 'skills', 'both'])(
     'includes nested %s after the definition leaves the staged transaction closure',
     async (extensions) => {
@@ -903,6 +969,8 @@ describe('HTTP Managed Session store', () => {
     },
   );
 
+  // 【補足】各テスト後にモック（vi.spyOn 等）を元に戻し、作成した一時ディレクトリを並列で削除する。
+  // splice(0) で配列を空にしつつ中身を取り出している。
   afterEach(async () => {
     vi.restoreAllMocks();
     await Promise.all(
@@ -912,6 +980,10 @@ describe('HTTP Managed Session store', () => {
     );
   });
 
+  // 【補足】CSI ファイル退役プロファイル（toolProfile: 'csi-files-retirement/1'）の定義で
+  // セッションを作成し、LocalManagedSessionAuthority を開いてアクティベーションを install するまでを
+  // 行う起動ヘルパー。ライター・リースは 1000ms と短くし、リース失効系のテストを組みやすくしている。
+  // fetchFn を差し替えると、特定ルートの応答を握りつぶす・遅らせるなどの障害注入ができる。
   async function bootOriginalCsiAuthority(
     server: FakeManagedSessionStore,
     fetchFn = server.fetch,
@@ -955,6 +1027,10 @@ describe('HTTP Managed Session store', () => {
     return { stores, authority, journal };
   }
 
+  // 【補足】サーバーが activationLeaseRenewal 能力を持つ場合、アクティベーション更新は
+  // ジャーナルへのコミットではなく /writers:renew に同乗する「コンパクト更新」になる。
+  // 100 回更新してもコミット数・committedSequence が増えない（アイドル時のジャーナル肥大を防ぐ）こと、
+  // 再オープンしたオーソリティにも最新のアクティベーション状態が復元されることを検証。
   it('bounds idle activation renewal journal growth', async () => {
     const server = new FakeManagedSessionStore();
     server.activationLeaseRenewal = true;
@@ -987,6 +1063,9 @@ describe('HTTP Managed Session store', () => {
     }
   });
 
+  // 【補足】コンパクト更新の応答（acknowledgement）が失われると結果不明（AppendUnsettledError）になるが、
+  // 次の更新呼び出しでサーバー側の状態を突き合わせて決着（settle）させ、renewalSeq が二重に進まず 1 のまま
+  // 正しく返り、書き込み停止にもならないことを検証。
   it('returns the settled active compact renewal after a lost acknowledgement', async () => {
     const server = new FakeManagedSessionStore();
     server.activationLeaseRenewal = true;
@@ -1031,6 +1110,9 @@ describe('HTTP Managed Session store', () => {
     }
   });
 
+  // 【補足】応答喪失で未決着のコンパクト更新が残ったまま releaseActivation() を呼んだ場合、
+  // 先にその更新を決着させ、release イベントにはサーバーが実際に延長した expiresAt が記録されることを検証。
+  // 決着前の古い有効期限で release を書くと、整合しない履歴になるため。
   it('settles a compact renewal with a lost acknowledgement before releasing the activation', async () => {
     const server = new FakeManagedSessionStore();
     server.activationLeaseRenewal = true;
@@ -1076,6 +1158,9 @@ describe('HTTP Managed Session store', () => {
     }
   });
 
+  // 【補足】ヘッドが返すアクティベーション・リースは、ジャーナル全体を読んだときだけ適用され
+  // （maxBytes で途中までしか読まない prefix 読み取りでは renewalSeq 0 のまま）、
+  // 別の activationId を名乗るリースが返ってきたら衝突として読み取りを拒否することを検証。
   it('refuses a restored compact lease for a different activation or a journal prefix', async () => {
     const server = new FakeManagedSessionStore();
     server.activationLeaseRenewal = true;
@@ -1104,6 +1189,8 @@ describe('HTTP Managed Session store', () => {
   it.each([
     'workspace_lifecycle_admission_closed',
     'workspace_lifecycle_claim_fenced',
+    // 【補足】ワークスペースのライフサイクル操作（受付終了・クレームによるフェンス）による 409 は
+    // 「ロールバック可能な非コミット」であり、書き込み停止や封印をせず、解除後の再試行で更新できることを検証。
   ])('keeps compact renewal writable after rollbackable %s', async (code) => {
     const server = new FakeManagedSessionStore();
     server.activationLeaseRenewal = true;
@@ -1138,6 +1225,9 @@ describe('HTTP Managed Session store', () => {
     }
   });
 
+  // 【補足】更新リクエスト送信中にリースが失効した（時刻を 300_001ms 進めて 409 を返す）場合、
+  // その回は未決着エラーになるが、次の更新でライターを再取得（reacquire）して続行でき、
+  // 封印もされないことを検証。Date.now を spyOn で差し替えて時刻を制御している。
   it('reacquires a compact renewal lease that expires while the request is in flight', async () => {
     const server = new FakeManagedSessionStore();
     server.activationLeaseRenewal = true;
@@ -1186,6 +1276,13 @@ describe('HTTP Managed Session store', () => {
   // trip. A seal that starts inside that window must wait for the acquire
   // and seal the grant handed back, instead of reading the gap as "never
   // held a writer" and leaving the late lease live.
+  //
+  // 日本語
+  // reacquireWriter は /writers:acquire の往復の間ずっとグラントを空にしている。
+  // その間に始まった seal（封印）は、空白を「一度もライターを持たなかった」と解釈して遅れて届く
+  // リースを生きたまま放置するのではなく、acquire の完了を待ち、返ってきたグラントを封印しなければならない。
+  // 【補足】このテストは acquire を保留（hold）させた状態で close() を呼び、acquire を解放した後に
+  // 遅れたグラントが封印されることを確認する。
   it('holds a close open until the deferred acquire answers, then seals the late grant', async () => {
     vi.useFakeTimers();
     const rig = await bootWithHeldRenewalAnswer({ holdAcquires: true });
@@ -1198,6 +1295,7 @@ describe('HTTP Managed Session store', () => {
       expect(rig.reacquire).toHaveBeenCalledTimes(1);
       expect(rig.observed.acquiresAfterBoot).toBe(1);
       // The parked acquire owns the grant-less window.
+      // 保留中の acquire が「グラントの無い時間帯」を占有している。
       expect(rig.grant()).toBeUndefined();
       let closed = false;
       closing = rig.stores.close().then(() => {
@@ -1226,6 +1324,12 @@ describe('HTTP Managed Session store', () => {
   // stopped. Sealing it is refused locally, so `reacquireWriter` restores the
   // expired grant it replaced: nothing adopts the late grant, and the next
   // renewal must not be scheduled against it.
+  //
+  // 日本語
+  // stopLocal() は acquire の往復の間ずっとクライアントを開いたまま待つため、待っていた遅いグラントは
+  // すでに停止したクライアントに届く。その封印はローカルで拒否されるので、`reacquireWriter` は
+  // 置き換え前の失効済みグラントを元に戻す。遅いグラントを採用するものは無く、次の更新をそれに対して
+  // スケジュールしてはならない。
   it('holds a local stop open until the deferred acquire answers and does not resume renewal', async () => {
     vi.useFakeTimers();
     const rig = await bootWithHeldRenewalAnswer({ holdAcquires: true });
@@ -1238,6 +1342,9 @@ describe('HTTP Managed Session store', () => {
       // microtask queue before the `finally` handler is attached. Attach one
       // now so the rejection is never unhandled; the assertions below still
       // read the settled promise.
+      // 下の stop がこの更新を reject させるが、フェイクタイマーは `finally` のハンドラーが付く前に
+      // マイクロタスクキューを流してしまう。未処理の reject（unhandled rejection）にならないよう、
+      // ここで先に catch を付けておく。下のアサーションは決着済みの Promise をそのまま読む。
       void renewal.catch(() => undefined);
       await vi.advanceTimersByTimeAsync(0);
       expect(rig.observed.acquiresAfterBoot).toBe(1);
@@ -1247,6 +1354,7 @@ describe('HTTP Managed Session store', () => {
       });
       await vi.advanceTimersByTimeAsync(0);
       // The stop does not resolve before the parked acquire does.
+      // 保留中の acquire が完了するまで stop は完了しない。
       expect(stopped).toBe(false);
       const sealsWhileWaiting = rig.server.sealCount;
       const renewalsWhileWaiting = rig.observed.ordinaryRenewals;
@@ -1255,6 +1363,8 @@ describe('HTTP Managed Session store', () => {
       expect(stopped).toBe(true);
       // A locally stopped client seals nothing: stopLocal is a local close,
       // and the lease it waited for is left to lapse on the Store.
+      // ローカルで停止したクライアントは何も封印しない。stopLocal はローカルな close であり、
+      // 待っていたリースは Store 上で自然に失効するのに任せる。
       expect(rig.server.sealCount).toBe(sealsWhileWaiting);
       await expect(renewal).rejects.toThrow('locally stopped');
       // The expired grant is back, not a writer-less client: the late grant
@@ -1262,9 +1372,14 @@ describe('HTTP Managed Session store', () => {
       // refused it locally and `reacquireWriter`'s catch restored the grant
       // it replaced. That is why the lease below is `bootLeaseUntil` and not
       // the late grant's `bootLeaseUntil + 300_001`.
+      // 戻っているのは失効済みグラントであり、ライター無しのクライアントではない。遅いグラントは
+      // その間に停止したクライアントのために取得されたので、`sealGrant()` がローカルで拒否し、
+      // `reacquireWriter` の catch が置き換え前のグラントを復元した。だから下のリースは
+      // 遅いグラントの `bootLeaseUntil + 300_001` ではなく `bootLeaseUntil` になる。
       expect(rig.grant()?.leaseUntil).toBe(rig.observed.bootLeaseUntil);
       // No renewal timer survives the stop, so the late grant is not kept
       // alive.
+      // stop 後に生き残る更新タイマーは無いので、遅いグラントが延命されることもない。
       await vi.advanceTimersByTimeAsync(rig.observed.bootLeaseUntil);
       expect(rig.observed.ordinaryRenewals).toBe(renewalsWhileWaiting);
     } finally {
@@ -1283,6 +1398,13 @@ describe('HTTP Managed Session store', () => {
   // minted. Nor may the refusal be permanent: once the acquire answers, the
   // client holds its grant and the join must report the real reason the late
   // grant cannot retire instead of the stale "unresolved authority".
+  //
+  // 日本語
+  // acquire が保留中の間、joinOriginalCsiWriter は拒否する。join は更新タイマーを止めて現在の更新に
+  // 合流するので、合流していないライターを返すと、退役（retirement）処理がまだ発行途中のリースを
+  // フェンスしてしまう。かといって拒否が永続してもいけない。acquire が応答すればクライアントは
+  // グラントを持つので、join は古い「unresolved authority」ではなく、遅いグラントが退役できない
+  // 本当の理由を報告しなければならない。
   it('refuses the original CSI writer join while a deferred acquire is in flight', async () => {
     vi.useFakeTimers();
     const rig = await bootWithHeldRenewalAnswer({ holdAcquires: true });
@@ -1301,6 +1423,9 @@ describe('HTTP Managed Session store', () => {
       // holds a grant retirement cannot prepare. Asserting the re-join
       // rejects on that reason proves the refusal above did not latch a
       // permanently poisoned join.
+      // 遅れた acquire がライター世代を上げたので、クライアントは退役準備のできないグラントを持つ。
+      // 再 join がその理由で reject されることを確認すれば、上の拒否が join を恒久的に壊れた状態に
+      // 固定（latch）していないことの証明になる。
       await expect(rig.stores.csiRetirement.joinWriter()).rejects.toThrow(
         'original CSI writer cannot prepare retirement',
       );
@@ -1317,6 +1442,9 @@ describe('HTTP Managed Session store', () => {
   // A failed re-acquisition must put the expired grant back: dropping it
   // would turn the next settlement into a writer-less client that fences a
   // log the Store never actually took away.
+  // 再取得に失敗したら失効済みグラントを戻さなければならない。捨ててしまうと、次の決着処理が
+  // ライター無しのクライアントとなり、Store が実際には取り上げていないログをフェンス（締め出し）してしまう。
+  // 【補足】acquire を 409 で拒否させ、エラーが呼び出し元に届くこととグラントの復元を確認する。
   it('restores the expired grant and surfaces the failure when the acquire is refused', async () => {
     vi.useFakeTimers();
     const rig = await bootWithHeldRenewalAnswer({ holdAcquires: false });
@@ -1343,6 +1471,7 @@ describe('HTTP Managed Session store', () => {
       ).rejects.toBeInstanceOf(ManagedSessionStoreHttpError);
       expect(rig.observed.acquiresAfterBoot).toBe(1);
       // The expired grant is back, not a writer-less client.
+      // 戻っているのは失効済みグラントであり、ライター無しのクライアントではない。
       expect(rig.grant()?.leaseUntil).toBe(rig.observed.bootLeaseUntil);
     } finally {
       rig.release();
@@ -1363,6 +1492,18 @@ describe('HTTP Managed Session store', () => {
   // retries. With fenceActivationRenewal, activation renewals after boot
   // meet the lifecycle claim fence without reaching the Store; acquires and
   // ordinary renewals are not fenced.
+  //
+  // 日本語
+  // 起動後の通常のリース更新は Store で処理されるが、その応答を release() まで保留するライターを起動する。
+  // refuseRenewal を指定すると保留される応答は拒否になり、リクエストは Store に届かない。拒否は
+  // 409 writer conflict、または refusalStatus を指定した場合はそのステータスの「Store 利用不可」になる。
+  // Store が付与したリースを記録し、起動後にクライアントが送る通常更新と acquire の回数を数え、
+  // オプションで acquire も保留する。さらにクライアントが仕掛けた更新タイマーの数と、そのうち
+  // リトライであるものを数える。fenceActivationRenewal を指定すると、起動後のアクティベーション更新は
+  // Store に届かずライフサイクル・クレームのフェンスに当たる（acquire と通常更新はフェンスされない）。
+  // 【補足】戻り値の「rig（試験装置）」には、内部のグラント・タイマーを覗く関数、保留を解除する
+  // release() / releaseAcquire()、観測値 observed、reacquireWriter のスパイなどが入っている。
+  // Promise の resolve 関数を外に持ち出して「ゲート」として使うのは、非同期の進行を手動で制御する定石。
   async function bootWithHeldRenewalAnswer(options: {
     holdAcquires: boolean;
     refuseRenewal?: boolean;
@@ -1454,6 +1595,11 @@ describe('HTTP Managed Session store', () => {
     // only way to see that the lapse was handled while the answer was held,
     // and reading its grant and timer the only way to see which grant object
     // it holds and whether a renewal is armed.
+    // クライアントはジャーナルストアの素のフィールドなので、応答保留中に失効が処理されたことを
+    // 見るにはスパイするしかない。また、どのグラントオブジェクトを保持しているか、更新が仕掛けられて
+    // いるかを知るには、そのグラントとタイマーを直接読むしかない。
+    // 【補足】`as unknown as {...}` は型を無理やり付け替える二段キャストで、private 相当の内部
+    // フィールドにテストから触るための手段（Java のリフレクションに近い用途）。
     const client = (
       stores.journalStore as unknown as {
         client: {
@@ -1488,6 +1634,7 @@ describe('HTTP Managed Session store', () => {
       scheduleRenewal: (retrying?: boolean) => client.scheduleRenewal(retrying),
       // Runs once, synchronously, right after the next timer is armed and
       // before scheduleRenewal returns to the client.
+      // 次にタイマーが仕掛けられた直後、scheduleRenewal がクライアントへ戻る前に、同期的に 1 回だけ実行される。
       afterNextArm: (run: () => void) => {
         afterNextArm = run;
       },
@@ -1503,16 +1650,26 @@ describe('HTTP Managed Session store', () => {
   // the lapsed grant and reacquired the writer after that renewal answered,
   // dropping the fresh grant; while the acquire was held by the Store, every
   // lifecycle call failed locally with "writer is not active".
+  //
+  // 日本語
+  // HostedShellLifecycleRecoveryIT の spring-kill シナリオ: 通常のリース更新が送信中に、それが更新しようと
+  // していたグラントが失効した。アクティベーション更新は失効したグラントを見て、その更新が応答した後に
+  // ライターを再取得し、新しく更新されたグラントを捨ててしまった。acquire が Store に保留されている間、
+  // すべてのライフサイクル呼び出しがローカルで「writer is not active」として失敗していた。
+  // 【補足】修正後は、待っていた更新がリースを前に進めていればそのグラントを保持し、
+  // acquire を送らない（acquiresAfterBoot が 0）ことを検証する。
   it('keeps the grant an in-flight renewal refreshed instead of reacquiring the writer', async () => {
     vi.useFakeTimers();
     const rig = await bootWithHeldRenewalAnswer({ holdAcquires: true });
     let renewal: Promise<unknown> | undefined;
     try {
       // The scheduled ordinary renewal lands on the Store; its answer is held.
+      // スケジュールされた通常更新が Store に届く。その応答は保留される。
       await vi.advanceTimersByTimeAsync(500);
       expect(rig.server.renewCount).toBe(1);
       // The grant the client holds lapses while that answer is in flight,
       // but the lease the Store just renewed has not.
+      // 応答が届く前にクライアントが持つグラントは失効するが、Store が今更新したリースはまだ有効。
       vi.setSystemTime(rig.observed.bootLeaseUntil + 1);
       expect(rig.observed.renewedLeaseUntil).toBeGreaterThan(Date.now());
       renewal = rig.authority.renewActivation({ leaseDurationMs: 120_000 });
@@ -1535,6 +1692,8 @@ describe('HTTP Managed Session store', () => {
     }
   });
 
+  // 【補足】待っていた通常更新の応答が届いた時点で、そのリースも既に失効していた場合は、
+  // 保持せずに再取得（acquire 1 回）することを検証。上のテストと対になる境界ケース。
   it('still reacquires when the renewal it waited for answers with a lease already lapsed', async () => {
     vi.useFakeTimers();
     const rig = await bootWithHeldRenewalAnswer({ holdAcquires: false });
@@ -1548,6 +1707,8 @@ describe('HTTP Managed Session store', () => {
       expect(rig.reacquire).toHaveBeenCalledTimes(1);
       // By the time the held answer arrives, the lease the Store granted in
       // it has lapsed too (a lease ending now counts as lapsed).
+      // 保留された応答が届く頃には、その中で Store が与えたリースも失効している
+      // （ちょうど今終わるリースも失効扱い）。
       vi.setSystemTime(rig.observed.renewedLeaseUntil);
       rig.release();
       await renewal;
@@ -1562,6 +1723,9 @@ describe('HTTP Managed Session store', () => {
     }
   });
 
+  // 【補足】通常更新が拒否された場合、待機中に壁時計（wall clock）が巻き戻って失効グラントが
+  // 有効に見えても、拒否された更新はグラントを置き換えていないので再取得することを検証。
+  // 「今有効に見えるか」ではなく「更新でリースが前進したか」で判断する設計を確かめている。
   it('still reacquires after a refused renewal when the clock steps back during it', async () => {
     vi.useFakeTimers();
     const rig = await bootWithHeldRenewalAnswer({
@@ -1571,6 +1735,7 @@ describe('HTTP Managed Session store', () => {
     let renewal: Promise<unknown> | undefined;
     try {
       // The scheduled ordinary renewal is on its way to a refusal.
+      // スケジュールされた通常更新は拒否に向かっている。
       await vi.advanceTimersByTimeAsync(500);
       expect(rig.observed.refusedRenewals).toBe(1);
       vi.setSystemTime(rig.observed.bootLeaseUntil + 1);
@@ -1579,6 +1744,8 @@ describe('HTTP Managed Session store', () => {
       expect(rig.reacquire).toHaveBeenCalledTimes(1);
       // A wall-clock step back makes the lapsed grant look live again; the
       // refused renewal did not replace it, so it is still reacquired.
+      // 壁時計が巻き戻ると失効グラントが再び有効に見えるが、拒否された更新はそれを置き換えて
+      // いないので、やはり再取得される。
       vi.setSystemTime(rig.observed.bootLeaseUntil - 1000);
       rig.release();
       await renewal;
@@ -1593,6 +1760,8 @@ describe('HTTP Managed Session store', () => {
     }
   });
 
+  // 【補足】拒否待ちの間にジャーナル読み取りがグラントを作り直す（別オブジェクトだが同じ失効リース）
+  // ケースでも、オブジェクトの同一性ではなくリースの前進で判定し、再取得することを検証。
   it('still reacquires after a refused renewal when a journal read copies the lapsed lease into a new grant', async () => {
     vi.useFakeTimers();
     const rig = await bootWithHeldRenewalAnswer({
@@ -1614,6 +1783,10 @@ describe('HTTP Managed Session store', () => {
       // the lease moved forward tells it apart from a renewed grant. The step
       // leaves more than leaseDurationMs / 3 on that lease, so the read does
       // not renew, which would wait on the held refusal.
+      // 壁時計が巻き戻った後、拒否が保留されている間にジャーナル読み取りがグラントをヘッドに合わせて
+      // 再設定（re-baseline）する。これは失効リースを持つ新しいグラントオブジェクトで、今は有効に見える。
+      // 更新済みグラントと区別できるのは「リースが前進したか」のチェックだけ。巻き戻し幅はリースに
+      // leaseDurationMs / 3 より多くの残りを残すので、読み取りは更新を行わない（行うと保留中の拒否を待ってしまう）。
       vi.setSystemTime(rig.observed.bootLeaseUntil - 1000);
       await rig.journal.read();
       expect(rig.grant()).not.toBe(lapsed);
@@ -1636,6 +1809,14 @@ describe('HTTP Managed Session store', () => {
   // without reaching the Store. With 'unreadable' the Store seals but its
   // receipt names another writer generation, and with 'lost' the Store
   // seals but the answer never reaches the client.
+  //
+  // 日本語
+  // クライアントが送る seal をすべて保留する。answer(index) はその seal を Store に通す。
+  // ステータス（任意でコードも）を渡すと、Store に届けずにその seal を拒否する。
+  // 'unreadable' では Store は封印するが受領証が別のライター世代を名乗り、
+  // 'lost' では Store は封印するが応答がクライアントに届かない。
+  // 【補足】既存の fetch 実装（getMockImplementation）を serve として退避し、seal 以外はそれに委譲する
+  // デコレーター的な差し替え。Answer はユニオン型で、数値・オブジェクト・文字列リテラル・undefined を受け付ける。
   function holdSeals(server: FakeManagedSessionStore) {
     const serve = server.fetch.getMockImplementation()!;
     type Answer =
@@ -1695,6 +1876,15 @@ describe('HTTP Managed Session store', () => {
   // seal would reopen the Session behind the seal under a lease nobody
   // renews. A seal that has already answered is safe: acquireWriter refuses
   // a sealed client.
+  //
+  // 日本語
+  // ライフサイクルを持つ Hosted Session は、送信中のアクティベーション更新を待たずに close するため、
+  // その更新が失効リースを置き換えている間に seal が送信中ということがありうる。Store は封印された
+  // ヘッドに対する acquire で新しいライター世代を与えるので、seal の後に Store に届いた acquire は、
+  // 誰も更新しないリースの下で、封印の裏でセッションを再オープンしてしまう。既に応答済みの seal なら
+  // 安全（acquireWriter は封印済みクライアントを拒否する）。
+  // 【補足】このテストは、再取得の待機中に開始した seal が送信中の間は acquire を送らず、
+  // seal 完了後の更新は「already opened or sealed」で失敗することを検証する。
   it('does not reacquire the writer while a seal that started during its wait is in flight', async () => {
     vi.useFakeTimers();
     const rig = await bootWithHeldRenewalAnswer({
@@ -1735,6 +1925,7 @@ describe('HTTP Managed Session store', () => {
     }
   });
 
+  // 【補足】上と同様だが、seal（close）がアクティベーション更新より先に始まっているケース。
   it('does not reacquire the writer while a seal that started before it is in flight', async () => {
     vi.useFakeTimers();
     const rig = await bootWithHeldRenewalAnswer({ holdAcquires: false });
@@ -1744,6 +1935,8 @@ describe('HTTP Managed Session store', () => {
     try {
       // The lease lapses before the scheduled renewal runs, and the seal
       // is on its way when the activation renewal sees the lapse.
+      // スケジュールされた更新が走る前にリースが失効し、アクティベーション更新が失効に気づいた時点で
+      // seal は送信中になっている。
       vi.setSystemTime(rig.observed.bootLeaseUntil + 1);
       closing = rig.authority.close();
       renewal = rig.authority.renewActivation({ leaseDurationMs: 120_000 });
@@ -1769,6 +1962,8 @@ describe('HTTP Managed Session store', () => {
     }
   });
 
+  // 【補足】先の seal を待っている間に 2 つ目の seal が始まった場合、先の seal が拒否されても
+  // 2 つ目が決着するまで再取得を始めないことを検証。
   it('waits for a seal that starts while it waits on an earlier one', async () => {
     vi.useFakeTimers();
     const rig = await bootWithHeldRenewalAnswer({ holdAcquires: false });
@@ -1787,6 +1982,7 @@ describe('HTTP Managed Session store', () => {
       expect(seals.held()).toBe(2);
       // The Store refuses the first seal, which alone would let the
       // reacquire go ahead; the second is still on its way.
+      // Store は 1 つ目の seal を拒否する（それだけなら再取得を進めてよい）が、2 つ目はまだ送信中。
       seals.answer(0, {
         status: 409,
         code: 'workspace_lifecycle_claim_fenced',
@@ -1812,6 +2008,8 @@ describe('HTTP Managed Session store', () => {
     }
   });
 
+  // 【補足】最後に始まった seal だけでなく、送信中のすべての seal を待つことを検証。
+  // 後の seal が拒否されても、先の seal が応答喪失（'lost'）で終われば結果不明のまま再取得しない。
   it('waits for every seal in flight, not only the last one to start', async () => {
     vi.useFakeTimers();
     const rig = await bootWithHeldRenewalAnswer({ holdAcquires: false });
@@ -1828,6 +2026,7 @@ describe('HTTP Managed Session store', () => {
       expect(seals.held()).toBe(2);
       // The later seal is refused first, while the earlier one is still on
       // its way and then lands without an answer.
+      // 後の seal が先に拒否され、その間先の seal はまだ送信中で、その後応答なしで（Store には）着地する。
       seals.answer(1, {
         status: 409,
         code: 'workspace_lifecycle_claim_fenced',
@@ -1853,6 +2052,8 @@ describe('HTTP Managed Session store', () => {
     }
   });
 
+  // 【補足】Store が明確に拒否した seal は「封印されていない」と確定するので、
+  // セッションは使える状態のまま、失効リースを再取得で置き換えてよいことを検証。
   it('reacquires the writer after a seal the Store refused', async () => {
     vi.useFakeTimers();
     const rig = await bootWithHeldRenewalAnswer({ holdAcquires: false });
@@ -1869,6 +2070,8 @@ describe('HTTP Managed Session store', () => {
       // A refusal says this seal did not land, so the Session stays usable
       // and the lapsed lease is replaced. (The fake Store does not fence the
       // acquire that follows the way a lifecycle claim would.)
+      // 拒否はこの seal が着地しなかったことを意味するので、セッションは使えるままで、失効リースは
+      // 置き換えられる。（偽 Store は、ライフサイクル・クレームのように後続の acquire をフェンスはしない。）
       seals.answer(0, {
         status: 409,
         code: 'workspace_lifecycle_claim_fenced',
@@ -1889,6 +2092,9 @@ describe('HTTP Managed Session store', () => {
     }
   });
 
+  // 【補足】seal が拒否以外（5xx・429・応答喪失）で失敗した場合は封印されたか不明なので、
+  // 更新は未決着エラーで止まり再取得しないこと、後の close() で同じ世代のまま封印をやり直せることを検証。
+  // `as const` で配列要素をリテラル型（503 | 500 | 429 | 'lost'）として扱わせている。
   it.each([503, 500, 429, 'lost'] as const)(
     'stays unsettled without reacquiring after a seal that failed without a refusal (%s)',
     async (failure) => {
@@ -1905,6 +2111,8 @@ describe('HTTP Managed Session store', () => {
         expect(seals.held()).toBe(1);
         // Without a refusal it stays open whether the Store sealed the head,
         // so an acquire could reopen the Session behind a seal that landed.
+        // 拒否でない限り Store がヘッドを封印したかどうかは未確定なので、acquire すると着地済みの
+        // seal の裏でセッションを再オープンしてしまう恐れがある。
         seals.answer(0, failure);
         await expect(closing).rejects.toThrow();
         await expect(renewal).rejects.toBeInstanceOf(
@@ -1912,6 +2120,7 @@ describe('HTTP Managed Session store', () => {
         );
         expect(rig.observed.acquiresAfterBoot).toBe(0);
         // A later close seals the head with the same writer generation.
+        // 後の close が同じライター世代でヘッドを封印する。
         const retry = rig.authority.close();
         await vi.advanceTimersByTimeAsync(0);
         expect(seals.held()).toBe(2);
@@ -1930,6 +2139,8 @@ describe('HTTP Managed Session store', () => {
     },
   );
 
+  // 【補足】seal の受領証が別世代を名乗るなど読めない場合も「封印されていない」とは言えないので、
+  // 未決着のまま再取得しないことを検証。
   it('stays unsettled without reacquiring after a seal whose answer could not be read', async () => {
     vi.useFakeTimers();
     const rig = await bootWithHeldRenewalAnswer({ holdAcquires: false });
@@ -1944,6 +2155,8 @@ describe('HTTP Managed Session store', () => {
       expect(seals.held()).toBe(1);
       // The Store sealed the head, but the client cannot read that from the
       // receipt; only a refusal from the Store says nothing was sealed.
+      // Store はヘッドを封印したが、クライアントは受領証からそれを読み取れない。
+      // 「何も封印されていない」と言えるのは Store からの拒否だけ。
       seals.answer(0, 'unreadable');
       await expect(closing).rejects.toThrow(
         'seal receipt does not match the active writer.',
@@ -1964,6 +2177,8 @@ describe('HTTP Managed Session store', () => {
     }
   });
 
+  // 【補足】不明確に失敗した seal の後、再度の seal に writer conflict（409）が返れば、ヘッドは既に
+  // この世代を離れていると確定するので、再取得してよいことを検証。
   it('reacquires the writer once a writer conflict answers a seal after one that failed without a refusal', async () => {
     vi.useFakeTimers();
     const rig = await bootWithHeldRenewalAnswer({ holdAcquires: false });
@@ -1984,6 +2199,9 @@ describe('HTTP Managed Session store', () => {
       // so the head has left this writer generation, no seal of it can still
       // decide the Session, and the lapsed lease can be replaced. (The Java Store answers one only once the head has
       // moved past this generation; the fake Store answers what it is told.)
+      // writer conflict は、Store が着地済みの seal をリプレイした後に返るので、ヘッドはこのライター世代を
+      // 離れており、この世代のどの seal ももはやセッションの行方を決められない。よって失効リースは置き換えてよい。
+      // （Java の Store はヘッドがこの世代を越えて初めてこれを返す。偽 Store は指示されたとおりに返すだけ。）
       closing = rig.authority.close();
       await vi.advanceTimersByTimeAsync(0);
       expect(seals.held()).toBe(2);
@@ -2004,6 +2222,8 @@ describe('HTTP Managed Session store', () => {
     }
   });
 
+  // 【補足】上と対照的に、2 回目の seal をライフサイクル・ゲート（claim_fenced）が拒否した場合は、
+  // 1 回目の seal の成否について何も分からないので、未決着のまま再取得しないことを検証。
   it('stays unsettled when a gate refuses the seal after one that failed without a refusal', async () => {
     vi.useFakeTimers();
     const rig = await bootWithHeldRenewalAnswer({ holdAcquires: false });
@@ -2022,6 +2242,8 @@ describe('HTTP Managed Session store', () => {
       );
       // A lifecycle fence refuses before the Store would replay a seal that
       // landed, so it says nothing about the first one.
+      // ライフサイクルのフェンスは、Store が着地済みの seal をリプレイするより前に拒否するので、
+      // 1 つ目の seal については何も教えてくれない。
       closing = rig.authority.close();
       await vi.advanceTimersByTimeAsync(0);
       expect(seals.held()).toBe(2);
@@ -2045,6 +2267,8 @@ describe('HTTP Managed Session store', () => {
     }
   });
 
+  // 【補足】いずれかの seal が成功応答した時点でクライアントは封印済みとなり、その後に先の seal が
+  // 失敗しても再取得はしない（更新は「already opened or sealed」）ことを検証。
   it('refuses to reacquire once a seal answered, even if an earlier seal fails afterwards', async () => {
     vi.useFakeTimers();
     const rig = await bootWithHeldRenewalAnswer({ holdAcquires: false });
@@ -2063,6 +2287,7 @@ describe('HTTP Managed Session store', () => {
       await secondClose;
       // The earlier seal fails without a definite answer only after the
       // client is sealed, which already settles the writer's end.
+      // 先の seal が明確な応答なしに失敗するのはクライアントが封印された後であり、ライターの終了は既に確定している。
       seals.answer(0, 503);
       await expect(firstClose).rejects.toThrow();
       await expect(renewal).rejects.toThrow(
@@ -2087,6 +2312,12 @@ describe('HTTP Managed Session store', () => {
   // timer armed, as it does for a grant whose lease never lapsed. A real
   // claim would also fence the ordinary renewals; the case only looks at
   // whether the client sends the next one.
+  //
+  // 日本語
+  // reacquireWriter は待機前に更新タイマーを止める。グラントを保持する場合、タイマーを再設定したのは
+  // それをリフレッシュした更新だけ。その後ライフサイクル・クレームにフェンスされたアクティベーション更新は、
+  // リースが一度も失効しなかったグラントの場合と同じく、タイマーを仕掛けたままにしなければならない。
+  // 本物のクレームなら通常更新もフェンスするが、このケースはクライアントが次の更新を送るかだけを見る。
   it('keeps renewing the kept grant after the activation renewal meets the claim fence', async () => {
     vi.useFakeTimers();
     const rig = await bootWithHeldRenewalAnswer({
@@ -2109,6 +2340,8 @@ describe('HTTP Managed Session store', () => {
       expect(rig.grant()?.leaseUntil).toBe(rig.observed.renewedLeaseUntil);
       // Nothing renewed on the way, so the next renewal can only come from
       // the timer, and it has to go out before the kept lease ends.
+      // 途中で何も更新していないので、次の更新はタイマーからしか来ない。そしてそれは保持したリースが
+      // 終わる前に送られなければならない。
       expect(rig.observed.ordinaryRenewals).toBe(1);
       await vi.advanceTimersByTimeAsync(
         rig.observed.renewedLeaseUntil - Date.now() - 1,
@@ -2129,6 +2362,15 @@ describe('HTTP Managed Session store', () => {
   // grant, and its requireGrant() would throw out of the timer callback as
   // an uncaught exception. Once the acquire and the activation renewal have
   // answered, a timer is armed again.
+  //
+  // 日本語
+  // reacquireWriter は Store が保留している acquire のためにグラントを捨てており、待機中にタイマーが
+  // 最大 500ms 先に再設定されている。acquire が応答するまで、どの更新も仕掛けられたり発火したりしては
+  // ならない。renewWriter() はグラントを見つけられず、その requireGrant() がタイマーのコールバックから
+  // 捕捉されない例外（uncaught exception）として投げてしまうため。acquire とアクティベーション更新が
+  // 応答した後は、再びタイマーが仕掛けられる。
+  // 【補足】下の 3 つのテストで共通に使うアサーション・ヘルパー。
+  // `Awaited<ReturnType<typeof f>>` は「async 関数 f の戻り値 Promise の中身の型」を取り出す型演算。
   async function expectNoRenewalWhileAcquireHeld(
     rig: Awaited<ReturnType<typeof bootWithHeldRenewalAnswer>>,
     renewal: Promise<unknown>,
@@ -2139,6 +2381,8 @@ describe('HTTP Managed Session store', () => {
     // A renewal asked for now must not arm either. One that the timer
     // joined after a lifecycle authority change can fail only after the
     // drop, and its transient-error handler then asks for a retry.
+    // 今要求された更新も仕掛けてはならない。ライフサイクル・オーソリティの変更後にタイマーが合流した更新は、
+    // グラントが捨てられた後に初めて失敗しうるもので、その一時エラーハンドラーがリトライを要求してくる。
     rig.scheduleRenewal(true);
     expect(rig.renewTimer()).toBeUndefined();
     const timerError = await vi.advanceTimersByTimeAsync(600).then(
@@ -2152,6 +2396,8 @@ describe('HTTP Managed Session store', () => {
     expect(rig.renewTimer()).toBeDefined();
   }
 
+  // 【補足】503 による更新リトライが仕掛けられた後に再取得へ進むケースで、acquire 保留中に
+  // タイマーが残らない（＝グラント無しでの更新による例外が起きない）ことを検証。
   it('leaves no renewal timer armed while the acquire that replaces a lapsed grant is held, after a renewal retry was armed', async () => {
     vi.useFakeTimers();
     const rig = await bootWithHeldRenewalAnswer({
@@ -2174,6 +2420,11 @@ describe('HTTP Managed Session store', () => {
       // grant is still dropped for an acquire. The fake Store's 300 s leases
       // put the clock far past the request's own 30 s retry budget, so the
       // request gives up on the 503 at once instead of retrying it.
+      // この更新はタイマーが開始したものなので、503 は reacquireWriter が再開する前にリトライを予約する。
+      // 壁時計が巻き戻ると失効リースが有効に見えるので、そのリトライは 500ms 先に仕掛けられる
+      // （リース残り 1000ms から 500 を引いた値）。拒否はリースを前進させていないので、グラントはやはり
+      // acquire のために捨てられる。偽 Store のリースは 300 秒なので時計はリクエスト自身の 30 秒の
+      // リトライ予算をはるかに超えており、リクエストは 503 をリトライせず即座に諦める。
       vi.setSystemTime(rig.observed.bootLeaseUntil - 1000);
       rig.release();
       await vi.advanceTimersByTimeAsync(0);
@@ -2189,6 +2440,8 @@ describe('HTTP Managed Session store', () => {
     }
   });
 
+  // 【補足】更新は成功したが、返ってきたリースが失効済みリースより前に終わる（前進していない）ケースで、
+  // 同様に acquire 保留中にタイマーが残らないことを検証。
   it('leaves no renewal timer armed while the acquire that replaces a lapsed grant is held, after a renewal answered with an earlier lease', async () => {
     vi.useFakeTimers();
     const rig = await bootWithHeldRenewalAnswer({ holdAcquires: true });
@@ -2199,6 +2452,9 @@ describe('HTTP Managed Session store', () => {
       // boot lease; its answer is held. (A real Store keeps the later of the
       // two and answers with the boot lease itself. Either way the lease
       // does not move past the lapsed one.)
+      // スケジュールされた更新の直前に壁時計が 1 秒巻き戻るので、偽 Store は起動時リースより前に終わる
+      // リースへ更新し、その応答は保留される。（本物の Store は両者の遅い方を保持し、起動時リースそのものを
+      // 返す。どちらにせよリースは失効済みリースを越えて前進しない。）
       vi.setSystemTime(Date.now() - 1000);
       await vi.advanceTimersByTimeAsync(500);
       expect(rig.server.renewCount).toBe(1);
@@ -2213,6 +2469,9 @@ describe('HTTP Managed Session store', () => {
       // answer arrives, so the renewal arms the next one, 500 ms out (1000
       // ms left on the lease, less 500). That lease did not move past the
       // lapsed one, so the grant is still dropped for an acquire.
+      // もう一度巻き戻すと、応答が届いた時点で更新後リースが有効に見えるので、更新処理は次の更新を
+      // 500ms 先に仕掛ける（リース残り 1000ms から 500 を引いた値）。そのリースは失効済みリースを越えて
+      // いないので、グラントはやはり acquire のために捨てられる。
       vi.setSystemTime(rig.observed.renewedLeaseUntil - 1000);
       const armedBefore = rig.armed.timers;
       rig.release();
@@ -9974,6 +10233,19 @@ describe('HTTP Managed Session store', () => {
   });
 });
 
+// 【補足】FakeManagedSessionStore: Java 製の Managed Session Store（バックエンド）の振る舞いを
+// メモリ上で再現するテスト用の偽サーバー。テストは createHttpManagedSessionStores() に
+// `fetchFn: server.fetch` を渡し、本物の HTTP 通信の代わりにこのクラスへリクエストを流す。
+// - 対応ルート: /writers:acquire（ライター取得）, /writers:renew（リース更新）,
+//   /writers:seal（封印）, /restore（ヘッド読み取り）, /recovery:block, /transactions（ページ読み取り）,
+//   /transactions:commit(-v2)（コミット）, /resources:allocate・:upload・:finalize（OSS 外部化）,
+//   /resources/{id}（リソース読み取り）。
+// - 各フラグ（activationLeaseRenewal, wakeDispatch, actionParking など）はグラント（grant）応答に
+//   載せる「能力（capability）」で、テストごとに true にしてクライアントの分岐を切り替える。
+// - headOverrides / pageOverrides / receiptOverrides は応答の一部を上書きし、改ざん・不整合な
+//   サーバー応答に対するクライアントの検証（fail closed）を試すために使う。
+// - commits / sealBodies / recoveryBlocks / renewCount などは送信内容の記録で、アサーションに使う。
+// Java の ArrayList を公開フィールドにしたテスト用スパイに近い役割。
 class FakeManagedSessionStore {
   activationLeaseRenewal = false;
   wakeDispatch = false;
@@ -10001,11 +10273,16 @@ class FakeManagedSessionStore {
     this.resources.delete(ref.resourceId);
   }
 
-  /** The stored transaction records, for a test that rebuilds a page. */
+  /** The stored transaction records, for a test that rebuilds a page. （保存済みトランザクションのレコード。ページを組み直すテストで使う） */
   get storedTransactions(): ReadonlyArray<Record<string, unknown>> {
     return this.transactions;
   }
 
+  // 【補足】偽サーバーの入口。vi.fn でラップしているので、テスト側は
+  // `server.fetch.mock.calls` で送られたリクエストを後から検査できる。
+  // 先頭でテナント ID・ライタートークン・Accept ヘッダーを毎回 expect しており、
+  // クライアントがどのルートでも認証ヘッダーを付け忘れないことも同時に検証している。
+  // その後 URL のセッション以降の部分（suffix）でルートを振り分ける。
   readonly fetch = vi.fn<typeof fetch>(async (input, init) => {
     const url = new URL(requestUrl(input));
     const headers = new Headers(init?.headers);
@@ -10031,6 +10308,11 @@ class FakeManagedSessionStore {
       // same-credential acquire while the lease is live
       // (ManagedSessionStore.acquireWriter's replay branch); only a lapsed
       // lease or a sealed head bumps the generation.
+      //
+      // 日本語
+      // 本物のバックエンドは、リースが有効な間に同じ資格情報で acquire されると同じライター世代
+      // （writer generation）を再発行する（ManagedSessionStore.acquireWriter の replay 分岐）。
+      // 世代が上がるのは、リースが失効しているか、ヘッドが封印（sealed）されている場合だけ。
       if (
         this.state === 'ACTIVE' &&
         Date.now() < this.leaseUntil &&
@@ -10052,6 +10334,14 @@ class FakeManagedSessionStore {
       // The real backend refuses to renew a lapsed lease
       // (ManagedSessionStore.requireWriter with requireUnexpired); the seal
       // endpoint below intentionally keeps accepting one.
+      //
+      // 日本語
+      // 本物のバックエンドは失効したリースの更新を拒否する
+      // （ManagedSessionStore.requireWriter の requireUnexpired）。一方、下の seal エンドポイントは
+      // 意図的に失効リースでも受け付け続ける。
+      // 【補足】activation 付きの更新は「アクティベーション・リース」も延長する。ジャーナル全体を
+      // scanManagedSessionJournal で読み直して現在のアクティベーション状態と照合し、
+      // activationId / epoch / renewalSeq（直前と同じか +1 のみ許可）が合わなければ 409 を返す。
       if (Date.now() >= this.leaseUntil) {
         return jsonResponse(
           {
@@ -10124,6 +10414,8 @@ class FakeManagedSessionStore {
       }
       return jsonResponse(this.grant());
     }
+    // 【補足】seal はライターの終了（セッションの封印）。sealFailuresRemaining が残っている間は
+    // 500 を返し、封印失敗時のクライアントの挙動をテストできるようにしている。
     if (suffix === '/writers:seal') {
       this.sealCount++;
       this.sealBodies.push(
@@ -10177,6 +10469,7 @@ class FakeManagedSessionStore {
         replayed: false,
       });
     }
+    // 【補足】ジャーナルのページ読み取り。afterRevision 以降を limit 件返す（ページング）。
     if (suffix === '/transactions') {
       this.transactionReads++;
       const after = Number(url.searchParams.get('afterRevision') ?? 0);
@@ -10193,6 +10486,9 @@ class FakeManagedSessionStore {
       suffix === '/transactions:commit' ||
       suffix === '/transactions:commit-v2'
     ) {
+      // 【補足】コミット処理: (1) 同梱リソースを保存（bytesBase64 が無いものは既存であることを要求し、
+      // 無ければ 409 managed_session_resource_missing）、(2) トランザクションを 1 件追記して
+      // journalRevision を進め、(3) ヘッド（committedSequence / lastCommitDigest）を更新して受領証を返す。
       const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
       this.commits.push(body);
       const resources = body['resources'] as Array<Record<string, unknown>>;
@@ -10265,6 +10561,8 @@ class FakeManagedSessionStore {
         ...this.receiptOverrides,
       });
     }
+    // 【補足】インライン上限を超える大きなリソースの「外部化（externalize）」は
+    // allocate（枠の確保）→ upload（バイト送信）→ finalize（確定）の 3 段階で行う。
     if (suffix === '/resources:allocate') {
       const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
       if (!this.externalizeGrant(url, body))
@@ -10309,6 +10607,8 @@ class FakeManagedSessionStore {
           : undefined;
       // The re-encode round trip rejects blank, padded or non-base64 bodies
       // without a regex that could overflow on multi-megabyte payloads.
+      // デコード→再エンコードの往復比較により、空・パディング不正・非 base64 の本文を拒否する。
+      // 数 MB のペイロードで（バックトラック等により）破綻しうる正規表現を使わずに済む。
       if (
         bytes === undefined ||
         bytes.toString('base64') !== encoded ||
@@ -10386,6 +10686,8 @@ class FakeManagedSessionStore {
     );
   });
 
+  // 【補足】初期状態は SEALED（誰もライターを持っていない）。最初の acquire で ACTIVE・世代 1 になる。
+  // TypeScript ではフィールド宣言の位置は自由で、Java と同様にコンストラクター前に初期化される。
   state = 'SEALED';
   replayedGrants = 0;
   private writerGeneration = 0;
@@ -10420,6 +10722,8 @@ class FakeManagedSessionStore {
 
   // The externalize routes carry the writer identity in the allocate body
   // and in the upload/finalize query; both must match the live grant.
+  // 外部化ルートは、allocate では本文に、upload/finalize ではクエリ文字列にライター識別情報を載せる。
+  // どちらも現在有効なグラント（ワークスペース・ライター ID・世代）と一致しなければならない。
   private externalizeGrant(url: URL, body?: Record<string, unknown>): boolean {
     const identity = body ?? Object.fromEntries(url.searchParams);
     return (
@@ -10430,6 +10734,8 @@ class FakeManagedSessionStore {
     );
   }
 
+  // 【補足】acquire / renew の応答本文（グラント）を組み立てる。能力フラグは true のときだけ
+  // スプレッド構文 `...(cond ? {k: true} : {})` で載せ、古いサーバー（フィールド無し）を模している。
   private grant(): Record<string, unknown> {
     return {
       activationLeaseRenewal: this.activationLeaseRenewal,
@@ -10463,6 +10769,16 @@ class FakeManagedSessionStore {
 // each event after it. A ref-shaped value in a free-form json position (like
 // a cancel target) is deliberately not declared — a harvester widened to
 // collect it changes what the writer ships, and this oracle moves with it.
+//
+// 日本語
+// 「宣言された参照（declared refs）」は形からの推測ではなく、ライターの契約そのもの。
+// genesis コミットではヘッダー自身のフィールド、それ以降は各イベントのスキーマで宣言された位置が対象。
+// 自由形式の json 位置にある参照っぽい値（キャンセル対象など）は意図的に宣言扱いしない。
+// 収集器（harvester）がそれまで集めるように広げられると、ライターが送るものが変わり、
+// この判定関数（オラクル）もそれに合わせて動く。
+// 【補足】base64 のトランザクション本文を JSONL として 1 行ずつ解析し、ヘッダー/イベントが
+// 参照するリソース（ManagedSessionDurableRef）を列挙する。コミットの resources に必要な参照が
+// すべて含まれているかを検証するテストで使う。
 function refsDeclaredBy(recordBytesBase64: string): ManagedSessionDurableRef[] {
   const refs: ManagedSessionDurableRef[] = [];
   for (const line of Buffer.from(recordBytesBase64, 'base64')
@@ -10487,6 +10803,8 @@ function refsDeclaredBy(recordBytesBase64: string): ManagedSessionDurableRef[] {
   return refs;
 }
 
+// 【補足】中断シグナル（AbortSignal）に反応する sleep。本物の fetch のように、タイムアウト等で
+// abort されたら待機を打ち切って reject する「応答の遅いサーバー」を模すのに使う。
 function abortableDelay(
   ms: number,
   signal?: AbortSignal | null,
@@ -10504,12 +10822,16 @@ function abortableDelay(
   });
 }
 
+// 【補足】fetch の第 1 引数（文字列 / URL / Request のユニオン型）から URL 文字列を取り出す。
+// typeof と instanceof による型の絞り込み（narrowing）で各ケースを分けている。
 function requestUrl(input: URL | RequestInfo): string {
   if (typeof input === 'string') return input;
   if (input instanceof URL) return input.toString();
   return input.url;
 }
 
+// 【補足】JSON 本文の Response を作るヘルパー。クライアントは Cache-Control: no-store を
+// 要求するため、偽サーバー・テスト内の差し替え応答ともにこのヘッダーを付けている。
 function jsonResponse(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
     status,
@@ -10520,7 +10842,12 @@ function jsonResponse(body: unknown, status = 200): Response {
   });
 }
 
+// 【補足】collectNestedResourceRefs() の単体テスト群。この関数は、あるリソース本文の中に
+// 入れ子で含まれる他リソースへの参照を列挙し、コミット時に「一緒に送るべきリソースの閉包
+// （closure）」を求めるのに使われる（http-managed-session-store.ts 内のコミット処理から呼ばれる）。
+// 漏れがあると、再オープンした読み手が参照先を 404 で読めなくなるため、種類ごとに検証している。
 describe('collectNestedResourceRefs', () => {
+  // 【補足】指定 kind・seed から、ダイジェストとバイト長が整合したダミー参照を作るヘルパー。
   function closureRef(kind: string, seed: string): ManagedSessionDurableRef {
     const bytes = Buffer.from(seed, 'utf8');
     return {
@@ -10532,6 +10859,9 @@ describe('collectNestedResourceRefs', () => {
     };
   }
 
+  // 【補足】ファイル履歴（file_history）の CSI 退役プロファイル（schemaVersion 2）では、
+  // preparation 配下だけを辿って入力・ツール定義・前任レコードの参照を（重複なく 3 件）集めることを検証。
+  // 通常の履歴（preparation 無し・旧バージョン・別プロファイル）では何も集めないことも確認する。
   it('includes private file history admission refs by walking only preparation', () => {
     const ref = closureRef('managed-file_history', 'prepared');
     const inputRef = closureRef('managed-tool-input', 'input');
@@ -10542,6 +10872,9 @@ describe('collectNestedResourceRefs', () => {
     // A prepared record's previousRecordRef and preparation.intentRef denote
     // one resource: SQL admission requires both to equal the predecessor's
     // file-history ref, and reads that ref from this transaction.
+    // prepared 状態のレコードの previousRecordRef と preparation.intentRef は同一リソースを指す。
+    // SQL 側の受け入れ判定（admission）は両方が前任のファイル履歴参照と等しいことを要求し、
+    // その参照をこのトランザクションから読む。
     const predecessorRef = closureRef('managed-file_history', 'predecessor');
     const body = {
       schemaVersion: 2,
@@ -10576,6 +10909,8 @@ describe('collectNestedResourceRefs', () => {
     }
   });
 
+  // 【補足】拡張機能のバンドル → contributions マニフェスト → part という 2 段の参照を
+  // それぞれ 1 段ずつ辿れることを検証。
   it('closes over extension package contributions and their parts', () => {
     const partRef = closureRef('managed-extension-contributions-part', 'part');
     const contributionsRef = closureRef(
@@ -10609,6 +10944,13 @@ describe('collectNestedResourceRefs', () => {
     // root snapshot and acknowledgements it names, and a reopened reader
     // found the record and 404'd on the hop the MCP settings history and the
     // package selection both walk.
+    //
+    // 日本語
+    // 過去の漏れ: RESOURCE_REF_PATHS はこの kind に 6 本の辺を宣言し、コールドロード時の
+    // RESTORE_CONTAINER_KINDS キューもここへ降りていくのに、この走査は [] を返していた。
+    // そのためコミットはレコードだけを送り、そこが指すバンドル・ルートスナップショット・
+    // 確認応答（ack）を送らなかった。再オープンした読み手はレコードは見つけるが、MCP 設定履歴と
+    // パッケージ選択がどちらも辿る次の参照で 404 になっていた。
     const ref = closureRef('managed-config_install', 'record');
     const predecessorRef = closureRef('managed-config_install', 'predecessor');
     const bundleRef = closureRef('managed-extension-config-bundle', 'bundle');
@@ -10641,6 +10983,8 @@ describe('collectNestedResourceRefs', () => {
     );
     // previousRecordRef is excluded: re-closing the chain would grow linearly
     // (R1-2), and a pre-fix predecessor's children were never persisted (R1-1).
+    // previousRecordRef は除外する。チェーンを毎回閉じ直すと線形に増え続け（R1-2）、
+    // また修正前の前任レコードの子リソースはそもそも永続化されていない（R1-1）ため。
     expect(nested).toHaveLength(6);
     expect(nested).toEqual(
       expect.arrayContaining([
@@ -10655,6 +10999,7 @@ describe('collectNestedResourceRefs', () => {
     expect(nested).not.toEqual(expect.arrayContaining([predecessorRef]));
     // The first revision names no predecessor and no restore target; its own
     // edges still ship.
+    // 最初のリビジョンは前任も復元対象も持たないが、自身の辺（バンドル・ルートスナップショット）は送られる。
     const first = collectNestedResourceRefs(
       closureRef('managed-config_install', 'first'),
       Buffer.from(
@@ -10673,6 +11018,8 @@ describe('collectNestedResourceRefs', () => {
     expect(first).toHaveLength(2);
   });
 
+  // 【補足】本文が null のような不正な config_install レコードに対し、素の TypeError ではなく
+  // 意味の分かるメッセージで例外を投げることを検証。
   it('labels a malformed config_install record instead of throwing a TypeError', () => {
     expect(() =>
       collectNestedResourceRefs(
@@ -10682,6 +11029,8 @@ describe('collectNestedResourceRefs', () => {
     ).toThrow(/config install record must be an object/);
   });
 
+  // 【補足】壊れたファイル履歴（null / 不正 JSON）を「参照なし（[]）」として黙って通さず、
+  // 例外で拒否することを検証。黙って空にすると必要なリソースが送られない恐れがあるため。
   it('refuses a malformed file history record instead of collapsing its closure', () => {
     const ref = closureRef('managed-file_history', 'malformed');
     expect(() =>
@@ -10692,6 +11041,8 @@ describe('collectNestedResourceRefs', () => {
     ).toThrow(/record is not valid JSON/);
   });
 
+  // 【補足】ツール結果（outcome）のチャンク・マニフェストから全 part を集めること、および
+  // part 数が不正（0・1・上限超過）、未知フィールド、別 kind の part を含むマニフェストを拒否することを検証。
   it('closes over every private outcome part and rejects malformed manifests', () => {
     const ref = closureRef('managed-tool-outcome-chunks', 'manifest');
     const parts = [
@@ -10718,6 +11069,10 @@ describe('collectNestedResourceRefs', () => {
     // The leak: the commit uploaded the envelope but never the attachment
     // bytes it admits — a reopened reader found the envelope and 404'd on
     // its attachments.
+    // 過去の漏れ: コミットはエンベロープ（envelope）はアップロードしたが、それが受け入れた
+    // 添付ファイルのバイトを送っていなかった。再オープンした読み手はエンベロープを見つけても
+    // 添付で 404 になった。
+    // 【補足】omitted（大きすぎて省略）の添付は ref を持たないので対象外になる。
     const envelopeRef = closureRef('managed-input', 'envelope');
     const attachmentRef = closureRef('managed-channel-attachment', 'bytes-1');
     const secondAttachmentRef = closureRef(
@@ -10756,6 +11111,8 @@ describe('collectNestedResourceRefs', () => {
     ).toBe(true);
   });
 
+  // 【補足】添付エンベロープ形式ではない managed-input 本文（単なるテキスト）は、
+  // エラーにせず参照なしとして扱うことを検証。
   it('keeps a managed-input body it cannot represent out of the closure', () => {
     const envelopeRef = closureRef('managed-input', 'plain-string-body');
     expect(
@@ -10771,6 +11128,9 @@ describe('collectNestedResourceRefs', () => {
     // records but never the manifest → page hop, so a staged page envelope
     // never reached the commit's resource closure and the Artifact's read
     // chain 404'd on it.
+    // B2 リグ（検証環境）で判明した穴: 走査はチェックポイントとレコードは辿るが、
+    // マニフェスト → ページの一段を辿っていなかった。そのためステージ済みのページ・エンベロープが
+    // コミットのリソース閉包に入らず、Artifact の読み取りチェーンがそこで 404 になった。
     const pageRef = closureRef('managed-tool-result-page', 'page-envelope');
     const manifestRef = closureRef('managed-tool-result-manifest', 'manifest');
     const manifest = Buffer.from(

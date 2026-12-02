@@ -14,6 +14,15 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { randomUUID } from 'node:crypto';
 
+// 【補足】このファイルの役割: packages/core/src/followup/speculationToolGate.ts の単体テスト。
+// ツールゲートは、先行実行（speculation）中のツール呼び出しごとに次の 3 つのどれかを返す:
+//   - 'allow': 安全な読み取り専用ツール → そのまま実行
+//   - 'redirect': 書き込みツール → OverlayFs へ書き込み先を差し替えて実行（承認モードが自動編集を許す場合のみ）
+//   - 'boundary': 先行実行をそこで打ち切る（ユーザーの確認が必要・外部通信・未知のツールなど）
+// 先行実行は通常の権限確認フローを経由しないため、ユーザーの同意なしに危険な操作をしないための安全装置。
+// 呼び出し元: packages/core/src/followup/speculation.ts の runSpeculativeLoop()（evaluateToolCall / rewritePathArgs）。
+
+// 【補足】各テストで一時ディレクトリを作業ディレクトリとし、その上に OverlayFs を作る。
 describe('speculationToolGate', () => {
   let testDir: string;
   let overlayFs: OverlayFs;
@@ -29,6 +38,7 @@ describe('speculationToolGate', () => {
     await rm(testDir, { recursive: true, force: true });
   });
 
+  // 【補足】読み取り専用ツール（read_file / grep / glob / ls / lsp）は、最も保守的な DEFAULT モードでも 'allow'。
   describe('SAFE_READ_ONLY_TOOLS', () => {
     it.each([
       ToolNames.READ_FILE,
@@ -47,6 +57,8 @@ describe('speculationToolGate', () => {
     });
   });
 
+  // 【補足】書き込みツール（edit / write_file）は、承認モードが自動編集を許す AUTO_EDIT / AUTO / YOLO では 'redirect'
+  // （オーバーレイへ書く）、DEFAULT / PLAN では 'boundary'（ユーザーの同意なしに書き込まない）。
   describe('WRITE_TOOLS', () => {
     it('redirects edit in auto-edit mode', async () => {
       const result = await evaluateToolCall(
@@ -109,6 +121,9 @@ describe('speculationToolGate', () => {
     });
   });
 
+  // 【補足】シェルツールはコマンド内容で判定する。シェル AST 解析（utils/shellAstParser.ts）で読み取り専用と
+  // 判定できたコマンド（ls -la）だけ 'allow'。破壊的なコマンド、安全性が判定できないコマンド（python -c など）、
+  // 空コマンドはいずれも 'boundary'（疑わしきは実行しない）。
   describe('SHELL', () => {
     it('allows read-only shell commands', async () => {
       const result = await evaluateToolCall(
@@ -151,6 +166,8 @@ describe('speculationToolGate', () => {
     });
   });
 
+  // 【補足】サブエージェント起動・スキル・TODO/メモリ書き込み・ユーザーへの質問・プランモード切替・
+  // Web アクセスなど、副作用やユーザーとの対話・外部通信を伴うツールは常に 'boundary'。
   describe('BOUNDARY_TOOLS', () => {
     it.each([
       ToolNames.AGENT,
@@ -174,6 +191,8 @@ describe('speculationToolGate', () => {
     });
   });
 
+  // 【補足】一覧に無いツール（MCP サーバー提供のツール等）は安全性が分からないため 'boundary'、
+  // 理由（reason）は 'unknown_tool:<ツール名>' 形式になる（許可リスト方式＝デフォルト拒否）。
   describe('unknown tools', () => {
     it('hits boundary for unknown tool names', async () => {
       const result = await evaluateToolCall(
@@ -187,6 +206,8 @@ describe('speculationToolGate', () => {
     });
   });
 
+  // 【補足】rewritePathArgs(): 'redirect' 判定のツールの引数に含まれるパス（file_path / filePath / path のいずれか）を
+  // オーバーレイ上のパス（一時ディレクトリ qwen-speculation 配下）にその場で書き換える。パス引数が無ければ何もしない。
   describe('rewritePathArgs', () => {
     it('rewrites file_path argument', async () => {
       const filePath = join(testDir, 'src', 'app.ts');
@@ -229,6 +250,9 @@ describe('speculationToolGate', () => {
     });
   });
 
+  // 【補足】読み取りツールも、先行実行中に書き込んだ（オーバーレイにある）ファイルならオーバーレイ側を読むよう
+  // evaluateToolCall が引数を書き換えること。書き込んでいないファイルは実パスのまま。
+  // これにより先行実行中のエージェントは「自分が編集した後の内容」を一貫して読める。
   describe('read path resolution through overlay', () => {
     it('resolves read tool path to overlay after a write', async () => {
       const filePath = join(testDir, 'src', 'app.ts');

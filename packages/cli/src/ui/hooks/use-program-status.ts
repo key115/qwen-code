@@ -63,7 +63,7 @@ export interface ProgramStatusInputs {
  * 4. 起動時の承認待ち → blocked/permission
  * 5. ストリーミング状態が確認待ち → blocked/permission、応答中 → working
  * 6. それ以外は直前ターンの結果（error / done / idle）
- * msg を限定するのは、端末タイトル等に機密情報（コマンド引数や LLM 出力）が漏れないようにするため。
+ * 【推測】msg を限定するのは、端末タイトル等に機密情報（コマンド引数や LLM 出力）が漏れないようにするため。
  */
 export function deriveProgramStatus(input: ProgramStatusInputs): ProgramStatus {
   if (input.authPending) {

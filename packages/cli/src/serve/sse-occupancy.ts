@@ -248,7 +248,8 @@ function refuseSseAdmission(
  * 明示的な解放は従来の計数タイミングを保ち、close フックは、ルート自身のリスナー登録より前に
  * 'close' が発火したクライアント中断の場合の保険となる。
  *
- * 【補足】WS（acpWs）では res を渡さず、呼び出し側がソケット終了時に release() を呼ぶ【推測】。
+ * 【補足】WS（acpWs）では res を渡さず、呼び出し側（acp-http/index.ts）が WS の 'close' 時に
+ * 返された release() を呼ぶ。
  */
 export function countSseStream(
   surface: SseStreamSurface,

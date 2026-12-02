@@ -430,7 +430,9 @@ export function registerWorkspaceModelsRoutes(
         //    実際に選択される認証方式とモデル（activeSelection）を解決する
         // 2. 削除後のプロバイダー一覧で、選択中モデルに一致する生き残り（survivor）を探す
         // 3. 生き残りが無い、または会話用モデルでなければ selectionAffected = true
-        // 4. 選択中モデルが削除対象と一致し（selectionMatches）、かつ影響を受けるなら空値を書き込む
+        // 4. 影響を受け（selectionAffected）、かつ「そのスコープ自身に書かれた」model.name / model.baseUrl
+        //    （scopeModel）が削除対象と一致するなら、そのスコープに空値を書き込む
+        //    （マージ後の値で判定する selectionMatches は、応答の clearedActiveModel の決定に使う）
 
         const activeTarget: RemoveModelTarget = {
           authType: parsed.authType,

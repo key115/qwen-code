@@ -21,7 +21,7 @@
 // writes an empty file (or omits the file when `--out` is not given) and
 // reports "no rules found" so the caller can skip the rule-injection step.
 // qwen review load-rules は PR のベースブランチからプロジェクト固有のコードレビュールールを読み、1 つの Markdown ファイルにまとめる。
-// PR 内の変更でレビュー対象自身のルールを書き換えられないよう、PR ブランチではなくベースから取得する。
+// 悪意ある PR が審査を回避する .qwen/review-rules.md の内容を注入できないよう、PR ブランチではなくベースから取得する。
 // 読み取り順は .qwen/review-rules.md、.github/copilot-instructions.md（なければルートの copilot-instructions.md のみ）、AGENTS.md の「Code Review」節、QWEN.md の同名の節。
 // 存在しないファイルは読み飛ばす。
 // ルールが見つからなければ空ファイルを作成し、--out が指定されなければファイルは作成しない。
@@ -93,7 +93,7 @@ export function loadCombined(baseRef: string): {
   // run said why. `comment-status` gives its own untrusted-worktree degradation
   // a distinct warning for exactly this reason.
   // Git に問い合わせられない状態と、指定した ref にファイルが存在しない状態は区別する。
-  // 前者では gitProbe の status が null になる（使用できない起動ディレクトリ、プロセス起動失敗、タイムアウトなど）。
+  // 前者では gitProbe の status が null になる（このプロセスが経由してはいけない起動ディレクトリ、プロセス起動失敗、タイムアウトなど）。
   // 後者の Git 終了値は 128。
   // 両者をまとめると空のルールファイルが生成され、「No review rules found」が agent-prompt --roster を介して全担当者への指示に入り、プロジェクトの「Code Review」ルールが適用されない理由も伝わらない。
   // comment-status が信頼できないワークツリーでの機能制限を個別の警告にしているのも同じ理由である。

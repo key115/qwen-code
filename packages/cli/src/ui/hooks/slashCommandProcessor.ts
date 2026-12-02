@@ -129,7 +129,8 @@ function hasUserPromptExpansionHooks(config: Config | null): config is Config {
 }
 
 // 【補足】チャット記録（ChatRecordingService）へ保存するため、履歴アイテムを JSON 化しやすい形にコピーする。
-// Date 型の timestamp は ISO 文字列に変換する（JSON にそのまま入れると復元時に型が崩れるため）。
+// Date 型の timestamp は ISO 文字列に変換する（記録データを Date を含まないプレーンな値にそろえるため【推測】）。
+// 呼び出し元: 下の handleSlashCommand() の finally 節（recordSlashCommand の outputHistoryItems 作成時）。
 function serializeHistoryItemForRecording(
   item: HistoryItemWithoutId,
 ): SerializableHistoryItem {
@@ -141,8 +142,10 @@ function serializeHistoryItemForRecording(
 }
 
 // 【補足】入力したコマンド行（例: `/help`）自体を履歴に表示しない組み込みコマンドの集合。
-// これらは引数なしでダイアログを開くだけなので、ユーザー入力行を残すと履歴が散らかるため隠す【推測】。
-// 下の BARE_SLASH_COMMANDS_HIDE_INVOCATION は「引数なし（bare）で呼ばれたときだけ」隠すコマンド。
+// サブコマンド無しのルートとして呼ばれたときは引数の有無に関係なく隠す（shouldHideSlashCommandInvocation 参照）。
+// 主にダイアログを開くだけのコマンドなので、入力行を残すと履歴が散らかるため隠す【推測】。
+// 下の BARE_SLASH_COMMANDS_HIDE_INVOCATION は「引数なし（bare）で呼ばれたときだけ」隠すコマンド
+// （`model` だけは isPickerOnlyModelInvocation() でピッカーを開くだけの呼び出しかを判定する）。
 const SLASH_COMMAND_ROOTS_HIDE_INVOCATION = new Set([
   'auth',
   'diff',
@@ -689,7 +692,7 @@ export const useSlashCommandProcessor = (
     ],
   );
 
-  // 【補足】IDE 連携（IdeClient）の接続状態が変わったらコマンド一覧を再構築する（IDE 依存のコマンドの表示切替のため）。
+  // 【補足】IDE 連携（IdeClient）の接続状態が変わったらコマンド一覧を再構築する（IDE 依存のコマンドの表示切替のため【推測】）。
   // シェル実行サンドボックスが有効な場合は登録しない。IdeClient.getInstance() は非同期なので即時実行の async 関数で包んでいる。
   useEffect(() => {
     if (!config || config.getShellExecutionSandbox?.()) {
@@ -933,7 +936,7 @@ export const useSlashCommandProcessor = (
           // commands (e.g. MCP prompts) that are not file-based skills.
           // 実行関数（executor）を登録し、ファイルベースのスキルではないモデル呼び出し可能コマンド
           // （例: MCP プロンプト）を SkillTool が実際に実行できるようにする。
-          // 【補足】戻り値は LLM に渡す展開済みプロンプト文字列、ブロック時は { error }、対象外なら null。
+          // 【補足】戻り値は LLM に渡す展開済みプロンプト文字列、フックによるブロック時や中断時は { error }、対象外なら null。
           config.setModelInvocableCommandsExecutor(
             async (name: string, args: string = '') => {
               const commands = commandService.getModelInvocableCommands();
@@ -1225,7 +1228,8 @@ export const useSlashCommandProcessor = (
         // Some built-ins invoke models directly, before normal prompt dispatch.
         // 一部の組み込みコマンドは通常のプロンプト送信より前にモデルを直接呼び出す。
         // 【補足】そのため、mod（対話セッションの拡張）の準備完了（mods.ready）を待ってから実行する。
-        // mod の復旧用コマンドは mod が壊れていても動く必要があるので待たない。
+        // mod の復旧用コマンド（isModRecoveryCommand: 組み込みの /help と /quit）は待たない
+        // （mod の準備が終わらない・壊れている場合でも使えるようにするため【推測】）。
         const mods = getInteractiveModSession(config);
         if (mods && !isModRecoveryCommand(commandToExecute)) {
           await mods.ready;
@@ -1721,8 +1725,10 @@ export const useSlashCommandProcessor = (
                       );
                     }
                   }
-                // 【補足】履歴の読み込み（例: 保存済みチャットの再開）。LLM クライアントの会話履歴を差し替え、
-                // UI の履歴をクリアしてから読み込んだアイテムを順に追加する。
+                // 【補足】会話履歴全体の置き換え（LoadHistoryActionReturn、ui/commands/types.ts）。LLM クライアントの
+                // 会話履歴（clientHistory）を差し替え、UI の履歴をクリアしてから表示用アイテム（history）を順に追加する。
+                // なお現時点で packages/cli/src/ui/commands 内にこの結果を返す組み込みコマンドは見当たらない
+                // （拡張・将来用の受け口と思われる【推測】）。
                 case 'load_history': {
                   config?.getLlmClient()?.setHistory(result.clientHistory);
                   fullCommandContext.ui.clear();

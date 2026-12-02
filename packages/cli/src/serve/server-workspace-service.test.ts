@@ -25,6 +25,16 @@ import {
   ServeAppLifecycleController,
 } from './serve-app-lifecycle.js';
 
+// 【補足】このファイルの役割: createServeApp()（packages/cli/src/serve/server.ts）が、ワークスペース関連の
+// サービス群（ワークスペースサービス、スキル状態カタログ、Hosted パッケージ準備、worktree 保持期間の掃除）を
+// アプリのライフサイクル（serve-app-lifecycle.ts の ServeAppLifecycleController）に正しく結線し、
+// close() 時にそれぞれ後片付けされることを検証する。特に「外部から注入されたライフサイクル」を使う場合でも
+// 既存のドレイン（後片付け）を上書きで失わないことが焦点。
+
+// 【補足】worktree 保持期間掃除（startWorktreeRetention）の本物を呼びつつ、生成されたコントローラーを記録する。
+// - controllers: 生成されたコントローラー（stop がスパイ化されている場合あり）
+// - restoreStops: 本物の stop（後片付け用に退避）
+// - stopFailure: 設定されていれば stop() をその例外で reject させ、失敗の伝播を検証する
 const retentionHarness = vi.hoisted(() => ({
   controllers: [] as Array<{ stop: () => Promise<void> }>,
   restoreStops: [] as Array<() => Promise<void>>,
@@ -52,6 +62,11 @@ vi.mock('./server/worktree-retention.js', async (importOriginal) => {
   };
 });
 
+// 【補足】以下は重い依存を差し替えるモック:
+// - createDaemonWorkspaceService: 渡された依存（deps）を検証するため空オブジェクトを返すスパイ
+// - createWorkspaceSkillsStatusProvider: 関数でありつつ dispose() も持つオブジェクトを返す（Object.assign で付与）
+// - registerHostedPackagePreparation: 停止関数 stopPackagePreparation を返し、呼ばれたかを検証する
+// - registerHostedHarnessSessionRoutes: ルート登録を省略し、常に受付可とする
 const mockCreateDaemonWorkspaceService = vi.hoisted(() =>
   vi.fn((_deps: unknown) => ({})),
 );
@@ -77,6 +92,7 @@ vi.mock('./hosted-harness-session.js', () => ({
   registerHostedHarnessSessionRoutes: () => ({ accepting: () => true }),
 }));
 
+// 【補足】トップレベル await による動的 import。上の vi.mock() 群が適用された後に server.js を読み込む。
 const { createServeApp } = await import('./server.js');
 
 const baseOpts: ServeOptions = {
@@ -85,6 +101,7 @@ const baseOpts: ServeOptions = {
   mode: 'http-bridge',
 };
 
+// 【補足】ACP ブリッジの最小スタブ。createServeApp が参照するメソッドだけを vi.fn() で用意する。
 function makeBridge() {
   return {
     isChannelLive: vi.fn(() => false),
@@ -100,6 +117,8 @@ function makeBridge() {
 }
 
 describe('createServeApp workspace service wiring', () => {
+  // 【補足】hosted-harness プロファイルで、ライフサイクルを外部から渡した場合（true）と渡さない場合（false）の両方で、
+  // close() 時に Hosted パッケージ準備の停止関数が 1 回呼ばれること、外部側の既存ドレインも 1 回呼ばれることを確認する。
   it.each([false, true])(
     'drains Hosted preparation with an externally supplied lifecycle: %s',
     async (supplied) => {
@@ -128,6 +147,9 @@ describe('createServeApp workspace service wiring', () => {
     },
   );
 
+  // 【補足】注入されたライフサイクルにアプリドレインを登録するタイミングが createServeApp の前でも後でも、
+  // そのドレインが失われず 1 回だけ呼ばれ、さらに自動探索（autoDiscover）のスキル状態プロバイダーも dispose されることを確認する。
+  // `as const` は配列要素の型を string ではなくリテラル型 'before' | 'after' に固定する TypeScript 構文。
   it.each(['before', 'after'] as const)(
     'preserves an injected lifecycle drain registered %s app creation',
     async (order) => {
@@ -155,6 +177,8 @@ describe('createServeApp workspace service wiring', () => {
     },
   );
 
+  // 【補足】自動探索のスキル状態カタログは server.ts で「信頼済み」「未信頼」の 2 つ作られる。
+  // ライフサイクル注入の有無にかかわらず、その 2 つが close() で dispose されることを確認する。
   it.each([false, true])(
     'disposes both automatic catalogs with an externally supplied lifecycle: %s',
     async (supplied) => {
@@ -179,6 +203,16 @@ describe('createServeApp workspace service wiring', () => {
     },
   );
 
+  // 【補足】worktree 保持期間掃除（古いセッション用 git worktree の削除）が実際にファイルシステム処理中のとき、
+  // close() がその完了を待つことを、本物の git リポジトリで検証する（シェルスクリプトを使うため Windows では skip）。
+  // 手順:
+  // 1. 保持上限 1 のリポジトリに古いセッションと新しいセッションを作り、古い方が削除対象になるようにする
+  // 2. PATH 先頭に置いた偽 git（シェルスクリプト）が `worktree remove` で入館印ファイルを作り、
+  //    解放ファイルができるまでブロックする（＝削除処理の途中で止める）
+  // 3. 削除開始を待ってから lifecycle.close() を呼び、stop() は呼ばれるが close() はまだ完了しないことを確認
+  // 4. 停止中に新しいワークスペースの keepalive 開始を試みても、新しい掃除コントローラーが作られないことを確認
+  // 5. 解放ファイルを書いて削除を進めると close() が完了し、worktree が消え、サイドカー（セッション紐付け情報）に
+  //    worktreeRemoved.archiveKey が記録されていることを確認
   it.skipIf(process.platform === 'win32')(
     'waits for real retention filesystem work with a supplied lifecycle',
     async () => {
@@ -223,6 +257,8 @@ exec ${JSON.stringify(realGit)} "$@"
           { mode: 0o755 },
         );
         // simple-git inherits process.env; keep this shim scoped to our fixture.
+        // simple-git は process.env を継承するので、この差し替え（shim）がこのフィクスチャ内だけで効くようにする。
+        // 【補足】PATH/HOME/git 設定を一時的に書き換え、finally で savedEnv から元に戻す。
         savedEnv = (
           ['PATH', 'HOME', 'GIT_CONFIG_GLOBAL', 'GIT_CONFIG_SYSTEM'] as const
         ).map((key) => [key, process.env[key]] as const);
@@ -259,6 +295,7 @@ exec ${JSON.stringify(realGit)} "$@"
           { timeout: 3_000 },
         );
 
+        // 【補足】close() の Promise が確定（成功/失敗いずれでも）したかを settled で観測する。
         let settled = false;
         closing = lifecycle.close();
         void closing.then(
@@ -300,6 +337,7 @@ exec ${JSON.stringify(realGit)} "$@"
             stop?.();
           } catch {
             // The original failure is the test's observable outcome.
+            // テストの観測結果として意味があるのは元の失敗のほうなので、ここでの例外は無視する。
           }
           await getServeAppLifecycle(app)
             .close()
@@ -321,6 +359,8 @@ exec ${JSON.stringify(realGit)} "$@"
     },
   );
 
+  // 【補足】掃除コントローラーの stop() が reject した場合、注入されたライフサイクルの close() が
+  // AggregateError（複数エラーをまとめる標準エラー）でその失敗を報告すること、2 回目の close() でも同様であることを確認する。
   it('reports a rejected retention stop through a supplied lifecycle', async () => {
     const root = fs.mkdtempSync(
       path.join(os.tmpdir(), 'qwen-server-retention-failure-'),
@@ -366,6 +406,7 @@ exec ${JSON.stringify(realGit)} "$@"
           stop?.();
         } catch {
           // The rejection was already consumed by the assertion above.
+          // その reject は上のアサーションですでに消費済み。
         }
         await Promise.allSettled(
           retentionHarness.controllers.map((controller) => controller.stop()),
@@ -384,6 +425,8 @@ exec ${JSON.stringify(realGit)} "$@"
     }
   });
 
+  // 【補足】設定の永続化関数（1 件用 persistSetting と一括用 persistSettings）が、
+  // createDaemonWorkspaceService に依存としてそのまま渡されることを確認する。
   it('forwards batch settings persistence to the workspace service', () => {
     mockCreateDaemonWorkspaceService.mockClear();
     const persistSetting = vi.fn(

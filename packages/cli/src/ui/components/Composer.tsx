@@ -27,7 +27,7 @@ import { t } from '../../i18n/index.js';
 // 【補足】このファイルの役割: 画面下部の「入力エリア」全体を組み立てるコンポーネント。上から順に
 //   1. LoadingIndicator（LLM 応答中のスピナー・経過時間・トークン数）
 //   2. QueuedMessageDisplay（応答中に送信待ちキューに積まれたユーザーメッセージ）
-//   3. FeedbackDialog / ModBand（拡張機能が出す帯状の表示）
+//   3. FeedbackDialog（フィードバック入力）と ModBand（Mod の `ui.render` フックが入力欄の上に描く帯状の表示）
 //   4. InputPrompt（ユーザーのプロンプト入力欄）
 //   5. KeyboardShortcuts か Footer（どちらか一方だけを表示する排他領域）
 // を配置する。状態は UIStateContext、操作は UIActionsContext（AppContainer.tsx が提供）から受け取る。

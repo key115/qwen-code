@@ -310,7 +310,8 @@ export function registerWorkspaceTrustRoutes(
 
 // 【補足】workspace-qualified 版（`/workspaces/:workspace/trust...`）の信頼系ルートを登録する。
 // primary 版との違い:
-//   - v2 の状態取得はランタイムでなくエントリ単位で行う（ランタイムが再構築中でも状態を返せる）。
+//   - `:workspace` からエントリ/ランタイムを解決する（v2 の状態取得は primary 版と同じくエントリ単位で、
+//     ランタイムが再構築中でも状態を返せる。v1 はランタイムの workspaceService に問い合わせる）。
 //   - request/grant では runtime.provenance（ワークスペースの出自）を確認し、デーモン管理の
 //     スクラッチワークスペース（managed-scratch）やライブ会話用（live-conversation）は信頼が固定なので 409 で拒否。
 export function registerWorkspaceQualifiedTrustRoutes(

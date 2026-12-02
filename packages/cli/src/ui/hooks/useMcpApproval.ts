@@ -9,8 +9,9 @@
 // リポジトリを clone しただけで任意のコマンドが MCP サーバーとして実行されるのを防ぐため、こうした
 // 「ゲート対象（gated）」のサーバーは承認されるまで接続しない。承認結果は設定のハッシュと紐づけて永続化され
 // （config/mcpApprovals.ts）、設定内容が変わると再び承認待ちになる。
-// 主な呼び出し元: ui/components/mcp/MCPServerApprovalDialog.tsx、ui/components/mcp/MCPManagementDialog.tsx、
-// ui/opentui/dialogs-confirm.tsx、ui/hooks/use-project-hooks-approval.ts。
+// 主な呼び出し元: ui/AppContainer.tsx、ui/opentui/opentui-app-shell.tsx。PendingMcpServer 型は
+// ui/components/mcp/MCPServerApprovalDialog.tsx や ui/opentui/dialogs-confirm.tsx が参照する。
+// ui/hooks/use-project-hooks-approval.ts はプロジェクトフック向けに同じ考え方を適用したもの。
 import { useState, useCallback, useEffect } from 'react';
 import type {
   Config,

@@ -1,8 +1,8 @@
-// 【補足】このファイルの役割: チャネル系プロセス（qwen channel start のデーモン、managed-* コマンド、
-// commands/batch.ts）で使う HTTP プロキシ設定の解決。
+// 【補足】このファイルの役割: チャネル系プロセス（qwen channel start、qwen serve 配下のチャネルワーカー、
+// managed-* コマンド、commands/batch.ts）で使う HTTP プロキシ設定の解決。
 // - resolveProxy(): URL を決めて undici のグローバルディスパッチャー（Node.js の fetch が使う HTTP 層）に設定する。
 //   start.ts と batch.ts から呼ばれる。
-// - resolveProxyUrl(): URL を決めるだけで副作用なし。managed-dingtalk.ts / managed-github.ts から呼ばれる。
+// - resolveProxyUrl(): URL を決めるだけで副作用なし。daemon-worker.ts / managed-dingtalk.ts / managed-github.ts から呼ばれる。
 import { normalizeProxyUrl } from '@qwen-code/qwen-code-core';
 import { loadUndici } from '../../utils/load-undici.js';
 

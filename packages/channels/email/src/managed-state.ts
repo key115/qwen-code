@@ -1,3 +1,9 @@
+// 【補足】このファイルの役割: マネージド版メールアダプター（managed-email-adapter.ts）専用の永続状態
+// （台帳 ledger）の型定義・検証・読み書き。レガシー版（state.ts）と同じロック付きディレクトリを共有しつつ、
+// 登録 ID（identityKey）ごとに別ファイル managed-state-<ハッシュ16桁>.json に保存する。
+// また、アップグレード前の旧形式ファイル managed-state.json（取り残された台帳）の検出・退避と、
+// 全台帳をまたいだ世代番号（generation）の最大値の算出も担う。
+// 呼び出し元: managed-email-adapter.ts の ManagedEmailAdapter（コンストラクタで ManagedEmailStateStore を生成）。
 import { createHash, randomUUID } from 'node:crypto';
 import {
   closeSync,
@@ -29,7 +35,16 @@ export type { ManagedReceipt };
 // and adds the account generation the control plane knows, the admitted
 // input of each in-flight event and the outbound segments awaiting their
 // receipt. Every claim persists before its side effect.
+//
+// 日本語
+// H5b/H5c: マネージド版メールアダプター自身のロック付き状態。レガシー版の状態が保持するものを
+// 同じ理由で保持する — メールボックスの世代（UIDVALIDITY）、カーソル、処理中の占有（claim）、
+// 重複排除ウィンドウ、返信ルート — ことに加え、制御プレーン（control plane）が把握している
+// アカウント世代（account generation）、処理中の各イベントに対して受理された入力、そして
+// 受領確認（receipt）待ちの送信セグメントを追加で保持する。すべての占有は、その副作用より前に永続化される。
 
+// 【補足】処理中（制御プレーンへ投入済み or 投入準備中）の受信イベント 1 件。
+// uid = IMAP UID、eventId = 制御プレーン上のイベント ID、inputId = 受理された入力の ID（受理後に設定）。
 export interface ManagedPendingEvent {
   uid: number;
   eventId: string;
@@ -38,10 +53,17 @@ export interface ManagedPendingEvent {
    * Set while the instance-scoped stall holds this claim: the stall
    * flag is in-memory, so the marker is what re-arms it after a
    * restart, and the claim itself never drops while it is set.
+   *
+   * 日本語
+   * インスタンス単位の停止（stall）がこの占有を保持している間だけ設定される。停止フラグ自体は
+   * メモリ上にしかないため、再起動後にそれを再び有効化するのはこの目印であり、
+   * これが設定されている間は占有自体が破棄されることはない。
    */
   held?: boolean;
 }
 
+// 【補足】送信待ち・受領確認待ちの返信セグメント 1 件。deliveryId = 制御プレーンの配信 ID、
+// ordinal = 配信内の分割番号（長文を複数通に分けた場合の順番）、messageId = 送信メールの Message-ID。
 export interface ManagedOutboundSegment {
   deliveryId: string;
   ordinal: number;
@@ -50,10 +72,17 @@ export interface ManagedOutboundSegment {
    * Set once the provider answered. A crash before the control plane's
    * own answer replays this receipt idempotently — never a uniform
    * unknown — so a delivery the server already settled still converges.
+   *
+   * 日本語
+   * プロバイダー（SMTP サーバー）が応答した時点で設定される。制御プレーン自身の応答の前に
+   * クラッシュした場合でも、この受領確認を冪等に再送する — 一律の「不明」にはしない — ので、
+   * サーバー側で既に確定済みの配信も最終的に整合する。
    */
   receipt?: ManagedReceipt;
 }
 
+// 【補足】マネージド版の永続状態。generation は制御プレーンのアカウント世代（単調増加。古い世代の
+// 操作を制御プレーン側で拒否する「フェンシング（fencing）」に使う）。他のフィールドの意味は state.ts の EmailState と同様。
 export interface ManagedEmailState {
   version: 1;
   uidValidity: string;
@@ -71,6 +100,16 @@ export interface ManagedEmailState {
    * claim's own fresh admission proves the binding answers again and
    * resets it, and a mailbox epoch change clears it with the rest of
    * the old generation's claims.
+   *
+   * 日本語
+   * インスタンス単位の拒否判定が連続した回数。各判定の決定要因はすべてメッセージではなく
+   * チャンネルインスタンスの行から来るので、連続していることはメールではなくインスタンスの
+   * ワークスペース結び付け（binding）に問題があることを示す。最初の 1 回は、それが毒メッセージ
+   * （poison message）かもしれないのでこれまでどおり破棄する（R3-1）が、上限を超えたら占有を保持して
+   * ポーリングを停止し、ありふれたログ 1 行を残してすべての受信メッセージを破棄することはしない（R5-1）。
+   * 永続化しているので、再起動しても「初回の犠牲」をもう一度払わずにその状況を再開できる（R10-1）。
+   * 保持中の占有自身が新たに受理されたことだけが結び付けの回復を証明してこれをリセットし、
+   * メールボックスの世代が変われば旧世代の他の占有と一緒にクリアされる。
    */
   instanceRefusals?: number;
   pending: ManagedPendingEvent[];
@@ -79,6 +118,7 @@ export interface ManagedEmailState {
   routes: ReplyRoute[];
 }
 
+// 【補足】同時に保持できる処理中イベント数の上限。
 export const MANAGED_PENDING_LIMIT = 32;
 
 const isUid = (value: unknown): value is number =>
@@ -86,6 +126,9 @@ const isUid = (value: unknown): value is number =>
   Number(value) > 0 &&
   Number(value) <= 0xffffffff;
 
+// 【補足】読み込んだ JSON が ManagedEmailState として妥当かを検証する型ガード。
+// recent / routes / uidValidity / lastUid はレガシー形式の検証関数（validState）を再利用し、
+// pending / outbound / generation / instanceRefusals は個別に検証する（件数上限も確認）。
 export function validManagedState(value: unknown): value is ManagedEmailState {
   if (!value || typeof value !== 'object') return false;
   const state = value as ManagedEmailState;
@@ -136,6 +179,7 @@ export function validManagedState(value: unknown): value is ManagedEmailState {
   );
 }
 
+// 【補足】マネージド版状態の保存先決定と読み書き、旧台帳の扱い、世代番号の集計を担うクラス。
 export class ManagedEmailStateStore {
   readonly directory: string;
   readonly file: string;
@@ -152,6 +196,14 @@ export class ManagedEmailStateStore {
     // per-destination lock would let a managed and a Legacy owner (or two
     // registrations) run concurrently on one mailbox. Credentials never
     // define identity.
+    //
+    // 日本語
+    // 同じメールボックスについてはレガシー版アダプターと同じディレクトリを使う: そのロックにより、
+    // マネージド版かレガシー版かを問わずメールボックスごとに所有者は 1 つに保たれる。ID によるキー付けは
+    // その下の台帳「ファイル」だけを変え、この共有ロックは決して変えない — 送信先ごとのロックにすると、
+    // マネージド版とレガシー版の所有者（あるいは 2 つの登録）が 1 つのメールボックスで同時に動けてしまう。
+    // 認証情報が識別子を決めることはない。
+    // 【補足】identityKey の SHA-256 の先頭 16 桁をファイル名に使う（既定は空文字のハッシュ）。
     this.directory = new EmailStateStore(name, cwd, settings).directory;
     const ledgerKey = createHash('sha256')
       .update(identityKey)
@@ -160,12 +212,20 @@ export class ManagedEmailStateStore {
     this.file = join(this.directory, `managed-state-${ledgerKey}.json`);
   }
 
+  // 【補足】台帳を読み込む。無ければ undefined。読み取り失敗・JSON 不正・形式不正をそれぞれ別のメッセージで
+  // 例外にし、`{ cause }`（ES2022 のエラー原因チェーン。Java の例外 cause と同じ）で元のエラーを保持する。
   load(): ManagedEmailState | undefined {
     // Name the file and keep the cause, and keep an I/O failure distinguishable
     // from a corrupt state: the directory now holds a ledger per registration,
     // so the operator must know WHICH file is unreadable (e.g. EISDIR) versus
     // merely invalid, while a sibling registration's healthy ledger sits beside
     // it. Mirrors the WeCom / DingTalk / GitHub stores this change parallels.
+    //
+    // 日本語
+    // ファイル名を明示して原因を保持し、I/O 失敗と状態の破損を区別できるようにする: ディレクトリには
+    // 登録ごとの台帳が置かれるようになったので、隣に兄弟登録の正常な台帳がある中で、運用者は
+    // 「どの」ファイルが読めない（例: EISDIR）のか、単に不正なだけなのかを知る必要がある。
+    // この変更と並行する WeCom / DingTalk / GitHub のストアと同じ扱いにしている。
     let raw: string;
     try {
       raw = readFileSync(this.file, 'utf8');
@@ -208,16 +268,38 @@ export class ManagedEmailStateStore {
    * would replay one registration's pending into another, the cross-ownership
    * hazard the identity keying prevents.
    *
+   * 日本語
+   * アップグレード前（登録 ID 導入前）にこのメールボックスが使っていた台帳。兄弟ファイル
+   * `managed-state.json` はアップグレードによって取り残される: その中の「準備済みだが受理されていない」占有は
+   * 制御プレーンからは一度も見えていない（占有を可視にするのは `submitInbound` だけ）うえ、新しい台帳の
+   * カーソルは現在のメールボックスの末尾から始まるので、その占有の古い UID が再取得されることはない。
+   * そこで、パスと pending / outbound の件数を報告し、破棄が黙って起きずに明示されるようにする。
+   * 検出は ID キー付き台帳が存在しないことを条件に「しない」: アップグレード前のビルドへロールバックすると、
+   * キー付き台帳が既にある状態で `managed-state.json` に新しい占有が準備され得るので、それらも報告する必要がある。
+   * 起動に成功したら呼び出し側がこのファイルを退避する（`archiveStrandedLegacy`）。旧台帳は採用「しない」—
+   * 採用すると、ある登録の pending を別の登録で再実行してしまう。それは ID キー付けが防いでいる所有権の交差という危険である。
+   *
    * `readable` distinguishes a legacy whose contents could not be read or
    * parsed (counts unknown, reported as 0 but flagged) from one that parsed to
    * an empty ledger: an unreadable legacy certainly strands whatever it held,
    * so the caller must not render it as a quiescent "nothing was lost".
+   *
+   * 日本語
+   * `readable` は、内容を読めなかった・パースできなかった旧台帳（件数は不明で 0 と報告されるが
+   * フラグが立つ）と、パースした結果が空の台帳だったものとを区別する。読めない旧台帳は、そこに
+   * あったものを確実に取り残しているので、呼び出し側はそれを静穏な「何も失われていない」と表示してはならない。
    *
    * `lastUid` is read for the notice's offline-window gate, never adopted as
    * pending state: the fresh ledger restarts the cursor at the mailbox tip, so
    * the offline window after the legacy cursor is skipped. The monotonic
    * generation seed comes from `highestSiblingGeneration()` (the durable
    * high-water across the mailbox directory), NOT from this record.
+   *
+   * 日本語
+   * `lastUid` は通知のオフライン期間判定のために読むだけで、処理中の状態として採用することはない:
+   * 新しい台帳はカーソルをメールボックスの末尾から再開するので、旧カーソル以降のオフライン期間は読み飛ばされる。
+   * 単調増加する世代の初期値は `highestSiblingGeneration()`（メールボックスのディレクトリ全体での永続的な最高値）から
+   * 取るのであって、このレコードからでは「ない」。
    */
   strandedLegacyLedger():
     | {
@@ -245,6 +327,12 @@ export class ManagedEmailStateStore {
       // unrecognized file whose claims are unknown. Flag it unreadable so the
       // notice reports a possible loss, never a loss-free 0/0 all-clear
       // (mirrors the GitHub store).
+      //
+      // 日本語
+      // パースはできるが台帳ではないもの（`{}`、`[]`、`null`、または pending/outbound 配列を持たない
+      // オブジェクト）は、静穏な空の台帳ではない: 占有の内容が不明な、認識できないファイルである。
+      // unreadable としてフラグを立て、通知が「損失なし 0/0 の問題なし」ではなく損失の可能性を
+      // 報告するようにする（GitHub ストアと同じ扱い）。
       const isLedgerShape =
         !!value &&
         typeof value === 'object' &&
@@ -260,6 +348,11 @@ export class ManagedEmailStateStore {
       // outcome, but an absent receipt — or one whose outcome is 'unknown' —
       // does not, so both still count (mirrors the GitHub store; an
       // {outcome:'unknown'} receipt is not a known outcome).
+      //
+      // 日本語
+      // 配信状態が「不明（UNKNOWN）」のセグメントだけを送信側の損失として数える: 確定した受領確認
+      // （accepted/rejected）は結果を証明するが、受領確認が無いもの — あるいは outcome が 'unknown' のもの —
+      // は証明しないので、どちらも数える（GitHub ストアと同じ。{outcome:'unknown'} は既知の結果ではない）。
       outbound = Array.isArray(outboundList)
         ? outboundList.filter((segment) => {
             const receipt =
@@ -276,6 +369,8 @@ export class ManagedEmailStateStore {
     } catch {
       // A corrupt or unreadable legacy still strands; flag it so the caller
       // reports unknown counts and a possible loss, never a silent "empty".
+      // 壊れた・読めない旧台帳も占有を取り残すので、フラグを立てて呼び出し側が件数不明と損失の可能性を
+      // 報告するようにし、黙って「空」とは扱わない。
       readable = false;
     }
     return {
@@ -297,6 +392,14 @@ export class ManagedEmailStateStore {
    * undefined when there is nothing to archive or the rename fails (the file
    * then stays and is reported again next start — degraded, never a startup
    * failure).
+   *
+   * 日本語
+   * 報告済みの旧台帳を退避し、以後の起動のたびに再通知されないようにする（また、同じメールボックスの
+   * 2 つ目の登録に、1 つ目の登録の占有を自分のものだと伝えないようにする）。削除ではなくリネームにすることで
+   * 取り残された占有を後から調べられるようにし、ロールバックで新しい `managed-state.json` が準備された場合も
+   * 次のアップグレードで再び検出される。占有をキー付き台帳に取り込むことは決してない。
+   * 退避先のパスを返し、退避するものが無い・リネームに失敗した場合は undefined を返す
+   * （その場合ファイルは残り、次回起動時に再度報告される — 機能低下であって起動失敗にはしない）。
    */
   archiveStrandedLegacy(): string | undefined {
     const legacyPath = join(this.directory, 'managed-state.json');
@@ -325,6 +428,18 @@ export class ManagedEmailStateStore {
    * returned in `skipped` so the caller can log that a generation source was
    * unreadable rather than dropping it silently (mirrors `entryWatchEpisodes`).
    * `generation` is 0 when no ledger carries one.
+   *
+   * 日本語
+   * このメールボックスのディレクトリ内のどこかに永続化されている単調増加アカウント世代の最大値:
+   * 現行の旧台帳、各登録の ID キー付き台帳、そして `.stranded-*` 退避ファイルが対象。制御プレーンは
+   * `account_generation` を、メールボックスのすべての登録 ID が共有する `(tenant_id, channel_id)` の行で
+   * フェンシングするので、2 つ目の登録は、1 つ目が旧台帳そのものを退避した後でも最高値に追いつかなければならない。
+   * 現行の旧台帳だけでなく退避ファイルや兄弟ファイルも読むことで、初回起動時のリネームを経ても初期値が
+   * 失われない（GitHub ストアのエントリ単位の `entryWatchEpisodes` の引き継ぎと同じ）。引き継ぐのは
+   * カウンターだけで、pending やカーソルの状態は決して引き継がない。ベストエフォート: 読めない・壊れた
+   * 兄弟ファイルは数値に何も寄与せず起動失敗にもならないが、そのパスは `skipped` で返されるので、呼び出し側は
+   * 世代の取得元が読めなかったことを黙って落とさずにログに残せる（`entryWatchEpisodes` と同じ）。
+   * どの台帳も世代を持たない場合 `generation` は 0。
    */
   highestSiblingGeneration(): { generation: number; skipped: string[] } {
     const skipped: string[] = [];
@@ -338,6 +453,7 @@ export class ManagedEmailStateStore {
     for (const name of names) {
       // The legacy ledger, the identity-keyed ledgers, and the legacy archives
       // — never an in-flight <uuid>.tmp or the lock metadata.
+      // 旧台帳、ID キー付き台帳、旧台帳の退避ファイルが対象 — 書き込み途中の <uuid>.tmp やロックのメタデータは対象外。
       if (!/^managed-state(-[0-9a-f]{16})?\.json(\.stranded-.+)?$/.test(name)) {
         continue;
       }
@@ -358,12 +474,14 @@ export class ManagedEmailStateStore {
       } catch {
         // An unreadable sibling contributes nothing to the number, but name it
         // so the operator can find the corrupt generation source.
+        // 読めない兄弟ファイルは数値に寄与しないが、運用者が壊れた世代の取得元を見つけられるよう名前を記録する。
         skipped.push(filePath);
       }
     }
     return { generation: highest, skipped };
   }
 
+  // 【補足】アトミック保存（一時ファイル排他作成 → 書き込み → fsync → rename）。state.ts の EmailStateStore.save と同じ手法。
   save(state: ManagedEmailState): void {
     mkdirSync(this.directory, { recursive: true, mode: 0o700 });
     const temporary = join(this.directory, `${randomUUID()}.tmp`);
@@ -386,5 +504,6 @@ export class ManagedEmailStateStore {
   }
 }
 
+// 【補足】SHA-256 の 16 進ダイジェスト（state.ts の digest と同じ実装）。
 export const digest = (value: string): string =>
   createHash('sha256').update(value).digest('hex');

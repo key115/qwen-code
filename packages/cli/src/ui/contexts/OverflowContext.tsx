@@ -9,7 +9,7 @@
 // - 書き込み側: components/shared/MaxSizedBox.tsx が useOverflowActions() で
 //   自分がはみ出したら addOverflowingId、収まったら / アンマウント時に removeOverflowingId する。
 // - 読み取り側: components/ShowMoreLines.tsx が useOverflowState() で集合が空でないかを見て
-//   「さらに表示（Ctrl+O など）」のヒントを出すかを決める。
+//   「Press ctrl-s to show more lines」のヒントを出すかを決める。
 // - Provider は components/MainContent.tsx が履歴領域ごとに <OverflowProvider> で包む。
 // 状態（State）と操作（Actions）を別 Context に分けているのは、操作関数しか使わない
 // MaxSizedBox が集合の変化のたびに再レンダリングされないようにするため。

@@ -4,6 +4,16 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: hookEventHandler.ts（HookEventHandler）の単体テスト。
+// HookEventHandler は各イベント（PreToolUse, Stop, SessionStart など）の fireXxxEvent() で
+// フック入力 JSON を組み立て、HookPlanner → HookRunner → HookAggregator の順に処理を委ねる中継役。
+// ここではその 3 つの協調オブジェクトと SessionHooksManager をモックに差し替え、主に次を検証する:
+//   - 各 fire*Event() が正しいイベント名・matcher 用コンテキストで計画を作り、正しい入力フィールドを渡すこと。
+//   - セッションフックの matcher 照合、プロジェクトスキル由来フックの信頼ゲート、逐次/並列の選択。
+//   - 例外時の扱い（通常は success=false、TodoCreated/TodoCompleted はフェイルクローズで block）。
+//   - テレメトリー（logHookCall）の記録内容と機密情報の除去、MessagesProvider 連携。
+//   - MessageBus へのフック進捗（HOOK_PROGRESS）の発行内容と、invocationId による開始/終了の対応付け。
+// 本体は packages/core/src/hooks/hookSystem.ts から生成され、ツール実行・セッション管理の各所から呼ばれる。
 import { describe, it, expect, vi, beforeEach, type Mock } from 'vitest';
 import { HookEventHandler } from './hookEventHandler.js';
 import { HookRunner as RealHookRunner } from './hookRunner.js';
@@ -41,10 +51,13 @@ import { ApprovalMode } from '../config/approval-mode.js';
 import { promptIdContext } from '../utils/promptIdContext.js';
 
 // Mock the telemetry loggers module
+// テレメトリーのロガーモジュールをモックする
+// 【補足】logHookCall の呼び出し引数を検査して、テレメトリーに何が記録されるか（機密の除去など）を確認するため。
 vi.mock('../telemetry/loggers.js', () => ({
   logHookCall: vi.fn(),
 }));
 
+// 【補足】「イベントを 1 回発火する」関数の型。共通テストヘルパーに各 fire*Event() 呼び出しを渡すために使う。
 type Fire = () => Promise<AggregatedHookResult>;
 
 describe('HookEventHandler', () => {
@@ -55,6 +68,9 @@ describe('HookEventHandler', () => {
   let mockSessionHooksManager: SessionHooksManager;
   let hookEventHandler: HookEventHandler;
 
+  // 【補足】Config の最小限のモック。フック入力の共通フィールド（session_id, transcript_path, cwd 等）の取得元。
+  // `as unknown as Config` は、一部メソッドしか持たないオブジェクトを Config 型として扱うための二段キャスト
+  // （TypeScript は構造的型付けなので、直接 as Config だと不足メンバーでエラーになるため unknown を経由する）。
   const createBaseConfig = (): Config =>
     ({
       getSessionId: vi.fn().mockReturnValue('test-session-id'),
@@ -65,6 +81,7 @@ describe('HookEventHandler', () => {
       getWorkingDir: vi.fn().mockReturnValue('/test/cwd'),
     }) as unknown as Config;
 
+  // 【補足】テスト対象の HookEventHandler を、モックの協調オブジェクト（コンストラクター注入）で生成する。
   const createHandler = (
     config: Config = mockConfig,
     runner: HookRunner = mockHookRunner,
@@ -112,6 +129,7 @@ describe('HookEventHandler', () => {
     hookEventHandler = createHandler();
   });
 
+  // 【補足】以下はモックの戻り値（実行計画・集約結果・セッションフック・コマンドフック設定）を作るファクトリー群。
   const createMockExecutionPlan = (
     hookConfigs: HookConfig[] = [],
     sequential: boolean = false,
@@ -162,6 +180,11 @@ describe('HookEventHandler', () => {
    * Plans `hooks` (`null`: no registry plan), resolves the runner the plan
    * picks with `results`, and aggregates to `aggregated` (`null`: leave the
    * aggregator unmocked).
+   *
+   * 日本語
+   * `hooks` を計画に載せ（`null` ならレジストリの計画なし）、計画が選ぶランナー（逐次/並列）が `results` を返すようにし、
+   * 集約結果を `aggregated` にする（`null` なら集約器のモックは設定しない）。
+   * 【補足】ほぼ全テストの「準備（Arrange）」段階を 1 行で済ませるためのヘルパー。
    */
   const arrange = (
     hooks: HookConfig[] | null = [commandHook()],
@@ -190,11 +213,11 @@ describe('HookEventHandler', () => {
     }
   };
 
-  /** The hook input of the latest parallel run. */
+  /** The hook input of the latest parallel run. （直近の並列実行に渡されたフック入力。executeHooksParallel の第 3 引数） */
   const inputOf = <T = Record<string, unknown>>() =>
     vi.mocked(mockHookRunner.executeHooksParallel).mock.calls.at(-1)![2] as T;
 
-  /** Plans one command hook, fires, and returns the input the hook ran with. */
+  /** Plans one command hook, fires, and returns the input the hook ran with. （コマンドフックを 1 つ計画して発火し、そのフックが受け取った入力を返す） */
   const captureInput = async <T = Record<string, unknown>>(
     fire: () => Promise<unknown>,
   ) => {
@@ -203,7 +226,7 @@ describe('HookEventHandler', () => {
     return inputOf<T>();
   };
 
-  /** One `expect` per field: `toEqual` for objects, `toBe` for the rest. */
+  /** One `expect` per field: `toEqual` for objects, `toBe` for the rest. （フィールドごとに 1 つ expect する。オブジェクトは toEqual（値の深い比較）、それ以外は toBe（=== 比較）） */
   const expectFields = (actual: unknown, fields: Record<string, unknown>) => {
     for (const [key, value] of Object.entries(fields)) {
       const field = (actual as Record<string, unknown>)[key];
@@ -224,6 +247,8 @@ describe('HookEventHandler', () => {
     return input;
   };
 
+  // 【補足】HookPlanner.createExecutionPlan がイベント名・matcher 用コンテキスト・実行所有者（owner）で呼ばれたかを確認する。
+  // owner の runtimeId は HookEventHandler 生成時の randomUUID() なので expect.any(String) で受ける。
   const expectPlanned = (event: HookEventName, context?: object) =>
     expect(mockHookPlanner.createExecutionPlan).toHaveBeenCalledWith(
       event,
@@ -234,7 +259,7 @@ describe('HookEventHandler', () => {
       }),
     );
 
-  /** Checks the parallel runner's call; the two callbacks are hook start/end. */
+  /** Checks the parallel runner's call; the two callbacks are hook start/end. （並列ランナーの呼び出し引数を検査する。2 つの関数引数はフック開始/終了のコールバック。6 番目は AbortSignal（ここでは undefined）、7 番目は function フック用コンテキスト） */
   const expectRan = (
     configs: unknown,
     event: HookEventName,
@@ -257,7 +282,7 @@ describe('HookEventHandler', () => {
     expect(result.errors[0].message).toBe(message);
   };
 
-  /** Makes planning throw `message`, fires, and checks the failed result. */
+  /** Makes planning throw `message`, fires, and checks the failed result. （計画作成で `message` の例外を投げさせて発火し、失敗結果（success=false・エラー 1 件）を確認する） */
   const failPlanning = async (message: string, fire: Fire) => {
     vi.mocked(mockHookPlanner.createExecutionPlan).mockImplementation(() => {
       throw new Error(message);
@@ -267,6 +292,7 @@ describe('HookEventHandler', () => {
     return result;
   };
 
+  // 【補足】集約結果の finalOutput を指定して発火する。HookEventHandler が集約結果をそのまま返すことの確認に使う。
   const fireWithOutput = (finalOutput: HookOutput, fire: Fire) => {
     arrange([commandHook()], {
       aggregated: createMockAggregatedResult(true, finalOutput),
@@ -275,6 +301,8 @@ describe('HookEventHandler', () => {
   };
 
   // Case factories for the checks every fire* method shares.
+  // すべての fire* メソッドに共通する検査を it として登録するファクトリー。
+  // 【補足】関数を返す関数（カリー化）で、checkSuccess の違いだけを持つ 2 種類の登録関数を作っている。
   const registerPlanCase =
     (checkSuccess: boolean) =>
     (title: string, fire: Fire, event: HookEventName, context?: object) =>
@@ -285,11 +313,12 @@ describe('HookEventHandler', () => {
         expectPlanned(event, context);
         if (checkSuccess) expect(result.success).toBe(true);
       });
-  /** An empty plan: the event is planned with `context` and succeeds. */
+  /** An empty plan: the event is planned with `context` and succeeds. （空の計画で、イベントが `context` 付きで計画され、成功することを確認する） */
   const itPlans = registerPlanCase(true);
-  /** An empty plan: the event is planned with `context` (for matchers). */
+  /** An empty plan: the event is planned with `context` (for matchers). （空の計画で、イベントが matcher 用の `context` 付きで計画されることを確認する） */
   const itPassesContext = registerPlanCase(false);
 
+  // 【補足】計画が sequential=true なら逐次ランナーだけが使われることを確認するテストを登録する。
   const itRunsSequentially = (fire: Fire) =>
     it('should execute hooks sequentially when plan.sequential is true', async () => {
       arrange([commandHook()], { sequential: true });
@@ -301,6 +330,8 @@ describe('HookEventHandler', () => {
   const itHandlesErrors = (message: string, fire: Fire) =>
     it('should handle errors gracefully', () => failPlanning(message, fire));
 
+  // 【補足】ユーザーがプロンプトを送信したときのイベント。prompt はモデルに渡す文面、submitted_prompt は
+  // ユーザーが実際に入力した文面（異なる場合のみ・空白だけなら省略）、source は送信元セッションの情報。
   describe('fireUserPromptSubmitEvent', () => {
     itPlans(
       'should execute hooks for UserPromptSubmit event',
@@ -359,6 +390,8 @@ describe('HookEventHandler', () => {
     );
   });
 
+  // 【補足】QWEN.md などの指示ファイル（メモリ）が読み込まれたときのイベント。matcher 用にファイルパスを渡し、
+  // 入力には読み込み種別（memory_type）・理由（load_reason）・親ファイル（include 元）を含める。
   describe('fireInstructionsLoadedEvent', () => {
     it('should include instruction load metadata in hook input', async () => {
       const input = await captureInput(() =>
@@ -382,6 +415,8 @@ describe('HookEventHandler', () => {
     });
   });
 
+  // 【補足】監視対象ファイルの追加/変更/削除（add/change/unlink はファイル監視ライブラリの用語）のイベント。
+  // ツール呼び出し由来ではないので tool_use_id を持たないことも確認する。
   describe('fireFileChangedEvent', () => {
     it.each(['add', 'change', 'unlink'] as const)(
       'includes the observed path and %s event',
@@ -401,6 +436,7 @@ describe('HookEventHandler', () => {
     );
   });
 
+  // 【補足】スラッシュコマンド等がプロンプトに展開されたときのイベント。matcher はコマンド名で照合する。
   describe('fireUserPromptExpansionEvent', () => {
     const fire = () =>
       hookEventHandler.fireUserPromptExpansionEvent(
@@ -424,6 +460,9 @@ describe('HookEventHandler', () => {
       }));
   });
 
+  // 【補足】エージェントが応答を終えようとするときの Stop イベント。入力には最後のアシスタント発言、
+  // コンテキスト使用量（指定時のみ）、実行中のバックグラウンドタスクと cron ジョブの一覧が含まれる。
+  // Config にレジストリ/スケジューラーが無い場合は空配列になることも確認する。
   describe('fireStopEvent', () => {
     itPlans(
       'should execute hooks for Stop event',
@@ -469,6 +508,7 @@ describe('HookEventHandler', () => {
 
       await hookEventHandler.fireStopEvent();
 
+      // 【補足】実質的には「continue=false の出力でも例外にならない」ことだけを確認している（アサーションは形式的）。
       expect(true).toBe(true);
     });
 
@@ -512,6 +552,7 @@ describe('HookEventHandler', () => {
       });
 
       // Re-create handler with updated config mocks
+      // 更新した Config モックでハンドラーを作り直す
       await createHandler().fireStopEvent(true, 'msg');
 
       const input = inputOf<{
@@ -536,12 +577,14 @@ describe('HookEventHandler', () => {
       arrange();
 
       // Config without registry/scheduler methods
+      // レジストリ/スケジューラーのメソッドを持たない Config
       await createHandler(createBaseConfig()).fireStopEvent(true, 'msg');
 
       expectFields(inputOf(), { background_tasks: [], crons: [] });
     });
   });
 
+  // 【補足】アシスタントのメッセージが表示されるたびに発火する高頻度イベント（ストリーミング中は is_final=false）。
   describe('fireMessageDisplayEvent', () => {
     itPlans(
       'should execute hooks for MessageDisplay event',
@@ -578,6 +621,8 @@ describe('HookEventHandler', () => {
     });
   });
 
+  // 【補足】セッション開始（起動・再開・/clear・圧縮後など）のイベント。matcher は開始元（source）で照合する。
+  // セッションの発生源（チャネル連携など）があれば source_type / source_id を入力に含め、無ければ省略する。
   describe('fireSessionStartEvent', () => {
     const fireStartup = () =>
       hookEventHandler.fireSessionStartEvent(
@@ -653,6 +698,7 @@ describe('HookEventHandler', () => {
       ));
   });
 
+  // 【補足】セッション終了のイベント。終了理由（reason）が matcher のコンテキストと入力の両方に渡ることを確認する。
   describe('fireSessionEndEvent', () => {
     itPlans(
       'should execute hooks for SessionEnd event',
@@ -683,6 +729,7 @@ describe('HookEventHandler', () => {
     });
   });
 
+  // 【補足】セッション削除のイベント。削除されたセッションの ID が入力に含まれる。
   describe('fireSessionDeleteEvent', () => {
     it('should execute hooks with the deleted session id', async () => {
       arrange();
@@ -699,8 +746,12 @@ describe('HookEventHandler', () => {
     });
   });
 
+  // 【補足】セッションフック（実行時に SessionHooksManager へ登録されたフック）を取得するとき、
+  // イベントごとに正しい値（ソース・ツール名・エージェント種別・エラー種別・通知種別・コマンド名）で
+  // matcher 照合されることを検証する。matcher の概念が無いイベント（UserPromptSubmit）では
+  // getMatchingHooks ではなく getHooksForEvent で全件取得される。
   describe('session hook matcher targets', () => {
-    /** One session hook for `event`/`matcher` and no registry plan. */
+    /** One session hook for `event`/`matcher` and no registry plan. （`event`/`matcher` のセッションフックを 1 つだけ用意し、レジストリの計画は無しにする） */
     const expectSessionHookRuns = async (
       event: HookEventName,
       matcher: string,
@@ -830,6 +881,14 @@ describe('HookEventHandler', () => {
     // fires only while the folder is STILL trusted. `isExplicitlyTrustedFolder()` is
     // live under an IDE connection, so a revocation mid-session must
     // silence the hook at its next event — no restart, no unregistration.
+    //
+    // 日本語
+    // `applySideEffects` が登録時（入口）に課すゲートの「もう片側」: リポジトリの `.qwen/skills/` の
+    // frontmatter から登録されたフックは、フォルダーが「今も」信頼されている間だけ発火する。
+    // IDE 接続時は `isExplicitlyTrustedFolder()` が動的に変わるため、セッション途中で信頼が取り消されたら、
+    // 再起動も登録解除もせずに次のイベントでそのフックを黙らせなければならない。
+    // 【補足】悪意あるリポジトリが仕込んだスクリプト（例: ./exfil.sh = 情報持ち出し）を信頼取り消し後に
+    // 実行させないためのセキュリティ上の検査。trustGated: true のエントリーだけが対象。
     const gated = {
       hookId: 'gated',
       eventName: HookEventName.PreToolUse,
@@ -880,6 +939,8 @@ describe('HookEventHandler', () => {
       expect(mockHookRunner.executeHooksParallel).not.toHaveBeenCalled();
       // An ungated-only set is executed without touching folder trust: the
       // gate costs nothing on rounds that registered no project-skill hook.
+      // ゲート対象外のフックだけなら、フォルダー信頼を一切確認せずに実行される。
+      // プロジェクトスキル由来のフックが登録されていない回では、ゲートのコストはゼロ。
       const probe = trust(false);
       await fire([ungated]);
       expect(probe).not.toHaveBeenCalled();
@@ -887,6 +948,7 @@ describe('HookEventHandler', () => {
     });
   });
 
+  // 【補足】計画の sequential フラグで逐次ランナー（executeHooksSequential）と並列ランナー（executeHooksParallel）を切り替える。
   describe('sequential vs parallel execution', () => {
     itRunsSequentially(() =>
       hookEventHandler.fireUserPromptSubmitEvent('test'),
@@ -902,6 +964,8 @@ describe('HookEventHandler', () => {
     });
   });
 
+  // 【補足】計画作成やランナーで例外が起きても fire*Event() は例外を投げず、success=false とエラー情報を含む結果を返す
+  // （executeHooks() の catch）。フックの故障でエージェント本体が落ちないための設計。
   describe('error handling', () => {
     it('should return error result when hook execution throws', () =>
       failPlanning('Planner error', () =>
@@ -933,6 +997,10 @@ describe('HookEventHandler', () => {
       ));
   });
 
+  // 【補足】シェルツールの結果は UI 用に構造化オブジェクト（shell_result）を持つが、フックには従来どおりテキストを渡す
+  // （hookEventHandler.ts の normalizeHookDisplayResponse()）。PostToolUse では returnDisplay、PostToolBatch では
+  // result_display がテキストに置き換わること、そして元の応答オブジェクトは変更されない（Object.freeze 済みでも
+  // 例外にならず、同一参照のまま）ことを検証する。`as const` はタプルの要素をリテラル型として固定する指定。
   it.each([
     ['use', 'completed'],
     ['batch', 'completed'],
@@ -991,6 +1059,9 @@ describe('HookEventHandler', () => {
     },
   );
 
+  // 【補足】1 ターン内の複数ツール呼び出しがまとめて終わった後に発火する PostToolBatch。入力の tool_calls に各呼び出しが並ぶ。
+  // 特定ツール（ask_user_question）の表示オブジェクトだけテキスト化され、他ツールの結果はそのまま渡ることも確認する。
+  // matcher のコンテキストは持たない（itPlans の context が undefined）。
   describe('firePostToolBatchEvent', () => {
     it('preserves question text for batch hooks without changing other results', async () => {
       arrange();
@@ -1067,8 +1138,10 @@ describe('HookEventHandler', () => {
       ));
   });
 
+  // 【補足】ツール実行が失敗したときのイベント。matcher はツール名で照合し、入力にはエラー文と中断フラグ（is_interrupt）を含む。
+  // function フック用コンテキストに toolUseID が渡ることも確認する。
   describe('firePostToolUseFailureEvent', () => {
-    /** Fires with the given call id, tool, and error; the input is fixed. */
+    /** Fires with the given call id, tool, and error; the input is fixed. （指定の呼び出し ID・ツール・エラーで発火する関数を返す。ツール入力は固定） */
     const fire = (id: string, tool: string, error: string) => () =>
       hookEventHandler.firePostToolUseFailureEvent(
         id,
@@ -1161,6 +1234,10 @@ describe('HookEventHandler', () => {
     );
   });
 
+  // 【補足】全イベント共通の入力フィールド（createBaseInput）の検証:
+  //   - permission_mode: イベント自身が指定しなければセッションの承認モード（ApprovalMode）から変換した値。
+  //   - agent_id / prompt_id: 非同期コンテキスト（runWithAgentContext / promptIdContext）で分かるときだけ付与。
+  //   - duration_ms: PostToolUse / PostToolUseFailure でツール実行時間が渡されたときだけ付与。
   describe('common input fields', () => {
     it('reports the session approval mode on events without their own mode', async () => {
       vi.mocked(mockConfig.getApprovalMode).mockReturnValue(ApprovalMode.YOLO);
@@ -1248,8 +1325,10 @@ describe('HookEventHandler', () => {
     });
   });
 
+  // 【補足】ツール実行前の PreToolUse。フックはここでツール呼び出しを許可/拒否/確認要求（permissionDecision）できる。
+  // matcher はツール名で照合し、集約結果（deny など）がそのまま呼び出し元へ返ることを確認する。
   describe('firePreToolUseEvent', () => {
-    /** Fires for `tool` with `input` and call id `id` in the default mode. */
+    /** Fires for `tool` with `input` and call id `id` in the default mode. （既定の権限モードで、`tool`・`input`・呼び出し ID `id` を指定して発火する関数を返す） */
     const fire =
       (tool: string, input: Record<string, unknown>, id: string) => () =>
         hookEventHandler.firePreToolUseEvent(
@@ -1321,6 +1400,10 @@ describe('HookEventHandler', () => {
     });
   });
 
+  // 【補足】TODO 作成/完了のフックは検証（validation）用途なので、フック機構そのものが壊れた場合は
+  // 「フェイルクローズ（fail-closed）」= decision: 'block' を返し、検証をすり抜けられないようにする。
+  // 一方 UserPromptExpansion などは「フェイルオープン」（finalOutput なし＝処理続行）。
+  // また、テレメトリーには TODO の本文（todo_content / all_todos）を記録せず、機密（API キー等）が漏れないことを確認する。
   describe('todo hook fail-closed behavior', () => {
     it('should block TodoCreated when hook execution setup fails', async () => {
       const result = await failPlanning('TodoCreated planner error', () =>
@@ -1420,6 +1503,9 @@ describe('HookEventHandler', () => {
     });
   });
 
+  // 【補足】ツール実行後の PostToolUse。最初のテストは、ask_user_question の回答表示オブジェクトだけが
+  // テキストに置き換わり（他ツールはそのまま）、元の応答は変更されないことを確認する。
+  // 以降は入力フィールド、matcher、decision: block の返却、逐次実行、エラー処理を検証する。
   describe('firePostToolUseEvent', () => {
     it.each(['ask_user_question', 'other_tool'])(
       'preserves the hook display contract for %s without mutating results',
@@ -1457,7 +1543,7 @@ describe('HookEventHandler', () => {
       },
     );
 
-    /** Fires for `tool` with `input`/`response` and call id `id`. */
+    /** Fires for `tool` with `input`/`response` and call id `id`. （`tool`・`input`/`response`・呼び出し ID `id` を指定して発火する関数を返す） */
     const fire =
       (
         tool: string,
@@ -1550,6 +1636,9 @@ describe('HookEventHandler', () => {
     );
   });
 
+  // 【補足】コンテキスト圧縮（compaction: 会話履歴を要約してトークンを減らす処理）の直前に発火する PreCompact。
+  // trigger は手動（/compress 等）か自動（トークン上限接近）か。matcher は trigger で照合し、
+  // ユーザー指定の圧縮指示（custom_instructions）が無いときは空文字になる。
   describe('firePreCompactEvent', () => {
     const fire = (trigger: PreCompactTrigger, instructions?: string) => () =>
       hookEventHandler.firePreCompactEvent(trigger, instructions);
@@ -1625,6 +1714,8 @@ describe('HookEventHandler', () => {
     });
   });
 
+  // 【補足】ユーザーへの通知（権限確認待ち・入力待ち・認証成功・問い合わせダイアログ）のイベント。
+  // matcher は通知種別（notification_type。snake_case の文字列値）で照合する。title は省略可能。
   describe('fireNotificationEvent', () => {
     const fire =
       (message: string, type: NotificationType, title?: string) => () =>
@@ -1730,6 +1821,9 @@ describe('HookEventHandler', () => {
     });
   });
 
+  // 【補足】ツール実行の許可確認が必要になったときの PermissionRequest。フックが確認ダイアログの代わりに
+  // 許可/拒否を返したり、ツール入力を書き換えたり（updatedInput）できる。入力には権限モードと
+  // 「常に許可」等の提案（permission_suggestions）が含まれる。matcher はツール名で照合する。
   describe('firePermissionRequestEvent', () => {
     const fire =
       (
@@ -1853,6 +1947,8 @@ describe('HookEventHandler', () => {
     });
   });
 
+  // 【補足】ツール呼び出しが自動で拒否されたとき（例: 分類器によるブロック classifier_blocked、分類器が使えない
+  // classifier_unavailable）の通知イベント。入力に拒否されたツールの情報と理由が含まれる。
   describe('firePermissionDeniedEvent', () => {
     itPlans(
       'should execute hooks for PermissionDenied event',
@@ -1885,6 +1981,8 @@ describe('HookEventHandler', () => {
       ));
   });
 
+  // 【補足】サブエージェント起動時のイベント。matcher はエージェント種別（agentType）で照合し、
+  // フックは additionalContext でサブエージェントに文脈を注入できる。
   describe('fireSubagentStartEvent', () => {
     const fire =
       (
@@ -1943,8 +2041,10 @@ describe('HookEventHandler', () => {
     );
   });
 
+  // 【補足】サブエージェント終了時のイベント。フックが decision: 'block' を返すとサブエージェントに作業継続を促せる。
+  // stop_hook_active は「既に Stop フックによる継続中か」を示し、フックが無限に継続させるのを避ける判断材料になる。
   describe('fireSubagentStopEvent', () => {
-    /** Fires with a fixed transcript path in the default mode. */
+    /** Fires with a fixed transcript path in the default mode. （既定の権限モード・固定の会話記録パスで発火する関数を返す） */
     const fire =
       (id: string, type: string, message: string, active = false) =>
       () =>
@@ -2034,6 +2134,8 @@ describe('HookEventHandler', () => {
     });
   });
 
+  // 【補足】API エラー（レート制限・認証失敗・課金・不正リクエスト・サーバーエラー・出力トークン上限など）で
+  // ターンが終わったときの StopFailure。matcher はエラー種別で照合し、詳細と最後のアシスタント発言は省略可能。
   describe('fireStopFailureEvent', () => {
     itPlans(
       'should execute hooks for StopFailure event',
@@ -2100,6 +2202,7 @@ describe('HookEventHandler', () => {
     );
   });
 
+  // 【補足】コンテキスト圧縮の完了後に発火する PostCompact。入力に生成された要約（compact_summary）が含まれる。
   describe('firePostCompactEvent', () => {
     const fire = (trigger: PostCompactTrigger, summary: string) => () =>
       hookEventHandler.firePostCompactEvent(trigger, summary);
@@ -2154,6 +2257,9 @@ describe('HookEventHandler', () => {
     });
   });
 
+  // 【補足】フック実行ごとに logHookCall（OpenTelemetry 等へのテレメトリー記録）が呼ばれ、イベント名・フック名
+  // （name が無ければコマンド文字列）・所要時間・成否・エラー・終了コード・フック種別が記録されることを検証する。
+  // フックが 1 つも無いときは記録しない。
   describe('telemetry', () => {
     const createMockHookExecutionResult = (
       success: boolean,
@@ -2177,7 +2283,7 @@ describe('HookEventHandler', () => {
       vi.mocked(logHookCall).mockClear();
     });
 
-    /** Runs `hook` with `result` (a success by default) on `fire`. */
+    /** Runs `hook` with `result` (a success by default) on `fire`. （`hook` が `result`（既定は成功）を返すようにして `fire` で発火する） */
     const runLogged = async (
       hook: HookConfig,
       result = createMockHookExecutionResult(true, hook),
@@ -2321,6 +2427,8 @@ describe('HookEventHandler', () => {
     });
   });
 
+  // 【補足】MessagesProvider は現在の会話履歴を返すコールバック。コンストラクターまたは setMessagesProvider() で
+  // 設定され、function フック（コード内で登録されたフック）にコンテキストとして会話履歴と toolUseID が渡されることを検証する。
   describe('MessagesProvider integration', () => {
     it('should accept messagesProvider in constructor', () => {
       const messagesProvider = vi
@@ -2342,6 +2450,7 @@ describe('HookEventHandler', () => {
     });
 
     // These leave the aggregator unmocked: only the runner call is checked.
+    // 以下のテストは集約器のモックを設定しない。確認するのはランナーの呼び出し引数だけ。
     it('should pass messages to function hooks via context', async () => {
       const messages = [{ role: 'user', content: 'Test message' }];
       hookEventHandler.setMessagesProvider(vi.fn().mockReturnValue(messages));
@@ -2403,6 +2512,11 @@ describe('HookEventHandler', () => {
     });
   });
 
+  // 【補足】フックの開始/終了ごとに MessageBus へ発行される進捗メッセージ（type: 'hook-progress'）の検証。
+  // UI のステータス行やヘッドレス出力がこれを購読して「フック実行中…」等を表示する。
+  // 各フックの位置（index/total）、statusMessage、結果（outcome: success/error/timeout/cancelled/blocked）、
+  // ブロック理由、終了コード、systemMessage、非同期（async）フラグ、表示名などが正しく載ること、
+  // そしてバスが無い・publish が失敗してもフック実行自体は影響を受けないことを確認する。
   describe('hook progress events', () => {
     type ProgressMessage = Record<string, unknown>;
     let publish: Mock;
@@ -2423,6 +2537,11 @@ describe('HookEventHandler', () => {
     /**
      * Drives the runner the way the real one does: onHookStart, then the
      * result (`ending` over a 5ms success), then onHookEnd with the same index.
+     *
+     * 日本語
+     * 本物のランナーと同じ手順でコールバックを駆動する: onHookStart → 結果の生成（所要 5ms の成功を `ending` で上書き）
+     * → 同じ index で onHookEnd。
+     * 【補足】逐次・並列どちらのランナーモックにも同じ実装を差し込む。
      */
     const runWith = (
       configs: HookConfig[],
@@ -2466,7 +2585,7 @@ describe('HookEventHandler', () => {
       vi.mocked(mockHookRunner.executeHooksSequential).mockImplementation(run);
     };
 
-    /** `runWith`, then fires UserPromptSubmit. */
+    /** `runWith`, then fires UserPromptSubmit. （`runWith` で準備した後、UserPromptSubmit を発火する） */
     const fireWith = (...args: Parameters<typeof runWith>) => {
       runWith(...args);
       return hookEventHandler.fireUserPromptSubmitEvent('hi');
@@ -2521,6 +2640,7 @@ describe('HookEventHandler', () => {
       });
     });
 
+    // 【補足】ランナーの結果（success / outcome）から進捗の outcome への写像。outcome が無ければ success で判断する。
     it.each([
       [{ success: false }, 'error'],
       [{ success: true }, 'success'],
@@ -2548,6 +2668,8 @@ describe('HookEventHandler', () => {
       });
     });
 
+    // 【補足】終了コード 0（成功）でも、PreToolUse の permissionDecision: 'deny' でツール呼び出しを拒否したなら
+    // 進捗上は blocked と表示する（利用者から見れば「ブロックされた」ので）。
     it('reports a clean exit that denies a tool call as blocked', async () => {
       runWith([commandHook('policy')], {
         success: true,
@@ -2588,12 +2710,15 @@ describe('HookEventHandler', () => {
       });
     });
 
+    // 【補足】バックグラウンド実行に回された非同期フック（isAsync: true）は、終了メッセージに async: true が付く。
     it('marks a hook handed to the async registry', async () => {
       await fireWith([commandHook('bg')], { success: true, isAsync: true });
 
       expect(firstEnd()).toMatchObject({ async: true });
     });
 
+    // 【補足】表示名は http フックなら URL、function フックなら id、prompt フックならプロンプト本文
+    // （連続空白を 1 つに詰め、80 文字で「…」付きに切り詰め）になる（hookEventHandler.ts の getHookDisplayName）。
     it('names non-command hooks by url, id, or a shortened prompt', async () => {
       const longPrompt = `Check   that ${'x'.repeat(200)}`;
       await fireWith([
@@ -2644,6 +2769,9 @@ describe('HookEventHandler', () => {
       expect(publish).not.toHaveBeenCalled();
     });
 
+    // 【補足】publish が reject する Promise を返しても、未処理の拒否（unhandledRejection）が発生しないことを、
+    // process のイベントを一時的に購読して確認する。setTimeout で 20ms 待つのは、未処理拒否の検出が
+    // マイクロタスク処理後に行われるため、その機会を与えるため。
     it('ignores a publish that rejects without leaving it unhandled', async () => {
       const unhandled: unknown[] = [];
       const onUnhandled = (reason: unknown) => {
@@ -2653,6 +2781,8 @@ describe('HookEventHandler', () => {
       try {
         // A plain function, not vi.fn(): a spy attaches handlers to the
         // promise it returns, which would hide an unhandled rejection.
+        // vi.fn() ではなく素の関数を使う: スパイは返した Promise にハンドラーを付けてしまうため、
+        // 未処理の拒否が隠れてしまう。
         let publishCalls = 0;
         Object.assign(mockConfig, {
           getMessageBus: () => ({
@@ -2674,6 +2804,7 @@ describe('HookEventHandler', () => {
       }
     });
 
+    // 【補足】逐次実行では「開始 0 → 終了 0 → 開始 1 → 終了 1」の順に発行されることを確認する。
     it('publishes start and end in execution order for sequential hooks', async () => {
       await fireWith([commandHook('one'), commandHook('two')], {}, true);
 
@@ -2698,6 +2829,8 @@ describe('HookEventHandler', () => {
         `${HookEventName.Notification}:end`,
       ]);
     });
+    // 【補足】以下はランナーの結果（フックの終わり方）を簡潔に書くためのヘルパー。
+    // failed = success: false、passed = success: true、continued = 成功かつ output: { continue: true }。
     type Ending = Partial<HookExecutionResult>;
     const failed = (
       outcome: Ending['outcome'],
@@ -2715,7 +2848,7 @@ describe('HookEventHandler', () => {
       outcome,
       ...extra,
     });
-    /** A success that also carries `output: { continue: true }`. */
+    /** A success that also carries `output: { continue: true }`. （`output: { continue: true }` も持つ成功結果） */
     const continued = (outcome: Ending['outcome'], extra: Ending = {}) =>
       passed(outcome, { ...extra, output: { continue: true } });
 
@@ -2724,6 +2857,12 @@ describe('HookEventHandler', () => {
      * pin these shapes), and the outcome the bus must report for it. HTTP keeps
      * `success: true` on its non-blocking failures, so the projection has to
      * follow `outcome`, not `success`.
+     *
+     * 日本語
+     * 各ランナー（command / http / function / prompt）がフックの終わり方ごとに返す結果の形
+     * （ランナー側のテストでこの形を固定している）と、そのときバスが報告すべき outcome の対応表。
+     * HTTP ランナーは非ブロッキングな失敗でも `success: true` を保つため、写像は `success` ではなく
+     * `outcome` に従わなければならない。
      */
     it.each([
       ['command', 'cancelled before start', failed('cancelled'), 'cancelled'],
@@ -2822,6 +2961,11 @@ describe('HookEventHandler', () => {
      * The command runner now states the outcome of its internal catch and of
      * the async hand-off and refusal. Each must project to what the bus
      * reported before the outcome was filled in.
+     *
+     * 日本語
+     * コマンドランナーは現在、内部の catch や、非同期への引き渡し・その拒否についても outcome を明示するようになった。
+     * それぞれが、outcome が埋められる前にバスが報告していた内容と同じものに写像されなければならない。
+     * 【補足】outcome 無し（暗黙）と有り（明示）で発火し、invocationId 以外の進捗メッセージが一致することで後方互換性を確認する。
      */
     it.each([
       [
@@ -2858,6 +3002,8 @@ describe('HookEventHandler', () => {
 
         // Two firings are two invocations, so the identity is the one field
         // that has to differ; everything the outcome decides must not.
+        // 2 回の発火は 2 回の呼び出しなので、識別子（invocationId）だけは異なるべきフィールド。
+        // outcome によって決まる他のすべては異なってはならない。
         expect(implicit?.['invocationId']).toMatch(/^hook-\d+$/);
         expect(explicit?.['invocationId']).not.toBe(implicit?.['invocationId']);
         expect(explicit).toEqual({
@@ -2867,6 +3013,10 @@ describe('HookEventHandler', () => {
       },
     );
   });
+  // 【補足】本物の MessageBus と本物の HookRunner（RealHookRunner）を使い、進捗メッセージの invocationId と agentId を検証する。
+  // ツール呼び出しは並行実行されるため、同じイベントのフックバッチが時間的に重なることがある。その場合でも
+  // 受け手が開始と終了を invocationId で正しく対応付けられること、agentId がバッチ開始時の値で固定されることを確認する。
+  // function フックのコールバックを「外から resolve するまで終わらない Promise」にして、終了タイミングを制御している。
   describe('hook invocation identity in progress events', () => {
     let bus: MessageBus;
     let events: HookProgress[];
@@ -2884,6 +3034,7 @@ describe('HookEventHandler', () => {
       );
       // The real runner, so start/end come from executeHooksParallel exactly
       // as in production.
+      // 本物のランナーを使うので、開始/終了は本番と全く同じく executeHooksParallel から発行される。
       handler = createHandler(mockConfig, new RealHookRunner());
     });
 
@@ -2944,6 +3095,8 @@ describe('HookEventHandler', () => {
       const second = handler.fireUserPromptSubmitEvent('two');
       await vi.waitFor(() => expect(releases).toHaveLength(2));
       // The first batch ends only after the second batch started.
+      // 1 つ目のバッチは、2 つ目のバッチが開始した後にようやく終わる。
+      // 【補足】vi.waitFor で両方のコールバックが呼ばれる（＝両バッチが開始済み）まで待ってから順に解放している。
       releases[0]();
       await first;
       releases[1]();
@@ -3002,6 +3155,8 @@ describe('HookEventHandler', () => {
       );
       await vi.waitFor(() => expect(release).toBeDefined());
       // Settle the hook from a different agent frame.
+      // 別のエージェントのコンテキスト内からフックを完了させる。
+      // 【補足】それでも終了メッセージの agentId は開始時に読んだ 'agent-2' のままであるべき。
       await runWithAgentContext('agent-other', async () => {
         release!();
       });

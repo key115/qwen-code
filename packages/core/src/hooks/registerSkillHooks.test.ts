@@ -14,14 +14,25 @@ import { HookEventName, HookType } from './types.js';
 import type { CommandHookConfig, HookConfig } from './types.js';
 import type { SkillConfig } from '../skills/types.js';
 
+// 【補足】このファイルの役割: registerSkillHooks / unregisterSkillHooks（registerSkillHooks.ts）の単体テスト。
+// スキル（SKILL.md のフロントマター）に書かれたフックを、セッション単位のフックとして
+// SessionHooksManager（sessionHooksManager.ts）へ登録・解除する処理を検証する。
+// 本番ではスキル起動時に packages/core/src/tools/skill-utils.ts から registerSkillHooks が呼ばれる。
+// 検証の要点: 登録件数、matcher の扱い、skillRoot の付与、再読み込み時の重複防止、
+// プロジェクトスキルへの信頼ゲート（trustGated）付与、スキル単位の解除。
+// SessionHooksManager は本物を使っている（モックではなく実際の登録状態を確認するため）。
+
+// 【補足】SkillConfig['hooks'] から undefined を除いた型（スキルのフック定義マップ）。
 type SkillHooks = NonNullable<SkillConfig['hooks']>;
 
+// 【補足】コマンドフック設定を簡潔に作るヘルパー。
 const command = (command: string): CommandHookConfig => ({
   type: HookType.Command,
   command,
 });
 
-/** A single PreToolUse definition running `hooks` for tools matching `matcher`. */
+/** A single PreToolUse definition running `hooks` for tools matching `matcher`. （`matcher` に一致するツールで `hooks` を実行する、PreToolUse の定義 1 件） */
+// 【補足】`[HookEventName.PreToolUse]: ...` は計算プロパティ名（computed property）で、列挙値をキーにする書き方。
 const preToolUse = (matcher: string, ...hooks: HookConfig[]): SkillHooks => ({
   [HookEventName.PreToolUse]: [{ matcher, hooks }],
 });
@@ -35,7 +46,7 @@ describe('registerSkillHooks', () => {
     sessionHooksManager = new SessionHooksManager();
   });
 
-  /** The user skill `test-skill`, rooted at `skillRoot`, with `hooks`. */
+  /** The user skill `test-skill`, rooted at `skillRoot`, with `hooks`. （`skillRoot` をルートに持ち `hooks` を定義したユーザースキル `test-skill`） */
   const testSkill = (hooks: SkillHooks): SkillConfig => ({
     name: 'test-skill',
     description: 'Test skill',
@@ -50,6 +61,7 @@ describe('registerSkillHooks', () => {
   const preToolUseHooks = () =>
     sessionHooksManager.getHooksForEvent(sessionId, HookEventName.PreToolUse);
 
+  // 【補足】フック定義を持たないスキルは何も登録せず 0 を返すことを検証。
   it('should return 0 when skill has no hooks', () => {
     const skill: SkillConfig = {
       name: 'test-skill',
@@ -63,6 +75,8 @@ describe('registerSkillHooks', () => {
     expect(count).toBe(0);
   });
 
+  // 【補足】以下の数件: 戻り値は登録したフックの件数。イベント・種別（command / http）・matcher の
+  // 組み合わせごとに正しく数えられ、登録内容（matcher）が保持されることを検証する。
   it('should register a single command hook', () => {
     const count = register(
       testSkill(preToolUse('Bash', command('echo "checking command"'))),
@@ -109,6 +123,7 @@ describe('registerSkillHooks', () => {
     expect(hooks[0].matcher).toBe('^(Write|Edit)$');
   });
 
+  // 【補足】matcher を省略したエントリは全ツールに一致することを、複数のツール名で検証。
   it('matches every tool when a hook entry omits matcher', () => {
     const count = register(
       testSkill({
@@ -141,6 +156,8 @@ describe('registerSkillHooks', () => {
     expect(count).toBe(2);
   });
 
+  // 【補足】登録エントリにスキルのルートディレクトリ（skillRoot）が付くことを検証。
+  // 実行時にはこれが環境変数 QWEN_SKILL_ROOT としてフックコマンドへ渡され、スキル同梱スクリプトの参照に使われる。
   it('should register hooks with skillRoot for environment variable', () => {
     const count = register(
       testSkill(preToolUse('Bash', command('echo $QWEN_SKILL_ROOT'))),
@@ -156,6 +173,11 @@ describe('registerSkillHooks', () => {
     // Skill unload (/unskill, eviction sync) never unregisters session hooks,
     // so a reload must not push duplicate entries — otherwise the hook fires
     // once per unload/reload cycle.
+    //
+    // 日本語
+    // スキルのアンロード（/unskill や退避の同期）ではセッションフックは解除されない。
+    // そのため再読み込みで重複エントリを追加してはならない — さもないと、アンロード/再読み込みの
+    // サイクルごとにフックが 1 回ずつ余分に発火してしまう。
     const skill = testSkill(
       preToolUse('Bash', command('echo "checking command"')),
     );
@@ -166,6 +188,7 @@ describe('registerSkillHooks', () => {
     expect(preToolUseHooks()).toHaveLength(1);
   });
 
+  // 【補足】重複判定はスキル（skillRoot）単位であり、別スキルが同じコマンドを持つ場合は両方登録されることを検証。
   it('still registers a same-command hook from a different skill', () => {
     const makeSkill = (name: string, root: string): SkillConfig => ({
       ...testSkill(preToolUse('Bash', command('echo "checking command"'))),
@@ -180,6 +203,8 @@ describe('registerSkillHooks', () => {
     expect(preToolUseHooks()).toHaveLength(2);
   });
 
+  // 【補足】次の 2 件: 重複判定はコマンド/URL だけでなく設定全体（timeout や headers）で比較し、
+  // 一部だけ異なるフックを誤って同一視しないことを検証。（R1-1）はレビュー指摘番号【推測】。
   it('registers same-command hooks that differ only in timeout (R1-1)', () => {
     const skill = testSkill(
       preToolUse(
@@ -213,6 +238,9 @@ describe('registerSkillHooks', () => {
   });
 });
 
+// 【補足】信頼ゲート（trust gate）の検証群。プロジェクトスキル（リポジトリ内 .qwen/skills）はリポジトリ側が
+// 内容を制御できるため、登録エントリに trustGated: true を付け、発火時にフォルダーが信頼済みかを再確認させる。
+// ユーザースキル（ホーム配下）はユーザー自身の管理下なので付けない。悪意あるリポジトリのフック実行を防ぐ仕組み。
 describe('registerSkillHooks — the trust gate travels with the entry', () => {
   const hooks = preToolUse('Bash', command('./x.sh'));
 
@@ -246,6 +274,9 @@ describe('registerSkillHooks — the trust gate travels with the entry', () => {
     expect(entry.trustGated).toBeUndefined();
   });
 
+  // 【補足】unregisterSkillHooks の検証群。解除は skillRoot を手がかりに行うため、
+  // 対象スキルのフックだけが消えること、イベントをまたいで全部消えること、設定からフック定義が消えていても
+  // 消せること、skillRoot が無いスキルでは何も消さないこと（誤削除防止）を確認する。
   describe('unregisterSkillHooks', () => {
     const skillWithRoot = (name: string, root?: string): SkillConfig => ({
       name,

@@ -13,7 +13,6 @@
 import { COLOR_OPTIONS, TOTAL_WIZARD_STEPS } from './constants.js';
 
 // 【補足】色が指定されていて 'auto' でないときだけ色を表示する。
-
 export const shouldShowColor = (color?: string): boolean =>
   color !== undefined && color !== 'auto';
 

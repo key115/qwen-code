@@ -1,3 +1,15 @@
+// 【補足】このファイルの役割: ./workspace-skills.ts のスキル（Skills）管理 REST API のテスト。
+// スキルは SKILL.md 等で定義され、エージェントが必要時に読み込む手順書のパッケージ。テスト対象のルート:
+// - `PUT /skills/activation`（ユーザー設定でのスキル有効/無効の一括保存と全ランタイムへの伝播）
+// - 設定系 `/workspace/config/skills...`（global スコープ）と `/workspaces/:workspace/config/skills...`
+//   （workspace スコープ）の一覧・スナップショット・インストール（JSON / ZIP アーカイブ）・削除・有効化
+// - ランタイム系 `.../runtime/skills`、従来系 `.../skills/...`（refresh / install / delete / enable）
+// 主な検証観点: 信頼（trust）チェックとプライマリへのフォールバック禁止、入力検証、イベント配信の宛先、
+// ランタイムへの再照合（reconcile）の依頼と activation / propagation の値、世代クローズ時の 503、
+// アーカイブインストールの受領証（receipt）と冪等性、エラー時の秘密情報・パスの非公開。
+// ワークスペースサービスやブリッジは createHarness() の vi.fn() で置き換え、実際のファイル操作は
+// 一部のアーカイブ系テストでのみ一時ディレクトリを使う。
+// 【補足】このファイルには他のファイルにあるライセンスヘッダーが無い（元のソースのまま）。
 import { createHash, randomUUID } from 'node:crypto';
 import { promises as fs } from 'node:fs';
 import * as os from 'node:os';
@@ -38,6 +50,20 @@ import {
 } from './workspace-skills.js';
 import type { UserSkillActivation } from '../../config/skill-settings.js';
 
+// 【補足】テスト用のハーネスを作る。引数:
+// - trusted: プライマリランタイムが信頼済みか / runtimeLive: ランタイム（ACP 子プロセス）が稼働中か
+// - getWorkspaceTrustPolicySnapshot: デーモンの信頼ポリシーのスナップショット取得関数（信頼判定の差し替え用）
+// 用意するもの:
+// - configStatus: ディスク上のスキル構成（同名 'configured' の project / user 2 件）
+// - runtimeStatus: 稼働中ランタイムが読み込んでいるスキル（extension 由来の 'runtime'）
+// - workspaceService の各メソッド（インストール・削除・有効化など）の vi.fn()。installWorkspaceSkill は
+//   beforePublish / onCommitted のコールバックも呼ぶ（公開直前・確定直後のフックの順序を再現）
+// - bridge: イベント配信・既知クライアント ID・セッション要約（'session-1' 以外は SessionNotFoundError）・
+//   ライフサイクルスナップショット
+// - persistUserSkillsActivation: ユーザー設定への保存。activation に応じて変更されたキー名
+//   （skills.enabled / skills.defaultDisabled / skills.disabled）を返す
+// 最後にプライマリ用（registerWorkspaceSkillsRoutes）と qualified 用（registerWorkspaceQualifiedSkillsRoutes）の
+// 両方を同じアプリに登録し、モック一式を返す。
 function createHarness(
   trusted = true,
   runtimeLive = false,
@@ -250,6 +276,13 @@ function createHarness(
 }
 
 describe('workspace Skill management routes', () => {
+  // 【補足】PUT /skills/activation はユーザー設定（user スコープ）への保存なので、ワークスペースが未信頼でも
+  // 実行できることを検証する。あわせて:
+  // - スキル名は前後の空白除去・小文字化・重複除去される（' rust:pdf ' と 'RUST:PDF' は 1 件にまとまる）
+  // - ランタイム未稼働なので propagation は 'deferred'（次回起動時に反映）
+  // - activation に対応するキーの settings_changed が要求元クライアント ID 付きで配信される
+  // - スキル構成キャッシュを無効化するだけで、その場で再取得（getSkillsConfigStatus）はしない
+  // %j はテスト名にオブジェクトを JSON で埋め込む書式指定子。
   it.each([
     { state: 'enabled' },
     { state: 'disabled', mode: 'hard' },
@@ -298,6 +331,9 @@ describe('workspace Skill management routes', () => {
     },
   );
 
+  // 【補足】ランタイムの稼働状態にかかわらず、コーディネーターの reconcileSkillsConfiguration({ userSettings: true })
+  // （ユーザー設定の再読込）が予約され、propagation が稼働中なら 'queued'、未稼働なら 'deferred' になることを検証する。
+  // vi.spyOn は本物のメソッドを残したまま呼び出しを記録する。
   it.each([true, false])(
     'schedules a User settings reload with runtimeLive=%s',
     async (runtimeLive) => {
@@ -317,6 +353,8 @@ describe('workspace Skill management routes', () => {
     },
   );
 
+  // 【補足】mode 省略の disabled は 'hard' に正規化されること、保存結果が「変更なし」なら
+  // propagation: 'not_required' となり、イベント配信もキャッシュ無効化も行わないことを検証する。
   it('normalizes the default disable mode and skips all propagation after an unchanged save', async () => {
     const h = createHarness();
     h.persistUserSkillsActivation.mockResolvedValue({
@@ -352,6 +390,9 @@ describe('workspace Skill management routes', () => {
     { state: 'disabled', mode: null },
     { state: 'disabled', mode: 'other' },
   ])('rejects invalid batches before mutation: %j', async (invalid) => {
+    // 【補足】不正な本文（空・空配列・空文字や数値の混在・101 件超・257 文字超の名前・未知の state、
+    // enabled なのに mode 指定、mode が null や未知の値）はいずれも 400 になり、保存も配信もしないことを検証する。
+    // 空オブジェクト以外は有効な本文に不正部分だけを上書きして作る。
     const h = createHarness();
     const body = Object.keys(invalid).length
       ? { skillNames: ['valid'], state: 'enabled', ...invalid }
@@ -361,6 +402,9 @@ describe('workspace Skill management routes', () => {
     expect(h.bridge.publishWorkspaceEvent).not.toHaveBeenCalled();
   });
 
+  // 【補足】削除処理中（draining）のワークスペースに属するクライアントからの要求も、削除完了までは受け付け、
+  // そのワークスペースのブリッジへイベントを配信しキャッシュを無効化することを検証する。
+  // completeDrain() で削除が完了した後は、そのクライアント ID が未知になり 400 で拒否される。
   it('accepts and broadcasts to draining clients until removal', async () => {
     const h = createHarness(false);
     const secondaryBridge = {
@@ -400,6 +444,7 @@ describe('workspace Skill management routes', () => {
     expect(h.persistUserSkillsActivation).toHaveBeenCalledOnce();
   });
 
+  // 【補足】保存中にプライマリの世代が閉じた場合、Retry-After: 1 付きの 503 を返し、イベントを配信しないことを検証する。
   it('returns a retryable 503 for a closed primary generation without events', async () => {
     const h = createHarness();
     h.persistUserSkillsActivation.mockRejectedValue(
@@ -413,6 +458,10 @@ describe('workspace Skill management routes', () => {
     expect(h.bridge.publishWorkspaceEvent).not.toHaveBeenCalled();
   });
 
+  // 【補足】スキルのスナップショット（本文 body を含む有効スキル一覧のエクスポート）について:
+  // 1. 明示的に選択した信頼済みワークスペースなら 200（キャッシュさせないよう Cache-Control: no-store）
+  // 2. 未知のセレクターは 400、未信頼は 403 で、スナップショットを取得しない
+  // 3. 取得中に世代ガードが閉じたら 4xx/5xx を返し、本文（BODY）を応答に含めない（古い世代の内容を漏らさない）
   it('exports only the explicitly selected trusted source and rejects missing or untrusted sources', async () => {
     const h = createHarness();
     const response = await request(h.app)
@@ -448,6 +497,9 @@ describe('workspace Skill management routes', () => {
     expect(stale.text).not.toContain('BODY');
   });
 
+  // 【補足】secondary ワークスペースのスキル再読込（refresh）は secondary のサービスだけを呼び、
+  // プライマリ所有のセッション ID（'session-1'）を指定すると 404 になることを検証する
+  // （他ワークスペースのセッションを ID 指定で巻き込めないようにする）。
   it('refreshes only the selected secondary runtime and rejects primary-owned IDs', async () => {
     const h = createHarness();
     const secondaryRefresh = vi.fn().mockResolvedValue({
@@ -494,10 +546,12 @@ describe('workspace Skill management routes', () => {
     expect(h.refreshWorkspaceSkills).not.toHaveBeenCalled();
   });
 
+  // 【補足】従来系の refresh ルートについて、プライマリ版と qualified 版の両方で同じ検証を行う。
   describe.each([
     '/workspace/skills/refresh',
     '/workspaces/workspace-1/skills/refresh',
   ])('explicit refresh at %s', (path) => {
+    // 【補足】本文がオブジェクトでなく JSON 配列そのものなら 400 invalid_request_body で拒否することを検証する。
     it.each(['[]', '["session-1"]'])(
       'rejects the bare array %s before refreshing',
       async (body) => {
@@ -512,6 +566,8 @@ describe('workspace Skill management routes', () => {
       },
     );
 
+    // 【補足】再読込中にブリッジのチャネルが切れて失敗した場合でも、スキル構成のキャッシュを 1 回無効化する
+    // ことを検証する（途中まで反映された可能性があるので、古いキャッシュを残さない）。
     it('invalidates config status when the refresh loses its channel', async () => {
       const h = createHarness();
       h.refreshWorkspaceSkills.mockRejectedValue(
@@ -526,6 +582,7 @@ describe('workspace Skill management routes', () => {
       );
     });
 
+    // 【補足】sessionIds 未指定はそのまま undefined（全セッション）、配列は重複除去してサービスへ渡すことを検証する。
     it.each([undefined, [], ['session-1', 'session-1']])(
       'passes the selection %j to the bound workspace service',
       async (sessionIds) => {
@@ -542,6 +599,7 @@ describe('workspace Skill management routes', () => {
       },
     );
 
+    // 【補足】null・配列でない文字列・数値要素・空白だけの要素は 400 invalid_session_ids で拒否する。
     it.each([null, 'session-1', [1], [' ']])(
       'rejects malformed selection %j before refreshing',
       async (sessionIds) => {
@@ -553,6 +611,8 @@ describe('workspace Skill management routes', () => {
       },
     );
 
+    // 【補足】1 つでも未知（または他ワークスペース）のセッションが混ざっていれば、既知の分も含めて何も再読込せず
+    // 404 session_not_found を返すことを検証する（全か無か）。
     it('rejects an unknown or foreign session before refreshing any selection', async () => {
       const h = createHarness();
       const response = await request(h.app)
@@ -563,6 +623,7 @@ describe('workspace Skill management routes', () => {
       expect(h.refreshWorkspaceSkills).not.toHaveBeenCalled();
     });
 
+    // 【補足】未信頼ワークスペースでは再読込を 403 で拒否する（未信頼リポジトリのスキルを読み込ませない）。
     it('rejects refresh on an untrusted workspace', async () => {
       const h = createHarness(false);
       const response = await request(h.app).post(path).send({ sessionIds: [] });
@@ -571,6 +632,9 @@ describe('workspace Skill management routes', () => {
     });
   });
 
+  // 【補足】設定系の一覧（/workspace/config/skills）はデーモン内で直接ディスクを読む getSkillsConfigStatus を使い
+  // （第 2 引数 true は信頼済みフラグ）、ランタイム（ACP 子プロセス）には問い合わせないこと、
+  // ランタイム系（/workspace/runtime/skills）は明示的にランタイムの状態を取得することを検証する。
   it('keeps config reads daemon-local and runtime reads explicit', async () => {
     const harness = createHarness();
 
@@ -590,6 +654,8 @@ describe('workspace Skill management routes', () => {
     expect(harness.getWorkspaceSkillsRuntimeStatus).toHaveBeenCalledOnce();
   });
 
+  // 【補足】未信頼ワークスペースでも global 構成の読み取りは可能（信頼フラグ false で読む＝プロジェクトのスキルは
+  // 含めない【推測】）だが、インストール・削除の書き込みは 403 で拒否されることを検証する。
   it('keeps global config reads available but rejects untrusted writes', async () => {
     const harness = createHarness(false);
     const body = {
@@ -617,6 +683,8 @@ describe('workspace Skill management routes', () => {
     expect(harness.deleteWorkspaceSkill).not.toHaveBeenCalled();
   });
 
+  // 【補足】スキル構成の列挙自体が失敗した（errors あり）場合、削除対象を「存在しない（404）」と誤報せず
+  // 503 skills_config_unavailable を返すことを検証する。
   it('does not report a missing Skill when config enumeration fails', async () => {
     const harness = createHarness();
     harness.getSkillsConfigStatus.mockResolvedValueOnce({
@@ -636,6 +704,8 @@ describe('workspace Skill management routes', () => {
     expect(harness.deleteWorkspaceSkill).not.toHaveBeenCalled();
   });
 
+  // 【補足】大文字小文字だけが違う同名スキル（Configured と configured）がある場合、URL の名前と完全一致する方を
+  // 削除対象に選ぶことを検証する。
   it('prefers an exact-case configured Skill when names differ only by case', async () => {
     const harness = createHarness();
     const configured = harness.configStatus.skills.find(
@@ -663,6 +733,8 @@ describe('workspace Skill management routes', () => {
     );
   });
 
+  // 【補足】完全一致が無い場合、大文字小文字を無視して一意に決まればそれを削除し（configured → Configured）、
+  // 複数候補（Configured と CONFIGURED）があって曖昧なら 409 skill_not_managed で拒否することを検証する。
   it('handles unique and ambiguous case-insensitive config deletes', async () => {
     const harness = createHarness();
     const configured = harness.configStatus.skills.find(
@@ -701,6 +773,9 @@ describe('workspace Skill management routes', () => {
     expect(harness.deleteWorkspaceSkill).not.toHaveBeenCalled();
   });
 
+  // 【補足】qualified の構成読み取りは、未信頼ワークスペースや入れ替え中（beginReplacement で transitioning）の
+  // ワークスペースでも 200 で返せる（信頼フラグ false で読む）こと、一方で入れ替え中の global インストールは
+  // 403 で拒否されることを検証する。
   it('reads qualified config for untrusted and transitioning workspaces', async () => {
     const untrusted = createHarness(false);
     const first = await request(untrusted.app).get(
@@ -736,6 +811,9 @@ describe('workspace Skill management routes', () => {
     );
   });
 
+  // 【補足】変更が無かった（changed: false）有効化は、サービスが返した activation: 'applied' をそのまま返すこと、
+  // 要求元クライアント ID（originatorClientId）をサービスへ引き継ぐこと、ルート側ではランタイム再読込を
+  // 直接行わない（refreshRuntime: false、再照合はコーディネーターに任せる）ことを検証する。
   it('preserves qualified no-op activation and client identity', async () => {
     const harness = createHarness(true, true);
     harness.setWorkspaceSkillEnabled.mockResolvedValueOnce({
@@ -762,6 +840,7 @@ describe('workspace Skill management routes', () => {
     );
   });
 
+  // 【補足】ランタイム稼働中に実際に変更があった有効化は activation: 'reconciling'（再照合中）を返すことを検証する。
   it('reports a live qualified toggle as reconciling', async () => {
     const harness = createHarness(true, true);
 
@@ -774,6 +853,9 @@ describe('workspace Skill management routes', () => {
     expect(response.body.activation).toBe('reconciling');
   });
 
+  // 【補足】ライフサイクル API を持たない旧ブリッジでは、qualified の構成書き込みが
+  // 501 workspace_runtime_not_supported になり、インストールを実行しないことを検証する。
+  // Reflect.deleteProperty はオブジェクトからプロパティを削除する（delete 演算子と同等）。
   it('returns a structured error for qualified config writes on a legacy bridge', async () => {
     const harness = createHarness();
     Reflect.deleteProperty(
@@ -794,6 +876,7 @@ describe('workspace Skill management routes', () => {
     expect(harness.installWorkspaceSkill).not.toHaveBeenCalled();
   });
 
+  // 【補足】サービスが WorkspaceSkillNotFoundError を投げたら 404 skill_not_found に変換することを検証する。
   it('returns 404 when a qualified config Skill is not found', async () => {
     const harness = createHarness();
     harness.deleteWorkspaceSkill.mockRejectedValueOnce(
@@ -808,6 +891,8 @@ describe('workspace Skill management routes', () => {
     expect(response.body.code).toBe('skill_not_found');
   });
 
+  // 【補足】qualified のインストールが世代クローズ（code: workspace_generation_closed）で失敗したら 503 を返し、
+  // そのワークスペースのスキル構成キャッシュを無効化することを検証する。
   it('invalidates config status when a qualified mutation fails', async () => {
     const harness = createHarness();
     harness.installWorkspaceSkill.mockRejectedValueOnce(
@@ -830,6 +915,8 @@ describe('workspace Skill management routes', () => {
     );
   });
 
+  // 【補足】global スコープの変更はすべてのワークスペースに影響するので、失敗時もプライマリ以外
+  // （/workspace-2）を含む各ワークスペースのスキル構成キャッシュを無効化することを検証する。
   it('invalidates global config status when mutations fail', async () => {
     const install = createHarness();
     install.workspaceRegistry.add({
@@ -872,6 +959,8 @@ describe('workspace Skill management routes', () => {
     );
   });
 
+  // 【補足】構成一覧には存在したが削除時にファイルが消えていた（ENOENT）場合、404 skill_not_found に変換し、
+  // キャッシュを無効化することを検証する（一覧と実ディスクのずれを解消させる）。
   it('maps a vanished configured Skill to not found', async () => {
     const harness = createHarness();
     harness.deleteWorkspaceSkill.mockRejectedValueOnce(
@@ -889,6 +978,9 @@ describe('workspace Skill management routes', () => {
     );
   });
 
+  // 【補足】qualified ルート（ワークスペース指定）で global スコープを書こうとすると
+  // 400 global_scope_requires_singular_owner（global は単数形ルート専用）、未信頼ワークスペースへの
+  // workspace スコープの書き込みは 403 untrusted_workspace になることを検証する。
   it('rejects wrong scopes and untrusted qualified config writes', async () => {
     const harness = createHarness();
     const wrongScope = await request(harness.app)
@@ -913,6 +1005,10 @@ describe('workspace Skill management routes', () => {
     expect(trustRejected.body.code).toBe('untrusted_workspace');
   });
 
+  // 【補足】単数形ルートの global インストールは、従来のランタイム再読込を使わずにディスクへ確定し
+  // （ランタイム未稼働なので activation: 'deferred'）、全ワークスペースのキャッシュを無効化すること、
+  // 逆に単数形ルートで workspace スコープを指定すると 400 workspace_scope_requires_qualified_workspace に
+  // なることを検証する（どのワークスペースか曖昧な書き込みを許さない）。
   it('commits global config without using the legacy runtime refresh', async () => {
     const harness = createHarness();
     harness.workspaceRegistry.add({
@@ -953,6 +1049,8 @@ describe('workspace Skill management routes', () => {
     );
   });
 
+  // 【補足】従来系のインストール（/workspace/skills/install）は本文をそのままワークスペースサービスへ渡し、
+  // コンテキストに cwd とクライアント ID を含め、キャッシュを無効化することを検証する。
   it('forwards an install request to the workspace service', async () => {
     const harness = createHarness();
     const body = {
@@ -981,6 +1079,11 @@ describe('workspace Skill management routes', () => {
     );
   });
 
+  // 【補足】QWEN_HOME を /workspace/.qwen にすると、global のスキルディレクトリとワークスペースの
+  // .qwen/skills が同じ場所（別名＝alias）になる。この状態で workspace と global のインストールを同時に送り、
+  // 同時実行数の最大値 maxActive が 1 のまま＝パス単位のミューテックスで直列化されることを検証する。
+  // 1 件目を pause で止め（entered で開始を通知）、2 件目を送って 50ms 待ってから解放する。
+  // finally で release() と QWEN_HOME の復元を必ず行い、失敗時もハングや環境汚染を残さない。
   it('serializes aliased workspace and global installs on one directory', async () => {
     const harness = createHarness();
     const previousQwenHome = process.env['QWEN_HOME'];
@@ -1049,6 +1152,8 @@ describe('workspace Skill management routes', () => {
     }
   });
 
+  // 【補足】qualified 版の従来系 4 操作（インストール・削除・一括有効化・単体有効化）がすべて成功し、
+  // それぞれキャッシュ無効化を 1 回ずつ（計 4 回）行うことを検証する。
   it('invalidates config status after qualified legacy mutations', async () => {
     const harness = createHarness();
 
@@ -1078,6 +1183,8 @@ describe('workspace Skill management routes', () => {
     );
   });
 
+  // 【補足】削除のクエリ scope（global）をサービスへ渡すこと、extension などの不正なスコープは
+  // 400 invalid_skill_scope で拒否することを検証する（拡張機能由来のスキルは API から削除させない）。
   it('forwards delete scope and rejects invalid scopes', async () => {
     const harness = createHarness();
 
@@ -1101,6 +1208,8 @@ describe('workspace Skill management routes', () => {
     );
   });
 
+  // 【補足】WorkspaceSkillManagementError（例: ZIP に SKILL.md が無い）は、そのコードとメッセージを持つ
+  // 400 の構造化エラーとして返すことを検証する。
   it('returns structured management errors', async () => {
     const harness = createHarness();
     harness.installWorkspaceSkill.mockRejectedValueOnce(
@@ -1125,6 +1234,7 @@ describe('workspace Skill management routes', () => {
     });
   });
 
+  // 【補足】257 文字のスキル名はサービスを呼ぶ前に 400 invalid_skill_name で拒否することを検証する。
   it('rejects an oversized install name before calling the service', async () => {
     const harness = createHarness();
     const response = await request(harness.app)
@@ -1140,6 +1250,7 @@ describe('workspace Skill management routes', () => {
     expect(harness.installWorkspaceSkill).not.toHaveBeenCalled();
   });
 
+  // 【補足】空白を含む（URL エンコードされた）不正なスキル名の削除は 400 invalid_skill_name で拒否することを検証する。
   it('rejects an invalid delete name before calling the service', async () => {
     const harness = createHarness();
     const response = await request(harness.app).delete(
@@ -1151,6 +1262,8 @@ describe('workspace Skill management routes', () => {
     expect(harness.deleteWorkspaceSkill).not.toHaveBeenCalled();
   });
 
+  // 【補足】一括有効化では、名前の前後空白を除いたうえで大文字小文字を無視して重複除去し
+  // （' Review ' と 'review' → 最初の表記 'Review' の 1 件）、サービスの応答をそのまま返すことを検証する。
   it('forwards a deduplicated Skill batch response', async () => {
     const harness = createHarness();
     harness.setWorkspaceSkillsEnabled.mockResolvedValueOnce({
@@ -1211,6 +1324,7 @@ describe('workspace Skill management routes', () => {
     );
   });
 
+  // 【補足】単体の有効化切り替え後もキャッシュを無効化することを検証する。
   it('invalidates config status after a singular Skill toggle', async () => {
     const harness = createHarness();
 
@@ -1224,6 +1338,9 @@ describe('workspace Skill management routes', () => {
     );
   });
 
+  // 【補足】一括有効化の入力検証を網羅する: 空配列・101 件・重複 101 件・空白名・真偽値でない enabled・
+  // 文字列以外の要素・257 文字名・skillNames 欠落・配列でない skillNames はすべて 400、ちょうど 100 件は 200。
+  // サービスが呼ばれるのは境界値 100 件の 1 回だけであることも確認する。
   it('validates Skill batch request shape before calling the service', async () => {
     const harness = createHarness();
 
@@ -1238,6 +1355,8 @@ describe('workspace Skill management routes', () => {
       });
     // The cap counts raw entries before deduplication (contract stated in
     // docs/developers/qwen-serve-protocol.md), so duplicates cannot bypass it.
+    // 上限は重複除去前の生の件数で数える（docs/developers/qwen-serve-protocol.md に記載の契約）ので、
+    // 重複を使って上限をすり抜けることはできない。
     const duplicatesOverCap = await request(harness.app)
       .post('/workspace/skills/enable')
       .send({
@@ -1292,6 +1411,8 @@ describe('workspace Skill management routes', () => {
     expect(harness.setWorkspaceSkillsEnabled).toHaveBeenCalledTimes(1);
   });
 
+  // 【補足】一括処理中に世代が閉じたら、部分成功を返さずバッチ全体を 503 workspace_runtime_unavailable で
+  // 失敗させることを検証する。
   it('fails the whole batch when the workspace generation closes', async () => {
     const harness = createHarness();
     harness.setWorkspaceSkillsEnabled.mockRejectedValueOnce(
@@ -1310,11 +1431,21 @@ describe('workspace Skill management routes', () => {
   });
 });
 
+// 【補足】ZIP アーカイブのバイナリを本文（application/octet-stream）で直接受け取ってスキルをインストールする
+// ルート（`.../config/skills/install-archive?name=...&attemptId=...`）と、その結果を後から確認する受領証
+// （`.../install-attempts/:attemptId`）のテスト群。実処理は ./skill-archive-install.ts と
+// ../skill-install-attempts.ts の SkillInstallAttemptStore。attemptId はクライアントが生成する UUID で、
+// 同じ試行の再送（冪等性）や、通信が切れた後の結果確認に使う。
+// - payload / sha256: アーカイブ本文の代わりのバイト列と、その SHA-256 ダイジェスト（整合性検証用）
+// - afterEach の vi.restoreAllMocks() で、各テストの vi.spyOn（fs.mkdtemp や performance.now 等）を元に戻す
 describe('native Skill archive routes', () => {
   afterEach(() => vi.restoreAllMocks());
   const payload = Buffer.from('owned binary archive fixture');
   const sha256 = createHash('sha256').update(payload).digest('hex');
 
+  // 【補足】アーカイブインストール後のランタイム在庫（読み込み済みスキル状態）キャッシュの無効化範囲を検証する。
+  // 内部用（live-conversation）ランタイムは公開一覧 list() には出ないが listManaged() には含まれ、
+  // global スコープ（単数形ルート）なら内部ランタイムも無効化され、workspace スコープなら対象外になる。
   it.each([
     ['/workspace/config/skills', true],
     ['/workspaces/workspace-1/config/skills', false],
@@ -1353,6 +1484,8 @@ describe('native Skill archive routes', () => {
     },
   );
 
+  // 【補足】インストール中に信頼ポリシーのリビジョンだけが進んだ（advancePolicyRevision、ランタイムの入れ替えは
+  // 伴わない）場合、世代ガードは同じまま有効で、受領証は 'committed' になることを検証する（無関係な更新で失敗させない）。
   it.each([
     '/workspace/config/skills',
     '/workspaces/workspace-1/config/skills',
@@ -1383,6 +1516,8 @@ describe('native Skill archive routes', () => {
     },
   );
 
+  // 【補足】インストール失敗後の復元（ロールバック）にも失敗した WorkspaceSkillRecoveryError の場合、500 を返し、
+  // ディスクの状態が不確かなのでスキル構成キャッシュを無効化することを検証する。
   it.each([
     '/workspace/config/skills',
     '/workspaces/workspace-1/config/skills',
@@ -1407,6 +1542,8 @@ describe('native Skill archive routes', () => {
     },
   );
 
+  // 【補足】JSON 版インストールで復元に失敗した場合、手動復旧のために残したバックアップのパス（retainedPaths）を
+  // 500 skill_install_recovery_required の応答に含めることを検証する。
   it.each([
     ['/workspace/config/skills/install', 'global'],
     ['/workspaces/workspace-1/config/skills/install', 'workspace'],
@@ -1436,6 +1573,8 @@ describe('native Skill archive routes', () => {
     },
   );
 
+  // 【補足】アーカイブ版でも同様に retainedPaths を応答に含め、さらに受領証にも state: 'recovery_required' と
+  // 復旧材料を記録することを検証する（応答を受け取り損ねても後から確認できる）。
   it('records recovery materials when a native publication cannot be restored', async () => {
     const h = createHarness();
     const retainedPaths = ['/workspace/.skills-demo.backup-1'];
@@ -1458,6 +1597,8 @@ describe('native Skill archive routes', () => {
     });
   });
 
+  // 【補足】単数形ルートへのアーカイブアップロードを開始し、中断用の upload（supertest の Test オブジェクト、
+  // abort() で通信を切れる）と、結果を待つ done（失敗・中断時は undefined に解決し reject しない Promise）を返す。
   function startUpload(h: ReturnType<typeof createHarness>, id: string) {
     const upload = request(h.app)
       .post(
@@ -1474,6 +1615,13 @@ describe('native Skill archive routes', () => {
     };
   }
 
+  // 【補足】アーカイブインストールの同時実行制御を検証する。手順:
+  // 1. A のインストールを holding で止める（実行中 1 件）
+  // 2. B を送ると受領証の phase が 'waiting'（ロック待ちの待機列）になる
+  // 3. さらに 3 件目を送ると上限超過で 429 Too Many Requests（Retry-After: 1）
+  // 4. B の通信を abort() すると、B は 'not_committed' として確定（settle）し、A には影響しない
+  // 5. C を送ると waiting になり、A を解放すると A・C とも 200（インストールは計 2 回）
+  // finally で必ず解放し、残ったアップロードの完了を待ってテスト間に処理を残さない。
   it('cancels a queued request, preserves its predecessor, and limits active operations', async () => {
     const h = createHarness();
     const settle = vi.spyOn(h.archiveInstalls, 'settle');
@@ -1538,6 +1686,9 @@ describe('native Skill archive routes', () => {
     }
   });
 
+  // 【補足】公開（publish）段階に入った後（beforePublish 呼び出し後）にクライアントが通信を切っても、
+  // インストールは途中で止めずに最後まで完了させ、受領証が 'committed' になることを検証する。
+  // ディスクへの反映途中で中断して壊れた状態を残さないための設計。
   it('finishes publication after a late HTTP cancellation and exposes its committed receipt', async () => {
     const h = createHarness();
     let admitted = false;
@@ -1578,6 +1729,10 @@ describe('native Skill archive routes', () => {
     }
   });
 
+  // 【補足】1 件目がロックを保持している間に 2 件目を受け付け、その取り込み（intake: 一時ディレクトリ作成時）中に
+  // ワークスペースの入れ替えを開始させる。2 件目はロック待ちに入る前に世代の無効化を検出して 409 を返し
+  // （1.5 秒のタイムアウト内＝ロック解放を待たない）、受領証は 'not_committed' になることを検証する。
+  // fs.mkdtemp を spyOn し、元の実装（bind で this を固定）を呼んだ直後に入れ替えを起こしている。
   it('rejects a generation invalidated during intake before waiting on a held mutation lock', async () => {
     const h = createHarness();
     const original = h.installWorkspaceSkill.getMockImplementation()!;
@@ -1627,6 +1782,11 @@ describe('native Skill archive routes', () => {
     '/workspace/config/skills',
     '/workspaces/workspace-1/config/skills',
   ])('returns a historical commit receipt through %s', async (base) => {
+    // 【補足】受領証の一連の性質を検証する:
+    // - 応答に attemptId・SHA-256・activation: 'deferred' が含まれ、受領証（no-store）は 'committed'
+    // - サービスには一時ファイルとして保存した 'prepared-zip' が渡され、処理後にその一時ファイルは削除済み
+    // - 同じ attemptId で再送すると 409 skill_attempt_conflict（二重インストールしない）
+    // - その後ワークスペースが入れ替え中になっても、過去の受領証は参照できる
     const h = createHarness();
     const id = randomUUID();
     const response = await request(h.app)
@@ -1669,6 +1829,9 @@ describe('native Skill archive routes', () => {
     expect(historical.body.state).toBe('committed');
   });
 
+  // 【補足】secondary 宛てのアーカイブは secondary のサービスだけでインストールされ、受領証は secondary の
+  // ルートからのみ参照でき、プライマリ（単数形・qualified）のルートからは 404 で見えないことを検証する
+  // （他ワークスペースの試行の存在を漏らさない）。
   it('binds a secondary archive to its selected runtime and hides its receipt from other owners', async () => {
     const h = createHarness();
     const install = vi.fn(h.installWorkspaceSkill.getMockImplementation()!);
@@ -1709,6 +1872,9 @@ describe('native Skill archive routes', () => {
     }
   });
 
+  // 【補足】source.type 'zip-file'（デーモンのマシン上にある ZIP ファイルのパス指定）では、ファイルをコピーして
+  // SHA-256 を検証し、元ファイルは削除しないことを検証する。ダイジェスト不一致なら
+  // skill_archive_digest_mismatch で拒否し、受領証は 'not_committed'、インストールは 1 回目の分だけ。
   it('copies a daemon file, verifies its digest and never removes the source', async () => {
     const h = createHarness();
     const directory = await fs.mkdtemp(
@@ -1751,6 +1917,8 @@ describe('native Skill archive routes', () => {
     '/workspace/skills/install',
     '/workspaces/workspace-1/skills/install',
   ])('rejects zip-file on legacy runtime route %s', async (route) => {
+    // 【補足】'zip-file' ソースは設定系ルート専用で、従来系ルートでは 400 skill_source_requires_config_route に
+    // なることを検証する。
     const h = createHarness();
     const response = await request(h.app)
       .post(route)
@@ -1765,6 +1933,8 @@ describe('native Skill archive routes', () => {
     expect(h.installWorkspaceSkill).not.toHaveBeenCalled();
   });
 
+  // 【補足】Content-Type が octet-stream 以外、または Content-Encoding（gzip 等の圧縮）付きの本文は
+  // 415 Unsupported Media Type で拒否し、attemptId を予約しない（受領証の照会で unknown になる）ことを検証する。
   it('validates media and encoding before reserving an attempt', async () => {
     const h = createHarness();
     const id = randomUUID();
@@ -1787,6 +1957,8 @@ describe('native Skill archive routes', () => {
     expect(h.installWorkspaceSkill).not.toHaveBeenCalled();
   });
 
+  // 【補足】ディスクへの確定後に行うランタイムへの反映（activation）が失敗しても、インストール自体は成功（200）として
+  // 扱い、activationWarning を応答と受領証の両方に記録することを検証する。
   it('preserves commit when later activation fails', async () => {
     const h = createHarness();
     vi.mocked(
@@ -1812,6 +1984,10 @@ describe('native Skill archive routes', () => {
     });
   });
 
+  // 【補足】処理時間の上限（単調増加時計 performance.now() で計測、120 秒）を公開直前に確認することを検証する。
+  // performance.now を spyOn で 0 → 120_001ms に進め、beforePublish() で時間切れを検出させる。
+  // 結果は 408 Request Timeout、受領証は 'not_committed'（skill_install_timeout）で、公開は行われない。
+  // 単調時計を使うのは、システム時刻の変更（NTP 補正など）に影響されないため。
   it('checks the monotonic budget immediately before publication', async () => {
     const h = createHarness();
     const now = vi.spyOn(performance, 'now').mockReturnValue(0);
@@ -1839,6 +2015,9 @@ describe('native Skill archive routes', () => {
     });
   });
 
+  // 【補足】受領証の照会は、その時点の信頼ポリシーで判定することを検証する。最初はフォルダー信頼が無効
+  // （＝全フォルダー信頼扱い）で 'committed' を参照できるが、ポリシーでフォルダー信頼を有効化し（信頼済み一覧は空）
+  // 入れ替えを開始すると、古いランタイムの trusted がまだ true のままでも 403 になる。
   it('rejects history immediately after configured trust is revoked, even with the old trusted runtime', async () => {
     let folderTrustEnabled = false;
     const h = createHarness(true, false, () => ({

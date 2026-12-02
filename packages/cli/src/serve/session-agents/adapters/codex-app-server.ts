@@ -303,7 +303,7 @@ export class CodexTurnGate {
 }
 
 // 【補足】codex のサーバー発承認リクエストの種類と、JSON-RPC メソッド名との対応表。
-// legacy: true は旧形式（v1）のメソッドで、応答の decision 値の形式が異なる。
+// legacy: true は旧形式のメソッド（execCommandApproval / applyPatchApproval）で、応答の decision 値の形式が異なる。
 type ApprovalKind = 'command' | 'fileChange' | 'permissions' | 'elicitation';
 
 const APPROVAL_METHODS: Record<

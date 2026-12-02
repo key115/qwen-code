@@ -4,8 +4,15 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: アーカイブ済み会話一覧（フィルタ・並べ替え・検索 UI）の翻訳文字列を
+// 英語（EN）・中国語（ZH）・ロシア語（RU）の 3 言語分定義する。client/i18n.tsx / i18n-zh-cn.ts / i18n-ru.ts が
+// それぞれの辞書にスプレッドで取り込む。読み取り専用のトランスクリプト出力ビルドでは、vite.lib.config.ts が
+// archived-sessions-messages.transcript-stub.ts（空の辞書）に差し替えてバンドルサイズを削減する。
+// 注意: 文字列リテラルは UI に表示される値なので変更しないこと。
 import { plural, ruPlural } from '../../utils/plural.js';
 
+// 【補足】辞書の値は固定文字列か、変数（件数など）を受け取って文字列を返す関数のどちらか（ユニオン型）。
+// 関数形式は複数形の扱い（英語の plural、ロシア語の 3 形 ruPlural）のために使う。
 type MessageEntry =
   | string
   | ((vars?: Record<string, string | number>) => string);

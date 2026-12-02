@@ -151,8 +151,9 @@ function isZipFileRequest(body: Record<string, unknown>): boolean {
 }
 
 // 【補足】ZIP インストール中に「対象ワークスペースがまだ有効か」を検査する関数を作る（クロージャで現世代を捕捉）。
-// 世代ガードが閉じた、ランタイムが未信頼になった、レジストリ上のエントリが差し替わった・非 active になった
-// 場合は 409（workspace_generation_closed）を投げ、長時間のインストールが古いワークスペースに書き込むのを防ぐ。
+// 世代ガードが閉じていれば guard.assertOpen() が世代クローズの例外を投げ、ランタイムが未信頼になった、
+// レジストリ上のエントリが差し替わった・非 active になった場合は 409（workspace_generation_closed）を投げる。
+// これにより、長時間のインストールが古いワークスペースに書き込むのを防ぐ。
 function bindArchiveGeneration(
   registry: WorkspaceRegistry | undefined,
   entry: WorkspaceEntry | undefined,
@@ -889,7 +890,8 @@ export function registerWorkspaceSkillsRoutes(
   );
   // 【補足】ここから従来系 `/workspace/skills/...`（primary ランタイムのワークスペースサービスを直接呼ぶ）。
   // refresh は稼働中セッション（sessionIds 指定可）にスキルを再読み込みさせる。
-  // install / delete / enable はスコープ別のロックで直列化し、成否にかかわらず状態キャッシュを無効化する。
+  // install / delete はスキル単位のロック（skillMutationLockKey: ベースディレクトリ + スキル名）で直列化する。
+  // install / delete / enable はいずれも成否にかかわらず状態キャッシュを無効化する。
   const route = 'POST /workspace/skills/:name/enable';
   const batchRoute = 'POST /workspace/skills/enable';
   app.post(

@@ -861,8 +861,9 @@ function foldLiveEventData(
  * ストリーム（ターン終了、Esc による中断、エラー）より長く残ってはならない。
  * 【補足】未完了のツールは完了扱いにし、success/summary が未設定なら false と引数 summary を入れ、
  * pending の承認は 'rejected' にする。変化が無ければ prev をそのまま返す（参照が同じ
- * なので React の再描画を避けられる）。fold の 'done' のほか、live-turn.ts の
- * 中断/エラー処理からも呼ばれる。
+ * なので React の再描画を避けられる）。fold の 'done'（summary = 'skipped'）のほか、
+ * live-turn.ts の catch 節で Esc 中断（abort.signal.aborted）時にも
+ * summary = 'interrupted' で呼ばれる。
  */
 export function settleOpenTools(
   prev: LiveHistoryItem[],
@@ -1078,8 +1079,8 @@ export function snapshotCanonicalHistory(
   const seen = new Set<number>();
   const history: CanonicalHistoryItem[] = [];
   for (const item of items) {
-    // カウントダウンや実行中のバックグラウンドタスクのカードは、確定した履歴ではない。
     // Countdown and running background-task cards are not committed history.
+    // カウントダウンや実行中のバックグラウンドタスクのカードは、確定した履歴ではない。
     if (item.kind === 'retry' || item.kind === 'task') continue;
     const source = item.canonicalHistoryItem;
     if (!source)

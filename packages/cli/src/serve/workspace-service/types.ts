@@ -178,7 +178,7 @@ export interface DaemonWorkspaceService {
     ctx: WorkspaceRequestContext,
   ): Promise<ServeWorkspaceMcpStatus>;
 
-  /** Skill status for the bound workspace. （紐付いたワークスペースのスキルのステータス。子プロセス → キャッシュ → デーモンローカル列挙の順にフォールバックする） */
+  /** Skill status for the bound workspace. （紐付いたワークスペースのスキルのステータス。【補足】保持済みスナップショットがあれば即返して裏で再取得し、無ければ ACP 子プロセス → デーモンローカル列挙の順に取得する） */
   getWorkspaceSkillsStatus(
     ctx: WorkspaceRequestContext,
     /**
@@ -549,11 +549,13 @@ export interface WorkspaceVoiceSettingsUpdate {
   voiceModel?: string;
 }
 
-// 【補足】スキル切り替えが実行中セッションへどう反映されたか【推測】:
-// - applied: ライブなセッションに反映済み
-// - deferred: ライブな子プロセスが無いなどで、次回起動時に反映される
-// - reconciling: 反映処理が進行中（整合待ち）
-// - partial: 一部のセッションだけ再読み込みに失敗した
+// 【補足】スキル切り替えが実行中セッションへどう反映されたか（設定箇所は index.ts の
+// setWorkspaceSkillEnabled / setWorkspaceSkillsEnabled）:
+// - applied: チャネルが生きており、セッションへの再読み込みが成功した（または変更なし）
+// - deferred: チャネルが無い、または再読み込み中にセッション/チャネルが消えた。次回起動時に反映される【推測】
+// - reconciling: 変更はあったが refreshRuntime=false のため、ここではセッションへ反映していない
+//   （反映は呼び出し元が別途行う【推測】）
+// - partial: 再読み込みで一部のセッションが失敗した、または想定外のエラーが起きた
 export type WorkspaceSkillToggleActivation =
   | 'applied'
   | 'deferred'
@@ -582,7 +584,8 @@ export interface WorkspaceSkillToggleResult {
   sessionsFailed: number;
 }
 
-// 【補足】一括切り替え時の個別エラー。現状のエラーコードは skill_not_found のみ。
+// 【補足】スキル切り替え系のエラー本文（一括切り替え結果の errors 要素、および
+// mapWorkspaceSkillToggleError による 404 応答本文）。現状のエラーコードは skill_not_found のみ。
 export type WorkspaceSkillToggleErrorCode = 'skill_not_found';
 
 export interface WorkspaceSkillToggleError {
@@ -651,8 +654,10 @@ export class WorkspaceSkillNotFoundError extends Error {
   }
 }
 
-// 【補足】例外を一括切り替え結果の errors 要素に変換する。既知のエラー（スキル未発見）以外は
-// undefined を返し、呼び出し元はそれを想定外のエラーとして再 throw する【推測】。
+// 【補足】例外がスキル未発見（WorkspaceSkillNotFoundError）なら、エラー応答本文
+// { skillName, code: 'skill_not_found', error } に変換する。それ以外は undefined を返す。
+// packages/cli/src/serve/server/error-response.ts で使われ、変換できた場合は HTTP 404 として返し、
+// undefined なら他のエラー種別の判定へ進む。
 export function mapWorkspaceSkillToggleError(
   error: unknown,
 ): WorkspaceSkillToggleError | undefined {
@@ -801,7 +806,8 @@ export interface DaemonWorkspaceServiceDeps {
     assertGenerationOpen?: () => void,
   ) => Promise<PersistDisabledSkillsBatchResult>;
 
-  // 【補足】任意の設定キーを 1 件書き込む / 複数件まとめて書き込む関数（音声設定・権限設定などで使う）。
+  // 【補足】任意の設定キーを 1 件書き込む / 複数件まとめて書き込む関数。index.ts では
+  // setWorkspaceVoiceSettings（音声設定）が使う（権限ルールの更新は ACP 経由なのでこれを使わない）。
   persistSetting?: (
     workspace: string,
     scope: SettingScope,

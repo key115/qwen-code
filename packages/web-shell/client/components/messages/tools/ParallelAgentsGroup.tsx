@@ -24,6 +24,25 @@ import {
 import { SubAgentPanel } from './SubAgentPanel';
 import styles from './ParallelAgentsGroup.module.css';
 
+// 【補足】このファイルの役割: 同時に（並列で）起動された複数のサブエージェントを 1 つのグループとして
+// 表示する折りたたみ UI。サマリー行（「並列エージェント」+ 実行時間 + 失敗数 + 完了数/総数）と、
+// 展開時のエージェント一覧（各行: 状態・種類・説明・現在のツール・所要時間・トークン数）を描画する。
+// - 呼び出し元: components/MessageList.tsx（トランスクリプト上の並列エージェント項目。自動展開/折りたたみ
+//   の制御 props をすべて渡す）、messages/ToolGroup.tsx（ツールグループ内。agents と pendingApproval のみ）。
+// - 行クリック時: subagentDetailsContext が提供されていれば別パネルで詳細を開き、
+//   無ければ行の下に SubAgentPanel をインライン展開する。
+// - このファイルで最も複雑なのは「自動展開・自動折りたたみ」の状態機械（下の大きな useEffect）。
+//   実行中は自動で開き、全員終わったら一定時間後にアニメーション付きで自動で閉じる。
+//   ユーザーが手動で開閉したらそれ以降は自動制御しない。
+
+// 【補足】props の意味:
+// - agents: グループに属するエージェント（agent ツール呼び出し）の配列
+// - autoManageExpansion: 自動展開/折りたたみを有効にするか（MessageList では対話モードかつ追いつき中でないとき）
+// - automaticCollapseDelayMs: 全エージェント終了から自動折りたたみまでの待ち時間
+// - deferAutomaticCollapse: true の間は自動折りたたみを保留（完了報告の文章がまだ届く見込みのとき等）
+// - expandActiveWhenLive: 応答中の最新ターンのグループなら、実行中に自動展開する
+// - onAutomaticExpansionChange: 自動展開状態に入った/抜けたことを親へ通知するコールバック
+// - pendingApproval: 保留中の権限要求。グループ内のエージェントに関するものならグループを開いたままにする
 interface ParallelAgentsGroupProps {
   agents: ACPToolCall[];
   autoManageExpansion?: boolean;
@@ -34,9 +53,13 @@ interface ParallelAgentsGroupProps {
   pendingApproval?: PermissionRequest | null;
 }
 
+// 【補足】既定の自動折りたたみ待ち時間（1.5 秒）と、折りたたみアニメーションの長さ（180ms）。
+// `1_500` の `_` は数値リテラルの桁区切り（Java と同じ）。
 const AUTO_COLLAPSE_DELAY_MS = 1_500;
 const AUTO_COLLAPSE_ANIMATION_MS = 180;
 
+// 【補足】OS の「視差効果を減らす（prefers-reduced-motion）」設定が有効ならアニメーション時間 0 を返す
+// （アクセシビリティ対応）。SSR 等で window が無い環境でも落ちないよう typeof で確認している。
 function automaticCollapseAnimationMs(): number {
   return typeof window !== 'undefined' &&
     window.matchMedia?.('(prefers-reduced-motion: reduce)').matches
@@ -52,6 +75,11 @@ function formatDuration(ms: number): string {
   return sec > 0 ? `${min}m ${sec}s` : `${min}m`;
 }
 
+// 【補足】エージェント 1 件の表示用統計を作る。
+// - duration: 実行サマリーの totalDurationMs を優先し、無ければ開始/終了時刻（実行中なら now）から計算
+// - tokens: tokenCount（正の値）→ 実行サマリーの outputTokens の順で採用し、整形する
+// - cancellationReason: キャンセル理由（80 文字に切り詰め）
+// rawOutput は unknown なので、ブラケット記法 `x['key']` と typeof で 1 つずつ型を確かめながら読む。
 function getAgentStats(
   agent: ACPToolCall,
   now: number,
@@ -88,6 +116,7 @@ function getAgentStats(
   };
 }
 
+// 【補足】サマリー行の先頭に表示する SVG アイコン（装飾目的なので aria-hidden）。
 function ToolGroupIcon() {
   return (
     <svg
@@ -122,6 +151,15 @@ export function ParallelAgentsGroup({
   const documentMode = transcriptRenderMode === 'document';
   const subagentDetails = useSubagentDetails();
   const { hostOwnsEditDiffPreview } = useWebShellCustomization();
+  // 【補足】状態（state）と参照（ref）の役割:
+  // - groupExpanded: グループが展開されているか
+  // - automaticCollapseAnimating: 自動折りたたみのアニメーション中か（その間は閉じつつも描画を残す）
+  // - expandedId: インライン展開中のエージェントの callId
+  // - now / liveStartedAtRef: サマリー行の実行時間表示用（現在時刻とグループの実行開始時刻）
+  // - expansionOwnerRef: 現在の展開状態を「誰が決めたか」。'automatic'（自動制御）/'manual'（ユーザー操作）/
+  //   'none'（未決定）。'manual' になったら以降は自動展開・自動折りたたみをしない。
+  // - xxxRef.current = xxx; の形の ref は「最新の props / state を常に保持する」ための定石。
+  //   setTimeout のコールバックは作成時点の値をクロージャで掴むため、実行時に最新値を読むには ref が要る。
   const [groupExpanded, setGroupExpanded] = useState(false);
   const [automaticCollapseAnimating, setAutomaticCollapseAnimating] =
     useState(false);
@@ -141,6 +179,8 @@ export function ParallelAgentsGroup({
   >(undefined);
 
   const hasActive = hasActiveAgents(agents);
+  // 【補足】実行中エージェントの中で最も早い開始時刻（実行時間表示の起点）。reduce は Java Stream の
+  // reduce と同様の畳み込み。`<number | undefined>` は累積値の型を明示するジェネリクス引数。
   const activeStartedAt = agents.reduce<number | undefined>(
     (earliest, agent) => {
       if (
@@ -155,6 +195,9 @@ export function ParallelAgentsGroup({
     },
     undefined,
   );
+  // 【補足】保留中の権限要求が、このグループ内のどのエージェント（またはそのサブツール）に属するか。
+  // 該当があれば承認 UI を見せるためにグループを開いたままにする。
+  // `!` は非 null アサーション（ここでは直前の `?.toolCallId` チェックで非 null が保証済み）。
   const approvalAgent = pendingApproval?.toolCallId
     ? agents.find((agent) =>
         toolContainsCallId(agent, pendingApproval.toolCallId!),
@@ -170,11 +213,22 @@ export function ParallelAgentsGroup({
   const wrapRef = useRef<HTMLDivElement | null>(null);
   const summaryRef = useRef<HTMLButtonElement | null>(null);
 
+  // 【補足】was〜Ref / previous〜Ref は「前回 effect 実行時の値」。今回の値と比べて変化
+  // （false→true の立ち上がり等）を検出するのに使う。effect の末尾で今回の値を保存する。
   const wasActiveRef = useRef(false);
   const wasAutoManageExpansionRef = useRef(autoManageExpansion);
   const wasExpandActiveWhenLiveRef = useRef(expandActiveWhenLive);
   const previousAutomaticCollapseDelayRef = useRef(automaticCollapseDelayMs);
   const wasDeferringAutomaticCollapseRef = useRef(deferAutomaticCollapse);
+  // 【補足】自動展開・自動折りたたみの状態機械。処理の流れ:
+  // 1. 実行中に切り替わった瞬間（false→true）に実行時間の起点を固定する
+  // 2. 実行中・自動制御無効・保留中・待ち時間変更のときは、予約済みの折りたたみタイマーを取り消す
+  //    （アニメーション中に取り消した場合は展開状態に戻す）
+  // 3. 承認待ちのエージェントが現れたら、自動展開の所有権を手放す（承認 UI が表示を引き継ぐ）
+  // 4. 自動制御が有効で手動操作されていない場合:
+  //    - 実行中になった（または expandActiveWhenLive が新たに有効になった）→ 自動展開
+  //    - 全エージェントが終了した → 待ち時間後に attemptCollapse で折りたたみ、アニメーション後に完了通知
+  // 5. 今回の値を was〜Ref に保存し、次回の変化検出に備える
   useEffect(() => {
     const wasActive = wasActiveRef.current;
     const wasAutoManaging = wasAutoManageExpansionRef.current;
@@ -185,6 +239,8 @@ export function ParallelAgentsGroup({
       wasDeferringAutomaticCollapseRef.current;
     // Latch the anchor on the false->true edge: re-anchoring while agents
     // finish would rewind the header clock to a later start time.
+    // 起点（アンカー）は false→true に変わった瞬間に固定する。エージェントが終わるたびに
+    // 起点を取り直すと、ヘッダーの時計がより遅い開始時刻まで巻き戻ってしまうため。
     if (hasActive && !wasActive) {
       liveStartedAtRef.current = activeStartedAt ?? Date.now();
       setNow(Date.now());
@@ -218,6 +274,10 @@ export function ParallelAgentsGroup({
       // The approval takes over visibility and releases automatic expansion;
       // resolving it later removes the panel outright because there is no
       // automatic expansion left to animate out.
+      //
+      // 日本語
+      // 承認が表示の責任を引き継ぎ、自動展開を解除する。後で承認が解決されたときは、
+      // アニメーションで退場させるべき自動展開がもう残っていないため、パネルはそのまま取り除かれる。
       clearTimeout(autoCollapseAnimationTimerRef.current);
       autoCollapseAnimationTimerRef.current = undefined;
       expansionOwnerRef.current = 'none';
@@ -247,6 +307,10 @@ export function ParallelAgentsGroup({
         autoCollapseTimerRef.current = setTimeout(function attemptCollapse() {
           // The timer can fire between the parent's commit and the effect
           // that clears it; only the render-time refs reflect the new props.
+          //
+          // 日本語
+          // タイマーは、親のコミット（新しい props の反映）と、それを取り消す effect の実行との
+          // 間に発火しうる。新しい props を反映しているのは描画時に更新される ref だけなので、ref で確認する。
           if (
             deferAutomaticCollapseRef.current ||
             !autoManageExpansionRef.current
@@ -262,6 +326,10 @@ export function ParallelAgentsGroup({
               // (which intentionally does not latch 'manual'): finalize
               // ownership without playing the exit sequence against an
               // already-collapsed panel.
+              //
+              // 日本語
+              // 自動制御が一時停止している間にユーザーが折りたたんだ（このときは意図的に 'manual' に
+              // しない）。既に閉じているパネルに対して退場アニメーションを再生せず、所有権の解除だけ行う。
               expansionOwnerRef.current = 'none';
               automaticExpansionChangeRef.current?.(false);
               return;
@@ -269,6 +337,11 @@ export function ParallelAgentsGroup({
             if (approvalAgentRef.current) {
               // The approval keeps the group visible; retry later so its
               // resolution still gets the normal delayed exit animation.
+              //
+              // 日本語
+              // 承認待ちの間はグループを表示し続ける。後で再試行することで、承認が解決された後も
+              // 通常の遅延付き退場アニメーションが行われるようにする。
+              // 【補足】名前付き関数式 attemptCollapse を自分自身で再スケジュールしている。
               autoCollapseTimerRef.current = setTimeout(
                 attemptCollapse,
                 automaticCollapseDelayMs,
@@ -283,6 +356,10 @@ export function ParallelAgentsGroup({
             ) {
               // The exit neutralizes every focusable element in the group;
               // hand focus to the summary so it is not silently lost.
+              //
+              // 日本語
+              // 退場時にはグループ内のフォーカス可能な要素がすべて無効化される（inert 属性）。
+              // フォーカスが黙って失われないよう、サマリーボタンへフォーカスを移す。
               summaryRef.current?.focus();
             }
             setGroupExpanded(false);
@@ -298,6 +375,11 @@ export function ParallelAgentsGroup({
               // Same commit-vs-flush race as above: the deferral effect's
               // rescue only fires while the animation is still pending, so
               // finalizing on stale state would make it unrecoverable.
+              //
+              // 日本語
+              // 上と同じ「コミットと effect 実行の間」の競合への対策。保留用 effect による救済
+              // （展開状態への復帰）はアニメーションがまだ保留中の間しか働かないため、古い状態のまま
+              // 確定させると元に戻せなくなる。
               if (
                 deferAutomaticCollapseRef.current ||
                 !autoManageExpansionRef.current
@@ -333,6 +415,9 @@ export function ParallelAgentsGroup({
     hasActive,
   ]);
 
+  // 【補足】マウント時/アンマウント時の処理（依存配列 [] なので 1 回だけ）。
+  // マウント時に自動展開中なら親へ通知し、アンマウント時はタイマーを全て解除し、
+  // 自動展開中だった場合は「自動展開終了」を親へ通知して親側の状態が残らないようにする。
   useEffect(() => {
     if (expansionOwnerRef.current === 'automatic') {
       automaticExpansionChangeRef.current?.(true);
@@ -346,6 +431,7 @@ export function ParallelAgentsGroup({
     };
   }, []);
 
+  // 【補足】実行中のエージェントがある間だけ 1 秒ごとに now を更新して、実行時間表示を進める。
   useEffect(() => {
     if (!hasActive) return;
     const id = setInterval(() => setNow(Date.now()), 1000);
@@ -363,11 +449,21 @@ export function ParallelAgentsGroup({
   ).length;
   const total = agents.length;
 
+  // 【補足】showGroup: 論理的に「開いている」か（document モード・展開中・承認待ちあり）。
+  // renderGroup: DOM に描画するか（閉じるアニメーション中も描画を残す）。
+  // automaticCollapseClosing: 自動で閉じるアニメーション中（このときは操作不可・支援技術から隠す）。
   const showGroup = documentMode || groupExpanded || !!approvalAgent;
   const renderGroup = showGroup || automaticCollapseAnimating;
   const automaticCollapseClosing =
     automaticCollapseAnimating && !hasApprovalAgent;
 
+  // 【補足】サマリーボタンのクリックはユーザーによる手動操作なので、予約中の自動折りたたみを取り消し、
+  // 自動制御中なら所有権を 'manual' にして以後の自動開閉を止める。
+  // 【補足】下の JSX 内コメント（失敗数の表示位置について）の訳:
+  // 完了数カウンターより前に置くことで、狭いレイアウトで summaryText の末尾が切り詰められても失敗数が残る。
+  // 【補足】グループ本体の ref コールバックで inert 属性を付け外しし、閉じるアニメーション中は
+  // 中の要素にフォーカス・クリックできないようにしている（inert は React の props として扱いにくいため DOM を直接操作）。
+  // 【補足】各行は、承認待ちまたは document モードなら操作不可の div、それ以外はボタンとして描画する。
   return (
     <div className={styles.wrap} ref={wrapRef}>
       <button
@@ -472,6 +568,10 @@ export function ParallelAgentsGroup({
                   // While the agent's own launch approval is unanswered there
                   // is nothing to show yet — keep the row compact and
                   // non-interactive, mirroring ToolLine's pending guard.
+                  //
+                  // 日本語
+                  // エージェント自身の起動承認に回答がない間は、まだ表示するものが無い。
+                  // ToolLine の保留中ガードに合わせ、行をコンパクトかつ操作不可のままにする。
                   const approvalPending =
                     pendingApproval?.toolCallId === agent.callId;
                   const statusLabel = approvalPending
@@ -490,6 +590,8 @@ export function ParallelAgentsGroup({
                         // role="img" makes the span nameable; aria-label on a
                         // bare <span> (generic role) is not exposed to
                         // assistive tech (see ChatPane's workspace tag).
+                        // （訳）role="img" によって span に名前を付けられるようにする。素の <span>
+                        // （generic ロール）に付けた aria-label は支援技術に公開されない（ChatPane のワークスペースタグを参照）。
                         role="img"
                         aria-label={statusLabel}
                         title={statusLabel}

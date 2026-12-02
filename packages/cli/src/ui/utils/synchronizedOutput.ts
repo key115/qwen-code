@@ -9,8 +9,8 @@
 // process.stdout.write をモンキーパッチ（実行時に関数を差し替え）し、最初の write の前に
 // 開始シーケンス ESC[?2026h を出し、同じイベントループのタスク内の書き込みが終わった後
 // （queueMicrotask）に終了シーケンス ESC[?2026l を出す。
-// 主な呼び出し元: packages/cli/src/ui/startInteractiveUI.tsx、
-// packages/cli/src/ui/opentui/a11y-screen-reader.ts の installSynchronizedOutput()。
+// 主な呼び出し元: packages/cli/src/ui/startInteractiveUI.tsx の installSynchronizedOutput() 呼び出し
+// （packages/cli/src/ui/opentui/a11y-screen-reader.ts はスクリーンリーダー時にこれを使わない判定を持つ）。
 // 関連: software-cursor.ts（同期出力が無い環境でカーソル表示を切り替える）。
 
 // 【補足】同期更新の開始/終了を指示する ANSI エスケープシーケンス（\u001B は ESC 文字）。
@@ -47,7 +47,7 @@ export function resetSynchronizedOutputStats(): void {
 // 【補足】環境変数から、同期出力を使うべきか判定する。優先順位:
 // 1. 無効化指定（QWEN_CODE_DISABLE_SYNCHRONIZED_OUTPUT=1 / QWEN_CODE_SYNCHRONIZED_OUTPUT=0）→ false
 // 2. 強制指定（QWEN_CODE_FORCE_SYNCHRONIZED_OUTPUT=1 / QWEN_CODE_SYNCHRONIZED_OUTPUT=1）→ true
-// 3. tmux / SSH 経由 → false（途中経路が対応しているか保証できないため）
+// 3. tmux / SSH 経由 → false（【推測】途中経路が対応しているか保証できないため）
 // 4. 対応が分かっているターミナル（WezTerm, iTerm2, Warp, Ghostty, kitty）→ true
 // それ以外は false（安全側）。
 export function terminalSupportsSynchronizedOutput(

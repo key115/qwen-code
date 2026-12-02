@@ -44,7 +44,7 @@ import {
 // renderExportTranscriptDocumentToHtml()。関連: export-transcript-document-v1.schema.json（JSON Schema）、
 // markdown-document-policy.ts（Markdown の無害化）、html-script-data.ts（<script> 埋め込み用エスケープ）。
 // 【補足】ファイル先頭の `import ... with { type: 'json' }` は Import Attributes 構文で、JSON ファイルを
-// モジュールとして読み込む（Java のリソース読み込みに近いが、ビルド時に解決される）。
+// モジュールとして読み込む（Java のリソース読み込みに近い）。Node.js の ESM では JSON の import にこの属性指定が必要。
 
 // 【補足】エクスポート文書のリソース上限（V1 スキーマ基準）。巨大なセッションでもブラウザが固まらず、
 // HTML ファイルが際限なく大きくならないようにする。`1_000` の `_` は数値の桁区切り。
@@ -110,7 +110,7 @@ export interface ExportMetadataPresentationV1 {
 //   - `A & B`: 交差型（両方のプロパティを持つ型）
 // Java ならエクスポート専用の DTO クラスを手書きするところを、元の型から機械的に導出している。
 // 元の型にプロパティが追加されても、ここで Pick していない限りエクスポートには含まれない（許可リスト方式）。
-// `raw: null` は、元の型では生データを持つ raw を必ず null にすることで生データの持ち出しを防ぐ印。
+// `raw: null` は、元の型では生データを保持する raw を、エクスポート型では必ず null にして生データの持ち出しを防ぐ印。
 type DaemonPromptCancelledTranscriptBlock = Extract<
   DaemonTranscriptBlock,
   { kind: 'prompt_cancelled' }
@@ -300,9 +300,9 @@ export interface ExportTranscriptDocumentV1 {
   readonly metadata: ExportMetadataPresentationV1;
 }
 
-/** V2 adds only replay's canonical routing tag to an existing user block. （V2 は既存の user ブロックに、リプレイ処理が付ける正規のルーティングタグだけを追加する。） */
 // 【補足】具体的には、cron（スケジュール実行）が自動投入したユーザーメッセージに
 // `meta: { source: 'cron' }` を付けられるようにしただけで、他の構造は V1 と同じ。
+/** V2 adds only replay's canonical routing tag to an existing user block. （V2 は既存の user ブロックに、リプレイ処理が付ける正規のルーティングタグだけを追加する。） */
 export type ExportTranscriptBlockV2 =
   | ExportTranscriptBlockV1
   | (Extract<ExportTranscriptBlockV1, { kind: 'user' }> & {
@@ -551,8 +551,8 @@ export function assertExportTranscriptDocumentV2(
   validateVersionedTranscriptDocument(value, exportTranscriptDocumentV2Schema);
 }
 
-// 【補足】文書の多段検証。順序に意味がある:
-//   1. assertDepthAndArrayBudgets: 深さ・配列長を先に確認（巨大/深すぎる入力でスキーマ検証が重くなるのを防ぐ）
+// 【補足】文書の多段検証（いずれかに失敗すると例外）:
+//   1. assertDepthAndArrayBudgets: 深さ・配列長・循環参照を先に確認（【推測】巨大/深すぎる入力でスキーマ検証が重くなるのを防ぐため先頭に置いている）
 //   2. サイズ上限の確認
 //   3. SchemaValidator.validateStrict（packages/core の JSON Schema 検証）で構造を厳格検証
 //   4. assertSemanticSafety: スキーマでは表現できない値の安全性（URL・パス・画像・ラベル等）
@@ -698,7 +698,7 @@ function sanitizeBlock(
             return safe ? [safe] : [];
           })
         : undefined;
-      // 【補足】添付ファイルは中身を安全に扱えないためエクスポートしない。件数だけ診断に残し、内容欠落として扱う。
+      // 【補足】添付ファイルはエクスポートしない（【推測】中身を安全に扱えないため）。件数だけ診断に残し、内容欠落として扱う。
       if (block.files && block.files.length > 0) {
         diagnostics.add(
           'file_attachment_excluded',
@@ -1439,7 +1439,7 @@ class ExportBudget {
   }
 
   // 【補足】画像（base64 データ + MIME タイプ）の検証。許可するのは PNG/JPEG/GIF/WebP のラスター画像のみ
-  // （SVG はスクリプトを含められるため不可）。デコード後サイズの 1 枚上限・合計上限に加え、
+  // （【推測】SVG はスクリプトを含められるため許可していない）。デコード後サイズの 1 枚上限・合計上限に加え、
   // hasRasterSignature() で先頭バイト（マジックナンバー）が MIME と一致し、アニメーション GIF でないことを確認する。
   image(image: {
     data: string;
@@ -1615,7 +1615,8 @@ const EXPIRED_PERMISSION_TOKENS = new Set([
 // 【補足】権限ブロックの resolved 文字列を 5 分類に丸める。手順:
 //   1. `:` より前を主トークンとして小文字化（例: 'selected:opt-1' → 'selected'）
 //   2. 'selected:<optionId>' の場合は該当選択肢を探し、その raw.kind（無ければ optionId）をトークンにする
-//   3. トークンを上の対応表で分類。どれにも当たらなければ 'resolved' とし lossy=true（情報が失われた）
+//   3. トークンを上の対応表で分類。どれにも当たらなければ 'resolved' とし lossy=true（情報が失われた）。
+//      ただしトークン自体が 'resolved' の場合は lossy=false
 // 選択肢が見つからない場合も 'resolved' + lossy。sanitizeBlock() の 'permission' case から呼ばれる。
 export function classifyPermissionResolutionForExport(
   resolved: string,
@@ -1998,7 +1999,7 @@ function assertDepthAndArrayBudgets(
 }
 
 // 【補足】文書を HTML に埋め込んだときの実サイズ（JSON 化 → <script> 用エスケープ → UTF-8 バイト数）を返す。
-// エスケープで `<` が `<`（6 文字）になる等サイズが増えるため、エスケープ後で測る。
+// エスケープで `<` が `\u003c`（6 文字）になる等サイズが増えるため、エスケープ後で測る。
 // JSON 化できない値（BigInt、循環参照など）は 'invalid_envelope' として扱う。
 function serializedEnvelopeBytes(value: unknown): number {
   try {

@@ -31,7 +31,7 @@ export const authCommand: SlashCommand = {
     _args,
   ): OpenDialogActionReturn | SlashCommandActionReturn => {
     // 【補足】`??`（Null 合体演算子）は左辺が null/undefined のときだけ右辺を使う。
-    // executionMode が未設定の古い呼び出し経路では対話モードとみなす。
+    // executionMode が未設定の場合は対話モードとみなす。
     const executionMode = context.executionMode ?? 'interactive';
     if (executionMode !== 'interactive') {
       return {

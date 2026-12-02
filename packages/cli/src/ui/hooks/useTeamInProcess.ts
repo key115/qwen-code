@@ -118,7 +118,7 @@ export function useTeamInProcess(
         TEAMMATE_COLORS[colorIndex++ % TEAMMATE_COLORS.length]!;
 
       /** Resolve the InProcessBackend, or null if not applicable. （InProcessBackend を取得する。該当しなければ null。） */
-      // 【補足】表示モードが in-process 以外（例: tmux 等の別ペインで動くバックエンド【推測】）ならタブ登録は不要。
+      // 【補足】表示モードが in-process 以外（DISPLAY_MODE の 'tmux' / 'iterm2' など、別ペインで動くバックエンド）ならタブ登録は不要。
       const getInProcessBackend = (): InProcessBackend | null => {
         const backend = manager.getBackend();
         if (!backend || backend.type !== DISPLAY_MODE.IN_PROCESS) {

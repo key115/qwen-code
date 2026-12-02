@@ -6,7 +6,9 @@
 
 // 【補足】このファイルの役割: Node.js（V8 エンジン）のヒープ上限フラグ `--max-old-space-size` を
 // オプション文字列から読み取り・除去・引き上げする関数と、テスト実行がメモリ不足で落ちたかを判定する関数。
-// - 呼び出し元: lib/sandboxed-exec.ts（raiseNpmHeap で npm_config_node_options を作る）、
+// - 呼び出し元: packages/cli/src/commands/review/build-test.ts（buildRunEnv() で raiseHeap / raiseNpmHeap を使い
+//   NODE_OPTIONS と npm_config_node_options のヒープを引き上げ、コマンド実行後に heapBannerIn で heapExhausted を判定）、
+//   lib/sandboxed-exec.ts（raiseNpmHeap で npm_config_node_options を作る）、
 //   lib/workspaces.ts（heapFlagMb）、lib/npm-toolchain.ts（ranOutOfHeap / killedFromOutside で失敗理由を 'heap' / 'killed' に分類）
 // 用途: build-test 段階のテスト/ビルドの失敗が「差分の欠陥」か「メモリ不足というインフラ要因」かを
 // 区別し、レビュー用メモの文言を変える（npm-toolchain.ts の memoryDeath / failureSentences）。
@@ -78,7 +80,8 @@ const NPM_ENV_REF_RE = /(?<!\\)(\\*)\$\{([^${}]+)\}/g;
 // npm がエスケープを外す規則に合わせて個々の表記をエスケープし、スクリプトには二重展開せず、npm が算出した値を渡す。
 export function raiseNpmHeap(options: string, mb: number): string | undefined {
   // 【補足】`?.` はオプショナルチェーン: raiseHeap が undefined（引き上げ不要）なら replace を呼ばず undefined を返す。
-  // 置換関数は `${X}` の直前のバックスラッシュ列を 2 倍にし、さらに `\$` を付けて npm の展開を抑止する。
+  // 置換関数は `${X}` の直前のバックスラッシュ列を 2 倍にし、さらに `${` の直前へ `\` を 1 つ付けて npm の展開を抑止する
+  // （例: `${HOME}` → `\${HOME}`、`\${HOME}` → `\\\${HOME}`）。
   return raiseHeap(options, mb)?.replace(
     NPM_ENV_REF_RE,
     (_, esc: string, name: string) => `${esc}${esc}\\\${${name}}`,
@@ -138,8 +141,8 @@ export function ranOutOfHeap(r: {
  * SIGKILL when the output overran its buffer (`spawnError` ENOBUFS).
  */
 // コマンドが期限切れ以外の理由で SIGKILL されたかを調べる。
-// 終了値 137（128 + 9。
-// npm はスクリプトの終了値を引き継ぐ）、またはコマンドを包むシェル自体が SIGKILL された場合が該当する。
+// 終了値 137（128 + 9。npm は実行したスクリプトの終了値をそのまま返す）、
+// またはコマンドを包むシェル自体が SIGKILL で終了させられた場合が該当する。
 // 多くはカーネルの OOM キラーやコンテナのメモリ上限によるもので、ヒープ枯渇のメッセージは出ない。
 // ステータスが null というだけでは足りない。
 // 起動失敗（spawnError が ENOENT/EACCES）、クラッシュ（SIGSEGV）、出力がバッファを超えて起動処理自身が送った SIGKILL（spawnError が ENOBUFS）も null になる。

@@ -8,6 +8,16 @@ import {
   prUnavailableCauseFromError,
 } from './change-overview';
 
+// 【補足】このファイルの役割: change-overview.ts（「変更概要」パネルの純粋ロジック。useChangeOverview.ts が使い、
+// ChangeOverviewPanel.tsx が描画する）のテスト。主な検証対象:
+// - commitFallbackRange: PR に紐付かないローカルコミットを列挙する git 範囲文字列（'X..HEAD'）の組み立て
+// - buildCommitFallbackUnits: コミット一覧と詳細から表示単位（納品単位）への変換
+// - prRepoFromUrl / prUnavailableCauseFromError: PR URL の解析と、PR 情報取得失敗の原因分類
+// - isSafeSingleRef: daemon に渡す git ref の安全性チェック（コマンドのオプション注入を防ぐ）
+
+// 【補足】DaemonGitCommitDetail（コミット 1 件の詳細）のテスト用ファクトリ。既定は 1 ファイル +3/-1 で、
+// overrides（Partial<T> = 全プロパティを省略可能にした型）で一部だけ上書きできる。
+
 function detail(
   overrides: Partial<DaemonGitCommitDetail> = {},
 ): DaemonGitCommitDetail {
@@ -23,6 +33,9 @@ function detail(
   };
 }
 
+// 【補足】範囲の起点は「セッション開始時のコミット」を優先し、無ければベースブランチを使う。
+// どちらも信頼できないときは undefined（範囲を作らない）、危険な ref のときは null（拒否）を返す、という
+// 2 種類の「作らない」結果を区別していることを検証する。
 describe('commitFallbackRange', () => {
   it('scopes to commits after the session start commit', () => {
     expect(commitFallbackRange('abc1234', 'origin/main')).toBe('abc1234..HEAD');
@@ -42,6 +55,8 @@ describe('commitFallbackRange', () => {
   it('suppresses when neither a start commit nor a base branch is known', () => {
     // No trustworthy boundary: the overview must not walk HEAD unscoped and
     // re-list pre-session history as this session's loose work.
+    // 信頼できる境界が無い: 概要表示が範囲を限定せずに HEAD から辿り、セッション開始前の履歴を
+    // このセッションの未整理の作業として再列挙してはならない。
     expect(commitFallbackRange(undefined, undefined)).toBeUndefined();
   });
 
@@ -50,6 +65,9 @@ describe('commitFallbackRange', () => {
     // detached-HEAD value is the literal 'HEAD' (session.ts treats it as a
     // sentinel too). HEAD..HEAD is always empty and would silently render a
     // committing session as having no loose commits; suppress instead.
+    // daemon はブランチ調査の結果を baseBranch にそのまま記録し、detached HEAD（ブランチに属さない状態）の
+    // ときの値はリテラルの 'HEAD' になる（session.ts もこれを番兵値として扱う）。HEAD..HEAD は常に空なので、
+    // コミットしているセッションを「未整理のコミットなし」と黙って表示してしまう。代わりに抑止する。
     expect(commitFallbackRange(undefined, 'HEAD')).toBeUndefined();
   });
 
@@ -57,12 +75,16 @@ describe('commitFallbackRange', () => {
     // git permits these refs, but isSafeLogRange rejects them; composing the
     // range would make the daemon run an unscoped git log instead. Return the
     // null "refuse" sentinel for both the start commit and the base branch.
+    // git はこれらの ref を許すが、isSafeLogRange は拒否する。そのまま範囲を組み立てると daemon は
+    // 範囲指定なしの git log を実行してしまう。開始コミットとベースブランチのどちらについても、
+    // 「拒否」を表す番兵値 null を返す。
     expect(commitFallbackRange(undefined, 'feat@2026')).toBeNull();
     expect(commitFallbackRange(undefined, 'user#42')).toBeNull();
     expect(commitFallbackRange(undefined, '-leading')).toBeNull();
     expect(commitFallbackRange(undefined, '分支')).toBeNull();
     expect(commitFallbackRange('feat@2026', undefined)).toBeNull();
     // The valid start-commit and base forms must keep working.
+    // 正当な開始コミットとベースブランチの形式は引き続き動かなければならない。
     expect(commitFallbackRange('abc1234', undefined)).toBe('abc1234..HEAD');
     expect(commitFallbackRange(undefined, 'origin/main')).toBe(
       'origin/main..HEAD',
@@ -70,6 +92,9 @@ describe('commitFallbackRange', () => {
   });
 });
 
+// 【補足】git log の結果（新しい順の entries）と sha → 詳細 の Map から表示単位を作る処理の検証。
+// マージコミット（親が 2 つ以上）や詳細が取れないコミットは除外されること、行数・ファイル数の集計が
+// 正しいこと、ファイル行が上限で切られたときに hiddenCount（隠れた件数）を出すことを確認する。
 describe('buildCommitFallbackUnits', () => {
   const entries = [
     { sha: 'c3', shortSha: 'c3', subject: 'third', parents: ['c2'] },
@@ -125,6 +150,8 @@ describe('buildCommitFallbackUnits', () => {
   it('surfaces hiddenCount when the commit detail caps its file rows', () => {
     // A 60-file commit whose detail lists only 50 rows (the route's cap) must
     // report the 10 missing files, not silently truncate.
+    // 60 ファイルのコミットで、詳細がルートの上限により 50 行しか列挙しない場合、
+    // 黙って切り捨てるのではなく、欠けた 10 ファイル分を報告しなければならない。
     const files = Array.from({ length: 50 }, (_, i) => ({
       path: `src/f${i}.ts`,
       added: 1,
@@ -144,10 +171,14 @@ describe('buildCommitFallbackUnits', () => {
   });
 });
 
+// 【補足】PR の URL から 'ホスト/オーナー/リポジトリ' を取り出し、gh コマンドの --repo に渡す形にする処理の検証。
+// GitHub Enterprise のホスト・ポートを保持すること、PR 以外や不正な URL は undefined にすることを確認する。
 describe('prRepoFromUrl', () => {
   it('extracts host/owner/repo from a GitHub PR URL', () => {
     // The host rides through to gh --repo: dropping it would resolve the slug
     // on github.com (or GH_HOST) instead of the PR's own host.
+    // ホストは gh --repo までそのまま引き継がれる: ホストを落とすと、PR 自身のホストではなく
+    // github.com（または環境変数 GH_HOST）上でリポジトリ名が解決されてしまう。
     expect(
       prRepoFromUrl('https://github.com/QwenLM/qwen-code/pull/17378'),
     ).toBe('github.com/QwenLM/qwen-code');
@@ -172,10 +203,13 @@ describe('prRepoFromUrl', () => {
     expect(prRepoFromUrl('not a url')).toBeUndefined();
     expect(prRepoFromUrl('')).toBeUndefined();
     // A host carrying userinfo or a scheme is not a bare hostname[:port].
+    // ユーザー情報（user@）やスキームを含むホストは、素の hostname[:port] ではないので拒否する。
     expect(prRepoFromUrl('https://user@ghe.corp/o/r/pull/7')).toBeUndefined();
   });
 });
 
+// 【補足】PR ファイル一覧取得の失敗を、'cli'（gh コマンドが使えない）/ 'route'（daemon が古く 404）/
+// 'error'（その他・再試行可能）に分類できることを確認する。パネルが原因に応じた案内を出すために必要。
 describe('prUnavailableCauseFromError', () => {
   it('classifies gh-missing, old-daemon 404, and other failures distinctly', () => {
     expect(
@@ -198,6 +232,8 @@ describe('prUnavailableCauseFromError', () => {
   });
 });
 
+// 【補足】バイナリファイルの行に isBinary フラグが引き継がれることを確認する（パネルが "+0 -0" ではなく
+// バイナリである印を表示できるようにするため）。
 describe('buildCommitFallbackUnits binary rows', () => {
   it('carries isBinary so the panel can render a marker, not +0 -0', () => {
     const entries = [
@@ -227,6 +263,14 @@ describe('buildCommitFallbackUnits binary rows', () => {
 // the client mirror or the daemon guard breaks its own suite. The client uses
 // this to gate the base-branch exclusion — a ref the daemon would reject must
 // not be composed into `--not`, and a safe ref must not be silently dropped.
+//
+// 日本語
+// daemon 側の正となる単一 ref 許可リスト（core/utils/gitDiff.ts の isSafeSingleRef。gitDiff.test.ts が
+// これと同じサンプルで固定している）との一致を保証する。web-shell はパッケージ境界を越えて core を
+// import できないため、両方の判定関数をこの正準の表に縛り付けている: クライアント側の写しと daemon 側の
+// ガードのどちらかがずれれば、それぞれのテストスイートが失敗する。クライアントはこれを使ってベースブランチの
+// 除外を制御する — daemon が拒否するであろう ref を `--not` に組み込んではならず、安全な ref を黙って
+// 捨ててもならない。
 describe('isSafeSingleRef mirrors the daemon single-ref whitelist', () => {
   it.each([
     'main',
@@ -246,15 +290,15 @@ describe('isSafeSingleRef mirrors the daemon single-ref whitelist', () => {
   });
 
   it.each([
-    '-n1', // leading '-' clause: git's short --max-count option
-    '--max-count=1', // leading '-' clause: a long option git would accept
-    '--upload-pack=evil', // leading '-' clause
-    '-leading', // leading '-' clause
-    'HEAD..HEAD~1', // '..' clause: a valid revision range
-    'a..b', // '..' clause
-    'feat@2026', // charset clause: '@' is legal in a git branch name
-    'HEAD;rm', // charset clause: shell metacharacter
-    '^HEAD', // leading '^' clause: --not XORs negation into inclusion
+    '-n1', // leading '-' clause: git's short --max-count option （先頭 '-' 規則: git の短い --max-count オプション）
+    '--max-count=1', // leading '-' clause: a long option git would accept （先頭 '-' 規則: git が受け付ける長いオプション）
+    '--upload-pack=evil', // leading '-' clause （先頭 '-' 規則）
+    '-leading', // leading '-' clause （先頭 '-' 規則）
+    'HEAD..HEAD~1', // '..' clause: a valid revision range （'..' 規則: 有効なリビジョン範囲）
+    'a..b', // '..' clause （'..' 規則）
+    'feat@2026', // charset clause: '@' is legal in a git branch name （文字種規則: '@' は git のブランチ名としては合法）
+    'HEAD;rm', // charset clause: shell metacharacter （文字種規則: シェルのメタ文字）
+    '^HEAD', // leading '^' clause: --not XORs negation into inclusion （先頭 '^' 規則: --not と否定が打ち消し合い「含める」指定に反転する）
   ])('rejects the unsafe ref %s', (ref) => {
     expect(isSafeSingleRef(ref)).toBe(false);
   });

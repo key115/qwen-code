@@ -12,11 +12,30 @@ import { ruPlural } from '../../utils/plural.js';
  * Voice's: an exported transcript never renders these surfaces, so
  * `vite.lib.config.ts` resolves this module to `messages.transcript-stub.ts`
  * in `--mode transcript` and the transcript bundle stays within its budget.
+ *
+ * 日本語
+ * エージェント協調（agent collaboration）関連の UI 文字列（Agents ページ、チャットセッション内の
+ * エージェント実行（live runs）表示、@ ピッカーのエージェント項目）。Live Voice と同様にメイン辞書から
+ * 切り離している。エクスポートされたトランスクリプト（会話記録）はこれらの画面を描画しないため、
+ * `vite.lib.config.ts` は `--mode transcript` のときこのモジュールを `messages.transcript-stub.ts`
+ * に差し替え、トランスクリプト用バンドルをサイズ予算内に収める。
+ *
+ * 【補足】このファイルの役割: 英語（EN）・簡体字中国語（ZH）・ロシア語（RU）の 3 言語の
+ * メッセージ辞書を export する。`client/i18n.tsx`（EN）、`client/i18n-zh-cn.ts`（ZH）、
+ * `client/i18n-ru.ts`（RU）がスプレッド構文 `...COLLAB_MESSAGES_EN` などで本体辞書に合流させる。
+ * キーは `collab.run.*`（実行状態）、`collab.session.*`（チャット内エージェント）、
+ * `collab.squad.*`（小隊）、`collab.runtime.*`（別マシンのランタイム接続）などに分類される。
+ * 3 言語でキー集合が揃っていることは隣の messages.test.ts が検証する。
  */
+// 【補足】メッセージ値は「固定文字列」か「変数を受け取って文字列を返す関数」のユニオン型（union type）。
+// Java の Map<String, Object> とは違い、TypeScript は `string | ((vars?) => string)` のように
+// 値の形を型で限定できる。関数版は `t('collab.run.queued', { agent: 'foo' })` のように
+// 埋め込み値を渡して使う。`v?.agent` のオプショナルチェーン（?.）は vars 省略時に undefined を返す。
 type CollabMessage =
   | string
   | ((vars?: Record<string, string | number>) => string);
 
+// 【補足】英語辞書。i18n.tsx の本体辞書へスプレッドで合流する。キーの追加時は ZH/RU にも同じキーが必要。
 export const COLLAB_MESSAGES_EN: Record<string, CollabMessage> = {
   'agents.description':
     'Manage reusable agent definitions for tasks, Agent Teams, and @-mention collaboration in chat.',
@@ -35,6 +54,7 @@ export const COLLAB_MESSAGES_EN: Record<string, CollabMessage> = {
   'collab.run.pendingRecord':
     'This reply will appear in the chat when the current reply finishes.',
   // --- session agents (chat) ---
+  // --- セッションエージェント（チャット内）---
   'collab.session.working': (v) => `${v?.agent} is working…`,
   'collab.session.thinking': (v) => `${v?.agent} is thinking…`,
   'collab.session.awaitingApproval': (v) =>
@@ -43,6 +63,7 @@ export const COLLAB_MESSAGES_EN: Record<string, CollabMessage> = {
   'collab.session.cancelled': (v) => `${v?.agent} was stopped`,
   'collab.session.stopAll': 'Stop all agents',
   // --- squads ---
+  // --- 小隊（squad: リーダー＋メンバーのエージェント集団）---
   'collab.squad.new': 'New squad',
   'collab.squad.empty': 'No squads yet.',
   'collab.squad.name': 'Name',
@@ -70,9 +91,11 @@ export const COLLAB_MESSAGES_EN: Record<string, CollabMessage> = {
   'collab.squad.leaderDeciding': 'deciding',
   'collab.mention.squad': 'Squad',
   // --- end squads ---
+  // --- 小隊ここまで ---
   'collab.mention.noSession':
     'Could not start a session for this message. Try again.',
   // --- end session agents (chat) ---
+  // --- セッションエージェント（チャット内）ここまで ---
   'collab.runtime.addTitle': 'Add a runtime',
   'collab.runtime.addDescription':
     'Let another computer run Qwen Code agents for this workspace.',
@@ -244,6 +267,7 @@ export const COLLAB_MESSAGES_EN: Record<string, CollabMessage> = {
   'collab.runtime.removeConfirm': (v) =>
     `Remove “${v?.name}”? Agents assigned only to it will move to this computer, and its active runs will stop.`,
   // --- runtime join (agents page) ---
+  // --- ランタイム参加（Agents ページ。このマシンを別の coordinator のランタイムにする）---
   'collab.runtime.methodJoin': 'Join a coordinator',
   'collab.runtime.joinDescription':
     'Make this computer a runtime of another Qwen Code: paste the join link and token shown there under Runtimes › Add runtime.',
@@ -267,6 +291,7 @@ export const COLLAB_MESSAGES_EN: Record<string, CollabMessage> = {
   'collab.runtime.joinCli': 'Or from a terminal on this computer:',
 };
 
+// 【補足】簡体字中国語辞書（i18n-zh-cn.ts が取り込む）。
 export const COLLAB_MESSAGES_ZH: Record<string, CollabMessage> = {
   'agents.description':
     '管理可复用的智能体定义，用于任务执行、Agent Team 或在对话中 @ 协作。',
@@ -285,6 +310,7 @@ export const COLLAB_MESSAGES_ZH: Record<string, CollabMessage> = {
   'collab.run.dismiss': '忽略',
   'collab.run.pendingRecord': '当前回复结束后，这条回复会出现在对话中。',
   // --- session agents (chat) ---
+  // --- セッションエージェント（チャット内）---
   'collab.session.working': (v) => `${v?.agent} 正在工作…`,
   'collab.session.thinking': (v) => `${v?.agent} 正在思考…`,
   'collab.session.awaitingApproval': (v) => `${v?.agent} 在等你批准`,
@@ -292,6 +318,7 @@ export const COLLAB_MESSAGES_ZH: Record<string, CollabMessage> = {
   'collab.session.cancelled': (v) => `${v?.agent} 已停止`,
   'collab.session.stopAll': '停止全部 Agent',
   // --- squads ---
+  // --- 小隊（squad: リーダー＋メンバーのエージェント集団）---
   'collab.squad.new': '新建小队',
   'collab.squad.empty': '还没有小队。',
   'collab.squad.name': '名字',
@@ -319,8 +346,10 @@ export const COLLAB_MESSAGES_ZH: Record<string, CollabMessage> = {
   'collab.squad.leaderDeciding': '决定中',
   'collab.mention.squad': '小队',
   // --- end squads ---
+  // --- 小隊ここまで ---
   'collab.mention.noSession': '没能为这条消息创建会话，请重试。',
   // --- end session agents (chat) ---
+  // --- セッションエージェント（チャット内）ここまで ---
   'collab.runtime.addTitle': '添加 Runtime',
   'collab.runtime.addDescription':
     '让另一台电脑为这个工作区运行 Qwen Code Agent。',
@@ -478,6 +507,7 @@ export const COLLAB_MESSAGES_ZH: Record<string, CollabMessage> = {
   'collab.runtime.removeConfirm': (v) =>
     `确定移除“${v?.name}”吗？只绑定到它的 Agent 会切回这台电脑，正在执行的任务会停止。`,
   // --- runtime join (agents page) ---
+  // --- ランタイム参加（Agents ページ。このマシンを別の coordinator のランタイムにする）---
   'collab.runtime.methodJoin': '加入协调方',
   'collab.runtime.joinDescription':
     '让这台电脑成为另一个 Qwen Code 的 Runtime：粘贴对方在「Runtime › 添加 Runtime」里给出的加入链接和令牌。',
@@ -501,6 +531,7 @@ export const COLLAB_MESSAGES_ZH: Record<string, CollabMessage> = {
   'collab.runtime.joinCli': '也可以在这台电脑的终端里运行：',
 };
 
+// 【補足】ロシア語辞書（i18n-ru.ts が取り込む）。ロシア語は数詞で語形が変わるため ruPlural() で単数・少数・多数形を選ぶ。
 export const COLLAB_MESSAGES_RU: Record<string, CollabMessage> = {
   'agents.description':
     'Управляйте повторно используемыми определениями агентов для задач, Agent Teams и @-упоминаний в чате.',

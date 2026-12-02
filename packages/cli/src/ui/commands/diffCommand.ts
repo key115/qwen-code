@@ -42,7 +42,7 @@ async function diffAction(
   }
 
   // 【補足】シェル実行サンドボックス（ツール実行用のサンドボックスポリシー）が有効な場合、CLI 本体から
-  // 直接 git を実行して差分を取るとサンドボックスを迂回することになるため、拒否して Shell ツール経由を促す。
+  // 直接 git を実行して差分を取るとサンドボックスを迂回することになるため【推測】、拒否して Shell ツール経由を促す。
   if (config.getShellExecutionSandbox?.()) {
     return {
       type: 'message',

@@ -1,8 +1,20 @@
+// 【補足】このファイルの役割: GitLab チャネルパッケージ（@qwen-code/channel-gitlab）のエントリポイント。
+// チャネルプラグインの記述子 `plugin`（ChannelPlugin 型）を export する。CLI 側の
+// packages/cli/src/commands/channel/channel-registry.ts がこれを読み込み、設定の `type: 'gitlab'` に対して
+// createChannel() で GitlabChannel（./GitlabAdapter.ts）を生成する。
+// management.fields は設定 UI/管理 API 向けのフィールド定義（ラベル・種類・必須・説明）で、
+// 実行時の動作そのものは GitlabAdapter.ts 側にある。
 import type { ChannelPlugin } from '@qwen-code/channel-base';
 import { GitlabChannel } from './GitlabAdapter.js';
 
 export { GitlabChannel };
 
+// 【補足】主なプロパティ:
+//   - requiredConfigFields: 必須の設定キー（token = GitLab の個人アクセストークン）
+//   - envResolvableConfigFields: 任意項目のうち、値に環境変数参照を書けるキー（baseUrl）。
+//     token は既知の認証情報フィールドとして packages/cli/src/commands/channel/config-utils.ts が別途展開する
+//   - defaultSessionScope 'chat_thread': プロジェクト（chat）× Issue/MR（thread）ごとに別セッションにする
+//   - action_prompt_template の options: GitLab の To-Do の action_name 一覧と、その発生条件の説明
 export const plugin: ChannelPlugin = {
   channelType: 'gitlab',
   displayName: 'GitLab',

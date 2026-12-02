@@ -30,6 +30,7 @@
 // GitHub の API には Web UI のドラッグ＆ドロップに相当する画像投稿先がないので、PR コメントに画像を入れるには永続的な場所に置き、URL で参照する。
 // QWEN_REVIEW_ASSETS_REPO にその場所を指定する。
 // QWEN_REVIEW_SCRATCH_REPO と同じ利用者指定の方式だが、作業用リポジトリには PR 由来の内容を置けず、挙動を撮ったスクリーンショットはまさにその例なので、変数を分ける。
+// このファイルは、そこに何をどの名前で置くかを決める。
 // GitHub、ファイルシステム、モックなしで命名・検証を単体テストできるよう、ここは純粋な処理にし、入出力はコマンド側で扱う。
 
 /** The four admitted image formats — the values `EXTENSION_FORMAT` maps to
@@ -52,7 +53,7 @@ export type ImageFormat = 'png' | 'jpeg' | 'gif' | 'webp';
 // 許可する各拡張子が示すコンテナ形式。
 // ASSET_EXTENSIONS もこのキーから導く。
 // 形式を追加するにはここにキーを加え、下の sniffImageFormat に対応する分岐を足す。
-// 片側だけでは実ファイルがすべて拒否され、assets.test.ts の両検査の一致を確認するテストが該当形式を示して失敗する。
+// 片側だけでは内容検査がその形式の実ファイルをすべて拒否する（assets.test.ts の「2 つの検査が一致する」テストが CI で失敗し、どの許可が機能していないかを示す）。
 // 証拠画像だけを公開するため許可する形式を列挙し、スクリプトを含められる SVG や画像以外のファイルは対象にしない。
 const EXTENSION_FORMAT: Record<string, ImageFormat> = {
   png: 'png',
@@ -269,7 +270,7 @@ export function remoteAssetPath(
  */
 // 公開アセットを PR コメントから参照する URL。
 // 投稿時の証拠を固定するため、プッシュのたびに参照先が変わるブランチでなくコミットを指定する。
-// ブランチ名にはスラッシュがあり、生の URL では同じ接頭辞の参照名と紛らわしいという理由もある。
+// もう一つの理由は曖昧さの回避で、ブランチ名にはスラッシュがあり、raw URL 中のスラッシュ入り参照名は貪欲一致（greedy matching）で解決されるため、同じ接頭辞の参照があると壊れ得る。
 // 既定で raw. サブドメインを持たない GitHub Enterprise でも同じ形が使えるよう、Web ホストの /raw/ リダイレクトを使う。
 // github.com 自身の画像プロキシもこのリダイレクトをたどる。
 export function rawAssetUrl(opts: {

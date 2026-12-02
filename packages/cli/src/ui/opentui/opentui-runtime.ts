@@ -26,7 +26,7 @@
  *
  * 【補足】このファイルの役割: OpenTuiRuntime クラスを提供する。
  * packages/cli/src/ui/opentui/start-opentui-ui.tsx で `OpenTuiRuntime.create()` により
- * 1 回だけ生成され、opentui-app-shell.tsx の OpenTuiAppShell に props `runtime` として渡される。
+ * 1 回だけ生成され、opentui-app-shell.tsx の OpenTuiApp に props `runtime` として渡される。
  *   - DualOutputBridge: `--json-fd` / `--json-file` 指定時、UI と並行して JSON イベントを外部へ出力する
  *   - RemoteInputWatcher: `--input-file` 指定時、ファイル経由で外部から入力を受け取る
  */
@@ -97,7 +97,7 @@ export class OpenTuiRuntime {
     const { config, version } = options;
 
     // 【補足】`config.getJsonFd?.()` はオプショナルチェーン付きの呼び出しで、メソッドが
-    // 存在しなければ undefined を返す（テスト用の部分的な Config モックでも落ちないため）。
+    // 存在しなければ undefined を返す（【推測】テスト用の部分的な Config モックでも落ちないようにするため）。
     // `!= null` は null と undefined の両方を除外する JS の慣用句。fd 指定がファイル指定より優先。
     let dualOutputBridge: DualOutputBridge | null = null;
     const jsonFd = config.getJsonFd?.();

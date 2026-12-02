@@ -4,6 +4,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: workspace-git.ts が登録する Git 状態取得ルートの単体テスト。
+// - registerWorkspaceGitRoutes(): プライマリ用 `GET /workspace/git`
+// - registerWorkspaceQualifiedGitRoutes(): ワークスペース指定版 `GET /workspaces/:workspace/git`
+// Git の実処理（WorkspaceGitState.getStatus）はモックし、ルート層の責務である
+// 「正しいランタイムの cwd / bridge を渡すこと」「?wait=1 の伝搬」「信頼・世代・存在チェックで
+// getStatus 前に拒否すること」「エラーを構造化 JSON で返すこと」を検証する。
+// 本番での登録元は packages/cli/src/serve/server.ts。
 import express from 'express';
 import request from 'supertest';
 import { describe, expect, it, vi } from 'vitest';
@@ -21,6 +28,8 @@ import {
   registerWorkspaceQualifiedGitRoutes,
 } from './workspace-git.js';
 
+// 【補足】テスト用 WorkspaceRuntime を作る。workspaceId が 'primary' のものをプライマリとし、
+// bridge はイベント発行関数だけを持つダミー。trusted でフォルダ信頼の有無を切り替える。
 function runtime(
   workspaceId: string,
   workspaceCwd: string,
@@ -35,11 +44,14 @@ function runtime(
   } as WorkspaceRuntime;
 }
 
+// 【補足】複数ランタイムを登録したレジストリを作る（URL の :workspace → ランタイムの解決に使われる）。
 function registry(runtimes: WorkspaceRuntime[]): WorkspaceRegistry {
   return createWorkspaceRegistry(runtimes);
 }
 
 describe('workspace Git routes', () => {
+  // 【補足】プライマリ用ルートが、バインド済みワークスペースの cwd と bridge で getStatus を呼び、
+  // 結果をそのまま 200 で返すことを検証する。wait 未指定時は wait:false になる。
   it('returns Git status for the bound workspace', async () => {
     const app = express();
     const bridge = runtime('primary', '/work/main', true).bridge;
@@ -68,6 +80,8 @@ describe('workspace Git routes', () => {
     });
   });
 
+  // 【補足】クエリ `?wait=1` が getStatus の { wait: true } に変換されることを検証する
+  // （最新の状態計算完了を待ってから応答するモード）。
   it('passes wait:true through to the bound workspace git state', async () => {
     const app = express();
     const bridge = runtime('primary', '/work/main', true).bridge;
@@ -91,6 +105,8 @@ describe('workspace Git routes', () => {
     });
   });
 
+  // 【補足】getStatus が code 付きのエラーを投げたとき、sendBridgeError により
+  // error メッセージと code を含む 500 応答になることを検証する。
   it('returns a structured error when bound Git status fails', async () => {
     const app = express();
     const bridge = runtime('primary', '/work/main', true).bridge;
@@ -115,6 +131,8 @@ describe('workspace Git routes', () => {
     });
   });
 
+  // 【補足】ワークスペース指定版で、URL の :workspace（secondary）に対応するランタイムの
+  // cwd と bridge が使われ、プライマリと取り違えないことを検証する。
   it('uses the selected trusted workspace runtime', async () => {
     const app = express();
     const primary = runtime('primary', '/work/main', true);
@@ -142,6 +160,7 @@ describe('workspace Git routes', () => {
     );
   });
 
+  // 【補足】ワークスペース指定版でも `?wait=1` が { wait: true } として伝搬することを検証する。
   it('passes wait:true through to the qualified workspace git state', async () => {
     const app = express();
     const primary = runtime('primary', '/work/main', true);
@@ -169,6 +188,8 @@ describe('workspace Git routes', () => {
     );
   });
 
+  // 【補足】信頼されていない（trusted: false）ワークスペースは 403 untrusted_workspace で拒否し、
+  // getStatus（git コマンド実行）を一切呼ばないことを検証する。未信頼フォルダでの外部コマンド実行を防ぐため。
   it('rejects an untrusted workspace before reading Git status', async () => {
     const app = express();
     const primary = runtime('primary', '/work/main', true);
@@ -188,6 +209,8 @@ describe('workspace Git routes', () => {
     expect(getStatus).not.toHaveBeenCalled();
   });
 
+  // 【補足】世代（generation）が閉じたランタイム（削除・再生成中など）は 503
+  // workspace_runtime_unavailable で拒否し、getStatus を呼ばないことを検証する。
   it('rejects a closed generation before reading Git status', async () => {
     const generationGuard = createWorkspaceGenerationGuard();
     generationGuard.close();
@@ -212,6 +235,8 @@ describe('workspace Git routes', () => {
     expect(getStatus).not.toHaveBeenCalled();
   });
 
+  // 【補足】レジストリに存在しないワークスペース ID は 400 workspace_mismatch になり、
+  // プライマリへフォールバックしないことを検証する。
   it('rejects an unknown workspace before reading Git status', async () => {
     const app = express();
     const primary = runtime('primary', '/work/main', true);
@@ -232,6 +257,7 @@ describe('workspace Git routes', () => {
     expect(getStatus).not.toHaveBeenCalled();
   });
 
+  // 【補足】ワークスペース指定版でも、エラーの data プロパティが応答本文に引き継がれることを検証する。
   it('returns a structured error when qualified Git status fails', async () => {
     const app = express();
     const primary = runtime('primary', '/work/main', true);

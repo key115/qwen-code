@@ -1621,7 +1621,7 @@ export function stripParagraphMarkers(body: string): string {
  * 先頭のコメントを何も表示しない残りとして飛ばす台帳の ID 読み取りと共有されており、ここで除去すると両方で可視の単語になってしまった。
  * 逐語の本文の出口は、呼び出す「前に」文法を無害化し（compose-review の quotedProse）、そこで包まれたフッターは他と同様に除去される。
  *
- * 【補足】for (;;) は無限ループ。1 周の処理結果が入力と同一になった時点で return する（不動点反復）。各除去は文字を減らすだけなので必ず停止する。
+ * 【補足】for (;;) は無限ループ。1 周の処理結果が入力と同一になった時点で return する（不動点反復）。【推測】各除去は文字を取り除く方向にしか働かないため、有限回で停止する想定。
  */
 export function stripForUnattributedPost(body: string): string {
   let current = body;

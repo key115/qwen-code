@@ -352,8 +352,10 @@ export function useSessionPicker({
 
   // Initial load — skip when pre-filtered sessions are provided
   // 初回読み込み — 事前に絞り込まれたセッションが渡されている場合は省略する
-  // 【補足】excludeSourceTypes でエージェント（サブエージェント/エージェントホスト）が作った
-  // セッションを除外し、ユーザーが直接操作したセッションだけを一覧に出す。【推測】
+  // 【補足】excludeSourceTypes で source type が 'agent'（マルチエージェントのエージェント用
+  // セッション）と 'agent-host'（旧スレッド機能のホストセッション）のものを除外する
+  // （定数は packages/cli/src/runtime/agent-session-source.ts）。ユーザーが直接操作する
+  // 通常のセッションだけを一覧に出すため。【推測】
   // 失敗時も finally で isLoading を false に戻す（例外自体は catch しないので未処理の reject になる）。
   useEffect(() => {
     if (!sessionService || hasInitialSessions) {

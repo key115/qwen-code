@@ -47,7 +47,8 @@ export function SubscriptionDialog({
   });
   const { state } = flow;
   // 【補足】戻る操作。flow.cancel() で進行中のサインイン・ポーリングを中断（AbortController.abort()）してから、
-  // モデル選択が必要な失敗だった場合はモデル選択画面へ、それ以外は前画面へ戻る。
+  // モデル選択が必要な失敗だった場合は onModelSelectionRequired（AuthDialog.tsx では認証ダイアログを閉じる
+  // closeAuthDialog）を呼び、それ以外は前画面へ戻る。
   const back = () => {
     flow.cancel();
     if (flow.modelSelectionRequired && onModelSelectionRequired)

@@ -15,6 +15,17 @@ import { runQwenServe } from './run-qwen-serve.js';
 // turns the first recorded count red. This pins ordering in a fresh module
 // registry — run-qwen-serve.test.ts cannot, because the guard's module-level
 // once-flag means only the first boot in a registry ever attaches.
+//
+// 日本語
+// 起動時の stdout 書き込みのたびに、stdout の 'error' リスナー数を記録する。ガードは最初の stdout 書き込みより
+// 「前に」インストールされなければならないので、それを書き込みの後ろに移すと最初に記録された数が不一致（テスト失敗）になる。
+// このテストは新しいモジュールレジストリ上で順序を固定する。run-qwen-serve.test.ts ではそれができない。
+// ガードのモジュールレベルの一度きりフラグ（once-flag）により、1 つのレジストリでは最初の起動だけがリスナーを付けるため。
+// 【補足】このファイルの役割: runQwenServe()（packages/cli/src/serve/run-qwen-serve.ts）が、
+// 読み手が消えたパイプへの書き込みで発生する EPIPE をプロセスクラッシュにしないためのガード
+// （stdout/stderr の 'error' リスナー）を、最初の出力より前に取り付けることを検証する。
+// writeStdoutLine（packages/cli/src/utils/stdioHelpers.ts）をラップしたモックで、各書き込み時点の
+// リスナー数を counts に蓄える。
 const counts = vi.hoisted(() => [] as number[]);
 
 vi.mock('../utils/stdioHelpers.js', async (importOriginal) => {
@@ -34,6 +45,10 @@ vi.mock('../utils/stdioHelpers.js', async (importOriginal) => {
 describe('serve broken-pipe guard install order', () => {
   it('attaches the stdout/stderr EPIPE guard before the first stdout write', async () => {
     // A listen-only boot: the deferred runtime never creates a bridge here.
+    // 待ち受けのみの起動: 遅延ランタイムなので、ここでは ACP ブリッジは一切作られない。
+    // 【補足】deferRuntimeUntilFirstHealth により、最初の /health 要求まで ACP 子プロセス用のブリッジを作らない。
+    // 万一作られたらテストを失敗させるため createAcpSessionBridge を例外を投げるスパイに差し替えている。
+    // resolveOnListen: true で HTTP サーバーが listen した時点で runQwenServe() が解決する。
     vi.spyOn(acpBridge, 'createAcpSessionBridge').mockImplementation(() => {
       throw new Error('bridge must not be created during a listen-only boot');
     });
@@ -56,6 +71,9 @@ describe('serve broken-pipe guard install order', () => {
         runtimeStartupTimeoutMs: 0,
       },
     );
+    // 【補足】検証内容: (1) 少なくとも 1 回は stdout に書き込まれた、(2) どの書き込み時点でも
+    // リスナーは起動前 +1 になっていた（＝最初の書き込みより前にガード装着済み）、
+    // (3) stdout/stderr ともにガードがちょうど 1 つずつ追加されている（重複装着なし）。
     try {
       expect(counts.length).toBeGreaterThan(0);
       for (const count of counts) {

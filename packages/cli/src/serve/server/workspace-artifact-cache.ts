@@ -262,7 +262,8 @@ export class WorkspaceArtifactCache {
   }
 
   // 【補足】稼働中セッションの応答を組み立てる。成果物本体はブリッジ（メモリ上の最新状態）から
-  // 取得し、表示名・作成時刻・ソース種別は永続メタデータがあればそれを優先する。
+  // 取得する。作成時刻とソース種別は永続メタデータがあればそれを優先し、表示名はライブ側の
+  // displayName を優先する（無ければ永続側のカスタムタイトル、次に最初のプロンプト）。
   private async readLive(
     live: BridgeSessionSummary,
     persisted?: SessionListItem,

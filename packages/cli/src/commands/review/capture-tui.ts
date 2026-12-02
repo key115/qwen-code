@@ -129,7 +129,8 @@
 // 報告されるので、マニフェストが無いことは破損ではなく拒否と読める。
 //
 // 【補足】このファイルの役割:
-// - `qwen review capture-tui --command <cmd> --out <path.ans> ...` サブコマンドの実装
+// - `qwen review capture-tui --command <cmd> --out <basename> ...` サブコマンドの実装
+//   （<basename>.ans / .png / .json が書き出される）
 //   （packages/cli/src/commands/review.ts で登録）。レビューエージェント（検証者）が TUI の描画に
 //   関する指摘を検証するときに呼ぶ。
 // - 処理の流れ: (1) tmux / freeze の可用性プローブ → (2) 専用ソケット（-L）で tmux サーバーと
@@ -189,8 +190,10 @@ import {
 } from './lib/tui-capture.js';
 
 // 【補足】yargs がパースした CLI 引数。`string | undefined` はオプション未指定を表す。
-// settleMs = 出力が落ち着いたとみなす待ち時間、until = この文字列が出たら取得、ready = キー送信前に
-// 待つ文字列、keys = 送信するキー列、timeoutMs = 全体の待ち上限。
+// settleMs = 取得前の固定待ち時間（--until 指定時や --ready のタイムアウト時は無視）、
+// until = ペインのテキストがこの正規表現に一致したら即取得、ready = この正規表現に一致してから
+// --keys を送る、keys = tmux send-keys に渡すトークン列、out = 出力ファイルのベース名、
+// timeoutMs = --ready 待ちと --until ポーリングで共有する期限（全体の実時間上限ではない）。
 interface CaptureTuiArgs {
   command: string;
   cwd: string | undefined;

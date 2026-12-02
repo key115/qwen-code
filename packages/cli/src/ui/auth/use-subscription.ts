@@ -79,7 +79,7 @@ function membershipState(info: SubscriptionUserInfo): SubscriptionState {
 // 取り出すユーティリティ型。
 // 判定の順序:
 // 1. トークン交換段階で expired_token → 'timeout'（ユーザーが期限内に承認しなかった）
-// 2. 別プロセスによるセッション変更、リフレッシュトークン無効、userinfo の 401 → 'error'（再ログインが必要）
+// 2. 別プロセスによるセッション変更、リフレッシュトークン無効、userinfo の 401 / invalid_token → 'error'（再ログインが必要）
 // 3. それ以外は失敗した段階（stage）ごとの基本メッセージに、エラーコード別の補足文を連結する。
 //    userinfo / refresh 段階の失敗は再試行可能な 'query-error'、それ以外は 'error'。
 function authenticationError(
@@ -442,7 +442,8 @@ export function useSubscription({
   // 状態が ready かつ有料会員を確認した試行と一致すること。
   // 失敗時の分類:
   // - セッション無効系（session_changed / invalid_token / 401 / リフレッシュ失敗）→ error 状態（再ログインが必要）
-  // - モデル選択エラー（SubscriptionModelSelectionError）→ modelSelectionRequired を立て、モデル選択画面へ誘導
+  // - モデル選択エラー（SubscriptionModelSelectionError）→ modelSelectionRequired を立てる（SubscriptionDialog.tsx は
+  //   Retry の代わりに「Esc で戻る」を表示し、戻ると onModelSelectionRequired が呼ばれる）
   // - それ以外 → connectionError にメッセージを入れ、Retry を表示
   // useCallback の依存配列が [] なので関数は不変。可変な値はすべて ref 経由で参照している。
   const connect = useCallback(async () => {

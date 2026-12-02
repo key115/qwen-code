@@ -85,7 +85,7 @@ const MAX_ROWS = 12;
 const DETAIL_LABEL_WIDTH = 18;
 
 // 【補足】長い文字列を指定幅で折り返し（wrapAnsi, hard: true で単語途中でも折る）、
-// 1 行ずつ別々の <text height={1}> として並べる表示用コンポーネント。詳細画面のスクロール本文で使う。
+// 1 行ずつ別々の <text height={1}> として並べる表示用コンポーネント。詳細画面や空表示のスクロール本文で使う。
 function DetailText({
   value,
   width,
@@ -97,9 +97,11 @@ function DetailText({
   dim?: boolean;
   bold?: boolean;
 }) {
+  // （下の JSX 内コメントの訳）物理行を分けておくと、ネイティブの複数行 Text がスクロール時に
+  // 末尾を失う問題を避けられる。
   return (
     <box width={width} flexDirection="column" flexShrink={0}>
-      {/* Separate physical rows avoid native multiline Text losing its tail when scrolled. （物理行を分けておくと、ネイティブの複数行 Text がスクロール時に末尾を失う問題を避けられる） */}
+      {/* Separate physical rows avoid native multiline Text losing its tail when scrolled. */}
       {wrapAnsi(value, width, { hard: true, trim: false })
         .split('\n')
         .map((line, index) => (

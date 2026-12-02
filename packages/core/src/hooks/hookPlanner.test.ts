@@ -4,6 +4,15 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: hookPlanner.ts（HookPlanner と matcher 照合ヘルパー）の単体テスト。
+// HookPlanner はイベント発生時に HookRegistry から該当イベントのフックを取り出し、matcher で絞り込み・
+// 重複除去して実行計画（hookConfigs / sequential）を作る。hookEventHandler.ts の executeHooks() から呼ばれる。
+// 主な検証内容:
+//   - getHookMatcherTarget: イベント種別ごとに matcher をどの値（ツール名・エージェント種別・トリガー等）と照合するか。
+//   - createExecutionPlan: 該当なしなら null、sequential の伝播、重複除去。
+//   - matchesContext: 空文字/'*' のワイルドカード、完全一致、正規表現、'|' 区切り、不正な正規表現の完全一致フォールバック、
+//     Claude Code 風のツール表示名（Bash, Read, WriteFile 等）と実行時ツール ID（run_shell_command 等）の対応付け。
+//   - 末尾の describe は本物の HookRegistry を使い、サブエージェント単位で登録されたフックの所有者分離を検証する。
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import type { HookRegistry, HookRegistryEntry } from './hookRegistry.js';
 import {
@@ -14,6 +23,7 @@ import {
 import type { HookEventContext } from './hookPlanner.js';
 import { HookEventName, HookType, HooksConfigSource } from './types.js';
 
+// 【補足】enum（HookEventName）の各メンバーを分割代入で取り出し、テスト内で短い名前で書けるようにしている。
 const {
   InstructionsLoaded,
   MessageDisplay,
@@ -37,6 +47,7 @@ describe('HookPlanner', () => {
   let mockRegistry: HookRegistry;
   let planner: HookPlanner;
 
+  // 【補足】HookRegistry は getHooksForEvent だけを持つモックにし、返すエントリーを各テストで指定する。
   beforeEach(() => {
     mockRegistry = {
       getHooksForEvent: vi.fn(),
@@ -44,7 +55,7 @@ describe('HookPlanner', () => {
     planner = new HookPlanner(mockRegistry);
   });
 
-  /** An enabled project `echo test` command hook; `fields` add or override. */
+  /** An enabled project `echo test` command hook; `fields` add or override. （有効化済みのプロジェクト設定の `echo test` コマンドフックのエントリー。`fields` で項目を追加・上書きする） */
   const entry = (
     eventName: HookEventName,
     fields: Partial<HookRegistryEntry> = {},
@@ -60,6 +71,9 @@ describe('HookPlanner', () => {
     vi.mocked(mockRegistry.getHooksForEvent).mockReturnValue(entries);
 
   // Registers one hook (with `matcher` only when given) and plans `context`.
+  // フックを 1 つ登録し（`matcher` は指定時のみ付ける）、`context` で実行計画を作る。
+  // 【補足】expectMatch / expectNoMatch は「計画が作られた（＝マッチした）か、null（＝マッチしない）か」を確認する。
+  // `Parameters<typeof planOne>` は関数の引数リストの型をタプルとして取り出すユーティリティ型。
   const planOne = (
     eventName: HookEventName,
     matcher?: string,
@@ -73,6 +87,8 @@ describe('HookPlanner', () => {
   const expectNoMatch = (...args: Parameters<typeof planOne>) =>
     expect(planOne(...args)).toBeNull();
 
+  // 【補足】イベント種別 → 照合対象（kind と target）の対応を検証する。コンテキストに値が無ければ target は ''。
+  // matcher の概念が無いイベント（UserPromptSubmit など）は undefined を返し、その場合は全フックが対象になる。
   describe('getHookMatcherTarget', () => {
     it('returns tool name targets for tool events', () => {
       expect(getHookMatcherTarget(PreToolUse, { toolName: 'shell' })).toEqual({
@@ -85,6 +101,8 @@ describe('HookPlanner', () => {
       });
       // PermissionDenied is permission-related, so it uses the same tool-name
       // matcher as PermissionRequest rather than a classifier-reason matcher.
+      // PermissionDenied は権限に関するイベントなので、拒否理由（分類器の理由）ではなく、
+      // PermissionRequest と同じツール名の matcher を使う。
       expect(
         getHookMatcherTarget(PermissionDenied, { toolName: 'Bash' }),
       ).toEqual({ kind: 'toolName', target: 'Bash' });
@@ -131,6 +149,8 @@ describe('HookPlanner', () => {
       ).toEqual({ kind: 'filePath', target: '/repo/.qwen/QWEN.local.md' });
     });
 
+    // 【補足】FileChanged はフルパスではなくファイル名（basename）で照合する。監視ディレクトリの場所に依存せず
+    // matcher（例: 'topic.md'）を書けるようにするため。
     it('matches FileChanged using the basename without the watched directory', () => {
       expect(
         getHookMatcherTarget(HookEventName.FileChanged, {
@@ -153,6 +173,8 @@ describe('HookPlanner', () => {
     });
   });
 
+  // 【補足】実行計画の作成: 該当フックが無ければ null（実行不要）、1 つでも sequential なら計画全体が逐次実行、
+  // 同一設定のフックは 1 つにまとめる（重複除去）。
   describe('createExecutionPlan', () => {
     it('should return null when no hooks for event', () => {
       register();
@@ -194,6 +216,8 @@ describe('HookPlanner', () => {
       expect(result!.hookConfigs).toHaveLength(1);
     });
 
+    // 【補足】prompt フックの重複判定はプロンプト全文で行う。先頭 50 文字が同じだけの別プロンプトを
+    // 誤って同一視して片方を落とさないことの回帰テスト（【推測】以前は先頭 50 文字をキーにしていた）。
     it('should not deduplicate prompt hooks that only share the first 50 characters', () => {
       const sharedPrefix = 'a'.repeat(50);
       const [entry1, entry2] = ['first', 'second'].map((which) =>
@@ -234,6 +258,11 @@ describe('HookPlanner', () => {
     });
   });
 
+  // 【補足】matcher 文字列と照合値の照合規則（hookPlanner.ts の matchesContext / hook-matcher.ts）を網羅的に検証する:
+  //   - matcher 無し・コンテキスト無し・空文字・'*' はすべてにマッチ。前後の空白はトリムされる。
+  //   - それ以外は正規表現として評価（'|' 区切りもこれで表現できる）。不正な正規表現なら完全一致にフォールバック。
+  //   - ツール名は実行時 ID（write_file）に加え、表示名（WriteFile）・旧名（SearchFiles 等）・Claude Code 名（Bash/Read/Write）
+  //     の別名でもマッチする。ただし別名展開は完全一致のみで、正規表現の評価や除外パターンのすり抜けには使われない。
   describe('matchesContext', () => {
     it('should match all when no matcher', () => {
       expectMatch(PreToolUse, undefined, { toolName: 'bash' });
@@ -291,6 +320,7 @@ describe('HookPlanner', () => {
       },
     );
 
+    // 【補足】Claude Code のツール名は、対応する 1 つのツールにだけ展開される（意味の近い別ツールまで広げない）。
     it.each([
       ['Read', 'grep_search'],
       ['Read', 'list_directory'],
@@ -312,10 +342,13 @@ describe('HookPlanner', () => {
       expect(new Set(targets).size).toBe(targets.length);
     });
 
+    // 【補足】'Edit' を正規表現として別名（例: NotebookEdit）に部分一致させない。正規表現は実行時 ID にだけ適用される。
     it('does not match regex against tool aliases', () => {
       expectNoMatch(PreToolUse, 'Edit', { toolName: 'notebook_edit' });
     });
 
+    // 【補足】否定先読み `(?!write_file)` で write_file を除外する matcher が、別名（WriteFile 等）経由でマッチしてしまわないこと。
+    // 除外指定がすり抜けると、利用者が意図しないツールでフックが動いてしまう。
     it('does not let alias expansion bypass runtime id regex exclusions', () => {
       expectNoMatch(PreToolUse, '^(?!write_file).*$', {
         toolName: 'write_file',
@@ -360,6 +393,7 @@ describe('HookPlanner', () => {
     });
 
     // Invalid regex falls back to exact match: 'bash' must NOT match...
+    // 不正な正規表現は完全一致にフォールバックする: 'bash' はマッチしてはならない…
     it('should fallback to exact match when regex is invalid', () => {
       expectNoMatch(PreToolUse, '[invalid(regex', {
         toolName: 'bash',
@@ -367,6 +401,7 @@ describe('HookPlanner', () => {
     });
 
     // ...while the literal '[invalid(regex' must.
+    // …一方、文字列そのままの '[invalid(regex' はマッチしなければならない。
     it('should match using fallback exact match when regex is invalid', () => {
       expectMatch(PreToolUse, '[invalid(regex', {
         toolName: '[invalid(regex',
@@ -484,6 +519,7 @@ describe('HookPlanner', () => {
     });
 
     // StopFailure matcher tests
+    // StopFailure の matcher テスト（エラー種別で照合）
     it('should match error type with exact string for StopFailure', () => {
       expectMatch(StopFailure, 'rate_limit', {
         error: 'rate_limit',
@@ -548,6 +584,7 @@ describe('HookPlanner', () => {
     });
 
     // PostCompact matcher tests
+    // PostCompact の matcher テスト（トリガー manual/auto で照合）
     it('should match trigger with exact string for PostCompact', () => {
       expectMatch(PostCompact, 'manual', { trigger: 'manual' });
     });
@@ -566,6 +603,16 @@ describe('HookPlanner', () => {
   });
 });
 
+// 【補足】本物の HookRegistry（動的 import）を使った統合寄りのテスト。サブエージェントが addAgentHooks() で
+// 登録したフックの所有者分離と信頼判定を検証する。手順:
+//   1. ユーザー設定のグローバルフック 'global' と、同名（name: 'same'）のエージェント A 用・B 用フックを登録する。
+//   2. 発火元（sessionId / agentId）ごとの計画: メイン（null）は global のみ、A は global + A、B は global + B、
+//      未登録の C や別セッション s2 の A は global のみ。所有者無しの計画（owner 未指定）にもエージェントフックは載らない。
+//      → 所有者での絞り込みを重複除去「より前」に行うので、同名の A と B が互いを消し合わない。
+//   3. A の出所の信頼が外れる（trusted = false）と A のフックだけ消え、設定の再読み込み（reloadConfiguredHooks）後も
+//      エージェントフックは残り、信頼が戻れば再び実行対象になる。
+//   4. 同じエージェント A が新たに登録（再開）した後、古い登録の解除関数 disposeA を 2 回呼んでも
+//      新しい登録（'resumed A'）は消えない（解除は登録 ID 単位で冪等）。
 describe('agent hook ownership with a real registry', () => {
   it('filters before dedup and preserves exact session/agent identity through reload and dispose', async () => {
     const { HookRegistry } = await import('./hookRegistry.js');

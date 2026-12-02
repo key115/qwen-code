@@ -647,7 +647,8 @@ function compose(
   // `draftedComments` も除去対象: 台帳マーカーの内容は、この投稿が実際に運ぶコメント（下でペイロードから取る）であり、
   // 呼び出し側の state JSON が「何をレビューしたか」を主張してよいものではない。
   // 【補足】分割代入（destructuring）で不要なキーを取り出し、残り（...rest）だけを使う書き方。
-  // `void _dropped;` は未使用変数の警告（noUnusedLocals）を避けるための慣用句。
+  // `void _dropped;` は値を「使った」ことにする慣用句。【推測】未使用変数の警告（TypeScript の
+  // noUnusedLocals 等）を確実に避けるため。
   const {
     env: _dropped,
     prBodyFetcher: _droppedFetcher,
@@ -698,8 +699,8 @@ function compose(
 }
 
 /** What the caller may not bring. Checked before the verdict is computed from it. （呼び出し側が持ち込んではならないもの。結論を計算する前に検査する） */
-// 【補足】戻り値は問題点の文字列配列で、空なら構造上の問題なし。submit() が最初にこれを呼び、
-// 問題があれば refuse() で投稿前に終了する。
+// 【補足】戻り値は問題点の文字列配列で、空なら構造上の問題なし。submit() が投稿許可と投稿先ホストの
+// 検査の後、compose より前にこれを呼び、問題があれば refuse() で投稿前に終了する。
 function structuralProblems(payload: ReviewPayload): string[] {
   const problems: string[] = [];
 

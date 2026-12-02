@@ -92,8 +92,8 @@ export const approvalModeCommand: SlashCommand = {
     // Set the mode for current session only (not persisted)
     // 現在のセッションにだけモードを設定する（永続化しない）
     // 【補足】まず変更前のモードを取得する。AUTO に「入った」かどうかの判定に使う。
-    // getApprovalMode()/setApprovalMode() は信頼されていないフォルダーなどで例外を投げうるため、
-    // そのメッセージをエラーとしてユーザーに返す。
+    // setApprovalMode() は信頼されていないフォルダーで特権的なモードを有効にしようとした場合などに
+    // 例外を投げるため、そのメッセージをエラーとしてユーザーに返す（getApprovalMode() も同様に try/catch で囲む）。
     const { config, settings } = context.services;
     let priorMode: ApprovalMode | undefined;
     if (config) {

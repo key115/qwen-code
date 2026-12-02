@@ -8,7 +8,7 @@
 // （subagent: `.qwen/agents/*.md` などに定義される専用エージェント）を一覧・作成・取得・更新・
 // 削除する HTTP ルート（CRUD）を提供する。
 // - 呼び出し元: serve/server.ts（mountWorkspaceAgentsRoutes と、ワークスペース ID 付きの
-//   mountWorkspaceQualifiedAgentsRoutes）【推測】。
+//   mountWorkspaceQualifiedAgentsRoutes を並べて呼ぶ）。
 // - 実際のファイル操作は packages/core の SubagentManager に委譲する。デーモンは完全な Config を
 //   持たないので、CRUD に必要なメソッドだけを実装した Config スタブを作って渡す
 //   （createDaemonSubagentManager 参照）。
@@ -196,7 +196,7 @@ import {
  * 【注意: 実装との差異】実際には上記 5 つに加えて `POST /workspace/agents/generate`
  * （説明文から LLM でエージェント定義を生成）も登録されている。
  * レベルの意味: project = ワークスペースの `.qwen/agents/`、user = ホームの `~/.qwen/agents/`、
- * builtin = 組み込み、extension = 拡張機能提供（builtin / extension は読み取り専用）。
+ * builtin = 組み込み、extension = 拡張機能提供（builtin / extension / session は読み取り専用）。
  */
 
 // 【補足】ルートの依存（DI）。テストではモックを渡す。
@@ -610,7 +610,7 @@ export function mountWorkspaceAgentsRoutes(
 
   // 【補足】更新ルートの流れ:
   // 1. 共通ガード → agentType 検証 → クライアント ID → ?scope= の解析。
-  // 2. 既存エージェントを読み込む（無ければ 404）。builtin / extension なら 403（assertMutableLevel）。
+  // 2. 既存エージェントを読み込む（無ければ 404）。読み取り専用（builtin / extension / session）なら 403（assertMutableLevel）。
   // 3. マスクされた MCP 秘匿値を復元し、更新フィールドを検証（parseAgentUpdates）。
   // 4. 空の更新は 400、実質変化なし（no-op）は 200 + changed: false で書き込みを省略。
   // 5. 更新を実行し、SubagentError を HTTP ステータスに変換。成功時は再読込して返す。

@@ -9,9 +9,18 @@ import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { FileChangedWatcher } from './file-changed-watcher.js';
 
+// 【補足】このファイルの役割: file-changed-watcher.ts の FileChangedWatcher のライフサイクル（監視の開始・再試行・停止・再設定）のテスト。
+// FileChangedWatcher は hookSystem.ts から生成され、FileChanged フックのために chokidar でファイル変更を監視し、
+// 変更を 1 件ずつ notify コールバックへ渡す。ここでは chokidar をモックし、ignored 関数の判定（探索範囲の制限）、
+// エラー後の再試行、エラー状態の watcher の後片付け、ready 前の close、コールバック内での再設定時のキュー保持を検証する。
+// （実ファイルシステムを使う詳細な挙動のテストは file-changed-watcher.test.ts 側）
+//
+// 【補足】chokidar.watch をモックに差し替える。vi.mock はファイル先頭へ巻き上げられるため、参照する watch は vi.hoisted で作る。
 const { watch } = vi.hoisted(() => ({ watch: vi.fn() }));
 vi.mock('chokidar', () => ({ watch }));
 
+// 【補足】chokidar が返す FSWatcher の代わりの偽オブジェクト。EventEmitter なので emit('ready') / emit('error') /
+// emit('all', ...) でテストから任意のイベントを発生させられる。close() は解決済み Promise を返すモック。
 function nativeWatcher() {
   return Object.assign(new EventEmitter(), {
     close: vi.fn().mockResolvedValue(undefined),
@@ -23,6 +32,7 @@ describe('FileChangedWatcher lifecycle', () => {
   let nativeWatchers: Array<ReturnType<typeof nativeWatcher>>;
   const root = path.resolve('retained');
 
+  // 【補足】watch() が呼ばれるたびに新しい偽 watcher を作って配列に記録し、何回目の watch() かで個別に操作できるようにする。
   beforeEach(() => {
     nativeWatchers = [];
     watch.mockReset().mockImplementation(() => {
@@ -32,10 +42,17 @@ describe('FileChangedWatcher lifecycle', () => {
     });
   });
 
+  // 【補足】`watcher?.close()` のオプショナルチェーンで、watcher 未生成のテストでも安全に後片付けする。
   afterEach(async () => {
     await watcher?.close();
   });
 
+  // 【補足】chokidar に渡した ignored 関数（第 2 引数のオプション）を取り出し、探索範囲の判定を直接検証する。
+  // - 無視される: ディレクトリ監視配下の .git / node_modules、無関係な兄弟パス（`${root}-other`）。
+  // - 無視されない: 監視ルート自身と祖先（再出現の検知用）、深い配下のファイル、.github や node_modules-old のような似た名前、
+  //   明示的に指定された .git/HEAD や node_modules/selected 自体とその配下・祖先。
+  // - 静的ファイル（setPaths の第 2 引数）がディレクトリとして現れた場合や、ソケット等の特殊ファイルは無視される。
+  // 大きなリポジトリで .git や node_modules を丸ごと監視して OS の監視上限を使い切るのを防ぐための制限。
   it('bounds dynamic traversal while preserving explicit paths and discovery ancestors', async () => {
     watcher = new FileChangedWatcher(vi.fn().mockResolvedValue(undefined));
     const explicitRoot = path.join(root, 'node_modules', 'selected');
@@ -84,6 +101,9 @@ describe('FileChangedWatcher lifecycle', () => {
     await registration;
   });
 
+  // 【補足】ready の前後どちらで chokidar がエラー（例: 監視数上限 watch limit exceeded）を出しても、
+  // 同じパスで setPaths() を再度呼べば新しい watcher で張り直される（エラー時に内部の paths を空にして「変更なし」判定を回避する）。
+  // 古い watcher は close され、古い watcher から遅れて届いたエラーでは再度張り直さない（watch は 2 回のまま）ことも確認する。
   it.each(['before ready', 'after ready'])(
     'retries unchanged paths after an error %s',
     async (timing) => {
@@ -109,6 +129,7 @@ describe('FileChangedWatcher lifecycle', () => {
     },
   );
 
+  // 【補足】エラーで止まった watcher も、空のパスを設定したときに close され、その後に届いたイベントは notify されないことを確認する。
   it('closes a failed watcher when clearing its paths', async () => {
     const notify = vi.fn().mockResolvedValue(undefined);
     watcher = new FileChangedWatcher(notify);
@@ -123,6 +144,8 @@ describe('FileChangedWatcher lifecycle', () => {
     expect(notify).not.toHaveBeenCalled();
   });
 
+  // 【補足】ready を待っている途中で close() しても setPaths() の Promise が永久に待ち続けない（解決される）ことを確認する。
+  // close 後の setPaths() は新しい watcher を作らない。
   it('settles registration when closing before the native ready event', async () => {
     watcher = new FileChangedWatcher(vi.fn().mockResolvedValue(undefined));
     const registration = watcher.setPaths([root]);
@@ -133,7 +156,12 @@ describe('FileChangedWatcher lifecycle', () => {
     expect(watch).toHaveBeenCalledOnce();
   });
 
+  // 【補足】notify（＝FileChanged フック）の中から setPaths() で監視対象を変更した場合のキューの扱いを検証する。
+  // 手順: 1) 1 件目の notify を gate（手動で解決する Promise）で止める。2) その間に 4 件のイベントを発生させる。
+  // 3) gate を開けると notify 内で [root, added] に再設定される。4) 監視が続く root 配下の queued.md は保持されて通知され、
+  // 監視から外れた removed 配下や無関係なパスのイベントは捨てられる。notify が直列に呼ばれることも確認している。
   it('preserves queued events in retained roots when a callback reconfigures paths', async () => {
+    // 【補足】`!`（明確な代入アサーション）は「後で必ず代入される」とコンパイラに伝える記法。Promise のコンストラクタ内で代入するため必要。
     let release!: () => void;
     const gate = new Promise<void>((resolve) => {
       release = resolve;
@@ -171,6 +199,7 @@ describe('FileChangedWatcher lifecycle', () => {
         queued,
       ]);
     } finally {
+      // 【補足】テストが途中で失敗しても gate を開け、notify が永久に待ち続けて後片付け（close）が終わらない事態を防ぐ。
       release();
     }
   });

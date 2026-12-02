@@ -4,6 +4,16 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: hookSystem.ts の HookSystem（フック機能全体のファサード）のユニットテスト。
+// HookRegistry / HookRunner / HookAggregator / HookPlanner / HookEventHandler / FileChangedWatcher は
+// vi.mock() で丸ごとモックし、HookSystem が「何をどの依存に委譲し、結果をどう包むか」だけを検証する。
+// 主な検証対象:
+//   1. FileChanged フック用のファイル監視（静的パス＝matcher のファイル名、動的パス＝フック出力の
+//      watchPaths）の計算・セッション切り替え時の張り直し・終了時の後始末（競合状態を含む）
+//   2. コンストラクタの依存組み立て、initialize/reload、設定警告の保持
+//   3. fireXxxEvent() 群が引数をそのままハンドラーへ渡し、最終出力をイベント別の出力クラスで包む契約
+//   4. Stop/Todo 系など「結果をそのまま返す」メソッドの契約、MessagesProvider の受け渡し
+// HookSystem 自体は packages/core/src/config/config.ts で生成される。
 import {
   describe,
   it,
@@ -57,6 +67,8 @@ import {
 } from '../utils/invocation-context.js';
 import { promptIdContext } from '../utils/promptIdContext.js';
 
+// 【補足】vi.mock('パス') だけを書くと、そのモジュールの export がすべて自動モック（中身の無い vi.fn()）
+// になる。下の beforeEach で mockImplementation によりコンストラクタが返すオブジェクトを差し替える。
 vi.mock('./hookRegistry.js');
 vi.mock('./hookRunner.js');
 vi.mock('./hookAggregator.js');
@@ -64,6 +76,8 @@ vi.mock('./hookPlanner.js');
 vi.mock('./hookEventHandler.js');
 vi.mock('./file-changed-watcher.js');
 
+// 【補足】HookEventHandler が返す集約結果（AggregatedHookResult）を作るヘルパー。
+// registryEntry はプロジェクト設定由来・有効なコマンドフックのレジストリエントリを作る。
 const aggregated = (
   finalOutput?: HookOutput,
   totalDuration = 0,
@@ -86,7 +100,10 @@ const registryEntry = (eventName: HookEventName) => ({
   enabled: true,
 });
 
-/** `fire*` methods HookSystem delegates to the handler method of the same name. */
+/** `fire*` methods HookSystem delegates to the handler method of the same name. （HookSystem が同名のハンドラーメソッドへ委譲する `fire*` メソッド群） */
+// 【補足】型レベルの計算: HookSystem と HookEventHandler の両方に存在するキーのうち、
+// テンプレートリテラル型 `fire${string}`（"fire" で始まる文字列）に一致するものだけを Extract で取り出す。
+// これにより下の fire() ヘルパーは実在するメソッド名しか受け付けず、引数型も自動でチェックされる。
 type FireMethod = Extract<
   keyof HookSystem & keyof HookEventHandler,
   `fire${string}`
@@ -101,6 +118,8 @@ describe('HookSystem', () => {
   let mockHookEventHandler: HookEventHandler;
   let hookSystem: HookSystem;
 
+  // 【補足】各テストの前に、Config と各依存のモックを作り直し、モック化したクラスのコンストラクタが
+  // それらを返すよう設定してから HookSystem を生成する。テスト間で状態が漏れないようにするため。
   beforeEach(() => {
     mockConfig = {
       getSessionId: vi.fn().mockReturnValue('test-session-id'),
@@ -175,7 +194,9 @@ describe('HookSystem', () => {
     hookSystem = new HookSystem(mockConfig);
   });
 
-  /** Resolve the handler's `method` with `result`, then call the same method on the HookSystem. */
+  /** Resolve the handler's `method` with `result`, then call the same method on the HookSystem. （ハンドラーの `method` が `result` を解決値として返すよう設定し、HookSystem の同名メソッドを呼ぶ） */
+  // 【補足】ジェネリクス <M extends FireMethod> で、メソッド名に応じて args と戻り値の型が決まる。
+  // Reflect.apply(関数, this, 引数配列) は Java の Method.invoke に近い動的呼び出し。
   const fire = <M extends FireMethod>(
     method: M,
     args: Parameters<HookSystem[M]>,
@@ -186,6 +207,12 @@ describe('HookSystem', () => {
   };
   afterEach(() => vi.restoreAllMocks());
 
+  // 【補足】FileChanged フックのファイル監視の登録・更新・停止を検証するグループ。
+  // setPaths(全監視パス, 静的ファイル) の第 1 引数は「動的パス（フック出力の watchPaths）＋静的パス」、
+  // 第 2 引数は matcher から導いた静的ファイル（動的パスと重なるものは除く）。
+  // ヘルパー: watchOutput = watchPaths を返す SessionStart 出力、start = SessionStart を発火、
+  // watcher = 最後に生成された FileChangedWatcher のモックインスタンス。
+  // 既定では matcher '.env|.envrc' の FileChanged フックが 1 件登録されている。
   describe('FileChanged registration', () => {
     const watchOutput = (watchPaths: unknown): HookOutput => ({
       hookSpecificOutput: { hookEventName: 'SessionStart', watchPaths },
@@ -205,6 +232,8 @@ describe('HookSystem', () => {
       ]);
     });
 
+    // 【補足】matcher に既存ディレクトリ名（node_modules）があっても、ディレクトリを再帰監視せず、
+    // ファイル（存在しない future.md を含む）だけを静的監視対象にすること。巨大ディレクトリの監視を防ぐ。
     it('does not derive recursive directory watches from static matchers', async () => {
       const directory = mkdtempSync(path.join(tmpdir(), 'hook-static-'));
       try {
@@ -234,6 +263,8 @@ describe('HookSystem', () => {
       '[abc].env',
       'notes\\|todo\\.md',
     ])('does not derive static paths from regex %s', async (matcher) => {
+      // 【補足】正規表現・グロブらしい matcher（括弧・^・*・[]・エスケープ等）からはファイル名を推測せず、
+      // 監視インスタンス自体を作らないこと。
       vi.mocked(mockHookRegistry.getHooksForEvent).mockReturnValue([
         { ...registryEntry(HookEventName.FileChanged), matcher },
       ]);
@@ -241,6 +272,8 @@ describe('HookSystem', () => {
       expect(FileChangedWatcher).not.toHaveBeenCalled();
     });
 
+    // 【補足】作業ディレクトリが変わったら静的パスは新しい cwd 基準で解決し直し、フックが明示した
+    // 動的パス（/explicit/root）は保持されること。
     it('relocates static paths without losing explicit dynamic roots', async () => {
       await hookSystem.initialize();
       await start([watchOutput(['/explicit/root'])]);
@@ -256,6 +289,8 @@ describe('HookSystem', () => {
       );
     });
 
+    // 【補足】動的パス（正規化すると /test/cwd/.env）と静的パスが重なる場合、そのファイルは静的ファイル
+    // 扱い（第 2 引数）から外れ、動的パスとして扱われること。
     it('gives normalized dynamic paths precedence over static file roles', async () => {
       await start([watchOutput(['/test/cwd/sub/../.env'])]);
       expect(watcher().setPaths).toHaveBeenLastCalledWith(
@@ -268,6 +303,8 @@ describe('HookSystem', () => {
       );
     });
 
+    // 【補足】initialize({ skipFileWatching: true })（起動直後のブートストラップで監視を保留する指定）の後は、
+    // cwd 変更の再計算でも監視を開始しないこと。
     it('does not start bootstrap watching during cwd refresh', async () => {
       await hookSystem.initialize({ skipFileWatching: true });
       vi.mocked(mockConfig.getWorkingDir).mockReturnValue('/new/cwd');
@@ -275,6 +312,7 @@ describe('HookSystem', () => {
       expect(FileChangedWatcher).not.toHaveBeenCalled();
     });
 
+    // 【補足】通常の initialize() では、SessionStart を待たずに静的パスの監視を開始すること。
     it('starts static paths during initialization without any SessionStart hook', async () => {
       await hookSystem.initialize();
       expect(watcher().setPaths).toHaveBeenCalledWith(
@@ -290,6 +328,8 @@ describe('HookSystem', () => {
       expect(mockHookEventHandler.fireSessionStartEvent).not.toHaveBeenCalled();
     });
 
+    // 【補足】skipFileWatching 時はフックの読み込みだけ行い、reload 後も監視は始めない。
+    // その後 SessionStart が発火した時点で初めて監視を開始すること。
     it('loads bootstrap hooks without starting watches, including after reload', async () => {
       await hookSystem.initialize({ skipFileWatching: true });
       await hookSystem.reload();
@@ -308,6 +348,8 @@ describe('HookSystem', () => {
       );
     });
 
+    // 【補足】スキル（applySkillHooks）が SessionHooksManager に直接 FileChanged フックを登録・削除したときも、
+    // HookSystem が変更を検知して監視パスを更新すること（vi.waitFor で非同期の反映を待つ）。
     it('refreshes static paths when a skill registers directly with the session manager', async () => {
       vi.mocked(mockHookRegistry.getHooksForEvent).mockReturnValue([]);
       await hookSystem.initialize();
@@ -350,6 +392,8 @@ describe('HookSystem', () => {
       );
     });
 
+    // 【補足】複数フックの出力（allOutputs）のうち、後のフックが watchPaths を持たなくても、
+    // 先のフックの watchPaths が採用されること（最終出力 finalOutput だけを見ていないことの確認）。
     it('keeps watchPaths from an earlier output when a later hook only adds context', async () => {
       const context = {
         hookSpecificOutput: {
@@ -379,6 +423,7 @@ describe('HookSystem', () => {
       );
     });
 
+    // 【補足】有効なリストが複数あれば最後のものを採用し、相対パスを 1 つでも含むリストは丸ごと無視すること。
     it('uses the last valid list and rejects an entire invalid list', async () => {
       await start([
         watchOutput(['/first']),
@@ -398,6 +443,7 @@ describe('HookSystem', () => {
       );
     });
 
+    // 【補足】FileChanged フックが watchPaths: [] を返すと動的パスはクリアされ、静的パスは残ること。
     it('clears dynamic paths with [] while retaining static paths', async () => {
       await start([watchOutput(['/memory'])]);
       await fire('fireFileChangedEvent', ['/memory/topic.md', 'change'], {
@@ -423,6 +469,8 @@ describe('HookSystem', () => {
       );
     });
 
+    // 【補足】空・'*'・'.*'・'../secret'・'.'・'..' のような全一致やパス指定の matcher を、
+    // ワークスペース全体の監視やディレクトリ外の監視として解釈しないこと（セキュリティ・負荷対策）。
     it('does not interpret match-all or path matchers as a workspace scan', async () => {
       vi.mocked(mockHookRegistry.getHooksForEvent).mockReturnValue(
         ['', '*', '.*', '../secret', '.', '..'].map((matcher) => ({
@@ -443,6 +491,9 @@ describe('HookSystem', () => {
     ] as const)(
       'does not create a local watcher for %s sessions',
       async (kind) => {
+        // 【補足】リモート実行環境・シェルサンドボックス・管理フック配送（managedDispatcher）・
+        // 管理実行エンジン・全フック無効の各セッションでは、ローカルのファイル監視を作らないこと。
+        // Object.assign で mockConfig に後からメソッドを足し、kind に応じた値を返させている。
         Object.assign(mockConfig, {
           getExecutionEnvironment: () => (kind === 'remote' ? {} : undefined),
           getSessionExecutionEngine: () =>
@@ -460,6 +511,10 @@ describe('HookSystem', () => {
       },
     );
 
+    // 【補足】監視コールバックは、呼び出し時の非同期コンテキスト（AsyncLocalStorage による
+    // invocation context / promptId）を引き継がず、監視を張ったセッションを所有者として FileChanged を
+    // 発火すること。別セッション・古いプロンプトの文脈を持ったまま呼んでも、ハンドラー内では
+    // 所有者 = このセッション、invocation/promptId = undefined になることを確認する。
     it('binds observed changes to the listening session without a stale prompt or invocation', async () => {
       await start([watchOutput(['/memory'])]);
       const observations: unknown[] = [];
@@ -492,6 +547,7 @@ describe('HookSystem', () => {
       ]);
     });
 
+    // 【補足】close() 後は監視を破棄し、その後に SessionStart が来ても新しい監視を作らないこと。
     it('disposes the watcher and does not restart after shutdown', async () => {
       await start([watchOutput(['/memory'])]);
       const active = watcher();
@@ -501,6 +557,8 @@ describe('HookSystem', () => {
       expect(FileChangedWatcher).toHaveBeenCalledOnce();
     });
 
+    // 【補足】フックを無効化（setHookEnabled false）または reload して FileChanged フックが無くなったら、
+    // 監視パスを空にすること。
     it('drops static registrations on disable and reload', async () => {
       await start();
       vi.mocked(mockHookRegistry.getHooksForEvent).mockReturnValue([]);
@@ -512,6 +570,8 @@ describe('HookSystem', () => {
       expect(watcher().setPaths).toHaveBeenLastCalledWith([], []);
     });
 
+    // 【補足】セッション ID が変わった（/clear 等によるセッション切り替え）ら古い監視を閉じて新しく作り直し、
+    // 旧セッションの動的パス（/old-memory）は引き継がないこと。
     it('rebinds the watcher on session rotation and discards outgoing dynamic paths', async () => {
       await start([watchOutput(['/old-memory'])]);
       const oldWatcher = watcher();
@@ -534,6 +594,8 @@ describe('HookSystem', () => {
     it.each(['reload', 'skill', 'enable', 'cwd'] as const)(
       'starts later FileChanged hooks after session rotation through %s',
       async (refresh) => {
+        // 【補足】SessionEnd → 新セッションへ切り替わった後、FileChanged フックが reload / スキル登録 /
+        // 有効化 / cwd 変更のいずれの経路で追加されても、SessionStart を待たずに監視が始まること。
         vi.mocked(mockHookRegistry.getHooksForEvent).mockReturnValue([]);
         await hookSystem.initialize();
         await fire('fireSessionEndEvent', [SessionEndReason.Clear]);
@@ -575,6 +637,9 @@ describe('HookSystem', () => {
       },
     );
 
+    // 【補足】競合状態のテスト。旧セッションの FileChanged 実行中（Promise を未解決のまま保持）に
+    // セッションが切り替わって reload された場合、遅れて返ってきた旧結果の watchPaths を新しい監視に
+    // 反映しないこと。`let finish!:` の `!` は「後で必ず代入される」と型検査に伝える明確な代入アサーション。
     it('rebinds on reload without SessionEnd and ignores outgoing FileChanged results', async () => {
       await start([watchOutput(['/old-memory'])]);
       const outgoing = watcher();
@@ -619,6 +684,9 @@ describe('HookSystem', () => {
       );
     });
 
+    // 【補足】SessionEnd 後、セッション ID が切り替わる前にフック構成が変わっても（reload・cwd 変更・
+    // 有効化・セッションフック追加）、終了済みセッションの監視を再開しないこと。
+    // setImmediate を待つのは、バックグラウンドの再計算が走り切るのを 1 ティック待つため。
     it('keeps the ended session stopped when hooks change before rotation', async () => {
       await start();
       const outgoing = watcher();
@@ -641,6 +709,7 @@ describe('HookSystem', () => {
       expect(FileChangedWatcher).toHaveBeenCalledOnce();
     });
 
+    // 【補足】skipFileWatching の指定は、セッション切り替えや reload を経ても解除されないこと。
     it('keeps bootstrap optout across session rotation and later hook reload', async () => {
       await hookSystem.initialize({ skipFileWatching: true });
       await fire('fireSessionEndEvent', [SessionEndReason.Clear]);
@@ -649,6 +718,8 @@ describe('HookSystem', () => {
       expect(FileChangedWatcher).not.toHaveBeenCalled();
     });
 
+    // 【補足】競合状態のテスト。旧監視の close() 完了待ちの間に新セッションが SessionEnd した場合、
+    // close 完了後にその終了済みセッション用の監視を作らないこと。
     it('does not arm a session ended while its outgoing watcher is closing', async () => {
       await start();
       let finish!: () => void;
@@ -666,6 +737,8 @@ describe('HookSystem', () => {
       expect(FileChangedWatcher).toHaveBeenCalledOnce();
     });
 
+    // 【補足】競合状態のテスト。SessionStart の実行中に SessionEnd が来て、その後 SessionStart が
+    // watchPaths 付きで完了しても、終了済みセッションの監視を再開しないこと（reload 後も同様）。
     it('does not rearm a session when its pending SessionStart finishes after SessionEnd', async () => {
       vi.mocked(mockHookRegistry.getHooksForEvent).mockReturnValue([]);
       await hookSystem.initialize();
@@ -694,6 +767,7 @@ describe('HookSystem', () => {
       expect(FileChangedWatcher).not.toHaveBeenCalled();
     });
 
+    // 【補足】中断済みの AbortSignal 付きで SessionStart を発火しても、終了済みの監視は再開しないこと。
     it('does not resume ended watching after an aborted SessionStart', async () => {
       await start();
       await fire('fireSessionEndEvent', [SessionEndReason.Clear]);
@@ -710,6 +784,8 @@ describe('HookSystem', () => {
       expect(FileChangedWatcher).toHaveBeenCalledOnce();
     });
 
+    // 【補足】競合状態のテスト。旧セッションの SessionStart が新セッションの開始後に完了しても、
+    // 新しい監視を閉じたり旧 watchPaths で上書きしたりしないこと。
     it('ignores an outgoing SessionStart that finishes after the replacement starts', async () => {
       await start();
       let finish!: (result: AggregatedHookResult) => void;
@@ -741,6 +817,8 @@ describe('HookSystem', () => {
       expect(replacement.setPaths).toHaveBeenCalledOnce();
     });
 
+    // 【補足】競合状態のテスト。旧セッションの SessionEnd が新セッション開始後に遅れて完了しても、
+    // 閉じるのは旧監視だけで、新しい監視は閉じないこと。
     it('does not close the replacement watcher when an outgoing SessionEnd completes late', async () => {
       await start();
       const oldWatcher = watcher();
@@ -760,6 +838,8 @@ describe('HookSystem', () => {
       expect(replacement.close).not.toHaveBeenCalled();
     });
 
+    // 【補足】SessionEnd が始めた監視の close() が未完了のまま HookSystem.close() が呼ばれた場合、
+    // close() はその後始末の完了まで待つこと（プロセス終了時に監視が残らないようにするため）。
     it('awaits watcher cleanup already started by SessionEnd when closed again', async () => {
       await start();
       let finish!: () => void;
@@ -784,6 +864,8 @@ describe('HookSystem', () => {
     });
   });
 
+  // 【補足】コンストラクタが各依存を正しい引数で生成すること（HookEventHandler へは
+  // SessionHooksManager・runtimeId などを渡す）を検証する。
   describe('constructor', () => {
     it('should create instance with all dependencies', () => {
       expect(HookRegistry).toHaveBeenCalledWith(mockConfig, {
@@ -818,6 +900,8 @@ describe('HookSystem', () => {
       expect(mockHookRegistry.reloadConfiguredHooks).toHaveBeenCalled();
     });
 
+    // 【補足】設定警告は最新の読み込み分だけを保持し（前回分は捨てる）、同一メッセージは重複排除されること。
+    // HookRegistry のコンストラクタ第 2 引数（emitFeedback を持つオブジェクト）をモックの呼び出し履歴から取り出して使う。
     it('keeps only the configuration warnings of the latest load', async () => {
       const emitter = vi.mocked(HookRegistry).mock.calls.at(-1)![1]!;
       vi.mocked(mockHookRegistry.initialize).mockImplementation(async () => {
@@ -875,6 +959,8 @@ describe('HookSystem', () => {
     });
   });
 
+  // 【補足】信頼ゲート付き（trustGated）のスキルフックは、フォルダーが明示的に信頼されているときだけ
+  // hasHooksMatchingTool() で一致とみなされること。
   it('matches project skill hooks only while explicitly trusted', () => {
     hookSystem
       .getSessionHooksManager()
@@ -934,14 +1020,26 @@ describe('HookSystem', () => {
         'error',
       );
       // Without a sessionId, hasHooksForEvent still finds it across any session.
+      // sessionId を指定しなくても、hasHooksForEvent はどのセッションのフックでも見つける。
       expect(hookSystem.hasHooksForEvent('Stop')).toBe(true);
       // With the correct sessionId.
+      // 正しい sessionId を指定した場合。
       expect(hookSystem.hasHooksForEvent('Stop', sessionId)).toBe(true);
       // With a different sessionId.
+      // 別の sessionId を指定した場合（見つからない）。
       expect(hookSystem.hasHooksForEvent('Stop', 'other-session')).toBe(false);
     });
   });
 
+  // 【補足】ここから下は fireXxxEvent() の「契約（contract）」をテーブル駆動で検証する。
+  // OutputMethod = 最終出力を createHookOutput() でイベント別出力クラスに包んで返すメソッド群
+  // （結果をそのまま返す Stop/MessageDisplay/Todo 系などを Exclude で除外）。
+  // OutputContract はマップ型 `{ [M in X]: {...} }[X]` で「メソッドごとに args の型が異なる
+  // オブジェクト」のユニオン型を作る書き方。各要素は:
+  //   method/event/outputType = メソッド名・対応イベント・期待する出力クラス
+  //   args = 全引数を指定した呼び出し、required = 必須引数のみの呼び出し、
+  //   defaults = required で省略した引数がハンドラーへ渡るときの既定値
+  // `satisfies OutputContract[]` は配列の推論型を保ったまま型適合だけを検査する構文。
   const signal = new AbortController().signal;
   const input = { command: 'ls -la' };
   const response = { output: 'file1.txt\nfile2.txt' };
@@ -1198,6 +1296,9 @@ describe('HookSystem', () => {
   describe.each(outputContracts)(
     '$method',
     ({ method, event, outputType, args, required, defaults }) => {
+      // 【補足】全引数がそのままハンドラーへ渡り、最終出力が createHookOutput(event, ...) で
+      // イベント別の出力クラスに包まれること。additionalContext は HTML エスケープされて返る
+      // （'<context>' → '&lt;context&gt;'。プロンプトへの注入でタグとして解釈されないようにするため）。
       it('forwards every argument and wraps the final output for this event', async () => {
         const factory = vi.spyOn(hookOutputs, 'createHookOutput');
         const finalOutput: HookOutput = {
@@ -1223,6 +1324,7 @@ describe('HookSystem', () => {
         expect(result?.getAdditionalContext()).toBe('&lt;context&gt;');
       });
 
+      // 【補足】省略した引数は既定値（defaults）で補ってハンドラーに渡し、最終出力が無ければ undefined を返すこと。
       it('forwards omitted-argument defaults and returns undefined without final output', async () => {
         const result = await fire(method, required);
         expect(mockHookEventHandler[method]).toHaveBeenCalledExactlyOnceWith(
@@ -1234,6 +1336,7 @@ describe('HookSystem', () => {
     },
   );
 
+  // 【補足】イベント別出力クラスが持つ意味づけ（deny 判定、既定値、エスケープ、停止判定など）を個別に検証する。
   describe('output semantics', () => {
     it('preserves deny decisions and additional context for PreToolUse', async () => {
       const result = await fire(
@@ -1257,6 +1360,7 @@ describe('HookSystem', () => {
       );
     });
 
+    // 【補足】PostToolUse 出力は decision/reason が未指定なら 'allow' / 'No reason provided' を補うこと。
     it('preserves the system message and supplies PostToolUse defaults', async () => {
       const result = await fire(
         'firePostToolUseEvent',
@@ -1277,6 +1381,7 @@ describe('HookSystem', () => {
       expect(result?.getAdditionalContext()).toBe('A &amp; &lt;B&gt;');
     });
 
+    // 【補足】PostToolBatch は continue: true でも decision: 'block' なら実行を止める（shouldStopExecution）こと。
     it('stops PostToolBatch when its decision blocks despite continue being true', async () => {
       const result = await fire(
         'firePostToolBatchEvent',
@@ -1286,6 +1391,8 @@ describe('HookSystem', () => {
       expect(result?.shouldStopExecution()).toBe(true);
     });
 
+    // 【補足】PermissionRequest の decision オブジェクトは同一参照のまま取り出せること。最終出力が無い場合や
+    // フックがエラーを返した場合は undefined（＝フックによる判断なし）になること。
     it('preserves permission decisions, absent outputs and hook errors', async () => {
       const args: Parameters<HookSystem['firePermissionRequestEvent']> = [
         'Bash',
@@ -1316,6 +1423,8 @@ describe('HookSystem', () => {
       ).toBeUndefined();
     });
 
+    // 【補足】PermissionDenied の出力は汎用の DefaultHookOutput で包み、permissionDecision を
+    // PreToolUse のように decision へ変換しないこと。
     it('preserves PermissionDenied fields without interpreting them as PreToolUse', async () => {
       const finalOutput = {
         hookSpecificOutput: {
@@ -1338,6 +1447,8 @@ describe('HookSystem', () => {
       expect(result?.decision).toBeUndefined();
     });
 
+    // 【補足】SubagentStop は StopHookOutput で包まれ、allow なら非ブロック、stopReason には
+    // "Stop hook feedback:\n" の接頭辞が付くこと。
     it('allows SubagentStop and exposes its stop-specific reason', async () => {
       const result = await fire(
         'fireSubagentStopEvent',
@@ -1358,6 +1469,8 @@ describe('HookSystem', () => {
     });
   });
 
+  // 【補足】PassthroughMethod = ハンドラーの集約結果（AggregatedHookResult）を包まずにそのまま返すメソッド群。
+  // forwarded は required だけで呼んだときに、ハンドラーへ実際に渡る引数列（既定値で補完済み）。
   type PassthroughMethod =
     | 'fireStopEvent'
     | 'fireMessageDisplayEvent'
@@ -1429,6 +1542,7 @@ describe('HookSystem', () => {
   ] satisfies PassthroughContract[])(
     '$method',
     ({ method, args, required, forwarded }) => {
+      // 【補足】ブロック結果やエラーを含む集約結果を、加工せず同一オブジェクト（toBe）で返すこと。
       it('forwards every argument and preserves the complete blocking result by identity', async () => {
         const handlerResult = {
           ...aggregated(
@@ -1462,6 +1576,7 @@ describe('HookSystem', () => {
     },
   );
 
+  // 【補足】会話メッセージ取得関数（MessagesProvider）を保持し、HookEventHandler にも転送することを検証する。
   describe('MessagesProvider', () => {
     it('should set messagesProvider and forward to eventHandler', () => {
       const provider = vi

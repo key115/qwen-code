@@ -1,3 +1,9 @@
+// 【補足】このファイルの役割: フォーム入力欄のレイアウト部品群（shadcn/ui ベース）。ラベル・入力部品・説明文・
+// エラー表示をまとめて配置し、向き（縦/横/レスポンシブ）や無効・エラー状態のスタイルを一括で制御する。
+// 構成: FieldSet（fieldset）/ FieldLegend / FieldGroup（複数フィールドのまとまり、コンテナクエリの基準）/
+// Field（1 項目、role="group"）/ FieldContent / FieldLabel（label.tsx を利用）/ FieldTitle / FieldDescription /
+// FieldSeparator（separator.tsx を利用）/ FieldError（エラー表示）。
+// 子要素側（checkbox.tsx など）は group-data-[disabled=true]/field のように親の Field の状態を参照してスタイルを変える。
 import { useMemo } from 'react';
 import { cva, type VariantProps } from 'class-variance-authority';
 
@@ -18,6 +24,7 @@ function FieldSet({ className, ...props }: React.ComponentProps<'fieldset'>) {
   );
 }
 
+// 【補足】fieldset の見出し。variant='legend'（大きめ見出し）/ 'label'（ラベル相当の小さめ文字）。
 function FieldLegend({
   className,
   variant = 'legend',
@@ -36,6 +43,8 @@ function FieldLegend({
   );
 }
 
+// 【補足】@container/field-group で CSS コンテナクエリの基準要素にする。
+// 子の Field（orientation='responsive'）は画面幅ではなくこのグループの幅（@md/field-group）で縦横を切り替える。
 function FieldGroup({ className, ...props }: React.ComponentProps<'div'>) {
   return (
     <div
@@ -49,6 +58,12 @@ function FieldGroup({ className, ...props }: React.ComponentProps<'div'>) {
   );
 }
 
+// 【補足】Field の向きのバリアント:
+// - vertical: ラベル → 入力を縦に並べる（既定）。
+// - horizontal: 横並び（チェックボックス + ラベル等）。FieldContent があるときは上揃えにし、
+//   チェックボックス/ラジオを 1px 下げてテキストの 1 行目と揃える。
+// - responsive: FieldGroup の幅が md 以上なら横並び、未満なら縦並び。
+// data-[invalid=true] のとき文字色を destructive（赤）にする（利用側が data-invalid を付ける）。
 const fieldVariants = cva(
   'group/field flex w-full gap-2 data-[invalid=true]:text-destructive',
   {
@@ -96,6 +111,8 @@ function FieldContent({ className, ...props }: React.ComponentProps<'div'>) {
   );
 }
 
+// 【補足】ラベル。子に Field を含む場合（選択肢カード型の UI）は枠線付きのカード表示になり、
+// 中のチェックボックス等がチェック済み（has-data-checked）ならカード全体を強調表示する。
 function FieldLabel({
   className,
   ...props
@@ -113,6 +130,8 @@ function FieldLabel({
   );
 }
 
+// 【補足】label 要素を使わない見出し（入力部品と関連付けない純粋なタイトル）。data-slot は field-label を共有し、
+// Field の horizontal レイアウトで同じ扱いを受ける。
 function FieldTitle({ className, ...props }: React.ComponentProps<'div'>) {
   return (
     <div
@@ -141,6 +160,8 @@ function FieldDescription({ className, ...props }: React.ComponentProps<'p'>) {
   );
 }
 
+// 【補足】区切り線。children があれば線の中央に文字（例: 「または」）を背景色付きで重ねて表示する。
+// `!!children` は値を真偽値に変換する慣用句（data-content 属性に true/false を出す）。
 function FieldSeparator({
   children,
   className,
@@ -171,6 +192,12 @@ function FieldSeparator({
   );
 }
 
+// 【補足】エラーメッセージ表示。children があればそれを優先、無ければ errors 配列（フォームライブラリの
+// バリデーション結果を想定した { message?: string } の配列）から表示内容を作る:
+// 1. errors が空なら何も表示しない（null を返す）。
+// 2. message をキーにした Map で重複メッセージを除去する（Map は挿入順を保つ）。
+// 3. 1 件ならテキストのみ、複数なら箇条書き（ul/li）で表示する。
+// useMemo で children / errors が変わったときだけ再計算する。role="alert" で支援技術に即時通知される。
 function FieldError({
   className,
   children,

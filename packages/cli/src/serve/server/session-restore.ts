@@ -1270,7 +1270,8 @@ export async function restoreSessionCore(options: {
     // load のレスポンスは再生スナップショットをインラインで埋め込む。SSE の送出と同様に、そこに含まれる
     // スキル本文を秘匿化する（#9234）。
     // 【注意: 実装との差異】この関数内では withPromptTerminals() でプロンプト終端情報を付加するだけで、
-    // スキル本文の秘匿化は行っていない。関数の JSDoc にあるとおり、秘匿化はルート側（呼び出し元）の責務と思われる【推測】。
+    // スキル本文の秘匿化は行っていない。関数の JSDoc にあるとおり秘匿化はルート側の責務で、実際に
+    // serve/routes/session.ts では戻り値の session に redactSdkSurfaceReplay() を適用してからレスポンスを返している。
     const responseSession = withPromptTerminals(
       session,
       action === 'load'

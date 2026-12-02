@@ -80,7 +80,7 @@ interface PersistedVerdict
     // 矛盾を調べる処理は振り分け直した項目を生成時と同じ処理中に使い、インデックスはすでに保存される。
     | 'floorEnforcedEntries'
     // The clause-less body variant is the same live-only input.
-    // 該当節のない本文の版も同じく実行中だけ使う入力。
+    // インライン節を除いた本文の版（bodyWithoutInlineClause）も同じく実行中だけ使う入力。
     | 'bodyWithoutInlineClause'
   > {
   verdictLine: string;
@@ -112,10 +112,12 @@ interface PersistedVerdict
   // 稼働中の生成処理は投稿件数を知っていても、ディスクから読む成果物はフィールド導入前のものかもしれないため、欠落時に値を補わない。
   // prevPostedInline はバリデーターが一切読み書きせず、型にあれば常に undefined の分岐を利用者に書かせるので除く。
   // 2ラウンド分の情報は body 内のマーカー列から復元できる。
-  // 一方、短縮されたラウンドの記録を残す必要があるので residualRisk は convergence と同様に保持する。
-  // convergence は順位0で最初に消え、residualRisk は順位2で折りたたみと保留表示の後に消える。
-  // どちらも削られれば本文はコピーにならない。
-  // 保守者が .qwen/reviews を読んで land-with-residual-risk を決めるとき、収まらなかったという印だけで根拠が消えないよう、バリデーターも下で値を引き継いで形を確認する。
+  // 一方、短縮されたラウンドの記録は成果物に残るので、residualRisk は convergence と同じ理由で除かない。
+  // ただし順位は異なり、convergence は順位0で最初に消え、residualRisk は順位2で折りたたみと保留表示の後に消える。
+  // 共通点はどちらも本文から削られ得ることで、その場合本文はどちらの写しにもならない。
+  // 「注意書きは永続化された本文に載る」は、永続コピーを最も必要とするラウンド以外では正しいが、
+  // そのラウンドでは保守者が .qwen/reviews を読んで land-with-residual-risk を判断しようとしても「収まらなかった」という印しか残らず事実が見つからない。
+  // そこでバリデーターが下で値を引き継いで形を検査し、型が成果物に無いものを約束しないようにしている。
   postedInline?: number;
   /**
    * Optional for the same reason as its sibling, and for one more: an
@@ -208,7 +210,7 @@ interface SaveArtifactArgs {
 // 以前は QWEN_CODE_PROJECT_DIR がチェックアウトを指すと考えて優先したが、どの環境でも実際はハーネスの実行基盤にあるセッション記録の保存先（Storage.getProjectDir()）。
 // 調査した CI レビューはすべてそこを基準にして自身の入力を拒否し、回避に数分費やした。
 // 設計資料の qwen-home を指した成果物ルートの項参照。
-// そのため、この変数は参照しない。
+// 参照するたびに 100% 誤っている環境変数はフォールバックではなく罠なので、一切参照しない。
 function workspaceRoot(explicit?: string): string {
   return resolve(explicit ?? process.cwd());
 }

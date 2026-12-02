@@ -1,7 +1,14 @@
+// 【補足】このファイルの役割: スケジュールタスク（定期実行タスク）の各実行で作られたセッションを、
+// タスクごとのセクションにまとめるためのヘルパー。WebShellSidebar.tsx / WorkspaceSection.tsx の
+// セクション構築処理と activity-model.ts から呼ばれる。
+// タスクの識別は session.sourceId（`scheduled_task_run:<taskId>`）で行い、見出しのラベルは
+// 実行セッションの表示名から末尾の日時を取り除いて復元する。
 import type { DaemonSessionSummary } from '@qwen-code/sdk/daemon';
 
 // Mirrors `SCHEDULED_TASK_RUN_SOURCE_ID_PREFIX` in
 // acp-bridge/session-source.ts. The client cannot import that package.
+// acp-bridge/session-source.ts の `SCHEDULED_TASK_RUN_SOURCE_ID_PREFIX` と同じ値を複製している。
+// クライアント（ブラウザ側）はそのパッケージを import できないため。
 const SCHEDULED_TASK_RUN_SOURCE_ID_PREFIX = 'scheduled_task_run:';
 // Mirrors the time suffix appended by scheduledTaskRunSessionName in
 // cli/src/runtime/scheduled-task-run.ts; change both together.
@@ -9,19 +16,28 @@ const SCHEDULED_TASK_RUN_SOURCE_ID_PREFIX = 'scheduled_task_run:';
 // from a generated run name here, so it is classified as generated (outranks
 // other renames, suffix stripped). Carrying the task title structurally —
 // persisted alongside the run — would remove the guesswork.
+// cli/src/runtime/scheduled-task-run.ts の scheduledTaskRunSessionName が付ける日時サフィックスと同じ形。
+// 変更するときは両方同時に変えること。
+// 既知の制限: ユーザーが同じ形で終わる名前にリネームした場合、ここでは自動生成の実行名と区別できず、
+// 自動生成扱いになる（他のリネームより優先され、サフィックスも除去される）。タスクのタイトルを
+// 構造化データとして実行と一緒に永続化すれば、この推測は不要になる。
+// 【補足】例: 「Daily report · 12-02 09:30」→ 正規表現にマッチし、ラベルは「Daily report」になる。
 const SCHEDULED_TASK_RUN_TIME_SUFFIX = / · \d{2}-\d{2} \d{2}:\d{2}$/u;
 
+// 【補足】セクションの識別情報（id = `scheduled-task:<taskId>`、label = 見出し）。
 export interface ScheduledTaskSessionGroupIdentity {
   id: string;
   label: string;
 }
 
+// 【補足】識別情報に所属セッション一覧を加えた、描画用のセクション。
 export interface ScheduledTaskSessionSection {
   id: string;
   label: string;
   sessions: DaemonSessionSummary[];
 }
 
+// 【補足】表示名が自動生成された実行名（末尾が日時サフィックス）かどうか。
 function hasGeneratedRunName(session: DaemonSessionSummary): boolean {
   const displayName = session.displayName?.trim();
   return Boolean(
@@ -29,6 +45,8 @@ function hasGeneratedRunName(session: DaemonSessionSummary): boolean {
   );
 }
 
+// 【補足】セッションがスケジュールタスクの実行由来ならグループ識別情報を返し、そうでなければ undefined。
+// sourceType が 'default' で、sourceId が接頭辞付きかつ taskId が空でないことが条件。
 export function getScheduledTaskSessionGroup(
   session: DaemonSessionSummary,
 ): ScheduledTaskSessionGroupIdentity | undefined {
@@ -44,6 +62,9 @@ export function getScheduledTaskSessionGroup(
   // scheduledTaskRunSessionName (cli/src/runtime/scheduled-task-run.ts),
   // which caps the title at MAX_RUN_SESSION_NAME_LENGTH: long or unnamed
   // tasks keep the producer's truncation and its trailing `…` here.
+  // ラベルは、scheduledTaskRunSessionName（cli/src/runtime/scheduled-task-run.ts）が生成した実行表示名から
+  // タスクのタイトルを復元したもの。生成側はタイトルを MAX_RUN_SESSION_NAME_LENGTH で切り詰めるので、
+  // 長いタスクや名前の無いタスクでは、生成側の切り詰めと末尾の `…` がここでもそのまま残る。
   const label = displayName?.replace(SCHEDULED_TASK_RUN_TIME_SUFFIX, '').trim();
   return {
     id: `scheduled-task:${taskId}`,
@@ -51,6 +72,9 @@ export function getScheduledTaskSessionGroup(
   };
 }
 
+// 【補足】セッションがスケジュールタスク由来なら sections（Map、呼び出し側が所有）に追加して true を返す。
+// 由来でなければ何もせず false を返し、呼び出し側は通常のセクションに振り分ける。
+// 引数の Map を直接書き換える（副作用あり）点に注意。
 export function collectScheduledTaskSession(
   sections: Map<string, ScheduledTaskSessionSection>,
   session: DaemonSessionSummary,
@@ -63,6 +87,11 @@ export function collectScheduledTaskSession(
     // rename: runs are renameable, so first-wins would let the header flip
     // between the title and a rename whenever the catalog order shifts
     // (pinned rows sort first, the org-disabled path re-sorts by creation).
+    // ユーザーのリネームより、自動生成の表示名が持つタスクタイトルを優先する。実行セッションは
+    // リネーム可能なので、「最初に来たものを採用」にすると、カタログの並び順が変わるたび
+    // （ピン留め行が先頭に来る、組織で無効化された経路では作成順に並べ直す等）に見出しが
+    // タイトルとリネーム名の間でちらつく。
+    // 【補足】まだ自動生成名のセッションが 1 件も無いセクションに、初めて自動生成名が来たときだけラベルを差し替える。
     if (
       hasGeneratedRunName(session) &&
       !section.sessions.some(hasGeneratedRunName)

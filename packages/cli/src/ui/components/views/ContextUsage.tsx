@@ -33,7 +33,6 @@ const BUFFER = '\u2592'; // ▒ - medium shade (autocompact buffer) （中間の
 const EMPTY = '\u2591'; // ░ - light shade (free space) （薄い網掛け。空き領域）
 
 // 【補足】表示領域の内側の横幅（文字数）。各行・プログレスバーをこの幅に揃える。
-
 const CONTENT_WIDTH = 56;
 /** Label column of a category row; a wider translated label wraps the row. （カテゴリ行のラベル列幅。翻訳後のラベルがこれより広いと行が折り返される） */
 export const CATEGORY_LABEL_WIDTH = 24;
@@ -259,7 +258,8 @@ function tierColor(tier: ContextTier): string {
  * 3 段階の圧縮しきい値（warn / auto / hard）を、実効ウィンドウ（effective window）と
  * 現在段階のマーカー付きで描画する。データ元は `breakdown.thresholds` と `breakdown.currentTier` で、
  * /context コマンド（ui/commands/contextCommand.ts）が core の `computeThresholds()` から算出する。
- * 【補足】warn は警告表示、auto は自動圧縮（会話履歴の要約）が走る閾値、hard はそれ以上送れない上限の目安。
+ * 【補足】warn は警告表示、auto は自動圧縮（会話履歴の要約）が走る閾値、hard は連続失敗ブレーカーを無視して
+ * 自動圧縮を強制発動する閾値（core の services/chatCompressionService.ts の CompactionThresholds を参照）。
  */
 const CompactionThresholds: React.FC<{
   thresholds: ContextThresholds;
@@ -383,6 +383,29 @@ export const ContextUsage: React.FC<ContextUsageProps> = ({
     return bTotal - aTotal;
   });
 
+  // 【補足】以下の JSX 内の英語コメントの訳（JSX 内には日本語を書き足さないため、ここにまとめる）:
+  // - Title: タイトル
+  // - No API data yet — show hint instead of progress bar:
+  //   まだ API の使用量データがないので、プログレスバーの代わりにヒントを表示する
+  // - Estimated categories; they include the conversation after /model, /restore or a resume (#12235):
+  //   推定によるカテゴリ表示。/model・/restore・セッション再開の後は会話分も含む
+  // - Model name + context window info: モデル名とコンテキストウィンドウ情報
+  // - Progress bar — three segments: used | free | buffer:
+  //   プログレスバー（使用済み | 空き | バッファ の 3 区間）
+  // - Warning when context exceeds limit: コンテキストが上限を超えたときの警告
+  // - Legend — same layout as CategoryRow for alignment:
+  //   凡例。位置を揃えるため CategoryRow と同じレイアウトを使う
+  // - Annotation, not a category: the cached prefix spans several categories:
+  //   これは注記でありカテゴリではない。キャッシュ済みプレフィックスは複数カテゴリにまたがるため
+  // - Breakdown header: 内訳の見出し
+  // - Show Messages whenever a token count is available, or when an estimated history
+  //   (after /model, /restore or a resume) drives the tier:
+  //   トークン数が取得済みのとき、または /model・/restore・再開後の推定履歴が段階判定を左右するときは
+  //   Messages 行を表示する
+  // - Three-tier compaction thresholds — visible even when isEstimated ...:
+  //   3 段階の圧縮しきい値。API 呼び出し前でも自動圧縮の全体像が分かるよう、推定値のときも表示する
+  // - Built-in tools / MCP Tools / Memory files / Skills detail:
+  //   組み込みツール / MCP ツール / メモリファイル / スキルの明細（スキルは読み込み済みなら本文分をサブ行で表示）
   return (
     <Box
       borderStyle="round"
@@ -391,7 +414,7 @@ export const ContextUsage: React.FC<ContextUsageProps> = ({
       paddingY={1}
       paddingX={2}
     >
-      {/* Title （タイトル） */}
+      {/* Title */}
       <Text bold color={theme.text.accent}>
         {t('Context Usage')}
       </Text>
@@ -399,7 +422,7 @@ export const ContextUsage: React.FC<ContextUsageProps> = ({
 
       {!hasTokenCount ? (
         <>
-          {/* No API data yet — show hint instead of progress bar （まだ API の使用量データがないので、プログレスバーの代わりにヒントを表示） */}
+          {/* No API data yet — show hint instead of progress bar */}
           <Box marginBottom={1}>
             <Text color={theme.status.warning} italic>
               {breakdown.messages > 0
@@ -411,8 +434,7 @@ export const ContextUsage: React.FC<ContextUsageProps> = ({
           </Box>
 
           {/* Estimated categories; they include the conversation after
-              /model, /restore or a resume (#12235).
-              （推定によるカテゴリ表示。/model・/restore・セッション再開の後は会話分も含む） */}
+              /model, /restore or a resume (#12235). */}
           <Text bold color={theme.text.primary}>
             {breakdown.messages > 0
               ? t('Estimated usage, including the conversation')
@@ -428,7 +450,7 @@ export const ContextUsage: React.FC<ContextUsageProps> = ({
         </>
       ) : (
         <>
-          {/* Model name + context window info （モデル名とコンテキストウィンドウ情報） */}
+          {/* Model name + context window info */}
           <Box width={CONTENT_WIDTH} marginBottom={1}>
             <Text color={theme.text.secondary}>
               {t('Model')}: {modelName}
@@ -449,7 +471,7 @@ export const ContextUsage: React.FC<ContextUsageProps> = ({
               </Text>
             </Box>
           )}
-          {/* Progress bar — three segments: used | free | buffer （プログレスバー: 使用済み | 空き | バッファ の 3 区間） */}
+          {/* Progress bar — three segments: used | free | buffer */}
           <Box width={CONTENT_WIDTH}>
             <ProgressBar
               usedPercentage={Math.min(percentage, 100)}
@@ -461,7 +483,7 @@ export const ContextUsage: React.FC<ContextUsageProps> = ({
               width={CONTENT_WIDTH}
             />
           </Box>
-          {/* Warning when context exceeds limit （コンテキストが上限を超えたときの警告） */}
+          {/* Warning when context exceeds limit */}
           {isOverLimit && (
             <Box marginBottom={1}>
               <Text color={theme.status.error}>
@@ -470,7 +492,7 @@ export const ContextUsage: React.FC<ContextUsageProps> = ({
             </Box>
           )}
           <Box height={1} />
-          {/* Legend — same layout as CategoryRow for alignment （凡例。位置を揃えるため CategoryRow と同じレイアウトを使う） */}
+          {/* Legend — same layout as CategoryRow for alignment */}
           <CategoryRow
             symbol={FILLED}
             label={t('Used')}
@@ -479,7 +501,7 @@ export const ContextUsage: React.FC<ContextUsageProps> = ({
             symbolColor={isOverLimit ? theme.status.error : theme.text.accent}
             isOverLimit={isOverLimit}
           />
-          {/* Annotation, not a category: the cached prefix spans several categories. （注記でありカテゴリではない: キャッシュ済みプレフィックスは複数カテゴリにまたがる） */}
+          {/* Annotation, not a category: the cached prefix spans several categories. */}
           {(breakdown.cachedTokens ?? 0) > 0 && (
             <CategoryRow
               symbol={FILLED}
@@ -505,7 +527,7 @@ export const ContextUsage: React.FC<ContextUsageProps> = ({
           />
           <Box height={1} />
 
-          {/* Breakdown header （内訳の見出し） */}
+          {/* Breakdown header */}
           <Text bold color={theme.text.primary}>
             {t('Usage by category')}
           </Text>
@@ -569,9 +591,7 @@ export const ContextUsage: React.FC<ContextUsageProps> = ({
       )}
       {/* Show Messages whenever a token count is available, or when an
           estimated history (after /model, /restore or a resume) drives the
-          tier.
-          （トークン数が取得済みのとき、または /model・/restore・再開後の推定履歴が
-          段階判定に効いているときは Messages 行を表示する） */}
+          tier. */}
       {(hasTokenCount || breakdown.messages > 0) && (
         <CategoryRow
           symbol={FILLED}
@@ -583,9 +603,7 @@ export const ContextUsage: React.FC<ContextUsageProps> = ({
       )}
 
       {/* Three-tier compaction thresholds — visible even when isEstimated so
-          the user can see the auto-compact landscape before any API call.
-          （3 段階の圧縮しきい値。API 呼び出し前でも自動圧縮の全体像が分かるよう、
-          推定値のときも表示する） */}
+          the user can see the auto-compact landscape before any API call. */}
       {breakdown.thresholds && breakdown.currentTier && (
         <CompactionThresholds
           thresholds={breakdown.thresholds}
@@ -595,7 +613,7 @@ export const ContextUsage: React.FC<ContextUsageProps> = ({
 
       {showDetails ? (
         <>
-          {/* Built-in tools detail （組み込みツールの明細） */}
+          {/* Built-in tools detail */}
           {sortedBuiltinTools.length > 0 && (
             <Box flexDirection="column" marginTop={1}>
               <Text bold color={theme.text.primary}>
@@ -611,7 +629,7 @@ export const ContextUsage: React.FC<ContextUsageProps> = ({
             </Box>
           )}
 
-          {/* MCP Tools detail （MCP ツールの明細） */}
+          {/* MCP Tools detail */}
           {sortedMcpTools.length > 0 && (
             <Box flexDirection="column" marginTop={1}>
               <Text bold color={theme.text.primary}>
@@ -643,7 +661,7 @@ export const ContextUsage: React.FC<ContextUsageProps> = ({
                 ))}
             </Box>
           )}
-          {/* Memory files detail （メモリファイルの明細） */}
+          {/* Memory files detail */}
           {sortedMemoryFiles.length > 0 && (
             <Box flexDirection="column" marginTop={1}>
               <Text bold color={theme.text.primary}>
@@ -659,7 +677,7 @@ export const ContextUsage: React.FC<ContextUsageProps> = ({
             </Box>
           )}
 
-          {/* Skills detail （スキルの明細。読み込み済みなら本文分のトークンをサブ行で表示） */}
+          {/* Skills detail */}
           {sortedSkills.length > 0 && (
             <Box flexDirection="column" marginTop={1}>
               <Text bold color={theme.text.primary}>

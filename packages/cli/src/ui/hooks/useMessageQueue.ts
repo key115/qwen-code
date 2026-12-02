@@ -12,8 +12,10 @@
 // 取り出し方は用途別に複数ある:
 //   - popNextSubmission(): アイドルになったとき次に送る 1 バッチを取り出す（ui/AppContainer.tsx）
 //   - drainQueue(): 実行中ターンのツール境界で「舵取り（steer）」として割り込ませる分を取り出す
-//     （ui/hooks/use-llm-stream.ts の midTurnDrainRef 経由、ui/opentui/live-turn.ts）
-//   - popAllMessages(): ↑キー等でキュー内容を入力欄に戻して編集できるようにする（AppContainer の popAllQueuedMessages）
+//     （ui/AppContainer.tsx の midTurnDrainRef 経由で ui/hooks/use-llm-stream.ts から呼ばれる。
+//     ui/opentui/live-turn.ts には同名の別実装がある）
+//   - popAllMessages(): キー操作やキャンセル時にキュー内容を入力欄に戻して編集できるようにする
+//     （AppContainer の popAllQueuedMessages、キャンセル処理）
 // 状態は useState（表示用）と useRef（同期的に最新値を読む用）の二重管理。setState は非同期に反映されるため、
 // 同じイベント内で連続して読み書きしても正しく動くよう ref を正とし、そのたびに state へコピーしている。
 import { randomUUID } from 'node:crypto';
@@ -98,7 +100,7 @@ export type QueuedSubmission =
   | QueuedGoalTurn;
 // 【補足】ゴール関連の取り出し方:
 //   'normal'   通常どおり（先頭から順に）
-//   'priority' キュー内の /goal コマンドを最優先し、なければゴールターンを優先
+//   'priority' キュー内の /goal コマンドを最優先し、なければゴールターンだけを取り出す（なければ null）
 //   'only'     /goal コマンドだけを取り出し、他は取り出さない
 export type GoalQueueControlMode = 'normal' | 'priority' | 'only';
 

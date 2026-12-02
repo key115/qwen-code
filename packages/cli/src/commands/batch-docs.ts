@@ -31,7 +31,8 @@ import { isWithinRoot } from '../config/path-comparison.js';
 import type { BatchPlan, TaskItem } from './batch-task.js';
 import { customIdOf, targetProblem } from './batch-task.js';
 
-// 【補足】文字列の SHA-256 を 16 進文字列で返す。送信時の元文書と回収時の元文書が同一か（途中で編集されていないか）の判定に使う。
+// 【補足】文字列の SHA-256 を 16 進文字列で返す。主な用途は、送信時の元文書と回収時の元文書が同一か（途中で編集されていないか）の判定。
+// batch-workflow.ts では配信内容のハッシュ（deliveredSha256）や API キーの指紋（keyFingerprint）にも使う。
 export const sha256 = (text: string) =>
   crypto.createHash('sha256').update(text).digest('hex');
 
@@ -68,7 +69,8 @@ export interface AssembledRequest {
   sourceSha256: string;
 }
 
-// 【補足】組み立て段階（ファイル読み込み・パス検証）の失敗を表す例外。呼び出し側が instanceof で他のエラーと区別できるよう専用クラスにしている。
+// 【補足】組み立て段階（パス検証・ファイル読み込み）の失敗を表す例外。assembleRequests() が投げる。
+// 【推測】他のエラーと型で区別できるよう専用クラスにしている（本番コードに instanceof での判定はなく、batch-docs.test.ts が toThrow(AssemblyError) で検証している）。
 export class AssemblyError extends Error {}
 
 /**
@@ -154,7 +156,7 @@ export function setThinking(
 //   2. reasoning: false（思考無効）なら setThinking() で無効化を試み、できなければ notes に残す。
 //   3. 思考が必須のモデル（thinkingMandatory）なら無効化指定を取り除き、その旨を notes に残す。
 //   4. 思考の強度（effort / budget_tokens）が再現されない場合も notes に残す。
-// 呼び出し元: batch-workflow.ts のタスク作成処理（deps.ep.generationConfig を渡す）。
+// 呼び出し元: batch-workflow.ts の runPlan()（タスク作成）と checkReadiness()（どちらも deps.ep.generationConfig を渡す）。
 export function freezeRequest(
   config: GenerationConfigLike | undefined,
   model?: string,

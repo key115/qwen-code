@@ -58,10 +58,11 @@ import { safeLogValue } from './request-helpers.js';
  * 必要がある。すべての段階はフェイルクローズ: 少しでも疑わしければチェックアウトを保全し、
  * 理由付きの警告をログに出す。セッションレコードの削除そのものは決して妨げない。
  */
-// 【補足】このファイルの役割: セッション削除/アーカイブ/保持期間（retention）掃除の際に、
+// 【補足】このファイルの役割: セッション削除や保持期間（retention）掃除の際に、
 // そのセッション専用に作られた git worktree（チェックアウト）を安全に片付ける処理の中核。
+// アーカイブ/アーカイブ解除時のサイドカー移動を所有権ロック下で行う withWorktreeArchiveMove() もここにある。
 // 全体の流れ（呼び出し側は packages/cli/src/serve/server/session-archive.ts の deleteDaemonSessions()
-// / archiveDaemonSessions() と worktree-retention.ts）:
+// と worktree-retention.ts。preclassifyWorktreeCleanup() は session-list.ts や session-worktree-restore.ts からも使われる）:
 // 1. preclassifyWorktreeCleanup(): ロック無しでサイドカーを読み、片付け候補の計画（plan）を作る。
 // 2. acquireWorktreeCleanupLock(): 同じチェックアウトに対するリストア/リセットと直列化する。
 // 3. verifyWorktreeCleanupOwnership(): ロック下で読み直し、マーカー・包含・共有の有無を厳密に検証。
@@ -199,7 +200,7 @@ export function logWorktreeCleanupSnapshot(
  * セッションレコードの削除そのものは決して妨げない。
  */
 // 【補足】戻り値 undefined は「片付け対象なし（または保全）」。options:
-// - quiet: 保全ログを出さない（保持期間掃除など、頻繁に走る経路での騒音を避ける）【推測】。
+// - quiet: 保全ログを出さない（session-list.ts の一覧表示など、頻繁に走る読み取り経路での騒音を避ける）【推測】。
 // - runtimeRoots: 許可する originalCwd の候補を呼び出し元が明示する（未指定なら git でトップレベルを求める）。
 // - worktreeRoot: 設定 worktree.root の値（不正なら保全）。
 export async function preclassifyWorktreeCleanup(
@@ -388,7 +389,7 @@ export function areWorktreeSidecarsAbsent(
 
 // 【補足】セッションのアーカイブ/アーカイブ解除（active ⇔ archived の移動）を、関係する worktree の
 // 所有権ロックの下で実行する。`<T>` はジェネリクスで、move() の戻り値型をそのまま返す。
-// 呼び出し元: packages/cli/src/serve/server/session-archive.ts、session-worktree-restore.ts。
+// 呼び出し元: packages/cli/src/serve/server/session-archive.ts の archiveDaemonSessions() / unarchiveDaemonSessions()。
 export async function withWorktreeArchiveMove<T>(
   service: SessionService,
   sessionId: string,
@@ -521,7 +522,7 @@ const SIDECAR_SUFFIX = '.worktree.json';
 // TypeScript ではオブジェクトリテラル型の合併で表し、`ok` の値で型が絞り込まれる。
 // 検証の順序: (1) サイドカー再読込と事前読み込み値との一致 → (2) マーカーの所有者 → (3) 管理ルートへの包含
 // → (4) 兄弟サイドカーとの共有チェック（墓標の扱い） → (5) 削除処理が使うパスとの一致確認。
-// 呼び出し元: session-archive.ts（削除/アーカイブ）と worktree-retention.ts（保持期間掃除）。
+// 呼び出し元: session-archive.ts の deleteDaemonSessions()（削除）と worktree-retention.ts（保持期間掃除）。
 export async function verifyWorktreeCleanupOwnership(
   plan: WorktreeCleanupPlan,
   isSessionLive: (sessionId: string) => boolean,
@@ -929,8 +930,8 @@ export const checkoutChangeDigestForTesting = checkoutChangeDigest;
  * 忠実に表現できない状態は保全する。ブランチは安全に削除し（強制はしない）、保全したブランチはログに出す。
  * これにより「チェックアウトは削除、ブランチは保持」と「チェックアウトを保持、所有権が疑わしい」を区別できる。
  */
-// 【補足】【注意: 実装との差異】このコメントは executeWorktreeCleanup() の説明だが、直後の
-// WorktreeCleanupExecutionOptions インターフェースの JSDoc として配置されている（内容自体は関数の振る舞いと一致）。
+// 【補足】上の JSDoc は内容としては executeWorktreeCleanup() の説明だが、配置上は直後の
+// WorktreeCleanupExecutionOptions インターフェースに付いている（内容自体は関数の振る舞いと一致）。
 export interface WorktreeCleanupExecutionOptions {
   /** Retained chats always require an archive, unlike a bare carried delete. （保持対象のチャットは、素の carried 削除と異なり常にアーカイブを必要とする） */
   requireSnapshot?: boolean;

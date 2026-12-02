@@ -54,7 +54,6 @@ export const CronPill: React.FC<CronPillProps> = ({ count }) => {
   if (count <= 0) return null;
 
   // 【補足】単数/複数で名詞を切り替えるだけで、この文字列は i18n（t()）を通していない。
-
   const noun = count === 1 ? 'scheduled task' : 'scheduled tasks';
   return (
     <Text color={theme.text.accent}>

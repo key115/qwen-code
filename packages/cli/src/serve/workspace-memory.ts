@@ -376,7 +376,7 @@ export function mountWorkspaceMemoryRoutes(
         // 表面上の差異はなくなった。より深い DRY 化（共有ヘルパーモジュールへの集約）は、
         // PR 17/19/20/21 とともに Wave 4 横断の整理で行う予定。
         // 【補足】originatorClientId は SSE イベントに付与され、送信元クライアントが自分の変更通知を
-        // 識別（重複表示の抑制など）できるようにするためのもの。
+        // 識別できるようにするためのもの（【推測】自分が起こした変更の通知を重複表示しないためなど）。
         const known = deps.bridge.knownClientIds();
         if (!known.has(clientId)) {
           res.status(400).json({
@@ -637,7 +637,7 @@ export interface CollectWorkspaceMemoryStatusOptions {
  *   1. getAllMemoryFilenames() で対象ファイル名（設定で変更可能）を取得。
  *   2. ワークスペースルートとグローバルディレクトリで各ファイル名を stat し、存在すれば files に追加。
  *      ENOENT（無い）は正常扱い、それ以外の stat 失敗は errors に積む。
- *   3. 何も無ければ idle 状態（initialized: false）を返す。
+ *   3. ファイルもエラーも無ければ idle 状態（initialized: false）を返す。
  *   4. includeContent なら readMemoryFileContent で本文を読み込む。
  *   5. ワイヤ形式（ServeWorkspaceMemoryStatus）に変換して返す。
  * 【補足】【注意: 実装との差異】上の英語文は `walkWorkspaceForMemory` が「上方向探索ループを残している」と述べているが、
@@ -816,10 +816,12 @@ async function walkWorkspaceForMemory(
  * 【補足】TOCTOU（確認時と使用時の間にファイルがすり替わる競合）対策の手順:
  *   1. resolveWithinWorkspace でスコープ外（シンボリックリンク経由の脱出など）を拒否し、lstat で通常ファイルか確認。
  *   2. openNoFollow（シンボリックリンクを辿らない open）で開き、fstat の dev/ino（デバイス番号/inode 番号）と
- *      サイズが lstat 時と一致するか確認。
+ *      サイズが（dev/ino は lstat 時、サイズは探索時の expectedBytes と）一致するか確認。不一致なら truncated: true を返す。
  *   3. 上限 + 1 バイトまで読み込む（+1 は上限超過の検出用）。
- *   4. 読み込み後に再度 fstat と、パスの再解決＋lstat を行い、何も変わっていないことを確認。
- *   5. BOM があれば拒否し、TextDecoder の fatal: true（不正なバイト列で例外）で厳密に UTF-8 デコードする。
+ *   4. 読み込み後に再度 fstat と、パスの再解決＋lstat を行い、パス・dev/ino・サイズ・更新時刻（mtime）が
+ *      変わっていないことを確認（変わっていれば truncated: true）。
+ *   5. BOM があれば truncated: true を返し、TextDecoder の fatal: true（不正なバイト列で例外→truncated: true）で
+ *      厳密に UTF-8 デコードする。
  *      上限で切った場合は stream: true にして、末尾で分断されたマルチバイト文字をエラーにしない。
  */
 async function readMemoryFileContent(

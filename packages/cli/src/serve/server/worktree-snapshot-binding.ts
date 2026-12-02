@@ -33,7 +33,7 @@ import { WorktreeRestoreUnavailableError } from './worktree-restore-errors.js';
 // - reconcileUnrecordedRemovedWorktree: 削除は済んだがサイドカーに記録されていない worktree に、
 //   スナップショットの archiveKey を後付けで記録する（履歴の修復）。
 // 主な呼び出し元: packages/cli/src/serve/server/worktree-retention.ts、worktree-snapshot-pairs.ts、
-// session-list.ts。検証に失敗すると WorktreeRestoreUnavailableError（HTTP 409）になる。
+// session-list.ts、session-worktree-restore.ts。検証に失敗すると WorktreeRestoreUnavailableError（HTTP 409）になる。
 
 /**
  * Resolves a managed worktree path consistently before and after checkout

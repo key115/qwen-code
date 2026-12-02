@@ -65,7 +65,8 @@ export interface MarkdownDocumentPolicy {
 // - INLINE_DELIMITERS: 強調等の区切り記号（* _ ~ $）の総数
 // - BRACKET_DEPTH / BLOCKQUOTE_DEPTH: `[` のネストと `>` 引用のネストの深さ
 // - AST_NODES / AST_DEPTH: パース後の AST のノード数と深さ
-// - LEADING_INDENT: 行頭インデント幅（深いリストのネストに相当するため AST 深さの 2 倍を上限とする）
+// - LEADING_INDENT: 行頭インデント幅（タブは 4 として数える。上限は AST 深さの 2 倍。
+//   【推測】深いインデントは深いリストのネストに相当するため）
 const MARKDOWN_COMPLEXITY_FALLBACK =
   '[markdown omitted: complexity limit exceeded]';
 const MAX_MARKDOWN_SOURCE_CHARACTERS = 400 * 1024;

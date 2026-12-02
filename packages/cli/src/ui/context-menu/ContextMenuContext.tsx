@@ -8,7 +8,8 @@
 // React Context として共有するプロバイダーとフック、およびメニューの寸法・位置計算ヘルパーを提供する。
 // - ContextMenuProvider は ui/AppContainer.tsx でアプリ全体を包むように配置される。
 // - 状態の書き込み側は ContentMouseController.tsx（マウス操作）、読み取り・描画側は ContextMenuOverlay.tsx
-//   （ui/layouts/DefaultAppLayout.tsx に配置）。hooks/useKeypress.ts は isMenuOpen() でメニュー表示中のキー入力を抑止する。
+//   （ui/layouts/DefaultAppLayout.tsx に配置され、AgentChatContent など他の画面とも共有される）。
+//   hooks/useKeypress.ts は isMenuOpen() を使い、メニューを開いた直後でまだ描画されていない間のキー入力を捨てる。
 // 【補足】React Context は、props を何階層もバケツリレーせずに子孫コンポーネントへ値を配る仕組み
 // （DI コンテナからシングルトンを取り出すイメージに近い）。
 import type React from 'react';
@@ -60,7 +61,8 @@ export interface ContextMenuContextValue {
   executeIndex: (index: number) => void;
 }
 
-// 【補足】プロバイダー外で使われた場合の既定値（メニューなし・すべて何もしない操作）。テストなどで使われる。
+// 【補足】プロバイダー外で使われた場合の既定値（メニューなし・すべて何もしない操作）。
+// 下の useContextMenu() の JSDoc にある通り、主にテストでプロバイダーなしに使うことを想定している。
 const ContextMenuContext = createContext<ContextMenuContextValue>({
   menu: null,
   isMenuOpen: () => false,
@@ -215,9 +217,9 @@ export function contextMenuSize(items: ContextMenuItem[]): {
  * / left near the bottom / right edges. Grid coordinates.
  *
  * 日本語
- * メニューが端末内に収まるよう、希望する左上座標をクランプする。下端/右端の近くでは上/左に寄せる。
+ * メニューが端末内に収まるよう、希望する左上座標をクランプする。下端/右端の近くでは上/左へ反転（flip）させる。
  * 座標はグリッド座標。
- * 【補足】実装は「はみ出す分だけずらす」クランプで、メニューを反転して上側に開くわけではない。
+ * 【注意: 実装との差異】実装は「はみ出す分だけ上/左にずらす」クランプで、メニューを反転して上側・左側に開くわけではない。
  */
 export function clampMenuPosition(
   desired: { x: number; y: number },

@@ -6,6 +6,17 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { DaemonSessionArtifact } from '@qwen-code/sdk/daemon';
 import { I18nProvider } from '../../i18n';
 
+// 【補足】このファイルの役割: TurnOutputs.tsx（チャットの各ターン末尾に出る「成果」カード群）を jsdom 上で実際に描画し、
+// ボタンの表示・ラベル・クリック時の挙動を検証する DOM テスト。主な観点:
+// - 成果物（artifact）のダウンロード: 表示条件、現在のファイル内容を読み出すこと、二重押し防止、失敗時のトースト、アンマウント時の中断
+// - マルチワークスペース: 副ワークスペース（/secondary）の成果物は、その専用クライアント経由で読み、開く要求にも所属を付けること
+// - 「Preview」と「Open」のラベル切り替え（HTML / Markdown / 画像 / managed / published などの組み合わせ）
+// - ホスト（埋め込み側）の filterArtifact による表示絞り込み、ワークスペースのコンテキストが無い環境での描画
+// 純粋なヘルパー関数のテストは TurnOutputs.test.ts 側にある。
+
+// 【補足】vi.hoisted() で作ったモックは、vi.mock() のファクトリ（import より先に実行される）から参照できる。
+// readFileBytes / stat は主ワークスペース（/primary）用、secondary* は副ワークスペース用のモック。
+// workspaceByCwd は cwd から副ワークスペース用クライアントを引く関数のモック。
 const {
   readFileBytes,
   stat,
@@ -22,10 +33,13 @@ const {
   workspaceByCwd: vi.fn(),
 }));
 
+// 【補足】enabled を false にすると「WorkspaceRuntime のコンテキストが無い」状態（useOptionalWorkspaceRuntime が undefined）を再現できる。
 const workspaceRuntimeMock = vi.hoisted(() => ({
   enabled: true,
 }));
 
+// 【補足】ワークスペースのランタイムを差し替える。主（/primary）と副（/secondary）の 2 つの信頼済み
+// ワークスペースがあることを capabilities で広告し、TurnOutputs が workspaceCwd から所属ワークスペースを解決できるようにする。
 vi.mock('../../utils/workspace-context.js', () => ({
   useOptionalWorkspaceRuntime: () =>
     workspaceRuntimeMock.enabled
@@ -53,15 +67,22 @@ vi.mock('../../utils/workspace-context.js', () => ({
       : undefined,
 }));
 
+// 【補足】モック定義の後で動的 import（トップレベル await）することで、モック適用済みのモジュールを読み込む。
+// styles は CSS Modules のクラス名対応表で、クラス名の付与を検証するテストで使う。
 const { TurnOutputs } = await import('./TurnOutputs');
 const styles = (await import('./TurnOutputs.module.css')).default;
 
+// 【補足】React に「act() を使うテスト環境である」と伝えるフラグ。無いと act 関連の警告が出る。
 (
   globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }
 ).IS_REACT_ACT_ENVIRONMENT = true;
 
+// 【補足】ダウンロード時に URL.createObjectURL へ渡された Blob を記録し、保存内容や MIME タイプを検証するための配列。
 const createdBlobs: Blob[] = [];
 
+// 【補足】各テストの前に、ファイル読み出し API の既定の応答を用意する。主は 'abc'（3 バイト）、副は 'secondary'（9 バイト）。
+// readFileBytes は base64 で内容を返す API なので btoa でエンコードしている。
+// jsdom には URL.createObjectURL / revokeObjectURL が無いため、defineProperty で偽物を差し込む。
 beforeEach(() => {
   createdBlobs.length = 0;
   stat.mockResolvedValue({ sizeBytes: 3, modifiedMs: 1 });
@@ -96,6 +117,7 @@ beforeEach(() => {
   });
 });
 
+// 【補足】DOM を空にし、spy を元に戻し、モックの呼び出し履歴と応答をリセットしてテスト間の影響を無くす。
 afterEach(() => {
   document.body.replaceChildren();
   vi.restoreAllMocks();
@@ -108,6 +130,8 @@ afterEach(() => {
 });
 
 describe('TurnOutputs artifact downloads', () => {
+  // 【補足】ワークスペース保存の成果物は、kind に関係なく status が available / changed なら Download ボタンを出すこと。
+  // 10 種類 × 2 状態 = 20 件を渡し、折りたたみ時は先頭 3 件分だけ、「more artifacts」で展開すると全件分のボタンが出ることも確認する。
   it('shows Download for available and changed workspace artifact kinds', () => {
     const kinds = [
       'file',
@@ -178,6 +202,10 @@ describe('TurnOutputs artifact downloads', () => {
     act(() => root.unmount());
   });
 
+  // 【補足】changed（記録後に変更された）成果物のダウンロードでは、記録時のサイズ情報（metadata の 2 バイト）ではなく
+  // 現在のファイルを stat → readFileBytes（256 KiB ずつ）で読み出して保存すること。
+  // 保存ファイル名はパスの末尾（report.pdf）、Blob の MIME は成果物の mimeType、内容は読み出した 'abc' になることを確認する。
+  // <a>.click() は jsdom でナビゲーションしないよう spy で無効化し、呼ばれた回数と download 属性だけ確認している。
   it('downloads current changed workspace bytes with the artifact basename', async () => {
     const click = vi
       .spyOn(HTMLAnchorElement.prototype, 'click')
@@ -241,6 +269,9 @@ describe('TurnOutputs artifact downloads', () => {
     act(() => root.unmount());
   });
 
+  // 【補足】副ワークスペース（/secondary）の成果物は workspaceByCwd('/secondary') で得た専用クライアント経由で読み、
+  // 主ワークスペースの readFileBytes を使わないこと（別ワークスペースのファイルを誤って読まないための境界）。
+  // StrictMode で包み、開発時の二重実行（effect の再実行）があってもダウンロードが 1 回だけになることも確認する。
   it('routes a secondary workspace download through its qualified client', async () => {
     const click = vi
       .spyOn(HTMLAnchorElement.prototype, 'click')
@@ -296,6 +327,7 @@ describe('TurnOutputs artifact downloads', () => {
     act(() => root.unmount());
   });
 
+  // 【補足】workspaceCwd が既知のワークスペースに解決できない場合、Download を出さず、主ワークスペースへフォールバックして読むこともしないこと。
   it('hides Download when the artifact workspace cannot be resolved', () => {
     workspaceByCwd.mockReturnValue(undefined);
     const container = document.createElement('div');
@@ -339,6 +371,9 @@ describe('TurnOutputs artifact downloads', () => {
     act(() => root.unmount());
   });
 
+  // 【補足】副ワークスペースのターンで、差分レビュー・成果物・スケジュールタスクの各カードを押したとき、
+  // onOpenRequest に渡す要求すべてに workspaceCwd と workspaceId（所属ワークスペース）が付くこと。
+  // スケジュールタスク自体にも workspaceId が付与される。右パネルが正しいワークスペースで開くために必要。
   it('stamps secondary ownership onto every panel open request', () => {
     const onOpenRequest = vi.fn();
     const artifact = {
@@ -434,6 +469,9 @@ describe('TurnOutputs artifact downloads', () => {
     act(() => root.unmount());
   });
 
+  // 【補足】ダウンロード中はボタンを無効化して「Downloading」表示にし、二度押ししても stat は 1 回しか呼ばれないこと。
+  // stat を手動で reject させて失敗させると、ボタンが再度有効になり、onError（トースト表示用コールバック）に
+  // 「Download failed: read denied」が渡ることを確認する。rejectStat は Promise を外から失敗させるための関数。
   it('disables repeated downloads and reports failures through the toast callback', async () => {
     let rejectStat: ((error: Error) => void) | undefined;
     stat.mockReturnValue(
@@ -496,6 +534,8 @@ describe('TurnOutputs artifact downloads', () => {
     act(() => root.unmount());
   });
 
+  // 【補足】Download を出すのはワークスペース保存・利用可能・パスありの成果物だけ。
+  // managed 保存、pending / missing 状態、workspacePath 無しの成果物には出さない（5 件中 1 件だけ）ことを確認する。
   it('does not show Download for managed, unavailable, or pathless artifacts', () => {
     const artifacts = [
       {
@@ -576,6 +616,9 @@ describe('TurnOutputs artifact downloads', () => {
     act(() => root.unmount());
   });
 
+  // 【補足】読み出し中にカードがアンマウントされた場合、後から読み出しが完了しても保存（<a>.click()）を行わないこと。
+  // readFileBytes の Promise を保留しておき、アンマウント後に resolve させて確認する。
+  // `await Promise.resolve()` を重ねるのは、非同期処理のマイクロタスクを数段進めるため。
   it('cancels the read and skips the save when the card unmounts mid-download', async () => {
     const click = vi
       .spyOn(HTMLAnchorElement.prototype, 'click')
@@ -642,6 +685,9 @@ describe('TurnOutputs artifact downloads', () => {
     expect(click).not.toHaveBeenCalled();
   });
 
+  // 【補足】ファイルが見つからない（missing）成果物の Open ボタンは無効化され、押しても onOpenArtifact が呼ばれないこと。
+  // パスは本文に表示せず、親要素の title（ツールチップ）にだけ「File not found in the workspace · パス」として出す。
+  // 無効化されたボタンはツールチップが出ないため、親要素に title を付けていると考えられる【推測】。
   it('disables Open for a missing workspace artifact without showing its path', () => {
     const onOpenArtifact = vi.fn();
     const container = document.createElement('div');
@@ -691,6 +737,8 @@ describe('TurnOutputs artifact downloads', () => {
     act(() => root.unmount());
   });
 
+  // 【補足】描画可能な HTML 成果物のボタンは「Open」ではなく目のアイコン付きの「Preview」になり、
+  // 押すと kind: 'artifact' の開く要求（右パネルのプレビュータブ）が出ること。
   it('labels a rendered HTML artifact Preview and opens the preview tab', () => {
     const onOpenRequest = vi.fn();
     const onOpenArtifact = vi.fn();
@@ -733,6 +781,7 @@ describe('TurnOutputs artifact downloads', () => {
     expect(preview).toBeDefined();
     expect(preview?.disabled).toBe(false);
     // The rendered action carries the eye icon, not the external-link icon.
+    // 描画できる成果物のボタンには、外部リンクのアイコンではなく目のアイコンが付く。
     expect(preview?.querySelector('svg.lucide-eye')).not.toBeNull();
     expect(
       preview?.querySelector('svg.lucide-square-arrow-out-up-right'),
@@ -752,6 +801,7 @@ describe('TurnOutputs artifact downloads', () => {
     act(() => root.unmount());
   });
 
+  // 【補足】CSV のように描画対象でない成果物は「Open」のままで、「Preview」は出さないこと。
   it('keeps Open for a non-rendered artifact', () => {
     const container = document.createElement('div');
     document.body.appendChild(container);
@@ -794,11 +844,15 @@ describe('TurnOutputs artifact downloads', () => {
     act(() => root.unmount());
   });
 
+  // 【補足】.md / .markdown の成果物も「Preview」ラベルになることを、拡張子ごとにパラメータ化して確認する。
   it.each(['notes.md', 'notes.markdown'])(
     'labels a rendered Markdown artifact Preview (%s)',
     (workspacePath) => {
       // Markdown reaches `rendered` only through isRenderedFilePath, so pin the
       // label itself: dropping .md/.markdown from that predicate must red this.
+      // 日本語
+      // Markdown が「描画可能」と判定される経路は isRenderedFilePath だけなので、ラベルそのものを固定して検証する。
+      // その判定から .md/.markdown を外したら、このテストが失敗（red）しなければならない。
       const container = document.createElement('div');
       document.body.appendChild(container);
       const root = createRoot(container);
@@ -843,6 +897,7 @@ describe('TurnOutputs artifact downloads', () => {
     },
   );
 
+  // 【補足】HTML でもファイルが missing なら Preview ボタンは無効化され、押しても開く要求が出ないこと。
   it('disables Preview for a missing HTML artifact', () => {
     const onOpenRequest = vi.fn();
     const container = document.createElement('div');
@@ -887,6 +942,7 @@ describe('TurnOutputs artifact downloads', () => {
     act(() => root.unmount());
   });
 
+  // 【補足】言語を zh-CN にすると Preview ラベルが中国語（预览）に翻訳されること（i18n の確認）。
   it('labels a rendered HTML artifact Preview in zh-CN', () => {
     const container = document.createElement('div');
     document.body.appendChild(container);
@@ -929,9 +985,13 @@ describe('TurnOutputs artifact downloads', () => {
     act(() => root.unmount());
   });
 
+  // 【補足】拡張子の無いパスでも MIME が image/png なら画像として「Preview」になること。
   it('labels an image artifact identified by mime alone Preview', () => {
     // The panel renders an image/* mime even when the path has no extension;
     // the card must agree rather than fall back to Open.
+    // 日本語
+    // パネルは、パスに拡張子が無くても MIME が image/* なら画像を描画する。
+    // カード側もそれと一致させ、「Open」にフォールバックしてはならない。
     const container = document.createElement('div');
     document.body.appendChild(container);
     const root = createRoot(container);
@@ -974,9 +1034,13 @@ describe('TurnOutputs artifact downloads', () => {
     act(() => root.unmount());
   });
 
+  // 【補足】MIME に charset パラメータが付いた HTML でも「Preview」になること。
   it('labels an HTML artifact with a charset mime parameter Preview', () => {
     // text/html; charset=utf-8 normalises to text/html, which the panel
     // renders; the card must not keep Open on the raw parameterised string.
+    // 日本語
+    // text/html; charset=utf-8 は text/html に正規化され、パネルはそれを描画する。
+    // パラメータ付きの生の文字列のせいで、カードが「Open」のままになってはならない。
     const container = document.createElement('div');
     document.body.appendChild(container);
     const root = createRoot(container);
@@ -1019,10 +1083,15 @@ describe('TurnOutputs artifact downloads', () => {
     act(() => root.unmount());
   });
 
+  // 【補足】外部 URL 保存の画像は、パネルで中身を描画しないので「Open」のままであること。
   it('keeps Open for an external-URL image that only shows metadata', () => {
     // record_artifact accepts an image with a url and no workspace path, which
     // lands as storage:'external_url'. The panel shows metadata and an Open
     // link for it (no rendered preview), so the card must not promise Preview.
+    // 日本語
+    // record_artifact ツールは、url があってワークスペースパスの無い画像も受け付け、それは storage:'external_url' として記録される。
+    // パネルはそれに対してメタデータと「Open」リンクを表示するだけ（描画プレビューは無い）なので、
+    // カードが「Preview」を約束してはならない。
     const container = document.createElement('div');
     document.body.appendChild(container);
     const root = createRoot(container);
@@ -1065,10 +1134,16 @@ describe('TurnOutputs artifact downloads', () => {
     act(() => root.unmount());
   });
 
+  // 【補足】managed 保存の画像は、既定のパネルではメタデータしか表示できないので「Open」のままであること。
+  // 開く要求には managedId が含まれることも確認する。
   it('keeps Open for a managed artifact that only shows metadata', () => {
     // record_artifact accepts {kind:'image', managedId, mimeType} which lands as
     // storage:'managed'. The default panel shows only metadata and the managed
     // ID (no content), so the card must not promise Preview without a host.
+    // 日本語
+    // record_artifact は {kind:'image', managedId, mimeType} を受け付け、それは storage:'managed' として記録される。
+    // 既定のパネルはメタデータと managed ID しか表示しない（中身は出さない）ので、
+    // ホストが描画を引き受けていない限り、カードが「Preview」を約束してはならない。
     const onOpenRequest = vi.fn();
     const container = document.createElement('div');
     document.body.appendChild(container);
@@ -1114,6 +1189,7 @@ describe('TurnOutputs artifact downloads', () => {
     ).toBeUndefined();
 
     // The open path is unchanged: still a plain artifact panel request.
+    // 開く経路は変わらず、通常の成果物パネルへの要求のままである。
     act(() => open?.click());
     expect(onOpenRequest).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -1126,9 +1202,14 @@ describe('TurnOutputs artifact downloads', () => {
     act(() => root.unmount());
   });
 
+  // 【補足】ホストが hostOwnsArtifactPreview: true（成果物プレビューを自前で描画する）を宣言した場合は、
+  // managed 保存の画像でも「Preview」になること。WebShellCustomizationProvider でホスト設定を注入している。
   it('labels a managed artifact Preview when the host claims the preview', () => {
     // An embedding host that claims right-panel opens may render the managed
     // artifact itself, so Preview is truthful in that case.
+    // 日本語
+    // 右パネルで開く処理を引き受ける埋め込みホストは、managed 成果物を自前で描画できるので、
+    // その場合は「Preview」と表示しても嘘にならない。
     const container = document.createElement('div');
     document.body.appendChild(container);
     const root = createRoot(container);
@@ -1177,6 +1258,8 @@ describe('TurnOutputs artifact downloads', () => {
     act(() => root.unmount());
   });
 
+  // 【補足】published（公開済み）成果物は、metadata.artifactType が web_preview_snapshot（保存済みスナップショット）のときだけ「Preview」、
+  // それ以外は URL のスキーム（file: / https:）に関係なく「Open」になることをパラメータ化して確認する。
   it.each([
     ['file:///tmp/diagram.html', false, 'Open'],
     ['file:///tmp/diagram.html', true, 'Preview'],
@@ -1189,6 +1272,10 @@ describe('TurnOutputs artifact downloads', () => {
       // tab also needs the webPreview panel and an accepted URL, which the
       // card cannot verify, so any other publication keeps Open regardless
       // of its URL scheme.
+      // 日本語
+      // 「Preview」を約束できるのは、保存済みの Web プレビューのスナップショットだけである。
+      // ライブプレビューのタブには webPreview パネルと受け入れ可能な URL も必要だが、カードからはそれを確認できない。
+      // そのため、それ以外の公開物は URL のスキームに関係なく「Open」のままにする。
       const container = document.createElement('div');
       document.body.appendChild(container);
       const root = createRoot(container);
@@ -1238,6 +1325,8 @@ describe('TurnOutputs artifact downloads', () => {
     },
   );
 
+  // 【補足】status が changed の成果物だけに「Modified since recorded（記録後に変更あり）」の注記を付けること。
+  // available の成果物には付かないことを、メタ情報要素（styles.artifactMeta）の並びで確認する。
   it('marks only changed workspace artifacts as modified since recorded', () => {
     const container = document.createElement('div');
     document.body.appendChild(container);
@@ -1280,6 +1369,10 @@ describe('TurnOutputs artifact downloads', () => {
     act(() => root.unmount());
   });
 
+  // 【補足】リンク成果物は右パネルではなく外部オープナーで開くこと。
+  // window.__TAURI__ を偽装してデスクトップアプリ（Tauri）環境を再現し、クリックで plugin:opener|open_url が呼ばれることを確認する。
+  // <a> には target="_blank" と rel="noopener noreferrer"（開いた先のページから元ページを操作させないための安全策）が付く。
+  // onOpenRequest / onOpenArtifact（パネルで開く経路）は呼ばれないこと。
   it('opens a recorded link through the external opener instead of the panel', () => {
     const invoke = vi.fn().mockResolvedValue(undefined);
     (window as { __TAURI__?: unknown }).__TAURI__ = { core: { invoke } };
@@ -1317,6 +1410,7 @@ describe('TurnOutputs artifact downloads', () => {
     });
 
     // The card keeps a single control: the address it opens.
+    // カードの操作要素は 1 つだけ（開く先のアドレスへのリンク）にする。
     expect(container.querySelectorAll('button, a')).toHaveLength(1);
     const link = container.querySelector('a');
     expect(link?.textContent?.trim()).toBe('Open');
@@ -1341,6 +1435,9 @@ describe('TurnOutputs artifact downloads', () => {
     delete (window as { __TAURI__?: unknown }).__TAURI__;
   });
 
+  // 【補足】ワークスペースのファイル成果物はタイトル（title）ではなくファイル名（パスの末尾）で表示し、
+  // ツールチップ・Download の title・開く要求の title にもファイル名を使うこと。
+  // 一方、リンク成果物はファイル名が無いので title（Table details）をそのまま表示する。中国語を含む名前でも崩れないことを確認する。
   it('shows a workspace file by its filename and keeps a link title', () => {
     const onOpenRequest = vi.fn();
     const container = document.createElement('div');
@@ -1413,6 +1510,8 @@ describe('TurnOutputs artifact downloads', () => {
     act(() => root.unmount());
   });
 
+  // 【補足】成果物名には省略表示（…）用の CSS クラス（styles.artifactTitle）を付けるが、
+  // スケジュールタスクのタイトルには付けず全文表示すること。CSS Modules のクラス名で判定している。
   it('ellipsizes artifact names without clamping scheduled-task titles', () => {
     const taskTitle =
       'Daily dependency audit and summary post for the platform team';
@@ -1472,6 +1571,9 @@ describe('TurnOutputs artifact downloads', () => {
 });
 
 describe('host artifact visibility', () => {
+  // 【補足】ホストの filterArtifact で非表示にした成果物を除いてから件数を数えること（6 件中 4 件表示対象 → 3 件 + 「1 more」）。
+  // filterArtifact には turnId / sourceSessionId の文脈が渡ること、フィルターを差し替えると表示が更新されること、
+  // 元の配列を変更しないこと（Object.freeze で凍結し、structuredClone のコピーと比較）を確認する。
   it('filters before counting and updates without mutating the source artifacts', () => {
     const artifacts = Array.from({ length: 6 }, (_, i) => ({
       id: `a${i}`,
@@ -1531,6 +1633,8 @@ describe('host artifact visibility', () => {
     act(() => root.unmount());
   });
 
+  // 【補足】WorkspaceRuntime のコンテキストが無い環境（埋め込み先などで Provider が無い場合）でも例外を出さずに成果物を描画できること。
+  // try/finally で、テスト失敗時もモックのフラグを元に戻す。
   it('renders artifacts safely when no WorkspaceRuntimeContext provider is mounted', () => {
     workspaceRuntimeMock.enabled = false;
     const container = document.createElement('div');

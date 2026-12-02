@@ -50,6 +50,7 @@ import {
 // - MAX_*_CONTEXT_CHARS / MAX_COMMENT_CHARS: エージェントに渡す文書・ToDo の文脈や、コメント返信の最大文字数
 // - MAX_PROCESSED_ITEMS: 処理済みメッセージ ID を覚えておく件数（重複処理防止。古いものから捨てる）
 // - MAX_REPLAY_CONVERSATIONS: 保留メッセージの再処理で同時に扱う会話数の上限
+//   （送信待ち返信を 1 回のポーリングで再送する件数の上限にも使われる）
 const MAX_DOCUMENT_CONTEXT_CHARS = 12_000;
 const MAX_TODO_CONTEXT_CHARS = 12_000;
 const MAX_COMMENT_CHARS = 4_000;
@@ -786,7 +787,8 @@ export class DwsChannel extends PollingChannelBase<DwsCursor> {
   // 【補足】コンストラクタの流れ:
   // 1. DWS 固有の設定（profile・リアクション・引用返信・ToDo 監視）を検証する。profile はカンマ区切りの
   //    複数指定を禁止する（1 つのログインプロファイルだけを使うため）
-  // 2. 購読する IM 購読元を決める。グループで「メンション不要」が全体設定なら全グループ（group-all）、
+  // 2. 購読する IM 購読元を決める。groupPolicy が disabled / allowlist でなく、'*'（全グループ既定）で
+  //    「メンション不要」なら全グループ（group-all）、
   //    そうでなければ「メンション不要」なグループだけを個別購読し、常に @メッセージ（at）も購読する
   // 3. approvalMode（ツール実行の承認方式）を default / plan / yolo に限定し、未指定なら default
   // 4. チャネルポリシーを含むシステム指示を config.instructions に入れてから super() を呼ぶ

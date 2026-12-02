@@ -97,7 +97,7 @@ export interface SyncOutcome {
   /** A background fix whose session ended before its round went on: its
    * marker is gone, and the round discards what the worktree holds. */
   // 周期が続行する前にセッションが終了したバックグラウンド修正。
-  // マーカーを取り除き、周期が作業ツリーの内容を破棄する。
+  // そのマーカーは削除済みで、周期は作業ツリーの内容を破棄する。
   abandonedFix?: { startedAt: string | null };
 }
 
@@ -545,7 +545,7 @@ interface Alignment {
 // チェックアウト済みのサブモジュールを、上位作業ツリーの先端が記録したコミットにそろえて片付ける。
 // 未展開のものまで処理すると参照先のない gitfile ができ、作業ツリーを読めなくなるため対象外。
 // foreach は一覧取得だけに使う。
-// そこで子プロセスを起動すると最上位の git が時間切れで終了した後もサブモジュールを変更し続けてしまう。
+// foreach が子プロセスを起動すると、最上位の git を終了させる時間切れの後も生き残り、ヘルパーが戻った後もサブモジュールを変更し続けてしまう。
 // 不足するコミットは git のサブモジュール用プロトコルポリシーの下で、自身のリモートからフェッチする。
 function alignSubmodules(
   repository: string,
@@ -565,7 +565,7 @@ function alignSubmodules(
 }
 
 // 【補足】alignSubmodules() から再帰的に呼ばれ、1 階層ずつサブモジュールを記録どおりのコミットへリセットする。
-// depth は入れ子の深さで、8 を超えたら打ち切る（循環や極端な入れ子への防御）。
+// depth は入れ子の深さで、8 を超えたら打ち切る（【推測】循環や極端な入れ子への防御）。
 // 各サブモジュールについて: 自分の管理下か確認 → 不足コミットをフェッチ → 作業を守る指定なら残す →
 // in-place なら無視対象ファイルとの衝突を確認 → reset --hard と clean → 次の階層へ。
 function alignLevel(
@@ -661,7 +661,7 @@ function alignLevel(
  * repository's branch, or write to that tree.
  */
 // dir が作業ツリー内にチェックアウトされた独自のリポジトリを持つサブモジュールかを確かめる。
-// 通常のディレクトリで git -C を使うと親リポジトリを見つけるし、Git の参照や core.worktree が別の場所を指せばリセットが別のブランチやツリーを変更してしまう。
+// 通常のディレクトリで git -C を使うと外側の親リポジトリを見つけてしまうし、.git ファイルが別のリポジトリを指していたり core.worktree が別のツリーを指していたりすれば、リセットがそのリポジトリのブランチを動かしたり、そのツリーに書き込んだりしてしまう。
 function isOwnSubmodule(
   dir: string,
   root: string,
@@ -708,7 +708,7 @@ function submoduleCollisionReason(collisions: string[]): string {
 // サブモジュールの無視対象のうち、移動先の追跡パスで上書きされるものを調べる。
 // 同一パスに加え、無視したディレクトリがファイルになる場合や、無視したファイルの下をディレクトリとして追跡する場合も含む。
 // 両方の一覧を NUL 区切りで読み、C 形式の引用で照合結果が変わらないようにする。
-// 比較にはサブモジュールの core.ignorecase を反映する。
+// 比較にはサブモジュールの core.ignorecase を反映する（大文字小文字を区別しないファイルシステムでは、表記の違う名前も同じパスとみなす）。
 // どちらかの一覧を読めなければ null を返し、呼び出し側は失われるものがないと推測せずリセットを拒否する。
 function ignoredCollisions(dir: string, sha: string): string[] | null {
   const decode = (buf: Buffer): string | null => {
@@ -750,7 +750,7 @@ function ignoredCollisions(dir: string, sha: string): string[] | null {
   // Git's own view of the filesystem: core.ignorecase is set where
   // differently cased names identify the same path. Folding more than git
   // does (Unicode case) only over-refuses, which is the safe direction.
-  // git のファイルシステムの扱いに合わせ、名前の大文字・小文字を同じパスとみなす環境では core.ignorecase を使う。
+  // git 自身のファイルシステム認識に従う。大文字・小文字だけが違う名前が同じパスを指す環境では core.ignorecase が設定されている。
   // Unicode のケース変換で git より多くのものを同一視しても、余分に拒否する安全側の誤判定にとどまる。
   const ignoreCase =
     gitOpt('-C', dir, 'config', '--bool', 'core.ignorecase') === 'true';

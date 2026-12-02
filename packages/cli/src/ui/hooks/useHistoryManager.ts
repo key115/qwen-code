@@ -8,7 +8,7 @@
 // 履歴項目の追加・更新・全消去・一括読み込み（セッション再開時）・指定項目以降の切り詰め・
 // 古い項目の圧縮（メモリ節約）を提供し、各項目に一意かつ単調増加する数値 ID を採番する。
 // ID は Ink の <Static> コンポーネントで React の key として使われるため、重複すると表示が壊れる。
-// 主な呼び出し元: ui/AppContainer.tsx、ui/opentui/opentui-host.ts。addItem は多数のフック
+// 主な呼び出し元: ui/AppContainer.tsx（OpenTUI 版の ui/opentui/opentui-host.ts は同じ挙動を独自に再実装し、型だけ参照）。addItem は多数のフック
 // （useDeleteCommand、useContextualTips、useExtensionUpdates など）に引数として渡される。
 // compactOldItems は ui/hooks/useMemoryMonitor.ts からメモリ逼迫時に呼ばれる。
 import { useState, useRef, useCallback, useMemo } from 'react';

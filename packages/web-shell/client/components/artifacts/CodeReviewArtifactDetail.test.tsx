@@ -6,11 +6,31 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { I18nProvider } from '../../i18n';
 import { CodeReviewArtifactDetail } from './CodeReviewArtifactDetail';
 
+// 【補足】このファイルの役割: CodeReviewArtifactDetail.tsx（CLI の /review が保存するコードレビュー
+// JSON 成果物を検証付きでパースし、判定・件数・指摘一覧を表示する右パネル用ビュー）の単体テスト。
+// 呼び出し元は ArtifactPanel.tsx の ArtifactDetail()。ワークスペース API（readWorkspaceFile など）は
+// テストごとにモックし、パスが .md ならレポート本文、それ以外なら JSON を返す形で再現する。
+// 検証の柱: CLI が書いた「権威ある」判定・件数をそのまま表示すること（再計算しない）、フィルター、
+// 証拠リンクの安全性、Markdown レポートの表示、壊れた/不正な JSON での fail closed（エラー表示）、
+// 成果物切替時の古い応答の破棄とフィルターのリセット、言語切替、デスクトップ（Tauri）でのリンクの開き方。
+
+// 【補足】React に act() 環境であることを伝えるフラグ。globalThis の型に無いプロパティなので
+// 型アサーションで型を広げてから代入している。
+
 (
   globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }
 ).IS_REACT_ACT_ENVIRONMENT = true;
 
+// 【補足】テスト中にマウントした React ルートを記録し、afterEach でまとめて片付ける。
 const mounted: Array<{ root: Root; container: HTMLElement }> = [];
+
+// 【補足】schemaVersion 1 のレビュー文書のフィクスチャ。
+// - verdict / counts は CLI が確定させた値で、counts は findings の件数（3 件）と意図的に一致させていない
+//   （total=14 など）。表示が findings から再計算されず、この値をそのまま使うことを検証するため。
+// - R1-1: Critical。witness（実行による証拠）、fixWitness（修正の受け入れ条件）、安全な URL と
+//   javascript: URL の assets、outcome（skipped とその理由）を持つ。
+// - R1-2: Suggestion。heldByMeasurement（計測により Critical から格下げされた）を持つ。
+// - R1-3: Nice to have。
 
 const reviewDocument = {
   schemaVersion: 1,
@@ -77,6 +97,8 @@ const reviewDocument = {
   markdownReportPath: '.qwen/reviews/pr-123.md',
 };
 
+// 【補足】JSON 本文 content・Markdown レポート report・表示言語を指定して描画する共通ヘルパー。
+// readWorkspaceFile は .md のパスならレポート、それ以外なら content を返す。
 function renderWith(
   content: string,
   report = '# Durable report',
@@ -107,6 +129,7 @@ function renderWith(
   return { actions, container };
 }
 
+// 【補足】マイクロタスク（Promise の解決）を 2 段進めて、非同期の読み込み結果を画面に反映させる。
 async function flush() {
   await act(async () => {
     await Promise.resolve();
@@ -123,6 +146,9 @@ afterEach(() => {
 });
 
 describe('CodeReviewArtifactDetail', () => {
+  // 【補足】判定行・件数（14Total / 9Critical など、findings からは算出できない値）をそのまま表示し、
+  // 各指摘の詳細（cappedBy の理由・source・失敗シナリオ・witness・修正案・fix witness・outcome と理由・
+  // ファイル位置・計測による格下げ）がすべて画面に出ることを確認する。
   it('renders authoritative verdict, counts and finding details without recomputing them', async () => {
     const { container } = renderWith(JSON.stringify(reviewDocument));
     await flush();
@@ -142,6 +168,10 @@ describe('CodeReviewArtifactDetail', () => {
     // The executed evidence is the field the witness rule exists to deliver
     // to the author; parsing it and dropping it from display was the measured
     // gap (PR 9065 review R1-3).
+    //
+    // 日本語
+    // 実行による証拠（witness）は、witness ルールが作者に届けるために存在するフィールドである。
+    // パースはしていたのに表示から落としていたことが、計測で判明した欠落だった（PR 9065 のレビュー R1-3）。
     expect(container.textContent).toContain('Witness');
     expect(container.textContent).toContain(
       'BASE: overwrote workspace B / PR: refused — probe flipped',
@@ -150,6 +180,11 @@ describe('CodeReviewArtifactDetail', () => {
     // The acceptance criterion the CLI records beside the suggested fix. It
     // round-tripped through the parser but was dropped from display, so a
     // fixer working from this viewer never saw what the fix owes (#9679).
+    //
+    // 日本語
+    // CLI が修正案の横に記録する受け入れ条件（fix witness）。パーサーは往復で保持していたが
+    // 表示から落ちていたため、このビューアを見て修正する人は、修正が満たすべき条件を
+    // 見ることができなかった（#9679）。
     expect(container.textContent).toContain('Fix witness');
     expect(container.textContent).toContain('goes red without the resolve');
     expect(container.textContent).toContain(
@@ -162,6 +197,8 @@ describe('CodeReviewArtifactDetail', () => {
     expect(container.textContent).toContain('src/panel.test.tsx');
   });
 
+  // 【補足】zh-CN（簡体字中国語）表示では、見出しやボタンなどの UI 部分（chrome）は翻訳されるが、
+  // 指摘の本文（CLI が書いた正規のデータ）は翻訳されず英語のまま表示されることを確認する。
   it('localizes the review chrome without translating canonical finding data', async () => {
     const { container } = renderWith(
       JSON.stringify(reviewDocument),
@@ -179,6 +216,9 @@ describe('CodeReviewArtifactDetail', () => {
     );
   });
 
+  // 【補足】重大度（Severity）セレクトで Suggestion に絞ると Critical の指摘は消えるが、上部の件数
+  // （9Critical）は変わらないこと、さらに確信度 high で絞ると該当なしのメッセージが出ることを確認する。
+  // select の value を書き換えて change イベントを送り、ユーザー操作を再現している。
   it('filters findings by severity and confidence while preserving authoritative counts', async () => {
     const { container } = renderWith(JSON.stringify(reviewDocument));
     await flush();
@@ -208,6 +248,8 @@ describe('CodeReviewArtifactDetail', () => {
     expect(container.textContent).toContain('No findings match these filters.');
   });
 
+  // 【補足】証拠（assets）のうち https の URL だけを新しいタブ（target=_blank、rel=noopener noreferrer）
+  // のリンクにし、javascript: URL はリンクにせず「(not linked)」付きの文字列として表示する（XSS 防止）。
   it('allows only safe evidence links', async () => {
     const { container } = renderWith(JSON.stringify(reviewDocument));
     await flush();
@@ -221,6 +263,8 @@ describe('CodeReviewArtifactDetail', () => {
     expect(container.textContent).toContain('javascript:alert(1) (not linked)');
   });
 
+  // 【補足】「Open Markdown report」ボタンで markdownReportPath のファイルをワークスペース API 経由で
+  // 読み込んで表示し、ブラウザで直接開く相対リンク（a[href]）は作らないことを確認する。
   it('opens the Markdown report through workspace actions', async () => {
     const { actions, container } = renderWith(JSON.stringify(reviewDocument));
     await flush();
@@ -243,6 +287,9 @@ describe('CodeReviewArtifactDetail', () => {
     ).toBeNull();
   });
 
+  // 【補足】競合状態のテスト。pr-123 でレポートを開いて読み込み待ちの間に pr-456 へ切り替え、
+  // その後で古いレポートの読み込みが完了しても、その内容（Stale report）を表示しないことを確認する。
+  // resolveReport に Promise の resolve 関数を保存しておき、完了のタイミングをテスト側で制御している。
   it('ignores a stale Markdown response after switching artifacts', async () => {
     let resolveReport:
       | ((value: { content: string; truncated: false }) => void)
@@ -321,6 +368,10 @@ describe('CodeReviewArtifactDetail', () => {
     expect(container.textContent).not.toContain('Stale report');
   });
 
+  // 【補足】不正な入力ごとに専用のエラーメッセージ（role="alert"）を出し、生の JSON をエディタ
+  // （.cm-editor）で表示するフォールバックもしない（fail closed）ことを確認する。
+  // ケース: JSON 構文エラー、未対応の schemaVersion、構造不正、レポートパスの親ディレクトリ参照（../）、
+  // 絶対パス、.md 以外、.qwen/reviews/ 以外の場所。パス検証はワークスペース外のファイル読み取りを防ぐため。
   it.each([
     ['malformed JSON', '{not-json', 'Malformed code review JSON'],
     [
@@ -375,6 +426,7 @@ describe('CodeReviewArtifactDetail', () => {
     expect(container.querySelector('.cm-editor')).toBeNull();
   });
 
+  // 【補足】別の成果物に切り替えると、重大度・確信度フィルターが 'all' に戻ることを確認する。
   it('resets filters when switching artifacts', async () => {
     const firstDocument = JSON.stringify(reviewDocument);
     const secondDocument = JSON.stringify({
@@ -434,6 +486,8 @@ describe('CodeReviewArtifactDetail', () => {
 
     // A filter left over from the previous artifact would show "no matches"
     // next to a nonzero total; the switch resets both filters instead.
+    // 日本語: 前の成果物のフィルターが残ると、合計が 0 でないのに「一致なし」と表示されてしまう。
+    // そのため切替時に両方のフィルターをリセットする。
     expect(container.textContent).toContain('PR #456');
     expect(
       container.querySelector<HTMLSelectElement>(
@@ -447,6 +501,8 @@ describe('CodeReviewArtifactDetail', () => {
     ).toBe('all');
   });
 
+  // 【補足】assetFiles（ワークスペース内の証拠ファイル）のうち画像は readFileBytes で読み込み、
+  // Blob URL を src とする <img> で表示する。画像以外（.txt）はパスの文字列のまま表示し、読み込まない。
   it('renders local assetFiles as workspace images and bare paths', async () => {
     const createdUrls: string[] = [];
     Object.defineProperty(URL, 'createObjectURL', {
@@ -508,10 +564,13 @@ describe('CodeReviewArtifactDetail', () => {
       expect.objectContaining({ offset: 0 }),
     );
     // A non-image assetFile stays a bare path and is never fetched.
+    // 日本語: 画像でない assetFile はパスのまま表示し、取得もしない。
     expect(container.textContent).toContain('.qwen/tmp/notes.txt');
     expect(actions.readFileBytes).toHaveBeenCalledTimes(1);
   });
 
+  // 【補足】JSON が壊れていてパースできない場合でも、JSON のパスから導出した .md レポート
+  // （pr-123.json → pr-123.md）を開くボタンを出し、レポートは読めるようにすることを確認する。
   it('offers the derived Markdown report when the artifact is invalid', async () => {
     const { actions, container } = renderWith('{not-json');
     await flush();
@@ -535,6 +594,8 @@ describe('CodeReviewArtifactDetail', () => {
     expect(container.textContent).toContain('Durable report');
   });
 
+  // 【補足】JSON の読み込みが上限で切り詰められた（truncated）場合も、エラー表示とともに
+  // 導出した Markdown レポートへの代替手段を提供する。
   it('offers the derived Markdown report when the artifact is truncated', async () => {
     const actions = {
       readWorkspaceFile: vi.fn((path: string) =>
@@ -574,6 +635,8 @@ describe('CodeReviewArtifactDetail', () => {
     expect(container.textContent).toContain('Durable report');
   });
 
+  // 【補足】表示言語を en → zh-CN に切り替えても、成果物を再読込せず（readWorkspaceFile は 1 回のまま）、
+  // 選択済みのフィルター（Critical）も保持されることを確認する（言語は表示だけの関心事）。
   it('does not re-read the artifact or reset filters on a language switch', async () => {
     const actions = {
       readWorkspaceFile: vi.fn().mockResolvedValue({
@@ -622,6 +685,7 @@ describe('CodeReviewArtifactDetail', () => {
     ).toBe('Critical');
   });
 
+  // 【補足】内容が完全な JSON でも truncated フラグが立っていれば信用せず、エラーにする（fail closed）。
   it('fails closed for truncated input', async () => {
     const actions = {
       readWorkspaceFile: vi.fn().mockResolvedValue({
@@ -650,6 +714,9 @@ describe('CodeReviewArtifactDetail', () => {
     );
   });
 
+  // 【補足】デスクトップ版（Tauri）では window.__TAURI__ が存在する。そのとき証拠リンクのクリックは
+  // ブラウザの既定動作を止め（defaultPrevented）、Tauri の opener プラグイン（plugin:opener|open_url）で
+  // OS の既定ブラウザに URL を開かせることを確認する。finally で __TAURI__ を消して他テストへの影響を防ぐ。
   it('routes evidence link clicks through the desktop opener', async () => {
     const invoke = vi.fn().mockResolvedValue(undefined);
     (window as { __TAURI__?: unknown }).__TAURI__ = { core: { invoke } };

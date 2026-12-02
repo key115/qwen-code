@@ -6,6 +6,16 @@ import { ThemeProvider } from '../../themeContext';
 import PierreFilePreview from './PierreFilePreview';
 import { ErrorBoundary } from '../ErrorBoundary';
 
+// 【補足】このファイルの役割: PierreFilePreview.tsx（@pierre/diffs を使ったソースファイルの
+// シンタックスハイライト付きプレビュー）の単体テスト。呼び出し元は ArtifactPanel.tsx。
+// 実ライブラリは仮想スクロールや Shiki によるハイライトを行い jsdom では動かせないため、
+// '@pierre/diffs' をまるごとモックし、生成・描画・後片付け・テーマ切替の呼び出しだけを記録して検証する。
+// 検証内容: (1) 初期化失敗時に後片付けしてから Error Boundary で再試行できること、
+// (2) テーマ変更ではビューを作り直さないこと、(3) ファイル変更では作り直し、巨大ファイルは 'text' 扱いになること。
+
+// 【補足】vi.hoisted() は vi.mock() より先に評価される値を作る。vi.mock() のファクトリは
+// ファイル先頭へ巻き上げ（hoist）られて import 前に実行されるため、通常の const は参照できない。
+
 const mocks = vi.hoisted(() => ({
   create: vi.fn(),
   render: vi.fn(),
@@ -13,6 +23,9 @@ const mocks = vi.hoisted(() => ({
   setThemeType: vi.fn(),
   virtualizerCleanUp: vi.fn(),
 }));
+// 【補足】@pierre/diffs のモック。言語判定は常に 'typescript'、Virtualizer は何もしない。
+// VirtualizedFile はコンストラクタ引数（オプション）を mocks.create に記録し、render / cleanUp /
+// setThemeType をモック関数に差し替えて呼び出し回数・引数を検証できるようにしている。
 vi.mock('@pierre/diffs', () => ({
   getFiletypeFromFileName: () => 'typescript',
   DIFFS_TAG_NAME: 'diffs-container',
@@ -30,6 +43,12 @@ vi.mock('@pierre/diffs', () => ({
   },
 }));
 
+// 【補足】render() が 1 回だけ例外を投げるようにし、次を確認する:
+// 1. 例外は ErrorBoundary に捕まりフォールバック（role="alert"）が表示される。
+// 2. 失敗時に VirtualizedFile と Virtualizer の両方の cleanUp が 1 回ずつ呼ばれる（リソースを残さない）。
+// 3. resetKeys を変えて再描画（ローカルな再試行）すると、プレビュー領域に子要素がちょうど 1 つだけある
+//    （失敗時の残骸が重複して残っていない）。
+// console.error は React がエラー境界で出すログを黙らせるためにスパイしている。
 it('cleans up a failed renderer initialization before a local retry', async () => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
   const log = vi.spyOn(console, 'error').mockImplementation(() => {});
@@ -70,6 +89,11 @@ it('cleans up a failed renderer initialization before a local retry', async () =
   }
 });
 
+// 【補足】ライト → ダークのテーマ変更で、VirtualizedFile を作り直さず（create・render は 1 回のまま、
+// cleanUp なし）setThemeType('dark') だけが呼ばれることを確認する。DOM 要素とスクロール位置
+// （scrollTop=123）がそのまま保たれる点が利用者にとっての要件。生成時オプション
+// （エラーハンドリング無効・1 行あたりのトークン化上限 10,000 文字）も合わせて固定している。
+// 最後にアンマウント時に cleanUp が呼ばれることも確認する。
 it('updates the theme without replacing the virtualized file or scroll position', async () => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
   const container = document.createElement('div');
@@ -115,6 +139,9 @@ it('updates the theme without replacing the virtualized file or scroll position'
   }
 });
 
+// 【補足】path / content が変わるとビューを作り直すこと、その際に現在のテーマ（dark）で生成することを確認する。
+// また 1 MiB（1024 * 1024 文字）を超える内容は性能対策で lang 'text'（ハイライトなし）に固定され、
+// 小さい内容に戻ると再び言語判定（'typescript'）が使われることを確認する。
 it('recreates changed files with the current shell theme and pins the character fallback', async () => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
   mocks.create.mockClear();

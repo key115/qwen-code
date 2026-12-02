@@ -347,6 +347,7 @@ function mountRootVerdict(cwd: string): {
   //   2. マーカー直前までを字句上のルートとし、上限（bound）までの祖先にシンボリック
   //      リンクがないか redirectedAncestor で走査（あれば refused）
   //   3. realpath で正規化し、コロンや UNC を含む表記なら unmountable、それ以外はルートを返す
+  //      （走査や realpath が例外を投げた場合は catch で refused）
   //   例: /repo/.qwen/tmp/review-pr-1/src → ルート /repo/.qwen/tmp
   const resolved = resolve(cwd);
   const marker = `${sep}${REVIEW_TMP_DIR}${sep}`;
@@ -1068,8 +1069,9 @@ function untrustedPointer(
  * あるかだけを判定する。形のチェックはしない: 形はツリーに属するもので、これはツリーでは
  * ないからだ。
  *
- * 【補足】呼び出し元: fetch-pr の古いツリー掃除の前、git.ts の captureLocalDiff の最初の
- * rev-parse の前（untrustedGitfile の docstring の一覧を参照）。`mountRoot` 引数は
+ * 【補足】呼び出し元: ../fetch-pr.ts（process.cwd() を対象に古いツリー掃除の前）と、
+ * ./git.ts の launchDirRefusal()（git ラッパーの各呼び出し前に起動ディレクトリを検査する。
+ * local-diff.ts の captureLocalDiff の rev-parse もこの経路を通る【推測】）。`mountRoot` 引数は
  * デフォルト引数付きで、テストからフィクスチャ用の関数を注入できる（Java のオーバーロードの
  * 代わりによく使う TypeScript の書き方）。
  */
@@ -1295,7 +1297,8 @@ export function untrustedGitfile(
     );
   }
   // 【補足】ここからはマウント内のツリー。`.git` が通常ファイル（gitfile）であることを
-  // lstat（リンクを辿らない stat）で確認し、ディレクトリやシンボリックリンクなら拒否する。
+  // lstat（リンクを辿らない stat）で確認し、存在しない・ディレクトリ・シンボリックリンク
+  // なら拒否する。その後 git に git dir を聞き、untrustedPointer で 3 つの問いを判定する。
   const dotGit = join(tree, '.git');
   let stat;
   try {
@@ -1551,7 +1554,8 @@ function outermostReviewTmpRoot(root: string): string {
  * パイプラインが所有するツリーの内側のリンク——プローブが置ける場所——である。
  *
  * 【補足】呼び出し元: 本ファイルの mountRootVerdict / untrustedPointer / worktreeResidue、
- * および ../cleanup.ts。
+ * および ../cleanup.ts、../fetch-pr.ts、../scratch-tree.ts、./git.ts、
+ * ../../autofix-pr/worktree.ts など多数。
  */
 export function redirectedAncestor(
   dir: string,
@@ -1625,8 +1629,8 @@ export function redirectedAncestor(
 /** Git invocations must resolve the tree they are given, not the caller shell's redirects. （git の呼び出しは、呼び出し元シェルのリダイレクトではなく、渡されたツリーを解決しなければならない） */
 // 【補足】このファイル内のほぼすべての spawnSync('git', ...) が `env: sanitizedGitEnv()` を
 // 渡す。process.env をコピー（`{ ...process.env }` はスプレッド構文による浅いコピー）し、
-// 上の 3 つのリストに該当する変数を大文字小文字を無視して削除し、置換オブジェクトと
-// grafts を無効化する変数を追加して返す。
+// 上の 3 つのリストと番号付きの GIT_CONFIG_KEY_n / GIT_CONFIG_VALUE_n に該当する変数を
+// 大文字小文字を無視して削除し、置換オブジェクトと grafts を無効化する変数を追加して返す。
 export function sanitizedGitEnv(): NodeJS.ProcessEnv {
   const env = { ...process.env };
   // Case-INSENSITIVE, because Windows env lookup is: `git_dir` and `Git_Dir`
@@ -2502,7 +2506,7 @@ export function checkoutFilterCommands(worktree: string): string[] {
  * 例外を投げない。`rmSync` はそれでも投げ得る（`force` は ENOENT は抑えるが EPERM/EBUSY は
  * 抑えない）——それが何を意味するかは呼び出し元が決める。
  *
- * 【補足】呼び出し元: ../base-tree.ts（再構築前の掃除）、../scratch-tree.ts、../test-efficacy.ts。
+ * 【補足】呼び出し元: ../base-tree.ts（buildBaseTree 内）、../scratch-tree.ts、../test-efficacy.ts。
  * 戻り値はスイープ（`git worktree remove`）の spawnSync 結果。シンボリックリンクだった場合は
  * git を呼ばないので undefined。
  */
@@ -4246,7 +4250,8 @@ export interface DependencyFarm {
  * されるので、どちらかではなくここに置いている。
  *
  * 【補足】処理の流れ:
- *   1. 依存ルートのワークスペースメンバー一覧を読み、依存ルート外へ出るもの・ルート自身を除外
+ *   1. 依存ルートのワークスペースメンバー一覧を読み、ルート自身に解決されるメンバーを除外
+ *      （ルートの外へ出るメンバーは除外せず、3 の段階で failed として数える）
  *   2. ルートの node_modules を farmNodeModules でミラー
  *   3. 使い捨てツリーに存在する各メンバーの node_modules もミラー
  *   4. `rebuild` 指定時は、ファームが所有しない node_modules を removeUnownedNodeModules で掃除

@@ -21,7 +21,7 @@ interface AuthInProgressProps {
 }
 
 // 【補足】onTimeout: タイムアウトした場合だけでなく、ユーザーが Esc / Ctrl+C でキャンセルした場合にも呼ばれる。
-// 呼び出し側は「認証待ちの中止」として扱う想定。
+// 【推測】呼び出し側は「認証待ちの中止」として扱う想定。
 export function AuthInProgress({
   onTimeout,
 }: AuthInProgressProps): React.JSX.Element {

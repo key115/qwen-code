@@ -37,8 +37,8 @@
 
 // 【補足】このファイルの役割: OpenTuiSlashGateway クラスと終了トークン正規化関数を提供する。
 // 主な利用元: start-opentui-ui.tsx（useMemo でゲートウェイを 1 つ生成）、opentui-app-shell.tsx
-// （プロンプト送信時に dispatch() / takesAsSlashCommand() を呼ぶ）、commands-dispatch.ts
-// （normalizeQuitSubmission を使う）。実際のコマンド処理は commands-dispatch.ts の OpenTuiSlashDispatcher。
+// （プロンプト送信時に normalizeQuitSubmission() / dispatch() / takesAsSlashCommand() を呼ぶ）、
+// commands-dispatch.ts（normalizeQuitSubmission を使う）。実際のコマンド処理は commands-dispatch.ts の OpenTuiSlashDispatcher。
 import { hasSlashCommandPathSeparator } from '../utils/commandUtils.js';
 import type {
   OpenTuiDispatchOutcome,

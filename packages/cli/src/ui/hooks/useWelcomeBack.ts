@@ -7,7 +7,7 @@
 // 【補足】このファイルの役割: 起動時に「おかえりなさい（Welcome Back）」ダイアログを出すかを判定し、
 // 前回の会話の続きから再開するか（continue）、新しく始めるか（restart）の選択を処理するフック。
 // 呼び出し元: ui/AppContainer.tsx の useWelcomeBack(config, handleFinalSubmit, buffer, settings.merged)。
-// 前回の要約は .qwen/PROJECT_SUMMARY.md（/summary コマンドで生成【推測】）で、情報取得や選択の永続化は
+// 前回の要約は .qwen/PROJECT_SUMMARY.md（/summary コマンド = ui/commands/summaryCommand.ts が生成）で、情報取得や選択の永続化は
 // core 側の getProjectSummaryInfo / getWelcomeBackState / saveWelcomeBackRestartChoice が担う。
 import { useState, useEffect, useCallback } from 'react';
 import {

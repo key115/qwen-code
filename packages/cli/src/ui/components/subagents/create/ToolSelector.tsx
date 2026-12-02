@@ -12,7 +12,8 @@
 //   packages/core/src/tools/tools.ts の enum）で分類して動的に作る:
 //     全ツール / 読み取り専用 / 読み取り+編集 / 読み取り+編集+実行
 // - onSelect に渡すのはツールの displayName の配列。空配列は「全ツール（MCP ツールを含む）」を意味する。
-//   Agent / Other 種別（MCP ツール等）はどの個別カテゴリにも入らず、「全ツール」でのみ使える。
+//   Agent / Other 種別（readOnlyHint の無い MCP ツール等。mcp-tool.ts 参照）はどの個別カテゴリにも入らず、
+//   「全ツール」でのみ使える。
 
 import { useState, useMemo, useEffect } from 'react';
 import { Box, Text } from 'ink';
@@ -208,6 +209,8 @@ export function ToolSelector({
     (cat) => cat.id === selectedCategory,
   );
 
+  // 【補足】下の JSX 内コメント（Show help information or tools for selected category）の訳:
+  // 選択中カテゴリの説明、またはそのカテゴリのツール一覧を表示する。
   return (
     <Box flexDirection="column" gap={1}>
       <Box flexDirection="column">
@@ -226,7 +229,7 @@ export function ToolSelector({
         />
       </Box>
 
-      {/* Show help information or tools for selected category （選択中カテゴリの説明、またはそのツール一覧を表示する） */}
+      {/* Show help information or tools for selected category */}
       {currentCategory && (
         <Box flexDirection="column">
           {currentCategory.id === 'all' ? (

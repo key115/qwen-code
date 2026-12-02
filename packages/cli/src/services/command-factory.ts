@@ -131,7 +131,7 @@ export function createSlashCommandFromDefinition(
   // This runs after file content has been safely injected.
   // 2. 引数とシェルの注入。
   // ファイル内容が安全に注入された後に実行する。
-  // 【補足】{{args}} の置換も ShellProcessor が担う（!{...} 内の引数はシェルエスケープされる【推測】）。
+  // 【補足】{{args}} の置換も ShellProcessor が担う（!{...} 内の {{args}} はシェルエスケープして埋め込まれる。prompt-processors/shellProcessor.ts 参照）。
   if (usesShellInjection || usesArgs) {
     processors.push(new ShellProcessor(baseCommandName));
   }

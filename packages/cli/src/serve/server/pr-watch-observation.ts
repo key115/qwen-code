@@ -109,10 +109,10 @@ export interface PrWatchDetection {
  * `PROMPT_IDEMPOTENCY_KEY_MAX_LENGTH` と一致させなければならない。配信時はキーに `:<group>` を
  * 付けて受け付ける（master §3/§4）ので、ベースキーは最長の接尾辞（`:untyped`）の分だけ余裕を残す。
  * そうしないと、上限近くのベースキーが接尾辞付きで上限を超え、拒否されてしまう。
- * 【補足】FAILING_CHECKS_IN_SUMMARY は CI 失敗の要約に載せるチェック名の最大数。
  */
 const TRANSITION_KEY_MAX_LENGTH = 200;
 const MAX_ROLE_GROUP_SUFFIX_LENGTH = ':untyped'.length;
+// 【補足】FAILING_CHECKS_IN_SUMMARY は CI 失敗の要約に載せるチェック名の最大数。
 const FAILING_CHECKS_IN_SUMMARY = 5;
 
 /**
@@ -386,7 +386,8 @@ export function detectPrTransitions(
   return { state, transitions: subscribed };
 }
 
-/** View cap per workspace sweep (master design §1). （ワークスペース 1 回の巡回（sweep）あたりの view 上限。GitHub API の消費を抑える） */
+/** View cap per workspace sweep (master design §1). （ワークスペース 1 回の巡回（sweep）あたりの view 上限） */
+// 【補足】GitHub API（gh 経由の呼び出し）の消費を抑えるための上限と思われる【推測】。
 export const PR_WATCH_VIEW_CAP = 30;
 
 /** Normalise a host for the allowed-host comparison: lowercase, no `www.`. （許可ホスト比較用にホストを正規化する：小文字化し `www.` を除去） */

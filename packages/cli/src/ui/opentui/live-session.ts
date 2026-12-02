@@ -529,7 +529,8 @@ function atMentionCardEvents(
  *
  * `events` は展開が辞退された場合でも読み込みカードを運ぶ。辞退は読み込み失敗の 1 通り
  * だけで、ink は展開前のテキストを送らずにその失敗を報告する。
- * 【補足】展開に成功した読み込みは、正規履歴用に tool_group アイテムとしても記録される。
+ * 【補足】読み込みカードが 1 枚でもあれば（成否を問わず）、それらのイベントすべてに同じ
+ * 正規履歴 ID の tool_group アイテムを紐づける（allocateCanonicalHistoryId() で採番）。
  */
 async function expandAtMentions(
   config: Config,
@@ -785,8 +786,8 @@ const MID_TURN_STEER_READ_TIMEOUT_MS = 10_000;
 // 【補足】resolveSteeredPromptParts() の戻り値。ステアリング入力を解決した結果を、
 // モデルへ送るパーツ・UI イベント・記録用データ・キューへ戻すものなどに分けて返す。
 interface SteeredPromptResolution {
-  declinedEvents: OpenTuiStreamEvent[];
   // 【補足】辞退された（送らない）メッセージについての通知イベント。
+  declinedEvents: OpenTuiStreamEvent[];
   /** User content for the model, segments joined by a blank line as ink joins them. （モデルへ送るユーザーコンテンツ。ink と同じく各セグメントを空行で連結したもの） */
   parts: Part[];
   /**
@@ -1484,7 +1485,8 @@ export async function* livePromptEvents(
           ...(carrier ? { steerInput: carrier } : {}),
         };
     // 【補足】initialTool: クライアント起点で最初にツールを直接実行する場合（モデルを介さない
-    // ツール呼び出し。例: 復元処理）。その場合は最初のモデル送信をスキップし、
+    // ツール呼び出し。例: スラッシュコマンドの schedule_tool 結果を受けた live-turn.ts の
+    // scheduleTool()）。その場合は最初のモデル送信をスキップし、
     // ツール要求を pending に積んで即座にツールカードを表示する。
     const initialTool =
       first && !options?.retry ? options?.toolCall : undefined;
@@ -2389,7 +2391,8 @@ export async function* livePromptEvents(
       return;
     }
     // 【補足】共有ループで、ファイナライザ（出力の切り詰め）が結果を短縮したツールを調べ、
-    // ファイル読み込みキャッシュやスキルの読み込み追跡をリセットする。
+    // ファイル読み込み系なら読み込みキャッシュに「履歴から追い出された」印を付け、
+    // スキル/exec ならスキルの読み込み追跡をクリアする。
     const sharedParts = new Map(
       (shared?.responses ?? []).map(({ callId, parts }) => [callId, parts]),
     );
@@ -2600,7 +2603,7 @@ export async function* livePromptEvents(
       (shared !== undefined && abort.aborted) ||
       (answeredOnly.length === 0 &&
         completed.every((call) => call.status === 'cancelled'));
-    // 【補足】ツール応答が次のモデルを指定した場合（modelOverride）、以降のターンで使う。
+    // 【補足】ツール応答が次のモデルを指定した場合（modelOverride）、このターンの以降の送信で使う。
     // ただし submit_prompt 由来の上書きや vision ブリッジの選択（末尾 '\0'）が優先される。
     if (!cancelled && !turnModel.inline && !turnModel.current?.endsWith('\0')) {
       for (const call of completed) {

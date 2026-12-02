@@ -3,6 +3,15 @@
  * Copyright 2026 Qwen Team
  * SPDX-License-Identifier: Apache-2.0
  */
+// 【補足】このファイルの役割: workspace-subscription.ts の registerWorkspaceSubscriptionRoutes() が登録する
+// Qwen Subscription 有効化ルート（POST /workspaces/:workspace/auth/subscription と
+// POST /auth/subscription/model）の単体テスト。
+// express アプリに実ルートを登録し、supertest で HTTP リクエストを送って以下を検証する:
+//   - 会員種別（plus/pro）チェック・モデルカタログ取得の失敗時のエラー変換（ステータス・code・Retry-After 情報）
+//   - settingsScope（'provider' / 'user' / 未指定）ごとの保存先ワークスペースとスコープ（User / Workspace）
+//   - 強制認証ポリシー（security.auth.enforcedType）による拒否、世代ガード（generationGuard）クローズ時の中断
+//   - 保存後のランタイム同期（syncModelProvidersRuntime / reloadModelProviders）の結果伝搬
+// 外部 API（QwenSubscriptionSession）と設定読み込み（loadSettings）はモックに置き換えている。
 import express from 'express';
 import request from 'supertest';
 import { homedir } from 'node:os';
@@ -17,6 +26,11 @@ import {
 } from '../workspace-registry.js';
 import { SettingScope } from '../../config/settings.js';
 
+// 【補足】vi.hoisted() は vi.mock() のファクトリより先に評価されるため、ファクトリ内から参照する
+// モック関数はここで作る（vi.mock はファイル先頭へ巻き上げられるので通常の const だと未初期化になる）。
+//   - userInfo: QwenSubscriptionSession.getUserInfo（会員種別の問い合わせ）
+//   - models: QwenSubscriptionSession.getModels（利用可能モデルのカタログ取得）
+//   - loadSettings: 設定ファイル読み込み（テストごとに設定内容を差し替える）
 const mocks = vi.hoisted(() => ({
   userInfo: vi.fn(),
   models: vi.fn(),
@@ -28,10 +42,15 @@ vi.mock('@qwen-code/qwen-code-core/qwen/subscription-session.js', () => ({
     getModels = mocks.models;
   },
 }));
+// 【補足】settings.js は SettingScope などの実体を残し（original() で本物を取り込む）、
+// loadSettings だけモックに差し替える部分モック。
 vi.mock('../../config/settings.js', async (original) => ({
   ...(await original<typeof import('../../config/settings.js')>()),
   loadSettings: mocks.loadSettings,
 }));
+// 【補足】各テスト前の初期状態: DEV 環境変数を消し（開発モードの特例を無効化）、
+// 会員種別は 'pro'、モデルカタログは ['qwen3.8-max']、設定は「信頼済み・ワークスペース設定有効・
+// ポリシーなし」にリセットする。個々のテストはここから必要な部分だけ上書きする。
 beforeEach(() => {
   vi.stubEnv('DEV', false);
   delete process.env['DEV'];
@@ -48,6 +67,13 @@ beforeEach(() => {
   });
 });
 afterEach(() => vi.unstubAllEnvs());
+// 【補足】テスト用の express アプリを組み立てるヘルパー。
+// ワークスペースレジストリに primary（'/primary'）と secondary（'/secondary'、trusted は引数で切替）の
+// 2 ランタイムを登録する。ランタイムは必要なプロパティだけを持つ偽オブジェクトを
+// `as unknown as WorkspaceRuntime` で型を合わせている（Java のダウンキャストに近い強制変換）。
+// persistSettings は本番同様に「writes が関数なら最新設定（fresh）を渡して評価」してから
+// モック persistSettings に渡すので、テストでは最終的な書き込み内容を検証できる。
+// mutate は認可ミドルウェアを素通しにしている。戻り値で各モック・ガードをテスト側に返す。
 function setup(trusted = true) {
   const guard = createWorkspaceGenerationGuard();
   const primaryGuard = createWorkspaceGenerationGuard();
@@ -106,6 +132,9 @@ function setup(trusted = true) {
     syncModelProvidersRuntime,
   };
 }
+// 【補足】X-Qwen-Client-Id にブリッジ未登録のクライアント ID を付けた場合、外部 API 呼び出し（getUserInfo）や
+// 設定保存より前に 400 invalid_client_id で拒否されることを検証する。
+// 不正なクライアントからの要求で副作用（アカウント問い合わせ・設定書き換え）が起きないことの確認。
 it('rejects an unregistered first-login client ID before account activation', async () => {
   const { app, persistSettings, reloadModelProviders } = setup();
   const response = await request(app)
@@ -119,6 +148,11 @@ it('rejects an unregistered first-login client ID before account activation', as
   expect(reloadModelProviders).not.toHaveBeenCalled();
 });
 
+// 【補足】getUserInfo / getModels が SubscriptionOAuthError を投げたとき、その情報（code・message・
+// 上流ステータス・失敗段階 stage・retryAfterMs）がレスポンスにそのまま保たれることを検証する。
+// 各行は [失敗させる操作, stage, code, 上流ステータス, message]。
+// 上流ステータスが 400 未満（例: 200 の invalid_response）なら 502 に置き換わり、stage 未指定なら 'models' になる。
+// クライアント（Desktop/VS Code）が「再ログインが必要」「待ってから再試行」などを判別できるようにするため。
 it.each([
   ['userinfo', 'refresh', 'invalid_grant', 400, 'Your session has expired.'],
   [
@@ -158,6 +192,16 @@ it.each([
   },
 );
 
+// 【補足】settingsScope ごとの保存先を検証する表駆動テスト。各行は
+// [ラベル, primary 側のワークスペース設定 project, リクエストの settingsScope, 期待される保存スコープ]。
+//   - 'provider': primary（'/primary'）の設定に保存。スコープは getPersistScopeForModelSelection() の判定
+//     （ワークスペース設定に modelProviders があれば Workspace、無ければ User）に従う。
+//     保存後は syncModelProvidersRuntime で同期し、secondary の reloadModelProviders は呼ばない。
+//   - 'user': secondary のパス基準で User スコープへ保存し、secondary ランタイムを再読込する。
+//   - 未指定（legacy）: secondary の Workspace スコープへ保存する（従来の挙動）。
+// loadSettings のモックは、'provider' のときだけ primary と secondary で異なる設定を返し、
+// 判定が「primary 側の設定」で行われることを確かめている（secondary 側の設定は逆の結果になるようにしてある）。
+// リクエストで送った baseUrl / apiKey は無視され、常に QWEN_SUBSCRIPTION_BASE_URL が保存されることも確認する。
 it.each([
   ['project', { modelProviders: {} }, 'provider', SettingScope.Workspace],
   [
@@ -245,6 +289,11 @@ it.each([
   },
 );
 
+// 【補足】アカウント問い合わせ（getModels の await 中）に設定ファイルが変わった場合、保存時には
+// 「最新の設定」で判断することを検証する。getModels のモック内で loadSettings の返り値を差し替えて再現する。
+//   - 'catalog': primary に modelProviders が追加された → 保存スコープが Workspace に変わる。
+//   - 'policy': secondary に enforcedType='openai' が追加された → 403 auth_type_enforced で保存しない。
+// リクエスト受付時点の古い設定で書き込むと、強制ポリシーをすり抜けたり誤ったスコープへ保存したりするため。
 it.each(['catalog', 'policy'] as const)(
   'uses the updated project %s after account lookup',
   async (change) => {
@@ -293,6 +342,9 @@ it.each(['catalog', 'policy'] as const)(
   },
 );
 
+// 【補足】ワークスペース非依存ルート POST /auth/subscription/model を settingsScope なしで呼ぶと、
+// ホームディレクトリ基準のグローバル設定（ワークスペース設定をスキップ）だけでポリシーを確認し、
+// モデル ID を返すだけで保存もランタイム同期もしないことを検証する。
 it('selects the account model using global settings only', async () => {
   const {
     app,
@@ -314,6 +366,9 @@ it('selects the account model using global settings only', async () => {
   expect(syncModelProvidersRuntime).not.toHaveBeenCalled();
 });
 
+// 【補足】Desktop 単体利用（ワークスペース指定なし）で settingsScope='provider' を送った場合、
+// primary の設定に保存し、スコープは primary 設定の modelProviders の有無で User / Workspace に決まること、
+// 保存後に syncModelProvidersRuntime がそのスコープで 1 回だけ呼ばれることを検証する。
 it.each([SettingScope.User, SettingScope.Workspace])(
   'saves the standalone Desktop selection using the primary settings (%s)',
   async (scope) => {
@@ -363,6 +418,9 @@ it.each([
   '/workspaces/secondary/auth/subscription',
   '/auth/subscription/model',
 ])(
+  // 【補足】設定保存後のランタイム同期（syncModelProvidersRuntime）が失敗しても、保存自体は完了しているので
+  // 200 を返し runtimeSync.status='failed' で失敗を伝えることを検証する（両ルート共通）。
+  // toHaveBeenCalledBefore で「保存 → 同期」の順序も確認している。
   'reports a saved selection when provider sync fails at %s',
   async (route) => {
     const { app, persistSettings, syncModelProvidersRuntime } = setup();
@@ -379,6 +437,8 @@ it.each([
   },
 );
 
+// 【補足】グローバル設定で別の認証方式（openai）が強制されている場合、外部 API へ問い合わせる前に
+// 403 auth_type_enforced で拒否することを検証する（ポリシー違反時はアカウント情報にも触れない）。
 it('rejects account model discovery under a global authentication policy', async () => {
   const { app, persistSettings, reloadModelProviders } = setup();
   mocks.loadSettings.mockReturnValue({
@@ -402,6 +462,12 @@ it.each([
   { ownsProviders: true, globalPolicy: false, status: 403 },
   { ownsProviders: false, globalPolicy: true, status: 403 },
 ])(
+  // 【補足】Desktop 単体利用で 'provider' 保存するときのポリシー再検査を検証する。
+  // primary の設定（merged）は常に enforcedType='openai' を含むが、検査対象になるかは保存スコープ次第:
+  //   - ownsProviders=false, globalPolicy=false: User スコープ保存なのでグローバル設定だけを検査 → 200。
+  //   - ownsProviders=true: primary が modelProviders を持つので Workspace 保存 → primary のポリシーで 403。
+  //   - globalPolicy=true: getModels 中にグローバル設定もポリシー付きに変わる → 保存直前の再検査で 403。
+  // `$ownsProviders` のような `$名前` はテスト名にオブジェクトの値を埋め込む vitest の書式。
   'checks the standalone Desktop save policy (primary providers: $ownsProviders, global policy changes: $globalPolicy)',
   async ({ ownsProviders, globalPolicy, status }) => {
     const { app, persistSettings } = setup();
@@ -451,6 +517,8 @@ it.each([
   },
 );
 
+// 【補足】ワークスペース設定が使えない（workspaceSettingsActive=false、プロジェクトフォルダーでない等）のに
+// Workspace スコープへ保存しようとした場合、外部 API 呼び出し前に 409 workspace_settings_unavailable を返すことを検証する。
 it('rejects activation when project settings are unavailable', async () => {
   const { app, persistSettings } = setup();
   mocks.loadSettings.mockReturnValue({ workspaceSettingsActive: false });
@@ -464,6 +532,9 @@ it('rejects activation when project settings are unavailable', async () => {
   expect(persistSettings).not.toHaveBeenCalled();
 });
 
+// 【補足】認証情報の読み込みなどローカル側の失敗（上流ステータスなし）では 502 を返し、レスポンスには
+// code と errorStage だけを含め、例外の description（ここではファイルパスやトークン風の文字列）を
+// 漏らさないことを検証する。ローカルのパスや秘密情報をクライアントへ露出させないためのセキュリティ上の確認。
 it('keeps local activation failures structured without exposing exception details', async () => {
   const { app, persistSettings } = setup();
   mocks.userInfo.mockRejectedValue(
@@ -485,6 +556,7 @@ it('keeps local activation failures structured without exposing exception detail
   });
   expect(persistSettings).not.toHaveBeenCalled();
 });
+// 【補足】会員種別 plus / pro は大文字小文字に関係なく受け付けることを検証する（実装は toLowerCase() で比較）。
 it.each(['plus', 'pro', 'PLUS', 'Pro', 'pLuS'])(
   'accepts %s membership regardless of casing',
   async (member_type) => {
@@ -496,6 +568,8 @@ it.each(['plus', 'pro', 'PLUS', 'Pro', 'pLuS'])(
     expect(response.status).toBe(200);
   },
 );
+// 【補足】plus / pro 以外（free、lite、未知の将来プラン）は 403 で拒否し、設定保存も再読込もしないことを検証する。
+// 未知のプランを許可側に倒さない（許可リスト方式）ことの確認でもある。
 it.each(['free', 'lite', 'FREE', 'LITE', 'future-plan'])(
   'rejects %s membership before persisting',
   async (member_type) => {
@@ -510,6 +584,8 @@ it.each(['free', 'lite', 'FREE', 'LITE', 'future-plan'])(
   },
 );
 
+// 【補足】クライアント側で特定モデル（例: Max 系）を前提にせず、サーバーが返したカタログの先頭モデル
+// （未知の 'future-model' でも）をそのまま選んで保存することを検証する。
 it('activates the server default without requiring Max', async () => {
   const { app, persistSettings } = setup();
   mocks.models.mockResolvedValue({ models: ['future-model'], cached: false });
@@ -524,6 +600,9 @@ it('activates the server default without requiring Max', async () => {
     value: 'future-model',
   });
 });
+// 【補足】未信頼（trusted=false）のワークスペースは 403、未登録のワークスペース ID はエラーになり、
+// どちらの場合も primary など別のランタイムへフォールバックして保存しないことを検証する。
+// AGENTS.md の「ワークスペース指定ルートは解決したランタイムの外に出ない」規約に対応するテスト。
 it('does not fall back for an unknown or untrusted workspace', async () => {
   const { app, persistSettings } = setup(false);
   expect(
@@ -543,6 +622,8 @@ it('does not fall back for an unknown or untrusted workspace', async () => {
   expect(persistSettings).not.toHaveBeenCalled();
   expect(mocks.userInfo).not.toHaveBeenCalled();
 });
+// 【補足】DEV 環境変数が無い通常運用で、ワークスペース設定の強制認証ポリシー（enforcedType='openai'）が
+// 守られ auth_type_enforced になることを検証する。
 it('respects enforced authentication policy without DEV', async () => {
   const { app, persistSettings } = setup();
   mocks.loadSettings.mockReturnValue({
@@ -555,6 +636,9 @@ it('respects enforced authentication policy without DEV', async () => {
   ).toBe('auth_type_enforced');
   expect(persistSettings).not.toHaveBeenCalled();
 });
+// 【補足】会員種別の問い合わせ中（await 中）に secondary の世代ガード（guard）または primary の世代ガード
+// （primaryGuard）が閉じられた場合、await 後の assertActive() で打ち切られ 409 になり、設定を保存しないことを
+// 検証する。ワークスペースの削除・再起動などで世代が切り替わった後に古いリクエストが書き込むのを防ぐため。
 it.each(['guard', 'primaryGuard'] as const)(
   'does not persist after the %s closes during membership lookup',
   async (target) => {
@@ -574,6 +658,8 @@ it.each(['guard', 'primaryGuard'] as const)(
     expect(persistSettings).not.toHaveBeenCalled();
   },
 );
+// 【補足】ワークスペースランタイムの reloadModelProviders が返した状態（'failed' / 'deferred'）が
+// レスポンスの runtimeSync.status にそのまま反映されることを検証する。
 it.each(['failed', 'deferred'])(
   'preserves %s runtime sync status',
   async (status) => {
@@ -586,6 +672,8 @@ it.each(['failed', 'deferred'])(
   },
 );
 
+// 【補足】明示的なサインイン（有効化）では、既に保存済みのモデル（カタログに残っている 'qwen3.8-max' でも、
+// 削除された 'removed-model' でも）を引き継がず、カタログ先頭のモデル 'qwen3.8-flash' を選んで保存することを検証する。
 it.each(['qwen3.8-max', 'removed-model'])(
   'activates the first served model on explicit sign-in instead of the saved model %s',
   async (savedModel) => {

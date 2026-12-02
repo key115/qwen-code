@@ -497,7 +497,7 @@ export async function startInteractiveUI(
     pressureCheckTimer.unref?.();
   }
 
-  // 【補足】終了時クリーンアップを登録する（utils/cleanup.ts の runExitCleanup() が登録順に実行）。
+  // 【補足】終了時クリーンアップを登録する（utils/cleanup.ts の runExitCleanup() が原則登録順に実行。`{ first: true }` 指定のものだけ先頭に入る）。
   // 端末の状態（Kitty プロトコル、stdout ラッパー、代替画面）を正しい順序で元に戻すことが重要で、
   // 順序を誤るとユーザーのシェルに制御文字が漏れ続けるなどの不具合になる。
   registerCleanup(async () => {

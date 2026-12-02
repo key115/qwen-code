@@ -427,7 +427,8 @@ export function registerWorkspaceQualifiedGitHubPrsRoutes(
   );
 
   // 【補足】PR 作成。ボディ: title（必須）、body / base / head（任意の文字列）。成功時は 201 Created で
-  // 作成された PR の URL と番号を返す。gh は `?cwd=` で解決したディレクトリ（セッション worktree 可）で実行される。
+  // 作成された PR の URL と番号を返す。`?cwd=` で解決したディレクトリ（セッション worktree 可）を core に渡し、
+  // gh はその Git ルート（findGitRoot の結果）で実行される。
   // `as const` により配列要素がリテラル型 'body' | 'base' | 'head' となり、body[field] のキーとして型安全に使える。
   app.post(
     '/workspaces/:workspace/github/prs/create',

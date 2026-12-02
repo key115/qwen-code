@@ -7,7 +7,7 @@
 // 【補足】このファイルの役割: プロバイダー接続ウィザード（/auth → プロバイダー選択後の入力画面）の状態と操作を
 // 管理する React カスタムフック useProviderSetupFlow() を提供する。描画は持たない（ロジック専用）。
 // - 呼び出し元: ./AuthDialog.tsx（Ink UI）。描画は ./ProviderSetupSteps.tsx が flow を受け取って行う。
-//   OpenTUI 版（packages/cli/src/ui/opentui/dialogs-auth.tsx）は別実装。
+//   OpenTUI 版（packages/cli/src/ui/opentui/dialogs-auth.tsx）もこのフックを使い、描画だけを独自に実装している。
 // - ステップ構成はプロバイダー定義（ProviderConfig）で決まる設定駆動（config-driven）方式。
 //   表示するステップは core の shouldShowStep()（packages/core/src/providers/provider-config.ts）が判定する。
 // - 完了時は onSubmit（useAuth.ts の handleProviderSubmit）に、プロバイダー定義と入力値（ProviderSetupInputs）を渡す。
@@ -256,7 +256,7 @@ export function useProviderSetupFlow(
 
       setApiKeyError(null);
       // Keep saved choices distinguishable from defaults when discovery omits an ID.
-      // モデル探索（discovery）の結果にある ID が含まれない場合でも、保存済みの選択を既定値と区別できるようにしておく。
+      // モデル探索（discovery）の結果からある ID が欠けていても、保存済みの選択を既定値と区別できるようにしておく。
       const defaultIds = getDefaultModelIds(config);
       const customIds = existingModelIds ?? [];
       setExplicitModelIds(customIds);
@@ -299,7 +299,7 @@ export function useProviderSetupFlow(
   // -- Step handlers --------------------------------------------------------
   // -- 各ステップのハンドラー --
   // 【補足】selectProtocol: プロトコル選択。プロトコルが変われば wireApi を既定に戻し（同じなら維持）、
-  // 表示ステップを再計算する。前のプロトコル用の URL・API キーは使い回せないため空にする。
+  // 表示ステップを再計算する。ベース URL と API キーは空にする（【推測】前のプロトコル用の値を流用させないため）。
 
   const selectProtocol = useCallback(
     (selectedProtocol: AuthType) => {

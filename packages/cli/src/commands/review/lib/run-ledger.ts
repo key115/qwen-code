@@ -529,7 +529,7 @@ export function appendRunSession(
   }
 }
 
-// 【補足】本番コードからの呼び出しは現状なく、fetch-pr.test.ts のモックで参照されるのみ（fetch-pr.ts の再開上限判定は ledgerResumeCount を使う）。
+// 【補足】本番コードからの呼び出しは現状なく、run-ledger.test.ts 等の単体テストと fetch-pr.test.ts のモックで参照されるのみ（fetch-pr.ts の再開上限判定は ledgerResumeCount を使う）。
 /**
  * How many sessions this run's ledger records — a COUNT, ungated.
  *

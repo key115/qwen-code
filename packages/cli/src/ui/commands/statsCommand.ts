@@ -845,7 +845,7 @@ export const statsCommand: SlashCommand = {
             // model aggregate can fall out of band and re-bill reasoning.
             //
             // 日本語
-            // billableOutputTokens はレコードごとに値を丸めて（clamp して）おり加算的ではないので、統計パネルが
+            // billableOutputTokens はレコードごとに値を範囲内に収めて（clamp して）おり加算的ではないので、統計パネルが
             // 表示するのと同じ出どころ別（per-source）のバケットごとに課金対象を計算する。モデル単位の合計値で
             // 計算すると範囲外の値になり、推論（reasoning）トークンを二重に課金しうる。
             // 【補足】優先順位: セッション側で集計済みの billableOutputTokens → 無ければバケットごとの合計。

@@ -20,7 +20,8 @@ import { QWEN_SERVER_TOKEN_ENV } from './channel-worker-env.js';
 // - loopback: バインド先が 127.0.0.1 / ::1 等のループバックか。ループバックなら自動生成しない
 //   （ローカル専用の「トークン無し信頼モード」を維持するため）。
 // - environmentToken: 既定値引数で process.env.QWEN_SERVER_TOKEN を読む（テストで差し替え可能）。
-// 戻り値の generated が true のとき、呼び出し元（run-qwen-serve.ts）は生成トークンを起動時に一度だけ表示する。
+// 戻り値の generated は呼び出し元（run-qwen-serve.ts）で、起動時のリモート接続案内（printRemoteQuickstart）や
+// デーモン検出情報の tokenGenerated フラグに渡される。
 // 【補足】randomBytes(16) = 128 ビットの乱数を base64url（URL 安全な Base64）で文字列化している。
 export function resolveRemoteServeToken(
   optionToken: string | undefined,

@@ -1336,8 +1336,9 @@ interface BoundedRendererOutput {
 // 終了のきっかけは 4 通りで、最初に起きたものだけが finish() で採用される（settled フラグで二重 resolve を防止）:
 //   - close: 正常終了（終了コード付き）
 //   - error: 起動失敗など
-//   - タイムアウト: SIGTERM を送り、1 秒後にまだ生きていれば SIGKILL（killTimer）
+//   - タイムアウト: SIGTERM を送り、1 秒後に SIGKILL も送る（killTimer。既に終了していれば実質何も起きない）
 //   - AbortSignal の abort: タイムアウトと同様に終了させて 'Command cancelled.'
+//     （起動前から中断済みなら子プロセスを起動せずに即座に返す）
 // stdout / stderr は MAX_RENDERER_OUTPUT_CHARS までしか溜めない（暴走した出力でメモリを食わないため）。
 // 【補足】killTimer.unref() は、このタイマーだけが残っていても Node.js プロセスの終了を妨げないようにする指定。
 function runCommand(

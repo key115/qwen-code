@@ -13,7 +13,8 @@
 // 主な呼び出し元: packages/cli/src/ui/commands/exportCommand.ts,
 // packages/cli/src/serve/server/session-export.ts。結果はこの後 normalize.ts で正規化され、
 // formatters/ 配下の各形式（HTML / Markdown / JSON 等）で文字列化される。
-// 【補足】UI の再開表示と同じ再生ロジックを使い回すことで、エクスポート結果と画面表示の差異を減らしている。
+// 【補足】ACP のセッション読み込み時に履歴をクライアントへ再送する処理（acp-integration/session/Session.ts）と
+// 同じ再生ロジックを使い回すことで、エクスポート結果とクライアント側の表示の差異を減らしている【推測】。
 
 import { isInternalCodeModeToolResult } from '@qwen-code/qwen-code-core/transcriptRecords';
 import { isShellResultDisplay } from '@qwen-code/qwen-code-core/shellResult';
@@ -270,7 +271,7 @@ function calculateFileStats(records: ChatRecord[]): FileOperationStats {
  * Extracts token usage from TaskResultDisplay executionSummary.
  * （TaskResultDisplay の executionSummary からトークン使用量を取り出す）
  * 【補足】サブエージェント（Task ツール）が消費したトークンは親セッションの usageMetadata に
- * 含まれないため、ツール結果の実行サマリーから別途加算する。
+ * 含まれないため、ツール結果の実行サマリーから別途加算すると思われる【推測】。
  */
 function extractTaskToolTokens(record: ChatRecord): number {
   if (record.type !== 'tool_result' || !record.toolCallResult?.resultDisplay) {

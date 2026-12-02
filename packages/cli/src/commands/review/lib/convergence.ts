@@ -1180,8 +1180,8 @@ export function diagnoseConvergence(input: {
     return null;
 
   // 【補足】`...(cond ? {} : { key: value })` は、値が undefined のときプロパティ自体を作らないための
-  // 条件付きスプレッド。`key: undefined` を持つオブジェクトと「キーが無い」オブジェクトを区別するため
-  // （exactOptionalPropertyTypes やテストの toEqual に影響する）【推測】。
+  // 条件付きスプレッド。結果に `key: undefined` を残さず「キーが無い」状態にするため（`in` 演算子や
+  // Object.keys、テストの toStrictEqual では両者が区別される）【推測】。
   return {
     ...(input.openCriticals === undefined
       ? {}
@@ -1325,8 +1325,8 @@ export function recommendationsFor(d: ConvergenceDiagnosis): Recommendation[] {
  * 処方しない: 効いていない姿勢や止まったアンカー連鎖にどう対処するかはオペレーターが決めることであり、
  * 設計がかつてここに持っていた唯一の処方（`re-anchor`）は、測定が裏付けなかった原因に一致させていた。
  */
-// 【補足】戻り値は英語版（en）と中国語版（zh）の 2 言語の文。レビュー本文の出力言語設定に応じて
-// compose-review.ts が使い分ける。下の文字列リテラル（中国語を含む）は実行時に投稿される本文なので変更しない。
+// 【補足】戻り値は英語版（en）と中国語版（zh）の 2 言語の文で、compose-review.ts がレビュー本文の
+// 仕組みの健全性の節に組み込む。下の文字列リテラル（中国語を含む）は実行時に投稿される本文なので変更しない。
 export function renderMechanismHealth(
   h: MechanismHealth,
 ): { en: string; zh: string } | null {
@@ -2062,7 +2062,8 @@ export interface ConvergenceAssessment {
  */
 // 【補足】compose-review.ts から呼ばれ、結果が null でなければ convergenceAdvisory() で文章化して
 // レビュー本文とターミナル出力（RESIDUAL-RISK 行）に載せる。下の各 `if (...) return null;` が上記の
-// 連言項に 1 対 1 で対応する（早期 return で、どれか 1 つでも不成立なら発火しない）。
+// 連言項に対応する（「同じ下限」と「新規ウィンドウ」はそれぞれ 2 つの if に分かれる）。早期 return なので、
+// どれか 1 つでも不成立なら発火しない。
 export function convergenceAssessment(
   facts: ConvergenceFacts,
 ): ConvergenceAssessment | null {
@@ -2141,6 +2142,8 @@ export function convergenceAssessment(
  */
 // 【補足】中国語版（zh）は Markdown 表ではなく 3 列の内容を文章で説明する形になっており、英語版と構造が
 // 完全には一致しない（どちらも実行時に投稿される文字列なので変更しない）。
+// 【注意: 実装との差異】JSDoc は「3 列の表」と書くが、英語版の表は先頭に行ラベル列（standing Critical）を
+// 持つ 4 列で、判定用の空欄が 3 列ある。
 export function convergenceAdvisory(a: ConvergenceAssessment): {
   en: string;
   zh: string;

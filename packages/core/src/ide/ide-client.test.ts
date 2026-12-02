@@ -15,6 +15,19 @@ import {
   type Mock,
 } from 'vitest';
 
+// 【補足】このファイルの役割: ide-client.ts の IdeClient（IDE のコンパニオン拡張が立てる MCP サーバーへ
+// HTTP または stdio で接続し、開いているファイル等の IDE コンテキストや diff 表示を仲介するシングルトン）の単体テスト。
+// IdeClient は packages/core/src/config/config.ts や packages/cli の /ide コマンド（ideCommand.ts）から使われる。
+// 主な検証対象:
+// - connect(): 接続設定の探索順（環境変数のポートのロックファイル → 旧方式ファイル → ロックディレクトリ走査）、
+//   HTTP / stdio の選択、失敗時のフォールバックポート、コンテナ内での host.docker.internal への切り替え、
+//   ワークスペース不一致時の拒否とエラーメッセージ、接続ごとの IDE 信頼（trust）範囲。
+// - getPortFromEnv() / getConnectionConfigFromFile() / getAllConnectionConfigs() などの private メソッド。
+// - getIdeServerHost(): コンテナ判定と DNS 解決結果のキャッシュ。
+// ファイルシステム・DNS・プロセス探索・MCP SDK・undici をすべてモックし、実際の IDE なしで動かす。
+//
+// 【補足】vi.hoisted() で作った値は、ファイル先頭へ巻き上げられる vi.mock() のファクトリからも参照できる。
+// undici（Node.js の HTTP クライアント）の fetch と EnvHttpProxyAgent を偽物にし、プロキシ対応 fetch の検証に使う。
 const { mockUndiciFetch, mockProxyAgent, mockEnvHttpProxyAgent } = vi.hoisted(
   () => {
     const proxyAgent = { kind: 'env-proxy-agent' };
@@ -32,6 +45,7 @@ const { mockDebugLogger } = vi.hoisted(() => ({
   },
 }));
 
+// 【補足】debugLogger も偽物にして、ログ出力（「ワークスペース不一致で無視した」等）をアサーションで確認できるようにする。
 vi.mock('undici', () => ({
   EnvHttpProxyAgent: mockEnvHttpProxyAgent,
   fetch: mockUndiciFetch,
@@ -59,6 +73,9 @@ import { detectIde, IDE_DEFINITIONS } from './detect-ide.js';
 import * as os from 'node:os';
 import * as path from 'node:path';
 
+// 【補足】node:fs は実物を土台に、ロックファイル読み込みに使う promises.readFile / readdir / stat / unlink と
+// existsSync を差し替える。realpathSync は引数をそのまま返す（シンボリックリンク解決を無効化してパス比較を単純にする）。
+// node:dns は lookup（host.docker.internal の DNS 解決）だけ差し替える。
 vi.mock('node:fs', async (importOriginal) => {
   const actual = await importOriginal<typeof fs>();
   return {
@@ -88,6 +105,13 @@ vi.mock('@modelcontextprotocol/sdk/client/stdio.js');
 vi.mock('./detect-ide.js');
 vi.mock('node:os');
 
+// 【補足】以下はテストを短く書くためのヘルパー群。
+// - vi.mocked() はモック関数としての型を付けるだけ（実行時は同じ関数）。readdir/stat はオーバーロードが多いので
+//   使う形のシグネチャに `as Mock<...>` で絞り込んでいる。
+// - IDE_DIR はグローバル IDE ディレクトリ（~/.qwen/ide）。lockFile() はその中の `<port>.lock`、
+//   legacyFile() は旧方式の一時ディレクトリ上のファイル `qwen-code-ide-server-<pid|port>.json` のパス。
+// - mcpUrl() は接続先 URL、bearer() は Authorization ヘッダー付きのトランスポートオプションに一致するマッチャー。
+// - mismatch() はワークスペース不一致時に debugLogger.debug に出るメッセージ。
 const readFile = vi.mocked(fs.promises.readFile);
 const readdir = vi.mocked(fs.promises.readdir) as Mock<
   (path: fs.PathLike) => Promise<string[]>
@@ -108,12 +132,17 @@ const bearer = (token: string) =>
 const mismatch = (source: string) =>
   `Ignoring ${source}: workspace "/other/workspace" does not match cwd "/test/workspace/sub-dir".`;
 
-/** Every readFile resolves to `config` as JSON. */
+/** Every readFile resolves to `config` as JSON. （どのパスの readFile も `config` の JSON を返すようにする） */
 const mockConfigFile = (config: object) =>
   readFile.mockResolvedValue(JSON.stringify(config));
 /**
  * readFile serves `files` by path: an object comes back as JSON, `null`
  * throws 'not found', and any other path throws 'unexpected path'.
+ *
+ * 日本語
+ * readFile がパスごとに `files` の内容を返すようにする: オブジェクトは JSON として返し、`null` なら
+ * 'not found' を投げ、それ以外（未登録）のパスは 'unexpected path' を投げる。
+ * 【補足】想定外のファイルを読みに行ったら例外になるので、実装がどのファイルを読むかも間接的に検証できる。
  */
 const mockFiles = (files: Record<string, object | null>) =>
   readFile.mockImplementation(async (filePath: fs.PathLike | FileHandle) => {
@@ -123,18 +152,23 @@ const mockFiles = (files: Record<string, object | null>) =>
     if (config === null) throw new Error('not found');
     return JSON.stringify(config);
   });
-/** Locks ending in `fresh` are stamped now, every other one 1s earlier. */
+/** Locks ending in `fresh` are stamped now, every other one 1s earlier. （末尾が `fresh` のロックファイルは更新時刻を現在に、他は 1 秒前にする。走査結果を新しい順に並べる処理の検証用） */
 const mockStatFresh = (fresh: string) =>
   stat.mockImplementation(async (filePath: fs.PathLike) => {
     const now = Date.now();
     const file = String(filePath);
     return { mtimeMs: file.endsWith(fresh) ? now : now - 1000 } as fs.Stats;
   });
+// 【補足】コンテナ内を装う。existsSync が指定のマーカーファイル（Docker の /.dockerenv、Podman の /run/.containerenv）
+// にだけ true を返すようにする。
 const inContainer = (marker = '/.dockerenv') =>
   vi
     .mocked(fs.existsSync)
     .mockImplementation((filePath: fs.PathLike) => filePath === marker);
 
+// 【補足】IdeClient の private メンバーにテストからアクセスするための型。TypeScript の private は
+// コンパイル時だけのチェックなので、`as unknown as IdeClientInternals` と二段キャストすれば実行時には普通に呼べる
+// （Java のリフレクションに相当する抜け道）。
 interface IdeClientInternals {
   createProxyAwareFetch: (
     host: string,
@@ -146,12 +180,13 @@ interface IdeClientInternals {
 }
 const internals = (client: IdeClient) =>
   client as unknown as IdeClientInternals;
+// 【補足】シングルトンを取得して connect() まで済ませるヘルパー。statusOf/detailsOf は接続状態と詳細メッセージの取得。
 const connectClient = async () => {
   const ideClient = await IdeClient.getInstance();
   await ideClient.connect();
   return ideClient;
 };
-/** Run the private getConnectionConfigFromFile on `client` (default: the singleton). */
+/** Run the private getConnectionConfigFromFile on `client` (default: the singleton). （`client`（省略時はシングルトン）の private な getConnectionConfigFromFile を実行する） */
 const readConfig = async (client?: IdeClient) =>
   internals(
     client ?? (await IdeClient.getInstance()),
@@ -166,6 +201,8 @@ describe('IdeClient', () => {
 
   beforeEach(async () => {
     // Reset singleton instance and cached host for test isolation
+    // テスト間を独立させるため、シングルトンのインスタンスとキャッシュしたホストをリセットする。
+    // 【補足】instancePromise は private static なので、型をキャストして直接 null を書き込んでいる。
     (
       IdeClient as unknown as {
         instancePromise: Promise<IdeClient> | null;
@@ -174,6 +211,8 @@ describe('IdeClient', () => {
     _resetCachedIdeServerHost();
 
     // Mock environment variables
+    // 環境変数をモックする。
+    // 【補足】既定は「VS Code の統合ターミナル内、IDE のワークスペースは /test/workspace、ポート/stdio の環境変数なし」。
     vi.stubEnv('TERM_PROGRAM', 'vscode');
     process.env['QWEN_CODE_IDE_WORKSPACE_PATH'] = '/test/workspace';
     delete process.env['QWEN_CODE_IDE_SERVER_PORT'];
@@ -181,6 +220,10 @@ describe('IdeClient', () => {
     delete process.env['QWEN_CODE_IDE_SERVER_STDIO_ARGS'];
 
     // Mock dependencies
+    // 依存をモックする。
+    // 【補足】cwd はワークスペース配下の /test/workspace/sub-dir。existsSync はコンテナのマーカー以外すべて true
+    // （＝コンテナ外で、ロックファイルの workspacePath は存在する＝古くない扱い）。
+    // getIdeProcessInfo は pid 12345 を返すので、旧方式の PID ファイルは legacyFile('12345') になる。
     vi.spyOn(process, 'cwd').mockReturnValue('/test/workspace/sub-dir');
     vi.mocked(fs.existsSync).mockImplementation((filePath: fs.PathLike) => {
       const file = String(filePath);
@@ -197,6 +240,9 @@ describe('IdeClient', () => {
     mockDebugLogger.error.mockClear();
 
     // Mock MCP client and transports
+    // MCP クライアントとトランスポートをモックする。
+    // 【補足】new Client() / new StreamableHTTPClientTransport() / new StdioClientTransport() がこれらの偽オブジェクトを
+    // 返すようにし、connect の成否や setNotificationHandler の登録内容をテストから操作・観察する。
     mockClient = {
       connect: vi.fn().mockResolvedValue(undefined),
       close: vi.fn(),
@@ -228,6 +274,7 @@ describe('IdeClient', () => {
     ideContextStore.clear();
   });
 
+  // 【補足】VS Code 以外のターミナルでは、祖先ごとに `ps` を起動する高コストなプロセス探索を省くことの確認。
   it('skips the IDE process walk outside VS Code terminals', async () => {
     vi.stubEnv('TERM_PROGRAM', 'iTerm.app');
     vi.mocked(getIdeProcessInfo).mockClear();
@@ -237,6 +284,9 @@ describe('IdeClient', () => {
     expect(getIdeProcessInfo).not.toHaveBeenCalled();
   });
 
+  // 【補足】HTTP_PROXY 等が設定されていても IDE サーバーへはプロキシを経由しないよう、undici の fetch に
+  // EnvHttpProxyAgent（NO_PROXY に IDE ホストを追加したもの）を dispatcher として渡していることの確認。
+  // 応答のステータスやヘッダーが標準の Response に正しく詰め替えられることも見ている。
   describe('createProxyAwareFetch', () => {
     it('uses undici fetch with the proxy-aware dispatcher', async () => {
       mockUndiciFetch.mockResolvedValue(
@@ -266,7 +316,9 @@ describe('IdeClient', () => {
     });
   });
 
+  // 【補足】connect() の接続経路の選択とフォールバックの検証。
   describe('connect', () => {
+    // 【補足】環境変数のポートに対応するロックファイル（~/.qwen/ide/8080.lock）を読み、HTTP で接続すること。
     it('should connect using HTTP when port is provided in config file', async () => {
       process.env['QWEN_CODE_IDE_SERVER_PORT'] = '8080';
       mockConfigFile({ port: '8080' });
@@ -296,6 +348,7 @@ describe('IdeClient', () => {
       expect(statusOf(ideClient)).toBe(IDEConnectionStatus.Connected);
     });
 
+    // 【補足】ロックファイルにポートと stdio の両方があれば HTTP（ポート）を優先すること。
     it('should prioritize port over stdio when both are in config file', async () => {
       process.env['QWEN_CODE_IDE_SERVER_PORT'] = '8080';
       mockConfigFile({
@@ -310,6 +363,7 @@ describe('IdeClient', () => {
       expect(statusOf(ideClient)).toBe(IDEConnectionStatus.Connected);
     });
 
+    // 【補足】ロックファイルが一切無くても、環境変数 QWEN_CODE_IDE_SERVER_PORT のポートへ直接接続すること。
     it('should connect using HTTP when port is provided in environment variables', async () => {
       readFile.mockRejectedValue(new Error('File not found'));
       readdir.mockResolvedValue([]);
@@ -325,6 +379,8 @@ describe('IdeClient', () => {
       expect(statusOf(ideClient)).toBe(IDEConnectionStatus.Connected);
     });
 
+    // 【補足】コンテナ内（Dev Containers 等）で 127.0.0.1 への接続が失敗したら、DNS 解決できる
+    // host.docker.internal（ホストマシン）へ再試行すること。dns.lookup はコールバック形式なのでそれを模している。
     it('should fall back to host.docker.internal when localhost fails in container', async () => {
       process.env['QWEN_CODE_IDE_SERVER_PORT'] = '9090';
       readFile.mockRejectedValue(new Error('File not found'));
@@ -349,12 +405,14 @@ describe('IdeClient', () => {
       const ideClient = await connectClient();
 
       // Localhost is always tried first.
+      // localhost は常に最初に試される。
       expect(StreamableHTTPClientTransport).toHaveBeenNthCalledWith(
         1,
         mcpUrl('9090'),
         expect.any(Object),
       );
       // In a container, host.docker.internal is used as fallback.
+      // コンテナ内では host.docker.internal がフォールバックとして使われる。
       expect(StreamableHTTPClientTransport).toHaveBeenNthCalledWith(
         2,
         mcpUrl('9090', 'host.docker.internal'),
@@ -363,6 +421,13 @@ describe('IdeClient', () => {
       expect(statusOf(ideClient)).toBe(IDEConnectionStatus.Connected);
     });
 
+    // 【補足】環境変数のポート 1111 のロックファイル（複数ワークスペースの JSON 配列で /stale/workspace を含む）への
+    // 接続が失敗し、フォールバックで 2222 に接続した場合の検証。
+    // 1. 各ポートにはそれぞれのロックファイルの認証トークン（Bearer）が使われること。
+    // 2. IDE から届いた「信頼済み（isTrusted: true）」の通知は、実際に接続できた 2222 のワークスペース
+    //    （/test/workspace とその配下）にだけ適用され、失敗した 1111 由来の /stale/workspace には及ばないこと。
+    // 信頼範囲を誤って広げると、信頼していないフォルダーで危険な操作が許可されてしまうため重要。
+    // findLast() で「最後に登録された ide/contextUpdate ハンドラ」を取り出し、通知を手動で発火させている。
     it('scopes IDE trust to the connected lock file after a stale port', async () => {
       process.env['QWEN_CODE_IDE_SERVER_PORT'] = '1111';
       mockFiles({
@@ -423,6 +488,10 @@ describe('IdeClient', () => {
 
     // Each connection seeds the IDE trust roots from the workspace it was
     // established for: the lock file's path, or the validated env path.
+    // 各接続は、その接続を確立した対象のワークスペース（ロックファイルのパス、または検証済みの環境変数のパス）
+    // から IDE の信頼ルートを設定する。
+    // 【補足】4 つの接続経路（ロックファイルのポート/stdio、環境変数のポート/stdio）それぞれで、信頼が
+    // 期待するワークスペース（trusted）には適用され、無関係なパス（/elsewhere）には適用されないことを確認する。
     it.each([
       {
         name: 'lock file port',
@@ -484,6 +553,8 @@ describe('IdeClient', () => {
       },
     );
 
+    // 【補足】環境変数のポートのロックファイルが別ワークスペースのものなら、そのポートは workspaceRejectedPorts に
+    // 記録され、ロックファイル抜きの「生の」環境変数ポートとしても再試行しないこと。結果は不一致のエラー表示になる。
     it('should not retry raw env port when its lock belongs to another workspace', async () => {
       process.env['QWEN_CODE_IDE_SERVER_PORT'] = '1234';
       mockFiles({
@@ -501,6 +572,8 @@ describe('IdeClient', () => {
       expect(detailsOf(ideClient)).toContain('workspace does not match');
     });
 
+    // 【補足】旧方式ファイルのポート 1111 が失敗した後のフォールバックで、workspacePath が明示的に別ワークスペースの
+    // 2222 は飛ばし、workspacePath を持たない旧形式の 3333 には接続を試みることの確認（tryFallbackPorts）。
     it('should skip explicit workspace mismatches when trying fallback ports', async () => {
       mockFiles({
         [legacyFile('12345')]: {
@@ -553,6 +626,8 @@ describe('IdeClient', () => {
       expect(statusOf(ideClient)).toBe(IDEConnectionStatus.Connected);
     });
 
+    // 【補足】ロックファイル（ここでは mockConfigFile により全読み込みが port 8080 を返す）の設定が、
+    // 環境変数のポート 9090 より優先されること。
     it('should prioritize file config over environment variables', async () => {
       mockConfigFile({ port: '8080' });
       readdir.mockResolvedValue([]);
@@ -579,6 +654,8 @@ describe('IdeClient', () => {
       expect(detailsOf(ideClient)).toContain('Failed to connect');
     });
 
+    // 【補足】走査で見つかったロックファイルがすべて別ワークスペースなら、一般的な「接続失敗」ではなく
+    // 「拡張は見つかったがワークスペースが違う」という具体的なメッセージを出すこと。
     it('should report workspace mismatch when discovered locks belong to another workspace', async () => {
       mockFiles({
         [legacyFile('12345')]: null,
@@ -595,6 +672,8 @@ describe('IdeClient', () => {
     });
   });
 
+  // 【補足】ワークスペースパスの形式の互換性: 新形式（JSON 配列のマルチルート）、相対パスの除外、
+  // 旧形式（OS のパス区切り文字 path.delimiter で連結）のいずれでも、cwd を含むルートがあれば有効になること。
   describe('validateWorkspacePath', () => {
     it.each([
       [
@@ -619,6 +698,9 @@ describe('IdeClient', () => {
     });
   });
 
+  // 【補足】環境変数のポートは 1〜65535 の数字のみ受け付ける。ポート値はロックファイルのパス
+  // （`<port>.lock`）の組み立てに使われるため、'../evil' のようなパストラバーサル（path traversal）や
+  // 空白・小数を含む値を確実に弾くことがセキュリティ上重要。
   describe('getPortFromEnv', () => {
     const invalidPorts = [
       undefined,
@@ -653,6 +735,10 @@ describe('IdeClient', () => {
     });
   });
 
+  // 【補足】接続設定ファイルの探索順と、ワークスペース不一致時のフォールバックの検証。
+  // 探索順: (1) 環境変数ポートのロックファイル → (2) 旧方式ファイル（IDE の PID 名 → 環境変数ポート名）→
+  // (3) ロックディレクトリの走査（新しい順、ワークスペースが一致する最初のもの）。
+  // 早い段階で一致すれば後段（特にディレクトリ走査 readdir）を行わないことも確認している。
   describe('getConnectionConfigFromFile', () => {
     it('should return config from the env port lock file if it exists', async () => {
       process.env['QWEN_CODE_IDE_SERVER_PORT'] = '12345';
@@ -695,6 +781,7 @@ describe('IdeClient', () => {
       );
     });
 
+    // 【補足】workspacePath を持たない設定（古い拡張が書いたもの）は「一致する」とみなして採用されること（次のテストも同様）。
     it('should accept env lock config when workspacePath is undefined', async () => {
       process.env['QWEN_CODE_IDE_SERVER_PORT'] = '1234';
       const config = { port: '1234' };
@@ -735,6 +822,8 @@ describe('IdeClient', () => {
       );
     });
 
+    // 【補足】環境変数ポート名の旧方式ファイルが別ワークスペースなら、そのファイル内のポート（9999）と
+    // 環境変数のポート（1234）の両方を拒否リストに入れ、ディレクトリ走査へ進むこと。
     it('should reject env-port legacy config from another workspace', async () => {
       process.env['QWEN_CODE_IDE_SERVER_PORT'] = '1234';
       mockFiles({
@@ -760,6 +849,8 @@ describe('IdeClient', () => {
       );
     });
 
+    // 【補足】不正な環境変数ポートはファイルパスの組み立てに一切使わず（lockFile(port) / legacyFile(port) を読まない）、
+    // ディレクトリ走査だけで設定を見つけること。
     it.each(['../evil', '12345/../../etc', 'abc', ' 8080 ', '8080.0'])(
       'should scan the lock directory when env port is invalid: %s',
       async (port) => {
@@ -819,8 +910,8 @@ describe('IdeClient', () => {
       process.env['QWEN_CODE_IDE_SERVER_PORT'] = '2222';
       const config2 = { port: '2222', workspacePath: '/test/workspace' };
       readFile
-        .mockRejectedValueOnce(new Error('not found')) // ~/.qwen/ide/<port>.lock
-        .mockRejectedValueOnce(new Error('not found')) // legacy pid file
+        .mockRejectedValueOnce(new Error('not found')) // ~/.qwen/ide/<port>.lock （環境変数ポートのロックファイルが無い）
+        .mockRejectedValueOnce(new Error('not found')) // legacy pid file （旧方式の PID 名ファイルが無い）
         .mockResolvedValueOnce(JSON.stringify(config2));
 
       expect(await readConfig()).toEqual(config2);
@@ -838,6 +929,8 @@ describe('IdeClient', () => {
       expect(await readConfig()).toEqual(config);
     });
 
+    // 【補足】ロックファイルの古さ（stale）判定は更新時刻ではなく「書いた IDE プロセス（ppid）が生きているか」で行う。
+    // process.kill(pid, 0) をモックして生存扱いにし、8 日前のファイルでも削除（unlink）されないことを確認する。
     it('should keep a live lock file even when it is older than 7 days', async () => {
       const liveConfig = {
         port: '1000',
@@ -857,6 +950,8 @@ describe('IdeClient', () => {
       expect(fs.promises.unlink).not.toHaveBeenCalled();
     });
 
+    // 【補足】ppid も workspacePath も無い不完全なロックファイルは、古いと断定できないので削除しない（安全側）。
+    // workspacePath が無いので採用候補からは外れ、一致する 2000 の設定が返る。
     it('should keep incomplete old lock files when there is no stronger stale signal', async () => {
       const latestConfig = { port: '2000', workspacePath: '/test/workspace' };
       const now = Date.now();
@@ -923,6 +1018,8 @@ describe('IdeClient', () => {
     });
 
     // Rows: [title, tool discovery result (an Error rejects it), expected].
+    // 各行: [テスト名, ツール発見（tools/list）の結果（Error なら reject させる）, 期待値]。
+    // 【補足】diff 表示が使えるのは、接続済みで IDE が openDiff と closeDiff の両方のツールを公開している場合だけ。
     it.each([
       [
         'should return false if tool discovery fails',
@@ -960,6 +1057,8 @@ describe('IdeClient', () => {
     });
   });
 
+  // 【補足】ロックファイルの authToken が `Authorization: Bearer <token>` ヘッダーとして MCP 通信に付くこと。
+  // IDE サーバーは同じマシンの他プロセスからの不正接続を防ぐためにこのトークンを検証する。
   describe('authentication', () => {
     it('should connect with an auth token if provided in the discovery file', async () => {
       const authToken = 'test-auth-token';
@@ -977,7 +1076,7 @@ describe('IdeClient', () => {
   });
 
   describe('getAllConnectionConfigs ENOENT guard', () => {
-    /** Make readdir reject with a `code` error, then list configs in a test dir. */
+    /** Make readdir reject with a `code` error, then list configs in a test dir. （readdir を `code` 付きのエラーで reject させてから、テスト用ディレクトリの設定一覧を取得する） */
     const listAfterReaddirError = async (code: string, message: string) => {
       const error = new Error(message);
       (error as NodeJS.ErrnoException).code = code;
@@ -988,6 +1087,8 @@ describe('IdeClient', () => {
       return internals(ideClient).getAllConnectionConfigs('/some/test/dir');
     };
 
+    // 【補足】IDE ディレクトリが存在しない（ENOENT）のは CLI 単体利用では普通なのでログを出さず、
+    // それ以外のエラー（EPERM 等）は空配列を返しつつデバッグログに残すことの確認。
     it('returns empty array silently when readdir rejects with ENOENT', async () => {
       const result = await listAfterReaddirError(
         'ENOENT',
@@ -1016,6 +1117,9 @@ describe('IdeClient', () => {
   });
 });
 
+// 【補足】getIdeServerHost() の検証。コンテナ外なら DNS 解決せず 127.0.0.1、コンテナ内なら
+// host.docker.internal が解決できればそれ、できなければ（またはタイムアウトなら）127.0.0.1。
+// 結果は Promise ごとキャッシュされ、同時呼び出しでも DNS 解決は 1 回だけになる。
 describe('getIdeServerHost', () => {
   const dnsLookupMock = dns.lookup as unknown as Mock;
 
@@ -1090,8 +1194,10 @@ describe('getIdeServerHost', () => {
     inContainer();
     dnsLookupMock.mockImplementation(() => {
       // Never call the callback to simulate a hung lookup.
+      // コールバックを決して呼ばないことで、応答しない（ハングした）DNS 検索を再現する。
     });
 
+    // 【補足】偽のタイマー（vi.useFakeTimers）で時間を 3 秒（DNS_LOOKUP_TIMEOUT_MS）進め、タイムアウト処理を発火させる。
     const hostPromise = getIdeServerHost();
     await vi.advanceTimersByTimeAsync(3000);
     const host = await hostPromise;
@@ -1105,6 +1211,8 @@ describe('getIdeServerHost', () => {
     inContainer();
 
     // Simulate a slow DNS lookup
+    // 遅い DNS 検索を再現する（50ms 後に応答）。
+    // 【補足】応答前に 5 回並行に呼んでも、キャッシュ済みの同じ Promise を共有するため lookup は 1 回だけになる。
     dnsLookupMock.mockImplementation(
       (_hostname: string, callback: (err: Error | null) => void) => {
         setTimeout(() => callback(null), 50);

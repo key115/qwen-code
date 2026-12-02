@@ -68,7 +68,8 @@ type LifecycleAcpSessionBridge = AcpSessionBridge & {
   getWorkspaceRuntimeLifecycleSnapshot(): BridgeWorkspaceRuntimeLifecycleSnapshot;
 };
 
-// 【補足】タイムアウト時に「まだ起動中」を表す例外（ルート側で 503 / 再試行可能として扱う想定【推測】）。
+// 【補足】タイムアウト時に「まだ起動中」を表す例外。serve/server/error-response.ts で
+// 503（code: 'runtime_still_starting'、Retry-After: 5）に変換される。
 export class WorkspaceRuntimeStillStartingError extends Error {
   constructor() {
     super('Workspace runtime is still starting');
@@ -602,7 +603,7 @@ export class WorkspaceRuntimeCoordinator {
   // 【補足】MCP サーバー構成を変更する操作（run）を MCP キュー上で直列に実行する（routes/workspace-runtime-mcp.ts から）。
   // 1. revision を進め、状態を starting（または not_started）にする。
   // 2. キュー上でランタイムが停止中なら preheat して起動する。
-  // 3. run() を実行。失敗したら MCP 準備を別途キューに積んで状態を立て直し、例外はそのまま返す。
+  // 3. run() を実行。失敗したら MCP 準備を別途キューに積んで状態を立て直し、例外はそのまま再スローする。
   // 4. 成功したら MCP 準備（探索完了待ち）を行って結果を返す。
   // キューに入る前に失敗した（started=false、受付停止など）場合もエラーを状態に記録する。
   async runMcpRuntimeMutation<T>(run: () => Promise<T>): Promise<T> {
@@ -778,7 +779,8 @@ export class WorkspaceRuntimeCoordinator {
   // 【補足】MCP サーバーの探索完了（discoveryState === 'completed'）まで 250ms 間隔でポーリングする（最大 2 分）。
   // - 現エポックの live な状態で探索が未開始なら、1 度だけ initializeWorkspaceMcp() で探索を開始させる。
   // - revision が進んだら中断、受付停止・停止・エポック変化なら stale（受付停止だけが原因なら保留フラグを立てる）。
-  // - 探索エラーは error、期限切れは StillStartingError（状態は mcp_prepare_timed_out）。
+  // - 探索エラーは error、期限切れは StillStartingError を投げ、いずれも catch 内の recordMcpError で状態に記録する
+  //   （期限切れは mcp_prepare_timed_out）。開始時にランタイムが停止中なら先に preheat で起動する。
   private async prepareMcpRevision(revision: number): Promise<void> {
     const deadline = Date.now() + MCP_PREPARE_TIMEOUT_MS;
     let snapshot = this.lifecycle();

@@ -96,8 +96,9 @@
 // - ラウンド受け入れの判定: 残り時間が「予備時間 + 推定ラウンドコスト」に足りるか。
 // - スタンプ（budget-rounds.json）と停止マーカー（budget-stop.json）の読み書き。
 // - 検証の打ち切り（compose 床 COMPOSE_FLOOR）と、ツール並列度を考慮した収束ペアの値付け。
-// 主な利用側: packages/cli/src/commands/review/ 配下のプロンプトビルダー（agent-prompt.ts 等）、
-// compose-review、lib/coverage.ts。関連: lib/prompt-record.ts（記録ディレクトリと実行エポック）、
+// 主な利用側: packages/cli/src/commands/review/ 配下のプロンプトビルダー（agent-prompt.ts）、
+// compose-review.ts、fetch-pr.ts / capture-local.ts / plan-diff.ts（取得時の壁時計の記録）、
+// run.ts、lib/coverage.ts など。関連: lib/prompt-record.ts（記録ディレクトリと実行エポック）、
 // lib/run-ledger.ts（試行単位のセッション）、lib/budget.ts（差分サイズの段階）。
 
 import {
@@ -232,6 +233,7 @@ export const DEFAULT_DEADLINE_SECONDS: Readonly<Record<SizeTier, number>> = {
  * `env` がなければ既定の床を使う — 事前の `--deadline` 検査がそのように値付けするので、
  * 取得時の判定が実行するシェルによって変わらない。
  * 【補足】計算式: max(床, min(4800, max(1200, floor(締め切り秒 / 3))))。
+ * ここで床 = max(1200, `COMPOSE_FLOOR_ENV` の値（未設定・不正なら 1200）)。
  */
 export function planReserveSeconds(
   deadlineSeconds: number,
@@ -1742,7 +1744,8 @@ export function verifyBudgetMessage(spent: ComposeFloorExhausted): string {
 }
 
 // 【補足】budget-stop.json の内容。writeBudgetStop()/writeRoundCapStop() が書き、
-// readBudgetStop() 経由で compose-review.ts が読んで判定の上限と開示文を決める。
+// readBudgetStop() 経由で compose-review.ts が読んで判定の上限と開示文を決める
+// （ほかに lib/coverage.ts、fetch-pr.ts、recover-findings.ts も readBudgetStop() で読む）。
 export interface BudgetStop {
   /**
    * Which termination wrote this marker: the time budget (the reverse-audit

@@ -1,7 +1,14 @@
+// 【補足】このファイルの役割: HTML テーブル要素（table/thead/tbody/tfoot/tr/th/td/caption）に
+// Web Shell の標準スタイルを付けた UI 部品群（shadcn/ui ベース）。ロジックは持たない見た目専用の部品。
+// 主な利用元: data-table.tsx の DataTable（TanStack Table と組み合わせた高機能テーブル）、
+// messages/EnhancedMarkdownTable.tsx など。各部品は forwardRef で ref を対応する DOM 要素へ転送する。
 import * as React from 'react';
 
 import { cn } from '@/lib/utils';
 
+// 【補足】<table> を横スクロール可能な div（data-slot="table-container"）で包む。
+// ref・className・その他の props は内側の <table> に付き、外側の div には付かない点に注意。
+// data-table.tsx はこの table-container を querySelector で探し、スクロール位置や幅の計測に使っている。
 const Table = React.forwardRef<
   HTMLTableElement,
   React.ComponentPropsWithoutRef<'table'>
@@ -69,6 +76,7 @@ const TableFooter = React.forwardRef<
   );
 });
 
+// 【補足】行。ホバー時、行内に展開中の要素（aria-expanded）があるとき、選択時（data-state="selected"）に背景色を付ける。
 const TableRow = React.forwardRef<
   HTMLTableRowElement,
   React.ComponentPropsWithoutRef<'tr'>
@@ -86,6 +94,7 @@ const TableRow = React.forwardRef<
   );
 });
 
+// 【補足】ヘッダーセル（th）。チェックボックスを含むセル（全選択列）は右余白を詰める。
 const TableHead = React.forwardRef<
   HTMLTableCellElement,
   React.ComponentPropsWithoutRef<'th'>

@@ -8,8 +8,8 @@
 // リクエストかどうかを判定する述語（predicate）群。
 // - ブラウザのアドレスバー遷移などは Authorization ヘッダーを付けられないため、
 //   シェルの HTML や静的アセットは認証前に返す必要がある。
-// - 主な呼び出し元: serve/server/self-origin.ts、serve/run-qwen-serve.ts、
-//   serve/web-shell-static.ts（ここから再エクスポートもされる）。
+// - 主な呼び出し元: serve/server/self-origin.ts、serve/web-shell-static.ts（ここから再エクスポートされ、
+//   serve/run-qwen-serve.ts はその再エクスポート経由で isPreAuthWebShellRequest を使う）。
 import type { Request } from 'express';
 import { WEB_SHELL_PWA_ASSETS } from '@qwen-code/sdk/daemon';
 
@@ -58,8 +58,8 @@ export { WEB_SHELL_PWA_ASSETS } from '@qwen-code/sdk/daemon';
  * JSON ルートや 404 にそのまま流れる。
  *
  * 【補足】判定に使うヘッダー: `Sec-Fetch-Mode: navigate` / `Sec-Fetch-Dest: document`
- * （ブラウザが自動付与する Fetch Metadata）、またはそれらを送らない古いブラウザ向けに
- * `Accept` が text/html で始まるか。
+ * （ブラウザが自動付与する Fetch Metadata）、または `Accept` が text/html で始まるか
+ * （いずれか 1 つで true。Accept は Sec-Fetch-* を送らないクライアント向けの代替【推測】）。
  */
 export function isDocumentNavigation(req: Request): boolean {
   const fetchMode = req.headers['sec-fetch-mode'];

@@ -228,7 +228,8 @@ export const ideCommand = async (): Promise<SlashCommand> => {
     kind: CommandKind.BUILT_IN,
     supportedModes: ['interactive'] as const,
     // 【補足】install の action。手順:
-    // 1. サンドボックス（コンテナ）内からはホストの IDE に拡張を入れられないので案内のみ。
+    // 1. サンドボックス内（環境変数 SANDBOX が設定済み。docsCommand.ts と違い macOS の sandbox-exec も含む）
+    //    からはホストの IDE に拡張を入れられないので案内のみ。
     // 2. 自動インストーラーが無い IDE なら、マーケットプレイスから手動で入れるよう案内する。
     // 3. インストール成功時は設定 ide.enabled=true を保存し、拡張が起動するまで最大 5 秒（500ms × 10 回）
     //    接続を試みる（ポーリング）。それでも接続できなければ、新しいターミナルでの再実行を促す。

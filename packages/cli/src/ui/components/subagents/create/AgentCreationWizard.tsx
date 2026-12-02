@@ -308,9 +308,10 @@ export function AgentCreationWizard({
     }
   }, [stepProps, state, config, handleNext, dispatch]);
 
+  // 【補足】下の JSX 内コメント（Main content wrapped in bounding box）の訳: メインの内容を枠で囲む。
   return (
     <Box flexDirection="column">
-      {/* Main content wrapped in bounding box （メインの内容を枠で囲む） */}
+      {/* Main content wrapped in bounding box */}
       <Box
         borderStyle="single"
         borderColor={theme.border.default}

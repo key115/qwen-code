@@ -40,8 +40,8 @@ import { emitTerminalSequence } from '../../utils/terminalSequence.js';
 
 type WriteRaw = (data: string) => void;
 
-// 【補足】端末の種類ごとの通知メソッド群。どれを使うかは呼び出し側が utils/osc.ts の
-// detectTerminal() の結果などで選ぶ【推測】。
+// 【補足】端末の種類ごとの通知メソッド群。どれを使うかは呼び出し側（services/notificationService.ts の
+// sendNotification()）が utils/osc.ts の detectTerminal() の結果で選ぶ。
 export interface TerminalNotification {
   notifyITerm2: (opts: { message: string; title?: string }) => void;
   notifyKitty: (opts: { message: string; title: string; id: number }) => void;

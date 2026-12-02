@@ -192,7 +192,7 @@ export function runIssueContext(args: IssueContextArgs): IssueContextResult {
   // remain fetchable. Partial evidence beats none, and the file must say
   // which half is missing.
   // クローズ対象の検出は一回の呼び出し。
-  // 古い gh や副次的なレート制限で失敗したときも、個々の Issue の失敗と同様、何が失敗したかを特定するセクションに記録する。
+  // 古い gh や GitHub のセカンダリレート制限（secondary rate limit）で失敗したときも、個々の Issue の失敗と同様、何が失敗したかを特定するセクションに記録する。
   // --issue の追加分を取得できる限りコマンド全体は中止せず、どちらの情報が欠けたかを明示する。
   let refs: ClosingIssueRef[];
   let discoveryError: string | undefined;

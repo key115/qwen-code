@@ -10,7 +10,7 @@
 // 2. コンテナ（docker / podman）: イメージを用意し、作業ディレクトリや設定ディレクトリをマウントして
 //    コンテナ内で `qwen` を起動する
 // 主な呼び出し元: packages/cli/src/llm.tsx の起動処理（サンドボックス設定がある場合に start_sandbox() を呼び、
-// 子プロセスの終了コードで自プロセスも終了する）。bwrap は廃止済みで、指定されると移行メッセージ付きで失敗する。
+// relaunchOnExitCode() 経由で子プロセスの終了コードを使って自プロセスも終了する）。bwrap は廃止済みで、指定されると移行メッセージ付きで失敗する。
 // 【補足】ファイル名は serve/ 配下だが、`qwen serve` 専用ではなく CLI 全般のサンドボックス起動処理。
 // 環境変数（SANDBOX_FLAGS, SANDBOX_MOUNTS, SANDBOX_ENV, SANDBOX_PORTS, QWEN_SANDBOX_PROXY_COMMAND 等）で挙動を細かく調整できる。
 
@@ -59,7 +59,7 @@ const execAsync = promisify(exec);
 
 // 【補足】ホストのパスをコンテナ内のパスに変換する。Windows 以外はそのまま。
 // Windows では `C:\foo\bar` → `/c/foo/bar` のように、ドライブレターを小文字のディレクトリに変換する
-// （Docker Desktop for Windows のマウント表記に合わせるため）。
+// （【推測】Docker Desktop for Windows 等のマウント表記に合わせるため）。
 function getContainerPath(hostPath: string): string {
   if (os.platform() !== 'win32') {
     return hostPath;
@@ -470,7 +470,7 @@ export async function start_sandbox(
     );
     // start and set up proxy if QWEN_SANDBOX_PROXY_COMMAND is set
     // QWEN_SANDBOX_PROXY_COMMAND が設定されていればプロキシを起動・設定する
-    // 【補足】`*-proxied` プロファイルと組み合わせ、サンドボックス内の通信をホストのプロキシ（既定 localhost:8877）経由に限定する用途。
+    // 【補足】【推測】`*-proxied` プロファイルと組み合わせ、サンドボックス内の通信をホストのプロキシ（既定 localhost:8877）経由に限定する用途。
     const proxyCommand = process.env['QWEN_SANDBOX_PROXY_COMMAND'];
     let proxyProcess: ChildProcess | undefined = undefined;
     let sandboxProcess: ChildProcess | undefined = undefined;
@@ -904,7 +904,8 @@ export async function start_sandbox(
     );
   }
   args.push(...getSandboxPassthroughEnvArgs());
-  // 【補足】以下のパス系の環境変数は、値をコンテナ内パスに変換して渡す（マウントされている前提）。
+  // 【補足】以下のパス系の環境変数は、値を getContainerPath() でコンテナ内の表記に変換して渡す（Windows 以外では値はそのまま）。
+  // ファイル自体がコンテナから見えるかどうかはマウント次第（下の信頼ストアのコメント参照）。
   if (process.env['QWEN_CODE_MCP_APPROVALS_PATH']) {
     args.push(
       '--env',

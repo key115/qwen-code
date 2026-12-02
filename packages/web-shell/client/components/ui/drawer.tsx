@@ -1,3 +1,7 @@
+// 【補足】このファイルの役割: 画面端からスライドして出てくるパネル（ドロワー。モバイルのボトムシート等）の
+// UI 部品群（shadcn/ui ベース）。vaul ライブラリ（Radix Dialog の上に、スワイプで閉じる等の操作を加えたもの）を使用。
+// 表示方向（上下左右）は vaul が付ける data-vaul-drawer-direction 属性に応じて Tailwind クラスで配置・角丸・枠線を切り替える。
+// dialog.tsx と同様、ポータルは useWebShellPortalRoot() の要素に描画し、z-index は --web-shell-dialog-backdrop-z-index で調整する。
 import * as React from 'react';
 import { Drawer as DrawerPrimitive } from 'vaul';
 
@@ -10,6 +14,9 @@ function Drawer({
   return <DrawerPrimitive.Root data-slot="drawer" {...props} />;
 }
 
+// 【補足】開くためのトリガー。変数に React.ForwardRefExoticComponent<...> という明示的な型注釈を付けているのは、
+// vaul の型をそのまま推論させると宣言ファイル（.d.ts）生成時に型が展開されすぎる/参照できない問題を避けるため【推測】。
+// ref を Trigger（button 要素）へ転送する。
 const DrawerTrigger: React.ForwardRefExoticComponent<
   React.ComponentPropsWithoutRef<typeof DrawerPrimitive.Trigger> &
     React.RefAttributes<React.ComponentRef<typeof DrawerPrimitive.Trigger>>
@@ -22,6 +29,7 @@ const DrawerTrigger: React.ForwardRefExoticComponent<
   );
 });
 
+// 【補足】ポータル先の優先順位: 明示指定の container → Web Shell のポータルルート → 既定（document.body）。
 function DrawerPortal({
   container,
   ...props
@@ -42,6 +50,8 @@ function DrawerClose({
   return <DrawerPrimitive.Close data-slot="drawer-close" {...props} />;
 }
 
+// 【補足】背景の半透明オーバーレイ。dialog.tsx と同じ理由で backdrop-blur は使っていない。
+// 開閉アニメーションは data-[state=open/closed] 属性で切り替える。
 const DrawerOverlay: React.ForwardRefExoticComponent<
   React.ComponentPropsWithoutRef<typeof DrawerPrimitive.Overlay> &
     React.RefAttributes<HTMLDivElement>
@@ -62,12 +72,14 @@ const DrawerOverlay: React.ForwardRefExoticComponent<
   );
 });
 
+// 【補足】vaul の Content の props に、内部オーバーレイへ渡す overlayProps を加えた型。
 type DrawerContentProps = React.ComponentProps<
   typeof DrawerPrimitive.Content
 > & {
   overlayProps?: React.ComponentProps<typeof DrawerPrimitive.Overlay>;
 };
 
+// 【補足】ドロワー本体。Portal と Overlay を内包する。上下方向は最大高さ 80vh、左右方向は幅 3/4（sm 以上で max-w-sm）。
 const DrawerContent = React.forwardRef<
   React.ComponentRef<typeof DrawerPrimitive.Content>,
   DrawerContentProps

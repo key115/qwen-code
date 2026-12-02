@@ -399,7 +399,7 @@ export function listenerIdentityVerified(
 
 // 【補足】レコードの URL の /health に 1 秒タイムアウトで GET し、DaemonHealth を判定する。
 // AbortSignal.timeout() は指定時間後に自動で中断される中断シグナル（AbortSignal）。
-// redirect: 'manual' はリダイレクトを追わない設定（別ホストへ誘導されるのを防ぐ）。
+// redirect: 'manual' はリダイレクトを追わない設定（【推測】別ホストへ誘導されるのを防ぐため）。
 // 応答の中身は見ず、「HTTP 応答が返ったか」だけを生存の証拠として使う。
 export async function probeHealth(
   record: DaemonDiscoveryRecord,
@@ -416,7 +416,7 @@ export async function probeHealth(
     // recycled port, while a foreign namespace simply cannot see the pid.
     // --require-auth による 401 を含むどの HTTP 応答でもリスナーの生存が分かる。
     // 記録の PID がそれを否定できるのは、その PID を参照できる場合だけ。
-    // 同じ名前空間なら再利用されたポートに別のアプリケーションが応答する可能性があり、別の名前空間では PID が見えないこと自体に意味はない。
+    // 同じ名前空間なら再利用されたポートに別のアプリケーションが応答している可能性があるが、別の名前空間からはそもそも PID が見えない（ので否定の根拠にならない）。
     return pidResolvable && !isProcessAlive(record.pid) ? 'stale' : 'running';
   } catch {
     // The same asymmetry guards the record: an addressable pid that is gone
@@ -785,7 +785,7 @@ async function waitForExit(pid: number, timeoutMs: number): Promise<boolean> {
   return !isProcessAlive(pid);
 }
 
-// 【補足】デーモンとして再起動する CLI 本体の場所を決める。環境変数 QWEN_CLI_ENTRY があれば優先し、
+// 【補足】デーモン（`serve`）や restart の stop/start 段階として起動する CLI 本体の場所を決める（handleStart / handleRestart から使う）。環境変数 QWEN_CLI_ENTRY があれば優先し、
 // なければ現在のプロセスのスクリプト（process.argv[1]）を使う。
 function resolveCliEntry(): string | undefined {
   const configured = process.env['QWEN_CLI_ENTRY'];
@@ -877,7 +877,7 @@ const START_LOG_MAX_AGE_MS = 24 * 60 * 60_000;
  * forms are fixed.
  */
 // 完全修飾されていないランタイムや設定のディレクトリは、起動時のディレクトリを基準に解決する。
-// Windows のドライブ名なしの絶対パスは現在のドライブに依存するので、ドライブ文字か UNC の形式だけが固定のパスになる。
+// Windows の `\runtime` や `/runtime` は絶対パスだが現在のドライブに依存するので、ドライブ文字か UNC の形式だけを固定済みとみなす。
 export function resolveStartEnvPath(
   value: string | undefined,
   cwd: string,
@@ -992,12 +992,12 @@ async function printStartLogTail(file: string): Promise<void> {
 //  2. 認証まわりの検証: --require-auth / --save-token はトークン必須。ループバック以外（外部公開）の
 //     bind もトークン必須。--token はプロセス一覧（ps）から見えるので環境変数を推奨する警告を出す。
 //  3. 同じ主ワークスペースのデーモンが既に動いていれば（--port 指定時を除き）拒否。
-//  4. 検出用ディレクトリに起動ログ start-<pid>-<時刻>.log を作り、`serve` を detached で spawn。
+//  4. 検出用ディレクトリに起動ログ start-<この CLI の pid>-<時刻>.log を作り、`serve` を detached で spawn。
 //  5. 子の PID を持つ検出用レコードが現れるまで最大 30 秒ポーリング。
 //  6. レコードが出たら: 古いトークンを掃除し、--save-token なら保存、--wait なら準備完了を待ち、
 //     そうでなければ短い猶予（awaitDaemonStartupSettled）で即死しないかを確認。結果を表示する。
 //  7. 失敗時は起動ログの末尾を表示して終了コード 1。成功時は起動ログを削除する。
-// エラーは process.exit() ではなく process.exitCode = 1 を設定して return する（出力のフラッシュを妨げないため）。
+// エラーは process.exit() ではなく process.exitCode = 1 を設定して return する（【推測】出力のフラッシュを妨げないため）。
 async function handleStart(argv: StartArgs): Promise<void> {
   ignoreBrokenPipe();
   const conversationsDir = argv['conversations-dir'];
@@ -1145,7 +1145,7 @@ async function handleStart(argv: StartArgs): Promise<void> {
   // The record pid is the spawned child: serve blocks in blockForever() after
   // its listener is ready, so the CLI relaunch path cannot replace it.
   // 記録の PID は起動した子プロセスを指す。
-  // serve はリスナーの準備後に blockForever() で待つため、CLI の再起動処理が別のプロセスに置き換えることはない。
+  // serve はリスナーの準備後に blockForever() で待つため、CLI の再起動（relaunch）経路がこのプロセスを別プロセスに置き換えることはない。
   const deadline = Date.now() + START_TIMEOUT_MS;
   let record: DaemonDiscoveryRecord | undefined;
   while (Date.now() < deadline) {
@@ -1159,7 +1159,7 @@ async function handleStart(argv: StartArgs): Promise<void> {
   }
 
   if (record) {
-    // 【補足】同じポートで過去のデーモン（別 PID）用に保存されたトークンを削除し、今回の PID に紐づけて保存し直す。
+    // 【補足】同じポートで過去のデーモン（別 PID）用に保存されたトークンを削除し、--save-token 指定時は今回の PID に紐づけて保存する。
     // `token!` は --save-token 時にトークン必須を検証済みなので非 null アサーションで済ませている。
     removeStaleDaemonTokens(record.port, record.pid);
     if (argv['save-token']) {
@@ -1184,7 +1184,7 @@ async function handleStart(argv: StartArgs): Promise<void> {
     // survive it or fail it, instead of reporting a start that cannot be
     // stopped because the process is already gone.
     // 記録を公開するのはリスナーのコールバックで、その後にデーモンがランタイムを構築する。
-    // サービスの提供を確認できないまま、すでに終了して停止操作もできないものを起動成功と表示しないよう、--wait を指定しない場合も短い猶予を設けて生存か失敗を確かめる。
+    // そのため記録があるだけではサービスを提供するとは限らない。すでに終了して停止もできないものを起動成功と報告しないよう、--wait なしでも短い猶予を設けて生き残るか失敗するかを確かめる。
     const settled: DaemonStartupSettlement | undefined =
       ready !== undefined
         ? undefined
@@ -1285,7 +1285,7 @@ async function handleStatus(argv: StatusArgs): Promise<void> {
       }
       // A refused removal means the record is still there — a concurrent
       // instance republished it — so it stays listed under its own pid.
-      // 記録の削除を拒まれた場合、別インスタンスが同時に公開し直した記録が残っているため、そのインスタンスの PID で一覧に載せる。
+      // 記録の削除を拒まれたなら、別インスタンスが同時に公開し直した記録がまだ存在するので、この行は自分の PID のまま一覧に残す。
       if (
         !removeDaemonDiscovery(row.entry.record.port, {
           expectedPid: row.entry.record.pid,
@@ -1959,7 +1959,7 @@ export async function runDaemonRestart(
   // 【補足】処理の流れ:
   //  1. 計画エラー・通知を表示。
   //  2. 停止前チェック: 自分がそのデーモン配下で動いていないか / ワークスペースが今も有効か /
-  //     稼働中デーモンが渡すトークンを拒否しないか（拒否されるなら再起動後に接続できなくなるため中止）。
+  //     稼働中デーモンが渡すトークンを拒否しないか（拒否されるなら中止。restart はデーモンの資格情報を引き継ぐ前提のため）。
   //  3. 保存済みトークンを停止前に読み取っておく。
   //  4. `daemon stop` を実行。失敗してもレコードが消えていれば（自然終了済み）起動へ進む。
   //  5. `daemon start --wait` を実行し、同じポートに新しい PID/開始時刻のレコードが出たか確認。
@@ -2027,7 +2027,7 @@ export async function runDaemonRestart(
     // Every stop refusal leaves the record in place. A missing record means
     // the daemon exited on its own while the stop leg started.
     // 停止を拒否した場合は必ず記録が残る。
-    // 停止段階の開始時に記録が消えていたら、デーモンが自分で終了したことを示す。
+    // （停止が失敗したのに）記録が無ければ、停止段階の開始と前後してデーモンが自ら終了したことを意味する。
     if (deps.entries().some((entry) => entry.record.port === record.port)) {
       return 1;
     }

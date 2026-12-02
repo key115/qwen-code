@@ -35,7 +35,8 @@ import {
 // HTTP リクエストは supertest の request(app) で Express アプリに直接送る（実ポートは開かない）。
 // 本番での登録元は packages/cli/src/serve/server.ts。
 
-// 【補足】本番の mutate ミドルウェア（変更系ルートの認可・排他制御）を素通しにするスタブ。
+// 【補足】本番の mutate ミドルウェア（変更系ルートの認可ゲート。server.ts の createMutationGate で
+// 作られる）を素通しにするスタブ。
 // `mutate({ strict: true })` のように「オプションを受け取ってミドルウェアを返す関数」として
 // 呼ばれるため、引数を無視して next() だけ呼ぶミドルウェアを返す。`as never` は型合わせのための
 // キャスト（Java の無検査キャストに近い）で、テストでは認可の挙動を対象外にしている。
@@ -817,6 +818,8 @@ describe('workspace Git branch routes against a real repo (R10 #2)', () => {
       // The ` in file ` arm owns the whole config-error family to end of
       // line — a SPACE-BEARING include target keeps no tail (the sweep's
       // whitespace-token boundary cannot own that class).
+      // ` in file ` 分岐は config エラー系の行末までをすべて引き受ける — 空白を含む include 先の
+      // パスでも末尾が残らない（空白区切りのトークン単位で動く一掃処理では、この種類を扱えないため）。
       const out = classify(
         "fatal: bad numeric config value '999999999999999999999' for 'core.abbrev' in file /tmp/probe/inc sha/red/bad5.gitconfig: out of range",
       );
@@ -826,6 +829,8 @@ describe('workspace Git branch routes against a real repo (R10 #2)', () => {
       expect(text).not.toContain('sha/red');
       // The fail-closed sweep owns what no shape arm names: any
       // surviving absolute-path token goes, whatever sentence wraps it.
+      // どの形の分岐も扱わないものは、フェイルクローズの一掃が引き受ける: 残った絶対パス風の
+      // トークンは、どんな文に囲まれていても消される。
       const other = classify(
         'fatal: cannot parse /tmp/probe/inc/shared/bad5.gitconfig header',
       );
@@ -835,6 +840,8 @@ describe('workspace Git branch routes against a real repo (R10 #2)', () => {
       // An apostrophe-bearing include target stops the quoted arm's
       // [^']* payload early: the prefix still redacts, and the tail
       // carries no absolute-path token for the sweep to miss.
+      // アポストロフィを含む include 先は、引用符付き分岐の [^']* ペイロードを途中で止めてしまう:
+      // それでも接頭辞は伏せ字になり、残りの部分には一掃が見逃すような絶対パストークンは含まれない。
       const apos = classify(
         "fatal: unable to access '/tmp/probe/Team's cfg.gitconfig': No such file or directory",
       );
@@ -846,6 +853,10 @@ describe('workspace Git branch routes against a real repo (R10 #2)', () => {
       // '<path>' does not appear to be a git repository`): the sweep's
       // whitespace-token boundary would keep everything past the first
       // space, so the quoted-path arm owns the whole quoted payload.
+      // git の「引用符付きパス」の慣習では、空白を含むペイロードが引用符の中に入る（git の
+      // die(_("'%s' …)) 系。例: `fatal: '<path>' does not appear to be a git repository`）:
+      // 空白区切りトークンの一掃では最初の空白より後ろが残ってしまうので、引用符付きパスの分岐が
+      // 引用符内のペイロード全体を引き受ける。
       const quoted = classify(
         "fatal: '/tmp/probe/My Repos/app.git' does not appear to be a git repository",
       );
@@ -856,6 +867,8 @@ describe('workspace Git branch routes against a real repo (R10 #2)', () => {
       // An apostrophe INSIDE the quoted path stops the quoted-path
       // arm's raw payload early (git prints the path unescaped); the
       // fragment arm drops everything up to the closing quote.
+      // 引用符付きパスの「内部」にアポストロフィがあると、その分岐の生のペイロードは途中で止まる
+      // （git はパスをエスケープせずに出力する）。断片を扱う分岐が閉じ引用符までをすべて落とす。
       const aposPath = classify(
         "fatal: '/Users/o'brien/git/qwen-code' does not appear to be a git repository",
       );
@@ -866,6 +879,8 @@ describe('workspace Git branch routes against a real repo (R10 #2)', () => {
       expect(aposPathText).toContain('<path>');
       // The transport negative control: a URL's slashes follow the
       // scheme's colon, so the sweep leaves it verbatim.
+      // 通信エラー側の否定的対照例: URL のスラッシュはスキームのコロンの後に続くので、一掃処理は
+      // それをそのまま残す（リモート URL はユーザーが原因を把握するのに必要な情報）。
       const url = classify(
         "fatal: unable to access 'https://example.invalid/org/repo.git/': Could not resolve host",
       );
@@ -877,6 +892,8 @@ describe('workspace Git branch routes against a real repo (R10 #2)', () => {
       // Empty stdout/stderr parts are dropped before the join, so a shape
       // arriving on stdout alone sits at line 1 — the anchored branches
       // match line 1 only.
+      // 空の stdout/stderr は結合前に捨てられるので、stdout だけに出た形は 1 行目に来る —
+      // 行頭固定の分岐は 1 行目にだけ一致する。
       const out = { status: 0, body: {} as Record<string, unknown> };
       const res = {
         status(code: number) {
@@ -905,8 +922,18 @@ describe('workspace Git branch routes against a real repo (R10 #2)', () => {
       // config-lock failures, and neither the cwd substitution nor
       // findGitRoot covers it — the path must still not leave the
       // process boundary.
+      //
+      // 日本語
+      // リンクされた worktree の .git は「ファイル」で、メインリポジトリの .git ディレクトリ内を
+      // 指している。git は config のロック失敗時に「その」絶対パスを出力するが、cwd の置換でも
+      // findGitRoot でも拾えない — それでもそのパスがプロセス境界の外に出てはならない。
+      // 【補足】このテストは実際の git を呼ばず、`.git` ファイル・commondir・FIFO・シンボリックリンク等の
+      // 「リポジトリっぽい構造」を手で作り、stderr 文字列を直接与えて伏せ字の挙動だけを網羅的に確認する。
+      // 後半では HOME / XDG_CONFIG_HOME 環境変数を一時的に書き換えるため、finally で必ず元に戻している。
       const root = fs.mkdtempSync(path.join(os.tmpdir(), 'qwen-redact-'));
       try {
+        // 【補足】任意の cwd で sendGitError を呼ぶ版の classify。未分類時の委譲先 sendBridgeError も
+        // スタブにして、500 とメッセージを out に記録する。
         function classifyAt(
           cwd: string,
           stderr: string,
@@ -978,6 +1005,8 @@ describe('workspace Git branch routes against a real repo (R10 #2)', () => {
 
         // A cwd BELOW the worktree root must not disable the redaction:
         // the .git file lives at the git root, which is probed instead.
+        // worktree ルートより「下」の cwd でも伏せ字が無効になってはならない: .git ファイルは
+        // Git ルートにあるので、代わりにそちらを調べる。
         const sub = path.join(wt, 'sub');
         fs.mkdirSync(sub, { recursive: true });
         const outSub = classifyAt(
@@ -989,6 +1018,8 @@ describe('workspace Git branch routes against a real repo (R10 #2)', () => {
 
         // A submodule's gitdir (under the superproject, conventionally a
         // RELATIVE gitdir: value) is outside the workspace tree too.
+        // サブモジュールの gitdir（スーパープロジェクト配下にあり、慣習的に「相対」の gitdir: 値）も
+        // ワークスペースツリーの外にある。
         const superGit = path.join(root, 'super', '.git', 'modules', 'sub');
         fs.mkdirSync(superGit, { recursive: true });
         const subWt = path.join(root, 'super', 'sub');
@@ -1009,6 +1040,8 @@ describe('workspace Git branch routes against a real repo (R10 #2)', () => {
         // A gitdir whose parent is NOT named worktrees (a relocated
         // admin dir) is resolved through the commondir FILE git writes
         // inside it, not the layout heuristic.
+        // 親ディレクトリが worktrees という名前「ではない」gitdir（移設された管理ディレクトリ）は、
+        // ディレクトリ配置からの推測ではなく、git がその中に書く commondir ファイル経由で解決する。
         const movedGit = path.join(root, 'moved-admin');
         fs.mkdirSync(movedGit, { recursive: true });
         fs.writeFileSync(
@@ -1033,6 +1066,14 @@ describe('workspace Git branch routes against a real repo (R10 #2)', () => {
         // target; the gitdir arm still redacts the admin dir itself (the
         // main dir is simply unknowable in this shape — git's own error
         // would name the commondir path, not the main gitdir).
+        //
+        // 日本語
+        // FIFO（名前付きパイプ）の commondir が、この共有エラー経路でデーモンの同期的な先頭読み込みを
+        // 固まらせてはならない: FIFO に対する openSync は書き込み側が現れるまでブロックする。
+        // ガードは読めない対象と同様に null を返す。gitdir 分岐は管理ディレクトリ自体を引き続き
+        // 伏せ字にする（この形ではメインのディレクトリは単に知りようがない — git 自身のエラーも
+        // メインの gitdir ではなく commondir のパスを示すはず）。
+        // 【補足】mkfifo は Windows に無いため POSIX 環境でだけ実行する。
         if (process.platform !== 'win32') {
           const fifoGit = path.join(root, 'fifo-admin');
           fs.mkdirSync(fifoGit, { recursive: true });
@@ -1052,6 +1093,8 @@ describe('workspace Git branch routes against a real repo (R10 #2)', () => {
 
         // Deliberate over-redaction: the parser accepts forms beyond
         // git's same-line grammar, because over-redaction cannot leak.
+        // 意図的な過剰伏せ字: パーサーは git の「同じ行」の文法より広い形（ここでは `gitdir:` の後で
+        // 改行する形）も受け付ける。伏せ字が多すぎても情報は漏れないため。
         const nlWt = path.join(root, 'nl-wt');
         fs.mkdirSync(nlWt, { recursive: true });
         fs.writeFileSync(path.join(nlWt, '.git'), `gitdir:\n ${wtGit}\n`);
@@ -1065,6 +1108,9 @@ describe('workspace Git branch routes against a real repo (R10 #2)', () => {
         // The .git file is workspace-controlled content on the daemon's
         // shared error path: the read is head-bounded, and a valid
         // target inside the head must still parse past an oversize tail.
+        // .git ファイルはワークスペース側が制御できる内容で、デーモンの共有エラー経路で読まれる:
+        // 読み込みは先頭の一定サイズに制限され、その範囲内にある有効な対象は、巨大な末尾が
+        // 続いていても解析できなければならない。
         const bigWt = path.join(root, 'big-wt');
         fs.mkdirSync(bigWt, { recursive: true });
         fs.writeFileSync(
@@ -1081,6 +1127,9 @@ describe('workspace Git branch routes against a real repo (R10 #2)', () => {
         // git echoes the REALPATHED spelling of the gitdir (macOS
         // /tmp -> /private/tmp, or any symlink component): a gitfile
         // pointing through a symlink must redact the canonical form.
+        // git は gitdir の「実パス化した」表記を出力する（macOS の /tmp -> /private/tmp や、任意の
+        // シンボリックリンクを含むパス）: シンボリックリンク経由を指す gitfile では、正規化後の形を
+        // 伏せ字にしなければならない。
         const alias = path.join(root, 'alias-git');
         fs.symlinkSync(mainGit, alias, 'dir');
         const aliasWt = path.join(root, 'alias-wt');
@@ -1099,6 +1148,8 @@ describe('workspace Git branch routes against a real repo (R10 #2)', () => {
         // Inherited config files git echoes by absolute path when one is
         // malformed — the child env always reads the defaults (gitEnv
         // strips the redirectors), so they are redacted too.
+        // 継承される設定ファイルは、不正な形式のとき git が絶対パスで出力する — 子プロセスの環境は
+        // 常に既定の場所を読む（gitEnv がリダイレクト用の環境変数を除去する）ので、それらも伏せ字にする。
         const home = process.env['HOME'];
         expect(home).toBeTruthy();
         const outCfg = classifyAt(
@@ -1106,6 +1157,7 @@ describe('workspace Git branch routes against a real repo (R10 #2)', () => {
           `fatal: bad config line 1 in file ${path.join(home!, '.gitconfig')}`,
         );
         // The unclassified fall-through carries the text in `error`.
+        // 未分類のフォールスルーではテキストが `error` に入る。
         const cfgText = String(outCfg.body['error'] ?? outCfg.body['message']);
         expect(cfgText).not.toContain(home!);
         expect(cfgText).toContain('<home>');
@@ -1114,6 +1166,9 @@ describe('workspace Git branch routes against a real repo (R10 #2)', () => {
         // semantics (truncated at the NUL), while Node's fs layer
         // rejects NUL — the redaction key must be the truncated form
         // git will actually echo.
+        // gitdir の対象に NUL バイトがある場合: git は C 文字列として読む（NUL で切れる）一方、
+        // Node の fs 層は NUL を拒否する — 伏せ字のキーは git が実際に出力する、切り詰められた形で
+        // なければならない。
         fs.writeFileSync(
           path.join(wt, '.git'),
           Buffer.concat([
@@ -1134,6 +1189,9 @@ describe('workspace Git branch routes against a real repo (R10 #2)', () => {
         // truncated-head arm must key on the NUL-normalized form too —
         // git's C-string echo never contains the NUL a raw-capture key
         // would require, so the prefix token would never match.
+        // NUL で切れる対象で、さらに読み込み先頭が埋め草の途中で切れる場合: 先頭切り詰め用の分岐も
+        // NUL 正規化後の形をキーにしなければならない — git の C 文字列出力には、生のまま取り込んだ
+        // キーが要求する NUL が決して含まれないので、接頭辞トークンが一致しなくなるため。
         const padWt = path.join(root, 'pad-wt');
         fs.mkdirSync(padWt, { recursive: true });
         fs.writeFileSync(
@@ -1157,6 +1215,10 @@ describe('workspace Git branch routes against a real repo (R10 #2)', () => {
         // target verbatim; sideband glue can extend the run) must not
         // survive on the wire, and a key-less long run must not cost
         // the daemon's single event loop a quadratic scan.
+        // 接頭辞トークン分岐は、キーを含む空白区切りトークン「全体」を消費する: 空白なしで連結された
+        // 末尾（git は対象をそのまま出力し、サイドバンドの連結で連続が伸びうる）が通信に残っては
+        // ならず、キーを含まない長い連続がデーモンの唯一のイベントループに二次オーダーの走査を
+        // 強いてもならない。
         const glued = classifyAt(
           padWt,
           `error: could not lock config file ${wtGit}${'a'.repeat(100_000)}`,
@@ -1168,6 +1230,9 @@ describe('workspace Git branch routes against a real repo (R10 #2)', () => {
         // The commondir pointer gets the same C-string NUL truncation:
         // a NUL-bearing pointer to a sibling outside the worktrees
         // heuristic must still redact the path git resolves.
+        // commondir のポインタにも同じ C 文字列としての NUL 切り詰めを適用する: worktrees の
+        // 配置推測から外れた兄弟ディレクトリを指す NUL 入りのポインタでも、git が解決するパスを
+        // 伏せ字にしなければならない。
         const gd = path.join(root, 'gd');
         fs.mkdirSync(gd, { recursive: true });
         fs.writeFileSync(
@@ -1194,6 +1259,10 @@ describe('workspace Git branch routes against a real repo (R10 #2)', () => {
         // $XDG_CONFIG_HOME falls back to ~/.config (it is not a relative
         // 'git/config'), and $XDG_CONFIG_HOME is honored with no $HOME
         // at all — the redaction must mirror both.
+        // git の xdg_config_home の解決規則: 設定されているが「空」の $XDG_CONFIG_HOME は
+        // ~/.config にフォールバックし（相対の 'git/config' にはならない）、$HOME がまったく
+        // 無くても $XDG_CONFIG_HOME は尊重される — 伏せ字処理も両方を同じように扱う必要がある。
+        // 【補足】process.env を書き換えるため、元の値を保存して finally で復元する。
         const prevHome = process.env['HOME'];
         const prevXdg = process.env['XDG_CONFIG_HOME'];
         try {
@@ -1225,6 +1294,8 @@ describe('workspace Git branch routes against a real repo (R10 #2)', () => {
           // git concatenates HOME/XDG verbatim (`%s/.gitconfig` % $HOME):
           // a trailing-slash value echoes a double-slash spelling that a
           // path.join'd key never matches.
+          // git は HOME/XDG をそのまま連結する（`%s/.gitconfig` % $HOME）: 末尾スラッシュ付きの値だと
+          // 二重スラッシュの表記が出力され、path.join で作ったキーとは決して一致しない。
           const fakeHome = path.join(root, 'home');
           process.env['HOME'] = `${fakeHome}/`;
           delete process.env['XDG_CONFIG_HOME'];
@@ -1240,6 +1311,8 @@ describe('workspace Git branch routes against a real repo (R10 #2)', () => {
 
           // The XDG fallback keeps the verbatim junction too: git builds
           // it as `%s/.config/git/config` % $HOME, double slash and all.
+          // XDG のフォールバックもそのままの連結を保つ: git は `%s/.config/git/config` % $HOME として
+          // 組み立てるので、二重スラッシュもそのまま出る。
           const outFallback = classifyAt(
             wt,
             `fatal: bad config line 1 in file ${fakeHome}//.config/git/config`,
@@ -1272,6 +1345,9 @@ describe('workspace Git branch routes against a real repo (R10 #2)', () => {
         // git echoes those targets in the same two shapes — redact the
         // payload wherever it points (the default locations keep their
         // <home> label: the shape arms run after them and skip '<').
+        // include.path は任意の場所から設定ファイルを読み込み、git はその対象を同じ 2 つの形で
+        // 出力する — どこを指していてもペイロードを伏せ字にする（既定の場所は <home> ラベルを保つ:
+        // 形ベースの分岐はそれらの後に実行され、'<' で始まるものは飛ばすため）。
         const shared = path.join(root, 'team', 'company.gitconfig');
         const outInclude = classifyAt(
           wt,
@@ -1295,6 +1371,8 @@ describe('workspace Git branch routes against a real repo (R10 #2)', () => {
         // git echoes the config path UNQUOTED in the bad-config-line
         // shape — a space-bearing path must redact whole, not to the
         // first space.
+        // git は bad-config-line の形では設定パスを引用符「なし」で出力する — 空白を含むパスも、
+        // 最初の空白までではなく全体が伏せ字にならなければならない。
         const spaced = path.join(root, 'team dir', 'company.gitconfig');
         const outSpaced = classifyAt(
           wt,
@@ -1304,10 +1382,13 @@ describe('workspace Git branch routes against a real repo (R10 #2)', () => {
           outSpaced.body['error'] ?? outSpaced.body['message'],
         );
         // The whole path goes, tail included.
+        // 末尾も含めてパス全体が消える。
         expect(spacedText).toBe('fatal: bad config line 3 in file <config>');
 
         // The unable-to-access shape is also git's TRANSPORT error: a
         // remote URL is not a config target and must survive verbatim.
+        // unable-to-access の形は git の「通信」エラーでもある: リモート URL は設定ファイルの
+        // 対象ではないので、そのまま残らなければならない。
         const outUrl = classifyAt(
           wt,
           "fatal: unable to access 'https://example.invalid/org/repo.git/': Could not resolve host",
@@ -1317,6 +1398,7 @@ describe('workspace Git branch routes against a real repo (R10 #2)', () => {
         expect(urlText).not.toContain('<config>');
 
         // A Windows drive-letter path is an absolute config target too.
+        // Windows のドライブレター付きパスも絶対パスの設定対象である。
         const winShared = 'D:\\a\\_temp\\team\\company.gitconfig';
         const outWin = classifyAt(
           wt,
@@ -1327,6 +1409,7 @@ describe('workspace Git branch routes against a real repo (R10 #2)', () => {
         expect(winText).not.toContain('_temp');
 
         // git-for-Windows predominantly echoes forward-slash paths.
+        // Git for Windows は主にスラッシュ区切りのパスを出力する。
         const winFwd = 'D:/a/_temp/team/company.gitconfig';
         const outFwd = classifyAt(
           wt,
@@ -1337,6 +1420,7 @@ describe('workspace Git branch routes against a real repo (R10 #2)', () => {
         expect(fwdText).not.toContain('_temp');
 
         // So is a UNC share path.
+        // UNC 共有パス（`\\server\share\...`）も同様。
         const uncShared = String.raw`\\server\share\team.gitconfig`;
         const outUnc = classifyAt(
           wt,
@@ -1349,6 +1433,8 @@ describe('workspace Git branch routes against a real repo (R10 #2)', () => {
         // The system gitconfig path is build-time (ETC_GITCONFIG) —
         // Homebrew git reads /opt/homebrew/etc/gitconfig — so any path
         // ENDING in /etc/gitconfig redacts, prefix included.
+        // システムの gitconfig のパスはビルド時に決まる（ETC_GITCONFIG）— Homebrew の git は
+        // /opt/homebrew/etc/gitconfig を読む — ので、/etc/gitconfig で「終わる」パスは接頭辞ごと伏せ字にする。
         const outEtc = classifyAt(
           wt,
           'fatal: bad config line 1 in file /etc/gitconfig',
@@ -1370,6 +1456,9 @@ describe('workspace Git branch routes against a real repo (R10 #2)', () => {
         // A gitdir line longer than the read head: git echoes the WHOLE
         // target, so the truncated capture redacts as a prefix token —
         // the tail past the head must not reach the client either.
+        // 読み込み先頭サイズより長い gitdir 行: git は対象「全体」を出力するので、切り詰めて
+        // 取り込んだものは接頭辞トークンとして伏せ字にする — 先頭範囲より後ろの末尾もクライアントに
+        // 届いてはならない。
         const longTarget = `/${'p'.repeat(9 * 1024)}`;
         const longWt = path.join(root, 'long-wt');
         fs.mkdirSync(longWt, { recursive: true });
@@ -1387,6 +1476,10 @@ describe('workspace Git branch routes against a real repo (R10 #2)', () => {
     });
   });
 
+  // 【補足】ここから pull の stash/force オプションの実動作テスト。
+  // stash: true は「ローカル変更を自動 stash → pull → stash を戻す（pop 相当）」。
+  // リモートは別ファイル（remote-only.txt）だけを変更しているので衝突せず、両方の変更が残り、
+  // stash 一覧も空に戻ることを確認する。
   it('updates a dirty tree and restores the local changes with stash', async () => {
     const dir = makeRepo();
     const clone = makeUpstream(dir);
@@ -1407,6 +1500,9 @@ describe('workspace Git branch routes against a real repo (R10 #2)', () => {
     expect(git(dir, 'stash', 'list').trim()).toBe('');
   });
 
+  // 【補足】リモートとローカルが同じ a.txt を変更している場合、pull 自体は成功（200）するが
+  // stash の復元が衝突する。このとき stashRestoreConflict: true と stash エントリの SHA を返し、
+  // エントリは消さずに残す（ユーザーが手動で回収できるように）ことを検証する。
   it('reports stashRestoreConflict when the stash restore conflicts', async () => {
     const dir = makeRepo();
     const clone = makeUpstream(dir);
@@ -1431,6 +1527,9 @@ describe('workspace Git branch routes against a real repo (R10 #2)', () => {
     commitAndPush(clone, 'a.txt', 'remote\n');
     // A conflicting local commit so the merge stops, plus untracked work
     // the auto-stash has to bring back.
+    // マージが止まるように衝突するローカルコミットを作り、さらに自動 stash が戻すべき未追跡の作業も置く。
+    // 【補足】期待値: マージは中止され（MERGE_HEAD が残らない）、未追跡ファイルは復元され、
+    // 409 pull_failed のメッセージに「restored」が含まれ、パスは伏せ字になる。
     fs.writeFileSync(path.join(dir, 'a.txt'), 'local commit\n');
     git(dir, 'add', '.');
     git(dir, 'commit', '-q', '-m', 'local');
@@ -1450,6 +1549,8 @@ describe('workspace Git branch routes against a real repo (R10 #2)', () => {
     expect(fs.existsSync(path.join(dir, '.git', 'MERGE_HEAD'))).toBe(false);
   });
 
+  // 【補足】force: true はローカルの変更（追跡ファイルの編集・未追跡ファイル）を破棄してから
+  // 上流に合わせる。a.txt が元の "one" に戻り、b.txt が消え、リモートの変更が入ることを確認する。
   it('discards the local changes and updates with force', async () => {
     const dir = makeRepo();
     const clone = makeUpstream(dir);
@@ -1467,6 +1568,9 @@ describe('workspace Git branch routes against a real repo (R10 #2)', () => {
     expect(fs.existsSync(path.join(dir, 'remote-only.txt'))).toBe(true);
   });
 
+  // 【補足】ローカルに未 push のコミットがある（上流と分岐している）場合、force は
+  // ローカルコミットまで失わせるおそれがあるため拒否され 409 diverged になる。
+  // 拒否時に作業ツリーの変更（a.txt）が破棄されていないことも確認する。
   it('maps the force refusal on a diverged branch to 409 diverged', async () => {
     const dir = makeRepo();
     const clone = makeUpstream(dir);
@@ -1485,6 +1589,9 @@ describe('workspace Git branch routes against a real repo (R10 #2)', () => {
     expect(fs.readFileSync(path.join(dir, 'a.txt'), 'utf8')).toBe('local\n');
   });
 
+  // 【補足】ワークスペースがリポジトリのサブディレクトリの場合、force はワークスペース外
+  // （dir/a.txt）の変更まで破棄してしまうため対応しない（409 force_unsupported）。
+  // 内外どちらの変更も残っていることを確認する。
   it('maps the subdirectory force refusal to 409 force_unsupported without discarding', async () => {
     const dir = makeRepo();
     const clone = makeUpstream(dir);
@@ -1521,6 +1628,11 @@ describe('workspace Git branch routes against a real repo (R10 #2)', () => {
       fs.writeFileSync(path.join(dir, 'a.txt'), 'local\n');
       // Wedge refs/stash after the merge so dropping the restored entry
       // fails with git's "Unable to create '<abs path>.lock'" notice.
+      // マージ後に refs/stash を固め、復元済みエントリの削除（drop）が git の
+      // "Unable to create '<絶対パス>.lock'" という通知で失敗するようにする。
+      // 【補足】post-merge フックで refs/stash.lock を作ることで、pull 成功後の stash drop だけを
+      // 失敗させている。hooksPath を明示するのはホストのグローバルなフック設定の影響を避けるため。
+      // シェルスクリプトのフックは Windows で動かないので it.skipIf で除外している。
       git(dir, 'config', 'core.hooksPath', path.join(dir, '.git', 'hooks'));
       const hook = path.join(dir, '.git', 'hooks', 'post-merge');
       fs.writeFileSync(hook, '#!/bin/sh\n: > .git/refs/stash.lock\n');
@@ -1533,6 +1645,7 @@ describe('workspace Git branch routes against a real repo (R10 #2)', () => {
       expect(response.status).toBe(200);
       expect(response.body.output).toContain('could not be dropped');
       // The kept entry is named by SHA, not only by its volatile slot.
+      // 残したエントリは、変わりうるスロット番号（stash@{0} など）だけでなく SHA で示される。
       expect(response.body.output).toContain(
         git(dir, 'rev-parse', 'refs/stash').trim(),
       );
@@ -1541,6 +1654,8 @@ describe('workspace Git branch routes against a real repo (R10 #2)', () => {
     },
   );
 
+  // 【補足】衝突でマージが途中で止まった（MERGE_HEAD がある）状態で stash 付き pull を呼ぶと、
+  // 進行中の操作を壊さないよう 409 operation_in_progress で拒否し、MERGE_HEAD を残すことを検証する。
   it('maps an in-progress merge to 409 operation_in_progress', async () => {
     const dir = makeRepo();
     const clone = makeUpstream(dir);
@@ -1563,6 +1678,8 @@ describe('workspace Git branch routes against a real repo (R10 #2)', () => {
     expect(fs.existsSync(path.join(dir, '.git', 'MERGE_HEAD'))).toBe(true);
   });
 
+  // 【補足】ワークスペースのパス自体に "dirty" という語が含まれていても、緩いキーワード判定が
+  // パス由来の文字列に反応して dirty_working_tree に誤分類しないこと（伏せ字後の文字列で判定する）を検証する。
   it('does not misclassify a non-dirty error when the workspace path contains "dirty"', async () => {
     const parent = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qwen-dirty-utils-')),
@@ -1578,6 +1695,7 @@ describe('workspace Git branch routes against a real repo (R10 #2)', () => {
     git(dir, 'add', '.');
     git(dir, 'commit', '-q', '-m', 'init');
     // Wedge the index lock so write-tree fails (a 500, not a dirty-tree 409).
+    // インデックスのロックを固めて write-tree を失敗させる（dirty-tree の 409 ではなく 500 になるはず）。
     fs.writeFileSync(path.join(dir, '.git', 'index.lock'), '');
 
     const response = await request(appWithWorkspace(dir))
@@ -1589,8 +1707,11 @@ describe('workspace Git branch routes against a real repo (R10 #2)', () => {
   });
 });
 
+// 【補足】checkout の「ローカル変更がある場合の解決策」（stash / force）を実リポジトリで検証する群。
+// Web UI では、オプションなし checkout が 409 dirty_working_tree を返すと、ユーザーに
+// 「変更を退避して切り替え（stash）」か「変更を破棄して切り替え（force）」を選ばせる。
 describe('checkout resolutions against a real repo', () => {
-  /** The main branch with a dirty a.txt; feature carries a conflicting one. */
+  /** The main branch with a dirty a.txt; feature carries a conflicting one. （main ブランチで a.txt が未コミット変更あり。feature ブランチには衝突する a.txt がある） */
   function dirtyCheckoutRepo(): string {
     const dir = makeRepo();
     const mainBranch = git(dir, 'branch', '--show-current').trim();
@@ -1617,6 +1738,9 @@ describe('checkout resolutions against a real repo', () => {
     );
   });
 
+  // 【補足】stash 付き checkout: 変更（未追跡の b.txt も含む）を stash に退避して切り替える。
+  // pull と違い、退避した変更は切り替え先に適用せず stash エントリとして残し、その SHA を返す
+  // （別ブランチの変更を新しいブランチに持ち込まないため）。
   it('stash checkout switches and reports the kept entry', async () => {
     const dir = dirtyCheckoutRepo();
     fs.writeFileSync(path.join(dir, 'b.txt'), 'untracked\n');
@@ -1634,6 +1758,7 @@ describe('checkout resolutions against a real repo', () => {
     expect(fs.existsSync(path.join(dir, 'b.txt'))).toBe(false);
   });
 
+  // 【補足】force 付き checkout: 変更を破棄して切り替える。stash は作られない（stashSha なし）。
   it('force checkout discards the local changes and switches', async () => {
     const dir = dirtyCheckoutRepo();
     fs.writeFileSync(path.join(dir, 'b.txt'), 'untracked\n');
@@ -1649,6 +1774,8 @@ describe('checkout resolutions against a real repo', () => {
     expect(fs.existsSync(path.join(dir, 'b.txt'))).toBe(false);
   });
 
+  // 【補足】存在しないブランチへの stash 付き checkout: 切り替えに失敗したら退避した変更を
+  // 元に戻し（stash 一覧は空）、409 checkout_failed（メッセージに "restored"）を返す。
   it('maps a failed stash checkout to 409 checkout_failed with the changes restored', async () => {
     const dir = dirtyCheckoutRepo();
 
@@ -1666,6 +1793,8 @@ describe('checkout resolutions against a real repo', () => {
     expect(git(dir, 'stash', 'list').trim()).toBe('');
   });
 
+  // 【補足】force 付き checkout は、切り替え先の ref が解決できない場合に「先に変更だけ破棄して
+  // 切り替えは失敗」という最悪の結果にならないよう、破棄前に拒否することを検証する。
   it('force checkout refuses an unresolvable ref without discarding', async () => {
     const dir = dirtyCheckoutRepo();
 
@@ -1688,6 +1817,8 @@ describe('checkout resolutions against a real repo', () => {
     // The hook fails the checkout after HEAD moved: the switch completed,
     // so the entry must be kept (not applied onto the new branch) and its
     // SHA forwarded to the client.
+    // フックは HEAD が移動した「後」に checkout を失敗させる: 切り替え自体は完了しているので、
+    // エントリは（新しいブランチに適用せず）残し、その SHA をクライアントに伝えなければならない。
     const hook = path.join(dir, '.git', 'hooks', 'post-checkout');
     fs.writeFileSync(hook, '#!/bin/sh\nexit 1\n');
     fs.chmodSync(hook, 0o755);
@@ -1705,6 +1836,7 @@ describe('checkout resolutions against a real repo', () => {
     expect(git(dir, 'stash', 'list')).toContain('auto-stash before checkout');
     expect(git(dir, 'branch', '--show-current').trim()).toBe('feature');
     // The entry was not applied onto the new branch.
+    // エントリは新しいブランチに適用されていない。
     expect(fs.readFileSync(path.join(dir, 'a.txt'), 'utf8')).toBe('feature\n');
     expect(fs.existsSync(path.join(dir, 'b.txt'))).toBe(false);
   });
@@ -1715,6 +1847,9 @@ describe('checkout resolutions against a real repo', () => {
     // A hook detail far past the client-visible bound: the entry naming
     // must sit ahead of it so the bound cannot truncate the only record
     // of where the changes went.
+    // クライアントに見える上限（512 文字）をはるかに超えるフックの詳細出力: エントリの案内は
+    // それより前に置かれていなければならない。さもないと、変更の行き先を示す唯一の記録が上限で
+    // 切り捨てられてしまう。
     const hook = path.join(dir, '.git', 'hooks', 'post-checkout');
     fs.writeFileSync(
       hook,
@@ -1733,6 +1868,8 @@ describe('checkout resolutions against a real repo', () => {
     expect(response.body.message.length).toBeLessThanOrEqual(512);
   });
 
+  // 【補足】pull と同様、サブディレクトリのワークスペースでの force checkout は
+  // ワークスペース外の変更まで破棄しうるので 409 force_unsupported で拒否する。
   it('maps the subdirectory force refusal to 409 force_unsupported without discarding', async () => {
     const dir = dirtyCheckoutRepo();
     const sub = path.join(dir, 'packages', 'app');
@@ -1753,6 +1890,8 @@ describe('checkout resolutions against a real repo', () => {
     const dir = dirtyCheckoutRepo();
     // A branch held by a linked worktree: git's refusal names the worktree
     // by absolute path, so the typed 409 branch must redact it.
+    // リンクされた worktree が使用中のブランチ: git の拒否メッセージはその worktree を絶対パスで
+    // 示すので、型付きの 409 分岐（GitCheckoutFailure 経由）でも伏せ字にしなければならない。
     const worktree = path.join(dir, '.qwen', 'worktrees', 'linked');
     fs.mkdirSync(path.dirname(worktree), { recursive: true });
     git(dir, 'worktree', 'add', '-q', worktree, 'feature');
@@ -1770,6 +1909,8 @@ describe('checkout resolutions against a real repo', () => {
     );
   });
 
+  // 【補足】ローカルでの merge が衝突で止まった状態での stash 付き checkout も、
+  // 進行中の操作を壊さないよう 409 operation_in_progress で拒否する。
   it('maps an in-progress merge to 409 operation_in_progress', async () => {
     const dir = makeRepo();
     const mainBranch = git(dir, 'branch', '--show-current').trim();
@@ -1794,7 +1935,14 @@ describe('checkout resolutions against a real repo', () => {
   });
 });
 
+// 【補足】ワークスペース指定版ルート（`/workspaces/:workspace/git/...`）の generation guard の検証。
+// generationGuard はワークスペースのランタイム世代を表し、close() 済み（ランタイムが停止・
+// 入れ替え中）なら、古いランタイムで git を実行しないよう 503 workspace_runtime_unavailable を返す。
+// プライマリのランタイムへフォールバックしないことが重要（AGENTS.md のレビュー規約にもある）。
 describe('workspace qualified Git branch routes (generation guard)', () => {
+  // 【補足】テスト用の最小限の WorkspaceRuntime を作る。必要なフィールドだけを持つオブジェクトを
+  // `as unknown as WorkspaceRuntime` で型変換している（TypeScript の構造的型付けでは、
+  // 足りないプロパティがあると直接の代入はエラーになるため二段階キャストで回避する）。
   function qualifiedRuntime(
     workspaceId: string,
     workspaceCwd: string,
@@ -1855,6 +2003,8 @@ describe('workspace qualified Git branch routes (generation guard)', () => {
   });
 });
 
+// 【補足】ワークスペース指定版ルートの trust guard。runtime.trusted が false なら
+// legacy ルートと同様に 6 エンドポイントすべてが 403 untrusted_workspace になる。
 describe('workspace qualified Git branch routes (trust guard)', () => {
   function qualifiedRuntime(
     workspaceId: string,
@@ -1900,6 +2050,7 @@ describe('workspace qualified Git branch routes (trust guard)', () => {
   });
 });
 
+// 【補足】ワークスペース指定版ルートの入力検証と、実リポジトリでの一覧取得の検証。
 describe('workspace qualified Git branch routes (input validation)', () => {
   function trustedRuntime(workspaceCwd: string): WorkspaceRuntime {
     return {
@@ -1931,6 +2082,8 @@ describe('workspace qualified Git branch routes (input validation)', () => {
     expect(response.body.error).toBe('invalid_branch_name');
   });
 
+  // 【補足】クエリ `?cwd=` で操作対象ディレクトリを指定できるが、ワークスペース外（/etc 等）を
+  // 指す値は 400 invalid_cwd で拒否する（パストラバーサル対策）ことを全変更系エンドポイントで確認する。
   it('rejects a cwd that escapes the workspace on mutation endpoints', async () => {
     const dir = makeRepo();
     const app = express();
@@ -1954,6 +2107,8 @@ describe('workspace qualified Git branch routes (input validation)', () => {
     }
   });
 
+  // 【補足】正常系: 実リポジトリのブランチ一覧が取得でき、local に HEAD のブランチと
+  // 追加した feature-x が含まれることを確認する。
   it('lists branches from a real repo via the qualified route', async () => {
     const dir = makeRepo();
     git(dir, 'branch', 'feature-x');

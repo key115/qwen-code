@@ -1,3 +1,6 @@
+// 【補足】このファイルの役割: ラジオボタン群（複数の選択肢から 1 つを選ぶ）の UI 部品（shadcn/ui ベース、
+// Radix UI の RadioGroup を使用）。RadioGroup（ルート、value / onValueChange で選択値を管理）と
+// RadioGroupItem（各選択肢）を提供する。矢印キーでの選択移動などは Radix が担う。
 import type * as React from 'react';
 import { RadioGroup as RadioGroupPrimitive } from 'radix-ui';
 
@@ -16,6 +19,8 @@ function RadioGroup({
   );
 }
 
+// 【補足】各選択肢。選択時は Radix が data-[state=checked] を付け、塗りつぶし + 中央の白い点（Indicator 内の span）を表示する。
+// after 疑似要素で見た目より広いクリック領域を確保し、peer クラスで隣のラベルから状態を参照できるようにしている。
 function RadioGroupItem({
   className,
   ...props

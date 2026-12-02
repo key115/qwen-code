@@ -532,7 +532,8 @@ export async function withMcpServerMutationLock<T>(
 // チェーンし、各送信が自分の書き込みを反映し、保存順に届くようにする。これは persistSetting を通じて
 // デーモンロックの内側に入れ子になる（外側に被せることはない）ので、ロック順序の循環は起きない。
 // 上の withMcpServerMutationLock と同じ Promise チェーンのパターン。
-// 【補足】server.ts（ライブ設定変更の経路）からも使われる。
+// 【補足】実際のロック取得順は「このチェーン（外側）→ persistSetting 内のデーモン設定ロック（内側）」で、
+// 常にこの順序なので循環しない。server.ts の updateSiblingSessionWorkflows（兄弟ランタイムへの展開）からも使われる。
 const sessionWorkflowWriteQueues = new Map<string, Promise<void>>();
 export async function withSessionWorkflowWriteLock<T>(
   workspace: string,

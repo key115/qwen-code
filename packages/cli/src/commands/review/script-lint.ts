@@ -39,7 +39,8 @@
 // 【補足】このファイルの役割: `qwen review script-lint` サブコマンドの実装。
 // - 登録元: packages/cli/src/commands/review.ts の `.command(scriptLintCommand)`
 // - 主要処理: runScriptLint()（plan の変更ファイルを走査し、ファイルごとにリンターを選んで実行・結果を正規化）
-// - 判定: ScriptLintReport.ok と diffHash を compose-review.ts が読み、最終判定（Critical の上限など）に反映する。
+// - 判定: 出力された ScriptLintReport を compose-review.ts の scriptLintGate() が読み、diffHash で鮮度を確認したうえで
+//   checked / skipped / errored / deferred を最終判定（Critical の上限など）に反映する（ok フィールド自体はゲートでは読まない）。
 //   diffHashOf() は compose-review.ts / dedup-candidates.ts / test-plan.ts からも使われる「diff の鮮度確認用ハッシュ」。
 // - pathTool() はレビュー体制（lib/roster.ts）が script-lint エージェントを必要とするかの判定にも使われる。
 // PR の内容は信頼できない入力として扱い、シンボリックリンク・FIFO・PR が持ち込むリンター設定などによる
@@ -703,7 +704,7 @@ export function buildToolInvocation(
   // hadolint 2.14 は `HADOLINT_*` 環境変数（`HADOLINT_IGNORE`、`HADOLINT_OVERRIDE_*`、`HADOLINT_CONFIG`、信頼済みレジストリの
   // 設定）の設定を明示的な `--config` と「マージ」するので、継承された変数が、中立設定で強制したい指摘を抑止・格下げし得る。
   // すべて取り除く: hadolint の設定はこちらの `--config` だけから来るようにし、レビュアーの環境が持つものには頼らない。
-  // 【補足】`{ ...process.env }` はスプレッド構文による浅いコピー。元の process.env は変更しない。
+  // 【補足】上の `const env = { ...process.env }` はスプレッド構文による浅いコピーなので、ここで delete しても元の process.env は変更しない。
   for (const k of Object.keys(env)) {
     if (k.startsWith('HADOLINT_')) delete env[k];
   }

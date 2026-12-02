@@ -11,6 +11,15 @@ import {
 } from './bridgeTypes.js';
 import { getChannelStartupProfileAttributes } from './channel-startup-profile.js';
 
+// 【補足】このファイルの役割: channel-startup-profile.ts の getChannelStartupProfileAttributes()
+// （ACP 子プロセスが initialize 応答の `_meta` に載せる「起動プロファイル」＝各起動フェーズの所要ミリ秒を
+// 検証し、テレメトリーのスパン属性に変換する関数）の単体テスト。
+// 引数は（応答, デーモンの受信時刻 receivedAtEpochMs, initialize タイムアウト）。
+// 子プロセスからの値は信用できない入力なので、版違い・NaN・無限大・負数・上限（10 分）超過・
+// 時計のずれによる不正な転送時間が、属性から除外されることを確認する。
+
+// 【補足】すべて妥当な値を持つ v1 プロファイルを毎回新しく作るファクトリー
+// （テストごとに一部を書き換えても他のテストに影響しないよう、共有定数にしていない）。
 function makeProfile(): ChannelStartupProfileV1 {
   return {
     v: 1,
@@ -44,6 +53,8 @@ function makeProfile(): ChannelStartupProfileV1 {
   };
 }
 
+// 【補足】プロファイルを initialize 応答の `_meta[CHANNEL_STARTUP_PROFILE_META_KEY]` に包む。
+// `[KEY]: value` は計算されたプロパティ名（computed property name）で、定数の値をキー名に使う構文。
 function makeResponse(profile: unknown): Record<string, unknown> {
   return {
     _meta: {
@@ -53,6 +64,9 @@ function makeResponse(profile: unknown): Record<string, unknown> {
 }
 
 describe('channel startup profile parsing', () => {
+  // 【補足】正常系: camelCase のキーが snake_case の固定属性名（`qwen-code.daemon.acp_startup.*`）に
+  // 変換されること、受信時刻 1007 − 応答組み立て時刻 1000 = 7 ms が response_transport_ms になることを確認。
+  // toMatchObject は指定したキーだけを部分一致で検証する。
   it('maps a valid profile to fixed span attributes', () => {
     const attributes = getChannelStartupProfileAttributes(
       makeResponse(makeProfile()),
@@ -71,6 +85,8 @@ describe('channel startup profile parsing', () => {
     });
   });
 
+  // 【補足】プロファイル自体が無い応答、または未対応の版（v: 2）なら undefined（属性を一切付けない）。
+  // 古い/新しい子プロセスと組み合わせても誤った値を記録しないため。
   it('ignores missing and unsupported profiles', () => {
     expect(
       getChannelStartupProfileAttributes({}, 1_000, 10_000),
@@ -84,6 +100,9 @@ describe('channel startup profile parsing', () => {
     ).toBeUndefined();
   });
 
+  // 【補足】不正な値（NaN・正の無限大・負数・上限 600,000 ms 超過）を含むフィールドは属性から個別に
+  // 除外され、プロファイル全体は complete=false（部分的）と記録されることを確認。
+  // 未知の追加フィールド（extra）は無視され、エラーにはならない。
   it('omits invalid values and marks a partial profile incomplete', () => {
     const profile = makeProfile();
     profile.phases.geminiImportMs = Number.NaN;
@@ -114,6 +133,8 @@ describe('channel startup profile parsing', () => {
     );
   });
 
+  // 【補足】子の応答組み立て時刻（2000）がデーモンの受信時刻（1000）より後になる＝プロセス間の
+  // 時計のずれで転送時間が負になる場合、response_transport_ms を記録しないことを確認。
   it('omits an invalid cross-process transport estimate', () => {
     const profile = makeProfile();
     profile.responseBuiltAtEpochMs = 2_000;

@@ -12,6 +12,30 @@ import { offlineDaemon } from '../../daemon/availability.test-fixtures.js';
 import { DaemonAvailabilityContext } from '../../daemon/availability-context.js';
 import { I18nProvider } from '../../i18n';
 
+// 【補足】このファイルの役割: SubagentDetail.tsx（親エージェントの Agent ツールで起動されたサブエージェントの
+// 実行内容を右パネルで表示するビュー）の結合テスト。呼び出し元は ArtifactPanel.tsx。
+// デーモン SDK・メッセージ変換フック・MessageList などをモックしつつ、ファイル変更の分類、デーモンの
+// 利用可否（DaemonAvailability）との連携、ポーリングと再試行、成果物の登録など複数の部品の協調を検証する。
+// 単純な純粋関数のテストは SubagentDetail.test.tsx 側にある。
+// 検証の柱:
+// 1. 仮想サブエージェントセッション ID から実際の親セッションを割り出し、worktree 内の編集を分類する。
+// 2. デーモン停止中はポーリングを止めて表示を保ち、復帰後に再取得する。読み込みエラーも復帰で解消する。
+// 3. サブエージェント内の出力・ネストしたサブエージェントを正しいセッション範囲で開く。
+// 4. 実行中ポーリングの再試行回数とバックオフ（3 秒 ×3 回 → 30 秒間隔）、成功時の再試行回数リセット。
+// 5. ファイルプレビュー要求中のセッション切替、停止ボタンの提示条件、成果物の登録（R6-1）。
+
+// 【補足】vi.mock のファクトリと各テストで共有するモック状態（vi.hoisted で先に作る）。
+// - previewTest / previewCapabilities: MessageList のモック内にファイルプレビューボタンを出すかどうかと、
+//   そのワークスペースの機能情報
+// - animationFrameBlocks: 子セッションのトランスクリプトのブロック（フレームごとのスナップショット）
+// - connection: 子セッションの接続状態（catchingUp は履歴の追いつき中）
+// - messagesFromBlocks / messages: ブロック → メッセージ変換の呼び出し記録と、その結果として返すメッセージ
+//   （先頭は agent ツール呼び出しを含む tool_group）
+// - registrationActions / registrationOwnerGuard / sessionArtifactsState: 成果物登録の処理と状態
+// - workspaceActions / workspaceClient: ワークスペースのファイル操作とデーモンのクライアント API
+// - latestMessageListProps / latestOpenSubagent: モックした MessageList が受け取った props と、
+//   コンテキストから得たネストしたサブエージェントを開く関数
+
 const {
   animationFrameBlocks,
   connection,
@@ -92,6 +116,7 @@ const {
   ] as Message[],
 }));
 
+// 【補足】デーモン SDK のモック。Provider は子要素をそのまま返し、各フックは共有モック状態を返す。
 vi.mock('@qwen-code/web-shell/daemon-react-sdk', () => ({
   DaemonSessionProvider: ({ children }: { children: ReactNode }) => children,
   useConnection: () => connection,
@@ -105,6 +130,7 @@ vi.mock('@qwen-code/web-shell/daemon-react-sdk', () => ({
   useWorkspaceActions: () => workspaceActions,
 }));
 
+// 【補足】ブロック → メッセージ変換をモックし、引数を記録して固定の messages を返す。
 vi.mock('../../hooks/useMessages', () => ({
   useMessagesFromBlocks: (translator: unknown, blocks: readonly unknown[]) => {
     messagesFromBlocks(translator, blocks);
@@ -127,6 +153,11 @@ vi.mock('../../WebShellContexts', async () => {
   return { CompactModeContext: createContext(false) };
 });
 
+// 【補足】MessageList（トランスクリプト表示）のモック。受け取った props と、useSubagentDetails() から得た
+// ネスト用の onOpen を記録し、コンパクトモードの値を data 属性に出す。previewTest.enabled のときは
+// 本物の ToolFilePreviewButton（read_file の結果ファイルを開くボタン）を WorkspaceRuntimeContext 付きで描画し、
+// MessageList に渡された onTurnOutputOpen がプレビューを開く経路として使われるかを検証できるようにする。
+// ファクトリ内で import しているのは、vi.mock のファクトリが巻き上げられて外側の import を参照できないため。
 vi.mock('../MessageList', async () => {
   const React = await import('react');
   const { ToolFilePreviewButton } = await import(
@@ -178,6 +209,7 @@ vi.mock('../MessageList', async () => {
   };
 });
 
+// 【補足】モック登録後に被テストモジュールを動的 import する。
 const { SubagentDetail } = await import('./SubagentDetail');
 const { CompactModeContext } = await import('../../WebShellContexts');
 
@@ -186,6 +218,8 @@ Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
 let container: HTMLDivElement | null = null;
 let root: Root | null = null;
 
+// 【補足】共有モック状態をテストごとに初期値へ戻す。messages.splice(1) / animationFrameBlocks.splice(1) は
+// 先頭要素（既定のフィクスチャ）だけ残してテストで追加した分を消す。
 afterEach(() => {
   act(() => root?.unmount());
   container?.remove();
@@ -211,6 +245,10 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
+// 【補足】サブエージェントの仮想セッション ID（`subagent.<base64url(親ID)>.<base64url(agentId)>`）から実際の親セッションを
+// 割り出し、その親の worktree パスを sessionStatus で取得して、worktree 内の書き込みを相対パス（src/app.ts）で
+// git の ignore 判定に掛けることを確認する。recovery=true では最初の sessionStatus が失敗するが、
+// 接続の切断→再接続を経て再取得し、最終的に同じ結果になる。
 it.each([false, true])(
   'uses a virtual subagent real parent to classify worktree edits (recovery=%s)',
   async (recover) => {
@@ -283,6 +321,8 @@ it.each([false, true])(
   },
 );
 
+// 【補足】DaemonAvailabilityContext（デーモンの利用可否を配信するコンテキスト）付きで SubagentDetail を
+// マウントする。デーモン停止・復帰をまたぐテストで使う。
 async function mountRecoveringDetail(
   availability: DaemonAvailability,
   workspaceCwd?: string,
@@ -308,6 +348,11 @@ async function mountRecoveringDetail(
   return container;
 }
 
+// 【補足】デーモン停止・復帰をまたぐポーリングのテスト（offlineDaemon は fetch をモックした DaemonAvailability）:
+// 1. 初回の解決で running → 3 秒後に 2 回目の要求（応答を保留させる）
+// 2. その間にデーモンが停止（check で unavailable）→ 60 秒進めても新たな要求はせず、トランスクリプト表示は保つ
+// 3. デーモン復帰後、保留していた要求が DaemonUnavailableError で失敗すると、復帰時の再取得
+//    （refreshOnRecovery）が実行され 3 回目の要求で completed になる。「Loading」には戻らない。
 it('keeps the transcript while paused and refreshes after an in-flight request crosses recovery', async () => {
   vi.useFakeTimers();
   const { server, availability } = offlineDaemon();
@@ -359,6 +404,9 @@ it('keeps the transcript while paused and refreshes after an in-flight request c
   }
 });
 
+// 【補足】初回の解決が 404 で失敗し続け、3 秒間隔の再試行 3 回（計 4 回）を使い切ると読み込みエラーを表示する。
+// その後デーモンが停止→自動復帰すると、まだ一度も解決できていないので再取得し、成功すればエラー表示を消して
+// トランスクリプトを表示する。
 it('clears an exhausted initial load error after automatic recovery', async () => {
   vi.useFakeTimers();
   const { server, availability } = offlineDaemon();
@@ -388,6 +436,10 @@ it('clears an exhausted initial load error after automatic recovery', async () =
   }
 });
 
+// 【補足】MessageList に、実行中ターンの開始時刻・追いつき中フラグ・ターンごとのファイル変更と成果物の Map を渡すこと、
+// サブエージェントのプロンプトはメインエージェントと同様に最初のユーザー吹き出しとして表示することを確認する。
+// さらにトランスクリプト内の出力（レビュー）を開くと、出所のセッション（sourceSessionId = 子セッション）を
+// 付けて右パネルのタブとして開くことを確認する（unfilteredChanges も補われる）。
 it('opens subagent and fork transcript outputs in source-scoped panel tabs', async () => {
   workspaceClient.resolveSubagentSession.mockResolvedValue({
     sessionId: 'subagent-session',
@@ -428,6 +480,10 @@ it('opens subagent and fork transcript outputs in source-scoped panel tabs', asy
   // The subagent prompt renders as the transcript's own user bubble (like the
   // main agent), not as a separate overview block: the first user message is
   // not hidden and no standalone prompt panel is shown.
+  //
+  // 日本語
+  // サブエージェントのプロンプトは、（メインエージェントと同様に）トランスクリプト自身のユーザー吹き出しとして
+  // 表示し、別枠の概要ブロックにはしない。つまり最初のユーザーメッセージは隠さず、独立したプロンプト欄も出さない。
   expect(latestMessageListProps.current?.['hideFirstUserMessage']).toBe(
     undefined,
   );
@@ -473,6 +529,7 @@ it('opens subagent and fork transcript outputs in source-scoped panel tabs', asy
   });
 });
 
+// 【補足】パネル側のコンパクトモード（CompactModeContext）がサブエージェントのトランスクリプトにも伝わる。
 it('renders the subagent transcript with compact mode when the panel provides it', async () => {
   workspaceClient.resolveSubagentSession.mockResolvedValue({
     sessionId: 'subagent-session',
@@ -510,6 +567,8 @@ it('renders the subagent transcript with compact mode when the panel provides it
   expect(transcript?.getAttribute('data-compact-mode')).toBe('true');
 });
 
+// 【補足】サブエージェントの中でさらに起動されたサブエージェント（ネスト）を開くと、onOpenSubagent に
+// 親セッション ID とワークスペースが渡る。呼び出し側が元のチャット ID を指定した場合はそれが優先される。
 it('opens a nested subagent within the parent session scope', async () => {
   workspaceClient.resolveSubagentSession.mockResolvedValue({
     sessionId: 'subagent-session',
@@ -556,6 +615,8 @@ it('opens a nested subagent within the parent session scope', async () => {
   );
 });
 
+// 【補足】running を受け取った後に失敗が続く場合のバックオフ: 3 秒間隔で 3 回再試行（15 秒で計 5 回）した後は、
+// 30 秒間隔に落として再試行を続ける（6 回目、7 回目）。
 it('backs off polling after repeated failures following a running result', async () => {
   vi.useFakeTimers();
   workspaceClient.resolveSubagentSession
@@ -590,6 +651,8 @@ it('backs off polling after repeated failures following a running result', async
   expect(workspaceClient.resolveSubagentSession).toHaveBeenCalledTimes(7);
 });
 
+// 【補足】失敗が 4 回続いて 30 秒間隔に落ちた後、ポーリングが成功（running）すると再試行回数がリセットされ、
+// 次の失敗では再び 3 秒間隔で再試行する（42 秒で 6 回目が成功 → 48 秒までに 8 回）。
 it('resets the retry budget after a running poll recovers', async () => {
   vi.useFakeTimers();
   const running = { sessionId: 'subagent-session', status: 'running' as const };
@@ -627,6 +690,9 @@ it('resets the retry budget after a running poll recovers', async () => {
   expect(workspaceClient.resolveSubagentSession).toHaveBeenCalledTimes(8);
 });
 
+// 【補足】ファイルプレビューボタンを押して stat が保留中の間に再描画する。セッションが変わらなければ
+// 保留していた結果で 1 回だけ右パネルにプレビュー（attachment）を開き、子セッションが別のものに
+// 変わっていれば古い要求の結果ではプレビューを開かない（別セッションのファイルを誤って開かない）。
 it.each([false, true])(
   'handles a pending file preview across a subagent rerender with session change=%s',
   async (changeSession) => {
@@ -689,6 +755,8 @@ it.each([false, true])(
   },
 );
 
+// 【補足】停止（Stop）ボタンは単独のエージェントにだけ出し、ワークフロー（workflowRunId を持つ）配下のエージェントには
+// 出さない（ワークフロー側の制御と衝突させないため【推測】）。押すと cancelSubagentSession(親ID, ツール呼び出しID) を呼ぶ。
 it.each([true, false])(
   'only offers standalone agent cancellation (workflow=%s)',
   async (workflow) => {
@@ -735,9 +803,13 @@ it.each([true, false])(
   },
 );
 
+// 【補足】サブエージェントのトランスクリプト内でスラッシュコマンドが報告した成果物（sessionArtifacts）を、
+// 子セッションの成果物として addArtifact で 1 回だけ登録することを確認する。
 it('registers reported artifacts for the subagent session (R6-1)', async () => {
   // The detail view runs under its own DaemonSessionProvider for the
   // subagent session; App's registration mount only covers the main session.
+  // 日本語: 詳細ビューはサブエージェントのセッション用に独自の DaemonSessionProvider の下で動く。
+  // App 側の登録処理のマウントはメインセッションしか対象にしていない。
   connection.catchingUp = false;
   connection.capabilities = { features: ['session_artifacts'] };
   sessionArtifactsState.hydrated = true;

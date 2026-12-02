@@ -170,8 +170,8 @@ export class TipHistory {
    * 履歴をディスクに保存する。
    * 【補足】atomicWriteFileSync（packages/core の原子的書き込みユーティリティ）で一時ファイル経由で
    * 書き込み、書き込み途中のクラッシュでもファイルが壊れないようにしている。mode: 0o600 は所有者のみ
-   * 読み書き可能、noFollow: true はシンボリックリンクを辿らない（リンク経由で別ファイルを上書きされる
-   * 攻撃を防ぐ）指定。【推測】forceMode は既存ファイルにもパーミッションを強制適用する指定。
+   * 読み書き可能、noFollow: true はシンボリックリンクを辿らずリンク自体を置き換える（リンク経由で別ファイルを
+   * 上書きされる攻撃を防ぐ）指定。forceMode: true は既存ファイルの権限を引き継がず mode を強制適用する指定。
    */
   private persist(): void {
     try {

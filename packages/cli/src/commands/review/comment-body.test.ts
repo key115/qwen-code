@@ -4,9 +4,22 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: comment-body.ts（`qwen review comment-body` サブコマンド）の単体テスト。
+// 検証対象は 2 つ:
+//   1) runCommentBody(): コメント種別（inline / issue / review）ごとに正しい API 経路を叩くか、
+//      本文をバイト単位でそのまま返すか（末尾改行を足さない）、`--out` 指定時にファイルへ書くか。
+//   2) commentBodyCommand.handler: 終了コードの約束（2 = 引数の誤り、1 = 取得失敗）と、
+//      `--host` 設定 → 認証確認 → データ取得 という呼び出し順序が守られるか。
+// gh（GitHub CLI）呼び出し・ファイル書き込み・標準出力はすべてモックし、実ネットワークや実ディスクには触れない。
+// pr-context.ts が長い本文を省略したとき、モデルはこのコマンドで全文を取り直すため、本文の改変は
+// レビュー結果の誤りに直結する。
+
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { dirname, resolve } from 'node:path';
 
+// 【補足】vi.hoisted() は vi.mock() のファクトリより先に評価される。vi.mock() はファイル先頭へ
+// 巻き上げ（hoist）られて import より先に実行されるため、ファクトリ内で参照するモック関数は
+// vi.hoisted() で用意しておく必要がある（AGENTS.md の「Test gotchas」参照）。
 const {
   ghApiMock,
   ensureAuthenticatedMock,
@@ -25,6 +38,8 @@ const {
   mkdirSyncMock: vi.fn(),
 }));
 
+// 【補足】lib/gh.js は importOriginal() で本物を読み込んだうえで、API 呼び出し（ghApi）と認証・ホスト設定
+// だけを差し替える部分モック。isOwnerRepo などの純粋関数は本物のまま使い、`--repo` 検証も実装どおりに動く。
 vi.mock('./lib/gh.js', async (importOriginal) => {
   const actual = (await importOriginal()) as Record<string, unknown>;
   return {
@@ -65,6 +80,7 @@ vi.mock('../../utils/stdioHelpers.js', () => ({
 
 import { commentBodyCommand, runCommentBody } from './comment-body.js';
 
+// 【補足】runCommentBody() を直接呼び、API 経路の組み立て・本文の受け渡し・`--out` 書き込みを検証する。
 describe('runCommentBody', () => {
   beforeEach(() => {
     vi.clearAllMocks();
@@ -99,6 +115,8 @@ describe('runCommentBody', () => {
     expect(body).toBe('    indented first line\nrest');
   });
 
+  // 【補足】GitHub は本文が空のコメントで body: null を返すことがある。null をそのまま返すと
+  // 呼び出し側の文字列処理が壊れるため、空文字に正規化されることを確認する。
   it('returns an empty string for a null body', () => {
     ghApiMock.mockReturnValue({ body: null });
     expect(
@@ -118,6 +136,10 @@ describe('runCommentBody', () => {
     );
   });
 
+  // 【補足】issue コメントは `issues/comments/<id>`、行内コメントは `pulls/comments/<id>` と、
+  // 種別ごとに API のコレクションが異なる。kind の取り違えで 404 にならないことを経路で確認する。
+  // 下のテストは review 本文が PR 番号付きの経路（`pulls/<pr>/reviews/<id>`）でしか取れないため、
+  // prNumber が無ければ TypeError（= 終了コード 2 に相当）で拒否することを検証する。
   it('addresses review bodies per-PR and refuses without one', () => {
     expect(() =>
       runCommentBody({ id: 1, kind: 'review', repo: 'QwenLM/qwen-code' }),
@@ -157,6 +179,9 @@ describe('runCommentBody', () => {
   });
 });
 
+// 【補足】yargs の handler を argv 相当のオブジェクトで直接呼び、終了コード（process.exitCode）と
+// 出力先、gh 呼び出しの有無・順序を検証する。handler は process.exit() を呼ばず exitCode を設定するだけなので、
+// 各テストの前に process.exitCode を undefined に戻して前のテストの値が残らないようにしている。
 describe('commentBodyCommand handler', () => {
   beforeEach(() => {
     vi.clearAllMocks();
@@ -192,6 +217,9 @@ describe('commentBodyCommand handler', () => {
     }
   });
 
+  // 【補足】GitHub Enterprise 対応の検証。`--host` が最初の gh 呼び出しより前に設定されないと、
+  // 認証確認やデータ取得が github.com 側に向かってしまう。invocationCallOrder（vitest がモック呼び出しに
+  // 振る全体通し番号）を比べて、呼び出し順そのものを確かめている。
   it('threads --host to setGhHost before the first gh call', () => {
     ghApiMock.mockReturnValue({ body: 'the body' });
     (commentBodyCommand.handler as (a: unknown) => void)({
@@ -307,6 +335,9 @@ describe('commentBodyCommand handler', () => {
     expect(ensureAuthenticatedMock).not.toHaveBeenCalled();
   });
 
+  // 【補足】ここから下の「exits 2」系テストは、いずれも引数の誤りを取得・認証の前に検出し、
+  // 終了コード 2（呼び出し方を直せ、という合図）を返すことを検証する。空や空白だけの `--out` は
+  // cwd に解決されてしまうため、取得後に失敗する前に弾く必要がある。
   it('exits 2 on an empty --out (classified before any fetch)', () => {
     (commentBodyCommand.handler as (a: unknown) => void)({
       _: [],
@@ -335,6 +366,8 @@ describe('commentBodyCommand handler', () => {
     expect(ensureAuthenticatedMock).not.toHaveBeenCalled();
   });
 
+  // 【補足】`--host` に空白やシェル記号を含む値（コマンド注入を思わせる入力）が来た場合、setGhHost が投げる
+  // TypeError を handler が「引数の誤り」として終了コード 2 に分類し、gh を一切呼ばないことを確認する。
   it('exits 2 on a malformed --host (setGhHost TypeError → usage class)', () => {
     setGhHostMock.mockImplementationOnce(() => {
       throw new TypeError('--host must be a hostname');
@@ -369,6 +402,8 @@ describe('commentBodyCommand handler', () => {
     expect(ensureAuthenticatedMock).not.toHaveBeenCalled();
   });
 
+  // 【補足】`--out` 指定時は本文を標準出力に流さず、保存先パスと文字数だけの JSON を 1 行出力する。
+  // 長い本文でモデルのコンテキストを圧迫しないための仕様。
   it('--out prints the JSON marker, not the raw body', () => {
     ghApiMock.mockReturnValue({ body: 'raw markdown body' });
     (commentBodyCommand.handler as (a: unknown) => void)({
@@ -389,6 +424,8 @@ describe('commentBodyCommand handler', () => {
     expect(process.exitCode).toBeUndefined();
   });
 
+  // 【補足】TypeError 以外の実行時エラー（ここでは HTTP 404）は終了コード 1 になり、
+  // エラー内容が標準エラー出力に書かれることを確認する（2 = 引数の誤り との区別）。
   it('exits 1 when the fetch fails', () => {
     ghApiMock.mockImplementation(() => {
       throw new Error('HTTP 404');

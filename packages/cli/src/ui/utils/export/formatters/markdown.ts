@@ -154,7 +154,7 @@ function formatAuthoredContent(message: ExportMessage): string {
   if (!name) return content;
   // The name is plain text: no Markdown emphasis or HTML may break out of it.
   // 名前はプレーンテキストとして扱う。Markdown の強調記法や HTML が名前から外へ漏れ出してはならない。
-  // 【補足】sanitizeText で HTML をエスケープした後、`* _ \` [ ] \\` の各記号を `\` でエスケープする
+  // 【補足】sanitizeText で HTML をエスケープした後、Markdown 記号 * _ バッククォート [ ] \ の前に `\` を付けてエスケープする
   // （置換文字列の `$&` は「マッチした文字そのもの」を表す）。
   const safeName = sanitizeText(name).replace(/[*_`[\]\\]/g, '\\$&');
   // On its own line: the content may open with a heading or a code fence.
@@ -276,15 +276,16 @@ function formatToolCall(message: ExportMessage): string {
  *
  * 日本語
  * エクスポート用メッセージからテキスト内容を取り出す。
- * 【補足】message.parts は Gemini API 形式の Part 配列（text / functionCall / inlineData など）。
- * テキストを持つ Part だけを改行で連結し、画像等の非テキスト Part は無視する。
+ * 【補足】message.message.parts は会話の Part 配列。型定義上は { text: string } の配列だが、
+ * 【推測】実データには text を持たない Part（functionCall 等）が混ざりうるため、text を持つ Part だけを
+ * 改行で連結し、それ以外は無視している。
  */
 function extractTextFromMessage(message: ExportMessage): string {
   if (!message.message?.parts) return '';
 
   const textParts: string[] = [];
   for (const part of message.message.parts) {
-    // 【補足】`'text' in part` は型ガード。プロパティの有無で絞り込み、以降 part.text を文字列として扱える。
+    // 【補足】`'text' in part` は実行時にプロパティの有無を確認する式（TypeScript では型の絞り込みにも使われる）。
     if ('text' in part) {
       textParts.push(part.text);
     }

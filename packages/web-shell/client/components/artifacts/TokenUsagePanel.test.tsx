@@ -9,10 +9,23 @@ import type {
 import { I18nProvider } from '../../i18n';
 import { TokenUsagePanel } from './TokenUsagePanel';
 
+// 【補足】このファイルの役割: TokenUsagePanel.tsx（Web Shell の成果物パネル内「トークン使用量」表示。
+// ArtifactPanel.tsx から描画される）の DOM テスト。jsdom 上に React ルートを作って実際に描画し、
+// テキストや data-* 属性で表示内容を検証する。主な検証対象:
+//   - daemon の sessionActions.getStats() で統計スナップショットを取得し、2 秒間隔でポーリング（polling）する
+//   - 総トークン・入力/出力・成功率のヒーロー表示、モデル別カード、モデル別シェア、
+//     Agent 別（Main Agent + サブエージェント）、ツール別一覧
+//   - 合計値の正規化（tokenUsageTotals.ts の inputTokens / totalTokens / outputTokens）
+//   - エラー時のリトライ、一時的な通信エラーの無視、セッション不一致時の非表示
+//   - 速度推移グラフ（TokenUsageTrend.tsx）とモデルカードの速度分布
+// 【補足】IS_REACT_ACT_ENVIRONMENT を true にすると、React が act() の外での状態更新を警告するテスト環境として動く。
+// `(globalThis as {...})` は型定義に無いプロパティへ代入するための型アサーション（実行時チェックは無い）。
 (
   globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }
 ).IS_REACT_ACT_ENVIRONMENT = true;
 
+// 【補足】描画したルートとコンテナを記録し、afterEach で必ずアンマウント・DOM から削除する（テスト間の汚染防止）。
+// vi.useRealTimers() は、偽タイマー（vi.useFakeTimers）を使ったテストの後に実時間のタイマーへ戻すため。
 const mounted: Array<{ root: Root; container: HTMLElement }> = [];
 
 afterEach(() => {
@@ -24,6 +37,11 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
+// 【補足】テスト共通の統計スナップショット（DaemonSessionStatsStatus）を毎回新しく生成するフィクスチャ。
+// 各テストが中身を書き換えても他のテストへ影響しないよう、関数で都度オブジェクトを作る。
+// 内容: モデル 2 つ（qwen-plus::hybrid = 1.2M トークン・4 リクエスト中 1 失敗、qwen-max::auto = 150K・1 リクエスト）、
+// ツール 2 つ（edit / read）、サブエージェント（sources）2 つ（agent-1 = 300K、agent-2 = 150K）。
+// セッション合計は 1.35M で、Main Agent 分は 1.35M − 450K = 900K になる。
 function statsFixture(): DaemonSessionStatsStatus {
   return {
     v: 1,
@@ -106,6 +124,11 @@ function statsFixture(): DaemonSessionStatsStatus {
   };
 }
 
+// 【補足】TokenUsagePanel を I18nProvider（多言語化コンテキスト）で包んで描画するヘルパー。
+// getStats を渡さなければ sessionActions は undefined になる（「利用不可」表示の検証用）。
+// `as unknown as DaemonSessionActions` は getStats だけを持つ部分モックを完全な型として扱うための二段キャスト
+// （TypeScript では互換性の無い型への直接キャストが禁止されるため、一度 unknown を経由する）。
+// sessionId を渡すと、取得したスナップショットの sessionId と一致するかをパネルが検査する。
 function renderPanel(
   getStats?: ReturnType<typeof vi.fn>,
   language: 'en' | 'zh-CN' = 'en',
@@ -131,8 +154,11 @@ function renderPanel(
   return container;
 }
 
+// 【補足】モデルカードから [ラベル(dt), 値(dd)] の組の配列を取り出すヘルパー。
+// `:scope >` は「この要素の直下の子」を表す CSS セレクタ。
 function modelStats(card: Element): Array<[string, string]> {
   // The first <dl> in a model card is its always-visible API timing grid.
+  // モデルカード内の最初の <dl> は、常に表示される API タイミングの表（グリッド）である。
   return Array.from(
     card.querySelectorAll(':scope > dl:first-of-type > div'),
   ).map((row) => [
@@ -142,6 +168,13 @@ function modelStats(card: Element): Array<[string, string]> {
 }
 
 describe('TokenUsagePanel', () => {
+  // 【補足】英語・中国語の両方で、ヒーロー部（最上部の集計）が完全に描画されることの検証。
+  //   - getStats が初回に 1 回呼ばれる
+  //   - 総トークン 1.35M はモデルごとの total（1.2M + 150K）の合計
+  //   - 概要 <dl> の項目が 入力 / 総出力 / 成功率 の順で、キャッシュ率・思考トークン・失敗件数の補足文も正しい
+  //     （出力 350K = (1.2M − 900K) + (150K − 100K)、成功率は 5 リクエスト中 1 失敗で 80.0%）
+  // `await act(async () => {})` は、getStats の Promise 解決とそれに伴う再描画を待つための定型句。
+  // `as const` は配列をリテラル型の読み取り専用タプルにし、language を 'en' | 'zh-CN' 型に絞る。
   it.each(['en', 'zh-CN'] as const)(
     'renders complete hero metrics in %s',
     async (language) => {
@@ -151,6 +184,7 @@ describe('TokenUsagePanel', () => {
       const zh = language === 'zh-CN';
       expect(getStats).toHaveBeenCalledTimes(1);
       // Hero grand total uses the provider-reported total across models.
+      // ヒーローの総計は、プロバイダーが報告したモデル横断の total を使う。
       expect(container.textContent).toContain(
         zh ? '1.35M总 Token' : '1.35MTotal tokens',
       );
@@ -164,6 +198,7 @@ describe('TokenUsagePanel', () => {
           : ['Input', 'Total output', 'Success rate'],
       );
       // Model cards sorted by total tokens desc.
+      // モデルカードは総トークン数の降順に並ぶ。
       expect(container.textContent).toContain('qwen-plus::hybrid');
       expect(container.textContent).toContain('qwen-max::auto');
       expect(container.querySelector('dl')?.textContent).toBe(
@@ -174,6 +209,12 @@ describe('TokenUsagePanel', () => {
     },
   );
 
+  // 【補足】モデルの順序を逆にした入力で、次を検証する:
+  //   - 色（data-color）は初回出現順（入力の並び）で割り当てられ、トークン量の順位とは独立
+  //     （逆順なので qwen-max が色 0、qwen-plus が色 1）
+  //   - カードは折りたたみ（details/summary）やボタン無しで、統計とトークン明細が直接見える
+  //   - 平均レイテンシ（3200ms / 4 = 800ms）、成功率、入力のキャッシュ率、シェア（1.2M / 1.35M = 88.9%）
+  //   - モデル別シェアの凡例（li）と積み上げバー（role="img" の子 div）の色がカードと一致する
   it('shows model shares, metadata and token details without disclosure', async () => {
     const stats = statsFixture();
     stats.models = Object.fromEntries(Object.entries(stats.models).reverse());
@@ -182,6 +223,7 @@ describe('TokenUsagePanel', () => {
     const models = container.querySelectorAll('[data-color]');
     expect(models).toHaveLength(2);
     // Colors follow first use, not the token ranking.
+    // 色はトークン量の順位ではなく、初回出現順に従う。
     expect(models[0]?.getAttribute('data-color')).toBe('1');
     expect(models[1]?.getAttribute('data-color')).toBe('0');
     expect(models[0]?.textContent).toMatch(/^qwen-plus::hybrid/);
@@ -225,6 +267,10 @@ describe('TokenUsagePanel', () => {
     ).toEqual(['1', '0']);
   });
 
+  // 【補足】total を報告しない旧 daemon（legacy: total=0）のモデルが混ざっても、正規化後の合計で並べることの検証。
+  // legacy の正規化合計 = 入力 + candidates + 思考。入力は prompt が 0 なら cached を使う（inputTokens）。
+  // どちらのケースも legacy は 200 + 30 + 10 = 240 で reported（120）より大きく先頭になり、シェアは 240 / 360 = 66.7%。
+  // タイトルの `$prompt` などは、各ケースのオブジェクトのプロパティ値を埋め込む vitest の書式。
   it.each([
     { prompt: 200, cached: 100 },
     { prompt: 0, cached: 200 },
@@ -263,6 +309,11 @@ describe('TokenUsagePanel', () => {
     },
   );
 
+  // 【補足】サブエージェント（sources）は種類ごとにまとめず、呼び出し（id）単位の個別カードにし、
+  // 正規化後の合計で降順に並べることの検証。invocation-two は total=0（legacy）なので
+  // 100 + 30 + 10 = 140 と計算され、total=130 の invocation-one より上に来る（出力は 140 − 100 = 40）。
+  // ヘッダーには名前（echoer）と、ローカライズされたエージェント種別（General-purpose）の 2 要素が出る。
+  // `stats.sources![0]!` の `!` は「null/undefined ではない」とコンパイラに伝える非 null アサーション。
   it('keeps individual sources sorted by normalized totals without grouping', async () => {
     const stats = statsFixture();
     stats.sources = [
@@ -310,6 +361,9 @@ describe('TokenUsagePanel', () => {
     expect(cards[0]?.textContent).toContain('Input100 (cache rate: 80.0%)');
   });
 
+  // 【補足】Agent 別セクションの先頭が Main Agent（data-main-agent 付き、data-source-id 無し）であり、
+  // その値が「セッション合計 − 全サブエージェント」の残りであることの検証。
+  // 入力 1M − 300K = 700K、キャッシュ 300K − 100K = 200K（28.6%）、合計 1.35M − 450K = 900K → 出力 200K、シェア 66.7%。
   it('puts Main Agent first with the remaining session usage', async () => {
     const container = renderPanel(vi.fn().mockResolvedValue(statsFixture()));
     await act(async () => {});
@@ -322,6 +376,9 @@ describe('TokenUsagePanel', () => {
     expect(main?.lastElementChild?.lastElementChild?.textContent).toBe('66.7%');
   });
 
+  // 【補足】サブエージェントが 0 件（sources が空配列）でも Agent 別セクションは表示され、
+  // Main Agent がセッション全体（100.0%）を持つことの検証（中国語 UI）。
+  // sources 自体が無い（旧 daemon）場合にセクションを出さないことは別のテストで確認している。
   it('shows only Main Agent when there are no subagent calls', async () => {
     const stats = statsFixture();
     stats.sources = [];
@@ -338,6 +395,10 @@ describe('TokenUsagePanel', () => {
     expect(container.querySelectorAll('[data-source-id]')).toHaveLength(0);
   });
 
+  // 【補足】Main Agent の残量を求める前に、各サブエージェントの値を個別に正規化することの検証。
+  // legacy（total=0）の source は 10 + 5 + 2 = 17、reported の source は 15 として差し引く。
+  // モデル合計は max(160, 100 + 50) = 160 → 残り 160 − 17 − 15 = 128、入力 100 − 10 − 10 = 80、
+  // キャッシュ 40 − 4 − 2 = 34（34 / 80 = 42.5%）、出力 128 − 80 = 48、シェア 128 / 160 = 80.0%。
   it('normalizes each legacy source before deriving Main Agent', async () => {
     const stats = statsFixture();
     stats.models = {
@@ -378,6 +439,11 @@ describe('TokenUsagePanel', () => {
     expect(main?.lastElementChild?.lastElementChild?.textContent).toBe('80.0%');
   });
 
+  // 【補足】Main Agent の詳細ツールチップ（明細の dl にフォーカスすると開く）の値が上限で抑えられ、
+  // ラベルが各言語で正しいことの検証。残りは 入力 100 − 80 = 20、合計 120 − 90 = 30、
+  // キャッシュ 80 − 10 = 70 → 入力 20 を超えないよう 20 に制限（100.0%）、出力 30 − 20 = 10、
+  // 思考 15 − 1 = 14 → 出力 10 を超えないよう 10 に制限。モデルカードの統計表のローカライズも併せて確認する。
+  // ツールチップは Radix の Portal で container の外（ポータル用ルート）に描画されるため、document から探す。
   it.each(['en', 'zh-CN'] as const)(
     'bounds and labels Main Agent details in %s',
     async (language) => {
@@ -450,6 +516,12 @@ describe('TokenUsagePanel', () => {
     },
   );
 
+  // 【補足】Main Agent の残量計算で、正規化と 0 下限（floor）が効くことの検証
+  // （ツールチップの 入力 / キャッシュ / 出力 / 思考 の値）。
+  //   - cached-only source: prompt=0 の source は入力を cached=12 とみなす。残り 入力 100 − 12 = 88、
+  //     合計 160 − 20 = 140 → 出力 52、キャッシュ 40 − 12 = 28（31.8%）、思考 10 − 1 = 9
+  //   - over-reported: source が入力・キャッシュ・思考をモデル以上に報告しても、残りは負にならず 0 で止まる
+  //     （合計は 200 − 160 = 40 → 出力 40）
   it.each([
     {
       name: 'cached-only source',
@@ -503,6 +575,9 @@ describe('TokenUsagePanel', () => {
     },
   );
 
+  // 【補足】サブエージェントの合計がセッション合計と同じ（factor=1）か 2 倍（factor=2）でも、
+  // Main Agent が 0 に留まり NaN・Infinity・負号（-）を表示しないことの検証。
+  // factor=2 ではサブエージェント側のシェアは 200.0% とそのまま表示され、Main Agent のツールチップは全項目 0 になる。
   it.each([1, 2])(
     'keeps Main Agent at zero when sources account for %s times the session',
     async (factor) => {
@@ -559,6 +634,8 @@ describe('TokenUsagePanel', () => {
     },
   );
 
+  // 【補足】サブエージェントのシェアの分母が「Main Agent を除いた残り」ではなくセッション全体の合計であることの検証
+  // （300K / 1.35M = 22.2%、150K / 1.35M = 11.1%）。カードには " Token" という単位文字列を出さない。
   it('uses the full session total for subagent shares', async () => {
     const container = renderPanel(vi.fn().mockResolvedValue(statsFixture()));
     await act(async () => {});
@@ -573,6 +650,9 @@ describe('TokenUsagePanel', () => {
     expect(first?.textContent).not.toContain(' Token');
   });
 
+  // 【補足】名前と種別が同じ（自動メモリ系の管理エージェント）場合はヘッダーに 1 回だけ表示し、
+  // カードは 入力（キャッシュ率付き）と 総出力 の 2 項目だけのコンパクト表示（思考は出さない）であることの検証。
+  // `[...].entries()` は [インデックス, 値] の組を返すイテレータ。
   it('shows matching subagent name and type once with compact metrics', async () => {
     const stats = statsFixture();
     stats.sources = [
@@ -612,6 +692,9 @@ describe('TokenUsagePanel', () => {
     }
   });
 
+  // 【補足】名前と種別の重複判定は「ローカライズ後の種別名」と比べることの検証。
+  // 英語では種別 general-purpose の表示名が名前と（大文字小文字を無視して）同じなので 1 つだけ、
+  // 中国語では「通用」になり名前と異なるので両方を表示する。
   it.each(['en', 'zh-CN'] as const)(
     'deduplicates localized agent names in %s',
     async (language) => {
@@ -637,6 +720,8 @@ describe('TokenUsagePanel', () => {
     },
   );
 
+  // 【補足】リクエストはあるがトークンがすべて 0 のとき、シェアやキャッシュ率が 0 除算で NaN / Infinity にならず
+  // 0.0% と表示されることの検証（モデルカードとサブエージェントカードの両方）。
   it('uses zero shares and cache rates when API requests have no tokens', async () => {
     const stats = statsFixture();
     for (const model of Object.values(stats.models)) {
@@ -670,6 +755,11 @@ describe('TokenUsagePanel', () => {
     );
   });
 
+  // 【補足】ストリーミングのタイミング情報（generation）があるモデルでは、平均レイテンシに加えて
+  // 「最初のトークンまで（TTFT: First token）」と「生成（Generation）」を分けて表示することの検証。
+  //   - qwen-plus: TTFT 4800 / 4 = 1.2s、生成 2000 / 4 = 500ms、出力速度 170 トークン / 6.8 秒 = 25.0 tok/s
+  //   - qwen-max: トークンも生成時間も 0 なので出力速度と生成は省き、First token だけを出す
+  // 最後に、ツールチップが勝手に開いていないことも確認する。
   it('splits timed model latency into first token and generation', async () => {
     const stats = statsFixture();
     stats.models['qwen-plus::hybrid'].generation = {
@@ -711,6 +801,8 @@ describe('TokenUsagePanel', () => {
     expect(document.querySelector('[data-slot="tooltip-content"]')).toBeNull();
   });
 
+  // 【補足】リクエスト全体の時間（totalOutputSpeedDurationMs）を送らない旧 daemon では、
+  // 生成区間ベースの速度（170 トークン / 2 秒 = 85.0 tok/s）を使い続けることの検証。
   it('keeps the generation-window rate for daemons without request time', async () => {
     const stats = statsFixture();
     stats.models['qwen-plus::hybrid'].generation = {
@@ -724,11 +816,15 @@ describe('TokenUsagePanel', () => {
 
     // An older daemon's sums cover different requests; its own rate is the
     // only one they support.
+    // 旧 daemon の合計値は（新方式とは）異なるリクエスト集合を対象にしているため、
+    // それらから正しく求められるのは旧方式自身の速度だけである。
     expect(modelStats(container.querySelector('[data-color]')!)).toContainEqual(
       ['Output speed', '85.0 tok/s'],
     );
   });
 
+  // 【補足】計測対象リクエストはあるが出力トークンが報告されていない場合、速度は出さず、
+  // 生成時間（4500 / 3 = 1.5s）を First token（3000 / 3 = 1.0s）と並べて表示することの検証。
   it('shows generation time for timed requests without reported tokens', async () => {
     const stats = statsFixture();
     stats.models['qwen-plus::hybrid'].generation = {
@@ -744,6 +840,7 @@ describe('TokenUsagePanel', () => {
     await act(async () => {});
 
     // No usage means no rate, but the time still adds up with First token.
+    // 使用量が無ければ速度は出せないが、時間は First token と足し合わせて意味を持つので表示する。
     expect(modelStats(container.querySelector('[data-color]')!)).toEqual([
       ['First token', '1.0s'],
       ['Generation', '1.5s'],
@@ -753,6 +850,8 @@ describe('TokenUsagePanel', () => {
     ]);
   });
 
+  // 【補足】タイミング表の各 dt / dd に、表示テキストと同じ title 属性（省略表示時に全文を見るため）が
+  // 付くことの検証。速度は 898 / 6.8 秒 = 132.1 tok/s。
   it.each(['en', 'zh-CN'] as const)(
     'keeps full model timing labels and values in titles in %s',
     async (language) => {
@@ -777,6 +876,8 @@ describe('TokenUsagePanel', () => {
     },
   );
 
+  // 【補足】タイミング表のラベルが中国語にローカライズされることの検証
+  // （TTFT 1000 / 2 = 500ms、速度 300 / 5 秒 = 60.0 tok/s、生成 4000 / 2 = 2.0s）。
   it('localizes the model timing grid', async () => {
     const stats = statsFixture();
     stats.models['qwen-plus::hybrid'].generation = {
@@ -801,6 +902,7 @@ describe('TokenUsagePanel', () => {
     ]);
   });
 
+  // 【補足】generation が無いモデル（フィクスチャのまま）では First token などのタイミング項目を出さないことの検証。
   it('omits timing metrics for models without streamed timing', async () => {
     const container = renderPanel(vi.fn().mockResolvedValue(statsFixture()));
     await act(async () => {});
@@ -813,6 +915,8 @@ describe('TokenUsagePanel', () => {
     expect(container.textContent).not.toContain('First token');
   });
 
+  // 【補足】formatCompact の繰り上がり処理の検証。999,999,999 を M 単位で丸めると "1000M" になってしまうため、
+  // 閾値で B 単位に繰り上げて "1B" と表示する。
   it('promotes compact values that round into the next unit', async () => {
     const stats = statsFixture();
     stats.models = {
@@ -835,6 +939,8 @@ describe('TokenUsagePanel', () => {
     expect(container.textContent).not.toContain('1000M');
   });
 
+  // 【補足】モデル・サブエージェント・ツールの各セクションがタブ切り替えではなく 1 画面に同時表示されることの検証
+  // （tablist が無い）。ツール行は "7 calls · 100% ok" の書式。
   it('shows models, subagents, and tools together', async () => {
     const getStats = vi.fn().mockResolvedValue(statsFixture());
     const container = renderPanel(getStats);
@@ -852,6 +958,8 @@ describe('TokenUsagePanel', () => {
     expect(container.querySelector('[role="tablist"]')).toBeNull();
   });
 
+  // 【補足】ツール名が「ローカライズ表示名 + 括弧内の実際のツール名（wire name: LLM に渡す関数名）」で
+  // 表示されることの検証（messages/toolFormatting.ts の localizeToolDisplayName）。
   it('shows localized tool names with their wire names', async () => {
     const stats = statsFixture();
     stats.tools.byName = {
@@ -886,6 +994,7 @@ describe('TokenUsagePanel', () => {
     expect(container.textContent).toContain('通用');
   });
 
+  // 【補足】「By agent」と「Tools」のセクションは <details> で既定では閉じており、summary のクリックで開くことの検証。
   it('collapses subagents and tools by default', async () => {
     const container = renderPanel(vi.fn().mockResolvedValue(statsFixture()));
     await act(async () => {});
@@ -906,6 +1015,9 @@ describe('TokenUsagePanel', () => {
     expect(sections[0]!.open).toBe(true);
   });
 
+  // 【補足】報告された total が 入力 + candidates 以上ならその total を採用し、出力 = total − 入力 とすることの検証
+  // （total=130 → 出力 30、total=140 → 出力 40。思考トークンは total に含まれる前提）。
+  // モデルカード本体には Reasoning（思考）の項目は出ない（ツールチップ側にのみある）。
   it.each([
     { total: 130, expectedOutput: '30' },
     { total: 140, expectedOutput: '40' },
@@ -938,6 +1050,8 @@ describe('TokenUsagePanel', () => {
     },
   );
 
+  // 【補足】prompt が 0（省略）で cached だけが報告された場合、入力を cached の値（40）とみなすことの検証。
+  // モデルカードとサブエージェントカードの両方で同じ正規化が効く。出力は 52 − 40 = 12。
   it('uses cached input when prompt tokens are omitted', async () => {
     const stats = statsFixture();
     const tokens = {
@@ -977,6 +1091,8 @@ describe('TokenUsagePanel', () => {
     expect(subagentCard?.textContent).toContain('Total output12');
   });
 
+  // 【補足】total=0（daemon が合計を省略）の場合、入力 + candidates + 思考 で合計を導出することの検証。
+  // 40 + 10 + 2 = 52（出力 12）、40 + 10 + 20 = 70（出力 30）。ヒーローの先頭テキストが合計値で始まることを確認する。
   it.each([
     { candidates: 10, thoughts: 2, expected: '52', expectedOutput: '12' },
     { candidates: 10, thoughts: 20, expected: '70', expectedOutput: '30' },
@@ -1008,6 +1124,8 @@ describe('TokenUsagePanel', () => {
     },
   );
 
+  // 【補足】旧形式で報告された total（90）が 入力 + candidates（110）より小さい場合は、
+  // 小さすぎる total を採用せず 110 を表示することの検証（tokenUsageTotals.ts の totalTokens にある Math.max）。
   it('does not show a legacy reported total below input plus output', async () => {
     const stats = statsFixture();
     stats.models = {
@@ -1033,6 +1151,7 @@ describe('TokenUsagePanel', () => {
     expect(modelCard?.textContent).toContain('Total output10');
   });
 
+  // 【補足】リクエストを持つモデルが 1 つも無ければ「まだ API 呼び出しがない」空状態を表示することの検証。
   it('shows an empty state when no model has API calls', async () => {
     const stats = statsFixture();
     stats.models = {};
@@ -1044,6 +1163,8 @@ describe('TokenUsagePanel', () => {
     );
   });
 
+  // 【補足】最初の応答が来るまで（決して解決しない Promise で再現）は「読み込み中」を出し、
+  // 空状態と誤表示しないことの検証。
   it('shows loading without reporting an empty session before the first response', () => {
     const getStats = vi.fn().mockReturnValue(new Promise(() => {}));
     const container = renderPanel(getStats);
@@ -1054,6 +1175,8 @@ describe('TokenUsagePanel', () => {
     );
   });
 
+  // 【補足】表示中のセッション（s-2）と異なる sessionId（s-1）の統計が返ってきた場合は描画せず、
+  // 「利用不可」表示にすることの検証（セッション切り替え時の取り違え防止）。
   it('does not render stats returned for another session', async () => {
     const getStats = vi.fn().mockResolvedValue(statsFixture());
     const container = renderPanel(getStats, 'en', 's-2');
@@ -1066,6 +1189,8 @@ describe('TokenUsagePanel', () => {
     expect(container.textContent).not.toContain('qwen-plus::hybrid');
   });
 
+  // 【補足】エラー表示中にリトライして別セッションの統計が返った場合、前回のエラー文言を消して
+  // 「利用不可」表示に切り替えることの検証。
   it('clears a previous error when retry returns another session', async () => {
     const getStats = vi
       .fn()
@@ -1083,6 +1208,9 @@ describe('TokenUsagePanel', () => {
     expect(container.textContent).not.toContain('Load stats timed out');
   });
 
+  // 【補足】ブラウザごとに文言が異なる一時的なネットワークエラー（fetch 失敗）では、エラーを表示せず
+  // ポーリングを続けることの検証（utils/sessionErrors.ts の isTransientSessionReadError で判定）。
+  // vi.useFakeTimers() でタイマーを偽物にし、advanceTimersByTime(2_000) で 2 秒間隔のポーリングを即座に進める。
   it.each([
     'fetch failed',
     'Failed to fetch',
@@ -1106,6 +1234,7 @@ describe('TokenUsagePanel', () => {
     expect(container.textContent).toContain('qwen-plus::hybrid');
   });
 
+  // 【補足】sessionActions が無い場合は「読み込み中」ではなく「利用不可」を即座に表示することの検証。
   it('shows unavailable when session actions are missing', () => {
     const container = renderPanel();
 
@@ -1115,6 +1244,7 @@ describe('TokenUsagePanel', () => {
     expect(container.textContent).not.toContain('Loading...');
   });
 
+  // 【補足】一時的でないエラーはメッセージ（boom）と Retry ボタンを表示し、リトライで再取得して描画できることの検証。
   it('surfaces load errors with a retry action', async () => {
     const getStats = vi
       .fn()
@@ -1134,6 +1264,8 @@ describe('TokenUsagePanel', () => {
     expect(container.textContent).toContain('qwen-plus::hybrid');
   });
 
+  // 【補足】パネル表示中は 2 秒ごとにポーリングし、アンマウント後は setInterval が解除されて
+  // 呼び出しが増えないことの検証（タイマーのリーク防止）。
   it('polls while open and stops after unmount', async () => {
     vi.useFakeTimers();
     const getStats = vi.fn().mockResolvedValue(statsFixture());
@@ -1146,6 +1278,7 @@ describe('TokenUsagePanel', () => {
     await act(async () => {});
     expect(getStats).toHaveBeenCalledTimes(2);
     // Unmount the active panel: the interval must be torn down.
+    // 表示中のパネルをアンマウントする。インターバルは解除されなければならない。
     const { root } = mounted.pop()!;
     act(() => root.unmount());
     const calls = getStats.mock.calls.length;
@@ -1155,6 +1288,8 @@ describe('TokenUsagePanel', () => {
     expect(getStats.mock.calls.length).toBe(calls);
   });
 
+  // 【補足】タブが非表示（document.visibilityState === 'hidden'）の間はポーリングを止め、表示に戻ると再開することの検証。
+  // visibilityState の getter を vi.spyOn(..., 'get') で差し替えて状態を切り替えている。
   it('does not poll while the document is hidden', async () => {
     vi.useFakeTimers();
     let visibility: DocumentVisibilityState = 'hidden';
@@ -1178,6 +1313,9 @@ describe('TokenUsagePanel', () => {
     visibilitySpy.mockRestore();
   });
 
+  // 【補足】リクエスト中にアンマウントされた後で応答が届いても、状態を更新しないことの検証。
+  // 成功時の処理で呼ばれる Date.now()（最終更新時刻用）が呼ばれないことで、mountedRef によるガードを間接的に確認する。
+  // `let resolveStats!: ...` の `!` は「後で必ず代入される」とコンパイラに伝える確定代入アサーション。
   it('does not update state after an in-flight request is unmounted', async () => {
     let resolveStats!: (stats: DaemonSessionStatsStatus) => void;
     const getStats = vi.fn().mockReturnValue(
@@ -1196,6 +1334,8 @@ describe('TokenUsagePanel', () => {
     now.mockRestore();
   });
 
+  // 【補足】一時的でないエラーの後は自動ポーリングを一時停止し（10 秒進めても再呼び出しなし）、
+  // Retry 押下で再開することの検証（エラー中に無駄な再試行を繰り返さないため）。
   it('pauses automatic polling after an error and resumes on retry', async () => {
     vi.useFakeTimers();
     const getStats = vi
@@ -1224,6 +1364,8 @@ describe('TokenUsagePanel', () => {
     expect(getStats).toHaveBeenCalledTimes(3);
   });
 
+  // 【補足】「Daemon session is not connected」（再接続中）のエラーは利用者に見せず、
+  // 読み込み中のまま次のポーリングで静かに再試行することの検証。
   it('retries silently while the session reconnects', async () => {
     vi.useFakeTimers();
     const getStats = vi
@@ -1247,6 +1389,7 @@ describe('TokenUsagePanel', () => {
     expect(container.textContent).toContain('qwen-plus::hybrid');
   });
 
+  // 【補足】既存のエラー表示中にリトライして「再接続中」エラーになった場合、古いエラー表示を消すことの検証。
   it('clears an existing error when the session is reconnecting', async () => {
     const getStats = vi
       .fn()
@@ -1265,6 +1408,8 @@ describe('TokenUsagePanel', () => {
     );
   });
 
+  // 【補足】一度データを表示した後のポーリングでエラーになった場合もエラーを表示して自動ポーリングを止め、
+  // Retry で復帰することの検証。
   it('shows a polling error after data has already loaded', async () => {
     vi.useFakeTimers();
     const getStats = vi
@@ -1295,6 +1440,8 @@ describe('TokenUsagePanel', () => {
     expect(container.textContent).toContain('qwen-plus::hybrid');
   });
 
+  // 【補足】同じサブエージェントを複数回呼び出しても id で区別して別カードにし、
+  // React の key 重複警告（"same key"）が出ないことの検証。console.error をスパイして警告の有無を調べる。
   it('keeps repeated subagent invocations distinct by id', async () => {
     const stats = statsFixture();
     stats.sources = [
@@ -1316,6 +1463,7 @@ describe('TokenUsagePanel', () => {
     consoleError.mockRestore();
   });
 
+  // 【補足】旧 daemon で sources フィールド自体が無い場合は、「0 件」と誤表示せず Agent 別セクションそのものを出さないことの検証。
   it('does not present missing legacy source details as an empty result', async () => {
     const stats = statsFixture();
     delete stats.sources;
@@ -1326,6 +1474,7 @@ describe('TokenUsagePanel', () => {
     expect(container.querySelector('[data-main-agent]')).toBeNull();
   });
 
+  // 【補足】byName が空オブジェクト（ツール呼び出し 0 件）なら「ツール呼び出しなし」の空状態を出すことの検証。
   it('shows an empty state for a session without tool calls', async () => {
     const stats = statsFixture();
     stats.tools.byName = {};
@@ -1337,6 +1486,8 @@ describe('TokenUsagePanel', () => {
     );
   });
 
+  // 【補足】旧 daemon で tools.byName が無い場合は、空状態と誤表示せず Tools セクション自体を出さないことの検証。
+  // 【推測】Reflect.deleteProperty は、型の都合で delete 演算子が使いにくいプロパティを削除するために使っている。
   it('does not present missing legacy tool details as an empty result', async () => {
     const stats = statsFixture();
     Reflect.deleteProperty(stats.tools, 'byName');
@@ -1349,6 +1500,7 @@ describe('TokenUsagePanel', () => {
     );
   });
 
+  // 【補足】更新ボタン（Refresh）と最終更新時刻が、総トークン表示と同じヘッダー内に配置されることの検証。
   it('places refresh and updated time beside the total', async () => {
     const container = renderPanel(vi.fn().mockResolvedValue(statsFixture()));
     await act(async () => {});
@@ -1361,6 +1513,10 @@ describe('TokenUsagePanel', () => {
     expect(refresh?.parentElement?.textContent).toContain('Updated');
   });
 
+  // 【補足】成功率の表示と重要度レベル（data-level）の閾値の検証。
+  //   - 100% のみ ok、90% 以上は warning、90% 未満は error
+  //   - 99.95% のように四捨五入で 100% に見える値も 99.9% に抑える（失敗があるのに 100% と表示しないため）
+  // 概要とモデルカードの両方でアイコン（svg）とレベルが付き、title に「N 件中 M 件失敗」などの詳細が入る。
   it.each([
     { requests: 2_000, errors: 1, rate: '99.9%', level: 'warning' },
     { requests: 10, errors: 1, rate: '90.0%', level: 'warning' },
@@ -1408,6 +1564,8 @@ describe('TokenUsagePanel', () => {
     },
   );
 
+  // 【補足】ヒーローの出力速度がモデル横断のトークン重み付け（総トークン ÷ 総時間）で計算されることの検証。
+  // (200 + 400) トークン ÷ (5 + 3) 秒 = 75.0 tok/s。平均 TTFT は (3000 + 1000) / 4 リクエスト = 1.0s。
   it('shows session output speed across timed models', async () => {
     const stats = statsFixture();
     stats.models['qwen-plus::hybrid'].generation = {
@@ -1439,11 +1597,14 @@ describe('TokenUsagePanel', () => {
     ).toEqual(['输入', '总输出', '成功率', '输出速度']);
     // 600 tokens over 4 s of TTFT plus 4 s of generation; TTFT averaged
     // over 4 requests.
+    // 600 トークンを「TTFT 4 秒 + 生成 4 秒」で割る。TTFT は 4 リクエストで平均する。
     expect(overview.lastElementChild?.textContent).toBe(
       '输出速度75.0 tok/s首 token 平均 1.0s',
     );
   });
 
+  // 【補足】ポーリングでトークン量の順位が入れ替わっても、各モデルの色（data-color）は変わらないことの検証
+  // （色は入力オブジェクトでの出現順で決まるため。カードの並び順だけが変わる）。
   it('keeps each model color when the token ranking changes', async () => {
     vi.useFakeTimers();
     const first = statsFixture();
@@ -1482,6 +1643,8 @@ describe('TokenUsagePanel', () => {
     ]);
   });
 
+  // 【補足】色は 6 色まで（実装の MODEL_COLOR_COUNT）で、7 番目以降のモデルは共通の中立色 'other' になることの検証。
+  // シェア凡例はトークン降順なので、出現順が後の model-7、model-6 が先頭に来る。
   it('gives models past the sixth a shared neutral color', async () => {
     const stats = statsFixture();
     stats.models = Object.fromEntries(
@@ -1511,6 +1674,7 @@ describe('TokenUsagePanel', () => {
     ).toEqual(['other', 'other', '5', '4', '3', '2', '1', '0']);
   });
 
+  // 【補足】モデルが 1 つだけならシェアの積み上げバーは意味が無いので表示しないことの検証。
   it('omits the model share bar for a single model', async () => {
     const stats = statsFixture();
     delete (stats.models as Record<string, unknown>)['qwen-max::auto'];
@@ -1523,6 +1687,9 @@ describe('TokenUsagePanel', () => {
     ).toBeNull();
   });
 
+  // 【補足】速度推移グラフ用のフィクスチャ。qwen-plus に 4 件、qwen-max に 2 件のリクエストごとの計測サンプル
+  // （timingSamples）と、qwen-plus に失敗履歴（failures: 種別ごとの件数 byKind と直近の失敗 recent）を追加する。
+  // source: 'explorer' はサブエージェント由来のサンプルであることを示す。
   function timedStats(): DaemonSessionStatsStatus {
     const stats = statsFixture();
     const at = (minute: number) => Date.UTC(2026, 10, 2, 6, minute);
@@ -1530,6 +1697,7 @@ describe('TokenUsagePanel', () => {
       { at: at(0), ttftMs: 1_000, generationMs: 2_000, outputTokens: 100 },
       { at: at(1), ttftMs: 1_200, generationMs: 1_000, outputTokens: 80 },
       // A short generation window still has a rate: TTFT is in the time.
+      // 生成区間が短くても速度は求まる（時間に TTFT が含まれるため）。
       { at: at(2), ttftMs: 900, generationMs: 50, outputTokens: 10 },
       {
         at: at(3),
@@ -1554,6 +1722,7 @@ describe('TokenUsagePanel', () => {
     return stats;
   }
 
+  // 【補足】速度推移グラフの点（circle）の色属性を並べて返すヘルパー。どのモデルの点が何個描かれているかの確認に使う。
   function seriesDots(container: HTMLElement) {
     const trend = container.querySelector('[data-testid="token-usage-trend"]')!;
     return Array.from(trend.querySelectorAll('circle')).map((dot) =>
@@ -1561,6 +1730,12 @@ describe('TokenUsagePanel', () => {
     );
   }
 
+  // 【補足】速度推移グラフ（TokenUsageTrend）の検証:
+  //   - リクエストごとに点を描き、色はモデルカードと一致（qwen-plus 4 点、qwen-max 2 点）、モデルごとの折れ線（path）が 2 本
+  //   - 失敗は別マーカー（色属性の無い path）で 3 件描かれる
+  //   - aria-label に各モデルの中央値（median）速度を含める
+  //   - 速度 / TTFT の切り替えボタン（aria-pressed）と、凡例ボタンによる系列の表示・非表示
+  //   - 最後に残った表示中の系列を隠そうとすると、全系列の表示に戻る
   it('plots each timed request per model and marks failures', async () => {
     const container = renderPanel(vi.fn().mockResolvedValue(timedStats()));
     await act(async () => {});
@@ -1569,6 +1744,7 @@ describe('TokenUsagePanel', () => {
     expect(trend.querySelector('h3')?.textContent).toBe('Speed over time');
     // Every sample has a speed, the 50 ms window included; colors follow
     // the model cards.
+    // すべてのサンプルに速度がある（50ms の区間も含む）。色はモデルカードに合わせる。
     expect(seriesDots(container)).toEqual(['0', '0', '0', '0', '1', '1']);
     expect(trend.querySelectorAll('path[data-share-color]')).toHaveLength(2);
     expect(trend.textContent).toContain('Failed');
@@ -1601,6 +1777,7 @@ describe('TokenUsagePanel', () => {
     expect(legend[0]?.getAttribute('aria-pressed')).toBe('false');
     expect(seriesDots(container)).toEqual(['1', '1']);
     // Hiding the last visible series shows every series again.
+    // 最後に表示されている系列を隠すと、全系列が再び表示される。
     await act(async () => legend[1]!.click());
     expect(legend.map((b) => b.getAttribute('aria-pressed'))).toEqual([
       'true',
@@ -1608,6 +1785,10 @@ describe('TokenUsagePanel', () => {
     ]);
   });
 
+  // 【補足】グラフ上でポインターを動かすと、最寄りのリクエストをツールチップに表示することの検証。
+  //   1. qwen-plus の点の座標へ pointermove → モデル名・速度（100 トークン / 3 秒 = 33.3 tok/s）・TTFT・出力トークン数を表示
+  //   2. 失敗マーカー（path の d 属性 "Mx,y" から座標を正規表現で取り出す）付近へ移動 → "Failed · 429" を表示
+  //   3. pointerleave の後で遠く（-500, -500）へ移動 → ツールチップが消える
   it('shows the nearest request in a tooltip on pointer move', async () => {
     const container = renderPanel(vi.fn().mockResolvedValue(timedStats()));
     await act(async () => {});
@@ -1651,6 +1832,8 @@ describe('TokenUsagePanel', () => {
     expect(trend.querySelector('[role="tooltip"]')).toBeNull();
   });
 
+  // 【補足】モデルカードに速度分布（p50 = 中央値、p10–p90 = 10〜90 パーセンタイルの範囲）と、
+  // 失敗の種別ごとの件数（件数の降順）を表示することの検証（中国語 UI）。失敗の無い qwen-max には失敗行を出さない。
   it('shows per-model speed spread and failure kinds on cards', async () => {
     const container = renderPanel(
       vi.fn().mockResolvedValue(timedStats()),
@@ -1660,6 +1843,7 @@ describe('TokenUsagePanel', () => {
     const [plus, max] = Array.from(container.querySelectorAll('[data-color]'));
 
     // Speeds over TTFT plus generation: 33.3, 36.4, 10.5 and 21.8 tok/s.
+    // 速度は「TTFT + 生成時間」に対するもの: 33.3、36.4、10.5、21.8 tok/s。
     expect(
       plus?.querySelector('[data-testid="token-usage-speed-spread"]')
         ?.textContent,
@@ -1676,6 +1860,9 @@ describe('TokenUsagePanel', () => {
     ).toBe('速度趋势');
   });
 
+  // 【補足】旧 daemon（generation に totalOutputSpeedDurationMs が無い）では、カードの速度もサンプルごとの速度も
+  // 生成区間ベース（TTFT を含まない）で計算することの検証。旧方式の判定はセッション単位なので、
+  // generation を持たない qwen-max のサンプルにも同じ規則が適用される。
   it('keeps generation-window sample speeds for daemons without request time', async () => {
     const stats = timedStats();
     stats.models['qwen-plus::hybrid'].generation = {
@@ -1690,6 +1877,8 @@ describe('TokenUsagePanel', () => {
 
     // The card and its samples share the older daemon's rule: tokens over the
     // generation window, without the 50 ms one: 50, 80 and 30 tok/s.
+    // カードとそのサンプルは旧 daemon の規則を共有する: 生成区間に対するトークン数で求め、
+    // 50ms の区間は除外する（50、80、30 tok/s）。
     expect(modelStats(plus!)).toContainEqual(['Output speed', '42.9 tok/s']);
     expect(
       plus?.querySelector('[data-testid="token-usage-speed-spread"]')
@@ -1702,6 +1891,7 @@ describe('TokenUsagePanel', () => {
     expect(seriesDots(container)).toEqual(['0', '0', '0', '1', '1']);
   });
 
+  // 【補足】タイミングサンプルを送らない daemon では、速度推移グラフも速度分布も表示しないことの検証。
   it('omits the trend for daemons without timing samples', async () => {
     const container = renderPanel(vi.fn().mockResolvedValue(statsFixture()));
     await act(async () => {});

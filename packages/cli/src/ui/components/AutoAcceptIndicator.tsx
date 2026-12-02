@@ -15,8 +15,8 @@ import { getApprovalModeIndicatorColor } from './approvalModeVisuals.js';
 // 承認モードはツール実行前にユーザー確認を求めるかを決める権限設定で、
 // PLAN（計画のみ・変更しない）/ AUTO_EDIT（ファイル編集は自動承認）/ AUTO / YOLO（全自動承認）/
 // DEFAULT（毎回確認）がある。Shift+Tab（Windows では Tab）で切り替えられることも併記する。
-// 主な呼び出し元: components/Footer.tsx、components/Composer.tsx、components/InputPrompt.tsx、
-// components/agent-view/AgentFooter.tsx。
+// 主な呼び出し元: components/Footer.tsx、components/agent-view/AgentFooter.tsx。
+// （モード切り替えのキー処理自体は hooks/useAutoAcceptIndicator.ts 側にあり、このファイルは表示のみ。）
 
 interface AutoAcceptIndicatorProps {
   approvalMode: ApprovalMode;

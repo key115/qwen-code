@@ -59,7 +59,7 @@ const LOCK_OPTIONS: lockfile.LockOptions = {
 // 【補足】ストアファイルの中身（＝読み込み結果）の型。
 // - workspaces: セカンダリワークスペースの絶対パス一覧（プライマリは含まない）。
 // - displayNames: 登録 ID（workspaceRegistrationId() のハッシュ）→ 表示名。省略可能。
-// - workspaceOrder: UI 上の並び順（プライマリを含む全ワークスペースの cwd）。省略可能。
+// - workspaceOrder: UI 上の並び順（管理下ワークスペースの cwd 配列。プライマリも含み得る）。省略可能。
 // `schemaVersion: 1` はリテラル型で、値 1 以外を型レベルで禁止する（Java には無い TypeScript の機能）。
 export interface WorkspaceRegistrationSnapshot {
   schemaVersion: 1;
@@ -69,7 +69,8 @@ export interface WorkspaceRegistrationSnapshot {
   workspaceOrder?: string[];
 }
 
-// 【補足】表示名の入力値が不正なときの例外。HTTP ルート側で 400 系の応答に変換する用途を想定【推測】。
+// 【補足】表示名の入力値が不正なときの例外。serve/routes/workspace-management.ts で捕捉され、
+// HTTP 400（code: 'invalid_display_name'）に変換される。
 export class WorkspaceDisplayNameValidationError extends Error {
   constructor(message: string) {
     super(message);

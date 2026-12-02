@@ -10,7 +10,7 @@
 //   - 起動時: isWorkspaceTrusted() で判定し、未決定（undefined）ならフォルダ信頼ダイアログを開く。
 //   - 選択時: 選択結果を trustedFolders ファイル（config/trustedFolders.ts）に保存し、
 //            信頼状態が変化した場合は再起動が必要なので isRestarting を立ててダイアログを開いたままにする。
-// 主な呼び出し元: ui/AppContainer.tsx、ui/opentui/folder-trust-gate.tsx。
+// 主な呼び出し元: ui/AppContainer.tsx（OpenTUI 版の ui/opentui/folder-trust-gate.tsx は同等の処理を独自に移植している）。
 import { useState, useCallback, useEffect } from 'react';
 import type { LoadedSettings } from '../../config/settings.js';
 import { FolderTrustChoice } from '../components/FolderTrustDialog.js';

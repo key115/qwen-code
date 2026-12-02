@@ -4,6 +4,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: routes/workspace-input-history.ts の registerWorkspaceInputHistoryRoutes()
+// が登録する入力履歴ルート（`GET/POST /workspace/input-history` と
+// `GET/POST /workspaces/:workspace/input-history`）の結合寄り単体テスト。
+// 履歴の永続化（../workspace-input-history.ts）はモックせず、一時ディレクトリ上の実ファイルを使う。
+// 検証観点: ETag / 304 による条件付き取得、保留中の追記とロック（proper-lockfile）の扱い、入力検証、
+// ワークスペース単位の分離（プライマリへフォールバックしない）、ランタイム固有の保存先、
+// ランタイム差し替え中・世代クローズ時の 503。
 import express from 'express';
 import type { Request } from 'express';
 import * as fs from 'node:fs/promises';
@@ -26,12 +33,16 @@ import {
 import { runWithWorkspaceRuntimeStorage } from '../workspace-runtime-storage.js';
 import { registerWorkspaceInputHistoryRoutes } from './workspace-input-history.js';
 
+// 【補足】本番の safeBody 相当。ボディがオブジェクトでなければ空オブジェクトとして扱う。
 function safeBody(req: Request): Record<string, unknown> {
   return req.body && typeof req.body === 'object'
     ? (req.body as Record<string, unknown>)
     : {};
 }
 
+// 【補足】テスト用ランタイム。sessionRuntimeBaseDir は履歴ファイルの保存ルート（未指定なら cwd）。
+// generationGuard は opts.closed を見て assertOpen() で WorkspaceGenerationClosedError を投げる簡易実装で、
+// 世代が閉じたランタイムを再現するのに使う。
 function fakeRuntime(opts: {
   id: string;
   cwd: string;
@@ -66,6 +77,8 @@ describe('workspace-input-history routes', () => {
   let secondaryCwd: string;
   let untrustedCwd: string;
 
+  // 【補足】テストごとに一時ディレクトリを作り、QWEN_HOME をその下の home に向ける。
+  // 実ユーザーのホーム（~/.qwen）に履歴ファイルを書き込まないための隔離。afterEach で元に戻して削除する。
   beforeEach(async () => {
     scratch = await fs.mkdtemp(
       path.join(os.tmpdir(), 'qwen-input-history-routes-'),
@@ -92,6 +105,9 @@ describe('workspace-input-history routes', () => {
     await fs.rm(scratch, { recursive: true, force: true });
   });
 
+  // 【補足】primary / secondary（ともに信頼済み）/ untrusted の 3 ランタイムを持つレジストリでアプリを作る。
+  // captureGenerationAssertion はプライマリ用ルートが世代チェックに使う関数で、primaryClosed なら例外を投げる。
+  // onRegistry でレジストリを外に取り出し、ランタイム差し替え（replacement）のテストに使う。
   function createApp(opts?: {
     primaryClosed?: boolean;
     secondaryClosed?: boolean;
@@ -141,6 +157,11 @@ describe('workspace-input-history routes', () => {
     return app;
   }
 
+  // 【補足】プライマリ用ルートの基本動作を検証する:
+  // 1. 空の履歴が kind=prompt（既定）で返り、ETag が `"v1:<revision>"` 形式であること
+  // 2. 同じ ETag を If-None-Match に付けると 304（変更なし）になること
+  // 3. prompt と shell の履歴が別々に保存されること
+  // 4. 追記後は古い ETag での条件付き取得が 200 と新しい内容になること
   it('reads and writes prompt and shell history on primary route with ETag/304', async () => {
     const app = createApp();
 
@@ -180,6 +201,14 @@ describe('workspace-input-history routes', () => {
     expect(afterShell.body.entries).toEqual(['git status']);
   });
 
+  // 【補足】条件付き GET（If-None-Match 付き）が、既に受け付けられた追記の完了を待ってから
+  // ETag を比較することを検証する。手順:
+  // 1. 子プロセス（holder）で履歴ファイルを proper-lockfile でロックし、SIGKILL で強制終了する
+  //    → ロックファイルだけが残り、stale（10 秒）を過ぎるまで「古いロック」として扱われない
+  // 2. その状態で追記を開始する（ロック解放待ちで約 10 秒かかる）
+  // 3. 直後に古い ETag で条件付き GET を送ると、追記完了まで待ってから 200 と新内容を返す
+  //    （待たなければ 304 となり、クライアントが追記を見落とす）
+  // 経過時間が 8 秒超であることで「実際に待った」ことを確認する。タイムアウトは 60 秒に延長。
   it('waits for an admitted append before evaluating a conditional read', async () => {
     const app = createApp();
     const empty = await request(app).get('/workspace/input-history?kind=shell');
@@ -244,6 +273,9 @@ describe('workspace-input-history routes', () => {
     }
   }, 60_000);
 
+  // 【補足】保留中の追記が失敗（ELOCKED: 別プロセスがロック中）しても、条件付き GET は 500 にならず
+  // ディスク上の既存スナップショットで評価する（ここでは内容不変なので 304）ことを検証する。
+  // 前のテストと違い holder はロックを保持したまま生かしておくので、追記はロック取得に失敗する。
   it('falls back to the on-disk snapshot instead of 500 when a queued append fails', async () => {
     const app = createApp();
     const filePath = new Storage(primaryCwd, primaryCwd).getHistoryFilePath();
@@ -318,6 +350,8 @@ describe('workspace-input-history routes', () => {
     }
   }, 60_000);
 
+  // 【補足】入力検証: 未知の kind、範囲外の limit、空白のみ・上限文字数超過の entry がすべて
+  // 対応するエラーコード付きの 400 になることを検証する。
   it('rejects invalid query and body inputs with 400', async () => {
     const app = createApp();
 
@@ -347,6 +381,9 @@ describe('workspace-input-history routes', () => {
     expect(tooLong.body.code).toBe('invalid_entry');
   });
 
+  // 【補足】ワークスペース指定版ルートが解決したランタイムの履歴だけを読み書きし、
+  // プライマリと混ざらないこと、未知 ID は 400 workspace_mismatch、未信頼は GET/POST とも 403 になることを検証する。
+  // AGENTS.md のレビュー規約「ワークスペース単位のルートはプライマリへフォールバックしない」に対応するテスト。
   it('scopes workspace-qualified routes to the resolved trusted runtime and never falls back to primary', async () => {
     const app = createApp();
 
@@ -389,6 +426,9 @@ describe('workspace-input-history routes', () => {
     expect(untrustedPost.status).toBe(403);
   });
 
+  // 【補足】履歴ファイルがランタイムごとの sessionRuntimeBaseDir 配下（Storage(cwd, base) の一時ディレクトリ）に
+  // 書かれ、プロセス既定（ambient）の保存先には書かれないことを検証する。
+  // ルートが runWithWorkspaceRuntimeStorage でランタイムの保存先コンテキストを設定していることの確認。
   it('uses primary and selected runtime base dirs instead of ambient storage', async () => {
     const primaryBase = path.join(scratch, 'primary-runtime-root');
     const secondaryBase = path.join(scratch, 'secondary-runtime-root');
@@ -433,6 +473,9 @@ describe('workspace-input-history routes', () => {
     }
   });
 
+  // 【補足】プライマリランタイムが差し替え（beginReplacement → activateReplacement）された後は、
+  // 新しいランタイムの保存ルートが使われ、旧ルートには何も書かれないことを検証する。
+  // `let registry!:` の `!` は「代入前に使われない」とコンパイラに伝える明確な代入アサーション。
   it('uses the replacement primary runtime storage root', async () => {
     const oldBase = path.join(scratch, 'old-runtime');
     const replacementBase = path.join(scratch, 'replacement-runtime');
@@ -481,6 +524,8 @@ describe('workspace-input-history routes', () => {
     await expect(fs.access(oldFile)).rejects.toThrow();
   });
 
+  // 【補足】差し替え開始後・完了前（新ランタイム未確定）の間は、古いプライマリを使わずに
+  // 503 workspace_runtime_unavailable を返すことを検証する。
   it('returns 503 instead of using the old primary during replacement', async () => {
     let registry!: ReturnType<typeof createWorkspaceRegistry>;
     const app = createApp({
@@ -497,6 +542,8 @@ describe('workspace-input-history routes', () => {
     expect(response.body.code).toBe('workspace_runtime_unavailable');
   });
 
+  // 【補足】世代が閉じたランタイムに対しては、プライマリ用 GET もワークスペース指定版 POST も
+  // 503 workspace_runtime_unavailable になることを検証する。
   it('returns 503 workspace_runtime_unavailable when workspace generation is closed', async () => {
     const app = createApp({ primaryClosed: true, secondaryClosed: true });
 

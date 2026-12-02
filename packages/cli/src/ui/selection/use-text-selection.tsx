@@ -278,8 +278,9 @@ export function TextSelectionController(
   }, [getBuffer]);
 
   // 【補足】マウスイベントのターミナル座標をフレームのグリッド座標に変換し、全角文字の右半分なら
-  // 左セルに寄せる。stdout.rows（ターミナルの行数）は Node の型定義上の扱いの都合で
-  // unknown 経由のキャストで読み、取れなければフレーム高を代用する。
+  // 左セルに寄せる。stdout.rows（ターミナルの行数）は unknown 経由のキャストで読み、
+  // 取れなければ（非 TTY など）フレーム高を代用する。
+  // 【推測】キャストは、rows が常に存在するとは限らない（optional）ことを型で明示するため。
   const mapEvent = useCallback(
     (event: MouseEvent): ReturnType<typeof terminalToGrid> | null => {
       const buffer = getBuffer();

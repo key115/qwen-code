@@ -587,7 +587,8 @@ function printMemoryHelp(): void {
   writeStdoutLine(lines.join('\n'));
 }
 
-// 【補足】バージョンを表示する。ビルド時に注入される環境変数 CLI_VERSION があればそれを使い、
+// 【補足】バージョンを表示する。CLI_VERSION（バンドル時は esbuild.config.js が値を埋め込み、
+// scripts/dev.js・scripts/start.js では環境変数として設定される）があればそれを使い、
 // 無ければ package.json などから求める getCliVersion() を遅延読み込みして使う。
 async function printBootstrapVersion(): Promise<void> {
   if (process.env['CLI_VERSION']) {

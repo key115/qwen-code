@@ -1,5 +1,11 @@
 'use client';
 
+// 【補足】このファイルの役割: オン/オフ切り替えスイッチ（トグルスイッチ）の UI 部品（shadcn/ui ベース、
+// Radix UI の Switch を使用）。checked / onCheckedChange で状態を制御し、role="switch" として支援技術に伝わる。
+// size は 'default'（32×18.4px）/ 'sm'（24×14px）。つまみ（Thumb）は data-[state=checked] のとき右へ移動する。
+// group/switch により、Thumb が親の data-size を参照してつまみの大きさと移動量を切り替える。
+// 'use client' は React Server Components 向けディレクティブ（shadcn 生成コードの名残【推測】）。
+
 import type * as React from 'react';
 import { Switch as SwitchPrimitive } from 'radix-ui';
 

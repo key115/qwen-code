@@ -1,3 +1,8 @@
+// 【補足】このファイルの役割: Web Shell 全体で使う基本ボタン部品（shadcn/ui ベース）。
+// cva で variant（見た目: default/outline/secondary/ghost/destructive/link）と
+// size（大きさ: default/xs/sm/lg と、アイコン専用の icon/icon-xs/icon-sm/icon-lg）を組み合わせてスタイルを決める。
+// buttonVariants も export しており、ボタン以外の要素にボタンの見た目を付けるのに使える。
+// alert-dialog.tsx の AlertDialogAction/Cancel など、他の ui 部品からも内部的に利用される。
 import * as React from 'react';
 import { cva, type VariantProps } from 'class-variance-authority';
 import { Slot } from 'radix-ui';
@@ -41,11 +46,18 @@ const buttonVariants = cva(
   },
 );
 
+// 【補足】ボタンの props 型 = 標準 <button> の属性 + cva のバリアント指定 + asChild。
+// `&` で複数の型を合成する交差型（intersection type）。
 type ButtonProps = React.ComponentProps<'button'> &
   VariantProps<typeof buttonVariants> & {
     asChild?: boolean;
   };
 
+// 【補足】React.forwardRef で ref を下位の DOM（または asChild 時の子要素）に転送する。
+// Radix の Trigger 等に asChild で包まれたとき、Radix がボタンの DOM へフォーカスや位置計算をするために ref が必要
+// （AGENTS.md の Web Shell 規約: React 18/19 両対応のため ref を受け取る部品は forwardRef を使う）。
+// asChild が true なら <button> の代わりに Slot.Root を使い、子要素へ props とクラスをマージする。
+// data-variant / data-size は現在の見た目を DOM に出し、親要素側の CSS（in-data-[slot=button-group] 等）から参照される。
 const Button = React.forwardRef<HTMLButtonElement, ButtonProps>(function Button(
   {
     className,

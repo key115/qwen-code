@@ -346,7 +346,8 @@ export class ScreenReaderPresentation {
   // その新しい項目 id で既に読み上げた行を再生してはならないので、publishHistory が読み上げ済みテキストで
   // 照合し終えるまで、古いキーの刈り込み（prune）を待つ。
   // 【補足】setHistory は会話履歴が更新されるたびに呼ばれる。owner が変わった（別セッションに切り替わった）
-  // ときは全状態をリセットし、同じセッションで履歴が空になったら「Conversation cleared.」を読み上げる。
+  // ときは重複排除の状態（history/controls/pending 等）をリセットし、同じセッションで履歴が空になったら
+  // 「Conversation cleared.」を読み上げる。
   /** `reseed` hands over a re-projection of the same conversation (the quit
    *  summary): its fresh item ids must not replay rows already spoken, so the
    *  prune waits until publishHistory has matched them by spoken text. */

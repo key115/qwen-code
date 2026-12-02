@@ -333,7 +333,9 @@ export const importConfigCommand: SlashCommand = {
     }
 
     // 【補足】実行ポリシーでワークスペース設定への書き込みが禁止されているセッション
-    // （例: 非対話モードで信頼されていないワークスペース等）では project スコープへの取り込みを拒否する。
+    // （例: SSH ワークスペースや ACP のスタンドアロン実行。acp-integration/ssh-workspace-guards.ts の
+    // SSH_SLASH_COMMAND_POLICY、acp-integration/session/Session.ts の STANDALONE_SLASH_COMMAND_POLICY）では
+    // project スコープへの取り込みを拒否する。
     // `?.` はオプショナルチェーン。executionPolicy が undefined なら比較結果は false になり、制限しない。
     if (
       parsed.scope === 'project' &&

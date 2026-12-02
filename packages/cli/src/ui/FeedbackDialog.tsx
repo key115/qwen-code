@@ -2,7 +2,7 @@
 // ダイアログ（表示専用、キー入力処理は持たない）と、その選択肢の定数を定義する。
 // - 表示: packages/cli/src/ui/components/Composer.tsx が uiState.isFeedbackDialogOpen のとき描画する。
 // - キー入力: packages/cli/src/ui/components/InputPrompt.tsx が FEEDBACK_DIALOG_KEYS に含まれるキーを
-//   受け取ると uiActions.submitFeedback(Number(key)) を呼ぶ。それ以外のキーではダイアログを一時的に閉じる。
+//   受け取ると uiActions.submitFeedback(Number(key.name)) を呼ぶ。それ以外のキーではダイアログを一時的に閉じる。
 // - 評価値の解釈: packages/cli/src/ui/hooks/useFeedbackDialog.ts が FEEDBACK_OPTIONS を参照して処理する。
 // 【補足】ファイル冒頭にライセンスヘッダーが無い点は他ファイルと異なるが、元ソースのまま。
 import { Box, Text } from 'ink';

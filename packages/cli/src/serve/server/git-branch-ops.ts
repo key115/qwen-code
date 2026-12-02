@@ -147,7 +147,8 @@ export async function probeCommitAncestry(
 
 // 【補足】HEAD のコミットハッシュを返す。取得できなければ undefined（呼び出し側は
 // 「まだコミットが無い」と解釈する）。失敗時は --verify --quiet で再確認し、
-// 本当に unborn（終了コード 1）以外の環境障害ならログに警告を残す。戻り値は常に undefined。
+// 再確認が成功した（不整合）場合や、終了コード 1（本当の unborn）以外で失敗した（環境障害）場合は
+// ログに警告を残す。失敗時の戻り値はいずれの場合も undefined。
 export async function getHeadCommit(cwd: string): Promise<string | undefined> {
   try {
     const { stdout } = await execFileAsync(

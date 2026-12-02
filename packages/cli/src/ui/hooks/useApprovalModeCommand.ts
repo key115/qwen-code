@@ -52,7 +52,7 @@ export const useApprovalModeCommand = (
           // このワークスペースで使えない特権モードは保存しない。User スコープに保存すると、
           // 他の信頼済みワークスペースでも有効になってしまうため。
           // 【補足】信頼されていないフォルダでは DEFAULT と PLAN 以外（自動承認系）を拒否する。
-          // clone しただけのリポジトリで勝手にツールが自動実行されるのを防ぐセキュリティ上の制約。
+          // 【推測】clone しただけのリポジトリで勝手にツールが自動実行されるのを防ぐセキュリティ上の制約。
           if (
             !config.isTrustedFolder() &&
             mode !== ApprovalMode.DEFAULT &&

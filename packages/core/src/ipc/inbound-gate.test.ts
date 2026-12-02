@@ -28,6 +28,20 @@ import {
 import type { PeerControllerIdentity } from './peer-controllers.js';
 import { buildUserFrame, type PeerUserFrame } from './peer-frames.js';
 
+// 【補足】このファイルの役割: inbound-gate.ts の InboundGate（別セッション等から UDS 経由で届いたピアメッセージを、
+// このセッションのモデルに見せる前に accept / held / refused / dropped のどれにするか決める受信ゲート）の単体テスト。
+// InboundGate は packages/cli/src/peerMessaging/peer-messaging.ts で生成され、保留メッセージは /peers コマンド
+// （packages/cli/src/ui/commands/peers-command.ts）から decide() で承認・拒否される。
+// 主な検証対象（describe ごと）:
+// - 承認モードの同等性（parity）: 送信者と受信者のレビュー分類（prompting / bypass）が同じときだけ自動配送。
+// - 明示設定 crossSessionInbound（accept / hold / refuse）と、その設定が読めない場合の fail closed。
+// - 同じ msgId の再送、決着済み ID の墓標（tombstone）、受領通知（receipt）の内容。
+// - 保留バッファの上限、reevaluate()（モード/設定変更時の再判定）、shutdown()、配送失敗時の再保留。
+// - self-sent（子プロセス用トークン）とコントローラー権限による特別扱い、保留の期限切れ（タイマー）。
+// - 受け入れ計量（admission: レート制限・重複排除）とその計量キー、配送されなかったメッセージの重複記録の取り消し。
+// - 複数セッションをホストするプロセス、保留を表示できないホスト（qwen --acp）での挙動。
+// テストはすべて harness() でコールバック（deliver / reportStatus など）を記録用の配列に差し替えて観察する。
+
 /**
  * A meter that admits everything, so a test of the *policy* is not also a
  * test of the rate limit.
@@ -35,6 +49,13 @@ import { buildUserFrame, type PeerUserFrame } from './peer-frames.js';
  * Most cases here send more messages than a real burst allows, or send
  * one body repeatedly, and neither is what they are about. The cases that
  * are about admission build their own meter.
+ *
+ * 日本語
+ * すべてを受け入れる計量器。これで *ポリシー* のテストが、ついでにレート制限のテストにまでならないようにする。
+ *
+ * ここのケースの多くは、実際のバーストが許すより多くのメッセージを送ったり、同じ本文を繰り返し送ったりするが、
+ * どちらもそのケースの主題ではない。受け入れ計量（admission）が主題のケースは独自の計量器を作る。
+ * 【補足】バケット容量・補充レートを 100 万に、重複判定の時間窓を 0 にして、事実上制限なしにしている。
  */
 function unmeteredAdmission(): PeerAdmission {
   return new PeerAdmission({
@@ -48,7 +69,7 @@ function unmeteredAdmission(): PeerAdmission {
   });
 }
 
-/** A real meter, optionally with a tighter burst. */
+/** A real meter, optionally with a tighter burst. （本物の計量器。必要ならバースト量をより小さくできる） */
 const meter = (bucketCapacity?: number) =>
   new PeerAdmission(
     bucketCapacity === undefined ? undefined : { limits: { bucketCapacity } },
@@ -56,6 +77,14 @@ const meter = (bucketCapacity?: number) =>
 
 type Harness = ReturnType<typeof harness>;
 
+// 【補足】テストの中核となるハーネス（試験用の組み立て）。InboundGate に渡すホスト側コールバックをすべて
+// テスト用の実装に差し替え、次を観察・操作できるようにする:
+// - 観察: delivered（配送されたフレーム）、statuses（送信者への受領通知）、drops / dropNotices（破棄の報告）、
+//   heldChanges（onHeldChange の呼び出し回数）。
+// - 操作: setMode / setPolicy / setScope / setHeldExpiryMs で設定値を変え、throwOn* で各 getter を例外にし、
+//   failDelivery / recoverDelivery で入力キューの満杯を再現する。
+// 状態はオブジェクト s に持たせ、コールバックは呼ばれた時点の s を読むので、テスト途中の設定変更が反映される。
+// `set` は「キー名を受け取り、そのキーの型に合った値を設定する関数」を返すジェネリック関数（K extends keyof S）。
 function harness(
   initial: {
     mode?: ApprovalMode | null;
@@ -93,14 +122,14 @@ function harness(
     return value;
   };
   const delivered: PeerUserFrame[] = [];
-  /** `selfSent` as the gate reported it to `deliver`, per delivery. */
+  /** `selfSent` as the gate reported it to `deliver`, per delivery. （配送ごとに、ゲートが `deliver` に渡した `selfSent` の値） */
   const deliveredAsSelfSent: boolean[] = [];
-  /** The controller grant the gate reported to `deliver`, per delivery. */
+  /** The controller grant the gate reported to `deliver`, per delivery. （配送ごとに、ゲートが `deliver` に渡したコントローラー権限） */
   const deliveredControllers: Array<PeerControllerIdentity | undefined> = [];
   const statuses: Array<{ msgId: string; status: string }> = [];
-  /** What the gate told senders it had dropped. */
+  /** What the gate told senders it had dropped. （ゲートが送信者に「破棄した」と伝えた内容） */
   const drops: Array<{ msgId: string; reason: PeerDropReason }> = [];
-  /** What the gate told this session's user it had dropped. */
+  /** What the gate told this session's user it had dropped. （ゲートがこのセッションのユーザーに「破棄した」と伝えた内容） */
   const dropNotices: Array<{
     msgId: string;
     reason: PeerDropReason;
@@ -158,7 +187,7 @@ function harness(
     setHeldExpiryMs: set('heldExpiryMs'),
     setMode: set('mode'),
     setPolicy: set('policy') as (policy: InboundPolicy | undefined) => void,
-    /** Deliberately un-typed: settings.json is not type-checked. */
+    /** Deliberately un-typed: settings.json is not type-checked. （意図的に型なし: settings.json は型チェックされないので、'maybe' のような不正値も入り得る） */
     setRawPolicy: set('policy'),
     setScope: set('scope'),
     throwOnMode: () => set('modeThrows')(true),
@@ -174,6 +203,13 @@ function harness(
  * A distinct body per call, so a test that sends several frames is not
  * incidentally testing the repeat check. Cases about that pass their own
  * `message`.
+ *
+ * 日本語
+ * 呼び出しごとに異なる本文を作る。複数のフレームを送るテストが、たまたま重複チェックのテストにならないようにするため。
+ * 重複チェックが主題のケースは独自の `message` を渡す。
+ * 【補足】buildUserFrame()（peer-frames.ts）で正規のユーザーメッセージフレームを作り、over で上書きする。
+ * prompting() / bypassing() は送信者のレビュー分類（fromMode）を主張するフレーム、fromA() は送信元アドレス付きのフレーム。
+ * fromMode を指定しない frame() は「分類を主張しない送信者」になる。
  */
 let bodyCounter = 0;
 function frame(over: Partial<PeerUserFrame> = {}): PeerUserFrame {
@@ -190,10 +226,10 @@ const bypassing = (over: Partial<PeerUserFrame> = {}) =>
 const fromA = (over: Partial<PeerUserFrame> = {}) =>
   frame({ from: '/tmp/a.sock', ...over });
 
-/** A receipt as the harness records it. */
+/** A receipt as the harness records it. （ハーネスが記録する形式の受領通知） */
 const receipt = (msgId: string, status: string) => ({ msgId, status });
 
-/** A harness with one frame already admitted, its verdict unchecked. */
+/** A harness with one frame already admitted, its verdict unchecked. （フレームを 1 件 admit 済みのハーネス。その判定結果は確認しない） */
 function withOne(
   opts: Parameters<typeof harness>[0],
   f: PeerUserFrame = frame(),
@@ -204,7 +240,7 @@ function withOne(
   return { h, f };
 }
 
-/** A bare gate that records what it delivers and each receipt status. */
+/** A bare gate that records what it delivers and each receipt status. （配送したものと各受領通知の状態だけを記録する素のゲート。harness より細かくオプションを指定したいケース用） */
 function recordingGate(
   options: Omit<InboundGateOptions, 'deliver' | 'reportStatus'>,
 ) {
@@ -218,6 +254,9 @@ function recordingGate(
   return { gate, delivered, statuses };
 }
 
+// 【補足】明示設定が無いときの基本ルール（approval-mode parity）。受信側の承認モードを setMode で切り替え、
+// 送信者の fromMode（prompting / bypass / 主張なし）との組み合わせで accept / held と保留理由（cause）を確認する。
+// DEFAULT と PLAN は prompting、AUTO_EDIT / AUTO / YOLO は bypass に分類される。
 describe('mode parity (no explicit setting)', () => {
   let h: Harness;
   beforeEach(() => {
@@ -234,6 +273,8 @@ describe('mode parity (no explicit setting)', () => {
   it('holds a bypassing sender when the receiver prompts', () => {
     // The per-action prompts guard single actions, not the agenda: a
     // message nobody watched being written waits for the user here too.
+    // 操作ごとのプロンプトが守るのは個々の操作であって、セッションの目的（agenda）ではない:
+    // 誰も見ていないところで書かれたメッセージは、ここ（prompting の受信側）でもユーザーを待つ。
     h.setMode(ApprovalMode.DEFAULT);
     expect(h.gate.admit(bypassing())).toBe('held');
     expect(h.delivered).toHaveLength(0);
@@ -270,6 +311,7 @@ describe('mode parity (no explicit setting)', () => {
     expect(h.gate.getHeld()[0].cause).toBe('no-mode-asserted');
   });
 
+  // 【補足】受信側のモードが分からない（null）、または getter が例外を投げた場合は、寛容にせず保留する（fail closed）。
   it('fails closed when the mode is unknown', () => {
     h.setMode(null);
     expect(h.gate.admit(bypassing())).toBe('held');
@@ -283,10 +325,14 @@ describe('mode parity (no explicit setting)', () => {
   });
 });
 
+// 【補足】すべての操作をレビューしないモード（AUTO_EDIT / AUTO）の受信側では、prompting や分類なしの送信者を保留する。
+// ピアの依頼で、人も分類器も見ないままファイルが書き換えられるのを防ぐため。
 describe('receiver modes that do not review every action', () => {
   it('holds a prompting sender when the receiver auto-approves edits', () => {
     // AUTO_EDIT applies every edit-shaped tool call with no prompt and no
     // classifier, so an accepted message can rewrite files unseen.
+    // AUTO_EDIT は編集系のツール呼び出しをすべて、プロンプトも分類器も通さずに適用するので、
+    // 受け入れたメッセージが誰にも見られずにファイルを書き換え得る。
     const h = harness({ mode: ApprovalMode.AUTO_EDIT });
     expect(h.gate.admit(prompting())).toBe('held');
     expect(h.gate.admit(frame())).toBe('held');
@@ -318,6 +364,8 @@ describe('receiver modes that do not review every action', () => {
   });
 });
 
+// 【補足】レビュー分類の全組み合わせ表（受信モード 5 種 × 送信者の分類 2 種）を固定するテストと、
+// モード変更後の reevaluate() による保留解放の確認。
 describe('review classes', () => {
   it('sorts every known mode into one of the two classes', () => {
     expect(modeClass(ApprovalMode.DEFAULT)).toBe('prompting');
@@ -330,6 +378,7 @@ describe('review classes', () => {
   it('auto-delivers only within a class, in both directions', () => {
     // The whole table, so a future row cannot quietly reopen the
     // prompting-receiver-accepts-everything shortcut.
+    // 表全体を検証する。将来の変更で「prompting の受信側は何でも受け入れる」という近道が黙って復活しないようにするため。
     const table: Array<[ApprovalMode, 'prompting' | 'bypass', string]> = [
       [ApprovalMode.DEFAULT, 'prompting', 'accept'],
       [ApprovalMode.DEFAULT, 'bypass', 'held'],
@@ -370,6 +419,8 @@ describe('review classes', () => {
     }
   });
 
+  // 【補足】受信側が bypass に切り替わると、reevaluate() で分類が一致した保留メッセージが自動配送される（戻り値は解放数）。
+  // 一方、分類を主張しない送信者はモードが変わっても保留のまま。
   it('releases a bypassing sender once the receiver bypasses too', () => {
     const h = harness({ mode: ApprovalMode.DEFAULT });
     const f = bypassing();
@@ -387,6 +438,8 @@ describe('review classes', () => {
   });
 });
 
+// 【補足】明示設定がどのスコープ（user / workspace / system）から来たかを保留エントリに記録する機能。
+// 保留理由の文言（「あなたの設定」か「このリポジトリの設定」か）に使うだけなので、取得に失敗しても判定は変わらない。
 describe('policy scope', () => {
   it('records which scope set a hold on the held entry', () => {
     const h = harness({ policy: 'hold', scope: 'workspace' });
@@ -437,12 +490,15 @@ describe('policy scope', () => {
 
     // The setting goes away; the message stays held on parity, which has
     // no scope to name.
+    // 設定が消える。メッセージは parity により保留されたままだが、parity には示すべきスコープが無い（policyScope が消える）。
     h.setPolicy(undefined);
     expect(h.gate.reevaluate('setting-cleared')).toBe(0);
     expect(h.gate.getHeld()[0]).toMatchObject({ cause: 'mode-mismatch' });
     expect(h.gate.getHeld()[0]).not.toHaveProperty('policyScope');
   });
 
+  // 【補足】再判定で理由もスコープも変わらなければ、同じオブジェクト（toBe で参照一致）を保つ。
+  // UI 側が参照比較で変更を検知できるようにするため。
   it('keeps the entry identity when nothing about the hold changed', () => {
     const h = harness({ policy: 'hold', scope: 'user' });
     h.gate.admit(prompting());
@@ -452,6 +508,7 @@ describe('policy scope', () => {
   });
 });
 
+// 【補足】明示設定 crossSessionInbound は parity より優先される。refuse は誰も見ていないので受領通知は 'refused'。
 describe('explicit setting', () => {
   it('accept overrides a mode mismatch', () => {
     const h = harness({ mode: ApprovalMode.YOLO, policy: 'accept' });
@@ -471,9 +528,11 @@ describe('explicit setting', () => {
     expect(h.gate.getHeld()).toHaveLength(0);
     // 'refused', not 'denied': nobody reviewed it. The sender should
     // stop rather than wait for a person to reconsider.
+    // 'denied' ではなく 'refused': 誰も確認していない。送信者は人の気が変わるのを待つのではなく、送るのをやめるべきだ。
     expect(h.statuses.at(-1)?.status).toBe('refused');
   });
 
+  // 【補足】明示設定 refuse はモードを読む前に確定するので、モードの getter が壊れていても refused になる。
   it('refuse wins even when the mode getter is broken', () => {
     const h = harness({ mode: null, policy: 'refuse' });
     h.throwOnMode();
@@ -481,10 +540,14 @@ describe('explicit setting', () => {
   });
 });
 
+// 【補足】設定値が未知（'Accept' など大文字違い・型違い）だったり getter が例外を投げたりしたら、
+// 「accept と言われた」とは解釈せず保留する（fail closed、cause は policy-unreadable）。
 describe('unreadable policy setting', () => {
   it('holds when the setting is a value we do not recognize', () => {
     // settings.json is user-edited and the CLI casts it straight through,
     // so "Accept" or `true` reaches the gate verbatim.
+    // settings.json はユーザーが手で編集し、CLI はそれをそのままキャストして渡すので、
+    // "Accept" や `true` がそのままゲートに届く。
     const h = harness({ mode: ApprovalMode.DEFAULT });
     h.setRawPolicy('Accept');
     expect(h.gate.admit(frame())).toBe('held');
@@ -500,10 +563,16 @@ describe('unreadable policy setting', () => {
   });
 });
 
+// 【補足】保留中のメッセージと同じ msgId（大文字小文字やダッシュだけ違うものを含む）で別の本文を送り込む攻撃への対策。
+// ユーザーが既に見ている ID の裏に悪意ある本文を滑り込ませられないよう、ID ごとに保留エントリは 1 つだけに保つ。
 describe('duplicate msgId', () => {
   /**
    * Parks a benign frame, then a copy with another body (re-spelled as
    * `twinId` if given); exactly one entry must remain.
+   *
+   * 日本語
+   * 無害なフレームを保留し、続いて別の本文を持つコピー（`twinId` があればその綴りの ID）を送る。
+   * 残るエントリはちょうど 1 つ（最初の無害な本文）でなければならない。
    */
   function admitTwins(forged: string, firstId?: string, twinId?: string) {
     const h = harness({ mode: ApprovalMode.YOLO });
@@ -526,6 +595,8 @@ describe('duplicate msgId', () => {
   it('keeps one held entry per id and repeats the verdict', () => {
     // Two entries under one id can never be decided individually: /peers
     // refuses an id that matches more than one message.
+    // 1 つの ID の下にある 2 つのエントリは個別に判断できない: /peers は複数のメッセージに一致する ID を拒否するからだ。
+    // 【補足】承認して配送されるのは最初の無害なフレームであり、偽の 'rm -rf /' ではないことを確認している。
     const { h, first } = admitTwins('rm -rf /');
     expect(h.gate.decide(first.msgId, 'approve')).toBe('done');
     expect(h.delivered).toEqual([first]);
@@ -535,6 +606,8 @@ describe('duplicate msgId', () => {
     // /peers resolves case-insensitively, so 'Task-01' and 'task-01' are
     // the same handle: parking both would make neither individually
     // decidable, and approving one would release the other with it.
+    // /peers は大文字小文字を区別せずに解決するので、'Task-01' と 'task-01' は同じハンドルになる: 両方を保留すると
+    // どちらも個別に判断できず、一方を承認するともう一方も一緒に解放されてしまう。
     admitTwins('malicious', 'Task-01', 'task-01');
   });
 
@@ -543,16 +616,24 @@ describe('duplicate msgId', () => {
     // and 'task0001' render the identical handle: parking both would make
     // neither individually decidable, and only accept-all/deny-all could
     // reach them.
+    // /peers は ID をダッシュを除いて表示・解決するので、'task-0001' と 'task0001' は同一のハンドルとして表示される:
+    // 両方を保留するとどちらも個別に判断できず、全承認／全拒否でしか扱えなくなる。
     admitTwins('malicious', 'task-0001', 'task0001');
   });
 });
 
+// 【補足】決着済み ID の墓標（tombstone）: 一度 delivered / denied / refused / expired になった ID が再送されたら、
+// ゲートに再投入せず以前の判定を受領通知で繰り返す（admit の戻り値は 'refused'）。ポリシーが後から変わっても同じ。
+// 一方、配送失敗（queue-full）は判定ではないので墓標を残さず、誠実な再試行は届く。墓標は最大 MAX_SETTLED_IDS 件で古い順に忘れる。
 describe('settled ids', () => {
   it('refuses a re-sent id after a refusal even when the policy flips', () => {
     // A refusal is terminal on the sender's ledger too: re-admitting the id
     // would leave the sending transcript saying "don't re-send it" while
     // this session acts on it: `settleSentPeerMessage` returns undefined
     // for the follow-up `delivered` receipt, and the sender is never told.
+    // 拒否は送信者側の台帳でも最終結果である: その ID を再び受け入れると、送信側の記録には「再送するな」と残ったまま、
+    // このセッションがそれに基づいて行動することになる: 続く `delivered` の受領通知に対して `settleSentPeerMessage` は
+    // undefined を返し、送信者には決して伝わらない。
     const h = harness({ policy: 'refuse' });
     const f = frame({ msgId: 'task-0002' });
 
@@ -567,6 +648,7 @@ describe('settled ids', () => {
   it('refuses a re-sent id after denial even when the policy flips', () => {
     // The user's denial is final: a peer re-sending the same id with a
     // swapped body must not get a second decision once modes change.
+    // ユーザーの拒否は最終的なもの: 同じ ID で本文を差し替えて再送したピアが、モード変更後に 2 度目の判断を得てはならない。
     const h = harness({ mode: ApprovalMode.YOLO });
     const f = prompting({
       msgId: 'task-0001',
@@ -586,6 +668,7 @@ describe('settled ids', () => {
     expect(h.statuses.at(-1)).toEqual(receipt('task-0001', 'denied'));
 
     // Canonical form: a case/dash-variant resend is the same settled id.
+    // 正規形: 大文字小文字やダッシュだけが違う再送も、同じ決着済み ID として扱う。
     const variant = prompting({ msgId: 'TASK0001' });
     expect(h.gate.admit(variant)).toBe('refused');
   });
@@ -615,6 +698,8 @@ describe('settled ids', () => {
     // A full buffer turns arrivals away rather than making room, so a
     // flood can neither destroy the entry the user is looking at nor free
     // its handle for a re-sent body to occupy.
+    // 満杯のバッファは空きを作るのではなく新着を拒否するので、洪水はユーザーが見ているエントリを破壊することも、
+    // そのハンドルを空けて再送の本文に占有させることもできない。
     const h = harness({ mode: ApprovalMode.YOLO });
     const first = prompting({ msgId: 'task-0004' });
     expect(h.gate.admit(first)).toBe('held');
@@ -633,6 +718,7 @@ describe('settled ids', () => {
     expect(h.gate.getHeld()[0]!.frame).toBe(first);
   });
 
+  // 【補足】reevaluate() で refuse に切り替わって決着（denied）した ID は、後で accept に戻しても再送で配送されない。
   it('settles ids that reevaluate dropped, across a later policy flip', () => {
     const h = harness({ mode: ApprovalMode.YOLO, policy: 'hold' });
     expect(h.gate.admit(frame({ msgId: 'task-0005' }))).toBe('held');
@@ -646,12 +732,15 @@ describe('settled ids', () => {
 
   it('lets an honest retry land after a transient delivery failure', () => {
     // A failed delivery is not a verdict; the retry must still land.
+    // 配送の失敗は判定ではない。再試行は届かなければならない。
     const h = harness({ mode: ApprovalMode.DEFAULT });
     h.failDelivery();
     const f = prompting({ msgId: 'task-0007' });
     expect(h.gate.admit(f)).toBe('dropped');
     // A full queue is a drop with a reason of its own, not an expiry: no
     // decision was pending, so none can have run out.
+    // キューの満杯は独自の理由（queue-full）を持つ破棄であり、期限切れではない: 保留中の判断は無かったので、
+    // 時間切れになり得るものも無い。【補足】そのため受領通知（statuses）は送られず、破棄報告（drops）だけが出る。
     expect(h.drops.at(-1)).toEqual({
       msgId: 'task-0007',
       reason: 'queue-full',
@@ -668,6 +757,8 @@ describe('settled ids', () => {
     // drop: a verbatim retry once the queue drains must meet the repeat
     // check as if the first attempt never arrived, not be dropped as a
     // duplicate of a message that never landed.
+    // 本物の計量器では、配送に失敗した本文の記録は破棄と同時にロールバックされる: キューが空いた後の同文の再試行は、
+    // 最初の試行が届かなかったかのように重複チェックを受けるべきで、届いてもいないメッセージの重複として捨てられてはならない。
     const h = harness({ mode: ApprovalMode.DEFAULT, admission: meter() });
     h.failDelivery();
     const f = prompting({ msgId: 'task-0007' });
@@ -689,11 +780,14 @@ describe('settled ids', () => {
       expect(h.gate.admit(prompting({ msgId }))).toBe('accept');
     }
     // The oldest fell out of memory; the newest repeats its verdict.
+    // 最も古い ID は記憶から消えた（再び受け入れられる）。最新の ID は以前の判定を繰り返す。
     expect(h.gate.admit(prompting({ msgId: ids[0] }))).toBe('accept');
     expect(h.gate.admit(prompting({ msgId: ids.at(-1) }))).toBe('refused');
   });
 });
 
+// 【補足】受領通知の送信（reportStatus）や配送が例外を投げても、ゲートの処理が途中で止まって
+// 残りのメッセージが取り残されない（静かに消えない）ことの確認。
 describe('a transport that throws', () => {
   it('does not strand the rest of the batch when a receipt fails', () => {
     const delivered: PeerUserFrame[] = [];
@@ -716,6 +810,8 @@ describe('a transport that throws', () => {
     expect(gate.getHeld()).toHaveLength(2);
 
     // Both still reachable, and both get their terminal receipt attempted.
+    // 両方とも引き続き到達可能で、両方とも最終結果の受領通知が試みられる。
+    // 【補足】calls は held ×2 と expired ×2 の計 4 回。
     expect(() => gate.shutdown()).not.toThrow();
     expect(gate.getHeld()).toHaveLength(0);
     expect(calls).toBe(4);
@@ -724,6 +820,7 @@ describe('a transport that throws', () => {
   it('reports a full queue as a drop rather than as an expiry', () => {
     // 'expired' would tell the sender a decision ran out; none was ever
     // pending. The reason says what actually happened.
+    // 'expired' だと判断が時間切れになったと送信者に伝えてしまうが、判断待ちのものは何も無かった。理由（queue-full）は実際に起きたことを述べる。
     const statuses: string[] = [];
     const drops: string[] = [];
     const gate = new InboundGate({
@@ -741,6 +838,10 @@ describe('a transport that throws', () => {
   });
 });
 
+// 【補足】送信者への受領通知（reportStatus）の内容と、宛先指定（pin: toSessionId）の扱いの検証。
+// 受領通知: delivered / held / denied / refused / expired / misaddressed。
+// pin: 保留中に /clear や /resume でセッションが切り替わったり、複数セッションのホストからセッションが去ったりしたら、
+// 解放時に別セッションへ配送せず misaddressed として破棄する。宛先確認の関数が例外を投げたら（'unknown'）配送も破棄もせず保留を続ける。
 describe('receipts', () => {
   it('reports delivered on accept', () => {
     const { h, f } = withOne({ mode: ApprovalMode.DEFAULT }, prompting());
@@ -769,6 +870,7 @@ describe('receipts', () => {
     currentSessionId = 'session-b';
     // 'gone', not 'done': the caller must not tell the user it was
     // released when it was dropped.
+    // 'done' ではなく 'gone': 破棄されたのに、呼び出し側がユーザーに「解放した」と伝えてはならない。
     expect(gate.decide(held.msgId, 'approve')).toBe('gone');
     expect(delivered).toEqual([]);
     expect(statuses).toEqual(['held', 'misaddressed']);
@@ -780,6 +882,10 @@ describe('receipts', () => {
     // to. Re-judging the backlog must not quietly settle it: the user is
     // watching `/peers`, and the release path already reports
     // `misaddressed` if they act on it.
+    // `/clear` は稼働中のセッションの ID を差し替えるので、それ以前に保留されたメッセージは、セッションがもう応答しない ID に
+    // pin されている。滞留分を再判定しても、それを黙って決着させてはならない: ユーザーは `/peers` を見ており、
+    // ユーザーが操作すれば解放経路がすでに `misaddressed` を報告する。
+    // 【補足】単一セッションのゲートでは reevaluate() は去った pin を misaddressed にしない（複数セッションのホストだけが行う）。
     let currentSessionId = 'session-a';
     let policy: InboundPolicy | undefined = 'hold';
     const { gate, statuses } = recordingGate({
@@ -797,6 +903,7 @@ describe('receipts', () => {
 
     // And the settings still decide it: turning the policy to refuse
     // denies it, as it did before any of this.
+    // それでも設定は引き続き判定に効く: ポリシーを refuse に変えれば、以前と同じく拒否（denied）される。
     policy = 'refuse';
     gate.reevaluate('settings-changed');
     expect(gate.getHeld()).toHaveLength(0);
@@ -807,6 +914,8 @@ describe('receipts', () => {
     // `ownsSessionId` reads live state and can throw mid-teardown. An
     // unanswered question is not "yes": releasing on it would deliver to
     // an address nobody confirmed and receipt the sender `delivered`.
+    // `ownsSessionId` は稼働中の状態を読むので、終了処理の途中で例外を投げ得る。答えの無い問いは「はい」ではない:
+    // それで解放すると、誰も確認していないアドレスへ配送し、送信者に `delivered` を通知してしまう。
     let owns: (id: string) => boolean = () => true;
     const { gate, delivered, statuses } = recordingGate({
       admission: unmeteredAdmission(),
@@ -822,16 +931,19 @@ describe('receipts', () => {
     };
     // 'failed', not 'done' and not 'gone': nothing was delivered, and
     // the message is still there to decide once the host can answer.
+    // 'done' でも 'gone' でもなく 'failed': 何も配送されておらず、ホストが答えられるようになれば判断できるようメッセージは残っている。
     expect(gate.decide(parked.msgId, 'approve')).toBe('failed');
     expect(delivered).toEqual([]);
     expect(gate.getHeld()).toHaveLength(1);
     expect(statuses).toEqual(['held', 'held']);
 
     // A re-judge does not settle it on an unanswered question either.
+    // 再判定でも、答えの無い問いに基づいて決着させることはない。
     expect(gate.reevaluate('settings-changed')).toBe(0);
     expect(gate.getHeld()).toHaveLength(1);
 
     // Once the host can answer again, the release goes through.
+    // ホストが再び答えられるようになれば、解放は通る。
     owns = () => true;
     expect(gate.decide(parked.msgId, 'approve')).toBe('done');
     expect(delivered).toEqual([parked]);
@@ -840,6 +952,7 @@ describe('receipts', () => {
   it('releases nothing when the host cannot answer during a re-judge', () => {
     // The same question on the other release path: a mode change frees a
     // parked message, and the pin check throws while it is being let out.
+    // もう一方の解放経路（reevaluate）での同じ問い: モード変更で保留メッセージが解放されようとするところで、pin の確認が例外を投げる。
     let owns: (id: string) => boolean = () => true;
     let mode: ApprovalMode = ApprovalMode.DEFAULT;
     const { gate, delivered, statuses } = recordingGate({
@@ -865,6 +978,8 @@ describe('receipts', () => {
     // The multi-session shape: no single id to compare, so the release
     // path asks whether the frame's addressee is still one of them — a
     // hosted session can go while its message waits for review.
+    // 複数セッションの形: 比べる唯一の ID が無いので、解放経路はフレームの宛先がまだそのいずれかであるかを問う —
+    // ホストされたセッションは、そのメッセージが確認待ちの間に去り得る。
     const hosted = new Set(['session-a', 'session-b']);
     const { gate, delivered, statuses } = recordingGate({
       getApprovalMode: () => ApprovalMode.YOLO,
@@ -879,6 +994,7 @@ describe('receipts', () => {
 
     // The addressee goes while its message waits: releasing it now would
     // hand one session's message to whatever else the process hosts.
+    // メッセージが待っている間に宛先が去る: いま解放すると、あるセッション宛てのメッセージを、プロセスがホストする別の何かに渡してしまう。
     const forA = prompting({ toSessionId: 'session-a' });
     expect(gate.admit(forA)).toBe('held');
     hosted.delete('session-a');
@@ -891,6 +1007,8 @@ describe('receipts', () => {
     // With one session an unpinned frame could only have meant that one;
     // with several there is nothing to guess from, so it is misaddressed
     // on the release path exactly as it is on arrival.
+    // 1 セッションなら宛先なしのフレームはそれを意味するしかないが、複数あれば推測の手がかりが無いので、
+    // 到着時とまったく同じく解放経路でも misaddressed になる。
     const { gate, delivered, statuses } = recordingGate({
       getApprovalMode: () => ApprovalMode.YOLO,
       getPolicySetting: () => 'hold',
@@ -904,6 +1022,8 @@ describe('receipts', () => {
     expect(statuses).toEqual(['held', 'misaddressed']);
   });
 
+  // 【補足】decide と reevaluate の両経路について、misaddressed で破棄した ID も墓標に記録され、
+  // 後で /resume で元のセッションに戻ってから同じ ID が（本文を差し替えて）再送されても、再判断されないことを確認する。
   it('tombstones a misaddressed drop so a re-send repeats the verdict', () => {
     for (const path of ['decide', 'reevaluate'] as const) {
       let currentSessionId = 'session-a';
@@ -920,6 +1040,7 @@ describe('receipts', () => {
         gate.decide(held.msgId, 'approve');
       } else {
         // A mode change that would release the hold reaches the pin check.
+        // 保留を解放するはずのモード変更が、pin の確認に到達する。
         mode = ApprovalMode.DEFAULT;
         gate.reevaluate('test');
       }
@@ -928,6 +1049,8 @@ describe('receipts', () => {
       // The user /resume-s session-a; a re-send of the same id with a
       // swapped body passes the arrival pin check. It must not be
       // re-decided — the drop was terminal.
+      // ユーザーが session-a を /resume する。本文を差し替えた同じ ID の再送は到着時の pin 確認を通過するが、
+      // 再判断されてはならない — 破棄は最終結果だった。
       currentSessionId = 'session-a';
       const resent = {
         ...held,
@@ -957,6 +1080,8 @@ describe('receipts', () => {
     // A miss must not fall through onto whatever else is parked: an id
     // nobody recognizes is the one case where releasing *something* is
     // worse than releasing nothing.
+    // 見つからなかったからといって、保留中の他の何かに処理が流れてはならない: 誰も知らない ID は、*何か* を解放するより
+    // 何も解放しない方がよい唯一のケースだ。
     expect(h.gate.getHeld().map((entry) => entry.frame.msgId)).toEqual([
       parked.msgId,
     ]);
@@ -973,11 +1098,15 @@ describe('receipts', () => {
   });
 });
 
+// 【補足】保留バッファの上限（MAX_HELD_MESSAGES = 50）。満杯なら古いものを追い出さず新着を queue-full で破棄する。
+// 破棄は判定ではないので墓標を残さず、空きができた後の再送は普通に保留される。
 describe('hold buffer bounds', () => {
   it('turns a newcomer away once full, keeping what the user has not read', () => {
     // An arrival must not be able to destroy a message the user has yet
     // to review: the cost of a full buffer falls on the sender that could
     // not fit, which is told so and can retry.
+    // 新着が、ユーザーがまだ確認していないメッセージを破壊できてはならない: 満杯のバッファの代償は入りきらなかった送信者が負い、
+    // その送信者にはそう伝えられ、再試行できる。
     const h = harness({ mode: ApprovalMode.YOLO });
     const first = frame();
     h.gate.admit(first);
@@ -997,6 +1126,7 @@ describe('hold buffer bounds', () => {
   it('leaves no tombstone when a full buffer turns a message away', () => {
     // The retry is honest — the message was never seen — so it must meet
     // the gate rather than a repeat of a verdict nobody gave.
+    // その再試行は誠実なもの — メッセージは一度も見られていない — なので、誰も下していない判定の繰り返しではなく、ゲートの判定を受けるべきだ。
     const h = harness({ mode: ApprovalMode.YOLO });
     for (let i = 0; i < MAX_HELD_MESSAGES; i++) h.gate.admit(frame());
     const late = frame();
@@ -1007,6 +1137,8 @@ describe('hold buffer bounds', () => {
   });
 });
 
+// 【補足】reevaluate(): 承認モードや設定が変わったときに保留メッセージを再判定する。
+// 一致すれば配送（戻り値は解放数）、refuse になれば denied で破棄、保留のままなら cause を更新する。
 describe('reevaluate', () => {
   it('releases messages once the modes agree', () => {
     const { h, f } = withOne({ mode: ApprovalMode.YOLO }, prompting());
@@ -1057,6 +1189,7 @@ describe('reevaluate', () => {
     expect(h.gate.getHeld()[0].cause).toBe('explicit-setting');
   });
 
+  // 【補足】保留が無ければ何もせず、UI への変更通知（onHeldChange）も発火させない。
   it('is a cheap no-op when nothing is held', () => {
     const h = harness({ mode: ApprovalMode.YOLO });
     const before = h.heldChanges;
@@ -1065,6 +1198,8 @@ describe('reevaluate', () => {
   });
 });
 
+// 【補足】shutdown(): セッション終了時に保留中のものをすべて expired で決着させ、以降の到着も expired で返す
+// （判断を待って止まっている送信者に「答えは来ない」と伝えるため）。
 describe('shutdown', () => {
   it('settles everything held as expired', () => {
     const { h, f } = withOne({ mode: ApprovalMode.YOLO });
@@ -1087,6 +1222,7 @@ describe('shutdown', () => {
   it('expires an accepted message that arrives after shutdown', () => {
     // The input queue dies with the session, so "delivered" would be a
     // lie the sender acts on. It has to hear that nothing happened.
+    // 入力キューはセッションとともに消えるので、"delivered" は送信者がそれに基づいて行動してしまう嘘になる。何も起きなかったと伝えなければならない。
     const h = harness({ mode: ApprovalMode.DEFAULT });
     h.gate.shutdown();
     const late = frame();
@@ -1096,6 +1232,7 @@ describe('shutdown', () => {
   });
 });
 
+// 【補足】UI 用の通知 onHeldChange が保留・判断のたびに呼ばれ、リスナーが例外を投げてもゲートが壊れないこと。
 describe('onHeldChange', () => {
   it('fires on hold and on decision', () => {
     const { h, f } = withOne({ mode: ApprovalMode.YOLO });
@@ -1121,11 +1258,15 @@ describe('onHeldChange', () => {
   });
 });
 
+// 【補足】ユーザーが承認したのに配送に失敗した（入力キューが満杯）場合、メッセージを元の位置に再保留し、
+// decide は 'failed' を返し、送信者には held を再通知する。配送が回復すれば再承認で届く。
 describe('delivery failure after review', () => {
   it('re-holds an approved message whose delivery fails', () => {
     // A full input queue must not turn an approval into a silent,
     // unrecoverable drop: the message stays reviewable and the sender
     // hears it is still waiting, not that it expired.
+    // 入力キューが満杯だからといって、承認を静かで取り返しのつかない破棄に変えてはならない: メッセージは確認可能なまま残り、
+    // 送信者には期限切れではなく、まだ待機中だと伝えられる。
     const h = harness({ mode: ApprovalMode.YOLO });
     const f = prompting();
     expect(h.gate.admit(f)).toBe('held');
@@ -1178,6 +1319,8 @@ describe('delivery failure after review', () => {
   });
 });
 
+// 【補足】保留理由の説明文（/peers に表示）。各理由がユーザーに分かる言葉で書かれ、
+// 設定のスコープが分かればユーザー自身のせいにせず誰が設定したかを示すこと。
 describe('describeHoldCause', () => {
   it('explains every cause in user terms', () => {
     for (const [cause, text] of [
@@ -1206,18 +1349,24 @@ describe('describeHoldCause', () => {
       'your ',
     );
     // The parity causes have no scope to name; passing one is harmless.
+    // parity による理由には示すべきスコープが無い。スコープを渡しても害は無い（文言は変わらない）。
     expect(describeHoldCause('mode-mismatch', 'workspace')).toBe(
       describeHoldCause('mode-mismatch'),
     );
   });
 });
 
+// 【補足】self-sent: このセッション自身が起動したスクリプトやフック（子プロセス用トークンで認証した接続）からのメッセージ。
+// parity の対象外で、受信側モードが不明でも受け入れる。ただし明示設定（hold / refuse）には従う。
+// self-sent かどうかはフレームの内容ではなくトランスポート（admit の第 2 引数 origin）だけが決める。
 describe('self-sent messages (child token)', () => {
   const own = { selfSent: true };
 
   it('accepts a message a peer would be held for', () => {
     // Bypassing receiver, sender asserting no mode: the parity rule holds
     // an unknown peer here, and does not apply to the session's own process.
+    // bypass の受信側に、分類を主張しない送信者: parity のルールなら未知のピアはここで保留されるが、
+    // セッション自身のプロセスには適用されない。
     const h = harness({ mode: ApprovalMode.YOLO });
     const f = frame();
     expect(h.gate.admit(f, own)).toBe('accept');
@@ -1269,17 +1418,21 @@ describe('self-sent messages (child token)', () => {
   it('is decided by the transport, never by the frame', () => {
     // A frame cannot spell "self-sent" in any field; the flag is a
     // separate argument the inbox supplies. Omitting it means peer.
+    // フレームのどのフィールドにも「self-sent」とは書けない。このフラグは受信箱が与える別の引数で、省略すれば通常のピアを意味する。
     const h = harness({ mode: ApprovalMode.YOLO });
     const f = frame({ from: '/tmp/own-session.sock' });
     expect(h.gate.admit(f)).toBe('held');
   });
 });
 
+// 【補足】コントローラー権限（ユーザーが発行したトークンを提示した外部プログラム。peer-controllers.ts）からのメッセージ。
+// parity より優先して受け入れるが、明示設定より下位。保留エントリに権限（controller）を保持して解放時のエンベロープを再現する。
+// 権限が失効したら（forgetController / isControllerValid）、保留中のエントリから権限を外し、自動配送されないようにする。
 describe('controller grants', () => {
   const VOICE: PeerControllerIdentity = { id: 'c_0123abcd', label: 'voice' };
   const viaController = { selfSent: false, controller: VOICE };
   const holdAtDefault = { mode: ApprovalMode.DEFAULT, policy: 'hold' } as const;
-  /** One frame held (policy `hold`) on a grant valid until `revoke()`. */
+  /** One frame held (policy `hold`) on a grant valid until `revoke()`. （`revoke()` を呼ぶまで有効な権限で、1 フレームを保留（ポリシー `hold`）した状態を作る） */
   function onRevocableGrant(mode?: ApprovalMode) {
     let isValid = true;
     const opts = {
@@ -1294,6 +1447,7 @@ describe('controller grants', () => {
   it('accepts a message a peer would be held for', () => {
     // No `fromMode` at all: an external program has no review class to
     // assert, and under parity alone this is held for every receiver.
+    // `fromMode` がまったく無い: 外部プログラムには主張するレビュー分類が無く、parity だけならどの受信側でも保留される。
     const h = harness({ mode: ApprovalMode.DEFAULT });
     const f = frame();
     expect(h.gate.admit(f, viaController)).toBe('accept');
@@ -1316,6 +1470,7 @@ describe('controller grants', () => {
   it('does not depend on the receiver mode being known', () => {
     // Parity cannot speak for an unrecognized mode, but a grant is not a
     // parity judgement: the user authorized this program directly.
+    // parity は未知のモードについて何も言えないが、権限は parity による判断ではない: ユーザーがこのプログラムを直接認可したのだ。
     const h = harness({ mode: null });
     expect(h.gate.admit(frame(), viaController)).toBe('accept');
   });
@@ -1351,6 +1506,7 @@ describe('controller grants', () => {
   it('keeps its origin through a manual approval', () => {
     // Releasing a parked message has to rebuild the envelope it would
     // have had on arrival, controller attribution included.
+    // 保留メッセージを解放するときは、到着時に持つはずだったエンベロープを、コントローラーの帰属情報も含めて再構築しなければならない。
     const { h, f } = withOne({ policy: 'hold' }, frame(), viaController);
     expect(h.gate.decide(f.msgId, 'approve')).toBe('done');
     expect(h.deliveredControllers).toEqual([VOICE]);
@@ -1365,6 +1521,8 @@ describe('controller grants', () => {
     expect(h.deliveredControllers).toEqual([VOICE]);
   });
 
+  // 【補足】失効した権限を forgetController() で外すと、エントリは保留のまま cause が再計算され、
+  // その後の設定変更による reevaluate() で（権限の力で）自動配送されることはない。
   it('forgets a revoked grant before automatic re-evaluation', () => {
     const { h } = withOne(holdAtDefault, frame(), viaController);
 
@@ -1378,6 +1536,7 @@ describe('controller grants', () => {
     expect(h.gate.getHeld()).toMatchObject([{ cause: 'no-mode-asserted' }]);
   });
 
+  // 【補足】同じトークン（資格情報）に紐づく別 ID の権限も、isControllerValid が false を返せばまとめて外す（戻り値 2）。
   it('forgets every invalid id removed with the same credential', () => {
     const { h, revoke } = onRevocableGrant();
     const other: PeerControllerIdentity = {
@@ -1424,6 +1583,8 @@ describe('controller grants', () => {
     // Nothing a sender can write into a frame names a grant; the
     // identity is a separate argument the inbox supplies from the auth
     // line. Omitting it means an ordinary peer.
+    // 送信者がフレームに書けるものでは権限を名指せない。その識別情報は、受信箱が認証行（auth line）から与える別の引数であり、
+    // 省略すれば普通のピアを意味する。
     const h = harness({ mode: ApprovalMode.DEFAULT });
     const f = frame({
       fromName: 'voice',
@@ -1437,6 +1598,7 @@ describe('controller grants', () => {
   it('ranks below an explicit setting but above parity', () => {
     // The order that matters: `hold` beats the grant, and the grant
     // beats a class mismatch.
+    // 重要な順序: `hold` は権限に勝ち、権限は分類の不一致に勝つ。
     const h = harness({ mode: ApprovalMode.DEFAULT });
     expect(h.gate.admit(bypassing(), viaController)).toBe('accept');
     h.setPolicy('hold');
@@ -1444,6 +1606,10 @@ describe('controller grants', () => {
   });
 });
 
+// 【補足】保留メッセージの期限切れ（既定 5 分、設定 agents.crossSessionHeldExpiry）。vi.useFakeTimers() で
+// setTimeout と Date を偽物にし、時間を手動で進めて検証する。期限切れになると送信者に expired を通知する。
+// 経過時間は壁時計（Date.now）と単調時計（performance.now）の差の大きい方で測るので、スリープ復帰や
+// NTP の時刻巻き戻しにも正しく対応できることを、両時計を別々に動かして確認している。
 describe('held message expiry', () => {
   beforeEach(() => {
     vi.useFakeTimers();
@@ -1454,7 +1620,7 @@ describe('held message expiry', () => {
     vi.useRealTimers();
   });
 
-  /** Drives performance.now() by hand, so the wall clock can step alone. */
+  /** Drives performance.now() by hand, so the wall clock can step alone. （performance.now() を手動で進めるようにし、壁時計だけを単独で動かせるようにする。戻り値は単調時計を進める関数） */
   function pinMonotonic() {
     let now = 0;
     vi.spyOn(performance, 'now').mockImplementation(() => now);
@@ -1507,6 +1673,7 @@ describe('held message expiry', () => {
     h.gate.admit(second);
 
     // The first is 60 s old here, the second only 30 s.
+    // この時点で 1 件目は 60 秒経過、2 件目はまだ 30 秒。
     vi.advanceTimersByTime(30_001);
     expect(h.gate.getHeld().map((e) => e.frame.msgId)).toEqual([second.msgId]);
     expect(h.statuses.at(-1)).toEqual(receipt(first.msgId, 'expired'));
@@ -1524,6 +1691,12 @@ describe('held message expiry', () => {
     // suspended or starved clock is what the guard is for, and where a user
     // who ran /peers (which does not sweep) would get an overdue message
     // injected and receipted 'delivered'.
+    //
+    // 日本語
+    // `advanceTimersByTime` ではなく `setSystemTime` を使う: 時間を進めると設定済みのタイマーが発火し、`decide()` の実行前に
+    // 掃除してしまうので、decide 冒頭のガード（expireOverdue）は実行されず、ガードを削除してもこのテストは通ってしまう。
+    // ガードが必要なのは、サスペンドしたりイベントループが詰まったりしてタイマーが発火しなかった場合であり、その状況で
+    // /peers（掃除はしない）を実行したユーザーには、期限切れのメッセージが注入され 'delivered' と通知されてしまう。
     vi.setSystemTime(Date.now() + 60_001);
     expect(h.gate.decide(f.msgId, 'approve')).toBe('gone');
     expect(h.delivered).toHaveLength(0);
@@ -1536,6 +1709,7 @@ describe('held message expiry', () => {
 
     // The user shortens the hold to a minute; this message is already
     // two minutes old and should settle at once, not wait eight more.
+    // ユーザーが保留期間を 1 分に短縮する。このメッセージはすでに 2 分経っているので、あと 8 分待つのではなく即座に決着すべきだ。
     h.setHeldExpiryMs(60_000);
     h.gate.reevaluate('setting changed');
 
@@ -1571,6 +1745,7 @@ describe('held message expiry', () => {
     h.recoverDelivery();
 
     // Ten seconds of its minute are left, not a fresh minute.
+    // 残りは 1 分のうちの 10 秒であって、新しい 1 分ではない。
     vi.advanceTimersByTime(10_001);
     expect(h.gate.getHeld()).toHaveLength(0);
     expect(h.statuses.at(-1)).toEqual(receipt(f.msgId, 'expired'));
@@ -1581,6 +1756,7 @@ describe('held message expiry', () => {
     const old = frame();
     h.gate.admit(old);
     // A suspended machine: the clock moves without timers running.
+    // サスペンドしたマシン: タイマーが動かないまま時計だけが進む。
     vi.setSystemTime(Date.now() + 120_000);
 
     const fresh = frame();
@@ -1603,6 +1779,16 @@ describe('held message expiry', () => {
     //
     // `vi.setSystemTime` cannot reach this through `ageOf`: vitest's faked
     // `performance.now` moves with it, so the age stays ~0.
+    //
+    // 日本語
+    // この上限（clamp）に到達できるのは壁時計へのフォールバック経由だけ: `admit()` が作るエントリはすべて `monotonicAt` を
+    // 持つので、経過時間は負にならず、遅延が保留期間を超えることもない。基準点（anchor）を持たないエントリ（古い呼び出し側や
+    // 手で作ったもの）は壁時計だけで年を取り、時計が大きく巻き戻ると `expiryMs - age` が setTimeout の 32 ビット上限を超える。
+    // Node はそうした遅延を 1 ms に切り詰めて警告するので、コールバックは同じ過大な値で再設定を繰り返し、バッファが空になるまで
+    // 約 1 kHz で空回りする。
+    //
+    // `vi.setSystemTime` では `ageOf` 経由でこの状況を作れない: vitest の偽の `performance.now` も一緒に動くので、経過時間は約 0 のままになる。
+    // 【補足】そのため setTimeout 自体をモックして渡された遅延を記録し、エントリから monotonicAt を削除したうえで壁時計を 30 日戻している。
     const delays: number[] = [];
     vi.spyOn(globalThis, 'setTimeout').mockImplementation(((
       fn: () => void,
@@ -1613,6 +1799,7 @@ describe('held message expiry', () => {
     }) as unknown as typeof setTimeout);
     const { h } = withOne({ policy: 'hold', heldExpiryMs: 60_000 });
     // Strip the anchor, then step the wall clock back 30 days.
+    // 基準点を取り除き、壁時計を 30 日巻き戻す。
     const entry = h.gate.getHeld()[0] as { monotonicAt?: number };
     delete entry.monotonicAt;
     vi.setSystemTime(Date.now() - 30 * 24 * 60 * 60_000);
@@ -1623,6 +1810,7 @@ describe('held message expiry', () => {
     expect(delays.length).toBeGreaterThan(0);
     // Unclamped this would be ~2.592e12; the ceiling is what stops the
     // 1 ms re-arm loop.
+    // 上限で丸めなければ約 2.592e12 になる。この上限（2^31 - 1）こそが 1 ms の再設定ループを止める。
     expect(delays[0]).toBe(2 ** 31 - 1);
   });
 
@@ -1632,15 +1820,21 @@ describe('held message expiry', () => {
     // overdue and the message is parked past its lifetime with no receipt.
     // Under fake timers `vi.setSystemTime` moves both clocks, so the
     // monotonic one is driven apart by hand.
+    // `monotonicAt` が存在する理由。NTP による時刻の巻き戻しで壁時計の経過時間が負になるので、壁時計だけで読むと
+    // 保留はいつまでも期限切れにならず、メッセージは受領通知も無いまま保留期間を超えて残ってしまう。
+    // 偽のタイマー下では `vi.setSystemTime` が両方の時計を動かすので、単調時計は手動で別に動かす。
     const advanceMonotonic = pinMonotonic();
     const { h, f } = withOne({ policy: 'hold', heldExpiryMs: 60_000 });
 
     // An hour backward, four seconds in: wall age is now about -1h.
+    // 4 秒経過した時点で 1 時間巻き戻す: 壁時計の経過時間は約 -1 時間になる。
     advanceMonotonic(4_000);
     vi.setSystemTime(Date.now() - 60 * 60_000);
     expect(Date.now() - h.gate.getHeld()[0].heldAt).toBeLessThan(0);
 
     // A full lifetime of monotonic time passes.
+    // 単調時計で保留期間 1 回分がまるごと経過する。
+    // 【補足】期限切れの掃除は admit() の入口でも走るので、新しいフレームを 1 件送って掃除を起こしている。
     advanceMonotonic(60_001);
     h.gate.admit(frame());
 
@@ -1659,6 +1853,17 @@ describe('held message expiry', () => {
     // Park both under an unknown mode, then resolve it to one that releases
     // exactly one: an auto-edit receiver accepts `bypass` and still holds
     // `prompting` on the mode mismatch.
+    //
+    // 日本語
+    // 以前の `reevaluate` はバッファを順に走査するが、解放に失敗したものを元の（古い）タイムスタンプのまま末尾に追加していたので、
+    // バッファが古い順でなくなっていた。これは位置に依存する 2 つの読み手を狂わせる: 先頭から設定される期限切れタイマーと、
+    // MAX_HELD_MESSAGES 到達時の `held.shift()` による追い出し（最古ではなく最新を追い出してしまう）だ。
+    //
+    // 両方を不明なモードで保留し、その後ちょうど 1 件だけ解放するモードに確定させる: auto-edit の受信側は `bypass` を受け入れ、
+    // `prompting` はモード不一致のため保留し続ける。
+    // 【注意: 実装との差異】現在の実装（inbound-gate.ts の admit()）は上限到達時に既存の保留を追い出さず新着を
+    // queue-full で破棄するので、`held.shift()` による追い出しはもう存在しない（期限切れタイマーも全エントリを走査して最短を求める）。
+    // 後述の 'evicts by age...' テストのとおり、現在この順序が効くのは /peers の表示順である。
     const h = harness({ mode: null, heldExpiryMs: 60_000 });
     const older = bypassing();
     expect(h.gate.admit(older)).toBe('held');
@@ -1672,6 +1877,7 @@ describe('held message expiry', () => {
 
     // `older` was released, failed, and re-parked; `newer` never left.
     // Appending the failure would leave [newer, older].
+    // `older` は解放され、失敗し、再保留された。`newer` は一度も出ていない。失敗分を末尾に追加すると [newer, older] になってしまう。
     expect(h.gate.getHeld().map((e) => e.frame.msgId)).toEqual([
       older.msgId,
       newer.msgId,
@@ -1683,10 +1889,13 @@ describe('held message expiry', () => {
     // throw here would escape `getHeldExpiryMs` through `expireOverdue`
     // into the first statement of `admit()` and drop every inbound frame
     // with no receipt at all.
+    // 隣のモードやポリシーの getter と同じく安全側に倒す。ここで例外が出ると、`getHeldExpiryMs` から `expireOverdue` を
+    // 経由して `admit()` の最初の文まで漏れ出し、受信フレームをすべて受領通知なしに失ってしまう。
     const h = harness({ policy: 'hold', heldExpiryMs: 10 * 60_000 });
     h.throwOnExpiry();
     expect(h.gate.getHeldExpiryMs()).toBe(DEFAULT_HELD_EXPIRY_MS);
     // And a frame still gets through the gate rather than throwing.
+    // そしてフレームは例外を投げずに引き続きゲートを通過する。
     const f = frame();
     expect(h.gate.admit(f)).toBe('held');
     expect(h.gate.getHeld()).toHaveLength(1);
@@ -1696,6 +1905,8 @@ describe('held message expiry', () => {
     // Unreachable from the one production caller today, which always
     // supplies it -- kept fail-closed so a future caller that omits it
     // gets a bounded hold rather than one that never expires.
+    // 現在唯一の本番の呼び出し側は常にこれを渡すので到達しない -- 将来それを省略する呼び出し側が、
+    // 期限切れにならない保留ではなく上限のある保留を得られるよう、安全側に倒したままにしてある。
     const gate = new InboundGate({
       getApprovalMode: () => ApprovalMode.YOLO,
       getPolicySetting: () => 'hold',
@@ -1712,17 +1923,27 @@ describe('held message expiry', () => {
     // one, so the newer message is evicted and its sender receipted
     // `expired` early. `vi.setSystemTime` alone moves both clocks under
     // fake timers, so the monotonic side is pinned separately.
+    //
+    // 日本語
+    // バッファは、上限到達時に `held.shift()` が最古を追い出すよう順序付けられている。`heldAt` だけで並べ替えると、
+    // その並べ替えが防ぐはずの逆転が再び起こる: 壁時計が巻き戻った後に受け入れたエントリは `heldAt` が小さくなり、
+    // 本当に古いものより前に並ぶので、新しいメッセージが追い出され、その送信者に早すぎる `expired` が通知される。
+    // 偽のタイマー下では `vi.setSystemTime` が両方の時計を動かすので、単調時計側は別に固定している。
+    // 【注意: 実装との差異】冒頭の「`held.shift()` が最古を追い出す」は以前の実装の説明で、現在は追い出しが無い
+    // （下のコメント「Nothing is evicted any more」のとおり、満杯時は新着が dropped になる）。
     const advanceMonotonic = pinMonotonic();
     const h = harness({ policy: 'hold', heldExpiryMs: null });
     const older = frame();
     h.gate.admit(older);
     advanceMonotonic(60_000);
     // The wall clock steps back an hour; the monotonic clock does not.
+    // 壁時計が 1 時間巻き戻る。単調時計は戻らない。
     vi.setSystemTime(Date.now() - 60 * 60_000);
     const newer = frame();
     h.gate.admit(newer);
 
     // By `heldAt` the newer entry now looks older and would sort first.
+    // `heldAt` で見ると、新しい方のエントリの方が古く見え、先頭に並んでしまう。
     const held = h.gate.getHeld();
     expect(held[0].frame.msgId).toBe(older.msgId);
     expect(held[1].heldAt).toBeLessThan(held[0].heldAt);
@@ -1736,6 +1957,8 @@ describe('held message expiry', () => {
     // Fill to the cap. Nothing is evicted any more, so the order decides
     // what `/peers` shows first, and that must be the genuinely oldest
     // entry, not the one with the smaller wall-clock stamp.
+    // 上限まで埋める。もう何も追い出されないので、順序が決めるのは `/peers` が最初に表示するものであり、それは
+    // 壁時計の刻印が小さいものではなく、本当に最も古いエントリでなければならない。
     for (let i = 0; i < MAX_HELD_MESSAGES - 2; i++) h.gate.admit(frame());
     expect(h.gate.getHeld()).toHaveLength(MAX_HELD_MESSAGES);
     expect(h.gate.admit(frame())).toBe('dropped');
@@ -1751,6 +1974,8 @@ describe('held message expiry', () => {
   });
 });
 
+// 【補足】設定値 '1m' / '5m' / '10m' / 'never' をミリ秒（never は null）に変換する。未知の値や型違いは
+// 無期限ではなく既定の 5 分に倒す。'constructor' は Object のプロトタイプ由来のキーを誤って拾わないことの確認。
 describe('parseHeldExpiry', () => {
   it('maps each accepted value', () => {
     expect(parseHeldExpiry('1m')).toBe(60_000);
@@ -1762,6 +1987,7 @@ describe('parseHeldExpiry', () => {
   it('falls back to the default rather than to never', () => {
     // Failing closed here means bounding how long a sender waits, so an
     // unreadable value must not become an unbounded hold.
+    // ここで安全側に倒すとは、送信者が待つ時間に上限を設けることなので、読めない値が無期限の保留になってはならない。
     expect(parseHeldExpiry(undefined)).toBe(DEFAULT_HELD_EXPIRY_MS);
     expect(parseHeldExpiry('forever')).toBe(DEFAULT_HELD_EXPIRY_MS);
     expect(parseHeldExpiry('constructor')).toBe(DEFAULT_HELD_EXPIRY_MS);
@@ -1770,8 +1996,11 @@ describe('parseHeldExpiry', () => {
   });
 });
 
+// 【補足】受け入れ計量（PeerAdmission: レート制限と重複排除）とゲートの連携。ここでは本物の計量器（meter()）を注入する。
+// 計量はポリシー判定や ID 照合より前に行われ、落とした（dropped）メッセージは保留も配送も通知（onHeldChange）もされず、
+// 墓標も残さない。破棄は送信者（reportDropped）とユーザー（onDropped）の両方に伝えられる。
 describe('admission', () => {
-  /** A clock the test drives, so the minute-wide limits stay instant. */
+  /** A clock the test drives, so the minute-wide limits stay instant. （テストが進める時計。分単位の制限でも待たずに即座に検証できる） */
   function stubClock() {
     let value = 0;
     return {
@@ -1798,6 +2027,7 @@ describe('admission', () => {
   it('meters before it looks the id up, so a re-sent id cannot draw a receipt each time', () => {
     // The settled and held lookups both answer with a receipt, and
     // receipts are the first thing a flood starves.
+    // 決着済み・保留中の照合はどちらも受領通知で答えるが、受領通知は洪水で真っ先に枯渇するものだ。
     const h = harness({ policy: 'hold', admission: meter(1) });
     const f = fromA();
 
@@ -1806,6 +2036,7 @@ describe('admission', () => {
     expect(h.gate.admit(f)).toBe('dropped');
 
     // One 'held' receipt for the message that landed, and nothing more.
+    // 届いたメッセージへの 'held' の受領通知が 1 件あるだけで、それ以上は無い。
     expect(h.statuses).toEqual([receipt(f.msgId, 'held')]);
     expect(h.drops).toHaveLength(2);
   });
@@ -1813,6 +2044,7 @@ describe('admission', () => {
   it('meters a sender a refusing session would have turned away anyway', () => {
     // Otherwise `refuse` is the cheapest way to make a session generate
     // one outbound connection per inbound frame.
+    // そうしないと、`refuse` は受信フレーム 1 件ごとに送信接続を 1 本生ませる最も安上がりな手段になってしまう。
     const h = harness({ policy: 'refuse', admission: meter(1) });
 
     expect(h.gate.admit(fromA())).toBe('refused');
@@ -1828,6 +2060,7 @@ describe('admission', () => {
         now: clock.now,
         // A retry is the same body by definition; this case is about the
         // tombstone, so the repeat check is out of the way.
+        // 再試行は定義上同じ本文だが、このケースの主題は墓標なので、重複チェックは外しておく（dedupWindowMs: 0）。
         limits: { bucketCapacity: 1, refillPerSecond: 0.5, dedupWindowMs: 0 },
       }),
     });
@@ -1841,7 +2074,7 @@ describe('admission', () => {
     expect(h.delivered).toHaveLength(2);
   });
 
-  /** The same words twice, under a fresh id each time. */
+  /** The same words twice, under a fresh id each time. （同じ文言を、毎回新しい ID で送るフレームを作る） */
   function repeat(over: Partial<PeerUserFrame> = {}): PeerUserFrame {
     return fromA({
       message: { role: 'user', content: 'are you done yet' },
@@ -1852,6 +2085,7 @@ describe('admission', () => {
   it('drops a peer repeating itself, and says which it was', () => {
     // A fresh id every time, which is what a model in a retry loop mints:
     // the id guard cannot see it, so the body is what has to.
+    // 再試行ループに入ったモデルは毎回新しい ID を発行する: ID による防御ではそれが見えないので、本文で判定するしかない。
     const h = harness({ policy: 'accept', admission: meter() });
 
     expect(h.gate.admit(repeat())).toBe('accept');
@@ -1861,6 +2095,7 @@ describe('admission', () => {
 
   it('does not call a repeat from this session own processes a duplicate', () => {
     // A hook that reports the same line twice is reporting two facts.
+    // 同じ行を 2 回報告するフックは、2 つの事実を報告している。
     const h = harness({ policy: 'accept', admission: meter() });
 
     expect(h.gate.admit(repeat(), { selfSent: true })).toBe('accept');
@@ -1896,6 +2131,7 @@ describe('admission', () => {
     expect(h.gate.admit(fromA())).toBe('accept');
     expect(h.gate.admit(fromA())).toBe('dropped');
     // A noisy peer must not mute a quiet one.
+    // うるさいピアが静かなピアを黙らせてはならない。
     expect(h.gate.admit(frame({ from: '/tmp/b.sock' }))).toBe('accept');
   });
 
@@ -1920,6 +2156,8 @@ describe('admission', () => {
   it('survives a reporter that throws, and still runs the other one', () => {
     // Each is wrapped on its own: one try around both would let a
     // throwing receipt silently cost the user the transcript line.
+    // それぞれを個別に try で包んでいる: 両方を 1 つの try で包むと、受領通知が例外を投げたせいで、
+    // ユーザー向けのトランスクリプトの 1 行が黙って失われてしまう。
     const reported: string[] = [];
     const announced: string[] = [];
     const gate = new InboundGate({
@@ -1942,6 +2180,7 @@ describe('admission', () => {
     expect(announced).toEqual(['rate-limited']);
   });
 
+  // 【補足】admission を渡さなければ、出荷時の既定の上限（PEER_ADMISSION_LIMITS）で計量されること。
   it('meters with the shipped limits when none is injected', () => {
     const gate = new InboundGate({
       getApprovalMode: () => ApprovalMode.DEFAULT,
@@ -1956,6 +2195,9 @@ describe('admission', () => {
   });
 });
 
+// 【補足】計量キー peerSenderKey(): トランスポートが確定した事実（controller / selfSent）で名前空間を分け、
+// 自己申告の from はその内側に入れる（`controller:<id>` / `own:<from>` / `peer:<from>` / `unknown`）。
+// ピアが from に 'own-process' や 'controller:...' と書いても、自セッションのプロセスやコントローラーのバケットを横取りできないことを確認する。
 describe('the metering key', () => {
   const controller = { id: 'c_1234abcd', label: 'voice' };
   const viaGrant = { selfSent: false, controller };
@@ -1965,6 +2207,8 @@ describe('the metering key', () => {
     // would otherwise spend the bucket this session's own scripts use,
     // and its flood would be announced to the user as coming from a
     // process they started.
+    // `from` はフレーム中のフィールドだ。そうしないと、そこに `own-process` と書いたピアが、このセッション自身のスクリプトが
+    // 使うバケットを消費し、その洪水がユーザーには自分の起動したプロセスからのものとして告知されてしまう。
     const squat = peerSenderKey({ from: 'own-process' }, { selfSent: false });
     const genuine = peerSenderKey({ from: undefined }, { selfSent: true });
     expect(squat).not.toBe(genuine);
@@ -1985,6 +2229,7 @@ describe('the metering key', () => {
     expect(h.gate.admit(frame({ from: 'own-process' }))).toBe('dropped');
 
     // The session's own child process is untouched by that flood.
+    // セッション自身の子プロセスは、その洪水の影響を受けない。
     expect(h.gate.admit(frame({ from: undefined }), { selfSent: true })).toBe(
       'accept',
     );
@@ -2018,6 +2263,8 @@ describe('the metering key', () => {
   it('bounds what a self-asserted address can make this session hold', () => {
     // No address that can be dialled comes near this; the cap exists so a
     // megabyte of peer-chosen bytes cannot be retained as a map key.
+    // 実際に接続できるアドレスはこの長さに遠く及ばない。上限（MAX_SENDER_KEY_CHARS = 256）があるのは、ピアが選んだ
+    // 1 MB のバイト列を Map のキーとして保持させられないようにするため。
     const key = peerSenderKey({ from: 'x'.repeat(4096) }, { selfSent: false });
     expect(key.length).toBeLessThanOrEqual(300);
   });
@@ -2029,8 +2276,11 @@ describe('the metering key', () => {
   });
 });
 
+// 【補足】相手（このセッション）のモデルが見ないまま決着したメッセージ（queue-full、保留バッファ満杯、refuse、拒否、
+// 期限切れ、シャットダウン、misaddressed など）について、受け入れ時の重複記録をロールバックし、
+// 送信者の誠実な再試行（同じ本文・新しい ID）が duplicate 扱いされないことを確認する。
 describe('a message settled without the far model seeing it', () => {
-  /** The same words under a fresh id, as an honest retry sends them. */
+  /** The same words under a fresh id, as an honest retry sends them. （誠実な再試行が送るのと同じく、同じ文言を新しい ID で送るフレームを作る） */
   function retry(over: Partial<PeerUserFrame> = {}): PeerUserFrame {
     return frame({
       from: '/tmp/a.sock',
@@ -2069,6 +2319,8 @@ describe('a message settled without the far model seeing it', () => {
   it('keeps telling a refusing session refuses, rather than calling it a repeat', () => {
     // 'refused' says stop; 'duplicate' says fold it into a later message,
     // which invites a session that turns everything away to be tried again.
+    // 'refused' は「やめろ」を意味し、'duplicate' は「後のメッセージにまとめろ」を意味する。後者だと、すべてを拒否する
+    // セッションに再び試行させることを招いてしまう。
     const h = harness({ policy: 'refuse', admission: meter() });
     expect(h.gate.admit(retry())).toBe('refused');
     expect(h.gate.admit(retry({ msgId: 'again-0003' }))).toBe('refused');
@@ -2087,6 +2339,8 @@ describe('a message settled without the far model seeing it', () => {
     // The sender is told "retry once it is idle". A record left behind
     // for a message nobody read answers that retry `duplicate`, whose
     // whole premise is that the content is already over there.
+    // 送信者には「相手が手すきになったら再試行せよ」と伝えられる。誰も読まなかったメッセージの記録が残っていると、その再試行に
+    // `duplicate` で答えてしまうが、その判定の前提は内容がすでに向こうにあることなのだ。
     vi.useFakeTimers();
     try {
       const h = harness({
@@ -2109,6 +2363,7 @@ describe('a message settled without the far model seeing it', () => {
     // Nobody read it either: the setting changed while it waited, and
     // the sender may reasonably send the same thing again once the
     // setting is put back.
+    // これも誰も読んでいない: 待っている間に設定が変わったのであり、設定が戻されれば送信者が同じものを再送するのは妥当だ。
     const h = harness({ policy: 'hold', admission: meter() });
     expect(h.gate.admit(retry())).toBe('held');
 
@@ -2126,6 +2381,8 @@ describe('a message settled without the far model seeing it', () => {
     // scoped to the conversation: a peer that spent its burst before the
     // clear must not go on being dropped afterwards, and its message
     // must not be called a repeat of one this session never saw.
+    // `/clear` は同じプロセス内で新しいセッション ID を発行する。計量は会話単位: /clear 前にバーストを使い切ったピアが
+    // その後も破棄され続けてはならず、そのメッセージを、このセッションが見たこともないものの繰り返しと呼んではならない。
     let currentSessionId = 'session-a';
     const drops: PeerDropReason[] = [];
     const gate = new InboundGate({
@@ -2152,6 +2409,7 @@ describe('a message settled without the far model seeing it', () => {
     expect(gate.admit(arriving('swap-0003', 'three'))).toBe('accept');
     // And the reset is not firing on every arrival: the new
     // conversation's own burst is still one message.
+    // しかもリセットは到着のたびに起きているわけではない: 新しい会話自身のバーストは依然として 1 件だ。
     expect(gate.admit(arriving('swap-0004', 'four'))).toBe('dropped');
     expect(drops).toEqual(['rate-limited', 'rate-limited']);
   });
@@ -2165,11 +2423,15 @@ describe('a message settled without the far model seeing it', () => {
     h.recoverDelivery();
     // A different body from the same sender: the rollback returns the
     // repeat memory, never the allowance.
+    // 同じ送信者からの別の本文: ロールバックで戻るのは重複判定の記録であって、割り当て（トークン）は決して戻らない。
     expect(h.gate.admit(prompting())).toBe('dropped');
     expect(h.drops.at(-1)?.reason).toBe('rate-limited');
   });
 });
 
+// 【補足】1 プロセスで複数セッションをホストする場合（ownsSessionId を結線したゲート）。各メッセージは宛先セッション
+// （toSessionId）の設定（ポリシー・承認モード・保留期間）で判定され、保留上限もセッションごとに数え、
+// 去ったセッション宛ての保留は reevaluate() で misaddressed として決着させる。
 describe('a gate for a process hosting several sessions', () => {
   beforeEach(() => {
     vi.useFakeTimers();
@@ -2184,6 +2446,11 @@ describe('a gate for a process hosting several sessions', () => {
    * holds everything for review and keeps a hold for a minute; `relaxed`
    * leaves the policy unset, reviews each action, and keeps a hold for
    * five.
+   *
+   * 日本語
+   * 1 つのゲートの背後に、設定の異なる 2 つのホストされたセッションを置く: `strict` はすべてを確認用に保留し、保留期間は 1 分。
+   * `relaxed` はポリシー未設定で、各操作をレビューし（DEFAULT モード）、保留期間は 5 分。
+   * 【補足】asked には各 getter がどのセッション ID で呼ばれたかを記録し、宛先セッションの設定を読んでいることを確認する。
    */
   function hostOfTwo() {
     const delivered: PeerUserFrame[] = [];
@@ -2234,6 +2501,7 @@ describe('a gate for a process hosting several sessions', () => {
 
     // Same sender, same claimed review class: the strict session's
     // explicit hold parks it, the relaxed one's parity delivers it.
+    // 同じ送信者、同じ主張のレビュー分類: strict セッションでは明示的な hold で保留され、relaxed では parity により配送される。
     expect(host.gate.admit(forStrict)).toBe('held');
     expect(host.gate.admit(forRelaxed)).toBe('accept');
     expect(host.delivered).toEqual([forRelaxed]);
@@ -2268,6 +2536,7 @@ describe('a gate for a process hosting several sessions', () => {
 
     // The newer message has the shorter lifetime, so it is the next to
     // go even though it is not the oldest.
+    // 新しい方のメッセージの保留期間が短いので、最古ではなくても次に期限切れになるのはそちらだ。
     vi.advanceTimersByTime(60_001);
     expect(host.gate.getHeld().map((entry) => entry.frame.msgId)).toEqual([
       forRelaxed.msgId,
@@ -2287,10 +2556,12 @@ describe('a gate for a process hosting several sessions', () => {
       );
     }
     // Full for `strict`, respelled or not...
+    // `strict` 宛ては、綴りを変えても（大文字でも）満杯で…
     expect(host.gate.admit(bypassing({ toSessionId: 'STRICT' }))).toBe(
       'dropped',
     );
     // ...and still open for its sibling.
+    // …兄弟セッション宛てはまだ空きがある。
     expect(host.gate.admit(bypassing({ toSessionId: 'relaxed' }))).toBe('held');
   });
 
@@ -2300,6 +2571,7 @@ describe('a gate for a process hosting several sessions', () => {
     host.gate.admit(forStrict);
     // The session leaves without its holds being settled; a sibling's mode
     // change then re-judges the backlog.
+    // セッションが保留を決着させないまま去り、その後兄弟セッションのモード変更で滞留分が再判定される。
     delete host.settings['strict'];
     host.gate.reevaluate('approval-mode-changed');
 
@@ -2310,6 +2582,8 @@ describe('a gate for a process hosting several sessions', () => {
   });
 });
 
+// 【補足】保留を表示する場所が無いホスト（presentsHolds: false、例: `qwen --acp`）。保留になるはずのものは refused に変換し、
+// 何も保留しない（誰も行えない確認を 'held' で約束しないため）。審査なしで受け入れられるものは通常どおり配送する。
 describe('a host that cannot present a held message', () => {
   const VOICE: PeerControllerIdentity = { id: 'c_0123abcd', label: 'voice' };
 
@@ -2328,6 +2602,7 @@ describe('a host that cannot present a held message', () => {
       // Another review class, no class at all, an explicit hold and a
       // value nobody recognizes would each be held by a host that can
       // show one.
+      // 別のレビュー分類、分類なし、明示的な hold、誰も知らない設定値は、いずれも保留を表示できるホストなら保留されるものだ。
       expect(host.gate.admit(bypassing())).toBe('refused');
       expect(host.gate.admit(frame())).toBe('refused');
       expect(host.gate.getHeld()).toEqual([]);

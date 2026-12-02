@@ -1182,7 +1182,8 @@ function atomicReplace(
  * npm 版 → スタンドアロン版の移行時に、新しいバイナリを PATH 上に置くために必要。
  * 【補足】ラッパーの内容は、ランチャー（launcher）が同梱されていればそれを呼ぶだけ、無ければ
  * インタプリタでエントリーポイントを直接起動する（Bun 版は既定で OpenTUI レンダラーを使う）。
- * 既存のラッパーは上書きせず（flag 'wx'）、このインストールを指しているかだけを確認する。
+ * 既存のラッパーは原則上書きせず（flag 'wx'）、このインストールを指しているかを確認する
+ * （ランチャーを含まないアーカイブの場合のみ refreshLauncherlessWrapper で書き換える）。
  * Unix では加えてシェルの rc ファイルに PATH を追記する（ensurePathInShellRc）。
  */
 export function ensureBinWrapper(

@@ -10,6 +10,13 @@ import {
   type WaitingMinigameProps,
 } from './WaitingMinigame';
 
+// 【補足】このファイルの役割: 応答待ち中に表示するカード WaitingMinigame（アクティビティのヒートマップ、
+// トークン使用量タブ、隠しゲーム（テトリス風 / スネーク））と、開閉ボタン WaitingMinigameButton の単体テスト。
+// - 偽タイマー（vi.useFakeTimers）で入場遅延・イントロアニメーション・ゲームの落下/移動を時間を進めて再現する。
+// - Math.random を固定し、0 ならテトリス、0.9 ならスネークが選ばれるようにしてゲーム選択を決定的にする。
+// 本体は client/components/WaitingMinigame.tsx、日別集計は client/utils/waitingActivity.ts の buildWaitingActivity()。
+
+// 【補足】React に act() 環境であることを伝えるフラグ（未設定だと警告が出る）。
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
 
 interface Rendered {
@@ -17,8 +24,11 @@ interface Rendered {
   rerender: (next: WaitingMinigameProps) => void;
 }
 
+// 【補足】テスト中にマウントしたルートの一覧。afterEach でまとめてアンマウントする。
 const mounted: Array<{ root: Root; container: HTMLElement }> = [];
 
+// 【補足】基準時刻 NOW（2026-11-04 12:00、月は 0 始まりなので 10 は 11 月）と、3 日前・今日のメッセージから
+// 作ったヒートマップ用アクティビティ、およびトークン使用量の固定データ。
 const DAY_MS = 24 * 60 * 60 * 1000;
 const NOW = new Date(2026, 10, 4, 12, 0, 0).getTime();
 const activity = buildWaitingActivity(
@@ -42,6 +52,8 @@ const tokens = {
   contextLimit: 1_000,
 };
 
+// 【補足】各テスト前: 偽タイマー化、乱数を 0 に固定（＝テトリス）、ベストスコア等が入る localStorage を消去、
+// タブ可視状態を visible に戻す（visibilityState は読み取り専用なので defineProperty で上書きする）。
 beforeEach(() => {
   vi.useFakeTimers();
   vi.spyOn(Math, 'random').mockReturnValue(0);
@@ -61,6 +73,9 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
+// 【補足】WaitingMinigame を I18nProvider 付きで描画する。省略された props は既定値（開いた状態、
+// 固定アクティビティ/トークン、ゲーム有効、入場遅延 0ms）で補う。rerender で props を変えて再描画できる。
+// Partial<T> は T の全プロパティを省略可能にする TypeScript の組み込み型。
 function render(
   props: Partial<WaitingMinigameProps> = {},
   language: WebShellLanguage = 'en',
@@ -90,6 +105,7 @@ function render(
   return { container, rerender };
 }
 
+// 【補足】キー入力のヘルパー。keyOn は任意の要素へ、key は window へ keydown を送る（ゲームは window で受ける）。
 function keyOn(target: EventTarget, keyName: string): void {
   act(() => {
     target.dispatchEvent(
@@ -113,6 +129,8 @@ function clickButton(container: HTMLElement, label: string): void {
   act(() => button?.click());
 }
 
+// 【補足】ヒートマップ上のゲーム開始セル（Qwen エントリー）をクリックし、finishIntro で
+// イントロアニメーション分（1.8 秒）時間を進める。startRandomGame はその両方をまとめたもの。
 function clickQwenStart(container: HTMLElement): void {
   act(() =>
     container
@@ -134,6 +152,8 @@ function startRandomGame(container: HTMLElement): void {
   finishIntro();
 }
 
+// 【補足】盤面セルのうち data-state="2"（現在動いているピース/スネークの頭など）のインデックス一覧を返す。
+// 時間経過やキー入力で位置が変わったかを確認するのに使う。
 function activeCellIndexes(container: HTMLElement): number[] {
   return Array.from(container.querySelectorAll('[data-state]')).flatMap(
     (element, index) =>
@@ -142,6 +162,7 @@ function activeCellIndexes(container: HTMLElement): number[] {
 }
 
 describe('WaitingMinigame', () => {
+  // 【補足】open=false の間は、時間が経っても何も描画しないこと。
   it('renders nothing while closed', () => {
     const { container } = render({ open: false });
     act(() => {
@@ -152,6 +173,8 @@ describe('WaitingMinigame', () => {
     ).toBeNull();
   });
 
+  // 【補足】開くと最初はアクティビティのヒートマップ（44 週 × 7 日 = 308 セル）と各タブ、
+  // ゲーム開始ボタンが表示され、ゲームのスコア表示はまだ無いこと。
   it('opens on the activity heatmap with the Qwen entry', () => {
     const { container } = render();
     expect(
@@ -167,6 +190,7 @@ describe('WaitingMinigame', () => {
     expect(container.textContent).not.toContain('Score 0');
   });
 
+  // 【補足】繁体字中国語ロケールでは見出しと月名（11月）がローカライズされ、英語の月名が出ないこと。
   it('formats the heatmap calendar in Traditional Chinese for zh-TW', () => {
     const { container } = render({}, 'zh-TW');
     expect(container.textContent).toContain('問答熱度');
@@ -174,6 +198,8 @@ describe('WaitingMinigame', () => {
     expect(container.textContent).not.toContain('Nov');
   });
 
+  // 【補足】gamesEnabled=false では、時間が経ってもゲーム開始ボタンを出さず、
+  // アクティビティ/使用量タブは通常どおり使えること。
   it('keeps the game entry hidden when games are disabled', () => {
     const { container } = render({ gamesEnabled: false });
     expect(container.textContent).toContain('Q&A activity');
@@ -192,6 +218,7 @@ describe('WaitingMinigame', () => {
     expect(container.textContent).toContain('Total tokens');
   });
 
+  // 【補足】entryDelayMs（5 秒）の境界を検証: 4999ms では未表示、ちょうど 5000ms で表示されること。
   it('reveals the Qwen entry after the five second delay', () => {
     const { container } = render({ entryDelayMs: 5_000 });
     expect(
@@ -211,6 +238,8 @@ describe('WaitingMinigame', () => {
     ).not.toBeNull();
   });
 
+  // 【補足】アクティビティが更新されて空きセルの位置が変わっても、開始セルの位置（グリッドの 1 列 1 行）が
+  // 動かないこと。クリックしようとした瞬間にボタンが移動すると押せないため。
   it('keeps the Qwen entry cell stable while activity updates', () => {
     const { container, rerender } = render();
     const position = () => {
@@ -229,6 +258,9 @@ describe('WaitingMinigame', () => {
     expect(position()).toBe('1:1');
   });
 
+  // 【補足】テトリス開始時のイントロアニメーションの段階遷移を時間で検証:
+  // 750ms で着地準備（data-settling）、さらに 520ms で着地（data-landed、ブロック 12 個）、
+  // さらに 500ms でイントロが消えてスコア/ベスト表示のゲーム画面になる。
   it('flies the Qwen Code blocks into the Tetris start cluster', () => {
     const { container } = render();
     clickQwenStart(container);
@@ -251,6 +283,8 @@ describe('WaitingMinigame', () => {
     expect(container.textContent).toContain('Best 0');
   });
 
+  // 【補足】乱数 0.9 でスネークが選ばれた場合は、テトリス用の着地アニメーションを行わず
+  // （data-settling が付かない）、そのままスネークの操作説明が出る画面へ移ること。
   it('keeps the Qwen Code blocks still before a Snake game', () => {
     vi.mocked(Math.random).mockReturnValue(0.9);
     const { container } = render();
@@ -268,6 +302,8 @@ describe('WaitingMinigame', () => {
     expect(container.textContent).toContain('Arrows / WASD turn');
   });
 
+  // 【補足】ヒートマップのセルにホバーするとその日の Q&A 件数と「クリックで移動」の案内が出て、
+  // クリックで onSelectActivity にその日のユーザーメッセージ ID（'user-hover'）が渡ること。空の日のセルは何もしないこと。
   it('shows day details on hover and locates the clicked day', () => {
     const onSelectActivity = vi.fn();
     const days = buildWaitingActivity(
@@ -305,6 +341,8 @@ describe('WaitingMinigame', () => {
     expect(onSelectActivity).toHaveBeenCalledTimes(1);
   });
 
+  // 【補足】使用量タブで合計（入力 5k + 出力 3k = 8.0k）、入力、出力、キャッシュ、
+  // コンテキスト使用量（900 / 1.0k）が k 単位で整形表示されること。
   it('shows token totals, input, output and context in the usage tab', () => {
     const { container } = render();
     clickButton(container, 'Usage');
@@ -317,6 +355,7 @@ describe('WaitingMinigame', () => {
     expect(container.textContent).not.toContain('No token data yet');
   });
 
+  // 【補足】トークン数がすべて 0 のときは「データ無し」の空状態を表示すること。
   it('shows an empty token state when usage is unavailable', () => {
     const { container } = render({
       tokenUsage: { input: 0, output: 0, cached: 0 },
@@ -325,6 +364,8 @@ describe('WaitingMinigame', () => {
     expect(container.textContent).toContain('No token data yet');
   });
 
+  // 【補足】テトリスの基本操作: 盤面はヒートマップと同じ 308 セル、スペースで一時停止/再開、
+  // Escape でカードを閉じる（onClose が 1 回呼ばれる）こと。
   it('starts Tetris, pauses, resumes and closes with Escape', () => {
     const onClose = vi.fn();
     const { container } = render({ onClose });
@@ -342,6 +383,8 @@ describe('WaitingMinigame', () => {
     expect(onClose).toHaveBeenCalledTimes(1);
   });
 
+  // 【補足】スネークの基本操作: 操作説明とリンゴが表示され、スペースで一時停止/再開でき、
+  // 矢印キーで向きを変えて 1 ティック（240ms）進めると動いているセルの位置が変わること。
   it('starts Snake randomly and supports pause, resume and turning', () => {
     vi.mocked(Math.random).mockReturnValue(0.9);
     const { container } = render();
@@ -361,6 +404,7 @@ describe('WaitingMinigame', () => {
     expect(activeCellIndexes(container)).not.toEqual(headBefore);
   });
 
+  // 【補足】ゲーム中に閉じて再び開くと、ゲームではなく初期のアクティビティ表示に戻ること。
   it('returns to the activity view on reopen', () => {
     const { container, rerender } = render();
     startRandomGame(container);
@@ -371,6 +415,9 @@ describe('WaitingMinigame', () => {
     expect(container.textContent).not.toContain('Score 0');
   });
 
+  // 【補足】ブラウザのタブが非表示（visibilitychange で hidden）になると自動で一時停止し、
+  // 表示に戻っても自動再開はせず、スペースを押して初めてピースの落下（1 行下へ移動）が再開すること。
+  // 見ていない間にゲームが進んで負けるのを防ぐため。
   it('pauses gravity when the tab is hidden and resumes after Space', () => {
     const { container } = render();
     startRandomGame(container);
@@ -400,6 +447,8 @@ describe('WaitingMinigame', () => {
     expect(activeCellIndexes(container)).toEqual([1, 2, 3, 4]);
   });
 
+  // 【補足】ゲームのキー操作がほかの UI を妨げないことを検証: ボタン（ミュート）にフォーカスがある時の
+  // スペースはボタン操作に任せて一時停止しない。開いているダイアログ内の Escape はダイアログに任せ、カードを閉じない。
   it('leaves Space and Escape to focused controls and open dialogs', () => {
     const onClose = vi.fn();
     const { container } = render({ onClose });
@@ -419,6 +468,8 @@ describe('WaitingMinigame', () => {
     expect(onClose).not.toHaveBeenCalled();
   });
 
+  // 【補足】アクセシビリティ: 盤面（装飾として aria-hidden）の中に操作ボタンを置かないこと。
+  // aria-hidden 内のボタンはスクリーンリーダーから見えず操作できなくなるため。
   it('keeps game controls out of the aria-hidden board', () => {
     const { container } = render();
     startRandomGame(container);
@@ -429,6 +480,8 @@ describe('WaitingMinigame', () => {
   });
 });
 
+// 【補足】カードの開閉ボタン WaitingMinigameButton のテスト。aria-expanded で開閉状態を支援技術へ伝えること、
+// クリックで onToggle が呼ばれることを検証する。
 describe('WaitingMinigameButton', () => {
   function renderButton(open: boolean): {
     container: HTMLElement;

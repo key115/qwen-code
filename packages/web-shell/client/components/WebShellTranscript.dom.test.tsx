@@ -5,8 +5,19 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { DaemonTranscriptBlock } from '@qwen-code/sdk/daemon';
 import { WebShellTranscript } from './WebShellTranscript';
 
+// 【補足】このファイルの役割: 埋め込み用の読み取り専用会話ログ WebShellTranscript（client/components/WebShellTranscript.tsx、
+// 公開 API は client/transcript.ts）を jsdom 上に実際に描画し、DOM レベルで検証する結合テスト。
+// - デーモンのプロバイダー無しで各種ブロック（ユーザー/思考/ツール/サブエージェント/計画/状態/エラー/キャンセル）が描画できること
+// - TODO・計画スナップショットの詳細表示、AskUserQuestion（ユーザーへの質問ツール）の結果表示
+// - 承認待ち操作やセッションリンクなど「ライブ専用の操作」を出さないこと
+// - ポータルルートのテーマ/言語設定、カスタム Markdown レンダラー失敗時のフォールバック
+// 変換ロジック単体のテストは WebShellTranscript.test.tsx 側にある。
+
+// 【補足】描画したルートの一覧。afterEach でまとめてアンマウントする（個別に unmount した分は取り除く）。
 const mounted: Array<{ root: Root; container: HTMLElement }> = [];
 
+// 【補足】テスト用ブロックを作るヘルパー。3 種のタイムスタンプを同じ値で埋める。
+// Omit<T, K> は型 T から K のプロパティを取り除いた型（TypeScript の組み込みユーティリティ型）。
 function block(
   value: Omit<
     DaemonTranscriptBlock,
@@ -22,6 +33,7 @@ function block(
   } as DaemonTranscriptBlock;
 }
 
+// 【補足】高さ 640px のコンテナへ描画し、個別に unmount できる関数も返す（ポータル要素の後始末を検証するため）。
 function render(node: ReactNode): {
   container: HTMLElement;
   unmount: () => void;
@@ -53,6 +65,9 @@ afterEach(() => {
 });
 
 describe('WebShellTranscript DOM integration', () => {
+  // 【補足】代表的なブロック種別をデーモン用プロバイダー無しでまとめて描画できることを検証。
+  // 思考（thought）は既定で折りたたまれ、「Expand thinking」ボタンで展開すると本文が見える。
+  // 計画（plan:）は status ブロックの JSON テキストから復元され、キャンセルは定型文で表示される。
   it('renders representative transcript blocks without daemon providers', () => {
     const blocks: DaemonTranscriptBlock[] = [
       block({ id: 'u1', kind: 'user', text: 'Inspect the project' }, 1),
@@ -125,6 +140,9 @@ describe('WebShellTranscript DOM integration', () => {
     expect(container.textContent).toContain('You cancelled this request');
   });
 
+  // 【補足】todo_write ツールの 2 つのスナップショット（開始時と完了時）から、タスクの詳細
+  // （トークン差分: 入力 300-100=200、キャッシュ 40-10=30、出力 80-20=60、API 時間 1.0s、経過時間 4.0s）を
+  // 導出して表示することを検証。2 回の更新は「Updated task list ... 2 times」の 1 つのまとめに集約される。
   it('derives task detail from todo_write transcript snapshots', () => {
     const todoSnapshot = (
       id: string,
@@ -214,6 +232,8 @@ describe('WebShellTranscript DOM integration', () => {
     expect(detailText).toContain('4.0s');
   });
 
+  // 【補足】計画（plan）のスナップショットが 2 つあるとき、それぞれが別の Plan 見出しとして表示され、
+  // 2 つ目には状態が変わったタスク（完了したタスクと着手したタスク）が含まれることを検証。
   it('derives the transition introduced by each plan snapshot', () => {
     const planSnapshot = (
       id: string,
@@ -263,6 +283,8 @@ describe('WebShellTranscript DOM integration', () => {
     expect(secondSnapshotText).toContain('Run verification');
   });
 
+  // 【補足】未解決の権限要求（permission ブロック、ここでは AskUserQuestion の質問）は表示しないことを検証。
+  // 読み取り専用ログで回答フォームや送信ボタンを出しても、応答先のライブセッションが無いため。
   it('omits pending permissions and AskUserQuestion controls', () => {
     const blocks: DaemonTranscriptBlock[] = [
       block({ id: 'u1', kind: 'user', text: 'Before permission' }),
@@ -300,6 +322,9 @@ describe('WebShellTranscript DOM integration', () => {
     expect(container.querySelector('button[type="submit"]')).toBeNull();
   });
 
+  // 【補足】解決済みの AskUserQuestion に対応するツールブロックがある場合、質問の吹き出しではなく
+  // 折りたたみ可能なツール表示（「Asked 1 question」）として出し、展開すると回答結果が見えることを検証。
+  // 結果が構造化されていない（文字列）ので、右側の吹き出し（chatBubble）にはしない。
   it('renders the historical result when AskUserQuestion has a tool block', () => {
     const blocks: DaemonTranscriptBlock[] = [
       block({
@@ -352,6 +377,10 @@ describe('WebShellTranscript DOM integration', () => {
     expect(container.querySelector('button[type="submit"]')).toBeNull();
   });
 
+  // 【補足】構造化された回答（ask_user_question_answers）は、質問を dt・回答を dd とする定義リストの吹き出しで
+  // 表示され、複数行（コードブロックを含む）の回答もそのまま保たれ、操作ボタンは出ないことを両モードで検証。
+  // readonly モードでは完了済みターンが折りたたまれるため、同じターンの read_file ツールは表示されないが、
+  // 質問と回答はターンを折りたたんでも見えるままになる。
   it.each(['readonly', 'document'] as const)(
     'keeps question and multiline answers visible in %s mode',
     (renderMode) => {
@@ -420,6 +449,7 @@ describe('WebShellTranscript DOM integration', () => {
     },
   );
 
+  // 【補足】出力が無い・空文字・空白のみの AskUserQuestion は、空の吹き出しを出さずに省略することを検証。
   it.each([undefined, '', '   \n'])(
     'omits empty question bubbles: %s',
     (text) => {
@@ -445,6 +475,9 @@ describe('WebShellTranscript DOM integration', () => {
     },
   );
 
+  // 【補足】構造化された answers があれば、表示用テキスト（text）を解析せず answers の内容だけで描画することを検証。
+  // 回答内に「**B**: embedded」のような見出し風の文字列が含まれても誤って分割されず、
+  // 表示文言が将来変わっても影響を受けない。
   it.each(['readonly', 'document'] as const)(
     'uses structured partial answers without parsing text in %s mode',
     (renderMode) => {
@@ -480,6 +513,9 @@ describe('WebShellTranscript DOM integration', () => {
     },
   );
 
+  // 【補足】構造化されていない文字列の結果（回答拒否、無効な回答、旧形式の文言など）は、吹き出しや
+  // 定義リストに変換せず、左側の通常のツール表示（初期状態は折りたたみ）に残すことを検証。
+  // 文字列を推測で解析して誤表示するより、元の文言をそのまま見せる方が安全という設計。
   it.each([
     'User declined to answer the questions.',
     'User has provided the following answers:\n\nNo valid answers were provided.',
@@ -515,6 +551,9 @@ describe('WebShellTranscript DOM integration', () => {
     expect(container.textContent).toContain(text.split('\n')[0]);
   });
 
+  // 【補足】構造化回答の形式が不正（answer が数値）な場合は何も吹き出しにせず、
+  // answers が空配列の場合は定義リスト無しで text だけを吹き出しに表示することを検証。
+  // `$text` はテスト名にパラメータオブジェクトの text プロパティを埋め込む vitest の記法。
   it.each([
     {
       type: 'ask_user_question_answers',
@@ -549,6 +588,9 @@ describe('WebShellTranscript DOM integration', () => {
     }
   });
 
+  // 【補足】完了済みターンは既定で折りたたまれ、行クリックで展開（aria-expanded=true）できることを検証。
+  // 展開しても思考（thought）はさらに折りたたまれており、思考トグルで初めて表示される。
+  // 読み取り専用でも、こうした「見るための操作」はローカルの表示状態として許可される。
   it('keeps MessageList turn expansion as a local viewing interaction', () => {
     const { container } = render(
       <WebShellTranscript
@@ -579,6 +621,9 @@ describe('WebShellTranscript DOM integration', () => {
     expect(container.textContent).toContain('Hidden reasoning');
   });
 
+  // 【補足】qwen-session:// 形式のセッションリンクは、リンクとして機能させず（a 要素にしない、
+  // 'qwen:open-session' イベントも発火しない）文字だけ表示することを検証。ゴール（goal）状態の条件文も表示される。
+  // 埋め込み先には開くべきセッション画面が無いため、ライブ UI 用のイベントを出さない。
   it('suppresses session events while preserving their text', () => {
     const sessionEvents: unknown[] = [];
     const onSession = (event: Event) =>
@@ -621,6 +666,9 @@ describe('WebShellTranscript DOM integration', () => {
     window.removeEventListener('qwen:open-session', onSession);
   });
 
+  // 【補足】ルート要素とポータルルート（ダイアログ等の描画先として body 直下に作られる要素）の両方に
+  // 言語（lang）とテーマ（light なので dark クラス無し）、shadcn のスコープ属性が付き、
+  // アンマウント時にポータルルートが削除されることを検証。スタイルの隔離と DOM の後始末のため。
   it('mounts a themed scoped portal root and removes it on unmount', () => {
     const { container, unmount } = render(
       <WebShellTranscript blocks={[]} theme="light" language="zh-CN" />,
@@ -641,6 +689,8 @@ describe('WebShellTranscript DOM integration', () => {
     ).toBeNull();
   });
 
+  // 【補足】ホストが渡したカスタムのコードブロック描画関数が例外を投げても、組み込みの Markdown 描画に
+  // フォールバックして本文全体を表示することを検証（console.error はノイズになるので黙らせる）。
   it('falls back to the built-in Markdown renderer when customization throws', () => {
     vi.spyOn(console, 'error').mockImplementation(() => {});
     const { container } = render(

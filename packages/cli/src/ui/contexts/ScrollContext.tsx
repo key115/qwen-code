@@ -6,8 +6,8 @@
 
 // 【補足】このファイルの役割: 会話履歴（トランスクリプト）領域をスクロールさせる操作を、
 // 入力欄など別コンポーネントから呼べるように共有する Context。
-// - 提供側: components/MainContent.tsx（実際のスクロール領域を持つ）と
-//   layouts/DefaultAppLayout.tsx（ref 経由で MainContent の操作へ委譲する）。
+// - 提供側: layouts/DefaultAppLayout.tsx が <ScrollContext.Provider> で配る。値は ref 経由で
+//   components/MainContent.tsx（実際のスクロール領域を持つ）の実装へ委譲するだけのオブジェクト。
 // - 利用側: components/InputPrompt.tsx が ↑/↓ キーを履歴スクロールに回すか、
 //   入力履歴（過去に入力したプロンプト）の移動に使うかを判断する。
 // Provider が無い場合は null（スクロール不可として扱う）。

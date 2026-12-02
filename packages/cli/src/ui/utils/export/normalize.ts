@@ -177,8 +177,8 @@ function mergeToolCallData(
  * 日本語
  * tool_result の ChatRecord からツール呼び出しメッセージを組み立てる。
  * 【補足】content の優先順: ファイル差分表示（extractDiffContent）があればそれ、無ければ
- * functionResponse 等の Part をテキスト化したもの。画像をテキストモデル向けに変換した旨の通知
- * （Vision Bridge notice）があれば先頭に追加する。シェル実行結果は rawOutput として保持する。
+ * functionResponse 等の Part をテキスト化したもの。Vision Bridge（テキスト専用の主モデルに代わり
+ * 画像対応モデルで画像を解釈する仕組み）の通知表示があれば、その文言を先頭に追加する。シェル実行結果は rawOutput として保持する。
  * 【補足】`(x as { args?: ... } | undefined)?.args` は型アサーション + オプショナルチェーン。
  * toolCallResult の型に args が宣言されていないため、型を一時的に広げて読んでいる。
  */
@@ -301,7 +301,8 @@ function extractFunctionCallArgs(
  * 日本語
  * ツールレジストリからツールのメタデータ（種別 kind、タイトル title、対象位置 locations）を解決する。
  * 【補足】ツール定義の build(args) で実際のツール呼び出しオブジェクト（invocation）を作り、
- * getDescription()（例: "ReadFile: src/a.ts"）と toolLocations()（対象ファイルと行）を得る。
+ * getDescription()（呼び出し内容の説明）と toolLocations()（対象ファイルと行）を得る。
+ * title は「表示名: 説明」の形（例: "ReadFile: src/a.ts"）になる。
  * 引数が不正などで build が例外を投げても、表示名だけの既定値で続行する。
  */
 function resolveToolMetadata(

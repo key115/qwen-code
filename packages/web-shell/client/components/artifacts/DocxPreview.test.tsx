@@ -6,19 +6,32 @@ import { Blob as NodeBlob } from 'node:buffer';
 import { I18nProvider } from '../../i18n';
 import DocxPreview from './DocxPreview';
 
+// 【補足】このファイルの役割: DocxPreview.tsx（Word 文書 .docx を docx-preview で HTML 化し、
+// サンドボックス化した iframe に描画するコンポーネント）の単体テスト。呼び出し元は ArtifactPanel.tsx。
+// docx-preview の renderAsync はモックし、iframe の body に任意の HTML を流し込む形で再現する。
+// 検証の柱: iframe のサンドボックス/CSP 設定とリンク無害化（セキュリティ）、ワークスペース読み込みと
+// 再読込の条件、10 MiB 上限、再試行、古い描画の破棄、30 秒タイムアウト、Blob URL の解放、アンマウント後の無視。
+
+// 【補足】docx-preview の renderAsync をモック関数に差し替える（vi.hoisted で vi.mock より先に作る）。
+
 const { renderAsync } = vi.hoisted(() => ({ renderAsync: vi.fn() }));
 vi.mock('docx-preview', () => ({ renderAsync }));
 
 let root: Root;
 let container: HTMLDivElement;
 const bytes = Buffer.from('DOCX bytes');
+// 【補足】ワークスペース API のモック（DocxPreview が使うのは stat と readFileBytes だけ）。
 const actions = {
   stat: vi.fn(),
   readFileBytes: vi.fn(),
 };
 const originalCreate = Object.getOwnPropertyDescriptor(URL, 'createObjectURL');
 const originalRevoke = Object.getOwnPropertyDescriptor(URL, 'revokeObjectURL');
+// 【補足】↑ jsdom の URL.createObjectURL / revokeObjectURL の元の定義（無ければ undefined）を保存し、
+// afterEach で元に戻すために使う（テストで差し替えた関数を他のテストファイルへ漏らさない）。
 
+// 【補足】DocxPreview を描画し、iframe に load イベントを送って「iframe 文書の準備完了」を再現する
+// （実装は onLoad で contentDocument を state に入れてから描画 effect を走らせる）。iframe 要素を返す。
 function render(props: Partial<Parameters<typeof DocxPreview>[0]> = {}) {
   act(() =>
     root.render(
@@ -36,12 +49,18 @@ function render(props: Partial<Parameters<typeof DocxPreview>[0]> = {}) {
   return frame;
 }
 
+// 【補足】マクロタスクを 1 回進めて、非同期の読み込み・描画（Promise チェーン）を act 内で完了させる。
 async function settle() {
   await act(async () => {
     await new Promise((resolve) => setTimeout(resolve, 0));
   });
 }
 
+// 【補足】毎テストの準備:
+// - Blob を Node.js 版に差し替える（jsdom の Blob は arrayBuffer() を持たないことがあるため【推測】）。
+// - createObjectURL は固定の 'blob:docx-download' を返すモックにする。
+// - stat / readFileBytes は 'DOCX bytes' の 10 バイトファイルを 1 回で返す。
+// - renderAsync は body に本文と危険なリンク（javascript: URL・target="_top"）を書き込む。
 beforeEach(() => {
   vi.clearAllMocks();
   vi.stubGlobal('Blob', NodeBlob);
@@ -90,6 +109,13 @@ afterEach(() => {
 });
 
 describe('DocxPreview', () => {
+  // 【補足】data（Blob）が渡された場合はワークスペースを読まずにそのバイト列を描画すること、および
+  // セキュリティ設定を確認する:
+  // - renderAsync のオプション（画像を base64 URL 化、altChunk（埋め込み HTML 等）を描画しない）
+  // - iframe は sandbox="allow-same-origin"（スクリプト不可）、referrerpolicy="no-referrer"
+  // - srcdoc の CSP が default-src 'none' で、画像・フォントは data: のみ許可
+  // - 文書内リンクの href / target が除去され（javascript: リンクを無効化）、内容は iframe の中にだけ描画される
+  // - ダウンロードリンクは Blob URL を指す
   it('renders supplied bytes without workspace reads and disables document navigation', async () => {
     const frame = render({
       data: new Blob([bytes]),
@@ -123,6 +149,12 @@ describe('DocxPreview', () => {
     );
   });
 
+  // 【補足】1. `#` や `?` を含むパスを URL として解釈せず、そのままの文字列で readFileBytes に渡すこと
+  //    （チャンクサイズ 256 KiB）。stat は読み込み前後の 2 回（途中変更の検出のため）。
+  // 2. artifactVersion が変わると再読込し、古い Blob URL を解放する（revoke 1 回）。
+  // 3. workspaceActions が別オブジェクトに変わっても、新しい actions で再読込する。元の actions は
+  //    バージョン 1・2 の 2 回分（stat 計 4 回・readFileBytes 計 2 回）のまま増えない。
+  // 4. アンマウントで残りの Blob URL も解放される（合計 3 回）。
   it('reads literal workspace paths as bytes and reloads for versions and workspace actions', async () => {
     const props = {
       workspacePath: 'reports.xlsx#approved/Q3?final.DOCX',
@@ -162,6 +194,9 @@ describe('DocxPreview', () => {
     expect(URL.revokeObjectURL).toHaveBeenCalledTimes(3);
   });
 
+  // 【補足】読み込みエラー（Read denied）→「Try again」で再試行 → 今度は DOCX の解析失敗（Invalid ZIP）で
+  // 「Unable to preview this DOCX」と表示されるが、ファイル自体は読めているのでダウンロードリンクは残ること、
+  // さらに再試行すると正常に描画され iframe が表示されることを確認する。
   it('retries read errors and retains downloads after parse errors', async () => {
     actions.readFileBytes.mockRejectedValueOnce(new Error('Read denied'));
     render();
@@ -181,6 +216,8 @@ describe('DocxPreview', () => {
     expect(container.querySelector('iframe')!.style.visibility).toBe('visible');
   });
 
+  // 【補足】stat で 10 MiB 超と分かったら、本体を読む前に「up to 10 MiB」のエラーを出し、
+  // readFileBytes も renderAsync も呼ばないこと。ワークスペースからの「Download」ボタンは残ることを確認する。
   it('rejects oversized workspace files before reads but permits downloading the original', async () => {
     actions.stat.mockResolvedValue({
       type: 'file',
@@ -199,6 +236,7 @@ describe('DocxPreview', () => {
     ).toBe(true);
   });
 
+  // 【補足】渡された Blob が 10 MiB 超の場合も解析せずエラー表示し、Blob URL のダウンロードリンクは提供する。
   it('keeps an oversized supplied Blob downloadable without parsing or workspace reads', async () => {
     render({ data: new Blob([new Uint8Array(10 * 1024 * 1024 + 1)]) });
     await settle();
@@ -208,6 +246,10 @@ describe('DocxPreview', () => {
     expect(container.querySelector('a[download]')).not.toBeNull();
   });
 
+  // 【補足】競合状態（race condition）のテスト。バージョン 1 の描画が終わらないうちにバージョン 2 に切り替え、
+  // その後で古い描画が完了しても iframe は表示状態にならず、古い描画先要素は DOM から外れている
+  // （古い内容 'STALE CONTENT' が画面に出ない）ことを確認する。新しい描画が完了して初めて visible になる。
+  // `let finish!: () => void` の `!` は「後で必ず代入される」と型チェッカーに伝える明確な代入アサーション。
   it('discards a pending render when a newer document replaces it', async () => {
     let finish!: () => void;
     let finishCurrent!: () => void;
@@ -238,6 +280,7 @@ describe('DocxPreview', () => {
     expect(frame.style.visibility).toBe('visible');
   });
 
+  // 【補足】Sources（情報源）タブから渡された downloadName が、ダウンロード時のファイル名に使われる。
   it('uses the supplied Sources download name instead of the attachment identifier', async () => {
     render({
       data: new Blob([bytes]),
@@ -250,6 +293,9 @@ describe('DocxPreview', () => {
     ).toBe('Source title.docx');
   });
 
+  // 【補足】文書内ブックマーク（href="#bookmark"）のクリックはデフォルト動作（ページ遷移）を止めて
+  // scrollIntoView でスクロールに置き換え、target 属性は除去されること、外部リンクの href は外される
+  // （href を持つ a は 1 つだけ）こと、iframe の URL が about:blank のまま（遷移していない）ことを確認する。
   it('scrolls internal bookmarks without document navigation and disables external links', async () => {
     renderAsync.mockImplementationOnce(
       async (_bytes: ArrayBuffer, body: HTMLElement) => {
@@ -275,6 +321,10 @@ describe('DocxPreview', () => {
     expect(doc.URL).toBe('about:blank');
   });
 
+  // 【補足】偽のタイマー（vi.useFakeTimers）で 30 秒進め、描画が終わらない場合に「took too long」の
+  // タイムアウトエラーになり、描画先要素が外され、ダウンロードは残ることを確認する。その後に遅れて
+  // 成功（reject=false）/失敗（reject=true）しても状態は変わらない（遅延完了を無視）。
+  // 再試行すると正常に描画され、エラー表示が消え、残っているタイマーが 0 個（リークなし）であることも確認する。
   it.each([false, true])(
     'times out a pending render and ignores its late completion (reject=%s)',
     async (reject) => {
@@ -318,6 +368,8 @@ describe('DocxPreview', () => {
     },
   );
 
+  // 【補足】読み込み中にアンマウントした後で readFileBytes が完了しても、描画（renderAsync）や
+  // Blob URL の作成を行わないことを確認する（アンマウント後の state 更新・リソースリークの防止）。
   it('ignores read completion after unmount', async () => {
     let finish!: (value: {
       contentBase64: string;

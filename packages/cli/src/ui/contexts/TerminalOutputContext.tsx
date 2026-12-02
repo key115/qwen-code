@@ -17,7 +17,8 @@ import { createContext, useContext } from 'react';
 // 【補足】関数型の型エイリアス。Java の関数型インターフェース（Consumer<String>）に相当する。
 export type WriteTerminalRaw = (data: string) => void;
 
-// 【補足】Provider が無い場合の既定値。テストではここをモック関数に差し替えて出力を検査できる【推測】。
+// 【補足】Provider が無い場合の既定値。AppContainer の writeRaw と同じく process.stdout へ直接書く。
+// テストなどでは Provider で別の関数を渡せば出力先を差し替えられる【推測】。
 const defaultWriteRaw: WriteTerminalRaw = (data) => {
   process.stdout.write(data);
 };

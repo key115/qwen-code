@@ -11,8 +11,9 @@
 //   2. type: 'preset' — 組み込み項目（モデル名、コンテキスト使用率、ブランチ、PR 番号など）を
 //      ui/statusLinePresets.ts で組み立てて表示する。未設定時の既定はこちら。
 // 呼び出し元: ui/hooks/use-ink-status-line.ts の useStatusLine()（Ink 版、ui/components/Footer.tsx から）と、
-// ui/opentui/opentui-footer.tsx（OpenTUI 版）が useStatusLineState() を使う。
-// 更新はポーリングではなく、状態変化（モデル切替・トークン数・vim モード等）をデバウンスして行う。
+// ui/opentui/opentui-app-shell.tsx（OpenTUI 版、結果は opentui-footer.tsx へ渡す）が useStatusLineState() を呼ぶ。
+// 更新は基本的に状態変化（モデル切替・トークン数・vim モード等）をデバウンスして行う。
+// command 型で refreshInterval を指定した場合のみ、タイマーによる定期再実行も加わる。
 import { useState, useEffect, useRef, useCallback } from 'react';
 import { exec, type ChildProcess } from 'child_process';
 import wrapAnsi from 'wrap-ansi';
@@ -335,8 +336,10 @@ export function useStatusLineState(
   commandSourced?: boolean;
 } {
   const settingsStatusLineConfig = getStatusLineConfig(settings);
-  // 【補足】UI 上の一時的な上書き設定（例: 設定ダイアログでのプレビュー【推測】）があり、型が同じなら優先する。
-  // サンドボックス有効時はコマンドを実行しない（任意シェル実行を避けるため）。
+  // 【補足】UI 上の上書き設定（ステータスライン設定ダイアログで保存したプリセット。AppContainer.tsx の
+  // notifyStatusLineSettingsChanged() が設定する）があり、設定ファイル側と型が同じならそちらを優先する。
+  // シェル実行サンドボックス（getShellExecutionSandbox）有効時はコマンド型を実行しない
+  // （サンドボックス外で任意のシェルコマンドを走らせないため【推測】）。
   const statusLineConfigOverride = uiState.statusLineConfigOverride;
   const statusLineConfig =
     statusLineConfigOverride &&
@@ -933,7 +936,8 @@ export function useStatusLineState(
       statusLineConfig?.type === 'command' &&
       statusLineConfig.respectUserColors === true,
     // 【補足】第 2 引数: 直近のプロンプトトークン数がコンテキストウィンドウを超えているか。
-    // 第 3 引数: いずれかの出力行が利用可能幅で折り返すと MAX_STATUS_LINES を超える（＝表示が切れる）か。
+    // 第 3 引数: 呼び出し側の keepAutomaticContextIndicator 指定、または、いずれかの出力行が
+    // 利用可能幅で折り返すと MAX_STATUS_LINES を超える（＝表示が切れる）か。
     hideContextIndicator: resolveHideContextIndicator(
       statusLineConfig,
       uiState.sessionStats.lastPromptTokenCount >

@@ -88,6 +88,19 @@ import type { EmbeddedManagerPage } from '../plugins/manager-page';
 import { SkillInstallDialog } from './SkillInstallDialog';
 import styles from './SkillsManagerPage.module.css';
 
+// 【補足】このファイルの役割: スキル（SKILL.md で定義される再利用可能な手順）の管理画面
+// SkillsManagerPage。一覧（検索・レベル/状態フィルター・カード表示）と詳細（実行・有効化/無効化・
+// 削除）の 2 画面を、selectedName の有無で切り替える。インストールは ./SkillInstallDialog.tsx。
+// データ取得・変更は daemon-react-sdk の useSkills() フック経由でデーモン API を呼ぶ。
+// 主な呼び出し元: client/App.tsx（単独ページ表示）、components/plugins/PluginManagerPage.tsx
+// （プラグイン管理画面のタブとして埋め込み表示。embedded プロパティあり）。
+// 絞り込み等の純粋ロジックは ./skills-manager-logic.ts。
+
+// 【補足】props:
+// - onClose: 単独表示時の戻るボタン
+// - onUseSkill: 「実行」ボタンでスキル名を渡す（チャット入力に `/スキル名` を挿入する想定）
+// - embedded: 埋め込み表示時のナビゲーション連携（詳細表示中かを親に通知する等）
+// - workspaceCwd: 対象ワークスペース。省略時は現在のワークスペース
 interface SkillsManagerPageProps {
   onClose: () => void;
   onUseSkill: (name: string) => void;
@@ -120,6 +133,8 @@ function skillStatusBadgeClass(skill: DaemonWorkspaceSkillStatus): string {
     : 'bg-[var(--success-bg)] text-[var(--success-color)]';
 }
 
+// 【補足】有効化/無効化の失敗をメッセージ化する。デーモンのエラー本文の code が既知
+// （拡張機能が非アクティブ、切り替え不可のスキル）なら専用の文言を返す。
 function toggleErrorMessage(
   error: unknown,
   t: ReturnType<typeof useI18n>['t'],
@@ -148,6 +163,8 @@ function DetailField({ label, value }: { label: string; value: string }) {
   );
 }
 
+// 【補足】modelInvocable=false のスキル（モデルが自動では呼び出さず、ユーザーが手動で
+// `/名前` 参照したときだけ使われるもの）に付けるバッジ。ツールチップで説明を出す。
 function ManualReferenceBadge({ compact = false }: { compact?: boolean }) {
   const { t } = useI18n();
   return (
@@ -191,6 +208,8 @@ export function SkillsManagerPage({
     lookupInstallAttempt,
     remove,
   } = useSkills({ autoLoad: true, workspaceCwd });
+  // 【補足】デーモンが広告する機能フラグ（capabilities.features）で操作可否を決める。
+  // 古いデーモンでは対応ルートが無いため、ボタンを無効化・非表示にする。
   const canToggleSkills =
     workspace.capabilities?.features.includes(
       'workspace_skill_settings_toggle',
@@ -219,13 +238,20 @@ export function SkillsManagerPage({
     [displayedSkills, selectedName],
   );
   const targetWorkspaceCwd = workspaceCwd ?? workspace.workspaceCwd;
+  // 【補足】ワークスペース（またはクライアント）が切り替わった後に、切り替え前に開始した
+  // 非同期処理の結果が新しい画面へ反映されるのを防ぐための仕組み:
+  // - toggleScopeEpoch: 切り替えごとに増える世代番号。toggleSkill() が開始時の値と比較する
+  // - archiveScope: 切り替えごとに作り直すトークン。completeArchiveInstall() が active を確認する
   const toggleScopeEpoch = useRef(0);
   const archiveScope = useMemo(
     () => ({ active: true }),
     // Each owner needs a distinct token for callbacks captured before a switch.
+    // 切り替え前に捕捉されたコールバックのため、所有者（ワークスペース）ごとに別のトークンが必要。
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [targetWorkspaceCwd, workspace.client],
   );
+  // 【補足】useLayoutEffect は描画の確定前（ブラウザの paint 前）に同期実行される。切り替え時に
+  // 古い通知を表示前に消し、クリーンアップで旧トークンを無効化して世代番号を進める。
   useLayoutEffect(() => {
     archiveScope.active = true;
     setNotice(null);
@@ -237,6 +263,8 @@ export function SkillsManagerPage({
       toggleScopeEpoch.current += 1;
     };
   }, [archiveScope]);
+  // 【補足】管理対象が、現在チャット中のセッションのワークスペースかどうか。別ワークスペースの
+  // スキルは現在のセッションで実行できないので「実行」ボタンを無効化し、設定変更時の clientId も渡さない。
   const targetsActiveWorkspace =
     connection.workspaceCwd !== undefined
       ? targetWorkspaceCwd === connection.workspaceCwd
@@ -249,6 +277,7 @@ export function SkillsManagerPage({
   const disabledCount = displayedSkills.filter(
     (skill) => skill.status === 'disabled',
   ).length;
+  // 【補足】画面上部に出すエラー。フック自体のエラーを優先し、無ければスキル読み込み時の最初のエラー。
   const message = error?.message ?? status?.errors?.[0]?.error;
   const levelOptions: Array<{
     value: SkillLevelFilter;
@@ -265,6 +294,7 @@ export function SkillsManagerPage({
     setSelectedName((name) => preserveSkillSelection(name, displayedSkills));
   }, [displayedSkills]);
 
+  // 【補足】スキル一覧はワークスペースの ACP 子プロセスが検出するため、画面表示時にランタイムの起動を要求する。
   useEffect(() => {
     void ensureRuntime();
   }, [ensureRuntime]);
@@ -273,6 +303,11 @@ export function SkillsManagerPage({
     embedded?.onDetailChange(Boolean(selectedSkill));
   }, [embedded, selectedSkill]);
 
+  // 【補足】スキルの有効/無効を切り替える。手順:
+  // 1. setEnabled() で設定を変更（デーモンの設定ファイルに書き込まれる）
+  // 2. reloadConfig() で一覧を再取得し、実際の状態が期待どおり変わったか確認
+  // 3. 結果に応じて「変更なし」「設定は更新されたが利用可否は変わらず」等の通知を出す
+  // 各 await の後で isCurrent() を確認し、ワークスペース切り替え後なら結果を捨てる。
   async function toggleSkill(
     skill: DaemonWorkspaceSkillStatus,
     enabled = skill.status === 'disabled',
@@ -316,6 +351,8 @@ export function SkillsManagerPage({
     }
   }
 
+  // 【補足】旧方式インストール（SkillInstallDialog の onInstall）。失敗時は例外をそのまま
+  // ダイアログへ伝播させ、ダイアログ側でエラー表示する。
   async function installSkill(
     request: Parameters<typeof install>[0],
   ): Promise<void> {
@@ -326,6 +363,10 @@ export function SkillsManagerPage({
     await reloadConfig().catch(() => undefined);
   }
 
+  // 【補足】新方式アーカイブインストールの確定後処理（SkillInstallDialog の archive.committed）。
+  // 設定を再読み込みし、ランタイムに新しいスキルを反映させる。反映に失敗しても
+  // インストール自体は成功しているので、警告（installWarning）として表示する。
+  // `??=` は左辺が null/undefined のときだけ代入する Null 合体代入演算子。
   async function completeArchiveInstall(
     result: DaemonSkillMutationResult,
   ): Promise<void> {
@@ -347,6 +388,8 @@ export function SkillsManagerPage({
     );
   }
 
+  // 【補足】選択中のスキルを削除する。project レベルはワークスペース単位、user レベルは
+  // グローバル（ユーザーのホーム配下）として削除スコープを決める。
   async function deleteSkill(): Promise<void> {
     if (!selectedSkill) return;
     const scope = selectedSkill.level === 'project' ? 'workspace' : 'global';
@@ -389,6 +432,9 @@ export function SkillsManagerPage({
       </ManagementNotice>
     ) : null;
 
+  // 【補足】ナビゲーション（パンくずリスト）は 2 種類:
+  // - 単独表示: 常に戻るボタン + 「スキル」(+ 選択中のスキル名)
+  // - 埋め込み表示: 詳細表示中のみ表示し、一覧へ戻るときに親へ embedded.onDetailChange(false) を通知
   const standaloneNavigation = (
     <Breadcrumb className="sticky -top-4 z-10 -mx-5 -mt-4 border-b bg-background px-5 py-3">
       <BreadcrumbList className="text-base">
@@ -464,6 +510,8 @@ export function SkillsManagerPage({
   ) : (
     standaloneNavigation
   );
+  // 【補足】スキルが選択されていれば詳細画面を返す（早期 return）。invocation はスラッシュコマンドとしての
+  // 呼び出し例（例: `/my-skill <引数ヒント>`）。
   if (selectedSkill) {
     const invocation = `/${selectedSkill.name}${
       selectedSkill.argumentHint ? ` ${selectedSkill.argumentHint}` : ''
@@ -654,6 +702,8 @@ export function SkillsManagerPage({
     );
   }
 
+  // 【補足】ここから一覧画面。下部の SkillInstallDialog には、デーモンが 'skill_archive_install'
+  // 機能を持つ場合のみ archive コールバック群を渡し、新方式インストールを有効にする。
   return (
     <div className="flex w-full flex-col gap-6 pb-8">
       {navigation}

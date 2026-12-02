@@ -58,7 +58,8 @@ export function OpenTuiVoiceIndicator({
         {interimText ? `\n${interimText}` : ''}
       </text>
     );
-  // 【補足】音量レベルは 12 倍して 0〜1 に丸め（小さな声でも振れるように増幅）、16 マス中の塗りつぶし数にする。
+  // 【補足】音量レベルを 12 倍して 0〜1 の範囲に収め（増幅は小さな声でもメーターが振れるように、と【推測】）、
+  // 16 マス中の塗りつぶし数にする。
   const level = Number.isFinite(audioLevel) ? audioLevel : 0;
   const filled = Math.round(Math.max(0, Math.min(1, level * 12)) * 16);
   return (

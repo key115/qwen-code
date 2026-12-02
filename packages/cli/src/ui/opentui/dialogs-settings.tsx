@@ -886,6 +886,7 @@ export function OpenTuiSettingsDialog(props: OpenTuiSettingsDialogProps) {
     //  - Ctrl+C / Ctrl+L: 既定値に戻す
     //  - `r`（再起動案内表示中）: 再起動
     //  - その他の印字可能文字: 検索ボックスへフォーカスを移して入力
+    //  - Esc: 検索文字があればクリア、なければ onSelect(undefined) でダイアログを閉じる（末尾の判定）
     if (keyMatchers[Command.SELECTION_UP](original)) {
       if (activeSettingIndexRef.current === 0) {
         setFocusZone('search');

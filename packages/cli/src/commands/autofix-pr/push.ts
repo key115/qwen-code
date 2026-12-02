@@ -284,7 +284,8 @@ export function runPush(
 // 3. HEAD が既知の先端と同じなら「何もしない」、子孫でなければエラー、プッシュ上限なら stop。
 // 4. GitHub で PR が OPEN か・プッシュ先が変わっていないか・既定ブランチでないかを確認。
 // 5. リモートが既に HEAD を持っていれば resync（他所からのプッシュ）。
-// 6. git push（リース付き）。失敗時は「実は届いていた」「リース拒否＝他者のプッシュ」→ resync、それ以外 → push_failed。
+// 6. git push（リース付き）。失敗しても実はリモートに届いていた（landed）なら成功扱い。リース拒否やリモート先端の移動
+//    （＝他者のプッシュ）なら resync、それ以外は push_failed の拒否。
 // 7. 成功したら状態ファイルの lastKnownHeadSha / pushedShas / pushCount / lastPush を更新する。
 function pushLocked(
   paths: AutofixPrPaths,

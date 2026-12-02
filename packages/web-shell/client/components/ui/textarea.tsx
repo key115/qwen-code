@@ -1,3 +1,7 @@
+// 【補足】このファイルの役割: 複数行テキスト入力欄（<textarea>）の基本部品（shadcn/ui ベース）。
+// field-sizing-content（CSS の field-sizing: content）で内容量に応じて高さが自動的に伸びる（最小 min-h-16）。
+// スタイル方針は input.tsx と同じ（iOS の自動ズームを避ける text-base → md:text-sm、aria-invalid でエラー表示）。
+// input.tsx と違い forwardRef を使っていない点に注意（React 19 では ref が通常の props として渡るが、React 18 では渡らない）。
 import type * as React from 'react';
 
 import { cn } from '@/lib/utils';

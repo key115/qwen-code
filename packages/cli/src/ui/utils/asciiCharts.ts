@@ -264,7 +264,7 @@ export function buildHeatmapData(
 
   colLabels.sort((a, b) => a.col - b.col);
 
-  // 【補足】曜日によってセル数が 1 つ少ない行がある（最終週が途中で終わる、開始週が月曜から始まる等）ので、
+  // 【補足】曜日によってセル数が 1 つ少ない行がある（終了日が日曜以外だと最終週が途中で終わるため）ので、
   // 足りない行の末尾を空白セルで埋めて全行の長さをそろえる。
   const labelWidth = 4;
   const maxCells = Math.max(...grid.map((r) => r.length));

@@ -20,7 +20,7 @@ import { checkSseAdmission, countSseStream } from './sse-occupancy.js';
 // 【補足】このファイルの役割: `POST /workspace/generate` ルートを登録する。プロンプトを受け取り、
 // ACP ブリッジ経由で LLM によるコンテンツ生成を行い、結果を SSE（Server-Sent Events）で
 // ストリーミング返却する。
-// - 呼び出し元: serve/server.ts の mountWorkspaceGenerationRoutes()。
+// - 呼び出し元: serve/server.ts が本ファイルの mountWorkspaceGenerationRoutes() を呼ぶ。
 // - SSE の書式化とハートビート間隔: serve/generation-sse.ts。
 // - 同時 SSE 接続数の上限制御: serve/sse-occupancy.ts。
 

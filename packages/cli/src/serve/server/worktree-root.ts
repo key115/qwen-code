@@ -21,7 +21,8 @@ import type { WorkspaceRuntime } from '../workspace-registry.js';
 // packages/core/src/utils/worktree-root.ts にあり、ここはデーモンのワークスペースランタイム
 // （WorkspaceRuntime）の環境変数・信頼境界（trust）に合わせて呼び出すラッパーになっている。
 // 主な呼び出し元: packages/cli/src/serve/routes/session.ts、
-// packages/cli/src/serve/server/session-restore.ts、worktree-orphan-cleanup.ts、worktree-retention.ts。
+// packages/cli/src/serve/routes/workspace-git-worktrees.ts、packages/cli/src/serve/server/session-restore.ts、
+// session-worktree-restore.ts。（worktree-orphan-cleanup.ts / worktree-retention.ts は core 側の同名モジュールを直接使う）
 
 // 【補足】Windows と macOS は既定でファイルシステムが大文字小文字を区別しないので、比較時に小文字化する。
 

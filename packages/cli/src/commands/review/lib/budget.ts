@@ -57,7 +57,8 @@
 //   結果はプランの `budget` フィールドに保存される。
 // - isTerritoryFanOut()/sizeTier()/reverseAuditRoundTier(): 差分サイズによるトポロジー判定
 //   （3A=観点ごとのファンアウト、3B=領域ごとのファンアウト、huge=巨大差分）。roster.ts・deadline.ts が読む。
-// - reverseAuditRoundCap()/launchToolBudget(): agent-prompt.ts がエージェント起動時にプランから上限を読み直す。
+// - reverseAuditRoundCap()/launchToolBudget(): agent-prompt.ts がエージェント起動時にプランから上限を読み直す
+//   （reverseAuditRoundCap() は lib/retirement.ts も使う）。
 // - budgetGapDisclosures()/stripBudgetGapLines(): エージェント出力中の「Budget gap: …」行（予算切れで
 //   できなかった確認の申告）を解析する。lib/coverage.ts・lib/retirement.ts が使う。
 // このモジュールは意図的に import を持たない（循環参照を避け、どこからでも読めるようにするため）。
@@ -143,7 +144,8 @@ export interface BudgetContext {
 }
 
 // 【補足】reviewBudget() の戻り値。プランの `budget` フィールドとして JSON 保存され、
-// agent-prompt.ts（エージェントへの指示書生成）や compose-review.ts などが読み返す。
+// agent-prompt.ts（エージェントへの指示書生成。`report.budget?.agentToolBudget` を読む）や
+// 本ファイルの reverseAuditRoundCap()（`budget.reverseAuditRounds` を読む）が読み返す。
 export interface ReviewBudget {
   /**
    * How many of the low tier's directed angles to walk (Step 3C, A–F).

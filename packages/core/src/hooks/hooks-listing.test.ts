@@ -4,6 +4,15 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: hooks-listing.ts の buildHooksListing()（/hooks ダイアログや
+// ACP のフック一覧応答が使う「設定済みフックの表示用一覧」を作る関数）のユニットテスト。
+// 検証の柱は次のとおり:
+//   1. フック種別（command/http/function/prompt）ごとの表示テキスト・属性の平坦化
+//   2. レジストリ行とセッション行（SessionHooksManager）の並びと origin の区別
+//   3. enabled / disabledReason の判定順（bareMode > safeMode > disableAllHooks > 信頼 > 承認 > 個別スイッチ）
+//   4. フックシステムが無い場合（disableAllHooks 時）に settings から直接一覧を作る経路
+// Config は makeConfig() で必要メソッドだけを vi.fn() でモックし、レジストリが関わるケースは
+// 本物の HookRegistry を使って「レジストリと一覧の挙動が一致すること」を確かめている。
 import { describe, it, expect, vi } from 'vitest';
 import { buildHooksListing, type HooksListingConfig } from './hooks-listing.js';
 import { HookRegistry, type HookRegistryEntry } from './hookRegistry.js';
@@ -19,6 +28,8 @@ import {
 
 const SESSION_ID = 'session-1';
 
+// 【補足】レジストリエントリ（HookRegistryEntry）を簡潔に作るヘルパー。既定はユーザー設定由来・
+// PreToolUse・有効。overrides のスプレッド（...）で必要な項目だけ上書きする。
 function entry(
   config: HookConfig,
   overrides: Partial<HookRegistryEntry> = {},
@@ -32,6 +43,10 @@ function entry(
   };
 }
 
+// 【補足】HooksListingConfig のモックを作るヘルパー。各ゲッターを vi.fn().mockReturnValue() で
+// 固定値を返すようにする。hookSystem: false を渡すと getHookSystem() が undefined を返し、
+// 「フックシステム未生成（disableAllHooks 時など）」の経路をテストできる。
+// `as unknown as X` は型を強制的に変換する二段キャスト（テスト用に部分的なオブジェクトを渡すため）。
 function makeConfig(options: {
   entries?: () => HookRegistryEntry[];
   session?: SessionHooksManager;
@@ -81,7 +96,9 @@ function makeConfig(options: {
   } as unknown as HooksListingConfig;
 }
 
-/** Registry entries produced by the real registry from user settings. */
+/** Registry entries produced by the real registry from user settings. （ユーザー設定から本物のレジストリが生成したエントリ） */
+// 【補足】モックではなく本物の HookRegistry を initialize() して返す。一覧側の重複除去などが
+// レジストリと同じ結果になることを比較するために使う。
 async function registryEntries(
   userHooks: Record<string, unknown>,
 ): Promise<HookRegistry> {
@@ -105,11 +122,13 @@ const LINT_SETTINGS: { [K in HookEventName]?: HookDefinition[] } = {
   ],
 };
 
+// 【補足】Parameters<typeof makeConfig>[0] は makeConfig の第 1 引数の型を取り出すユーティリティ型。
+// rows() はモック Config から一覧を作り、行配列だけを返す短縮ヘルパー。
 type ConfigOptions = Parameters<typeof makeConfig>[0];
 const rows = (options: ConfigOptions) =>
   buildHooksListing(makeConfig(options)).rows;
 
-/** Rows from the real registry built from LINT_SETTINGS; `lint` maybe off. */
+/** Rows from the real registry built from LINT_SETTINGS; `lint` maybe off. （LINT_SETTINGS から作った本物のレジストリの行。`lint` は無効化される場合がある） */
 async function lintRows(options: ConfigOptions = {}, disableLint = false) {
   const registry = await registryEntries(LINT_SETTINGS);
   if (disableLint) {
@@ -119,6 +138,8 @@ async function lintRows(options: ConfigOptions = {}, disableLint = false) {
 }
 
 describe('buildHooksListing', () => {
+  // 【補足】4 種類のフックそれぞれについて displayText（1 行表示）と commandText（本体文字列）を検証。
+  // function フックは本体が無いので commandText は undefined、prompt は 50 文字で切り詰め + "..."。
   it('flattens each hook type into its identity and literal text', () => {
     const longPrompt = 'x'.repeat(60);
     const listed = rows({
@@ -152,6 +173,7 @@ describe('buildHooksListing', () => {
     ]);
   });
 
+  // 【補足】command フックの async: true は runsInBackground に写され、HTTP 専用の runsOnce は付かないこと。
   it('marks an async command hook as running in the background, not once', () => {
     const [row] = rows({
       entries: () => [
@@ -163,6 +185,7 @@ describe('buildHooksListing', () => {
     expect(row).not.toHaveProperty('runsOnce');
   });
 
+  // 【補足】HTTP フックの once → runsOnce、if → condition に写されること（逆に runsInBackground は付かない）。
   it('carries an HTTP hook once flag and its if condition', () => {
     const [row] = rows({
       entries: () => [
@@ -180,6 +203,7 @@ describe('buildHooksListing', () => {
     expect(row).not.toHaveProperty('runsInBackground');
   });
 
+  // 【補足】timeout と statusMessage は全フック種別に共通のフィールドとして読み出されること。
   it('reads timeout and statusMessage from every hook type', () => {
     const listed = rows({
       entries: () => [
@@ -220,6 +244,8 @@ describe('buildHooksListing', () => {
     ]);
   });
 
+  // 【補足】レジストリで無効化（setHookEnabled false）されたエントリは enabled=false として表示されること。
+  // 一覧が「載っている＝有効」と決め打ちしていないかを確認する。
   it('reports the registry enabled state instead of assuming enabled', async () => {
     const [row] = await lintRows({}, true);
 
@@ -227,6 +253,9 @@ describe('buildHooksListing', () => {
     expect(row?.origin).toBe('registry');
   });
 
+  // 【補足】SessionHooksManager に登録されたセッションフックが、レジストリ行の後ろに並ぶこと。
+  // 別セッション（another-session）のフックは含まれず、セッション行には origin='session'・hookId が付き、
+  // 空マッチャーは matcher プロパティごと省略されることを検証する。
   it('lists hooks registered for the current session after the registry', () => {
     const session = new SessionHooksManager();
     const hookId = session.addFunctionHook(
@@ -268,6 +297,8 @@ describe('buildHooksListing', () => {
     expect(sessionRow).not.toHaveProperty('matcher');
   });
 
+  // 【補足】サブエージェントのフックは source=Session でレジストリに入るが、origin は 'registry' のままであること
+  // （source だけでは区別できないため origin が別に必要、という設計の確認）。
   it('keeps a registry row in the registry origin even when its source is session', () => {
     const [row] = rows({
       entries: () => [
@@ -282,6 +313,7 @@ describe('buildHooksListing', () => {
     expect(row?.origin).toBe('registry');
   });
 
+  // 【補足】全無効・セーフモード・ベアモードでも、フックシステムがあれば行自体は残し、モードフラグを返すこと。
   it('keeps configured rows when hooks are disabled and reports the mode flags', () => {
     const listing = buildHooksListing(
       makeConfig({
@@ -302,6 +334,7 @@ describe('buildHooksListing', () => {
     expect(listing.rows).toHaveLength(1);
   });
 
+  // 【補足】フックシステムが無く、設定も空なら空の一覧（行 0 件）を例外なく返すこと。
   it('returns no rows without a hook system when nothing is configured', () => {
     const listing = buildHooksListing(
       makeConfig({ hookSystem: false, disableAll: true }),
@@ -315,6 +348,7 @@ describe('buildHooksListing', () => {
     });
   });
 
+  // 【補足】空文字のマッチャーは省略、設定されたマッチャーと sequential はそのまま行に載ること。
   it('omits an empty matcher and keeps a configured one', () => {
     const listed = rows({
       entries: () => [
@@ -333,6 +367,8 @@ describe('buildHooksListing', () => {
     });
   });
 
+  // 【補足】無効理由（disabledReason）の判定と優先順位を検証するグループ。外側のゲートが閉じていれば
+  // 内側の理由は報告しない（ユーザーが最初に開けるべきゲートを示す）という仕様の確認。
   describe('enabled and disabledReason', () => {
     it('reports registryDisabled for an entry switched off in the registry', async () => {
       const [row] = await lintRows({}, true);
@@ -374,7 +410,9 @@ describe('buildHooksListing', () => {
       expect(row).toMatchObject({ enabled: false, disabledReason: 'bareMode' });
     });
 
-    /** The row for one session hook (`trustGated` or not) in a folder. */
+    /** The row for one session hook (`trustGated` or not) in a folder. （あるフォルダーにおける、セッションフック 1 件（`trustGated` か否か）の行） */
+    // 【補足】プロジェクトスキル由来のフック（skillRoot 付き）を登録し、フォルダーの信頼状態
+    // （trusted＝暗黙の信頼を含む、explicitlyTrusted＝明示的な信頼）を変えて行を取得するヘルパー。
     function trustGatedRow(
       trustGated: boolean,
       trusted: boolean,
@@ -409,6 +447,8 @@ describe('buildHooksListing', () => {
       expect(row).not.toHaveProperty('disabledReason');
     });
 
+    // 【補足】フォルダーが暗黙的にしか信頼されていない（明示的な信頼が無い）場合、信頼ゲート付きの
+    // プロジェクトスキルフックは無効、信頼ゲートなしのフックは有効のままであること。
     it('lists a project skill hook as disabled when legacy trust is only implicit', () => {
       expect(trustGatedRow(true, true, false)).toMatchObject({
         enabled: false,
@@ -425,6 +465,7 @@ describe('buildHooksListing', () => {
     });
   });
 
+  // 【補足】サブエージェントが addAgentHooks() で一時的に付与したエントリの扱いを検証するグループ。
   describe('agentScope', () => {
     it('carries the agent scope of an entry a subagent attached', async () => {
       const registry = await registryEntries({});
@@ -441,6 +482,9 @@ describe('buildHooksListing', () => {
       });
     });
 
+    // 【補足】エージェントフックの有効性は、表示しているワークスペースの信頼（trusted: false）ではなく、
+    // フックの出所の信頼（isSourceTrusted コールバック）をその都度評価して決まること。
+    // trusted 変数を書き換えて再計算するたびに結果が変わる（キャッシュされない）ことも確認している。
     it('uses live source trust instead of the viewing workspace trust', async () => {
       const registry = await registryEntries({});
       let trusted = true;
@@ -473,6 +517,8 @@ describe('buildHooksListing', () => {
     });
   });
 
+  // 【補足】it.each はパラメータ化テスト（JUnit の @ParameterizedTest 相当）。承認待ちで保留された
+  // プロジェクトフックが、ユーザーフックの後ろに無効行として並び、理由が pendingApproval / rejected になること。
   it.each([
     [false, 'pendingApproval'],
     [true, 'rejected'],
@@ -493,6 +539,7 @@ describe('buildHooksListing', () => {
     },
   );
 
+  // 【補足】フォルダー未信頼のため保留されたプロジェクトフックは、理由 'untrusted'・trustGated 付きで表示されること。
   it('lists trust-withheld project hooks as disabled with the trust reason', async () => {
     const listed = await lintRows({
       trustWithheldProjectHooks: LINT_SETTINGS,
@@ -515,6 +562,10 @@ describe('buildHooksListing', () => {
     async (rejected, reason) => {
       // Pending/rejected plus an untrusted folder: both accessors serve the
       // block, but the listing names the decision once, not the trust gate.
+      //
+      // 日本語
+      // 承認待ち/拒否済み かつ フォルダー未信頼: 両方のアクセサーが同じブロックを返すが、一覧は
+      // 信頼ゲートではなく承認の判断のほうを 1 回だけ（重複行なしで）示す。
       const listed = await lintRows({
         withheldProjectHooks: LINT_SETTINGS,
         trustWithheldProjectHooks: LINT_SETTINGS,
@@ -530,6 +581,8 @@ describe('buildHooksListing', () => {
     },
   );
 
+  // 【補足】フックシステムが生成されていない（disableAllHooks 時）場合に、settings を直接読んで一覧を
+  // 作る経路のテスト群。hook() は PreToolUse/Bash マッチャーのコマンドフック設定を作るヘルパー。
   describe('without a hook system', () => {
     const hook = (command: string) => ({
       [HookEventName.PreToolUse]: [
@@ -537,6 +590,8 @@ describe('buildHooksListing', () => {
       ],
     });
 
+    // 【補足】system/user/project/有効な拡張機能の各スコープが全て allHooksDisabled で並び、
+    // 無効な拡張機能（isActive: false）は含まれないこと。
     it('lists every configured scope as disabled under disableAllHooks', () => {
       const listed = rows({
         hookSystem: false,
@@ -587,6 +642,8 @@ describe('buildHooksListing', () => {
       ['safe', { safeMode: true }],
       ['bare', { bareMode: true }],
     ])('lists nothing in %s mode, which loads no hook settings', (_, mode) => {
+      // 【補足】セーフ/ベアモードではフック設定を読み込まない仕様なので、getUserHooks() が
+      // 呼ばれてすらいないこと（not.toHaveBeenCalled）まで確認している。
       const config = makeConfig({
         hookSystem: false,
         disableAll: true,
@@ -601,6 +658,7 @@ describe('buildHooksListing', () => {
       expect(config.getUserHooks).not.toHaveBeenCalled();
     });
 
+    // 【補足】フックが無効でないのにフックシステムが無い（初期化前など）場合は、settings から推測せず空を返すこと。
     it('lists nothing when hooks are not disabled, e.g. before initialization', () => {
       const config = makeConfig({
         hookSystem: false,
@@ -612,6 +670,10 @@ describe('buildHooksListing', () => {
       expect(config.getUserHooks).not.toHaveBeenCalled();
     });
 
+    // 【補足】settings.json は手書きされ得るので、不正な形（未知のイベント名、配列でない値、null、
+    // hooks なし、command がオブジェクト、args 付き（未対応）、未知の type、callback の無い function、
+    // 文字列要素など）を例外なく読み飛ばすこと。null マッチャー・配列マッチャーは matcher 無しとして扱い、
+    // 数値の name は文字列化されることも確認する。
     it('skips malformed settings for display without throwing', () => {
       const listed = rows({
         hookSystem: false,
@@ -654,13 +716,16 @@ describe('buildHooksListing', () => {
       ]);
     });
 
+    // 【補足】settings 直読み経路の重複除去が、本物の HookRegistry と同じ結果になることを比較する。
     it('collapses the duplicates the registry collapses', async () => {
       const userHooks = {
         [HookEventName.PreToolUse]: [
           { matcher: 'Bash', hooks: [{ type: 'command', command: './a.sh' }] },
           // Same command, event, matcher and sequential: one entry.
+          // コマンド・イベント・マッチャー・sequential がすべて同じ: 1 エントリにまとめられる。
           { matcher: 'Bash', hooks: [{ type: 'command', command: './a.sh' }] },
           // Same name as an earlier hook: the name is the identity.
+          // 先行フックと同じ name: name が識別子になる（後の ./c.sh は重複として捨てられる）。
           {
             matcher: 'Bash',
             hooks: [
@@ -681,6 +746,8 @@ describe('buildHooksListing', () => {
       expect(listed.map((row) => row.commandText)).toEqual(kept);
     });
 
+    // 【補足】マッチャー違い・sequential 違い・null マッチャーとマッチャー無し・イベント違いは別エントリとして
+    // 残ること（レジストリでは 6 件）。さらに同じ設定が拡張機能にもあれば、ソースが違うので重複扱いしない。
     it('keeps the entries the registry keeps apart', async () => {
       const userHooks = {
         [HookEventName.PreToolUse]: [
@@ -710,9 +777,13 @@ describe('buildHooksListing', () => {
       expect(registry.getAllHooks()).toHaveLength(6);
       // Every user entry, then every extension entry: a different source is
       // never a duplicate.
+      //
+      // 日本語
+      // ユーザーの全エントリ、続いて拡張機能の全エントリ: ソースが異なれば決して重複とはみなさない。
       expect(listed).toHaveLength(12);
     });
 
+    // 【補足】フックシステムがあればレジストリだけが情報源で、settings（getUserHooks）は読まないこと。
     it('does not read settings when a hook system exists', () => {
       const config = makeConfig({
         disableAll: true,

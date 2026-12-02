@@ -643,7 +643,8 @@ export function parseSlashCommandQuery(
  * useSlashCompletion の useCompletionPositions の移植: 置換範囲を「クエリ文字列に対する相対位置」
  * （query[0] は先頭の '/'）としてコードポイント単位で返す。
  * 【補足】末尾が空白、またはサブコマンドを持つ親と完全一致 → 末尾に挿入（start = end = 長さ）。
- * 引数補完中 → 引数部分を置換。入力中の語がある → その語を置換。それ以外 → '/' の後ろ全体を置換。
+ * 入力中の語があり引数補完中 → 引数部分を置換。入力中の語があるだけ → その語を置換。
+ * それ以外 → '/' の後ろ全体を置換。
  */
 export function slashCompletionPositions(
   query: string,
@@ -1170,8 +1171,9 @@ export function nextCategory(
 }
 
 /** What the view should show in the suggestion window. （候補ウィンドウに表示すべき内容） */
-// 【補足】最大 MAX_SUGGESTIONS_TO_SHOW 件の表示窓を、選択中の項目（activeIndex）が窓の最下段に
-// 来るようにずらして切り出す。hasMoreAbove/Below は「上/下にまだ候補がある」表示に使う。
+// 【補足】最大 MAX_SUGGESTIONS_TO_SHOW 件の表示窓を切り出す。選択中の項目（activeIndex）が
+// 先頭の窓に収まる間は 0 から、はみ出したら選択項目が窓の最下段に来るようにずらす。
+// hasMoreAbove/Below は「上/下にまだ候補がある」表示に使う。
 export function suggestionWindow(
   suggestions: readonly Suggestion[],
   activeIndex: number,

@@ -33,9 +33,9 @@
  */
 
 // 【補足】このファイルの役割: セッションの再開（/resume）と分岐（/branch）の本体処理。
-// 主な呼び出し元: opentui-host.ts（OpenTuiHost の resumeSession/branchSession メソッドから this を host として渡す）、
-// opentui-dialog-mount.tsx（セッション選択ダイアログ経由の再開）、start-opentui-ui.tsx（起動時の履歴構築で
-// buildUiHistoryItems を使う）。
+// 主な呼び出し元: opentui-host.ts（ホストの handleResume/handleBranch メソッドから this を host として渡す。
+// opentui-dialog-mount.tsx のセッション選択ダイアログや commands-dispatch.ts もこのメソッド経由で呼ぶ）、
+// start-opentui-ui.tsx（起動時の履歴構築で buildUiHistoryItems を使う）。
 // 重要な設計: 「二相の切り替え」。
 //   (1) core 側（Config.startNewSession、チャットクライアント初期化）を先に切り替える
 //   (2) UI 側（履歴表示・セッション ID・タイトル）を切り替える ← ここがコミットポイント

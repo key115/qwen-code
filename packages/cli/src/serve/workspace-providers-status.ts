@@ -270,7 +270,7 @@ export function listWorkspacePreferenceModels(
 
 // 【補足】プロバイダー状態を組み立てる中核関数。2 つのモードがある:
 //   - 通常モード（collectPreferenceModel 無し）: authType ごとのモデル一覧と現在モデルを含む状態を返す。
-//   - 収集モード（collectPreferenceModel あり）: 各モデルの生成設定をコールバックへ渡すだけで、providers 一覧は作らない。
+//   - 収集モード（collectPreferenceModel あり）: 各モデルの生成設定をコールバックへ渡すだけで、providers 内のモデル一覧は作らない。
 // 主な手順:
 //   1. 設定を読み込む（loadedSettings が渡されなければ loadSettings。信頼されないワークスペースは設定・.env を省く）。
 //   2. 選択中の認証方式（設定 → 環境変数の順）と CLI 引数から生成設定を解決（resolveCliGenerationConfig）。
@@ -428,7 +428,8 @@ function buildWorkspaceProvidersStatus(
         reasoningSnapshot,
         reasoningRouteBaseUrl: model.registryBaseUrl ?? null,
       };
-      // 【補足】opaqueRoute: ACP のモデル ID が「ルート ID」形式（中身を直接表さない不透明な ID）かどうか。
+      // 【補足】opaqueRoute: ACP のモデル ID が「ルート ID」形式（ACP_ROUTE_ID_PREFIX = 'qwen-route:v1:' で始まる、
+      // 中身を直接表さない不透明な ID）かどうか。
       const opaqueRoute = modelId.startsWith(ACP_ROUTE_ID_PREFIX);
       // 【補足】収集モードでは、画像専用（visionOnly）モデルを除き、baseUrl を補完して
       // コールバックへ渡し、通常の一覧作成はスキップする（continue）。
@@ -563,7 +564,7 @@ function buildWorkspaceProvidersStatus(
 }
 
 // 【補足】settings.tools.approvalMode（ツール実行の承認モード）を正規化する。
-// 大文字小文字・'_' と '-' の違い・旧表記 'autoedit' を吸収し、未知の値はデバッグログを出して AUTO にフォールバックする。
+// 大文字小文字・'_' と '-' の違い・ハイフン無しの 'autoedit' を吸収し、未知の値はデバッグログを出して AUTO にフォールバックする。
 function resolveApprovalMode(settings: Settings): ApprovalMode {
   const value = settings.tools?.approvalMode;
   if (typeof value !== 'string') return ApprovalMode.AUTO;

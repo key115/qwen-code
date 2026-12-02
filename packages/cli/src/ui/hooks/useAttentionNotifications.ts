@@ -76,7 +76,8 @@ export const useAttentionNotifications = ({
   pendingToolCalls,
   backgroundApprovals,
 }: UseAttentionNotificationsOptions) => {
-  // 【補足】general.terminalBell が未設定なら通知を有効（true）とする。false なら一切の通知を出さない。
+  // 【補足】general.terminalBell が未設定なら通知を有効（true）とする。false ならデスクトップ通知・ベルを一切出さない
+  // （idle_prompt フックの発火はこの設定に関係なく行われる）。
   const terminalBellEnabled: boolean =
     (settings?.merged?.general?.terminalBell as boolean) ?? true;
   // Only 'task-complete' suppresses the per-approval notification; any other

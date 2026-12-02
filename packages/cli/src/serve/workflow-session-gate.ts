@@ -12,8 +12,11 @@ import type { ServeSessionSupportedCommandsStatus } from '@qwen-code/acp-bridge/
 // 保存済みワークフロー一覧）を取り除く（redact）ユーティリティ群。
 // - 呼び出し元: serve/routes/session.ts、serve/routes/sse-events.ts、
 //   serve/routes/standalone-sessions.ts、serve/acp-http/dispatch.ts。
-// - どの関数も入力を変更せず、変更が必要な場合だけ新しいオブジェクトを返す（不変更新）。
-//   変更不要なら元の参照をそのまま返すので、呼び出し側は `===` で変化有無を判定できる。
+// - どの関数も入力オブジェクトを書き換えず、新しいオブジェクトを作って返す（不変更新）。
+//   redactWorkflowMode* と redactWorkflowsFromAvailableCommandsEvent は除去対象が無ければ
+//   元の参照をそのまま返すので `===` で変化有無を判定できる（内部でもそれを利用している）。
+//   redactWorkflowsFromSupportedCommands と、再生配列を持つ場合の redactWorkflowsFromReplayArrays は
+//   常に新しいオブジェクトを返す。
 
 // The daemon's workspace trust verdict never reaches the ACP child's
 // workflow gate, so the daemon boundary redacts the surfaces itself with the

@@ -2042,7 +2042,7 @@ export function registerWorkspaceManagementRoutes(
           } else {
             await publishRuntime();
           }
-          // 【補足】新しいワークスペースの信頼状態をポリシーに合わせて再評価させる（server.ts が app.locals に設定）。
+          // 【補足】新しいワークスペースの信頼状態をポリシーに合わせて再評価させる（run-qwen-serve.ts が app.locals に設定）。
           // `void` を付けて Promise を待たずに投げっぱなしにし、失敗は catch で握りつぶす。
           const requestTrustReconcile = (
             req.app.locals as {

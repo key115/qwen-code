@@ -271,9 +271,10 @@ interface ParsedRequest {
 }
 
 // 【補足】shutdown と通常操作の順序を制御するゲート。状態遷移は running → draining → closed。
-// - shutdown 要求: 状態を draining にし、実行中の操作がすべて終わる（または 30 秒でタイムアウト）のを待ってから
-//   shutdown 本体を実行する。2 回目以降の shutdown は同じ Promise を返す（重複実行しない）。
-//   失敗したら running に戻して再試行できるようにする。
+// - shutdown 要求: 状態を draining にし、実行中の操作がすべて終わるのを待ってから shutdown 本体を実行する。
+//   30 秒以内に終わらなければ待機がタイムアウト例外になり、shutdown 本体は実行されずに失敗する。
+//   2 回目以降の shutdown は同じ Promise を返す（重複実行しない）。
+//   待機または本体が失敗したら running に戻し、shutdownPromise も消して再試行できるようにする。
 // - status / workerEvent / workerControl: draining 中でも通す（ワーカーの終了通知などが届かないと
 //   シャットダウン自体が進まないため）。【推測】
 // - その他の操作: running 以外なら拒否し、running なら active セットに登録して完了を追跡する。
@@ -323,7 +324,8 @@ class SupervisorOperationGate {
   }
 
   // 【補足】新しいストリームを開始してよいか。attachStream は running 中だけ、
-  // subscribe（イベント購読）は shutdown 中でも許可する（終了イベントを受け取れるように）。
+  // subscribe（イベント購読）は shutdown 中でも許可する（【推測】終了イベントを受け取れるように）。
+  // なお現状の respondToLine() は attachStream のときだけこのメソッドを呼んでいる。
   canStartStream(op: 'attachStream' | 'subscribe'): boolean {
     return this.state === 'running' || op === 'subscribe';
   }

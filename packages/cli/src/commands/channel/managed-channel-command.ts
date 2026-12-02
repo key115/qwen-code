@@ -46,8 +46,8 @@ export interface ManagedChannelArgs {
 /** The lifecycle surface every managed adapter exposes to the command. */
 // すべての管理対象アダプターがコマンドに提供するライフサイクル操作。
 // 【補足】Java のインターフェースに近いが、TypeScript は構造的型付け（structural typing）なので
-// implements を書かなくても同じ形のオブジェクトなら代入できる。generation は制御プレーンから
-// 割り当てられた世代番号【推測】で、接続前は undefined。
+// implements を書かなくても同じ形のオブジェクトなら代入できる。generation は制御プレーンが認めた
+// アカウント（登録）の世代番号（例: channel-email の managed-email-adapter.ts）で、接続前は undefined。
 export interface ManagedChannelRuntime {
   readonly generation: number | undefined;
   connect(): Promise<void>;

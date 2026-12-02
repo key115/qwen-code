@@ -9,8 +9,8 @@ import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 // 【補足】このファイルの役割: ビルド済み Web Shell（ブラウザ用 UI）の静的ファイル置き場を探す。
-// - 主な呼び出し元: serve/server.ts、serve/run-qwen-serve.ts、serve/web-shell-static.ts、
-//   serve/open-with-auth.ts、serve/managed-web-serve.ts。
+// - 主な呼び出し元: serve/run-qwen-serve.ts、serve/open-with-auth.ts、
+//   serve/managed-web-serve.ts、serve/managed-local-serve.ts（serve/web-shell-static.ts からも再エクスポート）。
 // - 見つからなければ undefined を返し、qwen serve は API のみのモードで動き続ける。
 
 // 【補足】esbuild バンドル時、分割されたコードは dist/chunks/ 配下に置かれる。

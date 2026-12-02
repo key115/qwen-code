@@ -1,4 +1,4 @@
-// 【補足】このファイルの役割: トランスクリプト上の「システムメッセージ」（role が system の行。
+// 【補足】このファイルの役割: トランスクリプト上の「システムメッセージ」（種類が 'system' のメッセージ。
 // variant は info/error/warning）を描画するコンポーネント。components/MessageItem.tsx から呼ばれる。
 // 1 つのコンポーネントが source（発生元）・data（構造化データ）・content（本文）を見て表示形式を振り分ける:
 // - バックグラウンドタスク結果の開始行、ターン途中で注入されたユーザーメッセージ、ESC による中断表示
@@ -448,7 +448,7 @@ export const SystemMessage = memo(function SystemMessage({
     return <div className={styles.flushMessage}>{tasksStatusCard}</div>;
   }
 
-  // 【補足】ゴール状況は新しい形式では data（source='goal'）、古い形式では content 文字列に入っている。
+  // 【補足】ゴール状況は source='goal' のときは data から、それ以外は content 文字列から復元する。
   const goalStatus =
     variant === 'info'
       ? source === 'goal'

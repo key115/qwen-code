@@ -1,3 +1,11 @@
+// 【補足】このファイルの役割: Web Shell サイドバーで「ワークスペースに属さない
+// セッション（standalone session）」の一覧を表示・操作する React コンポーネント。
+// - デーモン（daemon）の listStandaloneSessionsPage() をカーソル方式でページングして取得し、
+//   開く / 名前変更 / HTML エクスポート / アーカイブ / アーカイブ解除 / 削除 を提供する。
+// - 行の描画自体は呼び出し元が renderSession で渡す（描画ロジックの差し替え＝Render Props パターン）。
+// - 呼び出し元: packages/web-shell/client/components/sidebar/WebShellSidebar.tsx から
+//   archiveState="active"（通常一覧）と archiveState="archived"（アーカイブ画面）の 2 通りで使われる。
+// - デーモンが STANDALONE_SESSIONS_CAPABILITY（'standalone_sessions_v1'）を宣言していなければ何も描画しない。
 import {
   useCallback,
   useEffect,
@@ -46,6 +54,14 @@ import {
 import sidebarStyles from './WebShellSidebar.module.css';
 import workspaceStyles from './WorkspaceSection.module.css';
 
+// 【補足】Props の主な意味:
+// - sortBy: サーバー（デーモン）側で並べ替えるキー。未指定ならデーモンの既定順。
+// - clientSort: アーカイブ一覧のみ、取得済みデータをクライアント側で並べ替える方式。
+// - archiveState: 'active'（通常）か 'archived'（アーカイブ済み）のどちらの一覧か。
+// - refreshKey: 値が変わると再読み込みを要求する「再取得トリガー」用の数値。
+// - renderSession: 1 行分の UI を返す関数。options に各操作のコールバックを渡す。
+// - onStatusChange: 件数・読み込み中・エラーなどを親に通知する（親が見出しの件数表示などに使う）。
+// TypeScript の `?:` はオプショナルプロパティ（Java でいう null 許容の任意引数に近い）。
 interface StandaloneRecentsProps {
   sortBy?: 'updatedAt' | 'lastUserPromptAt';
   clientSort?: ArchivedSessionSort;
@@ -89,17 +105,23 @@ interface StandaloneRecentsProps {
   onNotice: (message: string) => void;
 }
 
+// 【補足】1 回のページ取得でデーモンに要求する件数。
 const PAGE_SIZE = 50;
+// 【補足】表示名。displayName が空ならセッション ID の先頭 8 文字で代用する。
 function sessionLabel(session: DaemonStandaloneSessionSummary): string {
   return session.displayName?.trim() || session.sessionId.slice(0, 8);
 }
 
+// 【補足】親セッションを持つ子セッション（サブエージェント等で派生したもの）を除外し、
+// トップレベルのセッションだけを一覧に出す。
 function withoutChildren(
   sessions: readonly DaemonStandaloneSessionSummary[],
 ): DaemonStandaloneSessionSummary[] {
   return sessions.filter((session) => !session.parentSessionId);
 }
 
+// 【補足】既存一覧の末尾に新しいページを連結する。ページング中に並び順が動くと
+// 同じ sessionId が別ページに再登場し得るため、既知 ID を Set で弾いて重複を防ぐ。
 function appendUnique(
   current: readonly DaemonStandaloneSessionSummary[],
   incoming: readonly DaemonStandaloneSessionSummary[],
@@ -111,6 +133,9 @@ function appendUnique(
   ];
 }
 
+// 【補足】エクスポート結果（文字列）をブラウザでファイルとしてダウンロードさせる。
+// 手順: 1) Blob を作り Object URL を発行 2) 一時的な <a download> を DOM に追加してクリック
+// 3) 要素を削除 4) finally で Object URL を解放（メモリリーク防止）。
 function downloadExport(result: {
   content: string;
   filename: string;
@@ -151,9 +176,15 @@ export function StandaloneRecents({
   onError,
   onNotice,
 }: StandaloneRecentsProps) {
+  // 【補足】daemon-react-sdk のフックから、ワークスペース（デーモンクライアントと機能一覧）、
+  // 現在の接続状態、応答ストリーミング状態を取得する。
   const workspace = useWorkspace();
   const connection = useConnection();
   const streamingState = useStreamingState();
+  // 【補足】useRef は再レンダーをまたいで値を保持する可変の箱（変更しても再描画されない）。
+  // ここでは「世代番号（generation）」で古い非同期処理の結果を捨てるために使う:
+  // 新しい load/open を始めるたびに番号を進め、await 後に番号が変わっていたら結果を無視する
+  // （AbortController の代わりに、後勝ちで競合状態（race condition）を防ぐ仕組み）。
   const previousStreamingStateRef = useRef(streamingState);
   const loadGenerationRef = useRef(0);
   const loadedRef = useRef(false);
@@ -165,22 +196,34 @@ export function StandaloneRecents({
   const [sessions, setSessions] = useState<DaemonStandaloneSessionSummary[]>(
     [],
   );
+  // 【補足】useCallback 内から最新の sessions を参照するため、毎レンダーで ref に写す
+  // （依存配列に sessions を入れずに済み、コールバックの再生成を避けられる）。
   const sessionsRef = useRef(sessions);
   sessionsRef.current = sessions;
+  // 【補足】次ページ取得用のカーソル。undefined なら続きのページは無い。
   const [cursor, setCursor] = useState<string>();
+  // 【補足】グループの開閉状態は localStorage に保存される（workspaceExpansion.ts）。
+  // active / archived で別キーにして独立に記憶する。
   const expansionId = `standalone:${archiveState}`;
   const [expanded, setExpanded] = useState(() =>
     readWorkspaceExpanded(expansionId),
   );
   const expandedRef = useRef(expanded);
   expandedRef.current = expanded;
+  // 【補足】active 一覧で実際に表示する行数。初期値はプレビュー件数（5 件）で、
+  // 「さらに表示」で SIDEBAR_SESSION_EXPAND_STEP（10 件）ずつ増える。
   const [visibleCount, setVisibleCount] = useState(
     SIDEBAR_SESSION_PREVIEW_LIMIT,
   );
   const [loading, setLoading] = useState(true);
   const [loadingMore, setLoadingMore] = useState(false);
+  // 【補足】一覧取得エラー。cursor があれば「追加ページの取得失敗」で、再試行は loadMore()、
+  // 無ければ一覧全体の取得失敗で、再試行は load(true) になる。
   const [loadError, setLoadError] = useState<{ cursor?: string }>();
+  // 【補足】操作中（名前変更・削除など）のセッション ID。同時に 1 件しか操作させない。
   const [busySessionId, setBusySessionId] = useState<string>();
+  // 【補足】セッション単位のエラー表示。kind='open' は開く処理の失敗、'action' は操作の失敗。
+  // retry に同じ処理をやり直すクロージャを持たせ、再試行ボタンから呼ぶ。
   const [sessionError, setSessionError] = useState<{
     sessionId: string;
     kind: 'open' | 'action';
@@ -192,11 +235,18 @@ export function StandaloneRecents({
   const [renameValue, setRenameValue] = useState('');
   const [deleteCandidate, setDeleteCandidate] =
     useState<DaemonStandaloneSessionSummary>();
+  // 【補足】デーモンがこの機能をサポートしているか。古いデーモンでは API が無いため、
+  // 機能フラグ（capability）で判定して未対応なら何もしない。`?.` は途中が null/undefined なら
+  // undefined を返すオプショナルチェーン。
   const supported =
     workspace.capabilities?.features?.includes(
       STANDALONE_SESSIONS_CAPABILITY,
     ) === true;
 
+  // 【補足】一覧を先頭から読み直す。
+  // preservePages=true の場合は「今読み込み済みの件数」に達するまで続きのページも取り直し、
+  // ユーザーが「すべて表示」で広げた範囲を再読み込み後も維持する。
+  // false（並び順変更時など）の場合は 1 ページ目だけ取得する。
   const load = useCallback(
     async (preservePages = false) => {
       if (!supported) return;
@@ -206,14 +256,19 @@ export function StandaloneRecents({
       setLoading(true);
       // A discarded page must not leave its cursor behind: it is bound to the
       // sort that produced it, and the daemon rejects it under another sort.
+      // 捨てたページのカーソルを残してはならない。カーソルはそれを生成した並び順に
+      // 紐づいており、別の並び順で使うとデーモンが拒否するため。
       if (!preservePages) setCursor(undefined);
       try {
         const targetCount = preservePages ? sessionsRef.current.length : 0;
+        // 【補足】`...(cond ? { sortBy } : {})` はスプレッド構文で、sortBy 指定時だけ
+        // プロパティを含める（undefined を明示的に送らないための書き方）。
         let page = await workspace.client.listStandaloneSessionsPage({
           archiveState,
           ...(sortBy !== undefined ? { sortBy } : {}),
           pageSize: PAGE_SIZE,
         });
+        // 【補足】待っている間に新しい load が始まっていたら、この結果は古いので捨てる。
         if (loadGenerationRef.current !== generation) return;
         let loaded = withoutChildren(page.sessions);
         while (page.nextCursor && loaded.length < targetCount) {
@@ -241,6 +296,9 @@ export function StandaloneRecents({
     [archiveState, sortBy, supported, workspace.client],
   );
 
+  // 【補足】現在のセッションが切り替わったら、前の「開く失敗」エラーは無意味なので消す。
+  // また、自分が開こうとしていたもの以外へ切り替わった場合は開く処理の世代を進め、
+  // 遅れて届いた失敗でエラー表示が出ないようにする。
   useEffect(() => {
     setSessionError((current) =>
       current?.kind === 'open' ? undefined : current,
@@ -249,6 +307,7 @@ export function StandaloneRecents({
       ++openGenerationRef.current;
   }, [currentSessionId]);
 
+  // 【補足】対象セッションの接続が完了（ready）したら、そのセッションの「開く失敗」表示を消す。
   useEffect(() => {
     if (currentSessionReady) {
       setSessionError((current) =>
@@ -259,6 +318,9 @@ export function StandaloneRecents({
     }
   }, [currentSessionId, currentSessionReady]);
 
+  // 【補足】読み込みの起動条件: 初回、refreshKey の変化、並び順の変化のいずれか。
+  // 並び順が変わったときは古いカーソルが使えないため 1 ページ目から（preservePages=false）、
+  // それ以外は読み込み済み範囲を保ったまま取り直す。
   const previousSortRef = useRef(sortBy);
   useEffect(() => {
     const refreshRequested = previousRefreshKeyRef.current !== refreshKey;
@@ -270,6 +332,8 @@ export function StandaloneRecents({
       void load(!sortChanged);
   }, [load, refreshKey, sortBy]);
 
+  // 【補足】standalone セッションでの応答（ストリーミング）が終わって idle に戻ったら、
+  // 更新日時や表示名が変わっている可能性があるので active 一覧を取り直す。
   useEffect(() => {
     const previous = previousStreamingStateRef.current;
     previousStreamingStateRef.current = streamingState;
@@ -283,6 +347,9 @@ export function StandaloneRecents({
     }
   }, [archiveState, connection.sessionContext?.kind, load, streamingState]);
 
+  // 【補足】検索語でのクライアント側フィルタと、アーカイブ一覧でのクライアント側並べ替え。
+  // useMemo は依存値が変わらない限り計算結果を再利用する（毎レンダーの再計算を避ける）。
+  // archived はタイトル以外も検索する matchesArchivedSearch、active は表示名と ID の部分一致。
   const query = searchQuery.trim().toLowerCase();
   const visibleSessions = useMemo(() => {
     const filtered = query
@@ -304,6 +371,7 @@ export function StandaloneRecents({
     return filtered;
   }, [archiveState, clientSort, query, sessions]);
 
+  // 【補足】件数や状態が変わるたびに親へ通知する（WebShellSidebar が件数表示や空表示の判定に使う）。
   const hasMore = Boolean(cursor);
   useEffect(() => {
     onStatusChange?.({
@@ -322,10 +390,13 @@ export function StandaloneRecents({
     visibleSessions.length,
   ]);
 
+  // 【補足】グループを折りたたんだら表示件数をプレビュー件数に戻す。
   useEffect(() => {
     if (!expanded) setVisibleCount(SIDEBAR_SESSION_PREVIEW_LIMIT);
   }, [expanded]);
 
+  // 【補足】現在のカーソルから次のページを 1 枚取得して末尾に追加する。
+  // 世代番号は「進めずに読むだけ」なので、途中で load() が始まればこの結果は捨てられる。
   const loadMore = useCallback(async () => {
     if (!cursor || loadingMore || loading) return;
     const generation = loadGenerationRef.current;
@@ -346,6 +417,14 @@ export function StandaloneRecents({
       // Skip the reveal if the group collapsed while the page was in flight —
       // the collapse reset already returned it to the preview, and writing a
       // reveal here would re-expand it on the next open. The data is kept.
+      //
+      // 日本語
+      // 取得したページは全件見えるようにする: 「表示件数 + ページ件数」ではなく、
+      // 読み込み済みの一覧全体 + 追加ページ分を表示する（表示件数がまだ一覧より
+      // 少ない場合、例えば 5 行プレビューのままの場合があるため）。
+      // ページ取得中にグループが折りたたまれた場合は表示拡大をしない。折りたたみ時に
+      // すでにプレビュー件数へ戻しており、ここで拡大すると次に開いたとき勝手に
+      // 広がってしまうため。データ自体は保持する。
       if (expandedRef.current) {
         setVisibleCount(
           (count) =>
@@ -364,6 +443,11 @@ export function StandaloneRecents({
     }
   }, [archiveState, sortBy, cursor, loading, loadingMore, workspace.client]);
 
+  // 【補足】セッション操作の共通ラッパー。成功なら true、失敗/実行不可なら false を返す。
+  // - 他の操作が進行中なら即 false（ref で同期的に判定し、二重クリックを防ぐ）。
+  // - 失敗がライター排他（writer fence: 別プロセス/タブがセッションを書き込み中など）による
+  //   ものなら、ダイアログを閉じて「再試行」付きのエラーを行に表示する。
+  // - それ以外のエラーは onError で親（トースト通知など）に任せる。
   const run = useCallback(
     async (
       sessionId: string,
@@ -408,6 +492,7 @@ export function StandaloneRecents({
     [onError, t],
   );
 
+  // 【補足】アーカイブ/解除/削除で現在の一覧から外れたセッションを取り除き、親に変更を通知する。
   const removeMutated = useCallback(
     (sessionId: string) => {
       setSessions((current) =>
@@ -418,6 +503,9 @@ export function StandaloneRecents({
     [onMutated],
   );
 
+  // 【補足】アーカイブ API は一括操作で、結果は ID ごとに archived / alreadyArchived /
+  // notFound / errors に振り分けられて返る。いずれかの「目的は達成済み」状態なら一覧から除き、
+  // errors に入っていればその内容を body に付けた Error を投げ、run() のエラー処理に渡す。
   const archiveSession = useCallback(
     async (session: DaemonStandaloneSessionSummary) => {
       await run(session.sessionId, async () => {
@@ -444,6 +532,7 @@ export function StandaloneRecents({
     [removeMutated, run, t, workspace.client],
   );
 
+  // 【補足】アーカイブ解除。archiveSession と同じ判定方式（unarchived / alreadyActive / notFound）。
   const unarchiveSession = useCallback(
     async (session: DaemonStandaloneSessionSummary) => {
       await run(session.sessionId, async () => {
@@ -470,6 +559,8 @@ export function StandaloneRecents({
     [removeMutated, run, t, workspace.client],
   );
 
+  // 【補足】削除。removed / notFound なら成功扱い。fileCleanupPending に含まれる場合は
+  // 一覧からは消えたがディスク上のファイル削除が後回しになったことを通知する。
   const deleteSession = useCallback(
     async (session: DaemonStandaloneSessionSummary): Promise<boolean> => {
       const succeeded = await run(session.sessionId, async () => {
@@ -498,6 +589,9 @@ export function StandaloneRecents({
     [onNotice, removeMutated, run, t, workspace.client],
   );
 
+  // 【補足】セッションを開く（実処理は親の onLoadSession）。失敗時は世代番号を確認し、
+  // その後に別の open が始まっていれば古い失敗として無視する。ライター排他による失敗は
+  // 呼び出し側で別途表示されるためここではエラーを出さない【推測】。
   const openSession = useCallback(
     async (sessionId: string) => {
       const generation = ++openGenerationRef.current;
@@ -526,6 +620,9 @@ export function StandaloneRecents({
     [onLoadSession],
   );
 
+  // 【補足】描画しない条件: 機能未対応 / 読み込み完了で 0 件かつエラー無し /
+  // （hideWhenSearchEmpty 指定時）検索結果が 0 件で続きも無い。
+  // なお React のフックは条件分岐より前に全部呼ぶ必要があるため、早期 return はここに置かれている。
   if (!supported) return null;
   if (
     !loadError &&
@@ -547,6 +644,7 @@ export function StandaloneRecents({
   ) {
     return null;
   }
+  // 【補足】件数制限（プレビュー表示）は active 一覧かつ検索していないときだけ適用する。
   const sessionsLimited =
     archiveState === 'active' &&
     !query &&
@@ -555,6 +653,8 @@ export function StandaloneRecents({
     ? visibleSessions.slice(0, visibleCount)
     : visibleSessions;
 
+  // 【補足】各行を呼び出し元の renderSession に描画させ、操作用コールバックを束ねて渡す。
+  // onArchive / onUnarchive は一覧の種類に応じてどちらか一方だけ渡す（もう一方は undefined）。
   const renderRows = () =>
     displayedSessions.map((session) => {
       const isCurrent = session.sessionId === currentSessionId;
@@ -589,6 +689,11 @@ export function StandaloneRecents({
       });
     });
 
+  // 【補足】UI 構成: 見出し（開閉ボタン、件数ラベル or 新規作成ボタン）→ セッション単位エラー →
+  // 一覧取得エラー（再試行付き）→ 行一覧・空表示・「さらに表示」・「すべて表示」（次ページ取得）。
+  // 名前変更ダイアログ（SessionRenameDialog）と削除確認ダイアログ（DialogShell）は section の外に置く。
+  // 開閉ボタンで event.detail > 0（マウスクリック）のときだけ blur するのは、
+  // キーボード操作時のフォーカスを維持するため【推測】。
   return (
     <>
       <section

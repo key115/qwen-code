@@ -1,3 +1,7 @@
+// 【補足】このファイルの役割: パンくずリスト（breadcrumb。「ホーム > フォルダ > ファイル」のような階層ナビゲーション）の
+// UI 部品群（shadcn/ui ベース）。nav > ol > li のセマンティックな構造と ARIA 属性でアクセシビリティを確保する。
+// 構成: Breadcrumb（nav）/ BreadcrumbList（ol）/ BreadcrumbItem（li）/ BreadcrumbLink（a）/
+// BreadcrumbPage（現在ページ）/ BreadcrumbSeparator（区切り記号）/ BreadcrumbEllipsis（省略記号）。
 import type * as React from 'react';
 import { Slot } from 'radix-ui';
 
@@ -38,6 +42,7 @@ function BreadcrumbItem({ className, ...props }: React.ComponentProps<'li'>) {
   );
 }
 
+// 【補足】asChild を指定すると <a> の代わりに子要素（例: ルーター用の Link コンポーネント）へ props をマージする。
 function BreadcrumbLink({
   asChild,
   className,
@@ -56,6 +61,8 @@ function BreadcrumbLink({
   );
 }
 
+// 【補足】現在ページを表す要素。リンクではないが aria-current="page" と aria-disabled で
+// 「現在地であり押せない」ことを支援技術に伝える。
 function BreadcrumbPage({ className, ...props }: React.ComponentProps<'span'>) {
   return (
     <span
@@ -69,6 +76,8 @@ function BreadcrumbPage({ className, ...props }: React.ComponentProps<'span'>) {
   );
 }
 
+// 【補足】区切り記号。children 未指定なら既定の「>」アイコン（ChevronRightIcon）を表示する。
+// role="presentation" と aria-hidden で装飾扱いにし、スクリーンリーダーに読ませない。
 function BreadcrumbSeparator({
   children,
   className,
@@ -87,6 +96,7 @@ function BreadcrumbSeparator({
   );
 }
 
+// 【補足】階層が長いときに中間を省略する「…」表示。視覚的には隠し、sr-only の "More" テキストのみ支援技術向けに残す。
 function BreadcrumbEllipsis({
   className,
   ...props

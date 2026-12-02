@@ -32,8 +32,9 @@ import { getInteractiveModSession } from './interactive-mod-session.js';
 // - ミドルウェアあり → core の executeModTool()（packages/core/src/mods/tool-execution.ts）に Mod を通させ、
 //   Mod が next() するたびに使い捨ての CoreToolScheduler で「実試行（native attempt）」を 1 回実行する。
 //   Mod が書き換えた最終応答を、元のリクエストに対する「論理的な完了」として上位へ返す。
-// 呼び出し元: packages/cli/src/ui/hooks/useReactToolScheduler.ts と
-// packages/cli/src/ui/opentui/live-session.ts（どちらも `new InteractiveModToolScheduler({...})`）。
+// 呼び出し元: packages/cli/src/ui/hooks/useReactToolScheduler.ts、
+// packages/cli/src/ui/opentui/live-session.ts、packages/cli/src/ui/commands/restoreCommand.ts
+// （いずれも `new InteractiveModToolScheduler({...})`）。
 
 // 【補足】上位（use-llm-stream.ts 等）に渡す「完了済みツール呼び出し」の型。
 // core の CompletedToolCall に加え、Mod が実ツールを実行せずに応答した場合などのために
@@ -98,8 +99,8 @@ const logger = createDebugLogger('INTERACTIVE_MOD_TOOLS');
 // 【補足】`ConstructorParameters<typeof X>[0]` は「X のコンストラクタの第 1 引数の型」を取り出すユーティリティ型。
 // Options はそれを土台に、完了・更新コールバックを Interactive 版の型に差し替え、
 // 入れ子ツールの放棄通知（onNestedToolsAbandoned）と実試行の観察（onNativeAttempt）を追加したもの。
-// onNativeAttempt には use-llm-stream.ts から interactive-mod-tool-observer.ts の
-// observeInteractiveModTool が渡される。
+// onNativeAttempt には use-llm-stream.ts（useReactToolScheduler 経由）や opentui/live-session.ts から
+// interactive-mod-tool-observer.ts の observeInteractiveModTool を呼ぶ関数が渡される。
 type NativeOptions = ConstructorParameters<typeof CoreToolScheduler>[0];
 type Options = Omit<
   NativeOptions,

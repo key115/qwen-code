@@ -248,7 +248,8 @@ export function HelpOverlay(props: {
   const layout = computeHelpWidthLayout(props.width);
   // 【補足】構成: 枠線付きの箱 → ヘッダー（"Qwen Code" + タブ。選択中のタブは背景色付き）→
   // 高さ上限付きのタブ本文 → ドキュメント URL のフッター → キー操作ヒント。
-  // タブの id はスクリーンリーダー向けに選択状態を示すためのもの。
+  // タブの id（'screen-reader-selected-tab' 等）は名前からしてスクリーンリーダー向けに
+  // 選択状態を示すためのもの【推測】。
   return (
     <box flexShrink={1} flexGrow={1}>
       <box

@@ -1,3 +1,10 @@
+// 【補足】このファイルの役割: モバイル（タッチ端末）でセッション行を長押し/「…」したときに下からせり上がる
+// アクションシート（ボトムシート。vaul ライブラリの Drawer を使用）。
+// - WebShellSidebar.tsx が描画し、表示するアクション一覧（ピン留め・名前変更・PR 紐付け・自動修正・グループ・
+//   アーカイブ・エクスポート・分割表示・削除）や実処理は props の actions / groupPicker で受け取る。
+// - 上部にセッション詳細（SessionDetailsTooltip.tsx の SessionDetailsContent を variant="sheet" で）を表示できる。
+// - 2 ページ構成: 'root'（アクション一覧）と 'group'（グループ/色の選択サブページ）。
+// - 名前変更・削除などダイアログを開くアクションは、シートが閉じきってから実行する（下の closeAndRun / finishClose）。
 import {
   useCallback,
   useEffect,
@@ -49,6 +56,11 @@ export type SessionActionSheetItemId =
   | 'split'
   | 'delete';
 
+// 【補足】アクション 1 件の定義。
+// - destructive: 削除など破壊的操作（下段に区切って赤字で表示）。
+// - opensDialog: 実行するとダイアログを開く（シートを閉じ終えてから onSelect を呼ぶ）。
+// - opensGroupSubpage: グループ選択サブページへ遷移する（groupPicker.onLoad の完了を待つ）。
+// - disabledTitle: 無効時の理由（ツールチップと、ボタン下の補足文として表示）。
 export interface SessionActionSheetItem {
   key?: string;
   id: SessionActionSheetItemId;
@@ -68,6 +80,8 @@ export interface SessionActionSheetGroupItem {
   color: DaemonSessionGroupColor;
 }
 
+// 【補足】グループ選択サブページ用のデータと操作。onLoad はグループ一覧の読み込みで、成功時 true を返す。
+// 「未分類」・プリセット色・ユーザー定義グループ・新規作成から選べる。
 export interface SessionActionSheetGroupPicker {
   loading: boolean;
   groups: readonly SessionActionSheetGroupItem[];
@@ -80,6 +94,8 @@ export interface SessionActionSheetGroupPicker {
   onCreateGroup: () => void;
 }
 
+// 【補足】returnFocusEl: シートを閉じたときにフォーカスを戻す要素（開いた元のボタン等）。
+// showDetails: 上部にセッション詳細を表示するか。readOnly: 詳細内の操作を無効化する（閲覧専用セッション等）。
 export interface SessionActionSheetProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
@@ -101,9 +117,15 @@ type SheetPage = 'root' | 'group';
 // Stay above `.mobileDrawer` (z-50) while open, then drop behind modal
 // dialogs (z-50) and release pointer events as soon as the closing animation
 // begins so handed-off rename/delete dialogs are immediately interactive.
+//
+// 日本語
+// 開いている間は `.mobileDrawer`（z-50）より上に置き、閉じるアニメーションが始まった時点で
+// モーダルダイアログ（z-50）の背後に下げてポインターイベントも解放する。こうすることで、
+// 引き継いだ名前変更/削除ダイアログをすぐに操作できるようにする。
 const ACTION_SHEET_Z_CLASS =
   'z-[calc(var(--web-shell-dialog-backdrop-z-index,50)+2)] data-[state=closed]:z-[calc(var(--web-shell-dialog-backdrop-z-index,50)-1)] data-[state=closed]:pointer-events-none';
 
+// 【補足】グループ色 → 色ドット用 CSS クラス。'#rrggbb' の任意色は custom クラス＋インラインスタイル（getGroupDotStyle）。
 function getGroupDotClass(color: DaemonSessionGroupColor): string | undefined {
   if (color.startsWith('#')) return styles.groupColorCustom;
   switch (color) {
@@ -130,6 +152,8 @@ function getGroupDotStyle(
   return color.startsWith('#') ? { backgroundColor: color } : undefined;
 }
 
+// 【補足】アクション ID ごとのアイコン。switch がユニオン型の全ケースを網羅しているため、
+// TypeScript は戻り値が常にあると判断できる（ケースを追加し忘れると型エラーで気づける）。
 function ActionIcon({ id }: { id: SessionActionSheetItemId }) {
   switch (id) {
     case 'pin':
@@ -179,6 +203,11 @@ export function SessionActionSheet({
   returnFocusEl,
 }: SessionActionSheetProps) {
   const { t } = useI18n();
+  // 【補足】主な ref の役割:
+  // - pendingCloseActionRef: シートが閉じきった後に実行する予約アクション（ダイアログを開く処理など）。
+  // - returnFocusOnCloseRef: 閉じたときにフォーカスを元の要素へ戻すか（シート外をタップして閉じた場合は戻さない）。
+  // - lastReturnFocusElRef: 開いた時点の returnFocusEl を記録したもの。
+  // - loadRequestRef: グループ読み込みリクエストの世代番号。古い（キャンセル扱いの）応答を無視するために使う。
   const [page, setPage] = useState<SheetPage>('root');
   const [loadingGroups, setLoadingGroups] = useState(false);
   const contentRef = useRef<HTMLDivElement | null>(null);
@@ -187,6 +216,9 @@ export function SessionActionSheet({
   const lastReturnFocusElRef = useRef<HTMLElement | null>(null);
   const loadRequestRef = useRef(0);
 
+  // 【補足】閉じ終わったときの後処理。予約アクションがあればそれを実行し（フォーカスはダイアログ側に任せる）、
+  // 無ければ元の要素へフォーカスを戻す（要素がまだ DOM に接続されている場合のみ）。
+  // onCloseAutoFocus と下の effect の両方から呼ばれ得るが、ref を先に null にするので二重実行されない。
   const finishClose = useCallback(() => {
     const action = pendingCloseActionRef.current;
     const focusTarget = lastReturnFocusElRef.current;
@@ -201,6 +233,9 @@ export function SessionActionSheet({
     }
   }, []);
 
+  // 【補足】開閉の監視。開いたらフォーカス復帰の設定を初期化し、閉じたら読み込み中のリクエストを無効化して
+  // ルートページへ戻す。onCloseAutoFocus が発火しなかった場合（シートごと非表示になった等）に備え、
+  // setTimeout(0) で finishClose を呼ぶ保険を張る【推測】。
   useEffect(() => {
     if (open) {
       returnFocusOnCloseRef.current = true;
@@ -217,6 +252,8 @@ export function SessionActionSheet({
     return undefined;
   }, [finishClose, open, returnFocusEl]);
 
+  // 【補足】グループサブページへ切り替わったら、次の描画フレーム（requestAnimationFrame）で最初の選択肢へフォーカスする。
+  // DOM が描画される前に querySelector しても要素が無いため、1 フレーム待つ。
   useEffect(() => {
     if (!open || page !== 'group') return;
     const raf = window.requestAnimationFrame(() => {
@@ -228,12 +265,14 @@ export function SessionActionSheet({
     return () => window.cancelAnimationFrame(raf);
   }, [open, page]);
 
+  // 【補足】対象セッションが変わったら、読み込み中リクエストを無効化してルートページに戻す。
   useEffect(() => {
     loadRequestRef.current += 1;
     setPage('root');
     setLoadingGroups(false);
   }, [session?.sessionId]);
 
+  // 【補足】アクションを予約してからシートを閉じる。実行は finishClose（閉じ終わり）で行われる。
   const closeAndRun = useCallback(
     (action: () => void) => {
       pendingCloseActionRef.current = action;
@@ -254,6 +293,11 @@ export function SessionActionSheet({
     [onOpenChange],
   );
 
+  // 【補足】アクション選択時の分岐:
+  // 1. 無効なら何もしない。
+  // 2. グループサブページ: 世代番号を発行して onLoad を待ち、最新の要求で成功した場合だけ 'group' ページへ。
+  // 3. ダイアログを開くもの: 閉じ終わってから実行（closeAndRun）。
+  // 4. それ以外: シートを閉じて即実行。
   const handleActionClick = (item: SessionActionSheetItem) => {
     if (item.disabled) return;
     if (item.opensGroupSubpage && groupPicker) {
@@ -281,6 +325,7 @@ export function SessionActionSheet({
     item.onSelect();
   };
 
+  // 【補足】通常操作と破壊的操作を分けて表示する。ungroupedSelected: 現在グループにも色にも属していないか。
   const standardActions = actions.filter((item) => !item.destructive);
   const destructiveActions = actions.filter((item) => item.destructive);
   const ungroupedSelected =
@@ -288,6 +333,15 @@ export function SessionActionSheet({
     groupPicker.selectedGroupId === null &&
     groupPicker.selectedColor === null;
 
+  // 【補足】描画構成:
+  // - Drawer は open かつ session がある場合だけ開く。onClick/onDoubleClick の stopPropagation で背後の行に伝播させない。
+  // - onOpenAutoFocus ではシート本体にフォーカスし（最初のボタンに自動フォーカスしない）、
+  //   シート外を触って閉じた場合（onPointerDownOutside / onInteractOutside）はフォーカスを戻さない。
+  // - ヘッダー: サブページなら戻るボタン、タイトル、閉じるボタン。
+  // - 'root' ページ: 詳細表示、通常アクション（グループ読み込み中はグループ項目も無効化）、区切り線、破壊的アクション。
+  // - 'group' ページ: 未分類・プリセット色・ユーザー定義グループ（ARIA の menuitemradio）と「グループを作成」。
+  //   グループ作成はダイアログを開くため closeAndRun 経由。
+  // - スクロール領域の data-vaul-no-drag は、中身のスクロールでシートがドラッグ（閉じる操作）されないようにする指定。
   return (
     <Drawer
       open={open && session !== null}
@@ -302,6 +356,8 @@ export function SessionActionSheet({
         overlayProps={{ className: ACTION_SHEET_Z_CLASS }}
         // Override vaul's runtime-injected unlayered `[data-vaul-drawer]{touch-action:none}`
         // so native vertical touch scrolling works inside the sheet on iOS/Android.
+        // vaul が実行時に注入するレイヤー外の `[data-vaul-drawer]{touch-action:none}` を上書きし、
+        // iOS/Android でシート内のネイティブな縦タッチスクロールが効くようにする。
         style={{ touchAction: 'pan-y' }}
         className={`${ACTION_SHEET_Z_CLASS} max-h-[85dvh] pb-[max(1rem,env(safe-area-inset-bottom))] outline-none sm:mx-auto sm:max-w-md sm:rounded-t-2xl`}
         onClick={(event) => event.stopPropagation()}

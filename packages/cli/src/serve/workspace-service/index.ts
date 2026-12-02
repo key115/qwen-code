@@ -563,8 +563,9 @@ export function createDaemonWorkspaceService(
       lastWorkspaceSkillsReadStartedAt = startedAt;
       // A foreground read needs an observation. Let ACP's configured timeout
       // run before local enumeration, even when either takes more than 5s.
-      // フォアグラウンドの読み取りには観測結果が必要。ACP 側の設定済みタイムアウトや
-      // ローカル列挙が 5 秒を超えても、ローカル列挙の前に ACP のタイムアウトを最後まで走らせる。
+      // フォアグラウンドの読み取りには観測結果が必要。ACP 側で設定されたタイムアウトを
+      // ローカル列挙に移る前に最後まで待つ。ACP とローカル列挙のどちらかが 5 秒を超える場合でも同様。
+      // 【補足】そのため下では、バックグラウンド時（スナップショットあり）だけ 5 秒の withTimeout を付ける。
       const background = lastWorkspaceSkillsStatus !== undefined;
       const observation = Promise.resolve()
         .then(() => readWorkspaceSkillsStatus())

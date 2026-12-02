@@ -26,8 +26,21 @@ import {
   SessionStartSource,
 } from './types.js';
 
+// 【補足】このファイルの役割: 管理フック配送（managed hook dispatch）の単体テスト。
+// HookSystem（hookSystem.ts）のコンストラクタ第 2 引数に ManagedHookDispatcher（hookEventHandler.ts で定義）を
+// 渡すと、フックはローカルの設定ファイルや HookRunner では実行されず、すべて dispatcher.execute() に委譲される。
+// 実運用ではホスト型サーバー（packages/cli/src/serve/hosted-harness-model.ts）がこの dispatcher を渡す。
+// ここでは次を検証する:
+//   - 全イベント種別がネイティブと同じ入力形式で dispatcher に渡り、ローカルランナーは呼ばれない
+//   - ローカルのフックカタログ（設定ファイル）を読み込まない
+//   - updatedInput の扱いや失敗の伝播がローカルフックと同じ意味論になる
+
+// 【補足】spyOn で書き換えたプロトタイプメソッドをテストごとに元へ戻す。
 afterEach(() => vi.restoreAllMocks());
 
+// 【補足】イベント名 → 「そのイベントを HookEventHandler の fire* メソッドで発火する関数」の対応表。
+// Record<HookEventName, ...> 型なので、HookEventName に新しいイベントが追加されたのに表へ追加し忘れると
+// 型エラーになり、全イベントの網羅が型レベルで保証される（Java の EnumMap + 網羅チェックに近い）。
 const calls: Record<
   HookEventName,
   (handler: HookEventHandler) => Promise<unknown>
@@ -98,6 +111,9 @@ const calls: Record<
   FileChanged: (h) => h.fireFileChangedEvent('/workspace/notes.md', 'change'),
 };
 
+// 【補足】テスト用の HookSystem を組み立てる。Config は必要なゲッターだけを持つスタブ、
+// dispatcher の execute は固定の集約結果 output（continue: false）を返すモック、
+// hasHooksForEvent は既定で true（全イベントにフックがある扱い）。
 function fixture() {
   const config = {
     getSessionId: () => 'session-1',
@@ -125,6 +141,8 @@ function fixture() {
 }
 
 describe('Managed native Hook dispatch', () => {
+  // 【補足】メッセージプロバイダーが返す会話履歴が、dispatcher へ渡す時点のスナップショット（複製）として
+  // 入力に含まれることを検証。後で元の配列を書き換えても、既に渡した入力には影響しない（参照共有しない）。
   it('preserves the native function messages provider as an immutable dispatch snapshot', async () => {
     const { system, execute } = fixture();
     const messages = [{ role: 'user', parts: [{ text: 'this Session only' }] }];
@@ -137,6 +155,9 @@ describe('Managed native Hook dispatch', () => {
     });
   });
 
+  // 【補足】全イベント種別について、共通フィールド（session_id / cwd / hook_event_name）付きの入力で
+  // dispatcher.execute が呼ばれ、その結果がそのまま返り、ローカルの HookRunner（並列/逐次実行）は
+  // 一切呼ばれないことを検証する。
   it.each(Object.values(HookEventName))(
     'forwards %s with native inputs and never invokes local runners',
     async (event) => {
@@ -163,6 +184,8 @@ describe('Managed native Hook dispatch', () => {
     },
   );
 
+  // 【補足】管理モードでは initialize()/reload() してもローカル設定のフック登録（HookRegistry）を読み込まないこと、
+  // および dispatcher がフック無しと答えたイベントは発火自体を抑止することを検証。
   it('never loads ambient catalogs and suppresses unmanaged event producers', async () => {
     const initialize = vi.spyOn(HookRegistry.prototype, 'initialize');
     const reload = vi.spyOn(HookRegistry.prototype, 'reloadConfiguredHooks');
@@ -189,6 +212,10 @@ describe('Managed native Hook dispatch', () => {
       expect.objectContaining({ shouldProceed: false, blockType: 'denied' }),
     ],
   ])('%s like a local hook', async (_label, updatedInput, expected) => {
+    // 【補足】PreToolUse の updatedInput（ツール入力の書き換え）が、ローカルフックと同じ規則で処理されることを検証。
+    // オブジェクトなら入力を置き換えて続行、配列などオブジェクト以外なら拒否（denied）になる。
+    // firePreToolUseHook（core/toolHookTriggers.ts）は MessageBus 経由でフックを呼ぶため、
+    // bus.request のモック内で実際に system.firePreToolUseEvent を呼んで結果を返している。
     const { system, execute } = fixture();
     execute.mockResolvedValue({
       success: true,
@@ -222,6 +249,8 @@ describe('Managed native Hook dispatch', () => {
     ).toEqual(expected);
   });
 
+  // 【補足】dispatcher の失敗（復旧が必要な状態など）を成功扱いに変換して握りつぶさず、例外として伝播することを検証。
+  // 管理側の判断が権威（authoritative）なので、黙って続行すると管理ポリシーを迂回できてしまうため。
   it('propagates authoritative recovery failures instead of converting them into success', async () => {
     const { system, execute } = fixture();
     execute.mockRejectedValue(new Error('Hook recovery required'));

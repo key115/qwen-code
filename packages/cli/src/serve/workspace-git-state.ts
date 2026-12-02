@@ -165,7 +165,8 @@ export class WorkspaceGitState {
   ): Promise<WorkspaceGitStatus> {
     const entry = await this.getOrCreateEntry(workspaceCwd, bridge);
     // 【補足】`void promise` は「待たずに投げっぱなしにする（fire-and-forget）」ことを明示する書き方。
-    // ESLint の no-floating-promises を満たすために使われる。
+    // 【推測】結果を意図的に待たないことを読み手に示す慣習（このリポジトリの eslint.config.js では
+    // no-floating-promises は有効化されていない）。
     if (opts?.wait) {
       await this.startRefresh(workspaceCwd, entry, bridge, true);
     } else {
@@ -188,7 +189,9 @@ export class WorkspaceGitState {
     this.entries.clear();
   }
 
-  // 【補足】特定ワークスペースの登録解除時に呼ばれ（server.ts）、そのワークスペースのキャッシュと監視だけを破棄する。
+  // 【補足】特定ワークスペースのキャッシュと監視だけを破棄する。server.ts で
+  // app.locals.stopWorkspaceGitStateForWorkspace として登録され、run-qwen-serve.ts のランタイム停止（drain）処理
+  // （daemon_shutdown 以外の理由のとき）から呼ばれる。
   disposeWorkspace(workspaceCwd: string): void {
     const pending = this.entries.get(workspaceCwd);
     if (!pending) return;
@@ -357,8 +360,8 @@ export class WorkspaceGitState {
     return pending;
   }
 
-  // 【補足】エントリを新規作成する: 現在のブランチ名を解決し、watchRepoBranch で .git の変化を監視する。
-  // ブランチが変わるとコールバックが呼ばれ、refresh() で再解決して差分があれば `git_branch_changed` を配信する。
+  // 【補足】エントリを新規作成する: 現在のブランチ名を解決し、watchRepoBranch で .git/logs/HEAD（reflog）の変化を監視する。
+  // HEAD が動くとコールバックが呼ばれ、refresh() で再解決して差分があれば `git_branch_changed` を配信する。
   // watchRepoBranch が返す解除関数を entry.dispose に保存し、dispose 時に監視を止める。
   private async createEntry(
     workspaceCwd: string,

@@ -235,7 +235,7 @@ function resolveTarget(
 }
 
 // 【補足】追加用のパスを検証する。空でない文字列で、NUL 文字（`\0`）を含まず、絶対パスであること。
-// NUL 文字はファイルシステム API でパスを途中で切り詰める攻撃に使われ得るため拒否する。
+// 【推測】NUL 文字はファイルシステム API でパスを途中で切り詰める攻撃に使われ得るため、早めに拒否している。
 function readAbsolutePath(value: unknown): string | null {
   if (
     typeof value !== 'string' ||

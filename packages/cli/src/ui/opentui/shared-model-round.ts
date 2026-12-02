@@ -181,9 +181,10 @@ export function sharedModelRound(
             offered = { event, take, refuse };
             wake?.();
           }),
-        // 【補足】ラウンド終了時: 呼び出し一覧と停止理由を result に保存。停止理由があるか呼び出しが無ければ
-        // そのまま終了、ターンが実行器を渡さなかった（undefined）か既に終わっていれば 'surface_ended' で打ち切り、
-        // そうでなければ beforeBatch() を呼んでバッチ実行へ進む。
+        // 【補足】ラウンド終了時: ターン側が既に読むのをやめていれば（consumer が中断済み）'surface_ended' で打ち切る。
+        // そうでなければ呼び出し一覧と停止理由を result に保存し、停止理由があるか呼び出しが無ければそのまま終了。
+        // ターンが実行器を渡さなかった（undefined）かループの実行が既に終了していれば 'surface_ended' で打ち切り、
+        // それ以外は beforeBatch() を呼んでバッチ実行へ進む。
         onRoundEnd: async (_round, model) => {
           if (consumer?.signal.aborted) return 'surface_ended';
           result = {
@@ -198,7 +199,7 @@ export function sharedModelRound(
           return undefined;
         },
         // 【補足】実行（executed）以外の結果（replayed/skipped/duplicate）だけを answered に積む。
-        // 実行されたものはターン側の実行器が自分で把握しているため。
+        // 【推測】実行されたものはターン側の実行器が自分で把握しているため。
         onToolResult: ({ request, response, origin }) => {
           if (origin !== 'executed') answered.push({ request, response });
         },

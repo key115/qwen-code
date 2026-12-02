@@ -33,16 +33,32 @@
 // inside host template literals, so a backtick would end one and a `${` would
 // splice host state into the script. String concatenation instead,
 // deliberately.
-// 全担当者または選んだグループをワークフロースクリプトにする。
-// スクリプトのうち、起動ループ、集計、失敗時の中止判定を持つ FAN_OUT_BODY は固定し、buildReviewWorkflowScript がその前に CLI の算出した担当者一覧、ワークツリー指定、サブエージェントの型という 3 つのリテラルを加える。
-// 変わるのはデータだけなので、実際の不具合が起こりうるロジックをテストで実行できる。
-// Workflow の args は文字列化していないインライン JSON に限られ、vm サンドボックスのグローバルは agent、parallel、pipeline、phase、log、console、args、budget、workflow などで、ファイルを開くものがない。
-// args で一覧を渡すと、モデルがツール呼び出しに全体を書き直す必要がある。
-// スクリプトに入れればパスを 1 つ渡すだけでよい。
-// workflow-sandbox.ts の制約として、meta は最初の文に純粋なリテラルで記述する。
-// 再開時の再現性のため Date.now()、Math.random()、new Date() は例外となる。
-// parallel() は後で呼び出せる関数を受け取り、1 件の失敗を該当要素の null として返す。
-// 本文のソース自体をホスト側のテンプレートリテラルに格納するので、本文中ではバッククォートやホスト側の補間開始を生じさせず、意図的に文字列連結を使う。
+//
+// 日本語
+// レビューの担当者一覧（roster）、または選んだウェーブ（wave）をワークフロースクリプトにする。
+//
+// スクリプトは 2 つの部分から成り、変わるのは片方だけである。FAN_OUT_BODY は固定の定数
+// （起動ループ、集計、失敗時に中止する fail-closed のガード）で、buildReviewWorkflowScript は
+// その前に 3 つのリテラル（CLI が算出した担当者一覧、ワークツリーの固定先、サブエージェントの型）を
+// 差し込む。生成されるのはロジックではなくデータだけなので、誤りうる部分はテストで実行できる部分になる。
+//
+// 担当者一覧を args で渡さずスクリプトに埋め込む理由: Workflow ツールは args をインライン JSON
+// （「文字列化した値ではなく実際の JSON を渡す」）として受け取り、vm サンドボックスにはファイルシステムがない。
+// グローバルは agent、parallel、pipeline、phase、log、console、args、budget、workflow で、
+// ファイルを開けるものはない。そのため args で渡す一覧は、モデルがツール呼び出しに打ち直す必要があり、
+// それこそがこの変更全体で取り除こうとしている失敗である。埋め込めば、モデルの呼び出しはパス 1 つだけで
+// ペイロードを持たない。
+//
+// 守るべきサンドボックスの制約（workflow-sandbox.ts）:
+//   - meta は最初の文で、純粋なリテラルでなければならない。
+//   - Date.now() / Math.random() / new Date() は例外を投げる。再開時に再実行（replay）できるよう、
+//     スクリプトは決定的（deterministic）であるため。
+//   - parallel() はサンク（thunk、引数なしで後から呼ぶ関数）を受け取り、起動の失敗を reject せず
+//     その要素を null にして返す。
+//
+// 下の本文ではテンプレートリテラルを使わない。このファイルはスクリプトのソースをホスト側の
+// テンプレートリテラルに格納しているため、バッククォートがあればそこでリテラルが終わり、`${` があれば
+// ホスト側の状態がスクリプトに差し込まれてしまう。そのため意図的に文字列連結を使う。
 
 import { REVIEW_BUILTIN_SUBAGENT_TYPE } from '@qwen-code/qwen-code-core';
 
@@ -50,7 +66,8 @@ import { REVIEW_BUILTIN_SUBAGENT_TYPE } from '@qwen-code/qwen-code-core';
 // が呼ぶ buildReviewWorkflowScript() を提供し、レビュー用サブエージェントを一斉起動する
 // Workflow ツール用の JavaScript スクリプト文字列を生成する。
 // 生成物は「データ部（meta / AGENTS / WORKING_DIR / AGENT_TYPE の各リテラル）＋固定の FAN_OUT_BODY」。
-// 担当者の分割は packages/cli/src/commands/review/lib/workflow-batch.ts が WorkflowAgentSpec を使って行う。
+// バッチ単位の担当者選択（マニフェストの作成・検証）は packages/cli/src/commands/review/lib/workflow-batch.ts が
+// 扱い、readWorkflowBatches() が WorkflowAgentSpec の配列を返す。
 // 注意: FAN_OUT_BODY は「文字列」であり、その中の `//` コメントは生成スクリプトの一部
 // （実行時の値）なので、このファイルの日本語化の対象外として手を加えていない。
 

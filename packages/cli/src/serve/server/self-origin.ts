@@ -30,7 +30,7 @@ import type { ListenerScopedCredentials } from '../local-control/credentials.js'
 //   4. 一致し、かつ URL として正規形なら「同一オリジン候補」。
 //   5. 事前認証不要の Web Shell 静的資産やペアリング交換は即許可、それ以外は bearerAuth で認証し、
 //      成功したときだけ allow()（Origin を削除して next()）を呼ぶ。
-// Host ヘッダーは信頼できる値として扱い、X-Forwarded-* などの転送ヘッダーは使わない。
+// 比較に使うのは Host ヘッダーだけで、X-Forwarded-* などの転送ヘッダーは使わない。
 export function installRemoteSelfOriginMiddleware(
   app: Application,
   bind: string,

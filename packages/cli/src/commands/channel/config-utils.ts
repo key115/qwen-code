@@ -1,9 +1,11 @@
 // 【補足】このファイルの役割: settings.json の `channels.<name>` に書かれた生の設定（unknown 型の JSON）を
 // 検証・正規化し、チャネル実装（@qwen-code/channel-base の ChannelBase と各アダプター）が使う
 // ChannelConfig に変換する。主な処理は parseChannelConfig()。
-//   - 呼び出し元: start.ts（qwen channel start）、runtime.ts（daemon-worker 等のランタイム構築）、
-//     packages/cli/src/serve/channel-settings-store.ts（Web UI 等からの設定保存時の検証）、
-//     packages/cli/src/serve/server.ts（webhook 設定の寛容な読み込み）
+//   - parseChannelConfig の呼び出し元: start.ts（qwen channel start）、runtime.ts（daemon-worker 等のランタイム構築）
+//   - 個別のヘルパーの利用元: packages/cli/src/serve/channel-settings-store.ts（設定保存時の検証で
+//     multiSessionCompatibilityError / effectiveSessionScope / parseMessageRoutingConfig /
+//     parseSessionRotationConfig を使う）、packages/cli/src/serve/server.ts
+//     （parseChannelWebhookConfigLenient による webhook 設定の寛容な読み込み）
 //   - "$VAR" 形式の値を環境変数で展開する（"$$" で始まればリテラルの "$" としてエスケープ）。
 //   - 設定ミスは「起動時に」分かりやすいエラーで止めるのが一貫した方針。黙って既定値にすると
 //     アクセス範囲が広がる（セキュリティ上の問題）か、実行時に不可解なエラーになるため。
@@ -136,8 +138,8 @@ interface MultiSessionCompatibilityConfig {
 }
 
 // 【補足】multiSession が有効なときに矛盾する設定があれば、そのエラーメッセージを返す（問題なければ undefined）。
-// 例外ではなく文字列を返すのは、呼び出し側（パーサー/設定ストア）がエラーの扱い方を選べるようにするため。
-// 禁止される組み合わせ: sessionRotation、sessionScope が user 以外、groupHistoryLimit（全体/グループ別）、webhooks。
+// 例外ではなく文字列を返すのは、呼び出し側（パーサー/設定ストア）がエラーの扱い方を選べるようにするため【推測】。
+// 禁止される組み合わせ: sessionRotation、sessionScope が user 以外、0 以外の groupHistoryLimit（全体/グループ別）、webhooks。
 export function multiSessionCompatibilityError(
   name: string,
   config: MultiSessionCompatibilityConfig,
@@ -725,8 +727,10 @@ export function effectiveSessionScope(
 //   2. プラグインの必須フィールドを検証し、文字列なら環境変数を展開
 //   3. token / clientId / clientSecret と各種 boolean フラグを検証
 //   4. セッションスコープ・ローテーション・groups・webhooks を解析し、multiSession との互換性を確認
-//   5. 既定値を補って ChannelConfig を返す（senderPolicy='allowlist'（非推奨。privatePolicy の代替読み取り用）, groupPolicy='disabled',
-//      dmPolicy='open' など。既定で「知らない人のメッセージは受け付けない」安全側に倒している）
+//   5. 既定値を補って ChannelConfig を返す。privatePolicy は channel-base の resolvePrivatePolicy で
+//      privatePolicy > dmPolicy='disabled' > senderPolicy > 'allowlist' の順に決まり、groupPolicy の既定は 'disabled'。
+//      つまり DM もグループも既定では「知らない人のメッセージは受け付けない」安全側に倒している。
+//      （senderPolicy='allowlist' と dmPolicy='open' の既定値も補うが、これらは非推奨の旧フィールド）
 // async なのはプラグインを動的 import で遅延読み込みするため。
 // 戻り値型 `ChannelConfig & Record<string, unknown>` は交差型（intersection type）で、
 // 既知のフィールドに加えプラグイン固有の任意フィールドも保持することを表す。

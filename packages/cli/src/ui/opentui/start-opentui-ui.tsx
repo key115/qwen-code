@@ -836,8 +836,9 @@ export async function startOpenTuiUI(
     await runtime.writeRuntimeSidecar();
     runtime.startPressureMonitor();
 
-    // 【補足】ランタイム: 外部ツールが PID からセッション ID 等を逆引きするための runtime.json サイドカーの書き出しと、メモリ逼迫の定期監視。
-    // 再開セッションがあれば初期化完了を待ってから読み直す（初期化で内容が確定するため）。
+    // 【補足】上の 3 行はランタイム生成、外部ツールが PID からセッション ID 等を逆引きするための runtime.json
+    // サイドカーの書き出し、メモリ逼迫の定期監視の開始。
+    // 下では、再開セッションがあれば初期化完了を待ってから読み直す（【推測】初期化中に内容が更新され得るため）。
     let resumedSession = config.getResumedSessionData();
     if (resumedSession) {
       await initialization;

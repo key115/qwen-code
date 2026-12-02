@@ -364,7 +364,7 @@ const BIDI_CONTROL = /\p{Bidi_Control}/gu;
 // 入り得る（`&#8203;`, `&#12;`）。散文に残すと、GitHub が連結して表示するマーカー句（`layerwalked`）をくっつけたり、
 // ID と後続テキストの間に不可視のくさびを入れたりする。削除して再構成を人間の見るものにする（本当の区切りの
 // 直前のくさびなら、受領は正しいまま残る）。双方向制御文字も `\p{Cf}` だが、上の番兵置換で既に置き換え済み。
-// 【補足】次の行末の eslint-disable-line は制御文字・結合文字を含む文字クラスへの警告を抑止している。
+// 【補足】下の正規表現リテラル行の行末にある eslint-disable-line は、制御文字・結合文字を含む文字クラスへの警告を抑止している。
 const INVISIBLE_FORMAT =
   /[\p{Cf}\p{Variation_Selector}\u000B\u034F\u000C\u2028\u2029]/gu; // eslint-disable-line no-control-regex, no-misleading-character-class
 

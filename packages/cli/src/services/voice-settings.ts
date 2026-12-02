@@ -53,10 +53,11 @@ export function readVoiceLanguage(settings: LoadedSettings): string {
   return language.trim();
 }
 
-// 【補足】音声の有効/無効を書き込むべき設定スコープを決める。
+// 【補足】音声設定（general.voice.enabled / mode / language）を書き込むべき設定スコープを決める
+// （services/voice-service.ts の buildWorkspaceVoiceSettingsWrites() などから呼ばれる）。
 // ワークスペースが信頼済み（trusted）で、かつワークスペース設定に voice.enabled が既に boolean で
 // 書かれている場合のみ Workspace スコープ、それ以外は User スコープ（~/.qwen/settings.json）。
-// 未信頼のワークスペース設定には書き込まないのはセキュリティ上の配慮。
+// 未信頼のワークスペース設定には書き込まないのはセキュリティ上の配慮【推測】。
 // `workspaceTrusted = settings.isTrusted === true` はデフォルト引数で、前の引数を参照できる。
 export function getVoiceSettingsScope(
   settings: {

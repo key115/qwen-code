@@ -335,6 +335,7 @@ export const DEFAULT_ROWS = 24;
 
 /** Bounds that keep a typo from asking tmux for a 0x0 or 9999x9999 pane. */
 // タイプミスで tmux に 0x0 や 9999x9999 のペインを要求しないための範囲チェック。
+// 【補足】許容範囲は --cols が 20〜500、--rows が 5〜200（いずれも整数）。
 // 【補足】戻り値の型 `{ ok: true } | { ok: false; reason: string }` は判別可能なユニオン型（discriminated union）。
 // 呼び出し側は `ok` を見れば reason の有無が型レベルで確定する（Java の sealed interface + record に近い）。
 export function validGeometry(
@@ -471,7 +472,7 @@ export interface CaptureManifest {
   /** Never `none`: a refused capture writes no manifest at all — `none` is
    * the rung a VERDICT stands on when there is no manifest to cite. */
   // `none` にはならない。拒否されたキャプチャはマニフェストを書かないので、`none` は引用するマニフェストが無いときに
-  // 「判定」が立つ段である。【補足】`Exclude<A, B>` は ユニオン型 A から B を取り除くユーティリティ型。
+  // 「判定」が立つ段である。【補足】`Exclude<A, B>` はユニオン型 A から B を取り除くユーティリティ型。
   evidence: Exclude<CaptureEvidence, 'none'>;
   /** Why the ladder stopped where it did (freeze missing, timeout, …). */
   // 段階がそこで止まった理由（freeze が無い、タイムアウト、…）。

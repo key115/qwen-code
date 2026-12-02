@@ -143,7 +143,8 @@ export function useAgentStreamingState(
   // ── Derived state ──
   // （導出状態）
   // 【補足】承認待ちのツールがあれば WaitingForConfirmation を最優先し、実行中・初期化中なら Responding、
-  // それ以外は Idle。入力は Idle か Responding のときで、かつ終了状態（完了・失敗・キャンセル等）でなければ受け付ける。
+  // それ以外は Idle。入力は Idle か Responding のときで、かつ status が取得でき（エージェントが存在し）、
+  // 終了状態（isTerminalStatus が真となる状態）でなければ受け付ける。
 
   const status = interactiveAgent?.getStatus();
   const pendingApprovals = interactiveAgent?.getPendingApprovals();

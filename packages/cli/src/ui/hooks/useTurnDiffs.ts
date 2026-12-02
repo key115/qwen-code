@@ -75,7 +75,8 @@ export interface TurnDiffEntry {
  *     残っているがユーザーメッセージが `promptId` 無しで再構築された場合）
  *   - ファイル変更を一切生じなかった
  *
- * 【補足】enabled はダイアログが開いているかどうか【推測】。false の間は読み込みを行わない。
+ * 【補足】enabled は呼び出し元 DiffDialog.tsx が渡すファイルチェックポイント（fileCheckpointingEnabled）の
+ * 有効フラグ。false、または fileHistoryService が無い場合は読み込みを行わず空一覧を返す。
  */
 export function useTurnDiffs(
   history: HistoryItem[],

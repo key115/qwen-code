@@ -17,6 +17,12 @@
 // 以前は現在のディレクトリから pathspec を解決し、ワークツリー内のサブディレクトリで実行すると終了値 0 の空出力になり、すべてのスレッドが「コメント後の変更なし」と見なされた。
 // child_process のモックではこの不具合は分からない。
 
+// 【補足】このファイルの役割: comment-status.ts の makeGitProbe()（コメント投稿時から対象ファイルが変わったかを
+// git で調べる関数）を、一時ディレクトリに作った本物の git リポジトリで検証する統合テスト。
+// 各テストの流れ: beforeEach で mkdtempSync による空リポジトリを作り → commitFile() で履歴を積み →
+// makeGitProbe(repo)(path, sinceSha) の戻り値（changed / touchedBy / touchedByTotal）を確かめる → afterEach で削除。
+// 利用者の git 設定（署名やフック）の影響を受けないよう、lib/test-utils.ts の isolateHostGitConfig() で隔離している。
+
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { execFileSync } from 'node:child_process';
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
@@ -25,14 +31,19 @@ import { join } from 'node:path';
 import { makeGitProbe } from './comment-status.js';
 import { isolateHostGitConfig } from './lib/test-utils.js';
 
+// 【補足】テスト間で共有する状態。repo は一時リポジトリのパス、savedCwd は chdir したテストの後で元に戻すための
+// 作業ディレクトリ、gitIsolation は git 設定隔離の後始末（dispose）用ハンドル。
 let repo: string;
 let savedCwd: string;
 let gitIsolation: ReturnType<typeof isolateHostGitConfig>;
 
+// 【補足】一時リポジトリを cwd にして git を同期実行し、出力の前後空白を除いて返す補助関数。
 function git(...args: string[]): string {
   return execFileSync('git', args, { cwd: repo, encoding: 'utf8' }).trim();
 }
 
+// 【補足】ファイルを書いてコミットし、そのコミット SHA を返す。`-c user.email=... -c user.name=...` で
+// このコマンドだけに作者情報を与え、環境に git の利用者設定が無くても動くようにしている。
 function commitFile(path: string, content: string, message: string): string {
   writeFileSync(join(repo, path), content);
   git('add', path);
@@ -71,6 +82,8 @@ afterEach(() => {
   gitIsolation.dispose();
 });
 
+// 【補足】隔離そのものが効いているかを確かめる仕掛け線（tripwire）テスト。一時 HOME の .gitconfig に書いた
+// 目印の値が子プロセスの git から読めること、関連する環境変数が設定されていることを検証する。
 describe('fixture git-config isolation', () => {
   it('spawned git reads the throwaway global config, not the host user config', () => {
     // Same tripwire as test-efficacy.integration.test.ts: if the
@@ -91,7 +104,11 @@ describe('fixture git-config isolation', () => {
   });
 });
 
+// 【補足】makeGitProbe() 本体の検証。戻り値の changed は true / false / 'unknown' の 3 値で、
+// 'unknown'（判定不能）を false（変更なし）と取り違えないことが特に重要（ブロッカーの再確認を誤って省くため）。
 describe('makeGitProbe (real git)', () => {
+  // 【補足】基本ケース: base 以降に a.ts を変更したコミット（fix）が 1 件だけ touchedBy に載る。
+  // touchedBy は短縮 SHA なので、完全な SHA が前方一致することで確認している。
   it('reports the touching commits from the repo root', () => {
     const base = commitFile('pkg/src/a.ts', 'v1\n', 'base');
     const fix = commitFile('pkg/src/a.ts', 'v2\n', 'fix');
@@ -119,6 +136,8 @@ describe('makeGitProbe (real git)', () => {
     expect(got.touchedByTotal).toBe(1);
   });
 
+  // 【補足】touchedBy の件数は上限 10（実装の TOUCHED_BY_CAP）で切り、実際の総数は touchedByTotal に残す。
+  // レポート JSON が肥大化してモデルのコンテキストを圧迫しないための上限。
   it('caps touchedBy at 10 while reporting the real total', () => {
     const base = commitFile('pkg/src/a.ts', 'v0\n', 'base');
     for (let i = 1; i <= 12; i++) {
@@ -130,6 +149,7 @@ describe('makeGitProbe (real git)', () => {
     expect(got.touchedByTotal).toBe(12);
   });
 
+  // 【補足】リポジトリに存在しない SHA が起点なら、git がエラーになり 'unknown' に縮退することを確認する。
   it('degrades to unknown for a commit absent from the object store', () => {
     commitFile('pkg/src/a.ts', 'v1\n', 'base');
     const got = makeGitProbe(repo)(
@@ -164,6 +184,13 @@ describe('makeGitProbe (real git)', () => {
     // `:(glob)pkg/**`, which does not exist → changed:false. Asserting false
     // therefore fails if the literal prefix is ever dropped (magic would
     // return true) — unlike `:(exclude)…`, which reads false either way.
+    // 判別力のある pathspec を使う。マジック（pathspec magic）として解釈されると `:(glob)pkg/**` は
+    // 変更された a.ts に一致して changed: true になるが、文字どおりに解釈されれば `:(glob)pkg/**` という名前の
+    // 存在しないファイルを指し changed: false になる。したがって false を期待すれば、リテラル指定の接頭辞が
+    // 失われた場合（マジックで true が返る）にテストが失敗する。`:(exclude)…` ではどちらの解釈でも false に
+    // なるため、この検証には使えない。
+    // 【補足】実装は `:(top,literal)${path}` の形で git log に渡している。コメントのパスは PR のファイル名に
+    // 由来する外部データなので、pathspec の特殊構文として解釈させないことが安全上必要【推測】。
     const magic = makeGitProbe(repo)(':(glob)pkg/**', base);
     expect(magic.changed).toBe(false);
     // Control: the same file under its plain path IS seen as changed, proving
@@ -174,6 +201,7 @@ describe('makeGitProbe (real git)', () => {
     expect(plain.changed).toBe(true);
   });
 
+  // 【補足】起点以降のコミットが別ファイル（b.ts）しか触っていなければ、changed: false（確定的な「変更なし」）になる。
   it('reports unchanged for a file the range never touched', () => {
     const base = commitFile('pkg/src/a.ts', 'v1\n', 'base');
     commitFile('pkg/src/b.ts', 'other\n', 'unrelated');

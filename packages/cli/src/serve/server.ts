@@ -1875,7 +1875,8 @@ export function createServeApp(
             environment: daemonEnv,
             workspaceTrusted: isPrimaryWorkspaceTrusted(),
           });
-          // 【補足】先頭が '\0' の値は「解決できなかった」ことを示す内部マーカーとみなし undefined にする。【推測】
+          // 【補足】先頭が '\0' の値は server/worktree-root.ts の INVALID_WORKTREE_ROOT_SENTINEL
+          // （worktree ルート設定が不正で解決できなかったことを示す番兵）なので undefined にする。
           return raw.startsWith('\0') ? undefined : raw;
         },
         sessionAttachmentsRoot: attachmentsRoots.root,
@@ -1968,7 +1969,8 @@ export function createServeApp(
     );
 
   // 【補足】ここから Express ミドルウェアの登録が始まる（登録順 = 実行順）。
-  // 最初に、自分自身のオリジン（ループバックのみ）からのリクエストの Origin ヘッダーを取り除くミドルウェアを置く。
+  // 最初に、自分自身のオリジン（127.0.0.1 / localhost / [::1] / host.docker.internal とループバックの
+  // バインドホストの、デーモン自身のポート）からのリクエストの Origin ヘッダーを取り除くミドルウェアを置く。
   // ブラウザは同一オリジンの POST/fetch にも Origin を付けるため、そのままだと後段の
   // ブラウザオリジン防壁に拒否されてしまう（server/self-origin.ts 参照）。
   installSelfOriginStripMiddleware(app, getPort, opts.hostname);
@@ -2769,7 +2771,8 @@ export function createServeApp(
       );
     });
   };
-  // 【補足】Live Voice の有効/無効を実行時に切り替える（設定ルートから app.locals 経由で呼ばれる）。
+  // 【補足】Live Voice の有効/無効を実行時に切り替える（下方で LiveSetupController の setEnabled として渡され、
+  // live/live-setup-controller.ts から呼ばれる。app.locals にも公開される）。
   // 有効化: 会話ランタイムを確保 → フラグ更新 → 機能キャッシュ無効化 → discovery 公開 → Appshot 確認。
   // 無効化: 先にフラグを下げ、coordinator の停止（deactivate）に失敗したらフラグを元に戻して再 throw する
   // （状態とフラグの不整合を残さないためのロールバック）。
@@ -3209,7 +3212,8 @@ export function createServeApp(
   // 失効可能なペアリングトークンを受け入れてランタイムトークンを拒否し、プライマリのリスナーはその逆を行う。
   // Local Control のセッションが無ければ、以前の `bearerAuth(opts.token)` と全く同じ挙動になる。
   // 【補足】ここ（app.use(authenticate)）が認証の境界線。これより上に登録されたルートは認証不要、
-  // 下に登録されたルートはすべて bearer 認証を通過したリクエストだけが到達する。
+  // 下に登録されたルートはすべて認証ミドルウェア（bearerAuth）を通過したリクエストだけが到達する
+  // （トークン未設定の信頼済みループバックなど、トークン無しで通過できる構成もある）。
   if (webShellDir) {
     registerWebShellPairingRoutes(app, credentials, opts.hostname, rateLimiter);
   }

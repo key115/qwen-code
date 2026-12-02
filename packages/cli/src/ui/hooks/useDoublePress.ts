@@ -4,9 +4,9 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-// 【補足】このファイルの役割: 「同じキーを短時間に 2 回押したら実行する」操作（例: Ctrl+C 2 回で終了、
-// Esc 2 回で入力クリアなど）を検出する汎用フック。
-// 主な呼び出し元: ui/AppContainer.tsx、ui/opentui/input-prompt.tsx、ui/opentui/exit-guard.ts。
+// 【補足】このファイルの役割: 「同じキーを短時間に 2 回押したら実行する」操作（例: Esc 2 回で
+// 巻き戻し（rewind）選択を開く）を検出する汎用フック。
+// 主な呼び出し元: ui/AppContainer.tsx（handleDoubleEscRewind）、ui/opentui/input-prompt.tsx（rewindPress）。
 import { useRef, useCallback, useEffect } from 'react';
 
 // 【補足】2 回目の押下を受け付ける時間窓（ミリ秒）。

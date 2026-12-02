@@ -672,7 +672,7 @@ function runInPlacePrepare(
   );
 
   // The head branch is checked out and tracks the push target.
-  // チェックアウト中の先端ブランチがプッシュ先を追跡している。
+  // 先端ブランチがチェックアウトされ、プッシュ先を追跡していることを確認する。
   const head = gitOpt('-C', checkout, 'symbolic-ref', '-q', 'HEAD');
   if (head !== `refs/heads/${pr.headRefName}`) {
     throw new Error(
@@ -956,7 +956,7 @@ export function runPrepare(args: PrepareArgs): void {
   if (existing) {
     sameWatch(existing);
     // A fix agent works in the worktree now, for whichever session.
-    // どのセッションに属していても、いまその作業ツリーで修正エージェントが働いている。
+    // どのセッションのものであれ、いま修正エージェントが作業ツリーで動いていれば拒否する。
     assertNoFixInFlight(paths, args.pr);
     // The recorded path goes stale when the clone moves; this one does not.
     // クローンを移動すると記録したパスは古くなるが、ここで求めるパスは使い続けられる。
@@ -1017,7 +1017,7 @@ export function runPrepare(args: PrepareArgs): void {
         else assertOwnedBySession(current);
         assertNoFixInFlight(paths, args.pr);
         // An attempt whose session left it behind is no longer anyone's.
-        // すでにセッションが放置した試行を所有しているものはいない。
+        // セッションに放置された試行は、もはや誰のものでもない（引継ぎ時はここで片付ける）。
         if (tookOver) clearAbandonedFix(paths);
         // A start resumes a watch `cleanup` ended keeping its worktree: the
         // user asked for it, and the start's confirmation said what the
@@ -1170,7 +1170,8 @@ export function runPrepare(args: PrepareArgs): void {
     // has must not fail the PR's own fetch, which would leave the branch
     // behind with no state file to account for it.
     // サブモジュールへはフェッチしない。
-    // PR が記録したサブモジュールのコミットをどのリモートも持っていなくても、PR 自身のフェッチを失敗させて、追跡する状態ファイルのないブランチを残さないようにする。
+    // PR が記録しているがどのリモートにも無いサブモジュールのコミットのせいで、PR 自身のフェッチを失敗させてはならない。
+    // 失敗すると、それを説明する状態ファイルの無いブランチが取り残されるため。
     networkGit([
       'fetch',
       '--quiet',

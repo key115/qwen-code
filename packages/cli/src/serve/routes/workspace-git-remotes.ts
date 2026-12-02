@@ -62,7 +62,7 @@ async function handleRemotes(
 // 追加・削除のどちらも、最新のリモート一覧を応答として返す。スコープを絞った config 読み取りは
 // サーバー側で数ミリ秒で済み、クライアントが再描画する前に 2 回目の往復をしなくて済む。
 // 【補足】name は isValidRemoteName、url は isValidRemoteUrl（先頭 `-` によるオプション注入や
-// 実行系 transport-helper 形式、制御文字を拒否）で検証し、不正なら 400 を返す。
+// 実行系 transport-helper 形式、制御文字・不可視文字を拒否）で検証し、不正なら 400 を返す。
 async function handleRemoteAdd(
   req: Request,
   res: Response,

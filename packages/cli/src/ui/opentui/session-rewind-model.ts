@@ -88,7 +88,7 @@ export function rewindableTurns(turns: readonly RewindTurn[]): RewindTurn[] {
  * 新たに飛ばす構造的エントリの種類、-1 の約束）を変えるときは両方を変更すること。さもないと、
  * 同じ履歴に対して OpenTUI の巻き戻しが ACP とは異なる境界を計算してしまう。
  *
- * 【注意: 実装との差異】【推測】現在の ink の computeApiTruncationIndex（ui/utils/historyMapping.ts）は
+ * 【注意: 実装との差異】現在の ink の computeApiTruncationIndex（ui/utils/historyMapping.ts）は
  * promptId/rewindId による同一性で解決しており、この関数のような純粋な位置ベースではない
  * （core の api-user-prompt.ts のコメントも「Live Ink resolves identities」と記述）。
  * また、この関数は現在 session-rewind.test.ts からのみ参照されている。

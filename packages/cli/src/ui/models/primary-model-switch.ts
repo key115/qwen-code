@@ -15,7 +15,6 @@ import type { LoadedSettings } from '../../config/settings.js';
 
 // 【補足】ポリシー違反ならエラーメッセージ文字列、問題なければ undefined を返す。
 // enforcedType か authType のどちらかが未設定なら制限なしとみなす。
-
 export function modelAuthPolicyError(
   settings: LoadedSettings | undefined,
   authType: AuthType | undefined,

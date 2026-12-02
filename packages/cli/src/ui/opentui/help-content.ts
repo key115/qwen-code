@@ -87,8 +87,8 @@ export interface HelpShortcut {
 }
 
 /** General tab shortcuts — identical list to the original GeneralHelp. （General タブのショートカット。元の GeneralHelp と同一の一覧） */
-// 【補足】t() は i18n（多言語化）の翻訳関数。Windows ではターミナルの制約上
-// 改行や承認モード切り替えのキーが異なるため process.platform で分岐している。
+// 【補足】t() は i18n（多言語化）の翻訳関数。Windows では改行と承認モード切り替えの
+// キーが異なるため process.platform で分岐している（理由は端末側のキー入力の制約と【推測】）。
 export function getHelpShortcuts(): HelpShortcut[] {
   return [
     { key: '@', description: t('Add files or folders as context') },

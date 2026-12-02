@@ -320,7 +320,8 @@ export const boardCommand: CommandModule = {
         handler: (argv) =>
           run(async () => {
             const a = argv as CommonArgs & { olderThan: number };
-            // 【補足】prune は戻り値を使わないが --as を必須にしている（誰が実行したかの宣言を要求）。
+            // 【補足】prune では requireActorName の戻り値を使わないが、--as の指定は必須にしている
+            // （誰が実行したかの宣言を要求するためと思われる【推測】）。
             // --older-than は日数で、86_400_000（1 日のミリ秒数。_ は数値区切り）を掛けてミリ秒に変換する。
             requireActorName(a.as);
             const board = requireBoardName(a.board);

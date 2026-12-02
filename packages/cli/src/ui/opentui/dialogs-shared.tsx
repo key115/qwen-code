@@ -365,6 +365,8 @@ export function useDialogSelect<TItem extends DialogListItem<unknown>>(
     onHighlight,
   } = options;
 
+  // 【補足】useBatchSafeCursor（batch-cursor.ts）は state と ref の両方にカーソル位置を書くフック。
+  // 初期値は関数で渡す（遅延初期化）ので、この computeInitialActiveIndex 呼び出しはマウント時にだけ実行される。
   const {
     cursor: activeIndex,
     cursorRef,
@@ -377,9 +379,6 @@ export function useDialogSelect<TItem extends DialogListItem<unknown>>(
       maxItemsToShow,
     ),
   );
-
-  // 【補足】useBatchSafeCursor（batch-cursor.ts）は state と ref の両方にカーソル位置を書くフック。
-  // 初期値は関数で渡す（遅延初期化）ので、computeInitialActiveIndex はマウント時に 1 回だけ実行される。
 
   // 【補足】数字キー入力のバッファ（例: "1" → "12"）と、一定時間後に確定させるタイマー。
   // 再描画を起こす必要がないので state ではなく ref に持つ。
@@ -607,8 +606,10 @@ export function useDialogSelect<TItem extends DialogListItem<unknown>>(
         // 変わってしまう。まだ描画中の行へ伸びうる途中の数字（プレフィックス）はバッファを保持して
         // 次の数字を待つ。その間ハイライトは動かさず、確定用のタイマーも予約しない。
         // どちらもハイライトを確定させてしまうからである。
-        // 【補足】例: 20 行のリストで 1〜10 行目だけ表示中に "1" を押すと、"1x"（10〜19 行目）に
-        // 伸びる可能性があるので待つ。"15" が完成したら 15 行目は窓外なので拒否される。
+        // 【補足】例: 20 行のリストで 11〜20 行目だけ表示中に "1" を押すと、1 行目は窓外だが
+        // "1x"（10〜19 行目）に伸びる可能性があるのでバッファを保持して待つ（ハイライトは動かさない）。
+        // 続けて "5" で "15" が完成すると 15 行目は窓内なので移動・選択される。逆に 1〜10 行目の表示中に
+        // "15" が完成した場合は、15 行目が窓外なので拒否される。
         const painted = selectionWindow(
           scrollOffset,
           items.length,

@@ -57,8 +57,9 @@ function isProgressBarSupported(): boolean {
  * 日本語
  * ストリーミング状態に応じて OSC 9;4 の端末進捗バーシーケンスを出力する。
  * ツール実行中は端末タブに不確定（indeterminate）の進捗スピナーを表示し、アイドル時に消す。
- * 【補足】Responding かつツール実行中 → 表示、Idle → 消去。それ以外（例: 確認待ち）は直前の状態を維持するが、
- * 依存値が変わるたびに effect のクリーンアップで一度 PROGRESS_CLEAR が書かれる点に注意。
+ * 【補足】Responding かつツール実行中 → 表示、Idle → 消去。それ以外（例: 確認待ち、ツール未実行の応答中）は
+ * effect 本体では何も書かないが、依存値が変わるたびに直前の effect のクリーンアップが PROGRESS_CLEAR を
+ * 書くため、結果として表示は消えた状態になる。
  */
 export function useTerminalProgress(
   streamingState: StreamingState,

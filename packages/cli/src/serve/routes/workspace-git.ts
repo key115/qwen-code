@@ -182,7 +182,8 @@ export function registerWorkspaceQualifiedGitRoutes(
       deps.sendBridgeError,
     );
     if (gitCwd === undefined) return;
-    // 【補足】worktreeSupported は 3 状態: undefined（sessionId 未指定のため判定しない＝レスポンスに含めない）、
+    // 【補足】worktreeSupported は 3 状態: undefined（sessionId が未指定 absent または不正な形式 invalid のため
+    // 判定しない＝レスポンスに含めない）、
     // true（作成可能）、false（不可または判定中にエラー）。
     // parseCallerSuppliedSessionId は判別共用体（discriminated union）を返し、kind で分岐する。
     let worktreeSupported: boolean | undefined;

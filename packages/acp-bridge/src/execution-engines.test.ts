@@ -4,6 +4,20 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: 「ペア（paired）Bridge」= BridgeOptions.executionEngines で
+// legacy / managed の 2 種類の実行エンジン（それぞれ別の ACP 子プロセス＝チャネル）を持つ
+// AcpSessionBridge（bridge.ts / session-control-plane.ts）の振る舞いを検証するテスト。
+// 主な検証対象:
+//   1. select() によるエンジン選択と、選んだエンジンのチャネルへのルーティング（spawn/load/resume）
+//   2. 子が返す実行エンジンの受領印（receipt, `_meta[SESSION_EXECUTION_ENGINE_META_KEY]`）の検証と、
+//      拒否したセッションの後始末（cleanup）中の ID・容量（admission）の予約保持
+//   3. 後始末に失敗したチャネルの隔離（quarantine）: 新規作業を拒否し、既存作業の決着を待って排出（drain）し、
+//      期限（quarantineDrainTimeoutMs）で終了させる一連の流れ（describe 'paired quarantine recovery'）
+//   4. エンジンごとの操作（ユーザー言語の配信など、describe 'paired per-engine operations'）
+//   5. ワークスペース変更の両エンジンへの伝播と確認応答（describe 'workspace change propagation'）
+// 偽の ACP 子プロセスは internal/testUtils.ts の makeChannel()/makeBridge() で作る。
+// Java の JUnit + Mockito に相当するのが vitest（describe/it/expect と vi.fn/vi.spyOn）。
+
 import { mkdtemp, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -56,6 +70,9 @@ import {
 } from './status.js';
 import { SessionAttachmentStore } from './sessionAttachments.js';
 
+// 【補足】外から resolve/reject できる Promise（Deferred パターン。Java の CompletableFuture に近い）。
+// 偽エージェントの応答をテスト側の好きなタイミングで返し、「処理が途中で止まっている状態」を作るのに使う。
+// `let resolve!:` の `!` は確定代入アサーション（コンストラクタのコールバック内で必ず代入されると TS に伝える）。
 function deferred<T>() {
   let resolve!: (value: T) => void;
   let reject!: (reason: unknown) => void;
@@ -66,10 +83,18 @@ function deferred<T>() {
   return { promise, resolve, reject };
 }
 
+// 【補足】子が session/new・load・resume の応答に付ける「実行エンジンの受領印（receipt）」を作る。
+// ブリッジは選んだエンジンとこの値が一致しない応答を拒否する（下の各テストで検証）。
 const receipt = (engine: BridgeExecutionEngine) => ({
   _meta: { [SESSION_EXECUTION_ENGINE_META_KEY]: engine },
 });
 
+// 【補足】指定エンジン用の偽チャネル（偽 ACP 子プロセス）を作る。既定の振る舞い:
+// - session/new: 要求に REQUESTED_SESSION_ID_META_KEY があればその ID、無ければ `<engine>-<呼び出し回数>`
+//   （例: 'managed-1'）を返し、正しい受領印を付ける
+// - load/resume: 正しい受領印だけを返す
+// - 拡張メソッド: sessionClose には { closed: true }、それ以外は {} を返す
+// opts で個々の振る舞いを上書きできる（スプレッド `...opts` が後に来るので上書きが優先）。
 function engineChannel(
   engine: BridgeExecutionEngine,
   opts: FakeAgentOpts = {},
@@ -90,7 +115,7 @@ function engineChannel(
   });
 }
 
-/** The error a call throws synchronously, if any. */
+/** The error a call throws synchronously, if any. （呼び出しが同期的に投げたエラー。投げなければ undefined。） */
 function refusal(call: () => unknown): unknown {
   try {
     call();
@@ -100,7 +125,9 @@ function refusal(call: () => unknown): unknown {
   return undefined;
 }
 
-/** The synchronous admission refusal of a new prompt, if any. */
+/** The synchronous admission refusal of a new prompt, if any. （新しいプロンプトの受け付けが同期的に拒否された場合、そのエラー。） */
+// 【補足】sendPrompt は「受け付け可否」を同期的に判定して throw し、受け付けた後の失敗は
+// Promise の reject で返す。ここでは前者だけを取り出したいので、後者は .catch で握りつぶしている。
 function promptRefusal(
   bridge: AcpSessionBridge,
   sessionId: string,
@@ -119,7 +146,12 @@ function promptRefusal(
   return undefined;
 }
 
+// 【補足】各テストで作った Bridge を記録し、afterEach で必ず shutdown する（子プロセスやタイマーの後片付け）。
 const bridges: AcpSessionBridge[] = [];
+// 【補足】legacy / managed の 2 チャネルを持つペア Bridge を作る基本ヘルパー。
+// - 各エンジンのファクトリは常に同じ偽チャネルを返す（何回呼ばれたかは legacyFactory/managedFactory で確認）
+// - select は vi.fn なので呼び出し回数・引数の検証や mockImplementation での差し替えができる
+// - choose(engine) で次に select が返すエンジンを切り替える（既定は 'managed'）
 function paired(
   options: Partial<BridgeOptions> = {},
   legacy = engineChannel('legacy'),
@@ -156,6 +188,10 @@ function paired(
 }
 
 // Every start gets a new child whose registry release follows its exit.
+// 起動のたびに新しい子プロセスを作り、そのプロセスレジストリからの解放（registry release）は子の終了に続いて起きる。
+// 【補足】paired() と違い、チャネルが終了した後にエンジンを再度使うと新しい子が起動される構成。
+// 隔離されたチャネルが退役（retire）した後に同じエンジンで新しいチャネルが立ち上がるかを検証するのに使う。
+// channels[engine] に起動順に偽チャネルが積まれる。
 function restartable(
   options: Partial<BridgeOptions> = {},
   agents: Partial<Record<BridgeExecutionEngine, FakeAgentOpts>> = {},
@@ -193,6 +229,9 @@ function restartable(
   };
 }
 
+// 【補足】ランタイム停止要求（runtime stop）に必要な確認情報を、現在のスナップショットから組み立てる。
+// 停止は「確認した時点のチャネル/エポック/トークン/セッション一覧」と一致する場合だけ実行される
+// 楽観的な確認方式で、作業中セッションの中断にも明示的な同意（confirmInterruptions）を要求する。
 function stopConfirmation(bridge: AcpSessionBridge): BridgeRuntimeStopRequest {
   const snapshot = bridge.getRuntimeStopSnapshot!();
   return {
@@ -204,13 +243,19 @@ function stopConfirmation(bridge: AcpSessionBridge): BridgeRuntimeStopRequest {
   };
 }
 
+// 【補足】各テスト後: 作った Bridge をすべて停止し、モックと偽タイマー（vi.useFakeTimers）を元に戻す。
 afterEach(async () => {
   await Promise.all(bridges.splice(0).map((bridge) => bridge.shutdown()));
   vi.restoreAllMocks();
   vi.useRealTimers();
 });
 
+// 【補足】エンジン選択・受領印検証・ID/容量予約など、ペア Bridge の基本動作をまとめた describe。
 describe('ACP Bridge execution engines', () => {
+  // 【補足】select をメソッドとして呼ぶとき this（レシーバー）が保たれるかを検証する。
+  // JS では `const f = obj.select; f()` のように取り出すと this が失われるため、ブリッジが
+  // `executionEngines.select(...)` の形で呼んでいることを、クラス（prototype メソッド・private フィールド #engine）と
+  // 状態を持つ普通のオブジェクトの両方で確かめる。
   it.each(['prototype', 'stateful object'] as const)(
     'preserves the receiver of a %s selector',
     async (kind) => {
@@ -251,6 +296,8 @@ describe('ACP Bridge execution engines', () => {
     },
   );
 
+  // 【補足】空文字・末尾空白・制御文字・長すぎる（513 文字）要求セッション ID を、子へ送る前に
+  // JSON-RPC の Invalid params（-32602）として拒否すること、既存セッションや後続の採番に影響しないことを検証する。
   it.each(['', 'trailing ', 'control\u0001id', 'x'.repeat(513)])(
     'rejects an unaddressable requested ID before dispatch: %j',
     async (sessionId) => {
@@ -279,6 +326,8 @@ describe('ACP Bridge execution engines', () => {
     },
   );
 
+  // 【補足】すでに legacy で稼働中の ID を指定して spawn すると、select（2 回目）や managed の起動より前に
+  // session_id_conflict で拒否されることを検証する（別エンジンに同じ ID のセッションが二重に作られるのを防ぐ）。
   it('rejects an already live requested ID before selecting another engine', async () => {
     const p = paired();
     p.choose('legacy');
@@ -303,6 +352,9 @@ describe('ACP Bridge execution engines', () => {
     expect(p.bridge.sessionCount).toBe(1);
   });
 
+  // 【補足】legacy のセッションを分岐（branch）している最中に、分岐先 ID を managed で load してしまった場合、
+  // 分岐は「実行エンジンが元セッションと異なる」として失敗し、分岐側から余計なアタッチが残らないことを検証する。
+  // hot: load 完了後に分岐が続きを処理する / coalesced: 分岐と load が同時進行して合流する、の 2 つのタイミング。
   it.each(['hot', 'coalesced'] as const)(
     'rejects a branch restored by another engine through %s attach',
     async (mode) => {
@@ -376,6 +428,9 @@ describe('ACP Bridge execution engines', () => {
     },
   );
 
+  // 【補足】select が遅い（非同期で待たされる）間に legacy チャネルが空になっても、アイドルタイマーで
+  // 殺されないこと（これから使う可能性があるため保護される）、spawn 完了後に再び空になれば回収されることを検証する。
+  // vi.useFakeTimers() で時間を擬似的に進める（vi.advanceTimersByTimeAsync）。
   it.each([0, 100])(
     'protects a spawn during slow selection with idle %i',
     async (channelIdleTimeoutMs) => {
@@ -398,6 +453,9 @@ describe('ACP Bridge execution engines', () => {
     },
   );
 
+  // 【補足】選択待ちの間に期限を迎えた（消費された）アイドルタイマーが、選択の終了（成功・失敗・タイムアウト）後に
+  // 再設定され、空の legacy チャネルが最終的に回収されることを検証する。失敗時は遅れて選択が解決しても
+  // managed が起動されないことも確認する。
   it.each(['success', 'rejection', 'timeout'] as const)(
     'rearms consumed idle timers after spawn selection ends in %s',
     async (outcome) => {
@@ -430,6 +488,9 @@ describe('ACP Bridge execution engines', () => {
     },
   );
 
+  // 【補足】load/resume の失敗後のアイドル回収を検証する describe。
+  // 失敗したコールドチャネル（復元のために起動した legacy）が、別の選択待ちの間は保護され、
+  // その選択が managed に決まって保護が外れた後にアイドルタイマーで回収されることを確認する。
   describe.each(['load', 'resume'] as const)(
     '%s failure idle settlement',
     (operation) => {
@@ -475,6 +536,9 @@ describe('ACP Bridge execution engines', () => {
     },
   );
 
+  // 【補足】preheat()（事前起動）で用意したセッション無しの legacy チャネルが、managed 側の復元や
+  // 受領印不正で拒否された作成の最中・後にも殺されず、後で legacy を選んだときに再利用される
+  // （ファクトリが 1 回しか呼ばれない）ことを検証する。
   it.each(['restore', 'rejected create'] as const)(
     'preserves bare Legacy preheat during a Managed %s',
     async (operation) => {
@@ -524,6 +588,11 @@ describe('ACP Bridge execution engines', () => {
     { label: 'late null success', result: null, late: true },
     { label: 'null success', result: null, late: false },
   ])('$label', ({ result, late }) => {
+    // 【補足】session/new が ID 無し・null を返した（遅れて or 即座に）ため後始末できない作成について、
+    // 1. その作成の受け付け枠（admission）が保持され続けること
+    // 2. チャネルが new_session_cleanup_failed として隔離され、新規作成・新規プロンプトが拒否されること
+    // 3. 実行中のターンは続行でき、それが決着するとチャネルが終了し、枠が解放されること
+    // を、上限 2（すぐ上限超過になる）と 3（3 回目の作成が予約→解放できる）で検証する。
     it.each([2, 3])(
       'retains admission with capacity %i',
       async (maxSessions) => {
@@ -554,6 +623,9 @@ describe('ACP Bridge execution engines', () => {
         expect(released).toHaveBeenCalledTimes(1);
         // A running turn keeps the live session, and so the quarantined
         // channel, in place until it settles.
+        //
+        // 日本語
+        // 実行中のターンは、それが決着するまで稼働中のセッションを、ひいては隔離されたチャネルをその場に留める。
         const turn = p.bridge.sendPrompt('managed-1', {
           sessionId: 'managed-1',
           prompt: [{ type: 'text', text: 'still live' }],
@@ -597,6 +669,7 @@ describe('ACP Bridge execution engines', () => {
         });
         expect(managed.agent.promptCalls).toHaveLength(1);
         // A rejected third attempt can reserve and release at capacity 3.
+        // 上限 3 なら、拒否された 3 回目の試行も枠を予約し、そして解放できる。
         expect(released).toHaveBeenCalledTimes(maxSessions === 2 ? 1 : 2);
         running.resolve({ stopReason: 'end_turn' });
         await expect(turn).resolves.toMatchObject({ stopReason: 'end_turn' });
@@ -607,6 +680,9 @@ describe('ACP Bridge execution engines', () => {
     );
   });
 
+  // 【補足】executionEngines を使わない従来の単一ファクトリ（channelFactory）構成では、session/new が null を
+  // 返したとき、他に稼働セッションが無ければチャネルを殺し、あれば殺さずに次の作成を続けられる、という
+  // 従来の振る舞いが変わっていないこと（ペア構成の隔離ルールが漏れていないこと）を検証する。
   it.each([false, true])(
     'preserves single-factory null-response cleanup with a live sibling: %s',
     async (sibling) => {
@@ -634,6 +710,7 @@ describe('ACP Bridge execution engines', () => {
     },
   );
 
+  // 【補足】channelFactory と executionEngines の同時指定は曖昧なので、構築時点で例外になり、どのファクトリも呼ばれないこと。
   it('rejects ambiguous construction before starting a channel', () => {
     const factory = vi.fn();
     expect(() =>
@@ -649,6 +726,8 @@ describe('ACP Bridge execution engines', () => {
     expect(factory).not.toHaveBeenCalled();
   });
 
+  // 【補足】startupConfig（モデル・推論強度の初期設定）が、新規作成したセッションのエンジン側にだけ
+  // setSessionConfigOption として送られ、もう一方のエンジンや既存セッションには送られないことを検証する。
   it.each(['legacy', 'managed'] as const)(
     'applies startup configuration only to a fresh session on %s',
     async (engine) => {
@@ -713,6 +792,8 @@ describe('ACP Bridge execution engines', () => {
     },
   );
 
+  // 【補足】同時の spawn はエンジンごとに 1 つのチャネル起動に合流（coalesce）し、各セッションのプロンプトは
+  // そのセッションが作られたエンジンのチャネルへ送られること、shutdown で両方の子が終了することを検証する。
   it('coalesces each engine independently and routes prompts through the bound channel', async () => {
     const p = paired();
     const managed = await Promise.all([
@@ -741,6 +822,8 @@ describe('ACP Bridge execution engines', () => {
     expect(p.managed.killed).toBe(true);
   });
 
+  // 【補足】稼働中セッションへのアタッチ（hot attach）や同 ID の load は select を呼ばず、既存の所有エンジンに
+  // 留まること（選択結果が後から変わってもセッションが別エンジンへ移らないこと）を検証する。
   it('keeps hot attach on its existing owner after the selector changes', async () => {
     const p = paired({ sessionScope: 'single' });
     const first = await p.bridge.spawnOrAttach({ workspaceCwd: WS_A });
@@ -756,6 +839,8 @@ describe('ACP Bridge execution engines', () => {
     expect(p.legacyFactory).not.toHaveBeenCalled();
   });
 
+  // 【補足】稼働していないセッションの load/resume（コールド復元）では、select に operation と要求が渡され、
+  // サーバーが選んだ（永続化された所有情報に基づく）エンジンで復元されることを検証する。
   it.each(['load', 'resume'] as const)(
     'uses the server-selected durable owner for cold %s',
     async (operation) => {
@@ -780,6 +865,8 @@ describe('ACP Bridge execution engines', () => {
     },
   );
 
+  // 【補足】select が 'legacy' / 'managed' 以外（undefined や大文字違いの 'Managed'）を返したら、
+  // どちらのエンジンも起動せずにエラーにすること（実行時の値検証。TS の型だけでは防げないため）。
   it.each([undefined, 'Managed'])(
     'rejects invalid selector result %j without starting either engine',
     async (selected) => {
@@ -793,6 +880,8 @@ describe('ACP Bridge execution engines', () => {
     },
   );
 
+  // 【補足】復元中（load/resume の応答待ち）に届く履歴の再生（replay）通知のうち、所有エンジン（managed）からの
+  // ものだけがセッションのイベントとして記録され、同じ ID を名乗る別エンジン（legacy）からの通知は無視されることを検証する。
   it.each(['load', 'resume'] as const)(
     'isolates pending %s replay from the other engine',
     async (operation) => {
@@ -849,6 +938,9 @@ describe('ACP Bridge execution engines', () => {
     },
   );
 
+  // 【補足】セッションに紐づく生成（generateSessionContent / BTW = 本題と別のサイド質問のストリーム）で、
+  // 所有チャネルにだけ sessionGenerationStart が送られ、生成イベント通知も所有チャネルからのものだけが
+  // ストリームに流れる（別チャネルからの同じ requestId の通知は無視される）ことを検証する。
   it.each(['generateSessionContent', 'generateSessionBtwStream'] as const)(
     '%s ignores generation events from a foreign connection',
     async (method) => {
@@ -910,6 +1002,7 @@ describe('ACP Bridge execution engines', () => {
     },
   );
 
+  // 【補足】BTW ストリームは、未登録のクライアント ID や存在しないセッションに対しては子へ送る前に同期的に拒否されること（認可の確認）。
   it('authorizes the BTW stream before dispatching to the session owner', async () => {
     const p = paired();
     const session = await p.bridge.spawnOrAttach({ workspaceCwd: WS_A });
@@ -937,6 +1030,9 @@ describe('ACP Bridge execution engines', () => {
     'generateSessionBtwStream',
     'generateSessionBtw',
   ] as const)(
+    // 【補足】生成（サイド質問含む）の実行中は、activeWorkState が 'active' になり、requireIdle の close は
+    // SessionBusyError で拒否され、クライアントが切断（detach）してもアイドル回収されないこと、
+    // 生成が決着した後に onlyIfUnheld 付きの close が 1 回だけ送られてセッションが閉じることを検証する。
     '%s prevents idle close until generation settles after detach',
     async (method) => {
       vi.useFakeTimers();
@@ -1010,6 +1106,8 @@ describe('ACP Bridge execution engines', () => {
     },
   );
 
+  // 【補足】BTW ストリームを AbortController で中断すると、その requestId の生成だけを
+  // sessionGenerationCancel で取り消し（セッション本体のターンは cancel しない）、中断後に届いた出力は捨てることを検証する。
   it('cancels only its BTW generation and drops subsequent output', async () => {
     const completion = deferred<Record<string, unknown>>();
     const managed = engineChannel('managed', {
@@ -1059,6 +1157,8 @@ describe('ACP Bridge execution engines', () => {
     ['generateSessionContent', 65_000],
     ['generateSessionBtwStream', 310_000],
   ] as const)('%s retains its own bridge deadline', async (method, timeout) => {
+    // 【補足】各生成メソッドがそれぞれ固有のブリッジ側期限（65 秒 / 310 秒）を持ち、ちょうどその時刻に
+    // BridgeTimeoutError になること、BTW ストリームだけはタイムアウト時に生成のキャンセルを子へ送ることを検証する。
     const completion = deferred<Record<string, unknown>>();
     const managed = engineChannel('managed', {
       extMethodImpl: () => completion.promise,
@@ -1108,6 +1208,8 @@ describe('ACP Bridge execution engines', () => {
     completion.resolve({ model: 'test', modelSource: 'main' });
   });
 
+  // 【補足】受領印が無いため拒否した作成の ID（子が採番した 'generated-rejected'）は、その後始末（close）が終わるまで
+  // 予約されたままで、同じ ID を別エンジンで要求すると awaiting_abandoned_cleanup で拒否されることを検証する。
   it('reserves a generated ID while a rejected receipt is being cleaned up', async () => {
     const closed = deferred<Record<string, unknown>>();
     const managed = engineChannel('managed', {
@@ -1135,6 +1237,8 @@ describe('ACP Bridge execution engines', () => {
     }
   });
 
+  // 【補足】select を await する前に、セッション上限の枠と要求 ID が予約されること（選択待ち中の
+  // 同 ID の load や上限を超える spawn が拒否されること）を検証する。await の隙間での競合を防ぐため。
   it('reserves shared capacity and IDs before awaiting selection', async () => {
     const selection = deferred<BridgeExecutionEngine>();
     const managed = engineChannel('managed');
@@ -1165,6 +1269,8 @@ describe('ACP Bridge execution engines', () => {
     expect(legacy).not.toHaveBeenCalled();
   });
 
+  // 【補足】select の中から再入的に spawn を呼んでも枠の予約が効いて上限超過になること、選択待ちの間に
+  // shutdown されたら選択が解決してもファクトリが起動されず spawn が失敗することを検証する。
   it('tracks reentrant selector calls and shutdown before any factory starts', async () => {
     const selection = deferred<BridgeExecutionEngine>();
     const factory = vi.fn();
@@ -1178,6 +1284,11 @@ describe('ACP Bridge execution engines', () => {
         select: () => {
           // Settled here and asserted below: a failed expectation thrown
           // inside the selector would only reject the outer spawn.
+          //
+          // 日本語
+          // ここでは決着（settle）だけさせ、検証は下で行う: セレクター内で投げた expect の失敗は
+          // 外側の spawn を reject させるだけで、テストの失敗として表に出ないため。
+          // 【補足】`??=` は左辺が null/undefined のときだけ代入する（最初の 1 回だけ再入 spawn を行う）。
           reentrant ??= Promise.allSettled([
             bridge.spawnOrAttach({ workspaceCwd: WS_A }),
           ]);
@@ -1202,6 +1313,8 @@ describe('ACP Bridge execution engines', () => {
     expect(factory).not.toHaveBeenCalled();
   });
 
+  // 【補足】select に渡す要求は呼び出し時点のスナップショット（凍結済み・入れ子もコピー済み）であり、
+  // 呼び出し元が後から要求オブジェクトを書き換えても選択に影響しないことを検証する。
   it('passes an immutable request snapshot to selection', async () => {
     const p = paired();
     const request = {
@@ -1221,6 +1334,7 @@ describe('ACP Bridge execution engines', () => {
     expect(Object.isFrozen(selected[0].request)).toBe(true);
   });
 
+  // 【補足】managed の初期化（initialize）が失敗しても legacy へ自動フォールバックせず、エラーを返して managed の子を終了させること。
   it('does not fall back when Managed initialization fails', async () => {
     const p = paired(
       {},
@@ -1237,6 +1351,8 @@ describe('ACP Bridge execution engines', () => {
   });
 
   it.each(['spawn', 'load', 'resume'] as const)(
+    // 【補足】select 自体が例外を投げたら、spawn/load/resume のいずれでもエンジンを起動せずに失敗する
+    // （fail closed: 所有者が不明なときに推測で起動しない）ことを検証する。
     'fails closed before starting either engine when %s selection fails',
     async (operation) => {
       const factory = vi.fn();
@@ -1264,6 +1380,8 @@ describe('ACP Bridge execution engines', () => {
   );
 
   it.each([undefined, 'legacy', 'invalid'])(
+    // 【補足】managed の作成応答の受領印が無い・別エンジン・不正値のとき、作成を拒否し、
+    // 子側に作られてしまった未登録のセッションだけを sessionClose で閉じることを検証する。
     'rejects a Managed creation receipt %s and closes only its unregistered state',
     async (engine) => {
       const managed = engineChannel('managed', {
@@ -1289,6 +1407,8 @@ describe('ACP Bridge execution engines', () => {
     },
   );
 
+  // 【補足】拒否したセッションの後始末は、子が close を確認応答するまで受け付け枠（freshSessionAdmission）を
+  // 解放しないこと（その間は別エンジンでも上限超過）、確認応答後に枠が解放され次の作成ができることを検証する。
   it('holds admission until rejected-session cleanup acknowledges physical close', async () => {
     const closed = deferred<Record<string, unknown>>();
     const release = vi.fn();
@@ -1320,6 +1440,8 @@ describe('ACP Bridge execution engines', () => {
   });
 
   it.each(['load', 'resume'] as const)(
+    // 【補足】load/resume の応答に受領印が無い場合も拒否して後始末し、後始末が終わるまでその ID を予約したまま
+    // （同 ID の spawn は awaiting_abandoned_cleanup）であることを検証する。
     'cleans a rejected %s receipt without releasing its ID early',
     async (operation) => {
       const closed = deferred<Record<string, unknown>>();
@@ -1347,6 +1469,8 @@ describe('ACP Bridge execution engines', () => {
     },
   );
 
+  // 【補足】managed の子が、legacy で稼働中の ID（'legacy-1'）を返してきた場合、その作成を拒否して managed 側だけを
+  // 後始末し、本来の所有者（legacy のセッション）は閉じられずプロンプトも引き続き legacy に届くことを検証する。
   it('preserves the real owner when another channel returns the same ID', async () => {
     const p = paired(
       {},
@@ -1377,6 +1501,8 @@ describe('ACP Bridge execution engines', () => {
   });
 
   it.each([false, true])(
+    // 【補足】重複 ID（'shared-id'）の作成を拒否して後始末している間に、本来の所有者（legacy）がその ID を閉じても、
+    // 後始末が終わるまで ID が解放されない（フェンスされる）ことを、即時応答と遅延（タイムアウト後）応答の両方で検証する。
     'fences duplicate-ID cleanup after the other engine owner closes (late=%s)',
     async (isLate) => {
       vi.useFakeTimers();
@@ -1438,6 +1564,9 @@ describe('ACP Bridge execution engines', () => {
     },
   );
 
+  // 【補足】実行中のターンがある managed チャネルで、受領印の無い load を拒否し、その後始末にも失敗する
+  // （close が closed:false）と、チャネルは隔離され、その復元の予約（ID と受け付け枠）は隔離されたチャネルが
+  // 終了するまで保持されることを検証する。ターンが決着すると稼働セッションも閉じられ、チャネルが退役して枠が解放される。
   it('retains a rejected restore reservation until its quarantined channel exits', async () => {
     const release = vi.fn();
     const running = deferred<PromptResponse>();
@@ -1476,6 +1605,7 @@ describe('ACP Bridge execution engines', () => {
     expect(release).toHaveBeenCalledTimes(1);
     expect(managed.killed).toBe(false);
     // The settled session is closed and the drained channel retires.
+    // 決着したセッションは閉じられ、排出（drain）を終えたチャネルは退役（retire）する。
     running.resolve({ stopReason: 'end_turn' });
     await turn;
     await vi.waitFor(() => expect(release).toHaveBeenCalledTimes(2));
@@ -1486,6 +1616,9 @@ describe('ACP Bridge execution engines', () => {
     expect(p.legacy.killed).toBe(false);
   });
 
+  // 【補足】session/new が「成功したが ID が空（宛先にできない）」応答を返した場合、閉じる手段が無いので
+  // チャネルを隔離するが、同じチャネルの別の稼働セッション（実行中ターン）は閉じず、決着後にチャネルを終了させる。
+  // その間も legacy では新規作成ができることを検証する。
   it('quarantines an unaddressable success without closing another live session', async () => {
     const running = deferred<PromptResponse>();
     const managed = engineChannel('managed', {
@@ -1517,6 +1650,8 @@ describe('ACP Bridge execution engines', () => {
     expect(p.legacy.killed).toBe(false);
   });
 
+  // 【補足】セキュリティ: legacy チャネルが managed 所有のセッション ID を騙って権限要求（requestPermission）を
+  // 送ってきても、ユーザーへの承認要求（vote）を作らず 'cancelled' で拒否することを検証する。
   it('rejects foreign-channel permission requests without creating a vote', async () => {
     const p = paired();
     const managed = await p.bridge.spawnOrAttach({ workspaceCwd: WS_A });
@@ -1531,6 +1666,9 @@ describe('ACP Bridge execution engines', () => {
     expect(p.bridge.pendingPermissionCount).toBe(0);
   });
 
+  // 【補足】「いずれかのチャネルが生きているか（runtimeLive / isChannelLive）」と「ワークスペース制御（legacy
+  // チャネルが担う、スキル一覧などワークスペース単位の処理）が生きているか」を別々に報告することを検証する。
+  // workspaceControl は cold → starting → live と遷移し、legacy がクラッシュすると cold に戻る。
   it('reports aggregate liveness and workspace control separately', async () => {
     const ready = deferred<void>();
     const p = paired(
@@ -1573,6 +1711,9 @@ describe('ACP Bridge execution engines', () => {
     expect(lifecycle().runtimeLive).toBe(true);
   });
 
+  // 【補足】ランタイムエポック（チャネル起動ごとに増える世代番号）について、ワークスペース制御のエポックは
+  // legacy チャネルのものであり、managed チャネルが起動・クラッシュ・再起動しても変わらないこと、
+  // legacy が作り直されたときだけ新しい（より大きい）エポックになることを検証する。
   it('keeps the workspace-control epoch while Managed channels come and go', async () => {
     const p = restartable(
       {},
@@ -1630,6 +1771,8 @@ describe('ACP Bridge execution engines', () => {
     expect(await skillsEpoch()).toBe(nextLegacyEpoch);
   });
 
+  // 【補足】アイドル回収候補（getIdleChannelCandidate）には、そのチャネル自身のエポックが付き、
+  // reclaimIdleChannel でそのチャネル（ここでは空の legacy）だけが終了されることを検証する。
   it('stamps an idle candidate with its own channel epoch', async () => {
     const p = restartable();
     await p.bridge.preheat();
@@ -1644,6 +1787,8 @@ describe('ACP Bridge execution engines', () => {
     expect(p.channels.managed[0].killed).toBe(false);
   });
 
+  // 【補足】ワークスペースのランタイム停止（stopWorkspaceRuntime）は 1 回の確認で両エンジンの全チャネルを止め、
+  // 各セッションを sessionClose で閉じてから子を終了させること、同じ要求の再送は同じ結果を返す（冪等）ことを検証する。
   it('stops every live channel with one confirmation', async () => {
     const p = restartable();
     p.choose('legacy');
@@ -1694,6 +1839,8 @@ describe('ACP Bridge execution engines', () => {
     });
   });
 
+  // 【補足】停止の確認（プレビュー）後に新しいチャネルが起動していたら、その確認は古い（stale）とみなされ
+  // 'changed' エラーで拒否され、何も止めないことを検証する（ユーザーが見ていないものを止めないため）。
   it('stales a stop confirmation when a channel starts after the preview', async () => {
     const p = restartable();
     p.choose('legacy');
@@ -1708,6 +1855,7 @@ describe('ACP Bridge execution engines', () => {
     expect(p.channels.managed[0].killed).toBe(false);
   });
 
+  // 【補足】逆に、確認後にセッションを持たない古いチャネルが終了しただけなら、確認は有効なままで停止できることを検証する。
   it('keeps a confirmation after an older channel without sessions exits', async () => {
     const p = restartable();
     const managed = await p.bridge.spawnOrAttach({ workspaceCwd: WS_A });
@@ -1728,6 +1876,9 @@ describe('ACP Bridge execution engines', () => {
     });
   });
 
+  // 【補足】停止中に managed の子が close の途中で終了（クラッシュ）した場合、結果は 'incomplete' となり、
+  // そのチャネルのセッションだけが interrupted（中断）として報告され、legacy のセッションは残る（remaining）ことを検証する。
+  // `const p: ReturnType<typeof restartable> = ...` の型注釈は、初期化式の中のコールバックが p 自身を参照するために必要。
   it('reports only the sessions of an exited channel as interrupted', async () => {
     const p: ReturnType<typeof restartable> = restartable(
       {},
@@ -1774,6 +1925,8 @@ describe('ACP Bridge execution engines', () => {
     );
   });
 
+  // 【補足】終了したチャネルのプロセスツリー解放（registryReleased）を待っている間に、別チャネル（legacy）も
+  // クラッシュして失われたセッションも interrupted として数えられることを検証する。
   it('counts sessions lost while an exited channel releases as interrupted', async () => {
     const release = deferred<void>();
     const p: ReturnType<typeof restartable> = restartable(
@@ -1814,6 +1967,8 @@ describe('ACP Bridge execution engines', () => {
     });
   });
 
+  // 【補足】ペア構成の停止は、全ての子のプロセスツリーが解放されて初めて released:true / 'stopped' になり、
+  // それまでは 'stopping' と報告されることを検証する。
   it('reports a paired stop released only after every child is released', async () => {
     const p = restartable();
     p.choose('legacy');
@@ -1842,6 +1997,8 @@ describe('ACP Bridge execution engines', () => {
     });
   });
 
+  // 【補足】停止が不完全に終わった（legacy の close が失敗した）場合、空になったチャネル（managed）は通常の
+  // アイドル回収ポリシーに戻されて終了し、セッションが残る legacy は生き続けることを検証する。
   it('returns channels an incomplete stop left running to the idle policy', async () => {
     const p = restartable(
       { channelIdleTimeoutMs: 100 },
@@ -1876,12 +2033,15 @@ describe('ACP Bridge execution engines', () => {
     expect(p.channels.legacy[0].killed).toBe(false);
   });
 
+  // 【補足】終了処理中（kill は返ったが子はまだ終了していない）の legacy チャネルは、ワークスペース制御を
+  // 'stopping' と報告し、子が実際に終了してから 'cold' になることを検証する。
   it('reports a dying Legacy channel as stopping workspace control', async () => {
     const p = restartable({ channelIdleTimeoutMs: 0 });
     p.choose('legacy');
     const legacy = await p.bridge.spawnOrAttach({ workspaceCwd: WS_A });
     const [legacyChannel] = p.channels.legacy;
     // Terminate returns while the child has not exited yet.
+    // 終了処理（terminate）は、子がまだ終了していないうちに返る。
     legacyChannel.channel.kill = async () => {
       legacyChannel.killed = true;
     };
@@ -1901,6 +2061,8 @@ describe('ACP Bridge execution engines', () => {
     );
   });
 
+  // 【補足】ワークスペース単位の生成（generateWorkspaceContent）は legacy が担当し、その生成イベント通知も
+  // legacy からのものだけを受け付け、managed からの同じ requestId の通知は無視することを検証する。
   it('ignores workspace generation events from a foreign connection', async () => {
     const completion = deferred<Record<string, unknown>>();
     const legacy = engineChannel('legacy', {
@@ -1939,6 +2101,8 @@ describe('ACP Bridge execution engines', () => {
     ]);
   });
 
+  // 【補足】起動中（initialize のハンドシェイク未完了）の managed チャネルは live と報告せず、
+  // ライフサイクルは 'starting'（作業中扱い）になることを検証する。
   it('does not report a tracked Managed channel live before its handshake completes', async () => {
     const ready = deferred<void>();
     const p = paired(
@@ -1977,6 +2141,8 @@ describe('ACP Bridge execution engines', () => {
     ['branch', {}],
     ['side task', { sourceType: 'side_task' }],
   ] as const)(
+    // 【補足】managed エンジンは分岐（branch）・サイドタスクを未サポートのため、履歴を変更する前に
+    // ManagedSessionBranchUnsupportedError で拒否し、子へは何も送らないことを検証する。
     'rejects a Managed %s with a typed error before mutating history',
     async (_kind, request) => {
       const p = paired();
@@ -1993,6 +2159,8 @@ describe('ACP Bridge execution engines', () => {
     },
   );
 
+  // 【補足】隔離された legacy チャネル上のセッションの分岐は、子へ sessionBranch を送る前に
+  // new_session_cleanup_failed で拒否されることを検証する（分岐は新しいセッションを作る「新規作業」のため）。
   it('rejects branching on a quarantined Legacy channel before mutating history', async () => {
     const delivered = deferred<Record<string, unknown>>();
     const legacy = engineChannel('legacy', {
@@ -2012,6 +2180,10 @@ describe('ACP Bridge execution engines', () => {
     const source = await p.bridge.spawnOrAttach({ workspaceCwd: WS_A });
     // A notification still being delivered keeps the source out of the
     // quarantine drain without making it a running turn.
+    //
+    // 日本語
+    // 配信途中の通知があると、ソースセッションは隔離の排出（drain）で閉じられずに残るが、
+    // それによって実行中のターン扱いになるわけではない。
     const notification = p.bridge.enqueueBackgroundNotification(
       source.sessionId,
       {
@@ -2039,6 +2211,8 @@ describe('ACP Bridge execution engines', () => {
     await notification;
   });
 
+  // 【補足】legacy セッションの分岐先を、現在の選択（managed）で復元しようとすると、元セッションとエンジンが
+  // 異なるとして拒否され、managed は起動されないことを検証する（分岐は元のエンジンに留まる必要がある）。
   it('refuses to restore a Legacy branch through the Managed engine', async () => {
     const legacy = engineChannel('legacy', {
       extMethodImpl: (method) =>
@@ -2059,6 +2233,8 @@ describe('ACP Bridge execution engines', () => {
   });
 
   it.each(['legacy', 'managed'] as const)(
+    // 【補足】稼働中セッションのトランスクリプト・ターン索引の読み取りと flush（末尾 1 件を逆方向に読む）が、
+    // 現在の選択に関係なくそのセッションの所有エンジンへ送られることを検証する。
     'reads and flushes live replay on its %s owner',
     async (engine) => {
       const p = paired();
@@ -2094,6 +2270,7 @@ describe('ACP Bridge execution engines', () => {
   );
 
   it.each(['getSessionTranscriptPage', 'getSessionTurnIndexPage'] as const)(
+    // 【補足】所有者（managed）での読み取りが失敗したら、そのエラーをそのまま返し、legacy へフォールバックしないこと。
     'propagates a Managed owner failure from %s without falling back',
     async (method) => {
       const managed = engineChannel('managed', {
@@ -2111,6 +2288,7 @@ describe('ACP Bridge execution engines', () => {
     },
   );
 
+  // 【補足】稼働していない（永続化済みの）セッションの履歴読み取りは、select を呼ばずに legacy で行うことを検証する。
   it('keeps cold persisted replay reads on Legacy without selecting an engine', async () => {
     const p = paired();
     await p.bridge.getSessionTranscriptPage({ sessionId: 'cold' });
@@ -2124,6 +2302,9 @@ describe('ACP Bridge execution engines', () => {
   });
 
   it.each(['legacy', 'managed'] as const)(
+    // 【補足】一方のエンジンが長い処理（legacy ならワークスペース生成、managed なら cwd 変更）を保持している間に、
+    // もう一方のエンジンで作成がタイムアウトしたとき、空になったそのチャネルだけが作り直され（新しいファクトリ呼び出し）、
+    // 処理中のチャネルは殺されないことを検証する。
     'recycles an empty timed-out channel while %s holds a runtime operation',
     async (busyEngine) => {
       vi.useFakeTimers();
@@ -2204,6 +2385,8 @@ describe('ACP Bridge execution engines', () => {
   );
 
   it.each([0, undefined])(
+    // 【補足】legacy の事前起動（preheat）がまだ終わっていなくても、空になった managed チャネルは
+    // アイドルタイムアウト 0（即時）/ 未指定の設定どおり回収され、preheat 中の legacy は保持されることを検証する。
     'reaps Managed while bare Legacy preheat is pending with idle timeout %s',
     async (channelIdleTimeoutMs) => {
       const startup = deferred<ReturnType<typeof engineChannel>['channel']>();
@@ -2225,6 +2408,8 @@ describe('ACP Bridge execution engines', () => {
     },
   );
 
+  // 【補足】アイドルタイマーはエンジン（チャネル）ごとに独立しており、2 つ目のエンジンが空になっても
+  // 1 つ目のタイマーが上書き・リセットされないこと（それぞれ 100ms 後に回収される）を検証する。
   it('keeps both idle timers when the second engine becomes idle', async () => {
     vi.useFakeTimers();
     const p = paired({ channelIdleTimeoutMs: 100 });
@@ -2242,6 +2427,7 @@ describe('ACP Bridge execution engines', () => {
   });
 
   it.each(['load', 'resume'] as const)(
+    // 【補足】managed での復元が、すでに動いている legacy のアイドル期限を延長しないこと（期限どおり回収される）を検証する。
     'preserves the existing Legacy idle deadline during Managed %s',
     async (operation) => {
       vi.useFakeTimers();
@@ -2261,6 +2447,8 @@ describe('ACP Bridge execution engines', () => {
   );
 
   it.each(['load', 'resume'] as const)(
+    // 【補足】選択待ちの間は legacy が保護されるが、選択が managed に決まった後は、managed の復元応答を
+    // 待っている途中でも legacy の保護が外れて回収されることを検証する。
     'reclaims Legacy while the selected Managed %s response is still pending',
     async (operation) => {
       vi.useFakeTimers();
@@ -2307,6 +2495,8 @@ describe('ACP Bridge execution engines', () => {
     },
   );
 
+  // 【補足】復元（load/resume）の遅い選択が成功・失敗・タイムアウトのいずれで終わっても、空の legacy の
+  // アイドル回収が再設定されることを検証する describe。失敗時は遅れて解決した選択で managed が起動されないことも確認する。
   describe.each(['load', 'resume'] as const)(
     '%s idle settlement',
     (operation) => {
@@ -2371,6 +2561,7 @@ describe('ACP Bridge execution engines', () => {
     },
   );
 
+  // 【補足】managed しか起動していない状態でも、空の managed チャネルがアイドル回収の候補になり回収できること。
   it('reclaims a Managed-only idle channel', async () => {
     const p = paired();
     const managed = await p.bridge.spawnOrAttach({ workspaceCwd: WS_A });
@@ -2382,6 +2573,8 @@ describe('ACP Bridge execution engines', () => {
     expect(p.legacyFactory).not.toHaveBeenCalled();
   });
 
+  // 【補足】shutdown 中に 2 つのエンジンの起動が並行していた場合、先に終わった起動（managed）を片付けた後も
+  // shutdown は完了せず、2 つ目の起動（legacy の preheat）の決着を待ってその子も終了させることを検証する（子プロセスの取りこぼし防止）。
   it('awaits a second engine preheat during shutdown after the first startup settles', async () => {
     const legacy = engineChannel('legacy');
     const managed = engineChannel('managed');
@@ -2424,6 +2617,8 @@ describe('ACP Bridge execution engines', () => {
   });
 
   it.each([2, 3])(
+    // 【補足】タイムアウトした作成に、後から RPC エラー（＝子側にセッションは作られていない）が返った場合は、
+    // 後始末不要として予約を解放し、隔離もしない（同じチャネルで次の作成ができる）ことを検証する。
     'releases a timed-out create after a late RPC failure with capacity %i',
     async (maxSessions) => {
       vi.useFakeTimers();
@@ -2461,6 +2656,8 @@ describe('ACP Bridge execution engines', () => {
     },
   );
 
+  // 【補足】タイムアウト後に遅れて届いた正常な作成応答（'late-managed'）は sessionClose で後始末され、
+  // チャネルや他のセッション（legacy・managed）は影響を受けないことを検証する。
   it('cleans a late Managed response while a Legacy session remains live', async () => {
     const late = deferred<NewSessionResponse>();
     const managed = engineChannel('managed', {
@@ -2494,6 +2691,8 @@ describe('ACP Bridge execution engines', () => {
     expect(p.bridge.sessionCount).toBe(2);
   });
 
+  // 【補足】ペア構成では session/new・load・resume の要求の `_meta` に選んだエンジン名を入れ、
+  // 子に「このエンジンとして所有せよ」と伝えることを検証する（子はそれを受領印として返す）。
   it('asks the selected engine to own every creation and cold restore', async () => {
     const p = paired();
     await p.bridge.spawnOrAttach({ workspaceCwd: WS_A });
@@ -2517,6 +2716,7 @@ describe('ACP Bridge execution engines', () => {
     });
   });
 
+  // 【補足】逆に、従来の単一ファクトリ構成では `_meta` にエンジン名を入れない（後方互換）ことを検証する。
   it('does not ask a single-factory channel for an execution engine owner', async () => {
     const single = engineChannel('legacy');
     const bridge = makeBridge({
@@ -2539,6 +2739,7 @@ describe('ACP Bridge execution engines', () => {
   });
 
   it.each(['spawn', 'load', 'resume'] as const)(
+    // 【補足】select が失敗したら、先に予約した受け付け枠と要求 ID を解放し、同じ ID で再試行できることを検証する。
     'releases admission and the requested ID after %s selection fails',
     async (operation) => {
       const release = vi.fn();
@@ -2566,6 +2767,8 @@ describe('ACP Bridge execution engines', () => {
     },
   );
 
+  // 【補足】要求した ID（'wanted'）と違う ID（'unexpected'）を子が返したら、作成を拒否してその違う ID を
+  // 子側で閉じ、後始末後に要求 ID が解放されて再作成できることを検証する。
   it('closes a mismatched returned ID on its channel and frees the requested ID', async () => {
     const managed = engineChannel('managed', {
       newSessionImpl: (request, agent) => ({
@@ -2599,6 +2802,8 @@ describe('ACP Bridge execution engines', () => {
     expect(p.legacyFactory).not.toHaveBeenCalled();
   });
 
+  // 【補足】受領印の無い作成を拒否した後、その要求 ID は後始末の close が確認応答されるまで予約され、
+  // その間の同 ID の要求は RestoreInProgressError（awaiting_abandoned_cleanup）になることを検証する。
   it('keeps a rejected requested ID reserved until cleanup acknowledges its close', async () => {
     const closed = deferred<Record<string, unknown>>();
     const managed = engineChannel('managed', {
@@ -2631,6 +2836,9 @@ describe('ACP Bridge execution engines', () => {
     expect(p.legacy.agent.newSessionCalls).toHaveLength(1);
   });
 
+  // 【補足】タイムアウト後に遅れて届いた応答の ID が制御文字入り（宛先にできない）なら後始末できないため
+  // managed チャネルを隔離（BridgeChannelQuarantinedError）するが、legacy は使い続けられ、
+  // managed の実行中ターンが決着した後に managed チャネルが終了することを検証する。
   it('quarantines a late unaddressable Managed response while Legacy stays usable', async () => {
     const late = deferred<NewSessionResponse>();
     const running = deferred<PromptResponse>();
@@ -2680,6 +2888,7 @@ describe('ACP Bridge execution engines', () => {
   });
 
   it.each(['load', 'resume'] as const)(
+    // 【補足】legacy で復元したセッションは、その後既定の選択が managed に変わっても、プロンプトが legacy に届くことを検証する。
     'restores a cold Legacy %s on Legacy after the default changes',
     async (operation) => {
       const p = paired();
@@ -2714,6 +2923,8 @@ describe('ACP Bridge execution engines', () => {
     },
   );
 
+  // 【補足】legacy での分岐が成功すると、分岐先 ID を select に渡して legacy で復元（load/resume）し、
+  // セッションが 2 つになることを検証する（managed は起動されない）。
   it('restores a successful Legacy branch on its source engine', async () => {
     const legacy = engineChannel('legacy', {
       extMethodImpl: (method) =>
@@ -2747,6 +2958,9 @@ describe('ACP Bridge execution engines', () => {
   });
 });
 
+// 【補足】隔離関連のテレメトリーイベント（名前が `channel.quarantine.` で始まるもの）だけを記録する偽の
+// BridgeTelemetry を作る。named('started') などで特定イベントの属性一覧を取り出して検証に使う。
+// それ以外のメソッド（スパン・コンテキスト）は渡された関数をそのまま実行するだけのダミー。
 function recordQuarantineEvents(): {
   telemetry: BridgeTelemetry;
   named: (suffix: string) => Array<Record<string, unknown>>;
@@ -2775,12 +2989,19 @@ function recordQuarantineEvents(): {
 /**
  * Let pending work run without moving fake time; `vi.waitFor` would advance
  * it and could reach an idle timeout that hides a missing retirement.
+ *
+ * 日本語
+ * 偽の時刻を進めずに、保留中の処理を走らせる。`vi.waitFor` だと時刻が進み、アイドルタイムアウトに
+ * 達してしまうことがあり、それが「退役（retirement）が起きていない」というバグを隠してしまう。
+ * 【補足】advanceTimersByTimeAsync(0) を 20 回繰り返し、Promise のマイクロタスクを十分に消化させる。
  */
 async function flushWithoutTime(): Promise<void> {
   for (let i = 0; i < 20; i++) await vi.advanceTimersByTimeAsync(0);
 }
 
-/** A child that reports active work, as a real `qwen --acp` child does. */
+/** A child that reports active work, as a real `qwen --acp` child does. （実際の `qwen --acp` の子と同じく、作業状況（active work）を報告する子の initialize 応答。） */
+// 【補足】initialize 応答の `_meta` でハートビート（作業保持の定期報告）対応を宣言する。これがあると
+// ブリッジはセッションの activeWorkState を子の報告に基づいて判断し、close に onlyIfUnheld を付ける。
 const activeWorkInitialize = () => ({
   protocolVersion: PROTOCOL_VERSION,
   agentInfo: { name: 'active-work-agent', version: '0' },
@@ -2795,6 +3016,8 @@ const activeWorkInitialize = () => ({
   },
 });
 
+// 【補足】子から作業状況のハートビート通知を送る（seq は単調増加の通番）。sessions[].holds が空なら
+// そのセッションは何も保持していない（決着済み）、hasRunningBackgroundTasks はバックグラウンドジョブ実行中を表す。
 async function reportActiveWork(
   handle: ReturnType<typeof engineChannel>,
   seq: number,
@@ -2810,14 +3033,16 @@ async function reportActiveWork(
   );
 }
 
-/** Lets pending work run on real timers. */
+/** Lets pending work run on real timers. （実時間タイマーの下で、保留中の処理を走らせる。） */
 async function settleRealTime(): Promise<void> {
   for (let i = 0; i < 5; i++) {
     await new Promise<void>((resolve) => setImmediate(resolve));
   }
 }
 
-/** Times out the next creation and lets it outlive its settlement grace. */
+/** Times out the next creation and lets it outlive its settlement grace. （次の作成をタイムアウトさせ、さらに決着の猶予期間も過ぎさせる。） */
+// 【補足】これで作成は「放棄されたが決着していない」状態になり、チャネルは new_session_settlement_overdue として
+// 隔離される。偽タイマー（vi.useFakeTimers）使用中に呼ぶ前提。
 async function abandonCreationPastGrace(
   bridge: AcpSessionBridge,
   initializeTimeoutMs: number,
@@ -2831,12 +3056,22 @@ async function abandonCreationPastGrace(
   await vi.advanceTimersByTimeAsync(initializeTimeoutMs);
 }
 
+// 【補足】sendPrompt に渡すテキスト 1 件のプロンプト要求を作る短縮ヘルパー。
 const prompt = (sessionId: string, text: string) => ({
   sessionId,
   prompt: [{ type: 'text' as const, text }],
 });
 
+// 【補足】隔離（quarantine）からの回復を検証する describe。隔離の流れ:
+//   1. 作成/復元の後始末失敗・決着遅延などで、チャネルが新規作業（新セッション・新ターン・サイド要求）を拒否し始める
+//   2. 決着済み（何も保持していない）セッションはすぐ閉じ、実行中の作業はそのまま決着を待つ（排出 = drain）
+//   3. 全セッションが閉じれば期限前でもチャネルを退役させる。期限（quarantineDrainTimeoutMs）に達したら
+//      実行中のターンを cancel して子を終了させる
+//   4. 子のプロセスツリーの解放が確認できるまで、そのエンジンは新規セッションを受け付けない
 describe('paired quarantine recovery', () => {
+  // 【補足】作成が決着遅延（new_session_settlement_overdue）で隔離されると、新しいプロンプト・他セッションからの
+  // メッセージによるターン開始・新規作成が拒否される一方、実行中のターンとサイド質問は決着まで続けられること、
+  // 隔離前にキューに入っていたプロンプトも開始されず拒否されること、全部決着したらチャネルが終了することを検証する。
   it('refuses new turns on a quarantined channel while its running turn settles', async () => {
     vi.useFakeTimers();
     const abandoned = deferred<NewSessionResponse>();
@@ -2867,6 +3102,7 @@ describe('paired quarantine recovery', () => {
     const waiting = await p.bridge.spawnOrAttach({ workspaceCwd: WS_A });
     const busy = await p.bridge.spawnOrAttach({ workspaceCwd: WS_A });
     // Answering a side question, so not settled, but not running a turn.
+    // サイド質問に回答中なので決着してはいないが、ターンを実行しているわけでもない。
     const side = p.bridge.generateSessionBtw(waiting.sessionId, 'side');
     const turn = p.bridge.sendPrompt(
       busy.sessionId,
@@ -2895,6 +3131,7 @@ describe('paired quarantine recovery', () => {
       },
     );
     // A message from another session is new input, not work settling.
+    // 他セッションからのメッセージは新しい入力であり、作業の決着ではない（だから受け付けない）。
     await expect(
       managed.agentConnection.extMethod('_qwencode/start_turn', {
         sessionId: waiting.sessionId,
@@ -2917,12 +3154,16 @@ describe('paired quarantine recovery', () => {
     running.resolve({ stopReason: 'end_turn' });
     await expect(turn).resolves.toMatchObject({ stopReason: 'end_turn' });
     // Queued before the quarantine, but still a new turn when it comes up.
+    // 隔離前にキューに入っていても、順番が来たときには新しいターンになるので拒否される。
     expect(await queued).toMatchObject({
       reason: 'new_session_settlement_overdue',
     });
     expect(managed.agent.promptCalls).toHaveLength(1);
     // Once settled the session is closed; the other one waits for its side
     // question, and the channel retires when both are gone.
+    //
+    // 日本語
+    // 決着したセッションは閉じられる。もう一方はサイド質問の回答を待ち、両方が無くなったらチャネルは退役する。
     await flushWithoutTime();
     expect(() => p.bridge.getSessionSummary(busy.sessionId)).toThrow(
       SessionNotFoundError,
@@ -2939,11 +3180,18 @@ describe('paired quarantine recovery', () => {
   it.each([true, false])(
     'retires the channel for an overdue settlement even after it clears (close answered: %s)',
     async (answersClose) => {
+      // 【補足】復元の決着遅延（restore_settlement_overdue）で隔離されたチャネルは、遅れていた復元が後で決着しても
+      // 隔離が解除されず（解除できるのはワークスペース変更の確認応答だけ）、最後のセッションが決着したら退役すること、
+      // 子が close に応答しない場合も close のタイムアウト（ACTIVE_WORK_CLOSE_TIMEOUT_MS）内に退役することを検証する。
       vi.useFakeTimers();
       const lateRestore = deferred<ReturnType<typeof receipt>>();
       const running = deferred<PromptResponse>();
       // Without an answer to the drain's close of the busy session, only the
       // bounded close can retire the channel.
+      //
+      // 日本語
+      // 排出（drain）が送る busy セッションの close に応答が無い場合、チャネルを退役させられるのは
+      // 時間制限付きの close（のタイムアウト）だけになる。
       const managed = engineChannel('managed', {
         loadSessionImpl: () => lateRestore.promise,
         promptImpl: () => running.promise,

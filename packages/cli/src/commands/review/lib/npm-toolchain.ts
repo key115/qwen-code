@@ -2408,9 +2408,12 @@ export const npmToolchainAdapter: ReviewToolchainAdapter = {
   // npm 型のルートで適用されるアダプターが「0 個」の場合、runBuildTest はそれでもここに委譲するので、
   // レポートには runNpmToolchain の的確な引き継ぎ note が載る（下の扱えない glob のゲートはその診断経路で
   // あって、デッドコードではない）。
-  // 【補足】「下の扱えない glob のゲート」は、この applies 内の hasUnmodeledWorkspaceGlob 判定（ここで
-  // false を返すことで npm が選ばれず、委譲時に runNpmToolchain 側の unmodeled 分岐が診断 note を出す）を
-  // 指すと読める【推測】。readRootPackage() は build/test スクリプトが無ければ null を返す（lib/workspaces.ts）。
+  // 【補足】「扱えない glob のゲート」が指すのは、runNpmToolchain() 内の `unmodeled`
+  // （hasUnmodeledWorkspaceGlob）分岐と読める【推測】（現在のファイルでは runNpmToolchain はこの定義より上にある）。
+  // applies() がここで false を返すので通常の選択では到達しないように見えるが、build-test.ts の
+  // runBuildTestUnguarded() が package.json のあるルートでは npmToolchainAdapter.run() に委譲するため、
+  // その分岐が診断用の unsupported note を出す経路として実際に使われる。
+  // readRootPackage() は build/test スクリプトが無ければ null を返す（lib/workspaces.ts）。
   applies: (root) => {
     const globs = readWorkspaceGlobs(root);
     if (globs.length > 0) {

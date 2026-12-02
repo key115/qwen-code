@@ -52,7 +52,7 @@ const TRAILING_URL_PUNCTUATION = /[.,;:!?]+$/;
 
 // 【補足】1 論理行のテキストをハイライト用トークン列に分割する。
 // - text: 論理行（改行で区切られた 1 行）の文字列
-// - index: 論理行の番号（0 が先頭行。行頭スラッシュコマンドは先頭行でのみ有効）
+// - index: 論理行の番号（0 が先頭行。slashCommands が無い場合、行頭スラッシュコマンドは先頭行でのみ有効）
 // - slashCommands: 登録済みコマンド一覧。渡された場合は実在する（valid な）コマンドだけを command にする
 // 戻り値は readonly 配列（呼び出し側での変更を型で禁止）。
 export function parseInputForHighlighting(

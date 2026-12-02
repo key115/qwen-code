@@ -417,8 +417,10 @@ export class LocalRecoveryBundle {
     }
   }
 
-  // 【補足】asset（メタデータ）を親に記録する。親は既存の値があればそれを返すので、
-  // 返ってきた値が渡した値と（正規化 JSON で）一致しなければ asset_conflict。同じキーに異なる内容を書かせない。
+  // 【補足】asset（メタデータ）を親に記録する。親（Java の persistence/.../WorkspaceRecoveryStore.asset()）は
+  // 同じキーに既存の値があれば一致を確認し（不一致なら親側で asset_conflict エラー）、verify 時は capture 時に
+  // 記録された値との一致も確認したうえで、受け取ったメタデータを返す。ワーカー側でも返された値が渡した値と
+  // （正規化 JSON で）一致するか再確認し、不一致なら asset_conflict。同じキーに異なる内容を書かせない。
   async asset(
     type: string,
     identity: string[],
@@ -539,7 +541,7 @@ export class LocalRecoveryBundle {
       count++;
     }
     // Each candidate-only path must already have an original entry.
-    // （コピー側にしか無いように見えるパスは、すべて元側にも対応するエントリを持っていなければならない）
+    // （コピー（candidate）側にあるパスは、それぞれ対応する元側のエントリを持っていなければならない＝コピーだけのパスは不可）
     for await (const copy of tree(this.root, candidate)) {
       const suffix = copy.path.slice(candidate.length);
       let original: BundleEntry;

@@ -45,7 +45,7 @@
 // 従来はそれぞれに最も費用の高い Step 4 の検証を済ませてから投稿直前に重複として外し、元スレッドが開いている間は毎回繰り返していた。
 // PR #9729 の第12・13ラウンドでは、それぞれ既出の Suggestion 7件・8件をすべて検証していた。
 // このコマンドは発見担当の候補をまとめてから検証担当へ分けるまでに、前回台帳の補助ファイルにある投稿済み一覧と照合する。
-// さらに、このマシンに同じラウンドが保存した指摘成果物があれば、その保留項目とも照合する。
+// さらに、前ラウンドが保存した指摘成果物がこのマシンにあり、かつそれが補助ファイルと同じラウンドのものであれば、その保留項目とも照合する。
 // 一致した候補は検証前に除く。
 // #7751 の script-lint と同じく照合判断をモデルに任せず、出力レポートをオーケストレーターの分割と compose-review の除外件数の表示に使う。
 // 保守的に照合し、重複を取りこぼしても従来どおり検証と投稿時の除外に回す。
@@ -57,7 +57,8 @@
 
 // 【補足】このファイルの役割: `qwen review dedup-candidates` サブコマンドの実装。
 // - 登録元: packages/cli/src/commands/review.ts（dedupCandidatesCommand）。オーケストレーター LLM が
-//   再レビューの Step 4 直前に、発見担当（finder）の候補 JSON と計画 JSON を渡して実行する。
+//   Step 4 で発見担当（finder）の候補を統合した後、検証担当用の分割ファイルを書く前に、候補 JSON と計画 JSON を渡して実行する
+//   （手順は packages/core/src/skills/bundled/review/SKILL.md に記載）。
 // - 入力: 計画（plan）と同じディレクトリの `qwen-review-pr-<n>-prev-ledger.json`（前回台帳の補助ファイル）と、
 //   `.qwen/reviews/` に保存された前回の指摘成果物（findings artifact、保留 D 項目のみ使用）。
 // - 出力: `qwen-review-pr-<n>-ledger-dedup.json`（LedgerDedupReport）。kept は検証の分担に、

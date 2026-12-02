@@ -3333,8 +3333,9 @@ function toBool(value: unknown, field: string): boolean {
 // submit.ts（投稿直前に同じ計算をやり直す）。大まかな流れ:
 // 1. 前ラウンドの台帳事実（prevLedgerFacts）を一度だけ読み、ラウンド番号・streak 等を確定する。
 // 2. 収束（churn / flat-trend）の判定と、クリティカル下限の強制（floorEnforcedReroute）。
-// 3. 件数（C / S）と各種上限（カバレッジ、検証、lint など）からイベントを決める。
-// 4. composeReviewBody() で二言語の本文を組み立て、予算内に収め、台帳マーカーを付ける。
+// 3. composeReviewBody() が件数（C / S）と各種上限（カバレッジ、検証、lint など）からイベントを決め、
+//    二言語の本文を組み立てて予算内に収める。
+// 4. その後 ledgerMarkerFor() で次ラウンド用の台帳マーカーを作り、本文に付ける。
 // `cliVersion = 'unknown'` のような既定値付き引数は、Java のオーバーロードの代わりになる。
 export function composeReview(
   input: ComposeReviewInput,
@@ -4402,7 +4403,7 @@ const EMPTY_PREV_FACTS = {
  * どちらかが満たされなければ、ラウンドは差分全体を読み直し、チェーンは壊れたままで、下の自己チェックは
  * 引き続きそう言わなければならない。
  * 【補足】サイドファイルは `qwen-review-pr-<n>-prev-ledger.json`（計画ファイルと同じディレクトリ）。
- * 前ラウンドが PR 本文に埋め込んだ台帳マーカーを pr-context が回収して書き出したもので、改ざんされうる
+ * 前ラウンドが投稿済みレビューの本文（review body）に埋め込んだ台帳マーカーを pr-context が回収して書き出したもので、改ざんされうる
  * 「信頼できない入力」として、ここで全フィールドを再検証・クランプしている。
  */
 function prevLedgerFacts(
@@ -13982,7 +13983,7 @@ export interface BodyCritical {
  * 日本語
  * 次のラウンドの台帳: このレビューが自分のものとして投稿するすべての指摘 — 起草されたインラインコメントと本文 Critical。低確信度の指摘は
  * どちらの入力にも届かない（端末表示のみ）ので、台帳はレビューが支持するクレームだけを持ち、それが次のラウンドが再主張するものである。
- * 【補足】台帳（Ledger）は、PR 本文に HTML コメントとして埋め込まれる機械用の記録（lib/ledger.ts の serializeLedger）。
+ * 【補足】台帳（Ledger）は、投稿するレビュー本文（PR の説明文ではない）に HTML コメントとして埋め込まれる機械用の記録（lib/ledger.ts の serializeLedger）。
  * 各指摘に `R<ラウンド>-<連番>` の id を振り、次のラウンドはそれを読み戻して同じ指摘を同じ id で追跡する。
  */
 export function buildLedger(

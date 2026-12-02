@@ -1117,7 +1117,8 @@ export function daemonInboundTraceIdCaptureMiddleware(
 // 【補足】テレメトリミドルウェアを生成するファクトリ関数（Express のミドルウェアは (req, res, next) 関数）。
 // 処理の流れ:
 // 1. resolveDaemonTelemetryRoute() で対象ルートか判定。対象外なら next() だけ呼んで終わる。
-// 2. pre_resolved ルートならここでワークスペースを解決し、ハッシュ化する（生のパスは送らない）。
+// 2. handler_resolved 以外のルート（pre_resolved や帰属指定のないルート）ならここでワークスペースを
+//    解決し、ハッシュ化する（生のパスは送らない）。
 // 3. クライアント ID ヘッダー、遅延ランタイム待ち時間、W3C トレースコンテキストを取得する。
 // 4. withDaemonRequestSpan() でスパンを開き、その中で next() を呼んで後続ハンドラーを実行する。
 // 5. レスポンスの 'finish' か 'close' イベント（どちらか先の 1 回だけ）でスパンとメトリクスを確定する。

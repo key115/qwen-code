@@ -7,7 +7,7 @@
 // 【補足】このファイルの役割: フッター等に表示する現在の git ブランチ名を追跡するフック。
 // git サブプロセスを起動せず、コアの utils/gitDirect.ts が .git ディレクトリを直接読んで解決する。
 // 更新検知は 2 段構え: (1) reflog の fs.watch（watchRepoBranch）、(2) 5 秒ごとのポーリング（取りこぼし対策）。
-// 主な呼び出し元: ui/AppContainer.tsx、ui/opentui/opentui-app-shell.tsx。
+// 主な呼び出し元: ui/AppContainer.tsx、ui/opentui/opentui-app-shell.tsx、ui/opentui/dialogs-misc.tsx。
 // primeGitBranchName() は ui/startInteractiveUI.tsx から最初の描画前に呼ばれ、結果をモジュール内 Map にキャッシュする。
 import { useState, useEffect, useRef } from 'react';
 import {

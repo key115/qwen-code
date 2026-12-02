@@ -210,7 +210,6 @@ export function BackgroundTaskViewProvider({
 
   // 【補足】選択はインデックスと項目 ID（entryId）の両方で保持する。一覧が並べ替わっても ID で同じ項目を追跡でき、
   // 項目が消えたときはインデックスで近くの行にフォールバックする（下の selectedIndex の計算を参照）。
-
   const [selection, setSelection] = useState<{ index: number; id?: string }>({
     index: 0,
   });

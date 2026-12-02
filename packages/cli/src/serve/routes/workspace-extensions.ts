@@ -1011,6 +1011,8 @@ export function registerWorkspaceExtensionRoutes(
   // 読み取り系は resolve(req, res, false)、変更系は resolve(req, res, true)（信頼必須）でコントローラーを得る。
   // 読み取り系では captureGenerationAssertion() で得た関数を処理の前後で呼び、
   // 途中でワークスペースのランタイム世代が閉じられていないか（再起動等）を確認する。
+  // 先頭の registerManagedPackagePreparation() は {base}/managed-packages/... の 2 ルートを登録する
+  // （./managed-package-preparation.ts）。
   const registerFor = (base: string, resolve: ResolveController): void => {
     registerManagedPackagePreparation(app, base, resolve, mutate);
     // GET {base} — read-only installed extension status.

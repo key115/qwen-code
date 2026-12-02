@@ -135,7 +135,8 @@ export class SessionAgentEventHub {
       if (entry) this.deliverRun(key, entry.frame);
     }, this.throttleMs);
     // 【補足】unref() により、このタイマーだけが残っていても Node.js プロセスの終了を妨げない。
-    // `?.()` はメソッドが存在する場合のみ呼ぶオプショナル呼び出し（ブラウザ互換の環境向け）。
+    // `?.()` はメソッドが存在する場合のみ呼ぶオプショナル呼び出し
+    // （【推測】unref を持たないタイマー実装（ブラウザやテスト用フェイクタイマー等）への備え）。
     timer.unref?.();
     this.pending.set(key, { frame, timer });
   }

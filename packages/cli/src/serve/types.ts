@@ -71,10 +71,10 @@ import type {
  *   リクエストは並行に実行できる（ACP 層が sessionId で振り分ける）。
  * `native`（Stage 2 以降）: プロセス内マルチセッション、AsyncLocalStorage。未実装。
  */
-// 【補足】ServeProfile: 'hosted-harness' はホスト型ハーネス（外部サービスに組み込まれる運用形態）向けのプロファイル。
-// ServeChannelSelection: デーモン管理のワーカーで動かすチャネル（Slack 等の外部連携）の選択。
-// 全部か、名前指定かの判別可能ユニオン。
 export type ServeMode = 'http-bridge' | 'native';
+// 【補足】ServeProfile: 'hosted-harness' はホスト型ハーネス（外部サービスに組み込まれる運用形態）向けのプロファイル。
+// ServeChannelSelection: デーモン管理のワーカーで動かすチャネル（Telegram・DingTalk 等の外部連携、
+// packages/channels/*）の選択。全部か、名前指定かの判別可能ユニオン。
 export type ServeProfile = 'default' | 'hosted-harness';
 
 export type ServeChannelSelection =

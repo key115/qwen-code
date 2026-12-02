@@ -25,7 +25,7 @@
  *
  * 【補足】このファイルの役割: 入力欄の下に出るステータス行（OpenTuiFooter）と、入力欄の上に出る
  * 「スピナー + 経過時間 + トークン数 + esc でキャンセル」行（OpenTuiLoadingIndicator）を提供する。
- * どちらも packages/cli/src/ui/opentui/opentui-app-shell.tsx の OpenTuiAppShell から描画される。
+ * どちらも packages/cli/src/ui/opentui/opentui-app-shell.tsx の OpenTuiApp から描画される。
  * 承認モード（ApprovalMode: default / plan / auto-edit / auto / yolo）は、ツール実行時に
  * ユーザー確認を求めるかどうかの権限設定で、Shift+Tab で切り替えられる。
  */

@@ -40,7 +40,8 @@ import { isInternalWorkspaceRuntime } from '../workspace-runtime-visibility.js';
 import type { SendBridgeError } from '../server/error-response.js';
 
 // 【補足】server.ts から注入される依存。関数として受け取ることで、テストで差し替えやすくしている。
-// - available: 停止機能が使える状態か（デーモン起動完了前やシャットダウン中は false）
+// - available: 停止機能が使える状態か（子プロセス管理などの必要な依存が揃わない構成、
+//   デーモン起動完了前、シャットダウン中は false）
 // - ownsBridge: そのランタイムのブリッジ（ACP 子プロセス）をこのデーモンが管理しているか
 // - getCapacity: ACP 子プロセスの使用数と上限（応答に添えて UI が容量表示に使う）
 // - getActivity: ワークスペースの進行中アクティビティ数（接続・メモリ処理・チャネル・音声など）。
@@ -161,7 +162,8 @@ export function registerWorkspaceRuntimeStopRoutes(
   // 2. 有効なスケジュールタスク（cron）があれば 'enabled_scheduled_tasks' を追加
   //    （停止するとスケジュール実行が止まるため）。読み取り失敗は 'scheduled_tasks_unknown'
   // 3. ブリッジのスナップショット（runtimeEpoch, stopToken, セッション一覧, 直前の停止結果 lastStop）を取得
-  // 4. await の間に状態が変わり得るので blockers() を再評価し、Set で重複を除いて結合する
+  // 4. await の間に状態が変わり得るので blockers() を再評価し、スナップショット側の blockedReasons
+  //    （スナップショットが取れなければ 'unsupported'）も加えて、Set で重複を除いて結合する
   // `...snapshot` を後ろに展開しているので、スナップショットがあればその値が既定値を上書きする。
   // ただし blockedReasons は最後に置き、結合済みの値が必ず採用されるようにしている。
   const preview = async (runtime: WorkspaceRuntime) => {

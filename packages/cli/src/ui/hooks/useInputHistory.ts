@@ -8,7 +8,7 @@
 // 順にたどって入力欄に呼び出す「入力履歴ナビゲーション」を実装するフック（シェルの履歴機能に相当）。
 // historyIndex は「最新から何件さかのぼったか」（-1 は履歴をたどっていない状態）。
 // 履歴をたどり始める直前の入力内容を originalQueryBeforeNav に退避し、↓ で最後まで戻ったら復元する。
-// 主な呼び出し元: ui/components/InputPrompt.tsx、ui/opentui/input-history.ts。
+// 主な呼び出し元: ui/components/InputPrompt.tsx（ui/opentui/input-history.ts はこのフックをフレームワーク非依存に移植したもの）。
 // userMessages は古い順の配列で、`userMessages.length - 1 - index` で新しい方から参照している。
 import { useState, useCallback } from 'react';
 

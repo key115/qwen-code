@@ -14,11 +14,14 @@
 // then *discarded* unanchorable Suggestions from the PR. This makes the number
 // a computed value: the agent quotes the code (which it can see), the diff
 // decides the line (which it cannot miscount).
-// qwen review resolve-anchors は各指摘が引用するコード片を取得済みの差分と照合し、GitHub が必要とする行番号を求める。
-// 以前のステップ 7 はレビュー担当エージェントが報告した行番号を投稿していた。
-// GitHub は 1 件でもそのファイルのどのハンクにもない行を指すと、Create Review 全体を 422 で拒否する。
-// 行の数え間違い 1 件で全 Critical の投稿に失敗し、その後の復旧では位置を特定できない Suggestion が PR から消えていた。
-// エージェントには読めるコードを引用してもらい、その行番号は差分から算出する。
+//
+// 日本語
+// `qwen review resolve-anchors`: 各指摘が引用するコード片を取得済みの差分と照合し、GitHub が必要とする行番号に変換する。
+// 以前の Step 7 はレビュー担当エージェントが報告した行番号をそのまま投稿していた。GitHub は、コメントのうち 1 件でも
+// そのファイルのどのハンクにも入らない行を指すと、Create Review の呼び出し全体を 422 で拒否する（全部か無しか）。
+// そのため数え間違えたアンカー 1 件がレビュー内のすべての Critical を道連れにし、さらにその後の復旧経路では
+// 位置を特定できない Suggestion が PR から「捨てられて」いた。このコマンドは行番号を計算値にする:
+// エージェントは（自分に見える）コードを引用し、行は（数え間違えようのない）差分が決める。
 //
 // 【補足】このファイルの役割: `qwen review resolve-anchors` サブコマンドの実装。
 // 入力 JSON（[{id, path, anchor, line?}]）を検証し、./lib/anchors.ts の resolveAnchors() で

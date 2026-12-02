@@ -99,7 +99,7 @@ export function* parseInkMarkdownBlocks(
       continue;
     }
     // A fenced block can interrupt a visual table without closing it.
-    // フェンスブロックは、表示中の表を閉じずに割り込むことができる。
+    // フェンスブロックは、視覚的な表（表として描画中の表）を閉じずに割り込むことができる。
     if (codeMatch) {
       codeDelimiter = codeMatch[1];
       fence = { kind: 'code', info: codeMatch[2], content: [] };

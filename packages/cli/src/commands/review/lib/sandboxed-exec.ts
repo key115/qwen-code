@@ -1052,8 +1052,9 @@ export interface ContainerReapResult {
  * 日本語
  * 期限で止められなかったコンテナを強制削除し、`inspect` で動いていないことを確認する。検証可能な
  * `ReviewTeardownStatus` を返すので、呼び出し側は後始末の失敗を黙って無視せず、残ったコンテナを報告できる。
- * 【補足】判定: inspect が成功し Running=false → clean、"no such container" → clean（削除済み）、
- * rm も inspect も stderr なしで失敗 → clean、それ以外 → failed（詳細付き）。
+ * 【補足】判定: inspect が成功し Running=false → clean（Running=true や想定外の出力は failed）、
+ * inspect の stderr が "no such container/object" → clean（削除済み）、
+ * rm が失敗しておらず inspect が stderr なしで非 0 終了 → clean、それ以外（rm/inspect の起動失敗を含む）→ failed（詳細付き）。
  */
 export function reapContainer(
   runtime: ContainerRuntime,

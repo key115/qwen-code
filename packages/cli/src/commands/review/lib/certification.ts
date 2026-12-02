@@ -34,7 +34,8 @@ import { briefPath } from './prompt-record.js';
 // 【補足】このファイルの役割: レビューのサブエージェントが「割り当てられた仕事を本当にしたか」を、
 // トランスクリプトから解析した AgentRecord（lib/transcripts.ts）に基づいて判定する基本述語群。
 // - lib/layer-audit-gate.ts が readBrief() を、lib/retirement.ts が readFindingsPointer() を使う。
-// - lib/coverage.ts や recover-findings.ts も chunkOfKey() 等を組み合わせて使う。
+// - lib/coverage.ts が openedBrief() / declaresOwnUncoverable() / readFindingsPointer() を、
+//   recover-findings.ts が chunkOfKey() 等を組み合わせて使う。
 // いずれも「パス名の言及」ではなく「成功したツール呼び出しの引数がパスと完全一致するか」で判定し、
 // `.bak` のような似た名前や、grep/ls での言及だけを「読んだ」と誤認しないようにしている。
 

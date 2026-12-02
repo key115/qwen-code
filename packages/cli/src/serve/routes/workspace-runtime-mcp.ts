@@ -90,7 +90,7 @@ function requireRuntimeCoordinator(runtime: WorkspaceRuntime, res: Response) {
 // 【補足】reload の本文を検証する。
 // - forceReconnectAll: boolean（全サーバーを強制再接続）
 // - forceReconnectWhich: 空でない文字列の配列（指定サーバーだけ強制再接続）
-// 両方同時の指定は矛盾するので 400。不正なら 400 を返して null、正常なら指定された項目だけを持つ
+// forceReconnectAll: true と forceReconnectWhich の同時指定は矛盾するので 400。不正なら 400 を返して null、正常なら指定された項目だけを持つ
 // オブジェクトを返す（条件付きスプレッド `...(cond ? {} : {...})` で未指定のキーを含めない）。
 function parseReloadOptions(body: Record<string, unknown>, res: Response) {
   const forceReconnectAll = body['forceReconnectAll'];

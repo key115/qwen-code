@@ -167,6 +167,8 @@ function ArenaFrame({
   children?: React.ReactNode;
 }) {
   const { width } = useTerminalDimensions();
+  // 【補足】下部ヒント行の JSX コメントの訳: ヒントは 1 行分として計上しているので、折り返して
+  // 計上外の行に食い込む代わりに、枠の内容幅（領域幅から罫線とパディングを引いた幅）で切り詰める。
   return (
     <box
       flexDirection="column"
@@ -201,9 +203,7 @@ function ArenaFrame({
         <text fg={C.dim}>
           {/* The hint is charged one row, so it clips to the frame's content
               columns (region width less border and padding) instead of
-              wrapping onto a row the chrome count never paid for.
-              （ヒントは 1 行分として計上しているので、折り返して計上外の行に食い込む代わりに、
-              枠の内容幅（領域幅から罫線とパディングを引いた幅）で切り詰める。） */}
+              wrapping onto a row the chrome count never paid for. */}
           {clipToWidth(hint, Math.max(1, dialogAreaWidth(width) - 6))}
         </text>
       </box>
@@ -1253,6 +1253,8 @@ function ArenaSelect({
     Math.max(1, Math.min(MAX_TASK_DISPLAY_LENGTH, frameContentWidth - 8)),
   );
 
+  // 【補足】下の「Select a winner」行の JSX コメントの訳: この文言（33 桁）は 1 行として計上しているので、
+  // ヒントと同様に枠の内容幅で切り詰め、計上外の行に折り返さないようにする。
   return (
     <ArenaFrame
       title="Arena Results"
@@ -1266,9 +1268,7 @@ function ArenaSelect({
         <text fg={C.dim}>
           {/* Charged one row, so at thirty-three columns it clips to the
               frame's content width like the hint does, instead of wrapping
-              onto a row the chrome count never paid for.
-              （1 行として計上しているので、33 桁幅ではヒントと同様に枠の内容幅で切り詰め、
-              計上外の行に折り返さないようにする。） */}
+              onto a row the chrome count never paid for. */}
           {clipToWidth(ARENA_SELECT_WINNER, frameContentWidth)}
         </text>
       </box>

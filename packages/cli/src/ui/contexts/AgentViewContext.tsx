@@ -588,14 +588,14 @@ export function AgentViewProvider({
   useArenaInProcess(config ?? null, actions);
   useTeamInProcess(config ?? null, actions);
 
+  // 【補足】下の JSX コメントの訳: 常にマウントされるキュー配送。登録済みエージェントごとに 1 つの flusher を置く。
+  // 配送が key 付きコンポーザーのマウント有無に依存してはならない（#10148）。
   return (
     <AgentViewStateContext.Provider value={state}>
       <AgentViewActionsContext.Provider value={actions}>
         {/* Always-mounted queue delivery, one flusher per registered agent
             — delivery must not depend on the keyed composer being mounted
-            (#10148).
-            （常にマウントされるキュー配送。登録済みエージェントごとに 1 つの flusher を置く。
-            配送が key 付きコンポーザーのマウント有無に依存してはならない） */}
+            (#10148). */}
         {[...agents.keys()].map((agentId) => (
           <AgentQueueFlusher key={agentId} agentId={agentId} />
         ))}

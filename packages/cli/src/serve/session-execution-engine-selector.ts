@@ -164,7 +164,7 @@ const managedEngineUnavailable: ChannelFactory = async () => {
 // 作成元（creator）が付与したソース情報は、セッションを対象外にする方向にしか働かない。
 // 【補足】次のいずれかなら Managed の対象外（Legacy 固定）:
 // デーモン所有のスタンドアロンセッション、サブセッション（親あり）、worktree/branch 指定、
-// 'default' 以外のソース種別、または sourceId 付きのソース。
+// sourceType が指定されていて、それが 'default' 以外か、sourceId も付いている場合。
 // 引数型の `Extract<Union, { operation: 'spawn' }>` はユニオン型から spawn の分岐だけを取り出す
 // ユーティリティ型で、これにより selection.request が BridgeSpawnRequest として扱える。
 function isDeferredCreation(

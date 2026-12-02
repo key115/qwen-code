@@ -7,7 +7,8 @@
 // 【補足】このファイルの役割: レビュー対象 PR のビルド/テストを、ホストから隔離されたローカル微小 VM（microVM:
 // firecracker / vfkit）の中で実行するための `guest-exec-v1` プロトコルのクライアント実装。
 // 設計書: docs/design/2026-11-24-review-tiered-sandbox.md（Phase 2-B「本地 microVM guest-exec-v1 実時ブリッジ」）。
-// - 呼び出し元: lib/sandboxed-exec.ts（executeViaGuestBridge / executeViaGuestBridgeSync / closeGuestSessionSync / reapVmWorker）、
+// - 呼び出し元: lib/sandboxed-exec.ts（executeViaGuestBridge / executeViaGuestBridgeSync / closeGuestSessionSync / reapVmWorker を
+//   再エクスポートし、packages/cli/src/commands/review/build-test.ts・test-efficacy.ts・test-delta.ts がそれ経由で使う）、
 //   lib/sandbox-backends.ts（validateBridgeSocketEndpoint でブリッジの UDS を検査）。
 // - 通信路: Unix ドメインソケット（UDS）。各フレームは「1 バイトの ASCII 種別 + 4 バイトのビッグエンディアン長 + ペイロード」。
 // - フレーム種別:
@@ -677,7 +678,7 @@ function parseEndPayload(payload: Buffer): GuestEndPayload | null {
 // ブリッジソケット経由でゲストから返されたフレームの並び全体を検証し、解釈する。
 // ハンドシェイク応答の欠落、途中で切れたストリーム（Z フレームなし）、末尾の不完全なバイト、出力の上限超過、SHA-256 の不一致を拒否する。
 // 【補足】期待する並び: A（プロトコル名が一致）→ O/E を任意個 → Z。途中に R があれば拒否、Z の後にフレームがあればエラー。
-// 最後に O/E を連結した実際の出力の SHA-256 を、Z に書かれた値と照合する（改ざんや欠落の検出）。
+// 最後に O を連結した標準出力と E を連結した標準エラーそれぞれの SHA-256 を、Z に書かれた stdoutSha256 / stderrSha256 と照合する（改ざんや欠落の検出）。
 // ok が true になるのは、タイムアウトせず、シグナルなしで、終了コード 0 の場合だけ。
 export function evaluateGuestResponseWire(
   wire: Buffer,

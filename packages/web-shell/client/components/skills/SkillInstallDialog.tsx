@@ -33,9 +33,26 @@ import {
 import { Spinner } from '../ui/spinner';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '../ui/tabs';
 
+// 【補足】このファイルの役割: スキルをインストールするモーダルダイアログ SkillInstallDialog。
+// インストール元は 3 種類（GitHub の URL、デーモン側のローカルフォルダー、ZIP ファイル）。
+// - ZIP で、デーモンが 'skill_archive_install' 機能を持つ場合（props.archive あり）:
+//   ZIP をバイナリのまま archive.install() でアップロードする新方式。通信断・タイムアウト時は
+//   attemptId（試行 ID）で結果を後から照会できる（PendingInstall）。
+// - それ以外: base64 化した ZIP、または GitHub/フォルダー指定を onInstall() に渡す旧方式。
+// 主な呼び出し元: components/skills/SkillsManagerPage.tsx（「インストール」ボタン）。
+// エラーコード → ローカライズ済みメッセージの変換は installErrorMessage() が担う。
+
 type InstallSource = 'github' | 'folder' | 'zip';
+// 【補足】旧方式（base64 を JSON 本文に埋め込む）で送れる ZIP の上限バイト数。
+// 【推測】base64 化すると約 4/3 倍になるため、7,864,071 × 4/3 ≈ 10 MiB の JSON 本文上限に収まる値。
 const MAX_SKILL_ZIP_BYTES = 7_864_071;
 
+// 【補足】インストール失敗時のエラーを利用者向けメッセージに変換する。
+// デーモンの HTTP エラー本文（error.body.code）の既知コードごとに対処方法（guidance）を選び、
+// サーバーからの詳細（detail）があれば前に付ける。nativeArchive は新方式アーカイブの場合に
+// サイズ・エントリ数上限の文言を切り替えるためのフラグ。
+// 【補足】`(error as { body?: unknown }).body` は型アサーション（Java のキャストに近いが実行時検査は無い）。
+// 直前の `typeof error === 'object'` チェックで安全性を担保している。
 function installErrorMessage(
   error: unknown,
   t: ReturnType<typeof useI18n>['t'],
@@ -106,6 +123,8 @@ function installErrorMessage(
   return detail || t('skills.install.failed');
 }
 
+// 【補足】archive が undefined なら旧方式のみ。指定時は新方式アーカイブインストール用のコールバック群:
+// install（アップロード）、lookup（attemptId で結果照会）、committed（成功後の後処理。一覧再読み込み等）。
 interface SkillInstallDialogProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
@@ -124,12 +143,15 @@ interface SkillInstallDialogProps {
   };
 }
 
+// 【補足】結果が不明なまま終わった新方式インストールの試行。「結果を確認」ボタンで lookup を再実行する。
 interface PendingInstall {
   attemptId: string;
   lookup(attemptId: string): Promise<DaemonSkillInstallAttempt | undefined>;
   committed(result: DaemonSkillMutationResult): Promise<void>;
 }
 
+// 【補足】File を base64 文字列に変換する。String.fromCharCode(...) に巨大配列を一度に展開すると
+// 引数の数の上限でスタックあふれ（RangeError）になるため、0x8000（32KiB）ずつ区切って文字列化する。
 async function fileToBase64(file: File): Promise<string> {
   const bytes = new Uint8Array(await file.arrayBuffer());
   let binary = '';
@@ -157,6 +179,8 @@ export function SkillInstallDialog({
   const [resultNotice, setResultNotice] = useState<string | null>(null);
   const [pending, setPending] = useState<PendingInstall | null>(null);
   const [controller, setController] = useState<AbortController | null>(null);
+  // 【補足】controller は新方式アップロード中の中断用 AbortController。この effect のクリーンアップで、
+  // controller が差し替わる時やダイアログのアンマウント時に進行中のアップロードを中断する。
   useEffect(() => () => controller?.abort(), [controller]);
 
   function reset() {
@@ -171,6 +195,9 @@ export function SkillInstallDialog({
     setPending(null);
   }
 
+  // 【補足】新方式インストールがデーモン側で確定（committed）した後の処理。complete() で後処理
+  // （SkillsManagerPage の completeArchiveInstall）を行い、成功ならダイアログを閉じる。後処理だけが
+  // 失敗した場合は「インストール自体は成功したが有効化で警告」としてダイアログに表示する。
   async function committed(
     result: DaemonSkillMutationResult,
     complete: PendingInstall['committed'],
@@ -193,6 +220,10 @@ export function SkillInstallDialog({
     }
   }
 
+  // 【補足】結果不明の試行をデーモンに照会する。受領情報（receipt）の state ごとの扱い:
+  // - committed: 成功。committed() へ
+  // - not_committed / recovery_required: 失敗が確定。エラーと残存パス（retainedPaths）を表示
+  // - running / 不明: まだ分からないので通知だけ表示し、再確認を待つ
   async function checkResult(attempt: PendingInstall) {
     setInstalling(true);
     setError(null);
@@ -236,6 +267,12 @@ export function SkillInstallDialog({
     }
   }
 
+  // 【補足】「インストール」ボタンの処理。手順:
+  // 1. 入力検証（名前・URL・パス・ZIP の有無）。不足なら Error を投げ、catch でメッセージ表示
+  // 2. ZIP かつ新方式が使えるなら、サイズ上限を確認して archive.install() でアップロード。
+  //    ステータス不明・5xx・408（タイムアウト）・499（クライアント切断）の場合は、デーモン側で
+  //    完了している可能性があるため PendingInstall として結果照会に切り替える
+  // 3. それ以外は旧方式の source を組み立てて onInstall() を呼ぶ
   async function submit() {
     setInstalling(true);
     setError(null);
@@ -262,6 +299,7 @@ export function SkillInstallDialog({
                 limit: maxBytes / 1024 / 1024,
               }),
             );
+          // 【補足】await を跨いでも値が変わらないよう、現時点の archive と scope をローカル定数に固定する。
           const activeArchive = archive;
           const activeScope = scope;
           const activeController = new AbortController();
@@ -313,6 +351,10 @@ export function SkillInstallDialog({
     }
   }
 
+  // 【補足】描画上のポイント:
+  // - インストール中は onOpenChange を無視してダイアログを閉じさせない。外側クリックでも閉じない
+  // - 結果照会待ち（pending）中は入力欄を無効化し、「確認を中止」「結果を確認」ボタンを表示する
+  // - アップロード中（controller あり）は左のボタンが「リクエストを取消」になり、abort() を呼ぶ
   return (
     <Dialog
       open={open}

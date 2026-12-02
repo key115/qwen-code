@@ -4,6 +4,13 @@ import {
   WeComCallbackChannel,
 } from './wecom-callback-adapter.js';
 
+// 【補足】このファイルの役割: 'wecom-callback' チャネル（WeCom 自建アプリの HTTP コールバック方式）の
+// ChannelPlugin 定義。index.ts から再エクスポートされ、packages/cli/src/commands/channel/channel-registry.ts
+// が `import('@qwen-code/channel-wecom')` の callbackPlugin を channelType 'wecom-callback' として登録する。
+// 必須項目は企業 ID（corpId）、アプリ ID（agentId）、アプリの Secret（corpSecret）、
+// コールバック検証用の Token と EncodingAESKey（メッセージ暗号鍵）。
+// webhookHost/webhookPort はコールバックを受ける HTTP サーバーの待ち受けアドレス（既定 127.0.0.1:8645）。
+// 実体のチャネルは wecom-callback-adapter.ts の WeComCallbackChannel。
 export const callbackPlugin: ChannelPlugin = {
   channelType: 'wecom-callback',
   displayName: 'WeCom Callback',
@@ -67,6 +74,8 @@ export const callbackPlugin: ChannelPlugin = {
         exclusiveMinimum: 0,
       },
     ],
+    // 【補足】保存前の設定検証。agentId と encodingAESKey が `$ENV_NAME` 形式なら、
+    // 形式上正しいダミー値（'1'、43 文字の 'A'）に置き換えてから parseCallbackConfig() で検証する。
     validateConfig: (config) => {
       try {
         const probe = { ...config };
@@ -80,6 +89,7 @@ export const callbackPlugin: ChannelPlugin = {
             /^\$[A-Za-z_][A-Za-z0-9_]*$/.test(value)
           ) {
             // Environment values receive full validation when the channel starts.
+            // 環境変数から得る値は、チャネル起動時に完全な検証を受ける。
             probe[field] = placeholder;
           }
         }

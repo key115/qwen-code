@@ -11,7 +11,8 @@
 // 3. 稼働中セッション数 + 受け入れ処理中の数が上限（maxTotalSessions）以上なら
 //    TotalSessionLimitExceededError
 // を投げる。通過すると予約（reservation）を返し、ブリッジはセッション確立後や失敗時に release() する。
-// 生成: run-qwen-serve.ts（runtime.createTotalSessionAdmissionController）。admit は各ブリッジの
+// 生成: run-qwen-serve.ts（runtime.createTotalSessionAdmissionController）と server.ts（createServeApp）。
+// admit は各ブリッジの
 // BridgeOptions.freshSessionAdmission に渡され、drain 系メソッドはワークスペース削除処理から呼ばれる。
 
 import {

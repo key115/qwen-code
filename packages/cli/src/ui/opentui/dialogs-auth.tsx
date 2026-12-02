@@ -443,15 +443,15 @@ function FieldText({
   const spans = caretSpans({ text: value, cursor: caret });
   const before = sanitizeTerminalText(spans.before);
   const after = sanitizeTerminalText(spans.after);
+  // 【補足】下の JSX 内の英語コメントの訳: キャレット位置の文字は、どこにフォーカスがあっても値の一部である。
+  // どの入力欄にキャレットがあるかを示すのはハイライトだけ。非アクティブ時にこの文字を落とすと、
+  // 保持している値より 1 文字短く表示されてしまう。
   return (
     <>
       {before ? <text fg={C.text}>{before}</text> : null}
       {/* The character belongs to the value whatever owns the focus; only the
           highlight says which field the caret is in. Dropping it while inactive
-          would print a value one character shorter than the one held.
-          日本語: キャレット位置の文字は、どこにフォーカスがあっても値の一部である。
-          どの入力欄にキャレットがあるかを示すのはハイライトだけ。非アクティブ時に
-          この文字を落とすと、保持している値より 1 文字短く表示されてしまう。 */}
+          would print a value one character shorter than the one held. */}
       {active ? (
         <text id={`screen-reader-caret-active-${caret}`} bg={C.accent}>
           {sanitizeTerminalText(spans.at) || ' '}
@@ -1285,6 +1285,8 @@ function ModelsStep({
     );
   }
 
+  // 【補足】下の JSX 内の英語コメント（モデル行のラベル）の訳: 課金されているのは物理 1 行なので、
+  // ラベルは折り返さずに、その行が残す列幅で切り詰める（clipToWidth）。
   return (
     <box flexDirection="column" marginTop={1}>
       <box marginTop={1}>
@@ -1330,9 +1332,7 @@ function ModelsStep({
                 </box>
                 <box flexGrow={1}>
                   {/* One charged physical row, so the label clips to the
-                      columns the row leaves it instead of wrapping.
-                      日本語: 課金されているのは物理 1 行なので、ラベルは折り返さずに
-                      行が残す列幅で切り詰める。 */}
+                      columns the row leaves it instead of wrapping. */}
                   <text fg={color}>
                     {clipToWidth(item.label, modelLabelWidth)}
                   </text>

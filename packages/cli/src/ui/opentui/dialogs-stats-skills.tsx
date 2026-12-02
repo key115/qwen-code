@@ -216,6 +216,7 @@ export function OpenTuiStatsDialog(props: {
   });
   const SERIES_COLORS = getSeriesColors();
 
+  // 【補足】下の JSX コメント `Tab bar` の訳: タブバー（Session / Activity / Efficiency）。
   return (
     <box
       flexDirection="column"
@@ -242,7 +243,7 @@ export function OpenTuiStatsDialog(props: {
       // docs/design/2026-09-10-opentui-parity-defect-sweep.md 参照）。
       flexShrink={0}
     >
-      {/* Tab bar （タブバー） */}
+      {/* Tab bar */}
       <box flexDirection="row">
         {TABS.map((t) => {
           const active = t.name === tab;

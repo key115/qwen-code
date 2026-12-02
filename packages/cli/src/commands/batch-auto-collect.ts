@@ -39,8 +39,9 @@ import {
 } from './batch-workflow.js';
 import { isWithinRoot } from '../config/path-comparison.js';
 
-// 【補足】collector の依存をまとめたオプション。log / env / api / now が任意（`?:`）なのは、
-// テストでモック（偽の API や固定時刻）を差し込めるようにするため（依存性注入の簡易版）。
+// 【補足】collector の依存をまとめたオプション。log / env / api / now は任意（`?:`）で、省略時は既定値を使う。
+// 本番（startup-prefetch.ts）は projectRoot / notify / resolveEndpoint / log だけを渡す。
+// 【推測】env / api / now は、テストでモック（偽の API や固定時刻）を差し込めるようにするため（依存性注入の簡易版）。
 export interface BatchAutoCollectOptions {
   /** Project root of this session; only its tasks are collected. */
   // このセッションのプロジェクトルート。

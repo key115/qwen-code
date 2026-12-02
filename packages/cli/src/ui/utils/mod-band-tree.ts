@@ -189,7 +189,8 @@ export interface ModBandPalette {
 
 // Claude Code's theme keys that have no counterpart here yet.
 // Claude Code のテーマキーのうち、こちらにまだ対応する色が無いもの。
-// 【補足】これらが指定された場合は undefined（既定色）にする。chalk の色名と偶然重ならないよう明示的に弾いている。
+// 【補足】これらが指定された場合、modBandColor() は undefined（既定色）を返す。現状どのキーも NAMED / CODED に
+// 該当しないので、この集合が無くても結果は同じ。対応する色が未整備であることを明示するためのもの【推測】。
 const UNMAPPED_KEYS = new Set([
   'inverseText',
   'remember',

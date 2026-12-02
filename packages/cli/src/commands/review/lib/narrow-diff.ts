@@ -41,6 +41,7 @@
 // the same head commit. That is the only cross-capture fact this needs, and it
 // is the one fact that was never in doubt.
 // PR 自身の差分を、基準点からの変更範囲に絞る。
+// これは包含判定器（containment oracle）を置き換えるものである。
 // 以前は anchor..head を別に取得してレビュー対象として公開し、その各ハンクが PR 自身の base..head 差分にもあると後から証明しようとしていた。
 // GitHub のPR差分に表示されない行へコメントを付けると422になり、一括の Create Review 呼び出し全体が失敗するためである。
 // 手書きの照合では二つの unified diff を突き合わせ、行数を省略した見出し、削除の接合位置、情報が失われる UTF-8 デコード、ハンク間での同じ行の再利用、位置を無視した内容一致などが漏れた。
@@ -62,6 +63,9 @@
 // - 出力は常に base..head 側のテキストから切り出すため、GitHub の PR 差分に存在しない行が
 //   レビュー対象に混ざらない（存在しない行へのコメントは 422 で Create Review 全体が失敗する）。
 // - 判断に迷う場合は null（＝絞り込まず全範囲をレビュー）か「節を丸ごと出す」側に倒す（fail closed）。
+// - 【注意: 実装との差異】上の英語ヘッダーは「増分の行範囲がどのハンクを裏付けるか」の判断が残ると書くが、
+//   現在の実装はファイル単位で、増分が触れたファイルの節を丸ごと出すだけでハンク単位の照合はしない
+//   （selectNarrowing() 末尾のコメントを参照）。
 
 import { parseDiff } from './diff-plan.js';
 
@@ -91,6 +95,9 @@ import { parseDiff } from './diff-plan.js';
 // どちらかがデコード不能な場合、増分のパスが完全な差分にない場合（指摘を受けて変更を取り消し base..head からファイルが消えた場合など）、リネーム検出のずれで同じ変更に別のキーが付いた場合を同じ扱いにする。
 // 一方、増分の行範囲が完全な差分のハンクに当たらないときは null にしない。
 // 変更の相殺か、整列位置の違いか判断できないので、該当の節全体を出し、変更を捨てない。
+// 【注意: 実装との差異】現在の selectNarrowing() は増分のハンクの行範囲を照合せず、増分が触れたパス（とリネーム）だけを使い、
+// 触れたファイルの節を丸ごと返す（selectNarrowing 末尾の「Whole SECTIONS」コメント参照）。「重なるハンクを返す」「変更後の範囲を読む」
+// という記述はハンク単位だった旧設計の名残。
 export function narrowToDelta(
   fullBytes: Buffer,
   deltaBytes: Buffer,

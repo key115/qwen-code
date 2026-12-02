@@ -611,7 +611,8 @@ export interface RevertHunkArgs {
 }
 
 // 【補足】既定の git 実行関数。spawnSync（同期的な子プロセス起動）で git を走らせ、終了コード・stderr・起動エラー・
-// シグナルを GitApplyResult にまとめる。sanitizedGitEnv() は GIT_DIR などツリーの外を指しうる環境変数を除いた環境【推測】。
+// シグナルを GitApplyResult にまとめる。sanitizedGitEnv()（./lib/worktree.ts）は GIT_DIR などのリダイレクト系・設定系・実行系の git 環境変数を
+// 大文字小文字を問わず取り除いた環境を返し、git が渡されたツリーだけを解決するようにする。
 // timeout: 60_000（数値リテラルの `_` は桁区切り）で 60 秒を超えると kill される。
 function gitApply(cwd: string, args: string[]): GitApplyResult {
   const r = spawnSync('git', args, {
@@ -1746,7 +1747,8 @@ export const revertHunkCommand: CommandModule = {
       }
     } catch (err) {
       writeStderrLineSafe(`revert-hunk: ${(err as Error).message}`);
-      // 【補足】TypeError（引数の型の誤りなど、呼び出し側で直せるもの）は 2、それ以外の予期しない例外は 1 とする。
+      // 【補足】TypeError（assertWritableOutPath が --out の誤りに対して投げるものなど、呼び出し側で直せるもの）は 2、
+      // それ以外の予期しない例外は 1 とする。
       process.exitCode = err instanceof TypeError ? 2 : 1;
     }
   },

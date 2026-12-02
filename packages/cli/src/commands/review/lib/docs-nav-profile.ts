@@ -12,7 +12,7 @@ import { parseDiff } from './diff-plan.js';
 // 表示名だけを変える小さな差分」を判定し、軽量なレビュープロファイル `docs-nav` を適用して
 // よいかを決める。fetch-pr.ts が automaticReviewRequested() と isStaticDocsNavDiff() の両方を
 // 満たすときにプロファイルを付け、roster.ts / coverage.ts / resume.ts / agent-prompt.ts /
-// repo-context.ts は DOCS_NAV_PROFILE を見て処理を切り替える。
+// repo-context.ts / compose-review.ts は DOCS_NAV_PROFILE を見て処理を切り替える。
 // PR の内容を実行・評価せずに判定するため、_meta.ts を限定的なトークン解析で JSON に変換する。
 
 // 【補足】レビュープロファイル名。計画（plan）の reviewProfile に書かれる。
@@ -33,13 +33,19 @@ export const DOCS_NAV_PATH_RE = /^docs\/(?:[A-Za-z0-9_-]+\/)*_meta\.ts$/;
  * file. The reviewed checkout must not choose its own review depth: the
  * profile is derived from the base/head diff, never from a flag a
  * repository can set.
+ *
+ * 日本語
+ * この取得（capture）が自動ワークフローによるものか。指定できるのは運用者だけで、レビューの
+ * 事前ビルド切り替え（lib/prebuild.ts）と同じ 2 段構えで守る: (1) キーを
+ * `PROJECT_ENV_HARDCODED_EXCLUSIONS` に入れ、リポジトリの内容が環境変数に書き込めないように
+ * する（出所の記録（provenance registry）はプロセス単位であり、子プロセスはファイル由来の値を
+ * 出所情報なしで継承するため）。(2) この読み取りは、このプロセス自身のローダーがファイルから
+ * 読み込んだ値を拒否する。レビュー対象のチェックアウトが自分のレビューの深さを選んでは
+ * ならない: プロファイルは base/head の差分から導出し、リポジトリが設定できるフラグからは
+ * 決して導出しない。
+ * 【補足】読む環境変数は `QWEN_REVIEW_AUTOMATIC`（値が "true" のときだけ true）。
+ * `fileSourced` は既定で config/environment.ts の isFileSourcedEnvKey（テストで差し替え可能）。
  */
-// 自動ワークフローが作成したキャプチャか。
-// 指定できるのは運用者だけで、レビューの事前ビルド設定（lib/prebuild.ts）と同じく二段階で保証する。
-// キーを `PROJECT_ENV_HARDCODED_EXCLUSIONS` に含め、リポジトリの内容から環境変数に設定できなくする。
-// 値の出所の記録はプロセス単位で、子はファイル由来の値をその出所を知らずに継承するため。
-// さらに、このプロセスのローダーがファイルから読み込んだ値も拒否する。
-// レビュー対象が自らレビューの深さを選べないよう、プロファイルはベースと先端の差分で決め、リポジトリから変更できるフラグでは決めない。
 export function automaticReviewRequested(
   env: NodeJS.ProcessEnv = process.env,
   fileSourced: (key: string) => boolean = isFileSourcedEnvKey,

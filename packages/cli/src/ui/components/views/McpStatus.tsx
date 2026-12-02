@@ -4,12 +4,15 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-// 【補足】このファイルの役割: /mcp コマンドの結果（履歴アイテム type 'mcp_status'）として、
+// 【補足】このファイルの役割: 履歴アイテム type 'mcp_status' として、
 // 設定済み MCP（Model Context Protocol）サーバーの接続状態・提供ツール・プロンプト・OAuth 認証状態を描画する。
 // - components/HistoryItemDisplay.tsx から、履歴アイテムの内容に加えて serverStatus 関数
 //   （core の getMCPServerStatus、現在の接続状態をその場で問い合わせる）を受け取る。
-// - showDescriptions / showSchema は `/mcp desc` や `/mcp schema` などのサブコマンド、showTips はヒント表示の有無に対応する。
-// - 拡張機能由来でブロックされたサーバー（blockedServers）も「Blocked」として列挙する。
+// - showDescriptions / showSchema はツール説明・入力スキーマの表示有無、showTips はヒント表示の有無。
+// - blockedServers（サーバー名と、それを提供する拡張機能名の組）も「Blocked」として列挙する。
+// 【注意】現在の /mcp コマンド（ui/commands/mcpCommand.ts）は desc/schema 指定も含めて MCP 管理ダイアログを開くだけで、
+// packages/cli/src 内に 'mcp_status' アイテムを生成する箇所は見当たらない。
+// 【推測】過去の履歴（保存済みセッションの再表示など）との互換のために残っている描画経路。
 import type { MCPServerConfig } from '@qwen-code/qwen-code-core/config/mcp-server-config.js';
 import { MCPServerStatus } from '@qwen-code/qwen-code-core/tools/mcp-status.js';
 import { Box, Text } from 'ink';
@@ -52,7 +55,6 @@ export const McpStatus: React.FC<McpStatusProps> = ({
   const serverNames = Object.keys(servers);
 
   // 【補足】設定済みサーバーもブロック済みサーバーも 1 つもなければ「未設定」とだけ表示して終わる。
-
   if (serverNames.length === 0 && blockedServers.length === 0) {
     return (
       <Box flexDirection="column">

@@ -36,7 +36,8 @@ import type {
 
 // 【補足】ルート登録に必要な依存（DI 用の引数オブジェクト）。server.ts が組み立てて渡す。
 // - mutate: 書き込み系ルート用の認可ミドルウェアを作るファクトリ（auth.ts の createMutationGate）。
-//   `{ strict: true }` は「検証済み資格情報（トークン等）を必須にする」厳格モード。
+//   `{ strict: true }` は厳格モード。トークン未設定の構成でも、信頼済みのプライマリリスナー経由か
+//   正当なリスナー単位の資格情報を持つリクエストだけを通し、それ以外は拒否する（fail closed）。
 // - parseAndValidateClientId: `X-Qwen-Client-Id` ヘッダーを検証する。戻り値は
 //   string=有効 / undefined=ヘッダー無し / null=既に 400 を返したので処理を打ち切る、の 3 状態。
 // - isWorkspaceTrusted / captureGenerationAssertion: 省略可能（`?:`）。未指定なら

@@ -71,7 +71,7 @@
 // 【補足】このファイルの役割:
 // - `qwen review agent-prompt` サブコマンド（yargs の CommandModule、末尾の agentPromptCommand）の実装。
 //   packages/cli/src/commands/review.ts で `.command(agentPromptCommand)` として登録される。
-// - plan-diff が書き出した「プラン（plan）JSON」を読み、役割（--role）・チャンク（--chunk）・
+// - fetch-pr / plan-diff / capture-local が書き出した「プラン（plan）JSON」を読み、役割（--role）・チャンク（--chunk）・
 //   ファイル（--file）・ロスター（--roster）などに応じて、各レビューエージェントへ渡すプロンプト本文を生成する。
 // - 主な利用者は /review スキル（packages/core/src/skills/bundled/review/SKILL.md）を実行する
 //   オーケストレーター LLM。emit-workflow.ts も buildLaunch() / worktreeResidueOf() を import して使う。
@@ -230,7 +230,7 @@ interface AgentPromptArgs {
   round?: number;
 }
 
-// 【補足】全フィールドが `unknown` なのは、プラン JSON をディスクから JSON.parse して
+// 【補足】ほぼ全フィールドが `unknown`（budget も中身は unknown）なのは、プラン JSON をディスクから JSON.parse して
 // 未検査のキャスト（as）で受け取るため。使う側で typeof などで実行時に型を確かめてから使う
 // （Java の Object を受けて instanceof で確認するのに近い）。
 /** The plan report, as far as this command needs it. （このコマンドが必要とする範囲でのプランレポート。） */
@@ -1246,8 +1246,9 @@ export function buildChunkAgentPrompt(
   // 受領行（receipt）。ただし到達不能なチャンクには付けない: そちらにはすでに `Uncoverable` を返せと伝えており、
   // 両方を求めると互いに矛盾する 2 つの指示をエージェントに渡すことになる。下流では、自分をカバー不能かつ
   // カバー済みと報告したチャンクはどちらでもなくなり、正直な方が負ける。
-  // 【補足】この `Covered: chunk N lines A-B` 行は check-coverage.ts / lib/coverage.ts がトランスクリプトから
-  // 照合し、各チャンクが本当に読まれたかを判定する材料になる。
+  // 【補足】この `Covered: chunk N lines A-B` 行はエージェントの自己申告にすぎず、コードでは解析されない。
+  // 各チャンクが本当に読まれたかは check-coverage.ts / lib/coverage.ts が、ハーネスのトランスクリプト
+  // （lib/transcripts.ts）に残った実際の read_file 呼び出しから判定する（自己申告の受領行は捏造されうるため）。
   if (!unreachable) {
     parts.push(
       '',
@@ -3129,7 +3130,7 @@ function invariantDiffRange(
  * そこで指示は diff がすでに置かれている場所——ディスク上——に置き、それを必要とするエージェントが読む。
  * オーケストレーターが運ぶべきものは数百文字に減り——実際に運べる量だ——「エージェントが指示書を読んだか」は
  * 期待ではなく、ハーネスのトランスクリプトの 1 行になる。
- * 【補足】戻り値は「あなたは review agent `<role>` — ...」で始まる識別行（identity line）＋指示書と diff の
+ * 【補足】戻り値は英語の「You are review agent `<role>` — ...」で始まる識別行（identity line）＋指示書と diff の
  * read_file 呼び出し。識別行は配送チェックの基準なので、オーケストレーターに改変させないことが重要。
  */
 export function buildRoleLaunchPrompt(
@@ -3764,8 +3765,8 @@ function rosterLabel(req: RequiredAgent): string {
  * クリーンな実行から「12 個のロールのどれにもプロンプトが組み立てられなかった」へと変わった——ビルダーが単に
  * 呼ばれなくなったのだ。レビューごとに 1 回の呼び出しは蓄積しない遵守コストであり、それが組み立てる一覧は
  * `check-coverage` が実行に課すのと同じものだ。どちらも `requiredAgents(plan)` から来るからだ。
- * 【注意: 実装との差異】この JSDoc は runRoster() の説明だが、間に TYPE_NOTE の JSDoc と定数が挟まっているため、
- * TypeScript 上は runRoster ではなく（どこにも付かない）孤立したコメントになっている。
+ * 【補足】この JSDoc は runRoster() の説明だが、直後に TYPE_NOTE の JSDoc と定数が挟まっているため、
+ * runRoster の直前には無い（エディタのホバー等では runRoster の説明として表示されない【推測】）。
  */
 /**
  * The launch parameters every review agent needs, on every emission path.
@@ -3947,8 +3948,8 @@ function runRoster(
  * 抜き取り（SAMPLE）し、本文を一度も手にせず、10 個の起動すべてを手で再構築した。そのすべてが書き換えと判定され、
  * レビューは修復ラウンドを払った。`--roster` と同じ処方: 1 回の呼び出し、ラベル付きの番号付きブロック、終了マーカー、
  * そして再構築すべきものを何も残さないこと。
- * 【注意: 実装との差異】この JSDoc は runAllChunks() の説明だが、直後に requireAuditableChunks() の JSDoc が
- * 続くため、どの宣言にも付かない孤立したコメントになっている（runAllChunks 自体はさらに後方で定義される）。
+ * 【補足】この JSDoc は runAllChunks() の説明だが、直後に requireAuditableChunks() の JSDoc が続き、
+ * runAllChunks 自体はさらに後方で定義されるため、runAllChunks の直前には無い（ホバー等では表示されない【推測】）。
  */
 /**
  * The structural floor an --all-chunks round stands on, refused as its OWN

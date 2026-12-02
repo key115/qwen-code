@@ -41,7 +41,7 @@
 // ここで呼び出し側から与えられるものは何もない。呼び出し側が縮められる一覧は、いずれ縮められてしまう。
 //
 // 【補足】このファイルの役割: `qwen review` のマルチエージェントレビューで「起動が必須の担当エージェント」を計画 JSON から決定する。
-// 主要な呼び出し元: check-coverage.ts（全担当が実行されたかの検査）、agent-prompt.ts（--roster で担当一覧を出力）、
+// 主要な呼び出し元: lib/coverage.ts（check-coverage.ts が使う、全担当が実行されたかの検査）、agent-prompt.ts（--roster で担当一覧を出力）、
 // compose-review.ts（投稿前の再計算・ゲート）。役割 ID（'0', '1a'〜'1e', '2'〜'7', 'chunk', 'invariant-*' など）の
 // 意味と指示文は agent-briefs.ts にある。構成の判定（isTerritoryFanOut）は budget.ts。
 // 設計の基本方針は「不明なときは担当を減らさず増やす（fail-safe）」で、各判定関数の多くがこの非対称性に従う。
@@ -407,8 +407,8 @@ function heavyFiles(plan: RosterPlan): string[] {
  * 【補足】決定手順の概要:
  * 1. docs-nav プロファイルなら docs-nav 担当だけを返す。
  * 2. PR 番号と ownerRepo があれば Agent 0（issue との整合性）を追加。
- * 3. 大規模差分（isTerritoryFanOut: ステップ 3B）ならチャンクごとの担当 + test-matrix (+6d)。
- *    小規模（ステップ 3A）なら観点ごとの担当 1a, 2, 3a-3c, 4, 5（effort が medium 以外なら 6a-6d, 1d, 1e も）。
+ * 3. 大規模差分（isTerritoryFanOut: ステップ 3B）ならチャンクごとの担当 + test-matrix（countersFrame が真なら +6d）。
+ *    小規模（ステップ 3A）なら観点ごとの担当 1a, 2, 3a-3c, 4, 5（effort が medium 以外なら 6a-6c, 1d も。6d は countersFrame、1e は hasWrapperTypes が真のとき）。
  * 4. 削除があれば 1b、ツリーがあれば prose-exec（指示ファイル変更時）・1c・7。
  * 5. 3B では heavy なファイルごとに invariant-a/b/c。
  * 6. リポジトリコンテキストが要求する役割を、方針と矛盾しない範囲で追加。
@@ -571,7 +571,7 @@ export function requiredAgents(plan: RosterPlan): RequiredAgent[] {
   // 指示文は読まれるのではなく実行される: 将来のエージェントが指示として従うファイルに触れる差分は、文章の実行監査（prose-exec）を負う。
   // 両方の構成（SKILL.md に触れる分割済み PR でも必要）で、どの effort でも。プロンプトファイルの差分では最も成果の多い担当だからである
   // （issue #9707、提案 3: #9655 の 2 つの文章上の欠陥は、それぞれ 1 回の実行で見つかり、25 回の読み取りでは 1 つも見つからなかった）。
-  // リポジトリ自身のツールを動かすので、1c と 7 と同様にツールが必要。
+  // リポジトリ自身のツールを動かすので、1c と 7 と同様にツリー（作業ツリー）が必要。
   if (mode !== 'diff-only' && hasPromptFiles(plan)) add('prose-exec');
   if (mode !== 'diff-only') {
     add('1c');

@@ -188,10 +188,9 @@ describe('substituteHookVariables', () => {
     const result = substituteHookVariables(hooks, '/path/to/plugin');
 
     expect(result).toBeDefined();
-    // 【補足】下の行末コメントの訳: 値としては等しいが同一オブジェクトではない（ディープコピー）はず。
-    // 【注意: 実装との差異】toEqual は同一参照でないことまでは検証していない（`not.toBe(hooks)` は無い）。
+    // 【注意: 実装との差異】下の行末コメントに反し、toEqual は同一参照でないことまでは検証していない（`not.toBe(hooks)` は無い）。
     // 本体は JSON.parse(JSON.stringify(...)) で実際にディープコピーしているが、このテストではその点は保証されない。
-    expect(result).toEqual(hooks); // Should be equal but not the same object (deep clone)
+    expect(result).toEqual(hooks); // Should be equal but not the same object (deep clone) （値は等しいが同一オブジェクトではない＝ディープコピーのはず）
     expect(commandAt(result, 'Stop')).toBe('echo "hello world"');
   });
 });

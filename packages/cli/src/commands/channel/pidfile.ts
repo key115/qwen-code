@@ -408,8 +408,8 @@ function writeInfoExclusive(info: ServiceInfo): void {
     if (existing && !isLocalIdentity(existing)) {
       // The code serve's channel routes already answer with a 409 carrying this
       // message; an unmapped one would be replaced by a generic failure.
-      // serve のチャネルルートがすでにこのメッセージ付きの 409 を返す際に使うコード。
-      // 対応しないコードでは一般的な失敗に置き換わってしまう。
+      // serve のチャネル系ルートは、このコードに対してすでにこのメッセージ付きの 409 を返すようになっている。
+      // 対応付けのないコードにすると、汎用的な失敗レスポンスに置き換えられてしまう。
       const conflict = new Error(
         `Channel service pidfile ${filePath} holds a record this machine cannot verify, written before a reboot or by another machine or PID namespace sharing this home. Confirm no channel service is running, then delete that file to start again.`,
       ) as NodeJS.ErrnoException;
@@ -618,7 +618,7 @@ export function removeServiceInfo(expected?: ServiceInfo): void {
   } catch {
     // Fire-and-forget cleanup must not abort its caller's exit path; a record
     // left behind is swept on the next read that can take the lock.
-    // 待ち合わせを行わない後始末のために、呼び出し元の終了処理を中断しない。
+    // 結果を待たない（fire-and-forget）後始末なので、失敗しても呼び出し元の終了処理を中断させてはならない。
     // 残った記録は、次にロックを取得できた読み取りで回収する。
   }
 }

@@ -343,7 +343,7 @@ export function readJsonLines(
       }
       resolve();
     };
-    // 【補足】'end' と 'close' の両方が来る場合があるため、ended フラグで二重 resolve を防ぐ。
+    // 【補足】'end' と 'close' の両方が来る場合があるため、ended フラグで最終行の二重 emit を防ぐ。
     stream.once('end', finish);
     stream.once('close', finish);
     stream.once('error', (error) => {

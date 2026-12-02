@@ -792,7 +792,8 @@ export function runExtractStep(args: ExtractStepArgs): ExtractedStep {
   // `shell:` の値はコマンドの「テンプレート」（`perl {0}`）なので、シバンに書けるのは最初の語だけ。
   // テンプレート全体はその横に記録する。
   const shellCommand = shell.trim().split(/\s+/)[0] || 'bash';
-  // 【補足】shell: bash を明示 → `set -eo pipefail`、bash/sh の既定 → `set -e`、それ以外のシェル（python など）→ 何も付けない。
+  // 【補足】`shell: bash` をそのまま明示 → `set -eo pipefail`、未指定（既定 bash）や先頭語が bash/sh のその他の指定 → `set -e`、
+  // それ以外のシェル（python など）→ 何も付けない。
   const setLine =
     declaredShell === 'bash'
       ? 'set -eo pipefail'
@@ -851,7 +852,7 @@ export function runExtractStep(args: ExtractStepArgs): ExtractedStep {
     '',
   ].join('\n');
   writeFileSync(outPath, header + script + (script.endsWith('\n') ? '' : '\n'));
-  // 【補足】0o755 は 8 進数リテラルで、所有者に読み書き実行、他者に読み取りと実行の権限を与える（chmod 755）。
+  // 【補足】0o755 は 8 進数リテラルで、所有者に読み書き実行、グループと他者に読み取りと実行の権限を与える（chmod 755）。
   chmodSync(outPath, 0o755);
 
   return {

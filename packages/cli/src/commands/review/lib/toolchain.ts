@@ -42,6 +42,7 @@ export interface ToolchainRunArgs {
   // 現在は npm ci、または pnpm のロックファイルがあれば pnpm を使う。
   install: boolean;
   // 【補足】buildOnly: true ならテストを実行せずビルドまでで止める（説明コメントなし）。
+  // build-test.ts の同名オプションの説明によれば、マージベース側ツリーで A/B 試行（probe）用の dist/ を作る用途。
   buildOnly?: boolean;
   /**
    * Whole-call wall-clock budget in seconds, measured from the top of the

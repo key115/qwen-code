@@ -289,7 +289,7 @@ function MemoryView({
     ? owner.managedProject
     : resolvePreferredMemoryFile(owner.cwd);
   // 【補足】最後に dream（メモリの整理・統合処理）を実行した日時を、プロジェクトの自動メモリ
-  // ディレクトリの隣にある meta.json から非同期に読む。読めなければ「never」表示のまま。
+  // ルート（managedProject）の親ディレクトリにある meta.json から非同期に読む。読めなければ「never」表示のまま。
   useEffect(() => {
     let cancelled = false;
     void fs
@@ -475,7 +475,7 @@ function MemoryView({
     }
   };
   // 【補足】キー操作: ↑↓ でフォーカス移動、Enter で設定トグル（0〜3）またはメモリを開く（4・5）、
-  // 1/2 キーでメモリを直接開く、Esc で閉じる。
+  // フォーカスがメモリ行（4・5）にあるときは 1/2 キーでメモリを直接開く、Esc で閉じる。
   // 設定トグルは settings.setValue でワークスペーススコープに書き込み、enableAutoSkill は
   // 実行中の config にも即時反映する。書き込み失敗時は throwOnWriteFailure により例外となりエラー表示する。
   useKeyboard((event) => {

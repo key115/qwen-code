@@ -98,7 +98,8 @@ type WorkspaceMemoryTaskRecord = (
 };
 
 // 【補足】ルートが必要とする依存の束（DI 用）。
-// - mutate: 変更系リクエスト用のミドルウェア（認証・CSRF 等のチェック）を返すファクトリ【推測】。
+// - mutate: 変更系ルート用の認証ゲート（Express ミドルウェア）を返すファクトリ（serve/auth.ts の createMutationGate()）。
+//   strict: true のルートでは、信頼済みループバック以外からのリクエストに検証済み資格情報を要求する。
 // - parseClientId: リクエストからクライアント ID を取得（不正なら応答を送って null を返す）。
 // - safeBody: リクエストボディを安全にオブジェクトとして取り出す。
 // - isWorkspaceTrusted: ワークスペースが信頼済みか（false のときのみ 403）。
@@ -295,7 +296,7 @@ const logWorkspaceMemoryExtractionError =
 // - tasks: タスク ID → レコード。終了済みタスクは 5 分（TERMINAL_TASK_TTL_MS）後、または
 //   件数が MAX_TASKS を超えたときに古いものから削除する。
 // - draining / disposed: ワークスペース削除時に新規受付を止める・待機中タスクを失敗にするためのフラグ。
-// 生成元: serve/server.ts（プライマリ）と serve/acp-http/index.ts（各ワークスペース）。
+// 生成元: serve/server.ts（プライマリ）と serve/acp-http/index.ts（信頼済みセカンダリワークスペースの ACP マウントごと）。
 export class WorkspaceRememberTaskLane {
   private static readonly MAX_TASKS = 1000;
   private static readonly TERMINAL_TASK_TTL_MS = 5 * 60_000;
@@ -933,7 +934,7 @@ function mountWorkspaceMemoryRememberRoutesAt(
     },
   );
 
-  // 【補足】GET remember/:taskId: タスク状態の取得。読み取りでも mutate ミドルウェアを通している点に注意。
+  // 【補足】GET remember/:taskId: タスク状態の取得。読み取りでも mutate({ strict: true }) の認証ゲートを通している点に注意。
   app.get(
     `${basePath}/remember/:taskId`,
     mutate({ strict: true }),

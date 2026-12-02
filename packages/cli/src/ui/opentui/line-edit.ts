@@ -63,8 +63,8 @@
 //   いずれも新しいオブジェクトを返し、変化が無ければ同じオブジェクトを返す（参照比較で変更検出できる）。
 // - cursor は UTF-16 のインデックスではなく「コードポイント（code point）」単位。絵文字などサロゲートペアを
 //   1 文字として扱うため、cpLen / cpSlice（../utils/textUtils.js）を使う（Java の String.codePointCount に相当）。
-// 主な利用元: dialogs-auth.tsx、dialogs-permissions.tsx、ExtensionSourcesTab.tsx、ExtensionDiscoverTab.tsx、
-// ExtensionAcquisition.tsx。関連: packages/cli/src/ui/components/shared/text-buffer.ts（ink 側の本体）。
+// 主な利用元: dialogs-auth.tsx、dialogs-permissions.tsx、dialogs-confirm.tsx、ExtensionSourcesTab.tsx、
+// ExtensionDiscoverTab.tsx、ExtensionAcquisition.tsx。関連: packages/cli/src/ui/components/shared/text-buffer.ts（ink 側の本体）。
 
 import { useRef, useState } from 'react';
 import {
@@ -219,7 +219,7 @@ export function caretSpans(state: LineState): {
 // 【補足】表示幅 width（端末の列数）に収まるよう、キャレット周辺を切り出す。キャレットのセルは必ず表示し、
 // 右側（after）には残り幅の半分まで割り当て、左側（before）は先頭から削って収める。全角文字の幅は
 // getCachedStringWidth で計算する（コードポイント数と表示幅は一致しない）。
-// 利用元: ExtensionSourcesTab.tsx、dialogs-permissions.tsx など列幅の限られた欄。
+// 利用元: ExtensionSourcesTab.tsx、ExtensionAcquisition.tsx、dialogs-permissions.tsx など列幅の限られた欄。
 export function windowLineAtCaret(
   state: LineState,
   width: number,

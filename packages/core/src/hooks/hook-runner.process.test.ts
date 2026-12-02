@@ -22,6 +22,15 @@ import { HookRunner } from './hookRunner.js';
 import { HookEventName, HooksConfigSource, HookType } from './types.js';
 import type { HookInput } from './types.js';
 
+// 【補足】このファイルの役割: hookRunner.ts の HookRunner.executeHook() でコマンドフックを実際のプロセスとして実行し、
+// プロセスツリーの扱いを検証する結合テスト（Windows ではスキップ）。主な検証内容:
+// - $CLAUDE_PROJECT_DIR / $QWEN_PROJECT_DIR が空白を含むプロジェクトパスでも正しく展開されること。
+// - コマンドフックの小さい timeout 値（1000 未満）は秒として解釈されること。
+// - 中断（AbortSignal）時や親プロセス（CLI 本体）の終了時に、SIGTERM を無視する子孫まで含めてプロセスツリーを確実に終了させること。
+// - MessageDisplay / StopFailure / SessionDelete の「生き残りフック（surviving hook）」は、親が終了しても
+//   detached なスーパーバイザー配下で最後まで実行され、出力を書き終えられること。タイムアウト・中断・入力の受け渡しも正しく行われること。
+// fixture（テスト用スクリプト）を一時ディレクトリに書き出し、PID をファイル経由で受け取ってプロセスの生死を外から確認する。
+
 // The tests here spawn real processes — `node --import=tsx/esm` where the
 // fixture imports HookRunner's TypeScript source, plain node over `node:`
 // builtins otherwise — and then wait on a wall-clock deadline. Process
@@ -33,10 +42,21 @@ import type { HookInput } from './types.js';
 // A genuine hang still fails, just later. The per-test timeouts below are
 // widened to match; they stay numeric literals so the call shape, and the
 // diff, stay unchanged.
+//
+// 日本語
+// ここのテストは実際のプロセスを起動する（fixture が HookRunner の TypeScript ソースを import する場合は `node --import=tsx/esm`、
+// それ以外は `node:` 組み込みモジュールだけを使う素の node）。そして実時間の期限で待つ。プロセスの起動は待ち方を工夫しても速くならないので、
+// 共有ランナーではこれらの期限は信号ではなく運任せになる: 中央値のホストではなく、最も混んだホストに合わせて決めること。
+// 下の予算は tsx 経由の起動（素の node の fixture には無い、数秒のローダー起動時間がかかる）に合わせてあるので、
+// 素の node の場合にはきつめではなく余裕がある。本当にハングした場合も、遅くはなるが失敗はする。テストごとのタイムアウトも
+// それに合わせて広げてある。呼び出しの形と差分が変わらないよう、それらは数値リテラルのままにしている。
+// 【補足】PROCESS_STARTUP_TIMEOUT_MS: fixture の起動待ち、PROCESS_REAP_TIMEOUT_MS: プロセスが消えるまでの待ち、
+// HOOK_GROUP_TIMEOUT_MS: フックに設定するタイムアウト（5000 は 1000 以上なので旧来のミリ秒として解釈され 5 秒になる）。
 const PROCESS_STARTUP_TIMEOUT_MS = 30_000;
 const PROCESS_REAP_TIMEOUT_MS = 15_000;
 const HOOK_GROUP_TIMEOUT_MS = 5000;
 
+// 【補足】条件が真になるまで 25ms 間隔でポーリングし、timeoutMs を過ぎたら例外を投げるヘルパー。
 const waitFor = async (
   predicate: () => boolean | Promise<boolean>,
   timeoutMs: number,
@@ -50,6 +70,7 @@ const waitFor = async (
   }
 };
 
+// 【補足】fixture が書き出した PID ファイルを読む。まだ無い・不正な値なら undefined。
 const readPid = async (path: string): Promise<number | undefined> => {
   try {
     const pid = Number.parseInt(await readFile(path, 'utf8'), 10);
@@ -59,6 +80,10 @@ const readPid = async (path: string): Promise<number | undefined> => {
   }
 };
 
+// 【補足】プロセスが生きているかを判定する。手順:
+// 1. kill(pid, 0) が ESRCH（存在しない）なら false。権限エラー等なら安全側で true。
+// 2. 存在する場合は ps で状態を確認し、'Z'（ゾンビ＝終了済みで親の回収待ち）なら「もう動いていない」とみなす。
+// ps が使えない・異常終了なら安全側で true、status 1（該当プロセス無し）なら false。
 const isRunning = (pid: number): boolean => {
   try {
     process.kill(pid, 0);
@@ -90,6 +115,8 @@ const isRunning = (pid: number): boolean => {
   return !result.stdout.trim().startsWith('Z');
 };
 
+// 【補足】フックのコマンドで "$CLAUDE_PROJECT_DIR/..." / "$QWEN_PROJECT_DIR/..." と書いた場合に、
+// 空白を含むプロジェクトパスでも 1 つの引数として正しく展開されてスクリプトが実行されることを確認する（Claude Code 互換の変数名も対象）。
 describe.skipIf(process.platform === 'win32')(
   'HookRunner project directory variables',
   () => {
@@ -132,9 +159,12 @@ describe.skipIf(process.platform === 'win32')(
   },
 );
 
+// 【補足】プロセスツリーの終了（タイムアウト・中断・親の終了）と、生き残りフックの監督に関するテスト群。
 describe.skipIf(process.platform === 'win32')(
   'HookRunner process tree cancellation',
   () => {
+    // 【補足】コマンドフックの timeout: 1 は 1 秒として解釈される（1000 未満は秒、1000 以上は旧来のミリ秒）。
+    // 実プロセスで約 1 秒後に timeout になることを、経過時間の下限・上限で確認する。
     it('reads a small command hook timeout as seconds for a real process', async () => {
       const tempDir = await mkdtemp(join(tmpdir(), 'qwen-hook-seconds-'));
       try {
@@ -166,6 +196,7 @@ describe.skipIf(process.platform === 'win32')(
           error: { message: 'Hook timed out after 1s' },
         });
         // One second, not one millisecond and not a thousand seconds.
+        // 1 秒であって、1 ミリ秒でも 1000 秒でもない。
         expect(elapsedMs).toBeGreaterThanOrEqual(900);
         expect(elapsedMs).toBeLessThan(PROCESS_REAP_TIMEOUT_MS);
       } finally {
@@ -173,6 +204,9 @@ describe.skipIf(process.platform === 'win32')(
       }
     }, 30_000);
 
+    // 【補足】フックのルートプロセスが SIGTERM を無視する子孫を起動している状態で中断すると、
+    // 子孫にも SIGTERM が届き（descendant.term に記録）、最終的に SIGKILL でルートも子孫も消えてから結果が返ることを確認する。
+    // finally では、テスト失敗時にプロセスが残らないよう、プロセスグループごと（-pid 指定）SIGKILL する。
     it('reaps a descendant that ignores SIGTERM before returning', async () => {
       const tempDir = await mkdtemp(join(tmpdir(), 'qwen-hook-tree-'));
       const fixturePath = join(tempDir, 'hook-tree.mjs');
@@ -265,6 +299,7 @@ setInterval(() => {}, 1000);
             process.kill(-rootPid, 'SIGKILL');
           } catch {
             // Already gone.
+            // 既に終了している（kill の失敗は無視してよい）。
           }
         }
         if (descendantPid && descendantStillRunning) {
@@ -272,12 +307,17 @@ setInterval(() => {}, 1000);
             process.kill(descendantPid, 'SIGKILL');
           } catch {
             // Already gone.
+            // 既に終了している（kill の失敗は無視してよい）。
           }
         }
         await rm(tempDir, { recursive: true, force: true });
       }
     }, 90_000);
 
+    // 【補足】親プロセス（driver.mjs が HookRunner を使う CLI 本体役）が終了したとき、実行中のフックのプロセスツリーが確実に回収されることを、
+    // 終了の仕方ごとに確認する: process.exit()、SIGTERM による終了、SIGTERM をハンドルしてフック完了を待ってから exit(77)、非同期フック。
+    // 子孫は SIGTERM と SIGHUP を無視するので、SIGKILL まで確実にエスカレーションされる必要がある。
+    // driver は tsx 経由で hookRunner.ts のソースを直接 import して実行する。
     it.each([
       ['synchronous', 'process-exit', false],
       ['synchronous', 'signal-exit', false],
@@ -424,6 +464,7 @@ setInterval(() => {}, 1000);
               process.kill(driverPid, 'SIGKILL');
             } catch {
               // Already gone.
+              // 既に終了している（kill の失敗は無視してよい）。
             }
           }
           if (rootPid && isRunning(rootPid)) {
@@ -431,6 +472,7 @@ setInterval(() => {}, 1000);
               process.kill(-rootPid, 'SIGKILL');
             } catch {
               // Already gone.
+              // 既に終了している（kill の失敗は無視してよい）。
             }
           }
           if (descendantPid && isRunning(descendantPid)) {
@@ -438,6 +480,7 @@ setInterval(() => {}, 1000);
               process.kill(descendantPid, 'SIGKILL');
             } catch {
               // Already gone.
+              // 既に終了している（kill の失敗は無視してよい）。
             }
           }
           await rm(tempDir, { recursive: true, force: true });
@@ -446,6 +489,9 @@ setInterval(() => {}, 1000);
       90_000,
     );
 
+    // 【補足】生き残りフック（MessageDisplay / StopFailure / SessionDelete）は、親が明示的に process.exit() しても、
+    // 自然終了（イベントループが空になる）しても、最後まで実行されて stdout/stderr を書き終えられることを確認する。
+    // 自然終了の場合、実行中のフックが親の終了を引き止めない（1 秒以内に終了する）ことも確認する。
     it.each([
       [
         'a MessageDisplay hook after explicit parent exit',
@@ -604,6 +650,7 @@ writeFileSync(process.argv[3], 'completed');
               process.kill(driverPid, 'SIGKILL');
             } catch {
               // Already gone.
+              // 既に終了している（kill の失敗は無視してよい）。
             }
           }
           if (hookPid && isRunning(hookPid)) {
@@ -611,6 +658,7 @@ writeFileSync(process.argv[3], 'completed');
               process.kill(-hookPid, 'SIGKILL');
             } catch {
               // Already gone.
+              // 既に終了している（kill の失敗は無視してよい）。
             }
           }
           await rm(tempDir, { recursive: true, force: true });
@@ -619,6 +667,8 @@ writeFileSync(process.argv[3], 'completed');
       90_000,
     );
 
+    // 【補足】親が終了した後も、生き残りフックのタイムアウト（ここでは 5 秒）はスーパーバイザーによって強制され、
+    // SIGTERM を無視するフックも最終的に終了させられることを確認する。
     it('enforces a surviving hook timeout after the parent exits', async () => {
       const tempDir = await mkdtemp(join(tmpdir(), 'qwen-hook-deadline-'));
       const driverPath = join(tempDir, 'driver.mjs');
@@ -698,12 +748,15 @@ setInterval(() => {}, 1000);
             process.kill(-hookPid, 'SIGKILL');
           } catch {
             // Already gone.
+            // 既に終了している（kill の失敗は無視してよい）。
           }
         }
         await rm(tempDir, { recursive: true, force: true });
       }
     }, 90_000);
 
+    // 【補足】124 はスーパーバイザーがタイムアウトを表すのに使う終了コードだが、フック自身が期限前に exit 124 した場合は
+    // タイムアウトと誤認せず、通常の終了コード 124（error なし）として扱うことを確認する。
     it('preserves a surviving hook exit code 124 before its deadline', async () => {
       const runner = new HookRunner();
       const result = await runner.executeHook(
@@ -728,6 +781,8 @@ setInterval(() => {}, 1000);
       expect(result.error).toBeUndefined();
     }, 90_000);
 
+    // 【補足】フックは期限前にすぐ exit 124 するが、親のイベントループをビジーループで 1.3 秒止め、通知の受け取りを期限後まで遅らせる。
+    // それでもタイムアウト扱いにせず、終了コード 124 のまま返すことを確認する（判定は受け取り時刻ではなくスーパーバイザーの報告に基づく）。
     it('preserves a prompt exit 124 when the parent event loop is delayed past the deadline', async () => {
       const tempDir = await mkdtemp(join(tmpdir(), 'qwen-hook-exit-124-'));
       const markerPath = join(tempDir, 'hook.done');
@@ -761,6 +816,7 @@ setInterval(() => {}, 1000);
         const blockedUntil = Date.now() + 1300;
         while (Date.now() < blockedUntil) {
           // Delay delivery of the supervisor status and close events.
+          // スーパーバイザーの状態通知と close イベントの配送を遅らせる（同期ビジーループでイベントループを止める）。
         }
 
         const result = await resultPromise;
@@ -772,6 +828,8 @@ setInterval(() => {}, 1000);
       }
     }, 90_000);
 
+    // 【補足】フック設定の env で NODE_OPTIONS（ここでは process.exit(42) する preload）を指定しても、スーパーバイザー自身には適用されず
+    // （適用されるとスーパーバイザーが即死する）、フックのコマンドにだけ元の値が渡ることを確認する。
     it('isolates the supervisor from hook NODE_OPTIONS', async () => {
       const tempDir = await mkdtemp(join(tmpdir(), 'qwen-hook-node-options-'));
       const preloadPath = join(tempDir, 'preload.cjs');
@@ -807,6 +865,7 @@ setInterval(() => {}, 1000);
       }
     }, 90_000);
 
+    // 【補足】生き残りフックでも、呼び出し元の中断がスーパーバイザー経由でフックに伝わり、SIGTERM を無視するフックも終了させられる。
     it('forwards abort through a surviving hook supervisor', async () => {
       const tempDir = await mkdtemp(join(tmpdir(), 'qwen-hook-abort-'));
       const fixturePath = join(tempDir, 'hook.mjs');
@@ -871,12 +930,15 @@ setInterval(() => {}, 1000);
             process.kill(-hookPid, 'SIGKILL');
           } catch {
             // Already gone.
+            // 既に終了している（kill の失敗は無視してよい）。
           }
         }
         await rm(tempDir, { recursive: true, force: true });
       }
     }, 90_000);
 
+    // 【補足】スーパーバイザーを SIGSTOP で一時停止させた（応答できない）状態で中断しても、HookRunner 側がスーパーバイザーと
+    // フックの両方を直接終了させることを確認する。
     it('reaps a surviving hook when its supervisor is stopped before abort', async () => {
       const tempDir = await mkdtemp(join(tmpdir(), 'qwen-hook-stopped-'));
       const fixturePath = join(tempDir, 'hook.mjs');
@@ -941,6 +1003,8 @@ setInterval(() => {}, 1000);
         // the descendant's death lands one scheduling hop later. Same
         // convergence point as the sibling case above: budget the reap
         // instead of racing a bare boolean (#13356).
+        // 結果の Promise はランナーの中断処理の記録と同時に解決するが、子孫の死はスケジューリング 1 回分遅れて起きる。
+        // 上の兄弟ケースと同じ収束点: 真偽値を即座に比べて競合させるのではなく、回収に待ち時間の予算を割り当てる（#13356）。
         await waitFor(
           () => !isRunning(hookPid as number),
           PROCESS_REAP_TIMEOUT_MS,
@@ -952,6 +1016,7 @@ setInterval(() => {}, 1000);
             process.kill(-supervisorPid, 'SIGKILL');
           } catch {
             // Already gone.
+            // 既に終了している（kill の失敗は無視してよい）。
           }
         }
         if (hookPid && isRunning(hookPid)) {
@@ -959,12 +1024,15 @@ setInterval(() => {}, 1000);
             process.kill(-hookPid, 'SIGKILL');
           } catch {
             // Already gone.
+            // 既に終了している（kill の失敗は無視してよい）。
           }
         }
         await rm(tempDir, { recursive: true, force: true });
       }
     }, 90_000);
 
+    // 【補足】フックのルートプロセスが子孫を残して先に終了しても、スーパーバイザーはプロセスグループの監視を続け、
+    // 期限（5 秒）で子孫を含むグループを終了させ、結果はタイムアウトになることを確認する。
     it('keeps supervising a surviving hook group after its root exits', async () => {
       const tempDir = await mkdtemp(join(tmpdir(), 'qwen-hook-descendant-'));
       const rootPath = join(tempDir, 'root.mjs');
@@ -1019,6 +1087,9 @@ setInterval(() => {}, 1000);
             // process starting on a loaded host — at 300ms the descendant
             // could be killed before it ever wrote the pid, and no amount
             // of waiting for the file afterwards could recover it.
+            // ルートは子孫が PID を書いた時点で終了する。その後スーパーバイザーは生き残った子孫をこの期限まで計時し続け、グループを kill する。
+            // その kill がテストを終わらせるので、期限は負荷の高いホストで node プロセスが起動するのにかかる時間より長くなければならない。
+            // 300ms だと子孫が PID を書く前に殺されることがあり、その後いくらファイルを待っても回復できなかった。
             timeout: HOOK_GROUP_TIMEOUT_MS,
           },
           HookEventName.SessionDelete,
@@ -1046,12 +1117,16 @@ setInterval(() => {}, 1000);
             process.kill(descendantPid, 'SIGKILL');
           } catch {
             // Already gone.
+            // 既に終了している（kill の失敗は無視してよい）。
           }
         }
         await rm(tempDir, { recursive: true, force: true });
       }
     }, 90_000);
 
+    // 【補足】5MiB の displayed_text を含む大きな入力 JSON が、親の即時終了後でも欠けずにフックの stdin に届くことを確認する。
+    // 生き残りフックの入力は一時ファイル経由で渡されるため、そのファイルの権限が 0o600（所有者のみ読み書き）であること、
+    // 使用後に一時ファイル（qwen-hook-input-*）が削除されることも確認する。TMPDIR を tempDir に向けて一時ファイルの場所を観測している。
     it('delivers complete large input after the parent exits', async () => {
       const tempDir = await mkdtemp(join(tmpdir(), 'qwen-hook-input-'));
       const driverPath = join(tempDir, 'driver.mjs');
@@ -1155,6 +1230,7 @@ writeFileSync(process.argv[2], JSON.stringify({ bytes: Buffer.byteLength(input),
             process.kill(-hookPid, 'SIGKILL');
           } catch {
             // Already gone.
+            // 既に終了している（kill の失敗は無視してよい）。
           }
         }
         await rm(tempDir, { recursive: true, force: true });

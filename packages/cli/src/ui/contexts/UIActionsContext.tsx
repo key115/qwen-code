@@ -92,8 +92,8 @@ export interface UIActions {
   onEscapePromptChange: (show: boolean) => void;
   onTabConsumerChange: (active: boolean) => void;
   refreshStatic: () => void;
-  // 【補足】プロンプト送信の最終段。value が送信テキスト。options の deferUntilIdle は応答中なら
-  // 待ち行列に積んでアイドル後に送る指定、pasteExpansions は大きな貼り付けのプレースホルダ → 実テキストの対応表。
+  // 【補足】プロンプト送信の最終段。value が送信テキスト。options の deferUntilIdle は即時実行の分岐を通さず
+  // 常に待ち行列に積んでアイドル時に送る指定、pasteExpansions は大きな貼り付けのプレースホルダ → 実テキストの対応表。
   handleFinalSubmit: (
     value: string,
     options?: {

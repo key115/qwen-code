@@ -14,8 +14,8 @@
 //   EventBus で配信する。Web Shell はサブエージェントの詳細画面をこれで表示する。
 // - 仮想セッション ID は `subagent.<base64url(親ID)>.<base64url(agentId)>` 形式。
 // 呼び出し元: server.ts で VirtualSubagentSessions を 1 つ生成し、routes/session.ts が
-// resolve()（ツール呼び出し ID → 仮想セッション）、load()（スナップショット取得）、
-// subscribe()（SSE 購読）を呼ぶ。parseVirtualSubagentSessionId は通常セッション API で
+// resolve()（ツール呼び出し ID → 仮想セッション）と load()（スナップショット取得）を、
+// routes/sse-events.ts が subscribe()（SSE 購読）を呼ぶ。parseVirtualSubagentSessionId は通常セッション API で
 // 仮想 ID を判別・拒否するのにも使われる。
 
 import * as fs from 'node:fs/promises';
@@ -846,7 +846,6 @@ export class VirtualSubagentSessions {
   //    メタ情報が running でも、同じホスト上の所有プロセスが既に死んでいれば failed とみなす
   //    （フォアグラウンドのサブエージェントが異常終了したケース）。
   // predicate で ID やツール呼び出し ID による一致条件を呼び出し側が指定する。
-
   private async findTask(
     runtime: WorkspaceRuntime,
     parentSessionId: string,

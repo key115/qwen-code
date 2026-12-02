@@ -16,7 +16,8 @@ import { cpLen, cpSlice } from '../utils/textUtils.js';
 // （components/shared/text-buffer.ts、位置はコードポイント単位）と、OpenTUI ネイティブの
 // TextareaRenderable（位置は表示幅＝セル単位、全角文字は幅 2）の間で位置を相互変換する橋渡し。
 // 主な呼び出し元: input-prompt.tsx（描画時の projectTextBuffer、選択範囲の置換）、
-// input-prompt-key.ts（キー入力時のカーソル同期で nativeOffsetToCodePoint を使う）。
+// input-prompt-key.ts（キー入力時のカーソル同期で nativeOffsetToCodePoint、選択範囲の削除・改行置換で
+// replaceNativeSelection を使う）。
 
 // 【補足】TextBuffer の内容とカーソルを TextareaRenderable に反映する（一方向: TextBuffer → 表示）。
 // 手順: (1) テキストが違えば丸ごと差し替え、(2) カーソル行の先頭からカーソル位置までの文字列を

@@ -49,8 +49,10 @@ import {
 
 // 【補足】このファイルの役割: セッション再開（resume）・ブランチ切替時に、ディスクに保存された
 // チャット記録（ChatRecord の配列、JSONL 由来）を TUI 表示用の HistoryItem 配列へ変換する。
-// - 主な呼び出し元: packages/cli/src/ui/hooks/useBranchCommand.ts（再開時の履歴構築と折りたたみ）、
-//   packages/cli/src/ui/components/SessionPreview.tsx（config=null のプレビュー表示）。
+// - 主な呼び出し元: packages/cli/src/ui/AppContainer.tsx（起動時の --resume）、
+//   packages/cli/src/ui/hooks/useResumeCommand.ts（/resume）、useBranchCommand.ts（ブランチ切替）、
+//   packages/cli/src/ui/components/SessionPreview.tsx（config=null のプレビュー表示）、
+//   opentui/session-switch.ts・opentui/resume-session.ts（OpenTUI 版）。
 // - ツール呼び出し（assistant の functionCall）と結果（tool_result）を tool_group にまとめ、
 //   スラッシュコマンド・@ コマンド・Goal 状態・通知・履歴欠落（gap）なども表示項目に復元する。
 // - 再開時に古い履歴を折りたたむ（collapse）ポリシーや、プロンプト数カウンタの初期値計算も担う。
@@ -364,7 +366,7 @@ function convertToHistoryItems(
       // at_command が gap 後の user ターンと shift() で対にされてはならない（ユーザーが書いて
       // いないターンに @file の読み込みが付いてしまう）。また gap 前の Goal スナップショットが、
       // たまたま同じ形の gap 後のライフサイクルカード（例: gap に飲まれた一時停止の後の再開）を
-      // 抑制してもいけない。現状 reconstructHistory は末尾まで切り詰めるので、ここでは
+      // 抑制してもいけない。現状 reconstructHistory は末尾の区間だけに切り詰めるので、ここでは
       // at-command バッファは既に空だが、将来それが変わっても不変条件を保てるようにしている。
       pendingAtCommands.length = 0;
       lastGoalStateSnapshot = undefined;
@@ -526,7 +528,7 @@ function convertToHistoryItems(
           break;
         }
         // 【補足】ターン途中にユーザーが送ったメッセージは sentToModel: false の user 行として表示する
-        // （プロンプト数のカウントや折りたたみ境界の対象外にするため）。
+        // （ターン境界として扱わず、折りたたみ境界などの数え方から外すため）。
         if (record.subtype === 'mid_turn_user_message') {
           const payload = record.systemPayload as
             | { displayText?: string; attachmentReferences?: unknown[] }
@@ -852,8 +854,8 @@ function convertToHistoryItems(
  * 日本語
  * 再開したセッションの完全な UI 履歴項目を構築する。
  * 再開したセッションデータを UI 履歴形式に変換し、loadHistory で使うため各項目に一意の ID を割り当てる。
- * 【補足】ID は baseTimestamp + 連番（1, 2, ...）。主な呼び出し元は useBranchCommand.ts と
- * SessionPreview.tsx（config=null）。
+ * 【補足】ID は baseTimestamp + 連番。主な呼び出し元は AppContainer.tsx・useResumeCommand.ts・
+ * useBranchCommand.ts と SessionPreview.tsx（config=null）。
  *
  * @param sessionData The resumed session data from SessionService （SessionService から得た再開セッションデータ）
  * @param config The config object for accessing tool registry. Pass `null`
@@ -989,7 +991,8 @@ export function computeResumedUserTurnCount(
 
 /** Seeds a resumed prompt counter past both recorded turns and claimed ids. （再開時のプロンプトカウンタの初期値を、記録済みターン数と使用済み ID の両方より先に設定する） */
 // 【補足】記録内の最大ターン番号 + 1 とユーザーターン数の大きい方を返し、再開後に新しく
-// 振る promptId が既存のものと衝突しないようにする。useBranchCommand.ts から呼ばれる。
+// 振る promptId が既存のものと衝突しないようにする。AppContainer.tsx・useResumeCommand.ts・
+// useBranchCommand.ts から呼ばれる。
 export function computeResumedPromptCountSeed(
   records: readonly ChatRecord[],
   sessionId: string,
@@ -1022,7 +1025,7 @@ export function expandCollapsedHistory(items: HistoryItem[]): HistoryItem[] {
  *
  * 日本語
  * 折りたたみポリシーを適用し、必要なら要約項目を末尾に追加するヘルパー。
- * 【補足】collapsePreviewCount の意味:
+ * 【補足】collapseOnResume が false なら何もせずそのまま返す。collapsePreviewCount の意味:
  * - -1: 折りたたまない（全表示）
  * - 0（既定）: 全項目を折りたたむ
  * - N > 0: 末尾から数えて N 個目のユーザーターン（sentToModel !== false のもの）より前を折りたたむ。

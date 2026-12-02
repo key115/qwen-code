@@ -1,3 +1,8 @@
+// 【補足】このファイルの役割: サイドバーの「セッション検索」ダイアログ（コマンドパレット風）。
+// 検索語を入力すると全ワークスペースのセッションをタイトル・内容で検索し、↑↓ で選択、Enter で開く。
+// - WebShellSidebar.tsx から描画される。検索処理そのものは use-session-search.ts の useSessionSearch が担当。
+// - キーボード操作（↑↓/Enter）は hooks/useListboxKeyboard.ts に委譲し、このファイルは表示とフォーカス管理を担う。
+// - customContent が渡された場合（親が独自の一覧を描画するモード）は、内蔵の検索とキーボード操作を無効化する。
 import { useEffect, useId, useRef, useState, type ReactNode } from 'react';
 import {
   ArrowDownIcon,
@@ -14,9 +19,13 @@ import { Dialog, DialogClose, DialogContent, DialogTitle } from '../ui/dialog';
 import { Input } from '../ui/input';
 import { useSessionSearch } from './use-session-search';
 
+// 【補足】Parameters<typeof f>[0] は関数 f の第 1 引数の型、ReturnType<...>['entries'][number] は
+// 戻り値の entries 配列の要素型を取り出す TypeScript の型演算。型を二重定義せずにフックの型へ追従できる。
 type SearchOptions = Parameters<typeof useSessionSearch>[0];
 type SearchEntry = ReturnType<typeof useSessionSearch>['entries'][number];
 
+// 【補足】検索オプション（query 以外）をそのまま受け取り、ダイアログ固有の props を追加する。
+// restoreFocus: 閉じたときにフォーカスを戻す要素（検索ボタン）。additionalContent: 一覧の上に差し込む追加要素。
 interface SessionSearchDialogProps extends Omit<SearchOptions, 'query'> {
   onClose: () => void;
   onSelect: (entry: SearchEntry) => void;
@@ -26,6 +35,8 @@ interface SessionSearchDialogProps extends Omit<SearchOptions, 'query'> {
   onQueryChange: (query: string) => void;
 }
 
+// 【補足】text 中で最初に query と一致する箇所（大文字小文字を無視）を <mark> で強調表示する。
+// query は正規表現のメタ文字をエスケープしてから RegExp にする（ユーザー入力をそのまま正規表現にしない）。
 function Match({ text, query }: { text: string; query: string }) {
   if (!query) return text;
   const escaped = query.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -60,15 +71,18 @@ export function SessionSearchDialog({
   const panelRef = useRef<HTMLDivElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
   const id = useId();
+  // 【補足】customContent があるときは client を undefined にして内蔵検索のリクエストを発生させない。
   const { entries, loading, failed, retry } = useSessionSearch({
     ...options,
     client: customContent === undefined ? options.client : undefined,
     query,
   });
+  // 【補足】選択位置を結果件数内に収める（0 件なら -1 = 選択なし）。activeId は aria-activedescendant 用の要素 ID。
   const activeIndex = Math.min(selected, entries.length - 1);
   const activeId = activeIndex >= 0 ? `${id}-${activeIndex}` : undefined;
   const trimmed = query.trim();
 
+  // 【補足】選択中の行が見えるようにスクロールする。`?.(...)` は scrollIntoView が無い環境（テストの jsdom 等）でも落ちないため。
   useEffect(() => {
     if (activeId)
       document.getElementById(activeId)?.scrollIntoView?.({ block: 'nearest' });
@@ -79,6 +93,16 @@ export function SessionSearchDialog({
     // cancellation. Hide a composing Escape from that listener only, then
     // restore it before the event reaches the focused input (the same shape as
     // DialogShell's preserveImeEscape).
+    //
+    // 日本語
+    // Radix はドキュメントのキャプチャフェーズでダイアログを閉じ（dismiss）、ネイティブの IME 変換キャンセルを妨げてしまう。
+    // そこで、IME 変換中の Escape をそのリスナーからだけ隠し、フォーカス中の入力欄に届く前に元へ戻す
+    // （DialogShell の preserveImeEscape と同じ形）。
+    // 【補足】具体的な手順:
+    // 1. window のキャプチャで先に keydown を受け、変換中（isComposing または keyCode 229）の Escape なら
+    //    event.key を一時的に 'Process' に見せかける → Radix は Escape と認識せずダイアログを閉じない。
+    // 2. document のキャプチャに一度だけのリスナーを登録し、そこで上書きした key を削除して本来の 'Escape' に戻す。
+    // 結果として、日本語入力の変換取り消し（Escape）でダイアログが閉じてしまう問題を防ぐ。
     const preserveImeEscape = (event: KeyboardEvent) => {
       if (
         event.key !== 'Escape' ||
@@ -105,11 +129,13 @@ export function SessionSearchDialog({
       });
   }, []);
 
+  // 【補足】選択確定: ダイアログを閉じてから親に選択されたセッションを通知する（親が該当セッションを開く）。
   const select = (entry: SearchEntry) => {
     onClose();
     onSelect(entry);
   };
 
+  // 【補足】↑↓/Enter のキーボード操作。keyboardMode はキーボード操作中かどうかで、その間はマウスホバーの強調を抑える。
   const { keyboardMode } = useListboxKeyboard({
     itemCount: entries.length,
     activeIndex,
@@ -122,6 +148,12 @@ export function SessionSearchDialog({
     scope: panelRef,
   });
 
+  // 【補足】描画構成:
+  // - Dialog は常に open で描画し、閉じる操作（Esc・外側クリック・× ボタン）は onOpenChange(false) → onClose で親へ委ねる。
+  // - 開いたときは検索欄へフォーカス、閉じたときは restoreFocus（まだ DOM にあれば）へフォーカスを戻す。
+  // - 入力のたびに選択を先頭へ戻し、一覧を最上部へスクロールする。
+  // - 一覧は ARIA の listbox/option パターン。マウス移動（pointerType === 'mouse'）でのみ選択を追従させる
+  //   （タッチでは追従させない）。ワークスペース名は表示名 → パスの末尾 → パス全体の順で決める。
   return (
     <Dialog
       open
@@ -138,6 +170,9 @@ export function SessionSearchDialog({
         // what the App-level drawer guards key on: [data-web-shell-dialog]
         // keeps touch scrolling alive, and [data-keyboard-scope] leaves Escape
         // to the dialog instead of the drawer behind it.
+        // このダイアログはドロワー（drawer）のサブツリー外にポータル描画される。App 側のドロワーのガードは
+        // 次の 2 つのマーカーを見ている: [data-web-shell-dialog] はタッチスクロールを有効に保ち、
+        // [data-keyboard-scope] は Escape を背後のドロワーではなくダイアログに処理させる。
         data-web-shell-dialog
         data-keyboard-scope
         onOpenAutoFocus={(event) => {

@@ -996,7 +996,7 @@ function selectedChannelNames(
 }
 
 // 【補足】各チャネルの cwd がデーモン（このワーカー）のワークスペースと一致することを要求する。
-// 別ワークスペースのチャネルを動かすと、信頼境界（trust）や設定の範囲を越えてしまうため。
+// 別ワークスペースのチャネルを動かすと、信頼境界（trust）や設定の範囲を越えてしまうため【推測】。
 function validateChannelWorkspaces(
   parsed: ParsedChannel[],
   daemonWorkspace: string,
@@ -1027,8 +1027,8 @@ function validateDaemonWorkerUrl(daemonUrl: string): void {
   // keeps the daemon token on this host exactly as loopback does, which is
   // the property this rule protects; anything else (a routable third-party
   // host, a DNS name we would have to resolve to find out) stays refused.
-  // --hostname 192.168.1.100 のように特定のインターフェースへバインドしたデーモンはそのソケットだけで待ち受ける。
-  // URL を 127.0.0.1 に書き換えても接続を拒まれる。
+  // --hostname 192.168.1.100 のように特定のインターフェースへバインドしたデーモンはそのソケットだけで待ち受け、ループバックにはバインドしない。
+  // そのため URL を 127.0.0.1 に書き換えても、この拒否が ECONNREFUSED に変わるだけになる。
   // ワーカーがホスト自身のバインド先に直接接続すれば、ループバックと同じくデーモントークンをホスト内に保てる。
   // 第三者のホストや DNS 解決を必要とする名前は引き続き許可しない。
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
@@ -1809,9 +1809,10 @@ export const daemonWorkerCommand: CommandModule<unknown, DaemonWorkerArgs> = {
       // tsx loader must reach this .ts entry), but nothing the worker spawns
       // may inherit them into another workspace. Production base envs are
       // scrubbed before the freeze, so this is a no-op there.
-      // ACP の子プロセスと同じように自分の環境から継承したローダー設定を取り除く。
-      // 開発時に監視プロセスがこの .ts エントリーへ到達するにはデーモンの基底環境にある Harness の tsx ローダーが必要だが、ワーカーがさらに起動する子プロセスを通じて別のワークスペースに持ち込まない。
-      // 本番の基底環境では固定前に除去済みなので何も変えない。
+      // ACP の子プロセスが自分で行う除去と同じく、継承したローダー設定を取り除く。
+      // 開発モードでは監視プロセス（supervisor）が、ローダー設定を含むデーモンの基底環境でこのワーカーを起動する（ハーネスの tsx ローダーがこの .ts エントリーに届く必要があるため）。
+      // しかしワーカーが起動する子プロセスがそれを継承して別のワークスペースへ持ち込んではならない。
+      // 本番の基底環境は固定（freeze）前に除去済みなので、本番ではここは何もしない。
       scrubAndReportInheritedLoaderEnv(
         process.env,
         'qwen channel daemon-worker',

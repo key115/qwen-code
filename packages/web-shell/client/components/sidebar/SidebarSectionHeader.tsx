@@ -1,3 +1,7 @@
+// 【補足】このファイルの役割: サイドバー内のセクション見出し（例: 「プロジェクト」「アクティビティ」）を描画する
+// 小さな共通コンポーネント。WebShellSidebar.tsx と ActivityView.tsx から使われる。
+// - onToggle を渡すと折りたたみボタン（aria-expanded とシェブロン矢印付き）、渡さなければ単なる <h3> 見出しになる。
+// - action には右側に置く操作ボタン群（ReactNode = 任意の描画可能要素）を渡せる。
 import type { ReactNode } from 'react';
 import styles from './WebShellSidebar.module.css';
 

@@ -61,7 +61,7 @@
 //     the same drive against two trees and diff the request sequences. That
 //     only works if the format is the same on both sides, so it is JSONL here
 //     and not "whatever this session's mock happened to print".
-// qwen review mock-provider は実際の製品を接続して検証できる互換エンドポイントを用意し、受けた全リクエストを JSONL に記録する。
+// qwen review mock-provider は実際の製品を接続して検証できる OpenAI 互換エンドポイントを用意し、受けた全リクエストを JSONL に記録する。
 // このリポジトリの検証セッションで手書きされたモックサーバー94個は、繰り返し作り直された成果物で最も多く、各サイズの中央値は3.3 KB。
 // 共通したのはプロトコルで、SSE が93%、[DONE] 終端が92%、OpenAI の補完経路が73%、使用量が69%、ディスク上のリクエストログが62%だった。
 // 43%がツール呼び出しを返し、41個すべてがチャンクの index を含んだが、ツール名は13種類に分かれ、4つは1回限り。
@@ -74,7 +74,8 @@
 // ある検証は2つのブランチの実際のバイトを実サービスに送り、400と200の差で判定した。
 // 需要がないのではなく、実サービスを使うよりモックを作る方が難しかった。
 // そこで Anthropic の形式は記憶に頼らず、製品が読む6つの SSE イベント、text_delta・input_json_delta・thinking_delta・signature_delta の4種類の差分、キャッシュのカウンターを含む4つの使用量フィールド、3種類の内容ブロックに合わせる。
-// 対象はこの2つのプロトコル。
+// 作者の記憶から作ったプロトコルのモックでは、検証しているのはその記憶になってしまう。
+// それでも対象外なのは、この2つのプロトコル以外のすべて。
 // 調査例の23%が起動したプロジェクト自身の HTTP サービスや、少数の MCP/JSON-RPC・OAuth を扱う場合は、任意のプロセスの準備・完了・後始末を管理する drive を使う。
 // 手作業だったポートとログの扱いも揃える。
 // 94個中67個が環境変数で空いていそうな番号を指定し、OS に選ばせたのは2個だけ。
@@ -277,7 +278,7 @@ export function replyProblem(r: unknown): string | null {
     // whether a reply can be serialised is a property of the reply, not of the
     // branch it arrived on.
     // ツール用分岐にだけあった直列化の検査を、同じ理由でここにも適用する。
-    // 以前はステータス応答の循環参照のある本文が通り、記録時の JSON.stringify が未処理の拒否になって要求も drive も待ち続けた。
+    // 以前はステータス応答の循環参照のある本文が通り、記録時の JSON.stringify が「Converting circular structure to JSON」を投げて未処理の Promise 拒否（unhandled rejection）になり、要求も drive も待ち続けた。
     // 直列化できるかは応答自体の性質で、どの分岐を通ったかによらない。
     try {
       JSON.stringify(o['body'] ?? {});
@@ -681,8 +682,9 @@ export async function startMockProvider(
         // none of its own), and a refused `/v1/embeddings` incremented to 5. A
         // responder keyed on its Nth call reads that sequence and fires late.
         // 応答関数を呼んだときだけ番号を消費する。
-        // 第1ラウンドで /v1/models への採番をやめたが、第5ラウンドの混在実行では 1, 2, 2, 3, 4, 5 となった。
-        // 独自の番号を持たないモデル一覧が直前の番号を使い、拒否した embeddings の要求で5まで進んだため、指定回数で分岐する応答が遅くなっていた。
+        // 第1ラウンドで /v1/models が番号を取らないようにしたが、第5ラウンドで残る2つの経路が見つかった。
+        // ある混在実行では番号列が 1, 2, 2, 3, 4, 5 となった。独自の番号を持たないモデル一覧が直前の番号を再利用し、拒否した /v1/embeddings の要求で5まで進んだ。
+        // N 回目の呼び出しで分岐する応答関数はこの番号列を読み、意図より遅れて発動してしまう。
         const chat =
           path.includes('/chat/completions') || path.includes('/v1/messages');
         const willAsk =

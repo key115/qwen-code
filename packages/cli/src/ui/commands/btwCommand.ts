@@ -23,7 +23,8 @@ import { recordBtwUse } from '../../services/tips/index.js';
 // メイン会話を止めず・汚さずに、会話の文脈を踏まえた「ついでの質問」を別モデル呼び出しで行う。
 // 実際の問い合わせと状態管理は packages/core/src/agents/btw-session.ts の BtwSession
 // （セッションストア）が担い、対話モードでの表示は ui/utils/btw-view.ts の showBtwRequest() が担当する。
-// services/BuiltinCommandLoader.ts で登録される。/advisor（advisor-command.ts）も同じ仕組みを流用している。
+// services/BuiltinCommandLoader.ts で登録される。/advisor（advisor-command.ts）は BtwSession 自体は使わないが、
+// 同じフォークエージェント（runForkedAgent）とキャッシュ用パラメーター（buildBtwCacheSafeParams）を流用している。
 
 function formatBtwError(error: string): string {
   return t('Failed to answer btw question: {{error}}', { error });

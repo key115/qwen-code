@@ -671,7 +671,7 @@ async function resolveAbsoluteGitDir(cwd: string): Promise<string | null> {
   return fsPromises.realpath(stdout.trim()).catch(() => null);
 }
 
-// 【補足】サイズ上限付きで通常ファイルを安全に読む。読めない・条件を満たさなければ null。
+// 【補足】サイズ上限付きで通常ファイルを安全に読む。条件を満たさなければ null（lstat/open 自体の失敗は例外のまま呼び出し側へ）。
 // 1. lstat で通常ファイル・ハードリンク数 1（既定）・サイズ上限を確認。
 // 2. O_NOFOLLOW で開き（リンクを辿らない）、fstat で lstat と同じファイル（dev/ino 一致）かを確認。
 // 3. 上限 + 1 バイトまでループで読み、超えたら null。
@@ -796,7 +796,7 @@ async function isLinkedWorktreeOrUnknown(cwd: string): Promise<boolean> {
 
 // 【補足】git 操作ルート用に `?cwd=` を検証し、許可できる実パスを返す（不可なら null）。
 // 許可されるのは次のいずれか:
-// A. `?cwd=` 省略 → ワークスペースルート。
+// A. `?cwd=` 省略 → ワークスペースルート（git 管理下で cwd がワークスペースルートそのものの場合もそのまま許可）。
 // B. ワークスペースが git 管理外: ワークスペース内かつ linked worktree でないパス。
 // C. ワークスペース内で、セッション管理用 worktree ルート（設定 worktree.root、既定は repo 内の所定ディレクトリ）の外:
 //    linked worktree でないパス、またはワークスペース自身と同じ git-dir を持つパス。
@@ -1003,7 +1003,7 @@ export async function resolveSessionManagedGitCwd(
 
 // 【補足】resolveSessionManagedGitCwd のルート用ラッパー。解決後にランタイム世代がまだ有効かも確認する。
 // 例外は sendBridgeError で HTTP エラーに変換し、null（不正な cwd）は 400 invalid_cwd を返す。
-// 戻り値 undefined は「エラー応答済み」。routes/workspace-git*.ts から呼ばれる。
+// 戻り値 undefined は「エラー応答済み」。routes/workspace-git*.ts や routes/workspace-github-prs.ts から呼ばれる。
 export async function resolveSessionManagedGitCwdForRoute(
   req: Request,
   res: Response,

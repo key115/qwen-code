@@ -1,3 +1,11 @@
+// 【補足】このファイルの役割: Microsoft Teams 用チャネルアダプター（TeamsChannel）の本体。
+// ChannelBase（packages/channels/base/src/ChannelBase.ts）を継承し、次の 2 モードで動く:
+//   - スタンドアロン: connect() で 127.0.0.1 に HTTP サーバーを立て、Azure Bot Service からの Webhook を受ける。
+//     受信イベントはメモリ上で重複排除し、返信先をファイル（reference-store.ts）に保存してすぐ実行する。
+//   - ホスト: options.host（TeamsHost, types.ts）を渡すとポートを開かず、受付・実行直前・実行完了・送信直前・
+//     送信結果の各段階でホストのフックを await する。永続化・認可再確認・重複排除はホストの責務。
+// 受信の認証・正規化は ingress.ts / activity.ts、送信は Microsoft SDK の continueConversation() を使う。
+// 生成元: index.ts の plugin.createChannel()。単体テストは TeamsChannel.test.ts。
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash } from 'node:crypto';
 import { createServer } from 'node:http';
@@ -31,9 +39,13 @@ import type {
   TeamsWebhookResponse,
 } from './types.js';
 
+// 【補足】1 回の応答全体の上限（64 KiB）と、Teams に 1 メッセージとして送るチャンクの上限（12 KiB）。
 const MAX_REPLY_BYTES = 64 * 1024;
 const CHUNK_BYTES = 12 * 1024;
 
+// 【補足】配信失敗を表すエラー。state で「確実に未送信（known_failed）」か「送ったか不明（unknown）」かを区別し、
+// ホストが再送してよいかを判断できるようにする。`readonly state` はパラメータプロパティ（引数と同時にフィールド定義）。
+// ErrorOptions（{ cause }）で元の例外を連結できる。
 export class TeamsDeliveryError extends Error {
   constructor(
     readonly state: 'known_failed' | 'unknown',
@@ -43,6 +55,11 @@ export class TeamsDeliveryError extends Error {
   }
 }
 
+// 【補足】送信テキストを UTF-8 のバイト数基準で CHUNK_BYTES 以下のチャンクに分割する。
+//   - 全体が MAX_REPLY_BYTES を超えると送信せず known_failed
+//   - `for (const point of text)` は文字列をコードポイント単位で反復する（サロゲートペアの絵文字等を途中で切らない）
+//   - sourceLabel があれば各チャンクの先頭に付け、その分を上限から差し引く
+// 例: 30 KiB の本文 → 12 KiB・12 KiB・6 KiB の 3 チャンク。
 export function splitTeamsText(text: string, sourceLabel?: string): string[] {
   if (Buffer.byteLength(text, 'utf8') > MAX_REPLY_BYTES) {
     throw new TeamsDeliveryError('known_failed');
@@ -66,6 +83,14 @@ export function splitTeamsText(text: string, sourceLabel?: string): string[] {
   return prefix ? chunks.map((chunk) => `${prefix}${chunk}`) : chunks;
 }
 
+// 【補足】エージェントブリッジ（ChannelAgentBridge）の prompt() だけを差し替えたラッパーを返す。
+// ホストモードでは、実行の直前に host.beforePrompt()（認可再確認・送信意図の永続化）を、
+// 実行後に host.onPromptSettled()（成功/失敗の永続化）を必ず呼ぶ。
+//   - lookup(sessionId) で、そのセッションの実行のきっかけとなった受信イベントを特定する。
+//     見つからない（キャンセル済み・切断済み等）なら実行しない。
+//   - beforePrompt の await 中にイベントが無効化されていないか再確認してから bridge.prompt を呼ぶ。
+// Proxy（JavaScript の動的プロキシ。Java の java.lang.reflect.Proxy に近い）で 'prompt' 以外のプロパティは
+// 元のブリッジに委譲し、メソッドは元オブジェクトに bind して this がずれないようにしている。
 function wrapPromptBridge(
   bridge: ChannelAgentBridge,
   lookup: (sessionId: string) => TeamsInboundEvent | undefined,
@@ -110,6 +135,8 @@ function wrapPromptBridge(
   });
 }
 
+// 【補足】エージェントの最終応答を Teams に送れる形にそろえる。空なら定型文、大きすぎれば
+// 「大きすぎて送れない」旨の定型文に置き換える（splitTeamsText で known_failed にならないように）。
 function normalizePromptResult(text: string): string {
   if (!text.trim()) return 'The task completed without a text response.';
   if (Buffer.byteLength(text, 'utf8') > MAX_REPLY_BYTES) {
@@ -118,6 +145,17 @@ function normalizePromptResult(text: string): string {
   return text;
 }
 
+// 【補足】Teams チャネル本体。主なフィールド:
+//   - adapter: Microsoft SDK の CloudAdapter（受信の認証と送信を担う）
+//   - references: 返信先ストア（既定はファイル、ホストは独自実装を渡せる）
+//   - inbound: AsyncLocalStorage。dispatchPersisted() で処理中のイベントを非同期コンテキストに紐付け、
+//     その処理中に呼ばれた sendMessage/sendThreadMessage が「どのイベントへの返信か」を引数なしで知れるようにする
+//     （Java の ThreadLocal に相当するが、async/await をまたいで引き継がれる）
+//   - activeEvents: 実行中イベント（messageId=eventId → イベント）。応答の宛先決定と二重実行防止に使う
+//   - cancelledEvents: キャンセルされたイベント ID。wrapPromptBridge がそのイベントで実行を始めないようにする
+//   - accepting: 受付処理中のイベント ID → Promise。同時に届いた重複 Webhook を同じ処理に合流させる
+//   - recent: 最近受け付けたイベント ID → 有効期限（ミリ秒）。10 分間・最大 1000 件のメモリ内重複排除
+//   - connected: 接続中フラグ。切断後に新しいターンの開始や送信をしないためのガード
 export class TeamsChannel extends ChannelBase {
   private readonly adapter: CloudAdapter;
   private readonly teamsConfig: TeamsConfig;
@@ -137,6 +175,11 @@ export class TeamsChannel extends ChannelBase {
     bridge: ChannelAgentBridge,
     options: TeamsChannelOptions = {},
   ) {
+    // 【補足】コンストラクタでの事前検証:
+    //   1. 認証情報 3 点と approvalMode（ツール実行の承認方式）は必須
+    //   2. outputMode は最終テキストのターン単位送信（per_turn）のみ対応（ストリーミング表示は非対応）
+    //   3. ホストなし（スタンドアロン）なら、基底クラスに canStartInboundTurn() がある新しい channel-base が必要
+    //      （古い 0.23.0 には切断後にキュー待ちターンを止める仕組みがないため）。Reflect.get でメソッドの有無を実行時に確認している。
     if (!config.appId || !config.appPassword || !config.tenantId) {
       throw new Error('Teams requires appId, appPassword, and tenantId.');
     }
@@ -154,6 +197,10 @@ export class TeamsChannel extends ChannelBase {
         'Teams standalone mode requires channel-base 0.26.1; channel-base 0.23.0 requires a host.',
       );
     }
+    // 【補足】super() の呼び出し前は this を使えないため、ラップしたブリッジから後で自分自身を参照できるよう
+    // 「入れ物」オブジェクトを用意し、super() の後で channel.current = this を設定する（遅延参照のテクニック）。
+    // 設定は全体・グループごとに dispatchMode を 'followup'（実行中に来たメッセージは後続ターンとして順番待ち。
+    // 他人の実行中ターンを暗黙にキャンセルしない）に、groupHistoryLimit を 0（グループの過去発言を文脈に含めない）に強制する。
     const channel: { current?: TeamsChannel } = {};
     super(
       name,
@@ -199,6 +246,8 @@ export class TeamsChannel extends ChannelBase {
     this.adapter = createTeamsAdapter(this.teamsConfig);
   }
 
+  // 【補足】セッションで現在実行中のターンの元イベントを返す。接続中で、キャンセルされていない場合のみ。
+  // wrapPromptBridge の lookup として使われる。
   private eventForSession(sessionId: string): TeamsInboundEvent | undefined {
     const messageId = this.getResponseMessageId(sessionId);
     return this.connected && messageId && !this.cancelledEvents.has(messageId)
@@ -206,11 +255,14 @@ export class TeamsChannel extends ChannelBase {
       : undefined;
   }
 
+  // 【補足】ChannelBase のタスクライフサイクル通知。キャンセルされたメッセージを記録し、
+  // 以後そのイベントで prompt を始めないようにする（dispatchPersisted の finally で記録を消す）。
   protected override onTaskLifecycle(event: ChannelTaskLifecycleEvent): void {
     if (event.type === 'cancelled' && event.messageId)
       this.cancelledEvents.add(event.messageId);
   }
 
+  // 【補足】ブリッジが差し替えられた（例: 再接続・ブリッジ復旧）ときも、必ずホストフック付きのラッパーで包む。
   override setBridge(bridge: ChannelAgentBridge): void {
     super.setBridge(
       wrapPromptBridge(
@@ -221,7 +273,14 @@ export class TeamsChannel extends ChannelBase {
     );
   }
 
-  /** Host authorization must precede this exact-event cancellation. */
+  /**
+   * Host authorization must precede this exact-event cancellation.
+   *
+   * 日本語
+   * この「特定イベント限定のキャンセル」を呼ぶ前に、ホストが認可を済ませておくこと。
+   * 【補足】セッションの実行中ターンが expectedEventId のときだけキャンセルする（別のターンを誤って止めない）。
+   * 実際のキャンセルは ChannelBase.requestActivePromptCancellation() の状態機械に任せる。
+   */
   async cancelEvent(
     sessionId: string,
     expectedEventId: string,
@@ -234,6 +293,14 @@ export class TeamsChannel extends ChannelBase {
     return this.requestActivePromptCancellation(sessionId, 'cancel_command');
   }
 
+  // 【補足】接続処理。ホストモードではフラグを立てるだけ。スタンドアロンでは内蔵 HTTP サーバーを起動する:
+  //   1. POST かつ設定パス（既定 /api/messages）以外は 404
+  //   2. 本文をストリームで読み、MAX_BODY_BYTES を超えたら 413 で打ち切る（`for await` で非同期に chunk を受け取る）
+  //   3. JSON として解析し、オブジェクトでなければ 400
+  //   4. handleWebhook() で認証・受付し、結果のステータス/ヘッダー/本文をそのまま返す
+  //   5. 想定外の例外は 503
+  // listen は 127.0.0.1（ループバック）限定。外部公開は前段のリバースプロキシ等で HTTPS 終端する前提（README 参照）。
+  // listen 失敗（ポート使用中など）は 'error' イベントで reject され、状態を元に戻して例外を投げる。
   async connect(): Promise<void> {
     if (this.connected) return;
     this.connected = true;
@@ -309,11 +376,12 @@ export class TeamsChannel extends ChannelBase {
       );
   }
 
+  // 【補足】キュー待ちのターンを開始してよいか（ChannelBase が開始直前に確認）。切断後は開始しない。
   protected override canStartInboundTurn(): boolean {
     return this.connected;
   }
 
-  /** Public HTTP entrypoint. An incoming `user` object is never trusted. */
+  /** Public HTTP entrypoint. An incoming `user` object is never trusted. （公開 HTTP の入口。リクエストに含まれる `user` オブジェクトは決して信用しない） */
   async handleWebhook(
     input: TeamsWebhookRequest,
   ): Promise<TeamsWebhookResponse> {
@@ -327,6 +395,14 @@ export class TeamsChannel extends ChannelBase {
     );
   }
 
+  // 【補足】認証・正規化済みイベントの受付（handleTeamsWebhook から呼ばれ、ここが完了してから HTTP 応答が返る）。
+  //   - ホストモード: host.acceptInbound() に委ねるだけ（永続化して後で dispatchPersisted を呼ぶのはホスト）
+  //   - スタンドアロン:
+  //     1. 同じイベントの受付が進行中なら、その Promise に合流（同時重複 Webhook 対策）
+  //     2. 10 分以内に受け付けた ID なら無視（Bot Service の再送対策）
+  //     3. 返信先を保存し、重複排除記録を追加（1000 件超なら最古を削除。Map は挿入順を保つので先頭が最古）
+  //     4. dispatchPersisted() を待たずに開始（エージェント実行は長いので HTTP 応答を遅らせない）
+  //   失敗しても自動再実行はされない旨をログに出す（スタンドアロンは永続的な実行保証をしない設計）。
   private async accept(event: TeamsInboundEvent): Promise<void> {
     if (this.teamsOptions.host) {
       await this.teamsOptions.host.acceptInbound(event);
@@ -354,7 +430,18 @@ export class TeamsChannel extends ChannelBase {
     }
   }
 
-  /** Trusted in-process replay only. Hosts must load and authorize their own accepted records. */
+  /**
+   * Trusted in-process replay only. Hosts must load and authorize their own accepted records.
+   *
+   * 日本語
+   * 信頼されたプロセス内からの再実行専用。ホストは自分で受け付けた記録を自ら読み込み、認可してから呼ぶこと。
+   * 【補足】HTTP から直接呼べる API ではない（JWT 認証の迂回口にしないこと）。処理手順:
+   *   1. イベントを複製して凍結（呼び出し元が後から書き換えても影響しない）
+   *   2. 返信先の正当性と、イベントの各フィールドがこのチャネル・テナントと整合するかを検証
+   *   3. 同じイベントが実行中なら拒否し、activeEvents に登録
+   *   4. 返信先を保存し、AsyncLocalStorage にイベントを紐付けた状態で基底の handleInbound() を実行
+   *   5. finally で実行中・キャンセル記録を消す
+   */
   async dispatchPersisted(event: TeamsInboundEvent): Promise<void> {
     if (!this.connected) throw new Error('Teams channel is stopped.');
     const snapshot = freeze(structuredClone(event));
@@ -384,13 +471,21 @@ export class TeamsChannel extends ChannelBase {
     }
   }
 
-  /** Normalized envelopes alone lack authenticated Teams routing; use handleWebhook or trusted replay. */
+  /**
+   * Normalized envelopes alone lack authenticated Teams routing; use handleWebhook or trusted replay.
+   *
+   * 日本語
+   * 正規化済みの Envelope だけでは認証された Teams の返信経路を持たない。handleWebhook か信頼された再実行を使うこと。
+   * 【補足】外部から Envelope を直接注入されて、検証されていない宛先に送信させられるのを防ぐため、常に例外を投げる。
+   * 内部の dispatchPersisted() は super.handleInbound() を直接呼ぶのでこのオーバーライドを通らない。
+   */
   override async handleInbound(_envelope: Envelope): Promise<void> {
     throw new Error(
       'Teams requires an authenticated Activity or a trusted persisted event.',
     );
   }
 
+  // 【補足】ChannelBase の汎用送信。処理中イベントのスレッドがあればそこへ送る。
   async sendMessage(chatId: string, text: string): Promise<void> {
     await this.sendThreadMessage(
       chatId,
@@ -399,6 +494,9 @@ export class TeamsChannel extends ChannelBase {
     );
   }
 
+  // 【補足】スレッド指定の送信（コマンド応答やエラー通知など、kind は 'system'）。
+  // 処理中イベントの文脈内なら、そのイベントと異なる chat/thread への送信を拒否する（宛先すり替え防止）。
+  // 文脈外なら返信先ストアから保存済みの参照を引く。見つからなければ送信できないので known_failed。
   protected override async sendThreadMessage(
     chatId: string,
     threadId: string | undefined,
@@ -419,6 +517,8 @@ export class TeamsChannel extends ChannelBase {
     await this.deliver(target, text, 'system', event, 0, sourceLabel);
   }
 
+  // 【補足】エージェントの最終応答（ターン単位）の送信。ChannelBase から呼ばれる。
+  // 宛先は必ず元の受信イベントの返信先にする（後から来た別投稿へ応答がずれないように）。
   protected override async onResponseComplete(
     chatId: string,
     text: string,
@@ -435,7 +535,13 @@ export class TeamsChannel extends ChannelBase {
     });
   }
 
-  /** System guidance and recovered final text use the original accepted event's target. */
+  /**
+   * System guidance and recovered final text use the original accepted event's target.
+   *
+   * 日本語
+   * システムからの案内や、復旧した最終テキストは、元の受け付け済みイベントの返信先を使って送る。
+   * 【補足】ホストがクラッシュ復旧時などに呼ぶ公開 API。startChunkIndex で途中のチャンクから再開できる。
+   */
   async sendEventText(
     event: TeamsInboundEvent,
     text: string,
@@ -453,6 +559,15 @@ export class TeamsChannel extends ChannelBase {
     );
   }
 
+  // 【補足】実際の送信処理。手順:
+  //   1. 返信先を検証し、テキストをチャンクに分割。startChunkIndex の範囲を検証
+  //   2. 各チャンクについて凍結した TeamsSendContext を作り、SDK の continueConversation() で会話を再開して送信
+  //      （保存しておいた ConversationReference を使い、受信リクエストの外から能動的に送る仕組み）
+  //   3. 送信直前に host.beforeSend()（認可再確認。例外で送信中止）と接続状態を確認し、attempted = true にする
+  //   4. 受領 ID（platformMessageId）が返れば host.onSendReceipt() に 'sent' を通知
+  //   5. 失敗時: 送信を試みる前なら 'known_failed'、試みた後なら届いたか不明なので 'unknown' として通知し、
+  //      TeamsDeliveryError を投げる。onSendReceipt 自体が失敗しても同じ状態のエラーを投げる。再送はしない。
+  // replyToId を threadId にすることでチャネルのスレッド返信になる。textFormat 'plain' で Markdown 解釈を避ける。
   private async deliver(
     target: TeamsTarget,
     text: string,

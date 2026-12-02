@@ -30,7 +30,6 @@ const STATUS_ICONS: Record<DoctorCheckStatus, string> = {
 };
 
 // 【補足】診断ステータスに対応するテーマ色を返す（pass=成功色、warn=警告色、fail=エラー色）。
-
 function getStatusColor(status: DoctorCheckStatus): string {
   switch (status) {
     case 'pass':

@@ -370,7 +370,8 @@ export function AuthDialog(): React.JSX.Element {
   // Responses API で導入したモデル ID を初期値にしつつ API ステップの既定が Chat Completions のままだと、
   // それらの ID を別の通信方式（wire）の設定として書き直してしまう。
   // 【補足】findExistingProviderModels()（packages/core/src/providers/provider-config.ts）は、保存済みモデルを持つ
-  // 最初のプロトコルとそのモデル一覧を返す。該当がなければ undefined。
+  // 最初のプロトコルについて、現在選択中のモデル（無ければ先頭モデル）の実際のルートを決め、そのルートに属する
+  // モデル一覧と合わせて返す。該当がなければ undefined。
   const findSavedModels = (providerConfig: ProviderConfig) =>
     findExistingProviderModels(
       providerConfig,

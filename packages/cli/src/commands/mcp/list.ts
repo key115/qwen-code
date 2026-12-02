@@ -40,7 +40,8 @@ const RESET_COLOR = '\u001b[0m';
 // budget for that handshake, or silent legacy servers time out as
 // Disconnected after R13-1 started sharing the session factory.
 // 標準入出力の createMcpClient は server/discover の応答を最大5秒待ってから initialize に切り替える。
-// R13-1 でセッション用の生成処理を共有して以降も、応答しない旧式のサーバーが時間切れで Disconnected にならないよう、一覧の確認にはその接続手続きの時間を残す。
+// R13-1 でセッション用の生成処理（factory）を共有するようになったため、一覧の接続確認にはその接続手続きのための残り時間を確保しておく必要がある。
+// そうしないと、server/discover に応答しない旧式のサーバーが時間切れで Disconnected と表示されてしまう。
 const MCP_CONNECT_TIMEOUT_MS = 10_000;
 
 // 【補足】接続テストの結果。timedOut は「Disconnected の原因がタイムアウトか」を表示で区別するためのフラグ。

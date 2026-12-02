@@ -188,7 +188,8 @@ export type TrackedToolCall =
 // - config: core の設定。スケジューラーの生成とモデル解決に使う
 // - getPreferredEditor / onEditorClose: 編集内容を外部エディターで修正する承認フロー用
 // - onToolResultFullTurnModel: ツール結果に応じてターン全体のモデルを切り替えてよいか判定する
-// - onNativeAttempt: ネイティブ（ミドルウェアを通らない）実行の試行を通知する
+// - onNativeAttempt: ツールのミドルウェア（Mod）経由で実行する際、core で実際にツールを実行した
+//   各試行（native attempt）の完了を通知する（use-llm-stream.ts は observeInteractiveModTool を渡す）
 export function useReactToolScheduler(
   onComplete: (tools: InteractiveToolCall[]) => Promise<void>,
   config: Config,
@@ -354,8 +355,8 @@ export function useReactToolScheduler(
 
   // 【補足】スケジューラー本体。依存配列の値（config と安定した useCallback 群）が変わらない限り
   // 同じインスタンスを使い続ける。waitForNestedToolSettlement は統一エージェントループと
-  // イベントバス方式のループが両方有効なとき、ネストしたツール（サブエージェント内のツール等）の
-  // 決着を待つ設定。
+  // イベントバス方式のループが両方有効なとき、ネストしたツール（code mode のツールから呼ばれる
+  // 入れ子のツール呼び出し。core の coreToolScheduler.ts の pendingNestedTools）の決着を待つ設定。
   const scheduler = useMemo(
     () =>
       new InteractiveModToolScheduler({

@@ -1,3 +1,8 @@
+// 【補足】このファイルの役割: サイドバーのセッション一覧の「表示設定」メニュー（グループ化方法・並び順・
+// ワークスペースフィルタ・既定に戻す）と、それらの設定を localStorage に読み書きするヘルパー関数群。
+// - SessionSortMenu は WebShellSidebar.tsx と workspaces/WorkspaceHostProjects.tsx から描画される。
+// - SessionSort 型は ActivityDateSessions.tsx などでも並び順の型として使われる。
+// - 設定は接続先ホスト（host）ごとに別のキーで保存する（複数デーモンを切り替えても設定が混ざらない）。
 import { ListFilterIcon } from 'lucide-react';
 import type { DaemonWorkspaceCapability } from '@qwen-code/sdk/daemon';
 import { useI18n } from '../../i18n';
@@ -15,10 +20,15 @@ import {
   DropdownMenuTrigger,
 } from '../ui/dropdown-menu';
 
+// 【補足】SessionSort: 並び順（'updatedAt' = 最終アクティビティ順、'lastUserPromptAt' = 最後の質問順）。
+// SessionGroupBy: グループ化（ワークスペース別 / アクティビティ日付別）。
+// WorkspaceFilter: 表示対象。`workspace:${string}` はテンプレートリテラル型で、
+// 「'workspace:' で始まる任意の文字列」だけを許す型（Java には無い、文字列パターンを型で表す機能）。
 export type SessionSort = 'updatedAt' | 'lastUserPromptAt';
 export type SessionGroupBy = 'workspace' | 'activityDate';
 export type WorkspaceFilter = 'all' | 'standalone' | `workspace:${string}`;
 
+// 【補足】以下の read*/write* 関数は localStorage への保存・読み込み。未知の値や例外（ストレージ無効）時は既定値に戻す。
 export function readSessionSort(host: string): SessionSort {
   try {
     return localStorage.getItem(`web-shell:session-sort:${host}`) ===
@@ -35,6 +45,7 @@ export function writeSessionSort(host: string, sort: SessionSort): void {
     localStorage.setItem(`web-shell:session-sort:${host}`, sort);
   } catch {
     // Storage may be disabled by an embedding host.
+    // 埋め込み先のホストによってはストレージが無効化されている場合がある（保存できなくても無視する）。
   }
 }
 
@@ -57,9 +68,11 @@ export function writeSessionGroupBy(
     localStorage.setItem(`web-shell:session-group-by:${host}`, groupBy);
   } catch {
     // Storage may be disabled by an embedding host.
+    // 埋め込み先のホストによってはストレージが無効化されている場合がある。
   }
 }
 
+// 【補足】'workspace:' だけで cwd が空の値は不正として 'all' に戻す。
 export function readWorkspaceFilter(host: string): WorkspaceFilter {
   try {
     const value = localStorage.getItem(`web-shell:workspace-filter:${host}`);
@@ -80,9 +93,12 @@ export function writeWorkspaceFilter(
     localStorage.setItem(`web-shell:workspace-filter:${host}`, filter);
   } catch {
     // Storage may be disabled by an embedding host.
+    // 埋め込み先のホストによってはストレージが無効化されている場合がある。
   }
 }
 
+// 【補足】表示設定メニュー本体。値はすべて親が保持し、変更は onChange / onWorkspaceChange / onGroupChange で通知する。
+// groupEnabled / sortEnabled が false の項目はメニューに出さない（デーモンの機能や表示モードに応じて親が決める）。
 export function SessionSortMenu({
   value,
   onChange,
@@ -134,6 +150,10 @@ export function SessionSortMenu({
             : workspaceLabel(selectedWorkspace)
           : (selectedWorkspaceCwd ?? t('sidebar.filterAll'));
 
+  // 【補足】描画: 各サブメニュー（グループ化 / 並び順 / ワークスペース）をラジオ選択で表示する。
+  // Radix の onValueChange は string を渡すため、想定した値かどうかを確認（型の絞り込み）してから親へ渡す。
+  // 'live' 種別のワークスペースは「ライブセッション」として表示名を差し替える。
+  // 「既定に戻す」はワークスペース別・すべて・最終アクティビティ順にまとめて戻す。
   return (
     <DropdownMenu>
       <DropdownMenuTrigger asChild>

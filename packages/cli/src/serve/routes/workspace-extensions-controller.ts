@@ -15,7 +15,7 @@
 //      反映（reconciling）の段階を追跡する（runQueuedExtensionMutation）
 //   3. 拡張一覧・概要・詳細の構築と、短時間キャッシュ（buildLocalExtensionsStatus 等）
 // 関連: ./extension-status.ts（応答形式への変換）、../extension-operation-scheduler.ts（FIFO キュー）、
-// ./managed-package-preparation.ts（型を参照）。
+// ./managed-package-preparation.ts（このファイルの ExtensionsController 型を参照する側）。
 
 import * as crypto from 'node:crypto';
 import {
@@ -66,7 +66,8 @@ const MAX_UNFINISHED_EXTENSION_OPERATIONS = 10;
 const sanitizeDaemonMessage = (message: string): string =>
   redactUrlCredentials(stripAnsiAndControl(message));
 
-// 【補足】既存の import 元互換のための再エクスポート（re-export）。
+// 【補足】extension-status.ts の関数を、このモジュールからも import できるよう再エクスポート（re-export）する
+// （【推測】移動前の import 元との互換のため。現在 cli/src 内にこの経路で import する箇所は無い）。
 export { redactExtensionDisplaySource } from './extension-status.js';
 
 // 【補足】EXTENSION_PREPARATION_CONCURRENCY: 準備フェーズ（ダウンロード等）の同時実行数。
@@ -109,8 +110,9 @@ export const EXTENSION_QUEUE_FULL_MESSAGE = 'Extension operation queue is full';
 // 【補足】拡張の変更操作の結果イベント。オペレーション結果（result）として保存されるほか、
 // ブリッジ経由で各セッション（ACP 子プロセス）やクライアントに「拡張が変わった」通知として送られる。
 // status は操作の種類（installed / enabled / ... / checked（更新確認）/ refreshed（再読み込み））。
-// credentialPersistence / credentialStorage は、拡張の資格情報をどこに保存したか（キーチェーンか暗号化ファイルか）。
-// resourceStates / results は、スキル等の有効化状態の変更結果。
+// credentialPersistence は資格情報を保存したか一度きりの利用か（stored / one_time）、
+// credentialStorage はその保存先（keychain / encrypted_file）。
+// resourceStates はスキルの有効化状態、results は拡張ごとの有効化（activation）の変更結果。
 export type ExtensionMutationEvent = {
   status:
     | 'installed'
@@ -1242,7 +1244,7 @@ export function createExtensionsController(
             : undefined;
         // 【補足】確定（commit）後に失敗した場合は、変更自体はストアに書き込まれているので 'failed' に
         // せず、'post_commit_failed' 警告付きの成功として記録する（クライアントが「インストール失敗」と
-        // 誤解して再実行するのを防ぐ）。キャッシュは無効化し、セッションにも失敗を通知する。
+        // 誤解して再実行するのを防ぐ【推測】）。キャッシュは無効化し、セッションにも失敗を通知する。
         if (committedGeneration !== undefined) {
           invalidateExtensionsStatus();
           const error =

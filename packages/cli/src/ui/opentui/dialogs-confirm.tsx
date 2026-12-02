@@ -57,7 +57,8 @@
 // 【補足】このファイルの役割: OpenTUI 版 UI でツール実行・シェルコマンド・MCP サーバー・
 // プロジェクトフック・各種 Yes/No の「承認ダイアログ」を描画し、ユーザーの選択を
 // コアのスケジューラー（ToolConfirmationOutcome）やコマンド処理系へ返す。
-// 主な利用元: opentui-dialog-mount.tsx / opentui-app-shell.tsx（ダイアログのマウント）。
+// 主な利用元: opentui-app-shell.tsx（ツール/シェル/MCP/プロジェクトフック承認のマウント）、
+// ExtensionAcquisition.tsx（OpenTuiActionConfirmation で拡張機能の同意を取る）。
 // 関連: dialogs-shared.tsx（DialogFrame / DialogSelect 等の共通部品）、
 // packages/core/src/tools/tools.ts（確認詳細型と ToolConfirmationOutcome）、
 // ink 版の対応コンポーネント（ui/components/messages/ToolConfirmationMessage.tsx 等）。
@@ -652,7 +653,7 @@ interface OutcomeItem extends DialogListItem<ToolConfirmationOutcome> {
  * 挙動で結果リストを操作する。
  * 【補足】useDialogSelect（dialogs-shared.tsx）が上下キー・数字キー・Enter を処理し、
  * 選択確定時に onSelect → props.onChoose が呼ばれる。マウスのホバー/ホイールにも対応する。
- * activeIndexRef.current を使うのは、同じレンダー中に連続したホイールイベントでも最新値を読むため。
+ * activeIndexRef.current を使うのは、同じレンダー中に連続したホイールイベントでも最新値を読むため【推測】。
  */
 function OutcomeSelect(props: {
   options: OutcomeOption[];
@@ -1415,6 +1416,12 @@ function AskUserQuestionFlow(props: {
   const before = sanitizeTerminalText(customField.before);
   const after = sanitizeTerminalText(customField.after);
 
+  // 【補足】下の JSX 内にある英語コメント 2 つの訳:
+  // (1) ink のソフトウェアカーソル（software cursor）: キャレット位置を背景色で塗ったセルで、
+  //     テキストフレームでは表示できないもの。窓の外ではそのセルの置き場所がなく、
+  //     ink の固定幅 TextInput と全く同じ挙動になる。
+  // (2) このエコー表示も、代わりに表示している入力行と同様に幅を制限する。表示する値は
+  //     貼り付けでいくらでも長くなり得るため。
   return (
     <>
       {hasMultipleQuestions ? chipRow : null}
@@ -1480,10 +1487,7 @@ function AskUserQuestionFlow(props: {
                 {/* ink's software cursor: a background-filled cell at the
                     caret, which a text frame cannot show. Past the window the
                     cell has nowhere to go, exactly as in ink's fixed-width
-                    TextInput.
-                    日本語: ink のソフトウェアカーソル — キャレット位置の背景色を
-                    塗ったセルで、テキストフレームでは表示できないもの。窓の外では
-                    そのセルの置き場所がなく、ink の固定幅 TextInput と全く同じ挙動になる。 */}
+                    TextInput. */}
                 {customField.caretInside ? (
                   <text bg={C.accent}>
                     {sanitizeTerminalText(customField.at) || ' '}
@@ -1504,9 +1508,7 @@ function AskUserQuestionFlow(props: {
             attributes={customEmphasis ? 1 : 0}
           >
             {/* The echo is bounded like the row it stands in for: the value it
-                prints is the one a paste can make arbitrarily long.
-                日本語: このエコー表示も、代わりに立つ入力行と同様に幅を制限する。
-                表示する値は貼り付けでいくらでも長くなり得るため。 */}
+                prints is the one a paste can make arbitrarily long. */}
             {'  ' +
               customMark +
               customLabel +

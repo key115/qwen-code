@@ -59,7 +59,7 @@ export const REFUSAL_CODES = [
   // 作業ツリーに未コミットの変更があるか、別のブランチがチェックアウトされている。
   'worktree_dirty',
   /** `ci-log`: the run has no finished job that failed or timed out. */
-  // ci-log で、失敗または時間切れまで完了したジョブが今回の実行にない。
+  // ci-log で、その実行に「完了済みで、失敗またはタイムアウトした」ジョブが無い。
   'no_failed_job',
   /** `fix-start`: this round's fix cannot run in the background. */
   // fix-start で、今回の修正をバックグラウンドで実行できない。
@@ -230,7 +230,7 @@ export function refusalOf(command: string, error: unknown): RefusalLine {
     error instanceof Error ? error.message : String(error ?? 'unknown error'),
   ).replace(UNSAFE, '');
   // What failed comes first, and what git or gh said last: both are kept.
-  // 最初にどの操作が失敗したか、最後に git または gh が何と返したかを示し、両方を保持する。
+  // メッセージの先頭には何が失敗したか、末尾には git や gh の出力が来るので、先頭と末尾を残して両方を保持する。
   let message = whole;
   for (
     let half = MAX_REFUSAL_MESSAGE / 2;
@@ -252,7 +252,7 @@ export function refusalOf(command: string, error: unknown): RefusalLine {
 // 例外を出すと CLI の予期しない重大エラー用ハンドラーへ届き、スタックが表示されてしまう。
 // 【補足】元の CommandModule をスプレッドでコピーし、handler だけを try/catch 付きの非同期関数に差し替える
 // デコレーター的なラッパー。終了は process.exit() ではなく process.exitCode = 1 を設定するだけなので、
-// 標準エラーへの書き込みが完了してから Node.js が自然に終了する。
+// 標準エラーへの書き込みが完了してから Node.js が自然に終了する【推測】。
 export function withRefusals(command: CommandModule): CommandModule {
   const name = String(command.command).split(' ')[0];
   return {

@@ -11,6 +11,14 @@ import {
   parseFeishuWebhookConfig,
 } from './FeishuWebhookChannel.js';
 
+// 【補足】このファイルの役割: Feishu グループの「カスタムボット Webhook」を使う送信専用チャネル
+// （channelType: 'feishu-webhook'）のプラグイン定義。メッセージ受信や会話は行わず、
+// 設定されたグループへ通知を送るだけ（outboundOnly: true）。
+// - 登録: packages/cli/src/commands/channel/channel-registry.ts の ensureBuiltins() が index.ts 経由で動的 import する
+// - 実体: ./FeishuWebhookChannel.ts の FeishuWebhookChannel（createChannel() で生成）
+// - management: CLI / Web UI の設定フォームの項目定義と、保存前の設定検証関数
+// webhookUrl / signingSecret は秘密情報（kind: 'secret'）で、`$ENV_NAME` 形式で環境変数を参照できる。
+// defaultDeliveryTarget は能動送信の既定の宛先（固定 ID 'default' のグループ）。
 export const webhookPlugin: ChannelPlugin = {
   channelType: 'feishu-webhook',
   displayName: 'Feishu Webhook',
@@ -38,6 +46,10 @@ export const webhookPlugin: ChannelPlugin = {
         envResolvable: true,
       },
     ],
+    // 【補足】validateConfig: 設定保存前の検証。問題なければ undefined、あればエラーメッセージ文字列を返す。
+    // webhookUrl が `$ENV_NAME` 形式（環境変数参照）の場合は、この時点では実際の URL が分からないので
+    // 形式上正しいダミー URL に差し替えて残りの項目（signingSecret など）だけを検証する。
+    // 実際の値は接続時（FeishuWebhookChannel.connect()）に環境変数を展開した設定で再検証される。
     validateConfig: (config) => {
       try {
         const webhookUrl = config['webhookUrl'];

@@ -38,7 +38,7 @@
  * 処理はケースごとに書いている。
  *
  * 【補足】このファイルの役割: `/theme`・`/model`・`/mcp`・`/permissions`・`/help` などの
- * スラッシュコマンドが開くダイアログの「振り分け役」。opentui-app-shell.tsx の OpenTuiAppShell
+ * スラッシュコマンドが開くダイアログの「振り分け役」。opentui-app-shell.tsx の OpenTuiApp
  * から描画される。request.dialog は判別可能なユニオン型（discriminated union）で、switch の
  * 各 case 内では TypeScript がその種類固有のフィールド（request.mode など）に型を絞り込む。
  * default の `const unhandled: never = request;` は網羅性チェックで、ダイアログ種類を追加して

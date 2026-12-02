@@ -6,8 +6,8 @@
 
 // 【補足】このファイルの役割: Qwen Subscription（Qwen の有料サブスクリプション、plus/pro 会員）を
 // 認証方式として「有効化」する HTTP ルートを登録する。
-//   - POST /auth/subscription/model: ワークスペース非依存（またはsettingsScope='provider' で primary の設定）に
-//     サブスクリプション用モデルを選んで保存する。
+//   - POST /auth/subscription/model: ワークスペース非依存にサブスクリプション用モデルを選んで返す。
+//     body.settingsScope='provider' のときだけ primary ワークスペースの設定へ保存する（それ以外は保存しない）。
 //   - POST /workspaces/:workspace/auth/subscription: 指定ワークスペースのランタイムで有効化する。
 // 処理の流れ: 会員種別の確認（getUserInfo）→ 利用可能モデル取得（getModels）→ モデル選択 →
 // 設定ファイルへ認証方式・モデル名・baseUrl を保存 → ランタイムのモデルプロバイダーを再読込。
@@ -90,11 +90,12 @@ export function registerWorkspaceSubscriptionRoutes(
 ): void {
   // 【補足】2 つのルートで共有するハンドラー生成関数（カリー化: 引数を受けて RequestHandler を返す）。
   //   route: ログやエラー用のルート名、workspace: true なら `:workspace` からランタイムを解決する。
-  // 保存先の決まり方（3 パターン）:
-  //   1. workspace ルート（runtime あり）: 既定は Workspace スコープ。body.settingsScope='user' なら User。
-  //   2. 非 workspace ルート + body.settingsScope='provider': primary ワークスペースの設定に保存し、
+  // 保存先の決まり方（4 パターン）:
+  //   1. body.settingsScope='provider'（どちらのルートでも）: primary ワークスペースの設定に保存し、
   //      スコープは getPersistScopeForModelSelection() で決める。
-  //   3. 非 workspace ルートでそれ以外: 保存せず、選ばれた modelId を返すだけ。
+  //   2. workspace ルート + body.settingsScope='user': そのランタイムのパス基準で User スコープへ保存。
+  //   3. workspace ルートでそれ以外: そのランタイムの Workspace スコープへ保存。
+  //   4. 非 workspace ルートで 'provider' 以外: 保存せず、選ばれた modelId を返すだけ。
   const activate =
     (route: string, workspace: boolean): RequestHandler =>
     async (req, res) => {
@@ -148,7 +149,8 @@ export function registerWorkspaceSubscriptionRoutes(
       const activationCwd = runtime?.workspaceCwd ?? homedir();
       const saveCwd = primary?.workspaceCwd ?? activationCwd;
       // 【補足】ポリシー判定用に設定を読み込む。workspaceCwd 未指定ならワークスペース設定を読まず
-      // ユーザー（+システム）設定だけを見る。.env の読み込みは副作用を避けるためスキップする。
+      // ユーザー（+システム）設定だけを見る。.env の読み込み（skipLoadEnvironment）はスキップする
+      // （プロセス環境変数を書き換える副作用を避けるため【推測】）。
       const loadPolicySettings = (workspaceCwd?: string) =>
         loadSettings(workspaceCwd ?? homedir(), {
           skipLoadEnvironment: true,
@@ -277,6 +279,7 @@ export function registerWorkspaceSubscriptionRoutes(
         //   - OAuth/サブスクリプション API のエラー → 上流のステータス（4xx 以上）か 502。
         //     retryAfterMs があれば Retry-After ヘッダー（秒）を付ける。
         //   - 指定モデルがカタログに無い → 409 subscription_model_unavailable
+        //     （本ルートは selectSubscriptionModel に選択モデルを渡さないため、通常は発生しない防御的分岐）
         //   - モデルカタログが空 → 502 subscription_models_unavailable
         //   - それ以外 → 共通の sendBridgeError
         if (

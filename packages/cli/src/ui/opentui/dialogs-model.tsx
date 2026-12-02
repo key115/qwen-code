@@ -33,7 +33,7 @@
 //    dialog-data.ts（一覧データの組み立てと選択結果の処理でヘルパー関数を利用）。
 //  - 「Parity of ...」とあるものは ink 版 ui/components/ModelDialog.tsx の同名ロジックの移植で、
 //    両レンダラーで挙動を揃えることが設計方針。
-// 先頭行の `@jsxImportSource @opentui/react` は JSX を OpenTUI の要素（<box>/<text>）として
+// 冒頭（2 行目）の `@jsxImportSource @opentui/react` は JSX を OpenTUI の要素（<box>/<text>）として
 // 変換させるためのプラグマ（コンパイラ指示コメント）。
 
 import { useState } from 'react';
@@ -232,7 +232,7 @@ export function encodeAuxModelSelector(selected: string): string {
     // 日本語
     // ink 版ダイアログと同じ: 利用側が `===` で比較するルーティングキーなので、
     // baseUrl サフィックスはレジストリの値と完全一致する形で永続化する。
-    // 外部へ出す箇所（ログ表示など）では `aux-model-selector.ts` を通して除去（scrub）される。
+    // 外部へ出す箇所（画面表示など）では `aux-model-selector.ts` を通して除去（scrub）される。
     return parsed.baseUrl ? `${selector}\0${parsed.baseUrl}` : selector;
   }
   // 【補足】実行時モデルの選択キーは '|' 区切り。parts[1]=authType, parts[2]=modelId を取り出す。

@@ -68,7 +68,7 @@ export class ArtifactLibraryStream {
   // 【補足】書き込みを直列化する中核。前回の書き込み Promise に then で繋ぐことで、
   // 並行に send() が呼ばれても到着順に 1 つずつ書く。書き込み失敗（接続破棄など）時は
   // onClose() で停止状態にしてからエラーを再送出し、呼び出し側（await send()）に伝える。
-  // 【注意】失敗後は this.chain が reject 状態のまま残るため、以後の write() も同じエラーで
+  // 【補足】失敗後は this.chain が reject 状態のまま残るため、以後の write() も同じエラーで
   // reject される（その時点で closed なので実害はない）。
   private write(chunk: string): Promise<void> {
     this.pending++;

@@ -63,9 +63,10 @@ export const useModelCommand = (): UseModelCommandReturn => {
       const imageModelMode = options?.imageModelMode ?? false;
       // Modes are mutually exclusive; a specialized mode suppresses fast mode.
       // 各モードは互いに排他的であり、専用モードが指定されると fast モードは抑制される。
-      // 【補足】呼び出し側は通常 1 つのモードだけを指定する想定。image は常に指定どおりになり、他の専用モードは
-      // 自分以外の専用モードが指定されていると false にされる（例: advisor と compaction を同時に指定すると
-      // 互いに打ち消し合って両方 false になる）。fast はいずれかの専用モードが指定されると false。
+      // 【補足】呼び出し側は通常 1 つのモードだけを指定する想定。抑制関係は完全には対称でない:
+      //   image は常に指定どおり。compaction は advisor か image で、vision は advisor・compaction・image で、
+      //   voice と advisor はそれ以外の専用モードすべてで false にされる。fast はいずれかの専用モードで false。
+      //   （例: advisor と compaction を同時に指定すると互いに打ち消し合って両方 false になる）
       setIsFastModelMode(
         voiceModelMode ||
           visionModelMode ||

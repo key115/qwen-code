@@ -17,12 +17,19 @@ import {
   type File,
 } from './types.js';
 
-/** A context whose workspace has exactly `openFiles` open. */
+// 【補足】このファイルの役割: ideContext.ts の IdeContextStore（IDE から届く「開いているファイル・カーソル位置・
+// 選択テキスト」等のコンテキストを保持し購読者へ通知するストア）と、types.ts の zod スキーマの単体テスト。
+// IdeContextStore は packages/core/src/ide/ide-client.ts が IDE からの通知を受けて set()/clear() し、
+// CLI 側は subscribe() で変化を受け取ってプロンプトに IDE コンテキストを添える。
+// 検証の中心は set() 時の正規化（タイムスタンプ降順ソート、アクティブファイルを 1 件に限定、
+// 選択テキストとファイル数の上限による切り詰め）で、LLM に送るコンテキストの肥大化を防ぐ仕組みを固定している。
+
+/** A context whose workspace has exactly `openFiles` open. （ワークスペースでちょうど `openFiles` が開かれているコンテキストを作るヘルパー） */
 const contextWith = (...openFiles: File[]): IdeContext => ({
   workspaceState: { openFiles },
 });
 
-/** An active file at `path` with '1234' selected. */
+/** An active file at `path` with '1234' selected. （`path` にある、'1234' を選択中のアクティブなファイルを作るヘルパー） */
 const selected = (path: string): File => ({
   path,
   isActive: true,
@@ -36,6 +43,8 @@ describe('ideContext', () => {
 
     beforeEach(() => {
       // Create a fresh, isolated instance for each test
+      // テストごとに新しく独立したインスタンスを作る。
+      // 【補足】アプリ本体はシングルトン ideContextStore を共有するが、テスト間で状態が漏れないよう毎回 new する。
       ideContextStore = new IdeContextStore();
     });
 
@@ -43,6 +52,8 @@ describe('ideContext', () => {
       vi.restoreAllMocks();
     });
 
+    // 【補足】現在保持している openFiles を取り出すショートカット。`?.`（オプショナルチェーン）で
+    // 途中が undefined でも例外にならず undefined を返す（Java の null チェックの連鎖を省略できる）。
     const openFiles = () => ideContextStore.get()?.workspaceState?.openFiles;
 
     it('should return undefined initially for ide context', () => {
@@ -79,6 +90,7 @@ describe('ideContext', () => {
       expect(ideContextStore.get()).toEqual(testFile);
     });
 
+    // 【補足】subscribe() した全購読者が set() のたびに 1 回ずつ、新しいコンテキストを引数に呼ばれることの確認。
     it('should notify subscribers when ide context changes', () => {
       const subscriber1 = vi.fn();
       const subscriber2 = vi.fn();
@@ -108,6 +120,7 @@ describe('ideContext', () => {
       expect(subscriber2).toHaveBeenCalledWith(newFile);
     });
 
+    // 【補足】subscribe() の戻り値（購読解除関数）を呼ぶと、その購読者だけ通知が止まることの確認。
     it('should stop notifying a subscriber after unsubscribe', () => {
       const subscriber1 = vi.fn();
       const subscriber2 = vi.fn();
@@ -122,7 +135,7 @@ describe('ideContext', () => {
       unsubscribe1();
 
       ideContextStore.set(contextWith(selected('/path/to/file2.txt')));
-      expect(subscriber1).toHaveBeenCalledTimes(1); // Should not be called again
+      expect(subscriber1).toHaveBeenCalledTimes(1); // Should not be called again （再度呼ばれてはならない）
       expect(subscriber2).toHaveBeenCalledTimes(2);
     });
 
@@ -138,6 +151,7 @@ describe('ideContext', () => {
       expect(ideContextStore.get()).toBeUndefined();
     });
 
+    // 【補足】workspaceState が無い場合は正規化をスキップし、渡されたオブジェクトをそのまま保持（toBe で同一参照）・通知する。
     it('should set the context and notify subscribers when no workspaceState is present', () => {
       const subscriber = vi.fn();
       ideContextStore.subscribe(subscriber);
@@ -152,6 +166,7 @@ describe('ideContext', () => {
       expect(openFiles()).toEqual([]);
     });
 
+    // 【補足】ここから set() の正規化の検証。まず、最近触ったファイルが先頭に来るよう timestamp 降順に並ぶこと。
     it('should sort openFiles by timestamp in descending order', () => {
       ideContextStore.set(
         contextWith(
@@ -165,6 +180,8 @@ describe('ideContext', () => {
       expect(openFiles()?.[2]?.path).toBe('file1.ts');
     });
 
+    // 【補足】複数ファイルが isActive: true で届いても、最新（先頭）の 1 件だけをアクティブとして残し、
+    // 他のファイルの isActive / cursor / selectedText を消すこと。古い選択範囲が LLM に送られるのを防ぐ。
     it('should mark only the most recent file as active and clear other active files', () => {
       ideContextStore.set(
         contextWith(
@@ -200,6 +217,8 @@ describe('ideContext', () => {
       }
     });
 
+    // 【補足】選択テキストが IDE_MAX_SELECTED_TEXT_LENGTH を超えたら、上限長で切って '... [TRUNCATED]' を付けること。
+    // 次のテストは境界値（ちょうど上限長）では切り詰めないことを確認する。
     it('should truncate selectedText if it exceeds the max length', () => {
       const longText = 'a'.repeat(IDE_MAX_SELECTED_TEXT_LENGTH + 10);
       ideContextStore.set(
@@ -230,6 +249,8 @@ describe('ideContext', () => {
       expect(openFiles()?.[0]?.selectedText).toBe(shortText);
     });
 
+    // 【補足】開いているファイルが IDE_MAX_OPEN_FILES 件を超えたら、先頭（新しい順）から上限件数だけ残すこと。
+    // Array.from({ length: n }, (_, i) => ...) は長さ n の配列をインデックスから生成する JS の定番イディオム。
     it('should truncate the openFiles list if it exceeds the max length', () => {
       const files: File[] = Array.from(
         { length: IDE_MAX_OPEN_FILES + 5 },
@@ -244,6 +265,9 @@ describe('ideContext', () => {
     });
   });
 
+  // 【補足】types.ts の zod スキーマの検証。IDE（コンパニオン拡張）から届く JSON は外部入力なので、
+  // safeParse()（例外を投げず { success, data | error } を返す）で形を検査する。path と timestamp が必須項目。
+  // it.each の '%s' には各行の先頭要素（テスト名）が埋め込まれる。
   describe('FileSchema', () => {
     it.each([
       [
@@ -301,7 +325,7 @@ describe('ideContext', () => {
       ],
       [
         'should fail validation with an invalid file',
-        { workspaceState: { openFiles: [{ timestamp: 12345 }] } }, // path is missing
+        { workspaceState: { openFiles: [{ timestamp: 12345 }] } }, // path is missing （path が欠けている）
         false,
       ],
     ])('%s', (_title, context, valid) => {

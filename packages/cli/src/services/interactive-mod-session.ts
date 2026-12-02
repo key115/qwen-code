@@ -244,7 +244,8 @@ export class InteractiveModSession implements ICommandLoader {
     return !this.closing && this.startupFailed;
   }
 
-  // 【補足】Mods を読み込む前にセッション起動が失敗したとき（opentui/live-session.ts から呼ばれる）、
+  // 【補足】Mods を読み込む前にセッション起動が失敗したとき（ui/AppContainer.tsx と
+  // ui/opentui/live-session.ts から呼ばれる）、
   // startup を reject して待機中の処理を解放する。既に initialize() 済みなら何もしない。
   failStartup(error: unknown): void {
     if (this.initialization) return;

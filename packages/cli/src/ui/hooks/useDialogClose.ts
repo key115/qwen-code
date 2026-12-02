@@ -7,7 +7,7 @@
 // 【補足】このファイルの役割: Ctrl+C（およびグローバルな Esc 経路）が押されたとき、
 // 開いているダイアログがあればそれを 1 つ閉じる closeAnyOpenDialog() を提供するフック。
 // 戻り値 true なら「ダイアログを閉じたので、終了確認や実行中リクエストのキャンセルには進まない」ことを意味する。
-// 主な呼び出し元: ui/AppContainer.tsx（Ctrl+C ハンドラ）、ui/hooks/useArenaCommand.ts（型参照）。
+// 主な呼び出し元: ui/AppContainer.tsx（Ctrl+C ハンドラ）。Arena ダイアログの型 ArenaDialogType は ui/hooks/useArenaCommand.ts から import している。
 // 各ダイアログの開閉フラグとクローズ関数は AppContainer がまとめて DialogCloseOptions として渡す。
 import { useCallback } from 'react';
 import { SettingScope } from '../../config/settings.js';

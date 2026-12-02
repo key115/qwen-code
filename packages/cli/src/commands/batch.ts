@@ -497,7 +497,7 @@ const cancelWorkflowCommand: CommandModule = {
     }),
 };
 
-// 【補足】`qwen batch list`: 記録済みのタスクをプロジェクトごとに一覧表示する。
+// 【補足】`qwen batch list`: 記録済みのすべてのタスクを、所属プロジェクトとともに一覧表示する。
 // ネットワークを使わないため prepareEndpoint を呼ばない。
 export const listWorkflowCommand: CommandModule = {
   command: 'list',

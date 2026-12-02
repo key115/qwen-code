@@ -1,3 +1,10 @@
+// 【補足】このファイルの役割: ポップオーバー（ボタン等に紐づいて浮かび上がる小さなパネル。ツールチップと違い
+// 操作可能な内容を置ける）の UI 部品群（shadcn/ui ベース、Radix UI の Popover を使用）。
+// Web Shell 向けの改変点:
+// - PopoverContent が useWebShellPortalRoot() のポータルに描画する（他の ui 部品と違い container の上書き口は無い）。
+// - z-index を CSS 変数 --web-shell-popover-z-index（既定 1000）で調整可能にしている（ダイアログより前面に出すため【推測】）。
+// - showArrow で吹き出しの矢印（SVG）を表示できる。
+// 利用例: ChatEditor.tsx のツールバー、BranchPickerPopover.tsx、ContextUsagePopover.tsx など（grep "ui/popover" で確認できる）。
 import * as React from 'react';
 import { Popover as PopoverPrimitive } from 'radix-ui';
 
@@ -10,6 +17,7 @@ function Popover({
   return <PopoverPrimitive.Root data-slot="popover" {...props} />;
 }
 
+// 【補足】開閉のトリガー。asChild で包まれたボタンに Radix が ref を付けて位置計算・フォーカス復元に使うため forwardRef にしている。
 const PopoverTrigger = React.forwardRef<
   React.ComponentRef<typeof PopoverPrimitive.Trigger>,
   React.ComponentProps<typeof PopoverPrimitive.Trigger>
@@ -29,6 +37,9 @@ type PopoverContentProps = React.ComponentProps<
   showArrow?: boolean;
 };
 
+// 【補足】ポップオーバー本体。既定は中央揃え（align='center'）で trigger から 4px 離して表示。
+// 矢印 SVG は 2 本の path（塗りの三角形 + 枠線の V 字）で、ポップオーバーの枠線と連続して見えるようにしている。
+// --floating-arrow-offset は矢印を 1px ずらして枠線と重ねる調整値（上側表示のときは 0）。
 const PopoverContent = React.forwardRef<
   React.ComponentRef<typeof PopoverPrimitive.Content>,
   PopoverContentProps
@@ -80,6 +91,7 @@ const PopoverContent = React.forwardRef<
   );
 });
 
+// 【補足】trigger 以外の要素を位置合わせの基準（アンカー）にしたいときに使う。
 const PopoverAnchor = React.forwardRef<
   React.ComponentRef<typeof PopoverPrimitive.Anchor>,
   React.ComponentProps<typeof PopoverPrimitive.Anchor>
@@ -99,6 +111,7 @@ function PopoverHeader({ className, ...props }: React.ComponentProps<'div'>) {
   );
 }
 
+// 【補足】props 型は h2 だが実際は div を描画している（shadcn/ui の生成コードのまま）。
 function PopoverTitle({ className, ...props }: React.ComponentProps<'h2'>) {
   return (
     <div

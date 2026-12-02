@@ -44,7 +44,8 @@ import type { PasteProgress } from '../contexts/KeypressContext.js';
 //   （バックグラウンドタスク、MCP の状態、キュー件数、レビュー待ちスキル）
 // - 右列: サンドボックス種別、Safe Mode、Debug Mode、コンテキスト使用率、goal、cron タスク数を「 | 」区切りで並べる
 // 狭い端末（isNarrowWidth）では左右を縦積みにする。
-// 主な呼び出し元: components/Composer.tsx（ショートカット一覧や補完候補の表示中は描画されない）。
+// 主な呼び出し元: components/Composer.tsx（ショートカット一覧や補完候補の表示中、スクリーンリーダー有効時は描画しない）、
+// layouts/ScreenReaderAppLayout.tsx（スクリーンリーダー有効時はこちらが直接描画する）。
 
 // 【補足】大きなテキストを貼り付け中（ブラケットペーストの受信中）に「Pasting… 120 KB」と進捗を出す小部品。
 const PasteProgressBar: React.FC<{ progress: PasteProgress }> = ({

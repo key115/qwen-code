@@ -13,7 +13,9 @@ import {
 // 【補足】このファイルの役割: Mod が `$.prompt.submit` で送ったプロンプトを、
 // (1) モデルに渡すテキスト（frameModPrompt）と (2) ターミナルの transcript に表示する行（modPromptRow）
 // に整形する。
-// 呼び出し元: packages/cli/src/ui/hooks/use-llm-stream.ts と packages/cli/src/ui/opentui/live-turn.ts。
+// 呼び出し元: packages/cli/src/ui/hooks/use-llm-stream.ts、packages/cli/src/ui/opentui/live-turn.ts、
+// packages/cli/src/nonInteractiveCli.ts（frameModPrompt）、packages/cli/src/ui/utils/resumeHistoryUtils.ts
+// （再開時の modPromptRow）。
 // セキュリティ上の意図: 人が入力していない文章をモデルが「ユーザーの指示」と誤認しないよう、
 // 出所（どの Mod か）を明示した区切りタグで囲む（プロンプトインジェクション対策）。
 

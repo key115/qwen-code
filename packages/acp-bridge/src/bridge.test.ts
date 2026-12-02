@@ -4,6 +4,15 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: ACP セッションブリッジ（bridge.ts の createAcpSessionBridge / createHttpAcpBridge）の
+// 総合ユニットテスト。ブリッジは `qwen serve` デーモン（packages/cli/src/serve/run-qwen-serve.ts・server.ts など）と、子プロセスとして
+// 動く ACP エージェント（`qwen --acp`）の間に立ち、セッション生成・アタッチ、プロンプト送信と終端イベント、
+// 権限要求の仲介、アクティブワーク（active work）ハートビート、チャネル生存確認（liveness）、ジャーナル（再生用
+// イベント履歴）の容量管理、セッションのクローズ／アイドル回収などを担う（実体は session-control-plane.ts）。
+// - 本物の子プロセスは起動せず、internal/testUtils.ts の makeChannel()（メモリ上の NDJSON チャネル + FakeAgent）と
+//   makeBridge()（boundWorkspace を WS_A に既定したラッパー）で ACP 通信を模擬する。
+// - 多くのテストは vi.useFakeTimers() で時間を制御し、タイムアウト・リトライ・ハートビートの期限切れを決定的に検証する。
+// - vitest の describe/it は JUnit の @Nested クラス / @Test メソッドに相当し、it.each は @ParameterizedTest に近い。
 import { afterEach, describe, it, expect, onTestFinished, vi } from 'vitest';
 import { execFileSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
@@ -138,6 +147,12 @@ import { sampleChannelProcess } from './channel-process-sample.js';
 // The wiring tests below control the process snapshot deterministically;
 // every other test in this file runs channels without a pid, where the real
 // sampler returns undefined anyway.
+//
+// 日本語
+// 以下の配線（wiring）テストはプロセスのスナップショットを決定的に制御する。このファイルの他のテストはすべて
+// pid を持たないチャネルで動くので、本物のサンプラーはいずれにせよ undefined を返す。
+// 【補足】vi.mock() はモジュール全体を差し替える。vitest は vi.mock をファイル先頭へ巻き上げ（hoist）るため、
+// 下の import より後に書かれていても、import される sampleChannelProcess はこのモック関数になる。
 vi.mock('./channel-process-sample.js', () => ({
   sampleChannelProcess: vi.fn(() => undefined),
 }));
@@ -185,6 +200,9 @@ import {
   sessionCloseDrainBudgetMs,
 } from './bridgeTypes.js';
 
+// 【補足】テスト用の Deferred ヘルパー。Promise と、それを外から resolve/reject する関数の組を返す。
+// Java の CompletableFuture を作って後から complete() するのに相当し、非同期処理の完了タイミングをテスト側で制御するのに使う。
+// `let resolve!:` の `!` は「代入前に使われない」ことをコンパイラに約束する確定代入アサーション。
 function deferred<T>(): {
   promise: Promise<T>;
   resolve: (value: T) => void;
@@ -199,6 +217,11 @@ function deferred<T>(): {
   return { promise, resolve, reject };
 }
 
+// 【補足】巻き戻し（rewind）の対象となるプロンプトを用意するヘルパー。
+// 1. supplyDirectory が true なら、エージェントの extMethod をスパイし、sessionRewindSnapshots 要求に
+//    promptId ↔ daemonPromptId の対応表（スナップショット一覧）を返すようにする。
+// 2. エージェント側から user_message_chunk を送り、ブリッジのリプレイ用スナップショットに daemonPromptId が
+//    載るまで vi.waitFor で待つ（ブリッジのイベント処理は非同期なのでポーリングで待つ）。
 async function seedRewindTarget(
   bridge: ReturnType<typeof makeBridge>,
   handle: ChannelHandle,
@@ -234,7 +257,15 @@ async function seedRewindTarget(
   });
 }
 
+// 【補足】権威ある（authoritative）巻き戻しリプレイのテスト群。rewindSession() は子プロセス側の
+// ネイティブ巻き戻し（sessionRewind 拡張メソッド）を呼ぶ前に、ブリッジが保持するリプレイ履歴が完全で
+// 有界であることを確認しなければならない。不完全な履歴のまま巻き戻すと、クライアントに見せる会話と
+// 実際の会話がずれるためである。
 describe('authoritative rewind replay', () => {
+  // 【補足】ページングで復元（restore）したセッションを巻き戻す前に、トランスクリプトの先頭からの完全な
+  // 接頭辞（prefix）を取り直せた場合だけ成功することを検証する。partial（部分的）・同じカーソルの繰り返し・
+  // 上限超過（oversized）のいずれかならネイティブ巻き戻しを呼ばずに InvalidRewindTargetError で拒否し、
+  // リプレイ状態も変えないこと。
   it.each(['complete', 'partial', 'repeated cursor', 'oversized'] as const)(
     'recovers a paged restore before rewind only with a complete bounded prefix: %s',
     async (failure) => {
@@ -342,6 +373,8 @@ describe('authoritative rewind replay', () => {
       }
     },
   );
+  // 【補足】復元したリプレイが不完全（partial / 読み込みエラー / さらに古い履歴あり）なら、
+  // ネイティブの状態を変更する前に巻き戻しを拒否することを検証する。
   it.each([
     { partial: true },
     { replayError: 'persisted replay read failed' },
@@ -405,6 +438,8 @@ describe('authoritative rewind replay', () => {
     },
   );
 
+  // 【補足】会話の巻き戻し後、ブリッジがキャッシュしていたリプレイの後続部分（suffix）を、巻き戻し後の
+  // 内容で置き換えることを検証する（ファイル復元の失敗 filesFailed の有無にかかわらず）。
   it.each([{ filesFailed: [] }, { filesFailed: ['locked.txt'] }])(
     'replaces cached suffixes after conversation rewind (filesFailed=$filesFailed)',
     async ({ filesFailed }) => {
@@ -535,6 +570,7 @@ describe('authoritative rewind replay', () => {
           false,
         );
         // Reusing a surviving checkpoint after reseeding must not use stale event IDs.
+        // チェックポイントを再シードした後に、残っているチェックポイントを再利用する場合は、古いイベント ID を使ってはならない。
         await bridge.rewindSession(session.sessionId, { promptId: 'native-A' });
         const second = bridge.getSessionReplaySnapshot(session.sessionId)!;
         expect(
@@ -561,6 +597,8 @@ describe('authoritative rewind replay', () => {
     },
   );
 
+  // 【補足】対応表の欠落・重複、対象の欠落・重複、キャッシュの欠落・劣化・切り詰めといった異常系のいずれでも、
+  // ネイティブ巻き戻しを呼ぶ前に拒否することを検証する。
   it.each([
     'missing mapping',
     'duplicate mapping',
@@ -691,12 +729,19 @@ describe('authoritative rewind replay', () => {
   });
 });
 
+// 【補足】sessionCloseDrainBudgetMs（bridgeTypes.ts）: セッションクローズ時に子プロセスへ渡す「排出（drain）に
+// 使ってよい時間」を、デーモン側の外側の待ち時間から算出する関数のテスト。
 describe('sessionCloseDrainBudgetMs', () => {
   it('stays strictly under the outer wait and clamps to >=1ms', () => {
     // Literal pin: the documented invariants must not drift with the
     // implementation — a ratio at or above 1.0 lets the daemon's outer wait
     // fire first (unknown close outcome), and a missing clamp yields 0,
     // which the child rejects as invalidParams.
+    //
+    // 日本語
+    // 定数そのものを固定するテスト（literal pin）: 文書化された不変条件が実装の変更に伴ってずれてはならない —
+    // 比率が 1.0 以上だとデーモンの外側の待ちが先に発火してしまい（クローズ結果が不明になる）、下限の丸め（clamp）が
+    // 無いと 0 になり、子プロセスはそれを invalidParams として拒否する。
     expect(sessionCloseDrainBudgetMs(10_000)).toBe(8_000);
     expect(sessionCloseDrainBudgetMs(1)).toBe(1);
     for (const outer of [2, 3, 7, 100, 1_000, 30_000]) {
@@ -706,6 +751,8 @@ describe('sessionCloseDrainBudgetMs', () => {
   });
 });
 
+// 【補足】activeWorkCloseRetryDelayMs（bridgeTypes.ts）: アクティブワークに基づく条件付きクローズが
+// 失敗した回数に応じて、次の再試行までの待ち時間を返す関数のテスト（null は「即時再試行」）。
 describe('activeWorkCloseRetryDelayMs', () => {
   it('keeps the first retry immediate, then backs off to a ceiling', () => {
     // Literal pin: one unanswered probe must stay immediately retryable,
@@ -713,6 +760,12 @@ describe('activeWorkCloseRetryDelayMs', () => {
     // close response — `recovers a lost close response once nothing local
     // holds the session` depends on the retry running on the very next
     // snapshot. A grace of 0 would break that recovery.
+    //
+    // 日本語
+    // 定数の固定（literal pin）: 応答のないプローブ 1 回は、すぐ再試行できる状態のままでなければならない。
+    // その 1 回の先送りこそが、失われたクローズ応答に対する文書化された回復手段だからである —
+    // `recovers a lost close response once nothing local holds the session` テストは、
+    // まさに次のスナップショットで再試行が走ることに依存している。猶予が 0 だとその回復が壊れる。
     expect(activeWorkCloseRetryDelayMs(0)).toBeNull();
     expect(activeWorkCloseRetryDelayMs(1)).toBeNull();
     expect(activeWorkCloseRetryDelayMs(2)).toBe(
@@ -722,12 +775,14 @@ describe('activeWorkCloseRetryDelayMs', () => {
       ACTIVE_WORK_CLOSE_RETRY_BASE_MS * 2,
     );
     // Geometric growth must saturate at the ceiling, not overflow past it.
+    // 等比的な増加（指数バックオフ）は上限（ceiling）で飽和しなければならず、上限を超えてあふれてはならない。
     for (const failures of [12, 40, 1_000]) {
       expect(activeWorkCloseRetryDelayMs(failures)).toBe(
         ACTIVE_WORK_CLOSE_RETRY_CEILING_MS,
       );
     }
     // A longer run of failures never shortens the deferral.
+    // 失敗の連続が長くなって先送り時間が短くなることは決してない（単調非減少）。
     let previous = 0;
     for (let failures = 0; failures <= 30; failures++) {
       const delay = activeWorkCloseRetryDelayMs(failures) ?? 0;
@@ -742,6 +797,14 @@ describe('activeWorkCloseRetryDelayMs', () => {
  * every bridge to: one shared provider set plus the register/read pair.
  * Both multi-bridge growth tests share it so they cannot drift into
  * modeling different daemon contracts.
+ *
+ * 日本語
+ * `runQwenServe` がすべてのブリッジに配線する、デーモン全体のジャーナル増加量アグリゲーターのテスト内フェイク:
+ * 共有のプロバイダー集合 1 つと、登録／読み取りの関数の組。
+ * 複数ブリッジにまたがる増加量テストの両方がこれを共有するので、異なるデーモン契約をモデル化するように
+ * ずれていくことはない。
+ * 【補足】runQwenServe は packages/cli/src/serve/run-qwen-serve.ts のデーモン起動処理。ジャーナル（再生用イベント履歴）の
+ * 増加上限はデーモン全体で共有されるため、ブリッジ間で枠を融通する仕組みをここで模擬する。
  */
 function makeGrowthAggregator(): {
   providers: Set<() => readonly JournalGrowthSessionLimit[]>;
@@ -778,6 +841,14 @@ function makeGrowthAggregator(): {
  * only view of a kill_empty-vs-fence_shared decision and of how a late,
  * non-cancellable restore was cleaned up, so renaming an attribute or dropping
  * an emission has to fail a test.
+ *
+ * 日本語
+ * `session.restore.*` イベントを捕捉し、タイムアウト経路の可観測性（observability）の契約を「想定」ではなく
+ * アサーションで確かめる。これらのイベントは、kill_empty か fence_shared かの判断や、遅れて届いた
+ * キャンセル不能な復元がどう後始末されたかを運用者が知る唯一の手段なので、属性名の変更やイベント発行の
+ * 削除はテストを失敗させなければならない。
+ * 【補足】BridgeTelemetry（bridgeOptions.ts）のテスト用実装を作る。span 系はそのまま関数を実行するだけで、
+ * event() のうち名前が `session.restore.` で始まるものだけを記録する。named(suffix) で特定イベントの属性一覧を取り出せる。
  */
 function recordRestoreEvents(): {
   telemetry: BridgeTelemetry;
@@ -806,6 +877,7 @@ function recordRestoreEvents(): {
   };
 }
 
+// 【補足】recordRestoreEvents と同様に、`session.new.*`（新規セッション作成）のテレメトリイベントだけを記録するヘルパー。
 function recordNewSessionEvents(): {
   telemetry: BridgeTelemetry;
   named: (suffix: string) => Array<Record<string, unknown>>;
@@ -831,11 +903,16 @@ function recordNewSessionEvents(): {
   };
 }
 
+// 【補足】フェイクタイマーで復元の期限（restore deadline）まで時間を進める。最初の advanceTimersByTimeAsync(0) で
+// 保留中のマイクロタスク（Promise の続き）を先に流し、期限タイマーが登録された後に timeoutMs 進める。
 async function advanceRestoreDeadline(timeoutMs: number): Promise<void> {
   await vi.advanceTimersByTimeAsync(0);
   await vi.advanceTimersByTimeAsync(timeoutMs);
 }
 
+// 【補足】エージェント側からアクティブワーク（active work）ハートビート通知を送るヘルパー。
+// seq は単調増加の連番で、sessions には各セッションが保持している「保留（hold）」— 実行中のサブエージェント
+// （agent）やバックグラウンドシェル（shell）など、セッションを閉じてはいけない理由 — が入る。
 async function sendActiveWorkSnapshot(
   handle: { agentConnection: { extNotification: ExtNotificationFn } },
   seq: number,
@@ -861,12 +938,14 @@ type ExtNotificationFn = (
   params: Record<string, unknown>,
 ) => Promise<void>;
 
-/** A cooperative child: conditional closes succeed, everything else no-ops. */
+/** A cooperative child: conditional closes succeed, everything else no-ops. （協調的な子プロセス: 条件付きクローズは成功し、それ以外はすべて何もしない。） */
 const activeWorkCloseImpl = async (method: string) =>
   method === SERVE_CONTROL_EXT_METHODS.sessionClose
     ? { closed: true, holds: [] }
     : {};
 
+// 【補足】initialize 応答の _meta にアクティブワーク・ハートビートの能力（バージョン・送信間隔・保留カテゴリ）を
+// 載せて返すヘルパー。ブリッジはこれを見て、この子プロセスがハートビートに対応していると判断する（能力ネゴシエーション）。
 function activeWorkInitializeResponse(
   overrides: Record<string, unknown> = {},
 ): InitializeResponse {
@@ -886,6 +965,7 @@ function activeWorkInitializeResponse(
   };
 }
 
+// 【補足】initialize 応答でチャネル生存確認（channel liveness）プロトコルへの対応を広告するヘルパー。
 function channelLivenessInitializeResponse(): InitializeResponse {
   return {
     protocolVersion: PROTOCOL_VERSION,
@@ -898,6 +978,8 @@ function channelLivenessInitializeResponse(): InitializeResponse {
   };
 }
 
+// 【補足】保留（hold）オブジェクトを作る小さなヘルパー。`as const` でカテゴリを文字列リテラル型に固定している
+// （string ではなく 'agent' 型になるので、ユニオン型の引数にそのまま渡せる）。
 function agentHold(id: string) {
   return { category: 'agent' as const, id };
 }
@@ -911,6 +993,11 @@ function shellHold() {
  * bridge exposes counts rather than a grade (an empty runtime must not vouch
  * for another one's unreported sessions), so tests grade through the same
  * function the route uses instead of reimplementing the collapse.
+ *
+ * 日本語
+ * 単一ランタイムのデーモンについて `/health?deep=1` が報告するであろう評価（grade）。
+ * ブリッジは評価ではなく件数を公開する（空のランタイムが、別のランタイムの未報告セッションを保証してはならないため）。
+ * そこでテストは、集約処理を再実装する代わりに、ルートが使うのと同じ関数で評価する。
  */
 function reportingGrade(bridge: {
   activeWorkCoverage: {
@@ -922,7 +1009,9 @@ function reportingGrade(bridge: {
   return gradeActiveWorkCoverage(bridge.activeWorkCoverage);
 }
 
+// 【補足】ブリッジ本体（createAcpSessionBridge）の振る舞いを機能別の入れ子 describe で検証する最大のテスト群。
 describe('createAcpSessionBridge', () => {
+  // 【補足】初期化タイムアウトに小数（整数でないミリ秒）を渡すと、復元タイムアウトの指定有無にかかわらず拒否されることを検証する。
   it.each([undefined, 60_000])(
     'rejects a fractional initialization timeout with restore timeout %s',
     (sessionRestoreTimeoutMs) => {
@@ -937,7 +1026,12 @@ describe('createAcpSessionBridge', () => {
     },
   );
 
+  // 【補足】アクティブワーク（active work）: 子プロセスが ACTIVE_WORK_NOTIFICATION_METHOD で定期送信する
+  // ハートビート（各セッションの保留 hold 一覧）を元に、ブリッジが「このセッションはまだ作業中か」を判断する仕組みのテスト群。
+  // セッションの自動クローズ（デタッチ時・アイドル回収時）は、子プロセスに条件付きクローズ（onlyIfUnheld）を問い合わせ、
+  // 保留がないと確認できた場合だけ実行される。応答なし・不明・拒否のときは安全側（セッションを残す）に倒す。
   describe('active work', () => {
+    // 【補足】バックグラウンドタスクの実行状況（hasRunningBackgroundTasks）が、プロンプトや完了待ちの保留とは独立して報告されることを検証する。
     it('reports task execution independently of prompts and pending completion holds', async () => {
       const handle = makeChannel({
         initializeImpl: () => activeWorkInitializeResponse(),
@@ -996,6 +1090,13 @@ describe('createAcpSessionBridge', () => {
       // or the busy surface. A guard that suppressed a reported `true` when
       // `holds` is empty, or a fold of the flag into `entryHasActiveWork` /
       // `entryHasLocalWork`, would flip these.
+      //
+      // 日本語
+      // R1-10/R1-11 の固定（#11768）: seq 3 が要となる状態 — セッションが何も保留していないのにバックグラウンドタスクが
+      // 実行中。バックグラウンドの活動は `hasRunningBackgroundTasks` だけで報告され、保留（holds）から導かれる
+      // アクティブワーク判定、アクティブワーク状態、ビジー表示のいずれにも混ぜてはならない。`holds` が空のときに
+      // 報告された `true` を握りつぶすガードや、このフラグを `entryHasActiveWork` / `entryHasLocalWork` に
+      // 混ぜ込む変更があれば、これらのアサーションが反転する。
       expect(summary().hasRunningBackgroundTasks).toBe(true);
       expect(summary().hasActivePrompt).toBe(false);
       expect(summary().activeWorkState).toBe('idle');
@@ -1020,6 +1121,15 @@ describe('createAcpSessionBridge', () => {
     // residual R1-17 gap. The side-task term (`concurrentSideTask` in
     // `session-control-plane.ts`) is a concurrent-release decision and is not
     // pinned here.
+    //
+    // 日本語
+    // R1-17（#11768）: branch/fork/rewind の受付（admission）とキューのコールバックにある backgroundTurn の論理和項には
+    // テストがなかった — 既存のビジーガード表は、実行中のプロンプトによるビジー状態しか作っていなかった。受け付け済みの
+    // バックグラウンド通知ターンは、同じガードに到達する別の経路である。下の「キューに入った cd」の表は、branch・fork・
+    // rewind の受付を個別に固定し、キューに入る前の拒否も含めて検証する。
+    // branchSession と launchSessionForkAgent のキューコールバック側の論理和項は、それぞれ自身の受付チェックに
+    // 隠されたままで、R1-17 の残課題である。サイドタスクの項（`session-control-plane.ts` の `concurrentSideTask`）は
+    // 並行解放の判断であり、ここでは固定しない。
     const admittedBackgroundTurn = {
       turnId: 'notification-1',
       taskId: 'Explore-1',
@@ -1030,6 +1140,7 @@ describe('createAcpSessionBridge', () => {
       startedAt: 1000,
     } as const;
 
+    // 【補足】受け付け済みのバックグラウンドターンがある間、各操作（branch/fork/rewind/cd など）がビジーとして拒否されることを表形式で検証する。
     it.each([
       {
         operation: 'branch',
@@ -1069,6 +1180,12 @@ describe('createAcpSessionBridge', () => {
         // change that moves the busy check after the child dispatch fails
         // twice over: the call is recorded on the fake agent and the
         // operation rejects with the impl's error instead of the guard's.
+        //
+        // 日本語
+        // R1-3: エラークラスだけでは、同期的な受付拒否と、子プロセスへの送出後の拒否を区別できない — 子プロセス側の
+        // ビジー応答も SessionBusyError に変換されるからである。各ケースは、その操作自身のメソッドで例外を投げる
+        // ext-method 実装を配線する。そのため、ビジーチェックを子プロセスへの送出より後ろに移す変更は二重に失敗する:
+        // 呼び出しが偽エージェントに記録され、かつ操作がガードのエラーではなく実装側のエラーで reject される。
         const handle = makeChannel({
           extMethodImpl: (calledMethod) => {
             if (calledMethod === method) {
@@ -1102,6 +1219,7 @@ describe('createAcpSessionBridge', () => {
       },
     );
 
+    // 【補足】キューで待機中の cd などの操作が、バックグラウンドターンの受付後にビジーとして拒否されることを表形式で検証する。
     it.each([
       {
         operation: 'branch',
@@ -1184,6 +1302,16 @@ describe('createAcpSessionBridge', () => {
     // runs, so a subscribed session would pass for the wrong reason and stay
     // green under the mutation. The release half below is the reaper's idle
     // TTL, which is what proves the turn was the only thing holding it.
+    //
+    // 日本語
+    // R1-1: cd ガード（上の `cd` 行で固定）と `entryHasLocalWork` 項は、branch/fork/rewind の行では到達できない
+    // 2 つの先送りされた箇所である。セッションを残すかどうかはデタッチ経路で決まる —
+    // `maybeCloseIdleSession('last_client_detached')` が、await される `detachClient` の中で
+    // `entryIsAutoCloseCandidate` を評価する — そしてこれはイベント購読者がいない場合にしか観測できない:
+    // 候補チェックは `subscriberCount > 0` で早期 return し、それは `entryHasLocalWork` が実行される 1 行前なので、
+    // 購読中のセッションは誤った理由で合格してしまい、変異（mutation）を加えてもテストは緑のままになる。
+    // 下の解放側の検証はリーパー（reaper）のアイドル TTL で、それこそがターンだけがセッションを保持していたことを証明する。
+    // 【補足】唯一の作業が受け付け済みバックグラウンドターンであるデタッチ済みセッションが、自動クローズされず保持されることを検証する。
     it('retains a detached session whose only work is an admitted background turn', async () => {
       let conditionalCloseCalls = 0;
       const handle = makeChannel({
@@ -1236,6 +1364,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】アクティブワーク能力のネゴシエーションが成立し、受け付けたプロンプト数をブリッジ側でローカルに数えることを検証する。
     it('negotiates the capability and counts accepted prompts locally', async () => {
       const prompt = deferred<PromptResponse>();
       const handle = makeChannel({
@@ -1268,6 +1397,10 @@ describe('createAcpSessionBridge', () => {
       // No snapshot has arrived yet, so the session is "unknown": busy rather
       // than idle, and graded `partial` — the channel did negotiate, it just
       // has not spoken yet, which is not the same as `none`.
+      //
+      // 日本語
+      // まだスナップショットが届いていないので、セッションは「不明（unknown）」: アイドルではなくビジー扱いで、評価は
+      // `partial` — チャネルはネゴシエーション済みでまだ何も報告していないだけであり、`none` とは異なる。
       expect(bridge.activeWork).toBe(true);
       expect(bridge.getSessionSummary(session.sessionId).activeWorkState).toBe(
         'unknown',
@@ -1284,6 +1417,7 @@ describe('createAcpSessionBridge', () => {
       expect(reportingGrade(bridge)).toBe('full');
 
       // Prompts are a daemon-owned fact: no child report is involved.
+      // プロンプトはデーモンが所有する事実であり、子プロセスからの報告は関与しない。
       const running = bridge.sendPrompt(session.sessionId, {
         sessionId: session.sessionId,
         prompt: [{ type: 'text', text: 'start background work' }],
@@ -1299,6 +1433,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】能力を一度も確認応答しない子プロセスは評価 none となることを検証する。
     it('grades a child that never acknowledges the capability as none', async () => {
       const handle = makeChannel({});
       const bridge = makeBridge({ channelFactory: async () => handle.channel });
@@ -1306,6 +1441,10 @@ describe('createAcpSessionBridge', () => {
 
       // Unsupported must not behave like unknown: an older child would
       // otherwise pin every session as permanently busy and unreapable.
+      //
+      // 日本語
+      // 「未対応」を「不明」と同じに扱ってはならない。さもないと古い子プロセスでは、すべてのセッションが
+      // 恒久的にビジーで回収不能になってしまう。
       expect(bridge.activeWork).toBe(false);
       expect(bridge.getSessionSummary(session.sessionId).activeWorkState).toBe(
         'unsupported',
@@ -1319,6 +1458,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】セッション登録より前に届いたスナップショットも、登録後に適用されることを検証する（通知と応答の到着順の競合対策）。
     it('applies a snapshot received before session registration', async () => {
       const newSessionStarted = deferred<void>();
       const releaseNewSession = deferred<void>();
@@ -1352,6 +1492,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】ネゴシエーション済みだが報告が不完全な子プロセスについては、報告されたセッションを自動クローズせず保持することを検証する。
     it('retains sessions reported by a negotiated but incomplete child', async () => {
       let conditionalCloseCalls = 0;
       let forcedCloseCalls = 0;
@@ -1386,6 +1527,9 @@ describe('createAcpSessionBridge', () => {
       await bridge.detachClient(session.sessionId, session.clientId);
       // Wait through multiple reaper ticks too. Both detach and reaper must
       // stop at the shared incomplete-reporting candidate guard.
+      //
+      // 日本語
+      // リーパーの複数回のティックも待つ。デタッチとリーパーの両方が、共有の「報告不完全」候補ガードで止まらなければならない。
       await new Promise((resolve) => setTimeout(resolve, 40));
       expect(conditionalCloseCalls).toBe(0);
       expect(bridge.sessionCount).toBe(1);
@@ -1398,6 +1542,10 @@ describe('createAcpSessionBridge', () => {
 
       // A direct conditional close is fail-closed here too; a plain direct
       // close remains a force operation even when reporting is incomplete.
+      //
+      // 日本語
+      // 直接の条件付きクローズもここではフェイルクローズ（安全側に失敗）する。一方、単純な直接クローズは、報告が
+      // 不完全であっても強制操作のままである。
       await bridge.closeSession(session.sessionId);
       expect(forcedCloseCalls).toBe(1);
       expect(bridge.sessionCount).toBe(0);
@@ -1405,6 +1553,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】報告が不完全な子プロセスでも、spawn 所有者による先送りされた kill は実行されることを検証する。
     it('honors a deferred spawn-owner kill for an incomplete child', async () => {
       const handle = makeChannel({
         initializeImpl: () =>
@@ -1436,6 +1585,7 @@ describe('createAcpSessionBridge', () => {
       }
     });
 
+    // 【補足】条件付きクローズのプローブ実行中は、墓標（tombstone）付きの kill を先送りすることを検証する。
     it('defers a tombstoned kill while a conditional close probe is in flight', async () => {
       // The reaper ignores clientIds, so it can start a conditional-close
       // probe on a tombstoned entry whose stale attacher never detached. The
@@ -1443,6 +1593,12 @@ describe('createAcpSessionBridge', () => {
       // a kill fired in that window reaches the child as 'Session close is
       // already in progress' and `killSession` escalates any close error to a
       // channel kill, taking every sibling session down with it.
+      //
+      // 日本語
+      // リーパーは clientId を無視するので、古いアタッチ元が一度もデタッチしていない墓標付きエントリに対しても、
+      // 条件付きクローズのプローブを始めることがある。プローブは往復タイムアウトまで子プロセスのクローズゲートを
+      // 握る。その間に kill を発射すると子プロセスには 'Session close is already in progress' として届き、
+      // `killSession` はクローズのエラーをすべてチャネル kill に格上げするので、兄弟セッションまで道連れにしてしまう。
       const probe = deferred<Record<string, unknown>>();
       let conditionalCloseCalls = 0;
       let forcedCloseCalls = 0;
@@ -1479,6 +1635,9 @@ describe('createAcpSessionBridge', () => {
 
         // The stale attacher's late teardown detach must not fire the
         // deferred kill into the in-flight probe.
+        //
+        // 日本語
+        // 古いアタッチ元が遅れて行う後始末のデタッチが、実行中のプローブに向けて先送りされた kill を発射してはならない。
         await bridge.detachClient(attacher.sessionId, attacher.clientId);
         await new Promise((resolve) => setTimeout(resolve, 40));
         expect(forcedCloseCalls).toBe(0);
@@ -1488,6 +1647,10 @@ describe('createAcpSessionBridge', () => {
         // The probe refuses: the entry is retained and the in-flight flag
         // clears, so the tombstone is not stuck — the next idle report
         // completes the kill through the ordinary deferred path.
+        //
+        // 日本語
+        // プローブが拒否する: エントリは保持され、実行中フラグは解除されるので、墓標が詰まったままにはならない —
+        // 次のアイドル報告が通常の先送り経路で kill を完了させる。
         probe.resolve({ closed: false, holds: [agentHold('turn-1')] });
         await new Promise((resolve) => setTimeout(resolve, 40));
         expect(forcedCloseCalls).toBe(0);
@@ -1503,11 +1666,17 @@ describe('createAcpSessionBridge', () => {
       }
     });
 
+    // 【補足】強制クローズの実行中に、先送りされた kill をチャネル kill へ格上げしないことを検証する。
     it('does not escalate a deferred kill while a force close is in flight', async () => {
       // A close already under way holds `entry.closing`; a deferred kill
       // fired into it takes killSession's closing branch, which force-kills
       // the whole channel. The detach that completes the tombstone must
       // leave the in-flight close alone.
+      //
+      // 日本語
+      // すでに進行中のクローズは `entry.closing` を立てている。そこへ先送りされた kill を発射すると、killSession の
+      // closing 分岐に入り、チャネル全体を強制 kill してしまう。墓標を完了させるデタッチは、進行中のクローズに
+      // 手を出してはならない。
       const closeGate = deferred<Record<string, unknown>>();
       let forcedCloseCalls = 0;
       const handle = makeChannel({
@@ -1546,11 +1715,17 @@ describe('createAcpSessionBridge', () => {
       }
     });
 
+    // 【補足】kill が子プロセスからの決定的なクローズ拒否に遭遇しても、チャネル（兄弟セッション）を巻き添えにしないことを検証する。
     it('spares the channel when a kill meets a definitive close refusal', async () => {
       // A child holding its own close gate (cd/restore in flight — child-side
       // state the daemon cannot see) answers the kill's forced close with a
       // definitive RequestError. Escalating that to a channel kill would take
       // every sibling session down for a close that is already proceeding.
+      //
+      // 日本語
+      // 自身のクローズゲートを握っている子プロセス（cd/restore 実行中 — デーモンからは見えない子プロセス側の状態）は、
+      // kill による強制クローズに決定的な RequestError で応答する。それをチャネル kill に格上げすると、すでに進行中の
+      // クローズのために兄弟セッションをすべて落としてしまう。
       let refuseClose = true;
       const handle = makeChannel({
         extMethodImpl: async (method) => {
@@ -1577,6 +1752,10 @@ describe('createAcpSessionBridge', () => {
 
         // The refusal resets `closing`, so the kill completes once the
         // child-side gate is gone instead of latching the entry closed.
+        //
+        // 日本語
+        // 拒否によって `closing` はリセットされるので、エントリがクローズ状態に固着せず、子プロセス側のゲートが
+        // なくなれば kill は完了する。
         refuseClose = false;
         await expect(bridge.killSession(owner.sessionId)).resolves.toBe(true);
         expect(bridge.sessionCount).toBe(0);
@@ -1585,12 +1764,18 @@ describe('createAcpSessionBridge', () => {
       }
     });
 
+    // 【補足】明示的クローズと kill の両経路で、子プロセスのクローズ拒否の詳細がログに正しく出ることを検証する。
     it('logs the child close-refusal detail on the explicit-close and kill paths', async () => {
       // The child's refusal crosses the ACP wire as a JSON-RPC error
       // record (a plain object with `code`/`message`, not an `Error`
       // instance). Both the explicit-close and kill notification-failure
       // logs must carry that real detail — a raw `String()` interpolation
       // collapses it to `[object Object]`.
+      //
+      // 日本語
+      // 子プロセスの拒否は、JSON-RPC のエラーレコード（`code`/`message` を持つ素のオブジェクトであり、`Error`
+      // インスタンスではない）として ACP の通信路を越えてくる。明示的クローズと kill 通知失敗の両方のログが、
+      // その実際の詳細を含まなければならない — 素朴な `String()` 埋め込みでは `[object Object]` に潰れてしまう。
       const stderrSpy = vi
         .spyOn(process.stderr, 'write')
         .mockImplementation(() => true);
@@ -1613,8 +1798,10 @@ describe('createAcpSessionBridge', () => {
           const second = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
 
           // Explicit close: the definitive refusal rethrows after logging.
+          // 明示的クローズ: 決定的な拒否はログ出力の後に再スローされる。
           await expect(bridge.closeSession(first.sessionId)).rejects.toThrow();
           // Kill: the definitive refusal spares the channel.
+          // kill: 決定的な拒否の場合はチャネルを残す。
           await expect(bridge.killSession(second.sessionId)).resolves.toBe(
             false,
           );
@@ -1638,6 +1825,7 @@ describe('createAcpSessionBridge', () => {
       }
     });
 
+    // 【補足】集約されたシェル保留（background-shells）もアクティブワークとして扱われることを検証する。
     it('accepts the aggregate shell hold as active work', async () => {
       const handle = makeChannel({
         initializeImpl: () => activeWorkInitializeResponse(),
@@ -1660,6 +1848,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】シェル保留が報告されていても、明示的クローズと kill は強制的に実行されることを検証する。
     it('keeps explicit close and kill forceful while shell holds are reported', async () => {
       const closeParams: Array<Record<string, unknown>> = [];
       const handle = makeChannel({
@@ -1700,6 +1889,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】順序が入れ替わった（seq が古い）スナップショットや、他チャネルのセッションに関する報告を無視することを検証する。
     it('ignores reordered snapshots and foreign sessions', async () => {
       const handle = makeChannel({
         initializeImpl: () => activeWorkInitializeResponse(),
@@ -1715,6 +1905,7 @@ describe('createAcpSessionBridge', () => {
       expect(bridge.activeWork).toBe(true);
 
       // Lower sequence: reordered, must not roll the state back.
+      // より小さい連番: 順序が入れ替わったものなので、状態を巻き戻してはならない。
       await sendActiveWorkSnapshot(handle, 4, [
         { sessionId: session.sessionId, holds: [] },
       ]);
@@ -1728,6 +1919,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】不正な形式のスナップショットは一部だけ適用せず、丸ごと拒否することを検証する。
     it('rejects a malformed snapshot outright instead of applying part of it', async () => {
       const handle = makeChannel({
         initializeImpl: () => activeWorkInitializeResponse(),
@@ -1752,11 +1944,13 @@ describe('createAcpSessionBridge', () => {
         },
       );
       // Partially applying it would have cleared the hold.
+      // 一部だけ適用していたら、保留が消えてしまっていたはず。
       expect(bridge.activeWork).toBe(true);
 
       await bridge.shutdown();
     });
 
+    // 【補足】デタッチ済みセッションを、子プロセスが「保留なし」と報告するまで保持することを検証する。
     it('keeps a detached session until the child reports it unheld', async () => {
       const handle = makeChannel({
         initializeImpl: () => activeWorkInitializeResponse(),
@@ -1782,6 +1976,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】条件付きクローズの直前に作業が始まり子プロセスが拒否した場合、クローズしないことを検証する。
     it('does not close when the child refuses because work appeared', async () => {
       let closeCalls = 0;
       const handle = makeChannel({
@@ -1791,6 +1986,11 @@ describe('createAcpSessionBridge', () => {
           closeCalls++;
           // Work started between the snapshot and the close request — exactly
           // the race a read-only "are you idle?" query could not close.
+          //
+          // 日本語
+          // スナップショットとクローズ要求の間に作業が始まった — 読み取り専用の「アイドルですか？」という問い合わせでは
+          // 防げなかった、まさにその競合状態（race）。
+          // 【補足】だからこそ問い合わせではなく、子プロセス側で原子的に判定する条件付きクローズ（onlyIfUnheld）を使う。
           if (params['onlyIfUnheld'] === true) {
             return { closed: false, holds: [agentHold('late-agent')] };
           }
@@ -1811,11 +2011,13 @@ describe('createAcpSessionBridge', () => {
       expect(closeCalls).toBeGreaterThan(0);
       expect(bridge.sessionCount).toBe(1);
       // The refusal's hold set is adopted, so the daemon now agrees it is busy.
+      // 拒否応答の保留集合が採用されるので、デーモンもビジーであると認識するようになる。
       expect(bridge.activeWork).toBe(true);
 
       await bridge.shutdown();
     });
 
+    // 【補足】条件付きクローズが失敗したとき、子プロセスのエラー詳細（JSON-RPC エラーの data.details）をログに出すことを検証する。
     it('logs the child error detail when a conditional close fails', async () => {
       const handle = makeChannel({
         initializeImpl: () => activeWorkInitializeResponse(),
@@ -1824,6 +2026,10 @@ describe('createAcpSessionBridge', () => {
           // Mirrors the child's drain deadline: a bare Error, which the ACP
           // SDK turns into a JSON-RPC `-32603` carrying the text in
           // `data.details` — a plain object on this side, not an Error.
+          //
+          // 日本語
+          // 子プロセスの排出期限を模している: 素の Error で、ACP SDK はこれを、テキストを `data.details` に入れた
+          // JSON-RPC `-32603` に変換する — こちら側では Error ではなく素のオブジェクトになる。
           throw new Error('Session close timed out after 8000ms');
         },
       });
@@ -1854,6 +2060,11 @@ describe('createAcpSessionBridge', () => {
         // so asserting only that would let them be swapped — telling oncall a
         // deferral was armed when the retry is in fact immediate — while the
         // suite stayed green.
+        //
+        // 日本語
+        // 1 回目の失敗は猶予の範囲内なので、ログ行は即時再試行の分岐を取らなければならない。エラー詳細は両分岐に
+        // 共通なので、それだけをアサートすると両分岐が入れ替わっても — 実際には即時再試行なのに先送りが設定されたと
+        // オンコール担当に伝えてしまっても — テストは緑のままになる。
         expect(stderrSpy).toHaveBeenCalledWith(
           expect.stringContaining(
             'leaving it in place for the next snapshot to settle',
@@ -1863,6 +2074,7 @@ describe('createAcpSessionBridge', () => {
           expect(String(call[0])).not.toContain('deferring the next probe by');
         }
         // A non-answer still never authorizes teardown.
+        // 応答がないことは、決して後始末（teardown）を許可するものではない。
         expect(bridge.sessionCount).toBe(1);
       } finally {
         stderrSpy.mockRestore();
@@ -1871,6 +2083,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】条件付きクローズの無応答が続いた後は、以降のプローブを先送り（バックオフ）することを検証する。
     it('defers further probes after a run of unanswered conditional closes', async () => {
       let closeAttempts = 0;
       const handle = makeChannel({
@@ -1900,12 +2113,20 @@ describe('createAcpSessionBridge', () => {
         await bridge.detachClient(session.sessionId, session.clientId);
         // The detach probes once; the next snapshot probes again, because one
         // deferral is the documented recovery for a lost close response.
+        //
+        // 日本語
+        // デタッチで 1 回プローブし、次のスナップショットで再びプローブする。1 回の先送りが、失われたクローズ応答に
+        // 対する文書化された回復手段だからである。
         await sendActiveWorkSnapshot(handle, 2, [
           { sessionId: session.sessionId, holds: [] },
         ]);
         // Wait on the daemon's own log rather than `closeAttempts`: the counter
         // moves when the child is asked, while the backoff is armed only once
         // the failure has been recorded on this side.
+        //
+        // 日本語
+        // `closeAttempts` ではなくデーモン自身のログを待つ: カウンターは子プロセスに問い合わせた時点で動くが、
+        // バックオフはこちら側で失敗が記録されてから初めて設定される。
         await vi.waitFor(() => {
           const failures = stderrSpy.mock.calls.filter((call) =>
             String(call[0]).includes('did not resolve'),
@@ -1916,6 +2137,10 @@ describe('createAcpSessionBridge', () => {
         // The second failure is past the grace window, so the line must name
         // the deferral it actually armed — the rung and the run length — and
         // not the immediate-retry wording.
+        //
+        // 日本語
+        // 2 回目の失敗は猶予を過ぎているので、ログ行は実際に設定した先送り — 段（rung）と連続失敗数 — を示さなければ
+        // ならず、即時再試行の文言であってはならない。
         expect(stderrSpy).toHaveBeenCalledWith(
           expect.stringContaining(
             `deferring the next probe by ${ACTIVE_WORK_CLOSE_RETRY_BASE_MS}ms after 2 consecutive failures`,
@@ -1929,6 +2154,10 @@ describe('createAcpSessionBridge', () => {
         }
         // The deferral is far longer than this settle window, so reaching the
         // child again here would mean the backoff is not applied at all.
+        //
+        // 日本語
+        // 先送り時間はこの待機時間よりはるかに長いので、ここで再び子プロセスに到達したら、バックオフがまったく
+        // 適用されていないことになる。
         await new Promise((resolve) => setTimeout(resolve, 100));
         expect(closeAttempts).toBe(2);
         expect(bridge.sessionCount).toBe(1);
@@ -1939,12 +2168,19 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】先送り期間が過ぎたら再びプローブすることを検証する（バックオフは永久的な諦めではない）。
     it('probes again once the deferral expires', async () => {
       // The gate compares a timestamp, so the deferral has to end. Reducing it
       // to "a non-null deferral suppresses the probe" would turn the bounded
       // backoff into a permanent per-session give-up, and nothing else in the
       // suite would notice: the suppression test passes either way, and the
       // reset test clears the field through a different branch.
+      //
+      // 日本語
+      // ゲートはタイムスタンプを比較するので、先送りには終わりがなければならない。「null でない先送りはプローブを
+      // 抑止する」と単純化すると、有界のバックオフがセッションごとの恒久的な諦めに変わってしまい、しかもスイートの
+      // 他のどのテストもそれに気付かない: 抑止のテストはどちらでも合格し、リセットのテストは別の分岐でフィールドを
+      // クリアするからである。
       let closeAttempts = 0;
       const handle = makeChannel({
         initializeImpl: () => activeWorkInitializeResponse(),
@@ -1983,6 +2219,7 @@ describe('createAcpSessionBridge', () => {
           expect(closeAttempts).toBe(1);
 
           // A second consecutive failure arms the first rung.
+          // 2 回連続の失敗で最初の段が設定される。
           await sendActiveWorkSnapshot(handle, 2, [
             { sessionId: session.sessionId, holds: [] },
           ]);
@@ -1992,6 +2229,7 @@ describe('createAcpSessionBridge', () => {
           expect(closeAttempts).toBe(2);
 
           // Inside the rung the probe is suppressed.
+          // 段の期間内ではプローブが抑止される。
           await sendActiveWorkSnapshot(handle, 3, [
             { sessionId: session.sessionId, holds: [] },
           ]);
@@ -1999,6 +2237,7 @@ describe('createAcpSessionBridge', () => {
           expect(closeAttempts).toBe(2);
 
           // Past the rung it is not: the backoff defers, it never gives up.
+          // 段の期間を過ぎれば抑止されない: バックオフは先送りするだけで、決して諦めない。
           await vi.advanceTimersByTimeAsync(ACTIVE_WORK_CLOSE_RETRY_BASE_MS);
           await sendActiveWorkSnapshot(handle, 4, [
             { sessionId: session.sessionId, holds: [] },
@@ -2015,6 +2254,13 @@ describe('createAcpSessionBridge', () => {
           // the whole package green while a Session the child can never settle
           // is re-probed every 60s for the daemon's lifetime instead of backing
           // off toward the ceiling — the bound this PR exists to add.
+          //
+          // 日本語
+          // 段 1 の繰り返しではなく段 2: 段の梯子（ladder）はブリッジのレベルでも伸びなければならず、
+          // `activeWorkCloseRetryDelayMs` に自前の入力を与える純粋なユニットテストだけでは不十分。失敗カウンターを 2 で
+          // 頭打ちにしたり、梯子の呼び出しを定数に平坦化したりしても、パッケージ全体は緑のままだが、子プロセスが決して
+          // 決着できないセッションが、上限に向かってバックオフする代わりに、デーモンの生存期間中ずっと 60 秒ごとに再プローブ
+          // されることになる — この上限を加えることこそがこの PR の存在理由である。
           expect(stderrSpy).toHaveBeenCalledWith(
             expect.stringContaining(
               `deferring the next probe by ${
@@ -2031,6 +2277,7 @@ describe('createAcpSessionBridge', () => {
       }
     });
 
+    // 【補足】スナップショットから消えた（子プロセスが既に破棄した）セッションは、先送り期間を待たずに即座に整合させることを検証する。
     it('reconciles a dropped session at once rather than waiting out the deferral', async () => {
       // The probe is how the daemon reconciles a Session the child has already
       // destroyed, and the deferral suppresses the probe. A child that finishes
@@ -2044,6 +2291,17 @@ describe('createAcpSessionBridge', () => {
       // from `closeStoredSession`'s early return without entering the drain. A
       // wedged child still *lists* the Session with no holds, so the deferral
       // the wedge needs is untouched, as the suppressed snapshot below shows.
+      //
+      // 日本語
+      // プローブは、子プロセスが既に破棄したセッションをデーモンが整合させる手段であり、先送りはそのプローブを抑止する。
+      // したがって、クローズを一拍遅れて完了させる子プロセスは、段の期間中ずっと幽霊エントリを残してしまう:
+      // `maxSessions` の枠を 1 つ占め、チャネルは引退できず、`spawnOrAttach` の単一スコープ高速経路は
+      // デーモン側の生存しか確認しないので、そのセッションを次のクライアントに渡してしまう。
+      //
+      // スナップショットからの欠落は誤読しようのない唯一の回復シグナルであり、それに基づいて動いてもコストはない —
+      // 子プロセスは未知の ID に対して `closeStoredSession` の早期 return で応答し、排出処理には入らない。
+      // 固まった（wedged）子プロセスはセッションを保留なしで「一覧には載せ続ける」ので、固まりに必要な先送りは
+      // 影響を受けない。それは下の抑止されたスナップショットが示している。
       let closeAttempts = 0;
       let wedged = true;
       const handle = makeChannel({
@@ -2084,6 +2342,7 @@ describe('createAcpSessionBridge', () => {
         expect(closeAttempts).toBe(2);
 
         // Still listed, still deferred: the backoff is armed and biting.
+        // まだ一覧に載っていて、まだ先送り中: バックオフが設定され、効いている。
         await sendActiveWorkSnapshot(handle, 3, [
           { sessionId: session.sessionId, holds: [] },
         ]);
@@ -2093,6 +2352,10 @@ describe('createAcpSessionBridge', () => {
 
         // The wedge clears and the child destroys the Session, so the next
         // snapshot omits it. That reconciles now, not when the rung expires.
+        //
+        // 日本語
+        // 固まりが解け、子プロセスがセッションを破棄するので、次のスナップショットにはそれが含まれない。
+        // その整合は段の期間切れを待たず、すぐに行われる。
         wedged = false;
         await sendActiveWorkSnapshot(handle, 4, []);
         await vi.waitFor(() => {
@@ -2106,6 +2369,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】先送りクローズのログ詳細が読める形で出力され、かつ連続失敗の回数がリセットされることを検証する。
     it('keeps the deferred-close detail readable and the failure run reset', async () => {
       // A close the child grants can still fail its own local teardown:
       // `closeSessionImpl` asks the agent with `throwOnFailure`, a definitive
@@ -2120,6 +2384,18 @@ describe('createAcpSessionBridge', () => {
       //     reset has to happen before the `closed === true` early return, or a
       //     stale count makes the next single failure skip a rung and defer by
       //     120s instead of retrying at once.
+      //
+      // 日本語
+      // 子プロセスが許可したクローズでも、ローカルの後始末自体が失敗することはある:
+      // `closeSessionImpl` は `throwOnFailure` 付きでエージェントに問い合わせ、決定的な拒否は `closing = false` に
+      // 戻して再スローし、`closeIfChildUnheld` はそれを握りつぶす — そのためエントリは登録されたまま使える状態で残る。
+      // それを乗り越えて維持されるべきことが 2 つあり、どちらにも検証がなかった:
+      //
+      //   - 後始末が失敗した理由を示すログ行には、子プロセスの詳細が含まれなければならない。内側の通知処理は
+      //     同じエラーを `[object Object]` として記録する（#11123）ので、ここでは先送りクローズのログ行に限定してアサートする。
+      //   - 子プロセスは応答したので、「応答のない」プローブの連続は終わっている。リセットは `closed === true` の
+      //     早期 return より前に行わなければならない。さもないと古いカウントが残り、次の 1 回の失敗で段を 1 つ飛ばして、
+      //     即時再試行ではなく 120 秒の先送りになってしまう。
       let grantConditional = false;
       const handle = makeChannel({
         initializeImpl: () => activeWorkInitializeResponse(),
@@ -2148,6 +2424,7 @@ describe('createAcpSessionBridge', () => {
         vi.useFakeTimers();
         try {
           // Two unanswered probes arm the first rung.
+          // 応答のないプローブ 2 回で最初の段が設定される。
           await sendActiveWorkSnapshot(handle, 1, [
             { sessionId: session.sessionId, holds: [] },
           ]);
@@ -2170,6 +2447,7 @@ describe('createAcpSessionBridge', () => {
           );
 
           // Past the rung the child grants, then the local teardown fails.
+          // 段の期間を過ぎると子プロセスは許可するが、その後ローカルの後始末が失敗する。
           grantConditional = true;
           await vi.advanceTimersByTimeAsync(ACTIVE_WORK_CLOSE_RETRY_BASE_MS);
           await sendActiveWorkSnapshot(handle, 3, [
@@ -2185,6 +2463,9 @@ describe('createAcpSessionBridge', () => {
 
           // The answer ended the run, so one more unanswered probe must retry
           // at once rather than reporting a third consecutive failure.
+          //
+          // 日本語
+          // 応答があったことで連続は終わったので、もう 1 回応答のないプローブがあっても、3 回連続の失敗と報告するのではなく即時に再試行しなければならない。
           grantConditional = false;
           await sendActiveWorkSnapshot(handle, 4, [
             { sessionId: session.sessionId, holds: [] },
@@ -2204,6 +2485,7 @@ describe('createAcpSessionBridge', () => {
       }
     });
 
+    // 【補足】先送りが設定されている間は、リーパーが静かにしている（回収ログやプローブを出さない）ことを検証する。
     it('quiets the reaper while a deferral is armed', async () => {
       // The gate sits in `entryIsAutoCloseCandidate`, ahead of every automatic
       // trigger, rather than inside the probe. Moving it into
@@ -2212,6 +2494,12 @@ describe('createAcpSessionBridge', () => {
       // finding the entry, keep logging `reaping idle session`, and keep
       // scheduling a teardown it then declines — exactly the noise the
       // deferral exists to stop. Only a reaper-enabled run can see that.
+      //
+      // 日本語
+      // ゲートはプローブの中ではなく、すべての自動トリガーより手前の `entryIsAutoCloseCandidate` に置かれている。
+      // `closeIfChildUnheld` の中に移しても往復通信は同じように抑止され、スナップショット駆動のテストはすべて緑のまま
+      // だが、リーパーはそのエントリを見つけ続け、`reaping idle session` をログに出し続け、結局断る後始末を
+      // スケジュールし続けてしまう — まさに先送りが止めるために存在するノイズである。それはリーパーを有効にした実行でしか見えない。
       let closeAttempts = 0;
       vi.useFakeTimers();
       try {
@@ -2247,6 +2535,11 @@ describe('createAcpSessionBridge', () => {
           // second, which arms the rung. The child answers with a throw rather
           // than by stalling, so both failures land inside the first ticks and
           // the rung is what bounds the rest of the timeline.
+          //
+          // 日本語
+          // デタッチが最初のプローブを、リーパーの次のティックが 2 回目のプローブを引き起こし、それで段が設定される。
+          // 子プロセスは停止するのではなく例外で応答するので、2 回の失敗はどちらも最初の数ティック内に起こり、
+          // 以降のタイムラインを縛るのは段である。
           const detached = bridge.detachClient(
             session.sessionId,
             session.clientId,
@@ -2257,6 +2550,7 @@ describe('createAcpSessionBridge', () => {
           expect(reapLines()).toBe(1);
 
           // Thirty reaper ticks inside the rung: no probe and no reap line.
+          // 段の期間内でリーパーが 30 回ティックする: プローブも回収ログも出ない。
           await vi.advanceTimersByTimeAsync(30_000);
           expect(closeAttempts).toBe(2);
           expect(reapLines()).toBe(1);
@@ -2264,6 +2558,9 @@ describe('createAcpSessionBridge', () => {
 
           // Past the rung the reaper picks the session up again — the
           // deferral bounds the retries, it does not retire the session.
+          //
+          // 日本語
+          // 段の期間を過ぎると、リーパーは再びセッションを拾う — 先送りは再試行を制限するだけで、セッションを引退させるものではない。
           await vi.advanceTimersByTimeAsync(ACTIVE_WORK_CLOSE_RETRY_BASE_MS);
           expect(closeAttempts).toBe(3);
           expect(reapLines()).toBe(2);
@@ -2277,6 +2574,7 @@ describe('createAcpSessionBridge', () => {
       }
     });
 
+    // 【補足】子プロセスが保留ありと報告したら、それは「応答」なので失敗の連続がリセットされ、次にアイドルになった時点ですぐプローブすることを検証する。
     it('probes again at once once the child reports held work', async () => {
       let closeAttempts = 0;
       const handle = makeChannel({
@@ -2315,6 +2613,7 @@ describe('createAcpSessionBridge', () => {
         });
 
         // A report of held work is an answer, so the run of failures is over.
+        // 保留ありの報告は応答なので、失敗の連続は終わる。
         await sendActiveWorkSnapshot(handle, 3, [
           { sessionId: session.sessionId, holds: [agentHold('a1')] },
         ]);
@@ -2323,6 +2622,10 @@ describe('createAcpSessionBridge', () => {
         // Going idle again must probe on the very next snapshot rather than
         // waiting out a deferral earned against a different state of the
         // world — a transient wedge is never stranded.
+        //
+        // 日本語
+        // 再びアイドルになったら、別の状況で得た先送りを待つのではなく、次のスナップショットですぐプローブしなければ
+        // ならない — 一時的な固まりが取り残されることはない。
         await sendActiveWorkSnapshot(handle, 4, [
           { sessionId: session.sessionId, holds: [] },
         ]);
@@ -2335,6 +2638,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】失敗の連続は、許可応答だけでなく拒否応答でもクリアされることを検証する。
     it('clears the failure run on a refusal answer, not only on a grant', async () => {
       // The hoisted reset is documented as covering an answer "granted or
       // refused", but its other witness drives the granted side only — a close
@@ -2346,6 +2650,14 @@ describe('createAcpSessionBridge', () => {
       // work` does not cover this, because it clears the run through the
       // snapshot hold-report branch in `applyActiveWorkSnapshot` and never
       // through a refusal answer to the probe itself.
+      //
+      // 日本語
+      // 引き上げられた（hoisted）リセットは「許可でも拒否でも」応答をカバーすると文書化されているが、もう一方の検証は
+      // 許可側 — 子プロセスが許可し、その後ローカルの後始末が失敗するクローズ — しか通っていない。リセットを
+      // `closed === true` の分岐の中に戻してもパッケージ全体は緑のままで、固まりが明らかに解けたセッションに古いカウントが
+      // 残る: 次の 1 回の失敗で段を飛ばし、即時再試行ではなく 120 秒先送りしてしまう。`probes again at once once the
+      // child reports held work` はこれをカバーしない。そちらは `applyActiveWorkSnapshot` のスナップショットの保留報告分岐で
+      // 連続をクリアしており、プローブ自体への拒否応答の経路は通らないからである。
       let closeAttempts = 0;
       let refuseWithHold = false;
       const handle = makeChannel({
@@ -2375,6 +2687,7 @@ describe('createAcpSessionBridge', () => {
         vi.useFakeTimers();
         try {
           // Two unanswered probes arm the first rung.
+          // 応答のないプローブ 2 回で最初の段が設定される。
           await sendActiveWorkSnapshot(handle, 1, [
             { sessionId: session.sessionId, holds: [] },
           ]);
@@ -2396,6 +2709,9 @@ describe('createAcpSessionBridge', () => {
 
           // Past the rung the child answers with a definitive refusal carrying
           // a hold. That is an answer, so the run of unanswered probes is over.
+          //
+          // 日本語
+          // 段の期間を過ぎると、子プロセスは保留を含む決定的な拒否で応答する。これは応答なので、応答のないプローブの連続は終わる。
           refuseWithHold = true;
           await vi.advanceTimersByTimeAsync(
             ACTIVE_WORK_CLOSE_RETRY_BASE_MS + 1_000,
@@ -2412,6 +2728,10 @@ describe('createAcpSessionBridge', () => {
           // it takes the `child_idle` path, which deliberately does not reset.
           // The wedge is back and the next failure must be the first of a new
           // run, not the third of the old one.
+          //
+          // 日本語
+          // その後、保留はセッションを含んだままのスナップショットで解消されるので、`child_idle` 経路を通る。この経路は
+          // 意図的にリセットしない。固まりが再発し、次の失敗は古い連続の 3 回目ではなく、新しい連続の 1 回目でなければならない。
           refuseWithHold = false;
           await sendActiveWorkSnapshot(handle, 4, [
             { sessionId: session.sessionId, holds: [] },
@@ -2433,6 +2753,7 @@ describe('createAcpSessionBridge', () => {
       }
     });
 
+    // 【補足】先送りが設定されていても、見限られた（condemned）チャネル経由ならセッションを回収することを検証する。
     it('still reclaims through a condemned channel while a deferral is armed', async () => {
       // The deferral backs off a child that cannot answer; it is not a reason
       // to keep holding a Session in a channel the daemon has already given up
@@ -2440,12 +2761,19 @@ describe('createAcpSessionBridge', () => {
       // channel because that teardown is the only thing able to release a
       // request nobody will answer — so deferring here would leave the Session
       // registered and the channel unable to drain.
+      //
+      // 日本語
+      // 先送りは応答できない子プロセスに対するバックオフであって、デーモンが既に見限ったチャネルのセッションを
+      // 保持し続ける理由ではない。`confirmChildUnheld` は見限られたチャネルについては往復通信を丸ごと省く。誰も
+      // 応答しない要求を解放できるのはその後始末だけだからであり、ここで先送りするとセッションは登録されたまま、
+      // チャネルは排出できなくなる。
       vi.useFakeTimers();
       const lateRestore = deferred<LoadSessionResponse>();
       const handle = makeChannel({
         initializeImpl: () => activeWorkInitializeResponse(),
         loadSessionImpl: () => lateRestore.promise,
         // The wedged child answers no close at all.
+        // 固まった子プロセスはクローズにまったく応答しない。
         extMethodImpl: (method) =>
           method === SERVE_CONTROL_EXT_METHODS.sessionClose
             ? new Promise<Record<string, unknown>>(() => {})
@@ -2468,6 +2796,11 @@ describe('createAcpSessionBridge', () => {
         // by design, so it takes two failures to reach a non-null delay. The
         // detach cannot be awaited directly: it waits on a close this child
         // never answers, so the timers have to move first.
+        //
+        // 日本語
+        // 応答のないプローブ 2 回で先送りが設定される。最初の再試行は設計上即時なので、null でない遅延に達するには
+        // 2 回の失敗が必要である。デタッチは直接 await できない: この子プロセスが決して応答しないクローズを待つので、
+        // 先にタイマーを進めなければならない。
         const detached = bridge.detachClient(wedged.sessionId, wedged.clientId);
         await vi.advanceTimersByTimeAsync(ACTIVE_WORK_CLOSE_TIMEOUT_MS + 1_000);
         await detached;
@@ -2479,6 +2812,7 @@ describe('createAcpSessionBridge', () => {
         expect(bridge.sessionCount).toBe(1);
 
         // Condemn the channel through the abandoned-restore bound.
+        // 放棄された復元（abandoned restore）の上限を使ってチャネルを見限らせる。
         const timedOut = bridge
           .loadSession({ sessionId: 'wedged-restore', workspaceCwd: WS_A })
           .catch((error: unknown) => error);
@@ -2489,6 +2823,10 @@ describe('createAcpSessionBridge', () => {
         // The still-armed deferral must not suppress the condemned path: the
         // next trigger closes locally, and the bounded agent close expiring
         // kills the channel — the drain this bound exists to force.
+        //
+        // 日本語
+        // 設定されたままの先送りが、見限り経路を抑止してはならない: 次のトリガーでローカルにクローズし、上限付きの
+        // エージェントクローズが期限切れになるとチャネルが kill される — この上限が強制するために存在する排出である。
         await sendActiveWorkSnapshot(handle, 3, [
           { sessionId: wedged.sessionId, holds: [] },
         ]);
@@ -2502,6 +2840,7 @@ describe('createAcpSessionBridge', () => {
       }
     });
 
+    // 【補足】クローズ拒否応答に含まれる保留情報の形式ごとに、キャッシュの更新方法を表形式で検証する。
     it.each([
       {
         count: ACTIVE_WORK_MAX_SESSION_HOLDS,
@@ -2546,6 +2885,7 @@ describe('createAcpSessionBridge', () => {
       },
     );
 
+    // 【補足】上限を超える大きさのクローズ拒否応答を受けても、空でない古いキャッシュを保持し続けることを検証する。
     it('retains a stale non-empty cache after an oversized close refusal', async () => {
       const refusalHolds = Array.from(
         { length: ACTIVE_WORK_MAX_SESSION_HOLDS + 1 },
@@ -2589,6 +2929,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】クローズ要求が永遠に解決しない場合、セッションをそのまま残すことを検証する。
     it('leaves the session in place when the close request never resolves', async () => {
       let closeAttempts = 0;
       const handle = makeChannel({
@@ -2621,12 +2962,17 @@ describe('createAcpSessionBridge', () => {
 
       // Ambiguous outcome: the daemon neither retried nor assumed the child
       // closed it. The session waits for the next snapshot to settle it.
+      //
+      // 日本語
+      // 結果があいまい: デーモンは再試行もせず、子プロセスがクローズしたとも仮定しなかった。セッションは次の
+      // スナップショットによる決着を待つ。
       expect(closeAttempts).toBe(1);
       expect(bridge.sessionCount).toBe(1);
 
       await bridge.shutdown();
     });
 
+    // 【補足】子プロセスがセッションを一覧から外しても、クライアントがまだ登録されていればセッションを残すことを検証する。
     it('keeps a session the child drops while a client is still registered', async () => {
       const handle = makeChannel({
         initializeImpl: () => activeWorkInitializeResponse(),
@@ -2647,6 +2993,11 @@ describe('createAcpSessionBridge', () => {
       // spawn owner's client id is still registered, and that guard binds here
       // exactly as it binds every other automatic close — otherwise one
       // snapshot could destroy a session someone is holding.
+      //
+      // 日本語
+      // 一覧からの欠落はセッションを後始末の「候補」にするだけで、犠牲者にはしない。spawn 所有者のクライアント ID は
+      // まだ登録されており、そのガードは他のすべての自動クローズと同様にここでも効く — さもなければ 1 回の
+      // スナップショットで、誰かが保持しているセッションを破壊できてしまう。
       await sendActiveWorkSnapshot(handle, 2, []);
       await new Promise((resolve) => setTimeout(resolve, 20));
       expect(bridge.sessionCount).toBe(1);
@@ -2654,6 +3005,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】SSE 購読者が監視している間は、一覧から外れたセッションを後始末しないことを検証する。
     it('does not tear down a dropped session while an SSE subscriber watches', async () => {
       const handle = makeChannel({
         initializeImpl: () => activeWorkInitializeResponse(),
@@ -2686,6 +3038,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】ローカルで何もセッションを保持しなくなったら、失われたクローズ応答から回復することを検証する。
     it('recovers a lost close response once nothing local holds the session', async () => {
       let closeAttempts = 0;
       const handle = makeChannel({
@@ -2694,11 +3047,15 @@ describe('createAcpSessionBridge', () => {
           if (method !== SERVE_CONTROL_EXT_METHODS.sessionClose) return {};
           // Count only conditional closes: the unconditional close that local
           // teardown sends afterwards is a different request.
+          //
+          // 日本語
+          // 条件付きクローズだけを数える: ローカルの後始末が後から送る無条件クローズは別の要求である。
           if (params?.[ACTIVE_WORK_CLOSE_IF_UNHELD_PARAM] !== true) {
             return { closed: true, holds: [] };
           }
           closeAttempts++;
           // First request's response is lost; the retry succeeds.
+          // 最初の要求の応答は失われ、再試行は成功する。
           return closeAttempts === 1
             ? new Promise<never>(() => {})
             : { closed: true, holds: [] };
@@ -2728,6 +3085,10 @@ describe('createAcpSessionBridge', () => {
       // The child omits the session it already closed. With no client left,
       // the daemon asks once more rather than assuming, and this time gets an
       // answer it can act on.
+      //
+      // 日本語
+      // 子プロセスは既にクローズしたセッションを一覧から外す。クライアントが残っていないので、デーモンは推測せず
+      // もう一度問い合わせ、今度は行動に移せる応答を得る。
       await sendActiveWorkSnapshot(handle, 2, []);
       await vi.waitFor(() => expect(bridge.sessionCount).toBe(0));
       expect(closeAttempts).toBe(2);
@@ -2735,6 +3096,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】一度も報告されていないセッションについても、子プロセスに問い合わせることを検証する。
     it('asks the child about a session it has never reported on', async () => {
       const closeCalls: Array<Record<string, unknown>> = [];
       const handle = makeChannel({
@@ -2755,10 +3117,17 @@ describe('createAcpSessionBridge', () => {
 
       // No snapshot has arrived, so the child's side is unknown. Health reads
       // that as busy...
+      //
+      // 日本語
+      // スナップショットが届いていないので、子プロセス側の状態は不明。ヘルスチェックはそれをビジーとみなす…
       expect(bridge.activeWork).toBe(true);
       // ...but unknown must not make the Session unreapable. Retaining without
       // ever asking leaves nothing that can resolve it; the ask is bounded and
       // still retains on any non-answer.
+      //
+      // 日本語
+      // …しかし不明だからといってセッションを回収不能にしてはならない。一度も問い合わせずに保持し続けると、それを
+      // 解決できるものが何もなくなる。問い合わせは上限付きで、応答がなければどんな場合でも保持する。
       await bridge.detachClient(session.sessionId, session.clientId);
 
       await vi.waitFor(() => expect(closeCalls.length).toBe(1));
@@ -2772,6 +3141,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】未報告のセッションについて子プロセスが作業ありと答えたら、セッションを保持することを検証する。
     it('keeps an unreported session when the child says it holds work', async () => {
       const handle = makeChannel({
         initializeImpl: () => activeWorkInitializeResponse(),
@@ -2791,6 +3161,9 @@ describe('createAcpSessionBridge', () => {
 
       // Asking is what resolves the unknown, and a refusal resolves it toward
       // retention with the reason attached rather than leaving it a guess.
+      //
+      // 日本語
+      // 問い合わせることで不明が解消され、拒否応答は推測のままにせず、理由付きで保持の方向に解決する。
       await bridge
         .detachClient(session.sessionId, session.clientId)
         .catch(() => undefined);
@@ -2802,6 +3175,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】鮮度の期間を過ぎた古いスナップショットは証拠として扱わないことを検証する。
     it('treats a snapshot aged past the freshness window as no evidence', async () => {
       const handle = makeChannel({
         initializeImpl: () => activeWorkInitializeResponse(),
@@ -2830,6 +3204,11 @@ describe('createAcpSessionBridge', () => {
         // not evidence of idleness — a background agent could have started at
         // any point since. It must read as busy, exactly like never-reported,
         // and it must not drag the reported staleness along with it.
+        //
+        // 日本語
+        // 評価期間より古いスナップショットは「証拠がない」ことであって、アイドルである証拠ではない — その後いつでも
+        // バックグラウンドエージェントが始まり得た。未報告とまったく同様にビジーと読まれなければならず、報告上の
+        // 古さ（staleness）まで引きずってはならない。
         expect(bridge.activeWork).toBe(true);
         expect(reportingGrade(bridge)).toBe('partial');
         expect(bridge.activeWorkCoverage.oldestCoveredReportAt).toBeNull();
@@ -2840,6 +3219,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】条件付きクローズの実行中は新しいプロンプトを拒否することを検証する。
     it('refuses new prompts while a conditional close is in flight', async () => {
       const closeRequested = deferred<void>();
       const closeResponse = deferred<Record<string, unknown>>();
@@ -2870,6 +3250,11 @@ describe('createAcpSessionBridge', () => {
       // does not cover this span, which is the whole reason the in-flight flag
       // is checked alongside it.
       // Admission failures throw synchronously (B-F1 contract).
+      //
+      // 日本語
+      // 後始末は許可されたがまだ完了していない。ここでプロンプトを受け付けると、競合したクローズがまもなく完了して
+      // プロンプトが失われる。`closing` だけではこの区間をカバーしないので、実行中フラグも併せて確認している。
+      // 受付の失敗は同期的に例外を投げる（B-F1 の契約）。
       expect(() =>
         bridge.sendPrompt(session.sessionId, {
           sessionId: session.sessionId,
@@ -2892,6 +3277,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】条件付きクローズの実行中は、復元経路（session/load）でのアタッチも拒否することを検証する。
     it('refuses a restore-path attach while a conditional close is in flight', async () => {
       const closeRequested = deferred<void>();
       const closeResponse = deferred<Record<string, unknown>>();
@@ -2920,6 +3306,10 @@ describe('createAcpSessionBridge', () => {
       // `session/load` is an admission path too. Guarding it on bare `closing`
       // let a client attach inside the round trip and have the teardown it
       // raced destroy the session under it.
+      //
+      // 日本語
+      // `session/load` も受付経路である。単なる `closing` でガードしていたため、往復通信の最中にクライアントが
+      // アタッチでき、競合した後始末がそのクライアントの下でセッションを破壊してしまっていた。
       await expect(
         bridge.loadSession({
           sessionId: session.sessionId,
@@ -2933,6 +3323,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】キューに入った branch 操作は、送出前に条件付きクローズが始まった場合に拒否されることを検証する。
     it('rejects a queued branch when a conditional close starts before dispatch', async () => {
       const firstBranchStarted = deferred<void>();
       const releaseFirstBranch = deferred<void>();
@@ -2993,6 +3384,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】上限を超える大きさのスナップショットは、一部を適用せず丸ごと破棄することを検証する。
     it('discards an oversized snapshot whole rather than applying part of it', async () => {
       const handle = makeChannel({
         initializeImpl: () => activeWorkInitializeResponse(),
@@ -3010,6 +3402,9 @@ describe('createAcpSessionBridge', () => {
 
       // Over the per-session hold bound. Rejecting the packet outright is the
       // safe direction: truncating it would look like work being released.
+      //
+      // 日本語
+      // セッションあたりの保留数の上限を超えている。パケットを丸ごと拒否するのが安全な方向である: 切り詰めると、作業が解放されたように見えてしまう。
       await sendActiveWorkSnapshot(handle, 2, [
         {
           sessionId: session.sessionId,
@@ -3022,6 +3417,7 @@ describe('createAcpSessionBridge', () => {
       expect(bridge.activeWork).toBe(true);
 
       // Over the per-snapshot session bound, and claiming this session is idle.
+      // スナップショットあたりのセッション数の上限を超えており、しかもこのセッションはアイドルだと主張している。
       await sendActiveWorkSnapshot(handle, 3, [
         { sessionId: session.sessionId, holds: [] },
         ...Array.from(
@@ -3033,6 +3429,9 @@ describe('createAcpSessionBridge', () => {
 
       // A well-formed snapshot still lands, so the bound rejects packets rather
       // than wedging the channel.
+      //
+      // 日本語
+      // 正しい形式のスナップショットは引き続き反映されるので、上限はパケットを拒否するだけで、チャネルを固めることはない。
       await sendActiveWorkSnapshot(handle, 4, [
         { sessionId: session.sessionId, holds: [] },
       ]);
@@ -3042,6 +3441,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】アイドルセッションを回収する前に、リーパーが子プロセスへ問い合わせることを検証する。
     it('asks the child before reaping an idle session', async () => {
       const closeCalls: string[] = [];
       const handle = makeChannel({
@@ -3051,6 +3451,9 @@ describe('createAcpSessionBridge', () => {
           closeCalls.push(String(params?.['sessionId']));
           // A hold appeared after the cached empty snapshot — precisely the
           // stale-empty race the reaper used to lose.
+          //
+          // 日本語
+          // キャッシュされた空のスナップショットの後に保留が現れた — リーパーがかつて負けていた、まさに「古い空キャッシュ」の競合。
           return { closed: false, holds: [agentHold('late-agent')] };
         },
       });
@@ -3066,16 +3469,23 @@ describe('createAcpSessionBridge', () => {
 
       // The reaper deliberately ignores `clientIds` (it exists for the crash
       // path), so the cached empty snapshot is all it had to go on.
+      //
+      // 日本語
+      // リーパーは意図的に `clientIds` を無視する（それはクラッシュ経路のためにある）ので、頼れる情報はキャッシュされた空のスナップショットだけだった。
       await vi.waitFor(() => expect(closeCalls.length).toBeGreaterThan(0));
       expect(closeCalls[0]).toBe(session.sessionId);
       expect(bridge.sessionCount).toBe(1);
       // The refusal is adopted, so the session now reads busy rather than
       // being re-attempted from the same stale cache every tick.
+      //
+      // 日本語
+      // 拒否が採用されるので、セッションは同じ古いキャッシュから毎ティック再試行されるのではなく、ビジーと読まれるようになる。
       expect(bridge.activeWork).toBe(true);
 
       await bridge.shutdown();
     });
 
+    // 【補足】チャネル（外部連携チャネル）由来のセッションは、購読者がアタッチしていてもアイドルなら回収されることを検証する。
     it('reaps an idle channel session while its channel subscriber is attached', async () => {
       const closeCalls: string[] = [];
       const handle = makeChannel({
@@ -3119,6 +3529,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】チャネル由来でないセッションは、購読者がアタッチしていればアイドル閾値を過ぎても保持されることを検証する。
     it('keeps a non-channel session with an attached subscriber past the idle threshold', async () => {
       const closeCalls: string[] = [];
       const handle = makeChannel({
@@ -3167,6 +3578,10 @@ describe('createAcpSessionBridge', () => {
 
       // The channel sibling proves the reaper ran; the user session survives
       // that same tick only because the subscriber guard still applies to it.
+      //
+      // 日本語
+      // チャネル側の兄弟セッションがリーパーの実行を証明する。ユーザーのセッションが同じティックを生き延びるのは、
+      // 購読者ガードが引き続き適用されているからにほかならない。
       await vi.waitFor(() => expect(bridge.sessionCount).toBe(1));
       expect(closeCalls).toEqual([channelSession.sessionId]);
       expect(bridge.getDaemonStatusSnapshot().sessions[0]?.sessionId).toBe(
@@ -3181,6 +3596,7 @@ describe('createAcpSessionBridge', () => {
     });
   });
 
+  // 【補足】セッションなしでもワークスペースのコンテンツをストリーミングできることを検証する。
   it('streams workspace content without requiring a session', async () => {
     const completion = deferred<Record<string, unknown>>();
     const handle = makeChannel({
@@ -3221,6 +3637,7 @@ describe('createAcpSessionBridge', () => {
     await bridge.shutdown();
   });
 
+  // 【補足】MCP 管理のために、セッションなしでワークスペース用チャネルを起動することを検証する。
   it('starts a workspace channel for MCP management without a session', async () => {
     const handle = makeChannel({
       extMethodImpl: async (method, params) => {
@@ -3285,6 +3702,7 @@ describe('createAcpSessionBridge', () => {
     await bridge.shutdown();
   });
 
+  // 【補足】インポートの統合（consolidation）のために、チャットセッションなしでワークスペース所有のチャネルを起動することを検証する。
   it('starts a workspace-owned channel for import consolidation without a chat session', async () => {
     const proposal = {
       decision: 'skip',
@@ -3322,6 +3740,7 @@ describe('createAcpSessionBridge', () => {
     }
   });
 
+  // 【補足】MCP サーバーの再接続時にワークスペース用チャネルを起動することを検証する。
   it('starts a workspace channel when reconnecting an MCP server', async () => {
     const handle = makeChannel({
       extMethodImpl: async (method, params) =>
@@ -3355,7 +3774,9 @@ describe('createAcpSessionBridge', () => {
     await bridge.shutdown();
   });
 
+  // 【補足】setUserLanguage: ユーザーの言語設定の変更を、稼働中の子プロセス（ACP チャネル）へ同期する操作のテスト群。
   describe('setUserLanguage', () => {
+    // 【補足】稼働中のチャネルがないときは SessionNotFoundError で拒否し、同期のためだけにチャネルを起動しないことを検証する。
     it('rejects with SessionNotFoundError when no channel is live', async () => {
       const channelFactory = vi.fn();
       const bridge = makeBridge({ channelFactory });
@@ -3365,11 +3786,16 @@ describe('createAcpSessionBridge', () => {
       ).rejects.toBeInstanceOf(SessionNotFoundError);
       // Never spins up a channel just for the sync — a runtime without one
       // has no sessions to refresh and re-reads the files at next spawn.
+      //
+      // 日本語
+      // 同期のためだけにチャネルを起動することは決してない — チャネルのないランタイムには更新すべきセッションがなく、
+      // 次の起動時にファイルを読み直すからである。
       expect(channelFactory).not.toHaveBeenCalled();
 
       await bridge.shutdown();
     });
 
+    // 【補足】言語の同期を、セッション ID なしで稼働中チャネルへ転送することを検証する。
     it('forwards the sync over the live channel without a session id', async () => {
       const handle = makeChannel({
         extMethodImpl: async (method, params) =>
@@ -3405,11 +3831,17 @@ describe('createAcpSessionBridge', () => {
     });
   });
 
+  // 【補足】Goal 制御要求を、エージェントが読む形式のエンベロープ（params.request）に包んで送ることを検証する。
   it('wraps a Goal control request in the envelope the agent reads', async () => {
     // The agent's `sessionGoalControl` handler reads `params['request']`; this
     // method is its only producer, and a flattened envelope makes every
     // POST /session/:id/goal fail with "Invalid or missing Goal control
     // request" while the route and agent tests stay green.
+    //
+    // 日本語
+    // エージェントの `sessionGoalControl` ハンドラーは `params['request']` を読む。このメソッドはその唯一の
+    // 生成元であり、エンベロープを平坦化してしまうと、ルートとエージェントのテストは緑のまま、すべての
+    // POST /session/:id/goal が "Invalid or missing Goal control request" で失敗するようになる。
     const snapshot = { v: 2, activity: 'idle', goal: null };
     const handle = makeChannel({
       extMethodImpl: async (method) =>
@@ -3439,6 +3871,7 @@ describe('createAcpSessionBridge', () => {
     await bridge.shutdown();
   });
 
+  // 【補足】完了済みの MCP 状態は、アイドルなチャネルを再起動せずにキャッシュから返すことを検証する。
   it('serves completed MCP status without restarting an idle channel', async () => {
     const makeMcpChannel = () =>
       makeChannel({
@@ -3490,6 +3923,7 @@ describe('createAcpSessionBridge', () => {
     await bridge.shutdown();
   });
 
+  // 【補足】ランタイムのエポック（世代）が変わった後は、完了済みの MCP 状態キャッシュを再利用しないことを検証する。
   it('does not reuse completed MCP status after the runtime epoch changes', async () => {
     const first = makeChannel({
       extMethodImpl: async (method) => {
@@ -3541,6 +3975,7 @@ describe('createAcpSessionBridge', () => {
     await bridge.shutdown();
   });
 
+  // 【補足】MCP 認証（OAuth など）が、ワークスペースごとのブリッジをまたいで直列化されることを検証する。
   it('serializes MCP authentication across workspace bridges', async () => {
     let authenticationActive = false;
     const acquireMcpAuthentication = () => {
@@ -3596,6 +4031,7 @@ describe('createAcpSessionBridge', () => {
     await second.shutdown();
   });
 
+  // 【補足】RPC がタイムアウトしても、そのチャネルが終了するまでは MCP 認証の受付（排他）を保持し続けることを検証する。
   it('keeps MCP authentication admission after a timed-out RPC until its channel exits', async () => {
     vi.useFakeTimers();
     try {
@@ -3667,6 +4103,7 @@ describe('createAcpSessionBridge', () => {
     }
   });
 
+  // 【補足】新しい子プロセスで MCP サーバーを無効化した後、他の MCP の古い状態を再利用しないことを検証する。
   it('does not reuse other MCP states after disabling in a fresh child', async () => {
     const discovery = makeChannel({
       extMethodImpl: async (method) => {
@@ -3763,6 +4200,7 @@ describe('createAcpSessionBridge', () => {
     await bridge.shutdown();
   });
 
+  // 【補足】新しい子プロセスでポーリング中に、他の MCP の古い状態を再利用しないことを検証する。
   it('does not reuse other MCP states while polling in a fresh child', async () => {
     const discovery = makeChannel({
       extMethodImpl: async (method) => {
@@ -3844,6 +4282,7 @@ describe('createAcpSessionBridge', () => {
     await bridge.shutdown();
   });
 
+  // 【補足】新しい子プロセスで再起動した後、他の MCP の古い状態を再利用しないことを検証する。
   it('does not reuse other MCP states after restarting in a fresh child', async () => {
     const discovery = makeChannel({
       extMethodImpl: async (method) => {
@@ -3911,6 +4350,7 @@ describe('createAcpSessionBridge', () => {
     await bridge.shutdown();
   });
 
+  // 【補足】アイドルなワークスペースチャネルが回収された後でも、発見済みの MCP ツールを返せることを検証する。
   it('serves discovered MCP tools after an idle workspace channel is reaped', async () => {
     let toolsRequests = 0;
     const handle = makeChannel({
@@ -3978,6 +4418,7 @@ describe('createAcpSessionBridge', () => {
     await bridge.shutdown();
   });
 
+  // 【補足】MCP 発見結果が二度とポーリングされない場合、ワークスペースチャネルを回収することを検証する。
   it('reaps a workspace channel when MCP discovery is never polled again', async () => {
     vi.useFakeTimers();
     const handle = makeChannel({
@@ -4003,6 +4444,7 @@ describe('createAcpSessionBridge', () => {
     }
   });
 
+  // 【補足】新規セッションの登録時とクローズ時に、ライフサイクルイベント（コールバック）が発行されることを検証する。
   it('emits lifecycle events when a fresh session is registered and closed', async () => {
     const events: Array<{
       type: string;
@@ -4038,6 +4480,7 @@ describe('createAcpSessionBridge', () => {
     await bridge.shutdown();
   });
 
+  // 【補足】Live 管理下の作業ディレクトリ移動（relocation）能力を ACP 子プロセスへ転送することを検証する。
   it('forwards the Live managed relocation capability to the ACP child', async () => {
     const target = path.join(WS_A, 'conversation-managed');
     const expectation = {
@@ -4097,6 +4540,7 @@ describe('createAcpSessionBridge', () => {
     await bridge.shutdown();
   });
 
+  // 【補足】実行時の cwd と worktree の所有状態のスナップショットを報告することを検証する。
   it('reports the live execution cwd and worktree ownership snapshot', async () => {
     const target = path.join(WS_A, '.qwen', 'worktrees', 'branch-test');
     const handle = makeChannel({
@@ -4130,6 +4574,7 @@ describe('createAcpSessionBridge', () => {
     await bridge.shutdown();
   });
 
+  // 【補足】スタンドアロンのプロンプトは、正確に一致する管理バインディングが解放されるまで保留されることを検証する。
   it('holds standalone prompts until the exact managed binding is released', async () => {
     const sessionId = '11111111-1111-4111-8111-111111111111';
     const target = path.join(WS_A, 'conversation-standalone');
@@ -4318,6 +4763,7 @@ describe('createAcpSessionBridge', () => {
     }
   });
 
+  // 【補足】子プロセスが別の cwd を報告した場合、スタンドアロンの管理移動を拒否することを検証する。
   it('rejects a standalone managed relocation when the child reports another cwd', async () => {
     const sessionId = '33333333-3333-4333-8333-333333333333';
     const target = path.join(WS_A, 'conversation-standalone');
@@ -4363,6 +4809,7 @@ describe('createAcpSessionBridge', () => {
     await bridge.shutdown();
   });
 
+  // 【補足】キューに入ったプロンプトが送出される時点で、スタンドアロンのバインディングを再確認することを検証する。
   it('rechecks a standalone binding when a queued prompt reaches dispatch', async () => {
     const sessionId = '22222222-2222-4222-8222-222222222222';
     const target = path.join(WS_A, 'conversation-standalone');
@@ -4441,6 +4888,7 @@ describe('createAcpSessionBridge', () => {
     await bridge.shutdown();
   });
 
+  // 【補足】セッションのトランスポートが失敗したとき、キューに入った cwd 変更を解放することを検証する。
   it('releases a queued cwd change when its session transport fails', async () => {
     const failure = deferred<unknown>();
     const handle = makeChannel({
@@ -4476,6 +4924,7 @@ describe('createAcpSessionBridge', () => {
     await bridge.shutdown();
   });
 
+  // 【補足】spawnOrAttach が既存セッションへのアタッチだけを行った場合は、登録イベントを再発行しないことを検証する。
   it('does not emit another registration for attach-only spawnOrAttach calls', async () => {
     const events: Array<{ type: string; sessionId: string }> = [];
     const bridge = makeBridge({
@@ -4500,6 +4949,7 @@ describe('createAcpSessionBridge', () => {
     await bridge.shutdown();
   });
 
+  // 【補足】ライフサイクルコールバックが例外を投げても、セッションのライフサイクル自体は失敗しないことを検証する。
   it('does not fail session lifecycle when the lifecycle callback throws', async () => {
     const bridge = makeBridge({
       channelFactory: async () => makeChannel().channel,
@@ -4516,6 +4966,7 @@ describe('createAcpSessionBridge', () => {
     await bridge.shutdown();
   });
 
+  // 【補足】shutdown がメモ化され（2 回目以降は同じ Promise を返す）、最初のワークスペース削除理由が保持されることを検証する。
   it('memoizes shutdown and keeps the first workspace-removal reason', async () => {
     const lifecycle: Array<{ type: string; reason?: string }> = [];
     const bridge = makeBridge({
@@ -4545,6 +4996,7 @@ describe('createAcpSessionBridge', () => {
     });
   });
 
+  // 【補足】ライフサイクルコールバックが再入（re-enter）できるより前に、shutdown の Promise が公開されることを検証する。
   it('publishes the shutdown promise before lifecycle callbacks can re-enter', async () => {
     let reentered: Promise<void> | undefined;
     const bridge = makeBridge({
@@ -4561,17 +5013,24 @@ describe('createAcpSessionBridge', () => {
     await first;
   });
 
+  // 【補足】構築時に正しい eventRingSize（イベントリングバッファのサイズ）を受け付けることを検証する。
   it('accepts a valid BridgeOptions.eventRingSize at construction time', () => {
     // Smoke: positive finite integers are accepted; the underlying
     // EventBus ring-size threading is exercised end-to-end in
     // `eventBus.test.ts` ("default ring size is 8000 (#3803 §02
     // target)"). The bridge layer only contributes validation +
     // pass-through.
+    //
+    // 日本語
+    // スモークテスト: 正の有限整数は受け付けられる。下層の EventBus へのリングサイズの受け渡しは
+    // `eventBus.test.ts`（"default ring size is 8000 (#3803 §02 target)"）でエンドツーエンドに検証されている。
+    // ブリッジ層が担うのは検証と受け渡しだけである。
     expect(() => makeBridge({ eventRingSize: 1 })).not.toThrow();
     expect(() => makeBridge({ eventRingSize: 8000 })).not.toThrow();
     expect(() => makeBridge({ eventRingSize: 100_000 })).not.toThrow();
   });
 
+  // 【補足】不正な eventRingSize（0・負数・小数・上限超過など）を構築時に拒否することを検証する。
   it('rejects an invalid eventRingSize at construction time', () => {
     expect(() => makeBridge({ eventRingSize: 0 })).toThrow(
       /Invalid eventRingSize/,
@@ -4590,11 +5049,16 @@ describe('createAcpSessionBridge', () => {
     ).toThrow(/Invalid eventRingSize/);
     // Upper-bound typo defense (1M cap). `80_000_000` here mimics the
     // common shell typo `--event-ring-size 80000000` vs `8000000`.
+    //
+    // 日本語
+    // 上限（100 万）によるタイプミス対策。ここでの `80_000_000` は、`8000000` のつもりで
+    // `--event-ring-size 80000000` と打つありがちなシェルのタイプミスを模している。
     expect(() => makeBridge({ eventRingSize: 80_000_000 })).toThrow(
       /Invalid eventRingSize/,
     );
   });
 
+  // 【補足】eventRingMaxBytes（リングバッファのバイト数上限）の既定値と指定値が構築時に解決されることを検証する。
   it('resolves default and custom eventRingMaxBytes at bridge construction', () => {
     expect(
       makeBridge().getDaemonStatusSnapshot().limits.eventRingMaxBytes,
@@ -4607,6 +5071,7 @@ describe('createAcpSessionBridge', () => {
     }
   });
 
+  // 【補足】不正な eventRingMaxBytes を構築時に拒否することを表形式で検証する。
   it.each([
     0,
     -1,
@@ -4622,6 +5087,7 @@ describe('createAcpSessionBridge', () => {
     );
   });
 
+  // 【補足】新規・load・resume の各セッションで、eventRingMaxBytes と保持（retention）診断情報が配線されることを検証する。
   it.each(['fresh', 'load', 'resume'] as const)(
     'wires eventRingMaxBytes and retention diagnostics for %s sessions',
     async (kind) => {
@@ -4683,6 +5149,7 @@ describe('createAcpSessionBridge', () => {
     },
   );
 
+  // 【補足】compactedReplayMaxBytes（圧縮済みリプレイの最大バイト数）の受付・拒否を構築時に検証する。
   it('accepts and rejects BridgeOptions.compactedReplayMaxBytes at construction time', () => {
     expect(() => makeBridge({ compactedReplayMaxBytes: 1 })).not.toThrow();
     expect(() =>
@@ -4705,6 +5172,7 @@ describe('createAcpSessionBridge', () => {
     ).toThrow(/compactedReplayMaxBytes/);
   });
 
+  // 【補足】クライアントから登録された成果物（artifact）の出所（provenance）フィールドがサニタイズされることを検証する。
   it('sanitizes client artifact provenance fields', async () => {
     const bridge = makeBridge({
       channelFactory: async () => makeChannel().channel,
@@ -4740,6 +5208,7 @@ describe('createAcpSessionBridge', () => {
     }
   });
 
+  // 【補足】クライアントの成果物は、それを発行したクライアントの所有のままであることを検証する（他クライアントは変更できない）。
   it('keeps client artifacts owned by the issuing client', async () => {
     const bridge = makeBridge({
       channelFactory: async () => makeChannel().channel,
@@ -4790,6 +5259,7 @@ describe('createAcpSessionBridge', () => {
     }
   });
 
+  // 【補足】ワークスペース所有者は、クライアントになりすますことなくクライアントの成果物を削除できることを検証する。
   it('lets the workspace owner remove a client artifact without impersonating its client', async () => {
     const bridge = makeBridge({
       channelFactory: async () => makeChannel().channel,
@@ -4827,6 +5297,7 @@ describe('createAcpSessionBridge', () => {
     }
   });
 
+  // 【補足】不正なクライアント成果物レコードは、黙って捨てずに拒否することを検証する。
   it('rejects invalid client artifact records instead of dropping them', async () => {
     const bridge = makeBridge({
       channelFactory: async () => makeChannel().channel,
@@ -4848,6 +5319,7 @@ describe('createAcpSessionBridge', () => {
     }
   });
 
+  // 【補足】チャネル・セッション・プロンプト送出でブリッジのテレメトリ（span）が使われ、プロンプトのメタデータにトレース文脈が注入されることを検証する。
   it('uses bridge telemetry for channel/session/prompt dispatch and prompt metadata injection', async () => {
     const handle = makeChannel({
       initializeImpl: async () => ({
@@ -4998,6 +5470,7 @@ describe('createAcpSessionBridge', () => {
     });
   });
 
+  // 【補足】worktree セッションの作成時に、MCP 発見を先送りする印（WORKTREE_MCP_DEFER_META_KEY）を付けることを検証する。
   it('marks worktree session creation to defer MCP discovery', async () => {
     const handle = makeChannel();
     const bridge = makeBridge({
@@ -5016,6 +5489,7 @@ describe('createAcpSessionBridge', () => {
     await bridge.shutdown();
   });
 
+  // 【補足】span へのエンリッチ（属性追加）が例外を投げても、初期化は失敗しないことを検証する。
   it('does not fail initialization when span enrichment throws', async () => {
     const handle = makeChannel({
       initializeImpl: async () => ({
@@ -5052,6 +5526,7 @@ describe('createAcpSessionBridge', () => {
     await bridge.shutdown();
   });
 
+  // 【補足】セッションがチャネルを待つ時間が、既存チャネルへの合流（joined）か再利用（reused）かでプロファイルされることを検証する。
   it('profiles Session channel waits as joined or reused', async () => {
     const handle = makeChannel();
     const factoryStarted = deferred<void>();
@@ -5100,6 +5575,7 @@ describe('createAcpSessionBridge', () => {
     await bridge.shutdown();
   });
 
+  // 【補足】チャネル起動に失敗した場合、チャネル待ちの span を終了し、失敗を呼び出し元へ伝播することを検証する。
   it('ends the channel wait span and propagates channel spawn failures', async () => {
     const channelError = new Error('channel spawn failed');
     const events: string[] = [];
@@ -5138,6 +5614,7 @@ describe('createAcpSessionBridge', () => {
     await bridge.shutdown();
   });
 
+  // 【補足】childEnvOverrides（子プロセスに渡す環境変数の上書き）が、起動時に channelFactory へ転送されることを検証する。
   it('forwards childEnvOverrides to the channelFactory at spawn time (#4247 R6 line 216)', async () => {
     // Round 6 (wenshao R5 line 216): pre-fix `runQwenServe` set
     // `process.env` globally to pass the MCP budget config to the
@@ -5149,11 +5626,22 @@ describe('createAcpSessionBridge', () => {
     // env through `BridgeOptions.childEnvOverrides` closed over
     // inside each bridge — so each bridge's spawn factory sees
     // ITS own overrides, regardless of what other daemons did.
+    //
+    // 日本語
+    // Round 6（wenshao R5 の 216 行目）: 修正前の `runQwenServe` は、MCP の予算設定を ACP 子プロセスへ渡すために
+    // `process.env` をグローバルに設定していた。組み込みデーモンが並行して動くと、最後に変数を設定した
+    // `runQwenServe` が、他のすべてのデーモンのその後の起動に対して黙って勝ってしまう
+    // （`defaultSpawnChannelFactory` は runQwenServe の時点ではなく、起動した時点（SPAWN TIME）の `process.env` を
+    // スナップショットするため）。修正では、環境変数を各ブリッジ内に閉じ込めた `BridgeOptions.childEnvOverrides` 経由で
+    // 渡す — そのため各ブリッジの起動ファクトリーは、他のデーモンが何をしたかに関係なく、自分自身の上書きを見る。
     const seenEnvs: Array<Record<string, string | undefined> | undefined> = [];
     const handles: ChannelHandle[] = [];
     const factory: ChannelFactory = async (_cwd, env) => {
       // Snapshot the override map so later iterations don't
       // accidentally mutate the recorded value.
+      //
+      // 日本語
+      // 上書きマップのスナップショットを取り、後続の反復が記録済みの値を誤って変更しないようにする。
       seenEnvs.push(env ? { ...env } : env);
       const handle = makeChannel();
       handles.push(handle);
@@ -5210,6 +5698,7 @@ describe('createAcpSessionBridge', () => {
     await bridge2.shutdown();
   });
 
+  // 【補足】Guard 必須のチャネルで、子プロセスが強制（enforcement）を確認応答しない場合は拒否することを検証する。
   it('rejects a required Guard channel whose child does not acknowledge enforcement', async () => {
     const handle = makeChannel();
     const bridge = makeBridge({
@@ -5224,6 +5713,7 @@ describe('createAcpSessionBridge', () => {
     await bridge.shutdown();
   });
 
+  // 【補足】Guard 必須のチャネルは、子プロセスが強制を確認応答した後でのみ受け付けることを検証する。
   it('accepts a required Guard channel only after the child acknowledges enforcement', async () => {
     const handle = makeChannel({
       initializeImpl: async () => ({
@@ -5249,6 +5739,7 @@ describe('createAcpSessionBridge', () => {
     await bridge.shutdown();
   });
 
+  // 【補足】セッションを起動し、エージェントが割り当てた ID を返すことを検証する（最も基本的な spawnOrAttach の流れ）。
   it('spawns a session and returns the agent-assigned id', async () => {
     const handles: ChannelHandle[] = [];
     const factory: ChannelFactory = async () => {
@@ -5271,6 +5762,7 @@ describe('createAcpSessionBridge', () => {
     expect(handles[0]?.killed).toBe(true);
   });
 
+  // 【補足】呼び出し元が指定したセッション ID は、新規スレッドとしての受付と ACP の _meta に強制的に反映されることを検証する。
   it('forces caller-supplied session ids into fresh thread admission and ACP meta', async () => {
     const handles: ChannelHandle[] = [];
     const admissionContexts: BridgeFreshSessionAdmissionContext[] = [];
@@ -5326,6 +5818,7 @@ describe('createAcpSessionBridge', () => {
     await bridge.shutdown();
   });
 
+  // 【補足】sessionScope:single（ワークスペースで 1 セッションを共有）では既存セッションを再利用することを検証する。
   it('reuses the existing session under sessionScope:single', async () => {
     const handles: ChannelHandle[] = [];
     const factory: ChannelFactory = async () => {
@@ -5344,12 +5837,13 @@ describe('createAcpSessionBridge', () => {
     expect(first.clientId).toMatch(/^client_/);
     expect(second.clientId).toMatch(/^client_/);
     expect(second.clientId).not.toBe(first.clientId);
-    expect(handles).toHaveLength(1); // only one child spawned
+    expect(handles).toHaveLength(1); // only one child spawned （子プロセスは 1 つだけ起動される）
     expect(bridge.sessionCount).toBe(1);
 
     await bridge.shutdown();
   });
 
+  // 【補足】セッション状態の取得要求が、既存の ACP チャネルを通じて行われることを検証する。
   it('requests session status through the existing ACP channel', async () => {
     const handles: ChannelHandle[] = [];
     const bridge = makeBridge({
@@ -5529,6 +6023,7 @@ describe('createAcpSessionBridge', () => {
     await bridge.shutdown();
   });
 
+  // 【補足】セッションのタスク状態の取得が、プロンプトキューの完了を待たずに行われることを検証する。
   it('requests session tasks status without waiting for the prompt queue', async () => {
     let releasePrompt: (() => void) | undefined;
     const handles: ChannelHandle[] = [];
@@ -5583,6 +6078,7 @@ describe('createAcpSessionBridge', () => {
     await bridge.shutdown();
   });
 
+  // 【補足】ワークスペースメモリの remember（記憶）を、セッションを作らずに実行できることを検証する。
   it('runs workspace memory remember without creating a session', async () => {
     const handles: ChannelHandle[] = [];
     const bridge = makeBridge({
@@ -5636,6 +6132,7 @@ describe('createAcpSessionBridge', () => {
     await bridge.shutdown();
   });
 
+  // 【補足】remember の応答が不正な形式なら拒否することを検証する。
   it('rejects malformed workspace memory remember responses', async () => {
     const handles: ChannelHandle[] = [];
     const bridge = makeBridge({
@@ -5669,6 +6166,7 @@ describe('createAcpSessionBridge', () => {
     await bridge.shutdown();
   });
 
+  // 【補足】ワークスペースメモリの forget（忘却）を、セッションを作らずに実行できることを検証する。
   it('runs workspace memory forget without creating a session', async () => {
     const handles: ChannelHandle[] = [];
     const bridge = makeBridge({
@@ -5729,6 +6227,7 @@ describe('createAcpSessionBridge', () => {
     await bridge.shutdown();
   });
 
+  // 【補足】旧形式の forget 応答からも、忘却のスコープを導出できることを検証する（後方互換）。
   it('derives workspace memory forget scopes for legacy responses', async () => {
     const handles: ChannelHandle[] = [];
     const bridge = makeBridge({
@@ -5762,6 +6261,7 @@ describe('createAcpSessionBridge', () => {
     await bridge.shutdown();
   });
 
+  // 【補足】forget の応答が不正な形式なら拒否することを検証する。
   it('rejects malformed workspace memory forget responses', async () => {
     const handles: ChannelHandle[] = [];
     const bridge = makeBridge({
@@ -5801,6 +6301,7 @@ describe('createAcpSessionBridge', () => {
     await bridge.shutdown();
   });
 
+  // 【補足】ワークスペースメモリの dream（記憶の整理・統合処理）を、セッションを作らずに実行できることを検証する。
   it('runs workspace memory dream without creating a session', async () => {
     const handles: ChannelHandle[] = [];
     const bridge = makeBridge({
@@ -5843,6 +6344,7 @@ describe('createAcpSessionBridge', () => {
     await bridge.shutdown();
   });
 
+  // 【補足】トランスクリプト（会話記録）のページを、セッションを作らずにワークスペースの status 拡張メソッド経由で取得できることを検証する。
   it('gets transcript pages through workspace status without creating a session', async () => {
     const handles: ChannelHandle[] = [];
     const bridge = makeBridge({
@@ -5897,6 +6399,7 @@ describe('createAcpSessionBridge', () => {
     await bridge.shutdown();
   });
 
+  // 【補足】トランスクリプトの書き出し（flush）が、後方ページングのバリアを通じて行われることを検証する。
   it('flushes transcripts through the backward page barrier', async () => {
     const handle = makeChannel({
       extMethodImpl: (method, params) => {
@@ -5930,6 +6433,7 @@ describe('createAcpSessionBridge', () => {
     await bridge.shutdown();
   });
 
+  // 【補足】ターン索引（turn-index）のページを、セッションを作らずに取得できることを検証する。
   it('gets turn-index pages through workspace status without creating a session', async () => {
     const handles: ChannelHandle[] = [];
     const bridge = makeBridge({
@@ -6004,6 +6508,7 @@ describe('createAcpSessionBridge', () => {
     await bridge.shutdown();
   });
 
+  // 【補足】トランスクリプトページ取得の要求がタイムアウトすると BridgeTimeoutError になることを検証する。
   it('times out transcript page status requests', async () => {
     vi.useFakeTimers();
     try {
@@ -6025,6 +6530,8 @@ describe('createAcpSessionBridge', () => {
         sessionId: 'session-1',
       });
       const rejection =
+        // 【補足】（下の eslint-disable 行の説明の訳）`rejection` は下でフェイクタイマーを進めた後に await する
+        // （タイムアウトによる reject が未処理例外にならないよう、ハンドラーを先に付けておく）。
         // eslint-disable-next-line vitest/valid-expect -- awaited via `rejection` below, after the fake timers advance (handler attached early so the timeout rejection is not unhandled)
         expect(request).rejects.toBeInstanceOf(BridgeTimeoutError);
       await callSeen.promise;
@@ -6039,6 +6546,7 @@ describe('createAcpSessionBridge', () => {
     }
   });
 
+  // 【補足】ターン索引ページ取得の要求がタイムアウトすると BridgeTimeoutError になることを検証する。
   it('times out turn-index page status requests', async () => {
     vi.useFakeTimers();
     try {
@@ -6060,6 +6568,8 @@ describe('createAcpSessionBridge', () => {
         sessionId: 'session-1',
       });
       const rejection =
+        // 【補足】（下の eslint-disable 行の説明の訳）`rejection` は下でフェイクタイマーを進めた後に await する
+        // （タイムアウトによる reject が未処理例外にならないよう、ハンドラーを先に付けておく）。
         // eslint-disable-next-line vitest/valid-expect -- awaited via `rejection` below, after the fake timers advance (handler attached early so the timeout rejection is not unhandled)
         expect(request).rejects.toBeInstanceOf(BridgeTimeoutError);
       await callSeen.promise;
@@ -6074,6 +6584,7 @@ describe('createAcpSessionBridge', () => {
     }
   });
 
+  // 【補足】チャネルが閉じたら、トランスクリプトページ取得の要求を reject することを検証する。
   it('rejects transcript page status requests when the channel closes', async () => {
     const callSeen = deferred<void>();
     const handle = makeChannel({
@@ -6099,6 +6610,7 @@ describe('createAcpSessionBridge', () => {
     await bridge.shutdown();
   });
 
+  // 【補足】トランスクリプト取得で子プロセスが resourceNotFound を返したら SessionNotFoundError に変換することを検証する。
   it('maps a missing transcript session (resourceNotFound) to SessionNotFoundError', async () => {
     const handle = makeChannel({
       extMethodImpl: (method) => {
@@ -6120,6 +6632,7 @@ describe('createAcpSessionBridge', () => {
     await bridge.shutdown();
   });
 
+  // 【補足】ターン索引取得で子プロセスが resourceNotFound を返したら SessionNotFoundError に変換することを検証する。
   it('maps a missing turn-index session (resourceNotFound) to SessionNotFoundError', async () => {
     const handle = makeChannel({
       extMethodImpl: (method) => {
@@ -6141,6 +6654,7 @@ describe('createAcpSessionBridge', () => {
     await bridge.shutdown();
   });
 
+  // 【補足】dream の応答が不正な形式なら拒否することを検証する。
   it('rejects malformed workspace memory dream responses', async () => {
     const handles: ChannelHandle[] = [];
     const bridge = makeBridge({
@@ -6172,6 +6686,7 @@ describe('createAcpSessionBridge', () => {
     await bridge.shutdown();
   });
 
+  // 【補足】可用性プローブが remember の実行と重なっても、チャネルを生かしたままにすることを検証する。
   it('keeps the channel alive when availability probes overlap a remember run', async () => {
     const rememberRelease = deferred<void>();
     const handles: ChannelHandle[] = [];
@@ -6221,6 +6736,7 @@ describe('createAcpSessionBridge', () => {
     await bridge.shutdown();
   });
 
+  // 【補足】可用性プローブがセッション作成と重なっても、チャネルを生かしたままにすることを検証する。
   it('keeps the channel alive when availability probes overlap session creation', async () => {
     const newSessionRelease = deferred<void>();
     const handles: ChannelHandle[] = [];
@@ -6263,6 +6779,7 @@ describe('createAcpSessionBridge', () => {
     await bridge.shutdown();
   });
 
+  // 【補足】クライアントによる MCP 発見は、セッションの事前登録中にだけ許可されることを検証する。
   it('allows client MCP discovery during session pre-registration only', async () => {
     const contexts: unknown[] = [];
     const send = vi.fn().mockImplementation(async (_payload, context) => {
@@ -6322,6 +6839,7 @@ describe('createAcpSessionBridge', () => {
     await bridge.shutdown();
   });
 
+  // 【補足】クライアント要求のエラーを、ACP SDK がログに出す前に秘匿化（redact）することを検証する。
   it('redacts client request errors before the ACP SDK logs them', async () => {
     const secret = 'SECRET_MCP_SERVER'.repeat(128);
     const renderedResponseErrors: string[] = [];
@@ -6376,6 +6894,7 @@ describe('createAcpSessionBridge', () => {
     }
   });
 
+  // 【補足】上限なしの公開ブリッジでは、従来の ACP エラーテキストをそのまま維持することを検証する。
   it('keeps legacy ACP error text on an unbounded public bridge', async () => {
     const secret = 'legacy-server-name';
     const handle = makeChannel({});
@@ -6403,6 +6922,7 @@ describe('createAcpSessionBridge', () => {
     }
   });
 
+  // 【補足】実行中の ACP ハンドラー数が上限に達したら、上限付きチャネルを失敗させることを検証する（過負荷保護）。
   it('fails the bounded channel when active ACP handlers reach the cap', async () => {
     const transportFailure = deferred<unknown>();
     const sendGates = [
@@ -6457,6 +6977,7 @@ describe('createAcpSessionBridge', () => {
     }
   });
 
+  // 【補足】ACP ハンドラーがバイト数の上限を超える前に、上限付きチャネルを失敗させることを検証する。
   it('fails the bounded channel before an ACP handler exceeds its byte cap', async () => {
     const transportFailure = deferred<unknown>();
     const fail = vi.fn((error: unknown) => transportFailure.resolve(error));
@@ -6504,6 +7025,7 @@ describe('createAcpSessionBridge', () => {
     }
   });
 
+  // 【補足】送信側の操作が ACP SDK の書き込みキューに入る前に、上限で制限されることを検証する（無制限のメモリ消費の防止）。
   it('bounds outbound operations before they enter the ACP SDK write queue', async () => {
     const transportFailure = deferred<unknown>();
     const promptGate = deferred<PromptResponse>();
@@ -6586,6 +7108,7 @@ describe('createAcpSessionBridge', () => {
     }
   });
 
+  // 【補足】稼働中の全セッションで拡張機能（extensions）を再読み込みし、統合した結果をブロードキャストすることを検証する。
   it('refreshes extensions across live sessions and broadcasts merged results', async () => {
     const handles: ChannelHandle[] = [];
     let failNextExtensionRefresh = true;
@@ -6658,6 +7181,7 @@ describe('createAcpSessionBridge', () => {
     await bridge.shutdown();
   });
 
+  // 【補足】スキルのみの再読み込みと完全な再読み込みが同時に要求されたとき、セッションごとに区別して処理されることを検証する。
   it('separates concurrent skill-only and full refreshes for every session', async () => {
     const skillsGate = deferred<Record<string, unknown>>();
     const fullGate = deferred<Record<string, unknown>>();
@@ -6709,6 +7233,7 @@ describe('createAcpSessionBridge', () => {
     }
   });
 
+  // 【補足】選択された拡張機能だけを再読み込みすることを検証する。
   it('refreshes only selected extensions', async () => {
     const handle = makeChannel();
     const bridge = makeBridge({ channelFactory: async () => handle.channel });
@@ -6749,6 +7274,7 @@ describe('createAcpSessionBridge', () => {
     }
   });
 
+  // 【補足】受付後に対象セッションの 1 つがクローズしても、残りのセッションは再読み込みされることを検証する。
   it('refreshes survivors when a selected extension session closes after admission', async () => {
     const handle = makeChannel();
     const bridge = makeBridge({ channelFactory: async () => handle.channel });
@@ -6786,6 +7312,7 @@ describe('createAcpSessionBridge', () => {
     }
   });
 
+  // 【補足】応答しないセッションの拡張機能再読み込みには上限時間が設けられていることを検証する。
   it('bounds a hung session extension refresh', async () => {
     vi.useFakeTimers();
     const refreshGate = deferred<Record<string, unknown>>();
@@ -6846,6 +7373,7 @@ describe('createAcpSessionBridge', () => {
     }
   });
 
+  // 【補足】稼働中のセッションがない場合は、再読み込みもブロードキャストもしないことを検証する。
   it('does not refresh or broadcast extensions when no sessions are live', async () => {
     const bridge = makeBridge();
 
@@ -6857,6 +7385,7 @@ describe('createAcpSessionBridge', () => {
     await bridge.shutdown();
   });
 
+  // 【補足】終了しかけている（dying）セッションは拡張機能の再読み込み対象から外すことを検証する。
   it('skips dying sessions when refreshing extensions', async () => {
     let releaseKill: (() => void) | undefined;
     const handles: ChannelHandle[] = [];
@@ -6895,6 +7424,7 @@ describe('createAcpSessionBridge', () => {
     await bridge.shutdown();
   });
 
+  // 【補足】未知のセッションに対する状態要求を拒否することを検証する。
   it('rejects session status requests for unknown sessions', async () => {
     const bridge = makeBridge({
       channelFactory: async () => makeChannel().channel,
@@ -6926,6 +7456,7 @@ describe('createAcpSessionBridge', () => {
     ).rejects.toBeInstanceOf(SessionNotFoundError);
   });
 
+  // 【補足】アタッチ時に、デーモンが発行したクライアント ID がエコーされたら、それを再利用することを検証する。
   it('reuses an echoed daemon-issued client id on attach', async () => {
     const handles: ChannelHandle[] = [];
     const factory: ChannelFactory = async () => {
@@ -6947,6 +7478,7 @@ describe('createAcpSessionBridge', () => {
     expect(handles[0]?.killed).toBe(true);
   });
 
+  // 【補足】detachClient は、デタッチされたクライアント ID だけを登録解除することを検証する。
   it('detachClient unregisters only the detached client id', async () => {
     const bridge = makeBridge({
       channelFactory: async () => makeChannel().channel,
@@ -6983,6 +7515,7 @@ describe('createAcpSessionBridge', () => {
     await bridge.shutdown();
   });
 
+  // 【補足】detachClient は、以前のアタッチが所有するエコーされたクライアント ID を保持し続けることを検証する。
   it('detachClient preserves an echoed client id owned by an earlier attach', async () => {
     const bridge = makeBridge({
       channelFactory: async () => makeChannel().channel,
@@ -7011,7 +7544,10 @@ describe('createAcpSessionBridge', () => {
     await bridge.shutdown();
   });
 
+  // 【補足】recordHeartbeat: クライアント（ブラウザなど）からのハートビートを記録し、セッション／クライアントごとの
+  // 最終受信時刻を更新する処理のテスト群。最終受信時刻はアイドル判定やクライアント失効の判断に使われる。
   describe('recordHeartbeat', () => {
+    // 【補足】匿名（クライアント ID なし）のハートビートは、セッションごとのタイムスタンプだけを更新することを検証する。
     it('updates the per-session timestamp for an anonymous heartbeat', async () => {
       const bridge = makeBridge({
         channelFactory: async () => makeChannel().channel,
@@ -7020,6 +7556,10 @@ describe('createAcpSessionBridge', () => {
       // Anonymous heartbeats (no `X-Qwen-Client-Id`) bump only the session
       // watermark — every identified-client lookup must stay empty so a
       // future revocation policy doesn't see ghost timestamps.
+      //
+      // 日本語
+      // 匿名のハートビート（`X-Qwen-Client-Id` なし）はセッションの水位線（watermark）だけを進める — 将来の失効ポリシーが
+      // 幽霊のタイムスタンプを見ないよう、識別済みクライアントの検索結果はすべて空のままでなければならない。
       const before = Date.now();
       const result = bridge.recordHeartbeat(session.sessionId);
       const after = Date.now();
@@ -7036,6 +7576,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】信頼済みのクライアント ID が付いたハートビートは、クライアントごとのタイムスタンプも記録することを検証する。
     it('records per-client timestamps when a trusted client id is supplied', async () => {
       const bridge = makeBridge({
         channelFactory: async () => makeChannel().channel,
@@ -7055,12 +7596,16 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】未知のセッションへのハートビートは SessionNotFoundError を投げることを検証する。
     it('throws SessionNotFoundError on unknown sessions', async () => {
       const bridge = makeBridge({
         channelFactory: async () => makeChannel().channel,
       });
       // No `session/spawnOrAttach` first — the bridge must reject before
       // touching any timestamp store.
+      //
+      // 日本語
+      // 先に `session/spawnOrAttach` をしない — ブリッジはどのタイムスタンプ記録にも触れる前に拒否しなければならない。
       expect(() => bridge.recordHeartbeat('missing')).toThrow(
         SessionNotFoundError,
       );
@@ -7068,6 +7613,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】未知のクライアント ID のハートビートは、どのタイムスタンプも更新せずに拒否することを検証する。
     it('rejects an unknown client id without bumping any timestamp', async () => {
       const bridge = makeBridge({
         channelFactory: async () => makeChannel().channel,
@@ -7076,6 +7622,10 @@ describe('createAcpSessionBridge', () => {
       // Pre-validation guarantees an attacker holding a valid bearer
       // token can't mask client absence by spamming heartbeats with
       // forged ids — `sessionLastSeenAt` must stay undefined here.
+      //
+      // 日本語
+      // 事前検証によって、有効なベアラートークンを持つ攻撃者が、偽造した ID でハートビートを大量に送って
+      // クライアントの不在を隠すことはできなくなる — ここでは `sessionLastSeenAt` が undefined のままでなければならない。
       expect(() =>
         bridge.recordHeartbeat(session.sessionId, { clientId: 'forged' }),
       ).toThrow(InvalidClientIdError);
@@ -7087,12 +7637,16 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】デタッチ時にクライアントごとの最終受信時刻は削除するが、セッションの水位線は保持することを検証する。
     it('drops per-client last-seen on detach but preserves the session watermark', async () => {
       const bridge = makeBridge({
         channelFactory: async () => makeChannel().channel,
       });
       // Attach two clients so detaching one doesn't trigger
       // close-on-last-detach (which would remove the session entirely).
+      //
+      // 日本語
+      // 2 つのクライアントをアタッチしておき、片方をデタッチしても「最後のデタッチでクローズ」（セッションごと削除される）が発動しないようにする。
       const s1 = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
       await bridge.spawnOrAttach({ workspaceCwd: WS_A });
       bridge.recordHeartbeat(s1.sessionId, { clientId: s1.clientId });
@@ -7106,12 +7660,17 @@ describe('createAcpSessionBridge', () => {
       // session watermark stays — diagnostics still see "this session
       // was alive at T"; per-client entry for s1 is gone since its
       // ref-count hit zero; s2's clientId is still present.
+      //
+      // 日本語
+      // セッションの水位線は残る — 診断情報からは「このセッションは時刻 T に生きていた」ことが引き続き見える。
+      // s1 のクライアントごとのエントリは参照カウントが 0 になったので消えている。s2 の clientId はまだ残っている。
       expect(after?.sessionLastSeenAt).toBe(before?.sessionLastSeenAt);
       expect(after?.clientLastSeenAt.has(s1.clientId!)).toBe(false);
 
       await bridge.shutdown();
     });
 
+    // 【補足】返されるスナップショットのマップを呼び出し側が変更しても、ブリッジ内部の状態には影響しないことを検証する（防御的コピー）。
     it('returns a snapshot map that callers cannot use to mutate live state', async () => {
       const bridge = makeBridge({
         channelFactory: async () => makeChannel().channel,
@@ -7123,6 +7682,10 @@ describe('createAcpSessionBridge', () => {
       // Mutating the returned map must NOT leak into the bridge — the
       // accessor exists so future PR 12 read-only routes can serialize
       // a snapshot without coupling to internal storage.
+      //
+      // 日本語
+      // 返されたマップを変更しても、ブリッジに漏れてはならない — このアクセサーは、将来の PR 12 の読み取り専用ルートが
+      // 内部ストレージに依存せずにスナップショットをシリアライズできるようにするために存在する。
       (snapshot!.clientLastSeenAt as Map<string, number>).set('attacker', 0);
 
       const fresh = bridge.getHeartbeatState(session.sessionId);
@@ -7132,6 +7695,7 @@ describe('createAcpSessionBridge', () => {
     });
   });
 
+  // 【補足】既存の ACP セッションを読み込み（loadSession）、デーモンのルートから使えるよう登録することを検証する。
   it('loads an existing ACP session and registers it for daemon routes', async () => {
     const handles: ChannelHandle[] = [];
     const factory: ChannelFactory = async () => {
@@ -7188,6 +7752,7 @@ describe('createAcpSessionBridge', () => {
     await bridge.shutdown();
   });
 
+  // 【補足】load 時に明示された承認モードの上書きが、復元後の状態として返されることを検証する。
   it('returns the explicit load approval override in restored state', async () => {
     let approvalMode = ApprovalMode.PLAN;
     const bridge = makeBridge({
@@ -7246,6 +7811,7 @@ describe('createAcpSessionBridge', () => {
     await bridge.shutdown();
   });
 
+  // 【補足】圧縮（compaction）に失敗した場合、loadSession が replayDegraded（リプレイ劣化）を表面化させることを検証する。
   it('surfaces replayDegraded on loadSession when compaction fails', async () => {
     const handle = makeChannel({
       promptImpl: async (p) => {
@@ -7286,6 +7852,7 @@ describe('createAcpSessionBridge', () => {
     await bridge.shutdown();
   });
 
+  // 【補足】fork による ID の付け替え後、マーカー配列を省略した成果物スナップショットでも復元できることを検証する。
   it('restores artifact snapshots that omit marker arrays after fork remap', async () => {
     const sessionId = 'persisted-artifacts';
     const artifactUrl = 'https://example.com/restored';
@@ -7348,6 +7915,10 @@ describe('createAcpSessionBridge', () => {
     // A warm re-attach (page reload / second tab on the still-live session)
     // takes the already-live restore branch; it must carry the same snapshot
     // so the header entry is early on the most common re-open path too.
+    //
+    // 日本語
+    // ウォームな再アタッチ（まだ生きているセッションでのページ再読み込みや 2 つ目のタブ）は「既に稼働中」の復元分岐を通る。
+    // 最もよくある再オープン経路でもヘッダーのエントリが早く出るよう、同じスナップショットを運ばなければならない。
     const reattached = await bridge.loadSession({
       sessionId,
       workspaceCwd: WS_A,
@@ -7360,6 +7931,7 @@ describe('createAcpSessionBridge', () => {
     await bridge.shutdown();
   });
 
+  // 【補足】セッション復元で返された成果物スナップショットが正規化されることを検証する。
   it('normalizes artifact snapshots returned by session restore', async () => {
     const sessionId = 'persisted-artifact-normalize';
     const bridge = makeBridge({
@@ -7401,6 +7973,7 @@ describe('createAcpSessionBridge', () => {
     await bridge.shutdown();
   });
 
+  // 【補足】セッション概要に稼働中の成果物数を含め、0 の場合は省略することを検証する。
   it('carries the live artifact count in the session summary, omitting zero', async () => {
     const handle = makeChannel({
       extMethodImpl: (method) => {
@@ -7431,6 +8004,9 @@ describe('createAcpSessionBridge', () => {
 
     // The live summary count is the public list length (ephemeral included),
     // matching what the header entry shows while the session is live.
+    //
+    // 日本語
+    // 稼働中の概要の件数は公開リストの長さ（一時的なものを含む）で、セッション稼働中にヘッダーのエントリが示す値と一致する。
     expect(bridge.getSessionSummary(session.sessionId).artifactCount).toBe(2);
     expect(
       bridge
@@ -7441,6 +8017,7 @@ describe('createAcpSessionBridge', () => {
     await bridge.shutdown();
   });
 
+  // 【補足】復元中のセッションは一覧に表示したまま、復元が落ち着くまで成果物数を伏せることを検証する。
   it('keeps a restoring session visible with its artifact count withheld until the restore settles', async () => {
     const sessionId = 'restore-window-summary';
     const artifactUrl = 'https://example.com/restore-window';
@@ -7458,6 +8035,11 @@ describe('createAcpSessionBridge', () => {
       });
     // Release the gate and restore the prototype even when an assertion
     // fails — otherwise one red case hangs every later restore in the file.
+    //
+    // 日本語
+    // アサーションが失敗した場合でもゲートを解放し、プロトタイプを元に戻す — さもないと 1 件の失敗で、このファイルの
+    // 以降の復元がすべて固まってしまう。
+    // 【補足】onTestFinished はテスト終了時（成功・失敗問わず）に必ず実行される後始末を登録する vitest の API。
     onTestFinished(() => {
       releaseRestore();
       restoreSpy.mockRestore();
@@ -7496,6 +8078,10 @@ describe('createAcpSessionBridge', () => {
     // session/load registers the entry in byId before it awaits
     // artifacts.restore(); getSessionSummary stops throwing once that
     // registration lands, while the gated restore keeps the store empty.
+    //
+    // 日本語
+    // session/load は artifacts.restore() を await する前に byId へエントリを登録する。その登録が済めば
+    // getSessionSummary は例外を投げなくなり、一方でゲートで止められた復元によりストアは空のままになる。
     await vi.waitFor(() => {
       expect(() => bridge.getSessionSummary(sessionId)).not.toThrow();
     });
@@ -7504,6 +8090,11 @@ describe('createAcpSessionBridge', () => {
     // with the count withheld and the ambiguity carried explicitly so the
     // list merge keeps the sidecar-enriched count instead of reading the
     // omission as zero.
+    //
+    // 日本語
+    // その区間の間も行は表示され続けなければならない（このアクセサーの契約は「稼働中の全セッション」であり、
+    // 占有率のゲートや稼働状態の処理がそれを使う）。件数は伏せ、あいまいさを明示的に運ぶことで、一覧のマージ処理が
+    // 省略を 0 と読まずに、サイドカー（sidecar）で補強された件数を維持できるようにする。
     const pendingRow = bridge
       .listWorkspaceSessions(WS_A)
       .find((s) => s.sessionId === sessionId);
@@ -7523,6 +8114,7 @@ describe('createAcpSessionBridge', () => {
     await bridge.shutdown();
   });
 
+  // 【補足】復元がストアを再構築している途中は、部分的な件数を伏せることを検証する。
   it('withholds the partial count while a restore is repopulating the store', async () => {
     const sessionId = 'restore-partial-summary';
     const urls = [
@@ -7559,6 +8151,10 @@ describe('createAcpSessionBridge', () => {
         // Apply the first artifact, then hold the restore mid-flight: the
         // store now holds 1 of 3, the exact partial window a concurrent
         // list request can land in.
+        //
+        // 日本語
+        // 最初の成果物を適用してから、復元を途中で止める: ストアは 3 件中 1 件を持つ状態になり、ちょうど並行する一覧要求が
+        // 入り込み得る部分的な区間になる。
         const first = await originalRestore.call(
           this,
           { ...snapshot, artifacts: snapshot.artifacts.slice(0, 1) },
@@ -7593,6 +8189,11 @@ describe('createAcpSessionBridge', () => {
     // value stamped into the row; list() would queue behind the restore).
     // The spy records the store as the call's this context (vitest types
     // instances loosely, hence the double cast).
+    //
+    // 日本語
+    // ストアが本当に 3 件中 1 件を持つまで待つ（count() は行に記録される同期的な値。list() だと復元の後ろに
+    // キューイングされてしまう）。スパイは呼び出しの this コンテキストとしてストアを記録する（vitest はインスタンスの
+    // 型を緩く扱うので二重キャストしている）。
     const capturedStore = () =>
       restoreSpy.mock.instances[0] as unknown as
         | SessionArtifactStore
@@ -7602,6 +8203,10 @@ describe('createAcpSessionBridge', () => {
     });
     // Mid-repopulation the row must carry ONLY the marker — a partial
     // count would overlay the sidecar-enriched one in the list merge.
+    //
+    // 日本語
+    // 再構築の途中では、行はマーカー「だけ」を運ばなければならない — 部分的な件数があると、一覧のマージで
+    // サイドカー補強済みの件数を上書きしてしまう。
     const partialRow = bridge
       .listWorkspaceSessions(WS_A)
       .find((s) => s.sessionId === sessionId);
@@ -7620,6 +8225,7 @@ describe('createAcpSessionBridge', () => {
     await bridge.shutdown();
   });
 
+  // 【補足】巻き戻しによる復元がストアを再構築している間も、成果物数を伏せることを検証する。
   it('withholds the artifact count while a rewind restore is repopulating the store', async () => {
     const urls = [
       'https://example.com/rewind-partial-a',
@@ -7692,6 +8298,10 @@ describe('createAcpSessionBridge', () => {
     // Two pre-rewind durables make the partial window observable: the count
     // drops 2 → 1 only once the gated restore applied the first snapshot
     // artifact, so the waitFor cannot land on the pre-rewind state.
+    //
+    // 日本語
+    // 巻き戻し前の永続的（durable）な成果物を 2 つ用意すると部分区間が観測可能になる: ゲートされた復元が
+    // スナップショットの最初の成果物を適用して初めて件数が 2 → 1 に減るので、waitFor が巻き戻し前の状態に一致することはない。
     for (const url of [
       'https://example.com/pre-rewind-a',
       'https://example.com/pre-rewind-b',
@@ -7733,10 +8343,15 @@ describe('createAcpSessionBridge', () => {
     await bridge.shutdown();
   });
 
+  // 【補足】復元が reject された場合、巻き戻しの保留マーカーを解除することを検証する。
   it('clears the rewind pending marker when the restore rejects', async () => {
     // A leaked marker would stamp artifactCountPending on every later
     // summary (the merge keeps the stale sidecar count forever), block
     // conditional close, and stall the drain predicate.
+    //
+    // 日本語
+    // マーカーが漏れると、以降のすべての概要に artifactCountPending が付き（マージ処理は古いサイドカーの件数を永遠に保持する）、
+    // 条件付きクローズを妨げ、排出の判定も止まってしまう。
     const restoreSpy = vi
       .spyOn(SessionArtifactStore.prototype, 'restore')
       .mockRejectedValueOnce(new Error('snapshot directory missing'));
@@ -7801,6 +8416,7 @@ describe('createAcpSessionBridge', () => {
     await bridge.shutdown();
   });
 
+  // 【補足】チャネルを共有する場合でも、復元保留マーカーがセッションごとに区別されることを検証する。
   it('keys the pending-restore marker per session on a shared channel', async () => {
     const restoringId = 'restore-keying-restoring';
     const settledId = 'restore-keying-settled';
@@ -7833,6 +8449,9 @@ describe('createAcpSessionBridge', () => {
         if (!snapshot) return originalRestore.call(this, snapshot, options);
         // Key by the snapshot's session id — the store's own sessionId is
         // private, and tsc --build typechecks the test files.
+        //
+        // 日本語
+        // スナップショットのセッション ID をキーにする — ストア自身の sessionId は private であり、tsc --build はテストファイルも型検査するため。
         stores.set(snapshot.sessionId, this);
         if (snapshot.sessionId !== restoringId) {
           return originalRestore.call(this, snapshot, options);
@@ -7882,6 +8501,10 @@ describe('createAcpSessionBridge', () => {
     // The second session loads on the SAME channel while the first
     // restore is gated: its settled count must not be withheld by the
     // other session's pending marker.
+    //
+    // 日本語
+    // 最初の復元がゲートで止まっている間に、2 つ目のセッションが「同じ」チャネルで読み込まれる: その確定済みの件数が、
+    // 別のセッションの保留マーカーのせいで伏せられてはならない。
     await bridge.loadSession({ sessionId: settledId, workspaceCwd: WS_A });
     await vi.waitFor(() => {
       expect(stores.get(restoringId)?.count()).toBe(1);
@@ -7905,6 +8528,7 @@ describe('createAcpSessionBridge', () => {
     await bridge.shutdown();
   });
 
+  // 【補足】巻き戻しが空の成果物スナップショットを返したら、永続的な成果物は消すが、稼働中の一時的な成果物は残すことを検証する。
   it('clears durable artifacts but keeps live ephemerals when rewind returns an empty artifact snapshot', async () => {
     const persistedSnapshots: unknown[] = [];
     const handle = makeChannel({
@@ -7989,6 +8613,7 @@ describe('createAcpSessionBridge', () => {
     await bridge.shutdown();
   });
 
+  // 【補足】巻き戻しで成果物スナップショットを再構築できない場合は、永続的な成果物を保持することを検証する。
   it('keeps durable artifacts when rewind cannot rebuild an artifact snapshot', async () => {
     const persistedSnapshots: unknown[] = [];
     const handle = makeChannel({
@@ -8045,6 +8670,7 @@ describe('createAcpSessionBridge', () => {
     await bridge.shutdown();
   });
 
+  // 【補足】巻き戻しが成果物スナップショットのメタデータを省略した場合は、永続的な成果物を保持することを検証する。
   it('keeps durable artifacts when rewind omits artifact snapshot metadata', async () => {
     const persistedSnapshots: unknown[] = [];
     const handle = makeChannel({
@@ -8100,6 +8726,7 @@ describe('createAcpSessionBridge', () => {
     await bridge.shutdown();
   });
 
+  // 【補足】巻き戻しが返した成果物スナップショットを復元し、永続化することを検証する。
   it('restores and persists artifact snapshots returned by rewind', async () => {
     const retainedUrl = 'https://example.com/retained';
     const rewoundUrl = 'https://example.com/rewound';
@@ -8261,6 +8888,7 @@ describe('createAcpSessionBridge', () => {
     await bridge.shutdown();
   });
 
+  // 【補足】巻き戻しの成果物スナップショット永続化で警告が出た場合、それを表面化させつつ対象の識別情報を保つことを検証する。
   it('surfaces rewind artifact snapshot persistence warnings and preserves the target identity', async () => {
     const handle = makeChannel({
       extMethodImpl: (method, params) => {
@@ -8342,6 +8970,7 @@ describe('createAcpSessionBridge', () => {
     }
   });
 
+  // 【補足】要求された場合、応答メタデータから履歴リプレイを読み込むことを検証する。
   it('loads history replay from response metadata when requested', async () => {
     const handles: ChannelHandle[] = [];
     const factory: ChannelFactory = async () => {
@@ -8421,6 +9050,7 @@ describe('createAcpSessionBridge', () => {
     await bridge.shutdown();
   });
 
+  // 【補足】実行ライフサイクル（executionLifecycle）などのメタデータが、件数の境界値ごとに正しくリプレイへ載ることを表形式で検証する。
   it.each([
     [1, 'executionLifecycle'],
     [1025, 'executionLifecycle'],
@@ -8502,6 +9132,7 @@ describe('createAcpSessionBridge', () => {
     },
   );
 
+  // 【補足】full / summary の各リプレイ方式で、永続化済みページに保持中の Mod ログを補うことを検証する。
   it.each(['full', 'summary'] as const)(
     'supplements a persisted page with retained Mod logs in %s replay',
     async (liveReplayMode) => {
@@ -8582,6 +9213,7 @@ describe('createAcpSessionBridge', () => {
     },
   );
 
+  // 【補足】保持中の Mod ログが、次の永続化済みプロンプトレコードより前にリプレイされることを検証する。
   it('replays retained Mod logs before the next persisted prompt record', async () => {
     const events: BridgeEvent[] = [];
     const persisted = (
@@ -8665,6 +9297,7 @@ describe('createAcpSessionBridge', () => {
         ),
         persisted('reply-one', firstTime, 'agent_message_chunk', 'First reply'),
         // A synthetic gap update can precede the message in the same record.
+        // 同じレコードの中で、合成されたギャップ（欠落）通知の更新がメッセージより先に来ることがある。
         persisted('prompt-two', nextTime, 'agent_message_chunk', 'Gap notice'),
         persisted('prompt-two', nextTime, 'user_message_chunk', 'Next prompt'),
         persisted('prompt-two', nextTime, 'user_message_chunk', 'More input'),
@@ -8690,6 +9323,7 @@ describe('createAcpSessionBridge', () => {
     }
   });
 
+  // 【補足】永続化済みページには、ツールのライフサイクルのメタデータだけを補うことを検証する。
   it('supplements a persisted page with tool lifecycle metadata only', async () => {
     const handle = makeChannel({
       extMethodImpl: (method, params) => {
@@ -8757,6 +9391,7 @@ describe('createAcpSessionBridge', () => {
     }
   });
 
+  // 【補足】トランスクリプトが永続化される前に完了した要求のライフサイクルも保持されることを検証する。
   it('preserves completed request lifecycles before transcript persistence', async () => {
     const handle = makeChannel({
       promptImpl: async (params) => {
@@ -8855,6 +9490,7 @@ describe('createAcpSessionBridge', () => {
     }
   });
 
+  // 【補足】アタッチ済みの load を、上限付きの永続化済みページから更新することを検証する。
   it('refreshes an attached load from a bounded persisted page', async () => {
     const handle = makeChannel({
       loadSessionImpl: () => ({
@@ -8937,6 +9573,8 @@ describe('createAcpSessionBridge', () => {
     await bridge.shutdown();
   });
 
+  // 【補足】未回答のインタラクション（質問・ツール承認）がある間に再オープンした場合、永続化ページではなくメモリ上の
+  // ジャーナルからリプレイし、そのカードを回答可能な状態で再提示することを、種類ごとに検証する。
   it.each([
     {
       label: 'question',
@@ -8962,6 +9600,10 @@ describe('createAcpSessionBridge', () => {
       // The guard is kind-agnostic: a plain tool-approval request with no
       // question metadata must be re-presented exactly like a question.
       // Narrowing the guard to the question kind must turn this variant red.
+      //
+      // 日本語
+      // ガードは種類に依存しない: 質問のメタデータを持たない素のツール承認要求も、質問とまったく同じように再提示されなければならない。
+      // ガードを質問の種類だけに絞り込むと、この変種は失敗しなければならない。
       label: 'tool permission',
       sessionSuffix: 'permission',
       toolCall: {
@@ -8977,6 +9619,9 @@ describe('createAcpSessionBridge', () => {
       voteOptionId: 'allow',
       // 'allow' alone would be satisfied by the option kind ("allow_once")
       // even if its optionId were stripped — match the frame's own spelling.
+      //
+      // 日本語
+      // 'allow' だけだと、optionId が取り除かれていてもオプションの種類（"allow_once"）で満たされてしまう — フレーム自身の表記と照合する。
       payloadMarks: ['Run command', '"optionId":"allow"'],
     },
   ])(
@@ -9002,6 +9647,9 @@ describe('createAcpSessionBridge', () => {
           }
           // The persisted page can never contain the pending interaction:
           // permission requests are journaled in memory only.
+          //
+          // 日本語
+          // 永続化済みページには保留中のインタラクションが決して含まれない: 権限要求はメモリ上でのみジャーナルされる。
           return {
             v: 1,
             sessionId: params['sessionId'],
@@ -9023,6 +9671,10 @@ describe('createAcpSessionBridge', () => {
       // Count only the refreshed-load loop's fetches (identified by the
       // requested page size); the pagination-anchor backfill fetches with a
       // different fixed limit and must not be attributed to the guard.
+      //
+      // 日本語
+      // 更新された load のループによる取得だけを数える（要求されたページサイズで識別する）。ページング用アンカーの
+      // 補充（backfill）は別の固定上限で取得するので、ガードの動作として数えてはならない。
       const loopTranscriptFetches = () =>
         handle.agent.extMethodCalls.filter(
           (call) =>
@@ -9042,6 +9694,11 @@ describe('createAcpSessionBridge', () => {
       // the refreshed-load guard would otherwise serve the persisted page
       // with an empty liveJournal — stranding the interaction (badge on, no
       // card) for the re-opening client.
+      //
+      // 日本語
+      // 未回答のインタラクションでセッションを止めておく。止まった Goal／バックグラウンド通知のターンは promptActive を
+      // 立てたままにしないので、そうしないと更新 load のガードは空の liveJournal を伴って永続化ページを返してしまい、
+      // 再オープンしたクライアントからインタラクションが取り残される（バッジは点くがカードがない）。
       const pendingAnswer = (
         handle.agentConnection as unknown as {
           requestPermission(p: unknown): Promise<unknown>;
@@ -9071,11 +9728,18 @@ describe('createAcpSessionBridge', () => {
       expect(frame).toBeDefined();
       // The re-presented card must carry the payload that makes it
       // answerable (questions + options), not merely the frame's type.
+      //
+      // 日本語
+      // 再提示されたカードは、フレームの種類だけでなく、それを回答可能にするペイロード（質問と選択肢）を運ばなければならない。
       for (const mark of variant.payloadMarks) {
         expect(JSON.stringify(frame?.data)).toContain(mark);
       }
       // The card the client renders must be the interaction the mediator
       // accepts a vote for: the delivered frame's id equals the registry key.
+      //
+      // 日本語
+      // クライアントが描画するカードは、仲介役（mediator）が投票を受け付けるインタラクションでなければならない: 配信された
+      // フレームの ID がレジストリのキーと一致する。
       const frameRequestId = (frame?.data as { requestId?: string } | undefined)
         ?.requestId;
       expect(frameRequestId).toBeDefined();
@@ -9085,9 +9749,16 @@ describe('createAcpSessionBridge', () => {
       // The guard's observable effect: no persisted-page fetch happens at all
       // while an interaction is pending (this fixture's journal emits no
       // history_truncated marker, so the anchor backfill fetches nothing).
+      //
+      // 日本語
+      // ガードの観測可能な効果: インタラクションが保留中の間、永続化ページの取得はまったく発生しない（このフィクスチャの
+      // ジャーナルは history_truncated マーカーを出さないので、アンカー補充も何も取得しない）。
       expect(loopTranscriptFetches()).toBe(0);
       // The guarded branch switches the history source to the in-memory
       // replay; the session's prior history must survive the switch.
+      //
+      // 日本語
+      // ガードされた分岐は履歴の取得元をメモリ上のリプレイに切り替える。セッションの過去の履歴は、その切り替え後も残らなければならない。
       const reopenedEvents = [
         ...(reopened.compactedReplay ?? []),
         ...(reopened.liveJournal ?? []),
@@ -9103,6 +9774,10 @@ describe('createAcpSessionBridge', () => {
       // Delivery alone is not enough — the re-presented card must stay
       // answerable for the client that just attached: vote with its
       // registered identity through the session-scoped route.
+      //
+      // 日本語
+      // 配信されるだけでは不十分 — 再提示されたカードは、アタッチしたばかりのクライアントにとって回答可能なままでなければならない:
+      // 登録済みの識別情報で、セッションスコープのルートを通じて投票する。
       expect(
         bridge.respondToSessionPermission(
           loaded.sessionId,
@@ -9123,6 +9798,7 @@ describe('createAcpSessionBridge', () => {
     },
   );
 
+  // 【補足】再オープン時のトランスクリプト取得中にインタラクションが届いた場合、取得ループを抜けてそのカードを提示することを種類ごとに検証する。
   it.each([
     {
       label: 'question',
@@ -9147,6 +9823,9 @@ describe('createAcpSessionBridge', () => {
     {
       // The loop-exit break is kind-agnostic: a plain tool approval arriving
       // mid-fetch must stop the retry exactly like a question does.
+      //
+      // 日本語
+      // ループ脱出の break は種類に依存しない: 取得の途中で届いた素のツール承認も、質問と同様に再試行を止めなければならない。
       label: 'tool permission',
       sessionSuffix: 'permission',
       toolCall: {
@@ -9162,6 +9841,9 @@ describe('createAcpSessionBridge', () => {
       voteOptionId: 'allow',
       // 'allow' alone would be satisfied by the option kind ("allow_once");
       // match the frame's own spelling so a stripped optionId fails here.
+      //
+      // 日本語
+      // 'allow' だけだとオプションの種類（"allow_once"）で満たされてしまう。フレーム自身の表記と照合し、optionId が取り除かれたらここで失敗するようにする。
       payloadMarks: ['Run command', '"optionId":"allow"'],
     },
   ])(
@@ -9194,6 +9876,11 @@ describe('createAcpSessionBridge', () => {
             // page returns. Read the session id from the request itself —
             // reading the later-declared `loaded` binding here would be a
             // TDZ hazard if a cold load ever fetched a page.
+            //
+            // 日本語
+            // インタラクションは、再オープンした load のトランスクリプト取得が実行中の間に届く: 発行と登録はページが返る前に済む。
+            // セッション ID は要求そのものから読む — 後で宣言される `loaded` 束縛をここで読むと、コールド load がページを取得した場合に
+            // TDZ（一時的デッドゾーン: let/const の宣言前アクセスによる ReferenceError）の危険がある。
             pendingAnswer = (
               handle.agentConnection as unknown as {
                 requestPermission(p: unknown): Promise<unknown>;
@@ -9214,6 +9901,10 @@ describe('createAcpSessionBridge', () => {
             // inside this mock would otherwise be swallowed by
             // refreshedReplayFieldsFor's catch and leave the test green
             // without ever exercising the guarded path.
+            //
+            // 日本語
+            // 本番コードの catch の外で記録する: このモック内で前提条件が失敗しても、さもないと refreshedReplayFieldsFor の
+            // catch に握りつぶされ、ガードされた経路を一度も通らないままテストが緑になってしまう。
             interactionRegistered = true;
           }
           return {
@@ -9237,6 +9928,10 @@ describe('createAcpSessionBridge', () => {
       // Count only the refreshed-load loop's fetches (identified by the
       // requested page size); the pagination-anchor backfill fetches with a
       // different fixed limit and must not be attributed to the guard.
+      //
+      // 日本語
+      // 更新された load のループによる取得だけを数える（要求されたページサイズで識別する）。ページング用アンカーの
+      // 補充は別の固定上限で取得するので、ガードの動作として数えてはならない。
       const loopTranscriptFetches = () =>
         handle.agent.extMethodCalls.filter(
           (call) =>
@@ -9253,6 +9948,9 @@ describe('createAcpSessionBridge', () => {
 
       // Premise: the cold load issues no fetch, so the one fetch asserted
       // below belongs to the reopened load.
+      //
+      // 日本語
+      // 前提: コールド load は取得を行わないので、下でアサートする 1 回の取得は再オープンした load によるものである。
       expect(loopTranscriptFetches()).toBe(0);
       reopening = true;
       const reopened = await bridge.loadSession({
@@ -9266,8 +9964,12 @@ describe('createAcpSessionBridge', () => {
       expect(interactionRegistered).toBe(true);
       // Exactly one fetch: the interaction arrived mid-fetch, so the loop
       // leaves instead of re-fetching a page that cannot contain it.
+      //
+      // 日本語
+      // ちょうど 1 回の取得: 取得の途中でインタラクションが届いたので、ループはそれを含み得ないページを再取得せずに抜ける。
       expect(loopTranscriptFetches()).toBe(1);
       // The fetched page was discarded, not spliced in front of the journal.
+      // 取得したページは破棄され、ジャーナルの前に継ぎ足されていない。
       expect(
         [
           ...(reopened.compactedReplay ?? []),
@@ -9311,6 +10013,7 @@ describe('createAcpSessionBridge', () => {
     },
   );
 
+  // 【補足】ターン終端のエラーに、サブスクリプションの利用枠（quota）情報を付けて転送することを検証する。
   it('forwards subscription quota context on terminal errors', async () => {
     const subscriptionQuota = { type: 'subscription_quota', memberType: 'pro' };
     const handle = makeChannel({
@@ -9354,6 +10057,7 @@ describe('createAcpSessionBridge', () => {
     }
   });
 
+  // 【補足】永続化済み履歴から更新しても、現在のターンエラーが保持されることを検証する。
   it('keeps the current turn error when refreshing from persisted history', async () => {
     const handle = makeChannel({
       promptImpl: () => {
@@ -9416,6 +10120,9 @@ describe('createAcpSessionBridge', () => {
     // Anchor the replay on the persisted page so the degenerate in-memory
     // fallback (identical shape for a single-turn session) cannot satisfy
     // the assertion.
+    //
+    // 日本語
+    // リプレイを永続化ページに固定する。そうすれば、退化したメモリ上のフォールバック（単一ターンのセッションでは同じ形になる）がアサーションを満たしてしまうことはない。
     expect(compactedReplay[0]).toMatchObject({
       type: 'session_update',
       data: expect.objectContaining({
@@ -9424,6 +10131,9 @@ describe('createAcpSessionBridge', () => {
     });
     // The loop reason and tool-call numbers survive the refresh too, so Web
     // Shell can keep showing the cause-specific text after a reload.
+    //
+    // 日本語
+    // ループ（無限ループ保護）の理由とツール呼び出し回数も更新後に残るので、Web Shell は再読み込み後も原因別の文言を表示し続けられる。
     expect(compactedReplay[compactedReplay.length - 1]).toMatchObject({
       type: 'turn_error',
       promptId: 'prompt-loop',
@@ -9440,11 +10150,17 @@ describe('createAcpSessionBridge', () => {
     await bridge.shutdown();
   });
 
+  // 【補足】キューの記帳イベントがターンエラーの後に届いても、更新時にターンエラーが保持されることを検証する。
   it('keeps the turn error on refresh when queue bookkeeping lands after it', async () => {
     // A queued-then-promoted prompt that trips loop protection publishes
     // `pending_prompt_completed` AFTER its `turn_error` terminal (the
     // queue-view bookkeeping from `result.finally`). That bookkeeping must
     // not defeat the refresh-append of the terminal error.
+    //
+    // 日本語
+    // キューに入った後に昇格したプロンプトがループ保護に引っかかると、`turn_error` の終端の「後」に
+    // `pending_prompt_completed`（`result.finally` によるキュー表示用の記帳）を発行する。その記帳が、
+    // 終端エラーの更新時の追記を無効にしてはならない。
     let releaseFirst!: () => void;
     const firstPrompt = new Promise<{ stopReason: 'end_turn' }>((resolve) => {
       releaseFirst = () => resolve({ stopReason: 'end_turn' });
@@ -9534,6 +10250,9 @@ describe('createAcpSessionBridge', () => {
     await collectUntilQueueBookkeeping;
     // The bookkeeping event lands AFTER the terminal — exactly the ordering
     // that must not hide the error on refresh.
+    //
+    // 日本語
+    // 記帳イベントは終端の「後」に届く — まさに更新時にエラーを隠してはならない順序である。
     expect(seenTypes.indexOf('turn_error')).toBeGreaterThanOrEqual(0);
     expect(seenTypes.indexOf('turn_error')).toBeLessThan(
       seenTypes.lastIndexOf('pending_prompt_completed'),
@@ -9569,6 +10288,7 @@ describe('createAcpSessionBridge', () => {
     await bridge.shutdown();
   });
 
+  // 【補足】アイドル時にも発生し得る記帳イベント（モデル切替失敗・言語変更・名前変更・cwd 変更など）が、終端エラーの更新時の追記を妨げないことを表形式で検証する。
   it.each([
     'model_switch_failed',
     'language_changed',
@@ -9607,6 +10327,10 @@ describe('createAcpSessionBridge', () => {
       // Idle-reachable bookkeeping (a rejected model switch, language
       // change, rename, cwd change, client artifact) carries no turn
       // content and must not defeat the refresh-append of the terminal.
+      //
+      // 日本語
+      // アイドル時にも到達し得る記帳（拒否されたモデル切替、言語変更、名前変更、cwd 変更、クライアント成果物）は
+      // ターンの内容を持たないので、終端の更新時の追記を無効にしてはならない。
       const promptImpl = () => {
         throw new RequestError(-32603, 'Loop protection stopped this turn', {
           code: 'LOOP_DETECTED',
@@ -9748,6 +10472,10 @@ describe('createAcpSessionBridge', () => {
         // The successful model-switch path publishes `model_switched`
         // followed by a workspace-broadcast `settings_changed` with no
         // `skipSessionId` — both land in every session's journal.
+        //
+        // 日本語
+        // モデル切替の成功経路は `model_switched` を発行し、続いて `skipSessionId` なしのワークスペース全体への
+        // `settings_changed` をブロードキャストする — どちらもすべてのセッションのジャーナルに入る。
         await bridge.setSessionModel(session.sessionId, {
           sessionId: session.sessionId,
           modelId: 'new-model',
@@ -9805,6 +10533,10 @@ describe('createAcpSessionBridge', () => {
         // The workspace service, git watcher, memory / agent CRUD, and the
         // device-flow registry publish these through the workspace fan-out,
         // not a session-scoped bridge method.
+        //
+        // 日本語
+        // ワークスペースサービス、git ウォッチャー、メモリ／エージェントの CRUD、デバイスフロー（device-flow）のレジストリは、
+        // セッションスコープのブリッジメソッドではなく、ワークスペースへのファンアウトを通じてこれらを発行する。
         bridge.publishWorkspaceEvent({
           type: bookkeepingType,
           data: { workspaceId: 'loop-bookkeeping-workspace' },
@@ -9831,6 +10563,10 @@ describe('createAcpSessionBridge', () => {
       // Anchor the replay on the persisted page: for a single-turn session
       // the degenerate in-memory fallback has an identical shape, so only
       // the persisted fixture's content proves the append path ran.
+      //
+      // 日本語
+      // リプレイを永続化ページに固定する: 単一ターンのセッションでは退化したメモリ上のフォールバックも同じ形になるので、
+      // 永続化フィクスチャの内容だけが追記経路が実行されたことを証明する。
       expect(compactedReplay[0]).toMatchObject({
         type: 'session_update',
         data: expect.objectContaining({
@@ -9852,12 +10588,18 @@ describe('createAcpSessionBridge', () => {
     },
   );
 
+  // 【補足】アイドル時のユーザーシェルコマンドがターンエラーの後に出力をストリームしても、更新時にターンエラーが保持されることを検証する。
   it('keeps the turn error on refresh when an idle user-shell command streams output after it', async () => {
     // User-shell activity publishes `user_shell_command`, `session_update`
     // (shell output, `_meta.source: 'user-shell'`), and `user_shell_result`
     // on the session bus while idle. The output is injected into the model
     // conversation history, not the persisted transcript the refresh pages,
     // so none of the three may defeat the append.
+    //
+    // 日本語
+    // ユーザーシェルの活動は、アイドル時にセッションバス上で `user_shell_command`、`session_update`
+    // （シェル出力、`_meta.source: 'user-shell'`）、`user_shell_result` を発行する。出力はモデルの会話履歴に
+    // 注入されるもので、更新処理がページングする永続化トランスクリプトではないので、3 つのいずれも追記を無効にしてはならない。
     const shellSpy = vi
       .spyOn(ShellExecutionService, 'execute')
       .mockImplementation(async (_command, _cwd, onEvent) => {
@@ -9945,6 +10687,10 @@ describe('createAcpSessionBridge', () => {
       // Anchor the replay on the persisted page so a regression of the
       // bounded-append branch into the in-memory fallback cannot satisfy
       // the assertions with an identically shaped replay.
+      //
+      // 日本語
+      // リプレイを永続化ページに固定する。そうすれば、上限付き追記の分岐がメモリ上のフォールバックに退行しても、
+      // 同じ形のリプレイでアサーションを満たしてしまうことはない。
       expect(compactedReplay[0]).toMatchObject({
         type: 'session_update',
         data: expect.objectContaining({
@@ -9967,12 +10713,18 @@ describe('createAcpSessionBridge', () => {
     }
   });
 
+  // 【補足】ジャーナルの切り詰めがアイドル時の末尾に印を付けても、更新時にターンエラーが保持されることを検証する。
   it('keeps the turn error on refresh when journal truncation marks the idle tail', async () => {
     // With a pinned small journal cap, idle user-shell output evicts its
     // own older entries after the loop terminal; `liveJournalSnapshot`
     // then unshifts the synthetic `history_truncated` marker. The marker
     // is size accounting, never ingested turn content — it must not
     // defeat the append the way real newer content does.
+    //
+    // 日本語
+    // 小さいジャーナル上限を固定すると、アイドル時のユーザーシェル出力が、ループの終端の後で自身の古いエントリを
+    // 追い出す。すると `liveJournalSnapshot` が合成の `history_truncated` マーカーを先頭に追加する。このマーカーは
+    // サイズの帳尻合わせであって取り込まれたターン内容ではない — 本物の新しい内容のように追記を無効にしてはならない。
     const shellSpy = vi
       .spyOn(ShellExecutionService, 'execute')
       .mockImplementation(async (_command, _cwd, onEvent) => {
@@ -10085,6 +10837,7 @@ describe('createAcpSessionBridge', () => {
     }
   });
 
+  // 【補足】アイドル中のセッションにも配信される「最新値が勝つ」状態スナップショット系イベントが、終端エラーの更新時の追記を妨げないことを表形式で検証する。
   it.each([
     'available_commands_update',
     'current_mode_update',
@@ -10098,6 +10851,11 @@ describe('createAcpSessionBridge', () => {
       // skills/settings refresh, an approval-mode change). They carry no
       // turn content for the persisted transcript and must not defeat the
       // refresh-append of the terminal. Late Hook diagnostics do not either.
+      //
+      // 日本語
+      // 「最新値が勝つ（latest-wins）」状態スナップショットは、アイドル中のセッションにもファンアウトされる（ワークスペースの
+      // スキル／設定の更新、承認モードの変更）。これらは永続化トランスクリプト向けのターン内容を持たないので、終端の
+      // 更新時の追記を無効にしてはならない。遅れて届く Hook の診断情報も同様である。
       const handle = makeChannel({
         promptImpl: () => {
           throw new RequestError(-32603, 'Loop protection stopped this turn', {
@@ -10230,12 +10988,18 @@ describe('createAcpSessionBridge', () => {
     },
   );
 
+  // 【補足】キューに入ったプロンプトの期限切れ終端がターンエラーの後に届いても、更新時にターンエラーが保持されることを検証する。
   it('keeps the turn error on refresh when a queued deadline terminal lands after it', async () => {
     // A queued prompt's terminal publishes the event alone without mutating
     // turn state; it must not erase the refresh-replay record of the active
     // turn's failure either. The held cancel ack keeps the queued prompt's
     // FIFO promotion blocked on the cancel-forward drain, so its deadline
     // expires while it is still queued AFTER the loop terminal has landed.
+    //
+    // 日本語
+    // キューに入ったプロンプトの終端は、ターンの状態を変えずにイベントだけを発行する。それが実行中ターンの失敗の
+    // 更新リプレイ記録を消してもならない。キャンセルの確認応答を保留しておくことで、キューに入ったプロンプトの
+    // FIFO 昇格はキャンセル転送の排出で止まったままになり、ループ終端が届いた「後」、まだキューにいる間に期限が切れる。
     let promptCalls = 0;
     const heldTurn = deferred<PromptResponse>();
     let releaseCancel!: () => void;
@@ -10326,6 +11090,10 @@ describe('createAcpSessionBridge', () => {
     // Cancel the running turn, then reject it with the loop error. The held
     // cancel ack blocks the queued prompt's promotion on the cancel-forward
     // drain, so it is still queued when the deadline expires.
+    //
+    // 日本語
+    // 実行中のターンをキャンセルし、ループエラーで reject する。保留されたキャンセル確認応答がキャンセル転送の
+    // 排出でキュー内プロンプトの昇格を止めるので、期限切れ時にもまだキューに入っている。
     void bridge.cancelSession(session.sessionId).catch(() => {});
     await vi.waitFor(() => {
       expect(handle.agent.cancelCalls).toHaveLength(1);
@@ -10344,6 +11112,10 @@ describe('createAcpSessionBridge', () => {
     // still queued, AFTER the loop terminal has landed. The 120 ms budget
     // can invert under load; without this the assertions below would stay
     // green through the inverted ordering.
+    //
+    // 日本語
+    // シナリオの前提を固定する — プロンプトがまだキューにいる間、ループ終端が届いた「後」に期限が切れる。
+    // 120 ms の予算は負荷が高いと順序が逆転し得る。これがないと、順序が逆転しても下のアサーションは緑のままになる。
     expect(terminalOrder.indexOf('loop')).toBeGreaterThanOrEqual(0);
     expect(terminalOrder.indexOf('loop')).toBeLessThan(
       terminalOrder.lastIndexOf('deadline'),
@@ -10361,6 +11133,10 @@ describe('createAcpSessionBridge', () => {
     // Anchor the replay on the persisted page so a regression of the
     // bounded-append branch into the in-memory fallback cannot satisfy
     // the assertions with an identically shaped replay.
+    //
+    // 日本語
+    // リプレイを永続化ページに固定する。そうすれば、上限付き追記の分岐がメモリ上のフォールバックに退行しても、
+    // 同じ形のリプレイでアサーションを満たしてしまうことはない。
     expect(compactedReplay[0]).toMatchObject({
       type: 'session_update',
       data: expect.objectContaining({
@@ -10376,6 +11152,9 @@ describe('createAcpSessionBridge', () => {
     ).toBe(true);
     // The queued terminal must not overwrite the session-scoped summary
     // either: it belongs to a prompt that never ran.
+    //
+    // 日本語
+    // キューの終端はセッションスコープの概要も上書きしてはならない: それは一度も実行されなかったプロンプトのものだからである。
     expect(bridge.getSessionSummary(session.sessionId).turnError).toMatchObject(
       { code: 'LOOP_DETECTED' },
     );
@@ -10385,10 +11164,15 @@ describe('createAcpSessionBridge', () => {
     await bridge.shutdown();
   });
 
+  // 【補足】ターンエラーの後にキュー内のプロンプトが削除されても、更新時にターンエラーが保持されることを検証する。
   it('keeps the turn error on refresh when a queued prompt is removed after it', async () => {
     // DAEMON-004 variant: removing a still-queued prompt publishes its
     // `cancelled` terminal alone. Like the deadline variant it must not
     // clear the active turn's refresh-replay record.
+    //
+    // 日本語
+    // DAEMON-004 の変種: まだキューにあるプロンプトを削除すると、その `cancelled` 終端だけが発行される。
+    // 期限切れの変種と同様に、実行中ターンの更新リプレイ記録を消してはならない。
     let promptCalls = 0;
     const heldTurn = deferred<PromptResponse>();
     let releaseCancel!: () => void;
@@ -10488,6 +11272,9 @@ describe('createAcpSessionBridge', () => {
 
     // The queued prompt is removed while its promotion is still blocked on
     // the cancel-forward drain.
+    //
+    // 日本語
+    // キュー内のプロンプトは、その昇格がまだキャンセル転送の排出で止まっている間に削除される。
     expect(
       bridge.removePendingPrompt(session.sessionId, 'prompt-queued'),
     ).toEqual({ removed: true });
@@ -10505,6 +11292,10 @@ describe('createAcpSessionBridge', () => {
     // Anchor the replay on the persisted page so a regression of the
     // bounded-append branch into the in-memory fallback cannot satisfy
     // the assertions with an identically shaped replay.
+    //
+    // 日本語
+    // リプレイを永続化ページに固定する。そうすれば、上限付き追記の分岐がメモリ上のフォールバックに退行しても、
+    // 同じ形のリプレイでアサーションを満たしてしまうことはない。
     expect(compactedReplay[0]).toMatchObject({
       type: 'session_update',
       data: expect.objectContaining({
@@ -10527,6 +11318,7 @@ describe('createAcpSessionBridge', () => {
     await bridge.shutdown();
   });
 
+  // 【補足】保留中のループ終端の後に新しいターン内容がジャーナルされた場合、キュー終端による折り畳み（fold）の前に古いエラーが置き換えられることを、内容の種類ごとに検証する。
   it.each([
     ['agent_message_chunk', undefined, false],
     [
@@ -10559,6 +11351,12 @@ describe('createAcpSessionBridge', () => {
     // error before the fold erases it — otherwise the refresh-append would
     // re-place the stale loop error AFTER the newer automatic content, the
     // exact misplacement the guard exists to prevent.
+    //
+    // 日本語
+    // キューの終端はバス上のターン境界である: それを取り込むとライブジャーナルが折り畳まれ（fold）、リセットされる。
+    // 保留中のループ終端の後に新しいターン内容がジャーナルされていた場合、その内容が、折り畳みで消される前に
+    // 古いエラーを置き換える — さもないと更新時の追記が、古いループエラーを新しい自動内容の「後」に置き直してしまう。
+    // これこそがガードが防ぐために存在する配置の誤りである。
     let promptCalls = 0;
     const heldTurn = deferred<PromptResponse>();
     let releaseCancel!: () => void;
@@ -10604,6 +11402,9 @@ describe('createAcpSessionBridge', () => {
     });
     // One consumer for both waypoints: two loops over the same iterator
     // would race for each event and starve one of the waits.
+    //
+    // 日本語
+    // 両方の通過点を 1 つの消費者で待つ: 同じイテレーターに対して 2 つのループを回すと、各イベントを奪い合い、片方の待ちが飢餓状態になる。
     const sawContentThenQueuedTerminal = (async () => {
       let sawContent = false;
       for await (const event of iter) {
@@ -10670,6 +11471,9 @@ describe('createAcpSessionBridge', () => {
 
     // The queued terminal folds this update, even when it came from an
     // out-of-turn /send receipt.
+    //
+    // 日本語
+    // キューの終端は、ターン外の /send の受領から来た更新であっても、それを折り畳む。
     await handle.agentConnection.sessionUpdate({
       sessionId: session.sessionId,
       update: {
@@ -10711,6 +11515,7 @@ describe('createAcpSessionBridge', () => {
     await sawContentThenQueuedTerminal;
     await assertRefresh();
     // The session summary still carries the active turn's failure.
+    // セッション概要は、実行中ターンの失敗をまだ保持している。
     expect(bridge.getSessionSummary(session.sessionId).turnError).toMatchObject(
       { code: 'LOOP_DETECTED' },
     );
@@ -10720,10 +11525,15 @@ describe('createAcpSessionBridge', () => {
     await bridge.shutdown();
   }
 
+  // 【補足】その後に対話的なターンが成功したら、更新時に古いターンエラーを落とすことを検証する。
   it('drops the turn error on refresh after a subsequent successful interactive turn', async () => {
     // Loop reject, then a successful prompt, then refresh: the newer turn's
     // terminal supersedes the pending append, so the stale loop error must
     // not reappear after the newer turn's content.
+    //
+    // 日本語
+    // ループで reject、その後プロンプトが成功、そして更新: 新しいターンの終端が保留中の追記を置き換えるので、
+    // 古いループエラーが新しいターンの内容の後に再出現してはならない。
     let promptCalls = 0;
     const handle = makeChannel({
       promptImpl: () => {
@@ -10802,6 +11612,7 @@ describe('createAcpSessionBridge', () => {
     await bridge.shutdown();
   });
 
+  // 【補足】新しい自動ターンの内容の後では、更新時に古いターンエラーを落とすことを検証する。
   it('drops the stale turn error on refresh after newer automatic-turn content', async () => {
     const handle = makeChannel({
       promptImpl: () => {
@@ -10851,6 +11662,10 @@ describe('createAcpSessionBridge', () => {
     // An automatic turn (cron/background notification) runs after the loop
     // error without an interactive dispatch: its content is journaled via
     // the ordinary session/update fan-in.
+    //
+    // 日本語
+    // 自動ターン（cron／バックグラウンド通知）は、対話的な送出なしにループエラーの後で実行される: その内容は
+    // 通常の session/update の集約（fan-in）を通じてジャーナルされる。
     const abort = new AbortController();
     const iter = bridge.subscribeEvents(session.sessionId, {
       signal: abort.signal,
@@ -10886,6 +11701,10 @@ describe('createAcpSessionBridge', () => {
     const compactedReplay = refreshed.compactedReplay ?? [];
     // The retained event must BE the persisted-page event — a stale branch
     // that rebuilds the replay from anything else ships green without this.
+    //
+    // 日本語
+    // 保持されたイベントは永続化ページのイベント「そのもの」でなければならない — 他の何かからリプレイを
+    // 再構築する古い分岐は、これがないと緑のまま出荷されてしまう。
     expect(compactedReplay[0]).toMatchObject({
       type: 'session_update',
       data: expect.objectContaining({
@@ -10901,6 +11720,7 @@ describe('createAcpSessionBridge', () => {
     await bridge.shutdown();
   });
 
+  // 【補足】アタッチ済み load の更新時に、空の永続化ページを読み飛ばすことを検証する。
   it('skips empty persisted pages when refreshing an attached load', async () => {
     const handle = makeChannel({
       loadSessionImpl: () => ({}),
@@ -10977,6 +11797,7 @@ describe('createAcpSessionBridge', () => {
     await bridge.shutdown();
   });
 
+  // 【補足】空ページのカーソルが繰り返されたら、ライブリプレイにフォールバックすることを検証する（無限ループ防止）。
   it('falls back to live replay when an empty-page cursor repeats', async () => {
     const handle = makeChannel({
       loadSessionImpl: () => ({
@@ -11027,6 +11848,7 @@ describe('createAcpSessionBridge', () => {
     await bridge.shutdown();
   });
 
+  // 【補足】カーソルが一意でも、空の永続化ページの連続には上限があることを検証する。
   it('bounds empty persisted pages with unique cursors', async () => {
     let cursor = 0;
     const handle = makeChannel({
@@ -11078,6 +11900,7 @@ describe('createAcpSessionBridge', () => {
     await bridge.shutdown();
   });
 
+  // 【補足】上限付き更新から partial と replayError を伝播することを検証する。
   it('propagates partial and replayError from a bounded refresh', async () => {
     const handle = makeChannel({
       loadSessionImpl: () => ({
@@ -11143,6 +11966,7 @@ describe('createAcpSessionBridge', () => {
     await bridge.shutdown();
   });
 
+  // 【補足】上限付き更新が不安定なままなら、ライブリプレイにフォールバックすることを検証する。
   it('falls back to the live replay when a bounded refresh stays unstable', async () => {
     let update = 0;
     const handle = makeChannel({
@@ -11214,6 +12038,7 @@ describe('createAcpSessionBridge', () => {
     await bridge.shutdown();
   });
 
+  // 【補足】上限付き更新の読み取りが失敗したら、ライブリプレイにフォールバックすることを検証する。
   it('falls back to the live replay when a bounded refresh read fails', async () => {
     const handle = makeChannel({
       loadSessionImpl: () => ({
@@ -11260,6 +12085,7 @@ describe('createAcpSessionBridge', () => {
     await bridge.shutdown();
   });
 
+  // 【補足】上限付き更新がチャネルの後始末と重なっても、session_closing を保持することを検証する。
   it('preserves session_closing when bounded refresh overlaps channel teardown', async () => {
     const transcriptPage = deferred<Record<string, unknown>>();
     const closeResult = deferred<Record<string, unknown>>();
@@ -11329,6 +12155,7 @@ describe('createAcpSessionBridge', () => {
     await bridge.shutdown();
   });
 
+  // 【補足】スナップショットがない場合、response モードの load リプレイから成果物を復元することを検証する。
   it('restores artifacts from response-mode load replay when no snapshot is available', async () => {
     const handles: ChannelHandle[] = [];
     const factory: ChannelFactory = async () => {
@@ -11396,6 +12223,7 @@ describe('createAcpSessionBridge', () => {
     await bridge.shutdown();
   });
 
+  // 【補足】response モードの load リプレイに上限を設け、history_truncated マーカーを出すことを検証する。
   it('bounds response-mode load replay and emits a history_truncated marker', async () => {
     const factory: ChannelFactory = async () =>
       makeChannel({
@@ -11450,6 +12278,7 @@ describe('createAcpSessionBridge', () => {
     await bridge.shutdown();
   });
 
+  // 【補足】キュー内の複数プロンプトにまたがるライブジャーナルのマーカーが、実行中のプロンプトに帰属されることを検証する。
   it('attributes live journal markers across queued prompts to the active prompt', async () => {
     const firstPromptGate = deferred<void>();
     const secondPromptGate = deferred<void>();
@@ -11559,11 +12388,16 @@ describe('createAcpSessionBridge', () => {
     await bridge.shutdown();
   });
 
+  // 【補足】既定の full リプレイを変えずに、summary 形式のライブリプレイを選択できることを検証する。
   it('selects summary live replay without changing the default full replay', async () => {
     const handle = makeChannel({
       // Fail the transcript page fetch deterministically so the summary
       // projection below rides the in-memory replay fallback no matter how
       // the fake's default ext-method response shape evolves.
+      //
+      // 日本語
+      // トランスクリプトページの取得を決定的に失敗させ、偽エージェントの既定の ext-method 応答の形が今後どう変わっても、
+      // 下の summary 射影がメモリ上のリプレイのフォールバックを通るようにする。
       extMethodImpl: (method) => {
         if (method === SERVE_STATUS_EXT_METHODS.sessionTranscript) {
           throw new Error('transcript unavailable');
@@ -11641,7 +12475,11 @@ describe('createAcpSessionBridge', () => {
     await bridge.shutdown();
   });
 
+  // 【補足】適応的なライブジャーナル増加プール: セッションのジャーナル（再生用イベント履歴）が上限を超えたとき、
+  // すぐ切り詰める（古いイベントを追い出す）のではなく、デーモン全体で共有する増加プールから上限の倍増を
+  // 許可（grant）する仕組みのテスト群。プールの残量はセッション間・ブリッジ間で共有して計上される。
   describe('adaptive live-journal growth pool', () => {
+    // 【補足】上限を超えたセッションが、切り詰めではなくプールから上限を増やすことを検証する。
     it('grows a breaching session from the pool instead of truncating', async () => {
       const gate = deferred<void>();
       const handle = makeChannel({
@@ -11693,6 +12531,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】1 つの暴走ターンに対して、倍増の許可を繰り返し与え続けることを検証する。
     it('keeps granting across repeated doublings for one runaway turn', async () => {
       // The production failure truncated 230,123 of 247,413 events; the
       // three-event breach above exercises one tiny grant. Forty events
@@ -11700,6 +12539,12 @@ describe('createAcpSessionBridge', () => {
       // 32 -> 64 entries) before the caps alone retain them, so an
       // integration that stopped granting — or stopped propagating the
       // grown caps — after the first doubling fails here.
+      //
+      // 日本語
+      // 本番の障害では 247,413 件中 230,123 件のイベントが切り詰められた。上の 3 イベントの超過は小さな許可を
+      // 1 回試すだけである。基準 2 エントリで 40 イベントを保持するには、上限だけで保持できるようになるまで
+      // 5 回の許可（2 → 4 → 8 → 16 → 32 → 64 エントリ）が必要なので、最初の倍増の後に許可をやめる —
+      // あるいは増えた上限の伝播をやめる — 統合はここで失敗する。
       const gate = deferred<void>();
       const handle = makeChannel({
         promptImpl: async () => {
@@ -11748,6 +12593,9 @@ describe('createAcpSessionBridge', () => {
       // The effective limits grew through every doubling up to the hard
       // cap; a regression that grants once and then stops propagating
       // caps would leave these at an intermediate value.
+      //
+      // 日本語
+      // 実効上限はハード上限まで倍増のたびに増えていった。1 回許可しただけで上限の伝播をやめる退行があれば、これらは中間値のままになる。
       const status = bridge.getDaemonStatusSnapshot();
       expect(status.sessions[0]?.maxJournalBytes).toBe(
         JOURNAL_GROWTH_HARD_CAP_BYTES,
@@ -11759,11 +12607,17 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】1 つ目のセッションがプールを使い切ったら、2 つ目のセッションの増加は拒否されることを検証する。
     it('refuses growth for a second session once the first consumes the pool', async () => {
       // Cross-session accounting is the pool's reason to exist: growth
       // granted to one session must shrink the headroom every other live
       // session sees. A pool equal to the baseline byte cap is fully
       // consumed by the first session's first doubling.
+      //
+      // 日本語
+      // セッション間の計上こそがプールの存在理由である: 1 つのセッションに許可した増加は、他のすべての稼働中セッションが
+      // 見る余裕（headroom）を縮めなければならない。基準のバイト上限と同じ大きさのプールは、1 つ目のセッションの
+      // 最初の倍増で完全に消費される。
       const gates = new Map<
         string,
         { promise: Promise<void>; resolve: (value: void) => void }
@@ -11779,6 +12633,9 @@ describe('createAcpSessionBridge', () => {
         channelFactory: async () => handle.channel,
         // 'thread' scope: each spawn creates its own session (the default
         // 'single' scope would attach the second spawn to the first).
+        //
+        // 日本語
+        // 'thread' スコープ: spawn ごとに独自のセッションを作る（既定の 'single' スコープだと、2 回目の spawn は 1 回目のセッションにアタッチしてしまう）。
         sessionScope: 'thread',
         maxJournalEvents: 2,
         maxJournalBytes: 8 * 1024 * 1024,
@@ -11841,6 +12698,9 @@ describe('createAcpSessionBridge', () => {
       ).toBeUndefined();
       // Positive content pin: the marker-absence check also passes on an
       // empty journal, which would skip the grown session entirely.
+      //
+      // 日本語
+      // 内容の積極的な固定: マーカーがないことのチェックは空のジャーナルでも通ってしまい、増加したセッションの検証を丸ごと素通りしかねない。
       for (const text of ['a-1', 'a-2', 'a-3']) {
         expect(JSON.stringify(firstSnap.liveJournal)).toContain(text);
       }
@@ -11857,6 +12717,9 @@ describe('createAcpSessionBridge', () => {
       ).toMatchObject({ data: { scope: 'live_journal' } });
       // Pin the retained window too: marker presence alone also passes on
       // an over-eviction that drops one extra entry.
+      //
+      // 日本語
+      // 保持されたウィンドウも固定する: マーカーの存在だけだと、余分に 1 エントリ追い出しすぎた場合も通ってしまう。
       expect(JSON.stringify(secondSnap.liveJournal)).toContain('b-2');
       expect(JSON.stringify(secondSnap.liveJournal)).toContain('b-3');
 
@@ -11867,11 +12730,16 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】復元途中のセッションにも、登録前に許可された増加が計上されることを検証する。
     it('charges a mid-restore session for growth granted before registration', async () => {
       // During a restore the bus exists in pendingRestoreEvents but the
       // session is not registered in byId yet; a second breach before
       // registration completes must still see the first grant charged
       // against the pool, or the pool is over-granted.
+      //
+      // 日本語
+      // 復元中、バスは pendingRestoreEvents には存在するが、セッションはまだ byId に登録されていない。登録完了前に
+      // 2 回目の超過が起きても、最初の許可がプールに計上されているのが見えなければならない。さもないとプールが過剰に許可される。
       const load = deferred<LoadSessionResponse>();
       const handle = makeChannel({ loadSessionImpl: () => load.promise });
       const bridge = makeBridge({
@@ -11891,6 +12759,9 @@ describe('createAcpSessionBridge', () => {
 
       // First breach doubles the caps (consuming the 8 MiB pool); the
       // second breach must observe the grown cap and be refused.
+      //
+      // 日本語
+      // 最初の超過で上限が倍増する（8 MiB のプールを消費）。2 回目の超過は増えた上限を見て拒否されなければならない。
       for (const text of ['r-1', 'r-2', 'r-3', 'r-4', 'r-5']) {
         await handle.agentConnection.sessionUpdate({
           sessionId: 'restore-twice',
@@ -11914,6 +12785,9 @@ describe('createAcpSessionBridge', () => {
       ).toMatchObject({ data: { scope: 'live_journal' } });
       // Pin the retained window too: marker presence alone also passes on
       // an over-eviction that drops one extra entry.
+      //
+      // 日本語
+      // 保持されたウィンドウも固定する: マーカーの存在だけだと、余分に 1 エントリ追い出しすぎた場合も通ってしまう。
       expect(JSON.stringify(snap.liveJournal)).toContain('r-2');
       expect(JSON.stringify(snap.liveJournal)).toContain('r-3');
       expect(JSON.stringify(snap.liveJournal)).toContain('r-4');
@@ -11922,6 +12796,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】復元途中のセッションが失敗したら、許可された増加をプールへ返すことを検証する。
     it('releases granted growth when the mid-restore session fails', async () => {
       // Mid-restore growth accounting is covered elsewhere only on the
       // restore-success exit. A restore that FAILs after its pending bus
@@ -11929,6 +12804,11 @@ describe('createAcpSessionBridge', () => {
       // failure-path cleanup deletes the pending bus, so a sibling session
       // breaching afterwards grows from the returned headroom instead of
       // truncating against a phantom grant.
+      //
+      // 日本語
+      // 復元途中の増加の計上は、他の箇所では復元成功時の出口でしか検証されていない。保留中のバスが増加した後に復元が
+      // 「失敗」した場合、その死んだ上限はプールの計上から外れなければならない: 失敗経路の後始末が保留中のバスを
+      // 削除するので、その後に超過した兄弟セッションは、幻の許可に対して切り詰めるのではなく、返された余裕から増加する。
       const handles: ChannelHandle[] = [];
       const load = deferred<LoadSessionResponse>();
       const gate = deferred<void>();
@@ -11936,6 +12816,9 @@ describe('createAcpSessionBridge', () => {
         const h = makeChannel({
           // Route by id: the failing restore holds its deferred promise;
           // the later snapshot load for the sibling session resolves.
+          //
+          // 日本語
+          // ID で振り分ける: 失敗する復元は deferred の Promise を保持し、兄弟セッションのための後のスナップショット load は解決する。
           loadSessionImpl: (p) =>
             p.sessionId === 'restore-fails' ? load.promise : {},
           promptImpl: async () => {
@@ -11963,6 +12846,7 @@ describe('createAcpSessionBridge', () => {
       });
 
       // Breach the pending bus so it grows (consuming the whole pool).
+      // 保留中のバスを超過させて増加させる（プール全体を消費）。
       for (const text of ['f-1', 'f-2', 'f-3']) {
         await handles[0]!.agentConnection.sessionUpdate({
           sessionId: 'restore-fails',
@@ -11974,10 +12858,12 @@ describe('createAcpSessionBridge', () => {
       }
 
       // Fail the restore; its grown cap must leave the pool accounting.
+      // 復元を失敗させる。その増えた上限はプールの計上から外れなければならない。
       load.reject(new Error('restore failed'));
       await expect(restore).rejects.toThrow();
 
       // A sibling session breaching now receives the returned headroom.
+      // 今超過した兄弟セッションは、返された余裕を受け取る。
       const second = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
       const secondPrompt = bridge.sendPrompt(
         second.sessionId,
@@ -12019,11 +12905,17 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】並行して実行中の複数の復元が、共有プールに対して計上されることを検証する。
     it('accounts concurrent in-flight restores against the shared pool', async () => {
       // Two concurrent restores for different session ids hold buses in
       // pendingRestoreEvents (not yet in byId); each ask must charge the
       // other restore's already-granted growth, or both see the full pool
       // as available and the pool is over-granted.
+      //
+      // 日本語
+      // 異なるセッション ID に対する 2 つの並行復元は、pendingRestoreEvents にバスを保持する（まだ byId にはない）。
+      // 各要求は、もう一方の復元に既に許可された増加を計上しなければならない。さもないと双方がプール全体を
+      // 利用可能と見て、プールが過剰に許可される。
       const loadA = deferred<LoadSessionResponse>();
       const loadB = deferred<LoadSessionResponse>();
       const handle = makeChannel({
@@ -12051,6 +12943,9 @@ describe('createAcpSessionBridge', () => {
 
       // Breach A's journal mid-restore: the pool (one baseline's worth)
       // fully funds A's doubling.
+      //
+      // 日本語
+      // 復元途中に A のジャーナルを超過させる: プール（基準 1 つ分）が A の倍増を全額まかなう。
       for (const text of ['a-1', 'a-2', 'a-3']) {
         await handle.agentConnection.sessionUpdate({
           sessionId: 'restore-a',
@@ -12062,6 +12957,9 @@ describe('createAcpSessionBridge', () => {
       }
       // Breach B's journal: with A's in-flight restore accounted, no
       // headroom remains and B falls back to eviction.
+      //
+      // 日本語
+      // B のジャーナルを超過させる: A の実行中の復元が計上されているので余裕は残っておらず、B は追い出しにフォールバックする。
       for (const text of ['b-1', 'b-2', 'b-3']) {
         await handle.agentConnection.sessionUpdate({
           sessionId: 'restore-b',
@@ -12086,6 +12984,9 @@ describe('createAcpSessionBridge', () => {
       ).toBeUndefined();
       // Positive content pin: the marker-absence check also passes on an
       // empty journal, which would skip the grown session entirely.
+      //
+      // 日本語
+      // 内容の積極的な固定: マーカーがないことのチェックは空のジャーナルでも通ってしまい、増加したセッションの検証を丸ごと素通りしかねない。
       for (const text of ['a-1', 'a-2', 'a-3']) {
         expect(JSON.stringify(snapA.liveJournal)).toContain(text);
       }
@@ -12100,16 +13001,24 @@ describe('createAcpSessionBridge', () => {
       ).toMatchObject({ data: { scope: 'live_journal' } });
       // Pin the retained window too: marker presence alone also passes on
       // an over-eviction that drops one extra entry.
+      //
+      // 日本語
+      // 保持されたウィンドウも固定する: マーカーの存在だけだと、余分に 1 エントリ追い出しすぎた場合も通ってしまう。
       expect(JSON.stringify(snapB.liveJournal)).toContain('b-2');
       expect(JSON.stringify(snapB.liveJournal)).toContain('b-3');
 
       await bridge.shutdown();
     });
 
+    // 【補足】増加したセッションをクローズすると、許可されていた余裕がプールに戻ることを検証する。
     it('returns granted headroom to the pool when the grown session is closed', async () => {
       // The accounting is stateless — current caps are read from byId on
       // each ask — so once a grown session is closed, another session can
       // grow into the returned headroom.
+      //
+      // 日本語
+      // 計上はステートレスである — 現在の上限は要求のたびに byId から読む — ので、増加したセッションが
+      // クローズされれば、別のセッションが返された余裕の分だけ増加できる。
       const gates = new Map<
         string,
         { promise: Promise<void>; resolve: (value: void) => void }
@@ -12155,6 +13064,9 @@ describe('createAcpSessionBridge', () => {
       await firstPrompt;
       // The first session's doubling consumed the whole pool; closing it
       // returns the headroom.
+      //
+      // 日本語
+      // 最初のセッションの倍増がプール全体を消費した。それをクローズすると余裕が返される。
       await bridge.closeSession(first.sessionId);
 
       const second = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
@@ -12190,6 +13102,10 @@ describe('createAcpSessionBridge', () => {
       // Positively pin that session 2 breached and grew from the returned
       // headroom: the negative marker check also passes on an empty
       // journal, which would skip the returned-headroom path entirely.
+      //
+      // 日本語
+      // セッション 2 が超過し、返された余裕から増加したことを積極的に固定する: マーカーの否定チェックは空のジャーナルでも
+      // 通ってしまい、余裕の返却経路を丸ごと素通りしかねない。
       for (const text of ['b-1', 'b-2', 'b-3']) {
         expect(JSON.stringify(snap.liveJournal)).toContain(text);
       }
@@ -12199,6 +13115,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】デーモン状態のスナップショットに、増加プールと増加後の上限が報告されることを検証する。
     it('reports the growth pool and grown caps on the daemon status snapshot', async () => {
       const gate = deferred<void>();
       const handle = makeChannel({
@@ -12260,12 +13177,18 @@ describe('createAcpSessionBridge', () => {
     });
   });
 
+  // 【補足】デーモン全体で 1 つのプールを共有する複数ブリッジ間で、増加が計上されることを検証する。
   it('accounts growth across bridges sharing one daemon-wide pool', async () => {
     // `runQwenServe` wires every bridge to ONE aggregate: a shared
     // provider set plus one aggregator handed to each bridge. Two
     // sibling workspaces breaching concurrently must therefore share a
     // single pool — the first growth exhausts it and the second bridge
     // truncates, where per-bridge pools would have funded both.
+    //
+    // 日本語
+    // `runQwenServe` はすべてのブリッジを 1 つの集約に配線する: 共有のプロバイダー集合と、各ブリッジに渡される
+    // 1 つのアグリゲーター。したがって、同時に超過した 2 つの兄弟ワークスペースは 1 つのプールを共有しなければならない
+    // — 最初の増加でプールが尽き、2 つ目のブリッジは切り詰める。ブリッジごとのプールなら両方がまかなわれてしまっていた。
     const {
       providers,
       journalGrowthSessionLimits,
@@ -12291,6 +13214,10 @@ describe('createAcpSessionBridge', () => {
     // A distinct agent-side id prefix keeps the two sessions' gates
     // apart — the default prefix would synthesize the same
     // `sess:<cwd>` id on both channels.
+    //
+    // 日本語
+    // エージェント側の ID 接頭辞を別にして、2 つのセッションのゲートを分離する — 既定の接頭辞だと、両方のチャネルで
+    // 同じ `sess:<cwd>` ID が合成されてしまう。
     const handleB = makeChannel({
       promptImpl: heldPromptImpl,
       sessionIdPrefix: 'sess-b',
@@ -12350,6 +13277,9 @@ describe('createAcpSessionBridge', () => {
 
     // A's doubling consumed the whole shared pool; B's breach must see
     // A's grown cap through the aggregator and fall back to eviction.
+    //
+    // 日本語
+    // A の倍増が共有プール全体を消費した。B の超過は、アグリゲーターを通じて A の増えた上限を見て、追い出しにフォールバックしなければならない。
     const snapA = await bridgeA.loadSession({
       sessionId: sessionA.sessionId,
       workspaceCwd: WS_A,
@@ -12360,6 +13290,9 @@ describe('createAcpSessionBridge', () => {
     ).toBeUndefined();
     // Positive content pin: the marker-absence check also passes on an
     // empty journal, which would skip the grown session entirely.
+    //
+    // 日本語
+    // 内容の積極的な固定: マーカーがないことのチェックは空のジャーナルでも通ってしまい、増加したセッションの検証を丸ごと素通りしかねない。
     for (const text of ['a-1', 'a-2', 'a-3']) {
       expect(JSON.stringify(snapA.liveJournal)).toContain(text);
     }
@@ -12374,6 +13307,9 @@ describe('createAcpSessionBridge', () => {
     ).toMatchObject({ data: { scope: 'live_journal' } });
     // Pin the retained window too: marker presence alone also passes on an
     // over-eviction that drops one extra entry.
+    //
+    // 日本語
+    // 保持されたウィンドウも固定する: マーカーの存在だけだと、余分に 1 エントリ追い出しすぎた場合も通ってしまう。
     expect(JSON.stringify(snapB.liveJournal)).toContain('b-2');
     expect(JSON.stringify(snapB.liveJournal)).toContain('b-3');
 
@@ -12383,6 +13319,9 @@ describe('createAcpSessionBridge', () => {
     await promptB;
     // The shared view carries the grown cap from A's doubling (the whole
     // pool) plus B's untouched baseline, each with its own baseline.
+    //
+    // 日本語
+    // 共有ビューには、A の倍増による増えた上限（プール全体）と、手つかずの B の基準値が、それぞれの基準値とともに載っている。
     expect(journalGrowthSessionLimits()).toEqual([
       { limitBytes: 16 * 1024 * 1024, baselineBytes: 8 * 1024 * 1024 },
       { limitBytes: 8 * 1024 * 1024, baselineBytes: 8 * 1024 * 1024 },
@@ -12390,6 +13329,10 @@ describe('createAcpSessionBridge', () => {
     await bridgeA.shutdown();
     // A shut-down bridge's provider must leave the daemon-wide aggregator:
     // left registered it keeps reporting (and leaks) until daemon restart.
+    //
+    // 日本語
+    // シャットダウンしたブリッジのプロバイダーは、デーモン全体のアグリゲーターから外れなければならない:
+    // 登録されたままだと、デーモンの再起動まで報告し続ける（そしてリークする）。
     expect(providers.size).toBe(1);
     expect(journalGrowthSessionLimits()).toEqual([
       { limitBytes: 8 * 1024 * 1024, baselineBytes: 8 * 1024 * 1024 },
@@ -12399,12 +13342,18 @@ describe('createAcpSessionBridge', () => {
     expect(journalGrowthSessionLimits()).toEqual([]);
   }, 15_000);
 
+  // 【補足】手つかずの兄弟ブリッジの基準値を、共有プールへの増加として誤って計上しないことを検証する。
   it('does not mischarge an untouched sibling baseline against the shared pool', async () => {
     // Bridges sharing one pool may run different baselines. A session on
     // the 16 MiB-baseline bridge sitting AT its baseline has not grown;
     // the 8 MiB-baseline bridge's policy must not read it as 8 MiB of
     // granted growth — that would exhaust the pool while it is unused
     // and refuse every grant.
+    //
+    // 日本語
+    // 1 つのプールを共有するブリッジは、異なる基準値で動いていることがある。16 MiB 基準のブリッジ上で基準値ちょうどに
+    // あるセッションは増加していない。8 MiB 基準のブリッジのポリシーは、それを 8 MiB 分の許可済み増加と読んではならない
+    // — そう読むと、使われていないのにプールが尽き、すべての許可を拒否してしまう。
     const { journalGrowthSessionLimits, registerJournalGrowthSessionLimits } =
       makeGrowthAggregator();
     const sharedGrowthOpts = {
@@ -12425,6 +13374,10 @@ describe('createAcpSessionBridge', () => {
     // A distinct agent-side id prefix keeps the two sessions' gates
     // apart — the default prefix would synthesize the same
     // `sess:<cwd>` id on both channels.
+    //
+    // 日本語
+    // エージェント側の ID 接頭辞を別にして、2 つのセッションのゲートを分離する — 既定の接頭辞だと、両方のチャネルで
+    // 同じ `sess:<cwd>` ID が合成されてしまう。
     const handleB = makeChannel({
       promptImpl: heldPromptImpl,
       sessionIdPrefix: 'sess-b',
@@ -12432,6 +13385,10 @@ describe('createAcpSessionBridge', () => {
     // A breaches at a two-entry / 8 MiB baseline; B runs a 16 MiB
     // baseline and never breaches, so its session stays exactly at its
     // own baseline.
+    //
+    // 日本語
+    // A は 2 エントリ／8 MiB の基準で超過する。B は 16 MiB の基準で動き、一度も超過しないので、そのセッションは
+    // 自身の基準値ちょうどにとどまる。
     const bridgeA = makeBridge({
       channelFactory: async () => handleA.channel,
       maxJournalEvents: 2,
@@ -12491,6 +13448,9 @@ describe('createAcpSessionBridge', () => {
 
     // B's untouched 16 MiB baseline is not growth: A's breach must still
     // receive the full pool and retain all three events.
+    //
+    // 日本語
+    // B の手つかずの 16 MiB 基準は増加ではない: A の超過は引き続きプール全体を受け取り、3 つのイベントすべてを保持しなければならない。
     const snapA = await bridgeA.loadSession({
       sessionId: sessionA.sessionId,
       workspaceCwd: WS_A,
@@ -12511,6 +13471,7 @@ describe('createAcpSessionBridge', () => {
     await bridgeB.shutdown();
   }, 15_000);
 
+  // 【補足】切り詰めマーカーに recordId がない場合、トランスクリプトから historyAnchorRecordId を補充することを検証する。
   it('backfills historyAnchorRecordId from the transcript when the truncation marker carries no recordId', async () => {
     // Live-session regression: recordId is only stamped during replay of
     // the persisted transcript, never on the live stream. A seeded replay
@@ -12518,6 +13479,12 @@ describe('createAcpSessionBridge', () => {
     // anchor; an attach that falls back to the in-memory snapshot (no
     // historyPageSize) must then backfill `historyAnchorRecordId` from
     // the persisted transcript so the client can still page backward.
+    //
+    // 日本語
+    // 稼働中セッションでの退行: recordId は永続化トランスクリプトのリプレイ中にだけ付与され、ライブストリームには
+    // 決して付かない。recordId を持たないイベントでシードされたリプレイは、アンカーのない切り詰めマーカーを生む。
+    // メモリ上のスナップショットにフォールバックするアタッチ（historyPageSize なし）は、クライアントがそれでも後方に
+    // ページングできるよう、永続化トランスクリプトから `historyAnchorRecordId` を補充しなければならない。
     let transcriptCalls = 0;
     const factory: ChannelFactory = async () =>
       makeChannel({
@@ -12550,6 +13517,10 @@ describe('createAcpSessionBridge', () => {
             // must return the OLDEST recordId (first hit), not the
             // newest — a conservative anchor that cannot re-fetch
             // records the client already displays.
+            //
+            // 日本語
+            // 2 レコードのページ（時系列の昇順）: 補充は最新ではなく最も「古い」recordId（最初に見つかったもの）を
+            // 返さなければならない — クライアントが既に表示しているレコードを再取得しない、保守的なアンカーである。
             events: [
               {
                 v: 1,
@@ -12581,6 +13552,9 @@ describe('createAcpSessionBridge', () => {
 
     // First load seeds the in-memory snapshot. The seeded updates carry
     // no recordId, so the truncation marker has none either.
+    //
+    // 日本語
+    // 最初の load がメモリ上のスナップショットをシードする。シードされた更新は recordId を持たないので、切り詰めマーカーも持たない。
     const loaded = await bridge.loadSession({
       sessionId: 'anchor-backfill',
       workspaceCwd: WS_A,
@@ -12592,6 +13566,9 @@ describe('createAcpSessionBridge', () => {
 
     // Attach WITHOUT historyPageSize → in-memory snapshot path → marker
     // still has no recordId → daemon backfills from the transcript.
+    //
+    // 日本語
+    // historyPageSize「なし」でアタッチ → メモリ上のスナップショット経路 → マーカーはまだ recordId を持たない → デーモンがトランスクリプトから補充する。
     const attached = await bridge.loadSession({
       sessionId: loaded.sessionId,
       workspaceCwd: WS_A,
@@ -12604,10 +13581,15 @@ describe('createAcpSessionBridge', () => {
     await bridge.shutdown();
   });
 
+  // 【補足】切り詰めマーカーが既に recordId を持つ場合は、トランスクリプトからの補充を行わないことを検証する。
   it('skips transcript backfill when the truncation marker already carries a recordId', async () => {
     // When the compaction engine stamps a recordId on the marker (e.g.
     // a prior turn boundary was ingested then evicted), the backfill
     // must not fire — the client can anchor on the marker directly.
+    //
+    // 日本語
+    // 圧縮エンジンがマーカーに recordId を付与した場合（例: 以前のターン境界が取り込まれた後に追い出された）、
+    // 補充は発動してはならない — クライアントはマーカーを直接アンカーにできる。
     let transcriptCalls = 0;
     const factory: ChannelFactory = async () =>
       makeChannel({
@@ -12654,6 +13636,7 @@ describe('createAcpSessionBridge', () => {
       historyPageSize: 100,
     });
     // The seeded recordId survives on the marker via the pre-scan.
+    // シードされた recordId は、事前走査によってマーカー上に残る。
     expect(loaded.compactedReplay?.[0]?.type).toBe('history_truncated');
     expect(loaded.compactedReplay?.[0]?.data).toMatchObject({
       recordId: 'record-seeded',
@@ -12661,6 +13644,9 @@ describe('createAcpSessionBridge', () => {
 
     // Attach WITHOUT historyPageSize → in-memory snapshot path → marker
     // already carries a recordId → no backfill RPC.
+    //
+    // 日本語
+    // historyPageSize「なし」でアタッチ → メモリ上のスナップショット経路 → マーカーは既に recordId を持つ → 補充の RPC は発生しない。
     transcriptCalls = 0;
     const attached = await bridge.loadSession({
       sessionId: loaded.sessionId,
@@ -12674,6 +13660,7 @@ describe('createAcpSessionBridge', () => {
     await bridge.shutdown();
   });
 
+  // 【補足】response モードの load リプレイのペイロードが大きすぎる場合は拒否することを検証する。
   it('rejects oversized response-mode load replay payloads', async () => {
     const factory: ChannelFactory = async () =>
       makeChannel({
@@ -12703,6 +13690,7 @@ describe('createAcpSessionBridge', () => {
     await bridge.shutdown();
   });
 
+  // 【補足】リプレイのシード中に例外が出たら、response モードの復元エントリを削除することを検証する（中途半端な登録を残さない）。
   it('removes a response-mode restore entry if replay seeding throws', async () => {
     const seedSpy = vi
       .spyOn(EventBus.prototype, 'seedReplayEvents')
@@ -12759,6 +13747,7 @@ describe('createAcpSessionBridge', () => {
     }
   });
 
+  // 【補足】response モードの load リプレイが不正な場合、問題のあるインデックスを報告することを検証する。
   it('reports the bad index when response-mode load replay is invalid', async () => {
     const factory: ChannelFactory = async () =>
       makeChannel({
@@ -12789,6 +13778,7 @@ describe('createAcpSessionBridge', () => {
     await bridge.shutdown();
   });
 
+  // 【補足】response モードのリプレイが、復元時にバッファされたイベントより前に並ぶことを検証する。
   it('orders response-mode replay before restore-time buffered events', async () => {
     let capturedConn: AgentSideConnection | undefined;
     const factory: ChannelFactory = async () => {
@@ -12855,6 +13845,7 @@ describe('createAcpSessionBridge', () => {
     await bridge.shutdown();
   });
 
+  // 【補足】復元したセッションが登録されるまで、load のリプレイイベントをバッファすることを検証する。
   it('buffers load replay events until the restored session is registered', async () => {
     let capturedConn: AgentSideConnection | undefined;
     const factory: ChannelFactory = async () => {
@@ -12916,6 +13907,7 @@ describe('createAcpSessionBridge', () => {
     await bridge.shutdown();
   });
 
+  // 【補足】response モードが一括ペイロードを返さなかった場合、ストリームで受け取った load リプレイを維持することを検証する。
   it('keeps streamed load replay if response mode returns no bulk payload', async () => {
     let capturedConn: AgentSideConnection | undefined;
     const factory: ChannelFactory = async () => {
@@ -12966,6 +13958,7 @@ describe('createAcpSessionBridge', () => {
     await bridge.shutdown();
   });
 
+  // 【補足】session/load を呼ばずに、既存の ACP セッションを再開（resume）することを検証する。
   it('resumes an existing ACP session without calling session/load', async () => {
     const handles: ChannelHandle[] = [];
     const factory: ChannelFactory = async () => {
@@ -13011,6 +14004,7 @@ describe('createAcpSessionBridge', () => {
     await bridge.shutdown();
   });
 
+  // 【補足】既に稼働中のセッションへアタッチし、キャッシュされた復元状態を返すことを検証する。
   it('attaches to an already live session and returns the cached restore state', async () => {
     const handles: ChannelHandle[] = [];
     const factory: ChannelFactory = async () => {
@@ -13018,6 +14012,10 @@ describe('createAcpSessionBridge', () => {
         // `_meta` is the permissive escape hatch on the ACP response
         // schema — any record-shaped payload survives the wire. The
         // assertions only need the bridge to forward it intact.
+        //
+        // 日本語
+        // `_meta` は ACP 応答スキーマ上の寛容な抜け道（escape hatch）で、レコード形のペイロードなら何でも通信路を通過する。
+        // アサーションに必要なのは、ブリッジがそれを無傷で転送することだけである。
         loadSessionImpl: () => ({ _meta: { tag: 'restored-foo' } }),
       });
       handles.push(h);
@@ -13038,6 +14036,9 @@ describe('createAcpSessionBridge', () => {
     expect(loaded.state).toEqual({ _meta: { tag: 'restored-foo' } });
     // Late attachers must observe the SAME restore state the original
     // caller saw — `entry.restoreState` is cached at load time.
+    //
+    // 日本語
+    // 遅れてアタッチした呼び出し元も、最初の呼び出し元が見たのと「同じ」復元状態を観測しなければならない — `entry.restoreState` は load 時にキャッシュされる。
     expect(attached).toEqual({
       sessionId: 'persisted-3',
       workspaceCwd: WS_A,
@@ -13056,6 +14057,7 @@ describe('createAcpSessionBridge', () => {
     await bridge.shutdown();
   });
 
+  // 【補足】合流（coalesce）した復元の待機者にも、元の ACP 状態が伝播することを検証する。
   it('propagates the original ACP state to coalesced restore waiters', async () => {
     let releaseLoad: ((value: LoadSessionResponse) => void) | undefined;
     const factory: ChannelFactory = async () =>
@@ -13073,6 +14075,9 @@ describe('createAcpSessionBridge', () => {
     });
     // Wait for the first call to register inFlight before issuing
     // the second.
+    //
+    // 日本語
+    // 2 つ目を発行する前に、最初の呼び出しが inFlight に登録されるのを待つ。
     for (let i = 0; i < 50 && !releaseLoad; i++) {
       await new Promise((r) => setTimeout(r, 10));
     }
@@ -13089,11 +14094,13 @@ describe('createAcpSessionBridge', () => {
     expect(r1.state).toEqual({ _meta: { tag: 'restored-baz' } });
     expect(r2.attached).toBe(true);
     // Coalesced waiter sees the same state, not `{}`.
+    // 合流した待機者は `{}` ではなく同じ状態を見る。
     expect(r2.state).toEqual({ _meta: { tag: 'restored-baz' } });
 
     await bridge.shutdown();
   });
 
+  // 【補足】復元が登録の競合に負けた場合でも、summary リプレイを保持することを検証する。
   it('preserves summary replay when a restore loses the registration race', async () => {
     const load = deferred<LoadSessionResponse>();
     const handle = makeChannel({
@@ -13157,6 +14164,7 @@ describe('createAcpSessionBridge', () => {
     await bridge.shutdown();
   });
 
+  // 【補足】復元が登録の競合に負けた場合でも、成果物スナップショットを埋め込むことを検証する。
   it('embeds the artifact snapshot when a restore loses the registration race', async () => {
     const load = deferred<LoadSessionResponse>();
     const handle = makeChannel({
@@ -13177,6 +14185,7 @@ describe('createAcpSessionBridge', () => {
       expect(handle.agent.loadSessionCalls).toHaveLength(1);
     });
     // Another caller registers the session while the restore is in flight.
+    // 復元の実行中に、別の呼び出し元がセッションを登録する。
     await bridge.spawnOrAttach({
       workspaceCwd: WS_A,
       sessionScope: 'thread',
@@ -13200,6 +14209,9 @@ describe('createAcpSessionBridge', () => {
 
     // The raced attach return must carry the live snapshot, like the fresh
     // restore and warm re-attach returns do.
+    //
+    // 日本語
+    // 競合に負けたアタッチの戻り値も、新規復元やウォームな再アタッチの戻り値と同様に、稼働中のスナップショットを運ばなければならない。
     expect(restored.attached).toBe(true);
     expect(restored.artifacts).toMatchObject([
       { title: 'Raced artifact', url: 'https://example.com/raced' },
@@ -13208,6 +14220,7 @@ describe('createAcpSessionBridge', () => {
     await bridge.shutdown();
   });
 
+  // 【補足】同じ履歴ページを要求する response 復元同士が合流することを検証する。
   it('coalesces response restores with the same history page', async () => {
     const sessionId = '5328e914-58a7-4a31-a966-e32e7fe9ef1a';
     const requestedSessionId = sessionId.toUpperCase();
@@ -13257,6 +14270,7 @@ describe('createAcpSessionBridge', () => {
     await bridge.shutdown();
   });
 
+  // 【補足】不正な response 履歴ページサイズ（0・上限超過・小数）を、復元の前に拒否することを検証する。
   it.each([0, 501, 1.5])(
     'rejects invalid response history page %s before restore',
     async (historyPageSize) => {
@@ -13278,6 +14292,7 @@ describe('createAcpSessionBridge', () => {
     },
   );
 
+  // 【補足】不正なライブリプレイモード（綴り間違い・null など）を、復元の前に拒否することを検証する。
   it.each(['sumary', null, 0, false])(
     'rejects invalid live replay mode %j before restore',
     async (liveReplayMode) => {
@@ -13302,6 +14317,7 @@ describe('createAcpSessionBridge', () => {
     },
   );
 
+  // 【補足】resume でも不正なライブリプレイモードを拒否することを検証する。
   it('rejects an invalid live replay mode on resume', async () => {
     const handle = makeChannel();
     const bridge = makeBridge({ channelFactory: async () => handle.channel });
@@ -13318,6 +14334,7 @@ describe('createAcpSessionBridge', () => {
     await bridge.shutdown();
   });
 
+  // 【補足】ページ指定が異なる復元要求同士は合流させないことを表形式で検証する。
   it.each([
     ['a different explicit page', 500],
     ['an omitted page', undefined],
@@ -13364,6 +14381,7 @@ describe('createAcpSessionBridge', () => {
     },
   );
 
+  // 【補足】ストリーム形式の load を合流させる際は、履歴ページ指定を無視することを検証する。
   it('ignores history pages when coalescing streamed loads', async () => {
     const load = deferred<LoadSessionResponse>();
     const handle = makeChannel({ loadSessionImpl: () => load.promise });
@@ -13394,6 +14412,7 @@ describe('createAcpSessionBridge', () => {
     await bridge.shutdown();
   });
 
+  // 【補足】resume を合流させる際は、履歴ページ指定を無視することを検証する。
   it('ignores history pages when coalescing resumes', async () => {
     const resume = deferred<ResumeSessionResponse>();
     const handle = makeChannel({
@@ -13425,6 +14444,7 @@ describe('createAcpSessionBridge', () => {
     await bridge.shutdown();
   });
 
+  // 【補足】継承履歴の扱い方針が異なる復元要求の合流を拒否することを検証する。
   it('rejects restore coalescing with different inherited-history policies', async () => {
     const load = deferred<LoadSessionResponse>();
     const handle = makeChannel({ loadSessionImpl: () => load.promise });
@@ -13453,6 +14473,7 @@ describe('createAcpSessionBridge', () => {
     await bridge.shutdown();
   });
 
+  // 【補足】互換性のないリプレイモードの load 要求の合流を拒否することを検証する。
   it('rejects coalescing load requests with incompatible replay modes', async () => {
     let releaseLoad: ((value: LoadSessionResponse) => void) | undefined;
     const factory: ChannelFactory = async () =>
@@ -13487,6 +14508,7 @@ describe('createAcpSessionBridge', () => {
     await bridge.shutdown();
   });
 
+  // 【補足】summary の load が、実行中の full 復元に合流できることを検証する（待機者には自分のモードで再射影したリプレイを返す）。
   it.each([undefined, 10])(
     'lets a summary load coalesce onto an in-flight full restore with page size %s',
     async (historyPageSize) => {
@@ -13527,6 +14549,11 @@ describe('createAcpSessionBridge', () => {
       // frames around a burst of nested subagent chunks. The full journal
       // truncates and evicts the early root frame; the summary journal keeps
       // both root frames marker-free.
+      //
+      // 日本語
+      // 実行中の復元のジャーナルを 2 エントリの上限を超えるまであふれさせる: 入れ子のサブエージェントのチャンクの
+      // 連続を、ルートのフレームで挟む。full のジャーナルは切り詰めて最初のルートフレームを追い出し、summary の
+      // ジャーナルはマーカーなしで両方のルートフレームを保持する。
       await handle.agentConnection.sessionUpdate({
         sessionId: 'coalesce-live-replay-mode',
         update: {
@@ -13558,6 +14585,12 @@ describe('createAcpSessionBridge', () => {
       // bridge recomputes the waiter's own-mode replay fields from the
       // registered entry — the owner's projected fields are never reused or
       // filtered down for a waiter of a different mode.
+      //
+      // 日本語
+      // 2 つのジャーナルは上限の圧力下で食い違い得る（それぞれが共有の上限に対して独立に追い出す）。summary の待機者が
+      // 実行中の full 復元を共有できるのは、復元が落ち着いた後にブリッジが、登録済みエントリから待機者自身のモードの
+      // リプレイ項目を再計算するからにほかならない — 所有者の射影済み項目が、別モードの待機者のために再利用されたり
+      // 絞り込まれたりすることは決してない。
       const second = bridge.loadSession({
         sessionId: 'coalesce-live-replay-mode',
         workspaceCwd: WS_A,
@@ -13578,6 +14611,10 @@ describe('createAcpSessionBridge', () => {
       // coalesced summary waiter must NOT inherit it — its re-projected
       // journal retains the root frames, excludes the nested frames, and
       // never truncated.
+      //
+      // 日本語
+      // 所有者の full モードのビューは切り詰めマーカーを持つ。合流した summary の待機者はそれを継承しては「ならない」 —
+      // その再射影されたジャーナルはルートフレームを保持し、入れ子のフレームを除外し、一度も切り詰められていない。
       expect(r1.liveJournal).toContainEqual(
         expect.objectContaining({ type: 'history_truncated' }),
       );
@@ -13595,6 +14632,7 @@ describe('createAcpSessionBridge', () => {
     },
   );
 
+  // 【補足】full の load が、実行中の summary 復元に合流しようとした場合は拒否することを検証する。
   it('rejects a full load joining an in-flight summary restore', async () => {
     const load = deferred<LoadSessionResponse>();
     const handle = makeChannel({ loadSessionImpl: () => load.promise });
@@ -13615,6 +14653,9 @@ describe('createAcpSessionBridge', () => {
 
     // Flood the in-flight restore past the two-entry cap so the owner's
     // response exercises the summary projection on the fresh-restore path.
+    //
+    // 日本語
+    // 実行中の復元を 2 エントリの上限を超えてあふれさせ、所有者の応答が新規復元経路で summary 射影を通るようにする。
     await handle.agentConnection.sessionUpdate({
       sessionId: 'coalesce-live-replay-mode-full-after-summary',
       update: {
@@ -13643,6 +14684,10 @@ describe('createAcpSessionBridge', () => {
     // A full request cannot share the in-flight summary restore — the
     // projection lacks the nested detail the full client expects — so it
     // stays fenced instead of coalescing onto the wrong replay.
+    //
+    // 日本語
+    // full の要求は実行中の summary 復元を共有できない — 射影には full クライアントが期待する入れ子の詳細が
+    // 欠けている — ので、誤ったリプレイに合流させず、締め出したままにする。
     await expect(
       bridge.loadSession({
         sessionId: 'coalesce-live-replay-mode-full-after-summary',
@@ -13657,6 +14702,10 @@ describe('createAcpSessionBridge', () => {
     // The owner's fresh-restore replay fields are projected for its own
     // summary mode: root frames retained, nested frames excluded, and no
     // truncation marker inherited from the full journal.
+    //
+    // 日本語
+    // 所有者の新規復元のリプレイ項目は、所有者自身の summary モードで射影される: ルートフレームは保持され、
+    // 入れ子のフレームは除外され、full ジャーナルの切り詰めマーカーは継承されない。
     expect(owner.liveJournal).not.toContainEqual(
       expect.objectContaining({ type: 'history_truncated' }),
     );
@@ -13676,6 +14725,7 @@ describe('createAcpSessionBridge', () => {
     await bridge.shutdown();
   });
 
+  // 【補足】summary の load が、実行中の summary 復元に合流できることを検証する。
   it('coalesces a summary load onto an in-flight summary restore', async () => {
     const load = deferred<LoadSessionResponse>();
     const handle = makeChannel({ loadSessionImpl: () => load.promise });
@@ -13696,6 +14746,9 @@ describe('createAcpSessionBridge', () => {
 
     // Flood the in-flight restore past the two-entry cap so both responses
     // carry a real summary projection to assert on.
+    //
+    // 日本語
+    // 実行中の復元を 2 エントリの上限を超えてあふれさせ、両方の応答が検証すべき実際の summary 射影を持つようにする。
     await handle.agentConnection.sessionUpdate({
       sessionId: 'coalesce-summary-onto-summary',
       update: {
@@ -13723,6 +14776,9 @@ describe('createAcpSessionBridge', () => {
 
     // Same-mode coalescing: a second summary client shares the in-flight
     // summary restore instead of failing with RestoreInProgressError.
+    //
+    // 日本語
+    // 同一モードの合流: 2 つ目の summary クライアントは、RestoreInProgressError で失敗せずに実行中の summary 復元を共有する。
     const second = bridge.loadSession({
       sessionId: 'coalesce-summary-onto-summary',
       workspaceCwd: WS_A,
@@ -13737,6 +14793,7 @@ describe('createAcpSessionBridge', () => {
     expect(handle.agent.loadSessionCalls).toHaveLength(1);
 
     // Both responses carry the owner's marker-free summary projection.
+    // 両方の応答が、所有者のマーカーなしの summary 射影を持つ。
     for (const restored of [r1, r2]) {
       expect(restored.liveJournal).not.toContainEqual(
         expect.objectContaining({ type: 'history_truncated' }),
@@ -13758,6 +14815,7 @@ describe('createAcpSessionBridge', () => {
     await bridge.shutdown();
   });
 
+  // 【補足】履歴ページを指定して合流した待機者は、自分のリプレイモードで再射影されることを検証する。
   it('re-projects a history-paged coalesced waiter from its own replay mode', async () => {
     const load = deferred<LoadSessionResponse>();
     const handle = makeChannel({
@@ -13765,6 +14823,10 @@ describe('createAcpSessionBridge', () => {
       // Fail the transcript page fetch deterministically so the waiter's
       // recomputation falls back to the in-memory replay — the branch this
       // test fences — instead of depending on the fake's default response.
+      //
+      // 日本語
+      // トランスクリプトページの取得を決定的に失敗させ、待機者の再計算が — 偽エージェントの既定の応答に頼るのではなく —
+      // このテストが守るメモリ上のリプレイへのフォールバック分岐を通るようにする。
       extMethodImpl: (method) => {
         if (method === SERVE_STATUS_EXT_METHODS.sessionTranscript) {
           throw new Error('transcript unavailable');
@@ -13790,6 +14852,9 @@ describe('createAcpSessionBridge', () => {
 
     // Flood the in-flight restore past the two-entry cap so the two modes'
     // projections observably differ.
+    //
+    // 日本語
+    // 実行中の復元を 2 エントリの上限を超えてあふれさせ、2 つのモードの射影が目に見えて異なるようにする。
     await handle.agentConnection.sessionUpdate({
       sessionId: 'coalesce-waiter-history-page',
       update: {
@@ -13828,6 +14893,7 @@ describe('createAcpSessionBridge', () => {
     expect(handle.agent.loadSessionCalls).toHaveLength(1);
 
     // The owner keeps its full-mode replay, truncation marker included.
+    // 所有者は、切り詰めマーカーを含む full モードのリプレイを維持する。
     expect(r1.liveJournal).toContainEqual(
       expect.objectContaining({ type: 'history_truncated' }),
     );
@@ -13835,6 +14901,10 @@ describe('createAcpSessionBridge', () => {
     // The waiter requested a history page, so its recompute takes the
     // refreshedReplayFieldsFor arm; the settle fallback must project with
     // the WAITER's mode, not the owner's.
+    //
+    // 日本語
+    // 待機者は履歴ページを要求したので、その再計算は refreshedReplayFieldsFor の分岐を通る。落ち着いた後の
+    // フォールバックは、所有者ではなく「待機者」のモードで射影しなければならない。
     expect(
       handle.agent.extMethodCalls.some(
         (call) => call.method === SERVE_STATUS_EXT_METHODS.sessionTranscript,
@@ -13859,6 +14929,7 @@ describe('createAcpSessionBridge', () => {
     await bridge.shutdown();
   });
 
+  // 【補足】リプレイ再計算中にチャネルが死んだら、合流した summary の待機者を reject することを検証する。
   it('rejects a coalesced summary waiter when the channel dies during its replay recompute', async () => {
     const load = deferred<LoadSessionResponse>();
     const transcript = deferred<Record<string, unknown>>();
@@ -13866,6 +14937,9 @@ describe('createAcpSessionBridge', () => {
       loadSessionImpl: () => load.promise,
       // Park the waiter's transcript-page fetch on a deferred so the
       // channel can die deterministically mid-await.
+      //
+      // 日本語
+      // 待機者のトランスクリプトページ取得を deferred で止めておき、await の途中でチャネルを決定的に死なせられるようにする。
       extMethodImpl: (method) => {
         if (method === SERVE_STATUS_EXT_METHODS.sessionTranscript) {
           return transcript.promise;
@@ -13890,6 +14964,9 @@ describe('createAcpSessionBridge', () => {
 
     // A summary load with a history page coalesces onto the in-flight full
     // restore; its recompute takes the `refreshedReplayFieldsFor` arm.
+    //
+    // 日本語
+    // 履歴ページを指定した summary の load が実行中の full 復元に合流する。その再計算は `refreshedReplayFieldsFor` の分岐を通る。
     const second = bridge.loadSession({
       sessionId: 'coalesce-waiter-channel-death',
       workspaceCwd: WS_A,
@@ -13906,6 +14983,11 @@ describe('createAcpSessionBridge', () => {
     // out from under it. `refreshedReplayFieldsFor` swallows the fetch
     // failure into the in-memory fallback, so only the post-recompute
     // re-assert can stop the waiter attaching to the torn-down session.
+    //
+    // 日本語
+    // 待機者がトランスクリプト取得で止まったら、その足元でチャネルを kill する。`refreshedReplayFieldsFor` は
+    // 取得失敗を握りつぶしてメモリ上のフォールバックにするので、待機者が破棄済みのセッションにアタッチするのを
+    // 止められるのは、再計算後の再確認だけである。
     await vi.waitFor(() => {
       expect(
         handle.agent.extMethodCalls.some(
@@ -13921,6 +15003,7 @@ describe('createAcpSessionBridge', () => {
     await bridge.shutdown();
   });
 
+  // 【補足】合流した復元の実行中に spawn 所有者が切断して kill しても、セッションが生き残ることを検証する。
   it('survives spawn-owner disconnect kill while a coalesced restore is mid-flight', async () => {
     let releaseLoad: ((value: LoadSessionResponse) => void) | undefined;
     const factory: ChannelFactory = async () =>
@@ -13942,6 +15025,7 @@ describe('createAcpSessionBridge', () => {
     expect(releaseLoad).toBeDefined();
 
     // Second caller coalesces synchronously and reserves the attach.
+    // 2 つ目の呼び出し元は同期的に合流し、アタッチを予約する。
     const second = bridge.loadSession({
       sessionId: 'race-target',
       workspaceCwd: WS_A,
@@ -13956,9 +15040,15 @@ describe('createAcpSessionBridge', () => {
     // `requireZeroAttaches` guard MUST see B's reserved attach and
     // skip the kill, otherwise B observes a 404'd sessionId on its
     // next call.
+    //
+    // 日本語
+    // 最初の呼び出し元が「切断した」— ルートハンドラーが行うのと同じ切断時の後始末を発行して模擬する。
+    // `requireZeroAttaches` のガードは B の予約済みアタッチを見て kill を省略「しなければならない」。さもないと
+    // B は次の呼び出しで 404 になった sessionId を見ることになる。
     await bridge.killSession(r1.sessionId, { requireZeroAttaches: true });
 
     // The session must still be alive for B.
+    // セッションは B のためにまだ生きていなければならない。
     expect(bridge.sessionCount).toBe(1);
     const r2 = await second;
     expect(r2.attached).toBe(true);
@@ -13967,6 +15057,7 @@ describe('createAcpSessionBridge', () => {
     await bridge.shutdown();
   });
 
+  // 【補足】復元が保留中に最後の稼働セッションがいなくなっても、チャネルを kill しないことを検証する。
   it('does not kill the channel when the last live session leaves while a restore is pending', async () => {
     let releaseLoad: ((value: LoadSessionResponse) => void) | undefined;
     const handles: ChannelHandle[] = [];
@@ -13984,6 +15075,9 @@ describe('createAcpSessionBridge', () => {
 
     // Spawn a regular session first, then kick off a slow restore on
     // the same channel.
+    //
+    // 日本語
+    // まず通常のセッションを起動し、それから同じチャネルで遅い復元を開始する。
     const spawned = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
     const restore = bridge.loadSession({
       sessionId: 'pending-restore',
@@ -13996,11 +15090,17 @@ describe('createAcpSessionBridge', () => {
 
     // Kill the only registered session; the channel must NOT die
     // because pendingRestoreIds is non-empty.
+    //
+    // 日本語
+    // 登録済みの唯一のセッションを kill する。pendingRestoreIds が空でないので、チャネルは死んでは「ならない」。
     await bridge.killSession(spawned.sessionId);
     expect(handles[0]?.killed).toBe(false);
 
     // Let the restore finish — it joins the channel as the new
     // sole session.
+    //
+    // 日本語
+    // 復元を完了させる — それが新たな唯一のセッションとしてチャネルに加わる。
     releaseLoad!({});
     const restored = await restore;
     expect(restored.sessionId).toBe('pending-restore');
@@ -14010,6 +15110,7 @@ describe('createAcpSessionBridge', () => {
     await bridge.shutdown();
   });
 
+  // 【補足】spawn が保留中に復元が失敗しても、チャネルを kill しないことを検証する。
   it('does not kill the channel when restore fails while a spawn is pending', async () => {
     const handles: ChannelHandle[] = [];
     const newSession = deferred<NewSessionResponse>();
@@ -14052,6 +15153,7 @@ describe('createAcpSessionBridge', () => {
     await bridge.shutdown();
   });
 
+  // 【補足】アイドルタイムアウトが正の値でも、失敗した唯一の復元のチャネルは回収することを検証する。
   it('reaps a sole failed restore even with a positive idle timeout', async () => {
     const handle = makeChannel({
       loadSessionImpl: () => {
@@ -14074,6 +15176,7 @@ describe('createAcpSessionBridge', () => {
     await bridge.shutdown();
   });
 
+  // 【補足】稼働中セッションの隣で復元が失敗しても、共有チャネルは使える状態を保つことを検証する。
   it('keeps a shared channel usable when restore fails beside a live session', async () => {
     const handles: ChannelHandle[] = [];
     const factory: ChannelFactory = async () => {
@@ -14127,6 +15230,7 @@ describe('createAcpSessionBridge', () => {
     await bridge.shutdown();
   });
 
+  // 【補足】復元したセッションを、ID 省略時のアタッチ既定先に昇格させないことを検証する。
   it('does not promote a restored session into the omitted-id attach default', async () => {
     const handles: ChannelHandle[] = [];
     const factory: ChannelFactory = async () => {
@@ -14145,6 +15249,9 @@ describe('createAcpSessionBridge', () => {
     // A subsequent omitted-id `POST /session` (single scope) MUST
     // create a fresh session rather than silently attaching to the
     // explicitly restored one.
+    //
+    // 日本語
+    // その後の ID 省略の `POST /session`（single スコープ）は、明示的に復元されたセッションに黙ってアタッチするのではなく、新しいセッションを作らなければ「ならない」。
     const spawned = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
     expect(spawned.sessionId).not.toBe('persisted-explicit');
     expect(spawned.attached).toBe(false);
@@ -14153,6 +15260,7 @@ describe('createAcpSessionBridge', () => {
     await bridge.shutdown();
   });
 
+  // 【補足】存在しない永続化セッションを SessionNotFoundError に変換し、アイドルチャネルの回収を仕掛けることを検証する。
   it('maps a missing persisted session and arms idle channel reaping', async () => {
     vi.useFakeTimers();
     const handles: ChannelHandle[] = [];
@@ -14201,7 +15309,15 @@ describe('createAcpSessionBridge', () => {
   // URI in `message` directly (without `data.uri`); the primary
   // `data.uri` path is covered by the test above. The exact-match
   // tightening (vs. substring) is exercised by inspection.
+  //
+  // 日本語
+  // `isAcpSessionResourceNotFound` の `message` によるフォールバック経路は、FakeAgent を通したエンドツーエンドでは
+  // 検証できない: ACP SDK は RequestError 以外の throw を `-32603 Internal error` に正規化するので、偽エージェントが
+  // 投げた `code: -32002` の素のオブジェクトは、元のメッセージを `data.details` の下に埋もれさせた -32603 として
+  // ブリッジに届く。フォールバックは、URI を（`data.uri` なしで）`message` に直接出す ACP の変種のためのもの。
+  // 主経路の `data.uri` は上のテストでカバーされている。完全一致（部分一致ではなく）への厳格化はコードの目視で確認している。
 
+  // 【補足】同じセッションの resume が実行中の間は、load を拒否することを検証する。
   it('rejects load while a resume for the same session is in flight', async () => {
     let releaseResume: (() => void) | undefined;
     const factory: ChannelFactory = async () =>
@@ -14234,6 +15350,7 @@ describe('createAcpSessionBridge', () => {
     await bridge.shutdown();
   });
 
+  // 【補足】同じセッションの load が実行中の間は、resume を拒否することを検証する（上のテストの鏡像）。
   it('rejects resume while a load for the same session is in flight (mirror of load-on-resume)', async () => {
     let releaseLoad: (() => void) | undefined;
     const factory: ChannelFactory = async () =>
@@ -14257,6 +15374,9 @@ describe('createAcpSessionBridge', () => {
     // Resume coalescing onto load would silently subscribe the
     // resume client to history-replay frames it explicitly opted
     // out of; it must throw instead.
+    //
+    // 日本語
+    // resume を load に合流させると、resume のクライアントを、明示的に拒否した履歴リプレイのフレームに黙って購読させることになる。代わりに例外を投げなければならない。
     await expect(
       bridge.resumeSession({
         sessionId: 'persisted-mirror',
@@ -14269,6 +15389,7 @@ describe('createAcpSessionBridge', () => {
     await bridge.shutdown();
   });
 
+  // 【補足】複数の保留中の復元のうち 1 つが失敗しても、共有チャネルを kill しないことを検証する。
   it('does not kill a shared channel when one of multiple pending restores fails', async () => {
     let releaseGood: (() => void) | undefined;
     const handles: ChannelHandle[] = [];
@@ -14320,6 +15441,7 @@ describe('createAcpSessionBridge', () => {
     await bridge.shutdown();
   });
 
+  // 【補足】復元成功後にチャネルが終了しても、unhandledRejection（未処理の Promise 拒否）が発生しないことを検証する。
   it('does not surface an unhandledRejection when the channel exits after a successful restore', async () => {
     // Regression for the dangling-rejection bug: a closed-channel signal
     // that rejects with no observer once the restore has already won makes
@@ -14327,6 +15449,12 @@ describe('createAcpSessionBridge', () => {
     // deployments crash the daemon. The restore now races through
     // `raceChannelUnavailable`, whose per-channel signal fulfils with a
     // sentinel and never rejects, so no such promise is left behind.
+    //
+    // 日本語
+    // ぶら下がった reject のバグの退行テスト: 復元が既に勝った後で、観測者のいないまま reject する「チャネルが閉じた」
+    // シグナルがあると、Node 22 は `unhandledRejection` をログに出し、`--unhandled-rejections=throw` で運用している
+    // 環境ではデーモンがクラッシュする。現在の復元は `raceChannelUnavailable` を通じて競争し、そのチャネルごとの
+    // シグナルは番兵（sentinel）値で fulfil するだけで決して reject しないので、そのような Promise は残らない。
     const handles: ChannelHandle[] = [];
     const factory: ChannelFactory = async () => {
       const h = makeChannel({ loadSessionImpl: () => ({}) });
@@ -14349,8 +15477,13 @@ describe('createAcpSessionBridge', () => {
       // Now resolve `channel.exited` AFTER the restore promise has
       // already settled. The channel's unavailability signal fires now;
       // nothing derived from it may surface as an `unhandledRejection`.
+      //
+      // 日本語
+      // 復元の Promise が既に決着した「後」で `channel.exited` を解決する。チャネルの利用不可シグナルは今発火するが、
+      // そこから派生したものが `unhandledRejection` として表面化してはならない。
       handles[0]!.crash({ exitCode: null, signalCode: null });
       // Give the rejection a tick to surface if it were unhandled.
+      // 未処理なら表面化するよう、reject に 1 ティックの猶予を与える。
       await new Promise((r) => setTimeout(r, 50));
       expect(unhandled).toEqual([]);
     } finally {
@@ -14359,6 +15492,7 @@ describe('createAcpSessionBridge', () => {
     }
   });
 
+  // 【補足】shutdown が、実行中の復元の完了を待ってから解決することを検証する。
   it('shutdown awaits in-flight restores before resolving', async () => {
     // `shutdown()` adds `inFlightRestoreAwaits` to the wait list so
     // shutting the daemon down doesn't orphan a half-completed
@@ -14367,6 +15501,12 @@ describe('createAcpSessionBridge', () => {
     // restore, the restore MUST settle first (or simultaneously
     // — `Promise.race` ties go to the earlier-registered handler,
     // which is the restore here).
+    //
+    // 日本語
+    // `shutdown()` は `inFlightRestoreAwaits` を待ちリストに加えるので、デーモンをシャットダウンしても完了途中の
+    // 復元が孤児にならない。復元完了のシグナルとシャットダウン完了のシグナルを競争させて確かめる: シャットダウンが
+    // 復元を待っているなら、復元が先に（または同時に — `Promise.race` の同着は先に登録されたハンドラーが勝ち、
+    // ここでは復元側）決着しなければ「ならない」。
     let releaseLoad: (() => void) | undefined;
     const factory: ChannelFactory = async () =>
       makeChannel({
@@ -14393,9 +15533,11 @@ describe('createAcpSessionBridge', () => {
     const winner = await Promise.race([restoreFirst, shutdownFirst]);
     expect(winner).toBe('restore');
     // Both must have settled cleanly by the end.
+    // 最終的には両方がきれいに決着していなければならない。
     await Promise.all([restoreFirst, shutdownFirst]);
   });
 
+  // 【補足】空の復元チャネルがタイムアウトしても、ブリッジ自体は停止しないことを検証する。
   it('times out an empty restore channel without stopping the bridge', async () => {
     vi.useFakeTimers();
     const first = makeChannel({
@@ -14429,6 +15571,10 @@ describe('createAcpSessionBridge', () => {
       // The kill_empty decision has to be visible to operators, not just
       // correct — this is the signal the next #8678-shaped incident is read
       // through.
+      //
+      // 日本語
+      // kill_empty の判断は、正しいだけでなく運用者に見えなければならない — 次に #8678 のようなインシデントが起きたとき、
+      // 状況を読み取る手がかりはこのシグナルである。
       expect(restoreEvents.named('public_result')).toEqual([
         expect.objectContaining({
           'qwen-code.daemon.session_restore.action': 'load',
@@ -14449,6 +15595,7 @@ describe('createAcpSessionBridge', () => {
     }
   });
 
+  // 【補足】session/load と session/resume の呼び出しがトレースされ、トレース文脈が注入されることを検証する。
   it.each(['load', 'resume'] as const)(
     'traces and injects context into session/%s',
     async (action) => {
@@ -14523,6 +15670,7 @@ describe('createAcpSessionBridge', () => {
     },
   );
 
+  // 【補足】復元の期限より先にトランスポートのクローズが決着した場合は、そちらが勝つことを検証する。
   it('lets transport close win when it settles before the restore deadline', async () => {
     const handle = makeChannel({
       loadSessionImpl: () => new Promise<LoadSessionResponse>(() => {}),
@@ -14545,6 +15693,7 @@ describe('createAcpSessionBridge', () => {
     await bridge.shutdown();
   });
 
+  // 【補足】ワークスペース制御の実行中は、タイムアウトした復元のチャネルを回収しないことを検証する。
   it('does not reap a timed-out restore channel during workspace control', async () => {
     vi.useFakeTimers();
     const lateRestore = deferred<LoadSessionResponse>();
@@ -14561,6 +15710,10 @@ describe('createAcpSessionBridge', () => {
       // A positive idle budget matters here: with the default 0,
       // `startIdleTimer` kills the channel outright, which would stand in for
       // the reap junction this test is supposed to pin.
+      //
+      // 日本語
+      // 正のアイドル予算がここでは重要: 既定の 0 だと `startIdleTimer` がチャネルを即座に kill してしまい、
+      // このテストが固定すべき回収の分岐点の代わりになってしまう。
       channelIdleTimeoutMs: 60_000,
       channelFactory: async () => handle.channel,
     });
@@ -14587,6 +15740,12 @@ describe('createAcpSessionBridge', () => {
       // condemned channel lingers warm for the whole idle window, and on a
       // permanently hung restore the transport close that would release it
       // never happens.
+      //
+      // 日本語
+      // 先送りは契約の半分にすぎない。放棄された復元がまだ決着していない間に制御呼び出しを排出したら、
+      // `withWorkspaceControl` の finally で回収の分岐点が実際に発火しなければならない — さもないと見限られたチャネルが
+      // アイドル期間中ずっと温かいまま残り、復元が恒久的に固まっている場合には、それを解放するはずのトランスポートの
+      // クローズが決して起こらない。
       workspaceControl.resolve({ available: true });
       await expect(control).resolves.toBe(true);
       await vi.advanceTimersByTimeAsync(0);
@@ -14595,6 +15754,10 @@ describe('createAcpSessionBridge', () => {
       // With the channel gone, the late arrival settles through transport
       // close rather than a child round trip: no `session/close` is sent to a
       // process that is already being torn down.
+      //
+      // 日本語
+      // チャネルがなくなったので、遅れて届いた応答は子プロセスとの往復ではなくトランスポートのクローズで決着する:
+      // 既に破棄されつつあるプロセスに `session/close` は送られない。
       lateRestore.resolve({});
       await vi.advanceTimersByTimeAsync(0);
       expect(
@@ -14610,6 +15773,7 @@ describe('createAcpSessionBridge', () => {
     }
   });
 
+  // 【補足】共有チャネルでタイムアウトした復元を、遅れて届くクローズが 1 回決着するまで締め出す（fence）ことを検証する。
   it('fences a shared timed-out restore until one late close settles', async () => {
     vi.useFakeTimers();
     const lateRestore = deferred<LoadSessionResponse>();
@@ -14651,6 +15815,10 @@ describe('createAcpSessionBridge', () => {
       // The fence outlives the public deadline, so it must be distinguishable
       // from an ordinary in-flight restore: a client that keeps retrying at
       // the 5s cadence would spin against a 409 it cannot clear.
+      //
+      // 日本語
+      // 締め出しは公開の期限より長く続くので、通常の実行中の復元と区別できなければならない: 5 秒間隔で再試行し続ける
+      // クライアントは、自分では解消できない 409 に対して空回りしてしまう。
       expect(fenced).toMatchObject({ reason: 'awaiting_abandoned_cleanup' });
       await expect(
         bridge.spawnOrAttach({
@@ -14682,6 +15850,9 @@ describe('createAcpSessionBridge', () => {
 
       // The fence_shared decision, the late arrival, and how it was cleaned up
       // are the trail an operator follows after a timeout; assert all three.
+      //
+      // 日本語
+      // fence_shared の判断、遅れて届いた応答、それがどう後始末されたかは、タイムアウト後に運用者がたどる手がかりである。3 つすべてをアサートする。
       expect(restoreEvents.named('public_result')).toEqual([
         expect.objectContaining({
           'qwen-code.daemon.session_restore.result': 'timeout',
@@ -14714,6 +15885,7 @@ describe('createAcpSessionBridge', () => {
     }
   });
 
+  // 【補足】決着期限を過ぎたチャネルは、固まった子プロセスを待たずに排出することを検証する。
   it('drains a settlement-overdue channel without waiting on its wedged child', async () => {
     // Regression for the interaction between the active-work close protocol
     // and the abandoned-restore bound. `confirmChildUnheld` normally asks the
@@ -14721,12 +15893,22 @@ describe('createAcpSessionBridge', () => {
     // non-cancellable restore is exactly the one that cannot answer — and on
     // an overdue channel that drain IS the teardown that releases the hung
     // request. If the drain waits on the child, the bound never fires.
+    //
+    // 日本語
+    // アクティブワークのクローズ手順と、放棄された復元の上限との相互作用に関する退行テスト。`confirmChildUnheld` は
+    // 通常、デタッチ済みセッションをクローズする前に子プロセスに問い合わせるが、キャンセル不能な復元で固まった
+    // 子プロセスこそ応答できない — そして期限切れのチャネルでは、その排出こそが固まった要求を解放する後始末である。
+    // 排出が子プロセスを待つなら、上限は決して発火しない。
     vi.useFakeTimers();
     const lateRestore = deferred<LoadSessionResponse>();
     const handle = makeChannel({
       // An old v1 child cannot report the newer shell category. Ordinary
       // cleanup must retain it, but once the restore lifecycle condemns this
       // channel the existing bounded force-recovery path still has to run.
+      //
+      // 日本語
+      // 古い v1 の子プロセスは新しい shell カテゴリを報告できない。通常の後始末ではそれを保持しなければならないが、
+      // 復元のライフサイクルがこのチャネルを見限ったら、既存の上限付き強制回復経路は引き続き実行されなければならない。
       initializeImpl: () =>
         activeWorkInitializeResponse({
           categories: [...ACTIVE_WORK_LEGACY_HOLD_CATEGORIES],
@@ -14736,6 +15918,11 @@ describe('createAcpSessionBridge', () => {
       // the plain agent close. An earlier version of this test let the plain
       // close succeed, which hid the real hazard: skipping the bounded probe
       // only helps if what replaces it is also bounded.
+      //
+      // 日本語
+      // 固まった子プロセスはクローズにまったく応答しない — 保留のプローブにも、素のエージェントクローズにも。
+      // このテストの以前の版では素のクローズを成功させていたため、本当の危険が隠れていた: 上限付きプローブを
+      // 省略することが役に立つのは、その代わりになるものも上限付きである場合だけである。
       extMethodImpl: (method) =>
         method === SERVE_CONTROL_EXT_METHODS.sessionClose
           ? new Promise<Record<string, unknown>>(() => {})
@@ -14757,6 +15944,7 @@ describe('createAcpSessionBridge', () => {
       expect(await timedOut).toBeInstanceOf(SessionRestoreTimeoutError);
 
       // One further budget with no settlement marks the channel overdue.
+      // 決着のないままさらに 1 予算分経過すると、チャネルは期限切れとされる。
       await vi.advanceTimersByTimeAsync(20);
       expect(handle.killed).toBe(false);
 
@@ -14764,6 +15952,11 @@ describe('createAcpSessionBridge', () => {
       // child goes unanswered, so the detach must not be able to wait on one
       // forever — `detachClient` itself has to return, or `POST /detach` hangs
       // too and nothing ever drains.
+      //
+      // 日本語
+      // 最後のクライアントが兄弟セッションから離れる。ブリッジがこの子プロセスに送るクローズはすべて応答されないので、
+      // デタッチがそのいずれかを永遠に待てるようであってはならない — `detachClient` 自体が戻らなければ、
+      // `POST /detach` も固まり、何も排出されない。
       const detached = bridge.detachClient(sibling.sessionId, sibling.clientId);
       let detachSettled = false;
       void detached.then(
@@ -14781,6 +15974,9 @@ describe('createAcpSessionBridge', () => {
       // The bounded close expiring is an unknown outcome, which recovers by
       // killing the channel — and that teardown is what the drain was waiting
       // for.
+      //
+      // 日本語
+      // 上限付きクローズの期限切れは結果不明であり、チャネルの kill で回復する — その後始末こそ、排出が待っていたものである。
       await vi.advanceTimersByTimeAsync(0);
       expect(handle.killed).toBe(true);
     } finally {
@@ -14790,6 +15986,7 @@ describe('createAcpSessionBridge', () => {
     }
   });
 
+  // 【補足】まだ復元が所有しているセッション ID を、呼び出し元が指定して作成しようとしたら拒否することを検証する。
   it('refuses a caller-supplied id that a restore still owns', async () => {
     vi.useFakeTimers();
     const lateRestore = deferred<LoadSessionResponse>();
@@ -14804,12 +16001,14 @@ describe('createAcpSessionBridge', () => {
     });
     try {
       // Sibling keeps the channel off the empty-reap path.
+      // 兄弟セッションがチャネルを空き回収の経路から外しておく。
       await bridge.spawnOrAttach({ workspaceCwd: WS_A });
       const timedOut = bridge
         .loadSession({ sessionId: 'contested', workspaceCwd: WS_A })
         .catch((error: unknown) => error);
 
       // While the restore is still active.
+      // 復元がまだ実行中の間。
       const duringActive = await bridge
         .spawnOrAttach({
           workspaceCwd: WS_A,
@@ -14820,6 +16019,9 @@ describe('createAcpSessionBridge', () => {
       expect(duringActive).toBeInstanceOf(RestoreInProgressError);
       // The caller issued a spawn, so that is what the 409 must name — both
       // for log readers and for the endpoint the retry instruction points at.
+      //
+      // 日本語
+      // 呼び出し元は spawn を発行したので、409 が名指しすべきはそれである — ログを読む人にとっても、再試行の指示が指すエンドポイントにとっても。
       expect(duringActive).toMatchObject({
         reason: 'restore_in_progress',
         activeAction: 'load',
@@ -14833,6 +16035,10 @@ describe('createAcpSessionBridge', () => {
       // And after the deadline, while the abandoned restore is still fenced.
       // Admitting it here would hand the new session an id whose events the
       // fence silently drops and whose late cleanup would close it.
+      //
+      // 日本語
+      // そして期限後、放棄された復元がまだ締め出されている間。ここで受け付けると、新しいセッションに、締め出しによって
+      // イベントが黙って捨てられ、遅れた後始末によってクローズされてしまう ID を渡すことになる。
       const duringAbandoned = await bridge
         .spawnOrAttach({
           workspaceCwd: WS_A,
@@ -14851,6 +16057,7 @@ describe('createAcpSessionBridge', () => {
     }
   });
 
+  // 【補足】呼び出し元指定の ID を、spawn が決着するまで並行する復元から予約しておくことを検証する。
   it('reserves a caller-supplied id against concurrent restores until spawn settles', async () => {
     const requestedSpawn = deferred<NewSessionResponse>();
     const handle = makeChannel({
@@ -14925,6 +16132,7 @@ describe('createAcpSessionBridge', () => {
     }
   });
 
+  // 【補足】決着済みの放棄 ID を、newSession のイベントより前に、呼び出し元指定の spawn へ引き渡すことを検証する。
   it('hands a settled abandoned id to a caller-supplied spawn before newSession events', async () => {
     vi.useFakeTimers();
     const lateRestore = deferred<LoadSessionResponse>();
@@ -14996,6 +16204,7 @@ describe('createAcpSessionBridge', () => {
     }
   });
 
+  // 【補足】子プロセスが別の ID で登録した場合、要求 ID で受け取った起動時のイベントを破棄することを検証する。
   it('purges requested-id startup events when the child registers another id', async () => {
     vi.useFakeTimers();
     const lateRestore = deferred<LoadSessionResponse>();
@@ -15071,12 +16280,17 @@ describe('createAcpSessionBridge', () => {
     }
   });
 
+  // 【補足】稼働中のセッションが取り戻した ID は、遅れて届いた放棄済み復元の結果によってクローズも締め出しもされないことを検証する。
   it('never closes or fences an id a live session has reclaimed', async () => {
     vi.useFakeTimers();
     const lateRestore = deferred<LoadSessionResponse>();
     // A buggy or hostile child can hand back an id the bridge did not ask
     // for, which is how a registration can still land on an abandoned id
     // despite the request-level guard above.
+    //
+    // 日本語
+    // バグのある、あるいは悪意のある子プロセスは、ブリッジが要求していない ID を返すことがある。上の要求レベルの
+    // ガードがあっても、放棄された ID に登録が着地し得るのはこの経路である。
     const handle = makeChannel({
       loadSessionImpl: () => lateRestore.promise,
       newSessionImpl: (p) =>
@@ -15109,6 +16323,10 @@ describe('createAcpSessionBridge', () => {
       // The fence must not outlive the abandoned attempt: this session owns
       // the id now, and a standing fence would silently drop everything the
       // child sends it.
+      //
+      // 日本語
+      // 締め出しが放棄された試行より長く残ってはならない: 今はこのセッションが ID を所有しており、締め出しが
+      // 残っていると、子プロセスがそのセッションに送るものがすべて黙って捨てられてしまう。
       const events = bridge
         .subscribeEvents('reclaimed', { lastEventId: 0 })
         [Symbol.asyncIterator]();
@@ -15129,6 +16347,7 @@ describe('createAcpSessionBridge', () => {
       });
 
       // The late result must not clean up an id it no longer owns.
+      // 遅れて届いた結果が、もはや所有していない ID を後始末してはならない。
       lateRestore.resolve({});
       await vi.advanceTimersByTimeAsync(0);
       await vi.advanceTimersByTimeAsync(0);
@@ -15146,6 +16365,7 @@ describe('createAcpSessionBridge', () => {
     }
   });
 
+  // 【補足】放棄された復元が猶予期間を超えて残ったら、そのチャネルへの新規セッションを締め切ることを検証する。
   it('closes a channel to fresh sessions when an abandoned restore outlives its grace', async () => {
     vi.useFakeTimers();
     const lateRestore = deferred<LoadSessionResponse>();
@@ -15168,6 +16388,7 @@ describe('createAcpSessionBridge', () => {
       expect(await timedOut).toBeInstanceOf(SessionRestoreTimeoutError);
 
       // Inside the grace window the channel still takes fresh work.
+      // 猶予期間内なら、チャネルはまだ新しい作業を受け付ける。
       const during = await bridge.spawnOrAttach({
         workspaceCwd: WS_A,
         sessionScope: 'thread',
@@ -15175,9 +16396,11 @@ describe('createAcpSessionBridge', () => {
       await bridge.closeSession(during.sessionId);
 
       // One further budget passes with no settlement.
+      // 決着のないまま、さらに 1 予算分が経過する。
       await vi.advanceTimersByTimeAsync(20);
 
       // Existing work keeps running...
+      // 既存の作業は動き続ける…
       await expect(
         bridge.sendPrompt(sibling.sessionId, {
           sessionId: sibling.sessionId,
@@ -15187,6 +16410,7 @@ describe('createAcpSessionBridge', () => {
       expect(handle.killed).toBe(false);
 
       // ...but the channel no longer admits fresh sessions, so it can drain.
+      // …しかしチャネルはもう新しいセッションを受け付けないので、排出（drain）できる。
       const blocked = await bridge
         .spawnOrAttach({ workspaceCwd: WS_A, sessionScope: 'thread' })
         .catch((error: unknown) => error);
@@ -15195,6 +16419,9 @@ describe('createAcpSessionBridge', () => {
 
       // Draining the last visible session closes the transport, which is the
       // only thing that can release the request we cannot cancel.
+      //
+      // 日本語
+      // 最後の見えているセッションを排出するとトランスポートが閉じる。それが、キャンセルできない要求を解放できる唯一の手段である。
       await bridge.closeSession(sibling.sessionId);
       await vi.advanceTimersByTimeAsync(0);
       expect(handle.killed).toBe(true);
@@ -15205,6 +16432,7 @@ describe('createAcpSessionBridge', () => {
     }
   });
 
+  // 【補足】一方の復元がまだ猶予内にある間も、期限切れ状態は復元ごとに解除されることを検証する。
   it('clears overdue state per restore while another remains within grace', async () => {
     vi.useFakeTimers();
     const lateA = deferred<LoadSessionResponse>();
@@ -15260,6 +16488,7 @@ describe('createAcpSessionBridge', () => {
     }
   });
 
+  // 【補足】放棄された復元がきれいに決着したら、チャネルを見限るのをやめることを検証する。
   it('stops condemning a channel once its abandoned restore settles cleanly', async () => {
     vi.useFakeTimers();
     const lateRestore = deferred<LoadSessionResponse>();
@@ -15284,6 +16513,7 @@ describe('createAcpSessionBridge', () => {
       expect(handle.killed).toBe(false);
 
       // Late result lands and its cleanup close succeeds.
+      // 遅れた結果が届き、その後始末のクローズが成功する。
       lateRestore.resolve({});
       await vi.advanceTimersByTimeAsync(0);
       await vi.advanceTimersByTimeAsync(0);
@@ -15291,11 +16521,16 @@ describe('createAcpSessionBridge', () => {
       // Draining the last visible session must NOT tear the child down: the
       // channel recovered, so it falls back to the configured idle policy
       // rather than being condemned by a timeout that already resolved.
+      //
+      // 日本語
+      // 最後の見えているセッションを排出しても、子プロセスを落としては「ならない」: チャネルは回復したので、既に
+      // 解決したタイムアウトによって見限られるのではなく、設定されたアイドルポリシーに戻る。
       await bridge.closeSession(sibling.sessionId);
       await vi.advanceTimersByTimeAsync(0);
       expect(handle.killed).toBe(false);
 
       // The idle policy still owns it.
+      // 引き続きアイドルポリシーがそれを管理する。
       await vi.advanceTimersByTimeAsync(60_000);
       expect(handle.killed).toBe(true);
     } finally {
@@ -15304,6 +16539,7 @@ describe('createAcpSessionBridge', () => {
     }
   });
 
+  // 【補足】放棄された復元が未決着のまま排出されたチャネルは回収することを検証する。
   it('reaps a channel that drains while an abandoned restore is still unsettled', async () => {
     vi.useFakeTimers();
     const lateRestore = deferred<LoadSessionResponse>();
@@ -15329,6 +16565,10 @@ describe('createAcpSessionBridge', () => {
       // The restore never settles. Closing the transport is the only lever
       // that breaks it, so draining the last visible session reaps the child
       // rather than waiting out the full idle timeout.
+      //
+      // 日本語
+      // 復元は決して決着しない。それを断ち切れる唯一のレバーはトランスポートを閉じることなので、最後の見えている
+      // セッションを排出したら、アイドルタイムアウトを丸ごと待たずに子プロセスを回収する。
       await bridge.closeSession(sibling.sessionId);
       await vi.advanceTimersByTimeAsync(0);
       expect(handle.killed).toBe(true);
@@ -15339,6 +16579,7 @@ describe('createAcpSessionBridge', () => {
     }
   });
 
+  // 【補足】放棄された復元に対する再試行ヒント（retryAfterSeconds）が、設定された予算に比例することを検証する。
   it('scales the abandoned-restore retry hint with the configured budget', async () => {
     vi.useFakeTimers();
     const lateRestore = deferred<LoadSessionResponse>();
@@ -15354,6 +16595,9 @@ describe('createAcpSessionBridge', () => {
     try {
       // Keep a sibling alive so the timed-out restore stays fenced instead of
       // taking the empty-channel reap path.
+      //
+      // 日本語
+      // 兄弟セッションを生かしておき、タイムアウトした復元が空チャネルの回収経路ではなく締め出し状態にとどまるようにする。
       await bridge.spawnOrAttach({ workspaceCwd: WS_A });
       const timedOut = bridge
         .loadSession({ sessionId: 'restore-hint', workspaceCwd: WS_A })
@@ -15367,6 +16611,7 @@ describe('createAcpSessionBridge', () => {
       expect(fenced).toMatchObject({
         reason: 'awaiting_abandoned_cleanup',
         // A budget away, not the ordinary 5s.
+        // 通常の 5 秒ではなく、1 予算分先。
         retryAfterSeconds: 90,
       });
     } finally {
@@ -15376,6 +16621,7 @@ describe('createAcpSessionBridge', () => {
     }
   });
 
+  // 【補足】遅れて届いた復元の失敗を、締め出しを解除する前にちょうど 1 回だけ後始末することを検証する。
   it('cleans a late restore failure exactly once before releasing its fence', async () => {
     vi.useFakeTimers();
     const lateRestore = deferred<LoadSessionResponse>();
@@ -15439,6 +16685,7 @@ describe('createAcpSessionBridge', () => {
     }
   });
 
+  // 【補足】放棄された ID が締め出されている間も、別の ID の復元は許可されることを検証する。
   it('allows a different restore id while an abandoned id remains fenced', async () => {
     vi.useFakeTimers();
     const abandonedRestore = deferred<LoadSessionResponse>();
@@ -15491,6 +16738,7 @@ describe('createAcpSessionBridge', () => {
     }
   });
 
+  // 【補足】復元が成功したら、期限タイマーを取り消すことを検証する。
   it('cancels the deadline timer once a restore succeeds', async () => {
     // Without `clearTimeout` on the success path the timer still fires one
     // budget after a *successful* restore. The success path never flips the
@@ -15498,6 +16746,12 @@ describe('createAcpSessionBridge', () => {
     // and abandon a live session: fencing every child frame for its id,
     // closing the event bus the registered entry holds, and emitting a
     // spurious `timeout` result. The session stays listed but goes inert.
+    //
+    // 日本語
+    // 成功経路で `clearTimeout` しないと、「成功した」復元の 1 予算後にもタイマーが発火してしまう。成功経路は
+    // ライフサイクルを `active` から変えないので、コールバックはガードをすり抜けて稼働中のセッションを放棄してしまう:
+    // その ID の子プロセスのフレームをすべて締め出し、登録済みエントリが保持するイベントバスを閉じ、偽の `timeout` 結果を
+    // 発行する。セッションは一覧に残ったまま、機能しなくなる。
     vi.useFakeTimers();
     const handle = makeChannel();
     const restoreEvents = recordRestoreEvents();
@@ -15519,9 +16773,11 @@ describe('createAcpSessionBridge', () => {
       ]);
 
       // Well past the deadline the restore already beat.
+      // 復元が既に勝った期限を十分に過ぎるまで進める。
       await vi.advanceTimersByTimeAsync(5_000);
 
       // No late timeout was published, and the session is still live.
+      // 遅れたタイムアウトは発行されておらず、セッションはまだ稼働中である。
       expect(restoreEvents.named('public_result')).toHaveLength(1);
       expect(() => bridge.getSessionSummary('restore-succeeds')).not.toThrow();
     } finally {
@@ -15530,6 +16786,7 @@ describe('createAcpSessionBridge', () => {
     }
   });
 
+  // 【補足】別の復元が保留中の間は、タイムアウトした復元を回収しないことを検証する。
   it('does not reap a timed-out restore while another restore is pending', async () => {
     vi.useFakeTimers();
     const firstRestore = deferred<LoadSessionResponse>();
@@ -15580,6 +16837,11 @@ describe('createAcpSessionBridge', () => {
       // green — and that leaves the timed-out session open in the child with
       // its admission slot held and its id permanently fenced, which is the
       // exact permanent-hold class this work exists to remove.
+      //
+      // 日本語
+      // 放棄された復元は、兄弟の復元が実行中の間でも決着しなければならない。この固定がないと、遅れたクローズを
+      // 先送り・省略しても緑のまま出荷されてしまう — その結果、タイムアウトしたセッションは子プロセス内で開いたまま、
+      // 受付枠を握り、ID は恒久的に締め出される。これこそ、この作業が取り除くために存在する恒久的保持の類である。
       await vi.advanceTimersByTimeAsync(0);
       expect(
         handle.agent.extMethodCalls.filter(
@@ -15600,6 +16862,7 @@ describe('createAcpSessionBridge', () => {
     }
   });
 
+  // 【補足】セッションの spawn が保留中の間は、タイムアウトした復元を回収しないことを検証する。
   it('does not reap a timed-out restore while a session spawn is pending', async () => {
     vi.useFakeTimers();
     const pendingSpawn = deferred<NewSessionResponse>();
@@ -15647,6 +16910,7 @@ describe('createAcpSessionBridge', () => {
     }
   });
 
+  // 【補足】遅れた復元の後始末が拒否された場合、新しい作業を隔離（quarantine）することを検証する。
   it('quarantines fresh work when late restore cleanup is refused', async () => {
     vi.useFakeTimers();
     const lateRestore = deferred<LoadSessionResponse>();
@@ -15697,6 +16961,7 @@ describe('createAcpSessionBridge', () => {
     }
   });
 
+  // 【補足】遅れた復元の後始末が失敗した場合、新しい作業だけを隔離し、既存の作業は続けることを検証する。
   it('quarantines only fresh work when late restore cleanup fails', async () => {
     vi.useFakeTimers();
     const lateRestore = deferred<LoadSessionResponse>();
@@ -15746,6 +17011,9 @@ describe('createAcpSessionBridge', () => {
       });
       // An uncertain cleanup is the outcome an operator most needs to see,
       // because it is what turns fresh work away on this channel.
+      //
+      // 日本語
+      // 後始末が不確実であるという結果は、運用者が最も知る必要のあるものである。このチャネルで新しい作業を断る原因になるからだ。
       expect(restoreEvents.named('cleanup')).toEqual([
         expect.objectContaining({
           'qwen-code.daemon.session_restore.cleanup_result': 'quarantined',
@@ -15812,6 +17080,7 @@ describe('createAcpSessionBridge', () => {
     }
   });
 
+  // 【補足】恒久的に固まった放棄済み復元も、shutdown で断ち切れることを検証する。
   it('lets shutdown break a permanently hanging abandoned restore', async () => {
     vi.useFakeTimers();
     const handle = makeChannel({
@@ -15840,12 +17109,18 @@ describe('createAcpSessionBridge', () => {
     }
   });
 
+  // 【補足】バインドされたワークスペースと異なる cwd の要求を WorkspaceMismatchError で拒否することを検証する。
   it('rejects cross-workspace requests with WorkspaceMismatchError (#3803 §02)', async () => {
     // One bridge owns one workspace runtime, so `spawnOrAttach` calls whose
     // canonical `workspaceCwd` doesn't match `boundWorkspace`
     // throw `WorkspaceMismatchError`. The server route translates
     // this to a 400 with `code: 'workspace_mismatch'` so clients can
     // select or register the correct runtime.
+    //
+    // 日本語
+    // 1 つのブリッジは 1 つのワークスペースランタイムを所有するので、正規化した `workspaceCwd` が `boundWorkspace` と
+    // 一致しない `spawnOrAttach` 呼び出しは `WorkspaceMismatchError` を投げる。サーバーのルートはこれを
+    // `code: 'workspace_mismatch'` 付きの 400 に変換し、クライアントが正しいランタイムを選択・登録できるようにする。
     const handles: ChannelHandle[] = [];
     const factory: ChannelFactory = async () => {
       const h = makeChannel();
@@ -15860,6 +17135,10 @@ describe('createAcpSessionBridge', () => {
     // Cross-workspace POST throws before touching the channel.
     // Single `.catch` capture — assert instance + carried fields off
     // the same caught value rather than firing the rejection twice.
+    //
+    // 日本語
+    // ワークスペースをまたぐ POST は、チャネルに触れる前に例外を投げる。
+    // `.catch` で 1 回だけ捕捉する — reject を 2 回発生させるのではなく、捕捉した同じ値からインスタンスと保持フィールドをアサートする。
     const err = await bridge
       .spawnOrAttach({ workspaceCwd: WS_B })
       .catch((e: unknown) => e);
@@ -15868,12 +17147,14 @@ describe('createAcpSessionBridge', () => {
     expect((err as WorkspaceMismatchError).requested).toBe(WS_B);
 
     // Only the original WS_A spawn succeeded — no channel spawned for WS_B.
+    // 成功したのは元の WS_A の spawn だけ — WS_B のチャネルは起動されていない。
     expect(handles).toHaveLength(1);
     expect(bridge.sessionCount).toBe(1);
 
     await bridge.shutdown();
   });
 
+  // 【補足】WorkspaceMismatchError が、大きすぎる `requested` を MAX_WORKSPACE_PATH_LENGTH に切り詰めることを検証する（多層防御）。
   it('WorkspaceMismatchError truncates oversized `requested` to MAX_WORKSPACE_PATH_LENGTH (defense-in-depth)', () => {
     // The route-level cap in `server.ts` rejects oversized `cwd`
     // bodies before reaching the bridge, but `WorkspaceMismatchError`
@@ -15884,24 +17165,39 @@ describe('createAcpSessionBridge', () => {
     // `res.json` — without truncation a 10 MB string amplifies
     // ~6× per request. The truncation here is the cross-caller
     // belt-and-suspenders defense.
+    //
+    // 日本語
+    // `server.ts` のルートレベルの上限は、大きすぎる `cwd` の本文をブリッジに届く前に拒否するが、`WorkspaceMismatchError`
+    // は他の呼び出し元（テスト、組み込み、将来の入口）から直接構築されたり、事前検証済みなのになぜか伸びたパスを渡されたり
+    // し得る。コンストラクターは `requested` を `.message` に 2 回埋め込み、さらに下流のコードがそれを stderr と
+    // `res.json` に出す — 切り詰めがないと、10 MB の文字列が要求ごとに約 6 倍に増幅される。ここでの切り詰めは、
+    // 呼び出し元をまたいだ念のための（belt-and-suspenders）防御である。
     const oversized = '/' + 'a'.repeat(MAX_WORKSPACE_PATH_LENGTH * 2);
     const err = new WorkspaceMismatchError('/work/bound', oversized);
     expect(err.requested.length).toBeLessThanOrEqual(
-      MAX_WORKSPACE_PATH_LENGTH + 32, // truncation marker overhead
+      MAX_WORKSPACE_PATH_LENGTH + 32, // truncation marker overhead （切り詰めマーカーの分の余剰）
     );
     expect(err.requested.endsWith('…[truncated]')).toBe(true);
     // `.message` interpolates `requested` twice; both go through the
     // truncated form, so the message is bounded too.
+    //
+    // 日本語
+    // `.message` は `requested` を 2 回埋め込む。どちらも切り詰め後の形を通るので、メッセージも上限内に収まる。
     expect(err.message.length).toBeLessThan(
       MAX_WORKSPACE_PATH_LENGTH * 2 + 1024,
     );
     // Bound is operator-controlled — not truncated.
+    // bound は運用者が管理する値なので切り詰めない。
     expect(err.bound).toBe('/work/bound');
   });
 
+  // 【補足】MAX_WORKSPACE_PATH_LENGTH より短い `requested` はそのまま通すことを検証する。
   it('WorkspaceMismatchError passes through `requested` shorter than MAX_WORKSPACE_PATH_LENGTH untouched', () => {
     // Common case: legitimate `requested` paths (PATH_MAX is 4096 on
     // Linux, 1024 on macOS) should not be modified.
+    //
+    // 日本語
+    // よくあるケース: 正当な `requested` パス（PATH_MAX は Linux で 4096、macOS で 1024）は変更されるべきではない。
     const normal = '/work/different';
     const err = new WorkspaceMismatchError('/work/bound', normal);
     expect(err.requested).toBe(normal);
@@ -15912,6 +17208,7 @@ describe('createAcpSessionBridge', () => {
     );
   });
 
+  // 【補足】sessionScope:thread では呼び出しごとに新しいセッションを作り、チャネルは共有することを検証する（Stage 1.5 のマルチセッション）。
   it('creates fresh session per call under sessionScope:thread (Stage 1.5 multi-session: shares channel)', async () => {
     const handles: ChannelHandle[] = [];
     const factory: ChannelFactory = async () => {
@@ -15928,18 +17225,24 @@ describe('createAcpSessionBridge', () => {
     const second = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
 
     // Distinct sessions, both freshly created (neither is an attach).
+    // 異なるセッションで、どちらも新規作成（どちらもアタッチではない）。
     expect(first.sessionId).not.toBe(second.sessionId);
     expect(first.attached).toBe(false);
     expect(second.attached).toBe(false);
     // Stage 1.5 multi-session: the two thread-scope calls SHARE the
     // workspace's `qwen --acp` child. Only one `channelFactory` call.
     // Each `newSession()` call to the agent produces a distinct id.
+    //
+    // 日本語
+    // Stage 1.5 のマルチセッション: 2 回の thread スコープ呼び出しは、ワークスペースの `qwen --acp` 子プロセスを「共有」する。
+    // `channelFactory` の呼び出しは 1 回だけ。エージェントへの各 `newSession()` 呼び出しが別々の ID を生む。
     expect(handles).toHaveLength(1);
     expect(bridge.sessionCount).toBe(2);
 
     await bridge.shutdown();
   });
 
+  // 【補足】要求ごとの sessionScope:thread が、デーモン全体の single 既定値に優先することを検証する。
   it('per-request sessionScope:thread overrides daemon-wide single (#4175 PR 5)', async () => {
     // The daemon-wide default is `'single'` (the production default), so
     // a second `spawnOrAttach` against the same workspace WITHOUT a
@@ -15947,6 +17250,11 @@ describe('createAcpSessionBridge', () => {
     // With `sessionScope: 'thread'` on the request, the bridge must
     // create a distinct session — proving the per-request override
     // wins over the construction-time default.
+    //
+    // 日本語
+    // デーモン全体の既定は `'single'`（本番の既定値）なので、要求ごとの上書き「なし」で同じワークスペースに 2 回目の
+    // `spawnOrAttach` をすると、通常は最初のセッションを再利用する。要求に `sessionScope: 'thread'` があれば、ブリッジは
+    // 別のセッションを作らなければならない — 要求ごとの上書きが構築時の既定値に勝つことの証明である。
     const handles: ChannelHandle[] = [];
     const factory: ChannelFactory = async () => {
       const h = makeChannel({ sessionIdPrefix: `s${handles.length}` });
@@ -15970,16 +17278,21 @@ describe('createAcpSessionBridge', () => {
     expect(first.sessionId).not.toBe(second.sessionId);
     expect(first.attached).toBe(false);
     expect(second.attached).toBe(false);
-    expect(handles).toHaveLength(1); // shared channel, distinct sessions
+    expect(handles).toHaveLength(1); // shared channel, distinct sessions （チャネルは共有、セッションは別々）
     expect(bridge.sessionCount).toBe(2);
 
     await bridge.shutdown();
   });
 
+  // 【補足】要求ごとの sessionScope:single が、デーモン全体の thread 既定値に優先することを検証する。
   it('per-request sessionScope:single overrides daemon-wide thread (#4175 PR 5)', async () => {
     // Symmetric coverage: a daemon launched with `--sessionScope thread`
     // (uncommon but supported) must still honor `'single'` on the
     // request. The second call must reuse the first session.
+    //
+    // 日本語
+    // 対称のカバレッジ: `--sessionScope thread` で起動したデーモン（まれだがサポートされている）でも、要求上の `'single'` は
+    // 尊重されなければならない。2 回目の呼び出しは最初のセッションを再利用しなければならない。
     const handles: ChannelHandle[] = [];
     const factory: ChannelFactory = async () => {
       const h = makeChannel();
@@ -16009,6 +17322,7 @@ describe('createAcpSessionBridge', () => {
     await bridge.shutdown();
   });
 
+  // 【補足】thread スコープの最初の呼び出しが、single スコープのアタッチ枠（defaultEntry）を汚染しないことを検証する。
   it('thread-scope first call does NOT pollute the single-scope attach slot (#4175 PR 5 mixed-scope leak)', async () => {
     // Regression for the leak the code-reviewer flagged: pre-fix, a
     // thread-scope spawn ALSO claimed the empty `defaultEntry` slot,
@@ -16018,6 +17332,13 @@ describe('createAcpSessionBridge', () => {
     // `defaultEntry` stamp on `effectiveScope === 'single'` inside
     // `doSpawn`. This test exercises the exact mixed sequence and
     // asserts the omitted call gets a FRESH session.
+    //
+    // 日本語
+    // コードレビュアーが指摘したリークの退行テスト: 修正前は thread スコープの spawn も空の `defaultEntry` 枠を
+    // 占有していたため、その後のスコープ省略の呼び出し（デーモン既定では `effectiveScope = 'single'`）が、最初の
+    // 呼び出し元に「隔離されたセッション」と伝えたものにアタッチしてしまっていた。修正では `doSpawn` 内で
+    // `defaultEntry` への記録を `effectiveScope === 'single'` の場合に限定した。このテストはまさにその混在した順序を
+    // 再現し、省略した呼び出しが「新しい」セッションを得ることをアサートする。
     const handles: ChannelHandle[] = [];
     const factory: ChannelFactory = async () => {
       const h = makeChannel({ sessionIdPrefix: `s${handles.length}` });
@@ -16025,7 +17346,7 @@ describe('createAcpSessionBridge', () => {
       return h.channel;
     };
     const bridge = makeBridge({
-      sessionScope: 'single', // daemon-wide default, the production shape
+      sessionScope: 'single', // daemon-wide default, the production shape （デーモン全体の既定値で、本番の形）
       channelFactory: factory,
     });
 
@@ -16037,12 +17358,16 @@ describe('createAcpSessionBridge', () => {
 
     expect(isolated.sessionId).not.toBe(shared.sessionId);
     expect(isolated.attached).toBe(false);
-    expect(shared.attached).toBe(false); // fresh, NOT attached to `isolated`
+    expect(shared.attached).toBe(false); // fresh, NOT attached to `isolated` （新規で、`isolated` にはアタッチして「いない」）
     expect(bridge.sessionCount).toBe(2);
 
     // A second omitted-scope call MUST attach to `shared` (the first
     // single-scope session), proving the slot is correctly populated
     // by the second call rather than by the thread-scope first call.
+    //
+    // 日本語
+    // 2 回目のスコープ省略の呼び出しは `shared`（最初の single スコープのセッション）にアタッチ「しなければならない」。
+    // 枠が thread スコープの最初の呼び出しではなく、2 回目の呼び出しによって正しく埋められたことの証明である。
     const reattach = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
     expect(reattach.sessionId).toBe(shared.sessionId);
     expect(reattach.attached).toBe(true);
@@ -16050,6 +17375,7 @@ describe('createAcpSessionBridge', () => {
     await bridge.shutdown();
   });
 
+  // 【補足】対称のケース: single を先に呼んでも、後の thread 呼び出しを single の枠に閉じ込めないことを検証する。
   it('symmetric mixed-scope leak: single-first does NOT trap a later thread call into the single slot', async () => {
     // Mirror of the daemon-default-`'single'` + thread-first leak
     // regression: under daemon-default-`'thread'` an explicit `'single'`
@@ -16058,6 +17384,13 @@ describe('createAcpSessionBridge', () => {
     // default) must then create a fresh session, NOT attach to the
     // single-scope first session. Confirms `effectiveScope` is what
     // gates attach-reuse, not just the daemon-wide default.
+    //
+    // 日本語
+    // デーモン既定 `'single'` + thread 先行のリークの退行テストの鏡像: デーモン既定が `'thread'` のとき、明示的な
+    // `'single'` の最初の呼び出しは正当にアタッチ枠を占有し、2 回目のスコープ省略の呼び出し（デーモン既定では
+    // `effectiveScope = 'thread'`）は新しいセッションを作らなければならず、single スコープの最初のセッションに
+    // アタッチしては「ならない」。アタッチの再利用を制御するのは、デーモン全体の既定値だけでなく `effectiveScope` で
+    // あることを確認する。
     const handles: ChannelHandle[] = [];
     const factory: ChannelFactory = async () => {
       const h = makeChannel({ sessionIdPrefix: `s${handles.length}` });
@@ -16076,12 +17409,15 @@ describe('createAcpSessionBridge', () => {
     const omitted = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
 
     expect(single.attached).toBe(false);
-    expect(omitted.attached).toBe(false); // thread under daemon default
+    expect(omitted.attached).toBe(false); // thread under daemon default （デーモン既定の下での thread）
     expect(omitted.sessionId).not.toBe(single.sessionId);
     expect(bridge.sessionCount).toBe(2);
 
     // A second explicit `'single'` MUST attach to `single`, proving
     // the slot stayed correctly populated by the first call.
+    //
+    // 日本語
+    // 2 回目の明示的な `'single'` は `single` にアタッチ「しなければならない」。枠が最初の呼び出しによって正しく埋められたままであることの証明。
     const reattachSingle = await bridge.spawnOrAttach({
       workspaceCwd: WS_A,
       sessionScope: 'single',
@@ -16092,6 +17428,7 @@ describe('createAcpSessionBridge', () => {
     await bridge.shutdown();
   });
 
+  // 【補足】スコープの異なる spawn が同時に走っても、実行中トラッカー（inFlightSpawns）上で衝突しないことを検証する。
   it("concurrent mixed-scope spawns don't collide on the in-flight tracker (#4175 PR 5)", async () => {
     // The in-flight coalescing key is `workspaceKey` for `'single'` and
     // `${workspaceKey}#${randomUUID()}` for `'thread'`. A simultaneous
@@ -16106,6 +17443,16 @@ describe('createAcpSessionBridge', () => {
     // `ensureChannel` waiter under the same mutex, but the
     // `inFlightSpawns` tracker key differs by scope so the two
     // resolutions stay isolated.
+    //
+    // 日本語
+    // 実行中の合流キーは、`'single'` では `workspaceKey`、`'thread'` では `${workspaceKey}#${randomUUID()}` である。
+    // 同じワークスペースに対して single と thread が同時に来ても衝突してはならない: `'single'` の呼び出し元の
+    // `inFlightSpawns.get(workspaceKey)` が `'thread'` の呼び出し元のトラッカーに一致してはならず、その逆も同様。
+    //
+    // `initialize` を遅くして、どちらの spawn も解決する前に両方の呼び出しが `inFlightSpawns` に到達するようにする —
+    // 実際の競合区間を再現する。共有のワークスペースチャネルは 1 回だけ作られる（Stage 1.5 のマルチセッション）。
+    // 遅い初期化は同じミューテックスの下で 2 つ目の `ensureChannel` の待機者も直列化するが、`inFlightSpawns` の
+    // トラッカーのキーはスコープによって異なるので、2 つの解決は分離されたままになる。
     const handles: ChannelHandle[] = [];
     const factory: ChannelFactory = async () => {
       const h = makeChannel({
@@ -16116,11 +17463,12 @@ describe('createAcpSessionBridge', () => {
       return h.channel;
     };
     const bridge = makeBridge({
-      sessionScope: 'single', // production default
+      sessionScope: 'single', // production default （本番の既定値）
       channelFactory: factory,
     });
 
     // Fire both calls before either's spawn has resolved.
+    // どちらの spawn も解決する前に、両方の呼び出しを発射する。
     const [singleSess, threadSess] = await Promise.all([
       bridge.spawnOrAttach({
         workspaceCwd: WS_A,
@@ -16134,6 +17482,9 @@ describe('createAcpSessionBridge', () => {
 
     // Distinct sessions — the thread caller did NOT attach to the
     // in-flight single spawn (or vice versa).
+    //
+    // 日本語
+    // 異なるセッション — thread の呼び出し元は実行中の single の spawn にアタッチしていない（逆も同様）。
     expect(singleSess.sessionId).not.toBe(threadSess.sessionId);
     expect(singleSess.attached).toBe(false);
     expect(threadSess.attached).toBe(false);
@@ -16142,6 +17493,7 @@ describe('createAcpSessionBridge', () => {
     await bridge.shutdown();
   });
 
+  // 【補足】不正な要求ごとの sessionScope を InvalidSessionScopeError で拒否することを検証する。
   it('rejects an invalid per-request sessionScope with InvalidSessionScopeError', async () => {
     // Defense-in-depth: the route-layer validates strings, but a direct
     // bridge caller (test, embed, future entry point) could pass a
@@ -16150,6 +17502,12 @@ describe('createAcpSessionBridge', () => {
     // `code: 'invalid_session_scope'` it would have if the route had
     // caught the bad value first — keeping both layers in agreement
     // on the wire shape.
+    //
+    // 日本語
+    // 多層防御: ルート層は文字列を検証するが、ブリッジを直接呼ぶ呼び出し元（テスト、組み込み、将来の入口）は
+    // 列挙値以外を渡し得る。型付きの `InvalidSessionScopeError` を投げることで、ルートの `sendBridgeError` 変換器が、
+    // ルートが先に不正値を捕捉した場合と同じ 400 `code: 'invalid_session_scope'` を返すようにし、
+    // 通信上の形について両層の一致を保つ。
     const bridge = makeBridge();
     const err = await bridge
       .spawnOrAttach({
@@ -16164,6 +17522,7 @@ describe('createAcpSessionBridge', () => {
     );
   });
 
+  // 【補足】相対パスのワークスペースを拒否することを検証する。
   it('rejects relative workspace paths', async () => {
     const bridge = makeBridge({
       channelFactory: async () => {
@@ -16175,6 +17534,7 @@ describe('createAcpSessionBridge', () => {
     ).rejects.toThrow(/absolute path/);
   });
 
+  // 【補足】ワークスペースのキーが正規化され、single スコープで正規化後のパスが同じなら再利用することを検証する。
   it('canonicalizes the workspace key (single-scope reuses normalized paths)', async () => {
     const handles: ChannelHandle[] = [];
     const factory: ChannelFactory = async () => {
@@ -16194,6 +17554,7 @@ describe('createAcpSessionBridge', () => {
     await bridge.shutdown();
   });
 
+  // 【補足】接続の構築に失敗した場合、カスタムチャネルの後始末（teardown）の完了を待つことを検証する。
   it('waits for custom channel teardown when connection construction fails', async () => {
     const constructionError = new Error('stream unavailable');
     const teardown = deferred<void>();
@@ -16232,6 +17593,7 @@ describe('createAcpSessionBridge', () => {
     await expect(spawn).rejects.toBe(constructionError);
   });
 
+  // 【補足】接続構築の失敗と、カスタムチャネル後始末の失敗の両方を報告することを検証する。
   it('reports both construction and custom channel teardown failures', async () => {
     const constructionError = new Error('stream unavailable');
     const teardownError = new Error('raw exit was not confirmed');
@@ -16262,6 +17624,7 @@ describe('createAcpSessionBridge', () => {
     await handle.channel.kill();
   });
 
+  // 【補足】initialize が失敗したら、起動したチャネルを kill して reject することを検証する。
   it('kills the spawned channel and rejects when initialize fails', async () => {
     const handles: ChannelHandle[] = [];
     const factory: ChannelFactory = async () => {
@@ -16276,6 +17639,10 @@ describe('createAcpSessionBridge', () => {
     // ACP SDK rewrites unhandled exceptions to a JSON-RPC Internal error
     // object (code -32603); the original message text is intentionally not
     // forwarded. Assert on rejection + resource cleanup.
+    //
+    // 日本語
+    // ACP SDK は未処理の例外を JSON-RPC の Internal error オブジェクト（code -32603）に書き換え、元のメッセージ
+    // テキストは意図的に転送しない。reject されることとリソースの後始末をアサートする。
     const err = await bridge.spawnOrAttach({ workspaceCwd: WS_A }).then(
       () => null,
       (e: unknown) => e,
@@ -16285,6 +17652,7 @@ describe('createAcpSessionBridge', () => {
     expect(bridge.sessionCount).toBe(0);
   });
 
+  // 【補足】固まった initialize をタイムアウトさせることを検証する。
   it('times out a stuck initialize', async () => {
     const handles: ChannelHandle[] = [];
     const factory: ChannelFactory = async () => {
@@ -16304,10 +17672,15 @@ describe('createAcpSessionBridge', () => {
     expect(bridge.sessionCount).toBe(0);
   });
 
+  // 【補足】shutdown が稼働中のチャネルと、その上に多重化されたセッションを kill することを検証する。
   it('shutdown kills the live channel and its multiplexed sessions', async () => {
     // One workspace bridge hosts one channel with N sessions multiplexed on it.
     // Shutdown kills that one channel and tears down every multiplexed
     // session.
+    //
+    // 日本語
+    // 1 つのワークスペースブリッジは、N 個のセッションを多重化した 1 つのチャネルをホストする。
+    // shutdown はその 1 つのチャネルを kill し、多重化されたすべてのセッションを破棄する。
     const handles: ChannelHandle[] = [];
     const factory: ChannelFactory = async () => {
       const h = makeChannel({ sessionIdPrefix: 's' });
@@ -16322,13 +17695,14 @@ describe('createAcpSessionBridge', () => {
     await bridge.spawnOrAttach({ workspaceCwd: WS_A });
     await bridge.spawnOrAttach({ workspaceCwd: WS_A });
     expect(bridge.sessionCount).toBe(2);
-    expect(handles).toHaveLength(1); // one channel multiplexing two sessions
+    expect(handles).toHaveLength(1); // one channel multiplexing two sessions （2 つのセッションを多重化した 1 つのチャネル）
 
     await bridge.shutdown();
     expect(handles[0]?.killed).toBe(true);
     expect(bridge.sessionCount).toBe(0);
   });
 
+  // 【補足】チャネルの kill 失敗が、安定した shutdown の結果として保持されることを検証する。
   it('keeps a channel kill failure as the stable shutdown result', async () => {
     const handle = makeChannel();
     const failure = new Error('raw exit was not confirmed');
@@ -16350,6 +17724,7 @@ describe('createAcpSessionBridge', () => {
     await expect(bridge.shutdown()).rejects.toBe(failure);
   });
 
+  // 【補足】shutdown の失敗を報告する前に、稼働中のすべてのチャネルを待つことを検証する。
   it('waits for every live channel before reporting a shutdown failure', async () => {
     const handles: ChannelHandle[] = [];
     const teardowns = [deferred<void>(), deferred<void>()];
@@ -16390,6 +17765,7 @@ describe('createAcpSessionBridge', () => {
     await expect(shutdown).rejects.toBe(failure);
   });
 
+  // 【補足】shutdown の途中でも killAllSync が稼働中のチャネルを強制 kill できることを検証する（BkUyD の退行テスト）。
   it('killAllSync force-kills the live channel mid-shutdown (BkUyD)', async () => {
     // tanzhenxin BkUyD regression: pre-fix, `shutdown()` cleared the
     // live-channel reference BEFORE awaiting the child's SIGTERM
@@ -16399,6 +17775,13 @@ describe('createAcpSessionBridge', () => {
     // same: `channelInfo` MUST stay set until
     // `channel.exited` fires (OS-level reap), not be eagerly cleared
     // by `shutdown()`.
+    //
+    // 日本語
+    // tanzhenxin による BkUyD の退行テスト: 修正前の `shutdown()` は、子プロセスの SIGTERM 猶予を await する「前に」
+    // 稼働中チャネルへの参照をクリアしていた。排出の途中で Ctrl+C を 2 回押すと `killAllSync` が呼ばれるが、
+    // 強制 kill する対象が見つからず、`process.exit(1)` によって子プロセスが孤児になった。ブリッジのチャネルは
+    // 高々 1 つだが、不変条件は同じ: `channelInfo` は `shutdown()` で早々にクリアするのではなく、
+    // `channel.exited` が発火する（OS レベルで回収される）まで設定されたままで「なければならない」。
     const killSyncInvoked: string[] = [];
     const teardown = deferred<void>();
     const factory: ChannelFactory = async () => {
@@ -16424,24 +17807,36 @@ describe('createAcpSessionBridge', () => {
     // Kick off shutdown — its `channel.kill()` is held below, so the entry maps clear but
     // the channel-kill await never finishes. This is the mid-drain
     // state.
+    //
+    // 日本語
+    // shutdown を開始する — その `channel.kill()` は下で保留されるので、エントリのマップはクリアされるが、チャネル kill の
+    // await は終わらない。これが排出途中の状態である。
     const shutdownPromise = bridge.shutdown();
     // Yield twice so shutdown's sync prefix runs (clear maps,
     // publish session_died, start awaits).
+    //
+    // 日本語
+    // 2 回 yield して、shutdown の同期的な前半（マップのクリア、session_died の発行、await の開始）を実行させる。
     await new Promise((r) => setImmediate(r));
     await new Promise((r) => setImmediate(r));
 
     // Operator double-Ctrl+C arrives now.
+    // ここで運用者の 2 回目の Ctrl+C が届く。
     bridge.killAllSync();
 
     // The channel's killSync fired. Pre-fix this would have been an
     // empty array because `channelInfo` was cleared in shutdown's
     // sync prefix.
+    //
+    // 日本語
+    // チャネルの killSync が発火した。修正前は、`channelInfo` が shutdown の同期的な前半でクリアされていたため、これは空配列になっていた。
     expect(killSyncInvoked).toHaveLength(1);
 
     teardown.resolve();
     await shutdownPromise;
   });
 
+  // 【補足】initialize のハンドシェイク中でも killAllSync がチャネルを強制 kill できることを検証する（コールド起動区間の問題）。
   it('killAllSync force-kills the channel during the initialize handshake (tanzhenxin cold-spawn-window)', async () => {
     // tanzhenxin cold-spawn-window finding: the agent child exists
     // from the moment `channelFactory(boundWorkspace)` returns, but
@@ -16455,12 +17850,25 @@ describe('createAcpSessionBridge', () => {
     // add + the `channel.exited` handler registration BEFORE the
     // `initialize` await; this test pins that the channel is
     // reachable via `killAllSync` during the handshake.
+    //
+    // 日本語
+    // tanzhenxin による「コールド起動区間」の指摘: エージェントの子プロセスは `channelFactory(boundWorkspace)` が
+    // 戻った瞬間から存在するが、修正前は `aliveChannels.add(info)` が `initialize` ハンドシェイク完了後
+    // （最大 `initTimeoutMs`、既定 10 秒）にしか実行されなかった。そのハンドシェイク区間に Ctrl+C を 2 回押すと:
+    // 1 回目の SIGINT が `shutdown()` に入り実行中の spawn を await し、2 回目の SIGINT が空の `aliveChannels`
+    // （チャネルはまだ追加されていない）に対して `killAllSync()` を呼び、`process.exit(1)` で子プロセスが孤児になった。
+    // 修正では、追加と `channel.exited` ハンドラーの登録を `initialize` の await より前に移した。このテストは、
+    // ハンドシェイク中にもチャネルが `killAllSync` から到達可能であることを固定する。
     const killSyncCalls: string[] = [];
     const factory: ChannelFactory = async () => {
       // Bespoke agent whose `initialize` never resolves — that's the
       // handshake-hanging window the finding is about. A real agent
       // can spend up to `initTimeoutMs` ms here before the bridge's
       // `withTimeout` aborts it.
+      //
+      // 日本語
+      // `initialize` が決して解決しない特製のエージェント — 指摘が問題にしているハンドシェイクで固まる区間である。
+      // 本物のエージェントは、ブリッジの `withTimeout` が中止するまで最大 `initTimeoutMs` ミリ秒ここで費やし得る。
       const ab = new TransformStream<Uint8Array, Uint8Array>();
       const ba = new TransformStream<Uint8Array, Uint8Array>();
       const clientStream = ndJsonStream(ab.writable, ba.readable);
@@ -16487,6 +17895,10 @@ describe('createAcpSessionBridge', () => {
           // bound this, but the test asserts behavior DURING the
           // handshake, so we let it sit until killAllSync resolves
           // `exited` and tears the channel down externally.
+          //
+          // 日本語
+          // 永遠に固まる — 通常はブリッジの `withTimeout` がこれを制限するが、このテストはハンドシェイク「中」の振る舞いを
+          // アサートするので、killAllSync が `exited` を解決して外部からチャネルを破棄するまで放置する。
           return new Promise<InitializeResponse>(() => {});
         },
         async newSession() {
@@ -16529,6 +17941,10 @@ describe('createAcpSessionBridge', () => {
       // Bump initializeTimeoutMs so it doesn't race with the
       // killAllSync we fire below. We're NOT testing the timeout
       // path — we're testing the cold-spawn window before it.
+      //
+      // 日本語
+      // initializeTimeoutMs を大きくして、下で発射する killAllSync と競合しないようにする。タイムアウト経路を
+      // テストしているのではなく、その手前のコールド起動区間をテストしている。
       initializeTimeoutMs: 30_000,
     });
 
@@ -16536,6 +17952,10 @@ describe('createAcpSessionBridge', () => {
     // so the spawn promise never resolves naturally. Don't await
     // (would block the test); `.catch` keeps the rejection from
     // being unhandled when killAllSync eventually tears things down.
+    //
+    // 日本語
+    // spawn を開始する — この偽物では `initialize` が永遠に固まるので、spawn の Promise は自然には解決しない。
+    // await しない（テストが止まってしまう）。`.catch` は、killAllSync が最終的に破棄したときの reject が未処理にならないようにする。
     const spawnPromise = bridge
       .spawnOrAttach({ workspaceCwd: WS_A })
       .catch(() => undefined);
@@ -16546,11 +17966,18 @@ describe('createAcpSessionBridge', () => {
     // bridge enters `await initialize`. Pre-fix the alive-set add
     // sat AFTER initialize, so any number of yields here would still
     // find an empty set when killAllSync fires below.
+    //
+    // 日本語
+    // 十分な数のマイクロタスクを yield し、`channelFactory` の戻り、ブリッジの `info` 作成 + `aliveChannels.add(info)` +
+    // `channel.exited` ハンドラーの登録が、ブリッジが `await initialize` に入る「前に」すべて実行されるようにする。
+    // 修正前は alive 集合への追加が initialize の後にあったので、ここで何回 yield しても、下で killAllSync を発射したときには
+    // 空の集合しか見つからなかった。
     for (let i = 0; i < 5; i++) {
       await new Promise((r) => setImmediate(r));
     }
 
     // Operator double-Ctrl+C arrives during the handshake window.
+    // ハンドシェイク区間中に、運用者の 2 回目の Ctrl+C が届く。
     bridge.killAllSync();
 
     // Post-fix expectation: channel was added to `aliveChannels`
@@ -16558,15 +17985,25 @@ describe('createAcpSessionBridge', () => {
     // containing it and fires killSync. Pre-fix this array would
     // have been empty — and `process.exit(1)` after this would have
     // orphaned the agent child.
+    //
+    // 日本語
+    // 修正後の期待値: チャネルは `initialize` の await より前に `aliveChannels` に追加されていたので、killAllSync はそれを
+    // 含む集合を走査して killSync を発射する。修正前はこの配列は空で — この後の `process.exit(1)` がエージェントの
+    // 子プロセスを孤児にしていた。
     expect(killSyncCalls).toEqual(['called']);
 
     // Cleanup: spawnPromise resolves on its own once killSync's
     // `resolveExited` propagates through the bridge's
     // `channel.exited` handler and the IIFE's catch reaps the half-
     // initialized channel.
+    //
+    // 日本語
+    // 後始末: killSync の `resolveExited` がブリッジの `channel.exited` ハンドラーに伝わり、即時実行関数（IIFE）の catch が
+    // 初期化途中のチャネルを回収すると、spawnPromise は自然に解決する。
     void spawnPromise;
   });
 
+  // 【補足】killSession がチャネルを dying（終了中）とマークするので、並行する spawnOrAttach は新しいチャネルを得ることを検証する。
   it('killSession marks the channel dying so concurrent spawnOrAttach gets a fresh channel', async () => {
     // After the last session is killed, `channel.kill()` runs through
     // its SIGTERM grace window before SIGKILL — up to 10s in the real
@@ -16579,11 +18016,23 @@ describe('createAcpSessionBridge', () => {
     // newSession timeout. Fix: `killSession` sets `isDying = true`
     // synchronously before `await ci.channel.kill()`; `ensureChannel`
     // skips dying channels and spawns a fresh one.
+    //
+    // 日本語
+    // 最後のセッションが kill された後、`channel.kill()` は SIGKILL の前に SIGTERM の猶予期間を経る — 本物の
+    // ファクトリーでは最大 10 秒。その間に並行する `spawnOrAttach` は「新しい」チャネルを得なければならず、終了中の
+    // チャネルを得ては決してならない。修正前: `channelInfo` は `isDying` フラグなしで設定されたままだったので、
+    // `ensureChannel` は終了中のチャネルを返し、`newSession()` は閉じかけのトランスポート上で成功する（`channel.exited`
+    // 発火後の次の要求で 404 になる sessionId が生まれる）か、newSession のタイムアウトまで固まった。
+    // 修正: `killSession` は `await ci.channel.kill()` の前に同期的に `isDying = true` を設定し、`ensureChannel` は
+    // 終了中のチャネルを飛ばして新しいチャネルを起動する。
     const handles: ChannelHandle[] = [];
     const factory: ChannelFactory = async () => {
       const h = makeChannel({ sessionIdPrefix: `s${handles.length}` });
       // Make kill() hang forever so the SIGTERM grace window stays
       // open for the test (simulates a slow-to-exit child).
+      //
+      // 日本語
+      // kill() を永遠に固まらせ、テスト中ずっと SIGTERM の猶予期間が開いたままになるようにする（終了の遅い子プロセスを模擬）。
       h.channel = { ...h.channel, kill: () => new Promise(() => {}) };
       handles.push(h);
       return h.channel;
@@ -16595,27 +18044,46 @@ describe('createAcpSessionBridge', () => {
     // Kick off killSession (the only session leaving triggers the
     // channel teardown). The kill() Promise never resolves, so the
     // method's await hangs — we fire-and-forget.
+    //
+    // 日本語
+    // killSession を開始する（唯一のセッションがいなくなるとチャネルの破棄が起きる）。kill() の Promise は決して
+    // 解決しないので、メソッドの await は固まる — 発射しっぱなし（fire-and-forget）にする。
     const killPromise = bridge.killSession(first.sessionId);
     // Yield once so killSession's sync prefix runs (it marks
     // `isDying = true` synchronously before `await ci.channel.kill()`).
+    //
+    // 日本語
+    // 1 回 yield して、killSession の同期的な前半を実行させる（`await ci.channel.kill()` の前に同期的に `isDying = true` を立てる）。
     await new Promise((r) => setImmediate(r));
 
     // A new spawn MUST get a FRESH channel, not reuse the dying one.
+    // 新しい spawn は、終了中のチャネルを再利用せず「新しい」チャネルを得なければならない。
     const second = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
     expect(handles).toHaveLength(2);
     expect(second.sessionId).not.toBe(first.sessionId);
     // The second session is on the fresh channel (handles[1]), not
     // multiplexed onto the dying one (handles[0]).
+    //
+    // 日本語
+    // 2 つ目のセッションは新しいチャネル（handles[1]）上にあり、終了中のチャネル（handles[0]）に多重化されていない。
     expect(handles[1]?.agent.newSessionCalls).toHaveLength(1);
 
     // Cleanup: both channels' kill() never resolves (factory above
     // overrides it). Don't await killSession or shutdown — same
     // pattern as the BkUyD test above. The test runner GCs the
     // dangling promises when this `it` returns.
+    //
+    // 日本語
+    // 後始末: 両チャネルの kill() は決して解決しない（上のファクトリーが上書きしている）。killSession も shutdown も
+    // await しない — 上の BkUyD のテストと同じパターン。この `it` が戻れば、テストランナーがぶら下がった Promise を GC する。
     void killPromise;
   });
 
+  // 【補足】チャネル生存確認（liveness）: ブリッジが子プロセスへ定期的にプローブを送り、応答が続けて返らなければ
+  // トランスポートを失敗扱いにする仕組みのテスト群。子プロセスのプロセス情報（CPU 時間、wchan、RSS など）を
+  // 証拠としてログとテレメトリに残す（sampleChannelProcess はファイル冒頭でモック済み）。
   describe('channel liveness', () => {
+    // 【補足】v1 を広告しても、子プロセスが確認応答しなければ生存確認は無効のままであることを検証する。
     it('advertises v1 but stays disabled when the child does not acknowledge it', async () => {
       vi.useFakeTimers();
       try {
@@ -16643,6 +18111,7 @@ describe('createAcpSessionBridge', () => {
       }
     });
 
+    // 【補足】チャネルのプローブが 2 回続けて応答されなければ、トランスポートを失敗させることを検証する。
     it('fails the transport after two unanswered channel probes', async () => {
       vi.useFakeTimers();
       try {
@@ -16763,6 +18232,7 @@ describe('createAcpSessionBridge', () => {
       }
     });
 
+    // 【補足】生存確認のテレメトリで、数値 0 の証拠は保持し、空の wchan は省略することを検証する。
     it('keeps numeric zero evidence and omits empty wchan in liveness telemetry', async () => {
       vi.useFakeTimers();
       const stderrSpy = vi.spyOn(process.stderr, 'write');
@@ -16811,6 +18281,7 @@ describe('createAcpSessionBridge', () => {
         expect(attrs['qwen-code.daemon.channel.liveness.pid']).toBe(4242);
         expect(attrs['qwen-code.daemon.channel.liveness.state']).toBe('T');
         // Zero is evidence (a zero-CPU stall), not absence.
+        // 0 は証拠（CPU 使用ゼロの停止）であって、欠落ではない。
         expect(attrs['qwen-code.daemon.channel.liveness.cpu_delta_ticks']).toBe(
           0,
         );
@@ -16841,6 +18312,7 @@ describe('createAcpSessionBridge', () => {
       }
     });
 
+    // 【補足】生存確認のテレメトリで、存在しない証拠のキーは undefined を入れずに省略することを検証する。
     it('omits absent evidence keys from liveness telemetry instead of undefined', async () => {
       vi.useFakeTimers();
       const stderrSpy = vi.spyOn(process.stderr, 'write');
@@ -16905,6 +18377,7 @@ describe('createAcpSessionBridge', () => {
       }
     });
 
+    // 【補足】ビジーによる期限延長のたびと、最後の kill のときに、保護された証拠をログに出すことを検証する。
     it('logs guarded evidence on every busy extension and on the final kill', async () => {
       vi.useFakeTimers();
       const stderrSpy = vi.spyOn(process.stderr, 'write');
@@ -16979,6 +18452,7 @@ describe('createAcpSessionBridge', () => {
       }
     });
 
+    // 【補足】猶予と kill のログ行に、実際の wchan と RSS の値が表示されることを検証する。
     it('renders real wchan and RSS values on grace and kill lines', async () => {
       vi.useFakeTimers();
       const stderrSpy = vi.spyOn(process.stderr, 'write');
@@ -17029,6 +18503,10 @@ describe('createAcpSessionBridge', () => {
         // Non-empty wchan and non-zero RSS must pass through verbatim: a
         // constant-'?' / constant-'0' renderer would keep every other test
         // green while destroying the forensic value of these lines.
+        //
+        // 日本語
+        // 空でない wchan と 0 でない RSS はそのまま通さなければならない: 常に '?' や常に '0' を出す描画処理でも他のテストは
+        // すべて緑のままだが、これらのログ行の事後解析上の価値が失われてしまう。
         expect(graceLines[0]).toBe(
           'qwen serve: channel liveness probe timed out but agent pid=4242 consumed CPU (10 ticks) state=R wchan=do_signal_stop rssMB=42; extending grace 1/6\n',
         );
@@ -17046,6 +18524,7 @@ describe('createAcpSessionBridge', () => {
     });
   });
 
+  // 【補足】トランスポートの失敗時、プロセスの終了より前にチャネルを dying とマークすることを検証する。
   it('transport failure marks the channel dying before process exit', async () => {
     const handles: ChannelHandle[] = [];
     const failures: Array<ReturnType<typeof deferred<unknown>>> = [];
@@ -17080,6 +18559,7 @@ describe('createAcpSessionBridge', () => {
         ...handle.channel,
         transportFailed: failure.promise,
         // Keep the first process inside its termination grace window.
+        // 最初のプロセスを終了の猶予期間内にとどめる。
         kill: () => new Promise(() => {}),
       };
       handles.push(handle);
@@ -17097,6 +18577,7 @@ describe('createAcpSessionBridge', () => {
       sessionId: first.sessionId,
       workspaceCwd: WS_A,
       // Begin while idle so this read remains in flight when the transport fails.
+      // アイドル中に開始し、トランスポートが失敗したときにこの読み取りが実行中のままであるようにする。
       historyReplay: 'response',
       historyPageSize: 10,
       clientId: 'rejected-load-client',
@@ -17222,6 +18703,7 @@ describe('createAcpSessionBridge', () => {
     bridge.killAllSync();
   });
 
+  // 【補足】トランスポート保護によるチャネル終了時に、どの予算（上限）が発火したかを記録することを検証する。
   it('records which budget fired on a transport-guard channel exit', async () => {
     const neverPrompt = deferred<never>();
     const handle = makeChannel({ promptImpl: () => neverPrompt.promise });
@@ -17296,6 +18778,7 @@ describe('createAcpSessionBridge', () => {
     }
   });
 
+  // 【補足】initialize 中にトランスポートが失敗したチャネルは公開しないことを検証する。
   it('does not publish a channel whose transport fails during initialize', async () => {
     const failure = deferred<unknown>();
     const transportError = Object.assign(new Error('frame failed'), {
@@ -17326,6 +18809,7 @@ describe('createAcpSessionBridge', () => {
     expect(handle.agent.newSessionCalls).toHaveLength(0);
   });
 
+  // 【補足】計画的な破棄の後でパイプが副次的に失敗しても、その破棄は「想定内」として扱うことを検証する。
   it('keeps a planned teardown expected when the pipe fails secondarily', async () => {
     const failure = deferred<unknown>();
     const channelLifecycle = vi.fn();
@@ -17383,6 +18867,7 @@ describe('createAcpSessionBridge', () => {
     void closing;
   });
 
+  // 【補足】newSession と同時にトランスポートが失敗した場合、セッションを登録しないことを検証する。
   it('does not register a session whose transport fails with newSession', async () => {
     const failure = deferred<unknown>();
     const transportError = Object.assign(new Error('queue failed'), {
@@ -17408,6 +18893,7 @@ describe('createAcpSessionBridge', () => {
     expect(bridge.sessionCount).toBe(0);
   });
 
+  // 【補足】doSpawn の newSession 失敗時に空のチャネルを dying とマークし、次の spawn が新しいチャネルを得ることを検証する。
   it('doSpawn newSession-failure marks the empty channel dying so the next spawn gets a fresh one', async () => {
     // Parallel to "killSession marks the channel dying" above, but
     // covers the OTHER `isDying = true` site: `doSpawn`'s
@@ -17422,11 +18908,22 @@ describe('createAcpSessionBridge', () => {
     // Pre-fix the equivalent code eagerly cleared `channelInfo` so
     // the BkUyD invariant was violated; the round-2 fix uses
     // `isDying` + `aliveChannels` instead.
+    //
+    // 日本語
+    // 上の「killSession marks the channel dying」と対になるテストだが、もう 1 つの `isDying = true` の箇所:
+    // `doSpawn` の `connection.newSession()` の reject 経路をカバーする。チャネルの最初で唯一の `newSession` が失敗すると
+    // （認証・不正な設定・初期化中のエージェントのクラッシュ）、ブリッジは空のチャネルを終了中とマークし、
+    // `channel.kill()` を開始する。kill は SIGTERM の猶予を待つが、その間に次の `spawnOrAttach` の再試行は「新しい」
+    // チャネルを得なければならない — newSession が失敗したばかりのチャネルを再利用してはならない（閉じかけの
+    // トランスポートに newSession を再発行することになり、ほぼ確実に固まるか同じように失敗する）。
+    // 修正前の同等のコードは `channelInfo` を早々にクリアしていたため BkUyD の不変条件に違反していた。
+    // 第 2 ラウンドの修正では代わりに `isDying` + `aliveChannels` を使う。
     let factoryCount = 0;
     const killSyncCalls: string[] = [];
     const factory: ChannelFactory = async () => {
       const tag = `c${factoryCount++}`;
       // First channel's newSession rejects; subsequent channels succeed.
+      // 最初のチャネルの newSession は reject し、以降のチャネルは成功する。
       const firstChannel = factoryCount === 1;
       const h = makeChannel({
         sessionIdPrefix: tag,
@@ -17444,6 +18941,10 @@ describe('createAcpSessionBridge', () => {
         // rejection (which would block on the kill) — instead we
         // catch it via .catch() and yield enough cycles for the
         // sync prefix (`isDying = true`) to settle.
+        //
+        // 日本語
+        // kill() を固まらせ、テスト中ずっと SIGTERM の猶予が開いたままにする。spawnOrAttach の reject は await しない
+        // （kill で止まってしまう）— 代わりに .catch() で捕捉し、同期的な前半（`isDying = true`）が済むまで十分に yield する。
         kill: () => new Promise(() => {}),
         killSync: () => {
           killSyncCalls.push(tag);
@@ -17457,6 +18958,11 @@ describe('createAcpSessionBridge', () => {
     // doSpawn. Without thread scope the single-scope coalescing
     // would make `spawnOrAttach` call 2 await call 1's in-flight
     // promise (still pending on the never-resolving kill).
+    //
+    // 日本語
+    // thread スコープにして、呼び出しが `inFlightSpawns` で合流しないようにする — 2 つ目の spawn は、1 つ目の固まった
+    // doSpawn を待ってはならない。thread スコープでないと、single スコープの合流により、`spawnOrAttach` の 2 回目の
+    // 呼び出しが 1 回目の実行中の Promise（決して解決しない kill で保留中）を await してしまう。
     const bridge = makeBridge({
       channelFactory: factory,
       sessionScope: 'thread',
@@ -17467,6 +18973,11 @@ describe('createAcpSessionBridge', () => {
     // (hangs in this test). The original error never propagates
     // because the kill never resolves — so we DON'T await the
     // rejection. Capture it for cleanup.
+    //
+    // 日本語
+    // 1 回目の spawn: c0 上の newSession が失敗する。`doSpawn` の catch が同期的に `ci.isDying = true` を実行し、
+    // その後 `await ci.channel.kill()`（このテストでは固まる）。kill が解決しないので元のエラーは伝播しない —
+    // したがって reject を await「しない」。後始末のために捕捉しておく。
     let firstErr: unknown;
     const firstAttempt = bridge
       .spawnOrAttach({ workspaceCwd: WS_A })
@@ -17477,6 +18988,10 @@ describe('createAcpSessionBridge', () => {
     // Yield enough times for `ensureChannel`'s spawn to complete,
     // newSession to reject, and doSpawn's catch sync prefix
     // (`ci.isDying = true`) to run before the kill-await hangs.
+    //
+    // 日本語
+    // 十分に yield して、`ensureChannel` の spawn 完了、newSession の reject、doSpawn の catch の同期的な前半
+    // （`ci.isDying = true`）が、kill の await で固まる前にすべて実行されるようにする。
     for (let i = 0; i < 5; i++) {
       await new Promise((r) => setImmediate(r));
     }
@@ -17487,6 +19002,11 @@ describe('createAcpSessionBridge', () => {
     // (eagerly clearing `channelInfo`) made this work via a
     // different mechanism that violated BkUyD; the current fix uses
     // `isDying` + `aliveChannels` for both correctness AND BkUyD.
+    //
+    // 日本語
+    // 2 回目の試行: `ensureChannel` は `isDying: true` の c0 を見つけて飛ばし、新しい c1 を起動する。修正前の同等の
+    // コード（`channelInfo` を早々にクリア）は、BkUyD に違反する別の仕組みでこれを実現していた。現在の修正は、
+    // 正しさと BkUyD の両方のために `isDying` + `aliveChannels` を使う。
     const second = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
     expect(factoryCount).toBe(2);
     expect(second.attached).toBe(false);
@@ -17494,15 +19014,23 @@ describe('createAcpSessionBridge', () => {
     // Both channels live in `aliveChannels` (c0 is dying but its
     // `channel.exited` hasn't fired; c1 is freshly attached).
     // `killAllSync` MUST find both.
+    //
+    // 日本語
+    // 両方のチャネルが `aliveChannels` にある（c0 は終了中だが `channel.exited` は発火しておらず、c1 は新たにアタッチされた）。
+    // `killAllSync` は両方を見つけ「なければならない」。
     bridge.killAllSync();
     expect(killSyncCalls.sort()).toEqual(['c0', 'c1']);
 
     // Cleanup: firstAttempt is pending forever (kill never resolves).
     // Touch firstErr to satisfy linters about the variable.
+    //
+    // 日本語
+    // 後始末: firstAttempt は永遠に保留される（kill が決して解決しない）。変数に関するリンターを満足させるため firstErr にも触れておく。
     void firstAttempt;
     void firstErr;
   });
 
+  // 【補足】重なった thread の spawn が排出された後、失敗した空のチャネルを回収することを検証する。
   it('reaps an empty failed channel after overlapping thread spawns drain', async () => {
     const handles: ChannelHandle[] = [];
     const failures = [deferred<never>(), deferred<never>()];
@@ -17544,6 +19072,7 @@ describe('createAcpSessionBridge', () => {
     expect(retry.sessionId).toContain('c1');
   });
 
+  // 【補足】公開の newSession 期限を過ぎてから作成されたセッションは、クローズすることを検証する。
   it('closes a session created after the public newSession deadline', async () => {
     const late = deferred<NewSessionResponse>();
     const closeCalls: Array<Record<string, unknown>> = [];
@@ -17605,6 +19134,7 @@ describe('createAcpSessionBridge', () => {
     await bridge.shutdown();
   });
 
+  // 【補足】空のチャネルで newSession がタイムアウトしたら、それを報告してチャネルを回収することを検証する。
   it('reports and reaps a timed-out newSession on an empty channel', async () => {
     vi.useFakeTimers();
     const newSessionEvents = recordNewSessionEvents();
@@ -17636,6 +19166,7 @@ describe('createAcpSessionBridge', () => {
     }
   });
 
+  // 【補足】空チャネルのタイムアウトは、チャネルの kill 完了を待たずに返すことを検証する。
   it('returns an empty-channel timeout without waiting for channel kill', async () => {
     vi.useFakeTimers();
     const handle = makeChannel({
@@ -17661,6 +19192,7 @@ describe('createAcpSessionBridge', () => {
     }
   });
 
+  // 【補足】遅れて届くはずの newSession が見つからない場合は、後始末が確定したものとして扱うことを検証する。
   it('treats a missing late newSession as conclusively cleaned up', async () => {
     vi.useFakeTimers();
     const late = deferred<NewSessionResponse>();
@@ -17711,6 +19243,7 @@ describe('createAcpSessionBridge', () => {
     }
   });
 
+  // 【補足】放棄された newSession が決着するまで、要求された ID を保持（予約）しておくことを検証する。
   it('holds a requested id until an abandoned newSession settles', async () => {
     const late = deferred<NewSessionResponse>();
     const handle = makeChannel({
@@ -17774,6 +19307,7 @@ describe('createAcpSessionBridge', () => {
     await bridge.shutdown();
   });
 
+  // 【補足】遅れて届いた newSession の ID を、実行中の復元が所有している場合はクローズしないことを検証する。
   it('does not close a late newSession id owned by an in-flight restore', async () => {
     const lateNewSession = deferred<NewSessionResponse>();
     const restoring = deferred<LoadSessionResponse>();
@@ -17827,6 +19361,7 @@ describe('createAcpSessionBridge', () => {
     }
   });
 
+  // 【補足】遅れて届いた newSession の ID を、実行中の spawn が所有している場合はクローズしないことを検証する。
   it('does not close a late newSession id owned by an in-flight spawn', async () => {
     vi.useFakeTimers();
     const lateAnonymous = deferred<NewSessionResponse>();
@@ -17885,6 +19420,7 @@ describe('createAcpSessionBridge', () => {
     }
   });
 
+  // 【補足】エージェント側が期限を強制した場合でも、公開のタイムアウト契約を維持することを検証する。
   it('keeps the public timeout contract when the agent enforces the deadline', async () => {
     const newSessionEvents = recordNewSessionEvents();
     const handle = makeChannel({
@@ -17926,6 +19462,7 @@ describe('createAcpSessionBridge', () => {
     await bridge.shutdown();
   });
 
+  // 【補足】遅れた newSession のクローズが拒否された場合、新規セッションを断ることを検証する。
   it('refuses fresh sessions when late newSession close is refused', async () => {
     vi.useFakeTimers();
     const late = deferred<NewSessionResponse>();
@@ -17983,6 +19520,7 @@ describe('createAcpSessionBridge', () => {
     }
   });
 
+  // 【補足】放棄された newSession が決着しない場合、新規セッションを断ることを検証する。
   it('refuses fresh sessions when an abandoned newSession does not settle', async () => {
     vi.useFakeTimers();
     const handle = makeChannel({
@@ -18034,6 +19572,7 @@ describe('createAcpSessionBridge', () => {
     }
   });
 
+  // 【補足】期限切れだった newSession がきれいに決着したら、新規の受付を再開することを検証する。
   it('reopens fresh admission when an overdue newSession settles cleanly', async () => {
     vi.useFakeTimers();
     const late = deferred<NewSessionResponse>();
@@ -18077,6 +19616,7 @@ describe('createAcpSessionBridge', () => {
     }
   });
 
+  // 【補足】放棄された newSession ごとに、決着期限切れの状態を追跡することを検証する。
   it('tracks settlement overdue state per abandoned newSession', async () => {
     vi.useFakeTimers();
     const lateA = deferred<NewSessionResponse>();
@@ -18126,6 +19666,7 @@ describe('createAcpSessionBridge', () => {
     }
   });
 
+  // 【補足】放棄された newSession が、load / resume の受付容量に計上されることを検証する。
   it.each(['load', 'resume'] as const)(
     'counts an abandoned newSession against %s admission capacity',
     async (action) => {
@@ -18166,6 +19707,7 @@ describe('createAcpSessionBridge', () => {
     },
   );
 
+  // 【補足】killAllSync が、終了中のチャネルと新しいアタッチ先のチャネルの「両方」を強制 kill することを検証する（BkUyD の上書き競合）。
   it('killAllSync force-kills BOTH the dying channel AND the fresh attach-target (BkUyD overwrite race)', async () => {
     // The killSession → spawnOrAttach race opens a window where two
     // channels are simultaneously "alive" from the daemon's
@@ -18177,6 +19719,14 @@ describe('createAcpSessionBridge', () => {
     // escalation timer. Fix: separate `aliveChannels: Set<ChannelInfo>`
     // that `killAllSync` iterates, only cleared by each channel's
     // `channel.exited` (the OS-reap signal).
+    //
+    // 日本語
+    // killSession → spawnOrAttach の競合では、デーモンから見て 2 つのチャネルが同時に「生きている」区間が生じる:
+    // 終了中のもの（sessionIds.size === 0 で SIGTERM の猶予中）と、新しいもの（新しい要求に応えるため起動したばかり）。
+    // 修正前の `killAllSync()` は `channelInfo`（新しいほう）しか走査せず、終了中のチャネルを見落として、
+    // SIGTERM の格上げタイマーより先に `process.exit(1)` が発火すると、その子プロセスを孤児にしていた。
+    // 修正: `killAllSync` が走査する別個の `aliveChannels: Set<ChannelInfo>` を設け、各チャネルの
+    // `channel.exited`（OS による回収のシグナル）でのみ取り除く。
     const killSyncCalls: string[] = [];
     let factoryCount = 0;
     const factory: ChannelFactory = async () => {
@@ -18187,6 +19737,9 @@ describe('createAcpSessionBridge', () => {
         ...h.channel,
         // kill() hangs forever so the dying channel stays in
         // SIGTERM grace for the duration of the test.
+        //
+        // 日本語
+        // kill() は永遠に固まるので、終了中のチャネルはテスト中ずっと SIGTERM の猶予期間にとどまる。
         kill: () => new Promise(() => {}),
         killSync: () => {
           killSyncCalls.push(tag);
@@ -18201,24 +19754,40 @@ describe('createAcpSessionBridge', () => {
     // Trigger the overwrite race: kill the only session → channel
     // marked dying, kill awaits a never-resolving Promise; then
     // spawn a new session → fresh channel, `channelInfo` reassigned.
+    //
+    // 日本語
+    // 上書きの競合を起こす: 唯一のセッションを kill → チャネルは終了中とマークされ、kill は決して解決しない Promise を
+    // await する。次に新しいセッションを spawn → 新しいチャネル、`channelInfo` が再代入される。
     const killPromise = bridge.killSession(first.sessionId);
     await new Promise((r) => setImmediate(r));
     await bridge.spawnOrAttach({ workspaceCwd: WS_A });
 
     // Both channels are alive from the OS's perspective. A
     // double-Ctrl+C arrives.
+    //
+    // 日本語
+    // OS から見れば両方のチャネルが生きている。ここで Ctrl+C が 2 回押される。
     bridge.killAllSync();
 
     // BOTH channels received killSync. Pre-fix only `c1` (the fresh
     // one in `channelInfo`) would have fired — `c0` was dying in
     // unreachable state and would have orphaned its child.
+    //
+    // 日本語
+    // 「両方」のチャネルが killSync を受け取った。修正前は `c1`（`channelInfo` にある新しいほう）だけが発火し —
+    // `c0` は到達不能な状態で終了中のまま、その子プロセスを孤児にしていた。
     expect(killSyncCalls.sort()).toEqual(['c0', 'c1']);
 
     // Cleanup: dangling never-resolving promises GC'd by the runner.
+    // 後始末: 決して解決しないぶら下がった Promise はテストランナーが GC する。
     void killPromise;
   });
 
+  // 【補足】sendPrompt: クライアントからのプロンプトを子プロセスへ転送する処理のテスト群。クライアントが偽装し得る
+  // _meta キー（再試行・継続・チャネル分類など）の除去、信頼済みコンテキストからのメタデータ注入、FIFO キュー、
+  // ターン終端（turn_complete / turn_error）の発行、複数クライアントへのエコーなどを検証する。
   describe('sendPrompt', () => {
+    // 【補足】キュー待ち中に所有者が信頼を失った場合、Workflow の書き込み許可を（キュー投入時ではなく）送出時点で読み直すことを検証する。
     it('reads Workflow write authorization at dispatch after a queued owner loses trust', async () => {
       const first = deferred<void>();
       const handle = makeChannel({
@@ -18282,6 +19851,7 @@ describe('createAcpSessionBridge', () => {
       }
     });
 
+    // 【補足】プロンプトを転送し、エージェントの応答を返すことを検証する（最も基本的な流れ）。
     it('forwards a prompt and returns the agent response', async () => {
       const handles: ChannelHandle[] = [];
       const factory: ChannelFactory = async () => {
@@ -18304,6 +19874,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】クライアントの入力を検証した後に、権威ある呼び出しメタデータを再構築することを検証する。
     it('rebuilds authoritative invocation metadata after client validation', async () => {
       const handle = makeChannel();
       const bridge = makeBridge({ channelFactory: async () => handle.channel });
@@ -18424,6 +19995,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】turn_error によって再試行可能になっていない場合は、クライアントの retry 指定を無視することを検証する。
     it('ignores client retry when no turn_error made the session retryable', async () => {
       const handle = makeChannel();
       const bridge = makeBridge({ channelFactory: async () => handle.channel });
@@ -18442,6 +20014,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】turn_error がないのにクライアントが偽装した retry メタデータは除去することを検証する。
     it('strips client-spoofed retry metadata without a turn_error', async () => {
       const handle = makeChannel();
       const bridge = makeBridge({ channelFactory: async () => handle.channel });
@@ -18459,6 +20032,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】クライアントが偽装した continue のメタキーを除去することを検証する（設定できるのは continueSession だけ）。
     it('strips a client-spoofed continue meta key (only continueSession may set it)', async () => {
       const handle = makeChannel();
       const bridge = makeBridge({ channelFactory: async () => handle.channel });
@@ -18482,6 +20056,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】クライアントが偽装した restoreAskUserQuestion のメタキーを除去することを検証する。
     it('strips a client-spoofed restoreAskUserQuestion meta key', async () => {
       const handle = makeChannel();
       const bridge = makeBridge({ channelFactory: async () => handle.channel });
@@ -18501,6 +20076,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】スイッチがオフの場合、ask_user_question を自動復元しないことを検証する。
     it('does not auto-restore ask_user_question when the switch is off', async () => {
       const handle = makeChannel({
         loadSessionImpl: () => ({
@@ -18519,6 +20095,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】load がヒントを示しスイッチがオンなら、追跡付きの復元プロンプトを発射することを検証する。
     it('fires a tracked restore prompt when load hints and the switch is on', async () => {
       const handle = makeChannel({
         promptImpl: () => ({ stopReason: 'end_turn' }),
@@ -18549,6 +20126,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】追跡付きの復元プロンプトを、デーモンの整合性ゲートが受け付けるまで先送りすることを検証する。
     it('defers a tracked restore prompt until the daemon integrity gate admits it', async () => {
       const handle = makeChannel({
         promptImpl: () => new Promise(() => undefined),
@@ -18589,6 +20167,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】デーモンの整合性ゲートが拒否した先送り中の復元プロンプトは破棄することを検証する。
     it('discards a deferred restore prompt rejected by the daemon integrity gate', async () => {
       const handle = makeChannel({
         promptImpl: () => new Promise(() => undefined),
@@ -18623,6 +20202,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】追跡付きの resume プロンプトを、デーモンの整合性ゲートが受け付けるまで先送りすることを検証する。
     it('defers a tracked resume prompt until the daemon integrity gate admits it', async () => {
       const handle = makeChannel({
         promptImpl: () => new Promise(() => undefined),
@@ -18657,6 +20237,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】デーモンの整合性ゲートが拒否した先送り中の resume プロンプトは破棄することを検証する。
     it('discards a deferred resume prompt rejected by the daemon integrity gate', async () => {
       const handle = makeChannel({
         promptImpl: () => new Promise(() => undefined),
@@ -18691,6 +20272,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】アタッチしたクライアントがいない場合は、復元プロンプトを発射しないことを検証する。
     it('does not fire a restore prompt without an attached client', async () => {
       const handle = makeChannel({
         promptImpl: () => ({ stopReason: 'end_turn' }),
@@ -18706,6 +20288,9 @@ describe('createAcpSessionBridge', () => {
 
       // Internal restores (boot rehydrate, keepalive) pass no clientId;
       // nobody could answer the re-hung question, so it must not fire.
+      //
+      // 日本語
+      // 内部的な復元（起動時の再水和（rehydrate）、キープアライブ）は clientId を渡さない。再提示された質問に答えられる人が誰もいないので、発射してはならない。
       await bridge.loadSession({
         sessionId: 'persisted-auq',
         workspaceCwd: WS_A,
@@ -18715,6 +20300,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】チャネル由来でないセッションからは、チャネルの表示用メタデータを除去することを検証する。
     it('strips channel display metadata from non-channel sessions', async () => {
       const handle = makeChannel();
       const bridge = makeBridge({ channelFactory: async () => handle.channel });
@@ -18732,6 +20318,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】偽装された配信メタデータを除去し、信頼済みのコンテキストだけを注入することを検証する。
     it('strips spoofed delivery metadata and injects only trusted context', async () => {
       const handle = makeChannel();
       const bridge = makeBridge({ channelFactory: async () => handle.channel });
@@ -18764,6 +20351,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】信頼済みのコンテキストで明示的に宣言された投稿テキストだけを転送することを検証する。
     it('forwards only explicitly declared submission text from trusted context', async () => {
       const handle = makeChannel();
       const bridge = makeBridge({ channelFactory: async () => handle.channel });
@@ -18799,6 +20387,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】プロンプトの出所（source）は、信頼済みのユーザープロンプトのコンテキストからだけ転送することを検証する。
     it('forwards a prompt source only from trusted user-prompt context', async () => {
       const handle = makeChannel();
       const bridge = makeBridge({ channelFactory: async () => handle.channel });
@@ -18833,10 +20422,15 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】偽装されたチャネルプロンプト分類を除去し、信頼済みのコンテキストだけを注入することを検証する。
     it('strips spoofed channel-prompt classification and injects only trusted context', async () => {
       // `qwen.channel.prompt` opts a turn out of loop-detected rejection,
       // so a forged key must not reach the child; only the authenticated
       // channel-worker flag on the trusted context re-arms it.
+      //
+      // 日本語
+      // `qwen.channel.prompt` は、そのターンをループ検出による拒否の対象外にする。そのため偽造されたキーが子プロセスに
+      // 届いてはならない。それを再び有効にするのは、信頼済みコンテキスト上の認証済みチャネルワーカーのフラグだけである。
       const handle = makeChannel();
       const bridge = makeBridge({ channelFactory: async () => handle.channel });
       const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
@@ -18884,6 +20478,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】Goal 提案の承認権限は、アタッチしているプロンプトの発信者にだけ与えることを検証する。
     it('only grants Goal proposal approval to an attached prompt originator', async () => {
       const handle = makeChannel();
       const bridge = makeBridge({ channelFactory: async () => handle.channel });
@@ -18929,6 +20524,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】1 つのプロンプトから、偽装された retry と continue の両方のメタキーを除去することを検証する。
     it('strips both spoofed retry and continue meta keys from one prompt', async () => {
       const handle = makeChannel();
       const bridge = makeBridge({ channelFactory: async () => handle.channel });
@@ -18952,6 +20548,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】事前チェック中にキャンセルされた継続（continuation）は受け付けないことを検証する。
     it('does not admit a continuation cancelled during precheck', async () => {
       const entered = deferred<void>();
       const precheck = deferred<Record<string, unknown>>();
@@ -19008,6 +20605,7 @@ describe('createAcpSessionBridge', () => {
       }
     });
 
+    // 【補足】事前チェックの途中でクローズ中／クローズ許可中の状態に追い越されたら、継続を拒否することを検証する。
     it.each(['closing', 'authorizing-close'] as const)(
       'rejects a continuation when %s overtakes its precheck',
       async (mode) => {
@@ -19077,6 +20675,7 @@ describe('createAcpSessionBridge', () => {
       },
     );
 
+    // 【補足】存在しないセッションへの continueSession を拒否することを検証する。
     it('rejects continueSession for a nonexistent session', async () => {
       const handle = makeChannel();
       const bridge = makeBridge({ channelFactory: async () => handle.channel });
@@ -19086,6 +20685,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】送出された継続ターンが reject しても、受理の判断（accepted）を返すことを検証する。
     it('returns the accepted decision even if the dispatched continuation turn rejects', async () => {
       const handle = makeChannel({
         promptImpl: () => {
@@ -19103,16 +20703,21 @@ describe('createAcpSessionBridge', () => {
 
       // The turn is admitted, so the ack returns accepted; the async turn
       // failure must be logged/swallowed, not surfaced as a rejection here.
+      //
+      // 日本語
+      // ターンは受け付けられたので、確認応答は accepted を返す。非同期のターン失敗はログ出力／握りつぶしされるべきで、ここで reject として表面化させてはならない。
       const decision = await bridge.continueSession(session.sessionId, {
         promptId: 'p-fail',
       });
       expect(decision.accepted).toBe(true);
       // Let the rejected turn settle — it must not become an unhandled throw.
+      // reject されたターンを決着させる — 未処理の throw になってはならない。
       await new Promise((r) => setTimeout(r, 20));
 
       await bridge.shutdown();
     });
 
+    // 【補足】受理された continueSession が、信頼済みの continue メタ付きで sendPrompt 経由で実行されることを検証する。
     it('routes an accepted continueSession through sendPrompt with the trusted continue meta', async () => {
       const handle = makeChannel({
         promptImpl: () => ({ stopReason: 'end_turn' }),
@@ -19131,6 +20736,9 @@ describe('createAcpSessionBridge', () => {
 
       // Accepted continuation echoes the correlation id and a replay cursor,
       // mirroring the POST /prompt 202 contract.
+      //
+      // 日本語
+      // 受理された継続は、POST /prompt の 202 の契約と同様に、相関 ID とリプレイ用カーソルを返す。
       const decision = await bridge.continueSession(session.sessionId, {
         promptId: 'cont-1',
         confirmCancellation: 'legacy-daemon',
@@ -19142,10 +20750,14 @@ describe('createAcpSessionBridge', () => {
       });
       expect(typeof decision.lastEventId).toBe('number');
       // Epoch token pairs with the cursor (DAEMON-001), same as the 202 envelope.
+      // エポックトークンはカーソルと対になる（DAEMON-001）。202 のエンベロープと同じ。
       expect(decision.eventEpoch).toEqual(expect.any(String));
 
       // The continuation runs through the tracked prompt path (fire-and-forget),
       // so the agent receives a prompt() carrying the re-armed continue meta.
+      //
+      // 日本語
+      // 継続は追跡付きのプロンプト経路（発射しっぱなし）で実行されるので、エージェントは再び有効化された continue メタを持つ prompt() を受け取る。
       await vi.waitFor(() => {
         expect(handle.agent.promptCalls).toHaveLength(1);
       });
@@ -19160,6 +20772,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】並行する 2 つの事前チェックが両方受理しても、受け付ける継続は 1 つだけであることを検証する。
     it('admits only one continuation when concurrent pre-checks both accept', async () => {
       const preChecks = deferred<Record<string, unknown>>();
       const prompt = deferred<PromptResponse>();
@@ -19204,6 +20817,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】continueSession が拒否された場合、継続ターンを送出しないことを検証する。
     it('does not dispatch a continuation turn when continueSession is rejected', async () => {
       const handle = makeChannel({
         promptImpl: () => ({ stopReason: 'end_turn' }),
@@ -19223,12 +20837,17 @@ describe('createAcpSessionBridge', () => {
       // Give a (regression) fire-and-forget dispatch enough time to actually
       // reach the agent — a single microtask flush would let one slip through —
       // then assert nothing ran.
+      //
+      // 日本語
+      // （退行時の）発射しっぱなしの送出が実際にエージェントに届くのに十分な時間を与え — マイクロタスクを 1 回流すだけでは
+      // 1 件すり抜けてしまう — その後、何も実行されなかったことをアサートする。
       await new Promise((r) => setTimeout(r, 20));
       expect(handle.agent.promptCalls).toHaveLength(0);
 
       await bridge.shutdown();
     });
 
+    // 【補足】非同期の継続の事前チェックの後で、ツールターンの不一致を拒否することを検証する。
     it('rejects a tool-turn mismatch after the async continuation precheck', async () => {
       const entered = deferred<void>();
       const precheck = deferred<Record<string, unknown>>();
@@ -19263,6 +20882,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】非同期の事前チェックの後で、継続の受付に締め出し（fence）をかけることを検証する。
     it('fences continuation admission after its async precheck', async () => {
       const entered = deferred<void>();
       const precheck = deferred<Record<string, unknown>>();
@@ -19298,6 +20918,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】継続の送出用フェンスを、追跡付きプロンプトへ渡すことを検証する。
     it('passes the continuation dispatch fence into the tracked prompt', async () => {
       const handle = makeChannel({
         promptImpl: () => ({ stopReason: 'end_turn' }),
@@ -19329,6 +20950,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】最初の送出のフェンスが失敗したら、継続を reject することを検証する。
     it('rejects the continuation when its first dispatch fence fails', async () => {
       const precheck = deferred<Record<string, unknown>>();
       let entered: (() => void) | undefined;
@@ -19366,6 +20988,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】ターンの完了を待たずに、最初の送出を確認応答することを検証する。
     it('acknowledges first dispatch without waiting for turn completion', async () => {
       const turn = deferred<PromptResponse>();
       const precheck = deferred<Record<string, unknown>>();
@@ -19412,6 +21035,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】書き込みオブザーバーが例外を投げても、最初の送出は決着することを検証する。
     it('settles first dispatch even when the write observer throws', async () => {
       const handle = makeChannel({
         promptImpl: () => ({ stopReason: 'end_turn' }),
@@ -19446,6 +21070,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】未登録のクライアント ID の continueSession は、事前チェックを実行する前に拒否することを検証する。
     it('rejects continueSession with an unregistered client id before running the pre-check', async () => {
       const handle = makeChannel({
         extMethodImpl: (method) => {
@@ -19459,6 +21084,7 @@ describe('createAcpSessionBridge', () => {
       const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
 
       // No client ids are registered on this session, so any id is untrusted.
+      // このセッションにはクライアント ID が 1 つも登録されていないので、どの ID も信頼されない。
       await expect(
         bridge.continueSession(session.sessionId, {
           clientId: 'not-registered',
@@ -19466,22 +21092,34 @@ describe('createAcpSessionBridge', () => {
       ).rejects.toThrow();
       // Validation precedes the pre-check, so neither the control method nor a
       // continuation turn runs.
+      //
+      // 日本語
+      // 検証は事前チェックより先に行われるので、制御メソッドも継続ターンも実行されない。
       expect(handle.agent.promptCalls).toHaveLength(0);
 
       await bridge.shutdown();
     });
 
+    // 【補足】継続をビジーなプロンプトとして追跡し、競合するプロンプトをその後ろにキューイングすることを検証する（アイドルの隙間なし、中断なし）。
     it('tracks a continuation as a busy prompt and queues a racing prompt behind it (no idle window, no abort)', async () => {
       // End-to-end guard for the IDX-7 fix: while a continuation runs, the
       // daemon must report the session BUSY (not idle), and a racing
       // POST /prompt must queue behind it via the FIFO rather than be admitted
       // into a "hidden" continuation and abort it.
+      //
+      // 日本語
+      // IDX-7 の修正に対するエンドツーエンドのガード: 継続の実行中、デーモンはセッションをアイドルではなくビジーと
+      // 報告しなければならず、競合する POST /prompt は、「隠れた」継続に受け付けられてそれを中断するのではなく、
+      // FIFO で後ろにキューイングされなければならない。
       let releaseContinuation: (() => void) | undefined;
       const handle = makeChannel({
         promptImpl: async () => {
           // The first prompt is the continuation — hang so we can observe the
           // busy state and the queued racing prompt. Later prompts return at
           // once.
+          //
+          // 日本語
+          // 最初のプロンプトが継続 — ビジー状態とキュー内の競合プロンプトを観測できるよう固まらせる。以降のプロンプトはすぐ返る。
           if (!releaseContinuation) {
             await new Promise<void>((r) => {
               releaseContinuation = r;
@@ -19502,6 +21140,7 @@ describe('createAcpSessionBridge', () => {
       const decision = await bridge.continueSession(session.sessionId);
       expect(decision.accepted).toBe(true);
       // Continuation has reached the agent and is now hanging.
+      // 継続はエージェントに届き、固まっている。
       await vi.waitFor(() => {
         expect(handle.agent.promptCalls).toHaveLength(1);
       });
@@ -19512,11 +21151,15 @@ describe('createAcpSessionBridge', () => {
           .sessions.find((s) => s.sessionId === session.sessionId);
 
       // #1: not idle during the continuation.
+      // #1: 継続中はアイドルではない。
       expect(summaryOf()?.hasActivePrompt).toBe(true);
       expect(summaryOf()?.pendingPromptCount).toBe(1);
 
       // #2: a racing prompt queues behind the continuation (FIFO), it does not
       // run concurrently and does not abort the continuation.
+      //
+      // 日本語
+      // #2: 競合するプロンプトは継続の後ろに（FIFO で）キューイングされ、並行実行もしないし継続を中断もしない。
       const racing = bridge
         .sendPrompt(
           session.sessionId,
@@ -19532,9 +21175,11 @@ describe('createAcpSessionBridge', () => {
         expect(summaryOf()?.pendingPromptCount).toBe(2);
       });
       // Still queued — only the continuation has reached the agent.
+      // まだキューにいる — エージェントに届いたのは継続だけ。
       expect(handle.agent.promptCalls).toHaveLength(1);
 
       // Releasing the continuation lets the queued prompt run in order.
+      // 継続を解放すると、キュー内のプロンプトが順番に実行される。
       releaseContinuation?.();
       await racing;
       await vi.waitFor(() => {
@@ -19544,6 +21189,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】turn_error の後には、retry 指定を 1 回だけ尊重することを検証する。
     it('honors retry once after a turn_error', async () => {
       let calls = 0;
       const handle = makeChannel({
@@ -19600,6 +21246,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】ターンが terminated で終わったとき、構造化された errorKind を付けることを検証する。
     it('adds structured errorKind when a turn ends with terminated', async () => {
       const handle = makeChannel({
         promptImpl: () => {
@@ -19643,6 +21290,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】turn_error に、構造化されたループ検出の詳細を保持することを検証する。
     it('preserves structured loop detection details on turn_error', async () => {
       const handle = makeChannel({
         promptImpl: () => {
@@ -19692,6 +21340,9 @@ describe('createAcpSessionBridge', () => {
       });
       // Structured rejections already ran on the daemon: the forward-failure
       // phantom (`prompt_cancelled{forward_failed}`) must be suppressed.
+      //
+      // 日本語
+      // 構造化された拒否は既にデーモン上で実行済み: 転送失敗の幻のイベント（`prompt_cancelled{forward_failed}`）は抑止されなければならない。
       expect(emittedTypes).not.toContain('prompt_cancelled');
       expect(bridge.getSessionSummary(session.sessionId).turnError).toEqual({
         message: 'Loop protection stopped this turn',
@@ -19703,12 +21354,18 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】user_message_chunk を、同じセッションの「すべての」購読者にエコーすることを検証する（クライアント間同期）。
     it('echoes user_message_chunk to ALL session subscribers (cross-client sync)', async () => {
       // Cross-client sync fix: a prompt sent by client A must be visible
       // to every SSE subscriber of the same session — not just the
       // originator. Before the fix, the interactive prompt path forwarded
       // straight to the agent without publishing `user_message_chunk` to
       // the bus, so peer clients (B, C, ...) never saw A's input.
+      //
+      // 日本語
+      // クライアント間同期の修正: クライアント A が送ったプロンプトは、発信者だけでなく同じセッションのすべての SSE 購読者に
+      // 見えなければならない。修正前は、対話的なプロンプト経路がバスに `user_message_chunk` を発行せずにエージェントへ
+      // 直接転送していたため、他のクライアント（B、C、…）は A の入力を一度も見られなかった。
       const factory: ChannelFactory = async () =>
         makeChannel({ promptImpl: () => ({ stopReason: 'end_turn' }) }).channel;
       const bridge = makeBridge({ channelFactory: factory });
@@ -19724,6 +21381,7 @@ describe('createAcpSessionBridge', () => {
       });
 
       // Collect the first user_message_chunk each subscriber sees.
+      // 各購読者が見る最初の user_message_chunk を集める。
       const firstUserChunk = async (
         iter: AsyncIterable<{
           type: string;
@@ -19769,6 +21427,7 @@ describe('createAcpSessionBridge', () => {
       ];
 
       // Client A sends the prompt with its trusted clientId.
+      // クライアント A が、信頼済みの clientId 付きでプロンプトを送る。
       await bridge.sendPrompt(
         session.sessionId,
         {
@@ -19787,6 +21446,7 @@ describe('createAcpSessionBridge', () => {
       const [aChunk, bChunk] = await Promise.all([aPromise, bPromise]);
 
       // Both subscribers saw the user input echoed to the bus.
+      // 両方の購読者が、バスにエコーされたユーザー入力を見た。
       for (const chunk of [aChunk, bChunk]) {
         const update = (
           chunk.data as {
@@ -19801,9 +21461,13 @@ describe('createAcpSessionBridge', () => {
         expect(update.content).toEqual({ type: 'text', text: 'hello from A' });
         // Originator stamp present so SDK `suppressOwnUserEcho` can dedup
         // on the originator's own UI.
+        //
+        // 日本語
+        // 発信者の印があるので、SDK の `suppressOwnUserEcho` が発信者自身の UI で重複を除去できる。
         expect(chunk.originatorClientId).toBe(session.clientId);
         expect(chunk.promptId).toBe('prompt-echo');
         // Source marker distinguishes the bridge echo from agent content.
+        // 出所マーカーで、ブリッジによるエコーとエージェントの内容を区別する。
         expect((update._meta as { source?: string })?.source).toBe(
           'bridge-echo',
         );
@@ -19820,6 +21484,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】チャネルの表示用テキストだけをエコーし、モデルには完全なコンテキストを転送することを検証する。
     it('echoes only channel display text while forwarding full model context', async () => {
       const handle = makeChannel({
         promptImpl: () => ({ stopReason: 'end_turn' }),
@@ -19872,6 +21537,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】ブロック数の上限の後でも、チャネル表示用テキストのエコー枠を確保することを検証する。
     it('reserves an echo slot for channel display text after the block cap', async () => {
       const handle = makeChannel({
         promptImpl: () => ({ stopReason: 'end_turn' }),
@@ -19917,6 +21583,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】上限の後、空の表示射影のためにエコーのブロックを犠牲にしないことを検証する。
     it('does not sacrifice an echo block for an empty display projection after the cap', async () => {
       const handle = makeChannel({
         promptImpl: () => ({ stopReason: 'end_turn' }),
@@ -19962,6 +21629,9 @@ describe('createAcpSessionBridge', () => {
 
       // An empty projection publishes no visible slot, so reserving one would
       // only overwrite a resource block that the echo must keep.
+      //
+      // 日本語
+      // 空の射影は見える枠を発行しないので、枠を確保しても、エコーが保持すべきリソースブロックを上書きするだけになる。
       await vi.waitFor(() => expect(userChunks).toHaveLength(256));
       expect(userChunks).toEqual(resources);
       abort.abort();
@@ -19969,6 +21639,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】チャネル由来でないセッションでは promptDisplayText を無視することを検証する。
     it('ignores promptDisplayText for non-channel sessions', async () => {
       const promptGate = deferred<PromptResponse>();
       const handle = makeChannel({
@@ -20022,6 +21693,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】意図的に空にした表示射影の場合、すべてのテキストブロックを（エコー上で）隠すことを検証する。
     it('hides every text block for an intentionally empty display projection', async () => {
       const handle = makeChannel({
         promptImpl: () => ({ stopReason: 'end_turn' }),
@@ -20079,6 +21751,10 @@ describe('createAcpSessionBridge', () => {
       // The forwarded display text stays the worker's raw projection; the
       // child's turn recording treats '' as absent and falls back to the
       // prompt's first raw text block ('hidden first'), not `[image]`.
+      //
+      // 日本語
+      // 転送される表示テキストはワーカーの生の射影のまま。子プロセスのターン記録は '' を「なし」として扱い、
+      // `[image]` ではなくプロンプトの最初の生テキストブロック（'hidden first'）にフォールバックする。
       expect(
         handle.agent.promptCalls[0]?._meta?.['qwen.daemon.promptDisplayText'],
       ).toBe('');
@@ -20086,6 +21762,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】不正な null ブロックがあっても、プロンプトの枠をリークしないことを検証する。
     it('does not leak a prompt slot for a malformed null block', async () => {
       const handle = makeChannel({
         promptImpl: () => ({ stopReason: 'end_turn' }),
@@ -20118,6 +21795,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】コンテンツブロック（マルチモーダル）ごとに 1 つの user_message_chunk をエコーすることを検証する。
     it('echoes one user_message_chunk per content block (multi-modal)', async () => {
       const factory: ChannelFactory = async () =>
         makeChannel({ promptImpl: () => ({ stopReason: 'end_turn' }) }).channel;
@@ -20161,6 +21839,7 @@ describe('createAcpSessionBridge', () => {
 
       await drain;
       // One echo frame per content block, in order.
+      // コンテンツブロックごとに 1 つのエコーフレームを、順番どおりに。
       expect(collected).toHaveLength(2);
       expect(collected[0]?.content).toEqual({
         type: 'text',
@@ -20172,6 +21851,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】チャンク単位のアップロードを登録済みクライアントに紐付け、デタッチ時に失効させることを検証する。
     it('binds chunk uploads to registered clients and revokes them on detach', async () => {
       const bridge = makeBridge({
         channelFactory: async () => makeChannel().channel,
@@ -20231,6 +21911,7 @@ describe('createAcpSessionBridge', () => {
       }
     });
 
+    // 【補足】別のクライアントがセッションを開いたままでも、デタッチしたクライアントの一時保存アップロードを解放することを検証する。
     it("frees a detached client's staged uploads while another client keeps the session open", async () => {
       const bridge = makeBridge({
         channelFactory: async () => makeChannel().channel,
@@ -20265,6 +21946,7 @@ describe('createAcpSessionBridge', () => {
       }
     });
 
+    // 【補足】ブリッジの shutdown 時に、保持していた添付ファイルストアをクローズすることを検証する。
     it('closes captured attachment stores during bridge shutdown', async () => {
       const close = vi.spyOn(SessionAttachmentStore.prototype, 'close');
       const bridge = makeBridge({
@@ -20286,6 +21968,7 @@ describe('createAcpSessionBridge', () => {
       }
     });
 
+    // 【補足】イベントバス上には添付ファイルへの参照を保持し、ACP へはバイト列に解決して渡すことを検証する。
     it('keeps attachment references on the event bus and resolves bytes for ACP', async () => {
       const prompts: PromptRequest[] = [];
       const factory: ChannelFactory = async () =>
@@ -20345,6 +22028,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】主のルートで見つからない場合は、フォールバックのルートから添付ファイルを読むことを検証する。
     it('reads attachments from the fallback root when the primary misses', async () => {
       const mainRoot = await fsp.mkdtemp(
         path.join(os.tmpdir(), 'qwen-bridge-main-'),
@@ -20382,6 +22066,7 @@ describe('createAcpSessionBridge', () => {
       }
     });
 
+    // 【補足】稼働していないセッションの deleteSessionAttachments が、両方のルートを削除することを検証する。
     it('deleteSessionAttachments clears both roots for a non-live session', async () => {
       const mainRoot = await fsp.mkdtemp(
         path.join(os.tmpdir(), 'qwen-bridge-main-'),
@@ -20425,6 +22110,7 @@ describe('createAcpSessionBridge', () => {
       }
     });
 
+    // 【補足】テキストとバイナリのファイル添付参照を ACP 向けに解決することを検証する。
     it('resolves text and binary file attachment references for ACP', async () => {
       const prompts: PromptRequest[] = [];
       const bridge = makeBridge({
@@ -20495,6 +22181,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】セッションに保存されたすべての添付ファイルを一覧できることを検証する。
     it('lists every attachment stored for a session', async () => {
       const bridge = makeBridge({
         channelFactory: async () =>
@@ -20527,6 +22214,7 @@ describe('createAcpSessionBridge', () => {
       }
     });
 
+    // 【補足】旧クライアント向けに、エコーにインラインのメディアバイトを保持することを検証する。
     it('keeps inline media bytes in echoes for legacy clients', async () => {
       const bridge = makeBridge({
         channelFactory: async () =>
@@ -20567,6 +22255,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】最後のクライアントのデタッチやセッションの load をまたいで、アップロード済み添付ファイルを保持することを検証する。
     it('retains uploaded attachments across last-client detach and session load', async () => {
       const root = await fsp.mkdtemp(
         path.join(os.tmpdir(), 'qwen-bridge-attachments-'),
@@ -20612,6 +22301,7 @@ describe('createAcpSessionBridge', () => {
       }
     });
 
+    // 【補足】永続化された添付ファイルは、セッションの後始末が要求したときだけ削除することを検証する。
     it('deletes persisted attachments only when session cleanup requests it', async () => {
       const root = await fsp.mkdtemp(
         path.join(os.tmpdir(), 'qwen-bridge-attachments-delete-'),
@@ -20641,6 +22331,7 @@ describe('createAcpSessionBridge', () => {
       }
     });
 
+    // 【補足】killSession が強制 kill にフォールバックした場合でも、アップロード済みメディアを解放することを検証する。
     it('releases uploaded media when killSession falls back to a force kill', async () => {
       // A wedged child never answers the kill's cooperative close-notify,
       // so the close request times out and kill takes the force-kill
@@ -20648,6 +22339,12 @@ describe('createAcpSessionBridge', () => {
       // degrading to the crash-path detach retention. (A structured
       // RequestError answer is the separate definitive-refusal case, where
       // kill spares the channel and retries later.)
+      //
+      // 日本語
+      // 固まった子プロセスは kill の協調的なクローズ通知に決して応答しないので、クローズ要求はタイムアウトし、kill は
+      // 強制 kill のフォールバックを取る。それでもメディアは、クラッシュ経路のデタッチ時保持に格下げされることなく、
+      // すぐに削除されなければならない。（構造化された RequestError の応答は、kill がチャネルを残して後で再試行する、
+      // 別の「決定的な拒否」のケースである。）
       const close = vi.spyOn(SessionAttachmentStore.prototype, 'close');
       const handle = makeChannel({
         extMethodImpl: (method) => {
@@ -20680,10 +22377,15 @@ describe('createAcpSessionBridge', () => {
       }
     });
 
+    // 【補足】cancelSession 時に、発信者の帰属情報付きで prompt_cancelled をブロードキャストすることを検証する。
     it('broadcasts prompt_cancelled with originator attribution on cancelSession', async () => {
       // Cross-client sync: a cancel must surface as a first-class event
       // so peer subscribers don't have to infer it from the absence of
       // further agent chunks.
+      //
+      // 日本語
+      // クライアント間同期: キャンセルは一級のイベントとして表面化しなければならない。そうすれば他の購読者は、
+      // エージェントのチャンクが来なくなったことからキャンセルを推測しなくて済む。
       const factory: ChannelFactory = async () =>
         makeChannel({ promptImpl: () => ({ stopReason: 'end_turn' }) }).channel;
       const bridge = makeBridge({ channelFactory: factory });
@@ -20715,6 +22417,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】アイドル中に繰り返されたキャンセルのブロードキャストを重複除去することを検証する。
     it('deduplicates repeated cancellation broadcasts while idle', async () => {
       const events: BridgeEvent[] = [];
       const handle = makeChannel();
@@ -20738,6 +22441,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】別のプロンプトが始まった後なら、新たなアイドル時キャンセルを許可することを検証する。
     it('allows a new idle cancellation after another prompt starts', async () => {
       const events: BridgeEvent[] = [];
       const handle = makeChannel();
@@ -20765,16 +22469,23 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】プロンプトの途中で発信者の SSE が中断されたら、他の購読者へ prompt_cancelled をブロードキャストすることを検証する。
     it('broadcasts prompt_cancelled to peers when the originator SSE aborts mid-prompt', async () => {
       // Cross-client sync: client disconnect (tab close / network drop /
       // laptop sleep) is the most common cancel trigger in production.
       // The `sendPrompt` `onAbort` path must publish `prompt_cancelled`
       // to peer subscribers — not just the explicit `cancelSession`
       // route. A regression here would silently re-open the gap.
+      //
+      // 日本語
+      // クライアント間同期: クライアントの切断（タブを閉じる／ネットワーク断／ノート PC のスリープ）は、本番環境で最も
+      // よくあるキャンセルの契機である。`sendPrompt` の `onAbort` 経路は、明示的な `cancelSession` ルートだけでなく、
+      // 他の購読者に `prompt_cancelled` を発行しなければならない。ここが退行すると、その穴が黙って再び開いてしまう。
       let releasePrompt: (() => void) | undefined;
       const factory: ChannelFactory = async () =>
         makeChannel({
           // Hang the prompt so it stays in-flight while we abort.
+          // 中断する間も実行中のままであるよう、プロンプトを固まらせる。
           promptImpl: async () => {
             await new Promise<void>((res) => {
               releasePrompt = res;
@@ -20786,6 +22497,7 @@ describe('createAcpSessionBridge', () => {
       const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
 
       // Peer subscriber (a DIFFERENT client watching the same session).
+      // 他の購読者（同じセッションを見ている「別の」クライアント）。
       const peerAbort = new AbortController();
       const peerIter = bridge.subscribeEvents(session.sessionId, {
         signal: peerAbort.signal,
@@ -20799,6 +22511,9 @@ describe('createAcpSessionBridge', () => {
 
       // Originator sends the (hanging) prompt, then its SSE/HTTP signal
       // aborts mid-flight (connection dropped).
+      //
+      // 日本語
+      // 発信者が（固まる）プロンプトを送り、その SSE/HTTP のシグナルが途中で中断される（接続が切れた）。
       const promptAbort = new AbortController();
       const promptPromise = bridge
         .sendPrompt(
@@ -20812,9 +22527,11 @@ describe('createAcpSessionBridge', () => {
         )
         .catch(() => {
           // AbortError is expected — the originator's connection dropped.
+          // AbortError は想定どおり — 発信者の接続が切れたため。
         });
 
       // Give the queue worker a tick to start the prompt, then abort.
+      // キューのワーカーがプロンプトを開始するまで 1 ティック待ってから中断する。
       await new Promise((r) => setTimeout(r, 10));
       promptAbort.abort();
 
@@ -20824,22 +22541,30 @@ describe('createAcpSessionBridge', () => {
         session.sessionId,
       );
       // Attributed to the prompt's originator (whose connection dropped).
+      // プロンプトの発信者（接続が切れた側）に帰属される。
       expect(evt.originatorClientId).toBe(session.clientId);
       expect(evt.promptId).toBe('prompt-cancelled');
 
       // Let the hung promptImpl settle so shutdown doesn't wait on it.
+      // shutdown がそれを待たないよう、固まった promptImpl を決着させる。
       releasePrompt?.();
       await promptPromise;
       peerAbort.abort();
       await bridge.shutdown();
     });
 
+    // 【補足】cancelSession と SSE の中断が競合しても、prompt_cancelled は高々 1 回しか発行されないことを検証する（D2）。
     it('emits prompt_cancelled at most once when cancelSession races the SSE abort (D2)', async () => {
       // doudouOUC #4484 post-merge review (D2): a client that POSTs
       // /cancel and then immediately drops its socket triggers BOTH
       // `cancelSession` and the `sendPrompt` abort path for the same turn.
       // The `cancelBroadcast` latch must dedup so peers see exactly one
       // `prompt_cancelled`.
+      //
+      // 日本語
+      // doudouOUC による #4484 のマージ後レビュー（D2）: /cancel を POST した直後にソケットを切るクライアントは、
+      // 同じターンに対して `cancelSession` と `sendPrompt` の中断経路の「両方」を発動させる。`cancelBroadcast` のラッチが
+      // 重複を除去し、他の購読者には `prompt_cancelled` がちょうど 1 回だけ見えるようにしなければならない。
       let releasePrompt: (() => void) | undefined;
       const factory: ChannelFactory = async () =>
         makeChannel({
@@ -20879,6 +22604,7 @@ describe('createAcpSessionBridge', () => {
 
       await new Promise((r) => setTimeout(r, 10));
       // Both cancel routes fire for the same active prompt.
+      // 同じ実行中のプロンプトに対して、両方のキャンセル経路が発火する。
       await bridge.cancelSession(
         session.sessionId,
         { sessionId: session.sessionId },
@@ -20892,15 +22618,22 @@ describe('createAcpSessionBridge', () => {
       peerAbort.abort();
       await collecting;
       // Exactly one broadcast despite two cancel triggers.
+      // キャンセルの契機が 2 つあっても、ブロードキャストはちょうど 1 回。
       expect(cancelEvents).toHaveLength(1);
       await bridge.shutdown();
     });
 
+    // 【補足】キャンセルのブロードキャスト用ラッチがプロンプトごとにリセットされ、2 つ目のプロンプトでは再びブロードキャストすることを検証する。
     it('resets the cancel-broadcast latch per prompt (a second prompt re-broadcasts)', async () => {
       // Guards the `entry.cancelBroadcast = false` reset at prompt start: if it
       // were removed, every cancel after the first deduped turn would be
       // silently suppressed. Cancel prompt 1 (latch sets), then cancel prompt 2
       // — peers must see a SECOND prompt_cancelled.
+      //
+      // 日本語
+      // プロンプト開始時の `entry.cancelBroadcast = false` のリセットを守る: これが取り除かれると、最初の重複除去された
+      // ターン以降のキャンセルがすべて黙って抑止されてしまう。プロンプト 1 をキャンセル（ラッチが立つ）、続いて
+      // プロンプト 2 をキャンセル — 他の購読者は「2 回目の」prompt_cancelled を見なければならない。
       const releasers: Array<() => void> = [];
       const factory: ChannelFactory = async () =>
         makeChannel({
@@ -20945,19 +22678,25 @@ describe('createAcpSessionBridge', () => {
         await new Promise((r) => setTimeout(r, 5));
       };
 
-      await runTurn(); // prompt 1: latch sets, 1 broadcast
-      await runTurn(); // prompt 2: latch was reset at start → re-broadcasts
+      await runTurn(); // prompt 1: latch sets, 1 broadcast （プロンプト 1: ラッチが立ち、ブロードキャスト 1 回）
+      await runTurn(); // prompt 2: latch was reset at start → re-broadcasts （プロンプト 2: 開始時にラッチがリセットされた → 再びブロードキャストする）
       peerAbort.abort();
       await collecting;
       expect(cancelEvents).toHaveLength(2);
       await bridge.shutdown();
     });
 
+    // 【補足】プロンプトの転送が reject したら、補償として prompt_cancelled{forward_failed} を発行することを検証する（C3）。
     it('emits a compensating prompt_cancelled{forward_failed} when the prompt forward rejects (C3)', async () => {
       // doudouOUC #4484 post-merge review (C3): the user echo is published
       // before the forward. If the forward itself rejects (transport died /
       // ACP error) without a user cancel, peers must still see the turn end
       // — otherwise they sit forever on the echoed input with no response.
+      //
+      // 日本語
+      // doudouOUC による #4484 のマージ後レビュー（C3）: ユーザー入力のエコーは転送より前に発行される。ユーザーの
+      // キャンセルなしに転送自体が reject した場合（トランスポートの死亡／ACP エラー）でも、他の購読者にはターンの
+      // 終了が見えなければならない — さもないと、エコーされた入力の前で応答のないまま永遠に待たされる。
       const h = makeChannel({
         promptImpl: async () => {
           throw new Error('forward boom');
@@ -20991,6 +22730,7 @@ describe('createAcpSessionBridge', () => {
         )
         .catch(() => {
           // forward rejection surfaces to the caller too.
+          // 転送の reject は呼び出し元にも表面化する。
         });
 
       const evt = await peerCancel;
@@ -20998,11 +22738,15 @@ describe('createAcpSessionBridge', () => {
       expect((evt.data as { reason?: string }).reason).toBe('forward_failed');
       // A rejected prompt request has already settled in the child. Sending a
       // late session-scoped cancel here could hit the queued successor.
+      //
+      // 日本語
+      // reject されたプロンプト要求は、子プロセス内では既に決着している。ここで遅れてセッションスコープのキャンセルを送ると、キュー内の後続に当たってしまう可能性がある。
       expect(cancelSpy).not.toHaveBeenCalled();
       peerAbort.abort();
       await bridge.shutdown();
     });
 
+    // 【補足】session_closed に、エンベロープレベルの originatorClientId を記録することを検証する。
     it('stamps envelope originatorClientId on session_closed', async () => {
       const factory: ChannelFactory = async () => makeChannel().channel;
       const bridge = makeBridge({ channelFactory: factory });
@@ -21025,8 +22769,10 @@ describe('createAcpSessionBridge', () => {
 
       const evt = await firstClosed;
       // Envelope-level stamp (new) — sibling events use this field.
+      // エンベロープレベルの記録（新規）— 兄弟イベントはこのフィールドを使う。
       expect(evt.originatorClientId).toBe(session.clientId);
       // Back-compat `data.closedBy` retained.
+      // 後方互換のため `data.closedBy` も残してある。
       expect((evt.data as { closedBy?: string }).closedBy).toBe(
         session.clientId,
       );
@@ -21035,6 +22781,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】session_metadata_updated に、エンベロープレベルの originatorClientId を記録することを検証する。
     it('stamps envelope originatorClientId on session_metadata_updated', async () => {
       const factory: ChannelFactory = async () => makeChannel().channel;
       const bridge = makeBridge({ channelFactory: factory });
@@ -21067,6 +22814,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】本文中の古い sessionId は、ルーティング上の ID で上書きすることを検証する。
     it('overrides a stale sessionId in the body with the routing id', async () => {
       const handles: ChannelHandle[] = [];
       const factory: ChannelFactory = async () => {
@@ -21079,6 +22827,7 @@ describe('createAcpSessionBridge', () => {
 
       await bridge.sendPrompt(session.sessionId, {
         // Body claims a different sessionId — bridge must not honor it.
+        // 本文は別の sessionId を主張している — ブリッジはそれを尊重してはならない。
         sessionId: 'spoofed',
         prompt: [{ type: 'text', text: 'hi' }],
       });
@@ -21089,6 +22838,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】ACP ストリームがプロンプトの書き込みを受け付ける（または拒否する）まで待つことを検証する。
     it.each(['accepts', 'rejects'] as const)(
       'waits until the ACP stream %s the prompt write',
       async (writeOutcome) => {
@@ -21177,6 +22927,7 @@ describe('createAcpSessionBridge', () => {
       },
     );
 
+    // 【補足】認可の変更や送出のキャンセルでフェンスされた ACP 書き込みは行わず、送信枠の予約を解放することを検証する。
     it.each(['authorization change', 'dispatch cancellation'] as const)(
       'skips a fenced ACP write on %s and releases the outbound reservation',
       async (failure) => {
@@ -21292,6 +23043,7 @@ describe('createAcpSessionBridge', () => {
       },
     );
 
+    // 【補足】キューへの受付後に、信頼済みプロンプトの認可を再確認することを検証する。
     it('checks trusted prompt authorization again after queue admission', async () => {
       const { channel, agent } = makeChannel();
       const bridge = makeBridge({ channelFactory: async () => channel });
@@ -21320,6 +23072,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】プロンプト完了時に、呼び出し元の abort リスナーを取り外すことを検証する（リスナーのリーク防止）。
     it('detaches the caller abort listener when the prompt completes', async () => {
       const { channel } = makeChannel();
       const bridge = makeBridge({ channelFactory: async () => channel });
@@ -21336,6 +23089,7 @@ describe('createAcpSessionBridge', () => {
       expect(getEventListeners(caller.signal, 'abort')).toHaveLength(0);
     });
 
+    // 【補足】同じセッションへの並行プロンプトを FIFO で直列化することを検証する。
     it('FIFO-serializes concurrent prompts on the same session', async () => {
       const order: string[] = [];
       let resolveFirst: (() => void) | undefined;
@@ -21371,8 +23125,10 @@ describe('createAcpSessionBridge', () => {
       });
 
       // Give the event loop a chance to run the agent's start handler.
+      // イベントループに、エージェントの開始ハンドラーを実行する機会を与える。
       await new Promise((r) => setTimeout(r, 10));
       // The second prompt MUST NOT have started before the first ended.
+      // 2 つ目のプロンプトは、1 つ目が終わる前に開始しては「ならない」。
       expect(order).toEqual(['start:first']);
 
       resolveFirst!();
@@ -21387,6 +23143,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】セッションごとの保留プロンプト数の既定上限を超えたら、同期的に拒否することを検証する。
     it('rejects prompts past the default per-session pending cap synchronously', async () => {
       let releaseFirst: (() => void) | undefined;
       const factory: ChannelFactory = async () =>
@@ -21425,11 +23182,17 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】未知のセッションやクローズ中のセッションを対象にした sendPrompt は、同期的に例外を投げることを検証する（B-F1）。
     it('throws synchronously when sendPrompt targets an unknown or closing session (B-F1)', async () => {
       // Admission-phase failures must throw SYNCHRONOUSLY: a rejected
       // promise would let the HTTP prompt route return a phantom 202 for a
       // prompt that was never enqueued, and a channel relay would mark the
       // event delivered and lose it instead of waking the session.
+      //
+      // 日本語
+      // 受付段階の失敗は「同期的に」例外を投げなければならない: reject された Promise だと、HTTP のプロンプトルートが
+      // キューに入らなかったプロンプトに対して幻の 202 を返してしまい、チャネルの中継はセッションを起こす代わりに
+      // イベントを配信済みとマークして失ってしまう。
       const closeResult = deferred<Record<string, unknown>>();
       const handle = makeChannel({
         extMethodImpl: (method) => {
@@ -21472,6 +23235,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】maxPendingPromptsPerSession が 0 や Infinity の場合は、保留プロンプト数に上限を設けないことを検証する。
     it.each([[0], [Infinity]])(
       'does not cap pending prompts when maxPendingPromptsPerSession is %s',
       async (maxPendingPromptsPerSession) => {
@@ -21509,6 +23273,7 @@ describe('createAcpSessionBridge', () => {
       },
     );
 
+    // 【補足】失敗したプロンプトが決着した後、保留プロンプトの枠を解放することを検証する。
     it('releases a pending prompt slot after a failed prompt settles', async () => {
       let releaseFirst: (() => void) | undefined;
       let calls = 0;
@@ -21558,6 +23323,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】削除されたキュー内プロンプトは、その FIFO ノードが排出されるまで件数に数え続けることを検証する。
     it('keeps a removed queued prompt counted until its FIFO node drains', async () => {
       let releaseFirst: (() => void) | undefined;
       const factory: ChannelFactory = async () =>
@@ -21617,6 +23383,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】最初から中断済みのプロンプトは、保留数の上限に計上しないことを検証する。
     it('does not count pre-aborted prompts against the pending cap', async () => {
       let releaseFirst: (() => void) | undefined;
       let calls = 0;
@@ -21667,6 +23434,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】キュー内の branchSession の作業は、プロンプトの上限に計上しないことを検証する。
     it('does not count queued branchSession work against the prompt cap', async () => {
       let releaseBranch: (() => void) | undefined;
       const factory: ChannelFactory = async () =>
@@ -21704,6 +23472,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】受け付け済みの操作（branch など）の後ろに、別の操作（rewind など）を直列化することを表形式で検証する。
     it.each([
       { first: 'branch', second: 'rewind' },
       { first: 'rewind', second: 'branch' },
@@ -21763,6 +23532,7 @@ describe('createAcpSessionBridge', () => {
       },
     );
 
+    // 【補足】branch の後ろにキューイングされた rewind が実行されてから、スナップショット一覧に応答することを検証する。
     it('answers the snapshot listing only after a rewind queued behind a branch has run', async () => {
       const tracked = new Set<string>([
         SERVE_CONTROL_EXT_METHODS.sessionBranch,
@@ -21785,6 +23555,7 @@ describe('createAcpSessionBridge', () => {
           }
           if (method === SERVE_STATUS_EXT_METHODS.sessionRewindSnapshots) {
             // What the agent lists once the rewind has truncated.
+            // rewind が切り詰めた後にエージェントが一覧に出すもの。
             return {
               snapshots: rewound
                 ? [{ promptId: 'session########0', turnIndex: 0 }]
@@ -21823,6 +23594,7 @@ describe('createAcpSessionBridge', () => {
       );
 
       // Asked while the rewind is still waiting its turn: no answer yet.
+      // rewind がまだ順番待ちの間に問い合わせる: まだ応答はない。
       let listed: { snapshots: unknown[] } | undefined;
       const listing = bridge
         .getRewindSnapshots(session.sessionId)
@@ -21849,6 +23621,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】受け付け済みの rewind が失敗した後でも、スナップショット一覧には応答することを検証する。
     it('still answers the snapshot listing after an admitted rewind failed', async () => {
       let failed = false;
       const handle = makeChannel({
@@ -21898,6 +23671,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】元のセッションがクローズを始めたら、キュー内の操作を拒否することを表形式で検証する。
     it.each([
       {
         operation: 'branch',
@@ -21948,6 +23722,7 @@ describe('createAcpSessionBridge', () => {
       },
     );
 
+    // 【補足】プロンプトが特定の区間にある間は、各操作を拒否することを表形式で検証する。
     it.each(
       [
         {
@@ -22009,6 +23784,7 @@ describe('createAcpSessionBridge', () => {
       },
     );
 
+    // 【補足】送出済みの操作は、タイムアウトして後からコミットされるのではなく、完了を待つことを表形式で検証する。
     it.each([
       {
         operation: 'branch',
@@ -22061,6 +23837,7 @@ describe('createAcpSessionBridge', () => {
       },
     );
 
+    // 【補足】送出済みのメソッドは、トランスポートが閉じたら reject することを表形式で検証する。
     it.each([
       {
         method: SERVE_CONTROL_EXT_METHODS.sessionBranch,
@@ -22098,6 +23875,7 @@ describe('createAcpSessionBridge', () => {
       },
     );
 
+    // 【補足】メソッドが失敗しても、プロンプトキューが壊れない（後続をブロックしない）ことを表形式で検証する。
     it.each([
       {
         method: SERVE_CONTROL_EXT_METHODS.sessionBranch,
@@ -22135,6 +23913,7 @@ describe('createAcpSessionBridge', () => {
       },
     );
 
+    // 【補足】エージェント側の branch のビジー応答を SessionBusyError に変換することを検証する。
     it('maps an agent-side branch busy response to SessionBusyError', async () => {
       const handle = makeChannel({
         extMethodImpl: (method) => {
@@ -22161,12 +23940,18 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】branchSession の後始末が失敗したとき、子プロセスのクローズ拒否の詳細をログに出すことを検証する。
     it('logs the child close-refusal detail when branchSession cleanup fails', async () => {
       // The restore of a committed branch fails, and the child then also
       // refuses the live-state cleanup close with a RequestError. The
       // cleanup log must carry the child's real detail — the refusal
       // crosses the ACP wire as a plain JSON-RPC error record, which raw
       // template interpolation collapses to `[object Object]`.
+      //
+      // 日本語
+      // コミットされた branch の復元が失敗し、さらに子プロセスが稼働状態の後始末のクローズを RequestError で拒否する。
+      // 後始末のログは子プロセスの実際の詳細を含まなければならない — 拒否は素の JSON-RPC エラーレコードとして
+      // ACP の通信路を越えてくるので、素朴なテンプレート埋め込みでは `[object Object]` に潰れてしまう。
       const stderrSpy = vi
         .spyOn(process.stderr, 'write')
         .mockImplementation(() => true);
@@ -22217,6 +24002,7 @@ describe('createAcpSessionBridge', () => {
       }
     });
 
+    // 【補足】過去時点からの branch を、復元せずに元セッションのチャネル上で送出することを検証する。
     it('dispatches a historical branch on the source channel without restoring it', async () => {
       // Overlap construction: channel A hosts two sessions; killing the
       // first one fails at the agent close, so the bridge marks A dying
@@ -22225,6 +24011,12 @@ describe('createAcpSessionBridge', () => {
       // spawns a fresh channel B. Pre-fix, branchSession dispatched the
       // source-session mutation through B (`ensureChannel().connection`),
       // which does not own the session.
+      //
+      // 日本語
+      // 重なりの構築: チャネル A が 2 つのセッションをホストする。1 つ目を kill するとエージェントのクローズで失敗するので、
+      // ブリッジは A を終了中とマークし、決して完了しない kill を開始する（ファクトリーの上書き）。2 つ目のセッションは
+      // A 上で稼働したまま、次の `ensureChannel()` が新しいチャネル B を起動する。修正前の branchSession は、
+      // 元セッションへの変更を B（`ensureChannel().connection`）経由で送出していたが、B はそのセッションを所有していない。
       const handles: ChannelHandle[] = [];
       const factory: ChannelFactory = async () => {
         const h = makeChannel({
@@ -22246,6 +24038,9 @@ describe('createAcpSessionBridge', () => {
       };
       // Thread scope so the second spawn gets its own session multiplexed
       // onto channel A instead of attaching to the first one.
+      //
+      // 日本語
+      // thread スコープにして、2 回目の spawn が 1 つ目にアタッチするのではなく、チャネル A 上に多重化された独自のセッションを得るようにする。
       const bridge = makeBridge({
         channelFactory: factory,
         sessionScope: 'thread',
@@ -22257,6 +24052,9 @@ describe('createAcpSessionBridge', () => {
 
       // Force-kill the first session; the refused agent close marks
       // channel A dying and hangs on the never-resolving kill.
+      //
+      // 日本語
+      // 1 つ目のセッションを強制 kill する。拒否されたエージェントクローズがチャネル A を終了中とマークし、決して解決しない kill で固まる。
       const killPromise = bridge.killSession(first.sessionId);
       await vi.waitFor(() =>
         expect(
@@ -22275,6 +24073,9 @@ describe('createAcpSessionBridge', () => {
 
       // The source-session mutation landed on A (the owner channel) and did
       // not spawn a second channel just to restore the persisted branch.
+      //
+      // 日本語
+      // 元セッションへの変更は A（所有者のチャネル）に届き、永続化された branch を復元するためだけに 2 つ目のチャネルを起動してはいない。
       expect(handles).toHaveLength(1);
       expect(handles[0]?.agent.extMethodCalls).toContainEqual(
         expect.objectContaining({
@@ -22286,9 +24087,13 @@ describe('createAcpSessionBridge', () => {
 
       // Cleanup: the kill and the dying channel never settle — same
       // fire-and-forget pattern as the other hanging-kill overlap tests.
+      //
+      // 日本語
+      // 後始末: kill と終了中のチャネルは決して決着しない — 固まる kill を伴う他の重なりテストと同じ、発射しっぱなしのパターン。
       void killPromise;
     });
 
+    // 【補足】稼働セッションの容量が満杯でも、永続化された branch は作成できることを検証する。
     it('creates a persisted branch even when live session capacity is full', async () => {
       const attachmentRoot = await fsp.mkdtemp(
         path.join(os.tmpdir(), 'qwen-branch-attachments-'),
@@ -22346,6 +24151,7 @@ describe('createAcpSessionBridge', () => {
       }
     });
 
+    // 【補足】v1 の呼び出し元向けに、最新状態の branch を復元することを検証する。
     it('restores a latest-state branch for v1 callers', async () => {
       const handle = makeChannel({
         extMethodImpl: (method) => {
@@ -22407,6 +24213,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】最新状態の worktree branch は永続化したまま、その対象 ID を転送することを検証する。
     it('keeps a latest-state worktree branch persisted and forwards its target id', async () => {
       const targetSessionId = '11111111-1111-4111-8111-111111111111';
       const handle = makeChannel({
@@ -22440,6 +24247,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】セッション数の上限に達している場合、永続化 worktree branch を送出前に拒否することを検証する。
     it('rejects a persisted worktree branch before dispatch at the session cap', async () => {
       const targetSessionId = '11111111-1111-4111-8111-111111111111';
       const handle = makeChannel();
@@ -22466,6 +24274,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】返された対象 ID が変わってしまった永続化 branch を拒否することを検証する。
     it('rejects a persisted branch whose returned target id changed', async () => {
       const targetSessionId = '11111111-1111-4111-8111-111111111111';
       const handle = makeChannel({
@@ -22492,6 +24301,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】失敗したプロンプトが、後続のプロンプトのためのキューを壊さないことを検証する。
     it('a failed prompt does not poison the queue for subsequent prompts', async () => {
       let promptCount = 0;
       const handles: ChannelHandle[] = [];
@@ -22531,6 +24341,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】プロンプトの実行中は launchSessionForkAgent を拒否することを検証する。
     it('rejects launchSessionForkAgent while a prompt is active', async () => {
       let releasePrompt: (() => void) | undefined;
       const handle = makeChannel({
@@ -22562,6 +24373,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】未知のセッション ID に対して SessionNotFoundError を投げることを検証する。
     it('throws SessionNotFoundError for unknown session ids', async () => {
       const bridge = makeBridge({
         channelFactory: async () => {
@@ -22577,7 +24389,10 @@ describe('createAcpSessionBridge', () => {
     });
   });
 
+  // 【補足】turn_complete の promptCancelled フラグ: ターンがキャンセルで終わったかどうかを、停止理由（stopReason）と
+  // キャンセル時刻から判定して turn_complete イベントに付けることを検証するテスト群。
   describe('turn_complete promptCancelled', () => {
+    // 【補足】停止理由とキャンセルのメタデータの組み合わせごとに、promptCancelled が正しく判定されることを表形式で検証する。
     it.each([
       ['cancelled', { cancelledAt: 4_500, elapsedMs: 3_500 }, true],
       ['end_turn', { cancelledAt: 4_500, elapsedMs: 3_500 }, false],
@@ -22625,7 +24440,10 @@ describe('createAcpSessionBridge', () => {
     );
   });
 
+  // 【補足】turn_complete の promptBlocked: 子プロセスが _meta の 'qwen.promptBlocked' で「プロンプトがブロックされた」ことを
+  // 示した場合に、その値を検証して turn_complete に反映することのテスト群。
   describe('turn_complete promptBlocked', () => {
+    // 【補足】promptBlocked のメタデータは真偽値 true のときだけ有効とみなす（'yes' などは無効）ことを表形式で検証する。
     it.each([
       [true, true],
       ['yes', false],
@@ -22665,7 +24483,9 @@ describe('createAcpSessionBridge', () => {
     });
   });
 
+  // 【補足】turn_complete の branchPoint: 完了したターンに、そこから分岐（branch）できる地点の情報を付けて発行するテスト群。
   describe('turn_complete branchPoint', () => {
+    // 【補足】検証済みの完了ターンの分岐点を発行することを検証する。
     it('publishes a validated completed-turn branch point', async () => {
       const events: BridgeEvent[] = [];
       const handle = makeChannel({
@@ -22709,6 +24529,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】完了ターンの分岐点が、リングバッファのリプレイと圧縮（compaction）の後にも保持されることを検証する。
     it('retains a completed-turn branch point in ring replay and compaction', async () => {
       const branchPoint = {
         assistantRecordUuid: '11111111-1111-4111-8111-111111111111',
@@ -22757,6 +24578,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】不正なフィールドを含む分岐メタデータは捨てることを表形式で検証する。
     it.each([
       {
         invalidField: 'assistant UUID',
@@ -22820,7 +24642,10 @@ describe('createAcpSessionBridge', () => {
     );
   });
 
+  // 【補足】pendingPromptList: セッションの保留中（実行中＋キュー待ち）のプロンプト一覧の管理と、その変化を通知する
+  // pending_prompt_added / pending_prompt_completed イベント、および removePendingPrompt による削除のテスト群。
   describe('pendingPromptList', () => {
+    // 【補足】プロンプトが 1 つだけ（すぐ実行される）の場合は追跡するが、pending_prompt_added を発行しないことを検証する。
     it('tracks a single prompt without publishing a pending_prompt_added event', async () => {
       const events: BridgeEvent[] = [];
       const handle = makeChannel({
@@ -22860,6 +24685,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】pending_prompt_added はキューに入ったプロンプトについてだけ発行することを検証する。
     it('publishes pending_prompt_added only for queued prompts', async () => {
       const events: BridgeEvent[] = [];
       let resolveFirst: (() => void) | undefined;
@@ -22963,6 +24789,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】キュー内のプロンプトが昇格したら、Guard の待機所有者をクリアすることを検証する。
     it('clears the Guard wait owner when a queued prompt is promoted', async () => {
       let resolveFirst!: () => void;
       const firstDone = new Promise<void>((resolve) => {
@@ -23060,6 +24887,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】キュー内の送出が期限切れになったら、終端を発行して Guard を解放することを検証する。
     it('publishes a terminal and releases the Guard when queued dispatch expires', async () => {
       let releaseFirst!: () => void;
       const firstDone = new Promise<void>((resolve) => {
@@ -23130,6 +24958,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】昇格したプロンプトが送出ガードや ACP の拒否で失敗したら、Guard の待機所有者を解放することを検証する。
     it.each(['dispatch guard', 'ACP rejection'] as const)(
       'releases the Guard wait owner when a promoted prompt fails at %s',
       async (failure) => {
@@ -23204,6 +25033,7 @@ describe('createAcpSessionBridge', () => {
       },
     );
 
+    // 【補足】removePendingPrompt がキュー内のプロンプトを中断し、一覧から取り除くことを検証する。
     it('removePendingPrompt aborts a queued prompt and removes it from the list', async () => {
       let resolveFirst: (() => void) | undefined;
       const firstDone = new Promise<void>((r) => {
@@ -23333,6 +25163,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】キュー内のプロンプトを削除しても、アップロード済みの添付ファイルは保持することを検証する。
     it('keeps uploaded attachments after deleting a queued prompt', async () => {
       let release!: () => void;
       const gate = new Promise<void>((resolve) => {
@@ -23397,6 +25228,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】受け付け済みのキュー内プロンプトは、開始前に呼び出し元が中断したら実行しないことを検証する。
     it('skips an accepted queued prompt when its caller aborts before it starts', async () => {
       const events: BridgeEvent[] = [];
       let resolveFirst: (() => void) | undefined;
@@ -23466,6 +25298,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】removePendingPrompt が実行中のプロンプトを中断し、キャンセルを発動させることを検証する。
     it('removePendingPrompt aborts a running prompt and triggers cancel', async () => {
       const events: BridgeEvent[] = [];
       let rejectPrompt: ((err: Error) => void) | undefined;
@@ -23504,15 +25337,19 @@ describe('createAcpSessionBridge', () => {
       expect(result.removed).toBe(true);
 
       // The running prompt is removed from the list immediately.
+      // 実行中のプロンプトはすぐに一覧から取り除かれる。
       expect(bridge.getPendingPrompts(session.sessionId)).toHaveLength(0);
 
       // The prompt should reject after the cancel path fires.
+      // キャンセル経路が発火した後、プロンプトは reject されるはず。
       await expect(p1).rejects.toBeDefined();
 
       // Cancel was forwarded to the agent.
+      // キャンセルがエージェントに転送された。
       expect(handle.agent.cancelCalls.length).toBeGreaterThanOrEqual(1);
 
       // A pending_prompt_completed event with state 'removed' was published.
+      // state が 'removed' の pending_prompt_completed イベントが発行された。
       const completedEvents = events.filter(
         (e) => e.type === 'pending_prompt_completed',
       );
@@ -23529,6 +25366,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】削除された実行中プロンプトがまだ決着していない間は、後続のプロンプトをキューにとどめることを検証する。
     it('keeps later prompts queued while a removed running prompt is still settling', async () => {
       let resolveFirst: (() => void) | undefined;
       const firstDone = new Promise<void>((r) => {
@@ -23579,6 +25417,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】未知のセッションに対する removePendingPrompt が SessionNotFoundError を投げることを検証する。
     it('removePendingPrompt throws SessionNotFoundError for unknown sessions', () => {
       const bridge = makeBridge();
       expect(() => bridge.removePendingPrompt('unknown', 'some-id')).toThrow(
@@ -23586,6 +25425,7 @@ describe('createAcpSessionBridge', () => {
       );
     });
 
+    // 【補足】未知のセッションに対する getPendingPrompts が SessionNotFoundError を投げることを検証する。
     it('getPendingPrompts throws SessionNotFoundError for unknown sessions', () => {
       const bridge = makeBridge();
       expect(() => bridge.getPendingPrompts('unknown')).toThrow(
@@ -23594,7 +25434,9 @@ describe('createAcpSessionBridge', () => {
     });
   });
 
+  // 【補足】rateSessionTurn: ターンへの評価（フィードバックの印）を、セッションを所有する子プロセスへ転送する処理のテスト群。
   describe('rateSessionTurn', () => {
+    // 【補足】評価の印を所有する子プロセスへ転送し、その応答を返すことを検証する。
     it('forwards the mark to the owning child and returns its answer', async () => {
       const handle = makeChannel({
         extMethodImpl: (method) => {
@@ -23626,6 +25468,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】収集が抑止された応答も、そのまま変更せずに通すことを検証する。
     it('passes a suppressed collection answer through unchanged', async () => {
       const handle = makeChannel({
         extMethodImpl: (method) =>
@@ -23647,6 +25490,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】未知のセッションに対して SessionNotFoundError を投げることを検証する。
     it('throws SessionNotFoundError for unknown sessions', async () => {
       const bridge = makeBridge();
       await expect(
@@ -23657,6 +25501,7 @@ describe('createAcpSessionBridge', () => {
       ).rejects.toBeInstanceOf(SessionNotFoundError);
     });
 
+    // 【補足】子プロセスでの失敗を呼び出し元へ伝播することを検証する。
     it('propagates child failures', async () => {
       const handle = makeChannel({
         extMethodImpl: (method) => {
@@ -23674,6 +25519,10 @@ describe('createAcpSessionBridge', () => {
       // The JSON-RPC layer sanitizes a plain child Error to the standard
       // internal-error message; the point is that the failure propagates
       // instead of fabricating a recorded answer.
+      //
+      // 日本語
+      // JSON-RPC 層は素の子プロセスの Error を標準の内部エラーメッセージにサニタイズする。要点は、記録済みの応答を
+      // でっち上げるのではなく、失敗が伝播することである。
       await expect(
         bridge.rateSessionTurn(session.sessionId, {
           promptId: 'prompt-feedback',
@@ -23684,7 +25533,11 @@ describe('createAcpSessionBridge', () => {
     });
   });
 
+  // 【補足】getSessionTurnStatus: プロンプト（ターン）の状態を問い合わせる API のテスト群。実行中・キュー待ちは
+  // ライブの保留リストから、決着済みはメモリ上の終端オーバーレイ（最新 64 件）や永続化された turn_result レコードから
+  // 答える。両者の優先順位と、巻き戻しや遅延した読み取りとの競合を検証する。
   describe('getSessionTurnStatus', () => {
+    // 【補足】FIFO による送出が始まる前は startedAt を報告しないことを検証する。
     it('does not report startedAt before FIFO dispatch begins', async () => {
       const handle = makeChannel({
         promptImpl: () => ({ stopReason: 'end_turn' }),
@@ -23724,12 +25577,17 @@ describe('createAcpSessionBridge', () => {
       // Asserted outside the callback: the bridge swallows exceptions thrown
       // inside onPromptAdmitted, so an in-callback assertion would surface as
       // a misleading async-contract failure instead of an ordering one.
+      //
+      // 日本語
+      // コールバックの外でアサートする: ブリッジは onPromptAdmitted の中で投げられた例外を握りつぶすので、コールバック内の
+      // アサーションは順序の失敗ではなく、紛らわしい非同期契約の失敗として表面化してしまう。
       expect(admittedPromptCallCount).toBe(0);
 
       await prompt;
       await bridge.shutdown();
     });
 
+    // 【補足】実行中のターンを、ライブの保留リストから報告することを検証する。
     it('reports the running turn from the live pending list', async () => {
       let resolveTurn: (() => void) | undefined;
       const turnGate = new Promise<void>((r) => {
@@ -23781,6 +25639,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】ライブの promptText を TURN_RESULT_TEXT_MAX_CHARS で切り詰めることを表形式で検証する。
     it.each([
       {
         name: 'BMP overflow',
@@ -23861,6 +25720,7 @@ describe('createAcpSessionBridge', () => {
       },
     );
 
+    // 【補足】/prompt と同様に、他人の clientId を拒否することを検証する。
     it('rejects a foreign clientId like /prompt does', async () => {
       const bridge = makeBridge({
         channelFactory: async () => makeChannel().channel,
@@ -23874,6 +25734,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】実行中のターンの後ろにキューイングされたプロンプトを報告することを検証する。
     it('reports queued prompts behind a running turn', async () => {
       let resolveFirst: (() => void) | undefined;
       const firstGate = new Promise<void>((r) => {
@@ -23915,6 +25776,7 @@ describe('createAcpSessionBridge', () => {
       });
 
       // Current = the running turn, not the queued head.
+      // current は実行中のターンであって、キューの先頭ではない。
       const current = await bridge.getSessionTurnStatus(session.sessionId);
       expect(current).toMatchObject({
         state: 'running',
@@ -23939,6 +25801,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】決着後は、永続化された turn_result レコードにフォールバックすることを検証する。
     it('falls back to persisted turn_result records once settled', async () => {
       const turnResult = {
         promptId: 'prompt-done',
@@ -23992,6 +25855,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】決着済みの繰り返しのポーリングには、補強済みのオーバーレイから再走査なしで応答することを検証する。
     it('serves repeated settled polls from the enriched overlay without rescanning', async () => {
       const turnResult = {
         promptId: 'prompt-cached',
@@ -24051,6 +25915,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】補強されていない終端については、トランスクリプトのレコードが見えるようになるまで再走査し続けることを検証する。
     it('keeps rescanning a non-enriched terminal until the transcript record is visible', async () => {
       let turnResult: {
         promptId: string;
@@ -24088,6 +25953,10 @@ describe('createAcpSessionBridge', () => {
 
       // First poll: the overlay terminal exists but the child transcript has
       // no record yet — serve the terminal without caching it as enriched.
+      //
+      // 日本語
+      // 1 回目のポーリング: オーバーレイの終端は存在するが、子プロセスのトランスクリプトにはまだレコードがない —
+      // 補強済みとしてキャッシュせずに終端を返す。
       const first = await bridge.getSessionTurnStatus(
         session.sessionId,
         undefined,
@@ -24102,6 +25971,7 @@ describe('createAcpSessionBridge', () => {
       expect(turnStatusReads).toBe(1);
 
       // The transcript record becomes visible afterwards.
+      // その後、トランスクリプトのレコードが見えるようになる。
       turnResult = {
         promptId: 'prompt-late',
         state: 'completed',
@@ -24128,6 +25998,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】resultCode が欠けた切り詰め済みの永続化レコードに、既定の resultCode を補うことを検証する。
     it('defaults resultCode for truncated persisted records missing it', async () => {
       const turnResult = {
         promptId: 'prompt-truncated-legacy',
@@ -24176,6 +26047,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】未知の promptId には undefined を、current が空なら idle を返すことを検証する。
     it('resolves undefined for unknown promptId and idle for empty current', async () => {
       const handle = makeChannel({
         promptImpl: () => ({ stopReason: 'end_turn' }),
@@ -24201,6 +26073,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】永続化レコードよりライブのキュー状態を優先することを検証する。
     it('prefers live queue state over persisted records', async () => {
       let resolveTurn: (() => void) | undefined;
       const turnGate = new Promise<void>((r) => {
@@ -24250,6 +26123,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】完了したターンは、トランスクリプトのレコードが現れる前からポーリング可能であることを検証する。
     it('keeps a completed turn pollable before its transcript record appears', async () => {
       const handle = makeChannel({
         promptImpl: () => ({ stopReason: 'end_turn' }),
@@ -24285,6 +26159,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】永続化レコードの検索が保留中に発行された終端を観測することを検証する。
     it('observes a terminal published while persisted lookup is pending', async () => {
       let resolveLookup!: () => void;
       const lookupGate = new Promise<void>((resolve) => {
@@ -24329,6 +26204,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】永続化レコードの検索が保留中に受け付けられた、正確に一致するライブのターンを観測することを検証する。
     it('observes an exact live turn admitted while persisted lookup is pending', async () => {
       const lookup = deferred<{
         v: number;
@@ -24377,6 +26253,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】永続化レコードの検索が reject しても、その間に発行された終端を使うことを検証する。
     it('uses a terminal published while persisted lookup rejects', async () => {
       let rejectLookup!: (error: Error) => void;
       const lookupGate = new Promise<never>((_resolve, reject) => {
@@ -24420,6 +26297,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】永続化レコードの検索が reject しても、その間に受け付けられた現在のライブのターンを観測することを検証する。
     it('observes a current live turn admitted while persisted lookup rejects', async () => {
       const lookup = deferred<never>();
       const turn = deferred<PromptResponse>();
@@ -24460,6 +26338,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】読み取りが失敗している間に、巻き戻しでクリアされたオーバーレイを復活させないことを検証する。
     it('does not resurrect an overlay cleared by rewind while a read fails', async () => {
       const lookup = deferred<never>();
       let lookupStarted = false;
@@ -24502,6 +26381,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】走査が遅れて解決しても、巻き戻しで消えた結果を復活させないことを検証する。
     it('does not resurrect a rewound-away result when a scan resolves late', async () => {
       const lookup = deferred<{
         v: number;
@@ -24560,6 +26440,7 @@ describe('createAcpSessionBridge', () => {
       });
 
       // The late pre-rewind record must be neither returned nor cached.
+      // 遅れて届いた巻き戻し前のレコードは、返しても、キャッシュしてもならない。
       await expect(status).resolves.toBeUndefined();
       await expect(
         bridge.getSessionTurnStatus(
@@ -24571,6 +26452,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】削除された実行中プロンプトは、決着するまで見えたままであることを検証する。
     it('keeps a removed running prompt visible until it settles', async () => {
       const turn = deferred<PromptResponse>();
       const handle = makeChannel({
@@ -24621,6 +26503,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】削除されたキュー内プロンプトは、queued ではなく cancelled として射影されることを検証する。
     it('projects a removed queued prompt as cancelled instead of queued', async () => {
       let resolveFirst: (() => void) | undefined;
       const firstGate = new Promise<void>((r) => {
@@ -24688,6 +26571,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】永続化されたテキストで補強しても、終端の結果（outcome）が権威を持ち続けることを検証する。
     it('keeps terminal outcome authoritative while persisted text enriches it', async () => {
       const handle = makeChannel({
         promptImpl: () => ({ stopReason: 'end_turn' }),
@@ -24732,6 +26616,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】期限切れのエラーオーバーレイより、決着したトランスクリプトの結果を優先することを検証する。
     it('prefers the settled transcript outcome over a deadline error overlay', async () => {
       const handle = makeChannel({
         promptImpl: () => new Promise<PromptResponse>(() => {}),
@@ -24767,6 +26652,10 @@ describe('createAcpSessionBridge', () => {
       // The child settled after the deadline latch: both poll shapes return
       // the persisted outcome, never the error overlay enriched with a
       // successful resultText.
+      //
+      // 日本語
+      // 子プロセスは期限のラッチの後に決着した: 両方のポーリング形式とも永続化された結果を返し、成功の resultText で
+      // 補強されたエラーオーバーレイを返すことは決してない。
       await expect(
         bridge.getSessionTurnStatus(
           session.sessionId,
@@ -24788,6 +26677,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】子プロセスが決着するまでは、期限切れエラーのポーリング結果を維持することを検証する。
     it('keeps the deadline error poll until the child settles', async () => {
       const handle = makeChannel({
         promptImpl: () => new Promise<PromptResponse>(() => {}),
@@ -24812,6 +26702,9 @@ describe('createAcpSessionBridge', () => {
 
       // No persisted record yet: the overlay deadline error stands, and it
       // must not be enriched with any resultText.
+      //
+      // 日本語
+      // まだ永続化レコードがない: オーバーレイの期限切れエラーが有効で、どんな resultText でも補強してはならない。
       const status = await bridge.getSessionTurnStatus(
         session.sessionId,
         undefined,
@@ -24828,6 +26721,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】永続化レコードもエラーである場合は、オーバーレイのエラーを維持することを検証する。
     it('keeps the overlay error when the persisted record is also an error', async () => {
       const handle = makeChannel({
         promptImpl: () => new Promise<PromptResponse>(() => {}),
@@ -24861,6 +26755,9 @@ describe('createAcpSessionBridge', () => {
 
       // Both sources disagree on the error text only; the caller-facing
       // deadline terminal stays authoritative.
+      //
+      // 日本語
+      // 両方の情報源が食い違うのはエラーテキストだけ。呼び出し元に見える期限切れの終端が権威を持ち続ける。
       const status = await bridge.getSessionTurnStatus(
         session.sessionId,
         undefined,
@@ -24873,6 +26770,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】永続化された結果が期限切れエラーに取って代わっても、信頼済みのプロンプト射影は維持することを検証する。
     it('keeps the trusted prompt projection when a persisted result supersedes a deadline error', async () => {
       const handle = makeChannel({
         promptImpl: () => new Promise<PromptResponse>(() => {}),
@@ -24920,6 +26818,9 @@ describe('createAcpSessionBridge', () => {
 
       // The persisted non-error outcome supersedes the deadline error, but
       // the prompt display projection stays the bridge's trusted one.
+      //
+      // 日本語
+      // 永続化された非エラーの結果は期限切れエラーに取って代わるが、プロンプトの表示射影はブリッジの信頼済みのもののままである。
       const status = await bridge.getSessionTurnStatus(
         session.sessionId,
         undefined,
@@ -24933,6 +26834,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】永続化後も、信頼済みのプロンプト表示射影を維持することを検証する。
     it('keeps the trusted prompt display projection after persistence', async () => {
       const handle = makeChannel({
         promptImpl: () => ({ stopReason: 'end_turn' }),
@@ -24950,6 +26852,10 @@ describe('createAcpSessionBridge', () => {
                   // (hidden context included); the trusted projection must
                   // still win on the poll surface, while the persisted
                   // result text stays authoritative.
+                  //
+                  // 日本語
+                  // 子プロセスのレコードは生のブロックから導出した値（隠しコンテキストを含む）を持つ。ポーリングの表面では
+                  // 信頼済みの射影が勝たなければならず、一方で永続化された結果テキストは権威を持ち続ける。
                   promptText: 'internal channel instructions\n\nhello',
                   resultText: 'settled answer',
                 },
@@ -24988,6 +26894,7 @@ describe('createAcpSessionBridge', () => {
         resultText: 'settled answer',
       });
       // The enriched fast path serves the same trusted projection.
+      // 補強済みの高速経路も、同じ信頼済みの射影を返す。
       await expect(
         bridge.getSessionTurnStatus(
           session.sessionId,
@@ -25001,6 +26908,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】メモリ上の終端状態は、最新の 64 件だけを保持することを検証する。
     it('keeps only the latest 64 in-memory terminal statuses', async () => {
       const handle = makeChannel({
         promptImpl: () => ({ stopReason: 'end_turn' }),
@@ -25033,6 +26941,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】終端のオーバーレイは、巻き戻しが成功した後でのみクリアすることを検証する。
     it('clears terminal overlays only after a successful rewind', async () => {
       let rewindFails = true;
       const handle = makeChannel({
@@ -25088,6 +26997,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】未知のセッションに対して SessionNotFoundError を投げることを検証する。
     it('throws SessionNotFoundError for unknown sessions', async () => {
       const bridge = makeBridge();
       await expect(bridge.getSessionTurnStatus('unknown')).rejects.toThrow(
@@ -25096,8 +27006,11 @@ describe('createAcpSessionBridge', () => {
     });
   });
 
+  // 【補足】プロンプト終端の「ちょうど 1 回」保証（DAEMON-002/003/004/005）: 1 つの promptId について、正式な
+  // ターン終端イベント（turn_complete / turn_error）が、キャンセル・期限切れ・削除・クローズなどの経路が
+  // 重なっても必ずちょうど 1 回だけ発行されることを検証するテスト群。
   describe('prompt terminal exactly-once (DAEMON-002/003/004/005)', () => {
-    /** All formal turn terminals published for one promptId. */
+    /** All formal turn terminals published for one promptId. （1 つの promptId について発行された、すべての正式なターン終端。） */
     const terminalsFor = (events: BridgeEvent[], promptId: string) =>
       events.filter(
         (e) =>
@@ -25107,6 +27020,8 @@ describe('createAcpSessionBridge', () => {
 
     /** Fake agent: prompts whose first text block is 'wedge' hang forever
      * (agent ignores cancel — FakeAgent's cancel only records the call). */
+    // 【補足】（上の JSDoc の訳）偽エージェント: 最初のテキストブロックが 'wedge' のプロンプトは永遠に固まる
+    // （エージェントはキャンセルを無視する — FakeAgent の cancel は呼び出しを記録するだけ）。
     const wedgeChannel = () =>
       makeChannel({
         promptImpl: async (req: PromptRequest) => {
@@ -25131,6 +27046,7 @@ describe('createAcpSessionBridge', () => {
       return sub;
     };
 
+    // 【補足】キュー内のプロンプトが削除されたら、cancelled の終端をちょうど 1 回だけ発行することを検証する（DAEMON-004）。
     it('publishes exactly one cancelled terminal when a queued prompt is removed (DAEMON-004)', async () => {
       let releaseFirst: (() => void) | undefined;
       const firstDone = new Promise<void>((r) => {
@@ -25174,6 +27090,9 @@ describe('createAcpSessionBridge', () => {
       );
       // B's terminal arrives immediately — while A is still running — as a
       // turn_complete{stopReason:'cancelled'} keyed to B's promptId.
+      //
+      // 日本語
+      // B の終端はすぐに届く — A がまだ実行中の間に — B の promptId に紐付いた turn_complete{stopReason:'cancelled'} として。
       await vi.waitFor(() => {
         const terms = terminalsFor(events, 'prompt-b');
         expect(terms).toHaveLength(1);
@@ -25184,6 +27103,7 @@ describe('createAcpSessionBridge', () => {
         );
       });
       // The pending_prompt_completed{removed} bookkeeping event is unchanged.
+      // pending_prompt_completed{removed} の記帳イベントは変わらない。
       expect(
         events.some(
           (e) =>
@@ -25195,9 +27115,13 @@ describe('createAcpSessionBridge', () => {
       releaseFirst!();
       await expect(p1).resolves.toEqual({ stopReason: 'end_turn' });
       // Caller-facing rejection semantics are unchanged.
+      // 呼び出し元から見た reject の意味論は変わらない。
       await expect(p2).rejects.toMatchObject({ name: 'AbortError' });
       // B's FIFO node reached the head and threw AbortError — the latch
       // must have swallowed the would-be second terminal.
+      //
+      // 日本語
+      // B の FIFO ノードが先頭に達して AbortError を投げた — ラッチが、本来なら 2 回目となる終端を握りつぶしたはずである。
       await new Promise((r) => setTimeout(r, 20));
       expect(terminalsFor(events, 'prompt-b')).toHaveLength(1);
       expect(terminalsFor(events, 'prompt-a')).toHaveLength(1);
@@ -25205,6 +27129,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】エージェントが固まった場合、期限切れの turn_error を発行し、FIFO のロックを解除し、実行中の状態をクリアすることを検証する（DAEMON-003）。
     it('publishes a deadline turn_error, unlocks the FIFO, and clears active state when the agent wedges (DAEMON-003)', async () => {
       let markFollowupStarted!: () => void;
       const followupStarted = new Promise<void>((resolve) => {
@@ -25252,14 +27177,19 @@ describe('createAcpSessionBridge', () => {
       });
       // Active-prompt bookkeeping cleared even though the agent never
       // settled — otherwise the reaper would skip this session forever.
+      //
+      // 日本語
+      // エージェントが一度も決着しなくても、実行中プロンプトの記帳はクリアされる — さもないとリーパーはこのセッションを永遠に飛ばしてしまう。
       expect(bridge.getSessionSummary(session.sessionId).hasActivePrompt).toBe(
         false,
       );
       // Best-effort cancel reached the (uncooperative) agent.
+      // ベストエフォートのキャンセルは（非協力的な）エージェントに届いた。
       await vi.waitFor(() => {
         expect(handle.agent.cancelCalls.length).toBeGreaterThan(0);
       });
       // FIFO released: a follow-up prompt dispatches and completes.
+      // FIFO は解放された: 後続のプロンプトが送出され、完了する。
       const followup = bridge.sendPrompt(
         session.sessionId,
         {
@@ -25288,6 +27218,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】期限内に完了したプロンプトについて、古い期限切れの終端を発行しないことを検証する（DAEMON-003）。
     it('does not publish a stale deadline terminal for a prompt that completed in time (DAEMON-003)', async () => {
       const handle = makeChannel({
         promptImpl: () => ({ stopReason: 'end_turn' }),
@@ -25308,6 +27239,9 @@ describe('createAcpSessionBridge', () => {
       );
       // Wait well past the configured deadline: the timer was cleared (and
       // the latch guards any straggler), so no second terminal appears.
+      //
+      // 日本語
+      // 設定された期限を十分に過ぎるまで待つ: タイマーはクリアされており（遅れてきたものもラッチが防ぐ）、2 回目の終端は現れない。
       await new Promise((r) => setTimeout(r, 150));
       const terms = terminalsFor(events, 'prompt-fast');
       expect(terms).toHaveLength(1);
@@ -25315,6 +27249,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】まだキュー内にある間に期限切れになったプロンプトにも、期限切れの終端を発行することを検証する（DAEMON-003）。
     it('publishes a deadline terminal for a prompt that expires while still queued (DAEMON-003)', async () => {
       const handle = wedgeChannel();
       const bridge = makeBridge({ channelFactory: async () => handle.channel });
@@ -25360,6 +27295,10 @@ describe('createAcpSessionBridge', () => {
       // A queued prompt never ran, so its deadline terminal must not
       // advertise a session-level turnError nor arm the retry path — those
       // belong to the ACTIVE turn only.
+      //
+      // 日本語
+      // キュー内のプロンプトは一度も実行されていないので、その期限切れの終端はセッションレベルの turnError を示しても、
+      // 再試行経路を有効にしてもならない — それらは「実行中の」ターンだけのものである。
       expect(
         bridge.getSessionSummary(session.sessionId).turnError,
       ).toBeUndefined();
@@ -25367,6 +27306,9 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
       // Shutdown flushed the still-wedged head prompt exactly once, and the
       // queued prompt's residual FIFO abort stayed latched.
+      //
+      // 日本語
+      // shutdown はまだ固まっている先頭のプロンプトをちょうど 1 回だけ流し、キュー内プロンプトの残りの FIFO 中断はラッチされたままだった。
       expect(terminalsFor(events, 'prompt-queued-deadline')).toHaveLength(1);
       const headTerms = terminalsFor(events, 'prompt-head');
       expect(headTerms).toHaveLength(1);
@@ -25378,9 +27320,14 @@ describe('createAcpSessionBridge', () => {
       // — the pre-dispatch abort check (reached once shutdown released the
       // wedged head) propagates the deadline reason instead of a generic
       // AbortError.
+      //
+      // 日本語
+      // 呼び出し元は、実行中プロンプトの期限切れと同じ型付きの reject を見る — 送出前の中断チェック（shutdown が固まった
+      // 先頭を解放した時点で到達する）が、一般的な AbortError ではなく期限切れの理由を伝播する。
       await expect(p2).rejects.toBeInstanceOf(PromptDeadlineExceededError);
     });
 
+    // 【補足】デタッチされたセッションでも、最後の保留プロンプトが決着するまで排出を続けることを検証する（DAEMON-005）。
     it('keeps a detached session draining until the last pending prompt settles (DAEMON-005)', async () => {
       let releaseFirst: (() => void) | undefined;
       const firstDone = new Promise<void>((r) => {
@@ -25419,14 +27366,19 @@ describe('createAcpSessionBridge', () => {
 
       // Sole client leaves while A runs and B is queued — the session must
       // keep draining instead of closing (close would abort B).
+      //
+      // 日本語
+      // A の実行中、B がキュー内にある状態で唯一のクライアントが去る — セッションはクローズせずに排出を続けなければならない（クローズすると B が中断される）。
       await bridge.detachClient(session.sessionId, session.clientId);
       expect(bridge.getSessionSummary(session.sessionId)).toBeDefined();
 
       releaseFirst!();
       await expect(p1).resolves.toEqual({ stopReason: 'end_turn' });
       // B completing proves the session survived the drain window.
+      // B が完了したことが、セッションが排出期間を生き延びた証拠である。
       await expect(p2).resolves.toEqual({ stopReason: 'end_turn' });
       // …and only then does the deferred close-on-prompt-complete fire.
+      // …そしてその後で初めて、先送りされていた「プロンプト完了時のクローズ」が発火する。
       await vi.waitFor(() => {
         expect(() => bridge.getSessionSummary(session.sessionId)).toThrow(
           SessionNotFoundError,
@@ -25435,6 +27387,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】session_closed より前に、実行中とキュー内のプロンプトのエラー終端を流すことを検証する（DAEMON-005）。
     it('flushes error terminals for active and queued prompts before session_closed (DAEMON-005)', async () => {
       const handle = wedgeChannel();
       const bridge = makeBridge({ channelFactory: async () => handle.channel });
@@ -25477,11 +27430,15 @@ describe('createAcpSessionBridge', () => {
         );
         // The terminal precedes the session_closed frame — subscribers keyed
         // on promptId observe the turn ending before the session vanishes.
+        //
+        // 日本語
+        // 終端は session_closed フレームより前に来る — promptId で購読している側は、セッションが消える前にターンの終了を観測できる。
         expect(events.indexOf(terms[0]!)).toBeLessThan(closedIdx);
       }
       await bridge.shutdown();
     });
 
+    // 【補足】エージェントが協力する前にセッションがクローズしても、削除された「実行中」プロンプトの終端は発行することを検証する。
     it('still publishes a terminal for a removed RUNNING prompt when the session closes before the agent cooperates', async () => {
       const handle = wedgeChannel();
       const bridge = makeBridge({ channelFactory: async () => handle.channel });
@@ -25503,12 +27460,17 @@ describe('createAcpSessionBridge', () => {
 
       // Remove the RUNNING prompt — the wedged agent ignores the cancel,
       // so no terminal has been published yet.
+      //
+      // 日本語
+      // 「実行中」のプロンプトを削除する — 固まったエージェントはキャンセルを無視するので、まだ終端は発行されていない。
       expect(
         bridge.removePendingPrompt(session.sessionId, 'prompt-removed-running'),
       ).toEqual({ removed: true });
       // The API no longer shows the prompt…
+      // API にはもうプロンプトが表示されない…
       expect(bridge.getPendingPrompts(session.sessionId)).toHaveLength(0);
       // …and a repeat removal is a no-op.
+      // …そして削除を繰り返しても何もしない。
       expect(
         bridge.removePendingPrompt(session.sessionId, 'prompt-removed-running'),
       ).toEqual({ removed: false });
@@ -25517,6 +27479,10 @@ describe('createAcpSessionBridge', () => {
       // Session closes before the agent ever settles: the teardown flush
       // must still see the removed-but-unsettled prompt and publish its
       // terminal before the bus closes.
+      //
+      // 日本語
+      // エージェントが決着する前にセッションがクローズする: 後始末の流し込みは、削除済みだが未決着のプロンプトを
+      // 見つけて、バスが閉じる前にその終端を発行しなければならない。
       await bridge.closeSession(session.sessionId);
 
       const closedIdx = events.findIndex((e) => e.type === 'session_closed');
@@ -25529,6 +27495,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】昇格してから削除された実行中プロンプトが決着しても、completed イベントを重複して発行しないことを検証する。
     it('does not publish a duplicate completed event when a promoted-then-removed running prompt settles', async () => {
       let releaseFirst: (() => void) | undefined;
       const firstDone = new Promise<void>((r) => {
@@ -25552,6 +27519,7 @@ describe('createAcpSessionBridge', () => {
       subscribe(bridge, session.sessionId, events);
 
       // Prompt 1 starts running immediately; prompt 2 queues behind it.
+      // プロンプト 1 はすぐに実行を開始し、プロンプト 2 はその後ろにキューイングされる。
       const p1 = bridge.sendPrompt(
         session.sessionId,
         {
@@ -25573,6 +27541,7 @@ describe('createAcpSessionBridge', () => {
       await new Promise((r) => setTimeout(r, 20));
 
       // Prompt 2 is queued behind prompt 1.
+      // プロンプト 2 はプロンプト 1 の後ろでキューにいる。
       expect(
         bridge
           .getPendingPrompts(session.sessionId)
@@ -25580,6 +27549,7 @@ describe('createAcpSessionBridge', () => {
       ).toBe('queued');
 
       // Release prompt 1 so prompt 2 promotes to running.
+      // プロンプト 1 を解放し、プロンプト 2 を実行中に昇格させる。
       releaseFirst!();
       await p1;
       await new Promise((r) => setTimeout(r, 20));
@@ -25590,11 +27560,13 @@ describe('createAcpSessionBridge', () => {
       ).toBe('running');
 
       // Remove the now-running prompt 2.
+      // いま実行中になったプロンプト 2 を削除する。
       expect(
         bridge.removePendingPrompt(session.sessionId, 'prompt-promoted'),
       ).toEqual({ removed: true });
 
       // Let prompt 2 settle cooperatively.
+      // プロンプト 2 を協調的に決着させる。
       releaseSecond!();
       await p2;
       await new Promise((r) => setTimeout(r, 20));
@@ -25603,6 +27575,11 @@ describe('createAcpSessionBridge', () => {
       // 'removed' one from removePendingPrompt. The result.finally path
       // must NOT publish a second 'completed' event because the
       // isQueued && !pendingEntry.removed guard suppresses it.
+      //
+      // 日本語
+      // prompt-promoted の pending_prompt_completed はちょうど 1 回: removePendingPrompt による 'removed' のもの。
+      // `isQueued && !pendingEntry.removed` のガードが抑止するので、result.finally の経路は 2 回目の 'completed'
+      // イベントを発行しては「ならない」。
       const completedForPromoted = events.filter(
         (e) =>
           e.type === 'pending_prompt_completed' &&
@@ -25616,11 +27593,13 @@ describe('createAcpSessionBridge', () => {
       ).toBe('removed');
 
       // The formal terminal is still published exactly once.
+      // 正式な終端はやはりちょうど 1 回だけ発行される。
       expect(terminalsFor(events, 'prompt-promoted')).toHaveLength(1);
 
       await bridge.shutdown();
     });
 
+    // 【補足】killSession 時、session_died より前に実行中とキュー内のプロンプトのエラー終端を流すことを検証する（DAEMON-005）。
     it('flushes error terminals for active and queued prompts before session_died on killSession (DAEMON-005)', async () => {
       const handle = wedgeChannel();
       const bridge = makeBridge({ channelFactory: async () => handle.channel });
@@ -25663,11 +27642,15 @@ describe('createAcpSessionBridge', () => {
         );
         // The terminal precedes the session_died frame — a reorder that
         // flushes after events.close() would drop it into a closed bus.
+        //
+        // 日本語
+        // 終端は session_died フレームより前に来る — events.close() の後に流すように順序を変えると、閉じたバスに落ちてしまう。
         expect(events.indexOf(terms[0]!)).toBeLessThan(diedIdx);
       }
       await bridge.shutdown();
     });
 
+    // 【補足】キャンセル・削除・期限切れが競合しても、プロンプトごとにちょうど 1 つの終端を発行することを検証する（DAEMON-002）。
     it('publishes exactly one terminal per prompt under cancel + remove + deadline races (DAEMON-002)', async () => {
       const handle = wedgeChannel();
       const bridge = makeBridge({ channelFactory: async () => handle.channel });
@@ -25699,6 +27682,9 @@ describe('createAcpSessionBridge', () => {
 
       // Fire all cancellation paths at once and let the deadline land on
       // top: the latch must keep every promptId at exactly one terminal.
+      //
+      // 日本語
+      // すべてのキャンセル経路を一斉に発火させ、さらに期限切れを重ねる: ラッチはどの promptId もちょうど 1 つの終端に保たなければならない。
       void bridge.cancelSession(session.sessionId).catch(() => {});
       bridge.removePendingPrompt(session.sessionId, 'prompt-b');
       await new Promise((r) => setTimeout(r, 150));
@@ -25707,10 +27693,12 @@ describe('createAcpSessionBridge', () => {
       expect(terminalsFor(events, 'prompt-b')).toHaveLength(1);
       await bridge.shutdown();
       // Shutdown's flush must also stay latched.
+      // shutdown の流し込みもラッチされたままでなければならない。
       expect(terminalsFor(events, 'prompt-a')).toHaveLength(1);
       expect(terminalsFor(events, 'prompt-b')).toHaveLength(1);
     });
 
+    // 【補足】チャネルがクラッシュしたら、保留中のプロンプトごとにちょうど 1 つの turn_error を発行することを検証する。
     it('publishes exactly one turn_error per pending prompt when the channel crashes', async () => {
       const handle = wedgeChannel();
       const bridge = makeBridge({ channelFactory: async () => handle.channel });
@@ -25745,6 +27733,10 @@ describe('createAcpSessionBridge', () => {
       // NOTE: the flush's `channel_closed` terminal and the transport-race
       // rejection compete to publish first; the latch only guarantees
       // exactly-once, not which source wins — so assert type+count only.
+      //
+      // 日本語
+      // 注意: 流し込みによる `channel_closed` の終端と、トランスポート競合による reject が、先に発行しようと競う。
+      // ラッチが保証するのは「ちょうど 1 回」だけで、どちらが勝つかではない — だから種類と件数だけをアサートする。
       await vi.waitFor(() => {
         for (const promptId of ['prompt-a', 'prompt-b']) {
           const terms = terminalsFor(events, promptId);
@@ -25759,6 +27751,9 @@ describe('createAcpSessionBridge', () => {
     });
   });
 
+  // 【補足】ライブ活動の水位線（概要の updatedAt）: 実行されたプロンプトのターン終端ごとに進む「最終活動時刻」の
+  // テスト群。クライアントはこの値でセッション一覧を並べるので、単調増加であること、キュー内だけの終端や
+  // ハートビートでは進まないこと、時計の巻き戻りに強いことが求められる。
   describe('live activity watermark (summary updatedAt)', () => {
     const watermarkOf = (
       bridge: ReturnType<typeof makeBridge>,
@@ -25786,6 +27781,7 @@ describe('createAcpSessionBridge', () => {
           e.promptId === promptId,
       ).length;
 
+    // 【補足】実行中のプロンプトが決着するまでは存在せず、その後は実行中の終端ごとに進むことを検証する。
     it('is absent until a running prompt settles, then advances per running terminal', async () => {
       const handle = makeChannel({});
       const bridge = makeBridge({ channelFactory: async () => handle.channel });
@@ -25793,6 +27789,9 @@ describe('createAcpSessionBridge', () => {
 
       // A freshly spawned entry has observed no terminal, so the field must
       // stay off the wire rather than claiming activity at creation time.
+      //
+      // 日本語
+      // 起動したばかりのエントリはまだ終端を観測していないので、作成時点で活動があったと主張するのではなく、フィールドを通信上に出さないままにしなければならない。
       expect(watermarkOf(bridge, session.sessionId)).toBeUndefined();
 
       await bridge.sendPrompt(session.sessionId, {
@@ -25802,6 +27801,9 @@ describe('createAcpSessionBridge', () => {
       const first = watermarkOf(bridge, session.sessionId);
       // Present as soon as the prompt call settles — no polling window between
       // the terminal and the summary carrying it.
+      //
+      // 日本語
+      // プロンプト呼び出しが決着した時点で存在する — 終端とそれを持つ概要の間にポーリングの隙間はない。
       expect(first).toBeDefined();
       expect(Number.isNaN(Date.parse(first!))).toBe(false);
 
@@ -25816,11 +27818,17 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】時計を固定しても厳密に増加し続け、時計が進めば実時刻に追従することを検証する。
     it('stays strictly increasing under a pinned clock and tracks wall time once it advances', async () => {
       // Pinning Date.now is what actually exercises the logical +1ms
       // tie-breaker: with real time the assertion would pass on wall-clock
       // movement alone. The pinned instant is far in the future so it stays
       // ahead of the entry's real createdAt, which floors the first advance.
+      //
+      // 日本語
+      // Date.now を固定することで、論理的な +1ms のタイブレーカーが実際に検証される: 実時間だと、アサーションは
+      // 時計が進むだけで通ってしまう。固定した時刻は遠い未来にあるので、最初の前進の下限となるエントリの実際の
+      // createdAt より先に保たれる。
       const handle = makeChannel({});
       const bridge = makeBridge({ channelFactory: async () => handle.channel });
       const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
@@ -25846,6 +27854,10 @@ describe('createAcpSessionBridge', () => {
         // apart in production, so a watermark that kept adding the logical
         // millisecond instead of reading the clock would report a just-active
         // session as minutes stale and rank it below quieter rows.
+        //
+        // 日本語
+        // max の実時刻側も固定が必要: 本番ではターンは数秒おきなので、時計を読む代わりに論理的な 1 ミリ秒を加え続ける
+        // 水位線だと、活動したばかりのセッションを数分前のものと報告し、より静かな行より下に並べてしまう。
         nowSpy.mockReturnValue(Date.parse('2126-08-18T08:05:00.000Z'));
         await bridge.sendPrompt(session.sessionId, {
           sessionId: session.sessionId,
@@ -25861,6 +27873,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】実時刻が巻き戻っても、最初の水位線は createdAt を下限とすることを検証する。
     it('floors the first watermark at createdAt under a wall-clock rollback', async () => {
       const handle = makeChannel({});
       const bridge = makeBridge({ channelFactory: async () => handle.channel });
@@ -25872,6 +27885,11 @@ describe('createAcpSessionBridge', () => {
       // carry no emitted-identity list, so a first watermark behind
       // `createdAt` would move an already-emitted row's key backward
       // mid-pass. Pin the clock before creation time to force the rollback.
+      //
+      // 日本語
+      // ライブのみのセッションカーソルは行を `updatedAt ?? createdAt` でキー付けし、発行済み識別子の一覧を持たないので、
+      // 最初の水位線が `createdAt` より前だと、既に発行した行のキーが走査の途中で後ろに戻ってしまう。作成時刻より前に
+      // 時計を固定して巻き戻りを強制する。
       const nowSpy = vi
         .spyOn(Date, 'now')
         .mockReturnValue(createdAtMs - 10_000);
@@ -25890,6 +27908,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】キュー内だけの終端やハートビートでは水位線が進まないことを検証する。
     it('does not advance for a queued-only terminal or a heartbeat', async () => {
       let releaseBlocker: (() => void) | undefined;
       const blocked = new Promise<void>((r) => {
@@ -25930,6 +27949,7 @@ describe('createAcpSessionBridge', () => {
       await new Promise((r) => setTimeout(r, 20));
 
       // Admission and an in-flight running prompt are not terminals.
+      // 受付や実行中のプロンプトは終端ではない。
       expect(watermarkOf(bridge, session.sessionId)).toBeUndefined();
       expect(bridge.removePendingPrompt(session.sessionId, 'prompt-b')).toEqual(
         {
@@ -25938,9 +27958,15 @@ describe('createAcpSessionBridge', () => {
       );
       // Wait for the victim's formal terminal to actually land, otherwise the
       // assertion below would pass simply because nothing happened yet.
+      //
+      // 日本語
+      // 犠牲となったプロンプトの正式な終端が実際に届くのを待つ。さもないと下のアサーションは、まだ何も起きていないというだけで通ってしまう。
       await vi.waitFor(() => expect(terminalCount(events, 'prompt-b')).toBe(1));
       // It published a cancelled terminal but never ran, so it is not
       // conversation activity.
+      //
+      // 日本語
+      // cancelled の終端は発行されたが一度も実行されていないので、会話の活動ではない。
       expect(watermarkOf(bridge, session.sessionId)).toBeUndefined();
 
       releaseBlocker!();
@@ -25952,11 +27978,15 @@ describe('createAcpSessionBridge', () => {
       bridge.recordHeartbeat(session.sessionId);
       // Liveness signals stay separate from conversation activity, otherwise
       // an idle but connected session would keep reordering.
+      //
+      // 日本語
+      // 生存確認のシグナルは会話の活動とは分けておく。さもないと、アイドルだが接続中のセッションが並び替わり続けてしまう。
       expect(watermarkOf(bridge, session.sessionId)).toBe(afterRunningTerminal);
 
       await bridge.shutdown();
     });
 
+    // 【補足】実行中のプロンプトがキャンセルされたら、ちょうど 1 回だけ進むことを検証する。
     it('advances exactly once when a running prompt is cancelled', async () => {
       let observeCancel!: () => void;
       const cancelObserved = new Promise<void>((r) => {
@@ -25993,6 +28023,7 @@ describe('createAcpSessionBridge', () => {
       expect(afterCancel).toBeDefined();
 
       // A cancellation is one terminal, so it is one advance.
+      // キャンセルは 1 つの終端なので、前進も 1 回。
       await new Promise((r) => setTimeout(r, 30));
       expect(terminalCount(events, 'prompt-a')).toBe(1);
       expect(watermarkOf(bridge, session.sessionId)).toBe(afterCancel);
@@ -26000,9 +28031,13 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】実行中のプロンプトが失敗したら、1 回進むことを検証する。
     it('advances once when a running prompt fails', async () => {
       // An error terminal is still a running attempt that settled, so recency
       // moves even though the turn produced no result.
+      //
+      // 日本語
+      // エラー終端も決着した実行中の試みなので、ターンが結果を生まなくても最新性は進む。
       const handle = makeChannel({
         promptImpl: async () => {
           throw new Error('agent blew up');
@@ -26036,6 +28071,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】期限切れの終端が重複して発行されても、ちょうど 1 回だけ進むことを検証する。
     it('advances exactly once for a deadline terminal despite its duplicate publish', async () => {
       // The deadline path publishes twice: `onDeadline` publishes the terminal
       // and rejects the raced prompt, then that rejection reaches the `result`
@@ -26044,6 +28080,12 @@ describe('createAcpSessionBridge', () => {
       // second advance observable — it would report the logical `previous + 1`
       // instead of the wall time the single terminal actually landed at, and
       // one logical turn would outrank a later one.
+      //
+      // 日本語
+      // 期限切れの経路は 2 回発行する: `onDeadline` が終端を発行して競合中のプロンプトを reject し、その reject が `result`
+      // ハンドラーに届いて `publishPromptTerminal` に再入し、そこでプロンプトごとのラッチがそれを捨てる。時計を固定する
+      // のは、2 回目の前進を観測可能にするため — それが起きると、1 回の終端が実際に届いた実時刻ではなく論理的な
+      // `previous + 1` を報告し、1 つの論理ターンが後のターンより上位に来てしまう。
       let releaseLateResult!: () => void;
       const lateResult = new Promise<void>((r) => {
         releaseLateResult = r;
@@ -26060,6 +28102,9 @@ describe('createAcpSessionBridge', () => {
       collectEvents(bridge, session.sessionId, events);
       // The deadline timer is a real timer, so pinning `Date.now` changes only
       // the recorded watermark, not when the deadline fires.
+      //
+      // 日本語
+      // 期限タイマーは本物のタイマーなので、`Date.now` を固定しても変わるのは記録される水位線だけで、期限の発火時刻は変わらない。
       const nowSpy = vi
         .spyOn(Date, 'now')
         .mockReturnValue(Date.parse('2126-08-18T10:00:00.000Z'));
@@ -26085,6 +28130,9 @@ describe('createAcpSessionBridge', () => {
         // The agent's own result lands after the raced promise already
         // settled, so it produces neither a second terminal nor a second
         // advance.
+        //
+        // 日本語
+        // エージェント自身の結果は競合中の Promise が既に決着した後に届くので、2 回目の終端も 2 回目の前進も生まない。
         releaseLateResult();
         await new Promise((r) => setTimeout(r, 40));
         expect(terminalCount(events, 'prompt-a')).toBe(1);
@@ -26098,6 +28146,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】時計が先へ飛んだ後に修正されても、水位線は決して減らないことを検証する。
     it('never decreases when a forward clock jump is later corrected', async () => {
       const handle = makeChannel({});
       const bridge = makeBridge({ channelFactory: async () => handle.channel });
@@ -26122,6 +28171,10 @@ describe('createAcpSessionBridge', () => {
         // Time is corrected back an hour. The watermark stays ahead of wall
         // time rather than rewinding: clients order rows by this value, so a
         // decrease would reshuffle a catalog that nothing actually changed.
+        //
+        // 日本語
+        // 時刻が 1 時間戻される。水位線は巻き戻らず実時刻より先にとどまる: クライアントはこの値で行を並べるので、
+        // 減少すると実際には何も変わっていない一覧が並び替わってしまう。
         nowSpy.mockReturnValue(Date.parse('2126-08-18T08:00:01.000Z'));
         await settle('after the correction');
         expect(watermarkOf(bridge, session.sessionId)).toBe(
@@ -26134,6 +28187,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】ターンの活動を、セッションカタログのバージョンに含めないことを検証する。
     it('keeps turn activity out of the session catalog version', async () => {
       const handle = makeChannel({});
       const bridge = makeBridge({ channelFactory: async () => handle.channel });
@@ -26148,13 +28202,20 @@ describe('createAcpSessionBridge', () => {
       expect(watermarkOf(bridge, session.sessionId)).toBeDefined();
       // Advancing the version here would make every live-state poll observe a
       // mismatch and reload the catalog this field exists to avoid.
+      //
+      // 日本語
+      // ここでバージョンを進めると、すべての稼働状態のポーリングが不一致を観測し、このフィールドが避けるために存在するカタログの再読み込みを行ってしまう。
       expect(bridge.getSessionCatalogVersion()).toEqual(before);
 
       await bridge.shutdown();
     });
   });
 
+  // 【補足】cancelSession: 実行中／受付済みのプロンプトのキャンセルを子プロセスへ転送する処理のテスト群。
+  // 送出前のキャンセル、ハンドシェイク中の扱い、カスタムエージェント向けの標準 ACP キャンセルへのフォールバック、
+  // アイドル時のキャンセルの成功扱いなどを検証する。
   describe('cancelSession', () => {
+    // 【補足】受付済みでエージェントへの送出前のプロンプトをキャンセルできることを検証する。
     it('cancels an admitted prompt before agent dispatch', async () => {
       const events: BridgeEvent[] = [];
       const handle = makeChannel({
@@ -26205,6 +28266,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】子プロセスがプロンプトを受け付けている最中も、キャンセルを続けることを検証する。
     it('keeps cancelling while the child admits the prompt', async () => {
       const promptEntered = deferred<void>();
       const cancelAccepted = deferred<void>();
@@ -26245,6 +28307,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】キュー内の後続を送出する前に、遅れたキャンセルの再試行を排出することを検証する。
     it('drains a late cancel retry before dispatching the queued successor', async () => {
       const firstPromptEntered = deferred<void>();
       const finishFirstPrompt = deferred<PromptResponse>();
@@ -26305,6 +28368,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】ハンドシェイク中にチャネルが終了したら、キャンセルとキュー内の作業を解放することを検証する。
     it('releases cancellation and queued work when the channel exits during the handshake', async () => {
       const firstPromptEntered = deferred<void>();
       const handle = makeChannel({
@@ -26358,6 +28422,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】カスタムエージェント向けに、標準 ACP のキャンセルへ 1 回だけフォールバックすることを検証する。
     it('falls back once to standard ACP cancellation for custom agents', async () => {
       const promptEntered = deferred<void>();
       const cancelAccepted = deferred<void>();
@@ -26398,6 +28463,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】即時キャンセルを、プロンプトごとに 1 回だけブロードキャストすることを検証する。
     it('broadcasts immediate cancellation once for each prompt', async () => {
       const events: BridgeEvent[] = [];
       const handle = makeChannel();
@@ -26435,6 +28501,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】ルーティング上の ID でキャンセル通知を転送することを検証する。
     it('forwards a cancel notification with the routing id', async () => {
       const handles: ChannelHandle[] = [];
       const factory: ChannelFactory = async () => {
@@ -26447,6 +28514,7 @@ describe('createAcpSessionBridge', () => {
 
       await bridge.cancelSession(session.sessionId);
       // Cancel is a notification — let it propagate before observing.
+      // キャンセルは通知（応答のない JSON-RPC メッセージ）なので、観測する前に伝播させる。
       await new Promise((r) => setTimeout(r, 10));
       expect(handles[0]?.agent.cancelCalls).toHaveLength(1);
       expect(handles[0]?.agent.cancelCalls[0]?.sessionId).toBe(
@@ -26456,6 +28524,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】未知のセッション ID に対して SessionNotFoundError を投げることを検証する。
     it('throws SessionNotFoundError for unknown session ids', async () => {
       const bridge = makeBridge({
         channelFactory: async () => {
@@ -26467,6 +28536,7 @@ describe('createAcpSessionBridge', () => {
       );
     });
 
+    // 【補足】アイドル中のエージェントへのキャンセルは成功として扱うことを検証する。
     it('treats idle agent cancel as success', async () => {
       const handles: ChannelHandle[] = [];
       const factory: ChannelFactory = async () => {
@@ -26493,6 +28563,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】アイドル時キャンセルの応答文言の揺れも、成功として扱うことを検証する。
     it('treats idle agent cancel wording variants as success', async () => {
       const variants: unknown[] = [
         new Error(`${NOT_CURRENTLY_GENERATING_CANCEL_MESSAGE} (session idle)`),
@@ -26526,6 +28597,7 @@ describe('createAcpSessionBridge', () => {
       }
     });
 
+    // 【補足】interrupted のキャンセルをユーザー意図（user / remove など）に格上げし、両方のハンドシェイクを排出することを検証する。
     it.each([undefined, 'user', 'remove'] as const)(
       'upgrades interrupted cancellation to user intent (%s) and drains both handshakes',
       async (action) => {
@@ -26617,6 +28689,7 @@ describe('createAcpSessionBridge', () => {
       },
     );
 
+    // 【補足】送出前のキャンセルの意図（interrupted / cancel / remove）が保持されることを検証する。
     it.each(['interrupted', 'cancel', 'remove'] as const)(
       'preserves pre-dispatch cancellation intent via %s',
       async (action) => {
@@ -26655,6 +28728,9 @@ describe('createAcpSessionBridge', () => {
           });
           // The signal is already aborted, so this abort cannot replace its
           // reason; the explicit Stop must still reach the child as 'user'.
+          //
+          // 日本語
+          // シグナルは既に中断済みなので、この abort でその理由を置き換えることはできない。それでも明示的な停止（Stop）は 'user' として子プロセスに届かなければならない。
           if (action === 'cancel') {
             await bridge.cancelSession(session.sessionId, {
               sessionId: session.sessionId,
@@ -26696,10 +28772,16 @@ describe('createAcpSessionBridge', () => {
     );
   });
 
+  // 【補足】権限フロー（permission flow）: エージェント（子プロセス）が requestPermission でツール実行の許可を求めると、
+  // ブリッジが permission_request イベントを発行してクライアントの投票（vote）を待ち、結果をエージェントへ返す一連の
+  // 流れのテスト群。不正な optionId やキャンセル用の番兵値の注入、セッション境界をまたぐ投票の拒否など、
+  // セキュリティ上重要な検証も含む。
   describe('permission flow', () => {
     /** Spin up a bridge with a hand-driven channel; returns the bridge,
      *  session, and a function the test uses to call `requestPermission`
      *  from the agent side. */
+    // 【補足】（上の JSDoc の訳）手で駆動するチャネルでブリッジを立ち上げる。ブリッジ、セッション、そしてテストが
+    // エージェント側から `requestPermission` を呼ぶための関数を返す。
     async function setupForPermission(
       opts: Partial<BridgeOptions> = {},
       fakeAgent = new FakeAgent(),
@@ -26712,9 +28794,17 @@ describe('createAcpSessionBridge', () => {
         // ClientSideConnection-equivalent on its `agent` callback. We need
         // to drive `requestPermission` from the agent direction — for that
         // the agent calls back through its `connection` instance.
+        //
+        // 日本語
+        // エージェント側は AgentSideConnection を得る。それはその `agent` コールバック上で ClientSideConnection 相当のものを
+        // 公開する。エージェント方向から `requestPermission` を駆動する必要があり、そのためにエージェントはその `connection`
+        // インスタンスを通じて呼び返す。
         const conn = new AgentSideConnection(() => fakeAgent, agentStream);
         // Save the connection — agent code uses `conn.requestPermission(...)`
         // which sends the JSON-RPC request to the bridge's BridgeClient.
+        //
+        // 日本語
+        // 接続を保存しておく — エージェントのコードは `conn.requestPermission(...)` を使い、それがブリッジの BridgeClient に JSON-RPC 要求を送る。
         capturedConn = conn;
         const handle = { killed: false };
         handles.push(handle);
@@ -26737,6 +28827,7 @@ describe('createAcpSessionBridge', () => {
       return { bridge, session, conn: capturedConn!, handles };
     }
 
+    // 【補足】権限タイマーは既定で無効であり、明示的なタイムアウトが指定されれば尊重することを検証する。
     it('disables the permission timer by default and honors an explicit timeout', async () => {
       const requestPermission = (
         conn: AgentSideConnection,
@@ -26829,6 +28920,7 @@ describe('createAcpSessionBridge', () => {
       }
     });
 
+    // 【補足】生成された requestId 付きの permission_request イベントを発行し、投票を待つことを検証する。
     it('publishes a permission_request event with a generated requestId and awaits a vote', async () => {
       const { bridge, session, conn } = await setupForPermission();
 
@@ -26838,6 +28930,7 @@ describe('createAcpSessionBridge', () => {
       });
 
       // Fire requestPermission from the agent side.
+      // エージェント側から requestPermission を発射する。
       const respPromise = (
         conn as unknown as {
           requestPermission(p: unknown): Promise<unknown>;
@@ -26852,6 +28945,7 @@ describe('createAcpSessionBridge', () => {
       });
 
       // Read the permission_request event off the bus.
+      // バスから permission_request イベントを読む。
       const it = iter[Symbol.asyncIterator]();
       const next = await it.next();
       expect(next.done).toBe(false);
@@ -26890,12 +28984,14 @@ describe('createAcpSessionBridge', () => {
       ]);
 
       // Vote.
+      // 投票する。
       const accepted = bridge.respondToPermission(payload.requestId, {
         outcome: { outcome: 'selected', optionId: 'allow' },
       });
       expect(accepted).toBe(true);
 
       // The agent's promise resolves.
+      // エージェントの Promise が解決する。
       const response = (await respPromise) as {
         outcome: { outcome: string; optionId?: string };
       };
@@ -26916,6 +29012,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】権限投票のメタデータを、エージェントへの応答に転送することを検証する。
     it('forwards permission vote metadata back to the agent response', async () => {
       const { bridge, session, conn } = await setupForPermission();
 
@@ -26976,6 +29073,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】期待される Plan 実行ポリシーは、文字列の場合だけ転送することを検証する。
     it.each(['yolo', 123, undefined])(
       'forwards only a string expected Plan execution policy (%s)',
       async (expectedPlanExecutionMode) => {
@@ -27036,6 +29134,7 @@ describe('createAcpSessionBridge', () => {
       },
     );
 
+    // 【補足】セッションスコープの権限応答を、任意のメタデータを除いて転送することを検証する。
     it('forwards session-scoped permission answers without arbitrary metadata', async () => {
       const { bridge, session, conn } = await setupForPermission();
 
@@ -27136,6 +29235,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】セッションは存在するが requestId が未知でクライアント ID も未登録の場合、InvalidClientIdError ではなく false を返すことを検証する（メンバーシップの推測防止）。
     it('returns false (not InvalidClientIdError) when session exists but requestId is unknown and clientId is unregistered (#4335 / 3271978329 / 3272493792 / 3273077272)', async () => {
       // Wenshao review #4335 / 3271978329 (Critical) — error
       // precedence regression: the session-scoped vote route must
@@ -27158,6 +29258,21 @@ describe('createAcpSessionBridge', () => {
       // means a future refactor that drops or downgrades the line
       // is caught even when the return value still happens to be
       // false for some other reason.
+      //
+      // 日本語
+      // Wenshao のレビュー #4335 / 3271978329（Critical）— エラーの優先順位の退行: セッションスコープの投票ルートは、
+      // `context.clientId` を検証する「前に」、requestId が仲介役に知られていなければ `false`（→ 404）を返さなければならない。
+      // このガードがないと、探りを入れる者が requestId をでっち上げ、任意の `X-Qwen-Client-Id` を付けて、
+      // 「この clientId はこのセッションに登録されている」（resolveTrustedClientId を通過した後 false → 404）と
+      // 「この clientId は登録されていない」（InvalidClientIdError → 400）を区別できてしまう — セッション所属のオラクル
+      // （判定に使える手がかり）になる。
+      //
+      // Wenshao のレビュー #4335 / 3272493792 — Round 7 の修正に対する明示的なテスト。将来のリファクタリングで
+      // この短絡処理が黙って取り除かれないようにする。
+      //
+      // Wenshao のレビュー #4335 / 3273077272 — Round 8 でデバッグ限定から無条件（`writeStderrLine`）に格上げされた
+      // stderr の手がかりログもアサートする。ログ呼び出しを固定することで、戻り値がたまたま別の理由で false であっても、
+      // その行を削除・格下げする将来のリファクタリングを検出できる。
       const stderrSpy = vi
         .spyOn(process.stderr, 'write')
         .mockImplementation(() => true);
@@ -27167,6 +29282,9 @@ describe('createAcpSessionBridge', () => {
         // Session exists, requestId is unknown, clientId is fake.
         // The bridge MUST return false; pre-fix it threw
         // InvalidClientIdError (400).
+        //
+        // 日本語
+        // セッションは存在し、requestId は未知、clientId は偽物。ブリッジは false を返さ「なければならない」。修正前は InvalidClientIdError（400）を投げていた。
         const result = bridge.respondToSessionPermission(
           session.sessionId,
           'unknown-req-id',
@@ -27187,6 +29305,7 @@ describe('createAcpSessionBridge', () => {
       }
     });
 
+    // 【補足】{selected, "__cancelled__"} によるキャンセル番兵値の注入を拒否することを検証する。
     it('rejects cancel sentinel injection via {selected,"__cancelled__"} (#4335 / 3271420267)', async () => {
       // wenshao/qwen-latest review #4335 (3271420267) — the most
       // security-critical guard in this PR. The mediator recognizes
@@ -27198,6 +29317,14 @@ describe('createAcpSessionBridge', () => {
       // against this by throwing InvalidPermissionOptionError
       // BEFORE forwarding to mediator.vote — without a test, a
       // future refactor could silently remove the check.
+      //
+      // 日本語
+      // wenshao/qwen-latest のレビュー #4335（3271420267）— この PR で最もセキュリティ上重要なガード。仲介役は
+      // CANCEL_VOTE_SENTINEL（'__cancelled__'）を、選択肢を allowedOptionIds に照らして検証する「前に」認識するので、
+      // `{outcome:'selected', optionId:'__cancelled__'}` を送る通信上のクライアントは、すべてのポリシー振り分け
+      // （designated / consensus / local-only）を迂回して要求をキャンセル済みとして解決できてしまう。ブリッジは
+      // mediator.vote に転送する「前に」InvalidPermissionOptionError を投げてこれを防ぐ — テストがないと、
+      // 将来のリファクタリングでこのチェックが黙って取り除かれかねない。
       const { bridge, session, conn } = await setupForPermission();
       const subAbort = new AbortController();
       const iter = bridge.subscribeEvents(session.sessionId, {
@@ -27222,6 +29349,9 @@ describe('createAcpSessionBridge', () => {
       // Wire-injected sentinel via `selected` outcome — must
       // throw InvalidPermissionOptionError before reaching the
       // mediator.
+      //
+      // 日本語
+      // `selected` の結果を介して通信上から注入された番兵値 — 仲介役に届く前に InvalidPermissionOptionError を投げなければならない。
       expect(() =>
         bridge.respondToSessionPermission(
           session.sessionId,
@@ -27233,6 +29363,7 @@ describe('createAcpSessionBridge', () => {
       ).toThrow(InvalidPermissionOptionError);
 
       // Pending was preserved — a legitimate vote still resolves.
+      // 保留は維持された — 正当な投票なら引き続き解決できる。
       expect(bridge.pendingPermissionCount).toBe(1);
       bridge.respondToSessionPermission(session.sessionId, payload.requestId, {
         outcome: { outcome: 'selected', optionId: 'allow' },
@@ -27247,12 +29378,18 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】エージェントが提示した選択肢に含まれない optionId の投票を拒否することを検証する（BkwQI）。
     it('rejects votes whose optionId was not in the agent-offered set (BkwQI)', async () => {
       // BkwQI: bridge.respondToPermission validates the voter's
       // `optionId` against the original `options` the agent sent.
       // A client with the bearer can't forge a hidden outcome (e.g.
       // `ProceedAlways*` when the prompt's `hideAlwaysAllow` policy
       // suppressed it). Throws `InvalidPermissionOptionError`.
+      //
+      // 日本語
+      // BkwQI: bridge.respondToPermission は投票者の `optionId` を、エージェントが送った元の `options` に照らして検証する。
+      // ベアラートークンを持つクライアントでも、隠された結果（例: プロンプトの `hideAlwaysAllow` ポリシーで抑止された
+      // `ProceedAlways*`）を偽造できない。`InvalidPermissionOptionError` を投げる。
       const { bridge, session, conn } = await setupForPermission();
       const subAbort = new AbortController();
       const iter = bridge.subscribeEvents(session.sessionId, {
@@ -27275,6 +29412,7 @@ describe('createAcpSessionBridge', () => {
       const payload = next.value!.data as { requestId: string };
 
       // Forged optionId — NOT in the agent-offered set.
+      // 偽造された optionId — エージェントが提示した集合に「含まれない」。
       expect(() =>
         bridge.respondToPermission(payload.requestId, {
           outcome: { outcome: 'selected', optionId: 'ProceedAlwaysProject' },
@@ -27283,6 +29421,9 @@ describe('createAcpSessionBridge', () => {
 
       // The pending permission is still alive — a valid vote can
       // still resolve it. (Throw didn't consume the pending entry.)
+      //
+      // 日本語
+      // 保留中の権限はまだ生きている — 正しい投票なら引き続き解決できる。（例外を投げても保留エントリは消費されない。）
       expect(bridge.pendingPermissionCount).toBe(1);
       bridge.respondToPermission(payload.requestId, {
         outcome: { outcome: 'selected', optionId: 'allow' },
@@ -27295,11 +29436,16 @@ describe('createAcpSessionBridge', () => {
       // Cancelled outcomes don't need an optionId, and aren't checked.
       // (Already covered by `cancelSession resolves outstanding
       // permissions as cancelled` below — call out the contract here.)
+      //
+      // 日本語
+      // キャンセルの結果には optionId は不要で、検証もされない。（下の `cancelSession resolves outstanding permissions as cancelled`
+      // で既にカバーされている — ここでは契約を明示しておく。）
 
       subAbort.abort();
       await bridge.shutdown();
     });
 
+    // 【補足】最初の応答者が勝ち、2 回目の投票は false を返すことを検証する。
     it('first-responder wins: a second vote returns false', async () => {
       const { bridge, session, conn } = await setupForPermission();
 
@@ -27331,11 +29477,12 @@ describe('createAcpSessionBridge', () => {
       expect(first).toBe(true);
       expect(second).toBe(false);
 
-      await respPromise; // resolved by the first vote
+      await respPromise; // resolved by the first vote （最初の投票で解決された）
       subAbort.abort();
       await bridge.shutdown();
     });
 
+    // 【補足】投票が届いたら permission_resolved イベントを発行することを検証する。
     it('publishes a permission_resolved event when a vote lands', async () => {
       const { bridge, session, conn } = await setupForPermission();
 
@@ -27377,6 +29524,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】セッションスコープの投票が競合に負けたら、permission_already_resolved を発行することを検証する。
     it('publishes permission_already_resolved when a scoped vote loses the race', async () => {
       const { bridge, session, conn } = await setupForPermission();
 
@@ -27430,6 +29578,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】セッションスコープの権限投票では、別のセッションの要求を解決できないことを検証する。
     it('session-scoped permission votes cannot resolve another session request', async () => {
       const { bridge, session, conn } = await setupForPermission();
 
@@ -27480,6 +29629,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】セッションスコープの重複投票で、別のセッションに対してクライアントを検証しないことを検証する。
     it('session-scoped duplicate votes do not validate clients against another session', async () => {
       const { bridge, session, conn } = await setupForPermission();
 
@@ -27528,6 +29678,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】未知のセッションに対する respondToSessionPermission が SessionNotFoundError を投げることを検証する。
     it('respondToSessionPermission throws SessionNotFoundError for unknown sessions', async () => {
       const bridge = makeBridge({
         channelFactory: async () => makeChannel().channel,
@@ -27542,6 +29693,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】セッションスコープの投票でも、提示された選択肢にない optionId を拒否することを検証する。
     it('rejects scoped votes whose optionId was not in the agent-offered set', async () => {
       const { bridge, session, conn } = await setupForPermission();
       const subAbort = new AbortController();
@@ -27596,6 +29748,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】未登録のクライアント ID による権限投票を拒否することを検証する。
     it('rejects permission votes with unregistered client ids', async () => {
       const { bridge, session, conn } = await setupForPermission();
 
@@ -27630,6 +29783,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】未知の requestId に対する respondToPermission は false を返すことを検証する。
     it('respondToPermission returns false for unknown requestId', async () => {
       const bridge = makeBridge({
         channelFactory: async () => makeChannel().channel,
@@ -27641,6 +29795,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】未知の権限投票には、クライアント ID の登録有無に関係なく一律に false を返すことを検証する（オラクル対策）。
     it('returns false uniformly for unknown permission votes regardless of clientId registration (#4335 / 3272493777)', async () => {
       // Wenshao review #4335 / 3272493777 — error precedence: an
       // unknown requestId must return `false` (→ 404) regardless of
@@ -27656,12 +29811,23 @@ describe('createAcpSessionBridge', () => {
       // pins the symmetric posture for the legacy route and
       // explicitly inverts the assertion the pre-Round-7 test used
       // to make.
+      //
+      // 日本語
+      // Wenshao のレビュー #4335 / 3272493777 — エラーの優先順位: 未知の requestId は、渡された `clientId` がいずれかの
+      // セッションに登録されているかどうかに関係なく、`false`（→ 404）を返さなければならない。以前の PR #4231 の境界では、
+      // 未登録の clientId には 400、登録済みのものには 404 を返していたが、これはセッションをまたいだクライアント登録の
+      // オラクルになることが判明した: 遠隔の探索者がさまざまな `X-Qwen-Client-Id` ヘッダーで
+      // `POST /permission/<でたらめな値>` を送れば、「この clientId はどこかの稼働中セッションに登録されている」（404）と
+      // 「どこにも登録されていない」（400）を区別できてしまう。セッションスコープのルートの対応する修正は Round 7
+      // （#3271978329）で入った。このテストは旧ルートの対称的な振る舞いを固定し、Round 7 以前のテストが行っていた
+      // アサーションを明示的に反転させる。
       const bridge = makeBridge({
         channelFactory: async () => makeChannel().channel,
       });
       const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
 
       // Unregistered clientId — must NOT throw; uniform `false`.
+      // 未登録の clientId — 例外を投げては「ならず」、一律に `false`。
       expect(
         bridge.respondToPermission(
           'does-not-exist',
@@ -27672,6 +29838,7 @@ describe('createAcpSessionBridge', () => {
         ),
       ).toBe(false);
       // Registered clientId — also `false`.
+      // 登録済みの clientId — これも `false`。
       expect(
         bridge.respondToPermission(
           'does-not-exist',
@@ -27682,6 +29849,7 @@ describe('createAcpSessionBridge', () => {
         ),
       ).toBe(false);
       // No clientId at all — `false` (unchanged behavior).
+      // clientId なし — `false`（振る舞いは変わらない）。
       expect(
         bridge.respondToPermission('does-not-exist', {
           outcome: { outcome: 'cancelled' },
@@ -27691,6 +29859,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】cancelSession が、未解決の権限要求をキャンセル済みとして解決することを検証する。
     it('cancelSession resolves outstanding permissions as cancelled', async () => {
       const { bridge, session, conn } = await setupForPermission();
 
@@ -27712,6 +29881,10 @@ describe('createAcpSessionBridge', () => {
       // Drain the permission_request event off the bus before cancelling
       // (resolving via cancel publishes a permission_resolved event;
       // ensure the consumer's queue isn't already full of unread frames).
+      //
+      // 日本語
+      // キャンセルする前に、バスから permission_request イベントを読み出しておく（キャンセルによる解決は
+      // permission_resolved イベントを発行するので、消費者のキューが未読のフレームですでに満杯でないようにする）。
       const it = iter[Symbol.asyncIterator]();
       await it.next();
       expect(bridge.pendingPermissionCount).toBe(1);
@@ -27728,6 +29901,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】後のプロンプトがキャンセルされても、デタッチ済みのワークフロー承認は保持されることを検証する。
     it('keeps a detached workflow approval when a later prompt is cancelled', async () => {
       const started = deferred<void>();
       const finished = deferred<PromptResponse>();
@@ -27841,6 +30015,10 @@ describe('createAcpSessionBridge', () => {
 
     // One client can hold a suspension per connection binding; releasing
     // one must not lift another that is still live.
+    //
+    // 日本語
+    // 1 つのクライアントは、接続のバインディングごとに 1 つの一時停止（suspension）を保持できる。1 つを解放しても、まだ有効な別のものを解除してはならない。
+    // 【補足】クライアントのすべての一時停止が解放されるまで、デタッチ済みワークフロー承認は一時停止されたままであることを検証する。
     it('keeps detached workflow approvals suspended until every suspension of the client is released', async () => {
       const { bridge, session, conn } = await setupForPermission({
         permissionPolicy: 'designated',
@@ -27868,6 +30046,7 @@ describe('createAcpSessionBridge', () => {
             outcome: { outcome: 'cancelled' },
           });
           // No permission_request is published, so the drop leaves a line.
+          // permission_request が発行されないので、取り下げはログに 1 行残す。
           expect(stderrSpy).toHaveBeenCalledWith(
             expect.stringContaining(
               `cancelled a background workflow approval: its launching client ${JSON.stringify(clientId)} is not connected`,
@@ -27899,6 +30078,7 @@ describe('createAcpSessionBridge', () => {
       }
     });
 
+    // 【補足】デタッチ済み ACP ワークフロー承認が一時停止中でも、フォアグラウンドのプロンプトは維持されることを検証する。
     it('keeps a foreground prompt while its detached ACP workflow approvals are suspended', async () => {
       const started = deferred<void>();
       const finished = deferred<PromptResponse>();
@@ -27976,6 +30156,7 @@ describe('createAcpSessionBridge', () => {
       }
     });
 
+    // 【補足】designated / first-responder の各ポリシーで、発信者がデタッチしたときのデタッチ済みワークフロー承認の扱いを検証する。
     it.each(['designated', 'first-responder'] as const)(
       'handles detached workflow approvals when the originator detaches under %s',
       async (permissionPolicy) => {
@@ -28046,6 +30227,7 @@ describe('createAcpSessionBridge', () => {
       },
     );
 
+    // 【補足】shutdown が、未解決の権限要求をキャンセル済みとして解決することを検証する。
     it('shutdown resolves outstanding permissions as cancelled', async () => {
       const { bridge, session, conn } = await setupForPermission();
 
@@ -28079,6 +30261,7 @@ describe('createAcpSessionBridge', () => {
       subAbort.abort();
     });
 
+    // 【補足】sendPrompt が中断されたら、保留中の権限要求をキャンセル済みとして解決することを検証する（A-UsU）。
     it('sendPrompt abort resolves pending permissions as cancelled (A-UsU)', async () => {
       // Regression test for the bug fix where `sendPrompt`'s
       // `onAbort` handler was missing the `cancelPendingForSession`
@@ -28092,6 +30275,15 @@ describe('createAcpSessionBridge', () => {
       // sendPrompt, `cancelPendingForSession` resolves the
       // permission, which in turn lets the agent's prompt() throw
       // (it sees the cancelled outcome). Both sides settle.
+      //
+      // 日本語
+      // `sendPrompt` の `onAbort` ハンドラーに `cancelPendingForSession` の呼び出しが欠けていたバグ修正の退行テスト。
+      // それがないと、権限待ちの途中で HTTP クライアントが切断した場合、エージェントは SSE 購読者が誰も投じることのない
+      // 投票を待って固まったままになる。
+      //
+      // ここでの FakeAgent の `prompt()` は、権限要求を発行してから決して解決しない Promise を await するので、権限を
+      // 待っているのはまさにエージェントである。テストが sendPrompt を中断すると、`cancelPendingForSession` が権限を解決し、
+      // それによってエージェントの prompt() が（キャンセルの結果を見て）例外を投げる。双方が決着する。
       let conn: AgentSideConnection | undefined;
       const factory: ChannelFactory = async () => {
         const { clientStream, agentStream } = createInMemoryChannel();
@@ -28100,6 +30292,9 @@ describe('createAcpSessionBridge', () => {
             // Issue the permission request from inside prompt() so
             // it's correlated with the in-flight prompt the bridge
             // is awaiting.
+            //
+            // 日本語
+            // 権限要求を prompt() の内部から発行し、ブリッジが待っている実行中のプロンプトと関連付ける。
             await (
               conn as unknown as {
                 requestPermission(q: unknown): Promise<unknown>;
@@ -28130,6 +30325,9 @@ describe('createAcpSessionBridge', () => {
 
       // Kick off sendPrompt — agent will issue a permission request
       // that no SSE subscriber will vote on.
+      //
+      // 日本語
+      // sendPrompt を開始する — エージェントは、どの SSE 購読者も投票しない権限要求を発行する。
       const promptAbort = new AbortController();
       const promptResult = bridge
         .sendPrompt(
@@ -28143,6 +30341,7 @@ describe('createAcpSessionBridge', () => {
         .catch(() => undefined);
 
       // Wait until the permission has been registered.
+      // 権限が登録されるまで待つ。
       for (let i = 0; i < 50 && bridge.pendingPermissionCount === 0; i++) {
         await new Promise((r) => setTimeout(r, 10));
       }
@@ -28152,10 +30351,17 @@ describe('createAcpSessionBridge', () => {
       // handler must call `cancelPendingForSession` so the pending
       // permission resolves as cancelled (otherwise the agent's
       // `requestPermission` blocks forever).
+      //
+      // 日本語
+      // プロンプトを中断する — 退行を防ぐ対象のバグ: 中断ハンドラーは `cancelPendingForSession` を呼び、保留中の権限を
+      // キャンセル済みとして解決しなければならない（さもないとエージェントの `requestPermission` は永遠にブロックする）。
       promptAbort.abort();
 
       // Wait for the permission to resolve as cancelled. With the
       // bug present this would hang until the test timeout.
+      //
+      // 日本語
+      // 権限がキャンセル済みとして解決されるのを待つ。バグがあると、テストのタイムアウトまで固まる。
       for (let i = 0; i < 50 && bridge.pendingPermissionCount > 0; i++) {
         await new Promise((r) => setTimeout(r, 10));
       }
@@ -28166,8 +30372,10 @@ describe('createAcpSessionBridge', () => {
     });
   });
 
+  // 【補足】セッション作成時の modelServiceId の尊重: spawn 時に指定されたモデルを、newSession の後に
+  // unstable_setSessionModel で適用すること、失敗してもセッションを維持することのテスト群。
   describe('modelServiceId honored at session create', () => {
-    /** Build a channel that records `unstable_setSessionModel` calls. */
+    /** Build a channel that records `unstable_setSessionModel` calls. （`unstable_setSessionModel` の呼び出しを記録するチャネルを作る。） */
     function setup(
       opts: {
         setModelImpl?: () => Promise<unknown>;
@@ -28214,6 +30422,7 @@ describe('createAcpSessionBridge', () => {
       return { bridge, setModelCalls };
     }
 
+    // 【補足】newSession の後に unstable_setSessionModel で modelServiceId を適用することを検証する。
     it('applies modelServiceId via unstable_setSessionModel after newSession', async () => {
       const { bridge, setModelCalls } = setup({
         setModelResult: {
@@ -28252,6 +30461,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】modelServiceId が省略された場合は setSessionModel を呼ばないことを検証する。
     it('does NOT call setSessionModel when modelServiceId is omitted', async () => {
       const { bridge, setModelCalls } = setup();
       const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
@@ -28260,6 +30470,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】スケジュールされたタスクの実行で指定されたモデルは、一時的（transient）なものとして扱うことを検証する。
     it('marks a scheduled-task run model as transient', async () => {
       const { bridge, setModelCalls } = setup();
       const session = await bridge.spawnOrAttach({
@@ -28280,6 +30491,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】モデル切替に失敗してもセッションを生かしたまま、model_switch_failed を発行することを検証する。
     it('keeps the session alive on model-switch failure and publishes model_switch_failed', async () => {
       // Contract (per #3889 review A05Ym): when the agent rejects the
       // requested model at create-session time, the session is still
@@ -28288,6 +30500,12 @@ describe('createAcpSessionBridge', () => {
       // POST /session/:id/model) and observe via the SSE stream.
       // Tearing the session down would force the caller into a 500
       // with no way to recover.
+      //
+      // 日本語
+      // 契約（#3889 のレビュー A05Ym による）: セッション作成時にエージェントが要求されたモデルを拒否しても、セッションは
+      // エージェントの既定モデルで稼働可能なままである。呼び出し元は sessionId を受け取り、それに対してモデル切替を
+      // （POST /session/:id/model で）再試行でき、SSE ストリームで観測できる。セッションを破棄すると、呼び出し元は
+      // 回復手段のない 500 を受けることになる。
       const { bridge } = setup({
         setModelImpl: async () => {
           throw new RequestError(-32603, 'Internal error', {
@@ -28304,6 +30522,9 @@ describe('createAcpSessionBridge', () => {
       expect(bridge.sessionCount).toBe(1);
       // The model_switch_failed event must be on the bus for any
       // subscriber that subscribes with `lastEventId: 0` (replay).
+      //
+      // 日本語
+      // model_switch_failed イベントは、`lastEventId: 0`（リプレイ）で購読するどの購読者にも見えるよう、バス上になければならない。
       const abort = new AbortController();
       const iter = bridge.subscribeEvents(session.sessionId, {
         signal: abort.signal,
@@ -28321,12 +30542,18 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】モデル切替の失敗後に再試行すると、既存のセッションにアタッチすることを検証する。
     it('attaches to the existing session on retry after a model-switch failure', async () => {
       // Per the same A05Ym contract: a follow-up `spawnOrAttach` for
       // the same workspace finds the existing session (rather than
       // re-spawning a fresh one), and a retry of the model switch
       // through `POST /session/:id/model` is the documented recovery
       // path. We exercise just the attach side here.
+      //
+      // 日本語
+      // 同じ A05Ym の契約による: 同じワークスペースに対する後続の `spawnOrAttach` は（新たに起動するのではなく）既存の
+      // セッションを見つけ、`POST /session/:id/model` によるモデル切替の再試行が文書化された回復経路である。
+      // ここではアタッチ側だけを検証する。
       const { bridge } = setup({
         setModelImpl: async () => {
           throw new Error('first attempt rejected');
@@ -28342,6 +30569,9 @@ describe('createAcpSessionBridge', () => {
 
       // Second attach (no modelServiceId so we don't re-trigger the
       // failing setModel) reuses the same session.
+      //
+      // 日本語
+      // 2 回目のアタッチ（失敗する setModel を再発動させないよう modelServiceId なし）は同じセッションを再利用する。
       const second = await bridge.spawnOrAttach({
         workspaceCwd: WS_A,
       });
@@ -28353,7 +30583,9 @@ describe('createAcpSessionBridge', () => {
     });
   });
 
+  // 【補足】チャネル終了時の後始末（子プロセスのクラッシュからの回復）のテスト群。
   describe('channel exit cleanup (child-crash recovery)', () => {
+    // 【補足】チャネルが予期せず終了したら、SessionEntry を削除することを検証する。
     it('removes the SessionEntry when the channel terminates unexpectedly', async () => {
       const handles: ChannelHandle[] = [];
       let n = 0;
@@ -28361,6 +30593,10 @@ describe('createAcpSessionBridge', () => {
         // Distinct sessionIdPrefix per spawn so the post-crash retry gets
         // a different sessionId than the dead session — verifies the
         // bridge spawned a NEW child rather than reusing.
+        //
+        // 日本語
+        // spawn ごとに sessionIdPrefix を変え、クラッシュ後の再試行が死んだセッションとは別の sessionId を得るようにする —
+        // ブリッジが再利用ではなく「新しい」子プロセスを起動したことを確かめる。
         const h = makeChannel({ sessionIdPrefix: `gen${n++}` });
         handles.push(h);
         return h.channel;
@@ -28371,6 +30607,7 @@ describe('createAcpSessionBridge', () => {
       expect(bridge.sessionCount).toBe(1);
 
       // Subscribe so we can observe the session_died event.
+      // session_died イベントを観測できるよう購読する。
       const abort = new AbortController();
       const iter = bridge.subscribeEvents(session.sessionId, {
         signal: abort.signal,
@@ -28378,9 +30615,13 @@ describe('createAcpSessionBridge', () => {
 
       // Simulate a child crash (channel.exited resolves but we never called
       // kill() — entry is still in byId / defaultEntry at the moment of crash).
+      //
+      // 日本語
+      // 子プロセスのクラッシュを模擬する（channel.exited は解決するが kill() は呼んでいない — クラッシュの瞬間、エントリはまだ byId / defaultEntry にある）。
       handles[0]?.crash();
 
       // Drain the bus — first frame is `session_died`.
+      // バスを読み出す — 最初のフレームは `session_died`。
       const it = iter[Symbol.asyncIterator]();
       const next = await it.next();
       expect(next.done).toBe(false);
@@ -28388,11 +30629,17 @@ describe('createAcpSessionBridge', () => {
 
       // After the crash handler runs, the entry should be gone.
       // (await one microtask in case the handler is still resolving.)
+      //
+      // 日本語
+      // クラッシュハンドラーの実行後、エントリは消えているはず。（ハンドラーがまだ解決中の場合に備えて、マイクロタスクを 1 つ await する。）
       await Promise.resolve();
       expect(bridge.sessionCount).toBe(0);
 
       // A subsequent spawnOrAttach for the same workspace must NOT reuse
       // the dead session; it spawns fresh (attached: false) with a new id.
+      //
+      // 日本語
+      // 同じワークスペースへの後続の spawnOrAttach は、死んだセッションを再利用しては「ならない」。新しい ID で新規に起動する（attached: false）。
       const fresh = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
       expect(fresh.attached).toBe(false);
       expect(fresh.sessionId).not.toBe(session.sessionId);
@@ -28402,6 +30649,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】計画的な shutdown で発火した終了は、予期しない後始末の経路を起動しないことを検証する。
     it('exit fired on planned shutdown does NOT trigger the unexpected-cleanup path', async () => {
       const handles: ChannelHandle[] = [];
       const factory: ChannelFactory = async () => {
@@ -28416,15 +30664,23 @@ describe('createAcpSessionBridge', () => {
       // calls channel.kill() which resolves channel.exited. The cleanup
       // .then() handler runs but sees byId.get(sessionId) === undefined
       // (already removed), so it no-ops and doesn't double-publish.
+      //
+      // 日本語
+      // 購読者なし。計画的な shutdown はまずエントリを削除し、「その後」channel.kill() を呼び、それが channel.exited を
+      // 解決する。後始末の .then() ハンドラーは実行されるが、byId.get(sessionId) === undefined（削除済み）を見て
+      // 何もせず、二重に発行しない。
       await bridge.shutdown();
 
       // Re-subscribing throws SessionNotFoundError (not a stale state).
+      // 再購読は（古い状態ではなく）SessionNotFoundError を投げる。
       expect(() => bridge.subscribeEvents(session.sessionId)).toThrow();
       expect(bridge.sessionCount).toBe(0);
     });
   });
 
+  // 【補足】モデル変更の FIFO と失敗からの回復: アタッチ時のモデル切替の失敗の扱いと、並行するモデル変更の直列化のテスト群。
   describe('model-change FIFO + failure recovery', () => {
+    // 【補足】エージェントが拒否したら model_switch_failed を発行し、エラーを表面化させることを検証する。
     it('publishes model_switch_failed and surfaces the error when the agent rejects', async () => {
       let attempts = 0;
       const factory: ChannelFactory = async () => {
@@ -28472,6 +30728,12 @@ describe('createAcpSessionBridge', () => {
       // model, and returning an error without the sessionId would
       // deny the caller any way to recover. The visible signal is
       // the `model_switch_failed` SSE event (asserted below).
+      //
+      // 日本語
+      // 「新しい」モデルで 2 回目のアタッチ — エージェントが拒否する。#3889 のレビュー A-UsJ により、アタッチ経路は
+      // モデル切替の失敗を「握りつぶす」ようになった（セッション作成経路の既存の振る舞いと一致）: セッションは現在の
+      // モデルで完全に稼働可能であり、sessionId なしでエラーを返すと、呼び出し元はどう回復することもできない。
+      // 目に見えるシグナルは `model_switch_failed` の SSE イベントである（下でアサートする）。
       const attached = await bridge.spawnOrAttach({
         workspaceCwd: WS_A,
         modelServiceId: 'rejected',
@@ -28481,6 +30743,9 @@ describe('createAcpSessionBridge', () => {
 
       // Crucially: the session is still alive (we didn't tear it down
       // because it's a SHARED session). Other clients keep working.
+      //
+      // 日本語
+      // 肝心な点: セッションはまだ生きている（「共有」セッションなので破棄しなかった）。他のクライアントは動き続ける。
       expect(bridge.sessionCount).toBe(1);
 
       // And cross-client observability: a model_switch_failed event
@@ -28489,6 +30754,12 @@ describe('createAcpSessionBridge', () => {
       // initial `model_switched` from spawn-time isn't in this iter
       // unless we'd passed lastEventId=0; the failed switch is the only
       // event we expect to observe live.)
+      //
+      // 日本語
+      // そしてクライアント間の可観測性: model_switch_failed イベントがバスに表面化したので、アタッチ中のクライアントは
+      // エージェントがモデル変更を拒否したことを知る。（最初の spawn の「後」に購読したので、lastEventId=0 を渡していない
+      // 限り、spawn 時の最初の `model_switched` はこのイテレーターに含まれない。リアルタイムで観測されるのは失敗した切替の
+      // イベントだけのはず。）
       const it = iter[Symbol.asyncIterator]();
       const failed = await it.next();
       expect(failed.value?.type).toBe('model_switch_failed');
@@ -28500,6 +30771,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】アタッチ時の applyModelServiceId の往復が失敗した場合は、整合（reconcile）を行わないことを検証する。
     it('does NOT reconcile when applyModelServiceId roundtrip fails on attach', async () => {
       // F4oaj: the attach-time model apply (`applyModelServiceId`) gates
       // reconcile on the same `succeeded` flag as `setSessionModel`. When the
@@ -28508,6 +30780,13 @@ describe('createAcpSessionBridge', () => {
       // status read) — otherwise a corrective `model_switched` would be paired
       // with the `model_switch_failed`. The agent's status deliberately drifts
       // so any (incorrect) reconcile would produce an observable corrective.
+      //
+      // 日本語
+      // F4oaj: アタッチ時のモデル適用（`applyModelServiceId`）は、`setSessionModel` と同じ `succeeded` フラグで整合を
+      // 制御する。エージェントが `unstable_setSessionModel` を拒否すると `publishModelSwitched` は実行されずキャッシュも
+      // 変わらないので、整合は省略されなければならない（状態の読み取りなし）— さもないと、修正のための `model_switched` が
+      // `model_switch_failed` と対になってしまう。エージェントの状態はわざとずらしてあるので、（誤った）整合が行われれば
+      // 観測可能な修正イベントが生じる。
       let statusReads = 0;
       const factory: ChannelFactory = async () => {
         const { clientStream, agentStream } = createInMemoryChannel();
@@ -28548,6 +30827,10 @@ describe('createAcpSessionBridge', () => {
       // Spawn WITHOUT a model so the only model apply is the failing one on the
       // second attach (a spawn-time apply would succeed and legitimately read
       // status, muddying the assertion).
+      //
+      // 日本語
+      // モデルなしで spawn し、モデル適用が 2 回目のアタッチでの失敗するもの 1 回だけになるようにする（spawn 時の適用は
+      // 成功して正当に状態を読むので、アサーションを濁してしまう）。
       const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
       const abort = new AbortController();
       const iter = bridge.subscribeEvents(session.sessionId, {
@@ -28556,6 +30839,9 @@ describe('createAcpSessionBridge', () => {
 
       // Attach with a model — the agent rejects it. The attach swallows the
       // failure (shared session stays alive) and surfaces it as a bus event.
+      //
+      // 日本語
+      // モデル付きでアタッチする — エージェントは拒否する。アタッチは失敗を握りつぶし（共有セッションは生きたまま）、バスのイベントとして表面化させる。
       await bridge.spawnOrAttach({
         workspaceCwd: WS_A,
         modelServiceId: 'rejected',
@@ -28565,12 +30851,14 @@ describe('createAcpSessionBridge', () => {
       const failed = await it.next();
       expect(failed.value?.type).toBe('model_switch_failed');
       // Give any (incorrectly) scheduled reconcile a tick to fire.
+      // （誤って）スケジュールされた整合があれば発火するよう、1 ティック与える。
       await new Promise((r) => setTimeout(r, 10));
       expect(statusReads).toBe(0);
       abort.abort();
       await bridge.shutdown();
     });
 
+    // 【補足】並行するモデル変更呼び出しを FIFO で直列化することを検証する。
     it('serializes concurrent model-change calls (FIFO)', async () => {
       const callOrder: string[] = [];
       const factory: ChannelFactory = async () => {
@@ -28582,6 +30870,7 @@ describe('createAcpSessionBridge', () => {
               return async (req: { modelId: string }) => {
                 callOrder.push(`enter:${req.modelId}`);
                 // Simulate an agent that takes time to apply.
+                // 適用に時間のかかるエージェントを模擬する。
                 await new Promise((r) => setTimeout(r, 30));
                 callOrder.push(`exit:${req.modelId}`);
                 return {};
@@ -28604,6 +30893,7 @@ describe('createAcpSessionBridge', () => {
       };
       const bridge = makeBridge({ channelFactory: factory });
       // First call spawns the session AND applies model "A".
+      // 最初の呼び出しがセッションを起動し、かつモデル "A" を適用する。
       await bridge.spawnOrAttach({
         workspaceCwd: WS_A,
         modelServiceId: 'A',
@@ -28611,6 +30901,9 @@ describe('createAcpSessionBridge', () => {
 
       // Two concurrent attaches with different models. Without the FIFO
       // they'd interleave (enter:B, enter:C, exit:B, exit:C).
+      //
+      // 日本語
+      // 異なるモデルでの 2 つの並行アタッチ。FIFO がないと交互に実行されてしまう（enter:B, enter:C, exit:B, exit:C）。
       await Promise.all([
         bridge.spawnOrAttach({
           workspaceCwd: WS_A,
@@ -28624,6 +30917,9 @@ describe('createAcpSessionBridge', () => {
 
       // Strict sequencing: each `setSessionModel` exits before the next
       // one enters.
+      //
+      // 日本語
+      // 厳密な順序付け: 各 `setSessionModel` は次のものが入る前に抜ける。
       const noEnter = callOrder.findIndex(
         (s, i) =>
           s.startsWith('enter:') &&
@@ -28635,8 +30931,9 @@ describe('createAcpSessionBridge', () => {
     });
   });
 
+  // 【補足】既存セッションへのアタッチ時にも modelServiceId を尊重することのテスト群。
   describe('attach honors modelServiceId on existing session', () => {
-    /** Channel + agent factory that records every set-model call. */
+    /** Channel + agent factory that records every set-model call. （すべての set-model 呼び出しを記録するチャネル＋エージェントのファクトリー。） */
     function setupRecording() {
       const setModelCalls: Array<{ sessionId: string; modelId: string }> = [];
       const factory: ChannelFactory = async () => {
@@ -28671,11 +30968,13 @@ describe('createAcpSessionBridge', () => {
       return { factory, setModelCalls };
     }
 
+    // 【補足】アタッチ時に unstable_setSessionModel で modelServiceId を適用することを検証する。
     it('applies modelServiceId on attach via unstable_setSessionModel', async () => {
       const { factory, setModelCalls } = setupRecording();
       const bridge = makeBridge({ channelFactory: factory });
 
       // First call spawns; second call attaches with a DIFFERENT model.
+      // 最初の呼び出しで起動し、2 回目の呼び出しで「異なる」モデルを指定してアタッチする。
       const first = await bridge.spawnOrAttach({
         workspaceCwd: WS_A,
         modelServiceId: 'model-A',
@@ -28688,6 +30987,7 @@ describe('createAcpSessionBridge', () => {
       expect(second.attached).toBe(true);
       expect(second.sessionId).toBe(first.sessionId);
       // Two set-model calls: one at create time, one at attach time.
+      // set-model の呼び出しは 2 回: 作成時に 1 回、アタッチ時に 1 回。
       expect(setModelCalls.map((c) => c.modelId)).toEqual([
         'model-A',
         'model-B',
@@ -28696,6 +30996,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】modelServiceId なしのアタッチでは setSessionModel を発行しないことを検証する。
     it('attach without modelServiceId does NOT issue setSessionModel', async () => {
       const { factory, setModelCalls } = setupRecording();
       const bridge = makeBridge({ channelFactory: factory });
@@ -28705,6 +31006,7 @@ describe('createAcpSessionBridge', () => {
         modelServiceId: 'model-A',
       });
       // Plain attach — no model preference passed.
+      // 素のアタッチ — モデルの希望は渡さない。
       await bridge.spawnOrAttach({ workspaceCwd: WS_A });
 
       expect(setModelCalls).toEqual([
@@ -28715,10 +31017,15 @@ describe('createAcpSessionBridge', () => {
     });
   });
 
+  // 【補足】トランスポートが閉じたときの sendPrompt の即時失敗（fail-fast）のテスト群。
   describe('sendPrompt fail-fast on transport close', () => {
+    // 【補足】channel.exited が発火したら、実行中のプロンプトを reject することを検証する。
     it('rejects in-flight prompt when channel.exited fires', async () => {
       // Build a channel whose `prompt()` never resolves naturally;
       // exposing the `crash()` hook lets us trigger channel.exited.
+      //
+      // 日本語
+      // `prompt()` が自然には決して解決しないチャネルを作る。`crash()` フックを公開しておくと channel.exited を発動できる。
       let resolveExited: (() => void) | undefined;
       const exited = new Promise<
         | { exitCode: number | null; signalCode: NodeJS.Signals | null }
@@ -28730,6 +31037,9 @@ describe('createAcpSessionBridge', () => {
         const { clientStream, agentStream } = createInMemoryChannel();
         // Fake agent's prompt() never replies — we want the bridge's
         // race-against-exited to be the only resolution path.
+        //
+        // 日本語
+        // 偽エージェントの prompt() は決して応答しない — ブリッジの「exited との競争」だけが唯一の解決経路になるようにしたい。
         const stuckAgent: Agent = {
           async initialize() {
             return {
@@ -28749,7 +31059,7 @@ describe('createAcpSessionBridge', () => {
             throw new Error('not impl');
           },
           async prompt() {
-            return new Promise(() => {}); // hang forever
+            return new Promise(() => {}); // hang forever （永遠に固まる）
           },
           async cancel() {},
           async setSessionMode() {
@@ -28776,12 +31086,14 @@ describe('createAcpSessionBridge', () => {
       });
 
       // Trigger transport close mid-flight.
+      // 実行の途中でトランスポートを閉じる。
       setTimeout(() => resolveExited!(), 50);
 
       await expect(promptResult).rejects.toThrow(/channel closed/i);
       await bridge.shutdown();
     });
 
+    // 【補足】チャネル終了でセッションが削除された後は、ターン途中のメッセージを昇格させないことを検証する。
     it('does not promote mid-turn messages after channel exit removes the session', async () => {
       const handle = makeChannel({
         promptImpl: async () => new Promise(() => {}),
@@ -28826,7 +31138,9 @@ describe('createAcpSessionBridge', () => {
     });
   });
 
+  // 【補足】オプション（BridgeOptions）の構築時検証のテスト群。
   describe('opts validation', () => {
+    // 【補足】不正な sessionScope を拒否することを検証する。
     it('rejects an invalid sessionScope', () => {
       expect(() =>
         makeBridge({
@@ -28835,6 +31149,7 @@ describe('createAcpSessionBridge', () => {
       ).toThrow(/Invalid sessionScope/);
     });
 
+    // 【補足】正でない initializeTimeoutMs を拒否することを検証する。
     it('rejects a non-positive initializeTimeoutMs', () => {
       expect(() => makeBridge({ initializeTimeoutMs: 0 })).toThrow(
         /initializeTimeoutMs/,
@@ -28853,19 +31168,26 @@ describe('createAcpSessionBridge', () => {
       );
     });
 
+    // 【補足】NaN の maxSessions を拒否することを検証する（黙って無制限側に失敗するのを防ぐガード）。
     it('rejects NaN maxSessions (BRApy: silent fail-OPEN guard)', () => {
       // A typo / parse error in CLI / config that yields NaN must
       // NOT silently disable the daemon's resource cap. We fail
       // boot loud instead of serving unbounded.
+      //
+      // 日本語
+      // CLI や設定のタイプミス・解析エラーで NaN になっても、デーモンのリソース上限を黙って無効にしては「ならない」。
+      // 上限なしで動かす代わりに、起動時に大きく失敗させる。
       expect(() => makeBridge({ maxSessions: NaN })).toThrow(
         /maxSessions: NaN/,
       );
       expect(() => makeBridge({ maxSessions: -5 })).toThrow(/maxSessions: -5/);
       // Explicit zero or Infinity remain valid "unlimited" sentinels.
+      // 明示的な 0 や Infinity は、引き続き有効な「無制限」の番兵値である。
       expect(() => makeBridge({ maxSessions: 0 })).not.toThrow();
       expect(() => makeBridge({ maxSessions: Infinity })).not.toThrow();
     });
 
+    // 【補足】負数・小数などの不正な maxPendingPromptsPerSession を拒否することを表形式で検証する。
     it.each([
       ['negative', -5],
       ['float', 1.5],
@@ -28876,6 +31198,7 @@ describe('createAcpSessionBridge', () => {
       );
     });
 
+    // 【補足】無効化を意味する maxPendingPromptsPerSession の番兵値（0 など）を受け付けることを検証する。
     it('accepts disabled maxPendingPromptsPerSession sentinels', () => {
       expect(() =>
         makeBridge({ maxPendingPromptsPerSession: 0 }),
@@ -28886,13 +31209,18 @@ describe('createAcpSessionBridge', () => {
     });
   });
 
+  // 【補足】並行する spawn の合流（single スコープ）のテスト群。
   describe('concurrent spawn coalescing (single scope)', () => {
+    // 【補足】同じワークスペースへの 2 つの並行呼び出しが、チャネルを 1 つだけ起動することを検証する。
     it('two parallel calls for the same workspace spawn ONE channel', async () => {
       let spawnCount = 0;
       const factory: ChannelFactory = async () => {
         spawnCount += 1;
         // Tiny delay so the second call's check arrives before the first
         // resolves — this is the race window without coalescing.
+        //
+        // 日本語
+        // わずかに遅延させ、2 つ目の呼び出しの確認が 1 つ目の解決より先に届くようにする — 合流がなければ競合が起きる区間である。
         await new Promise((r) => setTimeout(r, 10));
         return makeChannel().channel;
       };
@@ -28907,18 +31235,23 @@ describe('createAcpSessionBridge', () => {
       expect(a.sessionId).toBe(b.sessionId);
       // Exactly one of the two callers reports `attached: false` (the spawn
       // owner); the other reports `attached: true`.
+      //
+      // 日本語
+      // 2 つの呼び出し元のうちちょうど 1 つが `attached: false`（spawn の所有者）を、もう一方が `attached: true` を報告する。
       expect([a.attached, b.attached].sort()).toEqual([false, true]);
       expect(bridge.sessionCount).toBe(1);
 
       await bridge.shutdown();
     });
 
+    // 【補足】reject されたら実行中の枠をクリアし、次の呼び出しが再試行できることを検証する。
     it('clears the in-flight slot on rejection so the next call can retry', async () => {
       let attempt = 0;
       const factory: ChannelFactory = async () => {
         attempt += 1;
         if (attempt === 1) {
           // First spawn fails the initialize handshake.
+          // 最初の spawn は initialize のハンドシェイクで失敗する。
           const h = makeChannel({
             initializeThrows: new Error('boom'),
           });
@@ -28934,6 +31267,9 @@ describe('createAcpSessionBridge', () => {
 
       // The retry must NOT see the rejected promise still parked in
       // inFlightSpawns — that would poison every future call.
+      //
+      // 日本語
+      // 再試行は、reject された Promise が inFlightSpawns に残ったままのものを見ては「ならない」— それだと以降のすべての呼び出しが毒される。
       const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
       expect(session.sessionId).toBe(SESS_A);
       expect(session.attached).toBe(false);
@@ -28943,9 +31279,13 @@ describe('createAcpSessionBridge', () => {
     });
   });
 
+  // 【補足】BridgeClient のファイルプロキシ（Stage 1: 同一ホストの信頼）: エージェントからの readTextFile /
+  // writeTextFile 要求を、ブリッジがローカルのファイルシステムで処理する部分のテスト群。原子的な書き込み、
+  // サイズ上限、通常ファイル以外の拒否、シンボリックリンクの保持などを検証する。
   describe('BridgeClient file proxy (Stage 1: same-host trust)', () => {
     /** Spawn an agent that drives readTextFile/writeTextFile from the agent
      *  side, exercising the BridgeClient proxy. */
+    // 【補足】（上の JSDoc の訳）エージェント側から readTextFile/writeTextFile を駆動するエージェントを起動し、BridgeClient のプロキシを動かす。
     async function setupForFs() {
       let capturedConn: AgentSideConnection | undefined;
       const factory: ChannelFactory = async () => {
@@ -28969,6 +31309,7 @@ describe('createAcpSessionBridge', () => {
       return { bridge, session, conn: capturedConn! };
     }
 
+    // 【補足】writeTextFile がローカルのファイルシステムに書き込むことを検証する。
     it('writeTextFile writes to local fs', async () => {
       const { bridge, conn } = await setupForFs();
       const tmp = path.join(
@@ -28997,10 +31338,15 @@ describe('createAcpSessionBridge', () => {
       }
     });
 
+    // 【補足】writeTextFile が対象ディレクトリに .tmp の残骸を残さないことを検証する（BSA0D）。
     it('writeTextFile leaves no .tmp turd in the target directory (BSA0D)', async () => {
       // Verify the atomic write-then-rename pattern doesn't leak the
       // intermediate temp file. After a successful write, only the
       // target should exist in the directory.
+      //
+      // 日本語
+      // 「一時ファイルに書いてからリネームする」原子的な書き込みパターンが、中間の一時ファイルを漏らさないことを確かめる。
+      // 書き込み成功後、ディレクトリには対象ファイルだけが存在するはずである。
       const { bridge, conn } = await setupForFs();
       const dir = await fsp.mkdtemp(
         path.join(os.tmpdir(), 'qwen-bridge-atomic-'),
@@ -29022,6 +31368,7 @@ describe('createAcpSessionBridge', () => {
         });
         const entries = await fsp.readdir(dir);
         // Only the target should remain — no `target.txt.<pid>.<ts>.tmp`.
+        // 対象ファイルだけが残るはず — `target.txt.<pid>.<ts>.tmp` はない。
         expect(entries).toEqual(['target.txt']);
         expect(await fsp.readFile(tmp, 'utf8')).toBe('atomic');
       } finally {
@@ -29030,6 +31377,7 @@ describe('createAcpSessionBridge', () => {
       }
     });
 
+    // 【補足】readTextFile がサイズ上限を超えるファイルを拒否することを検証する（BSA0E）。
     it('readTextFile rejects files past the size cap (BSA0E)', async () => {
       // Cap is 100 MiB; create a 1 KiB sentinel and monkey-patch the
       // path's stat-reported size to exceed the cap by re-pointing
@@ -29041,6 +31389,14 @@ describe('createAcpSessionBridge', () => {
       // Sparse file: `truncate -s 200M` creates a 200 MiB hole that
       // costs zero blocks. fs.stat reports size=200MiB; fs.readFile
       // would balloon RSS but we throw before that.
+      //
+      // 日本語
+      // 上限は 100 MiB。1 KiB の目印ファイルを作り、readTextFile の参照先を /dev/zero（Linux では fs.stat がサイズ 0 と
+      // 報告する）に付け替えて stat が報告するサイズを上限超えに細工する方法だと、ユニットテストで 100MB のファイルを
+      // 簡単には模擬できない。代わりに、疎ファイルで fs.stat を代用し、直接呼び出しで上限の経路に到達できることを確かめる。
+      //
+      // 疎ファイル: `truncate -s 200M` はブロックを一切消費しない 200 MiB の穴を作る。fs.stat はサイズ 200MiB と報告する。
+      // fs.readFile なら RSS が膨れ上がるが、その前に例外を投げる。
       const { bridge, conn } = await setupForFs();
       const sparse = path.join(
         os.tmpdir(),
@@ -29048,11 +31404,14 @@ describe('createAcpSessionBridge', () => {
       );
       const fh = await fsp.open(sparse, 'w');
       try {
-        await fh.truncate(200 * 1024 * 1024); // 200 MiB hole
+        await fh.truncate(200 * 1024 * 1024); // 200 MiB hole （200 MiB の穴）
         await fh.close();
         // Error message is wrapped by the JSON-RPC layer; assert via
         // the structured envelope's data.details rather than the
         // outer "Internal error" string.
+        //
+        // 日本語
+        // エラーメッセージは JSON-RPC 層で包まれるので、外側の "Internal error" という文字列ではなく、構造化されたエンベロープの data.details でアサートする。
         await expect(
           (
             conn as unknown as {
@@ -29073,6 +31432,7 @@ describe('createAcpSessionBridge', () => {
       }
     });
 
+    // 【補足】readTextFile が、サイズ 0 でも通常ファイルでないもの（FIFO など）を拒否することを検証する（BX8YO）。
     it('readTextFile rejects non-regular files even when size=0 (BX8YO)', async () => {
       // Char devices / FIFOs / procfs entries report size=0 but
       // produce unbounded data on read. Use a FIFO as the portable
@@ -29085,6 +31445,15 @@ describe('createAcpSessionBridge', () => {
       // against the wrong error shape and look like a regression.
       // The bridge's `!stats.isFile()` check itself is platform-
       // agnostic; Linux + macOS coverage is sufficient.
+      //
+      // 日本語
+      // キャラクターデバイス／FIFO／procfs のエントリはサイズ 0 と報告するが、読むと無制限のデータを生む。移植性のある
+      // 探りとして FIFO を使う（chrdev や procfs は常に使えるとは限らない）。
+      //
+      // Windows では無条件に飛ばす: このプラットフォームには OS レベルで FIFO がない。Git-Bash などのシェルには
+      // `mkfifo` バイナリが付属するが、退化した形で成功する（通常ファイルを作るか、黙って何もしない）ため、テストが
+      // 誤ったエラーの形に対してアサートすることになり、退行のように見えてしまう。ブリッジの `!stats.isFile()` の
+      // チェック自体はプラットフォームに依存しないので、Linux + macOS のカバレッジで十分である。
       if (process.platform === 'win32') return;
       const { bridge, conn } = await setupForFs();
       const fifoPath = path.join(
@@ -29096,6 +31465,7 @@ describe('createAcpSessionBridge', () => {
         execFileSync('mkfifo', [fifoPath]);
       } catch {
         // Skip if mkfifo not on PATH for some reason.
+        // 何らかの理由で mkfifo が PATH にない場合は飛ばす。
         await bridge.shutdown();
         return;
       }
@@ -29118,10 +31488,15 @@ describe('createAcpSessionBridge', () => {
       }
     });
 
+    // 【補足】writeTextFile がシンボリックリンクを保持することを検証する（BX8Yw）。
     it('writeTextFile preserves symlinks (BX8Yw)', async () => {
       // Pre-fix: rename replaced the symlink with a regular file,
       // leaving the original target unchanged. Verify the target's
       // content is what was written and the symlink is preserved.
+      //
+      // 日本語
+      // 修正前: リネームがシンボリックリンクを通常ファイルで置き換え、元のリンク先は変わらないままだった。リンク先の
+      // 内容が書き込まれたものであること、シンボリックリンクが保持されていることを確かめる。
       const { bridge, conn } = await setupForFs();
       const dir = await fsp.mkdtemp(
         path.join(os.tmpdir(), 'qwen-bridge-symlink-'),
@@ -29145,13 +31520,16 @@ describe('createAcpSessionBridge', () => {
           content: 'updated through symlink',
         });
         // Target got the new content.
+        // リンク先が新しい内容になった。
         expect(await fsp.readFile(target, 'utf8')).toBe(
           'updated through symlink',
         );
         // Link is still a symlink, not a regular file.
+        // リンクは通常ファイルではなく、シンボリックリンクのまま。
         const linkStat = await fsp.lstat(link);
         expect(linkStat.isSymbolicLink()).toBe(true);
         // Reading through the link still goes to the target.
+        // リンク経由の読み取りも引き続きリンク先に届く。
         expect(await fsp.readFile(link, 'utf8')).toBe(
           'updated through symlink',
         );
@@ -29161,18 +31539,25 @@ describe('createAcpSessionBridge', () => {
       }
     });
 
+    // 【補足】writeTextFile が、リンク先の存在しない（ぶら下がった）シンボリックリンクも保持することを検証する（BfFvO）。
     it('writeTextFile preserves dangling symlinks (BfFvO)', async () => {
       // Symlink whose target doesn't exist yet — `fs.realpath` throws
       // ENOENT. Pre-fix: the catch silently fell back to writing to
       // params.path (the symlink), and rename replaced the symlink
       // with a regular file (the original BX8Yw bug, masked for
       // dangling targets). Fix uses `fs.readlink` to disambiguate.
-      if (process.platform === 'win32') return; // symlinks need admin on Windows
+      //
+      // 日本語
+      // リンク先がまだ存在しないシンボリックリンク — `fs.realpath` は ENOENT を投げる。修正前: catch が黙って
+      // params.path（シンボリックリンク）への書き込みにフォールバックし、リネームがシンボリックリンクを通常ファイルで
+      // 置き換えていた（元の BX8Yw のバグが、ぶら下がったリンク先の場合に隠れていた）。修正では `fs.readlink` を
+      // 使って区別する。
+      if (process.platform === 'win32') return; // symlinks need admin on Windows （Windows ではシンボリックリンクの作成に管理者権限が必要）
       const { bridge, conn } = await setupForFs();
       const dir = await fsp.mkdtemp(
         path.join(os.tmpdir(), 'qwen-bridge-dangling-'),
       );
-      const target = path.join(dir, 'target.txt'); // not created yet
+      const target = path.join(dir, 'target.txt'); // not created yet （まだ作成していない）
       const link = path.join(dir, 'link.txt');
       await fsp.symlink(target, link);
       try {
@@ -29190,10 +31575,12 @@ describe('createAcpSessionBridge', () => {
           content: 'created through dangling symlink',
         });
         // Target now exists with the content.
+        // リンク先が内容付きで存在するようになった。
         expect(await fsp.readFile(target, 'utf8')).toBe(
           'created through dangling symlink',
         );
         // Link is STILL a symlink (not replaced by a regular file).
+        // リンクは「まだ」シンボリックリンクのまま（通常ファイルで置き換えられていない）。
         const linkStat = await fsp.lstat(link);
         expect(linkStat.isSymbolicLink()).toBe(true);
       } finally {
@@ -29202,6 +31589,7 @@ describe('createAcpSessionBridge', () => {
       }
     });
 
+    // 【補足】readTextFile が既定でファイルの全内容を返すことを検証する。
     it('readTextFile returns full content by default', async () => {
       const { bridge, conn } = await setupForFs();
       const tmp = path.join(
@@ -29232,6 +31620,7 @@ describe('createAcpSessionBridge', () => {
       }
     });
 
+    // 【補足】readTextFile が line/limit（ACP では 1 始まりの行番号）で範囲を切り出すことを検証する。
     it('readTextFile slices via line/limit (ACP 1-based line)', async () => {
       const { bridge, conn } = await setupForFs();
       const tmp = path.join(
@@ -29241,6 +31630,7 @@ describe('createAcpSessionBridge', () => {
       await fsp.writeFile(tmp, 'a\nb\nc\nd\ne', 'utf8');
       try {
         // line:1, limit:2 means "first two lines" per ACP spec (1-based).
+        // ACP の仕様（1 始まり）では、line:1, limit:2 は「最初の 2 行」を意味する。
         const first = (await (
           conn as unknown as {
             readTextFile(p: {
@@ -29259,6 +31649,7 @@ describe('createAcpSessionBridge', () => {
         expect(first.content).toBe('a\nb');
 
         // line:3, limit:2 → lines 3 and 4.
+        // line:3, limit:2 → 3 行目と 4 行目。
         const middle = (await (
           conn as unknown as {
             readTextFile(p: {
@@ -29282,13 +31673,19 @@ describe('createAcpSessionBridge', () => {
     });
   });
 
+  // 【補足】listWorkspaceSessions: ワークスペースに属する稼働中セッションの一覧取得のテスト群。
   describe('listWorkspaceSessions', () => {
+    // 【補足】バインドされたワークスペースの cwd に一致するセッションを返すことを検証する。
     it('returns sessions matching the bound workspace cwd', async () => {
       let n = 0;
       const factory: ChannelFactory = async () => {
         // Distinct sessionIdPrefix per spawn so two thread-scope sessions
         // in the same workspace get distinct ids (the FakeAgent encodes the
         // cwd into the id otherwise → collision).
+        //
+        // 日本語
+        // spawn ごとに sessionIdPrefix を変え、同じワークスペース内の 2 つの thread スコープのセッションが別々の ID を
+        // 得るようにする（さもないと FakeAgent は cwd を ID に埋め込むので衝突する）。
         const h = makeChannel({ sessionIdPrefix: `s${n++}` });
         return h.channel;
       };
@@ -29308,6 +31705,10 @@ describe('createAcpSessionBridge', () => {
       // Querying a different workspace returns an empty list (the
       // bridge only hosts `boundWorkspace` per #3803 §02; a UI asking
       // for sessions in some other path is correct to see "none").
+      //
+      // 日本語
+      // 別のワークスペースを問い合わせると空の一覧が返る（#3803 §02 により、ブリッジは `boundWorkspace` だけを
+      // ホストする。他のパスのセッションを問い合わせる UI には「なし」と見えるのが正しい）。
       const bList = bridge.listWorkspaceSessions(WS_B);
       expect(bList).toEqual([]);
       const idleList = bridge.listWorkspaceSessions('/work/c');
@@ -29316,6 +31717,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】検索に使うパスを正規化することを検証する。
     it('canonicalizes the lookup path', async () => {
       const factory: ChannelFactory = async () => makeChannel().channel;
       const bridge = makeBridge({ channelFactory: factory });
@@ -29328,6 +31730,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】相対パスに対しては例外を投げず、空の一覧を返すことを検証する。
     it('returns empty for relative paths instead of throwing', async () => {
       const bridge = makeBridge({
         channelFactory: async () => {
@@ -29338,7 +31741,11 @@ describe('createAcpSessionBridge', () => {
     });
   });
 
+  // 【補足】セッションカタログのバージョンクロック: セッション一覧（カタログ）が変わったときだけ進む版番号のテスト群。
+  // クライアントはこの値を比べて一覧の再読み込みが必要かを判断するので、登録・削除・名前変更などでは進み、
+  // プロンプトやハートビートなどでは進まないことが重要。
   describe('session catalog version clock', () => {
+    // 【補足】リビジョン 0 で安定して始まり、ブリッジのインスタンスごとに異なることを検証する。
     it('starts stable at revision zero and differs across bridge instances', () => {
       const a = makeBridge();
       const b = makeBridge();
@@ -29348,6 +31755,7 @@ describe('createAcpSessionBridge', () => {
       expect(b.getSessionCatalogVersion().generation).not.toBe(va.generation);
     });
 
+    // 【補足】変更不能な値のスナップショットを返すことを検証する。
     it('returns immutable value snapshots', () => {
       const bridge = makeBridge();
       const v0 = bridge.getSessionCatalogVersion();
@@ -29356,6 +31764,7 @@ describe('createAcpSessionBridge', () => {
       expect(bridge.getSessionCatalogVersion().revision).toBe(1);
     });
 
+    // 【補足】稼働中セッションの登録と削除で進むことを検証する。
     it('advances on live registration and removal', async () => {
       const bridge = makeBridge({
         channelFactory: async () => makeChannel().channel,
@@ -29372,6 +31781,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】ホストのコールバックが例外を投げても、ライフサイクルの関所（choke point）を通じて進むことを検証する。
     it('advances through the lifecycle choke point even when the host callback throws', async () => {
       const bridge = makeBridge({
         channelFactory: async () => makeChannel().channel,
@@ -29390,6 +31800,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】実際に名前が変わったときは進み、変化のない名前変更では進まないことを検証する。
     it('advances on an actual rename but not on a no-op rename', async () => {
       const bridge = makeBridge({
         channelFactory: async () => makeChannel().channel,
@@ -29410,6 +31821,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】子プロセスからの自動タイトル通知で進むが、既知のセッションに限ることを検証する。
     it('advances on child automatic title notifications for known sessions only', async () => {
       let capturedConn: AgentSideConnection | undefined;
       const factory: ChannelFactory = async () => {
@@ -29436,6 +31848,9 @@ describe('createAcpSessionBridge', () => {
       });
       // The notification is processed asynchronously after the write
       // resolves; wait for the mark instead of assuming same-tick handling.
+      //
+      // 日本語
+      // 通知は書き込みの解決後に非同期で処理される。同じティックで処理されると仮定せず、印が付くのを待つ。
       await vi.waitFor(() =>
         expect(bridge.getSessionCatalogVersion().revision).toBe(
           v0.revision + 1,
@@ -29446,6 +31861,10 @@ describe('createAcpSessionBridge', () => {
       // mark. A trailing valid notification is processed after them
       // (in-order connection), so the total staying at exactly +2 proves
       // neither invalid notification advanced the clock.
+      //
+      // 日本語
+      // 未知のセッションや不正な形式の通知は、印を付ける前に捨てられる。後に続く正しい通知はそれらの後で処理される
+      // （接続は順序を保つ）ので、合計がちょうど +2 にとどまることが、どちらの不正な通知もクロックを進めなかった証明になる。
       await capturedConn!.extNotification('qwen/notify/session/title-update', {
         sessionId: 'missing-session',
         title: 'Nobody',
@@ -29465,11 +31884,15 @@ describe('createAcpSessionBridge', () => {
       );
       // Let any erroneously queued processing settle so a wrongful extra
       // mark cannot hide behind an early waitFor return.
+      //
+      // 日本語
+      // 誤ってキューに入った処理があれば落ち着かせ、誤った余分な印が早期の waitFor の戻りの陰に隠れられないようにする。
       await new Promise((resolve) => setTimeout(resolve, 50));
       expect(bridge.getSessionCatalogVersion().revision).toBe(v0.revision + 2);
       await bridge.shutdown();
     });
 
+    // 【補足】稼働中の worktree の更新で進むが、既存のエントリに限ることを検証する。
     it('advances on live worktree updates for existing entries only', async () => {
       const bridge = makeBridge({
         channelFactory: async () => makeChannel().channel,
@@ -29487,6 +31910,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】setSessionBaseCommit で、稼働中の通常エントリに開始コミットを記録することを検証する（R5-1）。
     it('records a start commit on a live plain entry via setSessionBaseCommit (R5-1)', async () => {
       const bridge = makeBridge({
         channelFactory: async () => makeChannel().channel,
@@ -29502,15 +31926,21 @@ describe('createAcpSessionBridge', () => {
       // Fill-only (R6-1): a second write (e.g. promoting a worktree's later
       // creation tip on hand-back) must NOT overwrite the recorded creation
       // start. Two distinct values pin immutability, not just presence.
+      //
+      // 日本語
+      // 埋めるだけ（fill-only、R6-1）: 2 回目の書き込み（例: 引き渡し時の worktree の後の作成時先端の昇格）は、記録済みの
+      // 作成時の開始を上書きしては「ならない」。異なる 2 つの値を使うことで、存在だけでなく不変性を固定する。
       bridge.setSessionBaseCommit?.(session.sessionId, 'latertip');
       expect(bridge.getSessionSummary(session.sessionId).baseCommit).toBe(
         'startsha',
       );
       // A missing entry is a no-op, not a throw.
+      // 存在しないエントリに対しては何もせず、例外も投げない。
       bridge.setSessionBaseCommit?.('missing-session', 'startsha');
       await bridge.shutdown();
     });
 
+    // 【補足】通常の spawn では、ワークスペースの HEAD を開始コミットとして記録することを検証する（R5-1）。
     it('captures the workspace HEAD as the start commit for a plain spawn (R5-1)', async () => {
       const repo = await fsp.realpath(
         await fsp.mkdtemp(path.join(os.tmpdir(), 'bridge-base-commit-')),
@@ -29542,6 +31972,9 @@ describe('createAcpSessionBridge', () => {
       try {
         // A plain producer passes no baseCommit/branch/worktree; doSpawn must
         // capture the workspace HEAD so the commit fallback keeps a boundary.
+        //
+        // 日本語
+        // 通常の生成元は baseCommit/branch/worktree を渡さない。doSpawn はワークスペースの HEAD を記録し、コミットのフォールバックが境界を保てるようにしなければならない。
         const session = await bridge.spawnOrAttach({ workspaceCwd: repo });
         expect(bridge.getSessionSummary(session.sessionId).baseCommit).toBe(
           head,
@@ -29552,10 +31985,15 @@ describe('createAcpSessionBridge', () => {
       }
     });
 
+    // 【補足】HEAD が動いた後のアタッチでは、開始コミットを再計算しないことを検証する（R5-1 の順序）。
     it('does not recompute the start commit when attaching after HEAD moves (R5-1 ordering)', async () => {
       // The capture is safe only because it sits after the attach/coalesce
       // early returns: a second spawnOrAttach attaches to the existing session
       // and must NOT re-read the (now moved) HEAD over the recorded start.
+      //
+      // 日本語
+      // 記録が安全なのは、それがアタッチ／合流の早期 return より後ろにあるからにほかならない: 2 回目の spawnOrAttach は
+      // 既存のセッションにアタッチし、（もう動いた）HEAD を読み直して記録済みの開始を上書きしては「ならない」。
       const repo = await fsp.realpath(
         await fsp.mkdtemp(path.join(os.tmpdir(), 'bridge-base-attach-')),
       );
@@ -29589,12 +32027,14 @@ describe('createAcpSessionBridge', () => {
           start,
         );
         // HEAD moves past the recorded start.
+        // HEAD が記録済みの開始より先に進む。
         await fsp.writeFile(path.join(repo, 'b.txt'), 'b');
         git('add', '.');
         git('commit', '-qm', 'later work');
         const moved = git('rev-parse', 'HEAD');
         expect(moved).not.toBe(start);
         // Attaching again coalesces to the same session; the start is immutable.
+        // 再度アタッチすると同じセッションに合流する。開始は変わらない。
         const again = await bridge.spawnOrAttach({ workspaceCwd: repo });
         expect(again.sessionId).toBe(session.sessionId);
         expect(bridge.getSessionSummary(session.sessionId).baseCommit).toBe(
@@ -29606,12 +32046,19 @@ describe('createAcpSessionBridge', () => {
       }
     });
 
+    // 【補足】worktree への移動と引き渡し（hand-back）をまたいでも、作成時の開始 S が保持されることを検証する（R6-1 のライフサイクル）。
     it('keeps the creation start S across a worktree visit and hand-back (R6-1 lifecycle)', async () => {
       // Real bridge + real git, two distinct commits: the session starts at S,
       // commits to T, hands off into a worktree whose creation tip is T, then
       // hands back. The session start S must survive the whole lifecycle — the
       // worktree meta carries T, but the fill-only promotion on hand-back must
       // not overwrite S, and clearing the worktree must leave S as the boundary.
+      //
+      // 日本語
+      // 本物のブリッジ + 本物の git、異なる 2 つのコミット: セッションは S で始まり、T にコミットし、作成時先端が T の
+      // worktree に引き渡され、その後引き戻される。セッションの開始 S はライフサイクル全体を通じて残らなければならない —
+      // worktree のメタデータは T を持つが、引き渡し時の埋めるだけの昇格は S を上書きしてはならず、worktree をクリアした
+      // 後も S が境界として残らなければならない。
       const repo = await fsp.realpath(
         await fsp.mkdtemp(path.join(os.tmpdir(), 'bridge-r61-life-')),
       );
@@ -29642,6 +32089,9 @@ describe('createAcpSessionBridge', () => {
       try {
         // The session starts at S; the pre-handoff work T is committed AFTER
         // creation, so the recorded start must stay S even though HEAD moves.
+        //
+        // 日本語
+        // セッションは S で始まる。引き渡し前の作業 T は作成「後」にコミットされるので、HEAD が動いても記録済みの開始は S のままでなければならない。
         const session = await bridge.spawnOrAttach({ workspaceCwd: repo });
         expect(bridge.getSessionSummary(session.sessionId).baseCommit).toBe(S);
         await fsp.writeFile(path.join(repo, 'b.txt'), 'b');
@@ -29650,6 +32100,7 @@ describe('createAcpSessionBridge', () => {
         const T = git('rev-parse', 'HEAD');
         expect(T).not.toBe(S);
         // Hand off into a worktree created at the current tip T.
+        // 現在の先端 T で作成された worktree に引き渡す。
         bridge.setSessionWorktree(session.sessionId, {
           slug: 'wt',
           path: path.join(repo, '.wt'),
@@ -29661,6 +32112,7 @@ describe('createAcpSessionBridge', () => {
         expect(inWorktree.baseCommit).toBe(S);
         expect(inWorktree.worktree?.baseCommit).toBe(T);
         // Hand back: promote the worktree base (fill-only) then clear the meta.
+        // 引き戻す: worktree の基点を（埋めるだけで）昇格させ、その後メタデータをクリアする。
         bridge.setSessionBaseCommit?.(session.sessionId, T);
         bridge.clearSessionWorktree?.(session.sessionId);
         const backLocal = bridge.getSessionSummary(session.sessionId);
@@ -29672,12 +32124,19 @@ describe('createAcpSessionBridge', () => {
       }
     });
 
+    // 【補足】branch セッションの記録済みの開始を、昇格で上書きしないことを検証する（R7-1）。
     it('does not promote over a branch session recorded start (R7-1)', async () => {
       // A branch session records its start on branch.baseCommit and has no
       // top-level value. The fill-only guard must treat that as already
       // recorded: hand-back promotes the worktree tip T, but the top-level
       // field must stay undefined so the summary-first hook falls through to
       // branch.baseCommit S (installing T top-level would empty the window).
+      //
+      // 日本語
+      // branch セッションは開始を branch.baseCommit に記録し、トップレベルの値を持たない。埋めるだけのガードはそれを
+      // 記録済みとして扱わなければならない: 引き渡しは worktree の先端 T を昇格させるが、トップレベルのフィールドは
+      // undefined のままでなければならず、そうすれば概要優先のフックは branch.baseCommit の S にフォールスルーする
+      // （T をトップレベルに入れるとウィンドウが空になってしまう）。
       const repo = await fsp.realpath(
         await fsp.mkdtemp(path.join(os.tmpdir(), 'bridge-r71-branch-')),
       );
@@ -29735,10 +32194,16 @@ describe('createAcpSessionBridge', () => {
       }
     });
 
+    // 【補足】worktree で作成されたセッションについては、引き渡し時に引き続き境界を埋めることを検証する（R7-1 の制約）。
     it('still fills the boundary for a worktree-created session on hand-back (R7-1 constraint)', async () => {
       // A worktree-created session has only worktree.baseCommit (no top-level,
       // no branch). The guard must NOT gate on worktree.baseCommit (this runs
       // before clearSessionWorktree), so the promotion still fills its boundary.
+      //
+      // 日本語
+      // worktree で作成されたセッションは worktree.baseCommit しか持たない（トップレベルも branch もない）。ガードは
+      // worktree.baseCommit を条件にしては「ならない」（これは clearSessionWorktree より前に実行される）ので、昇格は
+      // 引き続きその境界を埋める。
       const repo = await fsp.realpath(
         await fsp.mkdtemp(path.join(os.tmpdir(), 'bridge-r71-wt-')),
       );
@@ -29791,6 +32256,7 @@ describe('createAcpSessionBridge', () => {
       }
     });
 
+    // 【補足】稼働中の登録なしで永続化だけされた branch でも進むことを検証する。
     it('advances on a persisted-only branch without a live registration', async () => {
       const handle = makeChannel({
         extMethodImpl: (method) => {
@@ -29815,10 +32281,12 @@ describe('createAcpSessionBridge', () => {
         v0.revision,
       );
       // The committed fork was never restored as a live session.
+      // コミットされた fork は、稼働中のセッションとして一度も復元されていない。
       expect(bridge.listWorkspaceSessions(WS_A)).toHaveLength(liveBefore);
       await bridge.shutdown();
     });
 
+    // 【補足】コミットされた branch の復元が失敗しても、進むことを検証する。
     it('still advances when a committed branch fails to restore', async () => {
       const handle = makeChannel({
         extMethodImpl: (method) => {
@@ -29839,6 +32307,9 @@ describe('createAcpSessionBridge', () => {
 
       // The ACP transport sanitizes handler errors into a generic
       // RequestError, so assert only that the restore-driven branch fails.
+      //
+      // 日本語
+      // ACP のトランスポートはハンドラーのエラーを一般的な RequestError にサニタイズするので、復元に起因する branch が失敗することだけをアサートする。
       await expect(
         bridge.branchSession(session.sessionId, {}),
       ).rejects.toThrow();
@@ -29848,6 +32319,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】branch による変更が失敗した場合は進まないことを検証する。
     it('does not advance on a failed branch mutation', async () => {
       const handle = makeChannel({
         extMethodImpl: (method) => {
@@ -29865,6 +32337,9 @@ describe('createAcpSessionBridge', () => {
 
       // The ACP transport sanitizes handler errors into a generic
       // RequestError, so assert only that the mutation fails.
+      //
+      // 日本語
+      // ACP のトランスポートはハンドラーのエラーを一般的な RequestError にサニタイズするので、変更が失敗することだけをアサートする。
       await expect(
         bridge.branchSession(session.sessionId, {
           atRecordId: '11111111-1111-4111-8111-111111111111',
@@ -29874,6 +32349,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】プロンプトの開始・決着、アタッチ・デタッチ、ハートビートでは進まないことを検証する。
     it('does not advance on prompt start/settle, attach/detach, or heartbeat', async () => {
       const bridge = makeBridge({
         channelFactory: async () => makeChannel().channel,
@@ -29892,6 +32368,9 @@ describe('createAcpSessionBridge', () => {
       bridge.recordHeartbeat(session.sessionId);
       // Detach the second client only — the spawn owner keeps the session
       // live, so no removal mark fires here.
+      //
+      // 日本語
+      // 2 つ目のクライアントだけをデタッチする — spawn 所有者がセッションを生かしておくので、ここでは削除の印は付かない。
       await bridge.detachClient(reattached.sessionId, reattached.clientId);
       expect(bridge.sessionCount).toBe(1);
 
@@ -29899,6 +32378,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】権限待ちの状態遷移では進まないことを検証する。
     it('does not advance on permission-wait transitions', async () => {
       let capturedConn: AgentSideConnection | undefined;
       const factory: ChannelFactory = async () => {
@@ -29952,7 +32432,9 @@ describe('createAcpSessionBridge', () => {
     });
   });
 
+  // 【補足】getSessionSummary: セッション概要（タイトル・状態・成果物数など）の取得のテスト群。
   describe('getSessionSummary', () => {
+    // 【補足】既知のセッション ID について、稼働中の概要を返すことを検証する。
     it('returns the live summary for a known session id', async () => {
       const factory: ChannelFactory = async () => makeChannel().channel;
       const bridge = makeBridge({ channelFactory: factory });
@@ -29966,6 +32448,9 @@ describe('createAcpSessionBridge', () => {
       });
       // Agrees with the list builder for the same session — same source,
       // single item.
+      //
+      // 日本語
+      // 同じセッションについて一覧の構築処理と一致する — 情報源は同じで、要素が 1 つなだけ。
       const fromList = bridge
         .listWorkspaceSessions(WS_A)
         .find((s) => s.sessionId === session.sessionId);
@@ -29974,6 +32459,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】未知のセッション ID に対して SessionNotFoundError を投げることを検証する。
     it('throws SessionNotFoundError for an unknown session id', async () => {
       const bridge = makeBridge({
         channelFactory: async () => makeChannel().channel,
@@ -29984,6 +32470,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】現在の cwd を正確に調べる機能は、公開の概要とは分けておくことを検証する。
     it('keeps exact current-cwd inspection separate from the public summary', async () => {
       const bridge = makeBridge({
         channelFactory: async () => makeChannel().channel,
@@ -30002,7 +32489,11 @@ describe('createAcpSessionBridge', () => {
     });
   });
 
+  // 【補足】セッションの出所（source）メタデータ: セッションがどこから作られたか（通常・スタンドアロン・スケジュール
+  // タスクなど）を子プロセスへ永続化し、復元や一覧に反映する処理のテスト群。予約済みのスタンドアロン出所は
+  // デーモン所有の経路からしか作れないことなど、権限境界の検証も含む。
   describe('session source metadata', () => {
+    // 【補足】出所を持たない既定セッションに、必要に応じて永続的なアンカーを付けることを検証する。
     it('durably anchors a source-less default session on demand', async () => {
       const handle = makeChannel({
         extMethodImpl: async (method) =>
@@ -30032,6 +32523,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】子プロセスが既定セッションのアンカーを永続化できない場合は reject することを検証する。
     it('rejects when the child cannot persist the default session anchor', async () => {
       const handle = makeChannel({
         extMethodImpl: async (method) =>
@@ -30054,6 +32546,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】予約済みのスタンドアロン出所は、子プロセスを起動する前に拒否することを検証する。
     it('rejects the reserved standalone source before spawning a child', async () => {
       const factory = vi.fn<ChannelFactory>();
       const bridge = makeBridge({ channelFactory: factory });
@@ -30070,6 +32563,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】予約済みのスタンドアロン出所は、汎用の load / resume による復元の前に拒否することを検証する。
     it.each(['load', 'resume'] as const)(
       'rejects the reserved standalone source before generic %s restore',
       async (action) => {
@@ -30092,6 +32586,7 @@ describe('createAcpSessionBridge', () => {
       },
     );
 
+    // 【補足】スタンドアロンセッションは、デーモン所有の load / resume の経路からのみ復元できることを検証する。
     it.each(['load', 'resume'] as const)(
       'restores standalone sessions only through the daemon-owned %s surface',
       async (action) => {
@@ -30121,6 +32616,7 @@ describe('createAcpSessionBridge', () => {
       },
     );
 
+    // 【補足】スタンドアロンセッションは、デーモン所有の経路からのみ作成できることを検証する。
     it('creates standalone sessions only through the daemon-owned surface', async () => {
       const sessionId = '11111111-1111-4111-8111-111111111111';
       const handle = makeChannel({
@@ -30179,6 +32675,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】スタンドアロンの親子関係（lineage）を、デーモン所有の子セッション経路で永続化することを検証する。
     it('persists standalone parent lineage through the daemon-owned child surface', async () => {
       const sessionId = '33333333-3333-4333-8333-333333333333';
       const parentSessionId = '11111111-1111-4111-8111-111111111111';
@@ -30220,6 +32717,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】スタンドアロンに対する汎用の branch・cwd・永続的承認の変更を、ACP への送出前に拒否することを検証する。
     it('rejects generic standalone branch, cwd, and persistent approval mutations before ACP dispatch', async () => {
       const sessionId = '22222222-2222-4222-8222-222222222222';
       const handle = makeChannel({
@@ -30255,6 +32753,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】スタンドアロンのモデル選択はセッションスコープにとどまることを検証する。
     it('keeps a standalone model selection session-scoped', async () => {
       const sessionId = '11111111-1111-4111-8111-111111111111';
       const handle = makeChannel({
@@ -30348,6 +32847,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】スタンドアロンの作成が newSession の送出まで到達したかどうかを報告することを検証する。
     it('reports whether standalone creation reached newSession dispatch', async () => {
       const sessionId = '11111111-1111-4111-8111-111111111111';
       const beforeDispatch = makeBridge({
@@ -30383,6 +32883,7 @@ describe('createAcpSessionBridge', () => {
       await afterDispatch.shutdown();
     });
 
+    // 【補足】予約済みのスタンドアロン出所は、branch の前に拒否することを検証する。
     it('rejects the reserved standalone source before branching', async () => {
       const handle = makeChannel();
       const bridge = makeBridge({
@@ -30404,6 +32905,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】出所の永続化応答の各形式を、安全に分類することを表形式で検証する。
     it.each([
       [{ persisted: false }, 'negative_ack'],
       [
@@ -30460,6 +32962,7 @@ describe('createAcpSessionBridge', () => {
       },
     );
 
+    // 【補足】実際の出所トランスポート失敗（rpc_timeout / transport_closed）を分類することを検証する。
     it.each(['rpc_timeout', 'transport_closed'] as const)(
       'classifies actual source transport failure %s',
       async (reason) => {
@@ -30505,6 +33008,7 @@ describe('createAcpSessionBridge', () => {
       },
     );
 
+    // 【補足】load / resume / 稼働中の補充で出所の失敗を関連付けつつ、出所のペイロードはログに出さないことを検証する。
     it.each(['load', 'resume', 'live-backfill'] as const)(
       'correlates source failures on %s without logging source payloads',
       async (mode) => {
@@ -30550,6 +33054,7 @@ describe('createAcpSessionBridge', () => {
       },
     );
 
+    // 【補足】診断用コールバックが例外を投げても、出所の永続化の真偽値を保持することを検証する。
     it('keeps source persistence booleans when the diagnostic callback throws', async () => {
       const handle = makeChannel({
         extMethodImpl: async (method) =>
@@ -30575,6 +33080,7 @@ describe('createAcpSessionBridge', () => {
       }
     });
 
+    // 【補足】出所メタデータを永続化し、状態と一覧の概要で返すことを検証する。
     it('persists and returns source metadata in status and list summaries', async () => {
       const handles: ChannelHandle[] = [];
       const bridge = makeBridge({
@@ -30628,6 +33134,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】継承したリプレイを隠したサイドタスクを作成することを検証する。
     it('creates a side task with hidden inherited replay', async () => {
       const handle = makeChannel({
         extMethodImpl: async (method) => {
@@ -30679,6 +33186,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】復元の失敗の有無にかかわらず、サイドタスクの受付を解放することを検証する。
     it.each([false, true])(
       'releases side-task admission when restore failure is %s',
       async (restoreFails) => {
@@ -30733,6 +33241,7 @@ describe('createAcpSessionBridge', () => {
       },
     );
 
+    // 【補足】稼働セッションの容量が満杯ならサイドタスクを拒否することを検証する。
     it('rejects a side task when live session capacity is full', async () => {
       const handle = makeChannel({
         extMethodImpl: (method) => {
@@ -30762,6 +33271,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】親のプロンプトが実行中でもサイドタスクを作成できることを検証する。
     it('creates a side task while the parent prompt is active', async () => {
       const promptGate = deferred<void>();
       const handle = makeChannel({
@@ -30808,6 +33318,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】送出済みのサイドタスクの fork は、タイムアウトせずに完了を待つことを検証する。
     it('waits for a dispatched side-task fork instead of timing out', async () => {
       const forkStarted = deferred<void>();
       const forkGate = deferred<void>();
@@ -30849,6 +33360,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】永続化された出所メタデータを、ACP のセッション復元に引き継ぐことを検証する。
     it('carries persisted source metadata into ACP session restore', async () => {
       for (const action of ['load', 'resume'] as const) {
         const handle = makeChannel({
@@ -30899,6 +33411,7 @@ describe('createAcpSessionBridge', () => {
       }
     });
 
+    // 【補足】既存エントリを復元する際、欠けている出所メタデータを補充することを検証する。
     it('backfills missing source metadata when restoring an existing entry', async () => {
       const handle = makeChannel({
         extMethodImpl: async (method) =>
@@ -30943,6 +33456,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】出所の永続化中にチャネルが終了したら、既存エントリの復元を reject することを検証する。
     it('rejects an existing-entry restore when the channel exits during source persistence', async () => {
       const sourceStarted = deferred<void>();
       const sourceRelease = deferred<Record<string, unknown>>();
@@ -30977,6 +33491,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】出所の永続化中にチャネルが終了したら、コールドな復元を reject することを検証する。
     it('rejects a cold restore when the channel exits during source persistence', async () => {
       const sourceStarted = deferred<void>();
       const sourceRelease = deferred<Record<string, unknown>>();
@@ -31008,6 +33523,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】single スコープでアタッチしても、出所を置き換えないことを検証する。
     it('does not replace the source when single scope attaches', async () => {
       const bridge = makeBridge({
         channelFactory: async () => makeChannel().channel,
@@ -31033,6 +33549,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】復元が新しい出所を要求しても、既存の出所を置き換えないことを検証する。
     it('does not replace an existing source when restore requests a new one', async () => {
       const handle = makeChannel({
         extMethodImpl: async (method) =>
@@ -31077,6 +33594,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】出所の永続化が失敗した場合、復元は稼働中のみ（live-only）にとどめることを検証する。
     it('keeps restore live-only when source persistence fails', async () => {
       const handle = makeChannel({
         extMethodImpl: async (method) => {
@@ -31112,6 +33630,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】resume でセッションを復元した後に、出所メタデータを永続化することを検証する。
     it('persists source metadata after resume restores a session', async () => {
       const handle = makeChannel({
         extMethodImpl: async (method) =>
@@ -31154,7 +33673,9 @@ describe('createAcpSessionBridge', () => {
     });
   });
 
+  // 【補足】ライブのトランスクリプト永続化のテスト群。
   describe('Live transcript persistence', () => {
+    // 【補足】直接の対話（direct dialogue）を、所有する ACP 子プロセスへ転送することを検証する。
     it('forwards direct dialogue to the owning ACP child', async () => {
       const handle = makeChannel();
       const bridge = makeBridge({ channelFactory: async () => handle.channel });
@@ -31185,7 +33706,10 @@ describe('createAcpSessionBridge', () => {
     });
   });
 
+  // 【補足】parentSessionId: サブセッションの親セッション ID を概要に載せ、子プロセスへ sessionParent 拡張メソッドで
+  // 永続化を依頼する処理（失敗時の再試行やタイムアウトの扱いを含む）のテスト群。
   describe('parentSessionId', () => {
+    // 【補足】spawn で渡した parentSessionId がセッション概要に載ることを検証する。
     it('carries parentSessionId from a spawn into the session summary', async () => {
       const bridge = makeBridge({
         channelFactory: async () => makeChannel().channel,
@@ -31197,6 +33721,7 @@ describe('createAcpSessionBridge', () => {
       });
 
       // Both summary readers surface the same parent lineage.
+      // 両方の概要の読み取り口が、同じ親子関係を表面化させる。
       expect(bridge.getSessionSummary(session.sessionId)).toMatchObject({
         sessionId: session.sessionId,
         parentSessionId: 'parent-1',
@@ -31209,6 +33734,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】spawn で省略した場合、parentSessionId は undefined のままであることを検証する。
     it('leaves parentSessionId undefined when the spawn omits it', async () => {
       const bridge = makeBridge({
         channelFactory: async () => makeChannel().channel,
@@ -31229,6 +33755,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】親付きで spawn したとき、子プロセスへ sessionParent 拡張メソッドを送ることを検証する。
     it('sends the sessionParent ext-method to the child when spawned with a parent', async () => {
       const handles: ChannelHandle[] = [];
       const bridge = makeBridge({
@@ -31246,6 +33773,9 @@ describe('createAcpSessionBridge', () => {
 
       // The parent link is persisted fire-and-forget over the child's own
       // connection, so wait for it to land on the agent side.
+      //
+      // 日本語
+      // 親リンクは子プロセス自身の接続上で発射しっぱなしで永続化されるので、エージェント側に届くのを待つ。
       await vi.waitFor(() => {
         expect(
           handles[0]?.agent.extMethodCalls.find(
@@ -31263,6 +33793,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】親なしで spawn したときは sessionParent 拡張メソッドを送らないことを検証する。
     it('does not send the sessionParent ext-method when spawned without a parent', async () => {
       const handles: ChannelHandle[] = [];
       const bridge = makeBridge({
@@ -31286,6 +33817,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】子プロセスが親リンクを永続化できなかったと報告しても、spawn は成功することを検証する。
     it('still succeeds when the child reports the parent link was not persisted', async () => {
       const handles: ChannelHandle[] = [];
       const bridge = makeBridge({
@@ -31294,6 +33826,10 @@ describe('createAcpSessionBridge', () => {
             // The child answers sessionParent with persisted:false (recording
             // service unavailable). The spawn awaits + checks this, but must not
             // fail over it — the parent link is live-only until restart.
+            //
+            // 日本語
+            // 子プロセスは sessionParent に persisted:false で応答する（記録サービスが利用不可）。spawn はこれを await して
+            // 確認するが、それを理由に失敗してはならない — 親リンクは再起動まで稼働中のみとなる。
             extMethodImpl: (method) =>
               method === SERVE_CONTROL_EXT_METHODS.sessionParent
                 ? { persisted: false }
@@ -31311,11 +33847,13 @@ describe('createAcpSessionBridge', () => {
       });
 
       // Spawn still resolves, and the session keeps its parent lineage.
+      // spawn はそれでも解決し、セッションは親子関係を保持する。
       expect(session.sessionId).toBeTruthy();
       expect(bridge.getSessionSummary(session.sessionId)).toMatchObject({
         parentSessionId: 'parent-1',
       });
       // The child WAS asked to persist (result awaited before the spawn returned).
+      // 子プロセスには永続化が依頼された（spawn が戻る前に結果が await された）。
       expect(
         handles[0]?.agent.extMethodCalls.some(
           (c) => c.method === SERVE_CONTROL_EXT_METHODS.sessionParent,
@@ -31325,6 +33863,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】sessionParent 拡張メソッドが例外を投げても、spawn は成功することを検証する。
     it('still succeeds when the sessionParent ext-method throws', async () => {
       const handles: ChannelHandle[] = [];
       const bridge = makeBridge({
@@ -31349,6 +33888,7 @@ describe('createAcpSessionBridge', () => {
       });
 
       // A throw from the persist ext-method is caught and logged, not fatal.
+      // 永続化の拡張メソッドからの例外は捕捉されてログに出るだけで、致命的ではない。
       expect(session.sessionId).toBeTruthy();
       expect(bridge.getSessionSummary(session.sessionId)).toMatchObject({
         parentSessionId: 'parent-1',
@@ -31362,6 +33902,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】子プロセスが書き込みを確認したら parentSessionPersisted:true を報告することを検証する。
     it('reports parentSessionPersisted:true when the child confirms the write', async () => {
       const bridge = makeBridge({
         channelFactory: async () =>
@@ -31378,11 +33919,13 @@ describe('createAcpSessionBridge', () => {
         parentSessionId: 'parent-1',
       });
       // The child durably recorded the parent link → the caller is told so.
+      // 子プロセスが親リンクを永続的に記録した → 呼び出し元にそう伝えられる。
       expect(session.parentSessionPersisted).toBe(true);
 
       await bridge.shutdown();
     });
 
+    // 【補足】決定的な persisted:false には parentSessionPersisted:false を報告し、再試行しないことを検証する。
     it('reports parentSessionPersisted:false and does NOT retry a definitive persisted:false', async () => {
       const handles: ChannelHandle[] = [];
       const bridge = makeBridge({
@@ -31390,6 +33933,9 @@ describe('createAcpSessionBridge', () => {
           const h = makeChannel({
             // A reachable child that answers `persisted:false` (recording
             // service off) — a definitive answer a retry can't improve.
+            //
+            // 日本語
+            // 到達可能な子プロセスが `persisted:false`（記録サービスがオフ）と答える — 再試行しても改善しない決定的な応答。
             extMethodImpl: (method) =>
               method === SERVE_CONTROL_EXT_METHODS.sessionParent
                 ? { persisted: false }
@@ -31406,12 +33952,14 @@ describe('createAcpSessionBridge', () => {
       });
       expect(session.parentSessionPersisted).toBe(false);
       // Exactly one call — a definitive `persisted:false` is not retried.
+      // 呼び出しはちょうど 1 回 — 決定的な `persisted:false` は再試行されない。
       expect(
         handles[0]?.agent.extMethodCalls.filter(
           (c) => c.method === SERVE_CONTROL_EXT_METHODS.sessionParent,
         ),
       ).toHaveLength(1);
       // The child still exists and keeps its parent lineage.
+      // 子プロセスはまだ存在し、親子関係を保持している。
       expect(bridge.getSessionSummary(session.sessionId)).toMatchObject({
         parentSessionId: 'parent-1',
       });
@@ -31419,6 +33967,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】sessionParent が例外を投げ続けたら、上限回数（MAX_PARENT_PERSIST_ATTEMPTS）まで再試行した後 false を報告することを検証する。
     it('retries a throwing sessionParent (MAX_PARENT_PERSIST_ATTEMPTS) then reports false', async () => {
       const handles: ChannelHandle[] = [];
       const bridge = makeBridge({
@@ -31426,6 +33975,9 @@ describe('createAcpSessionBridge', () => {
           const h = makeChannel({
             // Every attempt throws (transport error) — the spawn retries the
             // bounded number of times, then gives up and reports live-only.
+            //
+            // 日本語
+            // 毎回の試行が例外を投げる（トランスポートエラー）— spawn は上限回数まで再試行し、その後諦めて稼働中のみと報告する。
             extMethodImpl: (method) => {
               if (method === SERVE_CONTROL_EXT_METHODS.sessionParent) {
                 throw new Error('recording service unavailable');
@@ -31444,12 +33996,14 @@ describe('createAcpSessionBridge', () => {
       });
       expect(session.parentSessionPersisted).toBe(false);
       // Bounded retry: MAX_PARENT_PERSIST_ATTEMPTS (3) attempts before giving up.
+      // 上限付きの再試行: 諦めるまでに MAX_PARENT_PERSIST_ATTEMPTS（3）回試行する。
       expect(
         handles[0]?.agent.extMethodCalls.filter(
           (c) => c.method === SERVE_CONTROL_EXT_METHODS.sessionParent,
         ),
       ).toHaveLength(3);
       // The child spawned regardless and keeps its parent lineage.
+      // 子プロセスはいずれにせよ起動され、親子関係を保持している。
       expect(bridge.getSessionSummary(session.sessionId)).toMatchObject({
         parentSessionId: 'parent-1',
       });
@@ -31457,6 +34011,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】再試行が最終的に成功したら parentSessionPersisted:true を報告することを検証する。
     it('reports parentSessionPersisted:true when a retry finally succeeds', async () => {
       const handles: ChannelHandle[] = [];
       const bridge = makeBridge({
@@ -31465,6 +34020,9 @@ describe('createAcpSessionBridge', () => {
             // Fail the first two attempts, succeed on the third — the call is
             // already recorded before the impl runs, so on the 3rd it's the
             // 3rd recorded sessionParent call.
+            //
+            // 日本語
+            // 最初の 2 回は失敗させ、3 回目で成功させる — 呼び出しは実装が実行される前に記録されるので、3 回目は記録上 3 回目の sessionParent 呼び出しになる。
             extMethodImpl: (method, _params, self) => {
               if (method !== SERVE_CONTROL_EXT_METHODS.sessionParent) return {};
               const calls = self.extMethodCalls.filter(
@@ -31493,11 +34051,15 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】sessionParent の withTimeout によるタイムアウトは終端として扱い、再試行せずに false を報告することを検証する。
     it('treats a sessionParent withTimeout timeout as terminal — reports false without retrying', async () => {
       const handles: ChannelHandle[] = [];
       const bridge = makeBridge({
         // Tight init deadline so the hanging sessionParent write trips
         // `withTimeout` quickly rather than after the 10s default.
+        //
+        // 日本語
+        // 初期化の期限を短くし、固まった sessionParent の書き込みが既定の 10 秒後ではなくすぐに `withTimeout` に引っかかるようにする。
         initializeTimeoutMs: 50,
         channelFactory: async () => {
           const h = makeChannel({
@@ -31505,10 +34067,14 @@ describe('createAcpSessionBridge', () => {
             // BridgeTimeoutError, which is terminal (a retry would overlap an
             // uncancelled in-flight write), so the spawn must give up after ONE
             // attempt and report the link as live-only.
+            //
+            // 日本語
+            // sessionParent は決して応答しない: `withTimeout` は BridgeTimeoutError で reject し、それは終端である（再試行は
+            // キャンセルされていない実行中の書き込みと重なってしまう）。そのため spawn は 1 回の試行で諦め、リンクを稼働中のみと報告しなければならない。
             extMethodImpl: (method) => {
               if (method === SERVE_CONTROL_EXT_METHODS.sessionParent) {
                 return new Promise<Record<string, unknown>>(() => {
-                  /* never resolves */
+                  /* never resolves （決して解決しない） */
                 });
               }
               return {};
@@ -31525,12 +34091,14 @@ describe('createAcpSessionBridge', () => {
       });
       expect(session.parentSessionPersisted).toBe(false);
       // Exactly one attempt — a timeout is not retried.
+      // 試行はちょうど 1 回 — タイムアウトは再試行されない。
       expect(
         handles[0]?.agent.extMethodCalls.filter(
           (c) => c.method === SERVE_CONTROL_EXT_METHODS.sessionParent,
         ),
       ).toHaveLength(1);
       // The child still spawned and keeps its in-memory parent lineage.
+      // 子プロセスはそれでも起動され、メモリ上の親子関係を保持している。
       expect(bridge.getSessionSummary(session.sessionId)).toMatchObject({
         parentSessionId: 'parent-1',
       });
@@ -31538,6 +34106,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】親のない spawn では parentSessionPersisted を省略し、sessionParent も呼ばないことを検証する。
     it('omits parentSessionPersisted and never calls sessionParent for a parentless spawn', async () => {
       const handles: ChannelHandle[] = [];
       const bridge = makeBridge({
@@ -31553,6 +34122,9 @@ describe('createAcpSessionBridge', () => {
       });
       // No parent → the field is entirely absent (not `false`), and the child
       // was never asked to persist a parent link.
+      //
+      // 日本語
+      // 親なし → フィールドは（`false` ではなく）まったく存在せず、子プロセスには親リンクの永続化が一度も依頼されていない。
       expect(session.parentSessionPersisted).toBeUndefined();
       expect('parentSessionPersisted' in session).toBe(false);
       expect(
@@ -31565,8 +34137,9 @@ describe('createAcpSessionBridge', () => {
     });
   });
 
+  // 【補足】setSessionModel: セッションのモデルを変更する操作のテスト群（エージェントへの転送、model_switched の発行、クライアント ID の検証）。
   describe('setSessionModel', () => {
-    /** Set up a channel where the agent records setSessionModel calls. */
+    /** Set up a channel where the agent records setSessionModel calls. （エージェントが setSessionModel の呼び出しを記録するチャネルを用意する。） */
     async function setup(response: Record<string, unknown> = {}) {
       const setModelCalls: Array<{ sessionId: string; modelId: string }> = [];
       const factory: ChannelFactory = async () => {
@@ -31574,6 +34147,10 @@ describe('createAcpSessionBridge', () => {
         const fakeAgent = new FakeAgent();
         // Augment the agent with the unstable model setter via a proxy so we
         // don't need to extend the FakeAgent class with optional methods.
+        //
+        // 日本語
+        // FakeAgent クラスにオプションのメソッドを追加しなくて済むよう、Proxy で不安定版（unstable）のモデル設定メソッドをエージェントに付け足す。
+        // 【補足】Proxy は JavaScript 組み込みのメタプログラミング機能で、プロパティアクセスを横取りできる（Java の動的プロキシ java.lang.reflect.Proxy に近い）。
         const augmented = new Proxy(fakeAgent, {
           get(target, prop) {
             if (prop === 'unstable_setSessionModel') {
@@ -31605,6 +34182,7 @@ describe('createAcpSessionBridge', () => {
       return { bridge, session, setModelCalls };
     }
 
+    // 【補足】modelId をエージェントへ転送し、本文の sessionId をルーティング上の ID で上書きすることを検証する。
     it('forwards modelId to the agent and overrides body sessionId', async () => {
       const { bridge, session, setModelCalls } = await setup();
       const response = await bridge.setSessionModel(session.sessionId, {
@@ -31617,6 +34195,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】成功時に model_switched イベントを発行することを検証する。
     it('publishes a model_switched event on success', async () => {
       const { bridge, session } = await setup({
         _meta: { qwenModelSwitch: { modelId: 'qwen3-coder' } },
@@ -31646,6 +34225,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】モデルのイベントに、信頼済みの発信者クライアント ID を記録することを検証する。
     it('stamps model events with the trusted originator client id', async () => {
       const { bridge, session } = await setup();
       const abort = new AbortController();
@@ -31671,6 +34251,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】セッションスコープの要求で、未登録のクライアント ID を拒否することを検証する。
     it('rejects unregistered client ids on session-scoped requests', async () => {
       const { bridge, session } = await setup();
       expect(() =>
@@ -31716,6 +34297,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】未知のセッション ID に対して SessionNotFoundError を投げることを検証する。
     it('throws SessionNotFoundError for unknown session ids', async () => {
       const bridge = makeBridge({
         channelFactory: async () => {
@@ -31731,6 +34313,8 @@ describe('createAcpSessionBridge', () => {
     });
   });
 
+  // 【補足】executeShellCommand の権限ポリシー: クライアントがセッション上で直接シェルコマンドを実行する機能のテスト群。
+  // 既定では無効、クライアント ID の検証、セッションの実効 cwd での実行、cd の保留やクローズとの順序制御などを検証する。
   describe('executeShellCommand permission policy', () => {
     function mockShellExecute(output = 'ok') {
       return vi.spyOn(ShellExecutionService, 'execute').mockResolvedValue({
@@ -31758,6 +34342,7 @@ describe('createAcpSessionBridge', () => {
       return { bridge, session, handle };
     }
 
+    // 【補足】既定では直接シェルを、コマンド実行前に拒否することを検証する。
     it('rejects direct shell by default before executing the command', async () => {
       const shellSpy = mockShellExecute();
       const { bridge, session } = await setupShellSession();
@@ -31777,6 +34362,7 @@ describe('createAcpSessionBridge', () => {
       shellSpy.mockRestore();
     });
 
+    // 【補足】セッションの存在確認より前に、クライアント ID を必須とすることを検証する。
     it('requires a client id before checking whether the session exists', async () => {
       const shellSpy = mockShellExecute();
       const bridge = makeBridge({
@@ -31795,6 +34381,7 @@ describe('createAcpSessionBridge', () => {
       shellSpy.mockRestore();
     });
 
+    // 【補足】直接シェルが有効でも、未登録のクライアント ID は拒否することを検証する。
     it('rejects unregistered client ids when direct shell is enabled', async () => {
       const shellSpy = mockShellExecute();
       const { bridge, session } = await setupShellSession();
@@ -31810,6 +34397,7 @@ describe('createAcpSessionBridge', () => {
       shellSpy.mockRestore();
     });
 
+    // 【補足】クライアント ID がセッションに属していれば実行し、イベントに記録することを検証する。
     it('executes and stamps events when the client id belongs to the session', async () => {
       const shellSpy = mockShellExecute('hello\n');
       const { bridge, session } = await setupShellSession();
@@ -31850,6 +34438,7 @@ describe('createAcpSessionBridge', () => {
       shellSpy.mockRestore();
     });
 
+    // 【補足】履歴への注入がトランスポート失敗になっても、完了したシェルが固まらないことを検証する。
     it('does not hang a completed shell on transport-failed history injection', async () => {
       const failure = deferred<unknown>();
       const shellSpy = mockShellExecute('done\n');
@@ -31897,6 +34486,7 @@ describe('createAcpSessionBridge', () => {
       shellSpy.mockRestore();
     });
 
+    // 【補足】直接シェルを各セッションの実効 cwd で実行することを検証する。
     it('executes direct shell in each session effective cwd', async () => {
       const shellSpy = mockShellExecute();
       const handle = makeChannel({
@@ -31957,6 +34547,7 @@ describe('createAcpSessionBridge', () => {
       shellSpy.mockRestore();
     });
 
+    // 【補足】保留中の cwd 変更を待ってから直接シェルを実行することを検証する。
     it('waits for a pending cwd change before executing direct shell', async () => {
       const shellSpy = mockShellExecute();
       const cdResult = deferred<{
@@ -32006,6 +34597,7 @@ describe('createAcpSessionBridge', () => {
       shellSpy.mockRestore();
     });
 
+    // 【補足】セッションのクローズ中は、キュー内と新規の両方のシェル要求を締め出すことを検証する。
     it('fences both queued and new shell requests while a session closes', async () => {
       const shellSpy = mockShellExecute();
       const cd = deferred<{
@@ -32067,6 +34659,7 @@ describe('createAcpSessionBridge', () => {
       }
     });
 
+    // 【補足】保留中の cd が失敗した場合、直接シェルを以前の cwd で実行することを検証する。
     it('executes direct shell in previous cwd when a pending cd fails', async () => {
       const shellSpy = mockShellExecute();
       const cdResult = deferred<{
@@ -32117,6 +34710,7 @@ describe('createAcpSessionBridge', () => {
       shellSpy.mockRestore();
     });
 
+    // 【補足】中断された直接シェルは、固まった cwd 変更を待たずに返ることを検証する。
     it('returns an aborted direct shell without waiting for a hung cwd change', async () => {
       const shellSpy = mockShellExecute();
       const cdResult = deferred<{
@@ -32163,6 +34757,9 @@ describe('createAcpSessionBridge', () => {
 
       // The cd extMethod never settles, yet the aborted command must return
       // promptly instead of parking on the cwd queue forever.
+      //
+      // 日本語
+      // cd の拡張メソッドは決して決着しないが、中断されたコマンドは cwd のキューで永遠に止まらず、すぐに返らなければならない。
       await expect(shell).resolves.toEqual({
         exitCode: null,
         output: '',
@@ -32177,6 +34774,7 @@ describe('createAcpSessionBridge', () => {
     });
   });
 
+  // 【補足】DAC（委譲された承認制御）の Plan ポリシーが、制御・通知・再接続時のスナップショットを通じて保持されることを検証する。
   it('preserves DAC plan policies through controls, notifications and reconnect snapshots', async () => {
     let currentMode = 'plan';
     let planExecutionMode: string | undefined = 'yolo';
@@ -32334,6 +34932,7 @@ describe('createAcpSessionBridge', () => {
     }
   });
 
+  // 【補足】DAC の planMode を永続化しても、他のセッションの Plan と実行状態を変えないことを検証する。
   it.each([true, false])(
     'keeps peer Plan and execution state unchanged when persisting DAC planMode=%s',
     async (planMode) => {
@@ -32472,6 +35071,8 @@ describe('createAcpSessionBridge', () => {
     },
   );
 
+  // 【補足】setSessionApprovalMode: セッションの承認モード（ツール実行の自動承認レベル）を変更し、必要に応じて
+  // 永続化する操作のテスト群。永続化の契約に反する要求は ACP 呼び出しの前に弾くこと（ガードの順序）も検証する。
   describe('setSessionApprovalMode (#4175 Wave 4 PR 17)', () => {
     /**
      * #4282 fold-in 4 (qwen-latest C1). Build a channel factory whose
@@ -32479,6 +35080,11 @@ describe('createAcpSessionBridge', () => {
      * with the expected `{previous, current}` shape. Tracks invocations
      * so the guard-ordering tests can assert that the ACP call did NOT
      * happen when the persist contract was already violated upfront.
+     *
+     * 日本語
+     * #4282 の取り込み 4（qwen-latest C1）。`qwen/control/session/approval_mode` に、期待される `{previous, current}` の
+     * 形で応答する extMethod ハンドラーを持つチャネルファクトリーを作る。呼び出しを追跡するので、ガードの順序に関する
+     * テストは、永続化の契約が最初から破られている場合に ACP 呼び出しが行われ「なかった」ことをアサートできる。
      */
     function approvalModeFactoryWithCallTracker(): {
       factory: ChannelFactory;
@@ -32588,6 +35194,7 @@ describe('createAcpSessionBridge', () => {
       };
     }
 
+    // 【補足】承認モードの初期化が失敗したら、新規のセッションを回収することを検証する。
     it('reaps a fresh session when approval-mode initialization fails', async () => {
       const bridge = makeBridge({
         channelFactory: rejectingApprovalModeFactory(),
@@ -32611,6 +35218,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】承認モードの初期化に失敗する spawn を、既定のセッションとして公開しないことを検証する。
     it('does not publish a failing approval-mode spawn as the default session', async () => {
       const { factory, waitForApprovalMode, rejectApprovalMode } =
         deferredApprovalModeFactory();
@@ -32654,6 +35262,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】承認モードの初期化が失敗したら、アタッチの記帳をロールバックすることを検証する。
     it('rolls back attach bookkeeping when approval-mode initialization fails', async () => {
       const bridge = makeBridge({
         channelFactory: rejectingApprovalModeFactory(),
@@ -32682,6 +35291,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】アタッチがクローズとの競合に負けた場合、承認モードを元に戻すことを検証する。
     it('restores approval mode when an attach loses a close race', async () => {
       const approvalResult = deferred<void>();
       const closeResult = deferred<Record<string, unknown>>();
@@ -32742,6 +35352,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】承認モードの初期化が失敗したら、復元したセッションをロールバックすることを検証する。
     it('rolls back restored sessions when approval-mode initialization fails', async () => {
       const bridge = makeBridge({
         channelFactory: rejectingApprovalModeFactory(),
@@ -32766,6 +35377,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】承認モードのアタッチのロールバックで最後のアタッチが消えたら、墓標付きのセッションを回収することを検証する。
     it('reaps a tombstoned session when approval-mode attach rollback removes the last attach', async () => {
       const { factory, waitForApprovalMode, rejectApprovalMode } =
         deferredApprovalModeFactory();
@@ -32793,6 +35405,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】persist:true なのに永続化コールバックが配線されていない場合、ACP の往復の「前に」例外を投げることを検証する。
     it('throws BEFORE the ACP roundtrip when persist:true but no callback wired', async () => {
       // The previous post-ACP placement of the persist guard meant a
       // missing callback produced a 500 *after* the ACP child had
@@ -32800,6 +35413,12 @@ describe('createAcpSessionBridge', () => {
       // requests but invisible to the caller. Pre-call ordering closes
       // that window; assert by checking the ACP `extMethod` was never
       // invoked when the guard fires.
+      //
+      // 日本語
+      // 以前は永続化ガードが ACP 呼び出しの後ろにあったため、コールバックがないと、ACP の子プロセスが既にモード変更を
+      // 適用した「後で」500 になっていた — 他の実行中の要求からは観測できるのに、呼び出し元には見えない状態である。
+      // 呼び出し前に順序を移すことでその隙間が閉じる。ガードが発火したときに ACP の `extMethod` が一度も呼ばれて
+      // いないことを確認してアサートする。
       const { factory, getCalls } = approvalModeFactoryWithCallTracker();
       const bridge = makeBridge({ channelFactory: factory });
       const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
@@ -32819,11 +35438,17 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】persist:false の場合は、コールバックの配線に関係なくガードを素通りすることを検証する。
     it('persist:false bypasses the guard regardless of callback wiring', async () => {
       // Symmetric coverage for the guard: when `persist` is omitted /
       // false, the missing callback is irrelevant and the ACP call must
       // proceed normally. Without this check, a future regression that
       // moves the guard could over-restrict the no-persist path.
+      //
+      // 日本語
+      // ガードの対称的なカバレッジ: `persist` が省略または false のときは、コールバックがなくても関係なく、ACP 呼び出しは
+      // 通常どおり進まなければならない。このチェックがないと、将来ガードを移動する退行が、永続化なしの経路を過剰に
+      // 制限しかねない。
       const { factory } = approvalModeFactoryWithCallTracker();
       const bridge = makeBridge({ channelFactory: factory });
       const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
@@ -32838,6 +35463,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】捕捉済みの承認モードガードを、変更するセッションについてだけ無効化することを検証する。
     it('invalidates a captured approval-mode guard only for the changing session', async () => {
       let markChangeStarted!: () => void;
       const changeStarted = new Promise<void>((resolve) => {
@@ -32909,6 +35535,7 @@ describe('createAcpSessionBridge', () => {
       ).resolves.toMatchObject({ stopReason: 'end_turn' });
     });
 
+    // 【補足】ACP チャネルが設定を再読み込みしたら、委譲のガードを無効化することを検証する。
     it('invalidates delegation guards when the ACP channel reloads settings', async () => {
       let markReloadStarted!: () => void;
       let finishReload!: () => void;
@@ -32962,6 +35589,7 @@ describe('createAcpSessionBridge', () => {
       ).not.toThrow();
     });
 
+    // 【補足】並行する承認モード変更を、セッションごとのキューで直列化することを検証する（A3）。
     it('serializes concurrent approval-mode changes through the per-session queue (A3)', async () => {
       // doudouOUC #4484 post-merge review (A3): two concurrent
       // `setSessionApprovalMode` calls must not interleave their ACP
@@ -32969,6 +35597,12 @@ describe('createAcpSessionBridge', () => {
       // can disagree with the mode the child actually settled on. The
       // `approvalModeQueue` enforces FIFO. Detect by tracking concurrent
       // in-flight ext calls (must never exceed 1) and the start/end order.
+      //
+      // 日本語
+      // doudouOUC による #4484 のマージ後レビュー（A3）: 並行する 2 つの `setSessionApprovalMode` 呼び出しは、ACP の往復を
+      // 交互に実行してはならない。さもないと最後に発行された `approval_mode_changed` が、子プロセスが実際に落ち着いた
+      // モードと食い違い得る。`approvalModeQueue` が FIFO を強制する。同時に実行中の拡張呼び出しの数（決して 1 を
+      // 超えてはならない）と、開始／終了の順序を追跡して検出する。
       let inFlight = 0;
       let maxInFlight = 0;
       const order: string[] = [];
@@ -33018,6 +35652,9 @@ describe('createAcpSessionBridge', () => {
       ]);
       // Never overlapped, and the second roundtrip began only after the
       // first fully completed.
+      //
+      // 日本語
+      // 一度も重ならず、2 つ目の往復は 1 つ目が完全に終わってから始まった。
       expect(maxInFlight).toBe(1);
       expect(order).toEqual([
         'start:yolo',
@@ -33028,6 +35665,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】extMethod だけでなく、永続化と発行（persist + publish）も直列化されることを検証する（A3、persist:true）。
     it('serializes persist + publish too, not just the extMethod (A3, persist:true)', async () => {
       // Regression for the wenshao Critical: covering only the extMethod left
       // persist+publish outside the queue, so two concurrent persist:true
@@ -33035,9 +35673,18 @@ describe('createAcpSessionBridge', () => {
       // order. Make persist slow + inversely ordered to the calls; assert the
       // published approval_mode_changed events still come out in call order
       // (A then B), proving persist+publish run inside the serialized work.
+      //
+      // 日本語
+      // wenshao が指摘した Critical の退行テスト: extMethod だけをカバーすると永続化と発行がキューの外に残り、並行する
+      // 2 つの persist:true の変更が永続化の段階を交互に実行し、順序を乱して発行し得た。永続化を遅くし、呼び出しと逆の
+      // 順序になるようにする。発行された approval_mode_changed イベントが、それでも呼び出し順（A、次に B）で出てくることを
+      // アサートし、永続化と発行が直列化された作業の中で実行されていることを証明する。
       const { factory } = approvalModeFactoryWithCallTracker();
       // persist for 'yolo' is SLOWER than for 'default' — if persist ran
       // outside the queue, 'default' would publish before 'yolo'.
+      //
+      // 日本語
+      // 'yolo' の永続化は 'default' より「遅い」— 永続化がキューの外で実行されていれば、'default' が 'yolo' より先に発行される。
       const persistDelay: Record<string, number> = { yolo: 30, default: 1 };
       const bridge = makeBridge({
         channelFactory: factory,
@@ -33078,14 +35725,22 @@ describe('createAcpSessionBridge', () => {
       await collecting;
       // In call order despite yolo's slower persist — persist+publish are
       // serialized inside the queue, so default can't overtake yolo.
+      //
+      // 日本語
+      // yolo の永続化の方が遅いにもかかわらず呼び出し順 — 永続化と発行はキューの中で直列化されているので、default は yolo を追い越せない。
       expect(published).toEqual(['yolo', 'default']);
       await bridge.shutdown();
     });
 
+    // 【補足】失敗した承認モード変更がキューを壊さないことを検証する（A3 の末尾での握りつぶし）。
     it('a failed approval-mode change does not poison the queue (A3 tail-swallow)', async () => {
       // The approvalModeQueue tail-swallows failures so a rejected change
       // can't wedge every subsequent one. First call rejects; the second
       // must still run and succeed.
+      //
+      // 日本語
+      // approvalModeQueue は末尾で失敗を握りつぶすので、拒否された変更が後続のすべてを固めることはない。最初の呼び出しは
+      // reject し、2 つ目は引き続き実行されて成功しなければならない。
       let call = 0;
       const factory: ChannelFactory = async () => {
         const { clientStream, agentStream } = createInMemoryChannel();
@@ -33118,6 +35773,9 @@ describe('createAcpSessionBridge', () => {
 
       // The ACP layer wraps the agent-side throw as a generic JSON-RPC
       // error; we only care that the first change rejects.
+      //
+      // 日本語
+      // ACP 層はエージェント側の throw を一般的な JSON-RPC エラーとして包む。ここで気にするのは、最初の変更が reject されることだけである。
       await expect(
         bridge.setSessionApprovalMode(
           session.sessionId,
@@ -33128,6 +35786,7 @@ describe('createAcpSessionBridge', () => {
       ).rejects.toThrow();
 
       // Queue not poisoned — the next change still resolves.
+      // キューは壊れていない — 次の変更は引き続き解決する。
       const res = await bridge.setSessionApprovalMode(
         session.sessionId,
         ApprovalMode.DEFAULT,
@@ -33138,9 +35797,13 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】echoPromptToSessionBus が、配列でない prompt にも耐えることを検証する（D6 のガード）。
     it('echoPromptToSessionBus tolerates a non-array prompt (D6 guard)', async () => {
       // The Array.isArray guard means a malformed body that slips past the
       // type contract degrades to "no echo" rather than throwing mid-send.
+      //
+      // 日本語
+      // Array.isArray のガードにより、型の契約をすり抜けた不正な本文は、送信途中で例外を投げるのではなく「エコーなし」に格下げされる。
       const { factory } = approvalModeFactoryWithCallTracker();
       const bridge = makeBridge({ channelFactory: factory });
       const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
@@ -33163,6 +35826,12 @@ describe('createAcpSessionBridge', () => {
       // so asserting the error (if any) is NOT a TypeError makes the test
       // fail when the guard is gone (the previous `.catch(() => {})` passed
       // regardless — dead-code-safe, wenshao).
+      //
+      // 日本語
+      // prompt は配列ではない → Array.isArray のガードが早期 return する。結果を握りつぶさずに捕捉する: ガードが
+      // 取り除かれると、echoPromptToSessionBus は `undefined.length` で TypeError を投げ、sendPrompt はその TypeError で
+      // reject する — したがって、エラーが（あるとしても）TypeError ではないことをアサートすれば、ガードがなくなったときに
+      // テストが失敗する（以前の `.catch(() => {})` はどちらでも通ってしまっていた — デッドコードでも安全に見える、wenshao）。
       const caught: unknown = await bridge
         .sendPrompt(
           session.sessionId,
@@ -33180,12 +35849,18 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】永続化されたら、他のセッションへ approval_mode_changed をブロードキャストすることを検証する。
     it('broadcasts approval_mode_changed to peer sessions when persisted (#4282 fold-in 4 S2)', async () => {
       // When `persist:true` succeeds the change becomes the workspace
       // default, so a peer session needs to know its next ACP child
       // will spawn into a different mode. The session-scoped publish
       // remains the authoritative signal for the requester; the
       // workspace broadcast is the informational mirror for peers.
+      //
+      // 日本語
+      // `persist:true` が成功すると変更はワークスペースの既定値になるので、他のセッションは、次の ACP 子プロセスが別の
+      // モードで起動することを知る必要がある。要求元にとっての権威あるシグナルはセッションスコープの発行のままで、
+      // ワークスペースへのブロードキャストは他のセッション向けの情報としての写しである。
       const { factory } = approvalModeFactoryWithCallTracker();
       const bridge = makeBridge({
         channelFactory: factory,
@@ -33216,6 +35891,11 @@ describe('createAcpSessionBridge', () => {
       // its own session-scoped publish); the broadcast skips the
       // requester so the SDK reducer's `approvalModeChangedCount`
       // increments by 1, not 2, on the requesting client.
+      //
+      // 日本語
+      // #4297 の取り込み 1: 要求元はイベントをちょうど 1 回（自身のセッションスコープの発行経由で）受け取る。
+      // ブロードキャストは要求元を飛ばすので、要求元クライアントでは SDK のリデューサーの
+      // `approvalModeChangedCount` は 2 ではなく 1 だけ増える。
       const aFirst = await itA.next();
       expect(aFirst.value?.type).toBe('approval_mode_changed');
       expect(aFirst.value?.data).toMatchObject({
@@ -33227,6 +35907,9 @@ describe('createAcpSessionBridge', () => {
       // Race A's next event against a 50ms timer to confirm no second
       // delivery (which would be the duplicate the broadcast used to
       // produce).
+      //
+      // 日本語
+      // A の次のイベントと 50ms のタイマーを競争させ、2 回目の配信（以前ブロードキャストが生んでいた重複）がないことを確認する。
       const aTimedSecond = await Promise.race([
         itA.next().then((v) => ({ kind: 'event' as const, v })),
         new Promise((r) => setTimeout(r, 50)).then(() => ({
@@ -33235,6 +35918,7 @@ describe('createAcpSessionBridge', () => {
       ]);
       expect(aTimedSecond.kind).toBe('timeout');
       // Peer session B still receives the workspace-scoped mirror.
+      // 他のセッション B は、引き続きワークスペーススコープの写しを受け取る。
       const bFirst = await itB.next();
       expect(bFirst.value?.type).toBe('approval_mode_changed');
       expect(bFirst.value?.data).toMatchObject({
@@ -33247,11 +35931,16 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】永続化されない場合は、他のセッションへブロードキャストしないことを検証する。
     it('does NOT broadcast to peers when persisted is false', async () => {
       // Symmetric coverage: ephemeral changes affect only the
       // requesting session and must not surface on peer SSE buses, or
       // peer UIs would react to a workspace-wide change that didn't
       // happen.
+      //
+      // 日本語
+      // 対称的なカバレッジ: 一時的な変更は要求元のセッションだけに影響し、他のセッションの SSE バスに表面化しては
+      // ならない。さもないと他の UI が、実際には起きていないワークスペース全体の変更に反応してしまう。
       const { factory } = approvalModeFactoryWithCallTracker();
       const bridge = makeBridge({ channelFactory: factory });
       const a = await bridge.spawnOrAttach({
@@ -33279,6 +35968,9 @@ describe('createAcpSessionBridge', () => {
       expect(aFirst.value?.type).toBe('approval_mode_changed');
       // Race the peer subscriber against a 50ms timer. Without a
       // timeout the test would hang because no event is expected.
+      //
+      // 日本語
+      // 他のセッションの購読者と 50ms のタイマーを競争させる。イベントは来ない想定なので、タイムアウトがないとテストが固まってしまう。
       const timed = await Promise.race([
         itB.next().then((v) => ({ kind: 'event' as const, v })),
         new Promise((r) => setTimeout(r, 50)).then(() => ({
@@ -33291,6 +35983,7 @@ describe('createAcpSessionBridge', () => {
     });
   });
 
+  // 【補足】generateSessionRecap: セッションの要約（recap）生成を ACP 子プロセスに依頼する操作のテスト群。
   describe('generateSessionRecap (#4175 follow-up)', () => {
     function recapFactory(
       respond: (
@@ -33320,6 +36013,7 @@ describe('createAcpSessionBridge', () => {
       };
     }
 
+    // 【補足】ACP 子プロセスを経由して転送し、要約をそのまま返すことを検証する。
     it('forwards through the ACP child and returns the recap verbatim', async () => {
       const recapText =
         'Refactoring the auth middleware. Next: regenerate the integration fixtures.';
@@ -33340,6 +36034,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】null の要約（ベストエフォートの失敗を表す）をそのまま保持することを検証する。
     it('preserves a null recap (best-effort failure surface)', async () => {
       const bridge = makeBridge({
         channelFactory: recapFactory((params) => ({
@@ -33353,6 +36048,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】未知の sessionId に対して SessionNotFoundError を投げることを検証する。
     it('throws SessionNotFoundError for unknown sessionId', async () => {
       const bridge = makeBridge({
         channelFactory: recapFactory(() => ({
@@ -33367,7 +36063,9 @@ describe('createAcpSessionBridge', () => {
     });
   });
 
+  // 【補足】askSessionModRow: Mod（拡張）への問い合わせ行を子プロセスへ転送する操作のテスト群。
   describe('askSessionModRow', () => {
+    // 【補足】行を子プロセスへ転送し、Mod の回答を返すことを検証する。
     it("forwards a row to the child and returns the Mods' answer", async () => {
       let observed: Record<string, unknown> | undefined;
       const bridge = makeBridge({
@@ -33415,10 +36113,15 @@ describe('createAcpSessionBridge', () => {
     });
   });
 
+  // 【補足】addRuntimeMcpServer: 実行時に MCP サーバーを追加し、成功時に mcp_server_added をワークスペースへ
+  // ブロードキャストする操作のテスト群。
   describe('addRuntimeMcpServer (T2.8 #4514)', () => {
     /**
      * Build a channel factory whose ACP `extMethod` handler returns a
      * configurable response for `qwen/control/workspace/mcp/runtime-add`.
+     *
+     * 日本語
+     * ACP の `extMethod` ハンドラーが `qwen/control/workspace/mcp/runtime-add` に対して設定可能な応答を返すチャネルファクトリーを作る。
      */
     function runtimeAddFactory(
       respond: (
@@ -33451,6 +36154,7 @@ describe('createAcpSessionBridge', () => {
       };
     }
 
+    // 【補足】成功時の応答の形を返し、mcp_server_added をブロードキャストすることを検証する。
     it('returns the success shape and broadcasts mcp_server_added', async () => {
       const bridge = makeBridge({
         channelFactory: runtimeAddFactory((params) => ({
@@ -33495,6 +36199,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】結果がスキップ（budget_warning_only）の場合はイベントを出さないことを検証する。
     it('does not emit event when result is skipped (budget_warning_only)', async () => {
       const bridge = makeBridge({
         channelFactory: runtimeAddFactory(() => ({
@@ -33521,6 +36226,10 @@ describe('createAcpSessionBridge', () => {
       // No event should have been emitted — verify by checking that
       // the async iterator has nothing ready (next() would hang).
       // Use Promise.race with a short timeout to confirm no event.
+      //
+      // 日本語
+      // イベントは発行されていないはず — 非同期イテレーターに準備できたものがない（next() が固まる）ことで確認する。
+      // 短いタイムアウトとの Promise.race でイベントがないことを確かめる。
       const noEvent = await Promise.race([
         it.next().then(() => 'got_event'),
         new Promise<string>((r) => setTimeout(() => r('timeout'), 50)),
@@ -33530,8 +36239,10 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】稼働中の ACP チャネルがないとき、errorKind が acp_channel_unavailable の例外を投げることを検証する。
     it('throws with errorKind acp_channel_unavailable when no ACP channel is live', async () => {
       // Create a bridge but do NOT spawn any session
+      // ブリッジを作るが、セッションは一切 spawn「しない」
       const bridge = makeBridge({});
       const err = await bridge
         .addRuntimeMcpServer(
@@ -33547,6 +36258,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】mcp_server_added に発信者の clientId を記録することを検証する。
     it('stamps mcp_server_added with the originator clientId', async () => {
       const bridge = makeBridge({
         channelFactory: runtimeAddFactory((params) => ({
@@ -33575,7 +36287,9 @@ describe('createAcpSessionBridge', () => {
     });
   });
 
+  // 【補足】セッションスコープの実行時 MCP サーバー: 特定のセッションだけに MCP サーバーを追加・削除する操作のテスト群。
   describe('session-scoped runtime MCP servers', () => {
+    // 【補足】追加と削除を、選択された稼働中セッションだけに振り分けることを検証する。
     it('routes add and remove to the selected live session only', async () => {
       const calls: Array<{
         method: string;
@@ -33659,6 +36373,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】未知のセッションは、稼働中の別チャネルにフォールバックせずに拒否することを検証する。
     it('rejects an unknown session without falling back to a live channel', async () => {
       const extMethodImpl = vi.fn().mockResolvedValue({});
       const bridge = makeBridge({
@@ -33678,6 +36393,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】セッションの MCP 変更は、initialize のタイムアウトより長くかかっても許容されることを検証する。
     it('allows session MCP mutations to outlive the initialize timeout', async () => {
       const add = deferred<Record<string, unknown>>();
       const remove = deferred<Record<string, unknown>>();
@@ -33744,10 +36460,14 @@ describe('createAcpSessionBridge', () => {
     });
   });
 
+  // 【補足】removeRuntimeMcpServer: 実行時に追加した MCP サーバーを削除し、mcp_server_removed をブロードキャストする操作のテスト群。
   describe('removeRuntimeMcpServer (T2.8 #4514)', () => {
     /**
      * Build a channel factory whose ACP `extMethod` handler returns a
      * configurable response for `qwen/control/workspace/mcp/runtime-remove`.
+     *
+     * 日本語
+     * ACP の `extMethod` ハンドラーが `qwen/control/workspace/mcp/runtime-remove` に対して設定可能な応答を返すチャネルファクトリーを作る。
      */
     function runtimeRemoveFactory(
       respond: (
@@ -33780,6 +36500,7 @@ describe('createAcpSessionBridge', () => {
       };
     }
 
+    // 【補足】削除時の応答の形を返し、mcp_server_removed をブロードキャストすることを検証する。
     it('returns the removed shape and broadcasts mcp_server_removed', async () => {
       const bridge = makeBridge({
         channelFactory: runtimeRemoveFactory((params) => ({
@@ -33815,6 +36536,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】結果がスキップ（not_present）の場合はイベントを出さないことを検証する。
     it('does not emit event when result is skipped (not_present)', async () => {
       const bridge = makeBridge({
         channelFactory: runtimeRemoveFactory(() => ({
@@ -33835,6 +36557,7 @@ describe('createAcpSessionBridge', () => {
         reason: 'not_present',
       });
       // No event should have been emitted
+      // イベントは発行されていないはず
       const noEvent = await Promise.race([
         it.next().then(() => 'got_event'),
         new Promise<string>((r) => setTimeout(() => r('timeout'), 50)),
@@ -33844,6 +36567,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】稼働中の ACP チャネルがないとき、errorKind が acp_channel_unavailable の例外を投げることを検証する。
     it('throws with errorKind acp_channel_unavailable when no ACP channel is live', async () => {
       const bridge = makeBridge({});
       const err = await bridge
@@ -33857,7 +36581,9 @@ describe('createAcpSessionBridge', () => {
     });
   });
 
+  // 【補足】subscribeEvents: セッションのイベントバス（SSE の元になるストリーム）を購読する API のテスト群。
   describe('subscribeEvents', () => {
+    // 【補足】未知のセッション ID に対して SessionNotFoundError を投げることを検証する。
     it('throws SessionNotFoundError for unknown session ids', () => {
       const bridge = makeBridge({
         channelFactory: async () => {
@@ -33869,11 +36595,15 @@ describe('createAcpSessionBridge', () => {
       );
     });
 
+    // 【補足】ACP の使用量（usage）更新を、変更せずに購読者へ発行することを検証する。
     it('publishes ACP usage updates to subscribers unchanged', async () => {
       let capturedConn: AgentSideConnection | undefined;
       const factory: ChannelFactory = async () => {
         // Build a channel pair where we capture the agent-side connection
         // so we can drive sessionUpdate notifications from the test.
+        //
+        // 日本語
+        // エージェント側の接続を捕捉するチャネルの組を作り、テストから sessionUpdate 通知を駆動できるようにする。
         const { clientStream, agentStream } = createInMemoryChannel();
         const fakeAgent = new FakeAgent();
         capturedConn = new AgentSideConnection(() => fakeAgent, agentStream);
@@ -33896,6 +36626,7 @@ describe('createAcpSessionBridge', () => {
       });
 
       // Send a sessionUpdate from the agent side (fire-and-forget).
+      // エージェント側から sessionUpdate を送る（発射しっぱなし）。
       void capturedConn!.sessionUpdate({
         sessionId: session.sessionId,
         update: {
@@ -33925,6 +36656,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】a2ui（エージェント生成 UI）のツール更新を分割し、サニタイズした元のフレームを発行することを検証する。
     it('splits a2ui tool updates and publishes a sanitized original frame', async () => {
       let capturedConn: AgentSideConnection | undefined;
       const factory: ChannelFactory = async () => {
@@ -34025,6 +36757,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】shutdown が、稼働中のイベント購読を閉じることを検証する。
     it('shutdown closes live event subscriptions', async () => {
       const factory: ChannelFactory = async () => makeChannel().channel;
       const bridge = makeBridge({ channelFactory: factory });
@@ -34044,6 +36777,7 @@ describe('createAcpSessionBridge', () => {
       })();
 
       // Give the subscriber a tick to register.
+      // 購読者が登録されるまで 1 ティック待つ。
       await new Promise((r) => setTimeout(r, 10));
       await bridge.shutdown();
 
@@ -34051,6 +36785,11 @@ describe('createAcpSessionBridge', () => {
       // the bus now publishes a terminal `session_died` event before
       // closing on shutdown, so SSE subscribers can distinguish
       // daemon shutdown from a transient network error.
+      //
+      // 日本語
+      // 購読者は完了まで巻き戻らなければならない。#3889 のレビュー A05Ys により、バスは shutdown で閉じる前に終端の
+      // `session_died` イベントを発行するようになったので、SSE 購読者はデーモンのシャットダウンと一時的なネットワーク
+      // エラーを区別できる。
       const events = (await drain) as Array<{ type: string }>;
       expect(events).toHaveLength(1);
       expect(events[0]?.type).toBe('session_died');
@@ -34060,7 +36799,15 @@ describe('createAcpSessionBridge', () => {
   // PR 14b: ext-notification handler for child→bridge MCP budget events.
   // Translates `qwen/notify/session/mcp-budget-event` into session-scoped
   // SSE frames (`mcp_budget_warning` / `mcp_child_refused_batch`).
+  //
+  // 日本語
+  // PR 14b: 子プロセス→ブリッジの MCP 予算イベントに対する ext-notification ハンドラー。
+  // `qwen/notify/session/mcp-budget-event` を、セッションスコープの SSE フレーム（`mcp_budget_warning` /
+  // `mcp_child_refused_batch`）に変換する。
+  // 【補足】このテスト群は、エージェントが送る拡張通知（extNotification）を AgentSideConnection から直接発射し、
+  // ブリッジが正しい SSE イベントに変換するか（未知の通知の破棄、登録前セッションへのバッファリングを含む）を検証する。
   describe('extNotification — MCP budget events (PR 14b)', () => {
+    // 【補足】子プロセスが警告イベントを発射したら mcp_budget_warning を発行することを検証する。
     it('publishes mcp_budget_warning when the child fires the warning event', async () => {
       let capturedConn: AgentSideConnection | undefined;
       const factory: ChannelFactory = async () => {
@@ -34107,6 +36854,9 @@ describe('createAcpSessionBridge', () => {
       expect(collected[0]?.type).toBe('mcp_budget_warning');
       // PR 14b drops the routing fields (`v`, `sessionId`, `kind`)
       // from `data` since the SSE envelope already encodes them.
+      //
+      // 日本語
+      // SSE のエンベロープが既にルーティング用フィールド（`v`、`sessionId`、`kind`）を表しているので、PR 14b ではそれらを `data` から取り除く。
       expect(collected[0]?.data).toEqual({
         liveCount: 4,
         reservedCount: 4,
@@ -34120,6 +36870,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】子プロセスが一括拒否イベントを発射したら mcp_child_refused_batch を発行することを検証する。
     it('publishes mcp_child_refused_batch when the child fires the refused-batch event', async () => {
       let capturedConn: AgentSideConnection | undefined;
       const factory: ChannelFactory = async () => {
@@ -34180,6 +36931,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】子プロセスが terminalSequence 通知を発射したら terminal_sequence を発行することを検証する。
     it('publishes terminal_sequence when the child fires terminalSequence notification', async () => {
       let capturedConn: AgentSideConnection | undefined;
       const factory: ChannelFactory = async () => {
@@ -34225,6 +36977,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】terminal_sequence に実行中の promptId を記録することを検証する。
     it('stamps terminal_sequence with the active promptId', async () => {
       let releasePrompt: (() => void) | undefined;
       let capturedConn: AgentSideConnection | undefined;
@@ -34298,6 +37051,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】未知のメソッド・未知の種類・sessionId 欠落の拡張通知を、黙って破棄することを検証する。
     it('drops unknown extNotification methods, kinds, and missing sessionIds silently', async () => {
       let capturedConn: AgentSideConnection | undefined;
       const factory: ChannelFactory = async () => {
@@ -34323,21 +37077,25 @@ describe('createAcpSessionBridge', () => {
       });
 
       // Unknown method — drop.
+      // 未知のメソッド — 破棄。
       void capturedConn!.extNotification('qwen/notify/session/unknown-event', {
         sessionId: session.sessionId,
         kind: 'budget_warning',
       });
       // Missing sessionId — drop.
+      // sessionId の欠落 — 破棄。
       void capturedConn!.extNotification(
         'qwen/notify/session/mcp-budget-event',
         { kind: 'budget_warning' },
       );
       // Unknown kind — drop.
+      // 未知の種類 — 破棄。
       void capturedConn!.extNotification(
         'qwen/notify/session/mcp-budget-event',
         { sessionId: session.sessionId, kind: 'mystery_kind' },
       );
       // Resolvable sessionId but session id doesn't exist — drop.
+      // 解決可能な形の sessionId だが、そのセッションは存在しない — 破棄。
       void capturedConn!.extNotification(
         'qwen/notify/session/mcp-budget-event',
         {
@@ -34351,6 +37109,7 @@ describe('createAcpSessionBridge', () => {
         },
       );
       // Real event — must arrive AFTER all drops above.
+      // 本物のイベント — 上の破棄すべてより「後に」届かなければならない。
       void capturedConn!.extNotification(
         'qwen/notify/session/mcp-budget-event',
         {
@@ -34376,12 +37135,18 @@ describe('createAcpSessionBridge', () => {
       // buffer (it never registers, so it'll TTL out). All other
       // drops (unknown method, missing sessionId, unknown kind)
       // remain hard-drops.
+      //
+      // 日本語
+      // ちょうど 1 つのイベントが通過した。Codex のレビュー修正 #1 で、「未知の sessionId」の経路は破棄からバッファリングに
+      // 変わった — 上の `nonexistent` のフレームは、いま早期イベントのバッファに入っている（決して登録されないので
+      // TTL で消える）。それ以外の破棄（未知のメソッド、sessionId の欠落、未知の種類）は引き続き無条件の破棄である。
       expect(collected).toEqual([{ type: 'mcp_budget_warning' }]);
 
       abort.abort();
       await bridge.shutdown();
     });
 
+    // 【補足】まだ登録されていない sessionId 向けのイベントをバッファし、登録時に排出することを検証する（codex 修正 #1）。
     it('buffers events for a not-yet-registered sessionId, drains them on registration (codex fix #1)', async () => {
       // Codex review round 1, finding #1: budget events fired during
       // a session's startup window (between `connection.newSession`
@@ -34397,9 +37162,22 @@ describe('createAcpSessionBridge', () => {
       // verifying the drain replayed the frame onto the new EventBus.
       // (Forcing the actual production race window is timing-flaky;
       // the mechanism is the invariant we care about.)
+      //
+      // 日本語
+      // Codex のレビュー第 1 ラウンドの指摘 #1: セッションの起動区間（`connection.newSession` の送出から `byId.set` まで）に
+      // 発射された予算イベントは、正しい sessionId を持つが一致するエントリがない状態で `BridgeClient.extNotification` に
+      // 届く。修正前はそれらが黙って破棄されていた。修正後はバッファされ、`drainEarlyEvents` で再生されるので、SSE 購読者は
+      // それを新しいセッションの「最初の」フレームとして見る。
+      //
+      // このテストはバッファと排出の仕組みを直接検証する: まだ存在しない sessionId 向けに事前にバッファし、その後
+      // newSessionImpl で制御した ID でそのセッションを作成し、排出がフレームを新しい EventBus に再生したことを確かめる。
+      // （本番の実際の競合区間を強制するのはタイミング依存で不安定になる。気にしている不変条件は仕組みのほうである。）
       let capturedConn: AgentSideConnection | undefined;
       // Use sessionScope: 'thread' + a deterministic id-prefix so
       // `spawnOrAttach` returns an id we can pre-target.
+      //
+      // 日本語
+      // sessionScope: 'thread' + 決定的な ID 接頭辞を使い、`spawnOrAttach` が事前に狙える ID を返すようにする。
       const factory: ChannelFactory = async () => {
         const { clientStream, agentStream } = createInMemoryChannel();
         const fakeAgent = new FakeAgent({ sessionIdPrefix: 'pre-buffer' });
@@ -34423,10 +37201,18 @@ describe('createAcpSessionBridge', () => {
       // alive (factory + AgentSideConnection are constructed lazily
       // on first spawn). After this, subsequent spawns share the
       // channel and BridgeClient.
+      //
+      // 日本語
+      // まず任意のセッションを起動して、チャネルと BridgeClient を生かす（ファクトリーと AgentSideConnection は最初の
+      // spawn で遅延生成される）。以降の spawn はチャネルと BridgeClient を共有する。
       const seed = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
       // Pre-buffer for the NEXT thread-scope session id. FakeAgent
       // names them `<prefix>:<cwd>#<n>`; the seed was call 1
       // (suffix ''), the next will be call 2 (suffix '#2').
+      //
+      // 日本語
+      // 「次の」thread スコープのセッション ID 向けに事前バッファする。FakeAgent はそれらを `<prefix>:<cwd>#<n>` と名付ける。
+      // シードは 1 回目の呼び出し（接尾辞 ''）なので、次は 2 回目（接尾辞 '#2'）になる。
       const futureSessionId = `pre-buffer:${WS_A}#2`;
       expect(seed.sessionId).not.toBe(futureSessionId);
 
@@ -34448,11 +37234,19 @@ describe('createAcpSessionBridge', () => {
       // notification onto BridgeClient.extNotification — it goes
       // through `bufferEarlyEvent` because `futureSessionId` isn't
       // in `byId` yet.
+      //
+      // 日本語
+      // ブリッジの読み取りループが通知を BridgeClient.extNotification に振り分けるまで 1 ティック与える —
+      // `futureSessionId` はまだ `byId` にないので `bufferEarlyEvent` を通る。
       await new Promise((r) => setTimeout(r, 50));
 
       // Now create the future session. `createSessionEntry`'s new
       // `drainEarlyEvents` call replays the buffered frame onto the
       // freshly-constructed EventBus.
+      //
+      // 日本語
+      // ここで将来のセッションを作成する。`createSessionEntry` に新しく加わった `drainEarlyEvents` の呼び出しが、
+      // バッファされたフレームを新しく構築された EventBus に再生する。
       const target = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
       expect(target.sessionId).toBe(futureSessionId);
 
@@ -34460,6 +37254,10 @@ describe('createAcpSessionBridge', () => {
       // path runs (live-only subscriptions skip the ring per
       // `eventBus.ts` semantics). Production SSE clients reconnecting
       // with `Last-Event-ID: 0` get this same behavior.
+      //
+      // 日本語
+      // `lastEventId: 0` で購読し、リプレイリングの排出経路を実行させる（`eventBus.ts` の意味論では、ライブのみの購読は
+      // リングを飛ばす）。`Last-Event-ID: 0` で再接続する本番の SSE クライアントも同じ振る舞いになる。
       const abort = new AbortController();
       const iter = bridge.subscribeEvents(target.sessionId, {
         signal: abort.signal,
@@ -34473,12 +37271,16 @@ describe('createAcpSessionBridge', () => {
       expect(collected[0]?.type).toBe('mcp_budget_warning');
       // Drained frame went through `events.publish`, so it gets an
       // `id` — PR 14b events are session-scoped + replayable.
+      //
+      // 日本語
+      // 排出されたフレームは `events.publish` を通ったので `id` が付く — PR 14b のイベントはセッションスコープで再生可能である。
       expect(collected[0]?.id).toBe(1);
 
       abort.abort();
       await bridge.shutdown();
     });
 
+    // 【補足】クローズ済みの sessionId を墓標化し、遅れた通知が同じ ID の将来の load に漏れないことを検証する（codex 第 5 ラウンドの修正）。
     it('tombstones closed sessionIds so late notifications cannot leak into a future load of the same id (codex round 5 fix)', async () => {
       // Codex round 5 finding: pre-fix, after a session was killed
       // / closed, a late `extNotification` from its dying child for
@@ -34491,6 +37293,15 @@ describe('createAcpSessionBridge', () => {
       // `BridgeClient.markSessionClosed(sid)`, which tombstones the
       // id (rejecting future `bufferEarlyEvent` calls for it) and
       // purges any frames already buffered for it.
+      //
+      // 日本語
+      // Codex 第 5 ラウンドの指摘: 修正前は、セッションが kill／クローズされた後、終了しかけの子プロセスから同じ ID への
+      // 遅れた `extNotification` が `earlyEvents` に入ってしまっていた。60 秒の TTL 内に「同じ」sessionId が
+      // `session/load` / `session/resume` で戻ってくると、`drainEarlyEvents` が以前のセッションの古いテレメトリを「新しい」
+      // 購読者に再生していた。
+      //
+      // 修正: すべての `byId.delete(sid)` の箇所で `BridgeClient.markSessionClosed(sid)` を呼ぶようになり、ID を墓標化し
+      // （以降のその ID への `bufferEarlyEvent` 呼び出しを拒否する）、既にバッファされたフレームを消去する。
       let capturedConn: AgentSideConnection | undefined;
       const factory: ChannelFactory = async () => {
         const { clientStream, agentStream } = createInMemoryChannel();
@@ -34511,16 +37322,21 @@ describe('createAcpSessionBridge', () => {
       const bridge = makeBridge({ channelFactory: factory });
 
       // 1) Spawn session A — id = SESS_A.
+      // 1) セッション A を spawn する — id = SESS_A。
       const sess = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
       const sessionId = sess.sessionId;
       expect(sessionId).toBe(SESS_A);
 
       // 2) Close session A — calls byId.delete + markSessionClosed.
+      // 2) セッション A をクローズする — byId.delete + markSessionClosed が呼ばれる。
       await bridge.closeSession(sessionId);
 
       // 3) Simulate a LATE notification from the (now-defunct)
       // child for the closed sessionId. Pre-fix this would land in
       // `earlyEvents`. Post-fix the tombstone rejects it.
+      //
+      // 日本語
+      // 3) クローズした sessionId に対する、（もう機能しない）子プロセスからの遅れた通知を模擬する。修正前はこれが `earlyEvents` に入っていた。修正後は墓標が拒否する。
       void capturedConn!.extNotification(
         'qwen/notify/session/mcp-budget-event',
         {
@@ -34535,11 +37351,16 @@ describe('createAcpSessionBridge', () => {
         },
       );
       // Give the bridge's read loop time to dispatch the notification.
+      // ブリッジの読み取りループが通知を振り分けるまで時間を与える。
       await new Promise((r) => setTimeout(r, 50));
 
       // 4) Re-load the SAME persisted sessionId via session/load.
       // createSessionEntry runs drainEarlyEvents — pre-fix the stale
       // frame would be replayed onto the new session's bus.
+      //
+      // 日本語
+      // 4) 「同じ」永続化済み sessionId を session/load で再読み込みする。createSessionEntry は drainEarlyEvents を実行する —
+      // 修正前は古いフレームが新しいセッションのバスに再生されていた。
       const loaded = await bridge.loadSession({
         sessionId,
         workspaceCwd: WS_A,
@@ -34550,6 +37371,10 @@ describe('createAcpSessionBridge', () => {
       // Post-fix, no `mcp_budget_warning` should be in the ring
       // (the late notification was dropped at buffer time, not
       // drained on registration).
+      //
+      // 日本語
+      // 5) lastEventId: 0 で購読してリプレイリングを排出する。修正後は、リングに `mcp_budget_warning` はないはず
+      // （遅れた通知は登録時に排出されたのではなく、バッファ時点で破棄された）。
       const abort = new AbortController();
       const iter = bridge.subscribeEvents(loaded.sessionId, {
         signal: abort.signal,
@@ -34562,11 +37387,13 @@ describe('createAcpSessionBridge', () => {
         }
       })();
       // Give the iterator a tick to pull replay frames.
+      // イテレーターがリプレイのフレームを取り出すまで 1 ティック与える。
       await new Promise((r) => setTimeout(r, 50));
       abort.abort();
       await drainPromise;
 
       // No mcp_budget_warning leaked through.
+      // mcp_budget_warning は漏れていない。
       expect(collected.filter((e) => e.type === 'mcp_budget_warning')).toEqual(
         [],
       );
@@ -34574,6 +37401,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】復元が失敗したらバッファされたガードレールイベントを消去し、再試行の成功時に古いフレームを再生しないことを検証する（codex 第 7 ラウンドの修正）。
     it('purges buffered guardrail events when restore fails so retry-success does not replay stale frames (codex round 7 fix)', async () => {
       // Codex round 7 finding: round-6 added `markRestoreInFlight`
       // so `bufferEarlyEvent` accepts frames for tombstoned ids
@@ -34586,6 +37414,14 @@ describe('createAcpSessionBridge', () => {
       //
       // Fix: failure path now calls `markSessionClosed` which both
       // re-tombstones the id AND purges `earlyEvents[id]`.
+      //
+      // 日本語
+      // Codex 第 7 ラウンドの指摘: 第 6 ラウンドで `markRestoreInFlight` が追加され、復元中は墓標付きの ID 向けのフレームも
+      // `bufferEarlyEvent` が受け付けるようになった。復元が「失敗」した場合、修正前の `clearRestoreInFlight` は許可リストを
+      // 解除するだけで、バッファ済みのフレームを `earlyEvents[id]` に残していた。その後の再試行が成功すると（60 秒以内の
+      // 同じ ID の `session/load`）、`drainEarlyEvents` がその古いフレームを新しいセッションに流し込んでいた。
+      //
+      // 修正: 失敗経路で `markSessionClosed` を呼ぶようになり、ID を再び墓標化し、かつ `earlyEvents[id]` を消去する。
       let capturedConn: AgentSideConnection | undefined;
       let loadAttempt = 0;
       const factory: ChannelFactory = async () => {
@@ -34593,6 +37429,9 @@ describe('createAcpSessionBridge', () => {
         // First load attempt fails; second attempt succeeds. The
         // child's notification fires DURING the failing first
         // attempt — pre-fix it would survive the failure.
+        //
+        // 日本語
+        // 最初の load は失敗し、2 回目は成功する。子プロセスの通知は失敗する最初の試行の「最中」に発射される — 修正前はそれが失敗後も残っていた。
         const fakeAgent = new FakeAgent({
           loadSessionImpl: async (req, agent) => {
             loadAttempt += 1;
@@ -34600,6 +37439,9 @@ describe('createAcpSessionBridge', () => {
               // Buffer a guardrail event for this restore window
               // BEFORE failing, simulating the round-6-allow-list
               // behavior.
+              //
+              // 日本語
+              // 失敗する「前に」この復元区間向けのガードレールイベントをバッファさせ、第 6 ラウンドの許可リストの振る舞いを模擬する。
               void agent;
               void capturedConn!.extNotification(
                 'qwen/notify/session/mcp-budget-event',
@@ -34616,6 +37458,9 @@ describe('createAcpSessionBridge', () => {
               );
               // Tiny yield so the bridge dispatches the notification
               // before we throw.
+              //
+              // 日本語
+              // 例外を投げる前にブリッジが通知を振り分けるよう、わずかに yield する。
               await new Promise((r) => setTimeout(r, 5));
               throw new Error('simulated transient load failure');
             }
@@ -34636,6 +37481,7 @@ describe('createAcpSessionBridge', () => {
       const bridge = makeBridge({ channelFactory: factory });
 
       // Pre-tombstone: spawn + close session with the id we'll later load.
+      // 事前の墓標化: 後で load する ID でセッションを spawn してクローズする。
       const sess = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
       const sessionId = sess.sessionId;
       await bridge.closeSession(sessionId);
@@ -34644,12 +37490,19 @@ describe('createAcpSessionBridge', () => {
       // ACP wraps the agent throw as a JSON-RPC "Internal error";
       // the original message lives in `data.details` but the assertion
       // only needs to verify the load rejected.
+      //
+      // 日本語
+      // 最初の load — 子プロセスがガードレールイベントをキューに入れた後で失敗する。ACP はエージェントの throw を
+      // JSON-RPC の "Internal error" として包む。元のメッセージは `data.details` にあるが、アサーションで確かめるのは load が reject されたことだけでよい。
       await expect(
         bridge.loadSession({ sessionId, workspaceCwd: WS_A }),
       ).rejects.toThrow();
 
       // Retry — succeeds. Pre-fix this would replay the queued
       // guardrail event onto the new session's bus.
+      //
+      // 日本語
+      // 再試行 — 成功する。修正前は、キューに入ったガードレールイベントが新しいセッションのバスに再生されていた。
       const loaded = await bridge.loadSession({
         sessionId,
         workspaceCwd: WS_A,
@@ -34657,6 +37510,7 @@ describe('createAcpSessionBridge', () => {
       expect(loaded.sessionId).toBe(sessionId);
 
       // Verify no stale guardrail event leaked.
+      // 古いガードレールイベントが漏れていないことを確かめる。
       const abort = new AbortController();
       const iter = bridge.subscribeEvents(loaded.sessionId, {
         signal: abort.signal,
@@ -34679,7 +37533,10 @@ describe('createAcpSessionBridge', () => {
     });
   });
 
+  // 【補足】拡張通知 — セッション内のモデル更新（A1、#4511）: 子プロセス内でモデルが変わったときの
+  // current_model_update 通知を、ブリッジが model_switched イベントに昇格させる処理のテスト群。
   describe('extNotification — in-session model update (A1, #4511)', () => {
+    // 【補足】ブリッジ側のモデル往復が実行中でなければ、current_model_update を model_switched に昇格させることを表形式で検証する。
     it.each([
       [undefined, 'qwen-max'],
       [true, 'qwen-max'],
@@ -34722,6 +37579,7 @@ describe('createAcpSessionBridge', () => {
           if (collected.length === 1) break;
         }
         // Promoted to model_switched with currentModelId mapped to modelId.
+        // currentModelId を modelId に対応付けて、model_switched に昇格された。
         expect(collected[0]?.type).toBe('model_switched');
         expect(collected[0]?.data).toEqual({
           sessionId: session.sessionId,
@@ -34733,11 +37591,17 @@ describe('createAcpSessionBridge', () => {
       },
     );
 
+    // 【補足】ブリッジのモデル往復の実行中は、current_model_update を抑止することを検証する。
     it('suppresses current_model_update while a bridge model roundtrip is in flight', async () => {
       // Hang the agent's unstable_setSessionModel so the bridge roundtrip
       // stays in flight (modelRoundtripInFlight = true). The concurrent
       // in-session current_model_update must be suppressed; only the bridge's
       // own model_switched (after the roundtrip) reaches the bus.
+      //
+      // 日本語
+      // エージェントの unstable_setSessionModel を固まらせ、ブリッジの往復が実行中のまま（modelRoundtripInFlight = true）に
+      // なるようにする。並行するセッション内の current_model_update は抑止されなければならず、バスに届くのは（往復後の）
+      // ブリッジ自身の model_switched だけである。
       let releaseModel: (() => void) | undefined;
       let capturedConn: AgentSideConnection | undefined;
       const factory: ChannelFactory = async () => {
@@ -34777,6 +37641,7 @@ describe('createAcpSessionBridge', () => {
       });
 
       // Start a bridge-driven model change; it hangs → roundtrip in flight.
+      // ブリッジ主導のモデル変更を開始する。それが固まる → 往復が実行中になる。
       const modelChange = bridge
         .setSessionModel(
           session.sessionId,
@@ -34787,6 +37652,7 @@ describe('createAcpSessionBridge', () => {
       await new Promise((r) => setTimeout(r, 10));
 
       // Concurrent in-session notification — must be SUPPRESSED.
+      // 並行するセッション内の通知 — 「抑止」されなければならない。
       void capturedConn!.extNotification('qwen/notify/session/model-update', {
         v: 1,
         sessionId: session.sessionId,
@@ -34795,6 +37661,7 @@ describe('createAcpSessionBridge', () => {
       await new Promise((r) => setTimeout(r, 10));
 
       // Release the hung roundtrip → the bridge publishes its authoritative one.
+      // 固まった往復を解放する → ブリッジが権威ある model_switched を発行する。
       releaseModel?.();
       await modelChange;
 
@@ -34805,6 +37672,9 @@ describe('createAcpSessionBridge', () => {
       }
       // Exactly the bridge's model_switched (qwen-max) — the suppressed
       // qwen-turbo notification did NOT produce a second model_switched.
+      //
+      // 日本語
+      // ちょうどブリッジの model_switched（qwen-max）だけ — 抑止された qwen-turbo の通知は 2 回目の model_switched を生まなかった。
       expect(collected[0]?.type).toBe('model_switched');
       expect((collected[0]?.data as { modelId?: string }).modelId).toBe(
         'qwen-max',
@@ -34813,6 +37683,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】不正な形式（ID が文字列でない）の model-update パラメーターを、例外も発行もせずに破棄することを検証する。
     it('drops malformed model-update params (non-string ids) without throwing or emitting', async () => {
       let capturedConn: AgentSideConnection | undefined;
       const factory: ChannelFactory = async () => {
@@ -34843,6 +37714,7 @@ describe('createAcpSessionBridge', () => {
       })();
 
       // Non-string currentModelId / missing sessionId → early return, no throw.
+      // 文字列でない currentModelId や sessionId の欠落 → 早期 return、例外は投げない。
       await capturedConn!.extNotification('qwen/notify/session/model-update', {
         v: 1,
         sessionId: session.sessionId,
@@ -34859,6 +37731,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】未知の sessionId への model-update は破棄することを検証する（エントリもバッファもなし）。
     it('drops a model-update for an unknown sessionId (no entry, no buffer)', async () => {
       let capturedConn: AgentSideConnection | undefined;
       const factory: ChannelFactory = async () => {
@@ -34898,14 +37771,22 @@ describe('createAcpSessionBridge', () => {
       await collecting;
       // Unlike the MCP-budget path (which buffers unknown ids), model-update
       // drops them — the real session's bus sees nothing.
+      //
+      // 日本語
+      // （未知の ID をバッファする）MCP 予算の経路と違い、model-update はそれを破棄する — 実在するセッションのバスには何も届かない。
       expect(seen.filter((t) => t === 'model_switched')).toEqual([]);
       await bridge.shutdown();
     });
 
+    // 【補足】昇格した model_switched に、実行中プロンプトの originatorClientId を記録することを検証する。
     it('stamps originatorClientId from the active prompt on the promoted model_switched', async () => {
       // While a prompt with a clientId is in flight, the session entry carries
       // activePromptOriginatorClientId; the promoted model_switched must
       // inherit it so peers can attribute the change.
+      //
+      // 日本語
+      // clientId 付きのプロンプトが実行中の間、セッションエントリは activePromptOriginatorClientId を持つ。昇格した
+      // model_switched はそれを引き継ぎ、他のクライアントが変更の帰属先を判断できるようにしなければならない。
       let releasePrompt: (() => void) | undefined;
       let capturedConn: AgentSideConnection | undefined;
       const factory: ChannelFactory = async () => {
@@ -34937,6 +37818,7 @@ describe('createAcpSessionBridge', () => {
       });
 
       // Hang a prompt with a clientId → activePromptOriginatorClientId set.
+      // clientId 付きのプロンプトを固まらせる → activePromptOriginatorClientId が設定される。
       const promptDone = bridge
         .sendPrompt(
           session.sessionId,
@@ -34975,7 +37857,10 @@ describe('createAcpSessionBridge', () => {
     });
   });
 
+  // 【補足】拡張通知 — followup_suggestion: 子プロセスのプロンプト提案（次に入力しそうな文の候補）通知を、
+  // followup_suggestion イベントとして発行する処理のテスト群。
   describe('extNotification — followup_suggestion', () => {
+    // 【補足】子プロセスがプロンプト提案の通知を発射したら followup_suggestion を発行することを検証する。
     it('publishes followup_suggestion when the child fires a prompt-suggestion notification', async () => {
       let capturedConn: AgentSideConnection | undefined;
       const factory: ChannelFactory = async () => {
@@ -35025,6 +37910,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】不正な形式のプロンプト提案ペイロードを破棄することを検証する。
     it('drops malformed prompt-suggestion payloads', async () => {
       let capturedConn: AgentSideConnection | undefined;
       const factory: ChannelFactory = async () => {
@@ -35082,6 +37968,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】セッションのクローズ後に届いたプロンプト提案を破棄することを検証する。
     it('drops prompt-suggestion after session is closed', async () => {
       let capturedConn: AgentSideConnection | undefined;
       const factory: ChannelFactory = async () => {
@@ -35114,10 +38001,12 @@ describe('createAcpSessionBridge', () => {
         },
       );
       // No throw — silently dropped.
+      // 例外は投げない — 黙って破棄される。
       await bridge.shutdown();
     });
   });
 
+  // 【補足】拡張通知 — セッションタイトルの更新: 子プロセスが自動生成したタイトルを session_metadata_updated として再配信する処理のテスト群。
   describe('extNotification — session title update', () => {
     const titleFactory =
       (capture: (conn: AgentSideConnection) => void): ChannelFactory =>
@@ -35135,6 +38024,7 @@ describe('createAcpSessionBridge', () => {
         };
       };
 
+    // 【補足】子プロセスの title-update を session_metadata_updated として再ブロードキャストすることを検証する。
     it('rebroadcasts a child title-update as session_metadata_updated', async () => {
       let capturedConn: AgentSideConnection | undefined;
       const bridge = makeBridge({
@@ -35169,6 +38059,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】不正な形式の title-update ペイロードを破棄することを検証する。
     it('drops malformed title-update payloads', async () => {
       let capturedConn: AgentSideConnection | undefined;
       const bridge = makeBridge({
@@ -35185,6 +38076,7 @@ describe('createAcpSessionBridge', () => {
       })();
 
       // Missing title / empty title / non-string title / missing sessionId.
+      // タイトルの欠落／空のタイトル／文字列でないタイトル／sessionId の欠落。
       void capturedConn!.extNotification('qwen/notify/session/title-update', {
         v: 1,
         sessionId: session.sessionId,
@@ -35211,6 +38103,7 @@ describe('createAcpSessionBridge', () => {
     });
   });
 
+  // 【補足】拡張通知 — セッションの PR 紐付け: 子プロセスがシェル経由で作った PR とセッションの紐付けを報告したときの処理のテスト群。
   describe('extNotification — session pr binding', () => {
     const prBindingFactory =
       (capture: (conn: AgentSideConnection) => void): ChannelFactory =>
@@ -35228,10 +38121,15 @@ describe('createAcpSessionBridge', () => {
         };
       };
 
+    // 【補足】子プロセスがシェルの PR 紐付けを報告したら、セッションカタログに印を付けることを検証する。
     it('marks the session catalog when a child reports a shell PR binding', async () => {
       // The child persists the sidecar itself; the notification's only job
       // is the catalog-clock mark that makes live-state clients refetch the
       // binding instead of waiting for unrelated catalog churn.
+      //
+      // 日本語
+      // サイドカー（付随ファイル）は子プロセス自身が永続化する。通知の唯一の役割はカタログクロックへの印付けで、それにより
+      // 稼働状態のクライアントは、無関係なカタログの変化を待たずに紐付けを再取得する。
       let capturedConn: AgentSideConnection | undefined;
       const bridge = makeBridge({
         channelFactory: prBindingFactory((c) => (capturedConn = c)),
@@ -35258,6 +38156,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】不正な形式の pr-binding ペイロードは、カタログに印を付けずに破棄することを検証する。
     it('drops malformed pr-binding payloads without marking the catalog', async () => {
       let capturedConn: AgentSideConnection | undefined;
       const bridge = makeBridge({
@@ -35271,6 +38170,7 @@ describe('createAcpSessionBridge', () => {
         v: 1,
         sessionId: session.sessionId,
         // missing pr
+        // pr が欠落
       });
       void capturedConn!.extNotification('qwen/notify/session/pr-binding', {
         v: 1,
@@ -35303,6 +38203,7 @@ describe('createAcpSessionBridge', () => {
       void capturedConn!.extNotification('qwen/notify/session/pr-binding', {
         v: 1,
         // missing sessionId
+        // sessionId が欠落
         pr: { number: 77, url },
       });
       void capturedConn!.extNotification('qwen/notify/session/pr-binding', {
@@ -35316,6 +38217,7 @@ describe('createAcpSessionBridge', () => {
     });
   });
 
+  // 【補足】拡張通知 — セッションの Goal 変更: 子プロセスが Goal（目標）の状態遷移を報告したときの処理のテスト群。
   describe('extNotification — session goal changed', () => {
     const goalChangedFactory =
       (capture: (conn: AgentSideConnection) => void): ChannelFactory =>
@@ -35333,9 +38235,13 @@ describe('createAcpSessionBridge', () => {
         };
       };
 
+    // 【補足】子プロセスが Goal の遷移を報告したら、セッションカタログに印を付けることを検証する。
     it('marks the session catalog when a child reports a goal transition', async () => {
       // The child persists the goal sidecar itself; the notification is a
       // pure catalog-clock mark (no projection values travel here).
+      //
+      // 日本語
+      // Goal のサイドカーは子プロセス自身が永続化する。通知は純粋なカタログクロックの印付けである（射影の値はここでは運ばれない）。
       let capturedConn: AgentSideConnection | undefined;
       const bridge = makeBridge({
         channelFactory: goalChangedFactory((c) => (capturedConn = c)),
@@ -35361,6 +38267,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】不正な形式の goal-changed ペイロードは、カタログに印を付けずに破棄することを検証する。
     it('drops malformed goal-changed payloads without marking the catalog', async () => {
       let capturedConn: AgentSideConnection | undefined;
       const bridge = makeBridge({
@@ -35372,6 +38279,7 @@ describe('createAcpSessionBridge', () => {
       void capturedConn!.extNotification('qwen/notify/session/goal-changed', {
         v: 1,
         // missing sessionId
+        // sessionId が欠落
       });
       void capturedConn!.extNotification('qwen/notify/session/goal-changed', {
         v: 1,
@@ -35391,6 +38299,7 @@ describe('createAcpSessionBridge', () => {
     });
   });
 
+  // 【補足】拡張通知 — 記録の劣化: 子プロセスがトランスクリプト記録の劣化（書き込み失敗など）を報告したときの処理のテスト群。
   describe('extNotification — recording degradation', () => {
     const recordingFactory =
       (capture: (conn: AgentSideConnection) => void): ChannelFactory =>
@@ -35408,6 +38317,7 @@ describe('createAcpSessionBridge', () => {
         };
       };
 
+    // 【補足】ライブイベントを発行し、セッションのスナップショットにも永続化することを検証する。
     it('publishes the live event and persists it in session snapshots', async () => {
       let capturedConn: AgentSideConnection | undefined;
       const bridge = makeBridge({
@@ -35458,6 +38368,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】不正な形式の記録劣化通知を破棄することを検証する。
     it('drops malformed recording degradation notifications', async () => {
       let capturedConn: AgentSideConnection | undefined;
       const bridge = makeBridge({
@@ -35502,6 +38413,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】登録前に届いた記録劣化イベントを、リプレイとスナップショットの両方の状態に排出することを検証する。
     it('drains an early recording event into both replay and snapshot state', async () => {
       let capturedConn: AgentSideConnection | undefined;
       const factory: ChannelFactory = async () => {
@@ -35561,7 +38473,10 @@ describe('createAcpSessionBridge', () => {
     });
   });
 
+  // 【補足】maxSessions の上限（chiga0 Rec 3）: 同時に稼働できるセッション数の上限と、アタッチ／デタッチの参照カウント
+  // （attachCount）や遅延回収（墓標）との相互作用、Stage 1.5 のマルチセッション（1 チャネルに複数セッション）のテスト群。
   describe('maxSessions cap (chiga0 Rec 3)', () => {
+    // 【補足】上限を超える「新規」の spawn を SessionLimitExceededError で拒否することを検証する。
     it('refuses NEW spawns past the cap with SessionLimitExceededError', async () => {
       let n = 0;
       const factory: ChannelFactory = async () =>
@@ -35570,15 +38485,18 @@ describe('createAcpSessionBridge', () => {
         channelFactory: factory,
         maxSessions: 2,
         // `thread` so each call is a fresh session, not an attach.
+        // `thread` にして、各呼び出しがアタッチではなく新しいセッションになるようにする。
         sessionScope: 'thread',
       });
 
       // First two spawns succeed.
+      // 最初の 2 つの spawn は成功する。
       await bridge.spawnOrAttach({ workspaceCwd: WS_A });
       await bridge.spawnOrAttach({ workspaceCwd: WS_A });
       expect(bridge.sessionCount).toBe(2);
 
       // Third hits the cap.
+      // 3 つ目は上限に達する。
       await expect(
         bridge.spawnOrAttach({ workspaceCwd: WS_A }),
       ).rejects.toMatchObject({
@@ -35586,11 +38504,13 @@ describe('createAcpSessionBridge', () => {
         limit: 2,
       });
       // Cap rejection must NOT register a new session.
+      // 上限による拒否で新しいセッションを登録しては「ならない」。
       expect(bridge.sessionCount).toBe(2);
 
       await bridge.shutdown();
     });
 
+    // 【補足】要求ごとの thread 上書きでも上限を回避できないことを検証する（増幅のガード）。
     it('per-request thread overrides cannot bypass the cap (#4175 PR 5 amplification guard)', async () => {
       // The cap exists to bound child-process / RSS / MCP amplification
       // — the new `'thread'` per-request override is exactly the kind of
@@ -35599,13 +38519,19 @@ describe('createAcpSessionBridge', () => {
       // `defaultSessionScope` (instead of `effectiveScope`) would
       // silently let `'thread'` overrides bypass the limit. Pin the
       // contract here.
+      //
+      // 日本語
+      // 上限は子プロセス／RSS／MCP の増幅を抑えるために存在する — 新しい要求ごとの `'thread'` 上書きは、まさに
+      // マルチウィンドウのクライアントが single スコープのデーモンに大量に浴びせかねない種類の要求である。将来の
+      // リファクタリングで上限を（`effectiveScope` ではなく）`defaultSessionScope` に基づいて制御するようにすると、
+      // `'thread'` の上書きが黙って上限をすり抜けてしまう。ここで契約を固定する。
       let n = 0;
       const factory: ChannelFactory = async () =>
         makeChannel({ sessionIdPrefix: `s${n++}` }).channel;
       const bridge = makeBridge({
         channelFactory: factory,
         maxSessions: 2,
-        sessionScope: 'single', // production default
+        sessionScope: 'single', // production default （本番の既定値）
       });
 
       await bridge.spawnOrAttach({
@@ -35632,6 +38558,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】single スコープでの既存セッションへのアタッチは、上限に数えないことを検証する。
     it('attach to an existing session under single scope is NOT counted toward the cap', async () => {
       const factory: ChannelFactory = async () => makeChannel().channel;
       const bridge = makeBridge({
@@ -35641,11 +38568,13 @@ describe('createAcpSessionBridge', () => {
       });
 
       // First call spawns.
+      // 最初の呼び出しが spawn する。
       const a = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
       expect(a.attached).toBe(false);
       expect(bridge.sessionCount).toBe(1);
 
       // Second call to the SAME workspace attaches — cap doesn't apply.
+      // 「同じ」ワークスペースへの 2 回目の呼び出しはアタッチする — 上限は適用されない。
       const b = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
       expect(b.attached).toBe(true);
       expect(b.sessionId).toBe(a.sessionId);
@@ -35653,6 +38582,9 @@ describe('createAcpSessionBridge', () => {
 
       // A cross-workspace request rejects with WorkspaceMismatchError
       // (#3803 §02) — the bridge is bound to one workspace.
+      //
+      // 日本語
+      // ワークスペースをまたぐ要求は WorkspaceMismatchError で拒否される（#3803 §02）— ブリッジは 1 つのワークスペースにバインドされている。
       await expect(
         bridge.spawnOrAttach({ workspaceCwd: WS_B }),
       ).rejects.toBeInstanceOf(WorkspaceMismatchError);
@@ -35660,11 +38592,16 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】別のクライアントがアタッチしている場合、killSession({requireZeroAttaches:true}) は回収を省略することを検証する（BQ9tV）。
     it('killSession({requireZeroAttaches:true}) skips reap when another client attached (BQ9tV)', async () => {
       // Race: client A spawned (attached:false), then disconnected.
       // Before A's disconnect-reaper runs, client B POSTs /session
       // for the same workspace and gets attached:true. Without the
       // race guard, A's reaper would tear down B's session.
+      //
+      // 日本語
+      // 競合: クライアント A が spawn し（attached:false）、その後切断した。A の切断時リーパーが動く前に、クライアント B が
+      // 同じワークスペースに /session を POST して attached:true を得る。競合ガードがないと、A のリーパーが B のセッションを破棄してしまう。
       const factory: ChannelFactory = async () => makeChannel().channel;
       const bridge = makeBridge({
         channelFactory: factory,
@@ -35673,13 +38610,16 @@ describe('createAcpSessionBridge', () => {
       const a = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
       expect(a.attached).toBe(false);
       // Simulate client B's attach in the race window.
+      // 競合区間でのクライアント B のアタッチを模擬する。
       const b = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
       expect(b.attached).toBe(true);
       // Client A's disconnect-reaper fires now.
+      // ここでクライアント A の切断時リーパーが発火する。
       await expect(
         bridge.killSession(a.sessionId, { requireZeroAttaches: true }),
       ).resolves.toBe(false);
       // Session must SURVIVE — client B is still using it.
+      // セッションは生き残ら「なければならない」— クライアント B がまだ使っている。
       const c = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
       expect(c.attached).toBe(true);
       expect(c.sessionId).toBe(a.sessionId);
@@ -35687,12 +38627,18 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】実行中の合流の競合: A が回収する前に、B が inFlight 経由でアタッチすることを検証する（BRSCi）。
     it('in-flight coalescing race: B attaches via inFlight before A reaps (BRSCi)', async () => {
       // The harder coalescing path: A and B BOTH await the same
       // doSpawn. When the spawn resolves, B's continuation must bump
       // attachCount BEFORE A's route-handler-equivalent calls
       // killSession. Slow-spawn factory → kick off both calls in
       // parallel → confirm B's session survives A's reap.
+      //
+      // 日本語
+      // より難しい合流の経路: A と B が「両方とも」同じ doSpawn を await する。spawn が解決したとき、A のルートハンドラー
+      // 相当が killSession を呼ぶ「前に」、B の継続処理が attachCount を増やさなければならない。遅い spawn のファクトリー →
+      // 両方の呼び出しを並行して開始 → B のセッションが A の回収を生き延びることを確認する。
       let resolveSpawn: (() => void) | undefined;
       const slowFactory: ChannelFactory = async () => {
         await new Promise<void>((r) => {
@@ -35706,11 +38652,14 @@ describe('createAcpSessionBridge', () => {
       });
       const aPromise = bridge.spawnOrAttach({ workspaceCwd: WS_A });
       // Wait a tick so A's spawnOrAttach reaches `await doSpawn`.
+      // A の spawnOrAttach が `await doSpawn` に到達するまで 1 ティック待つ。
       await new Promise((r) => setTimeout(r, 5));
       // Now B comes in and finds A's promise in inFlightSpawns.
+      // ここで B が来て、inFlightSpawns の中に A の Promise を見つける。
       const bPromise = bridge.spawnOrAttach({ workspaceCwd: WS_A });
       await new Promise((r) => setTimeout(r, 5));
       // Release the spawn — both A and B's awaits now resolve.
+      // spawn を解放する — A と B の await がどちらも解決する。
       resolveSpawn!();
       const [a, b] = await Promise.all([aPromise, bPromise]);
       expect(a.attached).toBe(false);
@@ -35718,12 +38667,17 @@ describe('createAcpSessionBridge', () => {
       expect(b.sessionId).toBe(a.sessionId);
       // Client A's disconnect-reaper fires AFTER B has bumped
       // attachCount (which the in-flight branch now does pre-await).
+      //
+      // 日本語
+      // B が attachCount を増やした「後で」、クライアント A の切断時リーパーが発火する（実行中の分岐は今は await の前に増やす）。
       await bridge.killSession(a.sessionId, { requireZeroAttaches: true });
       // Session must survive — B was the late attacher.
+      // セッションは生き残らなければならない — B は遅れてアタッチした側である。
       expect(bridge.sessionCount).toBe(1);
       await bridge.shutdown();
     });
 
+    // 【補足】spawn 所有者がまだ生きている場合、detachClient は回収しないことを検証する（BkwQP）。
     it('detachClient does NOT reap when spawn owner is still alive (BkwQP)', async () => {
       // BkwQP refinement: the BX (tanzhenxin issue 2) detach-reap path
       // was eager and killed live sessions. Scenario: A spawns
@@ -35732,6 +38686,12 @@ describe('createAcpSessionBridge', () => {
       // must NOT kill A's still-valid session. Reap is only safe
       // when the spawn owner ALSO indicated they want it (via the
       // killSession-bail tombstone).
+      //
+      // 日本語
+      // BkwQP による改良: BX（tanzhenxin の問題 2）のデタッチ時回収経路は性急で、生きているセッションを kill していた。
+      // シナリオ: A が spawn する（attached: false、まだ SSE を開いていない）。B がアタッチする（attachCount: 1）。
+      // B が切断 → detachClient。detachClient は、まだ有効な A のセッションを kill しては「ならない」。回収が安全なのは、
+      // spawn 所有者「も」それを望んでいると示した（killSession の中断時に付く墓標によって）場合だけである。
       const factory: ChannelFactory = async () => makeChannel().channel;
       const bridge = makeBridge({
         channelFactory: factory,
@@ -35743,19 +38703,29 @@ describe('createAcpSessionBridge', () => {
       expect(b.attached).toBe(true);
       expect(bridge.sessionCount).toBe(1);
       // B disconnects — but A is alive. detachClient must NOT reap.
+      // B が切断する — しかし A は生きている。detachClient は回収しては「ならない」。
       await bridge.detachClient(b.sessionId, b.clientId);
       // Session survives — A would have 404'd on every subsequent
       // request otherwise.
+      //
+      // 日本語
+      // セッションは生き残る — さもないと A はその後のすべての要求で 404 を受けていた。
       expect(bridge.sessionCount).toBe(1);
       await bridge.shutdown();
     });
 
+    // 【補足】spawn 所有者「も」切断していた場合、detachClient が先送りされた回収を完了させることを検証する。
     it('detachClient completes deferred reap when spawn owner ALSO disconnected (BkwQP+tanzhenxin issue 2)', async () => {
       // Scenario: A spawns + disconnects (spawn-owner reap bails
       // because B already bumped attachCount); B attaches +
       // disconnects (detachClient decrements). With the tombstone
       // set during the spawn-owner bail, B's detach now completes
       // the deferred reap.
+      //
+      // 日本語
+      // シナリオ: A が spawn して切断する（B が既に attachCount を増やしているので spawn 所有者の回収は中断する）。B が
+      // アタッチして切断する（detachClient が減算する）。spawn 所有者の中断時に墓標が設定されているので、B のデタッチが
+      // 先送りされた回収を完了させる。
       const factory: ChannelFactory = async () => makeChannel().channel;
       const bridge = makeBridge({
         channelFactory: factory,
@@ -35768,15 +38738,22 @@ describe('createAcpSessionBridge', () => {
       expect(bridge.sessionCount).toBe(1);
       // A's disconnect-reaper fires: requireZeroAttaches:true bails
       // (attachCount===1 from B) but sets `spawnOwnerWantedKill`.
+      //
+      // 日本語
+      // A の切断時リーパーが発火する: requireZeroAttaches:true は（B による attachCount===1 のため）中断するが、`spawnOwnerWantedKill` を設定する。
       await bridge.killSession(a.sessionId, { requireZeroAttaches: true });
-      expect(bridge.sessionCount).toBe(1); // bailed, no reap
+      expect(bridge.sessionCount).toBe(1); // bailed, no reap （中断した、回収なし）
       // B disconnects: detachClient decrements attachCount→0 AND
       // sees the tombstone → completes the deferred reap.
+      //
+      // 日本語
+      // B が切断する: detachClient は attachCount→0 に減算し、かつ墓標を見つける → 先送りされた回収を完了させる。
       await bridge.detachClient(b.sessionId, b.clientId);
       expect(bridge.sessionCount).toBe(0);
       await bridge.shutdown();
     });
 
+    // 【補足】同じ clientId での重複デタッチは、attachCount を 1 回しか減らさないことを検証する（DAEMON-006）。
     it('duplicate detach with same clientId decrements attachCount only once (DAEMON-006)', async () => {
       // A spawns (owner, attachCount stays 0); B and C attach
       // (attachCount: 2). B's detach arrives TWICE (e.g. route
@@ -35785,6 +38762,12 @@ describe('createAcpSessionBridge', () => {
       // otherwise it steals C's ref, attachCount hits 0 with C still
       // connected, and A's requireZeroAttaches kill reaps a session
       // C is actively using.
+      //
+      // 日本語
+      // A が spawn する（所有者なので attachCount は 0 のまま）。B と C がアタッチする（attachCount: 2）。B のデタッチが
+      // 「2 回」届く（例: ルートハンドラーと切断時リーパーの両方が発火）。2 回目のデタッチは台帳にアタッチ参照を
+      // 見つけられないので、減算しては「ならない」— さもないと C の参照を奪い、C がまだ接続中なのに attachCount が 0 になり、
+      // A の requireZeroAttaches の kill が、C が使用中のセッションを回収してしまう。
       const factory: ChannelFactory = async () => makeChannel().channel;
       const bridge = makeBridge({
         channelFactory: factory,
@@ -35800,15 +38783,22 @@ describe('createAcpSessionBridge', () => {
       await bridge.detachClient(b.sessionId, b.clientId);
       // attachCount must still be 1 (C's ref intact): the owner's
       // zero-attaches kill bails and C's session survives.
+      //
+      // 日本語
+      // attachCount はまだ 1 のはず（C の参照は無傷）: 所有者のゼロアタッチ kill は中断し、C のセッションは生き残る。
       await bridge.killSession(a.sessionId, { requireZeroAttaches: true });
       expect(bridge.sessionCount).toBe(1);
       await bridge.shutdown();
     });
 
+    // 【補足】未知の clientId でのデタッチは attachCount を減らさないことを検証する（DAEMON-006）。
     it('detach with unknown clientId does not decrement attachCount (DAEMON-006)', async () => {
       // A stray DELETE with a bogus X-Qwen-Client-Id must not steal
       // B's attach ref: the owner's requireZeroAttaches kill must
       // still bail on attachCount === 1.
+      //
+      // 日本語
+      // でたらめな X-Qwen-Client-Id を持つ迷い込んだ DELETE が、B のアタッチ参照を奪ってはならない: 所有者の requireZeroAttaches の kill は、attachCount === 1 で引き続き中断しなければならない。
       const factory: ChannelFactory = async () => makeChannel().channel;
       const bridge = makeBridge({
         channelFactory: factory,
@@ -35823,10 +38813,15 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】匿名（clientId なし）のデタッチは attachCount を減らさないことを検証する（DAEMON-006）。
     it('anonymous detach (no clientId) does not decrement attachCount (DAEMON-006)', async () => {
       // A DELETE without X-Qwen-Client-Id returns 204 but releases
       // nothing — attach/spawn responses always hand out a clientId,
       // and clients that lost theirs are reaped by the idle backstop.
+      //
+      // 日本語
+      // X-Qwen-Client-Id のない DELETE は 204 を返すが何も解放しない — アタッチ／spawn の応答は常に clientId を渡しており、
+      // それを失ったクライアントはアイドル時の最終防衛線（idle backstop）によって回収される。
       const factory: ChannelFactory = async () => makeChannel().channel;
       const bridge = makeBridge({
         channelFactory: factory,
@@ -35841,11 +38836,16 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】spawn 所有者が自分自身をデタッチしても、アタッチした他者の参照を奪わないことを検証する（DAEMON-006）。
     it('spawn owner detaching itself does not steal an attacher ref (DAEMON-006)', async () => {
       // Owner registrations never contribute to attachCount, so the
       // owner's own DELETE detach must leave B's ref intact — while
       // still dropping the owner's registration so close-on-last-
       // detach stays reachable.
+      //
+      // 日本語
+      // 所有者の登録は attachCount に寄与しないので、所有者自身の DELETE によるデタッチは B の参照を無傷で残さなければ
+      // ならない — 一方で、「最後のデタッチでクローズ」に到達できるよう、所有者の登録は削除する。
       const factory: ChannelFactory = async () => makeChannel().channel;
       const bridge = makeBridge({
         channelFactory: factory,
@@ -35855,23 +38855,34 @@ describe('createAcpSessionBridge', () => {
       const b = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
       expect(b.attached).toBe(true);
       // Owner says goodbye with its own clientId.
+      // 所有者が自分の clientId で別れを告げる。
       await bridge.detachClient(a.sessionId, a.clientId);
       expect(bridge.sessionCount).toBe(1);
       // attachCount must still be 1 (B's ref survived the owner
       // detach): the zero-attaches kill bails.
+      //
+      // 日本語
+      // attachCount はまだ 1 のはず（B の参照は所有者のデタッチを生き延びた）: ゼロアタッチ kill は中断する。
       await bridge.killSession(a.sessionId, { requireZeroAttaches: true });
       expect(bridge.sessionCount).toBe(1);
       // Owner's registration WAS removed: once B leaves too, the
       // deferred-reap tombstone completes and the session closes.
+      //
+      // 日本語
+      // 所有者の登録は削除「されている」: B も去れば、先送り回収の墓標が完了し、セッションはクローズする。
       await bridge.detachClient(b.sessionId, b.clientId);
       expect(bridge.sessionCount).toBe(0);
       await bridge.shutdown();
     });
 
+    // 【補足】先送りされた回収は、本当に最後のアタッチ元がデタッチしたときにちょうど発火することを検証する（DAEMON-006 の退行テスト）。
     it('deferred reap fires exactly on the real last attacher detach (DAEMON-006 regression)', async () => {
       // With the tombstone set, noise detaches (unknown/anonymous)
       // must NOT complete the reap early; the genuine last attacher's
       // clientId-bearing detach must.
+      //
+      // 日本語
+      // 墓標が設定された状態で、ノイズとなるデタッチ（未知／匿名）は回収を早期に完了させては「ならない」。本物の最後のアタッチ元の、clientId 付きのデタッチがそれを完了させなければならない。
       const factory: ChannelFactory = async () => makeChannel().channel;
       const bridge = makeBridge({
         channelFactory: factory,
@@ -35881,21 +38892,27 @@ describe('createAcpSessionBridge', () => {
       const b = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
       expect(b.attached).toBe(true);
       await bridge.killSession(a.sessionId, { requireZeroAttaches: true });
-      expect(bridge.sessionCount).toBe(1); // bailed, tombstone set
+      expect(bridge.sessionCount).toBe(1); // bailed, tombstone set （中断した、墓標を設定）
       // Noise: neither of these releases B's ledger ref.
+      // ノイズ: どちらも B の台帳の参照を解放しない。
       await bridge.detachClient(b.sessionId, 'client_unknown');
       await bridge.detachClient(b.sessionId);
       expect(bridge.sessionCount).toBe(1);
       // The real last attacher leaves → deferred reap completes.
+      // 本物の最後のアタッチ元が去る → 先送りされた回収が完了する。
       await bridge.detachClient(b.sessionId, b.clientId);
       expect(bridge.sessionCount).toBe(0);
       await bridge.shutdown();
     });
 
+    // 【補足】1 つの clientId で繰り返しアタッチした場合、参照ごとにデタッチされることを検証する（DAEMON-006）。
     it('repeated attach under one clientId detaches ref-by-ref (DAEMON-006)', async () => {
       // Echoing the same clientId on a second attach refcounts the
       // ledger entry; each detach releases exactly one ref, and the
       // deferred reap fires only when the LAST ref is gone.
+      //
+      // 日本語
+      // 2 回目のアタッチで同じ clientId をエコーすると、台帳のエントリが参照カウントされる。各デタッチはちょうど 1 つの参照を解放し、先送りされた回収は「最後の」参照がなくなったときにだけ発火する。
       const factory: ChannelFactory = async () => makeChannel().channel;
       const bridge = makeBridge({
         channelFactory: factory,
@@ -35909,22 +38926,29 @@ describe('createAcpSessionBridge', () => {
         clientId: b.clientId,
       });
       expect(c.attached).toBe(true);
-      expect(c.clientId).toBe(b.clientId); // echoed id was honored
+      expect(c.clientId).toBe(b.clientId); // echoed id was honored （エコーした ID が尊重された）
       // attachCount is now 2; tombstone the owner's kill.
+      // attachCount は今 2。所有者の kill を墓標化する。
       await bridge.killSession(a.sessionId, { requireZeroAttaches: true });
       expect(bridge.sessionCount).toBe(1);
       // First detach releases one ref → attachCount 2→1, no reap.
+      // 1 回目のデタッチは参照を 1 つ解放する → attachCount 2→1、回収なし。
       await bridge.detachClient(b.sessionId, b.clientId);
       expect(bridge.sessionCount).toBe(1);
       // Second detach releases the last ref → attachCount 0 → reap.
+      // 2 回目のデタッチは最後の参照を解放する → attachCount 0 → 回収。
       await bridge.detachClient(b.sessionId, b.clientId);
       expect(bridge.sessionCount).toBe(0);
       await bridge.shutdown();
     });
 
+    // 【補足】SSE 購読者が生きている場合、detachClient は回収しないことを検証する（tanzhenxin の問題 2）。
     it('detachClient does NOT reap when an SSE subscriber is live (tanzhenxin issue 2)', async () => {
       // Counterpart: when client C is actively subscribed, detach
       // from a transient B must NOT reap C's session.
+      //
+      // 日本語
+      // 対になるケース: クライアント C が購読中なら、一時的な B のデタッチで C のセッションを回収しては「ならない」。
       const factory: ChannelFactory = async () => makeChannel().channel;
       const bridge = makeBridge({
         channelFactory: factory,
@@ -35935,6 +38959,7 @@ describe('createAcpSessionBridge', () => {
       const b = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
       expect(b.attached).toBe(true);
       // C opens an SSE subscription (counts as "live consumer").
+      // C が SSE 購読を開く（「生きている消費者」として数えられる）。
       const sub = bridge.subscribeEvents(a.sessionId);
       const sublooper = (async () => {
         for await (const _ev of sub) {
@@ -35943,19 +38968,27 @@ describe('createAcpSessionBridge', () => {
       })();
       // Yield so the iterator's start-up runs and the subscriber
       // registers on the EventBus.
+      //
+      // 日本語
+      // イテレーターの起動処理を実行させ、購読者が EventBus に登録されるよう yield する。
       await new Promise((r) => setImmediate(r));
       // B disconnects → detach. Session must survive.
+      // B が切断 → デタッチ。セッションは生き残らなければならない。
       await bridge.detachClient(b.sessionId);
       expect(bridge.sessionCount).toBe(1);
       await bridge.shutdown();
       await sublooper.catch(() => {});
     });
 
+    // 【補足】他にアタッチしているクライアントがいなければ、killSession({requireZeroAttaches:true}) は回収することを検証する（BQ9tV）。
     it('killSession({requireZeroAttaches:true}) DOES reap when no other client attached (BQ9tV)', async () => {
       // Counterpart to the above: when the spawn-owner truly was
       // alone, the reaper must still reap. This pins the guard's
       // negative path so a future change can't accidentally make
       // it always-skip.
+      //
+      // 日本語
+      // 上のテストの対: spawn 所有者が本当に単独だった場合、リーパーは引き続き回収しなければならない。ガードの否定側の経路を固定し、将来の変更が誤って常に省略するようにしてしまうのを防ぐ。
       const factory: ChannelFactory = async () => makeChannel().channel;
       const bridge = makeBridge({
         channelFactory: factory,
@@ -35965,6 +38998,7 @@ describe('createAcpSessionBridge', () => {
       expect(a.attached).toBe(false);
       expect(bridge.sessionCount).toBe(1);
       // No second attach. Reaper fires.
+      // 2 つ目のアタッチはない。リーパーが発火する。
       await expect(
         bridge.killSession(a.sessionId, { requireZeroAttaches: true }),
       ).resolves.toBe(true);
@@ -35973,10 +39007,15 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】maxSessions: 0 で上限が無効になることを検証する。
     it('maxSessions: 0 disables the cap', async () => {
       // Distinct sessionIdPrefix per spawn so each call gets a unique
       // sessionId (otherwise they'd collide in `byId` and only the
       // last would remain — making `sessionCount` stay at 1).
+      //
+      // 日本語
+      // spawn ごとに sessionIdPrefix を変え、各呼び出しが一意の sessionId を得るようにする（さもないと `byId` で衝突して
+      // 最後のものだけが残り、`sessionCount` が 1 のままになる）。
       let n = 0;
       const factory: ChannelFactory = async () =>
         makeChannel({ sessionIdPrefix: `s${n++}` }).channel;
@@ -35991,6 +39030,11 @@ describe('createAcpSessionBridge', () => {
       // anyway, so we use a smaller test value with 0/disabled
       // explicit so a regression that re-enabled some default cap
       // would still surface).
+      //
+      // 日本語
+      // 5 回の spawn は既定の 20 をはるかに超えるわけではないが、上限が無効であることを確かめるには十分である（既定の 20 なら、
+      // thread スコープの大量要求でも 5 つならどのみち上限に達しないので、ここでは 0（無効）を明示した小さなテスト値を
+      // 使い、何らかの既定の上限を再び有効にする退行があれば表面化するようにしている）。
       for (let i = 0; i < 5; i++) {
         await bridge.spawnOrAttach({ workspaceCwd: WS_A });
       }
@@ -35998,12 +39042,18 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】Stage 1.5 のマルチセッション: 同じワークスペースの N 個のセッションが 1 つのチャネルを共有することを検証する。
     it('Stage 1.5 multi-session: N sessions on same workspace share ONE channel', async () => {
       // The headline of the Stage 1.5 refactor — multiple thread-scope
       // sessions on one workspace pay for one `qwen --acp` child, not
       // N children. LaZzyMan + tanzhenxin pushed for this; the agent
       // already supports it via `acpAgent.ts:194 sessions:
       // Map<string, Session>`.
+      //
+      // 日本語
+      // Stage 1.5 のリファクタリングの目玉 — 1 つのワークスペース上の複数の thread スコープのセッションは、N 個ではなく
+      // 1 つの `qwen --acp` 子プロセスで済む。LaZzyMan と tanzhenxin がこれを推進した。エージェントは既に
+      // `acpAgent.ts:194 sessions: Map<string, Session>` でそれをサポートしている。
       let factoryCalls = 0;
       const factory: ChannelFactory = async () => {
         factoryCalls++;
@@ -36015,19 +39065,23 @@ describe('createAcpSessionBridge', () => {
         sessionScope: 'thread',
       });
       // Spin up 5 sessions on the same workspace.
+      // 同じワークスペース上に 5 つのセッションを立ち上げる。
       const sessions = await Promise.all(
         Array.from({ length: 5 }, () =>
           bridge.spawnOrAttach({ workspaceCwd: WS_A }),
         ),
       );
       // 5 distinct sessions...
+      // 異なる 5 つのセッション…
       expect(new Set(sessions.map((s) => s.sessionId)).size).toBe(5);
       expect(bridge.sessionCount).toBe(5);
       // ...but only ONE channelFactory call (= one child process).
+      // …しかし channelFactory の呼び出しは 1 回だけ（= 子プロセスは 1 つ）。
       expect(factoryCalls).toBe(1);
       await bridge.shutdown();
     });
 
+    // 【補足】新規の spawn では freshSessionAdmission（新規受付の制御フック）を呼び、登録後に解放することを検証する。
     it('calls freshSessionAdmission for fresh spawns and releases after registration', async () => {
       const releases: string[] = [];
       const contexts: Array<{ operation: string; workspaceCwd: string }> = [];
@@ -36051,6 +39105,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】セッションが稼働したら、新規 spawn の受付を解放することを検証する。
     it('releases fresh spawn admission once the session is live', async () => {
       const modelSwitchGate = deferred<unknown>();
       let releaseCount = 0;
@@ -36102,6 +39157,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】freshSessionAdmission の解放失敗を報告しつつ、新規 spawn は失敗させないことを検証する。
     it('reports freshSessionAdmission release failures without failing fresh spawns', async () => {
       const diagnostics: Array<{ line: string; level?: string }> = [];
       const bridge = makeBridge({
@@ -36127,6 +39183,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】single スコープでのアタッチには freshSessionAdmission を呼ばないことを検証する。
     it('does not call freshSessionAdmission for single-scope attaches', async () => {
       const freshSessionAdmission = vi.fn(() => ({
         release: vi.fn(),
@@ -36147,6 +39204,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】受付が拒否したら新規 spawn を安全側に失敗させ、要求された ID を解放することを検証する。
     it('fails fresh spawns closed and releases the requested id when admission rejects', async () => {
       let rejectAdmission = true;
       const bridge = makeBridge({
@@ -36173,6 +39231,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】load と resume による復元でも freshSessionAdmission を呼ぶことを検証する。
     it('calls freshSessionAdmission for load and resume restores', async () => {
       const contexts: Array<{ operation: string; workspaceCwd: string }> = [];
       const releases: string[] = [];
@@ -36203,6 +39262,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】稼働中セッションへのウォームな再アタッチでは freshSessionAdmission を呼ばないことを検証する。
     it('does not call freshSessionAdmission for a warm re-attach on a live session', async () => {
       const contexts: Array<{ operation: string; workspaceCwd: string }> = [];
       const bridge = makeBridge({
@@ -36223,6 +39283,9 @@ describe('createAcpSessionBridge', () => {
 
       // Re-attaching to the already-live session via loadSession or
       // resumeSession must bypass admission (no new child is spawned).
+      //
+      // 日本語
+      // loadSession や resumeSession による既に稼働中のセッションへの再アタッチは、受付を素通りしなければならない（新しい子プロセスは起動されない）。
       const reattachedLoad = await bridge.loadSession({
         sessionId: 'warm-1',
         workspaceCwd: WS_A,
@@ -36238,6 +39301,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】永続化された branch には、稼働中の容量を予約しないことを検証する。
     it('does not reserve live capacity for a persisted branch', async () => {
       const contexts: Array<{
         operation: string;
@@ -36276,6 +39340,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】永続化 branch の作成に失敗した場合は、稼働中の受付を取得しないことを検証する。
     it('does not acquire live admission when persisted branch creation fails', async () => {
       const contexts: Array<{ operation: string; workspaceCwd: string }> = [];
       const releases: string[] = [];
@@ -36312,6 +39377,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】復元の後始末中にトランスポートが失敗したら、branch の受付を解放することを検証する。
     it('releases branch admission when transport fails during restore cleanup', async () => {
       const failure = deferred<unknown>();
       const releases: string[] = [];
@@ -36359,10 +39425,14 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】Stage 1.5: N 個のうち 1 つのセッションを killSession しても、共有チャネルは kill しないことを検証する。
     it('Stage 1.5: killSession on one of N sessions does NOT kill the shared channel', async () => {
       // Counterpart guarantee: tearing down one session must not take
       // its siblings with it. The channel stays alive while
       // `channelInfo.sessionIds.size > 0`.
+      //
+      // 日本語
+      // 対になる保証: 1 つのセッションを破棄しても、兄弟セッションを道連れにしてはならない。チャネルは `channelInfo.sessionIds.size > 0` の間は生き続ける。
       const handles: ChannelHandle[] = [];
       const factory: ChannelFactory = async () => {
         const h = makeChannel({ sessionIdPrefix: `s${handles.length}` });
@@ -36378,25 +39448,34 @@ describe('createAcpSessionBridge', () => {
       const c = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
       expect(handles).toHaveLength(1);
       // Kill one — the other two stay.
+      // 1 つを kill する — 他の 2 つは残る。
       await bridge.killSession(b.sessionId);
       expect(bridge.sessionCount).toBe(2);
       expect(handles[0]?.killed).toBe(false);
       // Kill the second — last one alive.
+      // 2 つ目を kill する — 最後の 1 つが生きている。
       await bridge.killSession(a.sessionId);
       expect(bridge.sessionCount).toBe(1);
       expect(handles[0]?.killed).toBe(false);
       // Kill the last — NOW the channel is killed.
+      // 最後の 1 つを kill する — ここで初めてチャネルが kill される。
       await bridge.killSession(c.sessionId);
       expect(bridge.sessionCount).toBe(0);
       expect(handles[0]?.killed).toBe(true);
       await bridge.shutdown();
     });
 
+    // 【補足】Stage 1.5: channel.exited は多重化されたすべてのセッションを破棄することを検証する。
     it('Stage 1.5: channel.exited tears down ALL multiplexed sessions', async () => {
       // When the shared child dies (crash, kill, network gone), all
       // sessions on it die together — they're truly co-fated. Each
       // session's bus gets its own `session_died` event so each SSE
       // subscriber learns the bad news on their own stream.
+      //
+      // 日本語
+      // 共有の子プロセスが死ぬと（クラッシュ、kill、ネットワーク断）、その上のすべてのセッションが一緒に死ぬ — それらは
+      // まさに運命共同体である。各セッションのバスには個別に `session_died` イベントが届くので、各 SSE 購読者は自分の
+      // ストリームで悪い知らせを受け取る。
       const handles: ChannelHandle[] = [];
       const factory: ChannelFactory = async () => {
         const h = makeChannel({ sessionIdPrefix: `s${handles.length}` });
@@ -36413,6 +39492,7 @@ describe('createAcpSessionBridge', () => {
       expect(bridge.sessionCount).toBe(3);
 
       // Subscribe so we can observe each session_died.
+      // 各 session_died を観測できるよう購読する。
       const eventsByA: BridgeEvent[] = [];
       const eventsByB: BridgeEvent[] = [];
       const eventsByC: BridgeEvent[] = [];
@@ -36429,9 +39509,11 @@ describe('createAcpSessionBridge', () => {
           eventsByC.push(ev);
       })();
       // Let the subscriptions register before crashing.
+      // クラッシュさせる前に購読を登録させる。
       await new Promise((r) => setImmediate(r));
 
       // Simulate channel-level crash (child exited).
+      // チャネルレベルのクラッシュ（子プロセスの終了）を模擬する。
       handles[0]?.crash();
       await Promise.all([drainA, drainB, drainC]);
 
@@ -36444,7 +39526,10 @@ describe('createAcpSessionBridge', () => {
     });
   });
 
+  // 【補足】closeSession: セッションのクローズ（削除目的のクローズ、条件付きクローズ、引退（retirement）を含む）の
+  // テスト群。子プロセスの同意、アクティブワークの有無、権限要求のキャンセル、失敗時の再試行可能性などを検証する。
   describe('closeSession', () => {
+    // 【補足】削除のためにクローズ中のセッションに対する、キュー内の fork・btw・fork を拒否することを検証する。
     it.each(['queued fork', 'btw', 'fork'])(
       'rejects a %s for a session closing for deletion',
       async (request) => {
@@ -36509,6 +39594,7 @@ describe('createAcpSessionBridge', () => {
       },
     );
 
+    // 【補足】削除のためのクローズがタイムアウトしても、兄弟セッションのターンは動き続けることを検証する。
     it('keeps a sibling turn running when closing a session for deletion times out', async () => {
       const promptStarted = deferred<void>();
       const prompt = deferred<PromptResponse>();
@@ -36574,6 +39660,7 @@ describe('createAcpSessionBridge', () => {
       }
     });
 
+    // 【補足】子プロセスがクローズを断った場合、削除対象は再試行可能なままであることを検証する。
     it('keeps the deletion target retryable when the child declines closure', async () => {
       let closed = false;
       const handle = makeChannel({
@@ -36607,6 +39694,7 @@ describe('createAcpSessionBridge', () => {
       }
     });
 
+    // 【補足】確認されなかったクローズが失敗した後、同じチャネル上で削除を再試行することを検証する。
     it('retries deletion on the same channel after an unconfirmed close fails', async () => {
       const handle = makeChannel({ extMethodImpl: () => ({ closed: true }) });
       const bridge = makeBridge({ channelFactory: async () => handle.channel });
@@ -36642,6 +39730,7 @@ describe('createAcpSessionBridge', () => {
       }
     });
 
+    // 【補足】session_closed を発行し、セッションをマップから削除することを検証する。
     it('publishes session_closed and removes session from maps', async () => {
       const handles: Array<{ killed: boolean }> = [];
       const factory: ChannelFactory = async () => {
@@ -36673,6 +39762,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】条件付きクローズがアクティブワークを見つけたら、セッションを保持することを検証する。
     it('keeps the session when a conditional close finds active work', async () => {
       const handle = makeChannel({
         initializeImpl: () => activeWorkInitializeResponse(),
@@ -36710,6 +39800,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】デーモン所有の作業がまだ実行中なら、セッションを保持することを検証する。
     it('keeps the session when daemon-owned work is still running', async () => {
       let conditionalCloseCalls = 0;
       const handle = makeChannel({
@@ -36753,6 +39844,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】見限られたチャネル上での直接の条件付きクローズでは、セッションを保持することを検証する。
     it('retains a direct conditional close on a condemned channel', async () => {
       vi.useFakeTimers();
       const lateRestore = deferred<LoadSessionResponse>();
@@ -36804,6 +39896,7 @@ describe('createAcpSessionBridge', () => {
       }
     });
 
+    // 【補足】未知のセッションに対して SessionNotFoundError を投げることを検証する。
     it('throws SessionNotFoundError for unknown session', async () => {
       const bridge = makeBridge();
       await expect(bridge.closeSession('nonexistent')).rejects.toThrow(
@@ -36812,6 +39905,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】アイドル必須のクローズを、アクティブワークが落ち着くまで原子的に拒否することを検証する。
     it('atomically refuses a required-idle close until active work settles', async () => {
       const handle = makeChannel({
         initializeImpl: () => activeWorkInitializeResponse(),
@@ -36853,6 +39947,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】フェンスの同期が子プロセスのクローズ前に失敗したら、同じ引退処理を再試行することを検証する（Windows 以外）。
     it.skipIf(process.platform === 'win32')(
       'retries the same retirement after fence sync fails before closing the child',
       async () => {
@@ -36940,6 +40035,7 @@ describe('createAcpSessionBridge', () => {
       },
     );
 
+    // 【補足】所有する子プロセスが遅れてアイドル引退の拒否を確認したら、出所を再び開くことを検証する（Windows 以外）。
     it.skipIf(process.platform === 'win32')(
       'reopens a source when the owning child confirms a late idle-retirement refusal',
       async () => {
@@ -37008,6 +40104,7 @@ describe('createAcpSessionBridge', () => {
       },
     );
 
+    // 【補足】引退のために古い子プロセスをクローズしたり、紐付いていないクローズ応答を受け入れたりしないことを検証する（Windows 以外）。
     it.skipIf(process.platform === 'win32')(
       'never closes an old child for retirement or accepts an unbound close reply',
       async () => {
@@ -37076,6 +40173,7 @@ describe('createAcpSessionBridge', () => {
       },
     );
 
+    // 【補足】キャッシュされたスナップショットの後に子プロセスで作業が始まったら、アイドル必須のセッションを保持することを検証する。
     it('keeps a required-idle session when child work starts after the cached snapshot', async () => {
       let childBusy = true;
       const handle = makeChannel({
@@ -37116,6 +40214,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】添付ファイルストアのクローズが失敗しても、セッションのクローズを続けることを検証する。
     it('continues closing the session when attachment close fails', async () => {
       const handle = makeChannel();
       const bridge = makeBridge({
@@ -37155,6 +40254,7 @@ describe('createAcpSessionBridge', () => {
       }
     });
 
+    // 【補足】必須のエージェントクローズが失敗したらブリッジの状態を保持し、再試行で流し込めるようにすることを検証する。
     it('preserves bridge state when required agent close fails so retry can flush', async () => {
       let failClose = true;
       const handle = makeChannel({
@@ -37207,6 +40307,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】保留中の権限要求をキャンセル済みとして解決することを検証する。
     it('resolves pending permissions as cancelled', async () => {
       let capturedConn: AgentSideConnection | undefined;
       const factory: ChannelFactory = async () => {
@@ -37274,6 +40375,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】固まった最後のキャンセルを追跡し、期限でそのチャネルを引退させることを検証する。
     it('tracks a stuck final cancel and retires its channel at the deadline', async () => {
       const stalledWriteStarted = deferred<void>();
       const stalledWrite = deferred<void>();
@@ -37331,6 +40433,7 @@ describe('createAcpSessionBridge', () => {
       }
     });
 
+    // 【補足】kill 中は、エージェントのクローズを待つ前に保留中の権限要求を解決することを検証する。
     it('resolves pending permissions before waiting for agent close during kill', async () => {
       let capturedConn: AgentSideConnection | undefined;
       const permissionResponse: { current?: Promise<unknown> } = {};
@@ -37387,6 +40490,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】確認応答済みのクローズが固まった後に kill が来たら、チャネルを強制 kill することを検証する。
     it('force-kills the channel when kill follows a stuck acknowledged close', async () => {
       const closeStarted = deferred<void>();
       const closeGate = deferred<Record<string, unknown>>();
@@ -37416,6 +40520,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】1 つのクローズがまだ排出中でも、多重化された兄弟セッションは稼働し続けることを検証する。
     it('keeps multiplexed siblings live while one close is still draining', async () => {
       const firstCloseGate = deferred<Record<string, unknown>>();
       const handle = makeChannel({
@@ -37459,6 +40564,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】エントリごとのチャネル記帳を、モジュールスコープの channelInfo ではなく channelInfoForEntry で振り分けることを検証する（#4325）。
     it('routes per-entry channel bookkeeping via channelInfoForEntry, not the module-scoped channelInfo (#4325)', async () => {
       // Regression guard for #4325 (wenshao review on F1 #4319).
       //
@@ -37490,6 +40596,26 @@ describe('createAcpSessionBridge', () => {
       // and would fail trivially if a future refactor reverted to the
       // module-scoped `channelInfo` capture without thinking through
       // the case where the helper returns `undefined`.
+      //
+      // 日本語
+      // #4325（F1 #4319 に対する wenshao のレビュー）の退行ガード。
+      //
+      // 修正前のバグ: `closeSession`（と `killSession`）は `channelInfoForEntry(entry)` ではなく、モジュールスコープの
+      // 「現在の」アタッチ先である `const ci = channelInfo` を捕捉していた。両者はチャネルが重なる区間（A が終了中、
+      // B が新たに起動されて `channelInfo` になっている）で食い違う: `entry.channel = A` のセッションをクローズすると、
+      // (1) `B.channel !== A.channel` なので `A.sessionIds.delete()` を飛ばし、A の sessionIds 集合がクローズ後も残ったままになり、
+      // (2) A ではなく B のクライアントに対して `markSessionClosed` を呼び、B のセッション数について古い前提で B の
+      // kill 条件を評価してしまう — 不必要に B を kill して 3 回目の spawn を強いる可能性がある。
+      //
+      // 正確な重なり状態を決定的に構築するには、現在公開されていないファクトリー内部のフックが必要になる（A が `isDying` に
+      // なるのは sessionIds が 0 まで排出されたときだけで、その排出経路はセッションを `byId` からも同期的に削除する —
+      // そのため channelInfo が B に移れる時点では、A 上にあったセッションはすべて `byId` から消えており、`closeSession` からは
+      // 到達できない）。完全な重なりの退行テストは、必要なテスト専用のファクトリー検査用の差し込み口を追加する後続作業に先送りする。
+      //
+      // このスモークテストが守るもの: 通常の単一チャネルの場合に、`closeSession` が引き続きチャネルのライフサイクルを正しく
+      // 駆動すること — 最後のセッションがクローズした後でチャネルの kill が発火する。これは修正の周辺で最も重要な振る舞いで
+      // あり、将来のリファクタリングがヘルパーが `undefined` を返す場合を考えずにモジュールスコープの `channelInfo` の捕捉に
+      // 戻せば、たちまち失敗する。
       const handles: ChannelHandle[] = [];
       const factory: ChannelFactory = async () => {
         const h = makeChannel();
@@ -37511,12 +40637,20 @@ describe('createAcpSessionBridge', () => {
       // gone from `byId` would also pass this assertion, but the
       // diff-review-time visibility of the `channelInfoForEntry` call
       // is the primary defense.
+      //
+      // 日本語
+      // チャネルの kill が発火したはず — `closeSession` が `channelInfoForEntry(entry)`（`entry.channel` に一致するチャネルを
+      // 返す）でエントリのチャネルを正しく特定し、L2163-2165 の「最後のセッションで kill」の分岐を起動したことの証明。
+      // エントリが `byId` から消えた後に `channelInfo` を捕捉するように戻した修正もこのアサーションを通ってしまうが、
+      // 差分レビュー時に `channelInfoForEntry` の呼び出しが目に見えることが主要な防御である。
+      // 【注意: 実装との差異】「L2163-2165」は分割前の bridge.ts の行番号と思われ、現在のファイル構成とは一致しない【推測】。
       expect(handles[0]?.killed).toBe(true);
       expect(bridge.sessionCount).toBe(0);
 
       await bridge.shutdown();
     });
 
+    // 【補足】killSession も、エントリごとのチャネル記帳を channelInfoForEntry で振り分けることを検証する（#4325 の対称ケース）。
     it('killSession routes per-entry channel bookkeeping via channelInfoForEntry (#4325 symmetric)', async () => {
       // Symmetric smoke guard for #4325 (wenshao review on this PR).
       // `killSession` received the same `channelInfo` →
@@ -37529,6 +40663,15 @@ describe('createAcpSessionBridge', () => {
       // smoke verifies the most-load-bearing behavior — kill fires
       // and tears down the channel — which would fail if a revert
       // captured a stale module-scoped `channelInfo`.
+      //
+      // 日本語
+      // #4325（この PR に対する wenshao のレビュー）の対称的なスモークガード。`killSession` は `closeSession` と同じ
+      // `channelInfo` → `channelInfoForEntry(entry)` の修正を `bridge.ts:3182` で受けた。上の closeSession のスモークは
+      // killSession のコード経路を通らないので、killSession だけを元に戻す将来のリファクタリングはそのテストを
+      // あっさり通ってしまう。同じ単一チャネルの注意点: チャネル重なりの競合自体はテスト専用のファクトリーフックなしでは
+      // 決定的にならない。このスモークは最も重要な振る舞い — kill が発火してチャネルを破棄すること — を確かめ、
+      // 古いモジュールスコープの `channelInfo` を捕捉するように戻すと失敗する。
+      // 【注意: 実装との差異】現在の bridge.ts は 36 行の薄い入口で、`bridge.ts:3182` という行参照は古い。killSession / closeSession の実装は session-control-plane.ts 側にある。
       const handles: ChannelHandle[] = [];
       const factory: ChannelFactory = async () => {
         const h = makeChannel();
@@ -37549,7 +40692,9 @@ describe('createAcpSessionBridge', () => {
     });
   });
 
+  // 【補足】updateSessionMetadata: セッションのメタデータ（タイトルなど）の更新のテスト群。手動の名前変更と自動生成タイトルの競合なども扱う。
   describe('updateSessionMetadata', () => {
+    // 【補足】初期タイトルの生成が遅れて完了しても、稼働中の手動の名前変更を維持することを検証する。
     it('keeps a live manual rename when the initial title completes late', async () => {
       const initialWrite = deferred<Record<string, unknown>>();
       const titleUpdates: unknown[] = [];
@@ -37622,6 +40767,7 @@ describe('createAcpSessionBridge', () => {
       }
     });
 
+    // 【補足】session_metadata_updated イベントを発行することを検証する。
     it('publishes session_metadata_updated event', async () => {
       const handles: Array<{ killed: boolean }> = [];
       const factory: ChannelFactory = async () => {
@@ -37658,6 +40804,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】プログラムによる名前変更には、自動（automatic）の出所を使うことを検証する。
     it('uses automatic provenance for programmatic renames', async () => {
       const titleUpdates: unknown[] = [];
       const bridge = makeBridge({
@@ -37704,6 +40851,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】空の displayName は、稼働中エントリだけをクリアするのではなく拒否することを検証する。
     it('rejects an empty displayName instead of clearing only the live entry', async () => {
       const bridge = makeBridge({
         channelFactory: async () => makeChannel().channel,
@@ -37724,6 +40872,9 @@ describe('createAcpSessionBridge', () => {
       // A clear is never persisted (the `sessionTitle` persist skips
       // falsy names), so accepting it would let the stale manual record
       // resurface through the session-list merge and the `/clear` carry.
+      //
+      // 日本語
+      // クリアは決して永続化されない（`sessionTitle` の永続化は偽値の名前を飛ばす）ので、それを受け入れると、古い手動の記録がセッション一覧のマージや `/clear` の引き継ぎを通じて再び表に出てしまう。
       expect(() =>
         bridge.updateSessionMetadata(session.sessionId, { displayName: '' }),
       ).toThrow(InvalidSessionMetadataError);
@@ -37746,6 +40897,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】楽観的更新は維持し、永続化の失敗は一般的な文言でログに出すことを検証する。
     it('keeps the optimistic update and logs a generic persistence failure', async () => {
       const stderrSpy = vi
         .spyOn(process.stderr, 'write')
@@ -37786,6 +40938,7 @@ describe('createAcpSessionBridge', () => {
       }
     });
 
+    // 【補足】制御文字を含む displayName を拒否することを検証する。
     it('rejects displayName values with control characters', async () => {
       const handles: Array<{ killed: boolean }> = [];
       const factory: ChannelFactory = async () => {
@@ -37806,6 +40959,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】PR の紐付けを保存し、概要に公開し、イベントを発行することを検証する。
     it('stores a pr binding, exposes it in summaries, and publishes an event', async () => {
       const handles: Array<{ killed: boolean }> = [];
       const factory: ChannelFactory = async () => {
@@ -37844,12 +40998,18 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】エントリの再作成後、返信とイベントに、シードされた紐付けの全履歴を含めることを検証する。
     it('publishes the full seeded binding history in the reply and event after an entry re-creation', async () => {
       // Daemon restart / close / archive-restore re-creates the entry with
       // an empty in-memory pr list; the serve layer re-hydrates it from the
       // persisted sidecar before binding, and both the reply and the
       // `session_metadata_updated` event must carry the full history, not
       // just the fresh binding.
+      //
+      // 日本語
+      // デーモンの再起動／クローズ／アーカイブからの復元は、メモリ上の PR 一覧が空のエントリを再作成する。serve 層は
+      // 紐付けの前に永続化されたサイドカーからそれを再水和し、返信と `session_metadata_updated` イベントの両方が、
+      // 新しい紐付けだけでなく全履歴を運ばなければならない。
       const bridge = makeBridge({
         channelFactory: async () => makeChannel().channel,
       });
@@ -37895,9 +41055,13 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】遅れて届いたシードより、このデーモン稼働期間中の紐付けを優先することを検証する。
     it('keeps this-daemon-lifetime bindings over a late seed', async () => {
       // Seeding is recovery for re-created entries only; once the entry
       // holds bindings from this daemon lifetime they are authoritative.
+      //
+      // 日本語
+      // シードは再作成されたエントリの回復専用である。エントリがこのデーモン稼働期間中の紐付けを持った時点で、それらが権威を持つ。
       const bridge = makeBridge({
         channelFactory: async () => makeChannel().channel,
       });
@@ -37915,11 +41079,17 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】setSessionPrs は、このデーモン稼働期間中の紐付けを置き換えることを検証する。
     it('replaces this-daemon-lifetime bindings on setSessionPrs', async () => {
       // The backfill cap trim evicts persisted bindings; the hydrated live
       // entry must follow the sidecar (unlike seed, which defers to
       // existing bindings) or the summary merge resurrects the evicted
       // numbers. Unknown session ids are no-ops, not throws.
+      //
+      // 日本語
+      // 過去分の補充（backfill）の上限による切り詰めは、永続化された紐付けを追い出す。再水和された稼働中エントリは
+      // サイドカーに従わなければならない（既存の紐付けに従うシードとは異なる）。さもないと概要のマージが追い出された番号を
+      // 復活させてしまう。未知のセッション ID は例外ではなく何もしない。
       const bridge = makeBridge({
         channelFactory: async () => makeChannel().channel,
       });
@@ -37957,6 +41127,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】PR の紐付けが追加されたら、stderr に監査記録を出すことを検証する。
     it('logs a stderr audit record when a pr binding is added', async () => {
       const stderrSpy = vi
         .spyOn(process.stderr, 'write')
@@ -37976,6 +41147,9 @@ describe('createAcpSessionBridge', () => {
         );
         // The audit line prints the id through JSON.stringify, which escapes
         // the backslashes of a Windows-spelled session id.
+        //
+        // 日本語
+        // 監査行は ID を JSON.stringify で出力するので、Windows 表記のセッション ID のバックスラッシュはエスケープされる。
         expect(stderrSpy).toHaveBeenCalledWith(
           expect.stringContaining(
             JSON.stringify(session.sessionId).slice(1, -1),
@@ -37991,6 +41165,7 @@ describe('createAcpSessionBridge', () => {
       }
     });
 
+    // 【補足】複数の紐付けを蓄積し、再度紐付けると番号が最新に移動することを検証する。
     it('accumulates multiple bindings and re-binding moves a number to latest', async () => {
       const bridge = makeBridge({
         channelFactory: async () => makeChannel().channel,
@@ -38018,6 +41193,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】同じ PR を再度紐付けても、再発行しないことを検証する。
     it('does not republish when the same pr is bound again', async () => {
       const bridge = makeBridge({
         channelFactory: async () => makeChannel().channel,
@@ -38048,10 +41224,15 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】同じ紐付けが新しい状態（state）で戻ってきたら再発行することを検証する。
     it('republishes when the same binding returns with a new state', async () => {
       // The same-binding early return must compare state too: the sidecar
       // write the caller makes after this returns would otherwise disagree
       // with the live entry, the event stream, and the response.
+      //
+      // 日本語
+      // 同一紐付けの早期 return は状態も比較しなければならない: さもないと、呼び出し元がこの戻りの後に行うサイドカーへの
+      // 書き込みが、稼働中エントリ・イベントストリーム・応答と食い違ってしまう。
       const bridge = makeBridge({
         channelFactory: async () => makeChannel().channel,
       });
@@ -38100,6 +41281,9 @@ describe('createAcpSessionBridge', () => {
       );
       // Both binds publish: subscribers must see the open->merged
       // transition, not only the final live entry.
+      //
+      // 日本語
+      // 両方の紐付けが発行される: 購読者は最終的な稼働中エントリだけでなく、open→merged の遷移を見なければならない。
       expect(prEvents).toHaveLength(2);
       expect(
         (prEvents[1]?.data as { prs: Array<{ state?: string }> }).prs?.[0]
@@ -38111,9 +41295,13 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】状態なしの再紐付けでは、既知の状態を保持することを検証する。
     it('preserves the known state on a stateless re-bind', async () => {
       // Mirrors the sidecar's `bound.state ?? known?.state`: SDK/ACP
       // clients omit state on re-bind, and the live entry must not reset.
+      //
+      // 日本語
+      // サイドカーの `bound.state ?? known?.state` に合わせている: SDK/ACP クライアントは再紐付け時に状態を省略するので、稼働中エントリをリセットしてはならない。
       const bridge = makeBridge({
         channelFactory: async () => makeChannel().channel,
       });
@@ -38148,10 +41336,14 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】別リポジトリへの再紐付けでは、状態を引き継がないことを検証する。
     it('does not carry state across a cross-repository re-bind', async () => {
       // Twin of the sidecar's url-gated carry: a same-numbered PR of
       // another repository is a different PR and must not inherit the
       // previous binding's state.
+      //
+      // 日本語
+      // サイドカーの URL 条件付きの引き継ぎの双子: 別リポジトリの同じ番号の PR は別の PR であり、以前の紐付けの状態を受け継いではならない。
       const bridge = makeBridge({
         channelFactory: async () => makeChannel().channel,
       });
@@ -38165,6 +41357,7 @@ describe('createAcpSessionBridge', () => {
         },
       });
       // The daemon-derived issue snapshot is repository-specific too.
+      // デーモンが導出した issue のスナップショットもリポジトリ固有である。
       bridge.setSessionPrs?.(session.sessionId, [
         {
           number: 9517,
@@ -38191,6 +41384,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】列挙値以外の PR 状態を拒否し、制約を明示することを検証する。
     it('rejects a pr state outside the enum and names the constraint', async () => {
       const bridge = makeBridge({
         channelFactory: async () => makeChannel().channel,
@@ -38199,6 +41393,9 @@ describe('createAcpSessionBridge', () => {
 
       // 'draft' is a likely mistake: gh reports it, but the sidecar and
       // the badge only know open/merged/closed.
+      //
+      // 日本語
+      // 'draft' はありがちな誤り: gh はそれを報告するが、サイドカーとバッジが知っているのは open/merged/closed だけである。
       expect(() =>
         bridge.updateSessionMetadata(session.sessionId, {
           pr: {
@@ -38213,6 +41410,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】seedSessionPrs を通じて状態が伝播することを検証する。
     it('propagates state through seedSessionPrs', async () => {
       const bridge = makeBridge({
         channelFactory: async () => makeChannel().channel,
@@ -38248,6 +41446,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】同じ PR の再紐付けでも、シードされた issue のスナップショットを保持することを検証する。
     it('keeps the seeded issue snapshot on a re-bind of the same pr', async () => {
       const bridge = makeBridge({
         channelFactory: async () => makeChannel().channel,
@@ -38260,6 +41459,9 @@ describe('createAcpSessionBridge', () => {
 
       // The client never binds issues; the daemon-derived snapshot survives
       // a re-bind that only carries a new state.
+      //
+      // 日本語
+      // クライアントは issue を紐付けない。デーモンが導出したスナップショットは、新しい状態だけを運ぶ再紐付けを生き延びる。
       bridge.updateSessionMetadata(session.sessionId, {
         pr: {
           number: 9500,
@@ -38281,6 +41483,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】紐付けでクライアントが渡した issue は取り除くことを検証する。
     it('drops client-supplied issues from a bind', async () => {
       const bridge = makeBridge({
         channelFactory: async () => makeChannel().channel,
@@ -38298,6 +41501,9 @@ describe('createAcpSessionBridge', () => {
 
       // The input type omits issues; a raw ACP/REST payload can still
       // carry them, and only the daemon sweep may write the snapshot.
+      //
+      // 日本語
+      // 入力の型は issues を省いているが、生の ACP/REST ペイロードはそれを運び得る。スナップショットを書き込めるのはデーモンの巡回処理（sweep）だけである。
       bridge.updateSessionMetadata(session.sessionId, {
         pr: {
           number: 9500,
@@ -38328,6 +41534,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】PR が紐付けられたら、カタログのリビジョンを進めることを検証する。
     it('bumps the catalog revision when a pr is bound', async () => {
       const bridge = makeBridge({
         channelFactory: async () => makeChannel().channel,
@@ -38341,6 +41548,7 @@ describe('createAcpSessionBridge', () => {
 
       expect(bridge.getSessionCatalogVersion().revision).toBe(before + 1);
       // Repeating the same binding must not bump again.
+      // 同じ紐付けを繰り返しても、再び進めてはならない。
       bridge.updateSessionMetadata(session.sessionId, {
         pr: { number: 9517, url: 'https://github.com/o/r/pull/9517' },
       });
@@ -38350,10 +41558,15 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】最新の状態だけが変わった場合も、再発行してカタログを進めることを検証する。
     it('republishes and bumps the catalog when only the latest state changes', async () => {
       // Live-state clients refetch only on catalog revision change; a
       // state-only re-bind short-circuited as "no change" strands the
       // stale badge state until unrelated catalog churn or a restart.
+      //
+      // 日本語
+      // 稼働状態のクライアントはカタログのリビジョンが変わったときにだけ再取得する。状態だけの再紐付けを「変更なし」と
+      // 短絡すると、無関係なカタログの変化や再起動まで、古いバッジの状態が取り残される。
       const bridge = makeBridge({
         channelFactory: async () => makeChannel().channel,
       });
@@ -38404,10 +41617,14 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】番号を別の URL に再紐付けする際、以前の状態を受け継がないことを検証する。
     it('does not inherit the prior state when re-binding a number to another URL', async () => {
       // The same number in another repository is another PR: inheriting
       // the old repo's terminal 'merged' would render the new repo's open
       // PR as merged permanently.
+      //
+      // 日本語
+      // 別リポジトリの同じ番号は別の PR である: 古いリポジトリの終端状態 'merged' を受け継ぐと、新しいリポジトリの open な PR が恒久的に merged と表示されてしまう。
       const bridge = makeBridge({
         channelFactory: async () => makeChannel().channel,
       });
@@ -38432,10 +41649,15 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】同じ PR の再紐付けは、新しい状態とともに最新へ移動させることを検証する。
     it('re-bind of the same PR moves it to latest with the new state', async () => {
       // A re-bind is a fresh binding event: the number moves to latest and
       // an omitted-then-supplied state applies; state-only refreshes go
       // through the sweep, which preserves order.
+      //
+      // 日本語
+      // 再紐付けは新たな紐付けイベントである: 番号は最新に移動し、省略後に指定された状態が適用される。状態だけの更新は
+      // 巡回処理を通り、そちらは順序を保持する。
       const bridge = makeBridge({
         channelFactory: async () => makeChannel().channel,
       });
@@ -38472,6 +41694,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】PR のメタデータイベントに、現在の displayName をエコーすることを検証する。
     it('echoes the current displayName on the pr metadata event', async () => {
       const bridge = makeBridge({
         channelFactory: async () => makeChannel().channel,
@@ -38500,6 +41723,9 @@ describe('createAcpSessionBridge', () => {
       );
       // SDK folds treat an absent displayName as "cleared", so the pr event
       // must echo the current name instead of blanking the title.
+      //
+      // 日本語
+      // SDK の畳み込み処理は displayName の欠落を「クリアされた」とみなすので、PR のイベントはタイトルを空にせず、現在の名前をエコーしなければならない。
       expect((prEvent?.data as { displayName?: string }).displayName).toBe(
         'My Session',
       );
@@ -38509,6 +41735,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】紐付け一覧を MAX_SESSION_PRS で上限し、最も古いものを落とすことを検証する。
     it('caps the binding list at MAX_SESSION_PRS, dropping the oldest', async () => {
       const bridge = makeBridge({
         channelFactory: async () => makeChannel().channel,
@@ -38530,6 +41757,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】稼働中の一覧を、権威ある永続化済み一覧に整合させることを検証する。
     it('reconciles the live list to the authoritative persisted list', async () => {
       // The sidecar cap evicts by provenance authority (the created
       // binding at the head survives, the oldest REVIEW goes) while the
@@ -38538,6 +41766,12 @@ describe('createAcpSessionBridge', () => {
       // metadata routes reconcile the live entry to the persisted list
       // after upsert — without that, every later event and rename
       // response serves the diverged list until daemon restart.
+      //
+      // 日本語
+      // サイドカーの上限は出所の権威で追い出す（先頭の created の紐付けは残り、最も古い REVIEW が去る）一方、上の
+      // ブリッジのマージは位置で上限をかける（先頭が去る）。11 個の番号が溜まると、2 つのストアは「異なる」エントリを
+      // 追い出す。メタデータのルートは upsert の後に稼働中エントリを永続化済み一覧に整合させる — それがないと、
+      // 以降のすべてのイベントと名前変更の応答が、デーモンの再起動まで食い違った一覧を返してしまう。
       const bridge = makeBridge({
         channelFactory: async () => makeChannel().channel,
       });
@@ -38549,9 +41783,15 @@ describe('createAcpSessionBridge', () => {
       // so on Windows the filename carries a drive colon and separators and
       // the sidecar's `mkdir(dirname)` fails with ENOENT. Production paths
       // come from sessionService and key off the persisted UUID instead.
+      //
+      // 日本語
+      // `${session.sessionId}.pr.json` ではない: ブリッジの ID は `sess:<cwd>` なので、Windows ではファイル名にドライブの
+      // コロンと区切り文字が入り、サイドカーの `mkdir(dirname)` が ENOENT で失敗する。本番のパスは sessionService から
+      // 来ており、代わりに永続化された UUID をキーにしている。
       const sidecarPath = path.join(dir, 'session.pr.json');
       try {
         // The finding's shape: the created PR at position 0, nine reviews.
+        // 指摘の形: 位置 0 に created の PR、レビューが 9 つ。
         const seeded: SessionPr[] = [
           {
             number: 1,
@@ -38574,6 +41814,9 @@ describe('createAcpSessionBridge', () => {
         });
         // The authority-ranked cap keeps the created #1 and evicts the
         // oldest review (#2).
+        //
+        // 日本語
+        // 権威順の上限は created の #1 を残し、最も古いレビュー（#2）を追い出す。
         expect(persisted.map((p) => p.number)).toEqual([
           1, 3, 4, 5, 6, 7, 8, 9, 10, 11,
         ]);
@@ -38589,10 +41832,12 @@ describe('createAcpSessionBridge', () => {
           pr: { number: 11, url: 'https://github.com/o/r/pull/11' },
         });
         // The positional bridge merge evicted #1 — the stores diverged…
+        // 位置によるブリッジのマージは #1 を追い出した — ストアが食い違った…
         expect(
           bridge.getSessionSummary(session.sessionId).prs?.map((p) => p.number),
         ).toEqual([2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
         // …until the route reconciles the entry to the persisted list.
+        // …ルートがエントリを永続化済み一覧に整合させるまでは。
         const reconciled = persisted.map(({ number, url, state, source }) => ({
           number,
           url,
@@ -38612,6 +41857,11 @@ describe('createAcpSessionBridge', () => {
         // authoritative list and advance the catalog so revision-gated
         // refetchers re-trigger — silence here left event consumers on
         // the wrong list until unrelated churn.
+        //
+        // 日本語
+        // 変更自体のイベントは食い違った一覧で送出された。整合処理は権威ある一覧を運ぶ修正イベントを発行し、リビジョンで
+        // 制御される再取得側が再発動するようカタログを進めなければならない — ここで黙っていると、イベントの消費者は
+        // 無関係な変化が起きるまで誤った一覧のままになっていた。
         await new Promise((r) => setImmediate(r));
         const prEvents = events.filter(
           (e) =>
@@ -38630,6 +41880,9 @@ describe('createAcpSessionBridge', () => {
         );
         // Reconciling to a list the live entry already matches is a no-op:
         // no event, no revision bump.
+        //
+        // 日本語
+        // 稼働中エントリが既に一致している一覧への整合は何もしない: イベントも、リビジョンの前進もない。
         const eventCount = events.length;
         bridge.setSessionPrs?.(session.sessionId, persisted);
         await new Promise((r) => setImmediate(r));
@@ -38646,6 +41899,7 @@ describe('createAcpSessionBridge', () => {
       }
     });
 
+    // 【補足】組み合わせた PR が不正なら、displayName も適用しないことを検証する。
     it('does not apply displayName when the combined pr is invalid', async () => {
       const bridge = makeBridge({
         channelFactory: async () => makeChannel().channel,
@@ -38666,10 +41920,15 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】組み合わせた displayName が不正なら、PR の紐付けも適用しないことを検証する。
     it('does not apply the pr binding when the combined displayName is invalid', async () => {
       // Mirror of the invalid-pr case: the validate-everything-first rule
       // must protect both directions — a reorder regression would persist,
       // publish, and catalog-bump a binding for a rejected request.
+      //
+      // 日本語
+      // 不正な PR のケースの鏡像: 「まずすべてを検証する」規則は両方向を守らなければならない — 順序を入れ替える退行が
+      // あると、拒否された要求の紐付けを永続化し、発行し、カタログを進めてしまう。
       const bridge = makeBridge({
         channelFactory: async () => makeChannel().channel,
       });
@@ -38687,6 +41946,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】不正な PR（整数でない番号、制御文字を含む URL、長すぎる URL）を拒否することを表形式で検証する。
     it.each([
       [
         'non-integer number',
@@ -38698,6 +41958,7 @@ describe('createAcpSessionBridge', () => {
       [
         'url with a control character',
         // \n in the url would forge a second line in the stderr audit log.
+        // URL 中の \n は、stderr の監査ログに 2 行目を偽造してしまう。
         { number: 1, url: 'https://github.com/o/r/pull/1\nforged' },
       ],
       [
@@ -38721,6 +41982,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】未知のセッションに対して SessionNotFoundError を投げることを検証する。
     it('throws SessionNotFoundError for unknown session', () => {
       const bridge = makeBridge();
       expect(() =>
@@ -38731,7 +41993,9 @@ describe('createAcpSessionBridge', () => {
     });
   });
 
+  // 【補足】拡張された listWorkspaceSessions: 一覧の各セッションに、ターンエラー・実行中プロンプトの状態・作成日時・メタデータを含めることのテスト群。
   describe('enriched listWorkspaceSessions', () => {
+    // 【補足】ターンエラーを、次のプロンプトが始まるまで保持することを検証する。
     it('retains a turn error until the next prompt begins', async () => {
       let promptCount = 0;
       let releaseSecondPrompt: ((value: PromptResponse) => void) | undefined;
@@ -38793,6 +42057,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】既存セッションへのアタッチ時に、実行中プロンプトの状態を報告することを検証する。
     it('reports active prompt state when attaching to an existing session', async () => {
       let finishPrompt: ((value: PromptResponse) => void) | undefined;
       const bridge = makeBridge({
@@ -38823,6 +42088,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】createdAt とメタデータのフィールドを含めることを検証する。
     it('includes createdAt and metadata fields', async () => {
       const handles: Array<{ killed: boolean }> = [];
       const factory: ChannelFactory = async () => {
@@ -38846,7 +42112,9 @@ describe('createAcpSessionBridge', () => {
     });
   });
 
+  // 【補足】publishWorkspaceEvent と knownClientIds: ワークスペース全体へのイベント配信と、全セッションのクライアント ID 集合の取得のテスト群。
   describe('publishWorkspaceEvent + knownClientIds (issue #4175 PR 16)', () => {
+    // 【補足】ワークスペースイベントを、すべての稼働中セッションのバスへファンアウトすることを検証する。
     it('fans out a workspace event onto every active session bus', async () => {
       const factory: ChannelFactory = async () => makeChannel().channel;
       const bridge = makeBridge({ channelFactory: factory });
@@ -38878,6 +42146,7 @@ describe('createAcpSessionBridge', () => {
         collect(b.sessionId, bFrames, ctrl.signal),
       ]);
       // Yield once so the subscribe handlers register.
+      // 購読ハンドラーが登録されるよう 1 回 yield する。
       await new Promise((resolve) => setImmediate(resolve));
 
       bridge.publishWorkspaceEvent({
@@ -38891,6 +42160,7 @@ describe('createAcpSessionBridge', () => {
       });
 
       // Yield so the bus's async push reaches both subscribers.
+      // バスの非同期の push が両方の購読者に届くよう yield する。
       await new Promise((resolve) => setImmediate(resolve));
 
       expect(aFrames.some((f) => f.type === 'memory_changed')).toBe(true);
@@ -38901,6 +42171,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】アタッチしているクライアントがいなければ、空の knownClientIds 集合を返すことを検証する。
     it('returns an empty knownClientIds set when no clients are attached', async () => {
       const factory: ChannelFactory = async () => makeChannel().channel;
       const bridge = makeBridge({ channelFactory: factory });
@@ -38910,6 +42181,7 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】knownClientIds() がセッションをまたいでクライアント ID を集約することを検証する。
     it('aggregates clientIds across sessions in knownClientIds()', async () => {
       const factory: ChannelFactory = async () => makeChannel().channel;
       const bridge = makeBridge({ channelFactory: factory });
@@ -38931,6 +42203,10 @@ describe('createAcpSessionBridge', () => {
       // affect future calls. The interface returns
       // `ReadonlySet<string>` so cast through `Set<string>` to attempt
       // a mutation; the live registry must stay intact.
+      //
+      // 日本語
+      // スナップショットの意味論: 返された Set を変更しても、以降の呼び出しに影響してはならない。インターフェースは
+      // `ReadonlySet<string>` を返すので、変更を試みるために `Set<string>` へキャストする。稼働中のレジストリは無傷のままでなければならない。
       (ids as Set<string>).delete(a.clientId!);
       const fresh = bridge.knownClientIds();
       expect(fresh.size).toBe(2);
@@ -38948,17 +42224,27 @@ describe('createAcpSessionBridge', () => {
 //   - `bridge.permissionPolicy` accessor wired through the mediator
 //   - F3 BridgeOptions validation (positive-integer quorum)
 // ============================================================
+//
+// 日本語
+// F3 Commit 8 — 複数クライアントの権限仲介役（permission mediator）のブリッジレベルの統合テスト。仲介役の
+// ユニットテストは戦略のロジックをカバーしている（`permissionMediator.test.ts` の 35 テスト）。こちらは
+// HTTP ブリッジの表面を具体的に検証する:
+//   - 仲介役を通じて配線された `bridge.permissionPolicy` アクセサー
+//   - F3 の BridgeOptions の検証（正の整数の定足数（quorum））
 describe('createAcpSessionBridge — F3 multi-client permission coordination', () => {
+  // 【補足】既定のポリシー（first-responder）が bridge.permissionPolicy から公開されることを検証する。
   it('exposes the active permission policy through bridge.permissionPolicy (default first-responder)', () => {
     const bridge = makeBridge({});
     expect(bridge.permissionPolicy).toBe('first-responder');
   });
 
+  // 【補足】BridgeOptions.permissionPolicy を設定すると、それが反映されることを検証する。
   it('reflects the configured policy when BridgeOptions.permissionPolicy is set', () => {
     const bridge = makeBridge({ permissionPolicy: 'consensus' });
     expect(bridge.permissionPolicy).toBe('consensus');
   });
 
+  // 【補足】正の整数でない permissionConsensusQuorum に対して例外を投げることを検証する。
   it('throws on non-positive-integer permissionConsensusQuorum', () => {
     expect(() =>
       makeBridge({
@@ -38979,6 +42265,9 @@ describe('createAcpSessionBridge — F3 multi-client permission coordination', (
 // BridgeOptions.onDiagnosticLine — verify the tee callback
 // receives writeServeDebugLine output when QWEN_SERVE_DEBUG=1.
 // ============================================================
+//
+// 日本語
+// BridgeOptions.onDiagnosticLine — QWEN_SERVE_DEBUG=1 のとき、分岐（tee）コールバックが writeServeDebugLine の出力を受け取ることを確かめる。
 describe('onDiagnosticLine', () => {
   const originalDebug = process.env['QWEN_SERVE_DEBUG'];
   afterEach(() => {
@@ -38986,11 +42275,13 @@ describe('onDiagnosticLine', () => {
     else process.env['QWEN_SERVE_DEBUG'] = originalDebug;
   });
 
+  // 【補足】QWEN_SERVE_DEBUG=1 のとき、コールバックが writeServeDebugLine の出力を受け取ることを検証する。
   it('receives writeServeDebugLine output when QWEN_SERVE_DEBUG=1', async () => {
     process.env['QWEN_SERVE_DEBUG'] = '1';
     const captured: Array<{ line: string; level?: string }> = [];
 
     // Thread scope → two distinct sessions sharing one channel.
+    // thread スコープ → 1 つのチャネルを共有する 2 つの別々のセッション。
     let capturedConn: InstanceType<typeof AgentSideConnection> | undefined;
     const factory: ChannelFactory = async () => {
       const { clientStream, agentStream } = createInMemoryChannel();
@@ -39019,6 +42310,7 @@ describe('onDiagnosticLine', () => {
     expect(sessionA.sessionId).not.toBe(sessionB.sessionId);
 
     // Issue a permission request on session A via the agent side.
+    // エージェント側からセッション A で権限要求を発行する。
     const subAbort = new AbortController();
     const iter = bridge.subscribeEvents(sessionA.sessionId, {
       signal: subAbort.signal,
@@ -39026,6 +42318,9 @@ describe('onDiagnosticLine', () => {
 
     // Fire requestPermission from the agent side (same pattern as
     // setupForPermission in the permission_request tests above).
+    //
+    // 日本語
+    // エージェント側から requestPermission を発射する（上の permission_request テストの setupForPermission と同じパターン）。
     void (
       capturedConn as unknown as {
         requestPermission(p: unknown): Promise<unknown>;
@@ -39040,6 +42335,7 @@ describe('onDiagnosticLine', () => {
     });
 
     // Read the permission_request event to get the requestId.
+    // permission_request イベントを読んで requestId を得る。
     const it2 = iter[Symbol.asyncIterator]();
     const next = await it2.next();
     expect(next.done).toBe(false);
@@ -39047,6 +42343,10 @@ describe('onDiagnosticLine', () => {
 
     // Vote using session B's sessionId → cross-session rejection path
     // which triggers teeServeDebugLine (bridge.ts line ~2253).
+    //
+    // 日本語
+    // セッション B の sessionId で投票する → セッションをまたいだ拒否の経路で、teeServeDebugLine を発動させる（bridge.ts の 2253 行目付近）。
+    // 【注意: 実装との差異】`bridge.ts line ~2253` は分割前の行参照で、現在の bridge.ts（36 行）には該当しない。
     const accepted = bridge.respondToSessionPermission(
       sessionB.sessionId,
       payload.requestId,
@@ -39055,6 +42355,7 @@ describe('onDiagnosticLine', () => {
     expect(accepted).toBe(false);
 
     // Verify the onDiagnosticLine callback received the debug line.
+    // onDiagnosticLine のコールバックがデバッグ行を受け取ったことを確かめる。
     expect(captured.some((e) => e.line.includes('qwen serve debug: '))).toBe(
       true,
     );
@@ -39069,6 +42370,7 @@ describe('onDiagnosticLine', () => {
     await bridge.shutdown();
   });
 
+  // 【補足】QWEN_SERVE_DEBUG がオフのときは、コールバックを呼ばないことを検証する。
   it('does not invoke callback when QWEN_SERVE_DEBUG is off', async () => {
     delete process.env['QWEN_SERVE_DEBUG'];
     const captured: Array<{ line: string; level?: string }> = [];
@@ -39122,11 +42424,13 @@ describe('onDiagnosticLine', () => {
     const payload = next.value!.data as { requestId: string };
 
     // Same cross-session vote — but QWEN_SERVE_DEBUG is off.
+    // 同じセッションをまたいだ投票 — ただし QWEN_SERVE_DEBUG はオフ。
     bridge.respondToSessionPermission(sessionB.sessionId, payload.requestId, {
       outcome: { outcome: 'cancelled' },
     });
 
     // Callback must NOT have been invoked.
+    // コールバックは呼ばれていては「ならない」。
     expect(captured).toHaveLength(0);
 
     subAbort.abort();
@@ -39134,11 +42438,16 @@ describe('onDiagnosticLine', () => {
   });
 });
 
+// 【補足】extractErrorMessage: さまざまな形のエラー（Error、JSON-RPC エラーオブジェクト、文字列、null など）から、
+// ユーザーに見せるメッセージ文字列を取り出すユーティリティのテスト群。data.details / data.message /
+// data.error.message の優先順位と、空文字列時のフォールバックを検証する。
 describe('extractErrorMessage', () => {
+  // 【補足】Error インスタンスから message を取り出すことを検証する。
   it('extracts message from Error instance', () => {
     expect(extractErrorMessage(new Error('boom'))).toBe('boom');
   });
 
+  // 【補足】JSON-RPC エラーオブジェクトから details を取り出すことを検証する。
   it('extracts details from JSON-RPC error object', () => {
     expect(
       extractErrorMessage({
@@ -39149,6 +42458,7 @@ describe('extractErrorMessage', () => {
     ).toBe('session not found');
   });
 
+  // 【補足】JSON-RPC エラーの data からプロバイダーのメッセージを取り出すことを検証する。
   it('extracts provider messages from JSON-RPC error data', () => {
     expect(
       extractErrorMessage({
@@ -39162,9 +42472,13 @@ describe('extractErrorMessage', () => {
     ).toBe('<503> model serving is throttled');
   });
 
+  // 【補足】data.error.message に入れ子になったプロバイダーのメッセージを取り出すことを検証する。
   it('extracts nested provider messages from data.error.message', () => {
     // Shape the ACP SDK produces when the agent throws an error whose
     // message is a JSON string: internalError(JSON.parse(message)).
+    //
+    // 日本語
+    // メッセージが JSON 文字列であるエラーをエージェントが投げたときに、ACP SDK が生成する形: internalError(JSON.parse(message))。
     expect(
       extractErrorMessage(
         new RequestError(-32603, 'Internal error', {
@@ -39178,6 +42492,7 @@ describe('extractErrorMessage', () => {
     ).toBe('The engine is currently overloaded, please try again later');
   });
 
+  // 【補足】JSON-RPC エラーの data にある文字列の data.error を取り出すことを検証する。
   it('extracts string data.error from JSON-RPC error data', () => {
     expect(
       extractErrorMessage({
@@ -39188,6 +42503,7 @@ describe('extractErrorMessage', () => {
     ).toBe('plain string detail');
   });
 
+  // 【補足】入れ子の data.error.message より、トップレベルの data.details を優先することを検証する。
   it('prefers top-level data.details over nested data.error.message', () => {
     expect(
       extractErrorMessage({
@@ -39198,6 +42514,7 @@ describe('extractErrorMessage', () => {
     ).toBe('top');
   });
 
+  // 【補足】入れ子の data.error.message より、トップレベルの data.message を優先することを検証する。
   it('prefers top-level data.message over nested data.error.message', () => {
     expect(
       extractErrorMessage({
@@ -39208,6 +42525,7 @@ describe('extractErrorMessage', () => {
     ).toBe('top');
   });
 
+  // 【補足】data.error に使える文字列がない場合は message にフォールバックすることを検証する。
   it('falls back to message when data.error has no usable string', () => {
     expect(
       extractErrorMessage(
@@ -39218,6 +42536,7 @@ describe('extractErrorMessage', () => {
     ).toBe('Internal error');
   });
 
+  // 【補足】data.error が空文字列の場合は message にフォールバックすることを検証する。
   it('falls back to message when data.error is an empty string', () => {
     expect(
       extractErrorMessage(
@@ -39226,6 +42545,7 @@ describe('extractErrorMessage', () => {
     ).toBe('Internal error');
   });
 
+  // 【補足】data.error.message が空文字列の場合は message にフォールバックすることを検証する。
   it('falls back to message when data.error.message is an empty string', () => {
     expect(
       extractErrorMessage(
@@ -39236,6 +42556,7 @@ describe('extractErrorMessage', () => {
     ).toBe('Internal error');
   });
 
+  // 【補足】JSON-RPC の data を持つ Error のサブクラスから details を取り出すことを検証する。
   it('extracts details from Error subclasses with JSON-RPC data', () => {
     expect(
       extractErrorMessage(
@@ -39246,6 +42567,7 @@ describe('extractErrorMessage', () => {
     ).toBe('session not found');
   });
 
+  // 【補足】JSON-RPC の data を持つ Error のサブクラスから文字列の data を取り出すことを検証する。
   it('extracts string data from Error subclasses with JSON-RPC data', () => {
     expect(
       extractErrorMessage(
@@ -39254,6 +42576,7 @@ describe('extractErrorMessage', () => {
     ).toBe('session not found');
   });
 
+  // 【補足】JSON-RPC エラーオブジェクトから文字列の data を取り出すことを検証する。
   it('extracts string data from JSON-RPC error object', () => {
     expect(
       extractErrorMessage({
@@ -39264,12 +42587,14 @@ describe('extractErrorMessage', () => {
     ).toBe('session not found');
   });
 
+  // 【補足】data.details がない場合は message にフォールバックすることを検証する。
   it('falls back to message when data.details is missing', () => {
     expect(
       extractErrorMessage({ code: -32600, message: 'Invalid Request' }),
     ).toBe('Invalid Request');
   });
 
+  // 【補足】data.details が空文字列の場合は message にフォールバックすることを検証する。
   it('falls back to message when data.details is empty string', () => {
     expect(
       extractErrorMessage({
@@ -39280,56 +42605,70 @@ describe('extractErrorMessage', () => {
     ).toBe('Internal error');
   });
 
+  // 【補足】文字列はそのまま返すことを検証する。
   it('converts string to itself', () => {
     expect(extractErrorMessage('plain string')).toBe('plain string');
   });
 
+  // 【補足】null は String() で変換することを検証する。
   it('converts null via String()', () => {
     expect(extractErrorMessage(null)).toBe('null');
   });
 
+  // 【補足】undefined は String() で変換することを検証する。
   it('converts undefined via String()', () => {
     expect(extractErrorMessage(undefined)).toBe('undefined');
   });
 
+  // 【補足】message プロパティを持つ素のオブジェクトから message を取り出すことを検証する。
   it('extracts message from plain object with message property', () => {
     expect(extractErrorMessage({ message: 'custom error' })).toBe(
       'custom error',
     );
   });
 
+  // 【補足】message を持たないオブジェクトは String() で変換することを検証する。
   it('converts object without message via String()', () => {
     expect(extractErrorMessage({ foo: 'bar' })).toBe('[object Object]');
   });
 });
 
+// 【補足】extractErrorCode: エラーオブジェクトの code を文字列として取り出すユーティリティのテスト群。
 describe('extractErrorCode', () => {
+  // 【補足】文字列の code はそのまま返すことを検証する。
   it('returns string code as-is', () => {
     expect(extractErrorCode({ code: 'NETWORK_ERROR' })).toBe('NETWORK_ERROR');
   });
 
+  // 【補足】数値の code は文字列に変換することを検証する。
   it('converts numeric code to string', () => {
     expect(extractErrorCode({ code: -32603 })).toBe('-32603');
   });
 
+  // 【補足】オブジェクトでなければ undefined を返すことを検証する。
   it('returns undefined for non-object', () => {
     expect(extractErrorCode('not an object')).toBeUndefined();
   });
 
+  // 【補足】null なら undefined を返すことを検証する。
   it('returns undefined for null', () => {
     expect(extractErrorCode(null)).toBeUndefined();
   });
 
+  // 【補足】code がなければ undefined を返すことを検証する。
   it('returns undefined when code is missing', () => {
     expect(extractErrorCode({ message: 'no code' })).toBeUndefined();
   });
 
+  // 【補足】code が文字列でも数値でもなければ undefined を返すことを検証する。
   it('returns undefined when code is not string or number', () => {
     expect(extractErrorCode({ code: true })).toBeUndefined();
   });
 });
 
+// 【補足】classifyTurnErrorKind: ターンエラーを種類（errorKind）に分類する関数のテスト群。
 describe('classifyTurnErrorKind', () => {
+  // 【補足】素の terminated エラーを、モデルのストリーム中断として分類することを検証する。
   it('classifies bare terminated errors as model stream interruptions', () => {
     expect(classifyTurnErrorKind('terminated')).toBe(
       'model_stream_interrupted',
@@ -39342,6 +42681,7 @@ describe('classifyTurnErrorKind', () => {
     );
   });
 
+  // 【補足】無関係なターンエラーは分類しない（undefined のまま）ことを検証する。
   it('leaves unrelated turn errors unclassified', () => {
     expect(classifyTurnErrorKind('API rate limit exceeded')).toBeUndefined();
   });
@@ -39350,9 +42690,18 @@ describe('classifyTurnErrorKind', () => {
 // ---------------------------------------------------------------------------
 // §2.3 side-channel state layer: publish helpers + reconciliation + snapshot
 // ---------------------------------------------------------------------------
+//
+// 日本語
+// §2.3 サイドチャネルの状態層: 発行ヘルパー + 整合（reconciliation）+ スナップショット
+// 【補足】「サイドチャネルの状態」とは、会話本体とは別に、現在のモデル・承認モードなどの最新状態をブリッジが
+// キャッシュし、イベント発行や後から接続したクライアントへのスナップショット提供に使う仕組みのこと。
 
+// 【補足】サイドチャネル状態層（#4511）のテスト群。現在のモデル／承認モードのキャッシュと世代管理、
+// 子プロセス内での変更通知の昇格、アタッチ時のスナップショット、往復後の整合を検証する。
 describe('createHttpAcpBridge — side-channel state layer (#4511)', () => {
+  // 【補足】発行ヘルパーがキャッシュと世代（generation）を更新することのテスト群。
   describe('publish helpers cache + generation', () => {
+    // 【補足】publishModelSwitched がキャッシュを更新し、model_switched を発行することを検証する。
     it('publishModelSwitched updates cache and publishes model_switched', async () => {
       const factory: ChannelFactory = async () => {
         const { clientStream, agentStream } = createInMemoryChannel();
@@ -39400,6 +42749,7 @@ describe('createHttpAcpBridge — side-channel state layer (#4511)', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】publishModelSwitched が実行中の promptId を記録することを検証する。
     it('publishModelSwitched stamps the active promptId', async () => {
       let releasePrompt: (() => void) | undefined;
       const factory: ChannelFactory = async () => {
@@ -39477,6 +42827,7 @@ describe('createHttpAcpBridge — side-channel state layer (#4511)', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】setSessionApprovalMode で publishApprovalModeChanged が approval_mode_changed を発行することを検証する。
     it('publishApprovalModeChanged publishes approval_mode_changed on setSessionApprovalMode', async () => {
       const factory: ChannelFactory = async () => {
         const { clientStream, agentStream } = createInMemoryChannel();
@@ -39525,6 +42876,7 @@ describe('createHttpAcpBridge — side-channel state layer (#4511)', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】publishApprovalModeChanged が実行中の promptId を記録することを検証する。
     it('publishApprovalModeChanged stamps the active promptId', async () => {
       let releasePrompt: (() => void) | undefined;
       const factory: ChannelFactory = async () => {
@@ -39603,7 +42955,10 @@ describe('createHttpAcpBridge — side-channel state layer (#4511)', () => {
     });
   });
 
+  // 【補足】拡張通知 — セッション内のモード更新（A2）: 子プロセス内で承認モードが変わったときの current_mode_update を
+  // approval_mode_changed に昇格させる処理のテスト群。旧来の IDE 連携向け session_update の二重発行の制御も含む。
   describe('extNotification — in-session mode update (A2)', () => {
+    // 【補足】ブリッジの往復が実行中でなければ、current_mode_update を approval_mode_changed に昇格させることを検証する。
     it('promotes current_mode_update to approval_mode_changed when no bridge roundtrip is in flight', async () => {
       let capturedConn: AgentSideConnection | undefined;
       const factory: ChannelFactory = async () => {
@@ -39644,6 +42999,7 @@ describe('createHttpAcpBridge — side-channel state layer (#4511)', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】ブリッジの承認モード往復の実行中は、current_mode_update を抑止することを検証する。
     it('suppresses current_mode_update while a bridge approval-mode roundtrip is in flight', async () => {
       let releaseMode: (() => void) | undefined;
       let capturedConn: AgentSideConnection | undefined;
@@ -39705,11 +43061,15 @@ describe('createHttpAcpBridge — side-channel state layer (#4511)', () => {
       }
       // Only the bridge's own approval_mode_changed (yolo) — the suppressed
       // 'auto' notification did NOT produce a second event.
+      //
+      // 日本語
+      // ブリッジ自身の approval_mode_changed（yolo）だけ — 抑止された 'auto' の通知は 2 つ目のイベントを生まなかった。
       expect(seen.filter((t) => t === 'approval_mode_changed')).toHaveLength(1);
       abort.abort();
       await bridge.shutdown();
     });
 
+    // 【補足】不正な形式の mode-update パラメーターを、例外を投げずに破棄することを検証する。
     it('drops malformed mode-update params without throwing', async () => {
       let capturedConn: AgentSideConnection | undefined;
       const factory: ChannelFactory = async () => {
@@ -39734,11 +43094,13 @@ describe('createHttpAcpBridge — side-channel state layer (#4511)', () => {
       });
 
       // Missing currentModeId
+      // currentModeId の欠落
       void capturedConn!.extNotification('qwen/notify/session/mode-update', {
         v: 1,
         sessionId: session.sessionId,
       });
       // Non-string currentModeId
+      // 文字列でない currentModeId
       void capturedConn!.extNotification('qwen/notify/session/mode-update', {
         v: 1,
         sessionId: session.sessionId,
@@ -39748,6 +43110,9 @@ describe('createHttpAcpBridge — side-channel state layer (#4511)', () => {
 
       // No events should have been produced (no approval_mode_changed).
       // Send a known good one to break the iterator.
+      //
+      // 日本語
+      // イベントは生成されていないはず（approval_mode_changed なし）。イテレーターを抜けるために、既知の正しいものを 1 つ送る。
       void capturedConn!.extNotification('qwen/notify/session/model-update', {
         v: 1,
         sessionId: session.sessionId,
@@ -39764,10 +43129,15 @@ describe('createHttpAcpBridge — side-channel state layer (#4511)', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】未知のモード ID を持つ current_mode_update を破棄することを検証する（列挙値のガード）。
     it('drops a current_mode_update with an unknown mode id (enum guard)', async () => {
       // The agent can reach this receive path without `Session.setMode`'s
       // enum validation, so a bogus mode id must be dropped here before it
       // fans out to SSE clients / the SDK reducer's state.approvalMode.
+      //
+      // 日本語
+      // エージェントは `Session.setMode` の列挙値検証を通らずにこの受信経路に到達し得るので、でたらめなモード ID は、
+      // SSE クライアントや SDK リデューサーの state.approvalMode にファンアウトされる前に、ここで捨てなければならない。
       let capturedConn: AgentSideConnection | undefined;
       const factory: ChannelFactory = async () => {
         const { clientStream, agentStream } = createInMemoryChannel();
@@ -39791,6 +43161,7 @@ describe('createHttpAcpBridge — side-channel state layer (#4511)', () => {
       });
 
       // Well-formed string, but not a known approval mode.
+      // 形式としては正しい文字列だが、既知の承認モードではない。
       void capturedConn!.extNotification('qwen/notify/session/mode-update', {
         v: 1,
         sessionId: session.sessionId,
@@ -39800,6 +43171,9 @@ describe('createHttpAcpBridge — side-channel state layer (#4511)', () => {
 
       // A known good model-update breaks the iterator; the bogus mode must
       // not have produced an approval_mode_changed (or a legacy dual-emit).
+      //
+      // 日本語
+      // 既知の正しい model-update がイテレーターを抜けさせる。でたらめなモードは approval_mode_changed（や旧来の二重発行）を生んでいてはならない。
       void capturedConn!.extNotification('qwen/notify/session/model-update', {
         v: 1,
         sessionId: session.sessionId,
@@ -39817,10 +43191,15 @@ describe('createHttpAcpBridge — side-channel state layer (#4511)', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】setMode 経路（legacyFrameSent なし）では、旧来の session_update も二重発行することを検証する。
     it('dual-emits a legacy session_update on the setMode path (no legacyFrameSent)', async () => {
       // The ACP `session/set_mode` path has no `sendUpdate`, so the demux
       // owns the IDE-companion compat frame: one approval_mode_changed plus
       // one legacy session_update{current_mode_update}.
+      //
+      // 日本語
+      // ACP の `session/set_mode` 経路には `sendUpdate` がないので、振り分け処理（demux）が IDE 連携（companion）互換の
+      // フレームを担う: approval_mode_changed を 1 つと、旧来の session_update{current_mode_update} を 1 つ。
       let capturedConn: AgentSideConnection | undefined;
       const factory: ChannelFactory = async () => {
         const { clientStream, agentStream } = createInMemoryChannel();
@@ -39860,6 +43239,9 @@ describe('createHttpAcpBridge — side-channel state layer (#4511)', () => {
       ]);
       // Canonical ACP-nested shape so the companion's standard
       // data.update.sessionUpdate switch recognises it.
+      //
+      // 日本語
+      // 連携側の標準的な data.update.sessionUpdate の switch が認識できるよう、正規の ACP の入れ子の形にする。
       const update = (
         collected[1]?.data as {
           update?: { sessionUpdate?: string; currentModeId?: string };
@@ -39871,12 +43253,18 @@ describe('createHttpAcpBridge — side-channel state layer (#4511)', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】legacyFrameSent が true（exit_plan_mode 経路）のときは、旧来の二重発行を抑止することを検証する。
     it('suppresses the legacy dual-emit when legacyFrameSent is true (exit_plan_mode path)', async () => {
       // `Session.sendCurrentModeUpdateNotification` already published the
       // legacy session_update via `sendUpdate` before this extNotification,
       // so the demux must promote to approval_mode_changed only — emitting
       // its own dual-emit would deliver the legacy frame to the companion
       // twice for one mode change.
+      //
+      // 日本語
+      // `Session.sendCurrentModeUpdateNotification` は、この extNotification より前に `sendUpdate` で旧来の session_update を
+      // 既に発行しているので、振り分け処理は approval_mode_changed への昇格だけを行わなければならない — 自身でも二重発行すると、
+      // 1 回のモード変更で旧来のフレームが連携側に 2 回届いてしまう。
       let capturedConn: AgentSideConnection | undefined;
       const factory: ChannelFactory = async () => {
         const { clientStream, agentStream } = createInMemoryChannel();
@@ -39909,6 +43297,9 @@ describe('createHttpAcpBridge — side-channel state layer (#4511)', () => {
 
       // A known good model-update breaks the iterator; assert exactly one
       // approval_mode_changed and NO legacy session_update from this path.
+      //
+      // 日本語
+      // 既知の正しい model-update がイテレーターを抜けさせる。この経路からの approval_mode_changed がちょうど 1 つで、旧来の session_update が「ない」ことをアサートする。
       void capturedConn!.extNotification('qwen/notify/session/model-update', {
         v: 1,
         sessionId: session.sessionId,
@@ -39927,7 +43318,10 @@ describe('createHttpAcpBridge — side-channel state layer (#4511)', () => {
     });
   });
 
+  // 【補足】A5 — アタッチ時のセッションスナップショット: snapshot=true で購読したとき、キャッシュされた最新状態を
+  // session_snapshot イベントとして渡す処理のテスト群。
   describe('A5 — session snapshot on attach', () => {
+    // 【補足】snapshot=true のとき、replay_complete の後に session_snapshot を返すことを検証する。
     it('yields session_snapshot after replay_complete when snapshot=true', async () => {
       let capturedConn: AgentSideConnection | undefined;
       const factory: ChannelFactory = async () => {
@@ -39948,6 +43342,7 @@ describe('createHttpAcpBridge — side-channel state layer (#4511)', () => {
       const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
 
       // Promote a model change to populate the cache.
+      // モデル変更を昇格させてキャッシュを埋める。
       void capturedConn!.extNotification('qwen/notify/session/model-update', {
         v: 1,
         sessionId: session.sessionId,
@@ -39956,6 +43351,7 @@ describe('createHttpAcpBridge — side-channel state layer (#4511)', () => {
       await new Promise((r) => setTimeout(r, 20));
 
       // Subscribe with snapshot=true (triggers replay_complete + snapshot).
+      // snapshot=true で購読する（replay_complete + スナップショットを発動させる）。
       const abort = new AbortController();
       const iter = bridge.subscribeEvents(session.sessionId, {
         signal: abort.signal,
@@ -39980,11 +43376,17 @@ describe('createHttpAcpBridge — side-channel state layer (#4511)', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】承認モードの変更が昇格されていれば、スナップショットに currentApprovalMode を含めることを検証する。
     it('carries currentApprovalMode in the snapshot when an approval-mode change was promoted', async () => {
       // The other A5 tests only seed currentModelId, so the
       // publishApprovalModeChanged → entry.currentApprovalMode → snapshot
       // pipeline is otherwise untested at the bridge level: a typo writing
       // the wrong field would leave currentApprovalMode null and slip past.
+      //
+      // 日本語
+      // 他の A5 のテストは currentModelId しかシードしないので、publishApprovalModeChanged → entry.currentApprovalMode →
+      // スナップショットというパイプラインは、ブリッジレベルでは他に検証されていない: 誤ったフィールドに書き込むタイプミスが
+      // あると currentApprovalMode は null のままになり、すり抜けてしまう。
       let capturedConn: AgentSideConnection | undefined;
       const factory: ChannelFactory = async () => {
         const { clientStream, agentStream } = createInMemoryChannel();
@@ -40005,6 +43407,9 @@ describe('createHttpAcpBridge — side-channel state layer (#4511)', () => {
 
       // Promote an in-session mode change to populate currentApprovalMode
       // (flows through onModePromoted → publishApprovalModeChanged).
+      //
+      // 日本語
+      // セッション内のモード変更を昇格させて currentApprovalMode を埋める（onModePromoted → publishApprovalModeChanged を通る）。
       void capturedConn!.extNotification('qwen/notify/session/mode-update', {
         v: 1,
         sessionId: session.sessionId,
@@ -40034,6 +43439,7 @@ describe('createHttpAcpBridge — side-channel state layer (#4511)', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】snapshot が指定されていなければ session_snapshot を返さないことを検証する。
     it('does NOT yield session_snapshot when snapshot is not set', async () => {
       let capturedConn: AgentSideConnection | undefined;
       const factory: ChannelFactory = async () => {
@@ -40054,6 +43460,7 @@ describe('createHttpAcpBridge — side-channel state layer (#4511)', () => {
       const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
 
       // Promote a model change so there IS cache state.
+      // キャッシュの状態が「ある」ように、モデル変更を昇格させる。
       void capturedConn!.extNotification('qwen/notify/session/model-update', {
         v: 1,
         sessionId: session.sessionId,
@@ -40062,6 +43469,7 @@ describe('createHttpAcpBridge — side-channel state layer (#4511)', () => {
       await new Promise((r) => setTimeout(r, 20));
 
       // Subscribe WITHOUT snapshot.
+      // snapshot「なし」で購読する。
       const abort = new AbortController();
       const iter = bridge.subscribeEvents(session.sessionId, {
         signal: abort.signal,
@@ -40069,8 +43477,10 @@ describe('createHttpAcpBridge — side-channel state layer (#4511)', () => {
       });
 
       // After replay_complete, send a known event to break the loop.
+      // replay_complete の後、ループを抜けるために既知のイベントを送る。
       const collected: BridgeEvent[] = [];
       // Publish something after a short delay so the iterator eventually yields.
+      // イテレーターが最終的に何かを返すよう、少し遅れて何かを発行する。
       setTimeout(() => {
         void capturedConn!.extNotification('qwen/notify/session/model-update', {
           v: 1,
@@ -40082,6 +43492,7 @@ describe('createHttpAcpBridge — side-channel state layer (#4511)', () => {
       for await (const e of iter) {
         collected.push(e);
         // Stop after we see replay_complete + one more real event.
+        // replay_complete ともう 1 つ本物のイベントを見たら止める。
         if (
           collected.some((c) => c.type === 'replay_complete') &&
           collected.some((c) => c.type === 'model_switched')
@@ -40095,12 +43506,19 @@ describe('createHttpAcpBridge — side-channel state layer (#4511)', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】新規接続（Last-Event-ID なし）では、先頭で session_snapshot を返すことを検証する。
     it('yields session_snapshot up front on a fresh connection (no Last-Event-ID)', async () => {
       // Regression for the A5 primary use case: a fresh attach has no
       // `Last-Event-ID`, so the bus never emits `replay_complete` (the whole
       // replay block is gated on `lastEventId !== undefined`). Keying the
       // snapshot solely off `replay_complete` made it silently no-op exactly
       // when a client most needs to seed state — on initial attach.
+      //
+      // 日本語
+      // A5 の主要なユースケースの退行テスト: 新規のアタッチには `Last-Event-ID` がないので、バスは `replay_complete` を
+      // 決して発行しない（リプレイのブロック全体が `lastEventId !== undefined` で制御されている）。スナップショットを
+      // `replay_complete` だけに紐付けていたため、クライアントが状態の初期化を最も必要とする初回アタッチのときに限って、
+      // 黙って何もしなかった。
       let capturedConn: AgentSideConnection | undefined;
       const factory: ChannelFactory = async () => {
         const { clientStream, agentStream } = createInMemoryChannel();
@@ -40127,6 +43545,7 @@ describe('createHttpAcpBridge — side-channel state layer (#4511)', () => {
       await new Promise((r) => setTimeout(r, 20));
 
       // Fresh subscribe — snapshot=true, NO lastEventId.
+      // 新規の購読 — snapshot=true、lastEventId「なし」。
       const abort = new AbortController();
       const iter = bridge.subscribeEvents(session.sessionId, {
         signal: abort.signal,
@@ -40136,6 +43555,7 @@ describe('createHttpAcpBridge — side-channel state layer (#4511)', () => {
       const it2 = iter[Symbol.asyncIterator]();
       const first = await it2.next();
       // The very first frame must be the snapshot (no replay precedes it).
+      // まさに最初のフレームがスナップショットでなければならない（その前にリプレイはない）。
       expect(first.value?.type).toBe('session_snapshot');
       expect(
         (first.value?.data as { currentModelId: string | null }).currentModelId,
@@ -40144,9 +43564,13 @@ describe('createHttpAcpBridge — side-channel state layer (#4511)', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】中間の通知がなくても、newSession の応答からスナップショットを初期化することを検証する（コールドアタッチ）。
     it('seeds snapshot from newSession response without any intermediate notification (cold attach)', async () => {
       // F7qEJ: seedSnapshotCaches fills the cache from the newSession
       // response alone — no extNotification or setSessionModel needed.
+      //
+      // 日本語
+      // F7qEJ: seedSnapshotCaches は newSession の応答だけからキャッシュを埋める — extNotification も setSessionModel も不要。
       const factory: ChannelFactory = async () => {
         const { clientStream, agentStream } = createInMemoryChannel();
         const fakeAgent = new FakeAgent({
@@ -40180,6 +43604,7 @@ describe('createHttpAcpBridge — side-channel state layer (#4511)', () => {
       const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
 
       // Subscribe with snapshot=true, no lastEventId — pure cold attach.
+      // snapshot=true、lastEventId なしで購読する — 純粋なコールドアタッチ。
       const abort = new AbortController();
       const iter = bridge.subscribeEvents(session.sessionId, {
         signal: abort.signal,
@@ -40199,6 +43624,8 @@ describe('createHttpAcpBridge — side-channel state layer (#4511)', () => {
     });
   });
 
+  // 【補足】§2.2 — 往復後の整合: モデル変更などの往復の後、子プロセスの実際の状態を読み直してキャッシュとずれていれば
+  // 修正イベントを発行する処理（失敗時は整合しない等）のテスト群。
   describe('§2.2 — post-roundtrip reconciliation', () => {
     const makeReconcileFactory =
       (
@@ -40241,10 +43668,15 @@ describe('createHttpAcpBridge — side-channel state layer (#4511)', () => {
         };
       };
 
+    // 【補足】エージェントの状態がキャッシュからずれていたら、修正の model_switched を発行することを検証する。
     it('publishes a corrective model_switched when the agent state drifted from cache', async () => {
       // Switch to qwen-max, but the agent's real state is qwen-turbo (e.g.
       // an agent-side override). Reconciliation must emit a corrective
       // model_switched so peers converge on the agent's truth.
+      //
+      // 日本語
+      // qwen-max に切り替えるが、エージェントの実際の状態は qwen-turbo（例: エージェント側での上書き）。整合処理は、
+      // 他のクライアントがエージェントの実態に収束するよう、修正の model_switched を発行しなければならない。
       const bridge = makeBridge({
         channelFactory: makeReconcileFactory('qwen-turbo'),
       });
@@ -40272,6 +43704,7 @@ describe('createHttpAcpBridge — side-channel state layer (#4511)', () => {
       }
       const switches = seen.filter((s) => s.type === 'model_switched');
       // First the requested change, then the corrective one from reconcile.
+      // まず要求された変更、次に整合による修正。
       expect(switches[0]?.modelId).toBe('qwen-max');
       expect(switches[1]?.modelId).toBe('qwen-turbo');
       const requestedSwitchIndex = seen.findIndex(
@@ -40289,11 +43722,17 @@ describe('createHttpAcpBridge — side-channel state layer (#4511)', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】エージェントの状態がキャッシュと一致していれば、修正イベントを発行しないことを検証する。
     it('does NOT publish a corrective event when agent state matches cache', async () => {
       // Stateful agent: `sessionContext` echoes the last model the bridge
       // set, so reconciliation always finds cache == agent truth and never
       // emits a corrective. Two distinct changes must therefore produce
       // exactly two model_switched events, with no duplicates in between.
+      //
+      // 日本語
+      // 状態を持つエージェント: `sessionContext` はブリッジが最後に設定したモデルを返すので、整合処理は常に
+      // キャッシュ == エージェントの実態を見て、決して修正を発行しない。したがって異なる 2 つの変更は、間に重複のない
+      // ちょうど 2 つの model_switched イベントを生まなければならない。
       let lastModel: string | undefined;
       const factory: ChannelFactory = async () => {
         const { clientStream, agentStream } = createInMemoryChannel();
@@ -40344,6 +43783,9 @@ describe('createHttpAcpBridge — side-channel state layer (#4511)', () => {
       );
       // Second distinct change terminates the iterator; a spurious
       // corrective would surface as a duplicate model_switched.
+      //
+      // 日本語
+      // 2 つ目の異なる変更でイテレーターを終わらせる。誤った修正があれば model_switched の重複として現れる。
       await bridge.setSessionModel(
         session.sessionId,
         { sessionId: session.sessionId, modelId: 'qwen-plus' },
@@ -40362,6 +43804,7 @@ describe('createHttpAcpBridge — side-channel state layer (#4511)', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】状態の読み取りが失敗しても、クラッシュせず元の変更も覆い隠さずに握りつぶすことを検証する。
     it('swallows a failed status read without crashing or masking the original change', async () => {
       const bridge = makeBridge({
         channelFactory: makeReconcileFactory(undefined, {
@@ -40386,6 +43829,9 @@ describe('createHttpAcpBridge — side-channel state layer (#4511)', () => {
       const next = await it2.next();
       // The original model_switched is delivered; reconcile failure stays in
       // the operator log (no bus event the SDK cannot decode).
+      //
+      // 日本語
+      // 元の model_switched は配信される。整合の失敗は運用者向けのログにとどまる（SDK が解釈できないバスのイベントにはしない）。
       expect(next.value?.type).toBe('model_switched');
       expect((next.value?.data as { modelId: string }).modelId).toBe(
         'qwen-max',
@@ -40394,11 +43840,17 @@ describe('createHttpAcpBridge — side-channel state layer (#4511)', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】モデルの往復自体が失敗した場合は整合しないことを検証する。
     it('does NOT reconcile when the model roundtrip itself fails', async () => {
       // The agent's unstable_setSessionModel rejects, so publishModelSwitched
       // never runs and the cache is unchanged. Reconciliation must be skipped
       // (no status read), and the only bus event is model_switch_failed —
       // never a corrective model_switched paired with the failure.
+      //
+      // 日本語
+      // エージェントの unstable_setSessionModel は reject するので、publishModelSwitched は実行されずキャッシュも変わらない。
+      // 整合は省略されなければならず（状態の読み取りなし）、バスのイベントは model_switch_failed だけ — 失敗と対になる
+      // 修正の model_switched は決して出ない。
       let statusReads = 0;
       const factory: ChannelFactory = async () => {
         const { clientStream, agentStream } = createInMemoryChannel();
@@ -40459,12 +43911,14 @@ describe('createHttpAcpBridge — side-channel state layer (#4511)', () => {
         error: 'agent refused model switch',
       });
       // Give any (incorrectly) scheduled reconcile a tick to fire.
+      // （誤って）スケジュールされた整合があれば発火するよう、1 ティック与える。
       await new Promise((r) => setTimeout(r, 10));
       expect(statusReads).toBe(0);
       abort.abort();
       await bridge.shutdown();
     });
 
+    // 【補足】状態の読み取り中により新しい変更が発行されたら、整合を再実行することを検証する（世代による再実行）。
     it('re-runs reconcile when a newer change publishes during the status read (generation rerun)', async () => {
       // Anti-lost-reconcile: while reconcile for change A awaits its status
       // RPC, a second change B publishes (bumping the generation). B's own
@@ -40473,6 +43927,12 @@ describe('createHttpAcpBridge — side-channel state layer (#4511)', () => {
       // published; assert the FIRST read is discarded (generation changed)
       // and a SECOND read fires after the guard releases, whose corrective
       // reflects the agent's truth read AFTER B — not a stale read for A.
+      //
+      // 日本語
+      // 整合の取りこぼし防止: 変更 A の整合が状態取得の RPC を待っている間に、2 つ目の変更 B が発行される（世代が進む）。
+      // B 自身の整合は実行中ガードで中断するので、`rerun` の経路がないと B は決して整合されない。B が発行されるまで
+      // 「最初の」状態読み取りをゲートで止め、最初の読み取りが（世代が変わったので）破棄され、ガードの解除後に「2 回目の」
+      // 読み取りが発火し、その修正が A 向けの古い読み取りではなく B の「後」に読んだエージェントの実態を反映することをアサートする。
       let statusReads = 0;
       let releaseFirstStatus: (() => void) | undefined;
       const firstStatusGate = new Promise<void>((res) => {
@@ -40486,6 +43946,9 @@ describe('createHttpAcpBridge — side-channel state layer (#4511)', () => {
               statusReads += 1;
               // Agent truth drifts from both A and B, so the post-rerun
               // read produces an observable corrective.
+              //
+              // 日本語
+              // エージェントの実態は A とも B ともずれているので、再実行後の読み取りが観測可能な修正を生む。
               const payload = {
                 state: { models: { currentModelId: 'qwen-turbo' } },
               };
@@ -40524,6 +43987,7 @@ describe('createHttpAcpBridge — side-channel state layer (#4511)', () => {
       });
 
       // A: publishes gen=1; its reconcile starts and blocks on the gate.
+      // A: 世代 1 を発行する。その整合が始まり、ゲートで止まる。
       await bridge.setSessionModel(
         session.sessionId,
         { sessionId: session.sessionId, modelId: 'qwen-max' },
@@ -40531,6 +43995,9 @@ describe('createHttpAcpBridge — side-channel state layer (#4511)', () => {
       );
       // B: publishes gen=2 while A's reconcile is still awaiting the gated
       // status read; B's own reconcile bails on the in-flight guard.
+      //
+      // 日本語
+      // B: A の整合がまだゲートで止められた状態読み取りを待っている間に、世代 2 を発行する。B 自身の整合は実行中ガードで中断する。
       await bridge.setSessionModel(
         session.sessionId,
         { sessionId: session.sessionId, modelId: 'qwen-plus' },
@@ -40538,6 +44005,9 @@ describe('createHttpAcpBridge — side-channel state layer (#4511)', () => {
       );
       // Now let A's status read resolve — it must detect the generation
       // change, discard its (stale) read, and re-run.
+      //
+      // 日本語
+      // ここで A の状態読み取りを解決させる — 世代の変化を検出し、（古い）読み取りを破棄して再実行しなければならない。
       releaseFirstStatus!();
 
       const switches: string[] = [];
@@ -40548,13 +44018,16 @@ describe('createHttpAcpBridge — side-channel state layer (#4511)', () => {
         }
       }
       // The two requested changes, then ONE corrective from the rerun.
+      // 要求された 2 つの変更、次に再実行による修正が 1 つ。
       expect(switches).toEqual(['qwen-max', 'qwen-plus', 'qwen-turbo']);
       // Two reads total: the gated (discarded) one + the rerun.
+      // 読み取りは合計 2 回: ゲートで止められた（破棄された）もの + 再実行。
       expect(statusReads).toBe(2);
       abort.abort();
       await bridge.shutdown();
     });
 
+    // 【補足】エージェントのモードがキャッシュからずれていたら、修正の approval_mode_changed を発行することを検証する。
     it('publishes a corrective approval_mode_changed when the agent mode drifted from cache', async () => {
       // approvalMode analog of the model drift test. The bridge sets YOLO,
       // but the agent's real mode is `plan` (e.g. an agent-side exit_plan_mode
@@ -40562,6 +44035,12 @@ describe('createHttpAcpBridge — side-channel state layer (#4511)', () => {
       // DIFFERENT status shape from the model branch — and must emit a
       // corrective approval_mode_changed with next:'plan' so peers converge
       // on the agent's truth.
+      //
+      // 日本語
+      // モデルのずれのテストの承認モード版。ブリッジは YOLO に設定するが、エージェントの実際のモードは `plan`
+      // （例: エージェント側の exit_plan_mode による復元）。整合処理は `state.modes.currentModeId` を読み — モデルの
+      // 分岐とは「異なる」状態の形 — 他のクライアントがエージェントの実態に収束するよう、next:'plan' の修正
+      // approval_mode_changed を発行しなければならない。
       const factory: ChannelFactory = async () => {
         const { clientStream, agentStream } = createInMemoryChannel();
         const fakeAgent = new FakeAgent({
@@ -40613,17 +44092,24 @@ describe('createHttpAcpBridge — side-channel state layer (#4511)', () => {
         }
       }
       // First the requested change, then the corrective one from reconcile.
+      // まず要求された変更、次に整合による修正。
       expect(nexts[0]).toBe('yolo');
       expect(nexts[1]).toBe('plan');
       abort.abort();
       await bridge.shutdown();
     });
 
+    // 【補足】承認モードの往復自体が失敗した場合は整合しないことを検証する。
     it('does NOT reconcile when the approval-mode roundtrip itself fails', async () => {
       // approvalMode analog of the model roundtrip-fail test. The agent's
       // approval_mode ext rejects, so publishApprovalModeChanged never runs
       // and the cache is unchanged. Reconciliation must be skipped (no status
       // read) and no corrective approval_mode_changed must reach the bus.
+      //
+      // 日本語
+      // モデルの往復失敗テストの承認モード版。エージェントの approval_mode 拡張は reject するので、publishApprovalModeChanged は
+      // 実行されずキャッシュも変わらない。整合は省略されなければならず（状態の読み取りなし）、修正の approval_mode_changed が
+      // バスに届いてはならない。
       let statusReads = 0;
       const factory: ChannelFactory = async () => {
         const { clientStream, agentStream } = createInMemoryChannel();
@@ -40677,6 +44163,7 @@ describe('createHttpAcpBridge — side-channel state layer (#4511)', () => {
       ).rejects.toThrow();
 
       // Give any (incorrectly) scheduled reconcile a tick to fire.
+      // （誤って）スケジュールされた整合があれば発火するよう、1 ティック与える。
       await new Promise((r) => setTimeout(r, 10));
       expect(statusReads).toBe(0);
       expect(nexts).toEqual([]);
@@ -40685,6 +44172,7 @@ describe('createHttpAcpBridge — side-channel state layer (#4511)', () => {
       await bridge.shutdown();
     });
 
+    // 【補足】エージェントが返した未知の承認モードは、修正イベントを発行せずに捨てることを検証する。
     it('drops unknown agent-returned approval mode without publishing a corrective event', async () => {
       // F7qEL / F8E2h: when the agent returns a mode not in
       // KNOWN_APPROVAL_MODES, the approvalMode reconcile branch should
@@ -40692,6 +44180,11 @@ describe('createHttpAcpBridge — side-channel state layer (#4511)', () => {
       // broadcasting an invalid approval_mode_changed. We trigger the
       // approvalMode reconcile via setSessionApprovalMode (not via
       // modelServiceId, which only reconciles the model branch).
+      //
+      // 日本語
+      // F7qEL / F8E2h: エージェントが KNOWN_APPROVAL_MODES にないモードを返したら、承認モードの整合分岐は不正な
+      // approval_mode_changed をブロードキャストするのではなく、それを捨てる（action=dropped reason=unknown_mode）べきである。
+      // 承認モードの整合は setSessionApprovalMode で発動させる（modelServiceId だとモデルの分岐しか整合しない）。
       let statusReads = 0;
       const factory: ChannelFactory = async () => {
         const { clientStream, agentStream } = createInMemoryChannel();
@@ -40706,6 +44199,7 @@ describe('createHttpAcpBridge — side-channel state layer (#4511)', () => {
             if (method === 'qwen/status/session/context') {
               statusReads += 1;
               // Agent claims a mode that's NOT in KNOWN_APPROVAL_MODES.
+              // エージェントは KNOWN_APPROVAL_MODES に「ない」モードを主張する。
               return Promise.resolve({
                 state: { modes: { currentModeId: 'super-yolo' } },
               });
@@ -40742,6 +44236,10 @@ describe('createHttpAcpBridge — side-channel state layer (#4511)', () => {
       // setSessionApprovalMode triggers reconcileAfterRoundtrip(entry,
       // 'approvalMode'). The status read returns 'super-yolo' which
       // isn't in KNOWN_APPROVAL_MODES — reconcile must DROP it.
+      //
+      // 日本語
+      // setSessionApprovalMode は reconcileAfterRoundtrip(entry, 'approvalMode') を発動させる。状態読み取りは
+      // KNOWN_APPROVAL_MODES にない 'super-yolo' を返す — 整合はそれを「捨て」なければならない。
       await bridge.setSessionApprovalMode(
         session.sessionId,
         ApprovalMode.YOLO,
@@ -40750,23 +44248,36 @@ describe('createHttpAcpBridge — side-channel state layer (#4511)', () => {
       );
 
       // Wait for reconcile to fire (async microtask chain).
+      // 整合が発火するのを待つ（非同期のマイクロタスクの連鎖）。
       await new Promise((r) => setTimeout(r, 50));
       // Positive assertion: reconcile DID execute (status was read).
       // Without this, a future refactor that disables reconcile would
       // make the modeEvents assertion pass vacuously.
+      //
+      // 日本語
+      // 積極的なアサーション: 整合は実際に実行された（状態が読まれた）。これがないと、整合を無効にする将来のリファクタリングで
+      // modeEvents のアサーションが空虚に（何も検証せずに）通ってしまう。
       expect(statusReads).toBe(1);
       // Only the original mode change should appear — no corrective
       // for the unknown 'super-yolo' value from the agent.
+      //
+      // 日本語
+      // 元のモード変更だけが現れるはず — エージェントからの未知の 'super-yolo' に対する修正はない。
       expect(modeEvents).toEqual(['yolo']);
       abort.abort();
       await collecting;
       await bridge.shutdown();
     });
 
+    // 【補足】永続化された承認モード変更で他のセッションのキャッシュも同期され、スナップショットに新しいモードが反映されることを検証する。
     it('syncs peer session cache on persisted approval-mode change (snapshot reflects new mode)', async () => {
       // F7qEK: when session A persists a mode change, peer session B's
       // cache should be updated so a subsequent snapshot on B reports
       // the new workspace default — not the stale pre-change value.
+      //
+      // 日本語
+      // F7qEK: セッション A がモード変更を永続化したら、他のセッション B のキャッシュも更新され、その後の B のスナップショットが
+      // 変更前の古い値ではなく、新しいワークスペースの既定値を報告すべきである。
       const factory: ChannelFactory = async () => {
         const { clientStream, agentStream } = createInMemoryChannel();
         const fakeAgent = new FakeAgent({
@@ -40781,6 +44292,9 @@ describe('createHttpAcpBridge — side-channel state layer (#4511)', () => {
               // Status RPC returns agent's authoritative mode. After the
               // persist, the agent is on 'yolo' — return it so reconcile
               // sees no drift and does not emit a corrective.
+              //
+              // 日本語
+              // 状態取得の RPC はエージェントの権威あるモードを返す。永続化の後、エージェントは 'yolo' にいる — それを返せば、整合はずれを見ず修正も発行しない。
               return Promise.resolve({
                 state: { modes: { currentModeId: 'yolo' } },
               });
@@ -40806,11 +44320,15 @@ describe('createHttpAcpBridge — side-channel state layer (#4511)', () => {
       });
       // Two sessions in the same workspace (thread scope → each attach
       // creates a new session).
+      //
+      // 日本語
+      // 同じワークスペースに 2 つのセッション（thread スコープ → 各アタッチが新しいセッションを作る）。
       const sessionA = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
       const sessionB = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
       expect(sessionA.sessionId).not.toBe(sessionB.sessionId);
 
       // Persist a mode change on A.
+      // A でモード変更を永続化する。
       await bridge.setSessionApprovalMode(
         sessionA.sessionId,
         ApprovalMode.YOLO,
@@ -40819,6 +44337,7 @@ describe('createHttpAcpBridge — side-channel state layer (#4511)', () => {
       );
 
       // Subscribe on B with snapshot — should reflect the persisted mode.
+      // B でスナップショット付きで購読する — 永続化されたモードを反映しているはず。
       const abort = new AbortController();
       const iter = bridge.subscribeEvents(sessionB.sessionId, {
         signal: abort.signal,
@@ -40837,7 +44356,9 @@ describe('createHttpAcpBridge — side-channel state layer (#4511)', () => {
   });
 });
 
+// 【補足】channelIdleTimeoutMs: 最後のセッションが去った後、チャネル（子プロセス）をどれだけ温かいまま残すかの設定のテスト群。
 describe('channelIdleTimeoutMs', () => {
+  // 【補足】タイムアウトが 0（既定）なら、チャネルを即座に kill することを検証する。
   it('kills the channel immediately when timeout is 0 (default)', async () => {
     const handle = makeChannel();
     const factory: ChannelFactory = async () => handle.channel;
@@ -40853,6 +44374,7 @@ describe('channelIdleTimeoutMs', () => {
     await bridge.shutdown();
   });
 
+  // 【補足】タイムアウトが 0 より大きければ、アイドル期間中は温かいチャネルを再利用することを検証する。
   it('reuses warm channel during idle window when timeout > 0', async () => {
     let factoryCalls = 0;
     const factory: ChannelFactory = async () => {
@@ -40882,6 +44404,7 @@ describe('channelIdleTimeoutMs', () => {
     await bridge.shutdown();
   });
 
+  // 【補足】アイドルタイムアウトが切れたらチャネルを kill することを検証する（フェイクタイマー使用）。
   it('kills channel after idle timeout expires (fake timers)', async () => {
     vi.useFakeTimers();
     try {
@@ -40916,6 +44439,7 @@ describe('channelIdleTimeoutMs', () => {
     }
   });
 
+  // 【補足】新しいセッションが来たらアイドルタイマーを取り消すことを検証する。
   it('cancels idle timer when new session arrives', async () => {
     vi.useFakeTimers();
     try {
@@ -40955,7 +44479,11 @@ describe('channelIdleTimeoutMs', () => {
   });
 });
 
+// 【補足】preheat（予熱）: セッション作成前にチャネル（子プロセス）を先に起動しておき、初回応答を速くする機能のテスト群。
+// 起動状態の報告、予約（reservation）の保持、タイムアウト・失敗時の後始末、keep-alive の延長、MCP 発見や認証の
+// 期限によるチャネルの引退などを検証する。
 describe('preheat', () => {
+  // 【補足】cold・starting・idle を、1 つの原子的なライフサイクルスナップショットから報告することを検証する。
   it('reports cold, starting, and idle from one atomic lifecycle snapshot', async () => {
     const handle = makeChannel();
     const factoryResult = deferred<typeof handle.channel>();
@@ -40991,6 +44519,7 @@ describe('preheat', () => {
     await bridge.shutdown();
   });
 
+  // 【補足】チャネルの起動完了後も、外側のランタイム予約を保持することを検証する。
   it('keeps an outer runtime reservation after channel startup completes', async () => {
     const handle = makeChannel();
     const preheatInnerCompleted = deferred<void>();
@@ -41033,6 +44562,7 @@ describe('preheat', () => {
     await bridge.shutdown();
   });
 
+  // 【補足】初期化で公開される前に終了したチャネルを reject することを検証する。
   it('rejects a channel that exits before initialization can publish it', async () => {
     const handle = makeChannel({
       initializeImpl: async () => {
@@ -41063,6 +44593,7 @@ describe('preheat', () => {
     await bridge.shutdown();
   });
 
+  // 【補足】タイムアウトした物理的な起動をクリアし、後の preheat が再試行できることを検証する。
   it('clears a timed-out physical spawn so a later preheat can retry', async () => {
     vi.useFakeTimers();
     try {
@@ -41109,6 +44640,7 @@ describe('preheat', () => {
     }
   });
 
+  // 【補足】ファクトリーの期限後に返ってきたチャネルは、公開せずに kill することを検証する。
   it('kills a channel returned after its factory deadline without publishing it', async () => {
     vi.useFakeTimers();
     try {
@@ -41144,6 +44676,7 @@ describe('preheat', () => {
     }
   });
 
+  // 【補足】ブリッジを置き換えても、ランタイムのエポックが単調増加であることを検証する。
   it('keeps runtime epochs monotonic across bridge replacement', async () => {
     let runtimeEpoch = 0;
     const runtimeEpochSource: BridgeRuntimeEpochSource = {
@@ -41180,6 +44713,7 @@ describe('preheat', () => {
     await secondBridge.shutdown();
   });
 
+  // 【補足】アイドルタイムアウト 0 の preheat は、ワークスペース状態が落ち着いた後に回収することを検証する。
   it('reaps an idle-timeout-zero preheat after workspace status settles', async () => {
     const statusResult = deferred<Record<string, unknown>>();
     const statusMethod = 'qwen/status/workspace/test';
@@ -41223,6 +44757,7 @@ describe('preheat', () => {
     await bridge.shutdown();
   });
 
+  // 【補足】稼働中の Skills の状態に、ランタイムのエポックを付けることを検証する。
   it('tags live Skills status with its runtime epoch', async () => {
     const handle = makeChannel({
       extMethodImpl: async (method) =>
@@ -41249,6 +44784,7 @@ describe('preheat', () => {
     await bridge.shutdown();
   });
 
+  // 【補足】初期化途中でセッションが削除された、アイドルタイムアウト 0 のチャネルを回収することを検証する。
   it('reaps an idle-timeout-zero channel whose session is removed mid-initialization', async () => {
     const handle = makeChannel({
       extMethodImpl: (method) => {
@@ -41286,6 +44822,7 @@ describe('preheat', () => {
     await bridge.shutdown();
   });
 
+  // 【補足】チャネルの初期化が失敗したら、起動シグナルを中断することを検証する。
   it('aborts the startup signal when channel initialization fails', async () => {
     let capturedSignal: AbortSignal | undefined;
     const handle = makeChannel({
@@ -41309,6 +44846,7 @@ describe('preheat', () => {
     await bridge.shutdown();
   });
 
+  // 【補足】ランタイムのエポックが後退したら、起動シグナルを中断することを検証する。
   it('aborts the startup signal when the runtime epoch regresses', async () => {
     let capturedSignal: AbortSignal | undefined;
     const handle = makeChannel();
@@ -41329,6 +44867,7 @@ describe('preheat', () => {
     await bridge.shutdown();
   });
 
+  // 【補足】チャネルファクトリーがタイムアウトしたら、起動シグナルを中断することを検証する。
   it('aborts the startup signal when the channel factory times out', async () => {
     vi.useFakeTimers();
     try {
@@ -41357,6 +44896,7 @@ describe('preheat', () => {
     }
   });
 
+  // 【補足】各種の処理が物理的なリース（使用期限）を超えたら、keep-alive 中のチャネルを引退させることを表形式で検証する。
   it.each([
     {
       label: 'MCP initialization',
@@ -41438,6 +44978,7 @@ describe('preheat', () => {
     },
   );
 
+  // 【補足】MCP の詳細発見がタイムアウトしたら、keep-alive 中のチャネルを引退させることを検証する。
   it('retires a kept-alive channel when MCP detail discovery times out', async () => {
     vi.useFakeTimers();
     const detailResult = deferred<Record<string, unknown>>();
@@ -41518,6 +45059,7 @@ describe('preheat', () => {
     }
   });
 
+  // 【補足】MCP の詳細発見のタイムアウトによる引退を、稼働中セッションが排出されるまで先送りすることを検証する。
   it('defers MCP detail timeout retirement until active sessions drain', async () => {
     vi.useFakeTimers();
     const detailResult = deferred<Record<string, unknown>>();
@@ -41574,6 +45116,7 @@ describe('preheat', () => {
     }
   });
 
+  // 【補足】ワークスペース状態のタイムアウトを、稼働中セッションが排出されるまで先送りすることを検証する。
   it('defers a workspace status timeout until active sessions drain', async () => {
     vi.useFakeTimers();
     const stalledStatus = deferred<Record<string, unknown>>();
@@ -41617,6 +45160,7 @@ describe('preheat', () => {
     }
   });
 
+  // 【補足】タイムアウトした newSession の RPC が決着するまで、共有チャネルを保持することを検証する。
   it('keeps a shared channel while a timed-out new session RPC settles', async () => {
     vi.useFakeTimers();
     const stalledStarted = deferred<void>();
@@ -41682,6 +45226,7 @@ describe('preheat', () => {
     }
   });
 
+  // 【補足】アイドルなワークスペース呼び出しが排出される前に、外側の予約を引き継ぐことを検証する。
   it('transfers an outer reservation before an idle workspace call drains', async () => {
     const statusResult = deferred<Record<string, unknown>>();
     const initializeResult = deferred<Record<string, unknown>>();
@@ -41729,6 +45274,7 @@ describe('preheat', () => {
     await bridge.shutdown();
   });
 
+  // 【補足】MCP 発見がリースを超えたら、所有するチャネルを終了させることを検証する。
   it('terminates the owning channel when MCP discovery exceeds its lease', async () => {
     vi.useFakeTimers();
     try {
@@ -41767,6 +45313,7 @@ describe('preheat', () => {
     }
   });
 
+  // 【補足】MCP 発見のタイムアウトを、稼働中セッションが排出されるまで先送りすることを検証する。
   it('defers an MCP discovery timeout until active sessions drain', async () => {
     vi.useFakeTimers();
     try {
@@ -41796,6 +45343,7 @@ describe('preheat', () => {
     }
   });
 
+  // 【補足】MCP 認証の欠落による引退を、稼働中セッションが排出されるまで先送りすることを検証する。
   it('defers missing MCP auth retirement until active sessions drain', async () => {
     vi.useFakeTimers();
     try {
@@ -41854,6 +45402,7 @@ describe('preheat', () => {
     }
   });
 
+  // 【補足】MCP 認証の期限で稼働中セッションを終了させる前に、認証を再確認することを検証する。
   it('rechecks MCP auth before its deadline can terminate active sessions', async () => {
     vi.useFakeTimers();
     try {
@@ -41912,6 +45461,7 @@ describe('preheat', () => {
     }
   });
 
+  // 【補足】置き換えられた古い MCP 認証タイマーが、更新後のチャネルを終了させないことを検証する。
   it('does not let a superseded MCP auth timer terminate the renewed channel', async () => {
     vi.useFakeTimers();
     try {
@@ -41971,6 +45521,7 @@ describe('preheat', () => {
     }
   });
 
+  // 【補足】並行する preheat のうち、最も長い keep-alive を尊重することを検証する。
   it('honors the longest keep-alive from concurrent preheats', async () => {
     vi.useFakeTimers();
     try {
@@ -42001,6 +45552,7 @@ describe('preheat', () => {
     }
   });
 
+  // 【補足】並行する通常の preheat が最後に終わった場合も、keep-alive を設定することを検証する。
   it('arms a keep-alive when a concurrent plain preheat finishes last', async () => {
     vi.useFakeTimers();
     try {
@@ -42043,6 +45595,7 @@ describe('preheat', () => {
     }
   });
 
+  // 【補足】明示的に確保したランタイムの温かい期間を延長することを検証する。
   it('renews an explicitly ensured runtime warm window', async () => {
     vi.useFakeTimers();
     try {
@@ -42068,6 +45621,7 @@ describe('preheat', () => {
     }
   });
 
+  // 【補足】設定されたアイドルタイムアウトより長い、明示的な keep-alive を優先することを検証する。
   it('keeps the longer explicit keep-alive over a configured idle timeout', async () => {
     vi.useFakeTimers();
     try {
@@ -42088,6 +45642,7 @@ describe('preheat', () => {
     }
   });
 
+  // 【補足】明示的な keep-alive を setTimeout の最大値で丸めることを検証する。
   it('clamps explicit keep-alive to the setTimeout maximum', async () => {
     vi.useFakeTimers();
     try {
@@ -42107,6 +45662,7 @@ describe('preheat', () => {
     }
   });
 
+  // 【補足】タイムアウトの省略や明示的な 0 でも、予熱したチャネルを保持することを表形式で検証する。
   it.each([
     ['an omitted timeout', undefined],
     ['an explicit zero timeout', 0],
@@ -42124,6 +45680,7 @@ describe('preheat', () => {
     await bridge.shutdown();
   });
 
+  // 【補足】予熱で起動したチャネルを、最初のセッションが再利用することを検証する。
   it('spawns channel that is reused by first session', async () => {
     let factoryCalls = 0;
     const factory: ChannelFactory = async () => {
@@ -42146,6 +45703,7 @@ describe('preheat', () => {
     await bridge.shutdown();
   });
 
+  // 【補足】shutdown 後の preheat は、チャネルを起動せずに reject することを検証する。
   it('rejects after shutdown without spawning a channel', async () => {
     let factoryCalls = 0;
     const factory: ChannelFactory = async () => {
@@ -42160,6 +45718,7 @@ describe('preheat', () => {
     expect(factoryCalls).toBe(0);
   });
 
+  // 【補足】channelIdleTimeoutMs > 0 のとき、予熱したチャネルにアイドルタイマーを仕掛けることを検証する。
   it('arms idle timer on preheated channel when channelIdleTimeoutMs > 0', async () => {
     vi.useFakeTimers();
     try {
@@ -42178,6 +45737,7 @@ describe('preheat', () => {
       expect(handle.killed).toBe(false);
 
       // First session cancels the preheat idle timer and reuses channel
+      // 最初のセッションが予熱のアイドルタイマーを取り消し、チャネルを再利用する
       const session = await bridge.spawnOrAttach({
         workspaceCwd: WS_A,
         sessionScope: 'thread',
@@ -42185,10 +45745,12 @@ describe('preheat', () => {
       expect(factoryCalls).toBe(1);
 
       // Advance past preheat timer — channel should survive (timer cancelled)
+      // 予熱タイマーの期限を過ぎるまで進める — チャネルは生き残るはず（タイマーは取り消された）
       await vi.advanceTimersByTimeAsync(6_000);
       expect(handle.killed).toBe(false);
 
       // Close session — new idle timer starts
+      // セッションをクローズする — 新しいアイドルタイマーが始まる
       await bridge.closeSession(session.sessionId);
       expect(handle.killed).toBe(false);
 
@@ -42205,7 +45767,14 @@ describe('preheat', () => {
 // ---------------------------------------------------------------------------
 // Session idle reaper
 // ---------------------------------------------------------------------------
+//
+// 日本語
+// セッションのアイドルリーパー
+// 【補足】セッションのアイドルリーパー: 一定間隔（sessionReapIntervalMs）で走り、クライアントのクラッシュなどで
+// 放置されたセッション（購読者なし・実行中プロンプトなし・最近のハートビートなし）を sessionIdleTimeoutMs 経過後に
+// 回収する仕組みのテスト群。
 describe('session idle reaper', () => {
+  // 【補足】クライアントがクラッシュして（デタッチが送られず）孤児になったセッションを回収することを検証する。
   it('reaps an orphaned session whose client crashed (no detach sent)', async () => {
     vi.useFakeTimers();
     try {
@@ -42224,6 +45793,9 @@ describe('session idle reaper', () => {
       // Simulate client crash: client never sends detach, but SSE
       // dropped and no heartbeat. clientIds still > 0 — only the
       // reaper can catch this.
+      //
+      // 日本語
+      // クライアントのクラッシュを模擬する: クライアントはデタッチを送らないが、SSE は切れハートビートもない。clientIds はまだ > 0 — これを捕まえられるのはリーパーだけである。
       await vi.advanceTimersByTimeAsync(6_000);
       expect(bridge.sessionCount).toBe(0);
       expect(handle.killed).toBe(true);
@@ -42234,6 +45806,7 @@ describe('session idle reaper', () => {
     }
   });
 
+  // 【補足】実行中のプロンプトとクライアントがあるセッションは回収しないことを検証する。
   it('does NOT reap a session with an active prompt and client', async () => {
     vi.useFakeTimers();
     try {
@@ -42270,6 +45843,7 @@ describe('session idle reaper', () => {
     }
   });
 
+  // 【補足】稼働中の SSE 購読者がいるセッションは回収しないことを検証する。
   it('does NOT reap a session with a live SSE subscriber', async () => {
     vi.useFakeTimers();
     try {
@@ -42284,17 +45858,21 @@ describe('session idle reaper', () => {
         sessionScope: 'thread',
       });
       // Subscribe BEFORE detach so the subscriber keeps the session alive
+      // デタッチの「前に」購読し、購読者がセッションを生かしておくようにする
       const abort = new AbortController();
       bridge.subscribeEvents(session.sessionId, { signal: abort.signal });
       // Detach — close-on-last-detach checks subscriberCount > 0 → skips
+      // デタッチ — 「最後のデタッチでクローズ」は subscriberCount > 0 を確認 → 省略
       await bridge.detachClient(session.sessionId, session.clientId);
       expect(bridge.sessionCount).toBe(1);
 
       // Advance past idle timeout — subscriber still protects from reaper
+      // アイドルタイムアウトを過ぎるまで進める — 購読者がまだリーパーから守っている
       await vi.advanceTimersByTimeAsync(5_000);
       expect(bridge.sessionCount).toBe(1);
 
       // Drop the subscriber — reaper catches it on next tick
+      // 購読者を外す — 次のティックでリーパーが捕まえる
       abort.abort();
       await vi.advanceTimersByTimeAsync(2_000);
       expect(bridge.sessionCount).toBe(0);
@@ -42305,6 +45883,7 @@ describe('session idle reaper', () => {
     }
   });
 
+  // 【補足】実行中のプロンプトがあるセッションは（SSE もハートビートもなくても）回収しないことを検証する。
   it('does NOT reap a session with an active prompt (no SSE, no heartbeat)', async () => {
     vi.useFakeTimers();
     try {
@@ -42331,6 +45910,7 @@ describe('session idle reaper', () => {
       });
 
       // No subscriber, client registered but prompt active → reaper skips
+      // 購読者なし、クライアントは登録済みだがプロンプトが実行中 → リーパーは飛ばす
       await vi.advanceTimersByTimeAsync(5_000);
       expect(bridge.sessionCount).toBe(1);
 
@@ -42341,6 +45921,7 @@ describe('session idle reaper', () => {
     }
   });
 
+  // 【補足】sessionReapIntervalMs が 0 ならリーパーが無効になることを検証する。
   it('is disabled when sessionReapIntervalMs is 0', async () => {
     vi.useFakeTimers();
     try {
@@ -42364,6 +45945,7 @@ describe('session idle reaper', () => {
     }
   });
 
+  // 【補足】sessionIdleTimeoutMs が 0 なら稼働中のセッションを回収しないことを検証する。
   it('does not reap active sessions when sessionIdleTimeoutMs is 0', async () => {
     vi.useFakeTimers();
     try {
@@ -42387,6 +45969,7 @@ describe('session idle reaper', () => {
     }
   });
 
+  // 【補足】closeSession のオプションを通じて、reason が idle_timeout の session_closed を発行することを検証する。
   it('publishes session_closed with reason idle_timeout via closeSession opts', async () => {
     const handle = makeChannel();
     const bridge = makeBridge({
@@ -42423,6 +46006,7 @@ describe('session idle reaper', () => {
     await bridge.shutdown();
   });
 
+  // 【補足】closeSession の reason の既定値が client_close であることを検証する。
   it('closeSession defaults to reason client_close', async () => {
     const handle = makeChannel();
     const bridge = makeBridge({
@@ -42457,6 +46041,7 @@ describe('session idle reaper', () => {
     await bridge.shutdown();
   });
 
+  // 【補足】明示的なクライアントのクローズ意図だけを子プロセスに伝えることを検証する。
   it.each([undefined, 'user'] as const)(
     'carries only an explicit client close intent to the child: %s',
     async (cancelReason) => {
@@ -42487,6 +46072,7 @@ describe('session idle reaper', () => {
     },
   );
 
+  // 【補足】エージェントが既にクローズしたセッションはキャンセルしないことを検証する。
   it('does not cancel a session the agent already closed', async () => {
     const handle = makeChannel({
       extMethodImpl: (method) =>
@@ -42505,6 +46091,7 @@ describe('session idle reaper', () => {
     await bridge.shutdown();
   });
 
+  // 【補足】エージェントがクローズしなかったセッションはキャンセルすることを検証する。
   it('cancels a session the agent did not close', async () => {
     const handle = makeChannel({
       extMethodImpl: (method) =>
@@ -42525,6 +46112,7 @@ describe('session idle reaper', () => {
     await bridge.shutdown();
   });
 
+  // 【補足】1 回のティックで、孤児になった複数のセッションを回収することを検証する。
   it('reaps multiple orphaned sessions in one tick', async () => {
     vi.useFakeTimers();
     try {
@@ -42549,6 +46137,7 @@ describe('session idle reaper', () => {
       expect(bridge.sessionCount).toBe(3);
 
       // No detach — simulates client crash. Reaper catches all 3.
+      // デタッチなし — クライアントのクラッシュを模擬する。リーパーが 3 つすべてを捕まえる。
       await vi.advanceTimersByTimeAsync(4_000);
       await vi.waitFor(() => {
         expect(bridge.sessionCount).toBe(0);
@@ -42560,6 +46149,7 @@ describe('session idle reaper', () => {
     }
   });
 
+  // 【補足】最近ハートビートがあったセッションはリーパーを生き延びることを検証する。
   it('session with recent heartbeat survives reaper', async () => {
     vi.useFakeTimers();
     try {
@@ -42576,6 +46166,9 @@ describe('session idle reaper', () => {
 
       // No detach — simulates a crashed client that still sends heartbeats
       // (e.g. a headless API client with a keepalive loop).
+      //
+      // 日本語
+      // デタッチなし — それでもハートビートを送り続けるクラッシュしたクライアントを模擬する（例: キープアライブのループを持つヘッドレスの API クライアント）。
       await vi.advanceTimersByTimeAsync(4_000);
       bridge.recordHeartbeat(session.sessionId);
       expect(bridge.sessionCount).toBe(1);
@@ -42592,6 +46185,7 @@ describe('session idle reaper', () => {
     }
   });
 
+  // 【補足】shutdown でリーパーが停止することを検証する（シャットダウン後のエラーがない）。
   it('reaper is stopped on shutdown (no post-shutdown errors)', async () => {
     vi.useFakeTimers();
     try {
@@ -42614,6 +46208,7 @@ describe('session idle reaper', () => {
     }
   });
 
+  // 【補足】最後のセッションを回収した後、チャネルのアイドルタイマーが発動することを検証する。
   it('triggers channel idle timer after reaping the last session', async () => {
     vi.useFakeTimers();
     try {
@@ -42631,11 +46226,14 @@ describe('session idle reaper', () => {
       await bridge.detachClient(session.sessionId, session.clientId);
 
       // Close-on-last-detach fires immediately — session gone
+      // 「最後のデタッチでクローズ」がすぐに発火する — セッションは消えた
       expect(bridge.sessionCount).toBe(0);
       // Channel should still be alive — channelIdleTimeoutMs grace
+      // チャネルはまだ生きているはず — channelIdleTimeoutMs の猶予
       expect(handle.killed).toBe(false);
 
       // Channel idle timer fires after 2s
+      // チャネルのアイドルタイマーは 2 秒後に発火する
       await vi.advanceTimersByTimeAsync(2_000);
       expect(handle.killed).toBe(true);
 
@@ -42649,7 +46247,12 @@ describe('session idle reaper', () => {
 // ---------------------------------------------------------------------------
 // Close on last client detach
 // ---------------------------------------------------------------------------
+//
+// 日本語
+// 最後のクライアントのデタッチでクローズ
+// 【補足】最後のクライアントがデタッチしたらセッションをクローズする（close-on-last-detach）仕組みのテスト群。
 describe('close on last client detach', () => {
+  // 【補足】最後のクライアントがデタッチしたら、セッションをクローズすることを検証する。
   it('closes the session when the last client detaches', async () => {
     const handle = makeChannel();
     const bridge = makeBridge({
@@ -42668,6 +46271,7 @@ describe('close on last client detach', () => {
     await bridge.shutdown();
   });
 
+  // 【補足】他のクライアントが残っていればクローズしないことを検証する。
   it('does NOT close when other clients remain', async () => {
     const handle = makeChannel();
     const bridge = makeBridge({
@@ -42694,6 +46298,7 @@ describe('close on last client detach', () => {
     await bridge.shutdown();
   });
 
+  // 【補足】最後のデタッチで即座にクローズする（byId からセッションが削除される）ことを検証する。
   it('closes immediately on last detach (session removed from byId)', async () => {
     const handle = makeChannel();
     const bridge = makeBridge({
@@ -42707,17 +46312,21 @@ describe('close on last client detach', () => {
     expect(bridge.sessionCount).toBe(1);
 
     // Last client detaches — session closed immediately, no reaper needed
+    // 最後のクライアントがデタッチする — セッションはすぐにクローズされ、リーパーは不要
     await bridge.detachClient(session.sessionId, session.clientId);
     expect(bridge.sessionCount).toBe(0);
 
     // Session is gone from bridge but getHeartbeatState returns undefined
+    // セッションはブリッジから消えているので、getHeartbeatState は undefined を返す
     expect(bridge.getHeartbeatState(session.sessionId)).toBeUndefined();
 
     await bridge.shutdown();
   });
 });
 
+// 【補足】activePromptCount と lastActivityAt: ブリッジ全体の実行中プロンプト数と最終活動時刻（デーモンのアイドル判定に使われる）のテスト群。
 describe('activePromptCount and lastActivityAt', () => {
+  // 【補足】何も活動がない時点では activePromptCount が 0、lastActivityAt が null であることを検証する。
   it('activePromptCount is 0 and lastActivityAt is null before any activity', () => {
     const bridge = makeBridge({
       channelFactory: async () => makeChannel().channel,
@@ -42726,6 +46335,7 @@ describe('activePromptCount and lastActivityAt', () => {
     expect(bridge.lastActivityAt).toBeNull();
   });
 
+  // 【補足】セッションを spawn した後に lastActivityAt が設定されることを検証する。
   it('lastActivityAt is set after spawning a session', async () => {
     const bridge = makeBridge({
       channelFactory: async () => makeChannel().channel,
@@ -42742,6 +46352,7 @@ describe('activePromptCount and lastActivityAt', () => {
     await bridge.shutdown();
   });
 
+  // 【補足】activePromptCount がプロンプト中に増え、終了後に減ることを検証する。
   it('activePromptCount increments during prompt and decrements after', async () => {
     let releasePrompt: (() => void) | undefined;
     const handle = makeChannel({
@@ -42756,12 +46367,14 @@ describe('activePromptCount and lastActivityAt', () => {
     const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
 
     // Start prompt (don't await — it blocks until released)
+    // プロンプトを開始する（await しない — 解放されるまでブロックする）
     const promptPromise = bridge.sendPrompt(session.sessionId, {
       sessionId: session.sessionId,
       prompt: [{ type: 'text', text: 'test' }],
     });
 
     // Wait for prompt to reach the agent
+    // プロンプトがエージェントに届くのを待つ
     await vi.waitFor(() => {
       expect(handle.agent.promptCalls).toHaveLength(1);
     });
@@ -42771,16 +46384,19 @@ describe('activePromptCount and lastActivityAt', () => {
     expect(duringPromptActivity).not.toBeNull();
 
     // Release prompt
+    // プロンプトを解放する
     releasePrompt!();
     await promptPromise;
 
     expect(bridge.activePromptCount).toBe(0);
     // lastActivityAt should be updated after prompt ends
+    // プロンプト終了後に lastActivityAt が更新されているはず
     expect(bridge.lastActivityAt).toBeGreaterThanOrEqual(duringPromptActivity!);
 
     await bridge.shutdown();
   });
 
+  // 【補足】activePromptCount が、並行する複数セッションを追跡することを検証する。
   it('activePromptCount tracks multiple concurrent sessions', async () => {
     const releasers: Array<() => void> = [];
     const handles: ChannelHandle[] = [];
@@ -42804,6 +46420,7 @@ describe('activePromptCount and lastActivityAt', () => {
     });
 
     // Start prompts on both sessions
+    // 両方のセッションでプロンプトを開始する
     const p1 = bridge.sendPrompt(s1.sessionId, {
       sessionId: s1.sessionId,
       prompt: [{ type: 'text', text: 'test1' }],
@@ -42814,6 +46431,7 @@ describe('activePromptCount and lastActivityAt', () => {
     });
 
     // Wait for both prompts to reach agents
+    // 両方のプロンプトがエージェントに届くのを待つ
     await vi.waitFor(() => {
       const totalPrompts = handles.reduce(
         (sum, h) => sum + h.agent.promptCalls.length,
@@ -42825,11 +46443,13 @@ describe('activePromptCount and lastActivityAt', () => {
     expect(bridge.activePromptCount).toBe(2);
 
     // Release first prompt
+    // 最初のプロンプトを解放する
     releasers[0]!();
     await p1;
     expect(bridge.activePromptCount).toBe(1);
 
     // Release second prompt
+    // 2 つ目のプロンプトを解放する
     releasers[1]!();
     await p2;
     expect(bridge.activePromptCount).toBe(0);
@@ -42837,6 +46457,7 @@ describe('activePromptCount and lastActivityAt', () => {
     await bridge.shutdown();
   });
 
+  // 【補足】lastActivityAt がプロンプトの開始時と終了時に更新されることを検証する。
   it('lastActivityAt updates on prompt start and end', async () => {
     let releasePrompt: (() => void) | undefined;
     const handle = makeChannel({
@@ -42852,6 +46473,7 @@ describe('activePromptCount and lastActivityAt', () => {
     const afterSpawn = bridge.lastActivityAt!;
 
     // Small delay to ensure timestamp difference
+    // タイムスタンプに差が出るよう、少し遅延させる
     await new Promise((r) => setTimeout(r, 5));
 
     const promptPromise = bridge.sendPrompt(session.sessionId, {
@@ -42877,6 +46499,7 @@ describe('activePromptCount and lastActivityAt', () => {
     await bridge.shutdown();
   });
 
+  // 【補足】closeSession が実行中のプロンプトをキャンセルしても、activePromptCount が負にならないことを検証する。
   it('activePromptCount does not go negative when closeSession cancels an active prompt', async () => {
     let rejectPrompt: ((error?: unknown) => void) | undefined;
     const handle = makeChannel({
@@ -42918,6 +46541,7 @@ describe('activePromptCount and lastActivityAt', () => {
     await bridge.shutdown();
   });
 
+  // 【補足】killSession が実行中のプロンプトをキャンセルしても、activePromptCount が負にならないことを検証する。
   it('activePromptCount does not go negative when killSession cancels an active prompt', async () => {
     let rejectPrompt: ((error?: unknown) => void) | undefined;
     const handle = makeChannel({
@@ -42960,6 +46584,7 @@ describe('activePromptCount and lastActivityAt', () => {
     await bridge.shutdown();
   });
 
+  // 【補足】固まったプロンプトの途中でチャネルがクラッシュしたら、activePromptCount が 0 に戻ることを検証する。
   it('activePromptCount returns to 0 when channel crashes during a hung prompt', async () => {
     const handle = makeChannel({
       promptImpl: () => new Promise<PromptResponse>(() => {}),
@@ -42998,6 +46623,7 @@ describe('activePromptCount and lastActivityAt', () => {
     await bridge.shutdown();
   });
 
+  // 【補足】開始前にチャネルがクラッシュしたら、キュー内のプロンプトが reject されることを検証する。
   it('queued prompt rejects when the channel crashes before it starts', async () => {
     const handle = makeChannel({
       promptImpl: () => new Promise<PromptResponse>(() => {}),
@@ -43045,6 +46671,11 @@ describe('activePromptCount and lastActivityAt', () => {
     // skip at the pre-dispatch check — the caller sees an AbortError
     // (before DAEMON-005 the node reached `assertLivePromptEntry` after
     // teardown and rejected with SessionNotFoundError instead).
+    //
+    // 日本語
+    // クラッシュ時の終端の流し込みは残っている FIFO ノードを中断するので、それらは送出前のチェックで飛ばされる —
+    // 呼び出し元には AbortError が見える（DAEMON-005 より前は、ノードが後始末の後で `assertLivePromptEntry` に到達し、
+    // 代わりに SessionNotFoundError で reject していた）。
     expect((resultB.error as Error).name).toBe('AbortError');
 
     await vi.waitFor(() => {
@@ -43056,7 +46687,9 @@ describe('activePromptCount and lastActivityAt', () => {
   });
 });
 
+// 【補足】バックグラウンド通知: バックグラウンドで動くワーカー（サブエージェントなど）の完了通知を、稼働中の親セッションへ届ける処理のテスト群。
 describe('createAcpSessionBridge — background notifications', () => {
+  // 【補足】子プロセスが通知を受け付けている間、それを件数に数えることを検証する。
   it('counts a notification while the child is accepting it', async () => {
     const acceptance = deferred<Record<string, unknown>>();
     const handle = makeChannel({
@@ -43090,6 +46723,7 @@ describe('createAcpSessionBridge — background notifications', () => {
     await bridge.shutdown();
   });
 
+  // 【補足】デーモン所有のワーカーの完了を、稼働中の親セッションへ転送することを検証する。
   it('forwards a daemon-owned worker completion to the live parent session', async () => {
     const handle = makeChannel({
       extMethodImpl: async (method, params) =>
@@ -43126,6 +46760,7 @@ describe('createAcpSessionBridge — background notifications', () => {
     await bridge.shutdown();
   });
 
+  // 【補足】親が完了通知を受け付けなかったことを伝播することを検証する。
   it('propagates a parent that did not accept the completion', async () => {
     const handle = makeChannel({
       extMethodImpl: async (method, params) =>
@@ -43149,6 +46784,7 @@ describe('createAcpSessionBridge — background notifications', () => {
     await bridge.shutdown();
   });
 
+  // 【補足】未知の親セッション向けのワーカー完了を拒否することを検証する。
   it('rejects a worker completion for an unknown parent session', async () => {
     const bridge = makeBridge({
       channelFactory: async () => makeChannel().channel,
@@ -43166,6 +46802,7 @@ describe('createAcpSessionBridge — background notifications', () => {
   });
 });
 
+// 【補足】セッションのエージェント記録: エージェント（サブエージェント）の実行記録を稼働中セッションへ転送する処理のテスト群。
 describe('createAcpSessionBridge — session agent records', () => {
   const request = {
     kind: 'agent_message' as const,
@@ -43179,6 +46816,7 @@ describe('createAcpSessionBridge — session agent records', () => {
     },
   };
 
+  // 【補足】記録を稼働中のセッションへ転送し、その ID を返すことを検証する。
   it('forwards the record to the live session and returns its id', async () => {
     const handle = makeChannel({
       extMethodImpl: async (method, params) =>
@@ -43203,6 +46841,7 @@ describe('createAcpSessionBridge — session agent records', () => {
     await bridge.shutdown();
   });
 
+  // 【補足】未知のセッション向けの記録を拒否することを検証する。
   it('rejects a record for an unknown session', async () => {
     const bridge = makeBridge({
       channelFactory: async () => makeChannel().channel,
@@ -43220,6 +46859,14 @@ describe('createAcpSessionBridge — session agent records', () => {
  * `craft/drainMidTurnQueue` (answered by BridgeClient.extMethod). The accept
  * gate is the exactly-once linchpin: accepted requests are daemon-owned, and a
  * caller-supplied id makes retries idempotent.
+ *
+ * 日本語
+ * `enqueueMidTurnMessage` は Web Shell のターン途中の排出（mid-turn drain）を支える: ブラウザはターン中に入力された
+ * メッセージを送り込み、ACP の子プロセスは `craft/drainMidTurnQueue`（BridgeClient.extMethod が応答する）でそれを
+ * 排出する。受付のゲートが「ちょうど 1 回」の要である: 受け付けた要求はデーモンの所有となり、呼び出し元が指定した
+ * ID によって再試行が冪等（idempotent）になる。
+ * 【補足】つまり、ユーザーがエージェントの応答中に追加入力した内容をキューに貯め、子プロセスがツール実行の合間に取り出す
+ * （排出する）仕組み。セッションがアイドルなら、キューに入れる代わりに通常のプロンプトとして FIFO に昇格させる。
  */
 describe('createAcpSessionBridge — mid-turn message queue (enqueueMidTurnMessage)', () => {
   function hangingPromptFactory(): {
@@ -43239,6 +46886,7 @@ describe('createAcpSessionBridge — mid-turn message queue (enqueueMidTurnMessa
     return { factory, release: () => release?.() };
   }
 
+  // 【補足】呼び出し元指定の ID がない要求も所有し、昇格させることを検証する。
   it('owns and promotes a request without a caller-supplied id', async () => {
     const { factory, release } = hangingPromptFactory();
     const bridge = makeBridge({ channelFactory: factory });
@@ -43259,6 +46907,7 @@ describe('createAcpSessionBridge — mid-turn message queue (enqueueMidTurnMessa
     await bridge.shutdown();
   });
 
+  // 【補足】send-now（今すぐ送信）のときだけ、エージェントにキュー内の入力を届けるよう依頼することを検証する。
   it('asks the agent to deliver queued input only on send-now', async () => {
     const firstTurn = deferred<void>();
     const handle = makeChannel({
@@ -43283,6 +46932,7 @@ describe('createAcpSessionBridge — mid-turn message queue (enqueueMidTurnMessa
     const client = { clientId: session.clientId };
 
     // Nothing waits yet, and queue-only steering is not the user's to send.
+    // まだ何も待っておらず、キュー専用の誘導（steering）はユーザーが送るものではない。
     expect(bridge.sendMidTurnMessagesNow(session.sessionId, client)).toEqual({
       requested: false,
     });
@@ -43303,6 +46953,7 @@ describe('createAcpSessionBridge — mid-turn message queue (enqueueMidTurnMessa
     ).toThrow(InvalidClientIdError);
 
     // Typing alone keeps tool-boundary delivery.
+    // 入力しただけなら、ツール境界での配信のまま。
     expect(
       bridge.enqueueMidTurnMessage(
         session.sessionId,
@@ -43328,6 +46979,9 @@ describe('createAcpSessionBridge — mid-turn message queue (enqueueMidTurnMessa
 
     // The agent's send-now drain takes the user's message and leaves the
     // queue-only steering for the tool boundary.
+    //
+    // 日本語
+    // エージェントの send-now の排出はユーザーのメッセージを取り、キュー専用の誘導はツール境界のために残す。
     await expect(
       handle.agentConnection.extMethod(MID_TURN_QUEUE_DRAIN_METHOD, {
         sessionId: session.sessionId,
@@ -43345,6 +46999,7 @@ describe('createAcpSessionBridge — mid-turn message queue (enqueueMidTurnMessa
     await bridge.shutdown();
   });
 
+  // 【補足】排出が添付ファイルを解決している間、send-now 要求を保留することを表形式で検証する（解決済みなら転送、入力が消えていれば破棄）。
   it.each([
     ['forwards it once the drain has answered', 'resolved'],
     ['drops it when the input is gone by then', 'removed'],
@@ -43404,6 +47059,9 @@ describe('createAcpSessionBridge — mid-turn message queue (enqueueMidTurnMessa
         await new Promise((r) => setTimeout(r, 10));
         // The drain took `first` but has not answered: the child would read a
         // request with no drain out as `second` still being queued.
+        //
+        // 日本語
+        // 排出は `first` を取ったがまだ応答していない: 子プロセスは、排出の結果のない要求を `second` がまだキューにいると読んでしまう。
         expect(requests()).toEqual([]);
         if (outcome === 'removed') {
           expect(
@@ -43440,6 +47098,7 @@ describe('createAcpSessionBridge — mid-turn message queue (enqueueMidTurnMessa
     },
   );
 
+  // 【補足】保留中の send-now 要求は、先にターンが終わったら破棄することを検証する。
   it('drops a held send-now request when its turn ends first', async () => {
     const firstTurn = deferred<void>();
     const secondTurn = deferred<void>();
@@ -43484,6 +47143,9 @@ describe('createAcpSessionBridge — mid-turn message queue (enqueueMidTurnMessa
 
       // The turn ends before the drain answers: `second` runs as the next
       // turn, and input queued in that turn was never sent now.
+      //
+      // 日本語
+      // 排出が応答する前にターンが終わる: `second` は次のターンとして実行され、そのターンでキューに入った入力は「今すぐ」送られたことにはならない。
       firstTurn.resolve();
       await turn;
       await vi.waitFor(() => expect(handle.agent.promptCalls).toHaveLength(2));
@@ -43500,6 +47162,7 @@ describe('createAcpSessionBridge — mid-turn message queue (enqueueMidTurnMessa
     }
   });
 
+  // 【補足】古いターンが終わった後は、スケジュール済みの send-now コールバックを破棄することを検証する。
   it('drops a scheduled send-now callback after the old turn ends', async () => {
     const first = deferred<void>();
     const second = deferred<void>();
@@ -43547,6 +47210,9 @@ describe('createAcpSessionBridge — mid-turn message queue (enqueueMidTurnMessa
       await drain;
       // The answer scheduled the callback. Settle and start the next turn
       // before setImmediate can forward it.
+      //
+      // 日本語
+      // 応答がコールバックをスケジュールした。setImmediate がそれを転送する前に、決着させて次のターンを始める。
       first.resolve();
       await turn;
       await secondStarted.promise;
@@ -43573,6 +47239,7 @@ describe('createAcpSessionBridge — mid-turn message queue (enqueueMidTurnMessa
     }
   });
 
+  // 【補足】Goal の引き渡し RPC が始まった後に昇格したプロンプトを待つことを検証する（直接昇格／通常プロンプトが先にキューにある場合）。
   it.each(['direct promotion', 'ordinary prompt queued first'] as const)(
     'waits for the prompt promoted after a Goal handoff RPC starts (%s)',
     async (order) => {
@@ -43649,6 +47316,7 @@ describe('createAcpSessionBridge — mid-turn message queue (enqueueMidTurnMessa
     },
   );
 
+  // 【補足】添付ファイルの解決中に取り下げられた Goal の引き渡しを決着させることを検証する。
   it('settles a Goal handoff withdrawn during attachment resolution', async () => {
     const reading = deferred<void>();
     const attachments = deferred<ContentBlock[]>();
@@ -43697,6 +47365,7 @@ describe('createAcpSessionBridge — mid-turn message queue (enqueueMidTurnMessa
     }
   });
 
+  // 【補足】子プロセスが終えたターンが開いたままにした承認をキャンセルすることを検証する。
   it('cancels an approval a turn the child ended left open', async () => {
     let permission: Promise<unknown> | undefined;
     const asked = deferred<void>();
@@ -43704,6 +47373,9 @@ describe('createAcpSessionBridge — mid-turn message queue (enqueueMidTurnMessa
       promptImpl: async (req: PromptRequest) => {
         // A send-now interrupt ends the turn from inside the child, which
         // stops waiting on its approval request.
+        //
+        // 日本語
+        // send-now の割り込みは子プロセスの内部からターンを終わらせ、その承認要求の待機をやめる。
         permission = handle.agentConnection.requestPermission({
           sessionId: req.sessionId,
           toolCall: { toolCallId: 'write-1', title: 'write' },
@@ -43743,6 +47415,7 @@ describe('createAcpSessionBridge — mid-turn message queue (enqueueMidTurnMessa
     }
   });
 
+  // 【補足】古いエージェントが send-now 要求を拒否したらログに出し、キューは維持することを検証する。
   it('logs a send-now request an older agent rejects and keeps the queue', async () => {
     const firstTurn = deferred<void>();
     const handle = makeChannel({
@@ -43778,6 +47451,7 @@ describe('createAcpSessionBridge — mid-turn message queue (enqueueMidTurnMessa
         'typed-1',
       );
       // Advisory: the answer does not wait for the agent.
+      // 助言的なもの: 応答はエージェントを待たない。
       expect(bridge.sendMidTurnMessagesNow(session.sessionId, client)).toEqual({
         requested: true,
       });
@@ -43789,6 +47463,7 @@ describe('createAcpSessionBridge — mid-turn message queue (enqueueMidTurnMessa
         ),
       );
       // The message still waits for the tool boundary.
+      // メッセージは引き続きツール境界を待つ。
       await expect(
         handle.agentConnection.extMethod(MID_TURN_QUEUE_DRAIN_METHOD, {
           sessionId: session.sessionId,
@@ -43803,6 +47478,7 @@ describe('createAcpSessionBridge — mid-turn message queue (enqueueMidTurnMessa
     await bridge.shutdown();
   });
 
+  // 【補足】セッションのクローズ中は受付を拒否することを検証する。
   it('rejects admission while the session is closing', async () => {
     const closeStarted = deferred<void>();
     const closeGate = deferred<Record<string, unknown>>();
@@ -43832,6 +47508,7 @@ describe('createAcpSessionBridge — mid-turn message queue (enqueueMidTurnMessa
     await bridge.shutdown();
   });
 
+  // 【補足】セッションがクローズ中になったら、キュー内のターン途中メッセージを決して昇格させないことを検証する。
   it('never promotes a queued mid-turn message once the session is closing', async () => {
     const releases: Array<() => void> = [];
     const closeStarted = deferred<void>();
@@ -43876,6 +47553,9 @@ describe('createAcpSessionBridge — mid-turn message queue (enqueueMidTurnMessa
     await closeStarted.promise;
     // The turn settles while the session is closing: nothing the queue still
     // holds may be promoted into the FIFO.
+    //
+    // 日本語
+    // セッションのクローズ中にターンが決着する: キューがまだ保持しているものは何も FIFO に昇格させてはならない。
     releases[0]!();
     await send;
     await new Promise((r) => setTimeout(r, 10));
@@ -43885,6 +47565,10 @@ describe('createAcpSessionBridge — mid-turn message queue (enqueueMidTurnMessa
     // The message stays queued (the teardown will discard it): a promotion
     // attempt would splice it and the closing sendPrompt gate would drop it,
     // vanishing it from every ring.
+    //
+    // 日本語
+    // メッセージはキューに残る（後始末で破棄される）: 昇格を試みると、それを継ぎ込もうとして、クローズ中の sendPrompt の
+    // ゲートがそれを捨て、どのリングからも消えてしまう。
     expect(bridge.getMidTurnMessages(session.sessionId)).toEqual({
       messages: [
         expect.objectContaining({
@@ -43901,6 +47585,7 @@ describe('createAcpSessionBridge — mid-turn message queue (enqueueMidTurnMessa
     await bridge.shutdown();
   });
 
+  // 【補足】アイドルなセッションに届いた安定 ID 付きの要求を昇格させることを検証する。
   it('promotes a stable-id request that reaches an idle session', async () => {
     const { factory, release } = hangingPromptFactory();
     const bridge = makeBridge({ channelFactory: factory });
@@ -43944,7 +47629,14 @@ describe('createAcpSessionBridge — mid-turn message queue (enqueueMidTurnMessa
    * batches, so the session is busy: without the `goalTurnActive` check every
    * mid-turn insert during a Goal turn would be refused as idle — while the
    * client enables the affordance precisely because a Goal turn is non-idle.
+   *
+   * 日本語
+   * Goal のターンは子プロセス内で `prompt()` を直接使って動くので、ブリッジはそれに対する `session/prompt` RPC を決して
+   * 見ず、`pendingPromptCount` はその間ずっと 0 のままである。それでも子プロセスはツールのバッチの合間にこのキューを
+   * 排出するので、セッションはビジーである: `goalTurnActive` のチェックがないと、Goal ターン中のターン途中の挿入は
+   * すべてアイドルとして拒否されてしまう — クライアントは Goal ターンがアイドルでないからこそその操作を有効にしているのに。
    */
+  // 【補足】子プロセス主導の Goal ターンの実行中は、rejectIfIdle の挿入を受け付けることを検証する。
   it('accepts a rejectIfIdle insert while a child-driven Goal turn runs', async () => {
     const handle = makeChannel({});
     const bridge = makeBridge({ channelFactory: async () => handle.channel });
@@ -43965,6 +47657,7 @@ describe('createAcpSessionBridge — mid-turn message queue (enqueueMidTurnMessa
       ),
     ).toEqual({ accepted: true, messageId: 'goal-insert' });
     // Queued for the child's drain, NOT promoted into a prompt of its own.
+    // 子プロセスの排出のためにキューに入り、独自のプロンプトには昇格「されない」。
     expect(bridge.getPendingPrompts(session.sessionId)).toEqual([]);
     expect(
       bridge.getMidTurnMessages(session.sessionId, {
@@ -43977,6 +47670,7 @@ describe('createAcpSessionBridge — mid-turn message queue (enqueueMidTurnMessa
     await bridge.shutdown();
   });
 
+  // 【補足】終わりかけの Goal ターンが排出しなかったものを、終了理由の正否にかかわらず昇格させることを表形式で検証する。
   it.each([
     { label: 'valid', reason: 'end_turn' },
     { label: 'empty', reason: '' },
@@ -44008,6 +47702,9 @@ describe('createAcpSessionBridge — mid-turn message queue (enqueueMidTurnMessa
 
         // A Goal turn owns no prompt slot, so its end is the only signal that can
         // settle what its last drain missed, even if the reason is malformed.
+        //
+        // 日本語
+        // Goal ターンはプロンプトの枠を持たないので、その終了だけが、最後の排出で取りこぼしたものを決着させられる唯一のシグナルである。理由が不正でも同様。
         await handle.agentConnection.extNotification('_qwencode/end_turn', {
           sessionId: session.sessionId,
           reason,
@@ -44041,6 +47738,7 @@ describe('createAcpSessionBridge — mid-turn message queue (enqueueMidTurnMessa
     },
   );
 
+  // 【補足】Send now がキュー内の入力を昇格させたら、自律 Goal の承認をクリアすることを検証する。
   it('clears an autonomous Goal approval when Send now promotes queued input', async () => {
     const turnId = 'goal-turn';
     const handle = makeChannel({
@@ -44105,6 +47803,7 @@ describe('createAcpSessionBridge — mid-turn message queue (enqueueMidTurnMessa
     }
   });
 
+  // 【補足】RPC・ガード付き RPC・新しい Goal の各ケースで、失われた Goal の承認をクリアすることを検証する。
   it.each(['RPC', 'guarded RPC', 'newer Goal'] as const)(
     'clears the lost Goal approval on %s',
     async (replacement) => {
@@ -44191,6 +47890,7 @@ describe('createAcpSessionBridge — mid-turn message queue (enqueueMidTurnMessa
     },
   );
 
+  // 【補足】ガード付きプロンプトが ACP に届かなかった場合、実行中の Goal のキューと承認を保持することを検証する。
   it('keeps the running Goal queue and approvals when a guarded prompt never reaches ACP', async () => {
     const sentNow = vi.fn();
     const handle = makeChannel({
@@ -44300,6 +48000,7 @@ describe('createAcpSessionBridge — mid-turn message queue (enqueueMidTurnMessa
     }
   });
 
+  // 【補足】拒否されたガード付きプロンプトが決着する前に Goal が終わったら、Goal の入力を昇格させることを検証する。
   it('promotes Goal input when the Goal ends before a refused guarded prompt settles', async () => {
     const handle = makeChannel();
     const bridge = makeBridge({ channelFactory: async () => handle.channel });
@@ -44368,6 +48069,7 @@ describe('createAcpSessionBridge — mid-turn message queue (enqueueMidTurnMessa
     }
   });
 
+  // 【補足】横取りされた Goal の終端を 1 回だけ発行し、新しい Goal は実行中のままにすることを検証する。
   it('publishes a preempted Goal terminal once and keeps the newer Goal active', async () => {
     const handle = makeChannel();
     const bridge = makeBridge({ channelFactory: async () => handle.channel });
@@ -44432,6 +48134,7 @@ describe('createAcpSessionBridge — mid-turn message queue (enqueueMidTurnMessa
     }
   });
 
+  // 【補足】ビジー中でも、空白だけのメッセージは拒否することを検証する。
   it('rejects a whitespace-only message even while busy', async () => {
     const { factory, release } = hangingPromptFactory();
     const bridge = makeBridge({ channelFactory: factory });
@@ -44456,6 +48159,7 @@ describe('createAcpSessionBridge — mid-turn message queue (enqueueMidTurnMessa
     await bridge.shutdown();
   });
 
+  // 【補足】未知のセッションに対して SessionNotFoundError を投げることを検証する。
   it('throws SessionNotFoundError for an unknown session', async () => {
     const bridge = makeBridge({
       channelFactory: async () => makeChannel().channel,
@@ -44466,6 +48170,7 @@ describe('createAcpSessionBridge — mid-turn message queue (enqueueMidTurnMessa
     await bridge.shutdown();
   });
 
+  // 【補足】アタッチしている別のクライアントも、未排出のメッセージを削除できることを検証する。
   it('lets another attached client remove an undrained session message', async () => {
     const { factory, release } = hangingPromptFactory();
     const bridge = makeBridge({ channelFactory: factory });
@@ -44509,6 +48214,7 @@ describe('createAcpSessionBridge — mid-turn message queue (enqueueMidTurnMessa
     await bridge.shutdown();
   });
 
+  // 【補足】ターン途中メッセージを削除しても、アップロード済みの添付ファイルは保持することを検証する。
   it('keeps uploaded attachments after deleting a mid-turn message', async () => {
     const { factory, release } = hangingPromptFactory();
     const bridge = makeBridge({ channelFactory: factory });
@@ -44558,6 +48264,7 @@ describe('createAcpSessionBridge — mid-turn message queue (enqueueMidTurnMessa
     await bridge.shutdown();
   });
 
+  // 【補足】失敗する排出がメッセージを保持している間に削除が間に合わなかった場合、そのメッセージは引き続き配信されることを検証する。
   it('still delivers a message whose deletion missed while a failing drain held it', async () => {
     let release: (() => void) | undefined;
     const handle = makeChannel({
@@ -44603,6 +48310,9 @@ describe('createAcpSessionBridge — mid-turn message queue (enqueueMidTurnMessa
       .mockImplementationOnce(async () => {
         // A delete or an edit lands while the drain reads an attachment, and
         // that read then fails.
+        //
+        // 日本語
+        // 排出が添付ファイルを読んでいる間に削除や編集が届き、その後その読み取りが失敗する。
         deleteAnswer = bridge.removeMidTurnMessage(
           session.sessionId,
           'u2',
@@ -44624,6 +48334,9 @@ describe('createAcpSessionBridge — mid-turn message queue (enqueueMidTurnMessa
     }
     // The client was told the message is no longer its to change, so it is
     // delivered as that answer says rather than dropped.
+    //
+    // 日本語
+    // クライアントには「そのメッセージはもう変更できない」と伝えられたので、捨てるのではなく、その応答のとおりに配信される。
     expect(deleteAnswer).toEqual({ removed: false });
     const next = await handle.agentConnection.extMethod(
       'craft/drainMidTurnQueue',
@@ -44636,6 +48349,7 @@ describe('createAcpSessionBridge — mid-turn message queue (enqueueMidTurnMessa
     await bridge.shutdown();
   });
 
+  // 【補足】添付ファイル参照が既に無効になっている同一 ID の再試行にも、確認応答を返すことを検証する。
   it('acks a same-id retry whose attachment reference is dead', async () => {
     const { factory, release } = hangingPromptFactory();
     const bridge = makeBridge({ channelFactory: factory });
@@ -44675,6 +48389,9 @@ describe('createAcpSessionBridge — mid-turn message queue (enqueueMidTurnMessa
     // Deleting the queued message keeps the upload, so remove it too: the
     // retried reference must be genuinely dead for the ordering below to be
     // at stake.
+    //
+    // 日本語
+    // キュー内のメッセージを削除してもアップロードは残るので、それも削除する: 下の順序が問題になるには、再試行の参照が本当に無効でなければならない。
     expect(
       await bridge.removeSessionAttachment(
         session.sessionId,
@@ -44687,6 +48404,11 @@ describe('createAcpSessionBridge — mid-turn message queue (enqueueMidTurnMessa
     // and ack, not throw session_attachment_gone (410). Hoisting the
     // reference validation above the rings — validating inputs first — turns
     // this into a 410 for a message the daemon already owns and settled.
+    //
+    // 日本語
+    // 削除によってその ID は決着済みになった。同一 ID の再試行は決着済みのリングに当たって確認応答を返さなければならず、
+    // session_attachment_gone（410）を投げてはならない。参照の検証をリングより上に引き上げる（入力を先に検証する）と、
+    // デーモンが既に所有し決着させたメッセージに対して 410 を返すことになってしまう。
     expect(
       bridge.enqueueMidTurnMessage(
         session.sessionId,
@@ -44702,6 +48424,7 @@ describe('createAcpSessionBridge — mid-turn message queue (enqueueMidTurnMessa
     await bridge.shutdown();
   });
 
+  // 【補足】アイドルの判定より前に、無効な添付ファイル参照を断ることを検証する。
   it('declines a dead attachment reference before the idle verdict', async () => {
     const { factory } = hangingPromptFactory();
     const bridge = makeBridge({ channelFactory: factory });
@@ -44725,6 +48448,11 @@ describe('createAcpSessionBridge — mid-turn message queue (enqueueMidTurnMessa
     // ordinary prompt route — which validates references too, so the message
     // would dead-end two hops later behind a verdict that was never the real
     // cause. The decline runs first.
+    //
+    // 日本語
+    // 何も実行されていないので、安価な判定は `{ accepted: false, reason: 'session_idle' }` と答え、クライアントを通常の
+    // プロンプトのルートに送るはずだ — そこでも参照は検証されるので、メッセージは 2 段階後に、本当の原因ではない判定の
+    // 陰で行き止まりになってしまう。そのため断りを先に実行する。
     expect(() =>
       bridge.enqueueMidTurnMessage(
         session.sessionId,
@@ -44739,6 +48467,7 @@ describe('createAcpSessionBridge — mid-turn message queue (enqueueMidTurnMessa
     await bridge.shutdown();
   });
 
+  // 【補足】受付が再試行されても、削除済みの安定 ID を再作成しないことを検証する。
   it('does not recreate a deleted stable id when its admission is retried', async () => {
     const { factory, release } = hangingPromptFactory();
     const bridge = makeBridge({ channelFactory: factory });
@@ -44822,6 +48551,7 @@ describe('createAcpSessionBridge — mid-turn message queue (enqueueMidTurnMessa
     await bridge.shutdown();
   });
 
+  // 【補足】同じテキストの 2 つのメッセージに別々の安定 ID を発行し、独立して削除できることを検証する。
   it('mints distinct stable ids so two same-text messages remove independently', async () => {
     const { factory, release } = hangingPromptFactory();
     const bridge = makeBridge({ channelFactory: factory });
@@ -44851,6 +48581,9 @@ describe('createAcpSessionBridge — mid-turn message queue (enqueueMidTurnMessa
     expect(second.messageId).toEqual(expect.any(String));
     // A reused or unstable id would couple the two entries; each admission must
     // mint its own so a removal addresses exactly one of them.
+    //
+    // 日本語
+    // 再利用された ID や不安定な ID は 2 つのエントリを結び付けてしまう。各受付は独自の ID を発行し、削除がちょうど 1 つを指すようにしなければならない。
     expect(first.messageId).not.toBe(second.messageId);
 
     expect(
@@ -44860,6 +48593,9 @@ describe('createAcpSessionBridge — mid-turn message queue (enqueueMidTurnMessa
     ).toEqual({ removed: true });
     // The first entry survives its sibling's removal and is independently
     // removable by its own id.
+    //
+    // 日本語
+    // 最初のエントリは兄弟の削除を生き延び、自身の ID で独立して削除できる。
     expect(
       bridge.removeMidTurnMessage(session.sessionId, first.messageId!, {
         clientId: session.clientId,
@@ -44876,6 +48612,7 @@ describe('createAcpSessionBridge — mid-turn message queue (enqueueMidTurnMessa
     await bridge.shutdown();
   });
 
+  // 【補足】子プロセスの接続を通じてキューを排出し、2 回目の排出は空であることを検証する。
   it('drains the queue through the child connection; a second drain is empty', async () => {
     let release: (() => void) | undefined;
     const handle = makeChannel({
@@ -44906,6 +48643,10 @@ describe('createAcpSessionBridge — mid-turn message queue (enqueueMidTurnMessa
 
     // The child pulls them via the ext-method the real Session calls between
     // tool batches — exercising bridge queue ⇄ BridgeClient.extMethod end to end.
+    //
+    // 日本語
+    // 子プロセスは、本物の Session がツールのバッチの合間に呼ぶ拡張メソッドでそれらを取り出す — ブリッジのキュー ⇄
+    // BridgeClient.extMethod をエンドツーエンドで動かす。
     const drained = await handle.agentConnection.extMethod(
       'craft/drainMidTurnQueue',
       { sessionId: session.sessionId },
@@ -44927,6 +48668,7 @@ describe('createAcpSessionBridge — mid-turn message queue (enqueueMidTurnMessa
       hasQueuedPrompt: false,
     });
     // Spliced out, so the next batch's drain is empty.
+    // 取り出されたので、次のバッチの排出は空になる。
     expect(
       await handle.agentConnection.extMethod('craft/drainMidTurnQueue', {
         sessionId: session.sessionId,
@@ -44938,6 +48680,7 @@ describe('createAcpSessionBridge — mid-turn message queue (enqueueMidTurnMessa
     await bridge.shutdown();
   });
 
+  // 【補足】メディアブロックを、テキストと並ぶ構造化された項目として排出することを検証する。
   it('drains media blocks as structured items alongside the text', async () => {
     let release: (() => void) | undefined;
     const handle = makeChannel({
@@ -44978,6 +48721,7 @@ describe('createAcpSessionBridge — mid-turn message queue (enqueueMidTurnMessa
       ),
     ).toEqual({ accepted: true, messageId: 'media-1' });
     // Empty text is admitted when media blocks are present.
+    // メディアブロックがあれば、空のテキストも受け付けられる。
     expect(
       bridge.enqueueMidTurnMessage(
         session.sessionId,
@@ -44988,12 +48732,14 @@ describe('createAcpSessionBridge — mid-turn message queue (enqueueMidTurnMessa
       ),
     ).toEqual({ accepted: true, messageId: 'media-2' });
     // No text AND no media stays rejected.
+    // テキストもメディアもないものは引き続き拒否される。
     expect(
       bridge.enqueueMidTurnMessage(session.sessionId, '', undefined, 'nope', {
         content: [],
       }),
     ).toEqual({ accepted: false });
     // Same-id retry with the SAME payload is idempotent...
+    // 「同じ」ペイロードでの同一 ID の再試行は冪等である…
     expect(
       bridge.enqueueMidTurnMessage(
         session.sessionId,
@@ -45005,6 +48751,9 @@ describe('createAcpSessionBridge — mid-turn message queue (enqueueMidTurnMessa
     ).toEqual({ accepted: true, messageId: 'media-1' });
     // ...but a same-id retry with DIFFERENT media is rejected, so the
     // original attachments can never be silently swapped.
+    //
+    // 日本語
+    // …しかし「異なる」メディアでの同一 ID の再試行は拒否されるので、元の添付ファイルが黙って差し替えられることは決してない。
     expect(
       bridge.enqueueMidTurnMessage(
         session.sessionId,
@@ -45026,6 +48775,7 @@ describe('createAcpSessionBridge — mid-turn message queue (enqueueMidTurnMessa
           messageId: 'media-1',
           displayText: 'see this',
           // Text blocks from `content` are dropped — the text rides `message`.
+          // `content` のテキストブロックは捨てられる — テキストは `message` で運ばれる。
           content: [{ type: 'text', text: 'see this' }, image],
         },
         { messageId: 'media-2', displayText: '', content: [image] },
@@ -45038,6 +48788,7 @@ describe('createAcpSessionBridge — mid-turn message queue (enqueueMidTurnMessa
     await bridge.shutdown();
   });
 
+  // 【補足】メディア付きメッセージを、そのブロックごとプロンプト FIFO に昇格させることを検証する。
   it('promotes a media message into the prompt FIFO with its blocks', async () => {
     const prompts: unknown[] = [];
     const releases: Array<() => void> = [];
@@ -45059,6 +48810,7 @@ describe('createAcpSessionBridge — mid-turn message queue (enqueueMidTurnMessa
     } as const;
 
     // Idle session: the message is promoted straight into the FIFO.
+    // アイドルなセッション: メッセージは FIFO にそのまま昇格される。
     expect(
       bridge.enqueueMidTurnMessage(
         session.sessionId,
@@ -45076,6 +48828,7 @@ describe('createAcpSessionBridge — mid-turn message queue (enqueueMidTurnMessa
     );
 
     // Image-only promotion keeps the prompt media-only.
+    // 画像のみの昇格では、プロンプトもメディアのみのまま。
     expect(
       bridge.enqueueMidTurnMessage(
         session.sessionId,
@@ -45094,6 +48847,7 @@ describe('createAcpSessionBridge — mid-turn message queue (enqueueMidTurnMessa
     await bridge.shutdown();
   });
 
+  // 【補足】昇格したターン途中メッセージの再試行を照合する際、旧来の音声（legacy audio）は無視することを検証する。
   it('ignores legacy audio when matching a promoted mid-turn retry', async () => {
     const done = deferred<void>();
     const handle = makeChannel({
@@ -45134,6 +48888,7 @@ describe('createAcpSessionBridge — mid-turn message queue (enqueueMidTurnMessa
     await bridge.shutdown();
   });
 
+  // 【補足】未排出のメディア付きメッセージを、決着時にそのブロックごと昇格させることを検証する。
   it('promotes an undrained media message at settle with its blocks', async () => {
     const prompts: unknown[] = [];
     const releases: Array<() => void> = [];
@@ -45178,6 +48933,9 @@ describe('createAcpSessionBridge — mid-turn message queue (enqueueMidTurnMessa
 
     // The turn settles without draining: the message promotes into the FIFO
     // and must keep its media blocks.
+    //
+    // 日本語
+    // ターンが排出せずに決着する: メッセージは FIFO に昇格し、メディアブロックを保持しなければならない。
     releases[0]!();
     await t1;
     await vi.waitFor(() => expect(prompts).toHaveLength(2));
@@ -45192,6 +48950,7 @@ describe('createAcpSessionBridge — mid-turn message queue (enqueueMidTurnMessa
     await bridge.shutdown();
   });
 
+  // 【補足】期限切れのメディアを決着時に格下げしつつ、後続のメッセージは飛ばさないことを検証する。
   it('degrades expired media at settle without skipping later messages', async () => {
     const prompts: unknown[] = [];
     const releases: Array<() => void> = [];
@@ -45257,10 +49016,15 @@ describe('createAcpSessionBridge — mid-turn message queue (enqueueMidTurnMessa
     await bridge.shutdown();
   });
 
+  // 【補足】決着前に参照の 1 つが削除されても、解決可能な兄弟の参照は残すことを検証する。
   it('keeps resolvable siblings when one reference is removed before settle', async () => {
     // The settle-time degrade must drop only the removed reference: the
     // sibling the store still holds reaches the model instead of being
     // swallowed by a wholesale marker.
+    //
+    // 日本語
+    // 決着時の格下げは、削除された参照だけを落とさなければならない: ストアがまだ保持している兄弟は、丸ごとのマーカーに
+    // 飲み込まれるのではなく、モデルに届く。
     const prompts: unknown[] = [];
     const releases: Array<() => void> = [];
     const handle = makeChannel({
@@ -45331,6 +49095,7 @@ describe('createAcpSessionBridge — mid-turn message queue (enqueueMidTurnMessa
     await bridge.shutdown();
   });
 
+  // 【補足】受付から送出までの間に参照の 1 つが無効になっても、解決可能な兄弟は残すことを検証する。
   it('keeps a resolvable sibling when one reference dies between admission and dispatch', async () => {
     const prompts: unknown[] = [];
     const releases: Array<() => void> = [];
@@ -45383,6 +49148,7 @@ describe('createAcpSessionBridge — mid-turn message queue (enqueueMidTurnMessa
     releases[0]!();
     await first;
     // m1 promoted to running; m2 admitted queued behind it.
+    // m1 は実行中に昇格し、m2 はその後ろにキュー待ちとして受け付けられた。
     await vi.waitFor(() => expect(prompts).toHaveLength(2));
 
     await bridge.removeSessionAttachment(
@@ -45397,6 +49163,9 @@ describe('createAcpSessionBridge — mid-turn message queue (enqueueMidTurnMessa
     await vi.waitFor(() => expect(prompts).toHaveLength(3));
     // The dispatch-time degrade drops only the dead reference; the stored
     // sibling still reaches the model.
+    //
+    // 日本語
+    // 送出時の格下げは無効になった参照だけを落とす。保存されている兄弟は引き続きモデルに届く。
     expect(prompts[2]).toEqual([
       {
         type: 'text',
@@ -45419,6 +49188,7 @@ describe('createAcpSessionBridge — mid-turn message queue (enqueueMidTurnMessa
     await bridge.shutdown();
   });
 
+  // 【補足】受付から送出までの間に削除されたメディアをその場で格下げし、FIFO の順序と終端 1 回を保つことを検証する。
   it('degrades media removed between admission and dispatch in place, keeping FIFO order and one terminal', async () => {
     const prompts: unknown[] = [];
     const releases: Array<() => void> = [];
@@ -45455,6 +49225,10 @@ describe('createAcpSessionBridge — mid-turn message queue (enqueueMidTurnMessa
     // Two undrained messages: at settle the first promotes to running and
     // this one is admitted QUEUED behind it — the window in which its media
     // can disappear after admission but before dispatch.
+    //
+    // 日本語
+    // 未排出のメッセージが 2 つ: 決着時に 1 つ目が実行中に昇格し、こちらはその後ろに「キュー待ち」として受け付けられる —
+    // 受付後・送出前にメディアが消え得る区間である。
     expect(
       bridge.enqueueMidTurnMessage(
         session.sessionId,
@@ -45485,6 +49259,7 @@ describe('createAcpSessionBridge — mid-turn message queue (enqueueMidTurnMessa
       },
     );
     // An ordinary prompt admitted after the media message must stay behind it.
+    // メディア付きメッセージの後に受け付けた通常のプロンプトは、その後ろにとどまらなければならない。
     const p3 = bridge.sendPrompt(
       session.sessionId,
       { sessionId: session.sessionId, prompt: [{ type: 'text', text: 'p3' }] },
@@ -45495,6 +49270,9 @@ describe('createAcpSessionBridge — mid-turn message queue (enqueueMidTurnMessa
     releases[1]!();
     // The degraded prompt keeps its FIFO position instead of re-admitting at
     // the tail behind p3.
+    //
+    // 日本語
+    // 格下げされたプロンプトは、p3 の後ろの末尾に再受付されるのではなく、FIFO 内の位置を保つ。
     await vi.waitFor(() => expect(prompts).toHaveLength(3));
     expect(prompts[2]).toEqual([
       {
@@ -45513,6 +49291,9 @@ describe('createAcpSessionBridge — mid-turn message queue (enqueueMidTurnMessa
 
     // One terminal per promptId, and the degraded turn completes normally —
     // a re-admitted fallback would publish turn_error then a second terminal.
+    //
+    // 日本語
+    // promptId ごとに終端は 1 つで、格下げされたターンは通常どおり完了する — 再受付によるフォールバックだと、turn_error の後に 2 つ目の終端が発行されてしまう。
     const terminalsFor = (promptId: string) =>
       events.filter(
         (e) =>
@@ -45526,6 +49307,7 @@ describe('createAcpSessionBridge — mid-turn message queue (enqueueMidTurnMessa
         expect(terms[0]?.type).toBe('turn_complete');
       }
       // No second admission: exactly one started event for the degraded turn.
+      // 2 回目の受付はない: 格下げされたターンの started イベントはちょうど 1 つ。
       expect(
         events.filter(
           (e) => e.type === 'pending_prompt_started' && e.promptId === 'mid-m2',
@@ -45536,6 +49318,7 @@ describe('createAcpSessionBridge — mid-turn message queue (enqueueMidTurnMessa
     await bridge.shutdown();
   });
 
+  // 【補足】完全にデタッチされたセッションでも、先送りされたクローズと競合せずにその場で格下げすることを検証する。
   it('degrades in place on a fully detached session instead of racing the deferred close', async () => {
     const prompts: unknown[] = [];
     const releases: Array<() => void> = [];
@@ -45580,14 +49363,17 @@ describe('createAcpSessionBridge — mid-turn message queue (enqueueMidTurnMessa
     ).toEqual({ accepted: true, messageId: 'detached-m2' });
 
     // Fully detached from here: no attached clients and no subscribers.
+    // ここから完全にデタッチされる: アタッチしたクライアントも購読者もいない。
     await bridge.detachClient(session.sessionId, session.clientId);
 
     releases[0]!();
     await first;
     // m1 promoted to running, m2 admitted queued behind it.
+    // m1 は実行中に昇格し、m2 はその後ろにキュー待ちとして受け付けられた。
     await vi.waitFor(() => expect(prompts).toHaveLength(2));
 
     // Media disappears between admission and dispatch (async arm).
+    // 受付から送出までの間にメディアが消える（非同期の分岐）。
     await bridge.removeSessionAttachment(
       session.sessionId,
       reference.attachmentId,
@@ -45597,6 +49383,10 @@ describe('createAcpSessionBridge — mid-turn message queue (enqueueMidTurnMessa
     // The degraded prompt must still reach the child — a re-admitted
     // fallback loses the race with the deferred close-on-prompt-complete
     // on a detached session and is swallowed by `session_closing`.
+    //
+    // 日本語
+    // 格下げされたプロンプトはそれでも子プロセスに届かなければならない — 再受付によるフォールバックは、デタッチ済みの
+    // セッションでは先送りされた「プロンプト完了時のクローズ」との競合に負け、`session_closing` に飲み込まれてしまう。
     await vi.waitFor(() => expect(prompts).toHaveLength(3));
     expect(prompts[2]).toEqual([
       {
@@ -45613,6 +49403,7 @@ describe('createAcpSessionBridge — mid-turn message queue (enqueueMidTurnMessa
     await bridge.shutdown();
   });
 
+  // 【補足】決着時に、未排出のメッセージをすべて昇格させることを検証する。
   it('promotes every undrained message at settle', async () => {
     const releases: Array<() => void> = [];
     const handle = makeChannel({
@@ -45665,6 +49456,7 @@ describe('createAcpSessionBridge — mid-turn message queue (enqueueMidTurnMessa
     await bridge.shutdown();
   });
 
+  // 【補足】クライアントがデタッチした後でも、上限を再適用せずにメッセージを昇格させることを検証する。
   it('promotes messages after their client detaches without reapplying the cap', async () => {
     const prompts: string[] = [];
     const goalApprovalMeta: unknown[] = [];
@@ -45741,6 +49533,7 @@ describe('createAcpSessionBridge — mid-turn message queue (enqueueMidTurnMessa
     await bridge.shutdown();
   });
 
+  // 【補足】昇格済みのメッセージを、共有のターン途中メッセージ API で削除できることを検証する。
   it('removes a promoted message through the shared mid-turn API', async () => {
     const prompts: string[] = [];
     const releases: Array<() => void> = [];
@@ -45793,6 +49586,7 @@ describe('createAcpSessionBridge — mid-turn message queue (enqueueMidTurnMessa
     await bridge.shutdown();
   });
 
+  // 【補足】通常の保留プロンプトは、ターン途中メッセージ API では削除しないことを検証する。
   it('does not remove an ordinary pending prompt through the mid-turn API', async () => {
     const releases: Array<() => void> = [];
     const handle = makeChannel({
@@ -45839,6 +49633,7 @@ describe('createAcpSessionBridge — mid-turn message queue (enqueueMidTurnMessa
     await bridge.shutdown();
   });
 
+  // 【補足】連続するプロンプトの FIFO をまたいでもキューを保持し、本当にアイドルになったときだけクリアすることを検証する。
   it('keeps the queue across a back-to-back prompt FIFO, clearing only at true idle', async () => {
     const releases: Array<() => void> = [];
     const handle = makeChannel({
@@ -45874,7 +49669,7 @@ describe('createAcpSessionBridge — mid-turn message queue (enqueueMidTurnMessa
 
     const p1 = send('p1', 'prompt-1');
     await new Promise((r) => setTimeout(r, 10));
-    const p2 = send('p2', 'prompt-2'); // queued behind p1 ⇒ pendingPromptCount = 2
+    const p2 = send('p2', 'prompt-2'); // queued behind p1 ⇒ pendingPromptCount = 2 （p1 の後ろでキュー待ち ⇒ pendingPromptCount = 2）
     expect(
       await handle.agentConnection.extMethod('craft/drainMidTurnQueue', {
         sessionId: session.sessionId,
@@ -45889,9 +49684,10 @@ describe('createAcpSessionBridge — mid-turn message queue (enqueueMidTurnMessa
       messageId: expect.any(String),
     });
 
-    releases[0]!(); // settle p1 — session still busy (p2 pending), so NOT idle
+    releases[0]!(); // settle p1 — session still busy (p2 pending), so NOT idle （p1 を決着させる — セッションはまだビジー（p2 が保留中）なので、アイドル「ではない」）
     await new Promise((r) => setTimeout(r, 10));
     // Survived the p1→p2 boundary: the clear only fires at true idle.
+    // p1→p2 の境界を生き延びた: クリアは本当にアイドルになったときだけ発火する。
     expect(
       await handle.agentConnection.extMethod('craft/drainMidTurnQueue', {
         sessionId: session.sessionId,
@@ -45915,6 +49711,7 @@ describe('createAcpSessionBridge — mid-turn message queue (enqueueMidTurnMessa
     await bridge.shutdown();
   });
 
+  // 【補足】キュー内のターン間でセッション更新の帰属先を切り替え、アイドルでクリアすることを検証する。
   it('switches session-update attribution between queued turns and clears it at idle', async () => {
     const releases: Array<() => void> = [];
     const handle = makeChannel({
@@ -46005,11 +49802,17 @@ describe('createAcpSessionBridge — mid-turn message queue (enqueueMidTurnMessa
     await bridge.shutdown();
   });
 
+  // 【補足】メンバーでないクライアント ID を拒否することを検証する（/prompt や /btw の認可と同様）。
   it('rejects a non-member client id (mirrors /prompt and /btw authorization)', async () => {
     // The route forwards the client-declared id; the bridge must authorize it
     // against THIS session before queuing — a token-holding client bound to
     // another session must not push into this turn. The check runs before the
     // message validation, so it throws even on an idle session.
+    //
+    // 日本語
+    // ルートはクライアントが宣言した ID を転送する。ブリッジはキューに入れる前に、それを「この」セッションに対して
+    // 認可しなければならない — 別のセッションに紐付いたトークン保持クライアントが、このターンに書き込めてはならない。
+    // このチェックはメッセージの検証より先に実行されるので、アイドルなセッションでも例外を投げる。
     const bridge = makeBridge({
       channelFactory: async () => makeChannel().channel,
     });
@@ -46022,6 +49825,7 @@ describe('createAcpSessionBridge — mid-turn message queue (enqueueMidTurnMessa
     await bridge.shutdown();
   });
 
+  // 【補足】セッション全体への注入（injection）フレームを発行することを検証する。
   it('publishes a session-wide injection frame', async () => {
     let release: (() => void) | undefined;
     const handle = makeChannel({
@@ -46061,6 +49865,9 @@ describe('createAcpSessionBridge — mid-turn message queue (enqueueMidTurnMessa
 
     // Subscribe before the drain so the live injection frame is captured. The
     // hanging prompt publishes nothing in between, so it is the first frame.
+    //
+    // 日本語
+    // 排出の前に購読し、ライブの注入フレームを捕捉する。固まったプロンプトは間に何も発行しないので、それが最初のフレームになる。
     const abort = new AbortController();
     const iter = bridge.subscribeEvents(session.sessionId, {
       signal: abort.signal,
@@ -46102,6 +49909,7 @@ describe('createAcpSessionBridge — mid-turn message queue (enqueueMidTurnMessa
     await bridge.shutdown();
   });
 
+  // 【補足】MAX_MID_TURN_QUEUE_DEPTH（20）を超えたら拒否することを検証する（DoS 対策の上限）。
   it('rejects past MAX_MID_TURN_QUEUE_DEPTH (20) — the DoS bound', async () => {
     const { factory, release } = hangingPromptFactory();
     const bridge = makeBridge({ channelFactory: factory });
@@ -46148,6 +49956,7 @@ describe('createAcpSessionBridge — mid-turn message queue (enqueueMidTurnMessa
     await bridge.shutdown();
   });
 
+  // 【補足】呼び出し元のメッセージ ID を冪等に使うことを検証する。
   it('uses a caller message id idempotently', async () => {
     const { factory, release } = hangingPromptFactory();
     const bridge = makeBridge({ channelFactory: factory });
@@ -46199,6 +50008,7 @@ describe('createAcpSessionBridge — mid-turn message queue (enqueueMidTurnMessa
     await bridge.shutdown();
   });
 
+  // 【補足】キューに入れる前にメッセージをトリムすることを検証する（排出はトリム後のテキストを返す）。
   it('trims the message before queuing (drain returns the trimmed text)', async () => {
     let release: (() => void) | undefined;
     const handle = makeChannel({
@@ -46248,6 +50058,7 @@ describe('createAcpSessionBridge — mid-turn message queue (enqueueMidTurnMessa
     await bridge.shutdown();
   });
 
+  // 【補足】getMidTurnMessages が共有されたすべてのメッセージを返すことを検証する。
   it('getMidTurnMessages returns every shared message', async () => {
     let release: (() => void) | undefined;
     const handle = makeChannel({
@@ -46314,6 +50125,7 @@ describe('createAcpSessionBridge — mid-turn message queue (enqueueMidTurnMessa
     await bridge.shutdown();
   });
 
+  // 【補足】getMidTurnMessages が添付ファイルのブロックも返し、再読み込みでも保持されることを検証する。
   it('getMidTurnMessages returns attachment blocks so a refresh keeps them', async () => {
     let release: (() => void) | undefined;
     const handle = makeChannel({
@@ -46392,6 +50204,7 @@ describe('createAcpSessionBridge — mid-turn message queue (enqueueMidTurnMessa
     await bridge.shutdown();
   });
 
+  // 【補足】セッションのバイト予算を超えるキュー内インライン添付ファイルを拒否することを検証する。
   it('rejects queued inline attachments past the session byte budget', async () => {
     const releases: Array<() => void> = [];
     const handle = makeChannel({
@@ -46446,6 +50259,7 @@ describe('createAcpSessionBridge — mid-turn message queue (enqueueMidTurnMessa
     await bridge.shutdown();
   });
 
+  // 【補足】getPendingPrompts が再読み込み用に添付ファイルのブロックを返すことを検証する。
   it('getPendingPrompts returns attachment blocks for refresh', async () => {
     let release: (() => void) | undefined;
     const handle = makeChannel({
@@ -46473,6 +50287,7 @@ describe('createAcpSessionBridge — mid-turn message queue (enqueueMidTurnMessa
     );
 
     // Start first prompt that will hang
+    // 固まる最初のプロンプトを開始する
     bridge.sendPrompt(
       session.sessionId,
       {
@@ -46484,6 +50299,7 @@ describe('createAcpSessionBridge — mid-turn message queue (enqueueMidTurnMessa
     );
 
     // Send second prompt with media - it should be queued
+    // メディア付きの 2 つ目のプロンプトを送る — キューに入るはず
     bridge.sendPrompt(
       session.sessionId,
       {
@@ -46495,6 +50311,7 @@ describe('createAcpSessionBridge — mid-turn message queue (enqueueMidTurnMessa
     );
 
     // Wait for both prompts to be in the queue
+    // 両方のプロンプトがキューに入るのを待つ
     await new Promise((r) => setTimeout(r, 20));
     const pending = bridge.getPendingPrompts(session.sessionId);
     expect(pending).toHaveLength(2);
@@ -46510,10 +50327,15 @@ describe('createAcpSessionBridge — mid-turn message queue (enqueueMidTurnMessa
     await bridge.shutdown();
   });
 
+  // 【補足】getMidTurnMessages が、排出された安定 ID を決着済みリングに移すことを検証する。
   it('getMidTurnMessages moves drained stable ids into the settled ring', async () => {
     // The reconciliation contract: after a drain, a client that missed the
     // SSE echo (or refreshed the page) sees its messageId under
     // `settledMessageIds` and must NOT resend the message.
+    //
+    // 日本語
+    // 整合の契約: 排出の後、SSE のエコーを見逃した（またはページを再読み込みした）クライアントは、自分の messageId を
+    // `settledMessageIds` の下に見つけ、メッセージを再送しては「ならない」。
     let release: (() => void) | undefined;
     const handle = makeChannel({
       promptImpl: async () => {
@@ -46565,6 +50387,7 @@ describe('createAcpSessionBridge — mid-turn message queue (enqueueMidTurnMessa
     await bridge.shutdown();
   });
 
+  // 【補足】getMidTurnMessages が、未知のセッションや紐付いていないクライアント ID に対して例外を投げることを検証する。
   it('getMidTurnMessages throws for unknown sessions and unbound client ids', async () => {
     const bridge = makeBridge({
       channelFactory: async () => makeChannel().channel,
@@ -46581,11 +50404,16 @@ describe('createAcpSessionBridge — mid-turn message queue (enqueueMidTurnMessa
     await bridge.shutdown();
   });
 
+  // 【補足】昇格したプロンプトの完了後でも、再試行には昇格済みリングから応答することを検証する。
   it('answers a retry from the promoted ring after the promoted prompt completes', async () => {
     // An ambiguous HTTP retry of a stable id that was already promoted and has
     // since completed (id no longer pending, only in the promoted ring) must
     // be answered from the ring — falling through to the idle promote branch
     // would run the message a second time.
+    //
+    // 日本語
+    // 既に昇格して完了した（ID はもう保留中ではなく、昇格済みリングにだけある）安定 ID に対するあいまいな HTTP の再試行には、
+    // リングから応答しなければならない — アイドル時の昇格分岐にフォールスルーすると、メッセージが 2 回実行されてしまう。
     const prompts: string[] = [];
     const handle = makeChannel({
       promptImpl: async (req) => {
@@ -46624,6 +50452,7 @@ describe('createAcpSessionBridge — mid-turn message queue (enqueueMidTurnMessa
     await bridge.shutdown();
   });
 
+  // 【補足】画像のみの再試行にも、2 回実行せずに昇格済みリングから応答することを検証する。
   it('answers an image-only retry from the promoted ring without running it twice', async () => {
     const prompts: unknown[] = [];
     const handle = makeChannel({
@@ -46668,6 +50497,7 @@ describe('createAcpSessionBridge — mid-turn message queue (enqueueMidTurnMessa
     await bridge.shutdown();
   });
 
+  // 【補足】決着時に、未排出の複数のメッセージを FIFO 順に昇格させることを検証する。
   it('promotes multiple undrained messages at settle in FIFO order', async () => {
     const prompts: string[] = [];
     const releases: Array<() => void> = [];
@@ -46726,9 +50556,13 @@ describe('createAcpSessionBridge — mid-turn message queue (enqueueMidTurnMessa
     await bridge.shutdown();
   });
 
+  // 【補足】多数の削除をまたいでも、決着済みリングの大きさに上限があることを検証する。
   it('bounds the settled ring across many removals', async () => {
     // rememberMidTurnId (shared by remove and promote) must evict the oldest
     // ids; a long session's many deletions must not grow the ring unboundedly.
+    //
+    // 日本語
+    // rememberMidTurnId（削除と昇格で共有）は最も古い ID を追い出さなければならない。長いセッションでの多数の削除によってリングが際限なく大きくなってはならない。
     const { factory, release } = hangingPromptFactory();
     const bridge = makeBridge({ channelFactory: factory });
     const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
@@ -46776,6 +50610,7 @@ describe('createAcpSessionBridge — mid-turn message queue (enqueueMidTurnMessa
     await bridge.shutdown();
   });
 
+  // 【補足】多数のアイドル時昇格をまたいでも、昇格済みリングの大きさに上限があることを検証する。
   it('bounds the promoted ring across many idle promotions', async () => {
     const handle = makeChannel({
       promptImpl: async () => ({ stopReason: 'end_turn' }),
@@ -46817,10 +50652,15 @@ describe('createAcpSessionBridge — mid-turn message queue (enqueueMidTurnMessa
     await bridge.shutdown();
   });
 
+  // 【補足】条件付きクローズの確認中は、ターン途中メッセージの受付を拒否することを検証する。
   it('rejects mid-turn admission while a conditional close is being confirmed', async () => {
     // `closing` is false for the whole confirmation round trip; the gate must
     // cover `activeWorkCloseInFlight` like `sendPrompt` does, or a message
     // acked and promoted in that window is dropped by the teardown it raced.
+    //
+    // 日本語
+    // 確認の往復の間ずっと `closing` は false である。ゲートは `sendPrompt` と同様に `activeWorkCloseInFlight` もカバーしなければ
+    // ならない。さもないと、その区間に確認応答されて昇格したメッセージは、競合した後始末によって捨てられてしまう。
     const closeRequested = deferred<void>();
     const closeResponse = deferred<Record<string, unknown>>();
     const handle = makeChannel({
@@ -46875,11 +50715,17 @@ describe('createAcpSessionBridge — mid-turn message queue (enqueueMidTurnMessa
     await bridge.shutdown();
   });
 
+  // 【補足】すぐに開始される昇格メッセージについて pending_prompt_started を発行することを検証する。
   it('publishes pending_prompt_started for a promoted message that starts immediately', async () => {
     // The settle-window case: the POST lands after the turn settled, so the
     // message is promoted and starts without a queued phase. Only the started
     // event tells the originator to render the user message (its own stream
     // echo is suppressed and no client-side row exists).
+    //
+    // 日本語
+    // 決着区間のケース: POST がターンの決着後に届くので、メッセージは昇格し、キュー待ちの段階なしに開始される。
+    // 発信者にユーザーメッセージを描画するよう伝えるのは started イベントだけである（自身のストリームのエコーは抑止され、
+    // クライアント側の行も存在しない）。
     const prompts: string[] = [];
     const releases: Array<() => void> = [];
     const handle = makeChannel({
@@ -46927,6 +50773,7 @@ describe('createAcpSessionBridge — mid-turn message queue (enqueueMidTurnMessa
       ).toBe(true),
     );
     // An immediate start never queues: the added event would be unpaired.
+    // 即時の開始は決してキューに入らない: added イベントは対にならない。
     expect(
       events.filter(
         (event) =>
@@ -46944,9 +50791,13 @@ describe('createAcpSessionBridge — mid-turn message queue (enqueueMidTurnMessa
     await bridge.shutdown();
   });
 
+  // 【補足】アイドルなセッションでの queueOnly のキュー投入は、昇格させずに拒否することを検証する。
   it('rejects a queueOnly enqueue on an idle session instead of promoting', async () => {
     // Live steering passes `queueOnly`: an idle session must hand the next
     // turn back to the caller instead of running a bare promoted prompt.
+    //
+    // 日本語
+    // ライブの誘導（steering）は `queueOnly` を渡す: アイドルなセッションは、素の昇格プロンプトを実行するのではなく、次のターンを呼び出し元に返さなければならない。
     let promptCalls = 0;
     const handle = makeChannel({
       promptImpl: async () => {
@@ -46973,6 +50824,7 @@ describe('createAcpSessionBridge — mid-turn message queue (enqueueMidTurnMessa
     ).toEqual([]);
 
     // The default path still promotes on idle.
+    // 既定の経路はアイドル時に引き続き昇格させる。
     expect(
       bridge.enqueueMidTurnMessage(
         session.sessionId,
@@ -46985,6 +50837,7 @@ describe('createAcpSessionBridge — mid-turn message queue (enqueueMidTurnMessa
     await bridge.shutdown();
   });
 
+  // 【補足】公開のキュー投入は、rejectIfIdle が設定されているときだけアイドル時に拒否することを検証する。
   it('rejects a public enqueue on idle only when rejectIfIdle is set', async () => {
     let promptCalls = 0;
     const handle = makeChannel({
@@ -47010,6 +50863,7 @@ describe('createAcpSessionBridge — mid-turn message queue (enqueueMidTurnMessa
     await bridge.shutdown();
   });
 
+  // 【補足】セッションがビジーの間は、queueOnly のキュー投入も引き続きキューに入れることを検証する。
   it('still queues a queueOnly enqueue while the session is busy', async () => {
     const release = deferred<void>();
     const prompts: string[] = [];
@@ -47115,10 +50969,15 @@ describe('createAcpSessionBridge — mid-turn message queue (enqueueMidTurnMessa
     await bridge.shutdown();
   });
 
+  // 【補足】匿名のキュー投入は、共有キューの表面（他クライアントに見える一覧）に出さないことを検証する。
   it('keeps anonymous enqueues off the shared queue surface', async () => {
     // Live steering enqueues without a client id: its raw delegation prompt
     // must not reach other attached clients through the added event or the
     // reconciliation snapshot, while UI enqueues stay fully visible.
+    //
+    // 日本語
+    // ライブの誘導はクライアント ID なしでキューに入れる: その生の委譲プロンプトは、added イベントや整合用スナップショットを
+    // 通じて他のアタッチ中のクライアントに届いてはならない。一方、UI からのキュー投入は完全に見えたままである。
     const { factory, release } = hangingPromptFactory();
     const bridge = makeBridge({ channelFactory: factory });
     const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
@@ -47186,13 +51045,16 @@ describe('createAcpSessionBridge — mid-turn message queue (enqueueMidTurnMessa
   });
 });
 
+// 【補足】子プロセスのリソース情報（ヒープ使用量など）の更新: 子プロセスにリソース状況を問い合わせてキャッシュする処理のテスト群。
 describe('createAcpSessionBridge — child-resource refresh', () => {
+  // 【補足】更新を単一実行（single-flight）にし、遅い子プロセスに対して並行ポーリングが積み上がらないことを検証する。
   it('single-flights the refresh so a slow child cannot pile up concurrent polls', async () => {
     let release: (() => void) | undefined;
     const handle = makeChannel({
       extMethodImpl: async (method) => {
         if (method === SERVE_STATUS_EXT_METHODS.workspaceResource) {
           // Block the RPC in-flight until the test releases it.
+          // テストが解放するまで、RPC を実行中のまま止めておく。
           await new Promise<void>((r) => {
             release = r;
           });
@@ -47209,15 +51071,20 @@ describe('createAcpSessionBridge — child-resource refresh', () => {
     try {
       await bridge.spawnOrAttach({ workspaceCwd: WS_A });
       // Fire two refreshes while the first RPC is still blocked in-flight.
+      // 最初の RPC がまだ実行中で止まっている間に、2 回の更新を発射する。
       const p1 = bridge.refreshChildResource!();
       const p2 = bridge.refreshChildResource!();
       // Exactly one workspaceResource RPC reaches the child; the second is
       // skipped by the childResourceRefreshing guard (no concurrent pile-up).
+      //
+      // 日本語
+      // 子プロセスに届く workspaceResource の RPC はちょうど 1 回。2 回目は childResourceRefreshing のガードで飛ばされる（並行の積み上がりなし）。
       await vi.waitFor(() => expect(wrCalls()).toBe(1));
       release?.();
       await Promise.all([p1, p2]);
       expect(wrCalls()).toBe(1);
       // Guard cleared in the finally: a fresh refresh polls again.
+      // ガードは finally で解除された: 新たな更新は再びポーリングする。
       const p3 = bridge.refreshChildResource!();
       await vi.waitFor(() => expect(wrCalls()).toBe(2));
       release?.();
@@ -47227,6 +51094,7 @@ describe('createAcpSessionBridge — child-resource refresh', () => {
     }
   });
 
+  // 【補足】スナップショットに経過時間を付け、古さの期限を過ぎたら丸ごと捨てることを検証する。
   it('ages the snapshot, and drops it entirely once past the staleness window', async () => {
     const handle = makeChannel({
       extMethodImpl: async (method) =>
@@ -47242,6 +51110,7 @@ describe('createAcpSessionBridge — child-resource refresh', () => {
       const fresh = bridge.getChildResourceSnapshot!();
       expect(fresh).toMatchObject({ rssBytes: 4096, cpuPercent: 7 });
       // A reading just taken is not in the future and not already expired.
+      // 取得したばかりの値は未来のものでも、既に期限切れでもない。
       expect(fresh!.ageMs).toBeGreaterThanOrEqual(0);
       expect(fresh!.ageMs).toBeLessThan(30_000);
 
@@ -47251,11 +51120,20 @@ describe('createAcpSessionBridge — child-resource refresh', () => {
       // `vi.spyOn` rather than assigning `Date.now` directly: the restore is
       // registered with the test runner, so it survives an assertion throwing
       // between here and a `finally`, and it is what the rest of the repo uses.
+      //
+      // 日本語
+      // 時計を崖（期限）の先まで進める。`STALE_CHILD_RESOURCE_MS` はブリッジのファクトリーのクロージャ内の定数で export
+      // されていないので、テストのために export するのではなく時計で境界を駆動する。`Date.now` に直接代入するのではなく
+      // `vi.spyOn` を使う: 元に戻す処理がテストランナーに登録されるので、ここから `finally` までの間にアサーションが
+      // 例外を投げても生き残り、リポジトリの他の箇所もこの方法を使っている。
       const staleAt = Date.now() + 30_001;
       const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(staleAt);
       try {
         // Dropped, not returned-and-stale: a zombie child must not read as
         // healthy just because its last good value is still in the cache.
+        //
+        // 日本語
+        // 古い値を返すのではなく捨てる: ゾンビ化した子プロセスが、最後の正常値がまだキャッシュにあるというだけで健全に見えてはならない。
         expect(bridge.getChildResourceSnapshot!()).toBeUndefined();
       } finally {
         nowSpy.mockRestore();
@@ -47265,6 +51143,7 @@ describe('createAcpSessionBridge — child-resource refresh', () => {
     }
   });
 
+  // 【補足】正しい形式の子プロセスのヒープ報告をキャッシュすることを検証する。
   it('caches a well-formed child heap report', async () => {
     const report = {
       peakOldGenerationBytes: 900,
@@ -47290,10 +51169,14 @@ describe('createAcpSessionBridge — child-resource refresh', () => {
     }
   });
 
+  // 【補足】子プロセスがヒープを報告しない場合、0 埋めではなく「なし」のままにすることを検証する。
   it('leaves heap absent rather than zeroed when the child reports none', async () => {
     // A child spawned outside the daemon sends no heap block. Absent and
     // zeroed are different claims, and only the second would read as "this
     // child needed no old generation".
+    //
+    // 日本語
+    // デーモンの外で起動された子プロセスはヒープのブロックを送らない。「なし」と「0」は異なる主張であり、後者だけが「この子プロセスは old 世代を必要としなかった」と読めてしまう。
     const handle = makeChannel({
       extMethodImpl: async (method) =>
         method === SERVE_STATUS_EXT_METHODS.workspaceResource
@@ -47312,10 +51195,15 @@ describe('createAcpSessionBridge — child-resource refresh', () => {
     }
   });
 
+  // 【補足】不正な形式のヒープ報告は丸ごと拒否し、最後の正常な報告を保持することを検証する。
   it('rejects a malformed heap report whole, keeping the last good one', async () => {
     // Rejected as a unit rather than field-by-field: these figures decide
     // whether a child fits a heap ceiling, and a report with some fields
     // defaulted would understate a peak while looking complete.
+    //
+    // 日本語
+    // フィールドごとではなく 1 単位として拒否する: これらの数値は子プロセスがヒープ上限に収まるかを決めるものであり、
+    // 一部のフィールドが既定値で埋められた報告は、完全に見えながらピークを過小評価してしまう。
     const good = {
       peakOldGenerationBytes: 900,
       peakLiveSetBytes: 300,
@@ -47326,6 +51214,9 @@ describe('createAcpSessionBridge — child-resource refresh', () => {
     };
     // `typeof NaN === 'number'`, so a type check alone would admit the first
     // two. A negative peak is a broken sender, not a degraded reading.
+    //
+    // 日本語
+    // `typeof NaN === 'number'` なので、型チェックだけでは最初の 2 つを通してしまう。負のピークは劣化した読み取りではなく、壊れた送信元である。
     const malformed: unknown[] = [
       { ...good, peakOldGenerationBytes: Number.NaN },
       { ...good, peakLiveSetBytes: Number.POSITIVE_INFINITY },
@@ -47335,6 +51226,9 @@ describe('createAcpSessionBridge — child-resource refresh', () => {
       { ...good, unclassifiedSpaceNames: [1, 2] },
       // The daemon caches this array for the child's lifetime and the child
       // chooses its contents, so it is bounded on both axes.
+      //
+      // 日本語
+      // デーモンはこの配列を子プロセスの生存期間中キャッシュし、その中身は子プロセスが選ぶので、両方の軸（件数と長さ）で上限を設けている。
       {
         ...good,
         unclassifiedSpaceNames: Array.from({ length: 65 }, (_, i) => `s${i}`),
@@ -47366,6 +51260,9 @@ describe('createAcpSessionBridge — child-resource refresh', () => {
         await bridge.refreshChildResource!();
         // Still the last good report: high-water marks are cumulative and the
         // child cannot resend history, so clearing them would lose it.
+        //
+        // 日本語
+        // まだ最後の正常な報告のまま: 最高水位線（high-water mark）は累積的で、子プロセスは履歴を再送できないので、クリアするとそれが失われる。
         expect(bridge.getChildResourceSnapshot!()!.heap).toEqual(good);
       }
     } finally {
@@ -47374,7 +51271,10 @@ describe('createAcpSessionBridge — child-resource refresh', () => {
   });
 });
 
+// 【補足】DAEMON-005: sessionPromptSettledCloseGraceMs — プロンプト決着後のクローズを猶予期間だけ先送りし、
+// ポーリング型のクライアントが結果を取りに戻ってこられるようにする仕組みのテスト群。
 describe('DAEMON-005: sessionPromptSettledCloseGraceMs — deferred prompt-settled close', () => {
+  // 【補足】購読者なしでプロンプトが決着した後も、猶予期間中はセッションを生かしておくことを検証する。
   it('keeps session alive during grace window after prompt settles with no subscriber', async () => {
     vi.useFakeTimers();
     try {
@@ -47391,14 +51291,17 @@ describe('DAEMON-005: sessionPromptSettledCloseGraceMs — deferred prompt-settl
       });
 
       // Client detaches after receiving the result
+      // クライアントは結果を受け取った後にデタッチする
       await bridge.detachClient(session.sessionId, session.clientId);
       expect(bridge.sessionCount).toBe(1);
 
       // Advance to just before the grace window ends — session must survive
+      // 猶予期間が終わる直前まで進める — セッションは生き残らなければならない
       await vi.advanceTimersByTimeAsync(29_000);
       expect(bridge.sessionCount).toBe(1);
 
       // Advance past the grace window — session should now close
+      // 猶予期間を過ぎるまで進める — ここでセッションはクローズするはず
       await vi.advanceTimersByTimeAsync(2_000);
       await vi.waitFor(() => {
         expect(bridge.sessionCount).toBe(0);
@@ -47410,6 +51313,7 @@ describe('DAEMON-005: sessionPromptSettledCloseGraceMs — deferred prompt-settl
     }
   });
 
+  // 【補足】猶予期間内にポーリング型クライアントが再購読したら、先送りされたクローズを取り消すことを検証する。
   it('cancels deferred close when a poll-based client re-subscribes within grace window', async () => {
     vi.useFakeTimers();
     try {
@@ -47426,18 +51330,22 @@ describe('DAEMON-005: sessionPromptSettledCloseGraceMs — deferred prompt-settl
       });
 
       // Client detaches — starts the grace timer
+      // クライアントがデタッチする — 猶予タイマーが始まる
       await bridge.detachClient(session.sessionId, session.clientId);
       expect(bridge.sessionCount).toBe(1);
 
       // Advance into the grace window
+      // 猶予期間の中まで進める
       await vi.advanceTimersByTimeAsync(10_000);
       expect(bridge.sessionCount).toBe(1);
 
       // Poll client reconnects via subscribeEvents — must cancel the timer
+      // ポーリング型クライアントが subscribeEvents で再接続する — タイマーを取り消さなければならない
       const abort = new AbortController();
       bridge.subscribeEvents(session.sessionId, { signal: abort.signal });
 
       // Advance well past the original deadline — session must still be alive
+      // 元の期限をはるかに過ぎるまで進める — セッションはまだ生きていなければならない
       await vi.advanceTimersByTimeAsync(60_000);
       expect(bridge.sessionCount).toBe(1);
 
@@ -47448,6 +51356,7 @@ describe('DAEMON-005: sessionPromptSettledCloseGraceMs — deferred prompt-settl
     }
   });
 
+  // 【補足】猶予が 0（既定）なら、プロンプト決着後すぐにセッションをクローズすることを検証する。
   it('closes session immediately after prompt settles when grace is 0 (default)', async () => {
     vi.useFakeTimers();
     try {
@@ -47455,6 +51364,7 @@ describe('DAEMON-005: sessionPromptSettledCloseGraceMs — deferred prompt-settl
       const bridge = makeBridge({
         channelFactory: async () => handle.channel,
         // default: 0 — original behavior preserved
+        // 既定: 0 — 元の振る舞いを維持
       });
       const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
 
@@ -47464,9 +51374,11 @@ describe('DAEMON-005: sessionPromptSettledCloseGraceMs — deferred prompt-settl
       });
 
       // Detach the only client
+      // 唯一のクライアントをデタッチする
       await bridge.detachClient(session.sessionId, session.clientId);
 
       // With grace=0 the session closes synchronously on detach (no timer)
+      // 猶予が 0 なら、セッションはデタッチ時に同期的にクローズする（タイマーなし）
       await vi.waitFor(() => {
         expect(bridge.sessionCount).toBe(0);
       });
@@ -47477,6 +51389,7 @@ describe('DAEMON-005: sessionPromptSettledCloseGraceMs — deferred prompt-settl
     }
   });
 
+  // 【補足】購読 → 中断を繰り返しても、残りの猶予期間で再設定することを検証する。
   it('re-arms remaining grace after subscribe → Abort churn', async () => {
     vi.useFakeTimers();
     try {
@@ -47493,6 +51406,7 @@ describe('DAEMON-005: sessionPromptSettledCloseGraceMs — deferred prompt-settl
       });
 
       // Detach starts the grace timer.
+      // デタッチが猶予タイマーを開始する。
       await bridge.detachClient(session.sessionId, session.clientId);
       await vi.advanceTimersByTimeAsync(10_000);
       expect(bridge.sessionCount).toBe(1);
@@ -47500,6 +51414,10 @@ describe('DAEMON-005: sessionPromptSettledCloseGraceMs — deferred prompt-settl
       // Poll client reconnects and then aborts mid-window. Aborting the
       // subscription alone does not detach the bridge client; the HTTP layer
       // does that via detachClient after the pump settles.
+      //
+      // 日本語
+      // ポーリング型クライアントが再接続し、期間の途中で中断する。購読を中断しただけではブリッジのクライアントはデタッチ
+      // されない。それは HTTP 層が、ポンプ処理が落ち着いた後に detachClient で行う。
       const abort = new AbortController();
       bridge.subscribeEvents(session.sessionId, { signal: abort.signal });
       await vi.advanceTimersByTimeAsync(5_000);
@@ -47508,6 +51426,9 @@ describe('DAEMON-005: sessionPromptSettledCloseGraceMs — deferred prompt-settl
 
       // Session must close at the original deadline (10s + 5s elapsed = 15s,
       // remaining 15s), not at a fresh 30s after the abort.
+      //
+      // 日本語
+      // セッションは、中断後の新たな 30 秒ではなく、元の期限（10 秒 + 経過 5 秒 = 15 秒、残り 15 秒）でクローズしなければならない。
       await vi.advanceTimersByTimeAsync(14_000);
       expect(bridge.sessionCount).toBe(1);
       await vi.advanceTimersByTimeAsync(2_000);
@@ -47521,6 +51442,7 @@ describe('DAEMON-005: sessionPromptSettledCloseGraceMs — deferred prompt-settl
     }
   });
 
+  // 【補足】subscribeEvents が例外を投げても、先送りされたクローズを保持することを検証する。
   it('preserves deferred close when subscribeEvents throws', async () => {
     vi.useFakeTimers();
     try {
@@ -47537,11 +51459,13 @@ describe('DAEMON-005: sessionPromptSettledCloseGraceMs — deferred prompt-settl
       });
 
       // Detach starts the grace timer.
+      // デタッチが猶予タイマーを開始する。
       await bridge.detachClient(session.sessionId, session.clientId);
       await vi.advanceTimersByTimeAsync(10_000);
       expect(bridge.sessionCount).toBe(1);
 
       // Force the EventBus subscribe to fail. The pending close must survive.
+      // EventBus の subscribe を強制的に失敗させる。保留中のクローズは生き残らなければならない。
       vi.spyOn(EventBus.prototype, 'subscribe').mockImplementationOnce(() => {
         throw new Error('subscribe boom');
       });
@@ -47550,6 +51474,7 @@ describe('DAEMON-005: sessionPromptSettledCloseGraceMs — deferred prompt-settl
       );
 
       // Session still closes at the original deadline.
+      // セッションはそれでも元の期限でクローズする。
       await vi.advanceTimersByTimeAsync(19_000);
       expect(bridge.sessionCount).toBe(1);
       await vi.advanceTimersByTimeAsync(2_000);
@@ -47563,6 +51488,7 @@ describe('DAEMON-005: sessionPromptSettledCloseGraceMs — deferred prompt-settl
     }
   });
 
+  // 【補足】1 つの猶予期間内に 2 回プロンプトが決着しても、タイマーを孤児にしないことを検証する。
   it('does not orphan the timer across two prompt settles inside one grace window', async () => {
     vi.useFakeTimers();
     try {
@@ -47574,6 +51500,7 @@ describe('DAEMON-005: sessionPromptSettledCloseGraceMs — deferred prompt-settl
       const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
 
       // First prompt settles with no subscriber.
+      // 最初のプロンプトが購読者なしで決着する。
       await bridge.sendPrompt(session.sessionId, {
         sessionId: session.sessionId,
         prompt: [{ type: 'text', text: 'first' }],
@@ -47586,6 +51513,11 @@ describe('DAEMON-005: sessionPromptSettledCloseGraceMs — deferred prompt-settl
       // schedulePromptSettledClose must clear the first timer instead of
       // leaking it; if it leaked, the first timer would close the session
       // at 30s even though the second prompt reset the clock.
+      //
+      // 日本語
+      // 再接続し、2 つ目のプロンプトを送って、再びデタッチする。2 回目の schedulePromptSettledClose は最初のタイマーを
+      // リークさせずにクリアしなければならない。リークしていれば、2 つ目のプロンプトが時計をリセットしたにもかかわらず、
+      // 最初のタイマーが 30 秒でセッションをクローズしてしまう。
       const abort1 = new AbortController();
       bridge.subscribeEvents(session.sessionId, { signal: abort1.signal });
       await bridge.sendPrompt(session.sessionId, {
@@ -47597,10 +51529,14 @@ describe('DAEMON-005: sessionPromptSettledCloseGraceMs — deferred prompt-settl
 
       // Advance to 35s absolute: well past the first timer's 30s deadline,
       // but only 25s after the second prompt settled.
+      //
+      // 日本語
+      // 絶対時刻 35 秒まで進める: 最初のタイマーの 30 秒の期限をはるかに過ぎているが、2 つ目のプロンプトの決着からは 25 秒しか経っていない。
       await vi.advanceTimersByTimeAsync(25_000);
       expect(bridge.sessionCount).toBe(1);
 
       // Advance 6s more to pass the second deadline.
+      // さらに 6 秒進めて 2 つ目の期限を過ぎる。
       await vi.advanceTimersByTimeAsync(6_000);
       await vi.waitFor(() => {
         expect(bridge.sessionCount).toBe(0);
@@ -47612,6 +51548,7 @@ describe('DAEMON-005: sessionPromptSettledCloseGraceMs — deferred prompt-settl
     }
   });
 
+  // 【補足】エージェントが killSession を拒否した場合、猶予による保持を維持することを検証する。
   it('preserves the grace hold when killSession is refused by the agent', async () => {
     vi.useFakeTimers();
     try {
@@ -47635,18 +51572,25 @@ describe('DAEMON-005: sessionPromptSettledCloseGraceMs — deferred prompt-settl
       });
 
       // Detach starts the grace timer.
+      // デタッチが猶予タイマーを開始する。
       await bridge.detachClient(session.sessionId, session.clientId);
       await vi.advanceTimersByTimeAsync(10_000);
       expect(bridge.sessionCount).toBe(1);
 
       // Kill is refused. The grace hold must survive so a reconnecting client
       // can still cancel the deferred close inside the original window.
+      //
+      // 日本語
+      // kill は拒否される。再接続するクライアントが元の期間内に先送りクローズを取り消せるよう、猶予による保持は生き残らなければならない。
       await expect(bridge.killSession(session.sessionId)).resolves.toBe(false);
       expect(bridge.sessionCount).toBe(1);
 
       // Reconnect within the original grace window — the session must stay
       // open well past the original deadline because the reconnect cancelled
       // the deferred close.
+      //
+      // 日本語
+      // 元の猶予期間内に再接続する — 再接続が先送りされたクローズを取り消したので、セッションは元の期限をはるかに過ぎても開いたままでなければならない。
       const abort = new AbortController();
       bridge.subscribeEvents(session.sessionId, { signal: abort.signal });
       await vi.advanceTimersByTimeAsync(60_000);
@@ -47660,6 +51604,8 @@ describe('DAEMON-005: sessionPromptSettledCloseGraceMs — deferred prompt-settl
   });
 });
 
+// 【補足】バックグラウンド通知の受付: 子プロセスが自律的に始めるバックグラウンドターン（通知への反応など）を、
+// RPC のプロンプトとの順序関係を保ちながら受け付ける仕組みのテスト群。
 describe('background notification admission', () => {
   const backgroundTurn = {
     turnId: 'notification-1',
@@ -47671,6 +51617,7 @@ describe('background notification admission', () => {
     startedAt: 1000,
   };
 
+  // 【補足】プロンプトを待っている間に設定されたリセットバリアは拒否することを検証する。
   it.each([false, true])(
     'rejects a reset barrier armed while waiting for a prompt: %s',
     async (whileWaiting) => {
@@ -47701,6 +51648,10 @@ describe('background notification admission', () => {
         // keeps recording every later child→bridge extMethod call into
         // `admission.mock.calls` for the rest of this 40k-line file (#11768
         // R1-12).
+        //
+        // 日本語
+        // プロトタイプのスパイがこのテストより長く残ってはならない: 元に戻さないと、この 4 万行のファイルの残り全体で、
+        // 以降のすべての子プロセス→ブリッジの extMethod 呼び出しを `admission.mock.calls` に記録し続けてしまう（#11768 R1-12）。
         onTestFinished(() => admission.mockRestore());
         const start = handle.agentConnection.extMethod('_qwencode/start_turn', {
           sessionId: session.sessionId,
@@ -47730,6 +51681,7 @@ describe('background notification admission', () => {
     },
   );
 
+  // 【補足】開始を先行する RPC の終端の後に並べ、無言の活動（silent activity）を公開することを検証する。
   it('orders start after the preceding RPC terminal and exposes silent activity', async () => {
     const prompt = deferred<PromptResponse>();
     const handle = makeChannel({ promptImpl: () => prompt.promise });
@@ -47826,6 +51778,7 @@ describe('background notification admission', () => {
     }
   });
 
+  // 【補足】バックグラウンドターン中は queueOnly の誘導を拒否するが、通常の入力はキューに入れることを検証する。
   it('rejects queueOnly steering during a background turn but queues ordinary input', async () => {
     const handle = makeChannel({
       promptImpl: async () => ({ stopReason: 'end_turn' }),
@@ -47843,6 +51796,9 @@ describe('background notification admission', () => {
       // A background turn has no coordinator collector: queueOnly steering
       // must still be refused so the Live coordinator runs the next turn
       // itself.
+      //
+      // 日本語
+      // バックグラウンドターンには調整役の収集器（coordinator collector）がない: queueOnly の誘導は引き続き拒否され、Live の調整役が次のターンを自分で実行するようにしなければならない。
       expect(
         bridge.enqueueMidTurnMessage(
           session.sessionId,
@@ -47854,6 +51810,9 @@ describe('background notification admission', () => {
       ).toEqual({ accepted: false, reason: 'session_idle' });
       // Ordinary input and the public rejectIfIdle route queue into the
       // running automatic execution instead of promoting a new prompt.
+      //
+      // 日本語
+      // 通常の入力と公開の rejectIfIdle のルートは、新しいプロンプトを昇格させるのではなく、実行中の自動実行にキューイングされる。
       expect(
         bridge.enqueueMidTurnMessage(
           session.sessionId,
@@ -47878,6 +51837,7 @@ describe('background notification admission', () => {
     }
   });
 
+  // 【補足】終端の発行後に設置された終端レコードも解決することを検証する。
   it('resolves the terminal record installed after the terminal was published', async () => {
     const prompt = deferred<PromptResponse>();
     const handle = makeChannel({ promptImpl: () => prompt.promise });
@@ -47903,6 +51863,9 @@ describe('background notification admission', () => {
       // The deadline fires while the dispatch is parked in attachment
       // resolution, so the terminal is published before the
       // activePromptTerminal record exists.
+      //
+      // 日本語
+      // 送出が添付ファイルの解決で止まっている間に期限が発火するので、終端は activePromptTerminal のレコードが存在する前に発行される。
       await vi.waitFor(() =>
         expect(bridge.getSessionSummary(session.sessionId).hasTurnError).toBe(
           true,
@@ -47913,6 +51876,9 @@ describe('background notification admission', () => {
       await vi.waitFor(() => expect(handle.agent.promptCalls).toHaveLength(1));
       // A background admission ordering itself after that prompt must not
       // hang on the record's never-resolved promise.
+      //
+      // 日本語
+      // そのプロンプトの後に並ぶバックグラウンドの受付が、レコードの決して解決しない Promise で固まってはならない。
       const start = await Promise.race([
         handle.agentConnection.extMethod('_qwencode/start_turn', {
           sessionId: session.sessionId,
@@ -47930,6 +51896,7 @@ describe('background notification admission', () => {
     }
   });
 
+  // 【補足】より新しい RPC の後ろに来た開始は、それを待たずに拒否することを検証する。
   it('rejects a start behind a newer RPC instead of waiting for it', async () => {
     const prompt = deferred<PromptResponse>();
     const handle = makeChannel({ promptImpl: () => prompt.promise });
@@ -47955,6 +51922,7 @@ describe('background notification admission', () => {
     await bridge.shutdown();
   });
 
+  // 【補足】実行中タスクの状態を、実行中プロンプトとして扱わずに復元することを検証する。
   it.each([true, false])(
     'restores running task state %s without treating it as an active prompt',
     async (hasRunningBackgroundTasks) => {
@@ -47985,6 +51953,7 @@ describe('background notification admission', () => {
     },
   );
 
+  // 【補足】過去の開始イベントがなくても、稼働中の子プロセスのスナップショットから活動状態を復元することを検証する。
   it('restores activity from the live child snapshot without a historical start event', async () => {
     const handle = makeChannel({
       loadSessionImpl: () => ({ _meta: { backgroundTurn } }),
@@ -48013,6 +51982,7 @@ describe('background notification admission', () => {
     await bridge.shutdown();
   });
 
+  // 【補足】明示的な停止の後は、新しいユーザープロンプトが来るまで遅れた開始を拒否することを検証する。
   it('rejects delayed starts after explicit stop until a new user prompt', async () => {
     const handle = makeChannel({});
     const bridge = makeBridge({ channelFactory: async () => handle.channel });
@@ -48039,6 +52009,7 @@ describe('background notification admission', () => {
     await bridge.shutdown();
   });
 
+  // 【補足】未排出の誘導は、バックグラウンドの終端の後でのみ昇格させることを検証する。
   it('promotes undrained steering only after the background terminal', async () => {
     const handle = makeChannel({});
     const bridge = makeBridge({ channelFactory: async () => handle.channel });
@@ -48074,6 +52045,7 @@ describe('background notification admission', () => {
   });
 });
 
+// 【補足】バックグラウンド実行の回復: 終了通知が失われた場合でも、ハートビートや RPC から状態を回復する処理のテスト群。
 describe('background execution recovery', () => {
   const turn = {
     turnId: 'auto-recovery',
@@ -48081,6 +52053,7 @@ describe('background execution recovery', () => {
     kind: 'agent',
     startedAt: 100,
   };
+  // 【補足】ハートビートまたは RPC を使って失われた終了から回復し、より新しい実行はクリアしないことを検証する。
   it.each(['heartbeat', 'RPC'] as const)(
     'recovers a lost end using %s without clearing a newer execution',
     async (recovery) => {
@@ -48134,6 +52107,7 @@ describe('background execution recovery', () => {
       }
     },
   );
+  // 【補足】繰り返された開始に確認応答しつつ、開始マーカーを重複させないことを検証する。
   it('acknowledges a repeated start without duplicating the start marker', async () => {
     const handle = makeChannel({});
     const bridge = makeBridge({ channelFactory: async () => handle.channel });
@@ -48156,6 +52130,7 @@ describe('background execution recovery', () => {
       await bridge.shutdown();
     }
   });
+  // 【補足】RPC が排出する間、先行する実行を通常の終了まで保持することを検証する。
   it('keeps the preceding execution until its normal end while the RPC drains it', async () => {
     const response = deferred<PromptResponse>();
     const handle = makeChannel({ promptImpl: () => response.promise });
@@ -48193,6 +52168,8 @@ describe('background execution recovery', () => {
   });
 });
 
+// 【補足】バックグラウンド受付の所有権の境界: バックグラウンドターンとユーザーの RPC プロンプトの間で、
+// ターンエラー・権限要求・テキスト出力の所有者が混ざらないことのテスト群。
 describe('background admission ownership boundaries', () => {
   const turn = {
     turnId: 'old-auto',
@@ -48201,6 +52178,7 @@ describe('background admission ownership boundaries', () => {
     startedAt: 100,
   };
 
+  // 【補足】バックグラウンドターンが受け付けられても、直前のターンエラーを保持することを検証する。
   it('keeps the previous turn error when a background turn is admitted', async () => {
     const handle = makeChannel({
       promptImpl: async () => {
@@ -48233,6 +52211,10 @@ describe('background admission ownership boundaries', () => {
       // Admitting an automatic background turn does not supersede the failed
       // prompt: the terminal error stays visible until a new user prompt
       // clears it (the dispatch-path clearing is pinned elsewhere).
+      //
+      // 日本語
+      // 自動のバックグラウンドターンを受け付けても、失敗したプロンプトを置き換えはしない: 終端エラーは新しいユーザープロンプトが
+      // それをクリアするまで見えたままである（送出経路でのクリアは別の箇所で固定されている）。
       expect(bridge.getSessionSummary(session.sessionId).hasTurnError).toBe(
         true,
       );
@@ -48241,6 +52223,7 @@ describe('background admission ownership boundaries', () => {
     }
   });
 
+  // 【補足】古いバックグラウンドの完了が欠けていても、新しい RPC の権限とテキストの所有権を保つことを検証する。
   it('keeps new RPC permission and text ownership when old background completion is missing', async () => {
     let continueReply!: () => void;
     const replyGate = new Promise<void>((resolve) => (continueReply = resolve));
@@ -48309,6 +52292,7 @@ describe('background admission ownership boundaries', () => {
         }),
       ).toEqual({ accepted: true });
       // Omit old completion and its recovery heartbeat, as if both were lost/delayed.
+      // 古い完了とその回復用ハートビートを省略する。両方が失われた／遅延したかのように。
       rpc = bridge.sendPrompt(
         session.sessionId,
         {
@@ -48351,6 +52335,7 @@ describe('background admission ownership boundaries', () => {
       await collection;
     }
   });
+  // 【補足】開始が先行する RPC の終端を待っている間のキャンセルは、受付を拒否させることを検証する。
   it('cancel while start awaits the preceding RPC terminal rejects admission', async () => {
     let resolve!: (v: { stopReason: 'end_turn' }) => void;
     const gate = new Promise<{ stopReason: 'end_turn' }>((r) => (resolve = r));
@@ -48404,6 +52389,7 @@ describe('background admission ownership boundaries', () => {
       await bridge.shutdown();
     }
   });
+  // 【補足】受け付けたターンが実行中の間は、別のバックグラウンドターンを拒否することを検証する。
   it('a different background turn is refused while the admitted turn remains active', async () => {
     const handle = makeChannel({});
     const bridge = makeBridge({ channelFactory: async () => handle.channel });
@@ -48432,7 +52418,9 @@ describe('background admission ownership boundaries', () => {
   });
 });
 
+// 【補足】バックグラウンドへの引き渡し（handoff）時のキャンセルのテスト群。
 describe('background handoff cancellation', () => {
+  // 【補足】バックグラウンドへの引き渡し中は、受け付けた RPC だけをキャンセルすることを検証する。
   it('cancels only the admitted RPC during background handoff', async () => {
     const response = deferred<PromptResponse>();
     const handle = makeChannel({ promptImpl: () => response.promise });
@@ -48484,7 +52472,9 @@ describe('background handoff cancellation', () => {
   });
 });
 
+// 【補足】メッセージグループの削除: 会話中のメッセージのまとまりを削除し、リプレイを権威ある置き換えで差し替える操作のテスト群。
 describe('message group deletion', () => {
+  // 【補足】プロンプトの実行中は受付時点で拒否することを検証する。
   it('rejects at admission while a prompt is active', async () => {
     const gate = deferred<void>();
     const ext = vi.fn(async (_method: string) => ({}));
@@ -48518,6 +52508,7 @@ describe('message group deletion', () => {
     await bridge.shutdown();
   });
 
+  // 【補足】権威ある置き換えがシードされた後でのみ、削除済みのリプレイを消去して無効化を発行することを検証する。
   it('purges deleted replay and publishes invalidation only after the authoritative replacement is seeded', async () => {
     const handle = makeChannel({
       extMethodImpl: async (method) => {

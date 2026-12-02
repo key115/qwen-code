@@ -978,8 +978,9 @@ export async function resolveTurnPersona(
   };
 }
 
-// 【補足】ワークスペースごとのオーケストレーター本体。生成・保持はワークスペースのランタイム側
-// （routes/session-agents.ts 等から参照される）で行われ、ワークスペースを閉じる等の際に dispose() される。
+// 【補足】ワークスペースごとのオーケストレーター本体。生成・保持はこのファイル末尾の
+// ensureSessionAgentOrchestrator()（ワークスペース cwd 単位のレジストリ）で行われ、主に
+// routes/session-agents.ts から呼ばれる。ワークスペースを閉じる等の際に dispose() される。
 // 公開 API は mention / stop / retry / snapshot 系、Host 向け（pickup・リース更新・イベント・結果）、
 // session_send 系に大別される。
 export class SessionAgentOrchestrator {

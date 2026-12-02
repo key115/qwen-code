@@ -16,9 +16,24 @@ import {
 } from './internal/testUtils.js';
 import { BridgeChannelClosedError, BridgeTimeoutError } from './status.js';
 
+// 【補足】このファイルの役割: channel-transport.ts の単体テスト。
+// - raceChannelUnavailable(): 各操作を「チャネルの終了（exited）/通信路失敗（transportFailed）」と競争させ、
+//   チャネルが先に使えなくなれば BridgeChannelClosedError で打ち切るヘルパー。長寿命 Promise に反応を
+//   溜め込まない（メモリリークしない）こと、エラーに操作ごとの文脈（context）が付くことを検証する。
+// - terminateChannel()（ブリッジの shutdown 経由）: kill() がタイムアウトしたら killSync() で強制終了すること、
+//   両方失敗したら AggregateError に両方のエラーを保持すること、shutdown の結果が記憶されることを検証する。
+// - 通信路失敗（transportFailed の reject）が、プロセス終了前でも進行中のプロンプトを
+//   BridgeChannelClosedError で失敗させることを検証する。
+
 // Runs a few operations in a frame of its own, so nothing but the returned
 // WeakRef points at the first result once it returns. The first operation is
 // the one that builds the channel's memoised signal.
+//
+// 日本語
+// いくつかの操作を独立した関数フレーム内で実行する。こうすると関数から戻った時点で、
+// 1 つ目の結果を指しているのは返される WeakRef だけになる。1 つ目の操作は、
+// チャネルのメモ化された（memoised）シグナルを構築する操作でもある。
+// 【補足】`first ??= ...` は first が未設定のときだけ代入する（1 回目の結果だけを WeakRef で保持）。
 async function finishOperations(channel: AcpChannel): Promise<WeakRef<object>> {
   let first: WeakRef<object> | undefined;
   for (let call = 0; call < 3; call++) {
@@ -36,6 +51,10 @@ async function finishOperations(channel: AcpChannel): Promise<WeakRef<object>> {
 }
 
 describe('channel transport', () => {
+  // 【補足】何回 raceChannelUnavailable を呼んでも、長寿命の channel.exited に付く反応（.then）は
+  // 1 つだけであることを確認する。exited.then を包んで呼び出し回数を数えている。
+  // 操作ごとに .then を付けると、チャネル終了まで反応が溜まり続けてメモリリークになるため
+  // （channel-transport.ts の WeakMap によるシグナルのメモ化が守られているかの検証）。
   it('races every operation against a single reaction on channel.exited', async () => {
     const handle = makeChannel();
     const exited: AcpChannel['exited'] = new Promise(() => {});
@@ -62,6 +81,10 @@ describe('channel transport', () => {
     }
   });
 
+  // 【補足】チャネルが開いたままでも、決着済みの操作の結果オブジェクトが GC で回収可能であることを確認する
+  // （collectedAfterGc で強制 GC して WeakRef が空になるかを見る）。
+  // ネイティブの Promise.race が決着済みの値を保持しない実行環境（Node 26 等）では検証する意味が無いので、
+  // テストコンテキストの skip() で動的にスキップする。
   it('leaves each settled operation collectable while the channel stays open', async ({
     skip,
   }) => {
@@ -78,6 +101,9 @@ describe('channel transport', () => {
     }
   });
 
+  // 【補足】クラッシュ済みのチャネルに対する複数の操作が、それぞれ自分の文脈（context）を持った
+  // BridgeChannelClosedError で失敗することを確認する。シグナルを共有していても、エラーメッセージが
+  // 最初の操作の文脈で上書き・共有されないこと（ログからどの操作が失敗したか分かること）の検証。
   it('labels each closed-channel rejection with its own operation', async () => {
     const handle = makeChannel();
     handle.crash();
@@ -105,6 +131,12 @@ describe('channel transport', () => {
     }
   });
 
+  // 【補足】shutdown 時に kill() が終わらない（ハングする）場合、設定された期限（initializeTimeoutMs=40ms）で
+  // killSync() による強制終了に切り替わることを確認する。
+  // - 39ms 時点では killSync はまだ呼ばれず、40ms で呼ばれる。
+  // - shutdown は BridgeTimeoutError（label: 'bridge shutdown teardown'）で失敗し、その結果は記憶される
+  //   （後から kill が完了しても、以後の shutdown() は同じ Promise・同じエラーを返す）。
+  // - 最後にタイマーが残っていない（vi.getTimerCount() === 0）＝後始末漏れが無い。
   it('forces a hanging teardown at the configured deadline and retains its failure', async () => {
     vi.useFakeTimers();
     const handle = makeChannel();
@@ -148,6 +180,9 @@ describe('channel transport', () => {
     }
   });
 
+  // 【補足】穏やかな終了（kill）と強制終了（killSync）の両方が失敗した場合、どちらのエラーも失われず
+  // AggregateError（複数のエラーをまとめる標準エラー型）の errors に順番どおり保持されることを確認する。
+  // kill の失敗は「Promise の reject」と「同期 throw」の 2 通りで検証する（it.each でパラメータ化）。
   it.each(['reject', 'throw'])(
     'preserves both failures when kill and killSync fail (%s)',
     async (failureMode) => {
@@ -184,6 +219,10 @@ describe('channel transport', () => {
     },
   );
 
+  // 【補足】プロンプト処理中に通信路（transportFailed）が生のエラーで reject された場合、子プロセスが
+  // まだ終了していなくても、進行中のプロンプトが BridgeChannelClosedError（context に
+  // 「mid-request (session ...)」）で失敗することを確認する。この時点でブリッジは kill しておらず、
+  // exited もまだ解決していない。プロセス終了を待たずに呼び出し元へ早く失敗を返すための挙動。
   it('maps rejected transport failure to channel-closed before process exit', async () => {
     let rejectTransport!: (error: Error) => void;
     const transportFailed = new Promise<unknown>((_resolve, reject) => {

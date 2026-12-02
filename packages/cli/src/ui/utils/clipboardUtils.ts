@@ -1341,8 +1341,8 @@ async function saveFileWithXclip(tempFilePath: string): Promise<boolean> {
  * 戻り値: 保存した画像ファイルのパス。画像が無いかエラーの場合は null
  * 【補足】保存先は `<targetDir>/clipboard/clipboard-<時刻>-<UUID>.png`。UUID を付けて
  * ファイル名の衝突（と saveFromCommand の O_EXCL による失敗）を避けている。macOS/Windows は
- * ネイティブモジュールから画像バイト列を取得して書き出す。呼び出し元は InputPrompt.tsx で、
- * 引数には Storage.getGlobalTempDir()（グローバルな一時ディレクトリ）が渡される。
+ * ネイティブモジュールから画像バイト列を取得して書き出す。呼び出し元は ui/components/InputPrompt.tsx と
+ * ui/opentui/input-prompt.tsx で、引数には Storage.getGlobalTempDir()（グローバルな一時ディレクトリ）が渡される。
  */
 export async function saveClipboardImage(
   targetDir?: string,

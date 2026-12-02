@@ -1,3 +1,9 @@
+// 【補足】このファイルの役割: サイドバーで 1 つのワークスペース（フォルダ）分のセクションを描画するコンポーネント。
+// フォルダ見出し行（展開/折りたたみ、ホバー詳細 WorkspaceDetailsTooltip、ヘッダーアクション）と、
+// その配下のセッション一覧（グループ別・スケジュールタスク別・チャネル種別別、検索・ページング・ツリー表示）を担う。
+// 呼び出し元: WebShellSidebar.tsx（複数ワークスペース表示時）、components/workspaces/WorkspaceHostProjects.tsx。
+// セッション一覧の取得は session-catalog（useSessionCatalogQuery）経由で行い、行の描画自体は
+// 呼び出し側から渡される renderSession に委ねる（単一ワークスペース表示と見た目を揃えるため）。
 import {
   useDaemonAvailability,
   useDaemonAvailabilityController,
@@ -79,6 +85,7 @@ import sidebarStyles from './WebShellSidebar.module.css';
 import { useSessionCatalogQuery } from '../../session-catalog/session-catalog-hooks';
 import type { SessionCatalogQuery } from '../../session-catalog/session-catalog-store';
 
+// 【補足】条件付きで CSS クラス名を連結するヘルパー（false/undefined は除外）。
 function cx(...classes: Array<string | false | undefined>): string {
   return classes.filter(Boolean).join(' ');
 }
@@ -87,12 +94,18 @@ function cx(...classes: Array<string | false | undefined>): string {
 // A synthetic fallback workspace (daemon reports no workspaces and the
 // connection has no cwd) carries a display name in `cwd`, which is neither, so
 // qualifying a request with it would only ever 400.
+// cwd で修飾するデーモンのルートは、ワークスペース id か絶対パスしか受け付けない。合成されたフォールバック
+// ワークスペース（デーモンがワークスペースを報告せず、接続にも cwd が無い場合）は `cwd` に表示名を入れているが、
+// それはどちらでもないので、それでリクエストを修飾しても常に 400 になるだけ。
+// 【補足】POSIX の絶対パス（/...）、UNC パス（\\...）、Windows のドライブレター（C:\ や C:/）を絶対パスとみなす。
+// App.tsx / WebShellSidebar.tsx / SessionOverviewPanel.tsx からも使われる。
 export function isAbsolutePath(cwd: string): boolean {
   return (
     cwd.startsWith('/') || cwd.startsWith('\\') || /^[a-zA-Z]:[\\/]/.test(cwd)
   );
 }
 
+// 【補足】セッションの表示名。名前が無ければ「無題」ラベル、それも無ければ sessionId の先頭 8 文字。
 function getSessionLabel(
   session: DaemonSessionSummary,
   untitledLabel?: string,
@@ -101,6 +114,7 @@ function getSessionLabel(
   return displayName || untitledLabel || session.sessionId.slice(0, 8);
 }
 
+// 【補足】フォルダアイコン（展開中は開いたフォルダ）。リモートワークスペースなら地球儀のバッジを重ねる。
 function WorkspaceFolderIcon({
   open,
   remote,
@@ -128,14 +142,18 @@ function WorkspaceFolderIcon({
   );
 }
 
+// 【補足】headerActions に渡すコンテキスト（概要スナップショットと git 情報）。
 export interface WorkspaceHeaderActionsContext {
   overview: WorkspaceOverviewSnapshot | undefined;
-  /** Current branch from the git poll; null/undefined when not a git repo or not polled. */
+  /** Current branch from the git poll; null/undefined when not a git repo or not polled. （git のポーリングで得た現在のブランチ。git リポジトリでない、またはポーリングしていない場合は null/undefined） */
   gitBranch: string | null | undefined;
-  /** Full polled git status for touch menu summary display. */
+  /** Full polled git status for touch menu summary display. （タッチ用メニューの要約表示に使う、ポーリングした完全な git 状態） */
   gitStatus?: DaemonWorkspaceGitStatus | null;
 }
 
+// 【補足】props が非常に多いのは、WebShellSidebar.tsx が持つ状態（検索語・ソースフィルタ・ピン留め・
+// リネーム中のセッション等）と描画関数をこのセクションに注入する設計のため。
+// `?` 付きは省略可能なプロパティ（Java のオーバーロードや Optional の代わりに使われる）。
 interface WorkspaceSectionProps {
   workspace: DaemonWorkspaceCapability;
   executionLabel?: string;
@@ -145,6 +163,11 @@ interface WorkspaceSectionProps {
    * origin-prefixed id so two daemons hosting the same workspace id
    * never share a preference; single-host callers leave it unset and
    * keep the keys they always had.
+   *
+   * 日本語
+   * 展開状態/グループ折りたたみ設定を保存する localStorage のキーの元になる値。既定はワークスペース id。
+   * 複数ホストを描画する側は、同じワークスペース id を持つ 2 つのデーモンが設定を共有しないよう、
+   * オリジンを前置した id を渡す。単一ホストの呼び出し側は未指定のままにし、従来どおりのキーを使う。
    */
   storageKey?: string;
   remote?: boolean;
@@ -157,7 +180,7 @@ interface WorkspaceSectionProps {
   trustToOpenLabel: string;
   noSessionsLabel: string;
   loadErrorLabel: string;
-  /** Shown instead of an id prefix when a session has no persisted name. */
+  /** Shown instead of an id prefix when a session has no persisted name. （セッションに保存済みの名前が無いとき、id の先頭部分の代わりに表示するラベル） */
   untitledSessionLabel?: string;
   organizationEnabled: boolean;
   sessionCatalogRequestsEnabled?: boolean;
@@ -185,6 +208,12 @@ interface WorkspaceSectionProps {
    * type scale, hover actions (pin, archive, export, more…), and states —
    * instead of a bespoke, feature-poor row. `options.searchSnippet` carries
    * the content-search excerpt for sessions matched on message text.
+   *
+   * 日本語
+   * セッション行を 1 つ描画する。サイドバーは共有の `renderSessionRow` を渡すので、ワークスペースごとの
+   * セッションは単一ワークスペースの一覧とまったく同じ表示（文字サイズ、ホバー時のアクション（ピン留め、
+   * アーカイブ、エクスポート、その他…）、状態表示）になり、機能の乏しい独自の行にはならない。
+   * `options.searchSnippet` は、メッセージ本文で一致したセッションの本文検索の抜粋を運ぶ。
    */
   renderSession: (
     session: DaemonSessionSummary,
@@ -207,6 +236,12 @@ interface WorkspaceSectionProps {
    * when the overview is disabled; the last fetched one while its consumers
    * are closed — so a menu can show counts, and the polled git branch
    * so git-only actions can be withheld from non-git workspaces.
+   *
+   * 日本語
+   * フォルダ見出しの右端にホバーで現れるアクション。ワークスペースの概要スナップショット（初回取得前や
+   * 概要が無効な場合は undefined、利用者が閉じている間は最後に取得したもの）を受け取るので、メニューに件数を
+   * 表示できる。またポーリングした git ブランチも受け取るので、git 専用の操作を git でないワークスペースでは
+   * 出さないようにできる。
    */
   headerActions?: (
     visible: boolean,
@@ -217,15 +252,24 @@ interface WorkspaceSectionProps {
    * counts and facet counts (MCP, skills, …). Off by default so embedders
    * that render their own header keep today's layout. Facets are fetched
    * only while the details or header menu is open and the workspace is trusted.
+   *
+   * 日本語
+   * ホバー時に、フルパス・git ブランチ・セッション数・各項目の件数（MCP、スキル、…）を表示する詳細ポップオーバーを
+   * 出すかどうか。独自の見出しを描画する埋め込み側が現在のレイアウトを保てるよう、既定ではオフ。
+   * 項目の件数は、詳細または見出しメニューが開いていて、かつワークスペースが信頼済みの間だけ取得する。
    */
   overviewEnabled?: boolean;
   overviewItems?: readonly WorkspaceOverviewItem[];
-  /** Whether the header menu is consuming workspace metadata. */
+  /** Whether the header menu is consuming workspace metadata. （見出しメニューがワークスペースのメタデータを使用中かどうか） */
   overviewMenuOpen?: boolean;
   /**
    * A header action reads the polled git branch (the worktree entry), so the
    * poll runs while the menu is open. Off when no consumer
    * of `gitBranch` is wired.
+   *
+   * 日本語
+   * 見出しのアクションがポーリングした git ブランチ（worktree の項目）を読むので、メニューが開いている間は
+   * ポーリングを実行する。`gitBranch` の利用者が接続されていなければオフ。
    */
   gitBranchWanted?: boolean;
   /**
@@ -234,6 +278,11 @@ interface WorkspaceSectionProps {
    * count their own catalog page. `null` means the parent owns the counts
    * but has no page yet (a source switch in flight): show none rather than
    * the previous source's numbers.
+   *
+   * 日本語
+   * ホバーポップオーバー用のセッション数。プライマリワークスペースのセッションはサイドバー自身が一覧しているので
+   * 親が渡し、他のワークスペースは自分のカタログページで数える。`null` は「件数は親が持つが、まだページが無い」
+   * （ソース切り替えの途中）ことを意味し、前のソースの数値を出すより何も表示しない。
    */
   sessionStats?: WorkspaceSessionStats | null;
   onRenameGroup?: (group: DaemonSessionGroup, workspaceCwd: string) => void;
@@ -248,44 +297,65 @@ interface WorkspaceSectionProps {
    * it. A catalog refresh can reorder rows while the editor is open; revealing
    * only the list that would truncate the edited row keeps it mounted. The
    * sidebar leaves this undefined when the Pinned section hosts the editor.
+   *
+   * 日本語
+   * サイドバーで現在リネーム中のセッション（このセクションが持っている場合）。エディタが開いている間に
+   * カタログの更新で行が並べ替わることがあるので、編集中の行が切り詰め（表示件数制限）で消えそうな一覧だけを
+   * 全表示にして、行をマウントしたまま保つ。ピン留めセクションがエディタを持つ場合、サイドバーはこれを undefined にする。
    */
   editingSessionId?: string;
   /**
    * Whether the sidebar-level Pinned section renders this session. Pinned
    * rows have one owner: a pinned content-search ghost is kept in this
    * list only when the Pinned section does not carry it.
+   *
+   * 日本語
+   * サイドバーレベルのピン留めセクションがこのセッションを描画するかどうか。ピン留め行の所有者は 1 つだけ:
+   * 本文検索で見つかったピン留めの「ゴースト」は、ピン留めセクションが持っていない場合だけこの一覧に残す。
    */
   isPinnedSectionMember?: (session: DaemonSessionSummary) => boolean;
   /**
    * Open the workspace folder in the daemon host's file manager. Wired only
    * when the daemon advertises `workspace_local_open` and the client is on
    * the same machine; the hover popover's path row shows the button then.
+   *
+   * 日本語
+   * デーモンホストのファイルマネージャーでワークスペースのフォルダを開く。デーモンが `workspace_local_open` を
+   * 公開し、クライアントが同じマシン上にある場合のみ設定され、そのときホバーポップオーバーのパス行にボタンが出る。
    */
   onOpenPathLocally?: (cwd: string) => Promise<void>;
   /**
    * Open a terminal at the workspace path on the daemon host. Wired only
    * when the daemon advertises `workspace_local_terminal` and the client is
    * on the same machine.
+   *
+   * 日本語
+   * デーモンホスト上でワークスペースのパスを開いた端末を起動する。デーモンが `workspace_local_terminal` を
+   * 公開し、クライアントが同じマシン上にある場合のみ設定される。
    */
   onOpenTerminalLocally?: (cwd: string) => Promise<void>;
   /**
    * Open the working-tree Changes dialog for this workspace. When wired, the
    * hover popover's branch row becomes the trigger for that workspace's Git
    * picker; without it the row stays a plain-text summary.
+   *
+   * 日本語
+   * このワークスペースの作業ツリーの「変更」ダイアログを開く。設定されていれば、ホバーポップオーバーのブランチ行が
+   * そのワークスペースの Git ピッカーを開くトリガーになる。無ければ行はプレーンテキストの要約のまま。
    */
   onOpenGitDiff?: (workspaceCwd: string) => void;
-  /** Commit entry for the same picker; the row still opens without it. */
+  /** Commit entry for the same picker; the row still opens without it. （同じピッカーのコミット項目。無くても行は開ける） */
   onOpenCommit?: (workspaceCwd: string) => void;
-  /** Opens the management view for a clicked overview facet in this workspace. */
+  /** Opens the management view for a clicked overview facet in this workspace. （このワークスペースでクリックされた概要項目の管理画面を開く） */
   onOpenOverviewItem?: (
     item: WorkspaceOverviewItem,
     workspaceCwd: string,
   ) => void;
-  /** Facets that render as interactive rows in the hover details popover. */
+  /** Facets that render as interactive rows in the hover details popover. （ホバー詳細ポップオーバーで対話的な行として描画する項目） */
   manageableOverviewItems?: ReadonlySet<WorkspaceOverviewItem>;
-  /** Touch/mobile drawer mode: renders touch-friendly group header menus. */
+  /** Touch/mobile drawer mode: renders touch-friendly group header menus. （タッチ/モバイルのドロワーモード: グループ見出しメニューをタッチ向けに描画する） */
   isTouchActions?: boolean;
-  /** Propagates open state of touch group header menus to sidebar overlay guards. */
+  /** Propagates open state of touch group header menus to sidebar overlay guards. （タッチ用グループ見出しメニューの開閉状態を、サイドバーのオーバーレイのガードに伝える） */
   onGroupMenuOpenChange?: (open: boolean) => void;
 }
 
@@ -349,6 +419,12 @@ export function WorkspaceSection({
   isTouchActions = false,
   onGroupMenuOpenChange,
 }: WorkspaceSectionProps) {
+  // 【補足】主な状態:
+  // - available/availability: デーモンに接続できているか（切断中は API を呼ばず、エラーログも抑止する）
+  // - groups / channelCatalog: セッショングループ一覧とチャネル種別カタログ
+  // - internalExpanded / collapsedGroupIds: 展開状態（localStorage から初期化）
+  // - visibleSessionCount: 表示中のセッション件数（「もっと見る」で増える）
+  // - readOnly: プライマリ以外の未信頼ワークスペース（閲覧のみ）、disabled: 未信頼のプライマリ（セッション非表示）
   const available = useDaemonAvailability() === 'available';
   const availability = useDaemonAvailabilityController();
   const [groups, setGroups] = useState<DaemonSessionGroup[]>([]);
@@ -381,12 +457,14 @@ export function WorkspaceSection({
   const searchActive = searchQuery.trim().length > 0;
 
   // Uncontrolled workspace rows restore the user's last choice.
+  // 非制御（親が expanded を渡さない）ワークスペース行は、ユーザーが最後に選んだ展開状態を復元する。
   useEffect(() => {
     if (controlledExpanded === undefined) {
       setInternalExpanded(readWorkspaceExpanded(storageId));
     }
   }, [controlledExpanded, storageId]);
 
+  // 【補足】親からの一括展開/折りたたみ要求（expansionRequest）を反映し、保存もする。
   useEffect(() => {
     if (!expansionRequest || controlledExpanded !== undefined) return;
     setInternalExpanded(expansionRequest.expanded);
@@ -397,15 +475,20 @@ export function WorkspaceSection({
   useEffect(() => {
     // The five-row preview is scoped per source; reset the expanded count
     // when the section collapses or the source changes.
+    // 5 行のプレビューはソースごとの範囲なので、セクションが折りたたまれたりソースが変わったりしたら
+    // 展開済みの表示件数をリセットする。
     setVisibleSessionCount(SIDEBAR_SESSION_PREVIEW_LIMIT);
   }, [expanded, sourceType]);
 
   // The render site keys this component by workspace id, so an id change
   // always remounts and the lazy useState initializer re-reads storage.
+  // 描画側はこのコンポーネントにワークスペース id を key として付けているので、id が変わると必ず再マウントされ、
+  // useState の遅延初期化関数がストレージを読み直す。（そのためここでは書き込みだけを行う）
   useEffect(() => {
     writeWorkspaceCollapsedGroupIds(storageId, collapsedGroupIds);
   }, [collapsedGroupIds, storageId]);
 
+  // 【補足】自動展開: autoExpandKey が付いていて、ユーザーの展開設定がまだ無い（または強制指定の）場合に展開する。
   useEffect(() => {
     if (
       controlledExpanded === undefined &&
@@ -416,6 +499,11 @@ export function WorkspaceSection({
     }
   }, [autoExpandKey, controlledExpanded, forceAutoExpand, storageId]);
 
+  // 【補足】セッション一覧の取得:
+  // 1. sessionsQuery: このワークスペースの 1 ページ目（アクティブなもの、並び順・ソース・整理ビューの指定付き）。
+  // 2. useSessionCatalogQuery: 展開中または検索中のときだけ取得する。ライブ状態（push）が使えない場合は
+  //    10 秒ごとにポーリングする（閲覧のみのワークスペースではポーリングしない）。
+  // 3. 非表示 → 表示に変わった時や readOnly が変わった時、キャッシュ済みページがあれば再読み込みする。
   const sessionsEnabled = renderSessions && !disabled;
   const sessionsVisible = expanded || Boolean(searchQuery.trim());
   const sessionsQuery = useMemo<SessionCatalogQuery>(
@@ -483,6 +571,7 @@ export function WorkspaceSection({
   const loadError =
     Boolean(sessionsResult.error) || (!available && !sessionsPage);
 
+  // 【補足】一覧取得の失敗を、成功→失敗に変わったときだけ 1 回警告ログに出す（デーモン切断時は出さない）。
   useEffect(() => {
     if (!sessionsResult.error) {
       sessionPollFailed.current = false;
@@ -501,6 +590,9 @@ export function WorkspaceSection({
     );
   }, [available, sessionsResult.error, workspace.cwd]);
 
+  // 【補足】セッショングループ一覧の読み込み。整理機能が無効、チャネル種別でまとめる表示中などでは空にする。
+  // ライブ状態が有効なら親から渡された sessionGroupCatalog を使い、そうでなければ API で取得する。
+  // cancelled フラグで、依存が変わった後に古い結果を反映しないようにする。
   useEffect(() => {
     if (
       !renderSessions ||
@@ -515,6 +607,8 @@ export function WorkspaceSection({
     if (sessionLiveStateEnabled) {
       // Live-state owns group freshness here; while its catalog is pending
       // there is no valid group data, so clear rather than render stale.
+      // ここではライブ状態がグループの鮮度を管理する。そのカタログが未着の間は有効なグループデータが無いので、
+      // 古いものを描画するより空にする。
       setGroups(sessionGroupCatalog?.groups ?? []);
       return;
     }
@@ -551,6 +645,8 @@ export function WorkspaceSection({
     workspace.cwd,
   ]);
 
+  // 【補足】チャネル種別カタログとチャネルインスタンス一覧を並行取得する（チャネル種別でまとめる表示のとき）。
+  // requestId で「最後に発行したリクエストの結果だけ」を採用し、古い応答による上書きを防ぐ。
   const loadChannelCatalog = useCallback(async () => {
     if (
       !available ||
@@ -574,6 +670,7 @@ export function WorkspaceSection({
     } catch (err) {
       // Keep the last known catalog across a transient failure; the next
       // poll tick retries.
+      // 一時的な失敗では最後に取得できたカタログを保持する。次のポーリングで再試行される。
       if (
         isDaemonUnavailableError(err) ||
         (availability && availability.getSnapshot() !== 'available') ||
@@ -603,6 +700,9 @@ export function WorkspaceSection({
     void loadChannelCatalog();
     // The catalog rides its own tick so instances added or removed while a
     // section is expanded reach the grouping logic without a collapse cycle.
+    // カタログは独自の周期で更新するので、セクションを展開している間にインスタンスが追加・削除されても、
+    // 一度折りたたんで開き直さなくてもグループ化処理に反映される。
+    // 【補足】タブが非表示（document.visibilityState が hidden）の間は取得しない。
     const timer = setInterval(() => {
       if (document.visibilityState === 'visible') void loadChannelCatalog();
     }, 10_000);
@@ -621,17 +721,25 @@ export function WorkspaceSection({
 
   // Undefined when `cwd` is not a real path (synthetic fallback workspace), so
   // the poll — which qualifies the route with the cwd — is skipped entirely.
+  // `cwd` が実在のパスでない（合成されたフォールバックワークスペース）場合は undefined になり、
+  // cwd でルートを修飾するポーリング自体を完全にスキップする。
   const gitPollCwd = isAbsolutePath(workspace.cwd) ? workspace.cwd : undefined;
+  // 【補足】git 状態は、詳細ポップオーバーが開いているか、ブランチを必要とする見出しメニューが開いている間だけ取得する。
   const gitStatusEnabled =
     (overviewEnabled && detailsOpen) || (gitBranchWanted && overviewMenuOpen);
 
   // Log a poll failure only on the success→failure transition, not on every
   // 60s/focus tick, so an unreachable workspace doesn't spam a long-lived tab.
+  // ポーリング失敗のログは成功→失敗への遷移時だけ出し、60 秒ごと/フォーカスごとには出さない。
+  // 到達できないワークスペースが、長時間開いたタブのログを埋め尽くさないようにするため。
   const gitPollFailed = useRef(false);
   const gitPollGeneration = useRef(0);
   // In-flight reads are discarded only when the poll target changes. A
   // consumer closing keeps the read alive so its snapshot is retained for the
   // next open instead of being thrown away mid-flight.
+  // 実行中の読み込みは、ポーリング対象が変わったときだけ破棄する。利用者が閉じても読み込みは継続し、
+  // そのスナップショットは途中で捨てられずに次回開いたときのために保持される。
+  // 【補足】gitPollGeneration は世代番号で、新しい読み込みを始めるたびに増やし、古い世代の結果を無視する。
   const gitPollTargetRef = useRef<
     | {
         client: DaemonClient;
@@ -671,6 +779,8 @@ export function WorkspaceSection({
       // wait: the hover summary shows the enriched counters and has no SSE
       // fill-in path, so it keeps the blocking semantics instead of the
       // composer's last-known fast path.
+      // wait: ホバーの要約は詳細なカウンターを表示し、SSE で後から埋める経路を持たないので、
+      // 入力欄（composer）側が使う「最後に分かっている値を即返す」高速経路ではなく、ブロッキングの動作を維持する。
       const status = await client
         .workspaceByCwd(gitPollCwd)
         .workspaceGit({ wait: true });
@@ -687,6 +797,8 @@ export function WorkspaceSection({
       // Keep the last known status on a transient failure so a brief network
       // or daemon blip doesn't blank the summary for a whole poll interval; log
       // only on the success→failure transition.
+      // 一時的な失敗では最後に分かっている状態を保持し、ネットワークやデーモンの一瞬の不調で
+      // ポーリング間隔の間ずっと要約が空になるのを防ぐ。ログは成功→失敗への遷移時だけ出す。
       if (!gitPollFailed.current) {
         console.warn('[WorkspaceSection] git status poll failed:', err);
         gitPollFailed.current = true;
@@ -702,6 +814,8 @@ export function WorkspaceSection({
   ]);
 
   // Poll only while the hover summary or a Git-dependent menu is visible.
+  // ホバーの要約、または Git に依存するメニューが表示されている間だけポーリングする。
+  // 【補足】すぐに 1 回読み込み、以後はウィンドウのフォーカス時と 60 秒ごと（タブが表示中のときのみ）に再取得する。
   useEffect(() => {
     if (!workspace.trusted || !gitPollCwd) {
       setGitStatus(undefined);
@@ -730,6 +844,8 @@ export function WorkspaceSection({
   // The hover details popover under the default header and the header
   // actions (the menu's live counts) are the snapshot's consumers; a custom
   // header without wired actions fetches nothing.
+  // スナップショットの利用者は、既定の見出しの下に出るホバー詳細ポップオーバーと、見出しのアクション
+  // （メニューのライブ件数）。アクションが接続されていない独自の見出しでは何も取得しない。
   const overviewConsumed =
     overviewEnabled &&
     !disabled &&
@@ -742,11 +858,13 @@ export function WorkspaceSection({
   });
   // Keep the last snapshot while consumers are closed so reopening can show
   // counts before the fresh read completes.
+  // 利用者が閉じている間も最後のスナップショットを保持し、開き直したときに新しい読み込みの完了前でも件数を表示できるようにする。
   const [retainedOverview, setRetainedOverview] =
     useState<WorkspaceOverviewSnapshot>();
   useEffect(() => {
     if (overview) setRetainedOverview(overview);
   }, [overview]);
+  // 【補足】ホバー詳細に出すセッション数。親から渡されたものを優先し、無ければ自分のカタログページから集計する。
   const liveStats = useMemo<WorkspaceSessionStats | undefined>(() => {
     if (!overviewEnabled) return undefined;
     if (sessionStats) return sessionStats;
@@ -755,6 +873,7 @@ export function WorkspaceSection({
       sessions,
       // Either more pages follow, or the daemon capped its scan and marked
       // the page a lower bound.
+      // 後続ページがある、またはデーモンが走査を打ち切ってページを下限値として印付けした場合（= 「+」表示）。
       Boolean(sessionsResult.nextCursor) || sessionsResult.truncated === true,
     );
   }, [
@@ -775,6 +894,11 @@ export function WorkspaceSection({
   // The retained value is tagged with the source it was computed for: a
   // global source switch while the row is collapsed must not keep showing
   // the previous source's numbers.
+  // 行を折りたたむとカタログのクエリが無効になるので、行が最後に計算した件数を保持する。こうすると、
+  // もう一覧していない購読のコストを払わずに、ホバーポップオーバーでワークスペースの忙しさを伝え続けられる。
+  // クエリが有効な間にページが無いのは取得中（ソース切り替えでクエリキーが変わった）であり、空の一覧の上に
+  // 古い件数を出すと誤解を招くので、何も表示しない。保持する値には計算したときのソースを付けておく:
+  // 行が折りたたまれている間に全体のソースが切り替わっても、前のソースの数値を出し続けてはならない。
   const [retained, setRetained] = useState<{
     stats: WorkspaceSessionStats;
     sourceType: string | undefined;
@@ -793,6 +917,9 @@ export function WorkspaceSection({
   // it only when the session-id set actually changes, so externally
   // deleted/archived sessions invalidate content-search hits the same way
   // local-handler token bumps do (without re-firing on every poll tick).
+  // 順序に依存しないメンバー構成キー: ポーリングによるカタログ更新では、セッション id の集合が実際に変わったときだけ
+  // 変化する。そのため、外部で削除/アーカイブされたセッションも、ローカルのハンドラがトークンを進めた場合と同じように
+  // 本文検索のヒットを無効化できる（ポーリングのたびに再実行することはない）。
   const sessionMembershipKey = useMemo(
     () =>
       sessions
@@ -811,6 +938,8 @@ export function WorkspaceSection({
             session.sourceId === pendingSession.sourceId),
       ),
   );
+  // 【補足】pendingSession は作成直後でまだカタログに現れていない仮のセッション行。カタログに現れたら
+  // 「実体化済み」として記録し、仮の行を二重表示しないようにする（後段の描画で参照）。
   useEffect(() => {
     if (!pendingSession) fulfilledPendingSessions.current.clear();
     else if (pendingSessionMatched)
@@ -822,6 +951,8 @@ export function WorkspaceSection({
     searchQuery,
     `${reloadToken}:${sessionMembershipKey}`,
   );
+  // 【補足】検索フィルタ: mapSession（楽観的なピン留め等の上書き）を適用した上で、表示名・id・git 情報で
+  // ローカル一致を取り、デーモンの本文検索ヒットをマージする。検索語が空なら全件。
   const searchedSessions = useMemo(() => {
     const query = searchQuery.trim().toLowerCase();
     const scoped = sessions.map((session) => mapSession?.(session) ?? session);
@@ -836,6 +967,8 @@ export function WorkspaceSection({
     });
     // Merge daemon transcript-content hits into the local fast-path
     // matches (shared with WebShellSidebar's copy — see sessionSearch).
+    // デーモンのトランスクリプト本文検索のヒットを、ローカルの高速経路の一致結果にマージする
+    // （WebShellSidebar 側と共通の処理。sessionSearch を参照）。
     return mergeSessionContentHits(
       scoped,
       localMatches,
@@ -851,6 +984,8 @@ export function WorkspaceSection({
     renderSession(session, {
       // Explicit options override renderSessionRow's guarded default, so
       // gate the lookup on an active query the same way.
+      // 明示的に渡したオプションは renderSessionRow 側のガード付き既定値を上書きするので、
+      // 同じように検索中のときだけ抜粋を引く。
       searchSnippet: searchQuery.trim()
         ? contentSearchHits.get(session.sessionId)?.snippet
         : undefined,
@@ -862,6 +997,10 @@ export function WorkspaceSection({
     // stay visible: loaded pinned rows render via their Pinned section /
     // group buckets, but that path never sees ghost hits (R2-2). Unless
     // the Pinned section DOES carry it — pinned rows have one owner (R4-1).
+    // 読み込み済みカタログに含まれない、ピン留めされた本文検索ヒットは表示し続けなければならない: 読み込み済みの
+    // ピン留め行はピン留めセクションやグループ経由で描画されるが、その経路はゴーストのヒットを決して見ないため（R2-2）。
+    // ただしピン留めセクションがそれを持っている場合は除く — ピン留め行の所有者は 1 つだけ（R4-1）。
+    // 【補足】excludePinned はピン留め行をサイドバー上部のピン留めセクションに移すための指定。
     const catalogIds = new Set(sessions.map((session) => session.sessionId));
     return searchedSessions.filter(
       (session) =>
@@ -883,6 +1022,10 @@ export function WorkspaceSection({
   // group sections pass the raw catalog against the fixed preview bound (their
   // expansion count lives inside SessionGroupSection), while the flat list
   // passes rendered tree rows against its live visible count below.
+  // サイドバーが自分のカタログに適用するのと同じ規則: リネーム中の行は、更新で他のセッションがその前に
+  // 並べ替わってもマウントされたままにする。共通のインデックス判定は、呼び出し側が切り出す順序の中で測る:
+  // グループセクションは生のカタログと固定のプレビュー上限を比べ（展開件数は SessionGroupSection 内部にある）、
+  // フラットな一覧は描画されるツリー行と下の現在の表示件数を比べる。
   const editingIndexBeyond = (index: number, bound: number): boolean =>
     editingSessionId !== undefined && index >= bound;
   const revealsEditingSession = (
@@ -893,6 +1036,7 @@ export function WorkspaceSection({
       SIDEBAR_SESSION_PREVIEW_LIMIT,
     );
 
+  // 【補足】派生セッション（子）を親の下に表示するツリー。buildSessionTreeRows は行データと描画済みノードを両方返す。
   const sessionTree = useSessionTree(storageId, searchedSessions, searchActive);
   const buildSessionTreeRows = (
     treeSessions: readonly DaemonSessionSummary[],
@@ -910,10 +1054,13 @@ export function WorkspaceSection({
       )),
     };
   };
+  // 【補足】未信頼（閲覧のみ）ワークスペース用の簡素な行。操作は一切できず、「信頼すると開ける」旨を読み上げる。
   const renderReadOnlySessionRow = (session: DaemonSessionSummary) => {
     const label = getSessionLabel(session, untitledSessionLabel);
     // The body text stays the label; the id lives in the accessible name so
     // two untitled rows are not announced identically.
+    // 本文テキストはラベルのままにし、id はアクセシブルネームに含める。こうすると、無題の行が 2 つあっても
+    // 同じ読み上げにならない。
     const accessibleLabel = session.displayName?.trim()
       ? `${label}. ${trustToOpenLabel}`
       : `${label} (${session.sessionId.slice(0, 8)}). ${trustToOpenLabel}`;
@@ -948,6 +1095,8 @@ export function WorkspaceSection({
   };
   // Untrusted secondary workspaces render their own read-only rows, which have
   // no hover actions and no chevron, so they keep the flat list.
+  // 未信頼のセカンダリワークスペースは、ホバーアクションも展開矢印も無い独自の閲覧専用行を描画するので、
+  // フラットな一覧のままにする。
   const directTreeRows = readOnly
     ? visibleSessions.map((session) => ({
         session,
@@ -959,12 +1108,16 @@ export function WorkspaceSection({
   // Measure the edited row in the rendered tree-row sequence (the one actually
   // sliced), not the raw catalog: collapsed parents hide their children, so a
   // raw-array index diverges from the rendered row count.
+  // 編集中の行の位置は、生のカタログではなく描画されるツリー行の並び（実際に切り出す方）で測る:
+  // 折りたたまれた親は子を隠すので、生の配列のインデックスは描画される行数とずれる。
   const editingRowBeyondBound = editingIndexBeyond(
     directTreeRows.findIndex(
       (row) => row.session.sessionId === editingSessionId,
     ),
     visibleSessionCount,
   );
+  // 【補足】表示件数の制限: 検索中・制限なし指定・編集中の行が範囲外・件数が上限以下のときは全行、
+  // それ以外は visibleSessionCount 件までに切り詰める。
   const directSessions =
     searchActive ||
     !limitSessions ||
@@ -976,6 +1129,10 @@ export function WorkspaceSection({
   const groupedSessions = useMemo(() => {
     // The grouped branch has no trust gate of its own; untrusted secondary
     // workspaces keep the flat branch's read-only "trust to open" rows.
+    // グループ表示の分岐には独自の信頼チェックが無い。未信頼のセカンダリワークスペースは、
+    // フラット表示側の閲覧専用の「信頼すると開ける」行のままにする。
+    // 【補足】振り分け順: 1) セッショングループ 2) スケジュールタスクのセクション 3) どちらにも属さないもの（ungrouped）。
+    // グループもスケジュールタスクも無ければ null を返し、フラットな一覧で描画する。
     if (channelGroupingEnabled || readOnly) return null;
     const assigned = new Set<string>();
     const sections = organizationEnabled
@@ -985,6 +1142,9 @@ export function WorkspaceSection({
           // section, but dropping them here rendered a group whose members are
           // all pinned as `· 0`, indistinguishable from lost memberships
           // (#10391).
+          // グループセクションは、ピン留め除外後の一覧ではなく検索で絞り込んだ一覧から作る: ピン留めのメンバーは
+          // ピン留めセクションに持ち上げられるが、ここで除外すると、全メンバーがピン留めされたグループが `· 0` と
+          // 表示され、メンバーシップが失われた状態と区別できなくなっていた（#10391）。
           const items = searchedSessions.filter(
             (session) => session.groupId === group.id,
           );
@@ -1005,6 +1165,7 @@ export function WorkspaceSection({
       scheduledSections: [...scheduledSections.values()],
       // Pinned sessions without a group stay Pinned-section-only; they never
       // spill into Ungrouped.
+      // グループに属さないピン留めセッションはピン留めセクションにだけ表示し、「グループなし」には決して溢れさせない。
       ungrouped: visibleSessions.filter(
         (session) => !assigned.has(session.sessionId),
       ),
@@ -1022,6 +1183,7 @@ export function WorkspaceSection({
     ? buildSessionTreeRows(groupedSessions.ungrouped)
     : undefined;
 
+  // 【補足】チャネル種別でまとめる表示（ソースフィルタが 'channel' のとき）。カタログ取得前は null。
   const channelSessionGroups = useMemo(
     () =>
       channelGroupingEnabled && channelCatalog
@@ -1035,6 +1197,7 @@ export function WorkspaceSection({
     [channelCatalog, channelGroupingEnabled, t, visibleSessions],
   );
 
+  // 【補足】見出しクリックで展開/折りたたみを切り替える。非制御の場合だけ localStorage に保存し、親にも通知する。
   const toggleExpanded = () => {
     if (disabled) return;
     const nextExpanded = !expanded;
@@ -1045,6 +1208,7 @@ export function WorkspaceSection({
     onExpandedChange?.(nextExpanded);
   };
 
+  // 【補足】フォルダ見出し行。ホバー/フォーカス中だけ右端のアクションを表示する（actionsVisible）。
   const headerRow = (
     <div
       className={cx(styles.headerRow, disabled && styles.headerDisabled)}
@@ -1112,6 +1276,14 @@ export function WorkspaceSection({
       })}
     </div>
   );
+  // 【補足】描画構造:
+  // 1. 見出し行（概要が有効なら WorkspaceDetailsTooltip で包んでホバー詳細を付ける）。ローカルで開く操作や
+  //    Git 操作は、信頼済み・実パスあり・SSH でないワークスペースにだけ渡す。
+  // 2. 展開中または検索中ならセッション一覧を描画する。表示の優先順位:
+  //    a) 作成中の仮セッション行（まだカタログに現れていない場合）
+  //    b) 読み込みエラー → c) 空表示（取得中は出さない）→ d) チャネル種別ごとのセクション →
+  //    e) グループ・スケジュールタスク・グループなしのセクション → f) フラットな一覧＋「もっと見る」ボタン
+  // temporarilyCollapsed のときは DOM を残したまま display:none で隠す（状態を失わないため）。
   return (
     <div className={styles.section}>
       {hideHeader ? null : overviewEnabled && !renderHeader && !disabled ? (
@@ -1126,6 +1298,8 @@ export function WorkspaceSection({
           gitActions={
             // Untrusted workspaces have no git runtime, and a synthetic
             // fallback has no real cwd to scope the picker's routes with.
+            // 未信頼のワークスペースには git のランタイムが無く、合成されたフォールバックにはピッカーのルートを
+            // 限定するための実際の cwd が無い。
             onOpenGitDiff && workspace.trusted && gitPollCwd && !workspace.ssh
               ? {
                   workspaceCwd: workspace.cwd,
@@ -1190,6 +1364,8 @@ export function WorkspaceSection({
               // Group sections keep pinned members even when the
               // pinned-filtered list is empty, so only show the empty label
               // when the grouped view has nothing to render either.
+              // グループセクションは、ピン留め除外後の一覧が空でもピン留めのメンバーを保持するので、
+              // グループ表示にも描画するものが無い場合にだけ「セッションなし」を表示する。
               !(
                 groupedSessions &&
                 (groupedSessions.sections.some(
@@ -1202,6 +1378,8 @@ export function WorkspaceSection({
               // A source switch swaps the query key; until the new source's
               // page settles there is no data yet, so the "no sessions" notice
               // would flash for a whole fetch round-trip.
+              // ソースの切り替えはクエリキーを入れ替える。新しいソースのページが確定するまではデータが無いので、
+              // そのままだと取得の往復の間ずっと「セッションなし」の表示がちらついてしまう。
               pendingSession ||
               (sessionsLoading &&
                 sessionsPage === undefined) ? null : hideHeader ? (

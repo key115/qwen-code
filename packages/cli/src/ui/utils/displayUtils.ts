@@ -29,7 +29,7 @@ export interface StatusLabel {
 // 【補足】AgentStatus（core 側の列挙型）を表示用ラベルに変換する。
 // 完了系（IDLE/COMPLETED）は成功色、CANCELLED は警告色、FAILED はエラー色、
 // 実行中・初期化中は空丸アイコン + 補助色。未知の値は default 節で状態値そのものを表示する
-// （core 側に状態が追加されても UI が壊れないようにするため）。
+// （core 側に状態が追加されても UI が壊れないようにするためと思われる【推測】）。
 export function getArenaStatusLabel(status: AgentStatus): StatusLabel {
   switch (status) {
     case AgentStatus.IDLE:

@@ -18,11 +18,11 @@
  */
 
 // 【補足】このファイルの役割: OpenTUI 版 UI で「キュー待ちメッセージ」の一覧を描画する
-// React コンポーネント。opentui-app-shell.tsx の OpenTuiAppShell から
+// React コンポーネント。opentui-app-shell.tsx の OpenTuiApp から
 // `<OpenTuiQueuedMessageDisplay messageQueue={displayedQueue} />` として使われる。
 // 先頭 3 件だけを 1 行ずつ（改行は空白に潰して端末幅で切り詰め）表示し、
 // 残りは「... (+N more)」とまとめる。キューが空→非空になった回数が 3 回以下の間だけ
-// 操作ヒント（Ctrl+Q / ↑ で編集）を表示する。
+// 操作ヒント（Ctrl+Q でキューに積む · ↑ でキュー内のメッセージを編集）を表示する。
 // 【補足】1 行目の `@jsxImportSource @opentui/react` プラグマにより、このファイルの JSX
 // （<box> や <text>）は React DOM ではなく OpenTUI の端末描画要素へ変換される。
 

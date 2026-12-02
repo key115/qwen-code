@@ -20,7 +20,8 @@
 //
 // 【補足】このファイルの役割: submit が書き出す「受領記録（receipt）」JSON ファイルの読み取り用パーサー群。
 // - 読み手: commands/review/cleanup.ts（parseReceiptIds / parseReceiptCommentIds で監査に使う）。
-// - 書き手: commands/review/submit.ts（parseReceiptObject で既存内容を読み、他プラットフォーム分を保持して書き直す）。
+// - 書き手: commands/review/submit.ts（parseReceiptObject で既存内容を読み、他プラットフォーム分を保持して書き直す。
+//   既存の ID の読み取りには parseReceiptIds / parseReceiptCommentIds も使う）。
 // 想定する JSON の形の例: `{ "reviewIds": [123], "commentIds": [456, 789] }`（旧形式は `{ "reviewId": 123 }`）。
 // どの関数も例外を投げず、不正な入力には null や空配列を返す設計。
 

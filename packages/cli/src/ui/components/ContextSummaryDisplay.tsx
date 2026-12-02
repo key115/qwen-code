@@ -20,8 +20,8 @@ import { t } from '../../i18n/index.js';
 // - open files: IDE 連携で取得した、エディターで開いているファイル数
 // - memory files: QWEN.md などのコンテキスト（メモリ）ファイル数。全部同じファイル名ならその名前を、違えば 'context' と表示
 // - MCP servers: 設定済み MCP（Model Context Protocol）サーバー数と、ブロックされたサーバー数
-// 【推測】packages/cli 内の本番コードからは描画されておらず（テストのみ）、類似の実装が
-// packages/harness/cli/src/ui/components/StatusDisplay.tsx 側にある。
+// 【推測】packages/cli 内の本番コードからは描画されておらず（テストのみ）、同名の別実装
+// packages/harness/cli/src/ui/components/ContextSummaryDisplay.tsx が harness 側の StatusDisplay.tsx から使われている。
 // 【補足】各テキストは即時実行関数式（IIFE: `(() => { ... })()`）で組み立てている。
 // 複数の分岐を持つ値を const で 1 回だけ定義するための JS の定番パターン。
 

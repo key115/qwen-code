@@ -10,8 +10,9 @@
 // - hardware-isolated: microVM 等のハードウェア隔離が必須
 // 外部（フォーク）PR、信頼度不明、変更ファイル一覧の欠落・不完全、高リスクなパス（依存マニフェスト、CI 設定、
 // ビルドスクリプト、実行可能ファイル等）の変更、運用者の強制スイッチのいずれかがあれば hardware-isolated に昇格する（fail-closed）。
-// 主な利用元: lib/sandboxed-exec.ts（sandboxVerdict / refuseHostExecutionPhase / describeExecutionBoundary）、
-// review/test-delta.ts と review/test-efficacy.ts（trustInputFromPlan で計画ファイルから入力を作る）。
+// 主な利用元: lib/sandboxed-exec.ts（sandboxVerdict / refuseHostExecutionPhase / describeExecutionBoundary。
+// 同ファイルは本モジュールの関数・型を再エクスポートしている）、その再エクスポート経由で
+// review/build-test.ts・review/test-delta.ts・review/test-efficacy.ts（trustInputFromPlan で計画ファイルから入力を作る）。
 // 分類は `/verify-pr` の段階的 microVM 分類と揃えている。
 
 import { readFileSync } from 'node:fs';
@@ -129,8 +130,8 @@ export interface ReviewExecutionBoundary {
   note?: string;
 }
 
-// 【補足】author_association の分類。TRUSTED は（フォークでなければ）collaborator、EXTERNAL は external。
-// どちらにも当てはまらない値は unknown になる。
+// 【補足】author_association の分類。TRUSTED は isCrossRepository が明示的に false（フォークでないと判明）の
+// ときだけ collaborator、EXTERNAL は external。どちらにも当てはまらない値や、フォーク判定が不明な TRUSTED は unknown になる。
 const TRUSTED_ASSOCIATIONS = new Set(['OWNER', 'MEMBER', 'COLLABORATOR']);
 const EXTERNAL_ASSOCIATIONS = new Set([
   'CONTRIBUTOR',
@@ -144,7 +145,7 @@ const TRUTHY_ENV_VALUES = new Set(['1', 'true', 'yes', 'on']);
 // 【補足】変更パスがこれらに一致すると hardware-isolated への昇格理由になる規則の一覧:
 // - dependency-manifest: package.json・各種ロックファイル・.npmrc・pom.xml・Cargo.toml・go.mod 等
 //   （インストール時に任意のスクリプトを実行させ得る）
-// - ci-or-agent-config: .github/workflows、.husky、.qwen、.claude、.gitmodules、.gitattributes
+// - ci-or-agent-config: .github/workflows、.github/actions、.husky、.qwen、.claude、.gitmodules、.gitattributes
 // - build-or-sandbox-tooling: scripts/ 配下、Dockerfile、Makefile、各種ビルドツールの設定ファイル、tsconfig 等
 // - executable-extension: .sh / .py / .exe など実行可能な拡張子
 const ESCALATION_RULES: ReadonlyArray<{
@@ -480,7 +481,7 @@ interface PlanTrustShape {
  * ファイルを読めない、解析できない、または有効な計画の形をしていない場合は、fail-closed の `{ isLocal: false }` を返す
  * （変更ファイル一覧がないので classifyReviewTrust() で hardware-isolated になる）。
  * 【補足】PR らしさ（prNumber・isCrossRepository・authorAssociation・ownerRepo・headRefName のいずれか）がなければ
- * ローカルレビューとみなす。PR の場合、インクリメンタルな絞り込み・差分ファイルの欠落・upstream への集約・
+ * ローカルレビューとみなす（ただし files が配列でない、または不正な項目を含む場合は isLocal: false に倒す）。PR の場合、インクリメンタルな絞り込み・差分ファイルの欠落・upstream への集約・
  * ベース取得失敗・件数の不一致のいずれかがあれば partialFileList を立てる。
  */
 export function trustInputFromPlan(planPath: string): ReviewTrustInput {

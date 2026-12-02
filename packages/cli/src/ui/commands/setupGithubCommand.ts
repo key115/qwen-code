@@ -9,7 +9,7 @@
 // packages/cli/src/services/setup-github.ts の setupGithub() が行う。このコマンドはその完了後、
 // 「完了メッセージを echo し、README とシークレット設定の GitHub ページをブラウザで開く」
 // シェルコマンドを組み立て、run_shell_command ツールの呼び出し（'tool' アクション）として返す。
-// そのためユーザーにはシェルコマンド実行の確認が表示される。
+// そのため、承認モードによってはユーザーにシェルコマンド実行の確認が表示される。
 
 import type { CommandContext } from '../../ui/commands/types.js';
 import {

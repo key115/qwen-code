@@ -200,6 +200,10 @@ export function SelectionCopyMenu({
       });
   };
 
+  // 【補足】メニュー（Popover）の挙動:
+  // - 開閉時の自動フォーカス（onOpenAutoFocus / onCloseAutoFocus）を止め、選択範囲がフォーカス移動で消えないようにする。
+  // - メニュー上でのマウス押下は preventDefault し、クリックで本文の選択が解除されないようにする。
+  // - プレーンテキストが空白だけの場合は「プレーンテキストでコピー」を無効化する。
   return (
     <div ref={bodyRef} className={className}>
       {children}

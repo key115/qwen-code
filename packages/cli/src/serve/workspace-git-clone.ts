@@ -14,7 +14,8 @@ import { MAX_WORKSPACE_PATH_LENGTH } from '@qwen-code/acp-bridge/workspacePaths'
 
 // 【補足】このファイルの役割: Web Shell などから「Git リポジトリを clone して新しい
 // ワークスペースにする」要求を受けたとき、`git clone` を非同期ジョブとして実行・管理する。
-// - 生成: serve/server.ts の createWorkspaceGitCloner()。
+// - 生成: serve/server.ts が本ファイルの createWorkspaceGitCloner() を呼んで作る
+//   （ワークスペースランタイム生成が有効で、かつ git が使える場合のみ）。
 // - 利用: serve/routes/workspace-management.ts（POST /workspaces の kind: "git"、
 //   GET/DELETE /workspace-git-clone-jobs/:jobId）。
 // - ブラウザから任意の URL とパスを受け取って子プロセスを起動するため、セキュリティ上の
@@ -739,7 +740,8 @@ export function createWorkspaceGitCloner(
     }
     for (const jobId of expired) jobs.delete(jobId);
   };
-  // 【補足】Map は挿入順に列挙されるので、最初に見つかった終了済みジョブが最古のもの。
+  // 【補足】Map は挿入順に列挙されるので、最初に見つかった終了済みジョブは、終了済みの中で最も早く
+  // 開始（登録）されたもの（終了時刻順ではない）。
   const removeOldestFinished = (): boolean => {
     for (const [jobId, job] of jobs) {
       if (job.snapshot.status === 'running') continue;

@@ -4,9 +4,19 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: fetch-diff.ts（`qwen review fetch-diff` サブコマンド）の単体テスト。
+// - runFetchDiff(): gh から取得した PR 差分を latin1 でファイルに書き、{diffPath, lines, chars} を返す処理を検証する。
+// - fetchDiffCommand.handler: yargs 引数の検証（終了コード 2 = 使い方の誤り、1 = 取得失敗）と、
+//   --host 設定 → 認証確認 → 差分取得という呼び出し順序を検証する。
+// - 実際の gh プロセス・ファイル書き込み・標準出力はすべてモックに置き換え、ネットワークやディスクに触れない。
+// 実装は packages/cli/src/commands/review/fetch-diff.ts、gh ラッパーは ./lib/gh.ts。
+
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { dirname, join, resolve } from 'node:path';
 
+// 【補足】vi.hoisted() は vi.mock() のファクトリより先に評価されるため、
+// ファクトリ内から参照するモック関数はここで作る必要がある（vi.mock は import より前に巻き上げられる）。
+// Java の Mockito と違い、ESM ではモジュール単位で差し替える点に注意。
 const {
   ghRawMock,
   ensureAuthenticatedMock,
@@ -23,6 +33,8 @@ const {
   mkdirSyncMock: vi.fn(),
 }));
 
+// 【補足】gh.js は実モジュールを読み込んだうえで、gh 呼び出しに関わる 3 関数だけを差し替える（部分モック）。
+// isOwnerRepo など純粋な検証関数は本物を使うので、--repo の形式チェックも実装どおりに動く。
 vi.mock('./lib/gh.js', async (importOriginal) => {
   const actual = (await importOriginal()) as Record<string, unknown>;
   return {
@@ -33,6 +45,8 @@ vi.mock('./lib/gh.js', async (importOriginal) => {
   };
 });
 
+// 【補足】ensureReviewTmpDir は `.qwen/tmp` がシンボリックリンク等でないか検査する関数。
+// 最後の describe で「.qwen/tmp 配下への出力時だけ呼ばれるか」を確かめるためにモック化する。
 const ensureReviewTmpDirMock = vi.hoisted(() => vi.fn());
 vi.mock('./lib/paths.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('./lib/paths.js')>();
@@ -66,6 +80,7 @@ vi.mock('../../utils/stdioHelpers.js', () => ({
 import { writeStderrLineSafe } from '../../utils/stdioHelpers.js';
 import { fetchDiffCommand, runFetchDiff } from './fetch-diff.js';
 
+// 【補足】出力先の既定値。.qwen/tmp 配下ではないので、scratch ディレクトリ検査は走らない想定。
 const OUT = '/tmp/diff.txt';
 
 describe('runFetchDiff', () => {
@@ -74,6 +89,8 @@ describe('runFetchDiff', () => {
     ensureAuthenticatedMock.mockReturnValue(undefined);
   });
 
+  // 【補足】正常系: gh pr diff の引数、親ディレクトリの再帰作成、latin1 での書き込み、
+  // 戻り値の行数・文字数（末尾改行を除いた内容で数える）をまとめて検証する。
   it('writes the diff and reports its size', () => {
     ghRawMock.mockReturnValue('diff --git a/x b/x\n+one\n+two\n');
     const result = runFetchDiff({
@@ -108,6 +125,8 @@ describe('runFetchDiff', () => {
     });
   });
 
+  // 【補足】実装は末尾の改行（\n）だけを取り除き、空白は trim しない。空白だけのコンテキスト行
+  // （先頭が半角スペースの差分行）が消えると hunk の行数が合わなくなるため、内容がそのまま残ることを確認する。
   it('keeps a trailing whitespace-only context line (no trim)', () => {
     ghRawMock.mockReturnValue('diff --git a/x b/x\n@@ -1 +1 @@\n ctx\n   \n');
     runFetchDiff({ prNumber: 1, repo: 'QwenLM/qwen-code', out: OUT });
@@ -142,6 +161,8 @@ describe('fetchDiffCommand handler', () => {
     process.exitCode = undefined;
   });
 
+  // 【補足】ハンドラーは結果を JSON 1 行で標準出力に出す。スキル側（LLM エージェント）がこれを解析するため形式が重要。
+  // --host 未指定でも setGhHost(undefined) を呼んで既定ホストに戻すことも確認している。
   it('prints the JSON result', () => {
     ghRawMock.mockReturnValue('d');
     (fetchDiffCommand.handler as (a: unknown) => void)({
@@ -162,6 +183,8 @@ describe('fetchDiffCommand handler', () => {
     );
   });
 
+  // 【補足】mock.invocationCallOrder は全モック共通の通し番号で、呼び出し順を比較できる。
+  // GitHub Enterprise 等の --host を、認証確認・差分取得のどちらよりも前に設定しているかを検証する。
   it('threads --host to setGhHost before the first gh call', () => {
     ghRawMock.mockReturnValue('d');
     (fetchDiffCommand.handler as (a: unknown) => void)({
@@ -190,6 +213,8 @@ describe('fetchDiffCommand handler', () => {
     expect(authOrder).toBeLessThan(ghOrder);
   });
 
+  // 【補足】終了コードの使い分け: 1 = 実行時の失敗（ネットワーク・HTTP エラー等）、2 = 使い方の誤り。
+  // 呼び出し側のスキルはこの違いで「再試行すべきか、引数を直すべきか」を判断する【推測】。
   it('exits 1 when the fetch fails', () => {
     ghRawMock.mockImplementation(() => {
       throw new Error('HTTP 404');
@@ -241,6 +266,7 @@ describe('fetchDiffCommand handler', () => {
     expect(ghRawMock).not.toHaveBeenCalled();
   });
 
+  // 【補足】PR 番号 0 や 1.5 のような不正値は、gh や認証を呼ぶ前に終了コード 2 で弾くことを確認する。
   it('exits 2 on a non-positive or non-integer pr_number, without calling gh or auth', () => {
     (fetchDiffCommand.handler as (a: unknown) => void)({
       _: [],
@@ -266,6 +292,7 @@ describe('fetchDiffCommand handler', () => {
     expect(ensureAuthenticatedMock).not.toHaveBeenCalled();
   });
 
+  // 【補足】空文字・空白だけの --out はカレントディレクトリ等に解決されてしまうため、取得前に使い方の誤りとする。
   it('exits 2 on an empty --out (classified before any fetch)', () => {
     (fetchDiffCommand.handler as (a: unknown) => void)({
       _: [],
@@ -292,6 +319,8 @@ describe('fetchDiffCommand handler', () => {
     expect(ensureAuthenticatedMock).not.toHaveBeenCalled();
   });
 
+  // 【補足】setGhHost は不正なホスト名に TypeError を投げる。ハンドラーは TypeError を
+  // 「使い方の誤り」（終了コード 2）に分類するので、シェル注入のような値も gh 実行前に止まる。
   it('exits 2 on a malformed --host (setGhHost TypeError → usage class)', () => {
     setGhHostMock.mockImplementationOnce(() => {
       throw new TypeError('--host must be a hostname');
@@ -310,6 +339,8 @@ describe('fetchDiffCommand handler', () => {
   });
 });
 
+// 【補足】`.qwen/tmp`（レビュー用の作業ディレクトリ）に書く場合だけ ensureReviewTmpDir の検査を通すことを検証する。
+// ワークスペースに悪意あるシンボリックリンクが置かれていると、差分がリポジトリ外へ書き込まれる恐れがあるため。
 describe('fetch-diff — the scratch directory guard', () => {
   it('guards an --out under .qwen/tmp, and only there', () => {
     // Lightweight mode's first writer into `.qwen/tmp`: the shared entry

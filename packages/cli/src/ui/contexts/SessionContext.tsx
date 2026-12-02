@@ -10,8 +10,9 @@
 //   これは EventEmitter で、計測値が変わるたびに 'update' イベントを発行する。Provider はそれを購読し、
 //   React の state に写し取る（core の可変オブジェクトを UI に直接渡さないため複製する）。
 // - Provider: ui/startInteractiveUI.tsx（opentui 版は ui/opentui/start-opentui-ui.tsx）がアプリ全体を包む。
-// - 利用側: /stats の表示（StatsDisplay など）、Footer、hooks/use-llm-stream.ts（startNewPrompt /
-//   recordUserPrompt）、hooks/useResumeCommand.ts・useBranchCommand.ts（startNewSession / seedPromptCount）。
+// - 利用側: /stats の表示（StatsDisplay など）、ui/AppContainer.tsx（uiState.sessionStats として配る）、
+//   hooks/use-llm-stream.ts（startNewPrompt / recordUserPrompt）、hooks/useResumeCommand.ts・
+//   useBranchCommand.ts（AppContainer から引数で受け取った startNewSession / seedPromptCount を呼ぶ）。
 
 import type React from 'react';
 import {

@@ -13,7 +13,7 @@
 //   呼び出し元: routes/workspace-management.ts（SSH ワークスペース登録 API）。
 // - readSshWorkspace(): cwd がこの配下なら接続情報を返す。配下でなければ undefined。
 //   呼び出し元: config/config.ts（設定読み込み時）、server/fs-factory.ts（SSH 用ファイルシステムの選択）、
-//   daemon-git-worktree-guard.ts、run-qwen-serve.ts。
+//   daemon-git-worktree-guard.ts、run-qwen-serve.ts、server.ts。
 // シンボリックリンクを経由した差し替え攻撃を防ぐため、各所でリンク・実パスの検証を行う。
 
 import { createHash, randomUUID } from 'node:crypto';

@@ -1,3 +1,7 @@
+// 【補足】このファイルの役割: 小さなラベル表示（バッジ。状態・件数・タグなど）の UI 部品（shadcn/ui ベース）。
+// cva でバリアント（default/secondary/destructive/outline/ghost/link）ごとのスタイルを定義し、
+// badgeVariants も export して、バッジ風の見た目を他要素へ適用できるようにしている。
+// `import type` は型としてだけ使う import で、コンパイル後の JS からは消える（実行時に React を読み込まない）。
 import type * as React from 'react';
 import { cva, type VariantProps } from 'class-variance-authority';
 import { Slot } from 'radix-ui';
@@ -27,6 +31,9 @@ const badgeVariants = cva(
   },
 );
 
+// 【補足】asChild が true のときは span を描画せず、Radix の Slot.Root で子要素（例: <a>）に
+// バッジのクラスや props をマージする（「見た目はバッジ、実体はリンク」を実現するパターン）。
+// data-variant 属性で現在のバリアントを DOM に出し、CSS やテストから参照できるようにしている。
 function Badge({
   className,
   variant = 'default',

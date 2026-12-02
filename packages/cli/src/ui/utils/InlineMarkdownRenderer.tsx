@@ -32,8 +32,9 @@ import {
 // （**太字**、*斜体*/_斜体_、~~取り消し線~~、`コード`、[ラベル](URL)、<u>下線</u>、生の URL、
 // 設定で有効なら $数式$）を Ink の <Text> 要素の並びに変換する React コンポーネント RenderInline と、
 // 表の列幅計算用に「記法を除いた表示幅」を求める getPlainTextLength() を提供する。
-// 主な呼び出し元: ./MarkdownDisplay.tsx（段落・見出し・リスト項目）、./TableRenderer.tsx（表のセル）、
+// 主な呼び出し元: ./MarkdownDisplay.tsx（段落・見出し・リスト項目・引用）、
 // ../components/messages/StatusMessages.tsx・ToolConfirmationMessage.tsx。
+// なお表のセルは ./TableRenderer.tsx が独自の文字列版（renderMarkdownToAnsi）で描画しており、ここは使わない。
 // 関連: ./osc8.js（端末のハイパーリンク OSC 8 と正規表現の定義）、./inline-math.js（$...$ の検出と
 // \$ のエスケープ解除）、./latexRenderer.js（LaTeX を Unicode 文字に変換）。
 // 【補足】OSC 8 は端末に「この範囲はリンク」と伝えるエスケープシーケンス

@@ -1,3 +1,13 @@
+// 【補足】このファイルの役割: Web Shell の「設定」画面（`/settings` で開くパネル）。
+// デーモンが返す設定項目の一覧（DaemonSettingDescriptor[]: キー・型・カテゴリ・ワークスペース/ユーザー
+// それぞれの値）をカテゴリ別に並べ、型（真偽値・列挙・数値・文字列）に応じた入力部品で編集させる。
+// - 左側のカテゴリ一覧と右側の設定行の 2 カラム構成。上部のタブで保存先スコープ（workspace/user）を切り替える。
+// - デーモン由来の設定に加えて、ブラウザ側だけの設定（チャット幅・矢印キー履歴・ブラウザ通知）や、
+//   ライブ音声・ローカルコントロール・モデル管理・接続・アーカイブ済みセッション・追加ディレクトリなどの
+//   専用セクションを同じカテゴリ構造に差し込む。
+// - 呼び出し元: App.tsx（activePanel === 'settings' のとき renderSettingsPanel() から SettingsMessage を描く）。
+//   値の読み書きは settingsState（useSettings() の戻り値: reload / setValue）経由でデーモンに送られる。
+// - 表示する項目の絞り込みは ../../settings.ts の isSettingVisible() / isItemVisible()（埋め込み時のホスト設定）。
 import {
   useCallback,
   useContext,
@@ -86,8 +96,11 @@ import {
   type WebShellSettingsOptions,
 } from '../../settings';
 
+// 【補足】チャット欄の幅: '1000' = 最大 1000px 程度の通常幅、'wide' = 画面幅いっぱい。
 type ChatWidthMode = '1000' | 'wide';
 
+// 【補足】props の多くは App.tsx 側の状態やコールバック。ReactNode 型のもの（connections など）は
+// 呼び出し元が組み立てた UI 部品をそのまま差し込むための「スロット」。
 interface SettingsMessageProps {
   settingsState: SettingsMessageSettingsState;
   presentation?: WebShellSettingsOptions;
@@ -96,37 +109,53 @@ interface SettingsMessageProps {
    * Applies a model output language through `/language output`. Resolves to
    * whether the value was applied, so a rejected commit can restore the saved
    * value instead of leaving an unsaved draft on screen.
+   *
+   * 日本語
+   * `/language output` を通じてモデルの出力言語を適用する。値が適用されたかどうか（true/false）で
+   * 解決されるので、確定が拒否された場合は保存されていない下書きを画面に残さず、保存済みの値に戻せる。
    */
   onOutputLanguageChange: (language: string) => Promise<boolean> | boolean;
   onSubDialog: (settingKey: string, scope: Scope) => void;
   onThemeChange: (theme: WebShellTheme) => void;
   chatWidthMode: ChatWidthMode;
   onChatWidthModeChange: (mode: ChatWidthMode) => void;
-  /** Model list/add/delete/select, rendered inside the Model category. */
+  /** Model list/add/delete/select, rendered inside the Model category. （モデルの一覧/追加/削除/選択。Model カテゴリの中に描画する） */
   modelManagementSectionProps?: ModelManagementProps;
   modelPreferencesWorkspaceCwd?: string;
-  /** Browser-local remote computer catalog and connection controls. */
+  /** Browser-local remote computer catalog and connection controls. （ブラウザローカルに保存されたリモートコンピューターの一覧と接続操作） */
   connections?: ReactNode;
   archivedSessions?: ReactNode;
   /**
    * Extra-directory management for the selected workspace. Rendered only on
    * the Workspace scope tab; omitted when the daemon cannot manage them.
+   *
+   * 日本語
+   * 選択中のワークスペースの追加ディレクトリの管理 UI。Workspace スコープのタブでのみ描画する。
+   * デーモンが管理できない場合は省略される。
    */
   workspaceDirectoriesSection?: ReactNode;
-  /** Optional workspace switcher rendered beside the scope tabs. */
+  /** Optional workspace switcher rendered beside the scope tabs. （スコープのタブの横に出す、任意のワークスペース切り替え UI） */
   workspaceControl?: ReactNode;
   embedded?: boolean;
-  /** Category to select on open (deep link, e.g. 'Daemon'). */
+  /** Category to select on open (deep link, e.g. 'Daemon'). （開いたときに選択するカテゴリ（ディープリンク。例: 'Daemon'）） */
   initialCategory?: string;
   /**
    * Whether the active session may write workspace settings. Standalone
    * sessions cannot: their `/language ui --project` is refused, so the UI
    * language row is offered only under the User tab, the one scope it can
    * persist.
+   *
+   * 日本語
+   * アクティブなセッションがワークスペース設定を書き込めるかどうか。スタンドアロンのセッションは書き込めない:
+   * その `/language ui --project` は拒否されるので、UI 言語の行は、保存できる唯一のスコープである
+   * User タブでのみ提示する。
    */
   workspaceSettingsWritable?: boolean;
 }
 
+// 【補足】設定データの状態と操作。status: デーモンの設定状態（警告を含む）、settings: 設定項目の一覧、
+// reload: 再読み込み、setValue: スコープとキーを指定して値を書き込む（requiresRestart などの結果を返す）。
+// liveSetup: ライブ音声のセットアップ状態（対応している環境でのみ）。
 export interface SettingsMessageSettingsState {
   status: DaemonWorkspaceSettingsStatus | undefined;
   settings: DaemonSettingDescriptor[];
@@ -141,6 +170,9 @@ export interface SettingsMessageSettingsState {
   liveSetup?: UseLiveVoiceSetupResult;
 }
 
+// 【補足】SUB_DIALOG_KEYS: 行内で直接編集せず、ボタンから別ダイアログ（モデル選択など）を開く設定。
+// HIDDEN_SETTING_KEYS: 設定画面に出さない設定。LIVE_SETTING_KEYS: ライブ音声カードがまとめて扱うので
+// 通常の行としては出さない設定。
 const SUB_DIALOG_KEYS = new Set([
   'advisorModel',
   'imageModel',
@@ -155,11 +187,15 @@ const HIDDEN_SETTING_KEYS = new Set([
   'ui.enableUserFeedback',
   // Compact behavior is fixed on in the web shell; the daemon schema still
   // carries the retired setting, so keep it hidden from the panel.
+  // Web Shell ではコンパクト表示は常に有効で固定。デーモンのスキーマには廃止済みの設定がまだ残っているので、
+  // パネルからは隠しておく。
   'ui.compactMode',
   'mcpServers',
   'model.reasoningEffort',
   // Read by the composer to default new sessions to worktree mode; the
   // configuration surface is settings.json, not a panel row.
+  // 入力欄（composer）が新規セッションを既定で worktree モードにするために読む設定。
+  // 設定する場所は settings.json であり、パネルの行ではない。
   'worktree.defaultForNewSessions',
 ]);
 const LIVE_SETTING_KEYS = new Set([
@@ -169,11 +205,15 @@ const LIVE_SETTING_KEYS = new Set([
 
 type Scope = 'user' | 'workspace';
 
+// 【補足】i18n の t 関数の型。キーと差し込み変数を受け取り、訳文を返す。
 type Translator = (
   key: string,
   vars?: Record<string, string | number>,
 ) => string;
 
+// 【補足】翻訳キーに訳が無いと t() はキーそのものを返す仕様なので、その場合はデーモンが送ってきた
+// 英語の文言（fallback）を使う。以下の format〜 関数は、カテゴリ・ラベル・説明・選択肢それぞれのキーを組み立てる。
+// 例: ラベルなら `settings.label.<設定キー>`、選択肢なら `settings.option.<設定キー>.<値>`。
 function translateSettingText(
   t: Translator,
   key: string,
@@ -223,6 +263,9 @@ function formatSettingOption(
   );
 }
 
+// 【補足】サブダイアログ用ボタンに表示する現在値の文字列を作る。種類ごとに表示を変え
+// （空文字のモデル指定は「メインと同じ」/「無効」、テーマ・言語・真偽値・列挙は訳語）、
+// それ以外は文字列化して NUL 区切り（複数値）を ' · ' にし、24 文字を超えたら省略記号で切り詰める。
 function formatValue(
   setting: DaemonSettingDescriptor,
   scope: Scope,
@@ -256,6 +299,7 @@ function formatValue(
   return s.length > 24 ? `${s.slice(0, 21)}…` : s;
 }
 
+// 【補足】選択中のスコープ（user/workspace）にこの設定の値が保存されているかどうか。
 function scopeHasValue(
   setting: DaemonSettingDescriptor,
   scope: Scope,
@@ -267,6 +311,9 @@ function scopeHasValue(
 /* Mirrors the native CLI's getScopeMessageForSetting(): "(Modified in X)"
    when only the other scope has a value, "(Also modified in X)" when both
    do. Returns the i18n key; undefined when the other scope is untouched. */
+// ネイティブ CLI の getScopeMessageForSetting() と同じ挙動: 他方のスコープだけに値があれば
+// 「(X で変更済み)」、両方にあれば「(X でも変更済み)」。i18n キーを返し、他方のスコープが
+// 未変更なら undefined を返す。
 function scopeHintKey(
   setting: DaemonSettingDescriptor,
   scope: Scope,
@@ -282,6 +329,8 @@ function scopeHintKey(
     : 'settings.modifiedIn';
 }
 
+// 【補足】表示する値: 選択中のスコープに値があればそれ、無ければ実効値（effective: 全スコープと既定値を
+// 合成した最終的な値）。
 function resolveValue(setting: DaemonSettingDescriptor, scope: Scope): unknown {
   const scopeVal =
     scope === 'user' ? setting.values.user : setting.values.workspace;
@@ -293,6 +342,8 @@ interface CategoryGroup {
   items: DaemonSettingDescriptor[];
 }
 
+// 【補足】ブラウザ側だけの設定項目の ID（埋め込み時の表示/非表示指定で使う）。`as const` を付けると
+// 値が string ではなく 'builtin:chat-width' などのリテラル型として扱われ、読み取り専用になる。
 const LOCAL_SETTING_IDS = {
   chatWidth: 'builtin:chat-width',
   arrowKeyHistory: 'builtin:arrow-key-history',
@@ -304,6 +355,8 @@ type LocalSettingItem = {
   localKey: keyof typeof LOCAL_SETTING_IDS;
 };
 
+// 【補足】カテゴリ内に並べる項目の種類。type で区別する判別可能なユニオン型（discriminated union）で、
+// 'setting' はデーモン設定の 1 行、それ以外は専用の UI セクション。
 type SettingsPageItem =
   | { type: 'setting'; setting: DaemonSettingDescriptor }
   | LocalSettingItem
@@ -320,6 +373,7 @@ interface SettingsPageCategory {
   items: SettingsPageItem[];
 }
 
+// 【補足】設定項目をカテゴリ名ごとにまとめる。Map は挿入順を保つので、カテゴリは最初に現れた順になる。
 function groupByCategory(settings: DaemonSettingDescriptor[]): CategoryGroup[] {
   const map = new Map<string, DaemonSettingDescriptor[]>();
   for (const s of settings) {
@@ -336,6 +390,7 @@ function groupByCategory(settings: DaemonSettingDescriptor[]): CategoryGroup[] {
   }));
 }
 
+// 【補足】カテゴリ名（小文字化して部分一致）からアイコンを選ぶ。どれにも当たらなければ歯車アイコン。
 function CategoryIcon({ category }: { category: string }) {
   const normalized = category.toLowerCase();
   const Icon =
@@ -363,6 +418,7 @@ function CategoryIcon({ category }: { category: string }) {
   return <Icon data-icon="inline-start" aria-hidden="true" />;
 }
 
+// 【補足】設定 1 行のレイアウト（左: タイトル・バッジ・説明、右: 入力部品）。
 function SettingsRow({
   title,
   description,
@@ -399,6 +455,10 @@ function SettingsRow({
 
 // A commit may be rejected (busy session, failed command). The saved value
 // does not change in that case, so the draft has to be restored explicitly.
+// 確定（commit）は拒否されることがある（セッションが処理中、コマンドの失敗など）。その場合は保存値が
+// 変わらないので、下書きを明示的に元へ戻す必要がある。
+// 【補足】result は Promise か値のどちらか。then 関数を持つかで Promise を見分け（thenable 判定）、
+// false で解決されたか reject されたら restore() を呼ぶ。
 function applyCommitResult(result: unknown, restore: () => void): void {
   if (result && typeof (result as Promise<unknown>).then === 'function') {
     void (result as Promise<unknown>).then(
@@ -412,6 +472,11 @@ function applyCommitResult(result: unknown, restore: () => void): void {
   if (result === false) restore();
 }
 
+// 【補足】モデルの出力言語を選ぶコンボボックス（入力欄 + 候補リスト）。候補から選ぶことも、任意の言語名を
+// 自由入力することもできる。空文字は「自動（ユーザーの入力に合わせる）」を意味する。
+// 状態: draft = 入力中の文字列、open = 候補リストの開閉、activeIndex = 強調中の候補、
+// navigated = ユーザーが矢印キー/マウスで候補を移動したか、pending = 保存中か、
+// lastCommittedRef = 直前に確定した値（blur と Enter の二重送信を防ぐ）。
 function OutputLanguageCombobox({
   name,
   label,
@@ -436,11 +501,13 @@ function OutputLanguageCombobox({
   const [activeIndex, setActiveIndex] = useState(0);
   // Enter takes the highlighted row only after the user moved through the
   // list; otherwise it keeps the exact typed text.
+  // Enter で強調中の行を採用するのは、ユーザーがリスト内を移動した後だけ。そうでなければ入力した文字列そのものを使う。
   const [navigated, setNavigated] = useState(false);
   const [pending, setPending] = useState(false);
   const lastCommittedRef = useRef<string | null>(null);
   const listId = `${name}-options`;
 
+  // 【補足】保存済みの値が変わったら（保存成功・外部からの変更）、入力状態をその値にリセットする。
   useEffect(() => {
     setDraft(currentValue);
     setNavigated(false);
@@ -459,6 +526,7 @@ function OutputLanguageCombobox({
     const query = draft.trim().toLowerCase();
     // Opening on the saved value shows every suggestion; only an edited draft
     // narrows the list.
+    // 保存済みの値のまま開いたときは候補をすべて見せる。入力が編集されたときだけリストを絞り込む。
     if (!query || query === currentValue.trim().toLowerCase()) return all;
     const matches = all.filter(
       (item) =>
@@ -468,6 +536,7 @@ function OutputLanguageCombobox({
     if (matches.length > 0) return matches;
     // The setting accepts any language name, so an unmatched draft stays
     // selectable as free-form input.
+    // この設定は任意の言語名を受け付けるので、一致しない入力も自由入力として選べるように残す。
     return [
       {
         value: draft.trim(),
@@ -478,6 +547,8 @@ function OutputLanguageCombobox({
     ];
   }, [currentValue, draft, options, placeholder, t]);
 
+  // 【補足】値の確定。保存中は受け付けない。保存済みの値や直前に確定した値と同じなら何もしない。
+  // onCommit の結果（Promise か値）が false なら保存されなかったとみなし、表示を保存済みの値に戻す。
   const commit = (next: string) => {
     if (pending) return;
     const trimmed = next.trim();
@@ -493,6 +564,7 @@ function OutputLanguageCombobox({
     }
     lastCommittedRef.current = trimmed;
     // Show the value being saved so a later blur cannot resubmit the query.
+    // 保存中の値を表示しておき、後の blur（フォーカス喪失）で入力途中の文字列が再送信されないようにする。
     setDraft(trimmed);
     setPending(true);
     const settle = (applied: unknown) => {
@@ -513,6 +585,8 @@ function OutputLanguageCombobox({
   // Enter keeps the exact typed text (or the saved value) unless the user
   // explicitly moved through the list; only an exact or unique-prefix match
   // resolves to a suggestion.
+  // Enter では、ユーザーが明示的にリスト内を移動しない限り、入力した文字列（または保存済みの値）をそのまま使う。
+  // 候補に解決するのは、完全一致か、前方一致が 1 件だけのときに限る。
   const commitDraft = () => {
     const trimmed = draft.trim();
     if (trimmed === currentValue.trim()) {
@@ -574,6 +648,7 @@ function OutputLanguageCombobox({
         onFocus={() => {
           // A new interaction starts un-navigated, so Enter keeps the saved
           // value instead of reusing the previous round's highlight.
+          // 新しい操作は「未移動」の状態から始めるので、Enter は前回の強調を使い回さず、保存済みの値を保つ。
           setNavigated(false);
           setActiveIndex(0);
           setOpen(true);
@@ -609,6 +684,7 @@ function OutputLanguageCombobox({
           className="absolute left-0 top-full z-20 mt-1 max-h-64 w-[min(240px,80vw)] overflow-y-auto rounded-md border border-border bg-popover p-1 text-popover-foreground shadow-md"
           // Keep focus in the input so clicking an option does not commit the
           // typed draft first.
+          // フォーカスを入力欄に残し、候補をクリックしたときに先に入力中の下書きが確定されないようにする。
           onMouseDown={(event) => event.preventDefault()}
         >
           {items.map((item, index) => (
@@ -637,6 +713,8 @@ function OutputLanguageCombobox({
   );
 }
 
+// 【補足】数値/文字列の設定用入力欄。入力中は draft だけを更新し、blur（Enter でも blur させる）時に確定する。
+// 数値として不正なら元に戻して onInvalid() でエラー表示。Esc は入力を破棄する。
 function SettingInput({
   name,
   label,
@@ -705,6 +783,8 @@ function SettingInput({
   );
 }
 
+// 【補足】設定一覧を 1 列に平坦化したときの行の型（カテゴリ見出し行・設定行・ローカル設定行）。
+// nextSettingIdx() のテスト（SettingsMessage.test.ts）で使われる。
 export type FlatRow =
   | { type: 'header'; category: string }
   | { type: 'setting'; setting: DaemonSettingDescriptor }
@@ -712,6 +792,9 @@ export type FlatRow =
 
 /* Wraps around at both ends (matching the native CLI) while skipping
    category-header rows. Exported for tests. */
+// 両端で折り返しつつ（ネイティブ CLI と同じ）、カテゴリ見出しの行は飛ばす。テストのために export している。
+// 【補足】dir=1 で次、-1 で前の選択可能な行の index を返す。(i + dir + n) % n で負にならずに一周する。
+// 選択可能な行が無ければ current をそのまま返す。
 export function nextSettingIdx(
   rows: FlatRow[],
   current: number,
@@ -727,6 +810,8 @@ export function nextSettingIdx(
   return current;
 }
 
+// 【補足】設定画面のメインコンポーネント。embedded=true のときは見出し・枠・フッターを省き、
+// 親（App.tsx のパネル）の中に埋め込んで表示する。
 export function SettingsMessage({
   settingsState,
   presentation,
@@ -751,6 +836,7 @@ export function SettingsMessage({
   const selectedTheme = useTheme();
   const arrowKeyHistory = useContext(ArrowKeyHistoryContext);
   const notifications = useBrowserNotificationSettings();
+  // 【補足】画面を開くたびにブラウザの通知許可の状態を取り直す（ブラウザ側の設定で変わっている可能性があるため）。
   const refreshNotificationPermission = notifications?.refreshPermission;
   useEffect(() => {
     refreshNotificationPermission?.();
@@ -760,9 +846,13 @@ export function SettingsMessage({
   // A standalone session has no workspace to write, so opening the panel on
   // the Workspace tab would only offer rows whose session-routed writes are
   // refused (the UI language row). Start on the User tab there instead.
+  // スタンドアロンのセッションには書き込み先のワークスペースが無いので、Workspace タブで開くと、
+  // セッション経由の書き込みが拒否される行（UI 言語の行）しか出せない。その場合は User タブで開く。
   const [scope, setScope] = useState<Scope>(
     workspaceSettingsWritable ? 'workspace' : 'user',
   );
+  // 【補足】busyKey: 保存中の設定キー（その行はスピナー表示）。message: 上部の警告/エラー文言。
+  // restartPending: 再起動が必要な設定を変更したか（「再起動が必要」バッジを出す）。
   const [activeCategory, setActiveCategory] = useState('');
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [message, setMessage] = useState<string | null>(null);
@@ -771,6 +861,14 @@ export function SettingsMessage({
   const hasArrowKeyHistory = arrowKeyHistory !== null;
   const hasNotifications = notifications !== undefined;
   const showInitialLoading = loading && !status;
+  // 【補足】左側に出すカテゴリと、その中の項目の一覧を組み立てる（依存値が変わったときだけ再計算）。
+  // 1. 隠す設定を除き（UI 言語は User タブのみ）、デーモン設定をカテゴリごとにまとめる。
+  // 2. ブラウザ側の設定（チャット幅・矢印キー履歴）を UI カテゴリのテーマ設定の直後に差し込む
+  //    （UI カテゴリが無ければ新設）。ブラウザ通知が使えれば末尾に追加。
+  // 3. ライブ音声は Experimental、ローカルコントロールは Daemon の先頭へ。モデル管理・接続・アーカイブ・
+  //    追加ディレクトリ（Workspace タブのみ）のセクションを、渡されていれば追加する。
+  // 4. 埋め込み時のホスト指定（presentation）で項目を絞り込み、空になったカテゴリを除く。
+  // splice/push で配列を直接書き換えているが、この関数内で新しく作った配列なので外部への影響は無い。
   const categories = useMemo(() => {
     const visibleSettings = settings.filter(
       (setting) =>
@@ -869,6 +967,7 @@ export function SettingsMessage({
     }
     // Extra directories are a workspace-scope concept; the User tab has no
     // equivalent list to show.
+    // 追加ディレクトリはワークスペーススコープの概念で、User タブには対応する一覧が無い。
     if (workspaceDirectoriesSection && scope === 'workspace') {
       groups.push({
         id: 'Workspace',
@@ -923,6 +1022,10 @@ export function SettingsMessage({
       // is selected, so it wins on mount but never overrides a later manual
       // switch. Keeping this in one effect avoids two effects racing to set
       // the initial category under StrictMode double-invocation.
+      // ディープリンク（initialCategory）が意味を持つのは有効なカテゴリが選ばれていない間だけなので、
+      // マウント時には優先されるが、後の手動切り替えを上書きすることはない。これを 1 つの effect に
+      // まとめることで、StrictMode の二重実行の下で 2 つの effect が初期カテゴリの設定を競合するのを避ける。
+      // 【補足】選択中のカテゴリが一覧から消えた場合（スコープ切り替えで項目が無くなった等）もここで選び直す。
       const preferred =
         initialCategory &&
         categories.some((category) => category.id === initialCategory)
@@ -932,6 +1035,8 @@ export function SettingsMessage({
     }
   }, [activeCategory, categories, initialCategory]);
 
+  // 【補足】読み込みエラー、または設定ファイル破損の警告（デーモンが復旧したかどうか）を上部に表示する。
+  // どちらも無く設定が読めていればメッセージを消す。
   useEffect(() => {
     if (error) setMessage(error.message);
     else if (status?.warnings?.length)
@@ -947,6 +1052,9 @@ export function SettingsMessage({
     else if (settings.length > 0) setMessage(null);
   }, [error, settings, status, t]);
 
+  // 【補足】設定値の保存。選択中のスコープに書き込み、成功したら onSaved（テーマの即時反映など）を呼んで
+  // 一覧を再読み込みする。デーモンが requiresRestart を返したら「再起動が必要」を表示する
+  // （UI 言語はその場で反映されるので除外）。失敗したらエラー文言を表示。
   const handleSetValue = useCallback(
     (key: string, value: unknown, onSaved?: () => void) => {
       if (!restartPending) setMessage(null);
@@ -958,6 +1066,7 @@ export function SettingsMessage({
             await reload();
           } catch {
             // reload failure is non-fatal — the value was already saved
+            // 再読み込みの失敗は致命的ではない — 値はすでに保存されている
           }
           if (result?.requiresRestart && key !== LANGUAGE_SETTING_KEY) {
             setRestartPending(true);
@@ -975,6 +1084,8 @@ export function SettingsMessage({
     categories.find((category) => category.id === activeCategory) ??
     categories[0];
 
+  // 【補足】activeRows: 選択中カテゴリのうち、カード内に 1 行ずつ並べる項目。モデル管理・接続・アーカイブ・
+  // 追加ディレクトリは独自のレイアウトを持つので別枠（show〜 フラグ）で描く。
   const activeRows =
     activeGroup?.items.filter(
       (item) =>
@@ -998,6 +1109,7 @@ export function SettingsMessage({
     (item) => item.type === 'workspace-directories',
   );
 
+  // 【補足】ドロップダウン（shadcn/Radix の Select）を描く小さなヘルパー。
   const renderSelect = (
     value: string,
     onChange: (value: string) => void,
@@ -1025,6 +1137,9 @@ export function SettingsMessage({
     </Select>
   );
 
+  // 【補足】設定 1 行の右側の入力部品を、設定のキーと型で選ぶ:
+  // テーマ/UI 言語 → 専用のドロップダウン、出力言語 → コンボボックス、サブダイアログ対象 → ボタン、
+  // boolean → スイッチ、enum → ドロップダウン（値は選択肢の index で扱う）、それ以外 → テキスト/数値入力。
   const renderSettingControl = (
     setting: DaemonSettingDescriptor,
     unsetBadgeId: string | undefined,
@@ -1033,12 +1148,18 @@ export function SettingsMessage({
     const isBusy = busyKey === setting.key;
     // User-scope settings are editable (this PR enables user-scope writes); the
     // daemon rejects disallowed keys regardless of scope.
+    // ユーザースコープの設定も編集できる（この PR でユーザースコープへの書き込みを有効化した）。
+    // 許可されていないキーは、スコープにかかわらずデーモンが拒否する。
     const disabled = isBusy;
 
     // Theme is a daemon-backed setting, so update both the live shell and the
     // settings API. Language is applied through the language callback (which
     // forwards the selected scope to the /language command). Both controls
     // reflect the value for the SELECTED scope, falling back to the live value.
+    // テーマはデーモンに保存される設定なので、動作中のシェルと設定 API の両方を更新する。言語は言語用の
+    // コールバック（選択したスコープを /language コマンドに渡す）を通じて適用する。どちらのコントロールも
+    // *選択中の* スコープの値を表示し、無ければ現在動作中の値にフォールバックする。
+    // 【補足】テーマの即時反映（onThemeChange）は User スコープに保存したときだけ行う。
     if (setting.key === THEME_SETTING_KEY) {
       return renderSelect(
         themeSettingToWebShellTheme(value) ?? selectedTheme,
@@ -1077,6 +1198,10 @@ export function SettingsMessage({
       // language command (which rewrites output-language.md and refreshes
       // running sessions); an empty value means follow the user's input. The
       // combobox offers the supported names but still accepts any language.
+      // モデルの出力言語はユーザー単位の設定で、言語コマンドが適用する（output-language.md を書き換え、
+      // 実行中のセッションを更新する）。空の値は「ユーザーの入力に合わせる」を意味する。コンボボックスは
+      // 対応している言語名を候補に出すが、任意の言語も受け付ける。
+      // 【補足】保存値 'auto' は空文字（自動）として表示する。
       const effective = String(value ?? '').trim();
       return (
         <OutputLanguageCombobox
@@ -1106,6 +1231,8 @@ export function SettingsMessage({
       );
     }
 
+    // 【補足】値が未設定の真偽値を切り替えるときは、スキーマが指定する unsetToggleValue を書き込む
+    // （CLI の設定ダイアログと同じ挙動）。未設定であることは「未設定」バッジ（aria-describedby）で示す。
     if (setting.type === 'boolean') {
       const checked = value === true;
       const unsetToggleValue =
@@ -1164,6 +1291,11 @@ export function SettingsMessage({
     );
   };
 
+  // 【補足】画面構成: 見出し（埋め込みでなければ）→ 警告/読み込み中 → スコープのタブ（接続・アーカイブ表示時は
+  // 出さない）→ 左: カテゴリ一覧 / 右: 選択カテゴリの内容。設定行の描画では、ブラウザ側設定（矢印キー履歴・
+  // ブラウザ通知・チャット幅）、ライブ音声、ローカルコントロール、デーモン設定の順に type で分岐する。
+  // ブラウザ通知の状態は unavailable → requesting → denied → error → enabled/waiting → disabled の優先順で決める。
+  // TabsContent の forceMount は、スコープを切り替えても内容をアンマウントしないための指定。
   return (
     <div
       className={
@@ -1462,6 +1594,7 @@ export function SettingsMessage({
                           ) {
                             // Standalone sessions can edit these settings at
                             // user scope only.
+                            // スタンドアロンのセッションは、これらの設定をユーザースコープでしか編集できない。
                             return null;
                           }
 
@@ -1473,9 +1606,13 @@ export function SettingsMessage({
                             // scope only; showing it under the workspace tab
                             // would imply a workspace override that the write
                             // path cannot honor.
+                            // 言語コマンドはこれをユーザースコープにしか保存しない。Workspace タブに出すと、
+                            // 書き込み処理が実現できないワークスペース単位の上書きがあるように見えてしまう。
                             return null;
                           }
 
+                          // 【補足】デーモン設定の行。説明文にスコープの注意書き（他方のスコープでも変更済み等）を
+                          // 連結し、選択中スコープに値があればスコープ名のバッジ、真偽値が未設定なら「未設定」バッジを出す。
                           const setting = item.setting;
                           const description = formatSettingDescription(
                             setting,

@@ -28,7 +28,18 @@ import {
   readWorkspaceFileAsBlob,
 } from './artifactUtils';
 
+// 【補足】このファイルの役割: artifactUtils.ts（成果物 artifact 関連の共通ユーティリティ集。ArtifactPanel.tsx、
+// TurnOutputs.tsx、WorkspaceArtifactLibraryPage.tsx、App.tsx などが使う）のテスト。検証の柱は次の 4 つ:
+// 1. 種類判定とラベル付け（Excel/Word/PDF/画像/SVG 等、プレビュー可能か「ダウンロードのみ」か）
+// 2. ワークスペースファイルのチャンク分割読み込み（サイズ上限・キャンセル・読み込み中の変更検知）とダウンロード
+// 3. HTML 成果物の安全なプレビュー（CSP 付きのサンドボックス iframe に閉じ込める、危険なメタ情報の除去、
+//    transcript エクスポートの外部リソースを SRI で検証して埋め込む）
+// 4. daemon の HTTP エラー判定（セッション消失 404 などの識別）
+// 先頭の `@vitest-environment jsdom` により DOM API（DOMParser、HTMLAnchorElement 等）が使える。
+
 describe('artifactUtils', () => {
+  // 【補足】表示名: ワークスペースパスがあればそのファイル名（'/' 区切りの末尾）、無ければタイトルを使う。
+  // バックスラッシュは区切りとみなさない（POSIX パスとして扱う）ことも確認している。
   it('shows a workspace file by filename and keeps a title without a file', () => {
     expect(
       artifactDisplayName({
@@ -55,10 +66,13 @@ describe('artifactUtils', () => {
     ).toBe('Fallback');
   });
 
+  // 【補足】各テストで vi.stubGlobal()（fetch、URL、DOMParser などのグローバルを差し替える）した内容を元に戻す。
   afterEach(() => {
     vi.unstubAllGlobals();
   });
 
+  // 【補足】プレビューの再読み込み要否を判定するキーが「状態:更新時刻:内容ハッシュ(sha256)」で作られることを確認する。
+  // ハッシュが無い場合は末尾が空になる。
   it('builds a preview freshness key from status, updatedAt, and content hash', () => {
     expect(
       getArtifactFreshnessKey({
@@ -75,6 +89,8 @@ describe('artifactUtils', () => {
     ).toBe('available:2026-08-24T00:00:01.000Z:');
   });
 
+  // 【補足】Office 文書のラベル（Excel/Word/PowerPoint）がパスまたは種類から決まること、拡張子の大文字小文字を
+  // 区別しないこと、xlsx・pdf・png・md はダウンロードのみではない（アプリ内でプレビューできる）ことを確認する。
   it('labels office documents from path or kind', () => {
     expect(artifactKindLabel('file', 'data/table.xlsx')).toBe('Excel');
     expect(artifactKindLabel('document', 'brief.docx')).toBe('Word');
@@ -107,6 +123,8 @@ describe('artifactUtils', () => {
     ).toBe(false);
   });
 
+  // 【補足】Excel 判定: .xlsx 拡張子、または拡張子の無い添付ファイルなら MIME タイプで判定する。
+  // 旧形式 .xls や別拡張子は、MIME が Excel でも Excel 扱いしない（実際の拡張子を優先）。
   it('recognizes xlsx paths and extensionless Excel attachments', () => {
     const mime =
       'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
@@ -122,6 +140,10 @@ describe('artifactUtils', () => {
     );
   });
 
+  // 【補足】PDF 判定のパラメータ化テスト（%j は値を JSON で表示）。拡張子・MIME タイプ・種類（kind）のいずれかで
+  // PDF と認識されること、ただし 'report.pdf?download=1#page=2' のように '?' や '#' 以降も含めて
+  // パスの文字どおりの末尾で判定する（URL として解釈しない）ことを確認する。
+  // 末尾の `as const` は配列をリテラル型の読み取り専用タプルとして推論させる指定。
   it.each([
     [{ workspacePath: 'reports/Q3.PDF', mimeType: 'text/markdown' }, true],
     [{ workspacePath: 'report.pdf?download=1#page=2' }, false],
@@ -147,6 +169,8 @@ describe('artifactUtils', () => {
     },
   );
 
+  // 【補足】'#' や '?' を含むパスでも URL のフラグメント/クエリとして切り落とさず、ファイル名の文字どおりの末尾
+  // （.pdf）で PDF と判定すること。ワークスペースのファイル名には '#' や '?' を含められるため。
   it.each([
     'reports/Q3#final.pdf',
     'reports/Q3?final.PDF',
@@ -165,6 +189,8 @@ describe('artifactUtils', () => {
     ).toBe(false);
   });
 
+  // 【補足】逆に、途中に '.pdf' があっても実際の末尾が .svg / .docm ならば PDF とみなさず、MIME が PDF でも
+  // ダウンロードのみ扱いにする（偽装した拡張子でプレビューに通さない）。
   it.each(['reports/report.pdf#final.svg', 'reports/report.pdf?final.docm'])(
     'keeps the actual non-PDF suffix download-only: %s',
     (workspacePath) => {
@@ -178,6 +204,7 @@ describe('artifactUtils', () => {
     },
   );
 
+  // 【補足】ディレクトリ名に '.pdf' を含んでいても、実際のファイル名（report.xlsx）で Excel と判定することを確認する。
   it('keeps Excel classification on the actual filename', () => {
     const workspacePath = 'reports.pdf#approved/report.xlsx';
     expect(isPdfArtifact({ workspacePath })).toBe(false);
@@ -185,6 +212,8 @@ describe('artifactUtils', () => {
     expect(isDownloadOnlyWorkspaceArtifact({ workspacePath })).toBe(false);
   });
 
+  // 【補足】DOCX 判定: 拡張子（大文字含む・'#' '?' を含むファイル名でも文字どおりの末尾）または拡張子の無い添付の
+  // MIME タイプ（大文字・パラメータ付きでも可）で DOCX と認識し、プレビュー可能になることを確認する。
   it.each([
     ['reports/Report.DOCX', 'application/octet-stream'],
     ['reports/Q3#final.docx', undefined],
@@ -206,6 +235,8 @@ describe('artifactUtils', () => {
     ).toBe(false);
   });
 
+  // 【補足】実際の拡張子が .doc/.docm/.dotx/.pdf 等の場合は、DOCX の MIME が付いていても DOCX 扱いしない。
+  // .docm はマクロ付き文書なので特に安全上プレビュー対象から外す必要がある【推測】。
   it.each([
     'report.doc',
     'report.docm',
@@ -225,6 +256,8 @@ describe('artifactUtils', () => {
     },
   );
 
+  // 【補足】MIME が SVG の場合や、拡張子も MIME も判別できない一般の document は DOCX プレビューに回さず
+  // ダウンロードのみにすることを確認する。
   it('keeps SVG metadata and generic document kinds outside DOCX preview', () => {
     expect(
       isDownloadOnlyWorkspaceArtifact({
@@ -241,6 +274,8 @@ describe('artifactUtils', () => {
     ).toBe(true);
   });
 
+  // 【補足】ラベルは成果物の kind より、認識できたファイル形式（Markdown/HTML/Image/PDF）を優先する。
+  // 認識できない拡張子なら kind（'file'）をそのまま使う。
   it('prefers recognized file types before the artifact kind', () => {
     expect(artifactKindLabel('file', 'todolist.md')).toBe('Markdown');
     expect(artifactKindLabel('file', 'preview.html')).toBe('HTML');
@@ -249,6 +284,7 @@ describe('artifactUtils', () => {
     expect(artifactKindLabel('file', 'unknown.custom')).toBe('file');
   });
 
+  // 【補足】kind が 'document' の Markdown・HTML（拡張子または MIME で判定）はプレビュー可能であることを確認する。
   it.each([
     { workspacePath: 'notes.md' },
     { workspacePath: 'notes.markdown' },
@@ -264,6 +300,7 @@ describe('artifactUtils', () => {
     ).toBe(false);
   });
 
+  // 【補足】kind が 'document' でもラスター画像（PNG 等）はプレビュー可能であることを確認する。
   it.each([
     { workspacePath: 'photo.png' },
     { workspacePath: 'photo', mimeType: 'image/png' },
@@ -273,6 +310,7 @@ describe('artifactUtils', () => {
     ).toBe(false);
   });
 
+  // 【補足】SVG はスクリプトを埋め込めるため、kind や MIME に関係なく常にダウンロードのみにすることを確認する。
   it.each([
     ['document', 'graphic.svg', 'image/svg+xml'],
     ['image', 'graphic.svg', 'image/svg+xml'],
@@ -286,6 +324,8 @@ describe('artifactUtils', () => {
     ).toBe(true);
   });
 
+  // 【補足】ダウンロードのみの拡張子（.doc/.docm/.svg/.xls/.mp4）に、プレビュー可能な MIME（HTML/PDF/PNG）を
+  // 付けても上書きされないこと。MIME の偽装でプレビューさせる抜け道を塞ぐ。
   it.each([
     ['report.doc', 'text/html'],
     ['report.docm', 'application/pdf'],
@@ -301,6 +341,7 @@ describe('artifactUtils', () => {
     },
   );
 
+  // 【補足】stat でディレクトリと分かったら、バイト読み込みを一切せずにエラーにすることを確認する。
   it('rejects directory stats before reading bytes', async () => {
     const readFileBytes = vi.fn();
     const statFile = vi.fn().mockResolvedValue({
@@ -322,6 +363,7 @@ describe('artifactUtils', () => {
     expect(readFileBytes).not.toHaveBeenCalled();
   });
 
+  // 【補足】normalizePath が '..' や '.' を解決すること、先頭の '..'（ルートより上）はそのまま残すことを確認する。
   it('resolves parent path segments', () => {
     expect(normalizePath('src/foo/../bar.ts')).toBe('src/bar.ts');
     expect(normalizePath('/workspace/app/../app/src/./main.ts')).toBe(
@@ -330,6 +372,7 @@ describe('artifactUtils', () => {
     expect(normalizePath('../outside/file.ts')).toBe('../outside/file.ts');
   });
 
+  // 【補足】種類ラベルは metadata.artifactType があればそれを優先する。
   it('prefers the artifact type from metadata', () => {
     const artifact = {
       kind: 'other',
@@ -339,12 +382,15 @@ describe('artifactUtils', () => {
     expect(getArtifactTypeLabel(artifact)).toBe('Diagram');
   });
 
+  // 【補足】metadata が無ければ kind のラベルにフォールバックする。
   it('falls back to the artifact kind label without metadata', () => {
     const artifact = { kind: 'other' } as DaemonSessionArtifact;
 
     expect(getArtifactTypeLabel(artifact)).toBe('other');
   });
 
+  // 【補足】画像プレビュー用の MIME 判定: MIME のパラメータを落とし、拡張子からも推定し、'image/jpg' を正規の
+  // 'image/jpeg' に直す。SVG（スクリプト実行の危険がある）は拡張子が .jpg でも画像扱いしない（undefined）。
   it('detects safe raster image artifacts from MIME type or path', () => {
     expect(
       getArtifactImageMimeType({
@@ -369,6 +415,7 @@ describe('artifactUtils', () => {
     ).toBe('image/jpeg');
   });
 
+  // 【補足】レビュー成果物のダウンロード時の MIME を拡張子（大文字小文字を区別しない）から HTML/Markdown に決める。
   it('maps review downloads to HTML or Markdown by extension', () => {
     expect(getReviewDownloadMimeType('report.html')).toBe('text/html');
     expect(getReviewDownloadMimeType('report.htm')).toBe('text/html');
@@ -377,6 +424,10 @@ describe('artifactUtils', () => {
     expect(getReviewDownloadMimeType('notes.markdown')).toBe('text/markdown');
   });
 
+  // 【補足】チャンク分割読み込みの終了条件: daemon が truncated: true を返し続けても、stat で得たファイルサイズ
+  // （5 バイト）に達したら読み込みを止める。各チャンクは 256 KiB 上限・offset 指定で要求されること、
+  // 読み込み前後で stat を 2 回呼ぶ（途中で変更されていないか確認する）ことも検証する。
+  // mockResolvedValueOnce は呼び出しごとに異なる戻り値を順に返すモック設定。
   it('stops at the file size even when byte windows stay truncated', async () => {
     const statFile = vi.fn().mockResolvedValue({
       sizeBytes: 5,
@@ -418,6 +469,8 @@ describe('artifactUtils', () => {
     });
   });
 
+  // 【補足】isCancelled コールバックが true を返したら、次のチャンクを読まずに 'cancelled' エラーで中断することを確認する
+  // （プレビューを閉じた・別ファイルに切り替えた場合に無駄な読み込みを続けないため）。
   it('stops reading image chunks after cancellation', async () => {
     let cancelled = false;
     const statFile = vi.fn().mockResolvedValue({
@@ -443,6 +496,7 @@ describe('artifactUtils', () => {
     expect(readFileBytes).toHaveBeenCalledTimes(1);
   });
 
+  // 【補足】stat のサイズが maxBytes（プレビュー上限）を超えていたら、読み込む前に 'too large' で拒否することを確認する。
   it('rejects images larger than the configured preview limit', async () => {
     const statFile = vi.fn().mockResolvedValue({
       sizeBytes: 5,
@@ -464,6 +518,11 @@ describe('artifactUtils', () => {
     expect(readFileBytes).not.toHaveBeenCalled();
   });
 
+  // 【補足】ダウンロード処理の検証。Blob URL を作って一時的な <a download> 要素をクリックするが:
+  // (1) クリック時は要素が DOM に接続されている、(2) クリック後は要素を取り除く、
+  // (3) ホストページ（Web Shell を埋め込んだ側）の window の click ハンドラーに横取りされない、
+  // (4) Blob URL はすぐには revoke（解放）せず、タイマー経過後に解放する（ブラウザーがダウンロードを
+  //     開始する前に URL を無効化しないため）。vi.useFakeTimers() で時間経過を制御している。
   it('downloads without host link interception and retains the URL until the browser can consume it', async () => {
     vi.useFakeTimers();
     const createObjectURL = vi.fn().mockReturnValue('blob:workspace-file');
@@ -509,6 +568,8 @@ describe('artifactUtils', () => {
     }
   });
 
+  // 【補足】既定の Blob 上限（100 MiB）を超えるファイルは、読み込む前にダウンロードを拒否することを確認する
+  // （ブラウザーのメモリに全体を載せるため）。
   it('rejects downloads larger than the default Blob limit', async () => {
     const readFileBytes = vi.fn();
     const stat = vi.fn().mockResolvedValue({
@@ -522,6 +583,8 @@ describe('artifactUtils', () => {
     expect(readFileBytes).not.toHaveBeenCalled();
   });
 
+  // 【補足】読み込み前後の stat で modifiedMs（更新時刻）が変わったら、異なる版のファイルのチャンクを
+  // 継ぎ合わせた壊れたデータになるため 'changed while loading' エラーにすることを確認する。
   it('rejects chunks read across different file versions', async () => {
     const statFile = vi
       .fn()
@@ -542,6 +605,10 @@ describe('artifactUtils', () => {
     expect(statFile).toHaveBeenCalledTimes(2);
   });
 
+  // 【補足】HTML プレビューの二重構造の検証: 外側（親）文書はスクリプトを持たず CSP で frame-src 'none' 等を
+  // 指定し、ユーザーの HTML は sandbox="allow-scripts"（allow-same-origin なし = オリジンが不透明）の
+  // 子 iframe の srcdoc に入れる。これでユーザーのスクリプトは動くが Web Shell 本体には触れられない。
+  // タイトルの引用符や山括弧が正しくエスケープされることも確認する。
   it('keeps user HTML inside an opaque child with a restrictive parent policy', () => {
     const title = 'Page "quoted" <title>';
     const output = artifactPreviewDocument(
@@ -558,6 +625,9 @@ describe('artifactUtils', () => {
     expect(child.srcdoc).toContain("default-src 'none'");
   });
 
+  // 【補足】ユーザー HTML 内の危険なメタ情報を除去すること: 独自の CSP（report-uri で外部へ通報させる）や
+  // meta refresh（外部サイトへの自動遷移）、noscript 内に隠した refresh を取り除き、
+  // プレビュー用の CSP（default-src 'none' と インラインスクリプトのみ許可）を注入する。
   it('injects preview CSP and strips unsafe metadata', () => {
     const wrapped = artifactPreviewDocument(
       `
@@ -587,6 +657,8 @@ describe('artifactUtils', () => {
     expect(output).toContain('<p>Hello</p>');
   });
 
+  // 【補足】通常の HTML では DOMParser による解析が 1 回だけで、外部リソースの fetch を一切しないことを確認する
+  // （エクスポート文書用の特別処理が通常の HTML に誤って働かないこと）。
   it('parses ordinary HTML only once without fetching resources', async () => {
     const parse = vi.spyOn(DOMParser.prototype, 'parseFromString');
     const fetchMock = vi.fn();
@@ -604,6 +676,15 @@ describe('artifactUtils', () => {
     }
   });
 
+  // 【補足】transcript エクスポート文書のプレビュー。エクスポート HTML は unpkg.com 上の同じバージョンの
+  // JS/CSS を参照するが、プレビューの CSP は外部通信を禁止するため、Web Shell が代わりに fetch して
+  // data: URL として埋め込む。その際の安全条件を検証する:
+  // - fetch するのは id 付きの決まったリソース（js と css の 2 つ）だけで、SRI（integrity: サブリソース
+  //   完全性ハッシュ）を指定し、Cookie 送信なし・リファラーなし・リダイレクト禁止で取得する
+  // - 親子どちらの CSP にも unpkg.com を許可しない（data: とインラインのみ）
+  // - バージョン違い（latest、0.23.3、接尾辞付き）、偽ドメイン、クエリ付き、integrity 欠落、
+  //   別ファイル名のリソースは 'Unsupported export preview resource' で拒否し、fetch もしない
+  // __WEB_SHELL_VERSION__ はビルド時に埋め込まれるバージョン定数をテスト用に差し替えたもの。
   it('loads only exact export resources with SRI and embeds them in offline frames', async () => {
     vi.stubGlobal('__WEB_SHELL_VERSION__', '0.23.4');
     const base = 'https://unpkg.com/@qwen-code/qwen-code@0.23.4/';
@@ -691,6 +772,8 @@ describe('artifactUtils', () => {
     }
   });
 
+  // 【補足】JS と CSS を並行して fetch する際、片方（JS）が失敗したら、もう片方（CSS）の fetch も
+  // AbortSignal 経由で中断することを確認する（不要な通信を残さないため）。
   it('aborts the sibling asset fetch when one arm rejects', async () => {
     vi.stubGlobal('__WEB_SHELL_VERSION__', '0.23.4');
     const base = 'https://unpkg.com/@qwen-code/qwen-code@0.23.4/';
@@ -720,6 +803,7 @@ describe('artifactUtils', () => {
     expect(cssSignal?.aborted).toBe(true);
   });
 
+  // 【補足】SRI の整合性チェックが失敗（fetch が reject）したら、エクスポート文書を表示せずにエラーにする。
   it('does not render an export when its resource integrity check fails', async () => {
     vi.stubGlobal('__WEB_SHELL_VERSION__', '0.23.4');
     vi.stubGlobal(
@@ -732,6 +816,8 @@ describe('artifactUtils', () => {
     ).rejects.toThrow('Integrity mismatch');
   });
 
+  // 【補足】DOMParser が使えない環境（グローバルを undefined に差し替えて模倣）でも、文字列処理による
+  // フォールバックで同じ無害化（CSP 注入・危険なメタ情報除去）が行われることを確認する。
   it('uses the same sanitization when DOMParser is unavailable', () => {
     const parser = new DOMParser();
     vi.stubGlobal('DOMParser', undefined);
@@ -758,6 +844,11 @@ describe('artifactUtils', () => {
     expect(output).toContain('<p>Hello</p>');
   });
 
+  // 【補足】artifactUtils の isSessionNotFoundArtifactError は、SDK の DaemonHttpError クラスを実行時に import せずに
+  // （バンドルを軽くするため【推測】）同等の判定をする。SDK 側の isSessionLevelNotFound と同じ結果になることを
+  // 表形式のケースで検証する: セッション単位の 404（toolCallId が無い/null）だけが true で、サブエージェントの
+  // 404（toolCallId が文字列）や他のステータス・コード、status を持つだけの普通の Error は false。
+  // readDaemonHttpErrorInfo（status・code・message の抽出）と isArtifactSnapshotUnavailableError も確認する。
   it('matches DaemonHttpError and isSessionLevelNotFound semantics without importing daemon runtime classes', () => {
     const plainWithStatus = Object.assign(new Error('not daemon'), {
       status: 404,
@@ -859,6 +950,9 @@ describe('artifactUtils', () => {
     // Recognizes an error whose prototype chain is broken while preserving
     // `name === 'DaemonHttpError'` (intentionally diverges from
     // `isSessionLevelNotFound`, which uses `instanceof DaemonHttpError`).
+    // プロトタイプチェーンが壊れていても `name === 'DaemonHttpError'` を保っているエラーは認識する
+    // （`instanceof DaemonHttpError` を使う `isSessionLevelNotFound` とは意図的に挙動を変えている）。
+    // 【補足】別バンドルに読み込まれた同名クラスのインスタンスなど、instanceof が効かないケースを想定している。
     const foreignClassError = Object.assign(new Error('gone'), {
       name: 'DaemonHttpError',
       status: 404,

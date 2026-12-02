@@ -26,7 +26,8 @@ import {
 const DEFAULT_DAEMON_URL = 'http://127.0.0.1:4170';
 
 // 【補足】SDK の戻り値型のうち、このコマンドが使う部分だけを構造的に定義した型（reload.ts と同じ方針）。
-// changed: 選択が変わったか、replaced: ワーカーを置き換えたか、partial: 一部のワークスペースだけ適用されたか【推測】。
+// changed: 何か変わったか、replaced: 既存の選択を置き換えたか、partial: 要求したチャネルの一部しか接続できていないか
+// （serve/channel-worker-manager.ts の ChannelWorkerSetResult 参照）。
 interface ChannelSetResultLike {
   changed: boolean;
   replaced: boolean;

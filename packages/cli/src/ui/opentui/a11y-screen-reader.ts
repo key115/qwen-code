@@ -127,8 +127,8 @@ export function resolveScreenReaderPolicy(
   };
 }
 
-/** The subset of OpenTUI renderer options this policy controls. （この方針が制御する OpenTUI レンダラーオプションの部分集合。） */
 // 【補足】Pick<T, K> は型 T からプロパティ K だけを取り出したユーティリティ型。
+/** The subset of OpenTUI renderer options this policy controls. （この方針が制御する OpenTUI レンダラーオプションの部分集合。） */
 export type ScreenReaderRendererOptions = Pick<
   CliRendererConfig,
   'useMouse' | 'screenMode'
@@ -151,9 +151,9 @@ export function screenReaderRendererOptions(
     : { useMouse: true, screenMode: 'alternate-screen' };
 }
 
-/** Structural view of the OpenTUI renderer's mutable mouse switch. （OpenTUI レンダラーの変更可能なマウス切替を表す構造的な型。） */
 // 【補足】TypeScript は構造的型付け（structural typing）なので、useMouse プロパティを持つ任意のオブジェクトが
 // このインターフェースを満たす（Java のように implements を宣言する必要はない）。テストでモックしやすい。
+/** Structural view of the OpenTUI renderer's mutable mouse switch. （OpenTUI レンダラーの変更可能なマウス切替を表す構造的な型。） */
 export interface MouseToggleableRenderer {
   useMouse: boolean;
 }

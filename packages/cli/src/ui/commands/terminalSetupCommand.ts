@@ -25,7 +25,8 @@ import { t } from '../../i18n/index.js';
  *
  * VS Code、Cursor、Windsurf を自動検出して設定し、Shift+Enter と Ctrl+Enter で
  * 複数行入力ができるようにする。
- * 【補足】description の文言には Trae も含まれている（terminalSetup.ts 側で対応）。
+ * 【注意: 実装との差異】上の英語説明には Trae が無いが、description の文言と
+ * terminalSetup.ts の実装（SupportedTerminal 型）は Trae にも対応している。
  */
 export const terminalSetupCommand: SlashCommand = {
   name: 'terminal-setup',

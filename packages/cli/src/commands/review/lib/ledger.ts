@@ -40,7 +40,8 @@
 // - 主な利用者: ../compose-review.ts（台帳の構築と本文への埋め込み）、../pr-context.ts（前回の台帳の復元）、
 //   ./convergence.ts（収束診断）、presubmit 側の ID 読み取り。
 // - 本文は GitHub の誰でも書ける面であり、台帳は「信頼できないデータ」として上限・形式を厳しく検証する。
-// - 本文の容量（65,536 文字）を超えないよう、フィールド名は 1 文字に短縮され、上限超過時は段階的に情報を落とす（shed）。
+// - マーカーを小さく保つため（本文上限 65,536 文字に対し、マーカー全体は LEDGER_MAX_BYTES = 8 KiB まで）、一部のフィールド名
+//   （k/d/b、閉じた指摘の r/f など）は 1 文字に短縮され、上限超過時は段階的に情報を落とす（shed）。
 
 import { readClaimHead } from './inline-counts.js';
 
@@ -1505,7 +1506,7 @@ export function normalizeLedgerFinding(f: LedgerFinding): LedgerFinding {
  * 投稿されたレビュー本文から台帳を解析する。存在しないか、*どんな*不正でも null — 本文は別アカウントも書ける面であり、
  * 解析できないマーカーは例外を投げず、何も提供しないだけ。
  *
- * 【補足】主な呼び出し元: ../pr-context.ts（前ラウンドの台帳の復元）。解析後のすべての値は「書き込み側と同じ上限・規則」で
+ * 【補足】主な呼び出し元: ../pr-context.ts（前ラウンドの台帳の復元）、../dedup-candidates.ts。解析後のすべての値は「書き込み側と同じ上限・規則」で
  * 再検証され、規則に合わないフィールドは黙って落とす（指摘が落ちた場合は dropped に数え、アンカーを無効にする）。
  */
 export function parseLedger(body: string | undefined): Ledger | null {
@@ -1734,9 +1735,9 @@ export function parseLedger(body: string | undefined): Ledger | null {
  * *最後の*ものを読むので、最初のものだけを取り除く処理は、解析処理が信頼するまさにそのマーカーをモデル向けの文章に
  * 残してしまい — さらに定型の LGTM を `^…$` で固定したフィルタに一致させなくしていた。それはそのフィルタが取り除くために
  * 存在する、何もしないラウンドの雑音。
- * 【補足】【注意: 実装との差異】md-field.ts の stripCommentGrammar の説明は「`stripLedgerMarker` は最初に見つかった
- * `<!-- qwen-review-ledger` を採用する」としている。実装は先頭から順に各マーカーを除去するループなので、
- * 「最初の開始から最初の終了 `-->` までを取り除く」という意味では一致する。
+ * 【補足】実装は先頭から `indexOf(OPEN)` で開始を探し、そこから最初の ` -->` までを取り除く処理を、開始が見つからなく
+ * なるまで繰り返す。md-field.ts の stripCommentGrammar の説明（「最初に見つかった `<!-- qwen-review-ledger` を採用する」）は、
+ * この 1 回分の除去が先頭側の開始から始まることを指しており、実装と矛盾しない。何か除去したときだけ結果を trim() する。
  */
 export function stripLedgerMarker(body: string): string {
   let out = body;

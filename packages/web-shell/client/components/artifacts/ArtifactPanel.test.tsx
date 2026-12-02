@@ -25,9 +25,24 @@ import {
   type SessionDurableScheduledTask,
 } from '../../hooks/useSessionScheduledTasks';
 
+// 【補足】このファイルの役割: packages/web-shell/client/components/artifacts/ArtifactPanel.tsx の単体テスト。
+// ArtifactPanel は Web Shell の右側パネルで、成果物（artifact）・ファイル・レビュー差分・ターミナル・
+// 監視/シェルタスク・スケジュール済みタスク・サイドタスク・変更概要などをタブで表示する。
+// - 本番の呼び出し元: packages/web-shell/client/App.tsx が <ArtifactPanel> を docked/drawer の 2 箇所で描画する。
+// - 実行環境は jsdom（1 行目の @vitest-environment 指定）。React の createRoot + act() で実際に描画し、
+//   DOM を querySelector で検査する（Java の Selenium/HtmlUnit に近い発想だがブラウザは使わない）。
+// - daemon 通信（@qwen-code/web-shell/daemon-react-sdk のフック群）はモックし、どのワークスペース向けの
+//   操作が呼ばれたか（呼び出し先・引数）を検証する。
+// - 「artifact workspace authority」では useArtifactWorkspaceTarget()（useArtifactWorkspaceTarget.ts →
+//   artifact-workspace-target.ts）が、権限（capability）の撤回や所有者の消失時に操作を拒否する（fail closed）ことを確認する。
+// 【補足】vi.hoisted(): vi.mock() のファクトリはファイル先頭へ巻き上げ（hoist）られて import より先に実行される。
+// ファクトリから参照する値も先に存在している必要があるため、vi.hoisted() で同じく巻き上げて作る。
+// mockDocxRender は docx-preview の renderAsync の代わりで、DOCX プレビュー描画の検証に使う。
 const mockDocxRender = vi.hoisted(() => vi.fn());
 vi.mock('docx-preview', () => ({ renderAsync: mockDocxRender }));
 
+// 【補足】大きな PDF の範囲読み込みプレビュー（WorkspacePdfRangePreview）を「Open full PDF」ボタンだけの軽量モックにする。
+// data-pdf-size でサイズの受け渡しを、onOpenFull でフル表示要求の配線を検証できる。
 vi.mock('./WorkspacePdfRangePreview', () => ({
   default: function MockWorkspacePdfRangePreview({
     initialStat,
@@ -44,6 +59,7 @@ vi.mock('./WorkspacePdfRangePreview', () => ({
   },
 }));
 
+// 【補足】URL.createObjectURL / revokeObjectURL は一部テストで差し替えるため、元のプロパティ記述子を保存して afterEach で復元する。
 const originalCreateObjectURL = Object.getOwnPropertyDescriptor(
   URL,
   'createObjectURL',
@@ -53,6 +69,14 @@ const originalRevokeObjectURL = Object.getOwnPropertyDescriptor(
   'revokeObjectURL',
 );
 
+// 【補足】daemon SDK のフックが返す操作群のモック。
+// - mockActions: セッション単位の操作（タスクのキャンセル・一覧・実行状況の取得）。
+// - mockWorkspaceActions: 主ワークスペース（primary）向けのレガシー経路の操作。
+// - mockSecondaryWorkspaceActions: client.workspaceByCwd(cwd) が返す「ワークスペース修飾付き」の操作。
+//   primary/secondary どちらの cwd でも同じオブジェクトを返すので、経路の判定はこのモックの呼び出しと
+//   workspaceByCwd の引数で行う。
+// - mockWorkspace.capabilities: daemon が広告する機能フラグ（features）とワークスペース一覧。
+//   テストごとに書き換えて、権限の有無や所有者の追加・削除を再現する。
 const {
   mockActions,
   mockWorkspace,
@@ -113,6 +137,8 @@ const {
   };
 });
 
+// 【補足】importOriginal() で本物のモジュールを読み込み、フックだけをモックに差し替える（部分モック）。
+// useConnection は固定のセッション ID / クライアント ID を返す。
 vi.mock(
   '@qwen-code/web-shell/daemon-react-sdk',
   async (importOriginal: () => Promise<Record<string, unknown>>) => ({
@@ -127,6 +153,9 @@ vi.mock(
   }),
 );
 
+// 【補足】ファイルツリーの遅延 import 失敗時に「ホストページを再読み込みしてよいか」を決める設定のモック。
+// standalone（単独起動か埋め込みか）、token（daemon トークン）、survives（再読み込み後もトークンが残るか）を
+// テストから切り替える。
 const reloadPolicy = vi.hoisted(() => ({
   standalone: true,
   token: undefined as string | undefined,
@@ -141,6 +170,8 @@ vi.mock('../../config/daemon', async (original) => ({
   hasReloadSurvivableDaemonToken: () => reloadPolicy.survives,
 }));
 
+// 【補足】WorkspaceFileBrowser / PierreFilePreview モックの制御値と観測値。loadError はモジュール取得時の例外、
+// sourceError はソース表示描画時の例外を起こし、loadAttempts は読み込み試行回数、current は最後に渡された props を記録する。
 const fileBrowserProps = vi.hoisted(() => ({
   loadError: undefined as Error | undefined,
   sourceError: undefined as Error | undefined,
@@ -151,6 +182,8 @@ const fileBrowserProps = vi.hoisted(() => ({
     | undefined,
 }));
 
+// 【補足】WorkspaceFileBrowser のモック。export を getter にすることで「遅延 import 時の読み込み失敗」を再現できる。
+// マウント時に listDirectory('.') を呼び、ワークスペース操作がどの経路を通るかも検証可能にしている。
 vi.mock('./WorkspaceFileBrowser', () => {
   const WorkspaceFileBrowser = (props: {
     workspaceCwd: string;
@@ -182,6 +215,7 @@ vi.mock('./WorkspaceFileBrowser', () => {
   };
 });
 
+// 【補足】ファイルのソース表示（PierreFilePreview）のモック。sourceError があれば effect 内で throw し、エラー境界（Error Boundary）での回復表示を検証する。
 vi.mock('./PierreFilePreview', () => ({
   default: function MockFileSource() {
     useEffect(() => {
@@ -191,12 +225,14 @@ vi.mock('./PierreFilePreview', () => ({
   },
 }));
 
+// 【補足】xterm ベースの TerminalPanel は jsdom では動かないため、terminalId を属性に持つだけの div に置き換える。
 vi.mock('../terminal/TerminalPanel', () => ({
   TerminalPanel: ({ terminalId }: { terminalId: string }) => (
     <div data-testid="terminal-panel" data-terminal-id={terminalId} />
   ),
 }));
 
+// 【補足】SideTaskPanel に渡された props を記録し、ArtifactPanel からの配線（モデル管理ポリシー等）を検証する。
 const sideTaskPanelProps = vi.hoisted(() => ({
   current: undefined as Record<string, unknown> | undefined,
 }));
@@ -207,6 +243,7 @@ vi.mock('./SideTaskPanel', () => ({
   },
 }));
 
+// 【補足】useChangeOverview フックの引数を記録して固定の空結果を返す。変更概要（change overview）タブの配線検証用。
 const changeOverviewHook = vi.hoisted(() => ({
   args: undefined as unknown[] | undefined,
 }));
@@ -224,19 +261,25 @@ vi.mock('./useChangeOverview', () => ({
   },
 }));
 
+// 【補足】モック定義の後でテスト対象を動的 import する（ESM のトップレベル await）。ArtifactPanelTab は
+// ArtifactPanel の props 型からタブ要素の型を取り出したもの（Parameters<typeof F>[0] は Java に無い型レベルの演算）。
 const { ArtifactPanel } = await import('./ArtifactPanel');
 type ArtifactPanelTab = Parameters<typeof ArtifactPanel>[0]['tabs'][number];
 const { useArtifactWorkspaceTarget } = await import(
   './useArtifactWorkspaceTarget'
 );
 
+// 【補足】React に「act() 環境である」ことを伝えるグローバルフラグ。無いと act() 使用時に警告が出る。
 (
   globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }
 ).IS_REACT_ACT_ENVIRONMENT = true;
 
+// 【補足】mounted は afterEach で全ルートをアンマウントするための記録。latestArtifactWorkspaceTarget はプローブが最後に得たフックの戻り値。
 const mounted: Array<{ root: Root; container: HTMLElement }> = [];
 let latestArtifactWorkspaceTarget: ArtifactWorkspaceTarget | undefined;
 
+// 【補足】useArtifactWorkspaceTarget() を直接呼ぶ最小コンポーネント（プローブ）。revision を変えて再描画させ、
+// capabilities 変更後にフックが返す target/actions がどう変わるかを観測する。
 function ArtifactWorkspaceTargetProbe({
   revision,
   workspaceCwd = '/secondary',
@@ -248,6 +291,7 @@ function ArtifactWorkspaceTargetProbe({
   return <span data-revision={revision} />;
 }
 
+// 【補足】以下は各タブ種別の ArtifactPanel を組み立てるヘルパー。monitorPanel/shellPanel は監視タスク・シェルタスク 1 件のタブを表示する。
 function monitorPanel(
   task: DaemonSessionMonitorTaskStatus,
   sessionActions?: DaemonSessionActions,
@@ -302,6 +346,7 @@ function shellPanel(task: DaemonSessionShellTaskStatus) {
   );
 }
 
+// 【補足】code_review メタデータを持つワークスペース保存の成果物を作る。patch で一部を上書きできる（Partial<T> は全プロパティを省略可能にした型）。
 function codeReviewArtifact(
   patch: Partial<DaemonSessionArtifact> = {},
 ): DaemonSessionArtifact {
@@ -322,6 +367,7 @@ function codeReviewArtifact(
   };
 }
 
+// 【補足】コードレビュー専用レンダラーが受理する、スキーマ準拠の最小のレビュー文書（JSON 文字列）。
 const validCodeReviewDocument = JSON.stringify({
   schemaVersion: 1,
   target: 'local',
@@ -349,6 +395,7 @@ const validCodeReviewDocument = JSON.stringify({
   markdownReportPath: '.qwen/reviews/review.md',
 });
 
+// 【補足】外部 URL を指すリンク成果物。ワークスペース所有者を必要としないケースの検証に使う。
 function linkArtifact(): DaemonSessionArtifact {
   return {
     id: 'review-artifact',
@@ -365,6 +412,8 @@ function linkArtifact(): DaemonSessionArtifact {
   };
 }
 
+// 【補足】成果物 1 件をタブとして開いた ArtifactPanel を返す。owner に null を渡すと所有ワークスペース情報なしのタブになる
+// （所有者不明のときに fail closed するかの検証用）。
 function artifactPanel(
   artifact: DaemonSessionArtifact,
   owner: {
@@ -402,6 +451,7 @@ function artifactPanel(
   );
 }
 
+// 【補足】secondary ワークスペースに属する永続（durable）スケジュール済みタスクのサンプル。
 const secondaryScheduledTask: DaemonScheduledTask = {
   id: 'cron-secondary',
   name: 'Secondary task',
@@ -416,6 +466,9 @@ const secondaryScheduledTask: DaemonScheduledTask = {
   runs: [],
 };
 
+// 【補足】スケジュール済みタスクの詳細タブを表示する ArtifactPanel を返す。options でライブスナップショット
+// （durable / セッション単位）や停止・削除のコールバックを差し替える。workspaceId は Object.hasOwn で
+// 「明示的に undefined を渡した」場合と「省略した」場合を区別している。
 function scheduledTaskPanel(
   options: {
     workspaceCwd?: string;
@@ -501,6 +554,7 @@ function scheduledTaskPanel(
   );
 }
 
+// 【補足】各テスト後に共有モックとグローバル状態（URL の差し替え、__TAURI__、capabilities など）を初期値に戻し、テスト間の干渉を防ぐ。
 afterEach(() => {
   reloadPolicy.standalone = true;
   reloadPolicy.token = undefined;
@@ -513,6 +567,10 @@ afterEach(() => {
   sideTaskPanelProps.current = undefined;
   // The boundary matrix spies on DOMParser.prototype per row; restore it so
   // the leak cannot skew call-count assertions in later tests.
+  //
+  // 日本語
+  // 境界値マトリクスのテストは行ごとに DOMParser.prototype をスパイするので、ここで元に戻し、
+  // 漏れ出たスパイが後続テストの呼び出し回数の検証を狂わせないようにする。
   vi.restoreAllMocks();
   delete (window as { __TAURI__?: unknown }).__TAURI__;
   for (const { root, container } of mounted) {
@@ -535,6 +593,10 @@ afterEach(() => {
   mockActions.getTaskRuntime.mockReset();
   // The shell detail effect fetches once on mount. Keep it pending so the
   // synchronous assertions never race a post-render state update.
+  //
+  // 日本語
+  // シェル詳細の effect はマウント時に 1 回取得を行う。それを未解決（pending）のままにして、
+  // 同期的な検証が描画後の state 更新と競合しないようにする。
   mockActions.getTaskRuntime.mockImplementation(() => new Promise(() => {}));
   mockWorkspaceActions.readFileBytes.mockReset();
   mockWorkspaceActions.readWorkspaceFile.mockReset();
@@ -574,6 +636,8 @@ afterEach(() => {
   };
 });
 
+// 【補足】コンテキスト使用量 / トークン使用量タブの検証。アクティブなタブのパネルだけが、そのタブ自身の
+// sessionActions でデータを読み込む（非表示タブは読み込まない）ことを確認する。
 describe('ArtifactPanel context usage tabs', () => {
   it('loads only the selected usage panel with its own actions', async () => {
     const getContextUsage = vi.fn().mockResolvedValue({});
@@ -634,6 +698,7 @@ describe('ArtifactPanel context usage tabs', () => {
   });
 });
 
+// 【補足】セッションの成果物一覧タブ（kind: 'artifacts'）の検証。
 describe('ArtifactPanel artifacts list tab', () => {
   function renderPanel(props: {
     artifacts: readonly DaemonSessionArtifact[];
@@ -682,6 +747,7 @@ describe('ArtifactPanel artifacts list tab', () => {
     workspacePath: 'reports/report.md',
   } as unknown as DaemonSessionArtifact;
 
+  // 【補足】一覧が描画され、行のクリックで onOpenArtifact に成果物 ID が渡ること。
   it('renders the session artifact list and opens a clicked artifact', () => {
     const onOpenArtifact = vi.fn();
     const container = renderPanel({ artifacts: [artifact], onOpenArtifact });
@@ -694,6 +760,7 @@ describe('ArtifactPanel artifacts list tab', () => {
     expect(onOpenArtifact).toHaveBeenCalledWith('a1');
   });
 
+  // 【補足】成果物 0 件なら空状態を表示すること。
   it('shows the empty state when the session has no artifacts', () => {
     const container = renderPanel({ artifacts: [] });
     expect(
@@ -701,6 +768,7 @@ describe('ArtifactPanel artifacts list tab', () => {
     ).not.toBeNull();
   });
 
+  // 【補足】loading 中はスケルトン表示になること。
   it('shows a skeleton while artifacts load', () => {
     const container = renderPanel({ artifacts: [artifact], loading: true });
     expect(
@@ -708,6 +776,7 @@ describe('ArtifactPanel artifacts list tab', () => {
     ).not.toBeNull();
   });
 
+  // 【補足】タブバー上の成果物タブに lucide の package アイコンが出ること。
   it('shows the package icon on the artifacts tab in the tab bar', () => {
     const container = renderPanel({ artifacts: [artifact] });
     const tab = container.querySelector('[role="tab"][title="Artifacts"]');
@@ -715,6 +784,7 @@ describe('ArtifactPanel artifacts list tab', () => {
     expect(tab!.querySelector('.lucide-package')).not.toBeNull();
   });
 
+  // 【補足】sessionArtifacts があれば一覧はそれだけを表示し（ヘッダーの件数と一致）、ペイン側だけにある追加分は出さないこと。
   it('lists only the session artifacts, matching the header count, not pane extras', () => {
     const paneExtra = {
       ...artifact,
@@ -733,6 +803,8 @@ describe('ArtifactPanel artifacts list tab', () => {
   });
 });
 
+// 【補足】ターミナルタブの検証。タブ切り替えでターミナルがアンマウントされない（接続や表示内容を失わない）ことと、
+// 復元中（restoring）でもアクティブなターミナルを表示することを確認する。
 describe('ArtifactPanel terminal tabs', () => {
   const renderPanel = (activeTabId: string, restoring = false) => (
     <I18nProvider language="en">
@@ -754,6 +826,7 @@ describe('ArtifactPanel terminal tabs', () => {
     </I18nProvider>
   );
 
+  // 【補足】切り替え前後で同じ DOM 要素が残る（toBe で同一性を比較）ことで、再マウントされていないことを確かめる。
   it('keeps terminal instances mounted while switching tabs', () => {
     const container = document.createElement('div');
     document.body.appendChild(container);
@@ -776,6 +849,7 @@ describe('ArtifactPanel terminal tabs', () => {
     ).toHaveLength(2);
   });
 
+  // 【補足】restoring=true でも読み込みスケルトンに置き換わらないこと。
   it('keeps an active terminal visible while restoring', () => {
     const container = document.createElement('div');
     document.body.appendChild(container);
@@ -793,7 +867,10 @@ describe('ArtifactPanel terminal tabs', () => {
   });
 });
 
+// 【補足】Web プレビュー（iframe）タブの検証。
 describe('ArtifactPanel web previews', () => {
+  // 【補足】タブやビューポート（desktop/mobile）を切り替えても iframe が再生成されず（ページ状態を保つ）、
+  // 非表示時は hidden の祖先で隠され、mobile では幅 390px になること。
   it('keeps the application frame mounted across tab and viewport changes', () => {
     const container = document.createElement('div');
     document.body.appendChild(container);
@@ -839,7 +916,14 @@ describe('ArtifactPanel web previews', () => {
   });
 });
 
+// 【補足】useArtifactWorkspaceTarget()（artifact-workspace-target.ts）によるワークスペース権限制御の検証。
+// - 操作は daemon が広告した所有者（workspaceByCwd(cwd)）経由でのみ行い、必要な機能フラグ
+//   （例: workspace_file_delete と workspace_qualified_rest_core の両方）が無ければ操作自体を公開しない（undefined）。
+// - SSH ワークスペースでは書き込み系の操作を公開しない。
+// - 機能フラグの撤回や所有者の削除・置き換えが起きたら、取得済みの操作関数も実行中の Promise も
+//   「no longer available」で拒否する（古い所有者の結果を画面に出さない＝別ワークスペースへの情報漏えい防止）。
 describe('artifact workspace authority', () => {
+  // 【補足】primary/secondary どちらでも、削除は workspaceByCwd(cwd) で得た修飾付き操作を通ること。
   it.each(['/primary', '/secondary'])(
     'deletes through the qualified advertised owner for %s',
     async (cwd) => {
@@ -869,6 +953,7 @@ describe('artifact workspace authority', () => {
     },
   );
 
+  // 【補足】機能フラグが片方欠ける、または SSH ワークスペースなら deleteWorkspaceFile を公開しないこと。
   it.each(['missing-delete', 'missing-rest', 'ssh'])(
     'does not expose unsupported deletion: %s',
     (reason) => {
@@ -898,6 +983,8 @@ describe('artifact workspace authority', () => {
     },
   );
 
+  // 【補足】削除要求中に機能フラグの撤回 / 所有者の削除が起きると、実行中の要求も取得済み関数での再要求も拒否され、
+  // 実際の削除呼び出しは 1 回だけであること。
   it.each(['capability', 'owner'])(
     'rejects captured and pending deletion after %s revocation',
     async (reason) => {
@@ -939,6 +1026,7 @@ describe('artifact workspace authority', () => {
     },
   );
 
+  // 【補足】アップロードも修飾付き所有者経由で行い、結果をそのまま返すこと。
   it.each(['/primary', '/secondary'])(
     'uploads only through the qualified advertised owner for %s',
     async (cwd) => {
@@ -975,6 +1063,7 @@ describe('artifact workspace authority', () => {
     },
   );
 
+  // 【補足】2 つの機能フラグが揃わなければ uploadWorkspaceFile を公開しないこと（%j は配列を JSON 表記でテスト名に埋め込む）。
   it.each([[], ['workspace_file_upload'], ['workspace_qualified_rest_core']])(
     'does not expose uploads without both capabilities: %j',
     (features) => {
@@ -990,6 +1079,7 @@ describe('artifact workspace authority', () => {
     },
   );
 
+  // 【補足】ワークスペース ID の無い旧形式の capabilities では、フラグが揃ってもアップロードを公開せず workspaceByCwd も呼ばないこと。
   it('does not expose uploads for an id-less legacy workspace even with both capabilities', () => {
     mockWorkspace.capabilities = {
       workspaceCwd: '/primary',
@@ -1010,6 +1100,7 @@ describe('artifact workspace authority', () => {
     expect(mockWorkspace.client.workspaceByCwd).not.toHaveBeenCalled();
   });
 
+  // 【補足】アップロード中の権限撤回で、実行中・取得済みの両方が拒否されること。
   it.each(['capability', 'owner'])(
     'rejects captured and pending uploads after %s revocation',
     async (revocation) => {
@@ -1055,6 +1146,7 @@ describe('artifact workspace authority', () => {
     },
   );
 
+  // 【補足】フォルダ削除が修飾付き所有者経由で行われること。
   it.each(['/primary', '/secondary'])(
     'deletes a folder through %s',
     async (cwd) => {
@@ -1079,6 +1171,7 @@ describe('artifact workspace authority', () => {
     },
   );
 
+  // 【補足】フォルダ削除の公開条件（機能フラグ・REST・SSH）と、撤回後は取得済み関数も拒否されること。
   it.each(['missing-capability', 'missing-rest', 'ssh', 'revoked'])(
     'gates folder deletion with %s',
     async (reason) => {
@@ -1120,6 +1213,7 @@ describe('artifact workspace authority', () => {
     },
   );
 
+  // 【補足】フォルダ削除の実行中に所有者が消えたら結果を拒否すること。
   it('rejects a pending folder deletion after owner revocation', async () => {
     mockWorkspace.capabilities.features = [
       'workspace_directory_delete',
@@ -1147,6 +1241,7 @@ describe('artifact workspace authority', () => {
     await expect(pending).rejects.toThrow('no longer available');
   });
 
+  // 【補足】ファイル作成（空内容・mode: 'create' での書き込み）とディレクトリ作成が修飾付き所有者経由で行われること。
   it.each([
     ['/primary', 'file'],
     ['/secondary', 'file'],
@@ -1189,6 +1284,8 @@ describe('artifact workspace authority', () => {
     },
   );
 
+  // 【補足】ファイル作成は workspace_file_write、ディレクトリ作成は workspace_directory_create を個別に要求し、
+  // REST フラグが無い場合や SSH では両方とも公開しないこと。
   it.each(['missing-file', 'missing-directory', 'missing-rest', 'ssh'])(
     'gates creation with %s',
     (reason) => {
@@ -1230,6 +1327,7 @@ describe('artifact workspace authority', () => {
     },
   );
 
+  // 【補足】作成要求中の権限撤回で、実行中・取得済みの作成が拒否されること。
   it.each(['capability', 'owner'])(
     'rejects stale creation after %s revocation',
     async (reason) => {
@@ -1273,6 +1371,7 @@ describe('artifact workspace authority', () => {
     },
   );
 
+  // 【補足】ディレクトリ一覧も修飾付き所有者（dirList）経由で取得し、主ワークスペースのレガシー経路（listDirectory）を使わないこと。
   it.each(['/primary', '/secondary'])(
     'lists directories through the advertised owner for %s',
     async (cwd) => {
@@ -1301,6 +1400,7 @@ describe('artifact workspace authority', () => {
     },
   );
 
+  // 【補足】ワークスペース一覧を持たない旧形式の capabilities のときだけ、主ワークスペースのレガシー経路を使うこと。
   it('keeps the primary directory route only for legacy capabilities', async () => {
     mockWorkspace.capabilities = {
       workspaceCwd: '/primary',
@@ -1324,6 +1424,7 @@ describe('artifact workspace authority', () => {
     expect(mockWorkspace.client.workspaceByCwd).not.toHaveBeenCalled();
   });
 
+  // 【補足】所有者 ID が置き換わったら（同じ cwd でも別のワークスペース）、実行中の一覧結果も取得済み関数も拒否すること。
   it('rejects a pending directory result and captured actions after owner replacement', async () => {
     let resolveRead:
       | ((value: {
@@ -1363,6 +1464,7 @@ describe('artifact workspace authority', () => {
     expect(mockWorkspaceActions.listDirectory).not.toHaveBeenCalled();
   });
 
+  // 【補足】内容が同じ capabilities の再取得（オブジェクトだけ新しい）では actions の同一性が保たれ、実行中の読み込みもそのまま成功すること。
   it('keeps an in-flight read across an equivalent capabilities refresh', async () => {
     let resolveRead:
       | ((file: { content: string; truncated: boolean }) => void)
@@ -1397,6 +1499,7 @@ describe('artifact workspace authority', () => {
     });
   });
 
+  // 【補足】所有者がいったん削除され同じ ID で再追加されても、削除前に始めた読み込みは復活させず拒否すること（新しい actions は別物になる）。
   it('does not revive an old read after the same owner is removed and re-added', async () => {
     let resolveRead:
       | ((file: { content: string; truncated: boolean }) => void)
@@ -1444,6 +1547,7 @@ describe('artifact workspace authority', () => {
     );
   });
 
+  // 【補足】所有者の削除時に、テキスト読み込み・バイト読み込み・stat のすべての実行中要求が拒否されること。
   it('revokes every pending file read when its owner is removed', async () => {
     let resolveText:
       | ((file: { content: string; truncated: boolean }) => void)
@@ -1515,6 +1619,7 @@ describe('artifact workspace authority', () => {
   });
 });
 
+// 【補足】「Add panel」ボタンでメニューを開くヘルパー。Radix のメニューは click ではなく pointerdown で開くため、そのイベントを送る。
 function openAddMenu(container: HTMLElement) {
   const add = container.querySelector<HTMLButtonElement>(
     'button[aria-label="Add panel"]',
@@ -1527,6 +1632,7 @@ function openAddMenu(container: HTMLElement) {
   return add;
 }
 
+// 【補足】マイクロタスク（Promise の解決）を数回分進め、非同期の state 更新を act() 内で反映させる。
 async function flush() {
   await act(async () => {
     await Promise.resolve();
@@ -1536,6 +1642,10 @@ async function flush() {
 
 // jsdom completes FileReader reads via setImmediate, a macrotask the
 // microtask-only flush() never drains.
+//
+// 日本語
+// jsdom は FileReader の読み込み完了を setImmediate（マクロタスク）で通知するため、
+// マイクロタスクしか進めない flush() では完了しない。そのためマクロタスクを複数回待つ。
 async function flushPreview() {
   await act(async () => {
     for (let i = 0; i < 4; i += 1) {
@@ -1544,7 +1654,11 @@ async function flushPreview() {
   });
 }
 
+// 【補足】成果物（artifact）タブの詳細表示の検証。名前は code review だが、保存済み Web ページ、添付ファイル
+// （Markdown/HTML/バイナリ/PDF）、リンク成果物、所有者不明時の fail closed、コードレビュー専用レンダラーへの
+// 振り分けなど幅広く扱う。
 describe('ArtifactPanel code review artifacts', () => {
+  // 【補足】保存済み成果物の内容を、タブの sourceSessionId（成果物を作った元セッション）から readSessionArtifactContent で読み、iframe の srcdoc に表示すること。
   it('reads a saved artifact from the panel tab source session', async () => {
     const container = document.createElement('div');
     const root = createRoot(container);
@@ -1582,6 +1696,7 @@ describe('ArtifactPanel code review artifacts', () => {
     ).toContain('Source session');
   });
 
+  // 【補足】タブに成果物の形式アイコン（リンクなら link）が表示されること。
   it('uses the artifact format icon in the panel tab', () => {
     const container = document.createElement('div');
     document.body.appendChild(container);
@@ -1595,6 +1710,7 @@ describe('ArtifactPanel code review artifacts', () => {
     ).not.toBeNull();
   });
 
+  // 【補足】タイトルが幅からはみ出す場合、ホバーで data-web-shell-title-overflow 属性とスクロール距離（scrollWidth - clientWidth = 100px）が設定されること。
   it('marks overflowing panel tab titles for hover scrolling', () => {
     const container = document.createElement('div');
     document.body.appendChild(container);
@@ -1621,6 +1737,7 @@ describe('ArtifactPanel code review artifacts', () => {
     ).toBe('100px');
   });
 
+  // 【補足】所有ワークスペース情報の無い成果物タブでは主ワークスペースへフォールバックせず読み込みもしない（秘密が表示されない）こと。
   it('fails closed when an artifact tab has no workspace owner', async () => {
     mockWorkspaceActions.readWorkspaceFile.mockResolvedValue({
       content: 'PRIMARY_WORKSPACE_SECRET',
@@ -1642,6 +1759,7 @@ describe('ArtifactPanel code review artifacts', () => {
     expect(container.textContent).not.toContain('PRIMARY_WORKSPACE_SECRET');
   });
 
+  // 【補足】保存済み Web ページ版は所有者が無くても表示できること。
   it('renders a saved webpage version without a workspace owner', async () => {
     mockWorkspace.client.readSessionArtifactContent.mockResolvedValue(
       '<h1>Saved version</h1>',
@@ -1674,6 +1792,7 @@ describe('ArtifactPanel code review artifacts', () => {
     ).toContain('Saved version');
   });
 
+  // 【補足】ファイルタブでも所有者が無ければ fail closed すること。
   it('fails closed when a file tab has no workspace owner', async () => {
     const container = document.createElement('div');
     document.body.appendChild(container);
@@ -1715,6 +1834,7 @@ describe('ArtifactPanel code review artifacts', () => {
     expect(mockWorkspaceActions.stat).not.toHaveBeenCalled();
   });
 
+  // 【補足】ここから添付ファイル（attachment タブ）。渡された Markdown をワークスペースから読まずにソース⇔プレビュー切り替えできること。
   it('switches supplied Markdown attachments from source to preview without reading the workspace', async () => {
     const container = document.createElement('div');
     document.body.appendChild(container);
@@ -1775,6 +1895,7 @@ describe('ArtifactPanel code review artifacts', () => {
     expect(mockWorkspaceActions.readWorkspaceFile).not.toHaveBeenCalled();
   });
 
+  // 【補足】渡された HTML テキストのソース⇔プレビュー切り替え。
   it('switches supplied HTML text from source to preview', async () => {
     const container = document.createElement('div');
     document.body.appendChild(container);
@@ -1830,6 +1951,7 @@ describe('ArtifactPanel code review artifacts', () => {
     expect(mockWorkspaceActions.readWorkspaceFile).not.toHaveBeenCalled();
   });
 
+  // 【補足】ソース添付の HTML はテキスト表示のままにし、実行可能なプレビュー（iframe）を出さないこと。
   it('keeps HTML source attachments in text mode without an executable preview', async () => {
     const container = document.createElement('div');
     document.body.appendChild(container);
@@ -1875,6 +1997,7 @@ describe('ArtifactPanel code review artifacts', () => {
     expect(mockWorkspaceActions.readWorkspaceFile).not.toHaveBeenCalled();
   });
 
+  // 【補足】バイナリ添付では「非対応」状態を明示すること。
   it('shows a clear unsupported state for binary attachments', async () => {
     const container = document.createElement('div');
     document.body.appendChild(container);
@@ -1919,6 +2042,7 @@ describe('ArtifactPanel code review artifacts', () => {
     expect(mockWorkspaceActions.readWorkspaceFile).not.toHaveBeenCalled();
   });
 
+  // 【補足】バイナリ添付をダウンロードでき、使用後に blob URL を解放（revokeObjectURL）すること。
   it('downloads binary source attachments and releases their blob URL', async () => {
     const revoke = vi.fn();
     Object.defineProperty(URL, 'createObjectURL', {
@@ -1979,6 +2103,7 @@ describe('ArtifactPanel code review artifacts', () => {
     expect(revoke).toHaveBeenCalledWith('blob:source-binary');
   });
 
+  // 【補足】PDF 添付（MIME が application/pdf でも octet-stream でも）をブラウザの PDF プレビューで開くこと。
   it.each(['application/pdf', 'application/octet-stream'])(
     'opens PDF attachments in the browser PDF preview with %s',
     async (mimeType) => {
@@ -2035,6 +2160,7 @@ describe('ArtifactPanel code review artifacts', () => {
     },
   );
 
+  // 【補足】code_review メタデータを持つ利用可能な成果物が専用レンダラーで表示され（汎用エディタ .cm-editor ではない）、文書全体を読むこと。
   it('dispatches an available workspace artifact to the dedicated renderer', async () => {
     mockWorkspaceActions.readWorkspaceFile.mockResolvedValue({
       content: validCodeReviewDocument,
@@ -2052,12 +2178,14 @@ describe('ArtifactPanel code review artifacts', () => {
     expect(container.textContent).toContain('Verdict: Approve');
     expect(container.querySelector('.cm-editor')).toBeNull();
     // The dedicated renderer reads the whole document, so it passes no window.
+    // 専用レンダラーは文書全体を読むので、読み込み範囲（window）を渡さない（第 2 引数が undefined）。
     expect(mockWorkspaceActions.readWorkspaceFile).toHaveBeenCalledWith(
       '.qwen/reviews/review.json',
       undefined,
     );
   });
 
+  // 【補足】StrictMode では effect が「実行→後始末→再実行」と 2 回走るが、それでも正しく読み込めること。
   it('loads an artifact under StrictMode effect replay', async () => {
     mockWorkspaceActions.readWorkspaceFile.mockResolvedValue({
       content: validCodeReviewDocument,
@@ -2081,6 +2209,7 @@ describe('ArtifactPanel code review artifacts', () => {
     );
   });
 
+  // 【補足】changed/missing 状態の成果物は「正式な（authoritative）」レビュー結果として表示しないこと。
   it.each(['changed', 'missing'] as const)(
     'does not render a %s artifact as authoritative',
     async (status) => {
@@ -2100,6 +2229,7 @@ describe('ArtifactPanel code review artifacts', () => {
     },
   );
 
+  // 【補足】コードレビュー成果物はワークスペース保存（storage: 'workspace'）でなければ専用表示しないこと。
   it('requires code review artifacts to use workspace storage', async () => {
     const container = document.createElement('div');
     document.body.appendChild(container);
@@ -2124,6 +2254,7 @@ describe('ArtifactPanel code review artifacts', () => {
     expect(mockWorkspaceActions.readWorkspaceFile).not.toHaveBeenCalled();
   });
 
+  // 【補足】external_url のリンク成果物は、デスクトップ版（Tauri。window.__TAURI__ がある環境）の外部オープナー経由で開くこと。
   it('opens external_url link artifacts through the desktop opener', async () => {
     const invoke = vi.fn().mockResolvedValue(undefined);
     (window as { __TAURI__?: unknown }).__TAURI__ = { core: { invoke } };
@@ -2153,6 +2284,7 @@ describe('ArtifactPanel code review artifacts', () => {
     });
   });
 
+  // 【補足】修飾キー付きのクリックでもデスクトップのオープナー経由になること。
   it('routes modified external_url link clicks through the desktop opener', async () => {
     const invoke = vi.fn().mockResolvedValue(undefined);
     (window as { __TAURI__?: unknown }).__TAURI__ = { core: { invoke } };
@@ -2183,6 +2315,7 @@ describe('ArtifactPanel code review artifacts', () => {
     });
   });
 
+  // 【補足】リンクを開けなかった場合はエラーのトースト表示を要求する（TOAST_REQUEST_EVENT を発火する）こと。
   it('requests an error toast when opening a link artifact fails', async () => {
     const invoke = vi.fn().mockRejectedValue(new Error('no browser'));
     (window as { __TAURI__?: unknown }).__TAURI__ = { core: { invoke } };
@@ -2214,6 +2347,7 @@ describe('ArtifactPanel code review artifacts', () => {
     expect(toasts[0].message).toContain('no browser');
   });
 
+  // 【補足】相対 URL のリンクは通常のアンカー動作のまま（preventDefault しない）であること。
   it('keeps relative link artifacts on the native anchor path', async () => {
     const invoke = vi.fn().mockResolvedValue(undefined);
     (window as { __TAURI__?: unknown }).__TAURI__ = { core: { invoke } };
@@ -2243,10 +2377,15 @@ describe('ArtifactPanel code review artifacts', () => {
     expect(invoke).not.toHaveBeenCalled();
   });
 
+  // 【補足】通常の JSON 成果物は汎用エディタで表示されること。
   it('still sends an ordinary JSON artifact to the generic editor', async () => {
     // The regression the early `return` in the dispatch can cause: an
     // artifact WITHOUT the code_review metadata must keep reaching the
     // generic file preview, not the dedicated renderer.
+    //
+    // 日本語
+    // 振り分け処理の早期 return が起こしうる回帰の検証: code_review メタデータを持たない成果物は、
+    // 専用レンダラーではなく汎用ファイルプレビューに届き続けなければならない。
     mockWorkspaceActions.stat.mockResolvedValue({
       kind: 'stat',
       path: '.qwen/reviews/review.json',
@@ -2274,6 +2413,7 @@ describe('ArtifactPanel code review artifacts', () => {
     );
   });
 
+  // 【補足】読み込み中に所有ワークスペースが置き換わったら、その結果を破棄すること。
   it('discards a pending read when its workspace owner is replaced', async () => {
     let resolveRead:
       | ((file: { content: string; truncated: boolean }) => void)
@@ -2327,7 +2467,14 @@ describe('ArtifactPanel code review artifacts', () => {
   });
 });
 
+// 【補足】スケジュール済みタスク（cron 等で定期実行されるプロンプト）の詳細タブの検証。
+// - durable（永続）タスクは所属ワークスペースの ID で修飾した経路でのみ読み込み・更新・削除し、
+//   別ワークスペースや別セッションのデータを混ぜない。
+// - ライブスナップショット（liveDurableScheduledTasks / liveSessionScheduledTasks）と一覧読み込み
+//   （listScheduledTasks）が競合しても、削除済みタスクが復活しないこと。
+// - セッション単位（非永続）タスクの停止、所有者不明時の fail closed、編集中の下書き保持なども確認する。
 describe('ArtifactPanel scheduled-task ownership', () => {
+  // 【補足】durable タスクを secondary ワークスペースの経路で読み込むこと。
   it('loads a durable task through its secondary workspace route', async () => {
     mockWorkspaceActions.listScheduledTasks.mockResolvedValue([]);
     const container = document.createElement('div');
@@ -2343,6 +2490,7 @@ describe('ArtifactPanel scheduled-task ownership', () => {
     );
   });
 
+  // 【補足】更新・削除がタスクの workspaceId で修飾した経路だけで行われること。
   it('updates and deletes only through the task workspace id', async () => {
     mockWorkspaceActions.listScheduledTasks.mockResolvedValue([
       secondaryScheduledTask,
@@ -2394,6 +2542,7 @@ describe('ArtifactPanel scheduled-task ownership', () => {
     );
   });
 
+  // 【補足】別のタスクの変更応答が返っても、表示中の所有タスクを置き換えないこと。
   it('rejects a foreign mutation response without replacing the owned task', async () => {
     mockWorkspaceActions.listScheduledTasks.mockResolvedValue([
       secondaryScheduledTask,
@@ -2434,6 +2583,7 @@ describe('ArtifactPanel scheduled-task ownership', () => {
     );
   });
 
+  // 【補足】保存要求中にライブ更新が届いても、確定した保存が完了扱いになること。
   it('completes a confirmed save after a live update during its request', async () => {
     const pendingUpdate = Promise.withResolvers<DaemonScheduledTask>();
     mockWorkspaceActions.listScheduledTasks.mockResolvedValue([
@@ -2514,6 +2664,7 @@ describe('ArtifactPanel scheduled-task ownership', () => {
     expect(container.textContent).toContain('confirmed save');
   });
 
+  // 【補足】同じ ID でも別セッションのタスクなら詳細を埋めない（hydrate しない）こと。
   it('does not hydrate a same-id task from a different session', async () => {
     mockWorkspaceActions.listScheduledTasks.mockResolvedValue([
       { ...secondaryScheduledTask, sessionId: 'foreign-session' },
@@ -2545,6 +2696,7 @@ describe('ArtifactPanel scheduled-task ownership', () => {
     expect(mockWorkspaceActions.deleteScheduledTask).not.toHaveBeenCalled();
   });
 
+  // 【補足】確認済みの削除が、所有者プロバイダーの再構築後も保持されること。
   it('retains an acknowledged detail deletion across owner providers rebuilding', async () => {
     const onDurableScheduledTaskDeleted = vi.fn();
     const container = document.createElement('div');
@@ -2588,6 +2740,7 @@ describe('ArtifactPanel scheduled-task ownership', () => {
     expect(mockWorkspaceActions.deleteScheduledTask).toHaveBeenCalledOnce();
   });
 
+  // 【補足】編集中の下書きと確定した保存が、ライブ更新を受けても失われないこと。
   it('retains a draft and a confirmed save through live refreshes', async () => {
     const liveEntry = (prompt: string): SessionDurableScheduledTask => ({
       scope: 'durable',
@@ -2672,6 +2825,7 @@ describe('ArtifactPanel scheduled-task ownership', () => {
     expect(container.textContent).toContain('confirmed save');
   });
 
+  // 【補足】古いライブ操作は、対応スナップショットからそのタスクが消えて初めて無効化すること。
   it('retires stale live controls only after a supported snapshot loses that task', async () => {
     mockWorkspaceActions.listScheduledTasks.mockResolvedValue([
       secondaryScheduledTask,
@@ -2720,6 +2874,7 @@ describe('ArtifactPanel scheduled-task ownership', () => {
     expect(mockWorkspaceActions.listScheduledTasks).toHaveBeenCalledOnce();
   });
 
+  // 【補足】アクティブセッションで作られた既定の未バインド durable タスクを読み込み・編集できること。
   it('hydrates and edits a default unbound durable task created in the active session', async () => {
     const unboundTask = {
       ...secondaryScheduledTask,
@@ -2791,6 +2946,7 @@ describe('ArtifactPanel scheduled-task ownership', () => {
     );
   });
 
+  // 【補足】正式なセッションスナップショットに無いバインド済みタスクを、遅れて届いた一覧応答で復活させないこと（Edit が無効のまま）。
   it('does not let a late loadTask response resurrect a bound task absent from the authoritative session snapshot', async () => {
     let resolveLoad!: (tasks: DaemonScheduledTask[]) => void;
     const delayedLoad = new Promise<DaemonScheduledTask[]>((resolve) => {
@@ -2818,6 +2974,7 @@ describe('ArtifactPanel scheduled-task ownership', () => {
     await flush();
 
     // Authoritative empty session snapshot arrives before the stale list load settles.
+    // 正式な（空の）セッションスナップショットが、古い一覧読み込みの完了より先に届く。
     act(() =>
       root.render(
         scheduledTaskPanel({
@@ -2830,6 +2987,7 @@ describe('ArtifactPanel scheduled-task ownership', () => {
     await flush();
 
     // Stale list response carrying the deleted bound task arrives later.
+    // 削除済みのバインド済みタスクを含む古い一覧応答が後から届く。
     await act(async () => {
       resolveLoad([secondaryScheduledTask]);
       await delayedLoad;
@@ -2843,6 +3001,7 @@ describe('ArtifactPanel scheduled-task ownership', () => {
     expect(editBtn?.disabled).toBe(true);
   });
 
+  // 【補足】keepalive によって専用セッションへ引き取られた（adopt）後でも、既定の未バインド durable タスクを読み込み・保存できること（開く前 / 保存前の 2 パターン）。
   it.each(['adopted-before-open', 'adopted-before-save'] as const)(
     'hydrates and saves a default unbound durable task even after keepalive adopts it into a dedicated session (%s)',
     async (timing) => {
@@ -2930,6 +3089,7 @@ describe('ArtifactPanel scheduled-task ownership', () => {
     },
   );
 
+  // 【補足】別ワークスペースの空スナップショットを、secondary の durable タブの削除と誤認しないこと。
   it('does not treat another workspace empty live snapshot as deleting a secondary durable tab', async () => {
     mockWorkspaceActions.listScheduledTasks.mockResolvedValue([
       secondaryScheduledTask,
@@ -2987,6 +3147,7 @@ describe('ArtifactPanel scheduled-task ownership', () => {
     expect(editBtn?.disabled).toBe(false);
   });
 
+  // 【補足】未信頼（trusted: false）の primary ワークスペースのタスクには要求を一切送らないこと。
   it('rejects an untrusted primary durable task without issuing a request', async () => {
     mockWorkspace.capabilities = {
       ...mockWorkspace.capabilities,
@@ -3028,6 +3189,7 @@ describe('ArtifactPanel scheduled-task ownership', () => {
     );
   });
 
+  // 【補足】所有ワークスペースが利用できない durable タスクは fail closed すること。
   it('fails closed for a durable task whose workspace owner is unavailable', async () => {
     const container = document.createElement('div');
     document.body.appendChild(container);
@@ -3053,6 +3215,7 @@ describe('ArtifactPanel scheduled-task ownership', () => {
     expect(mockWorkspaceActions.deleteScheduledTask).not.toHaveBeenCalled();
   });
 
+  // 【補足】ツール呼び出し ID によるフォールバック表示を「削除された durable タスク」と表示しないこと。
   it('does not call a fallback tool-call id a deleted durable task', async () => {
     mockWorkspaceActions.listScheduledTasks.mockResolvedValue([]);
     const container = document.createElement('div');
@@ -3081,6 +3244,7 @@ describe('ArtifactPanel scheduled-task ownership', () => {
     expect(edit?.disabled).toBe(true);
   });
 
+  // 【補足】セッション単位のタスクスナップショットは所有ワークスペース無しでも表示できること。
   it('shows a session-scoped task snapshot without a workspace owner', async () => {
     const container = document.createElement('div');
     document.body.appendChild(container);
@@ -3109,6 +3273,7 @@ describe('ArtifactPanel scheduled-task ownership', () => {
     expect(mockWorkspaceActions.listScheduledTasks).not.toHaveBeenCalled();
   });
 
+  // 【補足】ワークスペース target に actions が無いときは durable の変更操作を出さないこと。
   it('does not expose durable mutations when the workspace target has no actions', async () => {
     const capability = {
       workspaceCwd: '/primary',
@@ -3178,6 +3343,7 @@ describe('ArtifactPanel scheduled-task ownership', () => {
     }
   });
 
+  // 【補足】単一ワークスペースの旧形式では、スケジュール済みタスクの経路を修飾しないこと。
   it('keeps legacy single-workspace scheduled-task routes unqualified', async () => {
     mockWorkspace.capabilities = {
       workspaceCwd: '/primary',
@@ -3241,6 +3407,7 @@ describe('ArtifactPanel scheduled-task ownership', () => {
     );
   });
 
+  // 【補足】保存・有効切替・削除の各変更後に、保留中の再読み込みが確定すること。
   it.each(['save', 'toggle', 'delete'] as const)(
     'settles a pending reload after a %s mutation',
     async (mutation) => {
@@ -3333,6 +3500,7 @@ describe('ArtifactPanel scheduled-task ownership', () => {
     },
   );
 
+  // 【補足】タスクのスコープが変わったら保留中の変更を破棄すること。
   it('discards a pending mutation when the task scope changes', async () => {
     const replacementTask: DaemonScheduledTask = {
       ...secondaryScheduledTask,
@@ -3407,6 +3575,7 @@ describe('ArtifactPanel scheduled-task ownership', () => {
     );
   });
 
+  // 【補足】所有 durable タスクの更新を、追加のサーバー要求なしで表示に反映すること。
   it('reflects an owned durable update without another server request', async () => {
     mockWorkspaceActions.listScheduledTasks.mockResolvedValue([
       secondaryScheduledTask,
@@ -3465,6 +3634,7 @@ describe('ArtifactPanel scheduled-task ownership', () => {
     expect(mockWorkspaceActions.listScheduledTasks).toHaveBeenCalledOnce();
   });
 
+  // 【補足】所有者スコープで確認された削除によって、詳細の操作を無効化すること。
   it('uses a confirmed owner-scoped deletion to retire detail actions', async () => {
     mockWorkspaceActions.listScheduledTasks.mockResolvedValue([
       secondaryScheduledTask,
@@ -3505,6 +3675,7 @@ describe('ArtifactPanel scheduled-task ownership', () => {
     expect(mockWorkspaceActions.listScheduledTasks).toHaveBeenCalledOnce();
   });
 
+  // 【補足】セッションタスク停止の確認後、フォーカスが詳細表示に戻ること（アクセシビリティ）。
   it('restores focus to the detail after confirming a session stop', async () => {
     const onCancelSessionScheduledTask = vi.fn().mockResolvedValue(true);
     const container = document.createElement('div');
@@ -3568,6 +3739,7 @@ describe('ArtifactPanel scheduled-task ownership', () => {
     expect(document.activeElement).toBe(detail);
   });
 
+  // 【補足】cron タスクと wakeup タスクが同じ ID を共有する場合、wakeup 側を停止すること。
   it('stops the wakeup task when cron and wakeup share an id', async () => {
     const onCancelSessionScheduledTask = vi.fn().mockResolvedValue(true);
     const onSessionScheduledTaskStopped = vi.fn();
@@ -3663,7 +3835,10 @@ describe('ArtifactPanel scheduled-task ownership', () => {
   });
 });
 
+// 【補足】空ページのアクションと「Add panel」メニューの検証。右パネル項目（items）の許可リストでの絞り込み、
+// サイドタスクの作成・再開・アーカイブ、Files ペイン、レビュー、変更概要（change overview）の入口と表示条件を確認する。
 describe('ArtifactPanel add menu', () => {
+  // 【補足】ターミナルを開くとき、UI イベントオブジェクトをターミナル ID として渡さないこと（onClick にハンドラを直接渡すことで起きる典型的なバグの防止）。
   it('opens terminals without forwarding UI events as terminal ids', () => {
     const onOpenTerminal = vi.fn();
     const container = document.createElement('div');
@@ -3710,6 +3885,7 @@ describe('ArtifactPanel add menu', () => {
     expect(onOpenTerminal).toHaveBeenCalledTimes(2);
   });
 
+  // 【補足】空ページでは無効なレビュー操作を表示したまま、追加ボタンは隠すこと。
   it('keeps the disabled review action on the empty page and hides the add button', () => {
     const onClose = vi.fn();
     const container = document.createElement('div');
@@ -3755,6 +3931,7 @@ describe('ArtifactPanel add menu', () => {
     expect(onClose).toHaveBeenCalledOnce();
   });
 
+  // 【補足】空ページのアクションが右パネル項目の設定で絞り込まれること。
   it('filters empty-page actions through right-panel items', () => {
     const container = document.createElement('div');
     document.body.appendChild(container);
@@ -3792,6 +3969,7 @@ describe('ArtifactPanel add menu', () => {
     ).toBeNull();
   });
 
+  // 【補足】既存サイドタスクを開くことと新規作成の両方ができること。
   it('supports opening an existing side task or creating one', () => {
     const onCreateSideTask = vi.fn();
     const onOpenSideTask = vi.fn();
@@ -3867,6 +4045,7 @@ describe('ArtifactPanel add menu', () => {
     expect(onCreateSideTask).toHaveBeenCalledOnce();
   });
 
+  // 【補足】完了したサイドタスクに、元に戻せるアーカイブ操作を提供すること。
   it('offers reversible archive actions for completed side tasks', () => {
     const onArchiveSideTasks = vi.fn();
     const onUnarchiveSideTasks = vi.fn();
@@ -3981,6 +4160,7 @@ describe('ArtifactPanel add menu', () => {
     );
   });
 
+  // 【補足】長いアーカイブ一覧がスクロール可能なサブメニュー内に収まること。
   it('keeps long archived side-task lists within a scrollable submenu', () => {
     const container = document.createElement('div');
     document.body.appendChild(container);
@@ -4040,6 +4220,7 @@ describe('ArtifactPanel add menu', () => {
     expect(archivedMenu?.className).toContain('overflow-y-auto');
   });
 
+  // 【補足】モデル管理ポリシーと拒否時コールバックが SideTaskPanel に渡ること。
   it('forwards model management policy and the refusal callback to the side task panel', () => {
     const container = document.createElement('div');
     document.body.appendChild(container);
@@ -4086,6 +4267,7 @@ describe('ArtifactPanel add menu', () => {
     );
   });
 
+  // 【補足】履歴が無いときは空ページから直接サイドタスクを作成すること。
   it('creates a side task directly from the empty page when there is no history', () => {
     const onCreateSideTask = vi.fn();
     const container = document.createElement('div');
@@ -4122,6 +4304,7 @@ describe('ArtifactPanel add menu', () => {
     expect(onCreateSideTask).toHaveBeenCalledOnce();
   });
 
+  // 【補足】履歴の読み込みが終わるまではサイドタスクを作成しないこと。
   it('does not create a side task before its history finishes loading', () => {
     const onCreateSideTask = vi.fn();
     const container = document.createElement('div');
@@ -4160,6 +4343,7 @@ describe('ArtifactPanel add menu', () => {
     expect(onCreateSideTask).not.toHaveBeenCalled();
   });
 
+  // 【補足】オプトインの Files 操作が空ページと追加メニューの両方に出ること。
   it('exposes the opt-in files action on the empty page and add menu', () => {
     const onOpenFiles = vi.fn();
     const container = document.createElement('div');
@@ -4207,6 +4391,7 @@ describe('ArtifactPanel add menu', () => {
     expect(onOpenFiles).toHaveBeenCalledTimes(2);
   });
 
+  // 【補足】Files 項目がオプトインされていなければ両方の入口で隠すこと。
   it('hides Files in both entry points when the item is not opted in', () => {
     const onOpenFiles = vi.fn();
     const container = document.createElement('div');
@@ -4248,6 +4433,7 @@ describe('ArtifactPanel add menu', () => {
     ).toBe(false);
   });
 
+  // 【補足】ファイルツリーの読み込み失敗 / ソース表示の初期化失敗を Files ペイン内に閉じ込め、回復操作を出すこと（パネル全体を壊さない）。
   it.each(['browser import', 'source initialization'] as const)(
     'contains a failed %s inside the files pane and offers recovery',
     async (failure) => {
@@ -4336,6 +4522,7 @@ describe('ArtifactPanel add menu', () => {
     },
   );
 
+  // 【補足】埋め込み表示やメモリ上だけのトークンでは、import 失敗時にホストを再読み込みしないこと（再読み込みで状態やトークンが失われるため）。
   it.each(['embedded', 'memory-token'] as const)(
     'does not reload the host for an import failure (%s)',
     async (mode) => {
@@ -4385,6 +4572,7 @@ describe('ArtifactPanel add menu', () => {
     },
   );
 
+  // 【補足】大きすぎるソースファイルは中身のバイトを読む前に拒否すること。
   it('refuses oversized source files before reading any content bytes', async () => {
     fileBrowserProps.previewPath = 'huge.log';
     mockWorkspaceActions.stat.mockResolvedValue({
@@ -4429,6 +4617,7 @@ describe('ArtifactPanel add menu', () => {
     expect(mockWorkspaceActions.readFileBytes).not.toHaveBeenCalled();
   });
 
+  // 【補足】Files ペインはタブ切り替え後も保持し、非表示中に所有ワークスペースが消えたら無効化すること。
   it('retains files panes across tab switches and revokes a hidden workspace owner', async () => {
     const container = document.createElement('div');
     document.body.appendChild(container);
@@ -4513,6 +4702,7 @@ describe('ArtifactPanel add menu', () => {
     ).toBeNull();
   });
 
+  // 【補足】永続化された所有者情報が古い（無い / 旧 ID）場合でも Files を開き直せること。
   it.each([undefined, 'old-owner'])(
     'allows reopening files when a persisted owner is stale (%s)',
     async (workspaceId) => {
@@ -4563,6 +4753,7 @@ describe('ArtifactPanel add menu', () => {
     },
   );
 
+  // 【補足】ファイル参照（チャットへの参照追加）はアクティブなワークスペースに対してだけ提供すること。
   it.each(['/primary', '/secondary'])(
     'only exposes file references for the active workspace (%s)',
     async (workspaceCwd) => {
@@ -4610,6 +4801,7 @@ describe('ArtifactPanel add menu', () => {
     },
   );
 
+  // 【補足】復元された Files タブのワークスペース ID が異なる場合、ツリーをマウントする前に拒否すること。
   it('rejects a restored files tab with a different workspace ID before mounting the tree', () => {
     const container = document.createElement('div');
     document.body.appendChild(container);
@@ -4650,6 +4842,7 @@ describe('ArtifactPanel add menu', () => {
     ).toBeNull();
   });
 
+  // 【補足】空ページから最新のレビューを開くこと。
   it('opens the latest review from the empty page', () => {
     const onOpenLatestReview = vi.fn();
     const container = document.createElement('div');
@@ -4687,6 +4880,7 @@ describe('ArtifactPanel add menu', () => {
     expect(onOpenLatestReview).toHaveBeenCalledOnce();
   });
 
+  // 【補足】レビュータブが既に開いていれば追加メニューから隠すこと。
   it('hides review from the add menu when a review tab is already open', () => {
     const container = document.createElement('div');
     document.body.appendChild(container);
@@ -4729,6 +4923,7 @@ describe('ArtifactPanel add menu', () => {
     expect(menuText).toContain('New side task');
   });
 
+  // 【補足】空でないパネルの追加メニューにレビューとサイドタスクが出ること。
   it('shows review and side-task actions in the add menu for a non-empty panel', () => {
     const container = document.createElement('div');
     document.body.appendChild(container);
@@ -4780,6 +4975,7 @@ describe('ArtifactPanel add menu', () => {
     expect(menuText).not.toContain('Existing side task');
   });
 
+  // 【補足】追加メニューから変更概要を開くこと。
   it('opens the change overview from the add menu', () => {
     const onOpenChangeOverview = vi.fn();
     const container = document.createElement('div');
@@ -4825,6 +5021,7 @@ describe('ArtifactPanel add menu', () => {
     expect(onOpenChangeOverview).toHaveBeenCalledOnce();
   });
 
+  // 【補足】変更概要が利用不可ならメニューから隠すこと。
   it('hides the change overview from the add menu when unavailable', () => {
     const container = document.createElement('div');
     document.body.appendChild(container);
@@ -4865,6 +5062,7 @@ describe('ArtifactPanel add menu', () => {
     expect(menuText).not.toContain('Change overview');
   });
 
+  // 【補足】タブが無いときは空状態のアクションとして変更概要を出すこと。
   it('offers the change overview as an empty-state action when no tab is open', () => {
     const onOpenChangeOverview = vi.fn();
     const container = document.createElement('div');
@@ -4902,6 +5100,7 @@ describe('ArtifactPanel add menu', () => {
     expect(onOpenChangeOverview).toHaveBeenCalledOnce();
   });
 
+  // 【補足】items の許可リストに無ければ変更概要の入口を隠すこと。
   it('respects the items allowlist and hides the change overview entry', () => {
     const container = document.createElement('div');
     document.body.appendChild(container);
@@ -4943,6 +5142,7 @@ describe('ArtifactPanel add menu', () => {
     expect(menuText).not.toContain('Change overview');
   });
 
+  // 【補足】変更概要は単一タブ（singleton）なので、既に開いていれば入口を隠すこと。
   it('hides the change overview entry once its singleton tab is already open', () => {
     const container = document.createElement('div');
     document.body.appendChild(container);
@@ -4990,6 +5190,7 @@ describe('ArtifactPanel add menu', () => {
     expect(menuText).not.toContain('Change overview');
   });
 
+  // 【補足】change_overview タブで変更概要パネルを描画し、useChangeOverview に (cwd, sessionId) を渡すこと。
   it('renders the change overview panel for a change_overview tab and wires the hook', () => {
     changeOverviewHook.args = undefined;
     const container = document.createElement('div');
@@ -5030,9 +5231,14 @@ describe('ArtifactPanel add menu', () => {
     expect(container.querySelector('[role="alert"]')).toBeNull();
     // The panel body renders (the mocked hook yields an empty scope), not a
     // blank slot — replacing the render branch with a <div/> fails this.
+    //
+    // 日本語
+    // パネル本体が描画される（モックのフックは空のスコープを返す）ことを確認する。空の枠ではない —
+    // 描画分岐を <div/> に置き換えるとこの検証が失敗する。
     expect(container.textContent).toContain('No changes in this scope');
   });
 
+  // 【補足】変更概要のワークスペースが既に無い場合、「見つからない」状態を出すこと。
   it('shows the workspace-not-found state when the change_overview workspace is gone', () => {
     changeOverviewHook.args = undefined;
     const container = document.createElement('div');
@@ -5071,12 +5277,19 @@ describe('ArtifactPanel add menu', () => {
 
     // The accurate not-found guard fires instead of an endless retry, and the
     // hook never runs for a workspace the daemon no longer advertises.
+    //
+    // 日本語
+    // 無限の再試行ではなく正確な「見つからない」ガードが働き、daemon がもう広告していない
+    // ワークスペースに対してはフックが一度も実行されない。
     expect(container.querySelector('[role="alert"]')).not.toBeNull();
     expect(changeOverviewHook.args).toBeUndefined();
   });
 });
 
+// 【補足】レビュー（ツールが記録した差分）の表示とダウンロードの検証。ファイルアクセス無しでの差分表示、
+// ダウンロード失敗時のトースト通知、並行ダウンロード、アンマウント時の中断を確認する。
 describe('ArtifactPanel review downloads', () => {
+  // 【補足】スタンドアロン・未登録ディレクトリ・古い ID・未信頼ワークスペースのいずれでも、ファイルを読まずに記録済み差分を表示すること。
   it.each([
     { name: 'standalone', workspaceCwd: undefined, workspaceId: undefined },
     {
@@ -5179,6 +5392,7 @@ describe('ArtifactPanel review downloads', () => {
     },
   );
 
+  // 【補足】保存された unified patch をファイル本文全体なしで表示すること。
   it('renders a saved unified patch without full file bodies', () => {
     const fileDiff =
       '--- a/src/app.ts\n+++ b/src/app.ts\n@@ -1 +1 @@\n-old\n+new';
@@ -5234,6 +5448,7 @@ describe('ArtifactPanel review downloads', () => {
     expect(container.textContent).not.toContain('No diff available.');
   });
 
+  // 【補足】要求された操作を表示し、ダウンロード失敗をトーストで通知すること。
   it('shows the requested actions and reports download failures through toast', async () => {
     const changes = ['report.html', 'notes.md', 'image.png'].map((path) => ({
       path,
@@ -5310,6 +5525,7 @@ describe('ArtifactPanel review downloads', () => {
     );
   });
 
+  // 【補足】あるファイルをダウンロード中でも、他の行はダウンロード可能なままであること。
   it('keeps other rows downloadable while one review file downloads', () => {
     const changes = ['a.html', 'b.md'].map((path) => ({
       path,
@@ -5363,6 +5579,7 @@ describe('ArtifactPanel review downloads', () => {
     expect(downloads[1]?.textContent?.trim()).toBe('Download');
   });
 
+  // 【補足】ダウンロード途中でパネルがアンマウントされたら中断（abort）し、エラートーストは出さないこと。
   it('cancels the download and skips the error toast when the panel unmounts mid-download', async () => {
     const changes = [
       {
@@ -5431,7 +5648,10 @@ describe('ArtifactPanel review downloads', () => {
   });
 });
 
+// 【補足】監視（monitor）タスクタブの検証。元ペインの sessionActions の使用、停止操作、停止後の再取得失敗、
+// 停止応答のタブ間分離、停止エラーの保持を確認する。
 describe('ArtifactPanel monitor tab', () => {
+  // 【補足】監視操作にはタブに渡された元ペインの sessionActions を使うこと（他ペインのセッションを操作しない）。
   it('uses the source pane actions for monitor controls', async () => {
     const task: DaemonSessionMonitorTaskStatus = {
       kind: 'monitor',
@@ -5474,6 +5694,7 @@ describe('ArtifactPanel monitor tab', () => {
     expect(mockActions.cancelTask).not.toHaveBeenCalled();
   });
 
+  // 【補足】監視スナップショットを専用タブに表示すること。
   it('shows the monitor snapshot in a dedicated right-panel tab', () => {
     const task: DaemonSessionMonitorTaskStatus = {
       kind: 'monitor',
@@ -5514,6 +5735,7 @@ describe('ArtifactPanel monitor tab', () => {
     expect(container.textContent).toContain('tail -f server.log');
   });
 
+  // 【補足】実行中の監視を詳細タブから停止できること。
   it('stops a running monitor from its detail tab', async () => {
     const task: DaemonSessionMonitorTaskStatus = {
       kind: 'monitor',
@@ -5573,6 +5795,7 @@ describe('ArtifactPanel monitor tab', () => {
     ).toBe(false);
   });
 
+  // 【補足】停止後の再取得が失敗しても停止済み表示のままであること。
   it('stays stopped when the post-cancel refresh fails', async () => {
     const task: DaemonSessionMonitorTaskStatus = {
       kind: 'monitor',
@@ -5609,6 +5832,7 @@ describe('ArtifactPanel monitor tab', () => {
     expect(container.textContent).not.toContain('Failed to cancel task');
   });
 
+  // 【補足】実行中の停止応答は、その監視タブにだけ反映すること。
   it('keeps an in-flight stop response scoped to its monitor tab', async () => {
     const firstTask: DaemonSessionMonitorTaskStatus = {
       kind: 'monitor',
@@ -5705,6 +5929,7 @@ describe('ArtifactPanel monitor tab', () => {
     ).toBe('Running');
   });
 
+  // 【補足】停止エラーは実行中スナップショットの更新を受けても保持すること。
   it('keeps a stop error across running snapshot refreshes', async () => {
     const task: DaemonSessionMonitorTaskStatus = {
       kind: 'monitor',
@@ -5745,6 +5970,7 @@ describe('ArtifactPanel monitor tab', () => {
     expect(container.textContent).toContain('8s');
   });
 
+  // 【補足】停止要求が例外を投げたらキャンセルエラーを表示すること。
   it('shows a cancel error when the stop request throws', async () => {
     const task: DaemonSessionMonitorTaskStatus = {
       kind: 'monitor',
@@ -5786,7 +6012,9 @@ describe('ArtifactPanel monitor tab', () => {
   });
 });
 
+// 【補足】シェルタスクタブの検証。
 describe('ArtifactPanel shell tab', () => {
+  // 【補足】シェルタスクの詳細を専用タブに表示すること。
   it('shows shell task details in a dedicated right-panel tab', () => {
     const task: DaemonSessionShellTaskStatus = {
       kind: 'shell',
@@ -5826,7 +6054,9 @@ describe('ArtifactPanel shell tab', () => {
   });
 });
 
+// 【補足】全画面切り替えボタンと、daemon 接続状態（DaemonAvailability）に応じた再接続表示の検証。
 describe('ArtifactPanel fullscreen toggle', () => {
+  // 【補足】監視タブ 1 件のパネルを、全画面状態・表示形態（docked/drawer）・接続状態を指定して描画するヘルパー。
   function renderPanel(props: {
     fullscreen?: boolean;
     onToggleFullscreen?: () => void;
@@ -5882,6 +6112,7 @@ describe('ArtifactPanel fullscreen toggle', () => {
     return container;
   }
 
+  // 【補足】docked/drawer いずれでも、接続不可・認証必要のときの再接続操作がパネル内に収まること。
   it.each([
     ['docked', 'unavailable'],
     ['drawer', 'unavailable'],
@@ -5935,6 +6166,7 @@ describe('ArtifactPanel fullscreen toggle', () => {
     },
   );
 
+  // 【補足】全画面トグルを表示し、クリックを通知すること。
   it('shows a fullscreen toggle and reports clicks', () => {
     const onToggleFullscreen = vi.fn();
     const container = renderPanel({ onToggleFullscreen });
@@ -5950,6 +6182,7 @@ describe('ArtifactPanel fullscreen toggle', () => {
     expect(onToggleFullscreen).toHaveBeenCalledTimes(1);
   });
 
+  // 【補足】全画面時はパネルを全幅表示にし、トグルの表示を切り替えること。
   it('marks the panel full-bleed and flips the toggle when fullscreen', () => {
     const container = renderPanel({
       fullscreen: true,
@@ -5965,6 +6198,7 @@ describe('ArtifactPanel fullscreen toggle', () => {
     expect(toggle?.querySelector('.lucide-shrink')).not.toBeNull();
   });
 
+  // 【補足】全画面に対応しない（onToggleFullscreen が無い）ならトグルを出さないこと。
   it('omits the toggle when fullscreen is unsupported', () => {
     const container = renderPanel({});
     expect(
@@ -5976,7 +6210,9 @@ describe('ArtifactPanel fullscreen toggle', () => {
   });
 });
 
+// 【補足】画像プレビュータブの検証。
 describe('ArtifactPanel image preview tabs', () => {
+  // 【補足】画像ごとに 1 タブを作り、アクティブな画像を表示すること。
   it('renders one preview tab per image and shows the active image', () => {
     const container = document.createElement('div');
     document.body.appendChild(container);
@@ -6032,7 +6268,12 @@ describe('ArtifactPanel image preview tabs', () => {
   });
 });
 
+// 【補足】ワークスペース上の文書成果物（HTML/Markdown/テキスト等）のプレビュー検証。1 MiB を境にした
+// 「大きい文書はソース表示を既定にする」ゲート、エクスポート文書プレビュー（外部レンダラーの取得と SRI 検証）、
+// 読み込み範囲の上限、失敗時の表示などを確認する。
 describe('ArtifactPanel workspace artifact previews', () => {
+  // 【補足】1 MiB ちょうどの前後（-1/0/+1 バイト）で HTML/Markdown のプレビューとソース切り替えが正しく働くこと。
+  // マルチバイト文字（'中' は UTF-8 で 3 バイト）で埋めて、文字数ではなくバイト数で判定していることも確かめる。
   it.each([
     ['html', 'en', -1, false],
     ['html', 'en', 0, false],
@@ -6155,10 +6396,12 @@ describe('ArtifactPanel workspace artifact previews', () => {
     },
   );
 
+  // 【補足】上の境界マトリクスで張った DOMParser のスパイが解除されていること（afterEach の restoreAllMocks が効いている確認）。
   it('restores the DOMParser spy after the boundary matrix', () => {
     expect(vi.isMockFunction(DOMParser.prototype.parseFromString)).toBe(false);
   });
 
+  // 【補足】エクスポートプレビューの読み込み中表示が言語設定（zh-CN）でローカライズされること。
   it('localizes the export preview loading placeholder', async () => {
     vi.stubGlobal('__WEB_SHELL_VERSION__', '0.23.4');
     const base = 'https://unpkg.com/@qwen-code/qwen-code@0.23.4/';
@@ -6175,6 +6418,7 @@ describe('ArtifactPanel workspace artifact previews', () => {
       truncated: false,
     });
     // The renderer fetch never settles, so the placeholder stays on screen.
+    // レンダラーの取得（fetch）が決して完了しないので、プレースホルダーが表示され続ける。
     vi.stubGlobal(
       'fetch',
       vi.fn(() => new Promise(() => {})),
@@ -6211,6 +6455,7 @@ describe('ArtifactPanel workspace artifact previews', () => {
     expect(container.textContent).not.toContain('Loading preview...');
   });
 
+  // 【補足】エクスポートプレビューの失敗を表示し、読み込み中のまま止まらないこと。
   it('surfaces a failed export preview instead of loading forever', async () => {
     vi.stubGlobal('__WEB_SHELL_VERSION__', '0.23.4');
     const base = 'https://unpkg.com/@qwen-code/qwen-code@0.23.4/';
@@ -6228,6 +6473,10 @@ describe('ArtifactPanel workspace artifact previews', () => {
     });
     // An SRI mismatch rejects the renderer fetch; the panel must surface that
     // failure rather than leaving the placeholder up forever.
+    //
+    // 日本語
+    // SRI（Subresource Integrity）の不一致でレンダラーの取得が拒否される。パネルはその失敗を表示し、
+    // プレースホルダーを出したままにしてはならない。
     vi.stubGlobal(
       'fetch',
       vi.fn().mockRejectedValue(new TypeError('Integrity mismatch')),
@@ -6262,6 +6511,7 @@ describe('ArtifactPanel workspace artifact previews', () => {
     expect(container.textContent).not.toContain('Loading preview...');
   });
 
+  // 【補足】ソース⇔描画の切り替えで、一度構築したエクスポートプレビューを再利用すること（再取得しない）。
   it('reuses the built export preview when toggling between source and rendered views', async () => {
     vi.stubGlobal('__WEB_SHELL_VERSION__', '0.23.4');
     const base = 'https://unpkg.com/@qwen-code/qwen-code@0.23.4/';
@@ -6313,6 +6563,9 @@ describe('ArtifactPanel workspace artifact previews', () => {
     };
     // Large documents open in source view; nothing is fetched until the user
     // asks for the rendered preview.
+    //
+    // 日本語
+    // 大きな文書はソース表示で開く。ユーザーが描画プレビューを求めるまで何も取得しない。
     expect(container.querySelector('.cm-editor')).not.toBeNull();
     expect(fetchMock).not.toHaveBeenCalled();
 
@@ -6329,14 +6582,20 @@ describe('ArtifactPanel workspace artifact previews', () => {
     await flushPreview();
     expect(container.querySelector('iframe')).not.toBeNull();
     // The remount must not re-fetch and re-encode the renderer assets.
+    // 再マウントでレンダラーの資産を再取得・再エンコードしてはならない。
     expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 
+  // 【補足】サイズ不明時に、1 MiB ゲートが内容を Blob にコピーせず判定すること（メモリ節約）。Blob を差し替えて呼び出しを監視する。
   it('gates a large preview without copying the content into a Blob when no size is known', async () => {
     const content = `<h1>Large document</h1>\n<!--${'中'.repeat(400_000)}-->`;
     // The stat never resolves, so neither the reader's sizeBytes nor a
     // catalog size is available: the 1 MiB gate must measure the seeded
     // preview content without allocating a Blob copy of it.
+    //
+    // 日本語
+    // stat が決して解決しないので、リーダーの sizeBytes もカタログのサイズも得られない。
+    // 1 MiB ゲートは、事前に渡されたプレビュー内容を Blob にコピーせずに計測しなければならない。
     mockWorkspaceActions.stat.mockReturnValue(new Promise(() => {}));
     const blobSpy = vi.fn();
     const OriginalBlob = globalThis.Blob;
@@ -6399,6 +6658,7 @@ describe('ArtifactPanel workspace artifact previews', () => {
     await flush();
 
     // The gate decided from the seeded content alone: source view first.
+    // ゲートは事前に渡された内容だけで判定した: まずソース表示になる。
     expect(container.textContent).toContain(
       'File is large. Source is shown by default.',
     );
@@ -6409,10 +6669,14 @@ describe('ArtifactPanel workspace artifact previews', () => {
     ).toBe(false);
   });
 
+  // 【補足】成果物カタログの sizeBytes があれば、ファイルを読む前にそれで大きさを判定すること。
   it('uses the catalog sizeBytes for the large-document gate before the file is read', async () => {
     const content = '<h1>Small export</h1>';
     // The stat never resolves, so only the catalog sizeBytes threaded from
     // the artifact detail can drive the 1 MiB gate.
+    //
+    // 日本語
+    // stat が決して解決しないので、成果物詳細から渡されたカタログの sizeBytes だけが 1 MiB ゲートを決められる。
     mockWorkspaceActions.stat.mockReturnValue(new Promise(() => {}));
     const container = document.createElement('div');
     document.body.appendChild(container);
@@ -6466,11 +6730,15 @@ describe('ArtifactPanel workspace artifact previews', () => {
 
     // Tiny content, large catalog size: the gate proves the threaded
     // sizeBytes won over measuring the content.
+    //
+    // 日本語
+    // 内容は小さいがカタログ上のサイズは大きい: ゲートが内容の計測より渡された sizeBytes を優先したことを示す。
     expect(container.textContent).toContain(
       'File is large. Source is shown by default.',
     );
   });
 
+  // 【補足】secondary ワークスペースのファイルを、上限付きの読み込み範囲（window）で読むこと。
   it('reads a secondary-workspace file through the capped preview window', async () => {
     mockSecondaryWorkspaceActions.fileStat.mockResolvedValue({
       type: 'file',
@@ -6513,6 +6781,7 @@ describe('ArtifactPanel workspace artifact previews', () => {
     ).toHaveBeenCalledWith('report.json', { maxBytes: 256 * 1024 });
   });
 
+  // 【補足】charset 付きの Markdown/HTML MIME タイプを文書として分類してプレビューすること。
   it.each([
     {
       label: 'Markdown',
@@ -6579,6 +6848,7 @@ describe('ArtifactPanel workspace artifact previews', () => {
     }
   });
 
+  // 【補足】テキスト読み込みが続きのカーソル無しで切り詰められた場合、バイト読み込みで全体を取得すること。
   it('loads the complete bytes when a text read is truncated without a cursor', async () => {
     vi.stubGlobal('Blob', NodeBlob);
     const content =
@@ -6645,6 +6915,7 @@ describe('ArtifactPanel workspace artifact previews', () => {
     );
   });
 
+  // 【補足】html/md/txt の読み込みが失敗したら読み込み中表示をやめること。
   it.each(['html', 'md', 'txt'])(
     'stops showing loading when a %s file read fails',
     async (extension) => {
@@ -6683,6 +6954,7 @@ describe('ArtifactPanel workspace artifact previews', () => {
     },
   );
 
+  // 【補足】既存のダウンロードサイズ上限を超えるフルプレビューは拒否すること。
   it('rejects a full preview above the existing download size ceiling', async () => {
     mockWorkspaceActions.stat.mockResolvedValue({
       type: 'file',
@@ -6727,6 +6999,7 @@ describe('ArtifactPanel workspace artifact previews', () => {
     expect(container.textContent).not.toMatch(/Loading (?:preview|file)/);
   });
 
+  // 【補足】document 種別の成果物はダウンロード専用とし、プレビューしないこと。
   it('renders a document artifact as download-only and does not preview it', async () => {
     mockWorkspaceActions.stat.mockResolvedValue({
       type: 'file',
@@ -6766,6 +7039,7 @@ describe('ArtifactPanel workspace artifact previews', () => {
     expect(mockWorkspaceActions.readWorkspaceFile).not.toHaveBeenCalled();
   });
 
+  // 【補足】missing の document 成果物は状態を表示し、ダウンロードを無効にすること。
   it('shows status and disables download for a missing document artifact', async () => {
     const container = document.createElement('div');
     document.body.appendChild(container);
@@ -6802,6 +7076,7 @@ describe('ArtifactPanel workspace artifact previews', () => {
     expect(mockWorkspaceActions.readWorkspaceFile).not.toHaveBeenCalled();
   });
 
+  // 【補足】stat がディレクトリを示すときはバイトを読まないこと。
   it('does not read workspace bytes when stat says the path is a directory', async () => {
     mockWorkspaceActions.stat.mockResolvedValue({
       type: 'directory',
@@ -6837,6 +7112,8 @@ describe('ArtifactPanel workspace artifact previews', () => {
   });
 });
 
+// 【補足】軌跡（trajectory。エージェントの実行履歴ビュー）への入口の検証。ホストが items に 'trajectory' を含め、
+// かつ onOpenTrajectory を渡した場合だけ入口を出す。
 describe('ArtifactPanel trajectory entry', () => {
   function renderPanel(props: {
     items?: readonly WebShellRightPanelItem[];
@@ -6881,18 +7158,24 @@ describe('ArtifactPanel trajectory entry', () => {
       '[data-testid="right-panel-open-trajectory"]',
     );
 
+  // 【補足】ホストが求めていなければ入口を出さないこと。
   it('stays hidden for a host that did not ask for it', () => {
     // The default item set is unchanged by this feature, so a shell that
     // never mentions the trajectory looks exactly as it did before.
+    //
+    // 日本語
+    // 既定の項目セットはこの機能で変わらないので、trajectory に触れないシェルの見た目は以前とまったく同じになる。
     const container = renderPanel({ onOpenTrajectory: () => {} });
     expect(entry(container)).toBeNull();
   });
 
+  // 【補足】開くためのハンドラが無ければ入口を出さないこと。
   it('stays hidden when the host has no handler to open it with', () => {
     const container = renderPanel({ items: ['trajectory'] });
     expect(entry(container)).toBeNull();
   });
 
+  // 【補足】空状態から trajectory を開けること。
   it('opens the trajectory from the empty state', () => {
     const onOpenTrajectory = vi.fn();
     const container = renderPanel({ items: ['trajectory'], onOpenTrajectory });
@@ -6902,6 +7185,7 @@ describe('ArtifactPanel trajectory entry', () => {
     expect(onOpenTrajectory).toHaveBeenCalledTimes(1);
   });
 
+  // 【補足】そのセッションの trajectory タブが既にあれば入口を消すこと。
   it('drops the entry once the session already has a trajectory tab', () => {
     const container = renderPanel({
       items: ['trajectory'],
@@ -6920,6 +7204,7 @@ describe('ArtifactPanel trajectory entry', () => {
     expect(entry(container)).toBeNull();
   });
 
+  // 【補足】開いているタブが別セッションのものなら入口を残すこと。
   it('keeps the entry when the open tab belongs to another session', () => {
     // Tabs outlive the session they were opened for — split view opens one per
     // pane, and a restored tab keeps its own. Hiding this session's entry
@@ -6928,6 +7213,14 @@ describe('ArtifactPanel trajectory entry', () => {
     // The trajectory is the only item this host lists, so the add menu's
     // trigger stands in for the item inside it: Radix does not render the
     // content until it is opened.
+    //
+    // 日本語
+    // タブは開いた元のセッションより長く残る — 分割表示ではペインごとに 1 つ開き、復元されたタブは自分の
+    // セッションを保持する。他セッションのタブが開いているからといってこのセッションの入口を隠すと、
+    // 開く手段がまったく無くなる。
+    //
+    // このホストが列挙する項目は trajectory だけなので、追加メニューのトリガーをメニュー内の項目の代わりに
+    // 検査する: Radix はメニューを開くまで中身を描画しないため。
     const otherSessionTab: ArtifactPanelTab = {
       id: 'trajectory:s-1',
       kind: 'trajectory',
@@ -6956,6 +7249,7 @@ describe('ArtifactPanel trajectory entry', () => {
     expect(addButton(own)).toBeNull();
   });
 
+  // 【補足】trajectory タブの本体を描画すること。
   it('renders the trajectory tab body', () => {
     const container = renderPanel({
       items: ['trajectory'],
@@ -6976,7 +7270,11 @@ describe('ArtifactPanel trajectory entry', () => {
   });
 });
 
+// 【補足】PDF / DOCX などバイナリ文書のプレビュー検証。beforeEach で docx-preview のレンダラー、Blob（Node 実装）、
+// createObjectURL/revokeObjectURL をスタブし、ワークスペースから PDF バイトを返すよう設定する。
+// この describe の末尾付近には、セッション単位のスケジュール済みタスク停止のテストも置かれている。
 describe('ArtifactPanel binary document previews', () => {
+  // 【補足】bytes は PDF ヘッダーだけのダミー PDF。pdfArtifact は PDF 成果物を作り、mountPdf は描画先を用意する。
   const bytes = Buffer.from('%PDF-1.7');
   function pdfArtifact(patch: Partial<DaemonSessionArtifact> = {}) {
     return {
@@ -7022,6 +7320,7 @@ describe('ArtifactPanel binary document previews', () => {
     });
   });
 
+  // 【補足】種別やメタデータが異なっても、PDF 拡張子の成果物をバイナリとして読み込むこと。
   it.each([
     {
       kind: 'document',
@@ -7049,6 +7348,7 @@ describe('ArtifactPanel binary document previews', () => {
     expect(Buffer.from(await blob.arrayBuffer())).toEqual(bytes);
   });
 
+  // 【補足】大きな PDF は要求されるまでネイティブビューアーに読み込まないこと（先に範囲プレビューを表示）。
   it('only loads a large PDF into the native viewer after it is requested', async () => {
     const sizeBytes = 4 * 1024 * 1024;
     const fixture = Buffer.alloc(sizeBytes);
@@ -7121,6 +7421,7 @@ describe('ArtifactPanel binary document previews', () => {
     expect(mockWorkspaceActions.readFileBytes).toHaveBeenCalledTimes(16);
   });
 
+  // 【補足】missing/expired の PDF は読まないこと。
   it.each(['missing', 'expired'])(
     'does not read a %s PDF artifact',
     async (status) => {
@@ -7134,6 +7435,7 @@ describe('ArtifactPanel binary document previews', () => {
     },
   );
 
+  // 【補足】missing/expired の DOCX も読まないこと。
   it.each(['missing', 'expired'])(
     'does not read a %s DOCX artifact',
     async (status) => {
@@ -7157,6 +7459,7 @@ describe('ArtifactPanel binary document previews', () => {
     },
   );
 
+  // 【補足】読み込み失敗を再試行でき、バージョン変更時とアンマウント時に blob URL を解放すること。
   it('retries a failed read and releases URLs on version changes and unmount', async () => {
     mockWorkspaceActions.readFileBytes.mockRejectedValueOnce(
       new Error('Read failed'),
@@ -7187,6 +7490,7 @@ describe('ArtifactPanel binary document previews', () => {
     expect(URL.revokeObjectURL).toHaveBeenCalledTimes(2);
   });
 
+  // 【補足】アンマウント後に届いた PDF 読み込み結果は無視すること。
   it('ignores a pending PDF read after unmount', async () => {
     let finish!: (value: {
       contentBase64: string;
@@ -7214,6 +7518,7 @@ describe('ArtifactPanel binary document previews', () => {
     expect(URL.createObjectURL).not.toHaveBeenCalled();
   });
 
+  // 【補足】PDF/DOCX の読み込みが選択されたワークスペースだけを使うこと。
   it.each(['PDF', 'DOCX'])(
     'uses only the selected workspace for a %s read',
     async (extension) => {
@@ -7263,6 +7568,7 @@ describe('ArtifactPanel binary document previews', () => {
     },
   );
 
+  // 【補足】available/changed の DOCX をバイナリとして読み込むこと。
   it.each(['available', 'changed'])(
     'loads a %s DOCX artifact as binary',
     async (status) => {
@@ -7296,6 +7602,7 @@ describe('ArtifactPanel binary document previews', () => {
     },
   );
 
+  // 【補足】同じパスが別の所有ワークスペースに移ったら、保留中の DOCX 読み込みを置き換えること。
   it('replaces a pending DOCX read when the same path moves to another workspace owner', async () => {
     let finish!: (value: {
       contentBase64: string;
@@ -7370,6 +7677,7 @@ describe('ArtifactPanel binary document previews', () => {
     expect(mockDocxRender).toHaveBeenCalledTimes(1);
   });
 
+  // 【補足】ネイティブ PDF ビューアーが無い環境（pdfViewerEnabled: false）でも PDF をダウンロードできること。
   it('keeps PDF bytes downloadable when the native viewer is unavailable', async () => {
     vi.stubGlobal('navigator', { pdfViewerEnabled: false });
     const { root, container } = mountPdf();
@@ -7381,6 +7689,8 @@ describe('ArtifactPanel binary document previews', () => {
     expect(download?.download).toBe('Report.PDF');
   });
 
+  // 【補足】ここからはセッション単位のスケジュール済みタスク停止のテスト（PDF とは無関係だがこの describe に置かれている）。
+  // 一時停止中でも生きているセッションタスクを停止できること。
   it('allows stopping a paused but live session-scoped scheduled task', async () => {
     const onCancelSessionScheduledTask = vi.fn().mockResolvedValue(true);
     const container = document.createElement('div');
@@ -7475,6 +7785,7 @@ describe('ArtifactPanel binary document previews', () => {
     ).toBeUndefined();
   });
 
+  // 【補足】アクティブなセッションタスクを ArtifactPanel から停止できること。
   it('allows stopping an active session-scoped scheduled task from ArtifactPanel', async () => {
     const onCancelSessionScheduledTask = vi.fn().mockResolvedValue(true);
     const container = document.createElement('div');
@@ -7556,6 +7867,7 @@ describe('ArtifactPanel binary document previews', () => {
     );
   });
 
+  // 【補足】履歴上のタスクに、他セッションのライブスナップショットを流用しないこと。
   it('does not borrow another session live snapshot for a historical task', () => {
     const onCancelSessionScheduledTask = vi.fn();
     const container = document.createElement('div');
@@ -7613,6 +7925,7 @@ describe('ArtifactPanel binary document previews', () => {
     expect(onCancelSessionScheduledTask).not.toHaveBeenCalled();
   });
 
+  // 【補足】セッションタスクのキャンセル失敗を表示し、黙ってスナップショットを出すだけにしないこと。
   it('surfaces a failed session-scoped cancellation instead of a silent snapshot', async () => {
     const onCancelSessionScheduledTask = vi.fn().mockResolvedValue(false);
     const container = document.createElement('div');
@@ -7697,6 +8010,8 @@ describe('ArtifactPanel binary document previews', () => {
   });
 });
 
+// 【補足】タスク説明機能（ヘッダーの「?」でアクティブなタスクについて質問する）の検証。explainTask/onExplainTask/
+// taskExplanation の props に応じて、ボタンの表示と回答のミラー表示が変わる。
 describe('ArtifactPanel task explanation', () => {
   const task: DaemonSessionShellTaskStatus = {
     kind: 'shell',
@@ -7722,6 +8037,7 @@ describe('ArtifactPanel task explanation', () => {
     } | null;
   };
 
+  // 【補足】シェルタスクタブを描画し、props を変えて再描画できる rerender を返すヘルパー。
   function renderExplainPanel(props: ExplainPanelProps) {
     const container = document.createElement('div');
     document.body.appendChild(container);
@@ -7761,6 +8077,7 @@ describe('ArtifactPanel task explanation', () => {
     };
   }
 
+  // 【補足】アクティブなタスクについて質問する「?」をヘッダーに出すこと。
   it('offers a header "?" that asks about the active task', () => {
     const onExplainTask = vi.fn();
     const { container } = renderExplainPanel({ onExplainTask });
@@ -7775,6 +8092,7 @@ describe('ArtifactPanel task explanation', () => {
     expect(onExplainTask).toHaveBeenCalledExactlyOnceWith(task);
   });
 
+  // 【補足】説明可能なタスクが無ければ「?」を出さないこと。
   it('renders no "?" without an explainable task', () => {
     const { container } = renderExplainPanel({
       explainTask: null,
@@ -7785,6 +8103,7 @@ describe('ArtifactPanel task explanation', () => {
     ).toBeNull();
   });
 
+  // 【補足】説明がアクティブなタスクに一致するとき、その場に回答をミラー表示すること。
   it('mirrors the explanation in place when it matches the active task', () => {
     const { container, rerender } = renderExplainPanel({
       onExplainTask: vi.fn(),
@@ -7805,10 +8124,15 @@ describe('ArtifactPanel task explanation', () => {
     );
     expect(block?.textContent).toContain('It runs the dev server.');
     // A button-triggered explanation is not a typed /btw command.
+    // ボタンから起動した説明は、入力された /btw コマンドではない（表示に /btw を含めない）。
     expect(block?.textContent).not.toContain('/btw');
     // The mirror has no focusable surface of its own, so the composer
     // panel's key hints would advertise keys that act on whatever control
     // holds focus (Enter on the header "?" re-asks the question).
+    //
+    // 日本語
+    // ミラー表示自体はフォーカスを受ける要素を持たないので、コンポーザーパネルのキー操作ヒントを出すと、
+    // フォーカス中の別要素に作用するキーを案内してしまう（ヘッダーの「?」上で Enter を押すと質問をやり直す）。
     expect(block?.textContent).not.toContain('Press Space');
 
     rerender({
@@ -7827,6 +8151,7 @@ describe('ArtifactPanel task explanation', () => {
     expect(pendingBlock?.textContent).not.toContain('Ctrl+C');
   });
 
+  // 【補足】別タスクの説明はミラー表示しないこと。
   it('does not mirror an explanation for another task', () => {
     const { container } = renderExplainPanel({
       onExplainTask: vi.fn(),
@@ -7843,6 +8168,7 @@ describe('ArtifactPanel task explanation', () => {
     ).toBeNull();
   });
 
+  // 【補足】新しい質問で置き換わったら、ミラー表示の回答を再マウントすること。
   it('remounts the mirrored answer when a new ask replaces the old one', () => {
     const explanation = (messageId: string) => ({
       messageId,
@@ -7867,6 +8193,7 @@ describe('ArtifactPanel task explanation', () => {
     expect(second).not.toBe(first);
   });
 
+  // 【補足】数 KB の長いラベルは、ヘッダーの aria-label では抜粋にすること。
   it('excerpts a multi-KB label in the header aria label', () => {
     const longTask = {
       ...task,

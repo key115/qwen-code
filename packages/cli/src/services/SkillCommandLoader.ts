@@ -9,7 +9,8 @@
 // - スキル一覧は core の SkillManager.listSkills({ level }) から取得し、設定 skills.disabled 等で絞り込む。
 // - 実行時はスキル本文を LLM 向けに組み立て、`submit_prompt` を返して送信させる（BundledSkillLoader と同じ流れ）。
 // - 呼び出し元: packages/cli/src/ui/hooks/slashCommandProcessor.ts / ui/opentui/slash-dispatch.ts /
-//   nonInteractiveCliCommands.ts。recordAutoSkillCommandUsage() は同じ呼び出し元がコマンド実行後に呼ぶ。
+//   nonInteractiveCliCommands.ts。recordAutoSkillCommandUsage() はコマンド実行後に slashCommandProcessor.ts /
+//   ui/opentui/commands-dispatch.ts / nonInteractiveCliCommands.ts から呼ばれる。
 import type { Config } from '@qwen-code/qwen-code-core';
 import {
   getTurnSkillSnapshot,

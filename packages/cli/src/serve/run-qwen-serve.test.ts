@@ -4,6 +4,16 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: `qwen serve` デーモン本体（packages/cli/src/serve/run-qwen-serve.ts）の
+// 大規模な単体・結合テスト。runQwenServe() で実際に HTTP サーバーを 127.0.0.1 の空きポートに起動し、
+// fetch や生ソケットでルートを叩いて、ブート処理・ワークスペース実行時（runtime）の遅延起動・
+// シャットダウン・TLS・チャネルワーカー・設定永続化・メモリ予算などの振る舞いを検証する。
+// runQwenServe は packages/cli/src/commands/serve.ts（`qwen serve` コマンド）や
+// packages/cli/src/serve/fast-path.ts、managed-local-serve.ts から呼ばれる。
+// ACP ブリッジ（@qwen-code/acp-bridge、子プロセスの qwen エージェントと通信する層）は多くのテストで
+// makeRuntimeBridge() のフェイクに差し替え、実プロセスを起動せずにデーモン側のロジックだけを確かめる。
+// Java の JUnit と違い、vitest の describe/it はネスト可能な関数呼び出しで、vi.mock() は
+// import より前に巻き上げ（hoist）られてモジュール読み込み時に適用される点に注意。
 import * as os from 'node:os';
 import * as path from 'node:path';
 import * as fs from 'node:fs';
@@ -140,6 +150,8 @@ import type { WorkspaceRuntimeProvenance } from './managed-scratch-workspace.js'
 import * as scheduledTaskKeepalive from './scheduled-task-keepalive.js';
 import { createDaemonUpdateRestarter } from './daemon-update-restart.js';
 
+// 【補足】テスト全体で QWEN_RUNTIME_DIR を一時ディレクトリに固定し、開発者の実環境（~/.qwen 等）の
+// 実行時ファイル（PID ファイル、デーモン検出情報など）を汚さないようにする。終了時に元の値へ戻す。
 const originalTestRuntimeDir = process.env['QWEN_RUNTIME_DIR'];
 const isolatedTestRuntimeDir = fs.realpathSync(
   fs.mkdtempSync(path.join(os.tmpdir(), 'qws-run-serve-tests-')),
@@ -151,6 +163,10 @@ afterEach(() => {
   // Unconditional: a test that pins host memory but rejects before its
   // try/finally cleanup would otherwise leak the figure into later
   // memory-budget tests.
+  //
+  // 日本語
+  // 無条件に戻す: ホストのメモリ量を固定したテストが try/finally の後始末より前に reject すると、
+  // その値が後続のメモリ予算（memory-budget）テストへ漏れてしまうため。
   mockTotalMemBytes.value = undefined;
   mockNetworkInterfaces.value = undefined;
 });
@@ -164,6 +180,8 @@ afterAll(() => {
   fs.rmSync(isolatedTestRuntimeDir, { recursive: true, force: true });
 });
 
+// 【補足】フェイクのブリッジが getDaemonStatusSnapshot() で返す既定のステータス。
+// /daemon/status 系のレスポンスや制限値（limits）の検証で基準値として使われる。
 const BASE_BRIDGE_SNAPSHOT: BridgeDaemonStatusSnapshot = {
   limits: {
     maxSessions: 20,
@@ -185,6 +203,10 @@ const BASE_BRIDGE_SNAPSHOT: BridgeDaemonStatusSnapshot = {
   sessions: [],
 };
 
+// 【補足】createBoundChannelDeliveryHandler: エージェントの最終回答などを外部チャネル（DingTalk 等）へ
+// 配送するハンドラー。ブリッジがキャプチャしたワークスペースに固定（bind）され、事前に
+// ChannelDeliveryAuthorizationStore で認可された配送だけをチャネルワーカーへ IPC で渡す。
+// ここでは認可・偽装防止・空回答のスキップ・エラーの秘匿化（サニタイズ）を検証する。
 describe('createBoundChannelDeliveryHandler', () => {
   const info = {
     sessionId: 'session-1',
@@ -195,6 +217,7 @@ describe('createBoundChannelDeliveryHandler', () => {
     promptId: 'prompt-1',
   };
 
+  // 【補足】リクエスト側が workspaceCwd を偽装（/forged）しても、バインド済みの /canonical にだけ配送されることを確認。
   it('routes only to the workspace captured by the bridge', async () => {
     const deliverChannelMessage = vi.fn(async () => ({
       delivered: true as const,
@@ -222,6 +245,8 @@ describe('createBoundChannelDeliveryHandler', () => {
     });
   });
 
+  // 【補足】チャネルワーカーのマネージャーが無い場合に遅延起動せず、channel_worker_unavailable を返すこと、
+  // さらにロガー（warn）自体が例外を投げても結果が壊れないことを確認。
   it('does not lazily start a missing manager and returns a clear failure', async () => {
     const getManager = vi.fn(() => undefined);
     const warn = vi.fn(() => {
@@ -255,6 +280,7 @@ describe('createBoundChannelDeliveryHandler', () => {
     });
   });
 
+  // 【補足】未認可の配送や、認可後に宛先（target.id）を差し替えた配送はワーカー IPC 前に拒否されることを確認。
   it('rejects an unauthorized or changed target before worker IPC', async () => {
     const deliverChannelMessage = vi.fn(async () => ({
       delivered: true as const,
@@ -289,6 +315,7 @@ describe('createBoundChannelDeliveryHandler', () => {
     expect(deliverChannelMessage).toHaveBeenCalledTimes(1);
   });
 
+  // 【補足】空白だけの最終回答は配送をスキップするが、プロンプト用の認可は消費済みになり再利用できないことを確認。
   it('consumes prompt authorization before skipping an empty final', async () => {
     const getManager = vi.fn(() => undefined);
     const authorizations = new ChannelDeliveryAuthorizationStore();
@@ -314,6 +341,8 @@ describe('createBoundChannelDeliveryHandler', () => {
     });
   });
 
+  // 【補足】定期実行（recurring）のスケジュールタスクでは、空回答でも認可が次回発火分へ進み、
+  // 同じ deliveryId の再送は拒否、次の発火（task-1:101）は配送できることを確認。
   it('advances recurring scheduled authorization before skipping an empty final', async () => {
     const deliverChannelMessage = vi.fn(async () => ({
       delivered: true as const,
@@ -358,6 +387,7 @@ describe('createBoundChannelDeliveryHandler', () => {
     ).resolves.toEqual({ status: 'delivered' });
   });
 
+  // 【補足】一回限り（one-shot）のスケジュールタスクは空回答で認可が消費され、後続の発火は拒否されることを確認。
   it('consumes one-shot scheduled authorization before skipping an empty final', async () => {
     const getManager = vi.fn(() => undefined);
     const authorizations = new ChannelDeliveryAuthorizationStore();
@@ -399,6 +429,7 @@ describe('createBoundChannelDeliveryHandler', () => {
     });
   });
 
+  // 【補足】予期しない配送失敗のログ診断文から、ワーカー環境の秘密値・デーモントークン・ユーザー ID が除去されることを確認。
   it('logs a sanitized diagnostic for unexpected delivery failures', async () => {
     vi.stubEnv('CHANNEL_DELIVERY_TEST_API_KEY', 'worker-secret');
     const deliverChannelMessage = vi
@@ -445,6 +476,7 @@ describe('createBoundChannelDeliveryHandler', () => {
     }
   });
 
+  // 【補足】型付きエラー（ChannelDeliveryError）のメッセージも秘匿化され、秘密値の部分文字列（abcd/xyz）すら残らないことを確認。
   it('sanitizes typed delivery failures before returning them', async () => {
     vi.stubEnv('CHANNEL_DELIVERY_TEST_API_KEY', 'abcdworkerxyz');
     const collidingInfo = {
@@ -501,6 +533,7 @@ describe('createBoundChannelDeliveryHandler', () => {
     }
   });
 
+  // 【補足】toString() が例外を投げる異常なエラー値でも、配送結果は channel_delivery_failed として正常に返ることを確認。
   it('keeps diagnostic formatting failures out of the delivery result path', async () => {
     const diagnosticFailure = {
       toString: () => {
@@ -530,10 +563,18 @@ describe('createBoundChannelDeliveryHandler', () => {
   });
 });
 
+// 【補足】ACP ブリッジ（HttpAcpBridge）のフェイクを作るヘルパー。各メソッドは vi.fn() のスタブで、
+// 実際の子プロセス（qwen エージェント）を起動せずにデーモン側の処理だけをテストできる。
+// `as unknown as HttpAcpBridge` は TypeScript の二段キャストで、インターフェースの一部しか実装しない
+// オブジェクトを型チェックを迂回して渡すためのもの（Java の無検査キャストに近い）。
 function makeRuntimeBridge(): HttpAcpBridge {
   return {
     // The fake stands in for production bridges built through
     // `createSpawnChannelFactory`, which carry the forwarding attestation.
+    //
+    // 日本語
+    // このフェイクは `createSpawnChannelFactory` で生成される本番ブリッジの代役であり、
+    // 本番ブリッジは転送の証明（forwarding attestation）を持つため true にしている。
     mandatoryLeaseAttested: true,
     spawnOrAttach: vi.fn(),
     shutdown: vi.fn().mockResolvedValue(undefined),
@@ -561,6 +602,7 @@ function makeRuntimeBridge(): HttpAcpBridge {
   } as unknown as HttpAcpBridge;
 }
 
+// 【補足】ワークスペース実行時のライフサイクル状態（idle / runtimeEpoch 等）を返すメソッドを追加したフェイク。
 function makeLifecycleRuntimeBridge(): HttpAcpBridge {
   return {
     ...makeRuntimeBridge(),
@@ -573,6 +615,9 @@ function makeLifecycleRuntimeBridge(): HttpAcpBridge {
   } as unknown as HttpAcpBridge;
 }
 
+// 【補足】永続化済みのスケジュールタスク（cron）を持つ Conversations（ライブ会話）ワークスペースがある場合、
+// ブート時にその runtime が復元され、startScheduledTaskKeepalive() がそのワークスペースに対して呼ばれることを確認。
+// symlink 経由のホームでも正規化（canonical）パスで扱われることも併せて検証している。
 it('restores the Conversations runtime for a persisted scheduled task', async () => {
   delete process.env['QWEN_RUNTIME_DIR'];
   const tempRoot = fs.realpathSync(
@@ -648,6 +693,10 @@ it('restores the Conversations runtime for a persisted scheduled task', async ()
         // Isolate the Conversations-runtime ownership record from the
         // machine-global ~/.qwen path: a concurrent live owner there
         // (another worker / a developer's qwen serve) would fail this boot.
+        //
+        // 日本語
+        // Conversations runtime の所有者レコードをマシン全体共通の ~/.qwen から隔離する:
+        // そこに同時に生きている所有者（別のワーカーや開発者の qwen serve）がいると、このブートが失敗するため。
         liveDiscoveryStableBaseDir: path.join(tempRoot, 'stable'),
         resolveOnListen: true,
       },
@@ -667,6 +716,8 @@ it('restores the Conversations runtime for a persisted scheduled task', async ()
   }
 });
 
+// 【補足】子プロセス環境変数 QWEN_CODE_PRIVATE_CONVERSATIONS_RUNTIME=1（由来・provenance マーカー）が
+// Conversations runtime のブリッジにだけ付き、他の runtime では明示的に undefined（削除）になることを確認。
 it('marks only the live-conversation bridge with the Conversations provenance env', async () => {
   delete process.env['QWEN_RUNTIME_DIR'];
   const tempRoot = fs.realpathSync(
@@ -759,6 +810,11 @@ it('marks only the live-conversation bridge with the Conversations provenance en
     // the bridge factory (the primary uses the injected bridge). Replacing the
     // provenance ternary with the plain shared overrides leaves it unmarked,
     // which would make the publication gate quarantine the runtime.
+    //
+    // 日本語
+    // このブートでブリッジファクトリ経由で作られる runtime は Conversations runtime だけ
+    // （プライマリは注入されたブリッジを使う）。provenance の三項演算子を単純な共有 overrides に
+    // 置き換えるとマーカーが付かず、公開ゲート（publication gate）がその runtime を隔離（quarantine）してしまう。
     await vi.waitFor(() => {
       expect(
         createBridge.mock.calls.filter(
@@ -778,6 +834,10 @@ it('marks only the live-conversation bridge with the Conversations provenance en
       if (overrides?.[MARKER] === '1') continue;
       // Any other runtime keeps the shared overrides' explicit removal, so its
       // children cannot inherit a marker from the daemon environment.
+      //
+      // 日本語
+      // 他の runtime は共有 overrides による明示的な削除を保つので、
+      // その子プロセスがデーモン自身の環境変数からマーカーを継承することはない。
       expect(overrides).toHaveProperty(MARKER, undefined);
     }
   } finally {
@@ -787,6 +847,10 @@ it('marks only the live-conversation bridge with the Conversations provenance en
   }
 });
 
+// 【補足】it.each は表駆動テスト（JUnit の @ParameterizedTest に相当）。用途（chat/image/voice）ごとに、
+// POST /workspace/auth/provider でプロバイダー（API キー）を再接続しても、保存済みモデル設定
+// （名前・generationConfig・imageOnly 等）が保持されること、replaceExisting 指定時だけ
+// サンプリング設定等がクリアされること、chat 以外では選択中の認証種別・モデルを書き換えないことを確認。
 it.each([
   ['chat', false],
   ['image', false],
@@ -934,6 +998,10 @@ it.each([
   },
 );
 
+// 【補足】fast（高速起動パス）/ full（通常の設定読み込み）の両ブートで、認証用の環境変数の出所
+// （ワークスペース設定 / ワークスペース .env / 親ディレクトリ .env / シェル / ユーザー設定 / ホーム .env）ごとに、
+// DELETE /workspace/models による User スコープのモデル削除が他スコープへ漏れないことを確認。
+// ワークスペース由来の場合はワークスペース側のアクティブモデルが残り、User 側だけ空になる。
 it.each(
   ['fast', 'full'].flatMap((startup) =>
     [
@@ -1096,6 +1164,7 @@ it.each(
   },
 );
 
+// 【補足】Web Shell（ブラウザ UI）の最小限の静的ファイルを作り、resolveWebShellDir() をそこへ向けるヘルパー。
 function writeWebShellFixture(workspaceDir: string): string {
   const shellDir = path.join(workspaceDir, 'web-shell');
   fs.mkdirSync(path.join(shellDir, 'assets'), { recursive: true });
@@ -1107,6 +1176,9 @@ function writeWebShellFixture(workspaceDir: string): string {
   return shellDir;
 }
 
+// 【補足】ワークスペース runtime を「最初の /health まで遅延起動（deferRuntimeUntilFirstHealth）」する設定で
+// デーモンを起動するヘルパー。createAcpSessionBridge をスパイし、生成されたブリッジ数を検証できるよう返す。
+// resolveOnListen: true は、runtime 準備完了を待たずに listen 開始時点で runQwenServe() を解決させる指定。
 async function startDeferredDaemon(
   workspace: string,
   overrides: {
@@ -1156,6 +1228,13 @@ interface AcpUpgradeWireResponse {
  * omit it — a default parameter would swallow an explicit undefined);
  * `onSocket` observes the client socket; `onRequest` observes the outgoing
  * request before it is sent.
+ * 日本語
+ * 生のアップグレード要求を送るプローブ（`ws` クライアントは使わない）: デーモンが /acp の
+ * WebSocket アップグレードに返したステータスと Retry-After ヘッダーで解決する。ソケットが
+ * アップグレードされれば 101、通常のリクエストとして応答されれば HTTP エラーステータスになる。
+ * `authorization` は Bearer ヘッダーを上書きする（null で省略。デフォルト引数だと明示的な
+ * undefined が飲み込まれてしまうため null を使う）。`onSocket` はクライアントソケットを、
+ * `onRequest` は送信前のリクエストを観察するためのコールバック。
  */
 function probeAcpUpgradeWireResponse(
   handle: RunHandle,
@@ -1204,6 +1283,11 @@ function probeAcpUpgradeWireResponse(
  * snapshot read is its first awaited step) so a test can keep the
  * pre-transport park window open deterministically. `bootStarted` resolves
  * once the boot begins; `releaseBoot` lets it proceed.
+ * 日本語
+ * 遅延起動 runtime のブートを buildRuntime の中で止めておく（最初の await がトラスト
+ * ポリシーのスナップショット読み込みなので、そこを差し替える）。これにより、トランスポート確立前の
+ * 待機（park）ウィンドウをテストが決定的に開いたままにできる。`bootStarted` はブート開始時に解決し、
+ * `releaseBoot` を呼ぶとブートが先へ進む。
  */
 function gateDeferredRuntimeBoot(): {
   bootStarted: Promise<void>;
@@ -1229,6 +1313,9 @@ function gateDeferredRuntimeBoot(): {
   return { bootStarted, releaseBoot };
 }
 
+// 【補足】vi.hoisted() で作った値は vi.mock() のファクトリ（import より前に実行される）から参照できる。
+// テストごとに .value を書き換えて、モック内の振る舞い（総メモリ量、ネットワークインターフェース、
+// チャネルワーカーの有効状態など）を切り替えるための共有コンテナ。
 const mockCreateSpawnChannelFactoryOptions = vi.hoisted(
   () => [] as Array<Record<string, unknown>>,
 );
@@ -1250,6 +1337,10 @@ vi.mock('./remote-quickstart.js', async (importOriginal) => {
     await importOriginal<typeof import('./remote-quickstart.js')>();
   // Only the printer is stubbed; the real quickstartPrintMode /
   // tokenQrNoEffectReason must stay, or boot-time callers get undefined.
+  //
+  // 日本語
+  // 差し替えるのは表示関数だけ。本物の quickstartPrintMode / tokenQrNoEffectReason は残す必要がある。
+  // さもないとブート時の呼び出し側が undefined を受け取ってしまう。
   return {
     ...actual,
     printRemoteQuickstart: mockRemoteQuickstart.print,
@@ -1260,6 +1351,10 @@ vi.mock('node:os', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:os')>();
   // Mock both the named and the default export: consumers do
   // `import os from 'node:os'`, which a bare spread would leave unmocked.
+  //
+  // 日本語
+  // 名前付きエクスポートとデフォルトエクスポートの両方をモックする: 利用側は
+  // `import os from 'node:os'` と書いており、単純なスプレッドだけではモックされないまま残るため。
   const totalmem = () => mockTotalMemBytes.value ?? actual.totalmem();
   const networkInterfaces = () =>
     mockNetworkInterfaces.value ?? actual.networkInterfaces();
@@ -1271,6 +1366,7 @@ vi.mock('node:os', async (importOriginal) => {
   };
 });
 
+// 【補足】OS に空きポートを割り当てさせ、すぐ閉じてその番号を返すヘルパー（固定ポート衝突の回避用）。
 async function getFreeLoopbackPort(): Promise<number> {
   const server = createServer();
   await new Promise<void>((resolve, reject) => {
@@ -1284,6 +1380,7 @@ async function getFreeLoopbackPort(): Promise<number> {
   return port;
 }
 
+// 【補足】createSpawnChannelFactory を本物のまま呼びつつ、渡されたオプションを記録して後で検証できるようにする。
 vi.mock('@qwen-code/acp-bridge/spawnChannel', async (importOriginal) => {
   const actual =
     await importOriginal<typeof import('@qwen-code/acp-bridge/spawnChannel')>();
@@ -1307,6 +1404,7 @@ vi.mock('./daemon-update-restart.js', async (importOriginal) => {
   };
 });
 
+// 【補足】チャネルワーカーマネージャーの state().enabled だけを mockChannelWorkerEnabledState で上書き可能にする。
 vi.mock('./channel-worker-manager.js', async (importOriginal) => {
   const actual =
     await importOriginal<typeof import('./channel-worker-manager.js')>();
@@ -1329,6 +1427,10 @@ vi.mock('./channel-worker-manager.js', async (importOriginal) => {
   };
 });
 
+// 【補足】Skill（スキル）の有効/無効設定（settings.json の skills.disabled / skills.enabled）を
+// デーモンが永続化する処理のテスト。createServeApp をスパイして persistDisabledSkills /
+// persistDisabledSkillsBatch 依存関数を取り出し、User（~/.qwen）とワークスペース（.qwen）の両スコープへの
+// 書き込み内容・書き込み回数・ロックの直列化・カタログ（スキル一覧）参照の要否を検証する。
 describe('workspace skill settings persistence', () => {
   let handle: RunHandle | undefined;
   let workspace = '';
@@ -1345,6 +1447,7 @@ describe('workspace skill settings persistence', () => {
     vi.restoreAllMocks();
   });
 
+  // 【補足】ワークスペースステータスに載るスキル 1 件分のフェイクを作るヘルパー。
   const skillStatus = (
     name: string,
     level: ServeWorkspaceSkillStatus['level'],
@@ -1359,6 +1462,7 @@ describe('workspace skill settings persistence', () => {
     ...(extensionName ? { extensionName } : {}),
   });
 
+  // 【補足】一時ワークスペースと一時 QWEN_HOME を作り、各スコープの skills.disabled を書き込むヘルパー。
   const writeSkillSettings = (
     workspaceDisabled: string[],
     userDisabled: string[] = [],
@@ -1383,6 +1487,8 @@ describe('workspace skill settings persistence', () => {
     );
   };
 
+  // 【補足】runQwenServe を起動し、createServeApp に渡された依存（deps）を捕まえて返すヘルパー。
+  // テストはこの deps.persistDisabledSkills* を直接呼んで永続化ロジックを検証する。
   const captureSkillPersistence = async (
     skills: ServeWorkspaceSkillStatus[],
   ) => {
@@ -1417,6 +1523,7 @@ describe('workspace skill settings persistence', () => {
     return deps!;
   };
 
+  // 【補足】User スコープへのバッチ更新が 1 回の書き込みで済み、無関係な設定を保持し、変化が無い場合は書き込まないことを確認。
   it('persists User batches once, preserves unrelated settings, and skips no-op writes', async () => {
     writeSkillSettings(['workspace-only'], ['pdf', 'rust:pdf']);
     const settingsPath = path.join(qwenHome, 'settings.json');
@@ -1474,6 +1581,7 @@ describe('workspace skill settings persistence', () => {
     ).toEqual({ $version: 4, skills: { disabled: ['workspace-only'] } });
   });
 
+  // 【補足】手編集で壊れた Skill リスト（文字列や null 入り配列）を無視し、他のリストを書き換えないことを確認。
   it.each([{ value: 'pdf' }, { value: [null] }])(
     'ignores malformed User Skill lists without rewriting unrelated lists: %j',
     async ({ value }) => {
@@ -1502,6 +1610,7 @@ describe('workspace skill settings persistence', () => {
     },
   );
 
+  // 【補足】Skill の変更が、ui.theme など他のプライマリ User 設定の書き込みと同じロックで直列化されることを確認。
   it('serializes User Skill mutations with other primary User settings writes', async () => {
     writeSkillSettings([]);
     const deps = await captureSkillPersistence([]);
@@ -1535,6 +1644,7 @@ describe('workspace skill settings persistence', () => {
     ).toBeUndefined();
   });
 
+  // 【補足】ワークスペースのカタログ読み込みがブロック中でも、既に開始した User 書き込みは完了できること（デッドロックしないこと）を確認。
   it('finishes a User write while an already-started workspace catalog read is blocked', async () => {
     writeSkillSettings([]);
     let resolveCatalog!: (status: ServeWorkspaceSkillsStatus) => void;
@@ -1593,6 +1703,7 @@ describe('workspace skill settings persistence', () => {
     }
   });
 
+  // 【補足】runtime の世代（generation）が閉じた後の書き込みは、コミット直前のガードで拒否され永続化されないことを確認。
   it('rejects a closed generation at the commit guard without persisting', async () => {
     writeSkillSettings([]);
     const { persistUserSkillsActivation: persist } =
@@ -1615,6 +1726,7 @@ describe('workspace skill settings persistence', () => {
     );
   });
 
+  // 【補足】名前にコロンを含む非拡張スキルでも、拡張名:スキル名と誤解せずカタログ上の識別子を使うことを確認。
   it('uses catalog identity for a non-extension skill whose name contains a colon', async () => {
     writeSkillSettings(['rust:chat', 'chat']);
     const { persistDisabledSkills } = await captureSkillPersistence([
@@ -1633,6 +1745,7 @@ describe('workspace skill settings persistence', () => {
     });
   });
 
+  // 【補足】単発/バッチそれぞれで、カタログの冷えた読み込み（cold read）のスロットル期間内でも、有効化時に識別子解決を再試行することを確認。
   it.each(['single', 'batch'] as const)(
     'retries catalog identity for a %s enable inside the cold-read throttle window',
     async (mode) => {
@@ -1697,6 +1810,7 @@ describe('workspace skill settings persistence', () => {
     },
   );
 
+  // 【補足】無効化（disable）ではカタログを読まない（名前だけで足りる）ことを確認。
   it.each(['single', 'batch'] as const)(
     'does not read the catalog for a %s disable',
     async (mode) => {
@@ -1725,6 +1839,7 @@ describe('workspace skill settings persistence', () => {
     },
   );
 
+  // 【補足】カタログの冷えた読み込み中に設定の書き込みロックを握り続けないことを確認（他の書き込みを止めないため）。
   it('does not hold the settings write lock across a cold catalog read', async () => {
     writeSkillSettings([]);
     const never = new Promise<never>(() => undefined);
@@ -1755,6 +1870,7 @@ describe('workspace skill settings persistence', () => {
     expect(outcome).toBe('written');
   });
 
+  // 【補足】カタログ待ちの有効化より後に来た無効化が、順序を追い越さず後ろに並ぶこと（最終状態が無効になること）を確認。
   it.each(['single', 'batch'] as const)(
     'keeps a later disable behind a %s enable awaiting the catalog',
     async (mode) => {
@@ -1821,6 +1937,7 @@ describe('workspace skill settings persistence', () => {
     },
   );
 
+  // 【補足】新しいカタログ取得が失敗しても、保持している前回のカタログから有効化を解決できることを確認。
   it.each(['single', 'batch'] as const)(
     'resolves a %s enable from the retained catalog when fresh sources fail',
     async (mode) => {
@@ -1887,6 +2004,7 @@ describe('workspace skill settings persistence', () => {
     },
   );
 
+  // 【補足】拡張スキルやカタログに無いスキルについて、旧来の裸の名前（bare name）での無効化エントリを保持することを確認。
   it('preserves the legacy bare-name block for extensions and uncatalogued skills', async () => {
     writeSkillSettings([], ['pdf', 'legacy']);
     const { persistDisabledSkills } = await captureSkillPersistence([
@@ -1907,6 +2025,7 @@ describe('workspace skill settings persistence', () => {
     });
   });
 
+  // 【補足】バッチ有効化が要素の順序に依存せず、かつ User 側のブロックを迂回しないことを確認。
   it('makes a batch enable order-independent without bypassing a user block', async () => {
     writeSkillSettings(['pdf'], ['locked']);
     const { persistDisabledSkillsBatch } = await captureSkillPersistence([
@@ -1964,6 +2083,7 @@ describe('workspace skill settings persistence', () => {
     expect(setValues).not.toHaveBeenCalled();
   });
 
+  // 【補足】多段の別名（alias）チェーンがあっても、収束するまでバッチを再確認することを確認。
   it('rechecks a batch until a multi-step alias chain converges', async () => {
     writeSkillSettings(['y:z', 'z']);
     const { persistDisabledSkillsBatch } = await captureSkillPersistence([
@@ -1990,6 +2110,7 @@ describe('workspace skill settings persistence', () => {
     expect(setValues).toHaveBeenCalledOnce();
   });
 
+  // 【補足】名前の正規化・重複排除・孤立エントリ（orphan）の保持・スコープをまたぐ更新の直列化を総合的に確認。
   it('canonicalizes, deduplicates, preserves orphans, and serializes updates across settings scopes', async () => {
     workspace = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-skill-settings-')),
@@ -2053,6 +2174,11 @@ describe('workspace skill settings persistence', () => {
     // qualified name under either spelling, the workspace entry the same,
     // and a bare defaultDisabled entry is not cancelled by a qualified
     // grant.
+    //
+    // 日本語
+    // 現存するエントリがまだ禁止している許可は、マージ後の設定で結局拒否されるのに成功と報告するのではなく、
+    // 拒否する: 裸の User エントリはどちらの綴りでも修飾名（qualified name）をブロックし、ワークスペース
+    // エントリも同様、また裸の defaultDisabled エントリは修飾名での許可では打ち消されない。
     await expect(
       persistDisabledSkills!(workspace, 'demo:locked-skill', true),
     ).resolves.toEqual({
@@ -2150,6 +2276,10 @@ describe('workspace skill settings persistence', () => {
     // The user-scope entry still blocks the grant under either spelling, so
     // the write is refused and named instead of reported as a success the
     // merged config then denies.
+    //
+    // 日本語
+    // User スコープのエントリがどちらの綴りでも許可をブロックし続けるので、書き込みは拒否され
+    // （名前が示され）、マージ後の設定で拒否されるのに成功と報告されることはない。
     await expect(
       persistDisabledSkills!(workspace, 'locked-skill', true),
     ).resolves.toEqual({
@@ -2168,6 +2298,8 @@ describe('workspace skill settings persistence', () => {
     expect(savedUser.skills.disabled).toEqual(['locked-skill']);
   });
 
+  // 【補足】ワークスペースで強制無効かつ既定無効（default-disabled）のスキルを有効化すると、
+  // skills.disabled からの除去と skills.enabled への追加の両方が発生することを確認。
   it('produces both skills.disabled and skills.enabled changes when enabling a workspace-hard-disabled default-disabled skill', async () => {
     workspace = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-skill-dual-')),
@@ -2259,6 +2391,7 @@ describe('workspace skill settings persistence', () => {
     expect(setValue.mock.calls[0]?.[3]).toBe(toolGuard);
   });
 
+  // 【補足】スコープをまたぐ Skill バッチが、スコープごとに 1 回の設定書き込みで永続化されることを確認。
   it('persists a Skill batch with one settings write across settings scopes', async () => {
     workspace = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-skill-batch-')),
@@ -2456,28 +2589,39 @@ describe('workspace skill settings persistence', () => {
  * the runQwenServe boot path itself stays integration-tested
  * end-to-end via the daemon-process tests in
  * `integration-tests/cli/qwen-serve-routes.test.ts`.
+ * 日本語
+ * #4297 の取り込み 7（deepseek S1、#3262690842 への対応）。`context.fileName` の抽出ロジックを
+ * 固定し、回帰で P2-1 バグ（ワークスペースが `AGENTS.md` などを設定していても init が既定の
+ * `QWEN.md` を書いてしまう）が黙って再発しないようにする。提案で挙げられた 4 つの分岐をここで
+ * 明示的に検証する。runQwenServe のブート経路自体は
+ * `integration-tests/cli/qwen-serve-routes.test.ts` のデーモンプロセステストでエンドツーエンドに検証される。
  */
 describe('extractContextFilename (#4297 fold-in 7 P2-1 helper)', () => {
+  // 【補足】文字列なら前後空白を除去して返すことを確認。
   it('returns a trimmed string when given a non-empty string', () => {
     expect(extractContextFilename('AGENTS.md')).toBe('AGENTS.md');
     expect(extractContextFilename('  CUSTOM.md  ')).toBe('CUSTOM.md');
   });
 
+  // 【補足】空文字・空白のみは undefined（未設定扱い）になることを確認。
   it('returns undefined for empty / whitespace-only strings', () => {
     expect(extractContextFilename('')).toBeUndefined();
     expect(extractContextFilename('   ')).toBeUndefined();
     expect(extractContextFilename('\n\t')).toBeUndefined();
   });
 
+  // 【補足】配列なら最初の有効な文字列を返すことを確認。
   it('returns the first non-empty string when given an array', () => {
     expect(extractContextFilename(['AGENTS.md', 'BACKUP.md'])).toBe(
       'AGENTS.md',
     );
     // Skips empty and whitespace entries to find the first valid name.
+    // 空・空白のみの要素を飛ばして最初の有効な名前を探す。
     expect(extractContextFilename(['', '  ', 'PRIMARY.md', 'OTHER.md'])).toBe(
       'PRIMARY.md',
     );
     // Trims the picked element.
+    // 選ばれた要素はトリムされる。
     expect(extractContextFilename(['  CUSTOM.md  '])).toBe('CUSTOM.md');
   });
 
@@ -2486,6 +2630,9 @@ describe('extractContextFilename (#4297 fold-in 7 P2-1 helper)', () => {
     expect(extractContextFilename(['', '  ', '\n'])).toBeUndefined();
     // Non-string entries are filtered out — when nothing valid remains,
     // the bridge falls back to its own default.
+    //
+    // 日本語
+    // 文字列でない要素は除外される。有効なものが残らなければ、ブリッジは自身の既定値にフォールバックする。
     expect(
       extractContextFilename([null, undefined, 42, { a: 1 }] as unknown[]),
     ).toBeUndefined();
@@ -2495,6 +2642,10 @@ describe('extractContextFilename (#4297 fold-in 7 P2-1 helper)', () => {
     // Hand-edited `settings.json` could land any of these shapes;
     // the helper must NOT coerce (avoids the literal `[object Object]`
     // filename that the previous `String(...)` cast produced).
+    //
+    // 日本語
+    // 手編集の `settings.json` にはこれらのどの形も入りうる。ヘルパーは型を強制変換してはならない
+    // （以前の `String(...)` キャストが生んでいた `[object Object]` というファイル名を避けるため）。
     expect(extractContextFilename(undefined)).toBeUndefined();
     expect(extractContextFilename(null)).toBeUndefined();
     expect(extractContextFilename(42)).toBeUndefined();
@@ -2503,6 +2654,8 @@ describe('extractContextFilename (#4297 fold-in 7 P2-1 helper)', () => {
   });
 });
 
+// 【補足】settings.json のサブセッション同時実行上限（正の整数のみ有効）を読み取るヘルパーのテスト。
+// 不正値は無視して警告し、ランチャー側の既定値を使わせる。
 describe('subSessionConcurrencyCapsFromSettings', () => {
   it('passes through positive integer caps', () => {
     expect(
@@ -2520,6 +2673,10 @@ describe('subSessionConcurrencyCapsFromSettings', () => {
   it('rejects values outside positive integers', () => {
     // Hand-edited settings.json could land any of these; coercing (e.g.
     // accepting 0 or "10") would silently disable or misread a resource cap.
+    //
+    // 日本語
+    // 手編集の settings.json にはこれらのどれも入りうる。型強制（0 や "10" を受け入れる等）をすると、
+    // リソース上限を黙って無効化したり誤読したりしてしまう。
     const onWarning = vi.fn();
     expect(
       subSessionConcurrencyCapsFromSettings(
@@ -2567,6 +2724,7 @@ describe('subSessionConcurrencyCapsFromSettings', () => {
       'maxConcurrentSubSessionsTotal',
     );
     // JSON.stringify keeps the quotes, revealing the value is a string.
+    // JSON.stringify は引用符を残すので、値が文字列であることが警告文から分かる。
     expect(onWarning.mock.calls[0][0]).toContain('"50"');
   });
 
@@ -2577,6 +2735,8 @@ describe('subSessionConcurrencyCapsFromSettings', () => {
   });
 });
 
+// 【補足】settings.json の serve.maxSessions を読むヘルパーのテスト。0 以上の整数と Infinity（無制限）のみ受け付け、
+// ブリッジが拒否するような値は除外して警告する。
 describe('maxSessionsFromSettings', () => {
   it('honors non-negative integers and Infinity', () => {
     expect(maxSessionsFromSettings({ maxSessions: 0 })).toBe(0);
@@ -2605,6 +2765,8 @@ describe('maxSessionsFromSettings', () => {
   });
 });
 
+// 【補足】指定ホスト:ポートへ TCP 接続を試み、成否とエラーコードを返すヘルパー（autoSelectFamily: false で
+// アドレスファミリーの自動切り替えを禁止し、指定アドレスそのものに到達できるかを測る）。
 const dialLoopback = (
   host: string,
   port: number,
@@ -2624,6 +2786,7 @@ const dialLoopback = (
     });
   });
 
+// 【補足】指定オプションで実ソケットを listen させるヘルパー（バインド形状ごとの到達性を実測するため）。
 const listenOn = (options: net.ListenOptions): Promise<net.Server> =>
   new Promise((resolve, reject) => {
     const server = net.createServer((connection) => connection.end());
@@ -2631,13 +2794,18 @@ const listenOn = (options: net.ListenOptions): Promise<net.Server> =>
     server.listen(options, () => resolve(server));
   });
 
+// 【補足】formatChannelWorkerDaemonUrl: デーモンのバインドアドレスから、チャネルワーカー（子プロセス）が
+// 接続し直す（dial back）ための URL を作る関数のテスト。ワイルドカード（0.0.0.0 や ::）にバインドした場合、
+// ワーカーはそのアドレスへは接続できないので、ホストに実在するループバック（127.0.0.1 / [::1]）へ書き換える。
 describe('formatChannelWorkerDaemonUrl', () => {
+  // 【補足】IPv4 ワイルドカード 0.0.0.0 は 127.0.0.1 へ書き換えられることを確認。
   it('uses IPv4 loopback for the IPv4 wildcard bind', () => {
     expect(formatChannelWorkerDaemonUrl('0.0.0.0', 4170)).toBe(
       'http://127.0.0.1:4170',
     );
   });
 
+  // 【補足】'0' や '0.0' のような省略表記も正規化してから IPv4 ループバックを選ぶことを確認。
   it.each(['0', '0.0'])(
     'canonicalizes IPv4 wildcard spelling %j before choosing loopback',
     (host) => {
@@ -2651,6 +2819,13 @@ describe('formatChannelWorkerDaemonUrl', () => {
   // ASSIGNS — `[::1]` when the host carries it (an IPv4-less host has no
   // other loopback). Node keeps the bound socket dual-stack (libuv pins
   // IPV6_V6ONLY=0), so the `net.ipv6.bindv6only` sysctl never changes this.
+  //
+  // 日本語
+  // R7-7: IPv6 ワイルドカードの接続先ループバックは、ホストが実際に割り当てているものに従う —
+  // ホストが `[::1]` を持っていればそれを使う（IPv4 を持たないホストには他にループバックが無い）。
+  // Node はバインドしたソケットをデュアルスタックに保つ（libuv が IPV6_V6ONLY=0 に固定する）ので、
+  // `net.ipv6.bindv6only` sysctl がこれを変えることはない。
+  // 【補足】ホストが ::1 を持つ場合、IPv6 ワイルドカードは [::1] へ書き換えられることを確認（第 4 引数 true = ::1 あり）。
   it.each(['::', '[::]'])(
     'uses IPv6 loopback for the IPv6 wildcard host %j when the host assigns ::1',
     (host) => {
@@ -2665,6 +2840,13 @@ describe('formatChannelWorkerDaemonUrl', () => {
   // reaches the dual-stack socket only through `127.0.0.1` — the old
   // spelling-based `[::1]` dialled an address nothing owned there, and the
   // first worker's `fetch failed` exited the daemon.
+  //
+  // 日本語
+  // R7-7 のもう半分（#9406）: `::` にバインドしつつループバックに `::1` が無いホスト
+  // （例: `net.ipv6.conf.lo.disable_ipv6=1`）では、デュアルスタックソケットへは `127.0.0.1` 経由でしか届かない。
+  // 以前の綴りベースの `[::1]` は、そこで誰も持っていないアドレスに接続しており、
+  // 最初のワーカーの `fetch failed` でデーモンが終了していた。
+  // 【補足】::1 が無いホストでは IPv6 ワイルドカードでも 127.0.0.1 へフォールバックすることを確認。
   it.each(['::', '[::]'])(
     'falls back to IPv4 loopback for the IPv6 wildcard host %j when the host carries no ::1',
     (host) => {
@@ -2677,6 +2859,11 @@ describe('formatChannelWorkerDaemonUrl', () => {
   // R10-1's empty-hostname mapping is gone together with its branch: an
   // empty --hostname is refused at boot as operator error before any
   // listener exists, so no worker URL can ever be formatted for it.
+  //
+  // 日本語
+  // R10-1 の空ホスト名マッピングは、その分岐ごと削除済み: 空の --hostname はリスナーが存在する前に
+  // ブート時の操作ミスとして拒否されるので、それに対するワーカー URL が作られることはない。
+  // 【補足】IPv6 ワイルドカードの様々な綴り（::0、0::0、展開形など）も正規化されて [::1] になることを確認。
   it.each(['::0', '0::0', '[::0]', '0:0:0:0:0:0:0:0'])(
     'canonicalizes IPv6 wildcard spelling %j before choosing loopback',
     (host) => {
@@ -2694,6 +2881,15 @@ describe('formatChannelWorkerDaemonUrl', () => {
   // mapping is v4 loopback, NOT `[::1]`: measured against such a bind,
   // `dial 127.0.0.1` -> ok while `dial ::1` -> ECONNREFUSED even though
   // the socket reports family IPv6.
+  //
+  // 日本語
+  // R14-2: v4 ワイルドカードの IPv4 射影（IPv4-mapped）表記は `::ffff:0:0` に正規化される
+  // （WHATWG URL は `[::ffff:0.0.0.0]` をドット区切り部分を落としてシリアライズする）ため、上のどちらの
+  // ワイルドカード分岐にも一致せず、生のリテラルへ素通りしていた。それを
+  // `assertChannelWorkerDaemonUrlIsLocal` が拒否していたが、Node はこれを有効なワイルドカードとしてバインドする。
+  // マッピング先は `[::1]` ではなく v4 ループバック: そのようなバインドに対して実測すると、
+  // ソケットのファミリーは IPv6 と報告されるのに `dial 127.0.0.1` -> 成功、`dial ::1` -> ECONNREFUSED となる。
+  // 【補足】IPv4 射影ワイルドカードの各表記が、http/https どちらでも 127.0.0.1 へ書き換えられることを確認。
   it.each([
     '::ffff:0.0.0.0',
     '::ffff:0:0',
@@ -2718,6 +2914,15 @@ describe('formatChannelWorkerDaemonUrl', () => {
   // arm: the daemon listens via `server.listen(port, host)`, and libuv pins
   // IPV6_V6ONLY=0 unless `ipv6Only` is requested, so the product never binds
   // a v6-only wildcard socket (`net.ipv6.bindv6only` cannot change that).
+  //
+  // 日本語
+  // 上のマッピングの「正解判定（oracle）」: バインド形状ごとに実ソケットを作り、ワーカーに実際に渡される
+  // アドレスへ接続する。認定処理はホストのインターフェース表を読むので、選ばれたループバックは必ず
+  // 割り当て済みであり、バインド自体が成功するすべてのホストで接続も成功しなければならない —
+  // `::` にバインドできるのに `::1` を持たないランナー（以前の綴りベースのマッピングが誤っていた唯一の状態、#9406）も含む。
+  // v6 専用（v6-only）のケースは無い: デーモンは `server.listen(port, host)` で listen し、libuv は
+  // `ipv6Only` を要求されない限り IPV6_V6ONLY=0 に固定するので、製品が v6 専用ワイルドカードソケットを
+  // バインドすることはない（`net.ipv6.bindv6only` でも変わらない）。
   it('hands workers a loopback address the bound socket really answers', async () => {
     for (const [bind, listenOptions] of [
       ['::', { host: '::', port: 0 }],
@@ -2725,6 +2930,10 @@ describe('formatChannelWorkerDaemonUrl', () => {
       // R14-2: the v4-mapped wildcard binds a WORKING wildcard that serves
       // v4 loopback only — measured here through the same dial the workers
       // use; mutating the mapping to `[::1]` reddens this arm.
+      //
+      // 日本語
+      // R14-2: v4 射影ワイルドカードは v4 ループバックだけに応答する「動作する」ワイルドカードとしてバインドされる —
+      // ここではワーカーと同じ接続方法で実測しており、マッピングを `[::1]` に変える変異を入れるとこのケースが失敗する。
       ['::ffff:0.0.0.0', { host: '::ffff:0.0.0.0', port: 0 }],
     ] as const) {
       let server: net.Server;
@@ -2732,6 +2941,7 @@ describe('formatChannelWorkerDaemonUrl', () => {
         server = await listenOn(listenOptions);
       } catch {
         // No AF_INET6 (or no AF_INET) on this runner: nothing to measure.
+        // このランナーには AF_INET6（または AF_INET）が無い: 測定対象が無いのでスキップ。
         continue;
       }
       try {
@@ -2740,6 +2950,7 @@ describe('formatChannelWorkerDaemonUrl', () => {
           formatChannelWorkerDaemonUrl(bind, addr.port, false),
         );
         // URL keeps IPv6 literals bracketed; net.connect wants them bare.
+        // URL は IPv6 リテラルを角括弧付きで保持するが、net.connect は括弧なしを要求する。
         const dialHost = certified.hostname.replace(/^\[|\]$/g, '');
         const dial = await dialLoopback(dialHost, addr.port);
         expect({
@@ -2757,10 +2968,12 @@ describe('formatChannelWorkerDaemonUrl', () => {
     }
   });
 
+  // 【補足】具体的な IPv6 アドレスは URL 用に角括弧で囲まれることを確認。
   it('formats concrete IPv6 hosts for URLs', () => {
     expect(formatChannelWorkerDaemonUrl('::1', 4170)).toBe('http://[::1]:4170');
   });
 
+  // 【補足】127/8 の具体的なループバック（127.0.0.2 等）はそのまま保持され、ローカル判定も通ることを確認。
   it('preserves and accepts concrete IPv4 loopback hosts in 127/8', () => {
     expect(formatChannelWorkerDaemonUrl('127.0.0.2', 4170)).toBe(
       'http://127.0.0.2:4170',
@@ -2768,6 +2981,7 @@ describe('formatChannelWorkerDaemonUrl', () => {
     expect(isLoopbackBind('127.0.0.2')).toBe(true);
   });
 
+  // 【補足】デーモンが TLS で提供している場合は https スキームになることを確認。
   it('uses https when the daemon serves TLS', () => {
     expect(formatChannelWorkerDaemonUrl('0.0.0.0', 4170, true)).toBe(
       'https://127.0.0.1:4170',
@@ -2778,10 +2992,17 @@ describe('formatChannelWorkerDaemonUrl', () => {
   });
 });
 
+// 【補足】assertChannelWorkerDaemonUrlIsLocal: ワーカーに渡す URL が「このホスト自身が応答できるローカルアドレス」
+// であることをブート時に保証するガード。デーモントークン付きの通信を外部ホストへ送らないための安全装置。
 describe('assertChannelWorkerDaemonUrlIsLocal', () => {
+  // 【補足】ループバックや、ワイルドカードから書き換えた URL は受け入れられることを確認。
   it('accepts loopback and wildcard-rewritten worker URLs', () => {
     // No empty-host arm: boot refuses an empty --hostname before any listener
     // or worker URL exists, so the certifier never sees one.
+    //
+    // 日本語
+    // 空ホストのケースは無い: ブートはリスナーやワーカー URL ができる前に空の --hostname を拒否するので、
+    // 認定処理（certifier）が空ホストを見ることはない。
     for (const host of [
       '0',
       '0.0',
@@ -2806,11 +3027,13 @@ describe('assertChannelWorkerDaemonUrlIsLocal', () => {
     }
   });
 
+  // 【補足】このホスト自身のインターフェース上の具体的なアドレスへのバインドは受け入れられることを確認。
   it("accepts a concrete bind on one of this host's own interfaces", () => {
     const ownAddress = Object.values(os.networkInterfaces())
       .flatMap((entries) => entries ?? [])
       .find((entry) => entry.family === 'IPv4' && !entry.internal)?.address;
     // A machine with no non-loopback IPv4 interface cannot exercise this.
+    // ループバック以外の IPv4 インターフェースを持たないマシンではこのケースを検証できない。
     if (!ownAddress) return;
     expect(() =>
       assertChannelWorkerDaemonUrlIsLocal(
@@ -2820,6 +3043,7 @@ describe('assertChannelWorkerDaemonUrlIsLocal', () => {
     ).not.toThrow();
   });
 
+  // 【補足】このホストが応答できないアドレスは、ホスト名を含むエラーで拒否されることを確認。
   it('refuses a bind this host cannot answer, naming the hostname', () => {
     expect(() =>
       assertChannelWorkerDaemonUrlIsLocal(
@@ -2829,6 +3053,7 @@ describe('assertChannelWorkerDaemonUrlIsLocal', () => {
     ).toThrow(/Channels cannot start: --hostname "203\.0\.113\.7"/);
   });
 
+  // 【補足】DNS 名でのバインドは拒否される（ワーカー起動経路で名前解決はしない）ことを確認。
   it('refuses a DNS-name bind — resolving it is not on the worker startup path', () => {
     expect(() =>
       assertChannelWorkerDaemonUrlIsLocal(
@@ -2838,6 +3063,7 @@ describe('assertChannelWorkerDaemonUrlIsLocal', () => {
     ).toThrow(/does not name an address on this host/);
   });
 
+  // 【補足】Host ヘッダー検査が応答できる IPv4 ループバックの全表記を受け入れることを確認。
   it('accepts all IPv4 loopback spellings the Host gate can answer', () => {
     for (const host of ['127.0.0.2', '127.0.1.1', '127.255.255.254']) {
       expect(() =>
@@ -2849,6 +3075,7 @@ describe('assertChannelWorkerDaemonUrlIsLocal', () => {
     }
   });
 
+  // 【補足】127.0.0.2 のような、実際に割り当てられた広いループバック範囲のアドレスも受け入れることを確認。
   it('accepts an assigned wide loopback', () => {
     mockNetworkInterfaces.value = {
       lo: [
@@ -2885,6 +3112,7 @@ describe('assertChannelWorkerDaemonUrlIsLocal', () => {
     ).not.toThrow();
   });
 
+  // 【補足】正規形のループバック表記（127.0.0.1、[::1] 等）を受け入れることを確認。
   it('accepts the canonical loopback spellings', () => {
     for (const host of ['localhost', 'LOCALHOST', '127.0.0.1', '[::1]']) {
       expect(() =>
@@ -2902,6 +3130,13 @@ describe('assertChannelWorkerDaemonUrlIsLocal', () => {
   // inside the guard used to throw a raw `ERR_INVALID_URL` instead of the
   // named boot diagnostic. Refuse it with an actionable message: the worker
   // pipeline cannot carry a zone.
+  //
+  // 日本語
+  // ゾーン付きのリンクローカルバインド（`fe80::…%eth0`）はこのホストが応答するアドレスだが、
+  // `formatHostForUrl` はゾーンをパーセントエンコードしてワーカー URL に入れ、WHATWG URL はゾーン ID を
+  // 完全に拒否する — そのためガード内のパースが、名前付きのブート診断ではなく生の `ERR_INVALID_URL` を
+  // 投げていた。対処可能なメッセージで拒否する: ワーカーのパイプラインはゾーンを運べない。
+  // 【補足】ゾーン付きアドレスは生の URL エラーではなく、名前付きの診断メッセージで拒否されることを確認。
   it('refuses a zone-scoped bind with the named diagnostic, not a raw URL error', () => {
     const hostname = 'fe80::1%eth0';
     expect(() =>
@@ -2915,6 +3150,13 @@ describe('assertChannelWorkerDaemonUrlIsLocal', () => {
 
 // A CA-issued leaf, the shape the documented `mkcert` flow produces: usable
 // as a serving cert, useless as a trust anchor. Not a real secret.
+//
+// 日本語
+// CA が発行したリーフ証明書。文書化された `mkcert` 手順が生成する形で、サーバー証明書としては使えるが
+// トラストアンカー（信頼の起点）としては役に立たない。本物の秘密情報ではない。
+// 【補足】以下の TEST_TLS_CERT_* 定数は、describeWorkerTlsTrustGaps / verifyWorkerTlsTrust のテストで使う
+// 様々な形状の証明書（PEM）フィクスチャ。ワーカーは NODE_EXTRA_CA_CERTS 経由でデーモンの証明書を信頼するので、
+// 「どの形なら実際の TLS ハンドシェイクが通るか」を OpenSSL の実測に基づいて網羅している。
 const TEST_TLS_CERT_CA_ISSUED = `-----BEGIN CERTIFICATE-----
 MIIDHjCCAgagAwIBAgIUMfJwZrF6DjLX1ypLgu2A4v/SwKEwDQYJKoZIhvcNAQEL
 BQAwHDEaMBgGA1UEAwwRcXdlbiB0ZXN0IHJvb3QgQ0EwIBcNMjYwODE4MDk0NzE4
@@ -2938,6 +3180,10 @@ jCELOKOvOESV6kWBGUcrj8rcXoaF3BABInxZURGMRqWuivfYSjkGj65Trf2sVCXS
 
 // Self-signed, but its only SAN is a name the worker never dials — the
 // classic `openssl req -x509 -subj "/CN=localhost"` cert. Not a real secret.
+//
+// 日本語
+// 自己署名だが、SAN（Subject Alternative Name）がワーカーの接続しない名前しか持たない —
+// 典型的な `openssl req -x509 -subj "/CN=localhost"` 証明書。本物の秘密情報ではない。
 const TEST_TLS_CERT_NO_LOOPBACK_SAN = `-----BEGIN CERTIFICATE-----
 MIIDJzCCAg+gAwIBAgIUAVVYUcnN8DryJZGEaaVCTk+wO8EwDQYJKoZIhvcNAQEL
 BQAwFDESMBAGA1UEAwwJbG9jYWxob3N0MCAXDTI2MDgxODA5NDcxOFoYDzIxMjYw
@@ -2961,6 +3207,10 @@ gI/irGYXddbzWJQla/KPV53wn5nK6Ho4dY1Z76slnwMoufrLM1oUt1QKUeyOKsOD
 
 // Self-signed and covering `::1` via an iPAddress SAN — the shape a daemon
 // bound to IPv6 loopback needs. Not a real secret.
+//
+// 日本語
+// 自己署名で、iPAddress SAN により `::1` をカバーする — IPv6 ループバックにバインドするデーモンに必要な形。
+// 本物の秘密情報ではない。
 const TEST_TLS_CERT_IPV6_SAN = `-----BEGIN CERTIFICATE-----
 MIIDOjCCAiKgAwIBAgIUYLTXyX2vAhC+OaM3JD4xKLtyfV8wDQYJKoZIhvcNAQEL
 BQAwFDESMBAGA1UEAwwJbG9jYWxob3N0MCAXDTI2MDgxODEyMjEzMFoYDzIxMjYw
@@ -2985,6 +3235,10 @@ w3Chmx7wNIzXjtZRcUk=
 
 // A CA-issued leaf shipped together with its issuing root in one file, the
 // standard `fullchain.pem` a real CA hands out. Not a real secret.
+//
+// 日本語
+// CA 発行のリーフと、その発行元ルートを 1 ファイルにまとめたもの。実在の CA が渡す標準的な
+// `fullchain.pem`。本物の秘密情報ではない。
 const TEST_TLS_CERT_FULLCHAIN = `-----BEGIN CERTIFICATE-----
 MIIDMzCCAhugAwIBAgIUfMQ0J1fG/BhJQuzOilTasy8quOMwDQYJKoZIhvcNAQEL
 BQAwJjEkMCIGA1UEAwwbcXdlbiBmdWxsY2hhaW4gdGVzdCByb290IENBMCAXDTI2
@@ -3029,6 +3283,10 @@ x2ZE
 
 // The same leaf on its own — the chain does not terminate anywhere in the
 // file, so the workers really would fail to verify it. Not a real secret.
+//
+// 日本語
+// 同じリーフ単体 — ファイル内でチェーンがどこにも終端しないので、ワーカーは実際に検証に失敗する。
+// 本物の秘密情報ではない。
 const TEST_TLS_CERT_FULLCHAIN_LEAF_ONLY = `-----BEGIN CERTIFICATE-----
 MIIDMzCCAhugAwIBAgIUfMQ0J1fG/BhJQuzOilTasy8quOMwDQYJKoZIhvcNAQEL
 BQAwJjEkMCIGA1UEAwwbcXdlbiBmdWxsY2hhaW4gdGVzdCByb290IENBMCAXDTI2
@@ -3055,6 +3313,10 @@ B6U6dT+UdA==
  * A leaf signed by a SELF-SIGNED issuer carrying `basicConstraints CA:FALSE`.
  * Chain geometry alone calls this anchored; OpenSSL refuses the issuer the
  * purpose of signing and every handshake fails INVALID_PURPOSE.
+ * 日本語
+ * `basicConstraints CA:FALSE` を持つ「自己署名の」発行者が署名したリーフ。チェーンの形だけを見れば
+ * アンカー済みに見えるが、OpenSSL はその発行者に署名目的を認めず、すべてのハンドシェイクが
+ * INVALID_PURPOSE で失敗する。
  */
 const TEST_TLS_CERT_FULLCHAIN_NON_CA_ROOT = `-----BEGIN CERTIFICATE-----
 MIIDLzCCAhegAwIBAgIUZ0Gvb+9679AdH7Z3UTSH3bpFClUwDQYJKoZIhvcNAQEL
@@ -3103,6 +3365,10 @@ c9BNon/M6I0=
  * host — the shape `openssl req -x509` produces without an explicit CA
  * extension. Measured on Node 22: trusted as its own anchor at depth 0, it
  * handshakes fine, so the CA constraint must not be applied here.
+ * 日本語
+ * ループバックホストをカバーする `basicConstraints CA:FALSE` の自己署名リーフ — 明示的な CA 拡張なしで
+ * `openssl req -x509` が生成する形。Node 22 で実測: 自分自身をアンカーとして深さ 0 で信頼すると
+ * ハンドシェイクは成功するので、ここで CA 制約を適用してはならない。
  */
 const TEST_TLS_CERT_SELF_SIGNED_NON_CA = `-----BEGIN CERTIFICATE-----
 MIIDJDCCAgygAwIBAgIUDFbAwso3M9+z+ZUt6pZ8vk1wS+QwDQYJKoZIhvcNAQEL
@@ -3132,6 +3398,11 @@ FWlN+yXXWHUsIHCosHSqesOhS4qlxDoYihsggPJ2rWnibwMr7t6GC0Bo5xsMRWFS
  * as an issuer (`X509_check_ca` returns 3, not 2). Measured on Node 22 /
  * OpenSSL 3 with this very pair: serving the leaf with this root as the trust
  * store handshakes `authorized: true, status 200`.
+ * 日本語
+ * X.509 **v1** の自己署名ルートが署名したリーフ — 拡張が一切無いので `basicConstraints` も無い。
+ * `X509Certificate.ca` は明示的な `CA:FALSE` と同様に `false` を返すが、OpenSSL は v1 証明書を
+ * 発行者として受け入れる（`X509_check_ca` は 2 ではなく 3 を返す）。Node 22 / OpenSSL 3 でこの組を実測:
+ * このルートをトラストストアにしてリーフを提供すると `authorized: true, status 200` でハンドシェイクする。
  */
 const TEST_TLS_CERT_FULLCHAIN_V1_ROOT = `-----BEGIN CERTIFICATE-----
 MIIDTTCCAjWgAwIBAgIUFRagk0s8Vw5T5dtWVS4OF+GJC2YwDQYJKoZIhvcNAQEL
@@ -3179,6 +3450,11 @@ sxyEYG5sNF7HPXac1j3PqROJ8O1X1lpXWyd2MChHhhCnFCteAQ==
  * OpenSSL 3 with a real `tls.createServer`/`tls.connect` handshake using this
  * exact file as both the served chain and the trust store:
  * `authorized=false code=INVALID_PURPOSE`.
+ * 日本語
+ * リーフ <- 明示的な `basicConstraints CA:FALSE` を持つ中間証明書 <- CA:TRUE の自己署名ルート。
+ * チェーンの形は完全で終端は CA なので、発行能力以外のチェックはすべて通ってしまう。
+ * Node 22 / OpenSSL 3 で、このファイルを提供チェーン兼トラストストアとして実際の
+ * `tls.createServer`/`tls.connect` ハンドシェイクを実測: `authorized=false code=INVALID_PURPOSE`。
  */
 const TEST_TLS_CERT_FULLCHAIN_NON_CA_INTERMEDIATE = `-----BEGIN CERTIFICATE-----
 MIIDNjCCAh6gAwIBAgIUefcAWISh+F6Emetu1Y++2m4bKd8wDQYJKoZIhvcNAQEL
@@ -3249,6 +3525,11 @@ E6mwm4nEjVj2B5cT62Pv
  * the extension's presence alone called this anchored. Measured on Node
  * v22.23.0 / OpenSSL 3.0.13 with this exact file as the served chain and the
  * trust store: `authorized=false code=INVALID_PURPOSE`.
+ * 日本語
+ * 他の拡張は持つが `basicConstraints` も `keyCertSign` も「持たない」自己署名 v3 ルートが署名したリーフ —
+ * 最小限の `openssl req -x509` 設定。`.ca` は false で basicConstraints の OID も無いので、拡張の有無だけを
+ * 読む実装ではアンカー済みと判定されていた。Node v22.23.0 / OpenSSL 3.0.13 で、このファイルを提供チェーン兼
+ * トラストストアとして実測: `authorized=false code=INVALID_PURPOSE`。
  */
 const TEST_TLS_CERT_FULLCHAIN_V3_NO_CONSTRAINTS_ROOT = `-----BEGIN CERTIFICATE-----
 MIIDYjCCAkqgAwIBAgIUL+Czws2mkPECmIm4mHcilV9XdJQwDQYJKoZIhvcNAQEL
@@ -3298,6 +3579,10 @@ mptrWqez+gyVuWc=
  * (`X509_check_ca` returns 4) and the same measurement returns
  * `authorized=true`, so warning on it would send an operator to reissue a CA
  * that already works.
+ * 日本語
+ * 上の形に対する対照群: 形は同じだが、ルートが `basicConstraints` の代わりに `keyUsage keyCertSign` を持つ。
+ * OpenSSL はこれを受け入れ（`X509_check_ca` が 4 を返す）、同じ実測で `authorized=true` になる。
+ * ここで警告すると、すでに動作している CA の再発行へオペレーターを誘導してしまう。
  */
 const TEST_TLS_CERT_FULLCHAIN_KEY_CERT_SIGN_ROOT = `-----BEGIN CERTIFICATE-----
 MIIDYTCCAkmgAwIBAgIUA2xZ/OKAOVYnn87IuQxZFcpIQncwDQYJKoZIhvcNAQEL
@@ -3348,6 +3633,11 @@ lL9BpPKvalzsE/s0y64+00JmSW6oWzLfMg==
  * refuses it. Measured on Node v22.23.0 / OpenSSL 3.0.13 with this file as
  * the served chain and the trust store: `authorized=false
  * code=INVALID_PURPOSE`.
+ * 日本語
+ * X.509 v1 の「中間」証明書（`-extfile` なしの `openssl x509 -req`、旧来の手順）が本物の CA:TRUE ルートの下で
+ * 署名したリーフ。v1 の「ルート」を信頼させる例外は中間証明書には及ばない: OpenSSL は拒否する。
+ * Node v22.23.0 / OpenSSL 3.0.13 でこのファイルを提供チェーン兼トラストストアとして実測:
+ * `authorized=false code=INVALID_PURPOSE`。
  */
 const TEST_TLS_CERT_FULLCHAIN_V1_INTERMEDIATE = `-----BEGIN CERTIFICATE-----
 MIIDijCCAnKgAwIBAgIUO1NXDZn7sUcLyXoOb6Zrn/5CuFEwDQYJKoZIhvcNAQEL
@@ -3416,6 +3706,11 @@ XfHP3tzFMIHT/tvv1dVrWFnYMgOQ30vUE0ddHXIpk0cFVAlQW4+BJw==
  * leaf+intermediate, `NODE_EXTRA_CA_CERTS` = the root):
  * `{"clientError":"PATH_LENGTH_EXCEEDED"}`, and `openssl verify` reports
  * `error 25 … path length constraint exceeded`.
+ * 日本語
+ * `pathlen:0` のルート -> 中間 1 つ -> デーモンのリーフ、という形 — 個々の証明書はどれも検証が通るのに
+ * チェーン全体としては通らない。Node v22.23.0 / OpenSSL 3.0.13 でワーカーと同じ形
+ * （リーフ+中間を提供、`NODE_EXTRA_CA_CERTS` = ルート）で実測: `{"clientError":"PATH_LENGTH_EXCEEDED"}`、
+ * `openssl verify` は `error 25 … path length constraint exceeded` を報告する。
  */
 const TEST_TLS_CERT_FULLCHAIN_PATHLEN_0 = `-----BEGIN CERTIFICATE-----
 MIIDKzCCAhOgAwIBAgIUKPEX/In/CWkx9CPAPZY4rT6UCHQwDQYJKoZIhvcNAQEL
@@ -3457,7 +3752,7 @@ W3/N6aVXs6jGCGfGYtJE3jr+OlszBPRodNE8fPu6l5rLS2D2Sz7iKwdVK9Ym
 -----END CERTIFICATE-----
 `;
 
-/** The `pathlen:0` root of TEST_TLS_CERT_FULLCHAIN_PATHLEN_0, on its own. */
+/** The `pathlen:0` root of TEST_TLS_CERT_FULLCHAIN_PATHLEN_0, on its own. （TEST_TLS_CERT_FULLCHAIN_PATHLEN_0 の `pathlen:0` ルート単体。） */
 const TEST_TLS_CERT_PATHLEN_0_ROOT = `-----BEGIN CERTIFICATE-----
 MIIDJDCCAgygAwIBAgIUF8LRjezZ3wMtc85KljUsisa21y8wDQYJKoZIhvcNAQEL
 BQAwGDEWMBQGA1UEAwwNUGF0aExlbjAgUm9vdDAeFw0yNjA4MTkxNDM0MjZaFw0z
@@ -3486,6 +3781,11 @@ z8EF1AJ+8689DK5PojVAsyu8QZDPpluZOR9/nkygdWkgj3J9RtMg3Q==
  * on `checkIssued` never finds it — `int.ca` is false, `openssl verify`
  * reports `error 79 … invalid CA certificate`, and the worker-shape handshake
  * is refused.
+ * 日本語
+ * `basicConstraints critical CA:TRUE` を持つが keyUsage に `keyCertSign` を「含まない」中間証明書。
+ * 同じホストで実測: `leaf.checkIssued(int)` は false だが `leaf.verify(int.publicKey)` は true —
+ * つまり `checkIssued` を鍵にした発行者探索では見つからない — `int.ca` は false、`openssl verify` は
+ * `error 79 … invalid CA certificate` を報告し、ワーカー形のハンドシェイクは拒否される。
  */
 const TEST_TLS_CERT_FULLCHAIN_NO_KEY_CERT_SIGN_INTERMEDIATE = `-----BEGIN CERTIFICATE-----
 MIIDLTCCAhWgAwIBAgIUC3zUptfYAXjsPB1f9xdG9OJzT8EwDQYJKoZIhvcNAQEL
@@ -3553,6 +3853,10 @@ uuMybpJUFN/3vvC2k9oJw7hlWQ/QRDzpWrWXQNUi0VtYoFkEefm81T0=
  * intermediates below it, so the constraint is satisfied exactly at its limit.
  * Measured in the worker shape: `authorized: true`, and `openssl verify` says
  * OK. This is the arm an off-by-one in the constraint check cries wolf on.
+ * 日本語
+ * 同じ `pathlen:0` ルートがデーモンのリーフを「直接」発行したもの — その下に中間が 0 個なので、
+ * 制約をちょうど上限で満たす。ワーカー形で実測: `authorized: true`、`openssl verify` も OK。
+ * 制約チェックに off-by-one があると、このケースで誤警報（cry wolf）を出す。
  */
 const TEST_TLS_CERT_PATHLEN_0_DIRECT_LEAF = `-----BEGIN CERTIFICATE-----
 MIIDIzCCAgugAwIBAgIUZQIIOfcMuP83bsNDsqpUM+xjTsUwDQYJKoZIhvcNAQEL
@@ -3583,6 +3887,12 @@ HVr9fDVzYBMysDqcBmD/p0vkVolkkgrxk1RaPHYWzh4CU6S3QHazTqU+wxFcC+HJ
  * `error 32 … key usage does not include certificate signing`, and the real
  * worker-shape handshake (fullchain as the trust store) fails with that same
  * text — NOT `INVALID_PURPOSE`, and not for the reason `CA:FALSE` would give.
+ * 日本語
+ * `basicConstraints critical CA:TRUE` を持つが keyUsage に `keyCertSign` を含まない「自己署名」ルートが
+ * 署名したリーフ — keyUsage を明記した extfile で証明書署名を書き忘れたときに `openssl req -x509` が生成する形。
+ * Node v22.23.0 / OpenSSL 3.0.13 で実測: `openssl verify` は `error 32 … key usage does not include
+ * certificate signing` を報告し、実際のワーカー形ハンドシェイク（fullchain をトラストストアに）も同じ文言で失敗する —
+ * `INVALID_PURPOSE` では「なく」、`CA:FALSE` の場合と同じ理由でもない。
  */
 const TEST_TLS_CERT_FULLCHAIN_NO_KEY_CERT_SIGN_ROOT = `-----BEGIN CERTIFICATE-----
 MIIDODCCAiCgAwIBAgIUURD6Vxv0AXXGN/xK0YcSGqmSSQcwDQYJKoZIhvcNAQEL
@@ -3630,6 +3940,12 @@ rv3eIL/tayAWGZDmOpAiQdZn5pxv2jCLmv06Ae4=
 // first in the bundle. The greedy first-match walk picked the expired copy
 // and claimed every handshake fails CERT_HAS_EXPIRED while the merged bundle
 // authorizes through the renewed one.
+//
+// 日本語
+// 更新（renew）されたルート — subject「と」鍵を共有する 2 枚の自己署名証明書で、どちらもリーフを検証できる —
+// を、有効期間の「短い」方を先にしてバンドルしたもの。貪欲な先頭一致の探索は期限切れの方を選び、
+// すべてのハンドシェイクが CERT_HAS_EXPIRED で失敗すると主張していたが、実際にはマージ後のバンドルは
+// 更新後の方を通じて認可される。
 const TEST_TLS_CERT_FULLCHAIN_RENEWED_ROOT = `-----BEGIN CERTIFICATE-----
 MIIDNDCCAhygAwIBAgIUO1dPcT+RFrKO9eAvR7RprjWBRZswDQYJKoZIhvcNAQEL
 BQAwJDEiMCAGA1UEAwwZcXdlbiByZW5ld2VkIHRlc3Qgcm9vdCBDQTAgFw0yNjA4
@@ -3692,6 +4008,9 @@ CLo3gjYAPFzEeGqHNP3E
 -----END CERTIFICATE-----
 `;
 
+// 【補足】CROSS_* はクロス署名（cross-signed）チェーン、CLIENT_ONLY_LEAF / KEY_CERT_SIGN_ONLY_* は
+// 鍵用途（keyUsage / extendedKeyUsage）が不適切なリーフ、FAKE_SELF_VERIFIED_* は自己検証を偽装した
+// 証明書のフィクスチャ（describeWorkerTlsTrustGaps の各テストで使用）。
 const CROSS_ROOT_1 = `-----BEGIN CERTIFICATE-----
 MIIBkTCCATagAwIBAgIUeT/d3GHNmHzQitzyLZ3Yru0BnuIwCgYIKoZIzj0EAwIw
 DTELMAkGA1UEAwwCUjEwHhcNMjYwODIwMTQwNjQ0WhcNMzYwODE3MTQwNjQ0WjAN
@@ -3837,6 +4156,14 @@ FD7Sc2l6Dh2GBS56ZA==
  * "error 26 at 1 depth lookup: unsuitable certificate purpose". The file
  * includes the root so the chain anchors — only the purpose fails. Not a
  * real secret.
+ * 日本語
+ * CA である（basicConstraints CA:TRUE、keyCertSign）が `extendedKeyUsage=clientAuth` を持つ中間証明書が
+ * 署名したリーフ — 多目的な社内 CA を誤った用途テンプレートで再発行すると生じる形。OpenSSL はサーバー用途の
+ * EKU テストをリーフだけでなくチェーンの「全メンバー」に適用する: Node v22.23.2 / OpenSSL 3.0.20 で、
+ * このファイルを提供チェーン、ルートをトラストストアとして実測すると、ワーカー形の `tls.connect` は
+ * `{"code":"INVALID_PURPOSE","message":"unsuitable certificate purpose"}` で失敗し、
+ * `openssl verify -purpose sslserver` は "error 26 at 1 depth lookup: unsuitable certificate purpose" を報告する。
+ * ファイルはルートを含むのでチェーンはアンカーされる — 失敗するのは用途だけ。本物の秘密情報ではない。
  */
 const TEST_TLS_CERT_CLIENT_EKU_CHAIN = `-----BEGIN CERTIFICATE-----
 MIIDWTCCAkGgAwIBAgIUXgiovCRxbm0joqkwaCbrlJAg5VUwDQYJKoZIhvcNAQEL
@@ -3903,6 +4230,9 @@ gupdQ6qWEKa1z147s84N7ASbhYZhnluZs9t4gpYZ8PavMSggcPhYPxLDFshHkqo=
  * The same chain with a serverAuth-EKU intermediate — the control that
  * authorizes (measured on Node v22.23.2: `authorized: true`) and keeps the
  * chain-wide EKU rule from crying wolf. Not a real secret.
+ * 日本語
+ * 同じチェーンで中間証明書が serverAuth EKU を持つもの — 認可される対照群（Node v22.23.2 で実測:
+ * `authorized: true`）で、チェーン全体に EKU 規則を適用しても誤警報しないことを保証する。本物の秘密情報ではない。
  */
 const TEST_TLS_CERT_SERVER_EKU_CHAIN = `-----BEGIN CERTIFICATE-----
 MIIDWTCCAkGgAwIBAgIUIFGbo8TlS1PT3vk6OaFo7I7i2XAwDQYJKoZIhvcNAQEL
@@ -3968,13 +4298,24 @@ gupdQ6qWEKa1z147s84N7ASbhYZhnluZs9t4gpYZ8PavMSggcPhYPxLDFshHkqo=
 // `tls.getCACertificates` arrives in Node 22.15, while engines still allow
 // 22.0: there the loader oracle answers `legacy` and the inspection throws,
 // so tests that drive the real oracle skip instead of failing.
+//
+// 日本語
+// `tls.getCACertificates` は Node 22.15 で追加されたが、engines はまだ 22.0 を許容している:
+// その環境ではローダーの正解判定（loader oracle）が `legacy` を返し検査が例外を投げるので、
+// 本物の oracle を使うテストは失敗ではなくスキップする。
 const loaderOracleAvailable = typeof tls.getCACertificates === 'function';
 const loaderOracleTest = it.skipIf(typeof tls.getCACertificates !== 'function');
 
+// 【補足】describeWorkerTlsTrustGaps: デーモンが TLS で提供する証明書（--tls-cert）と、オペレーターが
+// 指定した CA（NODE_EXTRA_CA_CERTS）を静的にモデル化し、チャネルワーカー（子プロセス）の TLS ハンドシェイクが
+// 失敗しそうな「信頼のギャップ」をブート時に列挙して警告する関数のテスト。デーモン自身は正常起動・/health も
+// 正常なのに、ワーカーだけが再起動ループに陥る「サイレントな障害」を事前に名指しするのが目的。
+// 各テストは OpenSSL の実測結果（誤検知しない対照群を含む）に基づいている。
+// describe.skipIf は条件が真ならブロック全体をスキップする vitest の構文。
 describe.skipIf(!loaderOracleAvailable)('describeWorkerTlsTrustGaps', () => {
   const daemonUrl = 'https://127.0.0.1:4170';
 
-  /** The issuing root of TEST_TLS_CERT_FULLCHAIN, on its own. */
+  /** The issuing root of TEST_TLS_CERT_FULLCHAIN, on its own. （TEST_TLS_CERT_FULLCHAIN の発行元ルート単体。） */
   const fullchainRootPem = (): string => {
     const blocks = TEST_TLS_CERT_FULLCHAIN.match(
       /-----BEGIN CERTIFICATE-----[^-]*-----END CERTIFICATE-----/g,
@@ -3982,13 +4323,17 @@ describe.skipIf(!loaderOracleAvailable)('describeWorkerTlsTrustGaps', () => {
     return `${blocks!.at(-1)}\n`;
   };
 
-  /** The renewed-root bundle minus its long-lived twin. */
+  /** The renewed-root bundle minus its long-lived twin. （更新ルートのバンドルから長期有効な方の双子を除いたもの。） */
   const leafPlusShortTwinOnlyPem = (): string => {
     const blocks = TEST_TLS_CERT_FULLCHAIN_RENEWED_ROOT.match(
       /-----BEGIN CERTIFICATE-----[^-]*-----END CERTIFICATE-----/g,
     );
     // Index 1 must hold the short-lived twin the boundary clock sits on;
     // a reordered fixture would silently un-pin the notAfter edge below.
+    //
+    // 日本語
+    // インデックス 1 は境界時刻が乗る短期有効な双子でなければならない。
+    // フィクスチャの順序が変わると、下の notAfter 境界の固定が黙って外れてしまう。
     const shortTwin = new X509Certificate(blocks![1]);
     if (
       new Date(shortTwin.validTo).getTime() !==
@@ -3999,6 +4344,7 @@ describe.skipIf(!loaderOracleAvailable)('describeWorkerTlsTrustGaps', () => {
     return `${blocks![0]}\n${blocks![1]}\n`;
   };
 
+  // 【補足】接続先ホストをカバーする自己署名証明書ならギャップは無いことを確認（基本の正常系）。
   it('reports nothing for a self-signed cert covering the dialled host', () => {
     expect(
       describeWorkerTlsTrustGaps({
@@ -4009,6 +4355,7 @@ describe.skipIf(!loaderOracleAvailable)('describeWorkerTlsTrustGaps', () => {
     ).toEqual([]);
   });
 
+  // 【補足】keyUsage が証明書署名のみ（サーバー認証に使えない）の自己署名リーフを報告することを確認。
   it('reports a leaf whose keyUsage only permits certificate signing', () => {
     const gaps = describeWorkerTlsTrustGaps({
       cert: Buffer.from(CROSS_ROOT_1),
@@ -4020,6 +4367,7 @@ describe.skipIf(!loaderOracleAvailable)('describeWorkerTlsTrustGaps', () => {
     expect(gaps[0]).toContain('keyUsage permits none');
   });
 
+  // 【補足】CA 発行のリーフでも keyUsage が証明書署名のみなら報告することを確認。
   it('reports an issued leaf whose keyUsage only permits certificate signing', () => {
     const gaps = describeWorkerTlsTrustGaps({
       cert: Buffer.from(
@@ -4033,6 +4381,7 @@ describe.skipIf(!loaderOracleAvailable)('describeWorkerTlsTrustGaps', () => {
     expect(gaps[0]).toContain('keyUsage permits none');
   });
 
+  // 【補足】extendedKeyUsage がクライアント認証のみのリーフを報告することを確認。
   it('reports a leaf whose extendedKeyUsage only permits client auth', () => {
     const gaps = describeWorkerTlsTrustGaps({
       cert: Buffer.from(CLIENT_ONLY_LEAF),
@@ -4044,6 +4393,7 @@ describe.skipIf(!loaderOracleAvailable)('describeWorkerTlsTrustGaps', () => {
     expect(gaps[0]).toContain('extendedKeyUsage does not include serverAuth');
   });
 
+  // 【補足】自己署名アンカーとみなすには subject と issuer の名前一致が必要なことを確認（署名検証だけで偽装を許さない）。
   it('requires matching subject and issuer names for a self-signed anchor', () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date('2026-08-21T00:00:00Z'));
@@ -4062,6 +4412,7 @@ describe.skipIf(!loaderOracleAvailable)('describeWorkerTlsTrustGaps', () => {
     }
   });
 
+  // 【補足】発行者探索でオペレーター CA の証明書を提供ファイル内の証明書より優先してモデル化することを確認。
   it('models operator certificates before serving certificates', () => {
     const gaps = describeWorkerTlsTrustGaps({
       cert: Buffer.from(`${CROSS_LEAF}${CROSS_INTERMEDIATE_2}${CROSS_ROOT_2}`),
@@ -4074,6 +4425,7 @@ describe.skipIf(!loaderOracleAvailable)('describeWorkerTlsTrustGaps', () => {
     expect(gaps[0]).toContain('UNABLE_TO_VERIFY_LEAF_SIGNATURE');
   });
 
+  // 【補足】クロス署名チェーンで、オペレーター側を先に辿る経路がアンカーされていればそれを使うことを確認。
   it('uses an operator-first cross-signed path when it is anchored', () => {
     expect(
       describeWorkerTlsTrustGaps({
@@ -4086,6 +4438,7 @@ describe.skipIf(!loaderOracleAvailable)('describeWorkerTlsTrustGaps', () => {
     ).toEqual([]);
   });
 
+  // 【補足】CA 発行のリーフ単体ではワーカーのトラストアンカーにならない、というギャップを名指しすることを確認。
   it('names the leaf-as-trust-anchor gap for a CA-issued cert', () => {
     const gaps = describeWorkerTlsTrustGaps({
       cert: Buffer.from(TEST_TLS_CERT_CA_ISSUED),
@@ -4097,11 +4450,17 @@ describe.skipIf(!loaderOracleAvailable)('describeWorkerTlsTrustGaps', () => {
     expect(gaps[0]).toContain('qwen test root CA');
   });
 
+  // 【補足】オペレーター CA が実際にチェーンをアンカーしていれば警告しないことを確認。
   it('stays quiet when the operator CA actually anchors the chain', () => {
     // R2-3: BEHAVIOUR FLIP. A set `operatorCaCertPath` used to suppress this
     // gap on its own. A typo'd, unrelated or unloadable NODE_EXTRA_CA_CERTS
     // anchors exactly as little as no CA at all, so coverage is now judged on
     // the file's contents — the certificates the workers really receive.
+    //
+    // 日本語
+    // R2-3: 振る舞いの反転。以前は `operatorCaCertPath` が設定されているだけでこのギャップを抑制していた。
+    // 綴り間違い・無関係・読み込めない NODE_EXTRA_CA_CERTS は、CA が全く無いのと同じくらいしかアンカーしないので、
+    // 現在はファイルの中身 — ワーカーが実際に受け取る証明書 — で判断する。
     expect(
       describeWorkerTlsTrustGaps({
         cert: Buffer.from(TEST_TLS_CERT_FULLCHAIN_LEAF_ONLY),
@@ -4113,10 +4472,15 @@ describe.skipIf(!loaderOracleAvailable)('describeWorkerTlsTrustGaps', () => {
     ).toEqual([]);
   });
 
+  // 【補足】オペレーター CA がチェーンをアンカーしない場合はギャップを報告し続けることを確認。
   it('still names the gap when the operator CA does not anchor the chain', () => {
     // R2-3(a): the merge in resolveWorkerCaCertPath cannot make an unrelated
     // CA anchor this leaf, so the operator lands in exactly the boot-green /
     // workers-looping mode this warning exists to name.
+    //
+    // 日本語
+    // R2-3(a): resolveWorkerCaCertPath でのマージは無関係な CA をこのリーフのアンカーにはできないので、
+    // オペレーターはまさにこの警告が名指しするための「ブートは正常 / ワーカーはループ」状態に陥る。
     const gaps = describeWorkerTlsTrustGaps({
       cert: Buffer.from(TEST_TLS_CERT_CA_ISSUED),
       certPath: '/certs/daemon.pem',
@@ -4129,8 +4493,10 @@ describe.skipIf(!loaderOracleAvailable)('describeWorkerTlsTrustGaps', () => {
     expect(gaps[0]).toContain('/certs/unrelated.pem');
   });
 
+  // 【補足】オペレーター CA のパスが読めない場合もギャップを報告することを確認。
   it('still names the gap when the operator CA path is unreadable', () => {
     // R2-3(a): a set-but-unreadable path reaches the check with no contents.
+    // R2-3(a): 設定済みだが読めないパスは、中身なしの状態でチェックに到達する。
     const gaps = describeWorkerTlsTrustGaps({
       cert: Buffer.from(TEST_TLS_CERT_CA_ISSUED),
       certPath: '/certs/daemon.pem',
@@ -4142,10 +4508,16 @@ describe.skipIf(!loaderOracleAvailable)('describeWorkerTlsTrustGaps', () => {
     expect(gaps[0]).toContain('/certs/typo.pem');
   });
 
+  // 【補足】発行元 CA が既定のトラストストアにある場合は、断定を弱めた文言になることを確認。
   it('softens the leaf-anchor gap for a CA already in the default trust store', () => {
     // R2-3(c): the static model cannot see the workers' default trust store,
     // so an issuer already anchored there makes this warning cry wolf. Say
     // what the check actually knows instead of asserting a certain failure.
+    //
+    // 日本語
+    // R2-3(c): 静的モデルはワーカーの既定トラストストアを見られないので、そこで既にアンカーされている
+    // 発行者についてこの警告を出すと誤警報になる。確実な失敗を断言するのではなく、チェックが実際に
+    // 知っていることを述べる。
     const gaps = describeWorkerTlsTrustGaps({
       cert: Buffer.from(TEST_TLS_CERT_CA_ISSUED),
       certPath: '/certs/daemon.pem',
@@ -4161,6 +4533,12 @@ describe.skipIf(!loaderOracleAvailable)('describeWorkerTlsTrustGaps', () => {
   // handshake relies on. OpenSSL may use either; preferring the usable one
   // keeps the diagnostic from sending operators to renew a CA they already
   // renewed. The clock is moved past the short-lived copy only.
+  //
+  // 日本語
+  // 誤警報の方向: 探索は更新済み CA のうち先に来た方を選び、期限切れのものをハンドシェイクが依存する経路として
+  // 報告していた。OpenSSL はどちらを使ってもよい。使える方を優先すれば、既に更新済みの CA を更新するよう
+  // オペレーターを誘導せずに済む。時計は短期有効な方だけを過ぎた時刻へ進める。
+  // 【補足】同じ subject の期限切れの双子より、有効な発行者を優先することを確認。
   it('prefers a usable issuer over an expired same-subject twin', () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date('2030-01-01T00:00:00Z'));
@@ -4188,12 +4566,28 @@ describe.skipIf(!loaderOracleAvailable)('describeWorkerTlsTrustGaps', () => {
   // the clock on each edge of that window, where the expired/not-yet-valid
   // flags flip, so a one-sided edit to either predicate fails instead of
   // passing silently years away from any boundary.
+  //
+  // 日本語
+  // 単一時計の証人（one-clock witnesses）: 探索の発行者選好とメンバーごとの有効期間フラグは、レポートが
+  // サンプリングした「同じ」瞬間で判断しなければならない。跨ぎ（straddle）テストは、その 1 回のサンプルに
+  // 短期有効な双子の期間内の時刻を与え、2 回目以降のサンプルには期間後の時刻を毒として仕込む —
+  // 時計が 2 つあると、短いルート経由でアンカーしつつ「それを更新せよ」とオペレーターに告げてしまう
+  // （この PR が取り除く偽の CERT_HAS_EXPIRED）。時計の振り分けはサンプル順で行い、モジュール非公開の探索関数の
+  // スタック名一致には頼らないので、リネームでガードが黙って無効化されることはない。境界テストは、期限切れ/
+  // 未有効フラグが切り替わる期間の両端で時計を固定するので、どちらかの述語を片側だけ編集すると、境界から
+  // 何年も離れたところで黙って通るのではなく失敗する。
+  // 【補足】探索とレポートが 1 回サンプリングした同一時刻で判断していること（Date.now の 2 回目呼び出しが無いこと）を確認。
   it('judges the walk and the report at one sampled instant', () => {
     const insideWindow = new Date('2026-08-20T00:00:00Z').getTime();
     const pastWindow = new Date('2026-08-25T00:00:00Z').getTime();
     // Production passes the serving file as certSourcePath; mirror that.
     // The temp-file fallback spends a Date.now sample of its own
     // (graceful-fs retry timing), which would shift the poison below.
+    //
+    // 日本語
+    // 本番は提供ファイルを certSourcePath として渡すので、それに合わせる。
+    // 一時ファイルへのフォールバックは独自に Date.now をサンプリングする（graceful-fs の再試行タイミング）ため、
+    // 下の毒仕込みがずれてしまう。
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'qwen-one-clock-'));
     const certSourcePath = path.join(dir, 'fullchain.pem');
     fs.writeFileSync(certSourcePath, TEST_TLS_CERT_FULLCHAIN_RENEWED_ROOT, {
@@ -4215,6 +4609,10 @@ describe.skipIf(!loaderOracleAvailable)('describeWorkerTlsTrustGaps', () => {
       ).toEqual([]);
       // A second sample IS the regression: the walk and the report judging
       // different instants. Fail on it even when the gap happens not to.
+      //
+      // 日本語
+      // 2 回目のサンプル自体が回帰（探索とレポートが別々の時刻で判断している）。
+      // ギャップがたまたま出なくても、これで失敗させる。
       expect(samples).toBe(1);
     } finally {
       clock.mockRestore();
@@ -4222,6 +4620,7 @@ describe.skipIf(!loaderOracleAvailable)('describeWorkerTlsTrustGaps', () => {
     }
   });
 
+  // 【補足】短期有効な双子が期限切れになるちょうどの瞬間で、探索とレポートの判断が一致することを確認。
   it('agrees on the exact instant the short-lived twin expires', () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date('2026-08-22T12:12:20Z'));
@@ -4242,6 +4641,12 @@ describe.skipIf(!loaderOracleAvailable)('describeWorkerTlsTrustGaps', () => {
   // ONLY issuer: with the long-lived twin in the bundle, a strict `>` in
   // certValidAt re-anchors through it and still reports no gaps one
   // instant early — the same false CERT_HAS_EXPIRED class this PR removes.
+  //
+  // 日本語
+  // notAfter の境界が固定されるのは、期限切れになる双子が探索の「唯一の」発行者のときだけ: 長期有効な双子が
+  // バンドルにあると、certValidAt の厳密な `>` は長期側で再アンカーし、1 瞬早くても依然ギャップ無しと報告する —
+  // この PR が取り除くのと同種の偽の CERT_HAS_EXPIRED。
+  // 【補足】短期の双子だけが発行者の場合、notAfter ちょうどの瞬間はまだ有効（アンカーされる）ことを確認。
   it('still anchors at the exact notAfter when the short twin is the only issuer', () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date('2026-08-22T12:12:20Z'));
@@ -4258,6 +4663,7 @@ describe.skipIf(!loaderOracleAvailable)('describeWorkerTlsTrustGaps', () => {
     }
   });
 
+  // 【補足】短期有効な双子が有効になる notBefore ちょうどの瞬間でも判断が一致することを確認。
   it('agrees on the exact instant the short-lived twin becomes valid', () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date('2026-08-19T12:12:20Z'));
@@ -4274,12 +4680,19 @@ describe.skipIf(!loaderOracleAvailable)('describeWorkerTlsTrustGaps', () => {
     }
   });
 
+  // 【補足】署名だけの探索が受け入れてしまう期限切れのチェーンメンバーを名指しすることを確認。
   it('names an expired chain member the signature-only walk accepts', () => {
     // R2-3(b): `x509.verify` checks signatures and never consults dates, so an
     // expired root anchors a fullchain "fine" here while every worker
     // handshake fails CERT_HAS_EXPIRED. Boot validation covers the leaf alone,
     // so nothing else would ever name it. The fixture root outlives its leaf
     // by design, so the clock — not a second fullchain — is what moves.
+    //
+    // 日本語
+    // R2-3(b): `x509.verify` は署名だけを確認し日付は見ないので、期限切れのルートでもここでは fullchain を
+    // 「問題なく」アンカーしてしまうが、ワーカーのハンドシェイクはすべて CERT_HAS_EXPIRED で失敗する。
+    // ブート検証はリーフしか見ないので、他に誰もこれを名指ししない。フィクスチャのルートは意図的にリーフより
+    // 長く有効なので、動かすのは 2 つ目の fullchain ではなく時計の方。
     vi.useFakeTimers();
     vi.setSystemTime(new Date('2130-01-01T00:00:00Z'));
     try {
@@ -4292,15 +4705,21 @@ describe.skipIf(!loaderOracleAvailable)('describeWorkerTlsTrustGaps', () => {
       expect(gaps[0]).toContain('CERT_HAS_EXPIRED');
       expect(gaps[0]).toContain('qwen fullchain test root CA');
       // The leaf's own dates are boot validation's job, not this warning's.
+      // リーフ自身の日付はブート検証の担当で、この警告の担当ではない。
       expect(gaps[0]).not.toContain('CN=localhost,');
     } finally {
       vi.useRealTimers();
     }
   });
 
+  // 【補足】まだ有効期間が始まっていないチェーンメンバーを名指しすることを確認。
   it('names a chain member whose validity window has not started', () => {
     // Symmetric to the expiry branch: clock skew or a freshly minted root
     // fails every handshake CERT_NOT_YET_VALID with the same silent boot.
+    //
+    // 日本語
+    // 期限切れ分岐と対称: 時計のずれや発行直後のルートでは、すべてのハンドシェイクが CERT_NOT_YET_VALID で
+    // 失敗するのに、ブートは同じように黙って通ってしまう。
     vi.useFakeTimers();
     vi.setSystemTime(new Date('2020-01-01T00:00:00Z'));
     try {
@@ -4317,9 +4736,14 @@ describe.skipIf(!loaderOracleAvailable)('describeWorkerTlsTrustGaps', () => {
     }
   });
 
+  // 【補足】アンカー経路外の証明書の期限切れ等については何も報告しないことを確認（誤警報防止）。
   it('says nothing about certificates outside the anchor path', () => {
     // The bundle may carry unrelated CAs; only the members the leaf's walk
     // leans on are members whose validity the handshake enforces.
+    //
+    // 日本語
+    // バンドルには無関係な CA が含まれうる。ハンドシェイクが有効期間を強制するのは、
+    // リーフの探索が依存するメンバーだけ。
     expect(
       describeWorkerTlsTrustGaps({
         cert: Buffer.from(`${TEST_TLS_CERT}${TEST_TLS_CERT_EXPIRED}`),
@@ -4329,6 +4753,7 @@ describe.skipIf(!loaderOracleAvailable)('describeWorkerTlsTrustGaps', () => {
     ).toEqual([]);
   });
 
+  // 【補足】証明書の SAN が接続先ホストをカバーしない場合のギャップを名指しすることを確認。
   it('names the SAN gap when the cert does not cover the dialled host', () => {
     const gaps = describeWorkerTlsTrustGaps({
       cert: Buffer.from(TEST_TLS_CERT_NO_LOOPBACK_SAN),
@@ -4340,6 +4765,7 @@ describe.skipIf(!loaderOracleAvailable)('describeWorkerTlsTrustGaps', () => {
     expect(gaps[0]).toContain('127.0.0.1');
   });
 
+  // 【補足】固定のループバックリテラルではなく、実際に接続するホストで SAN を検査することを確認。
   it('checks the host actually dialled, not a fixed loopback literal', () => {
     expect(
       describeWorkerTlsTrustGaps({
@@ -4350,11 +4776,17 @@ describe.skipIf(!loaderOracleAvailable)('describeWorkerTlsTrustGaps', () => {
     ).toEqual([]);
   });
 
+  // 【補足】fullchain の提供ファイルは、同梱する発行元 CA でアンカーされると判断することを確認。
   it('anchors a fullchain serving file on the issuing CA it carries', () => {
     // R2-2: `X509Certificate` reads only the first PEM block, so a fullchain
     // used to be judged on its leaf alone and reported as unanchorable — even
     // though the supervisor injects the whole file, root included, as the
     // workers' trust store.
+    //
+    // 日本語
+    // R2-2: `X509Certificate` は最初の PEM ブロックしか読まないので、fullchain はリーフだけで判断され
+    // アンカー不能と報告されていた — スーパーバイザーはルートを含むファイル全体をワーカーのトラストストアとして
+    // 注入しているにもかかわらず。
     expect(
       describeWorkerTlsTrustGaps({
         cert: Buffer.from(TEST_TLS_CERT_FULLCHAIN),
@@ -4364,6 +4796,7 @@ describe.skipIf(!loaderOracleAvailable)('describeWorkerTlsTrustGaps', () => {
     ).toEqual([]);
   });
 
+  // 【補足】バンドルがルートまで届かない（中間止まり）場合はギャップを報告することを確認。
   it('still names the gap when the bundle stops short of a root', () => {
     const gaps = describeWorkerTlsTrustGaps({
       cert: Buffer.from(TEST_TLS_CERT_FULLCHAIN_LEAF_ONLY),
@@ -4375,10 +4808,15 @@ describe.skipIf(!loaderOracleAvailable)('describeWorkerTlsTrustGaps', () => {
     expect(gaps[0]).toContain('qwen fullchain test root CA');
   });
 
+  // 【補足】IPv6 の接続先は角括弧を除いて iPAddress SAN と照合することを確認。
   it('checks an IPv6 dial host against the iPAddress SAN, brackets stripped', () => {
     // R2-1: `URL.hostname` yields `[::1]`, which `isIP` rejects, so the check
     // used to take the DNS-name branch and false-positive on every correct
     // IPv6 serving cert.
+    //
+    // 日本語
+    // R2-1: `URL.hostname` は `[::1]` を返し、それを `isIP` が拒否するので、チェックが DNS 名の分岐へ進み、
+    // 正しい IPv6 用サーバー証明書すべてで誤検知していた。
     expect(
       describeWorkerTlsTrustGaps({
         cert: Buffer.from(TEST_TLS_CERT_IPV6_SAN),
@@ -4388,6 +4826,7 @@ describe.skipIf(!loaderOracleAvailable)('describeWorkerTlsTrustGaps', () => {
     ).toEqual([]);
   });
 
+  // 【補足】証明書がカバーしない IPv6 ホストについて SAN ギャップを名指しすることを確認。
   it('names the SAN gap for an IPv6 host the certificate does not cover', () => {
     const gaps = describeWorkerTlsTrustGaps({
       cert: Buffer.from(TEST_TLS_CERT_IPV6_SAN),
@@ -4400,11 +4839,17 @@ describe.skipIf(!loaderOracleAvailable)('describeWorkerTlsTrustGaps', () => {
     expect(gaps[0]).not.toContain('[fd00::1]');
   });
 
+  // 【補足】CA 発行かつ SAN 不一致の場合、両方のギャップを同時に報告することを確認。
   it('reports both gaps when a CA-issued cert also misses the dialled host', () => {
     // R2-7: every other case produces 0 or 1 gap, so an inserted `return gaps`
     // after the first push — or turning the SAN `if` into an `else if` —
     // survived the whole suite. Under that mutant an operator fixes the trust
     // anchor, restarts, and only then discovers the SAN failure.
+    //
+    // 日本語
+    // R2-7: 他のケースはすべてギャップが 0 か 1 件なので、最初の push の後に `return gaps` を挿入する変異や、
+    // SAN の `if` を `else if` にする変異がテスト全体を通過してしまっていた。その変異の下では、オペレーターが
+    // トラストアンカーを直して再起動した後で初めて SAN の失敗に気づくことになる。
     const gaps = describeWorkerTlsTrustGaps({
       cert: Buffer.from(TEST_TLS_CERT_CA_ISSUED),
       certPath: '/certs/daemon.pem',
@@ -4415,11 +4860,17 @@ describe.skipIf(!loaderOracleAvailable)('describeWorkerTlsTrustGaps', () => {
     expect(gaps.join('\n')).toContain('ERR_TLS_CERT_ALTNAME_INVALID');
   });
 
+  // 【補足】CA ではない自己署名のチェーン終端を名指しすることを確認。
   it('names a self-signed chain terminator that is not a CA', () => {
     // R2-10: chain geometry alone blesses this file as anchored, but OpenSSL
     // also requires a signing certificate to carry CA:TRUE. Measured on Node
     // 22: leaf + CA:FALSE self-signed issuer as the trust store fails
     // INVALID_PURPOSE, while boot stays green and warning-free.
+    //
+    // 日本語
+    // R2-10: チェーンの形だけならこのファイルはアンカー済みと判定されるが、OpenSSL は署名する証明書に
+    // CA:TRUE も要求する。Node 22 で実測: リーフ + CA:FALSE の自己署名発行者をトラストストアにすると
+    // INVALID_PURPOSE で失敗するが、ブートは正常で警告も出ない。
     const gaps = describeWorkerTlsTrustGaps({
       cert: Buffer.from(TEST_TLS_CERT_FULLCHAIN_NON_CA_ROOT),
       certPath: '/certs/fullchain.pem',
@@ -4430,6 +4881,7 @@ describe.skipIf(!loaderOracleAvailable)('describeWorkerTlsTrustGaps', () => {
     expect(gaps[0]).toContain('qwen non-CA test issuer');
   });
 
+  // 【補足】CA ではない中間発行者を「経由する」チェーンを名指しすることを確認。
   it('names a chain that passes THROUGH an issuer that is not a CA', () => {
     // R4-4: the CA-suitability check only covered the self-signed terminator,
     // so a chain whose INTERMEDIATE carries basicConstraints CA:FALSE walked
@@ -4437,6 +4889,12 @@ describe.skipIf(!loaderOracleAvailable)('describeWorkerTlsTrustGaps', () => {
     // Node 22 / OpenSSL 3 with this exact file as the served chain and the
     // trust store: authorized=false, code=INVALID_PURPOSE — daemon green,
     // /health green, every channel worker restart-looping with no boot hint.
+    //
+    // 日本語
+    // R4-4: CA 適性チェックは自己署名の終端しか見ていなかったので、中間証明書が basicConstraints CA:FALSE を
+    // 持つチェーンでも本物の CA ルートまで辿ってアンカー済みと報告されていた。Node 22 / OpenSSL 3 で、
+    // このファイルを提供チェーン兼トラストストアとして実測: authorized=false, code=INVALID_PURPOSE —
+    // デーモンも /health も正常、すべてのチャネルワーカーがブート時のヒント無しで再起動ループ。
     const gaps = describeWorkerTlsTrustGaps({
       cert: Buffer.from(TEST_TLS_CERT_FULLCHAIN_NON_CA_INTERMEDIATE),
       certPath: '/certs/fullchain.pem',
@@ -4447,6 +4905,7 @@ describe.skipIf(!loaderOracleAvailable)('describeWorkerTlsTrustGaps', () => {
     expect(gaps[0]).toContain('qwen non-CA test intermediate');
   });
 
+  // 【補足】basicConstraints を全く持たない v3 のチェーン終端を名指しすることを確認。
   it('names a v3 chain terminator with no basicConstraints at all', () => {
     // R5-1: the terminator check read basicConstraints' PRESENCE, so a v3 root
     // carrying only a subjectKeyIdentifier — `.ca === false`, no
@@ -4455,6 +4914,12 @@ describe.skipIf(!loaderOracleAvailable)('describeWorkerTlsTrustGaps', () => {
     // Node v22.23.0 / OpenSSL 3.0.13 with this exact file as the served chain
     // and the trust store: authorized=false, code=INVALID_PURPOSE, while the
     // daemon, /health and the boot log all stay green.
+    //
+    // 日本語
+    // R5-1: 終端チェックは basicConstraints の「有無」を読んでいたので、subjectKeyIdentifier だけを持つ v3 ルート
+    // （`.ca === false`、basicConstraints OID 無し、keyCertSign 無し）はそのまま通り、ブートはギャップ 0 と報告していた。
+    // OpenSSL はそのルートを発行者として拒否する。Node v22.23.0 / OpenSSL 3.0.13 で、このファイルを提供チェーン兼
+    // トラストストアとして実測: authorized=false, code=INVALID_PURPOSE。その間もデーモン・/health・ブートログはすべて正常。
     const gaps = describeWorkerTlsTrustGaps({
       cert: Buffer.from(TEST_TLS_CERT_FULLCHAIN_V3_NO_CONSTRAINTS_ROOT),
       certPath: '/certs/fullchain.pem',
@@ -4465,11 +4930,16 @@ describe.skipIf(!loaderOracleAvailable)('describeWorkerTlsTrustGaps', () => {
     expect(gaps[0]).toContain('qwen v3 no-constraints test root');
   });
 
+  // 【補足】keyUsage だけで証明書署名を許可するルートは引き続き信頼することを確認（誤警報防止の対照群）。
   it('keeps trusting a root whose keyUsage alone allows certificate signing', () => {
     // The control for R5-1, and what stops the widened check from crying wolf:
     // the same geometry with `keyUsage keyCertSign` and still no
     // basicConstraints. `X509_check_ca` returns 4 for it and the same
     // measurement handshakes authorized=true.
+    //
+    // 日本語
+    // R5-1 の対照群で、広げたチェックが誤警報しないようにするもの: 同じ形で `keyUsage keyCertSign` を持ち、
+    // basicConstraints はやはり無い。`X509_check_ca` は 4 を返し、同じ実測で authorized=true でハンドシェイクする。
     expect(
       describeWorkerTlsTrustGaps({
         cert: Buffer.from(TEST_TLS_CERT_FULLCHAIN_KEY_CERT_SIGN_ROOT),
@@ -4479,6 +4949,7 @@ describe.skipIf(!loaderOracleAvailable)('describeWorkerTlsTrustGaps', () => {
     ).toEqual([]);
   });
 
+  // 【補足】v1 の中間証明書を経由するチェーンを名指しすることを確認。
   it('names a chain that passes through a v1 intermediate', () => {
     // R5-26: the intermediate check is the broad `!issuer.ca`, and the only
     // fixture pinning it was an explicit CA:FALSE one — so narrowing it to the
@@ -4488,6 +4959,13 @@ describe.skipIf(!loaderOracleAvailable)('describeWorkerTlsTrustGaps', () => {
     // only. Measured on Node v22.23.0 / OpenSSL 3.0.13 with this file as the
     // served chain and the trust store: authorized=false,
     // code=INVALID_PURPOSE.
+    //
+    // 日本語
+    // R5-26: 中間証明書のチェックは広い `!issuer.ca` で、それを固定するフィクスチャは明示的な CA:FALSE の 1 つだけだった —
+    // そのため、終端用の basicConstraints 有無テストに狭めても全テストが通ってしまい、v1 の中間証明書
+    // （`-extfile` なしで署名した社内 PKI）がそれを越えてアンカー済みと報告されていた。v1 の例外は自己署名の
+    // 「ルート」だけのもの。Node v22.23.0 / OpenSSL 3.0.13 で、このファイルを提供チェーン兼トラストストアとして実測:
+    // authorized=false, code=INVALID_PURPOSE。
     const gaps = describeWorkerTlsTrustGaps({
       cert: Buffer.from(TEST_TLS_CERT_FULLCHAIN_V1_INTERMEDIATE),
       certPath: '/certs/fullchain.pem',
@@ -4498,12 +4976,19 @@ describe.skipIf(!loaderOracleAvailable)('describeWorkerTlsTrustGaps', () => {
     expect(gaps[0]).toContain('qwen v1 test intermediate');
   });
 
+  // 【補足】提供ファイルが読み込めない場合、オペレーター CA が捨てられることを報告することを確認。
   it('reports the discarded operator CA when the serving file is unloadable', () => {
     // R4-3: the model merged the operator CA into the serving chain
     // unconditionally, but `resolveWorkerCaCertPath` does the opposite when
     // the SERVING file yields no loadable block — `daemonBlocks === undefined`
     // discards the operator CA and hands workers the serving file alone. Boot
     // therefore reported no gap while every worker handshake failed.
+    //
+    // 日本語
+    // R4-3: モデルはオペレーター CA を無条件に提供チェーンへマージしていたが、`resolveWorkerCaCertPath` は
+    // 提供ファイルから読み込めるブロックが得られないと逆のことをする — `daemonBlocks === undefined` で
+    // オペレーター CA を捨て、提供ファイルだけをワーカーへ渡す。そのためブートはギャップ無しと報告し、
+    // ワーカーのハンドシェイクはすべて失敗していた。
     const der = new X509Certificate(TEST_TLS_CERT_FULLCHAIN_LEAF_ONLY).raw;
     const gaps = describeWorkerTlsTrustGaps({
       cert: der,
@@ -4522,17 +5007,25 @@ describe.skipIf(!loaderOracleAvailable)('describeWorkerTlsTrustGaps', () => {
       ),
     ).toBe(true);
     // The operator CA no longer anchors a chain the workers never receive.
+    // ワーカーが受け取らないチェーンを、オペレーター CA がアンカーすることはもう無い。
     expect(
       gaps.some((gap) => gap.includes('UNABLE_TO_VERIFY_LEAF_SIGNATURE')),
     ).toBe(true);
   });
 
+  // 【補足】オペレーター CA 未設定で提供ファイルが読み込めない場合も名指しすることを確認。
   it('names the unloadable serving file with no operator CA set', () => {
     // R6-1: the no-operator twin of R4-3. The workers receive the serving file
     // as their whole bundle and their loader takes NOTHING from it, so gating
     // this gap on `operatorChain` reported zero gaps at boot while every
     // worker restart-looped UNABLE_TO_VERIFY_LEAF_SIGNATURE — the precise
     // failure mode this function exists to name.
+    //
+    // 日本語
+    // R6-1: R4-3 のオペレーター CA 無し版。ワーカーは提供ファイルをバンドル全体として受け取るが、ローダーは
+    // そこから何も取り出さない。このギャップを `operatorChain` で条件付けていたため、ブートはギャップ 0 と報告し、
+    // すべてのワーカーが UNABLE_TO_VERIFY_LEAF_SIGNATURE で再起動ループしていた — この関数が名指しするために
+    // 存在する、まさにその障害モード。
     const der = new X509Certificate(TEST_TLS_CERT_FULLCHAIN_LEAF_ONLY).raw;
     const gaps = describeWorkerTlsTrustGaps({
       cert: der,
@@ -4547,9 +5040,11 @@ describe.skipIf(!loaderOracleAvailable)('describeWorkerTlsTrustGaps', () => {
       ),
     ).toBe(true);
     // Without an operator CA there is nothing to call discarded.
+    // オペレーター CA が無ければ「捨てられた」と言う対象も無い。
     expect(gaps.some((gap) => gap.includes('is discarded'))).toBe(false);
   });
 
+  // 【補足】提供ファイルと一緒に捨てたオペレーター CA を、アンカーしない原因として責めないことを確認。
   it('does not blame the operator CA it discarded along with the serving file', () => {
     // R6-3: in the discard scenario the operator file failed to anchor only
     // because it was thrown away with the unloadable serving file — the gap
@@ -4557,6 +5052,12 @@ describe.skipIf(!loaderOracleAvailable)('describeWorkerTlsTrustGaps', () => {
     // contents "do not carry a certificate that anchors it" and sending the
     // operator to re-point NODE_EXTRA_CA_CERTS is false and a no-op here: the
     // variable already points at the issuing CA.
+    //
+    // 日本語
+    // R6-3: 破棄のシナリオでは、オペレーターのファイルがアンカーできなかったのは、読み込めない提供ファイルと
+    // 一緒に捨てられたからにすぎない — 上のギャップが既にそれを述べ、有効な対処法も示している。その中身が
+    // 「アンカーする証明書を含まない」と主張し、NODE_EXTRA_CA_CERTS の向け直しをオペレーターに促すのは誤りで、
+    // ここでは何の効果も無い: 変数は既に発行元 CA を指している。
     const der = new X509Certificate(TEST_TLS_CERT_FULLCHAIN_LEAF_ONLY).raw;
     const gaps = describeWorkerTlsTrustGaps({
       cert: der,
@@ -4567,6 +5068,9 @@ describe.skipIf(!loaderOracleAvailable)('describeWorkerTlsTrustGaps', () => {
     });
     // The discard gap names the same error code, so select the ANCHOR gap by
     // the claim under test.
+    //
+    // 日本語
+    // 破棄のギャップも同じエラーコードを示すので、テスト対象の主張で「アンカー」のギャップを選び出す。
     const anchorGap = gaps.find((gap) =>
       gap.includes('is issued by another CA'),
     );
@@ -4580,6 +5084,10 @@ describe.skipIf(!loaderOracleAvailable)('describeWorkerTlsTrustGaps', () => {
     );
     // Control: the very same operator file anchors whenever it is not
     // discarded, which is what makes the claim above false rather than unlucky.
+    //
+    // 日本語
+    // 対照: 同じオペレーターファイルは破棄されなければ必ずアンカーする。これこそが上の主張を
+    // 「不運」ではなく「誤り」にしている。
     expect(
       describeWorkerTlsTrustGaps({
         cert: Buffer.from(TEST_TLS_CERT_FULLCHAIN_LEAF_ONLY),
@@ -4591,6 +5099,7 @@ describe.skipIf(!loaderOracleAvailable)('describeWorkerTlsTrustGaps', () => {
     ).toEqual([]);
   });
 
+  // 【補足】読めないオペレーター CA は「空」ではなく「読めない」として名指しすることを確認。
   it('names an unreadable operator CA as unreadable, not as empty', () => {
     // R6-4: a root-owned mode-600 CA file (certbot/mkcert defaults) holding
     // exactly the issuing CA used to be downgraded to "no contents", so the
@@ -4598,6 +5107,12 @@ describe.skipIf(!loaderOracleAvailable)('describeWorkerTlsTrustGaps', () => {
     // it" and to point NODE_EXTRA_CA_CERTS at the issuing CA — an unknowable
     // content claim plus an action they had already taken. The real fix is
     // permissions.
+    //
+    // 日本語
+    // R6-4: 発行元 CA をちょうど含む、root 所有・モード 600 の CA ファイル（certbot/mkcert の既定）が
+    // 「中身無し」に格下げされ、オペレーターは「アンカーする証明書を含まない」と告げられ、NODE_EXTRA_CA_CERTS を
+    // 発行元 CA に向けるよう促されていた — 知り得ない中身についての主張に加え、既に実施済みの対処。
+    // 本当の解決策はパーミッション。
     const gaps = describeWorkerTlsTrustGaps({
       cert: Buffer.from(TEST_TLS_CERT_FULLCHAIN_LEAF_ONLY),
       certPath: '/certs/daemon.pem',
@@ -4618,6 +5133,7 @@ describe.skipIf(!loaderOracleAvailable)('describeWorkerTlsTrustGaps', () => {
     }
   });
 
+  // 【補足】読み込みエラーがあっても提供ファイル自身がアンカーする場合は、障害を予言しないことを確認。
   it('does not predict an outage when a read error leaves the serving file anchoring itself', () => {
     // R7-2: `resolveWorkerCaCertPath`'s catch hands the workers the SERVING
     // file as their extra-CA store, so a fullchain (certbot/mkcert's normal
@@ -4626,6 +5142,13 @@ describe.skipIf(!loaderOracleAvailable)('describeWorkerTlsTrustGaps', () => {
     // "Every worker handshake ... will fail UNABLE_TO_VERIFY_LEAF_SIGNATURE".
     // The one test that set `operatorCaCertReadError` used a leaf-only serving
     // file, where the claim happens to hold.
+    //
+    // 日本語
+    // R7-2: `resolveWorkerCaCertPath` の catch はワーカーに「提供」ファイルを追加 CA ストアとして渡すので、
+    // fullchain（certbot/mkcert の通常の形）はそれを通じて自身をアンカーする — この関数内のアンカー探索も
+    // `anchored: true` を返す — にもかかわらず、このギャップは「すべてのワーカーハンドシェイクが ...
+    // UNABLE_TO_VERIFY_LEAF_SIGNATURE で失敗する」と断言していた。`operatorCaCertReadError` を設定する
+    // 唯一のテストはリーフだけの提供ファイルを使っており、そこではたまたまその主張が成り立っていた。
     const gaps = describeWorkerTlsTrustGaps({
       cert: Buffer.from(TEST_TLS_CERT_FULLCHAIN),
       certPath: '/certs/daemon.pem',
@@ -4635,6 +5158,10 @@ describe.skipIf(!loaderOracleAvailable)('describeWorkerTlsTrustGaps', () => {
     });
     // Control: the same serving file with no read error reports no gap at all,
     // which is what makes the outage claim false rather than merely unproven.
+    //
+    // 日本語
+    // 対照: 読み込みエラーの無い同じ提供ファイルはギャップを全く報告しない。
+    // これが障害の主張を「未証明」ではなく「誤り」にしている。
     expect(
       describeWorkerTlsTrustGaps({
         cert: Buffer.from(TEST_TLS_CERT_FULLCHAIN),
@@ -4650,6 +5177,10 @@ describe.skipIf(!loaderOracleAvailable)('describeWorkerTlsTrustGaps', () => {
     // The leaf-only serving file DOES lose its anchor with the same read
     // error, so the outage sentence has to survive there — this is a scoping
     // fix, not a deletion.
+    //
+    // 日本語
+    // リーフだけの提供ファイルは同じ読み込みエラーで実際にアンカーを失うので、そこでは障害の文言が残らなければならない —
+    // これは削除ではなく適用範囲の修正。
     expect(
       describeWorkerTlsTrustGaps({
         cert: Buffer.from(TEST_TLS_CERT_FULLCHAIN_LEAF_ONLY),
@@ -4666,6 +5197,7 @@ describe.skipIf(!loaderOracleAvailable)('describeWorkerTlsTrustGaps', () => {
     ).toBe(true);
   });
 
+  // 【補足】ワーカーに渡せない提供ファイルについて「アンカーあり」と約束しないことを確認。
   it('does not promise an anchor the serving file cannot hand the workers', () => {
     // R23-9: when `--tls-cert` holds no block the workers' loader reads — a
     // self-signed leaf exported by `openssl x509 -trustout` — the
@@ -4678,6 +5210,15 @@ describe.skipIf(!loaderOracleAvailable)('describeWorkerTlsTrustGaps', () => {
     // unloadable file verbatim and their loader extracts nothing from it, so
     // every handshake fails (measured on Node v22.23.2, worker shape:
     // DEPTH_ZERO_SELF_SIGNED_CERT) and fixing the CA file changes nothing.
+    //
+    // 日本語
+    // R23-9: `--tls-cert` がワーカーのローダーが読むブロックを持たない場合 — `openssl x509 -trustout` で
+    // 出力した自己署名リーフ — `servingBlocks === undefined` のフォールバックが探索にリーフを保持済みとして扱わせるので、
+    // ワーカーが受け取らない証明書について `anchored: true` を返し、この分岐は提供ファイルが「自身のアンカーを持つ」
+    // と告げて CA ファイルのパーミッション修正を促していた。その状態ではどちらの主張も誤り:
+    // `resolveWorkerCaCertPath` の読み込みエラー時フォールバックは読めないファイルをそのままワーカーへ渡し、
+    // ローダーはそこから何も取り出さないので、すべてのハンドシェイクが失敗し（Node v22.23.2、ワーカー形で実測:
+    // DEPTH_ZERO_SELF_SIGNED_CERT）、CA ファイルを直しても何も変わらない。
     const trustLabelled = TEST_TLS_CERT_SELF_SIGNED_NON_CA.replace(
       /^-----BEGIN CERTIFICATE-----([\s\S]*?)-----END CERTIFICATE-----/,
       '-----BEGIN TRUSTED CERTIFICATE-----$1-----END TRUSTED CERTIFICATE-----',
@@ -4697,6 +5238,7 @@ describe.skipIf(!loaderOracleAvailable)('describeWorkerTlsTrustGaps', () => {
     expect(readErrorGap).not.toContain("Fix that file's permissions or path");
     expect(readErrorGap).toContain('changes nothing');
     // The outage itself keeps being named by the sibling gap.
+    // 障害そのものは兄弟のギャップが引き続き名指しする。
     expect(
       gaps.some(
         (gap) =>
@@ -4706,6 +5248,7 @@ describe.skipIf(!loaderOracleAvailable)('describeWorkerTlsTrustGaps', () => {
     ).toBe(true);
   });
 
+  // 【補足】keyUsage が原因で拒否される自己署名終端を、CA:FALSE とは区別した文言で名指しすることを確認。
   it('names a self-signed terminator refused for keyUsage, not for CA:FALSE', () => {
     // R7-1: `cannotIssueCertificates` refuses a terminator for three
     // independent reasons and this branch described only one. A CA:TRUE root
@@ -4714,6 +5257,13 @@ describe.skipIf(!loaderOracleAvailable)('describeWorkerTlsTrustGaps', () => {
     // Node v22.23.0 / OpenSSL 3.0.13: "key usage does not include certificate
     // signing"), and to reissue with CA:TRUE — which it already is. Both
     // remedies were no-ops, so the operator loops reissue/restart.
+    //
+    // 日本語
+    // R7-1: `cannotIssueCertificates` は 3 つの独立した理由で終端を拒否するが、この分岐はそのうち 1 つしか
+    // 説明していなかった。keyUsage に keyCertSign を欠く CA:TRUE のルートは「basicConstraints CA:FALSE を持つ」（誤り）、
+    // ハンドシェイクは INVALID_PURPOSE で失敗する（Node v22.23.0 / OpenSSL 3.0.13 で実測すると
+    // "key usage does not include certificate signing"）、CA:TRUE で再発行せよ（既にそうなっている）と告げられていた。
+    // どちらの対処も無意味なので、オペレーターは再発行/再起動を繰り返すことになる。
     const gaps = describeWorkerTlsTrustGaps({
       cert: Buffer.from(TEST_TLS_CERT_FULLCHAIN_NO_KEY_CERT_SIGN_ROOT),
       certPath: '/certs/daemon.pem',
@@ -4727,11 +5277,18 @@ describe.skipIf(!loaderOracleAvailable)('describeWorkerTlsTrustGaps', () => {
     // The three claims the old wording made about this certificate, each
     // false: it is CA:TRUE, the code is not INVALID_PURPOSE, and reissuing it
     // "with CA:TRUE" changes nothing.
+    //
+    // 日本語
+    // 旧文言がこの証明書について述べていた 3 つの主張はいずれも誤り: これは CA:TRUE であり、コードは
+    // INVALID_PURPOSE ではなく、「CA:TRUE で」再発行しても何も変わらない。
     expect(gaps[0]).not.toContain('basicConstraints CA:FALSE');
     expect(gaps[0]).not.toContain('INVALID_PURPOSE');
     expect(gaps[0]).not.toContain('Reissue that certificate with CA:TRUE');
     // The CA:FALSE terminator keeps its own wording — the split must not
     // collapse both causes onto the keyUsage branch.
+    //
+    // 日本語
+    // CA:FALSE の終端は独自の文言を保つ — 分割によって両方の原因が keyUsage の分岐に潰れてはならない。
     const caFalseGaps = describeWorkerTlsTrustGaps({
       cert: Buffer.from(TEST_TLS_CERT_FULLCHAIN_NON_CA_ROOT),
       certPath: '/certs/daemon.pem',
@@ -4747,6 +5304,7 @@ describe.skipIf(!loaderOracleAvailable)('describeWorkerTlsTrustGaps', () => {
     ).toBe(true);
   });
 
+  // 【補足】ラベルによりローダーから隠れたリーフでも、探索は提供されるリーフから開始することを確認。
   it('anchors the walk at the served leaf when its label hides it from the loader', () => {
     // R8-1: `servingBlocks[0]` was assumed to be the served leaf, but the
     // loader takes nothing from a `-----BEGIN TRUSTED CERTIFICATE-----` block
@@ -4764,6 +5322,19 @@ describe.skipIf(!loaderOracleAvailable)('describeWorkerTlsTrustGaps', () => {
     // "key usage does not include certificate signing", capable root
     // authorizes — and before the fix the diagnostic returned `[]` for all
     // three.
+    //
+    // 日本語
+    // R8-1: `servingBlocks[0]` が提供されるリーフだと仮定されていたが、ローダーは
+    // `-----BEGIN TRUSTED CERTIFICATE-----` ブロック（`openssl x509 -trustout` が書き出すもの）から何も取り出さないので、
+    // `trusted リーフ + 通常のルート` の提供ファイルは `servingBlocks = [root]` になる。すると探索は「ルート」から深さ 0 で
+    // 始まり、そこではリーフ深さの例外により CA 能力チェックが免除される — そのため能力の無いルートがギャップ 0 で
+    // アンカー済みと報告され、ワーカーのハンドシェイクはすべて失敗していた。ブートはどちらにせよ正常:
+    // `X509Certificate` は trusted ラベルを読み、`createSecureContext` はそのファイルを提供する。
+    //
+    // Node v22.23.0 / OpenSSL 3.0.13 のワーカー形（提供ファイルを提供チェーン兼 NODE_EXTRA_CA_CERTS に）で実測:
+    // CA:FALSE のルートは INVALID_PURPOSE、keyCertSign なしの CA:TRUE ルートは
+    // "key usage does not include certificate signing" で失敗し、能力のあるルートは認可される — そして修正前の診断は
+    // 3 つすべてに `[]` を返していた。
     const trustLabelLeaf = (pem: string): string =>
       pem.replace(
         /^-----BEGIN CERTIFICATE-----([\s\S]*?)-----END CERTIFICATE-----/,
@@ -4791,6 +5362,10 @@ describe.skipIf(!loaderOracleAvailable)('describeWorkerTlsTrustGaps', () => {
 
     // The control that stops the widened walk from crying wolf: the same
     // label-hidden leaf over a CAPABLE root authorizes, so it must stay quiet.
+    //
+    // 日本語
+    // 広げた探索が誤警報しないための対照: 能力のあるルートの下にある同じラベル隠しリーフは認可されるので、
+    // 警告してはならない。
     expect(
       describeWorkerTlsTrustGaps({
         cert: Buffer.from(trustLabelLeaf(TEST_TLS_CERT_FULLCHAIN)),
@@ -4800,6 +5375,7 @@ describe.skipIf(!loaderOracleAvailable)('describeWorkerTlsTrustGaps', () => {
     ).toEqual([]);
   });
 
+  // 【補足】緩い分割が最初に一致したものではなく、ブートがパースしたリーフで判定することを確認。
   it('judges the leaf boot parsed, not the one a loose split matched first', () => {
     // R6-2: `parseCertChain`'s regex is unanchored, so an INDENTED leading
     // block — prose to `new X509Certificate` and to the workers' loader — was
@@ -4811,6 +5387,16 @@ describe.skipIf(!loaderOracleAvailable)('describeWorkerTlsTrustGaps', () => {
     // the column-0 readers while leaving the loose regex a parseable match.
     // Verified on this buffer — `new X509Certificate` returns the SECOND
     // certificate while the regex's first match is the decoy.
+    //
+    // 日本語
+    // R6-2: `parseCertChain` の正規表現はアンカーされていないので、インデントされた先頭ブロック —
+    // `new X509Certificate` やワーカーのローダーにとっては地の文 — がリーフとして選ばれ、リーフ依存の
+    // チェックはすべてデーモンが提供しない証明書を判定していた。実測: ブートは正しいブロックをパースし、
+    // デーモンはそれを提供し、ワーカーのハンドシェイクは ERR_TLS_CERT_ALTNAME_INVALID で失敗するのに、
+    // これはギャップを全く報告しなかった。
+    // インデントするのは BEGIN 行だけ: それにより 0 桁目から読む側には地の文となり、緩い正規表現には
+    // パース可能な一致として残る。このバッファで確認済み — `new X509Certificate` は「2 つ目」の証明書を返し、
+    // 正規表現の最初の一致は囮（decoy）。
     const indentedDecoy = TEST_TLS_CERT.trim()
       .split('\n')
       .map((line, at) => (at === 0 ? `  ${line}` : line))
@@ -4825,6 +5411,7 @@ describe.skipIf(!loaderOracleAvailable)('describeWorkerTlsTrustGaps', () => {
     ).toBe(true);
   });
 
+  // 【補足】keyUsage に keyCertSign を欠く中間証明書を名指しすることを確認。
   it('names an intermediate whose keyUsage omits keyCertSign', () => {
     // R6-5: `checkIssued` enforces the ISSUER's keyUsage, so keying the issuer
     // SEARCH on it meant such an intermediate was never found and the walk
@@ -4832,6 +5419,11 @@ describe.skipIf(!loaderOracleAvailable)('describeWorkerTlsTrustGaps', () => {
     // the bundle anchors their trust"), predicted code and remedy are all
     // wrong here: the issuing chain IS in the bundle and no
     // NODE_EXTRA_CA_CERTS change can fix it.
+    //
+    // 日本語
+    // R6-5: `checkIssued` は「発行者」の keyUsage を強制するので、発行者の「探索」をそれで行うと、そのような中間証明書は
+    // 見つからず、探索は汎用の「アンカー無し」ギャップに落ちていた — その原因（「バンドル内に信頼をアンカーするものが無い」）、
+    // 予測コード、対処法はすべてここでは誤り: 発行チェーンはバンドル内に「あり」、NODE_EXTRA_CA_CERTS をどう変えても直らない。
     const gaps = describeWorkerTlsTrustGaps({
       cert: Buffer.from(TEST_TLS_CERT_FULLCHAIN_NO_KEY_CERT_SIGN_INTERMEDIATE),
       certPath: '/certs/daemon.pem',
@@ -4846,6 +5438,7 @@ describe.skipIf(!loaderOracleAvailable)('describeWorkerTlsTrustGaps', () => {
     );
   });
 
+  // 【補足】extendedKeyUsage に serverAuth を欠く中間証明書を名指しすることを確認。
   it('names an intermediate whose extendedKeyUsage omits serverAuth', () => {
     // R23-29: `tlsServerPurposeDefect` judged the LEAF alone, but OpenSSL's
     // `check_purpose_ssl_server` applies the EKU test to every certificate
@@ -4854,6 +5447,12 @@ describe.skipIf(!loaderOracleAvailable)('describeWorkerTlsTrustGaps', () => {
     // every worker handshake failed INVALID_PURPOSE (see the fixture's
     // measurement note; `anyExtendedKeyUsage` does not rescue the chain
     // either).
+    //
+    // 日本語
+    // R23-29: `tlsServerPurposeDefect` はリーフだけを判定していたが、OpenSSL の `check_purpose_ssl_server` は
+    // EKU テストをチェーン内のすべての証明書に適用する — clientAuth だけを持つ CA:TRUE keyCertSign の中間証明書は
+    // `anchored: true` まで辿りギャップ 0 と報告され、ワーカーのハンドシェイクはすべて INVALID_PURPOSE で失敗していた
+    // （フィクスチャの実測メモ参照。`anyExtendedKeyUsage` でもチェーンは救われない）。
     const gaps = describeWorkerTlsTrustGaps({
       cert: Buffer.from(TEST_TLS_CERT_CLIENT_EKU_CHAIN),
       certPath: '/certs/daemon.pem',
@@ -4865,6 +5464,9 @@ describe.skipIf(!loaderOracleAvailable)('describeWorkerTlsTrustGaps', () => {
     expect(gaps[0]).toContain('INVALID_PURPOSE');
     // The control: the same chain with a serverAuth-EKU intermediate
     // authorizes and must stay quiet.
+    //
+    // 日本語
+    // 対照: serverAuth EKU の中間証明書を持つ同じチェーンは認可されるので、警告してはならない。
     expect(
       describeWorkerTlsTrustGaps({
         cert: Buffer.from(TEST_TLS_CERT_SERVER_EKU_CHAIN),
@@ -4874,11 +5476,17 @@ describe.skipIf(!loaderOracleAvailable)('describeWorkerTlsTrustGaps', () => {
     ).toEqual([]);
   });
 
+  // 【補足】CA の pathLenConstraint（中間証明書の段数制限）を超えるチェーンを名指しすることを確認。
   it('names a chain that exceeds a CA pathLenConstraint', () => {
     // R6-6: the constraint sits unread inside the same basicConstraints value
     // the capability checks already extract, so this chain walked to
     // `anchored: true` with ZERO gaps while every worker handshake failed
     // PATH_LENGTH_EXCEEDED and restart-looped against a silent daemon log.
+    //
+    // 日本語
+    // R6-6: この制約は、能力チェックが既に取り出している同じ basicConstraints の値の中で読まれずに放置されていたため、
+    // このチェーンはギャップ「0」で `anchored: true` まで辿り、ワーカーのハンドシェイクはすべて
+    // PATH_LENGTH_EXCEEDED で失敗し、何も出ないデーモンログの裏で再起動ループしていた。
     const gaps = describeWorkerTlsTrustGaps({
       cert: Buffer.from(TEST_TLS_CERT_FULLCHAIN_PATHLEN_0),
       certPath: '/certs/daemon.pem',
@@ -4892,11 +5500,17 @@ describe.skipIf(!loaderOracleAvailable)('describeWorkerTlsTrustGaps', () => {
     expect(gaps[0]).toContain('PathLen0 Root');
   });
 
+  // 【補足】pathLenConstraint をちょうど満たすチェーンでは警告しないことを確認。
   it('stays quiet for a chain sitting exactly at its CA pathLenConstraint', () => {
     // The control that keeps the constraint from crying wolf, and the one that
     // catches an off-by-one: the SAME `pathlen:0` root directly over the leaf
     // is a valid path — 0 intermediates below it, measured `authorized: true`.
     // A `>=` comparison reports this healthy chain as PATH_LENGTH_EXCEEDED.
+    //
+    // 日本語
+    // 制約の誤警報を防ぎ、off-by-one も捕まえる対照: 「同じ」`pathlen:0` ルートがリーフの直上にあるのは
+    // 有効な経路 — その下の中間は 0 個、実測で `authorized: true`。`>=` 比較だとこの健全なチェーンを
+    // PATH_LENGTH_EXCEEDED と報告してしまう。
     expect(
       describeWorkerTlsTrustGaps({
         cert: Buffer.from(TEST_TLS_CERT_PATHLEN_0_DIRECT_LEAF),
@@ -4908,6 +5522,7 @@ describe.skipIf(!loaderOracleAvailable)('describeWorkerTlsTrustGaps', () => {
     ).toEqual([]);
   });
 
+  // 【補足】ワーカーが受け取らない自己署名リーフを報告することを確認。
   it('reports the self-signed leaf the workers never receive', () => {
     // R8-1: the fingerprint check upstream only decides whether to PREPEND
     // the boot-parsed leaf to the modeled worker store. Once prepended, a
@@ -4923,6 +5538,18 @@ describe.skipIf(!loaderOracleAvailable)('describeWorkerTlsTrustGaps', () => {
     // and `tls.createSecureContext` serves it, while a worker handshake with
     // the same file as NODE_EXTRA_CA_CERTS fails DEPTH_ZERO_SELF_SIGNED_CERT
     // with an EMPTY stderr — no warning anywhere.
+    //
+    // 日本語
+    // R8-1: 上流のフィンガープリントチェックは、ブートでパースしたリーフをモデル化したワーカーストアの先頭に
+    // 「追加するかどうか」を決めるだけ。追加されると、自己署名リーフは経路長 1 で探索を自己アンカーしていた —
+    // リーフ深さでは CA 制約が免除されるので無条件にアンカー済み — そしてワーカーが持っていない証明書について
+    // ブートはギャップ 0 と報告していた。
+    //
+    // 自己署名証明書は「それ自身」がトラストストアにある場合にのみ検証されるので、これは診断が捕まえるべき
+    // サイレントな正常表示の障害そのもの。Node v22.23.0 でまさにこの形（`openssl x509 -trustout` の
+    // TRUSTED CERTIFICATE ラベル下の自己署名ループバックリーフ + 無関係な通常ルート）を実測:
+    // `new X509Certificate` はパースし `tls.createSecureContext` は提供するが、同じファイルを NODE_EXTRA_CA_CERTS
+    // にしたワーカーのハンドシェイクは DEPTH_ZERO_SELF_SIGNED_CERT で失敗し、stderr は「空」— どこにも警告が出ない。
     const trustLabelled = TEST_TLS_CERT_SELF_SIGNED_NON_CA.replace(
       /^-----BEGIN CERTIFICATE-----([\s\S]*?)-----END CERTIFICATE-----/,
       '-----BEGIN TRUSTED CERTIFICATE-----$1-----END TRUSTED CERTIFICATE-----',
@@ -4942,14 +5569,24 @@ describe.skipIf(!loaderOracleAvailable)('describeWorkerTlsTrustGaps', () => {
     // Not the wrong diagnosis: this leaf is self-signed, so the generic
     // unanchored message ("is issued by another CA") would send the operator
     // after a CA that does not exist.
+    //
+    // 日本語
+    // 誤った診断にしないこと: このリーフは自己署名なので、汎用の「アンカー無し」メッセージ
+    // （「別の CA が発行している」）は、存在しない CA をオペレーターに探させてしまう。
     expect(gaps[0]).not.toContain('issued by another CA');
   });
 
+  // 【補足】CA:FALSE を持つ自己署名リーフは引き続き信頼することを確認。
   it('keeps trusting a self-signed leaf that carries CA:FALSE', () => {
     // The constraint binds only past the leaf: a CA:FALSE self-signed cert in
     // its OWN trust store is verified at depth 0 and handshakes fine
     // (measured on Node 22), so requiring CA:TRUE here would cry wolf on the
     // ordinary `openssl req -x509` daemon cert.
+    //
+    // 日本語
+    // 制約が効くのはリーフより上だけ: 自身のトラストストアにある CA:FALSE の自己署名証明書は深さ 0 で
+    // 検証されハンドシェイクも成功する（Node 22 で実測）ので、ここで CA:TRUE を要求すると、
+    // 普通の `openssl req -x509` のデーモン証明書で誤警報を出してしまう。
     expect(
       describeWorkerTlsTrustGaps({
         cert: Buffer.from(TEST_TLS_CERT_SELF_SIGNED_NON_CA),
@@ -4959,6 +5596,7 @@ describe.skipIf(!loaderOracleAvailable)('describeWorkerTlsTrustGaps', () => {
     ).toEqual([]);
   });
 
+  // 【補足】証明書が読めない場合はブートのパースガードに任せ、ここでは何も報告しないことを確認。
   it('defers to the boot parse guard on an unreadable certificate', () => {
     expect(
       describeWorkerTlsTrustGaps({
@@ -4969,6 +5607,7 @@ describe.skipIf(!loaderOracleAvailable)('describeWorkerTlsTrustGaps', () => {
     ).toEqual([]);
   });
 
+  // 【補足】basicConstraints を持たない v1 ルートは引き続き信頼することを確認。
   it('keeps trusting a v1 root that carries no basicConstraints at all', () => {
     // R3-8: `X509Certificate.ca` is false both for an explicit CA:FALSE and
     // for a v1/no-extension root, but OpenSSL accepts the second as an issuer.
@@ -4976,6 +5615,12 @@ describe.skipIf(!loaderOracleAvailable)('describeWorkerTlsTrustGaps', () => {
     // with the v1 root as the trust store handshakes authorized=true, so the
     // INVALID_PURPOSE warning here would send the operator to reissue a CA
     // that already works.
+    //
+    // 日本語
+    // R3-8: `X509Certificate.ca` は明示的な CA:FALSE でも v1/拡張なしのルートでも false だが、OpenSSL は後者を
+    // 発行者として受け入れる。Node 22 / OpenSSL 3 でこの組を実測: v1 ルートをトラストストアにしてリーフを提供すると
+    // authorized=true でハンドシェイクするので、ここで INVALID_PURPOSE の警告を出すと、既に動作している CA の
+    // 再発行へオペレーターを誘導してしまう。
     expect(
       describeWorkerTlsTrustGaps({
         cert: Buffer.from(TEST_TLS_CERT_FULLCHAIN_V1_ROOT),
@@ -4985,6 +5630,7 @@ describe.skipIf(!loaderOracleAvailable)('describeWorkerTlsTrustGaps', () => {
     ).toEqual([]);
   });
 
+  // 【補足】Node のローダーが読めないオペレーター CA ファイル（マーカーが融合した PEM 等）を名指しすることを確認。
   it("names an operator CA file Node's loader cannot read", () => {
     // R3-2: the boot diagnostic used a looser parser than the spawn-time
     // merge. `cat a.pem b.pem` with no trailing newline in a.pem fuses the
@@ -4992,6 +5638,12 @@ describe.skipIf(!loaderOracleAvailable)('describeWorkerTlsTrustGaps', () => {
     // chain anchored, while the merge discarded the file and handed workers
     // the daemon cert alone — daemon log clean, every worker handshake failing
     // UNABLE_TO_VERIFY_LEAF_SIGNATURE.
+    //
+    // 日本語
+    // R3-2: ブート時の診断は、起動時マージより緩いパーサーを使っていた。a.pem の末尾に改行が無い状態で
+    // `cat a.pem b.pem` するとマーカーが 1 行に融合する: 緩い正規表現はそれでも CA を見てチェーンをアンカー済みと
+    // 判定していたが、マージ側はファイルを捨ててデーモン証明書だけをワーカーに渡していた — デーモンログはきれいなまま、
+    // すべてのワーカーハンドシェイクが UNABLE_TO_VERIFY_LEAF_SIGNATURE で失敗。
     const root = fullchainRootPem();
     const fused = `${root.trimEnd()}${root}`;
     expect(fused).toContain(
@@ -5007,6 +5659,10 @@ describe.skipIf(!loaderOracleAvailable)('describeWorkerTlsTrustGaps', () => {
     // R4-7: `.some()` alone lets a mutant that pushes the unanchored gap twice
     // through, duplicating warnings in the log this diagnostic exists to keep
     // readable. Every single-gap sibling here pins the count; so do these.
+    //
+    // 日本語
+    // R4-7: `.some()` だけだと、アンカー無しギャップを 2 回 push する変異が通り、この診断が読みやすく保つべき
+    // ログに警告が重複してしまう。単一ギャップの兄弟テストはすべて件数を固定しているので、ここでも固定する。
     expect(gaps).toHaveLength(2);
     expect(gaps.some((gap) => gap.includes('/certs/fused.pem'))).toBe(true);
     expect(
@@ -5015,15 +5671,21 @@ describe.skipIf(!loaderOracleAvailable)('describeWorkerTlsTrustGaps', () => {
       ),
     ).toBe(true);
     // And it no longer counts as an anchor.
+    // そして、それはもうアンカーとしては数えられない。
     expect(
       gaps.some((gap) => gap.includes('UNABLE_TO_VERIFY_LEAF_SIGNATURE')),
     ).toBe(true);
   });
 
+  // 【補足】DER 形式のオペレーター CA ファイルはアンカーとして数えないことを確認。
   it('does not count a DER operator CA file as an anchor', () => {
     // R3-2(b): NODE_EXTRA_CA_CERTS is PEM-only — Node never loads a DER file
     // and says nothing about it — but the boot side used to fall back to a DER
     // parse and count it as an anchoring CA.
+    //
+    // 日本語
+    // R3-2(b): NODE_EXTRA_CA_CERTS は PEM 専用 — Node は DER ファイルを決して読み込まず、それについて何も言わない —
+    // しかしブート側は以前 DER としてのパースにフォールバックし、アンカーする CA として数えていた。
     const der = new X509Certificate(fullchainRootPem()).raw;
     const gaps = describeWorkerTlsTrustGaps({
       cert: Buffer.from(TEST_TLS_CERT_FULLCHAIN_LEAF_ONLY),
@@ -5037,6 +5699,12 @@ describe.skipIf(!loaderOracleAvailable)('describeWorkerTlsTrustGaps', () => {
     // anchor gap still satisfies a bare `.some()` — the operator is then told
     // the file 'does not carry a certificate that anchors it' instead of being
     // told to re-export it as PEM. Pin the count and the DER-specific text.
+    //
+    // 日本語
+    // R4-7: 読めないファイル向けメッセージを `-----BEGIN` マーカーの有無で条件付けると DER の診断が落ちる
+    // （DER にはマーカーが無い）一方、汎用のアンカーギャップは素の `.some()` をまだ満たす — するとオペレーターは
+    // PEM として再エクスポートするよう言われる代わりに「アンカーする証明書を含まない」と告げられる。
+    // 件数と DER 固有の文言を固定する。
     expect(gaps).toHaveLength(2);
     expect(gaps.some((gap) => gap.includes('/certs/root.der'))).toBe(true);
     expect(
@@ -5047,9 +5715,14 @@ describe.skipIf(!loaderOracleAvailable)('describeWorkerTlsTrustGaps', () => {
     ).toBe(true);
   });
 
+  // 【補足】CRLF 改行のオペレーター CA ファイルでも引き続きアンカーとして扱うことを確認。
   it('still anchors on a CRLF-terminated operator CA file', () => {
     // R3-1(strict arm): Node's loader accepts CRLF PEM (measured), so a
     // vendor-exported CRLF bundle must not be reported as unreadable.
+    //
+    // 日本語
+    // R3-1（厳格側）: Node のローダーは CRLF の PEM を受け入れる（実測済み）ので、
+    // ベンダーが出力した CRLF のバンドルを読めないと報告してはならない。
     expect(
       describeWorkerTlsTrustGaps({
         cert: Buffer.from(TEST_TLS_CERT_FULLCHAIN_LEAF_ONLY),
@@ -5067,8 +5740,14 @@ describe.skipIf(!loaderOracleAvailable)('describeWorkerTlsTrustGaps', () => {
  * `validatePolicyConfig` helper. Lock the contract so a future
  * refactor can't silently remove the `InvalidPolicyConfigError`
  * class or the validation paths.
+ * 日本語
+ * Wenshao レビュー #4335 / 3272493818 — `validatePolicyConfig` ヘルパーの正常系テスト。
+ * 将来のリファクタリングで `InvalidPolicyConfigError` クラスや検証経路が黙って消えないよう契約を固定する。
+ * 【補足】validatePolicyConfig は settings.json の policy（権限要求の承認戦略 permissionStrategy と
+ * 合議制の定足数 consensusQuorum）をブート時に検証し、ブリッジへ渡す BridgeOptions の値を返す。
  */
 describe('validatePolicyConfig (#4335 boot validation)', () => {
+  // 【補足】policyConfig が空なら両フィールドとも undefined（ブリッジ側の既定値を使う）になることを確認。
   it('returns undefined for both fields when policyConfig is empty', () => {
     expect(validatePolicyConfig()).toEqual({
       permissionPolicy: undefined,
@@ -5080,6 +5759,7 @@ describe('validatePolicyConfig (#4335 boot validation)', () => {
     });
   });
 
+  // 【補足】許可される 4 種類の permissionStrategy リテラルをそれぞれ受け入れることを確認。
   it.each([['first-responder'], ['designated'], ['consensus'], ['local-only']])(
     'accepts the %s permissionStrategy literal',
     (literal) => {
@@ -5090,6 +5770,7 @@ describe('validatePolicyConfig (#4335 boot validation)', () => {
     },
   );
 
+  // 【補足】未知の permissionStrategy は InvalidPolicyConfigError で拒否されることを確認。
   it('throws InvalidPolicyConfigError for an unknown permissionStrategy', () => {
     expect(() => validatePolicyConfig({ permissionStrategy: 'bogus' })).toThrow(
       InvalidPolicyConfigError,
@@ -5099,6 +5780,7 @@ describe('validatePolicyConfig (#4335 boot validation)', () => {
     );
   });
 
+  // 【補足】正の整数でない consensusQuorum（0、負数、小数、NaN）は拒否されることを確認。
   it.each([0, -1, 1.5, Number.NaN])(
     'throws InvalidPolicyConfigError for non-positive-integer consensusQuorum (%s)',
     (badValue) => {
@@ -5111,6 +5793,7 @@ describe('validatePolicyConfig (#4335 boot validation)', () => {
     },
   );
 
+  // 【補足】consensus 戦略と正の整数の定足数の組み合わせは受け入れられることを確認。
   it('accepts a positive-integer consensusQuorum with consensus strategy', () => {
     expect(
       validatePolicyConfig({
@@ -5123,6 +5806,7 @@ describe('validatePolicyConfig (#4335 boot validation)', () => {
     });
   });
 
+  // 【補足】consensus 以外の戦略で consensusQuorum を指定すると、警告したうえで値を捨てることを確認。
   it('warns AND drops consensusQuorum when strategy is not consensus (#4335 / 3273077270)', () => {
     // Wenshao review #4335 / 3273077270 — public contract now
     // matches the warning text: when the operator sets
@@ -5132,6 +5816,12 @@ describe('validatePolicyConfig (#4335 boot validation)', () => {
     // tells them. Pre-fix the function still propagated the value;
     // the downstream mediator ignored it but the function-level
     // contract contradicted itself.
+    //
+    // 日本語
+    // Wenshao レビュー #4335 / 3273077270 — 公開された契約が警告文と一致するようになった: オペレーターが
+    // consensus 以外の戦略と一緒に consensusQuorum を設定すると、その上書きは捨てられる（undefined を返す）ので、
+    // BridgeOptions の内容は警告が伝える内容と矛盾しない。修正前は関数がまだ値を伝播していた。
+    // 下流のメディエーターはそれを無視していたが、関数レベルの契約が自己矛盾していた。
     const warnings: string[] = [];
     const onWarning = vi.fn((m: string) => warnings.push(m));
     const result = validatePolicyConfig(
@@ -5150,6 +5840,7 @@ describe('validatePolicyConfig (#4335 boot validation)', () => {
     expect(warnings[0]).toContain('not "consensus"');
   });
 
+  // 【補足】consensus 戦略と一緒の consensusQuorum では警告しないことを確認。
   it('does not warn when consensusQuorum is set with consensus strategy', () => {
     const onWarning = vi.fn();
     validatePolicyConfig(
@@ -5159,6 +5850,7 @@ describe('validatePolicyConfig (#4335 boot validation)', () => {
     expect(onWarning).not.toHaveBeenCalled();
   });
 
+  // 【補足】エラーメッセージが失敗したフィールド名を含む（オペレーターのデバッグの手がかり）ことを確認。
   it('error messages name the field that failed (operator-debugging signal)', () => {
     expect(() => validatePolicyConfig({ permissionStrategy: 'oops' })).toThrow(
       /permissionStrategy/,
@@ -5169,6 +5861,9 @@ describe('validatePolicyConfig (#4335 boot validation)', () => {
   });
 });
 
+// 【補足】Conversations（ライブ会話）用ディレクトリのルート決定のテスト。既定値 / 環境変数
+// QWEN_CONVERSATIONS_DIR / オプション の 3 経路でルートが決まり、ブート時に固定（pin）されること、
+// 不正値は listen 前に拒否されること、そのルートが通常のワークスペース登録から予約されることを検証する。
 describe('runQwenServe Conversations directory configuration', () => {
   let temporary: string;
   let workspace: string;
@@ -5199,6 +5894,7 @@ describe('runQwenServe Conversations directory configuration', () => {
     fs.rmSync(temporary, { recursive: true, force: true });
   });
 
+  // 【補足】各経路のルートが非同期ブート前に固定され、ディレクトリは作成されず、再起動用（createDaemonUpdateRestarter）にも保持されることを確認。
   it.each(['default', 'environment', 'option'] as const)(
     'pins the %s root before asynchronous boot, without creating it, and preserves it for restart',
     async (source) => {
@@ -5259,6 +5955,7 @@ describe('runQwenServe Conversations directory configuration', () => {
     },
   );
 
+  // 【補足】空文字・相対パス・null などの不正なルート指定が、listen する前に拒否されることを確認（net.Server.listen をスパイ）。
   it.each([
     ['option', ''],
     ['option', 'relative-root'],
@@ -5290,6 +5987,7 @@ describe('runQwenServe Conversations directory configuration', () => {
     },
   );
 
+  // 【補足】環境変数で選んだ Conversations ルートを、通常のワークスペースとして登録できないよう予約することを確認。
   it('reserves the environment-selected root from ordinary workspace registration', async () => {
     const root = path.join(temporary, 'configured-root');
     fs.mkdirSync(root, { mode: 0o700 });
@@ -5311,6 +6009,9 @@ describe('runQwenServe Conversations directory configuration', () => {
  * Integration test: verify daemon logger is initialized and written to
  * during `runQwenServe` boot + shutdown. Uses a fake bridge to avoid
  * spawning real `qwen --acp` child processes.
+ * 日本語
+ * 結合テスト: `runQwenServe` のブートとシャットダウン中にデーモンロガーが初期化され、書き込まれることを確認する。
+ * 本物の `qwen --acp` 子プロセスを起動しないようにフェイクのブリッジを使う。
  */
 describe('runQwenServe daemon logger wiring', () => {
   let tmpDir: string;
@@ -5321,12 +6022,14 @@ describe('runQwenServe daemon logger wiring', () => {
     }
   });
 
+  // 【補足】ブート時にデーモンログファイルが作られ、"daemon started" 行が書かれ、シャットダウン時にフラッシュされることを確認。
   it('creates a daemon log file at boot and flushes on shutdown', async () => {
     tmpDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'qws-dl-')));
     const workspace = tmpDir;
     const debugDir = path.join(tmpDir, 'debug');
 
     // Minimal fake bridge satisfying the shape runQwenServe expects.
+    // runQwenServe が期待する形を満たす最小限のフェイクブリッジ。
     const fakeBridge: HttpAcpBridge = {
       spawnOrAttach: vi.fn(),
       shutdown: vi.fn().mockResolvedValue(undefined),
@@ -5340,6 +6043,7 @@ describe('runQwenServe daemon logger wiring', () => {
     } as unknown as HttpAcpBridge;
 
     // Point daemon logger at our temp debug dir
+    // デーモンロガーの出力先をテスト用の一時 debug ディレクトリに向ける。
     const origEnv = process.env['QWEN_RUNTIME_DIR'];
     process.env['QWEN_RUNTIME_DIR'] = tmpDir;
 
@@ -5356,10 +6060,12 @@ describe('runQwenServe daemon logger wiring', () => {
       );
 
       // Daemon log directory should exist
+      // デーモンログのディレクトリが存在するはず。
       const daemonDir = path.join(debugDir, 'daemon');
       expect(fs.existsSync(daemonDir)).toBe(true);
 
       // Find the stable daemon log file.
+      // 固定名（stable）のデーモンログファイルを探す。
       const logFiles = fs
         .readdirSync(daemonDir)
         .filter((f) => f.endsWith('.log'));
@@ -5370,6 +6076,7 @@ describe('runQwenServe daemon logger wiring', () => {
         'utf8',
       );
       // Should contain the "daemon started" boot line
+      // ブート時の "daemon started" 行を含むはず。
       expect(logContent).toContain('daemon started');
       expect(logContent).toContain(`pid=${process.pid}`);
       expect(logContent).toContain(
@@ -5383,10 +6090,15 @@ describe('runQwenServe daemon logger wiring', () => {
       );
 
       // Close the handle (graceful shutdown)
+      // ハンドルを閉じる（グレースフルシャットダウン）。
       await handle.close();
 
       // close() is intentionally bounded, so the file finalizer may still be
       // draining when it returns under a slow filesystem.
+      //
+      // 日本語
+      // close() は意図的に待ち時間の上限を設けているので、遅いファイルシステムでは戻った時点で
+      // ファイルのファイナライザーがまだ書き出し中のことがある（そのため後続でポーリングして待つ）。
       const logPath = path.join(daemonDir, 'daemon.log');
       let finalContent = '';
       await vi.waitFor(
@@ -5411,6 +6123,7 @@ describe('runQwenServe daemon logger wiring', () => {
   }, 10_000);
 });
 
+// 【補足】ブート時の最大セッション数の決定順序のテスト: CLI フラグ > settings.json の serve.maxSessions > 組み込み既定値。
 describe('serve.maxSessions boot resolution', () => {
   let tmpDir: string;
 
@@ -5453,19 +6166,24 @@ describe('serve.maxSessions boot resolution', () => {
     }
   }
 
+  // 【補足】フラグ省略時は設定値が使われることを確認。
   it('applies serve.maxSessions when the flag is omitted', async () => {
     await expect(bootAndAdvertise(undefined, 7)).resolves.toBe(7);
   });
 
+  // 【補足】フラグが設定値より優先されることを確認。
   it('lets the flag win over serve.maxSessions', async () => {
     await expect(bootAndAdvertise(5, 7)).resolves.toBe(5);
   });
 
+  // 【補足】設定値が不正なら組み込みの既定値のままになることを確認。
   it('keeps the built-in default for an invalid setting', async () => {
     await expect(bootAndAdvertise(undefined, -1)).resolves.toBe(32);
   });
 });
 
+// 【補足】名前はテレメトリ検証だが、実際には複数ワークスペース（primary + secondary）の起動・動的追加（hot-add）・
+// 削除・共有ポリシー・メモリ予算の引き継ぎなど、マルチワークスペースのブート経路を広く検証する describe になっている。
 describe('runQwenServe telemetry validation', () => {
   let tmpDir: string;
   const originalSensitiveSpanAttributeMaxLengthEnv =
@@ -5484,6 +6202,7 @@ describe('runQwenServe telemetry validation', () => {
     }
   });
 
+  // 【補足】不正なテレメトリ設定（環境変数が空文字）が FatalConfigError に包まれて reject されることを確認。
   it('wraps invalid daemon telemetry configuration as FatalConfigError', async () => {
     tmpDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'qws-tv-')));
     process.env['QWEN_TELEMETRY_SENSITIVE_SPAN_ATTRIBUTE_MAX_LENGTH'] = '';
@@ -5500,6 +6219,7 @@ describe('runQwenServe telemetry validation', () => {
     await expect(run).rejects.toThrow(/Invalid telemetry configuration:/);
   });
 
+  // 【補足】複数のワークスペースを明示指定して起動でき、それらがワークスペース一覧として公開されることを確認。
   it('accepts multiple explicit workspace inputs and advertises workspaces', async () => {
     tmpDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'qws-ws-')));
     const primary = path.join(tmpDir, 'primary');
@@ -5658,6 +6378,7 @@ describe('runQwenServe telemetry validation', () => {
     }
   });
 
+  // 【補足】マルチワークスペース時の合計セッション上限が serve.maxSessions から導出されることを確認。
   it('derives the multi-workspace total cap from serve.maxSessions', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-ms-total-')),
@@ -5702,6 +6423,10 @@ describe('runQwenServe telemetry validation', () => {
       // maxRegisteredWorkspaces: 2 keeps the capacity at or below the 25
       // threshold, so the total is derived from the resolved per-workspace
       // cap instead of the flat 800.
+      //
+      // 日本語
+      // maxRegisteredWorkspaces: 2 にすると容量が閾値 25 以下に収まるので、合計は固定の 800 ではなく、
+      // 解決済みのワークスペースごとの上限から導出される。
       expect(body.limits.maxTotalSessions).toBe(6);
     } finally {
       await handle.close();
@@ -5709,6 +6434,7 @@ describe('runQwenServe telemetry validation', () => {
     expect(createBridge).toHaveBeenCalledTimes(2);
   });
 
+  // 【補足】close() が戻る前に、すべてのライフサイクル runtime が排出（drain）されることを確認。
   it('drains every lifecycle runtime before close yields', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-runtime-drain-')),
@@ -5780,6 +6506,7 @@ describe('runQwenServe telemetry validation', () => {
     }
   });
 
+  // 【補足】プライマリのファイルシステムファクトリが注入された場合、外部からの組み込み書き込みが無効のままであることを確認。
   it('keeps external built-in writes disabled for an injected primary filesystem factory', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-injected-fs-')),
@@ -5843,6 +6570,7 @@ describe('runQwenServe telemetry validation', () => {
     }
   });
 
+  // 【補足】ワークスペースサービスが設定変更を公開すると、プライマリの音声（voice）機能のキャッシュが無効化されることを確認。
   it('invalidates primary voice capabilities when its workspace service publishes settings changes', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-voice-capability-')),
@@ -5919,6 +6647,8 @@ describe('runQwenServe telemetry validation', () => {
     }
   });
 
+  // 【補足】childHeapMode（子プロセスのヒープ制御モード）が admit / enforce の各場合に、ワークスペースを動的追加（hot-add）すると、
+  // 起動時と同じメモリ予算・ジャーナル成長プール・集約ビューを共有したブリッジが作られ、削除時に正しく片付くことを確認。
   it.each(['admit', 'enforce'] as const)('hot-add (%s)', async (mode) => {
     mockCreateSpawnChannelFactoryOptions.length = 0;
     const reclaim = vi.fn();
@@ -5975,6 +6705,10 @@ describe('runQwenServe telemetry validation', () => {
     // The growth-parity assertions below derive the budget from host
     // memory; pin the figure so a small or cgroup-constrained runner
     // cannot flip this test red.
+    //
+    // 日本語
+    // 下の成長プール一致（growth-parity）のアサーションはホストメモリから予算を導出するので、
+    // メモリ量を固定し、小さいランナーや cgroup で制限されたランナーでもテストが失敗しないようにする。
     mockTotalMemBytes.value = 8 * 1024 * 1024 * 1024;
     const constrainedSpy = vi
       .spyOn(
@@ -6011,6 +6745,11 @@ describe('runQwenServe telemetry validation', () => {
       // attach that RE-DERIVED the budget would now see 16 GiB and build a
       // different pool, failing the parity assertion below; the correct
       // boot-closure implementation never re-reads host memory.
+      //
+      // 日本語
+      // 2 つの導出時点の間でホストメモリの固定値をずらす: 起動時のブリッジは上の 8 GiB 固定からプールを導出した。
+      // 動的追加時に予算を「再導出」すると今度は 16 GiB を見て別のプールを作り、下の一致アサーションが失敗する。
+      // 正しい実装（起動時のクロージャーで値を保持）はホストメモリを再読込しない。
       mockTotalMemBytes.value = 16 * 1024 * 1024 * 1024;
       const added = await fetch(`${handle.url}/workspaces`, {
         method: 'POST',
@@ -6066,6 +6805,10 @@ describe('runQwenServe telemetry validation', () => {
       // The dynamically attached workspace's bridge must carry the same
       // adaptive-growth pool as the boot bridge — the budget here is
       // host-derived, so assert parity, not a fixed figure.
+      //
+      // 日本語
+      // 動的に追加されたワークスペースのブリッジは、起動時のブリッジと同じ適応的成長プールを持たなければならない —
+      // ここでの予算はホストから導出されるので、固定値ではなく一致を検証する。
       expect(createBridge.mock.calls[1]?.[0].journalGrowthPoolBytes).toEqual(
         expect.any(Number),
       );
@@ -6077,6 +6820,11 @@ describe('runQwenServe telemetry validation', () => {
       // hooks exist first: `undefined === undefined` would pass the
       // identity checks if a regression unwired the pool from BOTH
       // bridges at once.
+      //
+      // 日本語
+      // 動的に追加されたワークスペースは「1 つの」集約ビューと登録器を共有しなければならず、runtime ごとの新しい
+      // コピーであってはならない。まずフックの存在を確認する: 回帰で両方のブリッジからプールが同時に外れると、
+      // `undefined === undefined` で同一性チェックが通ってしまうため。
       expect(
         createBridge.mock.calls[0]?.[0].journalGrowthSessionLimits,
       ).toBeTypeOf('function');
@@ -6252,6 +7000,8 @@ describe('runQwenServe telemetry validation', () => {
     }
   });
 
+  // 【補足】git の `worktree remove` をフックする偽の git スクリプトを PATH に置き、secondary ワークスペースの
+  // 保持（retention）処理のファイルシステム作業が終わるまで、ワークスペース削除が完了しないことを確認（Windows ではスキップ）。
   it.skipIf(process.platform === 'win32')(
     'waits for secondary retention filesystem work before workspace removal completes',
     async () => {
@@ -6303,6 +7053,7 @@ exec ${JSON.stringify(realGit)} "$@"
         ] as const
       ).map((key) => [key, process.env[key]] as const);
       // Late workspace registration must use the same runtime as the fixtures.
+      // 遅れて行うワークスペース登録も、フィクスチャと同じ runtime を使わなければならない。
       Object.assign(process.env, {
         PATH: `${tmpDir}${path.delimiter}${process.env['PATH'] ?? ''}`,
         HOME: target.home,
@@ -6462,6 +7213,7 @@ exec ${JSON.stringify(realGit)} "$@"
     },
   );
 
+  // 【補足】動的ブリッジの非同期構築中のクリーンアップが失敗しても、作りかけのブリッジを強制終了（kill）することを確認。
   it('kills a half-built dynamic bridge when async construction cleanup fails', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-runtime-failure-')),
@@ -6542,6 +7294,8 @@ exec ${JSON.stringify(realGit)} "$@"
     }
   });
 
+  // 【補足】childHeapMode ごとに、primary と secondary が共有するポリシー（権限戦略・メモリ予算・spawn オプション等）が
+  // 各ワークスペースのブリッジへ正しく渡ることを確認。
   it.each(['admit', 'enforce'] as const)('shared policy (%s)', async (mode) => {
     mockCreateSpawnChannelFactoryOptions.length = 0;
     mockTotalMemBytes.value = 8 * 1024 * 1024 * 1024;
@@ -6712,6 +7466,11 @@ exec ${JSON.stringify(realGit)} "$@"
       // workspace must land on the hard-coded `QWEN.md` init default
       // (`contextFilenameForInit ?? 'QWEN.md'`). Without this assertion the
       // fallback literal could be swapped without any test noticing.
+      //
+      // 日本語
+      // 上の bootSettings は `context.fileName` を持たないので、プライマリワークスペースはハードコードされた
+      // `QWEN.md` の init 既定値（`contextFilenameForInit ?? 'QWEN.md'`）になるはず。このアサーションが無いと、
+      // フォールバックのリテラルが差し替えられても誰も気づかない。
       expect(
         createWorkspaceService.mock.calls.find(
           ([input]) => input.boundWorkspace === canonicalizeWorkspace(primary),
@@ -6722,6 +7481,7 @@ exec ${JSON.stringify(realGit)} "$@"
     }
   });
 
+  // 【補足】すべてのワークスペースサービスが「ワークスペース制御の生存状態」に結線されていることを確認。
   it('wires every workspace service to workspace-control liveness', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-control-liveness-')),
@@ -6739,6 +7499,7 @@ exec ${JSON.stringify(realGit)} "$@"
       effective: { state: 'trusted' },
     } as ReturnType<typeof trustedFoldersRuntime.getWorkspaceTrustStatus>);
     // Another engine keeps the runtime live while workspace control is not.
+    // 別のエンジンが runtime を生かしているが、ワークスペース制御は生きていない状態。
     vi.spyOn(acpBridge, 'createAcpSessionBridge').mockImplementation(
       () =>
         Object.assign(makeRuntimeBridge(), {
@@ -6788,6 +7549,7 @@ exec ${JSON.stringify(realGit)} "$@"
     }
   });
 
+  // 【補足】チャネルのアイドルタイムアウトに明示的な 0（無効化）を指定できることを確認。
   it('accepts an explicit zero channel idle timeout', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-channel-idle-timeout-')),
@@ -6817,6 +7579,7 @@ exec ${JSON.stringify(realGit)} "$@"
     }
   });
 
+  // 【補足】信頼されていない secondary ワークスペースのポリシー設定は検証しない（読み込まない）ことを確認。
   it('does not validate policy settings for untrusted secondary workspaces', async () => {
     tmpDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'qws-ws-')));
     const primary = path.join(tmpDir, 'primary');
@@ -6892,6 +7655,7 @@ exec ${JSON.stringify(realGit)} "$@"
     }
   });
 
+  // 【補足】要素 1 つのワークスペース配列はプライマリワークスペースとして扱われることを確認。
   it('accepts a single workspace array input as the primary workspace', async () => {
     tmpDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'qws-ws-')));
     const primary = path.join(tmpDir, 'primary');
@@ -6926,6 +7690,7 @@ exec ${JSON.stringify(realGit)} "$@"
     }
   });
 
+  // 【補足】テレメトリのサービスインスタンス ID がデーモン単位で決まることを確認。
   it('uses a daemon-scoped telemetry service instance id', async () => {
     tmpDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'qws-tv-')));
     const initializeTelemetry = vi
@@ -6963,6 +7728,7 @@ exec ${JSON.stringify(realGit)} "$@"
     }
   });
 
+  // 【補足】デーモンのメトリクス登録より前にテレメトリ初期化の完了を待つことを確認。
   it('awaits telemetry initialization before daemon metrics', async () => {
     tmpDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'qws-tm-')));
     const callOrder: string[] = [];
@@ -7004,6 +7770,10 @@ exec ${JSON.stringify(realGit)} "$@"
   });
 });
 
+// 【補足】実験的機能「ペア実行エンジン」（experimentalPairedEngines）のテスト。ブリッジ（legacy の `qwen --acp`
+// エンジン）と Managed エンジンを 1 つの runtime 内で組（pair）にし、セッションごとにどちらで実行するかを
+// executionEngines.select() で選ぶ。各 runtime（起動時・追加・scratch）が自分専用の spawn ファクトリと
+// セッションストレージでペアを組み、他の設定は変えないことを検証する。
 describe('runQwenServe paired execution engines', () => {
   let tmpDir: string | undefined;
 
@@ -7019,6 +7789,13 @@ describe('runQwenServe paired execution engines', () => {
   // A paired Bridge reads owners, and its prompt ledger reads transcripts,
   // from its own runtime's session storage: a Managed owner written there is
   // refused on restore, and the ledger sees that transcript's last record.
+  //
+  // 日本語
+  // ペアになったブリッジは所有者（owner）を、そのプロンプト台帳（prompt ledger）はトランスクリプトを、
+  // 自分の runtime のセッションストレージから読む: そこに書かれた Managed 所有者は復元時に拒否され、
+  // 台帳はそのトランスクリプトの最後のレコードを参照する。
+  // 【補足】expectOwnSessionStorage は、ブリッジが自分のストレージを読んでいることを、
+  // 自ストレージに仕込んだ Managed 所有のトランスクリプトで確かめるヘルパー。
   async function expectOwnSessionStorage(options: BuiltBridge) {
     const workspaceCwd = options.boundWorkspace!;
     const sessionId = crypto.randomUUID();
@@ -7054,6 +7831,9 @@ describe('runQwenServe paired execution engines', () => {
 
   // Each spawn factory created so far, keyed to the session directory of the
   // environment it was created for.
+  //
+  // 日本語
+  // これまでに作られた各 spawn ファクトリを、それが作られた環境のセッションディレクトリ（QWEN_RUNTIME_DIR）に対応付けたもの。
   function spawnFactoryStorage() {
     return new Map(
       vi
@@ -7071,6 +7851,10 @@ describe('runQwenServe paired execution engines', () => {
 
   // Boots a daemon over two startup workspaces, adds a registered and a
   // scratch workspace, and reports what each Bridge was built with.
+  //
+  // 日本語
+  // 2 つの起動時ワークスペースでデーモンを起動し、登録ワークスペースと scratch ワークスペースを追加して、
+  // 各ブリッジが何をもとに構築されたかを報告する。
   async function bootWorkspaceRuntimes(
     root: string,
     workspaces: { primary: string; secondary: string; added: string },
@@ -7102,6 +7886,9 @@ describe('runQwenServe paired execution engines', () => {
         token: 'paired-token',
         // Options that are off or unset by default, so a paired Bridge that
         // reset one would differ.
+        //
+        // 日本語
+        // 既定ではオフまたは未設定のオプション。ペアになったブリッジがどれかを既定値に戻してしまえば差が出る。
         enableSessionShell: true,
         restoreAskUserQuestion: true,
         maxPendingPromptsPerSession: 7,
@@ -7163,6 +7950,8 @@ describe('runQwenServe paired execution engines', () => {
     }
   }
 
+  // 【補足】起動時・追加・scratch の各 runtime が、自分のファクトリとストレージでペアを組み、それ以外のオプションは
+  // ペア無しの場合と同一であることを確認。
   it('pairs the startup, added and scratch runtimes from their own factory and storage, changing nothing else', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-paired-engines-')),
@@ -7175,6 +7964,10 @@ describe('runQwenServe paired execution engines', () => {
     // Give every runtime its own session storage, so a runtime that read
     // another runtime's owners could not pass the restore check below. The
     // scratch runtime stores sessions under the stubbed QWEN_HOME.
+    //
+    // 日本語
+    // すべての runtime に専用のセッションストレージを与え、他の runtime の所有者を読む runtime は
+    // 下の復元チェックを通れないようにする。scratch runtime はスタブした QWEN_HOME の下にセッションを保存する。
     delete process.env['QWEN_RUNTIME_DIR'];
     vi.stubEnv('QWEN_HOME', path.join(tmpDir, 'qwen-home'));
     const storageOf = (dir: string) => `${dir}-sessions`;
@@ -7233,6 +8026,10 @@ describe('runQwenServe paired execution engines', () => {
     }
     // Each boot creates a new scratch directory, and the scratch runtime's
     // attachments root is derived from it, as checked above.
+    //
+    // 日本語
+    // ブートごとに新しい scratch ディレクトリが作られ、scratch runtime の添付ファイルルートはそこから導出される
+    // （上で確認したとおり）。
     const withoutScratchPaths = (run: typeof plain) =>
       run.options.map((option) =>
         option.boundWorkspace === canonicalizeWorkspace(run.scratchCwd)
@@ -7264,6 +8061,7 @@ describe('runQwenServe paired execution engines', () => {
     }
   });
 
+  // 【補足】トラスト（信頼）状態の変更で runtime が置き換えられるたびに、新しいペアが作られることを確認。
   it('builds a fresh pair for each runtime that a trust change replaces', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-paired-replacement-')),
@@ -7272,6 +8070,10 @@ describe('runQwenServe paired execution engines', () => {
     const secondary = path.join(tmpDir, 'secondary');
     // Each workspace names its own session storage, which applies once it is
     // trusted, so a replacement that read another runtime's owners fails.
+    //
+    // 日本語
+    // 各ワークスペースは専用のセッションストレージを指定しており、それは信頼された時点で適用される。
+    // そのため、他の runtime の所有者を読む置き換え runtime は失敗する。
     delete process.env['QWEN_RUNTIME_DIR'];
     vi.stubEnv('QWEN_HOME', path.join(tmpDir, 'qwen-home'));
     const storageOf = (dir: string) => `${dir}-sessions`;
@@ -7349,8 +8151,10 @@ describe('runQwenServe paired execution engines', () => {
     }
   });
 
+  // 【補足】Conversations runtime はペアを組まず単一のファクトリのままであること、同じデーモンの通常 runtime はペアになることを確認。
   it('keeps the Conversations runtime on a single factory', async () => {
     // The Conversations settings name the runtime directory holding its task.
+    // Conversations の設定は、そのタスクを保持する runtime ディレクトリを指定する。
     delete process.env['QWEN_RUNTIME_DIR'];
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-paired-conversations-')),
@@ -7455,14 +8259,17 @@ describe('runQwenServe paired execution engines', () => {
     const paired = await boot(true);
     expect(paired.conversations.executionEngines).toBeUndefined();
     // Its single factory is still the one created for its own runtime.
+    // その単一のファクトリは、依然として自分の runtime 用に作られたもの。
     expect(paired.factoryStorage.get(paired.conversations.channelFactory)).toBe(
       runtimeDir,
     );
     // Nothing else about it changes either, including its lease marker.
+    // それ以外も何も変わらない（リースマーカーも含む）。
     expect(comparableBridgeOptions([paired.conversations])).toEqual(
       comparableBridgeOptions([plain.conversations]),
     );
     // The ordinary runtimes of the same daemon are paired.
+    // 同じデーモンの通常の runtime はペアになる。
     for (const ordinary of paired.ordinary) {
       expect(ordinary.channelFactory).toBeUndefined();
       expect(ordinary.executionEngines).toBeDefined();
@@ -7470,11 +8277,16 @@ describe('runQwenServe paired execution engines', () => {
   });
 });
 
+// 【補足】デプロイメントプロファイル（--profile）のテスト。特に hosted-harness（ホスト型ハーネス: 外部の管理基盤に
+// 組み込まれて動くモード）では、ペアエンジンや Managed 系オプションを拒否し、ローカルのチャネル/スケジュール復元を行わず、
+// 「managed」帰属マーカー環境変数（QWEN_CODE_MANAGED_RUNTIME_ENV）を稼働中だけ付与して終了時に元へ戻すことを検証する。
+// 同一プロセス内に複数デーモンが共存（co-resident）する場合のマーカーの参照カウント的な扱いも確認する。
 describe('runQwenServe deployment profiles', () => {
   afterEach(() => {
     vi.unstubAllEnvs();
   });
 
+  // 【補足】hosted-harness ではペアエンジンを listen 前に拒否することを確認。
   it('rejects paired engines with the Hosted Harness profile before listening', async () => {
     const listen = vi.spyOn(net.Server.prototype, 'listen');
     try {
@@ -7499,6 +8311,7 @@ describe('runQwenServe deployment profiles', () => {
     }
   });
 
+  // 【補足】hosted-harness ではチャネルやスケジュール済みセッションを復元しないことを確認。
   it('does not restore channels or scheduled sessions for Hosted Harness', async () => {
     const workspace = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-hosted-profile-')),
@@ -7549,6 +8362,7 @@ describe('runQwenServe deployment profiles', () => {
     }
   });
 
+  // 【補足】ローカルセッションの復元が通常プロファイルに限定されること（hosted / deferred の 4 通りの組み合わせ）を確認。
   it.each([
     { hosted: false, deferred: false },
     { hosted: true, deferred: false },
@@ -7613,6 +8427,7 @@ describe('runQwenServe deployment profiles', () => {
     },
   );
 
+  // 【補足】hosted-harness が解決した Broker（URL とトークン）の組を、アップデート時の再起動処理へ渡すことを確認。
   it('hands the update restarter the Broker pair the Hosted Harness resolved', async () => {
     const workspace = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-hosted-restart-')),
@@ -7641,6 +8456,10 @@ describe('runQwenServe deployment profiles', () => {
       );
       // `qwen serve` has already removed the pair from its environment, so
       // the replacement gets it only through these options.
+      //
+      // 日本語
+      // `qwen serve` は既に自分の環境変数からこの組を取り除いているので、置き換え後のプロセスは
+      // これらのオプション経由でしか受け取れない。
       expect(createDaemonUpdateRestarter).toHaveBeenCalledWith(
         expect.objectContaining({
           managedRuntimeBrokerUrl: 'https://broker.internal',
@@ -7653,6 +8472,7 @@ describe('runQwenServe deployment profiles', () => {
     }
   });
 
+  // 【補足】hosted-harness のブートストラップ情報は runtime 準備完了まで非公開であることを確認。
   it('keeps the Hosted Harness bootstrap private until its runtime is ready', async () => {
     const { handle } = await startDeferredDaemon(isolatedTestRuntimeDir, {
       serveOptions: {
@@ -7678,6 +8498,7 @@ describe('runQwenServe deployment profiles', () => {
     }
   });
 
+  // 【補足】hosted-harness と組み合わせられない Managed 系の各オプションを listen 前に拒否することを確認。
   it.each([
     { experimentalManagedAgents: true },
     { experimentalManagedRuntimeWorker: true },
@@ -7710,6 +8531,7 @@ describe('runQwenServe deployment profiles', () => {
     }
   });
 
+  // 【補足】hosted で指定した localhost 名がループバック外に解決される場合、listen 前に拒否することを確認。
   it('rejects a hosted localhost name that resolves outside loopback before listening', async () => {
     const listen = vi.spyOn(net.Server.prototype, 'listen');
     vi.stubEnv(QWEN_CODE_MANAGED_RUNTIME_ENV, undefined);
@@ -7737,12 +8559,16 @@ describe('runQwenServe deployment profiles', () => {
       expect(listen).not.toHaveBeenCalled();
       // The refusal lands after the marker stamp; an embedded caller must
       // not keep it.
+      //
+      // 日本語
+      // 拒否はマーカー付与の後に起きる。埋め込み利用の呼び出し側にマーカーを残してはならない。
       expect(process.env[QWEN_CODE_MANAGED_RUNTIME_ENV]).toBeUndefined();
     } finally {
       listen.mockRestore();
     }
   });
 
+  // 【補足】hosted-harness の稼働中は managed 帰属マーカーを付与し、close 時に元へ戻すことを確認。
   it('stamps the managed attribution marker while the Hosted Harness runs and restores it on close', async () => {
     const workspace = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-hosted-marker-')),
@@ -7772,6 +8598,10 @@ describe('runQwenServe deployment profiles', () => {
       expect(process.env[QWEN_CODE_MANAGED_RUNTIME_ENV]).toBe('1');
       // The frozen session-child base env carries the marker, so a legacy
       // engine `qwen --acp` child inherits it and reports managed too.
+      //
+      // 日本語
+      // 凍結されたセッション子プロセス用のベース環境はマーカーを持つので、legacy エンジンの
+      // `qwen --acp` 子プロセスもそれを継承し、managed として報告する。
       const sourceEnv = mockCreateSpawnChannelFactoryOptions.at(-1)?.[
         'sourceEnv'
       ] as NodeJS.ProcessEnv | undefined;
@@ -7785,6 +8615,7 @@ describe('runQwenServe deployment profiles', () => {
     }
   });
 
+  // 【補足】既に存在していたマーカー値を、hosted-harness の close 時に復元することを確認。
   it('restores a pre-existing managed marker value when the Hosted Harness closes', async () => {
     const workspace = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-hosted-marker-prev-')),
@@ -7820,6 +8651,7 @@ describe('runQwenServe deployment profiles', () => {
     }
   });
 
+  // 【補足】既定プロファイルではマーカーを付与しないことを確認。
   it('does not stamp the managed marker for the default profile', async () => {
     const workspace = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-default-marker-')),
@@ -7847,6 +8679,7 @@ describe('runQwenServe deployment profiles', () => {
     }
   });
 
+  // 【補足】独立したデーモンの子プロセス環境からは継承したマーカーを落としつつ、process.env 側の値には触れないことを確認。
   it('drops an inherited managed marker from an independent daemon children env, keeping the ambient slot', async () => {
     const workspace = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-default-inherit-')),
@@ -7871,6 +8704,10 @@ describe('runQwenServe deployment profiles', () => {
       // A daemon launched inside a Managed session is independent: its
       // session children must not keep the attribution, but the shared
       // process.env slot belongs to co-resident daemons and stays untouched.
+      //
+      // 日本語
+      // Managed セッション内で起動されたデーモンは独立している: そのセッション子プロセスは帰属を保持してはならないが、
+      // 共有の process.env の枠は共存するデーモンのものなので触らずに残す。
       expect(process.env[QWEN_CODE_MANAGED_RUNTIME_ENV]).toBe('1');
       const sourceEnv = mockCreateSpawnChannelFactoryOptions.at(-1)?.[
         'sourceEnv'
@@ -7885,6 +8722,7 @@ describe('runQwenServe deployment profiles', () => {
     }
   });
 
+  // 【補足】マーカー付与からローダー除去（loader-scrub）の登録までの間で起動に失敗しても、マーカーを復元することを確認。
   it('restores the marker when startup fails between the stamp and the loader-scrub registration', async () => {
     const workspace = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-hosted-early-restore-')),
@@ -7918,6 +8756,10 @@ describe('runQwenServe deployment profiles', () => {
       ).rejects.toThrow('loader scrub acquire failed');
       // Only the early marker-only restore is registered in this window;
       // it must still run so an embedded caller keeps no stamped marker.
+      //
+      // 日本語
+      // この区間で登録されているのは初期のマーカー専用の復元処理だけ。
+      // それでも必ず実行され、埋め込み利用の呼び出し側に付与済みマーカーが残らないようにしなければならない。
       expect(process.env[QWEN_CODE_MANAGED_RUNTIME_ENV]).toBeUndefined();
     } finally {
       scrubSpy.mockRestore();
@@ -7925,6 +8767,7 @@ describe('runQwenServe deployment profiles', () => {
     }
   });
 
+  // 【補足】既定プロファイルのデーモンが共存していても、hosted 側のマーカーを消さないことを確認。
   it('keeps the managed marker while a default-profile daemon is co-resident', async () => {
     const workspaceA = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-cohost-a-')),
@@ -7969,6 +8812,10 @@ describe('runQwenServe deployment profiles', () => {
       );
       // The hosted harness's in-process turns and export label read the
       // live marker; a co-resident independent daemon must not clear it.
+      //
+      // 日本語
+      // hosted harness のプロセス内ターンとエクスポートラベルは生きているマーカーを読む。
+      // 共存する独立デーモンがそれを消してはならない。
       expect(process.env[QWEN_CODE_MANAGED_RUNTIME_ENV]).toBe('1');
       const { loadCliConfig } = await import('../config/config.js');
       const turnConfig = await loadCliConfig({}, {
@@ -7990,6 +8837,7 @@ describe('runQwenServe deployment profiles', () => {
     }
   });
 
+  // 【補足】共存する hosted harness が複数ある場合、最後の 1 つが閉じるまでマーカーを保持することを確認（非 LIFO 順）。
   it('keeps the managed marker until the last co-resident hosted harness closes', async () => {
     const workspaceA = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-cohost2-a-')),
@@ -8023,6 +8871,9 @@ describe('runQwenServe deployment profiles', () => {
       });
       // Non-LIFO close: the later-booted handle closes first; the marker
       // must survive until the last handle releases it.
+      //
+      // 日本語
+      // 非 LIFO の close: 後から起動したハンドルが先に閉じる。マーカーは最後のハンドルが解放するまで残らなければならない。
       await b.close();
       b = undefined;
       expect(process.env[QWEN_CODE_MANAGED_RUNTIME_ENV]).toBe('1');
@@ -8037,6 +8888,7 @@ describe('runQwenServe deployment profiles', () => {
     }
   });
 
+  // 【補足】既定・hosted のデーモンが共存しても、もともと環境にあった（ambient）マーカー値が保たれることを確認。
   it('preserves an ambient managed marker across co-resident default and hosted daemons', async () => {
     const workspaceA = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-cohost3-a-')),
@@ -8092,6 +8944,7 @@ describe('runQwenServe deployment profiles', () => {
     }
   });
 
+  // 【補足】結合された登録の後で hosted の起動が失敗した場合に、付与を解放することを確認。
   it('releases the stamp when a hosted startup fails after the combined registration', async () => {
     const workspace = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-late-window-')),
@@ -8103,6 +8956,11 @@ describe('runQwenServe deployment profiles', () => {
       // callback, so its marker half must release the stamp. (A default
       // profile never touches the shared slot, so only a hosted boot can
       // leave a residue in this window.)
+      //
+      // 日本語
+      // ループバックの DNS 検索は、結合された scrubApplied 登録の後に行われる。起動失敗時の catch は保存された
+      // そのコールバックだけを実行するので、そのマーカー担当部分が付与を解放しなければならない（既定プロファイルは
+      // 共有の枠に触れないので、この区間に残骸を残しうるのは hosted のブートだけ）。
       await expect(
         runQwenServe(
           {
@@ -8132,6 +8990,7 @@ describe('runQwenServe deployment profiles', () => {
     }
   });
 
+  // 【補足】付与区間内で hosted の起動が失敗した場合、もともとの環境値を復元することを確認。
   it('restores the ambient marker value when a hosted startup fails inside the stamp window', async () => {
     const workspace = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-hosted-early-ambient-')),
@@ -8167,6 +9026,10 @@ describe('runQwenServe deployment profiles', () => {
       // marker-only restore (registered before the loader scrub) can bring
       // it back in this window. A default-profile boot never touches the
       // shared slot, so it cannot exercise this restore.
+      //
+      // 日本語
+      // 付与により別の ambient 値が上書きされた。この区間でそれを戻せるのは、ローダー除去より前に登録された
+      // 初期のマーカー専用の復元処理だけ。既定プロファイルのブートは共有の枠に触れないので、この復元を検証できない。
       expect(process.env[QWEN_CODE_MANAGED_RUNTIME_ENV]).toBe('operator-value');
     } finally {
       scrubSpy.mockRestore();
@@ -8174,6 +9037,7 @@ describe('runQwenServe deployment profiles', () => {
     }
   });
 
+  // 【補足】失敗した hosted ブートが、共存して稼働中の harness のマーカーを消してはならないことを確認（二重解放の防止）。
   it('a failed hosted boot must not clear a live co-resident harness marker', async () => {
     const workspaceA = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-failboot-a-')),
@@ -8203,6 +9067,10 @@ describe('runQwenServe deployment profiles', () => {
       // The second boot's runtime startup times out after the handle exists:
       // the rejection path closes the handle (releasing once) and then
       // rejects into the startup catch (which must not release again).
+      //
+      // 日本語
+      // 2 つ目のブートの runtime 起動はハンドル作成後にタイムアウトする: reject 経路はハンドルを閉じ（1 回解放）、
+      // その後起動時の catch へ reject する（そこでは再度解放してはならない）。
       await expect(
         runQwenServe(hostedOpts(workspaceB), {
           daemonLogBaseDir: path.join(workspaceB, 'debug'),
@@ -8220,6 +9088,7 @@ describe('runQwenServe deployment profiles', () => {
     }
   });
 
+  // 【補足】LIFO 順で閉じる場合も、最後の harness が閉じるまでマーカーを保持することを確認。
   it('keeps the managed marker until the last co-resident hosted harness closes in LIFO order', async () => {
     const workspaceA = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-cohost-lifo-a-')),
@@ -8253,6 +9122,10 @@ describe('runQwenServe deployment profiles', () => {
       });
       // LIFO: the first-booted handle closes first. A per-handle restore
       // would clear the slot under the still-live second harness here.
+      //
+      // 日本語
+      // LIFO: 最初に起動したハンドルが先に閉じる。ハンドルごとの復元だと、まだ生きている 2 つ目の harness の下で
+      // 枠を消してしまう。
       await a.close();
       a = undefined;
       expect(process.env[QWEN_CODE_MANAGED_RUNTIME_ENV]).toBe('1');
@@ -8273,6 +9146,10 @@ describe('runQwenServe deployment profiles', () => {
  * `permissionResponseTimeoutMs` (e.g. config- or NaN-derived) must fail
  * loud rather than reach the bridge, where it would be treated as the
  * "disabled" sentinel and silently drop the permission deadline.
+ * 日本語
+ * 埋め込み用 `runQwenServe` API のブート検証: 有限でない `permissionResponseTimeoutMs`（設定由来や NaN 由来など）は、
+ * ブリッジに届く前に大きな音を立てて失敗しなければならない。ブリッジに届くと「無効化」の番兵値として扱われ、
+ * 権限応答の期限が黙って無くなってしまうため。
  */
 describe('runQwenServe permissionResponseTimeoutMs validation', () => {
   let tmpDir: string;
@@ -8283,6 +9160,7 @@ describe('runQwenServe permissionResponseTimeoutMs validation', () => {
     }
   });
 
+  // 【補足】有限でない値（NaN / Infinity 等）を起動時に拒否することを確認。
   it('rejects a non-finite permissionResponseTimeoutMs', async () => {
     tmpDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'qws-pt-')));
     const fakeBridge = {
@@ -8293,6 +9171,9 @@ describe('runQwenServe permissionResponseTimeoutMs validation', () => {
 
     // Keep the daemon logger inside the temp dir so the boot path before
     // the validation throw doesn't write into the real ~/.qwen.
+    //
+    // 日本語
+    // デーモンロガーを一時ディレクトリ内に留め、検証で throw する前のブート経路が実際の ~/.qwen に書き込まないようにする。
     const origEnv = process.env['QWEN_RUNTIME_DIR'];
     process.env['QWEN_RUNTIME_DIR'] = tmpDir;
     try {
@@ -8323,6 +9204,7 @@ describe('runQwenServe permissionResponseTimeoutMs validation', () => {
     }
   });
 
+  // 【補足】stderr への出力が失敗しても元の起動エラーを保ち、ログのリース（排他ロック）を解放することを確認。
   it('preserves the startup error and releases the log lease when stderr fails', async () => {
     tmpDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'qws-pt-')));
     const fakeBridge = {
@@ -8374,6 +9256,12 @@ describe('runQwenServe permissionResponseTimeoutMs validation', () => {
 /**
  * The budget is resolved at boot and reported. Whether it also sizes a child
  * depends on `childHeapMode`, which defaults to `observe` and sizes nothing.
+ * 日本語
+ * 予算（memory budget）はブート時に解決され、報告される。それが子プロセスのヒープサイズも決めるかどうかは
+ * `childHeapMode` 次第で、既定値は `observe`（観測のみで何もサイズ指定しない）。
+ * 【補足】メモリ予算はデーモン全体で子プロセス（qwen エージェント）に割り当て可能なメモリの上限。
+ * --memory-budget-mb フラグかホストの総メモリ（os.totalmem / process.constrainedMemory）から導出され、
+ * ジャーナル（イベント履歴）の適応的成長プールの大きさにも使われる。
  */
 describe('runQwenServe memory budget', () => {
   let tmpDirs: string[] = [];
@@ -8393,6 +9281,8 @@ describe('runQwenServe memory budget', () => {
     return dir;
   }
 
+  // 【補足】解決した予算と子ヒープポリシー・メモリ圧・子プロセス RSS 集計が HTTP のステータスに載り、
+  // 既定の observe モードでは子プロセスのサイズ指定が行われないことを確認。値はホスト依存なので不変条件で検証する。
   it('reports the resolved budget over HTTP without sizing any child', async () => {
     const dir = makeTmpDir();
     const handle = await runQwenServe(
@@ -8454,6 +9344,10 @@ describe('runQwenServe memory budget', () => {
             // Restated rather than imported on purpose: this shape is the
             // wire contract, and casting to the internal type would make the
             // assertions below accept whatever that type happens to say.
+            //
+            // 日本語
+            // import せずにここで書き直しているのは意図的: この形はワイヤー上の契約（wire contract）であり、
+            // 内部型にキャストすると、下のアサーションがその型の言うことを何でも受け入れてしまうため。
             pressure: {
               mode: string;
               level: string;
@@ -8476,6 +9370,11 @@ describe('runQwenServe memory budget', () => {
       // Default is `observe`, so it computed a share and applied nothing —
       // `enforced` has to stay false or the field means "the feature exists"
       // rather than "children are being sized by this".
+      //
+      // 日本語
+      // 子ヒープポリシーが、実際にブートしたデーモンのステータスに届いている。既定は `observe` なので、
+      // 配分を計算しただけで何も適用していない — `enforced` は false のままでなければならない。さもないと
+      // このフィールドは「子プロセスがこれでサイズ指定されている」ではなく「機能が存在する」を意味してしまう。
       expect(memory?.enforced).toBe(false);
       // Pin the key set rather than the values, so an unannounced field added
       // to the wire still fails here. `toEqual` on the whole object was the
@@ -8484,6 +9383,13 @@ describe('runQwenServe memory budget', () => {
       // under ~1 GB available the model correctly publishes no partition at
       // all — so a matcher asserting `any(Number)` would fail on exactly the
       // host where the code is doing the right thing.
+      //
+      // 日本語
+      // 値ではなくキーの集合を固定し、ワイヤーに無告知で追加されたフィールドがあればここで失敗させる。
+      // オブジェクト全体への `toEqual` という選択肢もあったが、本物のデーモンを起動するこのスイートでは成り立たない:
+      // 導出される 2 つの値はどちらもホストのプールに従い、利用可能メモリが約 1 GB 未満のランナーでは、モデルは
+      // 正しく区画（partition）を一切公開しない — そのため `any(Number)` を要求するマッチャーは、まさにコードが
+      // 正しく動いているホストで失敗してしまう。
       expect(Object.keys(memory?.childHeap ?? {}).sort()).toEqual([
         'admissionEnforced',
         'maxConcurrentChildren',
@@ -8498,12 +9404,20 @@ describe('runQwenServe memory budget', () => {
       // other. The arithmetic itself is pinned exhaustively in
       // `child-heap-policy.test.ts`; what this asserts is that a real daemon
       // put a self-consistent pair on the wire.
+      //
+      // 日本語
+      // このホストがどちらの分岐を取っても、2 つの値は互いに整合する。計算自体は `child-heap-policy.test.ts` で
+      // 網羅的に固定されている。ここで検証するのは、本物のデーモンが自己整合した組をワイヤーに載せたこと。
       if (memory?.childHeap?.perChildCeilingMb === null) {
         expect(memory?.childHeap?.maxConcurrentChildren).toBe(0);
       } else {
         // A fixed grant handed to every admitted child must total no more than
         // the pool it partitions. That product is the whole reason the
         // partition is a bound rather than a per-spawn share.
+        //
+        // 日本語
+        // 受け入れたすべての子プロセスに渡す固定の割り当ての合計は、それが分割するプールを超えてはならない。
+        // この積こそが、区画が spawn ごとの配分ではなく上限である理由そのもの。
         expect(memory?.childHeap?.maxConcurrentChildren ?? 0).toBeGreaterThan(
           0,
         );
@@ -8516,10 +9430,14 @@ describe('runQwenServe memory budget', () => {
       expect(memory?.budgetSource).toBe('flag');
       // The invariant that motivates separating configured from effective:
       // whatever is reported must be something the machine can back.
+      //
+      // 日本語
+      // 「設定値」と「実効値」を分ける動機となる不変条件: 報告される値は、マシンが実際に裏付けられるものでなければならない。
       expect(memory?.effectiveBudgetMb).toBeLessThanOrEqual(
         memory?.availableMemoryMb ?? 0,
       );
       // Modeled pools stay non-negative and inside the budget they come from.
+      // モデル化したプールは負にならず、元となる予算の範囲内に収まる。
       expect(memory?.modeled.rootReserveMb).toBeLessThanOrEqual(
         memory?.effectiveBudgetMb ?? 0,
       );
@@ -8533,6 +9451,10 @@ describe('runQwenServe memory budget', () => {
       expect(runtimeMemory?.registeredWorkspaces).toBe(1);
       // Sampling now covers every live child; it still is not process-tree
       // observation, which `children`'s own docs spell out.
+      //
+      // 日本語
+      // サンプリングは現在すべての生きている子プロセスを対象にするが、それでもプロセスツリーの観測ではない
+      // （`children` 自身のドキュメントに明記されている）。
       expect(runtimeMemory?.childRssCoverage).toBe('active_children');
       expect(
         runtimeMemory?.modeled.recommendedShareAtRegisteredMb,
@@ -8541,10 +9463,17 @@ describe('runQwenServe memory budget', () => {
       // Pressure, from a daemon that actually booted. Every other test for it
       // calls the status builder directly, so nothing else would notice the
       // reading failing to reach a live response.
+      //
+      // 日本語
+      // 実際にブートしたデーモンからのメモリ圧（pressure）。他のテストはすべてステータス構築関数を直接呼ぶので、
+      // 読み取り値が生きたレスポンスに届かなくなっても他に誰も気づかない。
       const pressure = runtimeMemory?.pressure;
       expect(pressure?.mode).toBe('observe');
       // A real process against a real denominator: assert the invariants
       // rather than a level, which depends on the host running the test.
+      //
+      // 日本語
+      // 本物のプロセスと本物の分母: 実行ホストに依存するレベル値ではなく、不変条件を検証する。
       expect(pressure?.rssBytes).toBeGreaterThan(0);
       expect(pressure?.heapLimitBytes).toBeGreaterThan(0);
       expect(pressure?.availableBytes).toBe(
@@ -8559,12 +9488,20 @@ describe('runQwenServe memory budget', () => {
       // sampler's watch gate never fires and nothing is polled — assert the
       // invariants that hold regardless rather than a non-zero sum, which
       // only a streaming client would produce.
+      //
+      // 日本語
+      // 子プロセス RSS の集計。このテストは SSE/WS ストリームを開かないので、サンプラーの監視ゲートは発火せず
+      // 何もポーリングされない — 非ゼロの合計（ストリーミングクライアントがいるときだけ生じる）ではなく、
+      // 常に成り立つ不変条件を検証する。
       const children = runtimeMemory?.children;
       expect(children?.sampled).toBeLessThanOrEqual(
         runtimeMemory?.activeAcpChildren ?? 0,
       );
       // Nothing sampled must read as nothing summed and no age — never as a
       // measured zero.
+      //
+      // 日本語
+      // 何もサンプリングしていなければ「合計なし・経過時間なし」と読めなければならず、決して「測定値ゼロ」であってはならない。
       if (children?.sampled === 0) {
         expect(children.rssBytes).toBe(0);
         expect(children.oldestReadingAgeMs).toBeNull();
@@ -8576,6 +9513,7 @@ describe('runQwenServe memory budget', () => {
     }
   }, 30_000);
 
+  // 【補足】文書化された最小値を下回る予算指定を起動時に拒否することを確認。
   it('rejects a budget below the documented minimum', async () => {
     const dir = makeTmpDir();
     const origEnv = process.env['QWEN_RUNTIME_DIR'];
@@ -8606,6 +9544,7 @@ describe('runQwenServe memory budget', () => {
     }
   });
 
+  // 【補足】予算がフラグ由来のときは stderr に 1 行出力することを確認。
   it('writes a stderr line when the budget comes from the flag', async () => {
     const dir = makeTmpDir();
     const stderrWrites: string[] = [];
@@ -8636,10 +9575,15 @@ describe('runQwenServe memory budget', () => {
     }
   });
 
+  // 【補足】十分なメモリを持つホストで導出された予算では stderr に何も出さないことを確認。
   it('writes no stderr line for a derived budget on a sufficient host', async () => {
     // The gate must stay conditional: a derived budget on a host above the
     // minimum prints nothing. If the gate were unconditional this test fails.
     // Pin host memory so the test is independent of the runner's cgroup.
+    //
+    // 日本語
+    // ゲートは条件付きのままでなければならない: 最小値を上回るホストで導出された予算では何も出力しない。
+    // ゲートが無条件になればこのテストは失敗する。ランナーの cgroup に依存しないようホストメモリを固定する。
     mockTotalMemBytes.value = 32_768 * 1024 * 1024;
     const constrainedSpy = vi
       .spyOn(
@@ -8677,10 +9621,15 @@ describe('runQwenServe memory budget', () => {
     }
   });
 
+  // 【補足】ジャーナルの適応的成長プールが予算から導出され、すべてのブリッジへ渡されることを確認。
   it('derives an adaptive journal growth pool into every bridge', async () => {
     // 16 GiB host: the derived budget (8192 MB) differs from the flag
     // budget (4096 MB), so the parity assertion below can tell whether the
     // daemon actually consumed --memory-budget-mb when deriving the pool.
+    //
+    // 日本語
+    // 16 GiB のホスト: 導出予算（8192 MB）はフラグの予算（4096 MB）と異なるので、下の一致アサーションで、
+    // デーモンがプールの導出時に実際に --memory-budget-mb を使ったかどうかを判別できる。
     mockTotalMemBytes.value = 16 * 1024 * 1024 * 1024;
     const constrainedSpy = vi
       .spyOn(
@@ -8717,6 +9666,11 @@ describe('runQwenServe memory budget', () => {
       // same figure and hands it to every bridge it constructs. Recomputed
       // here (not hardcoded) because `effective` caps at the host's
       // available memory.
+      //
+      // 日本語
+      // 計算は acp-bridge の journalGrowthPoolMb のテストで網羅的に固定されている。ここでは本物のデーモンが同じ値を導出し、
+      // 構築するすべてのブリッジへ渡すことを検証する。`effective` はホストの利用可能メモリで頭打ちになるので、
+      // ハードコードせずここで再計算する。
       const expectedPoolBytes =
         journalGrowthPoolMb(resolveDaemonMemoryBudget({ budgetMb: 4096 })) *
         1024 *
@@ -8732,11 +9686,16 @@ describe('runQwenServe memory budget', () => {
     }
   });
 
+  // 【補足】ジャーナルのバイト上限フラグが明示指定（固定）されていれば、適応的成長を無効にすることを確認。
   it('disables adaptive journal growth when a journal flag is pinned', async () => {
     // Pin host memory to a usable figure so ONLY the pinned-flag gate can
     // disable growth: on a runner below the minimum usable budget,
     // insufficientMemory would disable it independently and mask a gate
     // regression.
+    //
+    // 日本語
+    // ホストメモリを使える値に固定し、成長を無効化できるのが「フラグ固定のゲート」だけになるようにする:
+    // 最小の使用可能予算を下回るランナーでは insufficientMemory が独立に成長を無効化し、ゲートの回帰を隠してしまう。
     mockTotalMemBytes.value = 8 * 1024 * 1024 * 1024;
     const constrainedSpy = vi
       .spyOn(
@@ -8781,11 +9740,16 @@ describe('runQwenServe memory budget', () => {
     }
   });
 
+  // 【補足】件数上限フラグだけが固定されている場合も成長を無効にすることを確認。
   it('disables adaptive journal growth when only the entry cap is pinned', async () => {
     // Symmetric to the byte-cap pin: the gate must disable growth on
     // EITHER pinned journal flag, as the docs promise. Host memory is
     // pinned as in the byte-cap case so only this gate can disable
     // growth.
+    //
+    // 日本語
+    // バイト上限の固定と対称: ドキュメントが約束するとおり、ゲートは「どちらの」ジャーナルフラグが固定されても
+    // 成長を無効化しなければならない。ホストメモリはバイト上限のケースと同様に固定し、このゲートだけが成長を無効化できるようにする。
     mockTotalMemBytes.value = 8 * 1024 * 1024 * 1024;
     const constrainedSpy = vi
       .spyOn(
@@ -8830,9 +9794,14 @@ describe('runQwenServe memory budget', () => {
     }
   });
 
+  // 【補足】secondary ワークスペースのブリッジにも成長プールが渡されることを確認。
   it('derives the adaptive journal growth pool into secondary-workspace bridges too', async () => {
     // 16 GiB host: derived budget (8192 MB) != flag budget (4096 MB), as
     // in the single-workspace sibling, so flag consumption is pinned.
+    //
+    // 日本語
+    // 16 GiB のホスト: 単一ワークスペースの兄弟テストと同様、導出予算（8192 MB）!= フラグ予算（4096 MB）なので、
+    // フラグが使われたことを固定できる。
     mockTotalMemBytes.value = 16 * 1024 * 1024 * 1024;
     const constrainedSpy = vi
       .spyOn(
@@ -8869,6 +9838,9 @@ describe('runQwenServe memory budget', () => {
       await handle.runtimeReady;
       // One bridge per workspace; every one of them must carry the pool,
       // not just the primary.
+      //
+      // 日本語
+      // ワークスペースごとに 1 つのブリッジ。プライマリだけでなく、そのすべてがプールを持たなければならない。
       expect(createBridge.mock.calls.length).toBeGreaterThanOrEqual(2);
       const expectedPoolBytes =
         journalGrowthPoolMb(resolveDaemonMemoryBudget({ budgetMb: 4096 })) *
@@ -8884,9 +9856,14 @@ describe('runQwenServe memory budget', () => {
       await handle.close();
     }
   });
+  // 【補足】予算に対してホストが小さすぎる場合、成長を完全に無効にすることを確認。
   it('disables adaptive journal growth on a host too small for the budget', async () => {
     // A budget capped below the minimum by host memory leaves no usable
     // pool: no bridge may receive one, so growth stays off entirely.
+    //
+    // 日本語
+    // ホストメモリにより最小値未満に頭打ちされた予算では使えるプールが無い: どのブリッジもプールを受け取ってはならず、
+    // 成長は完全にオフのまま。
     mockTotalMemBytes.value = 1_023 * 1024 * 1024;
     const constrainedSpy = vi
       .spyOn(
@@ -8933,6 +9910,7 @@ describe('runQwenServe memory budget', () => {
     }
   });
 
+  // 【補足】すべてのブリッジがデーモン全体で 1 つの共有成長プールビューに結線されていることを確認。
   it('wires every bridge to one shared daemon-wide growth-pool view', async () => {
     mockTotalMemBytes.value = 8 * 1024 * 1024 * 1024;
     const constrainedSpy = vi
@@ -8978,6 +9956,10 @@ describe('runQwenServe memory budget', () => {
       // Caps registered through one bridge's registrar must be visible
       // through EVERY bridge's view — one aggregate, not a pool per
       // bridge — and the unregister hook must remove them again.
+      //
+      // 日本語
+      // あるブリッジの登録器で登録した上限は、「すべての」ブリッジのビューから見えなければならない —
+      // ブリッジごとのプールではなく 1 つの集約 — そして登録解除フックはそれを再び取り除かなければならない。
       const views = createBridge.mock.calls.map(
         ([options]) => options.journalGrowthSessionLimits,
       );
@@ -8995,6 +9977,10 @@ describe('runQwenServe memory budget', () => {
       // Unregister one provider at a time with a view assertion between:
       // a hook that wiped the entire shared set on ANY unregister would
       // still pass a bulk end-state check.
+      //
+      // 日本語
+      // プロバイダーを 1 つずつ登録解除し、その都度ビューを検証する: どの登録解除でも共有集合全体を消してしまう
+      // フックでも、まとめての最終状態チェックなら通ってしまうため。
       unregisters[0]?.();
       for (const view of views) {
         expect(view?.()).toEqual([
@@ -9014,6 +10000,7 @@ describe('runQwenServe memory budget', () => {
   });
 });
 
+// 【補足】子プロセスの ACP 初期化タイムアウト（initializeTimeoutMs）のブート時検証のテスト。
 describe('runQwenServe initializeTimeoutMs validation', () => {
   let tmpDir: string;
 
@@ -9023,6 +10010,7 @@ describe('runQwenServe initializeTimeoutMs validation', () => {
     }
   });
 
+  // 【補足】0 以下の値を拒否することを確認。
   it('rejects a non-positive initializeTimeoutMs', async () => {
     tmpDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'qws-it-')));
     const fakeBridge = {
@@ -9055,6 +10043,7 @@ describe('runQwenServe initializeTimeoutMs validation', () => {
     }
   });
 
+  // 【補足】NaN / Infinity を拒否することを確認。
   it('rejects a non-finite initializeTimeoutMs', async () => {
     tmpDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'qws-it-')));
     const fakeBridge = {
@@ -9087,6 +10076,7 @@ describe('runQwenServe initializeTimeoutMs validation', () => {
     }
   });
 
+  // 【補足】JS タイマーの上限（約 24.8 日 = 2^31-1 ms）を超える値を拒否することを確認（超えると即時発火してしまうため）。
   it('rejects an initializeTimeoutMs above the JS timer ceiling', async () => {
     tmpDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'qws-it-')));
     const fakeBridge = {
@@ -9119,6 +10109,7 @@ describe('runQwenServe initializeTimeoutMs validation', () => {
     }
   });
 
+  // 【補足】有効な値がブリッジのオプションへ渡ることを確認。
   it('propagates a valid initializeTimeoutMs to the bridge options', async () => {
     tmpDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'qws-it-')));
     const bridge = makeRuntimeBridge();
@@ -9152,6 +10143,7 @@ describe('runQwenServe initializeTimeoutMs validation', () => {
         expect(createBridge.mock.calls[0]?.[0]).toMatchObject({
           initializeTimeoutMs: 30_000,
           // Below the restore default, so the restore budget holds at 60 s.
+          // 復元時の既定値より小さいので、復元用の予算は 60 秒のまま保たれる。
           sessionRestoreTimeoutMs: 60_000,
         });
       } finally {
@@ -9169,6 +10161,11 @@ describe('runQwenServe initializeTimeoutMs validation', () => {
 // TEST_TLS_CERT / TEST_TLS_KEY (long-lived self-signed localhost pair,
 // CN=localhost, SAN IP:127.0.0.1, notAfter 2126) live in ./test-tls-cert.ts
 // so the HTTPS SSE eviction regressions can share them. Not a real secret.
+//
+// 日本語
+// TEST_TLS_CERT / TEST_TLS_KEY（長期有効な自己署名 localhost の組。CN=localhost、SAN IP:127.0.0.1、
+// notAfter 2126）は、HTTPS SSE の追い出し（eviction）回帰テストと共有できるよう ./test-tls-cert.ts に置いてある。
+// 本物の秘密情報ではない。
 
 // A self-signed localhost cert/key whose validity window is entirely in the
 // past (notAfter = 2020-01-02). Not a real secret — and doubly worthless
@@ -9180,6 +10177,16 @@ describe('runQwenServe initializeTimeoutMs validation', () => {
  * itself: only an operator `NODE_EXTRA_CA_CERTS` pointing at the root closes
  * the gap, which is what makes it able to tell the env wiring apart from a
  * hard-coded `undefined`.
+ * 日本語
+ * （直前の // コメントの訳）有効期間が完全に過去（notAfter = 2020-01-02）の自己署名 localhost 証明書/鍵。
+ * 本物の秘密情報ではない — しかも既に期限切れなので二重に無価値。ブート時の期限切れガードの検証に使う。
+ * 【注意: 実装との差異】この // コメントは直後の TEST_TLS_CERT_ISSUED_LEAF ではなく、
+ * 下方の TEST_TLS_CERT_EXPIRED / TEST_TLS_KEY_EXPIRED の説明であり、位置がずれている。
+ *
+ * （JSDoc の訳）CA 発行のサーバー証明書（リーフ単体）とそれと対になる鍵、さらにそれに署名したルート —
+ * 文書化された `mkcert` 手順が生成する形。リーフは 127.0.0.1 と localhost をカバーしブートもできるが、
+ * 単体では何もアンカーしない: ルートを指すオペレーターの `NODE_EXTRA_CA_CERTS` だけがギャップを埋める。
+ * それによって、環境変数の結線とハードコードされた `undefined` とを区別できる。
  */
 const TEST_TLS_CERT_ISSUED_LEAF = `-----BEGIN CERTIFICATE-----
 MIIDMDCCAhigAwIBAgIUSUiporSz6CoX5xzIrRzMJUWh23owDQYJKoZIhvcNAQEL
@@ -9305,6 +10312,8 @@ dfOrXxrzy0bEsqEN1JpFwcVI4sUXm/JQSxO6mI5osX1e9qGF3p12aK6fWrPwaj1T
 -----END PRIVATE KEY-----
 `;
 
+// 【補足】--tls-cert / --tls-key による HTTPS 提供のテスト。片方だけの指定・読めないファイル・期限切れ・
+// パース不能・証明書と鍵の不一致をブート時に分かりやすいエラーで拒否し、正常時は実際に https で応答することを確認する。
 describe('runQwenServe TLS (--tls-cert / --tls-key)', () => {
   let tmpDir: string;
 
@@ -9322,6 +10331,7 @@ describe('runQwenServe TLS (--tls-cert / --tls-key)', () => {
       killAllSync: vi.fn(),
     }) as unknown as HttpAcpBridge;
 
+  // 【補足】cert / key の片方だけの指定を拒否することを確認。
   it.each([
     ['only --tls-cert', { tlsCert: '/tmp/c.pem' }],
     ['only --tls-key', { tlsKey: '/tmp/k.pem' }],
@@ -9353,6 +10363,7 @@ describe('runQwenServe TLS (--tls-cert / --tls-key)', () => {
     }
   });
 
+  // 【補足】読めない証明書ファイルを拒否することを確認。
   it('rejects an unreadable cert file', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-tls-')),
@@ -9382,10 +10393,15 @@ describe('runQwenServe TLS (--tls-cert / --tls-key)', () => {
     }
   });
 
+  // 【補足】読めない鍵ファイルを、鍵側のエラーメッセージで拒否することを確認。
   it('rejects an unreadable key file', async () => {
     // A readable cert with an unreadable key must hit the key-read catch,
     // not the cert-read one — otherwise the --tls-key error message is
     // never exercised and could regress unnoticed.
+    //
+    // 日本語
+    // 読める証明書と読めない鍵の組は、証明書読み込みの catch ではなく鍵読み込みの catch に当たらなければならない —
+    // さもないと --tls-key のエラーメッセージが一度も検証されず、気づかないうちに回帰しうる。
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-tls-')),
     );
@@ -9416,9 +10432,14 @@ describe('runQwenServe TLS (--tls-cert / --tls-key)', () => {
     }
   });
 
+  // 【補足】期限切れの証明書をブート時に拒否することを確認。
   it('rejects an expired certificate at boot', async () => {
     // A cert past its notAfter must fail loud at boot rather than start a
     // listener that rejects every client handshake while /health stays green.
+    //
+    // 日本語
+    // notAfter を過ぎた証明書は、/health は正常なのにクライアントのハンドシェイクをすべて拒否するリスナーを
+    // 起動するのではなく、ブート時に大きな音を立てて失敗しなければならない。
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-tls-')),
     );
@@ -9451,10 +10472,15 @@ describe('runQwenServe TLS (--tls-cert / --tls-key)', () => {
     }
   });
 
+  // 【補足】パースできない証明書をブート時に整形済みメッセージで拒否することを確認。
   it('rejects an unparseable certificate at boot', async () => {
     // A readable file whose contents aren't a valid PEM cert must hit the
     // X509Certificate parse catch and surface the framed message rather than
     // a raw OpenSSL string.
+    //
+    // 日本語
+    // 読めるが中身が有効な PEM 証明書でないファイルは、X509Certificate のパースの catch に当たり、
+    // 生の OpenSSL の文字列ではなく整形したメッセージを出さなければならない。
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-tls-')),
     );
@@ -9487,11 +10513,17 @@ describe('runQwenServe TLS (--tls-cert / --tls-key)', () => {
     }
   });
 
+  // 【補足】証明書と鍵の不一致をブート時に拒否することを確認。
   it('rejects a cert/key mismatch at boot', async () => {
     // TEST_TLS_CERT and TEST_TLS_KEY_EXPIRED come from different keypairs, so
     // https.createServer's createSecureContext throws a raw OpenSSL
     // key-values-mismatch string. Assert it's wrapped into the actionable
     // "could not be loaded (do they match?)" framing.
+    //
+    // 日本語
+    // TEST_TLS_CERT と TEST_TLS_KEY_EXPIRED は別の鍵ペア由来なので、https.createServer の createSecureContext は
+    // 生の OpenSSL の key-values-mismatch 文字列を投げる。それが対処可能な
+    // "could not be loaded (do they match?)" という文言に包まれることを検証する。
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-tls-')),
     );
@@ -9524,6 +10556,7 @@ describe('runQwenServe TLS (--tls-cert / --tls-key)', () => {
     }
   });
 
+  // 【補足】証明書と鍵が有効なら https で提供し、実際に TLS ハンドシェイクが完了することを確認。
   it('serves over https when both cert and key are valid', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-tls-')),
@@ -9578,6 +10611,10 @@ describe('runQwenServe TLS (--tls-cert / --tls-key)', () => {
 
       // A successful response over the self-signed listener proves the
       // TLS handshake completed (not just that the URL string says https).
+      //
+      // 日本語
+      // 自己署名リスナー経由でレスポンスが成功したことは、URL 文字列が https であるだけでなく、
+      // TLS ハンドシェイクが完了したことの証明になる。
       const statusCode = await new Promise<number>((resolve, reject) => {
         const req = https.get(
           `${handle.url}/health`,
@@ -9600,6 +10637,8 @@ describe('runQwenServe TLS (--tls-cert / --tls-key)', () => {
   });
 });
 
+// 【補足】ブリッジ関連オプションの検証が「listen する前」（ポートを開いて listening 行を出力する前）に行われることのテスト。
+// 不正値で起動に失敗するなら、半端にポートを開いたり子プロセスを作ったりせずに早期に失敗させるのが目的。
 describe('runQwenServe pre-listen bridge option validation', () => {
   let tmpDir: string;
 
@@ -9610,6 +10649,7 @@ describe('runQwenServe pre-listen bridge option validation', () => {
     }
   });
 
+  // 【補足】admit / enforce の子ヒープモードは注入ブリッジと併用できないため、listen や事前起動（preheat）の前に拒否されることを確認。
   it.each(['admit', 'enforce'] as const)(
     'rejects %s with an injected bridge before listening or preheat',
     async (mode) => {
@@ -9635,6 +10675,7 @@ describe('runQwenServe pre-listen bridge option validation', () => {
     },
   );
 
+  // 【補足】スロット数 0 の区画になる設定を、listen や子プロセス作成の前に拒否することを確認。
   it.each(['admit', 'enforce'] as const)(
     'rejects a zero-slot %s partition before listening or creating children',
     async (mode) => {
@@ -9660,6 +10701,8 @@ describe('runQwenServe pre-listen bridge option validation', () => {
     },
   );
 
+  // 【補足】maxSessions / eventRingMaxBytes / eventRingSize / compactedReplayMaxBytes / memoryProjectScope などの
+  // 不正値（NaN、負数、小数、無限大、上限超過など）を listening 行の出力前に拒否することを確認。
   it.each([
     ['maxSessions', Number.NaN, /maxSessions/],
     ['maxSessions', -1, /maxSessions/],
@@ -9714,6 +10757,7 @@ describe('runQwenServe pre-listen bridge option validation', () => {
     },
   );
 
+  // 【補足】レート制限（rateLimit*）系の不正値も listening 行の出力前に拒否することを確認。
   it.each([
     ['rateLimitPrompt', 0, /rateLimitPrompt/],
     ['rateLimitMutation', -1, /rateLimitMutation/],
@@ -9745,6 +10789,7 @@ describe('runQwenServe pre-listen bridge option validation', () => {
     },
   );
 
+  // 【補足】注入ブリッジ（単一ワークスペース用）と複数ワークスペース指定の組み合わせを listen 前に拒否することを確認。
   it('rejects an injected bridge with multiple explicit workspaces before listening', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-bridge-opt-')),
@@ -9773,6 +10818,8 @@ describe('runQwenServe pre-listen bridge option validation', () => {
     expect(stdoutWrites.join('')).not.toContain('qwen serve listening on');
   });
 
+  // 【補足】Conversations 用に予約されたルート（ルート自体・子・存在しない子・別名）をワークスペースとして明示指定すると、
+  // listen 前に拒否されることを確認。
   it.each(['root', 'child', 'missing-child', 'alias'] as const)(
     'rejects an explicit Conversations reserved %s before listening',
     async (candidateKind) => {
@@ -9824,6 +10871,7 @@ describe('runQwenServe pre-listen bridge option validation', () => {
     },
   );
 
+  // 【補足】未知の外部 Tool Guard（ツール実行を外部プロバイダーで検査する仕組み）モードを listen 前に拒否することを確認。
   it('rejects an unknown embedded external Tool Guard mode before listening', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-guard-opt-')),
@@ -9850,6 +10898,7 @@ describe('runQwenServe pre-listen bridge option validation', () => {
     expect(process.env['QWEN_CODE_EXTERNAL_TOOL_GUARD_TOKEN']).toBeUndefined();
   });
 
+  // 【補足】安全でない「必須プロバイダー」設定を listen 前に拒否することを確認。
   it('rejects unsafe required provider configuration before listening', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-guard-config-')),
@@ -9877,6 +10926,7 @@ describe('runQwenServe pre-listen bridge option validation', () => {
   });
 });
 
+// 【補足】セッション回収（reaper）のタイマー系オプション（回収間隔・アイドルタイムアウト・プロンプト完了後のクローズ猶予）の検証テスト。
 describe('runQwenServe session reaper timeout validation', () => {
   let tmpDir: string;
 
@@ -9930,6 +10980,7 @@ describe('runQwenServe session reaper timeout validation', () => {
     }
   }
 
+  // 【補足】負数・小数・NaN・無限大を拒否することを確認。
   it.each([
     ['sessionReapIntervalMs', -1],
     ['sessionReapIntervalMs', 1.5],
@@ -9949,6 +11000,7 @@ describe('runQwenServe session reaper timeout validation', () => {
     );
   });
 
+  // 【補足】0 は「無効化」を意味する番兵値として受け入れられることを確認。
   it.each([
     ['sessionReapIntervalMs', 0],
     ['sessionIdleTimeoutMs', 0],
@@ -9962,6 +11014,9 @@ describe('runQwenServe session reaper timeout validation', () => {
   );
 });
 
+// 【補足】ワークスペース runtime の起動・再構築・失敗時の振る舞いのテスト。ワークフローモードの書き込み権限が
+// 各 runtime 世代（generation）の信頼された所有者に結び付くこと、起動失敗時に ACP ルーティングやリスナーを確実に
+// 片付けること、CDP トンネル（Chrome DevTools Protocol 経由のブラウザ操作）や子プロセス環境変数の受け渡しなどを検証する。
 describe('runQwenServe runtime startup failures', () => {
   let tmpDir: string;
 
@@ -9972,6 +11027,7 @@ describe('runQwenServe runtime startup failures', () => {
     }
   });
 
+  // 【補足】ワークフローモードの書き込みが、各 runtime 世代の信頼された所有者に結び付けられることを確認。
   it('binds workflow mode writes to the trusted owner of each runtime generation', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-workflow-mode-owners-')),
@@ -10064,6 +11120,7 @@ describe('runQwenServe runtime startup failures', () => {
     }
   });
 
+  // 【補足】プライマリの所有者が信頼されていない場合、ワークフローモードの書き込みを拒否することを確認。
   it('denies workflow mode writes for an untrusted primary owner', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-workflow-mode-untrusted-')),
@@ -10182,6 +11239,7 @@ describe('runQwenServe runtime startup failures', () => {
     }
   }
 
+  // 【補足】次のモニター公開より前に、新しい再構築の受け入れ（admission）が保持されることを確認。
   it('retains a fresh rebuild admission before the next monitor publication', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-workflow-admission-race-')),
@@ -10321,6 +11379,7 @@ describe('runQwenServe runtime startup failures', () => {
     }
   });
 
+  // 【補足】プライマリのブリッジ参照が、調整（reconcile）済みの起動世代のものを保つことを確認。
   it('keeps the primary bridge reference from the reconciled startup generation', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-runtime-trust-race-')),
@@ -10394,6 +11453,7 @@ describe('runQwenServe runtime startup failures', () => {
     }
   });
 
+  // 【補足】調整がブロックされた後に、破棄済みのプライマリブリッジを外部へ公開しないことを確認。
   it('does not expose the disposed primary bridge after reconciliation blocks', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-runtime-trust-blocked-')),
@@ -10461,6 +11521,7 @@ describe('runQwenServe runtime startup failures', () => {
     }
   });
 
+  // 【補足】runtime の隔離（containment）に失敗したとき ACP ルーティングを破棄することを確認。
   it('disposes ACP routing when runtime containment fails', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-runtime-acp-cleanup-')),
@@ -10538,6 +11599,7 @@ describe('runQwenServe runtime startup failures', () => {
     }
   });
 
+  // 【補足】runtime のマウントに失敗した場合、既定では埋め込み用の実行ハンドル（Promise）が reject されることを確認。
   it('rejects the embedded run handle by default when the runtime fails to mount', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-runtime-fail-')),
@@ -10558,6 +11620,7 @@ describe('runQwenServe runtime startup failures', () => {
     ).rejects.toThrow('runtime boom');
   });
 
+  // 【補足】resolveOnListen が false で runtime 起動が失敗した場合、reject する前にリスナーを閉じることを確認。
   it('closes the listener before rejecting when resolveOnListen is false and runtime startup fails', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-runtime-fail-close-')),
@@ -10585,6 +11648,7 @@ describe('runQwenServe runtime startup failures', () => {
     ).rejects.toThrow();
   });
 
+  // 【補足】ブラウザ MCP の環境変数フラグの各表記（真偽値の綴り）が正規化されることを確認。
   it.each([
     ['0', false],
     ['false', false],
@@ -10609,6 +11673,7 @@ describe('runQwenServe runtime startup failures', () => {
     },
   );
 
+  // 【補足】環境変数フラグ未設定時、Chrome 拡張のオリジン向けには CDP トンネルだけが自動で有効になることを確認。
   it('auto-enables only the CDP tunnel for Chrome extension origins when the env flag is unset', async () => {
     const features = await readBrowserMcpFeatureFlagsForEnv(undefined);
 
@@ -10617,6 +11682,7 @@ describe('runQwenServe runtime startup failures', () => {
     expect(features).not.toContain('browser_automation_mcp');
   });
 
+  // 【補足】外部の CDP アダプターコマンドが設定されていれば、ブラウザ自動化 MCP を公開（advertise）することを確認。
   it('advertises browser automation MCP when the external CDP adapter command is set', async () => {
     const features = await readBrowserMcpFeatureFlagsForEnv(
       undefined,
@@ -10629,6 +11695,7 @@ describe('runQwenServe runtime startup failures', () => {
     expect(features).not.toContain('client_mcp_over_ws');
   });
 
+  // 【補足】有効な CDP トンネルが無ければブラウザ自動化 MCP を公開しないことを確認。
   it('does not advertise browser automation MCP without an active CDP tunnel', async () => {
     const features = await readBrowserMcpFeatureFlagsForEnv(
       undefined,
@@ -10639,6 +11706,7 @@ describe('runQwenServe runtime startup failures', () => {
     expect(features).not.toContain('browser_automation_mcp');
   });
 
+  // 【補足】Bearer トークンで保護されたエンドポイントではブラウザ自動化 MCP を有効にしないことを確認。
   it('does not enable browser automation MCP on bearer-protected endpoints', () => {
     expect(
       isBrowserAutomationMcpAvailable(
@@ -10651,6 +11719,7 @@ describe('runQwenServe runtime startup failures', () => {
     ).toBe(false);
   });
 
+  // 【補足】自動有効化された CDP トンネルの状態が、ACP 子プロセスの環境変数へ渡されることを確認。
   it('forwards auto-enabled CDP tunnel state to the ACP child env', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-runtime-child-env-')),
@@ -10695,6 +11764,10 @@ describe('runQwenServe runtime startup failures', () => {
       });
       // No external provider is configured in this test: the child must see
       // the guard plumbing marker but NOT the provider-attached marker.
+      //
+      // 日本語
+      // このテストでは外部プロバイダーを設定していない: 子プロセスにはガードの配管（plumbing）マーカーは見えるが、
+      // プロバイダー接続済みマーカーは見えてはならない。
       expect(bridgeOptions?.childEnvOverrides).toHaveProperty(
         'QWEN_CODE_PRIVATE_EXTERNAL_TOOL_GUARD_PROVIDER',
         undefined,
@@ -10702,6 +11775,10 @@ describe('runQwenServe runtime startup failures', () => {
       // The Conversations provenance marker stays explicitly removed for an
       // ordinary workspace child; only the live-conversation runtime replaces
       // it with the enable value.
+      //
+      // 日本語
+      // Conversations の由来マーカーは、通常のワークスペースの子プロセスでは明示的に削除されたままになる。
+      // それを有効値に置き換えるのはライブ会話の runtime だけ。
       expect(bridgeOptions?.childEnvOverrides).toHaveProperty(
         'QWEN_CODE_PRIVATE_CONVERSATIONS_RUNTIME',
         undefined,
@@ -10744,6 +11821,11 @@ describe('runQwenServe runtime startup failures', () => {
   // The negative side of the provider marker is asserted above. This is the
   // attached side, driven by a real handshake against a loopback provider so
   // the marker, the composed guard and the child env are all exercised.
+  //
+  // 日本語
+  // プロバイダーマーカーの否定側は上で検証済み。こちらは接続側で、ループバック上のプロバイダーとの
+  // 本物のハンドシェイクで駆動するので、マーカー・合成されたガード・子プロセス環境変数のすべてが検証される。
+  // 【補足】本物のプロバイダーとハンドシェイクした場合に、プロバイダー接続済みマーカーが子プロセスへ渡ることを確認。
   it('forwards the provider-attached marker when a real provider handshakes', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-guard-provider-')),
@@ -10814,6 +11896,7 @@ describe('runQwenServe runtime startup failures', () => {
     }
   });
 
+  // 【補足】メモリのプロジェクトスコープ指定: 上書き無しで起動できること、非推奨オプションを受け付けても環境変数側を置き換えないことを確認。
   it.each([
     ['boots without injecting a memory scope override', undefined, undefined],
     [
@@ -10900,6 +11983,8 @@ describe('runQwenServe runtime startup failures', () => {
     }
   });
 
+  // 【補足】ワークスペースの再読み込み後、runtime の環境変数を不変（immutable）のデーモン基準環境から作り直すことを確認
+  // （前回の上書きが残留しないようにするため）。
   it('rebuilds runtime env from the immutable daemon base after workspace reload', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-runtime-env-reload-')),
@@ -11126,6 +12211,7 @@ describe('runQwenServe runtime startup failures', () => {
     }
   });
 
+  // 【補足】再読み込み時の環境変数再構築が失敗したら、前回の runtime 環境変数を保持しフォールバック状態として印を付けることを確認。
   it('preserves previous runtime env and marks fallback when reload env rebuild fails', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-runtime-env-fallback-')),
@@ -11310,6 +12396,7 @@ describe('runQwenServe runtime startup failures', () => {
     }
   });
 
+  // 【補足】ワークスペース再読み込み後、secondary runtime の環境変数メタデータがその場で更新されることを確認。
   it('updates secondary runtime env metadata in place after workspace reload', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-secondary-env-reload-')),
@@ -11539,6 +12626,7 @@ describe('runQwenServe runtime startup failures', () => {
     }
   });
 
+  // 【補足】永続化済みの登録ワークスペースが、通常の secondary runtime の経路で復元されることを確認。
   it('restores persisted workspaces through the normal secondary runtime path', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-restored-workspace-')),
@@ -11676,6 +12764,10 @@ describe('runQwenServe runtime startup failures', () => {
       expect(restoredRemovable).toEqual([false, false, true]);
       // `qwen daemon restart` replays only the explicit startup workspaces;
       // the restored registration stays a removable registration.
+      //
+      // 日本語
+      // `qwen daemon restart` は明示的な起動時ワークスペースだけを再生する。
+      // 復元された登録は、削除可能な登録のままである。
       expect(
         readDaemonDiscoveries().entries.find(
           (entry) => entry.record.primaryWorkspace === canonicalPrimary,
@@ -11724,6 +12816,7 @@ describe('runQwenServe runtime startup failures', () => {
     }
   });
 
+  // 【補足】登録ストアの読み込みに失敗しても、明示指定のワークスペースで起動を続けることを確認。
   it('continues with explicit workspaces when the registration store read fails', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-restored-read-error-')),
@@ -11793,6 +12886,7 @@ describe('runQwenServe runtime startup failures', () => {
     }
   });
 
+  // 【補足】復元対象のワークスペース全体が容量を超える場合、runtime を一切構築せずに拒否することを確認。
   it.each([25, undefined])(
     'rejects a complete restored union over capacity %s without constructing runtimes',
     async (maxRegisteredWorkspaces) => {
@@ -11878,6 +12972,7 @@ describe('runQwenServe runtime startup failures', () => {
     });
   }
 
+  // 【補足】登録上限と旧来のセッション既定値が、起動時の環境変数から解決されることを確認。
   it('resolves the registration cap and legacy session default from the launch environment', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-env-capacity-')),
@@ -11928,6 +13023,7 @@ describe('runQwenServe runtime startup failures', () => {
     }
   });
 
+  // 【補足】容量 25 のとき、旧来のセッション合計がワークスペース数から導出されることを確認。
   it('derives the legacy session total from the workspace count at capacity 25', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-legacy-total-')),
@@ -11958,6 +13054,7 @@ describe('runQwenServe runtime startup failures', () => {
     }
   });
 
+  // 【補足】復元対象がちょうど設定容量に等しい場合は受け入れることを確認（境界値）。
   it('admits a restored union exactly at the configured capacity', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-restored-at-limit-')),
@@ -11994,6 +13091,7 @@ describe('runQwenServe runtime startup failures', () => {
     }
   });
 
+  // 【補足】ブリッジのファイルシステムを構築する前に、secondary ワークスペースのルートを（信頼状態で）フィルタすることを確認。
   it('filters secondary workspace roots before constructing the bridge filesystem', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-runtime-roots-')),
@@ -12079,6 +13177,7 @@ describe('runQwenServe runtime startup failures', () => {
     }
   });
 
+  // 【補足】信頼されていない親が除外されても、信頼された子のルートは残ることを確認。
   it('keeps trusted child roots when an untrusted parent is filtered out', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-runtime-roots-')),
@@ -12165,6 +13264,7 @@ describe('runQwenServe runtime startup failures', () => {
     }
   });
 
+  // 【補足】ブリッジと REST のファイルシステムファクトリが 1 つのパスロック登録簿を共有する（同じファイルへの同時書き込みを直列化する）ことを確認。
   it('shares one path lock registry across bridge and REST filesystem factories', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-runtime-roots-')),
@@ -12228,6 +13328,7 @@ describe('runQwenServe runtime startup failures', () => {
     }
   });
 
+  // 【補足】runtime のトラスト設定が取得できない場合は secondary ワークスペースのルートを除外する（安全側に倒す）ことを確認。
   it('excludes secondary workspace roots when runtime trust settings are unavailable', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-runtime-roots-')),
@@ -12304,6 +13405,7 @@ describe('runQwenServe runtime startup failures', () => {
     }
   });
 
+  // 【補足】環境変数フラグ未設定時、拡張以外のオリジンではブラウザ MCP 機能が無効のままであることを確認。
   it('keeps browser MCP features disabled for non-extension origins when the env flag is unset', async () => {
     const features = await readBrowserMcpFeatureFlagsForEnv(
       undefined,
@@ -12314,6 +13416,7 @@ describe('runQwenServe runtime startup failures', () => {
     expect(features).not.toContain('cdp_tunnel_over_ws');
   });
 
+  // 【補足】runtime の起動がいつまでも決着しない場合でも、シャットダウンの待ち時間に上限があることを確認。
   it('bounds shutdown waiting when runtime startup never settles', async () => {
     const daemonLog = { warn: vi.fn() };
 
@@ -12330,6 +13433,7 @@ describe('runQwenServe runtime startup failures', () => {
     );
   });
 
+  // 【補足】createLazyBridgeProxy 経由のブリッジアクセスは、runtime ブリッジの準備完了後にのみ転送されることを確認。
   it('proxies bridge access only after the runtime bridge is ready', async () => {
     const holder: { bridge?: HttpAcpBridge } = {};
     let runtimeStartupError: string | undefined;
@@ -12362,6 +13466,8 @@ describe('runQwenServe runtime startup failures', () => {
     expect(getDaemonStatusSnapshot).toHaveBeenCalledTimes(1);
   });
 
+  // 【補足】環境変数 QWEN_SERVE_RUNTIME_STARTUP_TIMEOUT_MS の解決（未設定・空・数値・0・不正値・安全な整数超過）を確認。
+  // 不正値は既定の 120 秒になる。
   it.each([
     [undefined, 120_000],
     ['', 120_000],
@@ -12391,6 +13497,7 @@ describe('runQwenServe runtime startup failures', () => {
     },
   );
 
+  // 【補足】runtime 起動中は未知のルートにブートストラップ用の 503（再試行可能）を返すことを確認。
   it('returns bootstrap 503 for unknown routes while runtime is still starting', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-runtime-starting-route-')),
@@ -12439,6 +13546,7 @@ describe('runQwenServe runtime startup failures', () => {
     }
   });
 
+  // 【補足】runtime のルートがマウントされるまで、マルチワークスペースの capabilities もブートストラップ 503 を返すことを確認。
   it('returns bootstrap 503 for multi-workspace capabilities until runtime routes mount', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-runtime-starting-caps-')),
@@ -12513,6 +13621,7 @@ describe('runQwenServe runtime startup failures', () => {
     }
   });
 
+  // 【補足】遅延 runtime の作業を始める前でも /health が応答し続けることを確認。
   it('keeps health responsive before starting deferred runtime work', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-health-first-')),
@@ -12597,12 +13706,19 @@ describe('runQwenServe runtime startup failures', () => {
     }
   });
 
+  // 【補足】GET /brand は遅延 runtime の準備完了まで保留され、その後 200 で応答されることを確認。
   it('holds GET /brand until the deferred runtime is ready, then answers 200', async () => {
     // `/brand` is not a bootstrap route: on the default deferred path the
     // delegating app must hold the request until the runtime is up and then
     // answer it, per the protocol reference. Adding it to
     // BOOTSTRAP_SERVE_PATHS would instead answer the bootstrap 503, which the
     // client's brand fetch treats as retryable-but-never-settled.
+    //
+    // 日本語
+    // `/brand` はブートストラップ用ルートではない: 既定の遅延起動経路では、委譲先のアプリは runtime が起動するまで
+    // リクエストを保留し、その後で応答しなければならない（プロトコルリファレンスのとおり）。BOOTSTRAP_SERVE_PATHS に
+    // 追加すると代わりにブートストラップの 503 を返してしまい、クライアントの brand 取得はそれを「再試行可能だが
+    // いつまでも決着しない」ものとして扱ってしまう。
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-brand-hold-')),
     );
@@ -12655,11 +13771,18 @@ describe('runQwenServe runtime startup failures', () => {
 
       // Held, not answered: no status yet. (The final assertions below are
       // what discriminate — a bootstrap catch-all would answer 503 at once.)
+      //
+      // 日本語
+      // 保留されていて未応答: まだステータスが無い（区別するのは下の最終アサーション —
+      // ブートストラップの catch-all なら即座に 503 を返すはず）。
       await new Promise((resolve) => setTimeout(resolve, 150));
       expect(brandStatus).toBeUndefined();
 
       // The health probe triggers the deferred runtime start; once it
       // settles, the held brand request is answered by the real route.
+      //
+      // 日本語
+      // ヘルスプローブが遅延 runtime の起動を引き起こす。それが決着すると、保留中の brand リクエストに本物のルートが応答する。
       const healthRes = await fetch(`${handle.url}/health`);
       expect(healthRes.status).toBe(200);
       resolveTelemetry?.({
@@ -12682,6 +13805,7 @@ describe('runQwenServe runtime startup failures', () => {
     }
   });
 
+  // 【補足】遅延 runtime の起動中、詳細ヘルス（deep health）は再試行可能なブートストラップ応答を返すことを確認。
   it('returns retryable bootstrap deep health while starting deferred runtime', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-health-deep-first-')),
@@ -12740,6 +13864,7 @@ describe('runQwenServe runtime startup failures', () => {
     }
   });
 
+  // 【補足】ヘルスプローブが重複しても、遅延 runtime の起動は 1 回だけであることを確認（ブリッジ生成回数で検証）。
   it('starts deferred runtime once for duplicate health probes', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-health-dedupe-')),
@@ -12793,6 +13918,7 @@ describe('runQwenServe runtime startup failures', () => {
     }
   });
 
+  // 【補足】最初の runtime ルートへのリクエストが遅延 runtime の起動を引き起こし、そのリクエスト自体も処理されることを確認。
   it('starts deferred runtime for the first runtime route and serves that request', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-runtime-route-start-')),
@@ -12898,6 +14024,7 @@ describe('runQwenServe runtime startup failures', () => {
     }
   });
 
+  // 【補足】未認証のリクエストは runtime を起動する前に拒否する（認証なしで重い起動処理を誘発させない）ことを確認。
   it('rejects unauthenticated deferred runtime routes before starting runtime', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-runtime-route-auth-')),
@@ -12952,6 +14079,7 @@ describe('runQwenServe runtime startup failures', () => {
     }
   });
 
+  // 【補足】遅延 runtime の待機期間中でも、Web Shell のドキュメント遷移（セッションのディープリンク等）は認証前に提供されることを確認。
   it('serves Web Shell document navigations during the deferred runtime window', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-deferred-webshell-')),
@@ -12962,6 +14090,10 @@ describe('runQwenServe runtime startup failures', () => {
     try {
       // HEAD goes first so the cold deferred gate's pre-auth exemption is
       // exercised for both methods the warm app serves pre-auth.
+      //
+      // 日本語
+      // HEAD を先に送り、冷えた（cold）遅延ゲートの認証前例外が、起動済み（warm）のアプリが認証前に提供する
+      // 両方のメソッドについて検証されるようにする。
       const headRes = await fetch(`${handle.url}/session/abc`, {
         method: 'HEAD',
         headers: { accept: 'text/html' },
@@ -12972,6 +14104,10 @@ describe('runQwenServe runtime startup failures', () => {
       // A browser refresh of a session deep link carries no bearer header and
       // must load the shell (and start the runtime) instead of 401ing in the
       // deferred gate.
+      //
+      // 日本語
+      // セッションのディープリンクをブラウザで再読み込みすると Bearer ヘッダーが付かないが、
+      // 遅延ゲートで 401 にするのではなく、シェルを読み込んで（runtime も起動して）返さなければならない。
       const navRes = await fetch(`${handle.url}/session/abc`, {
         headers: { accept: 'text/html' },
       });
@@ -12985,6 +14121,7 @@ describe('runQwenServe runtime startup failures', () => {
     }
   });
 
+  // 【補足】遅延期間中でも Web Shell のルート `/` を提供することを確認。
   it('serves the Web Shell root during the deferred runtime window', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-deferred-root-')),
@@ -12995,6 +14132,10 @@ describe('runQwenServe runtime startup failures', () => {
     try {
       // First request to a cold daemon, so the `/` exemption is exercised at
       // the deferred gate itself — there is no warm-app path it could take.
+      //
+      // 日本語
+      // 冷えたデーモンへの最初のリクエストなので、`/` の例外は遅延ゲート自体で検証される —
+      // warm アプリ側の経路を通る可能性は無い。
       const rootRes = await fetch(`${handle.url}/`);
       expect(rootRes.status).toBe(200);
       expect(rootRes.headers.get('content-type')).toContain('text/html');
@@ -13006,6 +14147,7 @@ describe('runQwenServe runtime startup failures', () => {
     }
   });
 
+  // 【補足】遅延期間中に届いた /acp の WebSocket アップグレードを 406 にせず保留し、トランスポート接続後に再生（replay）して 101 になることを確認。
   it('holds an /acp WebSocket upgrade arriving in the deferred runtime window instead of 406ing it', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-deferred-ws-upgrade-')),
@@ -13015,9 +14157,17 @@ describe('runQwenServe runtime startup failures', () => {
       // 101 once the held upgrade is replayed onto the attached transport;
       // 406 when it falls through to the SSE GET /acp handler instead (the
       // bug this pins against, issue #13995).
+      //
+      // 日本語
+      // 保留されたアップグレードが接続済みトランスポートへ再生されれば 101。代わりに SSE の GET /acp ハンドラーへ
+      // 素通りすると 406（このテストが防ぐバグ、issue #13995）。
       expect((await probeAcpUpgradeWireResponse(handle)).status).toBe(101);
       // The held upgrade must itself force the deferred runtime up — a client
       // that only opens a socket never touches a REST route.
+      //
+      // 日本語
+      // 保留されたアップグレード自体が遅延 runtime の起動を強制しなければならない —
+      // ソケットを開くだけのクライアントは REST ルートに一切触れないため。
       expect(createBridge).toHaveBeenCalledTimes(1);
       await expect(handle.runtimeReady).resolves.toBeUndefined();
     } finally {
@@ -13025,6 +14175,7 @@ describe('runQwenServe runtime startup failures', () => {
     }
   });
 
+  // 【補足】遅延 runtime の起動に失敗した場合、/acp アップグレードに終端的な（再試行不可の）503 を返すことを確認。
   it('answers a terminal 503 to an /acp WebSocket upgrade when the deferred runtime fails to start', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-deferred-ws-503-')),
@@ -13039,12 +14190,20 @@ describe('runQwenServe runtime startup failures', () => {
       // once the runtime startup failure rejects runtimeReady. The failure
       // is terminal — the runtime never restarts — so the 503 must not
       // claim retryability.
+      //
+      // 日本語
+      // プローブはトランスポート前の期間に保留され、runtime 起動失敗で runtimeReady が reject された時点で 503 として
+      // 吐き出される。失敗は終端的 — runtime は再起動しない — なので、503 は再試行可能だと主張してはならない（Retry-After 無し）。
       const flushed = await probeAcpUpgradeWireResponse(handle);
       expect(flushed.status).toBe(503);
       expect(flushed.retryAfter).toBeUndefined();
       await expect(handle.runtimeReady).rejects.toThrow('runtime boom');
       // The gate stays closed: a later upgrade gets the same terminal 503
       // immediately instead of queueing behind a flush that already ran.
+      //
+      // 日本語
+      // ゲートは閉じたまま: 後から来たアップグレードは、既に実行済みの吐き出しの後ろに並ぶのではなく、
+      // 同じ終端的な 503 を即座に受け取る。
       const later = await probeAcpUpgradeWireResponse(handle);
       expect(later.status).toBe(503);
       expect(later.retryAfter).toBeUndefined();
@@ -13053,6 +14212,7 @@ describe('runQwenServe runtime startup failures', () => {
     }
   });
 
+  // 【補足】トランスポート接続後に起動が失敗した場合も、保留中のアップグレードに終端的な 503 を返すことを確認。
   it('answers a parked upgrade with a terminal 503 when startup fails after the transport attaches', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-deferred-ws-attach-fail-')),
@@ -13106,6 +14266,10 @@ describe('runQwenServe runtime startup failures', () => {
       const parked = probeAcpUpgradeWireResponse(handle);
       // Attach precedes channel-worker startup: once the worker is starting,
       // the transport listener is registered but the runtime has not settled.
+      //
+      // 日本語
+      // 接続（attach）はチャネルワーカーの起動より前に行われる: ワーカーが起動中になった時点で、
+      // トランスポートのリスナーは登録済みだが runtime はまだ決着していない。
       await vi.waitFor(
         () => {
           expect(worker.start).toHaveBeenCalled();
@@ -13115,10 +14279,18 @@ describe('runQwenServe runtime startup failures', () => {
       // Failing the worker start now fails startup AFTER the transport
       // attached: the failure path disposes the runtime app, which removes
       // the listener the attached-latch vouches for.
+      //
+      // 日本語
+      // ここでワーカーの起動を失敗させると、トランスポート接続「後」に起動が失敗する: 失敗経路は runtime アプリを
+      // 破棄し、接続済みラッチ（attached-latch）が保証しているリスナーを取り除く。
       rejectWorker(new Error('worker boom'));
       await expect(handle.runtimeReady).rejects.toThrow();
       // The parked upgrade must be answered with the terminal 503, not
       // re-emitted onto the removed listener (where nothing would answer it).
+      //
+      // 日本語
+      // 保留中のアップグレードには終端的な 503 で応答しなければならず、取り除かれたリスナーへ再送出しては
+      // ならない（そこでは誰も応答しない）。
       const res = await parked;
       expect(res.status).toBe(503);
       expect(res.retryAfter).toBeUndefined();
@@ -13127,6 +14299,7 @@ describe('runQwenServe runtime startup failures', () => {
     }
   });
 
+  // 【補足】ACP トランスポートを持たない（handle-less）アプリでは、決着後のアップグレードを Express の素通り（406）に任せることを確認。
   it('leaves upgrades to the Express fall-through on a settled handle-less app', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-handleless-upgrade-')),
@@ -13153,6 +14326,11 @@ describe('runQwenServe runtime startup failures', () => {
       // (hosted-harness profile, QWEN_SERVE_ACP_HTTP=0) never attaches a
       // transport, so the upgrade keeps the pre-gate fall-through — a plain
       // GET /acp answered with the SSE handler's 406, not the gate's 503.
+      //
+      // 日本語
+      // runtime の決着後にだけプローブする: handle-less なアプリ（hosted-harness プロファイル、QWEN_SERVE_ACP_HTTP=0）は
+      // トランスポートを接続しないので、アップグレードはゲート導入前の素通りのまま — 通常の GET /acp として
+      // SSE ハンドラーの 406 で応答され、ゲートの 503 にはならない。
       await handle.runtimeReady;
       expect((await probeAcpUpgradeWireResponse(handle)).status).toBe(406);
     } finally {
@@ -13160,6 +14338,7 @@ describe('runQwenServe runtime startup failures', () => {
     }
   });
 
+  // 【補足】保留中のアップグレードの相手がブート途中で接続をリセット（RST）しても、デーモンが落ちないことを確認。
   it('survives a parked upgrade whose peer resets the connection mid-boot', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-deferred-ws-reset-')),
@@ -13175,6 +14354,9 @@ describe('runQwenServe runtime startup failures', () => {
       let parkedSocket: net.Socket | undefined;
       // The probe stays parked until the runtime settles; its late answer is
       // irrelevant here, so swallow the rejection the reset causes.
+      //
+      // 日本語
+      // プローブは runtime の決着まで保留される。その遅れた応答はここでは無関係なので、リセットによる reject は握りつぶす。
       const parked = probeAcpUpgradeWireResponse(
         handle,
         'Bearer secret-token',
@@ -13186,16 +14368,25 @@ describe('runQwenServe runtime startup failures', () => {
       // The runtime only starts this early when the parked upgrade's guard
       // triggers it (the fallback timer is 1s out), so by now the socket is
       // parked and the boot is blocked on the trust-policy gate.
+      //
+      // 日本語
+      // runtime がこれほど早く起動するのは、保留中のアップグレードのガードがそれを引き起こしたときだけ
+      // （フォールバックタイマーは 1 秒後）。なので今の時点でソケットは保留され、ブートはトラストポリシーのゲートで止まっている。
       await bootStarted;
       if (!parkedSocket) throw new Error('probe socket was never assigned');
       parkedSocket.resetAndDestroy();
       // Let the daemon process the RST while the boot is still gated. The
       // parked socket has no owner yet, so without the guard's error sink
       // this ECONNRESET escapes as an uncaught exception.
+      //
+      // 日本語
+      // ブートがまだゲートで止まっている間に、デーモンに RST を処理させる。保留中のソケットにはまだ所有者がいないので、
+      // ガードのエラーシンク（error ハンドラー）が無いと、この ECONNRESET が未捕捉例外として漏れてしまう。
       await new Promise((resolve) => setTimeout(resolve, 100));
       releaseBoot();
       await expect(handle.runtimeReady).resolves.toBeUndefined();
       // The daemon survived: a fresh upgrade is served by the transport.
+      // デーモンは生き残った: 新しいアップグレードはトランスポートで処理される。
       expect((await probeAcpUpgradeWireResponse(handle)).status).toBe(101);
       expect(createBridge).toHaveBeenCalledTimes(1);
       expect(observedUncaught).toEqual([]);
@@ -13206,6 +14397,7 @@ describe('runQwenServe runtime startup failures', () => {
     }
   });
 
+  // 【補足】handle-less のブートが失敗した後は、生のアップグレードゲートを外して Express の素通りへ戻すことを確認。
   it('restores the Express fall-through after a failed handle-less boot', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-handleless-failed-')),
@@ -13213,6 +14405,10 @@ describe('runQwenServe runtime startup failures', () => {
     // QWEN_SERVE_ACP_HTTP=0: the runtime app never mounts an ACP transport,
     // so no transport can ever attach — the failed boot must not keep the
     // raw upgrade gate.
+    //
+    // 日本語
+    // QWEN_SERVE_ACP_HTTP=0: runtime アプリは ACP トランスポートをマウントしないので、トランスポートが接続されることは
+    // 決して無い — 失敗したブートが生のアップグレードゲートを保持し続けてはならない。
     vi.stubEnv('QWEN_SERVE_ACP_HTTP', '0');
     const { handle } = await startDeferredDaemon(tmpDir, {
       createBridge: () => {
@@ -13222,12 +14418,19 @@ describe('runQwenServe runtime startup failures', () => {
     try {
       // The probe parked in the pre-transport window is flushed with a
       // terminal 503 once the startup failure rejects runtimeReady.
+      //
+      // 日本語
+      // トランスポート前の期間に保留されたプローブは、起動失敗で runtimeReady が reject された時点で終端的な 503 として吐き出される。
       const flushed = await probeAcpUpgradeWireResponse(handle);
       expect(flushed.status).toBe(503);
       expect(flushed.retryAfter).toBeUndefined();
       await expect(handle.runtimeReady).rejects.toThrow('runtime boom');
       // The gate stepped aside: Express answers later upgrades, so a wrong
       // token hits the bearer gate (401) instead of the raw pre-auth 503.
+      //
+      // 日本語
+      // ゲートは身を引いた: 以後のアップグレードには Express が応答するので、誤ったトークンは生の認証前 503 ではなく
+      // Bearer ゲート（401）に当たる。
       const rejected = await probeAcpUpgradeWireResponse(
         handle,
         'Bearer wrong-token',
@@ -13236,6 +14439,10 @@ describe('runQwenServe runtime startup failures', () => {
       // An authorized upgrade gets the bootstrap app's startup-failure
       // envelope: 503 with no Retry-After (a terminal state is not
       // retryable).
+      //
+      // 日本語
+      // 認可済みのアップグレードは、ブートストラップアプリの起動失敗エンベロープを受け取る:
+      // Retry-After 無しの 503（終端状態は再試行可能ではない）。
       const authorized = await probeAcpUpgradeWireResponse(handle);
       expect(authorized.status).toBe(503);
       expect(authorized.retryAfter).toBeUndefined();
@@ -13245,6 +14452,7 @@ describe('runQwenServe runtime startup failures', () => {
     }
   });
 
+  // 【補足】トランスポート接続時に、保留中のすべてのアップグレードが再生されることを確認。
   it('replays every parked upgrade once the transport attaches', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-deferred-ws-replay-')),
@@ -13254,10 +14462,14 @@ describe('runQwenServe runtime startup failures', () => {
     try {
       // Start both probes before awaiting anything so both are parked while
       // the boot is gated.
+      //
+      // 日本語
+      // 何かを await する前に両方のプローブを開始し、ブートがゲートで止まっている間に両方を保留させる。
       const first = probeAcpUpgradeWireResponse(handle);
       const second = probeAcpUpgradeWireResponse(handle);
       await bootStarted;
       // Let any in-flight arrival land in the park queue before releasing.
+      // 解放する前に、到着途中のものを保留キューに入れさせる。
       await new Promise((resolve) => setImmediate(resolve));
       releaseBoot();
       const [firstRes, secondRes] = await Promise.all([first, second]);
@@ -13265,6 +14477,10 @@ describe('runQwenServe runtime startup failures', () => {
       expect(secondRes.status).toBe(101);
       // Two parked upgrades must not start the runtime twice (startRuntime
       // is idempotent while one is in flight).
+      //
+      // 日本語
+      // 保留中のアップグレードが 2 つあっても runtime を 2 回起動してはならない
+      // （startRuntime は実行中の間は冪等（idempotent））。
       expect(createBridge).toHaveBeenCalledTimes(1);
       await expect(handle.runtimeReady).resolves.toBeUndefined();
     } finally {
@@ -13272,6 +14488,7 @@ describe('runQwenServe runtime startup failures', () => {
     }
   });
 
+  // 【補足】ブート途中でデーモンを閉じた場合、保留中のアップグレードを排出して close が完了することを確認。
   it('drains parked upgrades when the daemon closes mid-boot', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-deferred-ws-close-')),
@@ -13282,10 +14499,15 @@ describe('runQwenServe runtime startup failures', () => {
       const parked = probeAcpUpgradeWireResponse(handle);
       await bootStarted;
       // Let the arrival land in the park queue.
+      // 到着したものを保留キューに入れさせる。
       await new Promise((resolve) => setTimeout(resolve, 100));
       // close() must finish even though the runtime boot is still gated: the
       // close path drains the park with a terminal answer, so the parked
       // upgrade-detached socket cannot hold the listener open.
+      //
+      // 日本語
+      // runtime のブートがまだゲートで止まっていても close() は完了しなければならない: close 経路は保留を終端的な
+      // 応答で排出するので、アップグレード用に切り離されたソケットがリスナーを開いたままにすることはない。
       await handle.close();
       const res = await parked;
       expect(res.status).toBe(503);
@@ -13296,6 +14518,7 @@ describe('runQwenServe runtime startup failures', () => {
     }
   });
 
+  // 【補足】保留できるアップグレード数に上限（32）があり、相手が切断したソケットは追い出してスロットを空けることを確認。
   it('caps parked upgrades and evicts sockets whose peer went away', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-deferred-ws-cap-')),
@@ -13305,6 +14528,9 @@ describe('runQwenServe runtime startup failures', () => {
     try {
       // PRE_TRANSPORT_UPGRADE_HOLD_MAX is 32: fill the park queue while the
       // boot is gated.
+      //
+      // 日本語
+      // PRE_TRANSPORT_UPGRADE_HOLD_MAX は 32: ブートがゲートで止まっている間に保留キューを満杯にする。
       const parkedSockets: net.Socket[] = [];
       const parked = Array.from({ length: 32 }, () =>
         probeAcpUpgradeWireResponse(handle, 'Bearer secret-token', (socket) =>
@@ -13313,24 +14539,40 @@ describe('runQwenServe runtime startup failures', () => {
       );
       await bootStarted;
       // Let all 32 arrivals land in the park queue.
+      // 32 件すべてを保留キューに入れさせる。
       await new Promise((resolve) => setTimeout(resolve, 100));
       // The overflow upgrade is answered immediately — still booting, so
       // this 503 is the retryable kind.
+      //
+      // 日本語
+      // あふれたアップグレードには即座に応答する — まだブート中なので、この 503 は再試行可能な種類。
       const overflow = await probeAcpUpgradeWireResponse(handle);
       expect(overflow.status).toBe(503);
       expect(overflow.retryAfter).toBe('1');
       // A peer that went away must release its slot: destroy the first
       // parked socket client-side and give the daemon a moment to evict it.
+      //
+      // 日本語
+      // 切断した相手はスロットを解放しなければならない: 最初に保留されたソケットをクライアント側で破棄し、
+      // デーモンにそれを追い出す時間を少し与える。
       const evicted = parked.shift()!;
       void evicted.catch(() => 'aborted');
       // A byte written after the handshake (not pipelined into it) must not
       // stall the eviction: the parked socket has to keep being read, or the
       // FIN below is never delivered and the slot stays held.
+      //
+      // 日本語
+      // ハンドシェイク後に書かれた（ハンドシェイクにパイプライン化されていない）バイトが追い出しを止めてはならない:
+      // 保留中のソケットは読み続けられなければならず、さもないと下の FIN が届かずスロットが保持されたままになる。
       parkedSockets[0]!.write('x');
       parkedSockets[0]!.destroy();
       await new Promise((resolve) => setTimeout(resolve, 100));
       // The freed slot lets one more upgrade park; without eviction it would
       // hit the cap and be answered 503 like the overflow probe above.
+      //
+      // 日本語
+      // 空いたスロットにもう 1 つのアップグレードが保留できる。追い出しが無ければ上限に当たり、
+      // 上のあふれたプローブと同様に 503 で応答されるはず。
       const refilled = probeAcpUpgradeWireResponse(handle);
       await new Promise((resolve) => setTimeout(resolve, 100));
       releaseBoot();
@@ -13344,11 +14586,16 @@ describe('runQwenServe runtime startup failures', () => {
       // Release the gate before closing so a pre-release assertion failure
       // cannot wedge the close behind a boot that will never proceed (and
       // mask the real failure with a shutdown error).
+      //
+      // 日本語
+      // close の前にゲートを解放し、解放前のアサーション失敗が、決して進まないブートの後ろで close を
+      // 詰まらせないようにする（そして本当の失敗をシャットダウンエラーで覆い隠さないようにする）。
       releaseBoot();
       await handle.close();
     }
   });
 
+  // 【補足】認証情報なしで保留されたアップグレードも、再生時に再認証され拒否される（アップグレードされない）ことを確認。
   it('re-authenticates a credential-less parked upgrade on replay', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-deferred-ws-noauth-')),
@@ -13359,12 +14606,20 @@ describe('runQwenServe runtime startup failures', () => {
       // The park is pre-auth, so a credential-less upgrade is still held —
       // but the replayed handshake must re-authenticate in the acp-http
       // listener and be rejected there, not upgraded.
+      //
+      // 日本語
+      // 保留は認証前に行われるので、認証情報の無いアップグレードも保留される — しかし再生されたハンドシェイクは
+      // acp-http リスナーで再認証され、そこで拒否されなければならず、アップグレードされてはならない。
       const parked = probeAcpUpgradeWireResponse(
         handle,
         null,
         undefined,
         // The daemon answers 401 for a missing bearer and a wrong one alike,
         // so only the outgoing wire shape discriminates the omit arm.
+        //
+        // 日本語
+        // デーモンは Bearer が無い場合も誤っている場合も同じく 401 を返すので、
+        // 省略ケースを区別できるのは送信側のワイヤー形状だけ。
         (req) => {
           expect(req.getHeaders()).not.toHaveProperty('authorization');
         },
@@ -13381,6 +14636,7 @@ describe('runQwenServe runtime startup failures', () => {
     }
   });
 
+  // 【補足】チャネルワーカーが起動する場合、保留中のアップグレードは接続時ではなく runtime が完全に決着するまで保留されることを確認。
   it('keeps a parked upgrade held until the runtime fully settles when channel workers start', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-deferred-ws-settle-')),
@@ -13437,6 +14693,12 @@ describe('runQwenServe runtime startup failures', () => {
       // The wait must outlast the 1s runtime-start fallback: on a loaded
       // runner the fallback can drive the boot instead of the parked upgrade,
       // and the 1000ms vi.waitFor default would time the test out first.
+      //
+      // 日本語
+      // トランスポートはチャネルワーカーの起動前に接続される: ワーカーが起動中になった時点で、接続は済んでいるが
+      // runtime はまだ決着していない。待機は 1 秒の runtime 起動フォールバックより長くなければならない: 負荷の高い
+      // ランナーでは、保留中のアップグレードの代わりにフォールバックがブートを駆動することがあり、vi.waitFor の
+      // 既定 1000ms だと先にテストがタイムアウトしてしまう。
       await vi.waitFor(
         () => {
           expect(worker.start).toHaveBeenCalled();
@@ -13445,6 +14707,9 @@ describe('runQwenServe runtime startup failures', () => {
       );
       // The parked upgrade must not be replayed at attach time — it waits
       // for the same settle boundary the REST hold waits on.
+      //
+      // 日本語
+      // 保留中のアップグレードは接続時に再生されてはならない — REST の保留が待つのと同じ決着の境界を待つ。
       await expect(
         Promise.race([
           probe.then(() => 'answered'),
@@ -13460,6 +14725,7 @@ describe('runQwenServe runtime startup failures', () => {
     }
   });
 
+  // 【補足】ブートストラップ期間中も、リモートの同一オリジン例外（ワイルドカードバインド時の CORS 例外）が有効であることを確認。
   it('keeps the remote same-origin exception alive during the bootstrap window', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-bootstrap-selforigin-')),
@@ -13475,10 +14741,20 @@ describe('runQwenServe runtime startup failures', () => {
       // bridge has not started, so a widened deferred-route classifier or a
       // dropped override flips these instead of silently turning the test
       // into a loopback/warm-app probe.
+      //
+      // 日本語
+      // ステータスだけでなく前提も固定する: デーモンは実際にワイルドカードにバインドしており（オプションのエコーではなく
+      // ソケットから読む）、下のすべてのリクエストはブートストラップアプリが応答する — runtime ブリッジはまだ起動していない
+      // ので、遅延ルート分類器を広げたり上書きを落としたりすると、テストが黙ってループバック/warm アプリのプローブに
+      // 変わるのではなく、これらが反転して失敗する。
       expect((handle.server.address() as AddressInfo).address).toBe('0.0.0.0');
       // The single-workspace bootstrap capabilities handler answers 200; a
       // multi-workspace boot would be 503, which the guard's own retry loop
       // tolerates but this exception test is not about.
+      //
+      // 日本語
+      // 単一ワークスペースのブートストラップ capabilities ハンドラーは 200 を返す。マルチワークスペースのブートなら
+      // 503 になり、ガード自身の再試行ループはそれを許容するが、この例外テストの主題ではない。
       const authed = await fetch(`${handle.url}/capabilities`, {
         headers: {
           Origin: handle.url,
@@ -13503,6 +14779,7 @@ describe('runQwenServe runtime startup failures', () => {
     }
   });
 
+  // 【補足】ブートストラップ期間中も、Host ヘッダー検査が CORS の壁より先に実行される（DNS リバインディング対策）ことを確認。
   it('runs the Host gate ahead of the CORS wall during the bootstrap window', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-bootstrap-order-')),
@@ -13514,6 +14791,11 @@ describe('runQwenServe runtime startup failures', () => {
       // answers decides the reject body: the bootstrap chain must match the
       // runtime app (hostAllowlist before the CORS wall). fetch cannot set
       // Host, so drive the raw socket.
+      //
+      // 日本語
+      // DNS リバインディングのプローブは不正な Host と Origin の両方を持つので、どちらのゲートが応答するかで拒否時の
+      // 本文が決まる: ブートストラップのチェーンは runtime アプリ（CORS の壁より前に hostAllowlist）と一致しなければならない。
+      // fetch では Host を設定できないので、生ソケットで送る。
       const port = new URL(handle.url).port;
       const raw = await new Promise<string>((resolve, reject) => {
         const req = httpRequest(
@@ -13544,6 +14826,7 @@ describe('runQwenServe runtime startup failures', () => {
     }
   });
 
+  // 【補足】遅延期間中も、warm アプリと同様に `//` をルートの別名として認証前に提供することを確認。
   it('serves the // root alias during the deferred window like the warm app', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-deferred-root-alias-')),
@@ -13555,6 +14838,10 @@ describe('runQwenServe runtime startup failures', () => {
       // Express non-strict routing matches a raw `//` against `app.get('/')`,
       // so the warm app serves it pre-auth; the cold gate must exempt it too
       // instead of 401ing.
+      //
+      // 日本語
+      // Express の非厳格ルーティングは生の `//` を `app.get('/')` に一致させるので、warm アプリはそれを認証前に提供する。
+      // 冷えたゲートも 401 にせず例外扱いしなければならない。
       const aliasRes = await fetch(`${handle.url}//`);
       expect(aliasRes.status).toBe(200);
       expect(aliasRes.headers.get('content-type')).toContain('text/html');
@@ -13566,6 +14853,7 @@ describe('runQwenServe runtime startup failures', () => {
     }
   });
 
+  // 【補足】認証前例外の判定関数が reject した場合、Bearer ゲートへ縮退する（フェイルクローズ）ことを確認。
   it('degrades to the bearer gate when the pre-auth predicate rejects', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-deferred-predicate-fail-')),
@@ -13581,12 +14869,17 @@ describe('runQwenServe runtime startup failures', () => {
     try {
       // Without the fail-closed guard, a rejecting predicate 500s the whole
       // deferred branch. A tokenless navigation must hit the bearer gate...
+      //
+      // 日本語
+      // フェイルクローズのガードが無いと、reject する判定関数が遅延分岐全体を 500 にしてしまう。
+      // トークンの無い遷移は Bearer ゲートに当たらなければならない...
       const anonRes = await fetch(`${handle.url}/`, {
         headers: { accept: 'text/html' },
       });
       expect(anonRes.status).toBe(401);
 
       // ...and a correctly-tokened request must still get through.
+      // ...そして正しいトークンを持つリクエストは引き続き通らなければならない。
       const authedRes = await fetch(`${handle.url}/session/abc`, {
         headers: {
           accept: 'text/html',
@@ -13603,6 +14896,7 @@ describe('runQwenServe runtime startup failures', () => {
     }
   });
 
+  // 【補足】遅延期間中も Web Shell の静的アセット（/assets/）を認証前に提供することを確認。
   it('serves Web Shell assets during the deferred runtime window', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-deferred-assets-')),
@@ -13617,6 +14911,9 @@ describe('runQwenServe runtime startup failures', () => {
     try {
       // First request to a cold daemon, so only the predicate's `/assets/`
       // branch can exempt this from the bearer gate.
+      //
+      // 日本語
+      // 冷えたデーモンへの最初のリクエストなので、これを Bearer ゲートから除外できるのは判定関数の `/assets/` 分岐だけ。
       const assetRes = await fetch(`${handle.url}/assets/fixture.js`);
       expect(assetRes.status).toBe(200);
       expect(await assetRes.text()).toContain('console.log("fixture");');
@@ -13627,6 +14924,7 @@ describe('runQwenServe runtime startup failures', () => {
     }
   });
 
+  // 【補足】末尾スラッシュ無しの /assets にも warm アプリと同様に応答することを確認。
   it('answers bare /assets during the deferred window like the warm app', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-deferred-assets-bare-')),
@@ -13639,6 +14937,10 @@ describe('runQwenServe runtime startup failures', () => {
       // also matches the bare mount path pre-auth — the warm app answers 301
       // to `/assets/` (then 404) — so the deferred gate must exempt it too
       // instead of 401ing.
+      //
+      // 日本語
+      // 冷えたデーモンへの最初のリクエスト。Express 5 の `app.use('/assets', ...)` はマウントパスそのものにも
+      // 認証前に一致する — warm アプリは `/assets/` への 301（その後 404）を返す — ので、遅延ゲートも 401 にせず除外しなければならない。
       const bareRes = await fetch(`${handle.url}/assets`, {
         redirect: 'manual',
       });
@@ -13651,6 +14953,7 @@ describe('runQwenServe runtime startup failures', () => {
     }
   });
 
+  // 【補足】末尾スラッシュ付きや大文字小文字違いのセッションディープリンクも遅延期間中に提供することを確認。
   it('serves trailing-slash and case-variant session deep links during the deferred window', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-deferred-shapes-')),
@@ -13662,6 +14965,10 @@ describe('runQwenServe runtime startup failures', () => {
       // The warm app serves this shape pre-auth (Express matches routes
       // case-insensitively and non-strictly by default), so the cold gate
       // must exempt it too instead of 401ing the refresh.
+      //
+      // 日本語
+      // warm アプリはこの形を認証前に提供する（Express は既定でルートを大文字小文字を区別せず、非厳格に一致させる）ので、
+      // 冷えたゲートも再読み込みを 401 にせず除外しなければならない。
       const navRes = await fetch(`${handle.url}/Session/abc/`, {
         headers: { accept: 'text/html' },
       });
@@ -13675,6 +14982,7 @@ describe('runQwenServe runtime startup failures', () => {
     }
   });
 
+  // 【補足】クエリ文字列付きのセッションディープリンクも遅延期間中に提供することを確認。
   it('serves query-carrying session deep links during the deferred window', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-deferred-query-')),
@@ -13687,6 +14995,10 @@ describe('runQwenServe runtime startup failures', () => {
       // deep-link refresh shape). The predicate matches on `req.path`, which
       // strips the query — pinning the gate against a mutation to `req.url`
       // that would 401 the refresh.
+      //
+      // 日本語
+      // 冷えたデーモンへの最初のリクエストで、クエリ文字列付き（実際のディープリンク再読み込みの形）。判定関数は
+      // クエリを除いた `req.path` で一致を取る — `req.url` に変える変異（再読み込みを 401 にしてしまう）からゲートを守る。
       const queryRes = await fetch(`${handle.url}/session/abc/?ref=1`, {
         headers: { accept: 'text/html' },
       });
@@ -13700,6 +15012,7 @@ describe('runQwenServe runtime startup failures', () => {
     }
   });
 
+  // 【補足】JSON 要求や API のサブパスへのリクエストは、遅延期間中も認証ゲートの対象のままであることを確認。
   it('keeps JSON and API-subpath requests gated during the deferred runtime window', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-deferred-webshell-gate-')),
@@ -13724,6 +15037,7 @@ describe('runQwenServe runtime startup failures', () => {
     }
   });
 
+  // 【補足】--no-web（Web Shell 無効）の場合、セッションのドキュメント遷移も認証ゲートの対象のままであることを確認。
   it('keeps session document navigations gated during the deferred window with --no-web', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-deferred-noweb-')),
@@ -13743,6 +15057,7 @@ describe('runQwenServe runtime startup failures', () => {
     }
   });
 
+  // 【補足】遅延 runtime の起動失敗時、認証前の Web Shell 遷移には 401 ではなく失敗エンベロープ（本当の原因）を返すことを確認。
   it('answers pre-auth Web Shell navigations with the failure envelope when the deferred runtime fails', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-deferred-webshell-fail-')),
@@ -13761,6 +15076,10 @@ describe('runQwenServe runtime startup failures', () => {
     try {
       // These paths are declared pre-auth, so on a startup failure they must
       // report the real fault instead of the bootstrap bearer gate's 401.
+      //
+      // 日本語
+      // これらのパスは認証前と宣言されているので、起動失敗時にはブートストラップの Bearer ゲートの 401 ではなく、
+      // 本当の障害を報告しなければならない。
       const navRes = await fetch(`${handle.url}/session/abc`, {
         headers: { accept: 'text/html' },
       });
@@ -13778,6 +15097,7 @@ describe('runQwenServe runtime startup failures', () => {
       });
 
       // Non-exempted requests stay behind the bearer gate.
+      // 除外されていないリクエストは Bearer ゲートの後ろに留まる。
       const jsonRes = await fetch(`${handle.url}/session/abc`, {
         headers: { accept: 'application/json' },
       });
@@ -13790,6 +15110,7 @@ describe('runQwenServe runtime startup failures', () => {
     }
   });
 
+  // 【補足】Webhook ルートは Bearer 認証なしで遅延 runtime の起動を引き起こせる（独自の署名検証を持つため）ことを確認。
   it('starts deferred runtime for webhook routes without bearer auth', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-runtime-webhook-start-')),
@@ -13935,6 +15256,7 @@ describe('runQwenServe runtime startup failures', () => {
     }
   });
 
+  // 【補足】Webhook のシークレットが不正なリクエストは、runtime を起動する前に拒否することを確認。
   it('rejects bad-secret deferred webhook routes before starting runtime', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-runtime-webhook-auth-')),
@@ -14052,6 +15374,7 @@ describe('runQwenServe runtime startup failures', () => {
     }
   });
 
+  // 【補足】Webhook シークレットの取得に失敗した場合、runtime 起動前にログへ記録することを確認。
   it('logs deferred webhook secret lookup failures before starting runtime', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-runtime-webhook-log-')),
@@ -14163,6 +15486,7 @@ describe('runQwenServe runtime startup failures', () => {
     }
   });
 
+  // 【補足】CORS のプリフライト（OPTIONS）は認証も runtime 起動も無しで許可することを確認。
   it('allows deferred runtime CORS preflight without auth or runtime startup', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-runtime-preflight-')),
@@ -14212,6 +15536,7 @@ describe('runQwenServe runtime startup failures', () => {
     }
   });
 
+  // 【補足】ブートストラップルートへの未対応メソッドでは遅延 runtime を起動しないことを確認。
   it('does not start deferred runtime for unsupported bootstrap route methods', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-bootstrap-method-')),
@@ -14251,6 +15576,7 @@ describe('runQwenServe runtime startup failures', () => {
     }
   });
 
+  // 【補足】末尾スラッシュ付きの /health/ も、遅延 runtime を待たずに応答することを確認。
   it('serves trailing-slash bootstrap health without waiting for deferred runtime', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-bootstrap-trailing-')),
@@ -14311,6 +15637,7 @@ describe('runQwenServe runtime startup failures', () => {
     }
   });
 
+  // 【補足】起動を引き起こした runtime ルートのリクエストには、遅延 runtime の起動失敗を報告することを確認。
   it('reports deferred runtime startup failure for the triggering runtime route', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-runtime-route-fail-')),
@@ -14355,6 +15682,7 @@ describe('runQwenServe runtime startup failures', () => {
     }
   });
 
+  // 【補足】ヘルスプローブが来なくても、フォールバックタイマーで遅延 runtime を起動することを確認。
   it('starts deferred runtime on fallback when no health probe arrives', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-health-fallback-')),
@@ -14393,6 +15721,7 @@ describe('runQwenServe runtime startup failures', () => {
     }
   });
 
+  // 【補足】最初のヘルスプローブ前に close した場合、遅延 runtime を起動しないことを確認。
   it('does not start deferred runtime after close before first health', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-health-close-')),
@@ -14440,6 +15769,7 @@ describe('runQwenServe runtime startup failures', () => {
     );
   });
 
+  // 【補足】最初のヘルスプローブの後でも、close 済みなら遅延 runtime を起動しないことを確認。
   it('does not start deferred runtime after close following first health', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-health-close-after-')),
@@ -14484,6 +15814,7 @@ describe('runQwenServe runtime startup failures', () => {
     );
   });
 
+  // 【補足】close 中に遅延 runtime の拡張機能リコンサイラー（設定と実状態の差分を埋める処理）を停止することを確認。
   it('stops the deferred runtime extension reconciler during close', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-health-reconciler-close-')),
@@ -14534,6 +15865,7 @@ describe('runQwenServe runtime startup failures', () => {
     ).toBeLessThan(vi.mocked(bridge.shutdown).mock.invocationCallOrder[0]!);
   });
 
+  // 【補足】ブリッジのシャットダウン前に、受け入れ済みのセッション保守処理を封鎖（seal）して排出することを確認。
   it('seals and drains admitted session maintenance before bridge shutdown', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-maintenance-drain-')),
@@ -14582,6 +15914,7 @@ describe('runQwenServe runtime startup failures', () => {
     expect(bridge.shutdown).toHaveBeenCalledOnce();
   });
 
+  // 【補足】セッション保守処理の排出に失敗した場合、その失敗を伝播することを確認。
   it('propagates an admitted session maintenance drain failure', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-maintenance-failure-')),
@@ -14623,6 +15956,7 @@ describe('runQwenServe runtime startup failures', () => {
     expect(bridge.shutdown).not.toHaveBeenCalled();
   });
 
+  // 【補足】既に起動処理が始まっている遅延 runtime はキャンセルしないことを確認。
   it('does not cancel deferred runtime once startup is already running', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-health-close-running-')),
@@ -14682,6 +16016,7 @@ describe('runQwenServe runtime startup failures', () => {
     );
   });
 
+  // 【補足】シャットダウンの待機時間を過ぎてから完成した遅延 runtime アプリを破棄する（リークさせない）ことを確認。
   it('disposes a deferred runtime app that finishes after the shutdown wait', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-health-close-late-app-')),
@@ -14800,6 +16135,7 @@ describe('runQwenServe runtime startup failures', () => {
     );
   });
 
+  // 【補足】起動失敗後に再度ヘルスプローブが来ても、遅延 runtime を再試行しないことを確認。
   it('does not retry deferred runtime after startup failure and later health probe', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-health-fail-once-')),
@@ -14850,6 +16186,7 @@ describe('runQwenServe runtime startup failures', () => {
     }
   });
 
+  // 【補足】close 時に runtime 起動失敗の情報をデーモンログへフラッシュすることを確認。
   it('flushes runtime startup failures to the daemon log when closing', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-runtime-fail-log-')),
@@ -14898,6 +16235,7 @@ describe('runQwenServe runtime startup failures', () => {
     }
   });
 
+  // 【補足】保留中のメトリクスのフラッシュでシャットダウンがブロックされないことを確認。
   it('does not block shutdown on pending metrics flush', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-runtime-flush-pending-')),
@@ -14949,6 +16287,7 @@ describe('runQwenServe runtime startup failures', () => {
     expect(bridge.shutdown).toHaveBeenCalledTimes(1);
   });
 
+  // 【補足】プロンプトのキュー待ち統計がデーモンステータスの性能データに蓄積されることを確認。
   it('accumulates prompt queue wait stats in daemon status perf data', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-runtime-queue-wait-')),
@@ -15030,6 +16369,7 @@ describe('runQwenServe runtime startup failures', () => {
     }
   });
 
+  // 【補足】runtime 起動がタイムアウトした場合、runtimeReady が reject され /health も失敗を示すことを確認。
   it('fails runtimeReady and health when runtime startup times out', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-runtime-timeout-')),
@@ -15100,6 +16440,7 @@ describe('runQwenServe runtime startup failures', () => {
     }
   });
 
+  // 【補足】runtime 起動前でも、解決済みの eventRingMaxBytes がブートストラップの応答で公開されることを確認。
   it.each([undefined, 1, 1024 * 1024, 256 * 1024 * 1024])(
     'advertises resolved eventRingMaxBytes=%s before runtime startup',
     async (eventRingMaxBytes) => {
@@ -15131,6 +16472,7 @@ describe('runQwenServe runtime startup failures', () => {
     },
   );
 
+  // 【補足】高速パスが listen 時点で解決する場合、ブートストラップのステータスと capabilities を報告することを確認。
   it('reports bootstrap status and capabilities when fast path resolves on listen', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-runtime-fail-')),
@@ -15299,6 +16641,9 @@ describe('runQwenServe runtime startup failures', () => {
           promptDeadlineMs: null,
           // Effective budget: the writer-stall reaper is default-on, so
           // an unset flag reports the 60s default rather than null.
+          //
+          // 日本語
+          // 実効の予算: 書き込み停止（writer-stall）の回収処理は既定で有効なので、フラグ未設定時は null ではなく既定の 60 秒を報告する。
           writerIdleTimeoutMs: 60_000,
           channelIdleTimeoutMs: 0,
           sessionIdleTimeoutMs: 1_800_000,
@@ -15352,9 +16697,13 @@ describe('runQwenServe runtime startup failures', () => {
     }
   });
 
+  // 【補足】ブートストラップのデーモンステータスにジャーナル成長プールが報告されることを確認。
   it('reports the journal growth pool on bootstrap daemon status', async () => {
     // The bootstrap route derives the pool from the resolved budget; pin
     // the host figure so the expectation is runner-independent.
+    //
+    // 日本語
+    // ブートストラップルートは解決済み予算からプールを導出する。ホストの値を固定し、期待値がランナーに依存しないようにする。
     mockTotalMemBytes.value = 8 * 1024 * 1024 * 1024;
     const constrainedSpy = vi
       .spyOn(
@@ -15440,6 +16789,7 @@ describe('runQwenServe runtime startup failures', () => {
     }
   });
 
+  // 【補足】ネイティブのディレクトリ選択ダイアログが使えるかどうかの検出結果が、ブートストラップの応答に反映されることを確認。
   it.each([true, false])(
     'mirrors the native directory picker probe on the bootstrap envelopes (available: %s)',
     async (available) => {
@@ -15448,6 +16798,9 @@ describe('runQwenServe runtime startup failures', () => {
       );
       // Keep the runtime from mounting so the bootstrap `/capabilities` and
       // `/daemon/status` envelopes stay the ones being served.
+      //
+      // 日本語
+      // runtime をマウントさせず、ブートストラップの `/capabilities` と `/daemon/status` のエンベロープが返され続けるようにする。
       vi.spyOn(acpBridge, 'createAcpSessionBridge').mockImplementation(() => {
         throw new Error('runtime boom');
       });
@@ -15488,6 +16841,7 @@ describe('runQwenServe runtime startup failures', () => {
           );
         }
         // Probed once while the bootstrap app was built, not per request.
+        // ブートストラップアプリの構築時に 1 回だけ検出され、リクエストごとではない。
         expect(probe.mock.calls.length).toBe(probeCallsAfterBoot);
       } finally {
         await handle.close();
@@ -15495,6 +16849,7 @@ describe('runQwenServe runtime startup failures', () => {
     },
   );
 
+  // 【補足】ローカルパスを開く機能の検出結果が、ブートストラップの応答に反映されることを確認。
   it.each([true, false])(
     'mirrors the local path open probe on the bootstrap envelopes (available: %s)',
     async (available) => {
@@ -15503,6 +16858,9 @@ describe('runQwenServe runtime startup failures', () => {
       );
       // Keep the runtime from mounting so the bootstrap `/capabilities` and
       // `/daemon/status` envelopes stay the ones being served.
+      //
+      // 日本語
+      // runtime をマウントさせず、ブートストラップの `/capabilities` と `/daemon/status` のエンベロープが返され続けるようにする。
       vi.spyOn(acpBridge, 'createAcpSessionBridge').mockImplementation(() => {
         throw new Error('runtime boom');
       });
@@ -15541,6 +16899,7 @@ describe('runQwenServe runtime startup failures', () => {
           );
         }
         // Probed once while the bootstrap app was built, not per request.
+        // ブートストラップアプリの構築時に 1 回だけ検出され、リクエストごとではない。
         expect(probe.mock.calls.length).toBe(probeCallsAfterBoot);
       } finally {
         await handle.close();
@@ -15548,6 +16907,7 @@ describe('runQwenServe runtime startup failures', () => {
     },
   );
 
+  // 【補足】ローカル端末を開く機能の検出結果が、ブートストラップの応答に反映されることを確認。
   it.each([true, false])(
     'mirrors the local terminal open probe on the bootstrap envelopes (available: %s)',
     async (available) => {
@@ -15556,6 +16916,9 @@ describe('runQwenServe runtime startup failures', () => {
       );
       // Keep the runtime from mounting so the bootstrap `/capabilities` and
       // `/daemon/status` envelopes stay the ones being served.
+      //
+      // 日本語
+      // runtime をマウントさせず、ブートストラップの `/capabilities` と `/daemon/status` のエンベロープが返され続けるようにする。
       vi.spyOn(acpBridge, 'createAcpSessionBridge').mockImplementation(() => {
         throw new Error('runtime boom');
       });
@@ -15596,6 +16959,7 @@ describe('runQwenServe runtime startup failures', () => {
           );
         }
         // Probed once while the bootstrap app was built, not per request.
+        // ブートストラップアプリの構築時に 1 回だけ検出され、リクエストごとではない。
         expect(probe.mock.calls.length).toBe(probeCallsAfterBoot);
       } finally {
         await handle.close();
@@ -15603,6 +16967,7 @@ describe('runQwenServe runtime startup failures', () => {
     },
   );
 
+  // 【補足】ブリッジ作成後に runtime のマウントが失敗した場合、そのブリッジをシャットダウンすることを確認。
   it('shuts down a bridge when runtime mounting fails after bridge creation', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-runtime-partial-fail-')),
@@ -15647,6 +17012,7 @@ describe('runQwenServe runtime startup failures', () => {
     expect(bridge.shutdown).toHaveBeenCalledTimes(1);
   });
 
+  // 【補足】マルチワークスペースのマウントが失敗した場合、すべてのワークスペースのブリッジをシャットダウンすることを確認。
   it('shuts down all workspace bridges when multi-workspace runtime mounting fails', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-runtime-partial-fail-')),
@@ -15691,6 +17057,7 @@ describe('runQwenServe runtime startup failures', () => {
     expect(secondaryBridge.shutdown).toHaveBeenCalledTimes(1);
   });
 
+  // 【補足】listen 直後に close しても、runtime のローカル状態（app.locals 等）を片付けることを確認。
   it('cleans up runtime locals when closed immediately after listening', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-runtime-close-')),
@@ -15751,6 +17118,7 @@ describe('runQwenServe runtime startup failures', () => {
     expect(dispose).toHaveBeenCalledTimes(1);
   });
 
+  // 【補足】close 時にデーモンのイベントループ監視（遅延計測）を破棄することを確認。
   it('disposes the daemon event loop monitor when closed after listening', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-runtime-monitor-close-')),
@@ -15802,12 +17170,19 @@ describe('runQwenServe runtime startup failures', () => {
 // Simulate the refresh chunk vanishing under a running daemon (an in-place
 // upgrade replacing dist/): the module factory throws, so the first
 // health-triggered runtime build's dynamic import rejects.
+//
+// 日本語
+// 稼働中のデーモンの下で refresh 用のチャンクが消える状況（dist/ を置き換えるその場アップグレード）を模擬する:
+// モジュールファクトリが throw するので、ヘルスプローブで始まる最初の runtime 構築での動的 import が reject する。
+// 【補足】vi.mock() はファイル先頭へ巻き上げられるので、このモックはこの describe だけでなくテストファイル全体に効く。
+// session-pr-refresh.js は runtime 構築時に動的 import されるため、他のテストでは import 失敗が握りつぶされる前提で動いている。
 vi.mock('./server/session-pr-refresh.js', () => {
   throw new Error(
     'Cannot find module session-pr-refresh (simulated chunk replacement)',
   );
 });
 
+// 【補足】PR 状態リフレッシュ用モジュールの読み込みに失敗しても、デーモンが落ちずに他の機能を提供し続けることのテスト。
 describe('session-pr-refresh isolation on the serve fast path', () => {
   let tmpDir: string;
 
@@ -15818,6 +17193,7 @@ describe('session-pr-refresh isolation on the serve fast path', () => {
     }
   });
 
+  // 【補足】hosted の有無それぞれで、refresh チャンクが無くても未処理の Promise reject が発生せず提供を続けることを確認。
   it.each([false, true])(
     'keeps serving when the refresh chunk is unavailable (Hosted: %s)',
     async (hosted) => {
@@ -15827,6 +17203,10 @@ describe('session-pr-refresh isolation on the serve fast path', () => {
       // The serve fast path installs no process-level unhandledRejection
       // handler before the runtime builds, so record them here: without the
       // import's .catch the rejection escapes and Node's default is to exit.
+      //
+      // 日本語
+      // 高速パスは runtime 構築前にプロセスレベルの unhandledRejection ハンドラーを設置しないので、ここで記録する:
+      // import に .catch が無いと reject が漏れ、Node の既定動作ではプロセスが終了してしまう。
       const stderr = vi.spyOn(process.stderr, 'write');
       const rejections: unknown[] = [];
       const recordRejection = (reason: unknown): void => {
@@ -15849,6 +17229,10 @@ describe('session-pr-refresh isolation on the serve fast path', () => {
         expect(health.status).toBe(200);
         // The first health schedules the runtime build; the refresh module
         // import fires inside it and rejects on the next turns.
+        //
+        // 日本語
+        // 最初のヘルスプローブが runtime 構築を予約する。refresh モジュールの import はその中で発火し、
+        // 次のイベントループのターンで reject する。
         await expect(handle.runtimeReady).resolves.toBeUndefined();
         await new Promise((resolve) => setTimeout(resolve, 150));
         expect(rejections).toEqual([]);
@@ -15859,6 +17243,9 @@ describe('session-pr-refresh isolation on the serve fast path', () => {
         ).toBe(!hosted);
         // The intended degradation is "no PR-state sweep" — the daemon keeps
         // serving everything else.
+        //
+        // 日本語
+        // 意図された縮退は「PR 状態の一括更新が無い」だけ — デーモンは他のすべてを提供し続ける。
         const healthAfter = await fetch(`${handle.url}/health`, { headers });
         expect(healthAfter.status).toBe(200);
       } finally {
@@ -15869,6 +17256,8 @@ describe('session-pr-refresh isolation on the serve fast path', () => {
   );
 });
 
+// 【補足】runQwenServe が返す RunHandle 上の Web Shell 関連の情報（webShellMounted、resolvedToken）や、
+// ACP 子プロセスへのフラグ受け渡し、ローダー環境変数（NODE_OPTIONS 等）の除去と復元を検証するテスト群。
 describe('runQwenServe Web Shell signals on RunHandle', () => {
   let tmpDir: string;
 
@@ -15917,6 +17306,7 @@ describe('runQwenServe Web Shell signals on RunHandle', () => {
     );
   }
 
+  // 【補足】--no-web の場合 webShellMounted=false になることを確認。
   it('reports webShellMounted=false when serveWebShell is false (--no-web)', async () => {
     const handle = await bootHandle({ serveWebShell: false });
     try {
@@ -15926,6 +17316,7 @@ describe('runQwenServe Web Shell signals on RunHandle', () => {
     }
   });
 
+  // 【補足】事前チェック後に Web Shell の必須アセットが消えた場合、リスナー作成前に拒否することを確認。
   it('rejects before creating a listener when required Web Shell assets disappear after pre-check', async () => {
     tmpDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'qws-ws-')));
     const resolveWebShellDir = vi
@@ -15955,6 +17346,7 @@ describe('runQwenServe Web Shell signals on RunHandle', () => {
     expect(httpServerFactory).not.toHaveBeenCalled();
   });
 
+  // 【補足】前後空白を除いた Bearer トークンが resolvedToken として公開されることを確認。
   it('exposes the trimmed bearer token as resolvedToken', async () => {
     const handle = await bootHandle({ token: '  secret-token  ' });
     try {
@@ -15964,6 +17356,7 @@ describe('runQwenServe Web Shell signals on RunHandle', () => {
     }
   });
 
+  // 【補足】トークン未設定なら resolvedToken は undefined のままであることを確認。
   it('leaves resolvedToken undefined when no token is configured', async () => {
     const handle = await bootHandle({});
     try {
@@ -15973,6 +17366,7 @@ describe('runQwenServe Web Shell signals on RunHandle', () => {
     }
   });
 
+  // 【補足】--experimental-lsp は明示的に有効化した場合だけ ACP 子プロセスへ渡されることを確認。
   it('passes --experimental-lsp to spawned ACP children only when opted in', async () => {
     mockCreateSpawnChannelFactoryOptions.length = 0;
 
@@ -15992,6 +17386,7 @@ describe('runQwenServe Web Shell signals on RunHandle', () => {
     });
   });
 
+  // 【補足】--restore-ask-user-question と --experimental-lsp の両方が ACP 子プロセスの引数に合成されることを確認。
   it('merges --restore-ask-user-question with --experimental-lsp on ACP children', async () => {
     mockCreateSpawnChannelFactoryOptions.length = 0;
 
@@ -16011,6 +17406,14 @@ describe('runQwenServe Web Shell signals on RunHandle', () => {
   // AND from the frozen base env the session-hosting children spawn with —
   // a loader var reaching the ACP child runs during Node bootstrap, before
   // the child's own post-boot scrub could remove it.
+  //
+  // 日本語
+  // #8653 の回帰テスト: デーモンは、自身の process.env（セッションのサブプロセスは他ワークスペースの cwd でここで動く）
+  // と、セッションをホストする子プロセスの起動に使う凍結済みベース環境の両方からローダー変数を除去する —
+  // ローダー変数が ACP 子プロセスに届くと Node のブートストラップ中に実行され、子プロセス自身の起動後の除去が
+  // それを取り除くより前に動いてしまうため。
+  // 【補足】ローダー変数とは NODE_OPTIONS の --require / --import など、Node 起動時に任意コードを読み込ませる環境変数のこと。
+  // 【補足】デーモンプロセスとセッション子プロセスのベース環境の両方からローダー変数が除去され、close 時に元へ戻ることを確認。
   it('scrubs loader env vars from the daemon process and the session-child base env', async () => {
     const previousNodeOptions = process.env['NODE_OPTIONS'];
     const previousNodePath = process.env['NODE_PATH'];
@@ -16032,6 +17435,10 @@ describe('runQwenServe Web Shell signals on RunHandle', () => {
         expect(process.env['NODE_PATH']).toBeUndefined();
         // The scrub must leave a breadcrumb naming the removed keys so a
         // subprocess missing an inherited var can be traced back to it.
+        //
+        // 日本語
+        // 除去処理は、取り除いたキーを示す手がかり（breadcrumb）を残さなければならない。
+        // 継承されるはずの変数が無いサブプロセスを、ここまで遡って追跡できるようにするため。
         expect(stderrWrites.join('')).toContain(
           'scrubbed inherited loader env vars',
         );
@@ -16047,6 +17454,9 @@ describe('runQwenServe Web Shell signals on RunHandle', () => {
       }
       // runQwenServe is a documented embeddable entry point; close() must
       // hand the host process its launch environment back.
+      //
+      // 日本語
+      // runQwenServe は文書化された埋め込み可能なエントリポイントなので、close() はホストプロセスに起動時の環境を返さなければならない。
       expect(process.env['NODE_OPTIONS']).toBe(
         '--import file:///other-checkout/register.mjs',
       );
@@ -16070,6 +17480,11 @@ describe('runQwenServe Web Shell signals on RunHandle', () => {
   // carries the tsx loader: dev-mode ACP children and channel workers boot
   // .ts entries and still need the loader, so only then does the frozen
   // base env keep loader vars.
+  //
+  // 日本語
+  // 開発用ハーネス（scripts/dev.js）は、tsx ローダーを運ぶのと同じ環境に DEV=true を刻む: 開発モードの ACP 子プロセスや
+  // チャネルワーカーは .ts のエントリを起動するのでローダーが必要であり、そのときだけ凍結ベース環境にローダー変数を残す。
+  // 【補足】開発用ハーネス（DEV=true）の下では、セッション子プロセスのベース環境にローダー変数を残すことを確認。
   it('keeps loader vars in the session-child base env under the dev harness', async () => {
     const previousDev = process.env['DEV'];
     const previousNodeOptions = process.env['NODE_OPTIONS'];
@@ -16106,6 +17521,11 @@ describe('runQwenServe Web Shell signals on RunHandle', () => {
   // DEV gates the scrub and must only come from the launch environment: a
   // workspace .env carrying DEV=true cannot keep loader vars in the
   // session-child base env (the #8653 vector by way of a spoofable gate).
+  //
+  // 日本語
+  // DEV は除去処理を制御するので、起動時の環境からしか来てはならない: DEV=true を含むワークスペースの .env で
+  // セッション子プロセスのベース環境にローダー変数を残すことはできない（偽装可能なゲートを経由した #8653 の攻撃経路）。
+  // 【補足】ワークスペースの .env が DEV=true を設定しても、ローダー変数は除去されることを確認（セキュリティ上の回帰防止）。
   it('scrubs loader vars even when a workspace .env sets DEV=true', async () => {
     const previousDev = process.env['DEV'];
     const previousNodeOptions = process.env['NODE_OPTIONS'];
@@ -16121,6 +17541,9 @@ describe('runQwenServe Web Shell signals on RunHandle', () => {
       loadServeFastPathEnvironment({}, tmpDir);
       // The hardcoded exclusion keeps DEV out of process.env entirely —
       // both from .env files and from settings.env.
+      //
+      // 日本語
+      // ハードコードされた除外により、DEV は process.env に一切入らない — .env ファイルからも settings.env からも。
       expect(process.env['DEV']).toBeUndefined();
       loadServeFastPathEnvironment({ env: { DEV: 'true' } }, tmpDir);
       expect(process.env['DEV']).toBeUndefined();
@@ -16164,6 +17587,11 @@ describe('runQwenServe Web Shell signals on RunHandle', () => {
 
   // Desktop/systemd-launched daemons rarely surface boot stderr, so the
   // scrub breadcrumb is additionally persisted to the durable daemon log.
+  //
+  // 日本語
+  // デスクトップや systemd から起動されたデーモンはブート時の stderr がほとんど見えないので、
+  // 除去の手がかりは永続的なデーモンログにも追加で保存される。
+  // 【補足】ローダー変数を除去した判断がデーモンログに記録されることを確認。
   it('persists the loader env scrub decision in the daemon log', async () => {
     const previousNodeOptions = process.env['NODE_OPTIONS'];
     const previousQwenRuntimeDir = process.env['QWEN_RUNTIME_DIR'];
@@ -16172,6 +17600,9 @@ describe('runQwenServe Web Shell signals on RunHandle', () => {
     tmpDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'qws-ws-')));
     // Point the daemon log at the temp workspace (mirrors the daemon logger
     // wiring test) so the assertion reads a test-owned file.
+    //
+    // 日本語
+    // デーモンログの出力先を一時ワークスペースに向け（デーモンロガーの結線テストと同様）、アサーションがテスト所有のファイルを読むようにする。
     process.env['QWEN_RUNTIME_DIR'] = tmpDir;
     try {
       const handle = await runQwenServe(
@@ -16215,6 +17646,11 @@ describe('runQwenServe Web Shell signals on RunHandle', () => {
   // The serve fast path rejects loader keys before initDaemonLogger exists,
   // and warn-once dedupes any later daemon-side warning for the same
   // file+key, so its rejections are persisted to the durable daemon log.
+  //
+  // 日本語
+  // 高速パスは initDaemonLogger が存在する前にローダーキーを拒否し、warn-once は同じファイル+キーに対する
+  // 後のデーモン側の警告を重複排除するので、その拒否は永続的なデーモンログに保存される。
+  // 【補足】高速パスでのローダーキー拒否がデーモンログに保存されることを確認。
   it('persists serve fast-path loader key rejections in the daemon log', async () => {
     const previousQwenRuntimeDir = process.env['QWEN_RUNTIME_DIR'];
     tmpDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'qws-ws-')));
@@ -16267,6 +17703,11 @@ describe('runQwenServe Web Shell signals on RunHandle', () => {
   // Per-workspace .env loads keep running long after boot (skill status,
   // settings reloads); boot stderr is gone by then, so fresh loader-key
   // rejections must be mirrored into the durable daemon log.
+  //
+  // 日本語
+  // ワークスペースごとの .env の読み込みはブート後も長く続く（スキルステータス、設定の再読み込み）。その頃には
+  // ブート時の stderr は見られないので、新たなローダーキーの拒否は永続的なデーモンログへ写さなければならない。
+  // 【補足】ブート後に発生したローダーキーの拒否もデーモンログに保存されることを確認。
   it('persists post-boot loader key rejections in the daemon log', async () => {
     const previousQwenRuntimeDir = process.env['QWEN_RUNTIME_DIR'];
     const previousNodeOptions = process.env['NODE_OPTIONS'];
@@ -16326,6 +17767,11 @@ describe('runQwenServe Web Shell signals on RunHandle', () => {
   // close() uninstalls the daemon-log reporter; a later env load in the
   // same process must fall back to stderr instead of writing into the
   // closed daemon log.
+  //
+  // 日本語
+  // close() はデーモンログへの報告者を取り外す。同じプロセスでの後の環境変数読み込みは、
+  // 閉じたデーモンログに書き込むのではなく stderr にフォールバックしなければならない。
+  // 【補足】close 後のローダーキー拒否は stderr にフォールバックすることを確認。
   it('falls back to stderr for loader key rejections after close', async () => {
     const previousQwenRuntimeDir = process.env['QWEN_RUNTIME_DIR'];
     const previousNodeOptions = process.env['NODE_OPTIONS'];
@@ -16348,6 +17794,9 @@ describe('runQwenServe Web Shell signals on RunHandle', () => {
 
       // The file appears only after close, so no earlier report could have
       // seeded the warn-once dedup for this source.
+      //
+      // 日本語
+      // ファイルは close 後に初めて現れるので、それ以前の報告がこのソースの warn-once 重複排除を埋めていることはありえない。
       fs.writeFileSync(
         path.join(tmpDir, '.env'),
         'NODE_OPTIONS=--max-old-space-size=8192\n',
@@ -16391,6 +17840,12 @@ describe('runQwenServe Web Shell signals on RunHandle', () => {
   // reject after the scrub (malformed deadline env, TLS mismatch,
   // EADDRINUSE...). The close() restore is unreachable on that path, so the
   // catch must hand the host its launch environment back.
+  //
+  // 日本語
+  // runQwenServe は文書化された埋め込み可能なエントリポイントであり、起動は除去の後で reject しうる
+  // （不正な期限の環境変数、TLS の不一致、EADDRINUSE...）。その経路では close() での復元に到達できないので、
+  // catch がホストに起動時の環境を返さなければならない。
+  // 【補足】除去後に起動が失敗した場合も、起動時の環境変数が復元されることを確認。
   it('restores the launch environment when startup fails after the scrub', async () => {
     const previousNodeOptions = process.env['NODE_OPTIONS'];
     const previousDeadline = process.env['QWEN_SERVE_PROMPT_DEADLINE_MS'];
@@ -16418,6 +17873,7 @@ describe('runQwenServe Web Shell signals on RunHandle', () => {
     }
   });
 
+  // 【補足】大きなパイプフレームの監視（pipe message observer）を結線しても、既存のパイプ統計が変わらないことを確認。
   it('wires the pipe message observer without changing existing pipe stats', async () => {
     mockCreateSpawnChannelFactoryOptions.length = 0;
 
@@ -16500,12 +17956,18 @@ describe('runQwenServe Web Shell signals on RunHandle', () => {
   });
 });
 
+// 【補足】チャネルワーカー（DingTalk 等の外部チャット連携を担う子プロセス）のスーパーバイザーとブート処理のテスト。
+// ワーカーへ渡すデーモン URL（TLS 時の証明書パス・ループバックへの書き換え）、トークン無しバインドの安全性、
+// 起動時に表示する quickstart（接続手順・トークン QR）の内容、--require-auth / --allow-origin の組み合わせなどを検証する。
 describe('runQwenServe channel worker supervisor', () => {
   let tmpDir: string | undefined;
   let qwenHome: string | undefined;
   let previousQwenHome: string | undefined;
   // Some CI containers disable IPv6 entirely; binding ::1 then fails with
   // EADDRNOTAVAIL.
+  //
+  // 日本語
+  // 一部の CI コンテナは IPv6 を完全に無効化しており、そこで ::1 にバインドすると EADDRNOTAVAIL で失敗する。
   const hasIpv6Loopback = Object.values(os.networkInterfaces()).some(
     (addresses) =>
       addresses?.some(
@@ -16594,6 +18056,7 @@ describe('runQwenServe channel worker supervisor', () => {
     };
   }
 
+  // 【補足】登録ワークスペースが 26 個あるとき、チャネル所有者の数（25/26、明示/設定由来）を、リース予約の前に上限チェックすることを確認。
   it.each([
     { ownerCount: 25, source: 'explicit' },
     { ownerCount: 26, source: 'explicit' },
@@ -16691,6 +18154,7 @@ describe('runQwenServe channel worker supervisor', () => {
     },
   );
 
+  // 【補足】チャネルワーカーが無効な場合、Webhook のタスクを拒否することを確認。
   it('rejects webhook tasks when the channel worker is disabled', async () => {
     const supervisor = createDisabledChannelWorkerSupervisor();
 
@@ -16709,6 +18173,7 @@ describe('runQwenServe channel worker supervisor', () => {
     } satisfies Partial<ChannelWebhookEnqueueError>);
   });
 
+  // 【補足】ワーカーには絶対パスの --tls-cert と https のデーモン URL が渡されることを確認。
   it('hands workers an absolute --tls-cert path and an https daemon url', async () => {
     // Workers are forked with `cwd: opts.workspace`, so a relative
     // --tls-cert would resolve against the worker's cwd, load nothing, and
@@ -16720,6 +18185,15 @@ describe('runQwenServe channel worker supervisor', () => {
     // move it: win32 `os.tmpdir()` reads TMP/TEMP/USERPROFILE, never TMPDIR.
     // So fall back to a directory under the vitest cwd, which is reachable
     // relatively on every platform.
+    //
+    // 日本語
+    // ワーカーは `cwd: opts.workspace` で fork されるので、相対パスの --tls-cert はワーカーの cwd 基準で解決され、
+    // 何も読み込めず、すべてのハンドシェイクが DEPTH_ZERO_SELF_SIGNED_CERT で失敗してしまう。
+    // `path.relative` は Windows のドライブをまたぐと「絶対」パスを返し、マージキューの
+    // `Test (windows-latest, Node 22.x)` ジョブは `D:\a\qwen-code\qwen-code` から実行されるのに `os.tmpdir()` は C: にある —
+    // そこでは下の前提条件が失敗し、必須ゲートが赤になる。`TMPDIR` では移せない: win32 の `os.tmpdir()` は
+    // TMP/TEMP/USERPROFILE を読み、TMPDIR は決して読まない。そこで、どのプラットフォームでも相対パスで到達できる
+    // vitest の cwd 配下のディレクトリにフォールバックする。
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-channel-tls-')),
     );
@@ -16771,11 +18245,16 @@ describe('runQwenServe channel worker supervisor', () => {
     }
   });
 
+  // 【補足】ワーカー起動前のブート時に、チャネルワーカー用デーモン URL のローカル性が認定されることを確認。
   it('certifies the channel worker daemon URL at boot before workers start', async () => {
     // Deleting the assertChannelWorkerDaemonUrlIsLocal call site in
     // ensureChannelWorkerManager leaves this uncalled (mutation M3 in the
     // #9406 review): the direct-call suite above never observes the boot
     // path, so pin the boot wiring itself.
+    //
+    // 日本語
+    // ensureChannelWorkerManager 内の assertChannelWorkerDaemonUrlIsLocal 呼び出しを削除すると、これは呼ばれなくなる
+    // （#9406 レビューの変異 M3）: 上の直接呼び出しのテスト群はブート経路を観測しないので、ブート時の結線そのものを固定する。
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-channel-url-certify-')),
     );
@@ -16816,6 +18295,7 @@ describe('runQwenServe channel worker supervisor', () => {
     }
   });
 
+  // 【補足】トークン無しで localhost がループバック外に解決される場合、トークンを自動生成するのではなく拒否することを確認。
   it('refuses tokenless localhost resolving outside loopback instead of generating a token', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-localhost-remote-')),
@@ -16845,6 +18325,7 @@ describe('runQwenServe channel worker supervisor', () => {
     }
   });
 
+  // 【補足】空の --hostname をオペレーターの誤りとして拒否することを確認。
   it('refuses an empty --hostname as operator error', async () => {
     vi.stubEnv('QWEN_SERVER_TOKEN', undefined);
     try {
@@ -16861,6 +18342,7 @@ describe('runQwenServe channel worker supervisor', () => {
     }
   });
 
+  // 【補足】解決済みのリスナー引数で quickstart（接続手順）を表示することを確認。
   it('prints the quickstart with the resolved listener arguments', async () => {
     mockRemoteQuickstart.print.mockClear();
     vi.stubEnv('QWEN_SERVER_TOKEN', undefined);
@@ -16892,12 +18374,18 @@ describe('runQwenServe channel worker supervisor', () => {
     }
   });
 
+  // 【補足】quickstart にはオペレーターの綴りではなく、実際にバインドしたアドレスを渡すことを確認。
   it('hands the quickstart the bound address, not the operator spelling', async () => {
     mockRemoteQuickstart.print.mockClear();
     // The print-mode decision (full / token-only / silent) lives inside
     // printRemoteQuickstart and is pinned by its own unit tests; boot's
     // contract is to report the address the socket actually bound, which an
     // IP-literal bind exercises without touching any resolver.
+    //
+    // 日本語
+    // 表示モードの判断（full / token-only / silent）は printRemoteQuickstart の中にあり、それ自身の単体テストで固定されている。
+    // ブートの契約は、ソケットが実際にバインドしたアドレスを報告することであり、IP リテラルでのバインドなら
+    // 名前解決に一切触れずにそれを検証できる。
     vi.stubEnv('QWEN_SERVER_TOKEN', 'env-token-bound-pin');
     let started: Awaited<ReturnType<typeof runQwenServe>> | undefined;
     try {
@@ -16922,6 +18410,7 @@ describe('runQwenServe channel worker supervisor', () => {
     }
   });
 
+  // 【補足】tokenQr（トークンの QR コード表示）がオプションとブート設定の両方から解決されることを確認。
   it('resolves tokenQr from opts and from boot settings', async () => {
     mockRemoteQuickstart.print.mockClear();
     vi.stubEnv('QWEN_SERVER_TOKEN', 'env-token-token-qr');
@@ -16981,6 +18470,10 @@ describe('runQwenServe channel worker supervisor', () => {
       // An explicit flag veto (--no-token-qr) must beat an enabling
       // setting — otherwise the flag is a dead switch on a credential
       // guard.
+      //
+      // 日本語
+      // 明示的なフラグによる拒否（--no-token-qr）は、有効化する設定より優先されなければならない —
+      // さもないとそのフラグは認証情報ガードの「効かないスイッチ」になってしまう。
       mockRemoteQuickstart.print.mockClear();
       started = await runQwenServe(
         {
@@ -16997,6 +18490,10 @@ describe('runQwenServe channel worker supervisor', () => {
       );
       // The printer must be able to tell a deliberate veto from policy
       // suppression, or its hint advises the flag just passed.
+      //
+      // 日本語
+      // 表示関数は、意図的な拒否とポリシーによる抑制を区別できなければならない。さもないと、
+      // そのヒントがたった今渡されたフラグを勧めてしまう。
       expect(mockRemoteQuickstart.print.mock.calls[0]?.[0].tokenQrMode).toBe(
         'veto',
       );
@@ -17006,6 +18503,7 @@ describe('runQwenServe channel worker supervisor', () => {
     }
   });
 
+  // 【補足】トークン QR が要求されたのに Web Shell がマウントされていない場合、その旨を伝えることを確認。
   it('says so when the token QR was requested but the Web Shell is not mounted', async () => {
     mockRemoteQuickstart.print.mockClear();
     vi.stubEnv('QWEN_SERVER_TOKEN', 'env-token-no-web');
@@ -17021,6 +18519,10 @@ describe('runQwenServe channel worker supervisor', () => {
       // Non-loopback so the Web Shell really is the operative cause; on a
       // loopback bind no quickstart block prints at all and the diagnostic
       // must name that instead.
+      //
+      // 日本語
+      // ループバック以外にして、Web Shell が実際の原因になるようにする。ループバックのバインドでは quickstart の
+      // ブロック自体が表示されず、診断はそちらを名指ししなければならない。
       started = await runQwenServe(
         {
           port: 0,
@@ -17041,6 +18543,7 @@ describe('runQwenServe channel worker supervisor', () => {
     }
   });
 
+  // 【補足】誰もトークン QR を要求していなければ何も言わないことを確認。
   it('stays quiet about the token QR when nobody requested it', async () => {
     mockRemoteQuickstart.print.mockClear();
     vi.stubEnv('QWEN_SERVER_TOKEN', 'env-token-unrequested');
@@ -17073,6 +18576,7 @@ describe('runQwenServe channel worker supervisor', () => {
     }
   });
 
+  // 【補足】Bearer の無いループバックバインドでは、トークン QR が効かないことを報告することを確認。
   it('reports the inert token QR on a loopback bind with no bearer at all', async () => {
     mockRemoteQuickstart.print.mockClear();
     vi.stubEnv('QWEN_SERVER_TOKEN', '');
@@ -17082,6 +18586,10 @@ describe('runQwenServe channel worker supervisor', () => {
     // Mounted Web Shell, so the loopback bind — not a missing UI — is the
     // operative cause. No bearer exists on loopback, which is exactly the
     // case the diagnostic must not skip.
+    //
+    // 日本語
+    // Web Shell はマウント済みなので、実際の原因は UI の欠如ではなくループバックのバインド。
+    // ループバックには Bearer が存在せず、それこそ診断が飛ばしてはならないケース。
     writeWebShellFixture(tmpDir);
     const stderrWrites: string[] = [];
     const stderrSpy = vi
@@ -17116,6 +18624,7 @@ describe('runQwenServe channel worker supervisor', () => {
     }
   });
 
+  // 【補足】不正な serve.tokenQr 設定に警告しつつ、他の設定は保持することを確認（値は警告に出さない）。
   it('warns about a malformed serve.tokenQr and keeps the rest of the settings', async () => {
     mockRemoteQuickstart.print.mockClear();
     vi.stubEnv('QWEN_SERVER_TOKEN', 'env-token-malformed');
@@ -17140,12 +18649,21 @@ describe('runQwenServe channel worker supervisor', () => {
           bootSettings: {
             // A display knob must not take the policy summary down with it:
             // the reader passes the bad value through and the consumer warns.
+            //
+            // 日本語
+            // 表示用の設定値が、ポリシーの要約まで巻き込んで壊してはならない:
+            // 読み取り側は不正値をそのまま渡し、利用側が警告する。
             policy: { permissionStrategy: 'consensus', consensusQuorum: 2 },
             // Secret-shaped on purpose: a mis-keyed literal bearer — or a
             // `${VAR}` placeholder outside INTERNAL_SECRET_ENV_VARS, which
             // the loader substitutes before the consumer sees it — must
             // never be echoed. The warning names the field and its type,
             // never the value.
+            //
+            // 日本語
+            // 意図的に秘密情報のような形にしている: キーを間違えたリテラルの Bearer — あるいは INTERNAL_SECRET_ENV_VARS 外の
+            // `${VAR}` プレースホルダー（利用側が見る前にローダーが置換する）— は決して出力してはならない。
+            // 警告はフィールド名とその型を示し、値は示さない。
             serve: { tokenQr: 'super-secret-bearer' },
           },
         },
@@ -17165,12 +18683,17 @@ describe('runQwenServe channel worker supervisor', () => {
     }
   });
 
+  // 【補足】ワークスペーススコープの serve.tokenQr は黙って捨てるのではなく「無視した」と名指しすることを確認。
   it('names a workspace-scoped serve.tokenQr as ignored instead of dropping it silently', async () => {
     mockRemoteQuickstart.print.mockClear();
     vi.stubEnv('QWEN_SERVER_TOKEN', 'env-token-ws-scope');
     // The real loader runs for this case (no deps.bootSettings), so pin the
     // system scopes to absent files the way the enclosing beforeEach pins
     // the user scope with a fresh QWEN_HOME.
+    //
+    // 日本語
+    // このケースでは本物のローダーが動く（deps.bootSettings 無し）ので、外側の beforeEach が新しい QWEN_HOME で
+    // ユーザースコープを固定するのと同じように、システムスコープを存在しないファイルに固定する。
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-quickstart-ws-scope-')),
     );
@@ -17213,6 +18736,9 @@ describe('runQwenServe channel worker supervisor', () => {
       );
       // The dropped value never reaches resolution: the printer still sees
       // the default posture, not the opt-in the workspace asked for.
+      //
+      // 日本語
+      // 捨てられた値は解決に届かない: 表示関数が見るのは、ワークスペースが求めたオプトインではなく既定の姿勢のまま。
       expect(mockRemoteQuickstart.print.mock.calls[0]?.[0].tokenQrMode).toBe(
         'policy',
       );
@@ -17223,6 +18749,7 @@ describe('runQwenServe channel worker supervisor', () => {
     }
   });
 
+  // 【補足】オペレーターの入力ではなく、ソケットが実際にバインドした結果（エフェメラルポート等）を報告することを確認。
   it('reports what the socket bound, not what the operator typed', async () => {
     mockRemoteQuickstart.print.mockClear();
     vi.stubEnv('QWEN_SERVER_TOKEN', 'env-token-aton-pin');
@@ -17254,6 +18781,12 @@ describe('runQwenServe channel worker supervisor', () => {
       // so what is left to witness here is the port: the operator typed 0, so
       // a report echoing its own input would show 0 rather than the ephemeral
       // port the listener actually got.
+      //
+      // 日本語
+      // このケースはかつて、入力値とソケットアドレスが異なるよう inet_aton 表記の '0' にバインドしていたが、
+      // Windows はそれに `getaddrinfo ENOTFOUND 0` を返す。remote-quickstart.test.ts が既に表記の正規化
+      // （'0', '0.0', '::0', …）をプラットフォーム非依存で固定しているので、ここで確かめるべきはポート:
+      // オペレーターは 0 を入力したので、入力をそのまま返す報告なら、リスナーが実際に得たエフェメラルポートではなく 0 を示すはず。
       expect(arg.bind).toBe('0.0.0.0');
       expect(arg.boundAddress).toBe(socket.address);
       expect(arg.port).toBe(socket.port);
@@ -17264,6 +18797,7 @@ describe('runQwenServe channel worker supervisor', () => {
     }
   });
 
+  // 【補足】quickstart に Web Shell がマウントされたかどうかのフラグが渡されることを確認。
   it('hands the quickstart the mounted-web-shell flag', async () => {
     mockRemoteQuickstart.print.mockClear();
     const stderr = vi.spyOn(process.stderr, 'write').mockReturnValue(true);
@@ -17301,6 +18835,7 @@ describe('runQwenServe channel worker supervisor', () => {
     }
   });
 
+  // 【補足】非ループバックで --require-auth を指定した場合、生成された Bearer トークンで起動することを確認。
   it('boots non-loopback --require-auth on the generated bearer', async () => {
     vi.stubEnv('QWEN_SERVER_TOKEN', undefined);
     tmpDir = fs.realpathSync(
@@ -17326,6 +18861,7 @@ describe('runQwenServe channel worker supervisor', () => {
     }
   });
 
+  // 【補足】非ループバックで --allow-origin * を指定した場合、生成された Bearer で起動することを確認。
   it('boots non-loopback --allow-origin * on the generated bearer', async () => {
     vi.stubEnv('QWEN_SERVER_TOKEN', undefined);
     tmpDir = fs.realpathSync(
@@ -17351,6 +18887,7 @@ describe('runQwenServe channel worker supervisor', () => {
     }
   });
 
+  // 【補足】非ループバックでリモートの HTTP(S) オリジンを許可した場合も、生成された Bearer で起動することを確認。
   it('boots non-loopback --allow-origin with a remote HTTP(S) origin on the generated bearer', async () => {
     vi.stubEnv('QWEN_SERVER_TOKEN', undefined);
     tmpDir = fs.realpathSync(
@@ -17376,6 +18913,7 @@ describe('runQwenServe channel worker supervisor', () => {
     }
   });
 
+  // 【補足】ループバックのポートワイルドカードにより、ポートが変動するデスクトップアプリのオリジンを受け入れることを確認。
   it('admits an ephemeral desktop origin through a loopback port wildcard', async () => {
     vi.stubEnv('QWEN_SERVER_TOKEN', undefined);
     tmpDir = fs.realpathSync(
@@ -17412,6 +18950,7 @@ describe('runQwenServe channel worker supervisor', () => {
     }
   });
 
+  // 【補足】トークン無しのループバックバインドでは、ポートワイルドカードを拒否することを確認。
   it('refuses a loopback port wildcard on a tokenless loopback bind', async () => {
     vi.stubEnv('QWEN_SERVER_TOKEN', undefined);
     try {
@@ -17432,6 +18971,7 @@ describe('runQwenServe channel worker supervisor', () => {
     }
   });
 
+  // 【補足】トークン無しのループバックバインドでは --require-auth や --allow-origin * を拒否することを確認。
   it('refuses --require-auth and --allow-origin * on a tokenless loopback bind', async () => {
     vi.stubEnv('QWEN_SERVER_TOKEN', undefined);
     try {
@@ -17476,10 +19016,15 @@ describe('runQwenServe channel worker supervisor', () => {
     }
   });
 
+  // 【補足】トークンが事前に設定されていれば、ループバックでも --require-auth で起動できることを確認。
   it('boots loopback --require-auth when a token arrives pre-installed', async () => {
     // The shape --open-with-auth leaves behind: its generated loopback token
     // is installed on the options before runQwenServe, so the flag's
     // fail-fast must see it like any configured source.
+    //
+    // 日本語
+    // --open-with-auth が残す形: 生成したループバック用トークンを runQwenServe より前にオプションへ設定するので、
+    // このフラグの早期失敗チェックは、それを他の設定元と同様に見なければならない。
     vi.stubEnv('QWEN_SERVER_TOKEN', undefined);
     let started: Awaited<ReturnType<typeof runQwenServe>> | undefined;
     try {
@@ -17501,6 +19046,7 @@ describe('runQwenServe channel worker supervisor', () => {
     }
   });
 
+  // 【補足】stdout の非同期 EPIPE（読み手が閉じた）では落ちず、他のストリームエラーは再送出することを確認。
   it('survives an asynchronous EPIPE on stdout and rethrows other stream errors', async () => {
     let started: Awaited<ReturnType<typeof runQwenServe>> | undefined;
     try {
@@ -17515,6 +19061,9 @@ describe('runQwenServe channel worker supervisor', () => {
       );
       // The guard listens on the process streams; without it an 'error'
       // event with no listener throws out of emit itself.
+      //
+      // 日本語
+      // ガードはプロセスのストリームを監視する。ガードが無いと、リスナーの無い 'error' イベントは emit 自体から例外を投げてしまう。
       const epipe = Object.assign(new Error('write EPIPE'), {
         code: 'EPIPE',
       });
@@ -17530,6 +19079,7 @@ describe('runQwenServe channel worker supervisor', () => {
     }
   });
 
+  // 【補足】TLS の場合、証明書の SAN と一致させるため、ワーカー用デーモン URL のホスト名 localhost を保持することを確認。
   it('preserves localhost in the TLS channel worker daemon URL after resolving the bind', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-channel-localhost-tls-')),
@@ -17583,6 +19133,7 @@ describe('runQwenServe channel worker supervisor', () => {
     }
   });
 
+  // 【補足】非 TLS の場合は、解決済みアドレスをワーカー用デーモン URL に使うことを確認。
   it('keeps the resolved address in a non-TLS channel worker daemon URL', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-channel-localhost-http-')),
@@ -17630,6 +19181,7 @@ describe('runQwenServe channel worker supervisor', () => {
     }
   });
 
+  // 【補足】ワーカー URL の認定がバインドを拒否した場合、チャネルのブートを失敗させることを確認。
   it('fails the channel boot when the worker URL certification refuses the bind', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-channel-url-refuse-')),
@@ -17726,6 +19278,7 @@ describe('runQwenServe channel worker supervisor', () => {
     );
   }
 
+  // 【補足】ブート時にワーカーの TLS 信頼ギャップがデーモンログへ書かれることを確認（::1 が無いホストではスキップ）。
   it.skipIf(!hasIpv6Loopback)(
     'writes a worker TLS trust gap to the daemon log at boot',
     async () => {
@@ -17737,6 +19290,13 @@ describe('runQwenServe channel worker supervisor', () => {
       // log line saying why. The fixture cert covers 127.0.0.1 and
       // localhost, so a ::1 bind is a real SAN gap on a cert that still
       // pairs with its key and boots.
+      //
+      // 日本語
+      // R2-6: 純粋関数の describeWorkerTlsTrustGaps だけがテストされていたので、このループを削除したり、
+      // `tlsOptions && tlsCertPath` ガードを反転したり、未解決の値を渡したりしても全テストが通っていた — そして
+      // オペレーターは、この診断が終わらせるために存在するサイレントな状態に戻っていた: デーモンは起動し /health は正常、
+      // すべてのチャネルワーカーが理由を示すログ行も無く再起動ループ。フィクスチャの証明書は 127.0.0.1 と localhost を
+      // カバーするので、::1 へのバインドは、鍵と対になり起動もできる証明書における本物の SAN ギャップになる。
       const log = await bootTlsDaemonForTrustGapLog('::1');
 
       expect(log).toContain('ERR_TLS_CERT_ALTNAME_INVALID');
@@ -17744,15 +19304,20 @@ describe('runQwenServe channel worker supervisor', () => {
     },
   );
 
+  // 【補足】提供証明書が接続先ホストをカバーしていれば、デーモンログに何も書かないことを確認。
   it('keeps the daemon log quiet when the serving cert covers the dialled host', async () => {
     // The other half of the wiring: a guard stuck on would bury real boot
     // warnings under a gap every TLS daemon reports.
+    //
+    // 日本語
+    // 結線のもう半分: ガードが常時オンだと、すべての TLS デーモンが報告するギャップの下に本物のブート警告が埋もれてしまう。
     const log = await bootTlsDaemonForTrustGapLog('127.0.0.1');
 
     expect(log).not.toContain('ERR_TLS_CERT_ALTNAME_INVALID');
     expect(log).not.toContain('UNABLE_TO_VERIFY_LEAF_SIGNATURE');
   });
 
+  // 【補足】静的な説明ではモデル化できない、実際の検証プローブの失敗も報告することを確認。
   it('reports a real verifier failure the static explanation does not model', async () => {
     const log = await bootTlsDaemonForTrustGapLog(
       '127.0.0.1',
@@ -17768,6 +19333,7 @@ describe('runQwenServe channel worker supervisor', () => {
     expect(log).toContain('unsuitable certificate purpose');
   });
 
+  // 【補足】NODE_TLS_REJECT_UNAUTHORIZED=0 で検証が無効化されている場合は、ワーカーの TLS 信頼チェックを省略することを確認。
   it('skips the worker TLS trust check when NODE_TLS_REJECT_UNAUTHORIZED disables verification', async () => {
     // R23-10: workers inherit NODE_TLS_REJECT_UNAUTHORIZED unscrubbed
     // (createWorkerEnv copies the env wholesale) and dial via fetch, which
@@ -17776,6 +19342,13 @@ describe('runQwenServe channel worker supervisor', () => {
     // fails while every worker connects fine, and boot logged a certain
     // outage for an outage that never happens. Measured on Node v22.23.2:
     // probe UNABLE_TO_VERIFY_LEAF_SIGNATURE, worker fetch 200.
+    //
+    // 日本語
+    // R23-10: ワーカーは NODE_TLS_REJECT_UNAUTHORIZED を除去されないまま継承し（createWorkerEnv は環境を丸ごとコピーする）、
+    // それを尊重する fetch で接続する — このプロジェクトでは正式なモード（`--insecure` がこれを設定する）。プローブは
+    // `rejectUnauthorized: true` をハードコードしているので、='0' の下ではすべてのワーカーが問題なく接続するのに
+    // プローブだけ失敗し、ブートは決して起きない障害を確実なものとしてログに出していた。Node v22.23.2 で実測:
+    // プローブは UNABLE_TO_VERIFY_LEAF_SIGNATURE、ワーカーの fetch は 200。
     const workerTlsTrustVerifier = vi.fn().mockResolvedValue({
       code: 'UNABLE_TO_VERIFY_LEAF_SIGNATURE',
       message: 'unable to verify the first certificate',
@@ -17795,6 +19368,7 @@ describe('runQwenServe channel worker supervisor', () => {
     }
   });
 
+  // 【補足】TLS 信頼プローブのプロセス終了コードを、ログ出力前に正規化することを確認。
   it('normalizes a TLS trust probe process exit code before logging it', async () => {
     const failure = await verifyWorkerTlsTrust({
       daemonUrl: 'not a URL',
@@ -17805,6 +19379,7 @@ describe('runQwenServe channel worker supervisor', () => {
     expect(failure?.code).toEqual(expect.any(String));
   });
 
+  // 【補足】タイムアウトで kill されたプローブを、汎用の失敗コードに正規化することを確認。
   it('normalizes a killed TLS trust probe to the generic failure code', async () => {
     // R29-1: execFile reports error.code === null (not undefined) when its
     // timeout budget kills the child, so a null-blind check coerced the kill
@@ -17812,6 +19387,12 @@ describe('runQwenServe channel worker supervisor', () => {
     // an inconclusive probe. Block the child in a required module so the
     // parent's timeoutMs + 1_000 budget fires before the probe writes its
     // JSON verdict; the probe script's own handler already null-coalesces.
+    //
+    // 日本語
+    // R29-1: execFile はタイムアウトで子プロセスを kill したとき error.code === null（undefined ではない）を報告するので、
+    // null を考慮しないチェックは kill をリテラルのコード 'null' に変換していた — 結論の出ないプローブに対する、
+    // 決定的な CA 設定ミスの警報。子プロセスを必須モジュール内でブロックし、プローブが JSON の判定を書く前に
+    // 親の timeoutMs + 1_000 の予算が発火するようにする。プローブスクリプト自身のハンドラーは既に null を合体（coalesce）している。
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-tls-kill-')),
     );
@@ -17835,6 +19416,7 @@ describe('runQwenServe channel worker supervisor', () => {
     }
   });
 
+  // 【補足】ローダー検査が実行できない場合でも TLS チャネルを起動し、ログは 1 回だけ出すことを確認。
   it('boots TLS channels and logs once when loader inspection cannot run', async () => {
     // R22-1: on Node 22.0-22.14 (and on any oracle infrastructure failure)
     // the loader inspection throws instead of answering. Before the guard the
@@ -17842,6 +19424,11 @@ describe('runQwenServe channel worker supervisor', () => {
     // a runtime-startup failure — the exact outage this PR exists to fix. The
     // guard keeps the daemon booting: one log line, and the live probe and
     // the workers still run.
+    //
+    // 日本語
+    // R22-1: Node 22.0〜22.14（およびローダー判定基盤の障害時）では、ローダー検査は応答せず例外を投げる。ガード導入前は
+    // その例外が ensureChannelWorkerManager から漏れ、TLS + チャネルが runtime 起動失敗になっていた — まさにこの PR が
+    // 直すために存在する障害。ガードはデーモンの起動を続けさせる: ログは 1 行、実プローブとワーカーは引き続き動く。
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-channel-inspect-')),
     );
@@ -17895,6 +19482,9 @@ describe('runQwenServe channel worker supervisor', () => {
     }
     // The daemon log flushes on close, so read it last, the way
     // bootTlsDaemonForTrustGapLog does.
+    //
+    // 日本語
+    // デーモンログは close 時にフラッシュされるので、bootTlsDaemonForTrustGapLog と同様に最後に読む。
     const log = fs.readFileSync(
       path.join(logBaseDir, 'daemon', 'daemon.log'),
       'utf8',
@@ -17902,9 +19492,11 @@ describe('runQwenServe channel worker supervisor', () => {
     expect(log).toContain('trust-gap inspection could not run');
     expect(log).toContain('Node.js 22.15.0 or newer');
     // One inspection failure is one log line, not one per re-entry.
+    // 1 回の検査失敗はログ 1 行であり、再入のたびに 1 行ではない。
     expect(log.split('trust-gap inspection could not run').length).toBe(2);
   });
 
+  // 【補足】TLS 検証中に close が始まったら、チャネルワーカーを起動しないことを確認。
   it('does not start channel workers after close begins during TLS verification', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-channel-tls-close-')),
@@ -17963,6 +19555,7 @@ describe('runQwenServe channel worker supervisor', () => {
     }
   });
 
+  // 【補足】デーモンの runtime 準備完了後に TLS のチャネルワーカーを起動することを確認。
   it('starts a TLS channel worker after the daemon runtime is ready', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-channel-tls-lazy-')),
@@ -18038,10 +19631,15 @@ describe('runQwenServe channel worker supervisor', () => {
     key: TEST_TLS_KEY_ISSUED_LEAF,
   };
 
+  // 【補足】オペレーター CA 未設定の CA 発行証明書について、アンカーのギャップを名指しすることを確認。
   it('names the anchor gap for a CA-issued cert with no operator CA set', async () => {
     // The control for the two wiring tests below: with NODE_EXTRA_CA_CERTS
     // unset this serving cert really is unanchored, so a quiet log in the
     // next test can only come from the operator CA being read.
+    //
+    // 日本語
+    // 下の 2 つの結線テストの対照: NODE_EXTRA_CA_CERTS が未設定ならこの提供証明書は本当にアンカーされないので、
+    // 次のテストでログが静かなのは、オペレーター CA が読まれたからとしか考えられない。
     vi.stubEnv('NODE_EXTRA_CA_CERTS', '');
     try {
       const log = await bootTlsDaemonForTrustGapLog(
@@ -18062,6 +19660,11 @@ describe('runQwenServe channel worker supervisor', () => {
       // with `undefined` shipped green. Then an operator whose CA genuinely
       // anchors the chain gets a false UNABLE_TO_VERIFY_LEAF_SIGNATURE warning
       // on every startup, and the content-based fix becomes dead code.
+      //
+      // 日本語
+      // R3-7: 環境変数を読み、解決し、その中身を describeWorkerTlsTrustGaps に渡す結線を駆動するものが何も無かった —
+      // その読み込みを `undefined` に置き換えても全テストが通っていた。そうなると、CA が実際にチェーンをアンカーしている
+      // オペレーターが起動のたびに偽の UNABLE_TO_VERIFY_LEAF_SIGNATURE 警告を受け、中身に基づく修正は死んだコードになる。
       const caDir = fs.realpathSync(
         fs.mkdtempSync(path.join(os.tmpdir(), 'qws-operator-ca-')),
       );
@@ -18088,6 +19691,11 @@ describe('runQwenServe channel worker supervisor', () => {
       // degrade to "it anchors nothing". Without it the throw lands inside the
       // channel-manager starting closure and channel startup fails on exactly
       // the case the code says must degrade.
+      //
+      // 日本語
+      // R3-7(b): 読み込みを囲む try/catch こそが、綴り間違いのパスを「何もアンカーしない」へ縮退させる。それが無いと、
+      // 例外がチャネルマネージャーの起動クロージャー内に落ち、コードが「縮退すべき」と言っているまさにそのケースで
+      // チャネルの起動が失敗する。
       vi.stubEnv(
         'NODE_EXTRA_CA_CERTS',
         path.join(os.tmpdir(), 'qws-no-such-ca-file.pem'),
@@ -18105,6 +19713,7 @@ describe('runQwenServe channel worker supervisor', () => {
     },
   );
 
+  // 【補足】Webhook のタスクがチャネルワーカーグループ経由で転送されることを確認。
   it('forwards webhook tasks through the channel worker group', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-channel-webhook-')),
@@ -18173,6 +19782,7 @@ describe('runQwenServe channel worker supervisor', () => {
     }
   });
 
+  // 【補足】ワーカーが選択されていなくても、Webhook のキュー投入は利用可能なままであることを確認。
   it('keeps webhook enqueue available when no worker is selected', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-channel-webhook-disabled-')),
@@ -18224,6 +19834,7 @@ describe('runQwenServe channel worker supervisor', () => {
     }
   });
 
+  // 【補足】素のデーモン起動で、ワークスペースの起動時チャネル（serve.channels）を開始することを確認。
   it('starts workspace startup channels on a bare daemon boot', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-channel-autostart-')),
@@ -18286,6 +19897,7 @@ describe('runQwenServe channel worker supervisor', () => {
     }
   });
 
+  // 【補足】設定上の「all（全チャネル）」はプライマリワークスペースについてのみ復元されることを確認。
   it('restores configured all only for the primary workspace', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-channel-all-startup-')),
@@ -18403,6 +20015,7 @@ describe('runQwenServe channel worker supervisor', () => {
     );
   }
 
+  // 【補足】信頼された各ワークスペースが、それぞれ自分の起動時チャネルを復元することを確認。
   it("restores every trusted workspace's own startup channels", async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-channel-multi-startup-')),
@@ -18470,6 +20083,7 @@ describe('runQwenServe channel worker supervisor', () => {
     }
   });
 
+  // 【補足】SSH（リモート）ワークスペースは起動時チャネルと runtime 選択から除外されることを確認。
   it('excludes SSH workspaces from startup channels and runtime selection', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-ssh-channels-')),
@@ -18551,6 +20165,7 @@ describe('runQwenServe channel worker supervisor', () => {
     }
   });
 
+  // 【補足】起動時チャネルを解決できないワークスペースだけを除外し、他は続行することを確認。
   it('drops only the workspace whose startup channel cannot be resolved', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-channel-partial-startup-')),
@@ -18605,6 +20220,7 @@ describe('runQwenServe channel worker supervisor', () => {
         stderr.mock.calls.map(([chunk]) => String(chunk)).join(''),
       ).toContain('channel "ghost" was not restored');
       // Reported against the workspace that asked for it, not only on stderr.
+      // stderr だけでなく、それを要求したワークスペースに対して報告される。
       const status = (await (
         await fetch(`${handle.url}/daemon/status`, {
           headers: { Authorization: 'Bearer secret' },
@@ -18626,6 +20242,7 @@ describe('runQwenServe channel worker supervisor', () => {
     }
   });
 
+  // 【補足】ブート時の起動失敗を、その名前を挙げたすべてのワークスペースへ報告することを確認。
   it('reports a boot startup failure to every workspace that listed the name', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-channel-boot-start-fanout-')),
@@ -18634,6 +20251,9 @@ describe('runQwenServe channel worker supervisor', () => {
     const other = path.join(tmpDir, 'other');
     // The primary defines and asks for it; the other workspace asks too, so
     // the startup failure belongs to both of them.
+    //
+    // 日本語
+    // プライマリはそれを定義して要求し、もう一方のワークスペースも要求しているので、起動失敗は両方に属する。
     writeWorkspaceSettings(primary, {
       channels: { telegram: { type: 'telegram' } },
       serve: { channels: ['telegram'] },
@@ -18687,6 +20307,7 @@ describe('runQwenServe channel worker supervisor', () => {
     }
   });
 
+  // 【補足】除外されたブート時のチャネル名を、runtime マウント前に、それを挙げたすべてのワークスペースへ報告することを確認。
   it('reports a dropped boot name to every workspace that listed it, before the runtime mounts', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-channel-boot-fanout-')),
@@ -18699,6 +20320,7 @@ describe('runQwenServe channel worker supervisor', () => {
       serve: { channels: ['telegram'] },
     });
     // Neither configures `ghost`, and both asked for it.
+    // どちらも `ghost` を設定しておらず、両方がそれを要求した。
     writeWorkspaceSettings(first, { serve: { channels: ['ghost'] } });
     writeWorkspaceSettings(second, { serve: { channels: ['ghost'] } });
     vi.spyOn(qwenCore, 'resolveTelemetrySettings').mockResolvedValue({
@@ -18726,6 +20348,10 @@ describe('runQwenServe channel worker supervisor', () => {
         // The boot record is written in the listening handler, before the
         // runtime app exists; `/daemon/status` never waits for that app, so
         // the bootstrap response is the only one that can carry it.
+        //
+        // 日本語
+        // ブートの記録は listening ハンドラー内、runtime アプリが存在する前に書かれる。`/daemon/status` はそのアプリを
+        // 待たないので、それを運べるのはブートストラップの応答だけ。
         deferRuntimeUntilFirstHealth: true,
         daemonLogBaseDir: path.join(tmpDir, 'debug'),
         channelWorkerSupervisorFactory: factory,
@@ -18761,10 +20387,15 @@ describe('runQwenServe channel worker supervisor', () => {
     }
   });
 
+  // 【補足】ブートストラップのデーモンステータスに、SSE の受け入れ上限と生のストリーム占有数が報告されることを確認。
   it('reports the SSE admission caps and live stream occupancy on bootstrap daemon status', async () => {
     // The bootstrap window must carry the same cap/occupancy pairing as the
     // runtime status (issue #17554, review R1-6): per-listener caps derived
     // from the flags, and a LIVE occupancy read — not a frozen zero snapshot.
+    //
+    // 日本語
+    // ブートストラップ期間も runtime のステータスと同じ「上限/占有数」の組を運ばなければならない（issue #17554、
+    // レビュー R1-6）: フラグから導出したリスナーごとの上限と、凍結されたゼロのスナップショットではない「生の」占有数の読み取り。
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-bootstrap-sse-caps-')),
     );
@@ -18796,6 +20427,7 @@ describe('runQwenServe channel worker supervisor', () => {
       },
     );
     // A synthetic counted stream proves the bootstrap reads live occupancy.
+    // 合成した計数対象ストリームで、ブートストラップが生の占有数を読んでいることを証明する。
     const release = countSseStream('generation', {
       socket: {},
     } as never);
@@ -18846,6 +20478,7 @@ describe('runQwenServe channel worker supervisor', () => {
     }
   });
 
+  // 【補足】共有（ユーザースコープ）のチャネル定義は、それを要求したワークスペースでホストされることを確認。
   it('hosts a shared channel definition in the workspace that asked for it', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-channel-shared-startup-')),
@@ -18861,6 +20494,10 @@ describe('runQwenServe channel worker supervisor', () => {
     // A user-scope channel with no `cwd` is visible in every workspace, so
     // ownership alone cannot decide it; only the workspace that listed it in
     // its own serve.channels can.
+    //
+    // 日本語
+    // `cwd` を持たないユーザースコープのチャネルはどのワークスペースからも見えるので、所有関係だけでは決められない。
+    // 決められるのは、自分の serve.channels にそれを挙げたワークスペースだけ。
     vi.spyOn(settingsRuntime, 'loadSettings').mockImplementation(
       () =>
         ({
@@ -18905,6 +20542,7 @@ describe('runQwenServe channel worker supervisor', () => {
     }
   });
 
+  // 【補足】共有チャネルを停止・再有効化しても、同じワークスペースに留まることを確認。
   it('keeps a shared channel in its workspace across a stop and re-enable', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-channel-shared-retoggle-')),
@@ -18964,6 +20602,10 @@ describe('runQwenServe channel worker supervisor', () => {
       // Ownership of a user-scope channel is only knowable from the boot-time
       // hint, so stopping the selection must not forget it: re-enabling has to
       // land in the same workspace instead of turning ambiguous.
+      //
+      // 日本語
+      // ユーザースコープのチャネルの所有関係はブート時のヒントからしか分からないので、選択を停止してもそれを忘れてはならない:
+      // 再有効化は曖昧にならず、同じワークスペースに着地しなければならない。
       const reenable = await fetch(`${handle.url}/workspace/channel`, {
         method: 'PUT',
         headers,
@@ -18983,6 +20625,7 @@ describe('runQwenServe channel worker supervisor', () => {
     }
   });
 
+  // 【補足】2 つのワークスペースが挙げていても 1 つだけが所有するチャネルについては、曖昧さの警告（バナー）を出さないことを確認。
   it('does not banner a channel two workspaces list but one owns', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-channel-shared-listing-')),
@@ -18991,6 +20634,10 @@ describe('runQwenServe channel worker supervisor', () => {
     const secondary = path.join(tmpDir, 'secondary');
     // Both workspaces toggled the same channel on, but only one workspace
     // defines it, so ownership resolves and the channel starts as configured.
+    //
+    // 日本語
+    // 両方のワークスペースが同じチャネルをオンにしたが、それを定義しているのは 1 つだけなので、
+    // 所有関係が決まり、チャネルは設定どおりに起動する。
     writeWorkspaceSettings(primary, { serve: { channels: ['discord'] } });
     writeWorkspaceSettings(secondary, {
       channels: { discord: { type: 'discord' } },
@@ -19039,6 +20686,9 @@ describe('runQwenServe channel worker supervisor', () => {
         .join('');
       // The duplicate claim is recorded, but it cost the operator nothing, so
       // it stays a log line instead of a boot banner.
+      //
+      // 日本語
+      // 重複した要求は記録されるが、オペレーターには何の損失も無いので、ブート時のバナーではなくログ 1 行に留める。
       expect(written).not.toContain(
         `qwen serve: workspace ${JSON.stringify(primary)} serve.channels`,
       );
@@ -19112,6 +20762,7 @@ describe('runQwenServe channel worker supervisor', () => {
     };
   }
 
+  // 【補足】ブート後に登録されたワークスペースについても、そのワークスペース自身の serve.channels を復元することを確認。
   it("restores a workspace's own serve.channels when it registers after boot", async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-channel-late-register-')),
@@ -19131,6 +20782,9 @@ describe('runQwenServe channel worker supervisor', () => {
       expect(added.status).toBe(201);
       // Registration answers before the worker is up, so wait for the restore
       // this hook runs afterwards rather than asserting on the response.
+      //
+      // 日本語
+      // 登録はワーカーの起動前に応答するので、レスポンスで判定するのではなく、このフックが後で実行する復元を待つ。
       await vi.waitFor(() =>
         expect(daemon.factory).toHaveBeenCalledWith(
           expect.objectContaining({
@@ -19144,6 +20798,7 @@ describe('runQwenServe channel worker supervisor', () => {
     }
   });
 
+  // 【補足】別ワークスペースのチャネル起動が詰まっていても、後の登録がその後ろで待たされないことを確認。
   it('does not hold a later registration behind another workspace channel startup', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-channel-late-bystander-')),
@@ -19151,9 +20806,14 @@ describe('runQwenServe channel worker supervisor', () => {
     const daemon = makeLateRegistrationDaemon();
     const bystander = path.join(tmpDir, 'bystander');
     // Configures no channels at all.
+    // チャネルを一切設定しない。
     fs.mkdirSync(bystander, { recursive: true });
     // The first workspace's worker never becomes ready, so its startup holds
     // the channel-control lane for as long as the startup budget allows.
+    //
+    // 日本語
+    // 最初のワークスペースのワーカーは決して準備完了にならないので、その起動は、起動予算が許す限り
+    // チャネル制御のレーン（直列化の待ち行列）を占有する。
     let releaseStart: (() => void) | undefined;
     const blocked = new Promise<void>((resolve) => {
       releaseStart = resolve;
@@ -19182,6 +20842,9 @@ describe('runQwenServe channel worker supervisor', () => {
 
       // A workspace with no channels has nothing to wait for. Registering it
       // must not queue behind the first workspace's stuck startup.
+      //
+      // 日本語
+      // チャネルを持たないワークスペースには待つものが無い。その登録は、最初のワークスペースの詰まった起動の後ろに並んではならない。
       const started = Date.now();
       const second = await Promise.race([
         fetch(`${handle.url}/workspaces`, {
@@ -19201,6 +20864,7 @@ describe('runQwenServe channel worker supervisor', () => {
     }
   });
 
+  // 【補足】ワークスペース登録は、そのチャネルワーカーの起動を待たずに応答することを確認。
   it('answers a workspace registration without waiting for its channel worker', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-channel-late-latency-')),
@@ -19209,6 +20873,10 @@ describe('runQwenServe channel worker supervisor', () => {
     // A worker that never becomes ready. Awaiting it would hold the daemon's
     // runtime-topology gate until the 30s startup budget expires, so this test
     // fails by timing out if registration ever waits for channel startup.
+    //
+    // 日本語
+    // 決して準備完了にならないワーカー。これを待つと、30 秒の起動予算が尽きるまでデーモンの runtime トポロジーのゲートを
+    // 占有してしまうので、登録がチャネル起動を待つようなことがあれば、このテストはタイムアウトで失敗する。
     let releaseStart: (() => void) | undefined;
     const blocked = new Promise<void>((resolve) => {
       releaseStart = resolve;
@@ -19240,6 +20908,7 @@ describe('runQwenServe channel worker supervisor', () => {
     }
   });
 
+  // 【補足】--channel で明示的に選択している場合、後から来たワークスペースのチャネルは自動復元しないことを確認。
   it('leaves a late workspace alone under an explicit --channel selection', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-channel-late-explicit-')),
@@ -19269,6 +20938,7 @@ describe('runQwenServe channel worker supervisor', () => {
     }
   });
 
+  // 【補足】ワークスペースのチャネル復元はデーモンごとに 1 回だけで、出入りのたびには行わないことを確認。
   it("restores a workspace's channels once per daemon, not on every return", async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-channel-late-once-')),
@@ -19289,6 +20959,10 @@ describe('runQwenServe channel worker supervisor', () => {
 
       // An operator stops the channel, then the workspace leaves and comes
       // back. Restoring again here would undo the stop, so the daemon does not.
+      //
+      // 日本語
+      // オペレーターがチャネルを停止し、その後ワークスペースが離脱して戻ってくる。
+      // ここで再度復元すると停止を取り消してしまうので、デーモンはそうしない。
       const stopped = await fetch(
         `${handle.url}/workspaces/${workspaceId}/channels/feishu/stop`,
         { method: 'POST', headers: daemon.headers },
@@ -19312,6 +20986,7 @@ describe('runQwenServe channel worker supervisor', () => {
     }
   });
 
+  // 【補足】チャネルのホスティングが停止された後は、後から登録されたワークスペースのチャネルを再開しないことを確認。
   it('leaves a late workspace alone once channel hosting has been stopped', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-channel-late-stopped-')),
@@ -19329,6 +21004,9 @@ describe('runQwenServe channel worker supervisor', () => {
 
       // `qwen channel stop` maps to this. Registering a workspace afterwards
       // is not an instruction to turn hosting back on.
+      //
+      // 日本語
+      // `qwen channel stop` はこれに対応する。その後にワークスペースを登録することは、ホスティングを再開せよという指示ではない。
       const stopped = await fetch(`${handle.url}/workspace/channel`, {
         method: 'DELETE',
         headers: daemon.headers,
@@ -19355,6 +21033,7 @@ describe('runQwenServe channel worker supervisor', () => {
     }
   });
 
+  // 【補足】確定済みの「all」選択は、後からワークスペースが登録されても書き換えないことを確認。
   it('leaves a committed all selection alone when a workspace registers later', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-channel-late-all-')),
@@ -19383,6 +21062,9 @@ describe('runQwenServe channel worker supervisor', () => {
       await new Promise((resolve) => setTimeout(resolve, 100));
       // One flat selection cannot say "everything the primary has, plus
       // these": `all` is left as it is rather than rewritten into names.
+      //
+      // 日本語
+      // 1 つの平坦な選択では「プライマリが持つすべて + これら」を表現できないので、`all` は名前の列に書き換えずそのまま残す。
       const control = await fetch(`${handle.url}/workspace/channel`, {
         headers: daemon.headers,
       });
@@ -19397,6 +21079,7 @@ describe('runQwenServe channel worker supervisor', () => {
     }
   });
 
+  // 【補足】チャネルを一覧表示しただけなら、後から来たワークスペースの復元は引き続き行われることを確認。
   it('still restores a late workspace after channels were only listed', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-channel-late-listed-')),
@@ -19409,6 +21092,10 @@ describe('runQwenServe channel worker supervisor', () => {
       // Listing channels creates the channel manager, and a manager that has
       // never hosted anything reports the same state as one an operator
       // stopped. A read must not switch the restore off.
+      //
+      // 日本語
+      // チャネルの一覧表示はチャネルマネージャーを作成し、何もホストしたことのないマネージャーは、オペレーターが
+      // 停止したものと同じ状態を報告する。読み取り操作が復元をオフにしてはならない。
       const listed = await fetch(`${handle.url}/workspace/channels`, {
         headers: daemon.headers,
       });
@@ -19433,6 +21120,7 @@ describe('runQwenServe channel worker supervisor', () => {
     }
   });
 
+  // 【補足】以前の遅延復元が失敗していても、次の遅延ワークスペースの復元は行われることを確認。
   it('still restores a late workspace after an earlier late restore failed', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-channel-late-after-fail-')),
@@ -19440,6 +21128,7 @@ describe('runQwenServe channel worker supervisor', () => {
     const daemon = makeLateRegistrationDaemon();
     const broken = path.join(tmpDir, 'broken');
     // Asks for a channel no workspace defines, so its restore cannot commit.
+    // どのワークスペースも定義していないチャネルを要求するので、その復元は確定できない。
     writeWorkspaceSettings(broken, { serve: { channels: ['ghost'] } });
     const handle = await daemon.start();
 
@@ -19456,6 +21145,9 @@ describe('runQwenServe channel worker supervisor', () => {
 
       // Nobody stopped hosting; one workspace's failed restore must not read
       // as if someone had.
+      //
+      // 日本語
+      // 誰もホスティングを停止していない。あるワークスペースの復元失敗を、誰かが停止したかのように扱ってはならない。
       const second = await fetch(`${handle.url}/workspaces`, {
         method: 'POST',
         headers: daemon.headers,
@@ -19472,6 +21164,9 @@ describe('runQwenServe channel worker supervisor', () => {
       );
       // The failure names the workspace that lost its list, so it is not
       // left to adjacency in the log to guess whose restore failed.
+      //
+      // 日本語
+      // 失敗はリストを失ったワークスペースを名指しするので、誰の復元が失敗したかをログ内の位置関係から推測させることはない。
       await vi.waitFor(() => {
         const failure = fs
           .readFileSync(
@@ -19489,6 +21184,7 @@ describe('runQwenServe channel worker supervisor', () => {
     }
   });
 
+  // 【補足】遅延復元の失敗がチャネル一覧とデーモンステータスに報告されることを確認。
   it('reports a late restore failure in the channel list and daemon status', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-channel-late-failure-')),
@@ -19551,6 +21247,10 @@ describe('runQwenServe channel worker supervisor', () => {
       // record it would list as `stopped`, as if nobody had asked for it.
       // The first listing loads the channel plugins, which alone can outlast
       // the default one-second budget.
+      //
+      // 日本語
+      // 失敗した名前は確定済みの選択に加わらないので、記録が無いと、誰も要求しなかったかのように `stopped` と表示されてしまう。
+      // 最初の一覧表示はチャネルプラグインを読み込むので、それだけで既定の 1 秒の予算を超えることがある。
       await vi.waitFor(
         async () =>
           expect(await feishuRuntime()).toEqual({
@@ -19570,6 +21270,11 @@ describe('runQwenServe channel worker supervisor', () => {
       // nothing: the same result object leaves `channelHostingStoppedByOperator`
       // false, and losing the report here is exactly the misleading `stopped`
       // the record exists to prevent.
+      //
+      // 日本語
+      // 何もホストされていないので、この `DELETE` は何も停止せず何も決めない: 同じ結果オブジェクトでは
+      // `channelHostingStoppedByOperator` は false のままであり、ここで報告を失うことは、まさにこの記録が防ぐための
+      // 誤解を招く `stopped` 表示になる。
       const stopped = await fetch(`${handle.url}/workspace/channel`, {
         method: 'DELETE',
         headers: daemon.headers,
@@ -19582,6 +21287,7 @@ describe('runQwenServe channel worker supervisor', () => {
       expect(await restoreIssues()).toHaveLength(1);
 
       // An operator acting on the channel itself does supersede it.
+      // オペレーターがチャネル自体を操作した場合は、それ（失敗の記録）を上書きする。
       const acknowledged = await fetch(`${channelsUrl}/feishu/stop`, {
         method: 'POST',
         headers: daemon.headers,
@@ -19594,6 +21300,7 @@ describe('runQwenServe channel worker supervisor', () => {
     }
   });
 
+  // 【補足】設定に存在しないチャネルを削除する際、ワークスペースの .env をデーモンの環境変数へ読み込まないことを確認。
   it('does not load a workspace .env into the daemon environment on a missing-config channel delete', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-channel-delete-env-')),
@@ -19602,6 +21309,10 @@ describe('runQwenServe channel worker supervisor', () => {
     // The deleted name is configured nowhere, so the delete takes the
     // config-loss branch whose merged-view read must skip environment
     // loading; the sibling settings reads on this path already do.
+    //
+    // 日本語
+    // 削除した名前はどこにも設定されていないので、削除は設定喪失の分岐を通り、そのマージ済みビューの読み込みでは
+    // 環境変数の読み込みを省略しなければならない。この経路の兄弟の設定読み込みは既にそうしている。
     writeWorkspaceSettings(daemon.secondary, {});
     fs.writeFileSync(
       path.join(daemon.secondary, '.env'),
@@ -19638,6 +21349,7 @@ describe('runQwenServe channel worker supervisor', () => {
     }
   });
 
+  // 【補足】ブート時に起動できなかった設定済みチャネルを報告することを確認。
   it('reports a configured channel the daemon could not start at boot', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-channel-boot-failure-')),
@@ -19685,6 +21397,10 @@ describe('runQwenServe channel worker supervisor', () => {
       // The settings-derived branch keeps the daemon serving without the
       // channels it was configured to host — the shape a single-workspace
       // daemon fails in, and the one the log alone used to carry.
+      //
+      // 日本語
+      // 設定由来の分岐は、ホストするよう設定されたチャネル無しでもデーモンの提供を続ける — 単一ワークスペースの
+      // デーモンが失敗する形であり、以前はログだけがそれを伝えていた。
       const status = (await (
         await fetch(`${handle.url}/daemon/status`, { headers })
       ).json()) as { issues: Array<{ code: string; message: string }> };
@@ -19711,12 +21427,14 @@ describe('runQwenServe channel worker supervisor', () => {
     }
   });
 
+  // 【補足】失敗した遅延復元を、チャネル一覧（Web Shell の Retry）から再試行できることを確認。
   it('retries a failed late restore from the channel list', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-channel-late-retry-')),
     );
     const daemon = makeLateRegistrationDaemon();
     // The restore's worker fails; the one the retry starts connects.
+    // 復元時のワーカーは失敗し、再試行で起動したものは接続する。
     let attempts = 0;
     daemon.factory.mockImplementation(
       (opts: CreateChannelWorkerSupervisorOptions) => {
@@ -19778,6 +21496,7 @@ describe('runQwenServe channel worker supervisor', () => {
       );
 
       // Web Shell offers "Retry" for `error`, which calls restart.
+      // Web Shell は `error` に対して "Retry" を提示し、それが restart を呼ぶ。
       const retried = await fetch(`${channelsUrl}/feishu/restart`, {
         method: 'POST',
         headers: daemon.headers,
@@ -19789,6 +21508,7 @@ describe('runQwenServe channel worker supervisor', () => {
     }
   });
 
+  // 【補足】遅延復元の失敗で停止したままの名前だけを、PUT（選択の再指定）されるまで報告することを確認。
   it('reports only the names a failed late restore left down, until a PUT', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-channel-late-failure-put-')),
@@ -19798,6 +21518,7 @@ describe('runQwenServe channel worker supervisor', () => {
       channels: { telegram: { type: 'telegram' } },
     });
     // Also asks for `telegram`, which the primary already hosts by then.
+    // `telegram` も要求するが、その時点でプライマリが既にホストしている。
     writeWorkspaceSettings(daemon.secondary, {
       channels: { feishu: { type: 'feishu' } },
       serve: { channels: ['telegram', 'feishu'] },
@@ -19853,6 +21574,9 @@ describe('runQwenServe channel worker supervisor', () => {
       expect(added.status).toBe(201);
       // `telegram` was hosted before this restore and still is; only the name
       // the restore itself failed to bring up is reported.
+      //
+      // 日本語
+      // `telegram` はこの復元の前からホストされ、今もそうである。報告されるのは、この復元自体が起動に失敗した名前だけ。
       await vi.waitFor(async () =>
         expect((await restoreIssues()).map((issue) => issue.message)).toEqual([
           `serve.channels for workspace ${secondaryCwd} were not restored: feishu (feishu refused).`,
@@ -19860,6 +21584,7 @@ describe('runQwenServe channel worker supervisor', () => {
       );
 
       // The operator restating the selection supersedes it, even unchanged.
+      // オペレーターが選択を再指定すると、変更が無くても記録は上書きされる。
       expect((await put()).status).toBeLessThan(300);
       expect(await restoreIssues()).toEqual([]);
     } finally {
@@ -19867,12 +21592,14 @@ describe('runQwenServe channel worker supervisor', () => {
     }
   });
 
+  // 【補足】別のワークスペースが定義するチャネルの失敗について、アダプター自身のエラーを運ぶことを確認。
   it("carries the adapter's own error for a channel another workspace defines", async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-channel-late-crossowner-')),
     );
     const daemon = makeLateRegistrationDaemon();
     // Defines `feishu` but does not ask for it: the borrower does.
+    // `feishu` を定義するが要求はしない: 要求するのは借り手側。
     writeWorkspaceSettings(daemon.secondary, {
       channels: { feishu: { type: 'feishu' } },
     });
@@ -19888,6 +21615,9 @@ describe('runQwenServe channel worker supervisor', () => {
         });
         // The supervisor is created for the workspace whose settings define
         // the channel, and stamps every attempt failure with it.
+        //
+        // 日本語
+        // スーパーバイザーはチャネルを定義する設定を持つワークスペースのために作られ、すべての試行失敗にそのワークスペースを刻む。
         worker.start.mockRejectedValue(
           new ChannelWorkerStartupError('Channel worker failed to start.', {
             workspaceCwd: opts.workspace,
@@ -19930,6 +21660,9 @@ describe('runQwenServe channel worker supervisor', () => {
         );
         // Recorded against the workspace that asked, carrying the error the
         // worker reported — which is stamped with the owner, not the asker.
+        //
+        // 日本語
+        // 要求したワークスペースに対して記録され、ワーカーが報告したエラーを運ぶ — そのエラーには要求者ではなく所有者が刻まれている。
         expect(restore.map((issue) => issue.message)).toEqual([
           `serve.channels for workspace ${canonicalizeWorkspace(borrower)} were not restored: feishu (feishu gateway rejected the upgrade).`,
         ]);
@@ -19940,6 +21673,7 @@ describe('runQwenServe channel worker supervisor', () => {
     }
   });
 
+  // 【補足】別のワークスペースがホストするようになったら、失敗した名前の報告をやめることを確認。
   it('stops reporting a failed name once another workspace hosts it', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-channel-late-commit-')),
@@ -19948,6 +21682,10 @@ describe('runQwenServe channel worker supervisor', () => {
     const borrower = path.join(tmpDir, 'borrower');
     // Lists a channel the secondary workspace defines, so its own restore
     // cannot attribute the name until that workspace is registered too.
+    //
+    // 日本語
+    // secondary ワークスペースが定義するチャネルを挙げているので、そのワークスペースも登録されるまで、
+    // 自身の復元ではその名前を帰属できない。
     writeWorkspaceSettings(borrower, { serve: { channels: ['feishu'] } });
     const handle = await daemon.start();
     const restoreIssues = async () =>
@@ -19979,6 +21717,10 @@ describe('runQwenServe channel worker supervisor', () => {
       // The owning workspace registers and its restore commits `feishu`. The
       // channel the borrower asked for is up, so the record no longer
       // describes anything true — and no operator acted to retire it.
+      //
+      // 日本語
+      // 所有するワークスペースが登録され、その復元が `feishu` を確定する。借り手が要求したチャネルは稼働しているので、
+      // 記録はもはや何の事実も表していない — しかもオペレーターがそれを取り消す操作をしたわけでもない。
       expect((await register(daemon.secondary)).status).toBe(201);
       await vi.waitFor(async () =>
         expect(daemon.factory).toHaveBeenCalledWith(
@@ -19994,6 +21736,7 @@ describe('runQwenServe channel worker supervisor', () => {
     }
   });
 
+  // 【補足】ワークスペースが削除されたら、その復元失敗の記録を忘れることを確認。
   it('forgets a restore failure when its workspace is removed', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-channel-late-failure-rm-')),
@@ -20001,6 +21744,7 @@ describe('runQwenServe channel worker supervisor', () => {
     const daemon = makeLateRegistrationDaemon();
     const broken = path.join(tmpDir, 'broken');
     // Asks for a channel no workspace defines, so its restore cannot commit.
+    // どのワークスペースも定義していないチャネルを要求するので、その復元は確定できない。
     writeWorkspaceSettings(broken, { serve: { channels: ['ghost'] } });
     const handle = await daemon.start();
 
@@ -20046,6 +21790,7 @@ describe('runQwenServe channel worker supervisor', () => {
     }
   });
 
+  // 【補足】チャネルの無いデーモンに 2 つのワークスペースを連続で登録しても、両方の選択が保たれる（競合で上書きされない）ことを確認。
   it('keeps both workspaces registered back to back on a channel-less daemon', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-channel-late-pair-')),
@@ -20064,6 +21809,11 @@ describe('runQwenServe channel worker supervisor', () => {
     // holds open the window the race lives in: the first restore has started
     // but no manager exists yet, so nothing orders the second restore behind
     // it, and each commit replaces the whole selection.
+    //
+    // 日本語
+    // TLS デーモンでチャネルマネージャーを作成するとこのプローブを待つので、競合が起きる時間窓が開いたままになる:
+    // 最初の復元は始まったがマネージャーはまだ存在しないので、2 つ目の復元をその後ろに順序付けるものが無く、
+    // しかも各確定は選択全体を置き換える。
     let releaseManager: (() => void) | undefined;
     const managerGate = new Promise<void>((resolve) => {
       releaseManager = resolve;
@@ -20131,6 +21881,7 @@ describe('runQwenServe channel worker supervisor', () => {
     }
   });
 
+  // 【補足】既にホストされているチャネルを、後から登録されたワークスペースへ移さないことを確認。
   it('does not move a hosted channel to a workspace that registers later', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-channel-late-claim-')),
@@ -20141,6 +21892,10 @@ describe('runQwenServe channel worker supervisor', () => {
     fs.mkdirSync(primary, { recursive: true });
     // Both workspaces ask for the same channel, which is what the per-workspace
     // startup toggle produces for a channel defined once in user scope.
+    //
+    // 日本語
+    // 両方のワークスペースが同じチャネルを要求する。これは、ユーザースコープで一度だけ定義されたチャネルに対して
+    // ワークスペースごとの起動トグルが生み出す状態。
     writeWorkspaceSettings(hosting, { serve: { channels: ['shared'] } });
     writeWorkspaceSettings(claimant, { serve: { channels: ['shared'] } });
     vi.spyOn(qwenCore, 'resolveTelemetrySettings').mockResolvedValue({
@@ -20211,12 +21966,19 @@ describe('runQwenServe channel worker supervisor', () => {
       await new Promise((resolve) => setTimeout(resolve, 100));
       // The newcomer asks for a name the daemon already hosts, so it has
       // nothing of its own to bring up and the running worker stays put.
+      //
+      // 日本語
+      // 新参者はデーモンが既にホストしている名前を要求するので、自分で起動するものは無く、稼働中のワーカーはそのまま留まる。
       expect(factory.mock.calls.map(([call]) => call.workspace)).not.toContain(
         canonicalizeWorkspace(claimant),
       );
       // "Stays put" means the same worker, not a fresh one under the same
       // owner: re-committing a name the daemon already hosts would tear the
       // incumbent down and take every session on it with it.
+      //
+      // 日本語
+      // 「そのまま留まる」とは同じワーカーであることを意味し、同じ所有者の下の新しいワーカーではない: デーモンが既に
+      // ホストしている名前を再確定すると、既存のワーカーを落とし、その上のすべてのセッションも道連れにしてしまう。
       expect(
         factory.mock.calls.filter(
           ([call]) => call.workspace === canonicalizeWorkspace(hosting),
@@ -20226,6 +21988,10 @@ describe('runQwenServe channel worker supervisor', () => {
       // The committed selection is what a reconcile acts on, so re-committing
       // a name the daemon already hosts is the step that would tear the
       // incumbent down. It must not even be proposed.
+      //
+      // 日本語
+      // リコンサイルが基にするのは確定済みの選択なので、既にホストしている名前を再確定することが、既存のワーカーを
+      // 落とす一歩になる。それは提案すらされてはならない。
       const control = await fetch(`${handle.url}/workspace/channel`, {
         headers: {
           Authorization: 'Bearer secret',
@@ -20240,6 +22006,7 @@ describe('runQwenServe channel worker supervisor', () => {
     }
   });
 
+  // 【補足】要求した名前がすべてホスト済みだった登録も、その 1 回の復元として数えることを確認。
   it('counts a registration whose names were all hosted as its one restore', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-channel-late-hosted-once-')),
@@ -20250,6 +22017,9 @@ describe('runQwenServe channel worker supervisor', () => {
     fs.mkdirSync(primary, { recursive: true });
     // Two checkouts of one repository: both list the same channels, and the
     // one registered at boot hosts them.
+    //
+    // 日本語
+    // 1 つのリポジトリの 2 つのチェックアウト: どちらも同じチャネルを挙げ、ブート時に登録された方がそれらをホストする。
     writeWorkspaceSettings(hosting, {
       serve: { channels: ['shared', 'other'] },
     });
@@ -20322,6 +22092,7 @@ describe('runQwenServe channel worker supervisor', () => {
       await new Promise((resolve) => setTimeout(resolve, 100));
 
       // The operator stops one channel; the other keeps hosting enabled.
+      // オペレーターがチャネルを 1 つ停止する。もう一方がホスティングを有効なまま保つ。
       const narrowed = await fetch(`${handle.url}/workspace/channel`, {
         method: 'PUT',
         headers,
@@ -20335,6 +22106,10 @@ describe('runQwenServe channel worker supervisor', () => {
       // The claimant leaves and comes back. It already had its restore — it
       // found nothing to bring up — so coming back must not bring up the
       // channel the operator stopped in between.
+      //
+      // 日本語
+      // 要求者が離脱して戻ってくる。それは既に復元を済ませている — 起動するものが無かった — ので、戻ってきても、
+      // その間にオペレーターが停止したチャネルを起動してはならない。
       const removed = await fetch(`${handle.url}/workspaces/${workspaceId}`, {
         method: 'DELETE',
         headers,
@@ -20359,6 +22134,7 @@ describe('runQwenServe channel worker supervisor', () => {
     }
   });
 
+  // 【補足】明示的なチャネル選択が、ワークスペースの起動時チャネルより優先されることを確認。
   it('keeps explicit channel selection ahead of workspace startup channels', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-channel-explicit-')),

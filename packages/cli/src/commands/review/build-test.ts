@@ -72,9 +72,9 @@
 //
 // 【補足】このファイルの役割: `qwen review build-test` サブコマンドの実装と、その中核関数
 // runBuildTest() の提供。packages/cli/src/commands/review.ts で `.command(buildTestCommand)`
-// として登録される。runBuildTest() は base-tree.ts（マージベース側ツリーのビルド）や
-// test-delta.ts（PR 側とベース側のテスト差分）からも再利用され、BuildTestReport 型は
-// test-plan.ts などが読む。コマンドの実行は lib/sandboxed-exec.ts を介し、ポリシーに応じて
+// として登録される。runBuildTest() は base-tree.ts（マージベース側ツリーのビルド）からも
+// 再利用される。test-delta.ts（PR 側とベース側のテスト差分）はこのファイルの run()
+// （単一コマンドの実行）と BuildTestReport 型を、test-plan.ts は BuildTestReport 型を使う。コマンドの実行は lib/sandboxed-exec.ts を介し、ポリシーに応じて
 // ホスト・コンテナ・VM ゲストのいずれかで行われる。ツールチェーン固有の処理（npm の
 // インストール／スクリプト解決など）は lib/npm-toolchain.ts の adapter に委譲する。
 
@@ -1055,7 +1055,7 @@ export interface MicrovmBuildSession {
 
 // 【補足】1 つのコマンドを実行して CommandResult を返す中核関数。サンドボックス判定
 // （sandboxVerdict）に応じて (1) microVM ゲスト、(2) コンテナ、(3) ホストでの直接実行
-// （REAPING_SHELL 経由）のいずれかで実行する。kind は 'install' | 'build' | 'test' などで、
+// （REAPING_SHELL 経由）のいずれかで実行する。kind は 'install' | 'build' | 'test' のいずれかで、
 // ヒープ設定や環境変数の選択に影響する。同期（spawnSync）なので呼び出し中はイベントループを
 // ブロックする点に注意。
 export function run(

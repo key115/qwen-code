@@ -648,7 +648,7 @@ async function downloadGitHubDirectory(
 // 【補足】API で取得できなかった場合のフォールバック。git の部分クローン
 // （--depth 1 --filter=blob:none --sparse）で必要なディレクトリだけを一時ディレクトリへ取得し、
 // copyFolder でステージングにコピーする。
-// - sanitizeChildEnv() で子プロセスに渡す環境変数から機密情報等を除き、
+// - sanitizeChildEnv() で子プロセスに渡す環境変数から Qwen 内部の秘密情報（QWEN_SERVER_TOKEN 等）を除き、
 //   GIT_TERMINAL_PROMPT=0 で認証プロンプトによる待ちを防ぐ。タイムアウトも設定する。
 // - ref は resolveGitHubSkill で `-` 始まりを拒否済み（git のオプションとして解釈される引数注入対策）。
 // - finally で一時クローンを必ず削除する。
@@ -1614,7 +1614,8 @@ export async function installWorkspaceSkill(
 
 /**
  * 【補足】インストール済みスキルを削除する公開関数。
- * @param installedPath 削除対象の SKILL.md のパス（クライアントがスキル一覧から得た値）
+ * @param installedPath 削除対象の SKILL.md のパス（workspace-service/index.ts の deleteWorkspaceSkill が、
+ *   デーモン側で列挙したスキル一覧から取り出して渡す値。クライアントが直接指定するものではない）
  * 安全のため次をすべて満たす場合のみ削除する:
  * - installedPath が `<skillDir>/SKILL.md` の形で、skillDir の親が SkillManager の
  *   管理ディレクトリ（スコープに応じた project/user のスキルディレクトリ）の 1 つであり、

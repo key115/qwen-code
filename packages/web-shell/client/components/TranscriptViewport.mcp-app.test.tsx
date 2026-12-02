@@ -15,10 +15,24 @@ import {
 import type { MessageListProps } from './MessageList';
 import type { Message } from '../adapters/types';
 
+// 【補足】このファイルの役割: TranscriptViewport（+ 注入された DaemonTranscriptViewport）で
+// MCP App（MCP サーバーが提供する HTML UI を iframe 内で動かす拡張。@modelcontextprotocol/ext-apps）を
+// 表示するときの「セッションへの結び付け（binding）」を、実際の部品同士の配線で検証する統合寄りの単体テスト。
+// - ライブ表示と履歴（過去ターン）表示の両方で、App が属するセッションとツール呼び出し権限
+//   （McpAppToolsContext の sessionId）が一致する場合だけ serverTools 機能（App からの MCP ツール呼び出し）を渡すこと
+// - 一致しない／セッション未指定の場合は serverTools を渡さないこと
+// - 組み込み Generated UI は別セッションの有効化情報では起動しないこと
+// AppBridge（iframe との postMessage 通信）はモックし、構築回数と渡された capabilities を観測する。
+// 対象の実装: components/messages/McpApp.tsx（callTool の有無で serverTools を付ける箇所）。
+
+// 【補足】メッセージ削除機能のフックは本テストに無関係なので無効化する。
 vi.mock('../hooks/useMessageDeletion', () => ({
   useMessageDeletion: () => undefined,
 }));
 
+// 【補足】モック AppBridge の観測用状態。constructed=構築回数（App の iframe がマウントされた回数）、
+// last=最後に作られたインスタンス（McpApp.tsx が設定する oncalltool 等のハンドラーを後から呼ぶため）、
+// lastCapabilities=コンストラクタ第 3 引数で渡されたホスト側の機能（serverTools の有無を検証する）。
 const appBridgeMocks = vi.hoisted(() => ({
   constructed: 0,
   last: null as {
@@ -47,6 +61,8 @@ const appBridgeMocks = vi.hoisted(() => ({
   teardownResource: vi.fn(() => Promise.resolve()),
 }));
 
+// 【補足】MCP Apps SDK のブリッジをクラスごと差し替える。メソッドはすべて共有の vi.fn() を指し、
+// コンストラクタで観測用状態を更新する。
 vi.mock('@modelcontextprotocol/ext-apps/app-bridge', () => ({
   PostMessageTransport: class PostMessageTransport {},
   AppBridge: class AppBridge {
@@ -65,6 +81,9 @@ vi.mock('@modelcontextprotocol/ext-apps/app-bridge', () => ({
   },
 }));
 
+// 【補足】store=テストで作ったターンナビゲーションストアを DaemonSessionProvider のフック経由で返すための入れ物。
+// feedbackSession=useAssistantFeedback() に渡されたセッション ID（ライブ表示では 'session'、
+// 履歴表示では undefined になることを検証する）。
 const observed = vi.hoisted(() => ({
   store: undefined as DaemonHistoryNavigationStore | undefined,
   feedbackSession: undefined as string | undefined,
@@ -73,10 +92,13 @@ vi.mock('../daemon/session/DaemonSessionProvider', () => ({
   useDaemonHistoryNavigationStore: () => observed.store,
   useOptionalDaemonHistoryNavigationStore: () => observed.store,
 }));
+// 【補足】i18n はキー文字列をそのまま返すモックにする（例: 'history.returnLatest' がボタン文言になる）。
 vi.mock('../i18n', () => {
   const t = (key: string) => key;
   return { useI18n: () => ({ t }) };
 });
+// 【補足】本物の useAssistantFeedback を呼びつつ、渡された sessionId だけ記録する部分モック。
+// importOriginal で元モジュールを取得し、スプレッド構文 ...actual で他の export はそのまま残す。
 vi.mock('../hooks/useAssistantFeedback', async (importOriginal) => {
   const actual =
     await importOriginal<typeof import('../hooks/useAssistantFeedback')>();
@@ -88,6 +110,7 @@ vi.mock('../hooks/useAssistantFeedback', async (importOriginal) => {
     },
   };
 });
+// 【補足】上の vi.mock を効かせた状態で読み込むため、トップレベル await の動的 import を使う。
 const { TranscriptViewport } = await import('./TranscriptViewport');
 const { DaemonTranscriptViewport } = await import('./DaemonTranscriptViewport');
 let root: Root | undefined;
@@ -100,6 +123,8 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
+// 【補足】ツール結果（rawOutput）として渡す MCP App の表示データ。fallbackText は iframe を
+// 出せないときに代わりに表示する文字列。
 const display = {
   type: 'mcp_app',
   serverName: 'demo',
@@ -109,6 +134,7 @@ const display = {
   toolArguments: {},
   fallbackText: 'App fallback',
 };
+// 【補足】ライブ表示（最新）のメッセージ: MCP App を返したツール呼び出し 1 件を含むツールグループ。
 const live: Message[] = [
   {
     id: 'live',
@@ -123,9 +149,19 @@ const live: Message[] = [
     ],
   },
 ];
+// 【補足】McpAppToolsContext 経由で App に渡す「デーモンへの MCP ツール呼び出し」のモック。
 const callTool = vi.fn(async () => ({
   content: [{ type: 'text' as const, text: 'fixture-success' }],
 }));
+// 【補足】テスト環境を組み立てるヘルパー。手順:
+// 1. requestAnimationFrame 等をスタブし、ターンナビゲーションストアを作成
+// 2. 偽のクライアントで 4 ターン分の目次と、過去ターン 'old'（ユーザー発話 + MCP App ツール結果）を返すよう設定し、
+//    ストアの読み込み完了を待つ
+// 3. Context（MCP App ホスト URL・ツール呼び出し・Generated UI 有効化情報）で包んで TranscriptViewport を描画
+// 引数: sourceSessionId=表示中メッセージの所属セッション（null で未指定）、toolsSessionId=ツール呼び出し権限の
+// セッション、generatedUi=true なら App を組み込み Generated UI の URI にし、有効化情報を別セッション
+// （'different-owner'）のものにする。
+// 戻り値の openHistory() はターン番号ボタンを押して過去ターン表示へ切り替える。
 async function setup(
   sourceSessionId: string | null = 'session',
   toolsSessionId = 'session',
@@ -253,7 +289,10 @@ async function setup(
   return { openHistory };
 }
 
+// 【補足】ライブ／履歴表示で実際の配線どおりに App が結び付くかを検証するテスト群。
 describe('historical App real wiring', () => {
+  // 【補足】組み込み Generated UI の有効化情報が別セッションのものなら、App を起動せず
+  // （iframe も AppBridge も作らず）フォールバック文言だけを出すこと。権限の流用を防ぐ。
   it('does not mount a built-in App using another session capability, even when expanded', async () => {
     await setup('session', 'session', true);
     expect(container!.textContent).toContain('App fallback');
@@ -261,6 +300,11 @@ describe('historical App real wiring', () => {
     expect(appBridgeMocks.constructed).toBe(0);
   });
 
+  // 【補足】セッションが一致する場合の一連の流れ:
+  // 1. ライブ表示で serverTools 付きの AppBridge が作られ、oncalltool から callTool が呼べる
+  // 2. 過去ターンを開くと履歴ビューポートで App が再構築され（constructed=2）、引き続き serverTools 付き。
+  //    履歴側の呼び出しも serverName・resourceUri 付きで callTool に渡る。フィードバックは無効（undefined）
+  // 3. 「最新に戻る」でライブ表示に戻ると再構築され（constructed=3）、serverTools とフィードバックが復活する
   it('preserves serverTools for bound historical session', async () => {
     const { openHistory } = await setup();
     await act(async () => {
@@ -317,12 +361,17 @@ describe('historical App real wiring', () => {
   });
 });
 
+// 【補足】各テスト前に AppBridge の観測状態と callTool の呼び出し記録をリセットする。
 beforeEach(() => {
   appBridgeMocks.constructed = 0;
   appBridgeMocks.last = null;
   appBridgeMocks.lastCapabilities = undefined;
   callTool.mockClear();
 });
+// 【補足】セッションが結び付かないケースでは、ライブでも履歴でも serverTools を渡さないこと。
+// standalone=メッセージの所属セッションが無い、mismatched=ツール権限が別セッションのもの。
+// どちらも oncalltool が設定されず callTool が一度も呼ばれないことを確認する。
+// `as const` で配列要素を読み取り専用のタプル型（リテラル型）として扱い、各引数の型を正確にしている。
 describe('binding controls', () => {
   it.each([
     ['standalone', null, 'session'],

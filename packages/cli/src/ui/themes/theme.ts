@@ -106,7 +106,7 @@ export interface CustomTheme {
 
 // 【補足】以下の lightTheme / darkTheme / ansiTheme は共通の基本配色。
 // default-light.ts / default.ts のテーマや、semantic-tokens.ts の既定セマンティックカラーの元になる。
-// Foreground が空文字列なのは「ターミナルの既定の文字色を使う」ことを意味する（Ink は空の色指定を無視する）。
+// lightTheme / darkTheme の Foreground が空文字列なのは「ターミナルの既定の文字色を使う」ことを意味する（Ink は空の色指定を無視する）。
 export const lightTheme: ColorsTheme = {
   type: 'light',
   Background: '#FAFAFA',

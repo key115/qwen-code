@@ -5,7 +5,7 @@
  */
 
 // 【補足】このファイルの役割: Ink（React ベースのターミナル UI ライブラリ）版 UI 向けに、
-// ステータスライン（フッターに表示されるユーザー定義コマンドの出力行）の状態を組み立てるフック。
+// ステータスライン（フッターに表示される、ユーザー定義コマンドやプリセットの出力行）の状態を組み立てるフック。
 // 実体のロジックは ./useStatusLine.ts の useStatusLineState() にあり、ここでは Ink 側の
 // React Context（Settings / UIState / Config / VimMode）とターミナル幅を集めて渡すだけの薄いラッパー。
 // 主な呼び出し元: packages/cli/src/ui/components/Footer.tsx の Footer コンポーネント。

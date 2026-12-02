@@ -27,12 +27,23 @@ import {
 } from '../toolFormatting';
 import styles from './ToolChrome.module.css';
 
+// 【補足】このファイルの役割: シェル実行ツール（run_shell_command 等）の展開カードを描画する。
+// コマンド本文・出力（ANSI 色付き対応）・ステータス（実行中/成功/失敗/キャンセル/タイムアウト）・
+// 経過時間・詳細情報（作業ディレクトリ、終了コード、出力ファイル、PGID など）を表示する。
+// - 呼び出し元: messages/ToolGroup.tsx（シェルツールの展開表示）。
+// - rawOutput は次の 3 系統があり、ここで吸収している:
+//   (a) 文字列（旧形式の出力）
+//   (b) shell_result 形式の最終結果（utils/shell-result-display.ts の isShellResultDisplay で判定）
+//   (c) 実行中のライブ出力（shellLiveOutput.ts の parseShellLiveOutput で解析）
+// - document モード（`/export html` 等の静的トランスクリプト）ではコピー等の操作 UI を出さない。
 export function ShellToolOutput({ tool }: { tool: ACPToolCall }) {
   const { t } = useI18n();
   const documentMode = useTranscriptRenderMode() === 'document';
+  // 【補足】コマンド用と出力用で別々の「コピー済み」一時表示フラグを持つ。
   const [copied, flashCopied] = useCopiedFlash();
   const [outputCopied, flashOutputCopied] = useCopiedFlash();
   const [copyFailed, setCopyFailed] = useState(false);
+  // 【補足】クリップボードへ書き込み、成功ならチェックマーク表示、失敗なら代替メッセージを出す。
   const copy = (value: string, flash: () => void) => {
     setCopyFailed(false);
     void writeClipboardText(value)
@@ -40,6 +51,12 @@ export function ShellToolOutput({ tool }: { tool: ACPToolCall }) {
       .catch(() => setCopyFailed(true));
   };
   const raw = tool.rawOutput;
+  // 【補足】テキストとして表示する出力の決定:
+  // - rawOutput が文字列ならそのまま
+  // - type が 'shell_result' だが正式な形式（version 1 等）を満たさない古い/不完全なものは、
+  //   text フィールドがあればそれ、無ければ JSON 文字列化して表示
+  // - それ以外はツールの content からテキストを抽出（extractText）
+  // 正式な shell_result とライブ出力は text を空にし、下の result / live 側で扱う。
   const text =
     typeof raw === 'string'
       ? raw
@@ -53,13 +70,19 @@ export function ShellToolOutput({ tool }: { tool: ACPToolCall }) {
           : JSON.stringify(raw, null, 2)
         : extractText(tool) || '';
   const active = isActiveToolStatus(tool.status);
+  // 【補足】result: 実行完了後の構造化された最終結果（終了コード・ディレクトリ等を含む）。
   const result =
     !active && isShellResultDisplay(tool.rawOutput) ? tool.rawOutput : null;
+  // 【補足】実行中だけ共有タイマー（useSharedNow）で現在時刻を更新し、経過時間を毎秒再描画する。
   const now = useSharedNow(active && !documentMode);
+  // 【補足】live: 実行中かつテキスト出力が無いときのみ、ライブ出力として解析を試みる。
   const live = useMemo(
     () => (active && !text ? parseShellLiveOutput(tool.rawOutput) : null),
     [active, text, tool.rawOutput],
   );
+  // 【補足】表示セグメントの生成。ライブ出力があればそのセグメントをそのまま使う。
+  // 無ければ最終結果の output → テキスト → （実行中なら）rawOutput の JSON の順で出力文字列を選び、
+  // ANSI エスケープを含む場合は utils/ansi.ts の parseAnsi で色・太字などのスタイル付き断片に分解する。
   const segments = useMemo(() => {
     if (live) return live.segments;
     const output =
@@ -84,7 +107,12 @@ export function ShellToolOutput({ tool }: { tool: ACPToolCall }) {
     hasRecordedOutput(tool) ? 'shell.result.empty' : 'shell.result.unavailable',
   );
   const outputRef = useRef<HTMLPreElement>(null);
+  // 【補足】自動スクロール追従フラグ。ユーザーが出力欄を上にスクロールしたら false になり
+  // （onScroll で末尾から 24px 以内かを判定）、新しい出力が来ても勝手に最下部へ飛ばさない。
+  // useRef は再描画を起こさない可変値の入れ物（Java のインスタンスフィールドに近い）。
   const following = useRef(true);
+  // 【補足】useLayoutEffect は描画直後・画面反映前に同期実行されるため、スクロール位置の
+  // ちらつきを防げる。実行中かつ追従中なら出力の最下部までスクロールする。
   useLayoutEffect(() => {
     if (active && !documentMode && following.current && outputRef.current) {
       outputRef.current.scrollTop = outputRef.current.scrollHeight;
@@ -97,11 +125,16 @@ export function ShellToolOutput({ tool }: { tool: ACPToolCall }) {
       : '';
   const command =
     typeof tool.args?.command === 'string' ? tool.args.command : '';
+  // 【補足】旧形式の出力は先頭に "Command: <コマンド>" を含んでいるため、その場合は
+  // コマンド欄を別途表示すると重複する。重複を避けるためのフラグ。
   const legacyOutputRepeatsCommand =
     !active &&
     !result &&
     command !== '' &&
     output.startsWith(`Command: ${command}`);
+  // 【補足】タイムアウトはフォアグラウンド実行のコマンドにだけ意味があるため、
+  // バックグラウンド実行（is_background / run_in_background / executionMode）では表示しない。
+  // タイムアウト値は引数の timeout を優先し、無ければライブ出力が報告した timeoutMs を使う。
   const showTimeout =
     !!command &&
     !tool.args?.is_background &&
@@ -111,6 +144,8 @@ export function ShellToolOutput({ tool }: { tool: ACPToolCall }) {
     typeof tool.args?.timeout === 'number' && Number.isFinite(tool.args.timeout)
       ? tool.args.timeout
       : live?.timeoutMs;
+  // 【補足】失敗判定: ツール状態が failed、または最終結果が failed / timed_out、エラー文字列あり、
+  // シグナルで終了、のいずれか。`!!x` は値を真偽値に変換する JavaScript の慣用句。
   const failed =
     tool.status === 'failed' ||
     result?.outcome === 'failed' ||
@@ -118,6 +153,8 @@ export function ShellToolOutput({ tool }: { tool: ACPToolCall }) {
     !!result?.error ||
     !!result?.signal;
   const cancelled = tool.wasCancelled || result?.outcome === 'cancelled';
+  // 【補足】ステータスアイコン: 実行中→回転ローダー、失敗→×、終了コード 0→チェック、
+  // キャンセルや終了コード不明→アイコン無し。コンポーネント（関数）自体を変数に入れて <StatusIcon /> で描画する。
   const StatusIcon =
     active && !cancelled
       ? LoaderCircleIcon
@@ -128,6 +165,9 @@ export function ShellToolOutput({ tool }: { tool: ACPToolCall }) {
             ? CircleCheckIcon
             : null
         : null;
+  // 【補足】ステータス文言の優先順位: キャンセル > タイムアウト > 実行中（pending/running）>
+  // 非 0 終了コード付き失敗 > その他失敗 > 成功（終了コード 0）> 完了（終了コード不明）。
+  // `!= null` は null と undefined の両方を除外する（`!==` との違いに注意）。
   const status = cancelled
     ? t('shell.result.cancelled')
     : result?.outcome === 'timed_out'
@@ -148,6 +188,8 @@ export function ShellToolOutput({ tool }: { tool: ACPToolCall }) {
                   : 'shell.result.completed',
               );
 
+  // 【補足】document モードで構造化結果が無い（旧形式など）場合は、見出しと出力だけの簡素なカードにする。
+  // sanitizeControlChars は表示前に制御文字を除去する（端末制御シーケンスの混入対策）。
   if (documentMode && !result) {
     return (
       <div className={styles.expandedCard}>
@@ -165,6 +207,12 @@ export function ShellToolOutput({ tool }: { tool: ACPToolCall }) {
     );
   }
 
+  // 【補足】通常のカード構成: ヘッダー（ツール名・状態アイコン・状態文言・経過時間）→
+  // コマンド欄（コピー可）→ 出力欄（自動スクロール追従、コピー可）→ 通知（notices）→
+  // 切り詰め表示 → エラー / シグナル → 詳細（行数・バイト数・タイムアウト・ディレクトリ・
+  // 終了コード・出力ファイル・PGID）。詳細の <details> は document モードでのみ最初から開いている。
+  // PGID 欄には result.pid を表示している（シェルはプロセスグループとして起動されるため、
+  // pid がプロセスグループ ID と同じになる【推測】）。
   return (
     <div className={styles.expandedCard} data-shell-command-card>
       <div className={styles.expandedCardHeader}>

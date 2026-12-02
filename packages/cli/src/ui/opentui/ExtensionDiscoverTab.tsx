@@ -243,8 +243,8 @@ export function OpenTuiExtensionDiscoverTab(
       changeView('list');
     }
     // Install owns its own final refresh; a permission body may temporarily hide this tab.
-    // インストール処理は最後に自分で再取得する。インストール中は権限確認の表示がこのタブを
-    // 一時的に隠すことがある（そのため再マウント時に重複取得しない）。
+    // インストール処理は最後の再取得を自分で行う。権限確認の本文がこのタブを一時的に隠すことがある。
+    // 【補足】そのため mutating 中（インストール中）はここで取得しない（重複取得や競合を避けるため【推測】）。
     if (!mutating.current) void load();
   }, [
     props.manager,
@@ -485,7 +485,8 @@ export function OpenTuiExtensionDiscoverTab(
   );
   // Parent subtracts its actual status margin/wrapped text before passing this region.
   // 親コンポーネントは、この領域の高さを渡す前に実際のステータス表示の余白・折り返し行数を差し引いている。
-  // 【補足】一覧の各項目は 3 行（名前行・説明行・余白）を使うので、行数を 3 で割って表示件数を求める。
+  // 【補足】一覧の各項目は 3 行を使う前提で（filtered.length * 3）、表示可能行数を 3 で割って表示件数を求める
+  // （3 行の内訳は名前行・説明行・余白と【推測】）。
   const listChrome = {
     fixed: 8,
     runs: [

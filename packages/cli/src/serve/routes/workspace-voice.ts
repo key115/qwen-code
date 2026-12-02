@@ -75,8 +75,9 @@ type WorkspaceVoiceTranscriber = (
   input: WorkspaceVoiceTranscriptionInput,
 ) => Promise<WorkspaceVoiceTranscriptionResult>;
 
-// 【補足】設定を 1 件ずつ保存する関数の型（旧来の経路）。PersistSettings は複数件をまとめて保存する。
-// どちらか一方が deps に渡される想定で、persistSettings が優先される（persistVoiceUpdate 参照）。
+// 【補足】設定を 1 件ずつ保存する関数の型（【推測】旧来の経路）。PersistSettings は複数件をまとめて保存する。
+// server.ts からは両方とも（未注入なら undefined のまま）渡され、persistSettings があればそちらが
+// 優先される（persistVoiceUpdate 参照）。どちらも無ければ設定更新は 501。
 type PersistSetting = (
   workspace: string,
   scope: SettingScope,

@@ -51,6 +51,27 @@ import styles from './EnvironmentPanel.module.css';
 import { SourcesSection, type SourcesState } from './SourcesSection';
 import type { SessionSource } from '@qwen-code/sdk/daemon';
 
+// 【補足】このファイルの役割: セッション画面に出る「環境」パネル。次のセクションのうち
+// items に含まれるものだけを、items の並び順に関係なく下記の固定順で描画する:
+// 1. environment: Git の変更状況・ワークスペース名・ブランチ（ブランチピッカー付き）
+// 2. sources / attachments: 参照ソースと添付ファイル（./SourcesSection.tsx に委譲）
+// 3. subagents: サブエージェント一覧（色・fork タグ・状態）
+// 4. backgroundTasks: バックグラウンドタスク（シェル・モニター・ワークフロー）
+// 5. scheduledTasks: 定期実行タスク（durable＝永続 / session＝セッション限定の cron・wakeup）。
+//    一時停止・今すぐ実行・削除・停止の操作と、次回実行までのカウントダウン
+// 6. artifacts: セッションで作られた成果物ファイル
+// - 呼び出し元: App.tsx（<EnvironmentPanel ...> を描画。isTaskInProgress もヘッダーの活動ドット判定に使う）。
+// - データ取得や操作の実処理はすべて props のコールバックで親（App.tsx）に委ねる表示専用コンポーネント。
+
+// 【補足】主な props:
+// - floating: 画面上に浮かぶ表示形式か（true なら外側クリックで onDismiss）
+// - hidden: 非表示（DOM は残す）
+// - gitWorkspaceCwd / gitCwd / gitSessionId: ブランチピッカーに渡す Git 操作の対象
+// - tasks: daemon が報告するセッションのタスク一覧（agent / shell / monitor / workflow）
+// - agentTasks: 色や系譜情報を付けたエージェント一覧（無ければ tasks から agent を抽出）
+// - scheduledTaskBusyIds: 操作実行中の定期タスクのキー集合（ボタンを無効化する）
+// - focusScheduledTasksNonce: 値が変わるたびに定期タスクセクションを開いてスクロールする合図
+// - items: 表示するセクションの一覧（ホスト側のカスタマイズで変更可能）
 interface EnvironmentPanelProps {
   sources?: SourcesState;
   onOpenSource?: (source: SessionSource) => void;
@@ -94,7 +115,7 @@ interface EnvironmentPanelProps {
     task: SessionScopedScheduledTask,
   ) => Promise<boolean | void>;
   onManageAllScheduledTasks?: () => void;
-  /** Resolve an attachment to a displayable `data:` URL. */
+  /** Resolve an attachment to a displayable `data:` URL. （添付ファイルを表示可能な `data:` URL に解決する。） */
   onReadImage?: (attachmentId: string) => Promise<string>;
   onImagePreview?: (src: string, alt?: string, source?: ImageTabSource) => void;
   onAttachmentPreview?: (file: AttachmentPreviewRequest) => void;
@@ -103,6 +124,9 @@ interface EnvironmentPanelProps {
   onDismiss?: () => void;
 }
 
+// 【補足】daemon のエージェントタスク状態に、表示用の色と系譜状態（親子関係の解決結果:
+// complete / orphaned＝親が見つからない / cycle＝循環）を足した型。`&` は交差型（intersection type）で、
+// 両方のプロパティを併せ持つ型を作る（Java の継承に近いが、型の合成で表現する）。
 export type EnvironmentAgentTask = DaemonSessionAgentTaskStatus & {
   color?: string;
   lineageState?: 'complete' | 'orphaned' | 'cycle';
@@ -119,6 +143,10 @@ const DEFAULT_ENVIRONMENT_PANEL_ITEMS: readonly WebShellEnvironmentPanelItem[] =
   ];
 
 // Runtime task keys include both the scheduler scope and the wakeup/cron source.
+// 実行時のタスクキーには、スケジューラーのスコープ（durable / session）と、wakeup / cron の発生源の両方が含まれる。
+// 【注意: 実装との差異】このコメントは直下の AGENT_COLORS ではなく、import 時に scheduledTaskKey へ
+// 別名を付けた scheduledTaskRuntimeKey（定期タスクのキー生成）について述べている。位置がずれている。
+// 【補足】AGENT_COLORS: エージェントの色名 → CSS 色値の対応表。未知の色名は agentColorValue() で既定色になる。
 const AGENT_COLORS: Readonly<Record<string, string>> = {
   red: '#e5484d',
   blue: 'var(--agent-blue-500)',
@@ -130,6 +158,8 @@ const AGENT_COLORS: Readonly<Record<string, string>> = {
   cyan: '#0e9888',
 };
 
+// 【補足】タスク種別（kind）ごとの表示名とアイコン。kind による switch は判別可能なユニオン型の分岐で、
+// TypeScript が全ケースを網羅しているか検査するため default が無くてもよい。
 function taskLabel(task: DaemonSessionTaskWithWorkflowStatus): string {
   switch (task.kind) {
     case 'agent':
@@ -156,6 +186,8 @@ function taskIcon(task: DaemonSessionTaskWithWorkflowStatus) {
   }
 }
 
+// 【補足】状態から i18n キー（例: 'tasks.running'）を作る。`as const` によりリテラル型
+// `tasks.${status}` として推論され、t() のキー型チェックを通る。
 function taskStatusKey(status: DaemonSessionTaskWithWorkflowStatus['status']) {
   return `tasks.${status}` as const;
 }
@@ -163,6 +195,10 @@ function taskStatusKey(status: DaemonSessionTaskWithWorkflowStatus['status']) {
 /**
  * Statuses this panel renders with a spinner. The header's activity dot keys
  * off the same set, so the dot cannot promise a row the panel shows settled.
+ *
+ * 日本語
+ * このパネルがスピナー付きで描画する状態。ヘッダーの活動ドット（App.tsx）も同じ集合で判定するので、
+ * パネル上では落ち着いて（完了して）見える行について、ドットが「実行中」を示すことはない。
  */
 export function isTaskInProgress(
   status: DaemonSessionTaskWithWorkflowStatus['status'],
@@ -181,6 +217,8 @@ function taskStatusIcon(status: DaemonSessionTaskWithWorkflowStatus['status']) {
   return null;
 }
 
+// 【補足】fork エージェント（【推測】親の会話を引き継いで分岐したエージェント）は色ではなく "fork" タグで示し、
+// ラベル先頭の "fork:" 接頭辞を取り除いて表示する。
 function isForkAgent(task: EnvironmentAgentTask): boolean {
   return task.subagentType?.toLowerCase() === 'fork';
 }
@@ -249,6 +287,11 @@ export function EnvironmentPanel({
     );
   // Live background state only — retained workflow runs belong to history,
   // not to this session's Tasks section.
+  //
+  // 日本語
+  // 現在動いているバックグラウンド状態だけを対象にする。保持されている（過去の）ワークフロー実行は
+  // 履歴に属するもので、このセッションの「タスク」セクションには含めない。
+  // 【補足】isComposerTask（utils/composerTasks.ts）は agent と履歴のワークフローを除外する。
   const backgroundTasks = tasks.filter(isComposerTask);
   const [environmentExpanded, setEnvironmentExpanded] = useState(true);
   const [agentsExpanded, setAgentsExpanded] = useState(true);
@@ -257,6 +300,12 @@ export function EnvironmentPanel({
   const [artifactsExpanded, setArtifactsExpanded] = useState(true);
   const scheduledSectionRef = useRef<HTMLElement | null>(null);
   const scheduledSectionHeaderRef = useRef<HTMLButtonElement>(null);
+  // 【補足】定期タスクの削除・停止後のフォーカス復元のための仕組み:
+  // - scheduledTaskOpenerRefs: タスクキー → その行のボタン要素
+  // - pendingScheduledTaskFocusRef: 復元待ちの情報（削除したキー、次の行のキー、要求番号、成功確定済みか）
+  // - scheduledTaskFocusRequestRef: 要求番号の採番カウンター（古い要求の結果を無視するため）
+  // - confirmedScheduledTaskFocusRequest: 成功が確定した要求番号（state にして再描画を起こし、
+  //   一覧から行が消えた後の effect で再度復元を試みる）
   const scheduledTaskOpenerRefs = useRef(new Map<string, HTMLButtonElement>());
   const pendingScheduledTaskFocusRef = useRef<{
     removedKey: string;
@@ -270,10 +319,13 @@ export function EnvironmentPanel({
     setConfirmedScheduledTaskFocusRequest,
   ] = useState<number | null>(null);
   const lastFocusScheduledTasksNonceRef = useRef(focusScheduledTasksNonce);
+  // 【補足】セッションやワークスペースが切り替わったら、前のセッションのフォーカス復元情報を捨てる。
   useEffect(() => {
     pendingScheduledTaskFocusRef.current = null;
     scheduledTaskOpenerRefs.current.clear();
   }, [scheduledTasksOwnerSessionId, workspaceCwd]);
+  // 【補足】カウントダウンが画面に見えているときだけ共有タイマー（useSharedNow）を動かし、
+  // 不要な毎秒の再描画を避ける。
   const hasVisibleScheduledCountdown =
     !hidden &&
     items.includes('scheduledTasks') &&
@@ -286,6 +338,9 @@ export function EnvironmentPanel({
   const [sourceDialogOpen, setSourceDialogOpen] = useState(false);
   const activeBranch = branch ?? gitStatus?.branch;
 
+  // 【補足】focusScheduledTasksNonce が前回と違う値になったら（＝親から「定期タスクを見せて」と
+  // 合図されたら）セクションを展開し、画面内にスクロールする。nonce（使い捨ての番号）方式にすることで、
+  // 同じ要求を何度でも送れる。
   useEffect(() => {
     if (!focusScheduledTasksNonce) return;
     if (focusScheduledTasksNonce === lastFocusScheduledTasksNonceRef.current) {
@@ -299,6 +354,11 @@ export function EnvironmentPanel({
     }
   }, [focusScheduledTasksNonce]);
 
+  // 【補足】削除・停止した定期タスクの後にフォーカスを移す。条件:
+  // 1. 要求が成功確定済みで、最新の要求番号と一致し、対象の行が一覧から既に消えていること
+  // 2. ユーザーが既にセクション外の別要素へフォーカスを移していたら何もしない（操作を邪魔しない）
+  // 移動先の優先順位: 次の行のボタン → セクション見出し → パネル自体。
+  // フォーカスを失って body に戻ると、キーボード / スクリーンリーダー利用者が位置を見失うため。
   const restoreScheduledTaskFocus = useCallback(
     (request: number): void => {
       const pending = pendingScheduledTaskFocusRef.current;
@@ -340,6 +400,7 @@ export function EnvironmentPanel({
     if (request !== undefined) restoreScheduledTaskFocus(request);
   }, [confirmedScheduledTaskFocusRequest, restoreScheduledTaskFocus]);
 
+  // 【補足】操作前に「どの行を消し、次にどの行へフォーカスすべきか」を記録し、要求番号を返す。
   const rememberScheduledTaskFocus = (entry: SessionScheduledTask): number => {
     const removedKey = scheduledTaskKey(entry);
     const removedIndex = scheduledTasks?.findIndex(
@@ -359,6 +420,9 @@ export function EnvironmentPanel({
     return request;
   };
 
+  // 【補足】削除・停止操作をフォーカス復元付きで実行する。action の戻り値（同期でも Promise でもよい）が
+  // false なら失敗とみなして復元情報を破棄、true / undefined なら成功確定として復元を試みる。
+  // reject や同期例外も失敗扱い。
   const trackScheduledTaskFocus = (
     entry: SessionScheduledTask,
     action: () => Promise<boolean | void> | boolean | void,
@@ -378,6 +442,10 @@ export function EnvironmentPanel({
         const pending = pendingScheduledTaskFocusRef.current;
         // Void resolve-only handlers retain their established semantics;
         // explicit false and rejected promises remain unconfirmed.
+        //
+        // 日本語
+        // 何も返さない（void で resolve するだけの）ハンドラーは従来どおりの意味（成功）を保つ。
+        // 明示的な false と reject された Promise は未確定のままにする。
         if (
           (succeeded === true || succeeded === undefined) &&
           pending?.request === request &&
@@ -393,12 +461,17 @@ export function EnvironmentPanel({
     }
   };
 
+  // 【補足】ブランチピッカーの表示元（パネル・セクション・ブランチ情報）が消えたらピッカーを閉じる。
   useEffect(() => {
     if (hidden || !environmentExpanded || !gitWorkspaceCwd || !activeBranch) {
       setBranchPickerOpen(false);
     }
   }, [activeBranch, environmentExpanded, gitWorkspaceCwd, hidden]);
 
+  // 【補足】フローティング表示時、パネルの外側をポインターで押したら閉じる（onDismiss）。
+  // ただし、ブランチピッカーやソースのダイアログが開いている間（それらはポータルでパネル外に描画される）と、
+  // パネルの開閉トグルボタン（data-web-shell-environment-toggle 属性を持つ要素）を押したときは閉じない。
+  // composedPath() はイベントの経路上の全要素（Shadow DOM 越しも含む）を返す。
   useEffect(() => {
     if (
       !floating ||
@@ -432,6 +505,9 @@ export function EnvironmentPanel({
       document.removeEventListener('pointerdown', dismissOnOutsidePointerDown);
   }, [branchPickerOpen, sourceDialogOpen, floating, hidden, onDismiss]);
 
+  // 【補足】Git 状態の要約文字列の配列（進行中の操作、detached HEAD、ステージ済み・未ステージ・未追跡・
+  // 競合の件数、ahead / behind、stash 数）。値が 0 や未定義の項目は filter で除外する。
+  // filter の `(detail): detail is string =>` は型ガードで、結果の型を string[] に絞り込む。
   const gitDetails = [
     gitStatus?.operation
       ? t(`git.operation.${gitStatus.operation}`)
@@ -458,6 +534,13 @@ export function EnvironmentPanel({
       : undefined,
   ].filter((detail): detail is string => Boolean(detail));
 
+  // 【補足】描画の要点:
+  // - ワークスペース名はパスの最後の要素（/ と \ の両方で分割し Windows パスにも対応）
+  // - Git 対象とブランチがあればブランチ行をブランチピッカー（BranchPickerPopover）で包む
+  // - エージェント名が空や "agent" のときは「名前なしエージェント N」と番号で表示する
+  // - 定期タスクの scope: durable（永続、一時停止/今すぐ実行/削除が可能）、session（セッション限定。
+  //   source が wakeup なら 1 回だけの再開予約、cron なら定期。停止のみ可能）
+  // - 削除は window.confirm で確認してから実行する
   return (
     <aside
       ref={panelRef}
@@ -937,6 +1020,7 @@ export function EnvironmentPanel({
   );
 }
 
+// 【補足】成果物一覧の読み込み中に表示するスケルトン（灰色のプレースホルダー）。幅の違う 3 行を出す。
 function FileListSkeleton({ label }: { label: string }) {
   return (
     <ul

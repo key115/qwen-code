@@ -26,8 +26,8 @@ export const logoutCommand: SlashCommand = {
   },
   kind: CommandKind.BUILT_IN,
   supportedModes: ['interactive'],
-  // 【補足】サインアウト（資格情報の削除・トークン失効）の途中で ESC により中断されると状態が中途半端になるため、
-  // キャンセル不可にしている。
+  // 【補足】ESC でこのコマンドを放棄できないようにしている（canCancel: false）。
+  // 【推測】サインアウト（資格情報の削除・トークン失効）の途中で中断されると状態が中途半端になるため。
   canCancel: false,
   action: async (context) => {
     const { config } = context.services;
@@ -43,7 +43,8 @@ export const logoutCommand: SlashCommand = {
         ),
       };
     }
-    // 【補足】モデルの応答中にサインアウトすると、実行中のリクエストが資格情報を失うため、完了を待たせる。
+    // 【補足】モデルの応答中（isIdleRef が false）はサインアウトせず、完了を待つよう警告を返す。
+    // 【推測】実行中のリクエストが途中で資格情報を失うのを避けるため。
     if (!context.ui.isIdleRef.current) {
       return {
         type: 'message',
@@ -113,7 +114,7 @@ export const upgradeCommand: SlashCommand = {
         ),
       };
     }
-    // 【補足】ブラウザ起動が抑止されている環境（SSH 接続中など）では開かず、URL を表示するだけにする。
+    // 【補足】ブラウザ起動が抑止されている場合（環境変数 NO_BROWSER の指定や SSH 接続中など）は開かず、URL を表示するだけにする。
     const url = getQwenSubscriptionPlansUrl('cli');
     if (!context.services.config?.isBrowserLaunchSuppressed()) {
       try {
@@ -135,9 +136,9 @@ export const upgradeCommand: SlashCommand = {
 };
 
 // 【補足】Qwen サブスクリプションでサインイン済みでなければ、/logout と /upgrade をコマンド一覧から除く。
-// 判定はコマンド名ではなく action 関数の参照の同一性で行う（別名や改名に影響されないため）。
+// 判定はコマンド名ではなく action 関数の参照の同一性で行う（【推測】別名や改名に影響されないため）。
 // signedIn はデフォルト引数で、呼び出し時に毎回サインイン状態を確認する（テストでは差し替え可能）。
-// 除外した場合は Object.freeze() で変更不可の配列にして返す（引数の型 readonly SlashCommand[] に合わせる）。
+// 除外した場合は Object.freeze() で変更不可の配列にして返す（戻り値の型は readonly SlashCommand[]）。
 export function filterSubscriptionCommands(
   commands: readonly SlashCommand[],
   authType: AuthType | undefined,

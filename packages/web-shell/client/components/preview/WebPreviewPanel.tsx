@@ -1,3 +1,8 @@
+// 【補足】このファイルの役割: 任意の URL（主にローカルで起動した開発サーバー）を Web Shell 内でライブ表示する
+// 「Web プレビュー」パネル。アドレス入力欄、再読み込み、デスクトップ/モバイル表示幅の切り替え、外部ブラウザで開くボタンを持つ。
+// - artifacts/ArtifactPanel.tsx から描画され、状態（WebPreviewState）は親が保持する（制御コンポーネント）。
+// - URL の検証と iframe 用ラッパー HTML の生成は web-preview.ts（parseWebPreviewUrl / webPreviewDocument）に委譲。
+// - 保存済みスナップショットの表示は SavedWebPreview.tsx 側の担当。
 import { useEffect, useState } from 'react';
 import {
   ArrowUpRightIcon,
@@ -25,17 +30,29 @@ export function WebPreviewPanel({
   onChange: (state: WebPreviewState) => void;
 }) {
   const { t } = useI18n();
+  // 【補足】baseUrl はデーモンの URL。Web Shell 自身（window.location.href）と合わせて
+  // 「プレビューに読み込ませてはいけない origin」として parseWebPreviewUrl に渡す。
   const { baseUrl } = useWorkspace();
   const openExternal = useExternalLinkOpener();
+  // 【補足】address: 入力欄の編集中の文字列（確定前）。invalid: 送信時の検証失敗フラグ。
+  // revision: iframe の key に含め、増やすと iframe を作り直して再読み込みする。
   const [address, setAddress] = useState(state.url);
   const [invalid, setInvalid] = useState(false);
   const [revision, setRevision] = useState(0);
+  // 【補足】親から渡された確定済み URL を毎回検証する。不正なら undefined となり iframe は表示しない。
   const url = parseWebPreviewUrl(state.url, window.location.href, baseUrl);
+  // 【補足】親側で URL が変わった（別の場所から開かれた等）ら入力欄を同期し、エラー表示を消す。
   useEffect(() => {
     setAddress(state.url);
     setInvalid(false);
   }, [state.url]);
 
+  // 【補足】描画構成:
+  // 1. フォーム送信時（Enter / 開くボタン）に入力を検証し、OK なら正規化した href を親へ onChange で通知。
+  //    event.preventDefault() でブラウザ標準のフォーム送信（ページ遷移）を止める。
+  // 2. ツールバー: 再読み込み、表示幅切り替え（`as const` で配列要素をリテラル型 'desktop' | 'mobile' に固定）、
+  //    外部ブラウザで開くリンク（useExternalLinkOpener でデスクトップアプリ等の環境差を吸収）。
+  // 3. 本体: 有効な URL があれば webPreviewDocument() のラッパー HTML を srcDoc に入れた iframe、無ければ空状態。
   return (
     <section
       className="flex h-full min-h-0 flex-col gap-3 bg-background text-foreground"

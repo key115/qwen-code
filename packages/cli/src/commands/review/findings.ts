@@ -1234,7 +1234,8 @@ export function validateOutcomes(raw: unknown): OutcomeEntry[] {
  * どちらの方向もエラーであり、どちらも杓子定規ではない。**説明されていない**指摘は修正担当が素通りしたもので、読み手は短くなった
  * リストを見るだけで、何が抜け落ちたかを知る手段がない。**未知の** ID はこのレビューが出していない指摘についての報告であり、
  * 台帳が別のリストに対して作られたことを意味する。それをマージすると誤った行に結果が付いてしまう。
- * 【補足】検査順: 未知 ID → 重複 → 欠落。すべて通過したら各指摘に outcome（と note があれば outcomeNote）を付けて返す。
+ * 【補足】検査順: 台帳を走査しながら重複 ID を見つけた時点で即エラー → 走査後に未知 ID をまとめてエラー → 欠落した指摘をエラー。
+ * すべて通過したら各指摘に outcome（と note があれば outcomeNote）を付けて返す。
  */
 export function applyOutcomes(
   findings: readonly Finding[],

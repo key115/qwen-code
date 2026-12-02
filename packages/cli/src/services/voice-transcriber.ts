@@ -451,7 +451,7 @@ async function defaultLookupHost(
 //    即座に抜ける。リスナーは finally で必ず解除する（メモリリーク防止）。
 // 4. DNS 解決に失敗した場合は安全性を確認できないので拒否（フェイルクローズ）。
 // 【注意】検査後の実際の接続時に別の IP へ解決される（DNS リバインディング）余地は残る（上の英語コメント参照）。
-// 呼び出し元: transcribeVoiceAudio()、ui/hooks/use-prompt-voice-input.ts（ストリーミング接続前）。
+// 呼び出し元: transcribeVoiceAudio()、ui/hooks/use-prompt-voice-input.ts と serve/voice/voice-ws.ts（ストリーミング接続前）。
 export async function assertVoiceBaseUrlNetworkAllowed(
   voiceConfig: VoiceTranscriptionConfig,
   lookupHost?: VoiceHostLookup,
@@ -663,8 +663,8 @@ export function isStreamingVoiceModel(model: string): boolean {
 
 /** Build a streaming (WebSocket) config from the configured voice provider. （設定済みの音声プロバイダーからストリーミング（WebSocket）用の設定を組み立てる。） */
 // 【補足】基本の検証は resolveVoiceTranscriptionConfig() を再利用し、言語コードと
-// （qwen-asr-realtime の場合のみ）キーターム文字列を追加する。DashScope タスク方式には
-// キータームを渡さない【推測】（プロトコルが corpus_text を同じ形で受け付けないため）。
+// （qwen-asr-realtime の場合のみ）キーターム文字列を追加する。DashScope タスク方式にはキータームを渡さない
+// （理由は【推測】で、タスク方式のプロトコルにはキータームを同じ形で渡す欄がないため）。
 export function resolveVoiceStreamConfig(
   args: ResolveVoiceTranscriptionConfigArgs,
 ): ResolvedVoiceStreamConfig {
@@ -996,7 +996,8 @@ async function transcribeViaQwenAsr(
 // 【補足】バッチ方式の文字起こしの公開エントリポイント。
 // 設定解決・検証 → ネットワーク安全性の検査（DNS 含む）→ 言語・キーターム準備 → 方式ごとに分岐。
 // リアルタイム方式のモデルはここでは扱えないためエラーにする（呼び出し側がストリーミング経路を使う）。
-// 呼び出し元: ui/hooks/use-prompt-voice-input.ts、services/voice-service.ts の transcribeWorkspaceVoiceAudio()。
+// 呼び出し元: ui/hooks/use-prompt-voice-input.ts、services/voice-service.ts の transcribeWorkspaceVoiceAudio()、
+// serve/voice/voice-ws.ts、acp-integration/session/Session.ts。
 export async function transcribeVoiceAudio(
   audio: RecordedVoiceAudio,
   args: TranscribeVoiceAudioArgs,

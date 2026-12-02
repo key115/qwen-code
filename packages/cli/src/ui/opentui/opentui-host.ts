@@ -42,7 +42,11 @@
  *
  * 【補足】このファイルの役割: OpenTuiAppHost クラスを提供する。
  * packages/cli/src/ui/opentui/opentui-app-shell.tsx で `new OpenTuiAppHost({...})` として
- * 1 回生成され、commands-dispatch.ts の createOpenTuiSlashDispatcher() に渡される。
+ * 1 回生成され、同ファイルの useEffect 内で `new OpenTuiSlashDispatcher(host, ...)`
+ * （commands-dispatch.ts）に渡される。
+ * 【注意: 実装との差異】下の英語 JSDoc は `createOpenTuiSlashDispatcher` に渡すと書いているが、
+ * 現在 app-shell はこの関数を呼ばず、OpenTuiSlashDispatcher を直接 new している
+ * （grep した限り createOpenTuiSlashDispatcher の呼び出し元は存在しない）。
  * ink 版では React フック useHistoryManager（../hooks/useHistoryManager.ts）が担う履歴管理を、
  * ここではクラスのフィールド + 変更通知（notify → useSyncExternalStore）で再現している。
  * Java でいえば「Observable なモデルオブジェクト」に近い。

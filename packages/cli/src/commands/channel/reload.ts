@@ -67,7 +67,8 @@ function resolveDaemonUrl(flag: string | undefined): string {
   return flag || process.env[QWEN_DAEMON_URL_ENV] || DEFAULT_DAEMON_URL;
 }
 
-// 【補足】認証トークンの優先順: --token → QWEN_SERVER_TOKEN 系の環境変数 → 旧来の QWEN_DAEMON_TOKEN 系【推測】。
+// 【補足】認証トークンの優先順: --token → 環境変数 QWEN_SERVER_TOKEN（qwen serve のサーバートークン）→
+// QWEN_DAEMON_TOKEN（serve がチャネルワーカーに渡すトークン。serve/channel-worker-env.ts で定義）。
 // こちらは ?? なので、空文字列の指定も「明示的な値」として採用される。
 function resolveToken(flag: string | undefined): string | undefined {
   return (

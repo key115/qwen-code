@@ -24,8 +24,9 @@
 
 // 【補足】このファイルの役割: `/theme` コマンドのテーマ選択ダイアログ（OpenTUI 版）。
 // 左列にテーマ一覧（useDialogSelect + DialogSelect）、右列にプレビュー（OpenTUI の <code>/<diff> 要素で
-// シンタックスハイライト）を並べる。ハイライト移動のたびに onHighlight で呼び出し元にテーマ名を通知し、
-// 呼び出し元（opentui-dialog-mount.tsx）が一時的にテーマを適用してプレビューする。
+// シンタックスハイライト）を並べる。ハイライト移動のたびに onHighlight で呼び出し元にテーマ名を通知するが、
+// 現在の呼び出し元（opentui-dialog-mount.tsx）は空関数を渡しており、プレビューの配色は theme.ts の
+// SYNTAX 固定（ハイライト中のテーマは反映されない）。Enter 後の適用は mount 側の applyThemeSelection が行う。
 // Enter で onSelect(テーマ名, スコープ) を呼び、Esc は onSelect(undefined, スコープ) でキャンセルを伝える。
 // buildThemeItems / computeThemePreviewLayout は export されており、単体テスト（dialogs-theme.test.ts）で検証される。
 
@@ -232,7 +233,7 @@ export function computeThemePreviewLayout(
 }
 
 // 【補足】onSelect の themeName が undefined のときはキャンセル（Esc）を意味する。
-// onHighlight はプレビューのため、ハイライト移動のたびに呼ばれる。
+// onHighlight はハイライト移動のたびに呼ばれる（ink 版ではプレビュー用。opentui-dialog-mount.tsx は現状空関数を渡す）。
 export interface OpenTuiThemeDialogProps {
   onSelect: (themeName: string | undefined, scope: SettingScope) => void;
   onHighlight: (themeName: string | undefined) => void;

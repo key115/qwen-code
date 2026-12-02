@@ -227,11 +227,12 @@ async function listTextAction(context: CommandContext, _args: string) {
 }
 
 // 【補足】install の action。手順:
-// 1. 対話モード以外は拒否。ExtensionManager が使えない環境（instanceof で判定）では何もしない。
+// 1. 対話モード以外は拒否。ExtensionManager が使えない環境（instanceof で判定）ではデバッグログを出して終える。
 // 2. parseInstallSource() でソース文字列（git URL / ローカルパスなど）をインストール情報に変換する。
 // 3. installExtension() でインストールし、成功したら reloadCommands() でスラッシュコマンド一覧を再読み込みする
 //    （拡張が追加するコマンドを使えるようにするため）。
-// 4. 「インストールは完了したが再読み込みで警告が出た」エラーは warning として扱い、コマンドの再読み込みは行う。
+// 4. 「インストールは確定したが拡張の再読み込みに失敗した」エラー（isExtensionCommittedWithWarningsError）は
+//    warning として表示し、コマンドの再読み込みは行う。
 // URL に含まれる認証情報（https://user:token@host/... など）は redactUrlCredentials() で伏せ字にしてから表示する。
 async function installAction(context: CommandContext, args: string) {
   const mode = context.executionMode ?? 'interactive';
@@ -319,9 +320,9 @@ async function installAction(context: CommandContext, args: string) {
 
 // 【補足】拡張名の補完候補を返す。呼び出されたサブコマンド名（context.invocation?.name）に応じて絞り込む:
 // enable なら無効な拡張だけ、disable/restart なら有効な拡張だけ。uninstall/detail 以外では `--all` も候補に加える。
-// 【補足】このファイル内のサブコマンドは enable/disable などを持たず、これら 3 つの補完関数
-// （completeExtensions / completeExtensionsAndScopes / completeExtensionsExplore のうち前 2 つ）は
-// リポジトリ内のどこからも参照されていない（explore だけは exploreExtensionsCommand.completion で使用）。
+// 【補足】このファイル内のサブコマンドは enable/disable などを持たない。completeExtensions と
+// completeExtensionsAndScopes は export されているが、後者が前者を呼ぶ以外にリポジトリ内（テスト含む）からの
+// 参照は見当たらない。completeExtensionsExplore だけは exploreExtensionsCommand.completion で使われている。
 export async function completeExtensions(
   context: CommandContext,
   partialArg: string,

@@ -26,8 +26,8 @@ import {
 // （functionResponse）を安全に紐付けて LLM 履歴へ追加するためのヘルパー群。
 // - packages/cli/src/ui/commands/restoreCommand.ts が createRestoreToolResponseBinding() で
 //   「どの呼び出しに応答を返すか」を束縛（binding）として作る。
-// - packages/cli/src/ui/hooks/use-llm-stream.ts がツール実行完了時に completeRestoreToolResponse()
-//   を呼び、束縛がまだ有効（履歴・セッションが変わっていない）な場合だけ応答を追加する。
+// - packages/cli/src/ui/hooks/use-llm-stream.ts（および opentui/live-session.ts）がツール実行完了時に
+//   completeRestoreToolResponse() を呼び、束縛がまだ有効（履歴・セッションが変わっていない）な場合だけ応答を追加する。
 // 履歴が途中で差し替わった・別セッションに切り替わった等の競合状態では何もせず false を返し、
 // 呼び出し ID の対応が崩れた不正な履歴を作らないことが主目的。
 
@@ -51,8 +51,9 @@ export interface RestoreToolResponseCompletion {
 }
 
 // 【補足】「復元後に返すツール応答」と「束縛した時点の履歴状態」の組。
-// - completionStarted: 二重完了を防ぐフラグ（唯一の可変フィールド群の 1 つ）。
-// - executionCallId: 実際に実行したツール呼び出しの ID（判明していれば ID で照合する）。
+// - completionStarted: 二重完了を防ぐフラグ（readonly でない数少ない可変フィールドの 1 つ）。
+// - executionCallId: 実際に実行したツール呼び出しの ID（後から設定される可変フィールド。
+//   設定済みなら ID で照合し、未設定なら executionFingerprint で照合する）。
 // - revision / tail / length: 束縛時点の履歴の差し替え回数・末尾エントリ・長さ。
 //   これらが変わっていたら履歴が動いたとみなし、応答を追加しない。
 // - callId / name / args / fingerprint: 応答先となる元の functionCall の識別情報。
@@ -86,10 +87,10 @@ const fingerprint = (name: string, args: unknown) =>
 // 手順:
 // 1. 末尾が model 発話なら、その parts から functionCall を全て取り出す（無ければ undefined を返す）。
 // 2. ツール名（正規化後）が一致するものに絞り、originalCallId があれば ID でさらに絞る。
-// 3. ちょうど 1 件かつ ID・名前を持たなければ例外。
+// 3. 候補がちょうど 1 件でない、または ID・名前を持たない場合は例外。
 // 4. その ID が履歴全体で 1 回だけ現れ、まだ functionResponse と対になっていないことを確認。
 // 戻り値は callId / name / args（structuredClone でディープコピー）/ promptId。
-// restoreCommand.ts からは間接的に（createRestoreToolResponseBinding 経由で）呼ばれる。
+// restoreCommand.ts から直接呼ばれるほか、createRestoreToolResponseBinding() の内部でも使われる。
 export function selectRestoreCheckpointCall(
   history: readonly Content[],
   toolName: string,
@@ -221,7 +222,7 @@ export function isRestoreToolResponseBindingCurrent(
 //    変わり得るので、完了後に再度有効性を確認）。
 // 5. functionResponse の id/name を元の呼び出しのものに付け替えた user ロールの Content を作り、
 //    promptId を付与して client.addHistory() で履歴に追加し true を返す。
-// use-llm-stream.ts のツール完了処理から呼ばれる。
+// use-llm-stream.ts と opentui/live-session.ts のツール完了処理から呼ばれる。
 export async function completeRestoreToolResponse(
   binding: RestoreToolResponseBinding,
   execution: Pick<ToolCallRequestInfo, 'callId' | 'name' | 'args'>,
@@ -298,8 +299,8 @@ export async function completeRestoreToolResponse(
   markApiHistoryPrompt(content, binding.promptId);
   // addHistory appends synchronously, before its Promise is returned.
   // addHistory は Promise を返す前に同期的に履歴へ追加する。
-  // 【補足】つまり await の完了を待つ前の時点で履歴には反映済みで、他の処理との競合で
-  // 追加順が入れ替わる心配がない。
+  // 【補足】つまり await の完了を待つ前の時点で履歴には反映済み。【推測】直前の有効性チェックと
+  // 追加の間に他の処理が割り込む余地をなくす意図。
   await client.addHistory(content);
   return true;
 }

@@ -25,13 +25,6 @@ const PASTED_IMAGE_EXTENSIONS = /\.(png|jpe?g|gif|webp|bmp)$/i;
  * split on newlines and on spaces that precede an absolute path (spaces inside
  * a path are shell-escaped), then normalize each token.
  *
- * @returns `imagePaths` (normalized tokens with an image extension) and
- *   `allImages` (true only when every token is such a path), so the caller can
- *   promote a pure image-path paste without swallowing mixed text.
- *   （`imagePaths` は画像の拡張子を持つ正規化済みトークン、`allImages` はすべてのトークンが
- *   そうしたパスのときだけ true。これにより呼び出し側は、画像パスだけの貼り付けを添付に昇格させつつ、
- *   テキストが混ざった貼り付けを飲み込まずに済む）
- *
  * 日本語
  * ペーストされたテキストのかたまりを、画像ファイルのパスかどうかで分類する。
  *
@@ -43,6 +36,13 @@ const PASTED_IMAGE_EXTENSIONS = /\.(png|jpe?g|gif|webp|bmp)$/i;
  * 【補足】例: `@/tmp/a.png /tmp/b\ c.jpg` → imagePaths=['/tmp/a.png', '/tmp/b c.jpg']、allImages=true。
  * `see /tmp/a.png` → 'see' が画像でないので allImages=false（imagePaths は ['/tmp/a.png']）。
  * 【補足】ファイルの存在確認（stat）はここでは行わず、呼び出し側で行う。
+ *
+ * @returns `imagePaths` (normalized tokens with an image extension) and
+ *   `allImages` (true only when every token is such a path), so the caller can
+ *   promote a pure image-path paste without swallowing mixed text.
+ *   （`imagePaths` は画像の拡張子を持つ正規化済みトークン、`allImages` はすべてのトークンが
+ *   そうしたパスのときだけ true。これにより呼び出し側は、画像パスだけの貼り付けを添付に昇格させつつ、
+ *   テキストが混ざった貼り付けを飲み込まずに済む）
  */
 export function classifyPastedImagePaths(pasted: string): {
   imagePaths: string[];

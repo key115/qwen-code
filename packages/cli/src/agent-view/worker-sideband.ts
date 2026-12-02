@@ -238,8 +238,8 @@ export async function reportAgentViewWorkerState(
     // a deleted cwd, unlike process.cwd(), which throws ENOENT.
     //
     // 日本語
-    // activeCwd は readAgentViewWorkerSidebandEnv で確保され、作業ディレクトリを削除しても参照できる。
-    // この場合、process.cwd() は ENOENT を投げる。
+    // activeCwd は readAgentViewWorkerSidebandEnv が存在を保証しており、作業ディレクトリが削除されても値が残る。
+    // process.cwd() はその場合 ENOENT を投げるので、こちらを使う。
     cwd: report.cwd ?? sideband.activeCwd,
   } as const;
   const key = JSON.stringify(event);

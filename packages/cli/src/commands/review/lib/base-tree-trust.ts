@@ -56,8 +56,9 @@
 // 【補足】用語: 「ベースツリー」= PR のマージベースをチェックアウトしてビルドした比較用ツリーで、A/B 比較
 // （変更前後で同じ手順を実行して挙動差を見る）の変更前側として使う。「フェンス」= 既存のビルド済みツリーを
 // 再利用してよいかの判定。主な呼び出し元:
-//   - packages/cli/src/commands/review/base-tree.ts（establishTrust / recordBuiltTree / builtTreeRecord / runIdentity など）
-//   - packages/cli/src/commands/review/cleanup.ts（releaseBaseTreeLock / dropBuiltTree など）
+//   - packages/cli/src/commands/review/base-tree.ts（establishTrust / recordBuiltTree / builtTreeRecord / dropBuiltTree / runIdentity など）
+//   - packages/cli/src/commands/review/cleanup.ts（baseTreeLockPath / releaseBaseTreeLock）
+// リース（runIdentity が読む識別情報）は packages/cli/src/services/review-worktree-lease.ts が書く。
 
 import { createHash, randomBytes } from 'node:crypto';
 import {
@@ -570,7 +571,7 @@ function sleepSync(ms: number): void {
  * What an unreadable trust file actually is — see the heal arm of
  * `establishTrust`. Throws on any errno other than ENOENT.
  * （読めない信頼ファイルが実際には何なのか。`establishTrust` の修復の分岐を参照。ENOENT 以外の errno では例外を投げる）
- * 【補足】'torn' = 壊れている（空・解析不能・非通常ファイル）、'foreign' = 解析はできるが別世代の形式。
+ * 【補足】'torn' = 壊れている（空・解析不能・非通常ファイル、または既に消えている）、'foreign' = 解析はできるが別世代の形式。
  */
 function classifyUnreadableTrust(path: string): 'torn' | 'foreign' {
   let isFile: boolean;

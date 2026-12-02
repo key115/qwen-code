@@ -118,12 +118,30 @@ export const DefaultAppLayout: React.FC = () => {
     }
   }, [activeView, refreshStatic]);
 
+  // 【補足】以下の JSX 内にある英語コメント（{/* ... */}）の訳:
+  // - Agent view: エージェントビュー — チャット履歴 + エージェント専用の入力欄。
+  // - Main view: メインビュー — 会話履歴 + メイン入力欄 / ダイアログ。
+  // - LiveAgentPanel: 実行中サブエージェントを常時表示する一覧で、入力フッターの下に固定される
+  //   （Claude Code の CoordinatorAgentStatus の位置にならう）。ダイアログ（認証 / 権限確認 /
+  //   バックグラウンドタスク等）が開いている間は隠し、モーダル表示とライブ一覧が競合しないようにする。
+  //   一覧が空の場合はパネル自身が隠れる。
+  //   パネルは `mainControlsRef` の内側に描画されるので、その行数が `AppContainer` の
+  //   `controlsHeight` を求める useLayoutEffect 内の `measureElement` で計測される。これにより
+  //   `availableTerminalHeight` からパネルの占有分が差し引かれ、MainContent の保留中履歴項目と
+  //   画面領域を奪い合わなくなる。（修正前はパネルが ref の外に描画され、長い Read/Bash 出力で
+  //   入力欄とパネルが画面外に押し出されていた — ライブ段階でのインライン枠を抑止した
+  //   PR #3768 に対する退行。）
+  //   パネルは `mainAreaWidth` ではなく `terminalWidth` を使う — `mainAreaWidth` は 100 列で
+  //   頭打ちになっており（ソフト折り返しが重要な markdown / コードブロック向け）、ライブ進捗行には
+  //   折り返す内容がないので、パネルは端末の全幅を使いたい。
+  // - Tab bar: タブバー — インプロセスのエージェントが存在し、入力が有効な間は表示する。
+  // - Right-click context menu: 右クリックのコンテキストメニュー — 絶対配置のオーバーレイで、
+  //   会話履歴の上に描かれるよう最後に配置する。閉じている間は何も描画しない。
   return (
     <Box flexDirection="column" width={terminalWidth}>
       {isAgentTab ? (
         <>
-          {/* Agent view: chat history + agent-specific composer
-              （エージェントビュー: チャット履歴 + エージェント専用の入力欄） */}
+          {/* Agent view: chat history + agent-specific composer */}
           <AgentChatView agentId={activeView} />
           <Box flexDirection="column" ref={uiState.mainControlsRef}>
             {!uiState.dialogsVisible && uiState.updateInfo && (
@@ -135,8 +153,7 @@ export const DefaultAppLayout: React.FC = () => {
         </>
       ) : (
         <ScrollContext.Provider value={scrollActions}>
-          {/* Main view: conversation history + main composer / dialogs
-              （メインビュー: 会話履歴 + メイン入力欄 / ダイアログ） */}
+          {/* Main view: conversation history + main composer / dialogs */}
           <MainContent
             footerRef={footerRef}
             scrollActionsRef={scrollActionsRef}
@@ -204,22 +221,6 @@ export const DefaultAppLayout: React.FC = () => {
               for markdown / code blocks where soft-wrap matters);
               live progress lines have nothing to soft-wrap, so the
               panel wants the full terminal width.
-
-              （LiveAgentPanel — 実行中サブエージェントを常時表示する一覧で、入力フッターの
-              下に固定される（Claude Code の CoordinatorAgentStatus の位置にならう）。
-              ダイアログ（認証 / 権限確認 / バックグラウンドタスク等）が開いている間は隠し、
-              モーダル表示とライブ一覧が競合しないようにする。一覧が空の場合はパネル自身が隠れる。
-
-              パネルは `mainControlsRef` の内側に描画されるので、その行数が `AppContainer` の
-              `controlsHeight` を求める useLayoutEffect 内の `measureElement` で計測される。
-              これにより `availableTerminalHeight` からパネルの占有分が差し引かれ、MainContent の
-              保留中履歴項目と画面領域を奪い合わなくなる。（修正前はパネルが ref の外に描画され、
-              長い Read/Bash 出力で入力欄とパネルが画面外に押し出されていた — ライブ段階での
-              インライン枠を抑止した PR #3768 に対する退行。）
-
-              パネルは `mainAreaWidth` ではなく `terminalWidth` を使う — `mainAreaWidth` は
-              100 列で頭打ちになっており（ソフト折り返しが重要な markdown / コードブロック向け）、
-              ライブ進捗行には折り返す内容がないので、パネルは端末の全幅を使いたい。）
             */}
             {!uiState.dialogsVisible && (
               <LiveAgentPanel
@@ -235,14 +236,11 @@ export const DefaultAppLayout: React.FC = () => {
         </ScrollContext.Provider>
       )}
 
-      {/* Tab bar: visible whenever in-process agents exist and input is active
-          （タブバー: インプロセスのエージェントが存在し、入力が有効な間は表示する） */}
+      {/* Tab bar: visible whenever in-process agents exist and input is active */}
       {hasAgents && !uiState.dialogsVisible && <AgentTabBar />}
 
       {/* Right-click context menu: absolutely-positioned overlay, drawn last
-          so it paints over the transcript. Renders nothing while closed.
-          （右クリックのコンテキストメニュー: 絶対配置のオーバーレイで、会話履歴の上に
-          描かれるよう最後に配置する。閉じている間は何も描画しない。） */}
+          so it paints over the transcript. Renders nothing while closed. */}
       <ContextMenuOverlay />
     </Box>
   );

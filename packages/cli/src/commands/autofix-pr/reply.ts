@@ -876,8 +876,8 @@ function replyLocked(
   for (const key of new Set(plan.handledChecks)) {
     // Not a key at all — a gate key, a check name — would otherwise pass for
     // one of another head and be dropped while the round counts it handled.
-    // gate 用のキーやチェック名など、そもそも要求された形式のキーでない値を区別する。
-    // 別の先端用のキーと取り違えて落とすと、その周期は実際には扱っていない項目を対応済みにしてしまう。
+    // gate 用のキーやチェック名など、そもそもキーの形式でない値はここで拒否する。
+    // そうしないと別の先端のキーと同じ扱いで黙って捨てられ、周期側は対応済みのつもりなのに何も記録されない。
     if (keyHead(key) === null) {
       throw new AutofixPrRefusal(
         'plan_invalid',
@@ -921,7 +921,7 @@ function replyLocked(
   // 先端ごとに新しいものを後ろにして保持する。
   // 後の周期は新しいイベントだけに対応するので、以前に人へ委ねた項目は監視終了まで一覧に残す。
   // 何か投稿する前に記録する。
-  // 返信が PR に届くとすぐコメントが対応済みになり、その後の失敗を処理する周期では再び見えなくなるため。
+  // 返信が PR に届くとすぐそのコメントは対応済みになるので、後続処理が失敗した後の周期ではそれらのコメントが再び現れないため。
   const now = new Date().toISOString();
   const freshNeedsHuman = [...new Set(plan.needsHuman)].filter(
     (text) =>

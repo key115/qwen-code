@@ -271,8 +271,8 @@ export async function rewindSession(
       userItem.type === 'user' ? userItem.text : '',
     );
 
-    // 【補足】ディスク上の記録も巻き戻す。ファイル復元に失敗した場合はスナップショット一覧を
-    // 書き換えない（undefined を渡す）。`?.` はオプショナルチェーンで、null/undefined なら呼ばない。
+    // 【補足】ディスク上の記録も巻き戻す。ファイル復元に失敗した場合は残すスナップショット一覧を
+    // 渡さない（undefined）。【推測】失敗時に不正確なチェックポイント一覧を記録しないため。`?.` はオプショナルチェーンで、null/undefined なら呼ばない。
     recordingService?.rewindRecording(
       recordingTurnIndex,
       { truncatedCount: removedCount ?? effectiveLength - truncatedUi.length },

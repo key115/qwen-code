@@ -725,7 +725,8 @@ export function OpenTuiMcpDialog(props: OpenTuiMcpDialogProps) {
   // 行予算から差し引くので枠は領域に収まり、しかも一覧側に最低 1 行が残るときだけ確保する —
   // 予算がちょうど 2 行のときにヒントを出すと一覧が 0 行になり、ヘッダーはサーバー数を数えているのに
   // 1 台も描かれず、行を対象とするキーがすべて拒否されてしまう。
-  // 【補足】ヒントは「切断中・有効・承認待ちでない」サーバーが 1 つでもあるときに出す。
+  // 【補足】ヒントは「切断中・有効・承認待ちでない」サーバーが 1 つでもあり、かつ行予算が無制限（undefined）
+  // または 3 行以上（ヒント 2 行 + 一覧 1 行）あるときだけ出す。
   const debugHintRows =
     servers.some(
       (s) => s.status === 'disconnected' && !s.isDisabled && !s.approvalState,

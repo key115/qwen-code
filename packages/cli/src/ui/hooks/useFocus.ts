@@ -8,7 +8,8 @@
 // 端末のフォーカス通知モード（DEC private mode 1004）を有効にすると、フォーカスの出入りで
 // 端末が ESC [ I / ESC [ O を stdin に送ってくるので、それを読み取って isFocused を更新する。
 // 主な呼び出し元: ui/AppContainer.tsx（非フォーカス時の通知などに利用）、ui/contexts/KeypressContext.tsx
-// （FOCUS_IN/FOCUS_OUT 定数をキー入力として扱わないために参照）、ui/opentui/focus-tracking.ts。
+// （FOCUS_IN/FOCUS_OUT 定数をキー入力として扱わないために参照）。OpenTUI 版の ui/opentui/focus-tracking.ts は
+// 同じエスケープシーケンスを独自に定義している。
 // ink の useStdin / useStdout は Ink（React で CLI を描画するライブラリ）が管理する入出力ストリームを返す。
 import { useStdin, useStdout } from 'ink';
 import { useEffect, useState } from 'react';

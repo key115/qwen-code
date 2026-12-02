@@ -1163,8 +1163,9 @@ function runCaptureLocal(args: CaptureLocalArgs): void {
   // 同じ答えでなければならず、2 回読んでいた頃は不変条件（「書き込まれた候補の `lastModelId` は
   // 決して空でない」）が構造的にではなく偶然に成り立っていた。`fetch-pr` も同じ理由でラウンド開始時に
   // サンプリングしている。
-  // 【補足】roundModelIdFrom は環境変数からランタイムが公開したモデル識別子
-  // （`<model>@<authType+baseUrl のダイジェスト>`）を読む。
+  // 【補足】roundModelIdFrom（./lib/round-model.ts）は環境変数 QWEN_CODE_MODEL_IDENTITY から
+  // ランタイムが公開したモデル識別子（`<model>@<authType+baseUrl のダイジェスト>`）を読み、
+  // それが空なら素のモデル ID（QWEN_CODE_MODEL）にフォールバックする。両方空なら ''。
   const roundModelId = roundModelIdFrom(process.env);
   const candidate: LocalCacheCandidate = {
     v: 1,

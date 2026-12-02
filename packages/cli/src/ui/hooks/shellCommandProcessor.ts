@@ -131,7 +131,8 @@ export const useShellCommandProcessor = (
 
       // On non-windows, wrap the command to capture the final working directory.
       // Windows 以外では、最終的な作業ディレクトリを取得するためにコマンドをラップする。
-      // 【補足】サンドボックス実行時はホスト側の一時ファイルに書けないため対象外。
+      // 【補足】シェル実行サンドボックス（getShellExecutionSandbox）有効時はラップしない。
+      // 【推測】サンドボックス内からホスト側の一時ファイルへ書けない可能性があるため。
       // 取得した pwd は「cd しても次のコマンドには引き継がれない」警告の表示に使う（後半参照）。
       if (!isWindows && !config.getShellExecutionSandbox?.()) {
         let command = rawQuery.trim();
@@ -319,7 +320,7 @@ export const useShellCommandProcessor = (
 
           debugLogger.debug(terminalHeight, terminalWidth);
 
-          // 【補足】PTY で実行された場合は pid を記録し、ツール表示に ptyId を付ける
+          // 【補足】プロセス ID（pid）が得られた場合は記録し、ツール表示に ptyId として付ける
           // （UI がこの ptyId を見て、キー入力を PTY に転送する入力欄を表示する）。
           executionPid = pid;
           if (pid) {

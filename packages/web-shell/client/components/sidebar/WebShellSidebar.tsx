@@ -1,3 +1,13 @@
+// 【補足】このファイルの役割: Web Shell（ブラウザ版 Qwen Code UI）の左サイドバー全体を描画する
+// React コンポーネント `WebShellSidebar` と、その周辺の小さな部品・型・既定値を定義する。
+// - 上部: ブランドロゴ、主要ナビ（新規セッション / Agents / Plugins / Channels / 定期タスク等）
+// - 中央: ワークスペース（作業ディレクトリ）ごとのセッション一覧。ピン留め・グループ・色分け・
+//   アーカイブ・検索・複数選択削除・ドラッグによる並べ替えなどを扱う
+// - 下部: フッター（設定・テーマ切替・分割ビュー・デーモン状態・サイドバー折りたたみ等）
+// セッション一覧はデーモン（qwen-code のバックエンドプロセス）から daemon-react-sdk と
+// session-catalog フック経由でポーリング取得する。描画元は packages/web-shell/client/App.tsx。
+// 埋め込みホスト向けに `primaryNav` / `footer` / `sessionActions` などの props で表示項目を
+// カスタマイズできるよう、各種オプション型と DEFAULT_* 定数を export している。
 import {
   SessionSortMenu,
   readSessionGroupBy,
@@ -279,6 +289,10 @@ import {
   type ArchivedSessionSort,
 } from './archived-session-sort';
 
+// 【補足】サイドバーの幅・ポーリング間隔などのレイアウト/動作定数。
+// 幅は localStorage（SIDEBAR_WIDTH_STORAGE_KEY）に保存され、ドラッグでリサイズできる。
+// ドラッグで SIDEBAR_COLLAPSE_DRAG_WIDTH を下回るとサイドバーを折りたたむ判定に使う。
+// ポーリング間隔は、実行中セッションがあるとき 2 秒、アイドル時は 30 秒。
 const SIDEBAR_WIDTH_STORAGE_KEY = 'qwen-code-web-shell-sidebar-width';
 const SIDEBAR_DEFAULT_WIDTH = 300;
 export const SIDEBAR_RAIL_WIDTH = 56;
@@ -303,6 +317,10 @@ const CUSTOM_GROUP_COLOR_OPTION = '__custom__';
 const DEFAULT_CUSTOM_GROUP_COLOR: DaemonSessionGroupHexColor = '#416ef5';
 type SidebarSessionSource = 'default' | 'channel';
 
+// 【補足】複数選択モード（一括削除など）で表示する、チェックボックス役のセッション行。
+// onRefresh は選択中セッションの最新状態（ピン留め・実行中かどうか等）を親へ通知し、
+// 削除可否の判定（実行中セッションは削除不可など）を最新に保つためのコールバック。
+// useEffect の依存配列に各フィールドを並べ、値が変わったときだけ通知する。
 function SelectableSessionRow({
   session,
   identity,
@@ -375,6 +393,8 @@ function SelectableSessionRow({
   );
 }
 
+// 【補足】スタンドアロンセッション（ワークスペースに属さない単独セッション）の行に渡す
+// 操作ハンドラ群。通常のワークスペースセッションと同じ行 UI を再利用するための薄いアダプター。
 interface StandaloneSessionRowAdapter {
   active: boolean;
   busy: boolean;
@@ -387,6 +407,8 @@ interface StandaloneSessionRowAdapter {
   onDelete: () => void;
 }
 
+// 【補足】タッチ端末で行を長押ししたときに開くアクションシート（SessionActionSheet）の対象。
+// returnFocusEl はシートを閉じた後にフォーカスを戻す要素（アクセシビリティ対応）。
 interface ActionSheetTarget {
   session: DaemonSessionSummary;
   identity: string;
@@ -405,6 +427,11 @@ interface SessionRowContainerProps extends HTMLAttributes<HTMLDivElement> {
   onLongPress?: (rowEl: HTMLElement) => void;
 }
 
+// 【補足】セッション行の外枠 div。useLongPress で長押し検出を合成しつつ、呼び出し側が渡した
+// ポインターイベントハンドラも両方呼ぶ。forwardRef は親から ref（DOM 参照）を受け取るための
+// React の仕組み（Java にはない概念で、子コンポーネントの DOM ノードを親に公開する）。
+// 長押しが成立した場合 handlers 側が event.preventDefault() するので、
+// defaultPrevented を見て通常のクリック/コンテキストメニュー処理を抑止している。
 const SessionRowContainer = forwardRef<
   HTMLDivElement,
   SessionRowContainerProps
@@ -466,6 +493,8 @@ function isScheduledTaskSession(session: DaemonSessionSummary): boolean {
   );
 }
 
+// 【補足】セッションを一意に識別するキー。同じ sessionId が別ワークスペースに存在し得るため、
+// `ワークスペース cwd + NUL 文字 + sessionId` を連結する。選択状態や楽観的更新の Map キーに使う。
 function getSessionIdentity(
   sessionId: string,
   workspaceCwd: string | undefined,
@@ -474,19 +503,26 @@ function getSessionIdentity(
 }
 
 /** A catalog page the pin overlay drop check reads; undefined while the
- * query is disabled or unloaded. */
+ * query is disabled or unloaded.
+ * （ピン留めの楽観的オーバーレイを破棄してよいか判定する際に読むカタログの 1 ページ。
+ * クエリが無効または未ロードの間は undefined。） */
 type PinCatalogPage = DaemonSessionSummary[] | undefined;
 
-/** A pin toggle applied optimistically before the daemon RPC settles. */
+// 【補足】楽観的更新（optimistic update）: サーバー応答を待たずに UI を先に更新し、
+// 応答後に実データ（カタログ）が追いついたらオーバーレイを捨てる手法。rpcSettled は RPC 完了フラグ。
+/** A pin toggle applied optimistically before the daemon RPC settles. （デーモンへの RPC が完了する前に、楽観的に（optimistic に）画面へ反映したピン留め切り替え。） */
 interface OptimisticPinEntry {
-  /** Session snapshot captured at toggle time, for rendering the row. */
+  /** Session snapshot captured at toggle time, for rendering the row. （行を描画するため、切り替え時点で取得したセッションのスナップショット。） */
   session: DaemonSessionSummary;
   pinned: boolean;
-  /** Pin timestamp assigned optimistically (present when pinning). */
+  /** Pin timestamp assigned optimistically (present when pinning). （楽観的に割り当てたピン留め時刻。ピン留め時のみ存在。） */
   pinnedAt?: string;
   rpcSettled: boolean;
 }
 
+// 【補足】ここから下の export 型は、埋め込みホスト（App.tsx や外部の組み込み先）が
+// サイドバーの表示項目を選ぶための公開 API。文字列リテラルのユニオン型は Java の enum に近いが、
+// 実体は単なる文字列で、型チェック時だけ候補が制限される。
 export type WebShellSidebarFooterItem =
   | 'settings'
   | 'update'
@@ -501,14 +537,14 @@ export type WebShellSidebarFooterItem =
   | 'collapse';
 
 export interface WebShellSidebarBranding {
-  /** Replace the complete top branding row. */
+  /** Replace the complete top branding row. （上部のブランド行全体を差し替える。） */
   render?: () => ReactNode;
-  /** Hide the branding row in the compact drawer. Defaults to false. */
+  /** Hide the branding row in the compact drawer. Defaults to false. （コンパクトなドロワー表示ではブランド行を隠す。既定は false。） */
   hideWhenCompact?: boolean;
 }
 
 export interface WebShellSidebarLockedWorkspace {
-  /** Replace the locked workspace row content while preserving its built-in behavior. */
+  /** Replace the locked workspace row content while preserving its built-in behavior. （組み込みの挙動は保ったまま、ロックされたワークスペース行の中身だけを差し替える。） */
   render?: (
     workspace: DaemonWorkspaceCapability,
     state: { expanded: boolean },
@@ -530,16 +566,16 @@ export type WebShellSidebarPrimaryNavItem =
   | 'managed';
 
 export interface WebShellSidebarPrimaryNavOptions {
-  /** Built-in primary nav entries to show. Embedded hosts default to New session only. */
+  /** Built-in primary nav entries to show. Embedded hosts default to New session only. （表示する組み込みの主要ナビ項目。埋め込みホストでは既定で「新規セッション」のみ。） */
   items?: readonly WebShellSidebarPrimaryNavItem[];
-  /** Additional custom content rendered after the built-in nav buttons. */
+  /** Additional custom content rendered after the built-in nav buttons. （組み込みナビボタンの後ろに描画する追加のカスタム内容。） */
   render?: () => ReactNode;
 }
 
 export interface WebShellSidebarFooterOptions {
-  /** Built-in footer entries to expose. Entries use the canonical footer order. */
+  /** Built-in footer entries to expose. Entries use the canonical footer order. （公開する組み込みフッター項目。並び順は配列順ではなく正規のフッター順になる。） */
   items?: readonly WebShellSidebarFooterItem[];
-  /** Additional custom content rendered before the built-in footer items (left side). */
+  /** Additional custom content rendered before the built-in footer items (left side). （組み込みフッター項目の前（左側）に描画する追加のカスタム内容。） */
   render?: () => ReactNode;
 }
 
@@ -560,6 +596,13 @@ export const DEFAULT_FOOTER_ITEMS: readonly WebShellSidebarFooterItem[] = [
 // already reach the local disk and desktop, so neither bridge has anything to
 // add there — and on WebKit webviews the local-files one could only ever render
 // a dead entry. An explicit `footer.items` still wins, so both stay reachable.
+//
+// 日本語
+// デスクトップシェル（デスクトップアプリ）は常に自前のループバック（localhost）デーモンを起動し、
+// その通常ツールだけでローカルディスクやデスクトップに届くので、2 つのブリッジ
+// （localFiles / desktopRelay）には追加する価値がない。しかも WebKit の WebView では
+// local-files は動かない項目としてしか描画できない。明示的に `footer.items` を指定すれば
+// そちらが優先されるので、両項目に到達する手段は残る。
 export const DESKTOP_DEFAULT_FOOTER_ITEMS: readonly WebShellSidebarFooterItem[] =
   DEFAULT_FOOTER_ITEMS.filter(
     (item) => item !== 'localFiles' && item !== 'desktopRelay',
@@ -592,7 +635,7 @@ export type WebShellSidebarSessionActionItem =
   | 'split'
   | 'archive';
 
-/** Subset of action items that have working inline (hover-button) handlers. */
+/** Subset of action items that have working inline (hover-button) handlers. （インライン（ホバー時のボタン）用ハンドラが実装されているアクション項目のサブセット。） */
 export type WebShellSidebarSessionInlineActionItem =
   | 'pin'
   | 'rename'
@@ -600,7 +643,7 @@ export type WebShellSidebarSessionInlineActionItem =
   | 'delete';
 
 export interface WebShellSidebarSessionActionsOptions {
-  /** Session action items to show. Defaults to all. */
+  /** Session action items to show. Defaults to all. （表示するセッション操作項目。既定はすべて。） */
   items?: readonly WebShellSidebarSessionActionItem[];
   /**
    * Which items appear as inline buttons on standard session rows (on hover).
@@ -614,6 +657,18 @@ export interface WebShellSidebarSessionActionsOptions {
    * Recent sessions use dedicated Pin and Archive buttons instead of this
    * layout; the items policy still controls whether those actions are enabled.
    * Archived rows use Export and Restore inline, independently of this option.
+   *
+   * 日本語
+   * 通常のセッション行に（ホバー時）インラインボタンとして出す項目。
+   * 既定は空で、タイトルが使える幅を確保する。粗いポインター（coarse pointer、タッチ操作）の
+   * 端末では常にドロップダウン側に置く。
+   * archive はドロップダウンに残す。ホバー領域の誤クリックでセッションをアーカイブしないため。
+   * 描画されるのは、組み込みの表示条件も満たす項目だけ。
+   * 受け付けるのはインラインハンドラが実装された項目のみ
+   * （details/group/archive/split はドロップダウン専用）。
+   * 「最近のセッション」では、このレイアウトの代わりに専用の Pin / Archive ボタンを使うが、
+   * それらを有効にするかどうかは items の設定が引き続き決める。
+   * アーカイブ済みの行は、このオプションとは無関係に Export と Restore をインラインで表示する。
    */
   inlineItems?: readonly WebShellSidebarSessionInlineActionItem[];
 }
@@ -639,6 +694,11 @@ export const DEFAULT_INLINE_ACTION_ITEMS: readonly WebShellSidebarSessionInlineA
  * `GROUP_COLOR_OPTIONS`; kept as a local constant so the client never imports
  * from core. Used both to order the color sections and as a fallback when the
  * daemon's color catalog has not loaded yet.
+ *
+ * 日本語
+ * 色によるクイックグループ分けのバケット（区分）の並び順。core の `GROUP_COLOR_OPTIONS` と
+ * 同じ内容だが、クライアントが core から import しないようローカル定数として持つ。
+ * 色セクションの並び順と、デーモンの色カタログが未ロードのときのフォールバックの両方に使う。
  */
 const SESSION_GROUP_COLORS: DaemonSessionGroupPresetColor[] = [
   'red',
@@ -678,6 +738,11 @@ interface GroupMenuState {
   returnFocus?: HTMLButtonElement;
 }
 
+// 【補足】セッションが属するワークスペースの状態を表す判別可能ユニオン（discriminated union）。
+// `kind` の値で分岐すると TypeScript が他のフィールド（workspace の有無など）を自動で絞り込む。
+// Java ならサブクラス + instanceof に相当する。primary=デーモンの主ワークスペース、
+// locked=埋め込み時に固定されたもの、restricted/untrusted=信頼されていない等で操作制限あり、
+// unknown=登録情報が見つからないもの。
 type SessionWorkspaceScope =
   | { kind: 'primary'; cwd: string }
   | { kind: 'locked'; cwd: string; workspace: DaemonWorkspaceCapability }
@@ -689,12 +754,19 @@ export interface WebShellSidebarWorkspaceOverviewOptions {
   /**
    * Facet chips under an expanded workspace row. Defaults to every facet
    * except hooks.
+   *
+   * 日本語
+   * 展開したワークスペース行の下に出すファセットチップ（MCP・スキル等への小さなリンク）。
+   * 既定は hooks 以外のすべて。
    */
   items?: readonly WorkspaceOverviewItem[];
 }
 
 export type { WorkspaceManagementTarget, WorkspaceOverviewItem };
 
+// 【補足】WebShellSidebar の props。ほとんどが App.tsx から渡される「ページを開く」系の
+// コールバック（onOpenXxx）と、セッション操作の通知コールバック（onSessionXxx）。
+// `?` 付きの省略可能なコールバックは、渡されなければ該当する UI 項目自体を出さない設計が多い。
 interface WebShellSidebarProps {
   collapsed: boolean;
   layout?: 'single' | 'rail';
@@ -707,7 +779,8 @@ interface WebShellSidebarProps {
   onOpenPlugins: () => void;
   onOpenChannels: () => void;
   /** Opens the cross-Channel event timeline; absent when the host does not
-   * offer it. */
+   * offer it.
+   * （全チャンネル横断のイベントタイムラインを開く。ホストが提供しない場合は未指定。） */
   onOpenChannelEvents?: () => void;
   onOpenLive?: () => void;
   onLiveVoiceSlotChange?: (element: HTMLDivElement | null) => void;
@@ -715,29 +788,39 @@ interface WebShellSidebarProps {
   onOpenDaemonStatus: () => void;
   onOpenScheduledTasks: () => void;
   /** Opens the PR watches page; absent when the daemon does not list
-   * `/autofix-pr` watches (`autofix_pr_watches`). */
+   * `/autofix-pr` watches (`autofix_pr_watches`).
+   * （PR ウォッチ一覧ページを開く。デーモンが `/autofix-pr` のウォッチ一覧機能
+   * （`autofix_pr_watches`）を提供しない場合は未指定。） */
   onOpenPrWatches?: () => void;
   onOpenWorkflows: () => void;
   onOpenGoals: () => void;
   /** Opens the workspace artifact library page; absent when the daemon does
-   * not advertise `workspace_artifact_library`. */
+   * not advertise `workspace_artifact_library`.
+   * （ワークスペースの成果物（artifact）ライブラリページを開く。デーモンが
+   * `workspace_artifact_library` 機能を広告（advertise）していない場合は未指定。） */
   onOpenArtifacts?: () => void;
   onOpenSessions: () => void;
   /**
    * Whether to offer the Session Overview entry point. The table handles
    * narrow widths, so the entry point can be offered at every viewport size.
+   *
+   * 日本語
+   * セッション概要（Session Overview）への入口を出すかどうか。テーブル側が狭い幅にも
+   * 対応しているので、どの画面サイズでも入口を出してよい。
    */
   canOpenSessionsOverview?: boolean;
-  /** Opens the Workspaces overview panel (table of registered workspaces). */
+  /** Opens the Workspaces overview panel (table of registered workspaces). （ワークスペース概要パネル（登録済みワークスペースの表）を開く。） */
   onOpenWorkspacesOverview?: () => void;
   onOpenSplitView: () => void;
   onAddSessionToSplitView?: (sessionId: string) => void;
   splitSessionIds?: readonly string[];
-  /** Whether to offer the in-window split view (large screens only). */
+  /** Whether to offer the in-window split view (large screens only). （ウィンドウ内の分割ビューを提供するかどうか（大きな画面のみ）。） */
   canOpenSplitView?: boolean;
   onNewSession: (workspaceCwd?: string) => Promise<boolean> | boolean;
   /** Load-admission pause: while true the create entry points are disabled
-   * and a warning strip explains the daemon overload. */
+   * and a warning strip explains the daemon overload.
+   * （負荷による受付停止（load-admission pause）。true の間はセッション作成の入口を無効化し、
+   * 警告帯でデーモンが過負荷であることを説明する。） */
   overloadPaused?: boolean;
   overloadDetail?: string;
   onOverloadRefused?: () => void;
@@ -752,6 +835,11 @@ interface WebShellSidebarProps {
    * Opens a session listed by a fan-out host group (#13727): the caller
    * focuses that host in-app and loads the session there. When absent, the
    * groups fall back to full navigation via `openHostedWorkspace`.
+   *
+   * 日本語
+   * ファンアウト（fan-out、複数ホストへの分配）したホストグループに表示されたセッションを開く
+   * （#13727）。呼び出し側はアプリ内でそのホストにフォーカスし、そこでセッションを読み込む。
+   * 未指定の場合、グループは `openHostedWorkspace` によるページ全体の遷移にフォールバックする。
    */
   onOpenHostSession?: (
     origin: string,
@@ -770,6 +858,12 @@ interface WebShellSidebarProps {
    * delete was confirmed. The daemon publishes the terminal `session_closed`
    * frame before the delete request resolves, so the attachment is no longer
    * readable off the connection by the time this callback runs (#12619).
+   *
+   * 日本語
+   * `attachedSessionId` は、削除が確定した時点でこのクライアントがアタッチしていたセッション。
+   * デーモンは削除リクエストの応答より前に終端フレーム `session_closed` を発行するため、
+   * このコールバックが動く頃には接続（connection）からアタッチ先を読めなくなっている（#12619）。
+   * そのため削除確定時に控えておいた値を渡す。
    */
   onSessionsDeleted?: (
     sessionIds: string[],
@@ -783,6 +877,10 @@ interface WebShellSidebarProps {
   /**
    * Phase 4: workspace cwd picked for the next new session (undefined =
    * primary). Only meaningful on multi-workspace daemons.
+   *
+   * 日本語
+   * Phase 4: 次の新規セッション用に選ばれたワークスペースの cwd（undefined = 主ワークスペース）。
+   * 複数ワークスペースを扱うデーモンでのみ意味がある。
    */
   selectedWorkspaceCwd?: string;
   onSelectWorkspace?: (workspaceCwd: string | undefined) => void;
@@ -790,13 +888,22 @@ interface WebShellSidebarProps {
    * Open the working-tree Changes dialog for a workspace. Forwarded to each
    * trusted workspace's hover details, where the branch row fires it from the
    * workspace's Git picker. Omit it and the row stays a plain-text summary.
+   *
+   * 日本語
+   * ワークスペースの作業ツリー変更（Changes）ダイアログを開く。信頼済みの各ワークスペースの
+   * ホバー詳細に渡され、ブランチ行がワークスペースの Git ピッカーから呼び出す。
+   * 省略するとその行は単なるテキストの要約のままになる。
    */
   onOpenGitDiff?: (workspaceCwd: string) => void;
-  /** Commit entry for the same picker; the row still opens without it. */
+  /** Commit entry for the same picker; the row still opens without it. （同じピッカーのコミット項目。これが無くても行自体は開ける。） */
   onOpenCommit?: (workspaceCwd: string) => void;
   /**
    * Opens the shared App-owned Add Workspace dialog. Omit this callback when
    * registration is unavailable; locked workspaces hide the action separately.
+   *
+   * 日本語
+   * App が所有する共通の「ワークスペースを追加」ダイアログを開く。ワークスペース登録が
+   * 使えない場合はこのコールバックを省略する。ロックされたワークスペースでは別途この操作を隠す。
    */
   onOpenAddWorkspace?: () => void;
   workspaces?: DaemonWorkspaceCapability[];
@@ -804,7 +911,7 @@ interface WebShellSidebarProps {
   lockedWorkspace?: WebShellSidebarLockedWorkspace;
   branding?: false | WebShellSidebarBranding;
   primaryNav?: WebShellSidebarPrimaryNavOptions;
-  /** Replace daemon history with navigation owned by an external session provider. */
+  /** Replace daemon history with navigation owned by an external session provider. （デーモンのセッション履歴の代わりに、外部のセッション提供元が所有するナビゲーションを表示する。） */
   sessionContent?: ReactNode;
   sessionHeader?: ReactNode;
   managedWorkspaces?: ReactNode;
@@ -814,31 +921,39 @@ interface WebShellSidebarProps {
     content: ReactNode;
   };
   onSearchQueryChange?: (query: string) => void;
-  /** Selection styling only; the attached session still owns its actions. */
+  /** Selection styling only; the attached session still owns its actions. （選択状態の見た目だけに使う。操作はアタッチ中のセッション側が引き続き担う。） */
   currentSessionActive?: boolean;
-  /** Whether to show the Tasks/Channels session-source switch. Defaults to true. */
+  /** Whether to show the Tasks/Channels session-source switch. Defaults to true. （Tasks/Channels のセッション種別切り替えを表示するか。既定は true。） */
   showSessionSourceSwitch?: boolean;
-  /** Show Live conversations and, in rail layout, the Live entry. Defaults to false. */
+  /** Show Live conversations and, in rail layout, the Live entry. Defaults to false. （Live 会話と、レール表示時の Live 入口を表示する。既定は false。） */
   showLive?: boolean;
-  /** Whether to hide the "Workspaces" header row (with search and add workspace). Defaults to false (shown). */
+  /** Whether to hide the "Workspaces" header row (with search and add workspace). Defaults to false (shown). （検索・ワークスペース追加を含む「Workspaces」見出し行を隠すか。既定は false（表示）。） */
   hideProjectHeader?: boolean;
-  /** Customize which action buttons appear on session rows. */
+  /** Customize which action buttons appear on session rows. （セッション行に出す操作ボタンをカスタマイズする。） */
   sessionActions?: WebShellSidebarSessionActionsOptions;
   footer?: false | WebShellSidebarFooterOptions;
   /**
    * Session counts, full path and facet chips on workspace rows. Pass `false`
    * to keep the plain folder headers.
+   *
+   * 日本語
+   * ワークスペース行にセッション数・フルパス・ファセットチップを表示する設定。
+   * `false` を渡すと単純なフォルダ見出しのままにする。
    */
   workspaceOverview?: false | WebShellSidebarWorkspaceOverviewOptions;
   /**
    * Open a management page (MCP, skills, extensions, channels, settings,
    * context, hooks) scoped to the clicked workspace.
+   *
+   * 日本語
+   * クリックしたワークスペースに限定した管理ページ（MCP・スキル・拡張・チャンネル・設定・
+   * コンテキスト・フック）を開く。
    */
   onOpenWorkspaceManagement?: (
     target: WorkspaceManagementTarget,
     workspaceCwd: string,
   ) => void;
-  /** Start a new session that works in an isolated git worktree. */
+  /** Start a new session that works in an isolated git worktree. （独立した git worktree で作業する新規セッションを開始する。） */
   onNewWorktreeSession?: (
     workspaceCwd?: string,
   ) => Promise<boolean> | boolean | void;
@@ -904,6 +1019,8 @@ function normalizeHexColorInput(
   return undefined;
 }
 
+// 【補足】グループ色の入力値を正規化する。プリセット名（'red' など）ならそのまま、
+// `#rrggbb` 形式なら小文字化した 16 進色を返し、どちらでもなければ undefined（不正入力）。
 function normalizeGroupColorInput(
   value: string,
   presets: readonly DaemonSessionGroupPresetColor[],
@@ -946,6 +1063,11 @@ function getGroupColorStyle(
 // names, but never exceeds half the window so the sidebar cannot crush the
 // main content area. SIDEBAR_MAX_WIDTH is the floor, preserving the old
 // fixed cap on small windows.
+//
+// 日本語
+// 上限幅はウィンドウ幅に応じて伸び、ワイドな画面ではセッション名を全部見せられるが、
+// ウィンドウの半分は超えないのでサイドバーがメイン領域を押しつぶすことはない。
+// SIDEBAR_MAX_WIDTH は下限値で、小さなウィンドウでは以前の固定上限をそのまま保つ。
 function getSidebarMaxWidth(): number {
   if (typeof window === 'undefined') return SIDEBAR_MAX_WIDTH;
   return Math.max(
@@ -963,6 +1085,12 @@ function clampSidebarWidth(width: number, minWidth: number): number {
 // beyond it would store a value the user never saw. The stored preference
 // keeps the window-derived cap (`clampSidebarWidth`), so a temporarily narrow
 // host cannot shrink it.
+//
+// 日本語
+// サイドバーはコンテナの半分より広くは描画されない（CSS の幅上限）ので、ドラッグ処理は
+// コンテナを考慮した上限で値を丸める。それを超える幅を保存すると、ユーザーが一度も見ていない
+// 値を記録してしまうためだ。一方、保存済みの設定値はウィンドウ基準の上限（`clampSidebarWidth`）
+// のままにするので、一時的にホストが狭くなっても保存値が縮むことはない。
 function getSidebarDragMaxWidth(containerWidth?: number): number {
   const windowMax = getSidebarMaxWidth();
   if (typeof window === 'undefined') return windowMax;
@@ -1003,6 +1131,7 @@ function writeSidebarWidth(width: number): void {
     window.localStorage.setItem(SIDEBAR_WIDTH_STORAGE_KEY, String(width));
   } catch {
     // localStorage can be unavailable in private or embedded contexts.
+    // プライベートブラウズや埋め込み環境では localStorage が使えないことがある（その場合は保存を諦める）。
   }
 }
 
@@ -1019,6 +1148,12 @@ function IconNewChat() {
  * The light theme deliberately keeps the original blue artwork. Both are
  * inlined because the Web Shell CSP blocks remote images, and filled (not
  * stroked) so they opt out of the shared `.navIcon svg` stroke styling.
+ *
+ * 日本語
+ * ダークテーマでは https://thesvg.org/icon/qwen のコンパクトな Qwen マークを使う。
+ * ライトテーマでは意図的に元の青いアートワークを維持する。Web Shell の CSP
+ * （Content Security Policy）がリモート画像を禁止しているため両方ともインライン SVG にしており、
+ * 共通の `.navIcon svg` の線（stroke）スタイルを受けないよう、線ではなく塗り（fill）で描いている。
  */
 function IconQwenLogo({ theme }: { theme: WebShellTheme }) {
   if (theme === WebShellThemeId.Dark) {
@@ -1070,6 +1205,14 @@ function BrandLogoImage({
   // one failure the daemon's checks cannot see (it validates the root tag
   // only, never parses the body), so without a signal the white-labeled shell
   // silently shows the built-in mark beside the operator's own name forever.
+  //
+  // 日本語
+  // ブラウザがデコードできない data URI（壊れた XML、xmlns の無いルート要素など）は `error`
+  // イベントを発火し、そのままだと製品マークの位置に 28x28 の空白が残る。何も描かない代わりに、
+  // デーモンがロゴを拒否した場合と同じく組み込みマークへフォールバックする。ただしその前に警告を出す。
+  // これはデーモン側のチェックでは検出できない唯一の失敗（デーモンはルートタグしか検証せず、
+  // 本文はパースしない）なので、合図が無いとホワイトラベル化したシェルが運営者自身の名前の横に
+  // 組み込みマークを黙って表示し続けることになる。
   const [failed, setFailed] = useState(false);
   if (failed) {
     return <IconQwenLogo theme={theme} />;
@@ -1109,6 +1252,9 @@ function SessionMenu({
       // Radix emits no onOpenChange(false) when an open menu unmounts (its
       // row removed by a poll or preview slice); without the close signal the
       // collapsed surface's dismissal guards stay blocked forever.
+      // Radix は、開いたままのメニューがアンマウントされたとき（ポーリングやプレビューの切り詰めで
+      // 行が消えたとき）に onOpenChange(false) を発行しない。閉じた通知が無いと、折りたたみ表示の
+      // サーフェスの「閉じる」ガードが永久にブロックされたままになるので、クリーンアップで自前で通知する。
       if (openRef.current) onOpenChange(false);
     },
     [onOpenChange],
@@ -1125,6 +1271,12 @@ function SessionMenu({
   );
 }
 
+// 【補足】セッション一覧を包む「サーフェス」。サイドバー展開時はそのまま一覧を描画し、
+// 折りたたみ（レール）時はフォルダアイコンのボタン + 右側に開くポップオーバー（Popover）として
+// 一覧を表示する。`home` 指定時はレールのホームボタンをアンカーにしたホーム列ポップオーバーになる。
+// ホバーで開いた場合（pointerOpenRef=true）はポインターが外に出て 150ms 後に閉じ、
+// キーボードで開いた場合はフォーカス復帰などの通常のダイアログ挙動にする、という切り替えを
+// 複数の ref フラグ（再描画を起こさない可変値。Java のフィールドに近い）で管理している。
 function SidebarSessionSurface({
   collapsed,
   label,
@@ -1190,6 +1342,10 @@ function SidebarSessionSurface({
       // focus (search or rename inputs): the close would drop focus to body.
       // document.activeElement retargets to the shadow host in shadow-DOM
       // portal mode, so also probe the surface's own tree for :focus.
+      // ホバーが外れても、サーフェスがキーボードフォーカス（検索やリネームの入力欄）を持っている間は
+      // アンマウントしてはいけない。閉じるとフォーカスが body に落ちてしまうため。
+      // shadow DOM のポータルモードでは document.activeElement が shadow ホストに置き換わる
+      // （retarget）ので、サーフェス自身のツリー内も :focus で調べる。
       if (
         contentRef.current?.contains(document.activeElement) ||
         contentRef.current?.querySelector(':focus')
@@ -1208,6 +1364,8 @@ function SidebarSessionSurface({
       if (!pointerOpenRef.current) return;
       // Shadow-DOM portal mode retargets event.target to the shadow host;
       // composedPath keeps the real node (same approach as App.tsx).
+      // shadow DOM ポータルモードでは event.target が shadow ホストに置き換わるが、
+      // composedPath() は実際のノードを保持している（App.tsx と同じ手法）。
       const target =
         (event.composedPath()[0] as Node | undefined) ?? event.target;
       const insideSurface =
@@ -1271,6 +1429,8 @@ function SidebarSessionSurface({
                 // Only an open initiated by the pointer uses hover semantics;
                 // a graze over a keyboard-opened switcher must not suppress
                 // focus restoration when it later closes.
+                // ポインターで開いたときだけホバーの挙動を使う。キーボードで開いた切り替え UI を
+                // ポインターがかすめただけで、後で閉じるときのフォーカス復帰を抑止してはならない。
                 if (!open) pointerOpenRef.current = true;
                 cancelClose();
                 changeOpen(true);
@@ -1339,6 +1499,11 @@ function SidebarSessionSurface({
             // trigger like a keyboard-opened surface. Radix fires this
             // after the content unmounts, so the flag is tracked while the
             // surface is open instead of probed from document.activeElement.
+            // Radix のフォーカス復帰を抑止するのは、ポインターで開いたサーフェスの外にフォーカスが
+            // 留まっていた場合だけ。フォーカスが中身（検索・リネーム）へ移った後は、キーボードで
+            // 開いた場合と同じく閉じるときにトリガーへフォーカスを戻す必要がある。Radix はこれを
+            // 中身のアンマウント後に呼ぶので、document.activeElement を調べる代わりに、開いている間に
+            // フラグ（focusInsideSurfaceRef）で追跡しておく。
             if (pointerOpenRef.current && !focusInsideSurfaceRef.current) {
               event.preventDefault();
             }
@@ -1386,6 +1551,14 @@ function SidebarSessionSurface({
   );
 }
 
+// 【補足】サイドバー本体のコンポーネント（App.tsx から描画される）。約 1 万行の巨大な関数で、
+// 大まかに次の順で構成される:
+//   1. ローカル状態（useState / useRef）とレイアウト判定（rail / collapsed / mobile）
+//   2. デーモン接続・ワークスペース一覧・セッションカタログ（ページング取得とポーリング）の購読
+//   3. ピン留め・グループ・色・アーカイブ・リネーム・削除などの操作ハンドラ（楽観的更新を含む）
+//   4. セッション行やセクションを描画する内部関数（renderXxx）
+//   5. 最終的な JSX（ブランド行 → 主要ナビ → セッション一覧 → フッター → 各種ダイアログ）
+// 引数の分割代入（destructuring）で `= 既定値` を書くと、props が undefined のときの既定値になる。
 export function WebShellSidebar({
   collapsed,
   layout = 'single',
@@ -1473,6 +1646,9 @@ export function WebShellSidebar({
   // The rail subtree owns the More popover; a layout change unmounts that
   // owner, so reset alongside mobileOpen/collapsed/activePage — or the rail
   // returns with a phantom menu the user never reopened.
+  // レール側のサブツリーが「More」ポップオーバーを所有している。レイアウトが変わるとその所有者が
+  // アンマウントされるので、mobileOpen/collapsed/activePage の変化と同時に開閉状態をリセットする。
+  // さもないと、レールが戻ってきたときにユーザーが開き直していない幽霊メニューが表示される。
   useEffect(() => {
     setMoreOpen(false);
     setHomePreviewOpen(false);
@@ -1487,6 +1663,14 @@ export function WebShellSidebar({
   // the viewport origin when the rail returns. No dependency array: a dep
   // list cannot observe a child's unmount, and the early return keeps this
   // free on every render that has no hint to drop.
+  //
+  // 日本語
+  // ツールチップを消す他の箇所はすべてレールの `<nav>` 上の DOM ハンドラだが、削除された要素は
+  // pointerout も blur も発火しない。そのためレールがアンマウントされる（あるいは機能フラグの
+  // 切り替えでヒント対象のボタンだけがアンマウントされる）と、切り離されたノードに対して
+  // ツールチップの Popover が開いたまま残り、レールが戻ったときに古いラベルが画面左上に描かれてしまう。
+  // 依存配列は指定しない（＝毎回の描画後に実行）。依存リストでは子のアンマウントを検知できないためで、
+  // 消すヒントが無い描画では先頭の早期 return によりほぼコストはかからない。
   // eslint-disable-next-line react-hooks/exhaustive-deps -- must re-check every render: the hinted button can unmount while both deps stay unchanged
   useEffect(() => {
     if (navigationHint === null) return;
@@ -1498,6 +1682,13 @@ export function WebShellSidebar({
   // collapse preference untouched. Only an actually collapsed rail restores:
   // the mobile drawer forces `collapsed` false, and writing the expansion
   // from there would silently clear the user's desktop collapse preference.
+  //
+  // 日本語
+  // 列（カラム）を復元する項目（Home・Channels・Live）は折りたたみ状態を解除しなければならない。
+  // そうしないと、折りたたみ中のユーザーがクリックしても何も起きないように見える。
+  // 全画面ページの項目はどのみち列を隠したままなので、保存済みの折りたたみ設定には触れない。
+  // 復元するのは実際に折りたたまれたレールのときだけ。モバイルのドロワーは `collapsed` を強制的に
+  // false にしているので、そこから展開状態を書き込むとデスクトップでの折りたたみ設定を黙って消してしまう。
   const openNavigation = (
     open: (() => void) | undefined,
     restoresColumn = false,
@@ -1526,6 +1717,9 @@ export function WebShellSidebar({
   // Fixed per-origin rank for host groups (#13727): every connected host,
   // including the focused one, occupies its stable position regardless of
   // focus, so switching hosts never reshuffles the sidebar.
+  // ホストグループのオリジン（origin）ごとの固定順位（#13727）。フォーカス中のホストを含め、
+  // 接続中の各ホストはフォーカスに関係なく安定した位置を占めるので、ホストを切り替えても
+  // サイドバーの並びが入れ替わらない。
   const fanoutOrigins = useFanoutOrigins();
   const focusedHostOrigin = useMemo(
     () => workspace.baseUrl || window.location.origin,
@@ -1543,6 +1737,9 @@ export function WebShellSidebar({
   const sessionCatalogController = useSessionCatalogController(
     workspace.client,
   );
+  // 【補足】表示するフッター/主要ナビ/セッション操作の項目を Set にしておき、
+  // 描画時は `xxxItems.has('settings')` のように O(1) で有無を判定する。
+  // footer === false なら全部非表示、未指定ならデスクトップか否かで既定値を切り替える。
   const footerItems = useMemo(
     () =>
       new Set(
@@ -1612,6 +1809,9 @@ export function WebShellSidebar({
   );
   const shouldRenderBrand =
     branding !== false && !(mobileOpen && branding?.hideWhenCompact);
+  // 【補足】デーモンが広告する機能フラグ（capabilities.features）で UI 機能を出し分ける。
+  // organizationEnabled はピン留め・グループ・色分けなどの「セッション整理」機能の可否。
+  // 外部の sessionContent でセッション一覧を差し替えている場合は無効にする。
   const organizationEnabled = Boolean(
     sessionContent === undefined &&
       connection.capabilities?.features?.includes(SESSION_ORGANIZATION_FEATURE),
@@ -1620,6 +1820,8 @@ export function WebShellSidebar({
     connection.capabilities?.features?.includes(
       'session_last_user_prompt_sort',
     ) === true;
+  // 【補足】並び順やグループ化の設定はデーモンのホストごとに localStorage へ保存する。
+  // state に host も一緒に持たせ、ホストが変わった直後（state 未更新）は保存値を読み直す。
   const sortHost = focusedHostOrigin.replace(/\/+$/, '');
   const [sortPreference, setSortPreference] = useState(() => ({
     host: sortHost,
@@ -1674,6 +1876,13 @@ export function WebShellSidebar({
   // dot, so secondary-workspace status queries must run in those cases, not
   // only when collapsed. The Channels section still lists sessions with their
   // status, so it does not count as hidden.
+  //
+  // 日本語
+  // Home 列が状態表示の場として見えていないとき（折りたたみの細帯、全画面ページを開いたレール、
+  // プロジェクトのセッションを一覧しない Live セクション列）は、レール/折りたたみアイコンが
+  // 注意喚起のドットを担う。したがって、副ワークスペースの状態取得クエリは折りたたみ時だけでなく
+  // これらの場合にも動かす必要がある。Channels セクションはセッションを状態付きで一覧するので
+  // 「隠れている」扱いにはしない。
   const statusSurfaceHidden = collapsed || homeHidden || liveView;
   const navigationExpanded = !collapsed;
   const [storedSessionSource, setSessionSource] =
@@ -1685,6 +1894,11 @@ export function WebShellSidebar({
     : storedSessionSource;
   // Reset before commit so effects that key bookkeeping by the raw source
   // cannot observe a hidden switch with channel state and default catalogs.
+  // コミット（DOM 反映）前にリセットする。生のソース値をキーに管理している effect が、
+  // 「切り替えスイッチが非表示なのに channel 状態 + default カタログ」という食い違った状態を
+  // 観測しないようにするため。
+  // 【補足】描画中に setState を呼ぶのは React で許される「前回値からの状態補正」パターン。
+  // React は即座に再描画し、この中途半端な結果は画面に出ない。
   if (!showSessionSourceSwitch && storedSessionSource !== 'default') {
     setSessionSource('default');
   }
@@ -1787,6 +2001,8 @@ export function WebShellSidebar({
   );
   // Phase 4: registered workspaces on a multi-workspace daemon (absent or a
   // single entry otherwise). Drives the new-session workspace picker.
+  // Phase 4: 複数ワークスペース対応デーモンに登録されたワークスペース一覧（非対応なら未定義か
+  // 1 件のみ）。新規セッション作成時のワークスペース選択に使う。
   const workspaces = useMemo(
     () => providedWorkspaces ?? workspace.capabilities?.workspaces ?? [],
     [providedWorkspaces, workspace.capabilities?.workspaces],
@@ -1808,6 +2024,9 @@ export function WebShellSidebar({
   // Display-only ordering preference, scoped per daemon host so two hosts
   // never share one list. Workspaces the stored order does not mention (new
   // registrations) keep the daemon's order after the listed ones.
+  // 表示専用の並び順設定。デーモンのホスト単位で保存し、2 つのホストが 1 つのリストを
+  // 共有しないようにする。保存済みの順序に含まれないワークスペース（新規登録分）は、
+  // 列挙済みのものの後ろにデーモンの順序のまま並ぶ。
   const workspaceOrderScope = useMemo(
     () => (workspace.baseUrl || window.location.origin).replace(/\/+$/, ''),
     [workspace.baseUrl],
@@ -1980,6 +2199,11 @@ export function WebShellSidebar({
     workspaceSessionLiveStateEnabled &&
     secondaryWorkspaceCwds.length > 0 &&
     secondaryWorkspaceCwds.every((cwd) => liveStateWorkspaceCwdSet.has(cwd));
+  // 【補足】主ワークスペースの「アクティブな（未アーカイブの）」セッション一覧を取得する中心的なフック。
+  // useWebShellSessions（session-catalog/session-catalog-hooks.ts）はデーモンへのページング付き
+  // 一覧 API 呼び出しをキャッシュ付きストアで共有する。条件付きのスプレッド `...(cond ? {...} : {})`
+  // は、デーモンが対応している場合だけクエリにフィールドを足すための TypeScript/JS の定番書法。
+  // ワークスペース単位のライブ状態 API が使える場合は autoLoad を止め、そちら経由で更新する。
   const {
     sessions,
     loading,
@@ -2006,6 +2230,8 @@ export function WebShellSidebar({
   });
   // Header counts for the primary workspace, whose sessions this component
   // lists itself (the section only renders the folder header for it).
+  // 主ワークスペースの見出しに出す件数。主ワークスペースのセッションはこのコンポーネント自身が
+  // 一覧するため（セクション側はフォルダ見出しだけを描画する）、ここで集計する。
   const primarySessionStats = useMemo(
     () =>
       includePrimaryWorkspaceSessions && sessionsPage !== undefined
@@ -2013,6 +2239,8 @@ export function WebShellSidebar({
             sessions,
             // Either more pages follow, or the daemon capped its scan and
             // marked the page a lower bound.
+            // 後続ページがあるか、デーモンが走査を打ち切ってこのページを「下限値」と印付けした場合
+            // （件数は「N 件以上」として扱う）。
             Boolean(sessionsNextCursor) || sessionsTruncated === true,
           )
         : undefined,
@@ -2030,6 +2258,13 @@ export function WebShellSidebar({
   // must NOT settle it: a latch consumed against a failed request would treat
   // every section from the eventual successful reload as brand-new,
   // auto-collapsing and persisting over the user's restored expansions.
+  //
+  // 日本語
+  // カタログは購読がデータを要求する前の段階で loading=false から始まるので、!loading は
+  // 「確定した」ことを意味しない。最初のデータ到着を準備完了の合図とし（空リストも定義済みデータ）、
+  // 初期カタログ用のラッチ（一度だけ成立する判定）を待たせる。エラーで確定させてはならない。
+  // 失敗したリクエストでラッチを消費すると、後で成功した再読み込みの全セクションを新規扱いし、
+  // 自動で折りたたんだうえ、ユーザーが復元した展開状態を上書き保存してしまう。
   const sessionsCatalogReady =
     !organizationEnabled ||
     !includePrimaryWorkspaceSessions ||
@@ -2039,10 +2274,17 @@ export function WebShellSidebar({
   // (undefined), so reconciliation must not run until a page fetched for the
   // new source settles — otherwise the other source's sections would be
   // consumed as the new source's initial catalog.
+  //
+  // 日本語
+  // 確定したセッションページがどのソース（default/channel）のものかを記録する。ソースを切り替えると
+  // カタログのクエリキーが変わり、その新しいエントリはページ無し（undefined）から始まる。
+  // 新ソース用に取得したページが確定するまで整合処理（reconciliation）を走らせてはならない。
+  // さもないと、もう一方のソースのセクションを新ソースの初期カタログとして消費してしまう。
   const lastSettledSessionsPageRef = useRef(sessionsPage);
   const settledSessionsSourceRef = useRef<SidebarSessionSource>(sessionSource);
   useEffect(() => {
     // An undefined page is the empty pre-settle snapshot, not a settled fetch.
+    // undefined のページは確定前の空スナップショットであり、確定した取得結果ではない。
     if (sessionsPage === undefined) return;
     if (lastSettledSessionsPageRef.current !== sessionsPage) {
       lastSettledSessionsPageRef.current = sessionsPage;
@@ -2084,9 +2326,17 @@ export function WebShellSidebar({
   // in flight. The catalog store mirrors each toggle into its loaded pages
   // (applySessionPinToggle); these entries only render rows no loaded page
   // carries yet, and are dropped once one does or rolled back on RPC failure.
+  //
+  // 日本語
+  // デーモンの整理（organization）RPC が処理中の間に楽観的に適用したピン留め切り替え。
+  // カタログストアは各切り替えを読み込み済みページに反映する（applySessionPinToggle）ので、
+  // ここのエントリが描画するのは、まだどの読み込み済みページにも載っていない行だけ。
+  // いずれかのページに載った時点で破棄し、RPC が失敗した場合は巻き戻す（ロールバック）。
   const [optimisticPins, setOptimisticPins] = useState<
     ReadonlyMap<string, OptimisticPinEntry>
   >(() => new Map());
+  // 【補足】アーカイブ済みセッションの一覧。アーカイブパネルが開いている（archivedExpanded）
+  // ときだけ取得を有効にし、不要な API 呼び出しを避ける。
   const {
     sessions: archivedSessions,
     loading: archivedLoading,
@@ -2122,6 +2372,8 @@ export function WebShellSidebar({
     archivedExtraPagesByCwd,
   );
   archivedExtraPagesRef.current = archivedExtraPagesByCwd;
+  // 【補足】世代番号（generation）。条件が変わるたびに +1 し、非同期の追加ページ取得が
+  // 完了したとき自分の開始時の世代と比べて、古いリクエストの結果を捨てる（競合状態の回避）。
   const archivedPaginationGenerationRef = useRef(0);
   useEffect(() => {
     archivedPaginationGenerationRef.current += 1;
@@ -2162,11 +2414,17 @@ export function WebShellSidebar({
     useState<DaemonSessionSummary | null>(null);
   // Mirrors editingSessionIdentity for promise callbacks that outlive the
   // render where the rename started.
+  // editingSessionIdentity の写し。リネーム開始時の描画より長生きする Promise のコールバックから
+  // 最新値を読めるようにするため（state はクロージャに古い値が閉じ込められるので ref を使う）。
   const editingSessionIdentityRef = useRef<string | null>(null);
   // Drafts outlive the row: a catalog refresh can remount it (for example
   // the group catalog arriving after the session list), and the editor's
   // local state would otherwise fall back to the stored title. A ref, not
   // state, so recording a keystroke does not re-render the list.
+  // 編集中の下書きは行より長生きさせる。カタログ更新で行が再マウントされることがあり
+  // （例: セッション一覧の後にグループカタログが届いた場合）、そうなるとエディターのローカル状態は
+  // 保存済みタイトルに戻ってしまう。state ではなく ref にしているのは、キー入力の記録で
+  // 一覧全体を再描画させないため。
   const renameDraftsRef = useRef(new Map<string, string>());
   const [busySessionIds, setBusySessionIds] = useState<Set<string>>(
     () => new Set(),
@@ -2181,6 +2439,9 @@ export function WebShellSidebar({
   // The workspace whose header menu is open: its action wrapper must stay
   // visible while the (portalled) menu holds hover and focus, or Escape
   // would return focus to a hidden trigger and strand it on the body.
+  // 見出しメニューが開いているワークスペース。（ポータルで別の場所に描画された）メニューが
+  // ホバーとフォーカスを持っている間は、そのアクション用ラッパーを表示したままにする必要がある。
+  // そうしないと Escape で非表示のトリガーにフォーカスが戻り、body に取り残されてしまう。
   const [openWorkspaceMenuId, setOpenWorkspaceMenuId] = useState<string | null>(
     null,
   );
@@ -2293,6 +2554,14 @@ export function WebShellSidebar({
   // Do not infer this from knownSessionSectionIdsRef.size — seeding that set
   // early would make the first real sync look mid-session and auto-collapse
   // restored expansions.
+  //
+  // 日本語
+  // セッションソース別の「初回同期」専用ラッチ。各ソースで最初に確定したカタログは
+  // セクション ID を登録するだけにする。ソースごとにラッチを持たないと、Tasks 側の確定が共有ラッチを
+  // 消費してしまい、初めて Channels を開いたときに全プラットフォームのセクションを新規扱いして
+  // 自動で折りたたみ・保存してしまう。knownSessionSectionIdsRef.size から推測してはならない。
+  // その集合を早めに埋めると、最初の本当の同期が「セッション途中」に見えてしまい、
+  // 復元した展開状態を自動で折りたたんでしまうため。
   const awaitingInitialSessionCatalogBySourceRef = useRef<
     Record<SidebarSessionSource, boolean>
   >({ default: true, channel: true });
@@ -2302,6 +2571,10 @@ export function WebShellSidebar({
   // the flat sessions request settles). Close the gate during that same render:
   // deferring to the reload effect would let the auto-collapse effect consume
   // the first-sync latch against the stale pre-organized catalog first.
+  // organizationEnabled はセッションの途中で true に変わり得る（フラットなセッション一覧要求が
+  // 確定した後に capabilities が届くことがある）。その同じ描画の中でゲートを閉じる。
+  // 再読み込み用 effect まで遅らせると、自動折りたたみ effect が整理前の古いカタログに対して
+  // 先に初回同期ラッチを消費してしまう。
   const [prevOrganizationEnabled, setPrevOrganizationEnabled] =
     useState(organizationEnabled);
   if (prevOrganizationEnabled !== organizationEnabled) {
@@ -2313,6 +2586,10 @@ export function WebShellSidebar({
       // tab was selected. Re-arm the source whose catalog gains manual
       // groups so the first organized settle registers them as initial
       // instead of collapsing them.
+      // 整理機能が無効な状態での確定が、定期タスクのセクションだけを対象に Tasks のラッチを
+      // 既に消費しているかもしれない（Channels タブ選択中だった可能性もある）。手動グループが
+      // 加わるソースのラッチを再武装し、最初の整理済み確定でそれらを「初期」として登録させ、
+      // 折りたたまないようにする。
       awaitingInitialSessionCatalogBySourceRef.current.default = true;
     }
   }
@@ -2320,6 +2597,9 @@ export function WebShellSidebar({
   // selected; when switching back to Tasks, close the gate during that same
   // render so the settle cannot consume the first-sync latch against the
   // empty catalog before the organized groups reload lands.
+  // Channels タブ選択中はチャンネル別グループ化の分岐が `groups` を空にする。Tasks に戻るときは
+  // 同じ描画内でゲートを閉じ、整理済みグループの再読み込みが届く前に空のカタログに対して
+  // 初回同期ラッチが消費されないようにする。
   const [prevSessionSource, setPrevSessionSource] = useState(sessionSource);
   if (prevSessionSource !== sessionSource) {
     setPrevSessionSource(sessionSource);
@@ -2413,6 +2693,9 @@ export function WebShellSidebar({
   } | null>(null);
   // Keep the token for WorkspaceSection's group and Git consumers. Session
   // catalogs are invalidated directly through their owning workspace.
+  // WorkspaceSection のグループと Git の利用側のためにこのトークンを残している。
+  // セッションカタログ自体は所有するワークスペース経由で直接無効化（invalidate）される。
+  // 【補足】「数値トークンを +1 して子に渡し、子が変化を検知して再読み込みする」React の定番パターン。
   const bumpWorkspaceReload = useCallback(() => {
     setWorkspaceSessionsReloadToken((v) => v + 1);
   }, []);
@@ -2420,6 +2703,8 @@ export function WebShellSidebar({
   useEffect(() => {
     // The five-row preview is scoped per source and per primary workspace;
     // reset the expanded count when either changes, not only on collapse.
+    // 5 行のプレビューはソースごと・主ワークスペースごとのもの。折りたたみ時だけでなく、
+    // どちらかが変わったときにも展開済みの表示件数をリセットする。
     setProjectSessionVisibleCount(SIDEBAR_SESSION_PREVIEW_LIMIT);
   }, [projectExpanded, primaryWorkspaceExpansionId, selectedSessionSource]);
 
@@ -2470,6 +2755,7 @@ export function WebShellSidebar({
   const sidebarRef = useRef<HTMLElement>(null);
   const groupMenuRef = useRef<HTMLDivElement>(null);
   // Portal content and the More trigger may live in different DOM roots.
+  // ポータルの中身と「More」トリガーは別々の DOM ルートに存在し得る（shadow DOM 等）。
   const groupMenuTriggerRef = useRef<HTMLButtonElement | null>(null);
   const focusGroupMenuSelection = useCallback(() => {
     const items = Array.from(
@@ -2491,6 +2777,7 @@ export function WebShellSidebar({
     setSessionMenuOpen(open);
     if (open) {
       // Pointer dismissal belongs to the menu that closed, not a later one.
+      // 「ポインター操作で閉じた」という情報は閉じたメニューのものであり、後で開くメニューには引き継がない。
       sessionMenuPointerDismissRef.current = false;
       renameFocusSuppressRef.current = false;
     }
@@ -2578,6 +2865,8 @@ export function WebShellSidebar({
   );
   // Host-local affordance: the daemon opens the folder on ITS host, so the
   // button is only honest when the browser sits on that same machine.
+  // ホスト限定の機能: デーモンは「デーモン側のホスト」でフォルダを開くので、このボタンが
+  // 正しく機能するのはブラウザが同じマシン上にあるとき（ローカルデーモン）だけ。
   const localOpenEnabled =
     Boolean(
       connection.capabilities?.features?.includes('workspace_local_open'),
@@ -2697,6 +2986,7 @@ export function WebShellSidebar({
         toggleActivity();
       } else if (event.key === 'Escape' && activityOpen) {
         // A dialog/menu owns its Escape before the sidebar does.
+        // Escape キーはサイドバーより先に、開いているダイアログ/メニューが処理する（ここでは何もしない）。
         if (document.querySelector('[role="dialog"], [role="menu"]')) return;
         event.preventDefault();
         setActivityOpen(false);
@@ -2731,6 +3021,9 @@ export function WebShellSidebar({
     currentRowIdentity,
     pendingRecentCreation,
   ]);
+  // 【補足】ワークスペース単位の「ライブ状態」API（workspace_session_live_state）を使える場合、
+  // 複数ワークスペースの実行中状態やグループをまとめてポーリングで取得する
+  // （session-catalog/workspace-session-live-state.ts）。戻り値は cwd → グループカタログの Map。
   const liveStateGroupCatalogs = useWorkspaceSessionLiveState(
     workspace.client,
     {
@@ -2767,6 +3060,8 @@ export function WebShellSidebar({
     !secondaryWorkspaceSessionLiveStateEnabled;
   // Poll cadence follows the previous render's catalog, mirroring the primary
   // catalog: fast while something runs, idle otherwise.
+  // ポーリング間隔は直前の描画時のカタログに従う（主カタログと同じ方式）。何かが実行中なら速く
+  // （ACTIVE_SESSION_POLL_INTERVAL_MS）、そうでなければアイドル間隔にする。
   const [secondaryActiveRunning, setSecondaryActiveRunning] = useState(false);
   const secondaryActiveSnapshots = useSessionCatalogQueries(
     workspace.client,
@@ -2832,6 +3127,10 @@ export function WebShellSidebar({
   // drop check only asks whether a loaded page carries the toggled row —
   // never which page reference a refresh minted — so churn that recreates
   // pages without touching pin state cannot be mistaken for a refresh.
+  // サイドバーがピン状態を描画する元になる、すべてのカタログページ。ピンのオーバーレイ破棄判定は
+  // 「読み込み済みページが切り替えた行を含んでいるか」だけを問い、更新でどのページ参照が
+  // 作られたかは見ない。したがって、ピン状態に触れずにページを作り直すだけの変動（churn）を
+  // 更新と取り違えることはない。
   const pinCatalogPages = useMemo<PinCatalogPage[]>(() => {
     const pages: PinCatalogPage[] = [];
     if (includePrimaryWorkspaceSessions) {
@@ -2903,6 +3202,9 @@ export function WebShellSidebar({
     (snapshot) => snapshot.error !== undefined,
   );
   // Start the fresh read before catalog subscriptions auto-load the same entry.
+  // カタログ購読が同じエントリを自動ロードする前に、新しい読み込みを開始する。
+  // 【補足】useLayoutEffect は DOM 反映直後・ブラウザ描画前に同期実行されるため、
+  // 通常の useEffect（描画後に非同期実行）より先に走る。この順序を利用している。
   useLayoutEffect(() => {
     if (
       !archivedExpanded ||
@@ -2962,6 +3264,9 @@ export function WebShellSidebar({
   // Only the rendered list is reordered: the derived cwd lists above feed
   // order-sensitive catalog query keys, so reordering them would re-subscribe
   // every secondary workspace's session catalog.
+  // 並べ替えるのは描画用のリストだけ。上で導出した cwd リストは順序に依存するカタログの
+  // クエリキーに使われているので、それを並べ替えると全副ワークスペースのセッションカタログを
+  // 購読し直すことになってしまう。
   const orderedProjectWorkspaces = useMemo(
     () => orderWorkspaces(projectWorkspaces, workspaceOrder),
     [projectWorkspaces, workspaceOrder],
@@ -3083,6 +3388,8 @@ export function WebShellSidebar({
   // Organization (pin/group) is safe for any trusted workspace — not just
   // locked ones — because it only mutates display metadata, never executes
   // code or touches the filesystem.
+  // 整理（ピン留め/グループ）操作は、ロックされたものに限らず信頼済みのどのワークスペースでも安全。
+  // 表示用メタデータを変更するだけで、コードを実行したりファイルシステムに触れたりしないため。
   const canUseOrganizationActions = useCallback(
     (scope: SessionWorkspaceScope) => {
       if (scope.kind === 'unknown' || scope.kind === 'untrusted') return false;
@@ -3137,6 +3444,17 @@ export function WebShellSidebar({
   // freshness no longer exist. An entry whose row no loaded page carries
   // stays until it does (or the RPC fails), rendering the row from its
   // snapshot in the pinned section meanwhile.
+  //
+  // 日本語
+  // 確定済みのオーバーレイエントリは、読み込み済みページのどれかがその行を含んだ時点で破棄する。
+  // 楽観的なピン状態はストアがページ自体の中に持っている（applySessionPinToggle）ので、
+  // ページがストア適用済みの切り替えを持っていても、正式な再取得結果を持っていても、
+  // 行が含まれていれば正しい。どちらにせよオーバーレイが寄与することはもう無い。
+  // 「含んでいるか」はピン状態の問題であり、変動（patchSession やライブ状態の更新）は
+  // ピン状態に触れずにページ参照を作り直すだけなので、変動によってエントリが早すぎる破棄も
+  // 取り残しも起きない（ページ参照の新しさをキーにしていた R5-1 の経路はもう存在しない）。
+  // どの読み込み済みページにも行が無いエントリは、載るまで（または RPC 失敗まで）残り、
+  // その間はスナップショットからピン留めセクションに行を描画する。
   useEffect(() => {
     if (optimisticPins.size === 0) return;
     const staleIdentities: string[] = [];
@@ -3171,6 +3489,8 @@ export function WebShellSidebar({
         return;
       // Rows fetched through the pinned filter stay unless an optimistic
       // unpin flips them; rows merged from other pages must be pinned.
+      // ピン留めフィルターで取得した行は、楽観的なピン解除で反転しない限り残す。
+      // 他のページから統合する行はピン留めされていなければならない。
       if (session.isPinned === false) return;
       if (options.requirePinned && session.isPinned !== true) return;
       byId.set(getIdentityForSession(session), session);
@@ -3183,11 +3503,14 @@ export function WebShellSidebar({
     }
     // The all-sessions page carries optimistic pins before the pinned page
     // refetch lands.
+    // 全セッションのページは、ピン留めページの再取得が届く前から楽観的なピンを持っている。
     for (const rawSession of sessions) {
       addCandidate(applyOptimisticPin(rawSession), { requirePinned: true });
     }
     // A row pinned from a workspace section that no loaded page carries yet
     // renders from its optimistic snapshot so the pin still feels instant.
+    // ワークスペースのセクションからピン留めされ、まだどの読み込み済みページにも無い行は、
+    // 楽観的スナップショットから描画する。こうしてピン留めが即座に反映されたように感じさせる。
     for (const [identity, entry] of optimisticPins) {
       if (!entry.pinned || byId.has(identity)) continue;
       addCandidate(applyOptimisticPin(entry.session), { requirePinned: true });
@@ -3206,6 +3529,8 @@ export function WebShellSidebar({
     workspaceFilter,
   ]);
   // Track actual Pinned membership so duplicate rows share one rename form.
+  // 実際にピン留めセクションに属しているかを追跡し、重複して表示される行（ピン留め欄と
+  // 通常欄の両方）が 1 つのリネームフォームを共有できるようにする。
   const pinnedSectionIdentities = useMemo(
     () =>
       new Set(pinnedSessions.map((session) => getIdentityForSession(session))),
@@ -3327,6 +3652,8 @@ export function WebShellSidebar({
   ]);
   // The metadata-mutation capability, independent of any one menu item, so
   // Bind PR can gate on its own `bindPr` key rather than riding on `rename`.
+  // メタデータ変更が可能かどうか（特定のメニュー項目とは独立した判定）。これにより「PR を紐付け」が
+  // `rename` に便乗せず、自身の `bindPr` キーで可否を判定できる。
   const canMutateSessionMetadata = useCallback(
     (session: DaemonSessionSummary) => {
       const scope = resolveSessionWorkspaceScope(session);
@@ -3369,6 +3696,10 @@ export function WebShellSidebar({
       // only offered once nothing is running. Background work blocks any row:
       // the delete route has no idle guard, so it would kill work the row
       // advertises, and the Session Overview card already refuses it.
+      // 現在のセッションも削除可能（issue #12619）だが、クライアントがアタッチしているセッションを
+      // 削除するとそのランタイムが破棄されるので、何も実行していないときだけ提示する。
+      // バックグラウンド処理があればどの行でも削除不可。削除ルートにはアイドル確認が無いので、
+      // 行が表示している処理を殺してしまうため（Session Overview のカードも既に拒否している）。
       !sessionBlocksDelete(session, isCurrentSession(session)) &&
       canShowDeleteSession(session),
     [canShowDeleteSession, isCurrentSession],
@@ -3555,12 +3886,16 @@ export function WebShellSidebar({
   const qwenCodeVersion = connection.capabilities?.qwenCodeVersion || '';
   // Numeric releases render as "v1.2.3"; a non-semver fallback such as
   // "unknown" is shown as-is so we never produce a bogus "vunknown".
+  // 数字で始まるリリース番号は "v1.2.3" と表示する。"unknown" のような semver でない
+  // フォールバック値はそのまま表示し、"vunknown" のような誤った表示を作らない。
   const versionLabel = qwenCodeVersion
     ? /^\d/.test(qwenCodeVersion)
       ? `v${qwenCodeVersion}`
       : qwenCodeVersion
     : '';
   // Keep action buttons compact; the version and update share a separate row.
+  // 操作ボタンはコンパクトに保ち、バージョン表示と更新ボタンは別の行で共有する
+  // （サイドバー幅が SIDEBAR_FOOTER_COMPACT_WIDTH 未満のとき）。
   const footerCompact =
     !collapsed && sidebarWidth < SIDEBAR_FOOTER_COMPACT_WIDTH;
   const sidebarStyle = {
@@ -3693,6 +4028,9 @@ export function WebShellSidebar({
       // Empty catalogs still settle the latch — sessions/groups hydrate on
       // independent requests, so readiness cannot wait for a non-empty list.
       // Failures must not settle it (see sessionsCatalogReady above).
+      // 空のカタログでもラッチは確定させる。セッションとグループは別々のリクエストで揃うので、
+      // 空でないリストを待っていては準備完了にできない。失敗時には確定させない
+      // （上の sessionsCatalogReady を参照）。
       setGroupsCatalogReady(true);
     } catch (err) {
       onError(err, t('sidebar.groupsLoadFailed'));
@@ -3729,6 +4067,9 @@ export function WebShellSidebar({
       // workspace (openGroupMenuFromAnchor loads menuGroups from the
       // session's own workspace) — don't clobber it with the primary
       // workspace's catalog on every reconcile.
+      // 開いているグループメニューは別ワークスペースのセッションに紐付いている可能性がある
+      // （openGroupMenuFromAnchor はそのセッション自身のワークスペースから menuGroups を読み込む）。
+      // 整合処理のたびに主ワークスペースのカタログで上書きしないこと。
       if (!groupMenuOpenRef.current) {
         setMenuGroups(primaryLiveStateGroupCatalog.groups);
         setColorOptions(primaryLiveStateGroupCatalog.colorOptions);
@@ -3824,6 +4165,8 @@ export function WebShellSidebar({
 
   // The max width derives from window size, so re-clamp when the window
   // shrinks below a previously stored wider sidebar.
+  // 最大幅はウィンドウサイズから導出されるので、以前保存した広い幅よりウィンドウが
+  // 小さくなったときは幅を再度丸め直す。
   useEffect(() => {
     function handleWindowResize() {
       setSidebarWidth((current) => clampSidebarWidth(current, sidebarMinWidth));
@@ -3849,6 +4192,14 @@ export function WebShellSidebar({
     // once (the dot and the accessible name). Only a contribution that is
     // actively refreshed may certify. On live-state daemons the secondary
     // catalog path is unloaded regardless, so nothing fresh is hidden.
+    //
+    // 日本語
+    // 副ワークスペースの状態は、状態表示面が隠れている間だけ読み込み・ポーリングされる。
+    // Home 列が見えている間は保持されたカタログページは更新されなくなる。それをここに混ぜると、
+    // デーモン側で既に解決済みかもしれない承認待ち/質問を、レール上の 2 か所（ドットと
+    // アクセシブルネーム）に同時に描いてしまう。状態を「保証」してよいのは能動的に更新されている
+    // データだけ。ライブ状態対応デーモンでは副カタログ経路はどのみち読み込まれないので、
+    // 新しい情報が隠されることはない。
     const eligibleSecondarySessions = secondaryStatusQueriesActive
       ? secondaryActiveSessions
       : [];
@@ -3912,11 +4263,16 @@ export function WebShellSidebar({
   // Channel grouping rides the session poll cadence: instances added or
   // removed while the channel source is active must reach the grouping logic
   // without a source switch.
+  // チャンネル別グループ化はセッションのポーリング周期に乗る。channel ソースが有効な間に
+  // 追加・削除されたチャンネルインスタンスを、ソースを切り替えなくてもグループ化処理に反映させるため。
+  // 【補足】InFlightRef は「前回のリクエストがまだ処理中なら次を投げない」ための多重実行防止フラグ。
   const channelCatalogPollInFlightRef = useRef(false);
   useEffect(() => {
     if (!daemonAvailable || !channelGroupingEnabled) return;
     // Back off on the channels hook's OWN failures too — a persistently
     // failing channels endpoint must not be re-requested every 2s.
+    // channels フック自身の失敗でも間隔を広げる（バックオフ）。失敗し続けるチャンネル
+    // エンドポイントに 2 秒ごとに再リクエストしてはならない。
     const pollInterval =
       !error && !channelCatalogError
         ? ACTIVE_SESSION_POLL_INTERVAL_MS
@@ -4008,6 +4364,10 @@ export function WebShellSidebar({
   // on re-subscription, so it must never become the tracker baseline: the
   // diff below would measure completions against pre-visible rows and
   // repaint a watched completion as unread on the next poll.
+  // ストアが「表示期間より前」から保持していたページは、再購読時に再取得されないので、
+  // 追跡の基準（baseline）にしてはならない。そうすると下の差分計算が表示前の行と比較して完了を
+  // 判定し、ユーザーが既に見た完了を次のポーリングで「未読」として再描画してしまう。
+  // 【補足】ここでは「実行中→完了」の遷移を検出して未読の完了マークを付ける処理を行っている。
   const hiddenSinceRef = useRef(0);
   const previousStatusSurfaceHiddenRef = useRef(statusSurfaceHidden);
   if (statusSurfaceHidden && !previousStatusSurfaceHiddenRef.current) {
@@ -4023,6 +4383,11 @@ export function WebShellSidebar({
       // compared against that frozen running snapshot on the next hidden
       // cycle and repainted as an unread completion. Nulling the baseline
       // makes the first hidden cycle after a visible period baseline-only.
+      // 副ワークスペースのクエリは表示面が隠れている間しか動かないので、放っておくと基準値は
+      // 最後に隠れていた時のスナップショットで凍結する。すると Home 列が見えている間にユーザーが
+      // 見届けた完了が、次に隠れた周期で凍結済みの「実行中」スナップショットと比較され、
+      // 未読の完了として再描画されてしまう。基準を null にすることで、表示期間の後の最初の
+      // 隠れた周期は「基準を取るだけ」になる。
       previousSecondaryRunningBySourceRef.current[sessionSource] = null;
       return;
     }
@@ -4033,6 +4398,8 @@ export function WebShellSidebar({
         // An unstamped or pre-hidden snapshot is not fresh yet: the store's
         // retained page skips refetch on re-subscription, and the first new
         // data only arrives with the armed poll.
+        // 時刻が付いていない、または隠れる前のスナップショットはまだ新しくない。ストアが保持した
+        // ページは再購読時に再取得をスキップし、最初の新しいデータは開始したポーリングでしか届かない。
         return (snapshot.updatedAt ?? 0) < hiddenSinceRef.current;
       })
     ) {
@@ -4106,6 +4473,7 @@ export function WebShellSidebar({
         await workspace.refreshCapabilities?.();
       } catch {
         // The mutation already converged; a later refresh will reconcile.
+        // 変更自体は既に反映済み。後の更新で整合されるので、ここでの失敗は無視する。
       }
       if (!sidebarMountedRef.current) return;
       void reload().catch(() => undefined);
@@ -4130,6 +4498,8 @@ export function WebShellSidebar({
     // The forced retry cannot target the workspace the active session lives
     // in; the dialog explains and disables it, the hook enforces it against
     // a stale click.
+    // 強制リトライ（force）は、アクティブなセッションが属するワークスペースを対象にできない。
+    // ダイアログ側で理由を説明して無効化し、古いクリック（stale click）に対してはフックが強制する。
     blockForce: (candidate) =>
       Boolean(connection.sessionId) &&
       connection.workspaceCwd === candidate.cwd,
@@ -4169,10 +4539,14 @@ export function WebShellSidebar({
       // shows without waiting for the next connection tick. The rename has
       // already converged, so a failed refresh is not a rename failure — a
       // later poll tick reconciles the label.
+      // 行のラベルは capabilities の一覧から読むので、次の接続更新を待たずに新しい名前が出るよう
+      // 再取得する。リネーム自体は反映済みなので、再取得の失敗はリネームの失敗ではない
+      // （後のポーリングでラベルは整合される）。
       try {
         await workspace.refreshCapabilities?.();
       } catch {
         // Reconciled by the next capabilities refresh.
+        // 次回の capabilities 再取得で整合される。
       }
     },
     [
@@ -4204,6 +4578,8 @@ export function WebShellSidebar({
         onError(error, t('sidebar.openWorkspaceFolderFailed'));
         // Rethrow so the hover popover keeps its idle icon on a failure the
         // toast already reported.
+        // 再 throw して、トーストで報告済みの失敗のときホバーポップオーバーがアイドル時の
+        // アイコンのままになるようにする。
         throw error;
       }
     },
@@ -4226,11 +4602,15 @@ export function WebShellSidebar({
     (candidate: DaemonWorkspaceCapability) => {
       // Deferred so a client without the reload method (older SDK) reports
       // through onError instead of throwing out of the menu handler.
+      // Promise.resolve().then(...) で遅延実行する。reload メソッドを持たないクライアント（古い SDK）でも、
+      // メニューハンドラから例外が飛び出すのではなく onError 経由で報告されるようにするため。
       void Promise.resolve()
         .then(() => workspace.client.workspaceByCwd(candidate.cwd).reload())
         .then(() => {
           // A reload re-reads settings and may restart the child; refetch the
           // per-workspace lists and chips instead of waiting a poll interval.
+          // リロードは設定を読み直し、子プロセスを再起動することもある。ポーリング間隔を待たずに
+          // ワークスペースごとの一覧とチップを再取得する。
           setWorkspaceSessionsReloadToken((token) => token + 1);
         })
         .catch((error: unknown) => {
@@ -4240,6 +4620,9 @@ export function WebShellSidebar({
     [onError, t, workspace.client],
   );
 
+  // 【補足】「新規セッション」ボタンの処理。creatingSessionRef で二重クリックによる多重作成を防ぎ、
+  // デーモン過負荷（overloadPaused）中は作成せずに通知だけ行う。実際の作成は props の
+  // onNewSession（App.tsx 側）に委譲する。
   const handleNewSession = useCallback(
     (workspaceCwd?: string, fromRecent = false) => {
       if (creatingSessionRef.current) return;
@@ -4298,6 +4681,8 @@ export function WebShellSidebar({
 
   // Same re-entrancy guard, busy state and catalog invalidation as a plain
   // new task; only the creation callback differs.
+  // 通常の新規タスクと同じ再入防止ガード（creatingSessionRef）・処理中状態・カタログ無効化を使い、
+  // 作成コールバックだけが異なる（git worktree で作業するセッションを作る）。
   const handleNewWorktreeSession = useCallback(
     (workspaceCwd?: string) => {
       if (!onNewWorktreeSession || creatingSessionRef.current) return;
@@ -4347,6 +4732,11 @@ export function WebShellSidebar({
     ],
   );
 
+  // 【補足】セッション行クリック時の処理。現在表示中のセッションなら選択通知だけ行い、
+  // それ以外は「未読の完了」マークを外して処理中（busy）にし、props の onLoadSession
+  // （App.tsx 側でチャット画面を表示し loadSidebarSession() でセッションを読み込む）を呼ぶ。
+  // `void (async () => { ... })()` は、useCallback 自体は同期関数のまま非同期処理を
+  // 投げっぱなし（fire-and-forget）で実行する書き方。void は「戻り値の Promise を意図的に無視する」印。
   const handleLoadSession = useCallback(
     (sessionId: string, workspaceCwd?: string, artifactCount?: number) => {
       const sessionIdentity = getSessionIdentity(
@@ -4370,6 +4760,8 @@ export function WebShellSidebar({
           // Preserve the two-argument call shape when no count is known:
           // embedders (and their tests) pin the exact argument list, and an
           // explicit undefined third argument is a different call.
+          // 件数が不明なときは 2 引数の呼び出し形を保つ。埋め込み側（とそのテスト）は正確な引数リストを
+          // 固定しており、第 3 引数に明示的な undefined を渡すのは別の呼び出しとみなされるため。
           if (artifactCount !== undefined) {
             await onLoadSession(sessionId, workspaceCwd, artifactCount);
           } else {
@@ -4462,6 +4854,8 @@ export function WebShellSidebar({
       }
       // Live disables search; clear its open state so returning does not
       // reopen the dialog and steal focus. Channels still supports search.
+      // Live では検索が無効なので開状態をクリアし、戻ったときにダイアログが再び開いて
+      // フォーカスを奪わないようにする。Channels は引き続き検索に対応している。
       if (liveView) {
         setSearchOpen(false);
       }
@@ -4481,6 +4875,12 @@ export function WebShellSidebar({
       // dismissal unmounts a focused input without firing blur. A stale
       // group picker would likewise block dismissal of the next
       // hover-opened switcher.
+      // 開いたまま残った検索やリネームエディターがあると、折りたたみ時のホバーポップオーバー内に
+      // 自動フォーカス付きの入力欄がマウントされ、ホバーで開くたびに入力欄（composer）から
+      // フォーカスを奪ってしまう。そこで折りたたみ表示面が見えていないとき（サイドバーの折りたたみ・
+      // ホバーアウト・閉じる操作）は毎回リセットする。Radix の外側操作による閉じ処理は、
+      // フォーカス中の入力欄を blur を発火させずにアンマウントする。古いグループ選択も同様に、
+      // 次にホバーで開く切り替え UI の閉じ処理を妨げてしまう。
       setSearchOpen(false);
       cancelRename();
       setGroupMenu(null);
@@ -4532,6 +4932,8 @@ export function WebShellSidebar({
           // The daemon clamps displayName to 256 chars and reports the stored
           // value; propagate that instead of the locally typed string so the
           // catalog cache never disagrees with the daemon.
+          // デーモンは displayName を 256 文字に切り詰め、保存した値を返す。ローカルで入力した文字列
+          // ではなくその値を反映させ、カタログのキャッシュがデーモンと食い違わないようにする。
           const effectiveName =
             typeof result?.displayName === 'string' && result.displayName
               ? result.displayName
@@ -4597,6 +4999,8 @@ export function WebShellSidebar({
       }
       // Close the editor before the round trip: the draft is committed, and
       // holding the form open until the daemon answers reads as a stall.
+      // 往復通信の前にエディターを閉じる。下書きは確定済みであり、デーモンの応答まで
+      // フォームを開いたままにすると固まったように見えるため。
       if (editingSessionIdentityRef.current === sessionIdentity) {
         cancelRename();
       }
@@ -4668,6 +5072,8 @@ export function WebShellSidebar({
     setBindPrError(undefined);
     // A write left in flight by a dismissed dialog must not render the newly
     // opened form dead; invalidate it and reset the flag for the new request.
+    // 閉じられたダイアログが処理中のまま残した書き込みで、新しく開いたフォームが操作不能に
+    // なってはいけない。古いリクエストを無効化し、新しいリクエスト用にフラグをリセットする。
     bindPrRequestRef.current++;
     setBindPrSubmitting(false);
     setBindPrCandidate(session);
@@ -4685,6 +5091,17 @@ export function WebShellSidebar({
   // neither render a newly opened form dead nor close/error it when it settles
   // (even if the same session is reopened). The catalog refresh still runs:
   // the binding was persisted regardless of the dialog's fate.
+  //
+  // 日本語
+  // 補助的な PR 登録。saveRename と同じワークスペース振り分けを行う（現在のセッション → 自身の
+  // セッション操作、他のセッション → 所属ワークスペースのメタデータ用ルート、cwd の無い行 →
+  // グローバルルート）。saveRename と違ってスタンドアロン用の分岐は無い。スタンドアロンの行
+  // （「最近」の行を含む）はメタデータルートが displayName しか受け付けないので、この項目を表示しない。
+  // 単調増加するリクエストトークンで、送信中フラグと確定時の書き込みを、それを所有する
+  // リクエストに限定する。ダイアログを閉じたり開き直したりするとトークンが進むので、閉じられた
+  // ダイアログが残した書き込みが、新しく開いたフォームを操作不能にしたり、確定時にそれを閉じたり
+  // エラー表示したりすることはない（同じセッションを開き直した場合でも）。カタログ更新は実行する。
+  // ダイアログがどうなっても紐付けは保存済みだからだ。
   const bindPrRequestRef = useRef(0);
   const submitBindPr = useCallback(
     (pr: BindSessionPrPayload) => {
@@ -4718,6 +5135,8 @@ export function WebShellSidebar({
           }
           // Only surface the error on the still-open dialog; if the user
           // dismissed it mid-write the failure is dropped (they cancelled).
+          // エラーはまだ開いているダイアログにだけ表示する。書き込み途中でユーザーが閉じた場合は
+          // キャンセルしたものとみなし、失敗は捨てる。
           if (bindPrRequestRef.current !== request) return;
           setBindPrError(
             err instanceof Error
@@ -4834,6 +5253,9 @@ export function WebShellSidebar({
     ],
   );
 
+  // 【補足】削除確認ダイアログで「削除」を押したときの処理。セッションが属するワークスペースの
+  // 状態（SessionWorkspaceScope）に応じて、ワークスペース限定の API か通常の削除 API かを選び、
+  // 成功後に onSessionsDeleted で App.tsx へ通知する。
   const confirmDeleteSession = useCallback(() => {
     if (!deleteCandidate) return;
     const sessionId = deleteCandidate.sessionId;
@@ -4845,6 +5267,8 @@ export function WebShellSidebar({
     // Captured before the request: the daemon's terminal `session_closed`
     // frame clears `connection.sessionId` before the delete resolves, so this
     // is the last point where the attachment is still readable (#12619).
+    // リクエスト前に控えておく。デーモンの終端フレーム `session_closed` は削除の完了より前に
+    // `connection.sessionId` をクリアするので、ここがアタッチ先をまだ読める最後の地点（#12619）。
     const attachedSessionId = isCurrentSession(deleteCandidate)
       ? sessionId
       : undefined;
@@ -5069,6 +5493,7 @@ export function WebShellSidebar({
                 groupEditor.targetSession.sessionId,
                 // Assigning a named group clears any color tag (single choice
                 // in the UI), matching assignSessionGroup.
+                // 名前付きグループへの割り当ては色タグを消す（UI 上は択一）。assignSessionGroup と同じ。
                 { groupId: group.id, color: null },
               );
               bumpWorkspaceReload();
@@ -5214,6 +5639,11 @@ export function WebShellSidebar({
     }
   }, [canOrganizeWorkspace, deleteGroupCandidate]);
 
+  // 【補足】ピン留めの切り替え（楽観的更新の代表例）。流れ:
+  //   1. optimisticPins とカタログストア（storeToggle）に即座に反映して画面を先に更新
+  //   2. デーモンの organization RPC を呼ぶ
+  //   3. 成功なら再取得で正式な状態に置き換え、失敗なら rollbackOptimistic で元に戻す
+  // 戻り値の boolean は切り替えを受け付けたかどうか（不可/処理中なら false）。
   const handleTogglePin = useCallback(
     async (session: DaemonSessionSummary) => {
       const sessionId = session.sessionId;
@@ -5267,6 +5697,8 @@ export function WebShellSidebar({
       // Reflect the toggle immediately. The catalog store applies it to
       // every loaded page so churn cannot drop it, and the refresh below
       // replaces those pages with authoritative state when it lands.
+      // 切り替えを即座に画面へ反映する。カタログストアが読み込み済みの全ページに適用するので
+      // 変動（churn）で消えることはなく、下の再取得が届いたらそれらのページを正式な状態で置き換える。
       applyOptimistic();
       storeToggle(targetPinned, optimisticPinnedAt);
       setSessionBusy(sessionId, true, session.workspaceCwd);
@@ -5319,6 +5751,8 @@ export function WebShellSidebar({
       const sessionIdentity = getIdentityForSession(session);
       // The daemon force-ends a live turn on archive; keep the current
       // session off-limits, mirroring the delete guard.
+      // デーモンはアーカイブ時に実行中のターンを強制終了する。削除のガードと同様に、
+      // 現在のセッションはアーカイブ対象外にする。
       if (!canArchiveSession(session)) return;
       if (busySessionIdsRef.current.has(sessionIdentity)) return;
       const scope = resolveSessionWorkspaceScope(session);
@@ -5607,6 +6041,8 @@ export function WebShellSidebar({
       sessionActions
         // Group and color are a single choice in the UI: assigning a named
         // group (or "Ungrouped", groupId=null) clears any color tag.
+        // グループと色は UI 上は択一。名前付きグループ（または「グループなし」、groupId=null）を
+        // 割り当てると色タグは消える。
         .updateSessionOrganization(sessionId, { groupId, color: null })
         .then(() => {
           bumpWorkspaceReload();
@@ -5655,6 +6091,7 @@ export function WebShellSidebar({
       }
       sessionActions
         // Picking a color clears any named-group assignment (single choice).
+        // 色を選ぶと名前付きグループの割り当ては消える（択一）。
         .updateSessionOrganization(sessionId, { color, groupId: null })
         .then(() => {
           bumpWorkspaceReload();
@@ -5748,6 +6185,11 @@ export function WebShellSidebar({
     ],
   );
 
+  // 【補足】セッション一覧をセクションに振り分ける中心処理。手順:
+  //   1. 各セッションを「色バケット」「名前付きグループ」「定期タスク」「その他（Ungrouped/recent）」に分類
+  //   2. 色セクション（空は出さない）→ グループセクション（空でも出す）→ 定期タスク → recent の順に並べる
+  // 結果の SessionSection[] は後段の描画（SessionGroupSection 等）と、新規セクションの
+  // 自動折りたたみ判定の useEffect で使われる。useMemo なので依存値が変わったときだけ再計算する。
   const sessionSections = useMemo<SessionSection[]>(() => {
     const validGroupIds = new Set(groups.map((group) => group.id));
     const sessionsByColor = new Map<
@@ -5771,9 +6213,19 @@ export function WebShellSidebar({
     // the pinned ones) preserves the daemon catalog order — pinned rows sort
     // first there — so a pinned member is never pushed behind its section's
     // preview limit by rows it sorts ahead of.
+    //
+    // 日本語
+    // ソースで絞り込んだカタログを、ピン留め行も含めて 1 回の走査でバケットに振り分ける。
+    // ピン留め行はピン留めセクションへ持ち上げられるが、所属するグループ/色セクションにも残す必要がある。
+    // そうしないと、全メンバーがピン留めされたセクションが `· 0` と表示され、所属が失われた状態と
+    // 区別できなくなる（#10391）。（ピン留めされていない行を先に振り分けてピン留め行を後から足すのでなく）
+    // 1 回で走査することでデーモンのカタログ順（ピン留め行が先頭に来る）を保ち、ピン留めメンバーが
+    // 自分より後ろに並ぶ行によってセクションのプレビュー上限の外へ押し出されないようにする。
     for (const session of sourceScopedSessions) {
       // Color takes precedence: the picker keeps color and group mutually
       // exclusive, but stay defensive if a store somehow carries both.
+      // 色を優先する。ピッカーは色とグループを排他にしているが、万一ストアが両方を持っていても
+      // 安全に動くよう防御的に書いている。
       if (
         organizationEnabled &&
         session.color &&
@@ -5799,6 +6251,9 @@ export function WebShellSidebar({
       // (renderable) group stays Pinned-section-only; it never spills into
       // Ungrouped. The channel source has no Pinned section, so its pinned
       // rows keep the normal Ungrouped bucket.
+      // ピン留めセクションを持つソースでは、（描画可能な）グループを持たないピン留めセッションは
+      // ピン留めセクションだけに表示し、Ungrouped には漏らさない。channel ソースにはピン留めセクションが
+      // 無いので、そのピン留め行は通常どおり Ungrouped バケットに入れる。
       if (session.isPinned && selectedSessionSource !== 'channel') {
         continue;
       }
@@ -5807,6 +6262,8 @@ export function WebShellSidebar({
     const sections: SessionSection[] = [];
     // Color buckets first, in palette order; only render non-empty ones so the
     // sidebar never shows six empty color headers.
+    // まず色バケットをパレット順に並べる。空でないものだけ描画し、6 つの空の色見出しが
+    // 並ぶことがないようにする。
     for (const color of SESSION_GROUP_COLORS) {
       const colorSessions = sessionsByColor.get(color);
       if (!colorSessions || colorSessions.length === 0) continue;
@@ -5820,6 +6277,7 @@ export function WebShellSidebar({
       });
     }
     // Named groups next, kept visible even when empty.
+    // 次に名前付きグループ。空でも表示し続ける（ユーザーが作ったグループなので）。
     for (const group of groups) {
       const groupSessions = sessionsByGroupId.get(group.id) ?? [];
       sections.push({
@@ -5853,12 +6311,17 @@ export function WebShellSidebar({
     t,
   ]);
 
+  // 【補足】新しく現れたセクションを自動で折りたたむ effect。初回同期（ラッチが立っている間）は
+  // 既知のセクション ID として登録するだけで折りたたまず、セッション途中で現れたセクションだけ
+  // 折りたたみ状態に追加する。
   useEffect(() => {
     const activeSections = channelSessionSections ?? sessionSections;
     if (selectedSessionSource === 'channel') {
       if (!channelCatalogLoaded) return;
       // The refetch for the new source retains the previous source's page
       // until it settles; wait for a page fetched for the channel source.
+      // 新ソースの再取得は、確定するまで前のソースのページを保持している。channel ソース用に
+      // 取得したページを待つ。
       if (settledSessionsSourceRef.current !== 'channel') return;
     } else {
       if (!sessionsCatalogReady) return;
@@ -5874,6 +6337,8 @@ export function WebShellSidebar({
       // still register as initial
       // — channel sessions are externally driven and can arrive while the
       // tab is open on an empty settle.
+      // 最初のカタログが空ならラッチを維持し、最初の実際のセクションを引き続き「初期」として登録させる。
+      // チャンネルのセッションは外部から発生するので、空の確定でタブを開いている間に届くことがある。
       if (activeSections.length === 0) return;
       awaitingInitialSessionCatalogBySourceRef.current[sessionSource] = false;
       for (const id of unseenIds) knownSessionSectionIdsRef.current.add(id);
@@ -5882,6 +6347,7 @@ export function WebShellSidebar({
     if (unseenIds.length === 0) return;
     for (const id of unseenIds) knownSessionSectionIdsRef.current.add(id);
     // Brand-new sections that appear mid-session still start collapsed.
+    // セッション途中で現れた全く新しいセクションは、折りたたんだ状態で始める。
     setCollapsedSessionSectionIds((current) => {
       const next = new Set(current);
       for (const id of unseenIds) next.add(id);
@@ -5917,6 +6383,10 @@ export function WebShellSidebar({
     });
   }, []);
 
+  // 【補足】サイドバー右端のリサイズハンドルを押したときの処理。pointermove/pointerup を
+  // window に登録してドラッグ中の幅を更新し、離したときに幅を確定・保存する（writeSidebarWidth）。
+  // 一定以上左へ引くと折りたたみ（onCollapsedChange(true)）になる。teardown はリスナー解除と
+  // body のカーソル等の復元を行う後始末関数で、次のドラッグ開始やアンマウント時にも呼ばれる。
   const handleResizePointerDown = useCallback(
     (event: ReactPointerEvent<HTMLDivElement>) => {
       if (collapsed || mobileOpen) return;
@@ -5924,6 +6394,8 @@ export function WebShellSidebar({
       resizeTeardownRef.current?.(true);
       // Suppress the width transition before measuring so a drag started
       // mid-animation measures the settled width, not an intermediate one.
+      // 計測前に幅のトランジション（CSS アニメーション）を止め、アニメーション途中で始まった
+      // ドラッグでも途中の値ではなく落ち着いた幅を計測するようにする。
       sidebarRef.current?.classList.add(styles.resizing);
       setIsResizing(true);
       const startX = event.clientX;
@@ -5931,6 +6403,8 @@ export function WebShellSidebar({
         sidebarRef.current?.getBoundingClientRect().width || sidebarWidth;
       // Collapse-by-drag restores the state width, never the measured one:
       // the rect can lag a running transition or sit under the container cap.
+      // ドラッグによる折りたたみからの復帰では、計測値ではなく state 上の幅を復元する。
+      // 実測の矩形は進行中のトランジションに遅れていたり、コンテナ上限で縮められていたりするため。
       const startStateWidth = sidebarWidth;
       const previousCursor = document.body.style.cursor;
       const previousUserSelect = document.body.style.userSelect;
@@ -5942,6 +6416,7 @@ export function WebShellSidebar({
         event.currentTarget.setPointerCapture(event.pointerId);
       } catch {
         // Pointer capture is best-effort; window listeners still handle drag.
+        // ポインターキャプチャはベストエフォート。失敗しても window のリスナーでドラッグは処理できる。
       }
       function getRawWidth(clientX: number) {
         return startWidth + clientX - startX;
@@ -5987,6 +6462,9 @@ export function WebShellSidebar({
         // here would store the container-capped rendered width over the user's
         // wider preference; pointer moves may also have clamped the state
         // width to that cap, so restore the pre-drag width in state as well.
+        // 動かさずに押して離しただけならドラッグではなくクリック。ここで保存すると、コンテナ上限で
+        // 縮められた描画幅で、ユーザーのより広い設定を上書きしてしまう。ポインター移動で state 上の幅も
+        // その上限に丸められている可能性があるので、ドラッグ前の幅を state にも復元する。
         if (upEvent.clientX === startX) {
           setSidebarWidth(clampSidebarWidth(startStateWidth, sidebarMinWidth));
           teardown(true);
@@ -6006,6 +6484,9 @@ export function WebShellSidebar({
         // bound the start width could never move the visible edge. Storing
         // the capped width would let a temporarily narrow host shrink the
         // user's preference, so keep the pre-drag (window-capped) width.
+        // 開始時の幅が既にコンテナ上限に縛られていて、上限を越えた位置で終わったドラッグは、
+        // 見えている端を一度も動かせていない。上限で丸めた幅を保存すると一時的に狭いホストが
+        // ユーザーの設定を縮めてしまうので、ドラッグ前の（ウィンドウ上限基準の）幅を保つ。
         const cappedByContainer =
           rawWidth >= getSidebarDragMaxWidth(containerWidth) &&
           startStateWidth > nextWidth;
@@ -6015,6 +6496,11 @@ export function WebShellSidebar({
         // narrow value on an ordinary leftward jitter. Map the pointer delta
         // onto the state width instead; the visible width still renders under
         // the cap, the same snap the past-cap branch already accepts.
+        // 上限が効いている間は描画された端がポインターに追従できないので、矩形ベースの差分は
+        // 左右「どちらの方向でも」コンテナ基準になる。それを保存すると、ちょっと左にぶれただけで
+        // ウィンドウ基準の設定を狭い値で上書きしてしまう。代わりにポインターの移動量を state 上の幅に
+        // 写像する。見える幅は上限の下に描画されたままで、上限超過の分岐が既に受け入れているのと同じ
+        // スナップ（吸着）になる。
         const capBoundAtStart = startStateWidth > startWidth;
         const finalWidth = cappedByContainer
           ? clampSidebarWidth(startStateWidth, sidebarMinWidth)
@@ -6205,6 +6691,11 @@ export function WebShellSidebar({
     [autofixPrCtx, getSessionWorkspaceCwd, sessionActionItems, t],
   );
 
+  // 【補足】1 つのセッション行を描画する関数。通常行・アーカイブ行・スタンドアロン行・「最近」行・
+  // ツリー表示（サブエージェント等）を options で切り替えて共通化している。行の中では
+  // リネームエディター、Git ブランチ・PR・ゴールのマーカー、ホバー時の操作ボタン、
+  // ドロップダウンメニュー（SessionMenu）などを組み立てる。useCallback で関数参照を安定させ、
+  // 子コンポーネントの不要な再描画を抑える。
   const renderSessionRow = useCallback(
     (
       session: DaemonSessionSummary,
@@ -6240,6 +6731,7 @@ export function WebShellSidebar({
       const label = getSessionLabel(session, t('sidebar.untitledSession'));
       const stamp = session.updatedAt || session.createdAt;
       // Rows stay text-only; the precise date lives in the hover popover.
+      // 行自体はテキストのみ。正確な日時はホバー時のポップオーバーに表示する。
       const time = stamp ? formatDateTime(stamp) : '';
       const busy = standalone?.busy || busySessionIds.has(sessionIdentity);
       const exporting =
@@ -6250,6 +6742,9 @@ export function WebShellSidebar({
       // suppress the rename form on the duplicate row so only one input can
       // mount — a rival input's autofocus would blur this one and its blur
       // handler would cancel the rename.
+      // ピン留めされたグループメンバーはピン留めセクションにも描画される。呼び出し側は重複行の
+      // リネームフォームを抑止し、入力欄が 1 つしかマウントされないようにする。もう一方の入力欄が
+      // autofocus するとこちらが blur し、その blur ハンドラがリネームをキャンセルしてしまうため。
       const isEditing =
         !standalone &&
         !recent &&
@@ -6268,9 +6763,12 @@ export function WebShellSidebar({
       ) : null;
       const prBadge = <SessionPrBadge prs={session.prs ?? []} compact />;
       // Completed goals render no marker, matching the Goals listings' filter.
+      // 完了済みのゴールにはマーカーを出さない（Goals 一覧のフィルターと同じ）。
       const hasGoalMarker = hasVisibleGoal(session.goal);
       // Archived rows do not open on click, so their marker is a pure
       // indicator; the active row below renders the button variant.
+      // アーカイブ行はクリックで開かないので、マーカーは単なる表示。下のアクティブな行では
+      // ボタン版のマーカーを描画する。
       const goalMarker =
         hasGoalMarker && session.goal ? (
           <SessionGoalMarker goal={session.goal} />
@@ -6278,6 +6776,9 @@ export function WebShellSidebar({
       // The badge is a click target of its own right before the meta slot, so
       // its row keeps the slot at the hover actions' width instead of growing
       // it on hover — growing slid `#N` left and put Pin where it had been.
+      // バッジ（PR 番号やゴール）はメタ領域の直前にある独立したクリック対象なので、その行では
+      // ホバー時にメタ領域を広げず、最初からホバー操作ボタンの幅を確保しておく。広げると `#N` が
+      // 左へずれ、元の位置に Pin ボタンが来てしまう（誤クリックの原因）。
       const reserveActionsWidth =
         openableSessionPrs(session.prs ?? []).length > 0 || hasGoalMarker;
       const withDetails = (row: ReactElement) => (
@@ -6305,6 +6806,7 @@ export function WebShellSidebar({
               }
               // The starting spinner outranks the run dots, not the
               // actionable approval/question cues.
+              // 起動中スピナーは実行中ドットより優先するが、対応が必要な承認待ち/質問の表示よりは下。
               statusLabel={
                 liveStarting &&
                 !session.isWaitingForPermission &&
@@ -6562,12 +7064,17 @@ export function WebShellSidebar({
         !session.hasActivePrompt && session.activeWorkState === 'active';
       // Archiving closes the live session daemon-side, which would end the
       // running work; keep the action visible but inert while it runs.
+      // アーカイブするとデーモン側でライブセッションが閉じられ、実行中の処理が終わってしまう。
+      // 実行中は操作を表示したまま無効（押しても何もしない）にする。
       const running = hasLiveWork(session);
       const backgroundRunning =
         !session.hasActivePrompt && session.hasRunningBackgroundTasks;
       // The status dot is prompt-gated, so a turn in flight hides the background
       // dot. The busy marker must not be: it is the only place left that can
       // still say this row is running background work.
+      // 状態ドットはプロンプト実行中かどうかで切り替わるため、ターン実行中はバックグラウンドの
+      // ドットが隠れる。処理中マーカーは隠してはならない。この行がバックグラウンド処理を
+      // 実行中だと伝えられる唯一の場所だから。
       const backgroundTasks = session.hasRunningBackgroundTasks === true;
       const busyLabel = backgroundRunning
         ? t('background.running')
@@ -6591,6 +7098,10 @@ export function WebShellSidebar({
       // running or attention session never shows it. backgroundTurn is
       // checked alongside backgroundRunning because a notification turn can
       // ride it without a running background task.
+      // 保存済みの「途中で打ち切られた」ヒント（続きが必要）。ターンをライブで処理しているものが
+      // 無いときだけ表示するので、実行中や要対応のセッションには出ない。通知のターンは
+      // バックグラウンドタスクが動いていなくても backgroundTurn に乗ることがあるため、
+      // backgroundRunning と合わせて backgroundTurn も確認する。
       const needsContinuation =
         session.needsContinuation === true &&
         !running &&
@@ -6610,6 +7121,9 @@ export function WebShellSidebar({
       // `bindPr` item (not rename's); standalone sessions — including recents
       // rows, where the `standalone` adapter param is undefined — are excluded
       // because their metadata route only accepts displayName.
+      // PR 紐付けの可否は、メタデータ変更権限と独自の `bindPr` 項目（rename のものではない）で判定する。
+      // スタンドアロンのセッション（`standalone` アダプター引数が undefined になる「最近」の行も含む）は
+      // メタデータのルートが displayName しか受け付けないため対象外。
       const showBindPr =
         !standalone &&
         !recent?.isStandalone &&
@@ -6634,11 +7148,20 @@ export function WebShellSidebar({
       // `session_busy` while this tab is still attached, so offering it would be
       // a button that can never succeed. Keep it disabled until the user opens
       // another chat (leaving first, then deleting, is tracked separately).
+      // `showDelete` は既にワークスペース範囲のゲートを適用済み（スタンドアロン行は意図的に素通り）なので、
+      // 無効状態が扱うのは #12619 のルールだけ: このクライアントがアタッチしているセッションは
+      // アイドルになれば削除できる。例外はワークスペースの無い行で、このタブがアタッチしたままだと
+      // 削除ルートが `session_busy` を返すため、提示しても絶対に成功しないボタンになる。
+      // ユーザーが別のチャットを開くまで無効にしておく（「離れてから削除」は別途追跡中）。
       const currentStandalone = Boolean(standalone?.active);
       // The attached session is only deletable once nothing runs (#12619).
       // Background work additionally blocks any row: the delete route has no
       // idle guard, so confirming would kill work the row says is running,
       // and the Session Overview card already refuses the same session.
+      // アタッチ中のセッションは何も実行していないときだけ削除できる（#12619）。
+      // さらにバックグラウンド処理はどの行でも削除を妨げる。削除ルートにはアイドル確認が無いので、
+      // 確定すると行が「実行中」と表示している処理を殺してしまう。Session Overview のカードも
+      // 同じセッションを既に拒否している。
       const deleteBlocked = sessionBlocksDelete(session, isCurrent);
       const deleteDisabled = busy || currentStandalone || deleteBlocked;
       const deleteDisabledTitle = currentStandalone
@@ -6651,6 +7174,8 @@ export function WebShellSidebar({
       const showGroup = !standalone && canOrganizeSession(session, 'group');
       // Archived sessions cannot load into a split pane (they leave an empty
       // pane), so the sidebar withholds the split action for them.
+      // アーカイブ済みセッションは分割ペインに読み込めない（空のペインが残る）ので、
+      // サイドバーはそれらに分割操作を出さない。
       const showSplit =
         !standalone &&
         !isArchived &&
@@ -6665,6 +7190,8 @@ export function WebShellSidebar({
         !splitSessionIds?.includes(session.sessionId);
       // A pane that is already in the open split: adding it again is a
       // no-op, so offer the same disabled treatment as the capacity case.
+      // 既に開いている分割に含まれるペイン。再度追加しても何も起きないので、
+      // 上限到達時と同じ無効表示にする。
       const splitAlreadyOpen = Boolean(
         splitSessionIds?.includes(session.sessionId),
       );
@@ -6673,6 +7200,10 @@ export function WebShellSidebar({
       // it like the archive sibling does for the current session. While the
       // split is open (splitSessionIds set), appending the current session
       // is a legitimate add and stays enabled.
+      // 分割が閉じている状態の現在のセッション: クリックすると表示中セッションだけの 1 ペイン分割を
+      // 作ることになり意味が無いので、隣のアーカイブ操作が現在のセッションに対してするのと同様に
+      // 無効にする。分割が開いている間（splitSessionIds が設定済み）は、現在のセッションを
+      // 追加するのは正当な操作なので有効のままにする。
       const splitCurrentDisabled = isCurrent && !splitSessionIds;
       const inlineActionCount =
         Number(showPin && inlineActionItems.has('pin')) +
@@ -6733,11 +7264,16 @@ export function WebShellSidebar({
           returnFocusEl: triggerEl ?? null,
         });
       };
+      // 【補足】ここから行の JSX を組み立てる。withDetails はホバー時の詳細ツールチップで包む関数。
+      // JSX 内コメント「Recent keeps its desktop buttons...」の訳: 「最近」の行はデスクトップでは
+      // 専用ボタンを維持し、タッチ操作ではアクションシートを使う。
       return withDetails(
         <SessionRowContainer
           // Always allow touch long-press on actionable rows (useLongPress
           // ignores mouse pointers) so hybrid-pointer iPads with an attached
           // trackpad still get long-press when tapped by hand.
+          // 操作可能な行では常にタッチの長押しを許可する（useLongPress はマウスのポインターを無視する）。
+          // トラックパッドを接続したハイブリッドポインターの iPad でも、指でタップすれば長押しが効くように。
           longPressEnabled={!isEditing && touchActionSheetAvailable}
           onLongPress={(rowEl) => {
             const trigger =
@@ -6770,6 +7306,8 @@ export function WebShellSidebar({
           onDoubleClick={(event) => {
             // Interactive descendants own double-click; it must not become a
             // title-rename gesture when a menu is reopened quickly.
+            // ダブルクリックは対話的な子要素が処理する。メニューを素早く開き直したときに、
+            // タイトルのリネーム操作として扱ってはならない。
             if (
               isTouchActions ||
               recent ||
@@ -6805,6 +7343,8 @@ export function WebShellSidebar({
               // Enter/Space on this button must not reach the row's own
               // keydown, which opens the session: one keypress would both
               // toggle the tree and navigate away.
+              // このボタン上の Enter/Space を、セッションを開く行自身の keydown に届かせてはならない。
+              // 届くと 1 回のキー入力でツリーの開閉とページ遷移の両方が起きてしまう（stopPropagation で伝播を止める）。
               onKeyDown={(event) => {
                 if (event.key === 'Enter' || event.key === ' ') {
                   event.stopPropagation();
@@ -6902,6 +7442,8 @@ export function WebShellSidebar({
                 )}
                 // Always set, so a row without actions does not grow to the
                 // stylesheet's fallback width on hover.
+                // 常に設定する。操作ボタンの無い行がホバー時にスタイルシートのフォールバック幅まで
+                // 広がらないようにするため。
                 style={
                   {
                     '--session-actions-width': `${
@@ -6944,6 +7486,9 @@ export function WebShellSidebar({
                     // rendered to carry the name: repeating it would make the
                     // row announce it twice, and a live-starting row swaps the
                     // dot for its own spinner, leaving this as the carrier.
+                    // 名前を付けないのは、状態ドットが実際に描画されて名前を担っている間だけ。
+                    // 重複させると読み上げが 2 回になる。ライブ起動中の行はドットを自前のスピナーに
+                    // 置き換えるので、その場合はこちらが名前を担う。
                     aria-label={
                       backgroundRunning && !liveStarting ? undefined : busyLabel
                     }
@@ -7102,6 +7647,9 @@ export function WebShellSidebar({
                               // still use the desktop DropdownMenu for pointer
                               // clicks, but open the Action Sheet when tapped
                               // by finger.
+                              // トラックパッドを接続したハイブリッドポインターの iPad では、ポインターの
+                              // クリックはデスクトップ用 DropdownMenu を使い、指でタップしたときは
+                              // アクションシートを開く。
                               if (event.pointerType === 'touch') {
                                 event.preventDefault();
                                 event.stopPropagation();
@@ -7339,6 +7887,9 @@ export function WebShellSidebar({
   // The Pinned section is not rendered in Live or Channels; a host check
   // that ignored that would let an off-screen Pinned row disable the reveal
   // guard for a row that is actually truncated.
+  // ピン留めセクションは Live や Channels では描画されない。それを無視したホスト判定だと、
+  // 画面外のピン留め行が、実際に切り詰められている行の「表示させる（reveal）」ガードを
+  // 無効にしてしまう。
   const pinnedSectionVisible = useMemo(
     () =>
       !liveView &&
@@ -7350,6 +7901,9 @@ export function WebShellSidebar({
   // there and a catalog's copy is `renameFormDisabled`; expanding that
   // catalog would only add rows nobody is editing. Shared with the
   // WorkspaceSection prop below so both reveal paths use one rule.
+  // ピン留めセクションがエディターを持っている場合、行は既にそこにマウントされており、カタログ側の
+  // 複製は `renameFormDisabled` になる。そのカタログを展開しても、誰も編集していない行が増えるだけ。
+  // 下の WorkspaceSection の prop と共有し、2 つの reveal 経路が同じ規則を使うようにする。
   const pinnedSectionHostsEditing = useMemo(
     () =>
       pinnedSectionVisible &&
@@ -7395,6 +7949,13 @@ export function WebShellSidebar({
     // sections pass the raw catalog against the fixed preview bound (their own
     // expansion count lives inside SessionGroupSection), while the flat list
     // passes rendered tree rows against its live visible count.
+    //
+    // 日本語
+    // リネームで必要なのは編集中の行を見せることだけ。カタログ全体（あるいはセクション全体）を
+    // 展開すると、ちょうどリネームエディターが開いた瞬間に数百行をマウントしてしまい、それが入力の
+    // もたつきの原因だった。下の共通のインデックス判定は、呼び出し側が切り出す（slice する）列で
+    // 測る。グループセクションは生のカタログを固定のプレビュー上限と比べ（各セクションの展開数は
+    // SessionGroupSection 内で管理）、フラットなリストは描画されたツリー行を現在の表示件数と比べる。
     const editingIndexBeyond = (index: number, bound: number): boolean =>
       !pinnedSectionHostsEditing &&
       editingSessionIdentity !== null &&
@@ -7414,6 +7975,8 @@ export function WebShellSidebar({
       // Measure the edited row in the rendered tree-row sequence (the one
       // actually sliced), not the raw catalog: collapsed parents hide their
       // children, so a raw-array index diverges from the rendered row count.
+      // 編集中の行の位置は、生のカタログではなく描画されるツリー行の並び（実際に slice される方）で
+      // 測る。折りたたまれた親は子を隠すので、生の配列のインデックスは描画行数とずれるため。
       const editingRowBeyondBound = editingIndexBeyond(
         treeRows.findIndex(
           (row) =>
@@ -7459,6 +8022,10 @@ export function WebShellSidebar({
     // Gate notices on the resource, not the filtered view: background
     // refreshes set loading/error while retaining the settled page, so a
     // filter-empty or empty-but-settled view must not flash or swap to retry.
+    // 通知の表示はフィルター後のビューではなくリソース（取得結果）の状態で判定する。
+    // バックグラウンド更新は確定済みページを保持したまま loading/error を立てるので、
+    // フィルターで空になったビューや、空だが確定済みのビューが点滅したり「再試行」に
+    // 切り替わったりしてはならない。
     if (loading && sessionsPage === undefined) {
       return null;
     }
@@ -7550,6 +8117,10 @@ export function WebShellSidebar({
                 // section is expanded its row hosts the rename form, so this
                 // duplicate row must not mount a second autofocused input.
                 // The separately paged Pinned catalog may not carry this row.
+                // ピン留めメンバーはピン留めセクションにも描画される。そのセクションが展開されている間は
+                // そちらの行がリネームフォームを持つので、この重複行が 2 つ目の自動フォーカス入力欄を
+                // マウントしてはならない。ただし別ページングのピン留めカタログがこの行を含まないこともある
+                // （その場合はこちらでフォームを出す）。
                 renameFormDisabled:
                   Boolean(row.session.isPinned) &&
                   pinnedExpanded &&
@@ -8175,6 +8746,10 @@ export function WebShellSidebar({
   // wrapper between the sidebar and the dialog keeps the target node — and the
   // portal mounted into it — alive; re-parenting the React element instead
   // unmounts it and refetches the managed list on every open/close.
+  // Managed のナビゲーションはホストが描画するポータルの描画先（target）。ラッパー DOM ノードを
+  // サイドバーとダイアログの間で移動すれば、描画先ノードとそこにマウントされたポータルは生き続ける。
+  // 代わりに React 要素の親を付け替えると、開閉のたびにアンマウントされ Managed の一覧を再取得してしまう。
+  // 【補足】そのため React の外で appendChild による直接の DOM 操作を行っている（珍しい手法）。
   useLayoutEffect(() => {
     if (!managedHostNode) return;
     if (searchOpen && managedSearchSlot) {
@@ -8187,6 +8762,9 @@ export function WebShellSidebar({
   // Managed session rows are portaled into the dialog from another React
   // tree, so React never dispatches their synthetic events through this
   // wrapper. Only a native listener observes the row selection.
+  // Managed のセッション行は別の React ツリーからダイアログ内へポータルされているので、React は
+  // その合成イベント（synthetic event）をこのラッパー経由で配送しない。行の選択を検知できるのは
+  // ネイティブの addEventListener だけ。
   useEffect(() => {
     if (!managedHostNode || !searchOpen) return;
     const dismiss = (event: Event) => {
@@ -8215,6 +8793,8 @@ export function WebShellSidebar({
   }, [managedHostNode, searchOpen, onSearchQueryChange]);
   // The activity panel replaces the session list, so a query typed there
   // filters rows the panel never shows.
+  // アクティビティパネルはセッション一覧を置き換えるので、そこで入力したクエリは
+  // パネルに表示されない行を絞り込むだけになる（だから検索を出さない）。
   const topRowSearchVisible =
     searchEnabled &&
     !activityOpen &&
@@ -8222,6 +8802,9 @@ export function WebShellSidebar({
   // The top row owns the search control whenever it is visible. Hosts that
   // hide the brand row, and the collapsed strip (whose session list lives in
   // a popover), fall back to the older Projects-header placement.
+  // 上部の行が見えているときは検索コントロールはそこに置く。ブランド行を隠すホストや、
+  // 折りたたみ時の細帯（セッション一覧がポップオーバー内にある）では、従来の
+  // Projects 見出しへの配置にフォールバックする。
   const searchInProjectHeader =
     !shouldRenderBrand || (!railLayout && collapsed && !mobileOpen);
   const renderSearchToggle = (className: string) => (
@@ -8985,6 +9568,8 @@ export function WebShellSidebar({
         resolveSessionWorkspaceScope(session).kind === 'untrusted',
       // Mirror the desktop details popover: the starting spinner outranks run
       // dots, not actionable approval/question cues.
+      // デスクトップの詳細ポップオーバーと同じ: 起動中スピナーは実行中ドットより優先するが、
+      // 対応が必要な承認待ち/質問の表示よりは下。
       statusLabel:
         liveStarting &&
         !session.isWaitingForPermission &&
@@ -9019,6 +9604,21 @@ export function WebShellSidebar({
     };
   })();
 
+  // 【補足】サイドバー全体の JSX ツリー（検索ダイアログ、<aside> 本体、ブランド行、主要ナビ、
+  // セッション一覧、フッター、リサイズハンドル、アーカイブ欄）。最後の return で
+  // SidebarHoverSuppressionContext 等の Provider に包んで返す。
+  // 以下は JSX 内の既存コメント（{/* */}）の日本語訳（JSX 内には訳を書けないためここに置く）:
+  // - 「Workspace navigation is daemon-scoped...」: ワークスペースのナビゲーションは、アクティブな
+  //   セッションに付属する操作ではなくデーモン単位のものなので、プロジェクトの無いチャットでも
+  //   表示し続け、ユーザーがワークスペースへ戻れなくなることを防ぐ。その中でプロジェクトのパネルや
+  //   ダイアログを開く操作は、下で引き続き projectFeaturesEnabled により制限する。
+  // - 中国語コメント「Managed 历史由外部 App Host 注入…」: Managed の履歴は外部の App Host から
+  //   注入されるもので、ローカルの Workspaces の折りたたみ状態には左右されない。そうしないと、
+  //   グループを折りたたんだときに、まだ有効な Managed セッションまで一緒に隠れてしまう。
+  // - 「Multi-daemon (#13727)...」: 複数デーモン対応（#13727）。接続中のホストは先頭に浮き上がる
+  //   のではなく、オリジンごとの固定順位の位置を占めるので、フォーカスを切り替えても全ホストの位置が
+  //   変わらない。ラッパーが自身の order を持ち、下のグループ要素は OtherHostProjects 側のオリジン別
+  //   順位に従う。アクセシビリティ（a11y）上は DOM 順で読み上げられ、描画位置は flex の order が決める。
   const sidebarTree = (
     <>
       {searchOpen && searchEnabled && (
@@ -9689,6 +10289,8 @@ export function WebShellSidebar({
                           // `key` remounts on a new URI: after one decode
                           // failure, the failed state must not stick to the
                           // next logo.
+                          // URI が変わったら `key` で再マウントする。一度デコードに失敗した状態が
+                          // 次のロゴに引き継がれてはならないため。
                           <BrandLogoImage
                             key={brand.logoDataUri}
                             dataUri={brand.logoDataUri}
@@ -10306,6 +10908,7 @@ export function WebShellSidebar({
                                         sidebarBodyRef.current?.scrollTop;
                                       setOpenWorkspaceMenuId(null);
                                       // Moving the source during dragstart cancels native dragging.
+                                      // dragstart 中にドラッグ元を動かすとネイティブのドラッグが取り消されるので、タイマーで遅らせる。
                                       workspaceDragStartRef.current = {
                                         cwd: ws.cwd,
                                         timer: window.setTimeout(() => {
@@ -10442,6 +11045,16 @@ export function WebShellSidebar({
                                   // pinned page settles (or while it errors)
                                   // this row is the only copy and must host
                                   // the form itself.
+                                  // ピン留めメンバーはサイドバー全体のピン留めセクションにも描画される。
+                                  // そのセクションが展開中はそちらの行がリネームフォームを持つので、
+                                  // この重複行は 2 つ目の自動フォーカス入力欄をマウントしてはならない。
+                                  // Channel モードにはピン留めセクションが無いので、ワークスペースの行が
+                                  // 唯一のコピーであり編集可能でなければならない。さらに抑止するのは
+                                  // ピン留めセクションが実際にそのメンバーを含んでいる場合だけ。
+                                  // `pinnedSessions` が統合するのはピン留めカタログのページと主セッションの
+                                  // ページだけで、このワークスペース自身のページは含まない。そのため
+                                  // ピン留めページが確定する前（やエラー中）は、この行が唯一のコピーで
+                                  // あり自分でフォームを持たなければならない。
                                   renameFormDisabled:
                                     selectedSessionSource !== 'channel' &&
                                     Boolean(session.isPinned) &&
@@ -10513,6 +11126,8 @@ export function WebShellSidebar({
                             // A locked sidebar with a custom header renders no
                             // action area, so wire nothing: the section then
                             // skips the git poll that only feeds these actions.
+                            // カスタムヘッダーを持つロックされたサイドバーは操作領域を描画しないので、何も
+                            // 渡さない。そうするとセクションは、これらの操作のためだけの git ポーリングを省略する。
                             headerActions={
                               channelView ||
                               (lockedWorkspaceCwd &&
@@ -10542,6 +11157,10 @@ export function WebShellSidebar({
                                     // registration id, so a rename there would live in
                                     // memory until the next restart. Trust is not required:
                                     // the name is registry metadata, not runtime access.
+                                    // 表示名が永続化されるのは登録情報を持つ行だけ。デーモンに紐付いた（主）
+                                    // ワークスペースには登録 ID が無いので、リネームしても次の再起動まで
+                                    // メモリ上にしか残らない。信頼（trust）は不要。名前はレジストリの
+                                    // メタデータであって、実行時のアクセス権ではないため。
                                     const canRename =
                                       !lockedWorkspaceCwd &&
                                       workspaceRenameEnabled &&
@@ -10639,6 +11258,8 @@ export function WebShellSidebar({
                                       // A worktree needs a git repository; without a
                                       // branch the composer never shows the armed
                                       // intent and the daemon rejects the session.
+                                      // worktree には git リポジトリが必要。ブランチが無いと入力欄（composer）に
+                                      // worktree 作成の意図が表示されず、デーモンもセッションを拒否する。
                                       ...(ws.trusted &&
                                       !ws.ssh &&
                                       !overloadPaused &&
@@ -10820,6 +11441,10 @@ export function WebShellSidebar({
                                               // popover reopens 300 ms after
                                               // every menu close and never
                                               // closes.
+                                              // Radix はフォーカスをトリガーに戻すが、トリガーは詳細
+                                              // ポップオーバーの「フォーカスで開く」アンカー内にある。
+                                              // 抑止しないと、メニューを閉じるたびに 300ms 後に
+                                              // ポップオーバーが再び開き、永遠に閉じなくなる。
                                               event.preventDefault();
                                             }}
                                           />
@@ -11082,6 +11707,10 @@ export function WebShellSidebar({
       {archivedSection}
     </>
   );
+  // 【補足】最終的な描画。メニュー/グループメニュー/アクションシートのいずれかが開いている間は
+  // SidebarHoverSuppressionContext を true にして、配下の行のホバー表示（詳細ツールチップ等）を
+  // 抑止する。Context.Provider は Java の ThreadLocal に少し似た「下位コンポーネントへ値を暗黙に
+  // 渡す」React の仕組み。
   return (
     <SidebarHoverSuppressionContext.Provider
       value={

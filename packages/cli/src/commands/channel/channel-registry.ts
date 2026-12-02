@@ -359,7 +359,7 @@ function assertManagementField(
 // 【補足】プラグイン全体の管理用メタデータを検証する。defaultDeliveryTarget（アダプターが持つ論理的な既定送信先。
 // 長さ上限を cronTasksFile.ts から取り込んでいるので cron タスクの配信先に使われると思われる【推測】）は
 // type が user/chat、id が空でなく URL 形式（"xxx://"）でもなく長さ上限内であることを確認する。
-// validateConfig を同期関数に限定しているのは、設定保存時の検証を同期的に行う前提のため
+// validateConfig を同期関数に限定しているのは、設定保存時の検証を同期的に行う前提のため【推測】
 // （constructor.name === 'AsyncFunction' で async 関数を見分けている）。
 function assertManagementDescriptor(plugin: ChannelPlugin): void {
   if (

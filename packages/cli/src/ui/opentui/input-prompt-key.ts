@@ -9,7 +9,8 @@
 //   - handleEditorKey(): 単語移動・選択・Undo/Redo・行頭/行末・行の削除などの編集キーを処理する。
 //   - isUnmodifiedBackspaceSequence() / isDeleteWordBackwardSequence(): 生の stdin 入力の分類。
 //   - isPrintableKeyInput(): そのまま挿入してよい文字入力かどうかの判定。
-// 呼び出し元: input-prompt.tsx（各種キーハンドラー）、line-edit.ts、session-picker.tsx。
+// 呼び出し元: input-prompt.tsx（各種キーハンドラー）、line-edit.ts（isDeleteWordBackwardSequence）、
+// session-picker.tsx や dialogs-*.tsx などの各ダイアログ（isPrintableKeyInput）。
 // 重要な前提: テキストの実体と Undo 履歴は ink 版と共通の TextBuffer（../components/shared/text-buffer.ts）が持ち、
 // OpenTUI の TextareaRenderable（editor）は表示とネイティブの選択範囲のためだけに使われる。
 
@@ -246,7 +247,8 @@ export function isDeleteWordBackwardSequence(sequence: string): boolean {
 
 /** The parsed-key fields the printable fallback decides on. （印字可能文字のフォールバック判定が参照する、解析済みキーのフィールド） */
 // 【補足】OpenTUI の KeyEvent そのものではなく必要なフィールドだけのインターフェースにしているので、
-// TS の構造的型付けにより KeyEvent でも session-picker.tsx の独自オブジェクトでも渡せる。
+// TS の構造的型付けにより OpenTUI の KeyEvent（session-picker.tsx や各ダイアログが渡す）でも、
+// 必要なフィールドだけのオブジェクトリテラル（input-prompt-key.test.ts）でも渡せる。
 export interface PrintableKeyInput {
   sequence: string;
   /** Shift-produced input stays printable; the flag never rejects. （Shift で生成された入力も印字可能のまま。このフラグで拒否することはない） */

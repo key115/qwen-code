@@ -1,3 +1,8 @@
+// 【補足】このファイルの役割: ドロップダウンメニュー（ボタン押下で開く操作メニュー）の UI 部品群（shadcn/ui ベース、
+// Radix UI の DropdownMenu を使用）。通常項目・チェックボックス項目・ラジオ項目・ラベル・区切り線・
+// ショートカット表示・サブメニューを提供する。キーボード操作（矢印キー・Enter・Esc）やフォーカス管理は Radix が担う。
+// メニューは useWebShellPortalRoot()（client/portalRoot.ts）のポータルに描画し、Web Shell のテーマ/スコープ CSS を適用する。
+// 利用例: ヘッダーやセッション一覧の「…」メニューなど（grep "DropdownMenuContent" で確認できる）。
 import * as React from 'react';
 import { DropdownMenu as DropdownMenuPrimitive } from 'radix-ui';
 
@@ -11,6 +16,7 @@ function DropdownMenu({
   return <DropdownMenuPrimitive.Root data-slot="dropdown-menu" {...props} />;
 }
 
+// 【補足】ポータル先の優先順位: 明示指定の container → Web Shell のポータルルート → 既定（document.body）。
 function DropdownMenuPortal({
   container,
   ...props
@@ -27,6 +33,8 @@ function DropdownMenuPortal({
 
 // Radix `asChild` passes a ref through this wrapper; forward it explicitly for
 // both React 18 and React 19 hosts.
+// Radix の `asChild` はこのラッパー越しに ref を渡してくるため、React 18 と React 19 のどちらのホストでも
+// 動くよう明示的に ref を転送する（React 19 では ref が通常の props になったが、18 では forwardRef が必須）。
 const DropdownMenuTrigger = React.forwardRef<
   React.ElementRef<typeof DropdownMenuPrimitive.Trigger>,
   React.ComponentPropsWithoutRef<typeof DropdownMenuPrimitive.Trigger>
@@ -40,6 +48,9 @@ const DropdownMenuTrigger = React.forwardRef<
   );
 });
 
+// 【補足】メニュー本体。既定で trigger の下端・左揃え（align='start'）、4px 離して表示する。
+// Radix が提供する CSS 変数で、最大高さ（画面内に収まる高さ）・幅（trigger と同じ幅）・アニメーションの起点を決める。
+// data-[side=...] は実際に表示された側（画面端で反転することがある）で、それに応じてスライド方向を変える。
 function DropdownMenuContent({
   className,
   align = 'start',
@@ -70,6 +81,8 @@ function DropdownMenuGroup({
   );
 }
 
+// 【補足】通常のメニュー項目。inset=true でアイコン列ぶん左に字下げ（チェック付き項目と頭を揃える）。
+// variant='destructive' で削除など破壊的操作向けの赤色表示にする。onSelect でクリック/Enter を受け取る。
 function DropdownMenuItem({
   className,
   inset,
@@ -93,6 +106,8 @@ function DropdownMenuItem({
   );
 }
 
+// 【補足】チェックボックス型の項目。checked が true のとき右端に ItemIndicator（CheckIcon）が表示される。
+// checked / onCheckedChange で状態を制御する。
 function DropdownMenuCheckboxItem({
   className,
   children,
@@ -137,6 +152,7 @@ function DropdownMenuRadioGroup({
   );
 }
 
+// 【補足】ラジオ型の項目。DropdownMenuRadioGroup の value と一致する項目にチェックが表示される。
 function DropdownMenuRadioItem({
   className,
   children,
@@ -201,6 +217,7 @@ function DropdownMenuSeparator({
   );
 }
 
+// 【補足】項目右端に表示するキーボードショートカットの文字列（例: ⌘K）。表示のみで、キー操作の登録はしない。
 function DropdownMenuShortcut({
   className,
   ...props
@@ -224,6 +241,7 @@ function DropdownMenuSub({
 }
 
 // Submenus use the same ref contract for focus restoration and keyboard use.
+// サブメニューも、フォーカスの復元とキーボード操作のために同じ ref の受け渡し規約に従う。
 const DropdownMenuSubTrigger = React.forwardRef<
   React.ElementRef<typeof DropdownMenuPrimitive.SubTrigger>,
   React.ComponentPropsWithoutRef<typeof DropdownMenuPrimitive.SubTrigger> & {
@@ -250,6 +268,8 @@ const DropdownMenuSubTrigger = React.forwardRef<
   );
 });
 
+// 【補足】サブメニューの中身。ポータルで包んでいないが、親の DropdownMenuContent がすでに
+// Web Shell のポータル内にあり、Radix はサブメニューも同じポータル文脈で描画する【推測】。
 function DropdownMenuSubContent({
   className,
   ...props

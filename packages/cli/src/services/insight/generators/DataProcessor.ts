@@ -1452,7 +1452,7 @@ None captured`;
           // 【補足】キャッシュ処理の流れ:
           // 1) `<facetsOutputDir>/<sessionId>.json` を読む（無ければ ENOENT で catch へ → 新規分析）
           // 2) 正規化して不正なら例外を投げて新規分析へ
-          // 3) 正規化結果が元ファイルと異なれば書き戻す（旧形式キャッシュの移行）
+          // 3) 正規化結果が元ファイルの内容と異なれば正規化後の内容で書き戻す（書き戻し失敗は警告のみ）
           // 4) キャッシュを返す（LLM 呼び出しを省略）
           if (records.length > 0 && facetsOutputDir) {
             const sessionId = records[0].sessionId;

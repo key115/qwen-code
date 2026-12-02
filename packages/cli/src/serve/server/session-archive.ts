@@ -79,7 +79,8 @@ export interface DaemonDeleteSessionsResult {
   errors: Array<{ sessionId: string; error: string }>;
 }
 
-// 【補足】削除処理のどの段階で失敗したか（close: セッションを閉じる / remove: 記録の削除 / delete: 添付ファイル等の削除）。
+// 【補足】削除処理のどの段階で失敗したか（close: セッションを閉じる / remove: 永続記録の削除 /
+// delete: 添付ファイルの削除、およびそれ以外の予期しない例外）。
 export type DaemonDeleteErrorPhase = 'close' | 'remove' | 'delete';
 
 // 【補足】デーモンが終了処理中（draining）で、新たな保守操作を受け付けないことを表す例外。
@@ -674,8 +675,7 @@ export function sessionLiveOnBridge(
   return false;
 }
 
-// 【補足】複数セッションを一括削除する（routes/session.ts の削除 API、acp-http/dispatch.ts、
-// worktree-orphan-cleanup.ts から呼ばれる）。各セッションを Promise.all で並列に処理する。
+// 【補足】複数セッションを一括削除する（routes/session.ts の削除 API、acp-http/dispatch.ts から呼ばれる）。各セッションを Promise.all で並列に処理する。
 // 1 セッションあたりの流れ:
 // 1. ブリッジで稼働中のセッションを閉じる（forDeletion: true）。純粋な not-found なら既に閉じているので続行。
 // 2. リース付きで永続記録を削除（deletePersistedSessionWithLease）。
@@ -1174,8 +1174,8 @@ function sanitizeLogLine(message: string): string {
 
 // 【補足】複数セッションを一括アーカイブする（routes/session.ts、acp-http/dispatch.ts から呼ばれる）。
 // 1 セッションあたりの流れ:
-// 1. ブリッジで稼働中のセッションを閉じる（requireAgentClose: エージェント側のクローズ完了まで待つ、
-//    requireIdle: 実行中のターンがあれば拒否）。純粋な not-found 以外の失敗はエラー結果にする。
+// 1. ブリッジで稼働中のセッションを閉じる（requireAgentClose: 保留中の記録書き込みのフラッシュ成功を要求する、
+//    requireIdle: 所有ランタイムがアイドルを確認できなければクローズを拒否する）。純粋な not-found 以外の失敗はエラー結果にする。
 // 2. 所在を確認（無ければ notFound、conflict かつ resolveConflicts でなければエラー）。
 // 3. リース付きで service.archiveSessions() を呼び、会話記録をアーカイブ用ディレクトリへ移動する。
 // 4. 成功時（または既にアーカイブ済み時）に worktree スナップショット移動とスケジュールタスク無効化を行う。

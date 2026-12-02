@@ -213,7 +213,7 @@ export async function downloadRemoteFile(
   if (!res.body) throw new Error(`empty response for ${fileId}`);
   // 【補足】fetch の res.body は Web Streams 形式なので Readable.fromWeb() で Node.js のストリームに変換し、
   // pipeline() で書き込みストリームへ流す（バックプレッシャーとエラー伝播を自動処理）。
-  // mode: 0o600 は所有者のみ読み書き可能なファイル権限（結果に機密が含まれうるため）。
+  // mode: 0o600 は所有者のみ読み書き可能なファイル権限（【推測】結果に機密が含まれうるため）。
   const partial = `${target}.part`;
   try {
     await pipeline(

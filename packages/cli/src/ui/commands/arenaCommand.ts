@@ -41,7 +41,8 @@ import { t } from '../../i18n/index.js';
 
 // 【補足】このファイルの役割: スラッシュコマンド `/arena` の定義（対話モード専用）。
 // Arena は「同じタスクを複数のモデルに並行して解かせ、結果を比べて 1 つを採用する」機能。
-// 各モデルは個別のエージェントとして git worktree（作業ツリーの複製）上で動き、tmux のペインで表示される。
+// 各モデルは個別のエージェントとして git worktree（作業ツリーの複製）上で動き、表示バックエンド
+// （プロセス内表示・tmux・iTerm。packages/core/src/agents/backends/）を通じて表示される。
 // サブコマンド:
 //   - start  : `--models m1,m2 <task>` でセッション開始（モデル指定なしならダイアログ）
 //   - stop   : 実行中セッションの停止ダイアログ
@@ -452,7 +453,8 @@ function executeArenaCommand(
 
   config.setArenaManager(manager);
 
-  // 【補足】tmux ペインの大きさを決めるため、現在の端末サイズを渡す（取得できなければ既定値）。
+  // 【補足】各エージェントの表示領域（tmux ペインやプロセス内の端末表示）の大きさを決めるため、
+  // 現在の端末サイズを渡す（取得できなければ既定値）。
   const cols = process.stdout.columns || 120;
   const rows = Math.max((process.stdout.rows || 40) - 2, 1);
 
@@ -524,8 +526,8 @@ export const arenaCommand: SlashCommand = {
         context: CommandContext,
         args: string,
       ): Promise<void | MessageActionReturn | OpenDialogActionReturn> => {
-        // 【補足】全サブコマンド共通のガード: ツールサンドボックス内では worktree や tmux を
-        // 扱えないため利用不可。また対話モード以外（ヘッドレス / ACP）でも利用不可。
+        // 【補足】ガード（stop / status / select にも同じものがある）: ツールサンドボックス内では
+        // worktree などを扱えないため利用不可【推測】。また対話モード以外（ヘッドレス / ACP）でも利用不可。
         // `getShellExecutionSandbox?.()` はメソッドが存在する場合だけ呼ぶオプショナル呼び出し。
         if (context.services.config?.getShellExecutionSandbox?.()) {
           return {

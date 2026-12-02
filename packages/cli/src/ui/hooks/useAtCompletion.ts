@@ -21,7 +21,8 @@ import { t } from '../../i18n/index.js';
 // 候補の種類と並び順: 拡張機能 → MCP サーバー言及（@mcp:）→ MCP リソースサーバー（server:）→
 // MCP リソース（全サーバー横断）→ ファイル（ファイル検索）→ 過去セッション。
 // `@server:` の形が既知の MCP サーバーに一致した場合だけは、そのサーバーのリソース候補のみを返す。
-// 呼び出し元: packages/cli/src/ui/hooks/useCommandCompletion.tsx（@ 補完モード時に有効化される）。
+// 呼び出し元: packages/cli/src/ui/hooks/useCommandCompletion.tsx（@ 補完モード時に有効化される）、
+// packages/cli/src/ui/opentui/input-prompt.tsx。
 // 内部は useReducer による状態機械（IDLE → INITIALIZING → READY ⇄ SEARCHING、失敗時 ERROR）で、
 // 「状態の遷移を決める effect」と「状態に応じて非同期処理を行う worker effect」に分かれている。
 // ファイル検索本体は packages/core/src/utils/filesearch/fileSearch.ts の FileSearchFactory。

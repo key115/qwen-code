@@ -151,7 +151,8 @@ function isContinuationCell(codePoint: number): boolean {
   // 16 進リテラルと比較する前に `>>> 0` で符号なしに戻す。符号付きのまま比較すると常に false
   // となり、継続セルが実在の文字として漏れ出してしまう。
   // 【補足】JavaScript のビット演算は Java の int と同様 32 ビット符号付きで行われるが、
-  // 数値リテラル 0xc0000000 は number（倍精度浮動小数点）の正の値なので型が揃わない。
+  // 数値リテラル 0xc0000000 は number（倍精度浮動小数点）の正の値（3221225472）なので、
+  // 符号付きの演算結果（負数）とは値が一致しない。
   return (codePoint & CHAR_FLAG_CONTINUATION) >>> 0 === CHAR_FLAG_CONTINUATION;
 }
 

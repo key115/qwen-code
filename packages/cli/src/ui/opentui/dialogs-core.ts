@@ -65,7 +65,7 @@ export interface DialogListItem<T = string> {
  * ui/hooks/useSelectionList.ts の `findNextValidIndex` と同等の処理: 1 ステップずつ
  * 移動し、端では反対側へ折り返しながら、無効化されていない行が見つかるまで進む。
  * すべての行が無効（またはリストが空）なら現在のインデックスを維持する。
- * 【補足】例: 4 行で 2 行目が disabled、from=1・down → 2 を飛ばして 3 を返す。
+ * 【補足】例: 4 行でインデックス 2 が disabled、from=1・down → 2 を飛ばして 3 を返す。
  */
 export function findNextEnabledIndex(
   // Row shapes differ per caller and most never declare the flag; a

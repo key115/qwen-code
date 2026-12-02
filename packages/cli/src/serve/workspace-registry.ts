@@ -239,7 +239,8 @@ export interface WorkspaceSessionOwnerIndex {
 // 【補足】ワークスペースレジストリの公開インターフェース。メソッドは大きく 4 系統:
 // 1. 公開向け参照（list / listEntries / getBy* / getEntryBy* / resolveWorkspaceCwd）: 内部ランタイムを除外し、
 //    getBy* / list は active 状態のランタイムのみ返す。
-// 2. 管理向け参照（listAll* / listManaged / getManaged*）: 内部ランタイムや非 active も含めて返す。
+// 2. 管理向け参照（listAll* / listManaged / getManaged*）: 内部ランタイムも含めて返す
+//    （listManaged / getManaged* は非 active も含む。listAll は active のみ、listAllEntries は removed 以外）。
 // 3. 差し替え（beginReplacement → activateReplacement / blockReplacement、advancePolicyRevision）:
 //    workspace-trust-reconciler.ts が信頼ポリシー変更時に使う。
 // 4. 削除（beginDrain → commitDrain → completeDrain、cancelDrain）: ワークスペース削除時の段階的停止。
@@ -545,7 +546,7 @@ export function createWorkspaceRegistry(
     getManagedEntryByWorkspaceCwd: (workspaceCwd) => byCwd.get(workspaceCwd),
     getManagedEntryByWorkspaceId: (workspaceId) => byId.get(workspaceId),
     // 【補足】ランタイム差し替えの開始。active（または blocked からの再試行）のエントリを transitioning にし、
-    // 現行世代のガードを閉じて、索引からこのワークスペースのセッションを外す。開始できなければ false。
+    // 現行世代のガードを閉じて、（内部ランタイム以外は）索引からこのワークスペースのセッションを外す。開始できなければ false。
     beginReplacement: (entry, configuredRevision) => {
       if (entry.state === 'blocked') {
         entry.configuredRevision = configuredRevision;
@@ -605,7 +606,8 @@ export function createWorkspaceRegistry(
       delete entry.applyError;
       return generation;
     },
-    // 【補足】ランタイムを作り直す必要がない（信頼状態が変わらない）ポリシー更新のとき、リビジョンだけ進める。
+    // 【補足】ランタイムを作り直す必要がないポリシー更新のとき、リビジョンだけ進める。workspace-trust-reconciler.ts が
+    // 信頼状態・具体化キーが変わらない場合や、managed-scratch / live-conversation 由来のランタイムに対して呼ぶ。
     advancePolicyRevision: (entry, policyRevision) => {
       entry.configuredRevision = policyRevision;
       entry.appliedRevision = policyRevision;
@@ -664,7 +666,7 @@ export function createWorkspaceRegistry(
             const entry = byCwd.get(workspaceCwd);
             return entry?.internal ? undefined : activeRuntime(entry);
           })(),
-    // 【補足】実行中にワークスペースを追加する（ワークスペース追加 API から）。重複・メモリパス衝突は例外。
+    // 【補足】実行中にワークスペースを追加する（routes/workspace-management.ts から呼ばれる）。重複・メモリパス衝突は例外。
     add: (runtime) => {
       if (byCwd.has(runtime.workspaceCwd)) {
         throw new Error(

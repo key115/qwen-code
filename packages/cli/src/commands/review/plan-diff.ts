@@ -20,7 +20,7 @@
 
 // 【補足】このファイルの役割: `qwen review plan-diff <diff_path> --out <json>` の実装。
 // packages/cli/src/commands/review.ts でサブコマンドとして登録され、/review スキル
-// （packages/core/src/skills/bundled/review/SKILL.md の「plan-diff」節）がローカル差分や軽量モードで呼ぶ。
+// （packages/core/src/skills/bundled/review/SKILL.md の Step 1「Diff capture and the review topology」節）がローカル差分や軽量モードで呼ぶ。
 // 同じ形式の計画 JSON を作る兄弟コマンドは fetch-pr.ts（PR のワークツリーあり）と capture-local.ts（ローカル作業ツリー）。
 // 主な依存: lib/diff-plan.ts の buildDiffPlan()（チャンク分割）、lib/report.ts の buildPlanReport()（共通レポート）、
 // lib/deadline.ts の captureDeadline()（実行期限）、lib/effort.ts の planEffortField()（作業量レベル）。

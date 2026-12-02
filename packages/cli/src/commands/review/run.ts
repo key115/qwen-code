@@ -113,7 +113,7 @@ interface ComposedVerdict {
 }
 
 // 【補足】`--json` 指定時に stdout へ出す結果の形（CI などの外部利用者との契約）。completed が判定到達の有無、
-// event が REQUEST_CHANGES / APPROVE / COMMENT などの判定イベント【推測】。
+// event は判定イベントで、compose-review.ts の ReviewEvent 型（'APPROVE' | 'REQUEST_CHANGES' | 'COMMENT'）の値をとる。
 export interface RunReviewResult {
   completed: boolean;
   event: string | null;

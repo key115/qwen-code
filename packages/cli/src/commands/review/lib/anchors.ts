@@ -113,7 +113,7 @@ export interface AnchorResolution {
    * 日本語
    * スニペットが複数箇所に一致し、エージェントが主張した行への近さ（主張がなければ先勝ち）で勝者を選んだ場合に true。
    * 厳格にしたい呼び出し側は、これを「より長いアンカーを求める」合図として扱える。
-   * 【補足】【注意: 実装との差異】pick() は主張行が無い場合に先勝ちせず、追加行を含む候補が 1 つだけのときのみ選ぶ
+   * 【補足】【注意: 実装との差異】pick() は主張行が無く候補が複数ある場合に先勝ちせず、追加行を含む候補が 1 つだけのときのみ選ぶ
    * （そうでなければ null → unmatched）。「first-wins」の記述は現在の実装と一致しない。
    */
   ambiguous?: boolean;
@@ -660,7 +660,8 @@ function substringResolution(
  *   1. anchorVariants で読み方を作る（忠実 → 記号除去 → ハンク領域の再構成）。
  *   2. 各読み方について行全体で一致を試す。忠実な読み方のみ exact → loose（インデント無視）の 2 段階、
  *      それ以外は exact のみ。候補が見つかったのに選べなければ、その時点で unmatched を返す（弱い読み方に進まない）。
- *   3. 行全体で何も見つからなければ substringResolution で行内の断片として試す（記号除去版は midLineOnly）。
+ *   3. 行全体で何も見つからなければ substringResolution で行内の断片として試す（まず忠実な読み方、
+ *      次に variants[1]（記号除去版、または記号除去版が無い場合はハンク領域の再構成）を midLineOnly で）。
  *   4. それでも無ければ「どのハンクにも無い」として unmatched。
  */
 export function resolveAnchor(

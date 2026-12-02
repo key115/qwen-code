@@ -816,7 +816,8 @@ export const modelCommand: SlashCommand = {
       };
     }
 
-    // 【補足】--fast: プロンプト候補や投機実行（speculative execution）に使う軽量モデルの設定。
+    // 【補足】--fast: プロンプト候補や投機実行（speculative execution）、セッションタイトル生成などの
+    // 補助的な LLM 呼び出し（side query）に使う軽量モデルの設定。
     // settings の fastModel に保存する。メインモデルとは別のプロバイダーのモデルも指定できる。
     const isFastModelCommand = args === '--fast' || args.startsWith('--fast ');
     if (isFastModelCommand) {

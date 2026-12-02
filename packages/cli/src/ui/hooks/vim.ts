@@ -7,7 +7,7 @@
 // 【補足】このファイルの役割: 入力欄（プロンプト入力のテキストバッファ）に Vim 風のキー操作
 // （NORMAL / INSERT モード、hjkl 移動、dw・cc・yy などのオペレーター、カウント、ドット「.」リピート、
 // f/t 文字検索、ヤンク/ペースト、システムクリップボード連携）を提供するフック useVim() を定義する。
-// 呼び出し元: ui/AppContainer.tsx の useVim(buffer, handleFinalSubmit, ...)（Ink 版）と
+// 呼び出し元: ui/AppContainer.tsx の useVim(buffer, handleVimSubmit, ...)（Ink 版）と
 // ui/opentui/start-opentui-ui.tsx（OpenTUI 版）。返す handleInput(key) がキー入力ごとに呼ばれ、
 // true を返すと「Vim が処理した」ことになり通常の入力処理は行われない。
 // 実際のテキスト編集は ui/components/shared/text-buffer.ts の vim* メソッド
@@ -404,7 +404,8 @@ export type VimBuffer = Pick<
 >;
 
 // 【補足】useVim の引数: buffer = 入力欄のテキストバッファ、onSubmit = NORMAL モードで Enter を押したときの
-// 送信処理、onPaste = 貼り付け後の通知【推測】。
+// 送信処理、onPaste = p/P で貼り付けた直後に呼ばれるコールバック（AppContainer.tsx は
+// invalidateSubmittedPromptProvenance を渡し、入力内容の由来情報を無効化する）。
 // stateRef と state の二重管理: state は再レンダー用、stateRef は同一レンダー中に連続して届くキーでも
 // 最新状態を同期的に読むための入れ物（下の dispatch のコメント参照）。
 export function useVim(
@@ -1335,7 +1336,8 @@ export function useVim(
 
       // ── NORMAL mode ──
       // ── NORMAL モード ──
-      // 【補足】空の入力欄での '?' はヘルプ表示などのため通常処理に渡す【推測】。
+      // 【補足】空の入力欄での '?' は、キーボードショートカット一覧の表示切替のため通常処理に渡す
+      // （ui/components/InputPrompt.tsx の onToggleShortcuts）。
       // Escape は保留中オペレーターがあれば解除して消費し、無ければ通常処理（応答キャンセル等）に渡す。
       // '0' はカウント入力中なら桁として扱い、そうでなければ行頭移動コマンドとして扱う（Vim と同じ）。
       if (s.mode === 'NORMAL') {
@@ -2072,7 +2074,7 @@ export function useVim(
             }
 
             // ── Arrow keys ──
-            // ── 矢印キー（h/j/k/l と同じ移動。c オペレーター保留中のみ変更として扱う） ──
+            // ── 矢印キー（h/j/k/l と同じ移動。c オペレーター保留中のみ変更として扱い、d/y 等は解除して単に移動する） ──
             if (normalizedKey.name === 'left') {
               if (s.pendingOperator === 'c') return handleChangeMovement('h');
               if (s.pendingOperator) {

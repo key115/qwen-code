@@ -8,7 +8,7 @@
 // 「表示状態」だけを管理する汎用 React フック。候補の生成自体は呼び出し側が行い、
 // ここでは候補リスト・選択中インデックス・スクロール位置・カテゴリタブ・dismiss 状態を保持する。
 // 主な呼び出し元: ui/hooks/useCommandCompletion.tsx、ui/hooks/useReverseSearchCompletion.tsx、
-// ui/hooks/useExportCompletion.ts、ui/opentui/input-prompt.tsx。
+// ui/opentui/input-prompt.tsx。
 // 表示は ui/components/SuggestionsDisplay.tsx が担当する（MAX_SUGGESTIONS_TO_SHOW 件ずつ表示）。
 import { useState, useCallback, useEffect, useMemo, useRef } from 'react';
 

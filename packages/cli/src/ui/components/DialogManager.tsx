@@ -84,7 +84,7 @@ interface DialogManagerProps {
 
 // Props for DialogManager
 // （DialogManager の props）
-// 【注意: 実装との差異】このコメントは位置がずれており、実際にはコンポーネント本体の直前にある（props 定義は上の interface）。
+// 【補足】props の型定義そのものは上の interface DialogManagerProps。ここでは引数の分割代入で受け取る。
 export const DialogManager = ({
   addItem,
   terminalWidth,

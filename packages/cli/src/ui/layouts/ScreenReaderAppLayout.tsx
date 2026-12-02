@@ -44,8 +44,8 @@ export const ScreenReaderAppLayout: React.FC = () => {
     !uiState.auth.authError;
   // 【補足】認証ダイアログ表示中・認証エラー時はダイアログの高さを制限しない（DefaultAppLayout と同じ判定）。
   const dialogHeight = constrainDialogHeight ? dialogMaxHeight : undefined;
-  // 【補足】TODO リストを画面に固定表示する条件: TODO があり、ダイアログが閉じていて、
-  // モデルが応答中（Responding）のときだけ。
+  // 【補足】TODO リストを画面に固定表示する条件: TODO があり、ダイアログもフィードバック
+  // ダイアログも閉じていて、モデルが応答中（Responding）のときだけ。
   const shouldShowStickyTodos =
     uiState.stickyTodos !== null &&
     !uiState.dialogsVisible &&

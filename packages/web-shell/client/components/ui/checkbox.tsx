@@ -1,9 +1,20 @@
+// 【補足】このファイルの役割: チェックボックス UI 部品（shadcn/ui ベース）。Radix UI の Checkbox プリミティブを
+// Tailwind でスタイル付けしたもの。ネイティブの <input type="checkbox"> ではなく button 要素 + ARIA 属性で実装され、
+// checked 状態は Radix が data-checked / aria-checked 属性として出力する。
 import * as React from 'react';
 import { Checkbox as CheckboxPrimitive } from 'radix-ui';
 
 import { cn } from '@/lib/utils';
 import { CheckIcon } from 'lucide-react';
 
+// 【補足】React.forwardRef<参照先の型, props の型> で ref を Radix の Root へ転送する。
+// React.ComponentRef<typeof X> は「コンポーネント X の ref が指す要素の型」を取り出す型ユーティリティ。
+// クラス中の主な指定:
+// - peer: 隣接する <Label> 等が peer-disabled などでチェックボックスの状態を参照できるようにする。
+// - after:-inset-x-3 after:-inset-y-2: 見た目より広い透明なクリック領域を疑似要素で確保（タップしやすくする）。
+// - group-data-[disabled=true]/field: 親の Field（field.tsx）が無効状態のとき半透明にする。
+// - aria-invalid: バリデーションエラー時に赤枠を表示する。
+// Indicator はチェック時のみ描画され、CheckIcon（lucide-react のアイコン）を表示する。
 const Checkbox = React.forwardRef<
   React.ComponentRef<typeof CheckboxPrimitive.Root>,
   React.ComponentProps<typeof CheckboxPrimitive.Root>

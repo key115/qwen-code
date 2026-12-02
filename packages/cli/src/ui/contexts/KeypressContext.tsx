@@ -9,7 +9,7 @@
 // - Provider: ui/startInteractiveUI.tsx が <KeypressProvider kittyProtocolEnabled=... pasteWorkaround=...>
 //   でアプリ全体を包む（pasteWorkaround は Windows または Node < 20 のとき true）。
 // - 購読側: hooks/useKeypress.ts（各コンポーネントのキー処理）、hooks/useMouseEvents.ts（マウス）、
-//   InputPrompt.tsx / Footer.tsx（貼り付け進捗 pasteProgress の参照）。
+//   Footer.tsx（貼り付け進捗 pasteProgress の表示）、InputPrompt.tsx（pasteWorkaround の参照）。
 // 主な処理:
 //   1. stdin を raw モードにし、Node の readline.emitKeypressEvents で基本的なキー解析を行う。
 //   2. readline が扱えない Kitty キーボードプロトコル（CSI-u）、xterm modifyOtherKeys、

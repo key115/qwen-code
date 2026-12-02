@@ -1557,7 +1557,8 @@ function ToolCard({
 
 // 【補足】ツールカードの本体（結果表示）。優先順位: todo リスト → ANSI グリッド（シェル出力）→
 // サブエージェント要約 → diff（ファイル編集）→ プレーンテキスト出力。diff とテキストは
-// tailWindow で末尾 maxRows 行だけを表示し、隠れた行数を「… N lines hidden」の形で示す。
+// tailWindow で末尾 maxRows 行だけを表示し、隠れた行数を hiddenLinesLabel()
+// （"... first N lines hidden ..."）で示す。
 function ToolCardBody({
   item,
   maxRows,
@@ -1678,7 +1679,8 @@ function TaskCard({
 const TOOL_GLYPH_RUNNING = ICON.CIRCLE_LEFT_HALF;
 
 // 【補足】会話履歴の圧縮（コンテキストウィンドウ節約のための要約）の状態行。
-// 圧縮中はアクセント色の「…」、完了後は緑の記号と前後のトークン数を表示する。
+// 圧縮中はアクセント色の「…」、完了後は緑の記号（ICON.DIAMOND）を付け、本文は
+// getCompressionStatusText() の文言（圧縮前後のトークン数など）を表示する。
 function CompactionRow({
   compression,
 }: {
@@ -1780,7 +1782,8 @@ function StopHookRow({ message }: { message: string }) {
 }
 
 // 【補足】ゴール（/goal で設定する長期目標）の状態カード。表示内容（アイコン・タイトル・色など）は
-// ./live-session-model.ts の describeGoalCard が決め、ここは描画だけを行う。旧形式のデータは
+// ../utils/goal-card-view.ts の describeGoalCard（./live-session-model.ts が再エクスポート）が決め、
+// ここは描画だけを行う。旧形式のデータは
 // LegacyGoalCard で描く。
 function GoalCard({
   item,
@@ -2027,8 +2030,9 @@ function arenaFileGroups(
   return groups;
 }
 
-// 【補足】Arena セッション全体の結果カード。完了時は「状態・変更ファイル・アプローチ要約・
-// トークン効率」の比較表をツリー記号（├─ / └─）付きで描き、キャンセル・失敗時はタイトルを変える。
+// 【補足】Arena セッション全体の結果カード。比較可能な状態（sessionStatus が 'idle' / 'completed'）では
+// 「状態・変更ファイル・アプローチ要約・トークン効率」の比較表をツリー記号（├─ / └─）付きで描き、
+// 末尾に /arena select の案内を出す。それ以外（キャンセル・失敗）ではタイトルだけを変える。
 function ArenaSessionRow({ item }: { item: LiveArenaSessionItem }) {
   const { sessionStatus, agents } = item;
   const comparing = sessionStatus === 'idle' || sessionStatus === 'completed';

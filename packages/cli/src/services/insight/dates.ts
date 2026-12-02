@@ -37,6 +37,7 @@
 // 主な利用元:
 // - packages/cli/src/services/insight/generators/DataProcessor.ts（ヒートマップ・連続日数・
 //   アクティブ時間帯の集計）
+// - packages/cli/src/services/insight/generators/StaticInsightGenerator.ts（出力ファイル名の日付部分）
 // - packages/cli/src/ui/utils/asciiCharts.ts（ターミナル向け ASCII ヒートマップ描画）
 // Java の LocalDate に相当する型が JS 標準には無いため、Date を文字列キーに変換して扱っている。
 

@@ -133,7 +133,8 @@ function formatAuth(info: ExtendedSystemInfo): string {
   return `API Key - ${info.selectedAuthType}`;
 }
 
-// 【補足】OAuth 認証では Base URL はユーザーが指定したものではないため表示しない。
+// 【補足】OAuth 認証（'oauth' で始まる、または 'qwen-oauth'）では Base URL を表示しない
+// （【推測】ユーザーが指定した値ではなく、表示しても意味が薄いため）。
 function formatBaseUrl(info: ExtendedSystemInfo): string {
   if (!info.selectedAuthType || !info.baseUrl) {
     return '';

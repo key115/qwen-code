@@ -322,7 +322,7 @@ export function validateRepositoryContext(value: unknown): RepositoryContext {
 }
 
 // 【補足】計画にコンテキストがなければ null、あれば読むたびに検証し直してから返す。
-// 計画ファイルはディスク上で書き換えられうるため、読み手側でも信頼せずに検証する設計。
+// 【推測】計画ファイルはディスク上で書き換えられうるため、読み手側でも信頼せずに検証する設計と思われる。
 export function repositoryContextOf(
   plan: RepositoryContextPlan,
 ): RepositoryContext | null {

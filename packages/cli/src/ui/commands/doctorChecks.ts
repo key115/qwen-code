@@ -23,7 +23,8 @@ import { t } from '../../i18n/index.js';
 // packages/cli/src/ui/types.ts で定義）を返し、runDoctorChecks() がまとめて実行する。
 // 呼び出し元は packages/cli/src/ui/commands/doctorCommand.ts の診断 action。
 // カテゴリ: System（Node/npm/OS）、Authentication、Configuration、MCP Servers、Tools、Git。
-// 各チェックは例外を投げずに結果オブジェクトへ変換する設計で、1 つの失敗で診断全体が止まらない。
+// 各チェックは問題を例外ではなく結果オブジェクト（warn/fail）で表すので、1 つの問題で診断全体が止まらない
+// （外部コマンドを使うチェックは、try/catch や取得関数の 'unknown' 戻り値で失敗を結果に変換している）。
 
 // 【補足】必要な Node.js のメジャーバージョン（AGENTS.md の要件 Node >=22 に対応）。
 const MIN_NODE_MAJOR = 22;
@@ -157,7 +158,7 @@ function checkAuth(context: CommandContext): DoctorCheckResult {
 }
 
 // 【補足】LLM クライアント（packages/core/src/core/client.ts）が初期化済みかを確認する。
-// 未初期化は起動直後などにあり得るため warn 扱い。
+// 未初期化・例外は warn 扱い（起動直後などに一時的にあり得るため【推測】）。Config 自体が無ければ fail。
 async function checkApiClient(
   context: CommandContext,
 ): Promise<DoctorCheckResult> {

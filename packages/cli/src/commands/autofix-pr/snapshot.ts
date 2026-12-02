@@ -1098,7 +1098,7 @@ export function trackFailingChecks(
     if (at < 0) {
       // Someone else pushed: whatever it holds, the check is theirs again.
       // 別の人がプッシュした。
-      // 内容にかかわらず、チェックへの対処は再びその人の担当になる。
+      // その先端の中身が何であれ、チェックの状態はその人の変更によるものとして扱い直す（修正プッシュ回数を戻す）。
       next =
         result === 'failed'
           ? fresh(record.identity, names.get(record.identity)!)
@@ -1796,7 +1796,7 @@ export function buildSnapshot(
 
   // The author GitHub names now, as the gate asks: a login can change
   // hands after a rename.
-  // ゲートの問い合わせ時点で GitHub が示した現在の作者。
+  // ゲートと同じく、GitHub が現在示している作者を使う。
   // ユーザー名を変更した後、旧ユーザー名を別の人が使うことがある。
   const comments = commentEvents(pr, pr.author?.login ?? state.prAuthor, isNew);
   events.push(...comments.events);
@@ -2043,7 +2043,7 @@ export function buildGateSnapshot(
     // may not list the run's latest one: the end, failure and all, waits
     // for a whole read.
     // その後ラウンドが同じチェックの別の実行を通じて対処したものは、追加の作業を必要としない。
-    // チェック実行を読み切れないと最新のものが一覧にない場合があるので、終了と失敗の報告をすべて読めるまで待つ。
+    // チェック実行を読み切れないと実行の最新のものが一覧にない場合があるので、実行終了の報告は失敗も含め、すべて読み切れる読み取りまで待つ。
     const ended =
       runDone &&
       event.runId !== null &&
@@ -2357,7 +2357,7 @@ const MAX_GATE_REPLY_CHECKS = 20;
  * next fire.
  */
 // ゲートが GitHub の読み取りに使える時間。
-// 最も短い実行環境である Managed の自動処理は20秒で終了させる（定期タスクは60秒）。
+// ゲートが動く環境のうち最も短い Managed の自動処理では20秒で強制終了される（定期タスクは60秒まで許す）ので、その範囲内に収める。
 // 1ページに約1.5秒かかる。
 // 時間を使い切ったらページ取得を止め、未読部分は打ち切りとし、未照会のボットコメントは次の起動を待つ。
 export const GATE_READ_BUDGET_MS = 15_000;
@@ -3040,7 +3040,7 @@ export function withAbandonedFix(
 //   3. API と既知の head が違えば git でリモートブランチの実際の head を読む（遅延か外部プッシュかの判別用）
 //   4. trackFailingChecks() で修正プッシュ予算を更新（変化がある場合だけロックを取って状態に保存）
 //   5. buildSnapshot() でイベント化し、必要ならベースとの比較（baseBehind）を付ける
-//   6. 全文をスナップショットファイルに保存し、標準出力には要約（イベント数・種類・ファイルパス・roundId）だけを出す
+//   6. 全文をスナップショットファイルに保存し、標準出力には要約（action などのイベント以外の項目、イベント数・種類、ファイルパス、roundId）だけを出す
 export function runSnapshot(args: SnapshotArgs): void {
   if (args.gate) {
     runGate(args);

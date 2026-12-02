@@ -78,10 +78,10 @@ import {
 /** Env var naming the claude executable (also read by the program probe). （claude 実行ファイルを指定する環境変数名。プログラムプローブも読む。） */
 export const CLAUDE_PATH_ENV = 'QWEN_AGENT_CLAUDE_PATH';
 /** MCP server name the `session_send` tool is exposed under. （`session_send` ツールを公開する MCP サーバー名。） */
+export const SESSION_SEND_MCP_SERVER_NAME = 'qwen-session';
 // 【補足】以下は各種のタイムアウトと文字数上限。終了猶予（SIGTERM → SIGKILL）、
 // プロセス終了後に stdout を読み切るまでの猶予、権限プロンプトの入力プレビュー長、
 // ステップタイトルの要約長と全体長。
-export const SESSION_SEND_MCP_SERVER_NAME = 'qwen-session';
 const DEFAULT_TERMINATE_GRACE_MS = 5_000;
 const STDOUT_DRAIN_GRACE_MS = 2_000;
 const MAX_INPUT_PREVIEW_CHARS = 2_000;
@@ -366,7 +366,7 @@ export function createClaudeCliAdapter(
   const graceMs = options.terminateGraceMs ?? DEFAULT_TERMINATE_GRACE_MS;
 
   // 【補足】claude プロセスを 1 回起動してターンを実行する内部関数。resumeSessionId が
-  // undefined なら新規セッション。例外は投げず、結果を AttemptOutcome として返す。
+  // undefined なら新規セッション。起動失敗や異常終了も例外ではなく AttemptOutcome として返す。
   const attempt = async (
     input: AgentAdapterTurnInput,
     resumeSessionId: string | undefined,
@@ -729,7 +729,8 @@ export function createClaudeCliAdapter(
     withdrawAllPermissions();
 
     // 【補足】ここから結果の組み立て。優先順位: 中断 → 起動エラー → result 無し / コンテキスト枯渇 /
-    // エラー結果 → 成功。出力テキストは result 行のテキストを優先し、空なら最後の assistant テキストを使う。
+    // エラー結果 → 成功。成功時の出力テキストは result 行のテキストを優先し、空なら最後の
+    // assistant テキストを使う（失敗・中断時は最後の assistant テキスト）。
     const stderrTail = stderr.toString().trim();
     const fallbackText = resultText?.trim() ? resultText : lastAssistantText;
     const withSession = (

@@ -11,7 +11,7 @@
 // - マウスイベントは hooks/useMouseEvents.ts（SGR マウストラッキング）で受け取り、
 //   画面上のセル位置を selection/ 配下のスクリーンバッファ・座標変換ユーティリティで合成フレーム上の座標に変換する。
 // - メニューの状態は ContextMenuContext.tsx（useContextMenu()）が持ち、描画は ContextMenuOverlay.tsx が行う。
-// - テキスト選択は別の TextSelectionController（selection/use-text-selection.ts）が担当しており、
+// - テキスト選択は別の TextSelectionController（selection/use-text-selection.tsx）が担当しており、
 //   ダブル/トリプルクリック判定のルールをそちらと揃えている。
 import { useCallback, useEffect, useRef, type MutableRefObject } from 'react';
 import { useStdout } from 'ink';
@@ -140,7 +140,6 @@ export function ContentMouseController(
   propsRef.current = props;
 
   // 【補足】Ink の描画結果（合成フレーム）を保持するスクリーンバッファを初回アクセス時に取得してキャッシュする。
-
   const getBuffer = useCallback((): ScreenBuffer | undefined => {
     if (!bufferRef.current) {
       bufferRef.current = getScreenBuffer(stdout);

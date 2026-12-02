@@ -29,7 +29,8 @@ import {
 import type { WorkspaceRegistry } from '../workspace-registry.js';
 
 // 【補足】登録関数の依存。主な項目:
-//   - safeBody: req.body を安全にオブジェクトとして取り出す（不正な body でも {} を返す想定）
+//   - safeBody: req.body を安全にオブジェクトとして取り出す（server/request-helpers.ts の safeBody()。
+//     オブジェクト以外の body は空オブジェクトにし、`__proto__` 等のプロトタイプ汚染キーを除去する）
 //   - isWorkspaceTrusted: primary ワークスペースが信頼済みかを返す（省略時は信頼チェックなし）
 //   - captureGenerationAssertion: primary の世代（generation）が閉じていないかの検査関数を捕捉する
 //   - parseAndValidateClientId: ヘッダー等からクライアント ID を取得・検証する。

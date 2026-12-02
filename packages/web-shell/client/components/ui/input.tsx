@@ -1,3 +1,9 @@
+// 【補足】このファイルの役割: 1 行テキスト入力欄（<input>）の基本部品（shadcn/ui ベース）。
+// 標準 input の属性をそのまま受け取り、Tailwind で枠線・フォーカスリング・無効状態・エラー状態（aria-invalid）・
+// ファイル選択ボタン（file:）のスタイルを付けるだけの薄いラッパー。
+// forwardRef で ref を <input> へ転送するので、利用側はフォーカス制御や値の直接参照ができる。
+// text-base（16px）→ md:text-sm としているのは、iOS Safari で 16px 未満の入力欄にフォーカスすると
+// 自動ズームされるのを避けるため（shadcn/ui の定番の工夫）。
 import * as React from 'react';
 
 import { cn } from '@/lib/utils';

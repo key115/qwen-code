@@ -355,7 +355,8 @@ function registerFor(
   );
 
   // 【補足】enable/disable は mcpServers 定義を消さず、除外リスト `mcp.excluded` を編集して切り替える。
-  // enable 時、より上位/同位のスコープの除外パターン（ワイルドカード等）にマッチしてしまう場合は、
+  // enable 時、SystemDefaults / System / User スコープ（ワークスペーススコープの操作なら Workspace も）の
+  // 除外パターン（matchesAnyServerPattern で判定）にマッチしてしまう場合は、
   // このスコープのリストから名前を外しても有効にならないため 409 Conflict を返す。
   // ただし同じスコープに名前そのものが書かれている場合は今回削除するのでブロック要因から除く。
   for (const action of ['enable', 'disable'] as const) {

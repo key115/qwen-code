@@ -21,8 +21,8 @@
 
 // 【補足】このファイルの役割は上記のとおり。主な呼び出し元: ui/components/mcp/MCPHealthPill.tsx。
 // 状態の実体はコアの tools/mcp-status.ts がモジュールスコープで保持しており、ここではそのコピーを React state に持つ。
-// 【注意: 実装との差異】上のコメントは「`mcp-client` のリスナー API」としているが、実際の import 元は
-// tools/mcp-status.js である（リスナー API が mcp-status 側に分離されたためと思われる【推測】）。
+// 上のコメントの「`mcp-client` のリスナー API」は、core の tools/mcp-client.ts が tools/mcp-status.ts から
+// 再エクスポートしているもの。ここでは実体のある mcp-status.js から直接 import している。
 import { useEffect, useState } from 'react';
 import {
   MCPServerStatus,

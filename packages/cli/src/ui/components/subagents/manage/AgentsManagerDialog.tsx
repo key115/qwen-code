@@ -73,7 +73,10 @@ export function AgentsManagerDialog({
     const manager = config.getSubagentManager();
 
     // Load agents from all levels separately to show all agents including conflicts
-    // 名前が衝突するものも含めてすべて表示するため、全レベルからエージェントを読み込む。
+    // 名前が衝突するものも含めてすべて表示するため、全レベルからエージェントを個別に読み込む。
+    // 【注意: 実装との差異】実際は listSubagents() を 1 回呼ぶだけで、listSubagents() は
+    // project → user → builtin → extension の順に走査して既出の名前をスキップする（seenNames）。
+    // そのため名前が衝突した下位レベルのエージェントは一覧に含まれない。
     // 【補足】force: true でキャッシュを使わず、ディスクから最新の状態を読み直す（SubagentManager.listSubagents の shouldUseCache 判定）。
     const allAgents = await manager.listSubagents({ force: true });
 
@@ -360,9 +363,10 @@ export function AgentsManagerDialog({
     handleDeleteAgent,
   ]);
 
+  // 【補足】下の JSX 内コメント（Main content wrapped in bounding box）の訳: メインの内容を枠で囲む。
   return (
     <Box flexDirection="column">
-      {/* Main content wrapped in bounding box （メインの内容を枠で囲む） */}
+      {/* Main content wrapped in bounding box */}
       <Box
         borderStyle="single"
         borderColor={theme.border.default}

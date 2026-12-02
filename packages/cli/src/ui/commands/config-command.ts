@@ -96,7 +96,7 @@ function findClosestKey(input: string): string | undefined {
 // 【補足】動的計画法（DP）による編集距離の計算。matrix[i][j] は a の先頭 i 文字を b の先頭 j 文字に
 // 変えるのに必要な挿入・削除・置換の最小回数。`!`（非 null アサーション）は
 // 「ここでは undefined にならない」とコンパイラーに伝える TypeScript の記法
-// （noUncheckedIndexedAccess 相当の厳格設定で配列アクセスが undefined を含む型になるため）。
+// （このリポジトリの tsconfig は noUncheckedIndexedAccess を有効にしていないので、型検査上は必須ではない）。
 function levenshteinDistance(a: string, b: string): number {
   const matrix: number[][] = [];
 

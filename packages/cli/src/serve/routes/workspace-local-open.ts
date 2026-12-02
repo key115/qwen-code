@@ -25,7 +25,7 @@ import { resolveTrustedRuntime } from '../workspace-route-runtime.js';
 type LocalOpenTarget = 'folder' | 'terminal';
 
 // 【補足】deps.mutate は書き込み系ルート用の認可ゲート（ミドルウェア）を作るファクトリ。
-// server.ts の createMutationGate で生成され、ループバック・トークン認証などを確認する。
+// ../auth.ts の createMutationGate で生成されて server.ts から注入され、ループバック・トークン認証などを確認する。
 // OS 上でプロセスを起動する副作用があるため、読み取り専用ルートではなく mutate を通している。
 export function registerWorkspaceLocalOpenRoutes(
   app: Application,
@@ -68,7 +68,8 @@ export function registerWorkspaceLocalOpenRoutes(
           .json({ kind: 'workspace-local-open', opened: true, target });
       } catch (error) {
         // 【補足】エラー詳細はサーバーの stderr にだけ出し、クライアントには固定メッセージを返す。
-        // 実行環境に開く手段が無い（ヘッドレス環境など）場合は 501 Not Implemented、
+        // 開く手段が無い場合（ディスプレイサーバーが無い、対応するコマンドが見つからない、パスが存在しない等。
+        // ../local-path-open.ts の LocalPathOpenUnavailableError）は 501 Not Implemented、
         // それ以外の起動失敗は 500 とする。
         const detail = error instanceof Error ? error.message : String(error);
         if (error instanceof LocalPathOpenUnavailableError) {

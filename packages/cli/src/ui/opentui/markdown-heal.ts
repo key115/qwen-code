@@ -30,8 +30,8 @@
 import remend from 'remend';
 
 // 【補足】remend で未閉じの Markdown 記号（`**`、`` ` ``、リンク等）を補完した文字列を返す。
-// linkMode: 'text-only' は【推測】未完成のリンク `[text](...` をリンクとして補完せず
-// テキストとして扱う指定（途中の URL を誤ってリンク化しないため）。
+// linkMode: 'text-only' は未完成のリンク `[text](...` をリンク記法なしのテキスト部分だけで表示する指定
+// （既定の 'protocol' はプレースホルダー URL で補完する。remend の型定義より）。
 export function healStreamingMarkdown(text: string): string {
   return remend(text, { linkMode: 'text-only' });
 }

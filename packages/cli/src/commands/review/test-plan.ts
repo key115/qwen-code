@@ -49,7 +49,8 @@
 // それまでこのパイプラインはその内容を確認していなかった。
 // pr-context が出す本文を読む Agent 0 の問いは「リンク先の問題の根本原因を正しく直しているか」であり、「本当に471テストが通るか」ではない。
 // そのため、存在しないファイルや npm スクリプト、3コミット前の件数が書かれた計画でもレビューを通り得た。
-// 証拠を機械的に確定できる範囲では、その採取を決定的な処理に任せ、証拠が何を意味するかの判断を分ける。
+// この分担がこのファイルの設計の核心で、このスキルが繰り返し行き着く原則でもある。
+// 「決定的な処理（determinism）が証拠を握り、判断（judgment）が裁定を握る」。ただし決定的な処理が本当に証拠を握れる主張に限る。
 // モデルを使わずに誤検出なく決着できる主張は2種類。
 // 追加したとされるパスを差分にも作業ツリーにも見つけられなければ、記述は別コミットのもの。
 // 指定された npm スクリプトを定義するワークスペースがなければ、書かれた手順を読者が再現できない。
@@ -430,7 +431,7 @@ function codeSpans(section: string): string[] {
  */
 // 計画を判定可能な主張に変換する。
 // 抽出するのは3種類だけで、通常の文章に決定的な判定は下せないので抽出しない。
-// すべて unchecked として並べても、計画自体を読めば分かることが増えるだけ。
+// 文章を unchecked として載せると計画と同じ長さの一覧になるだけで、計画を読めば分かること以上は何も伝えない。
 // unchecked は件数の比較対象がない場合など、原則として確認できる種類の主張を今回の実行では確定できなかったことを伝える。
 // 【補足】入力は extractTestPlanSection() が返した節本文。処理は2段階:
 // (a) codeSpans() で得たコード片ごとに、ランナー名で始まれば command、パス形式なら path として登録し、
@@ -1228,7 +1229,7 @@ export function runTestPlan(
 
 // 【補足】yargs のコマンド定義。builder で CLI オプションを宣言し、handler で実行する。
 // handler はレポートを stdout に JSON で出し（--out 指定時はファイルにも保存）、stderr に1行の要約を出す。
-// 例外時は process.exitCode = 1 を設定するだけで process.exit() は呼ばない（出力のフラッシュを妨げないため）。
+// 例外時は process.exitCode = 1 を設定するだけで process.exit() は呼ばない（【推測】出力のフラッシュを妨げないため）。
 export const testPlanCommand: CommandModule = {
   command: 'test-plan',
   describe:
@@ -1281,7 +1282,7 @@ export const testPlanCommand: CommandModule = {
       // A missing/invalid plan makes `runTestPlan` throw. Emit the one-line
       // message and a non-zero exit (matching build-test and script-lint), not
       // yargs' stack trace — the orchestrator reads a clean error.
-      // 計画がないか不正なら runTestPlan が例外を投げる。
+      // plan レポート（--plan で渡す Step 1 の JSON）がないか不正なら runTestPlan が例外を投げる。
       // build-test や script-lint と同様、yargs のスタックトレースではなく、1行のメッセージと非ゼロ終了コードを返し、オーケストレーターがエラーを明確に読めるようにする。
       writeStderrLine((err as Error).message);
       process.exitCode = 1;

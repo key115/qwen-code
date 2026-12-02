@@ -8,8 +8,8 @@
 // アシスタントの応答（AssistantMessage）や思考（Thinking）の表示行を、小型モデル（'haiku' 指定）で
 // 指定言語に翻訳して「表示だけ」差し替える組み込み Mod 機能。会話履歴（LLM に送る内容）は変えない。
 // - 呼び出し元: services/mod-session.ts の行描画処理が translateDisplayText() を呼ぶ。
-//   modsWanted() は llm.tsx / ui/opentui/start-opentui-ui.tsx / services/interactive-mod-session.ts が
-//   Mod セッションを起動するかの判定に使う。
+//   modsWanted() は llm.tsx / ui/opentui/start-opentui-ui.tsx / services/interactive-mod-session.ts /
+//   acp-integration/session/Session.ts などが Mod セッションを起動するかの判定に使う。
 // - 安全策: 翻訳でコードブロック・インラインコード・URL・リンク先が 1 文字でも変わったら翻訳を破棄し、
 //   原文のまま表示する（表示中のコードをコピーされるため、改変されたコードを見せないことが重要）。
 // - 失敗時はすべて undefined を返し、呼び出し側は原文を表示し続ける。
@@ -268,7 +268,7 @@ async function needsTranslation(
 /** Translates a display row, leaving the original in place on failure. （表示行を翻訳する。失敗時は原文をそのまま残す） */
 // 【補足】処理の流れ:
 // 1. 原文を解析し、翻訳不要（既にターゲット言語）なら undefined。
-// 2. complete()（Mod 用のモデル呼び出し。mod-session.ts の completeModModel）で翻訳を依頼する。
+// 2. complete()（Mod 用のモデル呼び出し。mod-session.ts が mod-model.ts の completeModModel を包んで渡す）で翻訳を依頼する。
 //    システムプロンプトで Markdown 構造・コード・パス・URL を変えないよう指示し、末尾に END マーカーを付けさせる。
 // 3. END が無い・TRUNCATED を含む・空の応答は不完全として破棄。
 // 4. 翻訳文を再解析し、コード要素が原文と一致しなければ破棄（ターミナル向けは Ink 描画基準でも比較）。

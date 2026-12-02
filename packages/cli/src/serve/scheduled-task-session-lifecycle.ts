@@ -37,7 +37,8 @@
  * updateScheduledTaskForMaintenance()（action が archive / unarchive / delete で振り分け）。
  * 実際のファイル読み書きは packages/core/src/services/cronTasksFile.ts の updateCronTasks() が
  * ロック付きの read-modify-write で行う。mutate コールバックが入力配列を同一参照のまま返すと
- * 「変更なし」とみなされ書き込みがスキップされる（下の各関数の `changed ? next : tasks` がそれ）。
+ * 「変更なし」とみなされ書き込みがスキップされる（disable/enable の `changed ? next : tasks`、
+ * remove の `next.length === tasks.length ? tasks : next` がそれ）。
  * options.assertCanCommit は、書き込み直前に「まだコミットしてよいか」を確認するフック
  * （デーモンのメンテナンス中断などで例外を投げて書き込みを止める）。【推測】
  */

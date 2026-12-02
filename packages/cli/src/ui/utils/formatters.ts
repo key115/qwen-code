@@ -164,6 +164,8 @@ export const formatDuration = (
   //
   // 日本語
   // 各部分がすべて 0 の場合（ちょうど 1 時間など）は、最も大きい単位を返す。
+  // 【注意: 実装との差異】ここに来るのは 60 秒以上なので hours か minutes が必ず 1 以上で parts は空にならない
+  // （ちょうど 1 時間でも parts = ['1h']）。この分岐は実質的に到達しない防御的コード。
   if (parts.length === 0) {
     if (hours > 0) return `${hours}h`;
     if (minutes > 0) return `${minutes}m`;

@@ -45,8 +45,9 @@
 // - planChunks()/buildDiffPlan(): 行数・文字数の予算内でチャンク（DiffChunk）に分割した計画（DiffPlan）を作る。
 // - sliceDiffByLines(): 取得済み差分からファイル節をバイト単位で切り出す。
 // 主な呼び出し元: packages/cli/src/commands/review/plan-diff.ts（計画の生成）、
-// fetch-pr.ts / capture-local.ts（差分取得）、lib/anchors.ts・lib/narrow-diff.ts・
-// lib/docs-nav-profile.ts（parseDiff の利用）、lib/coverage.ts（chunkIdsProblem の利用）。
+// fetch-pr.ts / capture-local.ts（差分取得後に buildDiffPlan を呼ぶ）、lib/anchors.ts・
+// lib/narrow-diff.ts・lib/docs-nav-profile.ts（parseDiff の利用）、lib/coverage.ts と
+// agent-prompt.ts（chunkIdsProblem の利用）。
 
 import { unquoteCStylePath } from '@qwen-code/qwen-code-core';
 
@@ -320,8 +321,8 @@ export function chunkIdsProblem(ids: readonly unknown[]): string | null {
   return null;
 }
 
-// 【補足】buildDiffPlan() が返す差分計画全体。plan-diff.ts が JSON として書き出し、
-// lib/report.ts や lib/selection.ts などが読む。
+// 【補足】buildDiffPlan() が返す差分計画全体。lib/report.ts がこれを元に計画レポートを組み立て、
+// plan-diff.ts / capture-local.ts が stringifyPlanReport() で JSON として書き出す。
 export interface DiffPlan {
   diffLines: number;
   diffChars: number;
@@ -429,11 +430,16 @@ function recordSpecialMode(
  * backslashes instead yields `346226207`, and every downstream use of the path
  * — `git show`, the heaviness metrics, the filename an agent is told it is
  * reviewing — then refers to a file that does not exist.
+ *
+ * 日本語
+ * 差分のパストークンの引用（クォート）を外す。
+ *
+ * 引用の解除では、8 進エスケープを**バイト**としてデコードし、まとめて UTF-8 として
+ * 解釈しなければならない: `\346\226\207` は 3 文字ではなく 1 文字（文）である。代わりに
+ * バックスラッシュを取り除くだけだと `346226207` になり、そのパスの下流での利用 —
+ * `git show`、重さ（heaviness）の指標、エージェントに伝えるレビュー対象のファイル名 — が
+ * すべて存在しないファイルを指すことになる。
  */
-// 差分のパストークンの引用を外す。
-// 8進エスケープを個々のバイトに戻してから全体を UTF-8 としてデコードする。
-// 346、226、207 の各8進バイトが並ぶ例は、3文字でなく「文」1文字である。
-// バックスラッシュだけを取ると名前に 346226207 が残り、git show、変更量の指標、担当に伝えるファイル名のいずれも存在しないファイルを指す。
 export function unquote(raw: string): string {
   // No trim: git keeps edge whitespace as part of the path (a path ending in a
   // space is emitted unquoted, with a TAB after it to delimit). Trimming here
@@ -473,7 +479,7 @@ export function stripHeaderTimestamp(raw: string): string {
   return tab >= 0 ? raw.slice(0, tab) : raw;
 }
 
-/** Unquote then de-prefix a `diff --git` / `---` / `+++` path token. （`diff --git` / `---` / `+++` のパストークンについて、タイムスタンプを切り、引用を外し、接頭辞を除く。） */
+/** Unquote then de-prefix a `diff --git` / `---` / `+++` path token. （`diff --git` / `---` / `+++` のパストークンの引用を外し、続いて接頭辞を除く。【補足】実装では最初にタイムスタンプ部分も切る。） */
 export function cleanPath(raw: string): string {
   return stripPrefix(unquote(stripHeaderTimestamp(raw)));
 }
@@ -1211,7 +1217,7 @@ export function chunksCoverDiff(
  * 既存の差分を切り出すことで、リネームの節も保たれる。pathspec で範囲を絞った
  * `git diff` はリネーム元を見られないので対応が外れ、元の差分のどこにもないハンクを
  * 持つ「ファイル全体の追加」として表示してしまう。
- * 【補足】呼び出し元: lib/local-diff.ts。`Buffer` は Node.js のバイト列型（Java の byte[] に近い）。
+ * 【補足】呼び出し元: lib/local-diff.ts、capture-local.ts。`Buffer` は Node.js のバイト列型（Java の byte[] に近い）。
  */
 export function sliceDiffByLines(
   diff: Buffer,

@@ -5,8 +5,9 @@
  */
 
 // 【補足】このファイルの役割: `qwen serve`（HTTP/WebSocket デーモン）の起動処理本体。
-// - エントリーポイントは runQwenServe()。packages/cli/src/commands/serve.ts（serve/index.ts 経由）と
-//   packages/cli/src/serve/fast-path.ts（起動高速化パス）から呼ばれ、RunHandle（URL・close() など）を返す。
+// - エントリーポイントは runQwenServe()。packages/cli/src/commands/serve.ts、
+//   packages/cli/src/serve/fast-path.ts（起動高速化パス）、packages/cli/src/serve/managed-local-serve.ts
+//   から動的/静的 import で直接呼ばれ（serve/index.ts からも再 export）、RunHandle（URL・close() など）を返す。
 // - 実装の大半は runQwenServeImpl() にあり、(1) 引数・環境変数・settings の検証、(2) ワークスペース
 //   ランタイム（ACP ブリッジ = エージェント子プロセスとの橋渡し）の構築、(3) Express アプリと HTTP(S)
 //   サーバーの listen、(4) チャネルワーカー（Slack 等の外部チャネル連携プロセス）の起動、
@@ -645,7 +646,8 @@ function isNonNegativeIntegerMs(value: number): boolean {
 // 【補足】setTimeout が受け付ける最大遅延（2^31-1 ms ≈ 24.8 日）。これを超えると Node は黙って 1ms に丸める。
 const MAX_TIMEOUT_MS = 2_147_483_647;
 
-// 【補足】ポートが使用中のとき、次のポートを試す最大回数【推測】。
+// 【補足】ポートが使用中（EADDRINUSE）のとき +1 ずつずらして listen を試す、初回を含めた最大試行回数
+// （runQwenServeImpl 内の tryListen で使用）。
 const MAX_PORT_ATTEMPTS = 10;
 
 function assertTimerDelayInRange(name: string, value: number): void {
@@ -2913,8 +2915,10 @@ function loadLiveDiscoveryRuntime(): Promise<LiveDiscoveryRuntime> {
   return liveDiscoveryRuntimePromise;
 }
 
-// 【補足】デーモンログの出力先ディレクトリを決める。優先順位: deps の明示指定 → runtimeOutputDir 設定 →
-// core の Storage.getGlobalDebugDir()。fast path（bootSettings あり）では core を import しないよう分岐している。
+// 【補足】デーモンログの出力先ディレクトリを決める。優先順位: (1) deps.daemonLogBaseDir の明示指定 →
+// (2) 通常経路で runtime ベースディレクトリが既定（~/.qwen）から変更されていれば Storage.getGlobalDebugDir() →
+// (3) settings の advanced.runtimeOutputDir → (4) fast path なら resolveDaemonLogBaseDir の既定 →
+// (5) core の Storage.getGlobalDebugDir()。fast path（deps.bootSettings あり）では core を import しないよう分岐している。
 async function resolveDaemonLogBaseDirForRun(input: {
   deps: RunQwenServeDeps;
   bootSettings: ServeFastPathSettings | undefined;
@@ -4284,7 +4288,7 @@ let managedMarkerAmbient: string | undefined;
 // (3) ブートストラップアプリで HTTP(S) サーバーを listen（ポート競合時は次のポートを試す）し、ディスカバリー情報を書き出す、
 // (4) 重いランタイム（ACP ブリッジ、ワークスペースレジストリ、Express ルート群）をバックグラウンドで構築して
 //     createDelegatingServeApp の振り分け先を差し替える、
-// (5) チャネルワーカーの起動、(6) SIGINT/SIGTERM でのグレースフルシャットダウンと RunHandle の返却。
+// (5) チャネルワーカーの起動、(6) SIGINT/SIGTERM/SIGHUP でのグレースフルシャットダウンと RunHandle の返却。
 async function runQwenServeImpl(
   optsIn: RunQwenServeOptions,
   deps: RunQwenServeDeps,
@@ -5257,7 +5261,8 @@ async function runQwenServeImpl(
   // server.ts の生の `opts.workspace` と食い違い、クライアントは `/capabilities` と `POST /session` の応答で
   // 異なるパスを見ることになる。
   // 【注意: 実装との差異】このコメントの直後に正規化処理は無い。実際の正規化は上の workspaceInputs 構築時
-  // （validateAndCanonicalizeWorkspaceInput など）に行われ、boundWorkspace は 4118 行付近で確定している。
+  // （validateAndCanonicalizeWorkspaceInput など）に行われ、boundWorkspace は上で
+  // `workspaceInputs[0]!.cwd` として確定している。
 
   // Read a lightweight settings summary once at boot for startup-time fields
   // used before the full runtime settings loader is allowed onto the hot path.
@@ -6344,7 +6349,8 @@ async function runQwenServeImpl(
   // 失敗した起動が報告した各チャネルについて、アダプター自身のエラーをチャネル名をキーにして返す。
   // 構造的に（型に依存せず）読む: マネージャーモジュールは遅延読み込みされ、これらはそれが存在する前に
   // 発生したエラーに対しても実行されるため。
-  // 【注意: 実装との差異】前半の 4 行は直下の channelStartupMessages ではなく、その下の lateRestoreFailures の説明。
+  // 【注意: 実装との差異】前半（「失敗した遅延復元が…」から「…失敗していない。」まで）は直下の
+  // channelStartupMessages ではなく、その下の lateRestoreFailures の説明。
   const channelStartupMessages = (err: unknown): Map<string, string> => {
     const startupFailures = (err as { startupFailures?: unknown } | null)
       ?.startupFailures;
@@ -12783,7 +12789,7 @@ async function runQwenServeImpl(
       //
       // 日本語
       // 前方宣言: handle.close がドレイン完了後にリスナーを外せるようにする。ハンドラーは `resolve()` の直前に登録される。
-      // 【補足】SIGINT/SIGTERM 受信時の処理。1 回目はグレースフルなドレイン（close()）、ドレイン中の 2 回目は強制終了。
+      // 【補足】SIGINT/SIGTERM/SIGHUP 受信時の処理。1 回目はグレースフルなドレイン（close()）、ドレイン中の 2 回目は強制終了。
       const onSignal = async (signal: NodeJS.Signals) => {
         if (shuttingDown) {
           // Second signal forces exit. During drain (up to

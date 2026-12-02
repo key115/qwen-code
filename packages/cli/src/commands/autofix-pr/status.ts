@@ -156,7 +156,7 @@ const STATE_FILE_RE = /^autofix-pr-([1-9]\d*)-state\.json$/;
 // この監視の gate カーソル。
 // なければ null。
 // cleanup が残すため監視より長く存続し、別のリポジトリにある同じ番号の PR のものや、今回の監視の準備前（当時は閉じていて後で再び開いたなど）の情報の場合がある。
-// 読めなければ監視状態の判断に使えない。
+// 読めないカーソルは監視について何も示さないので null として扱う。
 function cursorOf(
   path: string,
   state: { host: string; owner: string; repo: string; preparedAt?: string },
@@ -228,7 +228,7 @@ export function runStatus(args: {
    * thread, where a git command that hangs would hold every request. */
   // false なら git コマンドを一切実行しない。
   // worktreeWork は null、gitTrusted は未確認の false。
-  // デーモンの一覧は自身のスレッドで実行するため、git が止まると全要求が止まる。
+  // デーモンの一覧処理はデーモン自身のスレッド上で動くため、git がハングするとすべての要求が止まってしまう。
   git?: boolean;
   /** Scan only this worktree's `.qwen/tmp`, not the whole clone. By default
    * every worktree of the clone is scanned, so a watch is found whichever of
@@ -256,7 +256,7 @@ export function runStatus(args: {
   // Only genuine, non-nested worktrees of this clone are read: a watch
   // worktree's own `.qwen/tmp` or a foreign repository at a stale entry must
   // not forge a watch.
-  // このクローン自身に属し、他の監視の下に入れ子になっていない作業ツリーだけを読む。
+  // このクローン自身に属し、他の作業ツリーの中に入れ子になっていない本物の作業ツリーだけを読む。
   // 監視用作業ツリー内の .qwen/tmp や、古い記録のパスにある別のリポジトリを正当な監視として扱わない。
   const scanRoots = vouchedScanRoots(roots);
   const primary = scanRoots[0];
@@ -354,7 +354,8 @@ export function runStatus(args: {
           lastCheck !== null &&
           now - Date.parse(lastCheck) < 2 * every * 60_000,
         // A claimed attempt took its round's snapshot.
-        // 引き取り済みの試行は、その周期のスナップショットを取得した。
+        // 引き取られた試行は、その周期のスナップショットを持っていく（取った）。
+        // 【補足】fix-end が snapshot.json を fix-snapshot.json へ移すため（fix.ts の fixSnapshotPath()）、両方の mtime の新しい方を見る。
         lastRound: latest(
           modifiedAt(paths.snapshotPath),
           modifiedAt(fixSnapshotPath(paths, pr)),

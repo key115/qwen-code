@@ -5,8 +5,9 @@
  */
 
 // 【補足】このファイルの役割: VP（Virtual Viewport）モードが有効かどうかを共有する Context。
-// VP モード（設定 ui.useTerminalBuffer）では、Ink 7 の overflow クリッピングにより React ツリーが
-// 端末の表示領域全体を管理する（フルスクリーン的な描画。マウスでのスクロールやクリック展開が可能）。
+// VP モード（設定 ui.useTerminalBuffer、表示名 "Virtualized History"）では、会話履歴を端末の
+// スクロールバックではなくアプリ内のスクロール可能なビューポートに描画する（Shift+↑/↓ やマウスホイールで
+// スクロールし、クリックでの選択や展開などのマウス操作も可能になる）。
 // - 提供側: ui/AppContainer.tsx が起動時に決定した useTerminalBuffer を
 //   <VirtualViewportContext.Provider> で配る。
 // - 利用側: InputPrompt.tsx、HistoryItemDisplay.tsx、shared/BaseSelectionList.tsx、hooks/useMouseEvents.ts。

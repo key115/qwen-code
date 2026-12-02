@@ -330,7 +330,7 @@ export function detectFromLoopback(req: {
  * ルートパラメーターのサーバー名が、空でない英数字（と `_` `-`）の文字列で、長さ制限内であり、
  * JS の予約プロパティ名でないことを検証する。検証に失敗したら 400 の JSON 応答を送り `false` を返す。
  * 【補足】戻り値型 `name is string` は型ガードで、true を返した後の呼び出し側では name が string 型に絞られる。
- * 予約名を弾くのは、サーバー名をオブジェクトのキーとして使う箇所でのプロトタイプ汚染を防ぐため。
+ * 予約名を弾くのは、サーバー名をオブジェクトのキーとして使う箇所でのプロトタイプ汚染を防ぐためと思われる【推測】。
  */
 export function validateMcpRuntimeServerName(
   name: unknown,

@@ -42,7 +42,7 @@
 // 【補足】このファイルの役割: `qwen review` スキル（/review）の Step 1 で LLM が実行する
 // サブコマンド `fetch-pr` の実装。PR を取得してワークツリーを作り、差分と分割計画（plan）を
 // JSON レポートとして書き出す。--since による増分レビュー、--resume による中断再開、
-// --deadline による時間予算、prebuild（CI での依存インストール）もここで処理する。
+// --deadline による時間予算、prebuild（エージェント実行前にワークツリーへ依存をインストールしビルドしておく処理。CI のレビューワークフローが要求する）もここで処理する。
 // サブコマンドは packages/cli/src/commands/review.ts で `.command(fetchPrCommand)` として yargs に登録される。
 // 関連: ./lib/diff-plan.ts（チャンク分割）、./lib/report.ts（レポート生成）、
 // ./lib/incremental-scope.ts（増分スコープ）、../../services/review-worktree-lease.ts（ワークツリーのリース管理）。
@@ -854,7 +854,7 @@ export function resolveIncrementalAnchor(
 /** Count lines of `<ref>:<path>`, or 0 if it does not exist there. （`<ref>:<path>` の行数を数える。その ref に存在しなければ 0） */
 // 【補足】ファイル内容をバイト列（Buffer）で取得し、改行バイト 0x0a を数える。
 // 文字列にデコードしないので、UTF-8 として不正なバイナリでも数えられる。
-// 呼び出し元はこのファイル下部のプラン作成処理（buildDiffPlan に渡すコールバック）。
+// 呼び出し元はこのファイル下部のレポート作成処理（buildPlanReport に渡すコールバック）。
 function fileLineCount(ref: string, path: string): number {
   try {
     const buf = gitRaw('show', `${ref}:${path}`);
@@ -1341,7 +1341,7 @@ function tryResume(
 //   2. 起動ディレクトリの信頼性チェックと一時ディレクトリ確保
 //   3. ワークツリーのリース（排他ロック）取得。以降の失敗では catch でリースをロールバック
 //   4. プラットフォーム（GitHub / Aone）の判定と認証、--resume なら tryResume() で続行を試みる
-//   5. 古いワークツリーの掃除 → PR head の fetch → メタデータ取得 → merge-base 解決 → ワークツリー作成
+//   5. 古いワークツリーの掃除 → PR head の fetch → メタデータ取得 → ワークツリー作成 → merge-base 解決
 //   6. 差分の取得、--since の増分スコープ判定、プラン作成とレポート JSON の書き出し
 // 【補足】async 関数は Promise を返す（Java の CompletableFuture に相当）。呼び出し側は await で完了を待つ。
 async function runFetchPr(args: FetchPrArgs): Promise<void> {
@@ -2521,7 +2521,7 @@ async function runFetchPr(args: FetchPrArgs): Promise<void> {
         // 対して問題なしとされた呼び出し元は定義上変更されていないので、どの差分取得にも現れず、変更ファイルだけのスコープでは
         // 次の再アンカー時にその境目（seam）が退役してしまう。拡張は決して狭めない（辿るエッジがなければ絞り込み自身のパスを返す）
         // ので、拡張前のラウンドが下限となり、それと食い違いうる別経路にはならない。
-        // 【補足】カンマ演算子 `(a = ..., b = ...) === null` で、widened を計算してから narrowed を計算し、後者を null と比較している。
+        // 【補足】カンマ演算子 `(a = ..., (b = ...) === null)` で、widened を計算してから narrowed を計算し、最後の式（narrowed が null か）が条件の値になる。
         ((widened = widenScope({
           anchor: anchor.diffBase ?? anchor.incremental.since,
           selection,

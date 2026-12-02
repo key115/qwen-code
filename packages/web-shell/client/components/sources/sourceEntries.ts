@@ -8,6 +8,16 @@ import type {
 } from '../../customization';
 import type { ACPToolCall, Message } from '../../adapters/types';
 
+// 【補足】このファイルの役割: セッションの情報源（SessionSource: エージェントが record_source ツールで
+// 登録した URL・ワークスペース内ファイル・添付）と添付ファイル（attachment）を、UI 共通の
+// WebShellSource 型（'source' | 'attachment' の判別共用体）に変換し、会話のどのターンで参照されたかを
+// 対応付ける純粋関数群。
+// 主な呼び出し元: components/WebShellTranscript.tsx（getSourceEntries）、components/MessageList.tsx
+// （getSourcesByTurn）、sources/SourceList.tsx・panels/SourcesSection.tsx（sourceKey / sourceTitle / sourceLocation）。
+// 【補足】判別共用体（discriminated union）: `entry.type === 'source'` と比較すると、TypeScript が
+// その分岐内で entry を { type: 'source'; source: ... } 型に自動で絞り込む（Java の instanceof + キャストに相当）。
+
+// 【補足】React の key 等に使う一意キー。情報源は ID、添付は `attachment:<ID>`。
 export function sourceKey(entry: WebShellSource): string {
   return entry.type === 'source'
     ? entry.source.id
@@ -20,6 +30,7 @@ export function sourceTitle(entry: WebShellSource): string {
     : entry.attachment.attachmentId;
 }
 
+// 【補足】情報源の所在（URL・ワークスペース相対パス・添付 ID）。ツールチップやアイコン判定に使う。
 export function sourceLocation(entry: WebShellSource): string {
   if (entry.type === 'attachment') return entry.attachment.attachmentId;
   const locator = entry.source.locator;
@@ -30,6 +41,8 @@ export function sourceLocation(entry: WebShellSource): string {
       : locator.attachmentId;
 }
 
+// 【補足】情報源一覧と添付一覧を 1 つのリストに統合する。情報源として既に登録済みの添付
+// （locator.type === 'attachment'）は重複させず、残りの添付を末尾に追加する。
 export function getSourceEntries(
   sources: readonly SessionSource[],
   attachments: readonly DaemonSessionAttachmentReference[],
@@ -51,6 +64,11 @@ export function getSourceEntries(
   return entries;
 }
 
+// 【補足】ツール引数などの未検証の locator から、照合用の正規化キーを作る。
+// - URL: http/https のみ許可し、URL オブジェクトで正規化した href を使う
+// - workspace_file: 区切りを / に統一し、絶対パスやドライブレター付きは拒否。`.` を除去し `..` を解決する
+//   （ルートより上へ出る `..` は拒否）。ワークスペース外を指すパスと照合しないための安全策
+// どちらにも当てはまらなければ undefined。
 function locatorKey(value: unknown): string | undefined {
   if (!value || typeof value !== 'object') return;
   const locator = value as Record<string, unknown>;
@@ -60,7 +78,7 @@ function locatorKey(value: unknown): string | undefined {
       if (url.protocol === 'https:' || url.protocol === 'http:')
         return `url:${url.href}`;
     } catch {
-      /* Unresolved tool input cannot identify a registered source. */
+      /* Unresolved tool input cannot identify a registered source. （解釈できないツール入力では登録済みの情報源を特定できない） */
     }
   }
   if (
@@ -82,6 +100,8 @@ function locatorKey(value: unknown): string | undefined {
   return;
 }
 
+// 【補足】record_source ツールの出力テキストから `Reference added: <64 桁の16進 ID>` を探し、
+// 登録された情報源 ID を取り出す。【推測】ID は SHA-256 ハッシュ（64 桁 hex）。
 function returnedSourceId(tool: ACPToolCall): string | undefined {
   const text = [
     typeof tool.rawOutput === 'string' ? tool.rawOutput : '',
@@ -90,6 +110,14 @@ function returnedSourceId(tool: ACPToolCall): string | undefined {
   return /(?:^|\n)Reference added: ([a-f0-9]{64})(?:\s|$)/.exec(text)?.[1];
 }
 
+// 【補足】会話メッセージを走査し、ターン ID（そのターンを開始したユーザーメッセージの ID）→
+// そのターンで参照された情報源リスト、の Map を作る。手順:
+// 1. 情報源を ID・locator キー・添付 ID の 3 種類の索引に登録（他ワークスペースのファイルは除外）
+// 2. user / user_shell メッセージで新しいターンを開始。ユーザーが添付した画像・ファイルを対応付ける
+// 3. tool_group 内の完了済み record_source 呼び出し（キャンセル済み・サブエージェント内は除外）を、
+//    返された ID → 引数の locator の順で照合して対応付ける
+// 4. references（ホストが与える明示的な対応付け）のうち、同じセッションのものを追加
+// 戻り値の各リストは entries の元の順序を保つ。ReadonlyMap は読み取り専用ビューの型。
 export function getSourcesByTurn(
   messages: readonly Message[],
   entries: readonly WebShellSource[],

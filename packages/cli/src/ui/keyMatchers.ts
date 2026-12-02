@@ -113,9 +113,9 @@ type KeyMatcher = (key: Key) => boolean;
  *
  * 日本語
  * Command の列挙値とキー照合関数を対応付ける型。
+ * 【補足】[C in Command] はマップ型（mapped type）。Command 列挙の全メンバーをキーに持つ
+ * オブジェクト型を生成する。Java の EnumMap<Command, KeyMatcher> を型レベルで表したもの。
  */
-// 【補足】[C in Command] はマップ型（mapped type）。Command 列挙の全メンバーをキーに持つ
-// オブジェクト型を生成する。Java の EnumMap<Command, KeyMatcher> を型レベルで表したもの。
 export type KeyMatchers = {
   readonly [C in Command]: KeyMatcher;
 };

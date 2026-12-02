@@ -4,6 +4,17 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割:
+// routes/workspace-model-preferences.ts（registerWorkspaceModelPreferencesRoutes）の HTTP 結合テスト。
+// GET/PATCH /workspace/model-preferences と /workspaces/:workspace/model-preferences を、
+// 一時ディレクトリに置いた本物の settings.json（user / workspace / system / system-defaults）に対して
+// supertest で叩き、次を検証する:
+// - スコープごとの値（user / workspace / effective / inherited）と由来（sources）の算出、ポリシーロック
+// - PATCH によるフィールド単位の削除・JSONC コメント保持・一括（バッチ）の原子性
+// - 保存後の再読み込み（ACP 拡張メソッド workspaceReload）と settings_changed イベントの配信先
+// - 入力検証エラー（400）、カタログ不一致（409）、読み書き失敗（500）と診断ログの無害化
+// ACP ブリッジ・ワークスペースランタイムはモック（createRuntime）、設定の永続化は
+// readSettingsSnapshot を使う簡易 persistSettings で代用する（本番は run-qwen-serve.ts が注入）。
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
@@ -24,6 +35,9 @@ import {
 import type { WorkspaceSettingsWrites } from '../workspace-service/types.js';
 import { registerWorkspaceModelPreferencesRoutes } from './workspace-model-preferences.js';
 
+// 【補足】テスト共通の定数。key / otherKey は core の getModelPreferenceKey() が生成する
+// モデル設定キー（"<authType>/<モデル ID>#<endpoint のハッシュ>" 形式）で、settings.json の
+// model.preferences のキーとして使われる。chat-a だけが reasoning（effort）対応モデル。
 const route = '/workspace/model-preferences';
 const endpoint = 'https://provider.example/v1';
 const key = getModelPreferenceKey('openai', 'chat-a', endpoint);
@@ -50,16 +64,26 @@ const modelProviders = {
   ],
 };
 
+// 【補足】各テストの beforeEach で作り直す一時ディレクトリと設定ファイルのパス、
+// および設定解決に使う環境変数（QWEN_HOME 等で設定ファイルの場所を一時ディレクトリへ向ける）。
 let directory: string;
 let workspace: string;
 let userFile: string;
 let workspaceFile: string;
 let env: NodeJS.ProcessEnv;
 
+// 【補足】設定スキーマのバージョン（$version: 4）付きで settings.json を書き出すヘルパー。
 function writeSettings(file: string, settings: Record<string, unknown>) {
   fs.writeFileSync(file, JSON.stringify({ $version: 4, ...settings }, null, 2));
 }
 
+// 【補足】WorkspaceRuntime のモックを作る。ルートが使う部分だけを用意する:
+// - generationGuard: 本物（close() でランタイム終了を模擬できる）
+// - bridge.invokeWorkspaceCommand: ACP 子プロセスへの workspaceReload 呼び出し（vi.fn で記録）
+// - bridge.publishWorkspaceEvent: クライアントへの SSE イベント配信（broadcast として返す）
+// - bridge.knownClientIds: X-Qwen-Client-Id の検証用に 'browser' だけを既知とする
+// `as unknown as WorkspaceRuntime` は二段キャストで、部分的なオブジェクトを型チェック抜きで
+// 完全な型として扱う（Java の強制キャストに近いが、実行時チェックは一切ない）。
 function createRuntime(
   workspaceId: string,
   workspaceCwd: string,
@@ -89,6 +113,14 @@ function createRuntime(
   return { runtime, invokeWorkspaceCommand, broadcast };
 }
 
+// 【補足】テスト用 Express アプリを組み立てる。
+// - writeError: 指定すると persistSettings が書き込み直前にこの例外を投げる（書き込み失敗の模擬）
+// - siblings: プライマリ（'local'）以外に登録するランタイム（ユーザースコープ変更の通知先判定用）
+// - runtimeEnvironment: ランタイムごとの環境変数（QWEN_HOME を変えて別ユーザー設定を模擬できる）
+// mutate は本番では書き込み系ルートの認可ミドルウェアを返すが、ここでは素通しし、
+// 引数（{ strict: true } か）だけを検証に使う。
+// persistSettings は本番（run-qwen-serve.ts）同様、ロック内で最新設定を読み直してから
+// writes（関数なら現在の設定を渡して書き込み内容を得る）を適用する簡易版。
 function makeApp(
   writeError?: Error,
   siblings: WorkspaceRuntime[] = [],
@@ -143,6 +175,9 @@ function makeApp(
   };
 }
 
+// 【補足】各テスト前に一時ディレクトリを作り、ユーザー設定（OpenAI 認証・chat-a 選択・
+// モデルプロバイダー定義）を書き込む。system / system-defaults は環境変数でパスだけ指定し、
+// 必要なテストでのみ中身を書く。afterEach でディレクトリごと削除し、スパイも元に戻す。
 beforeEach(() => {
   directory = fs.mkdtempSync(path.join(os.tmpdir(), 'qwen-model-preferences-'));
   workspace = path.join(directory, 'workspace');
@@ -172,7 +207,12 @@ afterEach(() => {
   fs.rmSync(directory, { recursive: true, force: true });
 });
 
+// 【補足】モデル別設定 API（GET / PATCH）の全テスト。単数形 /workspace/model-preferences は
+// プライマリワークスペース、複数形 /workspaces/:workspace/model-preferences は ID 指定のランタイムを対象にする。
 describe('workspace model preferences', () => {
+  // 【補足】旧来の設定キー model.reasoningEffort（モデル共通の effort）が、モデル別設定を
+  // 継承するときにも「そのスコープで有効な値」として反映されることを検証する。
+  // user=high / workspace=low なので、userEffective は high、effective（ワークスペースまで重ねた結果）は low。
   it('keeps the legacy effort from the active scope when inheriting a model preference', async () => {
     writeSettings(userFile, {
       security: { auth: { selectedType: 'openai' } },
@@ -203,6 +243,10 @@ describe('workspace model preferences', () => {
     });
   });
 
+  // 【補足】4 層の設定（system-defaults < user < workspace < system）を重ねたときの
+  // values / sources / inheritedSources の算出と、system 設定（管理者ポリシー）で固定された
+  // effort を workspace から消そうとすると 403 になり、ファイル・イベントとも変化しないことを検証する。
+  // locked: ['effort'] はクライアント UI が編集不可として表示するための情報。
   it('reports effective and inherited fields by scope and rejects a policy-locked edit', async () => {
     writeSettings(env['QWEN_CODE_SYSTEM_DEFAULTS_PATH']!, {
       model: { preferences: { [key]: { contextWindow: 128000 } } },
@@ -277,6 +321,12 @@ describe('workspace model preferences', () => {
     expect(broadcast).not.toHaveBeenCalled();
   });
 
+  // 【補足】PATCH の null 指定でフィールド単位に削除でき、全フィールドが消えたモデルエントリは
+  // キーごと削除されること、他の設定・カタログに無いモデルのエントリ・JSONC のコメント
+  // （テンプレート文字列内の "// Retained setting"）が保持されることを検証する。
+  // あわせて mutate({ strict: true }) による厳格認可、persistSettings への引数、
+  // workspaceReload（modelPreferencesOnly: true）の呼び出し、発信元クライアント ID 付きの
+  // settings_changed 配信、GET での読み戻し（contextWindow が user 値へフォールバック）も確認する。
   it('removes individual fields and empty model entries from disk, preserving siblings', async () => {
     const user = parseJsoncObject(fs.readFileSync(userFile, 'utf8'));
     writeSettings(userFile, {
@@ -362,6 +412,12 @@ describe('workspace model preferences', () => {
     ).toEqual({});
   });
 
+  // 【補足】user スコープの変更は同じユーザー設定ディレクトリ（QWEN_HOME）を共有する全ランタイムに
+  // 影響するため、通知対象の絞り込みを検証する。
+  // - sibling: QWEN_HOME をシンボリックリンク経由の別名にしても実パス比較で「同じ」と判定され通知される
+  // - otherHome: 別の QWEN_HOME → 除外 / untrusted: 未信頼 → 除外 / internal: 内部用ランタイム → 除外
+  // originatorClientId はリクエストを受けたランタイム（sibling）への配信にだけ付く。
+  // sibling の再読み込み結果に sessionsSkipped があっても失敗扱いにならないことも暗に確認している。
   it('refreshes only eligible runtimes sharing the user settings file', async () => {
     const sibling = createRuntime('sibling', path.join(directory, 'sibling'));
     sibling.invokeWorkspaceCommand.mockResolvedValueOnce({
@@ -431,6 +487,8 @@ describe('workspace model preferences', () => {
     }
   });
 
+  // 【補足】ACP 子プロセス（セッション）がまだ無い場合、workspaceReload は SessionNotFoundError に
+  // なるが、これは「反映すべき対象が無い」だけなので 200 で成功し、保存とイベント配信は行われる。
   it('persists changes when there is no active ACP child', async () => {
     const { app, invokeWorkspaceCommand, broadcast } = makeApp();
     invokeWorkspaceCommand.mockRejectedValue(
@@ -446,6 +504,10 @@ describe('workspace model preferences', () => {
     expect(broadcast).toHaveBeenCalledOnce();
   });
 
+  // 【補足】自ランタイムの再読み込みが想定外のエラーで失敗した場合でも、設定は保存済みで
+  // 他ランタイム（sibling）への再読み込み・イベント配信も行われたうえで、
+  // 500 + requiresRestart（デーモン再起動を促す）を返すことを検証する。
+  // writeStderrLine はエラーログ出力をテスト出力に出さないためにスパイで黙らせている。
   it('reports a live refresh failure after saving and notifying other runtimes', async () => {
     vi.spyOn(stdio, 'writeStderrLine').mockImplementation(() => {});
     const sibling = createRuntime('sibling', path.join(directory, 'sibling'));
@@ -485,6 +547,9 @@ describe('workspace model preferences', () => {
     expect(sibling.broadcast).toHaveBeenCalledExactlyOnceWith(event);
   });
 
+  // 【補足】再読み込み中にリクエスト元ランタイムが閉じられた（generationGuard.close()、
+  // ワークスペース削除・再起動に相当）場合、503 workspace_runtime_unavailable を返し、
+  // 閉じたランタイムへはイベントを配信しないことを検証する。
   it('returns the generation error if the requesting runtime closes during refresh', async () => {
     vi.spyOn(stdio, 'writeStderrLine').mockImplementation(() => {});
     const { app, runtime, invokeWorkspaceCommand, broadcast } = makeApp();
@@ -502,6 +567,11 @@ describe('workspace model preferences', () => {
     expect(broadcast).not.toHaveBeenCalled();
   });
 
+  // 【補足】リクエスト本体の入力検証。scope 欠落・空配列・キー重複・0 や小数の上限・
+  // 未知の effort 値・reasoning 非対応モデル（chat-b）への effort 指定は、すべて 400
+  // invalid_model_preferences となり、ファイルは書き換わらずイベントも出ないことを検証する。
+  // it.each はテーブル駆動テスト（JUnit の @ParameterizedTest 相当）で、%s に第 1 要素が入る。
+  // `as const` で各行をタプル（読み取り専用の固定長配列）型にし、payload の型推論を保つ。
   it.each([
     ['a missing scope', { changes: [{ key, contextWindow: 1000 }] }],
     ['an empty batch', { scope: 'user', changes: [] }],
@@ -541,6 +611,9 @@ describe('workspace model preferences', () => {
     expect(broadcast).not.toHaveBeenCalled();
   });
 
+  // 【補足】バッチの原子性（all-or-nothing）を検証する。1 件目は正当でも、2 件目が
+  // モデルのコンテキスト上限（200000）超過で 400、またはカタログに無いキー（古い endpoint）で 409 の場合、
+  // 1 件目も含めてファイルは一切変更されない（persistSettings 内の writes 関数で例外が出て書き込み前に中断）。
   it.each([
     [400, { key: otherKey, contextWindow: 200001 }],
     [
@@ -574,6 +647,9 @@ describe('workspace model preferences', () => {
     },
   );
 
+  // 【補足】モデル定義に baseUrl が無い（暗黙のエンドポイント）場合、キーは実際に使われる
+  // エンドポイント（ここでは OPENAI_BASE_URL のプロキシ）から作られる。既定の
+  // api.openai.com で作ったキーは 409、実効エンドポイントのキーだけが受理されることを検証する。
   it('accepts only the effective endpoint key for an implicit route', async () => {
     const proxy = 'https://proxy.example/v1';
     env['OPENAI_BASE_URL'] = proxy;
@@ -612,6 +688,9 @@ describe('workspace model preferences', () => {
     });
   });
 
+  // 【補足】settings.json が壊れている（JSON として解析不能）場合、GET / PATCH とも 500 を返し、
+  // 詳細はクライアントに返さず stderr のログ（ファイル名を含む）にだけ出すこと、
+  // PATCH が壊れたファイルを上書きしないこと（ユーザーの手書き内容を失わない）を検証する。
   it('reports malformed settings as a read failure and leaves them untouched', async () => {
     const content = '{invalid settings';
     fs.writeFileSync(workspaceFile, content);
@@ -636,6 +715,10 @@ describe('workspace model preferences', () => {
     expect(broadcast).not.toHaveBeenCalled();
   });
 
+  // 【補足】書き込み失敗時の診断ログの無害化を検証する（logPreferenceError）。
+  // エラーメッセージに含まれる URL の資格情報（user:credential）・Bearer トークン・
+  // ANSI エスケープ（\u001b）・改行を除去し、長さを 600 文字未満に抑える（ログ注入と秘密漏洩の防止）。
+  // クライアントには汎用メッセージだけを返す。
   it('writes a bounded, redacted write diagnostic without returning its details', async () => {
     const stderr = vi
       .spyOn(stdio, 'writeStderrLine')

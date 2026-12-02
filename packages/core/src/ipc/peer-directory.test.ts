@@ -6,12 +6,31 @@
 
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 
+// 【補足】このファイルの役割: peer-directory.ts（同一マシン上の別 qwen セッション＝ピアの一覧取得と、
+// モデルが入力した宛先文字列 `name` / `name [ref]` / `[ref]` / 素の ref をソケットへ解決する処理）の単体テスト。
+// 本体は packages/core/src/tools/list-agents.ts（list_agents ツール）や tools/send-message.ts、ipc/peer-send.ts から使われる。
+// 検証の柱:
+// - peerRef(): セッション ID から決まる 6 桁 16 進の短い識別子。
+// - toPeerSessionInfo(): レジストリのレコード（他プロセスが書いた信頼できない入力）を、制御文字を潰した宛先情報へ変換。
+// - listMessageablePeers(): ソケットの疎通確認（probe）で到達可能なものだけ残し、同じセッションの双子を重複排除。
+// - resolvePeerTarget(): 宛先の解決。曖昧なら推測せず ambiguous を返す（誤ったセッションへの注入は取り返せないため）。
+// - formatPeerAddress() / advertisablePeerAddress() / suggestPeerNames(): 表示用アドレスの生成と、打ち間違い時の候補提案。
+//
+// 【補足】レジストリの列挙と probe だけをモックにするため、テスト側で vi.fn() を作ってモジュールモックから委譲している。
+// `(...args) => listLiveSessions(...args)` と包んでいるのは、vi.mock の巻き上げ時点ではまだ変数が初期化されていないので、
+// 呼び出し時に参照を解決させるため。
 const listLiveSessions = vi.fn();
 const probePeerSocketVerdict = vi.fn();
 
 // Only the enumeration is stubbed; everything else this module reads from
 // the registry — how a `kind` reads back, above all — stays real, so a
 // projection test is checking the projection rather than a copy of it.
+//
+// 日本語
+// スタブにするのは列挙（listLiveSessions）だけ。このモジュールがレジストリから読む他のすべて —
+// とりわけ `kind` がどう読み戻されるか（describeSessionKind）— は本物のままにするので、変換のテストは
+// 変換の複製ではなく変換そのものを検証できる。
+// 【補足】vi.importActual() で本物のモジュールを読み込み、スプレッドで展開してから一部だけ上書きしている。
 vi.mock('../services/session-registry.js', async () => ({
   ...(await vi.importActual<typeof import('../services/session-registry.js')>(
     '../services/session-registry.js',
@@ -23,6 +42,8 @@ vi.mock('./uds-client.js', () => ({
     probePeerSocketVerdict(...args),
 }));
 
+// 【補足】モック設定後に動的 import（トップレベル await）で対象モジュールを読み込む。ESM ではトップレベルで
+// await が使える。これにより、モック済みの依存を確実に参照させている。
 const {
   advertisablePeerAddress,
   formatPeerAddress,
@@ -33,8 +54,11 @@ const {
   toPeerSessionInfo,
 } = await import('./peer-directory.js');
 
+// 【補足】Peer 型は「listMessageablePeers() の戻り値（Promise）を解いた配列の要素型」。
+// Awaited<T> は Promise の中身の型、ReturnType<F> は関数の戻り値型、[number] は配列要素型を取り出す型演算。
 type Peer = Awaited<ReturnType<typeof listMessageablePeers>>[number];
 
+// 【補足】テスト用のピア情報を作るファクトリ。必須の sessionId と name 以外は既定値で埋め、over で上書きする。
 function peer(over: Partial<Peer> & { sessionId: string; name: string }): Peer {
   return {
     ref: peerRef(over.sessionId),
@@ -46,6 +70,7 @@ function peer(over: Partial<Peer> & { sessionId: string; name: string }): Peer {
   } as Peer;
 }
 
+// 【補足】セッションレジストリのレコード（他プロセスが書いた JSON）を模すファクトリ。既定では ipcPath（受信箱）を持たない。
 function record(over: Record<string, unknown>) {
   return {
     schemaVersion: 1,
@@ -61,6 +86,7 @@ function record(over: Record<string, unknown>) {
   };
 }
 
+// 【補足】既定では probe はすべて 'alive'（到達可能）を返す。
 beforeEach(() => {
   listLiveSessions.mockReset();
   probePeerSocketVerdict.mockReset();
@@ -78,13 +104,13 @@ describe('peerRef', () => {
   });
 });
 
-/** Lists peers with the registry holding `records`. */
+/** Lists peers with the registry holding `records`. （レジストリが `records` を保持している状態でピア一覧を取得する） */
 const listWith = (records: unknown[]) => {
   listLiveSessions.mockResolvedValue(records);
   return listMessageablePeers();
 };
 
-/** Two live records of one session id: pid 100 started first, pid 101 later. */
+/** Two live records of one session id: pid 100 started first, pid 101 later. （同じセッション ID の稼働中レコード 2 件: pid 100 が先に、pid 101 が後で起動。`qwen --resume <id>` を別ペインで実行した状況） */
 const twins = (
   older: Record<string, unknown>,
   newer: Record<string, unknown>,
@@ -93,16 +119,17 @@ const twins = (
   record({ sessionId: 'shared', pid: 101, startedAt: 2_000, ...newer }),
 ];
 
-/** Probes answer `alive` only for addresses ending in `suffix`. */
+/** Probes answer `alive` only for addresses ending in `suffix`. （probe は末尾が `suffix` のアドレスにだけ `alive` を返し、他は `otherwise`（既定 'dead'）を返す） */
 const aliveOnly = (suffix: string, otherwise: string = 'dead') =>
   probePeerSocketVerdict.mockImplementation(async (path: string) =>
     path.endsWith(suffix) ? 'alive' : otherwise,
   );
 
+// 【補足】resolvePeerTarget() の「一意に解決」結果の期待値を作る。
 const one = (target: Peer) => ({ kind: 'one', peer: target });
 
 describe('toPeerSessionInfo', () => {
-  /** Projects a record that advertises `/tmp/s1.sock`. */
+  /** Projects a record that advertises `/tmp/s1.sock`. （`/tmp/s1.sock` を受信箱として公開するレコードを変換する） */
   const info = (over: Record<string, unknown> = {}) =>
     toPeerSessionInfo(record({ ipcPath: '/tmp/s1.sock', ...over }) as never);
 
@@ -110,6 +137,8 @@ describe('toPeerSessionInfo', () => {
     expect(toPeerSessionInfo(record({}) as never)).toBeNull();
   });
 
+  // 【補足】名前や cwd は他プロセスが書いた値でツール出力やエラーに載るため、ESC（\u001b）や改行などの
+  // 制御文字は空白に潰される（端末エスケープシーケンスによる表示改ざんを防ぐ）。
   it('flattens a name and cwd that carry control characters', () => {
     const projected = info({ name: 'app\u001b[31m-ab\n', cwd: '/w/\rapp' });
     expect(projected?.name).toBe('app [31m-ab');
@@ -137,11 +166,13 @@ describe('toPeerSessionInfo', () => {
     expect(info({ kind: 'serve' })?.kind).toBe('serve');
     // A record written before the field existed came from the interactive
     // UI: nothing else registered then.
+    // このフィールドが存在する前に書かれたレコードは対話型 UI 由来である: 当時は他に登録するものが無かった。
     expect(info()?.kind).toBe('tui');
   });
 });
 
 describe('listMessageablePeers', () => {
+  // 【補足】受信箱（ipcPath）を持たないレコードは probe すらせず除外する。
   it('skips records with no inbox advertised', async () => {
     const peers = await listWith([
       record({ sessionId: 's1', ipcPath: '/tmp/s1.sock' }),
@@ -156,6 +187,11 @@ describe('listMessageablePeers', () => {
     // same session. Both records flatten to the same name AND the same ref,
     // so every address in the grammar would resolve `ambiguous` and the
     // session would vanish from list_agents until one process exits.
+    //
+    // 日本語
+    // 2 つ目のペインで `qwen --resume <id>` を実行すると、同じセッションに 2 つ目の pid が登録される。
+    // 両レコードは同じ名前・同じ ref に平坦化されるので、文法上のすべての宛先が `ambiguous` に解決され、
+    // どちらかのプロセスが終了するまで、そのセッションは list_agents から消えてしまう。
     const peers = await listWith(
       twins({ ipcPath: '/tmp/a.sock' }, { ipcPath: '/tmp/b.sock' }),
     );
@@ -163,6 +199,7 @@ describe('listMessageablePeers', () => {
     expect(peers).toHaveLength(1);
     expect(peers[0]).toMatchObject({ sessionId: 'shared', pid: 101 });
     // Newest wins.
+    // 最も新しく起動したもの（pid 101）が残る。
     expect(resolvePeerTarget(peers, 'app-ab')).toEqual(one(peers[0]));
   });
 
@@ -170,6 +207,8 @@ describe('listMessageablePeers', () => {
     // A record outlives its process by the width of a crash, so the newest
     // twin can be the dead one. Collapsing before the probe would drop the
     // reachable original along with it and black the session out anyway.
+    // クラッシュの間隙分だけレコードはプロセスより長生きするので、新しい方の双子が死んでいることもある。
+    // probe の前にまとめてしまうと、到達可能な元のプロセスも一緒に捨ててしまい、結局セッションが見えなくなる。
     aliveOnly('a.sock');
     const peers = await listWith(
       twins({ ipcPath: '/tmp/a.sock' }, { ipcPath: '/tmp/b.sock' }),
@@ -186,6 +225,12 @@ describe('listMessageablePeers', () => {
     // reachable, the newer non-answering twin would win the `startedAt`
     // tie-break and the one session that could receive the message would
     // be the one dropped.
+    //
+    // 日本語
+    // ここではファイルディスクリプタ（fd）の枯渇が現実に起こり得る: 上の probe は全レコードに対する上限なしの
+    // Promise.all であり、そのプロセスはすでに UI・MCP サーバー・子プロセスの fd を保持している。
+    // もし `unknown` を到達可能と読んだら、応答しない新しい双子が `startedAt` による決着で勝ち、
+    // メッセージを受け取れる唯一のセッションの方が捨てられてしまう。
     aliveOnly('answering.sock', 'unknown');
     const peers = await listWith(
       twins(
@@ -204,6 +249,11 @@ describe('listMessageablePeers', () => {
     // Each bare name resolves on its own; only the shared ref is ambiguous.
     // Collapsing them would turn the older, still-listening process into
     // `not-found` for any peer that was told its name.
+    //
+    // 日本語
+    // 名前は cwd から派生するので、別ディレクトリからの `qwen --resume <id>`（あるいは後の `/cd`）は、
+    // 別名の 2 つ目のプロセスを登録する。素の名前はそれぞれ単独で解決でき、曖昧なのは共有の ref だけ。
+    // まとめてしまうと、まだ待ち受けている古い方のプロセスが、その名前を知らされたピアにとって `not-found` になる。
     const peers = await listWith(
       twins(
         { cwd: '/w/app', name: 'app-f7', ipcPath: '/tmp/a.sock' },
@@ -240,6 +290,11 @@ describe('listMessageablePeers', () => {
     // simultaneous connections to a single socket on every listing and
     // every send, from every session on the machine — and the answer is
     // a property of the address, so asking twice cannot differ.
+    //
+    // 日本語
+    // 複数セッションをホストするプロセスは、それら全レコードで 1 つの受信箱を公開する。レコードごとに接続すると、
+    // 一覧取得や送信のたびに（マシン上の全セッションから）1 つのソケットへ大量の同時接続が発生する —
+    // しかも答えはアドレスの性質なので、2 回聞いても結果は変わり得ない。
     probePeerSocketVerdict.mockResolvedValue('alive');
     const peers = await listWith([
       record({ sessionId: 'a', cwd: '/w/a', ipcPath: '/tmp/hosted.sock' }),
@@ -253,6 +308,7 @@ describe('listMessageablePeers', () => {
       probePeerSocketVerdict.mock.calls.map(([path]) => path).sort(),
     ).toEqual(['/tmp/hosted.sock', '/tmp/other.sock']);
     // Every record behind the one answer is still advertised.
+    // 1 回の応答の背後にあるすべてのレコードが引き続き公開される。
     expect(peers.map((peer) => peer.sessionId).sort()).toEqual([
       'a',
       'b',
@@ -271,6 +327,8 @@ describe('listMessageablePeers', () => {
     expect(peers.map((peer) => peer.sessionId)).toEqual(['d']);
   });
 
+  // 【補足】probe を並行実行していることを、同時実行数のピーク（peak）で確認する（逐次なら 1 になる）。
+  // なお、このモックは 'alive' ではなく true を返すので結果のピアは空になるが、このテストは同時実行数だけを見ている。
   it('probes concurrently rather than one at a time', async () => {
     let inFlight = 0;
     let peak = 0;
@@ -296,17 +354,20 @@ describe('listMessageablePeers', () => {
   });
 });
 
+// 【補足】宛先解決の各パターン。a と b は同名（app-ab）で cwd が違う別セッション、c は一意の名前、
+// bracketed は名前自体に角括弧を含むセッション、x と y は ref が衝突する 2 セッション。
 describe('resolvePeerTarget', () => {
   const a = peer({ sessionId: 's1', name: 'app-ab' });
   const b = peer({ sessionId: 's2', name: 'app-ab', cwd: '/w/other' });
   const c = peer({ sessionId: 's3', name: 'docs-cd' });
   const bracketed = peer({ sessionId: 's2', name: 'notes [deadbeef]' });
   // Two sessions whose refs collide.
+  // ref が衝突する 2 つのセッション（6 桁なので現実にも起こり得る）。
   const x = peer({ sessionId: 's1', name: 'app-ab', ref: 'abc123' });
   const y = peer({ sessionId: 's2', name: 'docs-cd', ref: 'abc123' });
   const none = { kind: 'none' };
 
-  /** Resolves `target`, checks it is ambiguous, and returns the matches. */
+  /** Resolves `target`, checks it is ambiguous, and returns the matches. （`target` を解決して曖昧（ambiguous）であることを確認し、候補一覧を返す） */
   const ambiguousMatches = (peers: Peer[], target: string) => {
     const result = resolvePeerTarget(peers, target);
     expect(result.kind).toBe('ambiguous');
@@ -348,6 +409,8 @@ describe('resolvePeerTarget', () => {
     expect(ambiguousMatches([a, b, c], 'app-ab')).toHaveLength(2);
   });
 
+  // 【補足】素の文字列は「名前」と「ref」の両方として読まれ、別々のピアに該当すれば ambiguous。
+  // 他人の ref と同じ名前を名乗る（shadow）ことで宛先を横取りされるのを防ぐ。
   it("refuses to guess when a bare string is one peer's name and another's ref", () => {
     const victim = peer({ sessionId: 's1', name: 'app-ab', ref: 'abc123' });
     const shadow = peer({ sessionId: 's2', name: 'abc123', ref: 'ffffff' });
@@ -369,6 +432,7 @@ describe('resolvePeerTarget', () => {
     expect(ambiguousMatches([x, y], '[abc123]')).toEqual([x, y]);
   });
 
+  // 【補足】'notes [cafe12]' は「名前 notes + ref cafe12」とも「リテラル名 'notes [cafe12]'」とも読めるので ambiguous。
   it('treats literal and ref readings of the same address as ambiguous', () => {
     const notes = peer({ sessionId: 's1', name: 'notes', ref: 'cafe12' });
     const literal = peer({ sessionId: 's2', name: 'notes [cafe12]' });
@@ -378,6 +442,8 @@ describe('resolvePeerTarget', () => {
   });
 });
 
+// 【補足】出力用の表記: 名前が一意なら素の名前、競合するか予約済み（呼び出し側でプロセス内のチームメイト等に
+// ルーティングされる名前）なら `name [ref]`。生成した表記を resolvePeerTarget に戻すと同じピアになること（往復性）も確認する。
 describe('formatPeerAddress', () => {
   const a = peer({ sessionId: 's1', name: 'app-ab' });
   const b = peer({ sessionId: 's2', name: 'app-ab' });
@@ -407,6 +473,8 @@ describe('formatPeerAddress', () => {
   });
 });
 
+// 【補足】list_agents が公開するアドレス: `name` → `name [ref]` → `[ref]` の順に試し、予約されておらず
+// かつ自分自身に一意に解決し戻る最短の候補を返す。どれも該当しなければ undefined（別の宛先に届くより安全）。
 describe('advertisablePeerAddress', () => {
   const a = peer({ sessionId: 's1', name: 'app-ab', ref: 'aaa111' });
   const b = peer({ sessionId: 's2', name: 'app-ab', ref: 'bbb222' });
@@ -448,6 +516,8 @@ describe('advertisablePeerAddress', () => {
   });
 });
 
+// 【補足】宛先が解決できないときの候補提案。前方一致と部分一致のみ（編集距離は使わない）で、前方一致を優先し、
+// 既定で最大 3 件。`name [ab` のような途中で切れた角括弧付きの入力にも名前部分で対応する。
 describe('suggestPeerNames', () => {
   const a = peer({ sessionId: 's1', name: 'qwen-code-f7' });
   const b = peer({ sessionId: 's2', name: 'qwen-code-37' });

@@ -1,3 +1,13 @@
+// 【補足】このファイルの役割: ワークフロー（スクリプトで複数のサブエージェントを順次・並列に起動する
+// 仕組み）の実行状況を、フェーズごとの縦レーン + ディスパッチ（エージェント起動 1 件）ノード + 依存関係の
+// 矢印からなる DAG（有向非巡回グラフ）として描画するビュー。右側に選択ノードのインスペクター、
+// 上部に実行履歴・前回実行との比較・指標ストリップを持つ。
+// - buildWorkflowGraphLayout(): タスク状態から座標を計算する純粋関数（テストからも呼ばれる）。
+// - WorkflowExecutionView: React コンポーネント本体。
+// 主な呼び出し元: ./TasksStatusMessage.tsx（タスク詳細パネル。操作ボタンを actions で渡す）、
+// ./ToolGroup.tsx（Workflow ツール呼び出しの展開表示）。
+// データは DaemonSessionWorkflowTaskStatus（デーモンの GET /session/:id/tasks をポーリングして得る）で、
+// ポーリングのたびに task オブジェクトが新しく置き換わる点に注意（useEffect の依存配列の設計に関わる）。
 import {
   useEffect,
   useId,
@@ -34,6 +44,15 @@ import styles from './WorkflowExecutionView.module.css';
  * between LANE_MIN_WIDTH and LANE_MAX_WIDTH so a three-phase run fills a wide
  * card instead of leaving a blank strip; nodes grow with their lane up to
  * NODE_MAX_WIDTH.
+ *
+ * 日本語
+ * レーンはそれぞれフェーズの 1 回の訪問（phase visit）に対応する。レーンは LANE_MIN_WIDTH〜
+ * LANE_MAX_WIDTH の範囲で伸縮してビューポート幅を分け合うので、3 フェーズの実行でも幅の広い
+ * カードに空白の帯が残らず埋まる。ノードはレーンに合わせて NODE_MAX_WIDTH まで広がる。
+ *
+ * 【補足】以下はすべてピクセル単位のレイアウト定数。WORKFLOW_GRAPH_RENDER_LIMITS は描画する
+ * レーン・ノード・辺の上限で、超えた分は描画せず「省略」件数として表示する（巨大ワークフローで
+ * DOM / SVG が重くなるのを防ぐ）。`as const` により各値が読み取り専用のリテラル型になる。
  */
 const LANE_MIN_WIDTH = 196;
 const LANE_MAX_WIDTH = 336;
@@ -50,6 +69,7 @@ export const WORKFLOW_GRAPH_RENDER_LIMITS = {
 } as const;
 type WorkflowHistoryFilter = 'all' | 'completed' | 'failed' | 'cancelled';
 
+// 【補足】ノード = ディスパッチ 1 件と、その左上座標。辺 = 依存元 from → 依存先 to と SVG パス文字列 d。
 interface WorkflowGraphNode {
   dispatch: DaemonWorkflowDispatchStatusEntry;
   x: number;
@@ -62,6 +82,8 @@ interface WorkflowGraphEdge {
   d: string;
 }
 
+// 【補足】レイアウト計算の結果。lanes の id は phaseVisit の ID（フェーズなしレーンは null、
+// 未到達の予定フェーズは 'planned:<n>'）。omitted* は描画上限で切り捨てた件数。
 export interface WorkflowGraphLayout {
   width: number;
   height: number;
@@ -71,7 +93,7 @@ export interface WorkflowGraphLayout {
     id: string | null;
     title: string;
     index: number;
-    /** Declared in `meta.phases` and not reached yet; it has no dispatches. */
+    /** Declared in `meta.phases` and not reached yet; it has no dispatches. （`meta.phases` で宣言されているがまだ到達していないフェーズ。ディスパッチは無い） */
     planned?: { detail?: string };
   }>;
   nodes: WorkflowGraphNode[];
@@ -87,6 +109,16 @@ const ACTIVE_RUN_STATUSES: ReadonlySet<
   DaemonSessionWorkflowTaskStatus['status']
 > = new Set(['running', 'paused', 'pausing']);
 
+// 【補足】ワークフローの状態から描画座標を計算する純粋関数。処理手順:
+// 1. レーン幅を [LANE_MIN_WIDTH, LANE_MAX_WIDTH] に収め、ノード幅を決める。
+// 2. レーンを並べる: フェーズ未所属のディスパッチがあれば先頭に「No phase」レーン、続いて訪問済みフェーズ、
+//    実行中なら未到達の予定フェーズ。1 つも無ければ空の「No phase」レーンを 1 つ置く。
+// 3. ディスパッチを所属レーンに上から順に積む（レーンごとの行番号 rowByLane）。上限超過や
+//    描画されないレーンに属するものはスキップ。
+// 4. 依存関係（dependsOn）ごとに、依存元ノードの右端中央 → 依存先ノードの左端中央へ
+//    3 次ベジェ曲線（SVG の "M ... C ..."）の辺を作る。bend は曲がり具合（水平距離の半分、最低 24px）。
+// 5. 全体の幅・高さと、省略件数を返す。
+// 呼び出し元: 下の WorkflowExecutionView（最初は既定幅で、ビューポート幅が分かったらその幅で再計算）。
 export function buildWorkflowGraphLayout(
   task: DaemonSessionWorkflowTaskStatus,
   options: { laneWidth?: number } = {},
@@ -105,6 +137,9 @@ export function buildWorkflowGraphLayout(
   );
   // Declared phases the script has not reached yet, while it can still reach
   // them. A phase counts as reached once any visit carries its title.
+  // スクリプトが宣言したもののまだ到達していないフェーズ（まだ到達しうる間だけ表示する）。
+  // いずれかの訪問がそのタイトルを持った時点で、そのフェーズは到達済みとみなす。
+  // 【補足】履歴から復元した実行や、終了済みの実行では予定フェーズは出さない（もう到達しないため）。
   const reachedTitles = new Set(task.phaseVisits.map((visit) => visit.title));
   const plannedPhases =
     !task.isHistorical && ACTIVE_RUN_STATUSES.has(task.status)
@@ -209,6 +244,8 @@ export function buildWorkflowGraphLayout(
   };
 }
 
+// 【補足】ディスパッチ状態の表示ラベル（i18n キー workflow.dispatch.<status>）。
+// `ReturnType<typeof useI18n>['t']` は「useI18n の戻り値の t プロパティの型」を取り出す型演算。
 function statusLabel(
   status: DaemonWorkflowDispatchStatus,
   t: ReturnType<typeof useI18n>['t'],
@@ -230,10 +267,13 @@ function statusIcon(status: DaemonWorkflowDispatchStatus): ReactNode {
       return <ClockIcon aria-hidden="true" />;
     default:
       // Running draws its own spinner in CSS.
+      // 実行中（running）は CSS で独自のスピナーを描くのでアイコンは不要。
       return null;
   }
 }
 
+// 【補足】ディスパッチの経過時間。未開始なら '—'。未終了なら「タスク開始時刻 + タスク実行時間」を
+// 現在時刻の代わりに使う（ブラウザの時計ではなくデーモンが報告した時間軸で計算し、ずれを避ける）。
 function dispatchRuntime(
   task: DaemonSessionWorkflowTaskStatus,
   dispatch: DaemonWorkflowDispatchStatusEntry,
@@ -243,6 +283,9 @@ function dispatchRuntime(
   return formatRuntime((dispatch.endedAt ?? now) - dispatch.startedAt);
 }
 
+// 【補足】最初に選択しておくノードを決める。ユーザーの注意が必要な順に:
+// 承認待ちのエージェント → 失敗 → 実行中 → 待機中 → 先頭 → 無ければ空文字。
+// `?.id ?? ...` の連鎖で「見つからなければ次の候補」を表現している。
 function initialDispatchId(task: DaemonSessionWorkflowTaskStatus): string {
   const approvalSubagentIds = new Set(
     (task.pendingApprovals ?? []).map((approval) => approval.subagentId),
@@ -260,6 +303,11 @@ function initialDispatchId(task: DaemonSessionWorkflowTaskStatus): string {
   );
 }
 
+// 【補足】表示中の履歴実行を JSON ファイルとしてダウンロードさせる。
+// 1. 必要なフィールドだけを抜き出して（プロンプトやエラー本文などは含めない）JSON 文字列化する。
+// 2. Blob から一時的なオブジェクト URL を作り、非表示の <a download> を DOM に追加してクリックさせる。
+// 3. finally で URL を解放（revokeObjectURL）してメモリリークを防ぐ。
+// ファイル名の実行 ID は英数字と . _ - 以外を '-' に置き換えて安全にしている。
 function downloadWorkflowHistory(
   task: DaemonSessionWorkflowTaskStatus,
   runs: readonly DaemonSessionWorkflowTaskStatus[],
@@ -345,6 +393,12 @@ function downloadWorkflowHistory(
   }
 }
 
+// 【補足】props の意味:
+// - task: 表示する実行。sourceTask: 再実行/リトライ元の実行（比較用）。
+// - historyTasks: 保存済みの過去実行一覧。historyActionBusy: 削除処理中はボタンを無効化。
+// - onDeleteHistory: 保存済み実行の削除（2 回クリックで確定する方式）。
+// - actions: 一時停止/停止/再実行などの操作ボタン（TasksStatusMessage.tsx から渡される）。
+// - onOpenSubagent: ノードクリックでサブエージェント詳細を開く関数（省略時はコンテキストから取得）。
 export function WorkflowExecutionView({
   task,
   sourceTask,
@@ -359,17 +413,22 @@ export function WorkflowExecutionView({
   historyTasks?: readonly DaemonSessionWorkflowTaskStatus[];
   historyActionBusy?: boolean;
   onDeleteHistory?: (runId: string) => void;
-  /** Run controls (pause / stop / rerun …) shown at the end of the metrics strip. */
+  /** Run controls (pause / stop / rerun …) shown at the end of the metrics strip. （指標ストリップの末尾に表示する実行操作ボタン（一時停止 / 停止 / 再実行 …）） */
   actions?: ReactNode;
   onOpenSubagent?: OpenSubagentDetails;
 }) {
   const { t } = useI18n();
   const openAgentDetails = useWorkflowAgentDetails(task, onOpenSubagent);
+  // 【補足】SVG の矢印マーカー用の一意な ID。同じページに複数のビューがあっても衝突しないよう
+  // React の useId() を使う（':' は CSS / url(#...) 参照で扱いにくいので除去）。
   const markerId = `workflow-arrow-${useId().replaceAll(':', '')}`;
   const [viewportElement, setViewportElement] = useState<HTMLDivElement | null>(
     null,
   );
   const [viewportWidth, setViewportWidth] = useState(0);
+  // 【補足】ビューポート要素の幅を ResizeObserver で監視する。useLayoutEffect は描画前（DOM 反映直後）に
+  // 同期実行されるので、初回描画で幅が反映され、ちらつきを抑えられる。ref に useState のセッターを
+  // 渡す（callback ref）ことで、要素が付いた時点で再実行される。
   useLayoutEffect(() => {
     if (!viewportElement || typeof ResizeObserver === 'undefined') return;
     const measure = () => setViewportWidth(viewportElement.clientWidth);
@@ -378,6 +437,8 @@ export function WorkflowExecutionView({
     observer.observe(viewportElement);
     return () => observer.disconnect();
   }, [viewportElement]);
+  // 【補足】2 段階のレイアウト: まず最小レーン幅で計算してレーン数を得て、ビューポート幅をレーン数で
+  // 割った幅が最小幅より大きければ、その幅で再計算する（小さければ横スクロールになる）。
   const baseLayout = useMemo(() => buildWorkflowGraphLayout(task), [task]);
   const laneWidth =
     viewportWidth > 0
@@ -407,18 +468,31 @@ export function WorkflowExecutionView({
   // then made the next poll re-steal the inspector from whatever node the
   // user had deliberately selected. Seeded with what is pending at mount so
   // the initial selection is not re-applied on the first tick.
+  //
+  // 日本語
+  // このビューがすでに反応済みの承認 ID すべて。「最後に観測した ID」1 つだけでは、「新しい承認が
+  // 届いた」のか「最新のものが処理済みになり、古いものが末尾になった」のかを区別できない。
+  // そのため 2 件のうち新しい方に回答すると、次のポーリングで、ユーザーが意図して選んでいたノードから
+  // インスペクターの選択を奪い直してしまっていた。マウント時点で保留中のものを初期値として入れておき、
+  // 初回の更新で初期選択が再適用されないようにしている。
+  // 【補足】useRef は再描画を起こさずに値を保持する入れ物（インスタンスフィールドに近い）。
   const acknowledgedApprovalIdsRef = useRef<Set<string>>(
     new Set((task.pendingApprovals ?? []).map((a) => a.approvalId)),
   );
+  // 【補足】最後のフェーズ訪問がまだ終わっていなければ、それが現在アクティブなレーン（強調表示する）。
+  // `at(-1)` は配列の末尾要素（負のインデックスで後ろから数える）。
   const lastPhaseVisit = task.phaseVisits.at(-1);
   const activePhaseVisitId =
     lastPhaseVisit?.endedAt === undefined ? lastPhaseVisit?.id : undefined;
 
+  // 【補足】選択中のディスパッチが（ポーリング結果から）消えたら、初期選択規則で選び直す。
   useEffect(() => {
     if (task.dispatches.some((dispatch) => dispatch.id === selectedId)) return;
     setSelectedId(initialDispatchId(task));
   }, [selectedId, task]);
 
+  // 【補足】別の実行（task.id / sourceRunId が変わった）を表示し始めたら、選択・履歴表示・比較・
+  // 削除確認・ホバー状態などの UI 状態をすべて初期化する。
   useEffect(() => {
     setSelectedId(initialDispatchId(task));
     setShowComparison(false);
@@ -433,9 +507,13 @@ export function WorkflowExecutionView({
     );
     // Polling replaces the task object; reset selection only when the run
     // changes.
+    // ポーリングのたびに task オブジェクトは置き換わる。選択のリセットは実行そのものが変わったときだけ行う
+    // （そのため依存配列は task 全体ではなく task.id と task.sourceRunId にしている）。
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [task.id, task.sourceRunId]);
 
+  // 【補足】まだ反応していない新しい承認要求（ツール実行の許可待ちなど）が届いたら、それを出した
+  // エージェントのノードを自動選択し、インスペクターに承認の案内を表示させる。
   useEffect(() => {
     const latest = task.pendingApprovals?.at(-1);
     if (!latest) return;
@@ -450,6 +528,8 @@ export function WorkflowExecutionView({
 
   const selected =
     task.dispatches.find((dispatch) => dispatch.id === selectedId) ?? null;
+  // 【補足】ホバー（無ければキーボードフォーカス）中のノードと、辺で直接つながったノードを強調し、
+  // それ以外を薄く表示する（data-path-emphasis = active / related / dimmed）。
   const emphasizedDispatchId = hoveredDispatchId || focusedDispatchId;
   const emphasizedDispatchIds = useMemo(() => {
     const related = new Set<string>();
@@ -485,6 +565,8 @@ export function WorkflowExecutionView({
   const tokenText = task.tokenBudgetTotal
     ? `${formatContextTokens(task.tokensSpent)} / ${formatContextTokens(task.tokenBudgetTotal)}`
     : formatContextTokens(task.tokensSpent);
+  // 【補足】比較・履歴に使う過去の実行一覧。元実行と保存済み履歴を ID で重複排除し（現在の実行は除く）、
+  // 開始時刻の新しい順に並べる。
   const historicalRuns = useMemo(() => {
     const byId = new Map<string, DaemonSessionWorkflowTaskStatus>();
     if (sourceTask && sourceTask.id !== task.id) {
@@ -509,6 +591,12 @@ export function WorkflowExecutionView({
       (historicalTask) => historicalTask.id === comparisonRunId,
     ) ?? comparableSource;
   const hasLineage = Boolean(task.sourceRunId && task.startMode);
+  // 【補足】履歴バー（JSX を変数に入れておき、下の 2 つの return の両方で使う）。表示条件は
+  // 「履歴から復元した実行」「再実行/リトライ由来」「保存済みの過去実行がある」のいずれか。
+  // 構成: 説明文と cached 件数バッジ / 削除・履歴一覧・比較ボタン / 履歴一覧（状態フィルター・
+  // JSON エクスポート・各実行の比較/削除）/ 比較表（状態・実行時間・エージェント数・トークン数）。
+  // 削除は 1 回目のクリックで確認状態（pendingDeleteRunId）にし、2 回目で onDeleteHistory を呼ぶ。
+  // `cond && (<JSX/>)` は条件が偽なら false（何も描画しない）になる React の慣用句。
   const history = (task.isHistorical ||
     hasLineage ||
     historicalRuns.length > 0) && (
@@ -764,6 +852,7 @@ export function WorkflowExecutionView({
     </>
   );
 
+  // 【補足】ディスパッチも予定フェーズも無い場合は、グラフの代わりに「待機中」（履歴なら「記録なし」）を表示する。
   if (
     task.dispatches.length === 0 &&
     !layout.lanes.some((lane) => lane.planned)
@@ -786,6 +875,13 @@ export function WorkflowExecutionView({
     );
   }
 
+  // 【補足】本体の描画構成:
+  // 1. 履歴バー → 2. 指標ストリップ（完了/起動エージェント数、実行中・待機中数、トークン、承認待ち数）と操作ボタン
+  // 3. 描画上限で省略した件数の通知
+  // 4. ワークベンチ: 横スクロール可能なキャンバス（絶対配置のレーン、SVG の辺、ボタンとしてのノード）
+  //    と、選択ノードのインスペクター（プロンプト・承認案内・実行時間・依存先・エラー）。
+  // CSS カスタムプロパティ（'--workflow-...'）は通常の CSSProperties 型に無いので `as CSSProperties` でキャストしている。
+  // ノードはクリックで選択 + 詳細パネルを開き、フォーカス時も選択する（キーボード操作対応）。
   return (
     <div
       className={styles.root}
@@ -866,6 +962,8 @@ export function WorkflowExecutionView({
                     left: `${lane.index * layout.laneWidth}px`,
                     // The last lane absorbs any width the canvas has beyond
                     // the lane grid so the graph never ends in a blank column.
+                    // 最後のレーンは、キャンバスがレーンの格子より広い分の幅を吸収する（right: 0 で右端まで伸ばす）。
+                    // これによりグラフが空白の列で終わることがない。
                     ...(isLast
                       ? { right: 0 }
                       : { width: `${layout.laneWidth}px` }),

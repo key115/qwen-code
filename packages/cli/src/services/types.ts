@@ -33,7 +33,8 @@ export interface ICommandLoader {
    * 日本語
    * ローダーの取得元からスラッシュコマンドを探索し、その一覧を返す。
    * 【補足】AbortSignal は Java の Future.cancel() に近いキャンセル通知の仕組み。
-   * 呼び出し側（CommandService）が AbortController.abort() を呼ぶと signal.aborted が true になる。
+   * CommandService.create() は受け取った signal を各ローダーにそのまま渡すだけで、AbortController を
+   * 持つその呼び出し元（ui/hooks/slashCommandProcessor.ts など）が abort() を呼ぶと signal.aborted が true になる。
    * @param signal An AbortSignal to allow cancellation. （キャンセルを可能にする AbortSignal。）
    * @returns A promise that resolves to an array of SlashCommand objects. （SlashCommand オブジェクトの配列で解決される Promise。）
    */

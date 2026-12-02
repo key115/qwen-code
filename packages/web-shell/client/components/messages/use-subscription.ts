@@ -13,6 +13,22 @@ import type {
 import { useI18n } from '../../i18n';
 import type { QwenSubscriptionState } from './QwenSubscriptionStatus';
 
+// 【補足】このファイルの役割: Qwen サブスクリプション（Plus / Pro 契約）でのサインイン〜契約確認の
+// 状態機械を持つ React フック useSubscription() を提供する。
+// - 呼び出し元: messages/QwenSubscriptionPanel.tsx（UI 側）。表示は QwenSubscriptionStatus.tsx。
+// - 通信はすべて daemon（ローカルのバックエンドプロセス）経由。実際の OAuth 認可・トークン保存・
+//   ユーザー情報取得は daemon 側が行い、ここでは開始・ポーリング・キャンセル・サインアウトを呼ぶだけ。
+// - 大まかな流れ:
+//   1. getSubscriptionConfig で機能が有効か・プラン購入ページ URL を取得
+//   2. startSubscriptionLogin でログインフローを開始し、1 秒ごとに getSubscriptionLogin でポーリング
+//      （認可 URL が届いたらブラウザで開く。ユーザーがブラウザで認可を完了するまで status='waiting'）
+//   3. ready になったらユーザー情報の member_type が plus / pro かを確認
+//   4. 未契約なら最大 120 秒間 5 秒ごとに契約状態を再確認（購入完了待ち）
+// - エラー種別（errorStage: device / exchange / credentials / userinfo / refresh / revoke / cleanup）
+//   ごとに下の COPY のメッセージを出し分ける。
+
+// 【補足】DaemonClient のうちサブスクリプション関連のメソッドだけを抜き出した型（Pick）。
+// テストではこの形のモックを渡せるため、DaemonClient 全体を用意しなくてよい。
 export type SubscriptionTransport = Pick<
   DaemonClient,
   | 'getSubscriptionConfig'
@@ -23,6 +39,9 @@ export type SubscriptionTransport = Pick<
   | 'signOutSubscription'
 >;
 
+// 【補足】ユーザー向けエラーメッセージの文言表（言語ごと）。キーの多くは errorStage と同名で、
+// showError() が `copy.current[stage]` のように段階名で直接引く。日本語の文言は無く、
+// 対応言語は en / zh-TW / zh-CN / ru（useI18n の language がこのいずれかである前提）。
 const COPY = {
   en: {
     device:
@@ -110,6 +129,8 @@ const COPY = {
   },
 };
 
+// 【補足】ユーザー情報から契約状態を判定する。member_type が plus / pro なら 'ready'、
+// それ以外（無料会員など）は 'purchase-required'。plan は先頭を大文字にした表示名（例: 'pro' → 'Pro'）。
 function membership(info: DaemonSubscriptionUserInfo): QwenSubscriptionState {
   const memberType = info.member_type.toLowerCase();
   return {
@@ -122,6 +143,9 @@ function membership(info: DaemonSubscriptionUserInfo): QwenSubscriptionState {
   };
 }
 
+// 【補足】DaemonClient が投げるエラーの body（daemon が返したエラー JSON）から、エラーコード・
+// 失敗段階・HTTP ステータス・再試行までの待ち時間を取り出す。形式が違えば空オブジェクト。
+// 【注意】body の各フィールドの型は実行時に検証しておらず、戻り値型は宣言上の扱い。
 function errorDetails(error: unknown): {
   code?: string;
   errorStage?: DaemonSubscriptionFlow['errorStage'];
@@ -133,6 +157,9 @@ function errorDetails(error: unknown): {
   return typeof body === 'object' && body !== null ? body : {};
 }
 
+// 【補足】中断可能な sleep。ms 後に resolve し、途中で signal が abort されたらタイマーを止めて
+// signal.reason で reject する。既に abort 済みなら throwIfAborted() で即座に例外を投げる。
+// { once: true } はリスナーを 1 回呼んだら自動で外すオプション。
 function delay(ms: number, signal: AbortSignal): Promise<void> {
   signal.throwIfAborted();
   return new Promise((resolve, reject) => {
@@ -148,12 +175,18 @@ function delay(ms: number, signal: AbortSignal): Promise<void> {
   });
 }
 
+// 【補足】サブスクリプションのサインインフローを管理するフック。
+// 引数: transport（daemon 通信）、onOpenExternal（URL を外部ブラウザで開く関数。ホスト環境ごとに異なる）。
+// 戻り値: state（表示用状態）、authorizationUrl、readySignal（契約確認済みの間だけ有効な AbortSignal）、
+// working（サインアウト処理中）と、retry / signOut / switchAccount / cancel / expire などの操作関数。
 export function useSubscription(
   transport: SubscriptionTransport,
   onOpenExternal: (url: string) => void | Promise<void>,
 ) {
   const { language } = useI18n();
+  // 【補足】`(typeof COPY)['en']` は「COPY の en プロパティの型」という型クエリ（Java には無い書き方）。
   const messages: (typeof COPY)['en'] = COPY[language];
+  // 【補足】非同期処理の途中で言語やコールバックが変わっても最新値を使えるよう、ref に入れておく。
   const copy = useRef(messages);
   copy.current = messages;
   const open = useRef(onOpenExternal);
@@ -162,11 +195,18 @@ export function useSubscription(
     status: 'waiting',
     authorizationUrl: '',
   });
+  // 【補足】attempt はフロー実行の世代番号。+1 するとメインの useEffect が再実行され、フローを最初からやり直す。
+  // null はユーザーがキャンセルした状態で、以後フローを開始しない。
   const [attempt, setAttempt] = useState<number | null>(0);
   const [authorizationUrl, setAuthorizationUrl] = useState('');
   const stateRef = useRef(state);
   stateRef.current = state;
+  // 【補足】現在のフロー世代の AbortController。effect の cleanup・サインアウト・キャンセル・expire で
+  // abort され、その世代の非同期処理（ポーリング等）をまとめて止める。
   const lifetime = useRef<AbortController | null>(null);
+  // 【補足】契約確認済み（ready）になった時点の transport と signal を記録する。
+  // 戻り値の readySignal は、これが現在の transport と一致し未 abort のときだけ返される
+  // （transport の切り替えやフロー再開始の後に、古い確認結果で ready 扱いしないため）。
   const confirmedMembership = useRef<
     | {
         transport: SubscriptionTransport;
@@ -183,6 +223,14 @@ export function useSubscription(
     },
     [transport],
   );
+  // 【補足】その他の ref:
+  // - plansUrl: プラン購入ページの URL（config から取得）
+  // - busy: retry() による再確認の実行中フラグ（多重実行防止）
+  // - signingOut: サインアウト処理中フラグ
+  // - mounted: フロー（effect）が有効な間 true
+  // - retryAt: この時刻（ms）まで再試行を受け付けない（サーバーの retryAfterMs によるレート制限対応）
+  // - retryOwner: retryAt を設定した transport。transport が変わったら retryAt をリセットする
+  // - startPurchase: 購入完了待ちポーリングを開始する関数。effect 内で毎回差し替えられる
   const plansUrl = useRef('');
   const busy = useRef(false);
   const signingOut = useRef(false);
@@ -191,6 +239,14 @@ export function useSubscription(
   const retryAt = useRef(0);
   const retryOwner = useRef(transport);
   const startPurchase = useRef<() => Promise<void>>(async () => {});
+  // 【補足】エラーコード・失敗段階・HTTP ステータスからユーザー向けメッセージを組み立てて state に設定する。
+  // 1. セッション失効（session_changed、refresh 時の invalid_grant、userinfo 時の 401 / invalid_token）
+  //    なら「再ログインが必要」メッセージ
+  // 2. exchange 段階の expired_token は認可のタイムアウト
+  // 3. それ以外は段階名に対応する基本メッセージに、原因別の追記（拒否・429・OAuth エラーコード・
+  //    ネットワーク・不正応答）を足す
+  // userinfo / refresh 段階（契約照会）の失敗は 'query-error'（再確認可能）、それ以外は 'error'。
+  // credentials / cleanup / revoke の失敗はローカル環境の問題なので、認可のやり直し（retry）を提示しない。
   const showError = useCallback(
     (
       code?: string,
@@ -247,6 +303,7 @@ export function useSubscription(
     },
     [],
   );
+  // 【補足】例外オブジェクトから詳細を取り出して showError に渡す。例外側に errorStage が無ければ引数の stage を使う。
   const showFailure = useCallback(
     (error: unknown, stage?: DaemonSubscriptionFlow['errorStage']) => {
       const details = errorDetails(error);
@@ -259,15 +316,19 @@ export function useSubscription(
     },
     [showError],
   );
+  // 【補足】URL を外部ブラウザで開く。onOpenExternal は同期関数でも Promise を返す関数でもよいので、
+  // Promise.resolve で包んで非同期の失敗も握りつぶし、同期例外は try/catch で握りつぶす。
   const openUrl = (url: string) => {
     if (!url) return;
     try {
       void Promise.resolve(open.current(url)).catch(() => undefined);
     } catch {
-      /* The authorization URL remains available for manual opening. */
+      /* The authorization URL remains available for manual opening. （認可 URL は手動で開けるよう引き続き表示されている。） */
     }
   };
 
+  // 【補足】メインのフロー。transport か attempt が変わるたびに、前の世代を cleanup で中断して最初から実行する。
+  // 開始時に各フラグと表示状態を初期化し、run() でログイン〜契約確認を行う。
   useEffect(() => {
     if (attempt === null) return;
     if (retryOwner.current !== transport) {
@@ -284,11 +345,18 @@ export function useSubscription(
     setWorking(false);
     setState({ status: 'waiting', authorizationUrl: '' });
     setAuthorizationUrl('');
+    // 【補足】daemon 側で開始したログインフローの ID。cleanup 時に daemon 側のフローもキャンセルする。
     let flowId: string | undefined;
     const cancelFlow = (id: string) => {
       void transport.cancelSubscriptionLogin(id).catch(() => undefined);
     };
+    // 【補足】既にブラウザで開いた認可 URL（同じ URL を何度も開かないため）。
     let openedUrl = '';
+    // 【補足】購入完了待ちのポーリング。5 秒待って契約状態を取得 → ready になれば終了、を繰り返す。
+    // 120 秒で打ち切り（purchase を abort）。AbortSignal.any で「フロー世代の中断」と「タイムアウト」の
+    // どちらでも止まる合成シグナルを作っている。
+    // 失敗時: credentials 段階なら照会エラー、セッション失効なら再ログイン要求、
+    // それ以外（タイムアウト含む）は purchase-required のまま「再確認」ボタンとメッセージを出す。
     startPurchase.current = async () => {
       const purchase = new AbortController();
       const deadline = setTimeout(() => purchase.abort(), 120_000);
@@ -346,6 +414,9 @@ export function useSubscription(
         clearTimeout(deadline);
       }
     };
+    // 【補足】ログインフロー本体。機能無効なら 'disabled' 例外 → catch で showFailure（exchange 段階扱い）。
+    // startSubscriptionLogin には signal を渡していないため、応答後に中断済みなら daemon 側フローを
+    // キャンセルして終わる。その後 1 秒間隔で状態をポーリングし、waiting を抜けたら結果を判定する。
     const run = async () => {
       const config = await transport.getSubscriptionConfig({ signal });
       signal.throwIfAborted();
@@ -391,9 +462,11 @@ export function useSubscription(
       if (next.status !== 'purchase-required') return;
       await startPurchase.current();
     };
+    // 【補足】中断による例外（AbortError 等）はエラー表示しない。
     void run().catch((error: unknown) => {
       if (!signal.aborted) showFailure(error);
     });
+    // 【補足】cleanup: 世代を終了し、進行中の待機・通信を中断し、daemon 側のログインフローもキャンセルする。
     return () => {
       mounted.current = false;
       controller.abort();
@@ -401,6 +474,11 @@ export function useSubscription(
     };
   }, [transport, attempt, showError, showFailure, confirmMembership]);
 
+  // 【補足】「再試行」ボタンの処理。
+  // - 実行中・サインアウト中・レート制限の待ち時間中は何もしない
+  // - 認可エラー（retry='authorization'）なら attempt を +1 してフロー全体をやり直す
+  // - 照会エラー、または購入待ちで「再確認」可能なら、契約状態を 1 回だけ取得し直す
+  //   （照会エラーから purchase-required になった場合は購入完了待ちポーリングを開始する）
   const retry = () => {
     if (busy.current || signingOut.current || Date.now() < retryAt.current)
       return;
@@ -469,10 +547,14 @@ export function useSubscription(
           });
       })
       .finally(() => {
+        // 【補足】同じ世代のままの場合だけ busy を解除する（新しい世代は effect 開始時に自分で初期化済み）。
         if (lifetime.current?.signal === signal) busy.current = false;
       });
   };
 
+  // 【補足】サインアウト。現在の世代を中断してから daemon にサインアウトを依頼する。
+  // 戻り値 true は「成功し、かつ待っている間にアンマウントや世代交代が起きていない」ことを表し、
+  // switchAccount() はこれが true のときだけフローを再開始する。
   const signOut = async (): Promise<boolean> => {
     if (signingOut.current) return false;
     const owner = lifetime.current;
@@ -494,6 +576,7 @@ export function useSubscription(
     }
   };
 
+  // 【補足】未契約のアカウントでログインした場合に、サインアウトして別アカウントで再ログインする。
   const switchAccount = async () => {
     if (signingOut.current || stateRef.current.status !== 'purchase-required')
       return;
@@ -502,6 +585,8 @@ export function useSubscription(
       setAttempt((value) => (value === null ? null : value + 1));
   };
 
+  // 【補足】外部（呼び出し側）から認証の失効を通知されたときに使う。世代を中断し、確認済み状態を破棄して
+  // 「再ログインが必要」エラーにする（message 指定があればその文言を使う）。
   const expire = useCallback((message?: string) => {
     lifetime.current?.abort();
     confirmedMembership.current = undefined;
@@ -512,6 +597,7 @@ export function useSubscription(
     });
   }, []);
 
+  // 【補足】cancel はユーザーがフローを取りやめたとき: 世代を中断し、attempt を null にして以後再開しない。
   return {
     state,
     authorizationUrl,

@@ -13,6 +13,17 @@ import type { TranscriptViewportProps } from './TranscriptViewport';
 import type { Message } from '../adapters/types';
 import { TurnCallsProvider, useOpenTurnCalls } from '../turnCallsContext';
 
+// 【補足】このファイルの役割: TranscriptViewport（会話表示の入口）と、注入される DaemonTranscriptViewport の
+// 振る舞いを検証する単体テスト。主な観点:
+// - 履歴（historical）表示に切り替えたとき、編集・再試行・削除などライブ専用機能を無効化すること
+// - 従来の「古い履歴を読み込む」ローダー（onLoadOlderHistory）を各種条件で保持すること
+// - ConversationSearch（会話検索）やターン呼び出し一覧（TurnCallsProvider）との連携
+// - DaemonSessionProvider が無い / sessionViewportEnabled=false / 注入コンポーネント無しの時のフォールバック
+// MessageList は軽量モックに置き換え、受け取った props を observed.props に記録して検査する。
+// ターンナビゲーションストアは実物（turn-navigation-store.ts）を偽クライアントで動かしている。
+
+// 【補足】メッセージ削除フックのモック。呼ばれた回数と引数（[messages, sessionBlocked, historical]）を記録し、
+// observed.deletion に設定した値をそのまま返す。
 vi.mock('../hooks/useMessageDeletion', () => ({
   useMessageDeletion: (...args: unknown[]) => {
     observed.deletionCalls += 1;
@@ -21,6 +32,10 @@ vi.mock('../hooks/useMessageDeletion', () => ({
   },
 }));
 
+// 【補足】モックとテストで共有する観測用の状態。vi.mock() は巻き上げ（hoist）られるため vi.hoisted() で先に作る。
+// requiredHistoryCalls / optionalHistoryCalls は、必須版・任意版のストア取得フックがそれぞれ何回呼ばれたかで、
+// 「デーモン用フックを呼ばずにライブ表示へ落ちたか」を確認するのに使う。
+// `import('...').MessageDeletionControls` は型だけを参照するインライン import 型（実行時には読み込まれない）。
 const observed = vi.hoisted(() => ({
   store: undefined as DaemonHistoryNavigationStore | undefined,
   props: undefined as MessageListProps | undefined,
@@ -43,6 +58,7 @@ vi.mock('../daemon/session/DaemonSessionProvider', () => ({
     return observed.store;
   },
 }));
+// 【補足】デーモン接続とトランスクリプトストアの最小モック（セッション ID と空のブロック列だけを返す）。
 vi.mock('../daemon-react-sdk', () => ({
   useConnection: () => ({ sessionId: 'session' }),
   useTranscriptStore: () => ({
@@ -50,10 +66,15 @@ vi.mock('../daemon-react-sdk', () => ({
     getSnapshot: () => observed.transcript,
   }),
 }));
+// 【補足】翻訳関数はキーをそのまま返すので、aria-label などをキー文字列で検索できる。
 vi.mock('../i18n', () => {
   const t = (key: string) => key;
   return { useI18n: () => ({ t }) };
 });
+// 【補足】MessageList のモック。受け取った props を記録し、各メッセージを data-source-block-ids 付き div で描画する。
+// - user メッセージには「Open calls」ボタンを付け、TurnCallsProvider 経由の呼び出し一覧表示を検証できるようにする
+// - tool_group メッセージは各ツール呼び出しを data-transcript-tool-call-id 付きで描画（ツールカード単位のアンカー検証用）
+// - hideSessionTimeline でなければ timelineAction（検索ボタン等）も描画する
 vi.mock('./MessageList', () => ({
   MessageList: forwardRef<MessageListHandle, MessageListProps>(
     function List(props, ref) {
@@ -99,11 +120,13 @@ vi.mock('./MessageList', () => ({
   ),
 }));
 
+// 【補足】モック登録後に動的 import で本体を読み込む（モックが確実に適用されるようにするため）。
 const { TranscriptViewport } = await import('./TranscriptViewport');
 const { DaemonTranscriptViewport } = await import('./DaemonTranscriptViewport');
 const { ConversationSearch } = await import('./ConversationSearch');
 let root: Root | undefined;
 let container: HTMLDivElement | undefined;
+// 【補足】テスト間で状態が漏れないよう、ルートのアンマウントと観測値・スパイ・グローバルの初期化を行う。
 afterEach(() => {
   act(() => root?.unmount());
   root = undefined;
@@ -122,6 +145,12 @@ afterEach(() => {
 const live: Message[] = [
   { id: 'live', role: 'user', content: 'live', timestamp: 1 },
 ];
+// 【補足】共通セットアップ。引数:
+// - supported: デーモンがターンナビゲーション機能をサポートするか（false なら従来動作のみ）
+// - cursorOnly: ライブ境界がレコード ID を持たない（カーソルのみのページングしかできない）状態を再現
+// - turnCount: ターン索引の件数（4 件以上でグローバルタイムラインが表示される）
+// 実物のストアを偽クライアントで構成し、初期読み込み完了を待ってから全 props を指定して描画する。
+// 戻り値の click() は 'history.openEarlier' ならターンボタンのクリック、それ以外はホイール操作（上/下）を発火する。
 async function setup(supported = true, cursorOnly = false, turnCount = 4) {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
   vi.stubGlobal('requestAnimationFrame', () => 1);
@@ -232,6 +261,9 @@ async function setup(supported = true, cursorOnly = false, turnCount = 4) {
 }
 
 describe('TranscriptViewport', () => {
+  // 【補足】approvalOverlayActive（承認フッター表示中）の切り替えに応じてルートのクラスが static/relative に変わり、
+  // ナビゲーションの中央寄せ基準が変わることを検証。一方で、それをツール承認待ちとは扱わず、
+  // 削除フックの sessionBlocked 引数（deletionArgs[1]）は false、pendingApproval は null のままであることも確認する。
   it('centers navigation for approval footers without treating them as tool approvals', async () => {
     const { props } = await setup(true, false, 6);
     for (const approvalOverlayActive of [false, true, false]) {
@@ -252,6 +284,9 @@ describe('TranscriptViewport', () => {
     }
   });
 
+  // 【補足】ライブ表示では削除ツールバーが出るが、履歴ページ（凍結表示）に切り替えると
+  // MessageList へ deletion を渡さず、ツールバーも消え、削除フックへ historical=true（deletionArgs[2]）が渡ることを検証。
+  // 過去ページ上の行を削除できてしまうと、ライブの会話状態と食い違うため。
   it('hides deletion and marks it unavailable on a frozen history page', async () => {
     observed.deletion = {
       active: true,
@@ -280,6 +315,9 @@ describe('TranscriptViewport', () => {
     expect(observed.deletionArgs[2]).toBe(true);
   });
 
+  // 【補足】履歴ページ上のユーザーメッセージから「呼び出し一覧」を開いたとき、ハンドラーには
+  // (表示用ブロック ID, そのページ由来の元レコード ID 'old') が渡ることを検証。
+  // 履歴ページのブロック ID はページ固有に振り直されるので、元のレコード ID を別途引き当てる必要がある。
   it('passes the historical record UUID from its own page to the tool calls handler', async () => {
     const { props, click } = await setup();
     const onOpen = vi.fn();
@@ -305,6 +343,10 @@ describe('TranscriptViewport', () => {
       'old',
     );
   });
+  // 【補足】会話検索ダイアログを開いて文字を入力した後、(1) ストアが非サポートに変わってナビゲーションが消える、
+  // (2) タイムラインを隠して検索ボタンの置き場所が無くなる、という「検索ボタンの描画場所が変わる」状況でも、
+  // ダイアログ・入力済みクエリ・フォーカスが保たれることを検証。セッション（key）が変われば閉じることも確認する。
+  // input.value の設定は React の制御コンポーネントに変更を検知させるため、プロトタイプの setter を直接呼んでいる。
   it('keeps an open search and its query when the navigation host changes', async () => {
     const { store, props, ref } = await setup(true, false, 4);
     const renderSearch = (hidden = false, sessionKey = 'session') =>
@@ -365,6 +407,8 @@ describe('TranscriptViewport', () => {
     expect(document.querySelector('[role="dialog"]')).toBeNull();
   });
 
+  // 【補足】グローバルターンナビゲーションは索引済みターンが 4 件以上のときだけ表示されることを検証
+  // （SESSION_TIMELINE_MIN_VISIBLE_ENTRIES による閾値。短い会話でタイムラインを出しても邪魔なだけのため）。
   it.each([0, 3, 4])(
     'requires at least four indexed turns (count=%i)',
     async (count) => {
@@ -374,6 +418,10 @@ describe('TranscriptViewport', () => {
       ).toBe(count >= 4);
     },
   );
+  // 【補足】2 ページにまたがって 1 つのツールグループに統合された行がある場合、読書アンカーは
+  // 画面内に見えている子ツールカード（newer-tool、新しい方のページ由来）を基準にし、
+  // setViewportAnchor にはそのカードが属するページ（newerPage）が渡されることを検証。
+  // getBoundingClientRect のモックで、old 行と older-tool は画面外（上方）、newer-tool だけが見える配置にしている。
   it('pins the visible child of an expanded cross-page tool group', async () => {
     const { store, client, click, getTranscriptPage } = await setup();
     let toolId = 'newer-tool';
@@ -467,6 +515,12 @@ describe('TranscriptViewport', () => {
     });
     expect(pin).toHaveBeenLastCalledWith(expect.any(String), newerPage);
   });
+  // 【補足】履歴表示への切り替えと復帰を総合的に検証:
+  // 1. ライブ時は messages や情報源（sourceEntries）などの props がそのまま渡る
+  // 2. 履歴表示中は frozenViewport=true、承認・応答中・再読み込みを無効化し、編集/分岐/再試行/情報源の
+  //    コールバックを undefined にする（過去ページからライブ状態を変更させないため）
+  // 3. 履歴表示中に新しいライブメッセージが来ても表示は履歴のまま
+  // 4. 転送された ref の scrollToBottom() でライブ表示へ戻り、各 props も元に戻る
   it('switches only visible rows, disables historical mutations and returns live through the forwarded handle', async () => {
     const { props, ref, click } = await setup();
     expect(observed.props?.messages).toBe(live);
@@ -512,6 +566,8 @@ describe('TranscriptViewport', () => {
     expect(observed.props?.onSourceOpen).toBe(props.onSourceOpen);
   });
 
+  // 【補足】以下 3 つは、どの条件でも従来の「古い履歴を読む」ローダーが MessageList へ渡ることを検証する。
+  // ここはターンナビゲーションが有効な通常ケース（スナップショット表示の文言も出ない）。
   it('preserves the original loader with turn navigation enabled', async () => {
     const { legacyLoad } = await setup();
     expect(observed.props?.onLoadOlderHistory).toBe(legacyLoad);
@@ -519,18 +575,23 @@ describe('TranscriptViewport', () => {
     expect(container!.textContent).not.toContain('history.snapshotView');
   });
 
+  // 【補足】デーモンがナビゲーション機能を非サポートの場合。
   it('preserves the unsupported-daemon loader', async () => {
     const { legacyLoad } = await setup(false);
     expect(observed.props?.onLoadOlderHistory).toBe(legacyLoad);
     expect(observed.props?.hasOlderHistory).toBe(true);
   });
 
+  // 【補足】ナビゲーション機能はあるが、ライブ境界のレコード ID が無くカーソル方式のページングしかできない場合。
   it('preserves cursor-only pagination even with the navigation capability', async () => {
     const { legacyLoad } = await setup(true, true);
     expect(observed.props?.onLoadOlderHistory).toBe(legacyLoad);
     expect(observed.props?.hasOlderHistory).toBe(true);
   });
 
+  // 【補足】履歴ページの取得待ち中に（ローカル送信などで）ライブ表示へ戻った場合、遅れて届いた
+  // ページは破棄され（pages.size が 0）、表示もライブのままであることを検証。古い要求の結果で画面が
+  // 履歴へ勝手に切り替わる競合（レースコンディション）を防ぐ。
   it('invalidates a pending entry when a local send returns to live', async () => {
     const { store, ref, getTranscriptPage, click } = await setup();
     let resolve!: (page: DaemonSessionTranscriptPage) => void;
@@ -549,6 +610,9 @@ describe('TranscriptViewport', () => {
     expect(observed.props?.messages).toBe(live);
   });
 
+  // 【補足】DaemonSessionProvider が無い（ストア undefined）環境では、任意版フックで存在確認だけ行い、
+  // 必須版フックや削除フックを呼ばずにライブ表示へフォールバックすることを検証。
+  // 必須版フックはプロバイダー無しだと例外を投げるため、呼ばれてはならない。
   it('degrades to live MessageList without daemon hooks when no DaemonSessionProvider is mounted', () => {
     observed.store = undefined;
     const ref = createRef<MessageListHandle>();
@@ -584,6 +648,9 @@ describe('TranscriptViewport', () => {
     expect(ref.current?.scrollToMessage('any')).toBe(true);
   });
 
+  // 【補足】有効なストアがあっても sessionViewportEnabled=false なら、デーモン用ビューポートを一切使わず
+  // （ストア取得フックも削除フックも呼ばない）ライブ表示にすることを検証。
+  // フルシェル内に埋め込まれた管理セッション表示など、ナビゲーションを出したくない用途向け。
   it('skips daemon navigation and deletion entirely when sessionViewportEnabled is false even with an active store', async () => {
     const store = createDaemonTurnNavigationStore({
       captureLiveBoundary: () => ({
@@ -648,6 +715,9 @@ describe('TranscriptViewport', () => {
     expect(ref.current?.scrollToMessage('any')).toBe(true);
   });
 
+  // 【補足】sessionViewportComponent を注入しない場合はライブ表示になることを検証。
+  // sessionViewportEnabled=false を明示したときは警告しないが、既定（true）のまま注入し忘れたときは
+  // 設定ミスとして console.warn で知らせる（開発時の気付き用）。
   it('renders live MessageList without daemon hooks when sessionViewportComponent is omitted and warns in dev when enabled', () => {
     const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
     const ref = createRef<MessageListHandle>();

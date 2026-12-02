@@ -59,7 +59,8 @@ interface CommentBodyArgs {
   host?: string;
 }
 
-// 【補足】コマンド本体（テストから直接呼べるよう handler から分離している）。
+// 【補足】コマンド本体。comment-body.test.ts から直接呼ばれている（handler から分離しているのは
+// テスト容易性のため【推測】）。
 // 処理順: 1) 引数検証（TypeError を投げる） 2) プラットフォーム選択 3) 認証確認
 // 4) 本文取得 5) `--out` 指定時はファイルに書いて outPath を返す。
 // 戻り値の body は常に返し、出力方法（stdout か JSON 要約か）は handler が決める。
@@ -99,7 +100,7 @@ export function runCommentBody(args: CommentBodyArgs): {
   // login` can never fix a missing --pr). The GitHub `kind === 'review'`
   // guard above gets the same pre-auth treatment.
   // Aone ではすべての種類のコメント本文を MR ごとに指定するので、認証前に --pr の有無を確認する。
-  // 引数の誤りを先に示すというこのファイルの規則に従い、`a1 auth login` では --pr の指定忘れが直らないことを反映する。
+  // （このファイルの規則: 引数の誤りは認証より先に報告する。`a1 auth login` で --pr の指定漏れが直ることはない。）
   // 上の GitHub の `kind === 'review'` も同じタイミングで確認する。
   if (platform.kind === 'aone' && args.prNumber === undefined) {
     throw new TypeError(

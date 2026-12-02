@@ -4,6 +4,11 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: サイドバーのワークスペース見出しにある「…」（縦三点）ボタンから開く
+// ドロップダウンメニュー。信頼設定・名前変更・パスのコピー・新規タスク・並べ替え・管理画面（MCP/スキル/
+// 拡張機能/チャネル/設定）・再読み込み・削除などの項目を、渡された actions に応じて組み立てる。
+// 呼び出し元: WebShellSidebar.tsx、components/workspaces/WorkspaceHostProjects.tsx。
+// メニュー本体は shadcn/Radix の DropdownMenu（../ui/dropdown-menu）を使う。
 import {
   useEffect,
   useRef,
@@ -54,6 +59,12 @@ import {
  * Every action is optional: the sidebar passes only what the workspace's
  * trust, lock and registration state allows, and the menu lays out whatever
  * it gets. An empty action set renders nothing.
+ *
+ * 日本語
+ * すべてのアクションは省略可能: サイドバーは、ワークスペースの信頼・ロック・登録状態が許すものだけを渡し、
+ * メニューは受け取ったものをそのまま並べる。アクションが 1 つも無ければ何も描画しない。
+ *
+ * 【補足】各プロパティは「その操作を実行する関数」で、undefined なら該当項目を表示しない。
  */
 export interface WorkspaceMenuActions {
   trust?: () => void;
@@ -71,14 +82,21 @@ export interface WorkspaceMenuActions {
   /**
    * Subset of menu management targets offered for this workspace. When
    * omitted, all five targets are offered whenever `openManagement` is set.
+   *
+   * 日本語
+   * このワークスペースで提示する管理対象の部分集合。省略した場合、`openManagement` が設定されていれば
+   * 5 つすべての対象を提示する。
    */
   managementTargets?: readonly WorkspaceMenuManagementTarget[];
   reload?: () => void;
   remove?: () => void;
 }
 
+// 【補足】DropdownMenuContent コンポーネントの props 型を取り出す（`typeof` でコンポーネントの型を参照し、
+// ComponentProps で引数の型を得る）。下の onPointerDownOutside などの型を流用するため。
 type ContentProps = ComponentProps<typeof DropdownMenuContent>;
 
+// 【補足】タッチ端末でメニュー上部に表示する、パス・ブランチ・git 状態の要約。
 export interface WorkspaceMenuSummary {
   path: string;
   branch?: string | null;
@@ -88,11 +106,11 @@ export interface WorkspaceMenuSummary {
 export interface WorkspaceMenuProps {
   workspace: DaemonWorkspaceCapability;
   actions: WorkspaceMenuActions;
-  /** Live counts shown next to the management entries. */
+  /** Live counts shown next to the management entries. （管理項目の横に表示するライブの件数） */
   overview?: WorkspaceOverviewSnapshot;
-  /** Optional read-only path/branch summary shown at the top on touch devices. */
+  /** Optional read-only path/branch summary shown at the top on touch devices. （タッチ端末で上部に表示する、読み取り専用のパス/ブランチ要約。省略可） */
   summary?: WorkspaceMenuSummary;
-  /** Enlarges menu item rows for coarse touch pointers. */
+  /** Enlarges menu item rows for coarse touch pointers. （タッチ操作向けにメニュー項目の行を大きくする） */
   touchFriendly?: boolean;
   disabled?: boolean;
   triggerClassName?: string;
@@ -102,6 +120,7 @@ export interface WorkspaceMenuProps {
   onCloseAutoFocus?: ContentProps['onCloseAutoFocus'];
 }
 
+// 【補足】管理メニューの項目定義（対象とアイコン）。表示順はこの配列の順。
 const MANAGEMENT_ENTRIES: ReadonlyArray<{
   target: WorkspaceMenuManagementTarget;
   Icon: typeof PlugIcon;
@@ -113,6 +132,7 @@ const MANAGEMENT_ENTRIES: ReadonlyArray<{
   { target: 'settings', Icon: SettingsIcon },
 ];
 
+// 【補足】実際に表示する管理項目。openManagement が無ければ空、managementTargets 指定時はその対象だけに絞る。
 function visibleManagementEntries(actions: WorkspaceMenuActions) {
   if (!actions.openManagement) return [];
   if (!actions.managementTargets) return MANAGEMENT_ENTRIES;
@@ -120,6 +140,7 @@ function visibleManagementEntries(actions: WorkspaceMenuActions) {
   return MANAGEMENT_ENTRIES.filter((entry) => allowed.has(entry.target));
 }
 
+// 【補足】表示できる項目が 1 つでもあるか。呼び出し側が「…」ボタン自体を出すかの判断にも使える。
 export function hasWorkspaceMenuActions(
   actions: WorkspaceMenuActions,
 ): boolean {
@@ -153,6 +174,7 @@ export function WorkspaceMenu({
   onPointerDownOutside,
   onCloseAutoFocus,
 }: WorkspaceMenuProps) {
+  // 【補足】openRef: メニューが開いているかを再描画なしで記録する。onOpenChangeRef: 最新のコールバックを保持する。
   const { t } = useI18n();
   const openRef = useRef(false);
   const onOpenChangeRef = useRef(onOpenChange);
@@ -162,12 +184,18 @@ export function WorkspaceMenu({
       // Radix emits no onOpenChange(false) when an open menu unmounts (its
       // row removed by a capabilities refresh); without the close signal the
       // collapsed surface's dismissal guards stay blocked forever.
+      // Radix は、開いたままのメニューがアンマウントされたとき（capabilities の更新で行が消えた場合など）に
+      // onOpenChange(false) を発行しない。閉じた通知が無いと、折りたたみ表示側の「閉じる操作のガード」が
+      // 永久にブロックされたままになる。
+      // 【補足】そのためアンマウント時のクリーンアップで、開いていれば自前で onOpenChange(false) を呼ぶ。
       if (openRef.current) onOpenChangeRef.current?.(false);
     },
     [],
   );
   if (!hasWorkspaceMenuActions(actions)) return null;
 
+  // 【補足】メニューはセクション（区切り線で分けられたグループ）の配列として組み立てる:
+  // 1) 信頼 2) 主要操作（名前変更〜並べ替え）3) 管理 4) 再読み込み 5) 削除。空のセクションは追加しない。
   const itemClass = touchFriendly ? 'min-h-11 gap-2 px-3 py-2' : undefined;
   const sections: ReactNode[][] = [];
   if (actions.trust) {
@@ -301,6 +329,9 @@ export function WorkspaceMenu({
   if (openManagement && managementEntries.length > 0) {
     // The section wrapper below supplies the group role; a nested group here
     // would only add an unlabeled boundary for assistive tech.
+    // group ロールは下のセクションのラッパー（DropdownMenuGroup）が付与する。ここでさらにグループを入れ子にすると、
+    // 支援技術（スクリーンリーダー等）にとってラベルの無い境界が増えるだけになる。
+    // 【補足】settings 以外の項目には overview の件数（例: MCP サーバー数）を右側に表示する。
     sections.push([
       <DropdownMenuLabel key="manage-label">
         {t('sidebar.manageWorkspace')}
@@ -359,6 +390,8 @@ export function WorkspaceMenu({
     ]);
   }
 
+  // 【補足】描画: トリガーボタン（…）と、要約（summary があれば）＋各セクションを区切り線付きで並べたメニュー本体。
+  // asChild は Radix の機能で、トリガーの振る舞いを子の <button> 要素にそのまま付与する。
   return (
     <DropdownMenu
       onOpenChange={(open) => {

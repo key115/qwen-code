@@ -102,7 +102,7 @@ import {
 // - publicSession: 公開側のセッション状態（DELETED かどうか等）。
 // - retirement: 削除（退役）済みセッションの情報。null なら未退役。
 // - head: 非公開ジャーナルの先頭（最新）状態。ジャーナルを最後まで辿った結果がこれと一致する必要がある。
-// - retiredHead: 退役後に回収された head（head が null のときのみ存在し得る）。
+// - retiredHead: 退役後に回収された head（head が null かつ retirement があるときのみ許される）。
 // `readonly` は再代入不可のプロパティ（Java の final フィールドに近いが、型チェック時のみの制約）。
 export interface RecoverySessionSource {
   readonly sessionId: string;
@@ -1033,7 +1033,7 @@ export async function verifyRecoverySession(
     // 【補足】イベント種別ごとの追跡:
     //   hosted.cleanup → クリーンアップ状態を記録（最終的に全て confirmed である必要）
     //   input.accepted / turn.settled → ターンの開始と完了（入れ子・未完了は不可）
-    //   model.attempt / tool.intent / tool.receipt / 承認要求 / assistant・tool_result メッセージ → 「作業」として位置を記録
+    //   model.attempt / tool.intent / tool.receipt / 承認要求（action.changed の state='requested'）/ assistant・tool_result メッセージ → 「作業」として位置を記録
     //   domain.committed → ドメイン記録の連鎖を検証、checkpoint.committed → チェックポイントを検証して最新として保持
     //   message.committed / turn.settled / context.compacted → 参照先の読み手向け記録を検証
     for (const event of events) {
@@ -1198,7 +1198,8 @@ export async function verifyRecoverySession(
     'cut has unfinished Harness work',
   );
   // 【補足】参照閉包の検証ループ。作業キューが空になる（nextReference が null）まで、未完了の参照を 1 つずつ取り出し、
-  // 種別ごとに内容を検証して、さらに含まれる参照をキューに追加していく（幅優先的なグラフ探索）。
+  // 種別ごとに内容を検証して、さらに含まれる参照をキューに追加していく（グラフ探索。取り出し順は親側の実装で決まり、
+  // Java の WorkspaceRecoveryStore.nextRef() は PENDING の参照を target_id 順に 1 件ずつ返す）。
   // ジャーナル上の受領証を経由せずに現れた Shell マニフェストは、検証の根拠が無いのでエラーにする。
   for (;;) {
     const ref = await io.nextReference();

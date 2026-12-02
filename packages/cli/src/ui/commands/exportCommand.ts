@@ -57,7 +57,8 @@ type ExportTargetContext = {
 };
 
 // 【補足】`A & B` は交差型（intersection type）で、両方のプロパティを併せ持つ型。Java の継承に近いが、
-// 型の合成として表現する。displayPath はユーザーへ表示する（cwd からの）相対パス。
+// 型の合成として表現する。displayPath はユーザーへ表示するパス（既定の出力先ならファイル名のみ、
+// 引数で指定した場合は「指定した文字列 + ファイル名」。絶対パスを指定すれば絶対パスになる）。
 type ExportTarget = ExportTargetContext & {
   filepath: string;
   displayPath: string;

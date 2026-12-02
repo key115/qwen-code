@@ -49,13 +49,14 @@ import { regionListWindow, wrappedRows } from './dialogs-core.js';
 //     「同意確認」「設定値入力」のコールバックを渡し、要求が来たら permission 状態を立てて UI を出す。
 //   - OpenTuiExtensionPermission: permission の種類（consent / setting / choice）に応じた UI を描画する。
 // 呼び出し元: packages/cli/src/ui/opentui/dialogs-extensions.tsx（useExtensionAcquisition(catalog) と
-// <OpenTuiExtensionPermission>）。インストール開始は同ファイルの acquisition.install(source, scope, true)。
+// <OpenTuiExtensionPermission>）。インストール開始は同ファイルの acquisition.install(source, scope, …)
+// （Discover タブからは rememberScope=true、Sources タブからは false で呼ばれる）。
 // 先頭の /** @jsxImportSource @opentui/react */ は JSX を React DOM ではなく OpenTUI の要素
 // （<box>, <text>, <scrollbox> 等）に変換させるプラグマ。
 
-// 【補足】インストール対象の情報と、ダイアログ側への通知コールバックの組。
+// 【補足】インストール処理が使う依存（ExtensionManager と作業ディレクトリ cwd）と、
+// ダイアログ側への通知コールバック（reload / onChanged / onStatus）の組。
 // isCurrent はこのダイアログ（カタログ）がまだ有効かを返し、古い操作の結果を捨てるのに使われる。
-
 export interface ExtensionCatalogContext {
   manager: ExtensionManager;
   cwd: string;

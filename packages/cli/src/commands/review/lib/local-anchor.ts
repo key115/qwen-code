@@ -40,7 +40,8 @@
 //
 // 【補足】このファイルの役割: ローカル増分レビューのための「ファイル同一性（identity）」の計算と比較。
 // - 主な呼び出し元: ../capture-local.ts（hashWorktreeFiles / revisionIdentities / invisibleTrackedPaths /
-//   changedSince / movedSince / readLocalCache）、./file-verdicts.ts。
+//   isPathProvablyAbsent / changedSince / movedSince / stateIdOf / readLocalCacheFromBytes）、
+//   ./file-verdicts.ts（renderingAttributes / UNHASHABLE）。
 // - 同一性の文字列形式は `<mode>:<blob oid>[:<描画属性>]`（例: `100644:ab12…:diff=unspecified,binary=…`）。
 // - 測定できない状態は UNHASHABLE（自分自身とも等しくならない）にして、毎ラウンド再レビューさせる。
 //   設計方針は一貫して「過剰レビューは許容、見落とし（誤って変更なしと認定）は不可」（fail closed）。
@@ -106,7 +107,8 @@ export const UNHASHABLE = 'unhashable';
  *
  * 1 回の列挙の中では祖先の判定結果を共有できる: 絶対パスをキーとする Map を渡すと、決定済みの判定が
  * パス間で再利用される。下のたどり処理を参照。
- * 【補足】引数 ancestorProbes?（`?` は省略可能な引数）は呼び出し元 invisibleTrackedPaths() が渡すメモ。
+ * 【補足】引数 ancestorProbes?（`?` は省略可能な引数）は呼び出し元（このファイルの invisibleTrackedPaths() や
+ * ../capture-local.ts）が 1 回の列挙ごとに作って渡すメモ。
  */
 export function isPathProvablyAbsent(
   repoRoot: string,

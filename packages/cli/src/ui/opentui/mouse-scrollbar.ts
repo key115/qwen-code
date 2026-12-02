@@ -61,7 +61,7 @@ export interface ScrollIntent {
  * `VirtualizedList#scrollToScrollbarRow` と同等: 行をトラック内に丸め込み、トラック内の割合に
  * 変換し、`maxScroll` を掛ける。最下部に達した目標は最下部追従（sticky-bottom）アンカーを有効にする。
  * スクロール可能なはみ出しが無い（内容がビューポートに収まる）場合は null を返す。
- * 【補足】例: トラック高 11（行 0〜10）、maxScroll 200 で行 5 → 比率 0.5 → scrollTop 100。
+ * 【補足】例: トラック高 11（トラック内の行 0〜10）、maxScroll 200 でトラック内の行 5 → 比率 0.5 → scrollTop 100。
  */
 export function scrollbarRowToScrollTop(
   geometry: ScrollbarGeometry | null,

@@ -94,9 +94,10 @@ function injectDocumentNonce(template: string, nonce: string): string {
 
 // 【補足】`id="<elementId>"` を持つ <script> 要素の開始タグ末尾 `>` から `</script>` までを、
 // data の JSON 文字列で丸ごと置き換える。HTML パーサーは使わず indexOf による文字列探索で行う。
-// escapeJsonForHtmlScriptData() は `</script` や `<`・`>`・`&` 等を < 形式へエスケープし、
+// escapeJsonForHtmlScriptData() は `</script` を `<\/script` に、`<`・`>`・`&` を `\u003c` 形式（JSON の Unicode エスケープ）へ置換し、
 // 会話内容に含まれる文字列で <script> 要素が途中終了する（HTML インジェクション）のを防ぐ。
-// 置換結果は template.slice で前後を連結して作る（String.replace だと `$&` 等が特殊解釈されるため安全）。
+// 置換結果は template.slice で前後を連結して作る（String.replace の置換文字列だと JSON 中の `$&` 等が
+// 特殊パターンとして解釈されてしまうが、slice による連結ならその心配がない）。
 function injectJsonScript(
   template: string,
   elementId: string,
@@ -126,8 +127,8 @@ function injectJsonScript(
  * 日本語
  * ExportSessionData を HTML 形式に変換する。
  * 【補足】他の形式と違い、正規化済みデータに加えて元の会話レコード（originalRecords、
- * チャット記録 JSONL の生レコード列）も受け取る。HTML 用の文書はツール呼び出しの詳細などを
- * 元レコードから組み立てるため。`readonly unknown[]` は「変更不可・要素型未確定の配列」。
+ * チャット記録 JSONL の生レコード列）も受け取る。HTML 用の文書はブロック列を元レコードから直接
+ * 投影して組み立て、sessionData は開始時刻とメタデータにだけ使うため。`readonly unknown[]` は「変更不可・要素型未確定の配列」。
  * EXPORT_TRANSCRIPT_DOCUMENT_MAX_SCHEMA_VERSION（web-templates の生成コードの定数、現在 2）が 1 なら
  * V1 文書、それ以外なら V2 文書を作る。テンプレート側が対応する最新スキーマに合わせるための分岐。
  */

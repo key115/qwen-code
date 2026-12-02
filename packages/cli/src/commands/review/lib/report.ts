@@ -8,8 +8,8 @@
 // them here means Step 3B's chunk agents, coverage receipts and anchor
 // validation work identically whether the diff came from a PR worktree, a local
 // working tree, or `gh pr diff` in cross-repo lightweight mode.
-// fetch-pr と plan-diff が共通に出力するレビュー計画。
-// PR のワークツリー、ローカルの作業ツリー、別リポジトリの軽量モードでの gh pr diff のどれを入力にしても、ステップ 3B のチャンク担当者、確認範囲の記録、行の位置の検証が同じように動作する。
+// fetch-pr と plan-diff の両方が出力するレビュー計画の共通部分。
+// ここにまとめておくことで、PR のワークツリー、ローカルの作業ツリー、別リポジトリの軽量モードでの gh pr diff のどれを入力にしても、ステップ 3B のチャンク担当者、確認範囲の記録、行の位置の検証が同じように動作する。
 //
 // 【補足】このファイルの役割: `qwen review` サブコマンド群が作る「レビュー計画レポート」（JSON）の型と生成処理。
 // - buildPlanReport(): diff-plan.ts の DiffPlan からファイルごとの指標（FileMetric）と予算（budget.ts）を組み立てる。
@@ -172,10 +172,9 @@ export interface PlanReport {
    * caller can inflate. It never scales a *dimension* away — that is the
    * roster's job, and the roster reads `effort`.
    */
-  // 実行の規模に応じて増減できる調査量（lib/budget.ts）。
-  // effort と同じく計画に記録し、全読者が同じ値を見るようにする。
-  // 呼び出し側からフラグで渡せば、値を増やせてしまう。
-  // 確認項目そのものを無効にする設定ではなく、担当者構成は effort を参照して決める。
+  // 実行のうち規模に応じて伸縮する部分が負う調査量（lib/budget.ts）。
+  // effort と同じ理由でフラグではなく計画に記録する: 全読者が同じ値を見る必要があり、呼び出し側が渡す予算は呼び出し側が水増しできてしまう。
+  // この値で観点（dimension）そのものを削ることはない。それは担当者構成（roster）の役割で、roster は effort を読む。
   budget: ReviewBudget;
   /**
    * What this plan was computed from, digested — see lib/selection.ts.

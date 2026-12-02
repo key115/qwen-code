@@ -1006,7 +1006,7 @@ export function isBlockerBody(
  * is losing the carrier the lifecycle actually uses.
  *
  * 日本語
- * 投稿済みのコメントのいずれかが不可視の CRITICAL マーカーを持つか。これはまさに投稿者
+ * 投稿済みの「ルート」コメントのいずれかが不可視の CRITICAL マーカーを持つか。これはまさに投稿者
  * （authorship）によって解禁されるシグナルである（`isBlockerBody` のマーカー条件はスレッドの
  * ルートと、そのスレッド内のこのアカウントの返信を読む。スレッドライフサイクル（#9906）以降、
  * 残存する Critical は「返信」として再主張されるため、ルートだけを読むと通常のキャリアが
@@ -1019,7 +1019,8 @@ export function isBlockerBody(
  * いるので、仕込まれたコメントは一時的な ID 照会の失敗をどのみち明確な拒否に変える。これは
  * 仕込まれた「ルート」で既に成り立っていたことで、返信側も全く同じトレードオフを引き継ぐ。
  * 代案はライフサイクルが実際に使うキャリアを失うことである。
- * 【補足】呼び出し元は runPrContext()（ID 照会失敗時の fail-closed 判定）。
+ * 【補足】呼び出し元は runPrContext() と comment-status.ts（いずれも ID 照会失敗時の
+ * fail-closed 判定）。
  * 【注意: 実装との差異】文中では「ROOT comment」とあるが、実装はルートか返信かを問わず
  * comments 全体を調べる（後半の説明のとおり返信も対象にした結果）。
  */

@@ -1,3 +1,7 @@
+// 【補足】このファイルの役割: サイドバーの「アクティビティ」ビュー（対応が必要な会話・最近の会話を一覧する画面。
+// ActivityView.tsx）の翻訳文字列を英語（EN）・中国語（ZH）・ロシア語（RU）で定義する。
+// client/i18n.tsx / i18n-zh-cn.ts / i18n-ru-remainder.ts がそれぞれの辞書にスプレッドで取り込む。
+// 値は固定文字列か、件数などの変数を受け取る関数（ユニオン型 Message）。文字列リテラルは UI 表示値なので変更しないこと。
 type Message = string | ((vars?: Record<string, string | number>) => string);
 
 export const ACTIVITY_MESSAGES_EN: Record<string, Message> = {

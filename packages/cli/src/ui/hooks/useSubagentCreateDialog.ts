@@ -6,7 +6,8 @@
 
 // 【補足】このファイルの役割: サブエージェント（subagent）作成ダイアログの開閉状態だけを持つ
 // 小さな React フック。packages/cli/src/ui/AppContainer.tsx で使われ、戻り値の open/close 関数が
-// スラッシュコマンド（/agents create 等【推測】）やダイアログ側に渡される。
+// スラッシュコマンド処理やダイアログ側に渡される。`/agents create`（ui/commands/agentsCommand.ts）が
+// dialog: 'subagent_create' を返すと、ui/hooks/slashCommandProcessor.ts が openSubagentCreateDialog() を呼ぶ。
 // ダイアログ本体の描画・入力処理は別コンポーネント側にあり、このフックは boolean の状態管理のみ。
 import { useState, useCallback } from 'react';
 

@@ -198,7 +198,8 @@ export function extensionConsentString(
   //  2. 拡張機能名・説明・「作者を信頼できるか確認せよ」という警告
   //  3. 起動される MCP サーバー（ローカルならコマンド、リモートなら URL）
   //  4. 追加されるコマンド / コンテキストファイル / スキル / サブエージェント / ワークフロー
-  // 説明文には stripAnsi() を適用し、第三者が ANSI エスケープで表示を偽装するのを防ぐ。
+  // 拡張機能とワークフローの説明文には stripAnsi() を適用し、第三者が ANSI エスケープで表示を偽装するのを防ぐ
+  // （スキル・サブエージェントの説明文には適用していない）。
   // この文字列は requestConsentOrFail() で新旧比較にも使われるため、内容が同じなら再確認されない。
   const output: string[] = [];
   if (originSource !== 'QwenCode' && originSource !== 'AgentPlugins') {

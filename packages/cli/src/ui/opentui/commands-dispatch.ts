@@ -363,6 +363,8 @@ export class OpenTuiSlashDispatcher {
     // 拡張機能のファイルウォッチャーも駆動する）を購読するので、/reload-plugins やディスク変更による
     // 再読み込み通知がこのレンダラーにも届く。共有インスタンスが無いと、ディスパッチのたびに
     // どのウォッチャーからも見えない新しい代替インスタンスを作ってしまう。
+    // 【注意: 実装との差異】gemini.tsx は現存せず、共有インスタンスを生成しているのは
+    // packages/cli/src/llm.tsx（ExtensionFileWatcher にも同じインスタンスを渡している）。
     // 【補足】`constructor(private readonly host: ...)` はパラメータプロパティ構文で、
     // 引数宣言と同時に同名のフィールドを定義・代入する（Java でのフィールド宣言＋this.host = host の省略形）。
     this.extensionRefreshState =
@@ -598,7 +600,8 @@ export class OpenTuiSlashDispatcher {
   }
 
   /** Parity of `recentSlashCommands` (hidden commands are not tracked). （`recentSlashCommands` と同等。非表示コマンドは追跡しない） */
-  // 【補足】最近使ったコマンドの一覧。入力補完（useSlashCompletion の RecentSlashCommand）で上位表示に使われる【推測】。
+  // 【補足】最近使ったコマンドの一覧。入力補完（useSlashCompletion の RecentSlashCommand）で上位表示に使う想定【推測】。
+  // packages/cli/src 内にはこのゲッターの参照箇所が見当たらない（現時点では未使用）。
   get recentCommandList(): ReadonlyMap<string, RecentSlashCommand> {
     return this.recentCommands;
   }
@@ -1318,7 +1321,7 @@ export class OpenTuiSlashDispatcher {
                 };
               }
               case 'load_history': {
-                // 【補足】会話履歴の差し替え（例: チャット再開系）。LLM クライアント側の履歴を先に設定し、
+                // 【補足】会話履歴の差し替え（現行の組み込みコマンドでこの type を返すものは見当たらない）。LLM クライアント側の履歴を先に設定し、
                 // その await の間にセッションや UI 履歴が変わっていなければ（スナップショットと要素単位で比較）、
                 // UI をクリアして新しい履歴を読み込む。id は現在時刻＋連番で一意にしている。
                 const sessionId = this.services.config?.getSessionId();

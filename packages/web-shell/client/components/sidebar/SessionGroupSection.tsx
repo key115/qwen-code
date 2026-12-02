@@ -1,3 +1,8 @@
+// 【補足】このファイルの役割: サイドバーのセッショングループ（ユーザー定義グループや日付グループ）を
+// 折りたたみ可能なセクションとして描画する共通コンポーネント。
+// - 呼び出し元: WebShellSidebar.tsx、WorkspaceSection.tsx、ActivityDateSessions.tsx。
+// - 見出し（色ドット/アイコン・名前・件数・開閉矢印）、名前変更/削除の操作、
+//   件数が多いときの「さらに表示」（SIDEBAR_SESSION_PREVIEW_LIMIT 件から EXPAND_STEP 件ずつ増やす）を担当。
 import {
   Children,
   useEffect,
@@ -27,10 +32,19 @@ import {
 } from '../ui/dropdown-menu';
 import styles from './WebShellSidebar.module.css';
 
+// 【補足】ドロップダウンメニューはポータル（body 直下等の別 DOM）に描画されるため、
+// Web Shell のポップオーバー用 z-index 変数より 1 つ上に置き、他の重なり要素の下に隠れないようにする。
 const GROUP_MENU_PORTAL_STYLE: CSSProperties = {
   zIndex: 'calc(var(--web-shell-popover-z-index, 1000) + 1)',
 };
 
+// 【補足】主な props:
+// - children / itemCount / renderChildren: 子要素の渡し方は 2 通り。children で全件渡すか、
+//   renderChildren(visibleCount) で表示件数分だけ遅延生成する（件数が多いときに無駄な描画を避ける）。
+//   後者の場合は総件数を itemCount で渡す。
+// - limitSessions: false にすると件数制限をせず全件表示する（編集中の行を隠さない用途など）。
+// - isTouchActions: タッチ端末向けに、操作ボタンを「…」メニューにまとめる。
+// - onMenuOpenChange: メニュー開閉を親に知らせる（開いている間、親側でホバー表示を維持する等に使う）。
 export interface SessionGroupSectionProps {
   id: string;
   label: string;
@@ -75,6 +89,9 @@ export function SessionGroupSection({
   const menuOpenRef = useRef(false);
   const onMenuOpenChangeRef = useRef(onMenuOpenChange);
   onMenuOpenChangeRef.current = onMenuOpenChange;
+  // 【補足】メニューが開いたままアンマウント、またはタッチ/非タッチ表示が切り替わった場合、
+  // 【推測】Radix の onOpenChange(false) が呼ばれないため、cleanup で明示的に「閉じた」と親へ通知する。
+  // これが無いと親が「メニューが開いている」状態のまま残ってしまう。
   useEffect(
     () => () => {
       if (menuOpenRef.current) {
@@ -89,10 +106,13 @@ export function SessionGroupSection({
   );
   const items = Children.toArray(children);
   const total = itemCount ?? items.length;
+  // 【補足】グループを折りたたんだら表示件数を初期値に戻す。
   useEffect(() => {
     if (!expanded) setVisibleCount(SIDEBAR_SESSION_PREVIEW_LIMIT);
   }, [expanded]);
   const previewLimited = limitSessions && total > visibleCount;
+  // 【補足】グループ色の扱い: '#' で始まる任意色は CSS カスタムプロパティ経由で指定し、
+  // 'blue' 等の既定色名は groupColorBlue のような CSS Modules クラス名に変換する。色が無ければ薄い色のドット。
   const colorClass = color?.startsWith('#')
     ? styles.groupColorCustom
     : color

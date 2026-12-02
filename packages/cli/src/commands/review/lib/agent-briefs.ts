@@ -12,7 +12,7 @@ import { renderShellLayerBriefList } from './audit-layers.js';
 // 一か所に定義するデータファイル。
 // 主な利用箇所:
 //   - packages/cli/src/commands/review/agent-prompt.ts（BRIEFS や各 LENS を使い起動プロンプトを組み立てる）
-//   - packages/cli/src/commands/review/lib/coverage.ts / compose-review.ts（label / publicLabel で役割名を表示）
+//   - packages/cli/src/commands/review/lib/coverage.ts と review/compose-review.ts（label / publicLabel で役割名を表示）
 //   - packages/cli/src/commands/review/lib/roster.ts / repository-context.ts（必須役割の型と検証）
 //   - packages/cli/src/commands/review/lib/retirement.ts（REVERSE_AUDIT_EXAMPLE_RECEIPT の流用検出）
 // ブリーフ本文（テンプレートリテラル）は LLM に渡すプロンプトそのものなので、文言の変更はレビュー挙動の変更になる。

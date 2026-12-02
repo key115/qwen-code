@@ -248,8 +248,10 @@ export function buildThreadStatuses(
     // keeps its promotion through the ungated channel.
     // 処理自身が投稿したレビュー要約は、Aone の平坦なコメント一覧にはパスのない全体コメントとして入る。
     // GitHub のレビュー本文は行内コメントではないので、このケースが現れるのは Aone だけ。
-    // 本文中の Critical には **[Critical]** が付き、通常はブロッカーを示すが、このスレッドに期限切れはなく、ステップ 6 で修正の有無を読み直す位置もない。
-    // 昇格させると自分で作った永続的なブロッカーが毎回残るため、レビュー実行アカウント自身が書いたパスなしのルートコメントは対象外とする。
+    // compose は本文に列挙する Critical に文字どおりの **[Critical]** 接頭辞を付け、carriesBlockerSignal の
+    // ゲートなしの経路がそれをブロッカーに昇格させる。しかしパスのないスレッドは期限切れにならず、ステップ 6 が
+    // 読み直す位置もないので、再確認で「修正済み」と判定されることがない。つまり毎ラウンド残る自作の永続的な
+    // ブロッカーになる。そこで、レビュー実行アカウント自身が書いたパスなしのルートコメントは昇格の対象外とする。
     // 同じアカウントでもパス付きの指摘は再確認できるので残し、他のアカウントのパスなしのブロッカーも通常どおり扱う。
     const ownPathlessRoot =
       meLc !== '' &&
@@ -354,7 +356,7 @@ export function makeGitProbe(
   // callers (the integration suite, the canary) keep self-gating.
   // レポートで一度だけ確かめた信頼判定を受け取り、調査側とレポート側の見解を一致させる。
   // 別々に判定すると間に状態が変わったり片方だけ時間切れになったりして、worktreeUntrusted があるのに各スレッドのコード情報が測定済み、あるいは正常判定なのに全件 unknown といった矛盾が生じる。
-  // 統合テストや動作監視などで単独使用するときは自分で検査できるよう、必須引数にはしない。
+  // 統合テストやカナリア（canary）などで単独使用するときは自分で検査できるよう、必須引数にはしない。
   untrusted: string | null = untrustedGitfile(worktree),
 ): CodeChangeProbe {
   // The pointer this probe reads THROUGH is inside the directory the review
@@ -543,7 +545,7 @@ export function aoneCommentToStatusComment(c: AoneMrComment): RawStatusComment {
 // 【補足】手順: 1) ワークツリーの信頼性と HEAD SHA を一度だけ取得 2) 先端のずれ（drift）を判定
 // 3) コメントがあれば本人アカウントを解決（重大マーカーがあるのに不明なら例外 → 呼び出し元で縮退レポート）
 // 4) スレッド分類と要約 5) JSON 書き出しと各種警告の標準出力。
-// 標準出力の warning 行は SKILL.md 側でモデルが読む前提の文言なので、文字列は変えてはいけない。
+// 標準出力の warning 行は /review を実行中のモデルが読む案内文で、文言の変更は利用側の解釈に影響しうる【推測】。
 function writeCommentStatusReport(
   args: { pr_number: string; owner_repo: string; out: string },
   facts: StatusRunFacts,
@@ -812,9 +814,10 @@ async function runCommentStatus(args: CommentStatusArgs): Promise<void> {
   // review. On any throw, write a minimal empty report so downstream jq
   // still parses, warn, and exit 0; Step 6 then re-derives statuses per
   // comment.
-  // SKILL.md に従い、索引の取得失敗がレビューを止めないようにする。
-  // 認証、ネットワーク、gh などで例外が出たら、後続の jq が読める最低限の空レポートを書き、警告して終了値 0 を返す。
-  // 証拠そのものは別にあるため、ステップ 6 で各コメントの状態を調べ直せる。
+  // SKILL.md に従った縮退処理: このコマンドは索引であって証拠そのものではないので、実行時の失敗
+  // （認証、ネットワーク、gh）でレビューを止めてはならない。
+  // 例外が出たら、後続の jq が読める最低限の空レポートを書き、警告して終了値 0 を返す。
+  // その後ステップ 6 が各コメントの状態をコメントごとに導き直す。
   try {
     ensureAuthenticated();
 

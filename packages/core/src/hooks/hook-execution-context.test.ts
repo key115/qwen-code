@@ -30,8 +30,22 @@ import {
   runWithHookExecutionOwner,
 } from './hook-execution-context.js';
 
+// 【補足】このファイルの役割: hook-execution-context.ts（フック実行の「所有者」＝ランタイム・セッション・エージェントを
+// AsyncLocalStorage で非同期処理に沿って受け渡す仕組み）を、本物の HookSystem・レジストリ・関数フックランナーと組み合わせて検証する結合テスト。
+// 検証内容: 中断済みバッチは数えない／履歴ターンの所有者でライフサイクル記録（started/ended）を対にする／
+// 並行・入れ子の所有者が混ざらず親が復元される／SubagentStart/Stop は対象エージェントのフックを使う／
+// 別ランタイムや古いセッションの所有者を拒否する／信頼状態の再確認とセッション専用フックの継承／
+// エージェントコンテキストの外で実行する通知／不正な所有者の拒否。
+//
+// 【補足】テレメトリのログ出力をモックして、外部への記録が起きないようにする。
 vi.mock('../telemetry/loggers.js', () => ({ logHookCall: vi.fn() }));
 
+// 【補足】テスト用のフックランタイムを組み立てるヘルパー。
+// - 最小限の Config 偽オブジェクト（必要なメソッドだけを持つ）と本物の MessageBus・HookSystem を用意する。
+// - ユーザー設定に PreToolUse の関数フック 'global' を 1 つ登録し、発火したら label と入力を events に記録する。
+// - register(agentId) でエージェント専用フック（PreToolUse / SubagentStart / SubagentStop）を所有者付きで追加する。
+// - fire() で read_file ツールの PreToolUse イベントを発火する。progress には HOOK_PROGRESS メッセージが溜まる。
+// sequential はフック定義を逐次実行にするかどうか（並列/逐次の両方の経路を試すため）。
 async function runtime(sequential = false) {
   let sessionId = 'session';
   const events: Array<{ label: string; input: HookInput }> = [];
@@ -56,6 +70,7 @@ async function runtime(sequential = false) {
       ],
     },
   ];
+  // 【補足】`as unknown as Config` で、巨大な Config クラスの代わりに必要なメソッドだけのオブジェクトを渡している（型アサーション）。
   const config = {
     getSessionId: () => sessionId,
     getAllowedHttpHookUrls: () => [],
@@ -108,6 +123,8 @@ async function runtime(sequential = false) {
 }
 
 describe('hook execution ownership through real registry and runners', () => {
+  // 【補足】既に中断済みのシグナル（AbortSignal.abort()）で発火した場合、フックは実行されず、
+  // UI テレメトリの記録やライフサイクル（hookLifecycle）付きの進捗も出ないことを、並列・逐次の両方で確認する。
   it.each([false, true])(
     'does not count an already cancelled batch (sequential=%s)',
     async (sequential) => {
@@ -129,6 +146,9 @@ describe('hook execution ownership through real registry and runners', () => {
       ).toBe(true);
     },
   );
+  // 【補足】所有者に historyPromptId（履歴上のターン ID）がある場合、フック実行の開始/終了がライフサイクル記録として対になって出る
+  // （同じ executionId、同じ promptId、source: 'user'）。チャット記録サービスにも 2 件記録される。
+  // サブエージェント（agentId: 'A'）が所有者の場合はライフサイクル記録を出さず、記録件数も増えないことを確認する。
   it('pairs safe lifecycle records under immutable history turn ownership', async () => {
     const r = await runtime();
     const recordUiTelemetryEvent = vi.fn();
@@ -164,6 +184,9 @@ describe('hook execution ownership through real registry and runners', () => {
     expect(recordUiTelemetryEvent).toHaveBeenCalledTimes(2);
   });
 
+  // 【補足】AsyncLocalStorage により、並行して走る 3 つの発火（A・B・所有者なし）がそれぞれ自分のエージェントのフックと
+  // agent_id を持つことを確認する。入れ子で C を実行した後は親の所有者 a に戻り、外側では所有者が無くなる。
+  // フック入力に内部情報（runtimeId や owner）が漏れないことも確認する。
   it('keeps concurrent and nested owners separate and restores the parent', async () => {
     const r = await runtime();
     for (const id of ['A', 'B', 'C']) r.register(id);
@@ -202,6 +225,8 @@ describe('hook execution ownership through real registry and runners', () => {
     }
   });
 
+  // 【補足】SubagentStart / SubagentStop は、発火した側（ここではエージェント A）ではなく、対象のエージェント（B）の
+  // フックと agent_id で実行される。進捗メッセージの agentId もすべて B になる。
   it('uses the lifecycle target even when the parent or another agent emits it', async () => {
     const r = await runtime();
     r.register('A');
@@ -234,6 +259,8 @@ describe('hook execution ownership through real registry and runners', () => {
     expect(r.progress.every((event) => event.agentId === 'B')).toBe(true);
   });
 
+  // 【補足】別のランタイム（別の HookSystem）で捕捉した所有者や、セッションが切り替わった後の古い所有者で発火すると、
+  // 'owner' を含むエラーで拒否され、グローバルフックもエージェントフックも一切実行されない。所有者なしの通常発火は動く。
   it('rejects foreign runtimes and old sessions without running global or local hooks', async () => {
     const a = await runtime();
     const b = await runtime();
@@ -256,6 +283,10 @@ describe('hook execution ownership through real registry and runners', () => {
     expect(a.events.map(({ label }) => label)).toEqual(['global']);
   });
 
+  // 【補足】エージェントフックの登録元が信頼されているか（isSourceTrusted）は発火のたびに再確認され、
+  // 信頼されていない間はそのエージェントのフックだけが実行されない（A は 3 回中 2 回、global は 3 回）。
+  // セッションフックは所有者のセッション（'session'）のものだけが継承され、別セッションのフック（throw する）は呼ばれない。
+  // MessageDisplay のようなエージェント文脈外のイベントでも、セッションフックが登録・実行されることを確認する。
   it('rechecks source trust and preserves session-only inheritance', async () => {
     const r = await runtime();
     let trusted = true;
@@ -308,6 +339,8 @@ describe('hook execution ownership through real registry and runners', () => {
     expect(callback).toHaveBeenCalledTimes(4);
   });
 
+  // 【補足】runOutsideAgentContext() の中で発火すると、フック所有者とエージェント文脈の両方が外れ、
+  // メインセッション扱い（global フックのみ、agent_id なし）で実行されることを確認する。
   it('clears both hook and agent context for main-session-owned notifications', async () => {
     const r = await runtime();
     r.register('A');
@@ -321,6 +354,7 @@ describe('hook execution ownership through real registry and runners', () => {
     );
   });
 
+  // 【補足】所有者が無い、runtimeId が空、agentId が空文字などの不正な所有者は assertHookExecutionOwner() で拒否される。
   it.each([
     undefined,
     { runtimeId: '', sessionId: 'session', agentId: null },

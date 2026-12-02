@@ -35,8 +35,8 @@ import { appEvents, AppEvent } from '../../utils/events.js';
 // - 対話モード: 設定ファイルを読み直してフックを再読み込みしてから、管理ダイアログ（'hooks'）を開く。
 // - 非対話 / ACP: 内部の listCommand で、設定済みのフックをイベント・マッチャーごとにテキスト一覧で返す。
 // フックの実行基盤はコアの HookSystem（packages/core/src/hooks/）。プロジェクト（.qwen/settings.json）の
-// フックは任意のコマンドを実行できるため、信頼済みフォルダーかつユーザーが承認した場合だけ読み込まれる
-// （packages/cli/src/config/hook-approvals.ts）。
+// フックは任意のコマンドを実行できるため、信頼済みフォルダーでのみ読み込まれ、承認ゲートが有効な場合
+// （config.isProjectHooksApprovalGated()）はユーザーの承認も必要になる（packages/cli/src/config/hook-approvals.ts）。
 // 【補足】listCommand は subCommands に登録されておらず、`/hooks list` というサブコマンドは存在しない
 // （非対話時の action から直接呼ばれるだけ）。
 

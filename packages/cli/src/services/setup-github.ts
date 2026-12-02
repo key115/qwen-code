@@ -11,7 +11,8 @@
 //   → 3. 最新リリースタグ取得 → 4. 全ワークフローを並列ダウンロード（サイズ上限・タイムアウト付き）
 //   → 5. .gitignore 更新 → 6. ワークフロー書き込み → 結果（SetupGithubResult）を返す。
 // 呼び出し元: packages/cli/src/ui/commands/setupGithubCommand.ts（TUI のスラッシュコマンド）、
-// packages/cli/src/serve/routes/workspace-setup-github.ts（デーモンの HTTP ルート。fileOps を差し替える）。
+// packages/cli/src/serve/routes/workspace-setup-github.ts（デーモンの HTTP ルート。fileOps を差し替える）、
+// packages/cli/src/serve/acp-http/dispatch.ts（ACP over HTTP からの呼び出し）。
 // 失敗は SetupGithubError（code と HTTP ステータス相当の status を持つ）で表し、HTTP 応答に変換しやすくしている。
 
 import { promises as fsp } from 'node:fs';

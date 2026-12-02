@@ -28,6 +28,16 @@ import {
   validateGoalPauseReason,
 } from './goal-protocol.js';
 
+// 【補足】このファイルの役割: packages/core/src/goals/goal-protocol.ts の「理由（reason）文字列」関連の単体テスト。
+// ゴールが一時停止・上限到達したときに保存/表示される理由文の生成関数（ビルダー）と検証関数を対象とする:
+//   - 一時停止理由: 共通定数、上限文字数（GOAL_PAUSE_REASON_MAX_CHARACTERS）での切り詰めと検証の一致、空文字の拒否、
+//     ヘッドレス（非対話）実行向けの文にスラッシュコマンドを含めないこと
+//   - 旧形式の証拠上限理由: 説明文だけのレコードから上限の種類（limitKind）を逆引きできること
+//   - 予算（トークン数・ターン数・稼働時間）の上限理由: 単数/複数形と時間の単位の整形
+// 理由文はデーモンや ACP の制御経路でも同じ検証関数で受け付けるため、生成側と検証側の食い違いを防ぐ目的がある。
+
+// 【補足】文字列のコードポイント数を数えるヘルパー。スプレッド構文 `[...value]` は文字列をコードポイント単位で
+// 分割するため、絵文字のようなサロゲートペア（UTF-16 で 2 単位）も 1 文字として数えられる（value.length は UTF-16 単位数）。
 const codePoints = (value: string) => [...value].length;
 
 describe('goal pause reasons', () => {
@@ -41,6 +51,7 @@ describe('goal pause reasons', () => {
   // 両方の処理を確認するのはここだけです。どちらかで1文字ずれると、
   // リポジトリ内のホストが書いた理由をデーモンと ACP の制御経路が拒否し、
   // 有効な理由について2つの処理が食い違います。
+  // 【補足】共有定数として定義された一時停止理由がすべて検証を通る（null＝エラーなし）こと。
   it('accepts every shared constant', () => {
     for (const reason of [
       GOAL_PAUSE_REASON_USER_INTERRUPT,
@@ -56,6 +67,7 @@ describe('goal pause reasons', () => {
     }
   });
 
+  // 【補足】境界値テスト: ちょうど上限文字数は許可、1 文字超過で所定のエラーメッセージを返すこと。
   it('accepts exactly the bound and rejects one code point past it', () => {
     expect(
       validateGoalPauseReason('x'.repeat(GOAL_PAUSE_REASON_MAX_CHARACTERS)),
@@ -80,6 +92,7 @@ describe('goal pause reasons', () => {
     expect(validateGoalPauseReason(emoji)).toBeNull();
   });
 
+  // 【補足】空文字や空白だけの理由は拒否されること。
   it('rejects an empty or blank reason', () => {
     expect(validateGoalPauseReason('')).toBe(
       'Goal pause reason must not be empty',
@@ -89,6 +102,7 @@ describe('goal pause reasons', () => {
     );
   });
 
+  // 【補足】詳細（エラー内容など）が 5,000 文字あっても、各ビルダーはちょうど上限文字数に切り詰め、検証を通る理由文を作ること。
   it('builds reasons the validator accepts, however long the detail', () => {
     for (const built of [
       goalPauseReasonForFailure('x'.repeat(5_000)),
@@ -100,6 +114,7 @@ describe('goal pause reasons', () => {
     }
   });
 
+  // 【補足】詳細が空白だけなら、詳細を含まない定型文にフォールバックすること（対話モード向けは /goal resume を案内する）。
   it('falls back to a detail-free sentence when given none', () => {
     expect(goalPauseReasonForFailure('   ')).toBe(
       'The Goal turn could not finish. Run /goal resume to continue.',
@@ -133,12 +148,15 @@ describe('goal pause reasons', () => {
     ).toContain('the model stream broke');
   });
 
+  // 【補足】実行予算による停止理由には、どの予算（wall-time＝経過時間、tool-calls＝ツール呼び出し数）に達したかを含めること。
   it('names the budget that tripped', () => {
     expect(goalPauseReasonForRunBudget('wall-time')).toContain('wall-time');
     expect(goalPauseReasonForRunBudget('tool-calls')).toContain('tool-calls');
   });
 });
 
+// 【補足】旧形式レコードとの互換性: 証拠カタログ枯渇やチェックポイント要求過大で止まったレコードを、
+// 理由の説明文だけから上限の種類（'evidence_catalog' / 'checkpoint_request'）に逆引きできること。
 describe('legacy evidence limit reasons', () => {
   it('recognises a record an earlier build stopped by its reason alone', () => {
     // Records written before `limitKind` existed carry only the prose, and
@@ -156,12 +174,16 @@ describe('legacy evidence limit reasons', () => {
     expect(goalLimitKindForReason('anything else')).toBeUndefined();
   });
 
+  // 【補足】isGoalLimitKind は型ガード（値が GoalLimitKind 型かを判定し、true なら型を絞り込む関数）。
+  // 旧来の 2 種類が引き続き有効な種類として認識されること。
   it('keeps the legacy limit kinds valid', () => {
     expect(isGoalLimitKind('evidence_catalog')).toBe(true);
     expect(isGoalLimitKind('checkpoint_request')).toBe(true);
   });
 });
 
+// 【補足】ゴールの予算（トークン数・ターン数・稼働時間）に達したときの理由文の整形。
+// 単数/複数形の切り替えと、1 分未満は秒（四捨五入し最小 1 秒。500ms は 1 秒）、それ以上は分で表すことを確認する。
 describe('Goal cadence budget reasons', () => {
   it('formats singular and plural token budgets', () => {
     expect(goalTokenBudgetReason(1)).toContain('(1 token)');

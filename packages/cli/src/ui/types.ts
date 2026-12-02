@@ -11,7 +11,7 @@
 // - 履歴の追加・更新: packages/cli/src/ui/hooks/useHistoryManager.ts、use-llm-stream.ts など
 // - 描画: packages/cli/src/ui/components/HistoryItemDisplay.tsx が type ごとにコンポーネントを振り分ける
 // - スラッシュコマンドの結果型（SlashCommandProcessorResult）や確認ダイアログの要求型も定義する
-// ui/ 配下の 280 以上のファイルから import される基盤的なファイル。
+// ui/ 配下の 200 以上のファイル（テスト含む）から import される基盤的なファイル。
 // 【補足】TypeScript の `enum X { A = 'a' }` は文字列列挙型で、実行時にもオブジェクトとして存在する
 // （Java の enum に近いが、メソッドは持てない）。`type A = B & { … }` は交差型で、B のプロパティに
 // 追加のプロパティを合成する（Java の継承に近い使い方）。
@@ -549,7 +549,7 @@ export type HistoryItemToolGroup = HistoryItemBase & {
    * ライブの保留中コピーと確定済みコピーの両方に付けられる。これにより、1 つのバッチが一時的に二重描画
    * されても識別子で 1 つにまとめられる。callId では決してまとめない（無関係なバッチ間で衝突するため）。
    * マウントごとに一意なので、チェックポイントに永続化された ID が新しく発行された ID と一致することはない。
-   * アダプターが作ったグループは ID を持たない。どちらも（ID が一致しないので）まとめられることはない。
+   * アダプターが作ったグループは ID を持たない。どちらもまとめられることはない。
    */
   batchId?: string;
 };
@@ -1138,7 +1138,7 @@ export const isHistoryItemVisibleAfterRestore = (
 // 日本語
 // 内部コマンドの結果通知に使うメッセージ型。HistoryItem の型の一部。
 // 【補足】値の文字列は対応する HistoryItem の `type` と同じ（例: MessageType.INFO = 'info'）。
-// スラッシュコマンドが context.ui.addItem({ type: MessageType.INFO, text }) のように使う。
+// スラッシュコマンドが context.ui.addItem({ type: MessageType.INFO, text }, Date.now()) のように使う。
 export enum MessageType {
   INFO = 'info',
   SUCCESS = 'success',
@@ -1172,7 +1172,7 @@ export enum MessageType {
   VISION_NOTICE = 'vision_notice',
 }
 
-// 【補足】Insight の進捗。stage は現在の段階名、progress は進捗率（0〜100 または 0〜1【推測】）。
+// 【補足】Insight の進捗。stage は現在の段階名、progress は進捗率（0〜100 の百分率。InsightProgressMessage.tsx が /100 して進捗バーの長さに使う）。
 export interface InsightProgressProps {
   stage: string;
   progress: number;

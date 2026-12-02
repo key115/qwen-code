@@ -376,7 +376,7 @@ function canUseLedgerDelta(
 }
 
 // 【補足】`/stats` 用データを読み込んで組み立てる（StatsDialog.tsx から呼ばれる）。
-// 引数: range は期間（'all' / 'month' / 'week' / 'today' など）、currentSession は現在実行中の
+// 引数: range は期間（'today' / 'week' / 'month' / 'all'）、currentSession は現在実行中の
 // セッションのサマリ（まだディスクに書かれていない分を含めるため）、projectRoot は対象プロジェクト。
 // 手順:
 // 1. 永続化済みの利用履歴を読み込み、現在のセッションを重複排除しつつ合流させる
@@ -627,8 +627,9 @@ export async function loadStatsData(
       // Model-bearing records need complete ledger coverage. Without them,
       // missing keys may be ordinary zero-request days, and there is no
       // replayed record basis to mix with the ledger.
-      // モデル利用を含む記録には、台帳による完全なカバーが必要。それが無いと、欠けているキーが
-      // 単にリクエスト 0 件の日なのか判別できず、台帳と混ぜるための再生済み記録の根拠も無い。
+      // モデル利用を含む記録は、台帳で完全にカバーされている必要がある。そうした記録が無い場合、
+      // 台帳に欠けているキーは単なるリクエスト 0 件の日であり得るし、台帳と混ぜるべき再生済み記録の
+      // 根拠も無い（ので台帳だけで扱ってよい）。
       // 【補足】上の if で両期間とも台帳で置換できた場合だけトークン系を台帳値にし、そうでなければ
       // 記録ベースの集計のまま比較する（今期間と前期間で基準を混在させない）。
       delta = computeDelta(currentDeltaReport, previousReport);

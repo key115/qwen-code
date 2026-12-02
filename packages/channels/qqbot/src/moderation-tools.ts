@@ -8,8 +8,26 @@
  * gates behind an invite-only allowlist: they are wired and callable, and
  * surface the platform's refusal instead of a silent no-op.
  *
+ * 日本語
+ * エージェントにクライアント MCP ツールとして公開する、QQ グループ管理ツール群。
+ *
+ * モデルはターン中にこれらのツールを自律的に呼び出す。チャットとの紐付けと資格情報はアダプターが担い、
+ * このモジュールはスキーマ、引数の検証、そして QQ のエラーコードからモデルが対処できるテキストへの
+ * 変換を担う。`reserved`（予約）と記したツールは、オープンプラットフォームが現在招待制の許可リストで
+ * 制限しているエンドポイントを呼ぶ: 配線済みで呼び出し可能であり、黙って何もしないのではなく
+ * プラットフォームの拒否をそのまま伝える。
+ *
  * @see https://bot.q.qq.com/wiki/develop/api-v2/server-inter/group/manage/
  */
+
+// 【補足】このファイルの役割: メッセージ撤回・ミュート・入会申請の審査・自動承認ストラテジー・
+// メンバーのキック・ブラックリストなど 18 個のグループ管理ツールを定義する。
+// 呼び出し元: packages/channels/qqbot/src/QQChannel.ts の registerModerationTools()。設定
+// moderationTools: true のときだけ buildModerationTools() の結果を bridge.registerChannelTool() で登録する。
+// 構造: 各ツールは ToolSpec（名前・説明・JSON Schema・build 関数・format 関数）として宣言的に定義され、
+// buildModerationTools() の共通ハンドラーが「未知引数の拒否 → チャット解決 → build で HTTP リクエスト組み立て
+// → deps.request（QQChannel.requestModerationApi → api.ts の requestQQApi）→ 結果整形」を行う。
+// 引数エラーは ToolInputError としてモデルに返し（isError: true）、モデルが自己修正できるようにしている。
 
 import type {
   ChannelLoopToolResult,
@@ -17,30 +35,40 @@ import type {
 } from '@qwen-code/channel-base';
 import type { QQApiMethod } from './api.js';
 
+// 【補足】API 呼び出し結果の判別可能なユニオン型。ok: false で status が 0 のときは
+// ネットワーク障害やタイムアウトなど、プラットフォームの応答が得られなかったことを表す
+// （QQChannel.requestModerationApi() の catch 節を参照）。
 export type ModerationApiResult =
   | { ok: true; status: number; data: unknown }
   | { ok: false; status: number; code?: number; message: string };
 
+// 【補足】ツールの操作対象チャット。isGroup が false なら C2C（1 対 1）チャット。
 export interface ModerationChat {
   chatId: string;
   isGroup: boolean;
 }
 
+// 【補足】ツールが QQChannel に依存する機能を注入するインターフェース（テストではモックに差し替える）。
 export interface ModerationToolDeps {
   /**
    * Chat the turn in progress is about. The channel resolves this from the
    * current turn's envelope, not from the session's routed target: one session
    * can serve many chats under a shared `sessionScope`.
+   *
+   * 日本語
+   * 進行中のターンが対象としているチャット。チャネルはこれをセッションのルーティング先からではなく、
+   * 現在のターンのエンベロープから解決する: 共有の `sessionScope` では 1 つのセッションが多数のチャットを扱い得るため。
    */
   resolveChat(sessionId: string): ModerationChat | undefined;
-  /** True when the channel is configured not to resolve targets by member. */
+  /** True when the channel is configured not to resolve targets by member. （チャネルがメンバー指定で対象を解決しない設定のとき true。moderationRecallWindowMs が 0 の場合） */
   memberRecallDisabled: boolean;
-  /** Member whose turn is in progress, when the turn came from a member. */
+  /** Member whose turn is in progress, when the turn came from a member. （ターンがメンバーから来た場合、そのターンを発したメンバー） */
   currentSenderId(sessionId: string): string | undefined;
-  /** Newest still-tracked message from a member in the chat. */
+  /** Newest still-tracked message from a member in the chat. （チャット内でまだ追跡しているそのメンバーの最新メッセージ ID） */
   recentMemberMessage(chatId: string, senderId: string): string | undefined;
-  /** Forget a message that was just recalled, so a later call resolves the previous one. */
+  /** Forget a message that was just recalled, so a later call resolves the previous one. （撤回したばかりのメッセージを忘れ、後の呼び出しがその 1 つ前のメッセージに解決されるようにする） */
   dropRecentMessage(chatId: string, messageId: string): void;
+  // 【補足】QQ REST API を呼ぶ。HTTP エラーも例外ではなく ModerationApiResult として返る。
   request(input: {
     method: QQApiMethod;
     path: string;
@@ -49,33 +77,37 @@ export interface ModerationToolDeps {
   log(message: string): void;
 }
 
-/** The message a recall request resolved to, for logging and the model-visible echo. */
+/** The message a recall request resolved to, for logging and the model-visible echo. （撤回リクエストが解決した対象メッセージ。ログとモデルに見せる結果の表示に使う） */
 interface RecallTarget {
   chatId: string;
   messageId: string;
-  /** Which argument resolved the target. */
+  /** Which argument resolved the target. （どの引数で対象が決まったか） */
   source: 'message_id' | 'member_openid';
 }
 
+// 【補足】ToolSpec.build() が返す HTTP リクエストの記述（メソッド・パス・ボディ）と付随情報。
 interface ToolRequest {
   method: QQApiMethod;
   path: string;
   body?: Record<string, unknown>;
-  /** Only recall resolves a concrete message; the other tools carry no target. */
+  /** Only recall resolves a concrete message; the other tools carry no target. （具体的なメッセージに解決するのは撤回だけ。他のツールは target を持たない） */
   target?: RecallTarget;
-  /** Model-visible subject of a call that names members directly (mute). */
+  /** Model-visible subject of a call that names members directly (mute). （メンバーを直接指定する呼び出し（ミュート等）の、モデルに見せる対象の要約） */
   summary?: string;
 }
 
+// 【補足】ツール 1 つ分の宣言的な仕様。build() は引数を検証して ToolRequest を作り（不正なら
+// ToolInputError を投げる）、format() は成功時のレスポンスをモデル向けの文字列に整形する（省略時は JSON 文字列化）。
+// `format?(...)` の `?` はメソッドが省略可能であることを示す。
 interface ToolSpec {
   name: string;
   description: string;
   inputSchema: Record<string, unknown>;
-  /** Group-scoped endpoints reject direct-message sessions. */
+  /** Group-scoped endpoints reject direct-message sessions. （グループ単位のエンドポイントはダイレクトメッセージのセッションを拒否する） */
   groupOnly?: boolean;
-  /** Bot-scoped endpoints (join-approval strategies) need no chat binding. */
+  /** Bot-scoped endpoints (join-approval strategies) need no chat binding. （Bot 単位のエンドポイント（入会自動承認ストラテジー）はチャットの紐付けを必要としない） */
   botLevel?: boolean;
-  /** The platform's 40062003 answer may name the target-member rule. */
+  /** The platform's 40062003 answer may name the target-member rule. （プラットフォームの 40062003 応答が、対象メンバーに関するルールを示し得る） */
   memberTarget?: boolean;
   build(
     args: Record<string, unknown>,
@@ -90,12 +122,14 @@ interface ToolSpec {
   ): string;
 }
 
+// 【補足】ツール説明文に付け足す共通の注意書き。モデルが「管理者権限が必要」「予約 API で失敗し得る」
+// ことを事前に知り、失敗を成功と誤解しないようにするためのもの。
 const ADMIN_NOTE =
   'Requires the bot to be a group admin; the platform refuses otherwise.';
 const RESERVED_NOTE =
   'Reserved interface: this endpoint is currently invite-only on the QQ open platform (error 11253 unless the bot app is allowlisted), so report the platform answer instead of assuming success.';
 
-/** `groupPath` needs the chat bound to the session. */
+/** `groupPath` needs the chat bound to the session. （`groupPath` にはセッションに紐付いたチャットが必要） */
 function requireGroup(chat: ModerationChat | undefined): ModerationChat {
   if (!chat || !chat.isGroup) {
     throw new ToolInputError(
@@ -105,7 +139,8 @@ function requireGroup(chat: ModerationChat | undefined): ModerationChat {
   return chat;
 }
 
-/** The handler rejects a missing binding first; this narrows the type for tools that require one. */
+/** The handler rejects a missing binding first; this narrows the type for tools that require one. （紐付けが無い場合はハンドラーが先に拒否する。これは紐付けを必要とするツールのために型を絞り込む） */
+// 【補足】戻り値型を `ModerationChat`（undefined を含まない）にすることで、呼び出し側で undefined チェックが不要になる。
 function requireBoundChat(chat: ModerationChat | undefined): ModerationChat {
   if (!chat) {
     throw new ToolInputError(
@@ -115,6 +150,8 @@ function requireBoundChat(chat: ModerationChat | undefined): ModerationChat {
   return chat;
 }
 
+// 【補足】`/v2/groups/{group_openid}{suffix}` 形式のパスを作る。ID は encodeURIComponent でエスケープし、
+// パスインジェクション（'../' 等の混入）を防ぐ。strategyPath は Bot 単位のストラテジー用パス。
 function groupPath(chat: ModerationChat | undefined, suffix: string): string {
   const group = requireGroup(chat);
   return `/v2/groups/${encodePart(group.chatId)}${suffix}`;
@@ -124,6 +161,7 @@ function strategyPath(strategyId: string, suffix = ''): string {
   return `/v2/groups/join_approval_strategy/${encodePart(strategyId)}${suffix}`;
 }
 
+// 【補足】undefined でないパラメータだけをクエリ文字列（?cursor=...&limit=...）として付加する。
 function withQuery(
   path: string,
   params: Record<string, string | number | undefined>,
@@ -136,6 +174,10 @@ function withQuery(
   return serialized ? `${path}?${serialized}` : path;
 }
 
+// 【補足】qq_recall_message: グループ内のメッセージを撤回する。最も慎重に設計されたツールで、
+// 対象は message_id（明示）か member_openid（そのメンバーの最新の追跡中メッセージ）のどちらか必須。
+// 安全策: (1) 暗黙の対象なし、(2) メンバー指定はターンの送信者本人か送信者なしのターンのみ
+// （他メンバーが Bot の管理者権限で他人の発言を消せないように）、(3) C2C は非対応。
 const RECALL_TOOL: ToolSpec = {
   name: 'qq_recall_message',
   description:
@@ -159,6 +201,8 @@ const RECALL_TOOL: ToolSpec = {
     const bound = requireBoundChat(chat);
     // The platform recalls only the bot's own messages in a direct chat, and
     // this tool never recalls those, so every direct-chat call is unsupported.
+    // 日本語: ダイレクトチャットでプラットフォームが撤回できるのは Bot 自身のメッセージだけで、
+    // このツールはそれを決して撤回しないので、ダイレクトチャットでの呼び出しはすべて非対応とする。
     if (!bound.isGroup) {
       throw new ToolInputError(
         "qq_recall_message does not support direct chats: the platform only recalls the bot's own messages there, and this tool never recalls a message the bot sent.",
@@ -171,6 +215,8 @@ const RECALL_TOOL: ToolSpec = {
       // There is no implicit target: a call that names neither cannot say
       // which message it meant, and guessing would sooner or later destroy
       // the wrong one.
+      // 日本語: 暗黙の対象は存在しない: どちらも指定しない呼び出しはどのメッセージのことか示せず、
+      // 推測すれば遅かれ早かれ間違ったメッセージを消してしまう。
       if (!member) {
         throw new ToolInputError(
           "qq_recall_message needs a target: pass member_openid to recall that member's most recent message the channel still remembers, or message_id for an explicit platform message id (the channel does not make message ids visible, so that id must come from the operator or the channel logs). There is no implicit target.",
@@ -179,6 +225,9 @@ const RECALL_TOOL: ToolSpec = {
       // A group member must not censor another member's message through the
       // bot's admin token: a member-targeted recall is only allowed for the
       // turn's own sender, or on a turn that has no member sender.
+      // 日本語: グループのメンバーが、Bot の管理者トークンを通じて別のメンバーのメッセージを
+      // 検閲できてはならない: メンバー指定の撤回は、ターンの送信者本人の場合か、メンバーの送信者が
+      // いないターン（運用者起点など）の場合にのみ許可する。
       const requester = deps.currentSenderId(sessionId);
       if (requester !== undefined && requester !== member) {
         throw new ToolInputError(
@@ -213,6 +262,7 @@ const RECALL_TOOL: ToolSpec = {
       : `Message recalled (${target.messageId}).`,
 };
 
+// 【補足】以下 GROUP_INFO / BOT_STATE は引数なしの参照系ツール（予約 API）。
 const GROUP_INFO_TOOL: ToolSpec = {
   name: 'qq_get_group_info',
   description: `Get the current QQ group profile: name, description, category, tags and member count. ${RESERVED_NOTE}`,
@@ -235,6 +285,7 @@ const BOT_STATE_TOOL: ToolSpec = {
   }),
 };
 
+// 【補足】入会申請の一覧（ページング: cursor と limit）と、その承認／拒否（REVIEW_JOIN_REQUEST）。
 const LIST_JOIN_REQUESTS_TOOL: ToolSpec = {
   name: 'qq_list_join_requests',
   description: `List pending join requests for the current QQ group, newest first. ${ADMIN_NOTE}`,
@@ -297,6 +348,7 @@ const REVIEW_JOIN_REQUEST_TOOL: ToolSpec = {
   },
   groupOnly: true,
   build(args, _deps, chat) {
+    // 【補足】必須の op だけでボディを作り、任意項目は指定された場合のみ追加する。
     const body: Record<string, unknown> = {
       op: readEnum(args, 'op', ['approve', 'decline']),
     };
@@ -320,6 +372,8 @@ const REVIEW_JOIN_REQUEST_TOOL: ToolSpec = {
   format: (data) => `Join request handled. ${stringify(data)}`,
 };
 
+// 【補足】ミュート状態の参照（GET_MUTE_STATUS）と設定（SET_MUTE）。SET_MUTE は単一メンバー形式
+// （member_openid + op）と一括形式（members 配列、最大 20 件）の両方を受け付ける（readMembers 参照）。
 const GET_MUTE_STATUS_TOOL: ToolSpec = {
   name: 'qq_get_mute_status',
   description: `Query the current QQ group mute state: the group-wide mute rule and every member-level mute still in effect. ${ADMIN_NOTE}`,
@@ -397,6 +451,9 @@ const SET_MUTE_TOOL: ToolSpec = {
     `Mute state updated (${request.summary ?? 'no member'}).`,
 };
 
+// 【補足】ここから 6 つは Bot 単位（botLevel: true）の「入会自動承認ストラテジー」系ツール。
+// ストラテジーは対象グループとホワイトリストの QQ 番号を持ち、実行するとホワイトリストに該当する
+// 入会申請を自動承認する。グループに紐付かないため、C2C セッションからでも呼べる。
 const LIST_STRATEGIES_TOOL: ToolSpec = {
   name: 'qq_list_join_approval_strategies',
   description:
@@ -466,6 +523,7 @@ const CREATE_STRATEGY_TOOL: ToolSpec = {
   build(args) {
     const openids = readStringArray(args, 'group_openids');
     const groupIds = readStringArray(args, 'group_ids');
+    // 【補足】「両方 undefined」または「両方指定」のときに真になる、排他的指定（XOR）のチェック。
     if ((openids === undefined) === (groupIds === undefined)) {
       throw new ToolInputError(
         'Pass exactly one of group_openids or group_ids.',
@@ -621,6 +679,7 @@ const SET_WHITELIST_TOOL: ToolSpec = {
   format: (data) => `Whitelist updated. ${stringify(data)}`,
 };
 
+// 【補足】ここから メンバー一覧・メンバー詳細・キック・ブラックリスト系（いずれも予約 API）。
 const LIST_MEMBERS_TOOL: ToolSpec = {
   name: 'qq_list_group_members',
   description: `List group members, up to 30 per page. ${RESERVED_NOTE}`,
@@ -695,12 +754,15 @@ const KICK_TOOL: ToolSpec = {
     const bulk = readStringArray(args, 'member_openids');
     // Reject ambiguity instead of ranking it: silently dropping a named
     // member would remove someone other than what the model asked for.
+    // 日本語: 曖昧な指定は優先順位を付けずに拒否する: 指定されたメンバーを黙って捨てると、
+    // モデルが求めたのとは別の人を退出させてしまう。
     if (single !== undefined && bulk !== undefined && bulk.length > 0) {
       throw new ToolInputError(
         'Pass either member_openid or member_openids, not both.',
       );
     }
     // An empty bulk array is absence, so a supplied member_openid still resolves.
+    // 日本語: 空の一括配列は「指定なし」とみなすので、指定された member_openid は引き続き使われる。
     const memberOpenids =
       bulk !== undefined && bulk.length > 0 ? bulk : single ? [single] : [];
     if (memberOpenids.length === 0) {
@@ -788,6 +850,7 @@ const UPDATE_BLACKLIST_TOOL: ToolSpec = {
   format: (data) => `Platform response: ${stringify(data)}`,
 };
 
+// 【補足】公開するツールの一覧（この順序で登録される）。
 const TOOL_SPECS: ToolSpec[] = [
   RECALL_TOOL,
   GROUP_INFO_TOOL,
@@ -809,6 +872,13 @@ const TOOL_SPECS: ToolSpec[] = [
   UPDATE_BLACKLIST_TOOL,
 ];
 
+// 【補足】TOOL_SPECS から ChannelToolDefinition（名前・説明・スキーマ・ハンドラー）の配列を作る。
+// ハンドラーは全ツール共通で、次の順に処理する:
+//  1. スキーマに無い引数名があれば拒否
+//  2. チャットを解決（Bot 単位ツール以外はチャット必須、groupOnly はグループ必須）
+//  3. spec.build() で引数検証と HTTP リクエスト組み立て
+//  4. deps.request() で API 呼び出し。失敗時は describeFailure() でモデル向けの説明に変換
+//  5. 撤回なら追跡中メッセージから対象を削除し、format() で結果を整形して返す
 export function buildModerationTools(
   deps: ModerationToolDeps,
 ): ChannelToolDefinition[] {
@@ -828,6 +898,11 @@ export function buildModerationTools(
       // to the model and a renamed key must not be dropped silently: dropping
       // it would run something other than what the model named (a kick without
       // the blacklist, a mute that never happens). Reject it instead.
+      //
+      // 日本語
+      // スキーマは additionalProperties: false を宣言しているが、それはモデルへの助言にすぎず、
+      // 名前を変えたキーを黙って捨ててはならない: 捨てると、モデルが指定したのとは違う操作が実行される
+      // （ブラックリスト登録なしのキック、実行されないミュートなど）。代わりに拒否する。
       const accepted = Object.keys(
         (spec.inputSchema['properties'] ?? {}) as Record<string, unknown>,
       );
@@ -867,6 +942,11 @@ export function buildModerationTools(
           // No platform verdict: the DELETE may or may not have landed, but
           // the id is unusable either way. Leave the entry only on a
           // platform-reported failure, where retrying the same target is safe.
+          //
+          // 日本語
+          // プラットフォームの判定が無い（status 0 = 通信失敗）: DELETE が届いたかどうかは分からないが、
+          // どちらにしてもその ID はもう使えない。エントリを残すのは、プラットフォームが失敗を報告した場合
+          // （同じ対象へのリトライが安全な場合）だけにする。
           deps.dropRecentMessage(
             request.target.chatId,
             request.target.messageId,
@@ -886,8 +966,12 @@ export function buildModerationTools(
       if (request.target !== undefined) {
         // A successful recall destroys the target, so a repeat member-targeted
         // call must resolve the previous message rather than this one.
+        // 日本語: 撤回に成功すると対象は消えるので、メンバー指定の撤回を繰り返したときは
+        // このメッセージではなく、その 1 つ前のメッセージに解決されなければならない。
         deps.dropRecentMessage(request.target.chatId, request.target.messageId);
       }
+      // 【補足】`spec.format?.(...)` はオプショナル呼び出し。format が未定義なら呼ばずに undefined となり、
+      // `??` で JSON 文字列化にフォールバックする。
       const formatted =
         spec.format?.(result.data, request.target, request) ??
         stringify(result.data);
@@ -896,16 +980,27 @@ export function buildModerationTools(
   }));
 }
 
-/** Argument errors are reported to the model, not thrown at the bridge. */
+/** Argument errors are reported to the model, not thrown at the bridge. （引数エラーはブリッジに投げずにモデルへ報告する） */
+// 【補足】class 宣言は巻き上げ（hoisting）されないが、ここで使うのは関数呼び出し時（実行時）なので、
+// ファイル後方での宣言でも問題ない。
 class ToolInputError extends Error {}
 
-/** Join accepted argument names for the unrecognized-key error. */
+/** Join accepted argument names for the unrecognized-key error. （未知キーのエラー用に、受け付ける引数名を "a, b and c" の形に連結する） */
 function listArgs(keys: string[]): string {
   if (keys.length === 0) return 'no arguments';
   if (keys.length === 1) return keys[0]!;
   return `${keys.slice(0, -1).join(', ')} and ${keys[keys.length - 1]}`;
 }
 
+// 【補足】API の失敗を、モデルが次の行動を決められる説明文に変換する。既知のエラーコード:
+//  - 11253: 許可リスト制の API（予約インターフェース）
+//  - 40062003: 権限不足（Bot が管理者でない／対象が一般メンバーでない）
+//  - 40064004: もう撤回できない（期限切れ等）
+//  - 50065001: 撤回失敗（同じ message_id でリトライしてよい）
+//  - 40061001: パラメータ不正
+// status 0（通信未完了）の撤回では、member 指定でなく message_id でリトライするよう促す
+// （その間に新しいメッセージが来ると別のメッセージが対象になり得るため【推測】）。
+// `Extract<Union, {ok:false}>` はユニオン型から ok: false の分岐だけを取り出すユーティリティ型。
 function describeFailure(
   spec: ToolSpec,
   result: Extract<ModerationApiResult, { ok: false }>,
@@ -930,6 +1025,7 @@ function describeFailure(
   }
 }
 
+// 【補足】ミュート API に送る 1 メンバー分のエントリ（op: add=ミュート、update=期限変更、del=解除）。
 interface MemberEntry {
   op: 'add' | 'update' | 'del';
   member_openid: string;
@@ -941,6 +1037,8 @@ function readMembers(args: Record<string, unknown>): MemberEntry[] {
   // A present-but-wrong-typed `members` must not fall through to the
   // single-member form: that would act on a different member than the one the
   // model named.
+  // 日本語: 存在するが型が違う `members` を単一メンバー形式にフォールスルーさせてはならない:
+  // それではモデルが指定したのとは別のメンバーに作用してしまう。
   if (bulk !== undefined && bulk !== null && !Array.isArray(bulk)) {
     throw new ToolInputError('members must be an array of objects.');
   }
@@ -968,6 +1066,8 @@ function readMembers(args: Record<string, unknown>): MemberEntry[] {
   if (!single) return [];
   // The single-member form requires the operation: defaulting a missing op to
   // the destructive 'add' would mute a member the model meant to unmute.
+  // 日本語: 単一メンバー形式では操作（op）が必須: op 欠落を破壊的な 'add' にデフォルトすると、
+  // モデルがミュート解除するつもりだったメンバーをミュートしてしまう。
   const op = readEnum(args, 'op', ['add', 'update', 'del']);
   const expireAt = readOptionalExpiry(args, 'mute_expire_at');
   return [
@@ -979,6 +1079,7 @@ function readMembers(args: Record<string, unknown>): MemberEntry[] {
   ];
 }
 
+// 【補足】ストラテジー更新の group_action（対象グループの追加／削除）を検証して正規化する。
 function readGroupAction(
   args: Record<string, unknown>,
 ): Record<string, unknown> | undefined {
@@ -1008,6 +1109,13 @@ function readGroupAction(
  * QQ group numbers go over the wire as uint64, which JSON carries as a number.
  * Capping the digit count keeps the value inside Number.MAX_SAFE_INTEGER so the
  * conversion cannot silently round a group number to a different group.
+ *
+ * 日本語
+ * QQ のグループ番号は通信上 uint64 として送られ、JSON では数値で運ばれる。桁数を制限して値を
+ * Number.MAX_SAFE_INTEGER（2^53-1、約 9×10^15）以内に収めることで、変換がグループ番号を黙って
+ * 丸めて別のグループを指してしまうことを防ぐ。
+ * 【補足】JavaScript の number は IEEE 754 倍精度浮動小数点で、Java の long のような 64 ビット整数を
+ * 正確に表せないため、15 桁までに制限している。
  */
 function toGroupNumber(value: string): number {
   if (!/^\d{1,15}$/.test(value)) {
@@ -1016,7 +1124,7 @@ function toGroupNumber(value: string): number {
   return Number(value);
 }
 
-/** Whitelist entries are documented as strings to avoid precision loss. */
+/** Whitelist entries are documented as strings to avoid precision loss. （ホワイトリストのエントリは精度の欠落を避けるため文字列で送ると文書化されている） */
 function toQqNumber(value: string): string {
   if (!/^\d{1,20}$/.test(value)) {
     throw new ToolInputError(`${value} is not a QQ number.`);
@@ -1024,6 +1132,9 @@ function toQqNumber(value: string): string {
   return value;
 }
 
+// 【補足】以下 read* は、モデルから来た unknown 型の引数を型安全に読み出すバリデーターの群。
+// 型が違えば ToolInputError を投げ、任意項目が無ければ undefined を返す。文字列は前後の空白を除去し、
+// 空文字列は「未指定」とみなす。
 function readString(args: Record<string, unknown>, key: string): string {
   const value = readOptionalString(args, key);
   if (value === undefined) {
@@ -1048,6 +1159,10 @@ function readOptionalString(
  * Read `mute_expire_at`: an explicit empty string is meaningful ("lift the
  * mute now" for op=del), so it must reach the platform instead of being
  * collapsed into an omitted field.
+ *
+ * 日本語
+ * `mute_expire_at` を読む: 明示的な空文字列には意味がある（op=del で「今すぐミュートを解除」）ので、
+ * 省略されたフィールドとして潰さずに、そのままプラットフォームに届けなければならない。
  */
 function readOptionalExpiry(
   args: Record<string, unknown>,
@@ -1098,7 +1213,7 @@ function readOptionalInteger(
   return value;
 }
 
-/** Page sizes the platform caps; rejecting them here saves a round trip. */
+/** Page sizes the platform caps; rejecting them here saves a round trip. （プラットフォームが上限を設けているページサイズ。ここで拒否すれば往復通信を 1 回省ける） */
 function readPageSize(
   args: Record<string, unknown>,
   key: string,
@@ -1122,6 +1237,7 @@ function assertMaxEntries(
   }
 }
 
+// 【補足】`[...value].length` はコードポイント単位の文字数（サロゲートペアを 1 文字と数える）。
 function assertMaxChars(
   value: string | undefined,
   max: number,
@@ -1132,6 +1248,8 @@ function assertMaxChars(
   }
 }
 
+// 【補足】ジェネリクス `<T extends string>` により、allowed に渡した文字列リテラルのユニオン型
+// （例: 'add' | 'del'）が戻り値の型になる。`as T` は includes() で検証済みなので安全なキャスト。
 function readEnum<T extends string>(
   args: Record<string, unknown>,
   key: string,
@@ -1161,6 +1279,7 @@ function encodePart(value: string): string {
   return encodeURIComponent(value);
 }
 
+// 【補足】レスポンスをモデルに見せる文字列に変換する。循環参照等で JSON.stringify が失敗したら String() に頼る。
 function stringify(data: unknown): string {
   if (data === undefined) return '{}';
   if (typeof data === 'string') return data;

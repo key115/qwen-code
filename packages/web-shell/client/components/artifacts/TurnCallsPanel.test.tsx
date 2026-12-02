@@ -12,6 +12,22 @@ import {
 import { I18nProvider } from '../../i18n';
 import { WEB_SHELL_TURN_INDEX_PAGE_SIZE } from '../../constants/sessions';
 
+// 【補足】このファイルの役割: TurnCallsPanel.tsx（1 ターン内のツール呼び出し一覧パネル）のテスト。
+// - collectTurnCallRows（純粋関数）: トランスクリプトのブロック列から、指定ターンのツール呼び出し行を親子の深さ付きで抜き出す規則
+// - パネル描画: 呼び出しの表示名・所要時間・状態・展開時の引数/結果の整形（JSON・シェル出力・差分）・絞り込み・ファイル/エージェントを開く操作
+// - ライブ（useTranscriptBlocks）と保存済み履歴（client.getSessionToolCalls → loadTurnCalls.ts）の使い分けとマージ、
+//   ターン選択（プロンプト選択ドロップダウン）、ターンインデックス（getSessionTurnIndexPage）による prompt/record の解決
+// - 非同期の競合: ターンやセッションを切り替えた後に届いた古い応答を捨てること
+// 用語: turnId はトランスクリプト上のユーザーブロック ID、recordId は daemon に保存されたターン記録の ID、
+// promptId はプロンプト送信単位の ID。ライブ表示中と保存後とで ID が変わるため、複数の ID で同じターンを追跡する。
+
+// 【補足】vi.hoisted() で作った共有状態。vi.mock() のファクトリ（import より先に実行）から参照でき、各テストで書き換えて条件を作る。
+// - transcript.blocks: useTranscriptBlocks() が返すライブのブロック列
+// - connection: 接続中のセッション ID とワークスペース cwd
+// - client: daemon クライアント（ターンインデックス・会話ログのページ・保存済みツール呼び出しの取得）のモック
+// - loadCalls: loadTurnCalls のモック（既定では本物の実装に委譲する）
+// - prompt.status: 現在のプロンプトの状態（idle / streaming / waiting）
+// - navigation / navigationStore: ターンナビゲーション状態（インデックスのページ、ターンの位置、送信直後の暫定ターン）とその操作
 const {
   transcript,
   connection,
@@ -62,11 +78,15 @@ const {
   },
 }));
 
+// 【補足】loadTurnCalls だけをモック関数に差し替え、それ以外の export は本物を使う（importOriginal で元のモジュールを取得）。
 vi.mock('./loadTurnCalls', async (importOriginal) => ({
   ...(await importOriginal<typeof import('./loadTurnCalls')>()),
   loadTurnCalls: loadCalls,
 }));
 
+// 【補足】daemon 接続用の React フックを差し替える。useTurnNavigationState は navigationStore.listeners に再描画関数を登録し、
+// テスト側からリスナーを呼ぶとコンポーネントが再描画される（ストア購読の簡易版）。
+// totalTurns は、インデックスのページに含まれる最大 ordinal + 1 と navigation.totalTurns の大きい方にしている。
 vi.mock('@qwen-code/web-shell/daemon-react-sdk', async () => {
   const { useReducer, useEffect } = await import('react');
   return {
@@ -98,6 +118,7 @@ vi.mock('@qwen-code/web-shell/daemon-react-sdk', async () => {
   };
 });
 
+// 【補足】ワークスペースのランタイムと、ファイルを開くための操作（fileActions.stat）を差し替える。
 vi.mock('../../utils/workspace-context.js', () => ({
   useOptionalWorkspaceRuntime: () => ({
     client,
@@ -114,6 +135,7 @@ vi.mock('./useArtifactWorkspaceTarget', () => ({
   useArtifactWorkspaceTarget: () => ({ actions: fileActions }),
 }));
 
+// 【補足】モック定義の後で動的 import する。realLoadTurnCalls は本物の loadTurnCalls で、beforeEach で loadCalls の既定実装として使う。
 const { TurnCallsPanel, collectTurnCallRows } = await import(
   './TurnCallsPanel'
 );
@@ -121,6 +143,10 @@ const { TurnCallsPanel, collectTurnCallRows } = await import(
 const { loadTurnCalls: realLoadTurnCalls } =
   await vi.importActual<typeof import('./loadTurnCalls')>('./loadTurnCalls');
 
+// 【補足】各テストの前にナビゲーション状態とモックを初期化する。
+// refreshHead（最新ページの再取得）と loadOrdinal（指定 ordinal を含むページの取得）は、client.getSessionTurnIndexPage を
+// 呼んで navigation.indexPages を更新し、リスナーへ通知する簡易実装にしている（100 件単位のページ）。
+// 取得に失敗したら navigation.error に operation: 'index' のエラーを入れる。
 beforeEach(() => {
   client.workspaceByCwd.mockReturnValue(client);
   prompt.status = 'idle';
@@ -164,6 +190,8 @@ beforeEach(() => {
   });
 });
 
+// 【補足】ツール呼び出しブロックの既定値と、それを上書きして作るヘルパー（toolBlock）・ユーザーブロック（userBlock）・
+// シェル実行結果の構造化データ（shellResult）。`as never` は型チェックを回避してテスト用の部分的なオブジェクトを渡すため。
 const base = {
   kind: 'tool',
   title: '',
@@ -209,11 +237,13 @@ function shellResult(output = '', overrides: Record<string, unknown> = {}) {
   };
 }
 
+// 【補足】React に act() を使うテスト環境であることを伝えるフラグ。
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
 
 let container: HTMLDivElement | null = null;
 let root: Root | null = null;
 
+// 【補足】各テスト後にアンマウントして DOM を片付け、偽タイマーを本物に戻し、モックの呼び出し履歴を消す。
 afterEach(() => {
   if (root) act(() => root?.unmount());
   root = null;
@@ -224,6 +254,7 @@ afterEach(() => {
   vi.clearAllMocks();
 });
 
+// 【補足】指定言語の I18nProvider で包んで描画し、描画先のコンテナを返す。
 function render(ui: ReactNode, language: 'en' | 'zh-CN' = 'en') {
   container = document.createElement('div');
   document.body.appendChild(container);
@@ -234,10 +265,14 @@ function render(ui: ReactNode, language: 'en' | 'zh-CN' = 'en') {
   return container;
 }
 
+// 【補足】ツールブロックに promptId が無くても、ユーザーブロック u1 の後に続く呼び出しをそのターンのものとして集めること。
 it('finds a turn whose blocks carry no promptId at all', () => {
   // Regression: the transcript stamps `promptId` on the user block but not on
   // foreground tool blocks, so selecting a turn's calls by `promptId` finds
   // nothing. The turn is selected by its leading user block instead.
+  // 日本語
+  // 回帰テスト: トランスクリプトはユーザーブロックには `promptId` を付けるが、フォアグラウンドのツールブロックには付けない。
+  // そのため、`promptId` でターンの呼び出しを選ぶと何も見つからない。代わりに、ターン先頭のユーザーブロックでターンを選ぶ。
   const rows = collectTurnCallRows(
     [
       userBlock('u1', 1),
@@ -249,6 +284,7 @@ it('finds a turn whose blocks carry no promptId at all', () => {
   expect(rows.map((row) => row.block.toolCallId)).toEqual(['c1', 'c2']);
 });
 
+// 【補足】次のユーザーブロック（u2）が来たらターンの終わりとみなし、それ以降の呼び出しを含めないこと。
 it('keeps only the requested turn and stops at the next user block', () => {
   const rows = collectTurnCallRows(
     [
@@ -262,10 +298,14 @@ it('keeps only the requested turn and stops at the next user block', () => {
   expect(rows.map((row) => row.block.toolCallId)).toEqual(['c1']);
 });
 
+// 【補足】指定ターンのユーザーブロックが読み込まれていなければ空配列を返すこと。
 it('returns nothing when the turn is not in the loaded blocks', () => {
   expect(collectTurnCallRows([userBlock('u2', 1)], 'u1')).toEqual([]);
 });
 
+// 【補足】ライブのブロック列が刈り込まれ（trim）て先頭のユーザーブロックが消えても、promptId で呼び出しを特定し続けること。
+// 実行中（streaming）は履歴を読まずにライブの呼び出しを表示し、新しい呼び出しが増えても追従する。
+// プロンプトが idle（完了）になったら、recordId で保存済み履歴を 1 回だけ読み込む。
 it('keeps retained calls by prompt identity after their user anchor is trimmed', async () => {
   connection.sessionId = 'session';
   prompt.status = 'streaming';
@@ -329,6 +369,8 @@ it('keeps retained calls by prompt identity after their user anchor is trimmed',
   expect(loadCalls).toHaveBeenCalledWith(expect.any(Function), 'record-1');
 });
 
+// 【補足】ローカルのユーザーブロック ID が再利用されて別のプロンプト（new-prompt）を指している場合、それを選択中のターンと取り違えないこと。
+// 選択の recordId / promptId が一致しないので、ライブの呼び出しを出さず、old-record の履歴を読み込む。
 it('does not mistake a reused local user id for a trimmed durable selection', async () => {
   connection.sessionId = 'session';
   prompt.status = 'streaming';
@@ -359,6 +401,7 @@ it('does not mistake a reused local user id for a trimmed durable selection', as
   expect(container?.textContent).not.toContain('Unrelated running call');
 });
 
+// 【補足】ターンの範囲内にあっても、バックグラウンドタスク（backgroundTurn 付き）の呼び出しは一覧から除外すること。
 it('skips a background task call that lands inside the turn span', () => {
   const rows = collectTurnCallRows(
     [
@@ -376,6 +419,7 @@ it('skips a background task call that lands inside the turn span', () => {
   expect(rows.map((row) => row.block.toolCallId)).toEqual(['c1']);
 });
 
+// 【補足】parentToolCallId をたどって、親 → 子 → 孫の深さ（depth）を 0, 1, 2 と付けること（サブエージェント内の呼び出しの入れ子表示）。
 it('nests a call under the parent that made it', () => {
   const rows = collectTurnCallRows(
     [
@@ -399,6 +443,8 @@ it('nests a call under the parent that made it', () => {
   expect(rows.map((row) => row.depth)).toEqual([0, 1, 2]);
 });
 
+// 【補足】バックグラウンド通知やターン途中で差し込まれたメッセージ（meta.source で識別）はユーザーブロックでもターンの区切りにしないこと。
+// 本物のユーザー入力（u2）で初めてターンが終わる。
 it.each(['background_notification', 'mid_turn_message_injected'])(
   'does not split a turn at injected user messages: %s',
   (source) => {
@@ -425,6 +471,8 @@ it.each(['background_notification', 'mid_turn_message_injected'])(
   },
 );
 
+// 【補足】スケジュールタスク（cron）からの、本文のあるプロンプトはそれぞれ独立したターンとして扱うこと。
+// 本文が空の cron ブロックは区切りにせず、直前の cron ターンに呼び出しを含める。
 it('starts a separate turn for each visible cron prompt and ignores empty cron chunks', () => {
   const blocks = [
     userBlock('user', 1),
@@ -456,6 +504,7 @@ it('starts a separate turn for each visible cron prompt and ignores empty cron c
   ).toEqual(['cron-call-3']);
 });
 
+// 【補足】親の呼び出しの eventId が完了イベントで後ろにずれても、呼び出した順（親 → 子 → 次）の並びを保つこと。
 it('keeps invocation order when a parent receives a later completion event', () => {
   const rows = collectTurnCallRows(
     [
@@ -478,6 +527,7 @@ it('keeps invocation order when a parent receives a later completion event', () 
   ]);
 });
 
+// 【補足】親がこのターン内に無い呼び出しは、深さ 0（最上位）として扱うこと。
 it('treats a call whose parent is outside the turn as top level', () => {
   const rows = collectTurnCallRows(
     [
@@ -494,6 +544,8 @@ it('treats a call whose parent is outside the turn as top level', () => {
   expect(rows.map((row) => row.depth)).toEqual([0]);
 });
 
+// 【補足】行の見出しには呼び出しの対象（ファイルパス）を主に表示し、ツール名（ReadFile）はアイコンの隣に補助的に表示すること。
+// 結果（エラーメッセージ）は折りたたみ時には出さず、見出しのクリックで展開したときに表示する。
 it('shows the call object with the tool name as secondary, and expands details', () => {
   transcript.blocks = [
     userBlock('u1', 1),
@@ -524,6 +576,8 @@ it('shows the call object with the tool name as secondary, and expands details',
   expect(view.textContent).toContain('ENOENT');
 });
 
+// 【補足】所要時間の表示を確認する。clientReceivedAt から updatedAt までの差を 350ms / 1s / 5s のように丸めて表示する。
+// 時刻情報が無い（0 の）過去の呼び出しは「—」とし、推測で時間を作らない。pending（未開始）の呼び出しには所要時間を出さない。
 it('shows short and completed durations without inventing historical timing', () => {
   transcript.blocks = [
     userBlock('u1', 1),
@@ -550,6 +604,9 @@ it('shows short and completed durations without inventing historical timing', ()
   expect(rows[4]?.querySelector('[aria-label^="Elapsed:"]')).toBeNull();
 });
 
+// 【補足】記録された開始時刻（startedAt）と所要時間（durationMs）の両方がそろって完了した呼び出しでない限り、
+// 所要時間の要素にツールチップ（開始・終了時刻）を付けないこと。各行は [status, 開始時刻あり, 所要時間あり]。
+// vi.useFakeTimers() で時計を固定し、pointermove 後 300ms 進めてもツールチップが出ないことを確認する。
 it.each([
   ['completed', false, true],
   ['completed', true, false],
@@ -589,6 +646,8 @@ it.each([
   },
 );
 
+// 【補足】ツールチップの終了時刻は「記録された開始時刻 + 計測された所要時間」で計算し、
+// リプレイ時にクライアントが受信した時刻（16:30:10）を使わないこと。保存済み履歴（loadCalls の timing）の値が優先される。
 it.each([
   [4000, '10:30:04.000'],
   [255, '10:30:00.255'],
@@ -639,6 +698,8 @@ it.each([
   },
 );
 
+// 【補足】実行中の呼び出しは経過時間を 1 秒ごとなどに更新し、スピナーを表示すること。
+// 完了したら経過時間の更新を止め（タイマーが残らない: getTimerCount が 0）、スピナーと「Running」表示を消す。
 it('updates running time and stops when the call completes', () => {
   vi.useFakeTimers();
   vi.setSystemTime(3000);
@@ -675,6 +736,9 @@ it('updates running time and stops when the call completes', () => {
   expect(vi.getTimerCount()).toBe(0);
 });
 
+// 【補足】権限確認（permission_request → permission_resolved で承認）を経て実行中になったシェル呼び出しが、
+// 承認時の引数（command / description）付きで 1 行だけ表示されること。preparing=true は、引数が空の準備段階の tool_call イベントが先に来るケース。
+// 本物の SDK の reduceDaemonTranscriptEvents でイベント列からブロックを作り、実際のデータの流れに近づけている。
 it.each([false, true])(
   'shows approved invocation details while running with preparation=%s',
   (preparing) => {
@@ -738,6 +802,9 @@ it.each([false, true])(
   },
 );
 
+// 【補足】ツール名をローカライズ（中国語: 运行命令・读取文件）して表示し、内部名（run_shell_command 等）は出さないこと。
+// 見出しには description（呼び出しの説明）をコマンドやタイトルより優先して表示し、説明が空白だけならファイルパスにフォールバックする。
+// 展開すると引数（参数）としてコマンドと結果が表示される。
 it('localizes names and prioritizes invocation descriptions over commands and titles', () => {
   transcript.blocks = [
     userBlock('u1', 1),
@@ -785,6 +852,8 @@ it('localizes names and prioritizes invocation descriptions over commands and ti
   expect(view.textContent).toContain('formatted');
 });
 
+// 【補足】ツール種別の絞り込みドロップダウンの選択肢が、ローカライズしたツール名で重複なく並び、
+// MCP ツール（mcp__サーバー__ツール）はサーバーが違っても「MCP」1 つにまとめられること。各選択肢で行数が変わることも確認する。
 it('filters by localized tool names and groups MCP calls under one option', async () => {
   transcript.blocks = [
     userBlock('u1', 1),
@@ -841,6 +910,8 @@ it('filters by localized tool names and groups MCP calls under one option', asyn
   expect(view.querySelectorAll('li')).toHaveLength(5);
 });
 
+// 【補足】展開時、JSON の引数・結果は言語ラベル json 付きの Markdown コードブロックで整形表示すること。
+// JSON として解釈できないシェル出力はそのまま（コードブロック化せず）表示する。
 it('renders JSON arguments and results as Markdown code and keeps plain output unchanged', () => {
   transcript.blocks = [
     userBlock('u1', 1),
@@ -887,12 +958,14 @@ it('renders JSON arguments and results as Markdown code and keeps plain output u
   ).toEqual(['echo hello', 'hello {invalid JSON}']);
 });
 
+// 【補足】ターンにツール呼び出しが無ければ「No tool call records for this turn」の空表示を出すこと。
 it('renders an empty state when the turn has no calls', () => {
   transcript.blocks = [userBlock('u1', 1)];
   const view = render(<TurnCallsPanel turnId="u1" />);
   expect(view.textContent).toContain('No tool call records for this turn');
 });
 
+// 【補足】5000 文字の値を含む長い JSON でも、表示は約 4100 文字未満に切り詰め「...」を付けること（巨大な出力で画面が重くならないため）。
 it('keeps long JSON arguments and results in bounded Markdown code blocks', () => {
   const payload = { value: 'x'.repeat(5000) };
   transcript.blocks = [
@@ -924,6 +997,8 @@ it('keeps long JSON arguments and results in bounded Markdown code blocks', () =
   }
 });
 
+// 【補足】count 件のプロンプトを持つターンインデックス API を模す。start 指定が無ければ末尾（最新）のページを返す。
+// snapshot は一覧の版を表す値で、ページをまたいで同じ版を読むために使われる。
 function mockLongPromptIndex(count = 300) {
   const turns = Array.from({ length: count }, (_, index) => ({
     ordinal: index,
@@ -945,6 +1020,8 @@ function mockLongPromptIndex(count = 300) {
   );
 }
 
+// 【補足】5000 件のプロンプトがあっても、選択ドロップダウンは表示に必要なページだけ読み込む（選択肢は 20 件未満）こと。
+// Home キーで先頭へ移動すると、先頭ページ（ordinal 0）を追加で読み込んで「Prompt 1」を表示する。
 it('loads only the visible prompt page and supports keyboard navigation to early prompts', async () => {
   connection.sessionId = 'session';
   transcript.blocks = [];
@@ -975,6 +1052,8 @@ it('loads only the visible prompt page and supports keyboard navigation to early
   expect(navigationStore.loadOrdinal).toHaveBeenCalledWith(0);
 });
 
+// 【補足】選択中の promptId（prompt-1）が最初に読む末尾ページに無い場合、同じ snapshot で先頭側のページを読み、
+// 対応する recordId（record-1）を解決して履歴を読み込むこと。
 it('restores an early prompt identity beyond the initial tail index page', async () => {
   connection.sessionId = 'session';
   transcript.blocks = [];
@@ -991,6 +1070,8 @@ it('restores an early prompt identity beyond the initial tail index page', async
   });
 });
 
+// 【補足】MCP 呼び出しには、折りたたみ時でも状態表示の前に「MCP」バッジを付けること。
+// プレビューの kind が mcp_invocation の場合と、ツール名が mcp__ で始まる場合の両方を MCP と判定し、通常ツールには付けない。
 it.each([
   [
     'lookup',
@@ -1026,6 +1107,8 @@ it.each([
   },
 );
 
+// 【補足】汎用の tool_call 経由で MCP ツール（rawInput.name が mcp__...）を呼んだ場合も MCP と判定し、
+// 「工具调用（ツール呼び出し）」という汎用名を見出しに出さないこと。
 it('recognizes an MCP invocation inside tool_call', () => {
   transcript.blocks = [
     userBlock('u1', 1),
@@ -1044,6 +1127,9 @@ it('recognizes an MCP invocation inside tool_call', () => {
   );
 });
 
+// 【補足】再接続後の実行中の呼び出しは、サーバーの startedAt ではなくブラウザーが受信した時刻を起点に経過時間を数えること
+// （時計のずれを混ぜないため）。実行中はツールチップを出さない。
+// 完了してサーバーの startedAt と durationMs がそろったら、それを使って開始・終了時刻のツールチップを表示する。
 it('uses the browser clock after reconnect and server timing on completion', async () => {
   vi.useFakeTimers();
   const start = new Date(2026, 8, 21, 10, 30, 0).getTime();
@@ -1110,6 +1196,9 @@ it('uses the browser clock after reconnect and server timing on completion', asy
   );
 });
 
+// 【補足】シェル呼び出しを展開すると、コマンド・出力（前後の空白も保持）を別々に表示し、
+// それ以外のメタ情報（timeout、notices、outputFiles、exitCode 等）は既定で閉じた「其他（その他）」の <details> にまとめること。
+// 旧形式の text（Legacy envelope）は表示しない。
 it('separates shell command, structured output and collapsed metadata', () => {
   const command = 'printf "hello\\n"\npwd';
   const output = '  hello\n/workspace\n';
@@ -1142,6 +1231,9 @@ it('separates shell command, structured output and collapsed metadata', () => {
   expect(other?.textContent).not.toContain('printf');
 });
 
+// 【補足】シェル出力が空の場合や旧形式・未知の版の結果でも、rawOutput を正として表示すること。
+// 空なら「No output」、未知の版（version 2）なら text をフォールバック表示、旧形式の文字列はそのまま表示する。
+// content にある古い内容（Do not show this stale content）は使わない。%j は値を JSON 形式でテスト名に埋め込む書式。
 it.each([
   [shellResult(''), 'No output'],
   [shellResult('', { error: 'spawn failed', outcome: 'failed' }), 'No output'],
@@ -1179,6 +1271,8 @@ it.each([
   },
 );
 
+// 【補足】実行中のシェルの出力（ansiOutput を文字列化した 'working'）を本文に表示し、
+// 進捗のメタ情報（totalLines 等）は <details> 側へ分けること。ansiOutput の生データは表示しない。
 it('keeps live shell output separate from progress metadata', () => {
   transcript.blocks = [
     userBlock('u1', 1),
@@ -1205,6 +1299,8 @@ it('keeps live shell output separate from progress metadata', () => {
   );
 });
 
+// 【補足】read_file / write_file の行には「查看文件（ファイルを見る）」アイコンボタンを付け、
+// 押すと行を展開せずに onOpenFile（添付ファイルとして右パネルで開く要求）を呼ぶこと。ボタンが見出しボタンの中に入れ子になっていないことも確認する。
 it('opens read and write files independently of row expansion', async () => {
   const onOpenFile = vi.fn();
   fileActions.stat.mockResolvedValue({ type: 'file' });
@@ -1251,6 +1347,8 @@ it('opens read and write files independently of row expansion', async () => {
   expect(container?.querySelector('[aria-expanded="true"]')).toBeNull();
 });
 
+// 【補足】サブエージェント（agent ツール）の行をクリックすると、展開せずに onOpenAgent を呼び、
+// 呼び出し ID・完全な結果・所属セッション ID・ワークスペースを渡すこと（サブエージェント詳細画面を開くため）。
 it('opens agent details with the owning session and full tool result', () => {
   connection.sessionId = 'owner-session';
   const onOpenAgent = vi.fn();
@@ -1286,6 +1384,8 @@ it('opens agent details with the owning session and full tool result', () => {
   expect(view.querySelector('li [aria-expanded]')).toBeNull();
 });
 
+// 【補足】edit（fileDiff を持つ結果）と write_file（content の diff）の結果を、チャットメッセージと同じ差分ビューで表示すること。
+// 追加行・削除行がそれぞれのスタイル（lineAdd / lineDel）で描画され、fileDiff というキー名そのものは出さない。
 it('renders edit and newly created file results with the message diff view', () => {
   transcript.blocks = [
     userBlock('u1', 1),
@@ -1319,6 +1419,8 @@ it('renders edit and newly created file results with the message diff view', () 
   ).toHaveLength(1);
 });
 
+// 【補足】過去のターンは recordId で保存済み履歴を読み込み、記録された所要時間（219ms）と最終状態を表示すること。
+// toolStatus が cancelled なら、ブロック上の failed ではなく「Cancelled」（警告色・斜線アイコン）として表示する。
 it('loads historical calls by record identity with recorded timing and cancellation', async () => {
   connection.sessionId = 'session';
   transcript.blocks = [userBlock('unrelated-live-user', 1)];
@@ -1362,6 +1464,7 @@ it('loads historical calls by record identity with recorded timing and cancellat
   expect(container?.querySelector('[aria-label="Failed"]')).toBeNull();
 });
 
+// 【補足】復元された選択が promptId だけで、ライブにそのブロックが無い場合、ターンインデックスで recordId を引いて履歴を読むこと。
 it('resolves a restored prompt identity through the turn index when its live block is absent', async () => {
   connection.sessionId = 'session';
   transcript.blocks = [userBlock('unrelated', 1)];
@@ -1389,6 +1492,7 @@ it('resolves a restored prompt identity through the turn index when its live blo
   expect(container?.textContent).toContain('Restored selected prompt');
 });
 
+// 【補足】古いターンの履歴読み込み中に別のターンへ切り替えたら、後から届いた古い結果を捨てること（競合状態の防止）。
 it('discards a historical load after switching to another turn', async () => {
   connection.sessionId = 'session';
   transcript.blocks = [];
@@ -1431,6 +1535,8 @@ it('discards a historical load after switching to another turn', async () => {
   expect(container?.textContent).toContain('No tool call records');
 });
 
+// 【補足】完了済みターンでは、ライブの簡略化された出力（Compact preview）より保存済みの完全な結果を表示すること。
+// その後ライブのブロック列から当該ターンが消えても、読み込み済みの結果と所要時間を保持し、再読み込みしない。
 it('preserves full recorded results and the selected turn after live history is trimmed', async () => {
   connection.sessionId = 'session';
   transcript.blocks = [
@@ -1477,6 +1583,8 @@ it('preserves full recorded results and the selected turn after live history is 
   expect(loadCalls).toHaveBeenCalledTimes(1);
 });
 
+// 【補足】getSessionToolCalls が返す保存済みのイベント列（ユーザーメッセージ + 完了した read_file 呼び出し 1 件）を作るヘルパー。
+// 本物の loadTurnCalls がこれを解釈して行に変換する。
 function recordedCalls(recordId: string, description: string) {
   return {
     v: 1 as const,
@@ -1507,6 +1615,9 @@ function recordedCalls(recordId: string, description: string) {
   };
 }
 
+// 【補足】実行中（streaming / waiting）はライブのブロックだけを使い、履歴 API を呼ばないこと。Refresh はインデックスの再取得だけ。
+// プロンプトが idle になったら保存済み履歴を 1 回だけ読み、読み込み中もライブの内容を表示し続けて空表示にちらつかない。
+// 読み込み後は保存済みの内容に置き換わり、以後の再描画で再読み込みしない。
 it('uses live blocks without history requests and reads once on settlement without flashing empty', async () => {
   connection.sessionId = 'session';
   prompt.status = 'waiting';
@@ -1580,6 +1691,10 @@ it('uses live blocks without history requests and reads once on settlement witho
   expect(client.getSessionTranscriptPage).not.toHaveBeenCalled();
 });
 
+// 【補足】プロンプト選択ドロップダウンのレイアウトと動作を確認する。
+// - 選択欄は件数表示・ツール絞り込みより前の行にあり、「All」の選択肢は無い。Refresh ボタンは右寄せ
+// - 選択肢は ordinal 順の過去プロンプト + 送信直後の暫定プロンプト（Running prompt）
+// - 過去プロンプトを選ぶとそのターンの履歴だけを読み、暫定プロンプトを選ぶと履歴を読まずにライブ表示へ切り替える
 it('puts prompt selection before the count without All and loads only the selected historical turn', async () => {
   connection.sessionId = 'session';
   prompt.status = 'streaming';
@@ -1709,6 +1824,7 @@ it('puts prompt selection before the count without All and loads only the select
   expect(client.getSessionTranscriptPage).not.toHaveBeenCalled();
 });
 
+// 【補足】送信直後でユーザーブロックも記録もまだ無い暫定プロンプトでも、選択欄にそのラベルを表示でき、履歴 API を呼ばないこと。
 it('keeps a provisional running prompt selectable before its user block or record arrives', async () => {
   connection.sessionId = 'session';
   prompt.status = 'waiting';
@@ -1730,6 +1846,7 @@ it('keeps a provisional running prompt selectable before its user block or recor
   expect(client.getSessionTurnIndexPage).not.toHaveBeenCalled();
 });
 
+// 【補足】履歴の読み込み中にセッションが切り替わったら、旧セッションの応答が後から届いても表示しないこと。
 it('discards a history response that arrives after the session changes', async () => {
   connection.sessionId = 'session';
   transcript.blocks = [];
@@ -1761,6 +1878,8 @@ it('discards a history response that arrives after the session changes', async (
   expect(container?.textContent).not.toContain('Old session calls');
 });
 
+// 【補足】Refresh（刷新）を押すと、選択中のプロンプトを保ったまま履歴とインデックスを 1 回ずつ再取得し、
+// 呼び出し一覧とプロンプトのラベルを更新すること。その後ナビゲーションのインデックスが更新されたら、追加の API 呼び出し無しでラベルが追従する。
 it('refreshes historical calls and prompt labels once while retaining the selected prompt', async () => {
   connection.sessionId = 'session';
   transcript.blocks = [];
@@ -1845,6 +1964,8 @@ it('refreshes historical calls and prompt labels once while retaining the select
   expect(client.getSessionTurnIndexPage).toHaveBeenCalledTimes(1);
 });
 
+// 【補足】実行中の cron プロンプトを選択した場合、そのターンのライブ呼び出しを表示し、履歴 API を一切呼ばないこと。
+// 直前の手動ターンの呼び出しは含めず、後続の空の cron ブロックでもターンを区切らない。
 it('uses live calls for the selected active cron prompt without reading history', async () => {
   connection.sessionId = 'session';
   prompt.status = 'streaming';
@@ -1888,6 +2009,8 @@ it('uses live calls for the selected active cron prompt without reading history'
   expect(client.getSessionTurnIndexPage).not.toHaveBeenCalled();
 });
 
+// 【補足】結果の JSON 化（toJSON の呼び出し）は行を展開するまで遅延すること（大きな結果で無駄な処理をしないため）。
+// 記録された所要時間 0 を「0ms」と表示し、パスはワークスペース相対（src/a.ts）で表示する。
 it('defers serialization until expansion and displays recorded zero duration', () => {
   const toJSON = vi.fn(() => ({ answer: 42 }));
   transcript.blocks = [
@@ -1911,6 +2034,8 @@ it('defers serialization until expansion and displays recorded zero duration', (
   expect(toJSON).toHaveBeenCalled();
 });
 
+// 【補足】選択中のプロンプトを特定できない場合は空表示ではなく「Could not locate」のアラートを出すこと。
+// 選択欄を開いていない状態での Refresh 失敗も「Could not refresh the prompt list」のアラートで知らせ、リストは開かない。
 it('shows unresolved prompt and closed-selector refresh failures as alerts', async () => {
   connection.sessionId = 'session';
   transcript.blocks = [];
@@ -1932,6 +2057,8 @@ it('shows unresolved prompt and closed-selector refresh failures as alerts', asy
   expect(document.querySelector('[role="listbox"]')).toBeNull();
 });
 
+// 【補足】受付済みの暫定プロンプトとインデックス上のプロンプトが同じ promptId なら 1 つの選択肢にまとめること。
+// 既に読み込み済みのインデックスを再利用し、選択欄を開いても API を呼ばない。
 it('merges admitted and indexed prompt identities and reuses the successful index', async () => {
   connection.sessionId = 'session';
   prompt.status = 'streaming';
@@ -1985,6 +2112,7 @@ it('merges admitted and indexed prompt identities and reuses the successful inde
   expect(client.getSessionTurnIndexPage).not.toHaveBeenCalled();
 });
 
+// 【補足】ライブのブロックから保存済み履歴のブロックに置き換わっても、同じ呼び出しの展開状態（aria-expanded）を保つこと。
 it('preserves expanded state when a call settles into a different projection block', async () => {
   connection.sessionId = 'session';
   prompt.status = 'streaming';
@@ -2015,6 +2143,8 @@ it('preserves expanded state when a call settles into a different projection blo
   );
 });
 
+// 【補足】選択中の絞り込み対象のツールが一覧から消えたら絞り込みを「全部工具（すべて）」に戻し、
+// そのツールが再び現れても以前の絞り込みを復元しないこと。失敗した呼び出しでも行に余計な画像アイコン（role="img"）を出さないことも確認する。
 it('resets a vanished filter and does not restore it when that tool returns', async () => {
   const read = toolBlock({
     id: 'read',
@@ -2063,6 +2193,7 @@ it('resets a vanished filter and does not restore it when that tool returns', as
   expect(trigger.textContent).toBe('全部工具');
 });
 
+// 【補足】JSON の数値表記（巨大な整数、1e400、-0）や重複キーを、JSON.parse/stringify で失わずに元の文字列どおり表示すること。
 it('preserves JSON number lexemes and duplicate keys in Markdown', () => {
   const output = '{"id":12345678901234567890,"n":1e400,"zero":-0,"a":1,"a":2}';
   transcript.blocks = [
@@ -2074,6 +2205,7 @@ it('preserves JSON number lexemes and duplicate keys in Markdown', () => {
   expect(view.querySelector('pre code')?.textContent?.trim()).toBe(output);
 });
 
+// 【補足】別のプロンプトが待ち行列にあっても、先に受け付けたプロンプトはライブ扱いのままで、履歴 API を呼ばず、アラートも出さないこと。
 it('keeps an earlier admitted prompt live while another prompt is queued', async () => {
   connection.sessionId = 'session';
   prompt.status = 'waiting';
@@ -2091,6 +2223,7 @@ it('keeps an earlier admitted prompt live while another prompt is queued', async
   expect(container?.querySelector('[role="alert"]')).toBeNull();
 });
 
+// 【補足】サーバーの時計が ±1 時間ずれていても、実行中の経過時間はブラウザーの時計（受信時刻からの差）で計算し、4 秒と表示すること。
 it.each([3600000, -3600000])(
   'does not mix a server clock offset of %s with browser elapsed time',
   (offset) => {
@@ -2117,6 +2250,7 @@ it.each([3600000, -3600000])(
   },
 );
 
+// 【補足】ゴール機能のランタイム/制御から差し込まれたメッセージ（meta.source）でもターンを区切らないこと。
 it.each(['goal_runtime', 'goal_control'])(
   'keeps calls after an injected %s message',
   (source) => {
@@ -2136,6 +2270,7 @@ it.each(['goal_runtime', 'goal_control'])(
   },
 );
 
+// 【補足】過去ページの読み込み失敗（operation: 'older'）のように、インデックス以外のナビゲーションエラーではアラートを出さないこと。
 it('does not turn an unrelated history navigation failure into an index alert', async () => {
   connection.sessionId = 'session';
   navigation.error = { operation: 'older', message: 'history unavailable' };
@@ -2147,6 +2282,8 @@ it('does not turn an unrelated history navigation failure into an index alert', 
   expect(container?.querySelector('[role="alert"]')).toBeNull();
 });
 
+// 【補足】保存済み履歴に親しか含まれていなくても、ライブに残っている子の呼び出しを親の直後に深さ 1 で表示すること。
+// 深さは CSS 変数 --turn-call-depth で行に渡される。
 it('keeps retained live children beside their recorded parent after settlement', async () => {
   connection.sessionId = 'session';
   const parent = toolBlock({
@@ -2192,6 +2329,7 @@ it('keeps retained live children beside their recorded parent after settlement',
   ).toEqual(['0', '1', '0']);
 });
 
+// 【補足】同じブロックのまま recordId が変わり、新しい記録の読み込みが失敗した場合、古い記録の行を残さず消してアラートを出すこと。
 it('drops saved rows when the durable record changes and its replacement fails', async () => {
   connection.sessionId = 'session';
   transcript.blocks = [];
@@ -2214,6 +2352,7 @@ it('drops saved rows when the durable record changes and its replacement fails',
   expect(container?.querySelector('[role="alert"]')).not.toBeNull();
 });
 
+// 【補足】実行中の経過時間の更新（時計のティック）で再描画されても、展開済みの結果を再び JSON 化しないこと（メモ化の確認）。
 it('does not reserialize expanded results on clock ticks', () => {
   vi.useFakeTimers();
   vi.setSystemTime(5000);
@@ -2234,6 +2373,8 @@ it('does not reserialize expanded results on clock ticks', () => {
   expect(toJSON).toHaveBeenCalledTimes(1);
 });
 
+// 【補足】3000 行の大きな差分は 6000 文字未満に切り詰め、「Diff truncated」の注記を表示すること。
+// 差分表示に使わない結果オブジェクトは JSON 化しない。
 it('bounds large file diffs with an explicit truncation notice without serializing the unused result', () => {
   const toJSON = vi.fn(() => ({ unused: 'result' }));
   transcript.blocks = [
@@ -2257,6 +2398,8 @@ it('bounds large file diffs with an explicit truncation notice without serializi
   expect(toJSON).not.toHaveBeenCalled();
 });
 
+// 【補足】自分が送信したプロンプトについて、暫定ターンの promptId（sender-prompt）を選択に取り込み（onSelectPrompt で通知）、
+// 実行中はライブの呼び出しを表示すること。完了してインデックスに記録が載ったら、その recordId で履歴を 1 回だけ読む。
 it('adopts the sender prompt identity and retains live calls until one settled history read', async () => {
   connection.sessionId = 'session';
   prompt.status = 'streaming';
@@ -2343,6 +2486,7 @@ it('adopts the sender prompt identity and retains live calls until one settled h
   expect(container!.textContent).toContain('Saved sender call');
 });
 
+// 【補足】ナビゲーションの位置情報（locations）で、ライブのユーザーブロックに対応する記録 ID が分かれば、それを選択に取り込むこと。
 it('adopts the settled sender record identity from its live navigation location', async () => {
   connection.sessionId = 'session';
   transcript.blocks = [userBlock('local-user', 1)];
@@ -2365,6 +2509,8 @@ it('adopts the settled sender record identity from its live navigation location'
   );
 });
 
+// 【補足】選択に recordId / promptId が明示されている場合はそれを保ち、ナビゲーションの情報で上書きしないこと。
+// また、別のセッションが所有するパネル（ownerSessionId が接続中のセッションと異なる）では、現在のセッションの情報を取り込まないこと。
 it.each([false, true])(
   'keeps an explicit sender identity or rejects navigation from another owner (foreign owner=%s)',
   async (foreignOwner) => {
@@ -2403,6 +2549,8 @@ it.each([false, true])(
   },
 );
 
+// 【補足】読み込み中（Refresh が無効）にワークスペースのクライアントが無くなったら、読み込み中フラグを解除してアラートを出すこと。
+// 後から届いた古い応答は表示しない。
 it('clears an in-flight loading flag when the workspace client disappears', async () => {
   connection.sessionId = 'session';
   transcript.blocks = [];
@@ -2434,6 +2582,8 @@ it('clears an in-flight loading flag when the workspace client disappears', asyn
   expect(container!.textContent).not.toContain('Stale response');
 });
 
+// 【補足】promptId だけで履歴を探す場合、共通のページサイズ（WEB_SHELL_TURN_INDEX_PAGE_SIZE）でインデックスを末尾から読み、
+// 見つからなければ同じ snapshot で前のページを読んで recordId を解決すること。
 it('resolves a prompt-only history identity using the shared turn-index page size', async () => {
   connection.sessionId = 'session';
   transcript.blocks = [];

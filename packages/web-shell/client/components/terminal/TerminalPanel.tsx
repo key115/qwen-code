@@ -24,20 +24,35 @@ import {
 } from './terminal-protocol';
 import { useTerminalRuntime } from './use-terminal-runtime';
 
+// 【補足】このファイルの役割: Web Shell のターミナルパネル（ブラウザ上の端末）。xterm.js で画面を描き、
+// デーモンの `/terminal` WebSocket を通してデーモン側の PTY（疑似端末、pseudo terminal）と入出力をやり取りする。
+// 主な呼び出し元: components/artifacts/ArtifactPanel.tsx（端末タブ）。App.tsx は端末タブを閉じるときに
+// releaseWebTerminal() / releaseDetachedWebTerminal() を呼び、デーモン側の PTY を解放させる。
+// プロトコル概要（定数は ./terminal-protocol.ts）:
+// - バイナリフレーム: 端末の入出力バイト列（UTF-8）
+// - 先頭が NUL（CONTROL_FRAME_PREFIX）のテキストフレーム: JSON の制御メッセージ
+//   クライアント → デーモン: resize（桁数・行数）、release（PTY を終了させる）
+//   デーモン → クライアント: snapshot（直後のバイナリが過去出力のスナップショットであることの予告）、exit、error
+// - 切断時は NON_RETRYABLE_CLOSE_CODES 以外なら指数バックオフで再接続し、同じ terminalId で PTY に再接続する。
+
 interface TerminalPanelProps {
-  /** Stable id shared with the backend PTY session; reconnects reuse it. */
+  /** Stable id shared with the backend PTY session; reconnects reuse it. （バックエンドの PTY セッションと共有する安定 ID。再接続時も同じ ID を使う） */
   terminalId: string;
   cwd?: string;
   active?: boolean;
   enabled?: boolean;
 }
 
+// 【補足】terminalId → 「その端末を解放する関数」の対応表（モジュール全体で共有）。マウント中の
+// TerminalPanel が登録し、App.tsx などコンポーネント外から releaseWebTerminal(id) で解放を要求できる。
 const releaseCallbacks = new Map<string, () => void>();
 
 export function releaseWebTerminal(terminalId: string): void {
   releaseCallbacks.get(terminalId)?.();
 }
 
+// 【補足】画面に表示されていない（パネルがマウントされていない）端末を解放する。一時的な WebSocket を
+// 開いて release 制御メッセージを送るだけの接続を行う。
 export function releaseDetachedWebTerminal(
   baseUrl: string,
   terminalId: string,
@@ -52,6 +67,9 @@ export function releaseDetachedWebTerminal(
   );
 }
 
+// 【補足】release 専用の WebSocket 接続（URL に release=1）。デーモンが利用不可なら復帰を待ってから接続し、
+// 失敗時は最大 3 回まで再試行する。クローズコード 4004（デーモン側 packages/cli/src/serve/routes/terminal.ts の
+// 'Terminal released'）なら解放済みなので再試行しない。
 function releaseTerminal(
   baseUrl: string,
   terminalId: string,
@@ -89,6 +107,11 @@ function releaseTerminal(
 // Browsers cannot set Authorization on a WebSocket. The daemon decodes this
 // bearer subprotocol during the upgrade; keep the prefix in sync with it
 // (see packages/cli/src/serve/acp-http/index.ts).
+// ブラウザは WebSocket に Authorization ヘッダーを設定できない。デーモンはアップグレード
+// （HTTP → WebSocket 切り替え）時にこの bearer サブプロトコルをデコードする。プレフィックスは
+// デーモン側と同期させておくこと（packages/cli/src/serve/acp-http/index.ts を参照）。
+// 【補足】トークンを UTF-8 バイト列 → base64 → URL セーフな base64url（+→-、/→_、末尾 = を削除）に
+// 変換する。サブプロトコル名に使えない文字を避けるため。
 function bearerSubprotocol(token: string): string {
   const bytes = new TextEncoder().encode(token);
   let binary = '';
@@ -107,6 +130,8 @@ function wsProtocols(): string[] {
   return token ? [WS_AUTH_SUBPROTOCOL, bearerSubprotocol(token)] : [];
 }
 
+// 【補足】デーモンのベース URL から `ws(s)://<host>/<path>/terminal?terminalId=...&replay=1[&cwd=...][&release=1]`
+// を組み立てる。replay=1 は再接続時に過去の出力を再送してもらうための指定。
 function buildWsUrl(
   baseUrl: string,
   terminalId: string,
@@ -126,6 +151,8 @@ function buildWsUrl(
   return url.toString();
 }
 
+// 【補足】props: terminalId（PTY の ID）、cwd（端末を開く作業ディレクトリ）、active（表示中のタブか。
+// 非表示中はキー入力を送らない）、enabled（false なら xterm.js を読み込まない）。
 export function TerminalPanel({
   terminalId,
   cwd,
@@ -146,11 +173,15 @@ export function TerminalPanel({
 
   // Follow web-shell theme switches without rebuilding the terminal or
   // dropping the WebSocket connection.
+  // Web Shell のテーマ切り替えに、端末の再構築や WebSocket 接続の切断をせずに追従する。
   useEffect(() => {
     const term = termRef.current;
     if (term) term.options.theme = xtermTheme(theme);
   }, [theme]);
 
+  // 【補足】メインの effect: xterm.js の読み込みが完了したら端末を作り、WebSocket に接続する。
+  // 依存は [enabled, runtime, availability] のみ（cwd・baseUrl の変化では作り直さない設計）。
+  // 読み込み前・失敗時は、パネル外からの解放要求に備えて「切り離し状態の解放」関数だけを登録する。
   useEffect(() => {
     if (!runtime || runtime === 'failed') {
       const release = () =>
@@ -165,6 +196,10 @@ export function TerminalPanel({
     if (!containerRef.current) return;
     const { Terminal, FitAddon } = runtime;
 
+    // 【補足】xterm.js の Terminal を生成して独立した div に open する。
+    // registerCsiHandler({ final: 'c' }) は Primary DA（Device Attributes、`ESC [ c`）問い合わせへの処理。
+    // ハンドラーが true を返すと「処理済み」となり xterm 自身は応答しない。デーモン側が DA に応答する
+    // （handlesPrimaryDa=true）場合に二重応答を防ぐため。
     function createTerminal(handlesPrimaryDa = false) {
       const term = new Terminal({
         allowProposedApi: true,
@@ -196,6 +231,8 @@ export function TerminalPanel({
       );
     };
 
+    // 【補足】レイアウト確定後（次の描画フレーム）にコンテナへサイズを合わせ、PTY に桁数・行数を通知する。
+    // 失敗したら 1 フレーム後にもう一度だけ試す。
     requestAnimationFrame(() => {
       try {
         fit.fit();
@@ -208,6 +245,7 @@ export function TerminalPanel({
             sendCurrentResize();
           } catch {
             // The panel may have been removed before the retry.
+            // 再試行の前にパネルが削除されている可能性がある。
           }
         });
       }
@@ -215,6 +253,10 @@ export function TerminalPanel({
 
     const protocols = wsProtocols();
 
+    // 【補足】この effect 内の接続状態（クロージャ変数）:
+    // - disposed: クリーンアップ済み。releaseRequested: 解放要求済み。ended: PTY が終了した
+    // - awaitingSnapshot / snapshot: 接続直後に届く snapshot 制御メッセージ待ちとその内容
+    // - restoring: スナップショットを書き込み中の新しい端末（書き込み完了後に表示中の端末と差し替える）
     let disposed = false;
     let reconnectTimer: ReturnType<typeof setTimeout> | undefined;
     let reconnectDelay = RECONNECT_INITIAL_MS;
@@ -233,6 +275,7 @@ export function TerminalPanel({
       releaseTerminal(baseUrl, terminalId, cwd, availability, protocols);
     }
 
+    // 【補足】キー入力を UTF-8 バイト列（バイナリフレーム）でデーモンへ送る。非表示中は送らない。
     function sendInput(data: string) {
       if (!activeRef.current) return;
       const ws = wsRef.current;
@@ -242,6 +285,9 @@ export function TerminalPanel({
     }
     let disposable = term.onData(sendInput);
 
+    // 【補足】接続（再接続）直後に届いたスナップショット（画面の過去出力）を、新しい端末インスタンスに
+    // 書き込んでから表示中の端末と差し替える。書き込み中に切断・破棄された場合は差し替えない。
+    // こうすることで再接続のたびに古い表示へ追記されて画面が重複するのを防ぐ。
     function restoreSnapshot(text: string, ws: WebSocket) {
       const next = createTerminal(snapshot!.handlesPrimaryDa);
       const replay = snapshot!.replay;
@@ -250,6 +296,9 @@ export function TerminalPanel({
       restoring = next;
       next.term.resize(term.cols, term.rows);
       // A new PTY's buffered output has never been answered. Reconnect history has.
+      // 新しい PTY のバッファ済み出力にはまだ誰も応答していない。再接続時の履歴にはすでに応答済み。
+      // 【補足】そのため replay=false（新規 PTY）のときだけ書き込み中から入力を転送し、xterm が出力中の
+      // 問い合わせ（端末属性の照会など）に返す応答を PTY へ届ける。replay=true なら応答の二重送信を避ける。
       const liveInput = replay ? undefined : next.term.onData(sendInput);
       next.term.write(text, () => {
         if (disposed || wsRef.current !== ws || restoring !== next) {
@@ -272,6 +321,8 @@ export function TerminalPanel({
       });
     }
 
+    // 【補足】制御メッセージを処理し、処理したら true を返す。JSON として解釈できない、または未知の type なら
+    // false を返し、呼び出し側でそのまま端末出力として表示する（NUL で始まる通常の出力を壊さないため）。
     function handleControl(raw: string): boolean {
       try {
         const ctrl = JSON.parse(raw.slice(CONTROL_FRAME_PREFIX.length)) as {
@@ -313,6 +364,7 @@ export function TerminalPanel({
         }
       } catch {
         // Preserve malformed NUL-prefixed PTY output below.
+        // 不正な形の NUL 始まりの PTY 出力は、下で（通常出力として）そのまま残す。
       }
       return false;
     }
@@ -323,6 +375,12 @@ export function TerminalPanel({
       }
     }
 
+    // 【補足】受信処理。古い WebSocket（再接続で置き換え済み）からのメッセージは無視する。
+    // バイナリを受信したとき:
+    // - snapshot 予告済み → restoreSnapshot()
+    // - 予告前にバイナリが来た → snapshot に対応しない古いデーモンとみなし、PTY を解放して
+    //   「プロトコル不一致」を表示し、4002 で切断（再接続しない）
+    // - それ以外 → 通常の端末出力として書き込む
     function handleMessage(event: MessageEvent, ws: WebSocket) {
       if (disposed || wsRef.current !== ws) return;
       if (typeof event.data === 'string') {
@@ -343,6 +401,7 @@ export function TerminalPanel({
       }
     }
 
+    // 【補足】resumeController: デーモン復帰待ち（waitUntilAvailable）をクリーンアップ時に中断するための AbortController。
     const resumeController = new AbortController();
     let waitingForDaemon = false;
     function writeReconnectNotice() {
@@ -350,6 +409,8 @@ export function TerminalPanel({
       term.writeln(`\r\n\x1b[33m[${t('terminal.notice.reconnecting')}]\x1b[0m`);
       lostNoticeWritten = true;
     }
+    // 【補足】接続処理。デーモンが利用不可（availability）なら「再接続中」を表示して復帰を待ち、
+    // 復帰したら改めて connect() する。接続できたら初期サイズを通知し、切断時は再接続をスケジュールする。
     function connect() {
       if (disposed) return;
       if (availability && availability.getSnapshot() !== 'available') {
@@ -402,8 +463,12 @@ export function TerminalPanel({
 
       ws.onerror = () => {
         // Errors surface through close; reconnect is handled there.
+        // エラーは close として表面化するので、再接続はそちらで処理する。
       };
 
+      // 【補足】切断時: 解放要求中なら（正常な終了コード以外で切れた場合）解放専用接続で再試行する。
+      // PTY 終了済み・再試行不可コードなら何もしない。それ以外は待ち時間を倍にしながら
+      // （上限 RECONNECT_MAX_MS）再接続する＝指数バックオフ。
       ws.onclose = async (event) => {
         if (releaseRequested) {
           if (!NON_RETRYABLE_CLOSE_CODES.has(event.code))
@@ -422,11 +487,14 @@ export function TerminalPanel({
       };
     }
 
+    // 【補足】デーモンが利用不可になったら現在の接続を閉じ、onclose 経由の再接続（復帰待ち）に任せる。
     const unsubscribeAvailability = availability?.subscribe(() => {
       if (availability.getSnapshot() !== 'available') wsRef.current?.close();
     });
     const connectFrame = requestAnimationFrame(() => connect());
 
+    // 【補足】このパネルの解放処理（releaseCallbacks に登録）。接続中なら release を送って閉じ、
+    // 未接続なら解放専用接続（startReleaseFallback）で解放する。接続試行中（CONNECTING）なら onopen 側で送る。
     const release = () => {
       if (releaseRequested) return;
       releaseRequested = true;
@@ -442,6 +510,8 @@ export function TerminalPanel({
     releaseCallbacks.set(terminalId, release);
 
     // Resize observer → send new size
+    // ResizeObserver でコンテナのサイズ変化を検知 → 新しいサイズを送信する
+    // 【補足】連続するリサイズは 100ms のデバウンス（debounce）でまとめる。
     const resizeObserver = new ResizeObserver(() => {
       if (!fitRef.current || !termRef.current) return;
       clearTimeout(resizeTimeout);
@@ -451,6 +521,7 @@ export function TerminalPanel({
           sendCurrentResize();
         } catch {
           // Fit can throw if the terminal was disposed.
+          // 端末が破棄済みだと fit が例外を投げることがある。
         }
       }, 100);
     });
@@ -458,6 +529,9 @@ export function TerminalPanel({
 
     if (activeRef.current) term.focus();
 
+    // 【補足】クリーンアップ: タイマー・監視・リスナーを解除し、端末を破棄して WebSocket を閉じる。
+    // 解放要求で接続試行中（CONNECTING）の WebSocket は閉じない（onopen で release を送らせるため）。
+    // ここで閉じても PTY 自体はデーモン側に残り、再マウント時に同じ terminalId で再接続できる。
     return () => {
       disposed = true;
       resumeController.abort();
@@ -485,6 +559,8 @@ export function TerminalPanel({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [enabled, runtime, availability]);
 
+  // 【補足】タブの表示/非表示の切り替え時: 表示されたらサイズ合わせ・再描画・サイズ通知を行って
+  // フォーカスし、非表示になったらフォーカスを外す。
   useEffect(() => {
     const term = termRef.current;
     if (active) {
@@ -504,6 +580,7 @@ export function TerminalPanel({
         }
       } catch {
         // The panel may be changing visibility while it unmounts.
+        // アンマウント中に表示状態が変わっている可能性がある。
       }
       term?.focus();
     } else {
@@ -511,6 +588,8 @@ export function TerminalPanel({
     }
   }, [active]);
 
+  // 【補足】xterm.js の CSS は runtime.styles（文字列）を <style> で挿入する。読み込み中・失敗時は
+  // コンテナ内にステータス表示を出す（端末作成時に replaceChildren で置き換えられる）。
   return (
     <div
       data-web-terminal

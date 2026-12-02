@@ -25,12 +25,12 @@ import { t } from '../../i18n/index.js';
 // `subagent_type: "fork"`・`run_in_background: true` で呼び出し、既存のバックグラウンドタスクの仕組みを再利用する。
 // 処理の流れ: 引数・設定の検証 → 応答中でないこと・履歴があることの確認 → Agent ツールの実行 →
 // 起動失敗の判定 → 「fork した」ことをメイン会話の履歴に記録 → 完了メッセージ。
-// 対話モード専用（バックグラウンドタスクパネルで進捗を追うため）。
+// 対話モード専用（supportedModes: ['interactive']。バックグラウンドタスクパネルで進捗を追うため【推測】）。
 
 const debugLogger = createDebugLogger('FORK_COMMAND');
 
-/** Short, human-readable label for the background-tasks panel. （バックグラウンドタスクパネル用の、短く読みやすいラベル） */
 // 【補足】空白・改行を 1 つの空白にまとめ、60 文字を超えたら 57 文字 + 「…」に切り詰める。
+/** Short, human-readable label for the background-tasks panel. （バックグラウンドタスクパネル用の、短く読みやすいラベル） */
 function deriveForkDescription(directive: string): string {
   const oneLine = directive.replace(/\s+/g, ' ').trim();
   return oneLine.length > 60 ? `${oneLine.slice(0, 57)}…` : oneLine;

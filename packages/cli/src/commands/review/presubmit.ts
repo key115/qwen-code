@@ -340,7 +340,7 @@ const PENDING_STATES = new Set([
 const NOT_RUN_CONCLUSIONS = new Set(['skipped', 'neutral', 'stale']);
 
 // 【補足】この presubmit 自体が GitHub Actions 上で動いている場合、その実行（GITHUB_RUN_ID）に
-// 属する check run を判定から除外するための判定関数。自分自身は当然まだ実行中なので、
+// 属する check run を判定から除外するための判定関数。【推測】自分自身は当然まだ実行中なので、
 // 含めると常に「CI 実行中」で Approve が格下げされてしまう。
 function isCurrentActionsRunCheck(run: CheckRun): boolean {
   const runId = process.env['GITHUB_RUN_ID'];
@@ -688,8 +688,9 @@ export function classifyHeadDrift(
 }
 
 // 【補足】GitHub の check run と commit status から CI 全体の状態を 4 クラスに分類する:
-// any_failure（失敗あり）> no_checks（チェックなし／全部スキップ）> all_pending（実行中あり）
-// > all_pass の優先順。戻り値は writePresubmitReport() の格下げ判断に使われる。
+// any_failure（失敗あり）> no_checks（チェックが 1 件もない）> all_pending（実行中あり）
+// > no_checks（全部スキップされ何も実行されていない）> all_pass の順に判定する。
+// 戻り値は writePresubmitReport() の格下げ判断に使われる。
 // 戻り値型は明示せず推論に任せている（TypeScript は関数本体から戻り値型を推論できる）。
 export function classifyCi(checkRuns: CheckRun[], statuses: CommitStatus[]) {
   const failedCheckNames: string[] = [];

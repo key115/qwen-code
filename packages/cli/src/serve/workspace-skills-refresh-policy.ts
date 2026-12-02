@@ -15,5 +15,7 @@
 // バックグラウンド再検証の開始間隔の制限（スロットル）。前回タスクの「開始時刻」から測る。
 // 【補足】1_000 は数値リテラルの区切り（Java の 1_000 と同じ）。単位はミリ秒。
 export const WORKSPACE_SKILLS_REVALIDATE_INTERVAL_MS = 1_000;
-// 【補足】1 回の再検証処理に許す最大時間（ミリ秒）。これを超えたら打ち切る。
+// 【補足】1 回の再検証処理に許す最大時間（ミリ秒）。workspace-service/index.ts では
+// バックグラウンド再検証の待ちを打ち切る withTimeout に、workspace-skills-status.ts では
+// 進行中（pending）扱いを自動解放するタイマーに使われる。
 export const WORKSPACE_SKILLS_REVALIDATE_TIMEOUT_MS = 5_000;

@@ -12,11 +12,29 @@ import {
   REPO_FILTER_MODES,
 } from './GithubAdapter.js';
 
+// 【補足】このファイルの役割: パッケージ @qwen-code/channel-github のエントリポイント（公開 API）。
+// 1. GitHub チャネルのプラグイン定義 `plugin`（ChannelPlugin）を export する。
+//    packages/cli/src/commands/channel/channel-registry.ts が動的 import('@qwen-code/channel-github')
+//    で読み込み、channelType 'github' としてレジストリに登録する。
+// 2. `plugin.management` は設定画面（管理 UI）向けのメタデータ: 各設定項目のラベル・種別・説明・
+//    選択肢と、設定全体の検証関数 validateConfig を持つ。
+// 3. マネージド（managed）版アダプター（ManagedGithubAdapter）と本番用依存の生成関数
+//    createManagedGithubDeps も再 export する（packages/cli/src/commands/channel/managed-github.ts が利用）。
+// レガシー版の本体は ./GithubAdapter.ts の GithubChannel。
+
 /**
  * One-line meaning of each unqualified boundSessionActions key, shown by
  * management UIs next to the key and in the add picker. Role-qualified
  * keys reuse their base event's description; the role's job is named by
  * the picker group header instead.
+ *
+ * 日本語
+ * ロール修飾なしの各 boundSessionActions キーの 1 行説明。管理 UI でキーの横と追加ピッカーに表示する。
+ * ロール修飾付きのキー（例: review:mention）は元のイベントの説明を流用し、ロールの役割は
+ * ピッカーのグループ見出しで示す。
+ *
+ * 【補足】Record<string, string> は Java の Map<String, String> に近いが、実体は普通の
+ * オブジェクトリテラル。'watch:*' キーは非推奨で、デーモン側設定 serve.sessionPrWatch に移行済み。
  */
 const BOUND_ACTION_DESCRIPTIONS: Record<string, string> = {
   default: 'Fallback template for any event without a more specific key',
@@ -49,6 +67,15 @@ const BOUND_ACTION_DESCRIPTIONS: Record<string, string> = {
  * from the same constants the validator enforces so the three cannot
  * drift (the PR_WATCH_EVENTS pattern, R2-18). `group` buckets the picker
  * by binding role; `description` explains each key.
+ *
+ * 日本語
+ * 管理 UI が提示する boundSessionActions のキー候補: フォールバック（default）、すべての
+ * イベント種別、そしてロール修飾付きの各表記。バリデーターが強制するのと同じ定数から組み立てる
+ * ことで、3 者（説明・UI の選択肢・バリデーター）がずれないようにしている（PR_WATCH_EVENTS と同じ
+ * パターン、R2-18）。`group` はピッカーをバインディングロールごとに分け、`description` は各キーを説明する。
+ *
+ * 【補足】BOUND_ACTION_BASE_OPTIONS はロールなしの基本候補。スプレッド構文 `...` で配列を展開して連結し、
+ * `.map()` で { value, label, description } に変換している。
  */
 const BOUND_ACTION_BASE_OPTIONS = [
   'default',
@@ -60,6 +87,9 @@ const BOUND_ACTION_BASE_OPTIONS = [
   description: BOUND_ACTION_DESCRIPTIONS[value],
 }));
 
+// 【補足】最終的なキー候補一覧: ロールなしの基本候補（group: 'any'）に加え、
+// PR_BINDING_ROLES（'review' | 'verify' | 'fix'）× 基本候補の全組み合わせ（例: 'fix:ci_activity'）を
+// flatMap で生成する（flatMap は map の結果の配列を 1 段平坦化する。Java の Stream.flatMap に相当）。
 const BOUND_ACTION_KEY_OPTIONS = [
   ...BOUND_ACTION_BASE_OPTIONS.map((option) => ({ ...option, group: 'any' })),
   ...PR_BINDING_ROLES.flatMap((role) =>
@@ -95,6 +125,13 @@ export type {
 } from './managed-state.js';
 export { createManagedGithubDeps } from './managed-github-deps.js';
 
+// 【補足】GitHub チャネルのプラグイン定義。チャネルレジストリが channelType をキーに登録し、
+// 設定に従って createChannel() でアダプター（GithubChannel）を生成する。
+// - envResolvableConfigFields: 値に環境変数参照を書ける項目（baseUrl。token は各 field の envResolvable で指定）。
+// - defaultSessionScope 'chat_thread': 既定ではチャット（＋スレッド）単位、つまり送信者に関係なく
+//   同じ PR/Issue の会話を 1 つのセッションにまとめる（SessionRouter.ts の routingKey() 参照）。
+// - management.fields: 管理 UI の設定フォーム定義。kind は入力部品の種類（secret はマスク表示、
+//   record はキー → テンプレートの辞書など）。
 export const plugin: ChannelPlugin = {
   channelType: 'github',
   displayName: 'GitHub',
@@ -159,6 +196,8 @@ export const plugin: ChannelPlugin = {
           'Leave every reason unselected to process all of them.',
         // Built from the adapter's exported vocabulary so the UI options
         // can never drift from the boundSessionActions key validator.
+        // （アダプターが export する語彙から組み立てるので、UI の選択肢が
+        // boundSessionActions キーのバリデーターとずれることはない。）
         options: PR_NOTIFICATION_REASONS.map((value) => ({
           value,
           label: value,
@@ -173,6 +212,8 @@ export const plugin: ChannelPlugin = {
           'Filter incoming notifications by repository: allowlist processes only the listed repositories, blocklist processes all except the listed ones. Notifications about PRs bound to a session are filtered too; only their PR state watch events bypass the filter.',
         // Built from the adapter's exported vocabulary so the UI options
         // cannot drift from the validator (the PR_WATCH_EVENTS pattern).
+        // （アダプターが export する語彙から組み立てるので、UI の選択肢がバリデーターと
+        // ずれない（PR_WATCH_EVENTS と同じパターン）。）
         options: REPO_FILTER_MODES.map((value) => ({ value, label: value })),
       },
       {
@@ -214,6 +255,8 @@ export const plugin: ChannelPlugin = {
           'Deprecated. The daemon now detects PR-state transitions: configure serve.sessionPrWatch in the daemon settings. This channel no longer watches bound PRs. For one minor release the key is accepted and read as a per-host alias when that setting is unset, for PRs on this channel’s web host; read only while Deliver To PR-Bound Sessions is on.',
         // Built from the adapter's exported vocabulary so the UI options can
         // never drift from the alias vocabulary (R2-18).
+        // （アダプターが export する語彙から組み立てるので、UI の選択肢が
+        // 別名（alias）として受け付ける語彙とずれない（R2-18）。）
         options: PR_WATCH_EVENTS.map((value) => ({ value, label: value })),
       },
       {
@@ -225,6 +268,10 @@ export const plugin: ChannelPlugin = {
         options: BOUND_ACTION_KEY_OPTIONS,
       },
     ],
+    // 【補足】設定全体の検証。問題があればエラーメッセージ文字列、なければ undefined を返す。
+    // 1. token（空白除去後）も useLocalGh=true も無ければ認証手段が無いのでエラー。
+    // 2. バウンドセッション関連設定 → リポジトリフィルター設定の順に検証し、最初のエラーを返す
+    //    （`??` は左辺が null/undefined のときだけ右辺を評価する Null 合体演算子）。
     validateConfig: (config) => {
       const token =
         typeof config['token'] === 'string' ? config['token'].trim() : '';

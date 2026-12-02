@@ -19,8 +19,9 @@ import { t } from '../../i18n/index.js';
 // 【補足】このファイルの役割: 現在の承認モード（ApprovalMode）を UI 表示用に保持し、Shift+Tab
 // （Windows の一部端末では Tab）で承認モードを順に切り替えるフック。AUTO モード（LLM 分類器が
 // ツール呼び出しの安全性を判定して自動承認する）に入ったときの初回案内も出す。
-// 呼び出し元: packages/cli/src/ui/AppContainer.tsx、packages/cli/src/ui/opentui/opentui-app-shell.tsx。
-// emitAutoModeEntryNotices は packages/cli/src/ui/commands/approvalModeCommand.ts からも呼ばれる。
+// フックの呼び出し元: packages/cli/src/ui/AppContainer.tsx（ink 版）。
+// emitAutoModeEntryNotices は packages/cli/src/ui/commands/approvalModeCommand.ts と
+// packages/cli/src/ui/opentui/opentui-app-shell.tsx（OpenTUI 版はフックを使わず自前でモードを切り替える）からも呼ばれる。
 
 // 【補足】i18n の翻訳キーと、翻訳が無い場合の英語の既定文。t() は翻訳が見つからないとキー文字列を
 // そのまま返すので、その場合に既定文へフォールバックする。

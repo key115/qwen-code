@@ -1,9 +1,17 @@
+// 【補足】このファイルの役割: ホバー/フォーカス時に表示される補足説明（ツールチップ）の UI 部品群
+// （shadcn/ui ベース、Radix UI の Tooltip を使用）。
+// 構成: TooltipProvider（配下のツールチップに表示遅延などの共通設定を与える。例: GlobalTurnNavigation.tsx）/ Tooltip（ルート）/
+// TooltipTrigger（ホバー対象）/ TooltipContent（表示内容、ポータル描画）。
+// Web Shell 向けの改変点: useWebShellPortalRoot() のポータルに描画すること、variant='black'（黒背景）の追加、
+// 内部の <kbd>（data-slot=kbd、キーボードショートカット表示）向けの調整。
+// 利用例: data-table.tsx のセルのツールチップ、UnavailableModelTooltip.tsx など。
 import * as React from 'react';
 import { Tooltip as TooltipPrimitive } from 'radix-ui';
 
 import { cn } from '@/lib/utils';
 import { useWebShellPortalRoot } from '../../portalRoot';
 
+// 【補足】delayDuration の既定を 0 にして、ホバーした瞬間に表示する（Radix 既定は 700ms）。
 function TooltipProvider({
   delayDuration = 0,
   ...props
@@ -23,6 +31,7 @@ function Tooltip({
   return <TooltipPrimitive.Root data-slot="tooltip" {...props} />;
 }
 
+// 【補足】ホバー対象。asChild で既存のボタン等を包むことが多く、Radix が位置計算とイベント登録のために ref を使うので forwardRef にしている。
 const TooltipTrigger = React.forwardRef<
   React.ComponentRef<typeof TooltipPrimitive.Trigger>,
   React.ComponentProps<typeof TooltipPrimitive.Trigger>
@@ -36,6 +45,11 @@ const TooltipTrigger = React.forwardRef<
   );
 });
 
+// 【補足】ツールチップ本体。trigger との距離は既定 0（矢印が間を埋める）。
+// variant='black' は CSS 変数 --popover / --popover-foreground / --border をこの要素内だけ上書きして黒背景・白文字にする
+// （テーマ変数を局所的に差し替えることで、矢印の色も自動的に追従する）。
+// data-[state=delayed-open] / instant-open は Radix が付ける表示状態で、どちらでもフェード+ズームで出現する。
+// 矢印 SVG は popover.tsx と同じく塗りの三角形と枠線の V 字の 2 本の path で、本体の枠線と連続して見えるようにしている。
 const TooltipContent = React.forwardRef<
   React.ComponentRef<typeof TooltipPrimitive.Content>,
   React.ComponentProps<typeof TooltipPrimitive.Content> & {

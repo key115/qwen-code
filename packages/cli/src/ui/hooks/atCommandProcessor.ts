@@ -11,7 +11,8 @@
 // 主な呼び出し元:
 // - ui/hooks/use-llm-stream.ts（対話 TUI の送信処理: handleAtCommand / resolveAtCommandQuery）
 // - nonInteractiveCli.ts（非対話モード: handleAtCommand）
-// - ui/opentui/live-session.ts、acp-integration/session/Session.ts（extractAtPathCommands）
+// - ui/opentui/live-session.ts（OpenTUI 版の送信処理: handleAtCommand）
+// - acp-integration/session/Session.ts（参照パスの列挙: extractAtPathCommands）
 // 全体の流れ: parseAllAtCommands で分解 → 参照種別ごとに収集・検証 → 非同期で読み込み →
 // テキスト + 各種コンテンツ Part を組み立てて返す。
 
@@ -1531,7 +1532,7 @@ export async function resolveAtCommandQuery({
 }
 
 // 【補足】resolveAtCommandQuery の結果に副作用を加えるラッパー:
-// 1. チャット記録サービスに @ コマンドの処理結果を記録する（セッション再開や監査用）。
+// 1. チャット記録サービスに @ コマンドの処理結果を記録する（【推測】セッション再開時の履歴復元に使われる）。
 // 2. addItem が渡されていれば、ツールカードを tool_group として UI 履歴に追加する。
 // use-llm-stream.ts / nonInteractiveCli.ts / opentui/live-session.ts から呼ばれる。
 export async function handleAtCommand(

@@ -7,7 +7,7 @@
 // 【補足】このファイルの役割:
 // - 管理ダイアログ（manage/AgentsManagerDialog.tsx）の最初のステップ（MANAGEMENT_STEPS.AGENT_SELECTION）。
 //   サブエージェントを「プロジェクト / ユーザー / 組み込み / 拡張機能」の 4 ブロックに分けて表示し、
-//   ↑↓（および Ctrl+P/N）で選択、Enter またはスペースで決定する。
+//   ↑↓（および k/j、Ctrl+P/N）で選択、Enter またはスペースで決定する。
 // - 汎用の RadioButtonSelect ではなく、ブロックをまたいで移動する独自のキー処理を実装している。
 // - 決定時は availableAgents 配列での通し番号（global index）を onAgentSelect() で親に返す。
 //   この計算は、配列がプロジェクト → ユーザー → 組み込み → 拡張機能の順に並んでいることを前提にしている
@@ -70,6 +70,8 @@ export const AgentSelectionStep = ({
   );
   // 【補足】プロジェクトレベルのエージェント名の集合。同名のユーザーレベルエージェントは
   // プロジェクト側に上書きされる（優先される）ため、「(overridden by project level agent)」表示と件数計算に使う。
+  // 【推測】呼び出し元 AgentsManagerDialog が使う listSubagents() は同名を重複除去して返すため、
+  // 現状この経路では同名のユーザーレベルエージェントは渡されず、この表示は出ないと思われる。
   const projectNames = useMemo(
     () => new Set(projectAgents.map((agent) => agent.name)),
     [projectAgents],
@@ -94,7 +96,7 @@ export const AgentSelectionStep = ({
   // 【補足】下キーはブロックを表示順（project → user → builtin → extension → project）に巡回する。
   // 上キーの移動先は表示順の逆になっていない箇所がある（例: project の先頭で上を押すと extension ではなく
   // builtin へ、extension の先頭で上を押すと builtin ではなく user へ移動する）。
-  // keyMatchers[Command.SELECTION_UP] は ↑ キーと Ctrl+P などの別名をまとめて判定する（keyMatchers.ts）。
+  // keyMatchers[Command.SELECTION_UP] は ↑ キー・k・Ctrl+P をまとめて判定する（定義は config/keyBindings.ts）。
   useKeypress(
     (key) => {
       const { name } = key;
@@ -418,9 +420,16 @@ export const AgentSelectionStep = ({
     builtinAgents.length +
     extensionAgents.length;
 
+  // 【補足】下の JSX 内コメントの訳:
+  //   Project Level Agents → プロジェクトレベルのエージェント（見出しのパスは先頭エージェントの
+  //     ファイルパスからファイル名を除いたディレクトリ）
+  //   User Level Agents → ユーザーレベルのエージェント
+  //   Built-in Agents → 組み込みエージェント
+  //   Extension Agents → 拡張機能が提供するエージェント
+  //   Agent count summary → エージェント数のまとめ
   return (
     <Box flexDirection="column">
-      {/* Project Level Agents （プロジェクトレベルのエージェント。見出しのパスは先頭エージェントのファイルパスからファイル名を除いたもの） */}
+      {/* Project Level Agents */}
       {projectAgents.length > 0 && (
         <Box flexDirection="column" marginBottom={1}>
           <Text color={theme.text.primary} bold>
@@ -439,7 +448,7 @@ export const AgentSelectionStep = ({
         </Box>
       )}
 
-      {/* User Level Agents （ユーザーレベルのエージェント） */}
+      {/* User Level Agents */}
       {userAgents.length > 0 && (
         <Box
           flexDirection="column"
@@ -461,7 +470,7 @@ export const AgentSelectionStep = ({
         </Box>
       )}
 
-      {/* Built-in Agents （組み込みエージェント） */}
+      {/* Built-in Agents */}
       {builtinAgents.length > 0 && (
         <Box
           flexDirection="column"
@@ -481,7 +490,7 @@ export const AgentSelectionStep = ({
         </Box>
       )}
 
-      {/* Extension Agents （拡張機能が提供するエージェント） */}
+      {/* Extension Agents */}
       {extensionAgents.length > 0 && (
         <Box flexDirection="column">
           <Text color={theme.text.primary} bold>
@@ -498,7 +507,7 @@ export const AgentSelectionStep = ({
         </Box>
       )}
 
-      {/* Agent count summary （エージェント数のまとめ） */}
+      {/* Agent count summary */}
       {(projectAgents.length > 0 ||
         userAgents.length > 0 ||
         builtinAgents.length > 0 ||

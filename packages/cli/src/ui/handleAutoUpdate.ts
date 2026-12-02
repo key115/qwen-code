@@ -56,7 +56,9 @@ export async function handleAutoUpdate(
   // so if we get here, auto-update is enabled (or undefined, which defaults to enabled).
   // enableAutoUpdate はこの関数を呼ぶ前に llm.tsx でチェック済みなので、ここに来た時点で
   // 自動更新は有効（または未定義で、既定では有効扱い）である。
-  // 【補足】ただし ui/update-relaunch.ts など他の経路からも呼ばれるため、念のため設定を再確認している。
+  // 【注意: 実装との差異】llm.tsx は現在のリポジトリに存在しない（古い記述）。現在の呼び出し元は
+  // startup/startup-prefetch.ts と ui/update-relaunch.ts。
+  // 【推測】呼び出し元に依らず安全側に倒すため、ここで設定を再確認している。
   const isAutoUpdateEnabled =
     settings.merged.general?.enableAutoUpdate !== false;
 

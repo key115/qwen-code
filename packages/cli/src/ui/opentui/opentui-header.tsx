@@ -239,7 +239,7 @@ function buildBanner(
     Math.max(3, maxPathLength),
   );
   // 【補足】モデル名の後ろの「(/model to change)」ヒントは、パネル内容幅に収まるときだけ出す。
-  // パスはホームを "~" に置換して中間を省略し、それでも長ければ先頭から切り詰める。
+  // パスはホームを "~" に置換して中間を省略し、それでも長ければ先頭 maxPathLength 文字だけ残して末尾を切り捨てる。
   const displayPath =
     maxPathLength <= 0
       ? ''

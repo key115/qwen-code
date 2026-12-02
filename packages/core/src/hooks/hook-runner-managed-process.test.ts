@@ -15,11 +15,22 @@ import {
 } from './hook-command-cgroup.js';
 import { HookEventName, HookType, type HookInput } from './types.js';
 
+// 【補足】このファイルの役割: hookRunner.ts の HookRunner.executeHook() を waitForProcessTree: true（マネージド/ホスト型実行）で
+// 呼んだときの、cgroup v2 によるコマンドフックの隔離とプロセスツリー追跡を検証するテスト。
+// この経路は packages/cli/src/serve/managed-hook-runtime.ts から使われ、hook-command-cgroup.ts の HookCommandCgroup で
+// フックのコマンドを cgroup の「ユニット」に閉じ込め、子孫プロセスまで終わったこと（processTreeDrained）を確認してから結果を返す。
+// - 'managed command admission': 隔離が使えない環境ではコマンドを一切実行せずに拒否する（推測で続行しない）こと。
+// - 'managed command process receipt': 実際に cgroup が使える Linux 環境（環境変数 QWEN_MANAGED_HOOK_CGROUP_ROOT が必要）でのみ実行し、
+//   デタッチした子孫まで待つ・中断時に SIGTERM を無視する子孫も SIGKILL で止める、などを検証する。
+//
+// 【補足】node:child_process の spawn を「本物を呼ぶスパイ」に差し替える（importOriginal で元のモジュールを取得）。
+// 特定のテストだけ mockReturnValueOnce で戻り値の子プロセスを差し替えられるようにするため。
 vi.mock('node:child_process', async (importOriginal) => {
   const original = await importOriginal<typeof import('node:child_process')>();
   return { ...original, spawn: vi.fn(original.spawn) };
 });
 
+// 【補足】委譲された cgroup v2 ディレクトリ。Linux でこれが設定されているときだけ実プロセスのテスト群（describe.skipIf）を動かす。
 const cgroupRoot = process.env['QWEN_MANAGED_HOOK_CGROUP_ROOT'];
 const hasCgroup = process.platform === 'linux' && Boolean(cgroupRoot);
 let cwd: string;
@@ -39,6 +50,8 @@ function input(eventName = HookEventName.PreToolUse): HookInput {
     timestamp: new Date().toISOString(),
   };
 }
+// 【補足】pid のプロセスがもう生きていないことを確認する。/proc/<pid>/stat が無い（ENOENT）か、状態が 'Z'（ゾンビ＝終了済みで回収待ち）ならよい。
+// stat の形式は `pid (comm) 状態 ...` なので、') ' の後の 1 文字目が状態になる。
 async function expectNotLive(pid: number) {
   try {
     const stat = await readFile(`/proc/${pid}/stat`, 'utf8');
@@ -47,7 +60,11 @@ async function expectNotLive(pid: number) {
     if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
   }
 }
+// 【補足】隔離（cgroup）を用意できるか、という「受け入れ判定」の段階を検証する。どれもフックのコマンドを実行させないことが要点。
 describe('managed command admission', () => {
+  // 【補足】存在しない cwd を指定した子プロセスを spawn の戻り値に差し込み、ランチャー起動自体を ENOENT で失敗させる。
+  // HookCommandCgroup.create もスパイで偽のユニットに置き換える。起動失敗が確定した後は、ユニットを remove() するだけで、
+  // 既に削除したユニットに対して waitForEmpty()（空になるまで待つ）や terminate()（終了処理）を呼ばないことを確認する。
   it('does not drain a removed unit after a launcher spawn error has settled', async () => {
     const child = childProcess.spawn(process.execPath, ['--eval', ''], {
       cwd: path.join(cwd, 'missing'),
@@ -90,6 +107,8 @@ describe('managed command admission', () => {
     expect(terminate).not.toHaveBeenCalled();
   });
 
+  // 【補足】cgroupRoot が未指定、または存在しないパスなら HookCommandIsolationUnavailableError で失敗し、
+  // コマンドの副作用（forbidden-effect ファイルの作成）が起きていないことを確認する。
   it.each([undefined, '/definitely-missing-qwen-cgroup'])(
     'rejects unavailable isolation before command execution (%s)',
     async (root) => {
@@ -114,6 +133,8 @@ describe('managed command admission', () => {
       ).rejects.toThrow();
     },
   );
+  // 【補足】cgroup ではない普通のディレクトリを cgroupRoot に渡しても、cgroup であるという偽の証拠として受け入れず拒否する。
+  // （cgroup.procs 等のファイルを作れば騙せるような判定になっていないことの確認）
   it('rejects an ordinary directory instead of accepting fake cgroup evidence', async () => {
     const result = await new HookRunner().executeHook(
       { type: HookType.Command, command: 'printf effect > forbidden-effect' },
@@ -128,7 +149,12 @@ describe('managed command admission', () => {
     ).rejects.toThrow();
   });
 });
+// 【補足】describe.skipIf(条件) は条件が真のときこの describe 全体をスキップする。
+// 実際の cgroup 環境で、フックのプロセスツリー全体が終わるまで結果を返さない（受領の確定）ことを検証する。
 describe.skipIf(!hasCgroup)('managed command process receipt', () => {
+  // 【補足】launch.mjs は detached: true（別プロセスグループ）で child.mjs を起動してすぐ終了する。
+  // プロセスグループ単位の追跡では見失う子孫だが、cgroup のメンバーとしては残るので、HookRunner は 'release' ファイルが作られて
+  // 子孫が終わるまで結果を返さない（completed が false のまま）ことを確認する。finally で子孫を確実に殺して後片付けする。
   it('waits for a detached descendant after the original process group exits', async () => {
     await writeFile(
       path.join(cwd, 'child.mjs'),
@@ -192,10 +218,13 @@ child.unref();`,
           process.kill(-pid, 'SIGKILL');
         } catch {
           // The detached descendant already exited.
+          // デタッチした子孫はすでに終了している（kill 失敗は無視してよい）。
         }
       }
     }
   });
+  // 【補足】シェルがバックグラウンドの子孫を残して即終了し、stdout/stderr も閉じられた場合でも、
+  // 子孫が 0.2 秒後に finished を書き終えるまで待ってから成功を返すことを確認する。
   it('waits for descendants even when the root and output streams already closed', async () => {
     let completed = false;
     const pending = new HookRunner()
@@ -222,6 +251,8 @@ child.unref();`,
     });
     expect(await readFile(path.join(cwd, 'finished'), 'utf8')).toBe('done');
   });
+  // 【補足】trap "" TERM で SIGTERM を無視するシェルを中断した場合、SIGKILL（cgroup.kill）へのエスカレーションを経て
+  // プロセスが実際に消えたことを確認してから 'cancelled' を返す（中断を「確定」と報告する前に本当に止まったことを保証する）。
   it('waits beyond SIGKILL escalation before certifying cancellation', async () => {
     const controller = new AbortController();
     const pending = new HookRunner().executeHook(
@@ -248,6 +279,8 @@ child.unref();`,
     });
     await expectNotLive(pid);
   });
+  // 【補足】SIGTERM を無視するデタッチした子孫も、中断の完了前に強制終了される。完了後に 'release' を作っても
+  // 子孫が forbidden-effect を書けない（＝もう生きていない）ことで、中断後にフックの副作用が起きないことを確認する。
   it('kills a detached descendant that ignores SIGTERM before cancellation settles', async () => {
     await writeFile(
       path.join(cwd, 'holder.mjs'),
@@ -301,10 +334,13 @@ spawn(process.execPath, ['holder.mjs'], {
           process.kill(-pid, 'SIGKILL');
         } catch {
           // A failed assertion must not leave the test descendant alive.
+          // アサーションが失敗しても、テスト用の子孫プロセスを生かしたままにしてはならない。
         }
       }
     }
   });
+  // 【補足】高頻度に発火する MessageDisplay のような表示系フックでも、cgroup の管理下で実行され、
+  // 最終的な出力（JSON の { continue: true }）が正しく取得されることを確認する。
   it('keeps display hooks owned and captures their final result', async () => {
     const result = await new HookRunner().executeHook(
       {

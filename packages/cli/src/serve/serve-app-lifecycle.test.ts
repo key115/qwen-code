@@ -13,6 +13,14 @@ import {
   installServeAppLifecycle,
 } from './serve-app-lifecycle.js';
 
+// 【補足】このファイルの役割: packages/cli/src/serve/serve-app-lifecycle.ts の ServeAppLifecycleController
+// （Express アプリと HTTP リスナーの「受付開始（admission）→ブート→停止（ドレイン）」を管理する）を、
+// 実際の node:http サーバーを 127.0.0.1 のエフェメラルポート（listen(0)）で立てて検証する。
+// 本番では server.ts の createServeApp() が installServeAppLifecycle() を呼び、
+// run-qwen-serve.ts が bindServer() で listen 前のサーバーを結び付ける。
+
+// 【補足】テスト中に作ったサーバーを記録し、afterEach でまだ listen 中のものだけ close して
+// ポートやハンドルのリークを防ぐ。
 const servers = new Set<ReturnType<typeof createServer>>();
 
 afterEach(async () => {
@@ -32,6 +40,8 @@ afterEach(async () => {
 });
 
 describe('ServeAppLifecycle', () => {
+  // 【補足】受付開始（admission）は「listen 完了」と「ホスト起動完了（startupReady）」の両方が揃ってから。
+  // listen 直後はまだブート関数が呼ばれず、markReady() で startupReady を解決した後に 1 回だけ呼ばれることを確認する。
   it('opens boot only after the bound listener and host startup are ready', async () => {
     const app = express();
     const lifecycle = installServeAppLifecycle(app);
@@ -53,6 +63,11 @@ describe('ServeAppLifecycle', () => {
     await vi.waitFor(() => expect(boot).toHaveBeenCalledOnce());
   });
 
+  // 【補足】不正な使い方の拒否を検証する:
+  // (1) 未バインドで awaitBootAdmission() → conversation_runtime_unavailable で reject
+  // (2) すでに listen 中のサーバーの bindServer() → 「最初の listen より前に」と例外
+  // (3) 1 つのコントローラーへ 2 台目のサーバーを bind → 「1 台だけ」と例外
+  // (4) close() 済みのコントローラーへの bind → 例外
   it('rejects unbound, already-listening, and duplicate binding', async () => {
     const app = express();
     const lifecycle = installServeAppLifecycle(app);
@@ -82,6 +97,9 @@ describe('ServeAppLifecycle', () => {
     );
   });
 
+  // 【補足】埋め込み利用（direct-embed: 外部コードが app を自前のサーバーで動かす形態）で、
+  // listen 前にサーバーエラー（ポート使用中など）が起きた場合、ブートは開始されず、
+  // close() でアプリ側のドレイン（後片付け）だけは確実に実行されることを確認する。
   it('runs direct-embed cleanup after a pre-listen server error', async () => {
     const app = express();
     const lifecycle = installServeAppLifecycle(app);
@@ -100,6 +118,9 @@ describe('ServeAppLifecycle', () => {
     expect(boot).not.toHaveBeenCalled();
   });
 
+  // 【補足】close() の完了条件: リスナー停止・アプリのドレイン・ホストのドレインの 3 つすべての完了。
+  // 外から解決できる Promise（releaseApp / releaseHost）で各ドレインを保留させ、
+  // 1 つ解放しただけでは close() が完了しないことを段階的に確認する。
   it('waits for listener, app, and host drain before completing close', async () => {
     const app = express();
     const lifecycle = installServeAppLifecycle(app);
@@ -130,6 +151,8 @@ describe('ServeAppLifecycle', () => {
     expect(closed).toHaveBeenCalledOnce();
   });
 
+  // 【補足】埋め込み側が lifecycle.close() ではなく server.close() を直接呼んだ場合でも、
+  // 同じ後片付け（アプリのドレイン）がちょうど 1 回走り、app から同じコントローラーを取得できることを確認する。
   it('uses the same cleanup when the embed closes the server directly', async () => {
     const app = express();
     const lifecycle = installServeAppLifecycle(app);
@@ -147,6 +170,8 @@ describe('ServeAppLifecycle', () => {
     expect(getServeAppLifecycle(app)).toBe(lifecycle);
   });
 
+  // 【補足】応答しないまま保留される /hold リクエストを張った状態で、埋め込み側がすでに server.close() した場合でも、
+  // lifecycle.close({ timeoutMs: 0 }) が残存接続を強制切断して完了する（ハングしない）ことを確認する。
   it('force-closes active connections when an embed listener is already closing', async () => {
     const app = express();
     let requestStarted: (() => void) | undefined;
@@ -179,6 +204,14 @@ describe('ServeAppLifecycle', () => {
     // closeListener() had an upgraded-peer pin. The upgrade is accepted raw
     // so no ws server owns the socket and only the tracked-destroy sweep
     // can release it.
+    //
+    // 日本語
+    // waitForClosingListener() は強制切断を行う 2 つ目の呼び出し箇所だが、これまで upgrade 済みピアの
+    // 検証（pin）があったのは closeListener() だけだった。ここでは upgrade を生のまま受け付けるので、
+    // ソケットを所有する ws サーバーが存在せず、追跡済みソケットを destroy する一掃処理だけがそれを解放できる。
+    // 【補足】closeAllConnections() は upgrade で HTTP パーサーから切り離されたソケットには効かないため、
+    // コントローラーが 'connection' イベントで追跡しているソケット集合（openSockets）の強制 destroy が必要になる。
+    // クライアントは net ソケットで手書きの WebSocket ハンドシェイクを送り、101 応答を受けた時点で接続済みとする。
     const app = express();
     const lifecycle = installServeAppLifecycle(app);
     const server = createServer(app);
@@ -212,6 +245,8 @@ describe('ServeAppLifecycle', () => {
     }
   });
 
+  // 【補足】すでに閉じたソケットは追跡集合から除去され、停止時の強制切断で destroy() が再度呼ばれないことを確認する
+  // （閉じたソケットを持ち続けるとメモリリークや二重 destroy になるため）。
   it('prunes closed sockets before the shutdown force-close sweep', async () => {
     const lifecycle = installServeAppLifecycle(express());
     const server = createServer();
@@ -244,6 +279,7 @@ describe('ServeAppLifecycle', () => {
       const destroyClosed = vi.spyOn(closedSocket, 'destroy');
 
       // A second live socket keeps the force timer necessary and observable.
+      // 2 本目の生きたソケットがあることで、強制切断タイマーが必要な状態になり、その動作を観測できる。
       secondClient = await connectClient();
       await vi.waitFor(() => expect(accepted).toHaveLength(2));
       await lifecycle.close({ timeoutMs: 0 });
@@ -256,6 +292,8 @@ describe('ServeAppLifecycle', () => {
     }
   });
 
+  // 【補足】アプリのドレインが同期的に例外を投げても、ホストのドレインとリスナー停止は開始され、
+  // close() 自体はその例外で reject されることを確認する（1 つの失敗で他の後片付けを取りこぼさない）。
   it('starts every drain and listener close when one drain throws synchronously', async () => {
     const app = express();
     const lifecycle = installServeAppLifecycle(app);
@@ -274,6 +312,8 @@ describe('ServeAppLifecycle', () => {
     expect(server.listening).toBe(false);
   });
 
+  // 【補足】受付開始時の自動ブートが失敗した後（bootPromise がクリアされた後）に、
+  // startBoot() による明示的な再試行が受け付けられて成功することを確認する。
   it('tracks an explicit boot retry after the automatic attempt fails', async () => {
     const app = express();
     const lifecycle = installServeAppLifecycle(app);
@@ -294,6 +334,7 @@ describe('ServeAppLifecycle', () => {
     expect(automaticBoot).toHaveBeenCalledTimes(2);
   });
 
+  // 【補足】明示的なブート再試行が実行中なら、close() はリスナーを止めた後もそのブート完了を待ってから完了する。
   it('waits for an explicit boot retry before completing close', async () => {
     const app = express();
     const lifecycle = installServeAppLifecycle(app);
@@ -320,6 +361,8 @@ describe('ServeAppLifecycle', () => {
     expect(closed).toHaveBeenCalledOnce();
   });
 
+  // 【補足】close() で受付が封印（seal）された後の startBoot() は、ブート関数を呼ばずに
+  // conversation_runtime_unavailable エラーで拒否されることを確認する。
   it('rejects a late boot after shutdown has sealed admission', async () => {
     const app = express();
     const lifecycle = installServeAppLifecycle(app);
@@ -337,6 +380,8 @@ describe('ServeAppLifecycle', () => {
     expect(boot).not.toHaveBeenCalled();
   });
 
+  // 【補足】ホスト起動（startupReady）の失敗は、内部の詳細メッセージ（'private startup detail'）をそのまま出さず、
+  // 構造化エラー（code: conversation_runtime_unavailable, retryable: true）に変換されることを確認する。
   it('maps host startup failure to the structured unavailable error', async () => {
     const app = express();
     const lifecycle = installServeAppLifecycle(app);
@@ -359,6 +404,9 @@ describe('ServeAppLifecycle', () => {
     });
   });
 
+  // 【補足】WebSocket 等の転送層が upgrade を引き受けていない間は、upgrade 要求が Node の既定動作どおり
+  // 通常のリクエストハンドラーにフォールスルーし、404 が返ることを確認する。
+  // コントローラーが 'upgrade' リスナーを登録してしまうとこの既定動作が抑止され、応答が返らなくなる。
   it('keeps the request-handler fall-through for upgrades while no transport owns them', async () => {
     const app = express();
     app.use((_req, res) => {
@@ -397,6 +445,9 @@ describe('ServeAppLifecycle', () => {
     req.end();
     // A suppressed fall-through parks the upgrade with no response at all;
     // report that cause explicitly instead of burning the test timeout.
+    // フォールスルーが抑止されると、upgrade 要求は何の応答もないまま放置される。
+    // テストのタイムアウトまで待つのではなく、その原因を明示的に報告する。
+    // 【補足】Promise.race で 2 秒の上限付き待機にしている。
     let timer: NodeJS.Timeout | undefined;
     const bounded = new Promise<never>((_resolve, reject) => {
       timer = setTimeout(

@@ -11,6 +11,16 @@ import { isSafeImageSrc } from '../messages/Markdown';
 import { Popover, PopoverContent, PopoverTrigger } from '../ui/popover';
 import { SourceList } from './SourceList';
 
+// 【補足】このファイルの役割: アシスタントの 1 ターン（1 回の応答）で参照された情報源の件数を
+// 小さなボタンで表示し、ホバー・フォーカス・クリックでポップオーバー（Popover）に一覧
+// （./SourceList.tsx）を出すコンポーネント。
+// 主な呼び出し元: components/messages/AssistantMessage.tsx。ターンと情報源の対応付けは
+// ./sourceEntries.ts の getSourcesByTurn()（components/MessageList.tsx から呼ばれる）で計算される。
+// 【補足】開閉の挙動:
+// - ポインターを載せる/フォーカスすると開き、離れると 200ms 後に閉じる（ボタンとポップオーバー間の移動を許すため）
+// - クリックすると「固定（pinned）」され、ポインターが離れても閉じない
+// - タッチ操作ではホバーで開かない（pointerType === 'touch' を除外）
+// - Enter / Space / ↓ キーで開き、ポップオーバー内の最初のボタンへフォーカスを移す
 export function TurnSources({
   sources,
   onOpen,
@@ -23,9 +33,14 @@ export function TurnSources({
   const [open, setOpen] = useState(false);
   const trigger = useRef<HTMLButtonElement>(null);
   const content = useRef<HTMLDivElement>(null);
+  // 【補足】pinned: クリックで固定表示中か。restoredFocus: Esc 等でフォーカスをボタンへ戻した直後か
+  // （戻したフォーカスによって閉じる判定が妨げられないようにするため）。timer: 遅延クローズ用タイマー。
   const pinned = useRef(false);
   const restoredFocus = useRef(false);
   const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  // 【補足】埋め込み先（ホストアプリ）がカスタマイズで情報源アイコンを差し替えられる。ホスト提供の関数は
+  // 信頼できないため、例外を握りつぶし、isSafeImageSrc() で安全な画像 URL の場合だけ採用する。
+  // 採用されなければ既定の knowledge.svg を使う。
   const icon = useMemo(() => {
     try {
       const value = getAssistantSourcesIcon?.(sources);
@@ -41,6 +56,8 @@ export function TurnSources({
     cancel();
     setOpen(true);
   };
+  // 【補足】ポインター/フォーカスが離れたときの遅延クローズ。200ms 後に、ボタンにもポップオーバーにも
+  // フォーカスが残っていなければ閉じる。`:focus-within` は子孫にフォーカスがあるかを判定する CSS 疑似クラス。
   const leave = () => {
     cancel();
     if (pinned.current) return;
@@ -52,6 +69,10 @@ export function TurnSources({
         setOpen(false);
     }, 200);
   };
+  // 【補足】アンマウント時にタイマーを解除する。情報源が 0 件なら何も描画しない
+  // （フック呼び出しの後で早期 return するのは、React のフックの呼び出し順を一定に保つため）。
+  // ポップオーバー内の SourceList で項目を開いたら、フォーカスをボタンへ戻して固定を解除し、閉じる。
+  // getShadowAwareActiveElement は Shadow DOM 内に埋め込まれた場合でも実際のフォーカス要素を得るためのもの。
   useEffect(() => () => clearTimeout(timer.current), []);
   if (!sources.length) return null;
   return (

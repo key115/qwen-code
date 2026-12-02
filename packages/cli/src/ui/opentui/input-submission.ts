@@ -178,7 +178,8 @@ export interface OpenTuiComposerSlot {
 }
 
 /** Puts a prompt back in the composer, or keeps it until one mounts. （プロンプトを入力欄に戻す。入力欄が無ければマウントされるまで保持する） */
-// 【補足】start-opentui-ui.tsx の useOpenTuiLiveTurn の onPromptReturned から呼ばれる。
+// 【補足】start-opentui-ui.tsx の useOpenTuiLiveTurn の onPromptReturned から呼ばれるほか、
+// opentui-app-shell.tsx でも実行を拒否されたキュー中のコマンドを入力欄へ戻すのに使われる。
 export function returnToComposer(
   slot: OpenTuiComposerSlot,
   submission: OpenTuiInputSubmission,

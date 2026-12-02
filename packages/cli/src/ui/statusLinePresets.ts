@@ -52,8 +52,9 @@ export interface StatusLinePresetItem {
 
 // 【補足】settings.json の ui.statusLine に保存されるプリセット設定の形。
 // type: 'preset' で、コマンド実行型のステータスライン設定と区別する。
-// hideContextIndicator は【推測】プリセット側でコンテキスト使用率を出す場合に、
-// 既存のコンテキスト残量インジケーターを隠すかどうかのフラグ。
+// hideContextIndicator はフッター（components/Footer.tsx）のコンテキスト使用量インジケーターを
+// 隠すかどうかの 3 状態フラグ（true / false / 未設定）。未設定なら hooks/useStatusLine.ts の
+// resolveHideContextIndicator() が、プリセットに context-used / context-remaining が含まれるかで自動判定する。
 export interface StatusLinePresetConfig {
   type: 'preset';
   items: StatusLinePresetItemId[];
@@ -339,7 +340,8 @@ export function inferPullRequestNumber(
 
 // 【補足】生の値から描画用データ（StatusLinePresetData）を作る。
 // usedPercentage = 現在のプロンプトトークン数 / コンテキストウィンドウサイズ を小数第 1 位で丸め、
-// 0〜100 の範囲にクランプする（サイズ不明なら 0）。projectName はカレントディレクトリ名。
+// 0〜100 の範囲にクランプする（サイズ不明なら 0）。projectName は currentDir（呼び出し元が渡す
+// 作業対象ディレクトリ。config.getTargetDir() 等）の末尾のディレクトリ名。
 // 呼び出し元: hooks/useStatusLine.ts と ./status-line-model.ts の getPreviewData()。
 export function buildStatusLinePresetData(params: {
   sessionId: string;

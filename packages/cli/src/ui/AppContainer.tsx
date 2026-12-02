@@ -435,7 +435,7 @@ export function shouldDrainMessageQueue({
 }
 
 // 【補足】キュー済み送信（ユーザー入力・Goal 継続ターン・ピアメッセージ）を順番に 1 件ずつ submitQuery へ流すカスタムフック。
-// 【補足】AppContainer 本体から呼ばれる（handleFinalSubmit 付近）。1 件送るごとに queueDrainNonce を進めて effect を再実行し、次の 1 件を処理する。
+// 【補足】AppContainer 本体の後半（uiState を組み立てる直前）から呼ばれる。1 件送るごとに queueDrainNonce を進めて effect を再実行し、次の 1 件を処理する。
 // 【補足】送信の受付（admission）に失敗した場合は、エントリをキューへ戻し admissionFailureRef に失敗時の状況を記録して、
 // 【補足】状況（キュー件数・Goal キュー版数・ストリーミング状態など）が変わるまで再試行しない（無限ループ防止）。
 export function useQueuedSubmissionDrain({
@@ -1887,7 +1887,7 @@ export const AppContainer = (props: AppContainerProps) => {
     flush: () => void;
   } | null>(null);
 
-  // 【補足】自動更新（新バージョン通知）のハンドラーを登録する。../ui/handleAutoUpdate.js の setUpdateHandler が返す cleanup で解除する。
+  // 【補足】自動更新（新バージョン通知）のハンドラーを登録する。./handleAutoUpdate.js の setUpdateHandler が返すハンドラーの cleanup() で解除する。
   useEffect(() => {
     const handler = setUpdateHandler(
       historyManager.addItem,
@@ -4325,7 +4325,7 @@ export const AppContainer = (props: AppContainerProps) => {
 
       // Check if speculation has results for this submission
       // この送信に対して投機実行の結果があるか確認する
-      // 【補足】投機実行の提案文と送信内容が完全一致し、実行が完了済みで、ワークフロー意図が不要な場合だけ結果を採用する。
+      // 【補足】投機実行の提案文と送信内容が完全一致し、実行が完了済みで、ワークフロー意図が不要かつワークフローモード中でない場合だけ結果を採用する。
       const spec = speculationRef.current;
       const needsWorkflowIntent =
         spec.status === 'completed' &&
@@ -4357,7 +4357,8 @@ export const AppContainer = (props: AppContainerProps) => {
             );
             // Speculation completed fully (no boundary) — render results in UI
             // 投機実行が完全に（境界なしで）完了した — 結果を UI に描画する
-            // 【補足】コード上はここで boundary の有無を判定しておらず、常にこのブロックが実行される（boundary の種別はログに記録するのみ）。
+            // 【補足】ここでは boundary を再判定しないが、境界で止まった投機実行は status が 'boundary' になるため、
+            // 【補足】上の採用条件（spec.status === 'completed'）の時点で既に除外されている（packages/core/src/followup/speculation.ts）。
             {
               const now = Date.now();
 
@@ -4509,7 +4510,8 @@ export const AppContainer = (props: AppContainerProps) => {
 
   // Welcome back functionality (must be after handleFinalSubmit)
   // 「おかえりなさい」機能（handleFinalSubmit より後に置く必要がある）
-  // 【補足】useWelcomeBack: 前回の続きのプロジェクト要約を表示し、選択に応じて handleFinalSubmit で続きのプロンプトを送る。
+  // 【補足】useWelcomeBack: 前回のプロジェクト要約（.qwen/PROJECT_SUMMARY.md）を基に「おかえりなさい」ダイアログを出し、
+  // 【補足】「続ける」を選ぶと続きのプロンプトを入力欄に差し込む（送信はしない。渡している handleFinalSubmit はフック内で未使用）。
   const {
     welcomeBackInfo,
     showWelcomeBackDialog,
@@ -6489,6 +6491,7 @@ export const AppContainer = (props: AppContainerProps) => {
     }
     // Exit cleanup is handled by setWindowTitle() in llm.tsx → process.on('exit')
     // 終了時の後始末は llm.tsx の setWindowTitle() → process.on('exit') で行われる
+    // 【補足】【注意: 実装との差異】setWindowTitle() は現在 llm.tsx ではなく ./startInteractiveUI.tsx に定義されており、そこで exit 時にタイトルを空に戻している。
   }, [
     sessionName,
     streamingState,

@@ -137,7 +137,7 @@ export interface RecoverFindingsResult {
   recordDirUnreadable: string | null;
 }
 
-// 【補足】キー中の `--round-<数字>`（後ろに `--` が続くか末尾）を捕捉する正規表現。例: `reverse-audit--round-3` → 3。
+// 【補足】キー中の `--round-<数字>`（後ろに `--` が続くか末尾）を捕捉する正規表現。例: `reverse-audit--chunk-13--round-2--<digest>` → 2。
 const ROUND_IN_KEY_RE = /--round-(\d+)(?:--|$)/;
 
 /**

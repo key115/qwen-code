@@ -1,3 +1,10 @@
+// 【補足】このファイルの役割: サイドバーの「アクティビティ」ビュー。ユーザーの対応が必要なセッション
+// （入力待ち・承認待ち・エラー・未読など）を「優先」セクションに、ピン留めを「ピン留め」セクションに、
+// それ以外の最近のセッションを日付ごとに並べ、既読化・一括アーカイブ・元に戻す（undo）を提供する。
+// - WebShellSidebar.tsx が ActivityView / useActivityOperations / readActivityPreferences /
+//   ACTIVITY_PREFERENCES_EVENT を利用する。
+// - どのセッションをどのセクションに入れるか、並び順の「スナップショット」は activity-model.ts が担当する。
+//   スナップショットはビューを開いた時点の優先順位を固定し、閲覧中に行が勝手に並び替わらないようにする仕組み。
 import {
   useCallback,
   useEffect,
@@ -34,10 +41,16 @@ import { SidebarSectionHeader } from './SidebarSectionHeader';
 import { hasLiveWork } from '../../session-catalog/session-live-work';
 import sidebarStyles from './WebShellSidebar.module.css';
 
+// 【補足】表示オプション（優先/ピン留め/スケジュール済みセクションの表示有無）を保存する localStorage のキーと、
+// 変更を同一ウィンドウ内の他コンポーネント（WebShellSidebar.tsx）へ知らせるためのカスタムイベント名。
+// localStorage の標準 'storage' イベントは「他のタブ」での変更しか通知しないため、自前のイベントが必要になる。
 const PREFERENCES_KEY = 'qwen-code-activity-options-v1';
 export const ACTIVITY_PREFERENCES_EVENT =
   'qwen-code-activity-preferences-changed';
 
+// 【補足】localStorage から表示オプションを読み込む。JSON.parse の結果は unknown 型として受け、
+// `'priority' in value` や typeof による型ガード（型の絞り込み）で形を検証してから使う。
+// 形が合わない・読み込めない場合は既定値のコピーを返す（スプレッドでコピーし、既定値オブジェクトの改変を防ぐ）。
 export function readActivityPreferences(): ActivityPreferences {
   try {
     const value: unknown = JSON.parse(
@@ -60,16 +73,27 @@ export function readActivityPreferences(): ActivityPreferences {
       };
   } catch {
     /* Storage is optional in embedded hosts. */
+    // 埋め込み先のホストではストレージが使えない場合がある（使えなくても動作を続ける）。
   }
   return { ...DEFAULT_ACTIVITY_PREFERENCES };
 }
 
+// 【補足】一括操作の状態。undo: 直前のアーカイブを元に戻すための対象と、その時点の優先順キー。
+// pending: 操作実行中フラグ（二重実行防止）。result: 結果メッセージ（「N 件成功 / M 件失敗」など）。
 interface ActivityOperationState {
   undo?: { entries: ActivityEntry[]; priorityKeys: string[] };
   pending: boolean;
   result?: string;
 }
 
+// 【補足】一括操作の状態を保持するカスタムフック。WebShellSidebar.tsx がホスト/ワークスペースの組み合わせを
+// scope として呼び出し、ActivityView に operations として渡す（ビューを閉じても状態が残るよう親側で保持する）。
+// 仕組み:
+// - scope が変わると initial（新しい所有者オブジェクト）が作り直される。保存済み状態の owner が
+//   現在の initial と異なれば、古い scope の状態は無視して初期状態を返す。
+// - update() は、非同期処理の完了時点で scope が既に変わっていたら（currentOwner が別物なら）更新を捨てる。
+//   これにより、別ホスト/ワークスペースに切り替えた後に古い操作結果が表示されるのを防ぐ。
+// - change が同じ state を返したときは previous をそのまま返し、不要な再描画を避ける。
 export function useActivityOperations(scope: string) {
   const initial = useMemo(() => {
     const state: ActivityOperationState = { pending: false };
@@ -104,6 +128,12 @@ export function useActivityOperations(scope: string) {
   };
 }
 
+// 【補足】ActivityView の props。データ取得・アーカイブ等の実処理はすべて親（WebShellSidebar.tsx）から
+// コールバックで受け取り、このコンポーネントは表示と操作の組み立てに専念する。
+// - renderSession: 各セッション行の描画（preview は最新メッセージの抜粋）。
+// - onArchive / onUndo: 成功したエントリと失敗件数を返す（部分成功があり得るため）。
+// - loadPreview: 行ごとのプレビュー文字列を非同期に取得する。
+// - ReturnType<typeof useActivityOperations>: フックの戻り値の型をそのまま再利用する TypeScript の型演算。
 export interface ActivityViewProps {
   operations: ReturnType<typeof useActivityOperations>;
   entries: ActivityEntry[];
@@ -126,6 +156,13 @@ export interface ActivityViewProps {
   onPinnedExpandedChange: (expanded: boolean) => void;
 }
 
+// 【補足】アクティビティの 1 行。セッション行を描画しつつ、プレビューを非同期に読み込む。
+// - entry.key・アクティビティ時刻（stamp）・retry が変わると再取得する。entry 本体は ref 経由で参照し、
+//   オブジェクトの参照が変わっただけでは再取得しない。
+// - cancelled フラグで、行の切り替え/アンマウント後に届いた古い結果を捨てる。
+// - プレビューは最大 600 文字。[...text] でコードポイント単位に分割してから切るため、
+//   絵文字などのサロゲートペアを途中で切らない。
+// - 取得失敗時は「再試行」ボタンを出す。
 function ActivityRow({
   entry,
   renderSession,
@@ -174,6 +211,12 @@ function ActivityRow({
   );
 }
 
+// 【補足】アクティビティビュー本体。主な状態:
+// - preferences: 表示オプション。snapshot: 優先順の固定スナップショット（activity-model.ts）。
+// - budget: 表示する最大行数（「さらに表示」で 10 件ずつ増える）。
+// - suppressed: アーカイブ成功直後に、親の一覧更新を待たず即座に非表示にするキーの集合（楽観的更新）。
+// - restored: undo で復元したが、まだ親の一覧（entries）に現れていないエントリを一時的に補うリスト。
+// - confirmation: アーカイブ確認ダイアログの対象（null なら非表示）。
 export function ActivityView({
   operations,
   entries,
@@ -212,6 +255,8 @@ export function ActivityView({
   const [confirmation, setConfirmation] = useState<ActivityEntry[] | null>(
     null,
   );
+  // 【補足】アンマウント後に非同期処理の完了で setState しないためのマウント状態フラグ。
+  // （update() は親側の状態なのでアンマウント後も更新してよいが、ローカル状態は更新しない）
   const mounted = useRef(true);
   useEffect(() => {
     mounted.current = true;
@@ -219,11 +264,13 @@ export function ActivityView({
       mounted.current = false;
     };
   }, []);
+  // 【補足】一覧や設定が変わったら、既存の優先順を保ちつつ新しいエントリを末尾に追加する形でスナップショットを更新する。
   useEffect(() => {
     setSnapshot((previous) =>
       updateActivitySnapshot(previous, effectiveEntries, preferences),
     );
   }, [effectiveEntries, preferences]);
+  // 【補足】親の一覧に現れた復元済みエントリは restored から外す（二重表示防止）。変化が無ければ同じ配列を返す。
   useEffect(() => {
     setRestored((previous) => {
       const observed = new Set(entries.map((entry) => entry.key));
@@ -231,11 +278,13 @@ export function ActivityView({
       return next.length === previous.length ? previous : next;
     });
   }, [entries]);
+  // 【補足】表示オプションが変わるたびに localStorage へ保存し、カスタムイベントで WebShellSidebar.tsx に通知する。
   useEffect(() => {
     try {
       localStorage.setItem(PREFERENCES_KEY, JSON.stringify(preferences));
     } catch {
       /* Storage is optional in embedded hosts. */
+      // 埋め込み先のホストではストレージが使えない場合がある。
     }
     window.dispatchEvent(new Event(ACTIVITY_PREFERENCES_EVENT));
   }, [preferences]);
@@ -248,6 +297,12 @@ export function ActivityView({
       ),
     [effectiveEntries, preferences, snapshot, suppressed],
   );
+  // 【補足】表示グループの組み立て:
+  // 1. 優先（設定が有効なら）→ ピン留め（設定が有効なら）→ 日付ごとの最近のセッション（今日/昨日/曜日付き日付）。
+  //    「今日」の判定はスナップショットを開いた時刻（activatedAt）基準。
+  // 2. 何も無ければ空の「今日」グループを 1 つ置く（見出しとオプションメニューを必ず表示するため）。
+  // 3. 展開中のグループに上から順に budget 行を配分する（remaining を減らしながら slice）。
+  // 4. 表示しきれない行があるか、親にまだ未読込のページがあれば「さらに表示」を出す（more）。
   let remaining = budget;
   const allGroups = [
     ...(preferences.priority
@@ -316,6 +371,8 @@ export function ActivityView({
       0,
     ) > budget;
   const unread = sections.priority.filter(isActivityUnread);
+  // 【補足】一括操作の共通ラッパー。実行中なら何もしない（二重実行防止）、開始時に pending を立て、
+  // 例外時は失敗メッセージを設定し、finally で必ず pending を下ろす。
   const execute = async (action: () => Promise<void>) => {
     if (pending) return;
     update((previous) => ({ ...previous, pending: true, result: undefined }));
@@ -330,6 +387,8 @@ export function ActivityView({
       update((previous) => ({ ...previous, pending: false }));
     }
   };
+  // 【補足】確認ダイアログで承認された「優先」セクションのセッションを一括アーカイブする。
+  // 成功分は undo 用に、実行前の優先順キーと一緒に記録し、画面上は suppressed で即座に隠す。
   const archive = () => {
     const targets = confirmation;
     if (!targets) return;
@@ -362,6 +421,11 @@ export function ActivityView({
       );
     });
   };
+  // 【補足】先頭グループの見出し直下に出す通知群（取得失敗とリトライ、読み込み中、操作結果、元に戻すボタン）。
+  // 元に戻す（undo）の流れ:
+  // 1. onUndo で復元を依頼し、成功したキーの集合を作る。失敗分だけを undo に残す（再試行できるように）。
+  // 2. 成功分は isArchived: false にして restored に入れ、親の一覧に反映されるまで表示を補う。
+  // 3. suppressed から外し、アーカイブ前の優先順キーを先頭に戻したうえで重複を Set で除去する。
   const notices = (
     <>
       {unavailable && (
@@ -437,6 +501,8 @@ export function ActivityView({
       )}
     </>
   );
+  // 【補足】先頭グループの見出し右側に置く「…」ボタン（ドロップダウンのトリガー）。
+  // DropdownMenu 全体をセクションの外側で包んでいるため、トリガーとメニュー本体を離れた位置に置ける。
   const optionsMenu = (
     <DropdownMenuTrigger asChild>
       <button
@@ -449,6 +515,13 @@ export function ActivityView({
       </button>
     </DropdownMenuTrigger>
   );
+  // 【補足】描画構成:
+  // - 各グループは「行がある / 優先 / ピン留め / 先頭」のいずれかなら見出し付きで表示する。
+  // - 「さらに表示」: budget を 10 増やし、親に未取得ページがあれば onLoadMore で追加取得する。
+  //   onLoadMore は同期・非同期どちらでもよいよう Promise.resolve() で包んでから catch する。
+  // - アーカイブ確認ダイアログ: 実行中の処理があるセッション（hasLiveWork）を含む場合は「停止してアーカイブ」と警告する。
+  // - オプションメニュー: 表示オプションのリセット（既定値と異なる場合のみ表示。リセット後は最初のチェック項目へ
+  //   フォーカスを移す）、各セクションの表示切り替え、優先セクションの一括既読、既読のクリア、一括アーカイブ。
   return (
     <DropdownMenu>
       <section

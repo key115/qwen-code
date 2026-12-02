@@ -133,7 +133,9 @@ export interface ReviewContextVerdict {
   author: string;
   body: string;
   /** APPROVED | CHANGES_REQUESTED | COMMENTED | DISMISSED | PENDING | … */
-  // 判定の状態（承認、変更要求、コメントのみ、却下、保留中 など）。Aone の台帳用要約は常に 'COMMENTED' として扱う。
+  // 判定の状態（承認、変更要求、コメントのみ、却下、保留中 など）。
+  // 【補足】Aone では verdicts は常に空で、台帳マーカーを運ぶスレッドコメント（ledgerCarriers）を
+  // この形に変換するときに state を 'COMMENTED' に固定する（aone.ts の getReviewContext()）。
   state: string;
   submittedAt: string;
   /** The head commit the verdict was submitted against, when the platform

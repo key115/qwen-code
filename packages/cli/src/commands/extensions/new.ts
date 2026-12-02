@@ -52,7 +52,8 @@ async function createDirectory(path: string) {
 }
 
 // 【補足】まず出力先を新規作成し（既存なら例外）、テンプレートディレクトリ直下の各エントリを
-// fs.cp で再帰コピーする。template の値は check() で choices に一致することが保証済み。
+// fs.cp で再帰コピーする。template の値は yargs の choices 制約で一覧との一致が保証済み
+// （テンプレートが 0 件のときは check() が template 指定自体を拒否する）。
 async function copyDirectory(template: string, path: string) {
   await createDirectory(path);
 
@@ -155,7 +156,7 @@ export const newCommand: CommandModule = {
         // EXAMPLES_PATH via a ".."-laden value). When templates exist, the
         // `choices` constraint above already validates membership.
         // テンプレートがないときは位置引数に制約がない。
-        // 事前に検証しないと任意の値がコピー処理まで届き、コピー先を作った後で ENOENT になったり、パス指定によって EXAMPLES_PATH の外を参照したりする。
+        // 事前に検証しないと任意の値がコピー処理まで届き、コピー先を作った後で生の ENOENT で失敗したり、`..` を含む値で EXAMPLES_PATH の外を参照したりする。
         // テンプレートがあれば先の choices が一覧との一致を検証する。
         if (argv['template'] && choices.length === 0) {
           throw new Error(

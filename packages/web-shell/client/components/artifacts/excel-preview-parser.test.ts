@@ -7,10 +7,22 @@ import {
   projectExcelSheet,
 } from './excel-preview-parser';
 
+// 【補足】このファイルの役割: excel-preview-parser.ts（.xlsx を ExcelJS で読み込み、プレビュー用の軽量な
+// 表データに変換する。excel-preview.worker.ts の Web Worker から呼ばれる）のテスト。主な観点:
+// 1. 読み込み時のガード: 悪意ある/巨大なブック（範囲外の列定義、巨大・大量の結合セル）を、セルを
+//    実体化してメモリを使い果たす前に拒否すること（上限は excel-preview-types.ts の MAX_EXCEL_PREVIEW_*）
+// 2. 表示用への射影（projectExcelSheet）: 書式どおりの表示文字列、数式、色・スタイル、結合セル、
+//    セル数予算（100,000 セル）による切り詰め、要求されたシートだけを処理すること
+// テスト用ブックは ExcelJS で作り、ExcelJS では作れない不正な XML は JSZip で .xlsx（ZIP）を開いて直接書き換える。
+
+// 【補足】ExcelJS のブックを .xlsx バイト列に書き出し、テスト対象の loadExcelWorkbook で読み直すヘルパー。
 async function preview(workbook: ExcelJS.Workbook) {
   return loadExcelWorkbook(await workbook.xlsx.writeBuffer());
 }
 
+// 【補足】シートごとの結合セル範囲（例: 'A1:B2'）を、シート XML に <mergeCells> として直接書き込んだ
+// .xlsx を作る。ExcelJS の mergeCells API で巨大・不正な結合を作ると作成時点でセルを実体化したり拒否されたり
+// するため、XML を文字列置換して悪意あるファイルを再現している【推測】。
 async function mergedWorkbook(rangesBySheet: string[][]) {
   const workbook = new ExcelJS.Workbook();
   rangesBySheet.forEach((_ranges, index) => {
@@ -31,6 +43,8 @@ async function mergedWorkbook(rangesBySheet: string[][]) {
   return zip.generateAsync({ type: 'arraybuffer', compression: 'DEFLATE' });
 }
 
+// 【補足】<cols><col min max/> の列定義を直接書き込んだ .xlsx を作る。min/max に範囲外の値（0、16385 以上、
+// min > max）を入れて、読み込みガードが拒否するかを試すために使う。
 async function columnWorkbook(min: number, max: number) {
   const workbook = new ExcelJS.Workbook();
   workbook.addWorksheet('Columns').getCell('A1').value = 'Content';
@@ -47,6 +61,8 @@ async function columnWorkbook(min: number, max: number) {
   return zip.generateAsync({ type: 'arraybuffer', compression: 'DEFLATE' });
 }
 
+// 【補足】列定義の読み込みガード。Excel の列は最大 16,384（XFD）で、それを超える範囲や不正な範囲
+// （0 始まり、min > max）を、ExcelJS が列オブジェクトを大量生成（fromModel）する前に拒否することを検証する。
 describe('Excel preview column loading limits', () => {
   it.each([
     [1, 16385],
@@ -60,6 +76,8 @@ describe('Excel preview column loading limits', () => {
     const Column = new ExcelJS.Workbook().addWorksheet('Probe').getColumn(1)
       .constructor as { fromModel: () => unknown };
     // Keep malicious fixtures safe even if the load guard regresses.
+    // ロードガードが退行（regression）しても、悪意あるフィクスチャで実害が出ないようにしておく。
+    // 【補足】列の実体化（Column.fromModel）をモックで例外に差し替え、ガードより先に到達したら即失敗させる。
     const expand = vi.spyOn(Column, 'fromModel').mockImplementation(() => {
       throw new Error('Column materialization reached');
     });
@@ -73,6 +91,7 @@ describe('Excel preview column loading limits', () => {
     }
   });
 
+  // 【補足】境界値: 正当な最大 16,384 列の定義は受け付け、通常の結合セルも保持されることを確認する。
   it('accepts all 16,384 legal columns and preserves merges', async () => {
     const workbook = await loadExcelWorkbook(await columnWorkbook(1, 16384));
     const sheet = workbook.worksheets[0]!;
@@ -86,6 +105,8 @@ describe('Excel preview column loading limits', () => {
   });
 });
 
+// 【補足】結合セルの読み込みガード。結合範囲の合計面積（100,000 セル）と範囲数（10,000）の上限を、
+// シートをまたいだ合計で判定し、結合の展開（mergeCellsWithoutStyle）の前に拒否することを検証する。
 describe('Excel preview merge loading limits', () => {
   it.each<[string, string[][], string]>([
     ['one huge range', [['A1:XFD1048576']], 'Merged ranges are too large'],
@@ -120,6 +141,10 @@ describe('Excel preview merge loading limits', () => {
     ) as ExcelJS.Worksheet;
     // Never allow an intentionally malicious fixture to allocate cells, even if
     // the guard regresses. The expected limit error must precede expansion.
+    // ガードが退行しても、意図的に悪意を持たせたフィクスチャにセルを割り当てさせない。
+    // 想定する上限エラーは展開より先に起きなければならない。
+    // 【補足】複数シートのケースでは 1 枚目は上限内なので展開され、2 枚目で合計が上限を超えて拒否される。
+    // そのため展開回数の期待値は「1 枚目の範囲数」、単一シートなら 0 回になる。
     const expand = vi
       .spyOn(prototype, 'mergeCellsWithoutStyle')
       .mockImplementation(() => {});
@@ -137,6 +162,8 @@ describe('Excel preview merge loading limits', () => {
     }
   });
 
+  // 【補足】境界値: 面積がちょうど上限（10 列 × 10,000 行 = 100,000）なら受け付ける。また 2 冊を Promise.all で
+  // 並行して読み込んでも、予算（使用量のカウンター）がブックごとに独立していて互いに食い合わないことを確認する。
   it('accepts the exact area budget and isolates concurrent workbook budgets', async () => {
     const bytes = await mergedWorkbook([['$A$1:$J$10000']]);
     const books = await Promise.all([
@@ -152,6 +179,8 @@ describe('Excel preview merge loading limits', () => {
     }
   });
 
+  // 【補足】境界値: 範囲数がちょうど上限（10,000）なら受け付ける。実際の結合処理は範囲数の二乗の時間がかかるので、
+  // テストでは展開関数をモックにして呼び出し回数だけを確認する。
   it('accepts the exact range count without doing quadratic merge work in the test', async () => {
     const bytes = await mergedWorkbook([
       Array.from({ length: 10000 }, (_, i) => `A${i + 1}:B${i + 1}`),
@@ -171,7 +200,12 @@ describe('Excel preview merge loading limits', () => {
   });
 });
 
+// 【補足】読み込んだブックを表示用データに射影する projectExcelSheet / getExcelWorkbookInfo の検証。
 describe('Excel preview projection', () => {
+  // 【補足】数値書式（桁区切り・パーセント・ゼロ埋め・日付）を適用した表示文字列になること、
+  // 1904 年基準の日付システム（date1904: 主に旧 Mac 版 Excel の設定）でも日付がずれないこと、
+  // 数式は結果を表示し、結果が無ければ uncalculated: true とすること、エラー値・リッチテキストの表示、
+  // そして javascript: ハイパーリンクは捨てて文字列だけを表示する（スクリプト注入防止）ことを確認する。
   it.each([false, true])(
     'preserves display values with date1904=%s',
     async (date1904) => {
@@ -224,6 +258,8 @@ describe('Excel preview projection', () => {
     },
   );
 
+  // 【補足】ハイパーリンク付きのセル（リッチテキスト・日付・数値・真偽値・HYPERLINK 数式）も、リンク情報に
+  // 引きずられずに元の型に応じた書式で表示文字列になることを確認する。
   it('formats typed hyperlink values as plain strings after loading', async () => {
     const book = new ExcelJS.Workbook();
     const sheet = book.addWorksheet('Links');
@@ -238,6 +274,8 @@ describe('Excel preview projection', () => {
     sheet.getCell('C1').numFmt = '#,##0.00';
     sheet.getCell('E1').numFmt = '#,##0.00';
     // OOXML hyperlink relationships preserve the underlying typed cell values.
+    // OOXML のハイパーリンク関係（relationship）は、セルが持つ元の型付きの値をそのまま保持する。
+    // 【補足】そこで XML を直接編集して <hyperlinks> と .rels（関係定義ファイル）を追加し、その状態を再現している。
     const zip = await JSZip.loadAsync(await book.xlsx.writeBuffer());
     const xmlPath = 'xl/worksheets/sheet1.xml';
     const xml = await zip.file(xmlPath)!.async('string');
@@ -269,6 +307,8 @@ describe('Excel preview projection', () => {
     ).toEqual(['Link here', '2026-10-08', '1,234.50', 'TRUE', '1,234.50']);
   });
 
+  // 【補足】テーマ色・グラデーション・パターン塗り・インデックス色など再現できない色指定がある場合は、
+  // 文字色と背景色の両方を既定に戻すことを確認する（片方だけ適用すると白地に白文字のように読めなくなるため）。
   it('falls back both colors when an explicit color or fill is unsupported', async () => {
     const book = new ExcelJS.Workbook();
     const sheet = book.addWorksheet('Colors');
@@ -317,6 +357,8 @@ describe('Excel preview projection', () => {
     }
   });
 
+  // 【補足】文字色が未指定で濃い単色の塗りがある場合（Excel では自動的に読める色になる想定）も、
+  // 両方の色を既定に戻して読める状態を保つこと。太字などの他のスタイルは残す。
   it.each(['FF000000', 'FF000080'])(
     'falls back an absent font color with solid fill %s',
     async (argb) => {
@@ -336,6 +378,9 @@ describe('Excel preview projection', () => {
     },
   );
 
+  // 【補足】結合セルは左上（マスター）のセルだけに値とスタイル（太字・斜体・色・背景・配置）を持たせ、
+  // 結合範囲内の他のセルは null にする（値を重複表示しない）こと、結合範囲が 0 始まりの座標で返ることを確認する。
+  // 空のシートは行 0・列 0・切り詰めなしになる。
   it('keeps merged masters and basic styles without duplicating their values', async () => {
     const book = new ExcelJS.Workbook();
     const sheet = book.addWorksheet('Merged');
@@ -371,6 +416,9 @@ describe('Excel preview projection', () => {
     });
   });
 
+  // 【補足】値の無い遠くのセル（XFD1、C5000）に書式だけが付いていても、表示範囲をそこまで広げないこと。
+  // ExcelJS 上は 16,384 列 × 5,000 行と認識されるが、プレビューは値のある 3 列 × 2,000 行に収まる。
+  // 結合セルは値が無くても範囲として表示領域に含め、座標を保つことも確認する。
   it('ignores peripheral empty formatting while preserving coordinates and merges', async () => {
     const book = new ExcelJS.Workbook();
     const sheet = book.addWorksheet('Data');
@@ -409,6 +457,9 @@ describe('Excel preview projection', () => {
     ]);
   });
 
+  // 【補足】性能の検証: 全行の最終列に書式だけのセルがある疎なシートでも、セルへのアクセス回数が少なく
+  // （5,000 回未満）抑えられ、重いシート全体のシリアライズ（model ゲッター）を呼ばないことを確認する。
+  // 内部配列 _cells を Proxy（アクセスを横取りできる JS の仕組み）で包み、アクセス回数を数えている。
   it('bounds work for a styled empty far column in every row without serializing the sheet', async () => {
     const book = new ExcelJS.Workbook();
     const sheet = book.addWorksheet('Sparse');
@@ -448,6 +499,8 @@ describe('Excel preview projection', () => {
     expect(cellAccesses).toBeLessThan(5000);
   });
 
+  // 【補足】セル数予算（100,000）は「行数 × 列数」で計算し、シート数や列数に独立した上限は設けないこと。
+  // 51 列のシートなら floor(100,000 / 51) 行まで表示して truncated: true になる。21 枚のシートも扱える。
   it('budgets all grid cells without independent sheet or column limits', async () => {
     const book = new ExcelJS.Workbook();
     const sheet = book.addWorksheet('Large');
@@ -464,6 +517,8 @@ describe('Excel preview projection', () => {
     expect(parsed.rows.length * parsed.columns).toBeLessThanOrEqual(100_000);
   });
 
+  // 【補足】境界値: 10 列 × 10,000 行（ちょうど予算）は全部表示して切り詰めなし、1 行増えると予算を超える行を
+  // 除外して truncated: true になる。行数自体に 2,000 行などの固定上限が無いことも確認する。
   it('allows more than 2,000 rows, includes the exact budget and excludes the next row', () => {
     const book = new ExcelJS.Workbook();
     const sheet = book.addWorksheet('Narrow');
@@ -479,6 +534,8 @@ describe('Excel preview projection', () => {
     expect(over.truncated).toBe(true);
   });
 
+  // 【補足】遅延処理の検証: シート名一覧の取得や別シートの射影では、要求されていないシートの行を読まない
+  // （findRow が呼ばれない）ことを確認する。大きなブックでも開いたシート分の処理で済む。
   it('does not project unrequested worksheets when loading metadata or another sheet', async () => {
     const book = new ExcelJS.Workbook();
     book.addWorksheet('First').getCell('A1').value = 'first value';
@@ -499,6 +556,7 @@ describe('Excel preview projection', () => {
     expect(projectExcelSheet(loaded, 0).rows[0]?.[0]?.text).toBe('first value');
   });
 
+  // 【補足】存在しないシート番号（負数・小数・範囲外・NaN）は RangeError で拒否する。
   it.each([-1, 1.5, 21, NaN])(
     'rejects unavailable worksheet index %s',
     (index) => {
@@ -508,6 +566,7 @@ describe('Excel preview projection', () => {
     },
   );
 
+  // 【補足】.xlsx（ZIP）として壊れたバイト列は読み込みエラーにする。
   it('rejects malformed files', async () => {
     await expect(loadExcelWorkbook(new ArrayBuffer(10))).rejects.toThrow();
   });

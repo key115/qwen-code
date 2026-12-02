@@ -94,7 +94,7 @@ function useEsc(onClose: () => void) {
 // 【補足】ダイアログ共通の外枠（タイトル + 本文）。bodyLayout が compact（端末が低い）なら
 // タイトルと上下パディングを省き、border=false なら枠線自体も消して行数を節約する。
 // key を compact/border の状態で切り替えているのは、レイアウトが変わったときに box を作り直させるため【推測】。
-// onClose は型には含まれるが、この関数内では使われていない（呼び出し側との互換のため受け取るだけ）。
+// onClose は型には含まれるが、この関数内では使われていない（呼び出し側との互換のため受け取るだけ【推測】）。
 export function Shell({
   title,
   children,
@@ -263,7 +263,8 @@ export function OpenTuiEditorDialog({ settings, onClose, notify }: P) {
     // カーソルがそのスコープに保存済みの設定位置に置き直される。
     resyncKey: scope,
     onSelect: (picked) => {
-      // 【補足】'not_set' は「設定を消す」選択肢。undefined を保存すると設定が削除される。
+      // 【補足】'not_set' は「未設定に戻す」選択肢。undefined を保存すると、そのスコープの
+      // preferredEditor は値の無い（未設定）扱いになる。
       const editorType = picked === 'not_set' ? undefined : picked;
       // useEditorSettings.handleEditorSelect's guard: an editor that is not
       // installed, or not allowed in a sandbox, is not persisted.
@@ -655,8 +656,8 @@ export function OpenTuiDiffDialog({
   const [lines, setLines] = useState<string[]>([]);
   // 【補足】alive フラグは、非同期処理の完了前にダイアログが閉じられた（アンマウントされた）場合に
   // setState を呼ばないためのもの。useEffect の戻り値（クリーンアップ）で false にする。
-  // NO_EXEC_CONFIG は core.fsmonitor 等の「git がプログラムを実行する設定」を空にする `-c` 引数
-  // （packages/core/src/utils/gitUtils.ts）。--no-ext-diff / --no-textconv も外部プログラムを
+  // NO_EXEC_CONFIG は「git が外部プログラムを実行し得る設定」を無効化する `-c` 引数
+  // （`-c core.fsmonitor= -c log.showSignature=false`。packages/core/src/utils/gitUtils.ts）。--no-ext-diff / --no-textconv も外部プログラムを
   // 起動させないためのもので、リポジトリ内の悪意ある git 設定による任意コード実行を防ぐ。
   // エラーは無視し（_err）、取得できた stdout だけを表示する。
   useEffect(() => {

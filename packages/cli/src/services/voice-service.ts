@@ -180,8 +180,8 @@ export function createVoiceModelSource(
 // 【補足】音声モデルとして選択できるモデル一覧を作る。
 // 1. 設定済みモデルの id 出現回数を数え、重複 id（どれを指すか曖昧）は除外してデバッグログに出す。
 // 2. isSelectableVoiceModel で ASR として使えるものに絞る。
-// 3. 表示用の記述子へ変換する。baseUrl は publicProviderBaseUrl() で公開可能な形に変換
-//    【推測】（URL 内の認証情報やクエリを除去する目的）。条件付きスプレッド `...(cond ? {...} : {})`
+// 3. 表示用の記述子へ変換する。baseUrl は publicProviderBaseUrl()（utils/acpModelUtils.ts）で
+//    URL 内の認証情報・クエリ・フラグメントを除いた公開可能な形に変換する。条件付きスプレッド `...(cond ? {...} : {})`
 //    で値があるプロパティだけを含める。
 // 4. 型ガード付き filter で 'unsupported' を除き、戻り値の型を WorkspaceVoiceModelDescriptor[] に絞り込む。
 export function listAvailableVoiceModels(
@@ -383,7 +383,7 @@ export function validateWorkspaceVoiceState(
 
 // 【補足】録音済み音声を文字起こしする非同期関数（async は Promise を返す。Java の CompletableFuture に近い）。
 // この HTTP エンドポイントはバッチ方式のみ対応で、リアルタイム方式のモデルは 400 エラーにする
-// （リアルタイムは serve/voice/voice-ws.ts の WebSocket 経由【推測】）。
+// （リアルタイム方式は serve/voice/voice-ws.ts の WebSocket `/voice/stream` 経由で扱う）。
 // abortSignal はクライアント切断時などに API 通信を中断するために転送される。
 export async function transcribeWorkspaceVoiceAudio(
   input: WorkspaceVoiceTranscriptionInput,

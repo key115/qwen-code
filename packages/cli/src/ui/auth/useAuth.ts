@@ -58,7 +58,7 @@ export const normalizeCustomModelIds = normalizeModelIds;
  * 日本語
  * 表示用に API キーを伏せ字にする: 先頭 3 文字と末尾 4 文字だけを見せる。
  * 【補足】空なら '(not set)'、6 文字以下なら '***'（短すぎると先頭・末尾だけでほぼ全体が見えてしまうため）。
- * 例: 'sk-abcdef123456' → 'sk-...3456'。./useProviderSetupFlow.ts でログ・確認表示用に使われる。
+ * 例: 'sk-abcdef123456' → 'sk-...3456'。./useProviderSetupFlow.ts の review ステップの JSON プレビューで使われる。
  */
 export function maskApiKey(apiKey: string): string {
   const trimmed = apiKey.trim();
@@ -226,7 +226,7 @@ export const useAuthCommand = (
   // 1. ユーザー入力とプロバイダー定義、既存のモデル設定・選択中モデルから導入計画（install plan）を作る（buildInstallPlan）。
   // 2. applyProviderInstallPlan() で settings.json へ書き込み、モデルプロバイダー設定の再読み込み、
   //    モデル選択の同期、認証の更新（refreshAuth）を行う。
-  // 3. 会話用モデルの選択が無く（画像・音声専用モデルだけを保存した等）、まだ認証方式も無ければ、
+  // 3. 会話用モデルの選択が無く（画像・音声・リアルタイム専用モデルだけを保存した等）、まだ認証方式も無ければ、
   //    「会話モデルを設定してください」という案内をエラー欄に出してダイアログを開いたままにする。
   // 4. それ以外は成功として履歴に案内を追加し、/auth から開かれていればチャット記録に結果を残す。
   // 5. 例外時は handleAuthFailure() に protocol を明示的に渡す。

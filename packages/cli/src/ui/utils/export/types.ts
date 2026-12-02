@@ -129,7 +129,7 @@ export interface ExportMessageAuthor {
  *
  * 日本語
  * エクスポート対象セッションのメタデータ。集計済みの統計情報とセッションの文脈情報を持つ。
- * 【補足】collect.ts の collectSessionMetadata() で組み立てられ、HTML/Markdown のヘッダー表示に使われる。
+ * 【補足】collect.ts の collectSessionMetadata() で組み立てられ、各形式の出力（HTML/Markdown のヘッダー表示、JSONL のメタデータ等）に使われる。
  */
 export interface ExportMetadata {
   /** Session ID （セッション ID） */

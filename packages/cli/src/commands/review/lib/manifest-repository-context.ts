@@ -31,8 +31,10 @@ import {
 // を読み、変更されたパスに一致する規則（rules）から「リポジトリ文脈（RepositoryContext）」を組み立てる
 // プロバイダー（manifestRepositoryContextProvider）。文脈には関連ファイル（relatedPaths を glob 展開した結果）、
 // 推奨テスト、必須エージェント役割などが含まれ、レビューエージェントへの指示（brief）に使われる。
-// - 呼び出し元: ../repo-context.ts がプロバイダー一覧に登録し、provide(input) を呼ぶ。
-// - マニフェストは PR 側（信頼できないリポジトリ）が書けるため、厳格な検証、glob 照合の計算量上限
+// - 呼び出し元: ../repo-context.ts が REPOSITORY_CONTEXT_PROVIDERS に登録し、contextFromProviders() から provide(input) を呼ぶ。
+// - マニフェスト本体は input.readIdentityFile() 経由で読む（repo-context.ts の方針では PR の head ではなく
+//   信頼できるマージベースかローカルのワークツリーから読む）。ただしレビュー対象のリポジトリ自体が信頼できない
+//   場合があり、走査するワークツリー上のファイル名も攻撃者がコミットできるため、厳格な検証、glob 照合の計算量上限
 //   （MAX_GLOB_CANDIDATES / MAX_MATCH_WORK）、シンボリックリンクやワークツリー外への脱出の拒否を行い、
 //   異常時は例外で「失敗側に倒す（fail closed）」設計になっている。
 // - 転送形式（wire format）の最終検証は ./repository-context.ts の validateRepositoryContext() が行う。
@@ -49,7 +51,7 @@ const MANIFEST_PATH = '.qwen/review-context.json';
  */
 // relatedPaths を一度展開する全走査ルートで訪問する項目数の上限。
 // 依存やビルド成果物（SKIPPED_DIRECTORIES）の配下に入らず、ソースに関わる項目だけを数える。
-// 導入済みのこのリポジトリの packages/ 全体が収まるよう調整した。
+// このリポジトリで調整しており、依存をインストール済みのチェックアウトでも packages/ 全体が上限内に収まる。
 // 妥当な範囲のマニフェストは通り、過度に広い走査にも終わりがある。
 // 超過時はマニフェストの他のエラーと同様に例外を出し、そのまま進めない。
 export const MAX_GLOB_CANDIDATES = 16384;
@@ -72,7 +74,7 @@ export const MAX_GLOB_CANDIDATES = 16384;
 // 訪問数で制限できるのは候補の個数だけで、各候補に対するメモ化済みの ** の照合は要素の長さについて二次の負荷を生じ得る。
 // ファイル名255バイト、パターン512文字というスキーマ上限内でも両方の長さが入力側で決まるため、要素数だけを数えても長い照合を抑えられない。
 // そこで展開・規則選択の双方で、照合ごとにパターン長とパス長の積を予算から差し引き、止まり続ける前に拒否する。
-// 導入済みの packages/ 各項目と現実的な少数の glob を照合する文書上の通常例には十分な余裕を取り、上限に近い過大な入力は最初の数十候補のうちに予算を使い切るよう調整した。
+// 依存インストール済みチェックアウトの packages/ 全項目を現実的な少数の glob と照合する、文書化された正当な走査には十分な余裕を取り、上限に近い過大な入力は最初の数十候補のうちに予算を使い切るよう調整した。
 export const MAX_MATCH_WORK = 1024 * 1024 * 1024;
 const MAX_RULES = 128;
 const MANIFEST_PREFIX = 'repository context manifest ';
@@ -481,7 +483,7 @@ function minimalScanRoots(patterns: readonly string[]): string[] {
 // 処理の流れ:
 // 1. minimalScanRoots() で決めた各ルートから visit() で再帰的に走査する。
 // 2. シンボリックリンクと SKIPPED_DIRECTORIES 配下には入らない。
-// 3. 変更済みパス（changedPaths）は除外する（関連ファイルは「変更されていないが見るべきファイル」のため）。
+// 3. 変更済みパス（changedPaths）は除外する（【推測】関連ファイルは「変更されていないが見るべきファイル」のため）。
 // 4. 訪問数（MAX_GLOB_CANDIDATES）、照合作業量（MAX_MATCH_WORK）、結果数（MAX_ARRAY_ITEMS）の
 //    いずれかを超えたら例外を投げて失敗側に倒す。
 function expandRelatedPaths(
@@ -508,7 +510,8 @@ function expandRelatedPaths(
   };
 
   // 【補足】ルートがファイルを直接指す場合（固定パスのパターン）は、そのファイル 1 件を候補として扱う。
-  // ディレクトリなら中身を名前順にソートして走査し、結果を決定的（実行ごとに同じ順序）にする。
+  // ディレクトリなら中身を名前順（compareText）にソートして走査する（【推測】走査順を実行ごとに一定にするため。
+  // 最終結果は末尾で改めてソートされる）。
   const visit = (directory: string): void => {
     let entries;
     try {

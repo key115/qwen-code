@@ -15,8 +15,19 @@
 // a1 の平坦なコメント一覧（parentNoteId でスレッド化し、outdated は明示、コミットのアンカーはない）を GitHub と同じレポート形式に変換する。
 // 索引の取得失敗時も警告と空のレポートを返し、レビュー自体は続ける。
 
+// 【補足】このファイルの役割: comment-status.ts の Aone（Alibaba 社内のコードレビュー基盤、a1 CLI 経由）経路の単体テスト。
+// handler に Aone のホスト（gitlab.alibaba-inc.com）を渡して runCommentStatusAone() を通し、
+//   1) a1 のコメント一覧が GitHub 経路と同じ形のレポートに変換されること（スレッド化・outdated・ファイル単位判定）
+//   2) ワークツリーと MR 先端のずれ（drift）の検出
+//   3) 本人確認（whoami）失敗時の fail-closed と、認証ゲートで得たアカウントの再利用
+//   4) 実行時エラーでも空レポートに縮退して終了すること、引数の誤りは例外で拒否すること
+// を検証する。後半の describe は変換関数 aoneCommentToStatusComment() 単体の境界条件を確かめる。
+// a1 呼び出し・git・ファイル書き込み・標準出力はすべてモック。GitHub 経路は comment-status.test.ts を参照。
+
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 
+// 【補足】vi.mock() のファクトリから参照するモックを 1 つのオブジェクトにまとめて vi.hoisted() で用意する。
+// listMrComments は既定で空配列、aoneWhoami は既定で 'reviewer'、gitOpt は既定で null（ワークツリーなし）を返す。
 const mocks = vi.hoisted(() => ({
   ensureAoneAuthenticated: vi.fn(),
   getMrAuthorAndHead: vi.fn(),
@@ -28,10 +39,13 @@ const mocks = vi.hoisted(() => ({
   writeStdoutLine: vi.fn(),
 }));
 
+// 【補足】ensureAoneAuthenticated() は a1 の認証確認で、成功時は確認できたアカウント名（または空文字列）を返す。
 vi.mock('./lib/platform/aone-client.js', () => ({
   ensureAoneAuthenticated: mocks.ensureAoneAuthenticated,
 }));
 
+// 【補足】a1 CLI を呼ぶ 3 関数（MR の著者・先端 SHA、コメント一覧、whoami）だけを差し替え、aoneAccountName など
+// 純粋な変換関数は本物を使う部分モック。`importOriginal<typeof import(...)>()` で元モジュールの型を付けている。
 vi.mock('./lib/platform/aone.js', async (importOriginal) => {
   const actual =
     await importOriginal<typeof import('./lib/platform/aone.js')>();
@@ -78,10 +92,14 @@ vi.mock('../../utils/stdioHelpers.js', () => ({
   writeStdoutLine: mocks.writeStdoutLine,
 }));
 
+// 【補足】トップレベル await による動的 import（ESM の機能）。vi.mock() 登録後に読み込むことを明示している
+// （静的 import でも vitest が巻き上げで対応するが、こちらは順序が読み手にも分かりやすい）【推測】。
 const { commentStatusCommand, aoneCommentToStatusComment } = await import(
   './comment-status.js'
 );
 
+// 【補足】handler を Aone ホスト指定・既定の MR（29295886）で呼ぶ補助関数。args で一部の引数を上書きできる。
+// 引数の誤りは handler から例外（Promise の reject）として伝わり、実行時エラーは縮退レポートになる点に注意。
 async function run(args?: Record<string, unknown>) {
   const handler = commentStatusCommand.handler;
   if (!handler) throw new Error('handler missing');
@@ -96,6 +114,7 @@ async function run(args?: Record<string, unknown>) {
   } as unknown as Parameters<typeof handler>[0]);
 }
 
+// 【補足】writeFileSync モックの呼び出しから、レポート JSON（ファイル名が comment-status.json で終わるもの）を探して解析する。
 function reportWritten() {
   const call = mocks.writeFileSync.mock.calls.find(([p]) =>
     String(p).endsWith('comment-status.json'),
@@ -104,6 +123,7 @@ function reportWritten() {
   return JSON.parse(String(call[1]));
 }
 
+// 【補足】標準出力に書かれた行のうち 'warning:' で始まるもの（モデル向けの警告文）だけを取り出す。
 function warnings() {
   return mocks.writeStdoutLine.mock.calls
     .map((c) => String(c[0]))
@@ -134,6 +154,8 @@ describe('comment-status handler (Aone backing)', () => {
     });
   });
 
+  // 【補足】基本経路: Aone ホストなら gh ではなく a1 の関数が呼ばれ、MR 番号が数値化されて渡ること、
+  // ワークツリー HEAD と MR 先端が一致するので headDrift が false になることを確認する。
   it('routes an Aone --host at the a1 reads and writes the report', async () => {
     await run();
     const report = reportWritten();
@@ -147,6 +169,8 @@ describe('comment-status handler (Aone backing)', () => {
     );
   });
 
+  // 【補足】a1 は返信関係を parentNoteId で表す。これが GitHub の in_reply_to_id に変換され、
+  // 共通の buildThreadStatuses() で 1 スレッドに束ねられ、MR 著者の返信も検出されることを確認する。
   it('groups a1 replies under their parentNoteId root', async () => {
     mocks.listMrComments.mockReturnValue([
       {
@@ -174,6 +198,8 @@ describe('comment-status handler (Aone backing)', () => {
     expect(thread.authorReplied).toBe(true);
   });
 
+  // 【補足】a1 は期限切れを outdated フラグで明示する。変換時に line を null にすることで、GitHub と同じ
+  // 「line が null なら期限切れ」という共通規則に乗せている。
   it('maps a1 `outdated` onto the report outdated flag (line semantics)', async () => {
     mocks.listMrComments.mockReturnValue([
       {
@@ -209,6 +235,7 @@ describe('comment-status handler (Aone backing)', () => {
     expect(report.summary.outdated).toBe(1);
   });
 
+  // 【補足】パスのないコメント（MR 全体へのコメントや要約）は、outdated フラグが付いていてもファイル単位扱いで期限切れにしない。
   it('treats pathless a1 comments (global/summary) as file-level, never outdated', async () => {
     mocks.listMrComments.mockReturnValue([
       {
@@ -236,6 +263,8 @@ describe('comment-status handler (Aone backing)', () => {
     expect(thread(31).anchor.outdated).toBe(false);
   });
 
+  // 【補足】a1 のコメントには投稿時のコミット SHA が無いので、コード変更の調査（git log）は行われず、
+  // changedSinceComment は 'unknown'（「変更なし」とは区別される）になることを確認する。
   it('degrades code facts to unknown — a1 comments carry no commit anchor', async () => {
     mocks.listMrComments.mockReturnValue([
       {
@@ -256,6 +285,8 @@ describe('comment-status handler (Aone backing)', () => {
     expect(logCalls).toEqual([]);
   });
 
+  // 【補足】ワークツリーの HEAD（headA）が MR の現在の先端（headB）より古い場合、headDrift と各スレッドの
+  // staleWorktree が true になり、警告が出ることを確認する（コード情報が古いチェックアウトのものだと利用側に伝えるため）。
   it('flags a worktree that lags the live head', async () => {
     mocks.listMrComments.mockReturnValue([
       {
@@ -277,6 +308,8 @@ describe('comment-status handler (Aone backing)', () => {
     expect(warnings().join('\n')).toContain('worktree HEAD');
   });
 
+  // 【補足】コメント取得の前後で先端を 2 回照会し、値が変わった（headA → headB）なら headMovedDuringFetch を立てる。
+  // mockReturnValueOnce を連ねると、1 回目・2 回目の呼び出しで別の値を返せる。
   it('flags a head that moved during the comments fetch', async () => {
     mocks.gitOpt.mockImplementation((...args: string[]) =>
       args.includes('rev-parse') ? 'headB' : null,
@@ -291,6 +324,7 @@ describe('comment-status handler (Aone backing)', () => {
     expect(report.liveHeadSha).toBe('headB');
   });
 
+  // 【補足】2 回目の先端照会は補助情報なので、失敗しても取得済みのコメントを捨てず、1 回目の値で続行することを確認する。
   it('keeps the comments when the second head sample fails', async () => {
     mocks.listMrComments.mockReturnValue([
       { id: 60, note: 'a finding', path: 'a.ts', line: 4 },
@@ -308,6 +342,8 @@ describe('comment-status handler (Aone backing)', () => {
     expect(report.headMovedDuringFetch).toBe(false);
   });
 
+  // 【補足】認証ゲートのモックは beforeEach の mockReset により undefined（偽値）を返すので whoami が呼ばれ、それも失敗した場合、
+  // critical の印付きコメントがあると本人を特定できないので、error 付きの縮退レポートになることを確認する。
   it('fails closed when whoami is unavailable and a root carries a critical marker', async () => {
     mocks.aoneWhoami.mockImplementation(() => {
       throw new Error('Command failed: a1 auth whoami');
@@ -331,6 +367,7 @@ describe('comment-status handler (Aone backing)', () => {
     expect(warnings().join('\n')).toContain('comment-status failed');
   });
 
+  // 【補足】認証ゲートがアカウント名を返していれば whoami は呼ばれず、その名前で印の持ち主を照合してブロッカーと判定する。
   it('reuses the gate account when whoami fails after the auth gate', async () => {
     // The gate already answered whoami; a transient a1 outage AFTER it must
     // not re-run the lookup inside the identity gate and discard a fully
@@ -359,6 +396,8 @@ describe('comment-status handler (Aone backing)', () => {
     expect(mocks.aoneWhoami).not.toHaveBeenCalled();
   });
 
+  // 【補足】a1 が無い・認証できないなどの実行時エラーでも handler は reject せず（resolves.toBeUndefined）、
+  // 成功時と同じ形の空レポート（prAuthor: null、threads: []）と警告を出すことを確認する。レビュー全体を止めないための縮退処理。
   it('degrades to an empty report when a1 auth fails', async () => {
     mocks.ensureAoneAuthenticated.mockImplementation(() => {
       throw new Error('a1 CLI not found on PATH — install the `a1` CLI first.');
@@ -372,6 +411,7 @@ describe('comment-status handler (Aone backing)', () => {
     expect(warnings().join('\n')).toContain('comment-status failed');
   });
 
+  // 【補足】ここから下は呼び出し側の誤り（引数の不正）の検証。縮退レポートではなく例外で拒否する。
   it('rejects a non-integer MR id (caller error, not runtime degradation)', async () => {
     await expect(run({ pr_number: 'not-a-number' })).rejects.toThrow(
       /positive integer/,
@@ -399,7 +439,9 @@ describe('comment-status handler (Aone backing)', () => {
   });
 });
 
+// 【補足】a1 のコメント 1 件を GitHub 形式（RawStatusComment）に変換する純粋関数の境界条件の検証。
 describe('aoneCommentToStatusComment (a1 → GitHub-shaped input)', () => {
+  // 【補足】a1 の出力形式の揺れ（本文キーが note ではなく body の場合）にも耐えることを確認する。
   it('falls back to `body` when `note` is absent (shape-drift tolerance)', () => {
     const mapped = aoneCommentToStatusComment({
       id: 1,
@@ -444,6 +486,8 @@ describe('aoneCommentToStatusComment (a1 → GitHub-shaped input)', () => {
     expect(mapped.subject_type).toBe('file');
   });
 
+  // 【補足】outdated のコメントは subject_type: 'line' のまま line を null にし、元の行番号は original_line に残す。
+  // これにより共通処理が期限切れと判定しつつ、元の位置も参照できる。
   it('an OUTDATED comment stays line-scoped so the core computes outdated', () => {
     const mapped = aoneCommentToStatusComment({
       id: 3,

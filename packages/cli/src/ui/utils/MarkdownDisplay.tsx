@@ -798,8 +798,8 @@ const MarkdownDisplayInternal: React.FC<MarkdownDisplayProps> = ({
 // 補助関数（MarkdownRenderer の static メソッドを移植したもの）
 // 【補足】以下の各 RenderXxx コンポーネントは React.memo で包まれ、props が変わらなければ再描画を省く。
 
-// 【補足】codeBlockIndex は応答内の全コードブロックでの通し番号、codeBlockLangIndex は同じ言語内での
-// 番号（言語指定なしなら 0）。Mermaid の `/copy mermaid N` ヒントに使う。
+// 【補足】codeBlockIndex はこの Markdown テキスト内の全コードブロックでの通し番号（オフセットなし）、
+// codeBlockLangIndex は同じ言語内での番号（先行部分のオフセット込み。言語指定なしなら 0）。Mermaid の `/copy mermaid N` ヒントに使う。
 interface RenderCodeBlockProps {
   content: string[];
   lang: string | null;

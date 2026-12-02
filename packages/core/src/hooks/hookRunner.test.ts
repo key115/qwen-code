@@ -4,6 +4,18 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: hookRunner.ts の HookRunner（フックの実行エンジン）のユニットテスト。
+// HookRunner は hookSystem.ts で生成され、hookEventHandler.ts から executeHooksParallel() /
+// executeHooksSequential() が呼ばれる。ここでは主に command フック（子プロセスでシェルコマンドを実行）を
+// 対象に、次を検証する:
+//   1. 終了コードの契約（0=成功、2=ブロック＝stderr を理由にする、その他=非ブロッキングエラー）と
+//      stdout/stderr の JSON・プレーンテキスト解釈
+//   2. 子プロセスの環境変数（秘密値の除去、QWEN_PROJECT_DIR 等）、シェル選択、変数展開
+//   3. タイムアウト・中断（AbortSignal）時のプロセス終了処理（cgroup 隔離ユニットとの順序を含む）
+//   4. 並列/逐次実行、コールバック、逐次実行時の入力の受け渡し
+//   5. 非同期（async）フック、ターン単位のスキルスナップショットの保持、出力サイズの上限など
+// node:child_process の spawn/execFile は vi.mock でモックし、偽の子プロセスオブジェクトで
+// stdout/stderr のデータや close イベントを模擬する。一部のテストは実プロセスを使う。
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -31,6 +43,8 @@ import type {
   UserPromptSubmitInput,
 } from './types.js';
 
+// 【補足】vi.mock() のファクトリはファイル先頭へ巻き上げられるため、そこで使うモック関数は
+// vi.hoisted() で先に作っておく。spawn/execFile は子プロセス起動、mockDebugLogger はログ出力の検証用。
 const mockSpawn = vi.hoisted(() => vi.fn());
 const mockExecFile = vi.hoisted(() => vi.fn());
 const mockDebugLogger = vi.hoisted(() => ({
@@ -41,6 +55,7 @@ const mockDebugLogger = vi.hoisted(() => ({
   error: vi.fn(),
 }));
 
+// 【補足】node:child_process は本物を読み込んだ上で spawn と execFile だけを差し替える（部分モック）。
 vi.mock('node:child_process', async () => {
   const actual = await vi.importActual('node:child_process');
   return {
@@ -57,6 +72,10 @@ vi.mock('../utils/debugLogger.js', async (importOriginal) => ({
 
 // Lets a test pin the platform shell (e.g. cmd.exe) that a hook without its
 // own `shell` resolves to; unset, the real platform configuration is used.
+//
+// 日本語
+// 独自の `shell` を指定していないフックが使うプラットフォームのシェル（例: cmd.exe）を、
+// テストから固定できるようにする。未設定なら実際のプラットフォーム設定が使われる。
 const shellConfigOverride = vi.hoisted(() => ({
   current: undefined as
     | import('../utils/shell-utils.js').ShellConfiguration
@@ -86,6 +105,7 @@ describe('HookRunner', () => {
     vi.restoreAllMocks();
   });
 
+  // 【補足】フックに stdin で渡す入力 JSON（HookInput）の最小限のダミー。
   const createMockInput = (overrides: Partial<HookInput> = {}): HookInput => ({
     session_id: 'test-session',
     transcript_path: '/test/transcript',
@@ -96,6 +116,9 @@ describe('HookRunner', () => {
   });
 
   // Each stream emits its text, and the process closes, on a later tick.
+  // 各ストリームは自分のテキストを、プロセスは close を、後のティック（setTimeout 0）で発行する。
+  // 【補足】偽の子プロセス。HookRunner が on('data') / on('close') を登録した後にイベントが届くよう、
+  // setTimeout で非同期に発火させる（同期で呼ぶとリスナー登録前に発火してしまうため）。
   const createMockProcess = (exitCode = 0, stdout = '', stderr = '') => {
     const stream = (text: string) => ({
       on: vi.fn((event: string, callback: (data: Buffer) => void) => {
@@ -118,6 +141,8 @@ describe('HookRunner', () => {
     };
   };
 
+  // 【補足】テスト側から任意のタイミングでイベント（emit）やデータ（emitData）を送れる偽の子プロセス。
+  // 中断・タイムアウト中の状態など、時間順序が重要なケースで使う。
   const createControllableMockProcess = (pid = 4321) => {
     type Listener = (...args: unknown[]) => void;
     const listeners = new Map<string, Listener[]>();
@@ -167,6 +192,7 @@ describe('HookRunner', () => {
   });
 
   // Scripts every spawn to return one createMockProcess() child.
+  // すべての spawn 呼び出しが、createMockProcess() で作った同じ子プロセスを返すように設定する。
   const scriptSpawn = (...args: Parameters<typeof createMockProcess>) => {
     const mockProcess = createMockProcess(...args);
     mockSpawn.mockImplementation(() => mockProcess);
@@ -181,6 +207,10 @@ describe('HookRunner', () => {
 
   // Runs `hook` (a command or a config) for `eventName`, PreToolUse by
   // default; a given event is also the input's hook_event_name.
+  //
+  // 日本語
+  // `hook`（コマンド文字列または設定）を `eventName`（既定は PreToolUse）で実行する。
+  // イベントを指定した場合は入力の hook_event_name にもそれを設定する。
   const execute = (
     hook: string | HookConfig,
     eventName?: HookEventName,
@@ -193,6 +223,7 @@ describe('HookRunner', () => {
       signal,
     );
 
+  // 【補足】偽プロセスの終了コード・stdout・stderr を決めてからフックを実行する、最も多用するヘルパー。
   const runHook = (
     hook: string | HookConfig,
     exitCode = 0,
@@ -205,6 +236,7 @@ describe('HookRunner', () => {
   };
 
   // Runs one hook via `method`; each callback fires once, end with `success`.
+  // `method` でフックを 1 つ実行する。各コールバック（開始・終了）は 1 回ずつ呼ばれ、終了時は `success` を伴う。
   const expectCallbacks = async (
     method: 'executeHooksParallel' | 'executeHooksSequential',
     hook: HookConfig,
@@ -229,7 +261,11 @@ describe('HookRunner', () => {
     return results;
   };
 
+  // 【補足】単一フックの実行 executeHook() を検証する中心のグループ。
   describe('executeHook', () => {
+    // 【補足】waitForProcessTree（Linux の cgroup でフックの子孫プロセスまで待つ隔離モード）では、
+    // cgroup ユニットの launch() に reapOnParentExit: true（親プロセスが死んだら子も回収する）を渡すこと。
+    // HookCommandCgroup.create を spyOn で差し替え、実際の cgroup には触れない。
     it('opts the waitForProcessTree launcher into parent-death reaping', async () => {
       const launch = vi.fn().mockReturnValue({
         executable: process.execPath,
@@ -245,6 +281,7 @@ describe('HookRunner', () => {
       vi.spyOn(HookCommandCgroup, 'create').mockReturnValue(unit);
       const mockProcess = scriptSpawn(0);
       // The cgroup path reads the launcher's joined marker from fd 3.
+      // cgroup 経路では、ランチャーが cgroup に参加したことを示すマーカーをファイルディスクリプタ 3 から読む。
       (mockProcess as unknown as { stdio: unknown[] }).stdio = [
         null,
         null,
@@ -265,6 +302,9 @@ describe('HookRunner', () => {
       expect(launch.mock.calls[0][3]).toEqual({ reapOnParentExit: true });
     });
 
+    // 【補足】cgroup ユニット付きでフックを起動し、実行中に AbortController で中断して、
+    // kill（ランチャープロセスへのシグナル）と terminate（cgroup 全体の終了）の呼ばれた順序を記録するヘルパー。
+    // covered = ランチャー自身がユニットの管理下にあるか（covers() の戻り値）。
     const cancelWithUnit = async (covered: boolean) => {
       const events: string[] = [];
       const removeReaper = vi.fn();
@@ -311,6 +351,8 @@ describe('HookRunner', () => {
       return { events, removeReaper };
     };
 
+    // 【補足】ランチャーがユニット管理下なら、先にユニットを terminate して中身を空にし、最後に kill する。
+    // 回収用の登録（removeReaper）も解除されること。
     it('drains a covered launcher before the final kill on cancellation', async () => {
       const { events, removeReaper } = await cancelWithUnit(true);
 
@@ -319,6 +361,7 @@ describe('HookRunner', () => {
       expect(removeReaper).toHaveBeenCalledWith(4321);
     });
 
+    // 【補足】管理下にないランチャーは、先に kill で止めてからユニットを terminate する（逆順）。
     it('stops an uncovered launcher before terminating the unit', async () => {
       const { events } = await cancelWithUnit(false);
 
@@ -341,6 +384,8 @@ describe('HookRunner', () => {
       expect(mockSpawn).toHaveBeenCalled();
     });
 
+    // 【補足】セキュリティのテスト。vi.stubEnv で一時的に環境変数を設定し、spawn に渡された env
+    // （mockSpawn の第 3 引数 options.env）にデーモン用トークンが含まれないことを確認する。
     it('strips Qwen-internal daemon secrets from the hook child env (#6601)', async () => {
       vi.stubEnv('QWEN_SERVER_TOKEN', 'serve-secret');
       vi.stubEnv('QWEN_DAEMON_TOKEN', 'daemon-secret');
@@ -350,9 +395,14 @@ describe('HookRunner', () => {
         const spawnOptions = mockSpawn.mock.calls[0][2];
         // A user-authored hook command is a child process launched on the
         // agent's behalf; internal daemon secrets must not leak into it.
+        //
+        // 日本語
+        // ユーザーが書いたフックコマンドは、エージェントに代わって起動される子プロセスである。
+        // 内部デーモンの秘密値がそこへ漏れてはならない。
         expect(spawnOptions.env['QWEN_SERVER_TOKEN']).toBeUndefined();
         expect(spawnOptions.env['QWEN_DAEMON_TOKEN']).toBeUndefined();
         // Benign inherited env and the hook's own vars are still present.
+        // 無害な継承環境変数と、フック用の変数（QWEN_PROJECT_DIR 等）は残っていること。
         expect(spawnOptions.env['PATH']).toBeDefined();
         expect(spawnOptions.env['QWEN_PROJECT_DIR']).toBe('/test');
       } finally {
@@ -380,6 +430,8 @@ describe('HookRunner', () => {
     });
 
     // Exit code 2 ignores stdout, JSON included, and uses stderr as the reason.
+    // 終了コード 2 では stdout（JSON であっても）を無視し、stderr を理由として使う。
+    // 【補足】終了コード 2 は「ブロッキングエラー」の契約（Claude Code 互換）で、decision は 'deny' になる。
     it.each([
       [
         'should convert plain text to deny output on exit code 2',
@@ -404,6 +456,7 @@ describe('HookRunner', () => {
       expect(result.output?.reason).toBe(stderr);
     });
 
+    // 【補足】終了コード 2 でも stderr が JSON なら構造化出力として解釈し、additionalContext を保持すること。
     it('should parse JSON from stderr on exit code 2 to preserve additionalContext', async () => {
       const hookSpecificOutput = {
         hookEventName: 'PostToolUse',
@@ -422,6 +475,7 @@ describe('HookRunner', () => {
       expect(result.output?.hookSpecificOutput).toEqual(hookSpecificOutput);
     });
 
+    // 【補足】終了コード 2 で stderr が JSON でなければ、そのテキストを理由とするプレーンな deny にすること。
     it('should fall back to plain text when stderr JSON is invalid on exit code 2', async () => {
       const result = await runHook('exit 2', 2, '', 'plain blocking error');
 
@@ -436,6 +490,9 @@ describe('HookRunner', () => {
       HookEventName.SubagentStop,
       HookEventName.PreCompact,
     ])('%s command hook exits', (eventName) => {
+      // 【補足】停止系イベント（Stop/SubagentStop/PreCompact）での終了コードの扱い。
+      // 終了コード 2 なら stderr の JSON（continue/stopReason）を保ちつつ decision: 'deny' を付ける。
+      // 終了コード 0 で continue: false を返すのは「正常な停止要求」であり、deny（ブロック）にはしない。
       it('preserves the exit code 2 block and structured stderr feedback', async () => {
         const feedback = { continue: false, stopReason: 'Run checks again' };
         const result = await runHook(
@@ -475,6 +532,8 @@ describe('HookRunner', () => {
     ])(
       'uses JSON stderr when a PreCompact exit code 2 provides no reason',
       async (feedback) => {
+        // 【補足】PreCompact で終了コード 2 の stderr JSON に有効な reason が無い（未指定や空白のみ）場合、
+        // stderr の JSON 文字列全体を理由として使い、ユーザーに何らかの説明が出るようにする。
         const stderr = JSON.stringify(feedback);
         const result = await runHook(
           'exit 2',
@@ -489,6 +548,7 @@ describe('HookRunner', () => {
       },
     );
 
+    // 【補足】終了コード 1（0・2 以外）は非ブロッキングエラー: 処理は許可（allow）し、stderr を警告として表示する。
     it('should handle exit code 1 as non-blocking warning', async () => {
       const result = await runHook('exit 1', 1, '', 'warning');
 
@@ -503,6 +563,7 @@ describe('HookRunner', () => {
       expect(result.duration).toBeGreaterThanOrEqual(0);
     });
 
+    // 【補足】子プロセスの 'error' イベント（起動失敗など）が来たら、例外を投げずに失敗結果を返すこと。
     it('should handle process error', async () => {
       mockSpawn.mockImplementation(() => ({
         stdin: { on: vi.fn(), write: vi.fn(), end: vi.fn() },
@@ -522,6 +583,7 @@ describe('HookRunner', () => {
 
     it('should throw error for prompt hook without config', async () => {
       // hookRunner has no Config, so it cannot execute prompt hooks
+      // この hookRunner は Config 無しで生成しているので、prompt フック（LLM 呼び出しが必要）は実行できない。
       const result = await execute({
         type: HookType.Prompt,
         prompt: 'Test prompt: $ARGUMENTS',
@@ -533,6 +595,8 @@ describe('HookRunner', () => {
     });
   });
 
+  // 【補足】結果の outcome（success / non_blocking_error / blocking）の分類を検証する。
+  // outcome は UI 表示や集約（hookAggregator.ts）でフック結果の種別を判断するのに使われる【推測】。
   describe('execution outcome', () => {
     it.each([
       ['reports success for exit code 0', 0, 'ok', '', 'success'],
@@ -573,6 +637,8 @@ describe('HookRunner', () => {
       expect(result.outcome).toBe('non_blocking_error');
     });
 
+    // 【補足】HookRunner 自身が送っていないシグナルでプロセスが終了した（close の終了コードが null）場合は、
+    // 「Hook killed by signal」の非ブロッキングエラーとして扱うこと。
     it('reports a signal it did not send as a non-blocking error', async () => {
       const mockProcess = spawnControllable();
 
@@ -585,7 +651,10 @@ describe('HookRunner', () => {
     });
   });
 
+  // 【補足】複数フックの並列実行 executeHooksParallel() と、入力の連鎖（chaining）を検証するグループ。
   describe('executeHooksParallel', () => {
+    // 【補足】async フックを非同期レジストリへ引き渡す処理が例外を投げても、バッチ全体（Promise.all 相当）を
+    // reject させず、そのフックだけを失敗結果として終了コールバックまで通すこと。
     it('ends an async hook whose hand-off throws instead of rejecting the batch', async () => {
       vi.spyOn(
         hookRunner.getAsyncRegistry(),
@@ -625,6 +694,11 @@ describe('HookRunner', () => {
 
     // Runs two hooks in sequence, the first printing `firstStdout`, and
     // returns the input the second one read from stdin.
+    //
+    // 日本語
+    // 2 つのフックを順に実行し（1 つ目は `firstStdout` を出力する）、2 つ目が stdin から読んだ入力を返す。
+    // 【補足】この describe は executeHooksParallel の名前だが、連鎖のテストは executeHooksSequential を使う
+    // （入力の連鎖は逐次実行でしか起きないため）。2 つ目のプロセスの stdin.write の第 1 引数を JSON として読む。
     const chainedInput = async (
       firstStdout: string,
       input: UserPromptExpansionInput | UserPromptSubmitInput,
@@ -665,6 +739,7 @@ describe('HookRunner', () => {
       prompt: 'Base prompt',
     });
 
+    // 【補足】前のフックの additionalContext が、次のフックに渡る prompt の末尾に空行区切りで追加されること。
     it('should chain UserPromptExpansion additional context into the next hook input', async () => {
       const secondInput = await chainedInput(
         contextOutput('UserPromptExpansion', 'Hook context'),
@@ -673,6 +748,9 @@ describe('HookRunner', () => {
       expect(secondInput.prompt).toBe('Base prompt\n\nHook context');
     });
 
+    // 【補足】UserPromptSubmit では、フック出力に submitted_prompt（ユーザーが実際に送信したプロンプト）を
+    // 偽装する値が含まれていても無視し、元の submitted_prompt を保つこと（改ざん防止）。
+    // また UserPromptSubmit の文脈は XML をエスケープせずにそのまま連鎖される。
     it('should preserve submitted prompt while chaining UserPromptSubmit context', async () => {
       const secondInput = await chainedInput(
         JSON.stringify({
@@ -707,6 +785,9 @@ describe('HookRunner', () => {
       expect(secondInput.prompt).toBe('Base prompt');
     });
 
+    // 【補足】UserPromptExpansion の文脈は、まず上限長で切り詰めてから HTML エスケープすること
+    // （'<tag>' → '&lt;tag&gt;' で 5 文字が 11 文字に増えるため、最終的な長さは上限ちょうどになり、
+    // 'x' は 10000 - 11 = 9989 文字残る）。順序が逆だとエスケープ後に途中で切れて壊れた実体参照が残り得る。
     it('should truncate UserPromptExpansion context before sanitizing it for chaining', async () => {
       const unsafeContext =
         '<tag>' +
@@ -725,6 +806,7 @@ describe('HookRunner', () => {
     });
   });
 
+  // 【補足】逐次実行 executeHooksSequential() と、前のフックの出力による次の入力の書き換えを検証する。
   describe('executeHooksSequential', () => {
     it('should execute hooks sequentially', async () => {
       scriptSpawn(0, 'result');
@@ -746,6 +828,7 @@ describe('HookRunner', () => {
     });
 
     // The tool_input the second of two PreToolUse hooks reads from stdin.
+    // 2 つの PreToolUse フックのうち、2 つ目が stdin から読む tool_input を返す。
     const nextToolInput = async (firstOutput: Record<string, unknown>) => {
       const secondProcess = createMockProcess(0, '{}');
       mockSpawn
@@ -765,6 +848,9 @@ describe('HookRunner', () => {
         .tool_input;
     };
 
+    // 【補足】updatedInput（Claude Code 互換の新形式）はツール入力全体の置き換え、旧形式の tool_input は
+    // 既存入力へのマージとして扱う。両方あれば updatedInput が優先。updatedInput がオブジェクトでなければ
+    // （配列など）無効として入力を変えない。以下 3 テストでこの規則を確認する。
     it('passes a PreToolUse updatedInput to the next hook as the whole input', async () => {
       expect(
         await nextToolInput({
@@ -792,6 +878,8 @@ describe('HookRunner', () => {
       ).toEqual({ path: 'a', keep: true });
     });
 
+    // 【補足】関数フックは同一プロセス内で入力オブジェクトを直接受け取るため、前のフックが入力を書き換えても
+    // 次のフックや呼び出し元の入力に影響しないよう、フックごとにコピーを渡すこと。
     it('gives each PreToolUse function hook its own input copy', async () => {
       const seen: unknown[] = [];
       const input = createMockInput({
@@ -823,8 +911,10 @@ describe('HookRunner', () => {
     });
   });
 
+  // 【補足】フックの stdout/stderr を上限（1MB）で切り詰め、巨大出力でメモリを使い果たさないことを検証する。
   describe('output truncation', () => {
     // MAX_OUTPUT_LENGTH is 1MB; the large outputs are 2MB.
+    // MAX_OUTPUT_LENGTH は 1MB。テストで流す大きな出力は 2MB。
     it('should truncate stdout when exceeding MAX_OUTPUT_LENGTH', async () => {
       const result = await runHook(
         'echo large',
@@ -844,12 +934,17 @@ describe('HookRunner', () => {
 
     it('should handle partial truncation gracefully', async () => {
       // Output exactly at the limit
+      // 上限ちょうどの出力（切り詰められずにそのまま残る）。
       const result = await runHook('echo exact', 0, 'x'.repeat(1024 * 1024));
 
       expect(result.stdout?.length).toBe(1024 * 1024);
     });
   });
 
+  // 【補足】expandCommand(): コマンド文字列中の $QWEN_PROJECT_DIR / $CLAUDE_PROJECT_DIR / $GEMINI_PROJECT_DIR
+  // （プロジェクトディレクトリ）の扱いをシェル別に検証する。bash は環境変数として読めるので文字列を変えず、
+  // PowerShell・cmd は $VAR 記法を解さないため、引用符付きのパスへ置換する。
+  // runAndGetSpawn は spawn に渡された実行ファイル・最後の引数（コマンド本体）・環境変数を取り出すヘルパー。
   describe('expandCommand', () => {
     const runAndGetSpawn = async (
       hookConfig: HookConfig,
@@ -870,7 +965,7 @@ describe('HookRunner', () => {
       const [executable, args, options] = mockSpawn.mock.calls[0];
       return {
         executable,
-        command: args[args.length - 1], // Last arg is the command
+        command: args[args.length - 1], // Last arg is the command （最後の引数がコマンド本体）
         env: options.env,
       };
     };
@@ -909,6 +1004,8 @@ describe('HookRunner', () => {
       },
     );
 
+    // 【補足】PowerShell の単一引用符文字列ではアポストロフィを '' と二重にしてエスケープする。
+    // パスに ' を含んでもコマンドが壊れない（コマンド注入にもならない）ことの確認。
     it('doubles an apostrophe in the project directory for PowerShell', async () => {
       const { command } = await runAndGetSpawn(
         powershell('Write-Output $QWEN_PROJECT_DIR'),
@@ -934,6 +1031,7 @@ describe('HookRunner', () => {
     ])(
       'does not rewrite a longer variable name $%s for PowerShell',
       async (variable) => {
+        // 【補足】$QWEN_PROJECT_DIRS のように前方一致するだけの別名は置換しないこと（単語境界の確認）。
         const { command } = await runAndGetSpawn(
           powershell(`Write-Output $${variable}`),
           'C:\\Users\\u\\proj',
@@ -943,6 +1041,8 @@ describe('HookRunner', () => {
       },
     );
 
+    // 【補足】shellConfigOverride でプラットフォームシェルを cmd.exe に固定し、3 つの変数すべてが
+    // 二重引用符付きのパスに置換されることを確認する（finally で上書きを必ず元に戻す）。
     it('replaces all three variables with the quoted project directory for cmd', async () => {
       shellConfigOverride.current = {
         executable: 'cmd.exe',
@@ -976,6 +1076,12 @@ describe('HookRunner', () => {
     });
   });
 
+  // 【補足】convertPlainTextToHookOutput(): stdout が JSON オブジェクトでない場合の解釈規則を検証する。
+  //   - SessionStart / UserPromptSubmit / UserPromptExpansion / PreCompact: プレーンテキストは
+  //     additionalContext（モデルへ渡す追加文脈）として扱う。
+  //   - その他のイベント: systemMessage（ユーザー向け表示）として扱う。
+  //   - '{' で始まるのに JSON として壊れている出力は、文脈に昇格させずエラーにする（誤注入防止）。
+  //   - stderr のフォールバックや失敗時の stdout は文脈に昇格させず警告として扱う。
   describe('convertPlainTextToHookOutput', () => {
     it('should convert plain text to allow output on success', async () => {
       const result = await runHook('echo text', 0, 'plain text response');
@@ -1034,6 +1140,8 @@ describe('HookRunner', () => {
     it.each(['42', 'true', 'null', '[1, 2]'])(
       'should treat bare JSON value %s as plain text on SessionStart',
       async (text) => {
+        // 【補足】数値・真偽値・null・配列は JSON として有効でも HookOutput（オブジェクト）ではないので、
+        // プレーンテキストとして扱うこと。
         const result = await runHook(
           'echo value',
           0,
@@ -1063,6 +1171,9 @@ describe('HookRunner', () => {
       expect(result.output?.reason).toBe('1');
     });
 
+    // 【補足】JSON オブジェクトのつもりで書式を誤った出力（末尾カンマ・途中で切れたもの）は、
+    // 文脈やメッセージにせず「Hook output is not valid JSON」の非ブロッキングエラーにすること。
+    // 意図した decision（deny など）が無視されたことに気づけるようにするため。
     it('should not promote output shaped like a JSON object that fails to parse', async () => {
       const malformed = '{"decision": "deny",}';
       const result = await runHook(
@@ -1103,6 +1214,7 @@ describe('HookRunner', () => {
       expect(result.output?.reason).toBe('{"reason":');
     });
 
+    // 【補足】文脈に昇格させるテキストからは ANSI エスケープシーケンス（色指定など）を除去し、改行は残すこと。
     it('should strip terminal escapes from promoted context and keep newlines', async () => {
       const result = await runHook(
         'npm test --color=always',
@@ -1165,6 +1277,7 @@ describe('HookRunner', () => {
       expect(result.output).toBeUndefined();
     });
 
+    // 【補足】JSON 文字列の中に JSON が入った二重エンコード出力も、内側まで解析すること。
     it('should parse nested JSON strings', async () => {
       const nestedJson = JSON.stringify(JSON.stringify({ decision: 'allow' }));
       const result = await runHook('echo json', 0, nestedJson);
@@ -1173,6 +1286,12 @@ describe('HookRunner', () => {
     });
   });
 
+  // 【補足】タイムアウト・中断時に、フックの子プロセスだけでなく孫以下（プロセスツリー全体）を確実に
+  // 終了させる処理を検証する大きなグループ。POSIX はプロセスグループ（負の PID）へシグナル、
+  // Windows は taskkill /f /t、Linux の隔離モードは cgroup を使う。process.kill や execFile（taskkill）を
+  // スタブ化し、プラットフォームも process.platform の getter を spyOn で差し替えて再現する。
+  // parentExitSurvivingEvents は、親（qwen 本体）の終了後も完了まで走らせるべきイベント
+  // （MessageDisplay / StopFailure / SessionDelete）。これらは親から独立した監視プロセス（supervisor）経由で起動する。
   describe('process tree cancellation', () => {
     const parentExitSurvivingEvents = [
       HookEventName.MessageDisplay,
@@ -1190,6 +1309,8 @@ describe('HookRunner', () => {
     const eperm = () => errnoError('EPERM', 'operation not permitted');
     const einval = () => errnoError('EINVAL', 'EINVAL: invalid argument, kill');
     // process.kill stubs; killThrows throws makeError() for `signal` to `pid`.
+    // process.kill のスタブ群。killThrows は `pid` への `signal` 送信時に makeError() を投げる。
+    // 【補足】ESRCH = 該当プロセスなし、EPERM = 権限なし、EINVAL = 不正なシグナル（Node の errno コード）。
     const killOk = (): KillImpl => () => true;
     const killThrows =
       (
@@ -1202,9 +1323,11 @@ describe('HookRunner', () => {
         return true;
       };
     // The child's process group (-pid) is already gone when probed (signal 0).
+    // 子のプロセスグループ（-pid）は、生存確認（シグナル 0）の時点で既に存在しない。
     const groupGone = (pid: number) =>
       killThrows(-pid, 0, createNoSuchProcessError);
     // The group answers probes as alive until it has been sent SIGKILL.
+    // グループは SIGKILL を送られるまでは生存確認に「生きている」と応答する。
     const groupDiesOnSigkill = (pid: number): KillImpl => {
       let groupAlive = true;
       return (target, signal) => {
@@ -1217,6 +1340,7 @@ describe('HookRunner', () => {
       };
     };
     // The first liveness probe of `pid` passes (taskkill runs); others throw.
+    // `pid` の最初の生存確認は成功し（taskkill が実行される）、2 回目以降は例外を投げる。
     const reprobeThrows = (pid: number, makeError: () => Error): KillImpl => {
       let probes = 0;
       return (target, signal) => {
@@ -1226,6 +1350,7 @@ describe('HookRunner', () => {
     };
 
     // A controllable child on linux, with process.kill stubbed by kill(pid).
+    // linux 上の制御可能な子プロセスを用意し、process.kill を kill(pid) でスタブ化する。
     const spawnLinuxChild = (
       kill: (pid: number) => KillImpl = groupGone,
       pid?: number,
@@ -1239,6 +1364,9 @@ describe('HookRunner', () => {
     };
 
     // Starts `hookConfig` with an abort signal and aborts it at once.
+    // 中断シグナル（AbortSignal）付きで `hookConfig` を開始し、直後に中断する。
+    // 【補足】abortAndClose はさらに子プロセスの close を発火させて実行を完了させる。
+    // isSettled は Promise が決着したかを後から同期的に確かめるための関数を返す。
     const startAborted = (eventName?: HookEventName) => {
       const controller = new AbortController();
       const resultPromise = execute(hookConfig, eventName, controller.signal);
@@ -1267,6 +1395,9 @@ describe('HookRunner', () => {
         (arg: unknown) => void
       >;
     // The listener a hook added to `event` since `before` was captured.
+    // `before` を取得した後に、フック実行が `event` に追加したリスナー。
+    // 【補足】親プロセスの exit / シグナル時に子を片付けるリスナーが登録・解除されるかを調べるのに使う。
+    // onTaskkill / expectTaskkilled は Windows の taskkill.exe 呼び出し（execFile）のモックと検証用。
     const addedListener = (event: ParentEvent, before: unknown[]) =>
       listenersOf(event).find((listener) => !before.includes(listener));
 
@@ -1298,6 +1429,8 @@ describe('HookRunner', () => {
     it.each(parentExitSurvivingEvents)(
       'uses a detached parent-independent supervisor for synchronous and async %s hooks',
       async (eventName) => {
+        // 【補足】親終了後も走るべきイベントでは、フックを直接 spawn せず、Node（process.execPath --eval）の
+        // 監視スクリプトを起動して、その中でフックを動かすこと。stdio は fd 3 の pipe だけを親との通信に使う。
         mockSpawn.mockImplementation(() => createMockProcess());
 
         await execute(hookConfig, eventName);
@@ -1316,6 +1449,8 @@ describe('HookRunner', () => {
       },
     );
 
+    // 【補足】監視プロセスへは入力 JSON を一時ファイル経由で渡す。spawn 自体が例外を投げた場合でも、
+    // その一時ファイルを残さず削除すること（TMPDIR を一時ディレクトリに向けて、空であることを確認）。
     it('removes staged input when the supervisor spawn throws', async () => {
       const tempDir = await mkdtemp(join(tmpdir(), 'qwen-hook-spawn-error-'));
       vi.stubEnv('TMPDIR', tempDir);
@@ -1334,6 +1469,8 @@ describe('HookRunner', () => {
       }
     });
 
+    // 【補足】通常イベントの async フック（親プロセスと寿命を共にする）は監視プロセスを使わず、
+    // stdin/stdout/stderr を pipe にして出力を取り込むこと。
     it('keeps output capture for process-scoped async hooks', async () => {
       await runHook({ ...hookConfig, async: true });
 
@@ -1347,6 +1484,7 @@ describe('HookRunner', () => {
     it.each(parentExitSurvivingEvents)(
       'still cancels a parent-exit-surviving %s hook',
       async (eventName) => {
+        // 【補足】親終了後も走る種類のフックでも、明示的な中断（AbortSignal）ではプロセスグループへ SIGTERM を送ること。
         const { mockProcess, killSpy } = spawnLinuxChild();
 
         const result = await abortAndClose(mockProcess, eventName);
@@ -1361,6 +1499,14 @@ describe('HookRunner', () => {
     // Aborts a Windows hook whose supervisor reported `survivingPid` over fd 3,
     // with process.kill stubbed by `kill`, taskkill failing if `taskkillFails`,
     // and the supervisor already exited if `supervisorExitCode` is given.
+    //
+    // 日本語
+    // 監視プロセスが fd 3 経由で `survivingPid`（実際のフックの PID）を報告した Windows のフックを中断する。
+    // process.kill は `kill` でスタブ化し、`taskkillFails` なら taskkill を失敗させ、
+    // `supervisorExitCode` が与えられれば監視プロセスは既に終了しているものとする。
+    // 【補足】Windows では PID が終了直後に再利用され得る（#6067）ため、以下のテスト群は
+    // 「生存確認（kill(pid, 0)）→ taskkill → 失敗時の再確認 → SIGKILL フォールバック」の各分岐で、
+    // 無関係なプロセスを誤って殺さないこと、かつフックのツリーを取り残さないこと（#11303）を検証する。
     const cancelWindowsSurvivingHook = async (
       survivingPid: number,
       {
@@ -1415,6 +1561,11 @@ describe('HookRunner', () => {
         // terminateSurvivingHookProcessGroup used to return at once on win32,
         // so nothing reaped the hook's cmd.exe tree: the detached supervisor
         // may be gone, leaving the shell outside its own tree kill (#11303).
+        //
+        // 日本語
+        // 以前の terminateSurvivingHookProcessGroup は win32 では即座に return していたため、
+        // フックの cmd.exe ツリーを誰も回収しなかった: 切り離された監視プロセスは既に消えている
+        // 可能性があり、シェルがそのツリー kill の対象外に残ってしまう（#11303）。
         const survivingPid = 9911;
         const { killSpy } = await cancelWindowsSurvivingHook(survivingPid, {
           eventName,
@@ -1428,9 +1579,13 @@ describe('HookRunner', () => {
         );
         // No pid SIGKILL after a successful taskkill: the dead pid is at once
         // recyclable, so it would hit an unrelated process (#6067).
+        // taskkill 成功後に PID への SIGKILL は送らない: 終了した PID は即座に再利用され得るので、
+        // 無関係なプロセスに当たってしまう（#6067）。
         expect(killSpy).not.toHaveBeenCalledWith(survivingPid, 'SIGKILL');
         // Nor the POSIX group path: it signals -pid, then signalFallback the
         // positive pid with no liveness re-probe at all.
+        // POSIX のグループ経路も使わない: そちらは -pid にシグナルを送った後、生存の再確認を一切せずに
+        // 正の PID へ signalFallback するため。
         expect(killSpy).not.toHaveBeenCalledWith(
           -survivingPid,
           expect.anything(),
@@ -1441,6 +1596,8 @@ describe('HookRunner', () => {
     it('does not taskkill a surviving Windows hook whose pid already exited', async () => {
       // Windows has no process group, so taskkilling an exited pid could hit a
       // recycled one (#6067 collateral kill); the liveness probe guards it.
+      // Windows にはプロセスグループが無いので、終了済み PID を taskkill すると再利用された別プロセスに
+      // 当たり得る（#6067 の巻き添え kill）。生存確認がそれを防ぐ。
       const survivingPid = 9912;
       await cancelWindowsSurvivingHook(survivingPid, {
         kill: killThrows(survivingPid, 0, createNoSuchProcessError),
@@ -1448,6 +1605,7 @@ describe('HookRunner', () => {
 
       expectNotTaskkilled(survivingPid);
       // The proven-gone skip stays silent; only an unknown probe failure warns.
+      // 終了が確認できた（ESRCH）ためのスキップでは警告しない。原因不明の確認失敗のときだけ警告する。
       expect(mockDebugLogger.warn).not.toHaveBeenCalledWith(
         expect.stringContaining(`surviving hook ${survivingPid}`),
       );
@@ -1462,6 +1620,11 @@ describe('HookRunner', () => {
       // The surviving pid is still reaped though the supervisor exited: gating
       // the reap on `survivingHookPid && child.exitCode === null` would skip
       // it, leaving the hook's cmd.exe tree running.
+      //
+      // 日本語
+      // 監視プロセスが終了していても、残っているフックの PID は回収する: 回収の条件を
+      // `survivingHookPid && child.exitCode === null` にすると回収がスキップされ、
+      // フックの cmd.exe ツリーが動き続けてしまう。
       expectTaskkilled(9913);
     });
 
@@ -1469,12 +1632,18 @@ describe('HookRunner', () => {
       // taskkillProcessTree resolves false when execFile errors (e.g.
       // ERROR_ACCESS_DENIED from an elevated or AV-intercepted System32) or
       // passes its 2s timeout; ignoring that leaves the cmd.exe tree unreaped.
+      //
+      // 日本語
+      // taskkillProcessTree は execFile がエラーになったとき（例: 管理者権限で動いている、または
+      // ウイルス対策ソフトに横取りされた System32 による ERROR_ACCESS_DENIED）や、2 秒のタイムアウトを
+      // 過ぎたときに false で解決する。これを無視すると cmd.exe ツリーが回収されずに残る。
       const survivingPid = 9913;
       const { killSpy } = await cancelWindowsSurvivingHook(survivingPid, {
         taskkillFails: true,
       });
 
       // The liveness probe (signal 0) passed, so taskkill was attempted.
+      // 生存確認（シグナル 0）が通ったので、taskkill が試みられた。
       expectTaskkilled(survivingPid);
       expect(killSpy).toHaveBeenCalledWith(survivingPid, 'SIGKILL');
     });
@@ -1483,6 +1652,11 @@ describe('HookRunner', () => {
       // taskkillProcessTree also resolves false for an already-dead pid, and a
       // pid fallback could then hit a recycled pid (#6067): the liveness
       // re-probe after taskkill must skip it.
+      //
+      // 日本語
+      // taskkillProcessTree は既に終了した PID に対しても false で解決するので、そのまま PID への
+      // フォールバックを行うと再利用された PID に当たり得る（#6067）: taskkill 後の生存再確認で
+      // それをスキップしなければならない。
       const survivingPid = 9914;
       const { killSpy } = await cancelWindowsSurvivingHook(survivingPid, {
         kill: reprobeThrows(survivingPid, createNoSuchProcessError),
@@ -1498,6 +1672,11 @@ describe('HookRunner', () => {
       // ESRCH (gone) or EPERM/EACCES (alive but denied) proves nothing, so the
       // fallback is skipped (#6067 recycled-pid risk) — but with a warning, or
       // a host-level probe failure leaves the cmd.exe tree running untraced.
+      //
+      // 日本語
+      // 再確認も最初の確認と同じ規則で分類する: ESRCH（終了済み）や EPERM/EACCES（生存しているが
+      // 拒否された）以外の errno は何も証明しないので、フォールバックはスキップする（#6067 の PID 再利用の
+      // 危険）。ただし警告は出す。さもないとホスト側の確認失敗により、cmd.exe ツリーが痕跡なく動き続ける。
       const survivingPid = 9919;
       const { killSpy } = await cancelWindowsSurvivingHook(survivingPid, {
         kill: reprobeThrows(survivingPid, einval),
@@ -1521,6 +1700,11 @@ describe('HookRunner', () => {
       // On Windows an elevated or protected hook fails process.kill(pid, 0)
       // with EPERM, not ESRCH: it exists but cannot be opened. That is alive;
       // treating it as dead would leave its cmd.exe tree running (#11303).
+      //
+      // 日本語
+      // Windows では、管理者権限や保護付きで動くフックへの process.kill(pid, 0) は ESRCH ではなく
+      // EPERM で失敗する: 存在はするが開けない。これは「生存中」であり、終了扱いすると
+      // その cmd.exe ツリーが動き続けてしまう（#11303）。
       const survivingPid = 9915;
       await cancelWindowsSurvivingHook(survivingPid, {
         kill: killThrows(survivingPid, 0, eperm),
@@ -1534,6 +1718,11 @@ describe('HookRunner', () => {
       // denied) proves nothing, so the reap skips the pid (#6067 recycled-pid
       // risk) — but must warn, or a host-level probe failure leaves the
       // cmd.exe tree running (#11303) untraced.
+      //
+      // 日本語
+      // ESRCH（終了済み）や EPERM/EACCES（存在するが拒否）以外の確認エラーは何も証明しないので、
+      // 回収処理はその PID をスキップする（#6067 の PID 再利用の危険）。ただし警告は必須で、さもないと
+      // ホスト側の確認失敗により cmd.exe ツリーが痕跡なく動き続ける（#11303）。
       const survivingPid = 9916;
       await cancelWindowsSurvivingHook(survivingPid, {
         kill: killThrows(survivingPid, 0, einval),
@@ -1545,6 +1734,8 @@ describe('HookRunner', () => {
       );
       // The errno is the datum that tells EMFILE (our handle budget) apart
       // from ENOMEM (the host) or libuv's UV_UNKNOWN; the warn must carry it.
+      // errno こそが、EMFILE（自プロセスのハンドル上限）と ENOMEM（ホスト側）や libuv の UV_UNKNOWN を
+      // 見分ける手がかりなので、警告には必ず含めること。
       expect(mockDebugLogger.warn).toHaveBeenCalledWith(
         expect.stringContaining('EINVAL'),
       );
@@ -1554,6 +1745,11 @@ describe('HookRunner', () => {
       // An elevated or AV-protected hook refuses OpenProcess(PROCESS_TERMINATE)
       // with EPERM, like the probe. The re-probe said alive, so a silent
       // refusal would be a #11303-class leak with no log line.
+      //
+      // 日本語
+      // 管理者権限やウイルス対策ソフトに保護されたフックは、生存確認と同様に
+      // OpenProcess(PROCESS_TERMINATE) を EPERM で拒否する。再確認では生存中と出ているので、
+      // 拒否を黙って流すとログにも残らない #11303 と同種のプロセス取り残しになる。
       const survivingPid = 9917;
       const { killSpy } = await cancelWindowsSurvivingHook(survivingPid, {
         kill: killThrows(survivingPid, 'SIGKILL', eperm),
@@ -1581,6 +1777,8 @@ describe('HookRunner', () => {
       );
     });
 
+    // 【補足】POSIX ではフックを detached（新しいプロセスグループ）で起動して後でグループごと終了できるようにするが、
+    // 正常終了時にはシグナルを一切送らないこと。windowsHide は Windows 限定のフラグであることも確認する。
     it('owns a POSIX process group without signalling it on normal completion', async () => {
       const killSpy = vi.spyOn(process, 'kill');
 
@@ -1592,12 +1790,17 @@ describe('HookRunner', () => {
       );
       // Hiding the console is a Windows-only flag: nothing changes for POSIX
       // users, who keep the process group they rely on for cancellation.
+      // コンソールを隠すのは Windows 専用のフラグ: POSIX の利用者には何も変わらず、
+      // キャンセルに使うプロセスグループもそのまま保たれる。
       expect(mockSpawn.mock.calls[0][2].windowsHide).toBe(
         process.platform === 'win32',
       );
       expect(killSpy).not.toHaveBeenCalled();
     });
 
+    // 【補足】フック実行中は親プロセスの exit / SIGHUP 等にリスナーを登録し、親が終了したら
+    // 実行中のフックのプロセスグループへ SIGKILL を送ること。フック終了後はリスナーを元どおり解除すること
+    // （リスナーが溜まるとメモリリークや MaxListeners 警告の原因になる）。
     it('force-kills an active POSIX hook group when the parent exits', async () => {
       const events = [
         'exit',
@@ -1626,6 +1829,8 @@ describe('HookRunner', () => {
     it.each([0, 1, -1, -42, 1.5, NaN, Infinity, Number.MAX_SAFE_INTEGER + 1])(
       'never signals a process group for invalid child PID %s',
       async (pid) => {
+        // 【補足】安全のためのテスト。PID が 0・1・負数・小数・NaN・Infinity・安全な整数範囲外のとき、
+        // kill(-pid) は「全プロセス」や「init」など意図しない対象に届き得るので、一切シグナルを送らないこと。
         const before = process.listeners('exit');
         const { mockProcess: child, killSpy } = spawnLinuxChild(killOk, pid);
         const controller = new AbortController();
@@ -1642,6 +1847,10 @@ describe('HookRunner', () => {
         // A rejected pid leaves the group running, so the skip must not vanish
         // without a trace. 0 and NaN are already short-circuited by the `!pid`
         // branch in terminatePosixHookProcessTree and never reach this guard.
+        //
+        // 日本語
+        // 拒否した PID のグループは動き続けるので、スキップしたことを痕跡なく消してはならない（警告を出す）。
+        // 0 と NaN は terminatePosixHookProcessTree の `!pid` 分岐で既に打ち切られ、このガードには届かない。
         if (pid) {
           expect(mockDebugLogger.warn).toHaveBeenCalledWith(
             expect.stringContaining(
@@ -1652,6 +1861,8 @@ describe('HookRunner', () => {
       },
     );
 
+    // 【補足】アプリ側が SIGTERM ハンドラーを持っている場合、フック側のハンドラーは子のグループを kill するだけで、
+    // 自分自身へ SIGTERM を再送出（re-raise）しないこと。終了処理はアプリのハンドラーに任せる。
     it('kills active hooks while leaving parent signals to an application handler', async () => {
       const exitListenersBefore = process.listeners('exit');
       const listenersBefore = process.listeners('SIGTERM');
@@ -1687,6 +1898,8 @@ describe('HookRunner', () => {
     it.each(['SIGHUP', 'SIGINT', 'SIGQUIT'] as const)(
       'force-kills active hooks and re-raises %s when unhandled',
       async (signal) => {
+        // 【補足】他にハンドラーが無いシグナルでは、子を kill した後に自分へ同じシグナルを再送出し、
+        // 既定の動作（プロセス終了）を保つこと。リスナーを登録したことで終了しなくなる副作用を防ぐ。
         const listenersBefore = process.listeners(signal);
         const { mockProcess, killSpy } = spawnLinuxChild(killOk);
 
@@ -1703,6 +1916,8 @@ describe('HookRunner', () => {
       },
     );
 
+    // 【補足】2 つのフックが同時に動いていて片方が先に終わっても、もう片方が動いている間は
+    // 親終了時の後始末リスナーを解除しないこと（参照カウント的な管理の確認）。
     it('keeps parent cleanup registered while another hook is active', async () => {
       vi.spyOn(process, 'platform', 'get').mockReturnValue('linux');
       const exitListenersBefore = process.listeners('exit');
@@ -1727,6 +1942,9 @@ describe('HookRunner', () => {
       await secondResult;
     });
 
+    // 【補足】中断時はまずグループへ SIGTERM、2 秒（2000ms）経ってもグループが残っていれば SIGKILL へ昇格する。
+    // 直接の子（root）が閉じた後でも孫が残っていれば昇格すること、結果は 2 秒経つまで確定しないことを、
+    // フェイクタイマー（vi.useFakeTimers / advanceTimersByTimeAsync）で時間を進めて確認する。
     it('escalates to SIGKILL for the process group even after the root closes', async () => {
       vi.useFakeTimers();
       const { mockProcess, killSpy } = spawnLinuxChild(groupDiesOnSigkill);
@@ -1749,6 +1967,7 @@ describe('HookRunner', () => {
       expect(killSpy.mock.calls).toContainEqual([-mockProcess.pid, 'SIGKILL']);
     });
 
+    // 【補足】SIGTERM の時点でグループが終了していれば（既定の groupGone スタブ）、SIGKILL へは昇格しないこと。
     it('does not send SIGKILL when the process group exits after SIGTERM', async () => {
       const { mockProcess, killSpy } = spawnLinuxChild();
 
@@ -1762,6 +1981,8 @@ describe('HookRunner', () => {
       ]);
     });
 
+    // 【補足】タイムアウト時もグループへ SIGTERM を送り、後始末の完了後に outcome 'timeout' の結果を返すこと。
+    // timeout: 0.1 は秒単位（= 100ms）。
     it('returns the timeout result after process group cleanup', async () => {
       vi.useFakeTimers();
       const { mockProcess, killSpy } = spawnLinuxChild();
@@ -1778,6 +1999,11 @@ describe('HookRunner', () => {
 
     // Runs `config` on linux under fake timers, checks it is still pending
     // 1ms before `timeoutMs`, and returns its result once that has passed.
+    //
+    // 日本語
+    // フェイクタイマーのもと linux 上で `config` を実行し、`timeoutMs` の 1ms 前にはまだ未完了であることを
+    // 確認してから、時間を経過させた後の結果を返す。
+    // 【補足】タイムアウト値の単位解釈（秒 / 旧来のミリ秒）を境界ちょうどで検証するためのヘルパー。
     const runPastTimeout = async (config: HookConfig, timeoutMs: number) => {
       vi.useFakeTimers();
       const { mockProcess } = spawnLinuxChild();
@@ -1802,6 +2028,7 @@ describe('HookRunner', () => {
     ])(
       'hands the SessionDelete supervisor a millisecond deadline for timeout %s',
       async (timeout, expectedArg) => {
+        // 【補足】監視プロセスにはタイムアウトをミリ秒の文字列引数で渡すこと（未指定なら既定の 60 秒 = 60000）。
         scriptSpawn();
 
         await execute(
@@ -1811,10 +2038,15 @@ describe('HookRunner', () => {
 
         const args = mockSpawn.mock.calls[0]?.[1] as string[];
         // --eval, supervisor source, input path, then the deadline.
+        // 引数の並びは --eval、監視スクリプトのソース、入力ファイルのパス、そして期限（ミリ秒）。
         expect(args[args.indexOf('--eval') + 3]).toBe(expectedArg);
       },
     );
 
+    // 【補足】監視プロセスに渡す --eval のソース文字列から signalGroup 関数部分だけを切り出し、
+    // node:vm の runInNewContext（隔離されたサンドボックスでの評価）で偽の process/hook を与えて実行する。
+    // 不正な PID（0・1・負数など、kill(-pid) がブロードキャストになり得る値）では一切シグナルを送らないことを、
+    // 別プロセス側のコードについても確認している。
     it('rejects broadcast PIDs inside the detached supervisor too', async () => {
       scriptSpawn();
       await execute(hookConfig, HookEventName.SessionDelete);
@@ -1840,6 +2072,8 @@ describe('HookRunner', () => {
       }
     });
 
+    // 【補足】async フックを非同期レジストリへ登録する際、秒指定（30）をミリ秒（30000）へ変換して渡すこと。
+    // hookRunner['asyncRegistry'] はブラケット記法で private フィールドにアクセスしている（テスト用の抜け道）。
     it('registers async hooks with the resolved millisecond timeout', async () => {
       scriptSpawn();
       const register = vi.spyOn(hookRunner['asyncRegistry'], 'register');
@@ -1855,6 +2089,7 @@ describe('HookRunner', () => {
       );
     });
 
+    // 【補足】後方互換: 1000 以上の timeout は旧来のミリ秒指定とみなす（2000 → 2 秒）。
     it('reads a timeout of 1000 or more as legacy milliseconds', async () => {
       const result = await runPastTimeout(
         { ...hookConfig, timeout: 2000 },
@@ -1864,6 +2099,8 @@ describe('HookRunner', () => {
       expect(result.error?.message).toBe('Hook timed out after 2s');
     });
 
+    // 【補足】タイムアウトと中断がほぼ同時に起きても、終了処理（SIGTERM → SIGKILL）は 1 回だけ行い、
+    // 結果のエラーは中断（aborted）を優先すること。
     it('shares one termination when timeout and abort race, with abort taking precedence', async () => {
       vi.useFakeTimers();
       const { mockProcess, killSpy } = spawnLinuxChild(groupDiesOnSigkill);
@@ -1889,6 +2126,8 @@ describe('HookRunner', () => {
       expect(groupSignals('SIGKILL')).toHaveLength(1);
     });
 
+    // 【補足】Windows では System32 の taskkill.exe を絶対パスで呼び（PATH 上の偽 taskkill を避けるため【推測】）、
+    // /f /t でツリーごと終了させること。taskkill の完了（コールバック）までは結果を確定させないこと。
     it('tree-kills through the absolute taskkill path on Windows', async () => {
       vi.spyOn(process, 'platform', 'get').mockReturnValue('win32');
       let taskkillCallback: TaskkillCallback | undefined;
@@ -1911,6 +2150,14 @@ describe('HookRunner', () => {
       // same file hides the console of the taskkill child used to reap it. On
       // Windows the hook child therefore inherits the parent's ConPTY console,
       // so a `powershell -WindowStyle Hidden` hook minimizes Windows Terminal.
+      //
+      // 日本語
+      // フックの子プロセスはコンソールを隠さずに作られる一方、同じファイル内で、回収に使う taskkill の
+      // 子プロセスはコンソールを隠している。そのため Windows ではフックの子が親の ConPTY コンソールを
+      // 継承し、`powershell -WindowStyle Hidden` のフックが Windows Terminal を最小化してしまう。
+      // 【注意: 実装との差異】このコメントは修正前の挙動（バグの原因）を現在形で説明しているが、
+      // 直後のアサーションと hookRunner.ts の実装（windowsHide: process.platform === 'win32'）では
+      // フックの子も Windows ではコンソールを隠す（true）。つまり記述された問題は修正済み。
       expect(mockSpawn.mock.calls[0][2].windowsHide).toBe(true);
       expect(mockExecFile).toHaveBeenCalledWith(
         expect.stringMatching(/\\System32\\taskkill\.exe$/i),
@@ -1924,6 +2171,8 @@ describe('HookRunner', () => {
       expect(mockProcess.kill).not.toHaveBeenCalled();
     });
 
+    // 【補足】以下 4 テストはフォールバック経路: taskkill の失敗・同期例外、POSIX グループへのシグナル拒否（EPERM）、
+    // PID 不明のいずれでも、最低限「直接の子プロセス」だけは kill すること。
     it('falls back to killing the direct child when taskkill fails', async () => {
       vi.spyOn(process, 'platform', 'get').mockReturnValue('win32');
       onTaskkill((callback) => callback(new Error('taskkill failed')));
@@ -1939,6 +2188,7 @@ describe('HookRunner', () => {
       vi.useFakeTimers();
       const permissionError = errnoError('EPERM', 'not permitted');
       // The group probe passes, but every signal to the group is refused.
+      // グループの生存確認は通るが、グループへのシグナルはすべて拒否される。
       const { mockProcess } = spawnLinuxChild((pid) => (target, signal) => {
         if (target === -pid && signal === 0) return true;
         if (target === -pid) throw permissionError;
@@ -1980,6 +2230,9 @@ describe('HookRunner', () => {
       expect(mockProcess.kill).toHaveBeenCalledWith('SIGKILL');
     });
 
+    // 【補足】以下 3 テストは中断時の出力の取りこぼし防止: 中断中に 'error' が来ても close まで待って
+    // 最後の stdout/stderr を結果に含めること。ただし close が来ない場合は 1 秒（1000ms）で待つのをやめ、
+    // ストリームを destroy して結果を返すこと（永久に待ち続けない）。
     it('waits for close after a cancellation-time child error', async () => {
       vi.useFakeTimers();
       const { mockProcess } = spawnLinuxChild();
@@ -2034,6 +2287,7 @@ describe('HookRunner', () => {
       expect(mockProcess.stderr.destroy).toHaveBeenCalledOnce();
     });
 
+    // 【補足】spawn エラーで実行が終わった後は中断リスナーが外れており、後から abort しても kill しないこと。
     it('removes cancellation handling after a spawn error', async () => {
       const mockProcess = spawnControllable();
       const killSpy = vi.spyOn(process, 'kill');
@@ -2049,12 +2303,16 @@ describe('HookRunner', () => {
     });
   });
 
+  // 【補足】フックごとの shell 指定（bash / powershell）と、未指定時のプラットフォーム既定シェルの選択を検証する。
+  // どの場合も spawn の shell オプションは false で、シェル実行ファイルを直接起動して -c / -Command で
+  // コマンドを渡す（Node に二重にシェルを挟ませない）。
   describe('shell configuration', () => {
     it('should use global shell configuration when hookConfig.shell is not specified', async () => {
       await runHook('echo test', 0, '{"continue": true}');
 
       expect(mockSpawn).toHaveBeenCalled();
       // Global config uses bash or cmd depending on platform
+      // 全体設定では、プラットフォームに応じて bash か cmd を使う。
       expect(mockSpawn.mock.calls[0][2].shell).toBe(false);
     });
 
@@ -2087,6 +2345,10 @@ describe('HookRunner', () => {
     });
   });
 
+  // 【補足】個別ランナー（command/http/function/prompt）を経由せずに作られる結果の outcome を検証する。
+  // 未知の type、非同期フックの同時実行数上限による拒否・登録競合、バックグラウンドへの引き渡し成功など。
+  // 加えて、async フックが完了するまで「そのフックを起動したターンのスキル資源（TurnSkillSnapshot）」を
+  // 保持し続けること（holdTurnResourcesFor）も確認する。
   describe('outcome of results produced outside the runners', () => {
     const runAsyncHook = () =>
       hookRunner.executeHook(
@@ -2125,6 +2387,8 @@ describe('HookRunner', () => {
       expect(result.isAsync).toBe(true);
     });
 
+    // 【補足】runWithTurnSkillSnapshot(source, ...) の中で async フックを起動すると、子プロセスが close するまで
+    // source ターンの資源だけが保持され（hasTurnResourceWork が true）、別のターン（next）は影響を受けないこと。
     it('retains only the originating turn until the async hook child closes', async () => {
       const child = createControllableMockProcess();
       mockSpawn.mockReturnValue(child);
@@ -2146,6 +2410,9 @@ describe('HookRunner', () => {
       await vi.waitFor(() => expect(hasTurnResourceWork(source)).toBe(false));
     });
 
+    // 【補足】実プロセスを使う統合寄りのテスト（spawn を本物に戻す）。一時ディレクトリに Node スクリプトを置き、
+    // 'proceed' ファイルが現れるまで待ってから 'artifact' を読ませる。バックグラウンドへ引き渡した後も、
+    // フックが読み終えるまでターン資源が保持され、終了後に解放されることを確認する（タイムアウト 15 秒）。
     it('retains the pinned files while a real async hook reads them after handoff', async () => {
       const childProcess =
         await vi.importActual<typeof import('node:child_process')>(

@@ -673,7 +673,8 @@ const DEFAULT_CPU_PROFILE_DURATION_SEC = 30;
 const MAX_CPU_PROFILE_DURATION_SEC = 300;
 
 // 【補足】秒数の文字列を数値にする。数字だけで構成されていなければ NaN（呼び出し側で範囲チェックしてエラーにする）。
-// Number("1.5") や Number("1e3") のような値を正規表現で弾くため、parseInt ではなく `^\d+$` で検証している。
+// `^\d+$`（数字のみ）で先に検証するので、"1.5"・"1e3"・"10s" のような値は Number() に通さずに拒否される
+// （parseInt("10s") が 10 を返すように、末尾のゴミを黙って受け入れることがない）。
 function parseCpuProfileDuration(raw: string | undefined): number {
   if (!raw || !/^\d+$/.test(raw)) {
     return NaN;

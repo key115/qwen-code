@@ -110,7 +110,8 @@ export interface RunAgentViewSupervisorOptions {
 //    （ダブルチェックロッキング。複数の qwen が同時に起動しようとしても 1 つだけが spawn する）。
 // 3. それでもいなければ子プロセスを起動し、unref() で親の終了を妨げないようにしてから準備完了を待つ。
 // `...(cond ? { k: v } : {})` は「条件を満たすときだけプロパティを足す」TypeScript/JS の定型句で、
-// exactOptionalPropertyTypes 下で undefined を明示的に入れないための書き方。
+// 値が無いときに `globalDir: undefined` というキー自体を作らないための書き方
+// （このパッケージの tsconfig では exactOptionalPropertyTypes は有効ではない。【推測】受け側で「キーの有無」を区別しても安全にするため）。
 export async function ensureAgentViewSupervisor(
   options: EnsureAgentViewSupervisorOptions = {},
 ): Promise<AgentViewSupervisorClientHandle> {

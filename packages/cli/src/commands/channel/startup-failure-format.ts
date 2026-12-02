@@ -75,7 +75,7 @@ export function channelStartupFailureBody(error: unknown): unknown {
 // 【補足】source（ワーカー状態やエラー本文）の startupFailures 配列を表示行に変換する。
 // - 最大 MAX_CHANNEL_STARTUP_FAILURES 件まで。超過または startupFailuresTruncated=true なら「省略あり」の行を追加。
 // - phase は 'connect' のみ受け付け、channel・message が空でない文字列であることを確認する。
-// - workspace は項目の値、無ければ fallbackWorkspaceCwd（set.ts がワーカーのパスを渡す）を使う。
+// - workspace は項目の値、無ければ fallbackWorkspaceCwd（set.ts と status.ts がワーカーのパスを渡す）を使う。
 // 出力例: [Channel] Startup failure (workspace=/repo, channel=tg, phase=connect, code=E_AUTH): ...
 export function formatChannelStartupFailures(
   source: unknown,

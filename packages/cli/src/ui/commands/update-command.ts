@@ -10,7 +10,7 @@
 // 2. 対話モード: カスタムサンドボックスイメージ使用中ならイメージ更新を案内、サンドボックス内なら
 //    ホスト側での更新（再起動 relaunchForUpdate）または手動更新を案内、自動更新可能なら
 //    relaunchForUpdate() でプロセスを再起動して更新させる（戻り値なしでプロセスは終了する）。
-// 3. 非対話/ACP でスタンドアロン版（単体バイナリ配布）なら performStandaloneUpdate() でその場で更新。
+// 3. 上記以外（非対話/ACP など）でスタンドアロン版（単体バイナリ配布）なら performStandaloneUpdate() でその場で更新。
 // 4. それ以外は手動更新手順（npm などのコマンド）を表示する。
 // 起動時の更新通知は packages/cli/src/startup/startup-prefetch.ts が同じ判定ロジックで行っている。
 
@@ -158,8 +158,8 @@ export const updateCommand: SlashCommand = {
           installInfo.standaloneDir,
           info.update.latest,
         );
-        // 【補足】'done' なら即座に置き換え完了、それ以外はセッション終了後に適用される（実行中のバイナリは
-        // その場で置き換えられない場合があるため）。
+        // 【補足】'done' なら置き換え完了（次回起動から新版）、それ以外はダウンロード済みでセッション終了後に適用される。
+        // 【推測】実行中のバイナリはその場で置き換えられない場合があるため。
         const message =
           result === 'done'
             ? t(

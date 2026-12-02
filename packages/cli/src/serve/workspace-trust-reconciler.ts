@@ -8,7 +8,7 @@
 // （trustedFolders / IDE 信頼 / folderTrust 設定）が変わったとき、各ワークスペースの
 // ランタイム（WorkspaceRuntime）を新しい信頼状態で作り直して差し替える「リコンサイラ（reconciler）」。
 // - 呼び出し元: packages/cli/src/serve/run-qwen-serve.ts で createWorkspaceTrustReconciler() を生成し、
-//   daemon-trust-policy-monitor.ts の onSnapshot から reconcile(snapshot) が呼ばれる。
+//   config/daemon-trust-policy-monitor.ts のモニターに渡した onSnapshot から reconcile(snapshot) が呼ばれる。
 // - 差し替えの状態遷移は workspace-registry.ts の beginReplacement → activateReplacement /
 //   blockReplacement に委ねる。信頼判定そのものは config/daemon-trust-policy.ts の
 //   evaluateDaemonWorkspaceTrust() が行う。

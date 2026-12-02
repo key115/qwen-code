@@ -6,7 +6,7 @@
 
 // 【補足】このファイルの役割: アプリ初期化中に発生した認証エラー（API キー不足や OAuth 失敗など）を、
 // 起動後に一度だけユーザーへ通知するためのフック。通常は onAuthError で認証ダイアログを開くなどの処理が行われる。
-// 主な呼び出し元: ui/AppContainer.tsx、ui/opentui/opentui-app-shell.tsx。
+// 主な呼び出し元: ui/AppContainer.tsx（OpenTUI 版の ui/opentui/opentui-app-shell.tsx は同等の処理を独自に行う）。
 import { useEffect, useRef } from 'react';
 
 /**

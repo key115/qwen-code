@@ -303,8 +303,8 @@ function cancelPermissionRequest(
 }
 
 // 【補足】権限要求（例: シェルコマンド実行の承認）をチャネルへ中継する。中継先が無い・中継に失敗した
-// 場合は安全側に倒してキャンセルする。permissionResolved（承認済み）は全チャネルへ通知し、
-// 表示中の承認ボタン等を片付けさせる【推測】。
+// 場合は安全側に倒してキャンセルする。permissionResolved（承認・拒否などで要求が決着した）は全チャネルへ通知し、
+// 各チャネルは自分が保留中の要求なら保留一覧から取り除く（ChannelBase.dispatchPermissionResolved()）。
 export function registerPermissionRelay(
   bridge: ChannelAgentBridge,
   router: SessionRouter,

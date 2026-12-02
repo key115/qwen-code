@@ -1,3 +1,12 @@
+// 【補足】このファイルの役割: チャット画面の「ユーザーメッセージ」（右寄せの吹き出し）を描画する。
+// - 本文テキスト（スラッシュコマンドの強調・URL のリンク化）、添付画像/ファイル、
+//   入力欄で挿入された参照タグ（composer tag。@ファイル参照など）のチップ表示。
+// - その場編集（editing）、送信失敗時の再送ボタン、長文の折りたたみ（400px 超）。
+// - スケジュールタスク実行（scheduled task run）や cron/loop による自動トリガーのメッセージは専用の見た目で表示する。
+// - 他セッションから送られた/他セッションへ送ったメッセージ、ワークスペースエージェントが投稿したメッセージの表示。
+// 主な呼び出し元: components/MessageItem.tsx、messages/SystemMessage.tsx、
+// workspace-agents/session-agent-live-runs.tsx。ReadonlyComposerTag は QueuedPromptDisplay.tsx でも使われる。
+// ホストアプリは customization（useWebShellCustomization）経由で本文やタグの描画を差し替えられる。
 import {
   memo,
   useCallback,
@@ -64,12 +73,14 @@ import { workspaceBasename } from '../../utils/workspace';
 import flashStyles from '../MessageLocateFlash.module.css';
 import styles from './UserMessage.module.css';
 
+// 【補足】添付画像。data は base64 文字列または data: URL。attachmentId はプレビューパネルで原本を開くための ID。
 interface UserMessageImage {
   data: string;
   mimeType: string;
   attachmentId?: string;
 }
 
+// 【補足】添付ファイル。中身は Blob（data）かテキスト（text）で保持されるか、attachmentId だけを持つ。
 interface UserMessageFile {
   name: string;
   mimeType: string;
@@ -78,6 +89,9 @@ interface UserMessageFile {
   attachmentId?: string;
 }
 
+// 【補足】UserMessage の props。source はメッセージの発生源（'cron' / 'loop' なら自動トリガー表示）。
+// inputAnnotations は送信時に記録された参照タグの位置情報（daemon 側の注釈）で、タグのチップ表示の根拠になる。
+// sendFailed/sendFailedStatus は送信失敗（'uncertain' は届いたか不明）の表示と再送ボタンに使う。
 interface UserMessageProps {
   content: string;
   source?: string;
@@ -88,24 +102,25 @@ interface UserMessageProps {
   sendFailed?: boolean;
   sendFailedStatus?: 'failed' | 'uncertain';
   onRetrySend?: () => void;
-  /** Render the message as an in-place editor instead of rendered content. */
+  /** Render the message as an in-place editor instead of rendered content. （描画済みの内容ではなく、その場で編集するエディターとして表示する。） */
   editing?: boolean;
-  /** The edited text is being sent; the editor stays open and inert. */
+  /** The edited text is being sent; the editor stays open and inert. （編集したテキストを送信中。エディターは開いたまま操作不能になる。） */
   submittingEdit?: boolean;
-  /** Submit trimmed text; attachment-only messages may have empty text. */
+  /** Submit trimmed text; attachment-only messages may have empty text. （前後の空白を除いたテキストを送信する。添付のみのメッセージではテキストが空でもよい。） */
   onEditSubmit?: (content: string) => void;
   onEditCancel?: () => void;
-  /** Click an uploaded image to preview it in the right panel. */
+  /** Click an uploaded image to preview it in the right panel. （アップロードされた画像をクリックすると右パネルでプレビューする。） */
   onImagePreview?: (src: string, alt?: string, source?: ImageTabSource) => void;
   onAttachmentPreview?: (file: AttachmentPreviewRequest) => void;
-  /** Set when a workspace agent, not the user, posted this message. */
+  /** Set when a workspace agent, not the user, posted this message. （ユーザーではなくワークスペースエージェントがこのメッセージを投稿した場合に設定される。） */
   author?: DaemonMessageAuthor;
-  /** Set when another session sent this message here. */
+  /** Set when another session sent this message here. （別のセッションがこのメッセージをここへ送った場合に設定される。） */
   sentFrom?: DaemonInputSourceAnnotation;
-  /** Set when the user sent this message to another session with `/send`. */
+  /** Set when the user sent this message to another session with `/send`. （ユーザーが `/send` でこのメッセージを別セッションへ送った場合に設定される。） */
   sentTo?: SessionMessageTarget;
 }
 
+// 【補足】スケジュールタスク実行時のプロンプトを解析した結果（タスク名・ID・cron 式・起動時刻・起動種別・本来の指示）。
 interface ScheduledTaskRunContent {
   name: string;
   id: string;
@@ -118,9 +133,24 @@ interface ScheduledTaskRunContent {
 // Mirrors `SCHEDULED_TASK_RUN_INSTRUCTION` in cli/src/runtime/scheduled-task-run.ts
 // (the client cannot import that package): the header `buildScheduledTaskRunPrompt`
 // puts ahead of the task's own instructions. Change both together.
+// 日本語
+// cli/src/runtime/scheduled-task-run.ts の `SCHEDULED_TASK_RUN_INSTRUCTION` を写したもの
+// （クライアントはそのパッケージを import できない）: `buildScheduledTaskRunPrompt` がタスク自身の指示の前に置くヘッダー。
+// 変更するときは両方を一緒に変えること。
 const SCHEDULED_TASK_RUN_INSTRUCTION =
   'This is a scheduled task run. Execute the instructions below now. Do not create or modify a schedule unless the instructions explicitly ask you to.';
 
+// 【補足】メッセージ本文がスケジュールタスク実行のプロンプト形式かを判定し、各項目を取り出す。
+// 想定する形式（buildScheduledTaskRunPrompt が生成）:
+//   Scheduled task: <名前>
+//   Task ID: <ID>
+//   Schedule: <cron 式>
+//   Triggered at: <時刻>
+//   Trigger: scheduled|manual
+//   Session: new chat for this run
+//   （空行）<固定の指示文>（空行）<タスク本来の指示>
+// 1 つでも形式が合わなければ null を返し、通常のユーザーメッセージとして表示させる。
+// 【補足】`lines[4]!` の `!` は非 null アサーション（undefined でないとコンパイラに伝える。実行時チェックは無い）。
 function parseScheduledTaskRunContent(
   content: string,
 ): ScheduledTaskRunContent | null {
@@ -151,6 +181,8 @@ function parseScheduledTaskRunContent(
   };
 }
 
+// 【補足】スケジュールタスク実行メッセージの専用表示（タスク名、cron の人間向け説明、起動時刻、起動種別バッジ、
+// タスク ID、本来の指示）。起動時刻が日付として解釈できなければ元の文字列をそのまま出す。
 function ScheduledTaskRunMessage({ run }: { run: ScheduledTaskRunContent }) {
   const { language, t } = useI18n();
   const triggeredAt = new Date(run.triggeredAt);
@@ -203,6 +235,8 @@ function ScheduledTaskRunMessage({ run }: { run: ScheduledTaskRunContent }) {
   );
 }
 
+// 【補足】cron / loop による自動トリガーメッセージの表示。1 行の要約を見出しに出し、詳細（指示全文）がある場合は
+// 「もっと見る」ボタンで開閉する。文書モードではボタンを出さず、展開状態は呼び出し側から渡される。
 function AutomaticTriggerMessage({
   source,
   summary,
@@ -269,8 +303,15 @@ function AutomaticTriggerMessage({
   );
 }
 
+// 【補足】ユーザーのテキストを React ノードの配列に変換する。
+// 正規表現の split にキャプチャグループが 2 つあるので、結果は [通常テキスト, 行頭/改行, スラッシュトークン, 通常テキスト, ...]
+// の 3 つ周期になる。添字 % 3 === 2 が行頭の `/xxx`（スラッシュコマンド）で、強調用の span で包む。
+// isContinuation（直前にタグなどがある続きの断片）の場合、断片の先頭が `/` でも行頭ではないので強調しない。
+// `://` を含む断片は LinkifiedText で URL をリンクにする。
 function renderUserMessageText(text: string, isContinuation?: boolean) {
   // Preserve captured line breaks separately from the slash tokens.
+  // 日本語
+  // キャプチャした改行はスラッシュトークンとは別の要素として保持する。
   return text.split(/(^|\r\n?|\n)(\/[^ \r\n]*)/g).map((part, index) => {
     const content = part.includes('://') ? (
       <LinkifiedText key={index} text={part} />
@@ -288,6 +329,9 @@ function renderUserMessageText(text: string, isContinuation?: boolean) {
   });
 }
 
+// 【補足】送信時の注釈（inputAnnotations）がある場合の既定の本文描画。本文をテキストとタグの断片に分け、
+// タグは ReadonlyComposerTag で読み取り専用チップとして描画する。プレビュー可能なファイルタグには
+// ファイルプレビュー用のクリックハンドラーを渡す。
 function DefaultUserMessageContent({
   composerTagIcons,
   content,
@@ -307,6 +351,9 @@ function DefaultUserMessageContent({
 }) {
   // Submit-time annotations are the source of truth for reference chips.
   // Unannotated serialized text stays plain text.
+  // 日本語
+  // 参照チップ（タグ）の表示は送信時の注釈を唯一の根拠とする。
+  // 注釈の無いシリアライズ済みテキスト（タグのような文字列）はプレーンテキストのままにする。
   const segments = useMemo(
     () => splitComposerTagContentByAnnotations(content, inputAnnotations),
     [content, inputAnnotations],
@@ -339,6 +386,7 @@ function DefaultUserMessageContent({
   );
 }
 
+// 【補足】ユーザーメッセージ本体。memo() で props が変わらない限り再描画を省略する。
 export const UserMessage = memo(function UserMessage({
   content,
   source,
@@ -375,10 +423,14 @@ export const UserMessage = memo(function UserMessage({
   const [heightOverflowing, setHeightOverflowing] = useState(false);
   // The draft lives here so opening the editor always starts from the message
   // as recorded, not from a stale keystroke the user cancelled earlier.
+  // 日本語
+  // 下書きをここに持つことで、エディターを開くと常に記録されたメッセージから始まり、
+  // ユーザーが以前キャンセルした古い入力から始まることがない。
   const [draft, setDraft] = useState(content);
   useEffect(() => {
     if (editing) setDraft(content);
   }, [editing, content]);
+  // 【補足】編集の送信。テキストも添付も無い場合や送信中は何もしない。
   const submitEdit = useCallback(() => {
     const next = draft.trim();
     if ((!next && !images?.length && !files?.length) || submittingEdit) return;
@@ -388,6 +440,10 @@ export const UserMessage = memo(function UserMessage({
     (event: ReactKeyboardEvent<HTMLTextAreaElement>) => {
       if (submittingEdit) return;
       // An IME candidate window owns Enter and Escape while composing.
+      // 日本語
+      // IME（日本語入力など）の変換中は、Enter と Escape は変換候補ウィンドウのものなので処理しない。
+      // 【補足】keyCode === 229 は一部ブラウザで変換中のキー入力を表す値（isComposing が使えない場合の保険）。
+      // Enter（Shift なし）で送信、Shift+Enter は改行、Escape で編集キャンセル。
       if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229)
         return;
       if (event.key === 'Escape') {
@@ -402,6 +458,7 @@ export const UserMessage = memo(function UserMessage({
     },
     [onEditCancel, submitEdit, submittingEdit],
   );
+  // 【補足】ファイルタグのクリック時: プレビュー可能ならパスから添付プレビューを開き、ホストのハンドラーにも通知する。
   const handleComposerTagClick = useCallback<ComposerTagClickHandler>(
     (info) => {
       if (isPreviewableFileComposerTag(info.tag)) {
@@ -422,9 +479,13 @@ export const UserMessage = memo(function UserMessage({
     () => parseScheduledTaskRunContent(content),
     [content],
   );
+  // 【補足】自動トリガー（cron/loop）表示にするかの判定。スケジュールタスク実行の形式でなく、
+  // ホストが本文/タグの描画を差し替えておらず、source が 'cron' か 'loop' の場合だけ。
   const automaticTriggerSource =
     !scheduledTaskRun &&
     // A host-provided renderer owns the complete body, including any redaction.
+    // 日本語
+    // ホストが提供する描画関数は、伏せ字処理（redaction）も含め本文全体を担当する。
     !renderUserMessageContent &&
     !parseUserMessageContent &&
     !renderComposerTag &&
@@ -437,11 +498,18 @@ export const UserMessage = memo(function UserMessage({
     return {
       summary: content.replace(/\s+/g, ' ').trim(),
       // These runtime echoes contain only a label, not the full modelText.
+      // 日本語
+      // これらのランタイムのエコーはラベルだけを含み、モデルに渡した全文（modelText）は含まない。
       hasDetails: !isDetailFreeAutomaticEcho(content),
     };
   }, [automaticTriggerSource, content]);
+  // 【補足】「展開状態の世代」。内容・添付数・編集状態・自動トリガー種別のいずれかが変わったら
+  // 展開（もっと見る）状態をリセットするための比較用スナップショット。
+  // 描画中に setState する「前回の props と比較して state を調整する」React のパターンを使っている。
   const expansionGeneration = {
     // Replay aliases do not change the automatic variant or hide its details.
+    // 日本語
+    // リプレイ時の別名（エイリアス）は、自動トリガーの表示形式を変えたり詳細を隠したりしない。
     automatic: automaticTriggerSource !== undefined,
     content,
     imageCount: images?.length ?? 0,
@@ -458,6 +526,8 @@ export const UserMessage = memo(function UserMessage({
     detailsGeneration.editing !== editing
   ) {
     // React compares this render against committed state, so an abandoned render cannot leak its generation into the current presentation.
+    // 日本語
+    // React はこの描画をコミット済みの state と比較するので、破棄された描画の世代が現在の表示に漏れ出すことはない。
     setDetailsGeneration(expansionGeneration);
     setExpanded(false);
   }
@@ -472,6 +542,13 @@ export const UserMessage = memo(function UserMessage({
     !automaticTriggerSource ||
     (automaticPresentation?.hasDetails &&
       (documentMode ? documentExpanded : interactiveDetailsExpanded));
+  // 【補足】本文の描画内容を決める（優先順）:
+  // 1. スケジュールタスク実行 → 専用表示。
+  // 2. 自動トリガーで詳細が閉じている → null（要約だけ見せる）。
+  // 3. ホストの renderUserMessageContent が値を返せばそれを使う。
+  // 4. 送信時の注釈があれば DefaultUserMessageContent。
+  // 5. ホストの parseUserMessageContent（または既定の解析）でテキスト/タグ断片に分け、連続するテキスト断片は結合して描画。
+  //    解析に失敗したらプレーンテキストとして描画する。
   const renderedContent = useMemo(() => {
     if (scheduledTaskRun) {
       return <ScheduledTaskRunMessage run={scheduledTaskRun} />;
@@ -566,6 +643,7 @@ export const UserMessage = memo(function UserMessage({
       renderedContent
     );
 
+  // 【補足】本文の高さが 400px を超えるか測り、超えていれば折りたたみ表示と「もっと見る」ボタンを有効にする。
   const measureOverflow = useCallback(() => {
     const el = contentRef.current;
     if (!el) return;
@@ -573,6 +651,8 @@ export const UserMessage = memo(function UserMessage({
   }, []);
 
   // The generation above handles variant changes without resetting aliases.
+  // 日本語
+  // 上の世代管理が表示形式の変化を扱うので、ここでエイリアスをリセットすることはない。
   useLayoutEffect(() => {
     if (!automaticTriggerSource) {
       setExpanded(false);
@@ -580,6 +660,9 @@ export const UserMessage = memo(function UserMessage({
     }
     // `editing` is a dep so leaving the editor re-measures the re-shown
     // content: it is `hidden` while editing, which reads as zero height.
+    // 日本語
+    // `editing` を依存に含めるのは、エディターを閉じたときに再表示された内容を測り直すため:
+    // 編集中は内容が `hidden` になっていて、高さが 0 と読めてしまう。
   }, [
     content,
     images?.length,
@@ -589,6 +672,8 @@ export const UserMessage = memo(function UserMessage({
     measureOverflow,
   ]);
 
+  // 【補足】ResizeObserver で本文要素のサイズ変化（画像の読み込み、ウィンドウ幅の変更など）を監視し、
+  // そのたびに高さを測り直す。effect の後始末で監視を解除する。古い環境（ResizeObserver が無い）では何もしない。
   useEffect(() => {
     const el = contentRef.current;
     if (
@@ -609,6 +694,10 @@ export const UserMessage = memo(function UserMessage({
     measureOverflow,
   ]);
 
+  // 【補足】以下の JSX の構成: 送信元/送信先セッション表示 → 投稿者（エージェント）→
+  // [送信失敗の再送ボタン] + [添付画像 → 添付ファイル → 吹き出し（本文 or 編集エリア、もっと見るボタン）]。
+  // 画像は isSafeImageSrc() で安全な data: URL かを確認してから表示する（不正な src による XSS 等の防止）。
+  // 添付ファイルはプレビュー可能なときだけ role="button" + tabIndex でキーボード操作可能にする。
   const retryLabel =
     sendFailedStatus === 'uncertain'
       ? t('userMessage.retryUncertain')
@@ -869,10 +958,17 @@ export const UserMessage = memo(function UserMessage({
   );
 });
 
+// 【補足】タグのツールチップ用の表示文字列。
 function getTagText(tag: WebShellComposerTag): string {
   return getComposerTagDisplay(tag);
 }
 
+// 【補足】読み取り専用の参照タグ（チップ）。ユーザーメッセージ内や送信待ちプロンプト（QueuedPromptDisplay.tsx）で使う。
+// - ホストの renderComposerTag / renderComposerTagTooltip があればそれで描画する。例外はログに出して既定表示にフォールバック。
+// - アイコン URL は組み込みアイコンか安全な画像 src の場合だけ使い、CSS 変数（cssUrlVar）経由で設定する。
+// - クリック/Enter/Space でホストの onComposerTagClick に、タグ情報とクリック位置の矩形（anchorRect）を渡す。
+//   stopPropagation で外側の要素（メッセージ行など）へのクリック伝播を止める。
+// 【補足】`'user-message' as const` はリテラル型として固定するための指定（string に広がらないようにする）。
 export function ReadonlyComposerTag({
   tag,
   composerTagIcons,

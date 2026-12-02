@@ -1441,6 +1441,9 @@ describe('POST /file/upload', () => {
       // Five slow uploads for a four-slot gate: four hold slots while the
       // fifth is rejected busy (no slot consumed). The spare keeps the
       // saturation probe from squeezing a slow request out of a slot.
+      // （4 枠のゲートに対して遅いアップロードを 5 件: 4 件が枠を保持し、5 件目は busy で拒否される
+      // （枠は消費しない）。予備の 1 件があることで、飽和確認用のプローブが遅いリクエストを枠から
+      // 押し出すことを防ぐ。）
       const slow = [
         openSlowUpload('slow-a.bin'),
         openSlowUpload('slow-b.bin'),
@@ -1453,6 +1456,9 @@ describe('POST /file/upload', () => {
       // probing: an early probe would itself occupy the fourth slot and
       // push a still-admitting slow request out of the gate. Probe until
       // the next upload is busy.
+      // （プローブする前に、すべての遅いリクエストが受付を終えてゲートに到達するのを待つ: 早すぎる
+      // プローブはそれ自身が 4 つ目の枠を占有し、まだ受付中の遅いリクエストをゲートから押し出して
+      // しまう。次のアップロードが busy（429）になるまでプローブを繰り返す。）
       await new Promise((r) => setTimeout(r, 500));
       await vi.waitFor(
         async () => {
@@ -1466,6 +1472,8 @@ describe('POST /file/upload', () => {
 
       // All four slots must come back from the pre-handler `close` release:
       // a leaked slot would surface as a 429 in every retry of this burst.
+      // （4 枠すべてが、ハンドラー前の `close` による解放で戻ってこなければならない: 枠がリークしていれば、
+      // この一斉送信の再試行のたびに 429 として現れる。）
       await vi.waitFor(
         async () => {
           const after = await Promise.all([
@@ -1491,6 +1499,9 @@ describe('POST /file/upload', () => {
     // pre-check, acquires a gate slot, and is rejected by the raw parser.
     // Five sequential rejections would exhaust the four-slot gate if the
     // pre-handler finish/close release leaked on the parser-413 path.
+    // （チャンク送信の本文には Content-Length が無いので、受付の事前チェックを通過してゲート枠を取得し、
+    // raw パーサーに拒否される。パーサーが 413 を返す経路で、ハンドラー前の finish/close による解放が
+    // リークしていれば、5 回連続の拒否で 4 枠のゲートを使い果たしてしまう。）
     for (let i = 0; i < 5; i++) {
       const res = await sendChunkedUpload(
         h.app,
@@ -1508,6 +1519,8 @@ describe('POST /file/upload', () => {
   }, 60_000);
 });
 
+// 【補足】createUploadConcurrencyGate(max) 単体のテスト。tryAcquire() は空き枠があれば確保して true、
+// 無ければ false（待たない）。release() は枠を返す。dynamic import（await import()）で読み込んでいる。
 describe('upload concurrency gate', () => {
   it('admits up to the cap and rejects the next until a slot frees', async () => {
     const { createUploadConcurrencyGate } = await import(
@@ -1522,6 +1535,8 @@ describe('upload concurrency gate', () => {
     // Release is idempotent and never goes negative: after over-releasing
     // from empty, probing to the cap admits exactly `max` more acquires
     // (an underflowed counter would admit more).
+    // （release は冪等で、カウンターが負にならない: 空の状態から余分に解放した後でも、上限まで
+    // 確保を試すとちょうど `max` 回だけ許可される（カウンターが負に潜っていれば、それ以上許可してしまう）。）
     gate.release();
     gate.release();
     gate.release();
@@ -1531,6 +1546,11 @@ describe('upload concurrency gate', () => {
   });
 });
 
+// 【補足】HTTP 経由でのゲートの end-to-end テスト。4 件のアップロードを書き込み直前で止めて枠を
+// 埋め、(1) 1 件のクライアントが切断しても書き込みが終わるまで枠は保持される、(2) 5 件目は
+// 429 upload_busy + Retry-After、(3) Content-Length 無しの巨大チャンク送信もパーサーより先にゲートで
+// 429 になる（ミドルウェアの順序）、(4) 解放後は切断分も含めて書き込みが完了し、4 枠すべてが戻る、
+// ことを順に検証する。
 describe('POST /file/upload HTTP concurrency gate (end-to-end)', () => {
   it('holds a slot through a disconnected write, then frees it on completion', async () => {
     const scratch = await fsp.mkdtemp(
@@ -1549,6 +1569,8 @@ describe('POST /file/upload HTTP concurrency gate (end-to-end)', () => {
     });
     // Hold every writeBytesAtomic until released, counting how many uploads
     // have reached the write step (= have already acquired a gate slot).
+    // （解放されるまですべての writeBytesAtomic を保留し、書き込み段階に到達した（＝既にゲート枠を
+    // 取得した）アップロードの数を数える。）
     let started = 0;
     let release: () => void = () => {};
     const hold = new Promise<void>((resolve) => {
@@ -1561,6 +1583,10 @@ describe('POST /file/upload HTTP concurrency gate (end-to-end)', () => {
         const realFs = realFactory.forRequest(ctx);
         // A Proxy (not a spread) so prototype methods like resolve/stat are
         // preserved; only writeBytesAtomic is intercepted to hold the slot.
+        // （スプレッド構文ではなく Proxy を使うので、resolve/stat のようなプロトタイプ上のメソッドも
+        // 保たれる。枠を保持させるために横取りするのは writeBytesAtomic だけ。）
+        // 【補足】`{ ...obj }` は自身の列挙可能プロパティしかコピーしないため、クラスのメソッド
+        // （プロトタイプ上にある）が失われる。Java のようにメソッドが常にインスタンスから見えるわけではない。
         return new Proxy(realFs, {
           get(target, prop, receiver) {
             if (prop === 'writeBytesAtomic') {
@@ -1603,8 +1629,11 @@ describe('POST /file/upload HTTP concurrency gate (end-to-end)', () => {
       ];
       // Supertest Tests are lazy thenables — attach a catch to actually send
       // each request without awaiting it (they hang until `release()`).
+      // （supertest の Test は遅延評価の thenable — catch を付けることで、await せずに各リクエストを
+      // 実際に送信させる（これらは `release()` まで止まったままになる）。）
       inFlight.forEach((p) => void p.catch(() => {}));
       // Wait until all four have acquired a gate slot (reached the write step).
+      // （4 件すべてがゲート枠を取得する（書き込み段階に到達する）まで待つ。）
       await vi.waitFor(() => {
         expect(started).toBe(4);
       });
@@ -1612,6 +1641,8 @@ describe('POST /file/upload HTTP concurrency gate (end-to-end)', () => {
       // Disconnect one client after its full body has reached the held write.
       // The server still owns that Buffer and write task, so the slot must not
       // be released until writeBytesAtomic settles.
+      // （本文全体が保留中の書き込みに届いた後で、クライアントを 1 件切断する。サーバーはまだその Buffer と
+      // 書き込みタスクを持っているので、writeBytesAtomic が決着するまで枠を解放してはならない。）
       const firstSettled = inFlight[0].then(
         () => undefined,
         () => undefined,
@@ -1635,6 +1666,9 @@ describe('POST /file/upload HTTP concurrency gate (end-to-end)', () => {
       // so admission cannot pre-check it. The saturated gate must reject it
       // (429) before the parser buffers it; a parser-first middleware order
       // would answer the upload-specific 413 instead.
+      // （順序の確認: 上限超えのチャンク送信本文は Content-Length を持たないので、受付では事前チェック
+      // できない。飽和したゲートは、パーサーがそれをバッファリングする前に（429 で）拒否しなければならない。
+      // パーサーが先に来るミドルウェア順序だと、代わりにアップロード専用の 413 が返ってしまう。）
       const chunked = await sendChunkedUpload(
         app,
         'chunked.bin',
@@ -1655,11 +1689,16 @@ describe('POST /file/upload HTTP concurrency gate (end-to-end)', () => {
       // The disconnected a.bin write still completed server-side. Await the
       // intercepted write itself: the aborted client has no response to
       // synchronize on, and nothing else orders its rename before this stat.
+      // （切断された a.bin の書き込みもサーバー側では完了している。横取りした書き込みそのものを await する:
+      // 中断したクライアントには同期に使える応答が無く、他にこの stat より前にその rename
+      // （アトミック書き込みの最終段階）を順序付けるものも無いため。）
       await Promise.all(writePromises);
       expect((await fsp.stat(path.join(wsDir, 'a.bin'))).size).toBe(1);
 
       // All four slots must be free again: four concurrent uploads all
       // succeed — exactly one leaked slot would surface as one 429 here.
+      // （4 枠すべてが再び空いていなければならない: 同時に 4 件のアップロードがすべて成功する —
+      // 枠が 1 つでもリークしていれば、ここで 429 が 1 件現れる。）
       const after = await Promise.all([
         upload('f.bin'),
         upload('g.bin'),
@@ -1676,12 +1715,17 @@ describe('POST /file/upload HTTP concurrency gate (end-to-end)', () => {
   });
 });
 
+// 【補足】fileUploadBodyParser()（express.raw を包んだアップロード用ボディパーサー）単体のテスト。
+// 最小の Express アプリに載せて、413 の変換と、それ以外のエラーの素通しを検証する。
 describe('fileUploadBodyParser 413 (oversized buffered body)', () => {
   it('maps a body-parser 413 to the upload-specific envelope', async () => {
     // Exercises the raw-parser branch (not the admission Content-Length
     // pre-check): a body that is actually larger than MAX_UPLOAD_BYTES is
     // buffered and rejected by express.raw, and the wrapper converts that 413
     // into the upload-specific `file_too_large` envelope with `maxBytes`.
+    // （受付時の Content-Length 事前チェックではなく、raw パーサー側の分岐を通す: 実際に MAX_UPLOAD_BYTES
+    // より大きい本文がバッファリングされて express.raw に拒否され、ラッパーがその 413 を
+    // `maxBytes` 付きのアップロード専用 `file_too_large` 封筒に変換する。）
     const { fileUploadBodyParser } = await import('./workspace-file-write.js');
     const app = express();
     app.post('/upload', fileUploadBodyParser(), (req, res) => {
@@ -1704,6 +1748,8 @@ describe('fileUploadBodyParser 413 (oversized buffered body)', () => {
     // An unsupported Content-Encoding makes body-parser throw a 415
     // `encoding.unsupported` — the wrapper must forward it via `next(err)`
     // instead of misreporting an oversized body.
+    // （未対応の Content-Encoding では body-parser が 415 `encoding.unsupported` を投げる — ラッパーは
+    // それを本文サイズ超過と誤報せず、`next(err)` で後続のエラーハンドラーに渡さなければならない。）
     const { fileUploadBodyParser } = await import('./workspace-file-write.js');
     const app = express();
     app.post('/upload', fileUploadBodyParser(), (req, res) => {
@@ -1719,6 +1765,10 @@ describe('fileUploadBodyParser 413 (oversized buffered body)', () => {
   });
 });
 
+// 【補足】ワークスペース修飾付きのファイル削除ルートの検証。:workspace にはワークスペースの絶対パスを
+// URL エンコードして渡す。通常ファイルのみ削除でき、認可無し（401）や未知のワークスペース（400）、
+// 削除機能を持たないファイルシステム（422）、ディレクトリ・シンボリックリンク・不正パスでは
+// 何も削除しないことを確認する。
 describe('POST /workspaces/:workspace/file/delete', () => {
   let h: Harness;
   beforeEach(async () => {
@@ -1759,6 +1809,8 @@ describe('POST /workspaces/:workspace/file/delete', () => {
     expect(await fsp.readFile(target, 'utf8')).toBe('keep');
   });
 
+  // 【補足】deleteFile はオプショナルなメソッド。それを undefined にしたファイルシステムを返すよう
+  // forRequest を差し替え、未対応なら 422 で何も消さないことを確認する。
   it('returns 422 without deleting when the runtime factory lacks delete support', async () => {
     const target = path.join(h.workspace, 'keep.txt');
     await fsp.writeFile(target, 'keep');
@@ -1775,6 +1827,8 @@ describe('POST /workspaces/:workspace/file/delete', () => {
     expect(await fsp.readFile(target, 'utf8')).toBe('keep');
   });
 
+  // 【補足】[path, 期待ステータス, 期待 errorKind] の表で各ケースを順に検証し、最後に keep.txt と
+  // シンボリックリンク link が残っていることを確認する。
   it('rejects invalid bodies, directories and symlinks', async () => {
     await fsp.mkdir(path.join(h.workspace, 'folder'));
     await fsp.writeFile(path.join(h.workspace, 'keep.txt'), 'keep');

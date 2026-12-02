@@ -53,7 +53,8 @@
 
 // 【補足】このファイルの役割: OpenTUI 版 TUI のメイン入力欄コンポーネント OpenTuiInputPrompt を定義する。
 // opentui-app-shell.tsx の <OpenTuiInputPrompt> として描画され、送信は props.onSubmit 経由で
-// start-opentui-ui.tsx → live-turn.ts（LLM へのターン送信）へ渡る。
+// opentui-app-shell.tsx の submitInput()（スラッシュコマンドやシェルモードはここで処理）→ onSubmitPrompt
+// （start-opentui-ui.tsx の handleSubmitPrompt）→ live-turn.ts（LLM へのターン送信）へ渡る。
 // 主な関連ファイル:
 // - input-prompt-model.ts: 補完・ペースト・Esc などの純粋なロジック（テスト容易性のため分離）。
 // - input-prompt-key.ts: キー入力のエディター操作への振り分け（handleEditorKey）。
@@ -464,7 +465,7 @@ export function OpenTuiInputPrompt(props: InputPromptProps) {
       bufferRef.current.insert(text);
     }
   }, []);
-  // 【補足】Backspace の特殊処理: キャレットの直前が大きなペーストのプレースホルダー（例: "[Pasted Text: 1200 chars]"）
+  // 【補足】Backspace の特殊処理: キャレットの直前が大きなペーストのプレースホルダー（例: "[Pasted Content 1200 chars]"）
   // なら、1 文字ずつではなくプレースホルダー全体を削除し、対応するペースト本文とプレースホルダー ID も解放する。
   const backspace = useCallback(() => {
     const editor = editorRef.current;
@@ -664,7 +665,7 @@ export function OpenTuiInputPrompt(props: InputPromptProps) {
   // submit (ink pendingPastes).
   // 大きなペーストの折りたたみ: プレースホルダー → ペーストされた全文。送信時に展開して戻す（ink の pendingPastes）。
   // 【補足】activePlaceholderIdsRef は「文字数ごとに使用中のプレースホルダー ID の集合」で、
-  // 同じ文字数のペーストが複数あっても [Pasted Text: 1200 chars #2] のように ID で区別するために使う。
+  // 同じ文字数のペーストが複数あっても [Pasted Content 1200 chars] #2 のように ID で区別するために使う。
   const pendingPastesRef = useRef<Map<string, string>>(new Map());
   const activePlaceholderIdsRef = useRef<Map<number, Set<number>>>(new Map());
   // 【補足】Ctrl+R 検索を開始した時点の入力状態のスナップショット。検索中に Esc でキャンセルしたとき、
@@ -1152,7 +1153,7 @@ export function OpenTuiInputPrompt(props: InputPromptProps) {
   // 1. claimedDraftRef に下書きを登録し（二重送信防止）、入力欄・補完・履歴カーソルなどを即座にリセットする。
   // 2. 添付処理（draft.pending）の完了を await する。
   // 3. 表示用テキスト、人間の入力（ペースト展開済み）、モデル用テキスト（ペーストを <clipboard-paste> で囲み説明文を付加）
-  //    を作る。シェルモードやスラッシュコマンドではペーストの枠付けをしない。
+  //    を作る。シェルモード、または添付なしのスラッシュコマンドではペーストの枠付けをしない。
   // 4. props.onSubmit を呼び、受理されなければ（false）または例外なら内容を入力欄に戻す。
   // 5. finally で claimedDraftRef を解放する。
   const submitDraft = useCallback(

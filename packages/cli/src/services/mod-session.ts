@@ -197,7 +197,8 @@ type ModOutput =
  * 日本語
  * Mods が聞くメインループのターン: プロンプトが受け入れられた時点で `turn.start`、そして終了。
  * ホストはターンのモデルストリームの全イベントをこれに渡す。
- * 【補足】startTurn() の戻り値。呼び出し元（ui/hooks/use-llm-stream.ts 等【推測】）がストリームの各イベントで
+ * 【補足】startTurn() の戻り値。呼び出し元（interactive-mod-session.ts 経由の ui/hooks/use-llm-stream.ts、
+ * ui/opentui/live-turn.ts、acp-integration/session/acp-mod-session.ts 等）がストリームの各イベントで
  * saw() を呼び、ターン終了時に complete() を呼ぶ。
  */
 export interface ModTurn {
@@ -404,7 +405,7 @@ export class ModSession implements ICommandLoader {
       // No result follows an exit, so a note of the turn it ended is due.
       // 終了（exit）の後に結果は続かないので、終了させたターンの注記をここで出す必要がある。
       // 【補足】registerCleanup（../utils/cleanup.ts）はプロセス終了時の後始末関数を登録する。
-      // ターミナルの場合は first: true で他より先に実行させる【推測】。
+      // ターミナルの場合は first: true（登録リストの先頭に unshift される）で他の後始末より先に実行させる。
       () => this.close().then(() => this.flushOutput()),
       { first: Boolean(this.terminal) },
     );
@@ -765,7 +766,8 @@ export class ModSession implements ICommandLoader {
   }
 
   // 【補足】ツール世代（toolGeneration）を無効化し、実行中の Mod 処理を中断させる。保留中のログと実行中のコマンドも破棄。
-  // restoreTools() で新しい世代を作り直す。セッション切替や設定変更の前後で使われる【推測】。
+  // restoreTools() で新しい世代を作り直す。セッション切替の前に呼ばれる
+  // （例: ui/commands/clearCommand.ts、ui/hooks/useResumeCommand.ts、ui/hooks/useBranchCommand.ts）。
   invalidateTools(): void {
     this.toolGeneration.abort();
     this.pendingLogs.length = 0;
@@ -988,7 +990,8 @@ export class ModSession implements ICommandLoader {
    * 日本語
    * Mods が描画しうるトランスクリプト行を見せ、描画内容が変わったら `listener` を呼ぶ。
    * 解除関数を返す。その行のサイトを聞くフックが無い、または行が大きすぎて Mods に渡せない場合は undefined。
-   * 【補足】呼び出し元: packages/cli/src/ui/hooks/use-mod-row.ts【推測】。サイズ上限は MOD_MAX_BYTES の半分。
+   * 【補足】呼び出し元: packages/cli/src/ui/hooks/use-mod-row.ts（interactive-mod-session.ts の watchRow() 経由）。
+   * サイズ上限は MOD_MAX_BYTES の半分。
    */
   watchRow(
     sessionId: string,
@@ -1176,7 +1179,8 @@ export class ModSession implements ICommandLoader {
   }
 
   // 【補足】ツール呼び出しのミドルウェア関数を返す（Mod にツールフックが無ければ undefined）。
-  // 呼び出し元: packages/cli/src/ui/hooks/useReactToolScheduler.ts 等【推測】。
+  // 呼び出し元: packages/cli/src/services/interactive-mod-session.ts の toolCall()（interactive-mod-tool-scheduler.ts が使用）、
+  // packages/cli/src/nonInteractiveCli.ts（modToolCall として渡す）。
   // 返す関数は (input, next, signal) を受け取り、Mod の runTool() に「本物のツール実行（next）」を渡す。
   // Mod はツール入力を書き換えたり（changed）、実行前後に介入したりできる。next が 2 回以上呼ばれたら onRepeat()。
   // assertAllowed() は各段階の前後で、世代・セッション・許可・有効性が変わっていないかを確認し、変わっていたら例外。

@@ -4,6 +4,16 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: emit-workflow.ts（`qwen review emit-workflow` サブコマンド）の単体テスト。
+// このコマンドはレビュー担当エージェント群（roster）のプロンプトを 1 本のワークフロースクリプトに焼き込み、
+// オーケストレーター LLM が Workflow ツールを 1 回呼ぶだけで並列レビューを起動できるようにする。
+// 検証の観点は大きく 4 つ:
+// 1. 焼き込む担当者一覧が lib/roster.ts の requiredAgents() と一致し、プロンプトが手動起動（agent-prompt.ts の buildLaunch()）と同一か。
+// 2. 計画のサイズ欠落やキー不一致など、拒否すべき計画を書き込み前に拒否するか。
+// 3. スクリプトの保存先（生成ワークフロー用ルート配下・セッション別）、シンボリックリンク対策、一時ファイル後始末、--batch/--rules の扱い。
+// 4. 共有ワークツリーに残った変更（residue）の証拠を、手動起動と同じ形で指示書に入れ、警告を出すか。
+// 実ファイルシステム（mkdtemp の一時ディレクトリ）と実 git を使う統合寄りのテストが多い。
+
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import {
   existsSync,
@@ -24,6 +34,8 @@ import { execFileSync } from 'node:child_process';
 import { Storage } from '@qwen-code/qwen-code-core';
 import yargs from 'yargs';
 
+// 【補足】vi.hoisted() で作ったオブジェクトは vi.mock() のファクトリから参照できる。
+// buildLaunchOverride に関数を入れたテストだけ buildLaunch の戻り値を差し替え、null なら本物を呼ぶ。
 const mocks = vi.hoisted(() => ({
   writeStdoutLine: vi.fn(),
   writeStderrLine: vi.fn(),
@@ -78,6 +90,7 @@ import {
 import type { PlanReport } from './lib/report.js';
 import { buildReviewWorkflowScript } from './workflow-script.js';
 
+// 【補足】トップレベルの beforeEach は全 describe の各テスト前に走る。モックの呼び出し履歴と差し替えを毎回リセットする。
 beforeEach(() => {
   mocks.writeStdoutLine.mockClear();
   mocks.writeStderrLine.mockClear();
@@ -90,6 +103,9 @@ beforeEach(() => {
  */
 // 小規模なローカルレビュー。
 // 未コミットの変更があり、PR と専用ワークツリーはなく、ステップ 3A の 2 つのしきい値（srcDiffLines が 500 以下、diffLines が 3200 以下）の両方に収まる。
+// 【補足】over で任意のフィールドを上書きできるテスト用の計画（plan report）ファクトリ。
+// `as unknown as PlanReport` は二段階の型アサーションで、テストに不要なフィールドを省いた
+// オブジェクトを型チェックを迂回して PlanReport として扱う（Java の強制キャストに近いが実行時検査はない）。
 function localPlan(over: Record<string, unknown> = {}): PlanReport {
   return {
     diffPathAbsolute: '/abs/.qwen/tmp/qwen-review-local-diff.txt',
@@ -128,6 +144,8 @@ function localPlan(over: Record<string, unknown> = {}): PlanReport {
   } as unknown as PlanReport;
 }
 
+// 【補足】buildFanOutRoster() が返す担当者一覧（キーとプロンプト）の内容を検証するグループ。
+// 各テストは一時ディレクトリに plan.json を置き、指示書（brief）やプロンプト記録がその隣に書かれる。
 describe('emit-workflow — the roster it bakes into the script', () => {
   let dir: string;
   let planPath: string;
@@ -156,6 +174,8 @@ describe('emit-workflow — the roster it bakes into the script', () => {
     expect(agents.length).toBeGreaterThan(1);
   });
 
+  // 【補足】reviewProfile が指定された計画（ここではドキュメントのナビゲーション確認 'docs-nav'）では、
+  // 通常の多人数構成ではなくその専用担当 1 人だけになり、プロンプト記録も残ることを確認する。
   it('emits only the focused navigation reviewer for a profiled plan', () => {
     const plan = localPlan({ reviewProfile: 'docs-nav' });
     writeFileSync(planPath, JSON.stringify(plan));
@@ -241,6 +261,7 @@ describe('emit-workflow — the roster it bakes into the script', () => {
   });
 });
 
+// 【補足】fanOutBlocker() / buildFanOutRoster() が受け入れる計画と拒否する計画の境界を検証するグループ。
 describe('emit-workflow — what it refuses', () => {
   let dir: string;
   let planPath: string;
@@ -255,6 +276,8 @@ describe('emit-workflow — what it refuses', () => {
     rmSync(dir, { recursive: true, force: true });
   });
 
+  // 【補足】差分がステップ 3A のしきい値を超える大規模計画では、差分を領域（chunk）ごとに分けて担当させる。
+  // その場合も拒否せず、chunk 担当と差分全体を見る担当の両方を buildLaunch() と同じプロンプトで出すことを確認する。
   it('emits every territory and whole-diff agent with the same prompts', () => {
     const territory = localPlan({ srcDiffLines: 2000, diffLines: 6000 });
     expect(fanOutBlocker(territory as unknown as RosterPlan)).toBeNull();
@@ -316,6 +339,7 @@ describe('emit-workflow — what it refuses', () => {
     expect(readRecordedPrompts(planPath).size).toBe(0);
   });
 
+  // 【補足】しきい値ちょうど（500 行 / 3200 行）は「以下」なので受け入れる、という境界値テスト。
   it('accepts a plan exactly at the 3A thresholds', () => {
     expect(
       fanOutBlocker(
@@ -340,6 +364,8 @@ describe('emit-workflow — what it refuses', () => {
   });
 });
 
+// 【補足】ハンドラー経由でスクリプトを実際に書き出し、保存先・内容・安全対策を検証するグループ。
+// vi.stubEnv() で Harness（Qwen Code 本体）が渡す環境変数を偽装し、テスト後に unstubAllEnvs() で戻す。
 describe('emit-workflow — where it writes', () => {
   let dir: string;
   let projectDir: string;
@@ -373,6 +399,8 @@ describe('emit-workflow — where it writes', () => {
     (emitWorkflowCommand.handler as (a: unknown) => void)({ plan });
   }
 
+  // 【補足】標準出力モックに渡された行から最後の `scriptPath: ...` を取り出すヘルパー。
+  // `.at(-1)` は配列の末尾要素、`line!` は非 null アサーション（直前の expect で存在を確認済み）。
   function emittedScriptPath(): string {
     const line = mocks.writeStdoutLine.mock.calls
       .map(([value]) => String(value))
@@ -498,6 +526,7 @@ describe('emit-workflow — where it writes', () => {
     expect(existsSync(projectDir)).toBe(false);
   });
 
+  // 【補足】セッション ID が空なら 'no-session' という固定名のディレクトリを使うことを確認する。
   it('falls back to a fixed subdirectory when there is no session id', () => {
     vi.stubEnv('QWEN_CODE_SESSION_ID', '');
     expect(reviewWorkflowsDir()).toBe(
@@ -554,6 +583,8 @@ describe('emit-workflow — where it writes', () => {
     }
   });
 
+  // 【補足】計画の worktreePath がスクリプト内の WORKING_DIR 定数として焼き込まれることを確認する。
+  // 生成スクリプトはこれを agent({workingDir}) に渡し、各担当者をレビュー用ワークツリーで動かす。
   it('bakes the worktree pin from the plan', () => {
     const plan = join(dir, 'plan.json');
     writeFileSync(
@@ -567,6 +598,8 @@ describe('emit-workflow — where it writes', () => {
     );
   });
 
+  // 【補足】保存先にシンボリックリンクが仕込まれていても、一時ファイル＋rename でリンク自体を置き換え、
+  // リンク先（victim.js）の内容を上書きしないことを確認する（リンク経由の任意ファイル上書き対策）。
   it('replaces a symlinked script entry without writing through it', () => {
     const victim = join(dir, 'victim.js');
     const plan = join(dir, 'plan.json');
@@ -625,6 +658,10 @@ describe('emit-workflow — where it writes', () => {
   // `mkdirSync` follows it — a stray session directory lands outside the
   // trusted root before the canonical-containment check throws. Refused, but
   // no longer before writing.
+  // 検査ループの中間の要素（review サブディレクトリ）を確かめる。
+  // リファクタリングでこれが抜けると、まだ存在しないセッションディレクトリへの lstatSync がリンクを経由して ENOENT になり、ループが終わってしまう。
+  // その後 mkdirSync がリンクをたどり、正規化パスの包含検査が例外を投げる前に、信頼ルートの外へ余計なセッションディレクトリが作られる。
+  // 拒否はされるが、もはや「書き込み前」の拒否ではなくなる。
   it('refuses a symlinked review subdirectory before writing anything', () => {
     const plan = join(dir, 'plan.json');
     writeFileSync(plan, JSON.stringify(localPlan()), 'utf8');
@@ -662,6 +699,8 @@ describe('emit-workflow — where it writes', () => {
     expect(tempFiles()).toEqual([]);
   });
 
+  // 【補足】スクリプト名は内容のハッシュを含むため、担当者構成が変わると別ファイルになり、
+  // 以前のスクリプトは上書きされない。同じ内容で再実行すると同じパスに戻ることも確認する。
   it('keeps earlier script content when the required roster changes', () => {
     const plan = join(dir, 'plan.json');
     writeFileSync(plan, JSON.stringify(localPlan()), 'utf8');
@@ -682,6 +721,7 @@ describe('emit-workflow — where it writes', () => {
     expect(emittedScriptPath()).toBe(secondPath);
   });
 
+  // 【補足】プロンプトだけ、ワークツリーだけが違うスクリプトもすべて別パスになる（識別子にどちらも含まれる）ことを確認する。
   it('includes both prompts and the worktree pin in the script identity', () => {
     const plan = join(dir, 'plan.json');
     const first = buildReviewWorkflowScript(
@@ -749,6 +789,7 @@ describe('emit-workflow — where it writes', () => {
     expect(existsSync(reviewWorkflowsDir())).toBe(false);
   });
 
+  // 【補足】--rules のファイルが読めない場合も、記録やディレクトリを作る前に失敗することを確認する。
   it('refuses an unreadable rules path before writing anything', () => {
     const plan = join(dir, 'plan.json');
     writeFileSync(plan, JSON.stringify(localPlan()), 'utf8');
@@ -762,6 +803,9 @@ describe('emit-workflow — where it writes', () => {
     expect(existsSync(reviewWorkflowsDir())).toBe(false);
   });
 
+  // 【補足】ここからは実際の yargs パーサーにコマンドを登録して解析させる。exitProcess(false) で
+  // yargs がプロセスを終了させないようにし、parseAsync() の Promise の reject として例外を受け取る。
+  // バッチのマニフェストにはルールが記録済みなので、--rules との併用は矛盾として拒否される。
   it('rejects --rules with --batch before building or writing anything', async () => {
     const plan = join(dir, 'plan.json');
     writeFileSync(plan, JSON.stringify(localPlan()), 'utf8');
@@ -783,6 +827,10 @@ describe('emit-workflow — where it writes', () => {
     expect(existsSync(reviewWorkflowsDir())).toBe(false);
   });
 
+  // 【補足】--batch で選んだマニフェスト（lib/workflow-batch.ts の createWorkflowBatch() で作成）だけを結合し、
+  // 記録済みプロンプトを一字一句そのまま（バッククォート・バックスラッシュ・${...} を含めて）使うことを確認する。
+  // buildLaunchOverride で例外を投げるようにして、バッチ経路ではプロンプトを再生成しないことも保証している。
+  // 選ばれていない過去の記録（HISTORICAL-PROMPT）は含まれず、マニフェストを変えると別スクリプトになる。
   it('combines exactly the selected manifests with verbatim prompts and the plan worktree', async () => {
     const plan = join(dir, 'plan.json');
     writeFileSync(
@@ -862,6 +910,8 @@ describe('emit-workflow — where it writes', () => {
     );
   });
 
+  // 【補足】マニフェスト作成後にプロンプト記録が空に書き換えられた場合、記録の不整合として拒否し、
+  // ディレクトリも標準出力も作らないことを確認する（古い・改変された指示で担当者を起動しないため）。
   it('rejects empty batch records before writing a workflow', () => {
     const plan = join(dir, 'plan.json');
     writeFileSync(plan, JSON.stringify(localPlan()), 'utf8');
@@ -882,6 +932,7 @@ describe('emit-workflow — where it writes', () => {
     expect(mocks.writeStdoutLine).not.toHaveBeenCalled();
   });
 
+  // 【補足】値なしの --batch を「未指定」と誤解して初期構成を出してしまわないことを確認する。
   it('rejects --batch without a manifest instead of emitting the initial roster', async () => {
     const plan = join(dir, 'plan.json');
     writeFileSync(plan, JSON.stringify(localPlan()), 'utf8');
@@ -895,6 +946,7 @@ describe('emit-workflow — where it writes', () => {
     expect(existsSync(reviewWorkflowsDir())).toBe(false);
   });
 
+  // 【補足】ハンドラー経由でも --rules の内容がレビュー担当全員の指示書に入ることを確認する（上の buildFanOutRoster 直呼びの版の補完）。
   it('threads --rules through the handler into every reviewing brief', () => {
     const plan = join(dir, 'plan.json');
     writeFileSync(plan, JSON.stringify(localPlan()), 'utf8');
@@ -941,6 +993,9 @@ describe('emit-workflow — residue parity with the hand-launched path', () => {
   let planPath: string;
   let gitIsolation: ReturnType<typeof isolateHostGitConfig>;
 
+  // 【補足】isolateHostGitConfig() は開発者の ~/.gitconfig 等の影響を受けないよう git の設定を隔離する
+  // テスト用ヘルパー（lib/test-utils.ts）。本物の git リポジトリとリンクされたワークツリーを作り、
+  // そのワークツリーで a.ts を変更し、未追跡の検査用ファイルを置いて「汚れた」状態にする。
   beforeEach(() => {
     gitIsolation = isolateHostGitConfig();
     repo = mkdtempSync(join(tmpdir(), 'emit-wf-residue-'));
@@ -1054,6 +1109,8 @@ describe('emit-workflow — residue parity with the hand-launched path', () => {
     );
   });
 
+  // 【補足】ワークツリーでないパスを渡すと残留変更を測定できない（unmeasured）。その場合も
+  // 「クリーン」とはみなさず警告を出すことを確認する（検査失敗を成功扱いにしない fail closed の考え方）。
   it('warns that an unmeasured tree is not a clean one', () => {
     buildFanOutRoster(
       localPlan({

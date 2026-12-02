@@ -4,11 +4,26 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: イベント詳細度モード（LiveReplayMode = 'full' | 'summary'）の検証。
+// 'summary' モードでは、サブエージェント等の入れ子イベント（`_meta.parentToolCallId` を持つ子イベント）を
+// クライアントへ流さず、要約（最終結果など）だけを残す。モードは次の 3 か所で指定される:
+//   - loadSession() の compactedReplayMode / liveReplayMode（再生応答の投影方式）
+//   - sendPrompt() の eventDetailMode（そのプロンプト実行中のライブイベントの投影方式）
+//   - enqueueMidTurnMessage() の options.eventDetailMode（メッセージが新しいプロンプトに昇格した場合のみ適用）
+// 実装は session-control-plane.ts と eventBus.ts（EventBus.setEventDetailMode / publish）。
+// 「persistence acknowledgements（永続化の確認応答）無し」とは、ここではトランスクリプト保存の確認を
+// 前提にしない構成で要約 API を検証するという意味【推測】。
 import { describe, expect, it, vi } from 'vitest';
 import { makeBridge, makeChannel, WS_A } from './internal/testUtils.js';
 import type { BridgeEvent } from './eventBus.js';
 
 describe('summary API without persistence acknowledgements', () => {
+  // 【補足】コールド load（子プロセスの session/load 応答の loadReplay から復元）と、既にアタッチ済みの
+  // セッションへの load（永続トランスクリプトのページ読み込み）の両方で、compactedReplayMode に応じて
+  // 入れ子の 'nested detail' が含まれる/除かれることを確認する（summary → full → summary の順で切り替え）。
+  // 'main prompt' と Agent ツールの最終結果 'final answer'・'tokenCount' は要約でも残る。
+  // 最後に元の updates 配列が structuredClone（深いコピー）と等しいままか確認し、
+  // 投影処理が入力オブジェクトを破壊的に書き換えていないこと（full の再読み込みで欠けないこと）を保証する。
   it('projects cold and attached load responses without modifying full history', async () => {
     const updates = [
       {
@@ -71,6 +86,10 @@ describe('summary API without persistence acknowledgements', () => {
     }
   });
 
+  // 【補足】不正なモード値は、子プロセスのチャネル作成やプロンプト受け付けの前に弾かれることを確認する。
+  // loadSession は JSON-RPC の Invalid params（-32602）で reject、sendPrompt は同期的に例外を投げ、
+  // どちらの場合も channelFactory が一度も呼ばれない（無駄な子プロセス起動が無い）。
+  // `'invalid' as never` は型チェックを通すためのキャスト（実行時に不正値を渡す検証のため）。
   it('rejects invalid modes before channel creation or prompt admission', async () => {
     const channelFactory = vi.fn(async () => makeChannel().channel);
     const bridge = makeBridge({ channelFactory });
@@ -96,6 +115,8 @@ describe('summary API without persistence acknowledgements', () => {
   });
 });
 
+// 【補足】外部から resolve できる Promise（ゲート）を作るヘルパー。偽エージェントの prompt 処理を
+// テスト側が開けるまで止めておくのに使う。
 function gate() {
   let resolve!: () => void;
   const promise = new Promise<void>((done) => {
@@ -104,6 +125,14 @@ function gate() {
   return { promise, resolve };
 }
 
+// 【補足】キューに積まれた後続メッセージ／プロンプトのモードが保持され、実行中のプロンプトのモードは
+// 変わらないことを検証する。最初のプロンプトは mode と逆のモードで実行し、その子イベント 'first-child' は
+// 最初のモードで、後続（2 番目の prompt 呼び出し）の 'next-child' は mode で投影されるかを見る。
+//   - midTurn=true: enqueueMidTurnMessage でターン途中メッセージを積む。同じモードなら受理、異なるモードは
+//     拒否（accepted=false）。モード省略（undefined）は 'full' 扱いなので、mode==='full' のときだけ受理される。
+//     【推測】キュー内のメッセージはまとめて 1 つのプロンプトに昇格するため、モードを混在させられない。
+//   - midTurn=false: 通常の sendPrompt でキュー待ちにする（promptId 'mid'）。
+// 最後に、eventDetailMode がブリッジ内部の設定であり、子プロセスへの prompt 要求には一切含まれないことも確認する。
 it.each([
   ['full', true],
   ['summary', true],
@@ -147,6 +176,7 @@ it.each([
         eventDetailMode: mode === 'summary' ? 'full' : 'summary',
       });
       await vi.waitFor(() => expect(handle.agent.promptCalls).toHaveLength(1));
+      // 【補足】promptId（messageId）'mid' のターン途中メッセージを積むヘルパー。戻り値は { accepted, ... }。
       const enqueue = (eventDetailMode: 'full' | 'summary' | undefined) =>
         bridge.enqueueMidTurnMessage(sessionId, 'follow up', undefined, 'mid', {
           eventDetailMode,
@@ -171,6 +201,8 @@ it.each([
         );
         expect(enqueue(undefined).accepted).toBe(mode === 'full');
       }
+      // 【補足】最初のプロンプトを終わらせると、キューの内容が 2 番目の prompt 呼び出しに昇格する。
+      // 昇格後（実行中）も、同じモードのメッセージは受理・逆のモードは拒否されることを確認する。
       held.resolve();
       await first;
       await vi.waitFor(() => expect(handle.agent.promptCalls).toHaveLength(2));
@@ -207,6 +239,13 @@ it.each([
   },
 );
 
+// 【補足】summary モードのターン途中メッセージの 2 つの経路を検証する。
+//   - idle: セッションがアイドルなので、メッセージは新しいプロンプトに昇格し summary が適用される
+//     → 子イベント 'child-probe' は流れない。
+//   - drain: 実行中（既定 full）のターンに対し、子プロセスが拡張メソッド `craft/drainMidTurnQueue` で
+//     キューを取り出してそのターン内で消化する → 新しいプロンプトは作られず、既存ターンのモード（full）は
+//     変わらないので 'child-probe' は流れる。
+// どちらの経路でも prompt 呼び出しは 1 回だけであることも確認する。
 it.each(['idle', 'drain'] as const)(
   'handles summary mid-turn %s without changing an existing turn',
   async (path) => {
@@ -270,6 +309,12 @@ it.each(['idle', 'drain'] as const)(
   },
 );
 
+// 【補足】summary モードのプロンプトが成功・エラー・キャンセルのいずれで終わっても、終了後はバスのモードが
+// 既定の full に戻ることを検証する（戻し忘れると以降の全イベントが要約され続けてしまう）。
+// 確認は 2 段階: 1) ターン外（アイドル時）に流した子イベント 'idle-full-child' が届く、
+// 2) モード指定なしの次のプロンプト中の子イベント 'default-full-child' が届く。
+// error では JSON-RPC の Internal error（-32603）、cancel では cancelSession() → 偽エージェントの
+// cancelImpl がゲートを開け stopReason 'cancelled' になる。`.catch((e) => e)` でエラーも値として受け取っている。
 it.each(['success', 'error', 'cancel'] as const)(
   'restores full after a summary prompt %s',
   async (outcome) => {
@@ -345,6 +390,8 @@ it.each(['success', 'error', 'cancel'] as const)(
   },
 );
 
+// 【補足】enqueueMidTurnMessage に不正なモードを渡すと 'Invalid eventDetailMode' を含む例外になり、
+// プロンプトは一切発行されないことを確認する。
 it('reports invalid mid-turn mode in the diagnostic message', async () => {
   const handle = makeChannel();
   const bridge = makeBridge({ channelFactory: async () => handle.channel });
@@ -361,6 +408,13 @@ it('reports invalid mid-turn mode in the diagnostic message', async () => {
   }
 });
 
+// 【補足】子イベントの投影は「そのイベントを発行（publish）した時点のモード」で決まり、
+// 子イベントを生んだ元のプロンプトのモードでは決まらないことを検証する。
+// summary → full → summary の 3 プロンプトを順に実行し、各プロンプト実行中に古い親（'agent-from-first-prompt'）の
+// 遅れて届いた子イベントを流すと、そのプロンプトが full のときだけ届く。プロンプト終了後（アイドル＝full）に
+// 流した子イベントは常に届く。
+// publishLate は子イベントの直後に親なしの 'checkpoint-…' イベントを流し、それが届くまで待つことで、
+// 「子イベントが捨てられた」ことを（タイミングに依存せず）確定させてから判定している。
 it('projects late child events using the mode at publication, not the originating prompt', async () => {
   let held = gate();
   const events: BridgeEvent[] = [];

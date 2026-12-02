@@ -6,7 +6,8 @@
 
 // 【補足】このファイルの役割:
 // qwen serve デーモンの「モデルごとの個別設定（model preferences）」API を登録する。
-// 設定キー `model.preferences` に、モデルキー（authType + modelId + endpoint のハッシュ）ごとに
+// 設定キー `model.preferences` に、モデルキー（"<authType>/<モデル ID>[#<endpoint の SHA-256>]"、
+// core の getModelPreferenceKey() が生成）ごとに
 // コンテキストウィンドウ上限（contextWindow）と推論（thinking/reasoning）の有効化・強度（effort）を保存する。
 // - GET  /workspace/model-preferences, /workspaces/:workspace/model-preferences … 一覧と各スコープの値・由来を返す
 // - PATCH 同パス … body: { scope: 'user'|'workspace', changes: [...] } で更新し、影響ランタイムを再読み込みさせる
@@ -466,8 +467,9 @@ export function registerWorkspaceModelPreferencesRoutes(
             }
             const changes = parseChanges(req.body?.changes);
             // 【補足】persistSettings には「現在の設定を受け取って書き込み内容を返す関数」を渡す。
-            // 設定ファイルのロック内で最新の settings を読んだうえでパッチを適用するため、
-            // 並行更新があっても読み込み〜書き込みの間に値がずれない（楽観ロック的な競合回避）。
+            // 実装（run-qwen-serve.ts の persistSettingsFn）は withSettingsLock のロック内で最新の settings を
+            // 読み、この関数でパッチを適用してから書き込むため、並行更新があっても読み込み〜書き込みの間に
+            // 値がずれない（read-modify-write をロックで直列化する競合回避）。
             // カタログに無いモデルキーは 409（クライアントに再読み込みを促す）。
             await deps.persistSettings(
               workspaceCwd,

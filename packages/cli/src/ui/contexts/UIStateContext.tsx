@@ -10,7 +10,7 @@
 // - 値の生成と Provider: ui/AppContainer.tsx が多数の useState/フックの結果を uiState にまとめ、
 //   <UIStateContext.Provider value={uiState}> で配る（操作側は UIActionsContext.tsx）。
 // - 利用側: ui/App.tsx、レイアウト、Composer、各ダイアログなどが useUIState() で参照する。
-// 【補足】ここに並ぶ import はすべて `import type`（型のみの import）。実行時の JS には残らず、
+// 【補足】react 以外の import はすべて型のみ（`import type` または `import { type X }`）。実行時の JS には残らず、
 // 循環参照や不要なモジュール評価を避けられる（Java の import と違い、値と型の import を区別する）。
 
 import { createContext, useContext } from 'react';

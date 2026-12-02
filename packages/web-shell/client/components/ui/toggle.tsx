@@ -1,3 +1,7 @@
+// 【補足】このファイルの役割: 押すたびにオン/オフが切り替わるトグルボタン（例: 太字ボタン）の UI 部品
+// （shadcn/ui ベース、Radix UI の Toggle を使用）。pressed / onPressedChange で状態を制御し、
+// オン時は Radix が data-[state=on] と aria-pressed を付けるので背景色（bg-muted）で強調する。
+// toggleVariants は toggle-group.tsx の ToggleGroupItem でも共有される。
 import type * as React from 'react';
 import { cva, type VariantProps } from 'class-variance-authority';
 import { Toggle as TogglePrimitive } from 'radix-ui';

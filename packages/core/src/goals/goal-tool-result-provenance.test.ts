@@ -13,8 +13,21 @@ import {
   goalToolResultProvenance,
 } from './goal-tool-result-provenance.js';
 
+// 【補足】このファイルの役割: packages/core/src/goals/goal-tool-result-provenance.ts の単体テスト。
+// ゴールターン中に実行されたツールの結果を記録するとき、どの「出所（provenance）」として印を付けるかを決める関数群を検証する。
+// 印は検証者（goal-verifier）がゴール達成の証拠を集める証拠カタログ（goal-evidence.ts）で使われる:
+//   - 印なし（{ goalContext } のみ）→ 通常のツール結果 = 外部の事実（external_fact）の証拠になれる
+//   - provenance: 'goal_runtime' → get_goal / update_goal 等、ゴール自身の管理操作（証拠にすると循環論法になるので除外）
+//   - provenance: 'execution_output' → スクリプト実行や集約ラッパー（モデルの主張を繰り返せるので外部事実の証明には使わない）
+//   - undefined → ゴールターン外の呼び出し（印を付けない）
+// 主な呼び出し元: packages/cli/src/ui/hooks/use-llm-stream.ts、packages/cli/src/ui/opentui/live-session.ts など、
+// ツール結果を記録するすべての経路（対話・TUI・ヘッドレス・ACP）で共通に使われる。
+
+// 【補足】テスト用のゴールターン許可証（GoalTurnPermit）。
 const permit = { goalId: 'g-1', revision: 2, turnId: 't-1' };
 
+// 【補足】goalToolResultProvenance(request, responseParts?) の分類規則を、ツール名・ブリッジ経由（tool_call）・
+// tool_search の結果内容などの組み合わせで検証する。
 describe('goalToolResultProvenance', () => {
   it('stamps an ordinary tool result with the permit that asked for it', () => {
     // Without the stamp the catalog derives no provenance at all, so the
@@ -31,6 +44,8 @@ describe('goalToolResultProvenance', () => {
     ).toEqual({ goalContext: permit });
   });
 
+  // 【補足】戻り値の goalContext は要求オブジェクトの参照そのものではなく複製であること（エイリアシング防止）。
+  // 後で要求側のオブジェクトが書き換えられても、記録済みの印に影響しないようにするため。
   it('copies the permit rather than aliasing the request', () => {
     const request = { name: 'read_file', goalContext: { ...permit } };
     const options = goalToolResultProvenance(request);
@@ -89,6 +104,7 @@ describe('goalToolResultProvenance', () => {
     ).toEqual({ goalContext: permit, provenance: 'goal_runtime' });
   });
 
+  // 【補足】キーワード検索（'wiki fetch'）や、ゴール以外のツールの select（'select:read_file'）は通常の証拠のまま。
   it('keeps keyword and non-Goal discovery as evidence during a Goal turn', () => {
     // Without a complete Goal-only result, discovery stays external evidence.
     //
@@ -110,6 +126,8 @@ describe('goalToolResultProvenance', () => {
     ).toEqual({ goalContext: permit });
   });
 
+  // 【補足】遅延公開ツールを呼び出すブリッジ（tool_call）経由で get_goal / update_goal を呼んだ場合も、
+  // args.name（実際に呼ばれたツール名）で判定して 'goal_runtime' にすること。
   it.each([ToolNames.GET_GOAL, ToolNames.UPDATE_GOAL])(
     'marks a bridged %s result as the Goal’s own bookkeeping',
     (name) => {
@@ -152,6 +170,8 @@ describe('goalToolResultProvenance', () => {
     },
   );
 
+  // 【補足】ブリッジ経由でもゴール以外のツール、name が文字列でない（42）、name が無い場合は、
+  // 誤って 'goal_runtime' にせず通常の証拠として扱うこと（不正な引数でも例外にしない）。
   it.each([
     { name: 'read_file', arguments: {} },
     { name: 42, arguments: {} },
@@ -166,6 +186,8 @@ describe('goalToolResultProvenance', () => {
     ).toEqual({ goalContext: permit });
   });
 
+  // 【補足】tool_search の出力が読めない（無い、途中で切れている、JSON が壊れている、null、関数が 0 件）場合は、
+  // 「ゴールのツールだけを返した」と確定できないので、安全側として通常の証拠のまま扱うこと。
   it.each([
     undefined,
     '<functions>\n<function>{"name":"update_goal"',
@@ -192,6 +214,9 @@ describe('goalToolResultProvenance', () => {
     ).toEqual({ goalContext: permit });
   });
 
+  // 【補足】スクリプト実行（exec）・サブエージェント（agent）・advisor・workflow の 4 種について、直接呼び出しと
+  // ブリッジ経由（大文字のツール名）の計 8 パターンすべてが、出力内容に関係なく 'execution_output' になること。
+  // flatMap は各要素を配列に展開して平坦化する配列メソッド。`%j` はテスト名にケースを JSON で埋め込む書式。
   it.each(
     [
       ToolNames.EXEC,
@@ -232,11 +257,15 @@ describe('goalToolResultProvenance', () => {
     },
   );
 
+  // 【補足】goalContext（ゴールターンの許可証）が無い＝ゴールターン外の呼び出しには印を付けない（undefined）こと。
   it('leaves a tool call made outside a Goal turn unstamped', () => {
     expect(goalToolResultProvenance({ name: 'read_file' })).toBeUndefined();
   });
 });
 
+// 【補足】ambientGoalToolResultProvenance(): 許可証を引数で受け取る代わりに、goalTurnContext（AsyncLocalStorage）から
+// 「現在実行中のゴールターン」の許可証を読み取って同じ分類規則を適用する版。goalTurnContext.run(permit, fn) の中で
+// 呼ぶとゴールターン内として扱われ、外で呼ぶと undefined になることを確認する。
 describe('ambientGoalToolResultProvenance', () => {
   it('reads the permit from the surrounding Goal turn', () => {
     const options = goalTurnContext.run(permit, () =>
@@ -273,6 +302,8 @@ describe('ambientGoalToolResultProvenance', () => {
   });
 });
 
+// 【補足】codeModeToolResultStamp(): Code Mode（スクリプトの中からツールを呼ぶ実行形態）で入れ子に実行された
+// ツール結果に付ける記録用のサブタイプ（'code_mode_tool_result'）を返すこと。
 describe('codeModeToolResultStamp', () => {
   it('marks a nested Code Mode result as the recording subtype', () => {
     // The expectation keeps the bare literal: building it from the helper

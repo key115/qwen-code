@@ -61,7 +61,8 @@ const IDENTITY_LINE_RE = /^You are review agent `([^`\n]+)`(.*)$/;
  * the same order cost-ledger's rows always used.
  */
 // 一行の識別行に対応するラベルを返し、識別行でなければ null。
-// 区画担当は区画 ID、ラウンド接尾辞は同じ役割の異なる段階（検証ラウンド1と2など）、ファイル接尾辞は不変条件の確認を行うファイルごとの起動を区別する。
+// 優先順位は各接尾辞が何を区別するかに従う。
+// 区画担当は区画 ID、ラウンド接尾辞は同じ役割を共有するパイプライン段階（検証ラウンド1と2など）、ファイル接尾辞は不変条件役割の重いファイルごとの起動を区別する。
 // 両方あれば cost-ledger の従来の行と同じくラウンドを優先する。
 export function labelFromIdentityLine(line: string): string | null {
   // CRLF tolerance: callers hand over lines split on `\n` alone (and

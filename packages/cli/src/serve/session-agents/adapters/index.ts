@@ -57,7 +57,6 @@ export type { QwenSessionSendBinding } from './qwen-acp.js';
 // 'qwen' アダプターだけが実際に使う（claude / codex は外部プログラムを起動するだけなので不要）。
 // `?:` 付きのプロパティは省略可能（Java でいう null 許容フィールドに近いが、
 // 「キー自体が存在しない」状態を表す点が異なる）。
-
 export interface AgentAdapterContext {
   workspaceCwd: string;
   bridge: QwenAcpAdapterBridge;

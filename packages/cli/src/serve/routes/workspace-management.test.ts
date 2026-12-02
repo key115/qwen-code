@@ -4,6 +4,16 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割:
+// routes/workspace-management.ts（registerWorkspaceManagementRoutes）の単体・結合テスト。
+// qwen serve デーモンのワークスペース管理機能を、WorkspaceRegistry や永続ストア
+// （WorkspaceRegistrationStore）・ランタイム削除コントローラをモックに差し替え、supertest で検証する。
+// 主な対象:
+// - 戻り値ハンドルの publishOwnedRuntime / quarantineOwnedRuntime（デーモン所有の Conversations ランタイム）
+// - POST /workspaces（動的登録・スクラッチ作成・永続化・表示名）、PATCH / DELETE /workspaces/:workspace
+// - ワークスペース並び順、永続登録の一覧・forget、パス補完候補、ネイティブのディレクトリ選択ダイアログ
+// - 別ホストのデーモンへのプロキシ、Git clone 先の予約（reservation）
+// 本番での呼び出し元は packages/cli/src/serve/server.ts の registerWorkspaceManagementRoutes(app, {...})。
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { _setSandboxMountExistsForTest } from '@qwen-code/acp-bridge/workspacePaths';
 import express, { type Request, type Response } from 'express';
@@ -46,13 +56,25 @@ import {
   type GitCloneProcess,
 } from '../workspace-git-clone.js';
 
+// 【補足】stderr への診断ログ出力をモック化する。テスト出力を汚さず、
+// 「どんなログを出したか」を writeStderrLine の呼び出し履歴で検証できるようにする。
+// vi.mock はファイル先頭へ巻き上げ（hoist）られ、import より先に適用される。
 vi.mock('../../utils/stdioHelpers.js', () => ({
   writeStderrLine: vi.fn(),
 }));
 
 // Use the canonical tmpdir so the test path matches what
 // realpathSync.native resolves (e.g. /tmp → /private/tmp on macOS).
+// 正規化済み（実パス）の一時ディレクトリを使い、テスト中のパスが
+// realpathSync.native の解決結果（例: macOS では /tmp → /private/tmp）と一致するようにする。
 const REAL_DIR = realpathSync.native(tmpdir());
+// 【補足】WorkspaceRegistry（workspace-registry.ts）の簡易モック。
+// cwd / ID の 2 つのマップでランタイムを引けるようにし、draining 集合で「ドレイン中」を表す。
+// - list / getBy* は公開中（ドレイン中を除く）のランタイムだけを返す
+// - listManaged / getManagedBy* はドレイン中も含む管理下の全ランタイムを返す
+// - beginDrain / cancelDrain / completeDrain / commitDrain / add / syncRuntimeMetadata は
+//   vi.fn でラップし、呼び出し有無・引数を検証できるようにしている
+// primary は配列の先頭要素とみなす。
 function createMockRegistry(
   runtimes: WorkspaceRuntime[] = [],
 ): WorkspaceRegistry {
@@ -114,6 +136,10 @@ function createMockRegistry(
   } as unknown as WorkspaceRegistry;
 }
 
+// 【補足】テスト用 WorkspaceRuntime を作る。既定は「非プライマリ・信頼済み・削除可能・
+// セッション 0 件」のランタイムで、ACP ブリッジは shutdown / killAllSync だけを持つモック。
+// overrides で provenance（由来: 'existing' / 'managed-scratch' / 'live-conversation' 等）などを上書きする。
+// `Partial<T>` は T の全プロパティを省略可能にしたユーティリティ型。
 function makeRuntime(
   cwd: string,
   overrides: Partial<WorkspaceRuntime> = {},
@@ -134,6 +160,10 @@ function makeRuntime(
   } as unknown as WorkspaceRuntime;
 }
 
+// 【補足】テスト用 Express アプリにルートを登録し、app・依存（deps）・戻り値ハンドルを返す。
+// 既定の依存: REAL_DIR をプライマリとするレジストリ、認可ミドルウェア mutate は素通し、
+// safeBody はそのまま req.body を返し、createWorkspaceRuntime は makeRuntime(cwd) を返すモック。
+// 各テストは overrides で必要な依存（永続ストア・削除コントローラ・予約ルート等）だけを差し替える。
 function createApp(overrides?: Partial<WorkspaceManagementRouteDeps>) {
   const app = express();
   app.use(express.json());
@@ -150,6 +180,9 @@ function createApp(overrides?: Partial<WorkspaceManagementRouteDeps>) {
   return { app, deps, handle };
 }
 
+// 【補足】WorkspaceRuntimeRemovalController（ランタイムのドレイン・破棄を担う。本番実装は
+// run-qwen-serve.ts 側）のモック。getActivity は「開始待ちセッション数」だけを引数で変えられ、
+// 進行中作業がある（busy）状態を模擬するのに使う。
 function createRemovalController(
   pendingSessionStarts = 0,
 ): WorkspaceRuntimeRemovalController {
@@ -166,7 +199,13 @@ function createRemovalController(
   };
 }
 
+// 【補足】handle.publishOwnedRuntime()（デーモン自身が所有するランタイムの生成・公開）のテスト群。
+// 本番では server.ts の ConversationRuntimeManager が Live 会話用の Conversations ランタイムを
+// 'live-conversation' 由来で公開するときに呼ぶ。入れ子の可否・登録上限・失敗時の破棄・
+// トポロジーロック（runWorkspaceTrustOperation）との関係を検証する。
 describe('owned workspace runtime publication', () => {
+  // 【補足】通常ワークスペースは入れ子（親子関係のパス）を禁止しているが、Live ランタイム
+  // （~/Documents/Qwen Code/Conversations）だけはプライマリ（ホーム）配下に置けることを検証する。
   it('allows only the daemon-owned Live runtime to nest under the primary workspace', async () => {
     const registry = createMockRegistry([
       makeRuntime('/Users/test', { primary: true }),
@@ -195,6 +234,8 @@ describe('owned workspace runtime publication', () => {
     expect(registry.getByWorkspaceCwd(runtime.workspaceCwd)).toBe(runtime);
   });
 
+  // 【補足】Live 以外（managed-scratch）の所有ランタイムは入れ子を許されず、
+  // ランタイム生成（createWorkspaceRuntime）前の受付チェックで拒否されることを検証する。
   it('keeps nested owned runtimes blocked for non-Live provenance', async () => {
     const registry = createMockRegistry([
       makeRuntime('/Users/test', { primary: true }),
@@ -219,6 +260,7 @@ describe('owned workspace runtime publication', () => {
     expect(createWorkspaceRuntime).not.toHaveBeenCalled();
   });
 
+  // 【補足】逆方向の入れ子（Live ルートの配下に既存ワークスペースがある）は Live でも拒否される。
   it('does not let the Live root contain an existing workspace', async () => {
     const registry = createMockRegistry([
       makeRuntime('/Users/test/Documents/Qwen Code/Conversations/project', {
@@ -249,6 +291,8 @@ describe('owned workspace runtime publication', () => {
     expect(createWorkspaceRuntime).not.toHaveBeenCalled();
   });
 
+  // 【補足】公開成功時は、検証コールバックに生成済みランタイムが渡り、registry 登録と
+  // runtimeRemoval.runtimeAdded フック（POST /workspaces と共通の後処理）が呼ばれ、破棄はされない。
   it('shares registry publication and runtime-added hooks', async () => {
     const registry = createMockRegistry([
       makeRuntime('/primary', { primary: true }),
@@ -280,6 +324,8 @@ describe('owned workspace runtime publication', () => {
     expect(runtimeRemoval.disposeRuntime).not.toHaveBeenCalled();
   });
 
+  // 【補足】検証コールバックが例外を投げたら、未公開の候補ランタイムは即座に破棄
+  // （disposeRuntime(…, 'workspace_removed')）され、ACP 子プロセス等が残らないことを検証する。
   it('immediately disposes a candidate rejected before publication', async () => {
     const registry = createMockRegistry([
       makeRuntime('/primary', { primary: true }),
@@ -314,6 +360,7 @@ describe('owned workspace runtime publication', () => {
     );
   });
 
+  // 【補足】生成されたランタイムが primary だった場合（ファクトリの不整合）は登録せず拒否・破棄する。
   it('rejects and disposes a primary owned-runtime candidate', async () => {
     const registry = createMockRegistry([
       makeRuntime('/primary', { primary: true }),
@@ -348,6 +395,8 @@ describe('owned workspace runtime publication', () => {
     );
   });
 
+  // 【補足】非同期の検証（Promise を reject）で失敗した場合も同様に破棄され、
+  // runtimeAdded フックは呼ばれないことを検証する。
   it('disposes a candidate rejected by final pre-publication validation', async () => {
     const registry = createMockRegistry([
       makeRuntime('/primary', { primary: true }),
@@ -386,6 +435,10 @@ describe('owned workspace runtime publication', () => {
     );
   });
 
+  // 【補足】検証が終わるまで（validationGate の Promise を解放するまで）は候補を registry に載せず、
+  // トポロジーロック（runWorkspaceTrustOperation）も取らないことを検証する。
+  // 遅い検証の間に他の登録・信頼変更を止めてしまわないための設計。
+  // vi.waitFor は条件が満たされるまで繰り返し評価して待つヘルパー。
   it('keeps a candidate unpublished and the topology lock free during final validation', async () => {
     const registry = createMockRegistry([
       makeRuntime('/primary', { primary: true }),
@@ -428,7 +481,12 @@ describe('owned workspace runtime publication', () => {
   });
 });
 
+// 【補足】handle.quarantineOwnedRuntime()（所有 Conversations ランタイムの隔離・破棄）と、
+// 所有ランタイムに対する登録上限の扱いのテスト群。本番では server.ts の
+// ConversationRuntimeManager が Conversations ルートの改ざん等を検知したときに呼ぶ。
 describe('owned Conversations runtime quarantine', () => {
+  // 【補足】隔離はドレイン開始 → 確定 → 破棄 → 完了の順で進み、永続ストアへの書き込みや
+  // ドレインの取り消し（rollback）を行わず、onWorkspaceRemoved 通知まで届くことを検証する。
   it('drains and disposes the internal runtime without persistence or rollback', async () => {
     const runtime = makeRuntime('/owned-live', {
       provenance: 'live-conversation',
@@ -464,6 +522,9 @@ describe('owned Conversations runtime quarantine', () => {
     ).toBeUndefined();
   });
 
+  // 【補足】破棄に失敗した（子プロセスが確実に止まったと証明できない）場合は、
+  // ドレイン状態のまま残す（公開一覧からは消えるが管理下には残る）ことを検証する。
+  // 危険な可能性のあるランタイムを再び公開してしまわないための安全側の動作。
   it('keeps the runtime draining when disposal cannot be proven', async () => {
     const runtime = makeRuntime('/owned-live', {
       provenance: 'live-conversation',
@@ -491,6 +552,7 @@ describe('owned Conversations runtime quarantine', () => {
     expect(registry.getManagedByWorkspaceId(runtime.workspaceId)).toBe(runtime);
   });
 
+  // 【補足】通常のユーザーワークスペースは隔離対象外で、ドレイン状態に触れる前に拒否される。
   it('rejects non-Conversations runtimes before touching drain state', async () => {
     const runtime = makeRuntime('/ordinary', {
       provenance: 'existing',
@@ -510,6 +572,8 @@ describe('owned Conversations runtime quarantine', () => {
     expect(runtimeRemoval.beginDrain).not.toHaveBeenCalled();
   });
 
+  // 【補足】ユーザーワークスペースで登録上限（256 件、MAX_REGISTERED_WORKSPACES）が埋まっていても、
+  // 内部用の Live ランタイムは上限に数えず公開できることを検証する。
   it('publishes the owned Live runtime when user workspaces fill the registration limit', async () => {
     const runtimes = [makeRuntime('/primary', { primary: true })];
     for (let index = 1; index < 256; index++) {
@@ -536,6 +600,7 @@ describe('owned Conversations runtime quarantine', () => {
     expect(registry.getByWorkspaceCwd(runtime.workspaceCwd)).toBe(runtime);
   });
 
+  // 【補足】一方 managed-scratch 由来は上限の対象で、上限到達時はランタイム生成前に拒否される。
   it('keeps the registration limit binding for non-owned provenance', async () => {
     const runtimes = [makeRuntime('/primary', { primary: true })];
     for (let index = 1; index < 256; index++) {
@@ -562,11 +627,19 @@ describe('owned Conversations runtime quarantine', () => {
   });
 });
 
+// 【補足】POST /workspaces（ワークスペースの動的登録）のテスト群。
+// body は { cwd, persist?, displayName? }（既存ディレクトリの登録）か { kind: 'scratch' }
+// （デーモン管理下の一時ワークスペース作成）のいずれか。入力検証・予約パス・登録上限・
+// スクラッチ作成・表示名・永続ストアへの保存（persist）とロールバックを検証する。
+// beforeEach の vi.clearAllMocks() で、モック化した writeStderrLine 等の呼び出し履歴をテストごとに消す。
 describe('POST /workspaces', () => {
   beforeEach(() => {
     vi.clearAllMocks();
   });
 
+  // 【補足】reservedWorkspaceRoots（Conversations のルート）自身・その子・未作成の子・
+  // そこを指すシンボリックリンクはすべて 409 conversation_workspace_reserved で拒否され、
+  // 親ディレクトリは登録できることを検証する（実パス解決後に予約判定していることの確認）。
   it('reserves the Conversations root and its children but allows its parent', async () => {
     const parent = await mkdtemp(join(REAL_DIR, 'qws-conversations-reserved-'));
     const reserved = join(parent, 'conversations');
@@ -602,6 +675,9 @@ describe('POST /workspaces', () => {
     }
   });
 
+  // 【補足】トークン未設定のループバック開発環境を模擬し、mutate({ strict: true }) が 401 を返す設定にする。
+  // スクラッチ作成は通常の mutate() で通る（任意パスに触れないため）一方、既存パスの登録は
+  // strict 認可が必要で 401 になることを検証する。既存ディレクトリを登録させる操作の方が危険なため。
   it('allows scratch creation but protects existing paths in loopback development', async () => {
     const parent = await mkdtemp(join(REAL_DIR, 'qws-scratch-route-'));
     try {
@@ -639,6 +715,8 @@ describe('POST /workspaces', () => {
     }
   });
 
+  // 【補足】内部用（live-conversation）ランタイムがスクラッチのルートにあっても、
+  // 入れ子判定の対象外としてスクラッチ作成を妨げないことを検証する。
   it('does not let the internal Conversations runtime block scratch creation', async () => {
     const parent = await mkdtemp(join(REAL_DIR, 'qws-scratch-live-route-'));
     try {
@@ -666,6 +744,8 @@ describe('POST /workspaces', () => {
     }
   });
 
+  // 【補足】primary 1 + 内部 1 + ユーザー 254 = 256 件の状態で、内部ランタイムを数えなければ
+  // ユーザー分は 255 件なので、もう 1 件登録できる（201）ことを検証する。
   it('does not count the internal Conversations runtime against the user workspace limit', async () => {
     const runtimes = [makeRuntime('/primary', { primary: true })];
     runtimes.push(
@@ -694,6 +774,8 @@ describe('POST /workspaces', () => {
     }
   });
 
+  // 【補足】ユーザー分が 256 件（primary + 255）に達していれば、内部ランタイムの有無に関係なく
+  // 409 workspace_limit_reached になることを検証する（上限が緩みすぎていないことの確認）。
   it('keeps the user workspace limit binding with the internal runtime published', async () => {
     const runtimes = [makeRuntime('/primary', { primary: true })];
     runtimes.push(
@@ -725,6 +807,8 @@ describe('POST /workspaces', () => {
     }
   });
 
+  // 【補足】Live ランタイムの公開がランタイム生成待ち（releaseCreation を呼ぶまで未解決の Promise）の
+  // 状態でも、その進行中の内部公開をユーザー上限の見込み件数に数えないことを検証する。
   it('does not count an in-flight owned publication against the user workspace limit', async () => {
     const runtimes = [makeRuntime('/primary', { primary: true })];
     for (let index = 1; index <= 254; index++) {
@@ -774,6 +858,7 @@ describe('POST /workspaces', () => {
     }
   });
 
+  // 【補足】ランタイムファクトリが注入されていない構成では動的登録自体が未対応（501）。
   it('returns 501 when createWorkspaceRuntime is not provided', async () => {
     const { app } = createApp({ createWorkspaceRuntime: undefined });
     const res = await request(app)
@@ -783,6 +868,7 @@ describe('POST /workspaces', () => {
     expect(res.body.code).toBe('not_implemented');
   });
 
+  // 【補足】cwd 未指定は 400 invalid_path。
   it('returns 400 for missing cwd', async () => {
     const { app } = createApp();
     const res = await request(app).post('/workspaces').send({});
@@ -790,6 +876,9 @@ describe('POST /workspaces', () => {
     expect(res.body.code).toBe('invalid_path');
   });
 
+  // 【補足】kind による判別共用体（discriminated union）形式のリクエストの検証。
+  // 未知の kind や、scratch に cwd / persist / displayName / 余分なフィールドを付けたものは
+  // 400 invalid_workspace_request。%j は値を JSON 文字列としてテスト名に埋め込む書式。
   it.each([
     { kind: 'unknown' },
     { kind: 'scratch', cwd: REAL_DIR },
@@ -803,6 +892,8 @@ describe('POST /workspaces', () => {
     expect(res.body.code).toBe('invalid_workspace_request');
   });
 
+  // 【補足】スクラッチ作成には managedScratchRoot と runtimeRemoval の両方（所有・後始末の契約）が
+  // 必要で、欠けていれば 501 scratch_not_available になる。
   it('returns 501 when the complete scratch ownership contract is absent', async () => {
     const { app } = createApp();
     const res = await request(app)
@@ -812,6 +903,8 @@ describe('POST /workspaces', () => {
     expect(res.body.code).toBe('scratch_not_available');
   });
 
+  // 【補足】スクラッチは provenance 'managed-scratch' で生成された信頼済み・一時的（ephemeral）な
+  // ランタイムとして registry にだけ登録され、永続ストア（store.add）には保存されないことを検証する。
   it('creates a trusted ephemeral runtime with managed provenance', async () => {
     const parent = await mkdtemp(join(REAL_DIR, 'qws-scratch-route-'));
     try {
@@ -851,6 +944,9 @@ describe('POST /workspaces', () => {
     }
   });
 
+  // 【補足】スクラッチルート配下に残ったディレクトリを cwd 指定で再登録すると、provenance は
+  // 'existing' 扱いになり、スクラッチ時の自動信頼は復元されない（trusted=false）ことを検証する。
+  // 新規スクラッチ（kind: 'scratch'）のほうは引き続き managed-scratch で信頼済みになる。
   it('re-registers a scratch child as existing without restoring managed trust', async () => {
     const parent = await mkdtemp(join(REAL_DIR, 'qws-scratch-route-'));
     try {
@@ -893,6 +989,8 @@ describe('POST /workspaces', () => {
     }
   });
 
+  // 【補足】スクラッチルート配下でも scratch-* 形式でないディレクトリの登録は、
+  // 409 scratch_root_conflict で拒否される（管理領域の汚染を防ぐ）。
   it('rejects ordinary registration inside a reserved non-scratch descendant', async () => {
     const parent = await mkdtemp(join(REAL_DIR, 'qws-scratch-route-'));
     try {
@@ -915,6 +1013,8 @@ describe('POST /workspaces', () => {
     }
   });
 
+  // 【補足】スクラッチ用ディレクトリ作成後にランタイム生成が失敗しても、ディレクトリは削除せず残し、
+  // その場所を stderr に "retained directory: …" と記録することを検証する（データ消失を避ける設計）。
   it('preserves a created directory when runtime construction fails', async () => {
     const parent = await mkdtemp(join(REAL_DIR, 'qws-scratch-route-'));
     try {
@@ -945,6 +1045,10 @@ describe('POST /workspaces', () => {
     }
   });
 
+  // 【補足】登録上限の枠取りの競合テスト。255 件登録済みの状態でスクラッチ作成を開始し、
+  // ファイル操作（await で制御が他へ移る）中に別の登録が来ても、スクラッチが先に 1 枠を
+  // 確保しているため後者は 409 になり、最終的に 256 件ちょうどになることを検証する。
+  // `let releaseFactory!:` の `!` は確定代入アサーション（後で必ず代入されるとコンパイラに伝える）。
   it('reserves capacity before scratch filesystem work can yield', async () => {
     const parent = await mkdtemp(join(REAL_DIR, 'qws-scratch-route-'));
     const existingDir = await mkdtemp(join(REAL_DIR, 'qws-existing-route-'));
@@ -993,6 +1097,9 @@ describe('POST /workspaces', () => {
     }
   });
 
+  // 【補足】デーモン終了時のシール（handle.sealAndWait()）は、生成途中のランタイムを待ってから完了し、
+  // 生成されたランタイムは登録せずに 1 回だけ破棄し、リクエストには 503 を返すことを検証する。
+  // `await Promise.resolve()` でマイクロタスクを 1 周させ、シールがまだ完了していないことを確認している。
   it('sealing waits for construction and disposes an unregistered runtime once', async () => {
     const parent = await mkdtemp(join(REAL_DIR, 'qws-scratch-route-'));
     try {
@@ -1036,6 +1143,8 @@ describe('POST /workspaces', () => {
     }
   });
 
+  // 【補足】スクラッチ用に生成したランタイムが未信頼（契約違反）なら登録せず破棄し 500 を返す。
+  // ディレクトリ自体は残る（1 件のまま）。
   it('disposes a runtime that violates the managed scratch contract', async () => {
     const parent = await mkdtemp(join(REAL_DIR, 'qws-scratch-route-'));
     try {
@@ -1063,6 +1172,7 @@ describe('POST /workspaces', () => {
     }
   });
 
+  // 【補足】以下 4 件は cwd / persist の基本的な入力検証（空白のみ・相対パス・非 boolean・長すぎるパス）。
   it('returns 400 for empty cwd', async () => {
     const { app } = createApp();
     const res = await request(app).post('/workspaces').send({ cwd: '   ' });
@@ -1100,6 +1210,13 @@ describe('POST /workspaces', () => {
   // translated to its bind mount BEFORE the absolute-path guard — the 400
   // moves from the isAbsolute rejection to the (deeper) existence check,
   // because the root-level translated mount cannot exist in a test.
+  //
+  // 日本語
+  // #7139 の配線確認: コンテナサンドボックスが有効なとき、Windows 形式の cwd は絶対パス検査の
+  // 「前に」バインドマウント先へ変換される。そのため 400 の原因は isAbsolute による拒否から、
+  // より後段の存在確認へと移る（変換後のルート直下のマウントはテスト環境には存在し得ないため）。
+  // 【補足】SANDBOX 環境変数を vi.stubEnv で設定し、_setSandboxMountExistsForTest で
+  // '/c/qwen-repro' のマウントが存在するとみなさせる。it.skipIf で Windows 上ではスキップする。
   it.skipIf(process.platform === 'win32')(
     'translates a Windows-shaped cwd past the absolute-path guard in a sandbox',
     async () => {
@@ -1113,6 +1230,7 @@ describe('POST /workspaces', () => {
         expect(res.status).toBe(400);
         // Past the guard: the failure is now the realpath existence check,
         // not the absolute-path rejection.
+        // 検査は通過済み: 失敗理由は絶対パスの拒否ではなく、realpath による存在確認になっている。
         expect(res.body.error).toBe('Path does not exist or is not accessible');
       } finally {
         vi.unstubAllEnvs();
@@ -1121,6 +1239,7 @@ describe('POST /workspaces', () => {
     },
   );
 
+  // 【補足】サンドボックス外（SANDBOX が空）では変換されず、従来どおり「絶対パスでない」として拒否される。
   it.skipIf(process.platform === 'win32')(
     'still rejects a Windows-shaped cwd outside a sandbox',
     async () => {
@@ -1138,6 +1257,7 @@ describe('POST /workspaces', () => {
     },
   );
 
+  // 【補足】存在しないパスは 400 invalid_path（realpath 解決に失敗する）。
   it('returns 400 when path does not exist', async () => {
     const { app } = createApp();
     const res = await request(app)
@@ -1147,8 +1267,10 @@ describe('POST /workspaces', () => {
     expect(res.body.code).toBe('invalid_path');
   });
 
+  // 【補足】正規化後に同じパスのワークスペースが既にあれば 409 workspace_exists。
   it('returns 409 for duplicate workspace (same canonical path)', async () => {
     // Registry already has REAL_DIR; posting it again should 409.
+    // レジストリには既に REAL_DIR がある。もう一度 POST すると 409 になるはず。
     const { app } = createApp();
     const res = await request(app).post('/workspaces').send({ cwd: REAL_DIR });
     expect(res.status).toBe(409);
@@ -1157,6 +1279,9 @@ describe('POST /workspaces', () => {
 
   it('returns 201 on successful registration', async () => {
     // Use /tmp (exists, is a dir) but ensure it's NOT in the registry.
+    // /tmp（存在するディレクトリ）を使うが、レジストリには入っていない状態にしておく。
+    // 【補足】persist 未指定ならプロセス内だけの登録で、応答に persisted プロパティは付かない。
+    // 生成時の provenance は 'existing'（ユーザーの既存ディレクトリ）になる。
     const { app, deps } = createApp({
       workspaceRegistry: createMockRegistry([makeRuntime('/some-other-dir')]),
     });
@@ -1174,6 +1299,9 @@ describe('POST /workspaces', () => {
     });
   });
 
+  // 【補足】非公開の Live ランタイム（Documents/Qwen Code/Conversations）を含む親ディレクトリは
+  // 登録できる（入れ子判定で Live ランタイムを考慮しない）ことを検証する。
+  // ホームディレクトリをワークスペースとして登録できなくなるのを防ぐため。
   it('does not expose the hidden Live runtime to workspace nesting checks', async () => {
     const parent = await mkdtemp(join(REAL_DIR, 'qws-live-parent-'));
     const liveRoot = join(parent, 'Documents', 'Qwen Code', 'Conversations');
@@ -1196,6 +1324,7 @@ describe('POST /workspaces', () => {
     }
   });
 
+  // 【補足】一方、Live ランタイムの内側にユーザーワークスペースを作ることは 409 workspace_nested で禁止。
   it('still blocks a user workspace inside the hidden Live runtime', async () => {
     const parent = await mkdtemp(join(REAL_DIR, 'qws-live-parent-'));
     const liveRoot = join(parent, 'Documents', 'Qwen Code', 'Conversations');
@@ -1221,6 +1350,8 @@ describe('POST /workspaces', () => {
     }
   });
 
+  // 【補足】persist なしの登録でも表示名（displayName）はランタイムに設定されるが、
+  // 永続ストアには一切アクセスしない（add も read も呼ばれない）ことを検証する。
   it('sets a display name on a process-local registration', async () => {
     const runtime = makeRuntime(REAL_DIR);
     const registry = createMockRegistry([makeRuntime('/some-other-dir')]);
@@ -1248,6 +1379,8 @@ describe('POST /workspaces', () => {
     expect(read).not.toHaveBeenCalled();
   });
 
+  // 【補足】persist: true なら store.add(cwd, 表示名, 上限 256) で永続化し、ランタイムに
+  // 表示名と registrationIds（永続ストア上の登録 ID。workspaceRegistrationId(cwd) で導出）を設定する。
   it('registers and persists an optional display name', async () => {
     const add = vi.fn().mockResolvedValue(true);
     const registry = createMockRegistry([makeRuntime('/some-other-dir')]);
@@ -1274,6 +1407,8 @@ describe('POST /workspaces', () => {
     ]);
   });
 
+  // 【補足】既に永続ストアにある（が現在は非アクティブな）登録を再度 persist 付きで登録すると、
+  // store.add は false（新規追加なし）を返し、保存済みの表示名がランタイムに復元されることを検証する。
   it('restores the name of an inactive persisted registration', async () => {
     const registrationId = workspaceRegistrationId(REAL_DIR);
     const runtime = makeRuntime(REAL_DIR);
@@ -1302,6 +1437,8 @@ describe('POST /workspaces', () => {
     expect(add).toHaveBeenCalledWith(REAL_DIR, undefined, 256);
   });
 
+  // 【補足】表示名の検証: null・257 文字以上・NUL 文字などの制御文字を含むものは
+  // 400 invalid_display_name で、ランタイム生成前に拒否される。$displayName はテスト名への値埋め込み。
   it.each([
     { displayName: null },
     { displayName: 'a'.repeat(257) },
@@ -1320,6 +1457,9 @@ describe('POST /workspaces', () => {
     expect(deps.createWorkspaceRuntime).not.toHaveBeenCalled();
   });
 
+  // 【補足】「昇格（promotion）」= プロセス内だけで登録済みのワークスペースに persist: true で
+  // POST し、永続登録へ切り替えること。新規作成ではないので 200 を返し、指定した表示名で
+  // 永続化してランタイムの表示名・registrationIds も更新することを検証する。
   it('persists a display name when promoting a process-local workspace', async () => {
     const runtime = makeRuntime(REAL_DIR, { displayName: 'Old name' });
     const add = vi.fn().mockResolvedValue(true);
@@ -1345,6 +1485,7 @@ describe('POST /workspaces', () => {
     ]);
   });
 
+  // 【補足】空白だけの表示名で昇格すると「名前なし」として保存し、既存の表示名も消える。
   it('clears a process-local name when promoting with an empty name', async () => {
     const runtime = makeRuntime(REAL_DIR, { displayName: 'Old name' });
     const add = vi.fn().mockResolvedValue(true);
@@ -1368,6 +1509,10 @@ describe('POST /workspaces', () => {
     expect(runtime.displayName).toBeUndefined();
   });
 
+  // 【補足】永続ストアは複数デーモンで共有され得る。昇格前の read では未登録だったが、
+  // add が false（他デーモンが先に登録した）を返した場合、再読込した保存済みの名前
+  // （'Stored winner'）を正として採用することを検証する。mockResolvedValueOnce を連ねて
+  // 1 回目・2 回目の read の結果を変えている。
   it('uses the stored name when another daemon wins a promotion race', async () => {
     const runtime = makeRuntime(REAL_DIR, { displayName: 'Old name' });
     const registrationId = workspaceRegistrationId(REAL_DIR);
@@ -1399,6 +1544,7 @@ describe('POST /workspaces', () => {
     expect(runtime.displayName).toBe('Stored winner');
   });
 
+  // 【補足】同じ競合で、勝った側が名前なしで保存していた場合は、ランタイムの古い表示名も消す。
   it('clears a stale name when another daemon persists no name', async () => {
     const runtime = makeRuntime(REAL_DIR, { displayName: 'Old name' });
     const add = vi.fn().mockResolvedValue(false);
@@ -1426,6 +1572,8 @@ describe('POST /workspaces', () => {
     expect(runtime.displayName).toBeUndefined();
   });
 
+  // 【補足】昇格時の永続化が失敗（disk full）したら 500 workspace_registration_store_error を返し、
+  // ランタイムの表示名は変更しない（保存とメモリ上の状態を食い違わせない）。
   it('does not change a runtime name when promotion persistence fails', async () => {
     const runtime = makeRuntime(REAL_DIR, { displayName: 'Old name' });
     const { app } = createApp({
@@ -1447,6 +1595,10 @@ describe('POST /workspaces', () => {
     expect(runtime.displayName).toBe('Old name');
   });
 
+  // 【補足】公開前の信頼検証（validateWorkspaceRuntimeForPublication）がトポロジーゲート
+  // （runWorkspaceTrustOperation）の内側で実行され、検証が返した置き換え後のランタイム
+  // （trusted=false）が登録されることを、events 配列に記録した実行順で検証する。
+  // 登録後は app.locals.requestTrustReconcile（信頼状態の再調整要求）が 1 回呼ばれる。
   it('validates trust under the topology gate before publishing a runtime', async () => {
     const registry = createMockRegistry([makeRuntime('/some-other-dir')]);
     const created = makeRuntime(REAL_DIR, { trusted: true });
@@ -1482,6 +1634,9 @@ describe('POST /workspaces', () => {
     expect(requestTrustReconcile).toHaveBeenCalledOnce();
   });
 
+  // 【補足】254 件登録済みの状態で 1 件目を登録し、その runtimeAdded フックが保留中の間に
+  // 2 件目を登録する。1 件目は「registry 登録済み」かつ「進行中の追加」の両方に見えるが、
+  // 二重に数えずに 2 件目も成功し、合計 256 件になることを検証する。
   it('does not double-count a runtime while its addition hook is pending', async () => {
     const firstDir = await mkdtemp(join(REAL_DIR, 'qws-capacity-a-'));
     const secondDir = await mkdtemp(join(REAL_DIR, 'qws-capacity-b-'));
@@ -1526,6 +1681,8 @@ describe('POST /workspaces', () => {
     }
   });
 
+  // 【補足】runtimeAdded フック（任意アダプタの接続。【推測】チャネルワーカー等）が失敗しても、
+  // 登録済みのランタイムは破棄せず 201 を返す（ログ出力のみのベストエフォート扱い）。
   it('keeps a registered runtime when an optional adapter fails to attach', async () => {
     const registry = createMockRegistry([makeRuntime('/some-other-dir')]);
     const runtimeRemoval = createRemovalController();
@@ -1544,13 +1701,16 @@ describe('POST /workspaces', () => {
     expect(runtimeRemoval.disposeRuntime).not.toHaveBeenCalled();
   });
 
+  // 【補足】409 のエラーメッセージに解決済みの実パスを含めない（内部のパス構成を漏らさない）。
   it('does not echo resolved paths in 409 error messages', async () => {
     const { app } = createApp();
     const res = await request(app).post('/workspaces').send({ cwd: REAL_DIR });
     // Generic error message — does not reveal canonical/internal paths.
+    // 汎用的なエラーメッセージ。正規化後のパスや内部パスを漏らさない。
     expect(res.body.error).toBe('Workspace already registered');
   });
 
+  // 【補足】新規登録 + persist: true では、成功応答の前に永続化が完了し persisted: true が返る。
   it('persists a newly registered workspace before returning success', async () => {
     const add = vi.fn().mockResolvedValue(true);
     const { app, deps } = createApp({
@@ -1569,6 +1729,9 @@ describe('POST /workspaces', () => {
     expect(deps.workspaceRegistry.add).toHaveBeenCalledTimes(1);
   });
 
+  // 【補足】既に永続化済みのワークスペースへ別の表示名付きで POST を繰り返しても、
+  // store.add は呼ばれず、保存済みの名前（'Stored name'）がランタイムに同期されることを検証する。
+  // 名前の変更は PATCH /workspaces/:workspace の役割で、POST は名前を上書きしない。
   it('does not rename an already-persisted workspace on repeated POST', async () => {
     const runtime = makeRuntime(REAL_DIR, {
       displayName: 'Process-local name',
@@ -1601,6 +1764,8 @@ describe('POST /workspaces', () => {
     expect(add).not.toHaveBeenCalled();
   });
 
+  // 【補足】永続済みレコードに名前が無い場合は、プロセス内でだけ付けていた表示名を消して
+  // 永続側に合わせる（永続ストアを正とする）。
   it('clears a process-local name when the persisted record has no name', async () => {
     const runtime = makeRuntime(REAL_DIR, {
       displayName: 'Process-local name',
@@ -1627,6 +1792,8 @@ describe('POST /workspaces', () => {
     expect(add).not.toHaveBeenCalled();
   });
 
+  // 【補足】ランタイムが別名（alias。シンボリックリンク等の生パス）経由で既に永続登録されている
+  // （registrationIds に alias の ID がある）場合、昇格しても重複レコードを追加しない。
   it('does not duplicate a persisted alias when promoting its runtime', async () => {
     const alias = '/raw/workspace-alias';
     const add = vi.fn();
@@ -1650,6 +1817,7 @@ describe('POST /workspaces', () => {
     expect(add).not.toHaveBeenCalled();
   });
 
+  // 【補足】昇格は新しいランタイムを作らないので、createWorkspaceRuntime が無い構成でも可能。
   it('promotes an existing workspace without a dynamic runtime factory', async () => {
     const add = vi.fn().mockResolvedValue(true);
     const { app } = createApp({
@@ -1668,6 +1836,7 @@ describe('POST /workspaces', () => {
     expect(add).toHaveBeenCalledWith(REAL_DIR, undefined, 256);
   });
 
+  // 【補足】Live ランタイムを内側に含むワークスペースも、入れ子判定に引っかからず昇格できる。
   it('promotes a workspace that contains the hidden Live runtime', async () => {
     const parent = await mkdtemp(join(REAL_DIR, 'qws-live-parent-'));
     const liveRoot = join(parent, 'Documents', 'Qwen Code', 'Conversations');
@@ -1699,6 +1868,8 @@ describe('POST /workspaces', () => {
     }
   });
 
+  // 【補足】プライマリ（デーモン起動時の作業ディレクトリ）は常に存在するため永続登録の対象外で、
+  // 400 invalid_persist_target になる。
   it('rejects persistence for the primary workspace', async () => {
     const primary = { ...makeRuntime(REAL_DIR), primary: true };
     const { app } = createApp({
@@ -1714,6 +1885,8 @@ describe('POST /workspaces', () => {
     expect(res.body.code).toBe('invalid_persist_target');
   });
 
+  // 【補足】ルート（/）のワークスペース配下にある REAL_DIR は入れ子なので、永続化（昇格）を拒否する。
+  // 【推測】起動時に静的に読み込まれた入れ子構成は許容しつつ、それを永続化して固定化するのは防ぐため。
   it('rejects promotion of a nested active workspace', async () => {
     const { app } = createApp({
       workspaceRegistry: createMockRegistry([
@@ -1731,6 +1904,8 @@ describe('POST /workspaces', () => {
     expect(res.body.code).toBe('workspace_nested');
   });
 
+  // 【補足】永続ストアが既に 255 件（+ プライマリで上限 256）なら、store.add を呼ぶ前に
+  // 409 workspace_limit_reached を返す（API ドキュメントどおりのエラーコード）。
   it('returns the documented limit error when promoting at store capacity', async () => {
     const add = vi.fn();
     const { app } = createApp({
@@ -1751,6 +1926,8 @@ describe('POST /workspaces', () => {
     expect(add).not.toHaveBeenCalled();
   });
 
+  // 【補足】事前確認では空きがあったが、他プロセスが同時に書き込んで store.add が
+  // WorkspaceRegistrationStoreLimitError を投げた場合も、同じ 409 に変換されることを検証する。
   it('returns the limit error when a concurrent writer fills the store', async () => {
     const { app } = createApp({
       workspaceRegistrationStore: {
@@ -1771,6 +1948,7 @@ describe('POST /workspaces', () => {
     expect(res.body.code).toBe('workspace_limit_reached');
   });
 
+  // 【補足】永続ストアが注入されていなければ persist: true は 501 persistence_not_available。
   it('rejects persist when no registration store is available', async () => {
     const { app } = createApp();
     const res = await request(app)
@@ -1780,6 +1958,8 @@ describe('POST /workspaces', () => {
     expect(res.body.code).toBe('persistence_not_available');
   });
 
+  // 【補足】ストアファイルがサイズ上限（8 MiB）を超えて書き込みを拒否した場合、
+  // 409 workspace_registration_store_too_large を返し、原因を stderr に記録することを検証する。
   it('logs the store diagnostic when promoting an existing registration is refused', async () => {
     const { app } = createApp({
       workspaceRegistrationStore: {
@@ -1805,6 +1985,8 @@ describe('POST /workspaces', () => {
     );
   });
 
+  // 【補足】依存で注入した上限（maxRegisteredWorkspaces: 2）が、永続・一時のどちらの登録でも
+  // ストアやレジストリに触れる前に適用されることを検証する（既に 2 件登録済みなので 409）。
   it.each([
     ['a persisted registration', { cwd: REAL_DIR, persist: true }],
     ['a transient registration', { cwd: REAL_DIR }],
@@ -1834,6 +2016,9 @@ describe('POST /workspaces', () => {
     },
   );
 
+  // 【補足】新規登録の永続化がストア起因（上限到達・サイズ超過）で拒否された場合、
+  // 生成済みランタイムを破棄し、確保していた登録枠も解放することを検証する。
+  // 枠が解放されていることは、直後の再試行が 201 で成功することで確認している。
   it.each([
     [
       new WorkspaceRegistrationStoreLimitError('full'),
@@ -1873,6 +2058,8 @@ describe('POST /workspaces', () => {
     },
   );
 
+  // 【補足】一般的な I/O エラー（disk full）での永続化失敗は 500 workspace_registration_store_error で、
+  // ランタイムは registry に登録されない（永続化 → 登録の順序であることの確認）。
   it('reports filesystem persistence failures without registering runtime', async () => {
     const registry = createMockRegistry([makeRuntime('/some-other-dir')]);
     const { app } = createApp({
@@ -1892,6 +2079,8 @@ describe('POST /workspaces', () => {
     expect(registry.add).not.toHaveBeenCalled();
   });
 
+  // 【補足】ランタイム生成の失敗は永続化より前に起き、500 runtime_creation_failed として
+  // そのまま報告され、ストアには何も書かれない。
   it('preserves runtime creation failures before persistence begins', async () => {
     const add = vi.fn();
     const { app } = createApp({
@@ -1913,6 +2102,8 @@ describe('POST /workspaces', () => {
     expect(add).not.toHaveBeenCalled();
   });
 
+  // 【補足】永続化には成功したが registry.add が失敗（ID 衝突）した場合、補償処理として
+  // 新規に書いたレコードを removeById（16 桁 16 進の登録 ID）で取り消し、ランタイムを shutdown する。
   it('rolls back a newly persisted record when runtime registration fails', async () => {
     const runtime = makeRuntime(REAL_DIR);
     const registry = createMockRegistry([makeRuntime('/some-other-dir')]);
@@ -1943,11 +2134,16 @@ describe('POST /workspaces', () => {
   });
 });
 
+// 【補足】PATCH /workspaces/:workspace（表示名の変更）のテスト群。:workspace にはワークスペース ID か
+// URL エンコードした絶対パス（cwd）を指定できる。永続登録があればストア側（全エイリアス）を先に更新し、
+// その後ランタイムへ反映する。削除・終了処理との直列化も検証する。
 describe('PATCH /workspaces/:workspace', () => {
   beforeEach(() => {
     vi.clearAllMocks();
   });
 
+  // 【補足】プロセス内だけの登録（registrationIds なし）は、ストアに触れず（壊れたストアでも成功）
+  // ランタイムの表示名だけを更新する。前後の空白はトリムされる。
   it('updates a process-local workspace by id', async () => {
     const runtime = makeRuntime(REAL_DIR);
     const setDisplayNameByIds = vi.fn().mockRejectedValue(new Error('broken'));
@@ -1974,6 +2170,8 @@ describe('PATCH /workspaces/:workspace', () => {
     expect(setDisplayNameByIds).not.toHaveBeenCalled();
   });
 
+  // 【補足】内部用の Conversations ランタイムは ID 指定でも見つからない扱い（400 workspace_mismatch）で、
+  // 表示名を変更できない（内部ランタイムの存在を外部 API に露出しない）。
   it('does not expose the internal Conversations runtime by id', async () => {
     const runtime = makeRuntime(REAL_DIR, {
       provenance: 'live-conversation',
@@ -1992,6 +2190,7 @@ describe('PATCH /workspaces/:workspace', () => {
     expect(runtime.displayName).toBe('Live');
   });
 
+  // 【補足】cwd（URL エンコードしたパス）指定でも対象を解決でき、displayName: null で名前を消せる。
   it('clears a workspace display name by cwd', async () => {
     const runtime = makeRuntime(REAL_DIR, { displayName: 'Payments' });
     const { app } = createApp({
@@ -2007,6 +2206,9 @@ describe('PATCH /workspaces/:workspace', () => {
     expect(runtime.displayName).toBeUndefined();
   });
 
+  // 【補足】ランタイムに複数の永続登録 ID（エイリアス）がある場合、setDisplayNameByIds で
+  // 全エイリアスをまとめて更新し、その完了「後に」ランタイムの表示名を変える順序を検証する
+  // （モック内で、ストア更新時点ではまだ 'Old name' であることを expect している）。
   it('updates every persistent registration alias before the runtime', async () => {
     const aliases = ['alias-a', 'alias-b'];
     const runtime = makeRuntime(REAL_DIR, {
@@ -2035,6 +2237,9 @@ describe('PATCH /workspaces/:workspace', () => {
     expect(runtime.displayName).toBe('New name');
   });
 
+  // 【補足】PATCH 本体の検証: 空・未対応フィールド（正当なフィールドとの混在も含む）・
+  // 文字列以外・257 文字以上・DEL（\u007f）などの制御文字は、それぞれのコードで 400 になり、
+  // ランタイムは変更されない。%# はテストケースの通し番号をテスト名に埋め込む書式。
   it.each([
     [{}, 'empty_patch'],
     [{ unsupported: true }, 'unsupported_field'],
@@ -2057,6 +2262,7 @@ describe('PATCH /workspaces/:workspace', () => {
     expect(runtime.displayName).toBe('Old name');
   });
 
+  // 【補足】永続登録のあるワークスペースでストア更新が失敗したら 500 で、ランタイムの名前は変えない。
   it('leaves the runtime unchanged when persistence fails', async () => {
     const runtime = makeRuntime(REAL_DIR, {
       displayName: 'Old name',
@@ -2078,6 +2284,9 @@ describe('PATCH /workspaces/:workspace', () => {
     expect(runtime.displayName).toBe('Old name');
   });
 
+  // 【補足】WorkspaceRegistrationStoreCommittedError は「書き込みは成功したがロック解放に失敗した」
+  // ことを表す。変更は既にディスクに反映済みなので成功（200）として扱い、ランタイムも更新し、
+  // 解放失敗だけを stderr に記録することを検証する。
   it('keeps a committed update when lock release fails', async () => {
     const runtime = makeRuntime(REAL_DIR, {
       displayName: 'Old name',
@@ -2103,6 +2312,9 @@ describe('PATCH /workspaces/:workspace', () => {
     expect(writeStderrLine).toHaveBeenCalledWith('qwen serve: release failed');
   });
 
+  // 【補足】表示名の更新（ストア書き込み）が保留中の間は、同じワークスペースの DELETE を
+  // 409 workspace_registration_in_progress で拒否し、シール（sealAndWait）も更新完了まで
+  // 待つことを検証する。同一ワークスペースへの管理操作を直列化して状態の食い違いを防ぐ。
   it('serializes removal and shutdown behind a pending update', async () => {
     const runtime = makeRuntime(REAL_DIR, {
       registrationIds: [workspaceRegistrationId(REAL_DIR)],
@@ -2146,11 +2358,20 @@ describe('PATCH /workspaces/:workspace', () => {
   });
 });
 
+// 【補足】DELETE /workspaces/:workspace（ワークスペースの登録解除とランタイム破棄）のテスト群。
+// 処理の流れ（workspace-management.ts の削除ハンドラー）:
+// 1. 対象解決と保護チェック（primary / 静的ランタイムは削除不可）、force フラグの検証
+// 2. 進行中の作業（セッション・プロンプト・Voice 等）の簡易チェック。busy なら 409（force で強制可）
+// 3. 各ゲート（ACP ハンドル・runtimeRemoval・registry）でドレイン開始し、凍結した最終スナップショットで再確認
+// 4. 永続ストアから全エイリアスを削除 → ランタイム破棄 → registry から除去
+// 途中で失敗した場合のロールバック（ドレイン取り消し）と、永続化確定後は戻さない方針を検証する。
 describe('DELETE /workspaces/:workspace', () => {
   beforeEach(() => {
     vi.clearAllMocks();
   });
 
+  // 【補足】force が boolean 以外なら 400、primary は 409 primary_workspace_removal_forbidden、
+  // removable=false の静的ランタイム（起動時の設定由来）は 409 static_workspace_removal_forbidden。
   it('validates force and protects primary and static runtimes', async () => {
     const primary = makeRuntime(REAL_DIR, {
       primary: true,
@@ -2186,6 +2407,7 @@ describe('DELETE /workspaces/:workspace', () => {
     expect(staticResult.body.code).toBe('static_workspace_removal_forbidden');
   });
 
+  // 【補足】runtimeRemoval が注入されていなければ削除は未対応（501）。
   it('returns 501 when runtime removal is unavailable', async () => {
     const runtime = makeRuntime(REAL_DIR);
     const { app } = createApp({
@@ -2201,6 +2423,7 @@ describe('DELETE /workspaces/:workspace', () => {
     expect(res.body.code).toBe('workspace_runtime_removal_unsupported');
   });
 
+  // 【補足】未知のセレクタでは 400 workspace_mismatch を返し、ワークスペース数などの内部情報を応答に含めない。
   it('does not expose workspace counts for an unknown removal selector', async () => {
     const { app } = createApp({
       runtimeRemoval: createRemovalController(),
@@ -2213,6 +2436,7 @@ describe('DELETE /workspaces/:workspace', () => {
     expect(res.body).not.toHaveProperty('workspaceCount');
   });
 
+  // 【補足】内部用の Conversations ランタイムは ID 指定でも削除対象として見えず、ドレインも始まらない。
   it('does not expose the internal Conversations runtime by id', async () => {
     const runtime = makeRuntime(REAL_DIR, {
       provenance: 'live-conversation',
@@ -2232,6 +2456,9 @@ describe('DELETE /workspaces/:workspace', () => {
     expect(runtimeRemoval.beginDrain).not.toHaveBeenCalled();
   });
 
+  // 【補足】セッション・実行中プロンプトがあれば、ドレインを始める前の簡易スナップショットで
+  // 即座に 409 workspace_busy（activity に内訳）を返し、各ゲートには一切触れないことを検証する。
+  // Object.assign でモックブリッジのカウンタを上書きしている。
   it('returns the fast busy snapshot without disturbing runtime gates', async () => {
     const runtime = makeRuntime(REAL_DIR);
     Object.assign(runtime.bridge, { sessionCount: 1, activePromptCount: 1 });
@@ -2254,6 +2481,8 @@ describe('DELETE /workspaces/:workspace', () => {
     expect(deps.workspaceRegistry.beginDrain).not.toHaveBeenCalled();
   });
 
+  // 【補足】セッションが 0 件でも、ワークスペースランタイム自体が作業中（ライフサイクル
+  // スナップショットの activeWork=true）なら busy（workspaceRuntime: 1）として拒否する。
   it('blocks non-force removal during zero-session workspace runtime work', async () => {
     const runtime = makeRuntime(REAL_DIR);
     Object.assign(runtime.bridge, {
@@ -2282,6 +2511,7 @@ describe('DELETE /workspaces/:workspace', () => {
     expect(runtimeRemoval.beginDrain).not.toHaveBeenCalled();
   });
 
+  // 【補足】Voice（音声）セッションが動作中でも busy として拒否する。
   it('blocks non-force removal while a Voice operation is active', async () => {
     const runtime = makeRuntime(REAL_DIR);
     const runtimeRemoval = createRemovalController();
@@ -2308,6 +2538,10 @@ describe('DELETE /workspaces/:workspace', () => {
     expect(deps.workspaceRegistry.beginDrain).not.toHaveBeenCalled();
   });
 
+  // 【補足】1 回目の getActivity（簡易チェック）は idle、ドレイン開始後の 2 回目（凍結スナップショット）で
+  // 開始待ちセッションが現れた場合、ACP ハンドル・runtimeRemoval・registry すべてのドレインを
+  // 取り消して（cancel）ランタイムを公開状態に戻し、信頼の再調整も要求することを検証する。
+  // `as never` は任意の型へ代入できる never 型へのキャストで、部分モックを型チェック抜きで渡す手法。
   it('rolls every gate back when the final frozen snapshot becomes busy', async () => {
     const runtime = makeRuntime(REAL_DIR);
     const runtimeRemoval = createRemovalController();
@@ -2358,6 +2592,8 @@ describe('DELETE /workspaces/:workspace', () => {
     expect(requestTrustReconcile).toHaveBeenCalledOnce();
   });
 
+  // 【補足】ロールバック中に一部の cancel フック（ACP・runtimeRemoval）が例外を投げても、
+  // 残りのゲート（registry）の取り消しまで続行することを検証する（1 つの失敗で他が戻らない事態を防ぐ）。
   it('continues rolling gates back when cancel hooks throw', async () => {
     const runtime = makeRuntime(REAL_DIR);
     const runtimeRemoval = createRemovalController();
@@ -2406,6 +2642,8 @@ describe('DELETE /workspaces/:workspace', () => {
     );
   });
 
+  // 【補足】永続ストアからの削除（removeByIds）が失敗したら 500 workspace_persist_failed とし、
+  // ドレインを取り消してランタイムを破棄せず元に戻す（永続化前ならロールバック可能）。
   it('rolls drain back when persistent identity removal fails', async () => {
     const runtime = makeRuntime(REAL_DIR);
     const runtimeRemoval = createRemovalController();
@@ -2430,6 +2668,9 @@ describe('DELETE /workspaces/:workspace', () => {
     );
   });
 
+  // 【補足】ライフサイクル API 対応のブリッジでは WorkspaceRuntimeCoordinator（runtimeCoordinator）も
+  // ドレインされる。永続化失敗時にそのドレインも取り消され、ensure()（ランタイム確保）が再び
+  // 成功することを検証する。
   it('cancels the runtime coordinator drain when persistence removal fails', async () => {
     const runtime = makeRuntime(REAL_DIR);
     Object.assign(runtime.bridge, {
@@ -2462,6 +2703,12 @@ describe('DELETE /workspaces/:workspace', () => {
     });
   });
 
+  // 【補足】force: true での強制削除の正常系。作業中（セッション 2・プロンプト 1・開始待ち 1・
+  // ACP 接続 1・メモリタスク 1）でも削除でき、応答の activity に削除時点の内訳を返す。
+  // 永続ストアからは生エイリアスと正規化パス由来の ID をまとめて削除し、ACP 側の確定・破棄、
+  // onWorkspaceRemoved 通知、registry からの除去まで行うことを検証する。
+  // invocationCallOrder（モックの全体通し呼び出し順）で、registry の commitDrain が
+  // disposeRuntime より先であること（破棄前に公開一覧から確実に外す）も確認している。
   it('force-removes activity, aliases, runtime resources, and registry state', async () => {
     const runtime = makeRuntime(REAL_DIR, {
       registrationIds: ['raw-alias-a', 'raw-alias-b'],
@@ -2538,6 +2785,10 @@ describe('DELETE /workspaces/:workspace', () => {
     ).toBeUndefined();
   });
 
+  // 【補足】永続ストアからの削除が確定した「後」の後片付け（disposeRuntime・ACP の commit/dispose・
+  // stderr 出力まで）がすべて失敗しても、ランタイムを復活させず（cancelDrain しない）200 を返し、
+  // 最後の手段として killAllSync で子プロセスを同期的に強制終了することを検証する。
+  // 永続側は既に消えているので、メモリ側だけ戻すと不整合になるため。
   it('does not reactivate a runtime when cleanup fails after persistence commits', async () => {
     const runtime = makeRuntime(REAL_DIR);
     Object.assign(runtime.bridge, { sessionCount: 1 });
@@ -2591,6 +2842,8 @@ describe('DELETE /workspaces/:workspace', () => {
     ).toBeUndefined();
   });
 
+  // 【補足】永続化確定後に registry.commitDrain が失敗しても、ログを出して後続の破棄・
+  // ドレイン完了・registry からの除去を続行することを検証する。
   it('continues cleanup when registry drain commit fails after persistence commits', async () => {
     const runtime = makeRuntime(REAL_DIR);
     const registry = createMockRegistry([runtime]);
@@ -2626,6 +2879,7 @@ describe('DELETE /workspaces/:workspace', () => {
     );
   });
 
+  // 【補足】:workspace に URL エンコードした絶対パスを指定しても削除できる。
   it('accepts a URL-encoded absolute cwd selector', async () => {
     const runtime = makeRuntime(REAL_DIR);
     const { app, deps } = createApp({
@@ -2644,6 +2898,8 @@ describe('DELETE /workspaces/:workspace', () => {
     ).toBeUndefined();
   });
 
+  // 【補足】シンボリックリンク経由のパスを指定しても実パスに正規化して対象を特定する。
+  // Windows ではディレクトリリンクに 'junction'（管理者権限不要の種類）を使う。
   it('canonicalizes a symlink cwd selector before removal', async () => {
     const selectorRoot = await mkdtemp(join(REAL_DIR, 'qws-selector-'));
     const selector = join(selectorRoot, 'workspace-alias');
@@ -2673,6 +2929,8 @@ describe('DELETE /workspaces/:workspace', () => {
     }
   });
 
+  // 【補足】削除処理（disposeRuntime が未完了）の間は、同じ cwd への重複 DELETE も再登録 POST も
+  // 409 workspace_removal_in_progress で拒否し、削除完了後なら再登録できることを検証する。
   it('reserves the cwd against concurrent remove and add operations', async () => {
     const runtime = makeRuntime(REAL_DIR);
     let finishCleanup!: () => void;
@@ -2717,6 +2975,8 @@ describe('DELETE /workspaces/:workspace', () => {
     expect(replacement.status).toBe(201);
   });
 
+  // 【補足】シール後は新しい登録を 503 で拒否しつつ、既に進行中の削除が終わるまで
+  // sealAndWait() が完了しないことを検証する（終了時に中途半端な状態を残さない）。
   it('waits for an in-flight removal after sealing and rejects new work', async () => {
     const runtime = makeRuntime(REAL_DIR);
     let finishCleanup!: () => void;
@@ -2754,6 +3014,8 @@ describe('DELETE /workspaces/:workspace', () => {
     expect(sealed).toBe(true);
   });
 
+  // 【補足】進行中の削除が失敗（永続化の Promise が reject）しても、シールは完了する
+  // （失敗した操作が終了処理を永久に止めない）ことを検証する。
   it('finishes sealing when an in-flight removal fails', async () => {
     const runtime = makeRuntime(REAL_DIR);
     let failPersistence!: (error: Error) => void;
@@ -2789,6 +3051,8 @@ describe('DELETE /workspaces/:workspace', () => {
     expect(sealed).toBe(true);
   });
 
+  // 【補足】永続化前の段階（registry のドレイン開始）で想定外の例外が出た場合は、
+  // 500 workspace_runtime_removal_failed というコード付きのエラーを返す。
   it('returns a coded error when removal fails before persistence commits', async () => {
     const runtime = makeRuntime(REAL_DIR);
     const registry = createMockRegistry([runtime]);
@@ -2808,6 +3072,7 @@ describe('DELETE /workspaces/:workspace', () => {
     expect(res.body.code).toBe('workspace_runtime_removal_failed');
   });
 
+  // 【補足】シール済み（デーモン終了中）なら削除は 503 daemon_shutting_down。
   it('rejects removal after workspace management is sealed', async () => {
     const runtime = makeRuntime(REAL_DIR);
     const { app, handle } = createApp({
@@ -2825,7 +3090,12 @@ describe('DELETE /workspaces/:workspace', () => {
   });
 });
 
+// 【補足】GET / POST /workspace-order（UI 上のワークスペース表示順）のテスト群。
+// 表示順はプロセス全体（process-global）の設定として永続ストアの workspaceOrder に保存され、
+// ランタイムの登録内容には影響しない。
 describe('workspace order', () => {
+  // 【補足】プライマリと 2 つ目のワークスペースを持つレジストリと、保存済みの表示順を返す
+  // ストアのモックを用意する共通セットアップ。
   function setup(overrides?: Partial<WorkspaceManagementRouteDeps>) {
     const registry = createMockRegistry([
       makeRuntime('/work/primary', { primary: true }),
@@ -2846,6 +3116,7 @@ describe('workspace order', () => {
     return { ...fixture, registry, store };
   }
 
+  // 【補足】保存済みの順序を読み出し、新しい順序を書き込めるが、registry の並びや登録は変わらない。
   it('reads and writes process-global presentation order without changing runtimes', async () => {
     const { app, registry, store } = setup();
     expect((await request(app).get('/workspace-order')).body).toEqual({
@@ -2863,6 +3134,8 @@ describe('workspace order', () => {
     expect(registry.add).not.toHaveBeenCalled();
   });
 
+  // 【補足】配列でない・相対パス・重複は 400 invalid_workspace_order、未登録パスは
+  // 400 workspace_mismatch で、いずれもストアへは書き込まない。
   it('rejects invalid and unknown paths without touching persistence', async () => {
     const { app, store } = setup();
     for (const [cwds, code] of [
@@ -2880,6 +3153,9 @@ describe('workspace order', () => {
     expect(store.setWorkspaceOrder).not.toHaveBeenCalled();
   });
 
+  // 【補足】保存済み順序に既に登録解除されたパス（/work/gone）があれば読み出し時に除外する。
+  // そうしないと、クライアントが読んだ値をそのまま書き戻したときに workspace_mismatch で
+  // 失敗してしまうため（読み取り結果が常に書き込み可能であることを保証する）。
   it('omits stored paths that are no longer registered so a read can be written back', async () => {
     const { app, store } = setup();
     store.read.mockResolvedValueOnce({
@@ -2893,6 +3169,8 @@ describe('workspace order', () => {
     expect(store.setWorkspaceOrder).toHaveBeenCalledWith(['/work/primary']);
   });
 
+  // 【補足】順序の書き込みは mutate({ strict: true })（厳格な認可ゲート）を通り、
+  // 認可失敗（401）ならストアに触れないことを検証する。
   it('runs the strict mutation gate before touching persistence', async () => {
     const mutate = vi.fn((options?: { strict?: boolean }) =>
       options?.strict
@@ -2912,6 +3190,9 @@ describe('workspace order', () => {
     expect(store.setWorkspaceOrder).not.toHaveBeenCalled();
   });
 
+  // 【補足】ストア未注入なら GET / POST とも 501。読み込み・書き込みの I/O エラーは 500 で
+  // 原因を stderr に記録し、CommittedError（書き込み済み・ロック解放のみ失敗）は 200 扱いで
+  // ログだけ出すことを、1 つのテスト内で順に検証する。
   it('reports unavailable persistence and logs storage errors', async () => {
     const { app: unavailable } = createApp();
     expect((await request(unavailable).get('/workspace-order')).status).toBe(
@@ -2946,6 +3227,7 @@ describe('workspace order', () => {
     );
   });
 
+  // 【補足】書き込み中にシールすると、シールは書き込み完了を待ち、その後の書き込みは 503 で拒否される。
   it('waits for pending writes on shutdown and rejects later writes', async () => {
     const { app, store, handle } = setup();
     let complete!: () => void;
@@ -2975,7 +3257,11 @@ describe('workspace order', () => {
   });
 });
 
+// 【補足】GET /workspace-registrations（永続登録の一覧）と DELETE /workspace-registrations/:id
+// （永続登録の「forget」= 次回起動時に復元しないようストアから消すだけで、稼働中のランタイムは
+// 止めない）のテスト群。forget とランタイム削除・追加・シールとの直列化も検証する。
 describe('persistent workspace registrations', () => {
+  // 【補足】ストア未注入なら一覧・forget とも 501 persistence_not_available。
   it('returns 501 for registration management without a store', async () => {
     const { app } = createApp();
 
@@ -2990,6 +3276,9 @@ describe('persistent workspace registrations', () => {
     expect(remove.body.code).toBe('persistence_not_available');
   });
 
+  // 【補足】一覧は「ストアに保存された（次回起動時に復元したい）登録」を列挙し、それぞれが
+  // 現在稼働中か（active）を付ける。正規化パスでの登録も、ランタイムの registrationIds に
+  // 含まれる別名（エイリアス）での登録も active=true、該当ランタイムが無いものは active=false。
   it('lists desired registrations and whether they are active', async () => {
     const alias = '/raw/symlink-alias';
     const aliasId = workspaceRegistrationId(alias);
@@ -3037,6 +3326,9 @@ describe('persistent workspace registrations', () => {
     ]);
   });
 
+  // 【補足】旧バージョンで Conversations の予約ルートが通常ワークスペースとして永続登録されていた場合、
+  // 内部ランタイムが稼働していても一覧では active=false とし、forget してもストアのレコードを
+  // 消すだけで内部ランタイム（registrationIds・registry の状態）には一切触れないことを検証する。
   it('keeps legacy Conversations registrations inactive and only forgets the stored record', async () => {
     const reserved = '/reserved/qwen-code/conversations';
     const registrationId = workspaceRegistrationId(reserved);
@@ -3087,6 +3379,9 @@ describe('persistent workspace registrations', () => {
     expect(registry.syncRuntimeMetadata).not.toHaveBeenCalled();
   });
 
+  // 【補足】稼働中ランタイムの登録を forget してもランタイムは止めず、restartRequired: true
+  // （ワークスペースを完全に外すにはデーモン再起動が必要、という意味）を返す。
+  // エイリアス ID を forget するとランタイムの registrationIds からも取り除かれる。
   it('forgets persistence without unloading an active runtime', async () => {
     const aliasId = workspaceRegistrationId('/raw/symlink-alias');
     const active = makeRuntime(REAL_DIR, { registrationIds: [aliasId] });
@@ -3123,6 +3418,8 @@ describe('persistent workspace registrations', () => {
     expect(active.registrationIds).toEqual([]);
   });
 
+  // 【補足】静的ランタイム（removable=false。起動時の指定で常に読み込まれる）のエイリアスを forget しても、
+  // 再起動後も同じく読み込まれるので restartRequired: false になる。
   it('does not require restart when forgetting an alias of a static runtime', async () => {
     const aliasId = workspaceRegistrationId('/raw/static-alias');
     const active = makeRuntime(REAL_DIR, {
@@ -3148,6 +3445,8 @@ describe('persistent workspace registrations', () => {
     expect(active.registrationIds).toEqual([]);
   });
 
+  // 【補足】ドレイン中（削除処理中で公開一覧からは外れている）のランタイムも、
+  // 管理下にある限り active として扱う。
   it('treats a draining runtime registration as active', async () => {
     const active = makeRuntime(REAL_DIR);
     const registry = createMockRegistry([active]);
@@ -3170,6 +3469,7 @@ describe('persistent workspace registrations', () => {
     });
   });
 
+  // 【補足】removeById が false（該当なし）なら 404 workspace_registration_not_found。
   it('returns 404 when a registration does not exist', async () => {
     const { app } = createApp({
       workspaceRegistrationStore: {
@@ -3184,6 +3484,7 @@ describe('persistent workspace registrations', () => {
     expect(res.body.code).toBe('workspace_registration_not_found');
   });
 
+  // 【補足】以下 2 件は、ストアの読み込み・削除失敗がそれぞれ 500 workspace_registration_store_error になることの確認。
   it('returns a store error when registrations cannot be read', async () => {
     const { app } = createApp({
       workspaceRegistrationStore: {
@@ -3211,6 +3512,10 @@ describe('persistent workspace registrations', () => {
     expect(res.body.code).toBe('workspace_registration_store_error');
   });
 
+  // 【補足】同じワークスペースに対する forget とランタイム削除の相互排他を、両方向で検証する。
+  // 1. forget 中に DELETE /workspaces → 409 workspace_registration_in_progress
+  // 2. 削除中に forget → 409 workspace_removal_in_progress
+  // 各操作の完了は未解決の Promise（finishForget / finishRemoval で解放）で制御している。
   it('serializes forget and runtime removal for the same workspace', async () => {
     const registrationId = workspaceRegistrationId(REAL_DIR);
     const runtime = makeRuntime(REAL_DIR);
@@ -3263,6 +3568,9 @@ describe('persistent workspace registrations', () => {
     expect((await removalResult).status).toBe(200);
   });
 
+  // 【補足】非アクティブな登録の forget 中に同じパスを POST /workspaces で追加しようとすると、
+  // 409 workspace_exists で拒否され、ランタイム生成も行われないことを検証する
+  // （forget と再登録が交錯してストアとメモリの状態が食い違うのを防ぐ）。
   it('serializes an inactive forget with adding the same workspace', async () => {
     const registrationId = workspaceRegistrationId(REAL_DIR);
     let finishForget!: () => void;
@@ -3294,6 +3602,8 @@ describe('persistent workspace registrations', () => {
     expect((await forgetResult).status).toBe(200);
   });
 
+  // 【補足】シール後は新しい forget を 503 daemon_shutting_down で拒否しつつ、
+  // 進行中の forget の完了を待ってからシールが完了することを検証する。
   it('waits for an in-flight forget after sealing and rejects another one', async () => {
     let finishForget!: () => void;
     const forgetting = new Promise<boolean>((resolve) => {
@@ -3326,6 +3636,9 @@ describe('persistent workspace registrations', () => {
     expect(sealed).toBe(true);
   });
 
+  // 【補足】非アクティブな登録の forget は、まずストアを read して対象を確認する。その read の
+  // 待ち中にシールしても、シールは forget 全体（read → removeById）の完了まで待つことを検証する。
+  // 操作の追跡が read の段階から始まっていないと、シール後に書き込みが走ってしまうため。
   it('waits for an inactive forget that is still reading its registration', async () => {
     let finishRead!: () => void;
     const reading = new Promise<{ workspaces: string[] }>((resolve) => {
@@ -3360,6 +3673,7 @@ describe('persistent workspace registrations', () => {
     expect(removeById).toHaveBeenCalledOnce();
   });
 
+  // 【補足】その read が失敗した場合も forget は 500 で終わり、シールは完了する。
   it('finishes a sealed forget operation when registration reading fails', async () => {
     let failRead!: () => void;
     const reading = new Promise<never>((_resolve, reject) => {
@@ -3391,9 +3705,14 @@ describe('persistent workspace registrations', () => {
   });
 });
 
+// 【補足】GET /workspace-path-suggestions?prefix=…（ワークスペース追加ダイアログでのパス入力補完）の
+// テスト群。prefix の最後の区切り文字までを親ディレクトリ、残りを名前のフィルタとして扱い、
+// 子ディレクトリ（シンボリックリンク先がディレクトリのものを含む）だけを候補として返す。
 describe('GET /workspace-path-suggestions', () => {
   let base: string;
 
+  // 【補足】一時ディレクトリに alpha / alpine / beta / .hidden（ディレクトリ）、
+  // a-file.txt（通常ファイル）、beta-link（beta へのシンボリックリンク）を用意する。
   beforeEach(async () => {
     vi.clearAllMocks();
     base = await mkdtemp(join(REAL_DIR, 'qwen-suggest-'));
@@ -3409,6 +3728,8 @@ describe('GET /workspace-path-suggestions', () => {
     await rm(base, { recursive: true, force: true });
   });
 
+  // 【補足】区切り文字で終わる prefix ならそのディレクトリ直下の全ディレクトリを返し、
+  // 各候補の path が親ディレクトリ + 名前になっていること、truncated（件数打ち切り）が false であることを検証する。
   it('lists only directories inside a prefix ending with a separator', async () => {
     const { app } = createApp();
     const res = await request(app)
@@ -3418,6 +3739,7 @@ describe('GET /workspace-path-suggestions', () => {
     expect(res.body.dir).toBe(base);
     const names = res.body.suggestions.map((s: { name: string }) => s.name);
     // Plain files are excluded; symlinked directories are navigable.
+    // 通常ファイルは除外し、ディレクトリを指すシンボリックリンクは辿れる候補として含める。
     expect(names).toEqual(['alpha', 'alpine', 'beta', 'beta-link']);
     expect(res.body.truncated).toBe(false);
     for (const s of res.body.suggestions) {
@@ -3425,6 +3747,7 @@ describe('GET /workspace-path-suggestions', () => {
     }
   });
 
+  // 【補足】最後のセグメント（'ALP'）で大文字小文字を区別せず前方一致フィルタする。
   it('filters by the case-insensitive final segment of the prefix', async () => {
     const { app } = createApp();
     const res = await request(app)
@@ -3436,6 +3759,7 @@ describe('GET /workspace-path-suggestions', () => {
     expect(names).toEqual(['alpha', 'alpine']);
   });
 
+  // 【補足】ドットで始まる隠しディレクトリは、フィルタ自体がドットで始まるときだけ候補に出す。
   it('hides dot-directories unless the filter starts with a dot', async () => {
     const { app } = createApp();
     const withoutDot = await request(app)
@@ -3453,6 +3777,7 @@ describe('GET /workspace-path-suggestions', () => {
     ).toEqual(['.hidden']);
   });
 
+  // 【補足】親ディレクトリが存在しなければエラーではなく空の候補を返す（入力途中は普通に起こるため）。
   it('returns an empty list for a nonexistent directory', async () => {
     const { app } = createApp();
     const res = await request(app)
@@ -3462,6 +3787,8 @@ describe('GET /workspace-path-suggestions', () => {
     expect(res.body.suggestions).toEqual([]);
   });
 
+  // 【補足】以下 3 件は prefix の入力検証（相対パス・未指定・長すぎる）。長すぎる場合は
+  // ファイルシステムに触れる前に 400 invalid_prefix で弾く。
   it('rejects a relative prefix', async () => {
     const { app } = createApp();
     const res = await request(app)
@@ -3488,7 +3815,13 @@ describe('GET /workspace-path-suggestions', () => {
   });
 });
 
+// 【補足】POST /workspace-directory-picker（デーモンが動く PC 上で OS ネイティブのフォルダ選択
+// ダイアログを開き、選ばれた絶対パスを返す）のテスト群。実際のダイアログは
+// pickWorkspaceDirectory（本番は native-directory-picker.ts の pickNativeDirectory）をモックして代替する。
+// クライアント切断時の中断（AbortSignal）の扱いも検証する。
 describe('POST /workspace-directory-picker', () => {
+  // 【補足】トークン未設定のループバック開発環境（strict 認可は 401）でも、ピッカーは
+  // 通常の mutate() で利用可能であることを検証する（パスを選ぶだけで登録はしないため）。
   it('remains available in loopback development without a configured token', async () => {
     const mutate = vi.fn(
       (options?: { strict?: boolean }) =>
@@ -3511,6 +3844,7 @@ describe('POST /workspace-directory-picker', () => {
     expect(res.body.selected).toBe(false);
   });
 
+  // 【補足】以下 2 件は正常系（選択あり → selected: true + path、キャンセル → selected: false）。
   it('returns the absolute path selected by the native picker', async () => {
     const pickWorkspaceDirectory = vi.fn().mockResolvedValue('/Users/me/code');
     const { app } = createApp({ pickWorkspaceDirectory });
@@ -3539,6 +3873,9 @@ describe('POST /workspace-directory-picker', () => {
     });
   });
 
+  // 【補足】ネイティブピッカーが使えない環境（NativeDirectoryPickerUnavailableError。【推測】GUI の無い
+  // サーバー等）では 501 directory_picker_unavailable、それ以外の例外は 500 directory_picker_failed。
+  // どちらも原因を stderr に記録する。
   it('returns 501 when the native picker is unavailable', async () => {
     const { app } = createApp({
       pickWorkspaceDirectory: vi
@@ -3569,6 +3906,7 @@ describe('POST /workspace-directory-picker', () => {
     );
   });
 
+  // 【補足】ピッカーには中断シグナル（AbortSignal）が渡される（クライアント切断時にダイアログを閉じるため）。
   it('passes an abort signal to the picker', async () => {
     const pickWorkspaceDirectory = vi.fn().mockResolvedValue('/tmp');
     const { app } = createApp({ pickWorkspaceDirectory });
@@ -3583,6 +3921,11 @@ describe('POST /workspace-directory-picker', () => {
   it('does not abort the picker before it can resolve, for the body the Web Shell actually sends', async () => {
     // A real picker resolves only after the user interacts — model that with a
     // delay so an already-aborted signal surfaces as a rejection.
+    // 実際のピッカーはユーザーが操作して初めて結果を返す。それを遅延で模擬し、
+    // シグナルが既に中断済みなら reject として表面化するようにする。
+    // 【補足】Web Shell は空の JSON body（{}）を送る。実装は res の 'close' で中断する。
+    // 【推測】req の 'close' は body を読み終えた時点でも発火するため、それを監視すると
+    // ピッカーが即座に中断されてしまう。その不具合が再発しないことを確かめる回帰テスト。
     const pickWorkspaceDirectory = vi.fn(
       (signal?: AbortSignal) =>
         new Promise<string | undefined>((resolve, reject) => {
@@ -3607,6 +3950,8 @@ describe('POST /workspace-directory-picker', () => {
     });
   });
 
+  // 【補足】一方、ピッカーが本当に応答待ちの間にクライアントが接続を切った（req.abort()）場合は、
+  // ピッカーに渡したシグナルが中断状態になることを検証する（ダイアログを開きっぱなしにしない）。
   it('still aborts a picker that is genuinely in flight when the client hangs up', async () => {
     let observed: AbortSignal | undefined;
     const { app } = createApp({
@@ -3619,6 +3964,8 @@ describe('POST /workspace-directory-picker', () => {
     req.end(() => {});
     // Shared-runner scheduling can delay the handler beyond any fixed sleep;
     // wait for the picker to actually take the signal before hanging up.
+    // 共有 CI ランナーのスケジューリング次第で、ハンドラーの実行は固定時間の sleep より遅れ得る。
+    // 接続を切る前に、ピッカーが実際にシグナルを受け取るまで待つ。
     await vi.waitFor(() => {
       expect(observed).toBeDefined();
     });
@@ -3629,6 +3976,13 @@ describe('POST /workspace-directory-picker', () => {
   });
 });
 
+// 【補足】別ホスト（リモート）のデーモンへ中継するプロキシルートのテスト群。
+// - GET /remote-workspace-path-suggestions?daemon=…&prefix=… → リモートの /workspace-path-suggestions
+// - POST /remote-workspaces { daemon, cwd, persist? } → リモートの POST /workspaces
+// X-Daemon-Token ヘッダーの値はリモートへ Authorization: Bearer として転送される。
+// 安全策（リダイレクト禁止・タイムアウト・応答サイズ上限 1 MiB・クライアント切断時の中断）と、
+// リモートのエラーを正しいステータスで伝えることを検証する。
+// グローバル fetch は vi.stubGlobal でモックに差し替え、afterEach で元に戻す。
 describe('remote daemon proxy routes', () => {
   const REMOTE = 'http://127.0.0.1:5199';
   let fetchMock: ReturnType<typeof vi.fn>;
@@ -3642,6 +3996,8 @@ describe('remote daemon proxy routes', () => {
     vi.unstubAllGlobals();
   });
 
+  // 【補足】JSON 本体を持つ fetch の Response を作るヘルパー。express の Response 型と
+  // 区別するため、Web 標準の Response を globalThis.Response と明示している。
   function jsonResponse(body: unknown, status = 200): globalThis.Response {
     return new Response(JSON.stringify(body), {
       status,
@@ -3649,6 +4005,8 @@ describe('remote daemon proxy routes', () => {
     });
   }
 
+  // 【補足】候補取得プロキシが正しい URL へ転送し、redirect: 'error'・AbortSignal（タイムアウト）付きで、
+  // X-Daemon-Token を Bearer トークンとして転送することを検証する。
   it('bounds the suggestion proxy and forwards the target credential', async () => {
     fetchMock.mockResolvedValue(
       jsonResponse({
@@ -3670,15 +4028,20 @@ describe('remote daemon proxy routes', () => {
     const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
     expect(url).toBe(`${REMOTE}/workspace-path-suggestions?prefix=%2Fsrv%2F`);
     // A 3xx would replay the forwarded bearer on an origin nobody named.
+    // 3xx に従うと、転送した Bearer トークンを誰も指定していないオリジンへ再送してしまう。
     expect(init.redirect).toBe('error');
     // A caller-named origin that accepts and then goes quiet must not pin the
     // daemon request forever.
+    // 呼び出し元が指定したオリジンが接続を受け付けた後に黙り込んでも、
+    // デーモンのリクエストを永遠に拘束してはならない。
     expect(init.signal).toBeInstanceOf(AbortSignal);
     expect((init.headers as Record<string, string>)['Authorization']).toBe(
       'Bearer target-secret',
     );
   });
 
+  // 【補足】登録プロキシも同じ安全策で転送し、body からは daemon を除いた cwd / persist だけを送る。
+  // リモートの 201 と応答本体はそのまま返す。
   it('bounds the registration proxy the same way', async () => {
     fetchMock.mockResolvedValue(jsonResponse({ workspaceId: 'w1' }, 201));
     const { app } = createApp();
@@ -3701,6 +4064,8 @@ describe('remote daemon proxy routes', () => {
     });
   });
 
+  // 【補足】リモートの応答本体が上限（1048576 バイト = 1 MiB）を超えたら、全部をメモリに
+  // 溜め込まずに読み取りを打ち切り、502 remote_unreachable を返す（メモリ枯渇攻撃の防止）。
   it('refuses an upstream body over the byte cap instead of buffering it', async () => {
     const oversized = new ReadableStream<Uint8Array>({
       start(controller) {
@@ -3723,6 +4088,10 @@ describe('remote daemon proxy routes', () => {
   it('refuses an oversized body announced by content-length before reading it', async () => {
     // A stream body lets the declared length stand on its own, so the
     // precheck — not the byte counter — is what rejects this one.
+    // ストリーム本体なら宣言された長さ（content-length）が実際の中身と独立して残るので、
+    // これを拒否するのはバイト数カウンタではなく事前チェックである。
+    // 【補足】実際の中身は小さいが content-length が 4 MiB と宣言されている応答を、
+    // 本体を読む前に拒否できることを検証する。
     const small = new ReadableStream<Uint8Array>({
       start(controller) {
         controller.enqueue(new TextEncoder().encode('{"dir":"/srv"}'));
@@ -3745,6 +4114,9 @@ describe('remote daemon proxy routes', () => {
   it('reports a registration failure the target explained, not remote_unreachable', async () => {
     // A bodyless 401 from a wrong target token used to reach the caller as
     // `502 remote_unreachable` whose explanation was a JSON parse error.
+    // 以前は、接続先トークンの誤りによる本体なしの 401 が、説明に JSON パースエラーを持つ
+    // `502 remote_unreachable` として呼び出し元に届いていた。
+    // 【補足】修正後は、リモートの実際のステータス（401）と remote_error コードで返すことを検証する。
     fetchMock.mockResolvedValue(new Response(null, { status: 401 }));
     const { app } = createApp();
 
@@ -3758,6 +4130,8 @@ describe('remote daemon proxy routes', () => {
     expect(res.body.error).not.toContain('JSON');
   });
 
+  // 【補足】リモート手前のゲートウェイが HTML のエラーページを返した場合も、実ステータス（502）と
+  // remote_error で返し、HTML 本文はエラーメッセージに含めない。
   it('reports an HTML gateway failure with the real status', async () => {
     fetchMock.mockResolvedValue(
       new Response('<html>502 Bad Gateway</html>', {
@@ -3776,6 +4150,7 @@ describe('remote daemon proxy routes', () => {
     expect(res.body.error).not.toContain('<html>');
   });
 
+  // 【補足】リモートが JSON のエラー（error / code）を返した場合は、その内容とステータスをそのまま転送する。
   it('forwards the target error detail on the suggestion proxy', async () => {
     fetchMock.mockResolvedValue(
       jsonResponse(
@@ -3796,6 +4171,9 @@ describe('remote daemon proxy routes', () => {
     });
   });
 
+  // 【補足】呼び出し元が接続を切ったら、リモートへの外向きリクエストも中断することを検証する。
+  // supertest では途中切断を再現しにくいため、実際に HTTP サーバーをポート 0（空きポート自動割当）で
+  // 起動し、node:http の get で接続してから client.destroy() でソケットを破棄している。
   it('aborts the upstream request when the caller hangs up', async () => {
     let captured: AbortSignal | undefined;
     fetchMock.mockImplementation(
@@ -3823,6 +4201,7 @@ describe('remote daemon proxy routes', () => {
       });
       client.on('error', () => {
         // The destroyed socket is the point of this test.
+        // ソケットを破棄することこそがこのテストの目的（なのでエラーは無視する）。
       });
       await vi.waitFor(() => expect(captured).toBeInstanceOf(AbortSignal));
       expect(captured?.aborted).toBe(false);
@@ -3832,6 +4211,8 @@ describe('remote daemon proxy routes', () => {
       // Browse fires one suggestion request per debounced keystroke; a request
       // the browser discarded must not keep an outbound socket alive until the
       // 30s transfer timeout expires.
+      // ブラウズ画面はデバウンスされたキー入力ごとに候補リクエストを 1 つ出す。ブラウザが破棄した
+      // リクエストのために、30 秒の転送タイムアウトが切れるまで外向きソケットを生かしておいてはならない。
       await vi.waitFor(() => expect(captured?.aborted).toBe(true));
     } finally {
       await new Promise((resolve) => server.close(resolve));
@@ -3839,7 +4220,13 @@ describe('remote daemon proxy routes', () => {
   });
 });
 
+// 【補足】POST /workspaces { kind: 'git', url, target }（Git リポジトリを clone してワークスペースにする
+// 非同期ジョブ。開始時は 202 を返す）における clone 先パスの予約（reservation）のテスト群。
+// clone 中の target は他の clone・登録と重なってはならず、予約ルート（Conversations）・
+// スクラッチルート・既存ワークスペースとの重なりも、シンボリックリンクや大文字小文字の違いを含めて拒否する。
 describe('git clone target reservations', () => {
+  // 【補足】git プロセスの代わりに使うランナー。中断シグナルが来るまで永遠に完了せず、
+  // 中断されたら GitCloneCancelledError として reject する。clone ジョブを「実行中」のまま保つために使う。
   const blockingRunner: GitCloneProcess = {
     run({ signal }) {
       return new Promise((_resolve, reject) => {
@@ -3856,6 +4243,9 @@ describe('git clone target reservations', () => {
     },
   };
 
+  // 【補足】clone ジョブ実行中は、その target 配下への別の clone（409 target_nested）や
+  // 通常登録（409 workspace_nested）を拒否し、DELETE /workspace-git-clone-jobs/:jobId で
+  // ジョブをキャンセルすると予約が解放され、同じ target へ再度 clone を開始できることを検証する。
   it('rejects overlapping clones and registrations until the outer job settles', async () => {
     const root = await mkdtemp(join(REAL_DIR, 'qwen-clone-reserve-'));
     const cloner = createWorkspaceGitCloner({ runner: blockingRunner });
@@ -3901,6 +4291,7 @@ describe('git clone target reservations', () => {
       expect(cancelled.body.status).toBe('cancelled');
 
       // The reservation is released with the job.
+      // 予約はジョブの終了とともに解放される。
       const again = await request(app).post('/workspaces').send({
         kind: 'git',
         url: 'https://example.com/org/repo.git',
@@ -3914,6 +4305,11 @@ describe('git clone target reservations', () => {
     }
   });
 
+  // 【補足】clone 開始処理は target ディレクトリを作成（claim）してから実パスを解決する
+  // （resolveClaimedTarget）。その解決待ちの間、つまりディレクトリがファイルシステム上に
+  // 見えた時点で既に予約が効いており、そのパスの登録が拒否されることを検証する。
+  // ディレクトリの出現は existsSync を 10ms 間隔で最大 100 回ポーリングして待つ。
+  // 最後にキャンセルすると作成した target ディレクトリも片付けられる。
   it('reserves the claim before the target becomes visible to registration', async () => {
     const root = await mkdtemp(join(REAL_DIR, 'qwen-clone-claim-'));
     const target = join(root, 'repo');
@@ -3968,6 +4364,9 @@ describe('git clone target reservations', () => {
     }
   });
 
+  // 【補足】以下は予約ルート（Conversations）との重なり判定のテスト。いずれも 409 target_reserved で、
+  // ディレクトリを一切作らない（stat が失敗する）ことまで確認する。
+  // まずは予約ルートの内側を clone 先にした場合。
   it('rejects a clone target inside a reserved root', async () => {
     const root = await mkdtemp(join(REAL_DIR, 'qwen-clone-reserved-'));
     const cloner = createWorkspaceGitCloner({ runner: blockingRunner });
@@ -3995,6 +4394,8 @@ describe('git clone target reservations', () => {
     }
   });
 
+  // 【補足】clone 先が（まだ存在しない）予約ルートを内側に含む場合も拒否する。
+  // ここに clone すると、後で Conversations ルートがリポジトリ内に作られてしまうため。
   it('rejects a clone target that contains a reserved root', async () => {
     const root = await mkdtemp(join(REAL_DIR, 'qwen-clone-reserved-parent-'));
     const target = join(root, 'Qwen Code');
@@ -4022,6 +4423,8 @@ describe('git clone target reservations', () => {
     }
   });
 
+  // 【補足】予約ルートの祖先（Documents）がシンボリックリンクの場合でも、リンクを解決して
+  // 重なりを検出する（リンク経由の target が実ディレクトリ側に作られないこと）。
   it('rejects a symlinked ancestor of a missing reserved root', async () => {
     const root = await mkdtemp(join(REAL_DIR, 'qwen-clone-symlink-'));
     const realDocuments = join(root, 'real-documents');
@@ -4055,6 +4458,8 @@ describe('git clone target reservations', () => {
     }
   });
 
+  // 【補足】大文字小文字だけが違うパス（'qwen code' と 'Qwen Code'）も同一とみなして拒否する。
+  // macOS / Windows の既定のファイルシステムは大文字小文字を区別しないため。
   it('rejects a case-variant ancestor of a missing reserved root', async () => {
     const root = await mkdtemp(join(REAL_DIR, 'qwen-clone-case-'));
     const documents = join(root, 'Documents');
@@ -4084,6 +4489,9 @@ describe('git clone target reservations', () => {
     }
   });
 
+  // 【補足】予約ルートの祖先が「リンク先がまだ存在しない（dangling）」シンボリックリンクで、
+  // clone 先がそのリンク先そのものである場合も拒否する。clone で target を作ると、
+  // リンクが有効になり予約ルートの祖先になってしまうため。
   it('rejects a clone target reached through a dangling reserved-root symlink', async () => {
     const root = await mkdtemp(join(REAL_DIR, 'qwen-clone-dangling-'));
     const target = join(root, 'missing-documents');
@@ -4113,6 +4521,9 @@ describe('git clone target reservations', () => {
     }
   });
 
+  // 【補足】相対パスの dangling リンク（'../documents-storage'）は、論理パス（logical-home 経由）ではなく
+  // リンクが実際に置かれている物理的な親ディレクトリ（storage/user）を基準に解決する必要がある。
+  // 正しく解決すれば storage/documents-storage が予約ルートの祖先と分かり、拒否できることを検証する。
   it('resolves a relative dangling symlink from its physical parent', async () => {
     const root = await mkdtemp(join(REAL_DIR, 'qwen-clone-relative-link-'));
     const storage = join(root, 'storage');
@@ -4151,6 +4562,8 @@ describe('git clone target reservations', () => {
     }
   });
 
+  // 【補足】逆方向: 実行中の clone 先の内側に Live ランタイムを公開しようとすると、
+  // publishOwnedRuntime がランタイム生成前に入れ子として拒否することを検証する。
   it('keeps the Live runtime outside an active clone target', async () => {
     const root = await mkdtemp(join(REAL_DIR, 'qwen-live-clone-'));
     const target = join(root, 'Qwen Code');
@@ -4194,6 +4607,7 @@ describe('git clone target reservations', () => {
     }
   });
 
+  // 【補足】git 形式のリクエストに許可されていないフィールド（persist）があれば 400。
   it('rejects extra fields on a git clone request', async () => {
     const { app } = createApp({
       workspaceGitCloner: createWorkspaceGitCloner({ runner: blockingRunner }),
@@ -4208,6 +4622,8 @@ describe('git clone target reservations', () => {
     expect(res.body.code).toBe('invalid_workspace_request');
   });
 
+  // 【補足】スクラッチルート配下（scratch-* 形式の名前でも）への clone は 409 scratch_root_conflict。
+  // スクラッチ領域はデーモンが管理するため、clone ジョブには使わせない。
   it('rejects a clone target inside the managed scratch root', async () => {
     const parent = await mkdtemp(join(REAL_DIR, 'qwen-clone-scratch-'));
     const scratchRoot = prepareManagedScratchRoot(join(parent, 'root'), []);
@@ -4236,6 +4652,7 @@ describe('git clone target reservations', () => {
     }
   });
 
+  // 【補足】既存ワークスペースと同じパスへの clone も重なり（409 target_nested）として拒否する。
   it('rejects a clone target equal to a registered workspace', async () => {
     const root = await mkdtemp(join(REAL_DIR, 'qwen-clone-equal-'));
     const target = join(root, 'workspace');
@@ -4262,6 +4679,8 @@ describe('git clone target reservations', () => {
     }
   });
 
+  // 【補足】clone 実行中の target 配下に（何らかの経緯で）登録済みのワークスペースがあっても、
+  // それを永続化（昇格）することは 409 workspace_nested で拒否する。
   it('rejects persisting an existing workspace under an active clone target', async () => {
     const root = await mkdtemp(join(REAL_DIR, 'qwen-clone-promotion-'));
     const outer = join(root, 'outer');

@@ -47,7 +47,6 @@ const MAX_EXCLUDE_REFS = 256;
 
 // 【補足】fetchGitLog の結果をレスポンス JSON に変換する。null（リポジトリでない等）なら available: false。
 // hasMore は次ページがあるか（skip を増やして再取得できるか）を示す。
-
 function buildLogList(
   workspaceCwd: string,
   result: GitLogResult | null,

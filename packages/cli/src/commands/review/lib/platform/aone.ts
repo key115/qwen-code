@@ -971,8 +971,10 @@ export const aoneReader: ReviewPlatformReader = {
     };
   },
 
-  // 【補足】getCurrentUser は recoverLedger（台帳の復元）などで「自分の投稿か」を判定するために使われる【推測】。
-  // 例外を投げずに必ず文字列を返すのがこのインターフェースの約束。
+  // 【補足】呼び出し元は commands/review/pr-context.ts（台帳マーカーやコメントがあるときだけ呼び、
+  // 結果を recoverLedger などの「自分の投稿か」の判定に使う）。types.ts のインターフェースは照会失敗時の例外を
+  // 許しているが、この Aone 実装はすべての例外を捕捉して空文字列を返す。pr-context は空文字列も例外と同じく
+  // 「アカウント不明」として扱うので、結果として同じ安全側の扱いになる。
   getCurrentUser(): string {
     // The seam contract: '' on the empty-output shapes, never an untagged
     // throw or a non-string leak. A literal `null` payload PARSES (the

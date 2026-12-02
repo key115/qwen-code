@@ -164,8 +164,9 @@ function findLastSuccessfulCompressionIndex(history: HistoryItem[]): number {
  * 2. API 履歴の先頭にある起動時コンテキスト（環境情報等）の件数を数え、検索開始位置にする
  * 3. 対象の識別子（promptId ?? rewindId）が保持領域内で他のターンと重複していれば曖昧なので -1
  * 4. findApiHistoryPromptIndex() で API 履歴中の該当プロンプトの位置を求め、それを「残す件数」として返す
- * 【注意: 実装との差異】旧形式ターンの「ソースレコードへのリンク」を辿る処理はこの関数内には無く、
- * 識別子を持たないターンは一律 -1 になる。
+ * 【補足】旧形式のターン（promptId が無い）は rewindId（元レコードへのリンク。ui/types.ts の
+ * HistoryItemUser を参照）で解決する。どちらも無いターンは、位置（何番目のユーザー発言か）での
+ * 対応付けにはフォールバックせず一律 -1 になる。
  *
  * @param uiHistory The full UI history array（UI 履歴の配列全体）
  * @param targetUserItemId The ID of the user HistoryItem to rewind to（巻き戻し先となるユーザー HistoryItem の ID）

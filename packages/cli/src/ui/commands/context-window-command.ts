@@ -13,7 +13,7 @@ import { CommandKind, type SlashCommand } from './types.js';
 // 上書き値をモデルごとの設定（settings の model.preferences.<modelKey>.contextWindow）に保存する。
 // `default` を指定すると上書きを解除する（undefined を保存）。値はモデル本来の上限
 // （Config.getModelPreferenceContextLimit()）を超えられない。保存処理は config/model-preferences.ts。
-// 小さめのウィンドウにすると自動圧縮が早めに走り、コストや遅延を抑えられる。
+// 小さめのウィンドウにすると自動圧縮が早めに走り、コストや遅延を抑えられる【推測】。
 // services/BuiltinCommandLoader.ts で登録される。
 
 export const contextWindowCommand: SlashCommand = {

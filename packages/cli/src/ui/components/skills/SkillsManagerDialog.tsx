@@ -843,6 +843,11 @@ export function SkillsManagerDialog({
               // スコープ識別子（System / User / SystemDefaults）は翻訳しない技術ラベルのままにする。
               // 設定ファイルのスコープを名前で指しており、完全一致させることで
               // ユーザーが原因の項目を探しやすくなる。
+              //
+              // 【補足】下の JSX 内コメント（Appended outside the template ...）の訳:
+              // 由来ラベルはテンプレートに埋め込まず外側で連結している。由来は `skillOriginLabel` 内で
+              // 翻訳済みなので新しい翻訳文字列が不要で、ロック理由の位置も変わらない。
+              // 行内の他の列と同様に幅を制限している。
               const scopeName = higher.lockedIn(s) ?? t('higher scope');
               return (
                 <Text key={s.name} dimColor wrap="truncate">
@@ -859,10 +864,7 @@ export function SkillsManagerDialog({
                   {/* Appended outside the template rather than interpolated: the
                     origin is already translated inside `skillOriginLabel`, so
                     this costs no new string and the locked reason keeps its
-                    place. Bounded like every other column on the row.
-                    （訳: テンプレートに埋め込まず外側で連結している。由来ラベルは
-                    `skillOriginLabel` 内で翻訳済みなので新しい翻訳文字列が不要で、
-                    ロック理由の位置も変わらない。行内の他の列と同様に幅を制限している。） */}
+                    place. Bounded like every other column on the row. */}
                   {`  ${truncateToWidth(skillOriginLabel(s), LOCKED_ORIGIN_COLUMN)}`}
                 </Text>
               );

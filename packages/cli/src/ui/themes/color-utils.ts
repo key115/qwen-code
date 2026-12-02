@@ -171,7 +171,8 @@ const debugLogger = createDebugLogger('COLOR_UTILS');
 // 【補足】Set は Java の HashSet に相当し、has() で O(1) の存在確認ができる。
 // 【注意: 実装との差異】Ink（v7）は色名を chalk のメソッド名（'blueBright' のようなキャメルケース）として
 // 判定するため、ここに小文字で登録された 'bluebright' などの *bright 系は、resolveColor() がそのまま返しても
-// Ink の <Text color> では色が付かない可能性がある【推測】（node_modules/ink/build/colorize.js の判定より）。
+// Ink の <Text color> では色が付かない（node_modules/ink/build/colorize.js は `color in chalk` で判定し、
+// どの形式にも当たらなければ無着色の文字列を返すため）。
 export const INK_SUPPORTED_NAMES = new Set([
   'black',
   'red',

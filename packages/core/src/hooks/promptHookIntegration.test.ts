@@ -14,7 +14,15 @@ import type {
 } from './types.js';
 import type { Config } from '../config/config.js';
 
-/** An assistant reply from the LLM carrying `text` as its only part. */
+// 【補足】このファイルの役割: プロンプトフック（type: 'prompt'）を HookRunner（hookRunner.ts）経由で
+// 実行する結合テスト。プロンプトフックは設定されたプロンプトの $ARGUMENTS にフック入力 JSON を埋め込んで
+// LLM に送り、LLM が返す {"ok": boolean, "reason"?: string} で許可/ブロックを判定する仕組み
+// （本体は promptHookRunner.ts の PromptHookRunner）。
+// LLM 呼び出しは Config.getContentGenerator().generateContent をモックして置き換えており、実際の API 通信はしない。
+// PromptHookRunner 単体のテストは promptHookRunner.test.ts にある。
+
+/** An assistant reply from the LLM carrying `text` as its only part. （`text` を唯一のパートとして持つ LLM のアシスタント応答） */
+// 【補足】Gemini 形式の GenerateContentResponse（candidates[].content.parts[].text）を模した最小オブジェクト。
 const llmReply = (text: string) => ({
   candidates: [{ content: { parts: [{ text }], role: 'assistant' } }],
 });
@@ -22,12 +30,20 @@ const llmReply = (text: string) => ({
 /**
  * Integration tests for Prompt Hook functionality
  * These tests verify the full hook execution pipeline with prompt hooks
+ *
+ * 日本語
+ * プロンプトフック機能の結合テスト。
+ * プロンプトフックを使ったフック実行パイプライン全体を検証する。
  */
 describe('Prompt Hook Integration', () => {
   let hookRunner: HookRunner;
   let mockConfig: Config;
   let mockGenerateContent: ReturnType<typeof vi.fn>;
 
+  // 【補足】Config はプロンプトフックが参照するメソッドだけを持つスタブ。
+  // フックで model を指定した場合は getBaseLlmClient().resolveForModel() で別モデルのジェネレーターを
+  // 解決するため、そちらも同じ mockGenerateContent を返すようにしている。
+  // `new HookRunner(undefined, mockConfig)` の第 1 引数は HTTP フックの許可 URL（ここでは未使用）。
   beforeEach(() => {
     vi.clearAllMocks();
 
@@ -90,7 +106,7 @@ describe('Prompt Hook Integration', () => {
     ...overrides,
   });
 
-  /** Runs `hookConfig` for a PreToolUse of `toolName` with `toolInput`. */
+  /** Runs `hookConfig` for a PreToolUse of `toolName` with `toolInput`. （`toolName` と `toolInput` の PreToolUse について `hookConfig` を実行する） */
   const runPreToolUse = (
     hookConfig: PromptHookConfig,
     toolName: string,
@@ -103,7 +119,10 @@ describe('Prompt Hook Integration', () => {
       createPreToolUseInput(toolName, toolInput),
     );
 
+  // 【補足】HookRunner.executeHook() がプロンプトフックを正しく PromptHookRunner に振り分け、
+  // LLM の応答（ok / reason）を許可・ブロック・エラーへ変換することを検証する群。
   describe('HookRunner with Prompt Hook', () => {
+    // 【補足】LLM が {"ok": true} を返すと decision: 'allow' の成功結果になることを検証。
     it('should execute prompt hook for PreToolUse event', async () => {
       mockGenerateContent.mockResolvedValue(llmReply('{"ok": true}'));
 
@@ -120,6 +139,8 @@ describe('Prompt Hook Integration', () => {
       expect(result.output?.decision).toBe('allow');
     });
 
+    // 【補足】LLM が {"ok": false, "reason": ...} を返すとブロック（outcome: 'blocking'）となり、
+    // reason がそのままフック出力に入ることを検証。
     it('should block dangerous Bash command via prompt hook', async () => {
       mockGenerateContent.mockResolvedValue(
         llmReply('{"ok": false, "reason": "rm -rf is a dangerous command"}'),
@@ -139,6 +160,7 @@ describe('Prompt Hook Integration', () => {
       expect(result.output?.reason).toBe('rm -rf is a dangerous command');
     });
 
+    // 【補足】フック設定で model を指定すると、そのモデル名で generateContent が呼ばれることを検証。
     it('should use custom model when specified', async () => {
       mockGenerateContent.mockResolvedValue(llmReply('{"ok": true}'));
 
@@ -162,10 +184,13 @@ describe('Prompt Hook Integration', () => {
       );
 
       // Fail-open: invalid response defaults to allow
+      // フェイルオープン（fail-open）: 不正な応答は既定で許可扱いになる
+      // 【補足】LLM が JSON 以外を返しても操作を止めない設計。誤動作でユーザーの作業を妨げないことを優先している。
       expect(result.success).toBe(true);
       expect(result.output?.decision).toBe('allow');
     });
 
+    // 【補足】LLM API 呼び出しが例外（例: レート制限）で失敗しても、実行を止めない非ブロッキングエラーになることを検証。
     it('should handle LLM API errors gracefully', async () => {
       mockGenerateContent.mockRejectedValue(new Error('API rate limit'));
 
@@ -176,12 +201,16 @@ describe('Prompt Hook Integration', () => {
       );
 
       // Errors are non-blocking (fail-open)
+      // エラーは非ブロッキング（フェイルオープン）
+      // 【補足】success は false だが outcome は non_blocking_error で continue: true のため、操作自体は続行される。
       expect(result.success).toBe(false);
       expect(result.outcome).toBe('non_blocking_error');
       expect(result.output?.continue).toBe(true);
     });
   });
 
+  // 【補足】設定ファイルのフック定義（matcher + hooks 配列）に含まれるプロンプトフックが実行できることを検証。
+  // describe 名は HookSystem だが、実際には HookSystem を介さず HookRunner で定義内のフックを直接実行している。
   describe('HookSystem with Prompt Hooks', () => {
     it('should process hook definitions with prompt hooks', async () => {
       mockGenerateContent.mockResolvedValue(
@@ -193,6 +222,7 @@ describe('Prompt Hook Integration', () => {
       };
 
       // The hook runner handles prompt hook definitions directly.
+      // フックランナーがプロンプトフックの定義を直接処理する。
       const result = await runPreToolUse(
         hookDefinition.hooks[0] as PromptHookConfig,
         'Bash',
@@ -205,6 +235,8 @@ describe('Prompt Hook Integration', () => {
   });
 
   describe('Hook Configuration Validation', () => {
+    // 【補足】Config 無しで生成した HookRunner ではプロンプトフック（LLM 呼び出しに Config が必要）を実行できず、
+    // 例外を投げる代わりにエラー結果を返すことを検証。
     it('should return error result when Config not provided for prompt hooks', async () => {
       const result = await runPreToolUse(
         createPromptHookConfig('Check: $ARGUMENTS'),
@@ -214,12 +246,15 @@ describe('Prompt Hook Integration', () => {
       );
 
       // Should return error result instead of throwing
+      // 例外を投げるのではなくエラー結果を返すべき
       expect(result.success).toBe(false);
       expect(result.error?.message).toContain('Prompt hook requires Config');
     });
   });
 
   describe('$ARGUMENTS Placeholder', () => {
+    // 【補足】プロンプト中の $ARGUMENTS がフック入力 JSON（tool_name / tool_input などを含む）に置換されて
+    // LLM へ送られ、置換後のプロンプトに $ARGUMENTS が残っていないことを検証。
     it('should properly substitute tool input in prompt', async () => {
       mockGenerateContent.mockResolvedValue(llmReply('{"ok": true}'));
 
@@ -235,6 +270,7 @@ describe('Prompt Hook Integration', () => {
       const promptText = callArg.contents?.[0]?.parts?.[0]?.text as string;
 
       // Verify tool info was injected into prompt
+      // ツール情報がプロンプトへ埋め込まれたことを確認する
       expect(promptText).toContain('Bash');
       expect(promptText).toContain('git status');
       expect(promptText).toContain('tool_name');
@@ -243,6 +279,8 @@ describe('Prompt Hook Integration', () => {
   });
 
   describe('Timeout Handling', () => {
+    // 【補足】LLM 応答が遅い（5 秒）場合、フックのタイムアウト（0.1 秒）で打ち切られ outcome: 'timeout' になることを検証。
+    // 実タイマーを使うため、テスト自体のタイムアウトは第 3 引数で 10 秒に延ばしている。
     it('should report a timeout when LLM is slow', async () => {
       mockGenerateContent.mockImplementation(
         () =>
@@ -263,7 +301,7 @@ describe('Prompt Hook Integration', () => {
 
       const result = await runPreToolUse(
         createPromptHookConfig('Check: $ARGUMENTS', {
-          timeout: 0.1, // 100ms timeout
+          timeout: 0.1, // 100ms timeout （100ms のタイムアウト）
         }),
         'Bash',
         { command: 'ls' },

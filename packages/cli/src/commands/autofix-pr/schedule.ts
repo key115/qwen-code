@@ -102,7 +102,8 @@ export function scheduledTask(
     );
   }
   const repo = `${state.owner}/${state.repo}`;
-  // 【補足】60 分間隔だけは `*/60` が cron として不正（分フィールドは 0〜59）なので毎時 0 分にする。
+  // 【補足】60 分間隔だけは `*/60` ではなく毎時 0 分の `0 * * * *` にする。分フィールドは 0〜59 なので
+  // `*/60` も結果的に 0 分だけに一致するが、【推測】刻み幅が範囲を超える式を避けて意図を明確にするため。
   // gate 内の `${QWEN_CODE_CLI:-qwen}` はシェル変数展開（未設定なら qwen）で、TS のテンプレートリテラルとして
   // 展開されないよう `\$` でエスケープしている。
   return {
@@ -221,7 +222,7 @@ export function runSchedule(
     // confirmed for one round at a time (`--once` / `--audit` / one-shot
     // `--in-place`), never for a watch; a state that does not say the author
     // can push is no permission either.
-    // 利用者の認証情報が利用できる状態で他者のコードを実行する許可は、--once、--audit、1回限りの --in-place のいずれも1周期ごとに確認し、継続監視には持ち越さない。
+    // 利用者の認証情報に手が届く状態で他者のコードを実行することは、1周期ずつ確認する形（--once / --audit / 1回限りの --in-place）でだけ認め、継続監視では認めない。
     // 作成者がプッシュできると状態に明記されていない場合も、許可があるとは判断しない。
     if (state.authorCanPush !== true) {
       const hint = state.inPlace

@@ -12,9 +12,9 @@
 // only to review or verify what changed. Filters decide which pull requests
 // are events; the cursor follows every one, so changing a filter later does
 // not replay history.
-// qwen review watch-repo は、スケジュール済みタスクの実行条件を調べるレビュー用コマンドである（docs/design/2026-10-21-scheduled-task-gate.md）。
+// qwen review watch-repo は、スケジュール済みタスクのゲート（gate、起動するかどうかの判定）の裏で動く、レビュアー用のプローブ（probe）である（docs/design/2026-10-21-scheduled-task-gate.md）。
 // 1 つのリポジトリのオープンな PR を読み、前回のカーソルと先端を比較し、新しく開いた PR、プッシュされた PR、レビュー可能になった PR を出力する。
-// 該当がなければ出力せず、変更のレビューや検証が必要なときだけセッションを起こす。
+// 該当がなければ何も出力しないので、セッションは変化をレビュー・検証する必要があるときだけ起こされる。
 // フィルターは通知対象を選ぶが、カーソルはすべての PR を記録するため、後からフィルターを変えても過去の変化は再通知されない。
 
 import type { CommandModule } from 'yargs';
@@ -359,7 +359,7 @@ export interface WatchRepoArgs extends WatchRepoFilters {
 }
 
 // 【補足】コマンド本体。同期関数で、gh CLI の呼び出し（./lib/gh.ts の gh()）も同期実行。
-// 引数不正は TypeError、リポジトリ未検出は Error を投げ、yargs 経由でエラー終了になる。
+// 引数不正は TypeError、リポジトリ未検出は Error を投げ、例外はそのまま呼び出し元（yargs のハンドラー実行）へ伝播する。
 export function runWatchRepo(args: WatchRepoArgs): void {
   if (!isOwnerRepo(args.repo)) {
     throw new TypeError(`--repo must be <owner>/<repo>, got ${args.repo}`);
@@ -373,7 +373,7 @@ export function runWatchRepo(args: WatchRepoArgs): void {
   // Validates the flag (a blank one is refused, not read as no host) and
   // the resolved host before it becomes part of a path.
   // フラグと解決済みのホスト名をパスに組み込む前に検証する。
-  // 空白だけのフラグをホスト指定なしとして扱わず拒否する。
+  // 空白文字だけのフラグは「ホスト指定なし」と解釈せず拒否する。
   setGhHost(args.host);
   const host = resolveGhHost(args.host) ?? 'github.com';
   setGhHost(host);

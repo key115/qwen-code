@@ -10,7 +10,8 @@
 // - ステップ: protocol → wireApi → baseUrl → apiKey → models → advancedConfig → review（表示有無はプロバイダー定義次第）。
 // - models ステップでは、対応プロバイダーなら discoverProviderModels()（packages/core/src/providers/model-discovery.ts）で
 //   プロバイダーの /models API からモデル一覧を取得し、チェックボックス形式で選ばせる。
-// - formatModelOptionLabel などの一部ヘルパーは export され、テストや他の UI からも使われる。
+// - formatModelOptionLabel / modelOptionSearchText / MAX_MODELS_TO_SHOW などは export され、OpenTUI 版の
+//   packages/cli/src/ui/opentui/dialogs-auth.tsx からも使われる。
 import type React from 'react';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Box, Text } from 'ink';
@@ -226,8 +227,8 @@ export interface ModelOption {
 type ModelRecommendationSource = 'provider' | 'fallback';
 
 // 【補足】モデル一覧の 1 行の表示文字列を作る。
-// 例: 'qwen3-coder-plus            1,000,000 tokens, thinking, text/image'
-// （ID を 28 桁に揃え、コンテキスト長・thinking 対応・対応入力形式を続ける）
+// 例: 'qwen3-coder-plus' + 空白（28 桁まで埋める）+ ' 1,000,000 tokens, thinking, text/image'
+// （ID を 28 桁に揃え、半角空白 1 つの後にコンテキスト長・thinking 対応・対応入力形式を続ける）
 export function formatModelOptionLabel(model: ModelSpec): string {
   const details: string[] = [];
   if (model.contextWindowSize) {
@@ -402,7 +403,7 @@ function ModelIdsStep({
       modelOptionSearchText(item).includes(normalizedQuery),
     );
   }, [modelOptions, modelSearchQuery]);
-  // 【補足】一覧のスクロール位置。フォーカス行が表示範囲（MAX_MODELS_TO_SHOW 行）の最下段に来るように計算し、
+  // 【補足】一覧のスクロール位置。フォーカス行が表示範囲（MAX_MODELS_TO_SHOW 行）を超えたら最下段に来るように計算し、
   // 0 〜（件数 − 表示行数）の範囲に収める。入力欄にフォーカスがある間は先頭から表示する。
   const recommendedScrollOffset =
     focusedModelIndex < 0
@@ -486,7 +487,7 @@ function ModelIdsStep({
 
   // 【補足】一覧にフォーカスがあるときだけ有効なキー操作（入力欄にフォーカスがある間は各 TextInput が
   // onUp / onDown / onTab で処理する）。Tab: 自由入力欄へ、↑: 上の行（先頭なら検索欄へ）、↓: 下の行、
-  // Space: チェック反転（key.sequence === ' ' は端末によって name が付かない場合への対策）、Enter: 送信。
+  // Space: チェック反転（key.sequence === ' ' も見ているのは【推測】name が 'space' にならない入力経路への対策）、Enter: 送信。
   useKeypress(
     (key) => {
       if (focusedModelIndex < 0) {
@@ -767,8 +768,8 @@ function DiscoveringModelIdsStep({
 // ---------------------------------------------------------------------------
 // ステップ: 高度な設定
 
-// 【補足】thinking・マルチモーダル入力・コンテキストウィンドウ長を設定する画面（表示のみ。キー操作は下の
-// ProviderSetupSteps 本体の useKeypress が処理する）。行番号は useProviderSetupFlow.ts の advancedOptionCount /
+// 【補足】thinking・マルチモーダル入力・コンテキストウィンドウ長を設定する画面。フォーカス移動・チェック反転・Enter は
+// 下の ProviderSetupSteps 本体の useKeypress が処理し、この画面自身はコンテキストウィンドウ欄の TextInput だけが入力を受ける。行番号は useProviderSetupFlow.ts の advancedOptionCount /
 // toggleFocusedAdvancedOption と対応している。
 function AdvancedConfigStep({
   flow,

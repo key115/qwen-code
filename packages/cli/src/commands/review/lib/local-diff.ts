@@ -44,7 +44,8 @@
 // - 主な呼び出し元: ../capture-local.ts の captureLocalDiff({ file, includeUntracked }) 呼び出し。
 // - 戻り値 LocalDiffCapture には差分本体に加え、レビューできなかったファイル（skipped）と理由を必ず含め、
 //   「見ていないのにレビュー済みと扱う」ことを防ぐ。
-// - git の呼び出しは ./git.js のラッパー経由で、すべて `-C <repoRoot>` を付けてリポジトリルート基準で実行する。
+// - git の呼び出しは ./git.js のラッパー経由。最初の `rev-parse --show-toplevel` と `refExists('HEAD')` 以外は
+//   `-C <repoRoot>` を付けてリポジトリルート基準で実行する。
 
 import { lstatSync, statSync, type Stats } from 'node:fs';
 import { join, sep } from 'node:path';
@@ -430,7 +431,8 @@ function listUntracked(
  * 追跡済みファイルに対して `git diff HEAD --no-relative` が書くものと一致する。そうしないと、
  * サブディレクトリから開始した取得では追跡済みファイルはルート基準、未追跡ファイルはカレントディレクトリ基準で
  * 名前が付き、1 つのディレクトリツリーに 2 つの名前ができて、アンカーが一致しなくなる。
- * 【補足】gitRawTolerateDiff は「差分あり」を示す終了コード 1 を失敗扱いしない git 呼び出し（./git.ts）。
+ * 【補足】gitRawTolerateDiff は「差分あり」を示す終了コード 1 を、標準出力が空でない場合に限り失敗扱いしない
+ * git 呼び出し（./git.ts）。出力なしの終了コード 1 は例外のままで、呼び出し側が未レビューとして記録する。
  */
 function diffUntracked(repoRoot: string, path: string): Buffer {
   return gitRawTolerateDiff(

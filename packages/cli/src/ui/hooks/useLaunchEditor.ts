@@ -3,7 +3,7 @@
 // エディタ起動中は Ink の raw モードを解除し、プログラム状態（utils/program-status.ts が端末へ送る OSC 7501 の状態通知）を取り下げて
 // 端末をエディタに明け渡し、終了後に元へ戻す。spawnSync（同期実行）なので、エディタ終了まで Node のイベントループは止まる。
 // 主な呼び出し元: ui/components/messages/ToolConfirmationMessage.tsx（ツール実行前の内容編集）、
-// ui/components/SkillReviewDialog.tsx、ui/components/subagents/ 配下のサブエージェント作成・編集画面。
+// ui/components/SkillReviewDialog.tsx、ui/components/MemoryDialog.tsx、ui/components/subagents/ 配下のサブエージェント作成・編集画面。
 import { useCallback } from 'react';
 import { useStdin } from 'ink';
 import type { EditorType } from '@qwen-code/qwen-code-core/utils/editor.js';

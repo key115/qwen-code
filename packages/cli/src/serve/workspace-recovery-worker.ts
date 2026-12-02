@@ -8,7 +8,7 @@
 // ワークスペースの「リカバリーバンドル」（ワークスペースのファイル・ファイル履歴・セッションのジャーナル等の
 // 検証済みスナップショット）を作成（capture）または検証（verify）するために起動する子プロセスの本体。
 // - 起動経路: Java 側の adapters/.../workspace/LocalRecoveryWorker.java が
-//   `node <cli> --workspace-recovery-worker` を実行し、packages/cli/src/cli.ts が
+//   `node <cli> --workspace-recovery-worker` を実行し、packages/cli/index.ts（または packages/cli/src/cli.ts）が
 //   runWorkspaceRecoveryWorker() を呼ぶ。
 // - 通信: 標準入出力上の 1 行 1 JSON の RPC（このワーカーが要求を出し、親（Java）が応答する逆向き RPC）。
 //   メソッド例: context / sessions / transaction / resource / asset / assetLookup / assetPage /
@@ -376,6 +376,7 @@ function sessionIO(
 //      sessions.ndjson を書き出す（verify 時は内容のハッシュ・件数をマニフェストと照合）。
 //   5. セッション集合のダイジェスト・件数が親の期待値と一致するか確認。
 //   6. capture 時は元ファイルを再確認（recheck）し、作業中に変化していないこと（source_drift でないこと）を確かめる。
+//      移行時は移行元・移行先ツリーを verifyMigrationTree で検証し、ファイル履歴も再確認する。
 //   7. census() でバンドル内の全エントリが記録済み asset と一致するか数え上げ、assets.ndjson を書き出す/照合する。
 //   8. capture 時はマニフェストを書き出し、最後に `finish` を RPC して結果を返す。
 // 元ワークスペースが作業中に変わった（source_drift）等の場合、capture 中なら `invalidate` を通知してから再送出する。
@@ -442,7 +443,8 @@ export async function runRecoveryWorker(rpc: RecoveryRpc): Promise<unknown> {
     const sourceHash = createHash('sha256');
     let sessionCount = 0;
     // 【補足】セッションを 1 件ずつ検証しながら、sessions.ndjson の 1 行（sourceJson + 改行）を生成するジェネレーター。
-    // capture では publish() がこれを消費してファイルに書き、verify では長さを数えるだけに使う。
+    // capture では publish() がこれを消費してファイルに書き、verify ではバイト数と件数を数えてマニフェストの索引と照合する
+    // （verifyRecoverySession による検証と sessionComplete の通知はどちらのモードでも行われる）。
     const sessionChunks = async function* () {
       for await (const row of sources(rpc)) {
         if (context.mode === 'capture')
@@ -597,7 +599,7 @@ export async function runRecoveryWorker(rpc: RecoveryRpc): Promise<unknown> {
   }
 }
 
-// 【補足】`--workspace-recovery-worker` のエントリポイント（packages/cli/src/cli.ts から呼ばれる）。
+// 【補足】`--workspace-recovery-worker` のエントリポイント（packages/cli/index.ts と packages/cli/src/cli.ts から呼ばれる）。
 // 失敗時はエラーメッセージがそのままコード形式（/^[a-z0-9_]{1,64}$/）ならそれを、
 // OS エラー（errno コード付き）なら bundle_io_failed、それ以外なら protocol_validation_failed を
 // `failure` RPC で親へ通知し、標準エラーに詳細を出して終了コードを 1 にする。

@@ -10,7 +10,7 @@
 // - resolveMaxRegisteredWorkspaces: run-qwen-serve.ts / server.ts / workspace-registration-store.ts で使用。
 // - MAX_REGISTERED_WORKSPACES: daemon-status.ts や routes/workspace-management.ts でも参照される。
 // 重複指定や入れ子（あるワークスペースが別のワークスペースの配下にある）指定は、
-// ファイル監視やセッション管理が衝突するため起動時にエラーにする。
+// 起動時にエラーにする（【推測】同じディレクトリをファイル監視やセッション管理が二重に扱わないようにするため）。
 
 import { canonicalizeWorkspace } from '@qwen-code/acp-bridge/workspacePaths';
 import { isWithinRoot } from '../config/path-comparison.js';
@@ -117,7 +117,7 @@ function isNestedWorkspace(parent: string, child: string): boolean {
 
 // 【補足】正規化（canonicalizeWorkspace: 絶対パス化・シンボリックリンク解決など）したパスで
 // 重複と入れ子を検査する。正規化自体が例外を投げた場合はここでは判定せず、
-// 後続の起動処理側のエラーに任せる（catch して return）。入れ子判定は全ペアの総当たり（O(n^2)、n は最大 256）。
+// 後続の起動処理側のエラーに任せる（catch して return）。入れ子判定は全ペアの総当たり（O(n^2)）。
 function rejectDuplicateOrNestedWorkspaceInputs(
   workspaces: readonly string[],
 ): void {

@@ -518,7 +518,7 @@ function checkImageFormatsSupport(parts: PartListUnion): {
   };
 }
 
-// 【補足】1 回のストリーム処理の結果。完了 / ユーザーによるキャンセル / エラー。
+// 【補足】1 回のストリーム処理がどう終わったかを表す状態（下の StreamProcessingResult.status）。完了 / ユーザーによるキャンセル / エラー。
 // TypeScript の enum は数値列挙（Completed=0...）で、Java の enum と違いメソッドは持てない。
 enum StreamProcessingStatus {
   Completed,
@@ -1759,8 +1759,9 @@ export const useLlmStream = (
   // 上書きがターン途中でユーザーの明示的な選択を潰してはならないので、次のユーザーターンまでこれが優先される。）
   const inlineModelOverrideActiveRef = useRef<boolean>(false);
   // 【補足】ツール結果を受けて「ターン全体用のモデル」（例: 画像を扱えるビジョンモデル）へ切り替えてよいか。
-  // インライン上書き中は不可。【推測】末尾が '\0' の上書き値はターン全体用モデルの印で、別のモデルへの
-  // 再切替を防ぐために使われている。
+  // インライン上書き中は不可。末尾が '\0' の上書き値はターン全体用モデルの印（packages/core/src/services/
+  // visionBridge/vision-bridge-service.ts の getFullTurnVisionModelSelector() が付与）で、既にその印付きの
+  // 上書きがある間は、同じモデル以外への再切替を許さない。
   const canUseToolResultFullTurnModel = useCallback((model: string) => {
     const current = modelOverrideRef.current;
     return (
@@ -3373,7 +3374,7 @@ export const useLlmStream = (
         if (pendingAssistantItemsRef.current.length > 0) {
           // Keep fold identity across retries, new turns, and the history commit.
           // （リトライ、新しいターン、履歴への確定をまたいでも折りたたみの同一性を保つ。
-          // 【補足】履歴中の最小 ID より小さい値を採番するので ID が衝突しない。）
+          // 【補足】履歴中の思考項目が持つ最小の thoughtGroupId より 1 小さい負の値を採番するので、既存のグループ ID と衝突しない。）
           for (const item of historyRef.current) {
             if (
               (item.type === 'gemini_thought' ||
@@ -5889,8 +5890,10 @@ export const useLlmStream = (
             }
           }
 
-          // 【補足】workflowModeEligible: ワークフローモード（入力中のキーワードで起動する定型手順）の対象となる
+          // 【補足】workflowModeEligible: ワークフローのキーワード判定（入力中の「workflow」等のキーワードを見て
+          // Workflow ツールの利用を促す。packages/core/src/core/workflow-intent.ts）の対象となる
           // 「人が直接入力した通常プロンプト」か。Mod プロンプト・/btw・シェル・スラッシュコマンド等は対象外。
+          // 対象なら humanInput として入力テキストを core へ渡す。
           const workflowSessionId = config.getSessionId();
           const workflowModeEligible =
             submitType === SendMessageType.UserQuery &&
@@ -6972,7 +6975,8 @@ export const useLlmStream = (
     async (newApprovalMode: ApprovalMode) => {
       // 【補足】handleApprovalModeChange: 承認モード（権限管理）の切り替え時に呼ばれる。
       // YOLO（全自動承認）/ AUTO_EDIT（編集系のみ自動承認）に切り替えたら、承認待ちのツールを順に承認する。
-      // ただし hideAlwaysAllow（常時許可を出せない危険な操作）のものは自動承認しない。
+      // ただし hideAlwaysAllow が true のもの（「常に許可」を出せない、人による確認が必須の操作。
+      // 例: packages/core/src/permissions/autoMode.ts の規則ベースの保護）は自動承認しない。
       // Auto-approve pending tool calls when switching to auto-approval modes
       // （自動承認モードに切り替えたとき、承認待ちのツール呼び出しを自動承認する）
       if (

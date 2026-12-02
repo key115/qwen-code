@@ -478,8 +478,7 @@ function classifyToken(token: string): ReviewTarget | 'invalid-url' | null {
   // integer test only — callers keep the original spelling in extraTokens
   // and warning text, and path-shaped tokens are untouched (review R2-4
   // on #15998).
-  // 文末の句読点が付いていても、例えば「有更新了，重新评审 6711。
-  // 」の 6711 はPR番号。
+  // 文末の句読点が付いていても PR 番号はPR番号である（例: 「有更新了，重新评审 6711。」の 6711）。
   // 整数判定のためだけに句読点を正規化する。
   // extraTokens と警告には入力時の綴りを残し、パス形式のトークンには手を加えない（#15998 の R2-4）。
   const integerForm = token.replace(/[.,，。!！?？;；、]+$/, '');
@@ -956,8 +955,9 @@ export function parseReviewArgs(
   // falls back to the local diff nothing contradicted.
   // フラグの無効値は、そのトークンが何を表せるかで扱いを決める。
   // 数字だけやPR URL のような値は対象候補に残す。
-  // /review --effort 6711 はフラグを誤った6711番のレビューと読めるので、さらに --severity-floor blocker が混ざってもどのコードを確認するかを変えない。
-  // ファイルらしい値を残すのは、それしか候補がない場合だけ。
+  // /review --effort 6711 は、フラグを書き誤ったまま6711番のPRをレビューしようとしていると読める。
+  // 無関係な2つ目の誤記（--severity-floor blocker --effort 6711）が加わっても、どのコードをレビューするかは変わってはならない。
+  // ファイルらしい値を残すのは、それが唯一の候補の場合だけ（例: /review --severity-floor criticl）。
   // 別の候補の隣の blocker のような列挙値の誤記を架空のパスとして調べず、誤記が二つでも一方を対象に決めない。
   // フラグの外で明示されたトークンは常に優先し、その場合フラグの無効値はすべて誤記となる。
   // 救済できるPRも一意でなければならない。
@@ -1670,7 +1670,7 @@ function readLastReviewEffort(path: string): ReviewEffort | undefined {
 
 // 【補足】明示された作業量を保存する。ディレクトリは 0o700、ファイルは 0o600（所有者のみ読み書き）で作り、
 // atomicWriteFileSync（packages/core の一時ファイル + rename による原子的書き込み）を使う。
-// noFollow: true は、保存先がシンボリックリンクでもリンク先をたどらず、リンク自体を置き換える指定（atomicFileWrite.ts 参照）。
+// noFollow: true は、保存先がシンボリックリンクでもリンク先をたどらず、リンク自体を置き換える指定（packages/core/src/utils/atomicFileWrite.ts 参照）。
 // 失敗しても NOTE を出すだけで処理は続行する。
 function writeLastReviewEffort(
   path: string,

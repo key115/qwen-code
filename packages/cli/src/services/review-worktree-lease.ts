@@ -389,9 +389,11 @@ export function clearReviewWorktreeLeaseIfOwned(
  * 新しい実行 ID。
  *
  * `Date.now()` だけでは 1 ミリ秒内の 2 つの capture で衝突しうる。再起動が即座に capture し直す場合に
- * 実際に起こりうる。ランダムな下位ビットにより衝突は「確実」でなく「偶然」になり、時刻部分はリースファイル上で
+ * 実際に起こりうる。ランダムな下位ビットにより衝突は「確実」でなく「偶然」になり、ミリ秒部分はリースファイル上で
  * 値を読み取りやすく保つ。ID を「順序」で比較するものは無い —— 信頼ストアが問うのは「同じかどうか」だけ ——
  * ので、ランダム部分が乱す順序は使われない。
+ * 【注意: 実装との差異】本文は「ミリ秒部分」と書くが、実装は秒単位（Date.now() / 1000）を使う
+ * （理由は関数内のコメント参照）。
  */
 function mintIdentity(): number {
   // Seconds, not milliseconds, so the 20 random bits fit under

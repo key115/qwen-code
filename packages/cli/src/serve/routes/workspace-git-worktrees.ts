@@ -63,7 +63,8 @@ import {
 // `git worktree prune` を実行するフォールバックを持つ。
 // git 操作本体は packages/core/src/utils/git-worktrees.ts、エラー整形は ./workspace-git-branches.ts。
 // 呼び出し元: packages/cli/src/serve/server.ts の registerWorkspaceQualifiedGitWorktreeRoutes(...)。
-// 主なクライアントは Web Shell の worktree タブ【推測】。
+// クライアント側の呼び出しは packages/sdk-typescript/src/daemon/DaemonClient.ts にある。
+// 主な利用画面は Web Shell の worktree タブ（コメント中の "tab"）【推測】。
 
 /**
  * The reason written on the locks that shield other stale registrations for
@@ -1399,7 +1400,8 @@ export function registerWorkspaceQualifiedGitWorktreeRoutes(
         // 前回ガードを確認してから git のサブプロセスが 6 つ実行されており、その間にワークスペースが
         // 置き換えられうる。その後で応答すると、削除が起きたリポジトリをもう所有していない接続に
         // 削除を報告することになる。
-        // 【補足】ディレクトリが消えた場合のみ、カスタム worktree ルート用の除外ルール（exclude）を後片付けする。
+        // 【補足】ディレクトリが消えた場合のみ、カスタム worktree ルート用に追加した `info/exclude` の
+        // ルールを後片付けする（GitWorktreeService.removeCustomWorktreeExcludeRule）。
         const remains = somethingRemainsAt(entry.path);
         if (!remains) {
           const parsedWorktreeRoot = tryReadRuntimeWorktreeRoot(runtime);

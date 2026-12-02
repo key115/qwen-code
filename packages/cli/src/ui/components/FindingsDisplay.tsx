@@ -68,7 +68,8 @@ export const FindingsDisplay: React.FC<FindingsDisplayProps> = ({ data }) => (
   //
   // 日本語
   // 「未検証」バナーは空状態の分岐より前に置く: 空のリストもそれを報告したレビューの結果であり、
-  // 低労力（low）の「指摘なし」が注記なしで表示されると、検証済みで問題なしというお墨付きに見えてしまう。
+  // 低エフォート（level === 'low'）のレビューによる「指摘なし」が注記なしで表示されると、
+  // 検証済みで問題なしというお墨付きに見えてしまう。
   // 【補足】omittedFindings は、履歴の圧縮（compaction）でツール結果を縮めた際に削られた指摘の数。
   <Box flexDirection="column">
     {data.level === 'low' && (

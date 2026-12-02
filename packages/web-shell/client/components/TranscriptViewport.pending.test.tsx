@@ -15,10 +15,25 @@ import {
 } from '../daemon/session/turn-navigation-store';
 import type { MessageListHandle } from './MessageList';
 
+// 【補足】このファイルの役割: TranscriptViewport + DaemonTranscriptViewport の「履歴表示への最初の切替が
+// 保留中（pending first entry）」の状態を検証するテスト。ターン一覧のボタンや会話検索のヒットから
+// 過去ターンを開くと、まずデーモンからトランスクリプトのページを取得する。その取得が終わるまでは
+// ライブ（最新）表示のまま「Loading earlier messages…」を出し、完了したら historical 表示に切り替える。
+// 取得中に次のことが起きた場合の扱いを確認する:
+// - セッションや所有者（クライアント）が替わった → 黙って破棄（エラーを出さない）
+// - 利用者が最下部へスクロール／ホイール操作した → 切替をキャンセルしライブのまま
+// - 検索ダイアログ側の要求が無効になった → 'cancelled' を返す
+// - 取得失敗 → ライブ表示を保ったままエラー表示し、再試行で成功すれば切り替わる
+// 本物の turn-navigation-store（client/daemon/session/turn-navigation-store.ts）を使い、
+// デーモンとの通信部分（DaemonTurnNavigationClient）だけを偽物にしている。
+
+// 【補足】本テストに無関係な部品（メッセージ削除、コンパクト表示、各メッセージの中身、承認 UI、質問 UI）は
+// 軽量なモックに置き換える。MessageItem はメッセージ ID を表示するだけの div になる。
 vi.mock('../hooks/useMessageDeletion', () => ({
   useMessageDeletion: () => undefined,
 }));
 
+// 【補足】setup() で作ったストアを、DaemonSessionProvider のフック経由でコンポーネントに渡すための入れ物。
 const observed = vi.hoisted(() => ({
   store: undefined as DaemonHistoryNavigationStore | undefined,
 }));
@@ -35,6 +50,7 @@ vi.mock('./MessageItem', () => ({
 }));
 vi.mock('./messages/ToolApproval', () => ({ ToolApproval: () => null }));
 vi.mock('./messages/AskUserQuestion', () => ({ AskUserQuestion: () => null }));
+// 【補足】vi.mock の適用後に読み込むため、トップレベル await の動的 import を使う。
 const { TranscriptViewport } = await import('./TranscriptViewport');
 const { DaemonTranscriptViewport } = await import('./DaemonTranscriptViewport');
 
@@ -48,6 +64,8 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
+// 【補足】外から resolve できる Promise を作るヘルパー。デーモン応答を「保留中」にしておき、
+// テストの好きなタイミングで完了させるために使う。<T> はジェネリクス（Java の型パラメータと同様）。
 function deferred<T>() {
   let resolve!: (value: T) => void;
   const promise = new Promise<T>((done) => {
@@ -55,6 +73,8 @@ function deferred<T>() {
   });
   return { promise, resolve };
 }
+// 【補足】デーモンが返すターン目次（4 ターン。ordinal 0 の turnId は 'old'）と、
+// 過去ターン 'old' を対象にした空のトランスクリプトページの固定データ。
 const head: DaemonSessionTurnIndexPage = {
   v: 1,
   sessionId: 'session',
@@ -76,6 +96,16 @@ const page: DaemonSessionTranscriptPage = {
   hasMore: false,
 };
 
+// 【補足】テスト環境を組み立てるヘルパー。主な内容:
+// 1. requestAnimationFrame を自前のキューに差し替え、settle() でまとめて実行できるようにする
+//    （スクロール追従などフレーム単位の処理を同期的に進めるため。無限ループ防止で最大 20 巡）
+// 2. jsdom はレイアウト計算をしないので、clientHeight=100・scrollHeight=500・scrollTop（0〜400 に制限）・
+//    getBoundingClientRect（行ごとに高さ 100 で縦に並ぶ）を spy で偽装する
+// 3. 偽のデーモンクライアントと本物のストアを作り、目次の読み込み完了（mode='ready'）を待つ
+// 4. ライブメッセージ 5 件で TranscriptViewport を描画し、操作用の関数群を返す
+//    - open(): ターン番号ボタンを押して過去ターンを開く
+//    - pauseReading(): 上方向へスクロールして「読書中（自動追従を止めた）」状態にする
+//    - invalidateBoundary(): ライブ境界の世代を進め、取得済みの境界を古くする
 async function setup() {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
   const frames = new Map<number, FrameRequestCallback>();
@@ -236,6 +266,8 @@ async function setup() {
 }
 
 describe('TranscriptViewport pending first entry', () => {
+  // 【補足】ページ取得中に所有者（クライアント）またはセッションが替わったら、遅れて届いた応答を捨て、
+  // ライブ表示のままエラーも読み込み表示も出さないこと。revision の増加で状態更新が起きたことも確認する。
   it.each(['owner', 'session'] as const)(
     'silently retires a pending entry when the %s changes',
     async (change) => {
@@ -267,6 +299,8 @@ describe('TranscriptViewport pending first entry', () => {
     },
   );
 
+  // 【補足】保留中の履歴切替が無ければ、ref 経由の scrollToBottom が本物の MessageList を
+  // 最下部（scrollTop=400）までスクロールさせること（基準となる正常系）。
   it('scrolls the real live MessageList when no history entry is pending', async () => {
     const { ref, list, pauseReading, settle } = await setup();
     pauseReading();
@@ -275,6 +309,9 @@ describe('TranscriptViewport pending first entry', () => {
     expect(list().scrollTop).toBe(400);
   });
 
+  // 【補足】取得中は読み込み表示を出しつつ読書位置（100）を保つ。そこで scrollToBottom すると
+  // 保留中の切替がキャンセルされ、即座に最下部へスクロールし、後から応答が来ても履歴表示に
+  // 切り替わらないこと（利用者の「最新を見たい」操作を優先する）。
   it('cancels a pending entry and still scrolls the real live MessageList', async () => {
     const {
       ref,
@@ -308,6 +345,9 @@ describe('TranscriptViewport pending first entry', () => {
     expect(list().scrollTop).toBe(400);
   });
 
+  // 【補足】会話検索のヒットへの移動（scrollToSearchHit）中に、第 2 引数の「要求がまだ有効か」関数が
+  // false を返すようになったら（検索ダイアログ側で取り消された）、結果は 'cancelled' となり、
+  // 読み込み表示を消してライブのままにすること。
   it('clears pending search navigation when its dialog request is cancelled', async () => {
     const { ref, store, mode, getTranscriptPage, settle } = await setup();
     const request = deferred<DaemonSessionTranscriptPage>();
@@ -344,6 +384,7 @@ describe('TranscriptViewport pending first entry', () => {
     expect(container!.querySelector('[role="alert"]')).toBeNull();
   });
 
+  // 【補足】過去ターンを開く取得中に利用者がホイールでスクロールしたら、切替をキャンセルすること。
   it('cancels a distant selection when the user scrolls before it resolves', async () => {
     const { store, mode, open, list, getTranscriptPage, settle } =
       await setup();
@@ -362,6 +403,8 @@ describe('TranscriptViewport pending first entry', () => {
     expect(container!.querySelector('[role="alert"]')).toBeNull();
   });
 
+  // 【補足】取得が失敗したらライブ表示を残したままエラー（role=alert）を出し、ターン一覧（rail）から
+  // もう一度開くと成功して historical 表示になり、エラーが消えること。
   it('retains live content after a failed selection and retries from the rail', async () => {
     const { mode, open, getTranscriptPage, settle } = await setup();
     getTranscriptPage.mockRejectedValueOnce(new Error('offline'));
@@ -375,6 +418,9 @@ describe('TranscriptViewport pending first entry', () => {
     expect(container!.querySelector('[role="alert"]')).toBeNull();
   });
 
+  // 【補足】有効な保留中切替の結末 2 通り: cancel=取得中に最下部へスクロールしてキャンセル（ライブのまま・
+  // ページ 0 件）、admit=そのまま完了して受け入れ（historical・ページ 1 件）。どちらもエラー扱いにせず、
+  // 「ライブ境界が古くなったことによる失敗」とは区別されること。
   it.each(['cancel', 'admit'] as const)(
     'keeps a valid pending entry %s outcome distinct from stale boundary failure',
     async (outcome) => {
@@ -397,6 +443,10 @@ describe('TranscriptViewport pending first entry', () => {
   );
 });
 
+// 【補足】すでに履歴表示中に、離れた位置の検索ヒット（turn-1 の assistant-6。7 ページ目にある）へ
+// 移動しようとして途中で取り消された場合、元の読書範囲（range）が失われず historical のままであること。
+// materializeTranscriptEvents を差し替え、イベントの recordId をそのままブロックにしている。
+// expect.soft は失敗してもテストを即中断せず、残りの検証も続ける記法。
 it('preserves the historical reading position when a distant search is cancelled', async () => {
   const { ref, store, client, mode, open, getTranscriptPage, settle } =
     await setup();
@@ -482,6 +532,10 @@ it('preserves the historical reading position when a distant search is cancelled
   expect(mode()).toBe('historical');
 });
 
+// 【補足】履歴ページの保持上限（WEB_SHELL_HISTORICAL_MAX_PAGES=5、client/constants/sessions.ts）を
+// 現在の読書範囲がすでに使い切っている状態で、離れた検索ヒット（turn-1）へ移動するケース。
+// complete=移動が成功し turn-1 が表示される、cancel=2 回目の離れた読み込み中に取り消され、
+// 元の範囲の 5 ページがそのまま残り 'old' が表示され続ける。上限のせいで元の範囲を壊さないことを確認する。
 it.each(['complete', 'cancel'] as const)(
   'handles a distant search %s when the pinned historical range fills the five-page budget',
   async (finish) => {
@@ -599,6 +653,8 @@ it.each(['complete', 'cancel'] as const)(
   },
 );
 
+// 【補足】検索ヒットへの移動中に利用者がスクロールしたら、その移動は 'cancelled' で終わり、
+// ライブ表示のまま選択状態が 'loading' に残らないこと。
 it('returns cancelled when scrolling supersedes an in-flight search navigation', async () => {
   const { ref, store, mode, list, getTranscriptPage, settle } = await setup();
   const request = deferred<DaemonSessionTranscriptPage>();

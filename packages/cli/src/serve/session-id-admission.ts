@@ -10,9 +10,10 @@
 // - 作成・復元の途中である（pending）
 // - ディスク上に履歴として永続化されている（persisted）
 // 場合に衝突として拒否し、ID の二重利用を防ぐ。予約（reservation）は処理完了・失敗時に release() で解放する。
-// 呼び出し元: server.ts で createRequestedSessionIdAdmission() により 1 つ生成され、
-// acp-http/dispatch.ts、server/session-restore.ts、conversations/standalone-session-service.ts が
-// reserveCreate()/reserveRestore() を呼ぶ。
+// 呼び出し元: server.ts で createRequestedSessionIdAdmission() により 1 つ生成され
+// （routes/session.ts も deps で渡されなければ自前で生成する）、
+// routes/session.ts、acp-http/dispatch.ts、server/session-restore.ts、
+// conversations/standalone-session-service.ts が reserveCreate()/reserveRestore() を呼ぶ。
 
 import {
   SessionIdCaseConflictError,
@@ -171,7 +172,6 @@ export function createRequestedSessionIdAdmission({
   // 【補足】すべてのブリッジに問い合わせ、その ID を現在動かしているもの（live 所有者）を集める。
   // ブリッジ一覧の取得や問い合わせ自体が失敗した場合は、判定不能として再試行可能エラーにする
   // （「無い」と誤判定して二重作成しないための fail-closed）。
-
   const liveOwners = (
     sessionId: string,
   ): Array<{

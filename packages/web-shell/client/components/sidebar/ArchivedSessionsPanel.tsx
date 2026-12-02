@@ -1,3 +1,9 @@
+// 【補足】このファイルの役割: アーカイブ済みセッション一覧パネルの表示専用（プレゼンテーション）コンポーネント。
+// 検索欄・種類フィルタ/並べ替えメニュー・ワークスペースフィルタ・ワークスペースごとのセッション一覧・
+// 空状態やリトライ表示を描画する。
+// - WebShellSidebar.tsx が描画し、データ取得・フィルタ状態・ページネーションはすべて親が管理して props で渡す
+//   （このコンポーネント自身は状態をほとんど持たない「制御コンポーネント」）。
+// - 種類・並び順の型は archived-session-sort.ts で定義されている。
 import type { CSSProperties, ReactNode } from 'react';
 import type { DaemonSessionSummary } from '@qwen-code/sdk/daemon';
 import {
@@ -49,6 +55,8 @@ export interface ArchivedWorkspaceOption {
   count?: number;
 }
 
+// 【補足】ワークスペース 1 件分のアーカイブ済みセッション群。hasMore: 次ページがある、loadingMore: 追加読み込み中、
+// loadMoreError: 追加読み込み失敗時のメッセージ（あればリトライボタンを出す）。
 export interface ArchivedWorkspaceGroup {
   cwd: string;
   label: string;
@@ -58,6 +66,9 @@ export interface ArchivedWorkspaceGroup {
   loadMoreError?: string;
 }
 
+// 【補足】一覧が空のときにどの表示を出すか。親が状況から判定して渡す。
+// 'none': 何も出さない / 'retry': 取得失敗（リトライボタン） / 'filtered': 検索・フィルタで 0 件（フィルタ解除ボタン）/
+// 'workspace': 選択中ワークスペースに 0 件（全ワークスペース表示ボタン）/ 'empty': そもそも 1 件も無い。
 export type ArchivedEmptyState =
   | 'none'
   | 'retry'
@@ -65,6 +76,9 @@ export type ArchivedEmptyState =
   | 'workspace'
   | 'empty';
 
+// 【補足】managedContent / standaloneContent: 管理（managed）セッションやスタンドアロンセッションの一覧を
+// 親が描画して差し込むためのスロット。showPaginationSortHint: ページ単位で読み込むため並び順が全件に
+// 対して正確でない場合のヒントを出すか。formatGroupCount: 件数表示の整形（hasMore なら「N+」等にする想定【推測】）。
 interface ArchivedSessionsPanelProps {
   searchQuery: string;
   onSearchQueryChange: (value: string) => void;
@@ -92,6 +106,8 @@ interface ArchivedSessionsPanelProps {
   formatGroupCount: (count: number, hasMore: boolean) => string;
 }
 
+// 【補足】ポータルに描画されるメニュー/セレクトを、Web Shell のポップオーバー z-index より 1 つ上に置く。
+// このパネル自体がポップオーバー（ダイアログ）内に表示されるため、同じ値だと下に隠れてしまう【推測】。
 const POPOVER_PORTAL_STYLE: CSSProperties = {
   zIndex: 'calc(var(--web-shell-popover-z-index, 1000) + 1)',
 };
@@ -123,6 +139,7 @@ export function ArchivedSessionsPanel({
   formatGroupCount,
 }: ArchivedSessionsPanelProps) {
   const { t } = useI18n();
+  // 【補足】フィルタボタンのラベル: 種類の選択肢が複数あれば選択中の種類、無ければ選択中の並び順を表示する。
   const activeTypeOption =
     typeOptions.find((option) => option.value === typeFilter) ?? typeOptions[0];
   const activeSortOption =
@@ -137,6 +154,12 @@ export function ArchivedSessionsPanel({
       : (workspaceOptions.find((option) => option.value === workspaceFilter)
           ?.label ?? t('sidebar.allWorkspaces'));
 
+  // 【補足】描画構成:
+  // 1. ツールバー: 検索欄（Escape で検索語をクリア。stopPropagation で親ダイアログが閉じるのを防ぐ）、
+  //    種類/並び順のドロップダウン（ラジオ選択）、ワークスペースフィルタ（件数付き）。
+  // 2. 管理/スタンドアロンの一覧スロット、ワークスペースごとのセクション（追加読み込み・失敗時リトライ付き）。
+  // 3. emptyState に応じた空状態表示と、フッターのリトライボタン。
+  // `value as ArchivedConversationType` は型アサーション（Java のキャストに近いが実行時チェックは無い）。
   return (
     <div data-web-shell-archived-panel>
       <div className="flex flex-wrap items-center gap-2 pb-3">

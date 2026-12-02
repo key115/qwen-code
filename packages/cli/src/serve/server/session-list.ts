@@ -10,7 +10,7 @@
 // - 「organized」ビュー（グループ/ピン留めで整理された一覧）、親セッションでの絞り込み、検索、件数集計にも対応する。
 // - worktree・PR・成果物・ゴールなどのサイドカー（sidecar: 会話記録の横に置く付随ファイル）を読み込んで行に付与する。
 // - 主な呼び出し元: packages/cli/src/serve/routes/session.ts（一覧/検索/件数 API）、
-//   packages/cli/src/serve/server.ts、packages/cli/src/serve/acp-http/dispatch.ts、
+//   packages/cli/src/serve/acp-http/dispatch.ts（server.ts の再エクスポート経由）、
 //   packages/cli/src/serve/conversations/standalone-session-service.ts。
 // - ディスク走査は重いため、persisted-session-list-cache.ts の短期キャッシュ（TTL 2 秒）を挟んでいる。
 import path from 'node:path';
@@ -2433,8 +2433,9 @@ function waitForQuestionTime(
   });
 }
 
-// 【補足】セッション一覧 API の公開エントリポイント（routes/session.ts の一覧ルート、server.ts、
-// acp-http/dispatch.ts、conversations/standalone-session-service.ts、live/live-task-service.ts などから呼ばれる）。
+// 【補足】セッション一覧 API の公開エントリポイント（routes/session.ts の一覧ルート、routes/session-catalog.ts、
+// acp-http/dispatch.ts（server.ts の再エクスポート経由）、conversations/standalone-session-service.ts、
+// live/live-task-service.ts などから呼ばれる）。
 // 1. ワークスペースのランタイムルート（runtimeBaseDir）を解決し、Storage.runWithResolvedRuntimeBaseDir() で
 //    その文脈の中で実処理（listWorkspaceSessionsForResponseInRuntime）を実行する。
 // 2. 並び順がプロンプト時刻でなければ、表示用に各行の lastUserPromptAt を後から付与する。
@@ -2568,7 +2569,7 @@ async function enrichPromptTimes(
 
 // 【補足】ランタイム文脈の中で実際に一覧を組み立てる。リクエスト内容に応じて 3 つの経路に振り分ける:
 // 1. view === 'organized' → listOrganizedWorkspaceSessionsForResponse（グループ整理ビュー）
-// 2. 全体ページング指定・プロンプト時刻順・親/起動元での絞り込み → listWorkspaceSessionsByMetadataForResponse
+// 2. 全体ページング指定・プロンプト時刻順・親/起動元/conversationKind での絞り込み → listWorkspaceSessionsByMetadataForResponse
 // 3. それ以外（既定）→ ストレージの数値/複合カーソルでディスクから 1 ページ分だけ読み、サイドカー補完と
 //    稼働中マージを行って updatedAt の新しい順に並べる（この関数の後半）。
 // ページサイズは 1〜MAX_SESSION_PAGE_SIZE に丸める。
@@ -2695,7 +2696,7 @@ async function listWorkspaceSessionsForResponseInRuntime(
     return { sessions, nextCursor };
   }
 
-  // 【補足】稼働中セッションのマージ。稼働中のみの行は先頭ページにだけ差し込む（ページ境界をまたいだ重複を避けるため）。
+  // 【補足】稼働中セッションのマージ。稼働中のみの行は先頭ページにだけ差し込む（ページ境界をまたいだ重複を避けるため【推測】）。
   const liveSessions = bridge
     .listWorkspaceSessions(workspaceCwd)
     .filter((session) => !isHiddenCatalogSource(session.sourceType));
@@ -2942,7 +2943,7 @@ export async function searchWorkspaceSessionsForResponse(
  *
  * これは O(n) のディスク走査である。呼び出し側（および HTTP クライアント）は、ポーリングの情報源ではなく、
  * まれに／必要時にだけ使う運用者向けエンドポイントとして扱わなければならない。
- * 【補足】呼び出し元: routes/session.ts の `GET .../session-info` と server.ts。
+ * 【補足】呼び出し元: routes/session.ts の `GET .../session-info`（server.ts は再エクスポートのみ）。
  */
 export async function getWorkspaceSessionInfoForResponse(
   bridge: AcpSessionBridge,

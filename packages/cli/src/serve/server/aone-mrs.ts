@@ -553,7 +553,7 @@ export function parseAoneMrView(raw: unknown, id: number): AoneMrView {
   // サイドカーに永続化される — そのサイドカーの読み取り側は、1 エントリでも URL が上限を超えるか
   // 制御文字を含むと、リスト全体を拒否する。そのような URL はここで拒否し、1 つの不正な応答が
   // 「今回は未解決、次回再試行」に縮退するようにする。さもないと、サイドカーが持つ全バインディングが
-  // 無効になり（コミット後のブリッジ同期によって、残っているバッジまでライブで消える）。
+  // 無効になってしまう（コミット後のブリッジ同期によって、残っているバッジまでライブで消える）。
   // 制御文字のガードは、上限のコメントが挙げている監査ログ行の偽造（改行注入など）の危険も塞ぐ。
   if (url.length > SESSION_PR_URL_MAX_LENGTH) {
     throw new AoneCommandError('a1 mr view returned an oversized detailUrl');

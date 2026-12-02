@@ -12,14 +12,20 @@
 // under one and not the other is a coverage hole nobody sees — `plan-diff`
 // would simply report fewer chunks. Keeping the list in two places invites
 // exactly that drift, so it lives here.
-// /review で差分を取得する際に必ず使うフラグをここで管理する。
-// レビュー全体で使う差分の取得経路は fetch-pr（PR のマージベースから head まで）と capture-local（作業ツリー）の二つ。
-// 後段は同じパーサーで、片方でしか解析できない差分があると plan-diff が少ないチャンク数を返すだけで対象の取りこぼしが見えない。
-// 両者が同じ設定を使えるよう、一覧を一か所に置く。
+//
+// 日本語
+// /review のすべての差分取得（diff capture）が固定するフラグを、1 か所にまとめたもの。
+//
+// レビュー全体が読む差分を作る取得経路は 2 つある: `fetch-pr`（PR のマージベースから head
+// まで）と `capture-local`（作業ツリー）。両者は同じ設定項目（knob）を固定しなければならない。
+// 後段のパーサーは共通なので、片方でだけ解析できる差分は誰にも見えない網羅の穴になる —
+// `plan-diff` が単に少ないチャンク数を報告するだけだからである。一覧を 2 か所に置くと
+// まさにそのずれを招くので、ここに置く。
 
 // 【補足】このファイルの役割: git diff を実行する際に付ける固定オプション（-c 設定と CLI フラグ）、
 // 空の側を表す NULL_DEVICE、pathspec をリテラル扱いにする LITERAL_PATHSPECS を定義する。
-// 利用側: lib/local-diff.ts（作業ツリーの差分取得）、fetch-pr.ts、lib/platform/aone.ts、
+// 利用側（いずれも packages/cli/src/commands/review/ 配下）: lib/local-diff.ts（作業ツリーの
+// 差分取得。capture-local.ts はこれ経由で使う）、fetch-pr.ts、lib/platform/aone.ts、
 // lib/file-verdicts.ts、lib/local-anchor.ts。ユーザーの ~/.gitconfig 等の設定で差分の形が
 // 変わると lib/diff-plan.ts の parseDiff() が正しく解析できないため、ここで設定を上書きする。
 
@@ -39,13 +45,22 @@
  * the raw diff text — or a new one written against the unquoted form, which is
  * what every existing reader assumes — cannot be silently wrong for the subset
  * of repositories that have a non-ASCII filename.
+ *
+ * 日本語
+ * コマンドラインオプションに相当するものがない設定の上書き（`-c` で渡す）。
+ *
+ * `diff.suppressBlankEmpty`: これが有効だと、git は文脈の空行を空白 1 文字ではなく
+ * 物理的に空の行として出力する。パーサーの新しい側（new-side）の行カーソルは、どちらを
+ * 受け取るのかを知っている必要がある。
+ *
+ * `core.quotePath=false`: git の既定は、非 ASCII バイトを含むパスを C 言語風に引用
+ * （クォート）することである。それだけで下流が壊れるわけではない — `parseDiff` が引用を
+ * 解除するので、チャンク計画と包含判定（containment oracle）はどちらの形でも正しくパスを
+ * 示す。この固定の目的は、形を 2 つではなく 1 つにすることにある: パスの綴りを決めるのは
+ * 各読み手ではなく取得側なので、生の差分テキストを読む利用者や、引用なしの形（既存の読み手は
+ * すべてそれを前提にしている）を前提に新しく書かれる利用者が、非 ASCII ファイル名を持つ
+ * リポジトリでだけ黙って誤動作することがなくなる。
  */
-// コマンドラインオプションで代用できない設定を上書きする。
-// diff.suppressBlankEmpty が有効だと文脈の空行は空白1文字でなく長さゼロの行として出力される。
-// 新しい側の行番号を数えるパーサーは、どちらを受け取るか把握する必要がある。
-// core.quotePath=false は、非ASCIIバイトを含むパスをC言語風に引用する Git の既定動作を無効にする。
-// parseDiff は引用を解除するので、チャンク計画と包含判定はどちらの表記でも正しいパスを返す。
-// 取得側で表記を一つに定めれば、生の差分を読む側や、既存の読み手と同様に引用なしを想定する新たな読み手が、非ASCIIファイル名のあるリポジトリだけで誤動作するのを防げる。
 export const PINNED_DIFF_CONFIG: readonly string[] = [
   '-c',
   'diff.suppressBlankEmpty=false',
@@ -69,14 +84,21 @@ export const PINNED_DIFF_CONFIG: readonly string[] = [
   // rename the limit demotes to delete+add shows MORE of the file, and the
   // added side's absent base never transfers, per `changedPairs`).
   // Presentation is not certified, so it is not recorded.
-  // 上記フラグで固定できないハンクの形もそろえる。
-  // blob・モード・属性が同一でも diff.algorithm と diff.indentHeuristic でハンクの境界は変わるので、Git の既定値に固定して別のチェックアウトでも同じ表示にする。
-  // ファイル別の判定が証明するのは内容であり、設定を一つずつ記録する方式ではない。
-  // 内容はモードとオブジェクトID、および表示の有無を決める属性（binary、-diff、text、ドライバーの binary）で識別する。
-  // 内容を隠し得る設定は下記の --no-ext-diff、--no-textconv、--ignore-submodules=none で固定する。
-  // ハンク間の文脈、順序ファイル、関数名の見出し、ドライバー固有のアルゴリズム、リネーム上限といった残りの設定は、同じ変更行のまとまり・順序・ラベルだけを変える。
-  // 上限によりリネームが削除と追加に分かれると見える範囲は増え、changedPairs に従いベースのない追加側へ判定を移さない。
-  // 表示の形式は証明の対象外なので記録しない。
+  //
+  // 日本語
+  // 上記のフラグでは固定されないハンクの形（HUNK SHAPE）: blob・モード・属性がすべて同じでも、
+  // `diff.algorithm` と `diff.indentHeuristic` によってハンクの開始・終了位置が動く。git 自身の
+  // 既定値に固定し、2 つのチェックアウトが同じ差分を同じように表示するようにする。
+  //
+  // この 2 つは、ファイル単位の判定（per-file verdict）の同一性の境界ではない。また、その同一性は
+  // 設定を 1 つずつ塞いでいくような種類のものでもない。同一性が保証するのは内容（CONTENT）で
+  // ある: `<mode> <oid>` の組と、内容をそもそも表示するかを決める属性（`binary`、`-diff`、`text`、
+  // ドライバーの `binary`）— そして内容をレビュアーから隠し得る設定は下のフラグ（`--no-ext-diff`、
+  // `--no-textconv`、`--ignore-submodules=none`）で固定される。残りの差分設定 — ハンク間の文脈、
+  // 順序ファイル（order file）、関数名の見出し、ドライバー単位のアルゴリズム、リネーム上限 — は、
+  // 同じ変更行のまとめ方・順序・ラベルを変えるだけで、どの行が変わったかは変えない（上限によって
+  // 削除+追加に格下げされたリネームはファイルを*より多く*見せ、`changedPairs` により追加側の
+  // 存在しないベースから判定が引き継がれることはない）。表示形式は保証対象ではないので記録しない。
   '-c',
   'diff.algorithm=myers',
   '-c',
@@ -95,14 +117,19 @@ export const PINNED_DIFF_CONFIG: readonly string[] = [
  * `diff.relative` strips the repo prefix from every path when git runs from a
  * subdirectory. `diff.ignoreSubmodules=all` hides a changed gitlink entirely,
  * and `diff.submodule=log` replaces the whole section with prose.
+ *
+ * 日本語
+ * 解析するすべての差分で、ユーザー設定に対して固定するフラグ。
+ *
+ * `color.diff=always` だけでも ANSI エスケープが入り、すべての `diff --git` 行が認識できなく
+ * なる — 計画のチャンクがゼロになり、レビューは何も読まない。`diff.external` と textconv
+ * フィルターは unified diff ですらない出力を出す。`diff.mnemonicPrefix` は `a/`/`b/` 接頭辞を
+ * `stripPrefix` が知らない `i/`/`w/` に変える。`diff.context` は各ハンクの文脈行数を変える。
+ * `diff.renames=false` は移動を削除+追加として報告する。`diff.relative` は git をサブ
+ * ディレクトリで実行したとき全パスからリポジトリ側の接頭部分を取り除く。
+ * `diff.ignoreSubmodules=all` は変更された gitlink を丸ごと隠し、`diff.submodule=log` は
+ * その節全体を文章に置き換える。
  */
-// 解析するすべての差分でユーザー設定に優先させるフラグ。
-// color.diff=always が付けるANSIエスケープだけでも diff --git 行がすべて認識不能になり、計画のチャンクがゼロになって対象を読めなくなる。
-// diff.external と textconv フィルターは unified diff 以外を出力し得る。
-// diff.mnemonicPrefix は stripPrefix が認識する a/ と b/ を i/ と w/ に変更する。
-// diff.context はハンクの文脈行数を変え、diff.renames=false は移動を削除と追加に分ける。
-// サブディレクトリで diff.relative が有効ならパスからリポジトリの接頭部分が消える。
-// diff.ignoreSubmodules=all は変更された gitlink 自体を隠し、diff.submodule=log はその節全体を説明文に置き換える。
 export const PINNED_DIFF_FLAGS: readonly string[] = [
   '--no-ext-diff',
   '--no-textconv',
@@ -124,10 +151,16 @@ export const PINNED_DIFF_FLAGS: readonly string[] = [
  * spellings in `diff-no-index.c`'s `get_mode()` rather than stat-ing them, but
  * only `nul` is special-cased on native Windows — so pick by platform instead of
  * betting the Windows CI leg on which branch of that function is compiled in.
+ *
+ * 日本語
+ * 差分の「空の側」として git が受け付ける名前。
+ *
+ * `git diff --no-index -- <null> <file>` は、git が追跡していないファイルを、インデックスに
+ * 書き込まずに新規ファイルとして表示する方法である。git は `diff-no-index.c` の `get_mode()` で
+ * 両方の綴りを stat せずに特別扱いするが、ネイティブ Windows で特別扱いされるのは `nul` だけ
+ * — そこで、Windows の CI 実行がその関数のどの分岐でコンパイルされているかに賭けるのではなく、
+ * プラットフォームで選ぶ。
  */
-// 差分の空の側を表すために Git が受け付ける名前。
-// git diff --no-index でこの名前とファイルを比較すると、追跡していないファイルをインデックスに書かずに新規ファイルとして表示できる。
-// diff-no-index.c の get_mode() は二通りの表記を通常の stat と区別して扱うが、ネイティブ Windows で特別扱いされるのは nul だけなので、動作環境に応じて選ぶ。
 export const NULL_DEVICE = process.platform === 'win32' ? 'NUL' : '/dev/null';
 
 /**
@@ -137,9 +170,13 @@ export const NULL_DEVICE = process.platform === 'win32' ? 'NUL' : '/dev/null';
  * is not a pathspec — `a[bc].ts` is a glob — so scoping a review to that one
  * file also pulls in `ab.ts` and `ac.ts`, and a leading `:` opens the magic
  * syntax outright. Every command that takes a user-supplied path pins this.
+ *
+ * 日本語
+ * すべての pathspec を通常の名前として読む。
+ *
+ * `--` が終わらせるのはオプションの解析であり、**pathspec マジック**（特殊構文）は無効に
+ * ならない。ファイル名は pathspec ではない — `a[bc].ts` は glob である — ので、レビュー対象を
+ * そのファイル 1 つに絞っても `ab.ts` と `ac.ts` まで含まれてしまい、先頭の `:` はマジック構文
+ * そのものを開始する。ユーザー指定のパスを受け取るすべてのコマンドがこれを固定する。
  */
-// すべての pathspec を通常のファイル名として読む。
-// -- が終了させるのはオプションの解析で、pathspec の特殊構文は引き続き解釈される。
-// 例えば a[bc].ts をそのまま渡すと glob として ab.ts と ac.ts もレビュー対象に入り、先頭のコロンは特殊構文を直接開始する。
-// ユーザー指定パスを扱うすべてのコマンドでこの扱いを固定する。
 export const LITERAL_PATHSPECS = '--literal-pathspecs';

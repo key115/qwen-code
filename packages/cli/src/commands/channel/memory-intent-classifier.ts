@@ -142,7 +142,8 @@ function extractJsonObject(text: string): unknown {
 // - intent が既知の 7 種か、confidence が 0〜1 の有限数か
 // - intent ごとに許可されたキー以外を含まないか（allowedKeys）
 // - remember: memory か memories のどちらか一方だけ、1〜10 件の空でない文字列
-// - list 以外の ID 指定系: targetIds が重複なしで、すべて既存の記憶 ID か（LLM の幻覚 ID を拒否）
+// - list / inspect / update / remove: targetIds が重複なしで、すべて既存の記憶 ID か（LLM の幻覚 ID を拒否）。
+//   list だけは targetIds 省略可（省略時は全件対象）
 // - update: 置き換え文字列 memory が必須
 function normalizeClassifierResult(
   value: unknown,
@@ -242,9 +243,11 @@ function normalizeClassifierResult(
   return { intent, targetIds, confidence };
 }
 
-// 【補足】ChannelAgentBridge（ACP でエージェントプロセスと通信するブリッジ）を使って分類を実行する実装クラス。
+// 【補足】ChannelAgentBridge（チャネルからエージェントへプロンプトを送るブリッジ。実装は AcpBridge / DaemonChannelBridge）
+// を使って分類を実行する実装クラス。
 // コンストラクター引数 bridge はインスタンスか、インスタンスを返す関数のどちらでも受け取れる
-// （ブリッジが再起動で差し替わっても常に最新を使うための遅延取得【推測】）。
+// （start.ts は getBridge 関数を、daemon-worker.ts は bridgeFacade インスタンスを渡す。関数で受けるのは
+// ブリッジが再起動で差し替わっても常に最新を使うための遅延取得【推測】）。
 // `private readonly cwd: string` はコンストラクター引数でフィールド宣言と代入を同時に行う TypeScript の省略記法。
 export class BridgeChannelMemoryIntentClassifier
   implements ChannelMemoryIntentClassifier
@@ -263,7 +266,8 @@ export class BridgeChannelMemoryIntentClassifier
     entries: readonly ChannelMemoryEntry[] = [],
   ): Promise<ChannelMemoryIntentClassifierResult> {
     // 【補足】分類のためだけに新しいセッションを作り、通常の会話履歴を汚さない。
-    // displayText: '' で利用者に見える表示テキストを空にしている【推測】。
+    // displayText: '' は「トランスクリプトに表示するユーザー本人のテキストは無い」という意味
+    // （ChannelAgentBridgePromptOptions の定義参照。未設定 undefined とは区別される）。
     const bridge = this.getBridge();
     const sessionId = await bridge.newSession(this.cwd);
     try {

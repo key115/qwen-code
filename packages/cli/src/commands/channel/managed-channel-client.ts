@@ -78,9 +78,9 @@ export class HttpManagedChannelControlPlane
     // actor/workspace/cwd-relative too, not just the tenant/channel, or a
     // restart that re-registers the same channel under a different workspace
     // would replay the prior owner's pending messages into the new Session.
-    // 登録の識別にはテナントとチャネルに加え、所有者、ワークスペース、相対 cwd も含める。
-    // 再起動で同じチャネルを別のワークスペースに登録した際に、以前の所有者の保留中メッセージを新しい Session へ流さないため。
-    // 【補足】区切りに NUL 文字（String.fromCharCode(0)）を使うのは、各要素に含まれ得ない文字で連結して
+    // 登録を完全に識別するキー。保留中の台帳（pending ledger）はテナントとチャネルだけでなく、所有者、ワークスペース、相対 cwd にも追従させる。
+    // そうしないと、再起動で同じチャネルを別のワークスペースに登録し直した際に、以前の所有者の保留中メッセージが新しい Session へ再送されてしまう。
+    // 【補足】区切りに NUL 文字（String.fromCharCode(0)）を使うのは、各要素に通常含まれない文字で連結して
     // "a|b" + "c" と "a" + "b|c" のような別の組み合わせが同じキーになる衝突を避けるため。
     return [
       base,

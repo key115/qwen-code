@@ -5,8 +5,8 @@
  */
 
 // 【補足】このファイルの役割: CLI を再起動（relaunch）する直前に自動更新を行う処理。
-// packages/cli/src/llm.tsx の onUpdateRelaunch()（子プロセスが「更新完了」の終了コードで
-// 終わったときのコールバック）から動的 import で呼ばれ、戻り値 true なら呼び出し側が
+// packages/cli/src/llm.tsx の onUpdateRelaunch()（子プロセスが「更新して再起動して」を意味する
+// UPDATE_RELAUNCH_EXIT_CODE で終わったときなどのコールバック）から動的 import で呼ばれ、戻り値 true なら呼び出し側が
 // UPDATE_COMPLETE_EXIT_CODE を返して新しいバージョンで再起動する。
 // 関連: ./utils/updateCheck.js（更新の有無の確認）、./handleAutoUpdate.js（npm 等での更新）、
 // ./standalone-update.js（スタンドアロン版の更新）、../utils/installationInfo.js（導入方法の判定）。

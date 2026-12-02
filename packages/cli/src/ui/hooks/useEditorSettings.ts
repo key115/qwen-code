@@ -7,8 +7,8 @@
 // 【補足】このファイルの役割: /editor コマンドで開く「外部エディタ選択ダイアログ」の開閉状態と、
 // 選択結果を設定（general.preferredEditor）に保存する処理を提供するフック。
 // 保存後は INFO メッセージを履歴に追加し、チャット記録サービスにもスラッシュコマンドの結果として記録する。
-// 主な呼び出し元: ui/AppContainer.tsx、ui/opentui/dialogs-misc.tsx。
-// 選んだエディタは差分の手動編集（useLaunchEditor など）で使われる。
+// 主な呼び出し元: ui/AppContainer.tsx（ui/opentui/dialogs-misc.tsx は同じガード処理を独自に再実装している）。
+// 選んだエディタは外部エディタの起動（ui/hooks/useLaunchEditor.ts。ツール確認時の内容編集など）で使われる。
 import { useState, useCallback } from 'react';
 import type { LoadedSettings, SettingScope } from '../../config/settings.js';
 import { type HistoryItemWithoutId, MessageType } from '../types.js';

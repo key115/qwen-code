@@ -90,8 +90,8 @@ export type CodePage = (typeof CodePage)[keyof typeof CodePage];
  * '@' で始まるか、空白の直後に '@' があり、その後に空白以外の文字が続く場合に真となる。
  * 【注意: 実装との差異】実装の正規表現 /\s@/ は「@ の後に空白以外の文字が続く」ことまでは
  * 確認していない（"foo @" も真になる）。
- * @param query The input query string. （入力されたクエリ文字列）
- * @returns True if the query looks like an '@' command, false otherwise. （'@' コマンドらしければ true）
+ * 引数 query: 入力されたクエリ文字列
+ * 戻り値: '@' コマンドらしければ true、そうでなければ false
  */
 export const isAtCommand = (query: string): boolean =>
   // Check if starts with @ OR has a space, then @
@@ -103,7 +103,7 @@ export const isAtCommand = (query: string): boolean =>
 const SLASH_PATH_SEPARATOR_RE = /[/\\]/;
 
 // 【補足】チャット記録（セッション再開用の JSONL 記録）に保存しないスラッシュコマンド名の集合。
-// 終了・クリア・セッション切り替えなど、再開時に再生しても意味がない/有害なコマンドが入る。
+// 終了・クリア・セッション切り替え・履歴表示など、再開時に再生しても意味がない/有害なコマンドが入る【推測】。
 // packages/cli/src/ui/hooks/slashCommandProcessor.ts で記録可否の判定に使われる。
 // ReadonlySet は TypeScript の読み取り専用ビュー型（add/delete を型レベルで禁止）。
 export const SLASH_COMMANDS_SKIP_RECORDING: ReadonlySet<string> = new Set([

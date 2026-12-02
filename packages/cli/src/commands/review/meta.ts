@@ -95,7 +95,7 @@ export function runMeta(args: MetaArgs): MetaResult {
     // GitHub では github.com を既定にできるが、それ以外のプラットフォームには既定値がない。
     // Aone と github.com を組み合わせて出すと、呼び出し元がホストを渡し直したときに GitHub に切り替わり、同名の別のリポジトリを指すので、`--host` を必須とする。
     // 確認するのはフラグの存在であり、環境変数 GH_HOST を継承する `resolveGhHost` の結果ではない。
-    // Aone を対象にしていても運用者の通常の GHE 設定があるためである。
+    // GitHub 以外でその環境変数へのフォールバックをホストの出どころと数えると、Aone 対象の横に運用者の通常の GHE 用 GH_HOST 設定がある場合に矛盾が残ってしまうためである。
     // 検出は読み取り専用で、ここまでの解決と検証には認証が要らず、`a1 auth login` では --host の指定漏れも直らないため、認証確認に先立って実行する。
     ownerRepo = args.repo;
     // An empty-string flag is a missing flag: resolveGhHost treats it as

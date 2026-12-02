@@ -38,7 +38,7 @@ import { basename, dirname, join } from 'node:path';
 // comparison does not justify coupling it to core.
 // `tryStat` は `{ bigint: true }` を要求し、NTFS の64ビットのファイル ID が JavaScript に渡る時点で丸められないようにする。
 // 数値版 Stats では 2^53 を超えると別々のファイルの ino が同じに見え得るため、以前は共通の `hasVerifiableInode` の安全整数判定で除外し、正規化したパス表記に戻していた。
-// 表記ではハードリンクの別名を見分けられない問題があった（#11848）。
+// しかしどんな表記比較でもハードリンクの別名は見抜けず、同一ファイルなのに別物と判定して検査をすり抜けさせる（fail-open）問題があった（#11848）。
 // bigint なら、ボリュームが ID を返す限り正確な dev/ino で決められる。
 // 共通モジュールの数値を前提とした契約は会話の同一性確認でも使われるため変更しない。
 // core の緩い条件（`Number(ino) !== 0`）も維持し、Windows で 2^53 を超える実行記録の inode のために `assertVerifiableTranscriptIdentity` の判定が変わらないようにする。

@@ -83,7 +83,7 @@ export function runFetchDiff(args: FetchDiffArgs): FetchDiffResult {
   // redirected scratch directory is not a round that can run, and nothing
   // it costs should be paid first.
   // 軽量モードで最初に `.qwen/tmp` に書く処理。
-  // 他の検査対象コマンドと同様に、作業用ディレクトリが転送されていれば認証や取得の前に拒否する。
+  // 他の検査対象コマンドと同様に、作業用ディレクトリが別の場所へ向け直されていれば（シンボリックリンクなど）認証や取得の前に拒否する。
   // その状態ではラウンドを実行できないため、先に時間を費やさない。
   if (writesIntoReviewTmp(args.out)) ensureReviewTmpDir('fetch-diff');
   const platform = getPlatformReader({ host: args.host });
@@ -92,7 +92,7 @@ export function runFetchDiff(args: FetchDiffArgs): FetchDiffResult {
   // ghRaw keeps the diff's trailing bytes; normalise exactly one trailing
   // newline so the written file ends cleanly without dropping content.
   // ghRaw は差分の末尾のバイトも保持する。
-  // 内容を落とさずファイルの終端を整えるため、末尾の改行一つだけを正規化する。
+  // 内容を落とさずファイルの終端を整えるため、末尾の改行をちょうど 1 つにそろえる（ここで末尾の改行をすべて除き、書き込み時に 1 つ付ける）。
   const diff = platform.fetchDiff(args.prNumber, args.repo).replace(/\n+$/, '');
 
   const diffPath = resolve(args.out);

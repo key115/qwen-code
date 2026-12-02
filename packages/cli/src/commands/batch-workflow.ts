@@ -128,7 +128,8 @@ const liveApi: WorkflowApi = {
 };
 
 // 【補足】各処理に渡す依存一式。out は標準出力相当、err は標準エラー相当のコールバック。
-// sleep / api / lockWaitMs は任意で、テストで時間待ちや API を差し替えるために使う。
+// sleep / api / lockWaitMs は任意。lockWaitMs は本番でも batch.ts が LOCK_WAIT_MS を渡す。
+// 【推測】sleep / api は主にテストで時間待ちや API を差し替えるために使う（省略時は realSleep / liveApi）。
 export interface WorkflowDeps {
   ep: BatchEndpoint;
   /** Project root for `run`: sources/targets resolve against it. Task
@@ -560,7 +561,7 @@ async function submitAttempt(
  */
 // 計画はエージェントが通常のファイル操作でプロジェクトの .qwen/batch/plans/ に書く。
 // 作業用のファイルで、ソースではない。
-// 【補足】計画ファイルが .qwen/batch/ 配下にあれば、そこに `*` だけの .gitignore を作り、Git の管理対象から外す。
+// 【補足】計画ファイルが .qwen/batch/ 配下にあり、そこに .gitignore がまだなければ `*` だけの .gitignore を作り、Git の管理対象から外す。
 function keepPlansOutOfGit(cwd: string, planPath: string): void {
   const plansHome = path.join(cwd, '.qwen', 'batch');
   if (!planPath.startsWith(plansHome + path.sep)) return;
