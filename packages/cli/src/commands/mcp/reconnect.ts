@@ -4,6 +4,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: `qwen mcp reconnect <server-name>` / `qwen mcp reconnect --all` の実装。
+// - 短命な専用プロセス内で最小構成の Config を作り、指定サーバー（または全サーバー）に接続し直して
+//   実際に CONNECTED になったかを検証する。実行中の対話セッションの接続は更新できない（SESSION_SCOPE_NOTE）。
+// - 許可/除外リスト、承認待ち、ワークスペースの信頼状態など、通常セッションと同じ判定を一時 Config にも
+//   反映させ、通常セッションが行わない接続を試さないようにしている（#9944 / #12844 / #16006）。
+// - 接続前に意図的に除外されたサーバーは SkippedConnectionError で「失敗」と区別し、終了コードに影響させない。
+// - packages/cli/src/commands/mcp.ts で reconnectCommand として登録される。
 import type { CommandModule } from 'yargs';
 import { loadSettings } from '../../config/settings.js';
 import { writeStdoutLine, writeStderrLine } from '../../utils/stdioHelpers.js';
@@ -22,6 +29,10 @@ import { getPendingGatedMcpServers } from '../../config/mcpApprovals.js';
 import { assembleMcpServers } from '../../config/mcpServers.js';
 import { getCurrentLanguage } from '../../i18n/index.js';
 
+// 【補足】settings + .mcp.json + 有効な拡張機能から MCP サーバー設定を組み立てる（list.ts の同名関数とほぼ同じ）。
+// extensionManager を渡された場合はキャッシュ更新済みとみなして refreshCache() を省略する
+// （reconnectAllMcpServers が先に作った ExtensionManager を再利用するため）。
+// 引数の `?`（オプショナル引数）は Java のオーバーロードの代わりに使われる TypeScript の書き方。
 async function getMcpServersFromConfig(
   extensionManager?: ExtensionManager,
 ): Promise<Record<string, MCPServerConfig>> {
@@ -60,6 +71,10 @@ async function getMcpServersFromConfig(
   return mcpServers;
 }
 
+// 【補足】再接続のためだけに使う使い捨ての Config（core の中心的な設定・サービス保持クラス）を作る。
+// 通常は packages/cli/src/config/config.ts の loadCliConfig() が Config を作るが、このコマンドでは
+// 必要最小限の項目だけを渡し、LLM 初期化・ファイル監視・MCP の一括検出は initialize() でスキップする。
+// 各プロパティのコメントにあるとおり、loadCliConfig と挙動をそろえないと「通常セッションならしない通信」が起きる。
 async function createMinimalConfig(): Promise<Config> {
   const settings = loadSettings();
   const cwd = process.cwd();
@@ -91,6 +106,7 @@ async function createMinimalConfig(): Promise<Config> {
     debugMode: false,
     chatRecording: false,
     mcpServers,
+    // 【補足】未承認の gated サーバー（.mcp.json など）の一覧。Config はこれを見て接続を見送る。
     pendingMcpServers: getPendingGatedMcpServers(mcpServers, cwd),
     fileDiscoveryService: fileService,
     mcpServerCommand: settings.merged.mcp?.serverCommand,
@@ -144,6 +160,8 @@ async function createMinimalConfig(): Promise<Config> {
       process.env['https_proxy'] ||
       process.env['HTTP_PROXY'] ||
       process.env['http_proxy'],
+    // 【補足】条件付きスプレッド。fileFiltering が定義されているときだけプロパティを追加する
+    // （undefined を明示的に渡すと既定値が上書きされうるのを避ける書き方）。
     ...(fileFiltering !== undefined ? { fileFiltering } : {}),
   });
 
@@ -164,6 +182,7 @@ async function createMinimalConfig(): Promise<Config> {
   return config;
 }
 
+// 【補足】Error に終了コードを持たせた型。handler の catch で exitCode を読み、process.exit() に渡す。
 interface ReconnectError extends Error {
   exitCode: number;
 }
@@ -200,6 +219,8 @@ class SkippedConnectionError extends Error {
 const SESSION_SCOPE_NOTE =
   'Note: this command reconnects in a separate process; it cannot refresh the MCP tools of an already-running Qwen Code session. Restart that session if its tools remain unavailable.';
 
+// 【補足】ReconnectError を生成するヘルパー。`as ReconnectError` は型アサーション（実行時の変換はしない）で、
+// 直後に exitCode プロパティを代入して実体を型に合わせている。
 function createReconnectError(
   message: string,
   exitCode: number = 1,
@@ -292,6 +313,8 @@ async function discoverAndVerifyConnection(
   }
 }
 
+// 【補足】単一サーバーの再接続。設定に無い名前ならエラー（終了コード 1）。
+// 成功・失敗どちらでも finally で config.shutdown() を呼び、起動した MCP 子プロセスを確実に後片付けする。
 async function reconnectMcpServer(serverName: string): Promise<void> {
   const mcpServers = await getMcpServersFromConfig();
 
@@ -337,6 +360,8 @@ async function reconnectMcpServer(serverName: string): Promise<void> {
   }
 }
 
+// 【補足】全サーバーの再接続（--all）。1 つの Config を使い回し、サーバーごとに順番に検出・検証する。
+// 1 台の失敗で中断せず最後まで続け、失敗件数（スキップは除く）が 1 以上なら最後にまとめて例外を投げる。
 async function reconnectAllMcpServers(): Promise<void> {
   const settings = loadSettings();
   const extensionManager = new ExtensionManager({
@@ -421,6 +446,8 @@ export const reconnectCommand: CommandModule = {
         type: 'boolean',
         default: false,
       })
+      // 【補足】conflicts で「サーバー名と --all の同時指定」を禁止し、check で「どちらも無い」場合を拒否する。
+      // yargs の check は検証失敗時に例外を投げると、そのメッセージを使用法とともに表示する。
       .conflicts('server-name', 'all')
       .check((argv) => {
         const serverName = argv['server-name'];
@@ -444,6 +471,7 @@ export const reconnectCommand: CommandModule = {
       }
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
+      // 【補足】ReconnectError 以外（予期しない例外）では exitCode が undefined なので `?? 1` で 1 にする。
       const exitCode = (error as ReconnectError)?.exitCode ?? 1;
       writeStderrLine(message);
       process.exit(exitCode);

@@ -9,6 +9,12 @@
 // can stay short and the logic stays testable.
 // qwen review の親コマンド。
 // /review スキルが使う提出前の確認やレビュー後の後片付けをまとめ、プロンプトを短く保ちながら処理をテストできるようにする。
+//
+// 【補足】このファイルの役割: `qwen review <subcommand>` の親コマンド。./review/ 配下の各サブコマンド
+// （run, fetch-pr, presubmit, drive, ab-drive, cleanup など）を yargs に登録するだけで、自身は処理を持たない。
+// - 呼び出し元: packages/cli/src/config/config.ts。引数に 'review' が含まれる場合だけ動的 import される
+//   （全サブコマンドを読み込むため重い）。
+// - 新しいサブコマンドを追加するときは、import・.command() 登録・demandCommand のメッセージの 3 か所を更新する。
 
 import type { Argv, CommandModule } from 'yargs';
 import { parseArgsCommand } from './review/parse-args.js';
@@ -56,6 +62,10 @@ import { fetchDiffCommand } from './review/fetch-diff.js';
 import { commentBodyCommand } from './review/comment-body.js';
 import { watchRepoCommand } from './review/watch-repo.js';
 
+// 【補足】yargs の CommandModule。builder で各サブコマンドを .command() でぶら下げ、
+// demandCommand(1, ...) でサブコマンドの指定を必須にする（無ければメッセージ付きで失敗）。
+// .version(false) は親パーサーから継承される --version をこのコマンドでは無効にする。
+// 親コマンド自身の handler は実質的に呼ばれない（下のコメント参照）。
 export const reviewCommand: CommandModule = {
   command: 'review',
   describe:

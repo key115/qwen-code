@@ -19,6 +19,14 @@ import type { Readable } from 'node:stream';
 import { parseLandlockStatus } from './landlock-status.js';
 import { MAX_STATUS_BYTES } from './sandbox-status.js';
 
+// 【補足】このファイルの役割: Landlock ランナー（qwen-landlock-run）を起動して見張る「リレー」プロセスのエントリースクリプト。
+// landlock-execution.ts の executeLandlock() が `node landlock-relay.js <parentPid> <statusPath> <payloadEnvPath> <inputBridge> <runner> ...args`
+// で起動する。処理内容は bwrap-relay.ts とほぼ同一で、違いは起動するバックエンドと状態の解析関数
+// （landlock-status.ts の parseLandlockStatus）のみ。
+// 流れ: 親 PID の監視 → 状態ファイルを O_EXCL で作成 → 環境変数ファイルを読んで削除 → stdin の共有可否判定 →
+// ランナー起動（fd 3 で状態を受信）→ 終了時に状態を判定してファイルに記録し、終了コード／シグナルを中継する。
+
+// 【補足】argv[0]=node, argv[1]=このスクリプトなので slice(2) 以降が実引数。親が消えたら（ppid が変わったら）即終了する。
 const [parentPid, statusPath, payloadEnvPath, inputBridge, runner, ...args] =
   process.argv.slice(2);
 if (process.ppid !== Number(parentPid)) process.exit(1);
@@ -53,6 +61,8 @@ const env = Object.fromEntries(
     return [key, value];
   }),
 );
+// 【補足】stdin をランナーに直接継承できるか判定する（ソケット・端末等の文字デバイス・匿名パイプなら可）。
+// 不可なら入力ブリッジ（--relay-stdin）経由で中継し、それも無ければ「未実行」を記録して 125 で終了する。
 const input = fstatSync(0);
 let shareInput = input.isSocket() || input.isCharacterDevice();
 if (input.isFIFO()) {
@@ -101,6 +111,7 @@ let failed = false;
 // 状態ストリームの通信エラーやデータ量の上限超過は、実行対象が
 // 動いた後にも発生し得るので、実行有無の確認済みとして扱いません（PR #12067 の第2回レビュー）。
 let spawnFailed = false;
+// 【補足】fd 3 の状態ストリームを MAX_STATUS_BYTES まで蓄積する。超過やストリームエラーは「不明」扱い。
 const statusStream = child.stdio[3] as Readable;
 statusStream.on('data', (chunk: Buffer) => {
   bytes += chunk.length;
@@ -126,6 +137,8 @@ child.on('close', (code, signal) => {
   // その事実を明示し、終了処理が調査用にディレクトリを保持せず
   // 片付けられるようにします。他の失敗時はフィールドを省略します。
   // 実行の証拠がないだけでは、未実行とは判断できません。
+  // 【補足】シグナル終了 → interrupted、起動失敗 → 未実行を明示、その他の失敗 → 不明、正常 → parseLandlockStatus で判定。
+  // 最後に同じシグナル／終了コードで自分も終わり、親から見てリレーを透過的にする。
   const status = signal
     ? { state: 'interrupted' }
     : failed

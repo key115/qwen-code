@@ -1518,6 +1518,9 @@ export async function backfillWorkspaceSessionPrs(
       // Every url source is checked once here: a remote-derived url can
       // exceed the bound too (an absurd origin), and the sidecar writer
       // declines what the reader would reject.
+      // URL のすべての情報源をここで 1 回だけ検査する: リモートから導出した URL も上限を
+      // 超えうる（とんでもない origin の場合）し、サイドカーの書き込み側は読み取り側が
+      // 拒否するものを辞退する。
       if (url === undefined || !isValidSessionPrUrl(url)) {
         result.unresolved += 1;
         continue;
@@ -1528,6 +1531,13 @@ export async function backfillWorkspaceSessionPrs(
       // lacks falls back to the fork's — both are different PRs, so the URL is
       // declined rather than substituted. A url form names its own repository
       // explicitly and is not gated here.
+      //
+      // 日本語
+      // `--repo` を通じてだけ指定された番号は、ユーザーが指定したリポジトリでバインドしなければ
+      // ならない。信頼済みの親ページがあるときの `me/fork` は親の同じ番号の PR に解決され、
+      // ページに無い番号に対する `parent/repo` はフォークのものにフォールバックする——どちらも
+      // 別の PR なので、URL を差し替えるのではなく辞退する。URL 形式は自身のリポジトリを
+      // 明示しているので、ここではゲートしない。
       const forms = qualifiedForms.get(number);
       if (
         number !== candidate.conventionNumber &&
@@ -1544,6 +1554,10 @@ export async function backfillWorkspaceSessionPrs(
       // `/review <url>` form that resolved another repo's URL (the fork
       // layout) must not pair with the page repo's same-numbered PR — a
       // DIFFERENT PR whose terminal state would poison this binding.
+      // ページの状態は、その番号に対するページ「自身」の URL のもの: 別リポジトリの URL に
+      // 解決された `/review <url>` 形式（フォーク構成）を、ページのリポジトリの同じ番号の
+      // PR と組み合わせてはならない——それは「別の」PR で、その終了状態（merged/closed）が
+      // このバインディングを汚染してしまう。
       const state =
         pageMapTrusted && pageUrlByNumber.get(number) === url
           ? pageStateByNumber.get(number)
@@ -1558,6 +1572,17 @@ export async function backfillWorkspaceSessionPrs(
     // binding that lands between the snapshot read and this write is never
     // dropped and the slots are recomputed around it; sequential capped
     // upserts instead cascaded evictions through the list.
+    //
+    // 日本語
+    // 上限枠は、この実行が解決しなかった・再解決できないエントリ（ダイアログで作成された
+    // バインディング、gh の一覧範囲から外れた PR）と共有される: それらが先に枠を取り、
+    // 解決済みの番号はその周りで切り詰められ、押し出されたものは overLimit に数える。計画は
+    // 変更キュー（mutation queue）の中で最新のリストに対して確定するので、スナップショット
+    // 読み取りからこの書き込みまでの間に追加されたバインディングが捨てられることはなく、
+    // 枠はそれを考慮して再計算される。以前のように上限付きの upsert を順に行うと、追い出しが
+    // リスト全体に連鎖してしまった。
+    // 【補足】droppable = この計画が「入れ替えてよい」番号の集合（既存のもの、今回解決したもの、
+    // ライブバインド時の古いレビュー）。
     const droppable = new Set(
       numbers.filter(
         (number) => existingNumbers.has(number) || urls.has(number),
@@ -1569,7 +1594,11 @@ export async function backfillWorkspaceSessionPrs(
     // A closed generation is a whole-run condition, not a per-session write
     // failure: surface it to the route (which reports the workspace as
     // failed) instead of miscounting it in writeErrors.
+    // 世代が閉じたことは、セッション単位の書き込み失敗ではなく実行全体の状態: writeErrors に
+    // 誤って数えるのではなく、ルートに伝える（ルートはそのワークスペースを失敗として報告する）。
     assertGenerationOpen();
+    // 【補足】commit: サイドカーへの実際の書き込み処理。後でアーカイブコーディネーターの
+    // レーン（lane）内で実行され、同じセッションのアーカイブ/削除と直列化される。
     const commit = async (): Promise<void> => {
       // The shared lane excludes transitions that are IN FLIGHT, but one may
       // have completed between the pre-lane location/snapshot and this
@@ -1579,6 +1608,15 @@ export async function backfillWorkspaceSessionPrs(
       // directory. The sweep keeps its pre-lane path on purpose: a session
       // that moved mid-scan is re-bound by a later sweep from its new
       // transcript, and writing here would leave a stray sidecar.
+      //
+      // 日本語
+      // 共有レーンは「進行中の」遷移を排除するが、レーンに入る前の場所/スナップショット取得から
+      // この書き込みまでの間に、遷移が完了している可能性はある。ライブバインドはレーン内で
+      // 再解決し、セッションが「今」ある場所に書き込む: 削除されたセッションのサイドカーを
+      // 復活させてはならず、アーカイブされたセッションのバインディングをアクティブ側の
+      // ディレクトリに置き去りにしてもならない。一括処理は意図的にレーン前のパスを使う:
+      // スキャン中に移動したセッションは後の一括処理で新しいトランスクリプトから再バインド
+      // されるので、ここで書き込むと迷子のサイドカーが残ってしまう。
       let commitPrPath = prPath;
       if (liveCandidate) {
         let location: SessionArchiveState | 'conflict' | undefined = undefined;
@@ -1589,6 +1627,8 @@ export async function backfillWorkspaceSessionPrs(
         } catch {
           // An unknown location cannot be written safely: do not assume
           // active and resurrect metadata under the wrong state.
+          // 場所が不明なら安全に書き込めない: active だと仮定して誤った状態の下に
+          // メタデータを復活させてはならない。
           return;
         }
         if (location === 'active' || location === 'archived') {
@@ -1602,6 +1642,9 @@ export async function backfillWorkspaceSessionPrs(
           // a brand-new turn whose transcript has not been written yet; one
           // the bridge no longer knows was deleted and must not be
           // resurrected. Any throw means liveness cannot be proven; skip.
+          // どちらの状態にもトランスクリプトが無い。ブリッジがまだ所有しているセッションなら
+          // トランスクリプトがまだ書かれていない新しいターン。ブリッジがもう知らないものは
+          // 削除済みであり、復活させてはならない。例外が出たら生存を証明できないのでスキップする。
           try {
             runtime.bridge.getSessionSummary(candidate.sessionId);
           } catch {
@@ -1609,6 +1652,9 @@ export async function backfillWorkspaceSessionPrs(
           }
         }
       }
+      // 【補足】replaceSessionPrs(path, updater): サイドカーを読み込み、updater に最新の
+      // 内容（fresh）を渡して新しい配列を受け取り、書き戻す（read-modify-write）。
+      // updater が null を返すと書き込みを行わない。戻り値 persisted は書き込んだかどうか。
       const persisted = await replaceSessionPrs(commitPrPath, (fresh) => {
         assertGenerationOpen();
         // Under the archive lane no archive/delete rename can interleave
@@ -1618,6 +1664,14 @@ export async function backfillWorkspaceSessionPrs(
         // A live `/review` bind is exempt only after the re-check above
         // proved the session still exists (a bridge-owned new turn); a
         // deleted one returned already.
+        //
+        // 日本語
+        // アーカイブレーン内では、アーカイブ/削除によるリネームがこの書き込みと交錯することは
+        // ない。それでも存在確認は、レーンを取らない経路で削除されたトランスクリプトも
+        // カバーするので、計画がこのアーカイブ状態から消えたセッションのサイドカーを復活させる
+        // ことはない。ライブの `/review` バインドが免除されるのは、上の再確認でセッションが
+        // まだ存在する（ブリッジが所有する新しいターン）と証明された場合だけで、削除済みの
+        // ものはすでに return している。
         if (!liveCandidate && !existsSync(transcriptPath)) {
           return null;
         }
@@ -1625,6 +1679,11 @@ export async function backfillWorkspaceSessionPrs(
         // entries plan under their real identity and their state unblocks
         // the refresh sweep. The re-check keeps a concurrently landed
         // non-legacy rewrite of the same number untouched.
+        //
+        // 日本語
+        // まずレガシーの偽 URL を修復する（Aone のみ）。そうすれば修復されたエントリは本当の
+        // 識別情報で計画され、その状態によって更新の一括処理が進めるようになる。再確認により、
+        // 並行して書き込まれた同じ番号のレガシーでない書き換えには手を付けない。
         const base =
           repairs.size === 0
             ? fresh
@@ -1646,11 +1705,26 @@ export async function backfillWorkspaceSessionPrs(
         // Snapshot-held numbers this run re-offers are occupants, not
         // additions (heldInFresh below) — a same-PR re-bind preserves
         // createdAt, so identity here is snapshot membership, not age.
+        //
+        // 日本語
+        // この計画の対象になるのはスナップショットで見たエントリだけ。それより新しいものは、
+        // この実行が計画しなかったバインディングであり、保持しなければならない。この実行が
+        // 再提案するスナップショット内の番号は「追加」ではなく「占有者」（下の heldInFresh）——
+        // 同じ PR の再バインドは createdAt を保持するので、ここでの同一性は古さではなく
+        // スナップショットに含まれていたかどうかで判断する。
+        // 【補足】plannedFor(entry) が true のエントリは「この計画が並べ替え/切り詰めしてよい」もの、
+        // false のものは「外部（foreign）」として枠を確保したまま残す。
         const plannedFor = (entry: SessionPr): boolean => {
           // Same-PR identity is number + canonical url, as in
           // upsertSessionPr: a binding to another repository's
           // same-numbered PR is foreign to this plan and keeps its slot;
           // trimming it would let a later run flip it to this repo's PR.
+          //
+          // 日本語
+          // 同じ PR かどうかは、upsertSessionPr と同じく「番号＋正規化 URL」で判断する: 別の
+          // リポジトリの同じ番号の PR へのバインディングはこの計画にとって外部のものであり、
+          // 枠を保持する。それを切り詰めると、後の実行でこのリポジトリの PR に入れ替わって
+          // しまいかねない。
           const resolved =
             numberToUrl.get(entry.number) ?? urls.get(entry.number);
           // Aone fails CLOSED unless the entry is provably one of this
@@ -1662,6 +1736,14 @@ export async function backfillWorkspaceSessionPrs(
           // anything else stays foreign and kept. GitHub keeps the
           // fail-open default: an unlisted convention binding stays
           // re-plannable.
+          //
+          // 日本語
+          // Aone は、エントリがこのリポジトリ自身の MR だと証明できる場合——この実行で参照により
+          // 裏付けられたか、この repoPath の detailUrl の形と完全に一致する（以前に成功した
+          // バインドや修復が永続化した形）——を除き、フェイルクローズする。形のチェックがある
+          // おかげで、満杯のサイドカーの再計画エントリを、毎回の実行で参照予算を使って
+          // 再確認することなく切り詰め可能に保てる。それ以外は外部として保持する。GitHub は
+          // フェイルオープンのデフォルトを維持する: 一覧に無い規約バインディングも再計画可能。
           const samePr = aoneRepo
             ? (resolved !== undefined &&
                 canonicalSessionPrUrl(entry.url) ===
@@ -1681,6 +1763,8 @@ export async function backfillWorkspaceSessionPrs(
         // Fresh-foreign numbers already hold their slots; billing them
         // again as plan members trims a snapshot binding even though the
         // cap is never exceeded.
+        // 最新側の外部の番号はすでに枠を持っている。それらを計画メンバーとして再度数えると、
+        // 上限を超えていないのにスナップショットのバインディングを切り詰めてしまう。
         const foreignNumbers = new Set(
           foreignEntries.map((entry) => entry.number),
         );
@@ -1702,6 +1786,19 @@ export async function backfillWorkspaceSessionPrs(
           // recorded, GitDialog creates included) sits above reviews on
           // that ladder for the same reason, so a weak candidate never
           // displaces it either.
+          //
+          // 日本語
+          // 由来（provenance）の権威——サイドカー自身の上限ルール——で切り詰め、同順位の中では
+          // 計画内の位置が古いものから切り詰める。計画メンバーはすべて、この実行が付ける由来の
+          // 順位を持つ（規約番号はセッション自身の PR、それ以外はレビュー）。さらに再提案された
+          // 占有者は、永続化されたエントリがサイドカーの序列で持つ順位も保持する:
+          // セッションが作成した PR を `/review 100` で再び言及しても、レビューに格下げされて
+          // より新しいレビューに押し出されてはならない——また由来情報「なし」で永続化された
+          // 占有者（由来が記録される前のすべてのバインディング。GitDialog での作成も含む）も
+          // 同じ理由でその序列ではレビューより上に位置するので、弱い候補がそれを押し出す
+          // こともない。
+          // 【補足】rank(): 由来の権威（数値が大きいほど強い）。ソートは「順位の昇順→位置の昇順」で、
+          // 先頭から (plan.length - slots) 件を追い出す。
           result.overLimit += plan.length - slots;
           const heldSource = new Map(
             base.map((entry) => [entry.number, entry.source] as const),
@@ -1729,6 +1826,9 @@ export async function backfillWorkspaceSessionPrs(
         // Occupants are not requests: a live bind must not report nine
         // older reviews as "already bound". Only numbers this run planned
         // for count, matching the sweep (where every plan number is one).
+        // 占有者はリクエストではない: ライブバインドが古いレビュー 9 件を「バインド済み」と
+        // 報告してはならない。数えるのはこの実行が計画した番号だけで、一括処理（計画の番号が
+        // すべてそれにあたる）と一致させる。
         const requestedNumbers = new Set(numbers);
         result.alreadyBound += plan.filter(
           (number) => requestedNumbers.has(number) && freshNumbers.has(number),
@@ -1754,6 +1854,24 @@ export async function backfillWorkspaceSessionPrs(
         // (a url names its repository by path), or on Aone the exact
         // detailUrl shape for this repoPath. Anything else stays as it is
         // until a later run can attest it.
+        //
+        // 日本語
+        // この実行での順位が、永続化された由来より高い再提案の占有者（`/review` でバインド
+        // された番号で、今は `pr-<N>` 規約によってセッションがその PR のために存在するもの）は、
+        // その場で昇格させる——URL・createdAt・位置はそのままで、格下げは決してしない——
+        // upsertSessionPrs が同じ URL の再提案を格上げするのと同じやり方。そうしないと、
+        // 上の切り詰めはこの計画処理の中でしかエントリを守れず、上限付きの他の書き込み側は
+        // すべて弱い永続順位を見て、セッション自身の PR を先に追い出してしまう。新しい
+        // オブジェクトにするので、下の no-op（変更なし）チェックが昇格を書き込み対象とみなす。
+        //
+        // 由来の付与には計画に含まれるだけでは「不十分」: plannedFor は GitHub で番号を
+        // この実行で解決できないときにフェイルオープンする。それは切り詰め可能性（元に戻せる）
+        // には問題ないが、由来（永続的）には問題がある——規約番号にいる外部の同じ番号の占有者が、
+        // セッションの最高権威のバインディングになってしまう。付与には「裏付けのある」同一性が
+        // 必要で、それは upsertSessionPrs が格上げに課す基準と同じ: エントリの正規化 URL が
+        // gh がその番号に対して解決したもの、またはこのワークスペース自身の
+        // `<remote>/pull/<N>` の形（URL はパスでリポジトリを示す）、Aone ではこの repoPath の
+        // detailUrl の形と完全に一致すること。それ以外は、後の実行で裏付けられるまでそのまま残す。
         const attested = (entry: SessionPr): boolean => {
           if (aoneRepo) {
             return isAoneDetailUrlForRepo(
@@ -1770,6 +1888,13 @@ export async function backfillWorkspaceSessionPrs(
           // disjunct a parent-bound convention occupant could never be
           // attested — and never promoted — in that layout. Gated on
           // pageMapTrusted: a divergent page must not attest anything.
+          //
+          // 日本語
+          // フォーク構成では、ワークスペース自身の番号は「確認済み」の親ページ上にある:
+          // numberToUrl はフォークのキーでゲートされ、リモートの形はフォークの URL なので、
+          // この選言（OR 条件）が無いと、親にバインドされた規約の占有者はその構成では決して
+          // 裏付けられず——昇格もされない。pageMapTrusted でゲートする: 食い違ったページが
+          // 何かを裏付けてはならない。
           const pageUrl = pageUrlByNumber.get(entry.number);
           return (
             (resolved !== undefined &&
@@ -1802,6 +1927,13 @@ export async function backfillWorkspaceSessionPrs(
         // number appears exactly once — with the FIRST command. The
         // convention number alone mints NO role — `fix` is an explicit
         // metadata-route binding, never inferred from a worktree.
+        //
+        // 日本語
+        // コマンド位置による役割: 最初の言及のコマンドが仕事の種類を示す。Map のコンストラクタは
+        // キーが重複すると後勝ちだが、重複はここに届かない: collectCommandPrNumbers.noteMention が
+        // 上流で番号ごとに重複を除き、2 つ目の言及を追加しないので、各番号はちょうど 1 回——
+        // 「最初の」コマンドとともに——現れる。規約番号だけでは役割を生まない——`fix` は
+        // メタデータルートで明示されるバインディングであり、ワークツリーから推測されることはない。
         const roleByNumber = new Map<number, SessionPrRole>(
           candidate.mentions.map((mention) => [
             mention.number,
@@ -1816,6 +1948,9 @@ export async function backfillWorkspaceSessionPrs(
           // evicted concurrently has no URL here; re-adding it url-less
           // would fail isValidSessionPr and void the whole sidecar. Skip
           // it and let the next run re-bind it.
+          // スナップショットに含まれていた番号は URL ループでスキップされたので、並行して
+          // 追い出されたものはここで URL を持たない。URL なしで再追加すると isValidSessionPr に
+          // 失敗してサイドカー全体が無効になる。スキップして次回の実行で再バインドさせる。
           if (url === undefined) continue;
           const state = states.get(number);
           const role = roleByNumber.get(number);
@@ -1835,6 +1970,11 @@ export async function backfillWorkspaceSessionPrs(
         // Compare against the PERSISTED list, not the repaired one: when a
         // repair rewrote an entry in `base`, `next` matching `base` is the
         // change that must commit, not a no-op.
+        // 修復後のリストではなく「永続化されている」リストと比較する: 修復が `base` 内の
+        // エントリを書き換えた場合、`next` が `base` と一致することは no-op ではなく、
+        // 書き込むべき変更である。
+        // 【補足】要素の比較は `===`（参照の同一性）で行う。変更したエントリはスプレッドで
+        // 新しいオブジェクトになっているので、変更があれば必ず不一致になる。
         return next.length === fresh.length &&
           next.every((entry, index) => entry === fresh[index])
           ? null
@@ -1850,8 +1990,20 @@ export async function backfillWorkspaceSessionPrs(
         // the freshest list, so a bind queued between the rewrite's commit
         // and the sync keeps its slot instead of being clobbered by the
         // rewrite-time snapshot. No-op when the session is not live.
+        //
+        // 日本語
+        // 他のバインディング書き込み側はすべて、ブリッジ上に読み込まれたエントリをサイドカーと
+        // 同期させている。上限付きの計画は番号を追い出すことがあり、古いエントリが残ると
+        // デーモン再起動まではサマリーのマージでそれらが復活してしまう。同期は変更キューの中で
+        // 最新のリストに対して行うので、書き換えの確定から同期までの間にキューに入った
+        // バインドは、書き換え時のスナップショットで上書きされずに枠を保持する。セッションが
+        // 生存中でなければ何もしない。
+        // 【補足】updater が null を返すのでファイルは書き換えず、キュー内で最新の内容を
+        // 読むためだけに replaceSessionPrs を使っている。`setSessionPrs?.(...)` は
+        // メソッドが存在するときだけ呼ぶオプショナル呼び出し。
         await replaceSessionPrs(commitPrPath, (fresh) => {
           // Never publish into a retired generation's bridge.
+          // 退役した世代のブリッジには決して公開しない。
           assertGenerationOpen();
           runtime.bridge.setSessionPrs?.(
             candidate.sessionId,
@@ -1867,6 +2019,14 @@ export async function backfillWorkspaceSessionPrs(
       // this holds the session neither can move the transcript or sidecar
       // out from under the atomic write, and the sync publishes a list the
       // archive move cannot have split.
+      //
+      // 日本語
+      // 共有レーンは書き換え「と」生存エントリの同期の両方にまたがる: アーカイブと削除は
+      // リネームの間ずっと排他レーンを取るので、これを保持している間はどちらもアトミックな
+      // 書き込みの最中にトランスクリプトやサイドカーを移動できず、同期はアーカイブによる
+      // 移動で分断されていないリストを公開する。
+      // 【補足】読み取り/書き込みロック（Java の ReadWriteLock）に近い考え方: バックフィルは
+      // 共有（shared）ロック、アーカイブ/削除は排他（exclusive）ロックを取る。
       await (options.archiveCoordinator
         ? options.archiveCoordinator.runSharedMany(
             [candidate.sessionId],
@@ -1882,12 +2042,17 @@ export async function backfillWorkspaceSessionPrs(
       }
       // One unwritable (or concurrently archiving) sidecar must not abort
       // the whole workspace; the next run re-plans it.
+      // 書き込めない（または並行してアーカイブ中の）サイドカーが 1 つあっても、ワークスペース
+      // 全体を中断してはならない。次回の実行で再計画される。
+      // 【補足】世代終了とドレインだけは実行全体の中断条件なので上で再 throw している。
       result.writeErrors = (result.writeErrors ?? 0) + 1;
     }
   }
   // A live bind bypasses the sweep route, which owns the catalog mark for
   // its own runs. Publish here so the badge does not wait for unrelated
   // catalog churn.
+  // ライブバインドは一括処理のルート（自分の実行についてはカタログ更新の通知を受け持つ）を
+  // 経由しない。ここで公開して、バッジ表示が無関係なカタログの変化を待たずに済むようにする。
   if (options.liveCommand && result.written > 0) {
     publishSessionPrWrites(runtime);
   }
@@ -1898,10 +2063,17 @@ export async function backfillWorkspaceSessionPrs(
  * Publishes sidecar writes to the sidebar: drops the list cache and advances
  * the catalog revision so live-state clients refetch (~2 s). Call it only
  * after a write that changed something.
+ *
+ * 日本語
+ * サイドカーへの書き込みをサイドバーに公開する: 一覧キャッシュを破棄し、カタログの
+ * リビジョンを進めて、ライブ状態のクライアントに再取得させる（約 2 秒）。何かを変更した
+ * 書き込みの後にだけ呼ぶこと。
  */
 function publishSessionPrWrites(runtime: WorkspaceRuntime): void {
   // A generation retired after its last commit must not notify its obsolete
   // bridge; the successor owns the catalog now.
+  // 最後の書き込みの後に退役した世代は、古いブリッジに通知してはならない。カタログは
+  // 今は後継の世代が所有している。
   runtime.generationGuard?.assertOpen();
   invalidateWorkspaceSessionListCache({
     runtimeBaseDir: runtime.sessionRuntimeBaseDir,
@@ -1916,6 +2088,15 @@ function publishSessionPrWrites(runtime: WorkspaceRuntime): void {
  * just admitted. The transcript sweep would find the same command later (or
  * never, for a brand-new session), so the live path injects it instead of
  * waiting. Best-effort: callers must not fail the prompt on a binding error.
+ *
+ * 日本語
+ * デーモンが受け付けたばかりの `/review` または `/verify-pr` プロンプトが指定する PR を
+ * バインドする。トランスクリプトの一括処理は同じコマンドを後で見つける（真新しい
+ * セッションなら永遠に見つけない）ので、ライブ経路では待たずにそれを注入する。
+ * ベストエフォート: 呼び出し側はバインドのエラーでプロンプトを失敗させてはならない。
+ * 【補足】呼び出し元: ./session-prompt-admission.ts の admitSessionPrompt()（投げっぱなしで呼ぶ）。
+ * 信頼されていないワークスペースや、PR コマンドでないプロンプトでは何もせず undefined を返す。
+ * 第 2・第 3 引数に undefined を渡すと、デフォルト引数（本物の gh 呼び出し関数）が使われる。
  */
 export async function bindSessionPrsFromPromptCommand(
   runtime: WorkspaceRuntime,
@@ -1931,6 +2112,11 @@ export async function bindSessionPrsFromPromptCommand(
   });
 }
 
+// 【補足】`POST /sessions/backfill-prs` を登録する。`deps.mutate()` は変更系リクエスト用の
+// 認証ゲート（../auth.ts の createMutationGate() が作る Express ミドルウェア）。全ワークスペースを順に処理し、
+// 信頼されていないものはエラー付きの空結果としてスキップ、1 つの失敗は他を止めない。
+// 応答は `{ v: 1, workspaces, scanned, bound }`（v はレスポンス形式のバージョン）。
+// 呼び出し元: ../server.ts のルート登録処理。
 export function registerSessionPrBackfillRoutes(
   app: Application,
   deps: {
@@ -1973,6 +2159,13 @@ export function registerSessionPrBackfillRoutes(
           // invisible until the cache scope is dropped and the revision
           // advances. Gate on writes, not additions: a capped plan can
           // evict an entry while adding none.
+          //
+          // 日本語
+          // この機能の他のカタログ変更と同じ組み合わせ: サイドバーの再取得はカタログの
+          // バージョンでゲートされているので、永続化された書き換え——新しいバインディングでも
+          // 追い出しだけの計画でも——は、キャッシュの範囲が破棄されリビジョンが進むまで見えない。
+          // 追加数ではなく書き込み数でゲートする: 上限付きの計画は何も追加せずにエントリを
+          // 追い出すことがあるため。
           if (result.written > 0) publishSessionPrWrites(runtime);
           workspaces.push(result);
         } catch (error) {

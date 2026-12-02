@@ -43,14 +43,40 @@ import {
   HookCommandIsolationUnavailableError,
 } from './hook-command-cgroup.js';
 
+// 【補足】このファイルの役割: 実行計画に載ったフックを実際に動かす「実行エンジン」。
+// - フック種別ごとに振り分ける: command（シェルコマンドを子プロセスで実行）は本ファイルで直接、
+//   http は httpHookRunner.ts、function は functionHookRunner.ts、prompt（LLM に判定させる）は
+//   promptHookRunner.ts に委譲する。async: true の command フックは asyncHookRegistry.ts に登録して
+//   バックグラウンド実行する。
+// - 呼び出し元: packages/core/src/hooks/hookEventHandler.ts の executeHooks() が
+//   executeHooksParallel() / executeHooksSequential() を呼ぶ。HookRunner 自体は hookSystem.ts で生成される。
+//   ホスト型サーバー（packages/cli/src/serve/managed-hook-runtime.ts, managed-extension-hook.ts）も
+//   executeHook() のオプションや commandInvocation() / commandResult() を再利用する。
+// - command フックの入出力契約（Claude Code 互換）: 入力 JSON を stdin に渡し、終了コード 0=成功、
+//   2=ブロッキングエラー（stderr を理由として扱う）、それ以外=非ブロッキングエラー。stdout が JSON
+//   オブジェクトなら構造化出力（HookOutput）として解釈し、そうでなければプレーンテキストとして扱う。
+// - ファイルの大部分はプロセス管理: タイムアウト/中断時にフックが起動した子孫プロセスまで確実に終了させる
+//   （POSIX はプロセスグループへのシグナル、Windows は taskkill /t、Linux の隔離モードは cgroup）。
+
 const debugLogger = createDebugLogger('TRUSTED_HOOKS');
 
 /**
  * Maximum length for stdout/stderr output (1MB)
  * Prevents memory issues from unbounded output
+ *
+ * 日本語
+ * stdout/stderr 出力の最大長（1MB）。
+ * 無制限な出力によるメモリ問題を防ぐ。
  */
 const MAX_OUTPUT_LENGTH = 1024 * 1024;
 
+// 【補足】プロセス終了まわりの定数:
+// - HOOK_TERMINATE_GRACE_MS: SIGTERM 送信後、SIGKILL に格上げするまでの猶予（ミリ秒）。
+// - HOOK_PROCESS_GROUP_POLL_MS: プロセスグループの生存確認をポーリングする間隔。
+// - HOOK_CHILD_CLOSE_WAIT_MS: 終了処理後に子プロセスの 'close' イベントを待つ上限。
+// - activeHookCgroups: cgroup 隔離で起動した子プロセス → その cgroup の対応表（親終了時の後始末用）。
+// - SURVIVING_HOOK_*: 親プロセス終了後も生き残る種類のフック（後述）を監視するスーパーバイザー用。
+//   124 は GNU timeout コマンドと同じ「タイムアウトで終了」を表す慣例の終了コード。
 const HOOK_TERMINATE_GRACE_MS = 2000;
 const HOOK_PROCESS_GROUP_POLL_MS = 50;
 const HOOK_CHILD_CLOSE_WAIT_MS = 1000;
@@ -63,6 +89,20 @@ const SURVIVING_HOOK_SUPERVISOR_GRACE_MS =
 
 // An eval source works in both TypeScript development and the single-file CLI
 // bundle without shipping a second executable asset beside the entry point.
+//
+// 日本語
+// eval で実行するソース文字列にしておけば、TypeScript での開発時と単一ファイルの CLI バンドルの
+// どちらでも動き、エントリーポイントの横に 2 つ目の実行ファイルを同梱せずに済む。
+//
+// 【補足】これは「生き残りフック（surviving hook）」用のスーパーバイザー（監視役）プロセスの
+// ソースコードで、`node --eval` で別プロセスとして起動される（executeCommandHook() 参照）。
+// MessageDisplay / StopFailure / SessionDelete のように、CLI 本体が終了直前・終了後でも完了すべき
+// フックは、親から切り離された（detached）このスーパーバイザー配下で実行される。動作:
+// 1. 一時ファイルに書かれた入力 JSON を stdin としてフックコマンドを起動し、ファイルを削除。
+// 2. fd 3 経由で親へ `pid:<PID>` と `outcome:<結果>` を 1 行ずつ通知する。
+// 3. 自前のタイムアウトで SIGTERM → 猶予後 SIGKILL（Windows は taskkill /t）を行う。
+// String.raw のテンプレートリテラルなので中身は実行時の文字列であり、`${...}` の部分だけ
+// 定数値が埋め込まれる。この文字列の内部にはコメントを追加してはいけない（値が変わるため）。
 const SURVIVING_HOOK_SUPERVISOR_SOURCE = String.raw`
 'use strict';
 
@@ -247,11 +287,14 @@ timeoutHandle = setTimeout(() => {
 }, timeout);
 `;
 
+// 【補足】実行中の（POSIX 上の）フック子プロセス集合。CLI 本体がシグナルや exit で終了するとき、
+// これらを強制終了してゾンビ/孤児プロセスが残らないようにする（registerActivePosixHookProcess 参照）。
 const activePosixHookProcesses = new Set<ChildProcess>();
 let parentExitCleanupRegistered = false;
 
 /**
  * Exit code constants for hook execution
+ * （フック実行の終了コード定数。0=成功、1=非ブロッキングエラー。2 はブロッキングエラーとして別扱い）
  */
 const EXIT_CODE_SUCCESS = 0;
 const EXIT_CODE_NON_BLOCKING_ERROR = 1;
@@ -263,6 +306,16 @@ const EXIT_CODE_NON_BLOCKING_ERROR = 1;
  * JSON `additionalContext` does reach the model (PostToolUse, SubagentStart,
  * ...), so a hook that merely prints a log line does not start injecting it
  * into tool results or subagent prompts.
+ *
+ * 日本語
+ * 正常終了時のプレーンテキスト stdout を、追加コンテキスト（additional context）としてモデルに
+ * 渡すイベント。Claude Code が昇格させるイベントと一致させている。それ以外のイベントでは、
+ * JSON の `additionalContext` ならモデルに届くもの（PostToolUse, SubagentStart など）であっても、
+ * プレーンテキストはシステムメッセージに変換し続ける。こうすることで、単にログ行を出力するだけの
+ * フックが、その内容をツール結果やサブエージェントのプロンプトに注入し始めることを防ぐ。
+ *
+ * 【補足】ReadonlySet は読み取り専用ビューの型（Java の Collections.unmodifiableSet に相当するが、
+ * 実体は普通の Set で、型チェック上だけ変更メソッドが使えない）。
  */
 const PLAIN_TEXT_CONTEXT_EVENTS: ReadonlySet<HookEventName> = new Set([
   HookEventName.SessionStart,
@@ -271,15 +324,21 @@ const PLAIN_TEXT_CONTEXT_EVENTS: ReadonlySet<HookEventName> = new Set([
   HookEventName.PreCompact,
 ]);
 
+// 【補足】ESRCH は「該当プロセスが存在しない」ことを示す errno。
 function isNoSuchProcessError(error: unknown): boolean {
   return (error as NodeJS.ErrnoException)?.code === 'ESRCH';
 }
 
+// 【補足】プロセスグループ全体にシグナルを送る。process.kill(-pid) のように PID を負数にすると、
+// その PID をリーダーとするプロセスグループ全員に届く（POSIX の kill(2) の仕様）。
+// 戻り値: 'sent'=送信成功、'gone'=既に存在しない、'failed'=その他の失敗（呼び出し側が代替手段を取る）。
 function signalProcessGroup(
   pid: number,
   signal: NodeJS.Signals,
 ): 'sent' | 'gone' | 'failed' {
   // Negating PID 1 broadcasts to every permitted process on POSIX.
+  // POSIX では PID 1 を負にすると（-1）権限のある全プロセスにブロードキャストされてしまう。
+  // 【補足】そのため pid <= 1 は危険値として拒否する安全装置。
   if (!Number.isSafeInteger(pid) || pid <= 1) {
     debugLogger.warn(
       `Refusing ${signal} for hook process group ${pid}: not a safe integer greater than 1`,
@@ -300,6 +359,7 @@ function signalProcessGroup(
   }
 }
 
+// 【補足】シグナル 0 は実際には何も送らず「存在確認」だけを行う慣用句。
 function isProcessGroupAlive(pid: number): boolean {
   if (!Number.isSafeInteger(pid) || pid <= 1) return false;
   try {
@@ -310,6 +370,9 @@ function isProcessGroupAlive(pid: number): boolean {
   }
 }
 
+// 【補足】プロセスグループが消えるまで最大 timeoutMs ポーリングで待つ。消えたら true、期限切れなら false。
+// `await new Promise(resolve => setTimeout(resolve, ms))` は Java の Thread.sleep に相当する非同期スリープ
+// （スレッドをブロックせず、イベントループに制御を返す）。
 async function waitForProcessGroupExit(
   pid: number,
   timeoutMs: number,
@@ -332,9 +395,12 @@ function killDirectChild(child: ChildProcess, signal: NodeJS.Signals): void {
     child.kill(signal);
   } catch {
     // The process already exited.
+    // プロセスは既に終了している。
   }
 }
 
+// 【補足】CLI 本体の終了時（exit / シグナル受信時）に、実行中の全フックプロセスを SIGKILL する。
+// exit ハンドラー内では非同期処理を待てないため、猶予なしで即座に強制終了する同期処理になっている。
 function forceKillActivePosixHookProcesses(): void {
   for (const child of activePosixHookProcesses) {
     const unit = activeHookCgroups.get(child);
@@ -344,6 +410,7 @@ function forceKillActivePosixHookProcesses(): void {
         unit.kill();
       } catch {
         // A failed cgroup cleanup cannot provide a drained receipt.
+        // cgroup の後始末に失敗した場合、「プロセスが空になった」証明は得られない（ここでは何もできない）。
       }
       continue;
     }
@@ -358,6 +425,9 @@ function forceKillActivePosixHookProcesses(): void {
   }
 }
 
+// 【補足】CLI 本体が SIGINT/SIGTERM 等を受けたときのハンドラー。フックプロセスを殺した後、
+// 他にもこのシグナルのリスナーがあればそちらに処理を任せる。自分しかいなければ自分を外して
+// 同じシグナルを自プロセスに送り直し、Node.js 既定の終了動作（シグナルによる終了）を再現する。
 function handleParentSignal(signal: NodeJS.Signals): void {
   forceKillActivePosixHookProcesses();
   if (
@@ -372,6 +442,9 @@ function handleParentSignal(signal: NodeJS.Signals): void {
   process.kill(process.pid, signal);
 }
 
+// 【補足】フック子プロセスを追跡対象に登録する（Windows は対象外）。最初の 1 件の登録時にだけ
+// process の exit/シグナルリスナーを付け、最後の 1 件が外れたら unregister 側でリスナーを外す。
+// prependListener で他のリスナーより先に呼ばれるようにしている。
 function registerActivePosixHookProcess(child: ChildProcess): void {
   if (process.platform === 'win32' || !child.pid) {
     return;
@@ -400,6 +473,10 @@ function unregisterActivePosixHookProcess(child: ChildProcess): void {
   }
 }
 
+// 【補足】POSIX のプロセスグループを段階的に終了させる:
+// 1. SIGTERM を送る（既に存在しなければ終了）。グループ送信に失敗したら signalFallback で直接の子に送る。
+// 2. graceMs の間、グループの消滅を待つ。
+// 3. まだ残っていれば SIGKILL に格上げする。
 async function terminatePosixProcessGroup(
   pid: number,
   graceMs = HOOK_TERMINATE_GRACE_MS,
@@ -431,6 +508,8 @@ async function terminatePosixHookProcessTree(
   graceMs = HOOK_TERMINATE_GRACE_MS,
 ): Promise<void> {
   // executeCommandHook makes child.pid the process-group leader on POSIX.
+  // POSIX では executeCommandHook が child.pid をプロセスグループのリーダーにしている
+  // （spawn の detached: true による）。
   const pid = child.pid;
   if (!pid) {
     killDirectChild(child, 'SIGKILL');
@@ -446,6 +525,11 @@ async function terminatePosixHookProcessTree(
  * `taskkill /f /t` a pid, resolving to false when the kill did not land so the
  * caller can fall back. Windows has no process groups to signal, so the tree
  * walk is the only way to reach a hook's descendants.
+ *
+ * 日本語
+ * 指定 PID に `taskkill /f /t` を実行する。kill が効かなかった場合は false で解決し、呼び出し側が
+ * 代替手段を取れるようにする。Windows にはシグナルを送れるプロセスグループが無いため、
+ * プロセスツリーをたどる方法がフックの子孫プロセスに届く唯一の手段となる。
  */
 async function taskkillProcessTree(pid: number): Promise<boolean> {
   return new Promise<boolean>((resolve) => {
@@ -494,6 +578,7 @@ async function terminateWindowsHookProcessTree(
   }
 }
 
+// 【補足】OS に応じてフックのプロセスツリー全体を終了させる入口（Windows: taskkill、POSIX: プロセスグループ）。
 async function terminateHookProcessTree(
   child: ChildProcess,
   graceMs = HOOK_TERMINATE_GRACE_MS,
@@ -513,6 +598,16 @@ async function terminateHookProcessTree(
  * File-local on purpose: the shared `isPidAlive` deliberately exposes only
  * the binary answer, and this branch is the only caller that needs the
  * unknown case told apart.
+ *
+ * 日本語
+ * 生き残りフック分岐用の、`process.kill(pid, 0)` による 3 値の生存確認。成功時または EPERM/EACCES
+ * （プロセスは存在するが開けない）なら alive、ESRCH なら gone、それ以外の errno は unknown。
+ * unknown はその PID について何も確定しないので、どちらかの答えに黙って含めてはならない。
+ * あえてファイルローカルにしている: 共有の `isPidAlive` は意図的に 2 値の答えしか公開しておらず、
+ * unknown を区別する必要があるのはこの分岐だけだから。
+ *
+ * 【補足】戻り値の型は判別共用体（discriminated union）で、state が 'unknown' のときだけ
+ * detail プロパティが存在することを型で表現している。
  */
 function probePidLiveness(
   pid: number,
@@ -535,6 +630,8 @@ function probePidLiveness(
   }
 }
 
+// 【補足】スーパーバイザー配下で動く生き残りフック本体（スーパーバイザーから通知された PID）を終了させる。
+// 中断やタイムアウト時に、スーパーバイザー自体の終了とは別に呼ばれる（executeCommandHook の startTermination）。
 async function terminateSurvivingHookProcessGroup(
   pid: number,
   graceMs = HOOK_TERMINATE_GRACE_MS,
@@ -562,6 +659,20 @@ async function terminateSurvivingHookProcessGroup(
     // --debug) rather than vanishing without a trace. The alive/gone decision
     // is unchanged from the shared `isPidAlive` helper — alive is exactly
     // success or EPERM/EACCES, anything else still skips.
+    //
+    // 日本語
+    // 生き残りフックは切り離された（detached）スーパーバイザーの下で動くため、親がスーパーバイザーに
+    // 対して行う `terminateHookProcessTree` では取りこぼすことがある: スーパーバイザーが既に終了して
+    // いる（シェルが別の親に付け替えられ、ツリーから外れる）か、その taskkill が失敗しうるため。
+    // この分岐が無いと、Windows ではフックの cmd.exe ツリーを回収するものが何も無い。#11303 を参照。
+    //
+    // 生存確認は #6067 対策のガード: taskkill にはプロセスグループ相当の仕組みが無いので、既に終了して
+    // 無関係なアプリに再利用されたかもしれない PID に向けて実行してはならない。3 値の分類
+    // （`probePidLiveness`）により、想定外の errno（ホストのメモリやハンドルの逼迫、libuv の
+    // UV_UNKNOWN という包括エラー）を「確実に消えた PID」と区別する。どちらも回収はスキップするが、
+    // unknown の場合はフックの cmd.exe ツリーが動き続けるので、痕跡なく消えるのではなく
+    // デバッグログに警告する（--debug が必要）。alive/gone の判定は共有ヘルパー `isPidAlive` と同じで、
+    // alive は成功または EPERM/EACCES のときだけ、それ以外はスキップする。
     const probe = probePidLiveness(pid);
     if (probe.state === 'unknown') {
       debugLogger.warn(
@@ -584,6 +695,18 @@ async function terminateSurvivingHookProcessGroup(
     // never signalled directly. The re-probe shares the first probe's
     // tri-state classification: an unexpected errno still skips the fallback,
     // but warns in the debug log instead of vanishing silently.
+    //
+    // 日本語
+    // `taskkillProcessTree` は execFile がエラーになったとき、または taskkill が
+    // WINDOWS_TASKKILL_TIMEOUT_MS を超えたときに false で解決する。どちらも深いツリーや
+    // 制限の厳しい System32 で起こりうる。その戻り値を捨てると、フックの cmd.exe ツリーが動き続け、
+    // 他に回収できるものが無くなる。これはまさにこの分岐が塞ごうとしているリーク。上の
+    // terminateWindowsHookProcessTree のフォールバックと同じ考え方。
+    //
+    // ただし taskkill は PID が「既に」終了していた場合にも false を返す。そして再利用された PID への
+    // PID 指定の kill は巻き添えの kill になる（#6067 の失敗パターン）。そのためフォールバックの前に
+    // 生存を再確認し、終了済み PID には決して直接シグナルを送らない。再確認も 1 回目と同じ 3 値分類を
+    // 使う: 想定外の errno ではフォールバックをスキップするが、黙って消えずにデバッグログで警告する。
     if (await taskkillProcessTree(pid)) {
       return;
     }
@@ -602,6 +725,9 @@ async function terminateSurvivingHookProcessGroup(
       // ESRCH means the pid is already gone; anything else (EPERM from an
       // elevated or AV-protected hook) is a refused kill that must not
       // vanish silently while the tree keeps running.
+      // ESRCH は PID が既に消えていることを意味する。それ以外（管理者権限で動く、またはウイルス対策
+      // ソフトに保護されたフックからの EPERM など）は kill の拒否であり、ツリーが動き続けている間に
+      // 黙って握りつぶしてはならない。
       if (!isNoSuchProcessError(error)) {
         debugLogger.warn(
           `SIGKILL fallback failed for surviving hook ${pid}: ${
@@ -618,6 +744,7 @@ async function terminateSurvivingHookProcessGroup(
       process.kill(pid, signal);
     } catch {
       // The process already exited.
+      // プロセスは既に終了している。
     }
   });
 }
@@ -625,6 +752,12 @@ async function terminateSurvivingHookProcessGroup(
 /**
  * A function hook receives its input by reference; a PreToolUse hook gets its
  * own copy so it can change the tool input only through its returned output.
+ *
+ * 日本語
+ * function フックは入力を参照で受け取る。PreToolUse フックには専用のコピーを渡すので、
+ * ツール入力を変更できるのは返した出力（updatedInput など）を通じてだけになる。
+ * 【補足】コピーしないと、function フックが input.tool_input を直接書き換えて、権限チェック済みの
+ * ツール引数を検証なしにすり替えられてしまう。structuredClone はディープコピー。
  */
 function isolatedHookInput(
   eventName: HookEventName,
@@ -635,6 +768,9 @@ function isolatedHookInput(
     : input;
 }
 
+// 【補足】生き残りフック用に入力 JSON を一時ファイルへ書く（スーパーバイザーがこれを stdin として渡す）。
+// flag 'wx' は「既に存在したら失敗」、mode 0o600 は所有者のみ読み書き可。入力には会話内容などが
+// 含まれうるため、他ユーザーから読めないようにし、既存ファイルの乗っ取り（symlink 攻撃等）も防ぐ。
 function createSurvivingHookInputFile(input: HookInput): string {
   const path = join(
     tmpdir(),
@@ -650,6 +786,10 @@ function createSurvivingHookInputFile(input: HookInput): string {
 
 /**
  * Hook runner that executes command, HTTP, function, and prompt hooks
+ * （command・HTTP・function・prompt の各フックを実行するフックランナー）
+ *
+ * 【補足】constructor の config は省略可能。省略時は prompt フック（LLM 呼び出しが必要）を
+ * 実行できず、HTTP フックのプライベートネットワーク許可も既定値になる。
  */
 export class HookRunner {
   private readonly httpRunner: HttpHookRunner;
@@ -669,6 +809,8 @@ export class HookRunner {
 
   /**
    * Get the async hook registry
+   * （非同期フックのレジストリを取得する。hookSystem.ts が保留中の非同期フックの参照や
+   * セッション単位のクリアに使う）
    */
   getAsyncRegistry(): AsyncHookRegistry {
     return this.asyncRegistry;
@@ -676,6 +818,7 @@ export class HookRunner {
 
   /**
    * Update allowed HTTP URLs
+   * （HTTP フックの送信先として許可する URL を更新する）
    */
   updateAllowedHttpUrls(allowedUrls: string[]): void {
     this.httpRunner.updateAllowedUrls(allowedUrls);
@@ -687,6 +830,16 @@ export class HookRunner {
    * @param eventName Event name
    * @param input Hook input
    * @param contextOrSignal Optional context (for function hooks) or AbortSignal
+   *
+   * 日本語
+   * 単一のフックを実行する。
+   * 各 @param の訳: hookConfig=フック設定、eventName=イベント名、input=フック入力、
+   * contextOrSignal=任意のコンテキスト（function フック用）または中断シグナル（AbortSignal）。
+   *
+   * 【補足】このメソッドは決して例外を投げず、失敗も HookExecutionResult（success=false）として返す。
+   * そのため呼び出し側の onHookEnd コールバックが必ず実行される。options はホスト型サーバー
+   * （packages/cli/src/serve/managed-hook-runtime.ts）向けで、waitForProcessTree=true なら cgroup で
+   * プロセスツリーを隔離し、子孫プロセスがすべて終わるまで完了扱いにしない。
    */
   async executeHook(
     hookConfig: HookConfig,
@@ -704,12 +857,15 @@ export class HookRunner {
     const startTime = Date.now();
 
     // Extract signal from context or use directly
+    // コンテキストからシグナルを取り出すか、そのまま使う
+    // 【補足】`'aborted' in x` で AbortSignal かどうかを実行時に判別している（in 演算子による型の絞り込み）。
     const signal =
       contextOrSignal && 'aborted' in contextOrSignal
         ? contextOrSignal
         : contextOrSignal?.signal;
 
     // Check if already aborted before starting
+    // 開始前に既に中断されていないか確認する
     if (signal?.aborted) {
       const hookId = this.getHookId(hookConfig);
       return {
@@ -724,9 +880,14 @@ export class HookRunner {
 
     try {
       // Check if this is an async command hook
+      // 非同期の command フックかどうかを確認する
       if (this.isAsyncHook(hookConfig)) {
         // Awaited so a rejection lands in the catch below: executeHook never
         // throws, and the caller's onHookEnd always runs.
+        // await しているので reject は下の catch に入る。executeHook は決して例外を投げず、
+        // 呼び出し側の onHookEnd が必ず実行される。
+        // 【補足】`return promise` だけだと try/catch を素通りして reject が呼び出し側に伝わる。
+        // `return await` にすることでこの try ブロック内で reject を捕捉できる（JS 特有の注意点）。
         return await this.executeAsyncHook(
           hookConfig as CommandHookConfig,
           eventName,
@@ -736,6 +897,7 @@ export class HookRunner {
       }
 
       // Route to appropriate runner based on hook type
+      // フック種別に応じて適切なランナーへ振り分ける
       switch (hookConfig.type) {
         case HookType.Command:
           return await this.executeCommandHook(
@@ -757,6 +919,7 @@ export class HookRunner {
           );
         case HookType.Function: {
           // Function hooks accept context, not just signal
+          // function フックはシグナルだけでなくコンテキスト（会話履歴や toolUseID）も受け取る
           const functionContext =
             contextOrSignal && !('aborted' in contextOrSignal)
               ? contextOrSignal
@@ -770,6 +933,7 @@ export class HookRunner {
         }
         case HookType.Prompt: {
           // Prompt hooks require Config for LLM access
+          // prompt フックは LLM にアクセスするため Config が必要
           if (!this.promptRunner) {
             throw new Error(
               'Prompt hook requires Config to be provided to HookRunner',
@@ -788,6 +952,8 @@ export class HookRunner {
           );
       }
     } catch (error) {
+      // 【補足】どの種別で例外が起きても「非ブロッキングエラー」に変換する。フックの不具合で
+      // エージェント本体の処理（ツール実行など）が止まらないようにするための設計。
       const duration = Date.now() - startTime;
       const hookId = this.getHookId(hookConfig);
       const errorMessage = `Hook execution failed for event '${eventName}' (hook: ${hookId}): ${error}`;
@@ -806,6 +972,7 @@ export class HookRunner {
 
   /**
    * Check if a hook should be executed asynchronously
+   * （フックを非同期で実行すべきか確認する。対象は async: true の command フックのみ）
    */
   private isAsyncHook(hookConfig: HookConfig): boolean {
     return hookConfig.type === HookType.Command && hookConfig.async === true;
@@ -813,6 +980,7 @@ export class HookRunner {
 
   /**
    * Get a unique identifier for a hook
+   * （フックの一意な識別子を取得する。ログやエラーメッセージ用）
    */
   private getHookId(hookConfig: HookConfig): string {
     if (hookConfig.name) {
@@ -834,6 +1002,7 @@ export class HookRunner {
 
   /**
    * Get shell configuration for a hook, respecting hookConfig.shell override
+   * （hookConfig.shell による上書きを尊重して、フック用のシェル設定を取得する）
    */
   private getShellConfigForHook(
     hookConfig: CommandHookConfig,
@@ -841,11 +1010,13 @@ export class HookRunner {
     const globalConfig = getShellConfiguration();
 
     // If hook specifies a shell, use it
+    // フックがシェルを指定していればそれを使う
     if (hookConfig.shell) {
       const shellType: ShellType =
         hookConfig.shell === 'powershell' ? 'powershell' : 'bash';
 
       // Return configuration for the specified shell type
+      // 指定されたシェル種別の設定を返す
       if (shellType === 'powershell') {
         return {
           shell: 'powershell',
@@ -855,6 +1026,7 @@ export class HookRunner {
       }
 
       // For bash, use global config's executable path or fallback
+      // bash の場合はグローバル設定の実行ファイルパスを使い、無ければ 'bash' にフォールバックする
       return {
         shell: 'bash',
         executable:
@@ -864,11 +1036,18 @@ export class HookRunner {
     }
 
     // Use global configuration
+    // グローバル設定（OS 既定のシェル: POSIX は bash、Windows は cmd.exe 等）を使う
     return globalConfig;
   }
 
   /**
    * Execute a command hook asynchronously (non-blocking)
+   * （command フックを非同期（ノンブロッキング）で実行する）
+   *
+   * 【補足】フックの完了を待たずに即座に success を返す（output は continue: true）。そのため
+   * 非同期フックはツール実行のブロックなどの判断には関与できない。結果は AsyncHookRegistry に
+   * 記録され、hookSystem.ts から保留中フックとして参照される。同時実行数に上限があり、
+   * 超えた場合は非ブロッキングエラーとして拒否する。
    */
   private async executeAsyncHook(
     hookConfig: CommandHookConfig,
@@ -880,6 +1059,7 @@ export class HookRunner {
     const hookName = hookConfig.name || hookConfig.command || 'async-hook';
 
     // Check concurrency limit before registering
+    // 登録前に同時実行数の上限を確認する
     if (!this.asyncRegistry.canAcceptMore()) {
       debugLogger.warn(
         `Async hook rejected due to concurrency limit: ${hookName}`,
@@ -894,11 +1074,12 @@ export class HookRunner {
         error: new Error(
           'Async hook rejected: too many concurrent async hooks running',
         ),
-        output: { continue: true }, // Non-blocking, continue execution
+        output: { continue: true }, // Non-blocking, continue execution （ノンブロッキングなので処理は続行）
       };
     }
 
     // Register in async registry
+    // 非同期レジストリに登録する
     const registeredId = this.asyncRegistry.register({
       hookId,
       hookName,
@@ -911,6 +1092,7 @@ export class HookRunner {
     });
 
     // Double-check registration succeeded (race condition protection)
+    // 登録が成功したか再確認する（競合状態（race condition）対策）
     if (!registeredId) {
       debugLogger.warn(
         `Async hook registration failed due to concurrency limit: ${hookName}`,
@@ -930,6 +1112,10 @@ export class HookRunner {
     }
 
     // Execute in background with proper error handling
+    // 適切なエラー処理付きでバックグラウンド実行する
+    // 【補足】Promise を await せずに走らせる（fire-and-forget）。holdTurnResourcesFor
+    // （skills/turn-skill-snapshot.ts）は、この Promise が終わるまでターンに紐づくリソース
+    // （スキルのスナップショット等）を解放しないようにする。未処理の reject を防ぐため .catch() を付けている。
     holdTurnResourcesFor(
       this.executeCommandHookInBackground(
         hookConfig,
@@ -940,10 +1126,12 @@ export class HookRunner {
       ),
     ).catch((error) => {
       // This catch handles any unexpected errors that escape the try-catch in executeCommandHookInBackground
+      // この catch は executeCommandHookInBackground の try-catch をすり抜けた想定外のエラーを処理する
       debugLogger.error(
         `Unexpected error in async hook background execution: ${hookId} (${hookName}): ${error instanceof Error ? error.message : String(error)}`,
       );
       // Ensure the hook is marked as failed in the registry
+      // レジストリ上でフックが確実に失敗扱いになるようにする
       try {
         this.asyncRegistry.fail(
           hookId,
@@ -953,6 +1141,7 @@ export class HookRunner {
         );
       } catch (registryError) {
         // Registry operation failed, log but don't throw
+        // レジストリ操作に失敗した。ログには出すが例外は投げない
         debugLogger.error(
           `Failed to update async registry for hook ${hookId}: ${registryError}`,
         );
@@ -960,6 +1149,7 @@ export class HookRunner {
     });
 
     // Return immediately with success
+    // 成功として即座に返す
     debugLogger.debug(`Started async hook: ${hookId} (${hookName})`);
     return {
       hookConfig,
@@ -974,6 +1164,7 @@ export class HookRunner {
 
   /**
    * Execute a command hook in the background
+   * （command フックをバックグラウンドで実行し、結果を AsyncHookRegistry に反映する）
    */
   private async executeCommandHookInBackground(
     hookConfig: CommandHookConfig,
@@ -996,6 +1187,7 @@ export class HookRunner {
       );
 
       // Update registry with result
+      // 結果でレジストリを更新する
       if (result.success) {
         this.asyncRegistry.updateOutput(hookId, result.stdout, result.stderr);
         this.asyncRegistry.complete(hookId, result.output);
@@ -1017,13 +1209,19 @@ export class HookRunner {
         `Async hook threw exception: ${hookId} (${hookName}): ${errorObj.message}`,
       );
       // Re-throw to be caught by the .catch() in executeAsyncHook
+      // executeAsyncHook の .catch() で捕捉されるよう再送出する
       throw error;
     }
   }
 
   /**
    * Execute multiple hooks in parallel
-   * @param context Optional function hook context (messages, toolUseID)
+   * @param context Optional function hook context (messages, toolUseID) （任意の function フック用コンテキスト（会話履歴、toolUseID））
+   *
+   * 【補足】複数のフックを並列実行する。全フックを同時に開始し、Promise.all で全完了を待つ
+   * （executeHook は例外を投げないので、1 つの失敗で全体が reject されることはない）。
+   * 結果配列の順序は hookConfigs の順序と一致する（完了順ではない）。
+   * hookEventHandler.ts の executeHooks() から、sequential でない場合に呼ばれる。
    */
   async executeHooksParallel(
     hookConfigs: HookConfig[],
@@ -1055,7 +1253,11 @@ export class HookRunner {
 
   /**
    * Execute multiple hooks sequentially
-   * @param context Optional function hook context (messages, toolUseID)
+   * @param context Optional function hook context (messages, toolUseID) （任意の function フック用コンテキスト（会話履歴、toolUseID））
+   *
+   * 【補足】複数のフックを 1 つずつ順番に実行する。前のフックが成功して出力を返した場合、
+   * applyHookOutputToInput（hook-sequential-input.ts）でその出力（例: PreToolUse の updatedInput）を
+   * 次のフックの入力に反映する。中断シグナルが立ったら残りのフックは実行しない（結果配列も短くなる）。
    */
   async executeHooksSequential(
     hookConfigs: HookConfig[],
@@ -1075,6 +1277,7 @@ export class HookRunner {
 
     for (let i = 0; i < hookConfigs.length; i++) {
       // Check if aborted before each hook
+      // 各フックの前に中断されていないか確認する
       if (signal?.aborted) {
         break;
       }
@@ -1090,6 +1293,7 @@ export class HookRunner {
       results.push(result);
 
       // If the hook succeeded and has output, use it to modify the input for the next hook
+      // フックが成功して出力があれば、それを使って次のフックへの入力を変更する
       if (result.success && result.output) {
         currentInput = applyHookOutputToInput(
           currentInput,
@@ -1109,6 +1313,24 @@ export class HookRunner {
    * @param input Hook input
    * @param startTime Start time for duration calculation
    * @param signal Optional AbortSignal to cancel hook execution
+   *
+   * 日本語
+   * command フックを実行する。
+   * 各 @param の訳: hookConfig=フック設定、eventName=イベント名、input=フック入力、
+   * startTime=所要時間計算用の開始時刻、signal=フック実行をキャンセルするための任意の AbortSignal。
+   *
+   * 【補足】処理の全体像:
+   * 1. シェル・コマンド文字列・環境変数を組み立てる（commandInvocation）。
+   * 2. 起動方式を 3 通りから選ぶ:
+   *    a) 生き残りフック（MessageDisplay / StopFailure / SessionDelete）: detached なスーパーバイザー
+   *       （SURVIVING_HOOK_SUPERVISOR_SOURCE）経由で起動。タイムアウトもスーパーバイザー側が管理。
+   *    b) waitForProcessTree（ホスト型）: cgroup（HookCommandCgroup）内で起動し子孫まで追跡。
+   *    c) 通常: シェルを detached（POSIX ではプロセスグループのリーダー）で起動。
+   * 3. 入力 JSON を stdin に書き、stdout/stderr を最大 1MB まで収集する。
+   * 4. 'close' で終了コードから結果を作る（commandResult）。タイムアウト/中断時はプロセスツリーを
+   *    終了させてから cancelled / timeout の結果を返す。
+   * new Promise((resolve) => ...) でコールバック型のイベント API を Promise に変換しており、
+   * settled フラグと finish() で resolve が 1 回しか呼ばれないことを保証している。
    */
   private async executeCommandHook(
     hookConfig: CommandHookConfig,
@@ -1144,6 +1366,9 @@ export class HookRunner {
         return;
       }
 
+      // 【補足】実行状態を保持するローカル変数群（以下のクロージャーから共有される）。
+      // resolveChildClosed / resolveSupervisorStarted は Promise の resolve 関数を外に取り出したもので、
+      // 'close' イベントやスーパーバイザーの pid 通知を他の非同期処理から待てるようにしている。
       let stdout = '';
       let stderr = '';
       let timedOut = false;
@@ -1169,6 +1394,9 @@ export class HookRunner {
         resolveSupervisorStarted = resolve;
       });
 
+      // 【補足】スーパーバイザーから fd 3 で届く状態行を解釈する。`pid:<数値>` で本体フックの PID を、
+      // `outcome:<completed|timed_out|terminated|failed>` で最終結果を受け取る。
+      // consumeSupervisorStatus はデータが行の途中で分割されて届いても良いよう、改行までバッファする。
       const consumeSupervisorStatusLine = (line: string) => {
         if (line.startsWith('pid:')) {
           const pid = Number(line.slice('pid:'.length));
@@ -1214,6 +1442,8 @@ export class HookRunner {
         options?.environment,
       );
 
+      // 【補足】waitForProcessTree 指定時は cgroup を作ってフックを隔離する。作成できない環境
+      // （cgroup v2 非対応など）では実行せず HookCommandIsolationUnavailableError を返す（隔離を保証できないため）。
       let processUnit: HookCommandCgroup | undefined;
       if (options?.waitForProcessTree) {
         try {
@@ -1233,6 +1463,9 @@ export class HookRunner {
       }
       let isolationUnavailable = false;
 
+      // 【補足】親（CLI 本体）の終了後も完了させるべきイベントかどうか。MessageDisplay は投げっぱなしで
+      // 頻繁に発火し、StopFailure / SessionDelete は終了間際に発火するため、親が先に終了しても
+      // フックが途中で殺されないようスーパーバイザー方式を使う。
       const survivesParentExit =
         !options?.waitForProcessTree &&
         (eventName === HookEventName.MessageDisplay ||
@@ -1242,6 +1475,10 @@ export class HookRunner {
       let child: ChildProcess;
       if (survivesParentExit) {
         parentIndependentInputPath = createSurvivingHookInputFile(input);
+        // 【補足】スーパーバイザー自身の起動では NODE_OPTIONS を外し（ユーザー設定の --require 等の影響を
+        // 避けるため）、元の値は引数で渡してフック本体の起動時に復元させる。
+        // stdio の 4 番目（fd 3）を 'pipe' にして状態通知用のチャネルにしている。
+        // unref() により、このプロセスやストリームが親のイベントループの終了を妨げないようにする。
         const supervisorEnv = { ...env };
         delete supervisorEnv['NODE_OPTIONS'];
         try {
@@ -1301,9 +1538,12 @@ export class HookRunner {
               : ['pipe', 'pipe', 'pipe'],
             shell: false,
             // Own a process group for legacy cancellation.
+            // 従来方式のキャンセル（プロセスグループへのシグナル）のため、独自のプロセスグループを持たせる。
             detached: process.platform !== 'win32',
             // Give the child a windowless console, so a hook command that hides
             // its own window cannot minimize the terminal hosting the session.
+            // 子にウィンドウの無いコンソールを与え、自分のウィンドウを隠すフックコマンドが
+            // セッションを表示しているターミナルを最小化してしまわないようにする。
             windowsHide: process.platform === 'win32',
           },
         );
@@ -1323,6 +1563,8 @@ export class HookRunner {
       let abortListenerAttached = false;
       let timeoutHandle: NodeJS.Timeout | undefined;
 
+      // 【補足】完了時の後始末: タイマー解除、一時入力ファイル削除、プロセス追跡の解除、
+      // 空になった cgroup の削除、abort リスナーの解除（リスナーを残すとメモリリークの原因になる）。
       const cleanup = () => {
         if (timeoutHandle) {
           clearTimeout(timeoutHandle);
@@ -1350,6 +1592,8 @@ export class HookRunner {
           } catch {
             // The launcher may still be resident; the worker-start sweep
             // owns the leftover sibling unit.
+            // ランチャーがまだ常駐しているかもしれない。残った兄弟ユニットは、ワーカー起動時の
+            // 一掃処理（sweep）が責任を持って片付ける。
           }
         }
         if (signal && abortListenerAttached) {
@@ -1358,6 +1602,7 @@ export class HookRunner {
         }
       };
 
+      // 【補足】結果の確定は必ずここを通る。settled により二重 resolve（close と error の両方が来る等）を防ぐ。
       const finish = (result: HookExecutionResult) => {
         if (settled) {
           return;
@@ -1371,6 +1616,9 @@ export class HookRunner {
         );
       };
 
+      // 【補足】タイムアウト/中断時の完了処理: プロセスツリーの終了を待ち、さらに 'close' を最大
+      // HOOK_CHILD_CLOSE_WAIT_MS 待つ。それでも閉じなければストリームを破棄して強制的に切り離す
+      // （孫プロセスがパイプを握ったままだと 'close' が永遠に来ないため）。
       const finishCancellation = async () => {
         try {
           await terminationPromise;
@@ -1424,6 +1672,9 @@ export class HookRunner {
         });
       };
 
+      // 【補足】終了処理を 1 回だけ開始する（terminationPromise で多重起動を防ぐ）。
+      // cgroup 方式なら cgroup ごと終了、それ以外は terminateHookProcessTree。生き残りフックでは
+      // スーパーバイザーと、通知された本体フック PID の両方を並行して終了させる。
       const startTermination = () => {
         if (!terminationPromise) {
           const childTermination = processUnit
@@ -1433,6 +1684,12 @@ export class HookRunner {
                 // before it can join and spawn. Once covered, it must
                 // survive the SIGTERM sweep so its parent-death reaper
                 // covers a worker death during the grace period.
+                //
+                // 日本語
+                // ユニット（cgroup）にもその回収役の兄弟プロセスにもまだ含まれていないランチャーは、
+                // ユニットのシグナルでは止められないので、cgroup に参加して子を生成する前に止める。
+                // 含まれた後は、猶予期間中にワーカーが死んでも親死亡時の回収役（reaper）が
+                // カバーできるよう、SIGTERM の一斉送信を生き延びなければならない。
                 if (!child.pid || !processUnit.covers(child.pid)) {
                   killDirectChild(child, 'SIGKILL');
                 }
@@ -1468,6 +1725,9 @@ export class HookRunner {
       }
 
       // Set up abort handler
+      // 中断ハンドラーを設定する
+      // 【補足】ユーザーの Ctrl+C などで AbortSignal が発火したら、タイマーを止めて終了処理に入る。
+      // 既に中断済みなら即座に呼び、そうでなければ { once: true } で 1 回だけのリスナーを登録する。
       const abortHandler = () => {
         aborted = true;
         if (timeoutHandle) {
@@ -1486,9 +1746,12 @@ export class HookRunner {
       }
 
       // Send input to stdin
+      // 入力を stdin に送る
+      // 【補足】生き残りフックでは stdin が 'ignore'（入力は一時ファイル経由）なので child.stdin は null。
       if (child.stdin) {
         child.stdin.on('error', (err: NodeJS.ErrnoException) => {
           // Ignore EPIPE errors which happen when the child process closes stdin early
+          // 子プロセスが stdin を早く閉じたときに起きる EPIPE エラーは無視する
           if (err.code !== 'EPIPE') {
             debugLogger.debug(`Hook stdin error: ${err}`);
           }
@@ -1496,11 +1759,14 @@ export class HookRunner {
 
         // Wrap write operations in try-catch to handle synchronous EPIPE errors
         // that occur when the child process exits before we finish writing
+        // 書き込み完了前に子プロセスが終了したときに同期的に起きる EPIPE エラーに対処するため、
+        // 書き込み操作を try-catch で囲む
         try {
           child.stdin.write(JSON.stringify(input));
           child.stdin.end();
         } catch (err) {
           // Ignore EPIPE errors which happen when the child process closes stdin early
+          // 子プロセスが stdin を早く閉じたときに起きる EPIPE エラーは無視する
           if (err instanceof Error && 'code' in err && err.code !== 'EPIPE') {
             debugLogger.debug(`Hook stdin write error: ${err}`);
           }
@@ -1508,6 +1774,9 @@ export class HookRunner {
       }
 
       // Collect stdout
+      // stdout を収集する（MAX_OUTPUT_LENGTH を超えた分は切り捨てる）
+      // 【補足】data.slice はバイト単位、stdout.length は文字（UTF-16 コード単位）単位なので、
+      // マルチバイト文字を含む場合の上限は厳密な 1MB ではなく概算になる。
       child.stdout?.on('data', (data: Buffer) => {
         if (stdout.length < MAX_OUTPUT_LENGTH) {
           const remaining = MAX_OUTPUT_LENGTH - stdout.length;
@@ -1521,6 +1790,7 @@ export class HookRunner {
       });
 
       // Collect stderr
+      // stderr を収集する（同様に上限で切り捨て）
       child.stderr?.on('data', (data: Buffer) => {
         if (stderr.length < MAX_OUTPUT_LENGTH) {
           const remaining = MAX_OUTPUT_LENGTH - stderr.length;
@@ -1534,6 +1804,10 @@ export class HookRunner {
       });
 
       // Handle process exit
+      // プロセス終了を処理する
+      // 【補足】'close' は stdio ストリームがすべて閉じた後に来る（'exit' より後）。中断/タイムアウト時は
+      // finishCancellation 側で結果を作るのでここでは何もしない。cgroup 方式では子孫プロセスが
+      // 全滅するまで待ち、時間内に空にならなければタイムアウト扱いで終了処理に入る。
       child.on('close', async (exitCode) => {
         childClosed = true;
         resolveChildClosed();
@@ -1595,6 +1869,7 @@ export class HookRunner {
       });
 
       // Handle process errors
+      // プロセスのエラー（起動失敗など）を処理する
       child.on('error', (error) => {
         if (options?.waitForProcessTree && !child.pid)
           processTreeDrained = true;
@@ -1617,6 +1892,11 @@ export class HookRunner {
     });
   }
 
+  // 【補足】command フックの起動に必要な 3 点（シェル設定・展開済みコマンド・環境変数）を作る。
+  // public なのは packages/cli/src/serve/managed-extension-hook.ts からも再利用されるため。
+  // 環境変数はスプレッドの後勝ちで合成され、優先度は 「hookConfig.env > シェル文脈の変数 >
+  // *_PROJECT_DIR > 親プロセスの環境（機密除去済み）」の順。*_PROJECT_DIR は Gemini CLI / Claude Code
+  // 向けのフックスクリプトとの互換用に 3 種類とも設定している。
   commandInvocation(
     hookConfig: CommandHookConfig,
     input: HookInput,
@@ -1629,6 +1909,8 @@ export class HookRunner {
       env: {
         // Hook commands are child processes launched on the agent's behalf,
         // so they must not inherit Qwen-internal daemon secrets.
+        // フックコマンドはエージェントの代わりに起動される子プロセスなので、
+        // Qwen 内部のデーモン用シークレットを継承してはならない。
         ...sanitizeChildEnv(environment ?? process.env),
         GEMINI_PROJECT_DIR: input.cwd,
         CLAUDE_PROJECT_DIR: input.cwd,
@@ -1639,6 +1921,15 @@ export class HookRunner {
     };
   }
 
+  // 【補足】command フックの終了コードと出力から HookExecutionResult を組み立てる
+  // （managed-extension-hook.ts からも再利用されるため public）。解釈ルール:
+  // 1. 終了コード 2 = ブロッキングエラー。stdout は無視し stderr を解釈対象にする。
+  // 2. それ以外は stdout（空なら stderr）を解釈対象にする。
+  // 3. JSON オブジェクト（二重エンコードされた JSON 文字列も可）なら構造化出力 HookOutput として採用。
+  // 4. `{` で始まるのに JSON として壊れている出力は非ブロッキングエラー（モデルには何も渡さない）。
+  // 5. それ以外はプレーンテキストとして convertPlainTextToHookOutput で変換。
+  // 6. Stop / SubagentStop / PreCompact の終了コード 2 は decision を 'deny' に揃える。
+  // exitCode が null（シグナルで殺された）の場合は失敗扱いで exitCode=-1 とする。
   commandResult(
     hookConfig: CommandHookConfig,
     eventName: HookEventName,
@@ -1649,10 +1940,12 @@ export class HookRunner {
   ): HookExecutionResult {
     // Parse output
     // Exit code 2 is a blocking error - ignore stdout, use stderr only
+    // 出力を解析する。終了コード 2 はブロッキングエラー: stdout は無視して stderr だけを使う
     let output: HookOutput | undefined;
     const isBlockingError = exitCode === 2;
 
     // For exit code 2, only use stderr (ignore stdout)
+    // 終了コード 2 の場合は stderr のみを使う（stdout は無視）
     const stdoutText = stdout.trim();
     const textToParse = isBlockingError
       ? stderr.trim()
@@ -1660,12 +1953,17 @@ export class HookRunner {
     // Only stdout is promoted as plain-text context; the stderr fallback
     // stays a system message. JSON on stderr is still parsed as structured
     // output when stdout is empty, as it was before.
+    // プレーンテキストのコンテキストとして昇格させるのは stdout だけで、stderr からのフォールバックは
+    // システムメッセージのままにする。stdout が空のとき、stderr 上の JSON は従来どおり構造化出力として解析する。
     const parsedFromStdout = !isBlockingError && stdoutText !== '';
 
     if (textToParse) {
       // Structured output is a JSON object, possibly double-encoded as a
       // JSON string (applies to both exit 0 and exit 2). Anything else,
       // including bare JSON values such as `42` or `[1, 2]`, is plain text.
+      // 構造化出力は JSON オブジェクトで、JSON 文字列として二重エンコードされている場合もある
+      // （終了コード 0 と 2 の両方に適用）。それ以外は、`42` や `[1, 2]` のような単独の JSON 値も含めて
+      // プレーンテキストとみなす。
       let parsed: unknown;
       let parseFailed = false;
       try {
@@ -1683,6 +1981,8 @@ export class HookRunner {
         !Array.isArray(parsed)
       ) {
         output = parsed as HookOutput;
+        // 【補足】PreCompact が終了コード 2 で JSON を返したが理由が空の場合、stderr 全文を理由として補う
+        // （圧縮がなぜ止められたのかをユーザーに示せるようにするため）。
         if (
           isBlockingError &&
           eventName === HookEventName.PreCompact &&
@@ -1701,6 +2001,9 @@ export class HookRunner {
         // broken structured payload, not context or a message: as in
         // Claude Code, it is a non-blocking error and nothing of it reaches
         // the model. Exit code 2 still blocks on its stderr text below.
+        // JSON オブジェクトのように始まるのに解析できない出力は、壊れた構造化ペイロードであって
+        // コンテキストやメッセージではない。Claude Code と同様に非ブロッキングエラーとし、その内容は
+        // 一切モデルに届けない。終了コード 2 の場合は（この分岐に入らず）下で stderr テキストによりブロックする。
         debugLogger.warn(
           `Hook "${hookConfig.name || hookConfig.command}" printed output that starts like a JSON object but is not valid JSON; it is ignored`,
         );
@@ -1730,6 +2033,8 @@ export class HookRunner {
 
     // Stop and PreCompact consumers receive the output decision without the
     // process result.
+    // Stop と PreCompact の受け手は、プロセスの結果（終了コード）を見ずに出力の decision だけを受け取る。
+    // 【補足】そのため終了コード 2 の意味（ブロック）を decision: 'deny' として出力に埋め込んでおく。
     if (
       isBlockingError &&
       (eventName === HookEventName.Stop ||
@@ -1748,6 +2053,8 @@ export class HookRunner {
       success: exitCode === EXIT_CODE_SUCCESS,
       // A signal this runner did not send (it returned above for its own
       // abort and timeout) leaves exitCode null: a failure, not a cancel.
+      // このランナーが送っていないシグナル（自前の中断とタイムアウトは上で return 済み）で終了すると
+      // exitCode は null になる。これはキャンセルではなく失敗として扱う。
       outcome:
         exitCode === EXIT_CODE_SUCCESS
           ? 'success'
@@ -1777,6 +2084,19 @@ export class HookRunner {
    * for those shells each variable is replaced with the quoted project
    * directory. `$env:QWEN_PROJECT_DIR` in PowerShell does not match and is
    * left for the shell to read.
+   *
+   * 日本語
+   * 起動前に、コマンド文字列中のプロジェクトディレクトリ変数を解決する。
+   *
+   * `QWEN_PROJECT_DIR`、`CLAUDE_PROJECT_DIR`、`GEMINI_PROJECT_DIR` は常にフックの環境変数として
+   * export されている。bash は export された変数を自分で展開するので、bash 用コマンドはそのまま渡す。
+   * テキスト置換をすると、ダブルクォートで囲まれた `"$CLAUDE_PROJECT_DIR/..."` の内側にシェルのクォートが
+   * 入り込んでパスが壊れるため。cmd.exe は `$VAR` を一切展開せず、PowerShell は裸の `$VAR` を未定義変数と
+   * して読むので、それらのシェルでは各変数をクォート済みのプロジェクトディレクトリに置換する。
+   * PowerShell の `$env:QWEN_PROJECT_DIR` はマッチしないので、シェルが読むように残される。
+   *
+   * 【補足】replace の第 2 引数に文字列ではなく関数 `() => escapedCwd` を渡しているのは、置換文字列中の
+   * `$&` や `$1` などの特殊パターンが解釈されるのを防ぐため（パスに `$` が含まれても安全）。
    */
   private expandCommand(
     command: string,
@@ -1800,6 +2120,13 @@ export class HookRunner {
    * @param stdoutEvent The firing event, passed only when `text` is the
    *   hook's stdout. On a successful exit, stdout of a
    *   {@link PLAIN_TEXT_CONTEXT_EVENTS} event becomes additional context.
+   *   （発火したイベント。`text` がフックの stdout である場合にだけ渡される。正常終了時、
+   *   {@link PLAIN_TEXT_CONTEXT_EVENTS} に含まれるイベントの stdout は追加コンテキストになる）
+   *
+   * 日本語
+   * プレーンテキストの出力を構造化された HookOutput に変換する。
+   * 【補足】終了コードごとの変換: 0 → allow（追加コンテキスト or systemMessage）、
+   * 1 → allow + 警告の systemMessage、それ以外（2 を含む）→ deny（テキストを理由とする）。
    */
   private convertPlainTextToHookOutput(
     text: string,
@@ -1815,6 +2142,8 @@ export class HookRunner {
             hookEventName: stdoutEvent,
             // Terminal escapes from colored tool output must not reach the
             // model; strip per line so newlines survive.
+            // 色付きツール出力に含まれるターミナルのエスケープシーケンスはモデルに届けてはならない。
+            // 改行が残るよう行ごとに除去する（改行自体も制御文字なので、全体に適用すると消えてしまう）。
             additionalContext: text
               .split('\n')
               .map((line) => stripAnsiAndControl(line))
@@ -1829,6 +2158,7 @@ export class HookRunner {
       };
     } else if (exitCode === EXIT_CODE_NON_BLOCKING_ERROR) {
       // Non-blocking error (EXIT_CODE_NON_BLOCKING_ERROR = 1)
+      // 非ブロッキングエラー（EXIT_CODE_NON_BLOCKING_ERROR = 1）
       return {
         decision: 'allow',
         reason: `Non-blocking error: ${text}`,
@@ -1836,6 +2166,8 @@ export class HookRunner {
       };
     } else {
       // All other non-zero exit codes (including 2) are blocking
+      // その他の 0 以外の終了コード（2 を含む）はすべてブロッキング
+      // 【補足】ただし commandResult() からは 0 / 1 / 2 しか渡されない（3 以上は 1 に丸められる）。
       return {
         decision: 'deny',
         reason: text,

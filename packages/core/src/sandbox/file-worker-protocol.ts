@@ -10,6 +10,14 @@ import {
   type SandboxFileVersion,
 } from './file-version.js';
 
+// 【補足】このファイルの役割: ファイルワーカー（サンドボックス内の書き込み専用プロセス）への要求の
+// エンコード／デコードを定義する。ワイヤ形式は「JSON ヘッダー 1 行（改行で終わる）+ 生の本文バイト列」。
+// ヘッダーには operation・destination（絶対パス）・expected（楽観的ロック用バージョン）・contentLength を入れる。
+// 本文を JSON に埋め込まずバイナリのまま後ろに付けるのは、任意のバイト列（非 UTF-8 含む）を
+// Base64 等の変換なしで効率よく送るため【推測】。
+// エンコード側: file-worker-client.ts の writeSandboxFile()。デコード側: file-worker-runner.ts の runFileWorker()。
+
+// 【補足】ヘッダー行の最大サイズ（16KiB）。不正・巨大な入力でワーカーがメモリを浪費しないための上限。
 export const MAX_FILE_HEADER_BYTES = 16 * 1024;
 
 export interface SandboxWriteRequest {
@@ -19,6 +27,7 @@ export interface SandboxWriteRequest {
   expected: SandboxFileVersion | null;
 }
 
+// 【補足】書き込み要求をワイヤ形式の Buffer（ヘッダー行 + 本文）に変換する。ヘッダーが上限を超えたら例外。
 export function encodeSandboxWriteRequest(
   request: SandboxWriteRequest,
 ): Buffer {
@@ -35,6 +44,10 @@ export function encodeSandboxWriteRequest(
   return Buffer.concat([header, request.content]);
 }
 
+// 【補足】ストリーム（通常は process.stdin）から要求を読み切ってデコードする。
+// `for await ... of` で非同期イテラブルのチャンクを順に受け取り、最初の改行（バイト値 10 = '\n'）位置でヘッダー終端を特定する。
+// ヘッダー部分が上限を超えた時点で即エラー（本文はその後なので制限しない）。
+// 読み終えたらヘッダーの各フィールドを検証し、本文長が contentLength と一致しなければ「途中で切れた」と判断して失敗させる。
 export async function readSandboxWriteRequest(
   input: AsyncIterable<Uint8Array>,
 ): Promise<SandboxWriteRequest> {

@@ -1,3 +1,9 @@
+// 【補足】このファイルの役割: `qwen channel configure-weixin [action]` コマンド。WeChat（微信）チャネル用の
+// 認証情報を QR コードログインで取得し、@qwen-code/channel-weixin のアカウントストア（状態ディレクトリの
+// account.json）に保存する。action: 省略=ログイン / "clear"=認証情報削除 / "status"=保存状態の表示
+// （status は describe には書かれていないが実装上は受け付ける）。
+// ログイン処理そのもの（startLogin / waitForLogin）は channel-weixin パッケージにあり、デーモン（qwen serve）から
+// ブラウザー経由でも同じ処理が使われる。ここは端末向けの表示だけを担当する。
 import type { CommandModule } from 'yargs';
 import { writeStderrLine, writeStdoutLine } from '../../utils/stdioHelpers.js';
 import {
@@ -26,6 +32,9 @@ function printQrCode(qr: WeixinQrCode): void {
   writeStderrLine('Scan the QR code with WeChat to connect.');
 }
 
+// 【補足】CommandModule<object, { action: string | undefined }> はジェネリクスで、
+// 第 1 型引数が親から受け取る引数型、第 2 型引数が handler に渡る argv の型。
+// QR コード関連の案内は標準エラー、結果メッセージは標準出力に書き分けている。
 export const configureWeixinCommand: CommandModule<
   object,
   { action: string | undefined }
@@ -74,6 +83,11 @@ export const configureWeixinCommand: CommandModule<
 
     writeStdoutLine('Starting WeChat QR code login...\n');
 
+    // 【補足】ログインの流れ:
+    //   1. startLogin でサーバーから QR コードを発行してもらい表示する
+    //   2. waitForLogin がスキャン完了・確認までポーリングし、途中経過を onEvent で通知する
+    //      （scanned=スキャン済み / expired=期限切れで再発行 / それ以外=新しい QR コード）
+    //   3. 接続できてトークンを得たら saveAccount で保存。失敗時は終了コード 1 で終了する
     try {
       const qrcode = await startLogin(baseUrl);
       printQrCode(qrcode);

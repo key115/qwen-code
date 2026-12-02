@@ -4,6 +4,14 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: `qwen extensions sources add|remove|list|update` の実装。
+// 「マーケットプレイス（marketplace）」= 複数の拡張機能（プラグイン）を列挙した Claude 形式の
+// カタログ（.claude-plugin/marketplace.json）の登録元を管理する。登録したソースは
+// 拡張機能の探索（対話 UI の Discover タブ等）で使われる。
+// 実処理は core の ExtensionManager（addSource / removeSource / getSources / loadSource /
+// markSourceUpdated、packages/core/src/extension/extensionManager.ts）。
+// いずれのハンドラーも失敗時は stderr に出して終了コード 1 で終了する。
+
 import type { CommandModule } from 'yargs';
 import { redactUrlCredentials } from '@qwen-code/qwen-code-core';
 import { getErrorMessage } from '../../utils/errors.js';
@@ -11,6 +19,8 @@ import { writeStdoutLine, writeStderrLine } from '../../utils/stdioHelpers.js';
 import { getExtensionManager } from './utils.js';
 import { t } from '../../i18n/index.js';
 
+// 【補足】ソースを追加する。addSource() は owner/repo・git/https URL・ローカルパスを受け付け、
+// marketplace.json を実際に取得して名前を解決する（取得できなければ例外）。
 export async function handleSourcesAdd(args: { source: string }) {
   try {
     const extensionManager = await getExtensionManager();
@@ -30,6 +40,8 @@ export async function handleSourcesRemove(args: { name: string }) {
         t('Marketplace "{{name}}" not found.', { name: args.name }),
       );
       process.exit(1);
+      // 【補足】process.exit() の後の return は、テストで process.exit をモックした場合に
+      // 後続処理へ進まないための保険（実運用では到達しない）。
       return;
     }
     writeStdoutLine(t('Removed marketplace "{{name}}".', { name: args.name }));
@@ -39,6 +51,8 @@ export async function handleSourcesRemove(args: { name: string }) {
   }
 }
 
+// 【補足】登録済みソースを一覧表示する。URL 中の認証情報（トークン等）は redactUrlCredentials() で伏せる。
+// 日付は最終更新日時、無ければ追加日時を表示する（`??` は null/undefined のときだけ右辺を使う演算子）。
 export async function handleSourcesList() {
   try {
     const extensionManager = await getExtensionManager();
@@ -66,6 +80,9 @@ export async function handleSourcesList() {
   }
 }
 
+// 【補足】ソースを再取得する。名前で登録を探し、marketplace.json を読み直せたら最終更新日時を
+// 記録（探索キャッシュも無効化される）し、掲載されている拡張機能の件数を表示する。
+// 読み込みに失敗した場合は更新日時を変えずに終了コード 1 で終了する。
 export async function handleSourcesUpdate(args: { name: string }) {
   try {
     const extensionManager = await getExtensionManager();

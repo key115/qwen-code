@@ -10,10 +10,23 @@ import {
   type SandboxStatus,
 } from './sandbox-status.js';
 
+// 【補足】このファイルの役割: bwrap の --json-status-fd から届いた JSON 行（wire）を解析し、
+// 「実行対象が確かに実行されて終了したか」を SandboxStatus として判定する。
+// 呼び出し元: packages/core/src/sandbox/bwrap-relay.ts（bwrap 終了時）。共通の型・上限値・エラー生成は sandbox-status.ts にあり、
+// ここでは後方互換のため再エクスポートしている。
+// 設計方針: 確証が無い限り 'confirmed'（成功確認）にも「未実行」にもせず 'unconfirmed'（不明）とする。
+// 不明な実行を自動リトライすると、副作用のあるコマンドを二重実行しかねないため。
 export type BwrapStatus = SandboxStatus;
 export { MAX_STATUS_BYTES, sandboxStatusError };
 export type { SandboxStatus };
 
+// 【補足】bwrap の状態ストリームを判定する。wire は改行区切りの JSON 行、exitCode はリレーが観測した bwrap の終了コード。
+// 判定の順序:
+// 1. 上限超過または改行で終わらない（途中で切れた）→ 不明。
+// 2. bwrap の stdio セットアップ失敗（終了コード 125）→ 未実行が確定（payloadExitObserved: false）。
+// 3. 'stdio-failed' 行がある → 不明（exit-code 記録があれば「実行対象は終了した」ことだけ付記）。
+// 4. ちょうど 2 行（child-pid 行と exit-code 行）で、exit-code がリレーの観測値と一致 → confirmed。
+// 5. それ以外 → 不明（exit-code 記録の有無を payloadExitObserved に付記）。
 export function parseBwrapStatus(
   wire: string,
   exitCode: number | null,

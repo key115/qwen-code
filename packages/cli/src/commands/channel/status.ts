@@ -1,3 +1,9 @@
+// 【補足】このファイルの役割: `qwen channel status` コマンド。チャネルサービスの稼働状況を表示する。2 つのモードがある:
+// 1. --daemon-url 指定時: `qwen serve` デーモンに SDK（DaemonClient.getChannelWorkerControl()）で問い合わせ、
+//    有効/無効、選択中のチャネル、ワークスペースごとのワーカー状態と起動失敗を表示する。
+// 2. 指定なし: ローカルの PID ファイル（pidfile.ts の readServiceInfo()）を読み、PID・稼働時間と、
+//    セッション経路ファイルから数えたチャネルごとのセッション数を表で表示する。
+// commands/channel.ts でサブコマンドとして登録される。
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import * as path from 'node:path';
 import { Storage } from '@qwen-code/qwen-code-core';
@@ -20,12 +26,15 @@ interface StatusArgs {
   timeout?: number;
 }
 
+// 【補足】sessions.json / routes.json の 1 エントリ（キーは会話を表す文字列、値がこの形）。
+// target.channelName でどのチャネルのセッションかが分かる。
 interface PersistedEntry {
   sessionId: string;
   target: SessionTarget;
   cwd: string;
 }
 
+// 【補足】起動時刻からの経過時間を「1d 2h 3m」「5m 10s」のような短い表記にする。
 function formatUptime(startedAt: string): string {
   const ms = Date.now() - new Date(startedAt).getTime();
   const seconds = Math.floor(ms / 1000);
@@ -75,6 +84,8 @@ export const statusCommand: CommandModule<unknown, StatusArgs> = {
         description: 'Request timeout in milliseconds',
       }),
   handler: async (argv) => {
+    // 【補足】デーモン問い合わせモード。SDK の戻り値型はこのファイル内にインラインで構造的に宣言している
+    // （SDK への静的な型依存を避ける reload.ts と同じ方針）。
     if (argv['daemon-url']) {
       const token =
         argv.token ??
@@ -139,6 +150,8 @@ export const statusCommand: CommandModule<unknown, StatusArgs> = {
       }
       return;
     }
+    // 【補足】ローカルモード。readServiceInfo() は生存確認済みの記録しか返さない（死んだ記録は null）。
+    // 稼働時間は PID ファイルの startedAt から計算する。
     const info = readServiceInfo();
 
     if (!info) {
@@ -165,6 +178,8 @@ export const statusCommand: CommandModule<unknown, StatusArgs> = {
     for (const routeFile of sessionRouteFiles(info.owner)) {
       if (!existsSync(routeFile)) continue;
       try {
+        // 【補足】JSON.parse の結果を型注釈で PersistedEntry として扱っているだけで、実行時の検証はしていない。
+        // 形が違えば例外になり、下の catch で無視される。
         const entries: Record<string, PersistedEntry> = JSON.parse(
           readFileSync(routeFile, 'utf-8'),
         );

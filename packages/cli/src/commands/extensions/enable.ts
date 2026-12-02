@@ -4,6 +4,14 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: `qwen extensions enable [--scope] <name>` の実装。
+// 実処理は core の ExtensionManager.enableExtension()
+// （packages/core/src/extension/extensionManager.ts）に委ねる。親コマンドは
+// packages/cli/src/commands/extensions.tsx。disable.ts と対になる。
+// disable と違い --scope に既定値が無く、省略時は「全スコープで有効化」と表示する。
+// 【注意: 実装との差異】ただし実際には resolveExtensionCommandScope(undefined) が User を返すため、
+// 省略時に書き込まれるのは User スコープ（ホームディレクトリ単位）の有効化のみ。
+
 import { type CommandModule } from 'yargs';
 import { FatalConfigError, getErrorMessage } from '@qwen-code/qwen-code-core';
 import { writeStderrLine, writeStdoutLine } from '../../utils/stdioHelpers.js';
@@ -15,6 +23,9 @@ interface EnableArgs {
   scope?: string;
 }
 
+// 【補足】有効化の本体。失敗時は FatalConfigError（終了コード 52）を投げ、CLI の共通エラー処理に
+// 終了を任せる。args.scope の有無で「指定スコープで有効化」「全スコープで有効化」の
+// 表示を切り替える。ツール再読み込みの警告（result.warnings）は stderr へ出す。
 export async function handleEnable(args: EnableArgs) {
   const extensionManager = await getExtensionManager();
 
@@ -58,6 +69,7 @@ export const enableCommand: CommandModule = {
         ),
         type: 'string',
       })
+      // 【補足】パース直後にスコープ名を検証する。不正値は例外となり yargs がエラー表示する。
       .check((argv) => {
         resolveExtensionCommandScope(argv.scope as string | undefined);
         return true;

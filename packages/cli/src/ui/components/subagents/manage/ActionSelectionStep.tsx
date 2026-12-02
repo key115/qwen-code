@@ -4,6 +4,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割:
+// - `/agents manage` の管理ダイアログ（manage/AgentsManagerDialog.tsx）で、エージェントを選んだ後に
+//   「表示 / 編集 / 削除 / 戻る」の操作を選ぶステップ（MANAGEMENT_STEPS.ACTION_SELECTION）。
+// - 選択に応じて onNavigateToStep() で次のステップ（AGENT_VIEWER / EDIT_OPTIONS / DELETE_CONFIRMATION）へ遷移する。
+// - 組み込み（builtin）と拡張機能（extension）由来のエージェントは読み取り専用で、「表示」と「戻る」だけを出す。
+
 import { useState } from 'react';
 import { Box } from 'ink';
 import { RadioButtonSelect } from '../../shared/RadioButtonSelect.js';
@@ -27,6 +33,8 @@ export const ActionSelectionStep = ({
   >(null);
 
   // Filter actions based on whether the agent is built-in
+  // 組み込みエージェントかどうかに応じて操作を絞り込む（絞り込み自体は下の isReadOnly で行う）。
+  // 【補足】`'view' as const` は値をリテラル型 'view' として扱わせ、handleActionSelect の引数型と一致させるため。
   const allActions = [
     {
       key: 'view',
@@ -59,6 +67,7 @@ export const ActionSelectionStep = ({
   ];
 
   // Extension-level agents are also read-only (like builtin)
+  // 拡張機能レベルのエージェントも（組み込みと同様に）読み取り専用。
   const isReadOnly =
     selectedAgent?.isBuiltin || selectedAgent?.level === 'extension';
 
@@ -77,6 +86,7 @@ export const ActionSelectionStep = ({
     setSelectedAction(value);
 
     // Navigate to appropriate step based on action
+    // 操作に応じた適切なステップへ遷移する。
     if (value === 'view') {
       onNavigateToStep(MANAGEMENT_STEPS.AGENT_VIEWER);
     } else if (value === 'edit') {
@@ -86,6 +96,7 @@ export const ActionSelectionStep = ({
     }
   };
 
+  // 【補足】一度選んだ操作があればその位置を、無ければ先頭（View Agent）を初期選択にする。
   const selectedIndex = selectedAction
     ? actions.findIndex((action) => action.value === selectedAction)
     : 0;

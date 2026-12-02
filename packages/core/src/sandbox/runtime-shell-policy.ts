@@ -14,6 +14,19 @@ import type {
 import { isSubpath, realpathNearestExisting } from '../utils/paths.js';
 import type { ResolvedExecutionSandboxPolicy } from './sandbox-execution.js';
 
+// 【補足】このファイルの役割: ツール実行サンドボックス（tools.executionSandbox 設定）のポリシーを
+// 「受け入れ（admit）」→「プローブ（probe）」の 2 段階で確定させる。
+// - admitShellSandbox(): Config 構築時（packages/core/src/config/config.ts のコンストラクタ）に同期的に呼ばれ、
+//   非対応機能との組み合わせを拒否し、パスを正規化して凍結（Object.freeze）したポリシーを返す。
+// - probeShellSandbox(): Config 初期化時（config.ts の非同期初期化処理）に呼ばれ、実際に bwrap / Landlock で
+//   テストコマンドを動かして使えるバックエンドを決定する（effectiveBackend / enforcement を付与）。
+// - assertShellSandboxCwd(): 実行時に cwd がワークスペース内かを検査する（runtime-shell.ts、runtime-file.ts から）。
+// packages/cli/src/commands/sandbox.ts（`qwen sandbox` サブコマンド）からも admit/probe が使われる。
+
+// 【補足】cwd が「絶対パス」「実在するディレクトリ」「シンボリックリンク解決後もワークスペース配下」の
+// 3 条件をすべて満たすか確認し、満たさなければ例外。シンボリックリンクでワークスペース外へ抜ける経路を塞ぐ。
+// `statSync(..., { throwIfNoEntry: false })?.isDirectory() !== true` は「存在しない（undefined）」も
+// 「ディレクトリでない（false）」もまとめて弾く書き方。
 export function assertShellSandboxCwd(
   policy: Readonly<ShellExecutionSandboxPolicy>,
   cwd: string,
@@ -29,6 +42,15 @@ export function assertShellSandboxCwd(
   }
 }
 
+// 【補足】設定パラメーターからサンドボックスポリシーを受け入れ判定する。未設定なら undefined（サンドボックス無効）。
+// 検査内容:
+// 1. 旧方式の「CLI 全体を bwrap で包む」設定や、旧サンドボックス用環境変数（SANDBOX, QWEN_SANDBOX 等）との併用を拒否。
+// 2. SDK/ACP セッション・拡張機能・MCP・ツール探索・LSP・エージェント実行環境などとの併用を拒否
+//    （これらはサンドボックス外で任意のプロセスを起動し得るため、隔離の保証が崩れる【推測】）。
+// 3. filesystem/network/requestedBackend の値、bwrapPath/landlockPath が絶対パスかを検証。
+// 4. 各パスを realpath で正規化し、ワークスペースが保護ルート（インストール先・状態保存先・ランタイム・グローバル設定）と
+//    重ならないこと、マスク対象がワークスペース内にあることを確認。
+// 5. 凍結したポリシーを作り、targetDir と現在の cwd がワークスペース内にあることを確認して返す。
 export function admitShellSandbox(
   params: ConfigParameters,
   runtimeRoot: string,
@@ -139,6 +161,15 @@ export function admitShellSandbox(
   return admitted;
 }
 
+// 【補足】受け入れ済みポリシーに対して、実際に使えるバックエンドを決める。
+// 1. Linux 以外は不可。状態ディレクトリが admit 後に（シンボリックリンク差し替え等で）変わっていないか前後で確認。
+// 2. requestedBackend が auto/bwrap なら、bwrap で `bash -c true` を実行（10 秒タイムアウト）。
+//    成功すれば effectiveBackend='bwrap', enforcement='full'（全制約を強制可能）で確定。bwrap 指定で失敗なら即エラー。
+// 3. auto/landlock なら Landlock を試す。network: 'closed' は Landlock では守れないので候補から外す。
+//    成功すれば effectiveBackend='landlock', enforcement='partial'。
+// 4. すべて失敗したら理由を連結してエラー。
+// 動的 import（await import(...)）にしているのは、必要になるまでバックエンド実装を読み込まないため【推測】。
+// AbortSignal.any([...]) は複数のシグナルのどれかが中断されたら中断される合成シグナルを作る。
 export async function probeShellSandbox(
   policy: Readonly<ShellExecutionSandboxPolicy>,
   signal: AbortSignal = new AbortController().signal,

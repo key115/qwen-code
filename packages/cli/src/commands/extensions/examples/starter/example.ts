@@ -4,6 +4,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: `qwen extensions new <path> starter` でコピーされる「スターター」
+// テンプレートの MCP サーバー実装例。CLI 本体からは import されない。
+// 同ディレクトリの qwen-extension.json から stdio 経由の MCP サーバーとして起動される想定で、
+// ネットワーク不要のツール count_words とプロンプトテンプレート poem-writer を公開する。
+// コピー処理は packages/cli/src/commands/extensions/new.ts の copyDirectory()。
+
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
@@ -28,6 +34,8 @@ server.registerTool(
       text: z.string().describe('The text to measure.'),
     }).shape,
   },
+  // 【補足】単語数は前後空白を除いて空白文字の連続で分割した数（空文字なら 0）。
+  // characters は空白込みの文字数、charactersNoSpaces は空白をすべて除いた文字数。
   async ({ text }) => {
     const words = text.trim() === '' ? 0 : text.trim().split(/\s+/).length;
     const characters = text.length;
@@ -66,5 +74,6 @@ server.registerPrompt(
   }),
 );
 
+// 【補足】トップレベル await で標準入出力に接続し、クライアントからの要求を待ち受ける。
 const transport = new StdioServerTransport();
 await server.connect(transport);

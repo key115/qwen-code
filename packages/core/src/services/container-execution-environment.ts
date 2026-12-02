@@ -50,8 +50,23 @@ import type {
 } from './execution-environment.js';
 import { ExecutionCleanupError } from './execution-environment.js';
 
+// 【補足】このファイルの役割: ツール（シェル・ファイル編集など）の実行を、ホストではなく
+// Docker / Podman のコンテナ内で行う実行環境（ExecutionEnvironment の実装）。
+// - packages/cli/src/config/agent-execution.ts の agentExecutionFactory() が動的 import して
+//   ContainerExecutionEnvironment.create() を呼ぶ。インターフェース定義は execution-environment.ts。
+// - コンテナ内では execution-worker.js（execution-worker-main.ts / execution-worker.ts）が動き、
+//   ホスト側とは標準入出力上の「1 行 1 JSON」のプロトコル（JSON Lines）で通信する。
+// - セキュリティ設計: 既定でネットワーク無効（--network none）、全 capability 削除、
+//   no-new-privileges、.git を読み取り専用のダミー（git-mask）で覆う。パッケージインストール
+//   （npm install 等）だけはネットワーク有効の使い捨てコンテナを別途起動して実行する。
+// - 他の実装: local-execution-environment.ts（ホスト直接）、ssh-execution-environment.ts（SSH 先）。
 const debugLogger = createDebugLogger('ContainerExecutionEnvironment');
 
+// 【補足】コンテナ実行の設定値。runtime はユニオン型（'docker' | 'podman' のどちらかの文字列のみ許可。
+// Java の enum に近いが実体はただの文字列）。bundleDirectory は CLI バンドル（execution-worker.js を含む）の
+// 場所で、コンテナ内 /opt/qwen-executor に読み取り専用でマウントされる。trustedDirectories は
+// ワークスペースと重なってはいけない信頼済み依存ディレクトリ。runtimeEnv は docker/podman コマンド自体に
+// 渡す環境変数、environment はコンテナ内へ --env で渡す "KEY=VALUE" の一覧、containerHome はコンテナ内 HOME（tmpfs）。
 export interface ContainerExecutionOptions {
   runtime: 'docker' | 'podman';
   image: string;
@@ -62,7 +77,11 @@ export interface ContainerExecutionOptions {
   containerHome: string;
 }
 
-/** Only standalone package-manager installs receive network access. */
+/** Only standalone package-manager installs receive network access. （単独のパッケージマネージャーによるインストールコマンドだけがネットワークアクセスを得る。） */
+// 【補足】改行・$・バッククォート（コマンド置換や連結の手段）を含むコマンドは即 false。
+// shell-quote の parse() で単語に分解し、全要素が素の文字列（演算子 && や ; などのオブジェクトを含まない）で、
+// 先頭 2 語が npm install / npm ci / pnpm install / yarn install のいずれかのときだけ true。
+// 「npm install && curl ...」のようにネットワークを悪用する連結コマンドを防ぐための厳格な判定。
 export function isPackageInstallation(command: string): boolean {
   if (/[\n\r$`]/.test(command)) return false;
   try {
@@ -79,6 +98,10 @@ export function isPackageInstallation(command: string): boolean {
   }
 }
 
+// 【補足】docker/podman コマンドを 1 回実行し、標準出力を返すヘルパー。コールバック形式の execFile を
+// Promise でラップしている（Java の CompletableFuture を手動で complete するのに近い）。
+// cwd を一時ディレクトリにしているのは、ワークスペース内の設定ファイル等の影響を受けないようにするため【推測】。
+// create 失敗時（中断以外）は、イメージ確認と pull を促すメッセージを付け足す。
 function runtimeCommand(
   options: ContainerExecutionOptions,
   args: string[],
@@ -92,6 +115,8 @@ function runtimeCommand(
         env: options.runtimeEnv,
         cwd: tmpdir(),
         // Creating a cold image can pull it first; the caller controls cancellation.
+        // 未取得のイメージから作成する場合は先に pull が走ることがあるため（タイムアウトなし）、
+        // 中断は呼び出し側の AbortSignal で制御する。
         timeout: args[0] === 'create' ? 0 : 30_000,
         signal,
         maxBuffer: 1024 * 1024,
@@ -113,6 +138,18 @@ function runtimeCommand(
   });
 }
 
+// 【補足】ワーカー用コンテナを作る `docker/podman create` の引数一覧を組み立てる（テストからも直接検証される）。
+// 主な内容:
+//   - --init: PID 1 にシグナル転送・ゾンビ回収用の init を置く
+//   - --cap-drop ALL / no-new-privileges: 権限昇格を防ぐ
+//   - ワークスペースをホストと同じパスでマウント（パス表記をホストと一致させるため）
+//   - CLI バンドルを /opt/qwen-executor に読み取り専用マウント
+//   - HOME は tmpfs（コンテナ破棄で消える）
+//   - .git を git-mask（空ディレクトリ／空ファイル）で読み取り専用に上書きし、コンテナから git 内部を見せない
+//   - network=false なら --network none
+//   - rootful ランタイムではホストの uid:gid で実行し、作成ファイルの所有者をホストユーザーに揃える
+//     （rootless ではユーザー名前空間のマッピングがあるため指定しない）
+//   - エントリーポイントは node で execution-worker.js を起動し、worker 設定を JSON 引数で渡す
 export function workerContainerArguments(
   options: ContainerExecutionOptions,
   worker: ExecutionWorkerOptions,
@@ -162,6 +199,8 @@ export function workerContainerArguments(
   return args;
 }
 
+// 【補足】ワークスペース直下の .git エントリーを lstat（シンボリックリンクを辿らない stat）で調べる。
+// 存在しなければ undefined。シンボリックリンクや特殊ファイルはマスク用マウントが安全にできないので例外にする。
 async function readGitEntry(workspace: string) {
   const entry = await lstat(join(workspace, '.git')).catch(
     (error: NodeJS.ErrnoException) => {
@@ -176,12 +215,21 @@ async function readGitEntry(workspace: string) {
   return entry;
 }
 
+// 【補足】.git が存在しないワークスペースでは、git-mask をマウントする先として空の .git ディレクトリを
+// 一時的に作る必要がある。同じプロセス内で複数の環境（兄弟エージェント等）が同じワークスペースを共有し得るため、
+// パスごとに参照カウント（users）と作成時の dev/ino（同一性確認用）を記録し、Mutex（async-mutex）で
+// 非同期処理の排他制御をしている。Node.js はシングルスレッドだが await を挟むと処理が交互に進むため、
+// 「確認してから作成」の間に割り込まれないよう排他が必要。
 const gitMountPointMutex = new Mutex();
 const gitMountPoints = new Map<
   string,
   { users: number; dev: number; ino: number }
 >();
 
+// 【補足】.git マウントポイントを取得する。戻り値:
+//   - directory: マスクをディレクトリにすべきか（.git が無いかディレクトリなら true、ファイル（worktree 等）なら false）
+//   - release: 自分で作った（または共有している）マウントポイントを解放する関数。既存の .git を使う場合は undefined。
+// 既存エントリーが記録時と別物（dev/ino 不一致）に変わっていたら、安全のため例外にする。
 async function acquireGitMountPoint(workspace: string) {
   return gitMountPointMutex.runExclusive(async () => {
     const path = join(workspace, '.git');
@@ -206,6 +254,9 @@ async function acquireGitMountPoint(workspace: string) {
     if (!point) return { directory, release: undefined };
 
     // Siblings may share a workspace; only the last owner removes its target.
+    // 兄弟（同時に動く別の環境）がワークスペースを共有し得るため、最後の所有者だけが対象を削除する。
+    // 【補足】release は二重呼び出しされても released フラグで 1 回分しかカウントを減らさない。
+    // 削除前に dev/ino が作成時と同じ空ディレクトリであることを確かめ、ユーザーが作った本物の .git を消さないようにする。
     const owned = point;
     owned.users++;
     let released = false;
@@ -240,6 +291,8 @@ async function acquireGitMountPoint(workspace: string) {
   });
 }
 
+// 【補足】.git の種類（ディレクトリ／ファイル）と git-mask の種類が一致しているか確認する。
+// 一致しないとバインドマウントが失敗するか意図しない状態になるため、コンテナ作成の前後で呼ばれる。
 async function validateGitMask(workspace: string, gitMask: string) {
   const entry = await readGitEntry(workspace);
   if (
@@ -251,12 +304,22 @@ async function validateGitMask(workspace: string, gitMask: string) {
   }
 }
 
+// 【補足】ワーカーへ送信済みで応答待ちのリクエスト。Promise の resolve/reject を保持しておき、
+// 応答行が届いたら id で引いて完了させる（リクエスト ID による非同期 RPC の対応付け）。
+// update はシェル出力のストリーミング表示など、途中経過を受け取るコールバック。
 interface PendingRequest {
   resolve: (value: unknown) => void;
   reject: (error: Error) => void;
   update?: (output: ToolResultDisplay) => void;
 }
 
+// 【補足】1 つのコンテナ（＝1 つの execution-worker プロセス）を管理するクラス。
+// ライフサイクル: start()（create → start --attach で起動し stdin/stdout をパイプ接続）→
+// request() を何度でも → dispose()（強制停止して rm -f）。
+// 通信プロトコル: ホスト→コンテナは {id, request} または {cancel: id} を 1 行 JSON で stdin に書く。
+// コンテナ→ホストは {id, update} / {id, result} / {id, error} を 1 行 JSON で stdout に返す。
+// プロセス異常終了時は fail() で全待機中リクエストを失敗させ、以降のリクエストも即座に失敗させる
+// （再送はしない＝「操作を勝手に再実行しない」方針）。
 class ContainerWorker {
   private process?: ChildProcessWithoutNullStreams;
   private readonly pending = new Map<string, PendingRequest>();
@@ -285,6 +348,13 @@ class ContainerWorker {
     return this.starting;
   }
 
+  // 【補足】起動手順:
+  //   1. 中断確認・git-mask の整合性確認・破棄済みでないことの確認
+  //   2. `create` でコンテナを作成（イメージ pull が走る場合あり）
+  //   3. 再度確認したうえで `start --attach --interactive` を子プロセスとして起動
+  //   4. stderr は末尾 8KB だけ保持（終了時のエラーメッセージ用）、stdout は readline で行単位に読む
+  //   5. 最初のリクエスト invalidateReadCache を 30 秒タイムアウト付きで送り、ワーカーが応答可能なことを確認
+  // AbortSignal.any() は複数のシグナルのどれかが中断されたら中断になる合成シグナルを作る。
   private async startInternal(
     worker: ExecutionWorkerOptions,
     rootless: boolean,
@@ -361,6 +431,10 @@ class ContainerWorker {
     );
   }
 
+  // 【補足】ワーカーへリクエストを 1 件送り、応答を Promise で返す（ジェネリクス <T> で結果型を呼び出し側が指定）。
+  // 中断（abort）されたら待機リストから外し、ワーカーへ {cancel: id} を送って reject する。
+  // execute の中断時は「書き込みが完了している可能性があるので自動で再試行するな」とモデルへ伝える文言にしている。
+  // 正常完了時は abort リスナーを外してリークを防ぐ。
   request<T>(
     request: ExecutionWorkerRequest,
     signal: AbortSignal,
@@ -409,6 +483,8 @@ class ContainerWorker {
     this.pending.clear();
   }
 
+  // 【補足】破棄処理。`??=` で一度だけ remove() を開始し、同じ Promise を共有する（多重呼び出しに冪等）。
+  // 失敗した場合は disposal を undefined に戻し、後で再試行できるようにする。
   dispose(): Promise<void> {
     this.fail(new Error('Container executor disposed.'));
     this.disposal ??= this.remove().catch((error: unknown) => {
@@ -418,6 +494,9 @@ class ContainerWorker {
     return this.disposal;
   }
 
+  // 【補足】起動処理の完了（成否問わず）を待ってから子プロセスを SIGKILL し、`rm -f` でコンテナを削除する。
+  // 「コンテナが存在しない」エラーは成功扱い。それ以外は ExecutionCleanupError とし、コンテナが残っている
+  // 可能性があるためワークスペースを保持するよう促す。
   private async remove(): Promise<void> {
     await this.starting?.catch(() => undefined);
     this.process?.kill('SIGKILL');
@@ -437,6 +516,14 @@ class ContainerWorker {
   }
 }
 
+// 【補足】ExecutionEnvironment インターフェースのコンテナ実装。
+// - primary: ネットワーク無効の常駐ワーカー。通常のツール実行はすべてここで行う。
+// - パッケージインストール時だけ、ネットワーク有効の使い捨てワーカーを追加で起動し、実行後に破棄する。
+// - invocations: ツール呼び出し ID → 担当ワーカーの対応表。prepare → permission/confirmation/confirm →
+//   execute → release という 1 回のツール呼び出しの全段階を同じワーカーへ送るために使う。
+// - コンストラクタは private で、生成は非同期の static create() 経由に限定している（ファクトリメソッドパターン）。
+//   なお `private readonly options: ...` のようにコンストラクタ引数に修飾子を付けると、
+//   TypeScript ではフィールド宣言と代入を同時に行える（パラメータプロパティ）。
 export class ContainerExecutionEnvironment implements ExecutionEnvironment {
   get outputDirectory(): string {
     return join(this.temporaryDirectory, 'output');
@@ -457,6 +544,16 @@ export class ContainerExecutionEnvironment implements ExecutionEnvironment {
     this.workers.add(primary);
   }
 
+  // 【補足】コンテナ実行環境を生成する。手順:
+  //   1. ワークスペース・バンドル・一時ディレクトリの実パスを解決。Windows や ':' を含むパスは
+  //      ボリューム指定（-v a:b）と衝突するため拒否。
+  //   2. ワークスペースがホームディレクトリ・Qwen の認証情報／ランタイムディレクトリ・一時ディレクトリを
+  //      内包していないこと、CLI バンドルや信頼済み依存ディレクトリと重ならないことを検証
+  //      （コンテナにマウントすると秘密情報や CLI 本体を改ざん可能になるのを防ぐセキュリティチェック）。
+  //   3. `info` でランタイムの状態と rootless かどうかを確認。
+  //   4. Config からワーカー設定（出力切り詰め・ファイルフィルタ・シェルタイムアウト等）を作成。
+  //   5. 一時ディレクトリ・出力ディレクトリ・git-mask を用意し、primary ワーカーを起動。
+  //   6. 途中で失敗したら dispose() で後始末し、後始末も失敗したら retryCleanup 付きの ExecutionCleanupError を投げる。
   static async create(
     config: Config,
     options: ContainerExecutionOptions,
@@ -532,6 +629,7 @@ export class ContainerExecutionEnvironment implements ExecutionEnvironment {
       workspace,
       sessionId: `executor-${randomUUID()}`,
       // Zero disables truncation; Infinity would become null on the wire.
+      // 0 は切り詰め無効を意味する。Infinity は JSON で送ると null になってしまうため 0 に置き換える。
       truncateToolOutputLines: Number.isFinite(lines) ? lines : 0,
       truncateToolOutputThreshold:
         config.isTruncateToolOutputThresholdExplicit()
@@ -581,6 +679,10 @@ export class ContainerExecutionEnvironment implements ExecutionEnvironment {
     }
   }
 
+  // 【補足】ツール呼び出しの準備段階。シェルツールでコマンドがパッケージインストールと判定された場合だけ、
+  // ネットワーク有効の専用ワーカーを起動して担当させる（バックグラウンド実行は不可）。
+  // それ以外は primary ワーカー。担当ワーカーを invocations に登録してから prepare を送り、
+  // 失敗したら release で後始末する。
   async prepare(
     request: ExecutionPreparation,
     signal: AbortSignal,
@@ -664,6 +766,10 @@ export class ContainerExecutionEnvironment implements ExecutionEnvironment {
       signal,
     );
   }
+  // 【補足】ツールを実行する。実行失敗時は release して例外を再送出。
+  // 専用ワーカー（パッケージインストール用）だった場合は実行後に破棄し、破棄に失敗したら
+  // ツール結果自体は有効である旨と「自動で再試行するな」という注記を llmContent / returnDisplay / error に追記する
+  // （outputBudgetApplied を削除するのは、注記追加で出力予算の計算が変わるため【推測】）。
   async execute(
     id: string,
     signal: AbortSignal,
@@ -741,6 +847,10 @@ export class ContainerExecutionEnvironment implements ExecutionEnvironment {
       AbortSignal.timeout(30_000),
     );
   }
+  // 【補足】環境全体の破棄。全ワーカーを並列に破棄（Promise.allSettled で全件の成否を待つ）し、
+  // すべて成功した場合だけ .git マウントポイントを解放して一時ディレクトリを削除する。
+  // 500ms 経っても終わらなければ「後始末がまだ保留中」と警告を出す（unref() でこのタイマーがプロセス終了を妨げないようにしている）。
+  // 失敗時は disposal をリセットし、再度 dispose() で再試行できるようにする。
   dispose(): Promise<void> {
     this.closed = true;
     this.disposal ??= (async () => {
@@ -759,6 +869,8 @@ export class ContainerExecutionEnvironment implements ExecutionEnvironment {
         const failure = results.find((result) => result.status === 'rejected');
         // A failed removal may leave a worker using these mounts. Retain the
         // lease and temporary files until a later dispose removes that worker.
+        // 削除に失敗したワーカーがまだこれらのマウントを使っている可能性がある。後の dispose が
+        // そのワーカーを削除できるまで、マウントポイントの確保（lease）と一時ファイルを保持し続ける。
         if (failure?.status === 'rejected') throw failure.reason;
         this.invocations.clear();
         this.workers.clear();

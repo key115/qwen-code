@@ -4,6 +4,11 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割:
+// - 管理ダイアログ（manage/AgentsManagerDialog.tsx）の削除確認ステップ（MANAGEMENT_STEPS.DELETE_CONFIRMATION）。
+// - y または Enter で親から渡された onDelete()（実際の削除は SubagentManager.deleteSubagent()）を呼び、
+//   n で前のステップに戻る。Esc による戻りは親ダイアログ側で集中処理している。
+
 import { Box, Text } from 'ink';
 import type { SubagentConfig } from '@qwen-code/qwen-code-core/subagents/types.js';
 import { createDebugLogger } from '@qwen-code/qwen-code-core/utils/debugLogger.js';
@@ -24,6 +29,7 @@ export function AgentDeleteStep({
   onDelete,
   onNavigateBack,
 }: AgentDeleteStepProps) {
+  // 【補足】削除に失敗した場合はデバッグログに出すだけで、画面上にはエラーを表示しない。
   useKeypress(
     async (key) => {
       if (!selectedAgent) return;
@@ -32,6 +38,7 @@ export function AgentDeleteStep({
         try {
           await onDelete(selectedAgent);
           // Navigation will be handled by the parent component after successful deletion
+          // 削除成功後の画面遷移は親コンポーネントが行う。
         } catch (error) {
           debugLogger.error('Failed to delete agent:', error);
         }

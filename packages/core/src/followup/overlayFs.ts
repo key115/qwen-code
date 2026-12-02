@@ -16,6 +16,13 @@ import { join, dirname, relative, isAbsolute } from 'node:path';
 import { tmpdir } from 'node:os';
 import { randomUUID } from 'node:crypto';
 
+// 【補足】このファイルの役割: 先行実行（speculation）用のコピーオンライト（Copy-on-Write）オーバーレイ FS。
+// （上のヘッダー内の説明の訳: 先行実行のためのファイル隔離を提供する。書き込みは一時的なオーバーレイ
+// ディレクトリに行い、読み取りは（以前書き込んでいれば）オーバーレイ、そうでなければ実ファイルシステムを参照する。）
+// 主な呼び出し元: packages/core/src/followup/speculation.ts（先行実行開始時に new OverlayFs(config.getCwd()) を作成）。
+// ユーザーが候補を採用すると applyToReal() で実ファイルに反映し、破棄されたら cleanup() で一時ディレクトリを消す。
+// 先行実行が勝手に実ファイルを書き換えないための安全装置。
+
 /**
  * Copy-on-write overlay filesystem for speculation safety.
  *
@@ -24,9 +31,11 @@ import { randomUUID } from 'node:crypto';
  */
 export class OverlayFs {
   private readonly overlayDir: string;
-  private readonly writtenFiles = new Map<string, string>(); // relPath -> overlayPath
+  private readonly writtenFiles = new Map<string, string>(); // relPath -> overlayPath （cwd からの相対パス → オーバーレイ上のパス）
 
   constructor(private readonly realCwd: string) {
+    // 【補足】オーバーレイは `<tmpdir>/qwen-speculation/<pid>/<8 文字の乱数>` に置く。
+    // pid とランダム ID で、同一マシン上の別プロセス・別の先行実行と衝突しないようにしている。
     const id = randomUUID().slice(0, 8);
     this.overlayDir = join(
       tmpdir(),

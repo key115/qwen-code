@@ -4,6 +4,17 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: CDP トンネル経由で、外部 CDP MCP アダプター（chrome-devtools-mcp 等。
+// 環境変数 QWEN_CDP_MCP_COMMAND で指定）の主要ツールが実ブラウザを操作できるかを一通り検証する
+// スモークテスト（smoke test）。run-real-chrome.mjs から子プロセスとして実行される。
+// 流れ:
+//  1. アダプターを `--wsEndpoint <ws://.../cdp>` で起動し、stdin/stdout の改行区切り JSON-RPC（MCP stdio）で通信。
+//  2. initialize → tools/list → list_pages で元の URL を記録 → navigate_page でフィクスチャへ遷移。
+//  3. take_snapshot でボタン／リンクの uid を取得し、click、コンソール、ネットワーク、リンク遷移を確認。
+//  4. finally で元の URL に戻し、別のアダプタープロセス（verifyCurrentPage）で復元を確認する。
+// 結果は checks オブジェクトに集約し、すべて満たせば PASS（終了コード 0）。
+// ユーザーの実タブを使うため、テスト後に元のページへ戻すことを重視している。
+
 import { spawn } from 'node:child_process';
 import {
   cdpEndpoint,
@@ -22,12 +33,15 @@ if (!command) {
 const child = spawn(command, ['--wsEndpoint', endpoint], {
   stdio: ['pipe', 'pipe', 'pipe'],
 });
+// 【補足】子プロセスが先に終了した後の stdin 書き込みで EPIPE 等が未処理例外にならないよう、エラーを握りつぶす。
 child.stdin.on('error', () => {});
 let stderr = '';
 let buffer = '';
 let nextId = 1;
 const responses = new Map();
 child.stderr.on('data', (chunk) => (stderr += chunk));
+// 【補足】stdout はチャンク単位で届くので、バッファに貯めて改行ごとに 1 メッセージとして JSON 解析し、
+// id を持つ応答だけを responses（id → 応答）に保存する。
 child.stdout.on('data', (chunk) => {
   buffer += chunk;
   let newline;
@@ -40,10 +54,13 @@ child.stdout.on('data', (chunk) => {
       if (message.id != null) responses.set(message.id, message);
     } catch {
       // Adapter logs may share stdout; only JSON-RPC responses matter here.
+      // アダプターのログが stdout に混ざることがある。ここで必要なのは JSON-RPC の応答だけ。
     }
   }
 });
 
+// 【補足】send: 1 行の JSON を書き込む。waitFor: 指定 id の応答が届くまで 50ms 間隔でポーリングする。
+// request: id を採番して送信し、応答の result を返す（error なら例外）。
 const send = (message) => child.stdin.write(`${JSON.stringify(message)}\n`);
 const waitFor = async (id, timeoutMs = 30_000) => {
   const deadline = Date.now() + timeoutMs;
@@ -60,20 +77,26 @@ const request = async (method, params = {}) => {
   if (response.error) throw new Error(JSON.stringify(response.error));
   return response.result;
 };
+// 【補足】MCP ツール結果の content 配列からテキスト部分だけを連結する。
 const textOf = (result) =>
   (result?.content || []).map((part) => part.text || '').join('\n');
 // chrome-devtools-mcp emits each node as `- role "label" [uid=...]`, so the
 // uid trails the label; find the labelled line, then pull the trailing uid.
+// chrome-devtools-mcp は各ノードを `- role "label" [uid=...]` の形で出力するので、uid はラベルの後ろに
+// 付く。ラベルを含む行を探し、末尾の uid を取り出す。
 const uidFor = (snapshotText, label) =>
   snapshotText
     .split('\n')
     .find((line) => line.includes(label))
     ?.match(/\[uid=([^\]]+)\]/)?.[1];
+// 【補足】MCP の tools/call を呼ぶ。ツール側のエラー（result.isError）も例外に変換する。
 const call = async (name, args = {}) => {
   const result = await request('tools/call', { name, arguments: args });
   if (result?.isError) throw new Error(`${name}: ${textOf(result)}`);
   return result;
 };
+// 【補足】read() を 100ms 間隔で呼び、predicate を満たす値が得られるまで待つ（既定 5 秒）。
+// ページ遷移やイベント反映の遅れを吸収するためのポーリング。
 const waitUntil = async (read, predicate, timeoutMs = 5_000) => {
   const deadline = Date.now() + timeoutMs;
   let value;
@@ -85,6 +108,8 @@ const waitUntil = async (read, predicate, timeoutMs = 5_000) => {
     } catch (error) {
       // Transient CDP errors (page navigating, target destroyed) are expected
       // while polling; retry until the deadline instead of failing the run.
+      // ポーリング中の一時的な CDP エラー（ページ遷移中、ターゲット破棄など）は想定内。
+      // 実行全体を失敗させず、期限まで再試行する。
       lastError = error;
     }
     await new Promise((resolve) => setTimeout(resolve, 100));
@@ -99,6 +124,9 @@ const waitUntil = async (read, predicate, timeoutMs = 5_000) => {
   }
   return value;
 };
+// 【補足】元のページへの復元を、メインのアダプターを止めた後に「新しい別のアダプタープロセス」で
+// list_pages して確認する。選択中ページの URL が expectedUrl と一致すれば true。
+// 新しい接続で確認することで、トンネルの再接続（/cdp の 2 回目の結び付け）も同時に検証している。【推測】
 const verifyCurrentPage = async (expectedUrl) => {
   const verifier = spawn(command, ['--wsEndpoint', endpoint], {
     stdio: ['pipe', 'pipe', 'pipe'],
@@ -120,6 +148,7 @@ const verifyCurrentPage = async (expectedUrl) => {
         if (message.id != null) verifierResponses.set(message.id, message);
       } catch {
         // Adapter logs may share stdout; only JSON-RPC responses matter here.
+        // アダプターのログが stdout に混ざることがある。ここで必要なのは JSON-RPC の応答だけ。
       }
     }
   });
@@ -161,6 +190,8 @@ const verifyCurrentPage = async (expectedUrl) => {
   }
 };
 
+// 【補足】ここからがテスト本体。各検証結果を checks に記録する（例外は checks.error に入れて続行判定）。
+// トップレベル await は ESM（.mjs）なので使える。
 const checks = {};
 let originalUrl;
 let verifyRestoredPage = false;
@@ -216,6 +247,7 @@ try {
     (text) => text.includes('/api/click'),
   );
   checks.network = networkRequests.includes('/api/click');
+  // 【補足】1 回のクリックで /api/click がちょうど 1 回だけ記録されること（イベントの重複配信が無いこと）を確認する。
   checks.networkExactlyOnce =
     (networkRequests.match(/\/api\/click/g) || []).length === 1;
 
@@ -228,6 +260,7 @@ try {
 } catch (error) {
   checks.error = error.message;
 } finally {
+  // 【補足】成否にかかわらず、ユーザーのタブを元の URL に戻してからアダプターを停止し、復元を検証する。
   if (originalUrl) {
     try {
       await call('navigate_page', { type: 'url', url: originalUrl });

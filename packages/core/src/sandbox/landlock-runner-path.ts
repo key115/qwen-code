@@ -9,9 +9,16 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { resolveBundleDir } from '../utils/bundlePaths.js';
 
+// 【補足】このファイルの役割: Landlock 用ネイティブ補助バイナリ（vendor/landlock-run/<arch>-linux/qwen-landlock-run）の
+// パスを解決する。このバイナリは Landlock（Linux カーネルのファイルアクセス制限機能）の適用と、
+// stdin を中継する「入力ブリッジ（--relay-stdin）」の両方に使われる。
+// 呼び出し元: landlock-execution.ts（Landlock 実行時）、bwrap-execution.ts（resolveStdinBridge で入力ブリッジとして利用）。
+// 【補足】ESM では __filename が無いため、import.meta.url（file:// URL）を fileURLToPath で通常のパスに変換する。
 const moduleFile = fileURLToPath(import.meta.url);
 const moduleDirectory = resolveBundleDir(import.meta.url);
 
+// 【補足】入力ブリッジのパスを返す。対応プラットフォーム（Linux x64/arm64）以外やバイナリが無い場合は例外にせず undefined。
+// 入力ブリッジは「あれば使う」任意機能なので、失敗しても呼び出し元が代替経路で判断できるようにしている。
 export function resolveStdinBridge(requestedPath?: string): string | undefined {
   if (process.platform !== 'linux' || !['x64', 'arm64'].includes(process.arch))
     return undefined;
@@ -22,6 +29,11 @@ export function resolveStdinBridge(requestedPath?: string): string | undefined {
   }
 }
 
+// 【補足】バイナリの既定の配置パスを計算する（存在確認はしない）。
+// 実行形態によって基準ディレクトリからの深さが異なる:
+// - ソース実行（src/sandbox/*.ts、tsx 経由）→ 2 階層上（packages/core）の vendor。
+// - ビルド済み（dist/src/sandbox/*.js）→ 3 階層上の vendor。
+// - バンドル（dist/cli.js と同じディレクトリ）→ 同じディレクトリの vendor。
 export function landlockRunnerPath(
   platform = process.platform,
   arch = process.arch,
@@ -44,6 +56,8 @@ export function landlockRunnerPath(
   );
 }
 
+// 【補足】補助バイナリの実パスを解決して返す。requestedPath（設定で明示指定されたパス）があればそれを使う。
+// 絶対パスのみ許可し、存在しなければ例外。既定パスの場合に限り、実行ビットが落ちていれば付け直す。
 export function resolveLandlockRunner(requestedPath?: string): string {
   const requested = requestedPath ?? landlockRunnerPath();
   if (!path.isAbsolute(requested))

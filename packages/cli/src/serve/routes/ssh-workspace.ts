@@ -4,6 +4,17 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: SSH 越しのリモートワークスペース（sshWorkspace）向けの「境界」ミドルウェア。
+// `/workspaces/:workspace/...` 配下のリクエストのうち、対象が SSH ワークスペースのものだけを横取りし、
+// 1. SSH でも動作するルート（ファイル操作・セッション・ACP など）は next() で通常ルートへ素通しする
+// 2. Git の状態・差分（/git, /git/diff, /git/diff/file, /git/check-ignore）は、ローカルの git ではなく
+//    SSH 経由でリモートホストの git を実行して応答する（serveSshGit）
+// 3. それ以外（ローカルでシェルを動かす前提の操作など）は 501 で拒否する
+// 登録元: packages/cli/src/serve/server.ts の registerSshWorkspaceBoundary(app, workspaceRegistry)。
+// SSH クライアント本体は packages/core/src/services/ssh-workspace.ts（SshWorkspaceClient）、
+// リモート側で動くヘルパースクリプトは packages/core/src/services/ssh-workspace-script.ts。
+// git 出力の解析は packages/core/src/utils/gitDiff.ts を共有している（ローカル版の git ルートと同じ応答形式）。
+
 import path from 'node:path';
 import type { Application, Request, Response } from 'express';
 import {
@@ -40,6 +51,8 @@ import {
 } from '../server/git-ignored.js';
 import { safeBody } from '../server/request-helpers.js';
 
+// 【補足】SSH ワークスペースでは未対応の操作に 501 Not Implemented を返す。他のルートからも使われる
+// 共通ヘルパー（export されている）。
 export function rejectSshWorkspaceOperation(
   res: Response,
   error = 'This operation is not supported for SSH workspaces. Use the remote agent or SSH terminal for project commands.',
@@ -47,6 +60,9 @@ export function rejectSshWorkspaceOperation(
   res.status(501).json({ code: 'ssh_workspace_operation_unsupported', error });
 }
 
+// 【補足】クエリで受け取ったパスが「リポジトリ内の安全な相対パス」なら正規化して返し、そうでなければ undefined。
+// 絶対パス・Windows のドライブ指定（C: など）・`..` を含むパス・NUL 文字・4096 文字超を拒否する。
+// リモートの git にワークツリー外のファイルを読ませないためのパストラバーサル対策。
 function relativeGitPath(value: unknown): string | undefined {
   return typeof value === 'string' &&
     value.length > 0 &&
@@ -59,6 +75,9 @@ function relativeGitPath(value: unknown): string | undefined {
     : undefined;
 }
 
+// 【補足】SSH ワークスペースでもそのまま通常ルートに渡してよい（SSH 用ファイルシステム抽象で動く）
+// メソッドとパスの組を許可リスト（正規表現）で判定する。ここに無いルートは基本的に 501 で拒否される。
+// 許可リスト方式なので、新しいルートを追加しても明示的に載せない限り SSH では安全側（拒否）に倒れる。
 function isSshPassthroughRoute(req: Request): boolean {
   switch (req.method) {
     case 'GET':
@@ -80,6 +99,13 @@ function isSshPassthroughRoute(req: Request): boolean {
   }
 }
 
+// 【補足】SSH 経由でリモートの git を実行し、Git 関連の 4 ルートに応答する。
+// - GET /git: ブランチ名・変更件数・stash 数・進行中の操作（rebase/merge 等）を返す（v: 2）
+// - GET /git/diff: 変更ファイル一覧と行数統計（未追跡ファイル含む）
+// - GET /git/diff/file: 1 ファイルの差分ハンク（hunk）
+// - POST /git/check-ignore: 指定パスのうち .gitignore で無視されるものを返す
+// 30 秒の全体タイムアウトとクライアント切断で中断する。各リモート実行の前後で
+// generationGuard.assertOpen() を呼び、ワークスペースの世代が閉じられたら処理を打ち切る。
 async function serveSshGit(
   req: Request,
   res: Response,
@@ -89,6 +115,8 @@ async function serveSshGit(
   const connection = runtime.routeFileSystemFactory.sshWorkspace!;
   const client = new SshWorkspaceClient(connection);
   const abort = new AbortController();
+  // 【補足】AbortSignal.any() は複数の中断シグナルのいずれかが発火したら中断される合成シグナルを作る
+  // （ここではクライアント切断と 30 秒タイムアウトの OR）。
   const signal = AbortSignal.any([abort.signal, AbortSignal.timeout(30_000)]);
   const onClose = () => {
     if (!res.writableEnded) abort.abort();
@@ -121,6 +149,13 @@ async function serveSshGit(
       });
       return;
     }
+    // 【補足】リモートで実行する git コマンド文字列を組み立てる。安全のための工夫:
+    // - python3 経由で起動し、環境変数から GIT_* を全て除去して LC_ALL=C に固定する
+    //   （GIT_DIR 等で別リポジトリを指されたり、ロケールで出力形式が変わったりするのを防ぐ）
+    // - --no-optional-locks: 読み取りのみの操作でインデックスのロックを取らない
+    // - --literal-pathspecs: パス中の * などをワイルドカードとして解釈させない（check-ignore は除く）
+    // - core.fsmonitor=false / core.hooksPath=/dev/null: リポジトリ設定による任意コマンド実行を防ぐ
+    // - 各引数は quoteSshArgument() でシェル用にクォートし、コマンドインジェクションを防ぐ
     const gitCommand = (args: string[]) =>
       [
         'python3',
@@ -137,6 +172,8 @@ async function serveSshGit(
       ]
         .map(quoteSshArgument)
         .join(' ');
+    // 【補足】リモートでコマンドを 1 つ実行する（個別タイムアウト 15 秒）。allowFailure=false なら
+    // 終了コード非 0 で例外にする。git() は gitCommand() と組み合わせた短縮形。
     const run = async (command: string, allowFailure = false) => {
       runtime.generationGuard?.assertOpen();
       const result = await client.execute(command, {
@@ -150,6 +187,8 @@ async function serveSshGit(
     };
     const git = (args: string[], allowFailure = false) =>
       run(gitCommand(args), allowFailure);
+    // 【補足】差分を計算できない／しない場合（Git リポジトリでない、マージ中など）の空応答。
+    // パスによってファイル単位（hunks）か一覧（files）かの形を切り替える。
     const emptyDiff = () => ({
       v: 1,
       workspaceCwd: runtime.workspaceCwd,
@@ -164,6 +203,8 @@ async function serveSshGit(
             hiddenCount: 0,
           }),
     });
+    // 【補足】まず Git リポジトリかどうかを確認する。リポジトリでなければ各ルートの「空」応答を返し、
+    // それ以外の失敗（git が無い等）は例外として 503 に落とす。bare リポジトリ（ワークツリー無し）は 501。
     const repository = await git(['rev-parse', '--is-inside-work-tree'], true);
     if (repository.exitCode !== 0) {
       if (!repository.stderr.includes('not a git repository'))
@@ -186,6 +227,9 @@ async function serveSshGit(
       );
       return;
     }
+    // 【補足】check-ignore: パスを NUL 区切りで標準入力に流し込み、git check-ignore -z --stdin で判定する。
+    // collectGitIgnoredPaths()（../server/git-ignored.ts）がパスを 16 件ずつのバッチに分けて問い合わせる
+    // （第 4 引数 16 がバッチサイズ。既定値は 256）。
     if (isGitIgnorePaths(ignorePaths)) {
       const ignoredPaths = await collectGitIgnoredPaths(
         ignorePaths,
@@ -212,6 +256,9 @@ async function serveSshGit(
     const header = tokens.shift() ?? '';
     const branch = parseStatusBranchLine(header);
     const counts = parseStatusEntries(tokens);
+    // 【補足】.git ディレクトリ内のマーカーファイル名と、それが存在するときに進行中の Git 操作の対応表。
+    // 下のシェルループで各マーカーの実パスを `git rev-parse --git-path` で求め、最初に存在したものを採用する。
+    // `as const` によりキーと値がリテラル型になり、`keyof typeof operationNames` で安全に引ける。
     const operationNames = {
       'rebase-merge': 'rebase',
       'rebase-apply': 'rebase',
@@ -238,10 +285,14 @@ async function serveSshGit(
       });
       return;
     }
+    // 【補足】rebase/merge などの進行中やコンフリクトがあるときは差分が不安定なので空応答にする
+    // （bisect は作業ツリーの変更とは無関係なので許可）。
     if ((operation && operation !== 'bisect') || counts.conflicted > 0) {
       res.json(emptyDiff());
       return;
     }
+    // 【補足】まだコミットが無い（unborn）ブランチでは HEAD が存在しないため、空ツリーのハッシュ
+    // （`git hash-object -t tree /dev/null`）を比較基準にする。
     const unborn = /^## (?:No commits yet|Initial commit) on /.test(header);
     const base = unborn
       ? (await git(['hash-object', '-t', 'tree', '/dev/null'])).stdout.trim()
@@ -259,6 +310,8 @@ async function serveSshGit(
     ).stdout
       .split('\0')
       .filter(Boolean);
+    // 【補足】未追跡ファイルは git diff に現れないので、リモートのヘルパースクリプトの
+    // 'gitUntrackedStats' 操作でサイズ・行数上限付きで内容（行）を読み出す。
     const readUntracked = async (name: string) => {
       const [read] = await client.request<
         Array<{ lines?: string[]; truncated: boolean }>
@@ -278,6 +331,7 @@ async function serveSshGit(
       const result = parseGitNumstat(
         (await git([...diffArgs, '--numstat', '-z', '--', '.'])).stdout,
       );
+      // 【補足】変更ファイル数が多すぎる場合は詳細一覧を省き、件数だけを返す（hiddenCount に全件数）。
       if (result.stats.filesCount + untracked.length > MAX_FILES_FOR_DETAILS) {
         const filesCount = result.stats.filesCount + untracked.length;
         res.json({
@@ -343,6 +397,7 @@ async function serveSshGit(
       });
       return;
     }
+    // 【補足】未追跡ファイルの「差分」は、全行を追加行（'+'）とする 1 つのハンクとして合成する。
     if (untracked.includes(filename!)) {
       const read = await readUntracked(filename!);
       runtime.generationGuard?.assertOpen();
@@ -387,6 +442,7 @@ async function serveSshGit(
       ...(truncated.has(filename!) ? { truncated: true } : {}),
     });
   } catch (error) {
+    // 【補足】世代が閉じられたエラーは専用の応答（sendGenerationClosedError）、それ以外は 503 として返す。
     if (!res.headersSent && !sendGenerationClosedError(res, error)) {
       res.status(503).json({
         code: 'ssh_workspace_unavailable',
@@ -399,6 +455,14 @@ async function serveSshGit(
   }
 }
 
+// 【補足】`/workspaces/:workspace` 配下に Express ミドルウェアを登録する。判定順:
+// 1. セレクタ（ワークスペース ID または絶対パス）から候補ランタイムを引き、SSH ワークスペースでなければ next()
+// 2. 正式なエントリ解決（見つからなければ resolve 側がエラー応答済み）
+// 3. ワークスペース自体への GET/PATCH/DELETE（パス '/'）と、許可リストのルートは next() で素通し
+// 4. Git の 4 ルートは信頼済みワークスペースに限り serveSshGit() で処理
+// 5. それ以外は 501 で拒否
+// Express ミドルウェアは登録順に評価されるため、server.ts ではワークスペース配下の通常ルートより前に登録される
+// 必要がある（後に登録すると通常ルートが先に応答し、SSH の境界チェックを素通りしてしまう）。
 export function registerSshWorkspaceBoundary(
   app: Application,
   registry: WorkspaceRegistry,

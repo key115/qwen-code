@@ -4,6 +4,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: `qwen extensions new <path> [template]` の実装。
+// - template 指定あり: 同梱の examples/<template>/（starter, mcp-server, commands, agent, skills,
+//   context など）の中身を <path> にコピーする。
+// - template 指定なし: <path> を作り、最小限の qwen-extension.json（name と version のみ）を書く。
+// 作成後は `qwen extensions link <path>` で試すよう案内する。既存パスへの上書きはしない。
+// テンプレート一覧は yargs の builder 実行時に examples ディレクトリを読んで動的に決める。
+
 import { access, cp, mkdir, readdir, writeFile } from 'node:fs/promises';
 import { join, basename } from 'node:path';
 import type { CommandModule } from 'yargs';
@@ -27,6 +34,7 @@ interface NewArgs {
 // 他のアセットと同じヘルパーを使えば、esbuild が将来このモジュールを共有チャンクへ移しても正しい場所を指す。
 const EXAMPLES_PATH = join(resolveBundleDir(import.meta.url), 'examples');
 
+// 【補足】fs.access() が例外を投げなければ存在するとみなす（Node の fs/promises には exists が無いため）。
 async function pathExists(path: string) {
   try {
     await access(path);
@@ -43,6 +51,8 @@ async function createDirectory(path: string) {
   await mkdir(path, { recursive: true });
 }
 
+// 【補足】まず出力先を新規作成し（既存なら例外）、テンプレートディレクトリ直下の各エントリを
+// fs.cp で再帰コピーする。template の値は check() で choices に一致することが保証済み。
 async function copyDirectory(template: string, path: string) {
   await createDirectory(path);
 
@@ -55,6 +65,8 @@ async function copyDirectory(template: string, path: string) {
   }
 }
 
+// 【補足】雛形作成の本体。拡張機能名はパスの末尾ディレクトリ名（basename）を使う。
+// エラーは stderr に出したうえで再送出し、終了処理は呼び出し元（yargs / CLI 共通処理）に任せる。
 async function handleNew(args: NewArgs) {
   try {
     if (args.template) {
@@ -118,6 +130,8 @@ async function getBoilerplateChoices(): Promise<{
 export const newCommand: CommandModule = {
   command: 'new <path> [template]',
   describe: 'Create a new extension from a boilerplate example.',
+  // 【補足】builder を async にしてテンプレート一覧を読み込み、yargs の choices（列挙制約）に渡す。
+  // yargs は builder が返す Promise を待ってから引数を検証する。
   builder: async (yargs) => {
     const { choices, readFailed } = await getBoilerplateChoices();
     return yargs

@@ -4,6 +4,16 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: `qwen extensions install <source>` の実装。
+// git リポジトリ URL / GitHub リリース / ローカルパスやアーカイブ / アーカイブ URL / npm パッケージ /
+// Claude マーケットプレイス（marketplace-url:plugin-name）から拡張機能をインストールする。
+// 1. parseInstallSource() で入力文字列の種類（type）を判定する。
+// 2. 種類と組み合わせられないオプション（--ref, --auto-update, --registry）を検証する。
+// 3. ExtensionManager を生成して installExtension() を実行（同意確認は標準入力の Y/n）。
+// 4. --scope 指定時はスコープ設定を保存し、完了メッセージを表示する。
+// utils.ts の getExtensionManager() を使わず自前で生成するのは、--consent で同意確認を省略する
+// 関数を差し込むため【推測】。親コマンドは packages/cli/src/commands/extensions.tsx。
+
 import type { CommandModule } from 'yargs';
 
 import {
@@ -41,11 +51,18 @@ function normalizeScope(scope: string | undefined): ExtensionScope {
   return scope === 'project' || scope === 'workspace' ? 'project' : 'user';
 }
 
+// 【補足】extensionManager を try の外で `let` 宣言しているのは、catch 側（警告付き完了時の
+// スコープ保存）でも参照するため。生成前に失敗した場合は undefined のまま。
 export async function handleInstall(args: InstallArgs) {
   const scope = normalizeScope(args.scope);
   let extensionManager: ExtensionManager | undefined;
   try {
     const installMetadata = await parseInstallSource(args.source);
+
+    // 【補足】以下はオプションの組み合わせ検証。
+    // - --ref / --auto-update は git・GitHub リリース・npm・アーカイブ URL 以外（ローカル、マーケットプレイス等）では不可。
+    // - --ref は npm（@version で指定する）とアーカイブ URL でも不可。
+    // - --registry は npm 専用で、指定されたらインストールメタデータに registryUrl として渡す。
 
     if (
       installMetadata.type !== 'git' &&
@@ -84,6 +101,10 @@ export async function handleInstall(args: InstallArgs) {
       installMetadata.registryUrl = args.registry;
     }
 
+    // 【補足】--consent 指定時は「何もせず即解決する Promise」を返す関数に差し替え、
+    // セキュリティリスクの確認プロンプトを省略する（CI 等の非対話環境向け）。
+    // それ以外は requestConsentOrFail に requestConsentNonInteractive を bind で部分適用し、
+    // 同意しなければ例外になる関数を作る。
     const requestConsent = args.consent
       ? () => Promise.resolve()
       : requestConsentOrFail.bind(null, requestConsentNonInteractive);
@@ -102,6 +123,9 @@ export async function handleInstall(args: InstallArgs) {
     });
     await extensionManager.refreshCache();
 
+    // 【補足】installExtension の引数は位置引数で、(メタデータ, 同意関数, 設定入力関数=未指定,
+    // cwd, 旧版の設定=未指定（新規インストール）, 初期の有効化範囲) の順。
+    // project スコープならこのワークスペースのみで有効化、それ以外はユーザー全体で有効化する。
     const extension = await extensionManager.installExtension(
       {
         ...installMetadata,
@@ -137,6 +161,9 @@ export async function handleInstall(args: InstallArgs) {
           }),
     );
   } catch (error) {
+    // 【補足】ExtensionCommittedWithWarningsError は「インストール自体は確定済みだが警告がある」
+    // ことを示す。この場合は失敗扱いにせず、スコープ設定を保存してから警告だけ表示して正常終了する。
+    // その他のエラーは stderr に出して終了コード 1。
     if (isExtensionCommittedWithWarningsError(error)) {
       if (args.scope && extensionManager) {
         try {

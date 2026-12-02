@@ -1041,8 +1041,8 @@ function clamp(v: number, min: number, max: number): number {
 // 【補足】useTextBuffer() に渡す引数。InputPrompt.tsx などの呼び出し側が与える。
 // - isValidPath: ドラッグ&ドロップや貼り付けされた文字列がファイルパスかを判定し、
 //   パスなら @path 形式へ変換するために使う。
-// - pasteHistory: 長い貼り付けを [Pasted Text ...] のようなプレースホルダーで表示する機能の
-//   履歴を外部に持つ場合の capture/restore 関数。undo/redo の際にも一緒に保存・復元する。
+// - pasteHistory: 長い貼り付けをプレースホルダー表示する機能の「保留中の貼り付け内容」を外部に持つ場合の
+//   capture/restore 関数（現状の利用元は opentui/input-prompt.tsx）。undo/redo の際にも一緒に保存・復元する。
 interface UseTextBufferProps {
   initialText?: string;
   initialCursorOffset?: number;
@@ -2862,6 +2862,12 @@ export function useTextBuffer({
   useEffect(() => {
     // Keep change notification post-render: InputPrompt clears this buffer
     // before its synchronous submit callback consumes restored provenance.
+    //
+    // 日本語
+    // 変更通知は描画後（useEffect 内）に行うこと: InputPrompt は、同期的な送信コールバックが
+    // 復元された由来情報（provenance）を使うより前にこのバッファをクリアするため。
+    // 【補足】dispatch 内で即座に onChange を呼ぶと、送信処理より先にクリア後の空文字が通知されて
+    // しまう、という順序の問題を避けている【推測】。
     if (onChange) {
       onChange(text);
     }
@@ -3215,6 +3221,13 @@ export function useTextBuffer({
     dispatch({ type: 'vim_escape_insert_mode' });
   }, [dispatch]);
 
+  // 【補足】現在の入力内容を外部エディタ（$EDITOR や設定された preferredEditor）で開き、
+  // 保存後の内容でバッファを置き換える。処理の流れ:
+  //   1. 端末の raw モード状態を覚えておき、起動直前に raw モードを解除＋プログラム状態（Ink の描画など）を解放する。
+  //   2. editTextInExternalEditor は同期的にエディタの終了を待つ。
+  //   3. 内容が変わっていれば、undo スナップショットを取ってから set_text（pushToUndo: false）で置換する。
+  //      こうすると「外部エディタでの編集全体」が 1 回の undo で戻せる。
+  //   4. 成否にかかわらず finally で状態を復元し、raw モードも元に戻す。
   const openInExternalEditor = useCallback(
     async (opts: { editor?: string } = {}): Promise<void> => {
       const wasRaw = stdin?.isRaw ?? false;
@@ -3276,6 +3289,7 @@ export function useTextBuffer({
     ],
   );
 
+  // 【補足】スクロール位置から画面に実際に描画する表示行だけを切り出す。
   const renderedVisualLines = useMemo(
     () => visualLines.slice(visualScrollRow, visualScrollRow + viewport.height),
     [visualLines, visualScrollRow, viewport.height],
@@ -3297,6 +3311,8 @@ export function useTextBuffer({
     [dispatch],
   );
 
+  // 【補足】オフセット（テキスト先頭からのコードポイント位置）で範囲を指定して置換する。
+  // 補完候補の確定（useCommandCompletion など）のように、文字列位置で範囲を持つ呼び出し側向け。
   const replaceRangeByOffset = useCallback(
     (startOffset: number, endOffset: number, replacementText: string): void => {
       const currentText = stateRef.current.lines.join('\n');
@@ -3316,6 +3332,12 @@ export function useTextBuffer({
 
   // Getters read from stateRef.current so event handlers (which may hold a stale
   // closure reference to this object) always see the latest state.
+  //
+  // 日本語
+  // ゲッターは stateRef.current から読む。これにより、このオブジェクトへの古いクロージャ参照を
+  // 保持しているかもしれないイベントハンドラーでも、常に最新の状態を参照できる。
+  // 【補足】lines / text / cursor を get アクセサにしているのはこのため。逆に preferredCol などは
+  // 通常のプロパティで、useMemo が再生成された時点の値になる。
   const returnValue: TextBuffer = useMemo(
     () => ({
       get lines() {
@@ -3355,6 +3377,7 @@ export function useTextBuffer({
       handleInput,
       openInExternalEditor,
       // Vim-specific operations
+      // Vim 固有の操作。
       vimDeleteWordForward,
       vimDeleteWordBackward,
       vimDeleteWordEnd,
@@ -3452,21 +3475,30 @@ export function useTextBuffer({
   return returnValue;
 }
 
+// 【補足】useTextBuffer() が返すオブジェクトの公開インターフェース。InputPrompt.tsx・hooks/vim.ts・
+// 各種補完フックなど、入力欄を扱うコードはこの型を通してバッファを読み書きする。
 export interface TextBuffer {
   // State
-  lines: string[]; // Logical lines
+  // 状態
+  lines: string[]; // Logical lines（論理行の配列）
   text: string;
-  cursor: [number, number]; // Logical cursor [row, col]
+  cursor: [number, number]; // Logical cursor [row, col]（論理カーソル [行, 列]）
   /**
    * When the user moves the caret vertically we try to keep their original
    * horizontal column even when passing through shorter lines.  We remember
    * that *preferred* column in this field while the user is still travelling
    * vertically.  Any explicit horizontal movement resets the preference.
+   *
+   * 日本語
+   * ユーザーがキャレット（カーソル）を上下に動かすとき、短い行を通過しても元の横位置（列）を
+   * 保とうとする。上下移動が続いている間、その「希望する」列をこのフィールドに記憶しておく。
+   * 明示的に左右へ移動すると、この希望列はリセットされる。
    */
-  preferredCol: number | null; // Preferred visual column
-  selectionAnchor: [number, number] | null; // Logical selection anchor
+  preferredCol: number | null; // Preferred visual column（希望する表示列）
+  selectionAnchor: [number, number] | null; // Logical selection anchor（論理座標での選択範囲の起点）
 
   // Visual state (handles wrapping)
+  // 表示上の状態（折り返しを扱う）
   allVisualLines: string[]; // All visual lines for the current text and viewport width.（現在の本文を現在の表示幅で折り返したすべての行。）
   viewportVisualLines: string[]; // The subset of visual lines to be rendered based on visualScrollRow and viewport.height（visualScrollRow と viewport.height に従い、表示行のうち描画する部分を取り出したもの。）
   visualCursor: [number, number]; // Visual cursor [row, col] relative to the start of all visualLines（visualLines 全体の先頭を基準とした表示カーソルの位置 [row, col] です。）
@@ -3482,10 +3514,15 @@ export interface TextBuffer {
   visualToLogicalMap: Array<[number, number]>;
 
   // Actions
+  // 操作（アクション）
 
   /**
    * Replaces the entire buffer content with the provided text.
    * The operation is undoable unless `clearUndoHistory` is set.
+   *
+   * 日本語
+   * バッファの内容全体を、渡されたテキストで置き換える。
+   * `clearUndoHistory` を指定しない限り、この操作は undo できる。
    */
   setText: (text: string, options?: { clearUndoHistory?: boolean }) => void;
   /**
@@ -3493,6 +3530,8 @@ export interface TextBuffer {
    *
    * 日本語
    * 改行を含まない文字または文字列を挿入する。
+   * 【注意: 実装との差異】実際の insert 実装（useTextBuffer 内）は改行を含む文字列も受け付け、
+   * 行を分割して挿入する（貼り付け時など）。opts.paste が true なら @ パス変換の対象にもなる。
    */
   insert: (ch: string, opts?: { paste?: boolean }) => void;
   newline: () => void;
@@ -3505,12 +3544,18 @@ export interface TextBuffer {
    * Replaces the text within the specified range with new text.
    * Handles both single-line and multi-line ranges.
    *
-   * @param startRow The starting row index (inclusive).
-   * @param startCol The starting column index (inclusive, code-point based).
-   * @param endRow The ending row index (inclusive).
-   * @param endCol The ending column index (exclusive, code-point based).
-   * @param text The new text to insert.
-   * @returns True if the buffer was modified, false otherwise.
+   * 日本語
+   * 指定範囲のテキストを新しいテキストで置き換える。
+   * 1 行内の範囲にも、複数行にまたがる範囲にも対応する。
+   * 【注意: 実装との差異】@returns には「変更したら true」とあるが、実際の型・実装は void で何も返さない。
+   * 【補足】undo スナップショットを取ってから replaceRangeInternal を適用する（reducer の 'replace_range'）。
+   *
+   * @param startRow The starting row index (inclusive).（開始行。範囲に含む）
+   * @param startCol The starting column index (inclusive, code-point based).（開始列。範囲に含む。コードポイント単位）
+   * @param endRow The ending row index (inclusive).（終了行。範囲に含む）
+   * @param endCol The ending column index (exclusive, code-point based).（終了列。範囲に含まない。コードポイント単位）
+   * @param text The new text to insert.（挿入する新しいテキスト）
+   * @returns True if the buffer was modified, false otherwise.（バッファが変更されたら true、そうでなければ false）
    */
   replaceRange: (
     startRow: number,
@@ -3524,12 +3569,23 @@ export interface TextBuffer {
    * Ctrl/Alt+Backspace behaviour in editors & terminals. Both the adjacent
    * whitespace *and* the word characters immediately preceding the caret are
    * removed.  If the caret is already at column‑0 this becomes a no-op.
+   *
+   * 日本語
+   * キャレットの「左」にある単語を削除する。一般的なエディタや端末の Ctrl/Alt+Backspace と同じ動作。
+   * キャレット直前にある空白と単語の文字の「両方」を削除する。キャレットがすでに列 0 なら何もしない。
+   * 【注意: 実装との差異】applyWordDeletion の実装では、列 0 でも先頭行でなければ
+   * バックスペースと同様に前の行と結合する。何もしないのは先頭行の列 0 のときだけ。
    */
   deleteWordLeft: () => void;
   /**
    * Delete the word to the *right* of the caret, akin to many editors'
    * Ctrl/Alt+Delete shortcut.  Removes any whitespace/punctuation that
    * follows the caret and the next contiguous run of word characters.
+   *
+   * 日本語
+   * キャレットの「右」にある単語を削除する。多くのエディタの Ctrl/Alt+Delete と同様。
+   * キャレットに続く空白・記号と、その次に連続する単語の文字を削除する。
+   * 【補足】行末では次の行と結合する。
    */
   deleteWordRight: () => void;
 
@@ -3570,17 +3626,30 @@ export interface TextBuffer {
    *
    * Uses the synchronous spawn API so the calling process blocks until the
    * editor closes, mirroring Git's behaviour.
+   *
+   * 日本語
+   * 現在のバッファの内容を外部エディタで開く。エディタの決定順は
+   * `/editor` の設定 → `$VISUAL` → `$EDITOR` → プラットフォームの既定（Unix は `vi`、Windows は `notepad`）。
+   *
+   * undo スナップショットはエディタ終了「後」に、内容が実際に変わった場合にだけ作る。
+   * そのため `undo()` 1 回で編集全体を元に戻せる。
+   *
+   * 同期的な spawn API を使うので、エディタを閉じるまで呼び出し元プロセスはブロックされる（Git と同じ挙動）。
    */
   openInExternalEditor: (opts?: { editor?: string }) => Promise<void>;
 
+  // 【補足】オフセット（テキスト先頭からのコードポイント位置）で範囲を指定して置換する。
   replaceRangeByOffset: (
     startOffset: number,
     endOffset: number,
     replacementText: string,
   ) => void;
+  // 【補足】オフセット位置へカーソルを移動する。TypeScript ではこの「メソッド記法」も
+  // 上の「プロパティ: 関数型」記法もほぼ同じ意味で使える。
   moveToOffset(offset: number): void;
 
   // Vim-specific operations
+  // Vim 固有の操作（呼び出し元は主に packages/cli/src/ui/hooks/vim.ts）。
   /**
    * Delete N words forward from cursor position (vim 'dw' command)
    *
@@ -3639,10 +3708,16 @@ export interface TextBuffer {
   vimChangeLine: (count: number) => void;
   /**
    * Delete from cursor to end of line (vim 'D' command)
+   *
+   * 日本語
+   * カーソルから行末までを削除する（Vim の D）。
    */
   vimDeleteToEndOfLine: () => void;
   /**
    * Change from cursor to end of line (vim 'C' command)
+   *
+   * 日本語
+   * カーソルから行末までを変更する（Vim の C）。
    */
   vimChangeToEndOfLine: () => void;
   /**
@@ -3654,6 +3729,9 @@ export interface TextBuffer {
   vimChangeMovement: (movement: 'h' | 'j' | 'k' | 'l', count: number) => void;
   /**
    * Delete movement operations (vim 'dh', 'dj', 'dk', 'dl' commands)
+   *
+   * 日本語
+   * カーソルの移動方向に応じた範囲を削除する（Vim の dh、dj、dk、dl）。
    */
   vimDeleteMovement: (movement: 'h' | 'j' | 'k' | 'l', count: number) => void;
   /**

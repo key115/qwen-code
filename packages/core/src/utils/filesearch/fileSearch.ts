@@ -60,8 +60,8 @@ export interface FileSearchOptions {
   maxDepth?: number;
 }
 
-// 【補足】検索が AbortSignal で中断されたことを表す専用例外。呼び出し側（useAtCompletion 等）は
-// name / instanceof でこれを判別し、ユーザーの入力更新による正常なキャンセルとして扱う。
+// 【補足】検索が AbortSignal で中断されたことを表す専用例外。呼び出し側（useAtCompletion.ts）は
+// error.name === 'AbortError' でこれを判別し、入力更新による正常なキャンセルとして扱う。
 export class AbortError extends Error {
   constructor(message = 'Search aborted') {
     super(message);
@@ -286,6 +286,7 @@ class RecursiveFileSearch implements FileSearch {
   private async buildResultCache(): Promise<void> {
     this.resultCache = new ResultCache(this.allFiles);
     // Initialize fuzzy search if enabled (or undefined, default true).
+    // あいまい検索が有効（または未指定 = デフォルト true）なら初期化する。
     if (this.options.enableFuzzySearch !== false) {
       // The v1 algorithm is much faster since it only looks at the first
       // occurrence of the pattern. We use it for search spaces that have >20k
@@ -297,6 +298,15 @@ class RecursiveFileSearch implements FileSearch {
       // worker_threads worker once the file count crosses ~5k; below that
       // it stays in-thread because worker spawn + IPC overhead exceeds the
       // construction cost.
+      //
+      // 日本語
+      // v1 アルゴリズムはパターンの最初の出現しか見ないため、はるかに高速である。
+      // v2 アルゴリズムでは遅すぎるため、2 万ファイルを超える検索空間では v1 を使う。
+      //
+      // 大規模ワークスペースでメインスレッドを実際に固まらせているのは構築処理である
+      // （AsyncFzf のコンストラクタは名前が紛らわしく、`new` の間に同期的に実行される）。
+      // FzfWorkerHandle はファイル数が約 5k を超えるとインスタンスを worker_threads のワーカーに置く。
+      // それ未満では、ワーカー起動 + IPC のオーバーヘッドの方が構築コストを上回るためスレッド内に留める。
       this.fzf = await FzfWorkerHandle.create(this.allFiles, {
         fuzzy: this.allFiles.length > 20000 ? 'v1' : 'v2',
       });
@@ -304,6 +314,9 @@ class RecursiveFileSearch implements FileSearch {
   }
 }
 
+// 【補足】事前クロールを行わない軽量な検索エンジン（enableRecursiveFileSearch=false のとき）。
+// search() のたびに、パターンが指すディレクトリ（`src/fo` なら `src/`）の直下だけを
+// crawl(maxDepth: 0) で列挙し、picomatch で絞り込む。fzf は使わない。
 class DirectoryFileSearch implements FileSearch {
   private ignore: Ignore | undefined;
 
@@ -322,6 +335,8 @@ class DirectoryFileSearch implements FileSearch {
     }
     pattern = pattern || '*';
 
+    // 【補足】パターンが `/` で終わればそれ自体を、そうでなければ親ディレクトリを列挙対象にする。
+    // listingProjectRoot はプロジェクトルート直下を列挙しているかどうか（ルート直下のみサブディレクトリも候補に含める）。
     const dir = pattern.endsWith('/') ? pattern : path.dirname(pattern);
     const crawlDirectory = path.join(this.options.projectRoot, dir);
     const listingProjectRoot =
@@ -359,6 +374,8 @@ class DirectoryFileSearch implements FileSearch {
   }
 }
 
+// 【補足】オプションに応じて検索エンジン実装を選ぶファクトリ（Java の Factory パターンと同じ）。
+// 実装クラスは export せず、呼び出し側には FileSearch インターフェースだけを公開する。
 export class FileSearchFactory {
   static create(options: FileSearchOptions): FileSearch {
     if (options.enableRecursiveFileSearch) {

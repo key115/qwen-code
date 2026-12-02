@@ -4,6 +4,16 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: UI の表示言語を切り替える 2 つの REST ルートを登録する。
+// - POST /workspaces/:workspace/language: 特定ワークスペースの設定（workspace スコープ）に言語を保存し、
+//   そのワークスペースのランタイムだけに反映する（selected-runtime スコープ）。
+// - POST /language: ユーザー全体の設定（~/.qwen/settings.json）に保存し、信頼済みの全ランタイムへ
+//   一斉に反映する（process-global スコープ）。任意で LLM の出力言語（output-language.md）も同期する。
+// どちらも反映後に 'language_changed' ワークスペースイベントを publish し、接続中のクライアント（Web Shell 等）の
+// 表示を更新させる。originatorClientId は「変更した本人」のクライアントを識別し、自分の変更の二重適用を避けるため。
+// 登録元: packages/cli/src/serve/server.ts の registerUserLanguageRoutes(app, {...})。
+// 各ランタイム側の処理は packages/acp-bridge の bridge.setUserLanguage()（bridgeTypes.ts に仕様の説明あり）。
+
 import type { Application, Request, RequestHandler, Response } from 'express';
 import { loadSettings, SettingScope } from '../../config/settings.js';
 import { getCurrentLanguage, setLanguageAsync } from '../../i18n/index.js';
@@ -25,11 +35,17 @@ export interface UserLanguageRouteDeps {
    * Primary workspace cwd. User-scope persistence is workspace-independent;
    * the value is only the `persistSetting` settings-lock key, matching how
    * the primary `/workspace/settings` route locks user-scope writes.
+   *
+   * 日本語
+   * プライマリワークスペースの cwd。ユーザースコープの保存はワークスペースに依存しないが、この値は
+   * `persistSetting` の設定ロックのキーとしてのみ使われる。プライマリの `/workspace/settings` ルートが
+   * ユーザースコープの書き込みをロックする方法と一致させている。
    */
   boundWorkspace: string;
   mutate: (opts?: { strict?: boolean }) => RequestHandler;
   safeBody: (req: Request) => Record<string, unknown>;
   languageCodes: readonly string[];
+  // 【補足】設定ファイルへ 1 キーを保存する関数（server.ts 側で実装。ロックと世代チェック付き）。
   persistSetting: (
     workspace: string,
     scope: SettingScope,
@@ -57,12 +73,32 @@ export interface UserLanguageRouteDeps {
  * - project-bound output-language files are NOT rewritten — a session with
  *   its own registered path keeps its project override;
  * - zero sessions / zero live runtime channels is a success, not an error.
+ *
+ * 日本語
+ * `POST /language` — セッションが存在する前に言語を切り替える必要があるホスト向けの、セッション不要な
+ * ユーザーレベルの言語同期（upstream issue #10234）。
+ *
+ * 所有権の分類: process-global。このルートはユーザー全体の状態（`~/.qwen/settings.json`、グローバルな
+ * `output-language.md`、すべてのランタイムのプロセス i18n とセッション）を変更するため、ワークスペースの
+ * セレクタもセッション ID も取らない。
+ *
+ * セッション単位の `POST /session/:id/language` との違い:
+ * - プロジェクトに紐づく出力言語ファイルは書き換えない。独自に登録されたパスを持つセッションは
+ *   プロジェクトでの上書き設定を維持する。
+ * - セッションが 0 件、稼働中のランタイムチャネルが 0 本でも、エラーではなく成功とする。
+ *
+ * 【補足】この関数は上記に加えて `POST /workspaces/:workspace/language`（ワークスペース単位）も登録する。
  */
 export function registerUserLanguageRoutes(
   app: Application,
   deps: UserLanguageRouteDeps,
 ): void {
   // Selected-runtime scoped; cold runtimes read the persisted locale at startup.
+  // 選択されたランタイムのスコープ。起動していない（cold）ランタイムは起動時に保存済みのロケールを読む。
+  // 【補足】処理の流れ: 信頼済みランタイムの解決 → 入力検証（このルートでは出力言語の同期は不可）→
+  // workspace スコープで保存 → 設定を再読み込みして実効値を求める（ユーザー設定等との合成後の値）→
+  // ランタイムへ反映 → イベント publish。各段階の前後で generationGuard を確認し、
+  // ワークスペースの世代が閉じられたら中断する（sendGenerationClosedError で専用応答）。
   app.post(
     '/workspaces/:workspace/language',
     deps.mutate({ strict: true }),
@@ -147,6 +183,8 @@ export function registerUserLanguageRoutes(
           sessions = result.sessions;
           failed = result.failed;
         } catch (error) {
+          // 【補足】SessionNotFoundError は「稼働中の ACP チャネルが無い」ことを示し、反映対象が無いだけなので
+          // 失敗に数えない（次回チャネル起動時に保存済み設定が読まれる）。
           if (!(error instanceof SessionNotFoundError)) {
             failed = 1;
             writeStderrLine(
@@ -217,6 +255,9 @@ export function registerUserLanguageRoutes(
     // Persist in the daemon process — the single writer for user-scope
     // state, so the runtime fan-out below cannot race sibling runtimes on
     // the shared settings file. Each step fails before later side effects.
+    // デーモンプロセス内で保存する。デーモンはユーザースコープ状態の唯一の書き手なので、下のランタイムへの
+    // 一斉反映（fan-out）が、共有の設定ファイルをめぐって兄弟ランタイムと競合することはない。
+    // 各ステップは、後続の副作用より前に失敗する（途中で失敗したら以降は実行しない）。
     let outputLanguage: string | null = null;
     try {
       await deps.persistSetting(
@@ -251,6 +292,8 @@ export function registerUserLanguageRoutes(
 
     // The daemon's own i18n drives server-generated strings; runtimes
     // switch theirs during the fan-out. Best-effort either way.
+    // デーモン自身の i18n はサーバーが生成する文字列に使われる。ランタイムは fan-out の中でそれぞれ自分の
+    // 言語を切り替える。どちらもベストエフォート。
     try {
       await setLanguageAsync(language);
     } catch (err) {
@@ -265,6 +308,10 @@ export function registerUserLanguageRoutes(
     // Refresh trusted runtimes. A runtime without a live ACP channel is
     // skipped rather than failed: it has no sessions to refresh and reads
     // the persisted files when its channel next spawns.
+    // 信頼済みランタイムを更新する。稼働中の ACP チャネルを持たないランタイムは失敗ではなくスキップ扱い:
+    // 更新すべきセッションが無く、次にチャネルが起動したときに保存済みファイルを読むため。
+    // 【補足】Promise.allSettled() は全ランタイムへの反映を並行に実行し、一部が失敗しても全件の結果
+    // （fulfilled / rejected）を待って返す（Promise.all と違い最初の失敗で打ち切らない）。
     const sync = syncOutputLanguage === true;
     const runtimes = deps.workspaceRegistry.list().filter((r) => r.trusted);
     const results = await Promise.allSettled(
@@ -296,6 +343,7 @@ export function registerUserLanguageRoutes(
       );
     });
 
+    // 【補足】イベントは信頼済みかどうかに関係なく全ワークスペースへ通知する（UI 表示の更新のため）。
     for (const runtime of deps.workspaceRegistry.list()) {
       try {
         runtime.bridge.publishWorkspaceEvent({

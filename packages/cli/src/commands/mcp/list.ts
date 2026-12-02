@@ -6,6 +6,13 @@
 
 // File for 'qwen mcp list' command
 // qwen mcp list コマンドの定義。
+//
+// 【補足】このファイルの役割: 設定済みの MCP サーバーを列挙し、各サーバーに実際に接続を試して
+// 状態（Connected / Disconnected / Pending approval / Rejected）を色付きで表示する。
+// - サーバー一覧は settings + プロジェクトの .mcp.json（assembleMcpServers）+ 有効な拡張機能から組み立てる。
+// - 承認が必要な（gated）サーバーで未承認のものは接続せずに表示だけする（#4615 のセキュリティ要件）。
+// - packages/cli/src/commands/mcp.ts で listCommand として `qwen mcp list` に登録される。
+// - 接続処理は core の createMcpClient / createTransport を流用し、対話セッションと同じ経路で検査する。
 import type { CommandModule } from 'yargs';
 import { loadSettings } from '../../config/settings.js';
 import { writeStdoutLine } from '../../utils/stdioHelpers.js';
@@ -23,6 +30,7 @@ import { assembleMcpServers } from '../../config/mcpServers.js';
 import { loadMcpApprovals } from '../../config/mcpApprovals.js';
 import { getCurrentLanguage } from '../../i18n/index.js';
 
+// 【補足】ANSI エスケープシーケンスによる端末の文字色指定（32=緑, 33=黄, 31=赤, 0=リセット）。
 const COLOR_GREEN = '\u001b[32m';
 const COLOR_YELLOW = '\u001b[33m';
 const COLOR_RED = '\u001b[31m';
@@ -35,11 +43,16 @@ const RESET_COLOR = '\u001b[0m';
 // R13-1 でセッション用の生成処理を共有して以降も、応答しない旧式のサーバーが時間切れで Disconnected にならないよう、一覧の確認にはその接続手続きの時間を残す。
 const MCP_CONNECT_TIMEOUT_MS = 10_000;
 
+// 【補足】接続テストの結果。timedOut は「Disconnected の原因がタイムアウトか」を表示で区別するためのフラグ。
 interface McpConnectionResult {
   status: MCPServerStatus;
   timedOut: boolean;
 }
 
+// 【補足】表示対象の MCP サーバー設定を組み立てる。
+// ExtensionManager は拡張機能（extensions）の読み込みを担う core のクラス。refreshCache() で
+// ディスク上の拡張機能を読み直してから getLoadedExtensions() で取得する（非同期 I/O のため await が必要）。
+// isWorkspaceTrusted(...).isTrusted は undefined になりうるので `?? true`（null 合体演算子）で既定値 true にする。
 async function getMcpServersFromConfig(): Promise<
   Record<string, MCPServerConfig>
 > {
@@ -66,9 +79,11 @@ async function getMcpServersFromConfig(): Promise<
     if (extension.isActive) {
       Object.entries(extension.config.mcpServers || {}).forEach(
         ([key, server]) => {
+          // 【補足】forEach のコールバック内の return は Java の continue に相当（このエントリだけ飛ばす）。
           if (mcpServers[key]) {
             return;
           }
+          // 【補足】スプレッド構文 `...server` で設定をコピーし、どの拡張機能由来かを extensionName に記録する。
           mcpServers[key] = {
             ...server,
             extensionName: extension.config.name,
@@ -80,12 +95,18 @@ async function getMcpServersFromConfig(): Promise<
   return mcpServers;
 }
 
+// 【補足】1 つのサーバーに実際に接続して稼働確認する。
+// 手順: 1) MCP クライアント生成 → 2) 通信手段（stdio / SSE / Streamable HTTP）生成 →
+//       3) タイムアウト付きで connect（initialize ハンドシェイク）→ 4) 成功なら close して CONNECTED。
+// 例外は呼び出し元へ投げず、すべて DISCONNECTED として結果オブジェクトで返す。
+// stdio の場合は実際にサーバープロセスを起動するため、未承認の gated サーバーには呼ばないこと（listMcpServers で除外）。
 async function testMCPConnection(
   serverName: string,
   config: MCPServerConfig,
 ): Promise<McpConnectionResult> {
   const client = createMcpClient('mcp-test-client', config);
 
+  // 【補足】型注釈なしの let は最初の代入から型推論される（ここでは createTransport の戻り値型）。
   let transport;
   try {
     // Use the same transport creation logic as core
@@ -115,6 +136,9 @@ async function testMCPConnection(
     await client.close();
     return { status: MCPServerStatus.CONNECTED, timedOut: false };
   } catch (error) {
+    // 【補足】接続失敗時はクライアントではなく transport を閉じて、起動した子プロセスや接続を確実に解放する。
+    // runWithTimeout（packages/core/src/tools/mcp-discovery-timeout.ts）のエラーメッセージは
+    // 'Timed out after ' で始まるので、その接頭辞でタイムアウトかどうかを判定している。
     await transport.close();
     return {
       status: MCPServerStatus.DISCONNECTED,
@@ -133,6 +157,8 @@ async function getServerStatus(
   return await testMCPConnection(serverName, server);
 }
 
+// 【補足】`qwen mcp list` の本体。サーバーを 1 つずつ順番に（直列で）接続確認し、1 行ずつ出力する。
+// for...of 内で await しているため並列化はされず、各サーバーが最大 MCP_CONNECT_TIMEOUT_MS かかりうる。
 export async function listMcpServers(): Promise<void> {
   const mcpServers = await getMcpServersFromConfig();
   const serverNames = Object.keys(mcpServers);
@@ -149,11 +175,13 @@ export async function listMcpServers(): Promise<void> {
   // the common no-gated-server case never touches the approvals store.
   // プロジェクトまたはワークスペースに承認対象のサーバーがある場合だけ読み込む。
   // 通常の承認対象がない場合は承認記録にアクセスしない。
+  // 【補足】ReturnType<typeof f> は関数 f の戻り値の型を取り出す TypeScript のユーティリティ型。
   let approvals: ReturnType<typeof loadMcpApprovals> | undefined;
 
   for (const serverName of serverNames) {
     const server = mcpServers[serverName];
 
+    // 【補足】設定のどのフィールドがあるかで通信方式を判定して表示する（httpUrl > url > command の優先順）。
     let serverInfo = `${serverName}: `;
     if (server.httpUrl) {
       serverInfo += `${server.httpUrl} (http)`;
@@ -170,6 +198,7 @@ export async function listMcpServers(): Promise<void> {
     // プロジェクトの .mcp.json やワークスペースの .qwen/settings.json にある承認前のサーバーは、接続せずに一覧へ載せる。
     // 信頼していない設定の確認で副作用を起こさないためで、実際に接続を試すのは承認済みか承認不要のものだけ（#4615）。
     if (isGatedMcpScope(server.scope)) {
+      // 【補足】`??=` は左辺が null/undefined のときだけ代入する（遅延初期化）。
       approvals ??= loadMcpApprovals();
       const state = approvals.getState(cwd, serverName, server);
       if (state !== 'approved') {

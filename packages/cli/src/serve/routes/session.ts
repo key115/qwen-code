@@ -4,6 +4,20 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: `qwen serve` デーモン（HTTP サーバー）のうち、
+// セッション（会話）に関する REST/SSE ルートをまとめて登録するモジュール。
+// - 公開関数は registerSessionRoutes() のみで、packages/cli/src/serve/server.ts から
+//   Express の app と依存オブジェクト（bridge, workspaceRegistry 等）を受け取って呼ばれる。
+// - セッション作成（POST /session、git ブランチ/ワークツリー作成を含む）、load/resume、
+//   プロンプト送信（/prompt）、キャンセル、トランスクリプト読み出し、メタデータ/グループ編集、
+//   添付ファイルのアップロード、成果物（artifacts）、btw/中間メッセージ、巻き戻し（rewind）等を扱う。
+// - 実際の会話処理は ACP 子プロセス側で行われ、このファイルは AcpSessionBridge 経由で
+//   それに要求を転送する「HTTP の入口」。入力検証・権限（ワークスペース信頼）・
+//   ワークスペースランタイムの解決・エラーの HTTP ステータス変換が主な責務。
+// - `/session/:id/...`（既定ルート）と `/workspaces/:workspace/session/:id/...`
+//   （ワークスペース指定ルート）の 2 系統があり、後者は解決したランタイムの外へ
+//   フォールバックしないことが重要な設計上の制約（AGENTS.md の Code Review 節参照）。
+// - テストは同ディレクトリの session-*.test.ts 群（例: session-prompt-terminals.test.ts）。
 import {
   isSessionStartupConfigError,
   parseSessionStartupConfig,
@@ -337,8 +351,17 @@ import {
 // The surrounding predicate covers the remaining reserved forms (`@`, `-`,
 // `..`, `.lock` suffixes, etc.). Compared case-insensitively because ref
 // storage is case-folding on macOS/Windows.
+//
+// 日本語
+// `HEAD` は git がブランチ名として拒否する最も代表的な参照名（ref）。
+// それ以外の予約形式（`@`, `-`, `..`, `.lock` 接尾辞など）は後述の判定関数がカバーする。
+// macOS/Windows では ref の保存先ファイルシステムが大文字小文字を区別しないため、
+// 大文字小文字を無視して比較する。
 const GIT_RESERVED_BRANCH = 'HEAD';
 
+// 【補足】SDK 向けに返すイベントを整形する。スキル詳細を常に省き、
+// ワークスペースが未信頼（untrusted）ならワークフロー情報も伏せる（情報漏えい防止）。
+// ジェネリクス `<T extends {...}>` は Java の境界付き型パラメータと同様で、入力と同じ型を返す。
 function redactSdkSurfaceEvent<T extends { type: string; data: unknown }>(
   event: T,
   workspaceTrusted: boolean,
@@ -367,10 +390,21 @@ function redactSdkSurfaceReplay<
 // path; rejecting here keeps every bad name a clean 400. Unicode is allowed, so
 // count UTF-8 bytes, not code points. Mirrors validateBranchName in
 // GitModePopover.tsx; keep the two in sync.
+//
+// 日本語
+// ブランチ名のバイト長上限。git は loose ref を `.git/refs/heads/` 配下のファイルとして作るため、
+// `/` 区切りの各要素はファイルシステムの「1 要素あたりの名前長上限」（Linux/macOS で 255 バイト、
+// さらに書き込み中に git が付ける `.lock` 接尾辞分を差し引く）に縛られる。上限超過の要素は
+// `git checkout -b` 内部で失敗し、ワークスペースの絶対パスを含む生のエラーになってしまう。
+// ここで弾けば不正な名前はすべてきれいな 400 になる。Unicode を許可しているので、
+// コードポイント数ではなく UTF-8 のバイト数で数える。GitModePopover.tsx の
+// validateBranchName と同じ規則なので、両者を同期させること。
 const MAX_BRANCH_NAME_BYTES = 1000;
 const MAX_BRANCH_COMPONENT_BYTES = 200;
 
 // Mirrors validateBranchName in GitModePopover.tsx; keep the two in sync.
+// GitModePopover.tsx の validateBranchName と同じ規則。両者を同期させること。
+// 【補足】POST /session の branch 指定（git checkout -b）の前に呼ばれ、false なら 400 を返す。
 function isValidGitBranchName(name: string): boolean {
   return !(
     /[^\p{L}\p{N}._/-]/u.test(name) ||
@@ -392,6 +426,13 @@ function isValidGitBranchName(name: string): boolean {
   );
 }
 
+// 【補足】registerSessionRoutes() に渡す依存オブジェクト（DI）。server.ts が組み立てて渡す。
+// `?:` 付きのプロパティは省略可能（Java でいう nullable なフィールド）で、テストでは
+// 必要なものだけを渡すことが多い。主なもの:
+// - bridge: 既定ワークスペースの ACP 子プロセスとの橋渡し（AcpSessionBridge）
+// - workspaceRegistry: 複数ワークスペースのランタイム（bridge 等の束）を管理するレジストリ
+// - mutate: 状態変更系ルートに付ける Express ミドルウェア（認可・CSRF 等のチェック）を作る関数
+// - sendBridgeError: bridge のエラーを HTTP レスポンスへ変換する共通関数
 interface RegisterSessionRoutesDeps {
   boundWorkspace: string;
   bridge: AcpSessionBridge;
@@ -402,6 +443,12 @@ interface RegisterSessionRoutesDeps {
    * (hosted-harness → managed, desktop shell → desktop, otherwise daemon).
    * Reading the shared process.env marker at request time would let a
    * co-resident daemon relabel this daemon's exports.
+   *
+   * 日本語
+   * トランスクリプトのエクスポートに付けるチャネル名。デーモン起動時に一度だけ決める
+   * （hosted-harness → managed、デスクトップシェル → desktop、それ以外 → daemon）。
+   * リクエスト時に共有の process.env マーカーを読むと、同居する別デーモンが
+   * このデーモンのエクスポートのラベルを書き換えられてしまうため。
    */
   exportChannel?: string;
   requestedSessionIdAdmission?: RequestedSessionIdAdmission;
@@ -410,6 +457,12 @@ interface RegisterSessionRoutesDeps {
    * its pending transitions now instead of at the next tick (design §2). Never
    * awaited: the watch's per-PR lock is not re-entrant, and a restore the drain
    * itself dispatched must not wait on a drain.
+   *
+   * 日本語
+   * load/resume でセッションがライブ状態になった直後に呼ばれるコールバック。
+   * PR ウォッチが保留中の状態遷移を次のティックを待たずに配信できるようにする（設計書 §2）。
+   * 決して await しない: ウォッチの PR 単位ロックは再入可能（re-entrant）ではなく、
+   * ドレイン処理自身が発行した restore がドレインの完了を待つとデッドロックするため。
    */
   onSessionRestored?: (input: {
     runtime: WorkspaceRuntime;
@@ -445,21 +498,44 @@ interface RegisterSessionRoutesDeps {
 // cannot dead-end), and replayed SessionUpdate objects are not a fixed
 // multiple of their source records. A page this route cannot serialize
 // returns transcript_page_too_large for that anchor.
+//
+// 日本語
+// 1 回分のシリアライズ済みトランスクリプト応答の上限として選んだ値。core 側の
+// 「展開後ページ」上限に比例させ、両者が勝手にずれないようにしている。ただしこれは
+// 導出された保証ではない: 集約された 1 レコードだけでどんなページ予算も超えうる
+// （ページングが行き詰まらないよう、リーダーは必ず最低 1 レコードは取る）し、
+// 再生される SessionUpdate オブジェクトは元レコードの一定倍とは限らない。
+// このルートでシリアライズできないページは、そのアンカーについて
+// transcript_page_too_large を返す。
 const WORKSPACE_TRANSCRIPT_RESPONSE_MAX_BYTES =
   2 * SESSION_TRANSCRIPT_MAX_EXPANDED_PAGE_BYTES;
+// 【補足】ページング用カーソル（不透明なトークン文字列）の上限。大きすぎるカーソルは
+// クライアントに返さず TRANSCRIPT_CURSOR_TOO_LARGE_REPLAY_ERROR で拒否する。
 const WORKSPACE_TRANSCRIPT_CURSOR_MAX_BYTES = 64 * 1024;
 const TRANSCRIPT_CURSOR_TOO_LARGE_REPLAY_ERROR =
   'Transcript pagination state exceeds the safe limit';
+// 【補足】成果物（artifact）ライブラリ読み込み時の並列度の上限。
 const ARTIFACT_LIBRARY_CONCURRENCY = 4;
 // Media blocks are resolved into inline bytes at dispatch, so an unbounded
 // content array lets one small request fan out into gigabytes of heap (a
 // repeated reference resolves to the same 8 MiB image once per occurrence).
 // Keep a single request from expanding an unbounded number of content blocks.
+//
+// 日本語
+// メディアブロックは送信（dispatch）時にインラインのバイト列へ解決されるため、
+// content 配列が無制限だと小さな 1 リクエストが数 GB のヒープへ膨らみうる
+// （同じ参照を繰り返すと、同じ 8 MiB の画像が出現回数ぶん解決される）。
+// 1 リクエストが展開できるコンテンツブロック数に上限を設ける。
 const MEDIA_CONTENT_MAX_BLOCKS = 256;
 
 // The two restoreFailed refusal notes for a handoff-to-local snapshot conflict,
 // chosen from rollback()'s actual result. Named so each arm is greppable by its
 // text (the route tests assert on these substrings).
+//
+// 日本語
+// handoff-to-local（ワークツリーからローカルへの引き渡し）でスナップショットが衝突した際の
+// restoreFailed 拒否メッセージ 2 種。rollback() の実際の結果に応じてどちらかを選ぶ。
+// 各分岐を文字列で grep できるよう名前付き定数にしている（ルートのテストがこの部分文字列を検証する）。
 const HANDOFF_RESTORE_NOTE_RESTORED =
   ' — the local checkout was force-restored by rollback; inspect it if conflict markers remain';
 const HANDOFF_RESTORE_NOTE_FAILED =
@@ -468,15 +544,30 @@ const HANDOFF_RESTORE_NOTE_FAILED =
 // SVG is allowed as an ordinary file resource but never as an inline image.
 // Compare the normalized media type so spelling variants cannot bypass the
 // image-block check.
+//
+// 日本語
+// SVG は通常のファイルリソースとしては許可するが、インライン画像としては決して許可しない
+// （【補足】SVG はスクリプトを埋め込めるため）。表記ゆれで画像ブロックのチェックを
+// すり抜けられないよう、正規化したメディアタイプ（`;` 以降のパラメータ除去・小文字化）で比較する。
 function isSvgMimeType(mimeType: string | undefined): boolean {
   return mimeType?.split(';', 1)[0]?.trim().toLowerCase() === 'image/svg+xml';
 }
 
 // Shared per-block validation for the prompt and mid-turn routes.
+// プロンプトルートと mid-turn（ターン途中メッセージ）ルートで共有する、ブロック単位の検証結果。
+// 【補足】`valid` の真偽で形が変わる「判別可能ユニオン型（discriminated union）」。
+// 呼び出し側で `if (r.valid)` と分岐すると、TypeScript が r.block / r.code の有無を自動で絞り込む。
 type MediaBlockParseResult =
   | { valid: true; block: BridgePromptContentBlock }
   | { valid: false; code: 'not-object' | 'invalid-shape' | 'svg' };
 
+// 【補足】クライアントから届いた content 配列の 1 要素（unknown 型）を検証し、
+// bridge に渡せる BridgePromptContentBlock に変換する。受け付ける形は次の 3 通り:
+//   1. type='resource' で resource{uri, text か blob のどちらか一方} を持つ埋め込みリソース
+//   2. data（base64 文字列）を直接持つインラインの image/resource
+//   3. attachmentId + size + mimeType を持つ添付参照（事前アップロード済みファイルの参照）
+// image はインラインと参照のちょうど一方でなければならず、SVG 画像は拒否する。
+// 返すブロックは必要なフィールドだけを詰め直し、余計なプロパティを bridge へ流さない。
 function parseMediaContentBlock(block: unknown): MediaBlockParseResult {
   if (typeof block !== 'object' || block === null || Array.isArray(block)) {
     return { valid: false, code: 'not-object' };
@@ -531,6 +622,7 @@ function parseMediaContentBlock(block: unknown): MediaBlockParseResult {
   };
 }
 
+// 【補足】parseMediaContentBlock() の失敗コードを 400 応答用のメッセージに変換する。
 function mediaBlockParseError(
   code: 'not-object' | 'invalid-shape' | 'svg',
   entryLabel: string,
@@ -543,6 +635,10 @@ function mediaBlockParseError(
   }
   return `each ${entryLabel} must be an inline content block or carry \`attachmentId\`, \`size\`, and \`mimeType\``;
 }
+// 【補足】プライマリ（既定）または内部ワークスペースのライブセッションにしか許可しない
+// ルートの一覧。`as const` で配列を読み取り専用のリテラル型タプルにし、
+// 下の `(typeof X)[number]` でその要素の文字列リテラルのユニオン型を取り出している
+// （Java の enum に近い使い方を型レベルで実現）。
 const PRIMARY_OR_INTERNAL_LIVE_SESSION_ROUTES = [
   'POST /session/:id/branch',
   'POST /session/:id/fork',
@@ -553,6 +649,7 @@ type RestrictedLiveSessionRoute =
   | 'POST /session/:id/cd'
   | PrimaryOrInternalLiveSessionRoute;
 
+// 【補足】戻り値型 `route is ...` は「型ガード」。true を返した分岐では route がその型に絞り込まれる。
 function isPrimaryOrInternalLiveSessionRoute(
   route: string,
 ): route is PrimaryOrInternalLiveSessionRoute {
@@ -561,10 +658,14 @@ function isPrimaryOrInternalLiveSessionRoute(
   ).includes(route);
 }
 
+// 【補足】非プライマリかつ未信頼のワークスペースは「読み取り専用の閲覧」扱いにする。
 function isReadOnlyWorkspaceInspection(runtime: WorkspaceRuntime): boolean {
   return !runtime.primary && !runtime.trusted;
 }
 
+// 【補足】read をそのランタイムのストレージ文脈（AsyncLocalStorage 相当）で実行する。
+// 読み取り専用の閲覧時はデバッグログのセッション紐付けを外して実行し、
+// 未信頼ワークスペースの閲覧でログファイルが作られないようにしている【推測】。
 function runWorkspaceInspectionWithLogPolicy<T>(
   runtime: WorkspaceRuntime,
   read: () => Promise<T>,
@@ -575,6 +676,10 @@ function runWorkspaceInspectionWithLogPolicy<T>(
     : readInRuntime();
 }
 
+// 【補足】以下の send*Error 系ヘルパーは「該当するエラーなら応答を送って true、
+// そうでなければ何もせず false」を返す規約。呼び出し側は false のとき次の判定へ進む。
+// requireSessionArtifactClientId は成果物 API にセッション束縛のクライアント ID を必須とし、
+// 無ければ 403 を返す（型ガードで以降 clientId を string として扱える）。
 function requireSessionArtifactClientId(
   clientId: string | undefined,
   res: Response,
@@ -623,6 +728,9 @@ function sendSessionOrganizationError(res: Response, err: unknown): boolean {
   return true;
 }
 
+// 【補足】ここから parse*Query 群: トランスクリプト系 GET ルートのクエリ文字列を検証する。
+// 戻り値の三値規約: undefined = 未指定（既定値を使う）、null = 不正で 400 送信済み
+// （呼び出し側はすぐ return する）、それ以外 = 検証済みの値。
 function parseTranscriptLimitQuery(
   rawLimit: unknown,
   res: Response,
@@ -807,6 +915,7 @@ function parseReplayMode(
   return value;
 }
 
+// 【補足】`...ForTesting` という名前の export はテスト専用の公開口（本番コードからは使わない）。
 function workspaceTranscriptCursorExceedsLimit(
   cursor: string,
   maxBytes = WORKSPACE_TRANSCRIPT_CURSOR_MAX_BYTES,
@@ -817,6 +926,8 @@ function workspaceTranscriptCursorExceedsLimit(
 export const workspaceTranscriptCursorExceedsLimitForTesting =
   workspaceTranscriptCursorExceedsLimit;
 
+// 【補足】応答を先に JSON 文字列化してバイト数を測り、上限超過なら
+// SessionTranscriptPageTooLargeError を投げる（呼び出し側で transcript_page_too_large に変換）。
 function serializeWorkspaceTranscriptResponse(
   result: unknown,
   sessionId: string,
@@ -837,6 +948,8 @@ function serializeWorkspaceTranscriptResponse(
 export const serializeWorkspaceTranscriptResponseForTesting =
   serializeWorkspaceTranscriptResponse;
 
+// 【補足】`Error & {...}` は交差型（intersection type）で、Error に data プロパティを足した型。
+// Object.assign で既存の Error インスタンスにフィールドを後付けしている。
 function transcriptSnapshotUnavailableError(sessionId: string): Error & {
   data: { errorKind: 'transcript_snapshot_unavailable'; sessionId: string };
 } {
@@ -878,6 +991,9 @@ function parseOptionalApprovalMode(
   return rawApprovalMode as ApprovalMode;
 }
 
+// 【補足】リクエストボディの sourceType/sourceId（セッションの出自ラベル）を検証する。
+// デーモン自身が所有するエージェント/スタンドアロン/Live Voice セッション用の予約ソースは
+// クライアントから指定できないようにする（なりすまし防止）。null なら 400 送信済み。
 function parseRequestedSessionSource(
   body: Record<string, unknown>,
   res: Response,
@@ -885,6 +1001,9 @@ function parseRequestedSessionSource(
   // Agent sessions are created by the session-agents orchestrator
   // in-process, never through this route. Accepting the source here would let
   // a client relabel a session it restores so a real run is sent into it.
+  // エージェントセッションは session-agents オーケストレーターがプロセス内で作るもので、
+  // このルート経由では決して作られない。ここでこのソースを受け付けると、クライアントが
+  // 復元するセッションのラベルを書き換え、実際のエージェント実行をそこへ送り込ませられてしまう。
   if (
     body['sourceType'] === AGENT_HOST_SESSION_SOURCE_TYPE ||
     body['sourceType'] === AGENT_SESSION_SOURCE_TYPE
@@ -937,6 +1056,8 @@ interface ParsedSessionRestoreFields {
   clientId: string | undefined;
 }
 
+// 【補足】POST /session/:id/load と /resume（restoreSessionHandler）が共通で使う入力検証。
+// 途中で 1 つでも null（400 送信済み）が返れば即座に null を返して処理を打ち切る。
 function parseSessionRestoreFields(
   req: Request,
   res: Response,
@@ -950,6 +1071,8 @@ function parseSessionRestoreFields(
   if (historyPageSize === null) return null;
   // Resume restores the full journal and neither uses nor rejects load-only
   // replay fields (see restore-request-fields.ts).
+  // resume はジャーナル全体を復元するため、load 専用の再生フィールドは使いもせず拒否もしない
+  // （restore-request-fields.ts を参照）。
   const liveReplayMode =
     action === 'load'
       ? parseReplayMode(body, res, 'liveReplayMode')
@@ -974,17 +1097,26 @@ function parseSessionRestoreFields(
   };
 }
 
+// 【補足】親セッション ID からサブエージェントのセッションが属するワークスペースランタイムを
+// 解決する関数の型。registerSessionRoutes() の戻り値として server.ts に渡され、
+// 他のルートモジュールでも再利用される。解決できなければエラー応答を送り undefined を返す。
 export type ResolveSubagentSessionRuntime = (
   res: Response,
   route: string,
   parentSessionId: string,
 ) => Promise<WorkspaceRuntime | undefined>;
 
+// 【補足】セッションファイル名として使われる UUID 形式（ハイフン有無の両方）の ID パターン。
 const SESSION_FILE_ID_PATTERN = /^[0-9a-fA-F-]{32,36}$/;
 
 /**
  * Bridge errors can cross module or process boundaries, where `instanceof`
  * alone is not reliable; the typed name and code survive that boundary.
+ *
+ * 日本語
+ * bridge のエラーはモジュール境界やプロセス境界を越えることがあり、そこでは `instanceof`
+ * だけでは信頼できない（【補足】別モジュールのコピーや JSON 化されたエラーではクラスが一致しない）。
+ * 型付きの name と code はその境界を越えても残るので、それらでも判定する。
  */
 function isSessionNotFoundError(error: unknown): boolean {
   if (error instanceof SessionNotFoundError) return true;
@@ -994,12 +1126,20 @@ function isSessionNotFoundError(error: unknown): boolean {
   return code === 'session_not_found' || code === 'session_closing';
 }
 
+// 【補足】このファイルの本体。Express の app にセッション関連のルートをすべて登録する。
+// packages/cli/src/serve/server.ts から 1 回だけ呼ばれる。関数内で定義される多数の
+// クロージャ（ヘルパー関数・Map 等の状態）は、このデーモンプロセスの生存期間中
+// 全ルートで共有される（Java でいうシングルトンサービスのフィールドに相当）。
+// 戻り値の resolveSubagentSessionRuntime は他のルート登録処理から再利用される。
 export function registerSessionRoutes(
   app: Application,
   deps: RegisterSessionRoutesDeps,
 ): { resolveSubagentSessionRuntime: ResolveSubagentSessionRuntime } {
+  // 【補足】btwStreams: 実行中の「btw（ついでの質問）」ストリーミング要求の管理表。
+  // skillPreparations: 進行中のスキル準備処理（Promise）をキーごとに共有し、重複実行を防ぐ【推測】。
   const btwStreams = new BtwStreamRequests();
   const skillPreparations = new Map<string, Promise<void>>();
+  // 【補足】分割代入（destructuring）で deps から必要なフィールドをローカル変数として取り出す。
   const {
     boundWorkspace,
     workspaceRegistry,
@@ -1028,6 +1168,14 @@ export function registerSessionRoutes(
   // revision. The ordering guarantees a newly exposed version never precedes
   // the invalidation. Paths with exact no-op semantics (rename, group
   // delete) gate the mark on an actual change instead of using this helper.
+  //
+  // 日本語
+  // カタログ（セッション一覧）を変更する操作のうち、保守的な finally セマンティクス
+  // （成否にかかわらず無効化する）で足りるもの（delete/archive/unarchive/close）向けの複合操作:
+  // 永続化されたキャッシュのスコープを無効化し、その後ランタイム bridge のカタログ
+  // リビジョンを進める。この順序により、新しいリビジョンが無効化より先に見えることはない。
+  // 厳密な no-op 判定ができる経路（リネーム、グループ削除）は、このヘルパーを使わず
+  // 実際に変化があったときだけリビジョンを進める。
   const invalidateSessionListsAndMarkCatalog = (
     runtime: WorkspaceRuntime,
     archiveStates: readonly SessionArchiveState[],
@@ -1035,6 +1183,7 @@ export function registerSessionRoutes(
     invalidateSessionLists(runtime, archiveStates);
     runtime.bridge.markSessionCatalogChanged?.();
   };
+  // 【補足】mutation を実行し、成功・失敗にかかわらず（finally）一覧キャッシュを無効化する。
   const runWithSessionListInvalidation = async <T>(
     runtime: WorkspaceRuntime,
     archiveStates: readonly SessionArchiveState[],
@@ -1046,6 +1195,9 @@ export function registerSessionRoutes(
       invalidateSessionListsAndMarkCatalog(runtime, archiveStates);
     }
   };
+  // 【補足】クライアントが指定したセッション ID の受け入れ可否（全ワークスペースで重複しないか、
+  // 永続化済みのものと衝突しないか）を判定する仕組み。deps で渡されなければ（`??` は
+  // null/undefined のときだけ右辺を使う演算子）既定実装を組み立てる。
   const requestedSessionIdAdmission =
     deps.requestedSessionIdAdmission ??
     createRequestedSessionIdAdmission({
@@ -1063,6 +1215,9 @@ export function registerSessionRoutes(
           .find((entry) => entry.current?.runtime.bridge === bridge)
           ?.workspaceId,
     });
+  // 【補足】ランタイムの「世代（generation）」が閉じていないか検査する関数を返す。
+  // ワークスペースランタイムは再起動等で世代が入れ替わるため、await を挟む長い処理の途中で
+  // 呼び出して、古い世代に副作用を起こさないようにする（閉じていれば例外を投げる）。
   const captureRuntimeGenerationAssertion = (
     runtime: WorkspaceRuntime,
   ): (() => void) | undefined => {
@@ -1076,6 +1231,8 @@ export function registerSessionRoutes(
     return guard ? () => guard.assertOpen() : undefined;
   };
   const LANGUAGE_CODES = deps.languageCodes;
+  // 【補足】WeakMap はキー（ランタイム）が他から参照されなくなると自動的にエントリも GC される Map。
+  // 破棄済みランタイムのキャッシュがリークしない。
   const workspaceArtifactCaches = new WeakMap<
     WorkspaceRuntime,
     WorkspaceArtifactCache
@@ -1088,6 +1245,8 @@ export function registerSessionRoutes(
     }
     return cache;
   };
+  // 【補足】トランスクリプトのページングカーソルを署名/暗号化するための鍵。デーモン起動ごとに
+  // ランダム生成され、ワークスペースごとの派生鍵（HKDF）は getTranscriptCursorCodec() で作る。
   const transcriptCursorMasterKey = crypto.randomBytes(32);
   const transcriptCursorCodecs = new Map<
     string,
@@ -1100,14 +1259,28 @@ export function registerSessionRoutes(
   // a concurrent current-branch session is not silently moved onto the new
   // branch. A detached session is not blocked; the dirty-tree check still
   // covers the most common dirty-tree case.
+  //
+  // 日本語
+  // ブランチセッションが有効なワークスペースを追跡する（workspaceCwd → sessionId）。
+  // HEAD を奪い合う同時ブランチセッションを防ぐ。POST /session の branch ブロックはさらに、
+  // 同じワークスペースを共有する他のライブ（クライアント接続中）かつ非ワークツリーの
+  // セッションがある間はブランチ作成を拒否する。これにより、現在ブランチで動いている
+  // 並行セッションが黙って新ブランチへ移されることはない。切断済み（detached）セッションは
+  // ブロックしないが、よくある「作業ツリーが汚れている」ケースは dirty-tree チェックが拾う。
   const activeBranchSessions = new Map<string, string>();
   // Workspaces with a branch creation currently in flight (reserved between
   // the conflict guard and `activeBranchSessions.set`, which only happens
   // after spawn). Closes the TOCTOU where two concurrent requests both pass
   // the guard before either populates `activeBranchSessions`.
+  //
+  // 日本語
+  // ブランチ作成が進行中のワークスペース（衝突ガードから、子プロセス起動後に行われる
+  // `activeBranchSessions.set` までの間だけ予約される）。2 つの同時リクエストがどちらも
+  // `activeBranchSessions` を埋める前にガードを通過してしまう TOCTOU
+  // （Time-of-check to time-of-use: 確認と使用の間の競合）を塞ぐ。
   const inFlightBranchWorkspaces = new Set<string>();
 
-  /** Remove the branch-session tracking entry when a session ends. */
+  /** Remove the branch-session tracking entry when a session ends. （セッション終了時にブランチセッションの追跡エントリを削除する） */
   const clearBranchSessionEntry = (sessionId: string): void => {
     for (const [cwd, sid] of activeBranchSessions) {
       if (sid === sessionId) {
@@ -1116,6 +1289,8 @@ export function registerSessionRoutes(
     }
   };
 
+  // 【補足】Live Voice（音声通話）中のセッションを close/delete/archive しようとしたら 409 で拒否する。
+  // 拒否したら true（応答送信済み）を返す。
   const rejectActiveLiveSessionMutation = (
     res: Response,
     sessionIds: readonly string[],
@@ -1133,7 +1308,7 @@ export function registerSessionRoutes(
     return true;
   };
 
-  /** Roll back a branch creation: restore the base ref and delete the branch. */
+  /** Roll back a branch creation: restore the base ref and delete the branch. （ブランチ作成を巻き戻す: 元の ref に戻してからブランチを削除する） */
   const rollbackBranchCreation = async (
     cwd: string,
     meta: { name: string; baseBranch: string },
@@ -1147,6 +1322,10 @@ export function registerSessionRoutes(
     // branch, so deleting unconditionally after a failed checkout would just
     // fail and relies on that git-specific protection. An orphaned branch left
     // behind here is harmless and cleanable with `git branch -D`.
+    // まず元の ref を復元し、ワークスペースが新ブランチから離れてから削除する:
+    // `git branch -D` はチェックアウト中のブランチの削除を拒否するので、チェックアウト失敗後に
+    // 無条件で削除しても失敗するだけで、git 固有の保護に頼ることになる。ここで残った
+    // 孤立ブランチは無害で、`git branch -D` で掃除できる。
     const baseRestored = await checkoutRef(
       cwd,
       meta.baseBranch === 'HEAD' && baseCommit ? baseCommit : meta.baseBranch,
@@ -1166,6 +1345,9 @@ export function registerSessionRoutes(
     });
   };
 
+  // 【補足】ワークスペース（workspaceId + 正規化 cwd）ごとのカーソル用コーデックを返す。
+  // マスター鍵から HKDF で鍵を派生させるので、別ワークスペースで発行したカーソルは
+  // 流用できない（カーソルの持ち出しによる越境読み出しの防止）。結果は Map にキャッシュする。
   const getTranscriptCursorCodec = (
     runtime: WorkspaceRuntime,
   ): SessionTranscriptCursorCodec => {
@@ -1200,6 +1382,22 @@ export function registerSessionRoutes(
   // runtime resolution before this helper runs; the loadable re-check here
   // mirrors the workspace route and tolerates an active conflict the caller
   // already admitted.
+  //
+  // 日本語
+  // デーモンローカルでのトランスクリプト読み出し。ワークスペース指定ルートと既定（単数形）
+  // ルートで共有する。デーモンプロセス内で読むことで、ACP 子プロセスの終了（セッション切替、
+  // セッションのアイドル TTL、子のクラッシュ/再起動）をまたいでインデックスキャッシュが生き残り、
+  // 既定ルートのページングがコールドな再オープンのたびにトランスクリプト全体を再構築しなくなる。
+  // キャッシュはメモリ上の Map なので、デーモン再起動時には一度だけ再構築される。
+  // readerCodec は受け取ったカーソルとスナップショットのデコード方法を選ぶ: ワークスペース
+  // ルートはランタイムごとのコーデックを渡し、単数形ルートは undefined を渡して、ACP 子プロセスも
+  // 使う永続化済みのワークスペース単位の鍵にフォールバックさせる。これでどちらが発行したカーソルも
+  // 相互に使える。encodeCursor も同じ鍵で署名しなければならない。所有権（どのランタイムのセッションか）は
+  // このヘルパーの前に各ルートのランタイム解決で強制済み。ここでの loadable 再チェックは
+  // ワークスペースルートに合わせたもので、呼び出し側が既に許可したアクティブな衝突は許容する。
+  //
+  // 【補足】withRequestAbortSignal: クライアントが接続を切ったら AbortController で fn を中断させる
+  // ラッパー。中断された場合は undefined を返す（応答はもう届かないため）。
   const withRequestAbortSignal = async <T>(
     req: Request,
     res: Response,
@@ -1231,6 +1429,14 @@ export function registerSessionRoutes(
     }
   };
 
+  // 【補足】上の英語コメント（Daemon-local transcript read ...）が実際に説明しているのはこの関数。
+  // 処理の流れ:
+  //   1. 必要ならセッションが読み込み可能か再確認（assertSessionLoadable）
+  //   2. 末尾から読む（backward）初回要求でライブ中なら、子プロセス側のバッファを
+  //      ディスクへフラッシュさせて最新の記録を読めるようにする
+  //   3. SessionTranscriptReader で JSONL を 1 ページ読む（ENOENT は archived/conflict/missing に変換）
+  //   4. replayTranscriptRecordPage でクライアント向けイベント列へ再生（replay）する
+  // 各 await の前後で signal.throwIfAborted() を呼び、クライアント切断時は早めに打ち切る。
   const readDaemonLocalTranscriptPage = async (
     runtime: WorkspaceRuntime,
     sessionId: string,
@@ -1266,6 +1472,11 @@ export function registerSessionRoutes(
       // ENOENT mapping below still distinguishes archived/conflict/missing, so
       // the redundant re-check is skipped. The workspace route's resolution
       // does not gate loadability, so it keeps the re-check.
+      // 既定ルートのランタイム解決では読み込み可能性を既に確認済み: アクティブランタイム経由の
+      // 経路は allowActiveConflict:false で検証し、永続化フォールバックは読み込み可能な会話しか
+      // 返さない。下の readPage の ENOENT 変換で archived/conflict/missing は区別できるので、
+      // 冗長な再チェックは省く。ワークスペースルートの解決は読み込み可能性を確認しないので、
+      // そちらでは再チェックを行う（recheckLoadable=true）。
       if (recheckLoadable && cursor === undefined) {
         await assertSessionLoadable(
           runtime.workspaceCwd,
@@ -1411,6 +1622,8 @@ export function registerSessionRoutes(
     });
   };
 
+  // 【補足】クライアント指定のセッション ID を受け入れられなかったときの応答（409、判定不能なら 503）。
+  // 内部ワークスペースの cwd/ID が詳細情報に含まれていれば除外してから返す（内部情報の漏えい防止）。
   const sendRequestedSessionIdAdmissionError = (
     res: Response,
     error: RequestedSessionIdAdmissionError,
@@ -1475,6 +1688,12 @@ export function registerSessionRoutes(
   // workspace_runtime_unavailable. Callers (e.g. the channel worker's
   // bound-session wake) may classify this 404 as gone without risking the
   // reversible states.
+  //
+  // 日本語
+  // レジストリにエントリが一切ないワークスペース（削除済み、または未登録）は「恒久的な不在」で、
+  // エントリが残っていて workspace_mismatch / workspace_runtime_unavailable を返す
+  // 一時的な draining/transitioning 状態とは異なる。そのため呼び出し側（例: チャネルワーカーの
+  // バインド済みセッション起床処理）は、一時的な状態と取り違える心配なくこの 404 を「消滅」と判断できる。
   const sendWorkspaceNotFound = (
     res: Response,
     requestedWorkspace: string,
@@ -1487,6 +1706,8 @@ export function registerSessionRoutes(
     });
   };
 
+  // 【補足】POST /session のボディの cwd から、新規セッションを作るワークスペースランタイムを決める。
+  // 解決できなければエラー応答を送って undefined を返す（以降の resolve* 系ヘルパーも同じ規約）。
   const resolveRuntimeForSessionCreation = (
     body: Record<string, unknown>,
     res: Response,
@@ -1620,6 +1841,8 @@ export function registerSessionRoutes(
     return { runtime, workspaceCwd: runtime.workspaceCwd };
   };
 
+  // 【補足】URL パラメータ（既定 `:id`）をワークスペース ID または絶対パスとして解釈し、
+  // ランタイムを返す。見つからなければ 400（workspace_mismatch）を送って null を返す。
   const resolveRuntimeFromWorkspaceParam = (
     req: Request,
     res: Response,
@@ -1649,6 +1872,8 @@ export function registerSessionRoutes(
     return runtime;
   };
 
+  // 【補足】セッション一覧（カタログ）系ルート用のランタイム解決。`:workspace` 形式のルートでは
+  // 未信頼のプライマリワークスペースを拒否する。
   const resolveRuntimeForCatalogRoute = (
     req: Request,
     res: Response,
@@ -1689,6 +1914,9 @@ export function registerSessionRoutes(
     return true;
   };
 
+  // 【補足】Conversations（会話専用の内部ランタイム）向けのカタログ解決。戻り値の三値:
+  // undefined = このルートの対象外（通常の解決へ進む）、null = エラー応答送信済み、
+  // ランタイム = 内部会話ランタイム（必要なら ensureConversationRuntime() で起動する）。
   const resolveLiveCatalogRuntime = async (
     req: Request,
     res: Response,
@@ -1750,6 +1978,8 @@ export function registerSessionRoutes(
     }
   };
 
+  // 【補足】`/workspaces/:workspace/...` ルートの対象を判定する。内部（internal）エントリなら
+  // kind:'internal'、通常のワークスペースなら信頼済みか確認して kind:'ordinary' を返す。
   const resolveQualifiedSessionTarget = (
     req: Request,
     res: Response,
@@ -1802,6 +2032,8 @@ export function registerSessionRoutes(
     return true;
   };
 
+  // 【補足】ストレージ上にそのセッションの痕跡（保守対象になりうるファイル）があるか。
+  // 読み取りエラーでも「何かがある」とみなせる場合は true を返し、保守操作（削除等）を可能にする。
   const hasLifecycleStorageEvidence = async (
     service: ReturnType<typeof createWorkspaceRuntimeSessionService>,
     sessionId: string,
@@ -1831,6 +2063,10 @@ export function registerSessionRoutes(
     }
   };
 
+  // 【補足】ワークスペース指定ルートで、指定セッション群が属するランタイムを解決する。
+  // 内部ランタイムの場合は各セッションの所在（active/archived/conflict）を検証し、
+  // 検証中に世代が入れ替わっていないか（assertCurrentInternalGeneration）も確かめる。
+  // 解決したランタイム以外へはフォールバックしない。
   const resolveQualifiedSessionRuntime = async (
     req: Request,
     res: Response,
@@ -1885,6 +2121,7 @@ export function registerSessionRoutes(
     return runtime;
   };
 
+  // 【補足】旧来（legacy）の `/workspace/:id/...` ルート用。プライマリワークスペースのみ許可する。
   const resolveLegacyPrimaryRuntimeFromParam = (
     req: Request,
     res: Response,
@@ -1956,6 +2193,12 @@ export function registerSessionRoutes(
     return runtime;
   };
 
+  // 【補足】GET .../session/:id/export（と archive/export）の共通処理。
+  // 1. format クエリを検証（不正なら 400）
+  // 2. archiveCoordinator.runSharedMany で共有ロックを取り、エクスポート中にアーカイブ操作と競合しないようにする
+  // 3. ランタイムの世代を確認しつつ、セッションが読み込み可能/アーカイブ済みかを検証
+  // 4. exportSessionTranscript でファイル内容を作り、ダウンロード（Content-Disposition: attachment）として返す
+  // ファイル名は `"` `\` 改行を `_` に置換し、ヘッダーインジェクションを防いでいる。
   const handleSessionExport = async (
     req: Request,
     res: Response,
@@ -2056,6 +2299,8 @@ export function registerSessionRoutes(
     }
   };
 
+  // 【補足】同じセッション ID が複数ワークスペースで見つかり所有者を一意に決められない場合の 500 応答。
+  // 内部ワークスペースが含まれる場合は workspaceIds を応答に含めない。
   const sendAmbiguousSessionOwner = (
     res: Response,
     route: string,
@@ -2092,6 +2337,8 @@ export function registerSessionRoutes(
     // Reuse the shared responder so the untrusted-workspace response format and
     // message stay consistent across every session route; the route-specific
     // context is preserved via the extra fields and the logging above.
+    // 共通のレスポンダーを再利用し、未信頼ワークスペース応答の形式とメッセージを
+    // すべてのセッションルートで一貫させる。ルート固有の文脈は追加フィールドと上のログで残す。
     sendUntrustedWorkspaceResponse(res, {
       sessionId,
       workspaceCwd: runtime.workspaceCwd,
@@ -2111,6 +2358,8 @@ export function registerSessionRoutes(
     sendUntrustedSessionOwner(res, route, sessionId, runtime);
     return false;
   };
+  // 【補足】同じセッションが別のワークスペースランタイムで既にライブ（または復元中）のときの 409 応答。
+  // `Pick<T, 'a' | 'b'>` は T から指定プロパティだけを抜き出した型（必要最小限の引数にするため）。
   const sendSessionWorkspaceConflict = (
     res: Response,
     route: string,
@@ -2147,6 +2396,9 @@ export function registerSessionRoutes(
     });
   };
 
+  // 【補足】load/resume 時に、ボディの cwd（省略時は既定ワークスペース）から復元先ランタイムを決める。
+  // cwd が Conversations の設定ルートと一致すれば内部会話ランタイムを起動して使う。
+  // `'cwd' in body` はプロパティの有無（値が undefined でも true）を調べる JS の in 演算子。
   const resolveRuntimeForSessionRestore = async (
     body: Record<string, unknown>,
     res: Response,
@@ -2210,6 +2462,9 @@ export function registerSessionRoutes(
       // Distinguish permanent absence (no registry entry at all) from the
       // reversible non-active states (entry exists but is draining /
       // transitioning / blocked): only the former is a gone workspace.
+      // 恒久的な不在（レジストリにエントリが一切ない）と、一時的な非アクティブ状態
+      // （エントリはあるが draining / transitioning / blocked）を区別する。
+      // 「消滅したワークスペース」（404）とみなすのは前者だけ。
       const entry =
         'cwd' in body
           ? workspaceRegistry.getEntryByWorkspaceCwd(key)
@@ -2268,6 +2523,8 @@ export function registerSessionRoutes(
     return { runtime, workspaceCwd: runtime.workspaceCwd };
   };
 
+  // 【補足】ライブ中のセッションを保持しているランタイムを全ワークスペースから探す
+  // （requireSessionRuntime に委譲。見つからない/曖昧ならエラー応答を送って undefined）。
   const resolveLiveSessionRuntime = (
     sessionId: string,
     res: Response,
@@ -2314,6 +2571,8 @@ export function registerSessionRoutes(
     });
   };
 
+  // 【補足】そのセッションが内部ランタイム上の「スタンドアロン」セッション
+  // （デーモン所有の独立した会話）かどうか。スタンドアロンでは一部の操作経路が異なる。
   const isStandaloneOwner = (
     runtime: WorkspaceRuntime,
     sessionId: string,
@@ -2344,6 +2603,8 @@ export function registerSessionRoutes(
     return { runtime, standalone };
   };
 
+  // 【補足】内部（Conversations）ランタイムでの操作は activity ゲート内で実行し、
+  // 操作中にランタイムがアイドル停止されないようにする【推測】。通常ランタイムではそのまま実行。
   const runOwnerRuntimeActivity = <T>(
     runtime: WorkspaceRuntime,
     operation: () => Promise<T>,
@@ -2355,6 +2616,13 @@ export function registerSessionRoutes(
     return deps.conversationRuntimeActivity.run(operation);
   };
 
+  // 【補足】状態を変更する `/session/:id/...` ルート用の高階関数（ハンドラを受け取り、
+  // Express の RequestHandler を返す。Java のデコレータ/テンプレートメソッドに近い）。
+  // 共通処理: セッション ID 取得 → 所有ランタイム解決 → SSH ワークスペースでの非対応操作の拒否
+  // → スタンドアロンなら standaloneSessionService 経由で実行 → それ以外は archiveCoordinator の
+  // 共有ロック内で世代を確認してから handler を実行 → 例外は sendBridgeError で HTTP に変換。
+  // options.cwdBound: 作業ディレクトリに依存する操作か（SSH では 501）。
+  // options.promptAdmission: プロンプト受付を伴うか（スタンドアロンでは dispatchPrompt 経由）。
   const withOwnerMutableSession =
     (
       route: string,
@@ -2442,6 +2710,7 @@ export function registerSessionRoutes(
       }
     };
 
+  // 【補足】withOwnerMutableSession の読み取り専用版（アーカイブロックは取らない）。
   const withOwnerReadSession =
     (
       route: string,
@@ -2484,6 +2753,12 @@ export function registerSessionRoutes(
       }
     };
 
+  // 【補足】既定（ワークスペース非指定）のトランスクリプト系ルートで、セッションのトランスクリプトを
+  // 持つランタイムを探す。探索順: 1) 内部ランタイム 2) legacyPrimaryFallback 指定時はプライマリ
+  // 3) ライブ所有者（resolveLiveSessionOwner） 4) ワークスペースが 1 つならそれ
+  // 5) 全通常ワークスペースを走査（複数で見つかれば曖昧として 500）。
+  // 途中の構造化エラー（archived/conflict/not found）は優先して保持し、最後に投げ直す。
+  // hasCursor=true（ページングの続き）で見つからない場合は「スナップショット利用不可」エラーにする。
   const resolveTranscriptSessionRuntime = async (
     res: Response,
     route: string,
@@ -2513,6 +2788,9 @@ export function registerSessionRoutes(
       // top-level explicit standalone session is in scope here: the dedicated
       // standalone surface refuses child sessions, so they stay unreachable
       // from the generic transcript routes.
+      // Live 専用の互換アダプターが許可したもの以外では、トップレベルの明示的な
+      // スタンドアロンセッションだけが対象: 専用のスタンドアロン API は子セッションを拒否するので、
+      // 汎用トランスクリプトルートからも子セッションには到達できないままにする。
       if (session.metadata.parentSessionId === undefined) return true;
       return (
         session.kind === 'live' ||
@@ -2537,6 +2815,9 @@ export function registerSessionRoutes(
         // Rare (a session id usually resolves to one workspace): two
         // workspaces each raised a structured error. We keep the later one
         // but log the superseded error so it is not lost silently.
+        // まれなケース（通常セッション ID は 1 つのワークスペースにしか解決されない）: 2 つの
+        // ワークスペースがそれぞれ構造化エラーを出した。後者を採用するが、上書きされた方も
+        // 黙って失われないようログに残す。
         logSessionRoutingFailure(
           route,
           'transcript_resolution_error_superseded',
@@ -2752,6 +3033,8 @@ export function registerSessionRoutes(
     return throwMissingActiveTranscript();
   };
 
+  // 【補足】サブエージェントの親セッションのランタイム解決。親がライブならその所有ランタイム、
+  // ライブでなければ永続化トランスクリプトから探す（resolveTranscriptSessionRuntime）。
   const resolveSubagentSessionRuntime: ResolveSubagentSessionRuntime = async (
     res,
     route,
@@ -2790,6 +3073,7 @@ export function registerSessionRoutes(
     }
   };
 
+  // 【補足】ライブ/永続化（active・archived いずれの状態でも）を問わず、セッションの所有ランタイムを解決する。
   const resolveSessionAnyStateRuntime = async (
     res: Response,
     route: string,
@@ -2857,6 +3141,9 @@ export function registerSessionRoutes(
     return runtime;
   };
 
+  // 【補足】一括操作（削除/アーカイブ/アーカイブ解除）の対象セッション群が属する単一ランタイムを解決する。
+  // req ありはワークスペース指定ルート（解決したランタイムに限定）、req なし（undefined）は
+  // 既定ルートで全ワークスペースから探す。
   const resolveSessionBatchRuntime = async (
     req: Request | undefined,
     res: Response,
@@ -3041,6 +3328,8 @@ export function registerSessionRoutes(
     return internalRuntime;
   };
 
+  // 【補足】一括操作のボディ `sessionIds`（1〜100 件の文字列配列）を検証し、重複を除いて返す。
+  // `[...new Set(x)]` は Set で重複除去してから配列に戻す JS の定番イディオム。
   const parseSessionIdsBody = (
     req: Request,
     res: Response,
@@ -3092,6 +3381,8 @@ export function registerSessionRoutes(
 
   // Mirrors the bridge's displayName control-character rule (ESLint forbids
   // control-char regexes).
+  // bridge の displayName における制御文字ルールと同じ判定（ESLint が制御文字を含む
+  // 正規表現を禁止しているので、文字コードで比較している）。
   const hasControlCharacter = (value: string): boolean =>
     Array.from(value).some((character) => {
       const code = character.charCodeAt(0);
@@ -3100,6 +3391,8 @@ export function registerSessionRoutes(
 
   // Tri-state: absent → undefined (skip); invalid → null (400 already sent);
   // valid → the PR binding to apply.
+  // 三値: 未指定 → undefined（何もしない）、不正 → null（400 送信済み）、
+  // 正当 → 適用する PR 紐付け情報（セッションと GitHub の Pull Request の関連付け）。
   const parseSessionPrBody = (
     req: Request,
     res: Response,
@@ -3130,12 +3423,15 @@ export function registerSessionRoutes(
       !/^https?:\/\//i.test(url) ||
       // The url lands in the bridge's stderr audit line — control
       // characters would let a caller forge log lines.
+      // url は bridge の stderr 監査ログ行に出力される。制御文字（改行等）を許すと
+      // 呼び出し側がログ行を偽造できてしまう（ログインジェクション）。
       hasControlCharacter(url) ||
       (state !== undefined &&
         state !== 'open' &&
         state !== 'merged' &&
         state !== 'closed') ||
       // null is the explicit clear; an omitted role preserves the known one.
+      // null は明示的なクリア。role を省略した場合は既知の値を保持する。
       (role !== undefined && role !== null && !isSessionPrRole(role))
     ) {
       res.status(400).json({
@@ -3153,6 +3449,8 @@ export function registerSessionRoutes(
     };
   };
 
+  // 【補足】一括操作のセッションごとのエラーを応答用に整形する。redactDetails=true（内部ランタイム）
+  // のときは衝突エラー以外のメッセージを汎用文言に置き換え、内部情報を出さない。
   const serializeSessionErrors = (
     errors: Array<{ sessionId: string; error: unknown }>,
     redactDetails = false,
@@ -3167,6 +3465,9 @@ export function registerSessionRoutes(
             : String(e.error),
     }));
 
+  // 【補足】一括操作の共通実行枠。通常ランタイムならそのまま run を実行する。内部ランタイムでは
+  // archiveCoordinator の排他ロック（runExclusiveMany）を取った後にランタイムを再解決し、
+  // ロック取得待ちの間に別世代へ入れ替わっていないか確認してから run する（coordinatorLockHeld=true）。
   const runResolvedSessionBatch = async <T>(params: {
     req: Request | undefined;
     res: Response;
@@ -3207,6 +3508,10 @@ export function registerSessionRoutes(
     });
   };
 
+  // 【補足】deleteSessions / archiveSessions / unarchiveSessions は同じ構造:
+  // 世代確認 → セッションサービス作成 → 一覧キャッシュ無効化付きで core の
+  // deleteDaemonSessions 等を実行 → 再度世代確認。DELETE /session/:id や
+  // POST /sessions/delete 等のルートから呼ばれる。
   const deleteSessions = (
     req: Request | undefined,
     res: Response,
@@ -3326,6 +3631,9 @@ export function registerSessionRoutes(
     return runResolvedSessionBatch({ req, res, route, sessionIds, run });
   };
 
+  // 【補足】withOwnerMutableSession の制限版。PRIMARY_OR_INTERNAL_LIVE_SESSION_ROUTES に登録された
+  // ルート（branch / fork）専用で、プライマリまたは内部ワークスペースのセッション以外は 400 で拒否する。
+  // 未登録のルート名で呼ぶと登録時（起動時）に例外を投げ、設定ミスを早期に検出する。
   const withRestrictedMutableSession = (
     route: string,
     handler: (
@@ -3391,6 +3699,17 @@ export function registerSessionRoutes(
     };
   };
 
+  // 【補足】POST /session: 新しいセッション（ACP 子プロセス上の会話）を作成する中心ルート。
+  // 大まかな流れ:
+  //   1. ランタイム解決と入力検証（startupConfig / sessionScope / approvalMode / source / sessionId）
+  //   2. クライアント指定の sessionId があれば重複しないよう予約（reserveCreate）
+  //   3. `branch` 指定時: git ブランチを作成・チェックアウト（排他制御とロールバック付き）
+  //   4. `worktree` 指定時: git worktree を作成
+  //   5. bridge.spawnOrAttach で子プロセスを起動（または既存セッションへ接続）
+  //   6. クライアントが切断済みなら作ったセッションを回収（reap）
+  //   7. worktree セッションなら作業ディレクトリをワークツリーへ移し、永続化する
+  //   8. 失敗時は作成したブランチ/ワークツリー/記録を巻き戻してからエラー応答
+  // `mutate()` は状態変更ルート用のミドルウェア（RegisterSessionRoutesDeps 参照）。
   app.post('/session', mutate(), async (req, res) => {
     const body = safeBody(req);
     const resolvedRuntime = resolveRuntimeForSessionCreation(body, res);
@@ -3430,6 +3749,9 @@ export function registerSessionRoutes(
         : undefined;
     // Per-request `sessionScope` override. Validate at the route
     // boundary so a 400 surfaces before touching the bridge.
+    // リクエスト単位の `sessionScope` 上書き。bridge に触れる前に 400 を返せるよう、
+    // ルートの境界で検証する。【補足】'single' は既存セッションへの合流（coalesce）を許し、
+    // 'thread' は常に独立した新セッションを作る。
     const rawSessionScope = body['sessionScope'];
     let sessionScope: 'single' | 'thread' | undefined;
     if (rawSessionScope !== undefined) {
@@ -3480,6 +3802,8 @@ export function registerSessionRoutes(
       }
     }
 
+    // 【補足】以下はブランチ/ワークツリー作成の結果を保持する変数。try ブロック内で設定され、
+    // catch 側のロールバック（作成済みリソースの後始末）で参照される。
     let branchMeta:
       | { name: string; baseBranch: string; baseCommit?: string }
       | undefined;
@@ -3508,6 +3832,14 @@ export function registerSessionRoutes(
       // Caller-supplied IDs perform an asynchronous persistence scan before
       // this block. Re-check the captured runtime before any branch, worktree,
       // or bridge side effect in case its generation changed during the scan.
+      //
+      // 日本語
+      // ── ブランチ作成 ──
+      // `branch` が指定されたら、子プロセス起動前に新しい git ブランチを作成してチェックアウトする。
+      // セッションは同じ作業ディレクトリで、新しいブランチ上で動く。`worktree` とは排他。
+      // クライアント指定 ID の場合、このブロックの前に非同期の永続化スキャンが走る。
+      // スキャン中にランタイムの世代が変わった可能性があるので、ブランチ・ワークツリー・
+      // bridge への副作用を起こす前に、捕捉したランタイムを再確認する。
       assertRuntimeGenerationOpen?.();
       const rawBranch = body['branch'];
       if (rawBranch !== undefined && rawBranch !== null) {
@@ -3536,6 +3868,7 @@ export function registerSessionRoutes(
           return;
         }
         // Validate git branch name characters and reserved names.
+        // git のブランチ名として使える文字か、予約名でないかを検証する。
         if (!isValidGitBranchName(branchName)) {
           res.status(400).json({
             error: `Invalid branch name: ${branchName}`,
@@ -3546,10 +3879,13 @@ export function registerSessionRoutes(
         // Reject when another branch session is already active for this
         // workspace — concurrent branch sessions conflict on HEAD. Runs after
         // shape/name validation so a malformed body gets 400, not 409.
+        // このワークスペースで既に別のブランチセッションが有効なら拒否する（同時ブランチセッションは
+        // HEAD を奪い合う）。形式・名前の検証の後に行うので、不正なボディには 409 ではなく 400 が返る。
         const existingBranchSession = activeBranchSessions.get(workspaceCwd);
         if (existingBranchSession) {
           try {
             // Throws if the session is gone, letting us clean up the stale entry.
+            // セッションが既に存在しなければ例外になるので、古い（stale）エントリを片付けられる。
             runtime.bridge.getSessionSummary(existingBranchSession);
             res.status(409).json({
               error: 'A branch session is already active for this workspace',
@@ -3568,6 +3904,11 @@ export function registerSessionRoutes(
         // ref. Worktree sessions are exempt (they run in their own cwd). Scoped
         // to sessions with an attached client so a detached session left behind
         // by a "new chat" does not block a fresh branch session.
+        // 他にライブ（クライアント接続中）かつ非ワークツリーのセッションがこのワークスペースで
+        // 動いていれば拒否する。`git checkout -b` は共有の HEAD を動かすため、作業ツリーがきれいな
+        // 現在ブランチ上の並行セッションが黙って新ブランチへ移され、誤った ref にコミットしてしまう。
+        // ワークツリーセッションは独自の cwd で動くので対象外。接続クライアントがあるセッションに
+        // 限定しているので、「新しいチャット」で取り残された切断済みセッションは新規ブランチセッションを妨げない。
         const sharedCheckoutSession = runtime.bridge
           .listWorkspaceSessions(workspaceCwd)
           .find(
@@ -3576,6 +3917,8 @@ export function registerSessionRoutes(
               // Mesh agent bodies hold no user edits and are driven by the
               // daemon, not by a person at a checkout — they must not block
               // branch creation in the workspace they happen to share.
+              // メッシュエージェントの本体はユーザーの編集を持たず、人ではなくデーモンが駆動するので、
+              // たまたま共有しているワークスペースでのブランチ作成を妨げてはならない。
               session.sourceType !== AGENT_SESSION_SOURCE_TYPE &&
               !session.worktree &&
               session.clientCount > 0,
@@ -3607,6 +3950,7 @@ export function registerSessionRoutes(
           return;
         }
         // Check the branch doesn't already exist.
+        // 同名ブランチが既に存在しないか確認する。
         if (await branchExists(workspaceCwd, branchName)) {
           res.status(409).json({
             error: `Branch "${branchName}" already exists`,
@@ -3618,6 +3962,10 @@ export function registerSessionRoutes(
         // uncommitted tracked changes onto the new branch, which would silently
         // mix the user's WIP with a fresh branch. Untracked files are excluded
         // (`--untracked-files=no`) because they survive any checkout unchanged.
+        // 想定外の事態を防ぐため、作業ツリーが汚れていれば拒否する: `git checkout -b` は
+        // 未コミットの追跡済み変更を新ブランチへ持ち越すため、ユーザーの作業中の変更（WIP）が
+        // 新ブランチに黙って混ざってしまう。未追跡ファイルはどのチェックアウトでもそのまま残るので
+        // 対象外（`--untracked-files=no`）。
         let dirty: boolean;
         try {
           dirty = await isDirtyTree(workspaceCwd);
@@ -3648,6 +3996,16 @@ export function registerSessionRoutes(
         // `activeBranchSessions` here too: a request that passed the early guard
         // before a concurrent request registered can still be in flight while
         // the first request has already completed and populated the map.
+        //
+        // 日本語
+        // HEAD を変更する前にワークスペースを予約する。上の衝突ガードの後には複数の await
+        // （rev-parse, status, checkout）があるため、同時に来た 2 つの `POST /session { branch }` が
+        // どちらもガードを通過して `git checkout -b` で競合しうる。ここの同期的な「確認して追加」
+        // （間に await なし）でチェックアウトを直列化する。【補足】JS はシングルスレッドで、await が
+        // 無い区間は他の処理に割り込まれないため、これだけで排他になる。以降のすべての終了経路で
+        // 予約は解除される（成功時は `activeBranchSessions` へ移す）。ここで `activeBranchSessions` も
+        // 再確認する: 早い段階のガードを通過したリクエストが処理中の間に、先行リクエストが完了して
+        // Map を埋めていることがあるため。
         if (
           inFlightBranchWorkspaces.has(workspaceCwd) ||
           activeBranchSessions.has(workspaceCwd)
@@ -3662,6 +4020,8 @@ export function registerSessionRoutes(
         assertRuntimeGenerationOpen?.();
         // This request must allocate a fresh child. Avoid mutating git only
         // to roll it back when overload admission is closed.
+        // このリクエストは必ず新しい子プロセスを割り当てる。過負荷で受付が閉じているなら、
+        // 後でロールバックするだけの git 変更はしない（先に SystemOverloadedError を投げる）。
         const load = getLoadAdmissionSnapshot?.();
         if (load?.overloaded) {
           throw new SystemOverloadedError(
@@ -3683,6 +4043,15 @@ export function registerSessionRoutes(
           // harmless no-op. Log the full git error but return a generic detail —
           // git stderr can embed the absolute workspace path, which must not
           // reach the caller in the 500 body.
+          //
+          // 日本語
+          // `git checkout -b` は、git が ref を作成して HEAD を動かした「後で」失敗することがある
+          // — post-checkout フックの失敗や、ref 更新後のタイムアウトでは、コマンドは非 0 で終わるのに
+          // ワークスペースは新ブランチ上に残る。トランザクション的に巻き戻し（元の ref を復元してから
+          // 途中まで作られたブランチを削除）、共有ワークスペースが黙って新ブランチに残らないようにする。
+          // 何も作られていなければロールバックは無害な no-op。git のエラー全文はログに残すが、
+          // 応答には汎用の詳細だけを返す — git の stderr にはワークスペースの絶対パスが含まれうるため、
+          // 500 の本文で呼び出し側に渡してはならない。
           daemonLog?.warn('branch checkout failed', {
             error:
               checkoutErr instanceof Error
@@ -3711,6 +4080,12 @@ export function registerSessionRoutes(
       // and relocate the session into it immediately after. The workspace
       // runtime resolution still uses the main workspace cwd; only the
       // child process's effective working directory changes.
+      //
+      // 日本語
+      // ── ワークツリーによる隔離 ──
+      // `worktree` が指定されたら、子プロセス起動前に git worktree を作り、起動直後にセッションを
+      // そこへ移す（relocate）。ワークスペースランタイムの解決には引き続きメインの cwd を使い、
+      // 変わるのは子プロセスの実効作業ディレクトリだけ。
       const rawWorktree = body['worktree'];
       if (rawWorktree !== undefined && rawWorktree !== null) {
         if (typeof rawWorktree !== 'object' || Array.isArray(rawWorktree)) {
@@ -3787,11 +4162,15 @@ export function registerSessionRoutes(
           .catch(() => undefined);
         // Record the base the worktree starts from: the handoff back to
         // local promotes a branch only when HEAD moved past this commit.
+        // ワークツリーの起点を記録する: ローカルへの引き渡し（handoff）では、HEAD がこの
+        // コミットより先に進んでいる場合にだけブランチを昇格させる。
         worktreeBaseBranch = baseBranch;
         worktreeBaseCommit = await getHeadCommit(workspaceCwd);
         if (!worktreeBaseCommit) {
           // An unborn HEAD (no commits yet) has no base to detach from;
           // git worktree add would fail with a generic error.
+          // 生まれていない HEAD（まだコミットが 1 つもない）には切り離す起点がなく、
+          // git worktree add は汎用的なエラーで失敗してしまうので、ここで読みやすい 409 を返す。
           res.status(409).json({
             error: 'The workspace has no commits to base a worktree on',
             code: 'worktree_base_unavailable',
@@ -3807,6 +4186,8 @@ export function registerSessionRoutes(
             load.eventLoopLagP99Ms,
           );
         }
+        // 【補足】carryDirtyState: メインの作業ツリーの未コミット変更をワークツリーへ持ち込む。
+        // detached: ブランチを作らず detached HEAD でワークツリーを作る。
         const wtResult = await wtService.createUserWorktree(slug, baseBranch, {
           carryDirtyState: true,
           detached: true,
@@ -3814,6 +4195,8 @@ export function registerSessionRoutes(
         if (!wtResult.success || !wtResult.worktree) {
           // An in-progress merge/rebase is a state the user can clear, not a
           // daemon fault: answer a readable 409 rather than a 500 (R12-1).
+          // 進行中の merge/rebase はユーザーが解消できる状態でありデーモンの故障ではない:
+          // 500 ではなく読みやすい 409 を返す（R12-1）。
           if (wtResult.code === 'invalid_worktree_root') {
             res.status(400).json({
               error: wtResult.error ?? 'Invalid worktree.root setting',
@@ -3844,10 +4227,14 @@ export function registerSessionRoutes(
         worktreeCarriedEntries = wtResult.carriedEntries;
         // Worktree sessions must be independent — never coalesce onto an
         // existing single-scope session that lives in the main checkout.
+        // ワークツリーセッションは独立していなければならない — メインのチェックアウトにある
+        // 既存の single スコープのセッションへ決して合流（coalesce）させない。
         sessionScope = 'thread';
       }
       // A caller-supplied sessionId implies a new, distinct session —
       // never coalesce onto an existing single-scope session.
+      // 呼び出し側が sessionId を指定した場合は、新しい別個のセッションを意味する —
+      // 既存の single スコープのセッションへ決して合流させない。
       if (requestedSessionId !== undefined) {
         sessionScope = 'thread';
       }
@@ -3856,12 +4243,18 @@ export function registerSessionRoutes(
       // HEAD it was created from. Capture it so the change overview's commit
       // fallback can scope to <baseCommit>..HEAD instead of suppressing for
       // lack of a boundary. A failed read stays undefined (no boundary).
+      // 通常のセッション（ブランチ/ワークツリーなし）にも開始コミット＝作成時の HEAD がある。
+      // これを記録しておけば、変更概要（change overview）のコミット用フォールバックが、境界が無いからと
+      // 表示を抑止する代わりに <baseCommit>..HEAD の範囲に絞れる。読み取り失敗時は undefined（境界なし）。
       const plainBaseCommit =
         !branchMeta && !worktreeMeta
           ? await getHeadCommit(workspaceCwd).catch(() => undefined)
           : undefined;
 
       assertRuntimeGenerationOpen?.();
+      // 【補足】ここで ACP 子プロセスを起動する（sessionScope='single' なら既存セッションへの接続もありうる）。
+      // `...(cond ? { key } : {})` は値があるときだけプロパティを足すスプレッド構文のイディオム
+      // （undefined のキーを送らないため）。
       const session = await runtime.bridge.spawnOrAttach({
         workspaceCwd,
         modelServiceId,
@@ -3884,6 +4277,9 @@ export function registerSessionRoutes(
       // Defensive: the bridge/agent must honor a caller-supplied id. If it was
       // dropped anywhere in the chain (older agent binary, coalesced attach),
       // never return a surprise id — fail the request instead.
+      // 防御的チェック: bridge/エージェントは呼び出し側指定の ID を守らなければならない。
+      // 途中のどこかで落とされた場合（古いエージェントバイナリ、合流した attach など）でも、
+      // 予期しない ID を返すことは決してせず、リクエストを失敗させる。
       if (
         requestedSessionId !== undefined &&
         session.sessionId !== requestedSessionId
@@ -3912,6 +4308,10 @@ export function registerSessionRoutes(
         // that try's catch — so replicate the catch's resource cleanup here.
         // Otherwise the branch/worktree created for this request is orphaned
         // and inFlightBranchWorkspaces permanently blocks the workspace.
+        // この早期 return は外側の try の中で実行されるが、return ではその try の catch は
+        // 実行されない — そのため catch で行うリソース後始末をここで再現する。さもないと、この
+        // リクエスト用に作ったブランチ/ワークツリーが孤立し、inFlightBranchWorkspaces が
+        // ワークスペースを永久にブロックしてしまう。
         if (worktreeMeta) {
           await new GitWorktreeService(workspaceCwd, {
             worktreeRoot: worktreeRootParsed?.normalized,
@@ -3951,6 +4351,7 @@ export function registerSessionRoutes(
             );
           } catch {
             // Runtime disposal remains responsible for final containment.
+            // 最終的な封じ込め（後始末）はランタイム破棄処理が引き続き担う。
           }
         } else {
           await runtime.bridge
@@ -3964,6 +4365,14 @@ export function registerSessionRoutes(
         // have a live session inside the checkout and so remove it only after
         // a definitive session delete; leaving the checkout here would orphan
         // the directory, its git registration, and its branch permanently.
+        //
+        // 日本語
+        // ワークツリーへの移動（relocation）はこのチェックの後にしか行わないので、どのセッションも
+        // まだワークツリーに入っておらず、セッションの後始末の結果に関係なくチェックアウトを
+        // 所有するものは無い。これは下の relocation/永続化失敗時のハンドラとは意図的に異なる
+        // （そちらはチェックアウト内にライブセッションが残っている可能性があるので、セッション削除が
+        // 確定してからしか削除しない）。ここでチェックアウトを残すと、ディレクトリ・git への登録・
+        // ブランチが永久に孤立してしまう。
         if (worktreeMeta) {
           const rollbackSlug = worktreeMeta.slug;
           await new GitWorktreeService(workspaceCwd, {
@@ -3978,6 +4387,9 @@ export function registerSessionRoutes(
               // exists to prevent, and the caller only sees the generation
               // 503 — name the worktree in the daemon log so the leak is
               // diagnosable.
+              // ここで削除に失敗すると、このブロックが防ごうとしている孤立がまさに再発し、
+              // しかも呼び出し側には世代クローズの 503 しか見えない — リークを診断できるよう、
+              // デーモンログにワークツリー名を残す。
               daemonLog?.warn(
                 'worktree removal failed during generation-closed rollback',
                 {
@@ -4015,6 +4427,24 @@ export function registerSessionRoutes(
       // The disconnect-without-reap branch also needs to skip
       // `res.json` — writing to a closed socket would throw EPIPE
       // through Express's default error handler.
+      //
+      // 日本語
+      // 子プロセス起動にかかる 1〜3 秒の間にクライアントが切断しているかもしれない。その場合は
+      // 応答を届けられない。そのままだとセッションは孤立し（`byId` / `defaultEntry` に残るが、
+      // その ID を知るクライアントがいない）、接続が頻繁に切れる状況では中断されたリクエスト
+      // 1 件ごとに子プロセスが 1 つずつリークする。
+      //
+      // 「まだ応答を書けるか？」は `res.writable` で判定する。これはソケットの送信先側が
+      // 閉じるまで true のままで、今回のケースに適したシグナルである。旧来の `req.aborted` は
+      // リクエストボディ受信中にしか変化しないので、POST を送り終えてから起動中に切断した
+      // クライアントは検出できない。`req.destroyed` は早すぎる — クライアント（supertest 含む）は
+      // ボディ送信後に自分の書き込み側を閉じるが、まだ応答を待っている。`res.writable` は
+      // 「ServerResponse がまだクライアントへ送信できる」ことを示す文書化されたシグナル。
+      //
+      // `!session.attached` と組み合わせ、このリクエストのために自分で新しい子プロセスを起動した
+      // 場合だけ回収（reap）する — 別のクライアントが正当に接続していれば、それを kill すると
+      // 相手の作業を途中で奪ってしまう。切断されたが回収しない分岐でも `res.json` は呼ばない
+      // — 閉じたソケットへの書き込みは Express の既定エラーハンドラ経由で EPIPE を投げるため。
       if (daemonLog) {
         daemonLog.info(
           session.attached ? 'session attached' : 'session spawned',
@@ -4038,6 +4468,12 @@ export function registerSessionRoutes(
           // dispatching, the bridge will see `attachCount > 0` and
           // skip the kill. Without the flag, that second client's
           // session would die mid-prompt.
+          // `requireZeroAttaches: true` で競合を塞ぐ: こちらの `await` 完了から回収処理の
+          // 実行までの間に、2 つ目のクライアントが同じワークスペースに `spawnOrAttach` した場合、
+          // bridge は `attachCount > 0` を見て kill をスキップする。このフラグが無いと、2 つ目の
+          // クライアントのセッションがプロンプト処理の途中で死んでしまう。
+          // 【補足】このフラグはここでは明示されず、deleteDaemonSessionIfOrphan()
+          // （server/session-archive.ts）の内部で killSession に渡されている。
           try {
             const removed = await runWithWorkspaceRuntimeStorage(runtime, () =>
               deleteDaemonSessionIfOrphan({
@@ -4049,6 +4485,7 @@ export function registerSessionRoutes(
             );
             if (removed) {
               // Clean up the worktree if one was created for this session.
+              // このセッション用にワークツリーを作っていれば片付ける。
               if (worktreeMeta) {
                 await new GitWorktreeService(workspaceCwd, {
                   worktreeRoot: worktreeRootParsed?.normalized,
@@ -4060,6 +4497,7 @@ export function registerSessionRoutes(
                   .catch(() => {});
               }
               // Roll back the branch if one was created for this session.
+              // このセッション用にブランチを作っていれば巻き戻す。
               if (branchMeta) {
                 await rollbackBranchCreation(
                   workspaceCwd,
@@ -4072,6 +4510,8 @@ export function registerSessionRoutes(
               // Another client attached before we could reap — the session
               // is alive. Transfer the in-flight reservation to the active
               // map so the workspace is tracked, not permanently blocked.
+              // 回収する前に別のクライアントが接続した — セッションは生きている。進行中の予約を
+              // アクティブ Map へ移し、ワークスペースを永久にブロックせず追跡対象にする。
               activeBranchSessions.set(workspaceCwd, session.sessionId);
               inFlightBranchWorkspaces.delete(workspaceCwd);
             }
@@ -4080,6 +4520,9 @@ export function registerSessionRoutes(
             // session, but it has no awareness of this route-local in-flight
             // reservation. Pessimistically track the session so the workspace
             // stays blocked until the stale-entry detection self-heals.
+            // ベストエフォートの後始末。channel.exited がいずれセッションを回収するが、このルート
+            // ローカルの進行中予約のことは知らない。悲観的にセッションを追跡対象にしておき、
+            // 古いエントリの検出（stale-entry detection）で自己修復されるまでワークスペースをブロックしておく。
             if (branchMeta) {
               activeBranchSessions.set(workspaceCwd, session.sessionId);
               inFlightBranchWorkspaces.delete(workspaceCwd);
@@ -4095,14 +4538,25 @@ export function registerSessionRoutes(
           // subscribers). Without this, both-coalesced-callers-
           // disconnect leaves an orphan agent child no client knows
           // the id of.
+          //
+          // 日本語
+          // 既存セッションへ接続（attach）したクライアントが 200 応答を書く前に切断した場合、
+          // `spawnOrAttach` 内で行った `attachCount` の加算は架空のもの — 生きている接続クライアントは
+          // いない。カウンタを戻し、回収するかどうかは bridge に判断させる（attachCount が 0 に戻り、
+          // かつ生きている SSE 購読者がいなければ回収する）。これが無いと、合流した呼び出し元が
+          // 両方とも切断した場合に、誰も ID を知らない孤立したエージェント子プロセスが残る。
           runtime.bridge
             .detachClient(session.sessionId, session.clientId)
             .catch(() => {
               // Best-effort cleanup; channel.exited will eventually reap.
+              // ベストエフォートの後始末。いずれ channel.exited が回収する。
             });
           // Unreachable for branch sessions (sessionScope='thread' forces a
           // fresh spawn, never attach), but kept as a safety net: release the
           // in-flight reservation so the workspace is not permanently blocked.
+          // ブランチセッションではここに到達しない（sessionScope='thread' により必ず新規起動で、
+          // attach にはならない）が、安全網として残す: 進行中の予約を解除し、ワークスペースが
+          // 永久にブロックされないようにする。
           if (branchMeta) {
             inFlightBranchWorkspaces.delete(workspaceCwd);
           }
@@ -4113,6 +4567,8 @@ export function registerSessionRoutes(
       // Relocate the freshly spawned session into its worktree. The
       // cd chains onto the session's promptQueue, so it completes
       // before any subsequent prompt is processed.
+      // 起動したばかりのセッションをワークツリーへ移す。cd はセッションの promptQueue に
+      // 連結されるので、後続のどのプロンプトよりも先に完了する。
       if (worktreeMeta) {
         try {
           const parsedRoot =
@@ -4136,6 +4592,7 @@ export function registerSessionRoutes(
             }).getRepoTopLevel();
           } catch {
             // Not a git repo or getRepoTopLevel unavailable.
+            // git リポジトリではない、または getRepoTopLevel が使えない場合（無視して続行）。
           }
           if (createRepoTop && createRepoTop !== workspaceCwd) {
             createAllowedRoots.push(
@@ -4179,6 +4636,8 @@ export function registerSessionRoutes(
           // A bridge timeout is caller-facing only: relocation may still
           // complete after this rejection. Remove the checkout only when the
           // session was definitively removed.
+          // bridge のタイムアウトは呼び出し側に見えるだけで、この拒否の後に移動が完了することもある。
+          // セッションの削除が確定した場合にだけチェックアウトを削除する。
           if (removedSession) {
             await new GitWorktreeService(workspaceCwd, {
               worktreeRoot: worktreeRootParsed?.normalized,
@@ -4196,6 +4655,9 @@ export function registerSessionRoutes(
           return;
         }
 
+        // 【補足】ワークツリーの所有権を永続化する: ワークツリー内にマーカーファイルを排他的に作り、
+        // セッション側にはワークツリー情報のサイドカー（JSON）を書く。成功すれば worktreeState を
+        // 'persisted-v1' にし、デーモン再起動後も load/resume でワークツリーに戻れるようにする。
         try {
           await createWorktreeSessionMarkerExclusive(
             worktreeMeta.path,
@@ -4216,6 +4678,8 @@ export function registerSessionRoutes(
               worktreeBase: worktreeBaseCommit,
               // Record the carried overlay so the orphan reaper can exempt it
               // (R9-6). Absent when the creation carried nothing.
+              // 持ち込んだ未コミット変更（オーバーレイ）を記録し、孤立ファイル回収処理（orphan reaper）が
+              // それを対象外にできるようにする（R9-6）。何も持ち込んでいなければ undefined。
               carriedEntries: worktreeCarriedEntries,
             },
           );
@@ -4242,6 +4706,7 @@ export function registerSessionRoutes(
             );
           } catch {
             // Preserve the live session and its worktree when ownership is uncertain.
+            // 所有権が不確かなときは、ライブセッションとそのワークツリーを残しておく。
           }
           if (removed) {
             await new GitWorktreeService(workspaceCwd, {
@@ -4281,6 +4746,8 @@ export function registerSessionRoutes(
       // Roll back the worktree if spawn failed — otherwise the directory
       // and branch are orphaned (the agent-* stale cleanup won't collect
       // user-named worktrees).
+      // 起動に失敗したらワークツリーを巻き戻す — さもないとディレクトリとブランチが孤立する
+      // （agent-* の古いワークツリー掃除は、ユーザー命名のワークツリーを回収しない）。
       if (worktreeMeta && !worktreeDurablyAttached && !spawnCompleted) {
         await new GitWorktreeService(workspaceCwd, {
           worktreeRoot: worktreeRootParsed?.normalized,
@@ -4293,6 +4760,7 @@ export function registerSessionRoutes(
       }
       // Roll back the branch if spawn failed — switch back to the base
       // branch and delete the newly created one.
+      // 起動に失敗したらブランチを巻き戻す — 元のブランチに戻して新しく作ったブランチを削除する。
       if (branchMeta) {
         await rollbackBranchCreation(
           workspaceCwd,
@@ -4309,6 +4777,13 @@ export function registerSessionRoutes(
       // recording back the way the other spawn-failure paths do, naming
       // the session the rejection was actually applied to. Uncertain
       // outcomes keep it: the close result is unknown.
+      //
+      // 日本語
+      // 起動設定（startupConfig）が確定的に拒否された場合、bridge は既にライブセッションを
+      // 閉じているが、起動時に永続化された記録は残っている — すると、呼び出し側指定の ID での再試行は
+      // すべて reserveCreate に 409 session_id_conflict で返され、デーモン生成の ID の場合は一覧に出て
+      // resume できる幽霊セッションが残る。他の起動失敗経路と同様に記録を巻き戻し、拒否が実際に
+      // 適用されたセッションを対象にする。結果が不確かな場合（close の結果が不明）は記録を残す。
       const rejectedSessionId =
         (isSessionStartupConfigError(err) ? err.sessionId : undefined) ??
         requestedSessionId;
@@ -4333,6 +4808,9 @@ export function registerSessionRoutes(
           // The definite rejection still owes the caller its 422, so an
           // inconclusive rollback — refused because the session stayed
           // live, or failed outright — is a daemon-log line, not a throw.
+          // 確定した拒否に対しては呼び出し側へ 422 を返す義務が残っているので、決着のつかない
+          // ロールバック（セッションがライブのままで拒否された、または完全に失敗した）は
+          // 例外にせず、デーモンログに 1 行残すだけにする。
           daemonLog?.warn(
             'startup rejection recording rollback was inconclusive; the session id may stay occupied',
             {
@@ -4354,6 +4832,11 @@ export function registerSessionRoutes(
       // bodies mutate git BEFORE spawn, and their rollback above is
       // best-effort (a failed checkout rollback leaves the workspace on
       // the new branch while the error response goes out).
+      // initialize ハンドシェイクがすべての永続的な変更より先に行われたと保証できるのは、
+      // 通常の作成経路だけ: `branch`/`worktree` 付きのボディは起動「前」に git を変更し、上の
+      // ロールバックはベストエフォート（チェックアウトのロールバックに失敗すると、エラー応答を
+      // 返す時点でもワークスペースは新ブランチ上に残る）。
+      // 【補足】finally の release() で、成否にかかわらず sessionId の予約を解放する。
       sendBridgeError(res, err, {
         route: 'POST /session',
         ...(branchMeta || worktreeMeta ? {} : { initPrecedesMutations: true }),
@@ -4363,6 +4846,11 @@ export function registerSessionRoutes(
     }
   });
 
+  // 【補足】POST /session/:id/load と /resume のハンドラを作る高階関数。
+  // - load: 履歴の再生（replay）を伴って既存セッションを開き直す（ページサイズ等を指定可能）
+  // - resume: ジャーナル全体を復元して会話を続行する
+  // 仮想サブエージェントセッション（親セッション内のサブエージェントを読み取り専用で見せるもの）は
+  // load のみ対応。worktreeRestoreHandoff はワークツリー復元ルートから再利用されるときに渡される。
   const restoreSessionHandler =
     (
       action: 'load' | 'resume',
@@ -4413,6 +4901,7 @@ export function registerSessionRoutes(
           }
           // Same replay-array shape as the load response; redact skill
           // bodies for the browser surface (#9234).
+          // load の応答と同じ再生配列の形。ブラウザ向けの公開面ではスキル本文を伏せる（#9234）。
           res
             .status(200)
             .json(redactSdkSurfaceReplay(session, runtime.trusted));
@@ -4453,6 +4942,9 @@ export function registerSessionRoutes(
         restoreSource,
         clientId,
       } = fields;
+      // 【補足】内部（Conversations）ランタイム上の旧形式（legacy）スタンドアロンセッションは、
+      // 互換性のため standaloneSessionService.restoreLegacyForCompatibility で復元する。
+      // 該当しなければ（standalone_session_not_found）通常の restoreSessionCore へ進む。
       if (
         isInternalWorkspaceRuntime(runtime) &&
         deps.standaloneSessionService &&
@@ -4553,6 +5045,8 @@ export function registerSessionRoutes(
           }
         }
       }
+      // 【補足】復元処理の本体は restoreSessionCore（server/session-restore.ts）。
+      // isCancelled でクライアント切断を伝え、切断済みなら 'cancelled' が返り応答を書かない。
       try {
         const outcome = await restoreSessionCore({
           action,
@@ -4583,6 +5077,9 @@ export function registerSessionRoutes(
         // worktree lock by the time it returns. Never awaited: the watch's
         // per-PR lock is not re-entrant, and a restore the drain dispatched
         // must not wait on a drain.
+        // core の finally は、戻る時点で予約とワークツリーロックを既に解放している。
+        // 決して await しない: ウォッチの PR 単位ロックは再入可能ではなく、ドレインが発行した
+        // restore がドレインを待ってはならないため。
         try {
           deps.onSessionRestored?.({ runtime, workspaceCwd, sessionId });
         } catch (err) {
@@ -4614,6 +5111,19 @@ export function registerSessionRoutes(
   // restore can never pass its ownership validation mid-transfer, and two
   // resets for one checkout serialize. See
   // docs/design/channel-named-sessions-part4b.md for the full protocol.
+  //
+  // 日本語
+  // ── ワークツリーのリセット（所有権の移譲） ──
+  // POST /session/:id/worktree-reset は、ワークツリーセッションのチェックアウト所有権を新しい
+  // 置き換えセッションへ移す: ルートワークスペースで起動 → チェックアウトへ移動 → サイドカーの組を
+  // 相互リンク（supersedes / supersededBy）→ マーカーを切り替え（flip）→ persisted-v1 を証明。
+  // 移譲の間ずっとワークツリー単位の所有権ロックを保持するので、移譲途中に restore が所有権検証を
+  // 通過することはなく、同じチェックアウトへの 2 つのリセットは直列化される。完全なプロトコルは
+  // docs/design/channel-named-sessions-part4b.md を参照。
+  //
+  // 【補足】resolveWorktreeOwnershipTarget: サイドカー（セッションに付随するワークツリー情報）が
+  // このワークスペースのものか、ワークツリーのパスが管理下のルート内にあるか（シンボリックリンク等で
+  // 外へ逃げていないか）を realpath で検証し、実パス（ロックのキーにもなる）を返す。
   const resolveWorktreeOwnershipTarget = async (
     runtime: WorkspaceRuntime,
     workspaceCwd: string,
@@ -4624,6 +5134,9 @@ export function registerSessionRoutes(
     // reason goes to the daemon log, never to the wire. Returns the error
     // so call sites `throw invalidState(...)` explicitly (definite-
     // assignment analysis does not follow never-returning calls in catch).
+    // ここでの拒否はすべて型付きの invalid-state 409: 具体的な理由はデーモンログにだけ出し、
+    // 応答（wire）には決して出さない。エラーを「返す」ので、呼び出し側は `throw invalidState(...)` と
+    // 明示的に書く（TypeScript の確定代入解析は、catch 内の「決して戻らない関数呼び出し」を追跡しないため）。
     const invalidState = (reason: string): WorktreeResetInvalidStateError => {
       daemonLog?.warn('worktree reset rejected sidecar state', {
         sessionId,
@@ -4654,6 +5167,7 @@ export function registerSessionRoutes(
       repoTop = await new GitWorktreeService(realWorkspace).getRepoTopLevel();
     } catch {
       // A missing repository makes containment validation fail below.
+      // リポジトリが無ければ、下の包含（containment）検証で失敗する。
     }
     if (repoTop && repoTop !== realWorkspace) {
       workspaceRoots.push(fs.realpathSync(repoTop));
@@ -4670,6 +5184,9 @@ export function registerSessionRoutes(
     // Let InvalidWorktreeRootError propagate so sendBridgeError maps it to
     // HTTP 400 `invalid_worktree_root` instead of misblaming the sidecar with
     // 409 `worktree_reset_invalid_state`.
+    // InvalidWorktreeRootError はそのまま伝播させ、sendBridgeError に HTTP 400
+    // `invalid_worktree_root` へ変換させる。サイドカーのせいにして 409
+    // `worktree_reset_invalid_state` を返す誤りを避けるため。
     const parsedWorktreeRoot = readRuntimeWorktreeRootForRoute(runtime);
     assertAnyManagedRootContained(workspaceRoots, parsedWorktreeRoot);
     const candidateRoots = workspaceRoots.map((root) => {
@@ -4682,6 +5199,8 @@ export function registerSessionRoutes(
     });
     // Also the ownership lock key, so it must keep the rule stated in
     // `server/worktree-ownership-op.ts`.
+    // これは所有権ロックのキーでもあるので、`server/worktree-ownership-op.ts` に書かれた
+    // 規則を守り続けなければならない。
     let realTarget: string;
     try {
       realTarget = fs.realpathSync(sidecar.worktreePath);
@@ -4699,6 +5218,12 @@ export function registerSessionRoutes(
     return { realTarget, candidateRoots };
   };
 
+  // 【補足】POST /session/:id/worktree-reset のハンドラ本体。大きく 2 経路ある:
+  //   - Resume path: 前回の移譲がクラッシュで中断していた場合、マーカーを見て
+  //     「コミット前なら巻き戻して作り直す / コミット後なら仕上げる」
+  //   - Fresh transfer: 新規の移譲（番号付き手順 1〜5 とマーカー切り替え）
+  // barrierArmed は旧セッション側の resetPending フェンス（書き込み禁止の柵）をこのリクエストが
+  // 解除してよいかを表すフラグ。所有権が移った後は false にして柵を残す。
   const worktreeResetHandler = async (
     req: Request,
     res: Response,
@@ -4748,6 +5273,9 @@ export function registerSessionRoutes(
           // Validate worktree.root syntax and containment before session lookup
           // so a corrupt or symlinked setting fails closed with 400
           // `invalid_worktree_root` instead of hiding the session behind 404.
+          // セッション検索の前に worktree.root 設定の構文と包含を検証する。壊れた、または
+          // シンボリックリンクの設定は、セッションを 404 の陰に隠すのではなく、
+          // 400 `invalid_worktree_root` で安全側に（fail closed）失敗させる。
           assertAnyManagedRootContained(
             [runtime.workspaceCwd],
             readRuntimeWorktreeRootForRoute(runtime),
@@ -4755,6 +5283,8 @@ export function registerSessionRoutes(
           const sessionService = createWorkspaceRuntimeSessionService(runtime);
           // The session record must exist (this resolver also normalizes
           // legacy case-variant spellings to the stored id).
+          // セッションの記録が存在しなければならない（このリゾルバーは、旧来の大文字小文字違いの
+          // 表記を保存済みの ID に正規化する役割も持つ）。
           const storageSessionId = await resolveSessionIdForRestore(
             sessionService,
             sessionId,
@@ -4775,6 +5305,8 @@ export function registerSessionRoutes(
           // Pre-read (unlocked) only to locate the worktree and classify the
           // entry; every value that drives a decision is re-read under the
           // ownership lock.
+          // ロック無しの事前読み取りは、ワークツリーの場所を特定しエントリを分類するためだけに行う。
+          // 判断に使う値はすべて所有権ロックを取った後で読み直す。
           const preRead = await readWorktreeSessionStrict(oldSidecarPath);
           if (
             preRead.state === 'missing' ||
@@ -4802,6 +5334,8 @@ export function registerSessionRoutes(
           try {
             // Re-read and re-validate under the lock; a concurrent edit
             // between the pre-read and here must not drive the transfer.
+            // ロック下で読み直して再検証する。事前読み取りからここまでの間の並行編集で
+            // 移譲が左右されてはならない。
             const lockedRead = await readWorktreeSessionStrict(oldSidecarPath);
             if (
               lockedRead.state === 'missing' ||
@@ -4841,10 +5375,14 @@ export function registerSessionRoutes(
               } catch (error) {
                 // A session unknown to the live bridge is dormant, and a
                 // dormant session is quiescent.
+                // ライブの bridge が知らないセッションは休眠中（dormant）で、休眠中のセッションは
+                // 静止している（何も書き込まない）とみなせる。
                 if (error instanceof SessionNotFoundError) return undefined;
                 throw error;
               }
             };
+            // 【補足】旧セッションに resetPending の柵を立て、移譲中の新たな書き込み（プロンプト）を止める。
+            // barrierArmed=true の間は、失敗時にこのリクエストが柵を外す責任を持つ。
             runtime.bridge.setSessionResetPending(sessionId);
             let barrierArmed = true;
             try {
@@ -4858,6 +5396,14 @@ export function registerSessionRoutes(
                 // naming the replacement means the flip committed — finish
                 // the severance and return it. An absent marker only reads
                 // as pre-commit while the replacement is dormant (below).
+                //
+                // 日本語
+                // ── 再開経路（Resume path） ──
+                // このセッションに対する以前の移譲が途中でクラッシュした。マーカーで分類する:
+                // マーカーが旧セッションを指していれば切り替えはコミットされていない — 中断した移譲を
+                // 巻き戻し、同じリクエスト内で新しい置き換えセッションを作り直す。置き換え側を指していれば
+                // 切り替えはコミット済み — 切り離し（severance）を仕上げてそれを返す。マーカーが無い場合は、
+                // 置き換えセッションが休眠中のときに限りコミット前とみなす（後述）。
                 const replacementId = oldSidecar.supersededBy;
                 const newSidecarPath =
                   sessionService.getWorktreeSessionPath(replacementId);
@@ -4877,6 +5423,8 @@ export function registerSessionRoutes(
                 ) {
                   // Active/archived conflict on the replacement session; keep
                   // any existing resetPending fence armed.
+                  // 置き換えセッションが active と archived の両方に存在する衝突。
+                  // 既存の resetPending の柵は立てたままにする。
                   barrierArmed = false;
                   throw new WorktreeResetInvalidStateError(sessionId);
                 }
@@ -4888,6 +5436,8 @@ export function registerSessionRoutes(
                 ) {
                   // Ownership already moved to the replacement session; never
                   // disarm the superseded session's resetPending fence here.
+                  // 所有権は既に置き換えセッションへ移っている。ここで旧セッションの
+                  // resetPending の柵を決して外さない。
                   barrierArmed = false;
                   throw new WorktreeRestoreUnavailableError(
                     'The replacement session has a retained worktree. Use /session/:id/worktree-restore before modifying it.',
@@ -4903,6 +5453,8 @@ export function registerSessionRoutes(
                   // Ownership already moved past the direct replacement (or the
                   // replacement lives in archived state); never disarm the
                   // superseded session's resetPending fence.
+                  // 所有権は直接の置き換えセッションよりさらに先へ移っている（または置き換えが
+                  // archived 状態にある）。旧セッションの resetPending の柵は決して外さない。
                   barrierArmed = false;
                   throw new WorktreeResetInvalidStateError(sessionId);
                 }
@@ -4911,6 +5463,10 @@ export function registerSessionRoutes(
                 // replacement's transcript record: a crash can leave the
                 // linked pair with no record yet, and a retry that refuses on
                 // it never converges.
+                // サイドカーのリンクが一致しているかだけを見る。何がコミットされたかの権威は
+                // マーカーなので、どちらの分岐も置き換えセッションのトランスクリプト記録を参照しては
+                // ならない: クラッシュでリンク済みの組にまだ記録が無い状態が残りうるので、それを理由に
+                // 拒否する再試行は永遠に収束しない。
                 const linksAgree =
                   newRead.state === 'valid' &&
                   newRead.session.supersedes === storageSessionId &&
@@ -4933,6 +5489,9 @@ export function registerSessionRoutes(
                   // non-authoritative, so the destructive rollback is correct
                   // and the fresh transfer below recreates the marker through
                   // the hatch.
+                  // コミット前: マーカーが旧セッションを指していることは、新セッション（S_new）が
+                  // 権威を持たないことの証明なので、破壊的なロールバックで正しい。下の新規移譲が
+                  // ハッチ（専用の書き込み口）経由でマーカーを作り直す。
                   if (!linksAgree) {
                     daemonLog?.warn(
                       'worktree reset resume found inconsistent links',
@@ -4948,6 +5507,12 @@ export function registerSessionRoutes(
                   // before any destructive write instead of dismantling it
                   // and spawning a second writer. A dormant replacement is
                   // the genuine post-crash shape and still rolls back.
+                  // マーカーが無いことはそれだけでは何も証明しない: コミット済みの移譲で、
+                  // git 管理外のマーカーが後で消された場合（タスク内での `git clean -xdf` など）は、
+                  // スーパーバイザーが掃除したコミット前の状態とまったく同じに見える。このデーモン上で
+                  // まだライブの置き換えセッションは、そのコミット済みの所有者なので、それを解体して
+                  // 2 つ目の書き手を起動する代わりに、破壊的な書き込みの前に拒否する。休眠中の
+                  // 置き換えセッションは本当のクラッシュ後の形なので、引き続きロールバックする。
                   if (
                     marker.state === 'missing' &&
                     readSummary(replacementId) !== undefined
@@ -4966,6 +5531,13 @@ export function registerSessionRoutes(
                   // interrupted replacement live inside the checkout, where
                   // the fresh transfer below would spawn a second writer
                   // beside it with nothing on disk naming the survivor.
+                  // サイドカーの書き込みで、再試行が分類に使うリンクを壊す前に、削除を確認する。
+                  // `false` はエラーではなく文書化された結果 — クライアントが接続していたため
+                  // `requireZeroAttaches` で中止された — で、その場合中断された置き換えセッションが
+                  // チェックアウト内で生きたまま残る。そこで下の新規移譲を行うと、生き残りを指す
+                  // 情報がディスク上に何も無いまま、隣に 2 つ目の書き手を起動してしまう。
+                  // 【補足】`const { supersededBy: _drop, ...restoredOld } = oldSidecar;` は
+                  // 分割代入の残余（rest）構文で、supersededBy だけを除いたコピーを作る。
                   const removed = await runWithWorkspaceRuntimeStorage(
                     runtime,
                     () =>
@@ -4987,6 +5559,8 @@ export function registerSessionRoutes(
                   // crash mid-rollback leaves the backward link alone — the
                   // shape a retry refuses for repair — instead of a forward
                   // link nothing scans for.
+                  // 移譲の書き込み順と逆順で元に戻す。ロールバック途中でクラッシュしても、誰も走査
+                  // しない前方リンクではなく、後方リンク（再試行が修復のため拒否する形）だけが残るように。
                   await clearWorktreeSession(newSidecarPath);
                   await writeWorktreeSession(oldSidecarPath, restoredOld);
                   daemonLog?.warn(
@@ -5006,6 +5580,13 @@ export function registerSessionRoutes(
                   // that finishes the severance, exactly as the survivor
                   // branch does, instead of re-admitting a writer to a
                   // checkout the marker has handed to the replacement.
+                  //
+                  // 日本語
+                  // コミット済み: 置き換えセッションが権威ある所有者で、決してロールバックしない。
+                  // 移譲を冪等（idempotent）に仕上げる。マーカーが既に所有権を移しているので、柵の解除は
+                  // もはやこのリクエストの仕事ではない: 以下のどの拒否も、切り離しを仕上げる再試行のために
+                  // 旧エントリの柵を残す（生き残り分岐と同じ）。マーカーが置き換えセッションに渡した
+                  // チェックアウトへ、書き手を再び入れないためである。
                   barrierArmed = false;
                   if (!linksAgree) {
                     daemonLog?.warn(
@@ -5026,6 +5607,9 @@ export function registerSessionRoutes(
                   // resumed replacement too (R9-13): its worktree.baseCommit is
                   // the creation tip T, and T..HEAD would hide the session's own
                   // pre-handoff S..T commits.
+                  // 旧セッションに記録された開始点を、再開した置き換えセッションにも引き継ぐ（R9-13）:
+                  // その worktree.baseCommit は作成時の先端 T であり、T..HEAD ではセッション自身の
+                  // 引き渡し前のコミット S..T が見えなくなってしまう。
                   const supersededSummary = readSummary(sessionId);
                   const priorStart =
                     supersededSummary?.baseCommit ??
@@ -5047,6 +5631,8 @@ export function registerSessionRoutes(
                     // keep the barrier armed on the surviving superseded
                     // entry instead of certifying a severance that did not
                     // happen.
+                    // 新規移譲の切り離し手順が報告するのと同じ保留: 実際には起きていない切り離しを
+                    // 保証する代わりに、生き残った旧エントリの柵を立てたままにする。
                     daemonLog?.warn(
                       'worktree reset left the superseded session live',
                       { sessionId, replacementSessionId: replacementId },
@@ -5083,6 +5669,7 @@ export function registerSessionRoutes(
                   );
                   // Ownership already moved past this superseded session; keep
                   // any existing resetPending fence armed.
+                  // 所有権はこの旧セッションよりさらに先へ移っている。既存の resetPending の柵は立てたままにする。
                   barrierArmed = false;
                   throw new WorktreeResetInvalidStateError(sessionId);
                 }
@@ -5090,6 +5677,8 @@ export function registerSessionRoutes(
 
               // ── Fresh transfer (also the fall-through after a pre-commit
               // rollback) ─────────────────────────────────────────────
+              // ── 新規移譲（コミット前ロールバック後の続きもここ） ──
+              // 【補足】旧セッションがプロンプト処理中または対話待ち（権限確認など）なら 409 で拒否する。
               const oldSummary = readSummary(sessionId);
               if (
                 oldSummary &&
@@ -5113,6 +5702,15 @@ export function registerSessionRoutes(
                 // below is the worktree's creation tip T, and T..HEAD would hide
                 // the session's own S..T work (R9-13). T stays on the worktree
                 // meta for the handoff rewind classification.
+                //
+                // 日本語
+                // 1. 置き換えセッションをルートワークスペースで起動する。thread スコープ・ソース・ワークツリー
+                // メタデータの慣習は新規ワークツリー作成と同じだが、ワークツリー自体は作らない。
+                // ワークツリーメタデータにより Legacy エンジンのままになる。旧セッションに記録された
+                // 開始点を引き継ぎ、置き換えセッションが引き渡し前のコミットを保持できるようにする:
+                // 下の worktree.baseCommit はワークツリー作成時の先端 T で、T..HEAD ではセッション自身の
+                // S..T の作業が見えなくなる（R9-13）。T は引き渡し時の巻き戻し分類のためにワークツリー
+                // メタデータに残す。
                 const priorStart =
                   oldSummary?.baseCommit ??
                   oldSummary?.branch?.baseCommit ??
@@ -5142,6 +5740,7 @@ export function registerSessionRoutes(
                 });
                 spawnedNew = { sessionId: spawned.sessionId };
                 // 2. Relocate into the checkout.
+                // 2. チェックアウト（ワークツリー）へ移動する。
                 const changed = await runtime.bridge.changeSessionCwd(
                   spawned.sessionId,
                   { path: realTarget, allowedRoots: candidateRoots },
@@ -5156,12 +5755,17 @@ export function registerSessionRoutes(
                 // pair for operator repair instead of spawning a second
                 // replacement and stranding the first under a dangling
                 // forward link nothing ever scans for.
+                // 3. まず旧サイドカーに置き換え先を書く: この後方リンクが上の再開分類への唯一の入口
+                // なので、2 回の書き込みの間でクラッシュしても再試行から観測できる — 再試行は不一致の組を
+                // 運用者による修復のため拒否し、2 つ目の置き換えセッションを起動して 1 つ目を、誰も走査しない
+                // 宙ぶらりんの前方リンクの下に置き去りにすることはない。
                 await writeWorktreeSession(oldSidecarPath, {
                   ...effectiveOldSidecar,
                   supersededBy: spawned.sessionId,
                 });
                 oldSupersededWritten = true;
                 // 4. The replacement's sidecar carries the forward link.
+                // 4. 置き換えセッションのサイドカーに前方リンク（supersedes）を書く。
                 const newSidecarPath = sessionService.getWorktreeSessionPath(
                   spawned.sessionId,
                 );
@@ -5183,6 +5787,15 @@ export function registerSessionRoutes(
                 // and let the pre-commit rollback reap the replacement. Do
                 // not test `res.writable` — it is an own data property that
                 // stays `true` after a disconnect, unlike these two.
+                //
+                // 日本語
+                // 呼び出し側がもういない — `fetchWithTimeout` の予算切れで、移譲の途中でソケットが中断される。
+                // bridge が発行した所有者登録を運ぶのは新規移譲の 200 応答だけなので、誰も受け取らない
+                // 引き渡しは、どのクライアントも detach できない登録を残す。しかも下の切り替え以降は
+                // 元に戻せない: ここで拒否し、コミット前ロールバックに置き換えセッションを回収させる。
+                // `res.writable` は判定に使わない — これは自身のデータプロパティで、この 2 つと違い
+                // 切断後も `true` のままである。
+                // 【補足】POST /session では res.writable を使っているが、ここでは別の判定を使う点に注意。
                 if (res.destroyed || res.socket?.writable === false) {
                   throw new Error(
                     'Client disconnected before the worktree ownership flip',
@@ -5191,6 +5804,8 @@ export function registerSessionRoutes(
                 // 5. A prompt admitted in the check-to-arm window and still
                 // winding down aborts the transfer; after the flip it would
                 // write into a checkout whose ownership just moved.
+                // 5. 確認から柵設置までの隙間に受け付けられ、まだ終了処理中のプロンプトがあれば
+                // 移譲を中止する。切り替え後だと、所有権が移ったばかりのチェックアウトへ書き込んでしまう。
                 const windingDown = readSummary(sessionId);
                 if (
                   windingDown &&
@@ -5199,6 +5814,8 @@ export function registerSessionRoutes(
                 ) {
                   throw new WorktreeResetActiveError(sessionId);
                 }
+                // 【補足】ここがコミット点（point of no return）: ワークツリー内のマーカーの所有者を
+                // 旧セッションから置き換えセッションへ切り替える（flip）。
                 const markerBeforeFlip =
                   await readWorktreeSessionMarkerStrict(realTarget);
                 try {
@@ -5213,6 +5830,8 @@ export function registerSessionRoutes(
                   // Bounded typed failure: the core primitive's message can
                   // carry I/O detail; the daemon log gets it, the wire does
                   // not. The rollback below runs before this propagates.
+                  // 上限のある型付き失敗: core のプリミティブのメッセージには I/O の詳細が含まれうるので、
+                  // デーモンログには出すが応答には出さない。この例外が伝播する前に下のロールバックが走る。
                   daemonLog?.warn('worktree marker transfer failed', {
                     sessionId,
                     replacementSessionId: spawned.sessionId,
@@ -5228,6 +5847,10 @@ export function registerSessionRoutes(
                     // the invalid-state 409 whose contract is that this
                     // request changed nothing. A retry resumes the committed
                     // transfer idempotently.
+                    // プリミティブ自身のコミット後処理が失敗したが、マーカーは既に置き換えセッションを
+                    // 指しているので切り替えは起きている: 決して逆向きに補償せず、「このリクエストは何も
+                    // 変えていない」ことを契約とする invalid-state 409 も返さない。再試行すれば
+                    // コミット済みの移譲を冪等に再開できる。
                     markerTransferred = true;
                     barrierArmed = false;
                     throw new Error(
@@ -5243,10 +5866,16 @@ export function registerSessionRoutes(
                 // post-flip tail — has to outlive the request that left it
                 // armed rather than re-admit a writer to a checkout the
                 // marker already handed to the replacement.
+                // 所有権が移ったので、柵の解除はもうこのリクエストの持ち物ではない: 切り離しが完了すれば
+                // 下で明示的に解除し、生き残りの柵 — またはこの切り替え後の処理のどこかでの失敗 — は、
+                // 柵を立てたリクエストより長く残らなければならない。マーカーが既に置き換えセッションに
+                // 渡したチェックアウトへ書き手を再び入れないためである。
                 barrierArmed = false;
                 // 6. Attest the replacement, then bring the superseded
                 // session's runtime view in line with the disk: no worktree
                 // association, no attaches.
+                // 6. 置き換えセッションを証明（ワークツリーを設定）し、その後旧セッションのランタイム上の
+                // 状態をディスクに合わせる: ワークツリーとの関連なし、接続クライアントなし。
                 const newWorktree = {
                   slug: effectiveOldSidecar.slug,
                   path: realTarget,
@@ -5277,6 +5906,14 @@ export function registerSessionRoutes(
                   // killSession is not an option: it turns a close error into
                   // a channel kill, and the replacement was spawned onto that
                   // same workspace-bound bridge.
+                  //
+                  // 日本語
+                  // 子プロセスがバックグラウンド作業を抱えているため、最後の detach によるアイドル close が
+                  // 拒否され、旧セッションは所有権が移ったばかりのチェックアウト内でまだ生きている。
+                  // プロンプトの柵は立てたままにし（そのエントリに残る唯一の柵）、実際には起きていない
+                  // 切り離しを保証する代わりに保留を報告する。killSession への格上げは選択肢にない:
+                  // close のエラーがチャネルの kill に変わり、しかも置き換えセッションは同じ
+                  // ワークスペース束縛の bridge 上で起動されているため。
                   daemonLog?.warn(
                     'worktree reset left the superseded session live',
                     {
@@ -5302,6 +5939,9 @@ export function registerSessionRoutes(
                   // replacement. The superseded redirect heals the caller's
                   // registry on its next selection; never compensate
                   // backwards here.
+                  // 引き返せない地点を越えている: チェックアウトは置き換えセッションのもの。
+                  // 呼び出し側のレジストリは、次の選択時に superseded のリダイレクトで修復される。
+                  // ここで決して逆向きに補償しない。
                   daemonLog?.warn(
                     'worktree reset failed after the ownership flip',
                     {
@@ -5323,6 +5963,13 @@ export function registerSessionRoutes(
                 // survivor with nothing on disk naming it and a retry would
                 // spawn a second writer beside it; keeping the pair makes the
                 // retry take the resume path above and refuse for repair.
+                //
+                // 日本語
+                // コミット前の形へ巻き戻す: 旧セッションが所有権を保持し、再試行は新規移譲から始まる。
+                // 削除を最初に行い、確認しなければならない — `false` はクライアントが接続したことを意味し、
+                // 置き換えセッションはチェックアウト内でまだ生きている。それでもリンクを消すと、その生き残りを
+                // 指す情報がディスクから消え、再試行で隣に 2 つ目の書き手を起動してしまう。リンクの組を
+                // 残しておけば、再試行は上の再開経路に入り、修復のため拒否する。
                 if (spawnedNew) {
                   const orphanSessionId = spawnedNew.sessionId;
                   const removed = await runWithWorkspaceRuntimeStorage(
@@ -5347,6 +5994,8 @@ export function registerSessionRoutes(
                 // mid-rollback leaves the backward link alone — the shape a
                 // retry refuses for repair — instead of a forward link
                 // nothing scans for.
+                // 上の書き込み順と逆順で元に戻す。ロールバック途中でクラッシュしても、誰も走査しない
+                // 前方リンクではなく、後方リンク（再試行が修復のため拒否する形）だけが残るように。
                 if (newSidecarWritten && spawnedNew) {
                   await clearWorktreeSession(
                     sessionService.getWorktreeSessionPath(spawnedNew.sessionId),
@@ -5378,6 +6027,9 @@ export function registerSessionRoutes(
   };
   app.post('/session/:id/worktree-reset', mutate(), worktreeResetHandler);
 
+  // 【補足】POST /session/:id/worktree-restore: 削除（退避）済みのワークツリーを、セッションに保存された
+  // スナップショットから復元し、続けて load（restoreSessionHandler('load')）でセッションを開き直す。
+  // 内部会話ランタイムと SSH ワークスペースでは非対応。セッションが処理中なら 409。
   const worktreeRestoreHandler = async (
     req: Request,
     res: Response,
@@ -5453,6 +6105,7 @@ export function registerSessionRoutes(
           break;
         } catch (error) {
           // An offline retained chat has no live summary to be busy in.
+          // オフラインで保持されているチャットにはライブのサマリーが無く、処理中にはなりえない。
           if (
             !isSessionNotFoundError(error) ||
             (error as SessionNotFoundError).code === 'session_closing'
@@ -5481,6 +6134,9 @@ export function registerSessionRoutes(
         // Cold worktree restore always allocates a fresh child in the
         // subsequent load. Refuse before mutating git/disk while overload
         // admission is closed; already-live sessions remain warm and proceed.
+        // コールドなワークツリー復元は、後続の load で必ず新しい子プロセスを割り当てる。過負荷で
+        // 受付が閉じている間は、git/ディスクを変更する前に拒否する。既にライブのセッションは
+        // ウォーム状態のまま続行する。
         const load = getLoadAdmissionSnapshot?.();
         if (load?.overloaded) {
           throw new SystemOverloadedError(
@@ -5531,6 +6187,12 @@ export function registerSessionRoutes(
   // the checkout, marker owner, and session id all stay; only the branch
   // metadata changes. Serialized against reset/restore by the same
   // worktree-keyed ownership lock.
+  //
+  // 日本語
+  // 「ここでブランチを作成」（Codex と同等の機能）: detached HEAD の管理ワークツリーを、
+  // その場で現在の HEAD に名前付きブランチとして作り直す。セッションの移譲は無い —
+  // チェックアウト・マーカーの所有者・セッション ID はすべてそのままで、変わるのはブランチの
+  // メタデータだけ。リセット/復元とは同じワークツリー単位の所有権ロックで直列化される。
   const worktreeBranchHandler = async (
     req: Request,
     res: Response,
@@ -5595,11 +6257,16 @@ export function registerSessionRoutes(
             // A freshly created session may have no transcript yet (the
             // user branches before the first prompt); the live bridge
             // summary is authoritative for it. Throws when unknown.
+            // 作成直後のセッションにはまだトランスクリプトが無いことがある（ユーザーが最初の
+            // プロンプト前にブランチを作る場合）。その場合はライブ bridge のサマリーが正となる。
+            // 未知のセッションなら例外を投げる。
             runtime.bridge.getSessionSummary(sessionId);
             storageSessionId = sessionId;
           }
           // Same busy gate as worktree-reset: branching reads HEAD and
           // writes a ref, which must not race an in-flight turn.
+          // worktree-reset と同じ「処理中」ゲート: ブランチ作成は HEAD を読み ref を書くので、
+          // 進行中のターンと競合してはならない。
           const branchBusySummary =
             runtime.bridge.getSessionSummary(storageSessionId);
           if (
@@ -5639,6 +6306,8 @@ export function registerSessionRoutes(
           try {
             // Re-read under the lock: a concurrent reset may have moved
             // ownership or branched the checkout since the pre-read.
+            // ロック下で読み直す: 事前読み取り以降に、並行するリセットが所有権を移したり
+            // チェックアウトにブランチを作ったりしているかもしれない。
             const lockedRead = await readWorktreeSessionStrict(sidecarPath);
             if (lockedRead.state !== 'valid') {
               throw new WorktreeResetInvalidStateError(storageSessionId);
@@ -5649,6 +6318,7 @@ export function registerSessionRoutes(
                 'This session has a retained worktree. Use /session/:id/worktree-restore before modifying it.',
               );
             }
+            // 【補足】worktreeBranch が空文字 = detached HEAD のワークツリー。既にブランチがあれば 409。
             if (sidecar.worktreeBranch !== '') {
               res.status(409).json({
                 error: 'Worktree already has a branch',
@@ -5659,6 +6329,8 @@ export function registerSessionRoutes(
             }
             // A superseded sidecar means a reset moved the checkout to a
             // replacement session; the marker must still name this session.
+            // サイドカーが superseded（置き換え済み）なら、リセットでチェックアウトが置き換えセッションへ
+            // 移ったことを意味する。マーカーは依然としてこのセッションを指していなければならない。
             if (sidecar.supersededBy !== undefined) {
               throw new WorktreeResetInvalidStateError(storageSessionId);
             }
@@ -5688,6 +6360,8 @@ export function registerSessionRoutes(
             // Branching the checkout must not drop the session's start
             // commit/base branch: the change overview still scopes its window
             // to them, so carry them onto the live meta and the response.
+            // チェックアウトにブランチを作っても、セッションの開始コミット/元ブランチを失っては
+            // ならない: 変更概要は依然としてそれらで表示範囲を決めるので、ライブのメタデータと応答に引き継ぐ。
             const branchedWorktree = {
               slug: sidecar.slug,
               path: realTarget,
@@ -5721,6 +6395,13 @@ export function registerSessionRoutes(
   // worktree and the local checkout, carrying the work. Design D6 documents
   // the protocol and the v1 limitations (local-clean stands in for occupancy;
   // no crash-window atomic rollback).
+  //
+  // 日本語
+  // 「引き渡し（Hand off）」（Codex と同等の機能）: 同じセッションを、管理ワークツリーとローカルの
+  // チェックアウトの間で作業ごと移動させる。プロトコルと v1 の制限（占有判定の代わりにローカルが
+  // クリーンであることを使う、クラッシュ時の原子的ロールバックは無い）は設計 D6 に記載。
+  // 【補足】ボディの `to` が 'local'（ワークツリー → ローカル）か 'worktree'（ローカル → ワークツリー）。
+  // `name` は任意のブランチ名。
   const worktreeHandoffHandler = async (
     req: Request,
     res: Response,
@@ -5827,12 +6508,19 @@ export function registerSessionRoutes(
             // before arming (superseded sidecar, marker mismatch, ...) must
             // not release a fence another operation (e.g. a refused reset)
             // is still holding.
+            // reset-pending の柵は参照カウントの無い Set: THIS（このリクエスト）が立てた場合にだけ
+            // finally で外す。柵を立てる前に終わる拒否（superseded のサイドカー、マーカー不一致など）が、
+            // 他の操作（例: 拒否されたリセット）がまだ保持している柵を外してはならない。
             let barrierArmed = false;
             // R11-1: the realTarget lock serializes the worktree being LEFT,
             // not the local checkout being mutated. Two handoffs from
             // different worktrees into one checkout hold different realTarget
             // keys, so also lock the local checkout (nested) once its path is
             // known; released in the same finally.
+            // R11-1: realTarget のロックが直列化するのは「離れる側」のワークツリーで、変更される
+            // ローカルのチェックアウトではない。別々のワークツリーから 1 つのチェックアウトへの
+            // 2 つの引き渡しは異なる realTarget キーを持つので、パスが分かった時点でローカルの
+            // チェックアウトも（入れ子で）ロックする。同じ finally で解放する。
             let releaseLocalOwnership: (() => void) | null = null;
             try {
               const lockedRead = await readWorktreeSessionStrict(sidecarPath);
@@ -5842,6 +6530,10 @@ export function registerSessionRoutes(
               const sidecar = lockedRead.session;
               // A superseded sidecar means a reset moved the checkout to a
               // replacement session; the marker must still name this session.
+              // サイドカーが superseded なら、リセットでチェックアウトが置き換えセッションへ移ったことを
+              // 意味する。マーカーは依然としてこのセッションを指していなければならない。
+              // 【注意: 実装との差異】このコメントは直下の worktreeRemoved 判定ではなく、
+              // その次の supersededBy 判定とマーカー確認を説明している（間に worktreeRemoved の判定が挟まっている）。
               if (sidecar.worktreeRemoved !== undefined) {
                 throw new WorktreeRestoreUnavailableError(
                   'This session has a retained worktree. Use /session/:id/worktree-restore before modifying it.',
@@ -5866,6 +6558,13 @@ export function registerSessionRoutes(
               // The reset-pending barrier is the bridge's existing
               // admission fence: sendPrompt, cd, workflow actions and goal
               // control all fail closed on it while it is armed.
+              //
+              // 日本語
+              // 移譲全体の間、プロンプトの受付を柵で止める。下の「処理中」ゲートが見るのは既に
+              // アクティブなプロンプトだけで、引き渡し途中に受け付けられたプロンプトはスナップショット後に
+              // ファイルを書き、最後の編集を失ってしまう（キュー末尾のチェックはキューが空になった後に
+              // 走るので、その割り込みは捕まえられない）。reset-pending の柵は bridge の既存の受付柵で、
+              // 立っている間は sendPrompt・cd・ワークフロー操作・ゴール制御がすべて安全側に失敗する。
               if (
                 runtime.bridge.setSessionResetPending === undefined ||
                 runtime.bridge.clearSessionResetPending === undefined
@@ -5885,12 +6584,17 @@ export function registerSessionRoutes(
               // Serialize on the checkout actually being mutated (R11-1), so
               // the cleanliness/occupancy gates below and the carry/checkout
               // cannot interleave with another handoff into the same tree.
+              // 実際に変更されるチェックアウトで直列化する（R11-1）。これにより、下のクリーン/占有の
+              // ゲートと持ち込み/チェックアウトが、同じツリーへの別の引き渡しと交互に実行されることはない。
               releaseLocalOwnership =
                 await acquireWorktreeOwnershipOp(localCwd);
               const localService = new GitWorktreeService(localCwd);
               // An upgraded checkout may still hold the old daemon-written
               // .qwen/.gitignore; migrate it before the clean gate so the
               // daemon's own residue does not refuse the handoff.
+              // アップグレードされたチェックアウトには、旧デーモンが書いた .qwen/.gitignore が
+              // 残っているかもしれない。クリーンゲートの前に移行し、デーモン自身の残骸のせいで
+              // 引き渡しが拒否されないようにする。
               await localService.migrateLegacyWorktreeGitignore();
               if (await localService.hasWorktreeChanges(localCwd)) {
                 res.status(409).json({
@@ -5906,6 +6610,10 @@ export function registerSessionRoutes(
               // the copy and leave its last edits behind. Same gate as the
               // worktree-reset route; changeSessionCwd re-checks at the
               // queue tail for the race window after this read.
+              // git を変更する前に処理中のセッションを拒否する: 下のスナップショット/ブランチ/
+              // チェックアウトは bridge のプロンプトキュー上では実行されないので、進行中のターンが
+              // コピー後にファイルを書き、最後の編集が取り残されうる。worktree-reset ルートと同じゲート。
+              // この読み取り後の競合の隙間は、changeSessionCwd がキュー末尾で再チェックする。
               const localBusySummary =
                 runtime.bridge.getSessionSummary(storageSessionId);
               if (
@@ -5930,6 +6638,20 @@ export function registerSessionRoutes(
               // occupants of the shared checkout (R9-1). Query the bound
               // workspace, and fail closed when the checkout being moved is
               // not that workspace — its occupants cannot be enumerated.
+              //
+              // 日本語
+              // 他にライブでクライアント接続中の非ワークツリーセッションがローカルのチェックアウトを
+              // 占有していれば拒否する: 下のブランチのチェックアウトは共有 HEAD を動かし（スナップショットは
+              // そのファイルを書き換え）、そのセッションを引き渡されたブランチへ黙って移してしまう。
+              // branch ルートも同じ条件を使う。所有権のキーはワークツリーのパスなので、同じ originalCwd を
+              // 共有する別々のワークツリーの 2 セッションは、このチェックアウトに対して異なるロックを持つ。
+              // ワークツリーセッションは自分の cwd で動くので対象外（引き渡し中のセッション自身も含む）。
+              // listWorkspaceSessions はバインド済みワークスペースについてしか答えない。localCwd が
+              // それと異なるとき（branch ルートのサイドカーで originalCwd がリポジトリのトップなのに、
+              // デーモンがサブディレクトリにバインドされている場合）に localCwd を問い合わせると、黙って []
+              // が返り、まさに共有チェックアウトの占有者が隠れてしまう（R9-1）。バインド済みワークスペースを
+              // 問い合わせ、移動するチェックアウトがそのワークスペースでなければ安全側に失敗する
+              // — 占有者を列挙できないため。
               let boundWorkspaceReal: string;
               try {
                 boundWorkspaceReal = fs.realpathSync(runtime.workspaceCwd);
@@ -5955,6 +6677,15 @@ export function registerSessionRoutes(
               // excluded. Worktree sessions are excluded too (they live in
               // their own checkout, not this shared one). clientCount > 0
               // keeps only sessions with a live attachment.
+              //
+              // 日本語
+              // 方針（6902429921）: 占有ガードが守るのはライブな「人間」の接続 — 引き渡しで HEAD が
+              // 動いてしまう共有チェックアウトを実際に見ている/編集しているユーザー。エージェント
+              // セッション（AGENT_HOST / AGENT ソース種別）はデーモンが起動したサブエージェントの
+              // サブプロセスで、独立したユーザー接続ではない: チェックアウトを見ているユーザーはおらず、
+              // その作業は親セッションのワークツリーのライフサイクルに属するので、意図的に除外する。
+              // ワークツリーセッションも除外（この共有チェックアウトではなく自分のチェックアウトにいる）。
+              // clientCount > 0 でライブな接続のあるセッションだけを残す。
               const occupyingSession = runtime.bridge
                 .listWorkspaceSessions(runtime.workspaceCwd)
                 .find(
@@ -5996,6 +6727,9 @@ export function registerSessionRoutes(
               // the gate compares against); base is the commit the worktree
               // was created at (the promotion test). They differ when a
               // branch worktree was created from a sibling managed worktree.
+              // gateBase は originalCwd のチェックアウト（ゲートが比較するローカル HEAD）を表し、
+              // base はワークツリー作成時のコミット（昇格判定に使う）。ブランチワークツリーが
+              // 兄弟の管理ワークツリーから作られた場合に両者は異なる。
               const gateBase = sidecar.originalHeadCommit;
               const base = sidecar.worktreeBase ?? sidecar.originalHeadCommit;
               // The local checkout may have moved ahead of the recorded
@@ -6007,6 +6741,14 @@ export function registerSessionRoutes(
               // case is re-checked below once we know whether a branch will
               // be checked out — checking out a branch would drop the user's
               // own ahead-of-base commit from the working tree.
+              //
+              // 日本語
+              // ローカルのチェックアウトは記録された base より先に進んでいるかもしれない — エージェントが
+              // ワークツリーで作業している間にローカルでコミットするのは、ワークツリーを使う普通の理由。
+              // 子孫（descendant）であれば、スナップショットのみの経路では調停可能（スナップショットを
+              // 上に適用し、衝突する適用は下で拒否する）。分岐した、または読めない HEAD は終端（拒否）。
+              // 子孫のケースは、ブランチをチェックアウトするかどうかが分かった後で下で再チェックする —
+              // ブランチをチェックアウトすると、ユーザー自身の base より先のコミットが作業ツリーから消えるため。
               let localHead: string | undefined;
               if (gateBase) {
                 localHead = await getHeadCommit(localCwd);
@@ -6027,6 +6769,9 @@ export function registerSessionRoutes(
               // Carry the work before moving the session: branch checkout
               // first, then the tracked dirty snapshot, then the untracked
               // overlay (stash create excludes untracked files).
+              // セッションを動かす前に作業を運ぶ: まずブランチのチェックアウト、次に追跡済みの
+              // 未コミット変更のスナップショット、最後に未追跡ファイルのオーバーレイ
+              // （stash create は未追跡ファイルを含まないため）。
               const info =
                 await wtService.getRegisteredWorktreeBranch(realTarget);
               const head = info?.headCommit ?? '';
@@ -6035,6 +6780,9 @@ export function registerSessionRoutes(
               // have switched branches since the sidecar was written.
               // Checking out the recorded branch would leave the real
               // work behind behind a 200.
+              // サイドカーの記録ではなく、チェックアウトの実際のブランチを信頼する: エージェントは
+              // ワークツリー内で自由に git を実行し、サイドカーが書かれた後にブランチを切り替えたかも
+              // しれない。記録されたブランチをチェックアウトすると、200 を返しつつ実際の作業を置き去りにしてしまう。
               if (!info || info.branch !== sidecar.worktreeBranch) {
                 res.status(409).json({
                   error:
@@ -6048,6 +6796,8 @@ export function registerSessionRoutes(
               // Fail closed when the worktree HEAD or its recorded base
               // cannot be verified: skipping the promotion would report
               // success while the agent's commits stay in the worktree.
+              // ワークツリーの HEAD や記録された base を検証できなければ安全側に失敗する: 昇格を
+              // 飛ばすと、エージェントのコミットがワークツリーに残ったまま成功を報告してしまう。
               if (!branch && (!head || !base)) {
                 res.status(409).json({
                   error:
@@ -6064,6 +6814,13 @@ export function registerSessionRoutes(
               // (no `!branch` short-circuit, R10-1), and the ancestry probe is
               // three-valued so an unreadable/pruned base fails closed instead
               // of being misread as "not behind" and promoted (R11-14).
+              //
+              // 日本語
+              // 昇格（promotion）がエージェントの作業をローカルのチェックアウトへ運ぶのは、ワークツリーの
+              // HEAD が作成時の base を「越えて」進んだ場合だけ。base より後ろ（base の祖先）の HEAD は
+              // ユーザーのクリーンなチェックアウトを巻き戻してしまう。これは記録されたブランチの形にも
+              // 適用される（`!branch` による短絡なし、R10-1）。祖先判定は三値なので、読めない/刈り取られた
+              // base は「後ろではない」と誤読されて昇格されることなく、安全側に失敗する（R11-14）。
               let headBehindBase = false;
               if (head && base && head !== base) {
                 const ancestry = await probeCommitAncestry(
@@ -6086,6 +6843,9 @@ export function registerSessionRoutes(
               // out by the handoff, which would rewind the local checkout —
               // refuse (R10-1). The detached shape instead stays snapshot-only
               // below (R9-4), since its promotion is optional.
+              // 先端が base より後ろにある記録済みブランチは、引き渡しでチェックアウトしなければならず、
+              // それはローカルのチェックアウトを巻き戻す — 拒否する（R10-1）。detached の形は代わりに
+              // 下でスナップショットのみの扱いになる（R9-4）。その昇格は任意だから。
               if (headBehindBase && branch !== '') {
                 res.status(409).json({
                   error:

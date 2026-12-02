@@ -1,3 +1,10 @@
+// 【補足】このファイルの役割: `qwen channel stop` コマンド。2 つのモードがある:
+// 1. --daemon-url 指定時: `qwen serve` デーモンに SDK（DaemonClient.stopChannelWorker()）で停止を依頼する。
+// 2. 指定なし: PID ファイル（pidfile.ts）から単独起動の `qwen channel start` プロセスを特定し、
+//    SIGTERM → 最大 5 秒待つ → だめなら SIGKILL → 最大 2 秒待つ、の順で停止させ、PID ファイルを片付ける。
+// owner='serve' の記録（qwen serve 管理下）はここでは止めず、qwen serve 自体を止めるよう案内する。
+// 安全性: PID 再利用で無関係なプロセスを殺さないよう、procStart トークンで同一プロセスか確認してから送る。
+// commands/channel.ts でサブコマンドとして登録される。
 import type { CommandModule } from 'yargs';
 import { isSameProcess } from '@qwen-code/qwen-code-core';
 import { writeStderrLine, writeStdoutLine } from '../../utils/stdioHelpers.js';
@@ -112,6 +119,8 @@ export const stopCommand: CommandModule<unknown, StopArgs> = {
       }
       return;
     }
+    // 【補足】ここからローカルモード。process.exit() の戻り値型は never（戻らない）なので、
+    // TypeScript は if (!info) ブロックの後では info を非 null として扱う（型の絞り込み）。
     const info = readServiceInfo();
 
     if (!info) {
@@ -128,6 +137,9 @@ export const stopCommand: CommandModule<unknown, StopArgs> = {
 
     writeStdoutLine(`Stopping channel service (PID ${info.pid})...`);
 
+    // 【補足】まず穏当な終了要求（SIGTERM）を送る。送れなかった場合:
+    // - 同じプロセスがまだ生きている → 記録は残してエラー終了（記録を消すと二重起動を招く）。
+    // - もう存在しない → 記録を消して正常終了。
     const outcome = signalService(info.pid, 'SIGTERM', info.procStart);
     if (outcome !== 'sent') {
       // A refusal only proves no signal went out — `signalService` also refuses
@@ -148,6 +160,7 @@ export const stopCommand: CommandModule<unknown, StopArgs> = {
       process.exit(0);
     }
 
+    // 【補足】200ms 間隔で最大 5 秒、終了を待つ。終わらなければ強制終了（SIGKILL、プロセス側で捕捉できない）。
     const exited = await waitForExit(info.pid, 5000, 200, info.procStart);
 
     if (exited) {

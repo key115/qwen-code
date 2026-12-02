@@ -4,23 +4,32 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: /doctor コマンド（ui/commands/doctorCommand.ts）の診断結果
+// （履歴アイテム type 'doctor'）を枠付きのレポートとして描画する Ink コンポーネント。
+// - components/HistoryItemDisplay.tsx から checks（各診断項目）と summary（pass/warn/fail 件数）を受け取る。
+// - 診断項目をカテゴリごとにまとめ、状態アイコン（✓ / ⚠ / ✗）・項目名・メッセージ・詳細を表示し、最後に件数集計を出す。
 import type React from 'react';
 import { Box, Text } from 'ink';
 import { theme } from '../../semantic-colors.js';
 import type { DoctorCheckResult, DoctorCheckStatus } from '../../types.js';
 import { t } from '../../../i18n/index.js';
 
+// 【補足】width は省略可能。HistoryItemDisplay から端末幅に応じた枠幅が渡される。
 interface DoctorReportProps {
   checks: DoctorCheckResult[];
   summary: { pass: number; warn: number; fail: number };
   width?: number;
 }
 
+// 【補足】Record<K, V> は「キー K の全値に対して V を持つオブジェクト」型。DoctorCheckStatus の
+// 全ステータスにアイコンを定義しないとコンパイルエラーになるため、定義漏れを防げる（Java の EnumMap に近い）。
 const STATUS_ICONS: Record<DoctorCheckStatus, string> = {
-  pass: '\u2713', // checkmark
-  warn: '\u26A0', // warning triangle
-  fail: '\u2717', // X mark
+  pass: '\u2713', // checkmark （チェックマーク）
+  warn: '\u26A0', // warning triangle （警告の三角形）
+  fail: '\u2717', // X mark （× 印）
 };
+
+// 【補足】診断ステータスに対応するテーマ色を返す（pass=成功色、warn=警告色、fail=エラー色）。
 
 function getStatusColor(status: DoctorCheckStatus): string {
   switch (status) {
@@ -37,6 +46,10 @@ function getStatusColor(status: DoctorCheckStatus): string {
 
 /**
  * Group checks by category, preserving insertion order.
+ *
+ * 日本語
+ * 診断項目をカテゴリごとにグループ化する。挿入順（最初に出現した順）は保持される。
+ * 【補足】JavaScript の Map はキーの挿入順を保証する（Java の LinkedHashMap に相当）。
  */
 function groupByCategory(
   checks: DoctorCheckResult[],
@@ -62,6 +75,7 @@ export const DoctorReport: React.FC<DoctorReportProps> = ({
   const categoryEntries = Array.from(groups.entries());
 
   // Compute the widest check name so the message column aligns consistently.
+  // メッセージ列の位置を揃えるため、最も長い項目名から列幅を計算する（最小 20 文字）。
   const nameColWidth = Math.max(20, ...checks.map((c) => c.name.length + 2));
 
   return (

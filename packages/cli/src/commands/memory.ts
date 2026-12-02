@@ -3,6 +3,14 @@
  * Copyright 2026 Qwen Team
  * SPDX-License-Identifier: Apache-2.0
  */
+// 【補足】このファイルの役割: `qwen memory import codex` サブコマンドの定義。
+// Codex（別の AI コーディングツール）のメモリーファイルを読み込み、Qwen Code のメモリーへ取り込む。
+// - 既定はプレビューのみ（モデル呼び出し・書き込みなし）。--json で機械可読な一覧を出す。
+// - --apply --selection <JSON ファイル> --idempotency-key <key> を指定したときだけ、LLM による統合と書き込みを行う。
+// - 読み込み・プレビューは packages/cli/src/memory-import/source.ts、実行は
+//   packages/cli/src/memory-import/local.ts（--apply 時のみ動的 import）と service.ts が担う。
+// - packages/cli/src/commands/register-top-level-commands.ts と packages/cli/src/cli.ts の
+//   runMemoryFastPath() から登録される。
 import { commandMetadata } from './command-metadata.js';
 import type { Argv, CommandModule } from 'yargs';
 import { homedir } from 'node:os';
@@ -18,6 +26,9 @@ import { ignoreBrokenPipe } from '../utils/stdioHelpers.js';
 // このコマンドは結果を標準出力に書く。
 // 非同期の書き込みを待たずに終了するとパイプ経由の出力が途切れる。
 // 読み手が先に閉じた場合（EPIPE）は、すでに確定したインポートを失敗扱いしないよう、書き込みの失敗をそのまま完了として扱う。
+// 【補足】process.stdout.write のコールバック版を Promise で包み、await で書き込み完了を待てるようにしている。
+// コールバックの error が EPIPE（読み手がパイプを閉じた）以外なら reject、それ以外は resolve。
+// `(error as NodeJS.ErrnoException).code` は Node.js のシステムエラーのエラーコード参照（型アサーション）。
 const writeStdoutLineFlushed = (message: string): Promise<void> =>
   new Promise((resolve, reject) =>
     process.stdout.write(
@@ -29,6 +40,9 @@ const writeStdoutLineFlushed = (message: string): Promise<void> =>
     ),
   );
 
+// 【補足】トップレベルの `qwen memory` コマンド。command/describe は commandMetadata.memory からスプレッドで取り込み、
+// builder 内で `import codex` サブコマンドを 1 つだけ登録する。親の handler は空（demandCommand(1) で
+// サブコマンド必須にしているため呼ばれない）。
 export const memoryCommand: CommandModule = {
   ...commandMetadata.memory,
   builder: (argv: Argv) =>
@@ -74,6 +88,13 @@ export const memoryCommand: CommandModule = {
               describe: 'Retry unfinished items of this submitted batch',
             })
             .strict(),
+        // 【補足】ハンドラーの流れ:
+        //   1. オプションの組み合わせ検証（--apply と --dry-run の併用禁止、bare/safe モードでの --apply 禁止など）
+        //   2. 読み込み元ディレクトリの決定（--source > $CODEX_HOME/memories > ~/.codex/memories）
+        //   3. ソースを読み込みプレビューを作る
+        //   4. --apply が無ければプレビュー（テキストまたは JSON）を出力して終了
+        //   5. --apply なら選択ファイルを検証・読み込み、MemoryImportService に submit → (retry) → idle で完了待ち
+        //   6. 完了以外・衝突（conflict）ありなら process.exitCode = 1（即時終了せず、出力のフラッシュを待つ）
         handler: async (args) => {
           ignoreBrokenPipe();
           if (args['apply'] && args['dry-run'])
@@ -133,12 +154,16 @@ export const memoryCommand: CommandModule = {
             throw new Error(
               '--apply requires --selection and --idempotency-key.',
             );
+          // 【補足】lstat はシンボリックリンクを辿らずに情報を取る（stat は辿る）。リンクや巨大ファイル（512KiB 超）、
+          // 通常ファイル以外を拒否して、意図しないファイルの読み込みやメモリ消費を防ぐ安全策。
           const stat = await fs.lstat(args['selection']);
           if (!stat.isFile() || stat.isSymbolicLink() || stat.size > 512 * 1024)
             throw new Error('Selection must be a bounded regular JSON file.');
           const selection: unknown = JSON.parse(
             await fs.readFile(args['selection'], 'utf8'),
           );
+          // 【補足】動的 import()。認証・モデル初期化を伴う重いモジュールを --apply 時だけ読み込み、プレビューを軽く保つ。
+          // idempotency-key は同じ選択の二重実行を防ぐための呼び出し側キーで、retry は未完了項目だけを再実行する。
           const { createLocalMemoryImportService } = await import(
             '../memory-import/local.js'
           );

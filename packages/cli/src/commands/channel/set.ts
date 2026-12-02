@@ -4,6 +4,11 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: `qwen channel set <names..>` コマンド。稼働中の `qwen serve` デーモンに対し、
+// どのチャネルを動かすか（チャネル名の一覧、または "all"）を設定する。
+// - SDK の DaemonClient.setChannelWorkerSelection() 経由で PUT /workspace/channel を呼ぶ。
+// - 構成は reload.ts とほぼ同じ（URL/トークンの解決、SDK の動的 import、結果表示、exit コード）。
+// - commands/channel.ts でサブコマンドとして登録される。
 import type { CommandModule } from 'yargs';
 import { writeStderrLine, writeStdoutLine } from '../../utils/stdioHelpers.js';
 import {
@@ -20,6 +25,8 @@ import {
 
 const DEFAULT_DAEMON_URL = 'http://127.0.0.1:4170';
 
+// 【補足】SDK の戻り値型のうち、このコマンドが使う部分だけを構造的に定義した型（reload.ts と同じ方針）。
+// changed: 選択が変わったか、replaced: ワーカーを置き換えたか、partial: 一部のワークスペースだけ適用されたか【推測】。
 interface ChannelSetResultLike {
   changed: boolean;
   replaced: boolean;
@@ -38,6 +45,7 @@ interface ChannelSetResultLike {
 }
 
 interface DaemonClientLike {
+  // 【補足】selection は判別可能なユニオン型（discriminated union）。mode の値でどちらの形かを区別する。
   setChannelWorkerSelection(
     selection: { mode: 'all' } | { mode: 'names'; names: string[] },
     opts?: { timeoutMs?: number },
@@ -82,6 +90,9 @@ export const setCommand: CommandModule<unknown, SetArgs> = {
         description: 'Request timeout in milliseconds',
       }),
   handler: async (argv) => {
+    // 【補足】名前の前後空白を除き、Set で重複排除して配列に戻し、空文字を除外する。
+    // "all" は単独指定のときだけ有効（"all" と他の名前の混在はエラー）。
+    // process.exit() の後の return は、テストで exit をモックした場合に処理を続けないためのもの【推測】。
     const names = [
       ...new Set((argv.names ?? []).map((name) => name.trim())),
     ].filter(Boolean);
@@ -123,6 +134,8 @@ export const setCommand: CommandModule<unknown, SetArgs> = {
         selection,
         argv.timeout !== undefined ? { timeoutMs: argv.timeout } : undefined,
       );
+      // 【補足】結果を「ワークスペースのパス:チャネル,…」を ; で連結した 1 行にまとめ、
+      // 続けてワーカーごとのチャネル起動失敗を出力する。
       const workers = result.state.workers
         .map(
           (worker) =>

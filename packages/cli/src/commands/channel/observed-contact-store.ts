@@ -1,3 +1,9 @@
+// 【補足】このファイルの役割: チャネル（外部チャット）で「観測した連絡先」（発言したユーザー、
+// そのグループ・トピック）を JSON ファイルに記録し、最近観測したものを一覧にするストア。
+// - 書き込み: daemon-worker.ts が ObservedChannelContactStore を作り、チャネルがメッセージを受信するたびに observe() する。
+// - 読み出し: daemon-worker.ts と serve/routes/workspace-channel-observed-contacts.ts（HTTP ルート）が list() を呼ぶ。
+// - 保存形式: { version: 1, observations: [...] }。最大 500 件・最長 365 日で古いものから捨てる。
+// - 安全性: 読み込み時に形式を厳格に検証し、壊れていれば例外。書き込みは原子的（atomic）かつ権限 0600。
 import { chmodSync, existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 import type {
@@ -10,6 +16,7 @@ import type {
 } from '@qwen-code/channel-base';
 import { atomicWriteFileSync } from '@qwen-code/qwen-code-core';
 
+// 【補足】ファイル形式のバージョン、保持件数の上限、各文字列の最大長、鮮度の上限（365 日を秒で表したもの）。
 const REGISTRY_VERSION = 1;
 const MAX_OBSERVATIONS = 500;
 const MAX_CHANNEL_NAME_LENGTH = 256;
@@ -17,6 +24,8 @@ const MAX_LABEL_LENGTH = 256;
 const MAX_ID_LENGTH = 4096;
 export const OBSERVED_CONTACT_MAX_FRESH_WITHIN_SECONDS = 365 * 24 * 60 * 60;
 
+// 【補足】ファイルに保存する 1 件の観測。group/topic は任意で、topic があるなら group も必須
+// （トピックはグループ内のスレッドを表す）。lastObservedAt は ISO 8601 形式の日時文字列。
 interface PersistedObservedContact {
   channelName: string;
   user: ObservedChannelIdentity;
@@ -39,6 +48,8 @@ interface ListObservedContactsOptions {
   freshWithinSeconds: number;
 }
 
+// 【補足】list() で集計中だけ使う作業用の型。ユーザー/トピックの重複排除用に Map を持たせ、
+// 最後に配列（users/topics）へ変換して返す。
 interface MutableObservedGroup extends ObservedChannelGroup {
   userMap: Map<string, ObservedChannelRelatedContact>;
   topicMap: Map<string, MutableObservedTopic>;
@@ -48,6 +59,7 @@ interface MutableObservedTopic extends ObservedChannelTopic {
   userMap: Map<string, ObservedChannelRelatedContact>;
 }
 
+// 【補足】now をオプションで差し替えられるのはテストで時刻を固定するため（依存性注入、DI）。
 export class ObservedChannelContactStore {
   private readonly now: () => Date;
   private readonly maxObservations: number;
@@ -60,6 +72,11 @@ export class ObservedChannelContactStore {
     this.maxObservations = options.maxObservations ?? MAX_OBSERVATIONS;
   }
 
+  // 【補足】観測を 1 件記録する。処理の流れ:
+  // 1. 入力検証（不正なら例外）とラベルの切り詰め。
+  // 2. 既存の観測を読み込み、365 日より古いものと同じキー（チャネル + ユーザー + グループ + トピック）のものを除外。
+  // 3. 新しい観測を追加し、新しい順に並べて上限件数で切り、ファイルへ保存（読み込み→書き換え→保存の全体置換）。
+  // ...(cond ? { group } : {}) は条件付きでプロパティを足すイディオム（undefined のキーを作らない）。
   observe(
     channelName: string,
     observation: ObservedChannelContactObservation,
@@ -92,6 +109,10 @@ export class ObservedChannelContactStore {
     this.persist(observations);
   }
 
+  // 【補足】freshWithinSeconds 秒以内に観測された連絡先を「グラフ」形式で返す。
+  // - グループに属さない観測（DM 等）→ users に直接並べる。
+  // - グループ内の観測 → groups[].users と groups[].topics[].users に階層化する。
+  // 新しい順に処理し「まだ無ければ追加」するので、各要素の lastObservedAt は最新の観測日時になる。
   list(options: ListObservedContactsOptions): ObservedChannelContactGraph {
     const { freshWithinSeconds } = options;
     if (
@@ -190,6 +211,8 @@ export class ObservedChannelContactStore {
     };
   }
 
+  // 【補足】ファイルが無ければ空配列。壊れた JSON、未知のバージョン、件数超過、重複キーは
+  // すべて例外にする（黙って修復しない）。ファイルが改ざんされた場合に気付けるようにする設計【推測】。
   private readObservations(): PersistedObservedContact[] {
     if (!existsSync(this.filePath)) return [];
 
@@ -289,6 +312,8 @@ export class ObservedChannelContactStore {
     }
   }
 
+  // 【補足】observe() 側ではラベルを MAX_ID_LENGTH まで受け付け、normalizeIdentity() で
+  // MAX_LABEL_LENGTH に切り詰めてから保存する（読み込み時の parseIdentity() は MAX_LABEL_LENGTH で検証）。
   private isIdentity(value: ObservedChannelIdentity): boolean {
     return (
       this.isBoundedString(value.id, MAX_ID_LENGTH) &&
@@ -305,6 +330,8 @@ export class ObservedChannelContactStore {
     };
   }
 
+  // 【補足】for...of は文字列をコードポイント単位で回すので、サロゲートペア（絵文字等）を途中で切らない。
+  // 長さの判定は UTF-16 コード単位（length）で行う。
   private truncateLabel(value: string): string {
     let result = '';
     for (const character of value) {
@@ -314,6 +341,8 @@ export class ObservedChannelContactStore {
     return result;
   }
 
+  // 【補足】複合キーを JSON 配列の文字列にする。区切り文字を使った連結と違い、ID に区切り文字が
+  // 含まれていても衝突しない。
   private observationKey(observation: PersistedObservedContact): string {
     return JSON.stringify([
       observation.channelName,
@@ -327,6 +356,9 @@ export class ObservedChannelContactStore {
     return JSON.stringify([channelName, id]);
   }
 
+  // 【補足】保存処理。ディレクトリを 0700、ファイルを 0600（所有者のみ読み書き）にする。
+  // atomicWriteFileSync（packages/core）は一時ファイルに書いてからリネームするので、途中で落ちても
+  // 壊れたファイルが残らない。noFollow はシンボリックリンク経由の書き込み（リンク攻撃）を防ぐ指定【推測】。
   private persist(observations: PersistedObservedContact[]): void {
     const dir = dirname(this.filePath);
     mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -348,12 +380,15 @@ export class ObservedChannelContactStore {
     });
   }
 
+  // 【補足】戻り値型 `value is string` は型ガード。true を返した後の呼び出し元では value が string として扱える。
   private isBoundedString(value: unknown, maxLength: number): value is string {
     return (
       typeof value === 'string' && value.length > 0 && value.length <= maxLength
     );
   }
 
+  // 【補足】toISOString() で往復させて同じ文字列に戻るか確認し、正規の ISO 形式
+  // （例: 2026-01-01T00:00:00.000Z）だけを受け付ける。文字列比較による並べ替えが正しく働く前提にもなる。
   private isCanonicalTimestamp(value: string): boolean {
     const timestamp = Date.parse(value);
     return (

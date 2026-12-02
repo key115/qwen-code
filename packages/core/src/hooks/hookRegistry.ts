@@ -13,8 +13,22 @@ import {
 import { createDebugLogger } from '../utils/debugLogger.js';
 import { stripAnsiAndControl } from '../utils/textUtils.js';
 
+// 【補足】このファイルの役割: 各設定ソース（System / User / Project / 拡張機能 / サブエージェント）
+// に書かれたフック定義を読み込み、検証し、1 本のエントリー一覧（HookRegistryEntry[]）として保持する
+// 「フックの登録簿」。
+// - packages/core/src/hooks/hookSystem.ts の HookSystem が生成・初期化（initialize）・再読み込み
+//   （reloadConfiguredHooks）・有効/無効切り替え（setHookEnabled）を行う。
+// - hookPlanner.ts の HookPlanner が getHooksForEvent() でイベントごとのエントリーを取り出す。
+// - packages/core/src/subagents/subagent-manager.ts がサブエージェント起動時に addAgentHooks() で
+//   一時的なフックを追加し、終了時に返り値の解除関数で取り除く。
+// - 不正な定義は例外にせず警告（feedbackEmitter 経由で UI へ）を出してスキップする方針。
+// - hooks-listing.ts は hookRegistryIdentity() / hasUnsupportedCommandHookArgs() を共有し、
+//   設定ファイルから直接作る一覧表示とレジストリの判定を一致させている。
+
 const debugLogger = createDebugLogger('HOOK_REGISTRY');
 
+// 【補足】command 型フックに `args`（Claude Code 互換の引数配列）が指定されているかを判定する。
+// Qwen Code は未対応なので、空配列以外の args を持つ定義は validateHookConfig でスキップされる。
 export function hasUnsupportedCommandHookArgs(
   config: Record<string, unknown>,
 ): boolean {
@@ -32,6 +46,12 @@ export function hasUnsupportedCommandHookArgs(
  * otherwise its full command, URL, function id or prompt. Exported so a
  * listing read straight from settings collapses the same entries the registry
  * would.
+ *
+ * 日本語
+ * 同一ソース・イベント・matcher・`sequential` 設定の中で、重複フックを見分けるために
+ * レジストリが使う識別子。名前（name）があればそれを、無ければ command 全文・URL・
+ * function の id・prompt を使う。設定ファイルから直接読んだ一覧（hooks-listing.ts）でも
+ * レジストリと同じエントリーをまとめられるように export している。
  */
 export function hookRegistryIdentity(config: HookConfig): string {
   if (config.name) return config.name;
@@ -48,6 +68,11 @@ export function hookRegistryIdentity(config: HookConfig): string {
 
 /**
  * Extension with hooks support
+ * （フックをサポートする拡張機能）
+ *
+ * 【補足】`{ [K in HookEventName]?: HookDefinition[] }` はマップ型（mapped type）。
+ * HookEventName の各値をキーに持つ省略可能プロパティのオブジェクト型で、
+ * Java の `Map<HookEventName, List<HookDefinition>>` に近いがキーが型レベルで制限される。
  */
 export interface ExtensionWithHooks {
   isActive: boolean;
@@ -57,6 +82,13 @@ export interface ExtensionWithHooks {
 /**
  * Configuration interface for HookRegistry
  * This abstracts the Config dependency to make the registry more flexible
+ *
+ * 日本語
+ * HookRegistry 用の設定インターフェース。
+ * Config への依存を抽象化し、レジストリを柔軟に（テストしやすく）している。
+ *
+ * 【補足】実運用では packages/core/src/config/config.ts の Config インスタンスがそのまま渡される
+ * （TypeScript は構造的型付けなので、implements 宣言が無くてもメソッドが揃っていれば適合する）。
  */
 export interface HookRegistryConfig {
   getProjectRoot(): string;
@@ -69,6 +101,9 @@ export interface HookRegistryConfig {
 
 /**
  * Feedback emitter interface for warning/info messages
+ * （警告/情報メッセージを通知するためのインターフェース）
+ *
+ * 【補足】hookSystem.ts では警告を configWarnings に溜め、後でユーザーに表示する実装が渡される。
  */
 export interface FeedbackEmitter {
   emitFeedback(type: 'warning' | 'info' | 'error', message: string): void;
@@ -76,6 +111,10 @@ export interface FeedbackEmitter {
 
 /**
  * Hook registry entry with source information
+ * （出所（ソース）情報付きのフックレジストリエントリー）
+ *
+ * 【補足】設定ファイル上の 1 つの HookDefinition（matcher + hooks 配列）は、hooks 配列の要素ごとに
+ * 1 エントリーへ展開される。matcher / sequential は定義側の値を各エントリーにコピーしたもの。
  */
 export interface HookRegistryEntry {
   config: HookConfig;
@@ -89,12 +128,22 @@ export interface HookRegistryEntry {
    * subagent (via {@link HookRegistry.addAgentHooks}). Used by the matching
    * unregister callback to remove the entries when the subagent ends. Plain
    * (session/user/project/extension) entries leave this undefined.
+   *
+   * 日本語
+   * 特定のサブエージェントが実行時に（{@link HookRegistry.addAgentHooks} 経由で）追加した
+   * 一時的なエントリーの識別子。サブエージェント終了時に、対応する登録解除コールバックが
+   * これを使ってエントリーを取り除く。通常の（session/user/project/extension）エントリーでは undefined。
    */
   agentScope?: string;
+  // 【補足】agentScope 付きエントリーを登録したセッション/エージェント。HookPlanner はこれが
+  // 発火元と一致するときだけそのエントリーを実行対象にする（他のサブエージェントへの漏れ防止）。
   owner?: Readonly<{ sessionId: string; agentId: string }>;
+  // 【補足】エージェント定義の出所が今も信頼されているかを返す関数。プロジェクトレベルの
+  // エージェントではフォルダー信頼（folder trust）状態を毎回確認し、信頼が外れたら実行しない。
   isSourceTrusted?: () => boolean;
 }
 
+// 【補足】addAgentHooks() に渡す登録情報（所有者と、出所の信頼判定関数）。
 export interface AgentHookRegistration {
   owner: Readonly<{ sessionId: string; agentId: string }>;
   isSourceTrusted?: () => boolean;
@@ -102,6 +151,7 @@ export interface AgentHookRegistration {
 
 /**
  * Hook registry that loads and validates hook definitions from multiple sources
+ * （複数のソースからフック定義を読み込み、検証するフックレジストリ）
  */
 export class HookRegistry {
   private readonly config: HookRegistryConfig;
@@ -115,6 +165,10 @@ export class HookRegistry {
 
   /**
    * Initialize the registry by processing hooks from config
+   * （設定のフックを処理してレジストリを初期化する）
+   *
+   * 【補足】既存エントリー（サブエージェントのものも含む）をすべて捨てて作り直す。
+   * async だが内部は同期処理のみ。呼び出し元は hookSystem.ts の HookSystem.initialize()。
    */
   async initialize(): Promise<void> {
     this.entries = [];
@@ -125,6 +179,11 @@ export class HookRegistry {
     );
   }
 
+  // 【補足】設定変更後にフックを読み直す（hookSystem.ts から呼ばれる）。initialize() との違い:
+  // 1. 実行中サブエージェントの一時エントリー（agentScope 付き）は残す。
+  // 2. ユーザーが切り替えた enabled 状態を、getHookStateKey() のキーで新エントリーへ引き継ぐ。
+  //    引き継げなかった「無効化済み」フックは警告ログを出す（名前変更などで再度有効になりうるため）。
+  // 3. 途中で例外が起きたら元のエントリー一覧に戻す（ロールバック）ので、中途半端な状態が残らない。
   async reloadConfiguredHooks(): Promise<void> {
     const previousEntries = this.entries;
     const enabledSnapshot = new Map(
@@ -171,6 +230,10 @@ export class HookRegistry {
 
   /**
    * Get all hook entries for a specific event
+   * （特定イベントのフックエントリーをすべて取得する）
+   *
+   * 【補足】無効化（enabled=false）されたものは除外し、ソース優先度順（getSourcePriority）に並べ替える。
+   * filter が新しい配列を返すので、sort しても内部の entries は変わらない。
    */
   getHooksForEvent(eventName: HookEventName): HookRegistryEntry[] {
     return this.entries
@@ -183,6 +246,7 @@ export class HookRegistry {
 
   /**
    * Get all registered hooks
+   * （登録済みの全フックを取得する。配列はコピーだが要素オブジェクトは共有される）
    */
   getAllHooks(): HookRegistryEntry[] {
     return [...this.entries];
@@ -198,6 +262,19 @@ export class HookRegistry {
    * entry is logged and dropped instead of breaking the spawn. Returns an
    * unregister callback that removes exactly the entries added by this call;
    * the caller is responsible for invoking it when the subagent finishes.
+   *
+   * 日本語
+   * 特定のサブエージェントにスコープされた一時的なフックエントリーを追加する。
+   * `SubagentManager`（packages/core/src/subagents/subagent-manager.ts）が、宣言的エージェント定義の
+   * frontmatter にある `hooks` フィールドを、サブエージェント起動時に稼働中のレジストリへ接続するのに使う。
+   *
+   * フックは session/user/project のフックと同じ定義単位の検証パイプライン（`processHookDefinition`）を
+   * 通るので、不正なエントリーは起動を壊さずにログを出して捨てられる。この呼び出しで追加した
+   * エントリーだけを取り除く登録解除コールバックを返す。サブエージェント終了時にそれを呼ぶのは呼び出し側の責任。
+   *
+   * 【補足】agentScope は呼び出し側で `agent:<名前>:<UUID>` のように一意に作られるため、
+   * 同名エージェントが並行実行されてもエントリーが混ざらない。ソースは Session 扱いで登録される。
+   * 登録途中で例外が出た場合は splice で追加分を巻き戻してから再送出する。
    */
   addAgentHooks(
     hooks: { [K in HookEventName]?: HookDefinition[] },
@@ -221,6 +298,8 @@ export class HookRegistry {
     debugLogger.debug(
       `Registered ${addedCount} ephemeral hook entries for agent scope "${agentScope}"`,
     );
+    // 【補足】返す解除関数はクロージャーで agentScope を捕捉している。agentScope 一致で消すので、
+    // 2 回呼んでも 2 回目は何も消えず、冪等（idempotent）に動く。
     return () => {
       const sizeBefore = this.entries.length;
       this.entries = this.entries.filter(
@@ -237,6 +316,11 @@ export class HookRegistry {
 
   /**
    * Enable or disable a specific hook
+   * （特定のフックを有効化/無効化する）
+   *
+   * 【補足】name フィールドを持つフックだけが対象。同名のエントリーは（ソースやイベントを問わず）
+   * すべて切り替わる。filter の中で entry.enabled を書き換える副作用付きの書き方で、
+   * 戻り値の配列は「更新した件数」を数えるためだけに使っている。
    */
   setHookEnabled(hookName: string, enabled: boolean): void {
     const updated = this.entries.filter((entry) => {
@@ -266,6 +350,10 @@ export class HookRegistry {
   /**
    * Get a stable unique identity for duplicate detection.
    * Uses full values (not truncated) to ensure accurate duplicate detection.
+   *
+   * 日本語
+   * 重複検出用の安定した一意な識別子を取得する。
+   * 正確に重複を検出するため、（切り詰めない）完全な値を使う。
    */
   private getHookIdentity(
     entry: HookRegistryEntry | { config: HookConfig },
@@ -275,12 +363,14 @@ export class HookRegistry {
 
   /**
    * Get hook name for display purposes (may be truncated for readability).
+   * （表示用のフック名を取得する。読みやすさのため切り詰めることがある）
    */
   private getHookName(
     entry: HookRegistryEntry | { config: HookConfig },
   ): string {
     const identity = this.getHookIdentity(entry);
     // Truncate prompt identities for display
+    // 表示用に prompt 由来の識別子を切り詰める（プロンプト全文は長くなりがちなため 30 文字まで）
     const config = entry.config;
     if (!config.name && config.type === 'prompt') {
       return identity.length > 30 ? identity.slice(0, 30) + '...' : identity;
@@ -288,6 +378,10 @@ export class HookRegistry {
     return identity;
   }
 
+  // 【補足】reloadConfiguredHooks() で enabled 状態を引き継ぐためのキー。
+  // 複数の値を配列にして JSON.stringify することで、区切り文字の衝突が起きない複合キーを作っている
+  // （Java ならレコード型を Map のキーにするのに相当）。名前の無いフックは name が null になるため、
+  // 同じイベント/ソース/matcher の無名フック同士は区別できない点に注意。
   private getHookStateKey(entry: HookRegistryEntry): string {
     return JSON.stringify([
       entry.eventName,
@@ -301,18 +395,25 @@ export class HookRegistry {
 
   /**
    * Process hooks from the config that was already loaded by the CLI
+   * （CLI が読み込み済みの設定からフックを処理する）
    */
   private processHooksFromConfig(): void {
     // System hooks, from the System and SystemDefaults settings files. Like
     // user hooks they load regardless of folder trust. Registration order does
     // not decide execution order: getHooksForEvent sorts by source priority
     // (Project, User, System, Extensions).
+    //
+    // 日本語
+    // System および SystemDefaults の設定ファイルから来るシステムフック。ユーザーフックと同様、
+    // フォルダー信頼（folder trust）に関係なく読み込む。登録順は実行順を決めない。
+    // getHooksForEvent がソース優先度（Project, User, System, Extensions）で並べ替える。
     const systemHooks = this.config.getSystemHooks();
     if (systemHooks) {
       this.processHooksConfiguration(systemHooks, HooksConfigSource.System);
     }
 
     // Load user hooks (always available, regardless of folder trust)
+    // ユーザーフックを読み込む（フォルダー信頼に関係なく常に利用可能）
     const userHooks = this.config.getUserHooks();
     if (userHooks) {
       this.processHooksConfiguration(userHooks, HooksConfigSource.User);
@@ -320,12 +421,16 @@ export class HookRegistry {
 
     // Load project hooks (only in explicitly trusted folders)
     // The config.getProjectHooks() already checks trust status internally
+    // プロジェクトフックを読み込む（明示的に信頼されたフォルダーでのみ）。
+    // config.getProjectHooks() が内部で信頼状態をすでに確認している。
+    // 【補足】リポジトリに置かれた設定で任意コマンドが実行されるのを防ぐセキュリティ上の制約。
     const projectHooks = this.config.getProjectHooks();
     if (projectHooks) {
       this.processHooksConfiguration(projectHooks, HooksConfigSource.Project);
     }
 
     // Extension hooks are always loaded
+    // 拡張機能のフックは常に読み込む（ただし isActive な拡張機能のみ）
     const extensions = this.config.getExtensions() || [];
     for (const [index, extension] of extensions.entries()) {
       if (extension.isActive && extension.hooks) {
@@ -340,6 +445,12 @@ export class HookRegistry {
 
   /**
    * Process hooks configuration and add entries
+   * （フック設定を処理してエントリーを追加する）
+   *
+   * 【補足】第 3 引数はデフォルト値付きの分割代入（destructuring）。sourceLabel のデフォルトは
+   * 同じ関数の引数 source を参照しており、警告メッセージで「どの設定由来か」を示すのに使う。
+   * 設定オブジェクトのキーのうち、イベント名ではない予約フィールド（HOOKS_CONFIG_FIELDS:
+   * enabled / disabled / notifications）は飛ばし、未知のイベント名は警告してスキップする。
    */
   private processHooksConfiguration(
     hooksConfig: { [K in HookEventName]?: HookDefinition[] },
@@ -356,6 +467,9 @@ export class HookRegistry {
 
       if (!this.isValidEventName(eventName)) {
         // Match Unicode code points so the limit cannot split a surrogate pair.
+        // Unicode コードポイント単位でマッチさせ、文字数制限でサロゲートペアが分断されないようにする。
+        // 【補足】正規表現の `u` フラグでコードポイント単位、`s` フラグで `.` が改行にもマッチする。
+        // 制御文字/ANSI エスケープを除去した上で 60 文字に切り詰め、ログ汚染や端末操作を防いでいる。
         const displayEvent = stripAnsiAndControl(eventName).replace(
           /^(.{60}).+/su,
           '$1...',
@@ -386,6 +500,10 @@ export class HookRegistry {
 
   /**
    * Process a single hook definition
+   * （単一のフック定義を処理する）
+   *
+   * 【補足】設定ファイルは JSON 由来で型が保証されないため、型上は HookDefinition でも
+   * 実行時に null・非オブジェクト・hooks が配列でない等をチェックしている。
    */
   private processHookDefinition(
     definition: HookDefinition,
@@ -418,6 +536,11 @@ export class HookRegistry {
       // a per-agent hook does not get swallowed when an identical
       // session/user/project hook already exists, and so two concurrent
       // subagents declaring the same hook each keep their own copy.
+      //
+      // 日本語
+      // 重複フックを確認する。`agentScope` をキーに含めることで、同一の session/user/project フックが
+      // 既にあってもエージェント単位のフックが吸収されず、また同じフックを宣言する 2 つの並行
+      // サブエージェントがそれぞれ自分のコピーを保持できる。
       const isDuplicate = this.entries.some(
         (existing) =>
           existing.eventName === eventName &&
@@ -435,6 +558,10 @@ export class HookRegistry {
       }
 
       // Add source to hook config (only for command and http hooks)
+      // フック設定にソースを付与する（command と http フックのみ）
+      // 【補足】設定オブジェクト自体を書き換えている点に注意（型上は source? を持つ command/http 用）。
+      // 【推測】HookConfig 単体からも出所を辿れるようにするため。現状、core 内で config.source を
+      // 読む箇所は見当たらず、実行計画では HookExecutionPlan.hookSources（hookPlanner.ts）が使われる。
       if (hookConfig.type !== 'function') {
         (hookConfig as { source?: HooksConfigSource }).source = source;
       }
@@ -446,6 +573,8 @@ export class HookRegistry {
         matcher: definition.matcher,
         sequential: definition.sequential,
         enabled: true,
+        // 【補足】条件付きスプレッド。agentScope があるときだけプロパティを追加し、
+        // 無いときは「undefined 値のプロパティ」すら作らない（`'agentScope' in entry` が false のまま）。
         ...(agentScope !== undefined ? { agentScope } : {}),
       });
     }
@@ -453,6 +582,17 @@ export class HookRegistry {
 
   /**
    * Validate a hook configuration
+   * （フック設定を検証する）
+   *
+   * 【補足】検証手順:
+   * 1. type が command / http / function / prompt のいずれかであること。
+   * 2. type ごとの必須フィールド（command→command, http→url, prompt→prompt）があること。
+   * 3. function 型は callback が関数であること。
+   * 4. 未対応の `args` を持つ command 型は不可。
+   * 5. Claude Code にあって Qwen Code が未対応のフィールド（onFailure, asyncRewake, if, once）は、
+   *    既定値（no-op）以外が設定されていれば警告だけ出して読み込みは続行する
+   *    （http 型の once は例外的に警告しない）。
+   * false を返すとそのフックはスキップされる。
    */
   private validateHookConfig(config: HookConfig, where: string): boolean {
     const raw = config as unknown as Record<string, unknown>;
@@ -508,6 +648,7 @@ export class HookRegistry {
     return true;
   }
 
+  // 【補足】警告をデバッグログと UI 向けフィードバックの両方に出す。
   private warn(message: string): void {
     debugLogger.warn(message);
     this.feedbackEmitter?.emitFeedback('warning', message);
@@ -515,6 +656,10 @@ export class HookRegistry {
 
   /**
    * Check if an event name is valid
+   * （イベント名が有効か確認する）
+   *
+   * 【補足】戻り値の `eventName is HookEventName` は型ガード（type guard）。true を返した分岐では
+   * 呼び出し側で eventName が string から HookEventName 型に絞り込まれる（Java の instanceof パターンに近い）。
    */
   private isValidEventName(eventName: string): eventName is HookEventName {
     const validEventNames: string[] = Object.values(HookEventName);
@@ -523,6 +668,10 @@ export class HookRegistry {
 
   /**
    * Get source priority (lower number = higher priority)
+   * （ソースの優先度を取得する。数値が小さいほど優先度が高い）
+   *
+   * 【補足】Session ソース（addAgentHooks で追加されたサブエージェント用フック）は default に
+   * 落ちて 999、つまり最後に並ぶ。
    */
   private getSourcePriority(source: HooksConfigSource): number {
     switch (source) {

@@ -4,6 +4,10 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: 隠しサブコマンド `qwen channel managed-github <name>` の定義。
+// GitHub の Issue/PR コメントで @mention されたら制御プレーン経由でセッションへ転送するアダプター
+// （@qwen-code/channel-github の ManagedGithubAdapter）を生成する。共通処理は managed-channel-command.ts。
+// 他のプロバイダーと違い、rawConfig（既定値補完前の設定）と PR 監視用の制御プレーンも渡す。
 import {
   ManagedGithubAdapter,
   createManagedGithubDeps,
@@ -52,6 +56,8 @@ export const managedGithubCommand = createManagedChannelCommand({
       // parseChannelConfig はポリシーの既定値を補うので、groupPolicy や管理用ポリシーが明示指定されたかは、既定値を補った後でなく生の項目で判断する。
       rawConfig: channel.rawConfig,
       controlPlane,
+      // 【補足】...（スプレッド構文）で createManagedGithubDeps() の返すオブジェクトの全プロパティを
+      // コピーし、prWatchControlPlane を追加した新しいオブジェクトを作っている。
       deps: {
         ...createManagedGithubDeps(proxy),
         // PR-watch rides the same trusted channel surface; the client's

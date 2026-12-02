@@ -4,6 +4,14 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: テレメトリ（利用状況・性能の計測データ）として送るイベントの型定義集。
+// 各イベントは 'event.name'（種類）と 'event.timestamp'（ISO 8601 時刻）を持つ BaseTelemetryEvent を実装し、
+// コンストラクタで Config やツール呼び出し結果から必要な値だけを抜き出して平坦なフィールドに詰める。
+// 生成されたイベントは packages/core/src/telemetry/loggers.ts の logXxx() 関数（例: logToolCall,
+// logApiResponse）に渡され、OpenTelemetry のログ/メトリクスや QwenLogger（独自の分析送信先）へ出力される。
+// 一部（ToolCallEvent / ApiResponseEvent など）は uiTelemetry.ts で集計され、/stats 等の UI 表示にも使われる。
+// 【補足】フィールド名が snake_case なのは、エクスポート先の属性名（attribute key）とそのまま一致させるため【推測】。
+// プライバシー上、ユーザーやモデルが書いた自由文（プロンプト本文など）を載せるかどうかは各イベントで慎重に扱っている。
 import {
   getToolOutputProvenance,
   measureToolOutput,
@@ -35,14 +43,23 @@ import type {
   GoalStatus,
 } from '../goals/goal-protocol.js';
 
+// 【補足】全テレメトリイベントの共通インターフェース。'event.name' のようにドットを含むキーは
+// クォートしたプロパティ名として宣言する（アクセスは this['event.name']）。
 export interface BaseTelemetryEvent {
   'event.name': string;
-  /** Current timestamp in ISO 8601 format */
+  /** Current timestamp in ISO 8601 format （ISO 8601 形式の現在時刻） */
   'event.timestamp': string;
 }
 
+// 【補足】keyof で共通フィールド名のユニオン（'event.name' | 'event.timestamp'）を得る。
+// 下の makeXxxEvent() で Omit<Event, CommonFields> とし、「共通フィールド以外」を引数に取るために使う。
 type CommonFields = keyof BaseTelemetryEvent;
 
+// 【補足】セッション開始時の CLI 設定スナップショット（event.name は 'cli_config'）。
+// packages/core/src/config/config.ts から new StartSessionEvent(this) で生成され、loggers.ts の
+// logStartSession() に渡される。MCP サーバー名・フック種別・スキル/サブエージェント名などを
+// カンマ区切り文字列に平坦化している（ログ属性は配列より文字列が扱いやすいため【推測】）。
+// 【補足】'event.timestamp' はコンストラクタで設定されない。logStartSession() 側で送信時刻を付与している。
 export class StartSessionEvent implements BaseTelemetryEvent {
   'event.name': 'cli_config';
   'event.timestamp': string;
@@ -74,8 +91,11 @@ export class StartSessionEvent implements BaseTelemetryEvent {
     this['event.name'] = 'cli_config';
     this.session_id = config.getSessionId();
     this.model = config.getModel();
+    // 【補足】!! は値を boolean に変換するイディオム（truthy なら true）。
     this.sandbox_enabled =
       typeof config.getSandbox() === 'string' || !!config.getSandbox();
+    // 【補足】権限マネージャーがあればその許可ルール文字列を優先し、無ければ旧来の coreTools 設定を使う。
+    // `getPermissionManager?.()` はメソッド自体が存在しない場合（テスト用のモック等）も安全に呼ぶ書き方。
     this.core_tools_enabled = (
       config.getPermissionManager?.()?.getAllowRawStrings() ??
       config.getCoreTools() ??
@@ -95,6 +115,7 @@ export class StartSessionEvent implements BaseTelemetryEvent {
     this.ide_enabled = config.getIdeMode();
     this.interactive_shell_enabled = config.getShouldUseNodePtyShell();
 
+    // 【補足】登録済みフックのイベント名を重複排除（Set）して記録する。フックの中身は載せない。
     const hookSystem = config.getHookSystem();
     if (hookSystem) {
       const allHooks = hookSystem.getAllHooks();
@@ -104,6 +125,8 @@ export class StartSessionEvent implements BaseTelemetryEvent {
       }
     }
 
+    // 【補足】ツールレジストリから MCP ツール数・名前、利用可能なスキル名・サブエージェント名を集める。
+    // `as SkillTool | undefined` は型アサーション（Java のキャストに近いが実行時チェックはない）。
     if (toolRegistry) {
       const mcpTools = toolRegistry
         .getAllTools()
@@ -132,6 +155,7 @@ export class StartSessionEvent implements BaseTelemetryEvent {
   }
 }
 
+// 【補足】セッション終了イベント。config は省略可能（`config?.getSessionId()` で undefined を許容）。
 export class EndSessionEvent implements BaseTelemetryEvent {
   'event.name': 'end_session';
   'event.timestamp': string;
@@ -144,6 +168,8 @@ export class EndSessionEvent implements BaseTelemetryEvent {
   }
 }
 
+// 【補足】ユーザーがプロンプトを送信したときのイベント。prompt 本文は任意で、
+// 設定（telemetry.logPrompts）が許す場合にだけログへ載る（loggers.ts の logUserPrompt で判定）。
 export class UserPromptEvent implements BaseTelemetryEvent {
   'event.name': 'user_prompt';
   'event.timestamp': string;
@@ -151,7 +177,7 @@ export class UserPromptEvent implements BaseTelemetryEvent {
   prompt_id: string;
   auth_type?: string;
   prompt?: string;
-  /** Model that actually processed the prompt (e.g. an inline override). */
+  /** Model that actually processed the prompt (e.g. an inline override). （実際にプロンプトを処理したモデル。例: インラインでの上書き指定） */
   model?: string;
 
   constructor(
@@ -171,6 +197,7 @@ export class UserPromptEvent implements BaseTelemetryEvent {
   }
 }
 
+// 【補足】ユーザーが直前のプロンプトを再試行（retry）したことを表すイベント。
 export class UserRetryEvent implements BaseTelemetryEvent {
   'event.name': 'user_retry';
   'event.timestamp': string;
@@ -183,6 +210,11 @@ export class UserRetryEvent implements BaseTelemetryEvent {
   }
 }
 
+// 【補足】1 回のツール呼び出しの結果を表す中核イベント。
+// packages/core/src/core/coreToolScheduler.ts などで完了したツール呼び出し（CompletedToolCall）から生成され、
+// loggers.ts の logToolCall() 経由で OTel・QwenLogger・uiTelemetry（/stats の集計）へ流れる。
+// 所要時間・成否・ユーザーの承認判断（decision）・出力サイズ/推定トークン数・切り詰め有無・
+// MCP サーバー名・ファイル編集の差分統計（metadata）などを持つ。
 export class ToolCallEvent implements BaseTelemetryEvent {
   'event.name': 'tool_call';
   'event.timestamp': string;
@@ -198,11 +230,17 @@ export class ToolCallEvent implements BaseTelemetryEvent {
    * it. Readers must not derive it from `event.timestamp` instead — that is
    * when the event was logged, which for a scheduled batch is after every
    * call in the batch has settled.
+   *
+   * 日本語
+   * `duration_ms` の計測を開始したエポックミリ秒。呼び出しがスケジュールされた時点（承認待ちの前）。
+   * 生成側が計測した場合にのみ設定される。読み手は代わりに `event.timestamp` から導出してはならない。
+   * そちらはイベントがログ出力された時刻であり、スケジュールされたバッチではバッチ内の全呼び出しが
+   * 確定した後の時刻になるため。
    */
   started_at_ms?: number;
   status: 'success' | 'error' | 'cancelled';
   execution_status?: ToolExecutionStatus | 'unknown';
-  success: boolean; // Keep for backward compatibility
+  success: boolean; // Keep for backward compatibility （後方互換のために残している）
   decision?: ToolCallDecision;
   error?: string;
   error_type?: string;
@@ -217,6 +255,7 @@ export class ToolCallEvent implements BaseTelemetryEvent {
   applied_budget?: number;
   budget_source?: ToolOutputBudgetSource;
   mcp_server_name?: string;
+  // 【補足】metadata はファイル編集系ツールの差分統計（モデル/ユーザーそれぞれの追加・削除行数と文字数）。
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   metadata?: { [key: string]: any };
 
@@ -242,6 +281,16 @@ export class ToolCallEvent implements BaseTelemetryEvent {
     // payload itself doesn't ride along. The same constant is used by
     // `redactStructuredOutputArgsForRecording` in `core/llm-chat.ts`
     // for the on-disk JSONL surface so neither side can silently drift.
+    //
+    // 日本語
+    // structured_output ツールの引数は、ユーザーへの最終的な構造化ペイロードそのもの（コマンドの実際の回答で、
+    // 標準出力の `result` / `structured_result` として既に出力済み）である。これを通常のツール呼び出しの
+    // function_args として再記録すると、そのデータがテレメトリの各出力先（OTLP エクスポート、QwenLogger、
+    // ui-telemetry ストリーム、チャット記録の UI イベントミラー）へ複製され、端末外へ漏れうる。
+    // そこで共有のプレースホルダー定数に置き換える。利用側には呼び出しが起きたこと（所要時間・成否・判断の
+    // メトリクス）は見えるが、ペイロード自体は運ばれない。同じ定数はディスク上の JSONL 向けに
+    // `core/llm-chat.ts` の `redactStructuredOutputArgsForRecording` でも使われており、
+    // 両者が気付かぬうちに食い違うことを防ぐ。
     this.function_args =
       call.request.name === ToolNames.STRUCTURED_OUTPUT
         ? { ...STRUCTURED_OUTPUT_REDACTED_ARGS }
@@ -250,19 +299,23 @@ export class ToolCallEvent implements BaseTelemetryEvent {
     if (call.startTime !== undefined) this.started_at_ms = call.startTime;
     this.status = call.status;
     this.execution_status = call.response.executionStatus;
-    this.success = call.status === 'success'; // Keep for backward compatibility
+    this.success = call.status === 'success'; // Keep for backward compatibility （後方互換のために残している）
     this.decision = call.outcome
       ? getDecisionFromOutcome(call.outcome)
       : undefined;
     this.error = call.response.error?.message;
     this.error_type = call.response.errorType;
     this.prompt_id = call.request.prompt_id;
+    // 【補足】モデルへ実際に渡した（加工後の）出力サイズを計測し、切り詰め前の生サイズや適用された
+    // 予算（budget）は出力パーツに付いた来歴情報（provenance）から最初に見つかったものを使う。
     const processed = measureToolOutput(call.response.responseParts, config);
     const provenance = call.response.responseParts
       .map(getToolOutputProvenance)
       .find(Boolean);
     // content_length keeps the meaning it already ships with on OTLP and RUM;
     // the new measurement rides processed_estimated_tokens and the size events.
+    // content_length は OTLP と RUM で既に出荷済みの意味をそのまま保つ。
+    // 新しい計測値は processed_estimated_tokens とサイズ系イベントに載せる。
     this.content_length = call.response.contentLength;
     this.processed_estimated_tokens = processed.estimatedTokens;
     this.raw_content_length = provenance?.rawSize?.chars;
@@ -272,6 +325,7 @@ export class ToolCallEvent implements BaseTelemetryEvent {
       ? provenance?.budget
       : undefined;
     this.budget_source = provenance?.budgetSource;
+    // 【補足】MCP サーバー由来のツールか、組み込み（native）ツールかを区別する。
     if (
       typeof call.tool !== 'undefined' &&
       call.tool instanceof DiscoveredMCPTool
@@ -283,6 +337,8 @@ export class ToolCallEvent implements BaseTelemetryEvent {
     }
     this.response_id = call.request.response_id;
 
+    // 【補足】成功したファイル編集で resultDisplay が diffStat を持つときだけ差分統計を metadata に載せる。
+    // `'diffStat' in obj` はプロパティの存在チェック（型の絞り込み＝型ガードとしても働く）。
     if (
       call.status === 'success' &&
       typeof call.response.resultDisplay === 'object' &&
@@ -306,6 +362,8 @@ export class ToolCallEvent implements BaseTelemetryEvent {
   }
 }
 
+// 【補足】LLM API へのリクエスト送信イベント。packages/core/src/core/loggingContentGenerator/ で
+// モデル呼び出しの直前に生成される。execution_id は同じ API 呼び出しの request/response/error を結び付ける ID。
 export class ApiRequestEvent implements BaseTelemetryEvent {
   'event.name': 'api_request';
   'event.timestamp': string;
@@ -316,6 +374,9 @@ export class ApiRequestEvent implements BaseTelemetryEvent {
   /**
    * Name of the subagent that issued this request, or undefined when the
    * request originates from the main conversation.
+   *
+   * 日本語
+   * このリクエストを発行したサブエージェントの名前。メインの会話から発行された場合は undefined。
    */
   subagent_name?: string;
 
@@ -336,9 +397,11 @@ export class ApiRequestEvent implements BaseTelemetryEvent {
   }
 }
 
+// 【補足】LLM API 呼び出しが失敗したときのイベント。引数が多いため名前付きのオプションオブジェクト（opts）で受け取る
+// （Java のビルダーパターンの代わりに使われる TypeScript でよくある書き方）。
 export class ApiErrorEvent implements BaseTelemetryEvent {
   'event.name': 'api_error';
-  'event.timestamp': string; // ISO 8601
+  'event.timestamp': string; // ISO 8601 （ISO 8601 形式の時刻文字列）
   response_id?: string;
   execution_id?: string;
   model: string;
@@ -346,14 +409,20 @@ export class ApiErrorEvent implements BaseTelemetryEvent {
   prompt_id: string;
   auth_type?: string;
   // Human-readable error message (e.g. "Request failed with status 429")
+  // 人が読めるエラーメッセージ（例: "Request failed with status 429"）
   error_message: string;
   // Error class or category (e.g. "RateLimitError", "invalid_request_error")
+  // エラーのクラス名または分類（例: "RateLimitError"、"invalid_request_error"）
   error_type?: string;
   // HTTP status code from the API response (e.g. 429, 500)
+  // API レスポンスの HTTP ステータスコード（例: 429、500）
   status_code?: number | string;
   /**
    * Name of the subagent that issued this request, or undefined when the
    * request originates from the main conversation.
+   *
+   * 日本語
+   * このリクエストを発行したサブエージェントの名前。メインの会話から発行された場合は undefined。
    */
   subagent_name?: string;
 
@@ -384,6 +453,7 @@ export class ApiErrorEvent implements BaseTelemetryEvent {
   }
 }
 
+// 【補足】ユーザーの中断（Esc / Ctrl+C など）で API 呼び出しがキャンセルされたときのイベント。
 export class ApiCancelEvent implements BaseTelemetryEvent {
   'event.name': 'api_cancel';
   'event.timestamp': string;
@@ -394,6 +464,10 @@ export class ApiCancelEvent implements BaseTelemetryEvent {
   // user abort that ends a loop be told apart from an ordinary cancellation.
   // Named for wakeups (not "loops") to avoid colliding with loop_type, the
   // unrelated repetition-detection vocabulary in this file.
+  // この中断によって破棄された、自己ペースの /loop の保留中ウェイクアップ数（あれば）。
+  // ループを終わらせるユーザー中断を、通常のキャンセルと区別できるようにする。
+  // "loops" ではなく wakeups と命名しているのは、このファイル内の無関係な繰り返し検出用語である
+  // loop_type との衝突を避けるため。
   loop_wakeups_cancelled?: number;
 
   constructor(
@@ -411,9 +485,12 @@ export class ApiCancelEvent implements BaseTelemetryEvent {
   }
 }
 
+// 【補足】LLM API 呼び出しが成功したときのイベント。トークン使用量（入力/出力/キャッシュ/思考/合計）と
+// 応答時間系の指標を持ち、uiTelemetry.ts でモデル別のトークン集計や /stats 表示に使われる。
+// usage_data（Gemini 形式の usageMetadata）が無い場合は各トークン数を 0 にする（`?? 0`）。
 export class ApiResponseEvent implements BaseTelemetryEvent {
   'event.name': 'api_response';
-  'event.timestamp': string; // ISO 8601
+  'event.timestamp': string; // ISO 8601 （ISO 8601 形式の時刻文字列）
   response_id: string;
   execution_id?: string;
   model: string;
@@ -427,18 +504,24 @@ export class ApiResponseEvent implements BaseTelemetryEvent {
   response_text?: string;
   prompt_id: string;
   auth_type?: string;
-  /** Time from stream dispatch to first user-visible content. */
+  /** Time from stream dispatch to first user-visible content. （ストリーム送出から最初にユーザーに見える内容が届くまでの時間。TTFT = Time To First Token） */
   ttft_ms?: number;
   /**
    * Time from the first to the last chunk with user-visible content; 0 when
    * all of it arrived in one chunk.
+   *
+   * 日本語
+   * ユーザーに見える内容を含む最初のチャンクから最後のチャンクまでの時間。全体が 1 チャンクで届いた場合は 0。
    */
   generation_ms?: number;
-  /** Time from request start to first user-visible content, for local replay. */
+  /** Time from request start to first user-visible content, for local replay. （リクエスト開始から最初にユーザーに見える内容までの時間。ローカルでの再生用） */
   first_visible_offset_ms?: number;
   /**
    * Name of the subagent that issued this request, or undefined when the
    * request originates from the main conversation.
+   *
+   * 日本語
+   * このリクエストを発行したサブエージェントの名前。メインの会話から発行された場合は undefined。
    */
   subagent_name?: string;
 
@@ -462,6 +545,7 @@ export class ApiResponseEvent implements BaseTelemetryEvent {
     this.execution_id = execution_id;
     this.model = model;
     this.duration_ms = duration_ms;
+    // 【補足】成功イベントなのでステータスコードは常に 200 とみなす。
     this.status_code = 200;
     this.input_token_count = usage_data?.promptTokenCount ?? 0;
     this.output_token_count = usage_data?.candidatesTokenCount ?? 0;
@@ -478,6 +562,7 @@ export class ApiResponseEvent implements BaseTelemetryEvent {
   }
 }
 
+// 【補足】より軽量なモデル（Flash 系）へフォールバックしたことを表すイベント（Gemini CLI 由来）。
 export class FlashFallbackEvent implements BaseTelemetryEvent {
   'event.name': 'flash_fallback';
   'event.timestamp': string;
@@ -490,6 +575,7 @@ export class FlashFallbackEvent implements BaseTelemetryEvent {
   }
 }
 
+// 【補足】ripgrep（高速 grep）が使えず別の検索手段へフォールバックしたときのイベント。
 export class RipgrepFallbackEvent implements BaseTelemetryEvent {
   'event.name': 'ripgrep_fallback';
   'event.timestamp': string;
@@ -512,6 +598,8 @@ export class RipgrepFallbackEvent implements BaseTelemetryEvent {
 
 export type RipgrepRuntimeRecoveryFailureKind = RipgrepFailureKind;
 
+// 【補足】ripgrep 実行時の失敗から回復を試みた（同梱版/システム版の切り替えや再試行）ことを表すイベント。
+// retry_succeeded は再試行した場合のみ設定する（未定義のキーを作らないため if で分岐）。
 export class RipgrepRuntimeRecoveryEvent implements BaseTelemetryEvent {
   'event.name': 'ripgrep_runtime_recovery';
   'event.timestamp': string;
@@ -537,30 +625,42 @@ export class RipgrepRuntimeRecoveryEvent implements BaseTelemetryEvent {
   }
 }
 
+// 【補足】ターンを停止させた「ループ（暴走）」の種類。TypeScript の enum は文字列値を持たせられる。
 export enum LoopType {
   /**
    * A provider replayed an executed tool-call id
    * (LoopReason.PROVIDER_DUPLICATE_ID).
+   *
+   * 日本語
+   * プロバイダーが実行済みのツール呼び出し ID を再送してきた（LoopReason.PROVIDER_DUPLICATE_ID）。
    */
   GLOBAL_TOOL_CALL_DUPLICATE = 'global_tool_call_duplicate',
-  /** An explicit `model.maxToolCallsPerTurn` was exceeded. */
+  /** An explicit `model.maxToolCallsPerTurn` was exceeded. （明示設定された `model.maxToolCallsPerTurn` を超えた） */
   TURN_TOOL_CALL_CAP = 'turn_tool_call_cap',
 }
 
 /**
  * Which cause stopped a turn (#14828).
  * Only TURN_TOOL_CALL_CAP and GLOBAL_TOOL_CALL_DUPLICATE carry a reason.
+ *
+ * 日本語
+ * どの原因でターンが停止したか（#14828）。
+ * 理由（reason）を持つのは TURN_TOOL_CALL_CAP と GLOBAL_TOOL_CALL_DUPLICATE だけ。
  */
 export enum LoopReason {
-  /** An explicit model.maxToolCallsPerTurn was exceeded. */
+  /** An explicit model.maxToolCallsPerTurn was exceeded. （明示設定された model.maxToolCallsPerTurn を超えた） */
   EXPLICIT_CAP = 'explicit_cap',
-  /** The duplicate provider tool-call id breaker. */
+  /** The duplicate provider tool-call id breaker. （プロバイダーのツール呼び出し ID 重複を検出して止めるブレーカー） */
   PROVIDER_DUPLICATE_ID = 'provider_duplicate_id',
 }
 
 /**
  * Detail of a loop stop beyond its LoopType. The tool-call numbers are set
  * only for TURN_TOOL_CALL_CAP: the calls counted when it fired and the cap.
+ *
+ * 日本語
+ * LoopType 以外のループ停止の詳細。ツール呼び出し数が設定されるのは TURN_TOOL_CALL_CAP のときだけで、
+ * 発動時に数えた呼び出し数と上限値を持つ。
  */
 export interface LoopStopDetail {
   loopReason?: LoopReason;
@@ -568,6 +668,9 @@ export interface LoopStopDetail {
   toolCallLimit?: number;
 }
 
+// 【補足】ループ（同じツール呼び出しの繰り返しや上限超過）を検出してターンを止めたときのイベント。
+// `declare` 付きフィールドは「型だけ宣言し、初期化コードを出力しない」指定。値があるときだけ代入するので、
+// 未設定のキー自体がオブジェクトに現れない（ログ属性に空フィールドを作らない）。
 export class LoopDetectedEvent implements BaseTelemetryEvent {
   'event.name': 'loop_detected';
   'event.timestamp': string;
@@ -592,6 +695,7 @@ export class LoopDetectedEvent implements BaseTelemetryEvent {
   }
 }
 
+// 【補足】モデル応答後に「次に話すのはユーザーかモデルか」を判定した結果のイベント（Gemini CLI 由来の仕組み）。
 export class NextSpeakerCheckEvent implements BaseTelemetryEvent {
   'event.name': 'next_speaker_check';
   'event.timestamp': string;
@@ -608,6 +712,8 @@ export class NextSpeakerCheckEvent implements BaseTelemetryEvent {
   }
 }
 
+// 【補足】スラッシュコマンド（/help, /model など）の実行イベント。クラスではなくインターフェース＋
+// ファクトリ関数 makeSlashCommandEvent() の組み合わせで定義されている（プレーンオブジェクトを返す）。
 export interface SlashCommandEvent extends BaseTelemetryEvent {
   'event.name': 'slash_command';
   'event.timestamp': string;
@@ -635,6 +741,8 @@ export enum SlashCommandStatus {
   ERROR = 'error',
 }
 
+// 【補足】会話履歴の圧縮（コンテキストウィンドウ節約のための要約）イベント。圧縮前後のトークン数と、
+// 圧縮用 LLM 呼び出しのトークン数・プロンプトキャッシュ共有の試行/使用有無を持つ。
 export interface ChatCompressionEvent extends BaseTelemetryEvent {
   'event.name': 'chat_compression';
   'event.timestamp': string;
@@ -659,6 +767,7 @@ export function makeChatCompressionEvent({
     'event.timestamp': new Date().toISOString(),
     tokens_before,
     tokens_after,
+    // 【補足】条件付きスプレッド: 値が undefined でないときだけそのキーを追加するイディオム。
     ...(compression_input_token_count !== undefined
       ? { compression_input_token_count }
       : {}),
@@ -672,6 +781,7 @@ export function makeChatCompressionEvent({
   };
 }
 
+// 【補足】モデルが不正な JSON を返したとき（JSON 応答を期待する補助呼び出し等）のイベント。
 export class MalformedJsonResponseEvent implements BaseTelemetryEvent {
   'event.name': 'malformed_json_response';
   'event.timestamp': string;
@@ -689,6 +799,7 @@ export enum IdeConnectionType {
   SESSION = 'session',
 }
 
+// 【補足】IDE（VS Code 拡張など）との接続イベント。
 export class IdeConnectionEvent {
   'event.name': 'ide_connection';
   'event.timestamp': string;
@@ -701,9 +812,10 @@ export class IdeConnectionEvent {
   }
 }
 
+// 【補足】会話終了イベント（承認モードとターン数）。他と違いキー名が 'event_name'（アンダースコア）である点に注意。
 export class ConversationFinishedEvent {
   'event_name': 'conversation_finished';
-  'event.timestamp': string; // ISO 8601;
+  'event.timestamp': string; // ISO 8601; （ISO 8601 形式の時刻文字列）
   approvalMode: ApprovalMode;
   turnCount: number;
 
@@ -715,9 +827,10 @@ export class ConversationFinishedEvent {
   }
 }
 
+// 【補足】Kitty キーボードプロトコルのエスケープシーケンスがバッファ上限を超えたときのイベント（端末入力処理用）。
 export class KittySequenceOverflowEvent {
   'event.name': 'kitty_sequence_overflow';
-  'event.timestamp': string; // ISO 8601
+  'event.timestamp': string; // ISO 8601 （ISO 8601 形式の時刻文字列）
   sequence_length: number;
   truncated_sequence: string;
   constructor(sequence_length: number, truncated_sequence: string) {
@@ -725,10 +838,13 @@ export class KittySequenceOverflowEvent {
     this['event.timestamp'] = new Date().toISOString();
     this.sequence_length = sequence_length;
     // Truncate to first 20 chars for logging (avoid logging sensitive data)
+    // ログ用に先頭 20 文字へ切り詰める（機密データをログに残さないため）
     this.truncated_sequence = truncated_sequence.substring(0, 20);
   }
 }
 
+// 【補足】ファイル操作（作成・読み取り・更新）イベント。行数・MIME タイプ・拡張子・言語を記録し、
+// metrics.ts のファイル操作メトリクスにも使われる。
 export class FileOperationEvent implements BaseTelemetryEvent {
   'event.name': 'file_operation';
   'event.timestamp': string;
@@ -759,10 +875,12 @@ export class FileOperationEvent implements BaseTelemetryEvent {
 }
 
 // Add these new event interfaces
+// これらの新しいイベントインターフェースを追加する
+// 【補足】InvalidChunkEvent はストリーミング応答で不正なチャンクを受け取ったときのイベント。
 export class InvalidChunkEvent implements BaseTelemetryEvent {
   'event.name': 'invalid_chunk';
   'event.timestamp': string;
-  error_message?: string; // Optional: validation error details
+  error_message?: string; // Optional: validation error details （任意: 検証エラーの詳細）
 
   constructor(error_message?: string) {
     this['event.name'] = 'invalid_chunk';
@@ -771,11 +889,13 @@ export class InvalidChunkEvent implements BaseTelemetryEvent {
   }
 }
 
+// 【補足】ストリーム内容が不正（空ストリーム等）だったために LLM 呼び出しを再試行したときのイベント。
+// HTTP エラーによる再試行は下の ApiRetryEvent 側で記録される。
 export class ContentRetryEvent implements BaseTelemetryEvent {
   'event.name': 'content_retry';
   'event.timestamp': string;
   attempt_number: number;
-  error_type: string; // e.g., 'EmptyStreamError'
+  error_type: string; // e.g., 'EmptyStreamError' （例: 'EmptyStreamError' など）
   retry_delay_ms: number;
   model: string;
 
@@ -794,6 +914,7 @@ export class ContentRetryEvent implements BaseTelemetryEvent {
   }
 }
 
+// 【補足】モデル出力に混入した <think>/<thinking> のようなプロトコル用タグを除去（サニタイズ）したときのイベント。
 export class ProtocolTagSanitizedEvent implements BaseTelemetryEvent {
   'event.name': 'protocol_tag_sanitized';
   'event.timestamp': string;
@@ -829,13 +950,21 @@ export class ProtocolTagSanitizedEvent implements BaseTelemetryEvent {
  * `INVALID_STREAM_RETRY_CONFIG`, not `retryWithBackoff`. A single user prompt
  * may fire BOTH event types; sum across event types to count total retries per
  * prompt_id.
+ *
+ * 日本語
+ * フェーズ 4b — HTTP ステータスによる再試行のテレメトリ。LLM 呼び出し箇所での HTTP 429 / 5xx の再試行時に、
+ * `retryWithBackoff` から（オプトインの `onRetry` コールバック経由で）発行される。
+ *
+ * {@link ContentRetryEvent} とは別物。あちらは `llmChat` の for ループが `InvalidStreamError` の再試行
+ * （`retryWithBackoff` ではなく `INVALID_STREAM_RETRY_CONFIG` を使う）で発行する。1 つのユーザープロンプトで
+ * 両方のイベントが発生しうるので、prompt_id ごとの総再試行回数は両イベント種別を合算して数えること。
  */
 export class ApiRetryEvent implements BaseTelemetryEvent {
   'event.name': 'api_retry';
-  'event.timestamp': string; // ISO 8601
+  'event.timestamp': string; // ISO 8601 （ISO 8601 形式の時刻文字列）
   model: string;
   prompt_id?: string;
-  attempt_number: number; // 1-based monotonic counter (matches ALS retryContext.attempt)
+  attempt_number: number; // 1-based monotonic counter (matches ALS retryContext.attempt) （1 始まりの単調増加カウンタ。AsyncLocalStorage の retryContext.attempt と一致）
   error_type?: string;
   error_message: string;
   status_code?: number | string;
@@ -846,6 +975,12 @@ export class ApiRetryEvent implements BaseTelemetryEvent {
    * span's `duration_ms` attribute). Set equal to `retry_delay_ms` so the
    * LogToSpanProcessor bridge span visualises the sleep window between the
    * failed and next attempt in the trace timeline.
+   *
+   * 日本語
+   * この失敗した試行の後のバックオフ待ち時間を報告する（試行自体の所要時間ではない。それは対応する
+   * `qwen-code.llm_request` スパンの `duration_ms` 属性にある）。`retry_delay_ms` と同じ値にすることで、
+   * LogToSpanProcessor のブリッジスパンが、失敗した試行と次の試行の間の待機区間をトレースのタイムライン上に
+   * 可視化できる。
    */
   duration_ms: number;
   /**
@@ -853,6 +988,11 @@ export class ApiRetryEvent implements BaseTelemetryEvent {
    * the request originates from the main conversation. Read from
    * `subagentNameContext.getStore()` at the caller site (subagentNameContext
    * is still active inside `retry.ts`'s catch block where `onRetry` fires).
+   *
+   * 日本語
+   * 再試行しているリクエストを発行したサブエージェントの名前。メインの会話からのリクエストなら undefined。
+   * 呼び出し側で `subagentNameContext.getStore()` から読む（`onRetry` が発火する `retry.ts` の catch ブロック内でも
+   * subagentNameContext はまだ有効なため）。
    */
   subagent_name?: string;
 
@@ -870,6 +1010,7 @@ export class ApiRetryEvent implements BaseTelemetryEvent {
     this.model = opts.model;
     this.prompt_id = opts.promptId;
     this.attempt_number = opts.attemptNumber;
+    // 【補足】error は unknown 型なので、Error インスタンスかどうかで message / クラス名の取り方を分ける。
     this.error_message =
       opts.error instanceof Error
         ? opts.error.message
@@ -883,12 +1024,13 @@ export class ApiRetryEvent implements BaseTelemetryEvent {
   }
 }
 
+// 【補足】内容不正による再試行をすべて使い切って最終的に失敗したときのイベント。
 export class ContentRetryFailureEvent implements BaseTelemetryEvent {
   'event.name': 'content_retry_failure';
   'event.timestamp': string;
   total_attempts: number;
   final_error_type: string;
-  total_duration_ms?: number; // Optional: total time spent retrying
+  total_duration_ms?: number; // Optional: total time spent retrying （任意: 再試行に費やした合計時間）
   model: string;
 
   constructor(
@@ -906,6 +1048,7 @@ export class ContentRetryFailureEvent implements BaseTelemetryEvent {
   }
 }
 
+// 【補足】以下 Extension* は拡張機能（extension）のインストール/アンインストール/更新/有効化/無効化イベント。
 export class ExtensionInstallEvent implements BaseTelemetryEvent {
   'event.name': 'extension_install';
   'event.timestamp': string;
@@ -929,6 +1072,8 @@ export class ExtensionInstallEvent implements BaseTelemetryEvent {
   }
 }
 
+// 【補足】ツール出力が閾値を超えて切り詰められたときのイベント。
+// フィールド初期化子（readonly eventName = ...）はコンストラクタ本体より先に評価される。
 export class ToolOutputTruncatedEvent implements BaseTelemetryEvent {
   readonly eventName = 'tool_output_truncated';
   readonly 'event.timestamp' = new Date().toISOString();
@@ -960,6 +1105,10 @@ export class ToolOutputTruncatedEvent implements BaseTelemetryEvent {
   }
 }
 
+// 【補足】ツール結果のサイズを処理段階（layer）ごとに記録するイベント。layer が 'injection'（モデルへの注入時）
+// なら event.name は 'tool_result_injected'、それ以外は 'tool_result_size' になる。
+// コンストラクタ引数に readonly を付けると、その引数が同名の読み取り専用フィールドとして自動定義される
+// （TypeScript のパラメータプロパティ。Java でフィールド宣言＋代入を書く手間を省く構文）。
 export class ToolResultSizeEvent implements BaseTelemetryEvent {
   readonly 'event.timestamp' = new Date().toISOString();
   readonly 'event.name': string;
@@ -988,6 +1137,7 @@ export class ToolResultSizeEvent implements BaseTelemetryEvent {
   }
 }
 
+// 【補足】大きなツール結果をファイルへ退避（永続化）したときのイベント。書き込みバイト数と出力先ファイルを持つ。
 export class ToolResultPersistedEvent implements BaseTelemetryEvent {
   readonly eventName = 'tool_result_persisted';
   readonly 'event.timestamp' = new Date().toISOString();
@@ -1070,6 +1220,7 @@ export class ExtensionEnableEvent implements BaseTelemetryEvent {
   }
 }
 
+// 【補足】/model コマンドでモデルを切り替えたときのイベント。
 export class ModelSlashCommandEvent implements BaseTelemetryEvent {
   'event.name': 'model_slash_command';
   'event.timestamp': string;
@@ -1082,6 +1233,7 @@ export class ModelSlashCommandEvent implements BaseTelemetryEvent {
   }
 }
 
+// 【補足】サブエージェントの実行開始/完了/失敗/キャンセルのイベント。終了理由・結果・実行要約を任意で持つ。
 export class SubagentExecutionEvent implements BaseTelemetryEvent {
   'event.name': 'subagent_execution';
   'event.timestamp': string;
@@ -1118,6 +1270,13 @@ export class SubagentExecutionEvent implements BaseTelemetryEvent {
  * and the stops a user acts on. Per-turn `turn_finished` and `checkpoint`, the
  * one-off `migrated`, and `verifier_accept` (always followed by the `complete`
  * or `blocked` it accepted) are left out.
+ *
+ * 日本語
+ * {@link GoalStateEvent} が報告する Goal 状態変化の原因一覧: ユーザーによる操作と、ユーザーが対処する停止。
+ * ターンごとの `turn_finished` と `checkpoint`、一度きりの `migrated`、そして `verifier_accept`
+ * （必ずそれが受理した `complete` か `blocked` が続く）は除外している。
+ * 【補足】`as const` で要素を文字列リテラル型の readonly タプルに固定し、`satisfies` で
+ * 「すべて GoalStateCause に含まれる値か」をコンパイル時に検査する（型は広げずに検査だけ行う）。
  */
 export const GOAL_STATE_EVENT_CAUSES = [
   'create',
@@ -1132,6 +1291,7 @@ export const GOAL_STATE_EVENT_CAUSES = [
   'verifier_reject',
 ] as const satisfies readonly GoalStateCause[];
 
+// 【補足】配列の要素型を取り出してユニオン型にする定番パターン（'create' | 'replace' | ...）。
 export type GoalStateEventCause = (typeof GOAL_STATE_EVENT_CAUSES)[number];
 
 /**
@@ -1141,13 +1301,20 @@ export type GoalStateEventCause = (typeof GOAL_STATE_EVENT_CAUSES)[number];
  * failure are free text a user or a model wrote, and `telemetry.logPrompts`
  * defaults to on, so none of them is carried under any setting; the objective
  * contributes its length.
+ *
+ * 日本語
+ * 確定した Goal の状態遷移。
+ *
+ * 数値と列挙値のみを載せる。目標（objective）、停止理由、チェックポイントの失敗内容はユーザーまたはモデルが
+ * 書いた自由文であり、`telemetry.logPrompts` は既定でオンなので、どの設定でもこれらは一切運ばない。
+ * 目標についてはその長さだけを載せる。
  */
 export interface GoalStateEvent extends BaseTelemetryEvent {
   'event.name': 'goal_state';
   cause: GoalStateEventCause;
   goal_id: string;
   revision: number;
-  /** Absent on `clear`, which leaves no Goal to describe. */
+  /** Absent on `clear`, which leaves no Goal to describe. （`clear` では Goal が残らないため存在しない） */
   status?: GoalStatus;
   limit_kind?: GoalLimitKind;
   turn_count?: number;
@@ -1157,7 +1324,7 @@ export interface GoalStateEvent extends BaseTelemetryEvent {
   turn_budget?: number;
   active_time_ms?: number;
   active_time_budget_ms?: number;
-  /** Code points in the objective. */
+  /** Code points in the objective. （目標文字列のコードポイント数） */
   objective_length?: number;
 }
 
@@ -1166,6 +1333,8 @@ export function makeGoalStateEvent(
 ): GoalStateEvent {
   // Absent stays absent: a key holding `undefined` would still reach the log
   // record's attributes and the analytics sink as an empty field.
+  // 無いものは無いままにする: `undefined` を値に持つキーでも、ログレコードの属性や分析送信先には
+  // 空フィールドとして届いてしまうため、ここで取り除く。
   const present = Object.fromEntries(
     Object.entries(fields).filter(([, value]) => value !== undefined),
   ) as Omit<GoalStateEvent, CommonFields>;
@@ -1176,6 +1345,7 @@ export function makeGoalStateEvent(
   };
 }
 
+// 【補足】認証（ログイン/認証方式の選択）の結果イベント。action_type は自動・手動・coding-plan のどれか。
 export class AuthEvent implements BaseTelemetryEvent {
   'event.name': 'auth';
   'event.timestamp': string;
@@ -1199,11 +1369,16 @@ export class AuthEvent implements BaseTelemetryEvent {
   }
 }
 
-/** Hook type for telemetry */
+/** Hook type for telemetry （テレメトリ用のフック種別） */
 export type HookTelemetryType = 'command' | 'http' | 'function' | 'prompt';
 
 /**
  * Hook call telemetry event
+ *
+ * 日本語
+ * フック呼び出しのテレメトリイベント。
+ * 【補足】ユーザー定義フック（シェルコマンド/HTTP/関数/プロンプト）1 回分の入力・出力・終了コード・
+ * 標準出力/標準エラー・所要時間を持つ。loggers.ts の logHookCall() で出力される。
  */
 export class HookCallEvent implements BaseTelemetryEvent {
   'event.name': string;
@@ -1249,6 +1424,7 @@ export class HookCallEvent implements BaseTelemetryEvent {
   }
 }
 
+// 【補足】スキル（SKILL.md で定義される再利用可能な手順）を起動したときのイベント。
 export class SkillLaunchEvent implements BaseTelemetryEvent {
   'event.name': 'skill_launch';
   'event.timestamp': string;
@@ -1265,6 +1441,7 @@ export class SkillLaunchEvent implements BaseTelemetryEvent {
   }
 }
 
+// 【補足】ユーザーが応答に付けた評価（数値 enum）。
 export enum UserFeedbackRating {
   BAD = 1,
   FINE = 2,
@@ -1297,6 +1474,7 @@ export class UserFeedbackEvent implements BaseTelemetryEvent {
   }
 }
 
+// 【補足】主要なテレメトリイベントのユニオン型。ここに列挙されていないイベント（Memory* や Workflow* など）もある。
 export type TelemetryEvent =
   | StartSessionEvent
   | EndSessionEvent
@@ -1339,6 +1517,7 @@ export type TelemetryEvent =
   | ArenaSessionEndedEvent;
 
 // ─── Arena Telemetry Events ────────────────────────────────────
+// ─── Arena（複数モデルに同じタスクを並行実行させて比較する機能）のテレメトリイベント ───
 
 export interface ArenaSessionStartedEvent extends BaseTelemetryEvent {
   'event.name': 'arena_session_started';
@@ -1470,6 +1649,8 @@ export class ExtensionDisableEvent implements BaseTelemetryEvent {
   }
 }
 
+// 【補足】入力欄に出す次のプロンプト候補（サジェスト）が採用/無視/抑止されたことを表すイベント。
+// 採用方法（Tab/Enter/→）や採用・無視までの時間、提示文との類似度などを持つ。
 export class PromptSuggestionEvent implements BaseTelemetryEvent {
   'event.name': 'qwen-code.prompt_suggestion';
   'event.timestamp': string;
@@ -1514,6 +1695,7 @@ export class PromptSuggestionEvent implements BaseTelemetryEvent {
   }
 }
 
+// 【補足】投機実行（speculation: ユーザーの次の入力を先読みして事前に処理を進める機能）の結果イベント。
 export class SpeculationEvent implements BaseTelemetryEvent {
   'event.name': 'qwen-code.speculation';
   'event.timestamp': string;
@@ -1546,7 +1728,7 @@ export class SpeculationEvent implements BaseTelemetryEvent {
   }
 }
 
-/** #4721 P-telemetry: the `workflow` keyword steered a turn toward the tool. */
+/** #4721 P-telemetry: the `workflow` keyword steered a turn toward the tool. （#4721 P-telemetry: `workflow` キーワードによりターンがワークフローツールへ誘導された） */
 export class WorkflowKeywordEvent implements BaseTelemetryEvent {
   'event.name': 'qwen-code.workflow_keyword';
   'event.timestamp': string;
@@ -1557,19 +1739,19 @@ export class WorkflowKeywordEvent implements BaseTelemetryEvent {
   }
 }
 
-/** #4721 P-telemetry: a workflow run reached a terminal state. */
+/** #4721 P-telemetry: a workflow run reached a terminal state. （#4721 P-telemetry: ワークフロー実行が終端状態に達した） */
 export class WorkflowRunEvent implements BaseTelemetryEvent {
   'event.name': 'qwen-code.workflow_run';
   'event.timestamp': string;
   status: string;
   agents_dispatched: number;
-  /** All settled dispatches; failed and cached are contained in this count. */
+  /** All settled dispatches; failed and cached are contained in this count. （確定したすべてのディスパッチ数。失敗分とキャッシュ分もこの数に含まれる） */
   agents_completed: number;
-  /** Settled dispatch traces whose terminal status is failed. */
+  /** Settled dispatch traces whose terminal status is failed. （終端ステータスが失敗の確定済みディスパッチ数） */
   agents_failed: number;
-  /** Settled dispatches served from a prior run's journal. */
+  /** Settled dispatches served from a prior run's journal. （以前の実行のジャーナルから結果を流用した確定済みディスパッチ数） */
   agents_cached: number;
-  /** Dispatched calls re-run from a prior failed or interrupted attempt. */
+  /** Dispatched calls re-run from a prior failed or interrupted attempt. （以前に失敗または中断した試行から再実行された呼び出し数） */
   agents_respawned: number;
   phase_count: number;
   tokens_spent: number;
@@ -1600,19 +1782,19 @@ export class WorkflowRunEvent implements BaseTelemetryEvent {
   }
 }
 
-/** A running workflow crossed its large-run threshold (at most once per run). */
+/** A running workflow crossed its large-run threshold (at most once per run). （実行中のワークフローが大規模実行の閾値を超えた。1 実行につき最大 1 回） */
 export class WorkflowSizeWarningEvent implements BaseTelemetryEvent {
   'event.name': 'qwen-code.workflow_size_warning';
   'event.timestamp': string;
-  /** The threshold crossed first. */
+  /** The threshold crossed first. （最初に超えた閾値の軸） */
   axis: 'agents' | 'tokens';
-  /** Dispatches issued by the run, excluding journal replays. */
+  /** Dispatches issued by the run, excluding journal replays. （ジャーナルからの再生を除く、この実行が発行したディスパッチ数） */
   scheduled_agents: number;
   total_tokens: number;
   projected_tokens: number;
   agent_cap: number;
   token_cap: number;
-  /** Whether the agent threshold came from the size guideline setting. */
+  /** Whether the agent threshold came from the size guideline setting. （エージェント数の閾値がサイズガイドライン設定に由来するかどうか） */
   cap_from_guideline: boolean;
 
   constructor(warning: {
@@ -1639,11 +1821,13 @@ export class WorkflowSizeWarningEvent implements BaseTelemetryEvent {
 // ---------------------------------------------------------------------------
 // Managed Auto-Memory Events
 // ---------------------------------------------------------------------------
+// 管理された自動メモリ（Auto-Memory）関連のイベント
+// 【補足】会話からの記憶抽出（extract）、記憶の整理統合（dream）、想起（recall）、検索、移行などを計測する。
 
 export class MemoryExtractEvent implements BaseTelemetryEvent {
   'event.name': 'qwen-code.memory.extract';
   'event.timestamp': string;
-  /** 'auto' = triggered by session turn; 'manual' = user-initiated */
+  /** 'auto' = triggered by session turn; 'manual' = user-initiated （'auto' = セッションのターンで自動起動、'manual' = ユーザーが起動） */
   trigger: 'auto' | 'manual';
   status: 'completed' | 'skipped' | 'failed';
   skipped_reason?:
@@ -1682,10 +1866,11 @@ export class MemoryExtractEvent implements BaseTelemetryEvent {
   }
 }
 
+// 【補足】記憶の整理統合（dream: 重複排除・分割・キーワード補完など）を行った結果のイベント。
 export class MemoryDreamEvent implements BaseTelemetryEvent {
   'event.name': 'qwen-code.memory.dream';
   'event.timestamp': string;
-  /** 'auto' = scheduler-triggered; 'manual' = user ran /dream */
+  /** 'auto' = scheduler-triggered; 'manual' = user ran /dream （'auto' = スケジューラーが起動、'manual' = ユーザーが /dream を実行） */
   trigger: 'auto' | 'manual';
   scope: 'project' | 'user';
   status: 'updated' | 'noop' | 'failed' | 'cancelled';
@@ -1737,6 +1922,8 @@ export class MemoryDreamEvent implements BaseTelemetryEvent {
 
 export type MemoryRecallStrategy = 'none' | 'heuristic' | 'model';
 
+// 【補足】記憶の想起（recall: ユーザー入力に関連する記憶文書を選んでコンテキストへ入れる処理）のイベント。
+// 走査・高速選択（fast）・モデルによる選択（selector）の各段階の所要時間を持つ。
 export class MemoryRecallEvent implements BaseTelemetryEvent {
   'event.name': 'qwen-code.memory.recall';
   'event.timestamp': string;
@@ -1758,6 +1945,15 @@ export class MemoryRecallEvent implements BaseTelemetryEvent {
    * the metric dimension stays off a series the experiment cannot move, and
    * `false` keeps meaning "the selector ran and was not skipped" instead of
    * absorbing trivially fast recalls into the ablation's control arm.
+   *
+   * 日本語
+   * 決定的な高速結果がタイトル/キーワードに一致し、かつその本文が無かったためにモデルによる選択（selector）を
+   * スキップした場合にだけ true（#13003）。意図的なスキップを、同じく `strategy: 'heuristic'` を報告する
+   * selector の失敗と区別するためのもの。想起にスキップ判断が存在しなかった場合（レガシーモード、または
+   * selector に到達する前に戻った構造化想起: 空クエリ・空コーパス・正でない上限）は undefined にする。
+   * そうすることで、実験で動かせない系列にこのメトリクス次元が付かず、`false` は「selector が実行され
+   * スキップされなかった」という意味を保ち、自明に速い想起がアブレーション（ablation）の対照群に
+   * 紛れ込まない。
    */
   selector_skipped: boolean | undefined;
 
@@ -1792,6 +1988,11 @@ export class MemoryRecallEvent implements BaseTelemetryEvent {
  * selector-stage result or its fallback. Either can be delivered on the
  * initial turn or a later tool result. `strategy` describes document
  * selection; a router-only fast result can be `none`.
+ *
+ * 日本語
+ * 結果の段階。`strategy` や `delivery_point` とは独立。`fast` は決定的な結果（selector をスキップした場合を含む）、
+ * `refined` は selector 段階の結果またはそのフォールバック。どちらも最初のターンでも後のツール結果でも
+ * 配信されうる。`strategy` は文書選択の方法を表し、ルーターのみの fast 結果は `none` になりうる。
  */
 export type MemoryRecallDeliveryPhase = 'fast' | 'refined';
 export type MemoryRecallDeliveryPoint = 'initial' | 'tool_result' | 'discarded';
@@ -1802,9 +2003,10 @@ export type MemoryRecallDiscardReason =
   | 'abort'
   | 'shutdown'
   | 'no_relevant_results'
-  /** Every selected document was already delivered. */
+  /** Every selected document was already delivered. （選ばれた文書がすべて配信済みだった） */
   | 'already_delivered';
 
+// 【補足】想起結果がどの時点で（初回ターン/ツール結果/破棄）モデルへ届けられたかを表すイベント。
 export class MemoryRecallDeliveryEvent implements BaseTelemetryEvent {
   'event.name': 'qwen-code.memory.recall.delivery';
   'event.timestamp': string;
@@ -1860,6 +2062,8 @@ export class MemorySearchEvent implements BaseTelemetryEvent {
   }
 }
 
+// 【補足】旧形式の記憶ファイルを新形式へ移行（migration）したときのイベント。
+// コンストラクタ引数型は Omit<自分自身の型, 共通フィールド> で、フィールド定義を二重に書かずに済ませている。
 export class MemoryMigrationEvent implements BaseTelemetryEvent {
   'event.name': 'qwen-code.memory.migration';
   'event.timestamp': string;
@@ -1877,7 +2081,7 @@ export class MemoryMigrationEvent implements BaseTelemetryEvent {
   output_tokens: number;
   total_tokens: number;
   duration_ms: number;
-  /** Optional: why a failed run failed (index rebuild error message, 'stalled'). */
+  /** Optional: why a failed run failed (index rebuild error message, 'stalled'). （任意: 失敗した実行の理由。インデックス再構築のエラーメッセージや 'stalled'） */
   failure_reason?: string;
 
   constructor(
@@ -1903,6 +2107,7 @@ export class MemoryMigrationEvent implements BaseTelemetryEvent {
   }
 }
 
+// 【補足】想起モードを legacy と structured の間で切り替えたときの遷移状態イベント。
 export class MemoryRecallModeTransitionEvent implements BaseTelemetryEvent {
   'event.name': 'qwen-code.memory.recall_mode_transition';
   'event.timestamp': string;

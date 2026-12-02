@@ -16,6 +16,20 @@ import {
   type SandboxWriteRequest,
 } from './file-worker-protocol.js';
 
+// 【補足】このファイルの役割: サンドボックス内でファイル書き込みを行う「ファイルワーカー」を起動するクライアント側。
+// Edit/WriteFile ツールの書き込みもシェルコマンドと同じサンドボックス制約（書き込み可能範囲など）を受けさせるため、
+// 本体プロセスで直接書かず、executeSandbox() で node file-worker.js をサンドボックス内に起動し、stdin で要求を渡す。
+// 呼び出し元: packages/core/src/sandbox/runtime-file.ts の writeRuntimeFile()。
+// 通信プロトコル: 要求は file-worker-protocol.ts の形式（JSON ヘッダー行 + 本文バイト列）、
+// 応答は stdout に 1 行の JSON（{ ok: true } または { ok: false, error, code }）。
+
+// 【補足】ファイルを 1 つサンドボックス経由で書き込む。成功なら resolve、失敗なら（可能なら errno の code 付きで）reject。
+// 手順:
+// 1. read-only ポリシーなら起動せずに EROFS エラー。
+// 2. 要求をエンコードし、Node でワーカースクリプトをサンドボックス実行（cwd はワークスペース、環境変数は最小限）。
+// 3. stdout を応答、stderr を診断情報として収集（どちらも末尾 MAX_FILE_HEADER_BYTES 分だけ保持してメモリ肥大を防ぐ）。
+// 4. サンドボックスの終了状態が confirmed でない・エラー・中断なら失敗。
+// 5. 応答 JSON を解析し、ok なら成功、ok:false ならワーカーのエラーメッセージと code を復元して投げる。
 export async function writeSandboxFile(
   policy: ExecutionSandboxPolicy,
   request: SandboxWriteRequest,

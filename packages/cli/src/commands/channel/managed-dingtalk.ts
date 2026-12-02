@@ -4,6 +4,11 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: 隠しサブコマンド `qwen channel managed-dingtalk <name>` の定義。
+// 共通部分は managed-channel-command.ts の createManagedChannelCommand() に任せ、
+// ここでは DingTalk（中国の業務チャットツール）用のアダプター生成と表示文言だけを渡す。
+// アダプター本体は @qwen-code/channel-dingtalk パッケージ（packages/channels/dingtalk）にある。
+// commands/channel.ts で channel コマンドのサブコマンドとして登録される。
 import {
   ManagedDingtalkAdapter,
   createManagedDingtalkDeps,
@@ -37,6 +42,8 @@ export const managedDingtalkCommand = createManagedChannelCommand({
     // while inbound keeps working.
     // 従来のデーモンワーカーと同じ方法で送信用プロキシを解決する。
     // プロキシ必須の環境で受信だけが動き、返信を黙って失うことを防ぐ。
+    // 【補足】resolveProxyUrl()（proxy.ts）は第 1 引数（CLI 指定）が無いので settings.json の proxy と
+    // 環境変数（HTTPS_PROXY 等）から URL を決める。as string | undefined は型アサーション（キャスト）で実行時の変換はしない。
     const settings = loadSettings(cwd);
     const proxy = resolveProxyUrl(
       undefined,

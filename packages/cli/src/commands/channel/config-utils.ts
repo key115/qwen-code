@@ -1,3 +1,12 @@
+// 【補足】このファイルの役割: settings.json の `channels.<name>` に書かれた生の設定（unknown 型の JSON）を
+// 検証・正規化し、チャネル実装（@qwen-code/channel-base の ChannelBase と各アダプター）が使う
+// ChannelConfig に変換する。主な処理は parseChannelConfig()。
+//   - 呼び出し元: start.ts（qwen channel start）、runtime.ts（daemon-worker 等のランタイム構築）、
+//     packages/cli/src/serve/channel-settings-store.ts（Web UI 等からの設定保存時の検証）、
+//     packages/cli/src/serve/server.ts（webhook 設定の寛容な読み込み）
+//   - "$VAR" 形式の値を環境変数で展開する（"$$" で始まればリテラルの "$" としてエスケープ）。
+//   - 設定ミスは「起動時に」分かりやすいエラーで止めるのが一貫した方針。黙って既定値にすると
+//     アクセス範囲が広がる（セキュリティ上の問題）か、実行時に不可解なエラーになるため。
 import type {
   ChannelConfig,
   ChannelWebhookConfig,
@@ -16,6 +25,9 @@ import {
 import { resolveChannelCwd } from './channel-cwd.js';
 import { getPlugin, supportedTypes } from './channel-registry.js';
 
+// 【補足】環境変数名として許可する形式（大文字・数字・アンダースコア、先頭は数字以外）。
+// 承認モード（approvalMode）と、グループ内発言者ポリシー（open=誰でも / allowlist=許可リストのみ）の
+// 許可値を Set にしておき、高速に含有判定する。
 const ENV_VAR_NAME_PATTERN = /^[A-Z_][A-Z0-9_]*$/;
 const CHANNEL_APPROVAL_MODES = new Set<string>(APPROVAL_MODES);
 const GROUP_SENDER_POLICIES = new Set<GroupSenderPolicy>(['open', 'allowlist']);
@@ -48,6 +60,11 @@ function assertNotInternalSecret(envName: string, reference: string): void {
   }
 }
 
+// 【補足】値の "$VAR" 参照を環境変数の値に置き換える。
+//   "$$abc" → "$abc"（先頭の $ を 1 つ外したリテラル）
+//   "$TOKEN" → process.env.TOKEN の値（未設定・空・Qwen 内部の秘密情報なら例外）
+//   それ以外 → そのまま
+// env 引数はテスト時に差し替えられるよう既定値付きの引数になっている。
 export function resolveEnvVars(
   value: string,
   env: WebhookEnvironment = process.env,
@@ -74,6 +91,8 @@ export function resolveEnvVars(
   return value;
 }
 
+// 【補足】token / clientId / clientSecret のような任意の認証情報フィールドを読み、
+// 未指定なら undefined、文字列なら環境変数展開した値を返す。文字列以外は設定ミスとして例外。
 function resolveOptionalStringField(
   channelName: string,
   rawConfig: Record<string, unknown>,
@@ -103,6 +122,10 @@ function resolveOptionalStringField(
 type EnvResolution = boolean | 'available';
 const KNOWN_CREDENTIAL_FIELDS = new Set(['token', 'clientId', 'clientSecret']);
 
+// 【補足】multiSession（デーモン管理モードで、所有者ごとに名前付きセッションの一覧を保持する機能。
+// channel-base の types.ts 参照）と
+// 同時に使えない設定項目を判定するための入力。parseChannelConfig と channel-settings-store.ts の
+// 両方から同じ判定を使うために関数として切り出されている。
 interface MultiSessionCompatibilityConfig {
   multiSession?: boolean;
   sessionRotation?: ChannelConfig['sessionRotation'];
@@ -112,6 +135,9 @@ interface MultiSessionCompatibilityConfig {
   webhooks?: unknown;
 }
 
+// 【補足】multiSession が有効なときに矛盾する設定があれば、そのエラーメッセージを返す（問題なければ undefined）。
+// 例外ではなく文字列を返すのは、呼び出し側（パーサー/設定ストア）がエラーの扱い方を選べるようにするため。
+// 禁止される組み合わせ: sessionRotation、sessionScope が user 以外、groupHistoryLimit（全体/グループ別）、webhooks。
 export function multiSessionCompatibilityError(
   name: string,
   config: MultiSessionCompatibilityConfig,
@@ -144,6 +170,9 @@ export function multiSessionCompatibilityError(
   return undefined;
 }
 
+// 【補足】sessionRotation（一定ターン数/経過時間でセッションを新しくする設定）を検証する。
+// 例: { "maxTurns": 50, "maxAgeHours": 24 }。未知のキー・上限の未指定・正でない値はエラー。
+// 戻り値は条件付きスプレッド（`...(cond ? {k: v} : {})`）で、指定されたキーだけを持つオブジェクトになる。
 export function parseSessionRotationConfig(
   name: string,
   value: unknown,
@@ -195,6 +224,9 @@ export function parseSessionRotationConfig(
   };
 }
 
+// 【補足】EnvResolution モードに応じて "$VAR" を展開する。'available' モードは start.ts / runtime.ts から
+// 指定され、「未設定」と「空」を区別した、対処方法つきのエラーメッセージを出す。
+// true（既定）は従来どおり resolveEnvVars に任せる。
 function resolveConfigEnvVar(value: string, mode: EnvResolution): string {
   if (mode === false) return value;
   if (value.startsWith('$$')) return value.substring(1);
@@ -257,6 +289,11 @@ function parseObjectStringFields<Field extends string>(
   return Object.keys(result).length > 0 ? result : undefined;
 }
 
+// 【補足】messageRoutes（メッセージ先頭のプレフィックスに応じて、セッション最初のターンに与える指示を切り替える設定）を検証する。
+// 例: { "messageRoutes": { "#review": "コードレビューとして答える" }, "defaultMessageRoute": "#review" }
+// '__proto__' 等を禁止するのはプロトタイプ汚染（prototype pollution）対策。Object.hasOwn は
+// 継承プロパティを無視した自前キーの判定（Java の Map.containsKey 相当）。
+// multiSession との併用、存在しないルートを defaultMessageRoute に指定することはエラー。
 export function parseMessageRoutingConfig(
   name: string,
   rawConfig: Record<string, unknown>,
@@ -323,6 +360,7 @@ export function parseMessageRoutingConfig(
   return { messageRoutes, defaultMessageRoute };
 }
 
+// 【補足】memoryScope（チャネルのメモリ保存範囲）を検証する。mode は現状 'metadata-only' のみ許可。
 function parseMemoryScopeConfig(
   channelName: string,
   rawConfig: Record<string, unknown>,
@@ -341,6 +379,8 @@ function parseMemoryScopeConfig(
   return parsed as ChannelConfig['memoryScope'];
 }
 
+// 【補足】以下の require*/optional* 系は webhooks 設定の各フィールドの型検証ヘルパー。
+// path（例: "webhooks.sources.gh.targets.main.chatId"）はエラーメッセージで設定箇所を示すために使う。
 function requireStringField(
   channelName: string,
   path: string,
@@ -383,6 +423,7 @@ function requireObjectField(
   return value as Record<string, unknown>;
 }
 
+// 【補足】webhook を受けたときにエージェントへメッセージを届ける宛先（どのチャット/送信者として扱うか）を解析する。
 function parseWebhookTarget(
   channelName: string,
   path: string,
@@ -415,6 +456,9 @@ function parseWebhookTarget(
   return target;
 }
 
+// 【補足】webhook の送信元 1 件分を解析する。署名検証用の秘密値は "secret"（値の直書き or $VAR）と
+// "secretEnv"（環境変数名）のちょうど一方で指定させる（両方/どちらも無しはエラー）。空の秘密値も拒否する
+// （空だと署名検証が実質無効になるため）。
 function parseWebhookSource(
   channelName: string,
   path: string,
@@ -469,6 +513,7 @@ function parseWebhookSource(
   return { secret, targets };
 }
 
+// 【補足】secretEnv の環境変数名（"$" 付きでも可）を検証し、その値を返す。
 function resolveWebhookSecretEnv(
   channelName: string,
   path: string,
@@ -525,6 +570,7 @@ function parseWebhookConfig(
   return { sources };
 }
 
+// 【補足】approvalMode（ツール実行の承認モード。core の APPROVAL_MODES と同じ値: plan / default / auto-edit / auto / yolo）を検証する。
 function parseApprovalModeConfig(
   channelName: string,
   rawConfig: Record<string, unknown>,
@@ -603,6 +649,7 @@ function parseGroups(
   return groups;
 }
 
+// 【補足】webhooks 設定の厳格版（不正な送信元が 1 つでもあれば例外）。
 export function parseChannelWebhookConfig(
   channelName: string,
   rawConfig: Record<string, unknown>,
@@ -611,6 +658,9 @@ export function parseChannelWebhookConfig(
   return parseWebhookConfig(channelName, rawConfig, env);
 }
 
+// 【補足】webhooks 設定の寛容版。不正な送信元はスキップして onSourceError で通知し、残りは有効にする。
+// packages/cli/src/serve/server.ts（qwen serve）が使い、1 つの設定ミスでデーモン全体の webhook が
+// 止まらないようにしている。`onSourceError?.(...)` はコールバックが渡されたときだけ呼ぶ書き方。
 export function parseChannelWebhookConfigLenient(
   channelName: string,
   rawConfig: Record<string, unknown>,
@@ -670,6 +720,16 @@ export function effectiveSessionScope(
   );
 }
 
+// 【補足】チャネル設定 1 件を検証・正規化するメイン関数。処理の流れ:
+//   1. type からチャネルプラグインを取得（channel-registry.ts の getPlugin。未知の type はエラー）
+//   2. プラグインの必須フィールドを検証し、文字列なら環境変数を展開
+//   3. token / clientId / clientSecret と各種 boolean フラグを検証
+//   4. セッションスコープ・ローテーション・groups・webhooks を解析し、multiSession との互換性を確認
+//   5. 既定値を補って ChannelConfig を返す（senderPolicy='allowlist'（非推奨。privatePolicy の代替読み取り用）, groupPolicy='disabled',
+//      dmPolicy='open' など。既定で「知らない人のメッセージは受け付けない」安全側に倒している）
+// async なのはプラグインを動的 import で遅延読み込みするため。
+// 戻り値型 `ChannelConfig & Record<string, unknown>` は交差型（intersection type）で、
+// 既知のフィールドに加えプラグイン固有の任意フィールドも保持することを表す。
 export async function parseChannelConfig(
   name: string,
   rawConfig: Record<string, unknown>,
@@ -780,6 +840,8 @@ export async function parseChannelConfig(
   });
   if (multiSessionError) throw new Error(multiSessionError);
 
+  // 【補足】先頭の `...resolvedRawConfig` で生の設定（プラグイン固有フィールド含む）を全部コピーし、
+  // 後続のキーで検証・正規化済みの値に上書きしている（スプレッドは後に書いたキーが勝つ）。
   return {
     ...resolvedRawConfig,
     type: channelType,

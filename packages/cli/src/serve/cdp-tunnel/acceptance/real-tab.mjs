@@ -26,6 +26,19 @@
  * PASS = it prints your real tab's url/title/body (a debugger banner appears).
  */
 
+// 【補足】このファイルの役割（上のヘッダー説明の日本語要約）: Plan C の実 Chrome ローカル検証（issue #5626）。
+// 起動中デーモンの `/cdp` に、puppeteer を使わない素朴な CDP JSON-RPC クライアントで直接接続し、
+// 拡張機能の `chrome.debugger` 経由でユーザーの「実際の」アクティブタブを読む。
+// cdp-tunnel-acceptance.mjs（モック拡張機能・ブラウザ不要）と違い、拡張機能を読み込んだ実 Chrome が必要。
+// 前提: (1) `npm run build` (2) QWEN_SERVE_CDP_TUNNEL_OVER_WS=1 等でトンネル有効のデーモンを起動
+// (3) chrome://extensions で packages/chrome-extension/dist/extension を読み込む
+// (4) Service Worker の DevTools を開いて Worker を起こしておき、通常ページをアクティブタブにする。
+// 合格 = 実タブの url/title/本文が表示される（タブにデバッガーバナーが出る）。
+// 手順の中身は CdpBrowserEmulator（../cdp-browser-emulator.ts）が合成するブラウザ構造を、
+// puppeteer と同じ順序（getVersion → setDiscoverTargets → setAutoAttach ×2）で辿るもの。
+// 【補足】最後は常に process.exit(0) なので、FAIL でも終了コードは 0（結果は出力文字列で判断する）。
+
+// 【補足】Node.js 22 以降はグローバルに WebSocket があるため、ws パッケージを import していない。
 const WS = process.env.WS || `ws://127.0.0.1:${process.env.PORT || 4170}/cdp`;
 const out = {
   connected: false,
@@ -36,6 +49,7 @@ const out = {
   error: null,
 };
 
+// 【補足】WebSocket の open / error イベントを Promise に変換する。どちらか一方が起きたら両方のリスナーを外す。
 function connectWebSocket(url) {
   return new Promise((resolve, reject) => {
     const ws = new WebSocket(url);
@@ -56,6 +70,8 @@ function connectWebSocket(url) {
   });
 }
 
+// 【補足】WebSocket の message.data は実装によって string / ArrayBuffer / TypedArray / Blob の
+// いずれかで届くため、すべて文字列に正規化する。
 async function messageDataToString(data) {
   if (typeof data === 'string') return data;
   if (data instanceof ArrayBuffer) {
@@ -70,6 +86,10 @@ async function messageDataToString(data) {
   return String(data);
 }
 
+// 【補足】最小限の CDP クライアント。
+// - send(): id を採番してコマンドを送り、同じ id の応答で解決する Promise を返す（25 秒でタイムアウト）。
+// - waitForEvent(): predicate に合うフレーム（主にイベント）が届くまで待つ Promise を返す。
+// - handleMessage(): 受信フレームを pending（応答待ち）と eventWaiters（イベント待ち）に振り分ける。
 class CdpClient {
   constructor(ws) {
     this.ws = ws;
@@ -140,6 +160,10 @@ class CdpClient {
   }
 }
 
+// 【補足】puppeteer と同じ手順でページセッション ID を得る:
+//  1. ブラウザレベルで setAutoAttach → タブセッション（type 'tab'）の attachedToTarget を受け取る。
+//  2. そのタブセッション上で再度 setAutoAttach → ページ（type 'page'）の attachedToTarget を受け取る。
+// イベント待ち（waitForEvent）は、取りこぼさないようにコマンド送信「前」に登録している。
 async function getPageSession(client) {
   await client.send('Browser.getVersion');
   await client.send('Target.setDiscoverTargets', { discover: true });
@@ -174,6 +198,8 @@ async function getPageSession(client) {
   return (await pageAttached).params.sessionId;
 }
 
+// 【補足】ページセッション上で Runtime.evaluate を実行し、式の値を返す。このコマンドは
+// エミュレーターから CdpReverseLink 経由で実タブへ転送される（初回はここで遅延アタッチが起きる）。
 async function evaluate(client, sessionId, expression) {
   const result = await client.send(
     'Runtime.evaluate',

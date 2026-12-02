@@ -14,8 +14,8 @@ import type {
 } from '@qwen-code/qwen-code-core/board';
 import { sanitizeTerminalText } from '../../ui/utils/textUtils.js';
 
-// 【補足】ある時点のボード内容。board.ts の status 系処理で組み立てられ、
-// renderBoard（テキスト表示）や JSON 出力にそのまま使われる。
+// 【補足】ある時点のボード内容。board.ts の snapshot() で組み立てられ（`qwen board show`）、
+// renderBoard（テキスト表示）にも --json 指定時の JSON 出力にもそのまま使われる。
 export interface BoardSnapshot {
   board: string;
   tasks: BoardTaskRecord[];

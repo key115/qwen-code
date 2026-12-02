@@ -1,3 +1,12 @@
+// 【補足】このファイルの役割: チャネルサービスの PID ファイル（~/.qwen/channels/service.pid）の読み書き。
+// 「どのプロセスがチャネルサービスを動かしているか」を記録し、二重起動の防止と停止（シグナル送信）に使う。
+// - 書き手: `qwen channel start`（start.ts、owner='channel'）と `qwen serve`（serve/run-qwen-serve.ts、owner='serve'）。
+// - 読み手: start.ts / stop.ts / status.ts / run-qwen-serve.ts の readServiceInfo()。
+// - 安全性の要点:
+//   1. 全操作を pidfile-lock.ts のプロセス間ロックで直列化する。
+//   2. PID 再利用対策として procStart（プロセス開始時刻トークン）を記録し、同じ PID でも別プロセスなら無視する。
+//   3. ~/.qwen が複数マシン・コンテナ（PID 名前空間）で共有される場合に備え、boot ID と pidNs で
+//      「自分の側で書かれた記録か」を判定し、判定できない記録は勝手に消さない。
 import {
   existsSync,
   readFileSync,
@@ -27,6 +36,8 @@ export interface ServiceInfoWorker {
   workerPid?: number;
 }
 
+// 【補足】PID ファイルに JSON で保存される内容。owner は書き手の種類:
+// 'channel' = `qwen channel start` の単独プロセス、'serve' = `qwen serve` がチャネルワーカーを子プロセスで管理する形態。
 export interface ServiceInfo {
   owner: 'channel' | 'serve';
   pid: number;
@@ -62,10 +73,14 @@ export function pidFilePath(): string {
   return path.join(Storage.getGlobalQwenDir(), 'channels', 'service.pid');
 }
 
+// 【補足】正の安全な整数（2^53 未満）だけを PID として認める型ガード。
 function isValidPid(pid: unknown): pid is number {
   return typeof pid === 'number' && Number.isSafeInteger(pid) && pid > 0;
 }
 
+// 【補足】JSON.parse の結果（unknown）を検証して ServiceInfo にする。不正なら null。
+// owner が無い旧形式は 'channel' とみなす。Partial<T> は T の全プロパティを省略可能にした型。
+// 任意項目は「存在するときだけ」結果に含め、元のファイルにない undefined キーを増やさない。
 function parseServiceInfo(value: unknown): ServiceInfo | null {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) {
     return null;
@@ -170,6 +185,7 @@ function parseServiceInfoWorkers(
   return workers;
 }
 
+// 【補足】削除を試み、成功なら true。既に無い等の失敗は false で握りつぶす。
 function unlinkPidFile(filePath: string): boolean {
   try {
     unlinkSync(filePath);
@@ -183,6 +199,7 @@ function unlinkPidFile(filePath: string): boolean {
 // <boot_id>:<starttime> 形式のトークンの起動 ID 部分。
 // なければ null。
 function bootIdOf(procStart: string | null | undefined): string | null {
+  // 【補足】== null（二重イコール）は null と undefined の両方に一致する JS の慣用句。
   if (procStart == null) return null;
   const separator = procStart.indexOf(':');
   return separator === -1 ? null : procStart.slice(0, separator);
@@ -202,6 +219,9 @@ export function isLocalIdentity(info: {
   procStart?: string | null;
   pidNs?: number | null;
 }): boolean {
+  // 【補足】判定順: (1) 記録に pidNs があり自分の名前空間と違えば別環境。
+  // (2) procStart の boot ID が自分の boot ID と違えば別の起動（再起動前）か別マシン。
+  // boot ID を持たない記録（旧形式や Linux 以外）は「ローカル」として扱う。
   if (info.pidNs !== undefined && info.pidNs !== readPidNamespaceId()) {
     return false;
   }
@@ -273,6 +293,8 @@ export function readServiceInfo(): ServiceInfo | null {
   }
 }
 
+// 【補足】実際の読み取りと判定。sweep=true（ロック取得済み）のときだけ不要な記録を削除する。
+// 戻り値が非 null になるのは「ローカルで書かれ、そのプロセスが今も同一プロセスとして生存している」場合のみ。
 function readServiceInfoRecord(
   filePath: string,
   sweep: boolean,
@@ -329,6 +351,8 @@ function readServiceInfoRecord(
   return info;
 }
 
+// 【補足】flag 'wx' は「ファイルが既に存在したら EEXIST で失敗する」排他的作成（O_CREAT|O_EXCL 相当）。
+// 'w' は上書き。二重起動防止は 'wx' の失敗で検出する。
 function writeInfo(info: ServiceInfo, flag: 'w' | 'wx' = 'w'): void {
   const filePath = pidFilePath();
   const dir = path.dirname(filePath);
@@ -362,6 +386,11 @@ function fileExistsError(message: string): NodeJS.ErrnoException {
 // 書き込みを妨げるのは生存する記録か、この側では検証できない記録だけ。
 // 後者は再起動前や同じホームを共有する他のマシン・PID 名前空間の記録で、意図して残し再試行では消さない。
 // 並行起動と誤報しないよう、ファイル名を示す。
+// 【補足】既存ファイルがあった場合の分岐:
+// 1. 読めない/JSON が壊れている → 元の EEXIST をそのまま投げる。
+// 2. 自分の側で検証できない記録 → code 'channel_service_conflict' のエラー（手動削除を案内）。
+// 3. 生存中の自分側の記録 → EEXIST に channelServiceHolder（保持者情報）を付けて投げる。
+// 4. 終了済み・無効なローカル記録 → 削除して 1 回だけ再作成。
 function writeInfoExclusive(info: ServiceInfo): void {
   const filePath = pidFilePath();
   try {
@@ -408,6 +437,9 @@ function writeInfoExclusive(info: ServiceInfo): void {
   }
 }
 
+// 【補足】PID ファイルに書く開始時刻トークンを読む。Linux では読めないまま書くと別プロセスに
+// なりすまされ得る（PID 再利用を見分けられない）ため、1 回再試行してもダメなら例外にする。
+// Linux 以外ではトークンが取れなくても null のまま許容する。
 export function readPidfileProcessToken(pid: number): string | null {
   let procStart = readProcStartToken(pid);
   if (process.platform !== 'linux' || procStart !== null) return procStart;
@@ -454,6 +486,12 @@ export function writeServiceInfo(channels: string[]): void {
   withPidFileLock(() => writeInfoExclusive(info));
 }
 
+// 【補足】`qwen serve`（serve/run-qwen-serve.ts）が、起動時に reserveServeServiceInfo() で作った予約を
+// ワーカー起動後の情報（workerPid / workers 等）で更新する。手順:
+// 1. O_NOFOLLOW（シンボリックリンクを辿らない）で開く。ファイルが無ければ新規に排他的作成して終了。
+// 2. 中身が自分の serve 予約（isOwnServeReservation）でなければ EEXIST エラー（他者の記録は上書きしない）。
+// 3. startedAt と procStart は予約時の値を引き継ぎ、同じファイル記述子で切り詰めて書き直す。
+// 引数の { channels, servePid = process.pid, ... } は分割代入とデフォルト値（Java にない書き方）。
 export function writeServeServiceInfo({
   channels,
   servePid = process.pid,
@@ -525,6 +563,8 @@ export function writeServeServiceInfo({
   });
 }
 
+// 【補足】`qwen serve` の起動初期に PID ファイルを排他的に作成して「予約」する（二重起動防止）。
+// まだワーカー情報は無く、後で writeServeServiceInfo() が埋める。
 export function reserveServeServiceInfo({
   channels,
   servePid = process.pid,
@@ -547,6 +587,9 @@ export function reserveServeServiceInfo({
 
 /** Delete the PID file. */
 // PID ファイルを削除する。
+// 【補足】expected を渡すと、現在のファイルが owner・pid・procStart・startedAt すべて一致する場合だけ削除する
+// （別プロセスが書き直した後の記録を誤って消さないため）。省略時は無条件に削除。
+// start.ts の終了処理や stop.ts、run-qwen-serve.ts から呼ばれる。
 export function removeServiceInfo(expected?: ServiceInfo): void {
   try {
     withPidFileLock((filePath) => {
@@ -580,6 +623,8 @@ export function removeServiceInfo(expected?: ServiceInfo): void {
   }
 }
 
+// 【補足】`qwen serve` の終了時に、自分（servePid）の serve 予約である場合だけ PID ファイルを削除する。
+// 削除できたら true。ロック取得失敗などあらゆる失敗は false。
 export function removeServeServiceInfo(
   servePid: number = process.pid,
 ): boolean {
@@ -605,6 +650,7 @@ export function removeServeServiceInfo(
   }
 }
 
+// 【補足】signalService() の結果。stop.ts がこの値で「停止待ち」「記録削除」「権限エラー表示」を分岐する。
 export type SignalServiceOutcome = 'sent' | 'refused' | 'not-permitted';
 
 /**
@@ -635,6 +681,8 @@ export function signalService(
     if (current !== procStart) return 'refused';
   }
 
+  // 【補足】process.kill() は名前に反して「シグナルを送る」API（既定の SIGTERM は終了要求）。
+  // 権限不足は EPERM、プロセスが存在しない場合は ESRCH の例外になる。
   try {
     process.kill(pid, signal);
     return 'sent';
@@ -657,6 +705,9 @@ export async function waitForExit(
   pollMs: number = 200,
   procStart?: string | null,
 ): Promise<boolean> {
+  // 【補足】pollMs ごとに生存確認し、setTimeout を Promise で包んだ非同期スリープで待つ
+  // （イベントループは止めない。pidfile-lock.ts の同期スリープとの違いに注意）。
+  // procStart を渡すと、PID が別プロセスに再利用された場合も「元のプロセスは終了した」と判定できる。
   const isOriginalProcessAlive = () => isSameProcess(pid, procStart);
   const start = Date.now();
   while (Date.now() - start < timeoutMs) {

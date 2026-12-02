@@ -7,7 +7,18 @@
 import type { ChatRecord } from '../services/chatRecordingService.js';
 import { projectUserTranscriptForDisplay } from './transcript-records.js';
 
+// 【補足】このファイルの役割: セッションログ（ChatRecord の列）は parentUuid で親を指すツリー（森）構造であり、
+// /rewind（巻き戻し）や分岐によって複数の「枝（branch）」を持ちうる。ここでは全レコードを解析して
+// 各枝の葉（leaf）・分岐点・/rewind との関係・最初／最後のユーザー発言などを要約し、
+// 欠落した親・循環・矛盾する親といった構造上の異常を診断（diagnostics）として報告する。
+// 公開 API は inspectConversationBranches のみで、packages/core/src/index.ts から export されている
+// （リポジトリ内の直接の利用はテストのみ。セッション分岐の一覧表示・診断用ツール向け【推測】）。
+// 関連: ./conversation-chain.ts（1 本の枝を一直線化する処理）。
+
+// 【補足】要約テキスト（ユーザー／アシスタント発言）の最大文字数。
 const SUMMARY_TEXT_LIMIT = 200;
+// 【補足】type は 'user' だが、ユーザーが実際に入力したプロンプトではない（通知・cron 実行・
+// ターン途中の割り込みメッセージ・マルチエージェント関連）レコードの subtype。枝のラベル付けから除外する。
 const SYNTHETIC_USER_SUBTYPES = new Set([
   'notification',
   'cron',
@@ -16,9 +27,18 @@ const SYNTHETIC_USER_SUBTYPES = new Set([
   // text the user typed as a prompt to the main model.
   // TODO(multi-agent): an `agent_mention` IS user-typed; consider labelling
   // branches with its `systemPayload.displayText` instead of skipping it.
+  //
+  // 日本語
+  // セッションのマルチエージェント関連レコード: その `message` はモデル向けのエンベロープであり、
+  // ユーザーがメインモデルへのプロンプトとして入力したテキストではない。
+  // TODO(multi-agent): `agent_mention` は実際にはユーザーが入力したものなので、スキップする代わりに
+  // その `systemPayload.displayText` で枝にラベルを付けることを検討する。
   'agent_mention',
   'agent_message',
 ]);
+// 【補足】会話の中身に影響しない「中立な」system レコードの subtype（タイトル設定、成果物スナップショット、
+// ターン結果など）。枝の末尾にこれらだけが付いている場合は取り除き、その手前の実質的なレコードを
+// 「意味上の葉（semantic leaf）」とみなす。
 const NEUTRAL_TAIL_SUBTYPES = new Set([
   'custom_title',
   'session_artifact_event',
@@ -30,12 +50,20 @@ const NEUTRAL_TAIL_SUBTYPES = new Set([
   'goal_turn_end',
 ]);
 
+// 【補足】枝の分類:
+// - 'ordinary': /rewind と無関係な通常の枝
+// - 'rewind-descendant': 枝の経路上に /rewind レコードを含む（巻き戻した後に続いた枝）
+// - 'rewind-sibling': 経路上には含まないが、同じ木の別の枝に /rewind がある（巻き戻しで捨てられた側の枝など）
+// - 'mixed-rewind': 上の両方に当てはまる
 export type ConversationBranchClassification =
   | 'ordinary'
   | 'rewind-descendant'
   | 'rewind-sibling'
   | 'mixed-rewind';
 
+// 【補足】1 本の枝の要約。branchPointUuid は他の枝と分かれる直前の共通祖先（分岐がなければ null）、
+// recordCounts は経路上のレコード種別ごとの件数、startedAt / updatedAt は枝の最初と（物理的な）最後の時刻。
+// `?:` のプロパティは該当テキストがない場合に省略される。
 export interface ConversationBranchSummary {
   leafUuid: string;
   branchPointUuid: string | null;
@@ -55,6 +83,10 @@ export interface ConversationBranchSummary {
   updatedAt: string;
 }
 
+// 【補足】構造上の異常の診断結果（判別可能なユニオン型。kind で種類を区別する）:
+// - 'missing-parent': 親 uuid がファイル内に存在しない（ログの一部欠落）
+// - 'parent-cycle': 親をたどると循環している
+// - 'conflicting-parent': 同じ uuid のレコードが複数あり、それぞれ異なる親を指している
 export type ConversationBranchDiagnostic =
   | {
       kind: 'missing-parent';
@@ -76,6 +108,11 @@ export interface ConversationBranchAnalysis {
   diagnostics: ConversationBranchDiagnostic[];
 }
 
+// 【補足】解析用の索引。
+// - firstByUuid: uuid → 最初に出現したレコード（同じ uuid が複数回書かれることがあるため）
+// - recordsByUuid: uuid → 同じ uuid の全レコード（テキスト抽出時に結合する）
+// - childrenByUuid: 親 uuid → 子 uuid の配列（ファイル内の出現順）
+// - physicalIndexByUuid: uuid → ファイル内で最初に出現した位置（枝の並び順に使う）
 interface ConversationIndex {
   firstByUuid: Map<string, ChatRecord>;
   recordsByUuid: Map<string, ChatRecord[]>;
@@ -84,17 +121,27 @@ interface ConversationIndex {
   diagnostics: ConversationBranchDiagnostic[];
 }
 
+// 【補足】深さ優先探索（DFS）での各ノードの位置。enteredAt / exitedAt は訪問開始／終了時の通し番号で、
+// 「A の区間が B の区間を含む ⇔ A は B の祖先」という性質で祖先判定を O(1) で行うために使う
+// （オイラーツアー／入り時刻・出時刻の手法）。rootUuid はそのノードが属する木のルート。
 interface ForestPosition {
   rootUuid: string;
   enteredAt: number;
   exitedAt: number;
 }
 
+// 【補足】意味上の葉（中立な末尾を除いた葉）と、実際にファイル上で末端にある物理的な葉の組。
 interface SemanticLeaf {
   leafUuid: string;
   physicalLeafUuid: string;
 }
 
+// 【補足】公開エントリポイント。処理の流れ:
+// 1. buildConversationIndex で索引と診断を作る。
+// 2. findSemanticLeaves で各枝の意味上の葉を求める（ファイル上の出現順に並べる）。
+// 3. countLeafDescendants で「各ノードの下に葉がいくつあるか」を数える（2 以上なら分岐点）。
+// 4. /rewind レコードの一覧と、DFS による森の位置情報を作る。
+// 5. 葉ごとに summarizeBranch で要約する。
 export function inspectConversationBranches(
   records: readonly ChatRecord[],
 ): ConversationBranchAnalysis {
@@ -125,6 +172,10 @@ export function inspectConversationBranches(
   return { branches, diagnostics: index.diagnostics };
 }
 
+// 【補足】親がない（または親が存在しない）ノードを木のルートとして、明示的なスタックを使った
+// 反復的 DFS で各ノードに enteredAt / exitedAt を割り当てる。再帰を使わないのは、長い会話でも
+// コールスタックがあふれないようにするため【推測】。子を逆順に積むことで、ファイル内の順に訪問する。
+// exiting: true のフレームは「子をすべて処理し終えた」タイミングを表す。
 function indexForest(index: ConversationIndex): Map<string, ForestPosition> {
   const positions = new Map<string, ForestPosition>();
   let clock = 0;
@@ -165,6 +216,9 @@ function indexForest(index: ConversationIndex): Map<string, ForestPosition> {
   return positions;
 }
 
+// 【補足】レコード列から ConversationIndex を作る。同じ uuid の重複レコードは recordsByUuid にまとめ、
+// 親の値が食い違っていれば 'conflicting-parent'、親が見つからなければ 'missing-parent' を診断に追加する。
+// 親子関係は最初のレコードの parentUuid で決める。最後に循環検出の結果も診断に加える。
 function buildConversationIndex(
   records: readonly ChatRecord[],
 ): ConversationIndex {
@@ -222,6 +276,8 @@ function buildConversationIndex(
   };
 }
 
+// 【補足】各ノードから親をたどり、同じ経路内で既に通ったノードに戻ったら循環として報告する。
+// 一度調べ終えたノードは complete に入れ、以後の探索をそこで打ち切ることで全体を線形時間に近づけている。
 function findParentCycles(
   firstByUuid: ReadonlyMap<string, ChatRecord>,
 ): ConversationBranchDiagnostic[] {
@@ -255,6 +311,11 @@ function findParentCycles(
   return diagnostics;
 }
 
+// 【補足】意味上の葉を求める。
+// 1. 子を持たないノード（物理的な葉）ごとに、末尾の中立レコードを取り除いた葉の候補を求める。
+// 2. ある候補が別の候補の祖先になっている場合（中立レコードを除いた結果、片方が他方の途中に来た場合）、
+//    祖先側は独立した枝ではないので除外する（superseded）。
+// 3. 物理的な葉のファイル内位置の順に並べて返す。
 function findSemanticLeaves(index: ConversationIndex): SemanticLeaf[] {
   const candidates = new Set<string>();
   const physicalLeafBySemanticLeaf = new Map<string, string>();
@@ -300,6 +361,8 @@ function findSemanticLeaves(index: ConversationIndex): SemanticLeaf[] {
     }));
 }
 
+// 【補足】各葉からルートまでの経路上の全ノードについてカウントを 1 増やし、
+// 「そのノードを通る枝（葉）の数」を求める。2 以上のノードは複数の枝の共通祖先＝分岐の候補になる。
 function countLeafDescendants(
   semanticLeaves: readonly string[],
   firstByUuid: ReadonlyMap<string, ChatRecord>,
@@ -313,6 +376,8 @@ function countLeafDescendants(
   return counts;
 }
 
+// 【補足】葉から親方向へ、中立な system レコードを飛ばして最初の実質的なレコードの uuid を返す。
+// ルートまで中立レコードだけ、親が欠落、または循環している場合は null（その葉は枝として扱わない）。
 function collapseNeutralTail(
   leafUuid: string,
   firstByUuid: ReadonlyMap<string, ChatRecord>,
@@ -333,6 +398,9 @@ function collapseNeutralTail(
   return null;
 }
 
+// 【補足】1 本の枝（ルート→葉の経路）の要約を作る。経路上の /rewind（containsRewindUuids）と、
+// 経路外だが同じ木の別の枝にある /rewind（siblingRewindUuids）を集めて分類し、レコード件数・
+// 分岐点以降の最初のユーザー発言・最後のユーザー／アシスタント発言・開始／更新時刻をまとめる。
 function summarizeBranch(
   leafUuid: string,
   physicalLeafUuid: string,
@@ -399,6 +467,8 @@ function summarizeBranch(
   };
 }
 
+// 【補足】葉の 1 つ手前から根に向かってさかのぼり、複数の葉の祖先になっている最初のノード
+// （＝この枝が他の枝と分かれる地点）を返す。なければ null（分岐のない単独の枝）。
 function findBranchPoint(
   chain: readonly string[],
   leafCountByAncestor: ReadonlyMap<string, number>,
@@ -412,6 +482,8 @@ function findBranchPoint(
   return null;
 }
 
+// 【補足】uuid 列を先頭から見て、合成でない（ユーザーが実際に入力した）最初のユーザー発言のテキストを返す。
+// 逆順の列を渡せば「最後の」発言を得られる。
 function findUserText(
   uuids: readonly string[],
   index: ConversationIndex,
@@ -427,6 +499,7 @@ function findUserText(
   return undefined;
 }
 
+// 【補足】uuid 列を先頭から見て、最初にテキストを持つアシスタント発言を返す。
 function findAssistantText(
   uuids: readonly string[],
   index: ConversationIndex,
@@ -439,6 +512,9 @@ function findAssistantText(
   return undefined;
 }
 
+// 【補足】同じ uuid の複数レコードから、指定種別のテキスト Part を連結し、空白を詰めて
+// SUMMARY_TEXT_LIMIT 文字に切り詰める。ユーザー発言は projectUserTranscriptForDisplay で
+// 表示用に整形したテキストを優先する。思考（thought: true）の Part は除外する。
 function extractText(
   records: readonly ChatRecord[],
   type: 'user' | 'assistant',
@@ -471,6 +547,7 @@ function extractText(
     : text;
 }
 
+// 【補足】葉から親をたどってルート→葉の順の uuid 配列を作る。欠落した親や循環に当たったらそこで止める。
 function buildChain(
   leafUuid: string,
   firstByUuid: ReadonlyMap<string, ChatRecord>,
@@ -491,6 +568,8 @@ function buildChain(
   return chain;
 }
 
+// 【補足】/rewind レコードが、この枝と「兄弟関係」（同じ木に属するが、この枝の祖先ではない）にあるかを判定する。
+// 森の位置情報があれば区間の包含で判定し、なければ両者の経路を比較する pathsDiverge にフォールバックする。
 function isSiblingPath(
   leafUuid: string,
   leafChain: readonly string[],
@@ -509,6 +588,7 @@ function isSiblingPath(
   return pathsDiverge(leafChain, buildChain(rewindUuid, firstByUuid));
 }
 
+// 【補足】DFS の訪問区間 [enteredAt, exitedAt] が相手の区間を含んでいれば祖先（自分自身も含む）。
 function isAncestorPosition(
   ancestor: ForestPosition,
   descendant: ForestPosition,
@@ -519,6 +599,9 @@ function isAncestorPosition(
   );
 }
 
+// 【補足】2 つのルート→末端の経路について、最も深い共通ノードを探し、それがどちらの経路でも
+// 末端でなければ（共通ノードの後にそれぞれ別の続きがあれば）「分岐している」と判定する。
+// 共通ノードがなければ false。
 function pathsDiverge(
   left: readonly string[],
   right: readonly string[],
@@ -534,6 +617,7 @@ function pathsDiverge(
   return false;
 }
 
+// 【補足】NEUTRAL_TAIL_SUBTYPES に該当する system レコードかどうか。
 function isNeutralTailRecord(record: ChatRecord): boolean {
   return (
     record.type === 'system' &&
@@ -542,6 +626,7 @@ function isNeutralTailRecord(record: ChatRecord): boolean {
   );
 }
 
+// 【補足】ユーザーが入力したものではない合成のユーザーレコード（外部通知、cron など）かどうか。
 function isSyntheticUserRecord(record: ChatRecord): boolean {
   return (
     record.externalInputKind === 'notification' ||
@@ -550,10 +635,12 @@ function isSyntheticUserRecord(record: ChatRecord): boolean {
   );
 }
 
+// 【補足】/rewind コマンドで書き込まれる system レコード（subtype: 'rewind'）かどうか。
 function isRewindRecord(record: ChatRecord | undefined): boolean {
   return record?.type === 'system' && record.subtype === 'rewind';
 }
 
+// 【補足】/rewind との関係（経路上に含むか／兄弟にあるか）から分類を決める。
 function classifyBranch(
   containsRewind: boolean,
   hasSiblingRewind: boolean,

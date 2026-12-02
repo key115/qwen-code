@@ -4,6 +4,19 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: スマートフォンなど別端末の Web Shell をデーモンと「ペアリング」する REST ルート群。
+// 流れ:
+// 1. 認証済みの運用者が POST /web-shell/pairing を呼ぶと、ワンタイムの秘密値を URL フラグメント
+//    （#pairing=...）に埋め込んだ招待 URL と、端末表示用の QR コード文字列を返す（有効期限 60 秒）。
+// 2. 別端末がその URL を開き、秘密値を Bearer として POST /web-shell/pairing/exchange を呼ぶと、
+//    長期利用の端末トークン（deviceId 付き）と交換される。招待は 1 回限りで削除される。
+// 3. GET /web-shell/devices と DELETE /web-shell/devices/:id でペアリング済み端末を一覧・失効させる。
+// セキュリティ上の工夫: 秘密値はサーバー側では SHA-256 ダイジェストでのみ保持し、交換時は Origin も照合する。
+// ループバック（127.0.0.1 等）にのみ bind している場合や、トークン不要の開放状態では他端末から届かない／
+// 意味が無いため、ペアリング機能自体を無効（active: false）にする。
+// 登録元: packages/cli/src/serve/server.ts（グローバルな Bearer 認証ミドルウェアより前に登録されるため、
+// 各ルートが自前で bearerAuth を付けている）。資格情報の保持は ../local-control/credentials.ts の CredentialStore。
+
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import express, { type Application, type Request } from 'express';
 import { bearerAuth } from '../auth.js';
@@ -20,12 +33,15 @@ import {
 import { ACCESS_LOG_REJECT_LOCAL } from '../server/access-log.js';
 import type { RateLimiterInstance } from '../rate-limit.js';
 
+// 【補足】招待（ペアリングコード）の有効期間。
 const PAIRING_TTL_MS = 60_000;
 
+// 【補足】秘密値の SHA-256 ハッシュ（16 進）。招待テーブルのキーとして使い、秘密値そのものはメモリに残さない。
 function digest(secret: string): string {
   return createHash('sha256').update(secret).digest('hex');
 }
 
+// 【補足】リクエストが届いたプロトコルと Host ヘッダーから、クライアントが見ているオリジンの URL を組み立てる。
 function requestUrl(req: Request): URL {
   return new URL(`${req.protocol}://${req.headers.host}`);
 }
@@ -46,6 +62,16 @@ export function registerWebShellPairingRoutes(
   // so it classifies through `isIpv4MappedLoopback`. `isLoopbackBind` itself
   // stays spelling-exact: the boot-time token check and the Host allowlist
   // depend on the raw value.
+  //
+  // 日本語
+  // ループバック判定の半分は、運用者の表記（`127.1` など）を Node の bind と同じ方法で正規化する。これにより、
+  // 省略表記のループバックで待ち受けているリスナーでも Local Control 側の対処経路が維持され、運用者自身の
+  // マシンでしか使えない招待を発行してしまうことがない。IPv4 射影ループバック表記（`::ffff:127.0.0.1`）は
+  // 同じループバック専用ソケットに bind するが、WHATWG での直列化形式が `LOOPBACK_BINDS` にもドット区切り
+  // 4 つ組の形にも一致しないため、`isIpv4MappedLoopback` で分類する。`isLoopbackBind` 自体は表記に厳密な
+  // ままにしてある。起動時のトークン確認と Host の許可リストが生の値に依存しているためである。
+  // 【補足】available(): ペアリングが使える条件 = ループバック以外に bind している、かつプライマリリスナーへの
+  // リクエストである、かつ認証なしで通れる開放状態ではない。
   const boundHost = canonicalHost(hostname);
   const available = (req: Request) =>
     !isLoopbackBind(boundHost) &&
@@ -53,6 +79,10 @@ export function registerWebShellPairingRoutes(
     listenerIdentityOf(req).kind === 'primary' &&
     !credentials.isOpen({ kind: 'primary' });
 
+  // 【補足】招待の交換。まだ認証トークンを持たない端末が呼ぶので bearerAuth は付けず、代わりに
+  // 送信元 IP 単位のレート制限（総当たり対策）を先に適用する。
+  // 秘密値は base64url の 43 文字（32 バイト）で、招待の存在・期限・オリジン一致（URL のオリジンと
+  // Origin ヘッダー）をすべて満たした場合のみ端末トークンを発行する。失敗理由は区別せず 401 で返す。
   app.post(
     '/web-shell/pairing/exchange',
     (req, res, next) => {
@@ -96,6 +126,8 @@ export function registerWebShellPairingRoutes(
       // The id is what makes the credential addressable later: the operator
       // screen lists paired devices and revokes them individually, so the
       // exchange response has to name the device it just created.
+      // この id によって、後から資格情報を指定できるようになる。運用者の画面はペアリング済み端末を一覧表示して
+      // 個別に失効させるので、交換の応答では今作成した端末を名指しする必要がある。
       const deviceId = randomUUID();
       if (!credentials.addWebShellToken(deviceId, token)) {
         res.status(409).json({
@@ -114,6 +146,9 @@ export function registerWebShellPairingRoutes(
   // that only a restart clears. Each route states its own authorization here
   // for the same reason as issuance above — this module mounts before the
   // global bearer middleware.
+  // 端末管理はペアリングのもう半分なので同じ面（surface）に置く。再起動でしか消せない資格情報ではなく、
+  // 運用者が一覧・失効できる資格情報にするためである。上の発行と同じ理由で、各ルートはここで自分の認可を
+  // 明示している。このモジュールはグローバルな Bearer 認証ミドルウェアより前にマウントされるからである。
   app.get('/web-shell/devices', bearerAuth(credentials), (_req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     res.json({ devices: credentials.listWebShellDevices() });
@@ -128,6 +163,13 @@ export function registerWebShellPairingRoutes(
     res.json({ revoked: true });
   });
 
+  // 【補足】招待の発行。リクエストの Host がループバックやワイルドカード（0.0.0.0 等）だと他端末から到達できない
+  // URL になるため、ホスト名を差し替える:
+  // - ワイルドカードで bind している場合: LAN のネットワークインターフェース候補から選ぶ（候補が複数で
+  //   未指定なら interfaces 一覧を返し、クライアントに address を選ばせる）
+  // - 特定ホストで bind している場合: そのホスト名を使う
+  // 招待テーブルは期限切れを掃除した上で最大 64 件に制限し、溢れたら最も古いもの（Map は挿入順）を捨てる。
+  // encrypted は HTTPS かどうか（HTTP だと LAN 上で盗聴されうることを UI で警告するため【推測】）。
   app.post(
     '/web-shell/pairing',
     bearerAuth(credentials),

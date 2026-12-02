@@ -312,10 +312,19 @@ function pluginsFromConfig(
 
 /**
  * Persists the list of marketplace sources the user has added.
+ *
+ * 日本語
+ * ユーザーが追加したマーケットプレイスソースの一覧を永続化する。
+ * 【補足】`constructor(private readonly filePath: string)` は TypeScript の「パラメータプロパティ」で、
+ * Java でいうフィールド宣言＋コンストラクタ代入を 1 行で書いたもの。
+ * filePath は extensionManager.ts でユーザーの設定ディレクトリ配下の JSON ファイルとして渡される。
+ * 毎回ファイルを読み直す（メモリにキャッシュしない）ため、他プロセスの更新も次回の read で反映される。
  */
 export class SourceRegistryStore {
   constructor(private readonly filePath: string) {}
 
+  // 【補足】ファイルを読んで配列を返す。ファイルが無い・読めない・壊れている場合はいずれも空配列。
+  // 読み取りエラーと JSON 破損で扱いを分けている点に注意（破損時のみ退避＝quarantine する）。
   read(): ExtensionSource[] {
     let content: string;
     try {
@@ -335,6 +344,14 @@ export class SourceRegistryStore {
       // almost all users), so without an stderr line the user's source list
       // would appear to vanish with no trail. Mirror the
       // `quarantineCorruptFile` pattern and surface it on stderr too.
+      //
+      // 日本語
+      // 一時的な読み取りエラー（権限不足/ファイルを開きすぎ 等）の場合、ファイル自体は正常かもしれないので
+      // 退避（quarantine）はしない。退避するのは下の JSON パース失敗時だけ。
+      //
+      // `debugLogger.error` は QWEN_DEBUG_LOG_FILE が設定されている場合しか出力されない（ほぼ全ユーザーは未設定）。
+      // stderr に 1 行出さないと、ユーザーのソース一覧が痕跡なく消えたように見えてしまう。
+      // `quarantineCorruptFile` と同じパターンで stderr にも表示する。
       process.stderr.write(
         `[warn] Could not read marketplace registry at ${this.filePath}: ${
           error instanceof Error ? error.message : String(error)
@@ -350,12 +367,18 @@ export class SourceRegistryStore {
       // Genuine corruption: move the file aside so the next `add`/`remove`
       // write can't clobber a recoverable (e.g. truncated) source list with
       // the empty default returned below.
+      //
+      // 日本語
+      // 本当に壊れている場合: ファイルを脇へ移動し、次の `add`/`remove` の書き込みが、
+      // 復旧可能かもしれない（例: 途中で切れた）ソース一覧を下で返す空のデフォルトで上書きしないようにする。
       debugLogger.error('Corrupt marketplace registry:', parseError);
       quarantineCorruptFile(this.filePath);
       return [];
     }
   }
 
+  // 【補足】親ディレクトリを作成したうえで、アトミック書き込み（一時ファイル→rename）で保存する。
+  // 書き込み途中でクラッシュしても中途半端な JSON が残らないようにするため。
   private write(sources: ExtensionSource[]): void {
     fs.mkdirSync(path.dirname(this.filePath), { recursive: true });
     atomicWriteFileSync(this.filePath, JSON.stringify(sources, null, 2));
@@ -363,6 +386,10 @@ export class SourceRegistryStore {
 
   /**
    * Adds (or replaces, when name/source matches) a marketplace source.
+   *
+   * 日本語
+   * マーケットプレイスソースを追加する（name か source が一致する既存エントリがあれば置き換える）。
+   * 【補足】filter の条件は「name も source も異なるものだけ残す」なので、どちらか一方でも一致すれば除去される。
    */
   add(source: ExtensionSource): void {
     const sources = this.read().filter(
@@ -373,7 +400,7 @@ export class SourceRegistryStore {
     this.write(sources);
   }
 
-  /** Removes a marketplace by name. Returns true if anything was removed. */
+  /** Removes a marketplace by name. Returns true if anything was removed. （名前でマーケットプレイスを削除する。何か削除できたら true を返す） */
   remove(name: string): boolean {
     const sources = this.read();
     const next = sources.filter((s) => s.name !== name);
@@ -390,6 +417,17 @@ export class SourceRegistryStore {
  * single de-duplicated {@link DiscoveredPlugin} array, tagging which entries are
  * already installed. Marketplaces that fail to load are skipped (and logged) so
  * one bad source does not break discovery.
+ *
+ * 日本語
+ * 設定済みの各マーケットプレイスを読み込み、プラグイン一覧を平坦化して重複を除いた
+ * {@link DiscoveredPlugin} 配列にまとめ、インストール済みのエントリに印を付ける。
+ * 読み込みに失敗したマーケットプレイスはスキップ（ログ出力）し、1 つの不良ソースで発見処理全体が壊れないようにする。
+ * 【補足】処理の流れ:
+ *   1. 全ソースを Promise.all で並行に読み込む（各ソースの例外は個別に catch して [] を返すので、全体は reject しない）。
+ *   2. ローカルソースは resolveExistingLocalExtensionSource で実在パスへ解決する（cwd 指定時は cwd 基準）。
+ *   3. loadMarketplaceConfigFromSource でマーケットプレイス設定を取得（networkPolicy でネットワーク利用を制御）。
+ *   4. pluginsFromConfig で表示用データに変換し、最後に `marketplace/plugin` キーで重複除去する。
+ * 呼び出し元: extensionManager.ts の ExtensionManager.discoverPlugins()。
  */
 export async function discoverPlugins(
   sources: readonly ExtensionSource[],
@@ -435,6 +473,10 @@ export async function discoverPlugins(
 
   // De-duplicate by `${marketplaceName}/${pluginName}` to keep distinct plugins
   // that happen to share a name across different sources.
+  //
+  // 日本語
+  // `${marketplaceName}/${pluginName}` で重複を除去する。異なるソース間でたまたま同名の
+  // 別プラグインがあっても、両方とも残せるようにするため。
   const seen = new Set<string>();
   const deduped: DiscoveredPlugin[] = [];
   for (const plugin of results.flat()) {

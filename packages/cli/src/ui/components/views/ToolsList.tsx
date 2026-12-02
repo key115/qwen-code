@@ -4,6 +4,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: /tools コマンド（ui/commands/toolsCommand.ts）の結果として、
+// 利用可能なツールの一覧を描画する Ink コンポーネント。
+// - showDescriptions が true（`/tools desc`）のときは内部名とツール説明（Markdown として描画）も表示する。
+// - fixedOnly のツールは「モデルからは呼ばれず、メディアポリシー経由でのみ実行される」旨を注記する。
+// - deferred（遅延ロード）のツールには「(on demand)」を付け、末尾に tool_search による読み込みの説明を出す。
+//   遅延ツールは最初からモデルにスキーマを送らず、必要時に tool_search で読み込むことでコンテキスト（トークン）を節約する。
 import type React from 'react';
 import { Box, Text } from 'ink';
 import { theme } from '../../semantic-colors.js';

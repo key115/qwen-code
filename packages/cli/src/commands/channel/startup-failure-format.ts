@@ -4,6 +4,11 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: `qwen channel reload` / `set` / `status`（reload.ts, set.ts, status.ts）が
+// デーモンから受け取ったエラーや「チャネル起動失敗（startup failure）」情報を、安全に端末へ表示するための整形関数群。
+// - デーモンの応答は信頼できない入力として扱い、型を 1 つずつ確認してから使う。
+// - 表示前に資格情報（トークン等）を伏字化（redact）し、制御文字の除去と長さ制限を行う。
+// - 想定外の形の値は例外を出さずに読み飛ばす（表示用の処理で CLI を落とさないため）。
 import { redactLogCredentials } from '@qwen-code/acp-bridge/logRedaction';
 import { sanitizeLogText } from '@qwen-code/channel-base';
 import { normalizeWorkerDiagnostic } from '../../serve/channel-worker-diagnostics.js';
@@ -14,6 +19,8 @@ import {
   MAX_CHANNEL_STARTUP_FAILURE_MESSAGE_LENGTH,
 } from '../../serve/channel-worker-startup-ipc.js';
 
+// 【補足】無害化の 3 段階: (1) ワーカー診断文字列の正規化（serve/channel-worker-diagnostics.ts）→
+// (2) URL やヘッダー中の資格情報を伏字化 → (3) 制御文字除去と最大長での切り詰め。
 function sanitizeValue(value: string, maxLength: number): string {
   const normalized = normalizeWorkerDiagnostic(value);
   return sanitizeLogText(redactLogCredentials(normalized), maxLength);
@@ -26,6 +33,9 @@ export function sanitizeChannelCommandValue(
   return sanitizeValue(value, maxLength);
 }
 
+// 【補足】任意の例外値から表示用メッセージを取り出す。JS では Error 以外（文字列や任意のオブジェクト）も
+// throw できるため、message プロパティが無ければ String(error) を使う。Reflect.get() を try で囲むのは、
+// getter（プロパティ取得時に実行される関数）が例外を投げる悪意ある・壊れたオブジェクトへの備え。
 export function safeChannelCommandErrorMessage(error: unknown): string {
   let value: string;
   try {
@@ -43,6 +53,8 @@ export function safeChannelCommandErrorMessage(error: unknown): string {
   return sanitizeChannelCommandValue(value) || 'Unknown error';
 }
 
+// 【補足】SDK が投げた HTTP エラーの body が「チャネルワーカー起動失敗」（code: 'channel_worker_start_failed'）
+// の応答本文なら、その本文を返す。それ以外は undefined。結果は formatChannelStartupFailures() に渡す。
 export function channelStartupFailureBody(error: unknown): unknown {
   if (!error || (typeof error !== 'object' && typeof error !== 'function')) {
     return undefined;
@@ -60,6 +72,11 @@ export function channelStartupFailureBody(error: unknown): unknown {
   }
 }
 
+// 【補足】source（ワーカー状態やエラー本文）の startupFailures 配列を表示行に変換する。
+// - 最大 MAX_CHANNEL_STARTUP_FAILURES 件まで。超過または startupFailuresTruncated=true なら「省略あり」の行を追加。
+// - phase は 'connect' のみ受け付け、channel・message が空でない文字列であることを確認する。
+// - workspace は項目の値、無ければ fallbackWorkspaceCwd（set.ts がワーカーのパスを渡す）を使う。
+// 出力例: [Channel] Startup failure (workspace=/repo, channel=tg, phase=connect, code=E_AUTH): ...
 export function formatChannelStartupFailures(
   source: unknown,
   fallbackWorkspaceCwd?: string,

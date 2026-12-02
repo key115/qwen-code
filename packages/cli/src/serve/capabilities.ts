@@ -4,6 +4,16 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: `qwen serve` デーモンが `/capabilities` で広告（advertise）する
+// 機能タグ（ServeFeature）の一覧を決める。
+// - 機能タグの定義本体（各タグの導入プロトコルバージョン `since` など）は SDK 側の
+//   packages/sdk-typescript/src/daemon/capabilities.ts の SERVE_CAPABILITY_REGISTRY にあり、
+//   ここでは再 export したうえで「実行時の設定に応じて出す/出さない」を判定する。
+// - クライアント（SDK・Web Shell）は「タグがある = その機能が使える」という契約に依存する。
+// - 呼び出し元: packages/cli/src/serve/server/serve-features.ts と run-qwen-serve.ts が
+//   getAdvertisedServeFeatures() をトグル付きで呼び、routes/capabilities.ts が
+//   応答を組み立てる。
+
 import {
   SERVE_CAPABILITY_REGISTRY,
   SERVE_PROTOCOL_VERSION,
@@ -27,6 +37,16 @@ export {
  * Per-deployment feature toggles surfaced through `/capabilities`.
  *
  * advertised.
+ *
+ * 日本語
+ * `/capabilities` を通じて公開される、デプロイごとの機能トグル。
+ *
+ * 【注意: 実装との差異】2 段落目が「advertised.」の 1 語だけになっており、元の英語
+ * コメントの文が途中で欠落していると思われる。【推測】本来は「各トグルが true の
+ * ときに対応する条件付きタグが広告される」という趣旨。
+ *
+ * 【補足】各フィールドは省略可能（`?:`）で、未指定は「無効」とみなされる。
+ * 下の CONDITIONAL_SERVE_FEATURES の述語（predicate）がこれを読む。
  */
 export interface AdvertiseFeatureToggles {
   hostedHarness?: boolean;
@@ -42,6 +62,15 @@ export interface AdvertiseFeatureToggles {
    * opting in or out afterwards is seen on the next request. Left unset by the
    * pre-runtime bootstrap envelope, which reads no workspace settings and so
    * omits the tag even when the runtime envelope will advertise it.
+   *
+   * 日本語
+   * この応答について、デーモンがワークスペースのエージェント協調ルート
+   * （`agent_collaboration_v1`）を提供しているかどうか。起動時のスナップショットではなく、
+   * 呼び出し時に `experimental.agentCollaboration` から解決する。ルートが存在するか
+   * どうかは起動時に決まるが、その後ワークスペースがオプトイン / アウトした場合は
+   * 次のリクエストで反映される。ランタイム前のブートストラップ用エンベロープでは
+   * 未設定のまま（ワークスペース設定を読まないため）で、ランタイムのエンベロープが
+   * 広告する場合でもそちらではタグを省く。
    */
   agentCollaborationEnabled?: boolean;
   mcpPoolActive?: boolean;
@@ -64,6 +93,10 @@ export interface AdvertiseFeatureToggles {
   /**
    * Whether the daemon exposes the channel worker reload route
    * (`channel_reload`). Set while the runtime manager is enabled.
+   *
+   * 日本語
+   * デーモンがチャネルワーカーの再読み込みルート（`channel_reload`）を公開しているか。
+   * ランタイムマネージャーが有効な間に設定される。
    */
   channelReloadAvailable?: boolean;
   channelControlAvailable?: boolean;
@@ -71,16 +104,28 @@ export interface AdvertiseFeatureToggles {
   /**
    * Whether the daemon will accept client-hosted MCP servers over the WS
    * (`client_mcp_over_ws`, issue #5626).
+   *
+   * 日本語
+   * デーモンが WS（WebSocket）経由でクライアント側にホストされた MCP サーバーを
+   * 受け入れるか（`client_mcp_over_ws`、issue #5626）。
    */
   clientMcpOverWsEnabled?: boolean;
   /**
    * Whether the daemon exposes the Plan C `/cdp` tunnel endpoint
    * (`cdp_tunnel_over_ws`, issue #5626).
+   *
+   * 日本語
+   * デーモンが Plan C の `/cdp` トンネルエンドポイント（Chrome DevTools Protocol を
+   * WS で中継する）を公開しているか（`cdp_tunnel_over_ws`、issue #5626）。
    */
   cdpTunnelOverWsEnabled?: boolean;
   /**
    * Whether the daemon can register browser automation MCP tools for the CDP
    * tunnel (`browser_automation_mcp`, issue #5626).
+   *
+   * 日本語
+   * デーモンが CDP トンネル用のブラウザ自動操作 MCP ツールを登録できるか
+   * （`browser_automation_mcp`、issue #5626）。
    */
   browserAutomationMcpAvailable?: boolean;
   voiceWsAvailable?: boolean;
@@ -99,6 +144,10 @@ export interface AdvertiseFeatureToggles {
   /**
    * Whether the HTTP ACP surface is enabled (default on; opts out via
    * QWEN_SERVE_ACP_HTTP=0). Workspace-qualified ACP is only advertised when on.
+   *
+   * 日本語
+   * HTTP の ACP 経路が有効か（既定で有効。QWEN_SERVE_ACP_HTTP=0 で無効化できる）。
+   * ワークスペース修飾付きの ACP は、これが有効なときだけ広告される。
    */
   acpHttpEnabled?: boolean;
   realtimeVoiceEnabled?: boolean;
@@ -139,6 +188,36 @@ export interface AdvertiseFeatureToggles {
  * here whose predicate isn't honored by `getAdvertisedServeFeatures`
  * fails the suite — adoption-of-record for the Map shape rather than
  * relying on a hand-maintained invariant.
+ *
+ * 日本語
+ * 広告するかどうかが実行時の設定に依存する `ServeFeature` の部分集合（例えば
+ * `require_auth` は、デーモンが `--require-auth` 付きで起動されたときだけ告知される）。
+ * 各エントリーは機能キーと `AdvertiseFeatureToggles` に対する述語の組で、トグルの
+ * 判定が機能キーのすぐ隣にあるため、条件付きタグの追加は 4 か所ではなく
+ * **連動した 2 か所の変更** で済む:
+ *
+ * 1. `SERVE_CAPABILITY_REGISTRY`（`packages/sdk-typescript/src/daemon/capabilities.ts`
+ *    で定義され、ここで再 export）に、`since` プロトコルバージョン付きでタグを登録する
+ *    （ベースラインのタグと同じ）。
+ * 2. この Map に、タグとトグル述語を対応付けるエントリーを追加する（述語が新しい
+ *    フィールドを読む必要があれば、先に `AdvertiseFeatureToggles` を拡張する）。
+ *
+ * 以前の `Set` + 機能ごとの `if` 分岐という形では、連動した変更が 4 か所（レジストリ、
+ * Set、トグルのインターフェース、述語の分岐）必要で、分岐を書き忘れると黙って
+ * 「閉じる側に失敗（fail-CLOSED）」していた。fail-CLOSED 自体は良いが、タグを追加する
+ * 貢献者からは見えない。Map の形では述語の判定と集合への所属が 1 つのエントリーに
+ * まとまるので、将来の貢献者は述語を登録する（トグルが有効なときに広告）か、
+ * Map にまったく登録しない（ベースラインのタグと同様に無条件で広告）かのどちらかに
+ * なり、どちらも意図的で、黙った書き忘れにはならない。
+ *
+ * 失敗によるレビュー担保: `server.test.ts` の
+ * `every conditional tag advertises when its toggle is on` テストがこの Map のキーを
+ * 走査するので、将来ここに追加したタグの述語を `getAdvertisedServeFeatures` が
+ * 尊重しなければテストスイートが失敗する。手で維持する不変条件に頼るのではなく、
+ * Map の形を採用した記録としての担保。
+ *
+ * 【補足】`ReadonlyMap<K, V>` は読み取り専用ビューの型で、外部から set/delete できない
+ * （Java の Collections.unmodifiableMap に近い）。値は (toggles) => boolean の関数。
  */
 export const CONDITIONAL_SERVE_FEATURES: ReadonlyMap<
   ServeFeature,
@@ -357,6 +436,10 @@ export const CONDITIONAL_SERVE_FEATURES: ReadonlyMap<
     // creation, but the capability becomes meaningful only once a secondary
     // runtime exists. Until then the qualified primary route is only an alias
     // for the always-available legacy `/acp` surface.
+    // （複数形のルートは、アプリ作成後に登録されるワークスペースのために事前に
+    // マウントされているが、この機能が意味を持つのはセカンダリのランタイムが存在して
+    // から。それまでは、修飾付きのプライマリ用ルートは常に使える旧来の `/acp` の
+    // 別名にすぎない）
     (toggles) =>
       toggles.acpHttpEnabled === true &&
       toggles.multiWorkspaceSessionsEnabled === true,
@@ -365,6 +448,8 @@ export const CONDITIONAL_SERVE_FEATURES: ReadonlyMap<
     'workspace_qualified_voice',
     // Like qualified ACP, the plural Voice surface is mounted ahead of time
     // but only becomes useful once the daemon has a secondary runtime.
+    // （修飾付き ACP と同様、複数形の Voice 経路は事前にマウントされるが、
+    // デーモンがセカンダリのランタイムを持って初めて役に立つ）
     (toggles) =>
       toggles.acpHttpEnabled === true &&
       toggles.multiWorkspaceSessionsEnabled === true,
@@ -387,6 +472,14 @@ export const CONDITIONAL_SERVE_FEATURES: ReadonlyMap<
     // an `Authorization` header on a WebSocket, so the Web Shell carries the
     // bearer token in the `Sec-WebSocket-Protocol` subprotocol, which the ACP
     // upgrade listener verifies (see acp-http/index.ts).
+    //
+    // 日本語
+    // `/voice/stream` の WS エンドポイントが存在する限り広告する。トークンの設定
+    // （や `--require-auth`）があってももう抑止しない。ブラウザは WebSocket に
+    // `Authorization` ヘッダーを付けられないので、Web Shell はベアラートークンを
+    // `Sec-WebSocket-Protocol` のサブプロトコルに載せて送り、ACP のアップグレード
+    // リスナーがそれを検証する（acp-http/index.ts 参照）。
+    // 【補足】他と違い `!== false` なので、未指定（undefined）でも広告される（既定で有効）。
     'voice_transcribe',
     (toggles) => toggles.voiceWsAvailable !== false,
   ],
@@ -404,14 +497,18 @@ export const CONDITIONAL_SERVE_FEATURES: ReadonlyMap<
   ['web_terminal', (toggles) => toggles.acpHttpEnabled === true],
 ]);
 
+// 【補足】レジストリに登録された全機能タグの凍結済み配列（広告候補の母集合）。
 export const SERVE_FEATURES = Object.freeze(
   Object.keys(SERVE_CAPABILITY_REGISTRY) as ServeFeature[],
 );
 
+// 【補足】サポートするプロトコルバージョン配列内での位置。配列は古い順に並んでいる前提で、
+// 位置の大小をバージョンの新旧比較に使う。
 function serveProtocolVersionIndex(version: ServeProtocolVersion): number {
   return SUPPORTED_SERVE_PROTOCOL_VERSIONS.indexOf(version);
 }
 
+// 【補足】機能の導入バージョン（since）が、指定のプロトコルバージョン以前かどうか。
 function isFeatureAvailableInProtocol(
   feature: ServeFeature,
   protocolVersion: ServeProtocolVersion,
@@ -430,7 +527,14 @@ export function getRegisteredServeFeatures(): ServeFeature[] {
  * carrying `hostedPersona`, filtered to the current protocol. Membership
  * is a curation fact declared once — in the registry — so adding a tag to
  * the persona is a registry edit, and a second or third list cannot
- * exist to drift. */
+ * exist to drift.
+ *
+ * 日本語
+ * ホスト型ペルソナ（hosted persona）用に厳選されたタグ集合: レジストリのエントリーの
+ * うち `hostedPersona` を持つものを、現在のプロトコルで絞り込んだものちょうど。
+ * 所属は（レジストリで）一度だけ宣言される厳選情報なので、ペルソナへのタグ追加は
+ * レジストリの編集で行い、ずれうる 2 つ目・3 つ目のリストは存在しえない。
+ * 【補足】routes/capabilities.ts がホスト型ペルソナの応答を作るときに使う。 */
 export function hostedPersonaServeFeatures(): ServeFeature[] {
   return SERVE_FEATURES.filter((feature) => {
     if (!isFeatureAvailableInProtocol(feature, SERVE_PROTOCOL_VERSION))
@@ -442,6 +546,9 @@ export function hostedPersonaServeFeatures(): ServeFeature[] {
   });
 }
 
+// 【補足】実際に広告する機能タグを求める本体。(1) プロトコルバージョンで導入済みか、
+// (2) 条件付きタグならトグル述語が true か、の 2 段で絞り込む。
+// 引数はどちらも省略可能（既定値付き引数）で、省略時は現行プロトコル・全トグル無効。
 export function getAdvertisedServeFeatures(
   protocolVersion: ServeProtocolVersion = SERVE_PROTOCOL_VERSION,
   toggles: AdvertiseFeatureToggles = {},
@@ -453,16 +560,24 @@ export function getAdvertisedServeFeatures(
     // this gate every daemon would advertise the conditional tags
     // regardless of operator opt-in, breaking the "tag presence =
     // behavior is on" contract clients depend on.
+    //
+    // 日本語
+    // 条件付きタグは機能ごとのトグル述語を通し、ベースラインのタグ（Map にエントリーが
+    // 無いもの）は無条件で広告する。このゲートが無いと、運用者がオプトインしたかに
+    // 関係なく全デーモンが条件付きタグを広告してしまい、クライアントが依存する
+    // 「タグがある = その振る舞いが有効」という契約が壊れる。
     const predicate = CONDITIONAL_SERVE_FEATURES.get(feature);
     if (predicate !== undefined) return predicate(toggles);
     return true;
   });
 }
 
+// 【補足】トグルをすべて無効とした場合の広告タグ（ベースライン + 既定で有効なもの）。
 export function getServeFeatures(): ServeFeature[] {
   return getAdvertisedServeFeatures();
 }
 
+// 【補足】`/capabilities` 応答の protocolVersions（現行バージョンとサポート一覧）を作る。
 export function getServeProtocolVersions(): ServeProtocolVersions {
   return {
     current: SERVE_PROTOCOL_VERSION,

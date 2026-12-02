@@ -4,6 +4,11 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割:
+// - 管理ダイアログ（manage/AgentsManagerDialog.tsx）の表示ステップ（MANAGEMENT_STEPS.AGENT_VIEWER）。
+// - 選択されたサブエージェントのファイルパス・ツール・モデル・色・説明・システムプロンプトを読み取り専用で表示する。
+// - キー入力は処理せず、Esc による戻りは親ダイアログが担う。
+
 import { Box, Text } from 'ink';
 import { theme } from '../../../semantic-colors.js';
 import { shouldShowColor, getColorForDisplay } from '../utils.js';
@@ -25,6 +30,7 @@ export const AgentViewerStep = ({ selectedAgent }: AgentViewerStepProps) => {
 
   const agent = selectedAgent;
 
+  // 【補足】tools が未指定（undefined）なら全ツールが使えるため '*' と表示する。
   const toolsDisplay = agent.tools ? agent.tools.join(', ') : '*';
 
   return (

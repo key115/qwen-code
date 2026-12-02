@@ -71,8 +71,7 @@ export const TRANSCRIBE_AUDIO_DEFAULTS = {
   chunkSeconds: 180,
 } as const;
 
-/** Output file the transcript artifact is written to (staging-relative). */
-// 文字起こし成果物の書き込み先ファイル（ステージング相対）。
+/** Output file the transcript artifact is written to (staging-relative). （文字起こし成果物の書き込み先ファイル（ステージング相対）） */
 // 【注意: 実装との差異】このコメントの直後に対応する定数が無く、取り残されたコメントになっている。
 // 実際の出力ファイル名は execute() 内で policyOutputFileName() により都度生成される。
 

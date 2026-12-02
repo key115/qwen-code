@@ -4,6 +4,17 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: `qwen daemon <start|status|logs|stop|restart|token>` の実装。
+// 「デーモン」とはバックグラウンドで常駐する `qwen serve`（HTTP/ACP サーバー）プロセスのこと。
+// - start: `qwen serve` を切り離した（detached）子プロセスとして起動し、検出用レコード（discovery record）の
+//   公開を待って成功を報告する。--wait ならランタイムの準備完了まで待つ。
+// - status / logs / stop / restart / token: 検出用ディレクトリのレコード（packages/cli/src/serve/daemon-discovery.ts）
+//   を読んで対象デーモンを特定し、HTTP（/health, /daemon/status）や OS のプロセス情報で状態を調べる。
+// PID の再利用や別コンテナ（PID 名前空間）のレコードを誤って操作しないよう、PID 名前空間・プロセス開始時刻・
+// コマンドラインを照合してからシグナルを送ったり Bearer トークンを送ったりする点が設計上の要。
+// 親コマンド登録は packages/cli/src/commands/register-top-level-commands.ts。
+// プロセス照合のヘルパー（listenerIdentityVerified 等）は packages/cli/src/commands/attach.ts からも使われる。
+
 import type { DaemonStatusResponse } from '../serve/daemon-status.js';
 import { commandMetadata } from './command-metadata.js';
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
@@ -33,6 +44,10 @@ import {
 } from '../utils/stdioHelpers.js';
 import { sanitizeTerminalText } from '../ui/utils/textUtils.js';
 
+// 【補足】タイムアウト/ポーリング間隔の定数群（単位はミリ秒。`1_000` の `_` は数値区切りで値は 1000）。
+// HEALTH/DETAIL: /health と /daemon/status の HTTP 待ち時間、STOP: 停止待ち、FOLLOW: logs --follow の監視間隔、
+// PROCESS_START_*: レコード記録時刻とプロセス開始時刻の照合許容幅（前 10 分・後 5 秒）、
+// START_*: 子プロセスがレコードを公開するまで、START_READY_*: --wait 時のランタイム準備完了まで。
 const HEALTH_TIMEOUT_MS = 1_000;
 const DETAIL_TIMEOUT_MS = 1_500;
 const STOP_TIMEOUT_MS = 10_000;
@@ -58,6 +73,8 @@ const START_READY_POLL_MS = 250;
 const START_SETTLE_TIMEOUT_MS = 3_000;
 const START_SETTLE_POLL_MS = 100;
 
+// 【補足】文字列リテラルのユニオン型（Java の enum に近いが、実体はただの文字列）。
+// running: HTTP 応答あり / unreachable: 応答なしだが死亡とも断定できない / stale: プロセスが消えた古いレコード。
 type DaemonHealth = 'running' | 'unreachable' | 'stale';
 
 interface DaemonStatusRow {
@@ -71,6 +88,10 @@ interface StatusArgs {
   detail?: boolean;
 }
 
+// 【補足】条件型（conditional type）と mapped type を使った「再帰的にすべてのプロパティを省略可能にする」型。
+// オブジェクトならキーごとに `?` を付けて中身にも再帰適用し、プリミティブならそのまま。
+// 旧版デーモンが一部項目を返さない可能性があるため、メモリー詳細をこの型で受ける。
+// Pick<T, K> は型 T からキー K だけを抜き出すユーティリティ型。
 type PartialMemory<T> = T extends object
   ? { [K in keyof T]?: PartialMemory<T[K]> }
   : T;
@@ -79,6 +100,8 @@ type DaemonMemoryDetail = PartialMemory<{
   limits: Pick<DaemonStatusResponse['limits'], 'memory'>;
 }>;
 
+// 【補足】/daemon/status?detail=summary の応答を CLI 表示用に要約した形。summarizeDaemonStatus() が作る。
+// starting=true はランタイムがまだ起動中（issue code が daemon_runtime_starting）であることを示す。
 interface DaemonDetailSummary extends DaemonMemoryDetail {
   status: string;
   version?: string;
@@ -127,6 +150,7 @@ interface TokenArgs {
   remove?: boolean;
 }
 
+// 【補足】ISO 8601 形式の時刻文字列から現在までの経過ミリ秒を返す（解釈できなければ 0、負にはしない）。
 function age(iso: string, now = Date.now()): number {
   const started = Date.parse(iso);
   return Number.isFinite(started) ? Math.max(0, now - started) : 0;
@@ -140,6 +164,9 @@ function age(iso: string, now = Date.now()): number {
 // 記録されたデーモンプロセスの開始時刻。
 // POSIX では ps の lstart、Windows では PowerShell の Get-Process の StartTime を使う。
 // 時刻を確認できなければ undefined を返し、呼び出し側はシグナルの送信を見送る。
+// 【補足】spawnSync は外部コマンドを同期実行して終了まで待つ（Java の ProcessBuilder + waitFor に近い）。
+// POSIX では LC_ALL=C / LANG=C を指定し、ps の日付出力を英語ロケールに固定して Date.parse で読めるようにする。
+// 戻り値は epoch ミリ秒。
 export function processStartTime(pid: number): number | undefined {
   if (process.platform === 'win32') {
     const result = spawnSync(
@@ -182,6 +209,10 @@ export function processStartMatchesRecord(
   recordStartedAt: string,
   processStartedAt: number | undefined,
 ): boolean {
+  // 【補足】開始時刻やレコード時刻が不明な場合は「一致しない」と断定できないので true（判定保留）を返す。
+  // 許容範囲は [記録時刻 - 10 分, 記録時刻 + 5 秒]。
+  // 【注意: 実装との差異】上の JSDoc は「意図的に片側だけ」と説明しているが、実装は
+  // PROCESS_START_LEAD_MS による下限も設けた両側チェックになっている（下の行内コメントがその理由を説明）。
   if (processStartedAt === undefined) return true;
   const recorded = Date.parse(recordStartedAt);
   if (!Number.isFinite(recorded)) return true;
@@ -254,6 +285,8 @@ export function processParentTable(): Map<number, number> | undefined {
   if (result.status !== 0 || typeof result.stdout !== 'string') {
     return undefined;
   }
+  // 【補足】各行「PID 親PID」を数値に分解して Map<PID, 親PID> を作る。`pid!` の `!` は
+  // 非 null アサーション（undefined でないとコンパイラに伝えるだけで実行時チェックはしない）。
   const parents = new Map<number, number>();
   for (const line of result.stdout.split(/\r?\n/)) {
     const [pid, parent] = line.trim().split(/\s+/).map(Number);
@@ -271,6 +304,8 @@ export function isProcessAncestor(
   pid: number,
   parents: ReadonlyMap<number, number>,
 ): boolean {
+  // 【補足】親をたどるループ。seen で訪問済みを記録し、親子表の循環（PID 再利用で起こりうる）で
+  // 無限ループにならないようにする。PID 0 以下（カーネル/ルート）に達したら終了。
   const seen = new Set<number>();
   let current = parents.get(pid);
   while (current !== undefined && current > 0 && !seen.has(current)) {
@@ -288,6 +323,9 @@ export function isProcessAncestor(
  */
 // Windows の process.kill は TerminateProcess で、終了ハンドラーを実行せずデーモンの子プロセスが残る。
 // そこで OS の信頼できる場所にある taskkill を使い、ツリーをまとめて終了する。
+// 【補足】Windows では force に関係なく taskkill /T（子孫ごと）/F（強制）で終了する。PATH 上の taskkill ではなく
+// %SystemRoot%\System32 の絶対パスを使うのは、PATH 汚染で偽の実行ファイルを起動しないため。
+// POSIX では SIGTERM（通常終了要求。デーモン側で後始末できる）か SIGKILL（強制終了）を送る。
 export function terminateTree(pid: number, force: boolean): void {
   if (process.platform === 'win32') {
     const taskkill = `${process.env['SystemRoot'] ?? 'C:\\Windows'}\\System32\\taskkill.exe`;
@@ -297,6 +335,7 @@ export function terminateTree(pid: number, force: boolean): void {
   process.kill(pid, force ? 'SIGKILL' : 'SIGTERM');
 }
 
+// 【補足】経過時間を「45s / 12m / 3h / 2d」のように最上位の単位 1 つで丸めて表示する。
 export function formatDaemonAge(ms: number): string {
   const seconds = Math.max(0, Math.floor(ms / 1000));
   if (seconds < 60) return `${seconds}s`;
@@ -307,6 +346,8 @@ export function formatDaemonAge(ms: number): string {
   return `${Math.floor(hours / 24)}d`;
 }
 
+// 【補足】デーモンから受け取った文字列を端末に出す前に、制御文字（ANSI エスケープ等）とタブ・改行を除去する。
+// 外部由来の値で端末表示や 1 行 1 レコードの出力形式を崩されないための防御。
 function sanitize(value: string): string {
   return sanitizeTerminalText(value).replace(/[\t\n]/g, '');
 }
@@ -345,6 +386,9 @@ export function listenerIdentityVerified(
   alive: (pid: number) => boolean = isProcessAlive,
   startedAt: (pid: number) => number | undefined = processStartTime,
 ): boolean {
+  // 【補足】引数の既定値に関数を渡しているのは依存性注入（DI）のため。テストで生存判定や開始時刻取得を
+  // 差し替えられる。判定は 名前空間一致 → 生存 → 記録時刻が有効 → 開始時刻取得可 → 時刻が整合 の順で、
+  // どれか 1 つでも満たさなければ false（＝トークン送信やシグナル送信をしない安全側）。
   if (!pidResolvableHere(record, currentNamespace)) return false;
   if (!alive(record.pid)) return false;
   if (!Number.isFinite(Date.parse(record.startedAt))) return false;
@@ -353,6 +397,10 @@ export function listenerIdentityVerified(
   return processStartMatchesRecord(record.startedAt, started);
 }
 
+// 【補足】レコードの URL の /health に 1 秒タイムアウトで GET し、DaemonHealth を判定する。
+// AbortSignal.timeout() は指定時間後に自動で中断される中断シグナル（AbortSignal）。
+// redirect: 'manual' はリダイレクトを追わない設定（別ホストへ誘導されるのを防ぐ）。
+// 応答の中身は見ず、「HTTP 応答が返ったか」だけを生存の証拠として使う。
 export async function probeHealth(
   record: DaemonDiscoveryRecord,
 ): Promise<DaemonHealth> {
@@ -381,6 +429,7 @@ export async function probeHealth(
   }
 }
 
+// 【補足】値が「空でない普通のオブジェクト」ならそのまま返し、null・配列・空オブジェクト・プリミティブなら undefined。
 function nonemptyStatusObject(
   value: unknown,
 ): Record<string, unknown> | undefined {
@@ -392,6 +441,11 @@ function nonemptyStatusObject(
     : undefined;
 }
 
+// 【補足】/daemon/status の JSON（型が信用できない unknown）を検証しながら DaemonDetailSummary に要約する。
+// v=1 かつ status が文字列でなければ undefined（非対応の応答）。各項目は typeof で型を確かめたものだけ採用し、
+// `...(条件 ? { key } : {})` の条件付きスプレッドで「値があるときだけプロパティを追加」している。
+// `(issue): issue is Record<...> => ...` は型ガード関数で、filter 後の配列要素の型を絞り込む。
+// 外部プロセスの応答なので、旧版・壊れた応答でも例外を出さずに表示できることを優先している。
 export function summarizeDaemonStatus(
   value: unknown,
 ): DaemonDetailSummary | undefined {
@@ -472,6 +526,8 @@ export function summarizeDaemonStatus(
   };
 }
 
+// 【補足】要約を取得できており（文字列＝エラー説明ではない）、status が error でなく、起動中でもなければ準備完了。
+// 戻り値型 `detail is DaemonDetailSummary` は型述語で、true のとき呼び出し側で detail の型が絞り込まれる。
 export function isDaemonReady(
   detail: DaemonDetailSummary | string,
 ): detail is DaemonDetailSummary {
@@ -482,6 +538,11 @@ export function isDaemonReady(
   );
 }
 
+// 【補足】/daemon/status?detail=summary を取得して要約を返す。失敗時は例外ではなく理由の文字列を返す
+// （戻り値のユニオン型 `DaemonDetailSummary | string` で成功/失敗を表す）。
+// Bearer 認証のデーモンには tokenOverride か環境変数 QWEN_SERVER_TOKEN を送るが、allowToken=false
+// （リスナーの身元未確認）なら送らない。PID 再利用で別プロセスがポートを握っている場合に、
+// 秘密のトークンを第三者へ渡してしまうのを防ぐため。
 export async function fetchDaemonDetail(
   record: DaemonDiscoveryRecord,
   allowToken: boolean,
@@ -516,6 +577,10 @@ export async function fetchDaemonDetail(
   }
 }
 
+// 【補足】`daemon start --wait` 用。期限まで pollMs ごとに状態を取得し、準備完了になるまで待つ。
+// 各周回の前後でプロセスの身元（listenerIdentityVerified）を確かめ、途中で終了・入れ替わったら即失敗を返す。
+// 期限切れなら最後に得た結果（要約または理由文字列）を返す。
+// `await new Promise((resolve) => setTimeout(resolve, pollMs))` は Java の Thread.sleep に相当する非同期の待機。
 export async function waitForDaemonReady(
   record: DaemonDiscoveryRecord,
   token: string | undefined,
@@ -596,6 +661,8 @@ export async function awaitDaemonStartupSettled(
     fetchDaemonDetail(candidate, false),
   alive: (pid: number) => boolean = isProcessAlive,
 ): Promise<DaemonStartupSettlement> {
+  // 【補足】died() は子プロセスの終了コード/終了シグナルが設定されたか、PID が消えたかを判定する。
+  // probe の await 中に死ぬこともあるため、取得前・分類時・結果返却前の各時点で毎回確認している。
   const died = (): boolean =>
     child.exitCode !== null || child.signalCode !== null || !alive(record.pid);
   const deadline = Date.now() + timeoutMs;
@@ -618,6 +685,9 @@ export async function awaitDaemonStartupSettled(
   }
 }
 
+// 【補足】`daemon status --detail` の 1 行表示を作る。例:
+// `qwen daemon: port 4170: status=ok version=0.x uptime=3h sessions=2(+1 admitting) issues=0`
+// デーモン由来の文字列は sanitize() を通す。
 export function formatDaemonDetail(
   record: DaemonDiscoveryRecord,
   detail: DaemonDetailSummary | string,
@@ -643,6 +713,9 @@ export function formatDaemonDetail(
   );
 }
 
+// 【補足】操作対象のデーモンを選ぶ規則: --port 指定ならそのポートのもの、--all なら全件、
+// 指定なしで登録が 1 件だけならそれ、複数あれば空配列（曖昧なので選ばない）。
+// 空になった理由の説明は selectionError() が作る。
 export function selectDaemonEntries(
   entries: readonly DaemonDiscoveryEntry[],
   options: { port?: number; all?: boolean },
@@ -678,12 +751,15 @@ function selectionError(
   return undefined;
 }
 
+// 【補足】テキストの末尾 count 行を返す（末尾の改行で生じる空行は除く）。CRLF にも対応。
 export function tailLines(text: string, count: number): string[] {
   const lines = text.split(/\r?\n/);
   if (lines.length > 0 && lines[lines.length - 1] === '') lines.pop();
   return lines.slice(-count);
 }
 
+// 【補足】レコードに logPath が無い（旧版デーモン等）場合のログの既定位置。
+// 検出用ディレクトリの親の下の debug/daemon/daemon.log。
 function fallbackLogPath(): string {
   return path.join(
     path.dirname(resolveDaemonDiscoveryDir()),
@@ -699,6 +775,7 @@ function logPathFor(record: DaemonDiscoveryRecord): string {
     : fallbackLogPath();
 }
 
+// 【補足】PID が消えるまで STOP_POLL_MS ごとに確認し、期限内に終了したら true を返す。
 async function waitForExit(pid: number, timeoutMs: number): Promise<boolean> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
@@ -708,6 +785,8 @@ async function waitForExit(pid: number, timeoutMs: number): Promise<boolean> {
   return !isProcessAlive(pid);
 }
 
+// 【補足】デーモンとして再起動する CLI 本体の場所を決める。環境変数 QWEN_CLI_ENTRY があれば優先し、
+// なければ現在のプロセスのスクリプト（process.argv[1]）を使う。
 function resolveCliEntry(): string | undefined {
   const configured = process.env['QWEN_CLI_ENTRY'];
   if (configured) return path.resolve(configured);
@@ -719,6 +798,10 @@ function isJavaScriptEntry(entry: string): boolean {
   return /\.(?:c|m)?js$|\.tsx?$/i.test(entry);
 }
 
+// 【補足】子プロセスとして起動する `serve` のコマンドラインを組み立てる。
+// エントリが .js/.cjs/.mjs/.ts/.tsx なら Node 実行ファイル（process.execPath）＋現在の Node オプション
+// （process.execArgv。例: tsx ローダー）＋スクリプトで起動し、それ以外（単一バイナリ等）は直接実行する。
+// --no-token-qr は QR コード表示の抑止（バックグラウンドでは見る人がいないため）。
 export function buildDaemonStartArgs(options: {
   entry: string;
   port: number;
@@ -763,6 +846,9 @@ export function formatDaemonStartSummary(
   ].join('\n');
 }
 
+// 【補足】デーモンを起動するとき子プロセスの環境変数から削除するキー。起動元 CLI セッションの ID や
+// 内部用トークン・ソケットを引き継ぐと、デーモンが起動元セッションの一部として振る舞ったり、
+// 秘密情報が漏れたりするため。`as const` で readonly なリテラル型のタプルになる。
 const START_ENV_DROP = [
   'QWEN_CODE_CLI',
   'QWEN_CODE_NO_RELAUNCH',
@@ -781,6 +867,7 @@ const START_ENV_DROP = [
   'QWEN_CODE_MESSAGING_SOCKET',
 ] as const;
 
+// 【補足】起動失敗ログ（start-*.log）の保持期間。24 時間。
 const START_LOG_MAX_AGE_MS = 24 * 60 * 60_000;
 
 /**
@@ -802,6 +889,7 @@ export function resolveStartEnvPath(
   // Object.hasOwn to distinguish it from an unset variable.
   // 明示的な空文字列にも意味があり、環境の初期化処理は Object.hasOwn で未設定と区別する。
   if (value === '') return '';
+  // 【補足】`~` 始まりはホームディレクトリ展開を子プロセス側に任せるため、そのまま渡す。
   if (value === '~' || value.startsWith('~/') || value.startsWith('~\\')) {
     return value;
   }
@@ -825,6 +913,8 @@ export function buildDaemonStartEnv(
   token: string | undefined,
   cwd: string = process.cwd(),
 ): NodeJS.ProcessEnv {
+  // 【補足】手順: 1) env をコピー（元の process.env は変更しない） 2) START_ENV_DROP と QWEN_CODE_PRIVATE_*
+  // を削除 3) QWEN_RUNTIME_DIR / QWEN_HOME の相対パスを cwd 基準で絶対化 4) token があれば QWEN_SERVER_TOKEN に設定。
   const child = { ...env };
   for (const key of START_ENV_DROP) {
     delete child[key];
@@ -870,6 +960,9 @@ export function sweepStaleStartLogs(dir: string, now = Date.now()): void {
   }
 }
 
+// 【補足】--workspace の各値を絶対パス化し、serve 本体と同じ検証・正規化（validateAndCanonicalizeWorkspaceInput）
+// を通す。run-qwen-serve.js は重いモジュールなので、必要時だけ動的 import する。
+// 不正なワークスペースはここで例外となり、子プロセスを起動する前に失敗できる。
 export async function canonicalizeStartWorkspaces(
   rawWorkspaces: readonly string[],
 ): Promise<string[]> {
@@ -881,6 +974,7 @@ export async function canonicalizeStartWorkspaces(
   );
 }
 
+// 【補足】起動失敗時に、子プロセスのログの末尾 40 行を stderr に出して原因の手がかりにする。
 async function printStartLogTail(file: string): Promise<void> {
   try {
     const text = await fsp.readFile(file, 'utf8');
@@ -893,6 +987,17 @@ async function printStartLogTail(file: string): Promise<void> {
   }
 }
 
+// 【補足】`qwen daemon start` の本体。処理の流れ:
+//  1. 引数検証: --conversations-dir の重複、CLI エントリの特定、ワークスペースの正規化。
+//  2. 認証まわりの検証: --require-auth / --save-token はトークン必須。ループバック以外（外部公開）の
+//     bind もトークン必須。--token はプロセス一覧（ps）から見えるので環境変数を推奨する警告を出す。
+//  3. 同じ主ワークスペースのデーモンが既に動いていれば（--port 指定時を除き）拒否。
+//  4. 検出用ディレクトリに起動ログ start-<pid>-<時刻>.log を作り、`serve` を detached で spawn。
+//  5. 子の PID を持つ検出用レコードが現れるまで最大 30 秒ポーリング。
+//  6. レコードが出たら: 古いトークンを掃除し、--save-token なら保存、--wait なら準備完了を待ち、
+//     そうでなければ短い猶予（awaitDaemonStartupSettled）で即死しないかを確認。結果を表示する。
+//  7. 失敗時は起動ログの末尾を表示して終了コード 1。成功時は起動ログを削除する。
+// エラーは process.exit() ではなく process.exitCode = 1 を設定して return する（出力のフラッシュを妨げないため）。
 async function handleStart(argv: StartArgs): Promise<void> {
   ignoreBrokenPipe();
   const conversationsDir = argv['conversations-dir'];
@@ -910,6 +1015,8 @@ async function handleStart(argv: StartArgs): Promise<void> {
     return;
   }
 
+  // 【補足】yargs は同じオプションが複数回指定されると配列、1 回なら文字列を渡すので両方に対応する。
+  // 未指定ならカレントディレクトリを唯一のワークスペースとする。先頭が主ワークスペース（primary）になる。
   const rawWorkspaces = Array.isArray(argv.workspace)
     ? argv.workspace
     : argv.workspace
@@ -958,6 +1065,8 @@ async function handleStart(argv: StartArgs): Promise<void> {
     );
   }
 
+  // 【補足】重複起動の検出。レコードが残っていても PID が死んでいる・PID が再利用されている場合は
+  // 「動いていない」とみなす（processStartMatchesRecord で開始時刻を照合）。
   const primary = workspaces[0]!;
   const existing = readDaemonDiscoveries().entries.find(
     (candidate) =>
@@ -976,6 +1085,8 @@ async function handleStart(argv: StartArgs): Promise<void> {
     return;
   }
 
+  // 【補足】ディレクトリは所有者のみアクセス可（0o700）、起動ログも所有者のみ読み書き可（0o600）で作る。
+  // ログのファイルディスクリプタを子の stdout/stderr に渡すため、同期 API（openSync）で開いている。
   const logDir = resolveDaemonDiscoveryDir();
   fs.mkdirSync(logDir, { recursive: true, mode: 0o700 });
   sweepStaleStartLogs(logDir);
@@ -991,6 +1102,10 @@ async function handleStart(argv: StartArgs): Promise<void> {
     requireAuth: argv['require-auth'],
   });
   const env = buildDaemonStartEnv(process.env, token);
+  // 【補足】spawn のオプション: cwd=主ワークスペース、detached=true で親（この CLI）から切り離した
+  // 別プロセスグループにし、stdin は無視、stdout/stderr は起動ログへ。windowsHide でコンソール窓を出さない。
+  // 子にファイルディスクリプタを渡した後は親側で閉じてよい（子は複製を保持している）。
+  // ReturnType<typeof spawn> は「spawn 関数の戻り値の型」を取り出す型演算（ChildProcess と同じ）。
   let child: ReturnType<typeof spawn>;
   try {
     child = spawn(command, args, {
@@ -1017,6 +1132,9 @@ async function handleStart(argv: StartArgs): Promise<void> {
     process.exitCode = 1;
     return;
   }
+  // 【補足】unref() で、子プロセスが生きていても親のイベントループが終了を待たないようにする
+  // （これにより `daemon start` コマンド自体はすぐ終了でき、デーモンだけが残る）。
+  // 'error' イベント（実行ファイルが見つからない等）は非同期に届くので、変数に記録して下のループで確認する。
   child.unref();
 
   let spawnError: Error | undefined;
@@ -1041,6 +1159,8 @@ async function handleStart(argv: StartArgs): Promise<void> {
   }
 
   if (record) {
+    // 【補足】同じポートで過去のデーモン（別 PID）用に保存されたトークンを削除し、今回の PID に紐づけて保存し直す。
+    // `token!` は --save-token 時にトークン必須を検証済みなので非 null アサーションで済ませている。
     removeStaleDaemonTokens(record.port, record.pid);
     if (argv['save-token']) {
       try {
@@ -1071,6 +1191,7 @@ async function handleStart(argv: StartArgs): Promise<void> {
         : await awaitDaemonStartupSettled(record, child);
     const startupFailed = readyFailed || settled === 'exited';
 
+    // 【補足】--json 指定時は、起動の成否に関わらず機械可読な JSON を 1 行出力する（失敗は終了コードで判別）。
     if (argv.json === true) {
       writeStdoutLine(
         JSON.stringify({
@@ -1140,6 +1261,13 @@ async function handleStart(argv: StartArgs): Promise<void> {
   process.exitCode = 1;
 }
 
+// 【補足】`qwen daemon status` の本体。検出用レコードをすべて読み、各デーモンの /health を順に確認する。
+// - --prune: stale（PID 消滅）のレコードと保存トークンを削除する。削除時に expectedPid を渡し、
+//   別インスタンスが同じポートで書き直したレコードを誤って消さないようにしている。
+// - --detail: running のものだけ /daemon/status を並列（Promise.all）で取得。Bearer 認証のデーモンには
+//   身元確認が取れた場合だけトークンを送る。
+// - --json: 1 デーモン 1 行の JSON（JSON Lines 形式）、それ以外は表形式で表示する。
+// ignoreBrokenPipe() は `| head` などで出力先が先に閉じても EPIPE で異常終了しないようにする設定。
 async function handleStatus(argv: StatusArgs): Promise<void> {
   ignoreBrokenPipe();
   const { entries, invalid } = readDaemonDiscoveries();
@@ -1250,6 +1378,8 @@ async function handleStatus(argv: StatusArgs): Promise<void> {
   writeStdoutLine('Use `qwen daemon logs --port <port> --follow` to tail one.');
 }
 
+// 【補足】ログファイルの末尾 count 行を表示し、続けて --follow で追跡を始めるためのバイト位置（ファイルサイズ）を返す。
+// ファイルが無ければメッセージを出して 0 を返し、それ以外の読み込みエラーは呼び出し元へ再送出する。
 async function printTail(file: string, count: number): Promise<number> {
   let text: string;
   try {
@@ -1271,6 +1401,13 @@ async function printTail(file: string, count: number): Promise<number> {
   }
 }
 
+// 【補足】`tail -F` 相当のログ追跡。startOffset から FOLLOW_POLL_MS（250ms）ごとにファイルを確認し、
+// 増えた分（drain）だけ読んで出力する。
+// - ファイルの inode が変わった（ログローテーションで差し替え）: 旧ファイルの残りを読み切ってから新ファイルを先頭から読む。
+// - サイズが offset より小さくなった（切り詰め）: 先頭から読み直す。
+// - ファイルが無い: 次の周回で再オープンを試みる。
+// 終了条件: SIGINT（Ctrl+C）/ SIGTERM を受けた、stdout が閉じた（EPIPE 等）。終了時は finally でハンドルを閉じる。
+// Awaited<ReturnType<typeof fsp.open>> は「fsp.open が返す Promise の中身の型」（FileHandle）を取り出す型演算。
 export async function followFile(
   file: string,
   startOffset: number,
@@ -1302,6 +1439,8 @@ export async function followFile(
   };
   await openCurrent();
   writeStderrLine(`qwen daemon: following ${file} (Ctrl+C to stop)`);
+  // 【補足】シグナルハンドラーで stopped フラグを立て、ループを自然に抜けさせる（即 exit しないので
+  // finally のクローズ処理が確実に走る）。一度呼ばれたら自分自身の登録を解除する。
   let stopped = false;
   const stop = () => {
     stopped = true;
@@ -1344,6 +1483,8 @@ export async function followFile(
   }
 }
 
+// 【補足】`qwen daemon logs [--port] [--lines N] [--follow]` の本体。対象デーモンを 1 つ選び、
+// レコードの logPath（無ければ既定位置）の末尾 N 行（既定 50）を表示、--follow なら追跡を続ける。
 async function handleLogs(argv: LogsArgs): Promise<void> {
   ignoreBrokenPipe();
   const { entries } = readDaemonDiscoveries();
@@ -1375,6 +1516,15 @@ async function handleLogs(argv: LogsArgs): Promise<void> {
   }
 }
 
+// 【補足】`qwen daemon stop [--port | --all] [--force]` の本体。選択した各デーモンについて:
+//  1. /health で stale ならレコードとトークンを掃除するだけで終了。
+//  2. シグナル送信前の安全確認（どれか 1 つでも不合格なら拒否して failed=true）:
+//     自分自身の PID でない / PID 名前空間が一致 / 開始時刻が読める / 開始時刻がレコードと整合 /
+//     コマンドラインに "serve" と "qwen" または "cli.js" を含む / Windows では --force 必須（強制終了しかないため）。
+//     これらは PID 再利用で無関係なプロセスを kill する事故を防ぐための多重チェック。
+//  3. SIGTERM（Windows は taskkill）を送り、最大 10 秒終了を待つ。終了すればレコードとトークンを削除。
+//  4. 終わらなければ --force 時のみ SIGKILL で再試行。それでも残れば失敗を報告。
+// 1 件でも失敗があれば終了コード 1。
 async function handleStop(argv: StopArgs): Promise<void> {
   ignoreBrokenPipe();
   const { entries } = readDaemonDiscoveries();
@@ -1502,6 +1652,10 @@ async function handleStop(argv: StopArgs): Promise<void> {
   if (failed) process.exitCode = 1;
 }
 
+// 【補足】`qwen daemon token [--port] [--remove] [--json]` の本体。`daemon start --save-token` で
+// 保存したトークンを表示（または --remove で削除）する。対象はちょうど 1 つのデーモンでなければならない。
+// トークンは (port, pid) の組で保存されるため、同じポートでも別 PID のデーモン用トークンは読まれない。
+// 【補足】表示したトークンは端末やログに残るので、取り扱いは利用者の責任になる。
 async function handleToken(argv: TokenArgs): Promise<void> {
   ignoreBrokenPipe();
   const { entries } = readDaemonDiscoveries();
@@ -1553,6 +1707,10 @@ async function handleToken(argv: TokenArgs): Promise<void> {
   );
 }
 
+// 【補足】`daemon restart` の実行計画。buildDaemonRestartPlan() が作り、runDaemonRestart() が実行する。
+// error があれば再起動不可（他のフィールドは無い）。command + stopArgs / startArgs は、この CLI 自身を
+// 子プロセスとして `daemon stop` / `daemon start --wait` で呼び出すためのコマンドライン。
+// 計画（純粋な計算）と実行（副作用）を分けているのはテストしやすくするため【推測】。
 export interface DaemonRestartPlan {
   error?: string;
   /** Lines printed before the stop leg. */
@@ -1577,6 +1735,13 @@ export function buildDaemonRestartPlan(
   execArgv: readonly string[] = process.execArgv,
   baseEnv: NodeJS.ProcessEnv = process.env,
 ): DaemonRestartPlan {
+  // 【補足】レコードから元の起動条件を復元して再起動計画を作る。判定の順序:
+  //  1. HTTPS（TLS 設定はレコードに無い）は非対応。
+  //  2. 起動時ワークスペース（startupWorkspaces）を決める。旧版レコードで判別できなければエラー。
+  //  3. Web Shell / --require-auth は「引数 → レコード → 既定」の優先順（`??` の連鎖）で決め、
+  //     レコードに情報が無く推測した場合は notices で利用者に知らせる。
+  //  4. Bearer 認証が必要なのにトークンが無ければエラー（起動時生成トークンは記録されないため復元不可）。
+  //  5. 子プロセス用の環境変数・stop/start の引数を組み立てる。
   let protocol = '';
   try {
     protocol = new URL(record.url).protocol;
@@ -1657,6 +1822,9 @@ export function buildDaemonRestartPlan(
     );
   }
 
+  // 【補足】トークンはコマンドライン引数ではなく環境変数 QWEN_SERVER_TOKEN で子に渡す（ps から見えないように）。
+  // Bearer 不要なら継承した QWEN_SERVER_TOKEN を削除し、認証なしデーモンに認証が付かないようにする。
+  // `token!` は bearer 時に token の存在を上で検証済みのための非 null アサーション。
   const javaScriptEntry = isJavaScriptEntry(entry);
   const command = javaScriptEntry ? process.execPath : entry;
   const prefix = javaScriptEntry ? [...execArgv, entry] : [];
@@ -1745,6 +1913,9 @@ export async function daemonRejectsToken(
   }
 }
 
+// 【補足】runDaemonRestart() が使う外部依存（子プロセス実行・レコード読み込み・親子関係判定・
+// ワークスペース検証・トークン検証）をまとめたインターフェース。本番では defaultRestartDeps を使い、
+// テストではモックに差し替える（コンストラクタ注入の代わりに引数で渡す DI）。
 export interface DaemonRestartDeps {
   run(
     command: string,
@@ -1757,6 +1928,8 @@ export interface DaemonRestartDeps {
   rejectsToken(record: DaemonDiscoveryRecord, token: string): Promise<boolean>;
 }
 
+// 【補足】本番用の依存実装。run は stdio: 'inherit' で子の出力をそのまま端末に流し、終了まで同期的に待つ。
+// hostedBy(pid) は「この CLI プロセスが pid の子孫か」（＝デーモン配下のシェルから実行されているか）を判定する。
 const defaultRestartDeps: DaemonRestartDeps = {
   run: (command, args, env) =>
     spawnSync(command, [...args], { stdio: 'inherit', env }),
@@ -1783,6 +1956,15 @@ export async function runDaemonRestart(
   plan: DaemonRestartPlan,
   deps: DaemonRestartDeps = defaultRestartDeps,
 ): Promise<number> {
+  // 【補足】処理の流れ:
+  //  1. 計画エラー・通知を表示。
+  //  2. 停止前チェック: 自分がそのデーモン配下で動いていないか / ワークスペースが今も有効か /
+  //     稼働中デーモンが渡すトークンを拒否しないか（拒否されるなら再起動後に接続できなくなるため中止）。
+  //  3. 保存済みトークンを停止前に読み取っておく。
+  //  4. `daemon stop` を実行。失敗してもレコードが消えていれば（自然終了済み）起動へ進む。
+  //  5. `daemon start --wait` を実行し、同じポートに新しい PID/開始時刻のレコードが出たか確認。
+  //  6. 保存済みトークンがあれば新しい PID 用に保存し直す。
+  // 戻り値は終了コード（0 = 成功）。
   if (plan.error) {
     writeStderrLine(`qwen daemon: ${plan.error}`);
     return 1;
@@ -1899,6 +2081,7 @@ export async function runDaemonRestart(
   return 0;
 }
 
+// 【補足】`qwen daemon restart` の本体。対象を 1 つ選び、CLI エントリを特定して計画を作り、実行する。
 async function handleRestart(argv: RestartArgs): Promise<void> {
   ignoreBrokenPipe();
   const target = selectRestartTarget(
@@ -1934,6 +2117,9 @@ async function handleRestart(argv: RestartArgs): Promise<void> {
   if ((await runDaemonRestart(record, plan)) !== 0) process.exitCode = 1;
 }
 
+// 【補足】以下は各サブコマンドの yargs 定義（オプション宣言と handler への受け渡し）。
+// CommandModule<unknown, StartArgs> のジェネリクスで handler の argv が StartArgs 型になる。
+// boolean オプションは yargs が自動で `--no-xxx` 形式（例: --no-web）も受け付ける。
 const startCommand: CommandModule<unknown, StartArgs> = {
   command: 'start',
   describe: 'Start a local qwen serve daemon in the background',
@@ -2131,6 +2317,8 @@ const tokenCommand: CommandModule<unknown, TokenArgs> = {
   },
 };
 
+// 【補足】`qwen daemon` の親コマンド。6 つのサブコマンドを登録し、サブコマンド無しはエラー＋ヘルプ表示。
+// register-top-level-commands.ts から遅延読み込みで登録される。handler は空（サブコマンドが処理する）。
 export const daemonCommand: CommandModule = {
   ...commandMetadata.daemon,
   builder: (yargs: Argv) =>

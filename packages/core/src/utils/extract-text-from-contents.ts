@@ -6,6 +6,10 @@
 
 import type { ContentListUnion, PartUnion } from '@google/genai';
 
+// 【補足】このファイルの役割: Gemini 形式（@google/genai）のメッセージ内容からテキスト部分だけを取り出して
+// 1 つの文字列にする。OpenAI 互換プロバイダーで埋め込み（embedding）API を呼ぶ際の入力作成に使う。
+// `import type` は型情報だけを import し、コンパイル後の JS には残らない（実行時の依存を増やさない）。
+
 /**
  * The one definition of how a `Part`'s text is shaped. Both branches below
  * route through it, so the array-input and single-input paths cannot drift

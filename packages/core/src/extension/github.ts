@@ -676,6 +676,7 @@ export async function downloadPublicGitHubArchiveFallback(
   return commitSha;
 }
 
+// 【補足】GitHub API でリリース情報を取得する。ref があればそのタグのリリース、無ければ最新リリース。
 async function fetchReleaseFromGithub(
   owner: string,
   repo: string,
@@ -688,6 +689,18 @@ async function fetchReleaseFromGithub(
   return await fetchJson(url, signal, networkPolicy);
 }
 
+// 【補足】インストール済み拡張機能に更新があるかを判定する。インストール種別ごとの方法:
+// - local: アップロード由来（upload:）は更新不可。元のパス（アーカイブなら一時展開・必要なら形式変換）から
+//   設定を読み、version を比較する。
+// - npm: npm.ts の checkNpmUpdate() に委譲。
+// - archive-url: 再ダウンロード・展開・変換して version を比較する。
+// - git: 記録済みコミット（gitCommit、無ければローカルの HEAD）と、`git ls-remote` で得たリモートの
+//   コミットを比較する（古い Git + public ポリシーなら GitHub API で SHA を解決）。
+// - github-release: 最新（または ref 指定）リリースのタグ名と、保存済み releaseTag を比較する。
+// 外部コンテンツを含むもの（Claude マーケットプレイスの外部ソースプラグイン等）は更新不可。
+// 失敗は基本的に ERROR / NOT_UPDATABLE 状態として返すが、中断と「保存済み認証情報が使えない」エラーは再送出する。
+// 呼び出し元: extensionManager.ts、packages/cli/src/commands/extensions/update.ts、
+// packages/cli/src/ui/components/extensions/views/ExtensionActionsView.tsx。
 export async function checkForExtensionUpdate(
   extension: Extension,
   extensionManager: ExtensionManager,
@@ -713,6 +726,8 @@ export async function checkForExtensionUpdate(
         signal?.throwIfAborted();
         extensionDir = tempDir;
       }
+      // 【補足】アーカイブ展開した場合や Qoder プラグインの場合は、Qwen 形式へ変換してから設定を読む
+      // （変換先の一時ディレクトリは finally で削除する）。
       if (tempDir !== undefined || installMetadata.originSource === 'Qoder') {
         const sourceBeforeConversion = extensionDir;
         const converted = await convertCompatibleExtension(
@@ -812,6 +827,9 @@ export async function checkForExtensionUpdate(
   ) {
     return ExtensionUpdateState.NOT_UPDATABLE;
   }
+  // 【補足】外部コンテンツ（マーケットプレイスが別リポジトリ等を参照するプラグイン）は、
+  // このリポジトリの更新有無だけでは判定できないので更新確認の対象外にする。
+  // externalContent が未記録の古いインストールでは、Claude 由来かつ pluginName 付きなら同様に扱う。
   if (
     installMetadata.externalContent === true ||
     (installMetadata.externalContent === undefined &&
@@ -906,6 +924,8 @@ export async function checkForExtensionUpdate(
           ? { source: remoteUrl, credential: effectiveCredential }
           : undefined,
       });
+      // 【補足】注釈付きタグ（annotated tag）は ls-remote でタグオブジェクト自体の SHA と、
+      // `^{}` 付き（peeled）のコミット SHA の 2 行を返す。比較すべきはコミット SHA なので peeled 行を優先する。
       const refPatterns = installMetadata.ref
         ? [refToCheck, `${refToCheck}^{}`]
         : [refToCheck];
@@ -966,6 +986,11 @@ export async function checkForExtensionUpdate(
   }
 }
 
+// 【補足】GitHub Release から拡張機能を取得・展開する。手順:
+// 1. リリース情報を取得し、findReleaseAsset() で実行環境（target、未指定なら現在の OS/arch）向けのアセットを選ぶ。
+// 2. 該当アセットが無ければ、リリースのソース tarball（無ければ zipball）を使う（拡張子を補う）。
+// 3. GITHUB_TOKEN 付きでダウンロード（別ホストへのリダイレクト時はトークンを外す）し、展開後にアーカイブを削除。
+// 呼び出し元: extensionManager.ts（git / github-release インストール時はまずこれを試す）、managed-package.ts。
 export async function downloadFromGitHubRelease(
   installMetadata: ExtensionInstallMetadata,
   destination: string,
@@ -1050,6 +1075,8 @@ export async function downloadFromGitHubRelease(
   };
 }
 
+// 【補足】https のアーカイブ URL（type='archive-url'）をダウンロードして destination に展開する。
+// GITHUB_TOKEN は送らない（任意のホストに GitHub の認証情報を漏らさないため）。
 export async function downloadFromArchiveUrl(
   installMetadata: ExtensionInstallMetadata,
   destination: string,
@@ -1097,6 +1124,11 @@ export async function downloadFromArchiveUrl(
   await fs.promises.unlink(downloadedAssetPath);
 }
 
+// 【補足】アーカイブファイルを展開し、拡張機能のディレクトリとして使える形に整える。
+// 1. extractFile() で安全に展開。2. 単一のトップレベルディレクトリに包まれていれば平坦化。
+// 3. リポジトリ内に閉じたシンボリックリンクを許可した場合は、展開後のリンクを再検査。
+// 4. 対応するマニフェスト（qwen-extension.json / plugin.json 等）がルートにあることを確認。
+// 展開エラーは「有効な .zip / .tar.gz か確認して」という利用者向けメッセージに包み直す。
 export async function extractArchiveFile(
   archivePath: string,
   destination: string,
@@ -1134,6 +1166,9 @@ export async function extractArchiveFile(
   assertExtractedArchiveContainsExtensionSource(destination);
 }
 
+// 【補足】リリースアセットから実行環境向けのものを選ぶ。命名規約は `<platform>.<arch>.*` または `<platform>.*`。
+// 優先順位: OS + arch 一致 → OS のみ一致（target 指定時は別 arch 向けの名前を除外）→
+// アセットが 1 つだけでどの OS 名も含まない汎用アセット。該当なしなら undefined（呼び出し側でソース tarball に切り替え）。
 export function findReleaseAsset(
   assets: Asset[],
   target?: { platform: string; arch: string },
@@ -1145,6 +1180,7 @@ export function findReleaseAsset(
   const platformPrefix = `${platform}.`;
 
   // Check for platform + architecture specific asset
+  // プラットフォーム + アーキテクチャ専用のアセットを探す
   const platformArchAsset = assets.find((asset) =>
     asset.name.toLowerCase().startsWith(platformArchPrefix),
   );
@@ -1153,6 +1189,7 @@ export function findReleaseAsset(
   }
 
   // Check for platform specific asset
+  // プラットフォーム専用のアセットを探す
   const platformAsset = assets.find(
     (asset) =>
       asset.name.toLowerCase().startsWith(platformPrefix) &&
@@ -1166,6 +1203,7 @@ export function findReleaseAsset(
   }
 
   // Check for generic asset if only one is available
+  // アセットが 1 つだけなら、汎用（プラットフォーム非依存）のアセットを探す
   const genericAsset = assets.find(
     (asset) =>
       !asset.name.toLowerCase().includes('darwin') &&
@@ -1179,8 +1217,16 @@ export function findReleaseAsset(
   return undefined;
 }
 
+// 【補足】GitHub API 要求で追うリダイレクトの最大回数。
 const MAX_API_REDIRECTS = 5;
 
+// 【補足】GitHub API から JSON を取得する（https 限定）。npm.ts の fetchNpmJson() と同様の構造で、
+// - 絶対タイムアウト（120 秒）と呼び出し元の中断シグナルを AbortSignal.any() で合成する。
+// - networkPolicy があれば resolveNetworkTarget() で接続先を検査し、検査済みの lookup を使う。
+// - 301/302/307/308 は最大 5 回まで再帰的に追う。https 以外へのリダイレクトは拒否し、
+//   別ホストへのリダイレクトでは GITHUB_TOKEN を送らない。
+// - settled フラグで finish / fail が一度だけ効くようにし、cleanup でタイマーと abort リスナーを外す。
+// 【補足】本文サイズの上限チェックは無い（downloadFile() とは異なる）。
 async function fetchJson<T>(
   url: string,
   signal?: AbortSignal,
@@ -1284,6 +1330,10 @@ async function fetchJson<T>(
             cleanup();
             // Every hop is re-resolved against the network policy above, and
             // the token never follows a redirect to a different host.
+            //
+            // 日本語
+            // リダイレクトのたびに、上のネットワークポリシーに照らして接続先を解決し直す。
+            // また、別ホストへのリダイレクトにはトークンを決して付けない。
             fetchJson<T>(
               redirectUrl.toString(),
               signal,
@@ -1324,6 +1374,11 @@ async function fetchJson<T>(
   });
 }
 
+// 【補足】https の URL からファイルをダウンロードして dest に保存する。
+// - リダイレクトは最大 10 回。別ホストへのリダイレクトでは GITHUB_TOKEN を外す。
+// - 受信サイズが ARCHIVE_DOWNLOAD_MAX_BYTES（100 MiB）を超えたら中断する。
+// - 絶対タイムアウトに加え、req.setTimeout() で無通信タイムアウトもかける。
+// - 応答本文は res.pipe(file) でストリームのまま書き込み、メモリに全体を溜めない。
 async function downloadFile(
   url: string,
   dest: string,
@@ -1490,6 +1545,11 @@ async function downloadFile(
   });
 }
 
+// 【補足】拡張子に応じてアーカイブを展開する低レベル関数。
+// - .tar.gz: 先に assertTarArchiveLinksAreSafe() で危険なリンクや資源上限を検査してから、
+//   stream.pipeline でファイル読み取り → tar 展開をつなぐ（中断シグナル対応）。
+// - .zip: zip-extraction.ts の extractZipArchive() に委ねる（安全性検査を含む）。
+// 呼び出し元: extractArchiveFile()、managed-package-import.ts（単体 Skill の展開）。
 export async function extractFile(
   file: string,
   dest: string,
@@ -1507,6 +1567,8 @@ export async function extractFile(
           cwd: dest,
           // The opt-in fallback intentionally treats every tar warning as a
           // failure; see docs/design/safe-archive-symlinks.md.
+          // 明示的に有効化したフォールバック（シンボリックリンク許可）では、tar の警告をすべて
+          // 意図的に失敗として扱う。docs/design/safe-archive-symlinks.md を参照。
           strict: options.allowContainedSymlinks === true,
         }),
         { signal },
@@ -1523,6 +1585,10 @@ export async function extractFile(
   signal?.throwIfAborted();
 }
 
+// 【補足】展開先のルートにマニフェストが無く、トップレベルにディレクトリが 1 つだけ（エントリは最大 2 個まで）
+// あり、その中にマニフェストがある場合に、中身をルートへ移動して平坦化する。
+// エントリ 2 個までを許すのは、包みディレクトリの横に付随ファイルが 1 つ置かれるケースを
+// 許容する意図と考えられる【推測】。ルートと中で同名ファイルが衝突する場合はエラーにする。
 async function flattenSingleExtensionDirectory(
   destination: string,
   archivePath: string,
@@ -1530,6 +1596,12 @@ async function flattenSingleExtensionDirectory(
   // GitHub source archives and many uploaded archives wrap content in a single
   // top-level directory. Flatten only when that directory looks like a valid
   // extension root or a compatible source that can be converted later.
+  //
+  // 日本語
+  // GitHub のソースアーカイブや多くのアップロードされたアーカイブは、中身を単一のトップレベル
+  // ディレクトリで包んでいる。そのディレクトリが有効な拡張機能のルート、または後で変換できる
+  // 互換形式のソースに見える場合に限り平坦化する。
+  // 【補足】アーカイブ自体が展開先に置かれている場合は、その名前をエントリ一覧から除外して数える。
   const archiveNameToIgnore = getContainedArchiveName(destination, archivePath);
   const entries = (
     await fs.promises.readdir(destination, {
@@ -1569,6 +1641,7 @@ async function flattenSingleExtensionDirectory(
   await fs.promises.rmdir(rootPath);
 }
 
+// 【補足】エラーメッセージ用に、対応マニフェストの一覧を文字列にする。
 function getSupportedManifestList(): string {
   return [
     ...SUPPORTED_EXTENSION_MANIFESTS,
@@ -1576,6 +1649,7 @@ function getSupportedManifestList(): string {
   ].join(', ');
 }
 
+// 【補足】rootPath に対応マニフェスト（Agent Plugins の plugin.json を含む）があるか。
 function hasSupportedExtensionSourceManifest(rootPath: string): boolean {
   return (
     getAgentPluginSchemaStatus(rootPath) !== 'unrelated' ||
@@ -1585,6 +1659,7 @@ function hasSupportedExtensionSourceManifest(rootPath: string): boolean {
   );
 }
 
+// 【補足】展開結果のルートに対応マニフェストが無ければ、期待するファイル名を示すエラーにする。
 function assertExtractedArchiveContainsExtensionSource(
   destination: string,
 ): void {
@@ -1599,6 +1674,7 @@ function assertExtractedArchiveContainsExtensionSource(
   );
 }
 
+// 【補足】アーカイブファイルが展開先ディレクトリの直下にある場合、そのファイル名を返す（平坦化の判定から除外するため）。
 function getContainedArchiveName(
   destination: string,
   archivePath: string,

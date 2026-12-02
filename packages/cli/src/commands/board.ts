@@ -4,6 +4,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: `qwen board` コマンドの定義。複数のエージェント（チームメンバー）が
+// 共有する「ボード」（ファイルベースのタスク一覧と、メンバー間の問い合わせ ask）を
+// CLI から操作する。サブコマンド: show / task / claim / done / ask / answer / decline / prune。
+// 永続化・ロックなどの実処理は core の packages/core/src/agents/team/ 配下（'@qwen-code/qwen-code-core/board'）
+// にあり、このファイルは引数の検証と出力整形（board/context.ts, board/render.ts）だけを担う。
+// register-top-level-commands.ts から遅延 import される。シェルから呼べるので、
+// エージェントがシェルツール経由でこのコマンドを使って協調する用途を想定していると思われる【推測】。
 import { commandMetadata } from './command-metadata.js';
 import type { Argv, CommandModule } from 'yargs';
 import {
@@ -23,12 +30,17 @@ import { sanitizeTerminalText } from '../ui/utils/textUtils.js';
 import { requireActorName, requireBoardName } from './board/context.js';
 import { oneLine, renderBoard, type BoardSnapshot } from './board/render.js';
 
+// 【補足】全サブコマンド共通のグローバルオプション（--board / --as / --json）。
+// yargs の argv は型が緩いので、各ハンドラーで `argv as CommonArgs & {...}` と型アサーション
+// （Java のキャストに近いが実行時チェックはない）して使う。
 interface CommonArgs {
   board?: string;
   as?: string;
   json?: boolean;
 }
 
+// 【補足】結果を標準出力に書く共通関数。--json なら value を JSON 1 行で、そうでなければ
+// 人間向け文字列 human を出す。書き込み完了（パイプへの排出）まで await するのが重要。
 async function emit(
   argv: CommonArgs,
   value: unknown,
@@ -65,6 +77,9 @@ async function emit(
   });
 }
 
+// 【補足】各ハンドラーの本体を包むエラーハンドラー。例外はスタックトレースを出さず、
+// メッセージを 1 行化して標準エラーに出し、終了コード 1 にする（process.exit は呼ばず
+// exitCode を設定するだけなので、出力の排出を妨げない）。
 async function run(fn: () => Promise<void>): Promise<void> {
   try {
     await fn();
@@ -76,6 +91,7 @@ async function run(fn: () => Promise<void>): Promise<void> {
   }
 }
 
+// 【補足】数値オプションの検証。NaN や Infinity、下限未満を拒否する。flag はエラーメッセージ用。
 function finiteNumber(value: unknown, flag: string, minimum: number): number {
   if (typeof value !== 'number' || !Number.isFinite(value) || value < minimum) {
     throw new Error(`${flag} must be a finite number >= ${minimum}.`);
@@ -83,6 +99,8 @@ function finiteNumber(value: unknown, flag: string, minimum: number): number {
   return value;
 }
 
+// 【補足】ボードのタスクと ask を並行に読み込む（Promise.all で 2 つの非同期処理を同時に待つ）。
+// actor 指定時は「自分が担当のタスク」と「自分が送った/受けた ask」だけに絞る。
 async function snapshot(board: string, actor?: string): Promise<BoardSnapshot> {
   const [tasks, asks] = await Promise.all([
     listBoardTasks(board),
@@ -224,6 +242,10 @@ export const boardCommand: CommandModule = {
               return;
             }
 
+            // 【補足】--wait 指定時は 250ms 間隔でポーリングして回答を待つ。終了コードで結果を表す:
+            //   0 = answered（回答を出力）, 2 = declined（拒否）, 3 = timeout（ask 自体の TTL 切れ）,
+            //   4 = --timeout 秒待っても open のまま（ask はボードに残る）。
+            // スクリプトやエージェントが終了コードだけで分岐できるようにするため。
             const deadline = Date.now() + waitMs;
             for (;;) {
               const current = await getAsk(board, ask.id);
@@ -298,6 +320,8 @@ export const boardCommand: CommandModule = {
         handler: (argv) =>
           run(async () => {
             const a = argv as CommonArgs & { olderThan: number };
+            // 【補足】prune は戻り値を使わないが --as を必須にしている（誰が実行したかの宣言を要求）。
+            // --older-than は日数で、86_400_000（1 日のミリ秒数。_ は数値区切り）を掛けてミリ秒に変換する。
             requireActorName(a.as);
             const board = requireBoardName(a.board);
             const cutoff =

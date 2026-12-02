@@ -1,3 +1,8 @@
+// 【補足】このファイルの役割: チャネル系プロセス（qwen channel start のデーモン、managed-* コマンド、
+// commands/batch.ts）で使う HTTP プロキシ設定の解決。
+// - resolveProxy(): URL を決めて undici のグローバルディスパッチャー（Node.js の fetch が使う HTTP 層）に設定する。
+//   start.ts と batch.ts から呼ばれる。
+// - resolveProxyUrl(): URL を決めるだけで副作用なし。managed-dingtalk.ts / managed-github.ts から呼ばれる。
 import { normalizeProxyUrl } from '@qwen-code/qwen-code-core';
 import { loadUndici } from '../../utils/load-undici.js';
 
@@ -21,6 +26,8 @@ export async function resolveProxy(
   settingsProxy?: string,
 ): Promise<string | undefined> {
   const proxyUrl = resolveProxyUrl(cliProxy, settingsProxy);
+  // 【補足】プロキシがある場合だけ、HTTP/HTTPS の両方を同じプロキシに向けるエージェントを
+  // プロセス全体の既定にする。以後このプロセスの fetch はすべてこのプロキシを経由する。
   if (proxyUrl) {
     const { EnvHttpProxyAgent, setGlobalDispatcher } = await loadUndici();
     setGlobalDispatcher(
@@ -30,6 +37,9 @@ export async function resolveProxy(
   return proxyUrl;
 }
 
+// 【補足】優先順位: CLI 引数 → settings.json の proxy → 環境変数 HTTPS_PROXY / https_proxy /
+// HTTP_PROXY / http_proxy。|| は空文字列も「未指定」とみなして次の候補へ進む（?? とは違う点に注意）。
+// normalizeProxyUrl()（packages/core/src/utils/proxyUtils.ts）は前後空白の除去とスキーム（http://）の補完を行う。
 export function resolveProxyUrl(
   cliProxy?: string,
   settingsProxy?: string,

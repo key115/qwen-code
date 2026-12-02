@@ -33,7 +33,23 @@ import {
   subscriptionErrorMessage,
 } from './subscription-errors.js';
 
+// 【補足】このファイルの役割: 認証種別 QWEN_SUBSCRIPTION（qwen.ai の有料サブスクリプション）用の ContentGenerator を作る。
+// 汎用の OpenAIContentGenerator をそのまま使い、内部の OpenAI SDK クライアントの fetch だけを差し替えて
+// リクエストごとにサブスクリプションのアクセストークンを付与する。
+// 生成元: packages/core/src/core/contentGenerator.ts の createContentGenerator()（AuthType.QWEN_SUBSCRIPTION の分岐、動的 import）。
+// トークン管理は ./subscription-session.ts の QwenSubscriptionSession、エラー整形は ./subscription-errors.ts。
+
+// 【補足】OpenAI 互換プロバイダーを継承し、SDK クライアント生成（buildClient）だけを上書きする。
 class SubscriptionProvider extends DefaultOpenAICompatibleProvider {
+  // 【補足】カスタム fetch を持つ OpenAI SDK クライアントを生成する。カスタム fetch の処理:
+  //   1. 宛先 URL が `<BASE_URL>/chat/completions` 以外なら拒否する（トークンを想定外のエンドポイントへ送らないため）。
+  //   2. QwenSubscriptionSession.getAccessToken() で有効なトークンを取得（期限が近ければ内部で更新される）。
+  //      取得失敗時はユーザー向けメッセージ付きの SubscriptionOAuthError に変換して投げる。
+  //   3. Authorization: Bearer <token> を付けて送信。redirect: 'error' でリダイレクトを禁止（トークン漏えい防止）。
+  //   4. 401 の場合のみ、レスポンス本文を cancel（ソケット解放）し、拒否されたトークンを渡して強制更新させ、1 回だけ再送する。
+  //      retryContext の singleAttempt が立っている場合は再送しない。
+  // apiKey にはダミー値（QWEN_SUBSCRIPTION_TOKEN_PLACEHOLDER）を入れ、実トークンは fetch 内でだけ扱う。
+  // isolatedRoute の時は organization / project を null にして、環境変数 OPENAI_ORG_ID 等が SDK に混入しないようにする【推測】。
   override buildClient(): OpenAI {
     const runtimeOptions = buildRuntimeFetchOptions(
       'openai',
@@ -101,6 +117,9 @@ class SubscriptionProvider extends DefaultOpenAICompatibleProvider {
   }
 }
 
+// 【補足】サブスクリプション用 ContentGenerator のファクトリ関数。
+// baseUrl が指定されていて公式ゲートウェイ以外なら拒否する（任意のゲートウェイにトークンを送らないため）。
+// apiKey / baseUrl を固定値で上書きした設定で OpenAIContentGenerator を組み立てる。
 export function createSubscriptionContentGenerator(
   config: ContentGeneratorConfig,
   cliConfig: Config,

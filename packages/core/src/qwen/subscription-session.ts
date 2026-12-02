@@ -44,6 +44,20 @@ import {
   type SubscriptionUserInfo,
 } from './subscription-oauth-client.js';
 
+// 【補足】このファイルの役割: Qwen Subscription のログイン状態（資格情報）を管理するセッションクラス。
+// ~/.qwen/subscription_credentials.json にトークン・利用可能モデル一覧・レート制限の待機期限を保存し、
+// 複数の CLI プロセスが同時に動いても壊れないよう、ファイルロック（proper-lockfile）と原子的書き込み
+// （atomicWriteFile: 一時ファイルに書いて rename）で排他制御する。
+// 主な機能: サインイン（デバイス認可フロー）、サインアウト（失効）、アクセストークン取得（期限前の自動リフレッシュ）、
+// ユーザー情報取得、モデル一覧取得（失敗時はキャッシュへフォールバック）、資格情報ファイルの変更監視。
+// 主な呼び出し元: packages/cli/src/ui/auth/use-subscription.ts、packages/cli/src/ui/auth/activate-subscription.ts、
+// packages/cli/src/ui/hooks/use-subscription-command-visibility.ts。HTTP 通信は subscription-oauth-client.ts に委譲する。
+
+// 【補足】資格情報ファイルの形式。
+// revision: ログイン世代を表す ID（サインインごとに新しい UUID）。他プロセスで再ログインされたかの検出に使う。
+// signInAttempt: 進行中のサインイン試行 ID。ポーリング中に別のサインインが始まったら完了時に検出して破棄する。
+// baseUrl/clientId: どの OAuth サーバー設定で取得したか（設定が変わったら無効扱い）。
+// models/modelMetadata: 取得済みモデル一覧のキャッシュ。retryAfter: 段階ごとのレート制限解除時刻（ミリ秒）。
 const credentialSchema = z.object({
   revision: z.string().min(1),
   signInAttempt: z.string().min(1).optional(),
@@ -70,8 +84,11 @@ const credentialSchema = z.object({
     .optional(),
 });
 type Credentials = z.infer<typeof credentialSchema>;
+// 【補足】onChange() でファイル変更をポーリング監視する間隔（ミリ秒）。
 const CREDENTIAL_CHECK_INTERVAL_MS = 500;
 
+// 【補足】インスタンスは軽量で状態をほぼ持たず、真の状態は常にファイル側にある（毎回 read() で読み直す）。
+// そのため複数インスタンス・複数プロセスから同じログインを共有できる。
 export class QwenSubscriptionSession {
   private readonly config = getQwenOAuthConfig();
   private readonly client = new QwenSubscriptionOAuthClient();
@@ -80,10 +97,14 @@ export class QwenSubscriptionSession {
     'subscription_credentials.json',
   );
 
+  // 【補足】UI 描画中などに同期的に呼べるログイン判定（ロックを取らない軽量版）。
   isSignedIn(): boolean {
     return this.getIdentity() !== undefined;
   }
 
+  // 【補足】ログイン済みなら現在の revision（ログイン世代 ID）を同期的に返す。未ログイン・破損・設定不一致なら undefined。
+  // O_NOFOLLOW でシンボリックリンクを辿らない（リンク差し替えによる意図しないファイル読み取りを防ぐセキュリティ対策）。
+  // O_NOFOLLOW が無い OS（Windows）では `?? 0` でフラグなしになる。
   getIdentity(): string | undefined {
     let fd: number | undefined;
     try {
@@ -104,6 +125,9 @@ export class QwenSubscriptionSession {
     }
   }
 
+  // 【補足】資格情報ファイルの変更（他プロセスでのログイン/ログアウト含む）を監視し、listener を呼ぶ。
+  // fs.watchFile は stat をポーリングする方式。persistent: false なのでこの監視だけではプロセスを生かし続けない。
+  // 戻り値は監視解除関数（React の useEffect のクリーンアップでそのまま返せる形）。
   onChange(listener: () => void): () => void {
     watchFile(
       this.filePath,
@@ -113,6 +137,8 @@ export class QwenSubscriptionSession {
     return () => unwatchFile(this.filePath, listener);
   }
 
+  // 【補足】資格情報ファイルを非同期で読み、スキーマ検証して返す。ファイルが無ければ null。
+  // JSON 破損やスキーマ不一致は 'Invalid Qwen Subscription credentials.' エラーにする（ENOENT 以外は呼び出し元へ伝播）。
   private async read(): Promise<Credentials | null> {
     let file;
     try {
@@ -140,6 +166,7 @@ export class QwenSubscriptionSession {
     }
   }
 
+  // 【補足】保存された資格情報が現在の OAuth 設定（baseUrl, clientId）で取得されたものかを確認する。
   private matches(credentials: Credentials): boolean {
     return (
       credentials.baseUrl === this.config.baseUrl &&
@@ -147,6 +174,14 @@ export class QwenSubscriptionSession {
     );
   }
 
+  // 【補足】資格情報ファイルのプロセス間ロックを取得して run を実行する（Java の synchronized をプロセス間に拡張したイメージ）。
+  // 手順:
+  // 1. 親ディレクトリを 0o700（所有者のみ）で作成し、realpath で実パスを得てロック対象パスを決める。
+  // 2. lockfile.lock を retries: 0 で試み、ELOCKED（他プロセスが保持中）なら 100ms 待って再試行（最大約 35 秒）。
+  //    stale: 60 秒更新されないロックはクラッシュしたプロセスのものとみなして奪える。
+  // 3. onCompromised: ロックが奪われた等で無効化されたら記録し、assertCanCommit() で書き込み前に検出する。
+  // 4. run には assertCanCommit を渡し、ファイル書き込み直前に「中断されていない・ロックが有効」を確認させる。
+  // 5. finally でロック解放。例外は中断ならそのまま、そうでなければ stage='credentials' として正規化する。
   private async locked<T>(
     run: (assertCanCommit: () => void) => Promise<T>,
     signal?: AbortSignal,
@@ -202,6 +237,8 @@ export class QwenSubscriptionSession {
     }
   }
 
+  // 【補足】資格情報を原子的に書き込む。トークンを含むのでパーミッション 0o600（所有者のみ読み書き）を強制し、
+  // noFollow でシンボリックリンク経由の書き込みを拒否する。assertCanCommit は rename 直前に呼ばれる。
   private write(
     credentials: Credentials,
     assertCanCommit: () => void,
@@ -214,6 +251,10 @@ export class QwenSubscriptionSession {
     });
   }
 
+  // 【補足】レート制限（429）のクールダウンをプロセス間で共有するラッパー。
+  // - ファイルに保存された retryAfter[stage] がまだ未来なら、サーバーに問い合わせず即 'rate_limited' を投げる。
+  // - 実行して 429 + Retry-After が返ったら、解除時刻を資格情報ファイルに保存してから例外を再送出する。
+  // これにより別の CLI プロセスや再試行でも無駄なリクエストを送らずに済む。
   private async requestWithCooldown<T>(
     credentials: Credentials,
     stage: 'device' | 'refresh' | 'userinfo',
@@ -245,11 +286,18 @@ export class QwenSubscriptionSession {
     }
   }
 
+  // 【補足】デバイス認可フローでサインインする。onDevice にはユーザーコード・URL を渡し、UI で表示させる。
+  // 流れ:
+  // 1. ロック中: 既存の資格情報（有効なら保持）に signInAttempt を記録して保存し、デバイスコードを取得。
+  // 2. ロック外: ユーザーの承認をポーリングで待つ（数分かかり得るのでロックを握ったままにしない）。
+  // 3. ロック中: signInAttempt が自分のものか確認（別プロセスが新たにサインインを始めていたら 'session_changed'）。
+  //    一致すれば新トークンと revision を保存し、ユーザー情報を取得して返す。
   async signIn(
     onDevice: (device: SubscriptionDeviceAuthorization) => void,
     signal?: AbortSignal,
   ): Promise<SubscriptionUserInfo> {
     // Track the attempt separately so the active login remains usable while polling.
+    // 試行は別途追跡し、ポーリング中も現在のログインを使い続けられるようにする。
     const signInAttempt = randomUUID();
     const device = await this.locked(async (assertCanCommit) => {
       const previous = await this.read();
@@ -295,6 +343,9 @@ export class QwenSubscriptionSession {
     }, signal);
   }
 
+  // 【補足】現在のログインのユーザー情報を取得する。未ログインなら null。
+  // 期限 30 秒前を切っていれば先にリフレッシュし、401 が返ったら（まだリフレッシュしていなければ）1 回だけ
+  // リフレッシュして再試行する。refreshed フラグで二重リフレッシュを防ぐ。
   async getUserInfo(
     signal?: AbortSignal,
   ): Promise<SubscriptionUserInfo | null> {
@@ -334,6 +385,11 @@ export class QwenSubscriptionSession {
     }, signal);
   }
 
+  // 【補足】リフレッシュトークンでアクセストークンを更新し、credentials オブジェクトを直接書き換えて保存する
+  // （呼び出し元は同じオブジェクトから新トークンを読む）。
+  // 'invalid_grant'（リフレッシュトークン失効）の場合:
+  // - サインイン試行中（signInAttempt あり）なら、試行情報を残してトークンとモデルキャッシュだけ消す。
+  // - そうでなければ資格情報ファイルごと削除してログアウト状態にする。
   private async refresh(
     credentials: Credentials,
     assertCanCommit: () => void,
@@ -372,6 +428,10 @@ export class QwenSubscriptionSession {
     await this.write(credentials, assertCanCommit);
   }
 
+  // 【補足】モデル API 呼び出し用のアクセストークンを返す。期限 30 秒前を切っている、または呼び出し元が
+  // 「このトークンは 401 で拒否された」と rejectedToken で伝えてきた場合はリフレッシュしてから返す。
+  // ロック内で判定するので、複数プロセスが同時に 401 を受けても実際のリフレッシュは 1 回で済む
+  // （後続は既に新しくなったトークンを受け取る）。
   async getAccessToken(
     signal?: AbortSignal,
     rejectedToken?: string,
@@ -391,6 +451,8 @@ export class QwenSubscriptionSession {
     }, signal);
   }
 
+  // 【補足】サインアウト。別設定の資格情報なら何もしない。まずローカルの資格情報ファイルを削除し
+  // （ネットワーク失敗でもローカルではログアウト済みにするため先に消す）、その後サーバーでリフレッシュトークンを失効させる。
   async signOut(signal?: AbortSignal): Promise<void> {
     await this.locked(async (assertCanCommit) => {
       const credentials = await this.read();
@@ -413,6 +475,14 @@ export class QwenSubscriptionSession {
     }, signal);
   }
 
+  // 【補足】サブスクリプションで利用可能なモデル一覧を取得する。cached: true はキャッシュからの応答を示す。
+  // 手順:
+  // 1. ロック中: トークンを（必要なら更新して）取り出し、revision とともにスナップショットする。
+  // 2. ロック外: /models を fetchWithPolicy で取得（5 秒タイムアウト、最大 1MB、リダイレクト不可）。
+  //    401 ならロックを取り直し、トークンがスナップショットのままなら更新して 1 回だけ再試行。
+  // 3. 応答を重複除去し、text 以外の入力モダリティ（画像など）とコンテキストウィンドウ長をメタデータ化。
+  // 4. ロック中: revision が変わっていなければ（current()）一覧をファイルにキャッシュ保存。
+  // 失敗時: 認証系・4xx のエラーはそのまま投げ、5xx やネットワーク障害ならキャッシュ済み一覧で代替する。
   async getModels(
     signal?: AbortSignal,
     cliVersion?: string,
@@ -428,6 +498,8 @@ export class QwenSubscriptionSession {
         token: credentials.tokens!.access_token,
       };
     }, signal);
+    // 【補足】ロック外で通信している間に別プロセスがログアウト/再ログインしていないかを確かめるヘルパー。
+    // revision がスナップショットと異なれば 'session_changed'（古いログインの結果を書き戻さない）。
     const current = async () => {
       const credentials = await this.read();
       if (
@@ -472,6 +544,7 @@ export class QwenSubscriptionSession {
           body = JSON.parse(response.body.toString('utf8'));
         } catch {
           /* No business message in a non-JSON response. */
+          /* JSON でない応答には業務メッセージが含まれないので無視する。 */
         }
         throw subscriptionHttpError(response.status, body, response.retryAfter);
       }
@@ -511,6 +584,8 @@ export class QwenSubscriptionSession {
       return { models, cached: false, ...(modelMetadata && { modelMetadata }) };
     } catch (error) {
       signal?.throwIfAborted();
+      // 【補足】stage 付き（トークン更新・資格情報操作の失敗）や status 無し・4xx のエラーはキャッシュで隠さず投げる。
+      // それ以外（5xx、ネットワーク障害、スキーマ不一致など）はキャッシュ済みモデル一覧へフォールバックする。
       if (
         error instanceof SubscriptionOAuthError &&
         (error.stage || !error.status || error.status < 500)

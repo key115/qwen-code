@@ -4,6 +4,18 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: メイン LLM が呼び出す「agent」ツール（AgentTool）の実装。
+// LLM のツール呼び出し（Tool Calling）を受けて、サブエージェント（subagent）を起動し、その結果を
+// ツール結果として親の会話に返す。対応する起動形態は次のとおり:
+//   - 通常のサブエージェント（subagent_type で種類を指定。組み込み/ユーザー定義）
+//   - フォーク（fork: 親の会話履歴を引き継いだ分身エージェント）
+//   - チームメイト（name 指定時。TeamManager 経由で並行動作する名前付きエージェント）
+//   - バックグラウンド実行（run_in_background）、git worktree 隔離（isolation / working_dir）
+//   - 外部エグゼキューター（ACP 経由の外部エージェント）やコンテナ実行バックエンド
+// 登録元: packages/core/src/config/config.ts が動的 import で AgentTool を生成してツールレジストリに登録する。
+// 関連: agents/runtime/agent-headless.ts（実際の実行ループ）、tools/agent/fork-subagent.ts（フォーク用の
+// 履歴構築）、agents/background-tasks.ts（バックグラウンドタスク管理）、subagents/subagent-manager.ts（定義の読み込み）。
+
 import { shellResultText } from '../../utils/shell-result.js';
 import {
   DEFAULT_WORKTREE_ROOT,
@@ -182,6 +194,8 @@ import {
 } from '../../skills/bundled-reference.js';
 import { isDirectToolBridgeAvailable } from '../tool-search.js';
 
+// 【補足】外部エグゼキューター（ACP 経由の外部エージェント）ではトークン使用量・コストが取得できないため、
+// 結果テキストの末尾にその旨を付記するための定型文。
 const EXTERNAL_USAGE_NOTICE =
   '\n\n[External executor token usage and cost are unavailable.]';
 
@@ -189,9 +203,17 @@ const EXTERNAL_USAGE_NOTICE =
 // steered while a prompt is in flight — queued input is delivered at the next
 // turn boundary. Surface that on the result so a caller does not read a queued
 // steer as having been delivered mid-turn. (R3-6)
+//
+// 日本語
+// ACP v1 にはターン途中で入力を差し込む仕組み（mid-turn injection）が無いため、プロンプト処理中の
+// 外部エージェントを途中で誘導（steer）することはできず、キューに積まれた入力は次のターン境界で届く。
+// 呼び出し側が「キューに積んだ誘導がターン途中で届いた」と誤解しないよう、結果にその旨を明示する。（R3-6）
 const EXTERNAL_MID_TURN_INPUT_NOTICE =
   '\n\n[External agents receive queued input only between turns; a message sent while a turn is running is delivered at the next turn boundary, not mid-turn.]';
 
+// 【補足】バックグラウンドエージェントの取り消し状態を、ディスク上のメタファイル（agent meta JSON）に
+// 書き戻すヘルパー。sessionWorkflow が true のときは統計（トークン数・ツール使用回数など）と直近の
+// アクティビティの要約も一緒に保存し、後からセッション一覧等で終了状態を表示できるようにする。
 function persistBackgroundCancellation(
   metaPath: string,
   persistedStatus: 'running' | 'cancelled',
@@ -218,6 +240,13 @@ function persistBackgroundCancellation(
   });
 }
 
+// 【補足】実行中エージェントへ外部から届く追加入力（ユーザーの追い指示など）を溜めるローカルキューを作る。
+//   - enqueue: 入力を積み、待機中の waiter をすべて起こす
+//   - drain: 溜まった入力を全部取り出して空にする（splice(0) で配列を破壊的に取り出す）
+//   - wait: 入力が来るまで Promise で待つ。AbortSignal が中断されたら空配列で resolve する
+//   - wake: 入力が無くても waiter を起こす（終了処理などで待機を解くため）
+// Java でいう BlockingQueue に近いが、イベントループ上で動くためスレッドではなく Promise と
+// コールバック集合（waiters）で待機を表現している。
 function createLocalExternalInputQueue(): {
   enqueue: (input: AgentExternalInput) => boolean;
   drain: () => AgentExternalInput[];
@@ -276,32 +305,46 @@ function createLocalExternalInputQueue(): {
   };
 }
 
+// 【補足】agent ツールの引数型。LLM が生成するツール呼び出しの JSON 引数がこの形に対応する
+// （JSON Schema は AgentTool.updateDescriptionAndSchema() で組み立てる）。`?` 付きは省略可能なプロパティ。
+// プロパティ名がスネークケースなのは、LLM に見せるスキーマのキー名をそのまま使っているため。
 export interface AgentParams {
+  // 【補足】description: UI 表示用の短い説明。prompt: サブエージェントに渡す指示本文。
   description: string;
   prompt: string;
-  /** Todo ID this top-level execution implements, when a visible plan exists. */
+  /** Todo ID this top-level execution implements, when a visible plan exists. （可視のプラン（Todo）がある場合に、このトップレベル実行が担当する Todo の ID） */
   todo_id?: string;
+  // 【補足】起動するサブエージェントの種類名（例: 組み込みの general-purpose や "fork"）。省略時は既定の種類。
   subagent_type?: string;
-  /** User-defined model grade for this subagent invocation. */
+  /** User-defined model grade for this subagent invocation. （このサブエージェント呼び出しに使う、ユーザー定義のモデルグレード） */
   model?: string;
   /**
    * Parent conversation turns inherited by a fork. Omitted or `all` inherits
    * everything; a positive integer string inherits that many recent user turns.
+   *
+   * 日本語
+   * フォークが引き継ぐ親会話のターン数。省略または `all` なら全履歴を引き継ぎ、
+   * 正の整数の文字列なら直近のユーザーターンをその数だけ引き継ぐ。
    */
   fork_turns?: ForkTurns;
   /**
    * Tool names a fork may execute. The fork's current model-visible
    * declarations remain unchanged so the prompt-cache prefix is preserved.
+   *
+   * 日本語
+   * フォークが実行してよいツール名の一覧。モデルに見えるツール宣言自体は変えないため、
+   * プロンプトキャッシュ（prompt cache）の先頭部分（prefix）が親と一致したまま保たれる。
    */
   fork_tools?: string[];
-  /** Project-level named execution profile for a fork. */
+  /** Project-level named execution profile for a fork. （フォーク用のプロジェクト単位の名前付き実行プロファイル） */
   fork_profile?: string;
+  // 【補足】true ならバックグラウンドで起動し、完了を待たずにツール結果を返す。
   run_in_background?: boolean;
-  /** When set, spawn as a named teammate via TeamManager instead of a one-shot subagent. */
+  /** When set, spawn as a named teammate via TeamManager instead of a one-shot subagent. （指定時は単発のサブエージェントではなく、TeamManager 経由で名前付きチームメイトとして起動する） */
   name?: string;
-  /** Start a named teammate in plan mode and require leader approval. */
+  /** Start a named teammate in plan mode and require leader approval. （名前付きチームメイトをプランモードで起動し、リーダーの承認を必須にする） */
   plan_mode_required?: boolean;
-  /** Restrict a named teammate to read-only inspection and coordination tools. */
+  /** Restrict a named teammate to read-only inspection and coordination tools. （名前付きチームメイトを読み取り専用の調査・連携用ツールに制限する） */
   read_only?: boolean;
   /**
    * When set to `'worktree'`, spins up a temporary git worktree under
@@ -310,6 +353,14 @@ export interface AgentParams {
    * - if no changes were made, the worktree is auto-removed;
    * - if changes were made, the worktree is preserved and its path/branch
    *   are returned in the agent's result.
+   *
+   * 日本語
+   * `'worktree'` を指定すると、`<projectRoot>/.qwen/worktrees/agent-<7桁16進>` に一時的な
+   * git worktree を作成し、エージェントにすべてのファイル操作をそのパス内に限定するよう指示する。
+   * エージェント完了後:
+   * - 変更が無ければ worktree は自動削除される。
+   * - 変更があれば worktree は残され、そのパスとブランチがエージェントの結果に含めて返される。
+   * 【補足】型 `'worktree'` は文字列リテラル型（Java の enum 定数 1 個に近い）で、この値以外は型エラーになる。
    */
   isolation?: 'worktree';
   /**
@@ -326,12 +377,33 @@ export interface AgentParams {
    * worktree registered against this repository. Pinning rebinds the child's
    * workspace boundary. If `isolation` is also
    * provided, it is ignored and the caller-owned worktree is reused.
+   *
+   * 日本語
+   * サブエージェントの作業ディレクトリを、呼び出し側が所有する「既存の」git worktree（現在のリポジトリの
+   * もの。絶対パス、または親の cwd からの相対パス）に固定（pin）する。`isolation:'worktree'` と違い、
+   * ハーネスはディレクトリの作成も後片付けも行わず、ライフサイクルは呼び出し側が持つ
+   * （例: `/review` の `fetch-pr` が PR 用 worktree を用意し、`cleanup` が削除する）。
+   * サブエージェントの Config 上の「現在地」を表すあらゆる値がこのパスに付け替えられるため、cwd 相対の
+   * ファイル/シェル操作や検索ツールは親のツリーではなく worktree 内で解決される。
+   * （これは cwd の固定であってファイルシステムのサンドボックスではない。`isolation:'worktree'` と同様、
+   * 絶対パスを使えば外部にも到達できる。）このリポジトリに登録済みの worktree に解決できなければならない。
+   * 固定すると子のワークスペース境界も付け替わる。`isolation` も同時に指定された場合は無視され、
+   * 呼び出し側所有の worktree が再利用される。
    */
   working_dir?: string;
 }
 
 const debugLogger = createDebugLogger('AGENT');
 
+// 【補足】コンテナ実行バックエンド（backend === 'container'）が今回の呼び出しで使えるかを判定し、
+// 使えない理由をエラーメッセージとして返す（使えるなら undefined）。判定順:
+//   1. すでにコンテナ内で実行中なら、入れ子のエージェント起動自体を禁止
+//   2. バックエンド指定が無ければ問題なし
+//   3. ホストがコンテナ実行ファクトリを提供していない / codeModeOnly 設定と併用 は不可
+//   4. チームメイト（name 指定）やネストしたサブエージェントからは不可（トップレベルの通常サブエージェント限定）
+//   5. フォークとの併用は不可
+//   6. 有効なフック（設定フック・セッションフック）がある場合は不可（ホスト側フックをコンテナ内で再現できないため【推測】）
+// `config.getExecutionEnvironment?.()` の `?.` はオプショナルチェーンで、メソッドが未定義なら呼ばずに undefined になる。
 function getExecutionBackendError(
   config: Config,
   params: AgentParams,
@@ -371,18 +443,25 @@ function getExecutionBackendError(
   }
   return undefined;
 }
+// 【補足】validateToolParams() で読み込んだフォークプロファイルを、同じ引数オブジェクトに紐づけて
+// 実行時（execute）まで受け渡すためのキャッシュ。WeakMap なので引数オブジェクトが GC されれば自動で消える
+// （Java の WeakHashMap に相当）。
 const resolvedForkProfiles = new WeakMap<AgentParams, ForkProfile>();
 const FORK_PROFILE_SAFE_MODE_ERROR =
   'Parameter "fork_profile" is unavailable in safe mode because project profiles are local customizations.';
 const FORK_PROFILE_BARE_MODE_ERROR =
   'Parameter "fork_profile" is unavailable in bare mode because project profiles are local customizations.';
 
+// 【補足】bare モード / セーフモードでは、プロジェクト固有のカスタマイズであるフォークプロファイルを
+// 読み込まない方針のため、fork_profile 指定時に返すエラーを決める。
 function getForkProfileModeError(config: Config): string | undefined {
   if (config.getBareMode()) return FORK_PROFILE_BARE_MODE_ERROR;
   if (config.isSafeMode()) return FORK_PROFILE_SAFE_MODE_ERROR;
   return undefined;
 }
 
+// 【補足】以下 3 つはチーム機能が有効なときだけツールの JSON Schema に追加されるプロパティ定義
+// （name / plan_mode_required / read_only）。description の文字列は LLM がそのまま読む説明文。
 const TEAM_AGENT_NAME_PROPERTY = {
   type: 'string',
   description:
@@ -417,6 +496,12 @@ const TEAM_AGENT_READ_ONLY_PROPERTY = {
  * `run_in_background` semantics that hold whatever the team feature is set
  * to: the default, the foreground/inline switch, fork behaviour, and the
  * three cases where an explicit value is rejected.
+ *
+ * 日本語
+ * チーム機能の設定に関係なく成り立つ `run_in_background` の意味を説明する文:
+ * 既定値、フォアグラウンド（結果をインラインで返す）への切り替え、フォーク時の挙動、
+ * そして明示的な値が拒否される 3 つのケース。
+ * 【補足】優先順位は「明示値 > サブエージェント定義の background > agents.defaultBackground 設定」。
  */
 const RUN_IN_BACKGROUND_DESCRIPTION =
   'Top-level regular subagents: explicit value > definition background > agents.defaultBackground (true: background, false: foreground; default: true). Set to false for foreground execution with an inline result. Set to true for an interactive fork to receive its completion notification; headless forks always run in the background. Nested agents run in the foreground unless run_in_background is explicitly true, which is rejected because they cannot receive background completion notifications. Unnamed caller-owned working_dir launches run in the foreground; explicit run_in_background: true is rejected, while a configured background default is rejected at the top level and downgraded to the foreground for nested launches because the caller owns the worktree lifecycle. A configured default comes from a subagent definition with background: true.';
@@ -426,6 +511,12 @@ const RUN_IN_BACKGROUND_DESCRIPTION =
  * the `name` parameter, which is itself only declared under that flag — so
  * sending it unconditionally told the model how to combine
  * `run_in_background` with a parameter it had not been given.
+ *
+ * 日本語
+ * チームメイト向けの追記部分で、`isAgentTeamEnabled()` が true のときだけ付け足す。
+ * これは `name` パラメータについての説明であり、`name` 自体もそのフラグが有効なときしか
+ * 宣言されない。そのため無条件に送ると、モデルに与えていないパラメータと `run_in_background` の
+ * 組み合わせ方を説明してしまうことになっていた。
  */
 const TEAM_RUN_IN_BACKGROUND_NOTE =
   ' Named teammates are always concurrent and report through team messaging: omit run_in_background when spawning one — an explicit false is rejected; for an inline blocking result, omit "name" and run a regular agent with run_in_background: false. A teammate pinned to a caller-owned worktree must be shut down before that worktree is removed.';
@@ -443,6 +534,17 @@ function runInBackgroundDescription(teamEnabled: boolean): string {
  * - Permissive parent modes (yolo, auto-edit) always win
  * - Otherwise, the agent definition's mode applies if set
  * - Default fallback is auto-edit (sub-agents need autonomy)
+ *
+ * 日本語
+ * サブエージェントに実際に適用する権限モード（PermissionMode）を決定する。
+ *
+ * ルール（claw-code と同じ）:
+ * - 親が寛容なモード（yolo, auto-edit）なら常にそれが優先される
+ * - そうでなければ、エージェント定義にモードがあればそれを適用する
+ * - 既定のフォールバックは auto-edit（サブエージェントには自律性が必要なため）
+ * 【補足】isTrustedFolder は「信頼済みフォルダ」かどうか。信頼されていないリポジトリでは、
+ * リポジトリ側のエージェント定義が自ら強い権限（YOLO/AutoEdit/Auto）を得ることを防ぐ。
+ * 呼び出し元はこのファイルの execute() のほか、agents/background-agent-resume.ts など。
  */
 export function resolveSubagentApprovalMode(
   parentApprovalMode: ApprovalMode,
@@ -453,6 +555,9 @@ export function resolveSubagentApprovalMode(
   // that the sub-agent should inherit classifier-mediated approval rather
   // than degrading to DEFAULT (which would force every sub-agent tool call
   // through manual confirmation — unusable in headless sub-agent contexts).
+  // 親が寛容なモードなら常にそれが優先される。AUTO も「寛容」側に含める。サブエージェントは
+  // 分類器（classifier）による承認判断を引き継ぐべきであり、DEFAULT に格下げすると全ツール呼び出しが
+  // 手動確認になってしまい、ヘッドレスなサブエージェントでは使い物にならないため。
   if (
     parentApprovalMode === ApprovalMode.YOLO ||
     parentApprovalMode === ApprovalMode.AUTO_EDIT ||
@@ -467,11 +572,16 @@ export function resolveSubagentApprovalMode(
   // it explicitly rather than relying on approvalModeToPermissionMode's
   // `default:` fall-through, so adding a real ApprovalMode.BUBBLE later can't
   // silently change this.
+  // サブエージェント専用の `bubble` モードは ApprovalMode 列挙型のメンバーではなく、実行時の挙動は
+  // Default（ツール呼び出しに確認が必要）になる。「拒否」を「親へ確認を浮上（surface）させる」に変えるのは
+  // バックグラウンド起動経路の役目。approvalModeToPermissionMode の `default:` への素通りに頼らず
+  // ここで明示的に扱うことで、将来本物の ApprovalMode.BUBBLE が追加されても挙動が黙って変わらないようにする。
   if (agentApprovalMode === BUBBLE_APPROVAL_MODE) {
     return PermissionMode.Default;
   }
 
   // Agent definition's mode applies if set
+  // エージェント定義にモードがあればそれを適用する
   if (agentApprovalMode) {
     const resolved = approvalModeToPermissionMode(
       agentApprovalMode as ApprovalMode,
@@ -481,6 +591,10 @@ export function resolveSubagentApprovalMode(
     // without user prompts; allowing an untrusted-repo sub-agent definition
     // to opt into AUTO would let the repo silently grant itself classifier-
     // mediated automation.
+    // 特権的なモードには信頼済みフォルダが必要。AUTO も特権扱いで、その LLM 分類器はユーザー確認なしに
+    // シェル / ネットワーク / エージェント呼び出しを自動承認できる。信頼されていないリポジトリの
+    // サブエージェント定義が AUTO を選べると、リポジトリが自分自身に分類器経由の自動実行権限を
+    // 黙って与えられてしまう。
     if (
       !isTrustedFolder &&
       (resolved === PermissionMode.Yolo ||
@@ -494,6 +608,8 @@ export function resolveSubagentApprovalMode(
 
   // Default: match parent mode. In plan mode, stay in plan.
   // In default mode in trusted folders, auto-edit for autonomy.
+  // 既定: 親のモードに合わせる。プランモードならプランのまま。
+  // 信頼済みフォルダで親が default モードなら、自律性のため auto-edit にする。
   if (parentApprovalMode === ApprovalMode.PLAN) {
     return PermissionMode.Plan;
   }
@@ -521,6 +637,21 @@ export function resolveSubagentApprovalMode(
  * The walk must reach the ancestor on ANY supported lineage depth
  * (maxSubagentDepth is configurable up to MAX_SUBAGENT_DEPTH_LIMIT), so
  * cycle protection comes from a visited set rather than a hop budget.
+ *
+ * 日本語
+ * フォアグラウンド起動のレジストリ上の系譜（parentAgentId のリンク）をたどり、最も近い
+ * 「バックグラウンド化され、まだ実行中の」祖先エントリを探す。
+ *
+ * 理由: ネストしたフォアグラウンドエージェントにはインライン UI が無い。そのスケジューラが出す
+ * TOOL_WAITING_APPROVAL（承認待ち）イベントは呼び出し自身のエミッターに発火するが、それを中継する
+ * ものが無いため、呼び出しは永遠に待ち続けてしまう（バッチの Promise は完了か中断でしか解決しない）。
+ * そうした祖先が存在する場合、起動経路はネストしたエミッターをその祖先の Background-tasks エントリに
+ * 中継し、承認要求を祖先自身の承認要求と同じ場所に置く。祖先が無い場合（メインセッションからの
+ * トップレベルのフォアグラウンド起動）は undefined を返して中継せず、既存のインライン確認経路がそのまま使われる。
+ *
+ * フォアグラウンドのエントリも実行中は登録されたままで parentAgentId を持つ（起動経路の register()）ため、
+ * 実行途中でも系譜をたどれる。サポートされるどの深さ（maxSubagentDepth は MAX_SUBAGENT_DEPTH_LIMIT まで
+ * 設定可能）でも祖先に到達する必要があるため、循環防止はホップ数の上限ではなく訪問済み集合で行う。
  */
 export function findBackgroundedAncestorAgentId(
   registry: { get(agentId: string): AgentTask | undefined },
@@ -542,6 +673,9 @@ export function findBackgroundedAncestorAgentId(
 
 /**
  * Maps PermissionMode back to ApprovalMode.
+ *
+ * 日本語
+ * PermissionMode（フック系の権限モード）を ApprovalMode（設定上の承認モード）へ逆変換する。
  */
 function permissionModeToApprovalMode(mode: PermissionMode): ApprovalMode {
   switch (mode) {
@@ -569,6 +703,17 @@ function permissionModeToApprovalMode(mode: PermissionMode): ApprovalMode {
  *
  * `Symbol.for` is used so the marker survives bundle-deduping; two
  * independent imports of this module observe the same Symbol identity.
+ *
+ * 日本語
+ * 「この Config ラッパーは自前でツールレジストリを再構築済みで、束縛された EditTool / WriteFileTool /
+ * ReadFileTool は親ではなくこのラッパーを参照する」ことを示す目印。Symbol をキーとするプロパティに
+ * 格納するので、JavaScript の通常のプロパティ探索（プロトタイプチェーンをたどる）により、下流の
+ * ラッパーは祖先のどこかで再構築が行われたことを、チェーンを手で走査せずに検出できる。
+ *
+ * `Symbol.for` を使うのは、バンドル時の重複排除（bundle-deduping）を経ても目印が保たれるようにするため。
+ * このモジュールを独立に 2 回 import しても同一の Symbol を共有する。
+ * 【補足】Config の「ラッパー」は Object.create(base) で作られる派生オブジェクトで、Java の継承とは違い
+ * 実行時にインスタンス単位でプロトタイプをつなぐ仕組み。
  */
 export const TOOL_REGISTRY_REBUILT: unique symbol = Symbol.for(
   'qwen-code:tool-registry-rebuilt',
@@ -582,6 +727,14 @@ export const TOOL_REGISTRY_REBUILT: unique symbol = Symbol.for(
  * argument (e.g. `subagent-manager.ts:buildSubagentContextOverride`
  * receiving the stamped `createApprovalModeOverride` override passed
  * directly from the background-agent path) to skip a redundant rebuild.
+ *
+ * 日本語
+ * このラッパーのプロトタイプチェーン上のいずれかの Config が {@link rebuildToolRegistryOnOverride} で
+ * ツールレジストリを再構築済みなら `true`。
+ *
+ * ラッパーのさらにラッパーを引数に受け取りうる起動箇所（例: バックグラウンドエージェント経路から
+ * 直接渡された、目印付きの `createApprovalModeOverride` の上書き Config を受け取る
+ * `subagent-manager.ts:buildSubagentContextOverride`）が、冗長な再構築を省くために使う。
  */
 export function hasRebuiltToolRegistry(config: Config): boolean {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -601,6 +754,17 @@ export function hasRebuiltToolRegistry(config: Config): boolean {
  *   rather than re-discovered, since discovery is expensive.
  * - The {@link TOOL_REGISTRY_REBUILT} marker is set so wrapper-of-wrapper
  *   layers downstream skip the rebuild via {@link hasRebuiltToolRegistry}.
+ *
+ * 日本語
+ * `override` 上でツールレジストリを再構築し、コアツールの `this.config` が `base` ではなく
+ * `override` を指すようにする。{@link createApprovalModeOverride} と
+ * `subagent-manager.ts:buildSubagentContextOverride` の両方から使い、再構築ロジックの重複を避ける。
+ *
+ * - `override.createToolRegistry(...)` を override 上で実行する（遅延ファクトリが `this = override` を捕捉する）。
+ * - 発見済みツール（MCP / コマンド発見によるツール）は、発見処理が重いため再発見せず `base` からコピーする。
+ * - {@link TOOL_REGISTRY_REBUILT} の目印を設定し、下流のラッパーのラッパーが
+ *   {@link hasRebuiltToolRegistry} で再構築を省略できるようにする。
+ * 【補足】他の呼び出し元: agents/runtime/workflow-orchestrator.ts、agents/backends/InProcessBackend.ts。
  */
 export async function rebuildToolRegistryOnOverride(
   override: Config,
@@ -621,10 +785,28 @@ export async function rebuildToolRegistryOnOverride(
      * working directory instead of the provisioned worktree.
      *
      * Default true, which is what every caller before this option did.
+     *
+     * 日本語
+     * `override` に {@link TOOL_REGISTRY_REBUILT} の目印を付けるかどうか。
+     *
+     * この目印は「子孫は自分の再構築を省略してよい」という意味で、`hasRebuiltToolRegistry` は
+     * プロトタイプチェーン越しにそれを読む。そのため目印付きの「長寿命」な上書き Config は、
+     * それが作られた起動だけでなく、後でその上に作られるすべてのラッパーにも省略の許可を渡してしまう。
+     * 起動ごとの短命な上書きならそれで正しいが、エージェントが保持し続ける Config では誤り:
+     * ディレクトリ単位のワークフロー振り分けはディレクトリ取得系メソッドだけを付け替えるので、
+     * その再構築こそがサブエージェントのツールをラッパーの上に付け直す唯一の手段になる。
+     * それを省略するとツールが下の Config に束縛されたままになり、相対パスが用意した worktree ではなく
+     * 親の作業ディレクトリ基準で解決されてしまう。
+     *
+     * 既定は true（このオプション導入前の全呼び出し元の挙動と同じ）。
      */
     markRebuilt?: boolean;
   },
 ): Promise<void> {
+  // 【補足】手順: (1) サブエージェント用に discovery を省いた新しいレジストリを override 上に作る
+  // (2) コンテナ実行環境でもシェルサンドボックスでもなければ、親の発見済みツール（MCP 等）をコピー
+  // (3) override の getToolRegistry を新レジストリを返す関数に差し替え (4) 必要なら目印を付ける。
+  // `as any` は Config の非公開メソッド（createToolRegistry）を呼び、メソッドを差し替えるための意図的な型回避。
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const ov = override as any;
   const agentRegistry = await ov.createToolRegistry(undefined, {
@@ -651,21 +833,35 @@ export async function rebuildToolRegistryOnOverride(
  * dangerous allow rules if and only if this override was responsible
  * for stripping them — see {@link createApprovalModeOverride} below
  * for the cases.
+ *
+ * 日本語
+ * {@link createApprovalModeOverride} が返すハンドル。
+ *
+ * `cleanup` コールバックは、サブエージェントのライフサイクル終了後に必ず `finally` ブロックで呼ぶこと。
+ * この上書きが親の PermissionManager から危険な許可ルールを取り除いた場合に限り、それを元に戻す
+ * （どのケースかは下の {@link createApprovalModeOverride} を参照）。
  */
 export interface ApprovalModeOverrideHandle {
   config: Config;
   cleanup: () => void;
 }
 
+// 【補足】persistedCliFlags: 再開（resume）時に、起動時の CLI フラグ（bare / model 等）を再現するための値。
+// externalExecutor: 外部エグゼキューター用の上書きなら true（自動承認の上書き取得を無効化する）。
 export interface ApprovalModeOverrideOptions {
   persistedCliFlags?: AgentPersistedCliFlags;
   externalExecutor?: boolean;
 }
 
+// 【補足】オブジェクト自身が key を持つか（プロトタイプ由来を除く）。値が null/undefined でも
+// 「キーが存在する」ことを区別したい場合に使う（下の sandbox の扱いを参照）。
 function hasOwn(value: object, key: PropertyKey): boolean {
   return Object.prototype.hasOwnProperty.call(value, key);
 }
 
+// 【補足】ディスクに保存された CLI フラグ（AgentPersistedCliFlags）を上書き Config のゲッターに
+// 反映する。バックグラウンドエージェントの再開時に、起動時と同じ設定で動かすために使う。
+// 値が undefined の項目は上書きせず、base Config の値をそのまま使う。
 function applyPersistedCliFlagOverrides(
   override: Config,
   flags: AgentPersistedCliFlags | undefined,
@@ -702,11 +898,18 @@ function applyPersistedCliFlagOverrides(
     // JSON file — a malformed or hand-edited copy (out-of-range numbers,
     // `1e309` → Infinity, or a literal null) must not bypass the nesting
     // cap for resumed agents. Same semantics as the Config constructor.
+    // シリアライズ境界をまたぐので再度正規化する。このコードベースは正規化済みの 1〜100 の整数しか
+    // 保存しないが、サイドカーはただの JSON ファイルなので、壊れた/手編集されたコピー（範囲外の数値、
+    // `1e309` → Infinity、リテラルの null）によって再開エージェントがネスト上限を回避できてはならない。
+    // Config コンストラクタと同じ意味論。
     const maxSubagentDepth = normalizeMaxSubagentDepth(flags.maxSubagentDepth);
     ov.getMaxSubagentDepth = () => maxSubagentDepth;
   }
 }
 
+// 【補足】applyPersistedCliFlagOverrides() の逆。現在の Config から、再開時に再現すべき CLI フラグを
+// 抜き出して保存用オブジェクトを作る（エージェントのメタファイルに書かれる）。
+// modelOverride / runtimeAuthOverrides があればそちらを優先する。
 function capturePersistedCliFlags(
   config: Config,
   resolvedApprovalMode: ApprovalMode,
@@ -734,6 +937,12 @@ function capturePersistedCliFlags(
 /**
  * Creates an agent approval profile, then rebuilds its tool registry so bound
  * tools resolve the derived Config and its child-local state.
+ *
+ * 日本語
+ * エージェント用の承認プロファイル（承認モードを差し替えた派生 Config）を作り、そのツールレジストリを
+ * 再構築して、束縛されたツールが派生 Config とその子ローカルな状態を参照するようにする。
+ * 【補足】失敗時は catch で cleanup() を呼んで親の状態を戻してから例外を再送出する。
+ * 呼び出し元: このファイルの execute()、agents/forkedAgent.ts、agents/background-agent-resume.ts など。
  */
 export async function createApprovalModeOverride(
   base: Config,
@@ -753,6 +962,9 @@ export async function createApprovalModeOverride(
     // Config; without the shim the prototype set/clear would assign it
     // as an OWN property of this wrapper (see
     // installSessionWorkflowRevisionWriteThrough).
+    // Session Workflow のプラン改訂状態は base Config 上のセッション全体の状態。この仕掛け（shim）が無いと、
+    // プロトタイプ上の set/clear がこのラッパー自身の（own）プロパティとして代入されてしまう
+    // （installSessionWorkflowRevisionWriteThrough を参照）。
     installSessionWorkflowRevisionWriteThrough(override, base);
     applyPersistedCliFlagOverrides(override, options.persistedCliFlags);
     await rebuildToolRegistryOnOverride(override, base);
@@ -779,6 +991,19 @@ export async function createApprovalModeOverride(
  * on a TOOL_WAITING_APPROVAL nobody could see or answer. Both callers pass
  * a config freshly created by {@link createApprovalModeOverride}, so the
  * stamp leaks nowhere.
+ *
+ * 日本語
+ * バックグラウンドエージェントの「確認プロンプト回避」方針を、起動ごと / 再開ごとの上書き Config に
+ * 刻み込む。バックグラウンドエージェントにはインライン UI が無いため、そのスケジューラは確認が必要な
+ * 呼び出しを自動拒否する。ただしエージェントが権限の浮上（bubbling, `shouldBubble`）を選んでいる場合は、
+ * 確認要求が親セッションの Background-tasks UI に表示される。
+ *
+ * この刻印は、再構築されたツールレジストリのツール（ネストした AgentTool を含む）が束縛されている
+ * Config そのものに付けなければならず、その上のラッパーに付けてはいけない。ネストした起動は
+ * Object.create でその Config から自分の Config を派生させるので、方針はそれらのプロトタイプチェーンから
+ * 到達できる位置に置く必要がある。ラッパーにだけ付けた場合、ネストしたスケジューラは Config.prototype の
+ * `false` を読み、確認できると思い込み、誰にも見えず答えられない TOOL_WAITING_APPROVAL を永遠に待っていた。
+ * 呼び出し元はどちらも {@link createApprovalModeOverride} で新しく作った Config を渡すので、刻印が他へ漏れることはない。
  */
 export function stampBackgroundPromptPolicy(
   config: Config,

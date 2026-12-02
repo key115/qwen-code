@@ -1,3 +1,9 @@
+// 【補足】このファイルの役割: `qwen channel reload` コマンド。稼働中の `qwen serve` デーモンに
+// HTTP で依頼し、デーモンが管理するチャネルワーカーを再起動させて settings.json を読み直させる。
+// - SDK（@qwen-code/sdk/daemon の DaemonClient.reloadChannelWorker()）経由で
+//   POST /workspace/channel/reload（serve/routes/workspace-channel-control.ts）を呼ぶ。
+// - commands/channel.ts でサブコマンドとして登録される。
+// - 結果（ワーカーの状態・チャネル一覧・起動失敗）を表示し、終了コード 0/1 でプロセスを終える。
 import type { CommandModule } from 'yargs';
 import { writeStderrLine, writeStdoutLine } from '../../utils/stdioHelpers.js';
 import {
@@ -39,6 +45,8 @@ interface DaemonClientLike {
   }): Promise<ChannelReloadResultLike>;
 }
 
+// 【補足】`new (opts) => DaemonClientLike` は「new で呼べるコンストラクター」の型。
+// 動的 import したモジュールの DaemonClient クラスをこの形で受け取る。
 interface DaemonSdkLike {
   DaemonClient: new (opts: {
     baseUrl: string;
@@ -59,6 +67,8 @@ function resolveDaemonUrl(flag: string | undefined): string {
   return flag || process.env[QWEN_DAEMON_URL_ENV] || DEFAULT_DAEMON_URL;
 }
 
+// 【補足】認証トークンの優先順: --token → QWEN_SERVER_TOKEN 系の環境変数 → 旧来の QWEN_DAEMON_TOKEN 系【推測】。
+// こちらは ?? なので、空文字列の指定も「明示的な値」として採用される。
 function resolveToken(flag: string | undefined): string | undefined {
   return (
     flag ??
@@ -89,6 +99,8 @@ export const reloadCommand: CommandModule<unknown, ReloadArgs> = {
     const baseUrl = resolveDaemonUrl(argv['daemon-url']);
     const token = resolveToken(argv.token);
 
+    // 【補足】SDK は動的 import（await import()）で必要になった時だけ読み込む。CLI 起動を軽くするため【推測】。
+    // as unknown as は型チェックを迂回する二段キャスト。読み込み失敗時は exit(1)。
     let sdk: DaemonSdkLike;
     try {
       sdk = (await import('@qwen-code/sdk/daemon')) as unknown as DaemonSdkLike;
@@ -104,6 +116,8 @@ export const reloadCommand: CommandModule<unknown, ReloadArgs> = {
       ...(token ? { token } : {}),
     });
 
+    // 【補足】成功時は「state=..., channels=..., pid=...」形式の 1 行と、各チャネルの起動失敗行を標準出力へ。
+    // 失敗時は接続先 URL（無害化済み）とエラー、エラー本文に含まれる起動失敗情報を標準エラーへ出す。
     try {
       const result = await client.reloadChannelWorker(
         argv.timeout !== undefined ? { timeoutMs: argv.timeout } : undefined,

@@ -12,14 +12,32 @@ import { promisify } from 'node:util';
 import { isValidGitSha, isValidRefName } from './gitDirect.js';
 import { createDebugLogger } from './debugLogger.js';
 
+// 【補足】このファイルの役割: git コマンド（子プロセス）を安全に実行するための共通ヘルパーと、
+// ブランチ一覧・チェックアウト・ブランチ作成・push・pull・commit といったブランチ操作を提供する。
+// - 環境変数の無害化: gitEnv() / gitRemoteEnv()（GIT_* 等を除去し、リポジトリ側設定による任意コード実行や
+//   挙動の差し替えを防ぐ）。runGit() / runGitCapture() / streamGitRecords() はすべてこれを通す。
+// - 高レベル操作: fetchGitBranches(), gitCheckout(), gitCreateBranch(), gitPush(), gitPull(), gitCommit()。
+//   pull / checkout は「自動 stash して実行し、戻す」「変更を破棄して強制実行」の 2 つの解決策を持ち、
+//   失敗時にはリポジトリを既知の状態に戻すことを重視している。
+// 主な呼び出し元: packages/cli/src/serve/routes/workspace-git-branches.ts（デーモン／Web Shell の Git 操作 HTTP ルート）。
+// runGit / gitEnv は packages/core/src/utils/git-remotes.ts, git-worktrees.ts, github-prs.ts, gitDiff.ts,
+// packages/core/src/services/gitWorktreeService.ts などからも広く使われる。
+
 const debugLogger = createDebugLogger('GIT_BRANCHES');
 
+// 【補足】promisify はコールバック形式の execFile を Promise を返す関数に変換する（async/await で使えるようにする）。
 const execFileAsync = promisify(execFile);
 
+// 【補足】git コマンド 1 回あたりのタイムアウト（30 秒）、「最近使ったブランチ」の最大件数、
+// それを抽出するために読む reflog の最大件数。
 const GIT_TIMEOUT_MS = 30_000;
 const MAX_RECENT_BRANCHES = 20;
 const MAX_REFLOG_ENTRIES = 200;
 
+// 【補足】1 つのブランチ（ローカルまたはリモート追跡ブランチ）の情報。fetchGitBranches() が返し、
+// Web Shell のブランチ一覧 UI に表示される。`?` 付きのプロパティは省略可能（undefined になり得る）。
+// - upstream / ahead / behind: 追跡先（upstream）と、それに対して何コミット進んでいる／遅れているか
+// - isHead: 現在チェックアウト中のブランチか
 export interface GitBranchInfo {
   name: string;
   isHead: boolean;
@@ -28,6 +46,10 @@ export interface GitBranchInfo {
    * `true` when the configured upstream ref no longer exists (git's
    * `[gone]` tracking state, e.g. after the remote branch was deleted and
    * pruned). `upstream` still names the configured ref in that case.
+   *
+   * 日本語
+   * 設定された upstream の ref がもう存在しない場合（git の `[gone]` 追跡状態。例: リモートブランチが
+   * 削除され prune された後）に `true`。その場合も `upstream` には設定上の ref 名が入る。
    */
   upstreamGone?: boolean;
   ahead: number;
@@ -37,29 +59,41 @@ export interface GitBranchInfo {
    * (`branch.<name>.pushRemote` / `remote.pushDefault` / the upstream via
    * `push.default`). Absent when git cannot resolve a push destination.
    * Differs from `upstream` in triangular (fork) workflows.
+   *
+   * 日本語
+   * `git push` がどこへ push するかを、git 自身の解決規則（`branch.<name>.pushRemote` /
+   * `remote.pushDefault` / `push.default` 経由の upstream）で求めたもの。git が push 先を解決できない場合は無い。
+   * 三角ワークフロー（フォークから push し、本家から pull する構成）では `upstream` と異なる。
    */
   pushTarget?: string;
-  /** Commits ahead of the push target; absent when `pushTarget` is. */
+  /** Commits ahead of the push target; absent when `pushTarget` is. （push 先より進んでいるコミット数。`pushTarget` が無ければ無い） */
   pushAhead?: number;
-  /** Commits behind the push target; absent when `pushTarget` is. */
+  /** Commits behind the push target; absent when `pushTarget` is. （push 先より遅れているコミット数。`pushTarget` が無ければ無い） */
   pushBehind?: number;
   /**
    * Push destination resolves but its ref does not exist yet (`git push`
    * would create the remote branch). `pushAhead`/`pushBehind` are absent.
+   *
+   * 日本語
+   * push 先は解決できるが、その ref がまだ存在しない（`git push` するとリモートブランチが新規作成される）。
+   * この場合 `pushAhead`/`pushBehind` は無い。
    */
   pushGone?: boolean;
-  /** Unix epoch seconds of the branch tip commit. */
+  /** Unix epoch seconds of the branch tip commit. （ブランチ先端コミットの Unix エポック秒） */
   commitDate: number;
   commitSubject: string;
 }
 
+// 【補足】タグ 1 件の情報（名前・日時・件名）。
 export interface GitTagInfo {
   name: string;
-  /** Unix epoch seconds of the tag (annotated) or tagged commit (lightweight). */
+  /** Unix epoch seconds of the tag (annotated) or tagged commit (lightweight). （注釈付きタグならタグ自体、軽量タグならタグ付けされたコミットの Unix エポック秒） */
   date: number;
   subject: string;
 }
 
+// 【補足】fetchGitBranches() の戻り値。recent は reflog から抽出した最近チェックアウトしたブランチ名、
+// head は現在のブランチ名（detached HEAD の場合は短縮 SHA）、detached は HEAD がブランチを指していないか。
 export interface GitBranchesResult {
   local: GitBranchInfo[];
   remote: GitBranchInfo[];
@@ -69,6 +103,9 @@ export interface GitBranchesResult {
   detached: boolean;
 }
 
+// 【補足】git 実行時に親プロセスから引き継がずに削除する環境変数（GIT_* 以外のもの）。
+// エディタ・ページャ（対話的プログラムの起動を防ぐ）、XDG_CONFIG_HOME（git のユーザー設定の参照先を変えさせない）、
+// SSH_ASKPASS（認証プロンプト用プログラム。リモート操作時だけ gitRemoteEnv() で戻す）など。
 const GIT_ENV_VARS_TO_CLEAR = [
   'GH_REPO',
   'SSH_ASKPASS',
@@ -86,6 +123,13 @@ const NORMALIZED_GIT_ENV_VARS_TO_CLEAR = new Set(
 // the simple-git loader allowlists: v4's guard deletes every other ambient
 // guarded key, so an operator's SSH identity would otherwise vanish for the
 // clients that never set `.env()`.
+//
+// 日本語
+// `gitRemoteEnv()` が戻す通信路（トランスポート）用の資格情報系の環境変数であり、simple-git ローダーが
+// 許可リストに入れているもの。simple-git v4 のガードは、それ以外の保護対象キーを親環境からすべて削除するため、
+// これが無いと `.env()` を設定しないクライアントでは運用者の SSH 認証情報が消えてしまう。
+// 【補足】`as const` を付けると配列が読み取り専用のタプル（要素がリテラル型）になる。Java の不変リスト定数に近い。
+// 利用側: packages/core/src/utils/load-simple-git.ts。
 export const REMOTE_GIT_TRANSPORT_KEYS = [
   'GIT_SSH_COMMAND',
   'GIT_SSH',
@@ -99,6 +143,12 @@ const NORMALIZED_REMOTE_GIT_TRANSPORT_KEYS = new Set(
 // the simple-git loader's allowlist derives from the same list instead of
 // hand-copying it: a key added here must reach the v4 environment guard too,
 // or every `.env(gitEnv())` spawn throws for operators who export it.
+//
+// 日本語
+// gitEnv() が除去（scrub）の後に戻す、運用者が設定する変数。simple-git ローダーの許可リストを手でコピーせず
+// 同じリストから導出できるようエクスポートしている: ここに追加したキーは v4 の環境ガードにも届かなければならず、
+// そうしないとそのキーをエクスポートしている運用者の環境では `.env(gitEnv())` による起動がすべて例外になる。
+// 【補足】コミットの作者／コミッター情報と TLS の CA 証明書の場所。これらは GIT_ で始まるが、意図的な設定として残す。
 export const GIT_METADATA_RESTORE_KEYS = [
   'GIT_AUTHOR_NAME',
   'GIT_AUTHOR_EMAIL',
@@ -118,8 +168,22 @@ const GIT_METADATA_KEYS = new Set(
 // installed binary. The open `git-remote-<name>` space is closed at the
 // write gate (EXECUTING_HELPER_URL in git-remotes.ts), not here — an
 // operator-listed helper name is a deliberate allow and is preserved.
+//
+// 日本語
+// git がヘルパーを同梱しているトランスポート名: `ext` は既定で拒否だが設定ファイルから再度有効化でき、
+// `fd` は既定で許可され、インストール済みバイナリも不要である。任意の `git-remote-<name>` という開いた名前空間は
+// ここではなく書き込みゲート（git-remotes.ts の EXECUTING_HELPER_URL）で塞いでいる——運用者が列挙した
+// ヘルパー名は意図的な許可なので維持する。
+// 【補足】`ext::<コマンド>` 形式のリモート URL は任意コマンドを実行できるため、危険なプロトコルとして扱う。
 const HELPER_PROTOCOLS = new Set(['ext', 'fd']);
 
+// 【補足】git 子プロセス用の環境変数を作る（既定は process.env から）。処理:
+// 1. GIT_ で始まる変数（大文字小文字無視）と GIT_ENV_VARS_TO_CLEAR を削除する（GIT_ALLOW_PROTOCOL だけは後段のため残す）。
+//    GIT_DIR / GIT_CONFIG_* などで別リポジトリ・別設定に差し替えられるのを防ぐ。
+// 2. GIT_METADATA_RESTORE_KEYS（作者情報・CA 証明書）だけは元の値を戻す。
+// 3. GIT_ALLOW_PROTOCOL があれば、ext / fd を取り除いた形で残す（下記英語コメント参照）。
+// 4. LC_ALL / LANG を C にして、git の出力メッセージを英語・固定書式にする（出力をパースするため）。
+// 元のオブジェクトは変更せず、スプレッド構文 `{ ...source }` で作ったコピーを返す。
 export function gitEnv(
   base?: Readonly<Record<string, string | undefined>>,
 ): Record<string, string | undefined> {
@@ -129,6 +193,7 @@ export function gitEnv(
     const normalizedKey = key.toLowerCase();
     if (
       // Survives the scrub so the normalization below can see it.
+      // 下の正規化処理が参照できるよう、除去の対象外にする。
       normalizedKey !== 'git_allow_protocol' &&
       (NORMALIZED_GIT_ENV_VARS_TO_CLEAR.has(normalizedKey) ||
         normalizedKey.startsWith('git_'))
@@ -147,6 +212,14 @@ export function gitEnv(
   // list is the deny that stops it. Keep an inherited list but strip the
   // helper-executing entries; a list that filters to empty stays set
   // (deny-all) rather than becoming undefined (config decides).
+  //
+  // 日本語
+  // GIT_ALLOW_PROTOCOL は、設定ファイルのポリシーを「上書きする」git 唯一のプロトコル制御である。そのため
+  // これを丸ごと削除すると、ワークスペース側が制御できる `protocol.<name>.allow` に最終決定権を渡してしまう:
+  // ユーザーが作成していないリポジトリが `url = ext::…` と `protocol.ext.allow = always` を組み合わせ得るが、
+  // 運用者が引き継がせた制限的なリストこそがそれを止める拒否設定である。引き継いだリストは残しつつ、
+  // ヘルパーを実行するエントリだけを取り除く。フィルタの結果が空になったリストも（undefined＝設定任せ にせず）
+  // 空のまま設定し続ける（＝すべて拒否）。
   const inheritedAllow = env['GIT_ALLOW_PROTOCOL'];
   if (inheritedAllow !== undefined) {
     env['GIT_ALLOW_PROTOCOL'] = inheritedAllow
@@ -159,6 +232,9 @@ export function gitEnv(
   return env;
 }
 
+// 【補足】リモートと通信する操作（push / pull / fetch など）用の環境変数。gitEnv() の結果に、
+// SSH コマンドや askpass などの認証用変数（REMOTE_GIT_TRANSPORT_KEYS）だけを親環境から戻す。
+// ローカル操作では認証系を渡さないことで、不要なプログラム起動の経路を減らしている。
 export function gitRemoteEnv(
   base?: Readonly<Record<string, string | undefined>>,
 ): Record<string, string | undefined> {
@@ -189,6 +265,24 @@ export function gitRemoteEnv(
  * git finished without it, a rejection when git failed, timed out, or the
  * reader threw — including on the last record, which has no separator after
  * it and so is only seen once git has closed.
+ *
+ * 日本語
+ * git を実行し、NUL 区切りのレコードを届いた順に 1 件ずつ `onRecord` に渡す。
+ *
+ * 出力サイズが「問い」ではなく「リポジトリの大きさ」に比例するもの向け——ここで問題になるのはインデックスである。
+ * `execFile` は出力全体をバッファし、`maxBuffer` を超えると失敗するが、安全チェックではその失敗が
+ * 「何も見つからなかった」と読まれてしまう。この関数は読み取り中のレコードだけを保持し、`onRecord` が
+ * 「もう十分」と言った瞬間に停止する。
+ *
+ * レコードはバイト列である。git はパスをそのままのバイトで書き出し、`-z` 出力ではクォートもしないため、
+ * 分割前にストリームをデコードすると UTF-8 でないバイトが置換文字に変わり、別のファイルを指すパスを
+ * 読み手に渡してしまう。読み手は必要な部分を自分でデコードし、その失敗を検知できる。
+ *
+ * 結果は必ずちょうど 1 回だけ確定する: 読み手が途中で止めたら `true`、読み手が止めずに git が終了したら `false`、
+ * git が失敗した・タイムアウトした・読み手が例外を投げた場合は reject——最後のレコードは後ろに区切り文字が無いため
+ * git が閉じた後にしか見えないが、そこで投げた場合も含む。
+ * 【補足】onRecord が true を返すと「十分」とみなして子プロセスを SIGKILL で止める。settle() 関数と settled フラグで
+ * resolve/reject の多重呼び出しを防ぐ（Promise は最初の確定以外を無視するが、タイマー解除や kill を一度だけ行うため）。
  */
 export function streamGitRecords(
   cwd: string,
@@ -212,6 +306,7 @@ export function streamGitRecords(
       outcome();
     };
     // The subcommand, for messages: the arguments begin with `-c` pairs.
+    // エラーメッセージ用のサブコマンド名: 引数は `-c` の組から始まるため、その値ではない最初の非オプション引数を探す。
     const subcommand =
       args.find((arg, i) => !arg.startsWith('-') && args[i - 1] !== '-c') ??
       'git';
@@ -220,6 +315,8 @@ export function streamGitRecords(
       options.timeoutMs ?? GIT_TIMEOUT_MS,
     );
     // Whether the reader has seen enough — or, when it threw, the throw.
+    // 読み手が十分に見たかどうか——あるいは読み手が例外を投げた場合はその例外——を処理する。
+    // 【補足】戻り値 true は「確定済みなのでこれ以上配送しない」の意味。
     const deliver = (record: Buffer): boolean => {
       try {
         if (!onRecord(record)) return false;
@@ -229,6 +326,8 @@ export function streamGitRecords(
       }
       return true;
     };
+    // 【補足】stdout の 'data' イベントはチャンク単位（レコード境界とは無関係）で届くため、未完のレコードを
+    // pending に溜め、NUL（0x00）を見つけるたびに 1 レコードとして切り出す。subarray はコピーせずに部分ビューを作る。
     let pending: Buffer = Buffer.alloc(0);
     child.stdout.on('data', (chunk: Buffer) => {
       if (settled) return;
@@ -245,6 +344,7 @@ export function streamGitRecords(
     child.stderr.setEncoding('utf8');
     child.stderr.on('data', (chunk: string) => {
       // Bounded: a failure's first words are what a caller reports.
+      // 上限付き: 呼び出し側が報告するのは失敗メッセージの冒頭部分だけである。
       if (stderr.length < 8192) stderr += chunk;
     });
     child.on('error', (err) => settle(() => reject(err)));
@@ -262,6 +362,7 @@ export function streamGitRecords(
         return;
       }
       // A final record with no separator after it still counts.
+      // 後ろに区切り文字の無い最後のレコードも 1 件として数える。
       if (pending.length > 0 && deliver(pending)) return;
       settle(() => resolve(false));
     });
@@ -273,6 +374,15 @@ export function streamGitRecords(
  *
  * `git worktree prune -v` is one: everything it says it would remove goes to
  * stderr, so a caller reading only stdout is told nothing at all.
+ *
+ * 日本語
+ * 両方のストリーム（stdout と stderr）を返す。stderr に結果を報告する一部のサブコマンド向け。
+ *
+ * `git worktree prune -v` がその一例である: 削除予定として報告する内容はすべて stderr に出るので、
+ * stdout だけを読む呼び出し側には何も伝わらない。
+ * 【補足】第 1 引数が push / pull / fetch のときだけ gitRemoteEnv()（認証用変数あり）を使い、それ以外は gitEnv()。
+ * タイムアウトは 30 秒固定、maxBuffer の既定は 10MB。git が非 0 で終了すると execFile の Promise は reject される
+ * （エラーオブジェクトに stdout / stderr / code が付く）。
  */
 export function runGitCapture(
   cwd: string,
@@ -290,6 +400,7 @@ export function runGitCapture(
   }).then(({ stdout, stderr }) => ({ stdout, stderr }));
 }
 
+// 【補足】runGitCapture() の stdout だけを返す簡易版。このファイル内外で最もよく使われる git 実行関数。
 export function runGit(
   cwd: string,
   args: string[],
@@ -299,12 +410,20 @@ export function runGit(
   return runGitCapture(cwd, args, env, maxBuffer).then(({ stdout }) => stdout);
 }
 
+// 【補足】for-each-ref の --format で `%00` と指定したフィールド区切り（NUL 文字）。
 const SEPARATOR = '\x00';
 
 /**
  * List all local branches, remote branches, tags, and recent branches for
  * the repository at `cwd`. Uses `git for-each-ref` for structured output and
  * `git reflog` for recency.
+ *
+ * 日本語
+ * `cwd` のリポジトリについて、ローカルブランチ・リモートブランチ・タグ・最近使ったブランチをすべて列挙する。
+ * 構造化出力には `git for-each-ref` を、最近使った順の判定には `git reflog` を使う。
+ * 【補足】最初の `rev-parse --git-dir` だけは失敗をそのまま投げ、それ以降の 5 つのクエリは Promise.all で並列実行する。
+ * 個々のクエリの失敗は `.catch(() => '')` で空文字に落とし、その部分を空として扱う（部分的な失敗で全体を失敗させない）。
+ * 呼び出し元: packages/cli/src/serve/routes/workspace-git-branches.ts のブランチ一覧ルート。
  */
 export async function fetchGitBranches(
   cwd: string,
@@ -313,6 +432,8 @@ export async function fetchGitBranches(
   // Defining probe: fail fast with a clear error when `cwd` is not inside a
   // git repository, instead of letting every individual query swallow its
   // error and returning an empty-but-"available" result.
+  // 判定のための調査: `cwd` が git リポジトリ内でない場合は、各クエリがエラーを握りつぶして
+  // 「空だが利用可能」な結果を返すのではなく、明確なエラーで即座に失敗させる。
   await runGit(cwd, ['rev-parse', '--git-dir'], env);
 
   const [localRaw, remoteRaw, tagsRaw, headRaw, reflogRaw] = await Promise.all([
@@ -370,6 +491,10 @@ export async function fetchGitBranches(
   };
 }
 
+// 【補足】for-each-ref の出力（1 行 1 ブランチ、フィールドは NUL 区切り）を GitBranchInfo[] に変換する。
+// フィールド順: [0]短縮名 [1]HEAD なら '*' [2]upstream [3]upstream の追跡状態（"ahead 1, behind 2" / "gone"）
+// [4]コミット日時 [5]件名 [6]symref の参照先 [7]push 先 [8]push 先の追跡状態。
+// 【注意】件名（subject）に改行は含まれない前提で '\n' 分割している（%(subject) は 1 行目のみを返す）。
 function parseBranchLines(raw: string): GitBranchInfo[] {
   if (!raw.trim()) return [];
   return (
@@ -380,6 +505,8 @@ function parseBranchLines(raw: string): GitBranchInfo[] {
       // Filter symbolic refs (e.g. origin/HEAD → origin/main) by their symref
       // target rather than by a /HEAD name suffix, which would also remove
       // legitimate user branches like feature/HEAD.
+      // シンボリック ref（例: origin/HEAD → origin/main）は、名前の末尾が /HEAD かどうかではなく
+      // symref の参照先の有無で除外する。名前で判定すると feature/HEAD のような正当なユーザーブランチまで消えてしまう。
       .filter((line) => {
         const parts = line.split(SEPARATOR);
         return !(parts[6] ?? '');
@@ -401,12 +528,17 @@ function parseBranchLines(raw: string): GitBranchInfo[] {
         if (behindMatch) behind = parseInt(behindMatch[1], 10);
         // `%(upstream:track,nobracket)` prints `gone` when the upstream is
         // configured but its ref is missing; ahead/behind are meaningless then.
+        // `%(upstream:track,nobracket)` は upstream が設定済みなのに ref が存在しない場合 `gone` を出力する。
+        // そのとき ahead/behind には意味が無い。
         const upstreamGone = upstream !== undefined && /\bgone\b/.test(track);
 
         // Push-side counterpart: `%(push)` is git's own answer to "where
         // would `git push` go", honoring pushRemote/pushDefault — the same
         // resolution a plain `git push` uses, so no precedence is re-derived
         // here. Empty when unresolvable (e.g. `push.default` cannot pick).
+        // push 側の対応物: `%(push)` は「`git push` がどこへ行くか」に対する git 自身の答えで、
+        // pushRemote/pushDefault を考慮する——素の `git push` と同じ解決規則なので、ここで優先順位を再実装しない。
+        // 解決できない場合（例: `push.default` が決められない）は空になる。
         const pushTarget = parts[7] || undefined;
         const pushTrack = parts[8] ?? '';
         const pushGone = pushTarget !== undefined && /\bgone\b/.test(pushTrack);
@@ -419,6 +551,8 @@ function parseBranchLines(raw: string): GitBranchInfo[] {
           pushBehind = pb ? parseInt(pb[1], 10) : 0;
         }
 
+        // 【補足】`...(cond ? { key } : {})` は条件付きでプロパティを含める書き方。偽のときはプロパティ自体が存在しない
+        // （undefined 値のプロパティを作らない）ため、JSON 化したときにキーが出力されない。
         return {
           name,
           isHead,
@@ -437,6 +571,8 @@ function parseBranchLines(raw: string): GitBranchInfo[] {
   );
 }
 
+// 【補足】タグ用の for-each-ref 出力（名前・作成日時・件名の NUL 区切り）を GitTagInfo[] に変換する。
+// 並び順は git 側の --sort=-creatordate（新しい順）のまま。
 function parseTagLines(raw: string): GitTagInfo[] {
   if (!raw.trim()) return [];
   return raw
@@ -453,6 +589,8 @@ function parseTagLines(raw: string): GitTagInfo[] {
     });
 }
 
+// 【補足】reflog のメッセージから「最近チェックアウトした移動先ブランチ」を新しい順・重複なしで抽出する。
+// 現在のブランチと、SHA（detached HEAD での移動）らしき文字列は除外し、最大 MAX_RECENT_BRANCHES 件まで。
 function parseRecentBranches(reflogRaw: string, currentHead: string): string[] {
   if (!reflogRaw.trim()) return [];
   const seen = new Set<string>();
@@ -460,6 +598,8 @@ function parseRecentBranches(reflogRaw: string, currentHead: string): string[] {
 
   for (const line of reflogRaw.trim().split('\n')) {
     // reflog messages for checkouts look like:
+    //   "checkout: moving from X to Y"
+    // チェックアウトの reflog メッセージは次のような形式:
     //   "checkout: moving from X to Y"
     if (!line.startsWith('checkout: moving from ')) continue;
     const idx = line.indexOf(' to ');
@@ -479,6 +619,7 @@ function parseRecentBranches(reflogRaw: string, currentHead: string): string[] {
   return result;
 }
 
+// 【補足】detached HEAD のとき、表示用に HEAD の短縮 SHA を返す。取得できなければ空文字。
 async function getDetachedHead(
   cwd: string,
   env?: Readonly<Record<string, string | undefined>>,
@@ -496,16 +637,25 @@ async function getDetachedHead(
  * point: a plausible ref name (branch, tag, or short/full SHA) that cannot be
  * mistaken for a git option (`-f`, `--patch`, `--output=…`) or a pathspec (`.`)
  * that `git checkout` would act on destructively.
+ *
+ * 日本語
+ * `value` を、チェックアウト対象やブランチの起点として git に渡しても安全かどうか。
+ * つまり、もっともらしい ref 名（ブランチ、タグ、短縮/完全 SHA）であって、git のオプション
+ * （`-f`, `--patch`, `--output=…`）や、`git checkout` が破壊的に作用する pathspec（`.`）と取り違えられないもの。
+ * 【補足】HTTP 経由で受け取った値をコマンド引数に渡す前の入力検証（引数インジェクション対策）。
+ * isValidRefName / isValidGitSha は packages/core/src/utils/gitDirect.ts で定義されている。
  */
 export function isValidCheckoutRef(value: string): boolean {
   const ref = value.trim();
   if (!ref || ref.startsWith('-')) return false;
   // 'HEAD' is a valid checkout target/start point even though
   // isValidRefName rejects it as a branch name.
+  // 'HEAD' はブランチ名としては isValidRefName に拒否されるが、チェックアウト対象・起点としては有効である。
   if (ref === 'HEAD') return true;
   return isValidRefName(ref) || isValidGitSha(ref);
 }
 
+// 【補足】チェックアウト（およびブランチ作成）の結果。branch は切り替え後のブランチ名（detached なら短縮 SHA）。
 export interface GitCheckoutResult {
   branch: string;
   detached: boolean;
@@ -516,6 +666,12 @@ export interface GitCheckoutResult {
    * whose entry survives with a known SHA (a failed restore, or a
    * parked-operation refusal after the push) carries the same field on
    * GitCheckoutFailure, not on this result.
+   *
+   * 日本語
+   * `stash` 付きチェックアウトが成功したときに保持される自動 stash エントリの SHA。
+   * エントリには切り替え前のユーザーの変更が入っている。ブランチの切り替えは意図的な操作なので、自動では決して復元しない。
+   * 既知の SHA でエントリが残った失敗（復元の失敗、または push 後の「中断中の操作」による拒否）の場合は、
+   * この結果ではなく GitCheckoutFailure の同名フィールドで運ばれる。
    */
   stashSha?: string;
 }
@@ -529,6 +685,12 @@ export interface GitCheckoutOptions {
    * after the move. A parked-operation refusal after the push succeeded
    * also keeps the entry and reports its SHA. Mutually exclusive with
    * `force`.
+   *
+   * 日本語
+   * チェックアウトの前にローカルの変更（未追跡ファイルを含む）を stash する。
+   * 切り替えが成功したらエントリは保持され、SHA で報告される。チェックアウトが失敗した場合、HEAD が動いていなければ
+   * 復元し、移動後に post-checkout フックが拒否した場合は保持する（そして切り替え自体は完了したと報告する）。
+   * push 成功後に「中断中の操作」による拒否が起きた場合もエントリを保持し、その SHA を報告する。`force` とは同時指定不可。
    */
   stash?: boolean;
   /**
@@ -538,10 +700,20 @@ export interface GitCheckoutOptions {
    * are kept under the TARGET branch's ignore rules — a file ignored only
    * on the source branch is untracked residue on the target and is
    * removed. Mutually exclusive with `stash`.
+   *
+   * 日本語
+   * ローカルの変更（追跡ファイルの変更と未追跡ファイル）をすべて破棄してチェックアウトする。
+   * 破壊的なので、git が ref の検証と破棄を 1 つのアトミックな手順で行う: git が拒否した切り替えでは何も破棄されない。
+   * 無視（ignore）されたファイルは「切り替え先」ブランチの ignore ルールに従って保持される——切り替え元でだけ
+   * 無視されていたファイルは、切り替え先では未追跡の残留物となり削除される。`stash` とは同時指定不可。
    */
   force?: boolean;
 }
 
+// 【補足】チェックアウト失敗の分類コード（文字列リテラルのユニオン型。クライアントが分岐に使う安定した値）。
+// - operation_in_progress: merge / rebase 等の途中状態のため拒否
+// - force_unsupported: 強制チェックアウトできない状況
+// - checkout_failed: その他のチェックアウト失敗
 export type GitCheckoutFailureCode =
   | 'operation_in_progress'
   | 'force_unsupported'
@@ -554,6 +726,14 @@ export type GitCheckoutFailureCode =
  * could not be restored, the entry that still holds the user's changes.
  * `stashSha` names that kept entry as data, so clients can render its
  * whereabouts as a standing warning rather than a dismissible error.
+ *
+ * 日本語
+ * 拒否された、またはリポジトリを既知の状態に戻した後で失敗した stash / force チェックアウト。
+ * `code` はクライアント向けの安定した値で、`message` には git 自身の詳細と、自動 stash を復元できなかった場合には
+ * ユーザーの変更を保持しているエントリの情報が入る。`stashSha` はその保持されたエントリをデータとして示すので、
+ * クライアントはその所在を、閉じられるエラーではなく常設の警告として表示できる。
+ * 【補足】Error を継承した独自例外クラス。呼び出し側（workspace-git-branches.ts）は instanceof で判別し、
+ * code に応じた HTTP 応答を返す。
  */
 export class GitCheckoutFailure extends Error {
   readonly code: GitCheckoutFailureCode;
@@ -576,6 +756,13 @@ export class GitCheckoutFailure extends Error {
  * Throws on dirty tree or invalid ref. With `stash` or `force`, resolves
  * a dirty working tree the way a user would in a terminal — stash around
  * the switch, or discard and switch — mirroring the pull resolutions.
+ *
+ * 日本語
+ * ブランチ・タグ・リビジョンをチェックアウトし、結果の HEAD 状態を返す。
+ * 作業ツリーが汚れている（未コミットの変更がある）場合や ref が無効な場合は例外を投げる。`stash` または `force` を
+ * 指定すると、ユーザーがターミナルで行うのと同じ方法で汚れた作業ツリーを解決する——切り替えの前後で stash するか、
+ * 破棄してから切り替える——これは pull の解決方法と対になっている。
+ * 【補足】分岐: force → forceCheckout()、stash → stashCheckout()、どちらも無し → runCheckout()。
  */
 export async function gitCheckout(
   cwd: string,
@@ -594,6 +781,8 @@ export async function gitCheckout(
   return runCheckout(cwd, ref, env);
 }
 
+// 【補足】実際の `git checkout` を行う中核関数（force=true なら -f 付き）。
+// ref がリモート追跡ブランチ（例: origin/feature）なら、対応するローカルブランチへ切り替える／作成する特別処理を行う。
 async function runCheckout(
   cwd: string,
   ref: string,
@@ -604,6 +793,11 @@ async function runCheckout(
   // one atomic step: a checkout it refuses (unresolvable ref, a branch
   // occupied by another worktree, a skip-worktree conflict) leaves the
   // tree untouched, and untracked files in the way are overwritten.
+  //
+  // 日本語
+  // `-f` を付けると、ref の検証と追跡ファイルの変更の破棄を git 自身が 1 つのアトミックな手順で行う:
+  // git が拒否したチェックアウト（解決できない ref、別のワークツリーが使用中のブランチ、skip-worktree の衝突）
+  // では作業ツリーは変更されず、邪魔になる未追跡ファイルは上書きされる。
   const forceFlag = force ? ['-f'] : [];
   // A remote-tracking ref (remote/branch) needs more than a bare
   // `git checkout <branch>`: with two remotes carrying the same branch name
@@ -611,6 +805,13 @@ async function runCheckout(
   // and checking out the remote ref directly detaches HEAD. When no local
   // branch of that name exists yet, create one tracking the exact remote ref
   // so a fork layout (origin + upstream) lands on the clicked commit.
+  //
+  // 日本語
+  // リモート追跡 ref（remote/branch）は素の `git checkout <branch>` だけでは足りない: 2 つのリモートが同名の
+  // ブランチを持つと素の名前は曖昧になり（"matched multiple remote tracking branches"）、リモート ref を直接
+  // チェックアウトすると HEAD が detached になる。その名前のローカルブランチがまだ無い場合は、正確なリモート ref を
+  // 追跡するローカルブランチを作成し、フォーク構成（origin + upstream）でもクリックしたコミットに着地するようにする。
+  // 【補足】`show-ref --verify --quiet` は ref が存在すれば終了コード 0。then/catch で真偽値に変換している。
   const isRemoteTracking = await runGit(
     cwd,
     ['show-ref', '--verify', '--quiet', `refs/remotes/${ref}`],

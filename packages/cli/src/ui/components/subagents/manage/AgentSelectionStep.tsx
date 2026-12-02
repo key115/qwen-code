@@ -4,6 +4,16 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割:
+// - 管理ダイアログ（manage/AgentsManagerDialog.tsx）の最初のステップ（MANAGEMENT_STEPS.AGENT_SELECTION）。
+//   サブエージェントを「プロジェクト / ユーザー / 組み込み / 拡張機能」の 4 ブロックに分けて表示し、
+//   ↑↓（および Ctrl+P/N）で選択、Enter またはスペースで決定する。
+// - 汎用の RadioButtonSelect ではなく、ブロックをまたいで移動する独自のキー処理を実装している。
+// - 決定時は availableAgents 配列での通し番号（global index）を onAgentSelect() で親に返す。
+//   この計算は、配列がプロジェクト → ユーザー → 組み込み → 拡張機能の順に並んでいることを前提にしている
+//   （SubagentManager.listSubagents() がこの順にレベルを走査して結果を作るため）。
+// - テスト: AgentSelectionStep.test.tsx（Ctrl+N/P による移動を検証）。
+
 import { useState, useEffect, useMemo } from 'react';
 import { Box, Text } from 'ink';
 import { theme } from '../../../semantic-colors.js';
@@ -13,6 +23,8 @@ import { keyMatchers, Command } from '../../../keyMatchers.js';
 import { type SubagentConfig } from '@qwen-code/qwen-code-core';
 import { t } from '../../../../i18n/index.js';
 
+// 【補足】カーソル位置の状態。現在どのブロックにいるか（currentBlock）と、ブロックごとの選択インデックスを持つ。
+// ブロックごとにインデックスを保持するので、ブロック間を移動しても各ブロック内の位置は記憶される。
 interface NavigationState {
   currentBlock: 'project' | 'user' | 'builtin' | 'extension';
   projectIndex: number;
@@ -39,6 +51,7 @@ export const AgentSelectionStep = ({
   });
 
   // Group agents by level
+  // エージェントをレベルごとに分類する。
   const projectAgents = useMemo(
     () => availableAgents.filter((agent) => agent.level === 'project'),
     [availableAgents],
@@ -55,12 +68,15 @@ export const AgentSelectionStep = ({
     () => availableAgents.filter((agent) => agent.level === 'extension'),
     [availableAgents],
   );
+  // 【補足】プロジェクトレベルのエージェント名の集合。同名のユーザーレベルエージェントは
+  // プロジェクト側に上書きされる（優先される）ため、「(overridden by project level agent)」表示と件数計算に使う。
   const projectNames = useMemo(
     () => new Set(projectAgents.map((agent) => agent.name)),
     [projectAgents],
   );
 
   // Initialize navigation state when agents are loaded (only once)
+  // エージェントの読み込み時にナビゲーション状態を初期化する（1 回だけ）。
   useEffect(() => {
     if (projectAgents.length > 0) {
       setNavigation((prev) => ({ ...prev, currentBlock: 'project' }));
@@ -74,6 +90,11 @@ export const AgentSelectionStep = ({
   }, [projectAgents, userAgents, builtinAgents, extensionAgents]);
 
   // Custom keyboard navigation
+  // 独自のキーボードナビゲーション。
+  // 【補足】下キーはブロックを表示順（project → user → builtin → extension → project）に巡回する。
+  // 上キーの移動先は表示順の逆になっていない箇所がある（例: project の先頭で上を押すと extension ではなく
+  // builtin へ、extension の先頭で上を押すと builtin ではなく user へ移動する）。
+  // keyMatchers[Command.SELECTION_UP] は ↑ キーと Ctrl+P などの別名をまとめて判定する（keyMatchers.ts）。
   useKeypress(
     (key) => {
       const { name } = key;
@@ -85,6 +106,7 @@ export const AgentSelectionStep = ({
               return { ...prev, projectIndex: prev.projectIndex - 1 };
             } else if (builtinAgents.length > 0) {
               // Move to last item in builtin block
+              // 組み込み（builtin）ブロックの最後の項目へ移動する。
               return {
                 ...prev,
                 currentBlock: 'builtin',
@@ -92,6 +114,7 @@ export const AgentSelectionStep = ({
               };
             } else if (userAgents.length > 0) {
               // Move to last item in user block
+              // ユーザーレベルのブロックの最後の項目へ移動する。
               return {
                 ...prev,
                 currentBlock: 'user',
@@ -99,6 +122,7 @@ export const AgentSelectionStep = ({
               };
             } else if (extensionAgents.length > 0) {
               // Move to last item in extension block
+              // 拡張機能ブロックの最後の項目へ移動する。
               return {
                 ...prev,
                 currentBlock: 'extension',
@@ -106,6 +130,7 @@ export const AgentSelectionStep = ({
               };
             } else {
               // Wrap to last item in project block
+              // （他のブロックが無いので）プロジェクトブロックの最後の項目へ折り返す。
               return { ...prev, projectIndex: projectAgents.length - 1 };
             }
           } else if (prev.currentBlock === 'user') {
@@ -113,6 +138,7 @@ export const AgentSelectionStep = ({
               return { ...prev, userIndex: prev.userIndex - 1 };
             } else if (projectAgents.length > 0) {
               // Move to last item in project block
+              // プロジェクトレベルのブロックの最後の項目へ移動する。
               return {
                 ...prev,
                 currentBlock: 'project',
@@ -120,6 +146,7 @@ export const AgentSelectionStep = ({
               };
             } else if (builtinAgents.length > 0) {
               // Move to last item in builtin block
+              // 組み込み（builtin）ブロックの最後の項目へ移動する。
               return {
                 ...prev,
                 currentBlock: 'builtin',
@@ -127,6 +154,7 @@ export const AgentSelectionStep = ({
               };
             } else if (extensionAgents.length > 0) {
               // Move to last item in extension block
+              // 拡張機能ブロックの最後の項目へ移動する。
               return {
                 ...prev,
                 currentBlock: 'extension',
@@ -134,14 +162,17 @@ export const AgentSelectionStep = ({
               };
             } else {
               // Wrap to last item in user block
+              // （他のブロックが無いので）ユーザーブロックの最後の項目へ折り返す。
               return { ...prev, userIndex: userAgents.length - 1 };
             }
           } else if (prev.currentBlock === 'builtin') {
             // builtin block
+            // 組み込みブロック
             if (prev.builtinIndex > 0) {
               return { ...prev, builtinIndex: prev.builtinIndex - 1 };
             } else if (userAgents.length > 0) {
               // Move to last item in user block
+              // ユーザーレベルのブロックの最後の項目へ移動する。
               return {
                 ...prev,
                 currentBlock: 'user',
@@ -149,6 +180,7 @@ export const AgentSelectionStep = ({
               };
             } else if (projectAgents.length > 0) {
               // Move to last item in project block
+              // プロジェクトレベルのブロックの最後の項目へ移動する。
               return {
                 ...prev,
                 currentBlock: 'project',
@@ -156,6 +188,7 @@ export const AgentSelectionStep = ({
               };
             } else if (extensionAgents.length > 0) {
               // Move to last item in extension block
+              // 拡張機能ブロックの最後の項目へ移動する。
               return {
                 ...prev,
                 currentBlock: 'extension',
@@ -163,14 +196,17 @@ export const AgentSelectionStep = ({
               };
             } else {
               // Wrap to last item in builtin block
+              // （他のブロックが無いので）組み込みブロックの最後の項目へ折り返す。
               return { ...prev, builtinIndex: builtinAgents.length - 1 };
             }
           } else {
             // extension block
+            // 拡張機能ブロック
             if (prev.extensionIndex > 0) {
               return { ...prev, extensionIndex: prev.extensionIndex - 1 };
             } else if (userAgents.length > 0) {
               // Move to last item in user block
+              // ユーザーレベルのブロックの最後の項目へ移動する。
               return {
                 ...prev,
                 currentBlock: 'user',
@@ -178,6 +214,7 @@ export const AgentSelectionStep = ({
               };
             } else if (projectAgents.length > 0) {
               // Move to last item in project block
+              // プロジェクトレベルのブロックの最後の項目へ移動する。
               return {
                 ...prev,
                 currentBlock: 'project',
@@ -185,6 +222,7 @@ export const AgentSelectionStep = ({
               };
             } else if (builtinAgents.length > 0) {
               // Move to last item in builtin block
+              // 組み込み（builtin）ブロックの最後の項目へ移動する。
               return {
                 ...prev,
                 currentBlock: 'builtin',
@@ -192,6 +230,7 @@ export const AgentSelectionStep = ({
               };
             } else {
               // Wrap to last item in extension block
+              // （他のブロックが無いので）拡張機能ブロックの最後の項目へ折り返す。
               return { ...prev, extensionIndex: extensionAgents.length - 1 };
             }
           }
@@ -203,15 +242,19 @@ export const AgentSelectionStep = ({
               return { ...prev, projectIndex: prev.projectIndex + 1 };
             } else if (userAgents.length > 0) {
               // Move to first item in user block
+              // ユーザーレベルのブロックの先頭の項目へ移動する。
               return { ...prev, currentBlock: 'user', userIndex: 0 };
             } else if (builtinAgents.length > 0) {
               // Move to first item in builtin block
+              // 組み込みブロックの先頭の項目へ移動する。
               return { ...prev, currentBlock: 'builtin', builtinIndex: 0 };
             } else if (extensionAgents.length > 0) {
               // Move to first item in extension block
+              // 拡張機能ブロックの先頭の項目へ移動する。
               return { ...prev, currentBlock: 'extension', extensionIndex: 0 };
             } else {
               // Wrap to first item in project block
+              // （他のブロックが無いので）プロジェクトブロックの先頭の項目へ折り返す。
               return { ...prev, projectIndex: 0 };
             }
           } else if (prev.currentBlock === 'user') {
@@ -219,67 +262,85 @@ export const AgentSelectionStep = ({
               return { ...prev, userIndex: prev.userIndex + 1 };
             } else if (builtinAgents.length > 0) {
               // Move to first item in builtin block
+              // 組み込みブロックの先頭の項目へ移動する。
               return { ...prev, currentBlock: 'builtin', builtinIndex: 0 };
             } else if (extensionAgents.length > 0) {
               // Move to first item in extension block
+              // 拡張機能ブロックの先頭の項目へ移動する。
               return { ...prev, currentBlock: 'extension', extensionIndex: 0 };
             } else if (projectAgents.length > 0) {
               // Move to first item in project block
+              // プロジェクトレベルのブロックの先頭の項目へ移動する。
               return { ...prev, currentBlock: 'project', projectIndex: 0 };
             } else {
               // Wrap to first item in user block
+              // （他のブロックが無いので）ユーザーブロックの先頭の項目へ折り返す。
               return { ...prev, userIndex: 0 };
             }
           } else if (prev.currentBlock === 'builtin') {
             // builtin block
+            // 組み込みブロック
             if (prev.builtinIndex < builtinAgents.length - 1) {
               return { ...prev, builtinIndex: prev.builtinIndex + 1 };
             } else if (extensionAgents.length > 0) {
               // Move to first item in extension block
+              // 拡張機能ブロックの先頭の項目へ移動する。
               return { ...prev, currentBlock: 'extension', extensionIndex: 0 };
             } else if (projectAgents.length > 0) {
               // Move to first item in project block
+              // プロジェクトレベルのブロックの先頭の項目へ移動する。
               return { ...prev, currentBlock: 'project', projectIndex: 0 };
             } else if (userAgents.length > 0) {
               // Move to first item in user block
+              // ユーザーレベルのブロックの先頭の項目へ移動する。
               return { ...prev, currentBlock: 'user', userIndex: 0 };
             } else {
               // Wrap to first item in builtin block
+              // （他のブロックが無いので）組み込みブロックの先頭の項目へ折り返す。
               return { ...prev, builtinIndex: 0 };
             }
           } else {
             // extension block
+            // 拡張機能ブロック
             if (prev.extensionIndex < extensionAgents.length - 1) {
               return { ...prev, extensionIndex: prev.extensionIndex + 1 };
             } else if (projectAgents.length > 0) {
               // Move to first item in project block
+              // プロジェクトレベルのブロックの先頭の項目へ移動する。
               return { ...prev, currentBlock: 'project', projectIndex: 0 };
             } else if (userAgents.length > 0) {
               // Move to first item in user block
+              // ユーザーレベルのブロックの先頭の項目へ移動する。
               return { ...prev, currentBlock: 'user', userIndex: 0 };
             } else if (builtinAgents.length > 0) {
               // Move to first item in builtin block
+              // 組み込みブロックの先頭の項目へ移動する。
               return { ...prev, currentBlock: 'builtin', builtinIndex: 0 };
             } else {
               // Wrap to first item in extension block
+              // （他のブロックが無いので）拡張機能ブロックの先頭の項目へ折り返す。
               return { ...prev, extensionIndex: 0 };
             }
           }
         });
       } else if (name === 'return' || name === 'space') {
         // Calculate global index and select current item
+        // 全体（availableAgents 配列）でのインデックスを計算し、現在の項目を選択する。
         let globalIndex: number;
         if (navigation.currentBlock === 'project') {
           globalIndex = navigation.projectIndex;
         } else if (navigation.currentBlock === 'user') {
           // User agents come after project agents in the availableAgents array
+          // availableAgents 配列では、ユーザーエージェントはプロジェクトエージェントの後に並ぶ。
           globalIndex = projectAgents.length + navigation.userIndex;
         } else if (navigation.currentBlock === 'builtin') {
           // Builtin agents come after project and user agents in the availableAgents array
+          // availableAgents 配列では、組み込みエージェントはプロジェクト・ユーザーエージェントの後に並ぶ。
           globalIndex =
             projectAgents.length + userAgents.length + navigation.builtinIndex;
         } else {
           // Extension agents come after project, user, and builtin agents
+          // 拡張機能エージェントはプロジェクト・ユーザー・組み込みエージェントの後に並ぶ。
           globalIndex =
             projectAgents.length +
             userAgents.length +
@@ -307,6 +368,7 @@ export const AgentSelectionStep = ({
   }
 
   // Render custom radio button items
+  // 独自のラジオボタン風の項目を描画する。
   const renderAgentItem = (
     agent: {
       name: string;
@@ -316,6 +378,8 @@ export const AgentSelectionStep = ({
     index: number,
     isSelected: boolean,
   ) => {
+    // 【補足】選択中の項目は ICON.CIRCLE_FILLED（●）とアクセント色で示す。組み込みには「(built-in)」、
+    // プロジェクトレベルに同名があるユーザーレベルのエージェントには「(overridden by ...)」を付ける。
     const textColor = isSelected ? theme.text.accent : theme.text.primary;
 
     return (
@@ -347,6 +411,7 @@ export const AgentSelectionStep = ({
   };
 
   // Calculate enabled agents count (excluding conflicted user-level agents)
+  // 有効なエージェント数を数える（プロジェクトレベルと名前が衝突するユーザーレベルのエージェントは除く）。
   const enabledAgentsCount =
     projectAgents.length +
     userAgents.filter((agent) => !projectNames.has(agent.name)).length +
@@ -355,7 +420,7 @@ export const AgentSelectionStep = ({
 
   return (
     <Box flexDirection="column">
-      {/* Project Level Agents */}
+      {/* Project Level Agents （プロジェクトレベルのエージェント。見出しのパスは先頭エージェントのファイルパスからファイル名を除いたもの） */}
       {projectAgents.length > 0 && (
         <Box flexDirection="column" marginBottom={1}>
           <Text color={theme.text.primary} bold>
@@ -374,7 +439,7 @@ export const AgentSelectionStep = ({
         </Box>
       )}
 
-      {/* User Level Agents */}
+      {/* User Level Agents （ユーザーレベルのエージェント） */}
       {userAgents.length > 0 && (
         <Box
           flexDirection="column"
@@ -396,7 +461,7 @@ export const AgentSelectionStep = ({
         </Box>
       )}
 
-      {/* Built-in Agents */}
+      {/* Built-in Agents （組み込みエージェント） */}
       {builtinAgents.length > 0 && (
         <Box
           flexDirection="column"
@@ -416,7 +481,7 @@ export const AgentSelectionStep = ({
         </Box>
       )}
 
-      {/* Extension Agents */}
+      {/* Extension Agents （拡張機能が提供するエージェント） */}
       {extensionAgents.length > 0 && (
         <Box flexDirection="column">
           <Text color={theme.text.primary} bold>
@@ -433,7 +498,7 @@ export const AgentSelectionStep = ({
         </Box>
       )}
 
-      {/* Agent count summary */}
+      {/* Agent count summary （エージェント数のまとめ） */}
       {(projectAgents.length > 0 ||
         userAgents.length > 0 ||
         builtinAgents.length > 0 ||

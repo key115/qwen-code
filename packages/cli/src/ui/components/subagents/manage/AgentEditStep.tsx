@@ -4,6 +4,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割:
+// - 管理ダイアログ（manage/AgentsManagerDialog.tsx）の編集メニュー（MANAGEMENT_STEPS.EDIT_OPTIONS）。
+//   「エディタで開く / ツールを編集 / 色を編集」から選ぶ。ファイル名は AgentEditStep だが、
+//   エクスポートしているコンポーネント名は EditOptionsStep。
+// - 「エディタで開く」はその場で外部エディタ（hooks/useLaunchEditor.ts）を起動してエージェントの
+//   Markdown ファイルを開き、それ以外は EDIT_TOOLS / EDIT_COLOR ステップへ遷移する。
+
 import { useState, useCallback } from 'react';
 import { Box, Text } from 'ink';
 import { RadioButtonSelect } from '../../shared/RadioButtonSelect.js';
@@ -46,6 +53,7 @@ interface EditOptionsStepProps {
 
 /**
  * Edit options selection step - choose what to edit about the agent.
+ * （編集項目の選択ステップ。エージェントの何を編集するかを選ぶ。）
  */
 export function EditOptionsStep({
   selectedAgent,
@@ -68,6 +76,8 @@ export function EditOptionsStep({
 
       if (selectedValue === 'editor') {
         // Launch editor directly
+        // エディタを直接起動する。
+        // 【補足】起動失敗（ファイルパスが無い場合を含む）はこのステップ内にエラーとして表示する。
         try {
           if (!selectedAgent.filePath) {
             throw new Error('Agent has no file path');

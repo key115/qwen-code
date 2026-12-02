@@ -1,3 +1,15 @@
+// 【補足】このファイルの役割: `qwen channel daemon-worker`（内部専用の隠しサブコマンド）の実装。
+// qwen serve（デーモン）が packages/cli/src/serve/channel-worker-supervisor.ts から子プロセスとして起動し、
+// settings.json に定義されたチャネル（Telegram/DingTalk/Feishu 等）を接続して、受信メッセージを
+// デーモンの HTTP API 経由のエージェントセッションへ中継する。モデルはこのプロセスでは動かさない。
+// 全体構成:
+//   - runChannelDaemonWorker(): 起動処理の本体（デーモンの機能確認 → 設定読み込み → ブリッジ/ルーター作成 →
+//     各チャネル接続 → ループ（cron）スケジューラ開始）。ハンドル（配信・webhook 実行・close）を返す。
+//   - createDaemonSessionFactory(): チャネルのセッション要求をデーモン SDK の作成/再開/リセット呼び出しに変換。
+//   - createBoundSessionsAccessor(): チャネルが所有しない「PR にひも付いたセッション」へプロンプトを届ける。
+//   - daemonWorkerCommand: 環境変数から接続情報を読み取り、親プロセス（supervisor）と IPC（process.send /
+//     'message' イベント）でやり取りする。ready / heartbeat / 配信結果 / webhook 結果を親へ送る。
+// 親との通信はすべて Node.js の child_process の IPC チャネル経由で、標準出力はログ用。
 import type { CommandModule } from 'yargs';
 import { canonicalizeWorkspace } from '@qwen-code/acp-bridge/workspacePaths';
 import {
@@ -130,11 +142,16 @@ const SESSION_WORKTREE_PERSISTENCE_FEATURE: ServeFeature =
   'session_worktree_persistence_v1';
 const SESSION_WORKTREE_RESET_FEATURE: ServeFeature =
   'session_worktree_reset_v1';
+// 【補足】同時に実行できる webhook タスク数の上限（超えたら queue_full で拒否）。
+// 切断時の drain 時間は、停止の猶予 CHANNEL_WORKER_STOP_GRACE_MS（10 秒）から強制終了用の猶予
+// CHANNEL_WORKER_KILL_GRACE_MS（2 秒）を引いた 8 秒。supervisor に強制終了される前に後始末を終えるため。
+// 起動失敗時のロールバックは短め（1.5 秒）で切り上げる。
 const MAX_ACTIVE_WEBHOOK_TASKS = 16;
 const WORKER_CHANNEL_DISCONNECT_DRAIN_MS =
   CHANNEL_WORKER_STOP_GRACE_MS - CHANNEL_WORKER_KILL_GRACE_MS;
 const WORKER_STARTUP_ROLLBACK_DRAIN_MS = 1_500;
 
+// 【補足】disconnect-channels.ts の disconnectChannels をワーカー用のタイムアウトとログ出力で包んだもの。
 async function disconnectWorkerChannels(
   channels: Iterable<ChannelBase>,
   timeoutMs = WORKER_CHANNEL_DISCONNECT_DRAIN_MS,
@@ -149,6 +166,11 @@ async function disconnectWorkerChannels(
   });
 }
 
+// 【補足】以下の *Like インターフェースは @qwen-code/sdk/daemon の型を直接 import せず、
+// このファイルが使う部分だけを構造的に定義したもの（TypeScript は構造的型付け＝ダックタイピングなので、
+// 形が合えば実クラスをそのまま渡せる。Java の名前的型付けとの違い）。テストでモックを渡しやすくし、
+// SDK を動的 import（loadDaemonSdk）にして起動時の読み込みを遅らせる目的もある【推測】。
+// DaemonCapabilitiesLike はデーモンの GET capabilities 応答で、features にデーモンが対応する機能名が並ぶ。
 interface DaemonCapabilitiesLike {
   features: string[];
   workspaceCwd?: string;
@@ -222,6 +244,7 @@ interface DaemonSessionClientStaticLike {
   ): Promise<DaemonChannelSessionClient>;
 }
 
+// 【補足】`new (opts) => DaemonClientLike` はコンストラクター（クラス自体）の型。
 interface DaemonSdkLike {
   DaemonClient: new (opts: {
     baseUrl: string;
@@ -230,12 +253,16 @@ interface DaemonSdkLike {
   DaemonSessionClient: DaemonSessionClientStaticLike;
 }
 
+// 【補足】起動完了時に親（supervisor）へ送る ready メッセージの中身。
+// channels は接続に成功したチャネル、requestedChannels は起動を要求されたチャネル。
 interface ChannelDaemonWorkerReady {
   pid: number;
   channels: string[];
   requestedChannels: string[];
 }
 
+// 【補足】runChannelDaemonWorker() の戻り値。daemonWorkerCommand のハンドラーが IPC メッセージを受けて
+// deliverChannelMessage（cron 結果等の能動送信）や runWebhookTask を呼び、終了時に close する。
 export interface ChannelDaemonWorkerHandle {
   readonly channels: string[];
   deliverChannelMessage(request: ChannelDeliveryRequest): Promise<void>;
@@ -247,6 +274,9 @@ export interface ChannelDaemonWorkerHandle {
   close(disconnectDrainMs?: number): Promise<void>;
 }
 
+// 【補足】runChannelDaemonWorker() の引数。loadDaemonSdk / sendReady / reportStartup はテストや
+// IPC への差し替え口。startupSignal は起動途中で SIGTERM 等を受けたときに起動処理を中断するための中断シグナル（AbortSignal）。
+// promptAuthorization はワーカーがデーモンに「チャネル経由のプロンプト」であることを証明するための秘密値。
 export interface RunChannelDaemonWorkerOptions {
   daemonUrl: string;
   daemonToken?: string;
@@ -260,6 +290,12 @@ export interface RunChannelDaemonWorkerOptions {
   promptAuthorization?: string;
 }
 
+// 【補足】チャネル側（channel-base の DaemonChannelBridge）が「セッションが欲しい」と要求したときに呼ぶ
+// ファクトリー関数を作る。要求内容によって 3 通りに振り分ける:
+//   1. worktreeReset 指定 → resetWorktree（git worktree をリセットしたセッションを作り直す）
+//   2. sessionId 指定 → resume（既存セッションの再開）
+//   3. それ以外 → createOrAttach（新規作成または既存への接続）
+// clientId（"qwen-channel-worker:<pid>"）はデーモン側でこのワーカーの接続を識別するために使われる。
 export function createDaemonSessionFactory({
   client,
   DaemonSessionClient,
@@ -365,6 +401,13 @@ const MAX_WAKE_CWD_CACHE = 1024;
 // 他のエラーは一時的な配信エラーとしてアダプターが再試行する。
 // すべての POST に送信元チャットとメッセージ ID から決まる同じ冪等キーと、ひも付け先への中継を示す印を付ける。
 // デーモンは受理した記録や 202 応答が失われても同じキーで二重登録せず、ワークスペースをまたぐチャネルの分類にはワーカートークンとその印の両方を要求する。
+// 【補足】戻り値の ChannelBoundSessions は 3 つの操作を持つ:
+//   - listPrBindings: GET /sessions/pr-bindings で「どのセッションがどの PR にひも付いているか」を取得・検証する
+//   - deliverPrompt: POST /session/:id/prompt でプロンプトを届け、HTTP ステータスを
+//     BoundSessionGoneError（消滅）/ BoundSessionUnavailableError・QueueFullError（一時的、延期）/ 通常の Error（再試行）
+//     に分類する。404 なら wake で休眠セッションを起こして 1 回だけ再送する
+//   - postedCommentIds: そのセッション自身が投稿した PR コメント ID の集合（自分のコメントを再受信しないため）
+// cwdBySession はセッション ID → ワークスペースのキャッシュで、wake に必要な cwd を毎回問い合わせずに済ませる。
 export function createBoundSessionsAccessor(
   client: DaemonClientLike,
   wake?: (
@@ -406,6 +449,8 @@ export function createBoundSessionsAccessor(
   // cannot hang the poll loop indefinitely.
   // requestRest のタイマーは接続から応答ヘッダーまでが対象。
   // 半開きの接続でポーリングが止まり続けないよう、同じシグナルで本文の読み取り時間も制限する。
+  // 【補足】AbortSignal.timeout(30_000) は 30 秒後に自動で中断されるシグナルを作る。discardBody は
+  // 読まない応答本文を明示的に破棄し、接続（ソケット）を解放するためのヘルパー。
   const requestSignal = (): AbortSignal => AbortSignal.timeout(30_000);
   const discardBody = (res: Response): Promise<void> =>
     res.body?.cancel().catch(() => {}) ?? Promise.resolve();
@@ -592,6 +637,8 @@ export function createBoundSessionsAccessor(
     // 完全応答ならキャッシュを作り直し、ひも付けから外れたセッションを除く。
     // 部分応答なら既知の cwd を保ち、不完全な列挙によって待機中の休止セッションへの配信が、消滅扱いの公開返信に変わらないようにする。
     // 行単位の検証で完全応答が部分応答になることもあるので、最終判定の前にキャッシュを消さない。
+    // 【補足】完全な応答のときだけキャッシュを作り直す（部分応答では古い項目も残す）。上限を超えたら
+    // Map の挿入順で最も古い項目から捨てる（Map は挿入順を保持するので簡易な FIFO キャッシュになる）。
     if (!partial) cwdBySession.clear();
     for (const [sessionId, workspaceCwd] of validatedCwds) {
       // Bounded: under a permanent partial the cache is never cleared, so
@@ -859,6 +906,10 @@ export function createBoundSessionsAccessor(
   };
 }
 
+// 【補足】ブリッジ（DaemonChannelBridge）のうち、チャネルに公開してよいメソッドだけを持つファサード
+// （Facade パターン）を作る。btw（作業中の割り込み質問）とシェルコマンド実行は、デーモンがその機能に
+// 対応していると capabilities で確認できたときだけ公開する。他の任意メソッドもブリッジが実装している場合のみ写す。
+// `.bind(bridge)` は this を元のブリッジに固定するため（JS ではメソッドを取り出すと this が失われる）。
 export function createDaemonChannelBridgeFacade(
   bridge: ChannelAgentBridge,
   opts: { exposeBtw: boolean; exposeShellCommand: boolean },
@@ -919,10 +970,14 @@ export function createDaemonChannelBridgeFacade(
   return facade;
 }
 
+// 【補足】デーモン SDK を動的 import で読み込む。`as unknown as` は型を強制変換する二段キャスト
+// （SDK の実際の型と *Like 型の差異をコンパイラーに無視させる）。
 async function loadDaemonSdk(): Promise<DaemonSdkLike> {
   return (await import('@qwen-code/sdk/daemon')) as unknown as DaemonSdkLike;
 }
 
+// 【補足】起動対象のチャネル名を決める。selection.mode が 'all' なら設定済みの全チャネル、
+// そうでなければ指定された名前（存在しなければエラー）。
 function selectedChannelNames(
   channelsConfig: Record<string, unknown>,
   selection: ServeChannelSelection,
@@ -940,6 +995,8 @@ function selectedChannelNames(
   return names;
 }
 
+// 【補足】各チャネルの cwd がデーモン（このワーカー）のワークスペースと一致することを要求する。
+// 別ワークスペースのチャネルを動かすと、信頼境界（trust）や設定の範囲を越えてしまうため。
 function validateChannelWorkspaces(
   parsed: ParsedChannel[],
   daemonWorkspace: string,
@@ -954,6 +1011,8 @@ function validateChannelWorkspaces(
   }
 }
 
+// 【補足】デーモンの URL は http(s) で、ループバック（127.0.0.1 / localhost 等）か、このマシン自身の
+// インターフェースのアドレスに限る。環境変数を細工されてもトークンを外部ホストへ送らないための防御。
 function validateDaemonWorkerUrl(daemonUrl: string): void {
   let parsed: URL;
   try {
@@ -991,6 +1050,9 @@ function startupAbortError(): Error {
   return new Error('Daemon worker startup aborted.');
 }
 
+// 【補足】任意の Promise（または値）を startupSignal で中断可能にするラッパー。シグナルが先に abort されたら
+// 元の処理の完了を待たずに reject する（元の処理自体は止まらない点に注意）。finally でリスナーを外し、
+// リークを防ぐ。ジェネリクス <T> で元の戻り値の型をそのまま保つ。
 async function abortableStartup<T>(
   value: T | Promise<T>,
   signal: AbortSignal | undefined,
@@ -1015,6 +1077,8 @@ function throwIfStartupAborted(signal: AbortSignal | undefined): void {
   }
 }
 
+// 【補足】チャネル接続時に投げられた「何か」（Error とは限らない）から安全にメッセージ/コードを取り出す。
+// Reflect.get はゲッターが例外を投げる悪意ある/壊れたオブジェクトもあり得るので try で囲む。
 function readConnectErrorMessage(error: unknown): string {
   if (
     (typeof error === 'object' && error !== null) ||
@@ -1059,6 +1123,17 @@ function readConnectErrorCode(error: unknown): string | undefined {
   }
 }
 
+// 【補足】ワーカー起動処理の本体。処理の流れ:
+//   1. デーモン URL を検証し、SDK を読み込んで DaemonClient を作り、capabilities を取得
+//   2. 担当ワークスペースを確定（複数ワークスペース対応デーモンなら登録済みかつ信頼済みであることを確認）
+//   3. 拡張機能のチャネルプラグイン読み込み、設定（settings.json）読み込み、チャネル設定の解析・検証
+//   4. ループ（cron）ストアの準備。multiSession のチャネルに有効なループがあれば起動を拒否
+//   5. DaemonChannelBridge（デーモンのセッションと話すブリッジ）と SessionRouter（会話→セッションの対応表）を作成し、
+//      保存済みのルートを復元
+//   6. 各チャネルを createChannel で生成し、ツール呼び出し・権限確認などの中継を登録してから connect
+//      （一部失敗しても他は続行し、失敗は reportStartup で親に報告。全滅ならエラー）
+//   7. ループスケジューラを開始し、sendReady で親に通知してハンドルを返す
+// 途中で例外が起きたら catch で作りかけのチャネル・ブリッジ・ルーターを片付けてから再スローする。
 export async function runChannelDaemonWorker(
   opts: RunChannelDaemonWorkerOptions,
 ): Promise<ChannelDaemonWorkerHandle> {
@@ -1371,6 +1446,9 @@ export async function runChannelDaemonWorker(
     registerPermissionRelay(bridgeFacade, createdRouter, channels);
     registerSessionCleanup(bridgeFacade, createdRouter, channels);
 
+    // 【補足】チャネルは 1 つずつ順番に接続する。失敗したチャネルは切断して数え、上限
+    // （MAX_CHANNEL_STARTUP_FAILURES）までは詳細を、それを超えたら「省略した」ことだけを親に報告する。
+    // 報告内容は sanitizeWorkerDiagnostic でトークン等の秘密値を伏せ字にしてから送る。
     for (const [name, channel] of channels) {
       throwIfStartupAborted(startupSignal);
       const safeName = sanitizeLogText(name, 128);
@@ -1549,6 +1627,10 @@ interface DaemonWorkerArgs {
   channel?: string[];
 }
 
+// 【補足】ワーカーは接続情報（デーモン URL・トークン・ワークスペース・プロンプト認証値）を
+// コマンドライン引数ではなく環境変数で受け取る（ps コマンド等で他ユーザーに見えないようにするため【推測】）。
+// 読み取った直後に scrubDaemonWorkerEnv で process.env から消し、この後起動される子プロセス
+// （ツール実行のシェル等）へ秘密値が継承されないようにする。
 function readRequiredEnv(name: string): string {
   const value = process.env[name];
   if (!value) {
@@ -1586,6 +1668,9 @@ function readDaemonWorkerEnv(): {
   }
 }
 
+// 【補足】利用者が手で `qwen channel daemon-worker` を実行するのを防ぐ。supervisor が設定する
+// センチネル環境変数（中身は秘密のランダム値で、"1" のような単純値は不可）と、IPC チャネル
+// （process.send が存在する＝fork された子プロセス）の両方を要求する。
 function assertInternalDaemonWorkerInvocation(): void {
   const sentinel = process.env[CHANNEL_DAEMON_WORKER_SENTINEL];
   if (!sentinel || sentinel === '1' || typeof process.send !== 'function') {
@@ -1594,6 +1679,10 @@ function assertInternalDaemonWorkerInvocation(): void {
   }
 }
 
+// 【補足】起動中のチャネル接続失敗を親へ IPC で送り、親からの ACK（受領確認）を待つ。
+// 次のどれかで Promise が確定する: ACK 受信（成功）/ IPC 切断・送信失敗・中断（失敗）。
+// settled フラグで二重確定を防ぎ、cleanup で登録したリスナーを必ず外す。
+// subscribeMessage は既定では process の 'message' イベントを購読するが、ハンドラー側の多重配信機構に差し替えられる。
 function reportStartupToSupervisor(
   message: ChannelStartupReportMessage,
   signal: AbortSignal,
@@ -1652,6 +1741,12 @@ function reportStartupToSupervisor(
   });
 }
 
+// 【補足】yargs コマンド定義。describe: false でヘルプに表示しない（内部専用）。ハンドラーの流れ:
+//   1. 起動完了前の SIGINT/SIGTERM/IPC 切断は startupAbortController で起動処理を中断する（2 回目は即 exit(1)）
+//   2. 内部起動であることを確認し、環境変数から接続情報を読んで消去
+//   3. 親からの IPC メッセージを、ループ用 MCP ホスト → その他の購読者（配信・webhook・起動 ACK）へ振り分ける
+//   4. runChannelDaemonWorker で起動し、以後は heartbeat を定期送信しながら配信/webhook 要求を処理
+//   5. 終了シグナルで、実行中の配信/webhook を期限付きで待ってから close し、process.exit する
 export const daemonWorkerCommand: CommandModule<unknown, DaemonWorkerArgs> = {
   command: 'daemon-worker',
   describe: false,
@@ -1800,6 +1895,10 @@ export const daemonWorkerCommand: CommandModule<unknown, DaemonWorkerArgs> = {
           // IPC チャネルがすでに閉じていれば監視プロセスはタイムアウトする。
         }
       };
+      // 【補足】親から来る要求は 2 種類:
+      //   - channel delivery: チャネルへの能動送信（期限切れ・同時実行数超過なら即エラー応答、成功/失敗は完了後に応答）
+      //   - webhook task: 検証してすぐ受理（ok）を返し、実行はバックグラウンド（最大 5 分）。失敗はログのみ
+      // 実行中の Promise を Map で追跡し、終了時の drain（完了待ち）に使う。
       const activeWebhookTasks = new Map<string, Promise<void>>();
       const activeChannelDeliveries = new Map<string, Promise<void>>();
       const onMessage = (message: unknown) => {
@@ -1921,6 +2020,9 @@ export const daemonWorkerCommand: CommandModule<unknown, DaemonWorkerArgs> = {
       heartbeatTimer.unref();
       const unsubscribeMessage = subscribeMessage(onMessage);
 
+      // 【補足】`let finish!: () => void` の `!` は確定代入アサーション（definite assignment assertion）。
+      // 直後の new Promise のコールバック内で代入されることをコンパイラーに伝える。finished は
+      // shutdown 完了まで待つための Promise（外から resolve できる「Deferred」パターン）。
       let shuttingDown = false;
       let exitCode = 0;
       let finish!: () => void;
@@ -2011,6 +2113,8 @@ export const daemonWorkerCommand: CommandModule<unknown, DaemonWorkerArgs> = {
   },
 };
 
+// 【補足】webhook タスク検証エラーのメッセージ文字列を、親へ返す安定したエラーコードに分類する。
+// メッセージ文字列で判定しているため、channel-base 側の文言を変えるとここも合わせて直す必要がある。
 function classifyWebhookTaskValidationError(
   error: unknown,
 ): ChannelWebhookEnqueueErrorCode {
@@ -2038,6 +2142,8 @@ function classifyWebhookTaskValidationError(
   return 'channel_webhook_enqueue_failed';
 }
 
+// 【補足】能動送信エラーを分類する。プラットフォームが恒久的に拒否した（permanent）場合は rejected、
+// それ以外は failed（再試行の余地あり）とする。
 function classifyChannelDeliveryError(
   error: unknown,
 ): ChannelDeliveryErrorCode {

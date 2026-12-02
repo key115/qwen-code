@@ -7,6 +7,11 @@
 import { AuthType } from '../../core/contentGenerator.js';
 import type { ProviderConfig, ModelSpec } from '../types.js';
 
+// 【補足】このファイルの役割: QwenCloud（国際版）/ 千问AI平台（中国版）の従量課金 API キー用プロバイダープリセット定義。
+// ../all-providers.ts の ALL_PROVIDERS に登録され、CLI の認証ダイアログの 'qwencloud' グループに表示される。
+// ここで定義する QWENCLOUD_MODELS は ./qwencloud-token-plan.ts でもフィルタして再利用される
+// （Token Plan 版はこの一覧の部分集合）。
+
 // ---------------------------------------------------------------------------
 // Constants
 // ---------------------------------------------------------------------------
@@ -15,13 +20,14 @@ import type { ProviderConfig, ModelSpec } from '../types.js';
 // 定数の定義
 
 export const QWENCLOUD_ENV_KEY = 'QWENCLOUD_API_KEY';
-/** 千问AI平台 (China) — https://platform.qianwenai.com （千问AI平台（中国）— https://platform.qianwenai.com） */
+/** 千问AI平台 (China) — https://platform.qianwenai.com （千问AI平台（中国版）のエンドポイント — https://platform.qianwenai.com） */
 export const QWENCLOUD_CHINA_BASE_URL =
   'https://maas.qianwenaiapi.com/compatible-mode/v1';
-/** QwenCloud (International) — https://docs.qwencloud.com （QwenCloud（国際版）— https://docs.qwencloud.com） */
+/** QwenCloud (International) — https://docs.qwencloud.com （QwenCloud（国際版）のエンドポイント — https://docs.qwencloud.com） */
 export const QWENCLOUD_GLOBAL_BASE_URL =
   'https://maas.qwencloudapi.com/compatible-mode/v1';
 
+// 【補足】API キー発行ページの URL。BaseUrlOption の apiKeyUrl として、設定ウィザードでキー取得先を案内するのに使う。
 export const QWENCLOUD_CHINA_API_KEY_URL =
   'https://platform.qianwenai.com/docs/developer-guides/administration/api-keys';
 export const QWENCLOUD_GLOBAL_API_KEY_URL =
@@ -133,6 +139,9 @@ export const QWENCLOUD_MODELS: ModelSpec[] = [
   // 日本語
   // プラットフォームの文書は glm-5.3 に3段階の推論レベルがあると記載しますが、各名称は明らかにしていません。
   // そのため、glm-5.1 と glm-5.2 のオン・オフだけの形式に揃えます。
+  // 【補足】このエントリは capabilities.reasoning を持たず enableThinking だけを指定している
+  // （他プリセットの glm-5.1/5.2 は toggleOnly の capabilities を持つ）。
+  // 【推測】enableThinking のみの場合も enable_thinking によるオン/オフとして扱われるため、実質同じ形になる。
   { id: 'glm-5.3', contextWindowSize: 1000000, enableThinking: true },
 ];
 
@@ -170,6 +179,7 @@ export const qwencloudStandardProvider: ProviderConfig = {
   supportsModelDiscovery: true,
   modelNamePrefix: 'QwenCloud Standard',
   apiKeyPlaceholder: 'sk-...',
+  // 【補足】従量課金キー（`sk-`）のみ受け付け、Token Plan 用（`sk-sp-`）は別エントリへ誘導する。null は検証 OK。
   validateApiKey: (key) =>
     key.startsWith('sk-') && !key.startsWith('sk-sp-')
       ? null
@@ -181,6 +191,7 @@ export const qwencloudStandardProvider: ProviderConfig = {
   // これらのエンドポイントの Responses API では、サーバー側の `web_search`
   // と `web_extractor` を同じキーで使用できます。
   webSearch: { backend: 'dashscope' },
+  // 【補足】環境変数名と baseUrl（中国版 / 国際版のどちらか）が一致するモデル設定をこのプロバイダー所有とみなす。
   ownsModel: (model) =>
     model.envKey === QWENCLOUD_ENV_KEY &&
     typeof model.baseUrl === 'string' &&

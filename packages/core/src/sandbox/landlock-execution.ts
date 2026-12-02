@@ -26,6 +26,18 @@ import {
   type SandboxExecutionHandle,
 } from './sandbox-execution.js';
 
+// 【補足】このファイルの役割: Landlock（Linux 5.13+ のカーネル機能。非特権プロセスが自身のファイルアクセス権を
+// 絞り込める LSM）をバックエンドにしたサンドボックス実行。bwrap が使えない環境（ユーザー名前空間が無効な
+// コンテナ等）向けの代替手段で、ネイティブ補助バイナリ qwen-landlock-run が実際の制限を適用する。
+// Landlock はファイルシステムの書き込み制限のみ担い、ネットワーク遮断やパスの隠蔽（mask）はできないため、
+// enforcement は常に 'partial'（部分的な強制）になる。
+// 呼び出し元: packages/core/src/sandbox/execute-sandbox.ts（実行）、
+// packages/core/src/sandbox/runtime-shell-policy.ts（probeLandlock による利用可否の事前確認）。
+
+// 【補足】Landlock が使えるかを 2 段階で確認する（バックエンドの自動選択時に呼ばれる）。
+// 1. 機能プローブ: `qwen-landlock-run --probe` を直接実行し、ABI バージョン（3 以上が必要）と enforcement を JSON で受け取る。
+// 2. ポリシープローブ: 実際の policy で /usr/bin/true をサンドボックス実行し、confirmed かつ終了コード 0 になるか確かめる。
+// network: 'closed' や maskedPaths の指定は Landlock では守れないので、最初から失敗させる（安全側）。
 export async function probeLandlock(
   policy: ExecutionSandboxPolicy,
   signal: AbortSignal,
@@ -93,6 +105,8 @@ export async function probeLandlock(
   return { abi: parsed['abi'], enforcement: 'partial' };
 }
 
+// 【補足】Landlock でコマンドを隔離実行する。構造は bwrap-execution.ts の executeBwrap() と同じで、
+// 共通処理は executeSandboxRelay() に任せ、ここではランナー引数とリレー起動コマンドを組み立てる。
 export async function executeLandlock(
   policy: ExecutionSandboxPolicy,
   payload: ProcessLaunch,
@@ -136,6 +150,9 @@ export async function executeLandlock(
       stdin,
       inheritStdin,
     }) => {
+      // 【補足】qwen-landlock-run の引数: 状態を fd 3 に JSON 出力し、ルート全体を読み取り専用（--ro /）、
+      // /dev/null と scratch（一時ディレクトリ）を書き込み可、'workspace-write' ならワークスペースも書き込み可にする。
+      // bwrap と違い名前空間を作らないので、/proc の分離やネットワーク遮断は行われない。
       const runnerArgs = [
         '--status-fd',
         '3',
@@ -148,6 +165,7 @@ export async function executeLandlock(
       ];
       if (filesystem === 'workspace-write') runnerArgs.push('--rw', workspace);
       runnerArgs.push('--', executable, ...args);
+      // 【補足】実際に spawn するのはリレー（node landlock-relay.js）。引数順は landlock-relay.ts 冒頭の分割代入と対応する。
       return {
         executable: interpreter,
         args: [

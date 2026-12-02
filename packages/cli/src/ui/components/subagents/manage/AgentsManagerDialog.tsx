@@ -4,6 +4,17 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割:
+// - `/agents manage` で開くサブエージェント管理ダイアログの統括コンポーネント。
+//   DialogManager.tsx が uiState.isAgentsManagerDialogOpen のときに描画する。
+// - 画面遷移は「ナビゲーションスタック」（ステップ名の配列）で管理する。末尾が現在のステップで、
+//   進むときは push、戻る（Esc）ときは pop する（ブラウザの履歴に近い仕組み）。
+//   ステップ名は ../types.ts の MANAGEMENT_STEPS:
+//     AGENT_SELECTION → ACTION_SELECTION → AGENT_VIEWER / EDIT_OPTIONS(→ EDIT_TOOLS / EDIT_COLOR) / DELETE_CONFIRMATION
+// - 一覧の取得・更新・削除は packages/core/src/subagents/subagent-manager.ts の SubagentManager
+//   （listSubagents / updateSubagent / deleteSubagent）に委譲し、変更後は一覧を再読み込みする。
+// - ツール/色の編集には作成ウィザードの ToolSelector / ColorSelector を再利用している。
+
 import { useState, useCallback, useMemo, useEffect } from 'react';
 import { Box, Text } from 'ink';
 import { AgentSelectionStep } from './AgentSelectionStep.js';
@@ -31,12 +42,15 @@ const debugLogger = createDebugLogger('AGENTS_MANAGER_DIALOG');
 
 /**
  * Main orchestrator component for the agents management dialog.
+ * （エージェント管理ダイアログを統括するメインコンポーネント。）
  */
 export function AgentsManagerDialog({
   onClose,
   config,
 }: AgentsManagerDialogProps) {
   // Simple state management with useState hooks
+  // useState フックによる単純な状態管理（作成ウィザードと違い useReducer は使わない）。
+  // 【補足】選択中のエージェントはオブジェクトではなく一覧内のインデックス（未選択は -1）で保持する。
   const [availableAgents, setAvailableAgents] = useState<SubagentConfig[]>([]);
   const [selectedAgentIndex, setSelectedAgentIndex] = useState<number>(-1);
   const [navigationStack, setNavigationStack] = useState<string[]>([
@@ -44,6 +58,7 @@ export function AgentsManagerDialog({
   ]);
 
   // Memoized selectedAgent based on index
+  // インデックスから選択中のエージェントを求め、メモ化する。
   const selectedAgent = useMemo(
     () =>
       selectedAgentIndex >= 0 ? availableAgents[selectedAgentIndex] : null,
@@ -51,23 +66,28 @@ export function AgentsManagerDialog({
   );
 
   // Function to load agents
+  // エージェント一覧を読み込む関数。
   const loadAgents = useCallback(async () => {
     if (!config) return;
 
     const manager = config.getSubagentManager();
 
     // Load agents from all levels separately to show all agents including conflicts
+    // 名前が衝突するものも含めてすべて表示するため、全レベルからエージェントを読み込む。
+    // 【補足】force: true でキャッシュを使わず、ディスクから最新の状態を読み直す（SubagentManager.listSubagents の shouldUseCache 判定）。
     const allAgents = await manager.listSubagents({ force: true });
 
     setAvailableAgents(allAgents);
   }, [config]);
 
   // Load agents when component mounts or config changes
+  // マウント時、または config が変わったときにエージェントを読み込む。
   useEffect(() => {
     loadAgents();
   }, [loadAgents]);
 
   // Helper to get current step
+  // 現在のステップ（ナビゲーションスタックの末尾）を取得するヘルパー。
   const getCurrentStep = useCallback(
     () =>
       navigationStack[navigationStack.length - 1] ||
@@ -75,6 +95,8 @@ export function AgentsManagerDialog({
     [navigationStack],
   );
 
+  // 【補足】一覧でエージェントを選ぶと、そのインデックスを記録して操作選択ステップを push する。
+  // setNavigationStack((prev) => ...) は直前の状態を引数に新しい状態を返す「関数型アップデート」。
   const handleSelectAgent = useCallback((agentIndex: number) => {
     setSelectedAgentIndex(agentIndex);
     setNavigationStack((prev) => [...prev, MANAGEMENT_STEPS.ACTION_SELECTION]);
@@ -87,7 +109,7 @@ export function AgentsManagerDialog({
   const handleNavigateBack = useCallback(() => {
     setNavigationStack((prev) => {
       if (prev.length <= 1) {
-        return prev; // Can't go back from root step
+        return prev; // Can't go back from root step （最初のステップからは戻れない）
       }
       return prev.slice(0, -1);
     });
@@ -106,20 +128,24 @@ export function AgentsManagerDialog({
         );
 
         // Reload agents to get updated state
+        // 更新後の状態を得るためにエージェント一覧を再読み込みする。
         await loadAgents();
 
         // Navigate back to agent selection after successful deletion
+        // 削除成功後は、スタックを初期状態に戻してエージェント選択画面へ戻る。
         setNavigationStack([MANAGEMENT_STEPS.AGENT_SELECTION]);
         setSelectedAgentIndex(-1);
       } catch (error) {
         debugLogger.error('Failed to delete agent:', error);
-        throw error; // Re-throw to let the component handle the error state
+        throw error; // Re-throw to let the component handle the error state （子コンポーネントにエラー状態を処理させるため再スローする）
+        // 【注意: 実装との差異】受け取る AgentDeleteStep はエラーをデバッグログに出すだけで、画面上のエラー表示は無い。
       }
     },
     [config, loadAgents],
   );
 
   // Centralized ESC key handling for the entire dialog
+  // ダイアログ全体の Esc キー処理を一か所に集約する。
   useKeypress(
     (key) => {
       if (key.name !== 'escape') {
@@ -129,9 +155,11 @@ export function AgentsManagerDialog({
       const currentStep = getCurrentStep();
       if (currentStep === MANAGEMENT_STEPS.AGENT_SELECTION) {
         // On first step, ESC cancels the entire dialog
+        // 最初のステップでは、Esc でダイアログ全体を閉じる。
         onClose();
       } else {
         // On other steps, ESC goes back to previous step in navigation stack
+        // それ以外のステップでは、Esc でナビゲーションスタック上の前のステップに戻る。
         handleNavigateBack();
       }
     },
@@ -139,6 +167,7 @@ export function AgentsManagerDialog({
   );
 
   // Props for child components - now using direct state and callbacks
+  // 子コンポーネントに渡す共通 props。現在は状態とコールバックを直接渡している。
   const commonProps = useMemo(
     () => ({
       onNavigateToStep: handleNavigateToStep,
@@ -171,6 +200,7 @@ export function AgentsManagerDialog({
     };
 
     // Use agent color for the Agent Viewer header
+    // エージェント表示画面のヘッダーには、そのエージェントの色を使う。
     const headerColor =
       currentStep === MANAGEMENT_STEPS.AGENT_VIEWER &&
       selectedAgent &&
@@ -215,6 +245,9 @@ export function AgentsManagerDialog({
     );
   }, [getCurrentStep, availableAgents]);
 
+  // 【補足】現在のステップに応じて子コンポーネントを切り替える。EDIT_TOOLS / EDIT_COLOR では
+  // onSelect の中で SubagentManager.updateSubagent() により該当フィールドだけをファイルに書き戻し、
+  // 一覧を再読み込みしてから 1 つ前のステップ（編集メニュー）に戻る。保存失敗時はデバッグログのみ。
   const renderStepContent = useCallback(() => {
     const currentStep = getCurrentStep();
     switch (currentStep) {
@@ -247,6 +280,7 @@ export function AgentsManagerDialog({
                 if (selectedAgent && config) {
                   try {
                     // Save the changes using SubagentManager
+                    // SubagentManager を使って変更を保存する。
                     const subagentManager = config.getSubagentManager();
                     await subagentManager.updateSubagent(
                       selectedAgent.name,
@@ -254,6 +288,7 @@ export function AgentsManagerDialog({
                       selectedAgent.level,
                     );
                     // Reload agents to get updated state
+                    // 更新後の状態を得るためにエージェント一覧を再読み込みする。
                     await loadAgents();
                     handleNavigateBack();
                   } catch (error) {
@@ -273,9 +308,11 @@ export function AgentsManagerDialog({
               agentName={selectedAgent?.name || 'Agent'}
               onSelect={async (color) => {
                 // Save changes and reload agents
+                // 変更を保存し、エージェント一覧を再読み込みする。
                 if (selectedAgent && config) {
                   try {
                     // Save the changes using SubagentManager
+                    // SubagentManager を使って変更を保存する。
                     const subagentManager = config.getSubagentManager();
                     await subagentManager.updateSubagent(
                       selectedAgent.name,
@@ -283,6 +320,7 @@ export function AgentsManagerDialog({
                       selectedAgent.level,
                     );
                     // Reload agents to get updated state
+                    // 更新後の状態を得るためにエージェント一覧を再読み込みする。
                     await loadAgents();
                     handleNavigateBack();
                   } catch (error) {
@@ -324,7 +362,7 @@ export function AgentsManagerDialog({
 
   return (
     <Box flexDirection="column">
-      {/* Main content wrapped in bounding box */}
+      {/* Main content wrapped in bounding box （メインの内容を枠で囲む） */}
       <Box
         borderStyle="single"
         borderColor={theme.border.default}

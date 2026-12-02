@@ -4,6 +4,10 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: デーモンの Conversations ランタイムが起動した ACP 子プロセスであることを
+// 子プロセスに伝えるための、内部専用の環境変数名とその有効値（'1'）を定義する。
+// 値は依存の少ない定数だけにして、高速起動パスから安全に import できるようにしている。
+
 /**
  * Private provenance marker for ACP children hosted by the daemon's
  * Conversations runtime.

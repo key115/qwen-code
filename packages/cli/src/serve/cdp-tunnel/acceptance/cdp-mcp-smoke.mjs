@@ -14,6 +14,13 @@
  *   QWEN_CDP_MCP_COMMAND=/path/to/adapter \
  *     node packages/cli/src/serve/cdp-tunnel/acceptance/cdp-mcp-smoke.mjs
  */
+// 【補足】このファイルの役割（上のヘッダー説明の要約）: Plan C の「レイヤー C」検証（issue #5626）。
+// 外部 CDP MCP アダプター（QWEN_CDP_MCP_COMMAND）をデーモンの `/cdp` トンネルに向けて起動し、
+// MCP の initialize → tools/list → tools/call list_pages を実行して、既製の DevTools ツール群が
+// トンネル越しに実ブラウザを操作できることを確かめる。
+// 前提: real-tab.mjs と同じ（トンネル有効のデーモン + 拡張機能が読み込まれ、Service Worker が起動中）。
+// run-real-chrome.mjs からは「デーモン再起動後の再接続確認（reconnectSmoke）」として実行される。
+// 合否は acceptance-helpers.mjs の isCdpSmokePassed() で判定する。
 import { spawn } from 'node:child_process';
 import {
   cdpEndpoint,
@@ -36,6 +43,7 @@ const mcp = spawn(command, ['--wsEndpoint', ENDPOINT], {
 let stderr = '';
 mcp.stderr.on('data', (d) => (stderr += d));
 
+// 【補足】stdout を改行で区切って JSON-RPC 応答として解析し、id ごとに got へ保存する。
 let buf = '';
 const got = new Map();
 mcp.stdout.on('data', (d) => {
@@ -50,6 +58,7 @@ mcp.stdout.on('data', (d) => {
         if (m.id != null) got.set(m.id, m);
       } catch {
         /* non-json log */
+        // JSON でないログ行は無視する
       }
   }
 });
@@ -65,6 +74,8 @@ const wait = async (id, ms = 30000) => {
   );
 };
 
+// 【補足】MCP のハンドシェイク（initialize 要求 → 応答 → notifications/initialized 通知）の後、
+// ツール一覧の件数と list_pages の結果を out に記録する。list_pages が isError の場合も失敗扱い。
 const out = { tools: 0, listPages: null, error: null };
 try {
   send({

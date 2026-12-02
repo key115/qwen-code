@@ -22,7 +22,17 @@ import type {
 // デプロイ環境の内部リスナーからだけ利用できる、制御プレーンの信頼済みチャネルアダプター API（/internal/managed-channels/v1）の HTTP クライアント。
 // 各呼び出しは繰り返しても結果が変わらない操作で、2xx 以外はサーバーのコードを示すエラーにする。
 // 何を再実行するかはアダプターが決める。
+//
+// 【補足】このファイルの役割: マネージドエージェントサーバー（packages/managed-agent-server、Java 製の制御プレーン）の
+// 内部 API を呼ぶ HTTP クライアント。channel-base が定義する ManagedChannelControlPlane インターフェースを実装する。
+// 呼び出し元: managed-channel-command.ts（managed-email / managed-dingtalk / managed-github / managed-wecom
+// サブコマンドの共通実装）がこのクラスを生成し、各チャネルアダプターに渡す。
+// サーバー側の受け口は ManagedChannelAdapterController.java。
+// 典型的な流れ: register（登録）→ submitInbound（受信メッセージを送る）→ claimDeliveries（返信を取りに行く）
+// → receipt（送信結果を報告）→ disconnect（切断）。
 
+// 【補足】クライアントの接続設定。tenantId（テナント）/ channelId / actorId（所有者）/ workspaceId /
+// cwdRelative（ワークスペース内の相対作業ディレクトリ）で登録先を識別する。fetch はテストで差し替えるための注入口。
 export interface ManagedChannelClientOptions {
   /** The internal listener's base URL, e.g. http://127.0.0.1:4181. */
   // 内部リスナーのベース URL。
@@ -36,6 +46,9 @@ export interface ManagedChannelClientOptions {
   readonly fetch?: typeof fetch;
 }
 
+// 【補足】制御プレーンが 2xx 以外を返したときの例外。HTTP ステータスとサーバーのエラーコードを保持し、
+// 呼び出し側が status（例: 404）で分岐できるようにする。
+// constructor 引数の `readonly status: number` は「パラメータプロパティ」で、宣言と代入を兼ねる TypeScript 構文。
 export class ManagedChannelClientError extends Error {
   constructor(
     readonly status: number,
@@ -46,6 +59,8 @@ export class ManagedChannelClientError extends Error {
   }
 }
 
+// 【補足】root は ".../internal/managed-channels/v1/channels/<channelId>" で、各メソッドはこれに
+// 相対パス（"/inbound" や "/deliveries:claim" など、Google API 風のカスタムメソッド表記）を付けて呼ぶ。
 export class HttpManagedChannelControlPlane
   implements ManagedChannelControlPlane
 {
@@ -65,6 +80,8 @@ export class HttpManagedChannelControlPlane
     // would replay the prior owner's pending messages into the new Session.
     // 登録の識別にはテナントとチャネルに加え、所有者、ワークスペース、相対 cwd も含める。
     // 再起動で同じチャネルを別のワークスペースに登録した際に、以前の所有者の保留中メッセージを新しい Session へ流さないため。
+    // 【補足】区切りに NUL 文字（String.fromCharCode(0)）を使うのは、各要素に含まれ得ない文字で連結して
+    // "a|b" + "c" と "a" + "b|c" のような別の組み合わせが同じキーになる衝突を避けるため。
     return [
       base,
       this.options.tenantId,
@@ -75,6 +92,8 @@ export class HttpManagedChannelControlPlane
     ].join(String.fromCharCode(0));
   }
 
+  // 【補足】チャネルを制御プレーンに登録（PUT、冪等）。accountGeneration はアカウント再設定の世代番号で、
+  // 古い世代からの要求をサーバーが拒否できるようにするためと思われる【推測】。
   async register(request: {
     platform: ManagedChannelAdapter;
     accountId: string;
@@ -96,6 +115,9 @@ export class HttpManagedChannelControlPlane
     await this.call('POST', '/disconnect', {});
   }
 
+  // 【補足】プラットフォーム（メール・DingTalk 等）で受信したメッセージを制御プレーンへ送る。
+  // platformEventId で重複送信を判別でき、replayed=true なら既に受理済みのイベントだったことを示す。
+  // 応答の値は unknown なので String() で文字列に正規化して返す。
   async submitInbound(
     event: ManagedInboundEvent,
   ): Promise<{ inputId: string; sessionId: string; replayed: boolean }> {
@@ -119,6 +141,8 @@ export class HttpManagedChannelControlPlane
     };
   }
 
+  // 【補足】エージェントからの返信（配信待ち）を最大 limit 件まで「取得して確保（claim）」する。
+  // 各配信は複数のセグメント（ordinal 順に送る分割メッセージ）を持つ。配列でない応答は空として扱う。
   async claimDeliveries(limit: number): Promise<ManagedClaimedDelivery[]> {
     const answer = await this.call('POST', '/deliveries:claim', { limit });
     const deliveries = Array.isArray(answer['deliveries'])
@@ -282,6 +306,9 @@ export class HttpManagedChannelControlPlane
     }
   }
 
+  // 【補足】全 API 呼び出しの共通処理。JSON を POST/PUT し、x-qwen-tenant-id ヘッダーでテナントを伝える。
+  // 応答本文は空・不正 JSON・配列でもクラッシュしないよう {} にフォールバックしてから扱う。
+  // エラー時のコードは { error: { code } } と { code } の両方の形式に対応する。
   private async call(
     method: 'PUT' | 'POST',
     path: string,

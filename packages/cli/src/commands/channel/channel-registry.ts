@@ -1,3 +1,12 @@
+// 【補足】このファイルの役割: チャネル種別（type: "telegram" 等）→ チャネルプラグイン（ChannelPlugin）の
+// レジストリ（登録簿）。組み込みチャネルは初回利用時に動的 import で一括読み込みし、拡張機能（extension）が
+// 提供するチャネルは runtime.ts から registerPlugin() で追加登録される。
+// 主な利用者:
+//   - config-utils.ts の parseChannelConfig()（getPlugin / supportedTypes で type を検証）
+//   - packages/cli/src/serve/routes/workspace-channel-management.ts（supportedChannelCatalog で
+//     Web UI の設定フォーム用のフィールド定義一覧を返す）
+// また、プラグインが宣言する「管理用メタデータ」（Web UI のフォーム定義など）を登録時に厳しく検証し、
+// 不正なら管理機能だけを外して登録する（チャネル本体の動作は止めない）。
 import type {
   ChannelConfigFieldDescriptor,
   ChannelConfigFieldKind,
@@ -7,6 +16,8 @@ import type {
 import { CHANNEL_OUTPUT_MODE_FIELD } from '@qwen-code/channel-base';
 import { MAX_CHANNEL_DELIVERY_TARGET_ID_LENGTH } from '@qwen-code/qwen-code-core/services/cronTasksFile.js';
 
+// 【補足】Web UI（チャネル管理画面）に返すチャネル種別の説明。manageable は UI から設定可能か、
+// fields は設定フォームの項目定義、outboundOnly は送信専用（受信しない webhook 型など）を表す。
 export interface ChannelTypeDescriptor {
   type: string;
   displayName: string;
@@ -17,6 +28,10 @@ export interface ChannelTypeDescriptor {
   defaultDeliveryTarget?: ChannelPlugin['defaultDeliveryTarget'];
 }
 
+// 【補足】モジュールスコープの状態（Java でいう static フィールド相当）。registry はプロセス内で共有される。
+// builtinsPromise は組み込みプラグイン読み込みの Promise をキャッシュし、同時に何度呼ばれても
+// 読み込みが 1 回だけ行われるようにする（非同期版のシングルトン初期化）。
+// UNSAFE_OBJECT_KEYS はプロトタイプ汚染を防ぐため、設定キーとして禁止する名前。
 const registry = new Map<string, ChannelPlugin>();
 let builtinsPromise: Promise<void> | null = null;
 export const UNSAFE_OBJECT_KEYS = new Set([
@@ -36,6 +51,10 @@ const FIELD_KINDS: ReadonlySet<ChannelConfigFieldKind> = new Set([
   'object',
 ]);
 
+// 【補足】どのチャネルにも共通するアクセス制御系の設定項目（Web UI のフォーム定義）。
+// privatePolicy（DM を誰が始められるか）と groupPolicy（どのグループで使えるか）は
+// disabled / pairing（ペアリング承認制）/ allowlist / open から選ぶ。既定値はそれぞれ pairing と disabled で、
+// 安全側（勝手に誰でも使えない）になっている。プラグインが同じキーを自前で宣言していればそちらを優先する。
 const SHARED_ACCESS_FIELDS: readonly ChannelConfigFieldDescriptor[] = [
   {
     key: 'messageRoutes',
@@ -94,6 +113,8 @@ const SHARED_ACCESS_FIELDS: readonly ChannelConfigFieldDescriptor[] = [
   },
 ];
 
+// 【補足】sessionScope（会話をどの単位でエージェントのセッションに対応付けるか）の選択肢。
+// user=利用者×チャットごと / thread=スレッドごと（旧形式）/ chat_thread=チャット×スレッドごと / single=全員で 1 つ。
 const SESSION_SCOPE_OPTIONS: ReadonlyArray<{
   value: SessionScope;
   label: string;
@@ -104,6 +125,9 @@ const SESSION_SCOPE_OPTIONS: ReadonlyArray<{
   { value: 'single', label: 'One Shared Session' },
 ];
 
+// 【補足】プラグイン固有のフィールド定義に、共通項目（outputMode・アクセス制御・sessionScope・
+// multiSession・instructions）を「プラグインが宣言していなければ」付け足して返す。
+// sessionScope を宣言していても既定値が無ければ、プラグインの defaultSessionScope を補う。
 function managementFieldsWithSharedControls(
   fields: readonly ChannelConfigFieldDescriptor[],
   defaultSessionScope: SessionScope,
@@ -159,6 +183,8 @@ function managementFieldsWithSharedControls(
   ];
 }
 
+// 【補足】フィールド定義の配列を検証する（キーの空・重複を禁止）。object 型のフィールドは
+// properties を持てるので、assertManagementField と相互再帰で入れ子も検証する（nested=true）。
 function assertManagementFields(
   fields: readonly ChannelConfigFieldDescriptor[],
   parentPath?: string,
@@ -180,6 +206,10 @@ function assertManagementFields(
   }
 }
 
+// 【補足】フィールド定義 1 件の検証。プラグイン（拡張機能由来のこともある）は信頼できない入力として扱い、
+// 主に次を確認する: kind が既知か / 予約キー（__proto__, type, outputMode）を使っていないか /
+// secret や環境変数展開が入れ子で使われていないか / 数値の min・max が矛盾しないか /
+// enum の選択肢が空・重複でなく既定値が選択肢に含まれるか / object 型が properties を持つか。
 function assertManagementField(
   field: ChannelConfigFieldDescriptor,
   path: string,
@@ -326,6 +356,11 @@ function assertManagementField(
   assertManagementFields(field.properties, path, true);
 }
 
+// 【補足】プラグイン全体の管理用メタデータを検証する。defaultDeliveryTarget（アダプターが持つ論理的な既定送信先。
+// 長さ上限を cronTasksFile.ts から取り込んでいるので cron タスクの配信先に使われると思われる【推測】）は
+// type が user/chat、id が空でなく URL 形式（"xxx://"）でもなく長さ上限内であることを確認する。
+// validateConfig を同期関数に限定しているのは、設定保存時の検証を同期的に行う前提のため
+// （constructor.name === 'AsyncFunction' で async 関数を見分けている）。
 function assertManagementDescriptor(plugin: ChannelPlugin): void {
   if (
     plugin.outboundOnly !== undefined &&
@@ -403,6 +438,10 @@ function assertManagementDescriptor(plugin: ChannelPlugin): void {
   }
 }
 
+// 【補足】組み込みチャネルを並行に動的 import して登録する。Promise.allSettled を使うので、
+// 1 つのパッケージが読み込めなくても（依存関係の欠落など）他のチャネルは登録される。
+// 失敗したものは標準エラーに出すだけで例外にしない。1 パッケージが複数のプラグインを持つ場合
+// （例: dingtalk と dingtalk-webhook）は .then で { plugin: ... } の形に揃えている。
 function ensureBuiltins(): Promise<void> {
   if (!builtinsPromise) {
     builtinsPromise = (async () => {
@@ -467,6 +506,8 @@ function ensureBuiltins(): Promise<void> {
   return builtinsPromise;
 }
 
+// 【補足】拡張機能が提供するチャネルプラグインを登録する（runtime.ts から呼ばれる）。
+// 同じ type の二重登録（組み込みの上書きを含む）は禁止。
 export function registerPlugin(plugin: ChannelPlugin): void {
   if (registry.has(plugin.channelType)) {
     throw new Error(
@@ -516,6 +557,7 @@ function registerWithManagementValidation(
   registry.set(plugin.channelType, plugin);
 }
 
+// 【補足】以下 3 関数は、必ず ensureBuiltins() の完了を待ってからレジストリを参照する。
 export async function getPlugin(
   channelType: string,
 ): Promise<ChannelPlugin | undefined> {
@@ -528,6 +570,8 @@ export async function supportedTypes(): Promise<string[]> {
   return [...registry.keys()];
 }
 
+// 【補足】Web UI 向けに全チャネル種別の説明を返す。送信専用（outboundOnly）のチャネルには
+// アクセス制御などの共通項目を付け足さず、プラグイン定義のフィールドだけを返す。
 export async function supportedChannelCatalog(): Promise<
   ChannelTypeDescriptor[]
 > {

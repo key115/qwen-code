@@ -1546,6 +1546,8 @@ async function connectAgentHost(
       if (isPermanentRejection(error)) {
         // Resending gets the same answer (a batch too large, an event the
         // coordinator does not accept); drop it so the run is not stuck.
+        // 再送しても同じ応答になる（バッチが大きすぎる、コーディネーターが受け付けないイベント）ので、
+        // run が詰まらないよう、そのバッチは捨てる。
         writeStderrLine(
           `qwen serve: coordinator refused agent events; dropped ${turn.inflight?.events.length ?? 0}: ${extractErrorMessage(error)}`,
         );
@@ -1586,6 +1588,8 @@ async function connectAgentHost(
       // Settled elsewhere (the adapter's own cancel): retire the waiter so the
       // decisions poll stops advertising it. A later awaitPermission for the
       // same id registers a fresh one.
+      // 別の場所で決着した（アダプター自身によるキャンセル）: 待機者を退役させ、判定ポーリングがそれを
+      // 待ち対象として広告しないようにする。同じ ID で後から awaitPermission が呼ばれれば新しい待機者が登録される。
       const waiter = turn.waiters.get(event.requestId);
       if (waiter) {
         turn.waiters.delete(event.requestId);
@@ -1597,6 +1601,8 @@ async function connectAgentHost(
     scheduleFlush(turn);
   };
 
+  // 【補足】アダプターが権限確認を必要としたときに呼ばれ、人の判定（選んだ選択肢 ID）で resolve する Promise を返す。
+  // 既に early に判定が届いていれば即座に渡し、無ければ判定ポーリングを張り直して待つ。
   const awaitPermission = (
     turn: HostTurn,
     prompt: SessionAgentPermissionPrompt,
@@ -1606,9 +1612,11 @@ async function connectAgentHost(
     }
     const { requestId } = prompt;
     // Waiting again on a request reported resolved makes it live again.
+    // 解決済みと報告されたリクエストを再び待つ場合は、それを再度有効にする。
     turn.resolved.delete(requestId);
     // A re-armed wait (the adapter's bridge refused the vote) replaces the
     // previous one; decisions go to the current waiter only.
+    // 再提示された待機（アダプターのブリッジが投票を拒否した）は前の待機を置き換える。判定は現在の待機者にだけ渡る。
     const previous = turn.waiters.get(requestId);
     turn.waiters.delete(requestId);
     previous?.reject(new Error('Permission request re-armed.'));
@@ -1631,6 +1639,10 @@ async function connectAgentHost(
    * Drains every queued event; false if the lease or the Host went away. A
    * coordinator that keeps failing is given one lease term, then the result
    * goes out anyway (the heartbeat keeps the lease alive meanwhile).
+   *
+   * 日本語
+   * キューにある全イベントを送り切る。リースまたは Host が失われたら false。失敗し続けるコーディネーターには
+   * リース 1 期間分の猶予を与え、その後は結果を送ってしまう（その間ハートビートがリースを維持する）。
    */
   const drain = async (turn: HostTurn): Promise<boolean> => {
     const deadline = Date.now() + TURN_LEASE_MS;
@@ -1646,6 +1658,7 @@ async function connectAgentHost(
       }
       if (!turn.inflight && turn.pending.length === 0) return true;
       // The last batch landed and more is queued: send it right away.
+      // 直前のバッチは届き、まだキューに残っている: すぐに送る。
       if (!turn.inflight) continue;
       if (Date.now() - turn.renewedAt >= TURN_LEASE_MS) return false;
       if (Date.now() >= deadline) {
@@ -1661,6 +1674,9 @@ async function connectAgentHost(
     return false;
   };
 
+  // 【補足】ターンの結果をコーディネーターへ送る。成功するまで RETRY_MS 間隔で再試行する（`for (;;)` は無限ループ）。
+  // 409（取消済み・古い run）なら破棄、恒久的な 4xx なら結果を「失敗」に書き換えて 1 回だけ送り直し、
+  // それも拒否されたら諦める。失効エラーは呼び出し側（pickup ループの catch）へ投げる。
   const returnResult = async (turn: HostTurn, initial: HostTurnResult) => {
     let result = initial;
     for (;;) {
@@ -1699,6 +1715,8 @@ async function connectAgentHost(
           // Retrying would get the same answer. A rejected answer becomes a
           // failure the session can show; a rejected failure is dropped and
           // the lease runs out.
+          // 再試行しても同じ応答になる。拒否された「回答」はセッションに表示できる失敗に変換し、拒否された
+          // 「失敗」は捨ててリースの期限切れに任せる。
           if (result.result.status === 'failed') {
             writeStderrLine(
               `qwen serve: agent turn result rejected; giving up: ${message}`,
@@ -1725,11 +1743,19 @@ async function connectAgentHost(
           `qwen serve: agent turn result upload failed; retrying: ${message}`,
         );
         // The heartbeat keeps renewing this run's lease meanwhile.
+        // その間もハートビートがこの run のリースを更新し続ける。
         await delay(RETRY_MS, undefined, { signal: stop.signal });
       }
     }
   };
 
+  // 【補足】割り当てられたターン 1 件を実行する。手順:
+  // 1. HostTurn 状態を作って turns に登録し、接続停止（stop）でターンも中断されるようリスナーを付ける
+  // 2. qwen ならネイティブセッション ID を決め、リモート用バインディング（remotePersona）を書き込む
+  // 3. session_send リレーを用意（qwen はバインディング単位、他は run 単位）
+  // 4. getAdapter() で program 用アダプターを取得し runTurn() を実行。イベントは pushEvent、権限は awaitPermission 経由
+  // 5. 例外は cancelled / failed の結果に変換。finally でリレー・バインディング・待機者を後始末
+  // 6. drain() でイベントを送り切ってから returnResult() で結果を送る
   const runAssignment = async (assignment: HostTurnAssignment) => {
     const turn: HostTurn = {
       assignment,
@@ -1754,6 +1780,8 @@ async function connectAgentHost(
     try {
       // Qwen's hidden session id is planned per (agent, chat session), the
       // same id the coordinator would use locally.
+      // Qwen の隠しセッション ID は（エージェント, チャットセッション）ごとに決まり、コーディネーターが
+      // ローカルで使うのと同じ ID になる。
       const nativeSessionId =
         assignment.nativeSessionId ??
         (assignment.program === 'qwen'
@@ -1767,6 +1795,10 @@ async function connectAgentHost(
       // a session-agents binding naming it, and the agent is not in this
       // Host's roster, so write a binding that carries the coordinator's
       // persona (`remotePersona`, see acpAgent session authorization).
+      // `qwen` のターンは、この Host 自身のブリッジ上の隠し `sourceType: 'agent'` セッションで動く。ACP 子プロセスは
+      // そのセッションを名指しする session-agents バインディングを通じてしか許可せず、そのエージェントはこの Host の
+      // 名簿に無いので、コーディネーターのペルソナ（`remotePersona`、acpAgent のセッション認可を参照）を持つ
+      // バインディングを書き込む。
       if (assignment.program === 'qwen' && nativeSessionId) {
         await markRemoteQwenTurn(
           options.workspaceCwd,
@@ -1777,6 +1809,8 @@ async function connectAgentHost(
       }
       // qwen: the per-binding relay above, handed to the adapter. Other
       // programs start a process per turn, so a per-run relay fits them.
+      // qwen: 上で用意したバインディング単位のリレーをアダプターに渡す。他のプログラムはターンごとにプロセスを
+      // 起動するので、run 単位のリレーが合う。
       const qwenSessionSend =
         assignment.program === 'qwen'
           ? qwenSessionSendFor(assignment)
@@ -1791,6 +1825,7 @@ async function connectAgentHost(
       }
       turn.relay = relay;
       // Cancelled while the binding was being written: never start.
+      // バインディングの書き込み中にキャンセルされた: 開始しない。
       if (turn.lost) relay?.close();
       turn.controller.signal.throwIfAborted();
       const sessionSendServer = sessionSendServerFor(relay);
@@ -1842,6 +1877,8 @@ async function connectAgentHost(
     try {
       // Events (a `session_send` above all) must land before the result:
       // once the run is finished the coordinator refuses them.
+      // イベント（とりわけ `session_send`）は結果より先に届いていなければならない: run が完了すると
+      // コーディネーターはイベントを拒否するため。
       if (!(await drain(turn))) return;
       await returnResult(turn, {
         sessionId: assignment.sessionId,
@@ -1859,12 +1896,17 @@ async function connectAgentHost(
   /* -------------------------------------------------------------------- */
   /* Heartbeat and pickup                                                  */
   /* -------------------------------------------------------------------- */
+  // ハートビートとターン取得（Heartbeat and pickup）。
 
+  // 【補足】offline は「直前のハートビートが失敗した」状態。失敗ログを連続して出さず、復帰時に 1 回だけ
+  // 「reconnected」を出すために使う。heartbeat() はリースの状態（取消・更新・拒否）を各ターンに反映し、
+  // 届いた判定を適用する。失敗時は失効や世代終了なら接続を止め、リース期間を超えたターンを喪失扱いにする。
   let offline = false;
   const heartbeat = async (): Promise<boolean> => {
     try {
       assertOpen();
       // Cached by the probe (60 s); a CLI installed later shows up here.
+      // プローブ側で 60 秒キャッシュされる。後からインストールされた CLI もここで反映される。
       probes = await getHostProgramProbe().catch(() => probes);
       const response = await sendHeartbeat(activeCredential);
       const now = Date.now();
@@ -1888,6 +1930,9 @@ async function connectAgentHost(
       // 401 also comes from the coordinator's bearer gate while the runtime
       // is still starting (or when collaboration is off), and deleting the
       // credential then strands the Host until someone re-joins it by hand.
+      // ルート自身による認証情報の拒否だけが失効。単なる 401 は、ランタイムの起動途中（またはコラボレーションが
+      // オフのとき）のコーディネーターの Bearer ゲートからも返され、そこで認証情報を削除すると、誰かが手作業で
+      // 再参加させるまで Host が取り残される。
       if (isRevocation(error)) {
         await discardRevokedCredential(activeCredential).catch(() => undefined);
         stop.abort(error);
@@ -1896,6 +1941,7 @@ async function connectAgentHost(
         stop.abort(error);
       }
       // A lease nobody renewed for a full term is gone on the coordinator.
+      // 丸々 1 期間更新されなかったリースは、コーディネーター上では既に消えている。
       const now = Date.now();
       for (const turn of turns.values()) {
         if (now - turn.renewedAt >= TURN_LEASE_MS) {
@@ -1918,6 +1964,8 @@ async function connectAgentHost(
     // The same join again goes on with the credential only if it records
     // this token; a re-join whose record write failed has no such rerun,
     // so the advice must not send the operator into a refused one.
+    // 同じ参加をもう一度行ってその認証情報で続行できるのは、認証情報がこのトークンを記録している場合だけ。
+    // 記録の書き込みに失敗した再参加にはそのような再実行が無いので、拒否される再実行へ運用者を誘導してはならない。
     throw new Error(
       `Agent Host could not confirm its connection to the coordinator. Check the callback URL and saved credential${
         options.enrollmentToken && recorded
@@ -1932,6 +1980,11 @@ async function connectAgentHost(
     `qwen serve: connected as Agent Host ${activeCredential.hostId} for ${options.workspaceId}.`,
   );
 
+  // 【補足】ターン取得ループ（バックグラウンドで実行、connectAgentHost 自体は接続確認後すぐ return する）。
+  // 実行中のターンが MAX_CONCURRENT_HOST_TURNS 件に達したら Promise.race でどれかの完了を待つ（同時実行数の制限）。
+  // pickup() で割り当てを受け取り、runAssignment() を待たずに開始して running に追加する。
+  // ループ終了時（finally）はハートビートタイマー停止、qwen リレーのクローズ、stop の発火、activeConnections からの
+  // 自エントリ削除を行う。
   void (async () => {
     const running = new Set<Promise<void>>();
     try {
@@ -1952,6 +2005,8 @@ async function connectAgentHost(
           if (assignment.protocol !== HOST_PROTOCOL_VERSION) {
             // A v1 coordinator hands out thread runs this Host no longer
             // executes; the run's lease lapses there.
+            // v1 のコーディネーターは、この Host がもう実行しないスレッド run を割り当ててくる。その run の
+            // リースはコーディネーター側で期限切れになる。
             writeStderrLine(
               'qwen serve: the coordinator speaks an older Agent Host protocol; upgrade it to run agents on this Host.',
             );
@@ -2008,9 +2063,12 @@ async function connectAgentHost(
       // A binding relay outlives its runs, not the connection. `close` is
       // identity-guarded, so a later connection's relay for the same
       // binding is left alone.
+      // バインディングのリレーは run より長生きするが、接続よりは長生きしない。`close` は同一性チェック付きなので、
+      // 同じバインディングに対する後続接続のリレーは影響を受けない。
       for (const binding of qwenRelayBindings.values()) binding.relay.close();
       qwenRelayBindings.clear();
       // Turns stop with the connection (their listeners abort on `stop`).
+      // ターンは接続と一緒に止まる（各ターンのリスナーが `stop` で中断する）。
       if (!stop.signal.aborted) {
         stop.abort(new Error('Agent Host connection stopped.'));
       }
@@ -2036,6 +2094,13 @@ async function connectAgentHost(
  * Bind a coordinator's `qwen` turn to this Host's hidden agent session (see
  * `SessionAgentBinding.remotePersona`). The run entry has no lease: from this
  * daemon's point of view the turn executes locally.
+ *
+ * 日本語
+ * コーディネーターの `qwen` ターンを、この Host の隠しエージェントセッションに結び付ける
+ * （`SessionAgentBinding.remotePersona` 参照）。run エントリはリースを持たない: このデーモンから見れば、
+ * そのターンはローカルで実行される。
+ * 【補足】packages/core の binding-store.ts（updateSessionAgents）でセッションの agents ファイルを更新し、
+ * 同じ runId の古いエントリを除いてから status 'running' の run を追加する。
  */
 async function markRemoteQwenTurn(
   workspaceCwd: string,
@@ -2070,6 +2135,7 @@ async function markRemoteQwenTurn(
   });
 }
 
+// 【補足】ターン終了時に、markRemoteQwenTurn で追加した run がまだ running なら completed にして終了時刻を記録する。
 async function settleRemoteQwenTurn(
   workspaceCwd: string,
   assignment: HostTurnAssignment,

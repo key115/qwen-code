@@ -12,6 +12,13 @@
 // 料金はリアルタイムの半額で、完了期限は24時間以上。
 // 多数の独立した1ターンの要求を並行して扱うためのもので、エージェントの対話ループには使わない。
 // 設計は docs/design/2026-09-23-batch-api-design.md を参照。
+//
+// 【補足】このファイルの役割: `qwen batch` コマンド（run / collect / retry / cancel / list / check / clean）の
+// yargs 定義と、Batch API 用エンドポイント（API キー・ベース URL・モデル）の解決処理。
+// 実際のワークフロー（計画の組み立て・アップロード・結果回収）は batch-workflow.ts にある。
+// 主な呼び出し元: register-top-level-commands.ts（コマンド登録）、
+// startup/startup-prefetch.ts（対話セッション中の自動回収 batch-auto-collect.ts に resolveEndpoint を渡す）。
+// 通常の CLI 起動と違い Config を構築しないため、プロキシ/TLS 設定をここで自前で適用している点に注意。
 import { commandMetadata } from './command-metadata.js';
 import type { Argv, CommandModule } from 'yargs';
 import { AuthType } from '@qwen-code/qwen-code-core/core/contentGenerator.js';
@@ -40,8 +47,11 @@ import {
 } from './batch-workflow.js';
 import type { GenerationConfigLike } from './batch-docs.js';
 
+// 【補足】ベース URL 未設定時の既定値（Alibaba Cloud DashScope の OpenAI 互換エンドポイント）。
 const DEFAULT_BASE_URL = 'https://dashscope.aliyuncs.com/compatible-mode/v1';
 
+// 【補足】Batch API を呼ぶために必要な接続情報。resolveEndpoint() が作り、
+// batch-workflow.ts の WorkflowDeps.ep として各処理に渡される。
 export interface BatchEndpoint {
   apiKey: string;
   baseUrl: string;
@@ -52,6 +62,9 @@ export interface BatchEndpoint {
   generationConfig?: GenerationConfigLike;
 }
 
+// 【補足】OpenAI 互換 Batch API の `/batches` が返すジョブオブジェクトの形（必要なフィールドのみ）。
+// プロパティ名がスネークケースなのは API の JSON をそのまま型付けしているため。
+// 時刻は UNIX 秒。status は validating / in_progress / completed / failed / expired / cancelled など。
 export interface BatchJob {
   id: string;
   status: string;
@@ -92,6 +105,13 @@ export function resolveEndpoint(
     warn?: (message: string) => void;
   } = {},
 ): BatchEndpoint {
+  // 【補足】処理の流れ:
+  //   1. settings.batch（バッチ専用のモデル選択）が指定されていれば、modelProviders から
+  //      該当エントリをちょうど 1 件に特定し、その経路だけを使うよう settings と env を差し替える。
+  //   2. 認証方式が OpenAI 互換（API キー）でなければ拒否（Qwen OAuth では Batch API を使えない）。
+  //   3. 対話 CLI と同じ resolveCliGenerationConfig で API キー・URL・モデル・生成設定を解決する。
+  //   4. 解決後の実効プロトコルを再検証し、警告を出してから BatchEndpoint を返す。
+  // `??` は左辺が null/undefined のときだけ右辺を使う演算子（Java の Objects.requireNonNullElse に近い）。
   let settings = options.settings ?? loadSettings().merged;
   const batch = settings.batch;
   if (batch?.model || batch?.authType || batch?.baseUrl) {
@@ -131,6 +151,8 @@ export function resolveEndpoint(
       modelProviders: { openai: [provider] },
       security: { auth: { selectedType: AuthType.USE_OPENAI } },
     };
+    // 【補足】env も選んだプロバイダーの API キー用変数 1 つだけに絞る。OPENAI_API_KEY など
+    // 通常チャット用の環境変数が誤って使われるのを防ぐ。`[provider.envKey]` は計算されたプロパティ名。
     env = { [provider.envKey]: env[provider.envKey] };
   }
   const selectedAuthType =
@@ -179,6 +201,7 @@ export function resolveEndpoint(
   for (const warning of warnings ?? []) {
     warn(warning);
   }
+  // 【補足】ベース URL 末尾の "/" を除去しておく（後で "/batches" 等を連結するときに "//" にならないように）。
   return {
     apiKey,
     baseUrl: (baseUrl || DEFAULT_BASE_URL).replace(/\/+$/, ''),
@@ -226,6 +249,9 @@ export async function prepareEndpoint(
         'connections made by this command are vulnerable to man-in-the-middle attacks.',
     );
   }
+  // 【補足】プロキシは --proxy > settings.proxy > HTTPS_PROXY 等の環境変数の優先順で決まり、
+  // undici のグローバルディスパッチャーに設定される（以後の fetch がすべて経由する）。
+  // 実装は channel/proxy.ts の resolveProxy をチャネル機能と共用している。
   await resolveProxy(
     cliOptions.proxy,
     loadSettings().merged.proxy as string | undefined,
@@ -240,6 +266,9 @@ const cliOptionsOf = (argv: Record<string, unknown>): BatchCliOptions => ({
   insecure: argv['insecure'] as boolean | undefined,
 });
 
+// 【補足】各サブコマンドのハンドラー本体を包む共通処理。例外はメッセージだけ標準エラーに出して
+// 終了コード 1 を設定し、最後に stdout/stderr のバッファーが書き出されるまで待つ。
+// stream.write('', cb) は「それまでに積まれた書き込みが処理されたら cb が呼ばれる」ことを利用した排出待ち。
 async function run(fn: () => Promise<void>): Promise<void> {
   try {
     await fn();
@@ -275,6 +304,10 @@ const workflowDeps = (ep: BatchEndpoint): WorkflowDeps => ({
   lockWaitMs: LOCK_WAIT_MS,
 });
 
+// 【補足】`qwen batch run <plan>`: /batch-api スキルが書いた計画 JSON から要求を組み立てて送信し、
+// タスク記録を保存する。--dry-run で見積もりとスナップショットのダイジェスト（digest）を表示し、
+// --expect <digest> で「確認した内容から変わっていない場合だけ送信」できる（二段階確認）。
+// .check() は yargs の引数相互検証。文字列を返すとそれがエラーメッセージになる。
 const runWorkflowCommand: CommandModule = {
   command: 'run <plan>',
   describe:
@@ -316,6 +349,8 @@ const runWorkflowCommand: CommandModule = {
     }),
 };
 
+// 【補足】`qwen batch collect <task-id>`: バッチの状態を照合し、完了していれば結果ファイルを
+// ダウンロード・検証して出力先に書き出す。--wait なら完了までポーリングする。
 const collectWorkflowCommand: CommandModule = {
   command: 'collect <task-id>',
   describe:
@@ -357,6 +392,8 @@ const collectWorkflowCommand: CommandModule = {
     }),
 };
 
+// 【補足】`qwen batch retry <task-id>`: 失敗した項目だけを再送する。出力トークン上限で
+// 切り詰められた項目は、--max-output-tokens で上限を上げない限り再送しない（同じ結果になるため）。
 const retryWorkflowCommand: CommandModule = {
   command: 'retry <task-id>',
   describe: 'Resubmit only the failed items of a workflow task',
@@ -389,6 +426,8 @@ const retryWorkflowCommand: CommandModule = {
     }),
 };
 
+// 【補足】`qwen batch clean <task-id>`: ローカルのタスク記録を削除する。プロバイダー側のバッチは
+// 取り消さない。実行中の可能性がある場合は --force が無い限り拒否する（結果を回収できなくなるため）。
 const cleanWorkflowCommand: CommandModule = {
   command: 'clean <task-id>',
   describe:
@@ -423,6 +462,8 @@ const cleanWorkflowCommand: CommandModule = {
     }),
 };
 
+// 【補足】`qwen batch check`: 課金される要求を送らずに、認証情報と Batch ルートの到達性、
+// run 時に固定される設定を確認する（事前チェック用）。
 const checkWorkflowCommand: CommandModule = {
   command: 'check',
   describe:
@@ -436,6 +477,7 @@ const checkWorkflowCommand: CommandModule = {
     }),
 };
 
+// 【補足】`qwen batch cancel <task-id>`: 実行中のバッチを取り消す。既に完了した要求分は課金される。
 const cancelWorkflowCommand: CommandModule = {
   command: 'cancel <task-id>',
   describe:
@@ -455,6 +497,8 @@ const cancelWorkflowCommand: CommandModule = {
     }),
 };
 
+// 【補足】`qwen batch list`: 記録済みのタスクをプロジェクトごとに一覧表示する。
+// ネットワークを使わないため prepareEndpoint を呼ばない。
 export const listWorkflowCommand: CommandModule = {
   command: 'list',
   describe: 'List all recorded workflow tasks with their project',
@@ -477,6 +521,7 @@ export const listWorkflowCommand: CommandModule = {
     }),
 };
 
+// 【補足】`qwen batch` の親コマンド。register-top-level-commands.ts から遅延 import で登録される。
 export const batchCommand: CommandModule = {
   ...commandMetadata.batch,
   builder: (yargs: Argv) =>

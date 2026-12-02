@@ -4,6 +4,10 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: 隠しサブコマンド `qwen channel managed-email <name>` の定義。
+// 共通処理（引数定義・制御プレーン接続・シグナル待ち）は managed-channel-command.ts に任せ、
+// ここではメール用アダプター（@qwen-code/channel-email の ManagedEmailAdapter）の生成方法だけを渡す。
+// commands/channel.ts でサブコマンドとして登録される。
 import {
   ManagedEmailAdapter,
   createManagedEmailDeps,

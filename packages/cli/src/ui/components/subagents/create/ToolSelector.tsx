@@ -4,6 +4,16 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割:
+// - サブエージェントが使えるツールの範囲を、個別ではなく「カテゴリ」単位で選ぶステップ。
+//   作成ウィザード（create/AgentCreationWizard.tsx の TOOLS ステップ）と、
+//   管理ダイアログのツール編集（manage/AgentsManagerDialog.tsx の EDIT_TOOLS ステップ）から使われる。
+// - カテゴリはツールレジストリ（config.getToolRegistry()）の全ツールを Kind（ツール種別、
+//   packages/core/src/tools/tools.ts の enum）で分類して動的に作る:
+//     全ツール / 読み取り専用 / 読み取り+編集 / 読み取り+編集+実行
+// - onSelect に渡すのはツールの displayName の配列。空配列は「全ツール（MCP ツールを含む）」を意味する。
+//   Agent / Other 種別（MCP ツール等）はどの個別カテゴリにも入らず、「全ツール」でのみ使える。
+
 import { useState, useMemo, useEffect } from 'react';
 import { Box, Text } from 'ink';
 import { RadioButtonSelect } from '../../shared/RadioButtonSelect.js';
@@ -27,6 +37,7 @@ interface ToolSelectorProps {
 
 /**
  * Tool selection with categories.
+ * （カテゴリ単位でのツール選択。）
  */
 export function ToolSelector({
   tools = [],
@@ -34,6 +45,9 @@ export function ToolSelector({
   config,
 }: ToolSelectorProps) {
   // Generate tool categories from actual tool registry
+  // 実際のツールレジストリからツールカテゴリを生成する。
+  // 【補足】useMemo で計算結果を config と tools が変わるまでキャッシュする。戻り値のオブジェクトを
+  // 分割代入で 5 つの変数に取り出している。
   const {
     toolCategories,
     readTools,
@@ -43,6 +57,7 @@ export function ToolSelector({
   } = useMemo(() => {
     if (!config) {
       // Fallback categories if config not available
+      // config が使えない場合のフォールバック（「全ツール」だけ）。
       return {
         toolCategories: [
           {
@@ -62,6 +77,8 @@ export function ToolSelector({
     const allTools = toolRegistry.getAllTools();
 
     // Categorize tools by Kind
+    // ツールを Kind（種別）で分類する。
+    // 読み取り系 = Read / Search / Fetch / Think、編集系 = Edit / Delete / Move、実行系 = Execute。
     const readTools = allTools
       .filter(
         (tool) =>
@@ -88,6 +105,7 @@ export function ToolSelector({
       .map((tool) => tool.displayName)
       .sort();
 
+    // 【補足】上位カテゴリは下位カテゴリのツールを含む累積構成。ツールが 1 つも無いカテゴリは 'all' 以外除外する。
     const toolCategories = [
       {
         id: 'all',
@@ -112,17 +130,21 @@ export function ToolSelector({
     ].filter((category) => category.id === 'all' || category.tools.length > 0);
 
     // Determine initial category based on tools prop
-    let initialCategory = 'all'; // default to first option
+    // props の tools から初期カテゴリを決める（既存エージェントの編集時に、現在の設定に一致するカテゴリを選択状態にする）。
+    let initialCategory = 'all'; // default to first option （既定は先頭の選択肢）
 
     if (tools.length === 0) {
       // Empty array represents all tools
+      // 空配列は全ツールを表す。
       initialCategory = 'all';
     } else {
       // Try to match tools array to a category
+      // tools 配列に一致するカテゴリを探す。
       const matchingCategory = toolCategories.find((category) => {
         if (category.id === 'all') return false;
 
         // Check if the tools array exactly matches this category's tools
+        // tools 配列がこのカテゴリのツールと完全に一致するか（順序を無視した集合の等価性）を確認する。
         const categoryToolsSet = new Set(category.tools);
         const inputToolsSet = new Set(tools);
 
@@ -136,6 +158,8 @@ export function ToolSelector({
         initialCategory = matchingCategory.id;
       }
       // If no exact match found, keep default 'all'
+      // 完全一致が無ければ既定の 'all' のままにする。
+      // 【補足】そのため手書きで個別ツールを指定したエージェントを編集すると、初期表示は「全ツール」になる。
     }
 
     return {
@@ -151,6 +175,7 @@ export function ToolSelector({
     useState<string>(initialCategory);
 
   // Update selected category when initialCategory changes (when tools prop changes)
+  // initialCategory が変わったら（= props の tools が変わったら）選択中カテゴリも更新する。
   useEffect(() => {
     setSelectedCategory(initialCategory);
   }, [initialCategory]);
@@ -161,6 +186,7 @@ export function ToolSelector({
     category,
   }));
 
+  // 【補足】ハイライト（カーソル移動）時は下部の「選択されるツール」表示だけを更新し、確定（Enter）時に onSelect を呼ぶ。
   const handleHighlight = (selectedValue: string) => {
     setSelectedCategory(selectedValue);
   };
@@ -169,7 +195,7 @@ export function ToolSelector({
     const category = toolCategories.find((cat) => cat.id === selectedValue);
     if (category) {
       if (category.id === 'all') {
-        onSelect([]); // Empty array for 'all'
+        onSelect([]); // Empty array for 'all' （'all' は空配列で表す）
       } else {
         onSelect(category.tools);
       }
@@ -177,6 +203,7 @@ export function ToolSelector({
   };
 
   // Get the currently selected category for displaying tools
+  // ツール一覧の表示用に、現在選択中のカテゴリを取得する。
   const currentCategory = toolCategories.find(
     (cat) => cat.id === selectedCategory,
   );
@@ -199,7 +226,7 @@ export function ToolSelector({
         />
       </Box>
 
-      {/* Show help information or tools for selected category */}
+      {/* Show help information or tools for selected category （選択中カテゴリの説明、またはそのツール一覧を表示する） */}
       {currentCategory && (
         <Box flexDirection="column">
           {currentCategory.id === 'all' ? (
@@ -212,6 +239,7 @@ export function ToolSelector({
               <Box flexDirection="column" marginLeft={2}>
                 {(() => {
                   // Filter the already categorized tools to show only those in current category
+                  // 分類済みのツールを、現在のカテゴリに含まれるものだけに絞り込んで種別ごとに表示する。
                   const categoryReadTools = currentCategory.tools.filter(
                     (tool) => readTools.includes(tool),
                   );

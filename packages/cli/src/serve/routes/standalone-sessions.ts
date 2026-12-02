@@ -4,6 +4,19 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: 「スタンドアロンセッション」（特定のプロジェクト／ワークスペースに属さない
+// 単独の会話セッション）を操作する REST ルート群 `/standalone/...` を登録する。
+// - GET  /standalone/session-options        作成時に選べるオプション（モデル等）の取得
+// - POST /standalone/sessions               新規作成
+// - GET  /standalone/sessions               一覧（カーソル方式のページング）
+// - GET  /standalone/sessions/:id           1 件取得（作成中なら 202）
+// - POST /standalone/sessions/:id/load|resume  履歴の読み込み・再開
+// - POST /standalone/sessions/:id/repair-directory, PATCH .../metadata, GET .../export
+// - POST /standalone/sessions/archive|unarchive|delete  一括操作
+// ルートは入力検証と HTTP 応答の整形のみを行い、実処理は
+// packages/cli/src/serve/conversations/standalone-session-service.ts（StandaloneSessionService）に委譲する。
+// 登録元: packages/cli/src/serve/server.ts の registerStandaloneSessionRoutes(app, {...})。
+
 import { parseSessionStartupConfig } from '@qwen-code/acp-bridge/sessionStartupConfig';
 import {
   APPROVAL_MODES,
@@ -30,8 +43,14 @@ import {
 } from '../server/session-export.js';
 import { parseClientIdHeader, safeBody } from '../server/request-helpers.js';
 
+// 【補足】一覧 API の 1 ページあたりの最大件数。
 const MAX_PAGE_SIZE = 100;
 
+// 【補足】server.ts から注入される依存関係。
+// - mutate: 変更系ルートに付ける認可ミドルウェアの生成関数（packages/cli/src/serve/auth.ts の
+//   createMutationGate()）。`{ strict: true }` を指定すると、トークン未設定のデーモンでも
+//   信頼されないリクエストを 401 で拒否する。
+// - isWorkspaceTrusted: 信頼されていない場合は応答からワークフロー情報を伏せる判断に使う。
 export interface RegisterStandaloneSessionRoutesDeps {
   service: StandaloneSessionService;
   mutate: (options?: { strict?: boolean }) => RequestHandler;
@@ -39,6 +58,7 @@ export interface RegisterStandaloneSessionRoutesDeps {
   isWorkspaceTrusted: () => boolean;
 }
 
+// 【補足】入力検証エラーを 400 の統一形式（code / errorKind / retryable）で返す。
 function sendInvalidRequest(res: Response, message: string): void {
   res.status(400).json({
     error: message,
@@ -48,6 +68,8 @@ function sendInvalidRequest(res: Response, message: string): void {
   });
 }
 
+// 【補足】本文が JSON オブジェクトであることを確認して返す。本文なしは空オブジェクト扱い。
+// 不正なら 400 を送信済みにして undefined を返す（呼び出し側は undefined なら即 return する、という規約）。
 function objectBody(
   req: Request,
   res: Response,
@@ -72,6 +94,11 @@ function hasOnlyKeys(
   return Object.keys(body).every((key) => allowedKeys.has(key));
 }
 
+// 【補足】本文が許可されたキーだけで構成されていることを確認する（未知のフィールドは 400）。
+// タイプミスや未対応オプションを黙って無視せず、クライアントに明示的に知らせるための厳格な検証。
+// 生の req.body と safeBody() 後の値の両方で確認している。safeBody()（../server/request-helpers.ts）は
+// プロトタイプ汚染に使われる危険なキー（__proto__ など）を黙って除去するため、除去前の生の本文でも
+// 未知キーとして検出し拒否する目的と考えられる【推測】。
 function requireExactBody(
   req: Request,
   res: Response,
@@ -96,6 +123,9 @@ function requireExactBody(
   return body;
 }
 
+// 【補足】承認モード（ツール実行時にユーザー確認を求めるかどうかの方針）を検証する。
+// 戻り値の 3 状態: undefined = 未指定、null = 不正値、それ以外 = 有効な ApprovalMode。
+// null と undefined を意味的に使い分けるのは TypeScript でよく見るパターン（Java の Optional では表せない）。
 function parseApprovalMode(value: unknown): ApprovalMode | undefined | null {
   if (value === undefined) return undefined;
   return typeof value === 'string' &&
@@ -104,6 +134,11 @@ function parseApprovalMode(value: unknown): ApprovalMode | undefined | null {
     : null;
 }
 
+// 【補足】load / resume 用のオプションを検証する。
+// - historyPageSize: 返す履歴の件数（1〜SESSION_TRANSCRIPT_MAX_LIMIT）
+// - liveReplayMode / compactedReplayMode: 再生する履歴を全文（full）か要約（summary）にするか
+// - hideInheritedHistory: 引き継いだ（フォーク元などの）履歴を隠すか
+// - clientId: X-Qwen-Client-Id ヘッダー（不正なら parseClientIdHeader が 400 を送って null を返す）
 function parseRestoreOptions(
   req: Request,
   res: Response,
@@ -177,6 +212,7 @@ function parseRestoreOptions(
   };
 }
 
+// 【補足】一括操作用の sessionIds（1〜100 件の文字列配列）を検証する。
 function parseBatchSessionIds(
   req: Request,
   res: Response,
@@ -199,6 +235,8 @@ function parseBatchSessionIds(
   return sessionIds;
 }
 
+// 【補足】一覧取得のクエリ（cursor / size / archiveState / sortBy）を検証する。
+// 併せて、クライアントが切断したら一覧処理を中断できるよう AbortSignal を作って返す。
 function parseListOptions(
   req: Request,
   res: Response,
@@ -261,6 +299,7 @@ function parseListOptions(
     sendInvalidRequest(res, '`archiveState` must be `active` or `archived`.');
     return undefined;
   }
+  // 【補足】writableFinished が false のまま close した＝応答を送り切る前に接続が切れた、という判定。
   const controller = new AbortController();
   const abort = () => controller.abort();
   req.once('aborted', abort);
@@ -280,6 +319,8 @@ export function registerStandaloneSessionRoutes(
   app: Application,
   deps: RegisterStandaloneSessionRoutesDeps,
 ): void {
+  // 【補足】各ルートの共通ラッパー。operation で投げられた例外を sendBridgeError() で HTTP エラーに変換する
+  // （ルート名とセッション ID をログ・応答の文脈として渡す）。
   const handle = async (
     route: string,
     req: Request,
@@ -351,6 +392,10 @@ export function registerStandaloneSessionRoutes(
           : {}),
         ...(approvalMode !== undefined ? { approvalMode } : {}),
       };
+      // 【補足】作成処理中にクライアントが切断した場合の後始末。作成されたセッションにはこのクライアントが
+      // 接続（attach）された状態になっているので、応答を受け取れなかったクライアントを detach する
+      // （service.cleanupDisconnectedCreate()）。失敗時は 1 回だけ再試行し、`??=` で同時に複数回
+      // 走らないようにする（Promise を共有）。失敗したら cleanup を undefined に戻して次回再試行できるようにする。
       let disconnected = req.aborted;
       let responseSession: CreatedStandaloneSession | undefined;
       let cleanup: Promise<void> | undefined;
@@ -421,10 +466,15 @@ export function registerStandaloneSessionRoutes(
   app.get('/standalone/sessions/:id', (req, res) =>
     handle('GET /standalone/sessions/:id', req, res, async () => {
       const result = await deps.service.get(req.params['id'] ?? '');
+      // 【補足】まだ作成中（{ state: 'creating' }）なら 202 Accepted、作成済みなら 200 を返す。
       res.status('state' in result ? 202 : 200).json(result);
     }),
   );
 
+  // 【補足】load と resume は同じ検証・後始末の流れなので、ループで 2 ルートを登録する。
+  // `deps.service[action](...)` はメソッド名を変数で指定した呼び出し（ブラケット記法）。
+  // 作成時と同様に、切断されたら復元で attach したクライアントを detach する。
+  // 応答では SDK 向けにスキル詳細を省き、信頼されていないワークスペースならワークフロー情報も伏せる。
   for (const action of ['load', 'resume'] as const) {
     app.post(
       `/standalone/sessions/:id/${action}`,
@@ -549,6 +599,7 @@ export function registerStandaloneSessionRoutes(
         format,
       );
       res.set('Content-Type', exported.mimeType);
+      // 【補足】Content-Disposition: attachment でブラウザにファイルとしてダウンロードさせる。
       res.set(
         'Content-Disposition',
         `attachment; filename="${exported.filename}"`,
@@ -557,6 +608,7 @@ export function registerStandaloneSessionRoutes(
     }),
   );
 
+  // 【補足】一括操作（アーカイブ / アーカイブ解除 / 削除）の 3 ルートを同じ形で登録する。
   const registerBatch = (action: 'archive' | 'unarchive' | 'delete'): void => {
     app.post(
       `/standalone/sessions/${action}`,

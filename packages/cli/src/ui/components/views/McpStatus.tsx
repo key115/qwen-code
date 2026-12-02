@@ -4,6 +4,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: /mcp コマンドの結果（履歴アイテム type 'mcp_status'）として、
+// 設定済み MCP（Model Context Protocol）サーバーの接続状態・提供ツール・プロンプト・OAuth 認証状態を描画する。
+// - components/HistoryItemDisplay.tsx から、履歴アイテムの内容に加えて serverStatus 関数
+//   （core の getMCPServerStatus、現在の接続状態をその場で問い合わせる）を受け取る。
+// - showDescriptions / showSchema は `/mcp desc` や `/mcp schema` などのサブコマンド、showTips はヒント表示の有無に対応する。
+// - 拡張機能由来でブロックされたサーバー（blockedServers）も「Blocked」として列挙する。
 import type { MCPServerConfig } from '@qwen-code/qwen-code-core/config/mcp-server-config.js';
 import { MCPServerStatus } from '@qwen-code/qwen-code-core/tools/mcp-status.js';
 import { Box, Text } from 'ink';
@@ -45,6 +51,8 @@ export const McpStatus: React.FC<McpStatusProps> = ({
 }) => {
   const serverNames = Object.keys(servers);
 
+  // 【補足】設定済みサーバーもブロック済みサーバーも 1 つもなければ「未設定」とだけ表示して終わる。
+
   if (serverNames.length === 0 && blockedServers.length === 0) {
     return (
       <Box flexDirection="column">
@@ -81,6 +89,8 @@ export const McpStatus: React.FC<McpStatusProps> = ({
         const serverPrompts = prompts.filter(
           (prompt) => prompt.serverName === serverName,
         );
+        // 【補足】切断中（DISCONNECTED）でも過去に取得したツール/プロンプトがキャッシュされていれば
+        // 利用可能とみなし、表示上は CONNECTED（Ready）扱いにする。
         const originalStatus = serverStatus(serverName);
         const hasCachedItems =
           serverTools.length > 0 || serverPrompts.length > 0;
@@ -119,6 +129,7 @@ export const McpStatus: React.FC<McpStatusProps> = ({
           })}`;
         }
 
+        // 【補足】ツール数・プロンプト数を単数形/複数形を使い分けた翻訳文字列にして parts に集める（例: "3 tools, 1 prompt"）。
         const toolCount = serverTools.length;
         const promptCount = serverPrompts.length;
         const parts = [];
@@ -137,6 +148,7 @@ export const McpStatus: React.FC<McpStatusProps> = ({
           );
         }
 
+        // 【補足】OAuth 認証状態に応じた注記ノード。authenticated / expired / unauthenticated 以外（OAuth 非対応など）は何も表示しない。
         const serverAuthStatus = authStatus[serverName];
         let authStatusNode: React.ReactNode = null;
         if (serverAuthStatus === 'authenticated') {
@@ -187,6 +199,8 @@ export const McpStatus: React.FC<McpStatusProps> = ({
               <Box flexDirection="column" marginLeft={2}>
                 <Text color={theme.text.primary}>{t('Tools:')}</Text>
                 {serverTools.map((tool) => {
+                  // 【補足】showSchema 時はツールの入力パラメータ JSON Schema を整形（インデント 2）して表示する。
+                  // parametersJsonSchema を優先し、なければ parameters を使う。
                   const schemaContent =
                     showSchema &&
                     tool.schema &&

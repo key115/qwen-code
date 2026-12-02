@@ -4,6 +4,10 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: 隠しサブコマンド `qwen channel managed-wecom <name>` の定義。
+// WeCom（企業微信、中国の業務チャット）用アダプター（@qwen-code/channel-wecom）の生成方法を
+// managed-channel-command.ts の createManagedChannelCommand() に渡すだけの薄いファイル。
+// commands/channel.ts でサブコマンドとして登録される。
 import {
   ManagedWecomAdapter,
   createManagedWecomDeps,
