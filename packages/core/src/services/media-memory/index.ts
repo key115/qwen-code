@@ -18,10 +18,12 @@
  * 公開するのはリコールの利用者が必要とするレコード型だけ。
  *
  * 【補足】このファイルの役割: media-memory モジュールのバレル（再エクスポート専用ファイル）。
- * 外部（packages/core/src/omni/*.ts、config/config.ts、core/client.ts など）はここから import する。
+ * 外部のうち packages/core/src/omni/ 配下（memory-recall.ts、memory-side-query.ts、
+ * recall-media-memory-tool.ts、policy/orchestrator.ts など）は主にここから import する。
+ * ただし config/config.ts（config.js / registry.js）や omni/gc.ts（store.js など）は個別モジュールを直接 import している。
  * `type` 付きの export は型のみの再エクスポートで、実行時には消える（verbatimModuleSyntax 対応）。
  * 内訳: service.ts（収集・書き込み）、registry.ts（セッション内のメディアハンドル管理）、
- * recall.ts（読み出し）、config.ts（設定の正規化）、types.ts（レコード型）。store.ts は非公開。
+ * recall.ts（読み出し）、config.ts（設定の正規化）、types.ts（レコード型）。store.ts はここから再エクスポートしない。
  */
 
 export {

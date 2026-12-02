@@ -1686,7 +1686,7 @@ function assertValidWorktreeSessionMarkerOwner(sessionId: string): void {
 /** Strict daemon-only marker read that never collapses corruption into absence. （破損を「無い」に畳み込まない、daemon 専用の厳密なマーカー読み取り） */
 // 【補足】手順: 1) lstat で種別・リンク数・サイズを確認、2) O_NOFOLLOW|O_NONBLOCK で open し inode が同じか確認、
 // 3) 上限+1 バイトまで読み、4) 読後に再度 fstat/lstat して途中で差し替えられていないか確認、
-// 5) 前後空白なし・非空・上限以内のセッション ID なら valid。ENOENT は最初の lstat 前なら missing、後なら invalid。
+// 5) 前後空白なし・非空・上限以内のセッション ID なら valid。ENOENT は最初の lstat で起きたら missing、それより後なら invalid。
 export async function readWorktreeSessionMarkerStrict(
   worktreePath: string,
 ): Promise<StrictWorktreeSessionMarker> {
@@ -2131,7 +2131,7 @@ export type WorktreeSessionMarkerOutcome =
  *
  * 日本語
  * 3 通りの結果すべてを報告する寛容なマーカー読み取り。結果を畳み込む版は {@link readWorktreeSessionMarker} を参照。
- * 【補足】呼び出し元: packages/core/src/tools/exit-worktree.ts の削除ガードなど【推測】。
+ * 【補足】呼び出し元: packages/core/src/tools/exit-worktree.ts の削除ガード。
  */
 export async function readWorktreeSessionMarkerOutcome(
   worktreePath: string,
@@ -2323,7 +2323,8 @@ export interface WorktreeInfo {
   createdAt: number;
 }
 
-// 【補足】setupWorktrees() に渡すセッション単位の設定（Arena で複数モデル分のワークツリーをまとめて作る用途）【推測】。
+// 【補足】setupWorktrees() に渡すセッション単位の設定。packages/core/src/agents/arena/ArenaManager.ts の
+// setupWorktrees() が、Arena で複数モデル分のワークツリーをまとめて作るときに組み立てる。
 export interface WorktreeSetupConfig {
   /** Session identifier （セッション識別子） */
   sessionId: string;
@@ -3664,7 +3665,7 @@ export class GitWorktreeService {
         //    only the agent's changes, excluding the pre-existing dirty state.
         // 2. 開始時の状態全体（コミット済み + ダーティ + 未追跡）を記録するベースラインコミットを作る。
         //    これにより後で、元からあったダーティな状態を除いたエージェントの変更だけを diff できる。
-        //    【補足】--no-verify で pre-commit フックを実行しない（ユーザーのフックに邪魔されないため）。
+        //    【補足】--no-verify で pre-commit / commit-msg フックを実行しない（ユーザーのフックに邪魔されないため【推測】）。
         const { simpleGit } = await loadSimpleGit();
         const wtGit = simpleGit(worktree.path).env(gitEnv());
         try {
@@ -4648,7 +4649,7 @@ export class GitWorktreeService {
       // 下のエラー分類の正規表現が一致するよう、git の stderr を英語に強制する。これが無いと英語以外のロケールの
       // ユーザーは、origin が無いといった既知のケースでも汎用の「PR が存在しないかも」分岐に落ちてしまう。
       // git 本体の動作はメッセージ文字列以外 LANG/LC_ALL の影響を受けない。
-      // 【補足】実際のロケール指定は gitRemoteEnv()（utils/git-branches.ts）側で行っている【推測】。
+      // 【補足】実際のロケール指定は gitRemoteEnv() → gitEnv()（utils/git-branches.ts）が LC_ALL=C / LANG=C を設定して行う。
       await execFileAsync(
         'git',
         ['fetch', '--end-of-options', 'origin', refspec],
@@ -4747,6 +4748,8 @@ export class GitWorktreeService {
    *   起動時の掃除は {@link AGENT_WORKTREE_SLUG_PATTERN} に一致するものを自動削除するので、ユーザーが付けた
    *   `agent-1234567` は 30 日後に中の作業ごと黙って削除されてしまう。
    * 【補足】`pr-<数字>` の形も PR 由来のワークツリー用に予約されており、allowPrBackedShape が true のときだけ許可される。
+   * 【注意: 実装との差異】英語コメントは「末尾のドットも不可」とするが、実装が拒否するのは `..` を含むもの・
+   * 先頭が `.` または `-` のものだけで、末尾ドット（例: `foo.`）は拒否していない。
    */
   static validateUserWorktreeSlug(
     slug: string,
@@ -4820,9 +4823,11 @@ export class GitWorktreeService {
    * チームメイトの push など）、ブランチを黙ってリセットせず、明確なエラーで失敗する。以前の `-B` 形式では
    * そのブランチ固有のコミットが失われていた — レビュー #4073 参照。
    *
-   * 【補足】大まかな流れ: スラッグ検証 → 既存パス/ブランチの確認 → `git worktree add` → exclude ルール・hooks 設定・
-   * シンボリックリンク作成 → （carryDirtyState なら）元チェックアウトのダーティ状態を持ち越し。
-   * 途中で失敗した場合は、この呼び出しで作ったものだけを巻き戻す（gitAddStarted などのフラグで追跡）。
+   * 【補足】大まかな流れ: スラッグ検証 → 既存パス/ブランチの確認 → worktree.root の封じ込め検証 →
+   * exclude ルール追加 → `git worktree add` → hooks 設定・シンボリックリンク作成 →
+   * （carryDirtyState なら）元チェックアウトのダーティ状態を持ち越し。
+   * 途中で失敗した場合は、この呼び出しで作ったものだけを巻き戻す（gitAddStarted / checkoutCreatedByThisCall /
+   * customExcludeRuleAdded のフラグで追跡）。
    */
   async createUserWorktree(
     slug: string,
@@ -6570,7 +6575,8 @@ export class GitWorktreeService {
    * `forceDeleteBranch: true` で回避できる — 呼び出し側はブランチに価値あるものが無いことを確認済みでなければならない。
    *
    * 【補足】主な呼び出し元: packages/core/src/services/worktreeCleanup.ts（起動時の掃除）、
-   * packages/core/src/tools/exit-worktree.ts、daemon の reaper（packages/cli/src/serve/server/worktree-retention.ts）。
+   * packages/core/src/tools/exit-worktree.ts、daemon の孤児 reaper（packages/cli/src/serve/server/worktree-orphan-cleanup.ts）、
+   * packages/cli/src/serve/routes/session.ts のロールバック/削除処理。
    * 戻り値の branchPreserved / branchSkipped / deletedBranch / keptBranch で、ブランチがどう扱われたかを呼び出し側に伝える。
    */
   async removeUserWorktree(
@@ -6834,7 +6840,7 @@ export class GitWorktreeService {
    * 呼び出し元: branch-worktree ルートの掃除と起動時のジャーナル復旧。どちらもジャーナルの `carriedPaths` と
    * `worktreeBranch !== ''` による所有権を渡す。
    *
-   * 【補足】検査は TOCTOU（検査と使用の間の競合）対策として 2 回ずつ行い、最後にパスの inode 同一性・マーカー所有者・
+   * 【補足】清浄性（isClean）と基点位置（atBase）の検査を 2 回ずつ行い（TOCTOU: 検査と使用の間の競合への対策【推測】）、最後にパスの inode 同一性・マーカー所有者・
    * チェックアウト位置を再確認してから `git worktree remove --force` する。
    */
   async removePreparedUserWorktree(
@@ -7091,7 +7097,8 @@ export class GitWorktreeService {
   }
 
   // 【補足】準備済みワークツリーが git に登録されているか（`worktree list --porcelain -z` で照合）。
-  // ジャーナル復旧時に、ワークツリーがまだ存在するかの判定に使われる【推測】。
+  // packages/cli/src/serve/branch-worktree-preparation.ts のジャーナル復旧処理が、ワークツリーの git 登録が
+  // まだ残っているかの判定に使う（false と確定した場合だけジャーナルを進める）。
   async isPreparedUserWorktreeRegistered(slug: string): Promise<boolean> {
     const expectedPath = path.resolve(this.getUserWorktreePath(slug));
     const output = await (

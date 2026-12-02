@@ -203,7 +203,7 @@ export function inboundConsumedBody(previous: SessionMessage): SessionMessage {
  * 引き渡し済みのメッセージは、それを読むターンが完了したかどうかに関わらず
  * 処理中の数から外れるので、失敗したターンが辺を塞ぎ続けることはない。
  *
- * 【補足】LLM が send_message を暴走的に繰り返すことへの安全弁。
+ * 【補足】【推測】モデル（LLM）がメッセージ送信を暴走的に繰り返すことへの安全弁。
  */
 export const MANAGED_SESSION_MESSAGE_RUNTIME_LIMITS = Object.freeze({
   maxInFlightPerRun: 8,

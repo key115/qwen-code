@@ -9987,6 +9987,13 @@ export const useLlmStream = (
   // person's words nor a turn the Goal asked for. A monitor update waiting
   // out its interval does not hold it, or a busy monitor would hold it for
   // as long as it runs.
+  //
+  // 日本語
+  // ─── Mod 自身のプロンプト（`$.prompt.submit`） ───────────────
+  // それぞれ、セッションがアイドルになったら、ユーザーのキュー済みプロンプトと今実行できる通知の後に、独立したターンとして
+  // 実行される。Goal がセッションのターンを所有している間は実行しない: Mod のプロンプトはユーザーの言葉でも、Goal が求めた
+  // ターンでもないため。間隔待ちのモニター更新はこれを止めない。止めると、忙しいモニターが動いている間ずっと止まってしまう。
+  // 【補足】subscribePrompts の戻り値（購読解除関数）をそのまま effect のクリーンアップとして返している。
   useEffect(
     () =>
       getInteractiveModSession(config)?.subscribePrompts(() =>
@@ -9997,6 +10004,8 @@ export const useLlmStream = (
   // A Goal lets go of the session's turns on its own schedule, after the
   // session is already idle (its verifier accepts, its last turn is
   // released), so the drain hears the Goal too.
+  // （Goal は、セッションが既にアイドルになった後で（検証器が受理し、最後のターンが解放されて）、自分の都合でセッションの
+  // ターンを手放す。そのため取り出し処理は Goal の変化も購読する。）
   useEffect(() => {
     try {
       return config.getGoalRuntime().subscribe(() => {
@@ -10005,9 +10014,12 @@ export const useLlmStream = (
       });
     } catch {
       // Goal persistence can be disabled for this session.
+      // （このセッションでは Goal の永続化が無効になっている場合がある。）
       return undefined;
     }
   }, [config, sessionStates.sessionId]);
+  // 【補足】Mod プロンプトの取り出し: Idle・送信中でない・すぐ送れる通知がない・ユーザーのキューや Goal の保留がない・
+  // Goal が厳密な許可を要求していない、のすべてを満たすときだけ 1 件取り出して UserQuery として送る。
   useEffect(() => {
     const mods = getInteractiveModSession(config);
     if (
@@ -10029,6 +10041,7 @@ export const useLlmStream = (
         return;
     } catch {
       // Goal runtime is optional during early initialization.
+      // （初期化の早い段階では Goal ランタイムが存在しないことがある。）
     }
     runOutsideAgentContext(() => {
       const prompt = mods.takeSubmittedPrompt();
@@ -10046,6 +10059,9 @@ export const useLlmStream = (
           // its own (the Mods failed to start, the prompt failed to
           // prepare) the prompt also waits for the next settle rather than
           // retrying at once, which would fail the same way in a loop.
+          // （別の送信がこのアイドルの瞬間を取った。プロンプトはそれが落ち着くのを待つ。ターンが自身の失敗（Mod の起動失敗、
+          // プロンプトの準備失敗）で開始できなかった場合も、すぐに再試行するのではなく次の確定を待つ。すぐ再試行すると
+          // 同じ失敗をループで繰り返すため。）
           onAdmissionFailed: () => mods.returnSubmittedPrompt(prompt),
         },
       ).catch((error) => {
@@ -10066,12 +10082,19 @@ export const useLlmStream = (
   // The queue state (`teammateQueueRef` / `teammateTrigger`) is declared
   // near the top of the hook so `handleCompletedTools` can drain it at
   // tool-round boundaries (#8172).
+  // （─── チームメイトメッセージの統合 ─────────────────────────
+  // キューの状態（`teammateQueueRef` / `teammateTrigger`）は、`handleCompletedTools` がツールラウンド境界で取り出せるよう、
+  // フックの先頭付近で宣言している（#8172）。）
 
   // Subscribe to TeamManager's leader message callback.
   // Track the bound manager so we can detach the callback
   // before a new manager replaces it (and on unmount) —
   // otherwise a stale TeamManager could keep pushing into
   // the active queue ref after team recreation/remount.
+  // （TeamManager のリーダー向けメッセージのコールバックを購読する。結び付けたマネージャーを追跡し、新しいマネージャーに
+  // 置き換わる前（およびアンマウント時）にコールバックを外せるようにする — そうしないと、チームの再作成/再マウント後も
+  // 古い TeamManager がアクティブなキューの ref に積み続けてしまう。
+  // 【補足】`import('...').TeamManager` は型だけを参照するインライン import 型（実行時の import は発生しない）。）
   useEffect(() => {
     let boundManager: import('@qwen-code/qwen-code-core').TeamManager | null =
       null;
@@ -10086,6 +10109,9 @@ export const useLlmStream = (
         // team's session. Only fires on a genuine manager swap; a React
         // remount re-binds the same manager (boundManager is null here)
         // and preserves the queue.
+        // （古いチームのチームメイトがキューに入れたが差し替え前に取り出されなかったメッセージを破棄する — それはもう存在しない
+        // チームのもので、新しいチームのセッションに送信してはならない。発火するのは本当にマネージャーが差し替わったときだけ。
+        // React の再マウントは同じマネージャーを結び直し（ここで boundManager は null）、キューを保持する。）
         teammateQueueRef.current.length = 0;
         // The queue clear only covers entries still queued. A batch
         // already drained into an in-flight tool-round submission lives
@@ -10093,6 +10119,9 @@ export const useLlmStream = (
         // makes its restore drop the batch and its settlement skip the
         // journal/debt, so it cannot resurface in the new team's session
         // either.
+        // （キューの消去でカバーできるのはまだキューにあるエントリだけ。既に送信中のツールラウンドへ取り出されたバッチは、その送信の
+        // 確定クロージャの中にある。世代を進めると、その restore はバッチを捨て、確定処理は配送記録/負債の記録を飛ばすので、
+        // 新しいチームのセッションに再浮上することもない。）
         teammateQueueGenerationRef.current += 1;
       }
       boundManager = manager;
@@ -10109,6 +10138,7 @@ export const useLlmStream = (
     config.onTeamManagerChange(handleManagerChange);
 
     // Catch manager that was set before this effect ran
+    // （この effect の実行前に設定されていたマネージャーも拾う）
     const current = config.getTeamManager();
     if (current) {
       handleManagerChange(current);
@@ -10129,6 +10159,9 @@ export const useLlmStream = (
   // synchronously, flipping isSubmittingQueryRef). Without this
   // guard the splice would drain the queue and submitQuery
   // would early-return, permanently losing those messages.
+  // （アイドル時に、チームメイトのメッセージを 1 バッチずつ取り出す。別の送信が進行中なら（例: このレンダーでは通知の effect が
+  // 勝って submitQuery を同期的に呼び、isSubmittingQueryRef を立てた）スキップする。このガードがないと、splice がキューを
+  // 取り出したのに submitQuery が早期 return し、それらのメッセージが永久に失われる。）
   useEffect(() => {
     if (
       streamingState === StreamingState.Idle &&
@@ -10136,6 +10169,8 @@ export const useLlmStream = (
       teammateQueueRef.current.length > 0
     ) {
       // React can flush this effect after restoring the teammate frame.
+      // （React は、チームメイトのフレームを復元した後でこの effect を反映することがある。【補足】そのため
+      // runOutsideAgentContext でエージェント文脈の外に出てから処理する。）
       runOutsideAgentContext(() => {
         const admission = claimSystemGoalTurn();
         if (!admission.ready) return;
@@ -10144,6 +10179,8 @@ export const useLlmStream = (
         // to the model; the USER bubble is suppressed for
         // SendMessageType.Teammate in prepareQueryForLlm) +
         // idempotent requeue/restore.
+        // （ツールラウンド境界と共有する取り出し手順: splice + 報告ごとに 1 行のコンパクトな `● …` 行（完全なエンベロープは
+        // モデルにだけ送る。prepareQueryForLlm では SendMessageType.Teammate の USER 吹き出しを抑止する）+ 冪等な再キュー/復元。）
         const { entries: batch, restore } = drainTeammateQueue();
         const modelText = batch.map((e) => e.modelText).join('\n\n');
         const display = batch.map((e) => e.display).join('; ');
@@ -10166,6 +10203,8 @@ export const useLlmStream = (
     goalQueuePendingCount,
   ]);
 
+  // 【補足】フックの戻り値。AppContainer.tsx がこれらを入力欄（submitQuery・cancelOngoingRequest・retryLastPrompt）、
+  // 表示（streamingState・pendingHistoryItems・thought・isReceivingContent）、承認モード切替などに配線する。
   return {
     streamingState,
     workflowKeywordActive,
@@ -10182,7 +10221,7 @@ export const useLlmStream = (
     activePtyId,
     streamingResponseLengthRef,
     isReceivingContent,
-    /** True once the user cancels the current turn; reset when one starts. */
+    /** True once the user cancels the current turn; reset when one starts. （ユーザーが現在のターンをキャンセルしたら true。ターン開始時にリセットされる。） */
     turnCancelledRef: turnCancelledRef as RefObject<boolean>,
   };
 };

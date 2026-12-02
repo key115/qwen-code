@@ -72,7 +72,7 @@ function invalid(): never {
   throw new ManagedSessionRecordError('Invalid Managed tool measurements.');
 }
 
-// 【補足】「閉じた」オブジェクト検証: プレーンオブジェクトで、キー集合が keys と完全一致することを要求する
+// 【補足】「閉じた」オブジェクト検証: null・配列でないオブジェクトで、キー集合が keys と完全一致することを要求する
 // （余計なキーも欠けたキーも許さない）。
 function closed(value: unknown, keys: string[]): Record<string, unknown> {
   if (!value || typeof value !== 'object' || Array.isArray(value)) invalid();
@@ -207,11 +207,11 @@ export function toolMeasurementCommitDigest(
 }
 
 // 【補足】モデルが出した関数呼び出し（functionCall）の引数と、実際にディスパッチされた入力を比較する。
-// 1. ファイル書き込み系でなければ判定不要（unknown）。
-// 2. tool.intent の batchId から元のモデルメッセージ（`message:<batchId>` イベント）を探し、本文を読む。
+// 1. ファイル計測が無い、または read 操作なら判定しない（unknown）。
+// 2. tool.intent の batchId から元のモデルメッセージ（`message:<batchId>` イベント）を探す（無ければ unknown）。
 // 3. メッセージ中の ordinal 番目の functionCall を取り出す。
-// 4. inputRef（managed-tool-input）から実際に送った toolName / input を読む。
-// 5. ツール名が一致し、引数が深い等価なら original、違えば modified。
+// 4. argsRef（kind が managed-tool-input でなければ unknown）から実際に送った toolName / input を読む。
+// 5. functionCall が見つからない・ツール名が異なるなら unknown。引数が深い等価なら original、異なれば modified。
 // 権限確認時のユーザー編集などで引数が変わったかどうかの記録に使われる【推測】。
 async function modelProposal(
   session: ManagedSession,

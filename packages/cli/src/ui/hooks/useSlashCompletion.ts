@@ -19,6 +19,19 @@ import {
   getCommandSourceBadge,
 } from '../../services/commandMetadata.js';
 
+// 【補足】このファイルの役割: 入力欄で `/` から始まるスラッシュコマンドを入力中に、
+// 補完候補（コマンド名・サブコマンド・引数）を計算する React フック useSlashCompletion を提供する。
+// - 呼び出し元: packages/cli/src/ui/hooks/useCommandCompletion.tsx（`@` ファイル補完などと
+//   切り替えて使う補完の総合フック）。InputPrompt.tsx がその結果を SuggestionsDisplay に表示する。
+// - 内部は小さなフックに分割されている:
+//   1. useCommandParser: 入力文字列を「確定したコマンドパス」と「入力途中の部分（partial）」に分解し、
+//      サブコマンドの階層を辿る。
+//   2. useCommandSuggestions: 引数補完（コマンド独自の completion 関数）か、コマンド名の
+//      あいまい検索（fzf ライブラリ）かを選んで候補を作る。
+//   3. useCompletionPositions: 補完で置き換える入力欄上の範囲（start/end）を計算する。
+//   4. usePerfectMatch: 入力がそのまま実行可能なコマンドに完全一致しているかを判定する。
+// - 候補の並び順は compareRankedCommandMatches（一致の強さ→優先度→名前/別名→最近の使用→…）で決まる。
+
 // Type alias for improved type safety based on actual fzf result structure
 //
 // 日本語
@@ -59,6 +72,9 @@ function logErrorSafely(error: unknown, context: string): void {
 }
 
 // Shared utility function for command matching logic
+// コマンド一致判定ロジックの共通補助関数
+// 【補足】コマンド名または別名（altNames）が大文字小文字を無視して完全一致すれば true。
+// `|| false` は altNames が undefined のとき `?.some` が undefined を返すのを boolean に揃えるため。
 function matchesCommand(cmd: SlashCommand, query: string): boolean {
   return (
     cmd.name.toLowerCase() === query.toLowerCase() ||
@@ -67,6 +83,14 @@ function matchesCommand(cmd: SlashCommand, query: string): boolean {
   );
 }
 
+// 【補足】useCommandParser の解析結果。
+// - hasTrailingSpace: 入力が空白で終わっている（＝直前の語は確定済み）
+// - commandPathParts: 確定済みのコマンドパス（例: "/memory add foo" → ["memory", "add"]）
+// - partial: 入力途中の最後の語（例: "foo"）
+// - currentLevel: 次に候補として出すコマンドの階層（サブコマンド一覧）
+// - leafCommand: パスを辿って見つかった最も深いコマンド
+// - exactMatchAsParent: partial がサブコマンドを持つコマンドに完全一致した場合のそのコマンド
+// - isArgumentCompletion: コマンドの引数を補完すべき状態か
 interface CommandParserResult {
   hasTrailingSpace: boolean;
   commandPathParts: string[];
@@ -77,6 +101,13 @@ interface CommandParserResult {
   isArgumentCompletion: boolean;
 }
 
+// 【補足】入力 query（先頭が `/`）を解析するフック。手順:
+// 1. 先頭の `/` を除いて空白で分割する。末尾が空白でなければ最後の語を partial とする。
+// 2. 確定済みの各語でコマンド階層を辿る。見つからなければ currentLevel を空にして打ち切る。
+//    MCP プロンプト（CommandKind.MCP_PROMPT）に達したら以降は引数なので辿るのをやめる。
+// 3. partial がサブコマンドを持つコマンドに完全一致すれば、その階層へ 1 段降りる
+//    （例: "/memory" と打っただけでサブコマンド候補を出す）。
+// 4. leafCommand に completion 関数があり、空白で終わっているか引数部分を入力中なら引数補完とする。
 function useCommandParser(
   query: string | null,
   slashCommands: readonly SlashCommand[],
@@ -163,6 +194,7 @@ function useCommandParser(
   }, [query, slashCommands]);
 }
 
+// 【補足】以下は各内部フックの戻り値の型。
 interface SuggestionsResult {
   suggestions: Suggestion[];
   isLoading: boolean;
@@ -177,6 +209,10 @@ interface PerfectMatchResult {
   isPerfectMatch: boolean;
 }
 
+// 【補足】一致の強さ（大きいほど強い）。`const enum` はコンパイル時に数値リテラルへ
+// インライン展開される TypeScript 固有の列挙型（実行時にオブジェクトが残らない）。
+// - EXACT: 完全一致 / PREFIX: 前方一致 / SEGMENT_PREFIX: `-` `_` `/` 空白の後の語の前方一致
+//   （例: "mod" が "set-model" の "model" 部分に一致）/ FUZZY: あいまい一致
 const enum CommandMatchStrength {
   FUZZY = 0,
   SEGMENT_PREFIX = 1,
@@ -184,6 +220,7 @@ const enum CommandMatchStrength {
   EXACT = 3,
 }
 
+// 【補足】並べ替え用に各候補へ付与する評価値の組。compareRankedCommandMatches で比較される。
 interface RankedCommandMatch {
   command: SlashCommand;
   matchStrength: CommandMatchStrength;
@@ -196,6 +233,8 @@ interface RankedCommandMatch {
   matchedAlias?: string;
 }
 
+// 【補足】最近使ったスラッシュコマンドの記録（名前・最終使用時刻・使用回数）。
+// InputPrompt.tsx や opentui/input-prompt-model.ts から渡され、候補順位の加点に使う。
 export type RecentSlashCommand = {
   name: string;
   usedAt: number;
@@ -204,12 +243,14 @@ export type RecentSlashCommand = {
 
 export type RecentSlashCommands = ReadonlyMap<string, RecentSlashCommand>;
 
+// 【補足】「最近使った」加点が 0 まで減衰する時間（10 分）。
 const RECENT_DECAY_MS = 10 * 60 * 1000;
 
 function getCompletionPriority(command: SlashCommand): number {
   return command.completionPriority ?? 0;
 }
 
+// 【補足】start 位置の直前が区切り文字（- _ / 空白）なら true（語の先頭とみなす）。
 function isSegmentBoundary(value: string, start: number): boolean {
   if (start <= 0) {
     return false;
@@ -252,6 +293,11 @@ function compareRankedCommandMatches(
   // Name match beats alias match — e.g. /re should prefer `resume` (name)
   // over `clear` via its `reset` alias, since users type the primary name
   // more often than obscure alternates.
+  // 名前での一致は別名での一致に勝つ — 例: /re では `reset` という別名経由の `clear` より
+  // `resume`（名前）を優先すべき。ユーザーはあまり知られていない別名より主たる名前を打つことが多いため。
+  // 【補足】比較の優先順位（`||` は左が 0（同点）のときだけ右を評価する）:
+  // 一致の強さ → completionPriority → 名前/別名 → 最近の使用 → fzf スコア → 一致開始位置（前ほど良い）
+  // → 文字列長（短いほど良い）→ 元の並び順。降順にしたい項目は right - left にしている。
   const leftIsName = left.matchedAlias === undefined ? 1 : 0;
   const rightIsName = right.matchedAlias === undefined ? 1 : 0;
   const nameVsAlias = rightIsName - leftIsName;
@@ -268,6 +314,7 @@ function compareRankedCommandMatches(
   );
 }
 
+// 【補足】最近の使用による加点 = 使用回数×10 ＋ 最終使用からの経過時間に応じて 10→0 に線形減衰する値。
 function getRecentScore(
   command: SlashCommand,
   recentCommands?: RecentSlashCommands,
@@ -282,6 +329,7 @@ function getRecentScore(
   return recent.count * 10 + 10 * Math.max(0, 1 - ageMs / RECENT_DECAY_MS);
 }
 
+// 【補足】一致した文字列がコマンドの別名なら、その別名を返す（名前で一致した場合は undefined）。
 function getMatchedAlias(
   command: SlashCommand,
   matchedValue: string,
@@ -291,6 +339,7 @@ function getMatchedAlias(
   );
 }
 
+// 【補足】コマンドと一致結果から、並べ替え用の RankedCommandMatch を組み立てる。
 function createRankedCommandMatch(
   command: SlashCommand,
   matchedValue: string,
@@ -312,6 +361,8 @@ function createRankedCommandMatch(
   };
 }
 
+// 【補足】SlashCommand を UI 表示用の Suggestion に変換する。includeAliases が true
+// （partial が空で一覧表示する場合）なら表示名に別名も含める。
 function toCommandSuggestion(
   command: SlashCommand,
   matchedAlias?: string,
@@ -333,6 +384,9 @@ function toCommandSuggestion(
   };
 }
 
+// 【補足】候補リストを非同期に計算するフック。parserResult が変わるたびに useEffect が走り、
+// 前回の処理は AbortController で中断扱いにする（signal.aborted を見て古い結果で state を
+// 上書きしない）。Java の Future.cancel に近いが、こちらは協調的なキャンセル（処理側がフラグを確認する）。
 function useCommandSuggestions(
   parserResult: CommandParserResult,
   commandContext: CommandContext,
@@ -354,6 +408,12 @@ function useCommandSuggestions(
   // out of the effect deps below: re-running this effect replaces the
   // suggestions array, which snaps the user's menu selection back to the
   // first item (#9494). Same historyRef pattern as slashCommandProcessor.
+  // コンテキストは非同期の引数補完コールバックでしか使われない。ref 経由で読むことで、
+  // 無関係なコンテキストの変化（応答のストリーミング中にセッション統計や保留中項目の更新が
+  // commandContext を作り直す）を下の effect の依存から外せる: この effect が再実行されると
+  // 候補配列が置き換わり、ユーザーのメニュー選択が先頭項目に戻ってしまう（#9494）。
+  // slashCommandProcessor の historyRef と同じパターン。
+  // 【補足】useLayoutEffect は描画確定前に同期実行されるので、ref は常に最新に保たれる。
   const commandContextRef = useRef(commandContext);
   useLayoutEffect(() => {
     commandContextRef.current = commandContext;
@@ -371,6 +431,8 @@ function useCommandSuggestions(
       currentLevel,
     } = parserResult;
 
+    // 【補足】引数補完: コマンド定義の completion(context, argString) を呼び、返った文字列や
+    // CommandCompletionItem を Suggestion に変換する。invocation にはこれまでの入力を渡す。
     if (isArgumentCompletion) {
       const fetchAndSetSuggestions = async () => {
         if (signal.aborted) return;
@@ -432,6 +494,8 @@ function useCommandSuggestions(
 
         if (partial === '') {
           // If no partial query, recently used commands should be the most prominent.
+          // 部分入力がない場合は、最近使ったコマンドを最も目立たせる。
+          // 【補足】説明（description）のないコマンドや hidden のコマンドは候補に出さない。
           rankedSuggestions = commandsToSearch
             .flatMap((cmd, index) => {
               if (!cmd.description || cmd.hidden) {
@@ -463,6 +527,8 @@ function useCommandSuggestions(
           const fzfInstance = getFzfForCommands(commandsToSearch);
           if (fzfInstance) {
             try {
+              // 【補足】fzf は名前と別名を別々の項目として検索するので、同じコマンドが複数回
+              // ヒットしうる。commandMap で元のコマンドに戻し、コマンドごとに最良の一致だけを残す。
               const fzfResults = await fzfInstance.fzf.find(partial);
               if (signal.aborted) return;
               const commandOrder = new Map<SlashCommand, number>();
@@ -500,6 +566,7 @@ function useCommandSuggestions(
                 'Fuzzy search - falling back to prefix matching',
               );
               // Fallback to prefix-based filtering
+              // 前方一致による絞り込みにフォールバックする
               rankedSuggestions = getPrefixSuggestions(
                 commandsToSearch,
                 partial,
@@ -532,6 +599,8 @@ function useCommandSuggestions(
         if (!signal.aborted) {
           // Ultimate fallback: show no suggestions rather than confusing the user
           // with all available commands when their query clearly doesn't match anything
+          // 最終的なフォールバック: クエリが明らかに何にも一致しないときに利用可能な全コマンドを
+          // 出してユーザーを混乱させるより、候補を何も出さない。
           setSuggestions([]);
         }
       });
@@ -543,11 +612,16 @@ function useCommandSuggestions(
     // commandContext is deliberately absent: it is read through
     // commandContextRef so context-identity churn alone never re-runs the
     // search and rebuilds the suggestions array (#9494).
+    // commandContext は意図的に依存配列にない: commandContextRef 経由で読むので、
+    // コンテキストの同一性が変わっただけで検索が再実行され候補配列が作り直されることはない（#9494）。
   }, [parserResult, getFzfForCommands, getPrefixSuggestions, recentCommands]);
 
   return { suggestions, isLoading };
 }
 
+// 【補足】引数補完の結果 1 件を Suggestion に変換する。文字列ならそのまま、オブジェクトで
+// value が空なら null（呼び出し側で型ガード付き filter により除外）。isDirectory は
+// 定義されているときだけ `...(cond && {...})` の条件付きスプレッドで追加する。
 function toSuggestion(item: string | CommandCompletionItem): Suggestion | null {
   if (typeof item === 'string') {
     return { label: item, value: item };
@@ -563,6 +637,9 @@ function toSuggestion(item: string | CommandCompletionItem): Suggestion | null {
   };
 }
 
+// 【補足】候補を確定したときに入力欄のどの範囲を置き換えるかを計算する。
+// 例: "/mem" → start=1,end=4（"mem" を置換）、"/memory " → 末尾に追記（start=end=長さ）。
+// クエリがなければ -1。
 function useCompletionPositions(
   query: string | null,
   parserResult: CommandParserResult,
@@ -596,6 +673,10 @@ function useCompletionPositions(
   }, [query, parserResult]);
 }
 
+// 【補足】入力がそのまま実行できるコマンド（action を持つ）に完全一致しているかを判定する。
+// 結果は useCommandCompletion 経由で呼び出し側に渡る。なお基準コミットの InputPrompt.tsx は、
+// `/` で始まる入力の Enter 判定には parseSlashCommand() による独自判定（isLiveSlashCommand）を使い、
+// この値は `/` 以外の補完でのみ参照している。
 function usePerfectMatch(
   parserResult: CommandParserResult,
 ): PerfectMatchResult {
@@ -624,6 +705,8 @@ function usePerfectMatch(
   }, [parserResult]);
 }
 
+// 【補足】フックの引数。enabled が false の間は何もしない（外部 state をクリアする）。
+// 候補・読み込み中・完全一致の結果は、呼び出し側（useCommandCompletion）の setter 経由で返す。
 export interface UseSlashCompletionProps {
   enabled: boolean;
   query: string | null;
@@ -657,6 +740,8 @@ export function useSlashCompletion(props: UseSlashCompletionProps): {
   //
   // 日本語
   // AsyncFzf インスタンスの簡易キャッシュ。WeakMap が自動で後片付けする。
+  // 【補足】WeakMap はキー（コマンド配列）への参照が他に無くなるとエントリが GC で消える。
+  // コマンド一覧が再読み込みされて新しい配列になれば、古いキャッシュは自然に解放される。
   const fzfInstanceCache = useMemo(
     () => new WeakMap<readonly SlashCommand[], FzfCommandCacheEntry>(),
     [],
@@ -682,6 +767,9 @@ export function useSlashCompletion(props: UseSlashCompletionProps): {
       }
 
       // Create new fzf instance
+      // 新しい fzf インスタンスを作成する
+      // 【補足】検索対象は説明があり hidden でないコマンドの名前と別名。commandMap で
+      // 一致した文字列から元のコマンドを引けるようにする。
       const commandItems: string[] = [];
       const commandMap = new Map<string, SlashCommand>();
 
@@ -707,7 +795,7 @@ export function useSlashCompletion(props: UseSlashCompletionProps): {
         const instance: FzfCommandCacheEntry = {
           fzf: new AsyncFzf(commandItems, {
             fuzzy: 'v2',
-            casing: 'case-insensitive', // Explicitly enforce case-insensitivity
+            casing: 'case-insensitive', // Explicitly enforce case-insensitivity （大文字小文字を区別しないことを明示する）
           }),
           commandMap,
         };

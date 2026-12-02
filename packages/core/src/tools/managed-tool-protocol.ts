@@ -15,6 +15,23 @@ import type {
   ToolLocation,
 } from './tools.js';
 
+// 【補足】このファイルの役割: Managed Runtime（ツール実行を別プロセス/ワーカーで行う仕組み）で、
+// 親プロセス（Harness/Gateway）とワーカーの間でやり取りするツール呼び出しデータの「プロトコル層」。
+// 主な内容:
+//   - 型定義: 呼び出しの身元（ManagedToolCallIdentity）、準備済み呼び出しの参照、ツール記述子、
+//     prepare 応答、確認ダイアログ情報など。
+//   - canonicalJson()/managedToolDigest(): キーをソートした正規化 JSON と、その SHA-256 ダイジェスト。
+//     「準備時と同じ引数・同じツール構成で実行されるか」を照合するために使う。
+//   - parse 系関数: 外部から届いた unknown 値を厳格に検証して型付きの値に変換する（不正なら
+//     ManagedToolProtocolError）。
+// 主な利用元: ./managed-tool-runtime.ts（ワーカー側の状態機械）、
+// packages/cli/src/serve/managed-runtime-provider-protocol.ts（受信メッセージの解析）、
+// packages/core/src/managed-runtime/managed-runtime-outcomes.ts と
+// packages/cli/src/serve/managed-runtime-session-worker.ts（結果パーツ・失敗メッセージ）。
+
+// 【補足】定数: 正規化 JSON の既定サイズ上限（256 KiB）と入れ子の深さ上限、セッション ID（UUID）と
+// ダイジェスト（SHA-256 の 16 進 64 文字）の形式、身元情報として許可するキー一覧。
+// `as const` により IDENTITY_KEYS は読み取り専用のタプル型（各要素がリテラル型）になる。
 const MAX_JSON_BYTES = 256 * 1024;
 const MAX_JSON_DEPTH = 64;
 const SESSION_ID_PATTERN =
@@ -28,6 +45,9 @@ const IDENTITY_KEYS = [
   'policyRevision',
 ] as const;
 
+// 【補足】ツール呼び出しの身元情報。どのセッション・どのプロンプト・どの呼び出し（callId）か、
+// どのツール構成（capabilityDigest = ツール記述子一覧の SHA-256）とどの権限ポリシー版（policyRevision）
+// を前提にしているかを表す。ワーカーは現在の値と照合し、食い違えば要求を拒否する。
 export interface ManagedToolCallIdentity {
   readonly sessionId: string;
   readonly promptId: string;
@@ -36,21 +56,29 @@ export interface ManagedToolCallIdentity {
   readonly policyRevision: string;
 }
 
+// 【補足】prepare 済みの呼び出しを指す参照。身元情報に加え、ワーカーが振った invocationId と、
+// 準備時の引数の SHA-256（argsDigest）を持つ。以降の確認・実行はこの参照で対象を特定する。
 export interface ManagedToolInvocationReference
   extends ManagedToolCallIdentity {
   readonly invocationId: string;
   readonly argsDigest: string;
 }
 
+// 【補足】ユーザーが確認ダイアログで内容を修正した場合（編集内容の手直し等）に、
+// 元の呼び出し参照（source）と修正後の内容（newContent）を伝えるためのデータ。
 export interface ManagedToolContentModification {
   readonly source: ManagedToolInvocationReference;
   readonly newContent: string;
 }
 
+// 【補足】モデルが受け付ける入力モダリティ（画像・PDF・音声・動画）の情報。ツールが結果に
+// メディアを含めてよいかの判断に使う。
 export interface ManagedToolMediaContext {
   readonly inputModalities: Readonly<InputModalities>;
 }
 
+// 【補足】ワーカーが提供するツール 1 件の記述子（manifest に並ぶ）。名前・表示名・種類・説明・
+// 関数宣言スキーマ（LLM に渡す function declaration）と、出力形式や遅延読み込み、MCP 由来かどうか等の属性。
 export interface ManagedToolDescriptor {
   readonly name: string;
   readonly displayName: string;
@@ -70,6 +98,9 @@ export interface ManagedToolDescriptor {
   readonly mcpToolName?: string;
 }
 
+// 【補足】prepare（引数検証とインボケーション生成）の応答。参照情報に加え、検証済み引数、
+// 説明文、影響するファイル位置、既定の権限判定、ユーザー操作が必要か、ツール使用 ID を返す。
+// 親プロセスはこれを基に権限判断や確認ダイアログ表示を行う。
 export interface ManagedToolPrepareResponse
   extends ManagedToolInvocationReference {
   readonly params: Record<string, unknown>;
@@ -80,11 +111,17 @@ export interface ManagedToolPrepareResponse
   readonly toolUseId: string;
 }
 
+// 【補足】確認ダイアログ情報のうち、ワークスペース側（ワーカー）が扱う種類だけを抜き出した型。
+// Extract<U, X> はユニオン型 U から X に代入可能なメンバーだけを取り出す組み込みの型関数。
+// 'plan' や 'ask_user_question' は Gateway（親プロセス）側の責務なので含めない。
 type WorkspaceConfirmation = Extract<
   ToolCallConfirmationDetails,
   { type: 'edit' | 'exec' | 'mcp' | 'info' }
 >;
 
+// 【補足】プロセス間で送れる形の確認ダイアログ情報。各種類から関数（onConfirm コールバック）を
+// Omit で取り除いたユニオン型。`{ [T in ...]: ... }[...]` はマップ型を作ってからインデックスで
+// 値のユニオンを取り出す TypeScript の定番テクニック（種類ごとに Omit を分配させるため）。
 export type ManagedToolConfirmationDetails = {
   [T in WorkspaceConfirmation['type']]: Omit<
     Extract<WorkspaceConfirmation, { type: T }>,
@@ -92,6 +129,8 @@ export type ManagedToolConfirmationDetails = {
   >;
 }[WorkspaceConfirmation['type']];
 
+// 【補足】プロトコル違反（不正・過大・想定外の形のデータ）を表す例外。code は呼び出し元が
+// エラー種別を機械的に判定するための固定文字列。
 export class ManagedToolProtocolError extends Error {
   readonly code = 'managed_tool_invalid_request';
 
@@ -101,6 +140,16 @@ export class ManagedToolProtocolError extends Error {
   }
 }
 
+// 【補足】値を「正規化 JSON（canonical JSON）」文字列に変換する。同じ内容なら常に同じ文字列になるので、
+// ダイジェスト比較の基礎として使える。JSON.stringify と違い、次をすべて厳格に検査する:
+//   - バイト数が maxBytes を超えない（書き出しながら累計を数え、超えた時点で例外）。深さは 64 まで。
+//   - 循環参照（ancestors で現在の祖先を追跡）を拒否。
+//   - プレーンオブジェクト（プロトタイプが Object.prototype か null）と配列以外のオブジェクト
+//     （Date、Map、クラスインスタンス等）を拒否。
+//   - シンボルキー、列挙不可プロパティ、getter/setter（value を持たない記述子）を拒否。
+//   - 配列は欠番（疎な配列）や余分なプロパティを持たないこと。
+//   - 数値は有限であること（NaN/Infinity 不可）。undefined・関数・bigint なども拒否。
+// オブジェクトのキーはソートして出力する（キー順の違いでダイジェストが変わらないように）。
 function canonicalJson(value: unknown, maxBytes = MAX_JSON_BYTES): string {
   if (!Number.isSafeInteger(maxBytes) || maxBytes <= 0) {
     throw new ManagedToolProtocolError('Invalid Managed Tool JSON size limit.');
@@ -117,6 +166,8 @@ function canonicalJson(value: unknown, maxBytes = MAX_JSON_BYTES): string {
     }
     chunks.push(chunk);
   };
+  // 【補足】巨大な文字列を JSON.stringify する前に、生のバイト数で上限超過を先に検出する
+  // （超過が確定している文字列のエスケープ処理にメモリと時間を使わないため）。
   const appendString = (text: string) => {
     if (Buffer.byteLength(text, 'utf8') > maxBytes - bytes) {
       throw new ManagedToolProtocolError(
@@ -201,6 +252,9 @@ function canonicalJson(value: unknown, maxBytes = MAX_JSON_BYTES): string {
   return chunks.join('');
 }
 
+// 【補足】値の正規化 JSON の SHA-256 を 16 進文字列で返す。正規化できない値やサイズ超過は例外になるため、
+// 「サイズと形式の検証」だけを目的に呼び、戻り値を捨てる使い方もされる
+// （./managed-tool-file-history-protocol.ts の parse 関数など）。
 export function managedToolDigest(
   value: unknown,
   maxBytes = MAX_JSON_BYTES,
@@ -215,6 +269,14 @@ export function managedToolDigest(
  * parts with a `type` that model parts do not have. Only a null or undefined
  * part throws here — the live result path reports that as an ordinary tool
  * error — so a restore that must tolerate one filters first.
+ *
+ * 日本語
+ * ワーカーの応答パーツを、対応するモデル用パーツ（Part）に変換する。ワーカーはテキストパーツに
+ * モデル用パーツには無い `type` を付けているので、それを取り除く。ここで例外になるのは
+ * null または undefined のパーツだけ（分割代入が失敗するため）— ライブの結果経路ではそれを通常の
+ * ツールエラーとして報告するので、1 つでも許容しなければならない復元処理は事前に除外（filter）する。
+ * 【補足】`const { type, ...rest } = part` は分割代入＋残余（rest）構文で、type 以外のプロパティを
+ * rest に集める。type が 'text' 以外（画像の inlineData など）のパーツはそのまま返す。
  */
 export function managedToolResponseParts(parts: readonly unknown[]): Part[] {
   return parts.map((part): Part => {
@@ -231,6 +293,13 @@ export function managedToolResponseParts(parts: readonly unknown[]): Part[] {
  * the model reads for a call that failed, never ran, or was cancelled. The
  * live result path and the restore's re-recorded record both synthesize it
  * from the durable payload, so they say the same thing.
+ *
+ * 日本語
+ * 成功せずに確定した呼び出しについてホストが報告するメッセージ: 失敗した、実行されなかった、
+ * またはキャンセルされた呼び出しについてモデルが読む内容。ライブの結果経路と、復元時に再記録される
+ * レコードの両方が永続化されたペイロードからこれを合成するので、両者は同じ文言になる。
+ * 【補足】優先順位: not_started なら「実行されなかった」旨 → エラーメッセージがあればそれ →
+ * cancelled なら「キャンセルされた」→ それ以外は「失敗した」。
  */
 export function managedToolFailureMessage(payload: {
   readonly executionStatus: string;
@@ -247,6 +316,8 @@ export function managedToolFailureMessage(payload: {
   );
 }
 
+// 【補足】以下は検証用ヘルパー群（不正なら ManagedToolProtocolError を投げる）。
+// record: null でも配列でもないオブジェクトであること。
 function record(value: unknown): Record<string, unknown> {
   if (value === null || typeof value !== 'object' || Array.isArray(value)) {
     throw new ManagedToolProtocolError();
@@ -254,10 +325,13 @@ function record(value: unknown): Record<string, unknown> {
   return value as Record<string, unknown>;
 }
 
+// 【補足】jsonRecord: 正規化 JSON を経由して作り直した「純粋なデータ」のオブジェクトを返す。
+// getter やプロトタイプ汚染などを含む入力を、検証前に安全な複製へ置き換える効果がある。
 function jsonRecord(value: unknown): Record<string, unknown> {
   return record(JSON.parse(canonicalJson(value)));
 }
 
+// 【補足】assertKeys: 許可リスト外のキーを持たないこと（未知のフィールドを黙って無視せず拒否する）。
 function assertKeys(
   input: Record<string, unknown>,
   keys: readonly string[],
@@ -267,6 +341,8 @@ function assertKeys(
   }
 }
 
+// 【補足】boundedId: 空でなく maxLength 文字以下で NUL を含まない ID 文字列であること。
+// digest: SHA-256 の 16 進 64 文字（小文字）であること。
 function boundedId(value: unknown, maxLength: number): string {
   if (
     typeof value !== 'string' ||
@@ -286,6 +362,8 @@ function digest(value: unknown): string {
   return value;
 }
 
+// 【補足】身元情報の各フィールドを検証して取り出す。sessionId は大文字小文字を問わない UUID として
+// 受け付け、比較が安定するよう小文字に正規化して返す。
 function identityFields(
   input: Record<string, unknown>,
 ): ManagedToolCallIdentity {
@@ -300,6 +378,10 @@ function identityFields(
   };
 }
 
+// 【補足】以下の parse 系関数は、CLI 側のプロトコル解析
+// （packages/cli/src/serve/managed-runtime-provider-protocol.ts）や ./managed-tool-runtime.ts から呼ばれ、
+// 受信データを検証して型付きの値に変換する。
+// parseManagedToolCallIdentity: 身元情報（IDENTITY_KEYS のキーのみ）を検証する。
 export function parseManagedToolCallIdentity(
   value: unknown,
 ): ManagedToolCallIdentity {
@@ -308,6 +390,7 @@ export function parseManagedToolCallIdentity(
   return identityFields(input);
 }
 
+// 【補足】準備済み呼び出しへの参照（身元情報 + invocationId + argsDigest）を検証する。
 export function parseManagedToolInvocationReference(
   value: unknown,
 ): ManagedToolInvocationReference {
@@ -320,6 +403,7 @@ export function parseManagedToolInvocationReference(
   };
 }
 
+// 【補足】ユーザーによる内容修正（元の参照 + 修正後の内容文字列）を検証する。
 export function parseManagedToolContentModification(
   value: unknown,
 ): ManagedToolContentModification {
@@ -333,6 +417,7 @@ export function parseManagedToolContentModification(
   };
 }
 
+// 【補足】入力モダリティ情報を検証する。キーは image/pdf/audio/video のみ、値はすべて boolean。
 export function parseManagedToolMediaContext(
   value: unknown,
 ): ManagedToolMediaContext {
@@ -348,6 +433,12 @@ export function parseManagedToolMediaContext(
   return { inputModalities: modalities as InputModalities };
 }
 
+// 【補足】ツールの確認ダイアログ情報を、プロセス間で送れる純粋なデータに変換する（./managed-tool-runtime.ts から呼ばれる）。
+// - plan / ask_user_question は Gateway 側で扱うものなので拒否する。
+// - 種類（edit/exec/mcp/info）ごとに、送ってよいフィールドだけを明示的に列挙してコピーする
+//   （onConfirm などの関数や想定外のフィールドを確実に落とすため）。undefined の任意項目は含めない。
+// - 最後に正規化 JSON（上限 8 MiB − 64 KiB）を経由して作り直し、サイズと形式を保証する。
+//   【推測】64 KiB 引いているのは、外側のメッセージ封筒（エンベロープ）分の余裕を残すため。
 export function serializeManagedToolConfirmation(
   details: ToolCallConfirmationDetails,
 ): ManagedToolConfirmationDetails {
@@ -443,6 +534,9 @@ export function serializeManagedToolConfirmation(
   ) as ManagedToolConfirmationDetails;
 }
 
+// 【補足】ユーザーの確認応答に付随するペイロード（修正内容、キャンセル理由、追加する権限ルール、
+// 質問への回答、更新後の入力）を検証する。undefined ならペイロードなしとして undefined を返す。
+// 各項目は存在するときだけ型を検査して結果に入れる。
 export function parseManagedToolConfirmationPayload(
   value: unknown,
 ): ToolConfirmationPayload | undefined {

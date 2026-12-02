@@ -4,6 +4,15 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: `qwen serve` の高速起動経路（fast path）。
+// 通常の CLI は yargs による引数解析と config/settings.ts の全設定読み込みを経てから起動するが、
+// serve デーモンの起動時間を短くするため、よく使うフラグだけを自前で軽量に解析し、
+// fast-path-settings.ts の軽量ローダーで設定と .env を読み、run-qwen-serve.ts を直接起動する。
+// - 呼び出し元: packages/cli/src/cli.ts（`await tryRunServeFastPath(argv)` が true なら完了）。
+// - 未対応のフラグ・--help・不正値などは `{ kind: 'fallback' }` を返し、呼び出し元は
+//   通常の yargs 経路（commands/serve.ts）にフォールバックする。
+// - commands/serve.ts のフラグ定義と挙動を「鏡写し」する必要があるため、変更時は両方を揃えること。
+
 import {
   assertExecutionSandboxSupported,
   InvalidExecutionSandboxConfigError,
@@ -23,6 +32,10 @@ import { getHeadlessYoloSafetyWarning } from '../utils/headlessSafetyWarnings.js
 
 type McpBudgetMode = NonNullable<ServeOptions['mcpBudgetMode']>;
 
+// 【補足】解析結果は判別可能なユニオン型（discriminated union）。`kind` の値で
+// 'serve'（高速経路で起動できる）か 'fallback'（通常経路に任せる）かを区別する。
+// Java の sealed interface + record に近い使い方で、`if (parsed.kind === 'fallback')` の後は
+// TypeScript が自動的に ParsedServeFastPath 型として扱う（型の絞り込み / narrowing）。
 interface ParsedServeFastPath {
   kind: 'serve';
   open: boolean;
@@ -37,9 +50,14 @@ interface FallbackFastPath {
 
 export type ServeFastPathParseResult = ParsedServeFastPath | FallbackFastPath;
 
+// 【補足】ヘルプ/バージョン表示は yargs に任せるため、これらがあれば常にフォールバックする。
+// MCP_BUDGET_WARN_FRACTION は MCP クライアント予算の 75% で警告を出すしきい値（表示用）。
 const HELP_AND_VERSION_FLAGS = new Set(['--help', '-h', '--version', '-v']);
 const MCP_BUDGET_WARN_FRACTION = 0.75;
 
+// 【補足】数値オプションの対応表（ServeOptions のキー → CLI フラグ名）。下の invertOptionMap で
+// 「フラグ名 → キー」に反転して解析に使う。'mcp-client-budget' は ServeOptions に直接入れず
+// 後で mcpBudgetMode と合わせて処理するため、特別なキーとして扱う。
 const NUMBER_OPTIONS = new Map<
   keyof ServeOptions | 'mcp-client-budget',
   string
@@ -84,6 +102,8 @@ const STRING_OPTION_BY_FLAG = new Map<string, keyof ServeOptions>([
   ['tls-key', 'tlsKey'],
 ]);
 
+// 【補足】真偽値フラグ（`--flag` / `--no-flag` / `--flag=true|false`）。'open'、'open-with-auth'、
+// 'http-bridge' は ServeOptions ではなく解析結果の別フィールドに入れる。
 const BOOLEAN_OPTION_BY_FLAG = new Map<
   string,
   keyof ServeOptions | 'open' | 'open-with-auth' | 'http-bridge'
@@ -112,6 +132,9 @@ function invertOptionMap<T extends string>(
   return out;
 }
 
+// 【補足】値付きオプションの値を読む。`--flag=value` 形式なら inlineValue を、そうでなければ次の
+// 引数を値とする（次が無い・`-` で始まる場合は null → 呼び出し側でフォールバック）。
+// nextIndex は解析ループが次に進むべき位置。
 function readOptionValue(
   argv: readonly string[],
   index: number,
@@ -139,6 +162,8 @@ function parseBooleanValue(value: string): boolean | null {
   return null;
 }
 
+// 【補足】環境変数を正の整数として解釈する。未設定/空なら undefined（＝未指定）、不正な値なら
+// NaN を返し、後段の getRateLimitValidationError() でエラーとして検出させる。
 function parsePositiveIntegerEnv(raw: string | undefined): number | undefined {
   if (raw === undefined || raw === '') return undefined;
   const trimmed = raw?.trim();
@@ -155,6 +180,9 @@ function writeStderrLine(line: string): void {
   process.stderr.write(line.endsWith('\n') ? line : `${line}\n`);
 }
 
+// 【補足】キー名を動的に指定して ServeOptions に値を設定する。各キーの型が異なるため、
+// `as unknown as Record<string, unknown>` で型検査を意図的に迂回している（Java の生の Map への
+// キャストに近い）。値の型の正しさは各対応表で保証する前提。
 function setServeOption(
   options: ServeOptions,
   key: keyof ServeOptions,
@@ -163,6 +191,8 @@ function setServeOption(
   (options as unknown as Record<string, unknown>)[key] = value;
 }
 
+// 【補足】レート制限関連の数値を検証し、不正ならエラーメッセージ、問題なければ null を返す。
+// `as const` を付けた配列リテラルにより、分割代入した name/value の型が正確に推論される。
 function getRateLimitValidationError(options: ServeOptions): string | null {
   for (const [name, value] of [
     ['--rate-limit-prompt', options.rateLimitPrompt],
@@ -187,6 +217,9 @@ function getRateLimitValidationError(options: ServeOptions): string | null {
   return null;
 }
 
+// 【補足】解析済みオプションの値域チェック（yargs 経路の commands/serve.ts と同じ検証を行う）。
+// MCP 予算、保留プロンプト上限、イベントリングのバイト数、リプレイ上限、ジャーナル上限、
+// メモリ予算を確認する。最初に見つかったエラーのメッセージを返す。
 function getServeFastPathValidationError(
   parsed: ParsedServeFastPath,
 ): string | null {
@@ -262,10 +295,16 @@ function getServeFastPathValidationError(
   return null;
 }
 
+// 【補足】決して解決しない Promise。サーバー稼働中に tryRunServeFastPath() から戻らないように
+// （cli.ts が後続の処理に進まないように）するためのもの。HTTP サーバーなどが動いている限り
+// Node.js のイベントループは生き続け、プロセスは終了しない。
 function blockForever(): Promise<never> {
   return new Promise<never>(() => {});
 }
 
+// 【補足】HTTP リスナーの起動後に、遅延起動されるランタイム（ACP 子プロセス等）の準備完了を待つ。
+// 起動がキャンセルされた場合（RUNTIME_STARTUP_CANCELLED_MESSAGE）は正常扱いで戻り、それ以外の
+// 失敗ならエラーを出力してサーバーを閉じ、終了コード 1 でプロセスを終了する。
 export async function waitForServeRuntimeOrExit(
   handle: Pick<RunHandle, 'runtimeReady' | 'close'>,
 ): Promise<void> {
@@ -288,6 +327,9 @@ export async function waitForServeRuntimeOrExit(
   }
 }
 
+// 【補足】レート制限の既定値を環境変数から補う。--rate-limit が明示されていなければ
+// QWEN_SERVE_RATE_LIMIT で有効化でき、有効時は各上限値を QWEN_SERVE_RATE_LIMIT_* から
+// （CLI で未指定のものだけ `??=` で）埋める。
 function applyRateLimitEnvDefaults(
   options: ServeOptions,
   env: NodeJS.ProcessEnv,
@@ -314,6 +356,7 @@ function applyRateLimitEnvDefaults(
   }
 }
 
+// 【補足】レート制限が無効なら、個別の調整値を削除して後段の検証・適用の対象外にする。
 function discardRateLimitTuningWhenDisabled(options: ServeOptions): void {
   if (options.rateLimit === true) return;
   delete options.rateLimitPrompt;
@@ -322,6 +365,9 @@ function discardRateLimitTuningWhenDisabled(options: ServeOptions): void {
   delete options.rateLimitWindowMs;
 }
 
+// 【補足】fast-path-settings.ts を動的 import（`await import(...)`）し、ホームの .env の取り込み →
+// 設定の軽量読み込み → .env/settings.env の process.env への反映、を順に行う。
+// 動的 import にしているのは、この重い処理を fast path が成立する場合だけ読み込むため。
 export async function bootstrapServeFastPathEnvironment(
   workspace: string | undefined,
 ): Promise<ServeFastPathSettings | undefined> {
@@ -337,6 +383,17 @@ export async function bootstrapServeFastPathEnvironment(
   return settings;
 }
 
+// 【補足】`serve` サブコマンドの引数を軽量に解析する。
+// 手順:
+// 1. argv を正規化し、先頭が 'serve' でない・ヘルプ/バージョン指定ならフォールバック
+// 2. 既定値（127.0.0.1:4170、http-bridge モード）で ServeOptions を用意
+// 3. `--` 以外で始まる位置引数や `--` 区切りがあればフォールバック
+// 4. 各フラグを 真偽値 → 数値 → 文字列 → 個別対応（memory-pressure-mode 等）の順に照合し、
+//    どれにも当たらない未知のフラグはフォールバック
+// 5. 列挙値（mcp-budget-mode、memoryProjectScope）を検証し、MCP 予算モードの既定値を決める
+//    （予算指定ありなら 'warn'、なしなら 'off'）
+// 6. レート制限の環境変数既定値を適用して結果を返す
+// env は既定で process.env だが、テストから差し替えられるよう引数になっている。
 export function parseServeFastPathArgs(
   rawArgv: readonly string[],
   env: NodeJS.ProcessEnv = process.env,
@@ -349,6 +406,8 @@ export function parseServeFastPathArgs(
 
   // Keep this lightweight mirror in sync with commands/serve.ts; unsupported
   // flags intentionally fall back to the full yargs parser.
+  // この軽量な鏡写し実装は commands/serve.ts と同期させておくこと。未対応のフラグは
+  // 意図的に完全版の yargs パーサーへフォールバックさせる。
   const options: ServeOptions = {
     hostname: '127.0.0.1',
     mode: 'http-bridge',
@@ -375,6 +434,7 @@ export function parseServeFastPathArgs(
     const negated = rawFlag.startsWith('no-');
     const flag = negated ? rawFlag.slice(3) : rawFlag;
 
+    // 【補足】真偽値フラグ。`--no-x=true` のように否定形に値を付けた曖昧な指定はフォールバック。
     const booleanTarget = BOOLEAN_OPTION_BY_FLAG.get(flag);
     if (booleanTarget) {
       let value = !negated;
@@ -419,6 +479,7 @@ export function parseServeFastPathArgs(
       const read = readOptionValue(argv, i, inlineValue);
       if (!read) return { kind: 'fallback' };
       i = read.nextIndex;
+      // 【補足】--workspace / --conversations-dir の重複指定や空文字列は yargs 側の検証に任せる。
       if (
         (stringTarget === 'workspace' || stringTarget === 'conversationsDir') &&
         (options[stringTarget] !== undefined || read.value === '')
@@ -438,6 +499,10 @@ export function parseServeFastPathArgs(
       // its `choices` already owns the error message, and letting an unknown
       // string through would put a value in `ServeOptions` that its own type
       // says cannot exist.
+      // mcp-budget-mode は生の値を保持して後で検証するが、それと違ってここでは範囲外の値なら
+      // 完全版の yargs 経路にフォールバックする。yargs の `choices` が既にエラーメッセージを
+      // 持っており、また未知の文字列を通すと `ServeOptions` に「その型自身が存在し得ないと
+      // している値」が入ってしまうためである。
       if (read.value !== 'off' && read.value !== 'observe') {
         return { kind: 'fallback' };
       }
@@ -452,6 +517,8 @@ export function parseServeFastPathArgs(
       // Same reasoning as memory-pressure-mode: yargs `choices` already owns
       // the error message for a bad value, and letting an unknown string past
       // here would put a value in `ServeOptions` its own type forbids.
+      // memory-pressure-mode と同じ理由: 不正値に対するエラーメッセージは yargs の `choices` が
+      // 既に持っており、未知の文字列をここで通すと `ServeOptions` にその型が禁じる値が入ってしまう。
       if (
         read.value !== 'off' &&
         read.value !== 'observe' &&
@@ -519,6 +586,9 @@ export function parseServeFastPathArgs(
   };
 }
 
+// 【補足】--open 指定時、ランタイムの準備完了を待ってから Web Shell をブラウザで開く。
+// 実処理は commands/serve.ts の maybeOpenWebShellBrowser を動的 import して再利用する。
+// ランタイム起動失敗時は何もしない（失敗の扱いは waitForServeRuntimeOrExit に任せる）。
 async function maybeOpenWebShellBrowser(
   handle: RunHandle,
   open: boolean,
@@ -536,6 +606,8 @@ async function maybeOpenWebShellBrowser(
   await openBrowser(handle, true, openWithAuth);
 }
 
+// 【補足】承認モードが YOLO（全ツール自動承認）なのにサンドボックスが無効、といった危険な
+// 組み合わせのとき、ヘッドレス実行向けの安全警告を stderr に出す。
 function emitHeadlessYoloWarning(
   settings: ServeFastPathSettings | undefined,
 ): void {
@@ -550,6 +622,8 @@ function emitHeadlessYoloWarning(
   }
 }
 
+// 【補足】起動時の注意喚起を stderr に出す（未実装のネイティブモード、--token がプロセスの
+// コマンドラインから見えてしまう危険、MCP クライアント予算の動作モード）。
 function writeServeWarnings(parsed: ParsedServeFastPath): void {
   if (!parsed.httpBridge) {
     writeStderrLine(
@@ -578,6 +652,17 @@ function writeServeWarnings(parsed: ParsedServeFastPath): void {
   }
 }
 
+// 【補足】fast path の入口（cli.ts から呼ばれる）。戻り値 false は「通常経路で処理せよ」の意味。
+// 手順:
+// 1. 引数を解析（フォールバックなら false）し、値域を検証（不正なら exit(1)）
+// 2. 設定と環境変数を軽量に読み込む。失敗したら警告を出して false（通常経路に任せる）。
+//    ただしサンドボックス設定の不正（InvalidExecutionSandboxConfigError）は再送出する
+// 3. サンドボックスがサポートされているか確認し、レート制限を確定・再検証
+// 4. 警告出力、--open-with-auth の適用
+// 5. run-qwen-serve.ts の runQwenServe() を動的 import して起動
+//    （resolveOnListen: リッスン開始時点で返る、deferRuntimeUntilFirstHealth: --open でなければ
+//     最初のヘルスチェックまでランタイム起動を遅延）
+// 6. ランタイムの準備を待ち、その後は blockForever() で戻らない
 export async function tryRunServeFastPath(
   rawArgv: readonly string[] = process.argv.slice(2),
 ): Promise<boolean> {
@@ -648,6 +733,7 @@ export async function tryRunServeFastPath(
       emitHeadlessYoloWarning(settings);
     } catch {
       // Keep the warning best-effort, matching the yargs serve handler.
+      // yargs 側の serve ハンドラーと同様、警告は失敗しても起動を妨げないベストエフォートとする。
     }
     await maybeOpenWebShellBrowser(handle, parsed.open, parsed.openWithAuth);
   } catch (err) {

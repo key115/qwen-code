@@ -7,8 +7,9 @@
 // 【補足】このファイルの役割: Managed Session に届いたユーザーメッセージの「受信箱
 // （inbox）」をファイル（JSONL 形式の追記ジャーナル）で永続化するアダプター。
 // メッセージは次の状態を辿る:
-//   admitted（受理）→ [activation_ready（起動準備完了）] → processing（処理中、
-//   フェンス付き）→ finished（completed/failed/cancelled）
+//   admitted（受理）→ processing（処理中、フェンス付き）→ finished（completed/failed/cancelled）
+// processing へ進むには事前に activationReady フラグ（markActivationReady）が必要。
+// admitted のままキャンセル要求されると、processing を経ずに finished（cancelled）になる。
 // 各状態遷移は 1 行のイベントとしてファイルに追記され、起動時に全行を再生（replay）
 // してメモリ上の状態を復元する（イベントソーシング）。一定サイズを超えると
 // スナップショット 1 行に圧縮（compaction）する。

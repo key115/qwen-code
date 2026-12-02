@@ -4,6 +4,17 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: モデル応答中に表示する「ローディングインジケーター」用の値を計算するフック。
+// 経過時間（useTimer）、承認待ちの文言、タスク開始時点のトークン数・ストリーミング文字数（＝そこからの差分で
+// 「このタスクで何トークン生成したか」を表示するための基準値）を返す。
+// 主な呼び出し元: ui/AppContainer.tsx。
+// ストリーミング状態の遷移に応じた処理:
+//   - 承認待ち → 応答中: タイマーをリセットし、基準値を現在値に更新（承認後は新しいタスクとして数え直す）
+//   - 応答中 → アイドル: タイマーと基準値をリセット
+//   - それ以外から応答中へ: 基準値を現在値に設定
+//   - 承認待ち中: その時点の経過時間を保持して表示（タイマーは止まる）
+// ツール実行中（isToolExecuting）は、その間に増えたトークン／文字数を基準値側にも加算し、
+// 表示上の「生成量」がツール実行中に増えないようにしている（一時停止の扱い）。
 import { StreamingState } from '../types.js';
 import { useTimer } from './useTimer.js';
 import { t } from '../../i18n/index.js';
@@ -18,6 +29,8 @@ export const useLoadingIndicator = (
   const [timerResetKey, setTimerResetKey] = useState(0);
   const isTimerActive = streamingState === StreamingState.Responding;
 
+  // 【補足】useTimer(isActive, resetKey, isPaused)（ui/hooks/useTimer.ts）。timerResetKey を増やすと
+  // タイマーが 0 から数え直され、応答中にツールを実行している間は一時停止する。
   const elapsedTimeFromTimer = useTimer(
     isTimerActive,
     timerResetKey,
@@ -33,6 +46,8 @@ export const useLoadingIndicator = (
   const [taskStartTokens, setTaskStartTokensState] = useState(0);
   const [taskStartStreamingChars, setTaskStartStreamingCharsState] =
     useState(0);
+  // 【補足】基準値は state（表示用）と ref（effect 内で同期的に最新値を読む用）の両方で持つ。
+  // pause* 系の ref はツール実行開始時点の値を記録しておくためのもの（null なら一時停止していない）。
   const taskStartTokensRef = useRef(0);
   const taskStartStreamingCharsRef = useRef(0);
   const pauseStartTokensRef = useRef<number | null>(null);

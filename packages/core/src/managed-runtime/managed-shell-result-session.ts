@@ -371,8 +371,9 @@ export class ManagedShellResultSession {
   // 【補足】受理の本体:
   //   1. deliveryStatus が 'pending'（未確認）の結果だけを受け付ける。既存レシートがあれば同一内容か確認して返す。
   //   2. prepare 済みの identity と一致することを確認。
-  //   3. マニフェストがあれば identity・状態・stdout/stderr の 2 ストリームが sealed であることを検証し、
-  //      各ストリームをセグメント単位で読み直して SHA-256 ダイジェストを再計算・照合する。
+  //   3. マニフェストがあれば identity・実行/キャプチャ状態の一致を検証し、complete の場合は stdout/stderr の
+  //      2 ストリームが sealed であることも確認する。さらに各ストリームをセグメント単位で読み直して
+  //      SHA-256 ダイジェストを再計算・照合する。マニフェストが無ければ complete=false 扱い。
   //   4. 完全なら 'committed'、そうでなければ 'blocked' として結果を resource に publish し、
   //      appendExecutionEvent で tool.receipt イベントをジャーナルに追記する（シーケンス採番時にも
   //      アクティベーションを再確認）。

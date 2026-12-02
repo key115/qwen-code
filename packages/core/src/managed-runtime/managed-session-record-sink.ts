@@ -411,8 +411,10 @@ export class ManagedSessionRecordSink {
    * コミットする。レコード全体を結果本文にすることで、イベントが索引にするフィールド
    * 以外にペイロードが持つエラー詳細やタイミング情報も保持される。
    *
-   * 【補足】診断が有効なら diagnostics.serialCommit で直列化する。統計スナップショットの
-   * 公開（publishTurnFallback）とターン完了のコミットが他のコミットと交錯しないため。
+   * 【補足】診断が有効なら diagnostics.serialCommit で直列化する。【推測】統計スナップショットの
+   * 公開（publishTurnFallback）とターン完了のコミットが、他の serialCommit 利用箇所
+   * （managed-hook-activation.ts、packages/cli/src/serve/hosted-context-compression.ts）の
+   * コミットと交錯しないため。
    */
   private async commitTurnSettled(record: ChatRecord): Promise<void> {
     const diagnostics = getManagedSessionDiagnostics(this.authority);
@@ -640,8 +642,8 @@ export class ManagedSessionRecordSink {
   }
 
   // 【補足】モデル向けレコードから LLM に渡す会話履歴（Content 配列等）を組み立てる。
-  // includeRecord でフィルタする場合でも、chat_compression（圧縮サマリー）は履歴の
-  // 起点として必要なので常に残す。
+  // includeRecord でフィルタする場合でも、chat_compression（圧縮サマリー）は常に残す
+  // （【推測】圧縮後の履歴の起点として必要なため）。
   async projectModelHistory(
     options: {
       throughSequence?: number;

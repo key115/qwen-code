@@ -543,7 +543,8 @@ export class ManagedSessionMessageProjection {
   }
 
   // 【補足】project と異なり `context.compacted`（圧縮サマリー）も含めた、モデルへ渡す
-  // 履歴用のレコード列を返す。ManagedSessionRecordSink.projectModelHistory から使われる。
+  // 履歴用のレコード列を返す。ManagedSessionRecordSink.projectModelRecords 経由で
+  // projectModelHistory から使われる。
   async projectModelRecords(throughSequence?: number): Promise<ChatRecord[]> {
     return this.projectRecords(throughSequence, true);
   }

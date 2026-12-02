@@ -4,6 +4,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: 会話履歴から長期記憶に残すべき情報を抽出する「自動メモリ抽出（auto-memory extract）」の
+// 1 回分の実行を司る。抽出そのものは extractionAgentPlanner.ts のサブエージェントが行い、このファイルは
+// その前後処理（セッション一致確認、スキャフォールド作成、処理済み位置カーソルの読み書き、インデックス再構築、
+// メタデータ更新、メモリ指示の再読み込み）を担当する。
+// 主な呼び出し元: packages/core/src/memory/manager.ts の runExtract()（ターン終了ごとにスケジュールされる）。
+
 import type { Content } from '@google/genai';
 import type { Config } from '../config/config.js';
 import { createDebugLogger } from '../utils/debugLogger.js';
@@ -33,6 +39,9 @@ import { UnreadableProjectMemoryTopicError } from './structured-scan.js';
 
 const debugLogger = createDebugLogger('AUTO_MEMORY_EXTRACT');
 
+// 【補足】抽出 1 回の結果。touchedTopics は更新されたメモリ種別、skippedReason は実行しなかった理由
+// （'already_running' | 'queued' | ... のように文字列リテラルのユニオン型で取り得る値を列挙している。Java の enum に近い）。
+// cursor は「会話履歴のどこまで処理したか」を表し、次回の開始位置になる。
 export interface AutoMemoryExtractResult {
   touchedTopics: AutoMemoryType[];
   touchedUserScope?: boolean;
@@ -45,12 +54,15 @@ export interface AutoMemoryExtractResult {
     | 'cadence';
   systemMessage?: string;
   cursor: AutoMemoryExtractCursor;
-  /** The extractor ran and used a tool (read or wrote memory files). */
+  /** The extractor ran and used a tool (read or wrote memory files). （抽出器が実行され、ツールを使った（メモリファイルを読んだ・書いた）こと。） */
   extractorEngaged?: boolean;
-  /** Tool activity or a saved topic, independent of the replay cursor floor. */
+  /** Tool activity or a saved topic, independent of the replay cursor floor. （ツールの使用、または保存されたトピックがあったこと。再実行時のカーソル下限とは無関係です。） */
   madeGenuineProgress?: boolean;
 }
 
+// 【補足】抽出対象のセッションが、現在の設定のセッション ID およびフォーク用キャッシュ（cache-safe params）の
+// セッション ID と一致するかを確認する。不一致なら（セッション切り替え後に古い抽出が走った等）
+// 'session_mismatch' のスキップ結果を返し、一致すれば null を返す。別セッションの文脈で抽出しないための安全策。
 function getSessionMismatchResult(
   sessionId: string,
   config: Config,
@@ -74,6 +86,11 @@ function getSessionMismatchResult(
   };
 }
 
+// 【補足】プロジェクトメモリのロック（withProjectMemoryCommit）内で、最新のカーソルを読み直してから書き込む。
+// - 旧形式（単一 sessionId）のカーソルを sessions マップへ移す
+// - flushReplay のときは既存の処理済み位置より後退させない
+// - 対象セッションを削除→再追加して Map の末尾（最新）に移し、直近 64 セッション分だけ保持する
+// - インデックス再構築待ちフラグ（projectIndexRebuildPending）は引き継ぐ
 async function writeExtractCursor(
   root: string,
   cursor: AutoMemoryExtractCursor,
@@ -116,6 +133,8 @@ async function writeExtractCursor(
   );
 }
 
+// 【補足】メタデータに最終抽出時刻・セッション・更新トピック・状態（updated/noop）を記録する。
+// 既により新しい時刻が記録されていれば上書きしない（並行実行で古い結果が新しい結果を上書きしないため）。
 async function bumpMetadata(
   projectRoot: string,
   now: Date,
@@ -141,6 +160,7 @@ async function bumpMetadata(
     );
   } catch {
     // Scaffold creation already writes metadata; ignore non-critical update errors.
+    // スキャフォールド作成時にメタデータは書き込まれているので、致命的でない更新エラーは無視します。
   }
 }
 
@@ -154,13 +174,29 @@ interface ExtractParameters {
   skippedHistory?: Content[];
   // Only the close-time cadence flush (#13004) sets this: an abandoned flush
   // run aborts here instead of keeping a fork alive past its boundary.
+  //
+  // 日本語
+  // これを設定するのは、終了時の間隔調整フラッシュ（#13004）だけです。放棄されたフラッシュ実行は、
+  // 境界を越えてフォークを生かし続けるのではなく、ここで中断します。
   abortSignal?: AbortSignal;
   // Only the close-time cadence flush (#13004) sets this: the replayed
   // snapshot's history can be shorter than the cursor a later run already
   // persisted, so this run's write must not move that cursor backwards.
+  //
+  // 日本語
+  // これを設定するのは、終了時の間隔調整フラッシュ（#13004）だけです。再実行するスナップショットの履歴は、
+  // 後の実行がすでに保存したカーソルより短いことがあるため、この実行の書き込みでそのカーソルを後退させてはいけません。
   flushReplay?: boolean;
 }
 
+// 【補足】自動メモリ抽出 1 回分の本体。手順:
+// 1. セッション不一致なら即スキップ（earlyMismatch）
+// 2. プロジェクトのスキャフォールド（必須）とユーザーレベルのスキャフォールド（失敗しても続行）を用意
+// 3. カーソルを読み、インデックス再構築待ちなら修復してメモリ指示を再読み込み
+// 4. 処理済み位置以降に新しいユーザー発言が無ければ、カーソルだけ進めて終了（サブエージェントは起動しない）
+// 5. 再度セッション一致を確認し（ここまでの await 中に切り替わった可能性があるため）、抽出エージェントを実行
+// 6. 更新されたスコープ（プロジェクト/ユーザー）のインデックスを並行して再構築し、メモリ指示を再読み込み
+// 7. 失敗があれば例外、更新があればメタデータ更新、最後にカーソルを書き込んで結果を返す
 export async function runAutoMemoryExtract(
   params: ExtractParameters,
 ): Promise<AutoMemoryExtractResult> {
@@ -181,6 +217,11 @@ export async function runAutoMemoryExtract(
   // there). User-level scaffold is optional — a brand-new user without
   // write access to `~/.qwen/memories/` should still be able to use
   // project-level memory, so swallow the failure and continue.
+  //
+  // 日本語
+  // プロジェクトごとのスキャフォールドは必須です（抽出カーソルとメタデータがそこに置かれるため）。
+  // ユーザーレベルのスキャフォールドは任意です。`~/.qwen/memories/` に書き込み権限の無い新規ユーザーでも
+  // プロジェクトレベルのメモリは使えるべきなので、失敗は握りつぶして続行します。
   await ensureAutoMemoryScaffold(params.projectRoot, now, owner);
   try {
     await ensureUserAutoMemoryScaffold();
@@ -194,6 +235,13 @@ export async function runAutoMemoryExtract(
   // code ran partToString().replace() over EVERY message but the resulting
   // text was never read — fork agent context comes from the session-scoped
   // cache-safe params lookup.
+  //
+  // 日本語
+  // まずカーソルを読み、未処理の部分だけを走査します。以前のコードはすべてのメッセージに
+  // partToString().replace() を実行していましたが、その結果のテキストは一度も読まれていませんでした。
+  // フォークしたエージェントの文脈は、セッション単位のキャッシュ用パラメーター（cache-safe params）から得られます。
+  // 【補足】`const { a, ...rest } = obj` は分割代入と残余（rest）構文。projectIndexRebuildPending だけ取り出し、
+  // 残りのプロパティを currentCursor にまとめている。
   const { projectIndexRebuildPending, ...currentCursor } =
     (await readProjectMemoryCursor(memoryRoot, owner)) ?? {
       updatedAt: now.toISOString(),
@@ -229,6 +277,10 @@ export async function runAutoMemoryExtract(
     0;
   // History may shrink between extract calls (compression). Clamp to length
   // so new messages after compression are not permanently skipped.
+  //
+  // 日本語
+  // 抽出の呼び出しの間に履歴が短くなることがあります（圧縮）。圧縮後の新しいメッセージが
+  // 永久にスキップされないよう、履歴の長さを超えるオフセットは 0 に戻します。
   const startOffset = rawOffset > params.history.length ? 0 : rawOffset;
 
   // Skip if there are no new, non-empty user messages in the unprocessed
@@ -238,6 +290,13 @@ export async function runAutoMemoryExtract(
   // (#13004) counts as new content on its own: the turns it holds are owed
   // to the extractor, and an image-only live tail must not let this run
   // advance the cursor past them without a fork.
+  //
+  // 日本語
+  // 未処理部分に空でない新しいユーザーメッセージが無ければスキップします。partToString はこの小さな範囲にだけ、
+  // しかも全体に対する空白の正規表現なしで実行します。.trim().length の確認で、空テキストのユーザーターンを
+  // 無視する従来の動作を保ちます。保留中の補足分（parked supplement、#13004）はそれ自体が新しい内容として数えます。
+  // そこに含まれるターンは抽出器が処理すべきものであり、画像だけの最新部分（live tail）があっても、
+  // フォークせずにカーソルがそれらを追い越してはいけないためです。
   const hasNewUserMessages =
     (params.skippedHistory?.length ?? 0) > 0 ||
     params.history
@@ -269,6 +328,9 @@ export async function runAutoMemoryExtract(
 
   const { failure, touchedTopics, touchedProjectScope, touchedUserScope } =
     agentResult;
+  // 【補足】インデックス再構築の要否。失敗時に全体の整合を取り直す必要がある（reconcileAll）場合、
+  // またはプロジェクトスコープが更新された（スコープ不明でもトピック更新がありユーザースコープでない）場合に
+  // プロジェクトのインデックスを再構築する。Promise.allSettled は両方の完了を待ち、失敗しても reject しない。
   const rebuildProject =
     failure?.reconcileAll ||
     touchedProjectScope ||
@@ -323,6 +385,13 @@ export async function runAutoMemoryExtract(
     // own offset would move that project cursor backwards and make the next run
     // re-scan everything after it. Only the replay is floored: a genuine
     // post-compaction run must still be able to move the cursor down.
+    //
+    // 日本語
+    // フラッシュの再実行は保留されていたスナップショットを処理します。その履歴は、フォークしない後続の実行が
+    // すでにカーソルを先へ進めている可能性があります。そのためスナップショット自身のオフセットを書くと
+    // プロジェクトのカーソルが後退し、次の実行がそれ以降を全部走査し直すことになります。下限を設けるのは
+    // 再実行のときだけです。本当の圧縮後の実行では、カーソルを小さくできる必要があります。
+    // 【補足】進展があれば履歴の末尾まで処理済みとし、無ければ開始位置のまま（次回も同じ範囲を対象にする）。
     processedOffset: Math.max(
       params.flushReplay ? rawOffset : 0,
       madeGenuineProgress ? params.history.length : startOffset,

@@ -56,8 +56,10 @@ export interface PromptUuidBloomState {
 // - fileIdentity / snapshotSize / lastUpdated: キャッシュ作成時のトランスクリプトの識別情報と
 //   サイズ・更新時刻。ファイルの差し替えや追記を検知するのに使う。
 // - lastUserPromptAt: キャッシュの本体。最後のユーザープロンプト時刻（無ければ null）。
-// - leafUuid / anchorLeafUuid: スナップショット末尾の会話レコード UUID。追記レコードが
-//   ここから直線的に続いている（分岐していない）かの判定に使う。
+// - leafUuid / anchorLeafUuid: スナップショット時点の末尾（leaf）。leafUuid はメタデータ再アンカー
+//   レコードを親方向へ遡った会話レコードの UUID、anchorLeafUuid は遡る前の実際の末尾 UUID
+//   （両者が異なる場合のみ。session-transcript-reader.ts の resolveSidecarLeaf() 参照）。
+//   追記レコードがここから直線的に続いている（分岐していない）かの判定に使う。
 // - firstRecordOwner: 先頭レコードのセッション ID と cwd（所有者の確認用）。
 // - prefixSha256 / prefixUuidBloom: 増分更新の安全性検証用（上記の説明参照）。
 // - managed: Managed Session（managed エンジン）のログかどうか。

@@ -19,6 +19,19 @@ import {
   TEXT_RANGE_FAST_PATH_MAX_SIZE,
 } from './text-range-constants.js';
 
+// 【補足】このファイルの役割: テキストファイルの一部（行範囲 or バイト位置から）を、出力サイズとスキャン量に
+// 上限を設けて読み取る。巨大なログファイルなどを全体読み込みせずにページ単位で読めるようにするのが目的。
+// 読み取り方は 3 系統:
+// 1. 行番号指定（offset/limit）: readTextRange（パス）/ readTextRangeFromHandle / readTextContentRangeFromHandle（ハンドル）。
+//    小さいファイルは全体を読んで文字コード判定・分割する「高速経路」、大きいファイルは UTF-8 前提でストリーム処理。
+// 2. バイトオフセット（カーソル）指定: readTextCursorWindowFromHandle。次ページの開始位置（nextOffset）を返し、
+//    ページ送りが O(1) で済む。
+// 主な呼び出し元: packages/core/src/utils/fileUtils.ts（read_file ツールの読み取り）、
+// services/fileSystemService.ts（ハンドル固定の読み取り）、memory/worktree-migration.ts、
+// packages/cli/src/serve/managed-csi-file-backend.ts。
+
+// 【補足】パス指定で行範囲を読む要求。offset は 0 始まりの開始行、limit は行数、maxOutputBytes は返す本文の上限バイト数。
+// stats を渡すと stat の再取得を省ける。
 export interface ReadTextRangeRequest {
   path: string;
   offset?: number;
@@ -32,6 +45,12 @@ export interface ReadTextRangeRequest {
    * byte 0 — this is what keeps that scan from being unbounded. Defaults to
    * `Infinity` so non-boundary callers (the `read_file` tool) are unchanged;
    * security boundaries must pass a finite value.
+   *
+   * 日本語
+   * 要求されたウィンドウ（読み取り範囲）を探す間にディスクから読むバイト数の上限。
+   * 行オフセットはバイトストリームを指すので、深い `offset` は 0 バイト目からのスキャンを必要とする —
+   * そのスキャンが無制限にならないようにするのがこの値である。既定は `Infinity` なので、境界を持たない
+   * 呼び出し元（`read_file` ツール）の挙動は変わらない。セキュリティ境界では有限の値を渡さなければならない。
    */
   maxScanBytes?: number;
 }
@@ -44,17 +63,29 @@ export interface ReadTextRangeRequest {
  * a handle-bound read exists because some caller pinned an inode at a security
  * boundary, and what makes such a read safe is that the bytes it *returns* and
  * the bytes it *scans* are each capped.
+ *
+ * 日本語
+ * {@link readTextRangeFromHandle} の要求の形。
+ *
+ * `path` は無い: 読み取りはディスクリプタに束縛されているので、パスで区別すべきものが無い。両方のバイト上限は
+ * 任意ではなく必須である — ハンドル束縛の読み取りが存在するのは、ある呼び出し元がセキュリティ境界で inode を
+ * 固定したからであり、そうした読み取りを安全にするのは、*返す*バイト数と*スキャンする*バイト数の両方に
+ * 上限があることだからだ。
  */
 export interface ReadTextRangeFromHandleRequest {
   offset?: number;
   limit?: number;
-  /** Upper bound captured from the opened descriptor before reading. */
+  /** Upper bound captured from the opened descriptor before reading. （読み取り前に、開いたディスクリプタから取得した上限サイズ。） */
   fileSize: number;
   maxOutputBytes: number;
   maxScanBytes: number;
   signal?: AbortSignal;
 }
 
+// 【補足】行範囲読み取りの結果。
+// - originalLineCount: ファイル全体の行数（originalLineCountExact=false なら途中で打ち切ったので正確ではない）
+// - encoding / bom / lineEnding: 書き戻し時に元の形式を保つためのメタ情報
+// - truncatedByBytes: maxOutputBytes で本文を切り詰めたか
 export interface ReadTextRangeResult {
   content: string;
   originalLineCount: number;
@@ -62,6 +93,11 @@ export interface ReadTextRangeResult {
    * Byte offset just past the last line the scanner passed, or `undefined` if
    * the stream reached EOF. Lets a line-addressed read hand back a byte cursor
    * so the *next* page costs O(1) instead of another scan from byte 0.
+   *
+   * 日本語
+   * スキャナが通過した最後の行の直後のバイトオフセット。ストリームが EOF に達した場合は `undefined`。
+   * 行番号指定の読み取りがバイトカーソルを返せるようにし、*次の*ページを 0 バイト目からの再スキャンではなく
+   * O(1) で読めるようにする。
    */
   nextByteOffset?: number;
   encoding?: string;
@@ -77,13 +113,20 @@ export interface ReadTextRangeResult {
  * `startOffset` is a byte offset, which is the whole point: a line offset has
  * to be resolved by scanning from byte 0, so paging by line is O(n²) across
  * pages. A byte offset is O(1), and `maxScanBytes` therefore does not apply.
+ *
+ * 日本語
+ * {@link readTextCursorWindowFromHandle} への要求。
+ *
+ * `startOffset` がバイトオフセットであることがまさに要点である: 行オフセットは 0 バイト目からのスキャンで
+ * 解決する必要があるので、行単位のページ送りはページ全体で O(n²) になる。バイトオフセットなら O(1) であり、
+ * したがって `maxScanBytes` は適用されない。
  */
 export interface ReadTextCursorWindowRequest {
-  /** Byte offset to resume from. Expected to be the start of a line. */
+  /** Byte offset to resume from. Expected to be the start of a line. （再開するバイトオフセット。行頭であることを想定。） */
   startOffset: number;
-  /** File size as of the caller's `fstat`; bounds and EOF are relative to it. */
+  /** File size as of the caller's `fstat`; bounds and EOF are relative to it. （呼び出し元の `fstat` 時点のファイルサイズ。範囲と EOF はこれを基準にする。） */
   fileSize: number;
-  /** Maximum whole lines to return. */
+  /** Maximum whole lines to return. （返す完全な行の最大数。） */
   limit?: number;
   maxOutputBytes: number;
   /**
@@ -92,16 +135,22 @@ export interface ReadTextCursorWindowRequest {
    * a line start, so the snap is a single byte comparison; the bound only
    * exists to stop a hand-written offset into a file with one enormous line
    * from scanning without limit.
+   *
+   * 日本語
+   * `startOffset` が行の途中に当たった場合に、行境界まで前方スキャンする量の上限。このリーダーが発行した
+   * カーソルは常に行頭を指すので、行頭への補正（snap）は 1 バイトの比較で済む。この上限は、巨大な 1 行しか
+   * 無いファイルに手書きのオフセットが渡された場合に、無制限にスキャンするのを止めるためだけにある。
    */
   maxSnapBytes: number;
   signal?: AbortSignal;
 }
 
+// 【補足】カーソル読み取りの結果。nextOffset を次回の startOffset に渡せば続きが読める（無ければファイル末尾まで読了）。
 export interface ReadTextCursorWindowResult {
   content: string;
-  /** Where reading actually began — differs from the request only after a snap. */
+  /** Where reading actually began — differs from the request only after a snap. （実際に読み始めた位置 — 行頭への補正があった場合のみ要求と異なる。） */
   startOffset: number;
-  /** Byte offset of the next unreturned line. Absent once the file is exhausted. */
+  /** Byte offset of the next unreturned line. Absent once the file is exhausted. （まだ返していない次の行のバイトオフセット。ファイルを読み切ったら存在しない。） */
   nextOffset?: number;
   encoding: string;
   bom: boolean;
@@ -113,8 +162,14 @@ export interface ReadTextCursorWindowResult {
  * Raised when `startOffset` is not a line boundary and one cannot be reached
  * within `maxSnapBytes`. A malformed request, not an oversized file — the
  * caller supplied an offset this reader never would have.
+ *
+ * 日本語
+ * `startOffset` が行境界ではなく、`maxSnapBytes` 以内に行境界へ到達できない場合に投げられる。
+ * ファイルが大きすぎるのではなく不正な要求である — このリーダーなら決して出さないオフセットを呼び出し側が渡した。
  */
 export class CursorNotAtLineBoundaryError extends Error {
+  // 【補足】コンストラクタ引数の `readonly startOffset: number` はパラメータプロパティ（TypeScript 固有）。
+  // 引数宣言と同時に同名の読み取り専用フィールドを定義・代入する（Java ならフィールド宣言 + this.x = x を省略した形）。
   constructor(
     readonly startOffset: number,
     readonly maxSnapBytes: number,
@@ -126,6 +181,8 @@ export class CursorNotAtLineBoundaryError extends Error {
   }
 }
 
+// 【補足】ストリーム経路（大きいファイル）は UTF-8 互換の文字コードしか扱えないため、それ以外（GBK や Shift_JIS 等）
+// を検出した場合、または先頭サンプル以降で不正な UTF-8 バイト列に出会った場合（reason='invalid-utf8'）に投げる。
 export class LargeNonUtf8TextError extends Error {
   constructor(
     readonly encoding: string,
@@ -144,6 +201,10 @@ export class LargeNonUtf8TextError extends Error {
  * Raised when locating the requested line window would require reading more
  * than `maxScanBytes`. Distinct from `LargeNonUtf8TextError`: the file is
  * readable, the *offset* is what cannot be reached affordably.
+ *
+ * 日本語
+ * 要求された行ウィンドウを探すのに `maxScanBytes` を超えて読む必要がある場合に投げられる。
+ * `LargeNonUtf8TextError` とは別物: ファイル自体は読めるが、*オフセット*に手頃なコストで到達できない。
  */
 export class TextScanBudgetExceededError extends Error {
   constructor(
@@ -157,6 +218,9 @@ export class TextScanBudgetExceededError extends Error {
   }
 }
 
+// 【補足】パス指定の行範囲読み取り。呼び出し元: utils/fileUtils.ts（read_file）、memory/worktree-migration.ts。
+// 小さいファイル（TEXT_RANGE_FAST_PATH_MAX_SIZE 未満かつスキャン上限以内）は全体を読み、文字コードを自動判定して
+// 行分割する（非 UTF-8 も可）。それ以外は readLargeUtf8Range でストリーム処理する（UTF-8 互換のみ）。
 export async function readTextRange(
   request: ReadTextRangeRequest,
 ): Promise<ReadTextRangeResult> {
@@ -170,6 +234,9 @@ export async function readTextRange(
   // streaming path would not be a budget. Falling through to streaming lets
   // the same bound apply, and raises `TextScanBudgetExceededError` if the
   // window really is out of reach.
+  // 高速経路はファイル全体をバッファに読むので、ウィンドウがどれだけ小さくても `stats.size` バイトを読む —
+  // ストリーム経路だけを制約する上限では上限の意味を成さない。ストリーム経路に回せば同じ上限が適用され、
+  // ウィンドウが本当に到達不能なら `TextScanBudgetExceededError` が投げられる。
   if (
     stats.size < TEXT_RANGE_FAST_PATH_MAX_SIZE &&
     stats.size <= maxScanBytes
@@ -209,6 +276,14 @@ export async function readTextRange(
  * caller reaches for a handle precisely when it needs the read bounded. The
  * handle is borrowed — every read uses an explicit position, and this function
  * never closes it.
+ *
+ * 日本語
+ * 呼び出し元が所有するディスクリプタに束縛された範囲読み取り。
+ *
+ * 常にストリーム処理する: バッファリングする高速経路はファイル全体を読んでしまうが、呼び出し元がハンドルを
+ * 使うのはまさに読み取り量に上限が必要な場合だからである。ハンドルは借用である — すべての読み取りは
+ * 明示的な位置を指定して行い、この関数がハンドルを閉じることは決してない。
+ * 【補足】呼び出し元: services/fileSystemService.ts。
  */
 export async function readTextRangeFromHandle(
   fileHandle: FileHandle,
@@ -224,6 +299,9 @@ export async function readTextRangeFromHandle(
   );
 }
 
+// 【補足】readTextRangeFromHandle と同じだが、小さいファイルなら全体を読んで文字コード自動判定する高速経路を持つ版
+// （非 UTF-8 の小さなファイルも読める）。スキャン上限を超えない場合に限り全体読み込みを許す。
+// 呼び出し元: utils/fileUtils.ts（固定済みディスクリプタからの read_file 読み取り）。
 export async function readTextContentRangeFromHandle(
   fileHandle: FileHandle,
   request: ReadTextRangeFromHandleRequest,
@@ -263,6 +341,20 @@ export async function readTextContentRangeFromHandle(
  * This is the O(1)-per-page counterpart to the line-addressed readers: it seeks
  * rather than counting newlines from byte 0, so paging a large log costs
  * O(file) in total instead of O(file²).
+ *
+ * 日本語
+ * バイトオフセットから始まる完全な行を読み、次の行がどこから始まるかを報告する。
+ *
+ * これは行番号指定リーダーの「1 ページあたり O(1)」版である: 0 バイト目から改行を数えるのではなく
+ * シーク（位置指定読み取り）するので、大きなログをページ送りしても合計コストは O(file²) ではなく O(file) で済む。
+ *
+ * 【補足】処理の流れ:
+ * 1. 文字コード判定（UTF-8 互換以外は拒否）と BOM の有無の確認。
+ * 2. startOffset を行頭に補正（snapToLineStart）。
+ * 3. チャンクを UTF-8 デコードしながら行に分割し、emit で行を追加。limit か maxOutputBytes に達したら停止。
+ *    最初の 1 行すら入らない場合だけは、その行を切り詰めて返し、残りは読み飛ばす（カーソルが進まず無限ループしないため）。
+ * 4. 消費バイト数から nextOffset を計算して返す。
+ * 呼び出し元: services/fileSystemService.ts。
  */
 export async function readTextCursorWindowFromHandle(
   fileHandle: FileHandle,
@@ -273,6 +365,9 @@ export async function readTextCursorWindowFromHandle(
   // Same refusal as the streamed line path. Without it a large GBK file — which
   // that path already rejects — would be byte-paged and decoded as UTF-8
   // garbage, which is worse than the error it replaces.
+  // ストリームの行経路と同じ拒否をここでも行う。これが無いと、大きな GBK ファイル — あちらの経路では既に
+  // 拒否される — がバイト単位でページ送りされ UTF-8 の文字化けとしてデコードされてしまい、それは
+  // 置き換え前のエラーよりも悪い結果になる。
   const encoding = await detectFileEncoding(fileHandle);
   request.signal?.throwIfAborted();
   if (!isUtf8CompatibleEncoding(encoding)) {
@@ -294,6 +389,9 @@ export async function readTextCursorWindowFromHandle(
     };
   }
 
+  // 【補足】fatal: true で不正な UTF-8 に出会うと例外を投げる（置換文字 U+FFFD に化けさせない）。
+  // ignoreBOM: true は BOM を除去せず文字として残す設定で、BOM は下で自前で処理する。
+  // `{ stream: true }` 付きでデコードすると、チャンク境界で分断されたマルチバイト文字を次回に持ち越せる。
   const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
   const decode = (chunk?: Buffer, options?: TextDecodeOptions): string => {
     try {
@@ -309,6 +407,9 @@ export async function readTextCursorWindowFromHandle(
   // that terminates each emitted line, which `contentBytes` does not — the
   // next page begins after that byte, but the returned text carries no
   // trailing newline (matching the line-addressed readers).
+  // `startOffset` を基準とした、消費したファイルのバイト数。出力した各行を終端する改行も数える点が
+  // `contentBytes` と異なる — 次のページはその改行バイトの後から始まるが、返すテキストには末尾の改行を
+  // 含めない（行番号指定リーダーと同じ）。
   let consumedBytes = 0;
   let truncatedByBytes = false;
   let stop = false;
@@ -319,20 +420,29 @@ export async function readTextCursorWindowFromHandle(
   // window that resumes right after a CRLF terminator carries no evidence of
   // the pair at all — the tail page of a file without a final newline is the
   // case in practice — so seed the flag from the two bytes before the window.
+  // CRLF の行はここでは '\r' で終わるテキストとして届き、'\n' は終端として消費されるので、返すテキストに
+  // このペアが含まれることは無い — `content` に '\r\n' があるかで判定すると、1 行だけのページはすべて 'lf' と
+  // 報告されてしまう。CRLF 終端の直後から再開するウィンドウは、このペアの痕跡を一切持たない — 実際には
+  // 最終改行の無いファイルの最終ページがそのケースである — ので、ウィンドウ直前の 2 バイトからフラグの初期値を決める。
   let sawCrlf = await precededByCrlfTerminator(fileHandle, startOffset);
 
+  // 【補足】1 行を結果に追加する。separator は行間の '\n'（結合時に入る）の 1 バイト分。
+  // hadNewline はその行が改行で終わっていたか（ファイル末尾の最終行なら false）。
   const emit = (line: string, hadNewline: boolean): void => {
     const separator = lines.length > 0 ? 1 : 0;
     const lineBytes = Buffer.byteLength(line, 'utf8');
     if (contentBytes + separator + lineBytes > maxOutputBytes) {
       if (lines.length > 0) {
         // Whole lines only: leave this one for the next page.
+        // 完全な行だけを返す: この行は次のページに回す。
         stop = true;
         return;
       }
       // Except when the very first line does not fit. Emitting nothing would
       // return an empty page whose cursor had not advanced, and a client
       // following cursors would loop on it forever.
+      // ただし最初の 1 行すら収まらない場合は例外。何も出力しないと、カーソルが進んでいない空のページを返すことになり、
+      // カーソルを辿るクライアントはそこで永遠にループしてしまう。
       const cut = truncateUtf8(line, maxOutputBytes);
       lines.push(cut.content);
       if (hadNewline && line.endsWith('\r')) sawCrlf = true;
@@ -342,6 +452,8 @@ export async function readTextCursorWindowFromHandle(
       // The rest of this line is dropped, and the cursor must skip it: every
       // cursor this reader mints points at a line start, so that resuming
       // never lands mid-line and quietly re-snaps over content.
+      // この行の残りは捨て、カーソルもそこを読み飛ばさなければならない: このリーダーが発行するカーソルはすべて
+      // 行頭を指すので、再開時に行の途中に着地して黙って内容を飛ばしながら行頭補正することは無い。
       skipRestOfLine = true;
       stop = true;
       return;
@@ -355,6 +467,8 @@ export async function readTextCursorWindowFromHandle(
     }
   };
 
+  // 【補足】pending: まだ改行が来ていない（行として確定していない）デコード済みテキスト。
+  // `for await ... of` は非同期イテレータ（ここでは AsyncGenerator）を 1 チャンクずつ await しながら回す構文。
   let pending = '';
   let firstChunk = true;
   let reachedEof = true;
@@ -372,6 +486,8 @@ export async function readTextCursorWindowFromHandle(
       // A BOM only exists at byte 0, so it is only in our way when the window
       // starts there. Charge its bytes to `consumedBytes` so offsets stay
       // absolute even though the text drops it.
+      // BOM は 0 バイト目にしか存在しないので、邪魔になるのはウィンドウがそこから始まる場合だけである。
+      // テキストからは除去しても、そのバイト数は `consumedBytes` に計上し、オフセットが絶対位置のまま保たれるようにする。
       if (startOffset === 0 && text.charCodeAt(0) === 0xfeff) {
         text = text.slice(1);
         consumedBytes += UTF8_BOM_BYTES;
@@ -379,6 +495,8 @@ export async function readTextCursorWindowFromHandle(
     }
     pending += text;
 
+    // 【補足】改行が来る前に未確定の行だけで上限を超えた場合（巨大な 1 行）は、残りを読まずに打ち切る。
+    // 何も追加していなければ切り詰めて追加し（emit 内で処理）、追加済みなら次ページに回す。
     let newline = pending.indexOf('\n');
     const pendingLine = newline === -1 ? pending : pending.slice(0, newline);
     const pendingSeparator = lines.length > 0 ? 1 : 0;
@@ -411,9 +529,13 @@ export async function readTextCursorWindowFromHandle(
     // `pending` is whatever followed the last newline, and under
     // `split('\n')` semantics that is a line even when it is empty — which is
     // how a file ending in a newline keeps it.
+    // `pending` は最後の改行の後に続くもので、`split('\n')` の意味論ではたとえ空でも 1 行である —
+    // 改行で終わるファイルはこうして末尾の空行を保つ。
+    // 【補足】引数なしの decode() はデコーダに残った不完全なバイト列を確定させ、不正なら例外にする。
     if (!stop) emit(pending, false);
   }
 
+  // 【補足】最初の行を切り詰めた場合: 次のカーソルをその行の残りを飛ばした次の行頭に進める。
   if (skipRestOfLine) {
     const resumeAt = await snapToLineStart(
       fileHandle,
@@ -423,6 +545,8 @@ export async function readTextCursorWindowFromHandle(
         // This offset was produced internally after returning a truncated prefix,
         // so it must advance past the rest of that line. `maxSnapBytes` protects
         // only client-supplied offsets.
+        // このオフセットは切り詰めた先頭部分を返した後に内部で生成したものなので、その行の残りを越えて
+        // 進まなければならない。`maxSnapBytes` が守るのはクライアントが与えたオフセットだけである。
         maxSnapBytes: request.fileSize,
       },
       true,
@@ -431,6 +555,8 @@ export async function readTextCursorWindowFromHandle(
     // The skip walked over the cut line's terminator without decoding it —
     // the same pair the next page's seed reads — so count it here too or the
     // two pages of one file disagree.
+    // 読み飛ばしでは切り詰めた行の終端をデコードせずに越えた — それは次のページの初期値判定が読むのと同じ
+    // バイトのペアなので、ここでも数えないと同じファイルの 2 つのページで改行形式の判定が食い違ってしまう。
     if (!sawCrlf) {
       sawCrlf = await precededByCrlfTerminator(fileHandle, resumeAt);
     }
@@ -449,9 +575,10 @@ export async function readTextCursorWindowFromHandle(
   };
 }
 
+// 【補足】UTF-8 の BOM（EF BB BF）のバイト数。
 const UTF8_BOM_BYTES = 3;
 
-/** Byte 0x0A never appears inside a multi-byte UTF-8 sequence. */
+/** Byte 0x0A never appears inside a multi-byte UTF-8 sequence. （バイト 0x0A は UTF-8 のマルチバイト列の内部には決して現れない。） */
 const LINE_FEED = 0x0a;
 const CARRIAGE_RETURN = 0x0d;
 
@@ -460,6 +587,11 @@ const CARRIAGE_RETURN = 0x0d;
  * cursor this reader mints always resumes at the line start after a '\n', so
  * this is one bounded two-byte read; it is the only line-ending evidence a
  * window whose own lines carry no terminator can have.
+ *
+ * 日本語
+ * `startOffset` の直前 2 バイトが CRLF 終端かどうか。このリーダーが発行するカーソルは常に '\n' の後の行頭から
+ * 再開するので、これは上限のある 2 バイトの読み取り 1 回で済む。自身の行が終端を持たないウィンドウにとっては、
+ * これが改行形式を知る唯一の手がかりである。
  */
 async function precededByCrlfTerminator(
   fileHandle: FileHandle,
@@ -473,6 +605,7 @@ async function precededByCrlfTerminator(
   );
 }
 
+// 【補足】ファイル先頭 3 バイトが UTF-8 BOM（EF BB BF）かを位置指定読み取りで確認する。
 async function hasUtf8Bom(
   fileHandle: FileHandle,
   fileSize: number,
@@ -494,6 +627,15 @@ async function hasUtf8Bom(
  * Searching the raw bytes for `0x0A` is safe without decoding: that byte
  * cannot occur inside a multi-byte UTF-8 sequence, so a character split across
  * the boundary cannot be mistaken for a line break.
+ *
+ * 日本語
+ * `startOffset` を行の先頭まで前方へ移動する。
+ *
+ * 生のバイト列から `0x0A` を探すのはデコードしなくても安全である: そのバイトは UTF-8 のマルチバイト列の
+ * 内部に現れ得ないので、境界をまたいで分断された文字が改行と誤認されることはない。
+ *
+ * 【補足】直前の 1 バイトが '\n' なら既に行頭なのでそのまま返す。そうでなければ maxSnapBytes の範囲で次の '\n' を探し、
+ * その直後を返す。見つからなければ allowEof=true ならファイル末尾、false なら CursorNotAtLineBoundaryError。
  */
 async function snapToLineStart(
   fileHandle: FileHandle,

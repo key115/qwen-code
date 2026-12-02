@@ -206,7 +206,8 @@ export class ResourceToolResultSegmentStore implements ToolResultSegmentStore {
 
   // 【補足】ストリームを封印する。要求のセグメント数・総バイト数・ダイジェストが実際の累積値と
   // 一致した場合のみ、封印レコード（JSON）を 'seal' ID で公開して sealed にする。
-  // 再封印は同じ値なら成功（冪等）、値が違えば conflict。
+  // 不一致時: セグメント数の違いは conflict、バイト数・ダイジェストの違いは未封印なら corrupt、
+  // 封印済みなら conflict。封印済みでも値が一致すれば再公開して成功を返す（冪等）。
   seal(
     request: unknown,
   ): Promise<ToolResultStoreOutcome<ToolResultSealReceipt>> {

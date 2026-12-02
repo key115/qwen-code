@@ -2229,7 +2229,8 @@ function canonicalManagedSessionJson(value: ManagedSessionJsonValue): string {
 }
 
 // 【補足】追記前のトランザクション検証: イベント数・エンコード後サイズの上限、全イベントが同じセッション、
-// シーケンスが連続していること。呼び出し元は managed-session-authority.ts の追記処理【推測】。
+// シーケンスが連続していること。呼び出し元は managed-session-authority.ts の追記処理（イベントを
+// JSON 化して 1 件ごとのサイズ上限を確認した直後）。
 export function assertManagedSessionTransaction(
   events: readonly ManagedSessionEvent[],
   encodedBytes: number,

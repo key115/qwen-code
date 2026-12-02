@@ -14,14 +14,15 @@ import { atomicWriteJSON } from '../utils/atomicFileWrite.js';
 // セッションごとのグループ所属、色タグ、ピン留め — をプロジェクトディレクトリ配下の
 // `session-organization.v1.json` に保存・読込する。
 // 主な呼び出し元:
-// - packages/cli/src/serve/routes/session.ts / session-catalog.ts（HTTP API でのグループ CRUD・ピン留め）
+// - packages/cli/src/serve/routes/session.ts / routes/session-catalog.ts / acp-http/dispatch.ts
+//   （HTTP / ACP-HTTP API でのグループ CRUD・ピン留め。多くは session-organization-helpers.ts 経由）
 // - packages/cli/src/serve/server/session-list.ts（一覧表示時に readSnapshot()）
 // - packages/cli/src/serve/server/worktree-retention.ts（isSessionPinnedStrict() で削除可否を判定）
 // - packages/core/src/services/sessionService.ts（セッション削除時に removeSession(s)）
 // 設計上のポイント:
 // - 書き込みは withStoreLock() でストアパスごとに直列化（プロセス内のみ）し、atomicWriteJSON で原子的に保存。
 // - 読み込みは寛容（壊れたエントリは警告して捨てる）だが、ストア自体が読めなかった場合は
-//   readFailed フラグを立て、データ消失を防ぐために以後の書き込みを拒否する。
+//   readFailed フラグを立て、データ消失を防ぐため、読めない状態が続く間は書き込みを拒否する。
 
 // 【補足】`as const` を付けると配列が readonly のタプル型 ['red', 'orange', ...] になり、
 // 各要素が文字列リテラル型として扱われる。下の `(typeof GROUP_COLOR_OPTIONS)[number]` で
@@ -36,8 +37,8 @@ export const GROUP_COLOR_OPTIONS = [
 ] as const;
 
 export type SessionGroupPresetColor = (typeof GROUP_COLOR_OPTIONS)[number];
-/** Shape hint only; runtime validation below enforces exactly six Hex digits. （形のヒントに過ぎない。16 進数ちょうど 6 桁であることは下の実行時検証で強制する。） */
 // 【補足】`#${string}` はテンプレートリテラル型（template literal type）で、「# で始まる任意の文字列」を表す。
+/** Shape hint only; runtime validation below enforces exactly six Hex digits. （形のヒントに過ぎない。16 進数ちょうど 6 桁であることは下の実行時検証で強制する。） */
 export type SessionGroupHexColor = `#${string}`;
 // 【補足】グループの色はプリセット名か #RRGGBB のどちらか。セッション個別の色タグはプリセットのみ。
 export type SessionGroupColor = SessionGroupPresetColor | SessionGroupHexColor;
@@ -115,8 +116,9 @@ interface SessionOrganizationStoreV1 {
   sessions: Record<string, Partial<SessionOrganization>>;
 }
 
-// 【補足】入力検証やストア状態のエラー。code（例: 'group_not_found'）と field は HTTP ルート側で
-// エラー応答（ステータスやどの入力項目が悪いか）に変換するために使われる【推測】。
+// 【補足】入力検証やストア状態のエラー。code（例: 'group_not_found'）と field は
+// packages/cli/src/serve/acp-http/dispatch.ts などでエラー応答の errorKind / field に変換される
+// （'session_organization_store_unreadable' はサーバー側エラー、それ以外は入力不正扱い）。
 export class SessionOrganizationError extends Error {
   constructor(
     message: string,
@@ -142,7 +144,7 @@ const warningKeysByStorePath = new Map<string, Set<string>>();
 
 // 【補足】制御文字や不可視の書式文字（ゼロ幅スペース、双方向テキスト制御 U+202A〜U+202E /
 // U+2066〜U+2069、BOM U+FEFF）を含むか判定する。グループ名を使った表示の偽装
-// （Trojan Source 型の文字列反転など）を防ぐためのセキュリティ上のチェック。
+// （Trojan Source 型の文字列反転など）を防ぐためのセキュリティ上のチェック【推測】。
 // `[...value]` で文字列をコードポイント単位に分割している（サロゲートペア対策）。
 function hasControlCharacter(value: string): boolean {
   return [...value].some((char) => {

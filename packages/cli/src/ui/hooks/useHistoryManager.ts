@@ -4,6 +4,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: 画面に表示する会話履歴（HistoryItem の配列）を管理する中核フック useHistory。
+// 履歴項目の追加・更新・全消去・一括読み込み（セッション再開時）・指定項目以降の切り詰め・
+// 古い項目の圧縮（メモリ節約）を提供し、各項目に一意かつ単調増加する数値 ID を採番する。
+// ID は Ink の <Static> コンポーネントで React の key として使われるため、重複すると表示が壊れる。
+// 主な呼び出し元: ui/AppContainer.tsx、ui/opentui/opentui-host.ts。addItem は多数のフック
+// （useDeleteCommand、useContextualTips、useExtensionUpdates など）に引数として渡される。
+// compactOldItems は ui/hooks/useMemoryMonitor.ts からメモリ逼迫時に呼ばれる。
 import { useState, useRef, useCallback, useMemo } from 'react';
 import { createDebugLogger } from '@qwen-code/qwen-code-core';
 import type { HistoryItem, HistoryItemWithoutId } from '../types.js';
@@ -23,6 +30,8 @@ type HistoryItemUpdater = (
   prevItem: HistoryItem,
 ) => Partial<HistoryItemWithoutId>;
 
+// 【補足】compactOldItems() で古いツール出力／画像を消したときに代わりに表示するプレースホルダー文字列と、
+// 圧縮対象から除外する「直近の件数」（種類ごとに最新 20 件は保持する）。
 export const UI_COMPACT_CLEARED_MESSAGE = '[Old tool result content cleared]';
 export const UI_COMPACT_CLEARED_IMAGE_MESSAGE =
   '[Old assistant image content cleared]';
@@ -30,9 +39,9 @@ const UI_COMPACT_KEEP_RECENT = 20;
 
 export interface UseHistoryManagerReturn {
   history: HistoryItem[];
-  /** The session owning the history currently committed in the UI. */
+  /** The session owning the history currently committed in the UI. （UI に現在反映されている履歴を所有するセッション。） */
   sessionId?: string;
-  addItem: (itemData: HistoryItemWithoutId, baseTimestamp: number) => number; // Returns the generated ID
+  addItem: (itemData: HistoryItemWithoutId, baseTimestamp: number) => number; // Returns the generated ID （生成した ID を返す）
   updateItem: (
     id: number,
     updates: Partial<HistoryItemWithoutId> | HistoryItemUpdater,
@@ -53,6 +62,10 @@ export interface UseHistoryManagerReturn {
  * チャット履歴の状態を管理するカスタムフック。履歴配列、メッセージ ID の生成、項目の追加・更新、履歴の消去をまとめて扱う。
  */
 export function useHistory(initialSessionId?: string): UseHistoryManagerReturn {
+  // 【補足】履歴とセッション ID を 1 つの state オブジェクトにまとめ、両者を原子的に更新できるようにしている。
+  // useState に関数を渡すと初期値の計算は初回レンダリング時のみ行われる（遅延初期化）。
+  // setHistory は履歴部分だけを更新するヘルパーで、更新関数が同じ配列を返した場合は前の state をそのまま返し、
+  // 不要な再レンダリングを防ぐ。
   const [{ history, sessionId }, setTranscript] = useState(() => ({
     history: [] as HistoryItem[],
     sessionId: initialSessionId,
@@ -79,6 +92,16 @@ export function useHistory(initialSessionId?: string): UseHistoryManagerReturn {
   // mints, base + counter repeats — a duplicate React key in the <Static>
   // transcript. Clamp against the last minted id so ids stay strictly
   // increasing no matter which base a caller supplies.
+  //
+  // 日本語
+  // タイムスタンプとカウンターから一意のメッセージ ID を生成する。
+  // 呼び出し側は異なる実時刻で取得した基準値（base）を渡してくる: 1 ターン分の項目は submitQuery 開始時に
+  // 取得したタイムスタンプを使い回すが、通知項目はターンの途中で onRequestStarted から新しい Date.now() で作られる。
+  // 2 つの基準値のミリ秒差が、2 回の採番間のカウンター差と等しいと base + counter が重複し、
+  // <Static> トランスクリプトで React の key が重複してしまう。最後に採番した ID でクランプ（下限を設定）し、
+  // どの基準値が渡されても ID が厳密に単調増加するようにする。
+  // 【補足】例: base=1000 で counter=5 → 1005、その後 base=1003 で counter=2 相当 → 1005 と衝突し得るが、
+  // Math.max(..., 前回 ID + 1) により 1006 になる。
   const getNextMessageId = useCallback((baseTimestamp: number): number => {
     messageIdCounterRef.current += 1;
     const id = Math.max(
@@ -102,6 +125,13 @@ export function useHistory(initialSessionId?: string): UseHistoryManagerReturn {
       // range and duplicate a React key in the <Static> transcript. The next
       // getNextMessageId call increments again, so equality here still yields
       // maxLoadedId + 1 at the earliest.
+      //
+      // 日本語
+      // 復元されたトランスクリプトは、各項目にそれ自身の読み込み時刻を基準とした ID（base + 1..N。
+      // buildResumedHistoryItems を参照）を付けている。読み込んだ中で最大の ID より先まで ID カウンターを進めておき、
+      // 後続の addItem（Date.now() + ++counter を計算する）が復元済み範囲の中に入って <Static> トランスクリプトで
+      // React の key を重複させることがないようにする。次の getNextMessageId 呼び出しでもう一度インクリメントされるので、
+      // ここで等しくしておけば、最も早くても maxLoadedId + 1 になる。
       let maxLoadedId = 0;
       for (const item of newHistory) {
         if (item.id > maxLoadedId) {
@@ -133,13 +163,14 @@ export function useHistory(initialSessionId?: string): UseHistoryManagerReturn {
         if (prevHistory.length > 0) {
           const lastItem = prevHistory[prevHistory.length - 1];
           // Prevent adding duplicate consecutive user messages
+          // 同じユーザーメッセージが連続して追加されるのを防ぐ。
           if (
             lastItem.type === 'user' &&
             newItem.type === 'user' &&
             lastItem.text === newItem.text &&
             lastItem.recallText === newItem.recallText
           ) {
-            return prevHistory; // Don't add the duplicate
+            return prevHistory; // Don't add the duplicate （重複は追加しない）
           }
         }
 
@@ -156,6 +187,11 @@ export function useHistory(initialSessionId?: string): UseHistoryManagerReturn {
         // one; collapse the superseded displays the moment the new group
         // commits so live history, the Ctrl+O transcript, and every
         // re-render surface show only the latest list.
+        //
+        // 日本語
+        // 配信された report_findings のリストは、そのセッションで以前に出たリストを「置き換える」。
+        // 新しいグループが確定した瞬間に置き換えられた古い表示を畳み込み、ライブ履歴・Ctrl+O のトランスクリプト・
+        // あらゆる再描画面で最新のリストだけが表示されるようにする。
         if (
           newItem.type === 'tool_group' &&
           newItem.tools.some((tool) =>
@@ -173,9 +209,16 @@ export function useHistory(initialSessionId?: string): UseHistoryManagerReturn {
 
   /**
    * Updates an existing history item identified by its ID.
+   *
+   * 日本語
+   * ID で指定した既存の履歴項目を更新する。
+   * 【補足】Ink の <Static> は一度描画した要素を再描画しないため、更新しても画面に反映されないことがある。
+   *
    * @deprecated Prefer not to update history item directly as we are currently
    * rendering all history items in <Static /> for performance reasons. Only use
    * if ABSOLUTELY NECESSARY
+   * （非推奨: パフォーマンスのため現在すべての履歴項目を <Static /> で描画しているので、
+   * 履歴項目を直接更新するのは避けること。どうしても必要な場合にだけ使う。）
    */
   //
   const updateItem = useCallback(
@@ -229,6 +272,8 @@ export function useHistory(initialSessionId?: string): UseHistoryManagerReturn {
   }, []);
 
   // Truncates history to exclude the item with the given ID and everything after it.
+  // 指定 ID の項目とそれ以降をすべて除外するよう、履歴を切り詰める。
+  // 【補足】ID が見つからなければ何もしない。巻き戻し（rewind）や分岐（branch）系の操作で使われる【推測】。
   const truncateToItem = useCallback(
     (itemId: number) => {
       setHistory((prev) => {
@@ -239,6 +284,13 @@ export function useHistory(initialSessionId?: string): UseHistoryManagerReturn {
     [setHistory],
   );
 
+  // 【補足】古い履歴項目を圧縮してメモリ使用量を減らす（useMemoryMonitor から呼ばれる）。手順:
+  //   1. 種類ごとに件数を数える: 思考（thought）項目、画像付きアシスタント応答、出力付きツールグループ。
+  //   2. それぞれ最新 UI_COMPACT_KEEP_RECENT（20）件を残し、それより古いものを対象にする。
+  //   3. 思考項目は古いものから削除（filter）、画像付きアシスタント応答は画像を外してプレースホルダー文を追記、
+  //      ツールグループは結果表示・詳細表示・画像をプレースホルダーに置き換える（map）。
+  //   4. 何も変わらなければ元の配列 prev をそのまま返し、再レンダリングを避ける。
+  // あくまで UI 表示用の履歴の圧縮であり、モデルに送る会話履歴（コンテキスト）には影響しない。
   const compactOldItems = useCallback(() => {
     setHistory((prev) => {
       if (prev.length === 0) return prev;
@@ -327,6 +379,11 @@ export function useHistory(initialSessionId?: string): UseHistoryManagerReturn {
           // AnsiOutputDisplay, AgentResultDisplay, etc.), a lingering
           // `detailedDisplay`, or image payloads. Every retained output form
           // must participate in the same keep-recent limit.
+          //
+          // 日本語
+          // null でない resultDisplay（string、FileDiff、AnsiOutputDisplay、AgentResultDisplay などを含む）、
+          // 残っている `detailedDisplay`、または画像データがあるかを確認する。
+          // 保持されている出力の形式はすべて、同じ「直近だけ残す」上限の対象にしなければならない。
           const hasOldOutput = item.tools.some(
             (t) =>
               (t.resultDisplay != null &&
@@ -355,6 +412,13 @@ export function useHistory(initialSessionId?: string): UseHistoryManagerReturn {
                 // defeating the memory/privacy compaction. The `detailedDisplay`
                 // and `images` arms keep the guard robust when a tool carries
                 // raw detail or media without a `resultDisplay`.
+                //
+                // 日本語
+                // `detailedDisplay`（Ctrl+O の完全詳細トランスクリプト用に保持している functionResponse の生テキスト）も消す。
+                // `resultDisplay` だけを消すと、圧縮後にトランスクリプトを開き直したとき、消したはずの
+                // read/search/list の出力が再び現れ、メモリ／プライバシーのための圧縮が無意味になる。
+                // `detailedDisplay` と `images` の条件は、ツールが `resultDisplay` なしで生の詳細やメディアを
+                // 持っている場合にもガードが確実に効くようにするためのもの。
                 return {
                   ...t,
                   resultDisplay: UI_COMPACT_CLEARED_MESSAGE,

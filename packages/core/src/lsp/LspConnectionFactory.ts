@@ -4,6 +4,15 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: LSP（Language Server Protocol）サーバーとの通信路を作る。
+// - JsonRpcConnection: LSP の「Content-Length ヘッダー + JSON 本文」形式で JSON-RPC 2.0 メッセージを
+//   送受信する最小実装。リクエスト/応答の対応付け（id）、タイムアウト、サーバーからの通知・リクエストの振り分けを行う。
+// - LspConnectionFactory: 子プロセス（stdio）または TCP / UNIX ソケットで LSP サーバーに接続し、
+//   JsonRpcConnection を返す。
+// 呼び出し元: packages/core/src/lsp/lsp-server-manager.ts（サーバーの起動・接続）。
+// LspJsonRpcError は packages/core/src/lsp/native-lsp-service.ts が「メソッド未実装（-32601）」の判定に使う。
+// vscode-jsonrpc 等の外部ライブラリを使わず自前実装している。
+
 import * as cp from 'node:child_process';
 import * as net from 'node:net';
 import { StringDecoder } from 'node:string_decoder';
@@ -12,8 +21,11 @@ import type { JsonRpcMessage, LspProcessDiagnostics } from './types.js';
 import { createDebugLogger } from '../utils/debugLogger.js';
 
 const debugLogger = createDebugLogger('LSP');
+// 【補足】LSP サーバーの標準エラー出力のうち、診断用に保持する末尾の最大バイト数（8 KiB）。
 const MAX_STDERR_TAIL_BYTES = 8192;
 
+// 【補足】文字列を UTF-8 で末尾 maxBytes バイトに切り詰める。切断位置がマルチバイト文字の途中に
+// なった場合、toString('utf8') がその断片を置換文字（U+FFFD）に変えることがある。
 function trimTail(value: string, maxBytes: number): string {
   const buffer = Buffer.from(value, 'utf8');
   if (buffer.byteLength <= maxBytes) {
@@ -43,12 +55,20 @@ export class LspJsonRpcError extends Error {
   }
 }
 
+// 【補足】応答待ちリクエスト 1 件分。Promise の resolve/reject とタイムアウト用タイマーを保持し、
+// 応答（同じ id）が届いたら routeMessage() が取り出して解決する。
 interface PendingRequest {
   resolve: (value: unknown) => void;
   reject: (reason?: unknown) => void;
   timer: NodeJS.Timeout;
 }
 
+// 【補足】JSON-RPC 2.0 over LSP ベースプロトコルの接続。書き込み関数（writer）と後始末関数（disposer）を
+// 外から受け取るので、stdio でもソケットでも同じクラスを使える（依存性注入）。
+// - 送信: writeMessage() が `Content-Length: N\r\n\r\n{json}` を書く
+// - 受信: handleData() がバイトバッファからヘッダーと本文を切り出し、routeMessage() で
+//   「自分のリクエストへの応答」「サーバーからのリクエスト」「通知」に振り分ける
+// constructor の `private readonly writer` は TypeScript のパラメータプロパティ（フィールド宣言を兼ねる）。
 class JsonRpcConnection {
   private buffer = Buffer.alloc(0);
   private nextId = 1;
@@ -120,6 +140,9 @@ class JsonRpcConnection {
     }
   }
 
+  // 【補足】リクエストを送り、応答を待つ Promise を返す。id は 1 からの連番。
+  // DEFAULT_LSP_REQUEST_TIMEOUT_MS（15 秒）以内に応答がなければ reject する。
+  // 破棄済みの接続では例外にせず undefined で resolve する点に注意。
   private sendRequest(method: string, params: unknown): Promise<unknown> {
     if (this.disposed) {
       return Promise.resolve(undefined);
@@ -146,6 +169,11 @@ class JsonRpcConnection {
     return requestPromise;
   }
 
+  // 【補足】サーバー → クライアント方向のリクエスト（例: workspace/configuration）に応答する。
+  // 最後に登録されたハンドラーだけを使い、無ければ -32601（Method not found）、
+  // ハンドラーが例外を投げたら -32603（Internal error）を返す。
+  // なお現時点で packages/core/src 内に onRequest() を呼ぶ箇所は見当たらず、サーバーからの
+  // リクエストには常に -32601 が返る（Grep での確認結果）。
   private async handleServerRequest(message: JsonRpcMessage): Promise<void> {
     const handler = this.requestHandlers[this.requestHandlers.length - 1];
     if (!handler) {
@@ -179,6 +207,8 @@ class JsonRpcConnection {
     }
   }
 
+  // 【補足】受信チャンクをバッファに追加し、完全なメッセージが揃っている限りループで取り出す。
+  // ヘッダーが不完全、または本文が Content-Length に満たなければ break して次のチャンクを待つ。
   private handleData(chunk: Buffer): void {
     if (this.disposed) {
       return;
@@ -232,6 +262,10 @@ class JsonRpcConnection {
     }
   }
 
+  // 【補足】受信メッセージの振り分け:
+  //   - id あり・method なし → 自分が送ったリクエストへの応答（pendingRequests から取り出して resolve/reject）
+  //   - id あり・method あり → サーバーからのリクエスト（handleServerRequest で応答）
+  //   - id なし・method あり → 通知（登録済みの全ハンドラーに配る）
   private routeMessage(message: JsonRpcMessage): void {
     if (typeof message?.id !== 'undefined' && !message.method) {
       const pending = this.pendingRequests.get(message.id);
@@ -286,6 +320,7 @@ class JsonRpcConnection {
     }
   }
 
+  // 【補足】応答待ちのリクエストをすべて reject して片付ける（接続終了・ストリームエラー時）。
   private disposePending(error?: Error): void {
     for (const [, pending] of Array.from(this.pendingRequests)) {
       clearTimeout(pending.timer);
@@ -295,6 +330,8 @@ class JsonRpcConnection {
   }
 }
 
+// 【補足】ファクトリが返す接続一式。stdio 接続なら process と processDiagnostics、
+// ソケット接続なら socket が入る。
 interface LspConnection {
   connection: JsonRpcConnection;
   process?: cp.ChildProcess;
@@ -308,9 +345,18 @@ interface SocketConnectionOptions {
   path?: string;
 }
 
+// 【補足】LSP 接続を生成する static メソッドの集まり（インスタンス化しないユーティリティクラス）。
 export class LspConnectionFactory {
   /**
    * 创建基于 stdio 的 LSP 连接
+   *
+   * 日本語
+   * stdio（標準入出力）ベースの LSP 接続を作成する。
+   *
+   * 【補足】command を子プロセスとして起動し、stdin へ書き込み・stdout から読み取る。stderr は末尾
+   * MAX_STDERR_TAIL_BYTES 分だけ processDiagnostics.stderrTail に保持し、終了コード・シグナルも記録する
+   * （起動失敗やクラッシュの原因表示用）。'spawn' イベントが timeoutMs 以内に来なければ失敗とする。
+   * 子プロセスの 'close' で接続も終了する。
    */
   static async createStdioConnection(
     command: string,
@@ -400,6 +446,9 @@ export class LspConnectionFactory {
 
   /**
    * 创建基于 TCP 的 LSP 连接
+   *
+   * 日本語
+   * TCP ベースの LSP 接続を作成する（createSocketConnection への薄いラッパー）。
    */
   static async createTcpConnection(
     host: string,
@@ -414,6 +463,12 @@ export class LspConnectionFactory {
 
   /**
    * 创建基于 socket 的 LSP 连接（支持 TCP 或 unix socket）
+   *
+   * 日本語
+   * ソケットベースの LSP 接続を作成する（TCP または UNIX ソケットに対応）。
+   *
+   * 【補足】path があれば UNIX ソケット、なければ host（既定 127.0.0.1）と port の TCP で接続する。
+   * 'connect' が timeoutMs 以内に来なければ失敗。接続後はソケットの close / error で JSON-RPC 接続も終了する。
    */
   static async createSocketConnection(
     options: SocketConnectionOptions,
@@ -471,6 +526,12 @@ export class LspConnectionFactory {
 
   /**
    * 关闭 LSP 连接
+   *
+   * 日本語
+   * LSP 接続を閉じる。
+   *
+   * 【補足】まず LSP の shutdown リクエストで正常終了を試み、その後に子プロセスの kill や
+   * ソケットの破棄を行う（失敗してもログに残して続行する）。
    */
   static async closeConnection(lspConnection: LspConnection): Promise<void> {
     if (lspConnection.connection) {

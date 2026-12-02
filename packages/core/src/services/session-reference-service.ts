@@ -250,7 +250,8 @@ export class SessionReferenceService {
     // （custom_title システムレコード）を優先する。名前を変更したセッションが、元のプロンプト
     // ではなく選ばれた名前で表示されるようにするため。後勝ち（last-write-wins）: 名前変更の
     // たびに新しいレコードが追記されるので、最後のものが現在のタイトルとなる。
-    // 【補足】カスタムタイトルが無ければ、最初の非空ユーザー発言の 1 行目を 80 文字に切り詰めて使う。
+    // 【補足】カスタムタイトルが無ければ、最初の非空ユーザー発言の 1 行目を使う（80 文字を超える場合は
+    // 77 文字 + '...' に切り詰める）。
     let customTitle: string | undefined;
     for (const rec of records) {
       if (rec.type === 'system' && rec.subtype === 'custom_title') {

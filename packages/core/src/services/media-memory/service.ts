@@ -10,7 +10,8 @@
 //   1. recordFileRecognized() — メディアファイルの認識完了時（ファイル + バージョンを登録）
 //   2. commitPolicySucceeded() — メディア処理ポリシー成功時（実行 + 派生物 + 出力エントリを一括登録）
 // あわせて、再利用判定・条件判定・GC ルート収集などの読み出し系ヘルパーも提供する。
-// 主な呼び出し元: packages/core/src/omni/policy/orchestrator.ts、omni/policy/model-call-collection.ts、
+// 主な呼び出し元: packages/core/src/omni/index.ts（recordFileRecognized）、
+// omni/policy/orchestrator.ts、omni/policy/model-call-collection.ts、
 // omni/gc.ts（collectManagedRefs）、omni/reactive-degrade.ts（findBindingBySha256）、omni/memory-recall.ts。
 // 失敗方針: メモリはあくまで「補助」なので、永続化エラーはログに出して undefined を返し、例外は投げない。
 import { createHash } from 'node:crypto';

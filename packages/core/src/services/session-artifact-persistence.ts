@@ -20,8 +20,9 @@ export { selectActiveSideArtifactRecordUuids } from '../utils/transcript-records
 // - packages/acp-bridge/src/sessionArtifacts.ts: 実行時のアーティファクトストア（ID 生成やメタデータ予算）
 // - packages/core/src/services/sessionService.ts: 復元時の再構築、フォーク時の ID 付け替え、件数サイドカー
 // - packages/core/src/services/session-transcript-reader.ts: トランスクリプト読み込み時の集計
-// 秘密情報（トークンや API キー）を含みそうな URL/メタデータは、復元やフォークで引き継がない
-// セキュリティ上のフィルタも持つ。
+// 秘密情報（トークンや API キー）を含みそうな URL/メタデータを持つアーティファクトを、フォーク時に
+// 引き継がないセキュリティ上のフィルタ（isForkSafeArtifact）も持つ（関数名は hasRestoreUnsafe* だが、
+// このファイル内ではフォーク判定でのみ使われる）。
 
 // 【補足】永続化フォーマットのバージョン。`as const` で型を number ではなくリテラル型 2 にしている。
 export const SESSION_ARTIFACT_PERSISTENCE_VERSION = 2 as const;
@@ -144,7 +145,7 @@ export interface PersistedSessionArtifact {
 // 4. 生成元が（指定されていれば）'artifact' ツール
 // 5. url が `file:` スキームで、ホスト・クエリ・フラグメント無し、パスが
 //    `/artifacts/snapshots/<id>/index.html` で終わる
-// 偽装されたレコードを復元時に信用しないための厳密な判定。
+// 偽装されたレコードを復元時に信用しないための厳密な判定【推測】。
 // 呼び出し元: packages/acp-bridge/src/sessionArtifacts.ts、packages/core/src/tools/artifact/artifact-snapshots.ts など。
 export function getWebPreviewSnapshotId(
   artifact: Partial<PersistedSessionArtifact>,
@@ -298,7 +299,7 @@ export function sessionArtifactIdentityKey(
 // - artifacts: 現在有効な（ephemeral 以外の）アーティファクト
 // - tombstonedIds: 明示的に削除された ID（墓標）
 // - stickyEphemeralIds: ピン解除で一時扱いに固定された ID
-// - markerArtifacts: 上記 2 種の印が付いた ID のアーティファクト本体（UI 表示や再判定用）
+// - markerArtifacts: 上記 2 種の印が付いた ID のアーティファクト本体（墓標/一時扱いになった後も本体情報を保持するため【推測】）
 // - sequence / lastSnapshotSequence: 最大の連番と、最後に適用したスナップショットの連番
 export class SessionArtifactSnapshotAccumulator {
   private readonly artifacts = new Map<string, PersistedSessionArtifact>();
@@ -786,7 +787,7 @@ function isForkSafeArtifact(artifact: PersistedSessionArtifact): boolean {
   return true;
 }
 
-// 【補足】メタデータが復元/フォークに危険か: 空キー・秘密らしきキー名（token, password 等）、
+// 【補足】メタデータが復元/フォークに危険か（このファイルでは isForkSafeArtifact から使用）: 空キー・秘密らしきキー名（token, password 等）、
 // 有限でない数値、予約キー以外での秘密らしき文字列値があれば true。
 function hasRestoreUnsafeMetadata(
   metadata: Record<string, string | number | boolean | null>,
@@ -814,7 +815,7 @@ function hasRestoreUnsafeMetadata(
 // 2. ユーザー名/パスワードを含む（`https://user:pass@host`）
 // 3. クエリパラメータのキー名または値が秘密らしい（例: `?access_token=...`）
 // 4. パスのセグメント（URL デコード後）が秘密らしい値
-// 5. フラグメント（# 以降）が秘密らしい（OAuth の implicit flow ではトークンが # に入るため）
+// 5. フラグメント（# 以降）が秘密らしい（OAuth の implicit flow ではトークンが # に入り得るため【推測】）
 function hasRestoreUnsafeUrl(value: string): boolean {
   let parsed: URL;
   try {
@@ -885,7 +886,7 @@ function isSecretLikeUrlValue(value: string): boolean {
 }
 
 // 【補足】メタデータ値用の判定。URL 用より緩く、値「全体」が Bearer/sk-/GitHub トークン形式の場合のみ
-// true（ハッシュ値などの長い 16 進文字列は正当なメタデータであり得るため除外している）。
+// true（ハッシュ値などの長い 16 進文字列は正当なメタデータであり得るため除外している【推測】）。
 function isSecretLikeMetadataValue(value: string): boolean {
   return /^(?:bearer\s+\S{8,}|sk-[A-Za-z0-9_-]{12,}|(?:gh[pousr]|github_pat)_[A-Za-z0-9_/-]{12,})$/i.test(
     value.trim(),
@@ -1045,7 +1046,7 @@ function normalizePersistedChange(
 }
 
 // 【補足】アーティファクト 1 件を検証・正規化する。id と title は必須、kind/storage/source は
-// 許可リストの値でなければ破棄。status は不明なら 'missing'、retention は不明なら 'restorable' に
+// 許可リストの値でなければアーティファクトごと破棄（警告付き）。status は不明なら 'missing'、retention は不明なら 'restorable' に
 // フォールバックする。文字列フィールドは上限文字数を超えると欠落扱い（undefined）になる。
 function normalizePersistedArtifact(
   value: unknown,

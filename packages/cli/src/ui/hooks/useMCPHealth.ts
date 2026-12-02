@@ -11,8 +11,18 @@
  * consumer; the hook intentionally exposes raw counts (not just a
  * formatted label) so future surfaces (boot screen, tooltips) can
  * derive their own presentation.
+ *
+ * 日本語
+ * useMCPHealth — `mcp-client` のモジュールレベルのリスナー API から MCP サーバーの状態変化を購読し、
+ * 最新の件数で利用側を再レンダリングする。主な利用側はフッターの MCP ヘルス表示（ピル型の小さな表示）。
+ * 将来の表示面（起動画面、ツールチップなど）が独自の見せ方を導き出せるよう、このフックは
+ * 整形済みのラベルではなく、あえて生の件数を公開している。
  */
 
+// 【補足】このファイルの役割は上記のとおり。主な呼び出し元: ui/components/mcp/MCPHealthPill.tsx。
+// 状態の実体はコアの tools/mcp-status.ts がモジュールスコープで保持しており、ここではそのコピーを React state に持つ。
+// 【注意: 実装との差異】上のコメントは「`mcp-client` のリスナー API」としているが、実際の import 元は
+// tools/mcp-status.js である（リスナー API が mcp-status 側に分離されたためと思われる【推測】）。
 import { useEffect, useState } from 'react';
 import {
   MCPServerStatus,
@@ -22,13 +32,13 @@ import {
 } from '@qwen-code/qwen-code-core/tools/mcp-status.js';
 
 export interface MCPHealthSnapshot {
-  /** Total servers tracked by the registry (configured + discovered). */
+  /** Total servers tracked by the registry (configured + discovered). （レジストリが追跡しているサーバーの総数。設定済み＋検出済み。） */
   totalCount: number;
-  /** Servers currently in `DISCONNECTED` — usually means failed connect / lost link. */
+  /** Servers currently in `DISCONNECTED` — usually means failed connect / lost link. （現在 `DISCONNECTED` のサーバー数。通常は接続失敗か接続断を意味する。） */
   disconnectedCount: number;
-  /** Servers in mid-handshake. Often transient during boot or reconnect. */
+  /** Servers in mid-handshake. Often transient during boot or reconnect. （ハンドシェイク中のサーバー数。起動時や再接続時の一時的な状態であることが多い。） */
   connectingCount: number;
-  /** Servers currently `CONNECTED`. */
+  /** Servers currently `CONNECTED`. （現在 `CONNECTED` のサーバー数。） */
   connectedCount: number;
 }
 
@@ -43,6 +53,7 @@ export function useMCPHealth(): MCPHealthSnapshot {
         const next = new Map(prev);
         if (status === undefined) {
           // Server was removed from the registry (e.g. disabled via /mcp).
+          // サーバーがレジストリから削除された（例: /mcp で無効化された）。
           next.delete(name);
         } else {
           next.set(name, status);
@@ -53,6 +64,10 @@ export function useMCPHealth(): MCPHealthSnapshot {
     addMCPStatusChangeListener(listener);
     // Resync once on mount in case the registry transitioned between
     // the initial snapshot capture and listener attachment.
+    //
+    // 日本語
+    // 初期スナップショットの取得からリスナー登録までの間にレジストリの状態が変わった場合に備え、
+    // マウント時に一度だけ再同期する。
     setServers(new Map(getAllMCPServerStatuses()));
     return () => removeMCPStatusChangeListener(listener);
   }, []);

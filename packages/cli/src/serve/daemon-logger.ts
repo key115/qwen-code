@@ -16,6 +16,22 @@ import {
 } from '../config/storage-paths-lite.js';
 import { writeStderrLine } from '../utils/stdioHelpers.js';
 
+// 【補足】このファイルの役割: `qwen serve` デーモン専用のロガー。各ログ行を stderr に出すと同時に
+// （tee）、ファイル（既定 `~/.qwen/debug/daemon/daemon.log`）にも非同期で追記する。
+// 主な機能:
+// - ログ行の整形（タイムスタンプ・レベル・pid/port・OpenTelemetry の trace_id/span_id・文脈キー）
+// - ファイルのサイズ上限によるローテーション（archive/ に世代番号付きで退避）と保持数の上限
+// - 複数デーモンが同じディレクトリを使う場合の排他: proper-lockfile による「リース（lease）」で
+//   stable（共有の daemon.log）を 1 プロセスだけが所有し、取れなかったプロセスは
+//   runs/run-<runId>/ の fallback ファイルに書く
+// - 書き込みキューの上限（バックプレッシャー）と破棄レコードの集計、劣化状態（degraded）の報告
+// - ファイル出力が使えない／オプトアウト（QWEN_DAEMON_LOG_FILE=0）時は stderr のみのロガーに縮退
+// 呼び出し元: packages/cli/src/serve/run-qwen-serve.ts が resolveDaemonLogBaseDir() でディレクトリを決め、
+// initDaemonLogger({...}) で生成する。getStatus() の結果はデーモンのステータス API（daemon-status.ts）に載る。
+
+// 【補足】以下は文字列リテラルのユニオン型（Java の enum 相当）。
+// DaemonLogMode: stable=共有の daemon.log に書く / fallback=実行ごとの別ファイル / stderr-only=ファイル無し
+// DaemonLogIssue: ロガーが劣化（degraded）した理由の種類。getStatus().issues に並ぶ。
 export type DaemonLogLevel = 'INFO' | 'WARN' | 'ERROR';
 export type DaemonLogMode = 'stable' | 'fallback' | 'stderr-only';
 export type DaemonLogHealth = 'ok' | 'degraded';
@@ -36,6 +52,8 @@ export interface DaemonLoggerStatus {
   droppedBytes: number;
 }
 
+// 【補足】ログ行に付与する文脈情報。既知のキー（route など）に加えて、
+// `[key: string]: unknown` のインデックスシグネチャにより任意のキーも渡せる（Java の Map<String,Object> に近い）。
 export interface DaemonLogContext {
   route?: string;
   sessionId?: string;
@@ -50,6 +68,8 @@ interface DaemonTraceContext {
   spanId: string;
 }
 
+// 【補足】文脈キーの出力順を固定するための並び。`as const` で readonly のタプル型（各要素はリテラル型）になる。
+// 固定キー以外は renderCtx() で名前順にソートして後ろに並べるため、ログ行の形が安定し grep しやすい。
 const FIXED_CTX_ORDER = [
   'route',
   'sessionId',
@@ -72,6 +92,15 @@ const ISSUE_ORDER: readonly DaemonLogIssue[] = [
   'lease_compromised',
 ];
 
+// 【補足】既定のポリシー値:
+// - maxBytes: アクティブファイル 1 つあたり 10 MiB を超えたらローテーション
+// - maxArchives: アーカイブは最大 4 世代保持
+// - maxRecordBytes: 1 レコード 256 KiB を超えたら切り詰め（capUtf8Record）
+// - maxPendingBytes: 未書き込みキュー合計 4 MiB を超えたらファイル側のコピーを破棄
+// - stable/maintenanceAcquireBudgetMs: ロック取得の再試行に使う時間予算
+// - lockStaleMs / lockUpdateMs: ロックを「放置された」とみなす時間と、mtime 更新の間隔
+// - rotationRetryIntervalMs: ローテーション失敗後に再試行するまでの間隔
+// - closeDrainBudgetMs: close() 時に未書き込みキューの排出を待つ最大時間
 const DEFAULT_POLICY: DaemonLoggerPolicy = {
   maxBytes: 10 * 1024 * 1024,
   maxArchives: 4,
@@ -85,17 +114,23 @@ const DEFAULT_POLICY: DaemonLoggerPolicy = {
   closeDrainBudgetMs: 2_000,
 };
 
+// 【補足】アーカイブ名の形式: daemon-<12 桁の世代番号>-<ISO 時刻から記号を除いたもの>-<8 桁の乱数 16 進>.log
+// fallback ディレクトリ名の形式: run-<32 桁 16 進の runId>。
+// ファイルは所有者のみ読み書き可（0o600）、ディレクトリは所有者のみ（0o700）。ログに機微情報が載りうるため。
 const ARCHIVE_RE = /^daemon-(\d{12})-(\d{8}T\d{9}Z)-([0-9a-f]{8})\.log$/;
 const FALLBACK_DIR_RE = /^run-[0-9a-f]{32}$/;
 const ARCHIVE_NAME_ATTEMPTS = 3;
 const FILE_MODE = 0o600;
 const DIRECTORY_MODE = 0o700;
 
+// 【補足】値に空白や `=` が含まれると `key=value` 形式が崩れるため、その場合だけ JSON 文字列としてクォートする。
 function renderCtxValue(value: unknown): string {
   const s = String(value);
   return /[\s=]/.test(s) ? JSON.stringify(s) : s;
 }
 
+// 【補足】文脈オブジェクトを `key=value key=value ` 形式の文字列にする。固定キーを先に、その他のキーを
+// 名前順で後に並べる。trace_id/span_id は renderTraceContext() 側で出すので ctx からは除外する。
 function renderCtx(ctx: DaemonLogContext | undefined): string {
   if (!ctx) return '';
   const parts: string[] = [];
@@ -120,6 +155,9 @@ function renderCtx(ctx: DaemonLogContext | undefined): string {
   return parts.length > 0 ? parts.join(' ') + ' ' : '';
 }
 
+// 【補足】現在アクティブな OpenTelemetry のスパンから trace_id / span_id を取り出す。
+// 記録中（isRecording）で、有効かつサンプリング対象（SAMPLED フラグあり）のスパンに限る。
+// 取得中の例外は握りつぶして undefined を返す（ログ出力がトレーシングの不具合で失敗しないように）。
 function getActiveTraceContext(): DaemonTraceContext | undefined {
   try {
     const span = trace.getActiveSpan();
@@ -148,6 +186,7 @@ function renderTraceContext(
     : '';
 }
 
+// 【補足】エラーのスタックトレース（無ければ "名前: メッセージ"）を、各行 2 スペース字下げして本文の後に付ける。
 function renderErr(err: Error | undefined): string {
   if (!err) return '';
   const body = err.stack ?? `${err.name ?? 'Error'}: ${err.message}`;
@@ -176,6 +215,9 @@ interface BuildDaemonLogRecordArgs extends BuildDaemonLogLineArgs {
 // The daemon's own log identity, shared by reference so the late-bound port
 // (set once listening) reaches every stderr line — including the bare
 // diagnostics that bypass the tee — without each sink keeping its own copy.
+// デーモン自身のログ上の識別情報。参照で共有されるので、後から決まるポート（listen 開始後に設定）が
+// すべての stderr 行（tee を経由しない素の診断出力も含む）に反映される。各出力先が個別のコピーを
+// 持つ必要がない。
 interface DaemonLogIdentity {
   pid: number;
   port?: number;
@@ -190,6 +232,9 @@ function renderIdentityPrefix(identity: DaemonLogIdentity): string {
 // Identity keys belong to the daemon prefix, never to caller context: a
 // worker pid travels as `childPid`, so a stray `pid`/`port`/`runId` in ctx
 // must not produce a second, conflicting key in either sink.
+// 識別キーはデーモンのプレフィックスに属し、呼び出し側の文脈には決して属さない。ワーカーの pid は
+// `childPid` として渡されるので、ctx に紛れ込んだ `pid`/`port`/`runId` が、どちらの出力先でも
+// 2 つ目の矛盾するキーを生まないようにする（stripIdentityCtx() で除去する）。
 const IDENTITY_CTX_KEYS: ReadonlySet<string> = new Set([
   'runId',
   'pid',
@@ -205,6 +250,9 @@ function stripIdentityCtx(
   );
 }
 
+// 【補足】stderr 用のログ行を組み立てる。形式の例:
+// `2026-01-01T00:00:00.000Z [INFO] [DAEMON] pid=123 port=4170 [trace_id=… span_id=…] route=/x メッセージ`
+// ファイル用（buildDaemonFileLogLine）との違いは、先頭に runId を含むかどうか。
 function formatDaemonLogLine(args: BuildDaemonLogRecordArgs): string {
   const ts = args.now.toISOString();
   const identityStr =
@@ -220,6 +268,8 @@ export function buildDaemonLogLine(args: BuildDaemonLogLineArgs): string {
   return formatDaemonLogLine(args);
 }
 
+// 【補足】ファイル用のログ行。複数デーモンの実行を見分けられるよう runId を必ず含める
+// （stable の daemon.log は再起動をまたいで追記されるため）。
 function buildDaemonFileLogLine(
   args: BuildDaemonLogRecordArgs,
   runId: string,
@@ -233,6 +283,11 @@ function buildDaemonFileLogLine(
   return `${args.now.toISOString()} [${args.level}] [DAEMON] runId=${runId} pid=${pid}${portStr} ${traceStr}${ctxStr}${args.message}\n${renderErr(args.err)}`;
 }
 
+// 【補足】デーモンロガーの公開インターフェース。
+// - info/warn/error: stderr とファイルの両方に出す（tee）。呼び出しは同期で、ファイル書き込みは裏で非同期に進む。
+// - raw: 整形済みの行をファイルにだけ出す（stderr には出さない）。
+// - getStatus: 劣化状態・破棄件数などのスナップショット（ステータス API 用）。
+// - flush: 現時点のキューが書き終わるまで待つ Promise。close: 排出してリースを解放する（時間予算付き、reject しない）。
 export interface DaemonLogger {
   info(message: string, ctx?: DaemonLogContext): void;
   warn(message: string, ctx?: DaemonLogContext): void;
@@ -240,6 +295,8 @@ export interface DaemonLogger {
   raw(line: string, level?: 'info' | 'warn' | 'error'): void;
   // The listening port is only known after listen succeeds (ephemeral port 0,
   // EADDRINUSE fallback), so it cannot be an init option.
+  // listen するポートは listen 成功後にしか分からない（エフェメラルポート 0 の指定や、
+  // EADDRINUSE 時のフォールバックがあるため）ので、初期化オプションにはできない。
   setPort(port: number): void;
   getLogPath(): string;
   getDaemonId(): string;
@@ -261,6 +318,8 @@ export interface DaemonLoggerPolicy {
   closeDrainBudgetMs: number;
 }
 
+// 【補足】`Pick<T, K>` は型 T から指定キーだけを抜き出すユーティリティ型。ロガーが使う fs.promises の
+// メソッドだけを型として定義し、テストでは偽の fs（InitDaemonLoggerOptions.fs）を差し込めるようにしている。
 type DaemonLoggerFs = Pick<
   typeof nodeFs.promises,
   | 'appendFile'
@@ -280,6 +339,8 @@ type DaemonLoggerFs = Pick<
 
 type AcquireLock = typeof lockfile.lock;
 
+// 【補足】initDaemonLogger の引数。boundWorkspace 以外は省略可能で、主にテスト用の差し込み口
+// （時計・stderr 出力先・fs・ロック取得関数・runId・ポリシー上書きなど）。
 export interface InitDaemonLoggerOptions {
   boundWorkspace: string;
   pid?: number;
@@ -293,6 +354,9 @@ export interface InitDaemonLoggerOptions {
   acquireLock?: AcquireLock;
 }
 
+// 【補足】ロック（リース）の状態。compromised=ロックが他者に奪われた・更新できなくなった
+// （proper-lockfile の onCompromised で検知）。released=自分で解放済み。
+// どちらかが真になったら、そのリースで守られたファイルへの変更は一切行わない（fileMutationAllowed 等で確認）。
 interface LeaseHandle {
   compromised: boolean;
   released: boolean;
@@ -304,6 +368,9 @@ interface ArchiveEntry {
   generation: number;
 }
 
+// 【補足】「ファミリー」= アクティブなログファイルとそのアーカイブディレクトリ、およびそれを守るリースの組。
+// stable: <baseDir>/daemon/daemon.log + daemon/archive/
+// fallback: <baseDir>/daemon/runs/run-<runId>/daemon.log + .../archive/
 interface DaemonLogFamily {
   mode: 'stable' | 'fallback';
   activePath: string;
@@ -313,6 +380,11 @@ interface DaemonLogFamily {
   lease: LeaseHandle;
 }
 
+// 【補足】ファイル出力側の可変状態。
+// - currentBytes: アクティブファイルの現在サイズ（ローテーション判定に使う）
+// - exclusiveBootCreate: fallback の最初の書き込みは 'wx'（既存なら失敗）で新規作成する
+// - poisoned: 書き込み失敗やリース喪失で、この実行中はファイル出力を停止したことを示す
+// - nextRotationRetryAt: ローテーション失敗後、次に試してよい単調時計（performance.now）上の時刻
 interface FileSinkState {
   currentBytes: number;
   archives: ArchiveEntry[];
@@ -331,6 +403,8 @@ interface ConcreteLoggerHandle {
   ): Promise<'written' | 'dropped' | 'unknown'>;
 }
 
+// 【補足】ログの基準ディレクトリの決定順: 環境変数 QWEN_RUNTIME_DIR → 設定の runtimeOutputDir →
+// グローバルの ~/.qwen。resolveDaemonLogBaseDir() はその下の `debug` を返す。
 function getRuntimeBaseDir(runtimeOutputDir?: string, cwd?: string): string {
   const envDir = process.env['QWEN_RUNTIME_DIR'];
   if (envDir) return resolveConfigPathLite(envDir);
@@ -345,12 +419,14 @@ export function resolveDaemonLogBaseDir(
   return nodePath.join(getRuntimeBaseDir(runtimeOutputDir, cwd), 'debug');
 }
 
+// 【補足】QWEN_DAEMON_LOG_FILE=0/false/off/no ならファイル出力をしない（stderr のみ）。
 function isOptedOut(): boolean {
   const raw = process.env['QWEN_DAEMON_LOG_FILE'];
   if (!raw) return false;
   return ['0', 'false', 'off', 'no'].includes(raw.trim().toLowerCase());
 }
 
+// 【補足】ワークスペースパスの SHA-256 の先頭 8 桁。起動ログに載せ、パスを見ずにワークスペースを識別できるようにする。
 function computeWorkspaceHash(boundWorkspace: string): string {
   return crypto
     .createHash('sha256')
@@ -363,6 +439,8 @@ function computeDaemonId(pid: number): string {
   return `daemon:${pid}`;
 }
 
+// 【補足】Node のシステムエラー（ErrnoException）で、code が指定値（ENOENT / ELOCKED 等）かを判定する型安全なヘルパー。
+// catch した値は TS では unknown 型なので、instanceof と 'code' in で絞り込んでから参照する。
 function isErrno(error: unknown, code: string): boolean {
   return (
     error instanceof Error &&
@@ -371,6 +449,8 @@ function isErrno(error: unknown, code: string): boolean {
   );
 }
 
+// 【補足】既定ポリシーに上書き値をマージし、妥当性を検証する（負数・非有限値・サイズ系の 0・
+// レコード上限がファイル上限やキュー上限を超える設定は TypeError）。
 function resolvePolicy(
   overrides: Partial<DaemonLoggerPolicy> | undefined,
 ): DaemonLoggerPolicy {
@@ -420,6 +500,8 @@ function statusSnapshot(
   };
 }
 
+// 【補足】ファイル出力なしの縮退ロガー。オプトアウト時や、ファイル出力の初期化に失敗した場合に使う。
+// raw() は何もしない（ファイル専用のため）。getLogPath() は空文字列を返す。
 function createStderrOnlyLogger(input: {
   runId: string;
   identity: DaemonLogIdentity;
@@ -465,6 +547,9 @@ function createStderrOnlyLogger(input: {
   };
 }
 
+// 【補足】レコードを UTF-8 で maxBytes 以内に切り詰め、末尾に `[truncated originalBytes=N]` を付ける。
+// while ループは、切断位置が UTF-8 のマルチバイト文字の途中（継続バイト 0b10xxxxxx）にならないよう、
+// 文字の先頭バイトまで戻している（日本語などが文字化けしないように）。
 function capUtf8Record(record: string, maxBytes: number): string {
   const bytes = Buffer.from(record, 'utf8');
   if (bytes.length <= maxBytes) return record;
@@ -482,6 +567,9 @@ function capUtf8Record(record: string, maxBytes: number): string {
   return bytes.subarray(0, prefixBytes).toString('utf8') + marker;
 }
 
+// 【補足】dirPath が「シンボリックリンクではない本物のディレクトリ」であることを保証する（無ければ 0o700 で作成）。
+// lstat（リンクを辿らない stat）を使うのは、シンボリックリンク経由で他の場所へ書かせる攻撃を防ぐため。
+// mutationAllowed が false（リースを失った等）なら作成しない。
 async function ensureRealDirectory(
   fs: DaemonLoggerFs,
   dirPath: string,
@@ -522,6 +610,8 @@ async function activeFileSize(
   }
 }
 
+// 【補足】既存ファイルの最後の 1 バイトが改行かを確認する。前回のプロセスが行の途中でクラッシュした場合、
+// 起動ログの前に改行を補い、previousTailIncomplete=true を記録するために使う（initDaemonLogger の tryFamily 参照）。
 async function lastByteIsNewline(
   fs: DaemonLoggerFs,
   activePath: string,
@@ -542,6 +632,8 @@ function archiveTimestamp(now: Date): string {
   return now.toISOString().replace(/[-:.]/g, '');
 }
 
+// 【補足】アーカイブディレクトリから命名規則に合うファイルだけを集め、世代番号（同じなら名前）の昇順に並べる。
+// 先頭が最古、末尾が最新。
 async function scanArchives(
   fs: DaemonLoggerFs,
   archiveDir: string,
@@ -560,6 +652,8 @@ async function scanArchives(
   return archives;
 }
 
+// 【補足】ロック取得の再試行設定。予算 0 なら再試行しない（即座に ELOCKED で失敗）。それ以外は
+// 50ms から最大 400ms まで倍々に待つ指数バックオフ（ランダム揺らぎ付き）で、合計 maxRetryTime まで。
 function lockRetries(maxRetryTime: number): lockfile.LockOptions['retries'] {
   if (maxRetryTime <= 0) return 0;
   return {
@@ -572,6 +666,11 @@ function lockRetries(maxRetryTime: number): lockfile.LockOptions['retries'] {
   };
 }
 
+// 【補足】proper-lockfile でロック（リース）を取得し、LeaseHandle に包んで返す。
+// proper-lockfile はロックディレクトリ（lockPath）を作り、update 間隔で mtime を更新し続ける。
+// stale 時間を超えて更新されていないロックは「放置」とみなされ他者が奪える。奪われた等の異常は
+// onCompromised で通知されるので、lease.compromised を立てて以降のファイル変更を止める。
+// 取得直後にロックディレクトリの権限を 0o700 にし、失敗したらロックを解放して例外を投げ直す。
 async function acquireLease(input: {
   fs: DaemonLoggerFs;
   acquireLock: AcquireLock;
@@ -600,6 +699,8 @@ async function acquireLease(input: {
       } catch {
         // A diagnostic sink failure must not restore proper-lockfile's
         // default process-throwing compromise behavior.
+        // 診断出力先の失敗によって、proper-lockfile 既定の「compromise 時にプロセスで例外を投げる」
+        // 振る舞いに戻ってしまってはならない（ここで例外を握りつぶすのはそのため）。
       }
     },
   });
@@ -623,6 +724,8 @@ async function acquireLease(input: {
   return lease;
 }
 
+// 【補足】daemon/latest というシンボリックリンクを現在のアクティブログに向け直す（ベストエフォート）。
+// 運用者が `tail -f .../daemon/latest` のように最新ログを辿れるようにするため。
 async function updateLatestBestEffort(
   fs: DaemonLoggerFs,
   daemonDir: string,
@@ -635,15 +738,20 @@ async function updateLatestBestEffort(
     await fs.unlink(linkPath);
   } catch {
     // Missing or inaccessible aliases are non-fatal.
+    // エイリアス（latest リンク）が無い・アクセスできない場合も致命的ではない。
   }
   if (!mutationAllowed()) return;
   try {
     await fs.symlink(nodePath.relative(daemonDir, targetPath), linkPath);
   } catch {
     // Symlink creation is best-effort, especially on Windows.
+    // シンボリックリンクの作成はベストエフォート（特に Windows では権限の都合で失敗しやすい）。
   }
 }
 
+// 【補足】runs/recent-fallback ファイル（「直近の fallback ディレクトリ名」を記録したロケーター）を読む。
+// 内容が命名規則に合わなければ無視する。writeRecentFallback() は一時ファイルに書いてから rename する
+// （rename はアトミックなので、読み手が書きかけの内容を見ることがない）。
 async function readRecentFallback(
   fs: DaemonLoggerFs,
   runsDir: string,
@@ -731,6 +839,14 @@ async function fallbackActivityMtime(
   }
 }
 
+// 【補足】runs/ 配下の古い fallback ディレクトリを掃除する。手順:
+// 1. 各 run-* ディレクトリの所有者ロック（.owner.lock）を再試行なしで取得を試みる
+//    - ELOCKED（他のデーモンが使用中）なら live として残す
+//    - 取れたものは非アクティブ（inactive）として最終更新時刻と共に保持
+// 2. 非アクティブのうち 1 つだけを残す（優先順: preferredInactive → ロケーターが指すもの → 最も新しいもの）
+// 3. 残り以外の非アクティブなディレクトリを削除し、ロケーター（recent-fallback）を更新
+// 4. finally で、まだ解放していないロックをすべて解放
+// 呼び出し元: allocateFallbackFamily / closeFallbackFamily / cleanupFallbacksBestEffort（いずれもメンテナンスロック保持中）。
 async function cleanupFallbackFamilies(input: {
   fs: DaemonLoggerFs;
   acquireLock: AcquireLock;
@@ -832,6 +948,8 @@ async function cleanupFallbackFamilies(input: {
   }
 }
 
+// 【補足】runs/ ディレクトリ全体の保守用ロック（.maintenance.lock）。fallback ディレクトリの作成・削除・
+// ロケーター更新を複数デーモン間で直列化するために使う。
 async function acquireMaintenanceLease(input: {
   fs: DaemonLoggerFs;
   acquireLock: AcquireLock;
@@ -850,6 +968,9 @@ async function acquireMaintenanceLease(input: {
   });
 }
 
+// 【補足】stable ログが他のデーモンに所有されている等で使えないとき、この実行専用の fallback ファミリー
+// （runs/run-<runId>/）を確保する。保守ロック取得 → 古い fallback の掃除 → ディレクトリ作成 →
+// 所有者ロック取得 → 保守ロック解放、の順。途中で失敗したら作ったディレクトリとロックを片付けて例外を投げ直す。
 async function allocateFallbackFamily(input: {
   fs: DaemonLoggerFs;
   acquireLock: AcquireLock;
@@ -926,6 +1047,8 @@ async function allocateFallbackFamily(input: {
   };
 }
 
+// 【補足】確保したが初期化に失敗した fallback ディレクトリを（可能なら）削除する。保守ロックが取れない・
+// リースが奪われている場合は削除せずロック解放だけ行う（他者の管理下にあるかもしれないため）。
 async function removeFailedFallbackBestEffort(input: {
   fs: DaemonLoggerFs;
   acquireLock: AcquireLock;
@@ -967,6 +1090,8 @@ async function removeFailedFallbackBestEffort(input: {
   }
 }
 
+// 【補足】fallback ロガーの close 時処理。所有者ロックを解放した上で、自分のディレクトリを
+// 「残す非アクティブ」に指定して掃除し、ロケーターを自分に向ける（次回の調査で直近のログを見つけやすくするため）。
 async function closeFallbackFamily(input: {
   fs: DaemonLoggerFs;
   acquireLock: AcquireLock;
@@ -1013,6 +1138,8 @@ async function closeFallbackFamily(input: {
   }
 }
 
+// 【補足】stable ログを確保できたデーモンが、起動時に古い fallback ディレクトリを掃除する（ベストエフォート）。
+// runs/ が無ければ何もしない。保守ロックが他者に取られていれば（ELOCKED）黙って諦める。
 async function cleanupFallbacksBestEffort(input: {
   fs: DaemonLoggerFs;
   acquireLock: AcquireLock;
@@ -1059,6 +1186,14 @@ async function cleanupFallbacksBestEffort(input: {
   }
 }
 
+// 【補足】ファイル出力ありのロガー本体を作る。設計の要点:
+// - 書き込みは `pending` という Promise チェーンに順番に連結し、1 件ずつ直列に appendFile する
+//   （Node はシングルスレッドだが、非同期 I/O の完了順を保証するためにチェーンで直列化する）。
+// - pendingBytes がポリシー上限を超えると、新しいレコードのファイル側コピーは破棄して件数・バイト数を数える
+//   （stderr 側には常に出る）。後で「破棄された」旨の要約レコードをファイルに書く。
+// - ローテーション: 書き込むとサイズ上限を超える場合、アクティブファイルを archive/ に rename してから書く。
+// - 書き込み失敗やリース喪失時は poisoned にして、この実行中はファイル出力を止める。
+// 戻り値の writeInitialRecord は initDaemonLogger が起動ログを同期的に（await して）書くために使う。
 function createConcreteLogger(input: {
   fs: DaemonLoggerFs;
   acquireLock: AcquireLock;
@@ -1085,6 +1220,8 @@ function createConcreteLogger(input: {
   let acceptingFileRecords = true;
   let closePromise: Promise<void> | undefined;
 
+  // 【補足】ファイルに書けなかったレコードを計上する。キュー溢れの場合は、溢れが続いている間（overflowEpisode）
+  // 最初の 1 回だけ stderr に通知する。
   const markDropped = (bytes: number, queueOverflow = false) => {
     droppedRecords += 1;
     droppedBytes += bytes;
@@ -1123,11 +1260,15 @@ function createConcreteLogger(input: {
     );
   };
 
+  // 【補足】ファイルを変更してよいかの判定。poisoned でなく、リースが奪われても解放されてもいないこと。
+  // 非同期処理の各 await の前後で何度も確認しているのは、待っている間にリースを失う可能性があるため。
   const fileMutationAllowed = (): boolean =>
     !input.state.poisoned &&
     !input.family.lease.compromised &&
     !input.family.lease.released;
 
+  // 【補足】ローテーション前にアーカイブディレクトリを用意し、既存アーカイブを再スキャンして次の世代番号を決める。
+  // 以前失敗していて再試行時刻前なら何もせず false を返す。
   const prepareArchives = async (): Promise<boolean> => {
     if (
       !input.state.archiveAvailable &&
@@ -1159,6 +1300,7 @@ function createConcreteLogger(input: {
     }
   };
 
+  // 【補足】新しいアーカイブを 1 つ追加しても maxArchives を超えないよう、最古のアーカイブから削除する。
   const pruneForRotation = async (): Promise<boolean> => {
     while (input.state.archives.length >= input.policy.maxArchives) {
       if (!fileMutationAllowed()) return false;
@@ -1182,6 +1324,8 @@ function createConcreteLogger(input: {
     return true;
   };
 
+  // 【補足】次のアーカイブファイル名を決める。乱数部分が既存ファイルと衝突しないかを lstat で確認し、
+  // 最大 ARCHIVE_NAME_ATTEMPTS 回まで作り直す。世代番号が 12 桁を超える場合は諦める。
   const archivePath = async (): Promise<ArchiveEntry | undefined> => {
     const generation = input.state.nextArchiveGeneration;
     if (generation > 999_999_999_999) {
@@ -1209,6 +1353,11 @@ function createConcreteLogger(input: {
     return undefined;
   };
 
+  // 【補足】アクティブファイルに 1 レコードを書く中核処理。戻り値:
+  // 'written'=書けた / 'dropped'=書かなかった（ローテーション不能・リース喪失など）/
+  // 'unknown'=書き込み中に失敗し、書けたかどうか分からない（以降 poisoned）。
+  // 手順: (1) ローテーション要否を判定 → (2) 必要ならアーカイブ準備・古いものの削除・rename
+  // → (3) fallback の初回は 'wx' で新規作成、それ以外は 'a'（追記）で書く。
   const appendActive = async (
     record: string,
     forceRotation = false,
@@ -1278,6 +1427,7 @@ function createConcreteLogger(input: {
     }
   };
 
+  // 【補足】まだファイルに報告していない破棄件数・バイト数があれば、その要約 WARN レコードを作る。
   const unreportedDropRecord = (): string | undefined => {
     const records = droppedRecords - reportedDroppedRecords;
     const bytes = droppedBytes - reportedDroppedBytes;
@@ -1298,6 +1448,10 @@ function createConcreteLogger(input: {
     );
   };
 
+  // 【補足】レコードを書き込みキュー（pending チェーン）に積む。キュー上限を超えるなら積まずに false を返す。
+  // callerOriginated=true は利用者のログ（破棄時に計上する）、false はロガー内部の要約レコード。
+  // `.catch(() => {})` でチェーンが reject 状態にならないようにし、後続のレコードの書き込みを止めない。
+  // `.finally` で書き込み完了（成否問わず）時に pendingBytes を減らす。
   const enqueueRecord = (
     record: string,
     callerOriginated: boolean,
@@ -1335,6 +1489,8 @@ function createConcreteLogger(input: {
     return true;
   };
 
+  // 【補足】未報告の破棄があれば、次のレコードの前に要約レコードを積む。要約が書けたときだけ「報告済み」の値を進める。
+  // 同時に複数の要約を積まないよう dropSummaryPending で制御する。
   const enqueueDropSummary = (): void => {
     if (dropSummaryPending) return;
     const summary = unreportedDropRecord();
@@ -1366,6 +1522,8 @@ function createConcreteLogger(input: {
     enqueueRecord(record, true);
   };
 
+  // 【補足】tee（T 字分岐）: 同じログを stderr へ同期的に出し、ファイル用のレコードもキューに積む。
+  // stderr とファイルで同じタイムスタンプ・トレース情報を使うため、先に 1 回だけ取得している。
   const tee = (
     level: DaemonLogLevel,
     message: string,
@@ -1399,6 +1557,8 @@ function createConcreteLogger(input: {
     );
   };
 
+  // 【補足】close 時の後始末: キューの排出を待ち、未報告の破棄要約を書き、ファミリーに応じてリースを解放する
+  // （fallback なら closeFallbackFamily で掃除とロケーター更新も行う）。
   const finalize = async (): Promise<void> => {
     await pending;
     const summary = unreportedDropRecord();
@@ -1460,6 +1620,9 @@ function createConcreteLogger(input: {
         droppedBytes,
       ),
     flush: () => pending,
+    // 【補足】close は冪等（2 回目以降は同じ Promise を返す）。finalize と期限（closeDrainBudgetMs）の
+    // Promise.race で、時間予算を超えたら警告を出して先に resolve する（シャットダウンを止めないため）。
+    // タイマーは unref() しており、このタイマーだけが原因でプロセス終了が遅れることはない。
     close: () => {
       if (closePromise) return closePromise;
       acceptingFileRecords = false;
@@ -1473,6 +1636,7 @@ function createConcreteLogger(input: {
           );
         } catch {
           // close() is non-rejecting even if stderr itself is unavailable.
+          // stderr 自体が使えない場合でも close() は reject しない。
         }
       });
       let timeout: NodeJS.Timeout | undefined;
@@ -1485,6 +1649,7 @@ function createConcreteLogger(input: {
             );
           } catch {
             // close() is non-rejecting even if stderr itself is unavailable.
+            // stderr 自体が使えない場合でも close() は reject しない。
           } finally {
             resolve();
           }
@@ -1500,6 +1665,15 @@ function createConcreteLogger(input: {
   return { logger, writeInitialRecord: appendActive };
 }
 
+// 【補足】デーモンロガーを初期化して返すエントリポイント（run-qwen-serve.ts から呼ばれる）。
+// どの経路でも例外は投げず、最悪でも stderr のみのロガーを返す。決定の流れ:
+// 1. オプトアウトなら stderr のみ
+// 2. <baseDir>/daemon ディレクトリを用意（失敗なら stderr のみ）
+// 3. stable ログのロック（.stable-writer.lock）を最大 stableAcquireBudgetMs まで再試行して取得
+//    → 取れたら daemon.log で初期化し、latest リンク更新と古い fallback の掃除をして返す
+//    → ELOCKED（他のデーモンが所有）や失敗なら 4 へ
+// 4. fallback ファミリー（runs/run-<runId>/）を確保して初期化し、ロケーターを更新して返す
+// 5. それも失敗したら stderr のみ
 export async function initDaemonLogger(
   opts: InitDaemonLoggerOptions,
 ): Promise<DaemonLogger> {
@@ -1515,15 +1689,19 @@ export async function initDaemonLogger(
   const acquireLock = opts.acquireLock ?? lockfile.lock;
   const issues = new Set<DaemonLogIssue>();
   const warned = new Set<string>();
+  // 【補足】同じキーの警告は 1 回だけ stderr に出す（ログ出力の失敗が延々と stderr を埋めないように）。
   const warnOnce = (key: string, message: string) => {
     if (warned.has(key)) return;
     warned.add(key);
     try {
       // Bare diagnostics bypass the tee, so they carry the identity here —
       // the write-failure line is the one an operator greps in a shared sink.
+      // 素の診断出力は tee を経由しないので、ここで識別情報（pid/port）を付ける。
+      // 書き込み失敗の行は、運用者が共有のログ収集先で grep する対象になるため。
       stderr(`${renderIdentityPrefix(identity)}${message}`);
     } catch {
       // Internal diagnostics must not bypass lease cleanup paths.
+      // 内部診断の失敗（例外）によって、リースの後始末処理が飛ばされてはならない。
     }
   };
 
@@ -1559,6 +1737,7 @@ export async function initDaemonLogger(
     });
   }
 
+  // 【補足】リースが奪われたら、現在のファイル状態を poisoned にしてファイル出力を即座に止める。
   let currentState: FileSinkState | undefined;
   const onCompromised = (error: Error) => {
     issues.add('lease_compromised');
@@ -1569,6 +1748,11 @@ export async function initDaemonLogger(
     );
   };
 
+  // 【補足】指定ファミリー（stable / fallback）でファイルロガーの構築を試みる。成功ならロガー、失敗なら undefined。
+  // 手順: 既存サイズと末尾改行を確認 → アーカイブをスキャン → 状態を作る → 起動ログ "daemon started" を書く
+  // （書けなければ失敗扱い）→ 保持数を超えた古いアーカイブを削除。
+  // 末尾が改行でない（前回が途中で終わった）場合は、先頭に改行を補い previousTailIncomplete=true を付けた
+  // 起動レコードを使う。ただしローテーションが起きる場合は新ファイルに書くので補正は不要。
   const tryFamily = async (
     family: DaemonLogFamily,
   ): Promise<DaemonLogger | undefined> => {
@@ -1724,6 +1908,7 @@ export async function initDaemonLogger(
     }
   };
 
+  // 【補足】stable ログ（共有の daemon/daemon.log）の確保を試みる。
   try {
     const stableLease = await acquireLease({
       fs,
@@ -1801,6 +1986,7 @@ export async function initDaemonLogger(
     }
   }
 
+  // 【補足】stable が使えなかったので、この実行専用の fallback ログで初期化を試みる。
   let fallbackFamily: DaemonLogFamily | undefined;
   try {
     fallbackFamily = await allocateFallbackFamily({

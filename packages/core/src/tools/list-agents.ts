@@ -21,6 +21,16 @@ import {
   type ToolResult,
 } from './tools.js';
 
+// 【補足】このファイルの役割: LLM 向けツール `list_agents` の実装。
+// 次の 2 種類の「メッセージを送れる相手」を JSON で一覧化して LLM に返す。
+//   1. このセッション内のバックグラウンドサブエージェント（BackgroundTaskRegistry に登録されたもの）
+//   2. 同じマシン上で到達可能な他の Qwen Code セッション（ピア。../ipc/peer-directory.ts で発見）
+// LLM はここで得た task_id や "to" を send_message ツールの宛先に使う。
+// 登録: packages/core/src/config/config.ts で new ListAgentsTool(this) として遅延登録される。
+// Agent Team のチームメイトは別の仕組み（チームメッセージング）で結果が届くため、ここには載せない。
+
+// 【補足】引数なしツールなので、パラメータ型は「キーを一切持たないオブジェクト」
+// （Record<string, never> は、どのキーの値も never＝存在し得ないことを表す型）。
 export type ListAgentsParams = Record<string, never>;
 
 class ListAgentsInvocation extends BaseToolInvocation<
@@ -38,6 +48,12 @@ class ListAgentsInvocation extends BaseToolInvocation<
     return 'List ordinary background subagents and reachable sessions';
   }
 
+  // 【補足】処理の流れ:
+  //   1. バックグラウンド化されたサブエージェントを列挙し、送信可否（can_message）や
+  //      再開不可の理由（resume_blocked_reason）を付けて snake_case の JSON 形に変換する。
+  //   2. 自分の受信箱（inbox）がある場合だけ、他セッション（ピア）を列挙し自分自身を除外する。
+  //   3. 予約済みの宛先名と衝突しない、一意に届く宛先文字列（to）だけを広告する。
+  //   4. どちらも 0 件なら説明的なメッセージ、あれば JSON 文字列を llmContent として返す。
   async execute(): Promise<ToolResult> {
     const agents = this.config
       .getBackgroundTaskRegistry()
@@ -75,6 +91,19 @@ class ListAgentsInvocation extends BaseToolInvocation<
     // stopped meaning "the same session" once a process could host
     // several: they share one inbox, so filtering on it would hide every
     // sibling of this session from the listing.
+    //
+    // 日本語
+    // ピアセッションは、このセッション自身が受信箱（inbox）を持っている場合にだけ一覧に出す。
+    // 受信箱が無いとメッセージを送れても返信を受け取れず、一方通行のアドレスを広告すると
+    // まさにその状況を招くため。
+    // このセッションのあらゆる「化身（incarnation）」を除外する: 別ペインで
+    // `qwen --resume <id>` を実行すると同じ ID が別プロセスで動き、ここで広告された双子は
+    // ピアとして送信先にされてしまう。sendToPeer も同じ規則で除外するので、送信経路が
+    // 「自分自身」とみなすアドレスを一覧に表示することは決してない。
+    //
+    // 判定はセッション ID だけで行う。以前は返信アドレスも条件に含めていたが、1 つのプロセスが
+    // 複数セッションをホストできるようになって「同じセッション」を意味しなくなった。それらは
+    // 1 つの受信箱を共有するため、受信箱で絞り込むとこのセッションの兄弟がすべて一覧から隠れてしまう。
     const slot = this.config.getSessionRegistrySlot();
     const self = await getOwnPeerIdentity(slot);
     let peers = self
@@ -88,6 +117,11 @@ class ListAgentsInvocation extends BaseToolInvocation<
       // address does not move on a re-id, so an entry on this session's
       // own inbox is re-read before it is advertised as a sibling.
       // sendToPeer applies the same re-read before sending.
+      // 日本語
+      // 上の ID フィルタは、再 ID 化パッチ（/clear や、ピア主導の再アサート）が反映される前の
+      // このセッションのレコードを読んでいる可能性がある。再 ID 化してもアドレスは変わらないので、
+      // このセッション自身の受信箱上にあるエントリは、兄弟として広告する前に読み直す。
+      // sendToPeer も送信前に同じ読み直しを行う。
       const fresh = await getOwnPeerIdentity(slot);
       if (fresh) {
         peers = peers.filter(
@@ -101,6 +135,10 @@ class ListAgentsInvocation extends BaseToolInvocation<
     // broadcast keyword, and with a team active the leader handle, the
     // lead agent id and member names. Validate every candidate against
     // that same rule and the peer-address grammar before advertising it.
+    // 日本語
+    // send_message はピアを見る前にいくつかの宛先を先取りする — ブロードキャスト用キーワード、
+    // そしてチームが有効ならリーダーのハンドル、リードエージェント ID、メンバー名。
+    // 広告する前に、すべての候補をその同じ規則とピアアドレスの文法で検証する。
     const teamFile = this.config.getTeamManager()?.getTeamFile();
     const isReserved = (address: string): boolean =>
       isInProcessRecipient(address, teamFile);
@@ -109,9 +147,17 @@ class ListAgentsInvocation extends BaseToolInvocation<
       // A ref collision plus adversarial literal names can leave no string
       // in the supported grammar that uniquely selects this peer. Do not
       // advertise a misleading address that would route elsewhere.
+      // 日本語
+      // ref の衝突と悪意ある名前の組み合わせによっては、サポートされた文法の中で
+      // このピアを一意に選べる文字列が存在しないことがある。別の相手に届いてしまう
+      // 誤解を招くアドレスは広告しない。
+      // 【補足】flatMap で [] を返すとその要素は結果から消える（filter と map を同時に行う書き方）。
       if (to === undefined) return [];
       // A registry writer can record a finite-but-Date-invalid startedAt;
       // toISOString would throw and take the whole listing down with it.
+      // 日本語
+      // レジストリの書き手は、有限値だが Date としては無効な startedAt を記録しうる。
+      // そのまま toISOString を呼ぶと例外が出て一覧全体が失敗するので、無効なら省略する。
       const startedAt = new Date(peer.startedAt);
       return [
         {
@@ -158,6 +204,9 @@ class ListAgentsInvocation extends BaseToolInvocation<
         // This session's own handle, so a model that sees its own name in
         // a peer's message — or is told "reply to X" — can recognise it
         // instead of trying to message itself.
+        // 日本語
+        // このセッション自身のハンドル。ピアのメッセージ中に自分の名前を見たモデルや、
+        // 「X に返信して」と言われたモデルが、それを自分だと認識し、自分宛てに送ろうとしないようにする。
         ...(self ? { self: { name: self.name, ref: self.ref } } : {}),
         ...(sessions.length > 0 ? { sessions } : {}),
       }),
@@ -166,6 +215,10 @@ class ListAgentsInvocation extends BaseToolInvocation<
   }
 }
 
+// 【補足】list_agents ツールの宣言。説明文は LLM へのプロンプトの一部となり、
+// 「チームメイト待ちには使わない」「他セッションは部下ではなく対等なピア」などの使い方を指示する。
+// 末尾の位置引数 true, false, true は isOutputMarkdown, canUpdateOutput, shouldDefer
+// （= 初期の関数宣言リストから外し ToolSearch 経由で発見させる）に対応する。
 export class ListAgentsTool extends BaseDeclarativeTool<
   ListAgentsParams,
   ToolResult

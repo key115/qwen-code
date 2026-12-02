@@ -31,7 +31,7 @@ import {
 // 【補足】このファイルの役割: ツール実行結果（特にシェルの大きな出力）を「マニフェスト → ページ → セグメント」
 // の 3 層で永続化する managed-tool-result/1 プロトコルの型・定数・厳格パーサー・不変条件チェックを定義する。
 // - マニフェスト: 1 回の実行キャプチャ全体（実行状態・終了コード・各ストリームの記述子）。
-// - ページ: 1 ストリームのセグメント一覧（最大 1024 個）。
+// - ページ: 1 ストリームの一部を成すセグメント一覧（1 ページ最大 1024 個、1 ストリーム最大 64 ページ）。
 // - セグメント: 実データのチャンク（バイト長と SHA-256）。
 // - エンベロープ（ToolResultEnvelope）: Tool v3 呼び出しの確定結果（v2 の結果 + capture 情報）。
 // 主な利用元: resource-tool-result-store.ts（ストア実装）、managed-tool-result-store.ts（インターフェース）、
@@ -47,7 +47,8 @@ export const MANAGED_TOOL_RESULT_KINDS = Object.freeze({
 } as const);
 
 // 【補足】各種上限。マニフェスト 64KiB、ページ 256KiB、コンテンツ（ストリーム）最大 32 個、
-// ストリームあたりページ 64 枚、ページあたりセグメント 1024 個、読み出し 1 回 16MiB、ordinal は 0〜65535。
+// ストリームあたりページ 64 枚、ページあたりセグメント 1024 個、セグメント 1 個 16MiB
+// （resource-tool-result-store.ts の readRange 1 回の読み出し長上限にも使われる）、ordinal は 0〜65535。
 export const MANAGED_TOOL_RESULT_LIMITS = Object.freeze({
   maxManifestBytes: 64 * 1024,
   maxPageBytes: 256 * 1024,
@@ -971,7 +972,8 @@ export function isToolResultManifestSuccessor(
   // 確定（settle）系の遷移で、許されるのはただ 1 段だけ: 物理的な終了をまだ何も示していない状態 →
   // それを明記するちょうど 1 つのリビジョン。
   // 【補足】つまり「complete かつ executionStatus=unknown（終了コード等なし）」から、
-  // コンテンツは完全に同一のまま executionStatus だけ確定させる遷移のみ許可する。
+  // コンテンツは完全に同一のまま executionStatus（と必要なら終了コード/シグナル）を確定させる遷移のみ許可する。
+  // partial / unavailable のリビジョンには後継が無い。
   return (
     before.captureStatus === 'complete' &&
     before.executionStatus === 'unknown' &&
@@ -1012,7 +1014,7 @@ export function isToolResultPageSuccessor(
 }
 
 // 【補足】エンベロープ内の capture の検証。規則:
-// - captureReason は complete / detached 以外のときだけ必須。
+// - captureReason は complete / detached 以外のときだけ必須（complete / detached では null でなければならない）。
 // - manifest 参照は unavailable / detached 以外で必須、detached では必ず null。
 function parseCapture(value: unknown): ToolResultCapture {
   const capture = closed(value, CAPTURE_KEYS, 'result.capture');
@@ -1186,7 +1188,9 @@ export interface ToolResultPrefixRequest {
 
 /** Shared request gates for the in-memory ledger and the local store. （インメモリ台帳とローカルストアで共有する要求の検証関門） */
 // 【補足】publish 要求: bytes は 1 バイト〜16MiB の Uint8Array、digest は任意（あれば受信データと照合される）。
-// 下の seal / prefix 要求のパーサーも同様に、ToolResultSegmentLedger と ResourceToolResultSegmentStore の両方から使われる。
+// 下の seal / prefix 要求のパーサーも同様に、このファイルの ToolResultSegmentLedger（インメモリ台帳）と
+// local-managed-tool-result-store.ts（ローカルストア）のほか、resource-tool-result-store.ts や
+// packages/cli/src/serve/remote-shell-result-publication.ts からも使われる。
 export function parseToolResultPublishRequest(
   request: unknown,
 ): ToolResultPublishRequest {

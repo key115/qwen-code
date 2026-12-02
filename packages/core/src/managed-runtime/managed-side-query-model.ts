@@ -23,7 +23,7 @@ import { normalizeOpenAiWireBaseUrl } from '../core/openaiContentGenerator/const
 // ストリーミング応答を集約して結果（outcome とテキスト）に分類する。
 // 対応プロバイダー: Gemini（@google/genai）、Anthropic（@anthropic-ai/sdk）、
 // OpenAI Responses API、OpenAI Chat Completions（いずれも openai SDK）。
-// 通常の対話用 ContentGenerator（packages/core/src/core/*ContentGenerator）を使わず、
+// 通常の対話用 ContentGenerator 本体は使わず（packages/core/src/core/ 配下の変換器だけを流用）、
 // リトライやフォールバックも行わない軽量な経路。主な呼び出し元:
 // packages/cli/src/serve/hosted-side-query.ts。
 // Anthropic / OpenAI SDK は動的 import（`await import(...)`）で必要なときだけ読み込む。

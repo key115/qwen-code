@@ -8,7 +8,8 @@
 // 「チャネルメモリ」の保存形式（CHANNEL.json）を定義し、厳格なパース・検証・シリアライズを行う純粋関数群。
 // ファイル I/O やロックは channel-memory.ts が担当し、このファイルはデータ形式のみに責任を持つ。
 // 旧形式（1 行 1 エントリのプレーンテキスト CHANNEL.md）から新形式への移行用パーサーも含む。
-// 主な利用者: packages/core/src/memory/channel-memory.ts（さらに packages/channels/base/src/ChannelBase.ts から使われる）。
+// 主な利用者: packages/core/src/memory/channel-memory.ts（その関数群が CLI 経由のコールバックとして
+// packages/channels/base/src/ChannelBase.ts から間接的に使われる）。
 
 import { createHash } from 'node:crypto';
 

@@ -10,14 +10,25 @@ import ignore from 'ignore';
 import { createDebugLogger } from './debugLogger.js';
 import { isPathWithinRoot } from './workspaceContext.js';
 
+// 【補足】このファイルの役割: プロジェクトルートの `.qwenignore`（および設定 customIgnoreFiles で指定する
+// `.agentignore` / `.aiignore` 等）を gitignore 構文で読み込み、エージェントに読ませない・検索させない
+// ファイルを判定する。`.gitignore` とは独立した、AI 向けの除外リスト。
+// 主な呼び出し元: packages/core/src/services/fileDiscoveryService.ts（ファイル探索時のフィルタ）、
+// tools/ripGrep.ts（grep 検索の除外）、utils/filesearch/ignore.ts、services/ssh-workspace.ts。
+
 const QWEN_IGNORE_FILE_NAME = '.qwenignore';
 const debugLogger = createDebugLogger('QWEN_IGNORE');
 
+// 【補足】`as const` を付けると、配列が readonly かつ要素がリテラル型（'.agentignore' | '.aiignore'）として
+// 推論される。Java の不変リスト（List.of）＋定数に近い。
 export const DEFAULT_QWEN_CUSTOM_IGNORE_FILE_NAMES = [
   '.agentignore',
   '.aiignore',
 ] as const;
 
+// 【補足】ユーザー指定の追加 ignore ファイル名を検証・正規化する（前後空白除去、'\' → '/'、重複除去）。
+// 不正なもの（空・絶対パス・NUL 文字・'..' を含む・.qwenignore 自身）はログを出して読み飛ばす。
+// '..' や絶対パスを拒否するのは、プロジェクト外のファイルを ignore 定義として読ませないため（パストラバーサル対策）。
 export function normalizeQwenCustomIgnoreFileNames(
   ignoreFileNames: readonly string[] = DEFAULT_QWEN_CUSTOM_IGNORE_FILE_NAMES,
 ): string[] {
@@ -65,6 +76,7 @@ function getCustomIgnoreFileNameSkipReason(candidate: string): string | null {
   return null;
 }
 
+// 【補足】実際に読み込む ignore ファイル名の一覧。`.qwenignore` は常に先頭に含まれる。
 export function getQwenIgnoreFileNames(
   customIgnoreFileNames?: readonly string[],
 ): string[] {
@@ -80,12 +92,18 @@ export function formatQwenIgnoreFileNames(
   return getQwenIgnoreFileNames(customIgnoreFileNames).join(', ');
 }
 
+// 【補足】ignore 判定の抽象インターフェース。isIgnored: 除外対象か、getIgnoreFileNameForPath: どの ignore
+// ファイルのルールで除外されたか（ユーザーへの説明用）、getPatterns: 読み込んだ全パターン。
 export interface QwenIgnoreFilter {
   isIgnored(filePath: string): boolean;
   getIgnoreFileNameForPath(filePath: string): string | undefined;
   getPatterns(): string[];
 }
 
+// 【補足】QwenIgnoreFilter の実装。コンストラクタで ignore ファイルを同期的に読み込み、以後は
+// メモリ上のパターンで判定する（ファイル変更は再生成しない限り反映されない）。
+// ignore ファイルごとに別々の ignorer（`ignore` ライブラリのインスタンス）を持つため、
+// 「どのファイルで除外されたか」を特定できる。
 export class QwenIgnoreParser implements QwenIgnoreFilter {
   private projectRoot: string;
   private patterns: string[] = [];
@@ -122,6 +140,10 @@ export class QwenIgnoreParser implements QwenIgnoreFilter {
       // of the pattern, and unescaped trailing whitespace is dropped by the
       // `ignore` library itself. See the same fix in `gitIgnoreParser.ts` for
       // why `trim()` inverted the match.
+      // これらのファイルは gitignore 構文なので、gitignore の空白ルールに従う: ここでは行末の CR だけを除去し、
+      // 先頭の空白はパターンの一部として残し、エスケープされていない末尾空白は `ignore` ライブラリ自体が落とす。
+      // `trim()` がなぜ一致を反転させてしまったかは、`gitIgnoreParser.ts` の同じ修正を参照。
+      // 【補足】空行と '#' で始まるコメント行はここで除外する。
       const patterns = (content ?? '')
         .split('\n')
         .map((p) => (p.endsWith('\r') ? p.slice(0, -1) : p))
@@ -164,6 +186,9 @@ export class QwenIgnoreParser implements QwenIgnoreFilter {
     )?.ignoreFileName;
   }
 
+  // 【補足】判定対象パスを `ignore` ライブラリが受け付ける形（プロジェクト相対・'/' 区切り）に変換する。
+  // プロジェクト外・ルート自身・不正な入力（'\' 始まり、'/'、NUL 文字）の場合は null を返し、
+  // 呼び出し側はそれを「除外しない」として扱う。
   private normalizePathForIgnore(filePath: string): string | null {
     if (!filePath || typeof filePath !== 'string') {
       return null;
@@ -186,9 +211,11 @@ export class QwenIgnoreParser implements QwenIgnoreFilter {
     }
 
     // Even in windows, Ignore expects forward slashes.
+    // Windows であっても、ignore ライブラリはスラッシュ区切りを想定している。
     let normalizedPath = relativePath.replace(/\\/g, '/');
     // Preserve trailing '/' so directory-only patterns (e.g. `node_modules/`)
     // are matched correctly by the ignore library.
+    // 末尾の '/' を保持し、ディレクトリ専用パターン（例: `node_modules/`）が ignore ライブラリで正しく一致するようにする。
     if (isDir && !normalizedPath.endsWith('/')) {
       normalizedPath += '/';
     }

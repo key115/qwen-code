@@ -90,7 +90,7 @@ export function teamPlanWithdrawBody(previous: TeamPlan): TeamPlan {
 }
 
 /** The opening of a team: active, led by this Session, with no members. （チームの開設: active 状態、このセッションがリード、メンバーなし） */
-// 【補足】membershipRevision は 1 から始まり、メンバー追加ごとに +1 される楽観的なバージョン番号。
+// 【補足】membershipRevision は 1 から始まり、メンバー追加（teamJoinBody）ごとに +1 されるメンバー構成のリビジョン番号。
 export function teamOpenBody(params: {
   readonly teamId: string;
   readonly name: string;

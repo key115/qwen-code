@@ -45,7 +45,8 @@ import {
 //   2. outboundCommandHandoverBody  → accepting（リレーが受領し宛先確定）
 //   3. outboundCommandAnsweredBody  → accepted（リーダーの返信をコピー）
 //   4. outboundCommandConsumedBody  → consumed（待機中の呼び出しが返信を読んだ）
-//   （途中終了は outboundCommandFinishedBody で cancelled/rejected/unknown）
+//   （それ以外の単一配送ステップ cancelled/rejected/unknown は outboundCommandFinishedBody。
+//     unknown は終端とは限らず、リレーの再試行用語としても使われる）
 // inbound 側（リーダーの受領記録）は inboundCommandBody で最初から consumed。
 // 生成物はすべて Object.freeze で不変化している（Java の不変オブジェクトに近い）。
 
@@ -172,7 +173,7 @@ export function outboundCommandConsumedBody(
   });
 }
 
-/** Any other single delivery step of an outbox entry. （送信箱エントリのその他の単一配送ステップ。キャンセル・拒否・不明の終端状態） */
+/** Any other single delivery step of an outbox entry. （送信箱エントリのその他の単一配送ステップ。state は cancelled/rejected/unknown のいずれか） */
 export function outboundCommandFinishedBody(
   previous: SessionCommand,
   state: 'cancelled' | 'rejected' | 'unknown',

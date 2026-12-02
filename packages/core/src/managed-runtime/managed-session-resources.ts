@@ -30,7 +30,8 @@ import type { ManagedSessionResourceStore } from './managed-session-storage.js';
 // 【補足】このファイルの役割: マネージドセッションの resource（ジャーナルから durable ref で参照される
 // バイト列）をローカルファイルシステムに保存・読み出す実装（LocalManagedSessionResourceStore）と、
 // チェックポイントイベントの分類（readManagedBranchCheckpoint）を提供する。
-// 保存先は <runtimeBaseDir>/.../<sessionId>/<kind>/<resourceId> という構造。
+// 保存先は <runtimeBaseDir>/resources/<sessionId>/<kind>/<resourceId> という構造
+// （ルートは utils/sessionStorageUtils.ts の managedSessionResourceRoot() が決める）。
 // セキュリティ上の重点: シンボリックリンクの差し替え（TOCTOU 攻撃）でセッション外へ書き込んだり
 // 外部ファイルを読まされたりしないよう、lstat・no-follow open・dev/ino の照合を多重に行う。
 // 耐障害性の重点: 一時ファイル → fsync → rename/link → ディレクトリ fsync の順で原子的に公開する。
@@ -152,7 +153,8 @@ export class LocalManagedSessionResourceStore
   //   1. kind と resourceId がパス区切りを含まない単一セグメントか検証し、サイズ上限を確認。
   //   2. 親・セッションルート・kind ディレクトリを 0700 の実ディレクトリとして用意。
   //   3. immutable で既に同じ target があれば、read() で内容を検証して既存 ref を返す（冪等）。
-  //   4. '.<id>.pending' 一時ファイルを排他作成（'wx'）して書き込み → fsync → stat で dev/ino を記録。
+  //   4. 一時ファイル（通常は '.<id>.pending'、immutable は '.<id>.<uuid>.pending'）を排他作成（'wx'）して
+  //      書き込み → fsync → stat で dev/ino を記録。
   //   5. immutable は link（既存なら EEXIST → 既存を検証して返す）、それ以外は rename で公開。
   //   6. 公開後に kind ディレクトリと target が事前確認したもの・書いたものと同一（dev/ino）か検証。
   //   7. ディレクトリを fsync。失敗時は pending を削除して例外を再送出する。

@@ -9,6 +9,18 @@ import { createDebugLogger } from '@qwen-code/qwen-code-core';
 import { useKeypress } from './useKeypress.js';
 import { keyMatchers, Command } from '../keyMatchers.js';
 
+// 【補足】このファイルの役割: ラジオボタン・メニュー等のリスト選択 UI に共通する
+// キーボード操作ロジック（上下移動・Enter 決定・数字キーでの直接選択・無効項目のスキップ）を
+// 描画なしで提供する「ヘッドレス（headless）」フック useSelectionList を定義する。
+// - 呼び出し元: packages/cli/src/ui/components/shared/BaseSelectionList.tsx、
+//   packages/cli/src/ui/components/shared/MultiSelect.tsx（各種ダイアログの選択リストの土台）。
+// - 状態は useReducer（Redux 風のアクション＋純粋関数 reducer）で管理し、
+//   onSelect/onHighlight コールバックの呼び出しは reducer の外の useEffect で行う
+//   （reducer は副作用を持たない純粋関数でなければならないため、pending フラグで橋渡しする）。
+// - キー入力は ./useKeypress.ts、キー割り当ては ../keyMatchers.ts の Command で判定する。
+
+// 【補足】リストの 1 項目。key は React の key と同様の一意な識別子、value は選択時に
+// onSelect に渡される値（ジェネリクス T で任意の型を持てる）。disabled なら移動・選択対象外。
 export interface SelectionListItem<T> {
   key: string;
   value: T;
@@ -27,6 +39,11 @@ export interface UseSelectionListOptions<T> {
    * arrow keys, Enter, and all other handlers active. Used by dialogs
    * that combine a MultiSelect with an inline text filter where j/k are
    * valid search characters (e.g. "json", "kotlin").
+   *
+   * 日本語
+   * true の場合、矢印キー・Enter などの他のハンドラーは有効なまま、vim 風の移動キー（j/k）
+   * だけを無効にする。MultiSelect とインラインのテキスト絞り込みを組み合わせたダイアログで、
+   * j/k が検索文字として有効な場合（例: "json"、"kotlin"）に使われる。
    */
   disableVimNav?: boolean;
 }
@@ -36,10 +53,16 @@ const debugLogger = createDebugLogger('SELECTION_LIST');
 export interface UseSelectionListResult {
   activeIndex: number;
   setActiveIndex: (index: number) => void;
-  /** Move the active index to `index` and select it (click-to-choose). */
+  /** Move the active index to `index` and select it (click-to-choose). （アクティブ位置を `index` に移して選択する（クリックで選ぶ操作用）。） */
   selectIndex: (index: number) => void;
 }
 
+// 【補足】reducer が管理する内部状態。
+// - activeIndex: 現在ハイライト中の位置
+// - initialIndex: 直近に props から受け取った初期位置（変化検出用）
+// - pendingHighlight / pendingSelect: 「onHighlight / onSelect を呼ぶべき」ことを示すフラグ。
+//   reducer 内では副作用を起こせないため、フラグを立てて後段の useEffect で実際に呼ぶ。
+// - items: 構造比較用に保持する項目配列
 interface SelectionListState<T> {
   activeIndex: number;
   initialIndex: number;
@@ -48,6 +71,8 @@ interface SelectionListState<T> {
   items: Array<SelectionListItem<T>>;
 }
 
+// 【補足】reducer に送るアクションの型。`type` フィールドで区別する判別共用体
+// （discriminated union）で、switch (action.type) の各 case 内では payload の型が自動で絞り込まれる。
 type SelectionListAction<T> =
   | {
       type: 'SET_ACTIVE_INDEX';
@@ -82,6 +107,7 @@ type SelectionListAction<T> =
       type: 'CLEAR_PENDING_FLAGS';
     };
 
+// 【補足】数字キーで複数桁（例: "12"）を入力するとき、次の桁を待つ時間（ミリ秒）。
 const NUMBER_INPUT_TIMEOUT_MS = 1000;
 
 /**
@@ -104,6 +130,8 @@ const findNextValidIndex = <T>(
   for (let i = 0; i < len; i++) {
     // Calculate the next index, wrapping around if necessary.
     // We add `len` before the modulo to ensure a positive result in JS for negative steps.
+    // 次の位置を計算し、必要なら端で折り返す。
+    // JS の % は負数に対して負の結果を返すため、負方向のステップでも正の値になるよう剰余の前に `len` を足す。
     nextIndex = (nextIndex + step + len) % len;
 
     if (!items[nextIndex]?.disabled) {
@@ -118,6 +146,11 @@ const findNextValidIndex = <T>(
   return currentIndex;
 };
 
+// 【補足】初期の activeIndex を決める。優先順位:
+// 1. initialKey（以前ハイライトしていた項目の key）が有効な項目として存在すればその位置
+//    （項目リストが入れ替わってもユーザーの選択位置を保つため）。
+// 2. initialIndex（範囲外なら 0）。
+// 3. その位置が disabled なら下方向に次の有効項目へ。
 const computeInitialIndex = <T>(
   initialIndex: number,
   items: Array<SelectionListItem<T>>,
@@ -149,6 +182,9 @@ const computeInitialIndex = <T>(
   return targetIndex;
 };
 
+// 【補足】2 つの項目配列が「key と disabled の並び」で等しいかを判定する。
+// 親コンポーネントが毎回新しい配列を作って渡しても、中身が同じなら状態を変えない
+// （不要な再初期化・再レンダリングを防ぐ）ために使う。
 const areItemsStructurallyEqual = <T>(
   a: Array<SelectionListItem<T>>,
   b: Array<SelectionListItem<T>>,
@@ -170,6 +206,7 @@ const areItemsStructurallyEqual = <T>(
   return true;
 };
 
+// 【補足】状態遷移を担う純粋関数（reducer）。同じ state を返すと React は再レンダリングを省略する。
 function selectionListReducer<T>(
   state: SelectionListState<T>,
   action: SelectionListAction<T>,
@@ -215,6 +252,10 @@ function selectionListReducer<T>(
     }
 
     case 'INITIALIZE': {
+      // 【補足】props の initialIndex / items が変わったときの同期処理。
+      // initialIndex が変わっていなければ、ユーザーが移動した後の項目 key（activeKey）を
+      // 優先して位置を復元する。initialIndex が変わった場合は呼び出し側の指定を優先する。
+      // 位置も項目構造も変わらなければ state をそのまま返す（再レンダリングなし）。
       const { initialIndex, items } = action.payload;
       const initialIndexChanged = initialIndex !== state.initialIndex;
       const activeKey =
@@ -253,6 +294,8 @@ function selectionListReducer<T>(
     }
 
     default: {
+      // 【補足】網羅性チェック（exhaustive check）: すべての case を処理していれば action は
+      // never 型になる。新しいアクション型を追加して case を書き忘れるとここでコンパイルエラーになる。
       const exhaustiveCheck: never = action;
       debugLogger.error(`Unknown selection list action: ${exhaustiveCheck}`);
       return state;
@@ -270,6 +313,20 @@ function selectionListReducer<T>(
  * - Numeric quick selection (when showNumbers is true)
  * - Handles disabled items (skips them during navigation)
  * - Wrapping navigation (last to first, first to last)
+ *
+ * 日本語
+ * ラジオボタンやメニューなど、リスト形式の選択コンポーネント向けに、キーボード操作と
+ * 選択ロジックを提供するヘッドレスフック。
+ *
+ * 機能:
+ * - j/k と矢印キーによるキーボード移動
+ * - Enter キーによる選択
+ * - 数字キーによる直接選択（showNumbers が true のとき）
+ * - 無効な項目の扱い（移動時にスキップする）
+ * - 端での折り返し移動（最後→最初、最初→最後）
+ *
+ * 【補足】戻り値は activeIndex（描画側がハイライトに使う）と、マウス操作等から位置を
+ * 変える setActiveIndex / selectIndex。描画は呼び出し側コンポーネントが行う。
  */
 export function useSelectionList<T>({
   items,
@@ -287,10 +344,13 @@ export function useSelectionList<T>({
     pendingSelect: false,
     items,
   });
+  // 【補足】numberInputRef: 入力途中の数字文字列（例: "1" の後に "2" を待っている状態）。
+  // numberInputTimer: 次の桁を待つタイマー。どちらも描画に影響しないので useRef で持つ。
   const numberInputRef = useRef('');
   const numberInputTimer = useRef<NodeJS.Timeout | null>(null);
 
   // Initialize/synchronize state when initialIndex or items change
+  // initialIndex や items が変わったときに状態を初期化・同期する
   useEffect(() => {
     dispatch({ type: 'INITIALIZE', payload: { initialIndex, items } });
   }, [initialIndex, items]);
@@ -299,6 +359,8 @@ export function useSelectionList<T>({
   //
   // 日本語
   // 状態の変化に伴う副作用を処理する。
+  // 【補足】reducer が立てた pending フラグを見て onHighlight / onSelect を実際に呼び、
+  // 呼んだらフラグを下ろす（CLEAR_PENDING_FLAGS）。onSelect は disabled 項目では呼ばない。
   useEffect(() => {
     let needsClear = false;
 
@@ -327,6 +389,8 @@ export function useSelectionList<T>({
     onSelect,
   ]);
 
+  // 【補足】アンマウント時に数字入力待ちのタイマーを止める（`() => () => {...}` は
+  // 「クリーンアップ関数を返す effect」で、本体は何もしない）。
   useEffect(
     () => () => {
       if (numberInputTimer.current) {
@@ -353,6 +417,7 @@ export function useSelectionList<T>({
       if (keyMatchers[Command.SELECTION_UP](key)) {
         if (disableVimNav && key.name === 'k' && !key.ctrl) {
           // Skip bare 'k' — let the caller's printable-char handler use it
+          // 修飾なしの 'k' は無視し、呼び出し側の文字入力ハンドラーに使わせる
         } else {
           dispatch({ type: 'MOVE_UP', payload: { items } });
           return;
@@ -362,6 +427,7 @@ export function useSelectionList<T>({
       if (keyMatchers[Command.SELECTION_DOWN](key)) {
         if (disableVimNav && key.name === 'j' && !key.ctrl) {
           // Skip bare 'j' — let the caller's printable-char handler use it
+          // 修飾なしの 'j' は無視し、呼び出し側の文字入力ハンドラーに使わせる
         } else {
           dispatch({ type: 'MOVE_DOWN', payload: { items } });
           return;
@@ -388,6 +454,8 @@ export function useSelectionList<T>({
         const targetIndex = Number.parseInt(newNumberInput, 10) - 1;
 
         // Single '0' is invalid (1-indexed)
+        // 単独の '0' は無効（番号は 1 始まり）
+        // 【補足】ただし "0" の後に続く入力（例: "05"）を待つため、バッファはタイマーまで保持する。
         if (newNumberInput === '0') {
           numberInputTimer.current = setTimeout(() => {
             numberInputRef.current = '';
@@ -405,6 +473,8 @@ export function useSelectionList<T>({
           //
           // 日本語
           // 入力した番号を先頭に持つ別の有効な番号がなければ、その場で選択する。
+          // 【補足】例: 項目が 15 個で "1" を押した場合、"10"〜"15" の可能性があるので待つ。
+          // "2" を押した場合 "20" > 15 なので即決定する。
           const potentialNextNumber = Number.parseInt(newNumberInput + '0', 10);
           if (potentialNextNumber > items.length) {
             dispatch({
@@ -434,6 +504,7 @@ export function useSelectionList<T>({
         }
       }
     },
+    // 【補足】フォーカスがあり項目が 1 件以上あるときだけキー入力を受け付ける。
     { isActive: !!(isFocused && items.length > 0) },
   );
 
@@ -450,6 +521,12 @@ export function useSelectionList<T>({
   // sees the just-set activeIndex. Disabled rows are ignored (the selection
   // side effect guards on `disabled` too, but bailing here avoids a redundant
   // highlight dispatch).
+  //
+  // 日本語
+  // クリックで選ぶ: アクティブ位置を `index` に移して選択する。矢印キーで行に移動して Enter を
+  // 押す操作のマウス版。2 つの dispatch は更新途中の reducer 状態に対して順番に処理されるので、
+  // SELECT_CURRENT は直前に設定された activeIndex を参照する。無効な行は無視する（選択の副作用側も
+  // `disabled` をチェックしているが、ここで抜けることで余計なハイライト dispatch を避けられる）。
   const selectIndex = (index: number) => {
     if (items[index]?.disabled) return;
     dispatch({ type: 'SET_ACTIVE_INDEX', payload: { index, items } });

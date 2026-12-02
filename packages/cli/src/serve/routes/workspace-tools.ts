@@ -4,6 +4,15 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: エージェントが使うツール（組み込みツールや MCP ツール）を
+// ワークスペース単位で有効/無効に切り替える HTTP ルートを登録する。
+//   - POST /workspace/tools/:name/enable: primary ワークスペース向け
+//   - POST /workspaces/:workspace/tools/:name/enable: WorkspaceRegistry 上の任意ワークスペース向け
+// body は `{ enabled: boolean }`。実処理は DaemonWorkspaceService.setWorkspaceToolEnabled()
+// （workspace-service/index.ts）で、無効ツール一覧を設定に永続化し 'tool_toggled' イベントを配信する。
+// 一覧の取得は workspace-status.ts の GET /workspace/tools が担当する。
+// 登録元: packages/cli/src/serve/server.ts の createServeApp()。
+
 import type { Application, Request, RequestHandler, Response } from 'express';
 import type { SendBridgeError } from '../server/error-response.js';
 import {
@@ -19,6 +28,12 @@ import {
 } from '../workspace-route-runtime.js';
 import type { WorkspaceRegistry } from '../workspace-registry.js';
 
+// 【補足】登録関数の依存。主な項目:
+//   - safeBody: req.body を安全にオブジェクトとして取り出す（不正な body でも {} を返す想定）
+//   - isWorkspaceTrusted: primary ワークスペースが信頼済みかを返す（省略時は信頼チェックなし）
+//   - captureGenerationAssertion: primary の世代（generation）が閉じていないかの検査関数を捕捉する
+//   - parseAndValidateClientId: ヘッダー等からクライアント ID を取得・検証する。
+//     戻り値 null = 検証失敗（エラー送信済み）、undefined = 指定なし、string = 有効な ID。
 interface RegisterWorkspaceToolsRoutesDeps {
   boundWorkspace: string;
   workspace: DaemonWorkspaceService;
@@ -51,6 +66,9 @@ export function registerWorkspaceToolsRoutes(
     '/workspace/tools/:name/enable',
     mutate({ strict: true }),
     async (req, res) => {
+      // 【補足】検査の順序: 世代が開いているか → 信頼済みか → ツール名 → body → clientId。
+      // 世代が既に閉じていれば（ワークスペース差し替え・終了中）sendGenerationClosedError で専用エラーを返す。
+      // 検査関数が無い場合は何もしない関数（no-op）で代用する。
       const assertGenerationOpen =
         deps.captureGenerationAssertion?.() ?? (() => {});
       try {
@@ -59,6 +77,8 @@ export function registerWorkspaceToolsRoutes(
         if (sendGenerationClosedError(res, err)) return;
         throw err;
       }
+      // 【補足】`=== false` と明示比較しているので、関数未指定（undefined）の場合は拒否しない。
+      // 未信頼ワークスペースではツール設定を変更させない（403）。
       if (deps.isWorkspaceTrusted?.() === false) {
         res.status(403).json({
           error: 'Workspace is not trusted.',
@@ -74,6 +94,7 @@ export function registerWorkspaceToolsRoutes(
         });
         return;
       }
+      // 【補足】前後の空白を除去し、空文字や上限超過（MAX_TOOL_NAME_LENGTH）は 400 にする。
       const toolName = rawToolName.trim();
       if (toolName.length === 0) {
         res.status(400).json({
@@ -100,6 +121,8 @@ export function registerWorkspaceToolsRoutes(
       }
       const clientId = parseAndValidateClientId(req, res);
       if (clientId === null) return;
+      // 【補足】clientId は ctx.originatorClientId として渡され、配信イベントの発信元識別に使われる
+      // （発信元クライアントが自分の変更イベントを区別できるようにするため）。
       try {
         const ctx = buildWorkspaceCtx(
           'POST /workspace/tools/:name/enable',
@@ -120,6 +143,9 @@ export function registerWorkspaceToolsRoutes(
   );
 }
 
+// 【補足】workspace-qualified 版。`:workspace` からランタイムを解決し、信頼済みでなければ 403。
+// 検証内容は primary 版と同じだが、clientId はそのランタイムの bridge に対して検証し、
+// 書き込みもそのランタイム自身の workspaceService で行う（primary にフォールバックしない）。
 export function registerWorkspaceQualifiedToolsRoutes(
   app: Application,
   deps: Pick<

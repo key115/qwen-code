@@ -63,7 +63,8 @@ export type HarnessCheckpointPhase = (typeof HARNESS_CHECKPOINT_PHASES)[number];
  * R2.S2（設計段階の識別子）がモデルリクエストを開始してよいフェーズ。承認待ちや実行中の
  * ランタイム作業は R2.S3 の扱いで、それらのフェーズは実行可能（runnable）なチェックポイント
  * ではあるが、ターン完了の安全点ではない。
- * 【補足】managed-harness-factory.ts の requireModelStart() がこの集合で判定する。
+ * 【補足】managed-harness-factory.ts の requireModelStart() がこの集合で判定する
+ * （managed-session-authority.ts、managed-session-record-sink.ts、cli の hosted-runtime-recovery.ts でも参照）。
  */
 export const HARNESS_MODEL_START_PHASES: ReadonlySet<HarnessCheckpointPhase> =
   new Set([
@@ -417,7 +418,7 @@ export type HarnessCheckpointParseResult =
 
 // 【補足】Harness を実行してよいかの判定結果（status で判別するユニオン型）。
 // initial = まだチェックポイントがない新規セッション、runnable = 再開可能、blocked = 再開不可（理由付き）。
-// 生成元は managed-session-authority.ts の harnessRunAuthorization()【推測】。
+// 生成元は managed-session-authority.ts の LocalManagedSessionAuthority.harnessRunAuthorization()。
 export type HarnessRunAuthorization =
   | { readonly status: 'initial' }
   | { readonly status: 'runnable'; readonly checkpoint: HarnessCheckpointV1 }

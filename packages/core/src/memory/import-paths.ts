@@ -5,7 +5,8 @@
  */
 // 【補足】このファイルの役割: 取り込み（import）したプロジェクトメモリの保存先ディレクトリを決める。
 // 保存先は「Git リポジトリの実体（.git ディレクトリ、または linked worktree の共通 Git ディレクトリ）」の
-// 実パスを SHA-256 したもので、~/.qwen 配下のランタイムディレクトリ /imported-project-memory/<hash> になる。
+// 実パスを SHA-256 したもので、ランタイムディレクトリ（既定は ~/.qwen、QWEN_RUNTIME_DIR 等で変更可能）
+// 配下の imported-project-memory/<hash> になる。
 // これにより同じリポジトリの複数 worktree が同じ取り込みメモリを共有し、別リポジトリは混ざらない。
 // .git ファイルの改ざん（コピーされた .git ファイルで他リポジトリの ID を詐称する等）も検証する。
 // 主な呼び出し元: packages/core/src/memory/paths.ts、packages/cli/src/memory-import/service.ts。

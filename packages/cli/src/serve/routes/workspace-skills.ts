@@ -4,6 +4,26 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割:
+// qwen serve デーモンの「スキル（Skills）管理」REST API を登録する。スキルとは SKILL.md などで定義される、
+// エージェントが必要に応じて読み込む手順書・ツール群のパッケージ。スコープは 2 種類:
+// - global（ユーザー全体、~/.qwen 配下）/ workspace（プロジェクトの .qwen 配下）
+// ルートは大きく 3 系統ある:
+// 1. 設定系 `/workspace/config/skills...`（global スコープ専用）と `/workspaces/:workspace/config/skills...`
+//    （workspace スコープ専用）… ディスク上のスキル構成の一覧・インストール・削除・有効化。
+//    変更後はランタイムに再照合（reconcile）を依頼し、activation（'reconciling' | 'deferred'）を返す
+// 2. ランタイム系 `/workspace/runtime/skills`, `/workspaces/:workspace/runtime/skills`
+//    … 稼働中ランタイムが実際に読み込んでいるスキルの状態
+// 3. 従来系 `/workspace/skills/...`, `/workspaces/:workspace/skills/...`（refresh / install / delete / enable）
+//    … ワークスペースサービス経由で直接操作する旧来の API
+// 加えて `PUT /skills/activation` でユーザー設定のスキル有効/無効を一括保存し、全ランタイムへ伝播する。
+// ZIP アーカイブからのインストールは routes/skill-archive-install.ts に委譲し、結果は受領証（receipt）として
+// install-attempts/:attemptId で後から確認できる。
+// 同じスキルへの同時変更は PathMutexRegistry（キーごとの非同期ミューテックス）で直列化する。
+// 呼び出し元: packages/cli/src/serve/server.ts の registerWorkspaceSkillsRoutes() /
+// registerWorkspaceQualifiedSkillsRoutes()。実処理: serve/workspace-skill-management.ts、
+// serve/workspace-skills-status.ts、serve/workspace-runtime-coordinator.ts。
+
 import type { Application, Request, RequestHandler, Response } from 'express';
 import type { ServeWorkspaceSkillsStatus } from '@qwen-code/acp-bridge/status';
 import {
@@ -55,11 +75,15 @@ import {
   type WorkspaceSkillMutationResult,
   type WorkspaceSkillScope,
 } from '../workspace-skill-management.js';
+// 【補足】一括有効化/無効化で一度に指定できるスキル数の上限と、スキル変更用のロック表（モジュール全体で共有）。
 const MAX_WORKSPACE_SKILL_BATCH_SIZE = 100;
 const skillConfigMutationLocks = new PathMutexRegistry();
 
 // Keying on the resolved base directory serializes aliased scopes
 // (QWEN_HOME inside the workspace) that mutate the same skills directory.
+// 解決済みのベースディレクトリをキーにすることで、同じスキルディレクトリを変更する別名のスコープ
+// （ワークスペース内に QWEN_HOME がある場合など）も直列化される。
+// 【補足】キーは「ベースディレクトリ + NUL 文字 + 小文字化したスキル名」。大文字小文字違いの同名スキルも同じロックになる。
 function skillMutationLockKey(
   workspace: string,
   scope: WorkspaceSkillScope,
@@ -68,6 +92,15 @@ function skillMutationLockKey(
   return `${workspaceSkillBaseDir(workspace, scope)}\0${name.trim().toLowerCase()}`;
 }
 
+// 【補足】server.ts から注入される依存。
+// - archiveInstalls: ZIP インストール試行の受領証ストア
+// - getWorkspaceTrustPolicySnapshot: デーモンの信頼ポリシー（受領証参照時の信頼判定に使う）
+// - workspaceRuntime: primary ワークスペースのランタイム（単数形ルートの対象）
+// - workspaceRegistry: 複数ワークスペースのレジストリ（無い構成もある）
+// - getSkillsSnapshot / getSkillsConfigStatus / invalidateSkillsConfigStatus:
+//   ディスク上のスキル構成のスナップショット・状態取得（キャッシュ付き）とキャッシュ無効化
+// - installSkillConfig / deleteSkillConfig: 設定系ルートでのインストール・削除の実処理
+// - persistUserSkillsActivation: ユーザー設定へのスキル有効/無効の保存
 interface RegisterWorkspaceSkillsRoutesDeps {
   archiveInstalls: SkillInstallAttemptStore;
   getWorkspaceTrustPolicySnapshot?: () =>
@@ -105,6 +138,8 @@ interface RegisterWorkspaceSkillsRoutesDeps {
   ) => Promise<PersistUserSkillsActivationResult>;
 }
 
+// 【補足】JSON 本文が `source.type === 'zip-file'`（ローカル ZIP ファイルのパス指定）かを判定する。
+// `'type' in source` で、unknown 型の source を type プロパティを持つ型へ絞り込んでいる。
 function isZipFileRequest(body: Record<string, unknown>): boolean {
   const source = body['source'];
   return (
@@ -115,6 +150,9 @@ function isZipFileRequest(body: Record<string, unknown>): boolean {
   );
 }
 
+// 【補足】ZIP インストール中に「対象ワークスペースがまだ有効か」を検査する関数を作る（クロージャで現世代を捕捉）。
+// 世代ガードが閉じた、ランタイムが未信頼になった、レジストリ上のエントリが差し替わった・非 active になった
+// 場合は 409（workspace_generation_closed）を投げ、長時間のインストールが古いワークスペースに書き込むのを防ぐ。
 function bindArchiveGeneration(
   registry: WorkspaceRegistry | undefined,
   entry: WorkspaceEntry | undefined,
@@ -140,6 +178,12 @@ function bindArchiveGeneration(
   };
 }
 
+// 【補足】ZIP インストール試行の受領証（結果）を返す。
+// 1. 所有者（エントリまたはランタイム）を特定（いなければ 404）
+// 2. 信頼判定: 管理下スクラッチワークスペースならランタイムの信頼状態、信頼ポリシーがあればそれで評価、
+//    無ければランタイムの trusted。await 後にエントリが差し替わっていないかも再確認する
+// 3. 未信頼なら 403、受領証 ID を検証してストアから取得（無ければ 404）
+// Cache-Control: no-store で、途中経過の受領証がキャッシュされないようにする。
 async function sendArchiveAttempt(
   req: Request,
   res: Response,
@@ -212,6 +256,10 @@ async function sendArchiveAttempt(
 
 type WorkspaceSkillActivation = 'deferred' | 'reconciling';
 
+// 【補足】スキル構成の変更後、各ランタイムのスキル状態キャッシュを無効化し、信頼済みランタイムには
+// コーディネーター経由で再照合（スキルの再読み込み）を依頼する。
+// どれか 1 つでもすぐに再照合を開始したら 'reconciling'、すべて後回し（ランタイム停止中など）なら 'deferred'。
+// クライアントはこの値で「反映中」か「次回起動時に反映」かを表示できる。
 function reconcileSkills(
   runtimes: readonly WorkspaceRuntime[],
 ): WorkspaceSkillActivation {
@@ -227,6 +275,10 @@ function reconcileSkills(
   return reconciling ? 'reconciling' : 'deferred';
 }
 
+// 【補足】スコープとルートの所有関係を強制するガード 2 つ:
+// - 複数形（:workspace 指定）の設定系ルートでは global スコープを拒否（global は単数形で扱う）
+// - 単数形の設定系ルートでは workspace スコープを拒否（どのワークスペースか曖昧にしないため）
+// 応答済みなら true を返す。
 function rejectQualifiedGlobalScope(
   scope: WorkspaceSkillScope,
   res: Response,
@@ -252,6 +304,7 @@ function rejectSingularWorkspaceScope(
   return true;
 }
 
+// 【補足】ランタイムのコーディネーター取得（非対応なら 501 を返して null）。
 function requireRuntimeCoordinator(runtime: WorkspaceRuntime, res: Response) {
   const coordinator = getWorkspaceRuntimeCoordinatorIfSupported(runtime);
   if (coordinator) return coordinator;
@@ -271,6 +324,14 @@ function rejectSkillNameTooLong(skillName: string, res: Response): boolean {
   return true;
 }
 
+// 【補足】以下はリクエストの解析・検証ヘルパー群。いずれも不正なら 400 を返して undefined を返す。
+// - parseEnabledFlag: body.enabled（boolean 必須）
+// - parseSkillToggleRequest: URL の :name + enabled
+// - parseSkillBatchToggleRequest: body.skillNames + enabled
+// - parseSkillNames: 1〜100 件の文字列配列。前後空白を除去し、大文字小文字を無視して重複を除く
+// - parseSkillScope: 'workspace' | 'global'
+// - parseSkillInstallRequest: name / scope / source。source は github（URL）、zip（Base64 本文）、
+//   folder（ローカルパス）の 3 種。zip-file は設定系ルート専用なのでここでは 400
 function parseEnabledFlag(
   body: Record<string, unknown>,
   res: Response,
@@ -430,10 +491,14 @@ function parseSkillInstallRequest(
   return undefined;
 }
 
+// 【補足】削除時のスコープはクエリ文字列 `?scope=` で受け取る（DELETE は本文を持たないことが多いため）。
 function parseDeleteScope(req: Request, res: Response) {
   return parseSkillScope(req.query['scope'], res);
 }
 
+// 【補足】スキル管理系の既知のエラーを HTTP 応答に変換する。変換できたら true、
+// 未知のエラーなら false（呼び出し側が sendBridgeError にフォールバックする）。
+// 復旧エラー（WorkspaceSkillRecoveryError）では、退避して残したパス（retainedPaths）も返す。
 function sendSkillManagementError(res: Response, error: unknown): boolean {
   if (error instanceof WorkspaceSkillNotFoundError) {
     res.status(404).json({ error: error.message, code: 'skill_not_found' });
@@ -450,6 +515,11 @@ function sendSkillManagementError(res: Response, error: unknown): boolean {
   return true;
 }
 
+// 【補足】設定系ルートでのスキル削除。
+// 1. 状態キャッシュを無効化して最新のスキル一覧を取得（列挙に失敗していたら 503）
+// 2. 名前（大文字小文字無視）で候補を探し、スコープに対応するレベル（workspace → 'project', global → 'user'）で絞る
+// 3. 完全一致を優先し、無ければ候補が 1 つの場合だけ採用。管理対象（installedPath あり）でなければ 409
+// 4. deleteSkillConfig() で削除。途中でファイルが消えていた（ENOENT）なら 404 に変換
 async function deleteConfiguredSkill(
   deps: RegisterWorkspaceSkillsRoutesDeps,
   workspaceCwd: string,
@@ -510,6 +580,7 @@ async function deleteConfiguredSkill(
   }
 }
 
+// 【補足】単数形（primary ワークスペース / global スコープ）のスキルルートを登録する。
 export function registerWorkspaceSkillsRoutes(
   app: Application,
   deps: RegisterWorkspaceSkillsRoutesDeps,
@@ -517,6 +588,9 @@ export function registerWorkspaceSkillsRoutes(
   const buildWorkspaceCtx = createBuildWorkspaceCtx(
     deps.workspaceRuntime.workspaceCwd,
   );
+  // 【補足】global スコープ設定の「所有者」となるワークスペース（primary）とその信頼状態を返す。
+  // global スコープの変更は全ワークスペースに影響するので、invalidateGlobalConfigStatus() は
+  // 登録済みの全ワークスペースの状態キャッシュを無効化する。
   const globalConfigOwner = () => {
     const entry = deps.workspaceRegistry?.primaryEntry;
     return {
@@ -549,6 +623,10 @@ export function registerWorkspaceSkillsRoutes(
       );
     },
   );
+  // 【補足】ユーザー設定でのスキル有効/無効を一括保存する。
+  // body: { skillNames: [...], state: 'enabled'|'disabled', mode?: 'hard'|'default' }（mode は disabled のときのみ、既定 'hard'）。
+  // 保存で設定が実際に変わったら、全ランタイムのキャッシュ無効化・再照合依頼・settings_changed 通知を行う。
+  // propagation: 'queued'（どこかで再照合開始）/ 'deferred'（後で反映）/ 'not_required'（変化なし）。
   app.put(
     '/skills/activation',
     deps.mutate({ strict: true }),
@@ -622,6 +700,7 @@ export function registerWorkspaceSkillsRoutes(
                 });
               } catch {
                 // A disconnected event consumer cannot undo a durable write.
+                // 切断済みのイベント購読者がいても、永続化済みの書き込みを取り消すことはできない（だから無視する）。
               }
             }
           }
@@ -638,6 +717,7 @@ export function registerWorkspaceSkillsRoutes(
       }
     },
   );
+  // 【補足】global スコープ所有者から見たスキル構成の状態（ディスク上の構成）を返す。
   app.get('/workspace/config/skills', async (_req, res) => {
     const configRoute = 'GET /workspace/config/skills';
     try {
@@ -666,6 +746,10 @@ export function registerWorkspaceSkillsRoutes(
       deps.sendBridgeError(res, error, { route: runtimeRoute });
     }
   });
+  // 【補足】global スコープへのスキルインストール。Express ではパスを配列で渡すと複数パスに同じハンドラーを登録できる。
+  // - install-archive（本文が ZIP そのもの）または source.type === 'zip-file' → runSkillArchiveInstall() に委譲
+  //   （受領証・ロック・世代チェック・インストール後のキャッシュ無効化と再照合を渡す）
+  // - それ以外（github / zip(Base64) / folder）→ ロック内で installSkillConfig() を実行し、再照合結果を添えて返す
   app.post(
     [
       '/workspace/config/skills/install',
@@ -803,6 +887,9 @@ export function registerWorkspaceSkillsRoutes(
       }
     },
   );
+  // 【補足】ここから従来系 `/workspace/skills/...`（primary ランタイムのワークスペースサービスを直接呼ぶ）。
+  // refresh は稼働中セッション（sessionIds 指定可）にスキルを再読み込みさせる。
+  // install / delete / enable はスコープ別のロックで直列化し、成否にかかわらず状態キャッシュを無効化する。
   const route = 'POST /workspace/skills/:name/enable';
   const batchRoute = 'POST /workspace/skills/enable';
   app.post(
@@ -952,6 +1039,12 @@ export function registerWorkspaceSkillsRoutes(
   );
 }
 
+// 【補足】複数ワークスペース対応版（`/workspaces/:workspace/...`）。単数形との主な違い:
+// - 対象ランタイムを `:workspace` から解決し、未信頼なら 403
+// - 設定系の変更はコーディネーターの runManagementOperation() で管理操作として実行し
+//   （ランタイム停止判定などが「管理操作中」を把握できるようにする）、refreshRuntime: false で
+//   即時再読み込みを抑えて、代わりに reconcileSkills() で再照合を依頼する
+// - snapshot ルート（スキル構成のスナップショット）がある
 export function registerWorkspaceQualifiedSkillsRoutes(
   app: Application,
   deps: Pick<
@@ -978,6 +1071,8 @@ export function registerWorkspaceQualifiedSkillsRoutes(
       await sendArchiveAttempt(req, res, 'workspace', deps, entry, undefined);
     },
   );
+  // 【補足】状態キャッシュの無効化。workspace スコープならそのワークスペースだけ、
+  // global スコープなら全ワークスペースを無効化する（global の変更は全員に見えるため）。
   const invalidateConfigStatus = (
     runtime: WorkspaceRuntime,
     scope: WorkspaceSkillScope = 'workspace',
@@ -1035,6 +1130,8 @@ export function registerWorkspaceQualifiedSkillsRoutes(
       res,
     );
     if (!entry) return;
+    // 【補足】スナップショット取得前の世代を覚えておき、await 後に世代・状態・信頼が変わっていたら 409 を返す
+    // （取得中にワークスペースが差し替わった場合に古い内容を返さないため）。
     const generation = entry.current;
     if (!deps.getSkillsSnapshot) {
       res.status(501).json({ code: 'skills_snapshot_unavailable' });
@@ -1068,6 +1165,7 @@ export function registerWorkspaceQualifiedSkillsRoutes(
     if (!entry) return;
     const configRoute = 'GET /workspaces/:workspace/config/skills';
     try {
+      // 【補足】構成一覧はランタイムが非 active でも返せる（信頼フラグだけ渡して、未信頼時の扱いは下位に任せる）。
       res
         .status(200)
         .json(
@@ -1278,6 +1376,7 @@ export function registerWorkspaceQualifiedSkillsRoutes(
         deps.invalidateSkillsConfigStatus(runtime.workspaceCwd);
         res.status(200).json({
           ...result,
+          // 【補足】実際に変化があったときだけ再照合を依頼し、変化なしなら既存の activation をそのまま返す。
           activation: result.changed
             ? reconcileSkills([runtime])
             : result.activation,

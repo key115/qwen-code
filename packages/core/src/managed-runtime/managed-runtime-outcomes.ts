@@ -141,7 +141,8 @@ export class LocalManagedRuntimeOutcomes {
     // ダイジェストは呼び出し単位の最初の拒否点: 上の ensureCheckpoint は既にセッション初期の before_model
     // チェックポイントをコミットしている可能性がある（そのためブロック中のセッションはこのサイズエラーより先に
     // ブロックを報告する）が、拒否された呼び出しについては intent・アイテム・序数のいずれも、ダイジェストが
-    // 通るまで書き込まれない。（【補足】managedToolDigest はパラメータが大きすぎると例外を投げる【推測】）
+    // 通るまで書き込まれない。（【補足】managedToolDigest は tools/managed-tool-protocol.ts の関数で、正規化 JSON が
+    // サイズ上限を超えると ManagedToolProtocolError を投げる）
     const inputDigest = managedToolDigest(input.params);
     // Results committed but the closing steps never ran — a close or crash
     // between the batch's commits and its consumption — join them now:

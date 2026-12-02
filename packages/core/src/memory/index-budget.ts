@@ -68,9 +68,10 @@ function droppedEntryName(line: string): string {
   return `${head}…`;
 }
 
-/** `droppedCount` includes omissions beyond a caller's preformatted sample. （`droppedCount` は、呼び出し元が事前に整形して渡したサンプル以外の省略分も含む総数。） */
 // 【補足】" Dropped 5 of 40 entries: "A", "B", "C", +2 more." のような診断文を作る。
 // 空行を除いた削除行が無ければ空文字列を返す。unit で "entries" / "topic files" を切り替える。
+// droppedCount は indexer.ts の describeScanOmissions() が、先頭 3 件だけ整形した行と総数を渡すときに使う。
+/** `droppedCount` includes omissions beyond a caller's preformatted sample. （`droppedCount` は、呼び出し元が事前に整形して渡したサンプル以外の省略分も含む総数。） */
 export function describeDroppedIndexEntries(
   dropped: readonly string[],
   total: number,
@@ -184,7 +185,8 @@ export function trimIndexToBudgetDetailed(
   // 日本語
   // 取り込み（import）されたユーザーエントリは余った容量を使ってよいが、ネイティブのエントリ
   // （通常パスが最後に確保する長いリンクも含む）を押し出してはならない。
-  // 【補足】【推測】呼び出し元はネイティブのエントリを先頭（priorityPrefixLength 件）に並べて渡す想定。
+  // 【補足】indexer.ts の buildManagedAutoMemoryIndex() がネイティブのエントリを先頭に並べ替え、
+  // 最初の取り込みエントリの位置を priorityPrefixLength として渡す。
   const boundary = Math.min(priorityPrefixLength, entries.length);
   for (const [start, end] of [
     [0, boundary],

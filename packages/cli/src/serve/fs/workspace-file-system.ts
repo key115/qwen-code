@@ -4,6 +4,19 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: `qwen serve` デーモンのファイル操作境界（WorkspaceFileSystem）のローカル実装。
+// HTTP ルート / ACP ブリッジからのファイル読み書き要求を、すべてここで
+//   1. ワークスペース内へのパス解決（paths.ts の resolveWithinWorkspace）
+//   2. 信頼（trusted folder）チェックとサイズ上限（policy.ts）
+//   3. シンボリックリンク差し替え・TOCTOU（検査と使用の間の競合）対策
+//   4. tmp ファイル + rename によるアトミック書き込みと、パス単位の排他ロック（PathMutexRegistry）
+//   5. 監査イベント（audit.ts の fs.access / fs.denied）の発行
+// を通して実行する。
+// 主な利用者: packages/cli/src/serve/server/fs-factory.ts（createWorkspaceFileSystemFactory で生成）、
+// packages/cli/src/serve/acp-http/dispatch.ts（fsFactory.forRequest() で HTTP ルートごとに取得）、
+// packages/cli/src/serve/bridge-file-system-adapter.ts（エージェントの組み込みツールの読み書き）。
+// SSH リモート版は ssh-workspace-file-system.ts にあり、ここの型やヘルパーを再利用する。
+
 import { createHash, randomBytes } from 'node:crypto';
 import { constants as fsConstants, promises as fsp } from 'node:fs';
 import * as path from 'node:path';
@@ -16,6 +29,17 @@ import { glob as globAsync } from 'glob';
 // + 31 tests post-commit. The inline `type` modifiers below tell the
 // `consistent-type-imports` rule per-symbol intent so future autofixes
 // don't repeat the regression.
+//
+// 日本語
+// `StandardFileSystemService` は実行時にインスタンス化され、`loadIgnoreRules` も実行時に
+// 呼ばれるため、必ず「値としての import」のままにしておくこと。コミット 7b0db4c3a の
+// eslint 自動修正は、同じ行が `Ignore` 型と `WriteTextFileOptions` 型を参照していたために
+// ブロック全体を `import type` に引き上げてしまい、値の束縛が黙って消えて実行時処理と
+// 31 件のテストが壊れた。下の各シンボルに付けたインラインの `type` 修飾子は、
+// `consistent-type-imports` ルールにシンボル単位の意図を伝え、将来の自動修正で同じ退行が
+// 起きないようにするためのもの。
+// 【補足】TypeScript の `import type` はコンパイル後に完全に消える（Java の import と違い、
+// 型だけの import は実行時に存在しない）。値まで `import type` にすると実行時に undefined になる。
 
 import {
   CursorNotAtLineBoundaryError,
@@ -74,6 +98,11 @@ import { PathMutexRegistry } from './path-mutex-registry.js';
  * deliberately avoid passing through `fs.Stats` directly — the
  * boundary should not leak Node-specific bigint quirks or
  * platform-specific fields to SDK consumers.
+ *
+ * 日本語
+ * `WorkspaceFileSystem.stat` が返す stat のスナップショット。あえて `fs.Stats` を
+ * そのまま渡さない — 境界の外（SDK 利用者）に、Node 固有の bigint の癖や
+ * プラットフォーム固有のフィールドを漏らすべきではないため。
  */
 export interface FsStat {
   kind: 'file' | 'directory' | 'symlink' | 'other';
@@ -81,15 +110,20 @@ export interface FsStat {
   modifiedMs: number;
 }
 
-/** Directory listing entry from `WorkspaceFileSystem.list`. */
+/** Directory listing entry from `WorkspaceFileSystem.list`. （`WorkspaceFileSystem.list` が返すディレクトリ一覧の 1 エントリ） */
 export interface FsEntry {
   name: string;
+  // 【補足】`'file' | 'directory' | ...` は文字列リテラルのユニオン型。Java の enum に近いが、
+  // 実体はただの文字列で、それ以外の値はコンパイル時に弾かれる。
   kind: 'file' | 'directory' | 'symlink' | 'other';
-  /** True iff the entry matched a `.gitignore`/`.qwenignore` rule. */
+  /** True iff the entry matched a `.gitignore`/`.qwenignore` rule. （`.gitignore`/`.qwenignore` のルールに一致した場合に限り true） */
   ignored: boolean;
 }
 
-/** Metadata side-channel returned alongside `readText` content. */
+/** Metadata side-channel returned alongside `readText` content. （`readText` の本文と一緒に返されるメタデータ） */
+// 【補足】encoding/bom/lineEnding は、後で書き戻す際に元の形式（エンコーディング・BOM・改行コード）を
+// 保つために使われる（writeTextAtomic の mergeWriteMeta 参照）。hash は楽観的並行性制御
+// （optimistic concurrency）のトークンで、`replace` 書き込み時の expectedHash として返送される。
 export interface ReadMeta {
   encoding?: string;
   bom?: boolean;
@@ -104,9 +138,15 @@ export interface ReadMeta {
    * file byte offset is derivable — a non-UTF-8 snapshot read has more to give
    * but cannot be paged by byte, which is why `hasMore` is a separate field
    * rather than a restatement of this one.
+   *
+   * 日本語
+   * 次ページ用の再開トークン。内容がまだ残っており、*かつ* ファイル上のバイトオフセットが
+   * 導出できる場合にのみ設定される。非 UTF-8 のスナップショット読み取りは続きがあっても
+   * バイト単位でページングできないため、`hasMore` はこのフィールドの言い換えではなく
+   * 別フィールドになっている。
    */
   nextCursor?: string;
-  /** Whether content remains beyond what was returned, for any reason. */
+  /** Whether content remains beyond what was returned, for any reason. （理由を問わず、返した範囲の先に内容が残っているか） */
   hasMore?: boolean;
 }
 

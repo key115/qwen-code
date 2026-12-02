@@ -150,7 +150,7 @@
  *
  * 【補足】このファイルの役割: ピア間メッセージの受信ゲート InboundGate と、その判定に使う型・定数・関数群。
  * InboundGate は packages/cli/src/peerMessaging/peer-messaging.ts で生成され、UDS 受信箱（ipc/uds-inbox.ts）が
- * 受け取ったユーザーメッセージフレームを admit() に渡す【推測: 結線は peer-messaging.ts 側】。
+ * 受け取ったユーザーメッセージフレームを peer-messaging.ts が admit() に渡す。
  * 保留メッセージは /peers コマンド（packages/cli/src/ui/commands/peers-command.ts）から承認・拒否される。
  * parseHeldExpiry は packages/cli/src/ui/AppContainer.tsx や startInteractiveUI.tsx からも使われる。
  */
@@ -264,7 +264,8 @@ export function receiverReviewsActions(mode: ApprovalMode): boolean {
  */
 export type ModeClass = 'prompting' | 'bypass';
 
-// 【補足】承認モードをレビュー分類に変換する（送信側は peer-send.ts などで fromMode に設定する【推測】）。
+// 【補足】承認モードをレビュー分類に変換する。受信側の比較（resolvePolicy）と、送信側が fromMode を
+// 決める ipc/peer-send.ts の両方で使われる。
 export function modeClass(mode: ApprovalMode): ModeClass {
   return receiverReviewsActions(mode) ? 'prompting' : 'bypass';
 }
@@ -764,16 +765,16 @@ export class InboundGate {
     this.answersForSeveralSessions = options.ownsSessionId !== undefined;
   }
 
-  /** Messages currently parked, oldest first. （現在保留中のメッセージ。古い順） */
   // 【補足】返す前に、失効したコントローラー権限を保留エントリから取り除く（失効が即座に反映されるように）。
+  /** Messages currently parked, oldest first. （現在保留中のメッセージ。古い順） */
   getHeld(): readonly HeldMessage[] {
     this.forgetInvalidControllers();
     return this.held;
   }
 
-  /** Remove a revoked grant's authority from messages already waiting. （失効した権限の効力を、すでに待機中のメッセージから取り除く） */
   // 【補足】戻り値は権限を外したエントリ数。外したエントリはポリシーを再計算して cause を更新する
   // （まだ保留のまま。配送・拒否はしない）。
+  /** Remove a revoked grant's authority from messages already waiting. （失効した権限の効力を、すでに待機中のメッセージから取り除く） */
   forgetController(id: string): number {
     const isControllerValid = this.options.isControllerValid;
     return this.forgetControllersWhere(
@@ -981,6 +982,20 @@ export class InboundGate {
   /**
    * Run a freshly-arrived message through the gate. `origin` defaults to
    * an ordinary peer — the transport asserts self-sent, never the frame.
+   *
+   * 日本語
+   * 届いたばかりのメッセージをゲートに通す。`origin` の既定値は通常のピア — self-sent を主張するのは
+   * トランスポートであって、決してフレームではない。
+   * 【補足】処理手順:
+   *   1. セッションが切り替わっていれば受け入れ計量をリセット
+   *   2. 期限切れの保留を掃除（expireOverdue）
+   *   3. 受け入れ計量（PeerAdmission.admit）→ 不可なら dropped
+   *   4. 決着済み ID なら以前の判定を再送して終了
+   *   5. 保留中と同じ ID なら held を再送して終了
+   *   6. ポリシー判定（保留を表示できないホストでは hold→refuse に変換）
+   *   7. refuse → 拒否を記録・報告 / シャットダウン中 → expired を報告
+   *   8. accept → 入力キューへ配送（失敗なら queue-full で dropped）
+   *   9. hold → セッションごとの保留上限を確認し、保留リストに追加してタイマーを再設定
    */
   admit(
     frame: PeerUserFrame,
@@ -992,6 +1007,12 @@ export class InboundGate {
     // wires `ownsSessionId` instead, has no single id to compare, and
     // meters across all of them: its sessions come and go constantly, and
     // resetting on each would hand a flooding peer a fresh allowance.
+    //
+    // 日本語
+    // 「セッションを切り替える」ことができるのは 1 セッションを持つプロセスだけ — `/clear` や resume が
+    // それにあたり、計量対象だった会話が無くなるので計量をやり直す。複数をホストするプロセスは代わりに
+    // `ownsSessionId` を結線しており、比べる単一の ID を持たず、全セッションをまとめて計量する: そのセッションは
+    // 絶えず出入りし、そのたびにリセットすると洪水を起こすピアに新しい割り当てを与えてしまう。
     const sessionId = this.options.getSessionId?.();
     if (
       this.admissionSessionObserved &&
@@ -1004,6 +1025,10 @@ export class InboundGate {
     // Timers can be starved or slept through (a suspended laptop), so
     // every entry point sweeps before it reads the buffer rather than
     // trusting the timer to have fired.
+    //
+    // 日本語
+    // タイマーは処理が詰まって遅れたり、スリープ中に飛ばされたり（サスペンドしたノート PC）し得るので、
+    // タイマーが発火済みだと信用せず、すべての入口でバッファを読む前に掃除する。
     this.expireOverdue();
 
     // Metered before the id lookups below, not after: those two answer a
@@ -1012,6 +1037,12 @@ export class InboundGate {
     // ceiling with everything else this session sends, so the messages
     // that lose their receipt first would be the legitimate ones. A drop
     // is reported through a path that folds a burst instead.
+    //
+    // 日本語
+    // 下の ID 照合より前に計量する（後ではない）: 照合の 2 か所は再送された ID にそれぞれ受領通知で答えるので、
+    // 1 つの ID でループするピアはメッセージごとに送信接続を 1 本引き出すことになる — 受領通知はこのセッションが
+    // 送る他のすべてと上限を共有しているので、先に受領通知を失うのは正当なメッセージの方になる。破棄は
+    // バーストをまとめる経路で報告される。
     const verdict = this.admission.admit({
       senderKey: peerSenderKey(frame, origin),
       body: frame.message.content,
@@ -1019,6 +1050,10 @@ export class InboundGate {
       // A hook reporting the same line twice, or a user repeating
       // themselves to a controller, is not the model-driven repetition
       // the duplicate check exists to stop. Both are still rate limited.
+      //
+      // 日本語
+      // 同じ行を 2 回報告するフックや、コントローラーに同じことを繰り返すユーザーは、重複チェックが
+      // 止めようとしているモデル駆動の繰り返しではない。どちらも引き続きレート制限は受ける。
       exemptFromDedup: origin.selfSent || origin.controller !== undefined,
     });
     if (!verdict.admitted) {
@@ -1028,6 +1063,10 @@ export class InboundGate {
     // An id that is already settled has a final answer: repeat its
     // receipt and stop. This is what keeps a re-send from re-parking a
     // swapped body under a handle the user already reviewed.
+    //
+    // 日本語
+    // 決着済みの ID には最終的な答えがある: その受領通知を繰り返して終える。これにより、ユーザーが既に確認した
+    // ハンドルの下に、差し替えた本文を再送で再び保留させることを防ぐ。
     const settled = this.settled.get(canonicalizeMsgId(frame.msgId));
     if (settled !== undefined) {
       debugLogger.debug(
@@ -1046,6 +1085,13 @@ export class InboundGate {
     // verdict and keep exactly one entry per id. Compared in the same
     // canonical form `/peers` prints and resolves — dashes stripped, case
     // folded — so a case- or dash-variant clone is the same handle.
+    //
+    // 日本語
+    // 既に保留中の ID には答えがある。同じ ID の 2 つ目のフレームは、送信者の再試行か、ユーザーに既に
+    // 見せた ID の裏にピアが別の本文を滑り込ませようとしているかのどちらかだ — しかも ID を共有する
+    // 2 つのエントリは個別に判断できない。`/peers` は複数のメッセージに一致する ID を拒否するからだ。
+    // 判定を繰り返し、ID ごとにエントリをちょうど 1 つに保つ。比較は `/peers` が表示・解決するのと同じ
+    // 正規形（ダッシュ除去・大文字小文字の同一視）で行うので、大小文字やダッシュだけが違う複製も同じハンドルになる。
     if (
       this.held.some(
         (entry) =>
@@ -1059,6 +1105,7 @@ export class InboundGate {
       return 'held';
     }
 
+    // 【補足】保留を表示できないホスト（presentsHolds === false、例: qwen --acp）では hold を refuse に変換する。
     const decision = this.resolvePolicy(frame, origin);
     const policy =
       decision.policy === 'hold' && this.options.presentsHolds === false
@@ -1073,6 +1120,12 @@ export class InboundGate {
       // hearing that, so its repeat record is rolled back rather than
       // turning the next verbatim attempt into a `duplicate`, which would
       // replace "stop" with "fold it into a later message".
+      //
+      // 日本語
+      // 'denied' ではない: 誰も見ていないからだ。メッセージが断られたと伝えられた送信者は人の気が変わるのを
+      // 待つが、セッションがピアメッセージを拒否すると伝えられた送信者は止まるべきだと分かる — そしてそれを
+      // 聞き続けなければならないので、重複判定の記録はロールバックする。そうしないと次の同文の試行が
+      // `duplicate` になり、「止まれ」が「後のメッセージにまとめよ」にすり替わってしまう。
       this.forgetAdmittedBody(frame, origin);
       this.recordSettled(frame.msgId, 'refused');
       void this.report(frame, 'refused');
@@ -1084,6 +1137,11 @@ export class InboundGate {
       // away with the session — and nothing will ever release one parked
       // now. Either way the honest receipt is 'expired'; 'delivered'
       // would leave the sender believing the peer has the message.
+      //
+      // 日本語
+      // いま受け入れたメッセージに基づいて動くものは何も無く（入力キューはセッションとともに消える）、
+      // いま保留したものを解放するものも何も無い。どちらにせよ誠実な受領通知は 'expired' であり、
+      // 'delivered' だと送信者に相手がメッセージを受け取ったと信じ込ませてしまう。
       debugLogger.debug(
         `not admitting peer message ${frame.msgId} during shutdown; expiring it`,
       );
@@ -1099,6 +1157,11 @@ export class InboundGate {
         // expiry: 'expired' would tell the sender a decision ran out when
         // no decision was ever pending. The id is deliberately not
         // settled, so an honest retry once the queue drains can land.
+        //
+        // 日本語
+        // 本番で配送が例外を投げる唯一のケースは受け入れ済みの滞留が満杯のときなので、これは期限切れではなく
+        // queue-full による破棄である: 'expired' だと、そもそも保留中の判断など無かったのに判断が時間切れに
+        // なったと送信者に伝えてしまう。ID は意図的に決着済みにしないので、キューが空いた後の誠実な再試行は届き得る。
         this.forgetAdmittedBody(frame, origin);
         return this.drop(frame, origin, 'queue-full');
       }
@@ -1107,6 +1170,7 @@ export class InboundGate {
       return 'accept';
     }
 
+    // 【補足】ここから hold の処理。まず宛先セッションごとの保留件数を数え、上限を確認する。
     const heldKey = this.heldSessionKey(frame);
     let heldForSession = 0;
     for (const entry of this.held) {
@@ -1121,10 +1185,19 @@ export class InboundGate {
       // newcomer costs only the sender that could not fit, tells it the
       // truth, and lets it retry — the same shape the accept path above
       // already had.
+      //
+      // 日本語
+      // 保留中のメッセージを追い出すのではなく、新着を拒否する。追い出し方式では、到着が他人のメッセージを
+      // 破壊していた: 洪水がユーザーの本物の滞留を 1 件ずつ押し出し、追い出しのたびに無関係な送信者へ、
+      // 実際には見知らぬ者が来ただけなのにメッセージが `expired` になったと伝えていた。新着を拒否すれば、
+      // コストは入りきらなかった送信者だけが負い、真実を伝え、再試行させられる — 上の accept 経路が
+      // すでに取っていたのと同じ形だ。
       this.forgetAdmittedBody(frame, origin);
       return this.drop(frame, origin, 'queue-full');
     }
 
+    // 【補足】保留リストに追加。heldAt（壁時計: UI のカウントダウン用）と monotonicAt（単調時計: 期限判定用）の
+    // 両方を記録し、selfSent / controller は該当時だけプロパティを含める。
     const cause = decision.policy === 'hold' ? decision.cause : 'mode-unknown';
     const scope = decision.policy === 'hold' ? decision.scope : undefined;
     this.held.push({
@@ -1156,6 +1229,18 @@ export class InboundGate {
    * (the input queue is full or tearing down). The message is parked
    * again exactly where it was, so it stays reviewable and the user can
    * retry; claiming 'done' would report a release that never happened.
+   *
+   * 日本語
+   * 保留中のメッセージ 1 件を解放（承認）または破棄（拒否）する。
+   *
+   * ID が不明なら 'gone' を返す — 追い出された、シャットダウン時に期限切れになった、既に判断済み、の
+   * いずれかだ。古くなった UI 操作は普通に起こるので、呼び出し側はこれをエラー扱いせずにそのまま表示する。
+   *
+   * 承認したメッセージを配送できなかった（入力キューが満杯か終了処理中）ときは 'failed' を返す。メッセージは
+   * 元の位置にそのまま再保留されるので確認可能なままで、ユーザーは再試行できる。'done' と主張すると、
+   * 実際には起きていない解放を報告することになる。
+   * 【補足】呼び出し元: packages/cli/src/peerMessaging/peer-messaging.ts の decide() 経由で、
+   * /peers コマンド（packages/cli/src/ui/commands/peers-command.ts）の承認・拒否から呼ばれる。
    */
   decide(
     msgId: string,
@@ -1163,6 +1248,10 @@ export class InboundGate {
   ): 'done' | 'failed' | 'gone' {
     // Before the lookup: an expired message must read as 'gone' rather
     // than be released by a user acting on a listing that has gone stale.
+    //
+    // 日本語
+    // 検索より前に行う: 期限切れのメッセージは、古くなった一覧に基づいて操作したユーザーに解放されるのではなく、
+    // 'gone' として読まれなければならない。
     this.expireOverdue();
     this.forgetInvalidControllers();
     const index = this.held.findIndex((entry) => entry.frame.msgId === msgId);
@@ -1176,6 +1265,11 @@ export class InboundGate {
         // Parked again, exactly as a delivery that could not land: the
         // release did not happen, and the user can try it again. The one
         // thing not to do is deliver to an address nobody confirmed.
+        //
+        // 日本語
+        // 配送できなかった場合とまったく同様に再保留する: 解放は起きておらず、ユーザーは再試行できる。
+        // 唯一してはならないのは、誰も確認していないアドレスへの配送だ。
+        // 【補足】`splice(index, 0, entry)` は index の位置に entry を挿入する（削除 0 件）。
         this.held.splice(index, 0, entry);
         void this.report(entry.frame, 'held');
         this.notifyHeldChange();
@@ -1186,6 +1280,10 @@ export class InboundGate {
         // Dropped, not released: the id is tombstoned like every other
         // terminal outcome, and the caller is told the message is gone
         // rather than that it will appear on the next turn.
+        //
+        // 日本語
+        // 解放ではなく破棄: ID は他のあらゆる最終結果と同じく墓標に記録され、呼び出し側には次のターンで
+        // 現れるとではなく、メッセージは消えたと伝える。
         this.settleMisaddressed(entry);
         this.notifyHeldChange();
         this.rescheduleExpiry();
@@ -1195,6 +1293,10 @@ export class InboundGate {
         // Parked again at its old position, keeping its original
         // `heldAt`: a failed release does not restart the clock, or a
         // full input queue could keep a message alive indefinitely.
+        //
+        // 日本語
+        // 元の位置に、元の `heldAt` のまま再保留する: 解放の失敗で時計をリセットしてはならない。
+        // そうしないと、満杯の入力キューがメッセージを無期限に生かし続けかねない。
         this.held.splice(index, 0, entry);
         void this.report(entry.frame, 'held');
         this.notifyHeldChange();
@@ -1207,6 +1309,10 @@ export class InboundGate {
       // A person saw this one, so the far *model* still did not: a
       // verbatim retry deserves the same review rather than a `duplicate`
       // asserting the content is already over there.
+      //
+      // 日本語
+      // これは人が見たものであり、相手側の *モデル* はまだ見ていない: 同文の再試行には、内容が既に
+      // 向こうにあると主張する `duplicate` ではなく、同じ確認を受けさせるべきだ。
       this.forgetAdmittedBody(entry.frame, originOf(entry));
       this.recordSettled(entry.frame.msgId, 'denied');
       void this.report(entry.frame, 'denied');
@@ -1225,11 +1331,27 @@ export class InboundGate {
    * holds — switching to `refuse` drops the backlog.
    *
    * Returns the number of messages released.
+   *
+   * 日本語
+   * 保留中のすべてのメッセージを、もう一度ゲートに通す。
+   *
+   * 承認モードや設定が変わったときに呼ばれる: モードが食い違っていただけで保留されたメッセージは、
+   * モードが一致したら、ユーザーが手で承認しなくても配送されるべきだ。逆も成り立つ — `refuse` に
+   * 切り替えると滞留分は破棄される。
+   *
+   * 解放したメッセージ数を返す。
+   * 【補足】手順: (1) 期限切れ掃除・失効権限の除去 (2) 各エントリを分類: 去ったセッション宛て→misaddressed、
+   * accept→解放候補、refuse→denied で決着、hold→理由を更新して残留 (3) 解放候補を配送（宛先未確認や配送失敗は残留）
+   * (4) 残留分を古い順に並べ直してタイマー再設定。
    */
   reevaluate(reason: string): number {
     // Runs on every settings change, which is also how a changed hold
     // lifetime reaches the buffer: sweep against the new one, then re-arm
     // the timer for whatever survives.
+    //
+    // 日本語
+    // 設定が変わるたびに実行され、変更された保留期間がバッファに反映される経路でもある:
+    // 新しい期間で掃除し、残ったものに対してタイマーを再設定する。
     this.expireOverdue();
     this.forgetInvalidControllers();
     this.rescheduleExpiry();
@@ -1246,6 +1368,12 @@ export class InboundGate {
     // report a refusal nobody made. A gate that answers for one session
     // is left exactly as it was — a message pinned to the id it had
     // before `/clear` keeps waiting in `/peers`, as it always did.
+    //
+    // 日本語
+    // 複数セッションを担当するゲートに限る: もはやその一員でないセッション宛てのメッセージには判断する者が
+    // 残っておらず、存在しないセッションのポリシーで判定すると、誰も行っていない拒否を報告することになる。
+    // 1 セッションを担当するゲートは従来どおりのまま — `/clear` 前の ID に pin されたメッセージは、
+    // これまでどおり `/peers` で待ち続ける。
     const dropMessagesForSessionsThatLeft = this.answersForSeveralSessions;
     for (const entry of this.held) {
       if (
@@ -1265,6 +1393,10 @@ export class InboundGate {
         // 'denied', not 'refused': this message was admitted and parked,
         // and what settles it now is the user switching the setting —
         // a decision, made after the fact, by a person.
+        //
+        // 日本語
+        // 'refused' ではなく 'denied': このメッセージは受け入れられて保留されており、いまそれを決着させるのは
+        // ユーザーによる設定の切り替え — 人が事後に下した判断だからだ。
         this.forgetAdmittedBody(entry.frame, originOf(entry));
         this.recordSettled(entry.frame.msgId, 'denied');
         void this.report(entry.frame, 'denied');
@@ -1283,6 +1415,7 @@ export class InboundGate {
       }
       if (pin === 'unknown') {
         // Nobody confirmed the address, so nothing is delivered on it.
+        // 誰もアドレスを確認していないので、そこへは何も配送しない。
         stillHeld.push(entry);
         void this.report(entry.frame, 'held');
         continue;
@@ -1294,6 +1427,10 @@ export class InboundGate {
       } else {
         // A failed delivery must not drop a message the user can still
         // review: park it again and tell the sender it is still waiting.
+        //
+        // 日本語
+        // 配送の失敗で、ユーザーがまだ確認できるメッセージを捨ててはならない: 再保留し、
+        // 送信者にはまだ待機中だと伝える。
         stillHeld.push(entry);
         void this.report(entry.frame, 'held');
       }
@@ -1312,6 +1449,19 @@ export class InboundGate {
     // would sort ahead of genuinely older ones -- so `held.shift()` would
     // evict a newer message and receipt its sender `expired` early.
     // Descending age is oldest-first.
+    //
+    // 日本語
+    // ループ順に追加するのではなく並べ替える: 解放に失敗したものは元の（古い）タイムスタンプを保つので、
+    // 新しいエントリの後ろに積むと、MAX_HELD_MESSAGES 到達時に `held.shift()` が最新のメッセージを追い出して
+    // しまう — 「最古を追い出す」の逆だ。
+    //
+    // `heldAt` ではなく `ageOf` で並べる: 期限切れも同じ関数で経過時間を判定しており、壁時計だけで並べると、
+    // この並べ替えが防ぐはずの逆転が再び起こる。壁時計が巻き戻ると、それ以降に受け入れたエントリの方が `heldAt`
+    // が小さくなり、本当に古いものより前に並ぶ — すると `held.shift()` が新しい方を追い出し、その送信者に早すぎる
+    // `expired` を通知してしまう。経過時間の降順が「古い順」になる。
+    // 【注意: 実装との差異】現在の admit() は上限到達時に既存の保留を追い出さず新着を拒否する方式であり、
+    // このファイル内に `held.shift()` は存在しない。並べ替えの目的は、古い順を前提とする一覧表示などの
+    // 順序維持と考えられる【推測】。
     stillHeld.sort((a, b) => this.ageOf(b) - this.ageOf(a));
     this.held.push(...stillHeld);
     this.rescheduleExpiry();
@@ -1330,6 +1480,13 @@ export class InboundGate {
    *
    * A sender blocked on a decision has to learn that no decision is
    * coming; silence would look identical to "delivered and ignored".
+   *
+   * 日本語
+   * 保留中のすべてのメッセージを期限切れとして決着させ、以降の保留を拒否する。
+   *
+   * 判断を待って止まっている送信者は、判断が来ないことを知らなければならない。沈黙は
+   * 「配送されたが無視された」とまったく同じに見えてしまう。
+   * 【補足】戻り値の Promise は全受領通知の送信完了（成否問わず: allSettled）で解決する。
    */
   shutdown(): Promise<void> {
     this.shuttingDown = true;
@@ -1350,10 +1507,14 @@ export class InboundGate {
     // The caller tears the socket down next and the process exits right
     // after: a receipt still in flight when close resolves is a receipt
     // the sender never receives.
+    //
+    // 日本語
+    // 呼び出し側は次にソケットを閉じ、その直後にプロセスが終了する: close が解決した時点でまだ送信中の
+    // 受領通知は、送信者に決して届かない。
     return Promise.allSettled(receipts).then(() => undefined);
   }
 
-  /** Remember a settled id, pruning the oldest beyond the cap. */
+  /** Remember a settled id, pruning the oldest beyond the cap. （決着済み ID を記録し、上限を超えたら古いものから削除する） */
   private recordSettled(
     msgId: string,
     verdict: 'delivered' | 'denied' | 'refused' | 'expired' | 'misaddressed',
@@ -1361,6 +1522,9 @@ export class InboundGate {
     const key = canonicalizeMsgId(msgId);
     // Delete-then-set refreshes recency: Map iterates in insertion
     // order, and the prune below drops the oldest.
+    //
+    // 日本語
+    // 削除してから設定することで新しさを更新する: Map は挿入順に反復し、下の削除は最古のものを落とす。
     this.settled.delete(key);
     this.settled.set(key, verdict);
     while (this.settled.size > MAX_SETTLED_IDS) {
@@ -1379,6 +1543,14 @@ export class InboundGate {
    * case-insensitively. A host that answers to two *different* ids for
    * one session still gets a bucket for each; resolving those to one
    * name is the host's, and is not wired yet.
+   *
+   * 日本語
+   * 保留上限の計数で、保留メッセージがどのセッションに数えられるか。
+   *
+   * このゲートが複数セッションを担当しない限りバケットは 1 つ: セッションは自分に pin されたフレームと
+   * pin されていないフレームの両方を受け取り、それらを別々に数えると 1 セッションに 2 つの枠を与えてしまう。
+   * ID は大文字小文字を区別せずに比較する。1 セッションについて 2 つの *異なる* ID に応答するホストは、
+   * それぞれに別バケットを得る。それらを 1 つの名前に解決するのはホストの責任で、まだ結線されていない。
    */
   private heldSessionKey(frame: PeerUserFrame): string {
     if (!this.answersForSeveralSessions) return '';
@@ -1389,6 +1561,10 @@ export class InboundGate {
    * End a parked message whose addressee this gate no longer answers
    * for: tombstoned like every other terminal outcome, its body released
    * from the duplicate window, and its sender told.
+   *
+   * 日本語
+   * このゲートがもう担当していない宛先の保留メッセージを終わらせる: 他のあらゆる最終結果と同じく墓標に記録し、
+   * 本文を重複判定の時間窓から解放し、送信者に通知する。
    */
   private settleMisaddressed(entry: HeldMessage): void {
     this.forgetAdmittedBody(entry.frame, originOf(entry));
@@ -1406,6 +1582,15 @@ export class InboundGate {
    * sweep must not settle a message on a question that went unanswered.
    * Either way the message stays parked, which is the one outcome that
    * cannot be wrong.
+   *
+   * 日本語
+   * フレームの pin（宛先セッション指定）は到着時に判定されるが、保留中にセッションの切り替えが起こり得る。
+   * 解放経路では、フレームが到着時に見た ID ではなく、セッションが現在保持している ID に対して再判定する。
+   *
+   * `'unknown'` はホストが答えられなかった場合のもの。`'gone'` ではない: 解放は誰も確認していないアドレスへ
+   * 配送してはならず、掃除は答えの無かった問いに基づいてメッセージを決着させてはならない。いずれにせよ
+   * メッセージは保留のまま残り、それが誤りになり得ない唯一の結果だ。
+   * 【補足】'here'=このセッション宛て、'gone'=もう存在しないセッション宛て、'unknown'=判定中に例外。
    */
   private pinStatus(frame: PeerUserFrame): 'here' | 'gone' | 'unknown' {
     try {
@@ -1413,6 +1598,9 @@ export class InboundGate {
     } catch (error) {
       // Either reader can be the one that threw, depending on the shape
       // this gate was wired in.
+      //
+      // 日本語
+      // このゲートがどの形で結線されたかによって、どちらの読み取り関数が例外を投げたかは変わり得る。
       debugLogger.debug(
         `the pin check threw (leaving the message parked): ${
           error instanceof Error ? error.message : String(error)
@@ -1422,11 +1610,16 @@ export class InboundGate {
     }
   }
 
+  // 【補足】pin が現在も有効か。複数セッションのホストは ownsSessionId で判定（pin 無しは無効）。
+  // 単一セッションでは、pin 無し・自分の ID が不明・ID 一致のいずれかなら有効。
   private pinValidNow(frame: PeerUserFrame): boolean {
     const ownsSessionId = this.options.ownsSessionId;
     if (ownsSessionId) {
       // A process hosting several sessions cannot act on an unpinned
       // frame: there is no one session it could have meant.
+      //
+      // 日本語
+      // 複数セッションをホストするプロセスは pin の無いフレームを扱えない: 意図された唯一のセッションが無いからだ。
       return (
         frame.toSessionId !== undefined && ownsSessionId(frame.toSessionId)
       );
@@ -1444,6 +1637,14 @@ export class InboundGate {
    * held set: a throw partway through would strand every message after it
    * with no receipt and no way for the user to reach it — the exact
    * silent loss the receipts exist to prevent.
+   *
+   * 日本語
+   * 最終結果を受領通知する。ただしトランスポートの失敗でゲートを道連れにしない。
+   *
+   * これらは保留集合から既にエントリを取り除いたループの中で実行される: 途中で例外が出ると、それ以降の
+   * メッセージはすべて受領通知も無く、ユーザーが触れる手段も無いまま取り残される — 受領通知がまさに防ごうと
+   * している「静かな消失」だ。
+   * 【補足】reportStatus が同期例外を投げても、Promise を返しても、常に Promise<void> に正規化して返す。
    */
   private report(
     frame: PeerUserFrame,
@@ -1477,6 +1678,13 @@ export class InboundGate {
    * back `duplicate`, a verdict whose whole premise is that the far side
    * already has it. Keyed exactly as admission keyed it, or it is a
    * silent no-op.
+   *
+   * 日本語
+   * 受け入れたメッセージが残した重複判定の記録を、ゲートがそれを相手のモデルが見ていない結果で決着させたときに取り消す。
+   *
+   * 受け入れ処理はゲートが扱いを決める前に本文を記録するので、配送でも保留でもない最終結果はすべて、届かなかった
+   * 内容の記録を残してしまう — すると送信者の誠実な再試行が `duplicate` で返ってくる。その判定の前提は、相手側が
+   * すでにそれを持っていることなのに。受け入れ時とまったく同じキーで取り消さなければ、何も起きない（静かな no-op）。
    */
   private forgetAdmittedBody(frame: PeerUserFrame, origin: PeerOrigin): void {
     this.admission.forgetBody(
@@ -1486,7 +1694,7 @@ export class InboundGate {
     );
   }
 
-  /** Undo an admitted queued message that was invalidated outside the gate. */
+  /** Undo an admitted queued message that was invalidated outside the gate. （受け入れてキューに入れた後、ゲートの外で無効化されたメッセージの記録を取り消す） */
   forgetAdmittedMessage(senderKey: string, messageId: string): void {
     this.admission.forgetMessage(senderKey, messageId);
   }
@@ -1505,6 +1713,17 @@ export class InboundGate {
    * Both reporters are best-effort and neither may take the gate down,
    * for the same reason `report` is wrapped: this runs on the arrival
    * path of every message.
+   *
+   * 日本語
+   * モデルにもユーザーにも見せずにメッセージを拒否し、そのことを両方の聞き手に伝える。
+   *
+   * 3 つの理由のうち 2 つ（rate-limited / duplicate）はポリシーより上で決まり、`queue-full` はその下、
+   * メッセージが既に受け入れられたバッファに空きが無かったときに決まる。共通点は *メッセージについて* 何も
+   * 判断されていないことで、だからどれも墓標を残さない: 待ってから再試行する送信者は、最初から待っていた場合と
+   * 同じゲートに出会うべきだ。
+   *
+   * どちらの報告もベストエフォートで、どちらもゲートを道連れにしてはならない。`report` を包んでいるのと同じ理由で、
+   * これはすべてのメッセージの到着経路で実行されるからだ。
    */
   private drop(
     frame: PeerUserFrame,
@@ -1525,7 +1744,7 @@ export class InboundGate {
     return 'dropped';
   }
 
-  /** Hand a message to the session, reporting whether it landed. */
+  /** Hand a message to the session, reporting whether it landed. （メッセージをセッションに渡し、届いたかどうかを返す。deliver が例外なら false） */
   private tryDeliver(frame: PeerUserFrame, origin: PeerOrigin): boolean {
     try {
       this.options.deliver(frame, origin);
@@ -1556,6 +1775,17 @@ export class InboundGate {
    * backward step a no-op, at the cost of treating a forward step as
    * elapsed time -- which is the conservative direction, and in any case
    * a forward step is indistinguishable from a suspend from in here.
+   *
+   * 日本語
+   * `entry` が保留されている時間: 壁時計と単調時計の経過時間のうち大きい方。
+   *
+   * どちらか一方だけでは正しくない。サスペンド中のマシンで進むのは壁時計の方だ — CLOCK_MONOTONIC はサスペンド中
+   * 進まないので、単調時計だけの経過時間では 2 時間のスリープの間ずっとメッセージが保留されたままになる。しかし
+   * 壁時計は何も経過していなくても動く: 1 時間の NTP の巻き戻しは 5 分の保留を 60 分以上に延ばし、約 24.8 日を
+   * 超える飛びは再設定する遅延を setTimeout の範囲外に押しやる。
+   *
+   * 大きい方を取れば、サスペンドのケースは機能し、巻き戻しは無影響になる。代償は前方への飛びを経過時間として
+   * 扱うことだが、それは保守的な方向であり、いずれにせよここからは前方への飛びとサスペンドを区別できない。
    */
   private ageOf(entry: HeldMessage): number {
     const wall = Date.now() - entry.heldAt;
@@ -1572,11 +1802,19 @@ export class InboundGate {
    * backlog the longer window. Either reading is defensible; this one
    * has the property that what `/peers` shows as remaining is what
    * actually happens.
+   *
+   * 日本語
+   * 保留期間が尽きたすべてのメッセージを決着させる。
+   *
+   * 期限切れは各メッセージ到着時の設定ではなく、*現在* 設定されている期間で判定する: 設定を短くすると既に古すぎる
+   * 滞留が期限切れになり、長くすると滞留にも長い時間窓が与えられる。どちらの解釈も擁護できるが、こちらには
+   * `/peers` に表示される残り時間が実際に起こることと一致するという性質がある。
    */
   private expireOverdue(): void {
     if (this.held.length === 0) return;
     const survivors: HeldMessage[] = [];
     const expired: HeldMessage[] = [];
+    // 【補足】三項演算子で振り分け先の配列を選んで push する（期限あり かつ 経過時間 >= 期限 なら expired）。
     for (const entry of this.held) {
       const expiryMs = this.getHeldExpiryMs(entry.frame.toSessionId);
       (expiryMs !== null && this.ageOf(entry) >= expiryMs
@@ -1604,6 +1842,11 @@ export class InboundGate {
     // touching the buffer afterwards (`decide` answering 'gone',
     // `admit`'s non-hold paths). Without this a survivor's own deadline
     // would wait on the next unrelated frame, or on a stale timer.
+    //
+    // 日本語
+    // すべての入口で掃除するが、その後バッファに触れずに戻る入口がいくつかある（'gone' を返す `decide`、
+    // `admit` の hold 以外の経路）。これが無いと、残ったメッセージ自身の期限が、次の無関係なフレームや
+    // 古いタイマーを待つことになってしまう。
     this.rescheduleExpiry();
   }
 
@@ -1614,6 +1857,13 @@ export class InboundGate {
    * Called after every change to the buffer. Unref'd: a session with a
    * message parked should still be able to exit, and shutdown settles
    * the backlog anyway.
+   *
+   * 日本語
+   * 最初に期限切れになるメッセージに合わせてタイマーを設定する。待機中のものが無いとき、または保留が
+   * 期限切れにならない設定のときはタイマーを解除する。
+   *
+   * バッファを変更するたびに呼ばれる。unref 済み: メッセージが保留されていてもセッションは終了できるべきであり、
+   * どのみちシャットダウンが滞留を決着させる。
    */
   private rescheduleExpiry(): void {
     if (this.expiryTimer !== null) {
@@ -1624,6 +1874,10 @@ export class InboundGate {
     // The soonest deadline across entries, each against its own session's
     // lifetime: in a process hosting several sessions, the oldest message
     // is not necessarily the next to expire.
+    //
+    // 日本語
+    // 各エントリをそれぞれのセッションの保留期間に照らした、最も近い期限: 複数セッションをホストするプロセスでは、
+    // 最も古いメッセージが次に期限切れになるとは限らない。
     let remaining: number | null = null;
     for (const entry of this.held) {
       const expiryMs = this.getHeldExpiryMs(entry.frame.toSessionId);
@@ -1641,6 +1895,14 @@ export class InboundGate {
     // inside the same tick as the change that armed it would recurse.
     // Never above setTimeout's 32-bit ceiling either, where Node clamps
     // to 1 ms and the callback re-arms the same oversized delay.
+    //
+    // 日本語
+    // `held[0]` を読むのではなく走査する: 解放に失敗したエントリは元のタイムスタンプのまま再保留されるので、
+    // バッファは必ずしも古い順ではなく、先頭がより遅い期限を持つことがある。
+    //
+    // 負にもゼロにもしない: それを設定した変更と同じティック内で発火するゼロ遅延のタイマーは再帰してしまう。
+    // setTimeout の 32 ビット上限も超えない: 超えると Node が 1 ms に切り詰め、コールバックが同じ過大な遅延で
+    // 再設定を繰り返す。
     const delay = Math.min(MAX_TIMEOUT_MS, Math.max(1, remaining));
     this.expiryTimer = setTimeout(() => {
       this.expiryTimer = null;
@@ -1650,6 +1912,7 @@ export class InboundGate {
     this.expiryTimer.unref?.();
   }
 
+  // 【補足】UI に保留集合の変化を通知する。リスナーの例外はゲートに波及させない。
   private notifyHeldChange(): void {
     try {
       this.options.onHeldChange?.(this.held);
@@ -1667,6 +1930,7 @@ function describe(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+// 【補足】保留エントリから PeerOrigin を復元する（解放・再評価時に到着時と同じ扱いにするため）。
 function originOf(entry: HeldMessage): PeerOrigin {
   return {
     selfSent: entry.selfSent === true,
@@ -1678,11 +1942,16 @@ function originOf(entry: HeldMessage): PeerOrigin {
  * The same entry with the cause a fresh evaluation gave it, keeping the
  * object identity when nothing changed so observers can compare by
  * reference.
+ *
+ * 日本語
+ * 新たな評価で得た理由を持つ同じエントリを返す。何も変わっていなければオブジェクトの同一性を保ち、
+ * 監視側が参照で比較できるようにする（React の再描画判定などを想定【推測】）。
  */
 function withCause(entry: HeldMessage, decision: PolicyDecision): HeldMessage {
   if (decision.policy !== 'hold') return entry;
   const { cause, scope } = decision;
   if (cause === entry.cause && scope === entry.policyScope) return entry;
+  // 【補足】分割代入の残余（rest）で policyScope だけを取り除いたコピーを作る（_dropped は未使用の受け皿）。
   const { policyScope: _dropped, ...rest } = entry;
   return scope === undefined
     ? { ...rest, cause }
@@ -1694,6 +1963,14 @@ function withCause(entry: HeldMessage, decision: PolicyDecision): HeldMessage {
  *
  * The scope, when known, names who set the policy: a user who never
  * touched the key should not read "your setting".
+ *
+ * 日本語
+ * メッセージが保留されている理由の 1 行説明（UI 用）。
+ *
+ * スコープが分かっていれば、誰がポリシーを設定したかを示す: そのキーに触れたことのないユーザーが
+ * 「あなたの設定」と読むべきではない。
+ * 【補足】末尾の `const exhaustive: never = cause;` は網羅性チェック。HoldCause に値を追加して case を
+ * 書き忘れるとコンパイルエラーになる（Java の switch 式の網羅性チェックに相当）。
  */
 export function describeHoldCause(
   cause: HoldCause,

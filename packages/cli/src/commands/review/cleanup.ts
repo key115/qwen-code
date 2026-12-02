@@ -213,6 +213,10 @@ export function findUnsanctionedIssueComments(
       typeof c.created_at === 'string' &&
       !isAutomationComment(c.body),
   );
+  // 【補足】GitHub の時刻はすべて `Z`（UTC）付きの同じ書式の ISO-8601 なので、文字列の大小比較が
+  // そのまま時刻の前後比較になる（Aone 版はオフセットが異なるため Date.parse で数値化している）。
+  // `c.created_at!` の `!` は非 null アサーションで、直前の filter で string と確認済みであることを
+  // コンパイラに伝えるだけ（実行時の検査はない）。
   return {
     posted: relevant.filter((c) => c.created_at! >= sinceIso),
     edited: relevant.filter(
@@ -386,8 +390,13 @@ export function findUnsanctionedReviews(
   );
 }
 
+// 【補足】fetch レポートの ownerRepo が `owner/repo` 形式かを検査する正規表現。値は gh api の URL パスに
+// 埋め込まれるため、`../` などのパス操作を混入させないための入力検証として使う。
 const OWNER_REPO_RE = /^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/;
 
+// 【補足】fetch-pr が書いた `.qwen/tmp/qwen-review-<target>-fetch.json` から監査期間を読む。
+// 戻り値は `{ window } | { skip }` のユニオン型で、呼び出し側（auditPrWrites）は `'skip' in read` で
+// どちらかを判別する（Java なら Either 型や sealed interface に相当）。例外は投げず、理由を skip に入れて返す。
 function readAuditWindow(
   target: string,
   expectedPrNumber: string,
@@ -564,6 +573,10 @@ function briefErrorLine(err: unknown): string {
  * 省略の理由は必ず STDERR に出す。そうしないと監査の省略と問題のない期間が同じ出力になり、
  * 仕掛け線が「無効」の状態と「異常なし」の状態を区別できなくなる。
  */
+// 【補足】runCleanup() の PR 分岐から、付随ファイル（fetch レポート・受領記録）を消す前に呼ばれる。
+// 処理: 監査期間を読む → ホストからプラットフォームを判定（Aone なら auditAoneMrWrites へ）
+// → gh で Issue コメントとレビューを取得 → 本人のログイン名で絞り込み → 受領記録にない書き込みを
+// `warning:` 行として stdout に出す。結果に関わらず cleanup の終了コードは変えない。
 function auditPrWrites(target: string, prNumber: string): void {
   const skipNote = (reason: string) =>
     writeStderrLine(`note: bypass audit skipped (${reason})`);
@@ -725,6 +738,10 @@ function auditPrWrites(target: string, prNumber: string): void {
  * 同一 uid で偽装可能）。これは #9274 で強化された明示的な非目標であり、ここから塞げる欠陥ではない。
  * 下の型ガードは、そうしたリネーム「なし」で生じるリダイレクトを拒否するもので、それ以上を装うものではない。
  */
+// 【補足】処理手順: 1) 候補のソケットディレクトリ（TMUX_TMPDIR と /tmp の tmux-<uid>）を重複なく列挙
+// 2) キャプチャ形式の名前に一致するソケットを抽出 3) 種類（普通のソケットか）と起動 pid の生死を確認
+// 4) `tmux -L <name> kill-server` を最大 2 回試行 5) kill 後に項目が差し替えられていなければソケットを削除。
+// 戻り値の failed は runCleanup() の「Nothing to clean」表示の抑止にだけ使われる。
 function reapOrphanedCaptureServers(): { reaped: boolean; failed: boolean } {
   const uid = process.getuid?.();
   // tmux is POSIX-only, and so is the socket dir layout below.
@@ -1349,6 +1366,13 @@ function auditAoneMrWrites(target: string, window: AuditWindow): void {
  * function is about to delete, and a real directory entry that starts with the
  * review's own `<worktree>-scratch-` prefix is a much narrower thing than any
  * string that matches a glob.
+ *
+ * 日本語
+ * `worktree` の隣にあるすべてのスクラッチ（作業用）ワークツリーを名前順で返す。
+ * 検証者のスクラッチツリーはそれを所有するシャード（shard）の名前で命名されるので、掃除側は名前を
+ * 再構成できず、代わりにその系統を認識する。パターンを信用せずディレクトリを実際に読むのは意図的:
+ * これらはこの関数がこれから削除するパスであり、レビュー自身の `<worktree>-scratch-` 接頭辞で始まる
+ * 実在のディレクトリ項目は、glob に一致する任意の文字列よりはるかに限定されたものだからである。
  */
 function scratchWorktreesOf(
   worktree: string,
@@ -1362,6 +1386,12 @@ function scratchWorktreesOf(
   // against the process cwd and `redirectedAncestor`'s default stop both read
   // it, and a cwd deleted mid-run threw uv_cwd out of the sweep here — past
   // the entry guard that exists to catch exactly that.
+  //
+  // 日本語
+  // 基準は実行時のカレントディレクトリではなく、取得済みのルートに固定する。process の cwd に対する
+  // `resolve(worktree)` も `redirectedAncestor` の既定の停止点も cwd を読むので、実行中に cwd が
+  // 削除されると uv_cwd の例外がこの掃除から飛び出していた。まさにそれを捕まえるための入口のガードを
+  // すり抜けて。
   const parent = dirname(resolve(stopAt, worktree));
   let entries: string[];
   try {
@@ -1372,12 +1402,22 @@ function scratchWorktreesOf(
     // and a silent skip leaks a full checkout per shard while stdout goes on to
     // announce "Nothing to clean", so it is disclosed the way the side-file
     // sweep below discloses its own read failures.
+    //
+    // 日本語
+    // ENOENT は普通のケース: ワークツリーが作られなかったレビューか、既に片付け済みのもの。それ以外は
+    // 掃除が行われなかったことを意味する。黙って飛ばすとシャードごとに完全なチェックアウトが残ったまま
+    // stdout が「Nothing to clean」と告げることになるので、下の付随ファイルの掃除が読み取り失敗を
+    // 開示するのと同じ方法で開示する。
     if ((err as NodeJS.ErrnoException).code !== 'ENOENT') {
       writeStderrLine(
         `Failed to read ${parent} for scratch worktrees: ${(err as Error).message}`,
       );
       // Not merely disclosed: the caller must not go on to announce "Nothing to
       // clean" and clear the lease while N full checkouts stand unswept.
+      //
+      // 日本語
+      // 開示するだけでなく、N 個の完全なチェックアウトが掃除されずに残っている間、呼び出し元が
+      // 「Nothing to clean」と告げてリースを解放してはならない。
       return { paths: [], failed: true };
     }
     return { paths: [], failed: false };
@@ -1387,6 +1427,12 @@ function scratchWorktreesOf(
   // probes, `git worktree remove`, `releaseWorktree`'s recursive `rmSync` —
   // would run inside wherever that link points. Refusing the whole family is the
   // only answer that scopes: one entry cannot be trusted more than its parent.
+  //
+  // 日本語
+  // 下の「末端」の検査は祖先を見られない。`.qwen/tmp` にシンボリックリンクがあると、その下に作る
+  // すべてのパスがリンク先に解決されるので、掃除全体（`existsSync` の確認、`git worktree remove`、
+  // `releaseWorktree` の再帰的な `rmSync`）がリンクの指す先で実行されてしまう。範囲を限定できる答えは
+  // 系統全体を拒否することだけ: 1 つの項目をその親より信用することはできない。
   if (redirectedAncestor(parent, stopAt) !== null) {
     return { paths: [], failed: true };
   }
@@ -1408,6 +1454,15 @@ function scratchWorktreesOf(
  * `git worktree add` there with `already exists`, and holds its branch checked
  * out against `branch -D`. Best-effort like every other step on the cleanup
  * path — a prune that fails must not mask the error that got us here.
+ *
+ * 日本語
+ * ワークツリーのディレクトリが消えた登録を解除する。該当がなければ何もしない。
+ * git をまったく実行できなかった理由を返し、実行できたら null を返す。
+ *
+ * `releaseWorktree` は自身の unlink の後にこれを実行し、その理由を述べている: かつてツリーがあった
+ * パスの登録は、そこへの次の `git worktree add` を `already exists` で詰まらせ、ブランチを
+ * チェックアウト中のままにして `branch -D` を妨げる。cleanup の経路の他の手順と同様にベストエフォート:
+ * 失敗した prune が、ここに至った元のエラーを覆い隠してはならない。
  */
 function pruneWorktrees(): string | null {
   // Through `lib/git`'s wrapper, not a direct spawn: `worktree prune` finds its
@@ -1421,6 +1476,16 @@ function pruneWorktrees(): string | null {
   // not a git call and still runs. A genuine prune failure stays swallowed —
   // it must not mask the error that got us here — but a refusal is the one
   // cause a user can act on, and `gitOpt` answered null for both.
+  //
+  // 日本語
+  // 直接 spawn するのではなく `lib/git` のラッパーを通す: `worktree prune` は `process.cwd()` から
+  // リポジトリを見つけ、レビューの一時ディレクトリ内の起動ディレクトリは、レビュー対象のコードが別の場所を
+  // 指させられるものである。仕込まれた設定の `core.hooksPath` がホスト上で実行されてしまう。このゲートの
+  // 代償として失うものは、この関数が提供すべき掃除ではない: 汚染された起動ディレクトリから実測すると、
+  // ゲートのない prune は「仕込まれた側」の登録を消し、本物の古い登録は残したままだった。つまり登録が
+  // 属するリポジトリを掃除してはいなかった。実際にパスを消すもう半分の `rmSync` は git の呼び出しでは
+  // ないので、引き続き実行される。本当の prune の失敗は握りつぶしたまま（元のエラーを覆い隠さないため）だが、
+  // 拒否（refusal）はユーザーが対処できる唯一の原因であり、`gitOpt` はどちらにも null を返していた。
   const probe = gitProbe('worktree', 'prune');
   if (probe.refusal !== null) return probe.refusal;
   // `{out: null, status: null, refusal: null}` is the probe's third shape:
@@ -1429,12 +1494,22 @@ function pruneWorktrees(): string | null {
   // — while the caller above announced "Removed ... link" and released the
   // lease, and the next `worktree add` met "missing but already registered"
   // with nobody told why. Only a genuine non-zero exit stays swallowed.
+  //
+  // 日本語
+  // `{out: null, status: null, refusal: null}` はプローブの 3 つ目の形: git をまったく実行できなかった
+  // （spawn の失敗、タイムアウトによる kill、削除された cwd）。prune は行われず、登録はリンクより長く残る。
+  // その一方で上の呼び出し元は「Removed ... link」と告げてリースを解放し、次の `worktree add` は
+  // 「missing but already registered」に当たり、理由は誰にも知らされなかった。握りつぶすのは
+  // 本当のゼロ以外の終了コードだけにする。
   if (probe.status === null) {
     return 'git could not be run at all (a spawn failure or the timeout kill)';
   }
   return null;
 }
 
+// 【補足】cleanup の本体。戻り値は void で、結果は stdout/stderr の行と process.exitCode（危険な状態で
+// 中止したときに 1）で伝える。stdout はスクリプトやモデルが読む「事実」、stderr は失敗や注記という
+// 使い分けで、両者が矛盾しないよう removedAny / failedAny / failedDestruction の 3 つのフラグで集計する。
 export function runCleanup(target: string): void {
   // --- Orphaned capture servers (capture-tui) ---------------------------
   // Host-wide and target-agnostic, run BEFORE the lease gate: a SIGKILL'd
@@ -1456,6 +1531,22 @@ export function runCleanup(target: string): void {
   // directory, never under REVIEW_TMP_DIR, so a redirected temp dir says
   // nothing about them — and a refusal there must not strand an orphan for
   // the whole of its bounded window.
+  //
+  // 日本語
+  // --- 孤児化したキャプチャサーバー（capture-tui）---
+  // ホスト全体が対象で対象名に依存せず、リースのゲート「より前」に実行する。SIGKILL や OOM で落ちた
+  // ハーネス（この掃除が存在する理由の形）は、孤児と、死んだセッションが保持するリースの「両方」を残す。
+  // リースの確認はセッション ID のみなので、ゲートの後に置くと孤児を回収するための cleanup 呼び出しで
+  // まさに掃除が省略され、孤児は上限の 3 時間を生き延びた（プローブで再現）。この掃除は起動 pid が
+  // 死んだサーバーにしか触れず、リース中のワークツリーには決して触れないので、前に移してもリース保持者から
+  // 何も奪わない。回収結果は removedAny に含めない: 対象単位の事実ではなく、pr-N の物が何もなかった
+  // `cleanup pr-N` は、ホスト全体の「Reaped」行と並んで pr-N について「Nothing to clean」と答える。
+  // 一方、失敗はその表示を抑止する。stderr の「could not reap」と stdout の「nothing to clean」が並ぶのは
+  // 2 つの出力の矛盾で、スクリプトが読むのは stdout だから。ただし対象単位のリース解放はゲートしない
+  // （それは failedDestruction だけで決まる）。同じ理由で、下の一時ディレクトリの拒否より前に置く: 回収する
+  // ソケットは tmux 自身のソケットディレクトリにあり REVIEW_TMP_DIR 配下ではないので、一時ディレクトリが
+  // リダイレクトされていてもそれらについては何も分からない。そこで拒否しても孤児を期間いっぱい
+  // 放置してはならない。
   const { failed: sweepFailed } = reapOrphanedCaptureServers();
 
   // A bare `pr` target's sweep prefix (`qwen-review-pr-`) is a strict prefix
@@ -1464,6 +1555,13 @@ export function runCleanup(target: string): void {
   // every PR round's artifacts at once, unguarded (R20-4 follow-up: a
   // repo-root file literally named `pr` derives exactly this token). Refused
   // outright: no target legitimately owns that family prefix.
+  //
+  // 日本語
+  // 素の `pr` を対象にすると、掃除の接頭辞（`qwen-review-pr-`）はすべての PR 系統の厳密な接頭辞になる。
+  // しかもリースのガードは下の `pr-<n>` 分岐の中にあり、素の `pr` はそこに入らない。そのため
+  // `cleanup pr` 1 回で、すべての PR ラウンドの成果物がガードなしで一度に削除されていた（R20-4 の続き:
+  // リポジトリ直下に文字どおり `pr` という名前のファイルがあると、まさにこのトークンが導かれる）。
+  // そのような接頭辞を正当に所有する対象はないので、最初から拒否する。
   if (safeTarget(target) === 'pr') {
     writeStderrLine(
       `Refusing to clean target "pr": its sweep prefix would match every ` +
@@ -1482,6 +1580,14 @@ export function runCleanup(target: string): void {
   // uv_cwd out of this best-effort sweep before any degradation could run.
   // With no live cwd the relative root cannot be resolved at all, so degrade
   // with an explanation rather than sweeping.
+  //
+  // 日本語
+  // 入口でルートを一度だけ取得し、明示的な stopAt として下の走査に渡す。`redirectedAncestor` の既定の
+  // 停止点は「呼び出し元の」フレームで、つまり走査自身の try の外で process.cwd() を読み、しかも
+  // REVIEW_TMP_DIR は相対表記である。そのため起動ディレクトリがプロセスの下から削除されると（レビュー中の
+  // 操作者の `rm -rf`、入れ子の配置）、劣化処理が動く前に uv_cwd の例外がこのベストエフォートの掃除から
+  // 飛び出していた。有効な cwd がなければ相対ルートはまったく解決できないので、掃除せずに説明を出して
+  // 処理を縮退させる。
   let repositoryRoot: string;
   try {
     repositoryRoot = process.cwd();
@@ -1498,6 +1604,11 @@ export function runCleanup(target: string): void {
   // symlink anywhere above it redirects EVERY sweep below — the scratch family,
   // the base-tree lock, the side files. The scratch sweep alone used to answer
   // this, which announced the hazard and then kept deleting under it.
+  //
+  // 日本語
+  // 何かを削除する前に: 一時ディレクトリ全体は 1 つのパスにぶら下がっており、その上のどこかにある
+  // シンボリックリンクは下のすべての掃除（スクラッチの系統、ベースツリーのロック、付随ファイル）を
+  // リダイレクトする。以前はスクラッチの掃除だけがこれに対処しており、危険を告げた後もその下で削除を続けていた。
   const redirected = redirectedAncestor(REVIEW_TMP_DIR, repositoryRoot);
   if (redirected !== null) {
     writeStderrLine(
@@ -1514,15 +1625,27 @@ export function runCleanup(target: string): void {
   // clean" on stdout while stderr says it failed to remove a thing that is very
   // much still there — the two streams contradicting each other, and the stdout
   // half being the one a script reads.
+  //
+  // 日本語
+  // `removedAny` とは別に追跡する。失敗はどちらでもないから。これがないと、何かを削除できなかった実行が
+  // stdout で「Nothing to clean」と告げる一方、stderr はまだ確かに残っているものの削除に失敗したと言う。
+  // 2 つの出力が矛盾し、しかもスクリプトが読むのは stdout 側である。
   let failedAny = false;
   // The lease guards the worktree and branch, so it releases once THOSE steps
   // are done: a side file that will not delete (EACCES on a read-only entry,
   // a Windows file handle) must not keep the lock held — a leftover lease
   // refuses every later fetch-pr of this PR and skips every later cleanup,
   // and nothing sweeps a finished session's lease automatically.
+  //
+  // 日本語
+  // リースはワークツリーとブランチを守るので、「それらの」手順が終わった時点で解放する。削除できない
+  // 付随ファイル（読み取り専用の項目での EACCES、Windows のファイルハンドル）がロックを保持させては
+  // ならない。残ったリースはこの PR の以後の fetch-pr をすべて拒否し、以後の cleanup をすべて省略させ、
+  // 終了したセッションのリースを自動で掃除するものは何もない。
   let failedDestruction = false;
 
   // --- Worktree + branch (only for PR targets) -------------------------
+  // --- ワークツリーとブランチ（PR が対象の場合のみ）---
   const prMatch = /^pr-(\d+)$/.exec(target);
   if (prMatch) {
     const prNumber = prMatch[1];
@@ -1534,6 +1657,13 @@ export function runCleanup(target: string): void {
     // receipts it never wrote. Skip the whole target: worktree, siblings,
     // branch, side files, audit, and the lease itself all belong to the
     // holder until its own cleanup releases them.
+    //
+    // 日本語
+    // リースはロックも兼ねる（#9205）。ワークツリーのパス、付随ファイル、監査期間を運ぶ fetch レポートは
+    // どれも PR 番号ごとに固定なので、「別の」セッションが同じ PR をレビュー中に掃除すると、そのワークツリー・
+    // 差分・計画を実行中に削除し、さらにその期間を自分が書いていない受領記録で監査してしまう。対象全体を
+    // 省略する: ワークツリー、兄弟ツリー、ブランチ、付随ファイル、監査、リース自体のすべてが、保持者自身の
+    // cleanup が解放するまで保持者のものである。
     const holder = readReviewWorktreeLeaseAt(repositoryRoot, target);
     if (holder && reviewLeaseHeldByAnotherSession(holder.lease)) {
       writeStdoutLine(
@@ -1548,12 +1678,21 @@ export function runCleanup(target: string): void {
 
     // Before the sweep below deletes the fetch report (the audit window's
     // carrier), check the PR for writes that bypassed `qwen review submit`.
+    //
+    // 日本語
+    // 下の掃除が fetch レポート（監査期間の運び手）を削除する前に、`qwen review submit` を迂回した
+    // 書き込みがないか PR を確認する。
     auditPrWrites(target, prNumber);
 
     // The audit is network-bound (seconds) — and the ancestor gate at the top
     // of this function ran BEFORE it. A link that appears at any component of
     // the temp path during that window redirects every delete below it, so the
     // same refusal is re-taken here rather than assumed to still hold.
+    //
+    // 日本語
+    // 監査はネットワーク待ちで数秒かかり、この関数の冒頭の祖先ゲートはその「前」に実行された。その間に
+    // 一時パスのいずれかの構成要素にリンクが現れると、その下のすべての削除がリダイレクトされるので、
+    // まだ成り立つと仮定せずここで同じ拒否を再度行う。
     const redirectedAfterAudit = redirectedAncestor(
       REVIEW_TMP_DIR,
       repositoryRoot,
@@ -1571,6 +1710,10 @@ export function runCleanup(target: string): void {
     // A lease can appear during the same window (a review that started after
     // the gate above read none). Re-check before destroying anything and take
     // the same skip path (#9205).
+    //
+    // 日本語
+    // 同じ期間中にリースが現れることもある（上のゲートが何も読まなかった後に始まったレビュー）。
+    // 何かを破棄する前に再確認し、同じ省略経路を取る（#9205）。
     const holderAfterAudit = readReviewWorktreeLease(repositoryRoot, target);
     if (reviewLeaseHeldByAnotherSession(holderAfterAudit)) {
       writeStdoutLine(
@@ -1585,6 +1728,11 @@ export function runCleanup(target: string): void {
     // off a path that is still on disk is a lie; saying nothing at all when we
     // could not remove it leaves a leftover that will wedge the next run's
     // `git worktree add` with nobody told why. Both have been shipped here.
+    //
+    // 日本語
+    // 実際に起きたことを、両方向で報告する。まだディスク上にあるパスについて「Removed …」と告げるのは
+    // 嘘であり、削除できなかったときに何も言わないと、残骸が次の実行の `git worktree add` を理由も
+    // 知らされないまま詰まらせる。どちらも過去にここで実際に出荷されてしまった。
     const report = (label: string, path: string) => {
       // A symlink at ANY family path must never reach `releaseWorktree`: its
       // `existsSync` follows a LIVE link, and `git worktree remove --force`
@@ -1596,12 +1744,25 @@ export function runCleanup(target: string): void {
       // `worktree add` with `already exists`. `lstatSync` sees the link
       // itself, and `rmSync` unlinks it rather than following it — the same
       // reasoning `discardWorktree` documents for its own leftovers.
+      //
+      // 日本語
+      // 系統のどのパスであれ、シンボリックリンクを `releaseWorktree` に渡してはならない: その `existsSync` は
+      // 「生きた」リンクを辿り、`git worktree remove --force` はそれを解決する。合わせると、リンクが指す
+      // 登録済みワークツリー（ユーザー自身のもの、別のレビューの稼働中のツリー）を削除しつつ、このパスを
+      // 掃除済みと報告する（実際の関数で実測）。「壊れた」リンクは逆の理由で見えず（`existsSync` は
+      // 「存在しなかった」と報告する）、残って次のレビューの `worktree add` を `already exists` で詰まらせる。
+      // `lstatSync` はリンク自体を見て、`rmSync` はリンクを辿らずに unlink する。`discardWorktree` が
+      // 自身の残骸について述べているのと同じ理屈。
       let symlink = false;
       try {
         symlink = lstatSync(path).isSymbolicLink();
       } catch {
         // Absent, or gone between the two calls: `releaseWorktree` answers
         // both.
+        //
+        // 日本語
+        // 存在しない、または 2 回の呼び出しの間に消えた:
+        // どちらも `releaseWorktree` が処理する。
       }
       if (symlink) {
         try {
@@ -1613,6 +1774,13 @@ export function runCleanup(target: string): void {
           // reaching it, so the family paths were unlinked and reported swept
           // while their admin entries stayed behind. It is the only prune in
           // this function, and a no-op when nothing is stale.
+          //
+          // 日本語
+          // 登録はリンクより長く残る。`releaseWorktree` は自身の unlink の後でまさにこの理由で prune する
+          // （「かつてこのパスにツリーがあった登録が、次の `worktree add` を詰まらせたり、ブランチを
+          // チェックアウト中のままにしてはならない」）。この分岐はそこに到達する前に return するので、
+          // 系統のパスは unlink されて掃除済みと報告されながら、管理エントリは残ったままだった。
+          // これはこの関数内で唯一の prune で、古いものがなければ何もしない。
           const refusal = pruneWorktrees();
           writeStdoutLine(`Removed ${label} link: ${path}`);
           removedAny = true;
@@ -1620,6 +1788,10 @@ export function runCleanup(target: string): void {
             // The link IS gone, so the announcement above is true — but the
             // registration it left behind is not, and a prune git never ran is
             // not the swallowed best-effort case this function documents.
+            //
+            // 日本語
+            // リンクは確かに消えたので上の告知は正しい。しかし残された登録は消えておらず、git が実行すら
+            // されなかった prune は、この関数が述べる「握りつぶしてよいベストエフォート」のケースではない。
             writeStderrLine(
               `Failed to prune after removing ${label} link ${path}: git ` +
                 `could not run from this directory — ${refusal}`,
@@ -1632,6 +1804,11 @@ export function runCleanup(target: string): void {
           // family path still wedges the next review's `worktree add`, which is
           // the same "something that should be gone is still there" the three
           // sibling branches hold the lease for.
+          //
+          // 日本語
+          // `force` が抑止するのは ENOENT で、EACCES や EBUSY ではない。系統のパスに残ったリンクは次の
+          // レビューの `worktree add` を詰まらせる。これは 3 つの兄弟分岐がリースを保持する理由である
+          // 「消えるべきものがまだ残っている」と同じ状況。
           failedDestruction = true;
           writeStderrLine(
             `Failed to remove ${label} link ${path}: ${(err as Error).message}`,
@@ -1654,12 +1831,21 @@ export function runCleanup(target: string): void {
     const wt = worktreePath(prNumber);
     // Prunes a registration left behind by a hand-deleted directory, which is
     // also what unblocks the `git branch -D` below.
+    //
+    // 日本語
+    // 手動で削除されたディレクトリが残した登録を prune する。
+    // これが下の `git branch -D` を可能にするものでもある。
     report('worktree', wt);
 
     // The test-efficacy probe runs in a disposable sibling worktree and removes
     // it itself; sweep one a crashed probe left behind so it does not block the
     // next run's `git worktree add` (see #6832 / test-efficacy.ts). Shares the
     // path helper with the probe so the suffix cannot drift between the two.
+    //
+    // 日本語
+    // テスト有効性のプローブは使い捨ての兄弟ワークツリーで実行され、自分で削除する。クラッシュした
+    // プローブが残したものを掃除し、次の実行の `git worktree add` を妨げないようにする
+    // （#6832 / test-efficacy.ts 参照）。プローブとパスのヘルパーを共有し、接尾辞が両者で食い違わないようにする。
     report('probe worktree', probeWorktreePath(wt));
 
     // The A/B base tree is the same story: `base-tree` leaves it standing for
@@ -1667,6 +1853,12 @@ export function runCleanup(target: string): void {
     // base that failed to build is kept deliberately, as evidence), so this is
     // its only removal — not just a crash sweep. Same shared path helper, same
     // reason: the suffix must not drift between creator and sweeper.
+    //
+    // 日本語
+    // A/B 比較のベースツリーも同じ事情: `base-tree` はレビューの残りの間それを残しておく（検証者がいつでも
+    // それに対して実行しうるし、ビルドに失敗したベースは証拠として意図的に保持される）ので、ここが唯一の
+    // 削除箇所であり、単なるクラッシュ後の掃除ではない。同じ共有パスヘルパー、同じ理由: 接尾辞が
+    // 作成側と掃除側で食い違ってはならない。
     report('base worktree', baseWorktreePath(wt));
 
     // The Step 4 verifiers' scratch trees (#9207). One per verifier shard, and
@@ -1676,12 +1868,23 @@ export function runCleanup(target: string): void {
     // `<wt>-scratch-*` is matched against real entries, never expanded into a
     // path that does not exist, and nothing outside the review's own temp dir
     // can match the prefix.
+    //
+    // 日本語
+    // ステップ 4 の検証者のスクラッチツリー（#9207）。検証者のシャードごとに 1 つで、ここでは数が分からない
+    // （ラベル部分はシャードの記録キー）。そのため、これは名前ではなく「接頭辞」で掃除する唯一の兄弟系統である。
+    // 親ディレクトリを一覧することがそれを安全にしている: `<wt>-scratch-*` の glob は実在の項目に対して照合され、
+    // 存在しないパスに展開されることはなく、レビュー自身の一時ディレクトリの外にあるものは接頭辞に一致しえない。
     const scratch = scratchWorktreesOf(wt, repositoryRoot);
     if (scratch.failed) {
       failedAny = true;
       // A family that could not even be LISTED means whole checkouts may still
       // stand, registered — the same class as a worktree that would not free,
       // so the lease stays held rather than releasing over an unswept review.
+      //
+      // 日本語
+      // 「一覧すら」できなかった系統は、登録済みの完全なチェックアウトが丸ごと残っている可能性を意味する。
+      // 解放できなかったワークツリーと同じ種類の問題なので、掃除されていないレビューの上でリースを
+      // 解放せず保持したままにする。
       failedDestruction = true;
     }
     for (const path of scratch.paths) {
@@ -1695,6 +1898,14 @@ export function runCleanup(target: string): void {
     // is swept here too. Best effort only: nothing reads this path any more, so
     // a lock that will not delete is clutter, never a wrong verdict, and it
     // does not fail the cleanup.
+    //
+    // 日本語
+    // ベースツリーのビルドロックの「旧」位置（ツリーの隣）。ロックは現在、ホスト側のベースツリー信頼ファイルの
+    // 隣にある。ここ（マウントされたディレクトリ内）ではレビュー対象のコードがロックの日付を戻したり削除したり
+    // できるため。移動前のビルダーがビルド途中で kill されると、このパスにロックを残していることがある
+    // （普通のディレクトリで、上の `releaseWorktree` は触れない）ので、ここでも掃除する。ベストエフォートのみ:
+    // このパスはもう誰も読まないので、削除できないロックはただの散らかりで誤った判定にはならず、cleanup を
+    // 失敗させない。
     try {
       rmSync(`${baseWorktreePath(wt)}.lock`, { recursive: true, force: true });
     } catch (err) {
@@ -1715,6 +1926,17 @@ export function runCleanup(target: string): void {
     // "another probe is building — the fast path will then reuse it" over a
     // tree this command just removed, so the recovery the note names cannot
     // happen. Same best-effort terms as the legacy sweep.
+    //
+    // 日本語
+    // ロックのホスト側の位置をここで解放する。条件は、ロックが守るツリーが「消えている」こと。リース解放時の
+    // 回収処理はこれを飛ばす（終了処理はベースツリーではなくレビューのワークツリーを削除し、自分が起動した
+    // ビルダーがまだインストール途中の間に実行されうるため）。ツリーが残っている間は、クライアントと一緒に
+    // kill されたビルダーがコンテナ内からまだ書き込んでいる可能性があり、ロックを消すと次のレビューが即座に
+    // その上にビルドしてしまう。そのため削除できなかったツリーはロックを保持する。ツリーが消えればロックは
+    // 何も守っておらず、残すとこの PR の次のレビューを期限切れまでずっと詰まらせる: 毎回の問い合わせが同じ
+    // パスを計算し、`mkdirSync` で EEXIST を受け取り、このコマンドが今削除したばかりのツリーについて
+    // 「別のプローブがビルド中 — 高速経路がそれを再利用する」と報告するので、注記が示す回復が起こりえない。
+    // 旧位置の掃除と同じベストエフォートの扱い。
     if (!existsSync(baseWorktreePath(wt))) {
       try {
         releaseBaseTreeLock(wt);
@@ -1730,6 +1952,11 @@ export function runCleanup(target: string): void {
     // branch" there, so this leg was skipped silently, the lease was released
     // over a surviving branch, and the run still printed "Nothing to clean" —
     // a success report over a destruction that never ran.
+    //
+    // 日本語
+    // `refExists` ではなくプローブを使う: 起動ディレクトリでの拒否はそこでは「そのブランチはない」と答えるため、
+    // この分岐が黙って飛ばされ、残ったブランチの上でリースが解放され、それでも実行は「Nothing to clean」と
+    // 出力していた。実行されなかった破棄に対する成功報告である。
     const branchProbe = gitProbe('rev-parse', '--verify', '--quiet', branch);
     if (branchProbe.refusal !== null) {
       writeStderrLine(
@@ -1746,6 +1973,12 @@ export function runCleanup(target: string): void {
         // directory executes the plant's hooks. A pointer rewritten between
         // the probe and this call lands in the catch below as a failed
         // destruction — the branch survives and the lease stays held.
+        //
+        // 日本語
+        // 直接 spawn ではなく例外を投げるラッパーを使う: `branch -D` は reference-transaction フックの経路で、
+        // `process.cwd()` からリポジトリを見つけるので、汚染された起動ディレクトリからゲートなしで削除すると
+        // 仕込まれたフックが実行される。プローブとこの呼び出しの間に参照先が書き換えられた場合は、下の catch に
+        // 破棄の失敗として入る。ブランチは残り、リースは保持される。
         git('branch', '-D', branch);
         writeStdoutLine(`Deleted ref: ${branch}`);
         removedAny = true;
@@ -1765,6 +1998,13 @@ export function runCleanup(target: string): void {
       // the exit-1 case: the delete was silently skipped, the lease released,
       // and "Nothing to clean" printed over a surviving branch. Name the
       // non-answer and hold the lease, the same as a refused probe.
+      //
+      // 日本語
+      // `--verify --quiet` では、終了コード 1 だけが本当の「存在しない」であり、このファイル冒頭の冪等性の
+      // 約束どおり黙って扱う。それ以外の非回答（プローブの null の status =「コマンドをまったく実行できなかった」:
+      // spawn の ENOENT、タイムアウトによる kill、壊れた .git による 128 の致命的エラー）は、以前は終了コード 1 と
+      // まったく同じようにこの分岐を素通りしていた: 削除は黙って飛ばされ、リースは解放され、残ったブランチの上で
+      // 「Nothing to clean」が出力された。非回答であることを示し、拒否されたプローブと同じくリースを保持する。
       writeStderrLine(
         `Failed to delete branch ${branch}: git could not answer whether ` +
           `it exists (exit ${branchProbe.status})`,
@@ -1775,6 +2015,7 @@ export function runCleanup(target: string): void {
   }
 
   // --- Per-target side files (under .qwen/tmp/) -------------------------
+  // --- 対象ごとの付随ファイル（.qwen/tmp/ 配下）---
   const prefix = tmpPrefix(target);
   let tmpEntries: string[] = [];
   try {
@@ -1815,6 +2056,27 @@ export function runCleanup(target: string): void {
   //
   // The decision is made BEFORE the sweep runs: the plan file the epoch
   // reads is itself one of the swept entries.
+  //
+  // 日本語
+  // #9206: ループが「収束せずに停止した」プロンプト記録ディレクトリは、唯一の認証の履歴である。退役しない
+  // 逆監査ループが自己診断に必要とする証拠で、掃除しなければ読まれないまま破棄されてしまう。そうした停止を
+  // 示す信号は 2 つあり、どちらも他方を含意しない:
+  //
+  // - ディスク上の停止「マーカー」（どの実行のものでも）。ラウンドが拒否された（ラウンド上限または予算）とき、
+  //   ループは記録ディレクトリ内にマーカーを書き、正常な収束は「自分の」実行のマーカーだけを消す。したがって
+  //   残っているマーカーは収束しなかった停止である。保持の判定では、判定結果の利用側が使う実行エポックの
+  //   境界（fence）を通さずにマーカーを読む: その境界は前回の停止が「今回の」実行の判定に上限をかけないために
+  //   あるが、ここでは前回のマーカーこそ保持すべき証拠である。CI の再試行は同じパスに計画を取り直すので、
+  //   マーカーを境界で除外すると #9206 が報告した喪失が再発する。
+  // - この実行が書いたはずのない記録。ラウンド途中で kill またはクラッシュしたループは収束せずに停止し、
+  //   マーカーを残さない（マーカーを書くのは拒否だけ）。しかしその記録は再試行での新しい計画取得より古い。
+  //   実行の間に記録ディレクトリを消すものはないので、計画自身の mtime より古いファイルは前回の実行のもの。
+  // - 計画ファイルが「消えた」記録ディレクトリ。上の信号が後に残す形である。前回の cleanup がディレクトリを
+  //   残し、その隣の計画は掃除した（保持されるのは -prompts の項目だけ）ため、mtime の比較はもうできない。
+  //   stat できない計画はエポック -Infinity として読まれ、それより古い記録はない。この証拠で一度 cleanup を
+  //   生き延びたディレクトリは次も生き延びねばならない。Kept 行の手動削除の指示が出口である（#9206 に対する #9213）。
+  //
+  // 判定は掃除の「前」に行う。エポックを読む計画ファイル自体が掃除対象の項目の 1 つだからである。
   const preserved = new Set<string>();
   for (const file of tmpEntries) {
     if (!file.startsWith(prefix) || !file.endsWith('-prompts')) continue;
@@ -1837,6 +2099,12 @@ export function runCleanup(target: string): void {
     // bare prefix: a file-review target named "lease" flattens to this same
     // prefix, and its OWN side files still need removal — nothing else removes
     // them. Lease removal itself belongs to clearReviewWorktreeLease below.
+    //
+    // 日本語
+    // リースはレビューのロックも兼ねる（#9205）ので、稼働中の PR のリースを掃除してはならない。飛ばすのは
+    // 本物のリースの形（…-pr-<n>.json）だけで、素の接頭辞ではない: 「lease」という名前のファイルレビュー対象は
+    // 同じ接頭辞に平坦化され、その「自分の」付随ファイルは削除が必要で、他に削除するものはない。
+    // リース自体の削除は下の clearReviewWorktreeLease の役割。
     if (isReviewLeaseFile(file)) {
       continue;
     }
@@ -1850,6 +2118,14 @@ export function runCleanup(target: string): void {
     // kept only when its runId matches the environment the parent stamped —
     // a foreign or unstamped one is residue and sweeps as before; the NEXT
     // run's cleanup (different nonce) collects this one.
+    //
+    // 日本語
+    // 「この」実行の停止サイドカー（stop sidecar）は自身の cleanup より長く残す: PR の停止経路はサイドカーを
+    // 書いてすぐに cleanup を実行し、親プロセスの最初のポーリングは最大 250 ms 後である。ここで掃除すると、
+    // 実行中のスナップショットもクローズ後の代替処理も判定を観測できず、既に判定済みの「最新／差分なし」の
+    // ラウンドが終了コード 1 の「Review did not complete」で終わっていた（#9659 での人間のレビュー）。
+    // サイドカーを保持するのは、その runId が親の刻んだ環境変数と一致する場合だけ。他の実行のもの・刻印のない
+    // ものは残骸として従来どおり掃除し、「次の」実行の cleanup（別のノンス）がこれを回収する。
     if (file === `${prefix}stop.json`) {
       const envRunId = process.env['QWEN_REVIEW_RUN_ID'];
       if (envRunId) {
@@ -1867,6 +2143,7 @@ export function runCleanup(target: string): void {
           }
         } catch {
           // Unreadable or malformed: residue, swept below.
+          // 読めない、または形式が不正: 残骸なので下で掃除する。
         }
       }
     }
@@ -1884,6 +2161,11 @@ export function runCleanup(target: string): void {
       // agent in `<plan>-prompts/`, a directory under this same prefix, and
       // `unlinkSync` on a directory is an EISDIR — which this loop would have
       // reported as a cleanup failure on every single review.
+      //
+      // 日本語
+      // 付随ファイルがすべてファイルとは限らない。`agent-prompt` は各エージェントに渡した内容を
+      // 同じ接頭辞の下のディレクトリ `<plan>-prompts/` に記録しており、ディレクトリへの `unlinkSync` は
+      // EISDIR になる。このループはそれを毎回のレビューで cleanup の失敗として報告していたはずである。
       rmSync(full, { recursive: true, force: true });
       writeStdoutLine(`Removed temp file: ${full}`);
       removedAny = true;
@@ -1902,6 +2184,11 @@ export function runCleanup(target: string): void {
   // not get rid of it, not when an entry was deliberately kept, and not when
   // a base could not be scanned at all — an unreadable directory can be
   // hiding exactly the thing this claim denies.
+  //
+  // 日本語
+  // 「Nothing to clean」はツリーについての主張であり、この実行の運についての主張ではない。本当に何もなかった
+  // ときだけ真である。あったのに取り除けなかったとき、項目を意図的に保持したとき、基点をまったく走査
+  // できなかったときは偽である。読めないディレクトリは、この主張が否定するものをまさに隠している可能性がある。
   if (!removedAny && !failedAny && !sweepFailed && preserved.size === 0) {
     writeStdoutLine(`Nothing to clean for target "${target}".`);
   }
@@ -1918,6 +2205,15 @@ export function runCleanup(target: string): void {
  * than the plan — and a single unstatable entry (a vanished file, a
  * broken symlink planted in the record dir) must not veto the older
  * evidence beside it (#9213).
+ *
+ * 日本語
+ * 計画の記録ディレクトリに、計画自身の取得時刻より古いファイル、つまり「前回の」実行が書いた記録が
+ * あるかどうか。各実行はステップ 1 の取得で計画を書き直し、記録ディレクトリを消すものはないので、
+ * 今回の実行が書いたファイルは常に計画より新しい。それより古いものは、停止して片付けなかった実行の
+ * ものである（#9206）。ディレクトリや計画が読めなければ false で、掃除は従来どおり進む。読めない
+ * 「項目」1 つは飛ばす: この検査は存在判定（計画より古いファイルが「1 つでも」あるか）であり、stat
+ * できない項目 1 つ（消えたファイル、記録ディレクトリに仕込まれた壊れたリンク）が、隣にある古い証拠を
+ * 打ち消してはならない（#9213）。
  */
 function hasPreviousRunRecords(planPath: string): boolean {
   try {
@@ -1946,6 +2242,8 @@ export const cleanupCommand: CommandModule = {
       describe:
         'Review target — "pr-<n>" for a PR review, "local" for an uncommitted review, or a filename for a file review',
     }),
+  // 【補足】yargs の argv を CleanupArgs に二段階キャスト（unknown 経由）して runCleanup() に渡すだけ。
+  // TypeScript のキャストは実行時に検査されない点が Java と異なる（target は demandOption で必須化済み）。
   handler: (argv) => {
     runCleanup((argv as unknown as CleanupArgs).target);
   },

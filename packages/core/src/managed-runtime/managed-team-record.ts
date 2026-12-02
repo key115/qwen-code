@@ -97,7 +97,7 @@ export interface TeamState {
 }
 
 /** The body of a `managed-team_task` schema version 1 record. （`managed-team_task` スキーマ v1 レコードの本体） */
-// 【補足】説明本文・メタデータは大きくなりうるのでリソースとして別保存し、参照（Ref）だけを持つ。
+// 【補足】説明本文・メタデータは本体に埋め込まず、別保存したリソースへの参照（Ref）だけを持つ（大きくなりうるため【推測】）。
 export interface TeamTask {
   readonly teamId: string;
   readonly taskId: string;
@@ -234,7 +234,7 @@ const MESSAGE_KINDS: readonly TeamMessageKind[] = [
 ];
 /** Legacy `sanitizeName` output: dash-separated lowercase runs. （旧来の `sanitizeName` の出力形式: 小文字英数字の並びをハイフンで区切ったもの） */
 const NAME = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
-/** The largest integer both validators read exactly. （両方の検証器（TS と Java サーバー側と思われる）が正確に読める最大の整数） */
+/** The largest integer both validators read exactly. （両方の検証器が正確に読める最大の整数。両方 = この TS 実装と packages/managed-agent-server の Java 実装 ManagedTeamRecords（同じ値 MAX_COUNT を持つ）） */
 const MAX_COUNT = 9_007_199_254_740_990;
 
 function fail(message: string): never {
@@ -463,7 +463,9 @@ export function isTeamStateStart(value: unknown): boolean {
  * `next` が `previous` の後に続けられるかどうか: チームの識別子とリードは決して変わらず、
  * ライフサイクルは据え置きか 1 段だけ進む（active → closing → deleted）。active のままのチームは
  * メンバーを 1 人だけ末尾に追加できる。削除済みのチームは凍結される。
- * 【補足】「凍結」は run の遷移判定（isExtensionRunSuccessor、cancelled は終端）によって担保されている【推測】。
+ * 【補足】「凍結」は明示的な分岐ではなく、次の条件の組み合わせで成立する: deleted より先の段階が無いので
+ * lifecycle は据え置き、active でないのでメンバー追加不可（prefix + joined === 0）、固定キーは不変、
+ * run は終端状態（cancelled）なので isExtensionRunSuccessor が配送以外の変化を許さない。
  */
 export function isTeamStateSuccessor(
   previous: unknown,

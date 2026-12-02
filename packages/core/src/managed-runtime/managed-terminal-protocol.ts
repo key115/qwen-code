@@ -9,7 +9,7 @@
 // - MANAGED_TERMINAL_ROUTE は packages/cli/src/serve/managed-terminal-routes.ts で HTTP ルートとして登録される。
 // - ManagedTerminalLook は packages/cli/src/serve/managed-runtime-terminal.ts で
 //   「状態問い合わせ / 強制終了」要求の型として使われる。
-// - 兄弟ファイル managed-shell-protocol.ts（モデルのシェル実行用）と対になる設計。
+// - 兄弟ファイル managed-shell-protocol.ts（バックグラウンド Shell の状態確認・停止用）と同じ形の設計。
 import type { ManagedSessionKey } from './managed-session-records.js';
 
 // The private maintenance route for user terminals, sibling to

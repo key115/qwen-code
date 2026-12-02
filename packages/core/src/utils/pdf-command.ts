@@ -7,12 +7,26 @@
 import { spawn, type ExecFileOptions } from 'node:child_process';
 import type { FileHandle } from 'node:fs/promises';
 
+// 【補足】このファイルの役割: pdftotext / pdfinfo などの外部 PDF コマンドを、PDF ファイルのパスではなく
+// 「既に開いたファイルハンドル（ファイル記述子 fd=3）」を渡して実行するためのヘルパー。
+// パスを渡すと、検証後に別ファイルへ差し替えられる TOCTOU（検査時と使用時のずれ）攻撃の余地が残るため、
+// 開いたハンドルを子プロセスの fd 3 に継承させ、コマンド側には /proc/self/fd/3 等のパスを渡す。
+// 主な呼び出し元: packages/core/src/utils/pdf.ts（PDF のテキスト抽出・情報取得）。
+
+// 【補足】子プロセスから見た「fd 3」を指す特殊パスを返す。Linux は /proc/self/fd、macOS は /dev/fd。
+// Windows 等では未対応なので例外を投げる。なお utils/fileUtils.ts はファイルハンドルが無い場合は
+// パス文字列を渡す（`descriptor?.fileHandle ?? contentPath`）ので、その経路ではこの関数は呼ばれない。
 export function pdfDescriptorPath(): string {
   if (process.platform === 'linux') return '/proc/self/fd/3';
   if (process.platform === 'darwin') return '/dev/fd/3';
   throw new Error('PDF descriptor input is unsupported on this platform.');
 }
 
+// 【補足】command を spawn し、fileHandle を fd 3 として渡して実行する。child_process.execFile に似た
+// 結果（stdout/stderr/終了コード）を返すが、次の点が独自:
+// - 例外で reject せず、失敗・中断・タイムアウト・出力超過はすべて code=1 として resolve する。
+// - maxBuffer（既定 1MiB）を超えた出力は切り捨て、maxBufferExceeded=true にしてプロセスを停止する。
+// - 停止は SIGTERM → 100ms 後に SIGKILL の 2 段階。
 export async function execPDFCommandFromHandle(
   command: string,
   args: string[],
@@ -25,10 +39,13 @@ export async function execPDFCommandFromHandle(
   maxBufferExceeded: boolean;
   timedOut: boolean;
 }> {
+  // 【補足】戻り値は使わず、未対応プラットフォームなら早期に例外を投げるためだけに呼んでいる。
   pdfDescriptorPath();
   options.signal?.throwIfAborted();
   const maxBuffer = options.maxBuffer ?? 1024 * 1024;
   return new Promise((resolve) => {
+    // 【補足】stdio 配列の添字が子プロセスの fd 番号に対応する: 0=stdin(無視), 1=stdout, 2=stderr,
+    // 3=PDF のファイルハンドル。これにより子プロセスは fd 3 から PDF を読める。
     const child = spawn(command, args, {
       stdio: ['ignore', 'pipe', 'pipe', fileHandle.fd],
     });
@@ -49,6 +66,7 @@ export async function execPDFCommandFromHandle(
         failure = error instanceof Error ? error : new Error(String(error));
       }
     };
+    // 【補足】停止処理は一度だけ: まず SIGTERM で穏当な終了を促し、100ms 以内に終わらなければ SIGKILL。
     const stop = () => {
       if (killTimer !== undefined) return;
       kill('SIGTERM');
@@ -58,6 +76,8 @@ export async function execPDFCommandFromHandle(
       failure = error;
       stop();
     };
+    // 【補足】受信したチャンクを上限内に収まる分だけ保持する。上限を超えたら残りを捨ててプロセスを止める
+    // （巨大 PDF の抽出結果でメモリを食い潰さないため）。
     const capture = (bytes: Buffer, isStdout: boolean) => {
       const length = isStdout ? stdoutBytes : stderrBytes;
       const kept = bytes.subarray(0, Math.max(0, maxBuffer - length));
@@ -92,6 +112,8 @@ export async function execPDFCommandFromHandle(
       // A blocked loop can set the timer before the child's own exit is
       // delivered. Only a close with no exit code and a signal means the
       // stop actually landed.
+      // イベントループが詰まっていると、子プロセス自身の exit が届く前にタイマーが発火することがある。
+      // 終了コードが無く（null）シグナルがある close の場合のみ、停止が実際に効いた（＝本当にタイムアウトした）とみなす。
       const reportedTimedOut = timedOut && code === null && signal !== null;
       resolve({
         stdout: Buffer.concat(stdout).toString('utf8'),
@@ -108,6 +130,7 @@ export async function execPDFCommandFromHandle(
         timedOut: reportedTimedOut,
       });
     });
+    // 【補足】リスナー登録前に既に中断されていた場合の取りこぼし防止。
     if (options.signal?.aborted) abort();
   });
 }

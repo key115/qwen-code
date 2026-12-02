@@ -30,7 +30,7 @@ import type { ManagedSessionKey } from './managed-session-records.js';
 export const MANAGED_SHELL_ROUTE = '/internal/managed-runtime/v3/shells';
 
 // 【補足】すべての要求に共通する識別子。sessionKey でどのセッションか、operationId で
-// この要求自体（冪等性のための操作 ID）を表す。
+// この要求自体の操作 ID を表す（【推測】要求の追跡・重複判定用）。
 interface Identity {
   readonly sessionKey: ManagedSessionKey;
   readonly operationId: string;

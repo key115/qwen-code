@@ -9,9 +9,10 @@
 // 正しくカバー（反映・消費）されているかを観測する。判定だけを行い、何も書き換えない。
 // - 呼び出し元: packages/cli/src/serve/managed-csi-checkpoint-evidence.ts（スナップショット JSON ファイルを
 //   引数に取る CLI スクリプト。結果を JSON で標準出力し、matched なら終了コード 0）。
-// - 失敗理由はすべて requireFact の reason 文字列（例: 'receipt_not_covered'）として unresolved で返す。
-// - CSI は Kubernetes の Container Storage Interface（docs/plans では「Workspace CSI」として登場）。
-//   originalCSI はそのランタイムバインディング情報（bindingId / runtimeGeneration）と【推測】。
+// - 失敗理由は主に requireFact の reason 文字列（例: 'receipt_not_covered'）で、それ以外の検証例外も
+//   そのメッセージを reason として unresolved で返す（例外を外に投げない）。
+// - CSI は docs/plans に登場する「Workspace CSI」（Kubernetes の Container Storage Interface）を指し、
+//   originalCSI はそのランタイムバインディング情報（bindingId / runtimeGeneration）と考えられる【推測】。
 import { isDeepStrictEqual } from 'node:util';
 import { readHarnessCheckpoint } from './managed-checkpoint-history.js';
 import { readOnlyManagedSessionSnapshot } from './http-managed-session-store.js';
@@ -74,7 +75,7 @@ function object(value: unknown): Record<string, unknown> {
 //     現在のアクティベーションがバインディングと同じであることを確認。
 //  3. 対象 executionCallId の tool.receipt がちょうど 1 件あり、対応するトランザクション・参照が一致。
 //  4. 保存済み outcome が committed かつキャプチャ complete で、マニフェストの識別子が一致し全コンテンツ sealed。
-//  5. checkpoint.committed の連鎖（previousCheckpointId）を検証し、最新チェックポイントがレシートを
+//  5. ハーネス実行が runnable であること、checkpoint.committed の連鎖（previousCheckpointId）を検証し、最新チェックポイントがレシートを
 //     カバーし、以降は activation.changed しか無い（未カバーの後続作業が無い）こと。
 //  6. 元のディスパッチ時チェックポイント（await_runtime）と tool.intent が実行を正しく記録していること。
 //  7. 現在のチェックポイントに保留作業が無く、ツールが settled（必要に応じ consumed）であること。

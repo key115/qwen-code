@@ -30,8 +30,22 @@ import type {
   LspSymbolInformation,
 } from '../lsp/types.js';
 
+// 【補足】このファイルの役割: LLM 向けの統合 LSP ツールの実装。LSP（Language Server Protocol:
+// エディタと言語サーバー間の標準プロトコル。定義ジャンプ・参照検索・診断などを提供する）を
+// 1 つのツールにまとめ、operation 引数で操作を切り替える。
+// 実際の言語サーバーとの通信は Config.getLspClient() が返す LspClient（../lsp/ 配下）が担い、
+// このファイルは「引数検証 → 位置/URI の解決 → クライアント呼び出し → LLM 向けテキスト整形」を行う。
+// 位置は LLM には 1 始まり（エディタと同じ）で見せ、LSP 内部では 0 始まりに変換する。
+// 登録: packages/core/src/config/config.ts で isLspEnabled() かつ LSP クライアントがある場合に、
+// registerLazy(ToolNames.LSP, …) 経由で new LspTool(this) として遅延登録される。
+
 /**
  * Supported LSP operations.
+ *
+ * 日本語
+ * サポートする LSP 操作。
+ * 【補足】文字列リテラルのユニオン型（Java の enum に近いが、実体はただの文字列）。
+ * これ以外の文字列を代入するとコンパイルエラーになる。
  */
 export type LspOperation =
   | 'goToDefinition'
@@ -49,36 +63,43 @@ export type LspOperation =
 
 /**
  * Parameters for the unified LSP tool.
+ *
+ * 日本語
+ * 統合 LSP ツールのパラメータ。どの項目が必須かは operation によって変わる
+ * （下の *_REQUIRED_OPERATIONS 集合と LspTool.validateToolParamValues() を参照）。
  */
 export interface LspToolParams {
-  /** Operation to perform. */
+  /** Operation to perform. （実行する操作） */
   operation: LspOperation;
-  /** File path (absolute or workspace-relative). */
+  /** File path (absolute or workspace-relative). （ファイルパス。絶対パスまたはワークスペースからの相対パス） */
   filePath?: string;
-  /** 1-based line number when targeting a specific file location. */
+  /** 1-based line number when targeting a specific file location. （ファイル内の特定位置を指すときの行番号。1 始まり） */
   line?: number;
-  /** 1-based character/column number when targeting a specific file location. */
+  /** 1-based character/column number when targeting a specific file location. （ファイル内の特定位置を指すときの文字（列）番号。1 始まり） */
   character?: number;
-  /** End line for range-based operations (1-based). */
+  /** End line for range-based operations (1-based). （範囲指定の操作での終了行。1 始まり） */
   endLine?: number;
-  /** End character for range-based operations (1-based). */
+  /** End character for range-based operations (1-based). （範囲指定の操作での終了文字位置。1 始まり） */
   endCharacter?: number;
-  /** Whether to include the declaration in reference results. */
+  /** Whether to include the declaration in reference results. （参照検索の結果に宣言自体を含めるかどうか） */
   includeDeclaration?: boolean;
-  /** Query string for workspace symbol search. */
+  /** Query string for workspace symbol search. （ワークスペースシンボル検索のクエリ文字列） */
   query?: string;
-  /** Call hierarchy item from a previous call hierarchy operation. */
+  /** Call hierarchy item from a previous call hierarchy operation. （前回のコール階層操作で得たコール階層アイテム） */
   callHierarchyItem?: LspCallHierarchyItem;
-  /** Optional server name override. */
+  /** Optional server name override. （使用する言語サーバー名の指定。省略可） */
   serverName?: string;
-  /** Optional maximum number of results. */
+  /** Optional maximum number of results. （結果件数の上限。省略可） */
   limit?: number;
-  /** Diagnostics for code action context. */
+  /** Diagnostics for code action context. （コードアクションのコンテキストとして渡す診断情報） */
   diagnostics?: LspDiagnostic[];
-  /** Code action kinds to filter by. */
+  /** Code action kinds to filter by. （絞り込みに使うコードアクションの種類） */
   codeActionKinds?: LspCodeActionKind[];
 }
 
+// 【補足】位置解決の結果を表す判別ユニオン（discriminated union）。成功なら location と説明、
+// 失敗なら error を持つ。呼び出し側は `'error' in target` で分岐し、TypeScript はその分岐内で
+// 型を自動的に絞り込む（Java なら Result 型や例外で表すところ）。
 type ResolvedTarget =
   | {
       location: LspLocation;
@@ -86,7 +107,7 @@ type ResolvedTarget =
     }
   | { error: string };
 
-/** Operations that require filePath and line. */
+/** Operations that require filePath and line. （filePath と line が必須の操作） */
 const LOCATION_REQUIRED_OPERATIONS = new Set<LspOperation>([
   'goToDefinition',
   'findReferences',
@@ -95,24 +116,27 @@ const LOCATION_REQUIRED_OPERATIONS = new Set<LspOperation>([
   'prepareCallHierarchy',
 ]);
 
-/** Operations that only require filePath. */
+/** Operations that only require filePath. （filePath だけが必須の操作） */
 const FILE_REQUIRED_OPERATIONS = new Set<LspOperation>([
   'documentSymbol',
   'diagnostics',
 ]);
 
-/** Operations that require query. */
+/** Operations that require query. （query が必須の操作） */
 const QUERY_REQUIRED_OPERATIONS = new Set<LspOperation>(['workspaceSymbol']);
 
-/** Operations that require callHierarchyItem. */
+/** Operations that require callHierarchyItem. （callHierarchyItem が必須の操作） */
 const ITEM_REQUIRED_OPERATIONS = new Set<LspOperation>([
   'incomingCalls',
   'outgoingCalls',
 ]);
 
-/** Operations that require filePath and range for code actions. */
+/** Operations that require filePath and range for code actions. （コードアクション用に filePath と範囲が必須の操作） */
 const RANGE_REQUIRED_OPERATIONS = new Set<LspOperation>(['codeActions']);
 
+// 【補足】1 回の LSP ツール呼び出しの実行単位。operation ごとの executeXxx() メソッドを持ち、
+// executeOperation() の switch で振り分ける。各メソッドは失敗時も例外を投げず、
+// エラーメッセージを llmContent に入れた通常の結果を返す（LLM が状況を理解して次の手を打てるように）。
 class LspToolInvocation extends BaseToolInvocation<LspToolParams, ToolResult> {
   constructor(
     private readonly config: Config,
@@ -148,9 +172,14 @@ class LspToolInvocation extends BaseToolInvocation<LspToolParams, ToolResult> {
 
   execute(signal: AbortSignal): Promise<ToolResult> {
     // LSP tool operations are read-only, so the turn can discard late replies.
+    // 日本語
+    // LSP ツールの操作は読み取り専用なので、中断後に遅れて届いた応答はターン側で捨ててよい。
+    // 【補足】そのため raceWithAbort で「待つのをやめる」だけで、言語サーバー側の処理は止めていない。
     return raceWithAbort(signal, () => this.executeOperation());
   }
 
+  // 【補足】LSP クライアントが無い / LSP 無効なら利用不可メッセージを返し、
+  // そうでなければ operation に応じた処理へ振り分ける。
   private async executeOperation(): Promise<ToolResult> {
     const client = this.config.getLspClient();
     if (!client || !this.config.isLspEnabled()) {
@@ -190,6 +219,10 @@ class LspToolInvocation extends BaseToolInvocation<LspToolParams, ToolResult> {
     }
   }
 
+  // 【補足】定義へジャンプ（goToDefinition）。以下の executeImplementations / executeReferences も
+  // 同じ構造: 位置を解決 → クライアント呼び出し（既定件数 20 または 50）→ 0 件ならその旨 →
+  // 「番号. パス:行:列 [サーバー名]」形式の一覧を返す。llmContent には見出しを付け、
+  // returnDisplay（UI 表示）には一覧だけを入れる。
   private async executeDefinitions(client: LspClient): Promise<ToolResult> {
     const target = this.resolveLocationTarget();
     if ('error' in target) {
@@ -314,6 +347,7 @@ class LspToolInvocation extends BaseToolInvocation<LspToolParams, ToolResult> {
     };
   }
 
+  // 【補足】ホバー情報（型情報やドキュメントなど、エディタでマウスを乗せたときに出る内容）を取得する。
   private async executeHover(client: LspClient): Promise<ToolResult> {
     const target = this.resolveLocationTarget();
     if ('error' in target) {
@@ -349,6 +383,8 @@ class LspToolInvocation extends BaseToolInvocation<LspToolParams, ToolResult> {
     };
   }
 
+  // 【補足】ファイル内のシンボル（クラス・関数・変数など）一覧を取得する。
+  // 各行は「番号. 名前 (種類) in 親コンテナ - 位置 [サーバー名]」形式。
   private async executeDocumentSymbols(client: LspClient): Promise<ToolResult> {
     const workspaceRoot = this.config.getProjectRoot();
     const filePath = this.params.filePath ?? '';
@@ -400,6 +436,7 @@ class LspToolInvocation extends BaseToolInvocation<LspToolParams, ToolResult> {
     };
   }
 
+  // 【補足】ワークスペース全体からクエリに一致するシンボルを検索する（ファイル指定は不要）。
   private async executeWorkspaceSymbols(
     client: LspClient,
   ): Promise<ToolResult> {
@@ -439,6 +476,9 @@ class LspToolInvocation extends BaseToolInvocation<LspToolParams, ToolResult> {
     } symbols for query "${query}":`;
 
     // Also fetch references for the top match to provide additional context.
+    // 追加のコンテキストとして、最上位にヒットしたシンボルの参照箇所も取得する。
+    // 【補足】参照件数は limit を 5〜20 の範囲に収めた値。参照取得の失敗は致命的ではないので、
+    // 失敗メッセージを付記するだけでシンボル一覧自体は返す。
     let referenceSection = '';
     const topSymbol = symbols[0];
     if (topSymbol) {
@@ -485,6 +525,9 @@ class LspToolInvocation extends BaseToolInvocation<LspToolParams, ToolResult> {
     };
   }
 
+  // 【補足】コール階層（呼び出し関係）の起点アイテムを取得する。結果は人が読む一覧に加えて
+  // JSON 形式でも llmContent に含める。LLM はその JSON をそのまま次の incomingCalls / outgoingCalls の
+  // callHierarchyItem 引数に渡せる（2 段階の呼び出しプロトコル）。
   private async executePrepareCallHierarchy(
     client: LspClient,
   ): Promise<ToolResult> {
@@ -530,6 +573,8 @@ class LspToolInvocation extends BaseToolInvocation<LspToolParams, ToolResult> {
     };
   }
 
+  // 【補足】指定アイテムを「呼び出している側」（呼び出し元）の一覧を取得する。
+  // サーバー名は引数指定 → アイテムに記録されたサーバー名の順で決める。
   private async executeIncomingCalls(client: LspClient): Promise<ToolResult> {
     const item = this.params.callHierarchyItem;
     if (!item) {
@@ -587,6 +632,8 @@ class LspToolInvocation extends BaseToolInvocation<LspToolParams, ToolResult> {
     };
   }
 
+  // 【補足】指定アイテムが「呼び出している先」（呼び出し先）の一覧を取得する。
+  // LSP 仕様上、outgoing call の fromRanges は呼び出し元（指定アイテム）側の呼び出し位置を表す。
   private async executeOutgoingCalls(client: LspClient): Promise<ToolResult> {
     const item = this.params.callHierarchyItem;
     if (!item) {
@@ -644,6 +691,9 @@ class LspToolInvocation extends BaseToolInvocation<LspToolParams, ToolResult> {
     };
   }
 
+  // 【補足】1 ファイルの診断（コンパイルエラー・警告など）を取得する。
+  // 他の操作と違い、取得失敗時は error 付き（EXECUTION_FAILED）の結果を返す。
+  // 位置は LSP の 0 始まりから表示用の 1 始まりに変換している（+1）。
   private async executeDiagnostics(client: LspClient): Promise<ToolResult> {
     const workspaceRoot = this.config.getProjectRoot();
     const filePath = this.params.filePath ?? '';
@@ -689,6 +739,7 @@ class LspToolInvocation extends BaseToolInvocation<LspToolParams, ToolResult> {
     };
   }
 
+  // 【補足】ワークスペース全体の診断をファイルごとにまとめて取得し、総件数とファイル数を見出しに出す。
   private async executeWorkspaceDiagnostics(
     client: LspClient,
   ): Promise<ToolResult> {
@@ -744,6 +795,9 @@ class LspToolInvocation extends BaseToolInvocation<LspToolParams, ToolResult> {
     };
   }
 
+  // 【補足】指定範囲で利用できるコードアクション（クイックフィックス、リファクタリング等）を取得する。
+  // 結果は一覧（★ は推奨アクション）と JSON の両方で返す。このツールはアクションを「列挙」するだけで、
+  // 適用（編集の実行）はしない。
   private async executeCodeActions(client: LspClient): Promise<ToolResult> {
     const workspaceRoot = this.config.getProjectRoot();
     const filePath = this.params.filePath ?? '';
@@ -754,6 +808,9 @@ class LspToolInvocation extends BaseToolInvocation<LspToolParams, ToolResult> {
     }
 
     // Build range from params
+    // パラメータから範囲（range）を組み立てる
+    // 【補足】1 始まりの入力を 0 始まりに変換し、負にならないよう 0 で下限を取る。
+    // endLine / endCharacter が無ければ開始位置と同じ（空範囲）にする。
     const startLine = Math.max(0, (this.params.line ?? 1) - 1);
     const startChar = Math.max(0, (this.params.character ?? 1) - 1);
     const endLine = Math.max(
@@ -771,6 +828,7 @@ class LspToolInvocation extends BaseToolInvocation<LspToolParams, ToolResult> {
     };
 
     // Build context
+    // コードアクション要求のコンテキストを組み立てる（triggerKind 'invoked' はユーザーが明示的に要求した扱い）
     const context: LspCodeActionContext = {
       diagnostics: this.params.diagnostics ?? [],
       only: this.params.codeActionKinds,
@@ -821,6 +879,8 @@ class LspToolInvocation extends BaseToolInvocation<LspToolParams, ToolResult> {
     };
   }
 
+  // 【補足】filePath と line（1 始まり）から LSP の位置（0 始まりの LspLocation）と説明文字列を作る。
+  // 必須項目が欠けていれば { error } を返す。小数が来ても Math.floor で整数化する。
   private resolveLocationTarget(): ResolvedTarget {
     const filePath = this.params.filePath;
     if (!filePath) {
@@ -860,6 +920,8 @@ class LspToolInvocation extends BaseToolInvocation<LspToolParams, ToolResult> {
     };
   }
 
+  // 【補足】ファイルパスを LSP が扱う URI（file:///...）に変換する。既に URI 形式（"://" を含む）なら
+  // そのまま返し、相対パスはワークスペースルート基準で絶対パス化してから変換する。
   private resolveUri(filePath: string, workspaceRoot: string): string | null {
     if (!filePath) {
       return null;
@@ -873,6 +935,10 @@ class LspToolInvocation extends BaseToolInvocation<LspToolParams, ToolResult> {
     return pathToFileURL(absolutePath).toString();
   }
 
+  // 【補足】ここから下は表示用の整形ヘルパー群。
+  // formatLocationWithServer: 「相対パス:行:列 [サーバー名]」形式（行・列は 1 始まりに変換）。
+  // 引数型 `LspLocation & { serverName?: string }` は交差型（intersection type）で、
+  // LspLocation のプロパティに加えて serverName も持てることを表す。
   private formatLocationWithServer(
     location: LspLocation & { serverName?: string },
     workspaceRoot: string,
@@ -926,6 +992,7 @@ class LspToolInvocation extends BaseToolInvocation<LspToolParams, ToolResult> {
     return `${index + 1}. ${item.name}${kind}${detail} - ${location}`;
   }
 
+  // 【補足】呼び出し位置の一覧を「(calls at 行:列, …, +N more)」形式にする（最大 3 件まで表示）。
   private formatCallRanges(ranges: LspRange[]): string {
     if (!ranges.length) {
       return '';
@@ -955,6 +1022,7 @@ class LspToolInvocation extends BaseToolInvocation<LspToolParams, ToolResult> {
     return filePath;
   }
 
+  // 【補足】LLM が後続の呼び出しで再利用できるよう、データを整形済み JSON として末尾に付ける。
   private formatJsonSection(label: string, data: unknown): string {
     return `\n\n${label}:\n${JSON.stringify(data, null, 2)}`;
   }
@@ -980,6 +1048,7 @@ class LspToolInvocation extends BaseToolInvocation<LspToolParams, ToolResult> {
     return `${item.name} at ${location}`;
   }
 
+  // 【補足】operation の識別子を、説明文やメッセージ用の人間向けラベルに変換する。
   private getOperationLabel(): string {
     switch (this.params.operation) {
       case 'goToDefinition':
@@ -1026,6 +1095,23 @@ class LspToolInvocation extends BaseToolInvocation<LspToolParams, ToolResult> {
  * - diagnostics: Get diagnostic messages (errors, warnings) for a file
  * - workspaceDiagnostics: Get all diagnostic messages across the workspace
  * - codeActions: Get available code actions (quick fixes, refactorings) at a location
+ *
+ * 日本語
+ * 複数の操作をサポートする統合 LSP ツール:
+ * - goToDefinition: シンボルが定義されている場所を探す
+ * - findReferences: シンボルへのすべての参照を探す
+ * - hover: ホバー情報（ドキュメント、型情報）を取得する
+ * - documentSymbol: ドキュメント（ファイル）内の全シンボルを取得する
+ * - workspaceSymbol: ワークスペース全体からシンボルを検索する
+ * - goToImplementation: インターフェースや抽象メソッドの実装を探す
+ * - prepareCallHierarchy: 指定位置のコール階層アイテムを取得する
+ * - incomingCalls: 指定した関数を呼び出しているすべての関数を探す
+ * - outgoingCalls: 指定した関数が呼び出しているすべての関数を探す
+ * - diagnostics: ファイルの診断メッセージ（エラー、警告）を取得する
+ * - workspaceDiagnostics: ワークスペース全体の診断メッセージを取得する
+ * - codeActions: 指定位置で利用可能なコードアクション（クイックフィックス、リファクタリング）を取得する
+ * 【補足】説明文では grep_search/glob（テキスト一致）よりもシンボル解決ができる LSP を優先するよう
+ * LLM に指示している。JSON Schema の definitions/$ref で LspCallHierarchyItem などの入れ子構造を定義する。
  */
 export class LspTool extends BaseDeclarativeTool<LspToolParams, ToolResult> {
   static readonly Name = ToolNames.LSP;
@@ -1167,20 +1253,23 @@ export class LspTool extends BaseDeclarativeTool<LspToolParams, ToolResult> {
           },
         },
       },
-      false, // isOutputMarkdown
-      false, // canUpdateOutput
-      true, // shouldDefer — reached on demand via ToolSearch + ToolCall
-      false, // alwaysLoad
+      false, // isOutputMarkdown （出力を Markdown として扱わない）
+      false, // canUpdateOutput （出力の逐次更新なし）
+      true, // shouldDefer — reached on demand via ToolSearch + ToolCall （遅延読み込み — 必要時に ToolSearch + ToolCall 経由で使われる）
+      false, // alwaysLoad （常時ロードはしない）
       'lsp language server definition references hover symbol diagnostics code actions',
     );
   }
 
+  // 【補足】operation ごとの必須パラメータと、位置系パラメータが 1 以上であることを検証する。
+  // character は必須にしていない（省略時は 1 列目扱い）。不正ならエラーメッセージ、正常なら null。
   protected override validateToolParamValues(
     params: LspToolParams,
   ): string | null {
     const operation = params.operation;
 
     // Normalize shell-escaped paths (e.g. "my\ file.txt" → "my file.txt")
+    // シェル風にエスケープされたパスを正規化する（例: "my\ file.txt" → "my file.txt"）
     if (params.filePath) {
       params.filePath = unescapePath(params.filePath.trim());
     }

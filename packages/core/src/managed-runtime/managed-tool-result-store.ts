@@ -34,7 +34,7 @@ export type ToolResultExpectedIdentity = Pick<
   | 'revision'
 >;
 
-// 【補足】封印済み（sealed）結果の指定ストリーム（stdout 等）から offset/length のバイト範囲を読む要求。
+// 【補足】マニフェストが示す指定ストリーム（stdout 等）から offset/length のバイト範囲を読む要求。
 export interface ToolResultRangeRequest {
   readonly manifestRef: ManagedSessionDurableRef;
   readonly expectedIdentity: ToolResultExpectedIdentity;
@@ -46,11 +46,11 @@ export interface ToolResultRangeRequest {
 /** Private, Session-owned storage for the O1a segment protocol. （O1a セグメントプロトコル用の、セッションが所有する非公開ストレージ） */
 // 【補足】各メソッドの役割:
 // - publish: 結果の 1 セグメント（チャンク）を保存する。
-// - seal: 全セグメントを確定してマニフェストを封印する（以後追記不可）。
-// - prefix: これまでに公開済みのセグメント列（途中経過）を返す。
-// - readRange: 封印済み結果のバイト範囲を読む。
+// - seal: ストリーム 1 本を、セグメント数・総バイト数・ダイジェストを確定させて封印する（以後追記不可）。
+// - prefix: ordinal 0 から連続して保存済みの部分の要約（セグメント数・バイト数・ダイジェスト・封印済みか）を返す。
+// - readRange: マニフェスト → ページ → セグメントを辿って、ストリームの任意のバイト範囲を読む。
 // - close: リソース解放。
-// request が unknown なのは、実装側で必ず実行時検証（parse）してから使う前提のため。
+// request が unknown なのは、実装側で必ず実行時検証（parse）してから使う前提のため【推測】。
 // 戻り値は ok/refused の判別共用体で、例外ではなく拒否コードで失敗を返す。
 export interface ToolResultSegmentStore {
   publish(

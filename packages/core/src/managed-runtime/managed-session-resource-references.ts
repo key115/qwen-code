@@ -182,7 +182,8 @@ function refsAtPaths(
 //   - メッセージチャンク / チェックポイント履歴ページ / チェックポイント（ページ化版と v1 版）
 //   - 'managed-input': チャネル入力の添付 → だめなら子エージェント起動エンベロープ → どちらでもなければ空
 //   - ホスト復旧用リソース / ツール結果マニフェスト
-//   - それ以外: ドメインレコード（'managed-<domain>'）なら previousRecordRef と宣言パスを辿る。
+//   - それ以外: RESOURCE_REF_PATHS に登録された kind は宣言パスを辿り、ドメインレコード
+//     （'managed-<domain>'）なら加えて previousRecordRef も辿る。どちらでもなければ空。
 //     file_history の schemaVersion 2 かつ特定プロファイルの場合は preparation 配下も辿る。
 export function managedSessionNestedResourceRefs(
   ref: ManagedSessionDurableRef,

@@ -4,6 +4,18 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割:
+// qwen serve デーモンの「設定済みモデル（modelProviders）の管理」API を登録する（primary ワークスペースのみ）。
+// - GET    /workspace/models … settings の modelProviders に登録されたモデルの一覧（各モデルに sha256 の key 付き）
+// - PATCH  /workspace/models … body: { key, contextWindowSize } でモデルのコンテキストウィンドウ上限を更新（null で解除）
+// - DELETE /workspace/models … body: { key?, authType, modelId, baseUrl? } でモデル定義を削除し、
+//   そのモデルを参照していた選択（model.name / imageModel / fastModel / modelFallbacks など）も整理する
+// 書き込みは persistSettings()（設定ファイルへの書き込み、ロック付き）で行い、変更をクライアントへ
+// broadcastSettingsChanged() で通知、syncModelProvidersRuntime() で稼働中ランタイムにモデル定義を再読み込みさせる。
+// 呼び出し元: packages/cli/src/serve/server.ts の registerWorkspaceModelsRoutes(app, {...})（persistSettings 注入時のみ）。
+// 関連: serve/model-configuration.ts（一覧化・key 計算）、serve/model-providers-edit.ts、
+// routes/workspace-model-preferences.ts（モデルごとの個別設定）。
+
 import * as os from 'node:os';
 import {
   findModelConfiguration,
@@ -46,6 +58,9 @@ import {
 import type { ServeModelProviderRuntimeSyncResult } from '../types.js';
 import { sendGenerationClosedError } from '../workspace-route-runtime.js';
 
+// 【補足】設定の書き込み関数の型。writes（スコープ・キー・値の組の配列）をまとめて保存する。
+// assertGenerationOpen は書き込みロック内・コミット前に呼ばれ、例外を投げると書き込みを中止できる
+// （下の DELETE では「読み込み後に設定ファイルが他から変更されていないか」の検査に使う）。
 type PersistSettings = (
   workspace: string,
   writes: WorkspaceSettingsWrite[],
@@ -54,14 +69,25 @@ type PersistSettings = (
 
 const MAX_MODEL_FIELD_LENGTH = 1024;
 
+// 【補足】内部の SettingScope 列挙値を、クライアントへ送る文字列（'workspace' | 'user'）に変換する。
 function scopeToWire(scope: SettingScope): string {
   // Writes are only ever Workspace/User (the scope helpers never return others),
   // so reject anything else loudly rather than silently reporting it as 'user'.
+  // 書き込み先は Workspace か User のどちらかしかない（スコープ判定ヘルパーはそれ以外を返さない）ので、
+  // それ以外を黙って 'user' と報告するのではなく、明示的に例外にする。
   if (scope === SettingScope.Workspace) return 'workspace';
   if (scope === SettingScope.User) return 'user';
   throw new Error(`unexpected settings scope for wire mapping: ${scope}`);
 }
 
+// 【補足】server.ts から注入される依存。
+// - env: primary ランタイムの実効環境変数（Workspace スコープでの認証方式判定に使う）
+// - baseEnv: ワークスペース設定を含まない基準の環境変数（User スコープの選択判定に使う）
+// - updateModelContextWindow: PATCH の実処理。成功したスコープを返し、競合・曖昧なら undefined
+// - broadcastSettingsChanged: 設定変更イベントを SSE 等で接続中クライアントに通知する
+// - syncModelProvidersRuntime: 稼働中ランタイムへモデル定義の再読み込みを依頼し、
+//   applied / deferred / failed のいずれかを返す（User スコープなら全ワークスペースが対象）
+// `?:` の付いたものは任意（未注入なら機能を無効化または省略する）。
 export interface WorkspaceModelsRouteDeps {
   boundWorkspace: string;
   env?: Readonly<Record<string, string | undefined>>;
@@ -93,6 +119,10 @@ export interface WorkspaceModelsRouteDeps {
   ) => Promise<ServeModelProviderRuntimeSyncResult>;
 }
 
+// 【補足】DELETE の本文から削除対象を取り出して検証する。
+// 戻り値はユニオン型で、成功時は削除対象（RemoveModelTarget + 任意の key）、失敗時は { error, code }。
+// 呼び出し側は `'error' in parsed` で判別する（in 演算子による型の絞り込み。Java なら結果型の
+// サブクラス判定に相当）。key は sha256 の 16 進 64 文字のみ許可。
 function parseTarget(
   body: Record<string, unknown>,
 ): (RemoveModelTarget & { key?: string }) | { error: string; code: string } {
@@ -132,6 +162,8 @@ function parseTarget(
   }
   // Return trimmed values — validation trims, so raw padding would otherwise
   // fail the exact string match in removeModelFromProviders (misleading 404).
+  // 前後の空白を除いた値を返す。検証側は trim して比較するため、生の値のままだと
+  // removeModelFromProviders の完全一致比較に失敗し、紛らわしい 404 になってしまう。
   const trimmedBaseUrl = typeof baseUrl === 'string' ? baseUrl.trim() : '';
   return {
     ...(key ? { key } : {}),
@@ -146,6 +178,13 @@ function parseTarget(
  * effective model-provider config. When the removed model was the active
  * selection, `model.name`/`model.baseUrl` are cleared in the same write so the
  * runtime doesn't keep pointing at a model that no longer exists.
+ *
+ * 日本語
+ * 実効的なモデルプロバイダー設定を持っているスコープの `modelProviders` から、設定済みモデルを削除する。
+ * 削除したモデルが現在選択中のモデルだった場合は、同じ書き込みで `model.name` / `model.baseUrl` もクリアし、
+ * ランタイムが存在しないモデルを指し続けないようにする。
+ * 【注意: 実装との差異】この JSDoc は DELETE の挙動だけを説明しているが、この関数は
+ * GET（一覧）と PATCH（コンテキストウィンドウ更新）のルートも登録する。
  */
 export function registerWorkspaceModelsRoutes(
   app: Application,
@@ -160,6 +199,9 @@ export function registerWorkspaceModelsRoutes(
     parseAndValidateClientId,
   } = deps;
 
+  // 【補足】一覧取得。`deps.captureGenerationAssertion?.()?.()` は「関数があれば呼び、返ってきた関数が
+  // あればそれも呼ぶ」というオプショナルチェーンの連続で、世代が閉じていれば例外になる。
+  // 未信頼ワークスペースではワークスペース設定を読まない（他の設定系ルートと同じ方針）。
   app.get('/workspace/models', (_req, res) => {
     try {
       deps.captureGenerationAssertion?.()?.();
@@ -177,6 +219,11 @@ export function registerWorkspaceModelsRoutes(
     }
   });
 
+  // 【補足】コンテキストウィンドウ上限の更新。
+  // 1. key（64 桁 16 進）と contextWindowSize（1〜10,000,000 の整数、または null で解除）を検証
+  // 2. updateModelContextWindow() で設定を書き換え（未注入なら 501、競合・曖昧なら 409）
+  // 3. 'modelProviders' の変更を通知し、稼働中ランタイムへ同期（失敗しても応答は成功扱いで status: failed を添える）
+  // requiresRestart: true を常に返すのは、既存セッションには再起動まで反映されないため【推測】。
   app.patch('/workspace/models', mutate({ strict: true }), async (req, res) => {
     const assertGenerationOpen =
       deps.captureGenerationAssertion?.() ?? (() => {});
@@ -274,6 +321,8 @@ export function registerWorkspaceModelsRoutes(
       const clientId = parseAndValidateClientId(req, res);
       if (clientId === null) return;
 
+      // 【補足】書き込んだ 1 キー分の変更をクライアントへ通知する。通知の失敗はログだけ出して握りつぶす
+      // （設定の保存自体は成功しているので、応答を失敗にしない）。
       const broadcastWrite = (write: WorkspaceSettingsWrite) => {
         try {
           broadcastSettingsChanged(
@@ -291,6 +340,8 @@ export function registerWorkspaceModelsRoutes(
         }
       };
 
+      // 【補足】楽観的ロックの競合を表す番兵（sentinel）エラー。catch 側で `err === conflict` と
+      // 同一インスタンス比較して 409 に変換する。
       const conflict = new Error(
         'Model settings changed. Reload and try again.',
       );
@@ -303,6 +354,9 @@ export function registerWorkspaceModelsRoutes(
           skipWorkspaceSettings: workspaceTrusted === false,
           workspaceTrusted,
         });
+        // 【補足】削除対象のモデル定義を特定する。key があれば key で、無ければ authType/modelId/baseUrl で探す。
+        // 複数該当（'ambiguous'）・key 指定なのに見つからない・authType 不一致は、クライアントの表示が古い
+        // 可能性があるので 409（再読み込みを促す）。key なしで見つからなければ 404。
         const configuration = parsed.key
           ? findModelConfiguration(loaded, parsed.key)
           : findModelConfigurationForDeletion(loaded, parsed);
@@ -324,6 +378,13 @@ export function registerWorkspaceModelsRoutes(
           });
           return;
         }
+        // 【補足】削除後の modelProviders を 2 種類作る。
+        // - next: 所有スコープの「元の設定値」（originalSettings: 環境変数展開前）から該当エントリを除いたもの。
+        //   これを実際にファイルへ書き込む
+        // - remainingProviders: マージ後の設定から該当エントリを除いたもの。削除後も同じ modelId を
+        //   別の経路（authType + baseUrl）で提供するモデルが残るかの判定（remaining）に使う。
+        //   qwen-oauth は対象外、経路が同じものは seenRoutes で重複排除する
+        // `!` は非 null アサーション（TypeScript に「ここは undefined ではない」と伝える。実行時検査は無い）。
         const scope = configuration.scope;
         const modelProviders =
           loaded.forScope(scope).originalSettings.modelProviders ?? {};
@@ -361,6 +422,16 @@ export function registerWorkspaceModelsRoutes(
 
         writes = [{ scope, key: 'modelProviders', value: next }];
 
+        // 【補足】ここから「現在選択中のモデル（model.name / model.baseUrl）が削除で無効になるか」を
+        // 書き込み可能な各スコープ（User / Workspace）ごとに判定し、無効になるならそのスコープの
+        // model.name / model.baseUrl を空文字で上書き（tombstone: 墓標として空値を書き、下位スコープの値を打ち消す）する。
+        // 各スコープでの判定手順:
+        // 1. そのスコープから見た設定（User なら Workspace 上書きを除いたもの）と環境変数で、
+        //    実際に選択される認証方式とモデル（activeSelection）を解決する
+        // 2. 削除後のプロバイダー一覧で、選択中モデルに一致する生き残り（survivor）を探す
+        // 3. 生き残りが無い、または会話用モデルでなければ selectionAffected = true
+        // 4. 選択中モデルが削除対象と一致し（selectionMatches）、かつ影響を受けるなら空値を書き込む
+
         const activeTarget: RemoveModelTarget = {
           authType: parsed.authType,
           modelId: removedModelId,
@@ -371,6 +442,9 @@ export function registerWorkspaceModelsRoutes(
           authType === AuthType.USE_OPENAI_RESPONSES;
         // A User selection must also work outside this workspace. Resolve it
         // without Workspace overrides, using the same settings merge policies.
+        // User スコープの選択は、このワークスペースの外でも機能しなければならない。
+        // そこで Workspace の上書きを除き、同じ設定マージ方針のまま解決する。
+        // 【補足】workspace 部分を空にした LoadedSettings を作り直し、その merged を「User から見た設定」とする。
         const userSettings = new LoadedSettings(
           loaded.system,
           loaded.systemDefaults,
@@ -381,6 +455,9 @@ export function registerWorkspaceModelsRoutes(
         ).merged;
         let workspaceSelectionSurvives = false;
         for (const activeScope of getWritableScopes(loaded)) {
+          // 【補足】validProviders: プロトコル（認証方式）を解決できないモデルを除いたプロバイダー一覧。
+          // selectionEnv: User スコープなら基準環境変数 + ユーザー設定から組み立てた実効環境変数、
+          // Workspace スコープならランタイムの実効環境変数。認証方式の判定（getAuthTypeFromEnv）に使う。
           const settings =
             activeScope === SettingScope.User ? userSettings : loaded.merged;
           const scopeModel = loaded.forScope(activeScope).settings.model;
@@ -429,6 +506,8 @@ export function registerWorkspaceModelsRoutes(
           }
           // Match the registry's first-wins route before checking its purpose.
           // A later conversation alias cannot override an earlier service model.
+          // 用途（会話用かどうか）を確認する前に、レジストリの「先勝ち（first-wins）」の経路と一致させる。
+          // 後ろにある会話用の別名が、先にあるサービス用モデルを上書きすることはできない。
           const survivor = Object.entries(providersAfterRemoval)
             .flatMap(([providerId, models]) =>
               Array.isArray(models)
@@ -456,6 +535,8 @@ export function registerWorkspaceModelsRoutes(
             activeTarget,
             isOpenAiFamily(activeAuthType) ? undefined : activeAuthType,
           );
+          // 【補足】clearedActiveModel（応答で「選択中モデルを解除したか」を伝えるフラグ）の決定。
+          // 信頼済みなら Workspace スコープの判定結果を採用、未信頼（Workspace 設定を読まない）なら User の結果を採用する。
           if (activeScope === SettingScope.Workspace) {
             workspaceSelectionSurvives =
               !selectionAffected || !selectionMatches;
@@ -486,6 +567,13 @@ export function registerWorkspaceModelsRoutes(
         // pair a copied field with one the workspace already owns; only touch
         // the pair when the workspace owns neither half, and always write both
         // keys together (an omitted key cannot override a lower scope on merge).
+        //
+        // 日本語
+        // Workspace の `model` の組（name と baseUrl）をどう扱うかは、両スコープの見え方が分かってから
+        // 一度だけ決める。`model` はフィールド単位でディープマージされるため、フィールドごとに判断すると、
+        // コピーしたフィールドとワークスペースが既に持っているフィールドを組み合わせてしまう恐れがある。
+        // そのため、ワークスペースがどちらのフィールドも持っていないときだけ組に手を加え、
+        // 必ず両方のキーを一緒に書く（省略したキーはマージ時に下位スコープの値を上書きできない）。
         const workspaceModel = loaded.workspace.settings.model;
         if (
           loaded.isTrusted &&
@@ -505,6 +593,13 @@ export function registerWorkspaceModelsRoutes(
             // the User view still resolves, so no scope tombstoned it above.
             // Tombstone it in Workspace scope; an ordinary User-only delete
             // never reaches this branch because its User tombstone counts.
+            //
+            // 日本語
+            // ワークスペースが継承していた選択は、ここで経路を失った（例: ワークスペース側のプロバイダー一覧が
+            // マージ時に User の一覧を置き換えた）一方で、User 側の見え方ではまだ解決できるため、
+            // 上のループではどのスコープも墓標（tombstone）を書いていない。
+            // そこで Workspace スコープに墓標を書く。通常の User のみの削除では User の墓標が数えられるので、
+            // この分岐には来ない。
             writes.push({
               scope: SettingScope.Workspace,
               key: 'model.name',
@@ -522,6 +617,15 @@ export function registerWorkspaceModelsRoutes(
             // settings into the shareable workspace file — a '' tombstone only
             // costs the endpoint disambiguator. A public URL must stay
             // byte-identical: the runtime disambiguates by exact compare.
+            //
+            // 日本語
+            // User 側の元の値をクリアする前に、継承していたフィールドを Workspace に固定（pin）する。
+            // Workspace の認証方式の上書きによって、それらにはまだ有効な経路があるかもしれないため。
+            // 認証情報を含む URL を、ユーザーの非公開設定から共有されうるワークスペースファイルへコピーしてはならない
+            // — 空文字の墓標にしても、失うのはエンドポイントを区別する情報だけで済む。
+            // 公開 URL はバイト単位で同一でなければならない: ランタイムは完全一致比較で区別するため。
+            // 【補足】sanitizeProviderBaseUrl() で URL を無害化して変化しなければ（＝認証情報を含まなければ）そのまま、
+            // 変化したら（ユーザー情報やトークン入り）空文字にする。
             const inheritedBaseUrl = loaded.merged.model?.baseUrl ?? '';
             writes.push({
               scope: SettingScope.Workspace,
@@ -546,6 +650,18 @@ export function registerWorkspaceModelsRoutes(
         // been intended for that other provider's variant). `modelFallbacks` is
         // scoped independently of `modelProviders`, so resolve and rewrite it in
         // its own owning scope.
+        //
+        // 日本語
+        // 削除したモデルを modelFallbacks から取り除き、ランタイムや UI で「利用不可」と表示される
+        // 宙に浮いたフォールバック参照として残らないようにする。
+        // フォールバックはモデル ID だけを保存しているので、同じ ID のモデルを設定している他のプロバイダーが
+        // 残っていない場合にだけ消す（残っていれば、そのフォールバックは他プロバイダーの同名モデルを
+        // 意図していたかもしれない）。`modelFallbacks` は `modelProviders` とは独立にスコープが決まるので、
+        // それを所有するスコープで解決し、書き換える。
+        // 【補足】実際にはここでフォールバック以外の用途別モデル選択も整理している:
+        // voiceModel（モデル ID 一致で同 ID が残っていなければクリア）と、imageModel / advisorModel /
+        // visionModel / fastModel / compactionModel（"セレクター\0エンドポイント" 形式の値を解析し、
+        // 削除対象に一致し、かつ用途に合う代替モデルが残っていなければクリア）。
         const stillConfigured = remaining.length > 0;
         for (const selectionScope of getWritableScopes(loaded)) {
           const settings = loaded.forScope(selectionScope).settings;
@@ -632,6 +748,10 @@ export function registerWorkspaceModelsRoutes(
           }
         }
 
+        // 【補足】楽観的ロック: 読み込み時点の各スコープの設定内容を JSON 文字列で保存しておき、
+        // persistSettings() のロック内で読み直して比較する。差があれば conflict を投げて書き込みを中止する
+        // （読み込みから書き込みまでの間に他のクライアントが設定を変えていた場合に上書きしないため）。
+        // checked フラグで、比較は最初の 1 回だけ行う（世代チェックは毎回行う）。
         const snapshots = getWritableScopes(loaded).map((scope) => ({
           scope,
           value: JSON.stringify(loaded.forScope(scope).originalSettings),
@@ -641,6 +761,7 @@ export function registerWorkspaceModelsRoutes(
           assertGenerationOpen();
           if (checked) return;
           // The writer calls this inside its settings lock, before any scope commits.
+          // 書き込み側は、設定ロックの内側で、どのスコープもコミットする前にこれを呼ぶ。
           const fresh = loadSettings(boundWorkspace, {
             skipLoadEnvironment: true,
             skipWorkspaceSettings: workspaceTrusted === false,
@@ -661,6 +782,8 @@ export function registerWorkspaceModelsRoutes(
         } catch (err) {
           // A multi-key write can fail after committing some keys — surface the
           // committed ones to live clients before reporting the failure.
+          // 複数キーの書き込みは、一部のキーをコミットした後で失敗することがある —
+          // 失敗を報告する前に、コミット済みのキーを接続中のクライアントへ通知する。
           if (err instanceof WorkspaceSettingsPartialPersistError) {
             assertGenerationOpen();
             for (const write of err.committedWrites) broadcastWrite(write);
@@ -685,6 +808,9 @@ export function registerWorkspaceModelsRoutes(
         );
         // On a partial persist, tell the caller which keys committed so it can
         // reconcile (e.g. modelProviders removed but model.name not cleared).
+        // 部分的に保存された場合は、どのキーがコミットされたかを呼び出し側に伝え、
+        // 整合を取れるようにする（例: modelProviders は削除されたが model.name はクリアされていない）。
+        // 【補足】modelProviders が書けていればランタイム同期も試み、そのうえで 500 + committedKeys を返す。
         if (err instanceof WorkspaceSettingsPartialPersistError) {
           const providerWrite = err.committedWrites.find(
             (write) => write.key === 'modelProviders',
@@ -757,7 +883,9 @@ export function registerWorkspaceModelsRoutes(
         }
       }
 
+      // 【補足】成功時: 全書き込みを通知 → ランタイム同期（User スコープを含めば全ワークスペース対象）→ 応答。
       // Surface restart-required so the UI can prompt (e.g. modelFallbacks).
+      // 再起動が必要なことを応答に含め、UI が再起動を促せるようにする（例: modelFallbacks）。
       const requiresRestart = writes.some(
         (w) => getSettingDefinition(w.key)?.requiresRestart === true,
       );

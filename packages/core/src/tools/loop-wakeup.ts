@@ -17,12 +17,23 @@ import {
 import { getErrorMessage } from '../utils/errors.js';
 import { todoWorkChainContext } from '../utils/promptIdContext.js';
 
+// 【補足】このファイルの役割: 自己ペース型の `/loop`（LLM が自分で次の起床時刻を決めて作業を
+// 繰り返す仕組み）のための LLM 向けツール `LoopWakeup` の実装。
+// LLM がターンの終わりにこのツールを呼ぶと、指定秒数後に continuation prompt（続きのプロンプト）が
+// キューに入り、エージェントが再び起動する。呼ばなければループは終わる。
+// 実際の予約はセッション内のスケジューラー（../services/cronScheduler.ts の scheduleWakeup()）が行い、
+// 永続化されない一回限り（one-shot）の予約である。
+// 登録: packages/core/src/config/config.ts で new LoopWakeupTool(this) として遅延登録される。
+
+// 【補足】ツール引数。delaySeconds は起床までの秒数（[60, 3600] に丸め込まれる）、
+// prompt は起床時に投入するプロンプト、reason はユーザーに表示する遅延理由（任意）。
 export interface LoopWakeupParams {
   delaySeconds: number;
   prompt: string;
   reason?: string;
 }
 
+// 【補足】要求された秒数を表示用に整形する。NaN や Infinity は "s" を付けずにそのまま文字列化する。
 function formatRequested(delaySeconds: number): string {
   return Number.isFinite(delaySeconds) ? `${delaySeconds}s` : `${delaySeconds}`;
 }
@@ -38,6 +49,7 @@ class LoopWakeupInvocation extends BaseToolInvocation<
     super(params);
   }
 
+  // 【補足】確認ダイアログ等に出す説明。丸め込み後の秒数と要求値が異なる場合は両方を示す。
   getDescription(): string {
     const clamped = clampWakeupSeconds(this.params.delaySeconds);
     const roundedDelaySeconds = Number.isFinite(this.params.delaySeconds)
@@ -55,11 +67,22 @@ class LoopWakeupInvocation extends BaseToolInvocation<
    * against the agent with full tool access at fire time. Returning 'ask'
    * (never 'allow') keeps it out of AUTO mode's L4 short-circuit so the
    * classifier still vets it — same reasoning as CronCreate.
+   *
+   * 日本語
+   * 将来のモデル入力を予約することは副作用を伴う: 続きのプロンプトは、発火時点で
+   * 全ツールにアクセスできるエージェントに対して実行される。'ask' を返す（'allow' は決して返さない）
+   * ことで AUTO モードの L4 ショートカット（自動許可）に入らないようにし、分類器（classifier）が
+   * 引き続き審査するようにする — CronCreate と同じ理由。
    */
   override async getDefaultPermission(): Promise<PermissionDecision> {
     return 'ask';
   }
 
+  // 【補足】実行本体。空プロンプトやスケジューラー無効化（トークン上限到達）時はエラー結果を返す。
+  // 正常時は scheduler.scheduleWakeup() で予約し、ID・予定時刻・丸め込みの有無・置き換えた予約などを
+  // LLM 向けの複数行テキストにまとめて返す。
+  // todoWorkChainContext.getStore() で現在の TODO 作業チェーン ID（AsyncLocalStorage 経由で
+  // 暗黙に引き継がれる値）を取り出し、起床後の作業も同じチェーンに紐づける。
   async execute(): Promise<ToolResult> {
     const prompt = this.params.prompt.trim();
     if (!prompt) {
@@ -91,6 +114,7 @@ class LoopWakeupInvocation extends BaseToolInvocation<
         );
       const reason = this.params.reason?.trim();
 
+      // 【補足】null を混ぜた配列を filter(Boolean) で除去してから改行で連結する、条件付き行の組み立てパターン。
       const llmContent = [
         `Scheduled loop wakeup ${id}.`,
         replacedId ? `Replaced pending wakeup ${replacedId}.` : null,
@@ -120,6 +144,9 @@ class LoopWakeupInvocation extends BaseToolInvocation<
   }
 }
 
+// 【補足】LoopWakeup ツールの宣言。説明文とパラメータ説明は LLM へのプロンプトとして働き、
+// 遅延の選び方（外部状態のポーリングならプロンプトキャッシュの約 5 分以内に収まる 60〜270 秒、
+// バックグラウンドタスクの通知待ちなら 1200〜1800 秒の保険）を指示している。
 export class LoopWakeupTool extends BaseDeclarativeTool<
   LoopWakeupParams,
   ToolResult
@@ -154,10 +181,10 @@ export class LoopWakeupTool extends BaseDeclarativeTool<
         required: ['delaySeconds', 'prompt'],
         additionalProperties: false,
       },
-      true, // isOutputMarkdown
-      false, // canUpdateOutput
-      true, // shouldDefer — scheduling is infrequent
-      false, // alwaysLoad
+      true, // isOutputMarkdown （出力を Markdown として表示する）
+      false, // canUpdateOutput （実行中に出力を逐次更新しない）
+      true, // shouldDefer — scheduling is infrequent （遅延読み込み — 予約はまれにしか使わないため）
+      false, // alwaysLoad （常時ロードはしない）
       'loop wakeup continuation follow-up self-pace',
     );
   }
@@ -172,6 +199,11 @@ export class LoopWakeupTool extends BaseDeclarativeTool<
    * Forward the continuation prompt and cadence to the AUTO classifier —
    * it is enqueued and executed against the agent at fire time, so it
    * needs the same scrutiny as a direct command (mirrors CronCreate).
+   *
+   * 日本語
+   * 続きのプロンプトと間隔を AUTO モードの分類器に渡す — このプロンプトはキューに入り、
+   * 発火時にエージェントに対して実行されるので、直接のコマンドと同じ審査が必要（CronCreate と同様）。
+   * 【補足】delaySeconds は丸め込み後の実効値を渡し、分類器が実際の挙動に基づいて判断できるようにしている。
    */
   override toAutoClassifierInput(
     params: LoopWakeupParams,

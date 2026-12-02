@@ -29,8 +29,9 @@ import { scanForSecrets } from './secret-scanner.js';
 // - 同一プロセス内の直列化（pendingMutations）と、プロセス間のファイルロック（proper-lockfile）で同時更新を防ぐ
 // - 旧形式 CHANNEL.md があれば読み込み時に変換し、初回の書き込み成功後に旧ファイルを削除する（移行）
 // - 秘密情報（API キー等）らしき文字列は secret-scanner.ts で検出して保存を拒否する
-// 主な呼び出し元: packages/channels/base/src/ChannelBase.ts（readChannelMemory / listChannelMemoryEntries /
-// updateChannelMemoryEntry など）。
+// 主な呼び出し元: packages/cli/src/commands/channel/start.ts と daemon-worker.ts が readChannelMemory /
+// addChannelMemoryEntries / updateChannelMemoryEntry などを channelMemory コールバックとして束ね、
+// packages/channels/base/src/ChannelBase.ts（ChannelMemoryCallbacks 経由）から間接的に呼ばれる。
 
 // 【補足】メモリの保存単位。channelName（例: チャネル種別名）+ chatId + 任意の threadId でスレッドを一意に識別する。
 export interface ChannelMemoryTarget {

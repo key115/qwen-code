@@ -3967,14 +3967,15 @@ export class LocalManagedSessionAuthority {
       // 操作がリプレイ状態を読んだり、再構築する本体を公開したりする前に決着させる:
       // 書き込まれたが確認応答のない試行を先に適用しないと、コミット自体はリプレイされる
       // 一方で、再試行が誤ったレコード参照（または拡張レコードなし）で応答してしまう。
-      // 【補足】`this.queue.then(run, run)` は前の処理が成功しても失敗しても次を実行する。
-      // queue 自体は常に resolve する Promise に置き換え、エラーが後続に伝播しないようにしている。
+      // 【補足】保留中のアクティベーション更新（renewal）も同様に先に決着させる。
       if (this.unsettledAppend !== undefined)
         await this.settleUnsettledAppend();
       if (this.unsettledActivationRenewal !== undefined)
         await this.settleActivationRenewal();
       return operation();
     };
+    // 【補足】`this.queue.then(run, run)` は前の処理が成功しても失敗しても次を実行する。
+    // queue 自体は常に resolve する Promise に置き換え、エラーが後続に伝播しないようにしている。
     const pending = this.queue.then(run, run);
     this.queue = pending.then(
       () => undefined,
@@ -4680,11 +4681,14 @@ export class LocalManagedSessionAuthority {
   }
 
   /** Stages one original release without appending or applying it locally. （元の解放を 1 件、追記もローカル適用もせずに準備（ステージ）する） */
-  // 【補足】CSI（元のセッション実装）退役用。hosted-harness 作成・エポック 1・未圧縮・
-  // 期限内の active なアクティベーションに限り、解放イベントをエンコード済みレコードとして
-  // 返す。以後 retirementPreparation が設定され、runSerial/close は拒否される
-  // （最終境界は退役処理が所有するため）。【推測】返したレコードは呼び出し側が別経路で
-  // ジャーナルに書き込む。
+  // 【補足】プライベート CSI（Kubernetes の Container Storage Interface）上の元の所有者
+  // （original owner）を退役（retirement）させるための準備。hosted-harness 作成・エポック 1・
+  // 未圧縮・書き込み停止/復旧ブロックなし・期限内の active なアクティベーションに限り、
+  // 解放イベントをエンコード済みレコードとして返す（ジャーナルへの追記はしない）。
+  // 以後 retirementPreparation が設定され、runSerial/close は拒否される
+  // （最終境界は退役処理が所有するため）。返したレコードは退役処理側
+  // （コントロールプレーンの freeze/cut 手順）が永続化する。
+  // 設計: docs/design/2026-10-19-private-csi-application-retirement.md
   prepareOriginalCsiRelease(): Promise<readonly unknown[]> {
     if (this.retirementPreparation) return this.retirementPreparation;
     const prepared = this.queue.then(async () => {

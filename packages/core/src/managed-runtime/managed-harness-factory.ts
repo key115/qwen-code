@@ -92,7 +92,8 @@ export type HarnessSafetyBoundary =
 
 // 【補足】以下は Harness ハンドルへの入力・出力の型。
 // - ManagedDurableWaitCommit: 承認待ちを永続化するための情報（参照は既に永続化済みの ref）。
-// - ManagedDurableWaitRequest / Decision: 承認要求と決定の素の値【推測: ホスト側で ref に変換される】。
+// - ManagedDurableWaitRequest / Decision: 承認要求と決定の素の値（ref 化される前の形）。
+//   このファイルでは定義のみで、現時点で他のソースからの参照は見当たらない。
 // - ManagedAwaitRuntimeCommit: ランタイムへ送出するツール実行 1 件の永続化情報。
 // - ManagedRuntimeOutcome*: ランタイム実行結果（モデル向け functionResponse）。
 export interface ManagedDurableWaitCommit {
@@ -1369,7 +1370,8 @@ class LocalManagedHarnessHandle implements ManagedHarnessHandle {
   // 【補足】保存済みの計画を現オーナーへ引き継ぐ。許可されるのは before_model / model_output_committed、
   // settledResults 指定時の results_ready / turn_settled、または前のターンが完全に終わっている
   // （全ツール消費済みかつ turn.settled イベントあり）turn_settled のみ。未払いのランタイム作業
-  // （未決着・未消費のツール）が残っていれば拒否する。
+  // （未決着のツール。settledResults 未指定なら未消費のツールも）が残る場合や、新しいターンを
+  // 始めるのでないのに promptId が異なる場合は拒否する。
   async adoptPreparedContinuation(
     promptId: string,
     settledResults?: boolean,
@@ -1449,10 +1451,11 @@ class LocalManagedHarnessHandle implements ManagedHarnessHandle {
     // 【補足】処理の流れ:
     //   1. 既存の待ちがあればそれを、なければ実行可能状態を確保して previous とする。
     //   2. ターン／アクティベーションの整合性を確認（下に同一条件のチェックが 2 回あるが動作は同じ）。
-    //   3. まだ記録されていない要求（pending）だけを抽出。全件記録済みなら既存境界を返す（冪等）。
+    //   3. まだ記録されていない要求（pending）だけを抽出。全件記録済みの場合、永続待ち中なら
+    //      既存境界を返し（冪等）、待ちがなければ claim して競合エラーにする（再送出を防ぐ）。
     //   4. 送出ゲート（managedRuntimeDispatchGate）で各 executionCallId を claim し二重送出を防ぐ。
     //   5. ツール項目とランタイム束縛を追加した await_runtime チェックポイントをコミット。
-    //   6. 失敗時は claim を unclaim してから再送出する。
+    //   6. 失敗時は claim を unclaim してから例外を再スロー（rethrow）する。
     return this.mutateCheckpoint(async () => {
       this.assertNotDetached();
       this.assertCurrentActivation();
@@ -1795,8 +1798,8 @@ class LocalManagedHarnessHandle implements ManagedHarnessHandle {
   }
 
   // 【補足】このハンドルのアクティベーションが、現在コミットされている生きたアクティベーションと
-  // 一致するかを確認する。別プロセスに実行権が移った（epoch が変わった）後の古いハンドルによる
-  // 書き込み（いわゆる split-brain）を防ぐためのフェンシング。
+  // 一致するかを確認する（activationId と epoch が一致し、released / revoked でないこと）。
+  // 別プロセスに実行権が移った後の古いハンドルによる書き込み（いわゆる split-brain）を防ぐフェンシング。
   private assertCurrentActivation(): void {
     const current = this.authority.currentActivation;
     if (

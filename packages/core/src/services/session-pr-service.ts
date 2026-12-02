@@ -327,7 +327,7 @@ export async function readSessionPrs(
   return result.status === 'ok' ? result.prs : null;
 }
 
-/** Writes the PR sidecar via `atomicWriteJSON`. （`atomicWriteJSON` で PR サイドカーを書き込む。ロックは取らないので、通常は下の enqueuePrMutation 内から呼ぶ。） */
+/** Writes the PR sidecar via `atomicWriteJSON`. （`atomicWriteJSON` で PR サイドカーを書き込む。【補足】ロックは取らないため、このファイル内では常に enqueuePrMutation の中から呼ばれる。） */
 export async function writeSessionPrs(
   filePath: string,
   prs: SessionPr[],

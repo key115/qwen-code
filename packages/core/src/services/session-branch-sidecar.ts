@@ -10,7 +10,8 @@ import { atomicWriteFileSync } from '../utils/atomicFileWrite.js';
 
 // 【補足】このファイルの役割: チェックポイントから分岐（branch/fork）したセッションの
 // 「分岐時点のコミット（baseCommit）」を `<sessionId>.branch.json` サイドカーに保存・読込する。
-// - 書き込み: packages/cli/src/serve/routes/session.ts（チェックポイント分岐の作成時）
+// - 書き込み: packages/cli/src/serve/routes/session.ts（セッション分岐の作成時。分岐元コミットが
+//   判明していればライブ分岐でも書き、デーモン再起動後の開始コミット復元にも使われる）
 // - 読み込み: packages/cli/src/serve/server/session-restore.ts（セッション復元時に再適用）
 // - 移動/削除: packages/core/src/services/sessionService.ts（アーカイブ・削除・重複整理）
 // 変更概要（change overview）がコミット範囲 `<baseCommit>..HEAD` を決めるために使う。

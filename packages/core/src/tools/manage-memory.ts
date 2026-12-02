@@ -12,11 +12,24 @@ import { ToolErrorType } from './tool-error.js';
 import { BaseDeclarativeTool, BaseToolInvocation, Kind } from './tools.js';
 import { ToolDisplayNames, ToolNames } from './tool-names.js';
 
+// 【補足】このファイルの役割: LLM 向けツール `manage_memory` の実装。ユーザーが「覚えて / 更新して /
+// 忘れて」と明示したときだけ、長期メモリ（プロジェクトをまたいで保持される事実）を追加・更新・削除する。
+// - remember: ../memory/remember.ts の runManagedRememberByAgent() に委譲（エージェントが適切な
+//   メモリファイルとスコープを判断して書き込む）。
+// - forget: Config.getMemoryManager().forget() で該当エントリを削除。
+// どちらもファイルが変わったら ../memory/refresh.ts の refreshMemoryInstruction() でシステム指示
+// （LLM に渡すメモリ内容）を再読み込みし、次のターンから反映させる。
+// 構造化メモリモード（getMemoryRecallMode() === 'structured'）のときだけ動作する。
+// 登録: packages/core/src/config/config.ts で new ManageMemoryTool(this) として遅延登録される。
+
+// 【補足】action は 'remember' | 'forget' の文字列リテラルユニオン型。content は対象となる事実の文章。
 interface ManageMemoryToolParams {
   action: 'remember' | 'forget';
   content: string;
 }
 
+// 【補足】LLM に提示するパラメータの JSON Schema。`as const` で全プロパティを readonly な
+// リテラル型として固定する（例: type は string ではなく 'object' 型になる）。
 const MANAGE_MEMORY_SCHEMA = {
   type: 'object',
   properties: {
@@ -49,6 +62,10 @@ class ManageMemoryToolInvocation extends BaseToolInvocation<
     return `${this.params.action === 'remember' ? 'Update' : 'Forget'} memory`;
   }
 
+  // 【補足】実行本体。旧来のメモリ方式（legacy）では拒否（EXECUTION_DENIED）する。
+  // remember はクリーンなコンテキスト（contextMode: 'clean'）で記憶用エージェントを走らせ、
+  // 変更したファイル数とスコープ（例: ユーザー全体 / プロジェクト）を JSON で返す。
+  // forget は削除したエントリ数とスコープを返す。signal は各処理に渡され、キャンセル時に中断される。
   async execute(signal: AbortSignal): Promise<ToolResult> {
     if (this.config.getMemoryRecallMode() !== 'structured') {
       return denied(
@@ -96,11 +113,13 @@ class ManageMemoryToolInvocation extends BaseToolInvocation<
   }
 }
 
+// 【補足】成功結果を JSON 文字列にして LLM 向け・UI 向けの両方に入れるヘルパー。
 function response(value: Record<string, unknown>): ToolResult {
   const content = JSON.stringify(value);
   return { llmContent: content, returnDisplay: content };
 }
 
+// 【補足】利用不可（拒否）を表すエラー結果を作るヘルパー。
 function denied(message: string): ToolResult {
   return {
     llmContent: message,
@@ -109,6 +128,10 @@ function denied(message: string): ToolResult {
   };
 }
 
+// 【補足】manage_memory ツールの宣言。説明文で「ユーザーが求めたときだけ使い、別作業中に知った情報を
+// 勝手に保存しない」と LLM に指示している。Kind.Edit なので権限上は編集系ツールとして扱われる。
+// validateToolParamValues() で空 content を拒否し、createInvocation() でトリム済みの content を渡す
+// （`{ ...params, content: ... }` はスプレッドで複製しつつ一部だけ上書きする書き方）。
 export class ManageMemoryTool extends BaseDeclarativeTool<
   ManageMemoryToolParams,
   ToolResult

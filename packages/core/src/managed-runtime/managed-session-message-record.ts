@@ -41,7 +41,8 @@ import {
 //
 // 【補足】このファイルの役割: セッション間メッセージレコードの「検証（parse）側」。
 // 構築側は managed-session-message-operations.ts。主な利用元:
-// - managed-session-authority.ts（コミット時の本体検証）
+// - managed-session-authority.ts（コミット時の検証: 受領記録とそれを運ぶ入力の対応確認、
+//   参照リソースの検証）
 // - managed-extension-projection.ts（isSessionMessageSuccessor でリビジョン連鎖を検証）
 // - packages/cli/src/serve/hosted-session-message-session.ts、hosted-child-agent-session.ts
 // TypeScript 実装と Java 実装（managed-agent-server）が同じフィクスチャで
@@ -310,7 +311,7 @@ export function isSessionMessageStart(value: unknown): boolean {
  * ので、consumed になった受領記録は再記述できない。
  *
  * 【補足】inbound の場合: previous が accepted でなければ false。accepted なら
- * consumed への遷移か、完全に同一の再記述（再試行時の冪等性のため）だけを許す。
+ * consumed への遷移か、完全に同一の再記述だけを許す（【推測】再試行時の冪等性のため）。
  */
 export function isSessionMessageSuccessor(
   previous: unknown,

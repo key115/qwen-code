@@ -56,7 +56,8 @@
  * 【補足】このファイルの役割: 送信者向け受領通知を間引く DropReceiptCoalescer と、ユーザー向け通知を
  * 間引く DropNoticeThrottle の 2 クラスを提供する。どちらも packages/cli/src/peerMessaging/peer-messaging.ts
  * で生成され、inbound-gate.ts の InboundGate が rate-limited / duplicate / queue-full で破棄したときに
- * note() が呼ばれる【推測: 結線は peer-messaging.ts 側】。破棄理由は peer-admission.ts の PeerDropReason。
+ * InboundGateOptions の reportDropped / onDropped（peer-messaging.ts で結線）経由で note() が呼ばれる。
+ * 破棄理由は peer-admission.ts の PeerDropReason。
  */
 
 import { createDebugLogger } from '../utils/debugLogger.js';

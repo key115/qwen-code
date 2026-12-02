@@ -12,7 +12,8 @@ import { createHash } from 'node:crypto';
 import { open, rename, rm } from 'node:fs/promises';
 import path from 'node:path';
 
-// 【補足】ジャーナルがこのバイト数（64 KiB）を超えたら圧縮を検討する閾値【推測: 利用側の判定基準】。
+// 【補足】圧縮判定の下限閾値（64 KiB）。managed-activation-store.ts / managed-session-inbox.ts の compactIfNeeded() で、
+// スナップショット以降の追記量が Math.max(この値, 前回スナップショットのサイズ) 以上なら圧縮する。
 export const MANAGED_JOURNAL_COMPACT_BYTES = 64 * 1024;
 
 // 【補足】状態を `{ v: 2, type, state, digest }` の 1 行 JSON（末尾改行付き）にする。
@@ -48,7 +49,7 @@ export function parseManagedJournalSnapshot(
 
 // 【補足】ファイルのあるディレクトリを fsync し、作成・rename 自体をディスクに永続化する
 // （POSIX ではファイルの fsync だけではディレクトリエントリの更新が保証されない）。
-// Windows ではディレクトリを open できないため何もしない。
+// Windows（win32）では何もしない【推測: Windows ではディレクトリを open して fsync できないため】。
 export async function syncManagedJournalDirectory(
   filePath: string,
 ): Promise<void> {

@@ -193,7 +193,8 @@ export async function prepareManagedSideQuery(
       { role: 'model', parts: [{ text: pair.text }] },
     ]);
   const recap = input.kind === 'recap';
-  // 【補足】recap: 対話部分だけを抽出して直近 30 件に絞り、各ターンの先頭から skipped 件分を削る。
+  // 【補足】recap: 対話部分だけを抽出して直近 30 件に絞る。超過分（skipped 件）は古いターンから順に、
+  // 各ターンの先頭を削って消費する。
   // 空になったターンは除外し、recap では非公開履歴を使わない（length = 0 で配列を空にする）。
   if (recap) {
     const turns = main.map(filterToDialog);

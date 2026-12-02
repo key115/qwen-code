@@ -17,6 +17,8 @@ export * from './hybrid-token-storage.js';
 
 // 【補足】MCP OAuth トークン保存用の既定サービス名（キーチェーンのサービス名などに使われる）。
 export const DEFAULT_SERVICE_NAME = 'qwen-code-oauth';
-// 【補足】この環境変数が 'true' なら、oauth-token-storage.ts はキーチェーンを使わず暗号化ファイル保存を強制する。
+// 【補足】この環境変数が 'true' なら、oauth-token-storage.ts の MCPOAuthTokenStorage は平文 JSON ファイル
+// （既定動作。保存時に警告を出す）の代わりに HybridTokenStorage（キーチェーン、使えなければ暗号化ファイル）を使う。
+// キーチェーンを避けてファイルに固定するのは hybrid-token-storage.ts の QWEN_CODE_FORCE_FILE_STORAGE の役割。
 export const FORCE_ENCRYPTED_FILE_ENV_VAR =
   'QWEN_CODE_FORCE_ENCRYPTED_FILE_STORAGE';

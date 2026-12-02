@@ -224,7 +224,8 @@ function same(left: unknown, right: unknown): boolean {
   return JSON.stringify(left) === JSON.stringify(right);
 }
 
-// 【補足】is*Start: レコードの最初のリビジョンとして妥当か。実行は結果なし・取り消し要求なしで始まる必要がある。
+// 【補足】is*Start: レコードの最初のリビジョンとして妥当か（run が reserved/admitted の開始状態）。
+// 実行レコード（isHookExecutionStart）はさらに結果なし・取り消し要求なしで始まる必要がある。
 export function isHookRegistrationStart(value: unknown): boolean {
   return accepts(() => isExtensionRunStart(parseHookRegistration(value).run));
 }
@@ -241,7 +242,7 @@ export function isHookExecutionStart(value: unknown): boolean {
 }
 
 // 【補足】登録の後継判定: 前が終端状態（settled/failed/cancelled）でなく、run 以外のフィールドが不変で、
-// run が許可された 1 ステップだけ進むこと。
+// run が同じ状態のままか許可された遷移で進むこと（isExtensionRunSuccessor）。
 export function isHookRegistrationSuccessor(
   previous: unknown,
   next: unknown,

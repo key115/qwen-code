@@ -44,7 +44,8 @@ import {
 //
 // 【補足】このファイルの役割: セッションコマンドレコードの「検証（parse）側」。
 // 構築側は managed-session-command-operations.ts。主な利用元:
-// - managed-session-authority.ts（コミット時の本体検証）
+// - managed-session-authority.ts（verifyExtensionResources() で本体を解析し、参照する
+//   argsRef/replyRef リソースを検証）
 // - managed-extension-projection.ts（isSessionCommandSuccessor でリビジョン連鎖を検証）
 // - packages/cli/src/serve/hosted-session-command-session.ts（動詞ファネル）
 // 姉妹ファイル managed-session-message-record.ts（セッションメッセージ）とほぼ同じ構造。
@@ -303,8 +304,8 @@ export function parseSessionCommand(value: unknown): SessionCommand {
   if (targetSessionId !== null && targetSessionId === senderSessionId) {
     fail('Session command cannot address its own sender.');
   }
-  // 【補足】ここから方向別の不変条件。planned/cancelled 以外（＝リレーが claim 済み）
-  // なら宛先が確定している必要がある。
+  // 【補足】ここから方向別の不変条件。outbound では配送が planned/cancelled 以外
+  // （＝claim 済み）なら宛先が確定している必要がある。
   if (direction === 'outbound') {
     if (run.executionCallId === null) {
       fail('Outbound session command run must name its commanding call.');
@@ -395,7 +396,7 @@ export function isSessionCommandStart(value: unknown): boolean {
  *
  * 【補足】判定手順: (1) FIXED_KEYS が一致 (2) 既に設定済みの宛先・返信が変わっていない
  * (3) run の遷移が isExtensionRunSuccessor で妥当 (4) inbound なら run が完全一致。
- * 再試行で同じリビジョンが再コミットされても冪等に受理できるようにするための設計。
+ * 【推測】再試行で同じリビジョンが再コミットされても冪等に受理できるようにするための設計。
  */
 export function isSessionCommandSuccessor(
   previous: unknown,

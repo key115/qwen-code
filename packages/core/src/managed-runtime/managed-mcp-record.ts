@@ -24,7 +24,7 @@ import {
   type ManagedSessionJsonValue,
 } from './managed-session-records.js';
 
-// 【補足】releaseState は接続解放の進行: active（使用中）→ releasing（解放中）→ drained（処理済み）→ released（解放済み）。
+// 【補足】releaseState は接続解放の進行: active（使用中）→ releasing（解放中）→ drained（実行中の処理を排出済み）→ released（解放済み）。
 // catalogRevision / connectionGeneration / catalogRef は設定完了（settled）時にまとめて公開される（それまでは null）。
 export interface McpConfiguration {
   readonly configurationId: string;

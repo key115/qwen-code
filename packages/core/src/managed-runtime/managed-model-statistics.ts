@@ -656,7 +656,8 @@ export function boundedModelName(value: string): string {
 // 【補足】モデル呼び出しの観測 1 件を統計に加算する（statistics を直接変更する）。
 // 1. モデル名のハッシュでモデル別エントリを探し、なければ上限内で新規作成（上限超過なら overflow に集計）
 // 2. 使用量からトークン数を算出。入力は promptTokenCount（0 ならキャッシュ分で代用）、出力は
-//    outputTokenCount()（認証種別により思考トークンの扱いが異なる【推測】）、合計は totalTokenCount か入力+出力
+//    outputTokenCount()（telemetry/gen-ai-usage.ts。total−input から導出し、できなければ認証種別 authType に応じて
+//    思考トークン thoughts を加算するか決める）、合計は totalTokenCount（正の値のとき）か入力+出力
 // 3. 不明なトークン種別があれば missing_usage、中断なら interrupted_observation を記録
 // 4. totals・source 別・モデル別（または overflow）の 3 バケットに同じ値を加算。生成時間は 100ms 以上のときだけ
 //    スループット計算に使う（短すぎる計測は誤差が大きいため【推測】）

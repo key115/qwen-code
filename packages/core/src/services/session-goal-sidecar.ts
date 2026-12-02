@@ -13,10 +13,11 @@ import type { GoalRecord, GoalStatus } from '../goals/goal-protocol.js';
 
 // 【補足】このファイルの役割: セッションの「ゴール（Goal、エージェントが追う目標）」の要約を
 // `<sessionId>.goal.json` サイドカーとして読み書き・移動・削除する。
-// - 書き込み/削除: packages/core/src/services/chatRecordingService.ts の recordGoalState()
-//   （ゴール状態が遷移するたび）と復元時。
+// - 書き込み/削除: packages/core/src/services/chatRecordingService.ts の refreshGoalProjection()
+//   （recordGoalState() からゴール状態が遷移するたび、および config.ts のゴール復元後に呼ばれる）。
 // - 読み込み: packages/cli/src/serve/server/session-list.ts（セッション一覧にゴールマーカーを表示）。
-// - 移動: packages/core/src/services/sessionService.ts（アーカイブ状態の変更時）。
+// - 移動/削除: packages/core/src/services/sessionService.ts（アーカイブ状態の変更時の移動、
+//   重複セッション整理時の破棄側削除）。
 // 同一パスへの書き込みはプロセス内キュー（mutationQueue）で直列化している点が特徴。
 
 /**

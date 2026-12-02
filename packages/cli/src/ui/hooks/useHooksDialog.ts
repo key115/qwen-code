@@ -4,6 +4,9 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: /hooks コマンドで開く「フック設定ダイアログ」の開閉状態だけを持つ小さなフック。
+// ここでいう「フック」はユーザー定義のライフサイクルフック（ツール実行前後などに走るスクリプト）のことで、
+// React のフックとは別物。主な呼び出し元: ui/AppContainer.tsx。
 import { useState, useCallback } from 'react';
 
 export interface UseHooksDialogReturn {

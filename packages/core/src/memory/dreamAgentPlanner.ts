@@ -4,6 +4,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: プロジェクトの自動メモリを整理する「ドリーム（dream）」用のサブエージェントを起動する。
+// システムプロンプト（整理のルール）とタスクプロンプト（Phase 1〜4 の作業手順）を組み立て、
+// runForkedAgent()（packages/core/src/agents/forkedAgent.ts）でメインの会話から分岐した（forked）エージェントとして実行する。
+// 主な呼び出し元: packages/core/src/memory/dream.ts（planManagedAutoMemoryDreamByAgent）、
+// packages/core/src/memory/manager.ts の buildConsolidationPrompt()（/dream スラッシュコマンド用のプロンプト生成）。
+
 import type { Config } from '../config/config.js';
 import {
   runForkedAgent,
@@ -31,9 +37,13 @@ import {
   WHAT_NOT_TO_SAVE_SECTION,
 } from './prompt.js';
 
+// 【補足】設定で上書きされない場合の既定上限。エージェントの最大ターン数と最大実行時間（分）。
 const MAX_TURNS = 8;
 const MAX_TIME_MINUTES = 5;
 
+// 【補足】ドリーム用エージェントのシステムプロンプト。pinned/（ユーザーが固定したメモリ）の保護、
+// 重複統合、1 ファイル 1 事実、本文 1,200 文字程度、フロントマター（YAML）の必須項目などの規則を定める。
+// 末尾にメモリ種別・カテゴリ・保存しないもの・ファイル形式の例を prompt.ts から差し込む。
 const DREAM_AGENT_SYSTEM_PROMPT = `You are performing a managed memory dream — a reflective pass over durable memory files.
 
 Synthesize what you've learned recently into durable, well-organized memories so that future sessions can orient quickly.
@@ -61,14 +71,22 @@ ${WHAT_NOT_TO_SAVE_SECTION.join('\n')}
 Memory file format reference:
 ${MEMORY_FRONTMATTER_EXAMPLE.join('\n')}`;
 
+// 【補足】プロジェクトの会話記録（JSONL）が置かれるディレクトリ（プロジェクト用ディレクトリ配下の chats/）を返す。
 export function getTranscriptDir(projectRoot: string): string {
   return path.join(new Storage(projectRoot).getProjectDir(), 'chats');
 }
 
+// 【補足】プロンプト内で例示する grep コマンド用に、末尾にパス区切りを付けたディレクトリを
+// 現在のシェル（bash / PowerShell 等）に合わせてクォートする。
 function quoteShellPathWithTrailingSeparator(dirPath: string): string {
   return escapeShellArg(`${dirPath}${path.sep}`, getShellConfiguration().shell);
 }
 
+// 【補足】ドリームのタスクプロンプト（Phase 1 把握 → 2 最近の情報収集 → 3 統合 → 4 仕上げ）を組み立てる。
+// runtimeManagedOperations=true のとき（planManagedAutoMemoryDreamByAgent から呼ぶ場合）は、
+// 削除をエージェント自身に行わせず `.dream-operations.json` に予約させ、ランタイム（dream-operations.ts）が検証して削除する。
+// false（既定。manager.ts の /dream コマンド用）は削除の指示を含めない。
+// keywordVocabularySnapshot は既存メモリのキーワード一覧で、キーワードの重複・汎用化を避ける参考情報としてプロンプトに入る。
 export function buildConsolidationTaskPrompt(
   memoryRoot: string,
   transcriptDir: string,
@@ -159,6 +177,12 @@ export function buildConsolidationTaskPrompt(
   ].join('\n');
 }
 
+// 【補足】ドリーム用エージェントを実行する。手順:
+// 1. メモリルート・会話記録ディレクトリ・既存トピック文書を求める
+// 2. createMemoryScopedAgentConfig() でメモリディレクトリに書き込み範囲を限定した設定を作る
+//    （シェル許可、ユーザーメモリは含めない、pinned/ は保護）
+// 3. runForkedAgent() で、読み取り・grep・glob・シェル・書き込み・編集ツールだけを持つエージェントとして実行
+// 4. 失敗（failed）・キャンセル（cancelled）は例外にして呼び出し元（dream.ts）の catch に処理を任せる
 export async function planManagedAutoMemoryDreamByAgent(
   config: Config,
   projectRoot: string,
@@ -218,6 +242,12 @@ export async function planManagedAutoMemoryDreamByAgent(
     // unwind via their catch paths instead of silently treating an
     // aborted dream as a normal completion (which would overwrite the
     // user-cancelled record with 'completed' + bump dream metadata).
+    //
+    // 日本語
+    // runForkedAgent は AgentTerminateMode.CANCELLED を status 'cancelled' に変換します
+    // （reject ではなく resolve します）。ここで例外を投げることで、上位の呼び出し元は catch 経路で
+    // 巻き戻ります。そうしないと、中断されたドリームを通常の完了として黙って扱ってしまいます
+    // （ユーザーがキャンセルした記録を 'completed' で上書きし、ドリームのメタデータも更新してしまいます）。
     throw new Error(
       terminateReasonMessage(
         result.terminateReason,

@@ -117,7 +117,8 @@ export function readSessionArtifactSummarySidecar(
  * ベストエフォートな catch が処理する）。readSessionPrsDetailed と同じ方針。
  * 【補足】中断シグナル（AbortSignal）が渡された場合は readFile にも渡し、読み込み中でも
  * キャンセルできるようにしている。catch 内でも throwIfAborted() を先に呼ぶのは、
- * 中断由来のエラーを ENOENT 扱いで握りつぶさず、AbortError として呼び出し側に伝えるため。
+ * 失敗時点ですでに中断されていれば、エラー種別（ENOENT を含む）に関係なく signal の中断理由を
+ * 呼び出し側に投げ、undefined を返して処理を続けさせないため【推測】。
  */
 export async function readSessionArtifactSummarySidecarAsync(
   filePath: string,

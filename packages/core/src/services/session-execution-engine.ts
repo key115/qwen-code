@@ -75,7 +75,8 @@ export type SessionExecutionEngineState = {
 );
 
 // 【補足】エンジン所有権を検証できない/一致しないときに投げる専用エラー。
-// errorKind は呼び出し側（acpAgent.ts など）がエラー種別を判定するための識別子。
+// errorKind はエラー種別の識別子。packages/cli/src/serve/server/error-response.ts が
+// instanceof で判定し、HTTP 409 応答の code / errorKind としてクライアントに返す。
 export class SessionExecutionEngineError extends Error {
   readonly errorKind = 'session_execution_engine_unavailable';
 

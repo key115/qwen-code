@@ -22,7 +22,7 @@ const timestampSchema = z.string().datetime({ offset: true });
 //   1. type が 'user' でない（アシスタント応答・ツール結果など）
 //   2. フォーク元から複製された記録（forkedFrom あり）
 //   3. サブエージェントの記録（agentId あり）やサイドチェーン（isSidechain）
-//   4. provenance（由来）が 'real_user' 以外（システム通知・Mod・ゴール実行などが生成したもの）
+//   4. provenance（由来）が設定されていて 'real_user' 以外（未設定は許容。システム通知・Mod・ゴール実行などが生成したもの）
 //   5. subtype が付いていて、それがユーザー由来とみなせる 3 種
 //      （ターン途中の追加メッセージ / リアルタイムメッセージ / エージェントへのメンション）以外
 //   6. タイムスタンプが不正

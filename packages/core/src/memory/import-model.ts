@@ -129,7 +129,8 @@ const systemInstruction = [
   ...MEMORY_FRONTMATTER_EXAMPLE,
 ].join('\n');
 // 【補足】構造化出力（JSON Schema）。runSideQuery に渡し、モデルにこの形の JSON を返させる。
-// ただしモデルが必ず守る保証はないため、受信後に validateMemoryImportBatchProposal で再検証する。
+// runSideQuery 内でもスキーマ検証されるが、id の一致や decision と documents の整合性などスキーマで
+// 表現できない規則があるため、受信後に validateMemoryImportBatchProposal で追加検証する。
 const schema = {
   type: 'object',
   additionalProperties: false,
@@ -182,7 +183,8 @@ export function memoryImportReservation(input: MemoryImportModelInput): number {
 // 2. memoryImportReservation() でプロンプトサイズ上限を確認
 // 3. runSideQuery で構造化出力を要求。中断シグナル（AbortSignal）は呼び出し元のものと
 //    120 秒タイムアウトを AbortSignal.any で合成し、どちらか先に発火した方で中断する。
-//    maxAttempts: 1 なので再試行はしない（取り込みはユーザー操作起点で、コストを抑える意図と【推測】）。
+//    maxAttempts: 1 なので再試行はしない。boundedRetries: true は無人（unattended）モードでも
+//    永続リトライ（persistentMode）にしない指定（baseLlmClient.ts）。コストを抑える意図と【推測】。
 // 4. 応答を validateMemoryImportBatchProposal で検証して返す
 export async function proposeMemoryImport(
   config: Config,

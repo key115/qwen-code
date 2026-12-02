@@ -85,7 +85,7 @@ export type PolicyExecutionId = string;
 /** Region of a media version an entry or execution covers. An empty
  * object means the whole version.
  * （エントリや実行が対象とするメディアバージョン内の範囲。空オブジェクトはバージョン全体を意味する。）
- * 【補足】temporal は時間範囲（ミリ秒）、spatial は 0〜1 に正規化した矩形、frameRange はフレーム範囲、
+ * 【補足】temporal は時間範囲（ミリ秒）、spatial は正規化座標（unit: 'normalized'）の矩形、frameRange はフレーム範囲、
  * streamIndexes / audioChannels はストリーム・音声チャネルの指定。 */
 export interface MediaScope {
   temporal?: { startMs: number; endMs: number };

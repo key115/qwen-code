@@ -33,6 +33,8 @@ import {
 // phase の遷移: admitted（受付）→ generating（LLM で要約生成中）→ candidate（要約候補が永続化済み）
 // → settled（確定。outcome が compressed / noop / failed のいずれか）。
 // - expectedCompactionRevision: 開始時点で想定している圧縮リビジョン（楽観的並行制御の基準）。
+//   managed-session-authority.ts は直前の context.compacted イベントのシーケンス番号と比較し、
+//   ずれていれば競合（ManagedSessionConflictError）にする。
 // - historyCutSequence: どのシーケンス番号までの履歴を圧縮対象にするか。
 // - attempt: 生成の試行回数（admitted では 0、生成開始で 1 以上）。
 export type HistoryMaintenance = {
@@ -254,6 +256,7 @@ export function isHistoryMaintenanceStart(value: unknown): boolean {
 // 【補足】previous → next が許される状態遷移かを判定する（状態機械の遷移表）。
 // 許可される遷移:
 //   - 確定済み（settled）からはどこにも遷移できない。
+//   - run 自体の遷移も isExtensionRunSuccessor()（managed-extension-record.ts）で正当でなければならない。
 //   - operationId / kind / schemaVersion / 期待リビジョン / 履歴カット位置 / requestRef は不変。
 //   - 一度決まった candidateRef は変更不可。
 //   - → settled: attempt は同じで、compressed で確定できるのは candidate からのみ。

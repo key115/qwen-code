@@ -244,7 +244,9 @@ export function trailingReattachPartCount(contents: ContentListUnion): number {
 }
 
 // 【補足】履歴のコピーに対して画像の退避と再添付をまとめて行う関数（元の配列は書き換えない点が
-// replaceImagePayloadsInPlace と異なる。ただし最後の user content の parts は再代入される）。
+// replaceImagePayloadsInPlace と異なる。各 content はスプレッド構文でコピーされるが、
+// preserveImagePartsForContentIndex で残した content は元オブジェクトのまま返るため、それが最後の
+// user content だと再添付時に元オブジェクトの parts が再代入される点に注意）。
 // - preserveImagePartsForContentIndex: その位置の content は画像を残す
 // - preserveLastUserImagePartCount: 最後のユーザー発言の末尾 N パーツは画像を残す
 // 再添付対象は「直近 maxRecentImages 枚」＋「最後の content のマーカーが参照する画像」。

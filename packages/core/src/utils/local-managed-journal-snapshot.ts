@@ -4,6 +4,21 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: ローカル保存のマネージドセッション・ジャーナル（JSONL ファイル）が
+// 「スナップショット化（圧縮）」されている場合の読み取り・検証ユーティリティ（低レベル部分）。
+// スナップショット化されたジャーナルの構造【推測を含む】:
+//   1. ヘッダー行（subtype: managed_session_header_v1）。minimumReader が 'managed-session/2' で、
+//      旧形式しか読めないリーダーが誤って読まないようにする「リーダーバリア」になる
+//   2. ベース行（subtype: managed_session_snapshot_base_v1）。マニフェスト資源への参照を持つ
+//   3. 以降、スナップショット後に追記された新しいイベント・コミット行（物理的な末尾 tail）
+// マニフェストと、過去のジャーナル内容を最大 16MiB ごとに分割した「ページ」は、
+// `<runtimeBaseDir>/resources/<sessionId>/<kind>/<resourceId>` に内容アドレス（SHA-256 = resourceId）で保存される。
+// 主な利用元: packages/core/src/managed-runtime/local-managed-journal-snapshot.ts（再エクスポートして完全な
+// 再構成を行う）、managed-runtime/local-managed-session-writer.ts、utils/sessionStorageUtils.ts（一覧表示用の
+// ヘッダー・タイトル読み取り）。
+// 信頼できないファイルを読む前提で、シンボリックリンク拒否・サイズ上限・ダイジェスト照合・読み取り中の変更検出など
+// 厳格な検証を行い、違反時は ManagedSessionRecordError を投げる。
+
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -19,6 +34,10 @@ import type {
   ManagedSessionKey,
 } from '../managed-runtime/managed-session-records.js';
 
+// 【補足】以下は資源の kind 名・記録の subtype 名・形式識別子などの定数。
+//   SNAPSHOT_KIND: マニフェスト資源の kind / SNAPSHOT_PAGE_KIND: ページ資源の kind
+//   SNAPSHOT_BASE: ベース行の subtype / SNAPSHOT_FORMAT: マニフェスト・ベース本文の format 値
+//   SNAPSHOT_PAGE_BYTES: 1 ページの最大バイト数（16MiB）/ JOURNAL_FORMAT: ジャーナル形式のバージョン
 export const LOCAL_MANAGED_SNAPSHOT_KIND = 'managed-local-journal-snapshot';
 
 export const LOCAL_MANAGED_SNAPSHOT_PAGE_KIND =
@@ -33,6 +52,9 @@ export const LOCAL_MANAGED_SNAPSHOT_PAGE_BYTES = 16 * 1024 * 1024;
 
 export const LOCAL_MANAGED_JOURNAL_FORMAT = 2;
 
+// 【補足】マニフェストの内容。pages: 過去ジャーナルのページ参照（順序どおり）、byteLength / digest: 連結した
+// 全ページのサイズとハッシュ、committedSequence / lastCommitDigest / lastRecordUuid: スナップショット時点の
+// コミット済み状態、resources: 参照される他の資源、titleRef / sourceRef: セッションのタイトル・ソース情報の参照。
 export interface LocalManagedJournalManifest {
   readonly format: typeof LOCAL_MANAGED_SNAPSHOT_FORMAT;
   readonly sessionKey: ManagedSessionKey;
@@ -47,6 +69,8 @@ export interface LocalManagedJournalManifest {
   readonly sourceRef: ManagedSessionDurableRef | null;
 }
 
+// 【補足】ベース行の解析結果。headerEnd: ヘッダー行の直後のバイト位置、baseEnd: ベース行の直後のバイト位置
+// （ここから後ろが物理的な tail）。
 export interface LocalManagedJournalBase {
   readonly manifest: ManagedSessionDurableRef;
   readonly header: ManagedSessionHeader;
@@ -54,10 +78,12 @@ export interface LocalManagedJournalBase {
   readonly baseEnd: number;
 }
 
+// 【補足】資源の同一性確認に使う SHA-256（16 進文字列）。
 export function localJournalDigest(bytes: Buffer): string {
   return createHash('sha256').update(bytes).digest('hex');
 }
 
+// 【補足】値が（配列でない）プレーンなオブジェクトであることを確認して返す。そうでなければ例外。
 export function localJournalObject(value: unknown): Record<string, unknown> {
   if (value === null || typeof value !== 'object' || Array.isArray(value)) {
     throw new ManagedSessionRecordError(
@@ -67,6 +93,8 @@ export function localJournalObject(value: unknown): Record<string, unknown> {
   return value as Record<string, unknown>;
 }
 
+// 【補足】アサーション関数（戻り値型 `asserts condition`）。false なら例外を投げ、戻った後は TypeScript が
+// condition を true とみなして型を絞り込む。Java の assert や Guava の checkState に近いが、型推論にも効く。
 function requireSnapshot(
   condition: boolean,
   detail: string,
@@ -75,11 +103,16 @@ function requireSnapshot(
     throw new ManagedSessionRecordError(`Local journal snapshot ${detail}.`);
 }
 
+// 【補足】資源参照（resourceId / kind / schemaVersion / byteLength / digest の 5 項目）として検証して返す。
 export function localJournalRef(value: unknown): ManagedSessionDurableRef {
   return assertManagedSessionDurableRef(value as ManagedSessionJsonValue);
 }
 
-/** Read one physical generation, including when a frozen byte bound is supplied. */
+/** Read one physical generation, including when a frozen byte bound is supplied. （物理的な 1 世代分のファイルを読む。固定されたバイト上限が与えられた場合も含む） */
+// 【補足】引数: maxBytes = 読む上限（呼び出し側が事前に決めた「凍結された境界」）、
+// expectedBytes = ファイルサイズがこれと一致すべき値（資源ファイル用）。
+// シンボリックリンクを辿らずに開き、読み取り前後の stat を比較して、読んでいる最中に差し替え・書き換えが
+// 無かったことを確認する。追記で伸びただけなら、先頭部分が変わっていないことをバイト比較で確認する。
 export function readLocalJournalBytes(
   filePath: string,
   maxBytes?: number,
@@ -111,6 +144,12 @@ export function readLocalJournalBytes(
     // unchanged file twice. A file that grew is read again up to the size
     // read the first time, the bound or the size its first stat saw, and
     // those bytes must match.
+    // タイムスタンプは粗い時計に由来するので、前回と同じ刻み（tick）内の書き込みでは値が等しいままになる。
+    // タイムスタンプがバイト内容を代表できるのはサイズも変わっていない間だけで、これは「1 tick 内に、その場で
+    // 書き換えたり、切り詰めて再追記したりして、同じ長さの別内容に戻す書き手はいない」ことを前提としている。
+    // この経路でもバイトを比較すればそれも検出できるが、変化していないすべてのファイルを 2 回読むコストがかかる。
+    // 伸びたファイルは最初に読んだサイズ（上限、または最初の stat で見たサイズ）まで再度読み、そのバイトが
+    // 一致しなければならない。
     requireSnapshot(
       !current.isSymbolicLink() &&
         current.isFile() &&
@@ -125,6 +164,7 @@ export function readLocalJournalBytes(
     );
     return bytes;
   } catch (error) {
+    // 【補足】読み取り中にファイルが消えた（別プロセスによる世代交代など）場合は、記録エラーとして報告する。
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
       throw new ManagedSessionRecordError(
         'Local journal generation disappeared while reading.',
@@ -141,6 +181,10 @@ const PREFIX_COMPARE_CHUNK_BYTES = 64 * 1024;
 /**
  * Whether the descriptor's first bytes are still `expected`, read again in
  * chunks so that a large file is not held twice.
+ *
+ * 日本語
+ * ディスクリプタの先頭バイト列がまだ `expected` と同じかどうか。大きなファイルをメモリに 2 つ分
+ * 保持しないよう、チャンク（64KiB）単位で読み直して比較する。
  */
 function descriptorPrefixEquals(fd: number, expected: Buffer): boolean {
   const chunk = Buffer.allocUnsafe(
@@ -168,6 +212,8 @@ function descriptorPrefixEquals(fd: number, expected: Buffer): boolean {
   return true;
 }
 
+// 【補足】ファイルの先頭 size バイトを確実に読み切る（readSync は要求より少なく返すことがあるためループする）。
+// 途中で EOF になれば例外。
 function readDescriptorPrefix(fd: number, size: number): Buffer {
   const bytes = Buffer.alloc(size);
   let offset = 0;
@@ -179,6 +225,11 @@ function readDescriptorPrefix(fd: number, size: number): Buffer {
   return bytes;
 }
 
+// 【補足】ジャーナル先頭からヘッダー行とベース行を探して検証する。
+// 戻り値: スナップショット化されていれば LocalManagedJournalBase、そうでない（通常の）ジャーナルなら undefined。
+// ヘッダーがリーダーバリア（managed-session/2）付きなのにベースが無い・壊れている場合は例外にする
+// （スナップショット前提のファイルを通常ジャーナルとして誤読しないため）。
+// バイト 10 は改行（'\n'）。Buffer のまま行を切り出すことで、バイトオフセットを正確に保つ。
 export function parseLocalJournalBase(
   bytes: Buffer,
   sessionKey: ManagedSessionKey,
@@ -276,6 +327,10 @@ export function parseLocalJournalBase(
   return undefined;
 }
 
+// 【補足】資源ファイル `<runtimeBaseDir>/resources/<sessionId>/<kind>/<resourceId>` を読み、
+// 長さとダイジェストが参照と一致することを検証して返す。
+// パス要素に '.'、'..'、'/'、'\\' を許さずパストラバーサルを防ぎ、途中のディレクトリがシンボリックリンクで
+// ないことも確認する。資源 1 つの上限は 64MiB。
 export function readLocalJournalResource(
   runtimeBaseDir: string,
   sessionKey: ManagedSessionKey,
@@ -318,6 +373,8 @@ export function readLocalJournalResource(
   return bytes;
 }
 
+// 【補足】マニフェスト資源を読み込み、全 11 フィールドの形と値（ページ参照、ハッシュ形式、シーケンス番号等）を
+// 厳格に検証して LocalManagedJournalManifest に変換する。
 export function readLocalJournalManifest(
   runtimeBaseDir: string,
   sessionKey: ManagedSessionKey,
@@ -395,7 +452,14 @@ export function readLocalJournalManifest(
   };
 }
 
-/** Metadata readers need only the manifest and current physical tail. */
+/** Metadata readers need only the manifest and current physical tail. （メタデータの読み取りにはマニフェストと現在の物理的な末尾だけがあればよい） */
+// 【補足】セッション一覧等でタイトル（session_metadata）やソース（session_source）だけが欲しい場合に、
+// 全ページを再構成せずに最新値を得る。手順:
+//   1. ヘッダーとベースを見つけ、マニフェストの titleRef / sourceRef を初期値にする
+//   2. tail の domain.committed イベントを pending に溜め、commit 行が来たらそのシーケンス範囲に含まれるものだけを
+//      確定させる（コミットされていない書きかけのイベントは無視する）
+//   3. 最終的な参照先の資源を読んで JSON として返す
+// スナップショット化されていなければ undefined、値が無ければ {}。
 export function readLocalSnapshotDomainBody(
   bytes: Buffer,
   runtimeBaseDir: string,
@@ -461,7 +525,10 @@ export function readLocalSnapshotDomainBody(
     : {};
 }
 
-/** Ownership and a maximal header need not fit together in a display window. */
+/** Ownership and a maximal header need not fit together in a display window. （所有権記録と最大サイズのヘッダーが表示用の読み取り窓に一緒に収まる必要はない） */
+// 【補足】ファイル先頭から行を順に読み、マネージドセッションのヘッダーを返す。先頭に
+// session_execution_engine（実行エンジンの所有権を示す記録）が来るのは許すが、それ以外が来たらマネージド
+// セッションではないとして undefined。ファイル全体を読まずに済むようジェネレーターで逐次読む。
 export function readLocalJournalHeader(
   filePath: string,
 ): ManagedSessionHeader | undefined {
@@ -485,6 +552,7 @@ export function readLocalJournalHeader(
   return undefined;
 }
 
+// 【補足】ファイルの最初の 1 行だけを返す（ジェネレーターの最初の値だけ取り出して終了する）。
 export function readLocalJournalFirstLine(
   filePath: string,
 ): string | undefined {
@@ -493,6 +561,9 @@ export function readLocalJournalFirstLine(
   return undefined;
 }
 
+// 【補足】ジェネレーター関数（`function*`）。ファイルを 64KiB ずつ読み、改行ごとに行を yield する。
+// 呼び出し側がループを抜けると finally が走り、ファイルが閉じられる。1 行が maxEventBytes を超えたら例外。
+// 最後の改行で終わらない残りは complete: false として返す。
 function* localJournalPrefixLines(
   filePath: string,
 ): Generator<{ line: Buffer; complete: boolean }> {
@@ -527,6 +598,9 @@ function* localJournalPrefixLines(
   }
 }
 
+// 【補足】ジャーナル先頭からヘッダー行までを取り出し、ヘッダーの minimumReader を 'managed-session/2' に
+// 書き換えた新しい先頭部分を作る。スナップショット化したファイルを書き出す際の先頭部分として使われる
+// （managed-runtime/local-managed-session-writer.ts 等）。
 export function localJournalPhysicalPrefix(
   bytes: Buffer,
   header: ManagedSessionHeader,
@@ -548,6 +622,9 @@ export function localJournalPhysicalPrefix(
   throw new ManagedSessionRecordError('Local snapshot source has no header.');
 }
 
+// 【補足】サイズ上限付きで JSON を解析し、さらに全ノードを走査して「数値が有限（NaN/Infinity でない）」
+// 「ネストが maxJsonDepth 以内」を確認する。再帰ではなく明示的なスタック（pending）で走査するので、
+// 深いネストでもコールスタックが溢れない。
 function parseManagedSessionRecordJson(text: string, maximum: number): unknown {
   requireSnapshot(
     Buffer.byteLength(text) <= maximum,
@@ -580,6 +657,8 @@ function parseManagedSessionRecordJson(text: string, maximum: number): unknown {
   return value;
 }
 
+// 【補足】セッションキー（tenantId / workspaceId / sessionId の 3 項目）を検証する。各値は空でなく 512 バイト以内で、
+// 制御文字（コード 32 未満と 127）を含まないこと。
 function assertManagedSessionKey(value: unknown): ManagedSessionKey {
   const key = localJournalObject(value);
   requireSnapshot(
@@ -614,6 +693,7 @@ function managedSessionKeysEqual(
   );
 }
 
+// 【補足】資源参照の厳格な検証。キーがちょうど 5 個、digest は 64 桁の小文字 16 進（SHA-256）であること。
 function assertManagedSessionDurableRef(
   value: unknown,
 ): ManagedSessionDurableRef {
@@ -644,6 +724,7 @@ function assertManagedSessionDurableRef(
 }
 
 // The filesystem envelope is checked here; native replay validates the complete source header.
+// ここではファイルシステム上の外枠だけを検査し、完全なソースヘッダーの検証はネイティブの再生（replay）処理が行う。
 function parseManagedSessionHeader(value: unknown): ManagedSessionHeader {
   const header = localJournalObject(value);
   requireSnapshot(

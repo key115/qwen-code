@@ -2632,6 +2632,12 @@ function findSubstitutionEnd(segment: string, start: number): number {
  * repository it would act on is not provably the session's own — either
  * because a relocation is in play or because the shell has been moved out of
  * the boundary by an earlier `cd`.
+ *
+ * 日本語
+ * デーモンが認識しないプログラム名の run でも git を実行しうる: `nice git reset --hard`、`xargs git …`、
+ * `find -exec git …`。静的走査では何を実行するか証明できないので、run が git に言及し、かつ操作対象の
+ * リポジトリがセッション自身のものだと証明できない場合 — 移動指定が絡む場合や、それ以前の `cd` で
+ * シェルが境界外へ移動している場合 — は拒否する。
  */
 async function evaluateUnrecognizedRun(
   run: GuardToken[],
@@ -2643,11 +2649,13 @@ async function evaluateUnrecognizedRun(
   if (!run.some((token) => GIT_WORD_PATTERN.test(token.text))) return undefined;
   // A relinked `.git` redirects discovery for whatever git this run executes,
   // exactly as it would for a recognized one.
+  // 付け替えられた `.git` は、認識済みの git と同様に、この run が実行するどの git の探索もリダイレクトする。
   if (relink?.gitDir) {
     return { allowed: false, reason: UNRECOGNIZED_PROGRAM_DENIAL };
   }
   // `nice git -c alias.pwn='!…' pwn`: the wrapper hides the invocation from
   // the git analysis, but the config it carries executes just the same.
+  // `nice git -c alias.pwn='!…' pwn`: ラッパーが呼び出しを git 解析から隠しても、運ばれた設定は同じように実行される。
   const gitIndex = run.findIndex(
     (token) => executableBaseName(token) === 'git',
   );
@@ -2656,6 +2664,7 @@ async function evaluateUnrecognizedRun(
   }
   // `grep -C 5 git CHANGELOG.md` carries a `-C` that has nothing to do with
   // git, so the program's own flag vocabulary decides whether it is a marker.
+  // `grep -C 5 git CHANGELOG.md` の `-C` は git と無関係なので、プログラム固有のフラグ体系で移動指定か否かを決める。
   const ownsCFlag =
     run.length > 0 && PROGRAMS_WITH_OWN_C_FLAG.has(executableBaseName(run[0]!));
   if (
@@ -2682,6 +2691,8 @@ async function evaluateUnrecognizedRun(
   }
   // Same discovery rule as a recognized git run: being in an in-boundary
   // directory says nothing about which repository git finds from it.
+  // 認識済みの git run と同じ探索規則: 境界内のディレクトリにいることは、そこから git がどのリポジトリを
+  // 見つけるかについて何も保証しない。
   return denyOutsideDiscoveredRepository(canonicalBasis, context);
 }
 
@@ -2690,29 +2701,46 @@ async function evaluateUnrecognizedRun(
  * `sh -c '…'` still changes the real filesystem, and a relink performed in
  * the parent still misleads a nested run — so this is shared by reference in
  * both directions rather than merged after the fact.
+ *
+ * 日本語
+ * 作成されたスコープより長く生き残る状態。`sh -c '…'` 内で行われた付け替え（relink）も実際の
+ * ファイルシステムを変えるし、親で行われた付け替えは入れ子の run も誤らせる — したがってこれは
+ * 事後にマージするのではなく、双方向に参照共有される。
+ * 【補足】targets は ln/mv/cp や展開系プログラムで書き換えられた可能性のあるパス、gitDir は `.git`
+ * 自体が付け替えられた可能性を示す。以後の git はこれらに触れると拒否される。
  */
 interface RelinkState {
   readonly targets: string[];
   gitDir: boolean;
 }
 
+// 【補足】evaluateCommandWithCwd() の再帰呼び出し間で受け渡す、シェルの「見える状態」。
+// eval / 関数 / エイリアスのように同じシェルで実行される本体には共有し、`sh -c` のような子プロセスには
+// 継承されるものだけを渡す、という実際のシェルの意味論を再現するために使う。
 interface EvaluationScope {
   readonly relink: RelinkState;
   // Shell variables the nested command can see: `eval` and subshells inherit
   // them, a `sh -c` subprocess does not.
+  // 入れ子のコマンドから見えるシェル変数: `eval` とサブシェルは継承し、`sh -c` の子プロセスは継承しない。
   readonly locals?: Map<string, GuardToken>;
   // Names carrying the export attribute, shared with `eval` for the same
   // reason its locals are.
+  // export 属性を持つ名前。ローカル変数と同じ理由で `eval` と共有する。
   readonly exportedNames?: Set<string>;
   // `set -a` state from the enclosing shell — a body run in the current shell
   // (`eval`, alias, function) inherits it, so a plain assignment there is
   // exported just as the real shell would.
+  // 外側のシェルの `set -a` 状態 — 現在のシェルで実行される本体（`eval`、エイリアス、関数）はそれを
+  // 継承するので、そこでの素の代入も本物のシェルと同様にエクスポートされる。
   readonly allExport?: boolean;
   // Alias/function bodies and their Git-shaped names, shared with a
   // same-shell body so `outer() { inner; }` can see `inner`.
+  // エイリアス/関数の本体と、git のように振る舞う名前。同じシェルの本体と共有し、
+  // `outer() { inner; }` から `inner` が見えるようにする。
   readonly definedBodies?: Map<string, { body: string; alias: boolean }>;
   readonly gitShapedNames?: Set<string>;
   // Names carried by `export -f`, which a child shell (`bash -c`) imports.
+  // `export -f` で運ばれる名前。子シェル（`bash -c`）が取り込む。
   readonly exportedFunctions?: Set<string>;
 }
 
@@ -2720,6 +2748,12 @@ interface EvaluationScope {
  * The top-level separators `splitCommands` cut on, in order — mirroring its
  * quote and substitution rules. `separators[i]` follows segment `i`. Both
  * sides of a `|` run in subshells, so a `cd` there must not move the shell.
+ *
+ * 日本語
+ * `splitCommands` が切るトップレベルの区切り記号を順に返す — クォートと置換の規則はそれに合わせている。
+ * `separators[i]` はセグメント `i` の後ろに続く区切り。`|` の両側はサブシェルで実行されるので、
+ * そこでの `cd` はシェルを移動させてはならない。
+ * 【補足】この JSDoc は直下の stripHeredocBodies() ではなく、その次の readTopLevelSeparators() の説明。
  */
 /**
  * A heredoc body is stdin data delivered to the command, not shell commands,
@@ -2728,6 +2762,13 @@ interface EvaluationScope {
  * `<<[-]WORD … WORD` bodies (quoted or not) before splitting. This is
  * best-effort: only the first heredoc on a line is handled, which is the
  * shape a model emits, and anything unrecognised is left untouched.
+ *
+ * 日本語
+ * ヒアドキュメント（heredoc）の本体はコマンドに渡される標準入力データでありシェルコマンドではないが、
+ * `splitCommands` はヒアドキュメントの状態を持たず本体の各行を独立したセグメントとして解析してしまう —
+ * 本体中の `cd` が追跡中のディレクトリを書き換えてしまう。分割前に `<<[-]WORD … WORD` の本体（クォート
+ * 有無を問わず）を取り除く。これはベストエフォート: 1 行につき最初のヒアドキュメントだけを扱い（モデルが
+ * 出力する形）、認識できないものはそのまま残す。
  */
 function stripHeredocBodies(command: string): string {
   const lines = command.split('\n');
@@ -2740,6 +2781,7 @@ function stripHeredocBodies(command: string): string {
     const delimiter = match[2]!;
     const stripTabs = line.includes('<<-');
     // Consume the body up to the delimiter line, dropping it from the output.
+    // 終端行までの本体を消費し、出力から除く。
     while (index + 1 < lines.length) {
       index++;
       const body = lines[index]!;
@@ -2750,6 +2792,9 @@ function stripHeredocBodies(command: string): string {
   return out.join('\n');
 }
 
+// 【補足】クォート・バッククォート・`$(…)` の内側を無視しながら 1 文字ずつ走査し、トップレベルの
+// 区切り（&&, ||, |, &, ;, 改行）だけを順に集める。quoteStack は `$(` に入るときの外側のクォート状態を
+// 退避し、`)` で復元するためのスタック。
 function readTopLevelSeparators(command: string): string[] {
   const separators: string[] = [];
   let single = false;
@@ -2803,20 +2848,24 @@ function readTopLevelSeparators(command: string): string[] {
       index++;
     } else if (character === '&' && next === '>') {
       // `&>` / `&>>` redirects stdout+stderr; the `&` is not a separator.
+      // `&>` / `&>>` は標準出力と標準エラーのリダイレクトで、`&` は区切りではない。
       index += command[index + 2] === '>' ? 2 : 1;
     } else if (
       character === '&' &&
       (command[index - 1] === '>' || command[index - 1] === '<')
     ) {
       // `>&2` / `<&fd` — the `&` is part of a file-descriptor redirect.
+      // `>&2` / `<&fd` — この `&` はファイルディスクリプタのリダイレクトの一部。
     } else if (character === '&') {
       // A lone `&` backgrounds the command in its own subshell.
+      // 単独の `&` はコマンドを独自のサブシェルでバックグラウンド実行する。
       separators.push('&');
     } else if (character === '|' && next === '|') {
       separators.push('||');
       index++;
     } else if (character === '|') {
       // `>|` is the clobber redirect, not a pipe.
+      // `>|` は上書き強制（clobber）のリダイレクトであり、パイプではない。
       separators.push(command[index - 1] === '>' ? '>|' : '|');
     } else if (character === ';') {
       separators.push(';');
@@ -2827,16 +2876,31 @@ function readTopLevelSeparators(command: string): string[] {
   return separators;
 }
 
+// 【補足】evaluateCommandWithCwd() の戻り値。denial があれば拒否、無ければ許可。cwdAfter は評価後の
+// 追跡 cwd（cd により変わる、不明なら undefined）。
 interface CommandEvaluation {
   readonly denial?: GuardDenial;
   readonly cwdAfter: string | undefined;
   // Environment state the payload leaves behind. Only a construct that runs
   // in the current shell (`eval`) propagates it back to the caller.
+  // ペイロードが残す環境の状態。現在のシェルで実行される構文（`eval`）だけが呼び出し側へ伝播させる。
   readonly exportedAfter?: PrefixState;
   readonly allExportAfter?: boolean;
   readonly shellLocalsAfter?: ReadonlyMap<string, GuardToken>;
 }
 
+// 【補足】このガードの中心となる再帰的な評価関数。シェルコマンド文字列を擬似的に「実行」しながら、
+// 作業ディレクトリ・環境変数・関数/エイリアス定義・サブシェルのスコープを追跡し、各 git 呼び出しを
+// evaluateGitInvocation() で検査する。
+// 引数:
+// - command: 評価するコマンド文字列（トップレベル、または `sh -c` / eval / 関数本体などのペイロード）
+// - startCwd: 評価開始時点の追跡 cwd、entryCwd: 最上位の開始 cwd（移動の有無の判定に使う）
+// - context: 境界と、外側から持ち込まれた移動指定、depth: 再帰の深さ、scope: 共有状態（EvaluationScope）
+// 大まかな手順:
+//   1. Windows 固有の危険構文を検査 → 2. パス区切りを正規化 → 3. splitCommands() でセグメントに分割し、
+//   区切り記号からパイプ/バックグラウンドのセグメント（サブシェル扱い）を判定 →
+//   4. 各セグメントで関数定義の記録、コマンド置換の再帰評価、各 run の analyzeRun() による分類と処理。
+// 呼び出し元: evaluateBuiltInGuard()（depth 0）と、この関数自身（ペイロード・置換・関数本体の再帰）。
 async function evaluateCommandWithCwd(
   command: string,
   startCwd: string | undefined,
@@ -2848,21 +2912,30 @@ async function evaluateCommandWithCwd(
   let trackedCwd = startCwd;
   // Assignments this command exported into the environment of everything that
   // runs after them, and whether `set -a` made plain assignments exported.
+  // このコマンドが、後続で実行されるすべての環境へエクスポートした代入と、`set -a` によって素の代入が
+  // エクスポートされる状態かどうか。
   const exported: PrefixState = { relocations: [], unresolved: false };
   let allExport = scope.allExport ?? false;
   // GIT_* assignments made without `export`. They stay shell-local until a
   // name-only `export GIT_DIR` promotes them into the environment.
+  // `export` 無しで行われた GIT_* の代入。名前だけの `export GIT_DIR` で環境へ昇格するまではシェル
+  // ローカルのまま。
   const shellLocals = scope.locals ?? new Map<string, GuardToken>();
   // `alias g='git …'` and `f() { git …; }` both make a later bare word run a
   // body defined earlier; without them that word is an opaque `other` run.
+  // `alias g='git …'` と `f() { git …; }` はどちらも、後に現れる裸の語に先に定義した本体を実行させる。
+  // これが無いと、その語は中身の分からない `other` の run になってしまう。
   const definedBodies =
     scope.definedBodies ?? new Map<string, { body: string; alias: boolean }>();
   // Names carrying the export attribute from a name-only `export KEY`; a
   // later assignment to one of them reaches the git subprocess.
+  // 名前だけの `export KEY` で export 属性を持った名前。後でそれらに代入すると git 子プロセスに届く。
   const exportedNames = scope.exportedNames ?? new Set<string>();
   // Function bodies that `splitCommands` cut across segments cannot be
   // replayed verbatim, so the name is recorded as Git-shaped instead and the
   // later bare word answers to the unrecognized-program containment rule.
+  // `splitCommands` がセグメントをまたいで切ってしまった関数本体はそのまま再生できないので、代わりに
+  // その名前を「git のようなもの」として記録し、後に現れる裸の語には未知プログラムの包含規則を適用する。
   const gitShapedNames = scope.gitShapedNames ?? new Set<string>();
   const exportedFunctions = scope.exportedFunctions ?? new Set<string>();
   let insideDefinition: string | undefined;
@@ -2870,9 +2943,14 @@ async function evaluateCommandWithCwd(
   // Paths a run in this command may have re-pointed. Any containment the
   // guard proves for one of them afterwards is proved against the old target.
   // Shared with every nested evaluation, in both directions.
+  // このコマンド内の run が向け直した可能性のあるパス。その後にガードがそれらについて証明した包含関係は
+  // 古い対象に対するものでしかない。すべての入れ子評価と双方向に共有される。
   const relinkedTargets = scope.relink.targets;
   // Exported relocations reach every later command, including the ones nested
   // inside a wrapper payload or a substitution body.
+  // エクスポートされた移動指定は、ラッパーのペイロードや置換本体に入れ子になったものも含め、後続の
+  // すべてのコマンドに届く。
+  // 【補足】activeContext() は呼ばれるたびに、現在の exported を反映した context を作り直す。
   const activeContext = (): GuardEvaluationContext =>
     exported.relocations.length > 0 || exported.unresolved
       ? {
@@ -2884,6 +2962,9 @@ async function evaluateCommandWithCwd(
           ambientUnresolved: context.ambientUnresolved || exported.unresolved,
         }
       : context;
+  // 【補足】`( … )` サブシェルに入るときに状態をスナップショットし、出るときに復元するための仕組み。
+  // サブシェル内の cd・export・変数代入は外へ漏れないという実シェルの意味論を再現する。
+  // TypeScript では関数内でもインターフェースを宣言できる（このスコープ内でのみ有効）。
   let subshellDepth = 0;
   interface ShellStateSnapshot {
     readonly cwd: string | undefined;
@@ -2915,6 +2996,8 @@ async function evaluateCommandWithCwd(
   // Replay a recorded alias/function body in the current shell, propagating
   // its cwd and shell state back — an alias keeps the invocation's trailing
   // argv, a function receives args through `$@`.
+  // 記録済みのエイリアス/関数の本体を現在のシェルで再生し、その cwd とシェル状態を呼び出し側へ反映する —
+  // エイリアスは呼び出し時の後続 argv を保持し、関数は引数を `$@` で受け取る。
   const invokeDefinedBody = async (
     programToken: string,
     run: GuardToken[],
@@ -2925,6 +3008,9 @@ async function evaluateCommandWithCwd(
     // Skip redirect/fd operands the way `readProgramWord` does, so a decoy
     // `> name` before the call does not truncate the prefix-assignment scan and
     // drop the call's leading `VAR=val` relocations.
+    // `readProgramWord` と同様にリダイレクト/fd オペランドを読み飛ばす。これにより、呼び出し前に置かれた
+    // おとりの `> name` が前置き代入の走査を打ち切り、呼び出しの先頭にある `VAR=val` の移動指定を
+    // 取りこぼすことを防ぐ。
     const programIndex = run.findIndex(
       (token) =>
         !token.redirect && !token.ambiguousFd && token.text === programToken,
@@ -2935,6 +3021,8 @@ async function evaluateCommandWithCwd(
     }
     // `VAR=val name` puts the assignment in the call's environment, so the
     // body's git sees it — record the leading assignments as ambient.
+    // `VAR=val name` は代入を呼び出しの環境に入れるので、本体の git からも見える — 先頭の代入を周囲
+    // （ambient）の移動指定として記録する。
     const prefix: PrefixState = { relocations: [], unresolved: false };
     for (const token of run.slice(0, programIndex)) {
       if (leadingEnvAssignmentKey(token.text) !== null) {
@@ -2984,12 +3072,16 @@ async function evaluateCommandWithCwd(
 
   // A cmd rewrite pair can straddle a command separator (`%A && git -C %B`
   // pairs across the `&&`), so the whole text is checked before splitting.
+  // cmd の書き換え記号の組はコマンド区切りをまたぎうる（`%A && git -C %B` は `&&` をまたいで組になる）
+  // ので、分割前にテキスト全体を検査する。
   const platformNow = process.platform;
   const shellNow = getShellConfiguration().shell;
   const windowsNative = platformNow === 'win32' && shellNow !== 'bash';
   // Heredocs are a POSIX shell construct: on the Windows lanes the marker
   // line's body lines are separate commands, so stripping them would hide
   // commands the executed text really runs.
+  // ヒアドキュメントは POSIX シェルの構文: Windows レーンでは目印の行に続く本体の行は別々のコマンド
+  // なので、取り除くと実際に実行されるコマンドを隠してしまう。
   const strippedCommand = windowsNative ? command : stripHeredocBodies(command);
   if (containsCmdRewriteSyntax(strippedCommand, platformNow, shellNow)) {
     return {
@@ -3010,6 +3102,11 @@ async function evaluateCommandWithCwd(
   // payload re-normalizes an already-normalized body; that is harmless —
   // the `"\\"` form is a fixed point and Windows path resolution collapses
   // duplicated separators.
+  // Windows の区切り前処理は、どの段階が読むよりも前に、テキスト「全体」を一度だけ正規化しなければ
+  // ならない: splitCommands と readTopLevelSeparators もこれを走査するので、段階ごとに書き換えると
+  // コマンドの終わる位置について段階間で食い違いが生じる（`cd <外>\&& git reset --hard`）。入れ子の
+  // ペイロードは正規化済みの本体を再正規化するが無害 — `"\\"` 形式は不動点であり、Windows のパス解決は
+  // 重複した区切りを畳み込む。
   const normalizedCommand = preserveWindowsPathSeparators(
     strippedCommand,
     platformNow,
@@ -3019,24 +3116,34 @@ async function evaluateCommandWithCwd(
   const separators = readTopLevelSeparators(normalizedCommand);
   // On any disagreement with `splitCommands`, treat every segment of a piped
   // command as a pipeline component rather than guessing.
+  // `splitCommands` と食い違いがあれば、推測せずにパイプを含むコマンドのすべてのセグメントを
+  // パイプラインの構成要素として扱う。
   const separatorsMatch = separators.length === segments.length - 1;
+  // 【補足】そのセグメントがサブシェルで実行される（=cd 等の状態変化が外に漏れない）かを判定する。
   const isPipeComponent = (index: number): boolean =>
     // A PowerShell pipeline runs every stage in the one session — a `cd` on
     // either side outlives the pipe — so no segment is scoped there.
+    // PowerShell のパイプラインは全段を 1 つのセッションで実行する — どちら側の `cd` もパイプの後まで
+    // 残る — ので、そこではどのセグメントもスコープ化しない。
     windowsNative && shellNow === 'powershell'
       ? false
       : separatorsMatch
         ? // Both sides of a pipe run in subshells; for `&` only the segment
           // it follows (the backgrounded one) does — the next segment is
           // foreground.
+          // パイプの両側はサブシェルで実行される。`&` の場合は直前のセグメント（バックグラウンド化された
+          // もの）だけがサブシェルで、次のセグメントはフォアグラウンド。
           separators[index - 1] === '|' ||
           separators[index] === '|' ||
           separators[index] === '&'
         : // Structural disagreement with `splitCommands`: scope every segment
           // rather than guess which ones ran in a subshell.
+          // `splitCommands` と構造が食い違う: どれがサブシェルで動いたか推測せず、全セグメントをスコープ化する。
           separators.some(
             (separator) => separator === '|' || separator === '&',
           );
+  // 【補足】セグメントごとのループ。パイプ構成要素なら、状態をコピーして退避しておき、セグメント処理後に
+  // 復元する（サブシェル内の変更を捨てる）ための *Before 変数を用意する。
   for (const [segmentIndex, segment] of segments.entries()) {
     const pipeComponent = isPipeComponent(segmentIndex);
     const cwdBeforeSegment = trackedCwd;
@@ -3076,14 +3183,22 @@ async function evaluateCommandWithCwd(
     // `alias`/function definitions are bash semantics; on the Windows lanes
     // the same text defines nothing, so recording a shadow there would make
     // the replay hide the real program the shell executes.
+    // `name() { … }` — shell-quote は括弧を演算子として報告するので、見出しは生のセグメント上で認識する。
+    // 本体は後でその名前が使われた場所で実行され、記録した形はその代わりとなる。`alias`/関数定義は bash
+    // の意味論で、Windows レーンでは同じテキストは何も定義しないので、そこで影（shadow）を記録すると
+    // 再生処理がシェルの実行する本物のプログラムを隠してしまう。
+    // 【補足】関数定義は splitCommands() により `f() { a; b; }` が複数セグメントに分かれるため、
+    // insideDefinition / definitionBody で `}` を含むセグメントまで本体を連結していく。
     const functionHeader = windowsNative
       ? null
       : (/^\s*([A-Za-z_][A-Za-z0-9_]*)\s*\(\s*\)/.exec(segment) ??
         // The `function NAME` keyword form, with the `()` optional.
+        // `function NAME` キーワード形式（`()` は省略可）。
         /^\s*function\s+([A-Za-z_][A-Za-z0-9_]*)\b/.exec(segment));
     if (functionHeader) {
       insideDefinition = functionHeader[1]!;
       // Start the body at the first `{`; the header before it is not code.
+      // 本体は最初の `{` から始める。その前の見出しはコードではない。
       const braceAt = segment.indexOf('{');
       definitionBody = braceAt >= 0 ? segment.slice(braceAt + 1) : '';
     } else if (insideDefinition !== undefined) {
@@ -3093,6 +3208,7 @@ async function evaluateCommandWithCwd(
       if (segment.includes('}')) {
         // Record the whole body so a later call replays it — a `-C <outside>`
         // or a `cd` inside it is then seen, not just the name.
+        // 本体全体を記録して後の呼び出しで再生する — こうすれば名前だけでなく、本体内の `-C <外>` や `cd` も見える。
         const closeAt = definitionBody.lastIndexOf('}');
         const body = (
           closeAt >= 0 ? definitionBody.slice(0, closeAt) : definitionBody
@@ -3107,6 +3223,8 @@ async function evaluateCommandWithCwd(
 
     // A substitution body executes before the command it is embedded in, in a
     // subshell of the current directory, so its cwd changes do not escape it.
+    // 置換の本体は埋め込まれたコマンドより前に、現在のディレクトリのサブシェルで実行されるので、その
+    // cwd の変更は外へ漏れない。
     for (const body of substitutions!) {
       if (depth >= MAX_PAYLOAD_RECURSION_DEPTH) {
         return { denial: denyDynamicRelocation(), cwdAfter: trackedCwd };
@@ -3120,6 +3238,8 @@ async function evaluateCommandWithCwd(
         // A substitution runs in a subshell: it inherits the variables, the
         // option state and the definitions, but its own changes die with it,
         // so it gets copies and nothing is merged back.
+        // 置換はサブシェルで実行される: 変数・オプション状態・定義は継承するが、自身の変更はそこで消えるので、
+        // コピーを渡し、何もマージし戻さない。
         {
           relink: scope.relink,
           locals: new Map(shellLocals),
@@ -3129,6 +3249,7 @@ async function evaluateCommandWithCwd(
           gitShapedNames: new Set(gitShapedNames),
           // A subshell inherits `export -f` functions too; copy so its own
           // definitions and removals die with it.
+          // サブシェルは `export -f` 関数も継承する。コピーを渡して、その中での定義や削除がそこで消えるようにする。
           exportedFunctions: new Set(exportedFunctions),
         },
       );
@@ -3136,6 +3257,8 @@ async function evaluateCommandWithCwd(
         return { denial: nested.denial, cwdAfter: trackedCwd };
       }
     }
+    // 【補足】run ごとのループ。run の深さ（runDepth）が増えたらサブシェルに入ったとして状態を退避し、
+    // 減ったら復元する。
     for (const { tokens: run, depth: runDepth } of runs) {
       while (runDepth > subshellDepth) {
         subshellCwds.push(snapshotShellState());
@@ -3144,6 +3267,7 @@ async function evaluateCommandWithCwd(
       while (runDepth < subshellDepth) {
         // Leaving `( … )`: everything the subshell changed dies with it —
         // its cwd, its exports and its shell-local variables.
+        // `( … )` から出る: サブシェルが変えたものはすべてそこで消える — cwd、export、シェルローカル変数。
         restoreShellState(subshellCwds.pop());
         subshellDepth--;
       }
@@ -3159,6 +3283,17 @@ async function evaluateCommandWithCwd(
       // same way `readProgramWord` does before (and between) `command`/
       // `builtin` prefixes — otherwise a leading `2>/dev/null` hides the
       // `command unset` that really removes the shadow.
+      //
+      // 日本語
+      // 削除系の組み込みコマンド（`unset`/`unalias`/`export -n`）は影（shadow = 記録済みの関数/エイリアス
+      // 定義）を取り消すが、どの名前を正確に削除するかの判定はこのガードがモデル化しない一般的なシェルの
+      // 意味論に属する: `unset NAME` は関数より先に同名の変数を消し、`enable -n unset` はその組み込みを
+      // 無効化し、`command`/`builtin` 接頭辞や `( … )` サブシェルは実行されるものを変え、まとめ書きの
+      // フラグ（`-nf`）はモードを隠す。追跡中の影を取り消しうる削除があれば、もはや疑わしい無害な本体の
+      // 再生を信用せず fail closed にする。
+      // bash は argv からリダイレクトを取り除くので、`command`/`builtin` 接頭辞の前（とその間）にある
+      // リダイレクト/fd オペランドを `readProgramWord` と同じように読み飛ばす — そうしないと先頭の
+      // `2>/dev/null` が、実際に影を消す `command unset` を隠してしまう。
       let removalStart = 0;
       const skipRedirectOperands = (): void => {
         while (
@@ -3178,6 +3313,8 @@ async function evaluateCommandWithCwd(
         // Bash resolves a function before the `command`/`builtin` builtin, so
         // a shadowed prefix word runs its own body — leave it for the shadow
         // dispatch rather than treating it as a bypass to the real builtin.
+        // bash は `command`/`builtin` 組み込みより先に関数を解決するので、影で覆われた接頭辞の語は自身の
+        // 本体を実行する — 本物の組み込みへのバイパスとして扱わず、影の分岐処理に任せる。
         if (definedBodies.has(run[removalStart]!.text)) break;
         hasCommandPrefix = true;
         removalStart++;
@@ -3196,6 +3333,8 @@ async function evaluateCommandWithCwd(
       // of the builtin (unless `command`/`builtin` bypassed the lookup), so
       // let the normal shadow dispatch replay it rather than treating the run
       // as a builtin removal that changes nothing.
+      // `unset`/`unalias`/`export` を覆い隠す関数は（`command`/`builtin` で検索を迂回しない限り）組み込みの
+      // 代わりにその本体を実行するので、何も変えない組み込みの削除として扱わず、通常の影の分岐処理で再生させる。
       const shadowedBuiltin =
         !hasCommandPrefix &&
         removalProgram !== undefined &&
@@ -3237,6 +3376,9 @@ async function evaluateCommandWithCwd(
         // `$NAME` must stop expanding to its stale value — bash leaves it empty
         // (an unresolved reference the guard then fails closed on). `unset -f`
         // is functions-only and leaves variables intact.
+        // `unset NAME` / `unset -v NAME` は追跡中の変数を削除するので、以降の `$NAME` は古い値への展開を
+        // やめなければならない — bash では空になる（その後ガードが fail closed にする未解決参照）。
+        // `unset -f` は関数専用で、変数はそのまま残す。
         if (
           removalProgram === 'unset' &&
           !removalTokens.some((token) => token.text === '-f')
@@ -3246,11 +3388,14 @@ async function evaluateCommandWithCwd(
           }
         }
         // Any other removal that names only untracked state is a genuine no-op.
+        // 追跡外の状態だけを指すその他の削除は、本当に何もしない操作。
         continue;
       }
       // A recorded function shadows a builtin or the git program, and bash
       // resolves it before either. `command`/`builtin` name a different
       // program word, so they bypass this naturally.
+      // 記録された関数は組み込みコマンドや git プログラムを覆い隠し、bash はどちらよりも先にそれを解決する。
+      // `command`/`builtin` は別のプログラム名になるので、自然にこれを迂回する。
       const invoked = readProgramWord(run);
       if (
         invoked !== undefined &&
@@ -3262,6 +3407,8 @@ async function evaluateCommandWithCwd(
         if (denial) return { denial, cwdAfter: trackedCwd };
         continue;
       }
+      // 【補足】ここから analyzeRun() の分類結果に応じた処理。switch の各 case 内では TypeScript が
+      // analysis の型を該当するユニオン要素に絞り込む（narrowing）ので、analysis.target 等に安全にアクセスできる。
       const analysis = analyzeRun(run, platformNow);
       switch (analysis.kind) {
         case 'cd': {
@@ -3272,6 +3419,9 @@ async function evaluateCommandWithCwd(
           if (analysis.variant === 'popd' || target === undefined) {
             // `popd`, bare `cd` ($HOME), and dir-stack rotations land the
             // shell somewhere the daemon cannot resolve statically.
+            // `popd`、引数無しの `cd`（$HOME へ）、ディレクトリスタックの回転は、デーモンが静的に解決できない
+            // 場所へシェルを移動させる。
+            // 【補足】trackedCwd = undefined は「現在地不明」を表し、以後の git は拒否側に倒れる。
             trackedCwd = undefined;
             break;
           }
@@ -3283,6 +3433,8 @@ async function evaluateCommandWithCwd(
             // `cd -P` resolves each component through its symlinks, so
             // `link/..` is the parent of the symlink's real target rather
             // than the directory the link sits in.
+            // `cd -P` は各要素をシンボリックリンク越しに解決するので、`link/..` はリンクが置かれた
+            // ディレクトリではなく、リンクの実体の親になる。
             trackedCwd =
               trackedCwd === undefined && !path.isAbsolute(target.text)
                 ? undefined
@@ -3316,6 +3468,8 @@ async function evaluateCommandWithCwd(
           // The payload keeps the outermost run's entry cwd as its
           // containment basis: re-basing it to the tracked cwd would let a
           // preceding `cd` disappear inside the wrapper.
+          // ペイロードは最外側の run の開始 cwd（entryCwd）を包含判定の基準として保持する: 追跡中の cwd に
+          // 基準を付け替えると、先行する `cd` がラッパーの中で見えなくなってしまう。
           const nested = await evaluateCommandWithCwd(
             analysis.payload,
             trackedCwd,
@@ -3327,6 +3481,9 @@ async function evaluateCommandWithCwd(
               // `eval` runs in this very shell, so it sees these variables
               // and the export attributes; a `sh -c` subprocess inherits only
               // exported ones.
+              // `eval` はまさにこのシェルで実行されるので、これらの変数と export 属性が見える。`sh -c` の
+              // 子プロセスはエクスポートされたものだけを継承する。
+              // 【補足】`...(条件 ? {...} : {})` はスプレッド構文で、条件に応じてプロパティを追加する書き方。
               ...(analysis.propagatesCwd
                 ? {
                     locals: shellLocals,
@@ -3343,6 +3500,9 @@ async function evaluateCommandWithCwd(
                       // child `unset -f` cannot retract the parent's exports,
                       // and drop any function whose `BASH_FUNC_*` entry an
                       // `env -u` stripped before the child started.
+                      // `export -f` 関数を取り込むのは bash だけ。`-c` の子プロセスは別プロセスなので、集合を
+                      // コピーして子の `unset -f` が親のエクスポートを取り消せないようにし、子の起動前に
+                      // `env -u` で `BASH_FUNC_*` エントリが除かれた関数は落とす。
                       definedBodies: new Map(
                         [...definedBodies].filter(
                           ([name]) =>
@@ -3366,6 +3526,8 @@ async function evaluateCommandWithCwd(
           if (analysis.propagatesCwd) {
             // `eval` runs in the current shell, so everything it changed —
             // the cwd, exported relocations and `set -a` — outlives it.
+            // `eval` は現在のシェルで実行されるので、それが変えたものすべて — cwd、エクスポートされた
+            // 移動指定、`set -a` — が eval の後も残る。
             trackedCwd = nested.cwdAfter;
             if (nested.exportedAfter) {
               exported.relocations.push(...nested.exportedAfter.relocations);
@@ -3386,6 +3548,9 @@ async function evaluateCommandWithCwd(
           // afterwards. A relinked `.git` redirects discovery for every later
           // command; otherwise only a run that resolves one of those very
           // paths is affected, so `mv old new && git add -A` stays allowed.
+          // このコマンドが付け替えたパスは、その後に行う包含チェックを無効にする。付け替えられた `.git` は
+          // 以降すべてのコマンドの探索をリダイレクトする。それ以外の場合は、まさにそれらのパスを解決する
+          // run だけが影響を受けるので、`mv old new && git add -A` は許可されたまま。
           const resolvedRelocations = [
             ...invocation.cwdTargets,
             ...invocation.gitDirTargets,
@@ -3434,6 +3599,9 @@ async function evaluateCommandWithCwd(
           // discovery for everything after it; an ordinary one still has to
           // be recorded, or a later `git -C <that path>` is validated against
           // what the path pointed at before the command replaced it.
+          // プログラム名が読めないので `ln` かもしれない: そのオペランドを向け直された可能性があるものとして
+          // 記録する。その中の `.git` は以降すべての探索をリダイレクトする。普通のオペランドも記録しなければ、
+          // 後の `git -C <そのパス>` が、コマンドで置き換えられる前にそのパスが指していた先に対して検証されてしまう。
           for (const operand of expanded) {
             if (operand.text.startsWith('-') || operand.dynamic) continue;
             if (trackedCwd === undefined) {
@@ -3460,6 +3628,8 @@ async function evaluateCommandWithCwd(
           // unrecognized one, so it answers to the same containment rule —
           // and when the shell has already left the boundary, an unreadable
           // program word is undecidable rather than harmless.
+          // デーモンが読めないプログラム名は、少なくとも未知のプログラム名と同じくらい不透明なので、同じ包含
+          // 規則に従う — さらにシェルがすでに境界外へ出ている場合、読めないプログラム名は無害ではなく判定不能。
           if (
             trackedCwd === undefined ||
             !isWithinRoot(
@@ -3498,10 +3668,13 @@ async function evaluateCommandWithCwd(
           // shell-local assignment left in that name — and, because the
           // export *attribute* sticks to the name, whatever a later one puts
           // there as well.
+          // `=` の無い `export GIT_DIR` は、以前のシェルローカル代入がその名前に残した値をエクスポートする —
+          // さらに export *属性* は名前に付くので、後の代入が入れる値もエクスポートされる。
           for (const operand of analysis.operands) {
             if (leadingEnvAssignmentKey(operand.text) !== null) continue;
             if (operand.dynamic) {
               // `export $NAME` can promote any assignment made earlier.
+              // `export $NAME` は以前に行われたどの代入でも昇格させうる。
               exported.unresolved = true;
               continue;
             }
@@ -3530,6 +3703,8 @@ async function evaluateCommandWithCwd(
           allExport = true;
           // A leading `GIT_DIR=… set -a` still made that assignment; it is
           // shell-local for now, promoted the moment allexport is on.
+          // 先頭の `GIT_DIR=… set -a` もその代入は行っている。今はシェルローカルだが、allexport が有効に
+          // なった瞬間に昇格する。
           exported.relocations.push(...analysis.state.relocations);
           if (analysis.state.unresolved) exported.unresolved = true;
           break;
@@ -3538,6 +3713,7 @@ async function evaluateCommandWithCwd(
           break;
         case 'other': {
           // `alias name=body …` / `name() { body }` — record, don't execute.
+          // `alias name=body …` / `name() { body }` — 記録するだけで実行はしない。
           const aliasDefinitions = windowsNative
             ? []
             : readAliasDefinitions(run);
@@ -3596,6 +3772,10 @@ async function evaluateCommandWithCwd(
             // extracted `.git` is a TOCTOU (the archive is unpacked after
             // this decision) and is left to the same limitation as the
             // symlink race rather than denying every `tar && git commit`.
+            // アーカイブは展開先ディレクトリ配下のどこにでもシンボリックリンクを置けるので、その中へ解決
+            // される後続の移動指定は疑わしい。展開された `.git` からリポジトリを探すだけのパス指定無しの
+            // run は TOCTOU（判定の後でアーカイブが展開される）であり、`tar && git commit` を一律拒否する
+            // 代わりに、シンボリックリンクの競合と同じ制約として残している。
             if (trackedCwd !== undefined) relinkedTargets.push(trackedCwd);
           }
           const relinkPrograms =
@@ -3608,6 +3788,9 @@ async function evaluateCommandWithCwd(
           // be named like a relink program (`mv <outside> copy`), and the
           // destination is exactly the path a later containment proof
           // checks.
+          // ラッパーや先頭の代入（`env ln …`、`X=1 ln …`）があると付け替えプログラムは run[0] に来ないので、
+          // run 全体から探す — ただし飛ばすのは「そのトークンだけ」: 付け替え先自体が付け替えプログラムと
+          // 同じ名前（`mv <外> copy`）でありうるし、その付け替え先こそが後の包含証明で検査されるパスだから。
           const relinkProgramIndex = run.findIndex(
             (t) =>
               !t.redirect &&
@@ -3622,6 +3805,8 @@ async function evaluateCommandWithCwd(
               // `/E`, `/MIR` — Windows program switches are never paths on
               // the windows-native lanes. The Git-Bash lane keeps `/…`
               // operands: there they are POSIX paths.
+              // `/E`、`/MIR` — Windows ネイティブのレーンでは Windows プログラムのスイッチは決してパスではない。
+              // Git Bash レーンでは `/…` のオペランドを残す: そこでは POSIX パスだから。
               if (windowsNative && operand.text.startsWith('/')) continue;
               if (operand.dynamic || trackedCwd === undefined) {
                 scope.relink.gitDir = true;
@@ -3637,6 +3822,7 @@ async function evaluateCommandWithCwd(
             if (allExport) {
               // `set -a` turned this shell-local assignment into an exported
               // one straight away.
+              // `set -a` により、このシェルローカル代入はただちにエクスポートされたものになった。
               exported.relocations.push(...analysis.state.relocations);
               if (analysis.state.unresolved) exported.unresolved = true;
             } else {
@@ -3654,6 +3840,7 @@ async function evaluateCommandWithCwd(
                 }
                 // `X+=…` appends: keep the accumulated value so a later `$X`
                 // expands to what the shell would run.
+                // `X+=…` は追記: 蓄積した値を保持し、後の `$X` がシェルの実行するものへ展開されるようにする。
                 shellLocals.set(key, {
                   text:
                     previous.text +
@@ -3674,6 +3861,8 @@ async function evaluateCommandWithCwd(
           break;
         }
         default: {
+          // 【補足】網羅性チェック（exhaustiveness check）。RunAnalysis に新しい kind を追加して case を
+          // 書き忘れると、analysis が never 型にならずコンパイルエラーになる。
           const exhaustive: never = analysis;
           void exhaustive;
           break;
@@ -3683,6 +3872,8 @@ async function evaluateCommandWithCwd(
     // The tokenizer's closing depth is authoritative for what this segment
     // did with parentheses: `(cd <outside>)` opens and closes within it, so
     // the subshell's cwd must not survive into the next segment.
+    // このセグメントが括弧で何をしたかについては、トークナイザーの終了時の深さが正となる: `(cd <外>)` は
+    // その中で開いて閉じるので、サブシェルの cwd が次のセグメントに残ってはならない。
     while (tokenized!.endDepth < subshellDepth) {
       restoreShellState(subshellCwds.pop());
       subshellDepth--;
@@ -3693,9 +3884,14 @@ async function evaluateCommandWithCwd(
     }
     // Both sides of a pipe run in their own subshell, so whatever this
     // segment did to the shell's directory dies with it.
+    // パイプの両側はそれぞれ独自のサブシェルで実行されるので、このセグメントがシェルのディレクトリに
+    // 対して行ったことはそこで消える。
     if (pipeComponent) {
       // A subshell keeps nothing: its cwd, option state, definitions,
       // exports and variables all die with it.
+      // サブシェルは何も残さない: cwd、オプション状態、定義、export、変数はすべてそこで消える。
+      // 【補足】Map/Set は参照共有されている（scope 経由で親や eval と共有）ため、新しいオブジェクトに
+      // 差し替えるのではなく clear() してから中身を戻している。
       trackedCwd = cwdBeforeSegment;
       allExport = allExportBefore;
       definedBodies.clear();
@@ -3721,6 +3917,15 @@ async function evaluateCommandWithCwd(
   };
 }
 
+// 【補足】組み込みガードの入口。1 回のツール呼び出しについて許可/拒否を返す。
+// 手順:
+//   1. シェル実行系ツール（run_shell_command / monitor）以外、command が文字列でない、SSH ワークスペース
+//      の場合は対象外として許可
+//   2. セッションの作業ディレクトリと、子（サブエージェント）が報告する実行ディレクトリ（invocationCwd）
+//      から、包含判定の境界 canonicalEffectiveCwd を確定する（検証できなければ拒否）
+//   3. 通常の権限確認を通過済みで境界がセッション自身なら許可（二重チェック不要）
+//   4. モデル指定の `directory` 引数が境界内か確認し、evaluateCommandWithCwd() でコマンド全体を評価
+// createDaemonToolGuard() から呼ばれる。
 async function evaluateBuiltInGuard(
   request: TrustedDaemonToolGuardRequest,
 ): Promise<ExternalToolGuardPrepareResult> {
@@ -3729,6 +3934,8 @@ async function evaluateBuiltInGuard(
   if (typeof command !== 'string') return { allowed: true };
   // SSH tools execute against a different filesystem. The trusted anchor
   // identifies that runtime; the local worktree boundary cannot validate it.
+  // SSH ツールは別のファイルシステムに対して実行される。信頼できるアンカー（effectiveCwd）がその実行環境を
+  // 識別するが、ローカルの worktree 境界ではそれを検証できない。
   if (readSshWorkspace(request.effectiveCwd)) return { allowed: true };
 
   const sessionCwd = await realpathNearestExistingAsync(request.effectiveCwd);
@@ -3743,6 +3950,15 @@ async function evaluateBuiltInGuard(
   // Anywhere else the scope cannot be established and the call fails closed —
   // and the accepted directory becomes the boundary, so an isolated sub-agent
   // is contained to its own worktree rather than to its parent's checkout.
+  //
+  // 日本語
+  // worktree に固定されたサブエージェント（`working_dir`、または子の Config の cwd 系を付け替える
+  // `isolation`）は、親セッションの ID を報告しながらそこで実行されるので、セッション自身のディレクトリは
+  // コマンドが実行される場所ではない。子はそのディレクトリを報告するが、それは信頼できないので、デーモンが
+  // 自身の持つ状態から検証できる場所でのみ受け入れる: セッションの実効作業ディレクトリの内側か、まさに
+  // このセッションが所有する worktree ツリー（`GitWorktreeService.getWorktreesDir(sessionId)`）の内側。
+  // それ以外ではスコープを確立できず fail closed になる — そして受け入れたディレクトリが境界になるので、
+  // 隔離されたサブエージェントは親のチェックアウトではなく自身の worktree に閉じ込められる。
   let canonicalEffectiveCwd = sessionCwd;
   const reportedCwd = request.invocationCwd;
   if (typeof reportedCwd === 'string' && reportedCwd.length > 0) {
@@ -3755,6 +3971,11 @@ async function evaluateBuiltInGuard(
       // worktree, and containing it there is what stops one sub-agent from
       // reaching into a sibling's. An ordinary subdirectory resolves to the
       // session's own repository and changes nothing.
+      // `isolation: 'worktree'` 付きの `AgentTool` は `<projectRoot>/.qwen/worktrees/` 配下に worktree を
+      // 用意し、それはセッションの内側にある — したがって「内側にある」だけでは境界をそのままにしておく理由に
+      // ならない。報告されたディレクトリがそれ自体チェックアウトのルートであれば、それはサブエージェントの
+      // worktree であり、そこに閉じ込めることで、あるサブエージェントが兄弟の worktree に手を出すのを防ぐ。
+      // 普通のサブディレクトリはセッション自身のリポジトリに解決され、何も変わらない。
       if (canonicalReported !== sessionCwd) {
         let discovered: string | undefined;
         try {
@@ -3797,6 +4018,11 @@ async function evaluateBuiltInGuard(
   // that flow, and for a sub-agent pinned to its own worktree — the boundary
   // established above is what keeps it out of its siblings and the parent
   // checkout, and nothing in the permission flow re-establishes it.
+  // 通常のツール権限確認がすでにこの呼び出しを許可しているので、セッション自身のディレクトリには
+  // 2 回目の包含チェックは不要: 許可した者はコマンドを見ている。その流れを通らない投機的な（speculative）
+  // 呼び出しと、自身の worktree に固定されたサブエージェントのためにはフォールバックのチェックを残す —
+  // 上で確立した境界こそが兄弟や親のチェックアウトからそれを締め出すものであり、権限確認の流れの中に
+  // それを再確立するものは無いから。
   if (
     request.permissionChecked === true &&
     canonicalEffectiveCwd === sessionCwd
@@ -3806,6 +4032,8 @@ async function evaluateBuiltInGuard(
 
   // A model-supplied `directory` becomes the containment basis, so it must
   // itself stay inside the effective working directory before it is trusted.
+  // モデルが指定した `directory` は包含判定の基準になるので、信用する前にそれ自体が実効作業ディレクトリの
+  // 内側に留まっていなければならない。
   let startDirectory = canonicalEffectiveCwd;
   const startDirectoryValue = request.arguments['directory'];
   if (typeof startDirectoryValue === 'string') {
@@ -3831,6 +4059,14 @@ async function evaluateBuiltInGuard(
   return denial ?? { allowed: true };
 }
 
+// 【補足】このファイルの公開エントリポイント。デーモン（run-qwen-serve.ts）が ACP 子プロセスに渡す
+// ツールガードハンドラを作る。高階関数（関数を返す関数）で、返されたハンドラはツール呼び出しごとに
+// 呼ばれる。判定順序:
+//   1. effectiveCwd が無ければ例外（デーモンが信頼できる文脈を付与していない = 呼び出し経路の誤り）
+//   2. 組み込みガード（evaluateBuiltInGuard）で拒否されれば即拒否。外部ガードが無ければその結果を返す
+//   3. promptId が無い（プロンプトに紐付かない）呼び出しは外部プロバイダーに問い合わせられないので拒否
+//   4. 入れ子・委譲エージェント系ツールは外部ガード v1 非対応のため拒否
+//   5. それ以外は外部ガード（externalGuard）の判定に委ねる
 export function createDaemonToolGuard(
   externalGuard?: ExternalToolGuardHandler,
 ): ExternalToolGuardHandler {
@@ -3844,6 +4080,8 @@ export function createDaemonToolGuard(
     if (trusted.promptId === undefined) {
       // Context-less shell checks carry only the built-in policy; the
       // external provider is contracted to a live prompt.
+      // 文脈の無いシェルチェックには組み込みポリシーだけが適用される。外部プロバイダーは稼働中の
+      // プロンプトに対してのみ契約されている。
       return { allowed: false, reason: PROMPTLESS_PROVIDER_DENIAL };
     }
     if (EXTERNAL_GUARD_UNSUPPORTED_TOOLS.has(request.toolName)) {

@@ -54,7 +54,8 @@ export interface ManagedSessionCommitReceipt {
 }
 
 // 【補足】アクティベーション（あるワーカーがこのセッションに書き込む権利を持つ期間＝リース）の状態。
-// epoch は所有者が替わるたびに増える世代番号で、古い所有者の書き込みを弾くフェンシングに使う。
+// epoch は新しいアクティベーションごとに 1 ずつ増える世代番号（managed-session-authority.ts で
+// 直前の epoch + 1 を要求）で、古い所有者の書き込みを弾くフェンシングに使う。
 export interface ManagedSessionActivationState {
   readonly activationId: string;
   readonly epoch: number;

@@ -4,6 +4,11 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: /model コマンドで開く「モデル選択ダイアログ」の開閉状態と表示モードを管理するフック。
+// 同じダイアログを用途別のモードで開ける: 通常（メインモデル）のほか、fast（軽量タスク用）、advisor、voice（音声）、
+// vision（画像理解）、compaction（履歴圧縮用）、image（画像生成）用のモデル選択。
+// persistScope は選択結果の保存先（'workspace' = プロジェクト設定、'user' = ユーザー設定）。
+// 主な呼び出し元: ui/AppContainer.tsx（スラッシュコマンドの dialog アクションから openModelDialog が呼ばれる）。
 import { useState, useCallback } from 'react';
 
 type ModelDialogPersistScope = 'workspace' | 'user';
@@ -57,6 +62,10 @@ export const useModelCommand = (): UseModelCommandReturn => {
       const compactionModelMode = options?.compactionModelMode ?? false;
       const imageModelMode = options?.imageModelMode ?? false;
       // Modes are mutually exclusive; a specialized mode suppresses fast mode.
+      // 各モードは互いに排他的であり、専用モードが指定されると fast モードは抑制される。
+      // 【補足】呼び出し側は通常 1 つのモードだけを指定する想定。image は常に指定どおりになり、他の専用モードは
+      // 自分以外の専用モードが指定されていると false にされる（例: advisor と compaction を同時に指定すると
+      // 互いに打ち消し合って両方 false になる）。fast はいずれかの専用モードが指定されると false。
       setIsFastModelMode(
         voiceModelMode ||
           visionModelMode ||

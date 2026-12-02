@@ -4,6 +4,16 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: マネージドセッション（Managed Session）のジャーナルとリソースを、
+// ローカルファイルではなくリモートの HTTP ストア（コントロールプレーン / ブローカー）に保存する
+// クライアント実装。ローカル版は local-jsonl-managed-session-journal-store.ts。
+// - createHttpManagedSessionStores(): ジャーナルストア・リソースストア・ツール結果ストア・
+//   ライフサイクル認可・自動化（/loop）・メモリ等の操作を 1 つのオブジェクトにまとめて返す。
+//   主な呼び出し元は packages/cli/src/serve/hosted-harness-session/session-open.ts。
+// - readOnlyManagedSessionSnapshot(): HTTP ストアを開かずに、インラインで渡されたスナップショットを
+//   検証して読み取る。呼び出し元は original-receipt-checkpoint.ts。
+// - 書き込みは「ライター・リース（writer lease）」を取得した 1 プロセスだけが行える単一ライター方式で、
+//   トランザクション単位のコミットと、ダイジェスト（SHA-256）による整合性検証を徹底している。
 import {
   MANAGED_TOOL_MEASUREMENTS_KIND,
   parseManagedToolMeasurementEvidence,
@@ -91,6 +101,8 @@ import {
   type ManagedSessionWakeStamp,
 } from './managed-session-storage.js';
 
+// 【補足】HTTP ストアとの通信契約（ヘッダー名・サイズ上限・リース期間の範囲）。
+// `as const` で全プロパティを readonly のリテラル型にしている（Java の static final 定数群に近い）。
 export const HTTP_MANAGED_SESSION_STORE_CONTRACT = {
   tenantHeader: 'X-Qwen-Tenant-Id',
   writerTokenHeader: 'X-Qwen-Managed-Writer-Token',
@@ -105,6 +117,8 @@ export const HTTP_MANAGED_SESSION_STORE_CONTRACT = {
 const MAX_ATTACHMENT_INPUT_BYTES = 8 * 1024 * 1024;
 const MAX_NATIVE_SNAPSHOT_PAGE_BYTES = 16 * 1024 * 1024;
 
+// 【補足】リソース種別（kind）ごとに、1 リクエストにインラインで載せられる最大バイト数を返す。
+// チェックポイントや添付入力などは既定値（64 KiB）より大きい上限を持つ。
 export function managedSessionInlineResourceBytes(kind: string): number {
   if (kind === 'managed-checkpoint')
     return MANAGED_SESSION_LIMITS.maxEventBytes;
@@ -123,6 +137,9 @@ const debugLogger = createDebugLogger('MANAGED_SESSION_STORE');
 
 // WHATWG URL normalizes IPv4 literals (127.1 → 127.0.0.1) and keeps IPv6
 // brackets; a 127.-prefixed DNS name (127.example.com) is not an IPv4 literal.
+// WHATWG URL は IPv4 リテラルを正規化し（127.1 → 127.0.0.1）、IPv6 の角括弧は残す。
+// 127. で始まる DNS 名（127.example.com）は IPv4 リテラルではない点に注意。
+// 【補足】ループバック宛てなら平文 http:// を許可するための判定（allowInsecureHttp 参照）。
 function isLoopbackHostname(hostname: string): boolean {
   const lower = hostname.toLowerCase();
   return (
@@ -133,6 +150,8 @@ function isLoopbackHostname(hostname: string): boolean {
   );
 }
 
+// 【補足】createHttpManagedSessionStores() の設定。baseUrl はストアの URL、sessionKey は対象セッション、
+// writerId はこのライターの識別子。fetchFn はテスト時にモックの fetch を差し込むための口。
 export interface HttpManagedSessionStoreOptions {
   readonly baseUrl: string;
   readonly sessionKey: ManagedSessionKey;
@@ -140,12 +159,16 @@ export interface HttpManagedSessionStoreOptions {
   readonly leaseDurationMs?: number;
   readonly requestTimeoutMs?: number;
   readonly fetchFn?: typeof fetch;
-  /** Test and controlled-recovery hook. Normal callers generate a fresh token. */
+  /** Test and controlled-recovery hook. Normal callers generate a fresh token. （テストおよび制御された復旧用のフック。通常の呼び出し元は新しいトークンを生成する） */
   readonly writerToken?: string;
   /**
    * Opt-in for plaintext http:// broker URLs on non-loopback hosts. Writer
    * tokens cross the wire unencrypted on such URLs, so they are refused
    * without this flag.
+   *
+   * 日本語
+   * ループバック以外のホストで平文 http:// のブローカー URL を使うためのオプトイン。
+   * その場合ライタートークンが暗号化されずに送信されるため、このフラグが無ければ拒否される。
    */
   readonly allowInsecureHttp?: boolean;
 }
@@ -190,6 +213,11 @@ export interface ManagedMemoryQuery {
 /**
  * Committed event envelopes of one Harness-owned Turn, in journal order,
  * covering `(afterSequence, throughSequence]`.
+ *
+ * 日本語
+ * ハーネス（Harness）が所有する 1 ターン（Turn）の、コミット済みイベントエンベロープ。
+ * ジャーナル順に並び、シーケンス範囲 `(afterSequence, throughSequence]`（左開・右閉）を覆う。
+ * 【補足】ingestEvents() でコントロールプレーンへ送る（push する）リクエスト本体。
  */
 export interface ManagedEventIngestRequest {
   readonly eventEpoch: string;
@@ -204,23 +232,26 @@ export interface ManagedEventIngestRequest {
 export interface ManagedEventIngestReceipt {
   readonly cursor: number;
   readonly leaseRenewAfterMillis: number;
-  /** The request recorded the Turn's terminal event. */
+  /** The request recorded the Turn's terminal event. （このリクエストでターンの終端イベントが記録されたか） */
   readonly terminal: boolean;
 }
 
+// 【補足】createHttpManagedSessionStores() が返すファサード（窓口）。supports*() 系は
+// コントロールプレーンがどの機能に対応しているか（サーバーの機能ネゴシエーション結果）を返し、
+// 残りは内部の ManagedSessionStoreHttpClient へ処理を委譲する。
 export interface HttpManagedSessionStores {
   supportsModelDiagnostics(): boolean;
   supportsExecutionDiagnostics(): boolean;
-  /** Whether the control plane delivers a suspended Session's wake inputs. */
+  /** Whether the control plane delivers a suspended Session's wake inputs. （サスペンド中セッションの起床入力をコントロールプレーンが配送するか） */
   supportsWakeDispatch(): boolean;
-  /** Whether this control plane lets a background Session suspend behind the pull. */
+  /** Whether this control plane lets a background Session suspend behind the pull. （バックグラウンドのセッションがプル待ちの裏でサスペンドすることを許すか） */
   supportsRuntimeObservation(): boolean;
   supportsActionParking(): boolean;
-  /** Whether a park certificate may share its seal with a background hold. */
+  /** Whether a park certificate may share its seal with a background hold. （パーク証明書がバックグラウンド保持とシールを共有してよいか） */
   supportsBackgroundActionParking(): boolean;
-  /** Whether a wake-started Turn's approval wait may park. */
+  /** Whether a wake-started Turn's approval wait may park. （起床で開始したターンの承認待ちをパークしてよいか） */
   supportsWakeActionParking(): boolean;
-  /** Whether a clean wake-sealed suspension may release its placement. */
+  /** Whether a clean wake-sealed suspension may release its placement. （正常に起床シールされたサスペンドが配置（placement）を解放してよいか） */
   supportsSuspensionPlacementRelease(): boolean;
   readonly journalStore: ManagedSessionJournalStore;
   readonly resourceStore: ManagedSessionResourceStore;
@@ -242,6 +273,13 @@ export interface HttpManagedSessionStores {
    * successor generation fences the old writer, while the same client must
    * still be able to reconcile that seal — `stopLocal()` refuses those
    * requests too. An on-demand renewal for a commit still runs.
+   *
+   * 日本語
+   * クライアントをフェンス（無効化）せずに、ライターリースの更新タイマーだけを止める。
+   * シールを確認できなかったサスペンドでは、リースを失効させて後継世代に旧ライターを
+   * フェンスさせる必要がある一方、同じクライアントはそのシールの照合（reconcile）を続けられなければならない。
+   * `stopLocal()` はそうしたリクエストも拒否してしまうため、こちらを使う。
+   * コミットのためのオンデマンドな更新は引き続き実行される。
    */
   stopWriterRenewal(): void;
   quiesceOwnership(placement: HostedHarnessPlacement): Promise<void>;
@@ -252,6 +290,10 @@ export interface HttpManagedSessionStores {
    * Pushes a Turn's committed envelopes. After a clean seal only the park
    * marker may follow, on the sealed incarnation and before the placement
    * release.
+   *
+   * 日本語
+   * ターンのコミット済みエンベロープを送信する。正常にシールした後に続けてよいのは
+   * パークマーカーだけで、それもシール済みのインカネーション上かつ配置解放の前に限られる。
    */
   ingestEvents(
     request: ManagedEventIngestRequest,
@@ -306,10 +348,13 @@ export class ManagedSessionStoreHttpError extends ManagedSessionRecordError {
     message: string,
     readonly contentionExhausted?: boolean,
     // The envelope's other scalar fields, such as the limit a refusal names.
+    // エラーエンベロープのその他のスカラー項目（拒否理由に含まれる上限値など）。
     readonly details?: Readonly<Record<string, string | number | boolean>>,
     // The refusing store route ("POST /writers:renew", "GET /restore", …).
     // The public message is shared across server predicates (review
     // #14522), so the route travels in its own field.
+    // 拒否したストアのルート（"POST /writers:renew" や "GET /restore" など）。
+    // 公開メッセージは複数のサーバー側判定で共通なので（review #14522）、ルートは別フィールドで運ぶ。
     readonly route?: string,
   ) {
     super(message);
@@ -317,15 +362,24 @@ export class ManagedSessionStoreHttpError extends ManagedSessionRecordError {
   }
   // Sanitized writer-vs-store-head pairing captured at the moment of the
   // refusal (review #14522), when the refusal carried that context.
+  // 拒否時点で取得した「ライター側の状態とストアのヘッド」の対応情報（機密を除去済み）。
+  // 拒否がその文脈を含んでいた場合のみ設定される（review #14522）。
   writerRefusalContext?: string;
 }
 
+// 【補足】ストアが HTTP ステータスで応答した場合は ManagedSessionStoreHttpError（status/remoteCode を持つ）、
+// ネットワーク断・応答読み取り失敗など HTTP 応答として届かなかった場合は ManagedSessionStoreTransportError。
+// 後者は「リクエストが届いたか不明」な失敗として isUncertainStoreFailure() で扱われる。
 export class ManagedSessionStoreTransportError extends ManagedSessionRecordError {}
 
 /**
  * The fixed-interval /loop definition the internal `automations:create`
  * route admits (the H6 snake_case wire shape). The Session id is forced to
  * the bound Session by the route, so the tool omits it.
+ *
+ * 日本語
+ * 内部ルート `automations:create` が受け付ける、固定間隔の /loop 定義（H6 の snake_case 形式）。
+ * セッション ID はルート側でバインド済みセッションに強制されるため、ツールからは送らない。
  */
 export interface ManagedAutomationDefinitionInput {
   readonly cron: string;
@@ -340,7 +394,7 @@ export interface ManagedAutomationDefinitionInput {
   readonly gate?: unknown;
 }
 
-/** One H6 definition as the internal routes answer it (PublicAutomation). */
+/** One H6 definition as the internal routes answer it (PublicAutomation). （内部ルートが返す H6 定義 1 件） */
 export interface ManagedPublicAutomation {
   readonly id: string;
   readonly sessionId: string;
@@ -351,19 +405,22 @@ export interface ManagedPublicAutomation {
   readonly enabled: boolean;
 }
 
-/** A create/retire answer: the definition plus the Idempotency-Key replay mark. */
+/** A create/retire answer: the definition plus the Idempotency-Key replay mark. （作成/廃止の応答: 定義と、Idempotency-Key による再送（replay）かどうかの印） */
 export interface ManagedAutomationResult {
   readonly automation: ManagedPublicAutomation;
   readonly replayed: boolean;
 }
 
-/** One page of the bound Session's definitions (PublicList). */
+/** One page of the bound Session's definitions (PublicList). （バインド済みセッションの定義一覧の 1 ページ） */
 export interface ManagedAutomationPage {
   readonly data: readonly ManagedPublicAutomation[];
   readonly hasMore: boolean;
   readonly nextCursor: string | null;
 }
 
+// 【補足】自動化 API の応答 JSON を読む。通信系の失敗（TypeError/DOMException）は TransportError に、
+// JSON 構文エラーは破損（corrupt）エラーに変換する。以下の asPublicAutomation/parseAutomation* は
+// snake_case のワイヤ形式を検証しつつ camelCase の TS オブジェクトへ変換する。
 async function readAutomationJson(response: Response): Promise<unknown> {
   try {
     return (await response.json()) as unknown;
@@ -434,6 +491,12 @@ function parseAutomationPage(
  * Failures that leave the commit's outcome unknown: the request may have
  * reached the store. A retry is safe only against a proved head, which the
  * writer re-establishes after its lease lapses.
+ *
+ * 日本語
+ * コミットの結果が不明になる失敗（リクエストがストアに届いた可能性がある）かを判定する。
+ * 再試行が安全なのは、証明済みのヘッド（head）に対して行う場合だけで、ライターは
+ * リース失効後にそのヘッドを再確立する。
+ * 【補足】429・5xx・通信エラー・タイムアウト/中断（AbortError/TimeoutError）が該当する。
  */
 function isUncertainStoreFailure(error: unknown): boolean {
   return (
@@ -450,6 +513,10 @@ function isUncertainStoreFailure(error: unknown): boolean {
  * True when the Store refused this seal, with a 4xx other than 429, so it
  * did not land. Any other failure, including one raised after a 2xx answer,
  * may have left the head sealed.
+ *
+ * 日本語
+ * ストアがこのシールを 429 以外の 4xx で拒否した（＝シールは反映されていない）場合に true。
+ * それ以外の失敗（2xx 応答の後に発生したものを含む）は、ヘッドがシール済みになっている可能性がある。
  */
 function sealRefused(error: unknown): boolean {
   return (
@@ -464,6 +531,10 @@ function asError(error: unknown): Error {
   return error instanceof Error ? error : new Error(String(error));
 }
 
+// 【補足】HTTP ストア一式を組み立てるファクトリ。リソースストアと HTTP クライアントは相互参照するため、
+// 先にリソースストアを作り、クライアント生成後に bind() で結び付ける（循環依存の解消）。
+// 返すオブジェクトの各メソッドは client の対応メソッドへの薄い委譲（アロー関数で this を束縛）。
+// 呼び出し元: packages/cli/src/serve/hosted-harness-session/session-open.ts
 export function createHttpManagedSessionStores(
   options: HttpManagedSessionStoreOptions,
 ): HttpManagedSessionStores {
@@ -526,7 +597,14 @@ export function createHttpManagedSessionStores(
   };
 }
 
-/** Fixed inline observation; never opens the HTTP store or acquires a writer. */
+/** Fixed inline observation; never opens the HTTP store or acquires a writer. （固定されたインラインの観測。HTTP ストアを開くこともライターを取得することもない） */
+// 【補足】処理の流れ:
+//   1. フォーマット・セッションキー・ヘッド（head）を検証する。
+//   2. トランザクションを revision 順に 1 件ずつ復号し、バイト長と SHA-256 を照合しつつ記述子を作る。
+//   3. 全トランザクションを連結してジャーナルとしてスキャンし、ヘッドの値と一致するか確認する。
+//   4. 同梱リソースのバイトを検証し、参照グラフを辿って欠落・不整合が無いか確認する。
+//   5. 最終的に、参照されていないリソースが含まれていないこと（完全な列挙）まで確認する。
+// 呼び出し元: original-receipt-checkpoint.ts
 export function readOnlyManagedSessionSnapshot(value: unknown) {
   const snapshot = asRecord(value, 'snapshot');
   if (snapshot['format'] !== 'qwen-csi-receipt-checkpoint-snapshot/1') {
@@ -676,6 +754,15 @@ export function readOnlyManagedSessionSnapshot(value: unknown) {
       // closure edge shipped recorded the bundle but never its contributions
       // child (nor the manifest's parts), so an absent one degrades instead of
       // condemning the whole snapshot (R3-1 / R7-1).
+      //
+      // 日本語
+      // クロージャ辺（closure edge）の導入前にコミットされたマニフェストは、セッションが一度も
+      // ステージしていないページエンベロープを指していることがある。そうしたスナップショットを
+      // 検査可能なままにするため、宙ぶらりんのページ参照は登録せずに走査から外す。登録すると、
+      // まさに読めるようにしたいスナップショットで下の列挙チェックが発火してしまう（#13930 R1-43）。
+      // 拡張クロージャのレガシー種別にも同じ後方互換を適用する: その辺の導入前にコミットされた
+      // スナップショットは、バンドルは記録しても contributions 子リソース（やマニフェストの各パート）を
+      // 記録していないので、欠けていてもスナップショット全体を不正とはせず縮退扱いにする（R3-1 / R7-1）。
       if (
         ref.kind === MANAGED_TOOL_RESULT_KINDS.page ||
         LEGACY_EXTENSION_CLOSURE_KINDS.has(ref.kind)
@@ -687,6 +774,8 @@ export function readOnlyManagedSessionSnapshot(value: unknown) {
       // A pre-fix config_install edge may name a child that a later
       // transaction committed. Ignore the stale edge; the child's own
       // reference still registers it.
+      // 修正前の config_install 辺は、後のトランザクションでコミットされた子を指していることがある。
+      // この古い辺は無視する。子自身の参照によって登録は行われる。
       if (LEGACY_EXTENSION_CLOSURE_KINDS.has(ref.kind)) {
         requireSameRef(stored.ref, ref);
         continue;
@@ -712,6 +801,8 @@ export function readOnlyManagedSessionSnapshot(value: unknown) {
       throw corrupt('snapshot resource reference revisions conflict.');
     }
   }
+  // 【補足】検査専用なので、書き込み系メソッドはすべて例外を投げる関数に差し替えた
+  // 読み取り専用のジャーナルハンドル／リソースストアを返す。
   const rejectWrite = async (): Promise<never> => {
     throw corrupt('snapshot inspection cannot write.');
   };
@@ -726,6 +817,7 @@ export function readOnlyManagedSessionSnapshot(value: unknown) {
     blockRecovery: rejectWrite,
     seal: rejectWrite,
     // A snapshot-inspection handle has no open writer; nothing can append.
+    // スナップショット検査用ハンドルには開いたライターが無いので、何も追記できない。
     writerSealed: true,
     abort: rejectWrite,
   };
@@ -741,6 +833,9 @@ export function readOnlyManagedSessionSnapshot(value: unknown) {
   return { sessionKey, head, transactions, journal, resources: resourceStore };
 }
 
+// 【補足】ManagedSessionJournalStore の HTTP 実装。open() でライターリースを取得し、
+// 以後は同じハンドルを返す（1 ストア 1 ハンドル）。opening に進行中の Promise を保持し、
+// 並行して open() が呼ばれても acquireWriter() が二重に走らないようにしている。
 class HttpManagedSessionJournalStore implements ManagedSessionJournalStore {
   private handle: ManagedSessionJournalHandle | undefined;
   private opening: Promise<ManagedSessionJournalHandle> | undefined;
@@ -772,6 +867,9 @@ class HttpManagedSessionJournalStore implements ManagedSessionJournalStore {
   }
 }
 
+// 【補足】ジャーナルハンドルの HTTP 実装。読み取り・追記・シール等をクライアントへ委譲する。
+// 追記失敗時、コミット拒否や結果未確定（Unsettled）以外の致命的エラーならリース更新を止め、
+// このライターが使えなくなったリースを延命し続けないようにする。
 class HttpManagedSessionJournalHandle implements ManagedSessionJournalHandle {
   readonly sessionKey: ManagedSessionKey;
 
@@ -816,10 +914,15 @@ class HttpManagedSessionJournalHandle implements ManagedSessionJournalHandle {
       // malformed head) fences the log exactly like a failed append, so the
       // keepalive must stop instead of extending a lease this writer can no
       // longer use. An unsettled answer stays recoverable.
+      // 恒久的な確定失敗（別ライターがその位置を所有している、ヘッドが不正など）は、追記失敗と
+      // 同様にログをフェンスする。よってこのライターがもう使えないリースを延長しないよう、
+      // キープアライブを止める必要がある。未確定（unsettled）の応答なら回復可能なままとする。
       if (!(error instanceof ManagedSessionAppendUnsettledError)) {
         this.client.stopWriterRenewal();
         // A settlement may have acquired a fresh lease just before proving
         // the fence. Seal it so the takeover it asks for can start.
+        // 確定処理がフェンスを証明する直前に新しいリースを取得している可能性がある。
+        // 要求された引き継ぎ（takeover）を開始できるよう、それをシールする。
         await this.client.seal().catch(() => undefined);
       }
       throw error;
@@ -863,6 +966,10 @@ const EXTENSION_RECORD_KINDS = new Set(
 // record named. The inspection, native-page and commit walks degrade an absent
 // or later-committed one instead of condemning the snapshot. One constant so
 // the walks cannot drift (R7-1).
+// クロージャ辺の導入前のスナップショットが、ステージせずに名前だけ挙げている可能性のあるリソース種別:
+// 拡張の contribution 子リソースと、修正前の config_install レコードが挙げていた子リソース。
+// 検査・ネイティブページ・コミットの各走査は、これらが欠けている/後でコミットされている場合に
+// スナップショットを不正とせず縮退扱いにする。走査間で食い違わないよう定数を 1 つにまとめている（R7-1）。
 const LEGACY_EXTENSION_CLOSURE_KINDS = new Set([
   'managed-extension-contributions',
   'managed-extension-contributions-part',
@@ -872,6 +979,9 @@ const LEGACY_EXTENSION_CLOSURE_KINDS = new Set([
   'managed-extension-enable-ack',
 ]);
 
+// 【補足】リソースストアの HTTP 実装。publish() されたリソースはすぐには送信せず staged（ステージ領域）に
+// 保持し、次のトランザクションのコミット時に commitResources() でまとめて送る。
+// インライン上限を超える大きなリソースだけは externalizeResource() で先に外部ストレージ（OSS）へ送る。
 class HttpManagedSessionResourceStore implements ManagedSessionResourceStore {
   private readonly staged = new Map<
     string,
@@ -933,6 +1043,8 @@ class HttpManagedSessionResourceStore implements ManagedSessionResourceStore {
   // Existence probe for the commit-side closure walk: a staged resource is
   // present; a persisted one is present unless the store answers 404. Any other
   // failure stays fatal (R6-1).
+  // コミット側のクロージャ走査で使う存在確認: ステージ済みなら存在する。永続化済みのものは
+  // ストアが 404 を返さない限り存在するとみなす。それ以外の失敗は致命的エラーのまま（R6-1）。
   private async has(ref: ManagedSessionDurableRef): Promise<boolean> {
     if (this.staged.has(ref.resourceId)) return true;
     try {
@@ -945,6 +1057,9 @@ class HttpManagedSessionResourceStore implements ManagedSessionResourceStore {
     }
   }
 
+  // 【補足】トランザクションが参照するリソースの推移的閉包（closure）を求め、コミット要求に載せる
+  // リソース一覧を作る。ステージ済みでインラインのものは bytesBase64 を同梱し、既に永続化済み・
+  // 外部化済みのものはメタデータ（ID・種別・長さ・ダイジェスト）だけを送る。
   async commitResources(
     refs: readonly ManagedSessionDurableRef[],
   ): Promise<CommitResource[]> {
@@ -977,6 +1092,8 @@ class HttpManagedSessionResourceStore implements ManagedSessionResourceStore {
         for (const child of children) {
           // A re-staged legacy bundle may name a contributions child (or part)
           // that was never uploaded; degrade it like the persisted arm (R7-1).
+          // 再ステージされたレガシーバンドルは、一度もアップロードされていない contributions 子（やパート）を
+          // 指していることがある。永続化側の分岐と同様に縮退扱いにする（R7-1）。
           if (
             LEGACY_EXTENSION_CLOSURE_KINDS.has(child.kind) &&
             !(await this.has(child))
@@ -996,6 +1113,9 @@ class HttpManagedSessionResourceStore implements ManagedSessionResourceStore {
           // never staged — the commit-side counterpart of the read-side
           // tolerance (R6-1 / R7-1). Drop only an absent one from the closure;
           // a present or conflicting one stays fatal.
+          // レガシーバンドルは、一度もステージされていない contributions 子（やパート）を指していることがある。
+          // これは読み取り側の許容（R6-1 / R7-1）に対応するコミット側の処理。クロージャから外すのは
+          // 存在しないものだけで、存在する・矛盾するものは致命的エラーのまま。
           if (
             LEGACY_EXTENSION_CLOSURE_KINDS.has(nested.kind) &&
             !(await this.has(nested))
@@ -1030,6 +1150,8 @@ class HttpManagedSessionResourceStore implements ManagedSessionResourceStore {
   }
 }
 
+// 【補足】ライター取得（/writers:acquire 等）でストアから与えられる許可内容。機能フラグ群（supports*() の元）、
+// ライター世代（writerGeneration）、リース期限、取得時点のジャーナルのヘッド情報を持つ。
 interface WriterGrant {
   readonly activationLeaseRenewal: boolean;
   readonly wakeDispatch: boolean;
@@ -1047,6 +1169,8 @@ interface WriterGrant {
   readonly activationEpoch: number;
 }
 
+// 【補足】復元（GET /restore 等）で得るストア側ジャーナルの「ヘッド」（最新の確定状態の要約）。
+// journalRevision はトランザクション数、committedSequence はコミット済みイベントの通番。
 interface RestoreHead {
   readonly activationLease?: ManagedSessionActivationLease;
   readonly state: string;
@@ -1081,6 +1205,8 @@ interface CommitResource {
   readonly bytesBase64?: string;
 }
 
+// 【補足】1 トランザクション（JSONL レコード群）の要約。describeTransaction() がレコードから算出し、
+// コミット要求に添付したり、ストアに保存済みのトランザクションとの一致確認に使ったりする。
 interface TransactionDescriptor {
   readonly transactionId: string;
   readonly operation: string;
@@ -1097,6 +1223,12 @@ interface TransactionDescriptor {
   readonly refs: ManagedSessionDurableRef[];
 }
 
+// 【補足】HTTP ストアとの通信を一手に担う中核クラス（このファイルの大部分）。主な責務:
+//   - ライターリースの取得・更新（タイマーによるキープアライブ）・シール（引き渡し）
+//   - ジャーナルの読み取り（restore + トランザクション列挙）とトランザクション追記（commit）
+//   - 結果不明のコミット（pendingAppend）の確定（settleAppend）
+//   - リソースの読み書き、ライフサイクル/実行の認可、自動化・メモリ等の内部 API 呼び出し
+// 状態（grant, sealed, locallyStopped 等）を多く持つので、各メソッドは先に状態を確認してから通信する。
 class ManagedSessionStoreHttpClient {
   supportsExecutionDiagnostics(): boolean {
     return true;
@@ -1146,6 +1278,11 @@ class ManagedSessionStoreHttpClient {
    * The re-acquisition a lapsed lease started. Seal and local stop await it
    * so they never read the grant-less window as "never held a writer", and a
    * late grant is sealed instead of adopted by a closed client.
+   *
+   * 日本語
+   * 失効したリースが開始した再取得処理。シールやローカル停止はこれを待つので、許可（grant）が
+   * 無い隙間を「ライターを一度も持っていない」と誤読しない。また遅れて届いた許可は、
+   * 閉じたクライアントが採用するのではなくシールされる。
    */
   private acquirePromise: Promise<void> | undefined;
   private renewingAuthority?: ManagedSessionLifecycleAuthority;
@@ -1159,12 +1296,16 @@ class ManagedSessionStoreHttpClient {
     preparedCommitSha256: string;
   };
   private sealed = false;
-  /** Settles once every seal started so far has answered. */
+  /** Settles once every seal started so far has answered. （これまでに開始したシールがすべて応答したら確定する Promise） */
   private sealsAnswered?: Promise<void>;
   /**
    * The last failure of a seal that may have landed; acquireWriter refuses
    * while it is set. A writer-conflict refusal clears it, and once a seal
    * succeeds `sealed` refuses first.
+   *
+   * 日本語
+   * 反映された可能性があるシールの直近の失敗。これが設定されている間 acquireWriter は拒否する。
+   * ライター競合による拒否でクリアされ、シールが成功した後は `sealed` が先に拒否する。
    */
   private uncertainSeal?: Error;
   private locallyStopped = false;
@@ -1174,6 +1315,11 @@ class ManagedSessionStoreHttpClient {
    * and the revision it was submitted against are kept so the next attempt
    * can ask the durable head whether it landed instead of assuming the log is
    * dead; a lapsed writer lease is re-acquirable, so the answer is knowable.
+   *
+   * 日本語
+   * ストアで結果を観測できなかったコミット。そのレコードダイジェストと、送信時の基準 revision を
+   * 保持しておき、次の試行で「ログが死んだ」と決めつけずに、永続化されたヘッドへ反映済みかを問い合わせる。
+   * 失効したライターリースは再取得できるので、答えは知り得る。
    */
   private pendingAppend:
     | {
@@ -1192,6 +1338,9 @@ class ManagedSessionStoreHttpClient {
     this.lifecycleAuthority = authority;
   }
 
+  // 【補足】通常の実行（ツール実行・設定変更など）をコントロールプレーンに認可してもらう。
+  // 拒否された場合は this.json() が ManagedSessionStoreHttpError を投げ、呼び出し元の処理が中断される。
+  // `configuration:${string}` はテンプレートリテラル型で、"configuration:" で始まる任意の文字列を表す。
   async authorizeOrdinary(
     kind?: 'legacy-close' | `configuration:${string}`,
   ): Promise<void> {
@@ -1204,6 +1353,8 @@ class ManagedSessionStoreHttpClient {
     });
   }
 
+  // 【補足】コントロールプレーンのキューに溜まったユーザーメッセージ（最大 32 件）を、指定プロンプト用に
+  // 取得（claim）する。ルート未対応（404 not_found）の古いサーバーなら空配列を返して互換を保つ。
   async claimUserMessages(
     promptId: string,
     initialOnly?: boolean,
@@ -1247,6 +1398,9 @@ class ManagedSessionStoreHttpClient {
     });
   }
 
+  // 【補足】メモリ（記憶）機能の問い合わせ。応答はストリーム（ReadableStream）をチャンク単位で読み、
+  // 64 KiB を超えたら読み取りを中止（cancel）して破損エラーにする（巨大応答によるメモリ圧迫を防ぐ）。
+  // タイムアウトは通常より短い最大 6 秒。
   async memory(query: ManagedMemoryQuery): Promise<unknown> {
     await this.assertWritable();
     return this.withRetry(false, 'POST', '/memory:query', async (timeoutMs) => {
@@ -1297,6 +1451,12 @@ class ManagedSessionStoreHttpClient {
    * re-drive meets the claim or the replay rather than minting a second
    * definition. A transport fault is not retried here — the tool execution
    * stays pending and its re-drive reuses the key (design decision 9).
+   *
+   * 日本語
+   * 固定間隔の /loop: このセッションにバインドされた H6 定義を作成する。
+   * Idempotency-Key（冪等性キー）はツール実行の識別子から導出されるので、再実行しても
+   * 既存の claim か replay に当たり、2 つ目の定義が作られることはない。通信障害はここでは
+   * 再試行しない — ツール実行は保留のまま残り、その再実行が同じキーを再利用する（設計判断 9）。
    */
   async automationsCreate(
     definition: ManagedAutomationDefinitionInput,
@@ -1329,7 +1489,7 @@ class ManagedSessionStoreHttpClient {
     );
   }
 
-  /** One page of the bound Session's definitions (ungated, Session-scoped). */
+  /** One page of the bound Session's definitions (ungated, Session-scoped). （バインド済みセッションの定義一覧 1 ページ。ゲート無し・セッション単位） */
   async automationsList(
     cursor?: string,
     limit?: number,
@@ -1360,7 +1520,7 @@ class ManagedSessionStoreHttpClient {
     );
   }
 
-  /** Retire a definition of the bound Session; a retired id answers the replay. */
+  /** Retire a definition of the bound Session; a retired id answers the replay. （バインド済みセッションの定義を廃止する。廃止済み ID なら replay として応答する） */
   async automationsRetire(
     automationId: string,
     idempotencyKey: string,
@@ -1392,6 +1552,8 @@ class ManagedSessionStoreHttpClient {
     );
   }
 
+  // 【補足】コントロールプレーンからモデル設定を取得する。expectedDigest（"sha256:" + 64 桁 hex）で
+  // 期待する設定内容を指定する。応答は 16 KiB までに制限してストリームで読む。
   async modelConfig(
     expectedDigest: string,
     kind?: 'legacy-close',
@@ -1458,6 +1620,8 @@ class ManagedSessionStoreHttpClient {
     );
   }
 
+  // 【補足】コントロールプレーンで選択された承認モード（default / auto-edit / yolo / auto）と
+  // 権限ルールを取得する。null なら未選択として undefined を返す。キー数・型・revision を厳密に検証する。
   async approvalSelection(): Promise<
     ManagedSessionApprovalSelection | undefined
   > {
@@ -1504,6 +1668,7 @@ class ManagedSessionStoreHttpClient {
     };
   }
 
+  // 【補足】セッションのクローズ/削除などライフサイクル操作をコントロールプレーンに認可してもらう。
   async authorizeLifecycle(kind?: 'close' | 'delete'): Promise<void> {
     if (kind) await this.assertWritable();
     const grant = this.grant;
@@ -1524,6 +1689,9 @@ class ManagedSessionStoreHttpClient {
     options: HttpManagedSessionStoreOptions,
     private readonly resources: HttpManagedSessionResourceStore,
   ) {
+    // 【補足】コンストラクタでは設定値を検証する: ライタートークン（未指定なら 32 バイト乱数を
+    // base64url 化）、リース期間、タイムアウト、baseUrl（認証情報・クエリ・フラグメント禁止、
+    // 非ループバックへの平文 http は allowInsecureHttp が無ければ拒否）。
     this.sessionKey = options.sessionKey;
     this.writerId = assertManagedSessionStableId(options.writerId, 'writerId');
     this.writerToken =
@@ -1577,6 +1745,8 @@ class ManagedSessionStoreHttpClient {
     this.fetchFn = options.fetchFn ?? globalThis.fetch;
   }
 
+  // 【補足】/writers:acquire でライターリースを取得し、得た許可（grant）を保存して更新タイマーを開始する。
+  // 呼び出し元: HttpManagedSessionJournalStore.open()。既に開いている・シール済み・停止済みなら拒否する。
   async acquireWriter(): Promise<void> {
     if (this.ownershipRelease)
       throw corrupt('ownership release has fenced this writer.');
@@ -1588,6 +1758,9 @@ class ManagedSessionStoreHttpClient {
     // A seal that failed without the Store refusing it may have landed, and
     // the Store gives a sealed head a new writer generation on acquire. Stay
     // unsettled until a later seal succeeds or meets a writer conflict.
+    // ストアに拒否されずに失敗したシールは反映済みの可能性があり、ストアはシール済みヘッドに対する
+    // acquire で新しいライター世代を与えてしまう。後のシールが成功するかライター競合に当たるまで
+    // 「未確定」のままにしておく。
     if (this.uncertainSeal !== undefined)
       throw new ManagedSessionAppendUnsettledError(this.uncertainSeal);
     const grant = parseWriterGrant(
@@ -1600,12 +1773,20 @@ class ManagedSessionStoreHttpClient {
     this.grant = grant;
     // Sanitized writer-grant observation (review #14522): the boot id and
     // generation, never the lease token.
+    // 機密を除いたライター許可の観測ログ（review #14522）: ブート ID と世代のみを出し、
+    // リーストークンは決して出さない。
     debugLogger.debug(
       `Managed Session Store writer acquired: session=${this.sessionKey.sessionId} writerId=${this.writerId} acquiredWriterGeneration=${grant.writerGeneration} journalRevision=${grant.journalRevision} committedSequence=${grant.committedSequence} leaseUntil=${new Date(grant.leaseUntil).toISOString()}`,
     );
     this.scheduleRenewal();
   }
 
+  // 【補足】ストアからジャーナル全体を復元して ManagedSessionJournalScan を返す。手順:
+  //   1. GET /restore でヘッドを取得し、取得済みライター許可と矛盾しないか確認する。
+  //   2. ネイティブスナップショットがあればそのページを、続けてトランザクションを revision 順に取得する。
+  //   3. 各トランザクションのバイト長・ダイジェスト・連鎖（previousCommitDigest）を検証して連結する。
+  //   4. 連結したバイト列をスキャンし、ヘッドの値と一致することを確認する。
+  // 呼び出し元: HttpManagedSessionJournalHandle.read()
   async readJournal(maxBytes?: number): Promise<ManagedSessionJournalScan> {
     await this.ensureWriter();
     const response = asRecord(
@@ -1622,6 +1803,9 @@ class ManagedSessionStoreHttpClient {
     // matches the acquired writer generation proves the previous boot's
     // writer stayed fenced; the lease-active verdict is implied by the
     // acquire itself succeeding.
+    // 機密を除いた許可/ヘッドの組（review #14522）: 復元したヘッドが取得したライター世代と一致すれば、
+    // 前回ブートのライターがフェンスされたままであることの証明になる。リースが有効であることは
+    // acquire が成功したこと自体から分かる。
     debugLogger.debug(
       `Managed Session Store restore head matches grant: session=${this.sessionKey.sessionId} writerId=${this.writerId} acquiredWriterGeneration=${this.requireGrant().writerGeneration} headGeneration=${head.writerGeneration} journalRevision=${head.journalRevision} committedSequence=${head.committedSequence} state=${head.state}`,
     );
@@ -1692,6 +1876,8 @@ class ManagedSessionStoreHttpClient {
         throw corrupt('snapshot prefix does not match its manifest.');
       }
     }
+    // 【補足】残りのトランザクションを 100 件ずつページング取得する（カーソルは afterRevision）。
+    // 各ページの前に ensureWriter() でリースが有効か確認する（長い読み取り中に失効しないように）。
     while (afterRevision < head.journalRevision) {
       await this.ensureWriter();
       const limit = usesSnapshot
@@ -1736,6 +1922,8 @@ class ManagedSessionStoreHttpClient {
     ) {
       throw corrupt('journal bytes do not match the durable head.');
     }
+    // 【補足】スナップショット経由の場合は、読み取り中にヘッドが巻き戻っていないか再度 /restore で確認する。
+    // 最後に、読み取ったヘッドの値で grant（ローカルに保持するヘッドのコピー）を更新する。
     if (usesSnapshot) {
       await this.ensureWriter();
       const current = parseRestoreHead(
@@ -1770,6 +1958,11 @@ class ManagedSessionStoreHttpClient {
       : result;
   }
 
+  // 【補足】アクティベーション（実行権）リースを /writers:renew で更新する。サーバーが対応していなければ
+  // undefined。リースが既に失効していれば先にライターを再取得する。更新でヘッドが変わっていたら破損扱い。
+  // エラーの分類: ライフサイクル系の拒否 → CommitRejected（確定的な拒否）、不確実な失敗 → AppendUnsettled
+  // （結果不明、後で確定）、それ以外 → リース更新を止めて再送出。
+  // `Parameters<NonNullable<...>>[0]` は「インターフェースのメソッドの第 1 引数の型」を取り出すユーティリティ型。
   async renewActivation(
     activation: Parameters<
       NonNullable<ManagedSessionJournalHandle['renewActivation']>
@@ -1835,6 +2028,13 @@ class ManagedSessionStoreHttpClient {
     }
   }
 
+  // 【補足】ストアが作成したネイティブスナップショット（コミット済みプレフィックスをページ化したもの）を読む。
+  // マニフェストのスコープ・形式・範囲を検証した後、ページを 100 件ずつ取得し、各ページについて
+  //   - バイト長/ダイジェスト、ページ連鎖（previousPageDigest）の連続性
+  //   - リソース一覧（census）の重複・矛盾
+  //   - 含まれるトランザクションを append コールバック（readJournal 側）で連結
+  //   - トランザクションの直接参照・リソース本文内の入れ子参照がすべて census にあること
+  // を確認する。戻り値のマニフェストは呼び出し元でトランザクション連結結果と突き合わせる。
   private async readNativeSnapshot(
     value: unknown,
     head: RestoreHead,
@@ -1991,6 +2191,8 @@ class ManagedSessionStoreHttpClient {
         }
         // Direct references are the transaction's own census: a missing one is
         // corrupt, exactly like the inspection walk's direct-reference guard.
+        // 直接参照はトランザクション自身の census そのもの: 欠けていれば破損とする。
+        // 検査走査（readOnlyManagedSessionSnapshot）の直接参照チェックと全く同じ扱い。
         for (const resource of declared) {
           if (!isDeepStrictEqual(resources.get(resource.resourceId), resource))
             throw corrupt(
@@ -2003,6 +2205,10 @@ class ManagedSessionStoreHttpClient {
         // those absent legacy kinds, mirroring the inspection walk's tolerance
         // (R3-1 / R4-6 / R7-1); a directly declared ref stays on the strict
         // path above.
+        // リソース本文から集めた推移的参照: contributions クロージャ辺の導入前にコミットされたバンドルは、
+        // スナップショットが一度もステージしていない contributions 子（とマニフェストのパート）を指す。
+        // 検査走査の許容に合わせ、欠けているレガシー種別だけを縮退扱いにする（R3-1 / R4-6 / R7-1）。
+        // 直接宣言された参照は上の厳格な経路のまま。
         for (const resource of nested) {
           if (
             LEGACY_EXTENSION_CLOSURE_KINDS.has(resource.kind) &&
@@ -2034,6 +2240,15 @@ class ManagedSessionStoreHttpClient {
     return snapshot;
   }
 
+  // 【補足】1 トランザクション分のレコードをストアにコミットする中核処理。手順:
+  //   1. 前回の結果不明コミット（pendingAppend）があれば、まず settleAppend() で確定させる。
+  //   2. ensureWriter() でリースを確認（失敗が不確実なら pendingAppend を記録して Unsettled を投げる）。
+  //   3. commitBody() でコミット要求本体（レコード・記述子・リソース）を組み立てる。
+  //   4. /transactions:commit(-v2) または公開（publication）経由のルートへ送信する。不確実な失敗は
+  //      通常 3 回まで試行する（renewActivation 操作はリースが有効な間それ以上続けることがある）。
+  //      テナントガード競合の待ち時間は requestTimeoutMs 分の共有予算（contentionDeadline）で制限する。
+  //   5. 受領証（receipt）が送信内容と一致するか検証し、grant のヘッド情報を進める。
+  // 呼び出し元: HttpManagedSessionJournalHandle.appendTransaction()
   async appendTransaction(records: readonly unknown[]): Promise<void> {
     if (this.pendingAppend !== undefined) await this.settleAppend();
     try {
@@ -2071,6 +2286,10 @@ class ManagedSessionStoreHttpClient {
     // spent it the outer loop starts no restart either — so three attempts
     // cannot each spend a fresh requestTimeoutMs behind one held tenant
     // guard (#13800).
+    // コミット全体で 1 つの競合予算を共有する: json() と publicationRequest() 内のガード再試行は
+    // この期限で止まり、各ガード再試行のタイムアウトもこの期限まで縮む。ガード再試行が予算を
+    // 使い切ったら外側のループも再開しない — これにより、保持されたテナントガード 1 つの裏で
+    // 3 回の試行がそれぞれ新たに requestTimeoutMs を消費することを防ぐ（#13800）。
     const contentionDeadline = Date.now() + this.requestTimeoutMs;
     for (let attempt = 0; ; attempt++) {
       try {
@@ -2094,6 +2313,7 @@ class ManagedSessionStoreHttpClient {
       } catch (error) {
         await this.annotateWriterRefusal(error);
         // The store replays committed commands before evaluating these atomic guards.
+        // ストアはこれらのアトミックなガードを評価する前に、コミット済みコマンドを再生（replay）する。
         if (
           descriptor.operation === 'manageMcp' &&
           error instanceof ManagedSessionStoreHttpError &&
@@ -2114,14 +2334,21 @@ class ManagedSessionStoreHttpClient {
               // claim was admitted is refused before anything is written.
               // The same refusal is rollbackable under the claim below, so
               // whether the claim was set yet must not decide the outcome.
+              // ライフサイクル claim が受理された後にストアへ届いた通常の書き込みは、何も書かれる前に
+              // 拒否される。同じ拒否は下の claim ありの条件でもロールバック可能なので、claim が
+              // 既に設定済みかどうかで結果が変わってはならない。
               error.remoteCode === 'workspace_lifecycle_claim_fenced' ||
               // The verdict/mint gate's refusal is a rollbackable
               // non-commit: the corrected retry must reach the backend
               // without the authority latching a write failure behind it.
+              // 判定/発行（verdict/mint）ゲートの拒否はロールバック可能な非コミット: 修正した再試行が、
+              // オーソリティに書き込み失敗をラッチ（固定）されずにバックエンドへ届く必要がある。
               error.remoteCode === 'child_run_lineage_minted' ||
               // So is a session message the lineage refuses: only the
               // store holds a child's lineage, so the authority could not
               // refuse it first, and the Session's log stays writable.
+              // 系譜（lineage）が拒否したセッションメッセージも同様: 子の系譜を持つのはストアだけなので
+              // オーソリティが先に拒否することはできず、セッションのログは書き込み可能なまま残る。
               error.remoteCode === 'session_message_lineage_refused' ||
               error.remoteCode ===
                 'context_compression_authorization_revoked' ||
@@ -2143,6 +2370,11 @@ class ManagedSessionStoreHttpClient {
         // terminal for every operation, not only for activation renewal:
         // treating it as an unknown outcome would keep a phantom append
         // pending and name a bounded contention as a store outage.
+        // アクティベーション更新は通常の試行上限を超えて再試行できる。それでもガード拒否は、
+        // 共有予算に次のガード再試行が収まらなくなった時点で（内側の呼び出しが一度もガード再試行を
+        // していなくても）止めなければならない。競合による拒否は、ストアがロールバックした確定的な
+        // 非コミットである。予算が尽きたらアクティベーション更新に限らず全操作で終端扱いにする:
+        // 結果不明として扱うと、幻の追記が保留されたままになり、有限の競合をストア障害と誤認してしまう。
         const contentionSpent =
           error instanceof ManagedSessionStoreHttpError &&
           (error.contentionExhausted === true ||
@@ -2156,6 +2388,9 @@ class ManagedSessionStoreHttpClient {
         // that left the outcome unknown keeps the attempt: the next append
         // proves from the durable head whether it landed, instead of fencing
         // a journal whose writer lease only lapsed.
+        // 予算切れのガードはストアがロールバックした確定的な非コミットなので、従来どおり終端の失敗とする。
+        // 結果を不明にしたそれ以外の失敗は試行を保持する: 次の追記で永続ヘッドから反映済みかを証明し、
+        // ライターリースが失効しただけのジャーナルをフェンスしてしまうことを避ける。
         const unsettled =
           !contentionSpent &&
           (isUncertainStoreFailure(error) ||
@@ -2251,6 +2486,16 @@ class ManagedSessionStoreHttpClient {
    * Session outlive an outage longer than its lease: the head, not the dead
    * grant, decides. A head that advanced by someone else is fatal, because
    * this writer's in-memory position can no longer extend it.
+   *
+   * 日本語
+   * 応答（ACK）が失われたコミットが反映されたかどうかを、永続化されたヘッドに問い合わせる。
+   * 失効したライターリースは先に再取得する。これにより、リース期間より長い障害の後でもセッションが
+   * 生き延びられる: 判断するのは失効した許可ではなくヘッドである。他者によって進められたヘッドは
+   * 致命的エラーとする。このライターのメモリ上の位置からはもう延長できないため。
+   * 【補足】戻り値: 'landed'（反映済み）/ 'absent'（未反映、再送してよい）。判定方法:
+   *   - ヘッドの revision が送信時の基準 revision のまま → absent
+   *   - 基準 + 1 で、その位置のトランザクションのダイジェストが一致 → landed
+   *   - それ以外 → ManagedSessionJournalFencedError（引き継ぎが必要）
    */
   async settleAppend(): Promise<'landed' | 'absent'> {
     const pending = this.pendingAppend;
@@ -2314,6 +2559,10 @@ class ManagedSessionStoreHttpClient {
         // That is recoverable once by re-acquiring and re-reading; a conflict
         // with a lease that is still live, or a second one, means another
         // writer holds the log and stays permanent.
+        // 読み取り用の許可は、上のチェックの後・ストアが応答する前に失効することがあり、その場合
+        // 実際のバックエンドはライター競合（409）で拒否する。これは再取得と再読み込みで 1 回だけ回復可能。
+        // リースがまだ有効な状態での競合や 2 回目の競合は、別のライターがログを保持していることを
+        // 意味するので恒久的なエラーとする。
         const lapsed =
           this.grant !== undefined && this.grant.leaseUntil <= Date.now();
         if (
@@ -2336,6 +2585,10 @@ class ManagedSessionStoreHttpClient {
    * Adopts the committed head from a store read. The writer generation must
    * already match (the caller checked), so only the log position and the
    * activation epoch move.
+   *
+   * 日本語
+   * ストアから読んだコミット済みヘッドを採用する。ライター世代は既に一致している（呼び出し元で確認済み）
+   * ので、動くのはログ位置とアクティベーションエポックだけ。
    */
   private adoptHead(head: RestoreHead): void {
     this.grant = {
@@ -2348,6 +2601,12 @@ class ManagedSessionStoreHttpClient {
     this.scheduleRenewal();
   }
 
+  // 【補足】コミット要求の本体を組み立てる。レコードを JSONL バイト列にし、トランザクション記述子を作り、
+  // 現在のヘッド（grant.lastCommitDigest）を正しく延長しているか確認する。
+  // needsVersionTwo: ホスト型復旧リソースや v3 のアクション選択肢、sourceBootId 付きの撤回イベントを含む場合は
+  // 新しい /transactions:commit-v2 ルートが必要になる。
+  // publicationId: ツール結果の公開（publication）として受理済みのリソースを含む場合、公開用ルート経由で
+  // コミットする（1 トランザクションに複数の公開を混在させることは禁止）。
   private async commitBody(records: readonly unknown[], grant: WriterGrant) {
     const recordBytes = encodeRecords(records);
     const descriptor = describeTransaction(
@@ -2433,6 +2692,14 @@ class ManagedSessionStoreHttpClient {
     };
   }
 
+  // 【補足】以下 3 メソッドは「元の CSI ライター」の退役（retirement）手順。
+  //   joinOriginalCsiWriter(): リース更新を止め、未解決の権限（再取得中・結果不明コミット）が無く、
+  //     世代 1・エポック 1・リース有効であることを確認する（Promise をキャッシュして 1 度だけ実行）。
+  //   prepareOriginalCsiCommit(): releaseActivation トランザクションのコミット本体を準備し、Base64 と
+  //     SHA-256 を返す（同じレコードなら同じ結果を返す冪等な処理）。
+  //   completeOriginalCsiRetirement(): ストア側の状態機械 SETTLING → FROZEN → CUT → DRAINED を
+  //     freeze / cut / finalize の各ルートで進め、DRAINED に到達したことを確認する。
+  // 【推測】CSI は旧方式の実行基盤を指し、新方式への移行時に旧ライターを安全に引退させるための仕組み。
   joinOriginalCsiWriter(): Promise<void> {
     if (this.retirementJoin) return this.retirementJoin;
     this.stopRenewal();
@@ -2605,6 +2872,9 @@ class ManagedSessionStoreHttpClient {
     return status;
   }
 
+  // 【補足】ツール結果の公開（publication）関連。publicationOwner() は現在のライター ID と世代を返し、
+  // rememberAdmission() は「どのツール結果リソースがどの公開 ID で受理されたか」を記録する
+  // （commitBody() がこれを見て公開ルート経由でコミットするか決める）。
   async publicationOwner(): Promise<{
     writerId: string;
     writerGeneration: number;
@@ -2653,6 +2923,10 @@ class ManagedSessionStoreHttpClient {
     // Same engine as the commit lane: the caller's shared contention
     // deadline caps each attempt, and a contended 503 earns the guard
     // retry instead of returning uncapped (#13800 R2-2).
+    // コミット経路と同じ仕組み: 呼び出し元の共有競合期限が各試行を制限し、競合による 503 は
+    // 上限なしで返すのではなくガード再試行の対象になる（#13800 R2-2）。
+    // 【補足】path は正規表現で許可されたルートのみ（任意パスへのリクエストを防ぐ）。
+    // ライタートークン等をヘッダーで送り、redirect: 'error' でリダイレクト先へトークンが漏れるのを防ぐ。
     return this.withRetry(
       readOnly,
       method,
@@ -2685,6 +2959,8 @@ class ManagedSessionStoreHttpClient {
           // Record the refusing route alongside the code (review #14522):
           // the public message is shared across server predicates, so the
           // route must travel in its own field, not the printable text.
+          // 拒否したルートをコードと一緒に記録する（review #14522）: 公開メッセージは複数のサーバー側判定で
+          // 共通なので、ルートは表示用テキストではなく専用フィールドで運ぶ必要がある。
           throw new ManagedSessionStoreHttpError(
             response.status,
             error.code,
@@ -2704,6 +2980,9 @@ class ManagedSessionStoreHttpClient {
     );
   }
 
+  // 【補足】インライン上限を超えるリソースを外部ストレージへアップロードする。
+  // /resources:allocate で領域を確保 → 本体をアップロード → 完了処理、という多段手順で、
+  // 呼び出し元は HttpManagedSessionResourceStore.publish()。
   async externalizeResource(
     ref: ManagedSessionDurableRef,
     bytes: Buffer,
@@ -2747,6 +3026,8 @@ class ManagedSessionStoreHttpClient {
     });
   }
 
+  // 【補足】リソース本体をストアから取得する。宣言長（ref.byteLength）を超えたら読み取りを中止し、
+  // 応答ヘッダー（種別・スキーマ版・ダイジェスト）と実バイトの SHA-256 で完全性を検証する。
   async readResource(ref: ManagedSessionDurableRef): Promise<Buffer> {
     await this.ensureWriter();
     const path = `/resources/${encodeURIComponent(ref.resourceId)}?workspaceId=${encodeURIComponent(this.sessionKey.workspaceId)}`;
@@ -2803,10 +3084,13 @@ class ManagedSessionStoreHttpClient {
     });
   }
 
+  // 【補足】書き込み可能であることを確認する（実際にはリースを即時更新し、拒否されれば例外になる）。
   async assertWritable(): Promise<void> {
     await this.renewWriter();
   }
 
+  // 【補足】ツール結果リソースを /tool-results:publish で直接ストアへ公開する（ステージを経由しない）。
+  // 種別ごとのサイズ上限は HOSTED_TOOL_RESULT_RESOURCE_LIMITS（resource-tool-result-store.ts）で定義。
   async publishToolResult(
     kind: string,
     source: Buffer,
@@ -2847,6 +3131,8 @@ class ManagedSessionStoreHttpClient {
     return ref;
   }
 
+  // 【補足】復旧不能な状態（リソース・ワークスペース・実行のいずれかが原因）をストアに記録し、
+  // セッションの自動復旧を止める。受領証が要求内容と一致するか確認する。
   async blockRecovery(request: {
     readonly status:
       | 'BLOCKED_RESOURCE'
@@ -2884,6 +3170,10 @@ class ManagedSessionStoreHttpClient {
       throw corrupt('original CSI retirement owns the final boundary.');
     // The seal joins sealsAnswered before it waits on acquirePromise, so a
     // reacquire that starts meanwhile still waits for it.
+    // シールは acquirePromise を待つ前に sealsAnswered に合流するので、その間に始まった
+    // 再取得もこのシールを待つことになる。
+    // 【補足】シール＝ライターを閉じてヘッドを SEALED 状態にし、次のライター（後継）へ引き渡すこと。
+    // 結果が不確実な失敗は uncertainSeal に記録し、以後の acquireWriter() を拒否させる。
     const sealing = (async () => {
       await this.acquirePromise?.catch(() => undefined);
       await this.sealGrant(wake);
@@ -2896,6 +3186,9 @@ class ManagedSessionStoreHttpClient {
         // they say nothing about an earlier one. A writer conflict comes
         // after that replay: the head has left this writer generation, so no
         // seal of it can still decide the Session.
+        // ほとんどの拒否は、ストアが反映済みシールを再生する前に起きるので、以前のシールについては
+        // 何も分からない。ライター競合はその再生の後に起きる: ヘッドは既にこのライター世代を離れており、
+        // その世代のシールがセッションの行方を決めることはもう無い（よって uncertainSeal をクリアする）。
         else if (
           error instanceof ManagedSessionStoreHttpError &&
           error.remoteCode === 'managed_session_writer_conflict'
@@ -2924,6 +3217,7 @@ class ManagedSessionStoreHttpClient {
         writerId: this.writerId,
         writerGeneration: grant.writerGeneration,
         // The Store refuses a stamp whose revision is not the head's.
+        // ストアは、revision がヘッドのものと異なる起床スタンプを拒否する。
         ...(wake === undefined
           ? {}
           : { wake: { revision: grant.journalRevision, ...wake } }),
@@ -2942,6 +3236,8 @@ class ManagedSessionStoreHttpClient {
     this.resources.clear();
   }
 
+  // 【補足】ストアへ通知せずにローカルだけで停止する（以後の更新・書き込みは拒否される）。
+  // 進行中のリース更新・再取得が終わるのを待ってから戻る。
   async stopLocal(): Promise<void> {
     this.locallyStopped = true;
     this.stopRenewal();
@@ -2949,6 +3245,8 @@ class ManagedSessionStoreHttpClient {
     await this.acquirePromise?.catch(() => undefined);
   }
 
+  // 【補足】コミット済みイベントを /events:ingest でコントロールプレーンへ送る。シール後は
+  // end === 'parked'（パークマーカー）の送信だけを、まだ配置解放・ローカル停止していない場合に限り許可する。
   async ingestEvents(
     request: ManagedEventIngestRequest,
   ): Promise<ManagedEventIngestReceipt> {
@@ -2987,6 +3285,10 @@ class ManagedSessionStoreHttpClient {
     };
   }
 
+  // 【補足】ホスト型ハーネスの所有権（配置 placement）を解放する。初回呼び出しで要求内容と
+  // コミット証明（最後のコミット番号・プレフィックスハッシュ）を固定して ownershipRelease に保存し、
+  // 以後のライター操作はすべてフェンスされる。再呼び出しは同一内容でなければ拒否し、受領済みなら
+  // 保存済みの受領証を返す（冪等）。受領証は全項目を要求と突き合わせて検証する。
   async releaseOwnership(
     request: HostedHarnessReleaseRequest,
   ): Promise<HostedHarnessReleaseReceipt> {
@@ -3095,6 +3397,7 @@ class ManagedSessionStoreHttpClient {
     return receipt;
   }
 
+  // 【補足】所有権解放の前段として、ストアに配置を静止（QUIESCING）状態にしてもらう。
   async quiesceOwnership(placement: HostedHarnessPlacement): Promise<void> {
     const grant = this.requireGrant();
     const response = asRecord(
@@ -3115,6 +3418,8 @@ class ManagedSessionStoreHttpClient {
     this.stopRenewal();
   }
 
+  // 【補足】ストアへ書き込む/読む前に毎回呼ぶ前提条件チェック。所有権解放済み・CSI 退役中なら拒否し、
+  // 有効なライター許可があることを確認する。
   private async ensureWriter(): Promise<void> {
     if (this.ownershipRelease)
       throw corrupt('ownership release has fenced this writer.');
@@ -3122,9 +3427,12 @@ class ManagedSessionStoreHttpClient {
       throw corrupt('original CSI writer admission is closed.');
     // A concurrent re-acquisition owns the grant-less window; wait for it
     // instead of reading it as a writer that was never acquired.
+    // 並行中の再取得が「許可が無い期間」を所有している。一度も取得されていないライターと
+    // 誤読せず、それを待つ。
     if (this.acquirePromise !== undefined)
       await this.acquirePromise.catch(() => undefined);
     const grant = this.requireGrant();
+    // 【補足】リース残り時間がリース期間の 1/3 以下なら、通信前にその場で更新しておく。
     if (grant.leaseUntil - Date.now() <= this.leaseDurationMs / 3) {
       await this.renewWriter();
     }
@@ -3134,6 +3442,10 @@ class ManagedSessionStoreHttpClient {
    * Replaces a writer lease that lapsed. The expired grant is put back when
    * the acquisition itself fails, so a later settlement asks the Store again
    * instead of finding a writer-less client and fencing the log.
+   *
+   * 日本語
+   * 失効したライターリースを取り直す。取得自体が失敗した場合は失効した許可を元に戻すので、後の確定処理は
+   * ライター不在のクライアントを見てログをフェンスするのではなく、もう一度ストアに問い合わせる。
    */
   private async reacquireWriter(): Promise<void> {
     const expired = this.grant;
@@ -3146,6 +3458,11 @@ class ManagedSessionStoreHttpClient {
     // seal that starts during this wait replaces sealsAnswered, so wait
     // again until none has. Then acquireWriter refuses a sealed client, and
     // one whose seal may have landed.
+    // ストアへ向かっているシールが、このライターの終わりを先に決める。ストアはシール済みヘッドへの
+    // acquire に新しいライター世代を与えるので、シールの後に届いた acquire はセッションを裏で再開してしまい、
+    // 先に届いた acquire はシールをより新しいライターにぶつけてしまう。この待機中に始まったシールは
+    // sealsAnswered を置き換えるので、置き換えが無くなるまで待ち直す。その後 acquireWriter は、
+    // シール済みのクライアントや、シールが反映された可能性のあるクライアントを拒否する。
     let answered = this.sealsAnswered;
     while (answered !== undefined) {
       await answered;
@@ -3162,6 +3479,13 @@ class ManagedSessionStoreHttpClient {
     // and a commit, a head adoption or a journal read copies it into a new
     // grant; in either case a wall-clock step back could make the lapsed
     // lease look live.
+    // 呼び出し元がリース失効を見た後に、進行中の更新が応答している可能性がある。その更新はリースを
+    // 前へ進めタイマーを再設定しているので、その許可を保持する。セッションのライフサイクルを握るストアは
+    // acquire を遅らせ得るため、acquire のためにそれを捨てると、authorizeLifecycle や ensureWriter で
+    // 待たずに許可を読む呼び出し元が、acquire の応答まで手元で拒否し続けることになる。
+    // 数えるのは失効したリースより先へ進んだリースだけ: 拒否された更新は失効リースをそのまま残し、
+    // コミット・ヘッド採用・ジャーナル読み取りはそれを新しい許可へコピーする。どちらの場合も、
+    // 壁時計（wall-clock）が巻き戻ると失効リースが有効に見えてしまうため。
     if (
       expired !== undefined &&
       this.grant !== undefined &&
@@ -3177,12 +3501,20 @@ class ManagedSessionStoreHttpClient {
     // step back, or a renewed lease that ran out between that re-arm and
     // the check above. A successful acquire arms its own timer; a failed
     // one restores the lapsed grant without one.
+    // 許可が無い間はリース更新を発火させてはならない: renewWriter() がタイマーのコールバックから
+    // 例外を投げてしまう。上の待機がタイマーを再設定している可能性がある（例: 応答した更新が次の更新を
+    // 予約する、タイマーが開始/合流した更新が一時的エラーに当たって再試行を予約する）。その後にここへ
+    // 到達するのは、壁時計が巻き戻った場合か、再設定から上のチェックまでの間に更新済みリースが切れた
+    // 場合である。成功した acquire は自分でタイマーを設定し、失敗した acquire はタイマー無しで失効した
+    // 許可を復元する。
     this.stopRenewal();
     this.grant = undefined;
     const acquire = (async () => {
       await this.acquireWriter();
       // A seal or local stop that started while the POST was in flight must
       // not leave the newly acquired lease live on a closed client.
+      // POST の送信中に始まったシールやローカル停止によって、閉じたクライアント上に
+      // 新しく取得したリースが生きたまま残ってはならない（よって即座にシールする）。
       if (this.sealed || this.locallyStopped) await this.sealGrant();
     })();
     this.acquirePromise = acquire;
@@ -3196,6 +3528,9 @@ class ManagedSessionStoreHttpClient {
     }
   }
 
+  // 【補足】/writers:renew でリースを延長する。進行中の更新があり、同じライフサイクル権限の下で
+  // 送られたものならその Promise を共有する（重複リクエストを防ぐ）。成功すると grant の期限と
+  // 機能フラグを更新し、次回の更新タイマーを予約する。失敗は writerRenewalFailures に記録する。
   private renewWriter(): Promise<void> {
     if (this.ownershipRelease)
       return Promise.reject(
@@ -3222,6 +3557,9 @@ class ManagedSessionStoreHttpClient {
       // ordinary renewal that reaches the store after a lifecycle claim was
       // admitted is fenced, and the fence says nothing about the claim now
       // asking, so renew again under it either way.
+      // 進行中の更新は、それが送られたときの権限について応答する。ライフサイクル claim の受理後に
+      // ストアへ届いた通常の更新はフェンスされるが、そのフェンスは今要求している claim については
+      // 何も語らない。よって成否にかかわらず、その claim の下でもう一度更新する。
       const renewAgain = () => this.renewWriter();
       return this.renewPromise.then(renewAgain, renewAgain);
     }
@@ -3258,6 +3596,8 @@ class ManagedSessionStoreHttpClient {
       // A refused renewal currently stops the timer silently; the lease
       // then expires and every later write meets the same shared 409 text.
       // Record the pairing before it is swallowed (review #14522).
+      // 拒否された更新は現状タイマーを黙って止める。するとリースが失効し、以後のすべての書き込みが
+      // 同じ共通の 409 テキストに当たる。握りつぶされる前に対応情報を記録しておく（review #14522）。
       await this.annotateWriterRefusal(error);
       throw error;
     });
@@ -3273,6 +3613,10 @@ class ManagedSessionStoreHttpClient {
   // same instant, sanitized (writer id is the boot id; never a token). The
   // pair separates a grant the wake never re-acquired from a grant the
   // store already judges superseded or unleased.
+  // review #14522 の判別用: ストアが共通のライター競合テキストでライター操作を拒否したとき、
+  // このライターが提示した許可と、同時点のストアヘッドの世代/revision/状態を、機密を除いて記録する
+  // （writer id はブート ID で、トークンは決して記録しない）。この組により「起床時に再取得しなかった許可」と
+  // 「ストアが既に置き換え済み・リース無しと判断している許可」を区別できる。
   private async annotateWriterRefusal(error: unknown): Promise<void> {
     if (
       !(error instanceof ManagedSessionStoreHttpError) ||
@@ -3305,6 +3649,10 @@ class ManagedSessionStoreHttpClient {
     );
   }
 
+  // 【補足】次回のリース自動更新を setTimeout で予約する（キープアライブ）。通常はリース期間の半分後、
+  // 再試行時は 1 秒後（ただしリース期限の 500ms 前を超えず、最短 250ms）。一時的な失敗（通信・5xx）なら
+  // 再試行を予約し、それ以外の失敗ではタイマーを止めたままにする（リースは自然に失効する）。
+  // unref() により、このタイマーだけが残っていても Node.js プロセスの終了を妨げない。
   private scheduleRenewal(retrying = false): void {
     this.stopRenewal();
     if (
@@ -3355,6 +3703,9 @@ class ManagedSessionStoreHttpClient {
     // A head below this writer's committed position is a server-side
     // regression; re-baselining onto it would silently forget our own
     // commits, so only an equal-or-ahead head may replace the grant.
+    // このライターのコミット済み位置より後ろのヘッドはサーバー側の巻き戻り（regression）である。
+    // それを基準に取り直すと自分のコミットを黙って忘れてしまうので、許可を置き換えてよいのは
+    // 同じかそれより進んだヘッドだけ。
     if (
       head.journalRevision < grant.journalRevision ||
       head.committedSequence < grant.committedSequence
@@ -3374,6 +3725,9 @@ class ManagedSessionStoreHttpClient {
     return this.grant;
   }
 
+  // 【補足】JSON を返すストア API 呼び出しの共通ヘルパー。GET と /writers:renew は冪等なので
+  // 一時的失敗時の再試行を許可する（retryable = true）。応答本文の読み取り失敗は TransportError、
+  // JSON 構文エラーは破損エラーに変換する。
   private async json(
     path: string,
     method: 'GET' | 'POST',
@@ -3421,6 +3775,18 @@ class ManagedSessionStoreHttpClient {
    * commits included, until the call's budget (or the caller's shared
    * contention deadline) is spent. A terminal failure names the endpoint
    * and, once a retry actually ran, the attempt count.
+   *
+   * 日本語
+   * 読み取りは冪等で、リース更新は世代によってフェンスされている。よってそれらで接続断や一時的な 5xx が
+   * （本文のストリーミング中を含め、やり取りのどの時点でも）起きても、コールドリストア時に「履歴が無い」
+   * かのように見えてはならない。そうした呼び出しは、短いジッター付きバックオフでやり取り全体を 2 回まで
+   * 再試行し、それらはすべて 1 つの `requestTimeoutMs` 予算内で行うので、固まったエンドポイントが
+   * 以前より長くブロックすることはない。コミットは通信障害に対してここでは再試行しない。その結果は
+   * 呼び出し元が自分で処理する。例外は上限付きの `tenant_guard_contended` 拒否: ストアは何も書く前に
+   * トランザクションをロールバックしているので確定的な非コミットであり、コミットを含むどのルートでも、
+   * 呼び出しの予算（または呼び出し元の共有競合期限）を使い切るまで再試行する。終端の失敗では
+   * エンドポイント名と、実際に再試行した場合はその試行回数をメッセージに含める。
+   * 【補足】ジェネリクス `<T>` で、run コールバックの戻り値型をそのまま返す（Java の <T> T method() と同様）。
    */
   private async withRetry<T>(
     retryable: boolean,
@@ -3433,15 +3799,20 @@ class ManagedSessionStoreHttpClient {
     // A caller that retries this helper itself passes one contention
     // deadline for all of its calls, so their guard retries share a single
     // budget instead of each restarting a fresh requestTimeoutMs (#13800).
+    // このヘルパー自体を再試行する呼び出し元は、全呼び出しに共通の競合期限を 1 つ渡す。これにより
+    // それらのガード再試行は単一の予算を共有し、各呼び出しが新たに requestTimeoutMs を始め直さない（#13800）。
     const guardDeadline = Math.min(deadline, contentionDeadline ?? deadline);
     let attempt = 0;
     // Guard retries are counted apart so they never spend the transient
     // path's three-attempt allowance.
+    // ガード再試行は別に数え、一時的失敗用の 3 回の試行枠を消費しないようにする。
     let guardRetries = 0;
     // The latest contention refusal seen: when the shared deadline
     // aborts a later attempt instead of the store answering again, the
     // terminal throw keeps the guard's own name instead of renaming it
     // a transport failure (#13800 R1-7).
+    // 直近に見た競合拒否: ストアが再応答する前に共有期限が後続の試行を中断した場合でも、
+    // 終端の例外は通信障害と名前を変えずにガード自身の名前を保つ（#13800 R1-7）。
     let contendedRefusal: ManagedSessionStoreHttpError | undefined;
     for (;;) {
       attempt++;
@@ -3452,6 +3823,10 @@ class ManagedSessionStoreHttpClient {
         // attempt keeps its own budget, so a restart the caller earned after
         // a non-contention failure is not issued already expired (#13800
         // R2-2).
+        // ガード再試行は呼び出し元の共有競合期限の内側で行う: ガードの応答が遅ければそこで中断し、
+        // 再試行ごとに requestTimeoutMs 全体を始め直さない（#13800 P2）。呼び出しの最初の試行は
+        // 自分の予算を保つので、競合以外の失敗の後に呼び出し元が得た再開が、最初から期限切れの
+        // 状態で発行されることはない（#13800 R2-2）。
         const attemptDeadline = guardRetries > 0 ? guardDeadline : deadline;
         return await run(Math.max(1, attemptDeadline - Date.now()));
       } catch (error) {
@@ -3460,6 +3835,10 @@ class ManagedSessionStoreHttpClient {
         // it — on any route — for the rest of this request budget instead of
         // spending the three-attempt cap in ~15 s and latching the Session's
         // writes behind a contention window it could have outlasted (#13800).
+        // 上限付きのテナントガード待ちは確定的な非コミット: ストアは何も書く前にトランザクションを
+        // ロールバックしている。3 回の試行枠を約 15 秒で使い切り、やり過ごせたはずの競合期間の裏で
+        // セッションの書き込みをラッチしてしまうのではなく、このリクエスト予算の残りの間、
+        // どのルートでも再試行を続ける（#13800）。
         const contended =
           error instanceof ManagedSessionStoreHttpError &&
           error.status === 503 &&
@@ -3479,6 +3858,8 @@ class ManagedSessionStoreHttpClient {
             [500, 502, 503, 504].includes(error.status));
         // Past its window a contended guard is terminal: a transient retry
         // there would only time out and rename it a transport failure.
+        // 期間を過ぎた競合ガードは終端扱い: そこで一時的失敗として再試行しても、タイムアウトして
+        // 通信障害と名前が変わるだけである。
         if (
           !retryable ||
           !transient ||
@@ -3500,6 +3881,8 @@ class ManagedSessionStoreHttpClient {
               // the shared budget (#13800 R2-2): a first attempt that
               // only collided with the near-deadline instant did not
               // spend it, and the caller's restart stays allowed.
+              // ガード再試行が実際に共有予算を消費したかどうかを上位へ報告する（#13800 R2-2）:
+              // 期限直前の瞬間に衝突しただけの最初の試行は予算を使っておらず、呼び出し元の再開は許可されたまま。
               guardRetries > 0 || undefined,
               contendedRefusal.details,
               contendedRefusal.route,
@@ -3537,6 +3920,10 @@ class ManagedSessionStoreHttpClient {
     }
   }
 
+  // 【補足】ストアへの HTTP リクエストを 1 回送る最下層の処理。テナント ID・ライタートークン・
+  // （あれば）ライフサイクル権限をヘッダーに付け、AbortSignal.timeout() でタイムアウトさせる。
+  // fetch 自体の失敗は TransportError、非 2xx は HttpError に変換する。キャッシュ禁止（no-store）
+  // ヘッダーが無い応答は、途中のプロキシ等によるキャッシュの可能性があるため破損扱いにする。
   private async request(
     path: string,
     method: 'GET' | 'POST',
@@ -3588,6 +3975,8 @@ class ManagedSessionStoreHttpClient {
       // Record the refusing route alongside the code (review #14522): the
       // public message is shared across server predicates, so the route
       // must travel in its own field, not the printable text.
+      // 拒否したルートをコードと一緒に記録する（review #14522）: 公開メッセージは複数のサーバー側判定で
+      // 共通なので、ルートは表示用テキストではなく専用フィールドで運ぶ必要がある。
       throw new ManagedSessionStoreHttpError(
         response.status,
         error.code,
@@ -3610,6 +3999,13 @@ class ManagedSessionStoreHttpClient {
   }
 }
 
+// 【補足】1 トランザクション分のレコード配列から TransactionDescriptor を作る（検証込み）。
+// 2 種類の形がある:
+//   - ジェネシス（セッション作成）: [実行エンジンレコード, マネージドヘッダー] の 2 件。operation は 'session.create'。
+//   - 通常: [イベント..., コミットマーカー]。イベントからアクティベーションエポックの変化や
+//     最新チェックポイントを拾い、マーカーから通番・ダイジェストを取り出す。
+// 呼び出し元: commitBody()（送信前）、readJournal()/readOnlyManagedSessionSnapshot()（保存済みの検証）。
+// export されており、packages/cli/src/serve/workspace-recovery-session.ts や hosted-side-query.ts からも使われる。
 export function describeTransaction(
   records: readonly unknown[],
   bytes: Buffer,
@@ -3735,6 +4131,7 @@ export function describeTransaction(
   };
 }
 
+// 【補足】リソース参照を resourceId で重複排除する。同じ ID でメタデータが異なれば例外（requireSameRef）。
 function dedupeRefs(
   found: Iterable<ManagedSessionDurableRef>,
 ): ManagedSessionDurableRef[] {
@@ -3747,6 +4144,9 @@ function dedupeRefs(
   return [...refs.values()];
 }
 
+// 【補足】任意の JSON 値を（再帰の代わりにスタック pending を使って）深さ優先で走査し、
+// resourceId/kind/schemaVersion/byteLength/digest の 5 項目を持つオブジェクトをリソース参照として集める。
+// 参照オブジェクトの内側はそれ以上辿らない。
 function collectRefs(records: readonly unknown[]): ManagedSessionDurableRef[] {
   const refs = new Map<string, ManagedSessionDurableRef>();
   const pending: unknown[] = [...records];
@@ -3779,6 +4179,8 @@ function collectRefs(records: readonly unknown[]): ManagedSessionDurableRef[] {
   return [...refs.values()];
 }
 
+// 【補足】encodeRecords: レコード配列を JSONL（1 行 1 JSON、末尾改行あり）のバイト列にする（上限チェック付き）。
+// decodeRecords はその逆。envelope は JSON 往復で値を正規化し、サイズ上限内のオブジェクトであることを確認する。
 function encodeRecords(records: readonly unknown[]): Buffer {
   if (records.length < 1) {
     throw new ManagedSessionRecordError(
@@ -3816,6 +4218,9 @@ function envelope(value: unknown, label: string): Record<string, unknown> {
   return asRecord(parsed, label);
 }
 
+// 【補足】ストアに保存済みのトランザクション 1 件（ワイヤ形式）。recordBytesBase64 が JSONL 本体で、
+// それ以外は記述子と同じメタデータ。parseStoredTransaction() で検証付きで生成し、
+// requireStoredTransactionMatches() で本体から再計算した記述子と一致するか確認する。
 export interface StoredTransaction {
   readonly journalRevision: number;
   readonly transactionId: string;
@@ -3888,6 +4293,8 @@ export function requireStoredTransactionMatches(
   }
 }
 
+// 【補足】parseWriterGrant / parseRestoreHead / parseActivationLease: ストア応答（unknown）を検証しながら
+// 型付きオブジェクトに変換する。機能フラグは厳密に true のときだけ有効（未知・欠落は false）。
 function parseWriterGrant(value: unknown): WriterGrant {
   const record = asRecord(value, 'writer grant');
   return {
@@ -3969,6 +4376,8 @@ function parseActivationLease(value: unknown): ManagedSessionActivationLease {
   };
 }
 
+// 【補足】ストアが持つ最新のアクティベーションリース（更新番号・期限）を、ジャーナルのスキャン結果に
+// 上書き反映する。ジャーナル上のアクティベーションと ID・エポックが一致し、値が後退していないことが条件。
 function applyActivationLease(
   scan: ManagedSessionJournalScan,
   lease?: ManagedSessionActivationLease,
@@ -3991,6 +4400,12 @@ function applyActivationLease(
  * Every ref a committed resource closes over transitively. Exported so the
  * envelope-closure invariant (a `managed-input` carrying attachment refs)
  * has a directly testable seam.
+ *
+ * 日本語
+ * コミット済みリソースが推移的に閉包として含むすべての参照。エンベロープ閉包の不変条件
+ * （添付参照を運ぶ `managed-input`）を直接テストできる継ぎ目（seam）とするため export している。
+ * 【補足】リソース種別ごとに本文の形式が異なるので、種別で分岐して本文を解析し、中に含まれる子リソース参照を返す。
+ * 子を持たない種別は空配列。コミット時のクロージャ計算・スナップショット検証の両方で使われる。
  */
 export function collectNestedResourceRefs(
   ref: ManagedSessionDurableRef,
@@ -4042,6 +4457,9 @@ export function collectNestedResourceRefs(
     // belongs to its original journal transaction, while a prepared record
     // re-admits its predecessor through preparation.intentRef, which SQL's
     // activation proof reads from this transaction.
+    // 走査するのは `preparation` だけ: bind/result レコードの previousRecordRef は元のジャーナル
+    // トランザクションに属する。一方、準備済みレコードは preparation.intentRef を通じて前任を再受理し、
+    // SQL 側のアクティベーション証明はそれをこのトランザクションから読む。
     return record['schemaVersion'] === 2 &&
       [
         'csi-files-retirement/1',
@@ -4093,6 +4511,10 @@ export function collectNestedResourceRefs(
     // the record's own edges but not the predecessor chain — re-closing it
     // would grow linearly with the session's config history (R1-2), and a
     // pre-fix predecessor's children were never persisted (R1-1).
+    // config_install レコードは、自身のバンドル・ルートスナップショット・stage/enable の確認応答
+    // （managed-session-resource-references.ts）と、previousRecordRef による前任を指す。コミットは
+    // レコード自身の辺だけを閉包に含め、前任の連鎖は含めない — 連鎖を閉じ直すとセッションの設定履歴に
+    // 比例して増え続け（R1-2）、また修正前の前任の子は永続化されていない（R1-1）ため。
     const record = parseManagedSessionRecordJson(
       bytes.toString('utf8'),
       MANAGED_SESSION_LIMITS.maxEventBytes,
@@ -4105,6 +4527,9 @@ export function collectNestedResourceRefs(
       // Exclude previousRecordRef: it belongs to the predecessor's own
       // transaction. Re-closing the chain would grow linearly (R1-2); pre-fix
       // records can also name children that were never uploaded (R1-1).
+      // previousRecordRef は除外する: それは前任自身のトランザクションに属する。連鎖を閉じ直すと
+      // 線形に増え（R1-2）、修正前のレコードは一度もアップロードされていない子を指すこともある（R1-1）。
+      // 【補足】`previousRecordRef: _` は分割代入で取り出して捨てる書き方、`...ownEdges` は残りのプロパティ。
       const { previousRecordRef: _, ...ownEdges } = asRecord(
         record,
         'config install record',
@@ -4118,6 +4543,10 @@ export function collectNestedResourceRefs(
   // the manifest but not its pages would leave the Artifact's read chain
   // 404ing on the page hop (#13856). A body this parse cannot represent
   // has no pages to close over, exactly like the input branch below.
+  // 結果マニフェストはページエンベロープを指す: それらもセッションのリソースで、マニフェストと同様に
+  // ステージされる。マニフェストだけを閉包に含めてページを含めないと、Artifact の読み取りチェーンが
+  // ページへの移動で 404 になる（#13856）。この解析で表現できない本文には閉包に含めるページが無い
+  // （下の input 分岐と同じ扱い）。
   if (ref.kind === MANAGED_TOOL_RESULT_KINDS.manifest) {
     try {
       return collectRefs([parseToolResultManifestBytes(bytes)]);
@@ -4130,6 +4559,10 @@ export function collectNestedResourceRefs(
   // explicit ref, or a reopened reader finds the envelope but 404s on its
   // attachments (R8 P1). A body this parse cannot represent has no refs
   // to close over by definition.
+  // 入力（input）のエンベロープは、受け入れたもの（チャネル添付の参照など）を埋め込んでいる。コミットは
+  // それらのバイトを明示的な参照と全く同様に閉包に含める。さもないと、再オープンした読み手は
+  // エンベロープは見つけても添付で 404 になる（R8 P1）。この解析で表現できない本文は、定義上
+  // 閉包に含める参照を持たない。
   if (ref.kind === 'managed-input') {
     try {
       return collectRefs([
@@ -4145,6 +4578,8 @@ export function collectNestedResourceRefs(
   return [];
 }
 
+// 【補足】本文の中に他リソースへの参照を含み得る種別か。ステージされていない（永続化済みの）リソースでも、
+// これに該当すればコミット時にストアから本文を読んで子参照を辿る（commitResources() 参照）。
 function isReferenceContainer(kind: string): boolean {
   return (
     EXTENSION_RECORD_KINDS.has(kind) ||
@@ -4165,6 +4600,9 @@ function isReferenceContainer(kind: string): boolean {
       // Phase 3b: a draining Harness commits a manifest it never staged in
       // memory, so the closure must walk its pages server-side exactly like
       // the resident staged arm does, or the pages stay unreferenced.
+      // フェーズ 3b: ドレイン中のハーネスはメモリ上でステージしていないマニフェストをコミットするので、
+      // 常駐中のステージ側と全く同様に、クロージャがサーバー側でそのページを辿らなければならない。
+      // さもないとページが参照されないまま残る。
       MANAGED_TOOL_RESULT_KINDS.manifest,
     ].includes(kind)
   );

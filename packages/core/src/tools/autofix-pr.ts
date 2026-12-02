@@ -1391,8 +1391,8 @@ class AutofixPrInvocation extends BaseToolInvocation<
       };
     }
     const sessionId = this.config.getSessionId();
-    // 【補足】settleBackgroundFix() は、その PR のバックグラウンド修復が終了直後なら後始末が落ち着くまで待つ
-    // （autofix-pr-grants.ts）。
+    // 【補足】settleBackgroundFix()（autofix-pr-grants.ts）は、その PR の更新が遅れた試行を破棄し、終了した試行の
+    // 停止済みエージェントが落ち着くのを最大 FIX_SETTLE_WAIT_MS 待つ（これから worktree を操作するため）。
     if (this.params.pr !== undefined && this.params.command !== 'status') {
       await settleBackgroundFix({ pr: this.params.pr });
     }
@@ -1544,6 +1544,9 @@ class AutofixPrInvocation extends BaseToolInvocation<
     fix.claim();
     // The watch's options as this session's `schedule` printed them: the
     // turn goes on with these, whatever the follow-up it read said.
+    // このセッションの `schedule` が出力したとおりの監視のオプション: ターンは、読み込んだ後続指示が何と言っていても
+    // これらを使って続行する。
+    // 【補足】`const { a, b } = obj` は分割代入（destructuring）で、オブジェクトのプロパティを同名の変数に取り出す。
     const { task, reply, resolve, instructions } = fix.task;
     const out = JSON.stringify({
       ...(printed !== null && typeof printed === 'object' ? printed : {}),
@@ -1558,6 +1561,13 @@ class AutofixPrInvocation extends BaseToolInvocation<
    * stopped, with no notification, and its attempt ended before anything is
    * removed — once its body settled, or at most `FIX_STOP_WAIT_MS` after the
    * stop, as a stopped agent's grace runs out.
+   *
+   * 日本語
+   * ここでバックグラウンド修復が動いている PR に対する `cleanup`: そのエージェントは通知なしで停止され、
+   * 何かを削除する前にその試行を終了させる ―― 本体の処理が落ち着いた時点か、停止させたエージェントの猶予が
+   * 切れる、停止から最大 `FIX_STOP_WAIT_MS` 後に。
+   * 【補足】戻り値 null は「続行してよい（cleanup ヘルパーを実行してよい）」、ToolResult は拒否を意味する。
+   * エージェント停止はバックグラウンドタスクレジストリ（config.getBackgroundTaskRegistry()）の cancel() で行う。
    */
   private async stopFix(
     fix: BackgroundFix,
@@ -1572,6 +1582,7 @@ class AutofixPrInvocation extends BaseToolInvocation<
       if (fix.agentId === null) {
         // Stopped as it launches, with no round to go on: as below, with no
         // notification.
+        // 起動途中で停止され、続行するラウンドも無い: 下と同様、通知はしない。
         await fix.abandon({ notify: false });
         return refuse(
           `The fix agent of PR #${this.params.pr} was starting; it stops as it launches: run cleanup again.`,
@@ -1582,10 +1593,13 @@ class AutofixPrInvocation extends BaseToolInvocation<
         .cancel(fix.agentId, { notify: false });
     }
     // Ended need not be settled: a stopped agent's grace may have run out.
+    // 終了済みでも落ち着いているとは限らない: 停止させたエージェントの猶予が切れただけかもしれない。
     await fix.waitSettled(FIX_STOP_WAIT_MS);
     fix.end({ status: 'cancelled', report: '' });
     // The marker goes before the watch: `cleanup` refuses a fresh one. A
     // refusal keeps the attempt, refreshed, for the next stop.
+    // マーカーは監視より先に消す: `cleanup` は新しい（有効な）マーカーがあると拒否するため。拒否された場合は、
+    // 次の停止のために試行を（更新したうえで）残しておく。
     const run = await runAutofixPrHelper(
       this.config,
       [
@@ -1604,7 +1618,12 @@ class AutofixPrInvocation extends BaseToolInvocation<
   }
 
   /** The watch's task as `schedule` printed it: a background fix's round
-   * goes on with these options, whatever the state file says later. */
+   * goes on with these options, whatever the state file says later.
+   *
+   * 日本語
+   * `schedule` が出力したとおりの監視のタスク: 後で状態ファイルが何と言っていても、バックグラウンド修復のラウンドは
+   * これらのオプションで続行する。
+   * 【補足】状態ファイルは PR のコードから改ざんされうるため、セッションのメモリ（recordWatchTask）に控えておく。 */
   private recordTask(sessionId: string, out: string): void {
     const printed = lastJsonLine(out) as
       | {
@@ -1635,6 +1654,12 @@ class AutofixPrInvocation extends BaseToolInvocation<
    * `.qwen/tmp`, as the skill writes it; null when it does. A worktree
    * watch's tmp is the worktree's parent; an in-place watch's worktree IS
    * the user's checkout, so its tmp is inside it.
+   *
+   * 日本語
+   * このセッションが prepare した監視では、プランはスキルが書くとおり監視の `.qwen/tmp` に置かれていなければ
+   * ならない。そうなっていれば null。worktree 型の監視の tmp は worktree の親ディレクトリ。in-place 型の監視の
+   * worktree はユーザー自身のチェックアウト「そのもの」なので、その tmp はその内側にある。
+   * 【補足】validateAutofixPrParams() の isPlanPath() は形だけの検査で、ここでは実際の監視の位置と突き合わせる。
    */
   private misplacedPlan(): string | null {
     if (this.params.plan === undefined) return null;
@@ -1659,6 +1684,13 @@ class AutofixPrInvocation extends BaseToolInvocation<
    * as GitHub gave it moments ago. A grant for the PR survives only a
    * prepare that reports the watch it was made for: one recreated, taken
    * from another session, or of another repository asks again.
+   *
+   * 日本語
+   * `prepare` がたった今報告した監視を、GitHub がつい先ほど答えた「作者の push 権限」とともに記録する。PR に対する
+   * 許可（grant）が生き残るのは、その許可が与えられた監視を報告する prepare の場合だけ: 作り直された監視、
+   * 別セッションから引き継いだ監視、別リポジトリの監視では再度確認を求める。
+   * 【補足】前回記録と preparedAt・リポジトリ・worktree・作者の push 権限のどれかが違えば、revokeUnattendedFixes() で
+   * 許可を取り消してから新しい監視を記録する。
    */
   private recordPrepared(sessionId: string, out: string): void {
     const pr = this.params.pr!;
@@ -1692,6 +1724,14 @@ class AutofixPrInvocation extends BaseToolInvocation<
     });
   }
 
+  // 【補足】`unattended` の実処理: 確認なし修復の許可を与える。
+  //   1. YOLO なら記録不要、拒否理由があれば拒否、ユーザー未承認なら拒否
+  //   2. ダイアログ表示後に監視が変わっていたら拒否（承認した対象と違うものに許可を与えない）
+  //   3. checkUnattendedWatch() で status と突き合わせて最終確認
+  //   4. grantUnattendedFixes() に 3 つのコールバックを登録:
+  //      check = 修復エージェント起動時などの再確認、open = `fix-start` で試行を開始しタスク ID を得る、
+  //      close = `fix-end --abandon` で試行を放棄する
+  // 修復エージェント本体の起動は packages/core/src/tools/agent/agent.ts 側（autofix-pr-grants.ts の注釈参照）。
   private async grant(signal: AbortSignal): Promise<ToolResult> {
     const pr = this.params.pr!;
     const refuse = (reason: string): ToolResult => {
@@ -1754,6 +1794,9 @@ class AutofixPrInvocation extends BaseToolInvocation<
   }
 }
 
+// 【補足】ツール定義。Kind.Execute（外部コマンドを実行する種別）。説明文で「/autofix-pr スキルからのみ使う」
+// 「拒否されたら `next` に従い回避しない」「1 つずつ呼ぶ」ことをモデルに指示している。
+// code-mode.ts の DIRECT_ONLY_TOOLS に入っており、exec 内の JavaScript からは呼べない。
 export class AutofixPrTool extends BaseDeclarativeTool<
   AutofixPrParams,
   ToolResult
@@ -1863,10 +1906,10 @@ export class AutofixPrTool extends BaseDeclarativeTool<
         required: ['command'],
         additionalProperties: false,
       },
-      false, // isOutputMarkdown — a helper prints JSON
-      false, // canUpdateOutput
-      true, // shouldDefer — only the /autofix-pr skill calls it
-      false, // alwaysLoad
+      false, // isOutputMarkdown — a helper prints JSON （ヘルパーは JSON を出力するので Markdown として描画しない）
+      false, // canUpdateOutput （実行中に出力を逐次更新しない）
+      true, // shouldDefer — only the /autofix-pr skill calls it （/autofix-pr スキルからしか呼ばれないので遅延ロード）
+      false, // alwaysLoad （常時ロードはしない）
       'autofix pr pull request watch helper push reply',
     );
   }

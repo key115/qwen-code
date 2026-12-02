@@ -4,6 +4,16 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: Qwen Subscription（Qwen の有料サブスクリプション、plus/pro 会員）を
+// 認証方式として「有効化」する HTTP ルートを登録する。
+//   - POST /auth/subscription/model: ワークスペース非依存（またはsettingsScope='provider' で primary の設定）に
+//     サブスクリプション用モデルを選んで保存する。
+//   - POST /workspaces/:workspace/auth/subscription: 指定ワークスペースのランタイムで有効化する。
+// 処理の流れ: 会員種別の確認（getUserInfo）→ 利用可能モデル取得（getModels）→ モデル選択 →
+// 設定ファイルへ認証方式・モデル名・baseUrl を保存 → ランタイムのモデルプロバイダーを再読込。
+// サブスクリプションのログイン（OAuth）自体は別ルート（registerSubscriptionAuthRoutes）が担当する。
+// 登録元: packages/cli/src/serve/server.ts の createServeApp()。
+
 import { homedir } from 'node:os';
 import type { Application, RequestHandler } from 'express';
 import { QwenSubscriptionSession } from '@qwen-code/qwen-code-core/qwen/subscription-session.js';
@@ -39,8 +49,12 @@ import {
 } from '../workspace-registry.js';
 import type { WorkspaceSettingsWrites } from '../workspace-service/types.js';
 
+// 【補足】ポリシー違反（管理者が別の認証方式を強制している）を表す内部専用の例外クラス。
+// 下の catch で instanceof により識別し、403 auth_type_enforced に変換する。
 class SubscriptionActivationPolicyError extends Error {}
 
+// 【補足】設定の `security.auth.enforcedType`（認証方式の強制）が Qwen Subscription 以外を
+// 指定していれば例外を投げる。組織ポリシーで認証方式が固定されている環境での有効化を拒否するため。
 function assertSubscriptionPolicy(settings: LoadedSettings): void {
   const enforced = settings.merged.security?.auth?.enforcedType;
   if (enforced && enforced !== AuthType.QWEN_SUBSCRIPTION) {
@@ -51,6 +65,11 @@ function assertSubscriptionPolicy(settings: LoadedSettings): void {
 }
 
 // Account credentials are global; model selection belongs to the resolved runtime.
+// アカウントの認証情報はグローバル（ユーザー単位）だが、モデル選択は解決されたランタイムに属する。
+// 【補足】deps の主な項目:
+//   - persistSettings: 設定ファイルへの書き込み関数（省略可能。無い場合に保存が必要なら 501 を返す）。
+//     writes に関数を渡すと、ロック下で読み直した最新設定（fresh）を受け取って書き込み内容を決められる。
+//   - syncModelProvidersRuntime: primary ランタイムのモデルプロバイダー設定を保存内容に同期させる関数。
 export function registerWorkspaceSubscriptionRoutes(
   app: Application,
   deps: {
@@ -69,6 +88,13 @@ export function registerWorkspaceSubscriptionRoutes(
     sendBridgeError: SendBridgeError;
   },
 ): void {
+  // 【補足】2 つのルートで共有するハンドラー生成関数（カリー化: 引数を受けて RequestHandler を返す）。
+  //   route: ログやエラー用のルート名、workspace: true なら `:workspace` からランタイムを解決する。
+  // 保存先の決まり方（3 パターン）:
+  //   1. workspace ルート（runtime あり）: 既定は Workspace スコープ。body.settingsScope='user' なら User。
+  //   2. 非 workspace ルート + body.settingsScope='provider': primary ワークスペースの設定に保存し、
+  //      スコープは getPersistScopeForModelSelection() で決める。
+  //   3. 非 workspace ルートでそれ以外: 保存せず、選ばれた modelId を返すだけ。
   const activate =
     (route: string, workspace: boolean): RequestHandler =>
     async (req, res) => {
@@ -80,6 +106,7 @@ export function registerWorkspaceSubscriptionRoutes(
         (!runtime || !requireTrustedWorkspaceRuntime(runtime, res))
       )
         return;
+      // 【補足】`req.body?.settingsScope` のオプショナルチェーンは body が無い場合でも例外にならず undefined を返す。
       const requestedScope = req.body?.settingsScope;
       const useUserScope = runtime && requestedScope === 'user';
       const primary =
@@ -97,12 +124,18 @@ export function registerWorkspaceSubscriptionRoutes(
       const clientId = runtime
         ? parseAndValidateWorkspaceClientId(req, res, runtime.bridge)
         : undefined;
+      // 【補足】clientId 検証に失敗した場合（null）は既に 400 が送信済み。
       if (clientId === null) return;
+      // 【補足】クライアントが途中で接続を切ったら（レスポンス完了前の 'close'）AbortController で
+      // 外部 API 呼び出し（getUserInfo/getModels）を中断する。finally で listener を外す。
       const controller = new AbortController();
       const disconnect = () => {
         if (!res.writableEnded) controller.abort();
       };
       res.on('close', disconnect);
+      // 【補足】各 await の後で呼ぶ「まだ続行してよいか」の検査。
+      // 中断済み / ランタイムの世代が閉じた / primary が非アクティブ化した場合は例外で処理を打ち切り、
+      // 古い状態に対して設定を書き込んだり結果を返したりしないようにする。
       const assertActive = () => {
         controller.signal.throwIfAborted();
         runtime?.generationGuard?.assertOpen();
@@ -110,8 +143,12 @@ export function registerWorkspaceSubscriptionRoutes(
           throw new WorkspaceGenerationClosedError();
         primaryGuard?.assertOpen();
       };
+      // 【補足】ランタイムが無ければホームディレクトリ基準（ユーザー設定のみ）で扱う。
+      // `??` は null/undefined のときだけ右辺を使う（Null 合体演算子）。
       const activationCwd = runtime?.workspaceCwd ?? homedir();
       const saveCwd = primary?.workspaceCwd ?? activationCwd;
+      // 【補足】ポリシー判定用に設定を読み込む。workspaceCwd 未指定ならワークスペース設定を読まず
+      // ユーザー（+システム）設定だけを見る。.env の読み込みは副作用を避けるためスキップする。
       const loadPolicySettings = (workspaceCwd?: string) =>
         loadSettings(workspaceCwd ?? homedir(), {
           skipLoadEnvironment: true,
@@ -121,6 +158,8 @@ export function registerWorkspaceSubscriptionRoutes(
       try {
         assertActive();
         const settings = loadPolicySettings(runtime?.workspaceCwd);
+        // 【補足】ワークスペース設定が使えない（プロジェクトフォルダーでない等）のに Workspace スコープへ
+        // 保存しようとしている場合は 409 で「プロジェクトフォルダーを開いて」と案内する。
         if (
           runtime &&
           !settings.workspaceSettingsActive &&
@@ -134,6 +173,8 @@ export function registerWorkspaceSubscriptionRoutes(
           return;
         }
         assertSubscriptionPolicy(settings);
+        // 【補足】保存済みの OAuth 認証情報を使ってサブスクリプション API に問い合わせる。
+        // 会員種別が plus/pro でなければ 403 subscription_required。
         const session = new QwenSubscriptionSession();
         const info = await session.getUserInfo(controller.signal);
         assertActive();
@@ -149,8 +190,14 @@ export function registerWorkspaceSubscriptionRoutes(
           deps.qwenCodeVersion,
         );
         assertActive();
+        // 【補足】選択指定なしなのでカタログ先頭のモデルが既定として選ばれる（空なら例外）。
         const modelId = selectSubscriptionModel(models);
         let savedScope: SettingScope | undefined;
+        // 【補足】設定保存。writes にコールバックを渡しているので、persistSettings 側が書き込み直前に
+        // 最新の設定（fresh）を読み直して渡してくれる。コールバック内で保存先スコープを確定させ、
+        // 書き込み対象のスコープ・ワークスペースすべてについてポリシーを再検査する（
+        // リクエスト受付後に設定が変わっていても強制ポリシーをすり抜けないため）。
+        // 書き込む 3 項目: 認証方式 = Qwen Subscription、モデル名、サブスクリプション API の baseUrl。
         if (shouldPersist && persistSettings) {
           await persistSettings(
             saveCwd,
@@ -193,6 +240,10 @@ export function registerWorkspaceSubscriptionRoutes(
           );
           assertActive();
         }
+        // 【補足】保存後、実行中ランタイムへ反映する。
+        //   - primary に保存した場合: syncModelProvidersRuntime で同期。失敗しても保存自体は済んでいるので
+        //     世代クローズ以外のエラーは stderr に記録して runtimeSync.status='failed' として 200 を返す。
+        //   - workspace ルートの場合: そのランタイムの workspaceService でモデルプロバイダーを再読込。
         let runtimeSync: ServeModelProviderRuntimeSyncResult | undefined;
         if (primary && savedScope !== undefined) {
           try {
@@ -221,6 +272,13 @@ export function registerWorkspaceSubscriptionRoutes(
           ...(runtimeSync ? { runtimeSync } : {}),
         });
       } catch (error) {
+        // 【補足】エラーの種類ごとに HTTP ステータスへ変換する（接続が既に破棄されていれば何もしない）:
+        //   - ポリシー違反 → 403 auth_type_enforced
+        //   - OAuth/サブスクリプション API のエラー → 上流のステータス（4xx 以上）か 502。
+        //     retryAfterMs があれば Retry-After ヘッダー（秒）を付ける。
+        //   - 指定モデルがカタログに無い → 409 subscription_model_unavailable
+        //   - モデルカタログが空 → 502 subscription_models_unavailable
+        //   - それ以外 → 共通の sendBridgeError
         if (
           !res.destroyed &&
           error instanceof SubscriptionActivationPolicyError
@@ -269,6 +327,7 @@ export function registerWorkspaceSubscriptionRoutes(
         res.off('close', disconnect);
       }
     };
+  // 【補足】どちらも認証方式・モデルを書き換える影響の大きい操作なので strict な mutate を通す。
   app.post(
     '/auth/subscription/model',
     deps.mutate({ strict: true }),

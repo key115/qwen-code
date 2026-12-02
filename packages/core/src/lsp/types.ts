@@ -4,6 +4,14 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: LSP（Language Server Protocol）連携で使う型定義の集約先。
+// 前半はツールや UI が扱う結果型（位置・範囲・シンボル・診断・コードアクション等）と、
+// それらを提供する LspClient インターフェース。後半（「LSP Service Types」以降）は
+// サーバープロセス管理用の内部型（LspServerConfig / LspServerHandle / JsonRpcMessage 等）。
+// 主な利用箇所: packages/core/src/lsp/NativeLspClient.ts（LspClient の実装）、
+// packages/core/src/lsp/lsp-server-manager.ts（サーバー起動・管理）、
+// packages/core/src/tools/lsp.ts（Config.getLspClient() 経由でモデル向けツールから利用）。
+
 export interface LspPosition {
   line: number;
   character: number;
@@ -324,6 +332,10 @@ export interface LspServiceReinitializeResult {
   skipped: LspSkippedServer[];
 }
 
+// 【補足】LSP 機能の窓口となるインターフェース。Config が保持し（Config.getLspClient()）、
+// 実装は NativeLspClient（NativeLspService への委譲アダプター）。`getServerStatus?()` のように
+// `?` が付いたメソッドは実装が任意（オプショナルメソッド。Java のインターフェースの default メソッドとは違い、
+// 呼び出し側は `client.stop?.()` のように存在確認してから呼ぶ）。
 export interface LspClient {
   /**
    * Get the status of all configured LSP servers.
@@ -551,6 +563,9 @@ export interface LspSocketOptions {
  * 日本語
  * LSP サーバーのインスタンスの設定です。
  */
+// 【補足】サーバー 1 つ分の設定。packages/core/src/lsp/LspConfigLoader.ts が設定ファイルや拡張機能から
+// 読み込んで作る。フィールドを追加したら configHash.ts の lspServerConfigHash() への追加も必要
+// （satisfies による網羅性チェックでコンパイルエラーになる）。
 export interface LspServerConfig {
   /** Revision of the managed package supplying this language server. （この言語サーバーを提供する管理対象パッケージのリビジョンです。） */
   extensionArtifactRevision?: string;
@@ -598,6 +613,8 @@ export interface LspServerConfig {
  * 日本語
  * LSP の通信に使う JSON-RPC メッセージの形式です。
  */
+// 【補足】リクエスト（id + method）、応答（id + result/error）、通知（method のみ）を
+// 1 つの型で表す緩い形。どれかの判定は LspConnectionFactory.ts の routeMessage() が行う。
 export interface JsonRpcMessage {
   jsonrpc: string;
   id?: number | string;
@@ -642,6 +659,7 @@ export interface LspConnectionInterface {
  * 日本語
  * LSP サーバーのインスタンスの状態です。
  */
+// 【補足】状態遷移: NOT_STARTED → IN_PROGRESS（起動中）→ READY（初期化完了）または FAILED。
 export type LspServerStatus =
   | 'NOT_STARTED'
   | 'IN_PROGRESS'
@@ -729,6 +747,9 @@ export interface LspProcessDiagnostics {
   exitSignal?: string | null;
 }
 
+// 【補足】LSP 仕様の textDocumentSync 能力。数値は TextDocumentSyncKind で、
+// 0 = None（同期しない）、1 = Full（変更のたびに全文送信）、2 = Incremental（差分送信）。
+// サーバーは数値だけ、またはオブジェクト形式のどちらでも宣言できるので、ユニオン型で両方を受ける。
 export type LspTextDocumentSync =
   | 0
   | 1
@@ -744,6 +765,8 @@ export type LspTextDocumentSync =
  * 日本語
  * textDocumentSync の能力宣言を、文書の同期で必要な2つの情報に正規化します。送信するかを決めるサービスと、準備済みの印を付けるかを決めるマネージャーで同じ情報を使い、関連する2つの判定が食い違わないようにします。
  */
+// 【補足】数値形式なら change はその値、openClose は 0 以外なら true。オブジェクト形式なら
+// 各フィールドを読み、無ければ 0 / false とする。呼び出し元: native-lsp-service.ts と lsp-server-manager.ts。
 export function resolveTextDocumentSync(
   sync: LspTextDocumentSync | undefined,
 ): { change: 0 | 1 | 2; openClose: boolean } {
@@ -759,6 +782,8 @@ export function resolveTextDocumentSync(
  * 日本語
  * LSP サーバーのインスタンスを管理するハンドルです。
  */
+// 【補足】lsp-server-manager.ts がサーバー名ごとに 1 つ保持する、実行時の状態オブジェクト
+// （設定・状態・接続・プロセス・再起動回数・起動中の Promise など）。
 export interface LspServerHandle {
   /** Server configuration （サーバーの設定） */
   config: LspServerConfig;
@@ -807,8 +832,9 @@ export interface NativeLspServiceOptions {
  * 日本語
  * LSP 接続を作成した結果です。
  */
+// 【補足】lsp-server-manager.ts 内で接続処理の結果として使われる型。
 export interface LspConnectionResult {
-  /** The JSON-RPC connection （JSON-RPC 接続） */
+  /** The JSON-RPC connection （JSON-RPC の接続） */
   connection: LspConnectionInterface;
   /** Server process (for stdio transport) （サーバーのプロセス（標準入出力で接続する場合）） */
   process?: ChildProcess;
