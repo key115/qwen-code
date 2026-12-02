@@ -706,6 +706,10 @@ export function useDialogSelect<TItem extends DialogListItem<unknown>>(
       // registered: the cursor moves by ref while `scrollOffset` stays at the
       // rendered value, so Enter can land on a row the painted window never
       // showed. Re-check membership at commit time, mirroring the digit guard.
+      // 日本語: 矢印キーを押しっぱなしにすると、その連続入力はすべて最後の描画で登録された
+      // ハンドラーに渡される。カーソルは ref で動くが `scrollOffset` は描画時の値のままなので、
+      // Enter が描画窓に一度も表示されていない行に当たることがある。数字キーのガードと同様に、
+      // 確定時点で窓に含まれるかを再確認する。
       const painted = selectionWindow(
         scrollOffset,
         items.length,
@@ -721,6 +725,7 @@ export function useDialogSelect<TItem extends DialogListItem<unknown>>(
       if (item && !item.disabled) onSelect?.(item.value);
     }
   };
+  // 【補足】フォーカスを失ったら入力途中の数字を破棄する（依存配列なしなので毎描画後に実行）。
   useLayoutEffect(() => {
     if (!focused) clearNumberBuffer();
   });
@@ -730,6 +735,7 @@ export function useDialogSelect<TItem extends DialogListItem<unknown>>(
     activeIndex,
     // Handlers of a key or wheel burst read the live index, not the one this
     // render captured.
+    // 日本語: キーやホイールの連続入力のハンドラーは、この描画が捕捉した値ではなく最新のインデックスを読む。
     activeIndexRef: cursorRef,
     scrollOffset,
     setScrollOffset,
@@ -746,13 +752,13 @@ export interface DialogSelectProps<TItem extends DialogListItem<unknown>> {
   scrollOffset: number;
   maxItemsToShow?: number;
   showNumbers?: boolean;
-  /** Like BaseSelectionList, always render both arrows when enabled. */
+  /** Like BaseSelectionList, always render both arrows when enabled. （BaseSelectionList と同様、有効なら両方の矢印を常に描画する） */
   showScrollArrows?: boolean;
   focused?: boolean;
   onHover?: (index: number) => void;
-  /** Wheel: move the highlight by one row per notch. */
+  /** Wheel: move the highlight by one row per notch. （ホイール: 1 ノッチごとにハイライトを 1 行動かす） */
   onWheel?: (direction: 'up' | 'down') => void;
-  /** Click-to-choose (highlight + select in one gesture). */
+  /** Click-to-choose (highlight + select in one gesture). （クリックで選ぶ: 1 回の操作でハイライトと選択を行う） */
   onSelectIndex?: (index: number) => void;
   renderLabel?: (
     item: TItem,
@@ -764,6 +770,13 @@ export interface DialogSelectProps<TItem extends DialogListItem<unknown>> {
  * Presentational selection list. Row anatomy is BaseSelectionList parity:
  * 2-wide `›` indicator, right-aligned `N.` number column, then the label;
  * selected rows use the success color, disabled rows dim.
+ *
+ * 日本語
+ * 表示専用の選択リスト。行の構成は BaseSelectionList と同じ: 2 桁幅の `›` インジケーター、
+ * 右寄せの `N.` 番号列、そしてラベル。選択中の行は成功色（緑）、無効行は薄い色で表示する。
+ * 【補足】状態は持たず、useDialogSelect() の戻り値（activeIndex / scrollOffset / selectIndex 等）を
+ * props で受け取る。renderLabel を渡すと行ラベルの描画を差し替えられる。
+ * window_ は selectionWindow() で計算した表示範囲で、items.slice() で見えている行だけ描画する。
  */
 export function DialogSelect<TItem extends DialogListItem<unknown>>(
   props: DialogSelectProps<TItem>,

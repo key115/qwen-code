@@ -46,6 +46,13 @@
 // この場合は `--resume` で同じ実行を次の呼び出しに引き継ぎ、新しい時間枠を使う。
 // `runBuildTest` 参照。
 
+// 【補足】このファイルの役割: `/review` の Build & Test 観点（build-test コマンド）の時間予算定数を 1 か所に集める。
+// - build-test.ts が DEFAULT_COMMAND_TIMEOUT_S / DEFAULT_WHOLE_CALL_BUDGET_S を CLI オプションの既定値に使う。
+// - lib/agent-briefs.ts と agent-prompt.ts がエージェント指示書に SHELL_TOOL_MAX_TIMEOUT_MS と MAX_RESUME_CALLS を埋め込む。
+// - base-tree.ts と lib/npm-toolchain.ts も DEFAULT_WHOLE_CALL_BUDGET_S を参照する。
+// 数値の関係: 600 秒（シェル上限）- 30 秒（余裕）= 570 秒（1 回の呼び出し全体の既定予算）、
+// 各コマンドの期限 540 秒は 570 秒の内側に収まる。収まらない分は `--resume` で最大 3 回継続する。
+
 /**
  * The shell tool's own hard maximum, which the agent's brief welds onto every
  * long review command (`build-test`, `test-efficacy`). Exported so the briefs

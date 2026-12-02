@@ -12,7 +12,21 @@
  * (ui/components/StatsSessionTab.tsx) driven by the real
  * `uiTelemetryService` metrics + `computeSessionStats`, so `/stats` shows the
  * same numbers/sections as the original. Tab/shift+tab switch, Esc closes.
+ *
+ * 日本語
+ * OpenTUI ネイティブの Stats / Skills ダイアログ（#8677 の同等性対応の続き）。
+ * Stats ダイアログは ink の `StatsDialog` の Session タブ（ui/components/StatsSessionTab.tsx）を
+ * 忠実に移植したもので、実際の `uiTelemetryService` のメトリクスと `computeSessionStats` を使うため、
+ * `/stats` は元と同じ数値・セクションを表示する。Tab/Shift+Tab でタブを切り替え、Esc で閉じる。
  */
+
+// 【補足】このファイルの役割: `/stats`（セッション統計）と `/skills`（利用可能なスキル一覧）の
+// OpenTUI 版ダイアログ。
+//  - OpenTuiStatsDialog: core の uiTelemetryService（packages/core/src/telemetry/uiTelemetry.ts）が
+//    集計したトークン数・ツール呼び出し数・API 時間などを表示する。'update' イベントを購読して表示中も更新する。
+//  - OpenTuiSkillsDialog: Config.getSkillManager().listSkills() を非同期に呼び、スキル名と説明を
+//    スクロール可能な <scrollbox> に一覧表示する。
+// 呼び出し元: opentui-dialog-mount.tsx（両ダイアログ）、dialogs-settings.tsx（Stats を埋め込み表示）。
 
 import {
   useEffect,
@@ -47,7 +61,10 @@ import { scrollDialogLayout } from './dialogs-core.js';
 import { dialogAreaWidth } from './dialogs-shared.js';
 import { truncateToWidth } from '../utils/textUtils.js';
 
-/** Close the dialog on a raw Escape, like the other dialog hosts. */
+/** Close the dialog on a raw Escape, like the other dialog hosts. （他のダイアログのホストと同様、生の Escape 入力でダイアログを閉じる） */
+// 【補足】2 段構え: (1) レンダラーの生入力ハンドラーで単独の ESC バイト（'\x1b'）を直接捕まえる。
+// true を返すと入力を消費したことになり、他のハンドラーには渡らない【推測】。
+// (2) 念のため、解析済みキーイベント（useKeyboard）でも escape を拾う。
 function useEscToClose(onClose: () => void, enabled: boolean) {
   const renderer = useRenderer();
   useLayoutEffect(() => {
@@ -62,12 +79,16 @@ function useEscToClose(onClose: () => void, enabled: boolean) {
   }, [renderer, onClose, enabled]);
   // Fallback: also close via the parsed-key path in case the lone-ESC raw
   // sequence is swallowed by the input parser.
+  // 日本語: フォールバック: 単独 ESC の生シーケンスが入力パーサーに飲み込まれた場合に備え、
+  // 解析済みキーの経路でも閉じる。
   useKeyboard((key) => {
     if (!enabled) return;
     if (toOriginalKey(key).name === 'escape') onClose();
   });
 }
 
+// 【補足】統計表示の「ラベル: 値」レイアウト用の小部品。LABEL_W はラベル列の固定幅（桁）。
+// Row は通常行、SubRow は `»` 付きで字下げした子項目行、SectionTitle は太字のセクション見出し。
 const LABEL_W = 28;
 
 const Row = ({ label, children }: { label: string; children?: ReactNode }) => (
@@ -106,6 +127,8 @@ const SectionTitle = ({ children }: { children?: ReactNode }) => (
   </box>
 );
 
+// 【補足】タブ名のユニオン型。'activity' と 'efficiency' のタブは、この移植版では同じ簡易表示
+// （リクエスト数・入出力トークン・モデル別内訳）を見出しだけ変えて表示する。
 type StatsTabName = 'session' | 'activity' | 'efficiency';
 const TABS: Array<{ name: StatsTabName; label: string }> = [
   { name: 'session', label: 'Session' },
@@ -116,15 +139,17 @@ const TABS: Array<{ name: StatsTabName; label: string }> = [
 export function OpenTuiStatsDialog(props: {
   config: Config | null | undefined;
   onClose: () => void;
-  /** Embedded hosts pass false while their own focus zone owns the keys. */
+  /** Embedded hosts pass false while their own focus zone owns the keys. （埋め込み先のホストは、自分のフォーカス領域がキーを持っている間 false を渡す） */
   isFocused?: boolean;
-  /** The popup region's row budget; the stats body does not window, so it is ignored. */
+  /** The popup region's row budget; the stats body does not window, so it is ignored. （ポップアップ領域の行数予算。統計の本体は窓表示しないので無視される） */
   availableTerminalHeight?: number;
 }) {
   const { config, onClose, isFocused = true } = props;
   const [tab, setTabState] = useState<StatsTabName>('session');
   // A held Tab hands the whole burst to the handler from the last render, so
   // the cycle must read where the previous key of the burst landed.
+  // 日本語: Tab を押しっぱなしにすると、連続入力のすべてが最後の描画時のハンドラーに渡される。
+  // そのため切り替えの巡回は、直前のキーで移動した先を（state ではなく ref から）読む必要がある。
   const tabRef = useRef(tab);
   tabRef.current = tab;
   const setTab = (next: StatsTabName) => {
@@ -133,6 +158,10 @@ export function OpenTuiStatsDialog(props: {
   };
   // Re-render on every telemetry update so stats stay live while the dialog
   // is open (ink re-renders via SessionStatsProvider's update event).
+  // 日本語: テレメトリが更新されるたびに再描画し、ダイアログを開いている間も統計を最新に保つ
+  // （ink は SessionStatsProvider の update イベント経由で再描画する）。
+  // 【補足】`const [, forceUpdate]` は配列の分割代入で 1 番目（値）を捨てている。数値を増やすだけの
+  // state 更新で強制的に再描画させる React の定番テクニック。リスナーはアンマウント時に off で解除する。
   const [, forceUpdate] = useState(0);
   useEffect(() => {
     const handler = () => forceUpdate((n) => n + 1);
@@ -154,6 +183,11 @@ export function OpenTuiStatsDialog(props: {
     }
   });
 
+  // 【補足】描画のたびに最新のメトリクスを取得して集計する:
+  //  - セッション ID があればそのセッション分のメトリクス、なければ全体のメトリクス
+  //  - computeSessionStats: ツール成功率・API/ツール時間の割合などを算出（ui/utils/computeStats.ts）
+  //  - 全モデル分の入力（prompt）・出力（candidates）・キャッシュ済みトークンを合計し、キャッシュ率を出す
+  //  - computeGenerationRates: 直近/平均の TTFT（最初のトークンまでの時間）と TPS（トークン/秒）
   const sessionId = config?.getSessionId?.();
   const metrics = sessionId
     ? uiTelemetryService.getMetricsForSession(sessionId)
@@ -198,9 +232,17 @@ export function OpenTuiStatsDialog(props: {
       // strokes, so a frame taller than the region still paints its border
       // past it, and a body with an explicit height windows itself from the
       // region budget instead of relying on the clip (Decision 71).
+      //
+      // 日本語
+      // 縮むことができる枠だと、高さの短い領域がテキスト行を 0 行まで押しつぶし、行同士が重なって
+      // 描画される。自然な高さのままにしておけば行が連続し、ink が /stats で行うのと同様に、
+      // 領域のクリップが末尾で切り落とせる。クリップは子のテキストは切るが枠自身の線は切らないので、
+      // 領域より高い枠はその外にも枠線を描いてしまう。そのため高さを明示した本体は、クリップに頼らず
+      // 領域の予算から自分で窓を決める（設計判断 Decision 71。
+      // docs/design/2026-09-10-opentui-parity-defect-sweep.md 参照）。
       flexShrink={0}
     >
-      {/* Tab bar */}
+      {/* Tab bar （タブバー） */}
       <box flexDirection="row">
         {TABS.map((t) => {
           const active = t.name === tab;
@@ -407,10 +449,14 @@ export function OpenTuiStatsDialog(props: {
 }
 
 /** The port's own body cap; ink windows its list at
- * Math.min(15, Math.max(1, residual)) (SkillsManagerDialog). */
+ * Math.min(15, Math.max(1, residual)) (SkillsManagerDialog).
+ *
+ * 日本語
+ * この移植版独自の本体行数の上限。ink（SkillsManagerDialog）はリストを
+ * Math.min(15, Math.max(1, 残り行数)) の窓で表示する。 */
 const SKILLS_BODY_ROWS = 12;
 
-/** The skills frame's rows outside the scrollbox: border 2, padding 2, title 1, body margin 1. */
+/** The skills frame's rows outside the scrollbox: border 2, padding 2, title 1, body margin 1. （skills の枠のうち scrollbox の外側にある行数: 枠線 2、パディング 2、タイトル 1、本体の余白 1） */
 const SKILLS_FRAME_CHROME_ROWS = 6;
 
 interface SkillRow {
@@ -421,7 +467,7 @@ interface SkillRow {
 export function OpenTuiSkillsDialog(props: {
   config: Config | null | undefined;
   onClose: () => void;
-  /** The popup region's row budget; the scrollbox windows its height from it. */
+  /** The popup region's row budget; the scrollbox windows its height from it. （ポップアップ領域の行数予算。scrollbox の高さはここから決まる） */
   availableTerminalHeight?: number;
 }) {
   const { config, onClose } = props;
@@ -432,6 +478,11 @@ export function OpenTuiSkillsDialog(props: {
   // so the body's explicit height windows itself from what the region leaves
   // after the frame's chrome: border and padding 4, the title row 1, the
   // body's margin row 1. Without a budget the body keeps its twelve rows.
+  // 日本語: 枠は縮められず、領域のクリップも枠線は切れないので、本体の明示的な高さは、枠の装飾
+  // （枠線とパディング 4、タイトル行 1、本体の余白行 1）を除いた領域の残りから窓を決める。
+  // 予算がなければ本体は 12 行のまま。
+  // 【補足】scrollDialogLayout（dialogs-core.ts）は { compact, border, bodyRows } を返す。
+  // 領域が装飾行数以下なら compact（タイトルとパディングを省略）、3 行未満なら枠線も省略する。
   const regionHeight = clampDialogHeight(props.availableTerminalHeight);
   const { width } = useTerminalDimensions();
   const bodyLayout = scrollDialogLayout(
@@ -440,6 +491,8 @@ export function OpenTuiSkillsDialog(props: {
     SKILLS_BODY_ROWS,
   );
   const contentWidth = Math.max(1, dialogAreaWidth(width) - 6);
+  // 【補足】スキル一覧の非同期読み込み。SkillManager が無ければ即座に読み込み完了扱い。
+  // alive フラグでアンマウント後の state 更新を防ぐ。読み込み失敗は握りつぶして「no skills available」を表示する。
   useEffect(() => {
     let alive = true;
     const mgr = config?.getSkillManager?.();
@@ -483,6 +536,14 @@ export function OpenTuiSkillsDialog(props: {
       // strokes, so a frame taller than the region still paints its border
       // past it, and a body with an explicit height windows itself from the
       // region budget instead of relying on the clip (Decision 71).
+      //
+      // 日本語
+      // （Stats ダイアログの同じコメントと同内容）縮むことができる枠だと、短い領域がテキスト行を 0 行まで
+      // 押しつぶして重ねて描画してしまう。自然な高さなら行が連続し、領域のクリップが末尾で切れる。
+      // ただしクリップは枠線を切らないので、高さを明示した本体（下の scrollbox）は領域の予算から
+      // 自分で窓を決める（Decision 71）。
+      // 【補足】scrollbox の key に幅・行数・compact を含めているのは、これらが変わったときに
+      // スクロール位置ごと作り直させるため【推測】。
       flexShrink={0}
     >
       {!bodyLayout.compact ? (

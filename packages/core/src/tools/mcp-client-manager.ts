@@ -7,7 +7,7 @@
 // 【補足】このファイルの役割: 設定された全 MCP（Model Context Protocol）サーバーへの接続を管理する
 // McpClientManager を定義する。主な責務:
 //   - 起動時/設定変更時のツール発見（discoverAllMcpTools 系）と ToolRegistry への登録
-//   - サーバーごとの McpClient の生成・切断・再接続、ヘルスチェック（定期 ping）と自動再接続
+//   - サーバーごとの McpClient の生成・切断・再接続、ヘルスチェック（一定間隔でクライアントの接続状態を確認）と自動再接続
 //   - クライアント数の予算（budget。warn/enforce/off）管理と、警告・拒否イベントの通知
 //   - 共有トランスポートプール（mcp-transport-pool.ts）経由の接続（daemon/serve モード）
 //   - 遅延起動（lazy spawn）のサーバーに対するリソース読み込み（readResource）
@@ -67,8 +67,9 @@ import { warnOnUnmatchedEagerToolEntries } from '../permissions/eager-allowlist-
 import { warnOnUnmatchedDisabledToolEntries } from '../permissions/disabled-tools-coverage.js';
 
 const debugLogger = createDebugLogger('MCP');
-// 【補足】実行時に追加される MCP 設定に付く内部フラグ名。「同名サーバーが既に無い場合だけ追加する」
-// ことを示す目的と思われる。【推測】
+// 【補足】実行時に追加される MCP 設定に付く内部フラグ名。packages/cli/src/serve/acp-http/index.ts が
+// 設定に付与し、addRuntimeMcpServer() が読む。このフラグ付きの追加は、同名の実行時サーバーが既にあり
+// 互換でない（フラグ無し、または接続 ID が異なる）場合に 'runtime_name_conflict' としてスキップされる。
 export const RUNTIME_MCP_IF_ABSENT_CONFIG_FLAG = '__qwenRuntimeMcpIfAbsent';
 
 /**
@@ -2770,7 +2771,9 @@ export class McpClientManager {
   }
 
   // 【補足】各サーバーが initialize 時に返した instructions（モデル向けの利用説明）を集める。
-  // システムプロンプトへの埋め込みなどに使われる【推測】。
+  // ToolRegistry.getMcpServerInstructions() 経由で packages/core/src/core/client.ts の
+  // queueMcpServerInstructionsReminder() や core/environmentContext.ts の
+  // buildMcpServerInstructionsReminder() に渡り、モデル向けのリマインダーになる。
   getServerInstructions(): Map<string, string> {
     const instructions = new Map<string, string>();
     for (const [serverName, client] of this.clients) {
@@ -3115,6 +3118,8 @@ export class McpClientManager {
         // バックグラウンド経路が、ユーザーが無視するよう指示したツールを黙って再登録してしまう。
         // 起動時に承認待ちだったプロジェクトサーバー（`.mcp.json`）もここでは無効化サーバーと全く同じに扱う:
         // 決して再接続せず、前のパスで接続済みなら取り壊す。
+        // 【注意: 実装との差異】「line ~102」は古い行番号。対応する処理は discoverAllMcpTools() 内の
+        // `isMcpServerDisabled(name)` によるスキップ箇所。
         if (
           cliConfig.isMcpServerDisabled(name) ||
           cliConfig.isMcpServerPendingApproval?.(name)
@@ -3691,7 +3696,9 @@ export class McpClientManager {
   //     （拒否なら BudgetExhaustedError）、McpClient を生成してタイムアウト付きで接続する。
   //   - 接続失敗時は、この呼び出しが新規予約した場合だけスロット解放・クライアント削除を行う。
   // options.signal は中断シグナル（AbortSignal）で、呼び出し側のキャンセルを読み込み要求に伝える。
-  // 【補足】主な呼び出し元: ToolRegistry 経由の MCP リソース読み込み（mcp-tool.ts の MCP App リソース読み込みなど）【推測】。
+  // 【補足】主な呼び出し元: packages/core/src/tools/tool-registry.ts の readMcpResource()。その先は
+  // core/src/tools/read-mcp-resource.ts（リソース読み込みツール）や cli/src/ui/hooks/atCommandProcessor.ts
+  // （@ 参照でのリソース添付）から呼ばれる。
   async readResource(
     serverName: string,
     uri: string,

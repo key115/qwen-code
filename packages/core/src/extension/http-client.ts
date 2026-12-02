@@ -7,8 +7,8 @@
 // 【補足】このファイルの役割: 拡張機能（extension）のダウンロード等で使う HTTP クライアント
 // モジュールを URL のプロトコルに応じて選ぶ小さなヘルパー。
 // Node.js では http と https が別モジュールなので、URL ごとに切り替える必要がある。
-// 主な呼び出し元: packages/core/src/extension/github.ts（GitHub リリースのダウンロード）、
-// marketplace.ts、npm.ts などのネットワーク取得処理。
+// 主な呼び出し元: 同ディレクトリの marketplace.ts（マーケットプレイス JSON の取得）、
+// npm.ts（npm レジストリのメタデータ・tarball の取得）。github.ts は https 限定のため使わない。
 
 import * as http from 'node:http';
 import * as https from 'node:https';

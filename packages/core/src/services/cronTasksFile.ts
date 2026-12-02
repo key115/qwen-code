@@ -917,7 +917,8 @@ export async function readCronTasks(
 
 // 【補足】タスク配列をアトミックに書き込む（一時ファイルに書いてから rename する方式【推測】:
 // utils/atomicFileWrite.ts の atomicWriteJSON）。assertCanCommit は、書き込み直前に「まだ書いてよいか」
-// （例: スケジューラーが破棄されていないか）を確認するためのコールバックで、ダメなら例外で中止させる。
+// （例: packages/cli/src/serve/routes/scheduled-tasks.ts が渡す target.assertGenerationOpen ――
+// ワークスペースランタイムの世代がまだ閉じていないか）を確認するためのコールバックで、ダメなら例外で中止させる。
 export async function writeCronTasks(
   projectRoot: string,
   tasks: DurableCronTask[],

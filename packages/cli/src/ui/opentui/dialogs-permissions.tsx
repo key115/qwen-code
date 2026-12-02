@@ -371,9 +371,9 @@ export function OpenTuiPermissionsDialog(props: OpenTuiPermissionsDialogProps) {
     cursorRef: completionIndexRef,
     setCursor: setCompletionIndex,
   } = useBatchSafeCursor();
-  // 【補足】useLineEdit（line-edit.ts）は 1 行入力欄のカーソル移動・挿入・削除を扱うフック。第 3 引数は
-  // 編集状態をリセットするためのキーで、ディレクトリ入力では dirInputEpoch を混ぜて、補完確定時などに
-  // カーソル位置を作り直せるようにしている【推測】。
+  // 【補足】useLineEdit（line-edit.ts）は 1 行入力欄のカーソル移動・挿入・削除を扱うフック。第 3 引数 mountKey が
+  // 変わると入力欄を「新しくマウントされた」ものとして扱い、カーソルを値の末尾に置く。ディレクトリ入力では
+  // dirInputEpoch を混ぜており、Tab で補完を確定したときにカーソルを末尾へ移すために使う。
   const ruleLine = useLineEdit(
     newRuleInput,
     (text) => {
@@ -625,6 +625,9 @@ export function OpenTuiPermissionsDialog(props: OpenTuiPermissionsDialogProps) {
     scopeItems.length,
     10,
   );
+  // 【補足】保存先スコープの選択で Enter → onAddRule(ルール文字列, タブの種類, スコープ) で追加を依頼し、一覧に戻る。
+  // `activeTab.id as PermissionRuleEntry['type']` は 'workspace' を除いた型への型アサーション
+  // （この画面はルール系タブからしか到達しないため安全）。
   const scopeList = useDialogSelect({
     items: scopeItems,
     focused: view === 'add-rule-scope',
@@ -641,6 +644,7 @@ export function OpenTuiPermissionsDialog(props: OpenTuiPermissionsDialogProps) {
     },
   });
 
+  // 【補足】タブ切り替え。検索語をリセットし、workspace タブならディレクトリ一覧、それ以外はルール一覧の画面にする。
   const cycleTab = (direction: 1 | -1) => {
     const newIndex =
       (tabIndexRef.current + direction + tabs.length) % tabs.length;
@@ -650,6 +654,14 @@ export function OpenTuiPermissionsDialog(props: OpenTuiPermissionsDialogProps) {
     setView(newTab.id === 'workspace' ? 'ws-dir-list' : 'rule-list');
   };
 
+  // 【補足】画面（view）ごとのキー処理。先頭のガードは、同じ連続入力の中で既に画面が切り替わっていたら
+  // （viewRef が描画時の view と違ったら）古い画面のハンドラーとして処理しないためのもの。
+  // キーを離したイベント（release）も無視する。画面ごとの主な操作:
+  //  - rule-list: Esc（検索クリア/閉じる）、Tab/←/→（タブ切り替え）、文字入力（検索）
+  //  - add-rule-input: Enter で parseRule による構文チェック → OK ならスコープ選択へ
+  //  - add-rule-scope: Esc で入力画面に戻る（選択自体は scopeList が処理）
+  //  - delete-confirm / ws-remove-confirm: Enter で削除を依頼、Esc で戻る
+  //  - ws-add-dir-input: Enter で validateWorkspaceDirectory → OK なら追加を依頼、Tab/↑/↓ で補完候補を操作
   useKeyboard((key) => {
     if (viewRef.current !== view || key.eventType === 'release') return;
     const original = toOriginalKey(key);
@@ -765,6 +777,9 @@ export function OpenTuiPermissionsDialog(props: OpenTuiPermissionsDialogProps) {
         // ink's handleAddDirSubmit returns early on empty input — the user
         // stays in the form instead of silently dropping back to the list
         // (validateWorkspaceDirectory's empty-input sentinel is falsy).
+        // 日本語: ink の handleAddDirSubmit は空入力なら早期 return する。ユーザーは黙って一覧に戻されるのではなく
+        // フォームに留まる（validateWorkspaceDirectory が空入力に返す目印 error: '' は偽値なので、
+        // ここで先に弾く必要がある）。
         if (!dirLine.text.trim()) return;
         const result = validateWorkspaceDirectory(dirLine.text, directories);
         if (result.error) {
@@ -785,6 +800,12 @@ export function OpenTuiPermissionsDialog(props: OpenTuiPermissionsDialogProps) {
         // painted list can lag a character typed in this same read. Recompute
         // from the live value: dropping the key loses the Tab, and selecting
         // from the painted list applies a candidate the edit already ruled out.
+        // 日本語: 1 回の標準入力の読み取りは、それを登録した描画のハンドラーに配送され続けるので、
+        // 描画済みの候補リストは同じ読み取りで入力された文字に追いついていないことがある。そこで最新の
+        // 値から候補を計算し直す: キーを捨てると Tab が失われ、描画済みのリストから選ぶと、
+        // 入力によって既に除外された候補を適用してしまう。
+        // 【補足】Tab は候補を確定（末尾に '/' を付けて入力欄を置き換え、dirInputEpoch を進めてカーソルを末尾へ）、
+        // ↑/↓ は候補の選択位置を巡回する。
         const candidates = directoryCompletions(dirLine.text).slice(
           0,
           completionRows,
@@ -831,6 +852,9 @@ export function OpenTuiPermissionsDialog(props: OpenTuiPermissionsDialogProps) {
     }
   });
 
+  // 【補足】貼り付け（ブラケットペースト）の処理。入力欄が表示されている画面でだけ受け付け、
+  // decodePasteBytes でバイト列を文字列にし、normalizePastedText で正規化してから挿入する。
+  // event.preventDefault() で既定の処理（他のハンドラーへの伝播）を止める。
   usePaste((event) => {
     if (viewRef.current !== view) return;
     const line =
@@ -843,6 +867,9 @@ export function OpenTuiPermissionsDialog(props: OpenTuiPermissionsDialogProps) {
     // These fields paint one line, so a kept break hides everything the caret
     // left behind while Enter still submits the whole buffer. The shared
     // normalizer must keep breaks for the composer; flatten here only.
+    // 日本語: これらの入力欄は 1 行しか描画しないので、改行を残すとカーソルより前の内容がすべて見えなくなるのに、
+    // Enter ではバッファ全体が送信されてしまう。共通の正規化処理は入力欄（composer）のために改行を残す
+    // 必要があるので、平坦化（改行を空白に置換）はここだけで行う。
     const text = normalizePastedText(decodePasteBytes(event.bytes)).replace(
       /[\r\n]+/g,
       ' ',
@@ -860,6 +887,8 @@ export function OpenTuiPermissionsDialog(props: OpenTuiPermissionsDialogProps) {
       : '';
 
   // --- Workspace sub-views ---
+  // 日本語: --- Workspace タブの各画面 ---
+  // 【補足】以下は view と activeTab に応じて画面全体を返し分ける（早期 return による画面の切り替え）。
 
   if (activeTab.id === 'workspace' && view === 'ws-add-dir-input') {
     return (
@@ -996,6 +1025,7 @@ export function OpenTuiPermissionsDialog(props: OpenTuiPermissionsDialogProps) {
   }
 
   // --- Rule sub-views ---
+  // 日本語: --- ルール系タブ（Allow/Ask/Deny）の各画面 ---
 
   if (view === 'add-rule-input') {
     return (
@@ -1111,6 +1141,9 @@ export function OpenTuiPermissionsDialog(props: OpenTuiPermissionsDialogProps) {
   }
 
   // --- Default: rule list view ---
+  // 日本語: --- 既定: ルール一覧画面 ---
+  // 【補足】id="screen-reader-*" の属性は、スクリーンリーダー向けのプレーンテキスト出力が
+  // 入力欄・カーソル位置・選択中タブを判別するための目印【推測】。
 
   return (
     <box flexDirection="column">
@@ -1172,6 +1205,7 @@ export function OpenTuiPermissionsDialog(props: OpenTuiPermissionsDialogProps) {
         {searchQuery ? (
           // A query longer than the box would wrap it onto a second content
           // row the chrome budget does not pay for.
+          // 日本語: 箱より長い検索語は、装飾の予算が払っていない 2 行目に折り返してしまうので切り詰める。
           <text
             id={`screen-reader-caret-active-${cpLen(searchQuery)}`}
             fg={C.text}

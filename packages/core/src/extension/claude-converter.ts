@@ -1290,6 +1290,7 @@ export function mergeClaudeConfigs(
   }
 
   // Start with plugin.json config (if exists)
+  // plugin.json の設定（あれば）から始める
   const merged: ClaudePluginConfig = pluginConfig
     ? { ...pluginConfig }
     : {
@@ -1470,6 +1471,8 @@ async function resolvePluginSource(
 
     // The lexical check is string-only; reject a source that reaches outside
     // the marketplace dir through a symlink before copying it in.
+    // 字句的なチェックは文字列のみ。コピーする前に、シンボリックリンク経由でマーケットプレイスの
+    // ディレクトリ外へ届くソースを拒否する。
     if (!realPathWithin(sourcePath, marketplaceDir)) {
       throw new Error(
         `Plugin source "${sanitizeForError(source)}" resolves through a symlink outside the marketplace directory`,
@@ -1478,16 +1481,20 @@ async function resolvePluginSource(
 
     // If source path equals marketplace dir (source is '.' or ''),
     // return marketplaceDir directly to avoid copying to subdirectory of self
+    // ソースのパスがマーケットプレイスのディレクトリと等しい（source が '.' や ''）場合は、
+    // 自分自身のサブディレクトリへコピーするのを避けるため、marketplaceDir をそのまま返す
     if (path.resolve(sourcePath) === path.resolve(marketplaceDir)) {
       return { pluginSource: marketplaceDir, externalContent: false };
     }
 
     // Copy to plugin directory
+    // プラグインディレクトリへコピーする
     await fs.promises.cp(sourcePath, pluginDir, { recursive: true });
     return { pluginSource: pluginDir, externalContent: false };
   }
 
   // Handle object source (github or url)
+  // オブジェクトのソース（github または url）を扱う
   if (source.source === 'github') {
     const installMetadata: ExtensionInstallMetadata = {
       source: `https://github.com/${source.repo}`,
@@ -1521,10 +1528,13 @@ async function resolvePluginSource(
   if (source.source === 'git-subdir') {
     // The plugin lives in a subdirectory of a git repository. Clone the repo
     // (pinned to the provided ref/sha when present) and return the subdir.
+    // プラグインは git リポジトリのサブディレクトリにある。リポジトリをクローンし
+    // （ref/sha が指定されていればそれに固定）、そのサブディレクトリを返す。
     const installMetadata: ExtensionInstallMetadata = {
       source: source.url,
       type: 'git',
       // Prefer the immutable SHA pin when present; fall back to a named ref.
+      // 不変の SHA 固定があればそれを優先し、無ければ名前付きの ref にフォールバックする。
       ref: source.sha || source.ref,
       originSource: 'Claude',
       networkPolicy,
@@ -1532,6 +1542,8 @@ async function resolvePluginSource(
     await cloneFromGit(installMetadata, pluginDir, signal);
     // `source.path` comes from an untrusted manifest. Confine it to the cloned
     // repo so a value like "../../.ssh" (or an absolute path) cannot escape.
+    // `source.path` は信頼できないマニフェストから来る。クローンしたリポジトリ内に限定し、
+    // "../../.ssh"（や絶対パス）のような値で外へ出られないようにする。
     if (!source.path || source.path === '.' || path.isAbsolute(source.path)) {
       throw new Error(
         `Invalid plugin subdirectory "${sanitizeForError(String(source.path))}" for ${sanitizeForError(source.url)}`,
@@ -1554,6 +1566,10 @@ async function resolvePluginSource(
     // subdir as a symlink whose name stays inside the clone but whose target
     // escapes it (e.g. `evil -> /etc`). Re-verify the real path before
     // returning it as the copy source.
+    // 上の字句的な `startsWith` チェックは文字列のみ。`cloneFromGit` は macOS/Linux ではシンボリックリンクを
+    // チェックアウトするので、悪意あるリポジトリは、名前はクローン内に収まるがリンク先は外へ出る
+    // シンボリックリンク（例: `evil -> /etc`）としてサブディレクトリをコミットできる。
+    // コピー元として返す前に実パスで再検証する。
     if (!realPathWithin(subDir, pluginDir)) {
       throw new Error(
         `Plugin subdirectory "${sanitizeForError(source.path)}" resolves through a symlink outside the repository root of ${sanitizeForError(source.url)}`,

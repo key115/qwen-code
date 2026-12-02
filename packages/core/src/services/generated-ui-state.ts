@@ -125,13 +125,13 @@ function parsePayload(value: unknown): GeneratedUiStateRecordPayload | null {
   return payload as unknown as GeneratedUiStateRecordPayload;
 }
 
-/** Restore active values and the revision floor from the entire transcript. （トランスクリプト全体から、有効な値とリビジョンの下限を復元する） */
 // 【補足】手順:
 // 1. selectActiveGeneratedUiStateRecordUuids()（utils/transcript-records.ts）で、現在のアクティブな
 //    会話ブランチにぶら下がっている保存レコードの UUID だけを選ぶ。
 // 2. 全保存レコードを順に走査し、maxRevision は放棄ブランチも含め全件から最大値を取る
 //    （巻き戻し後に同じ revision 番号を再利用して混乱しないように単調増加を保証するため）。
 // 3. アクティブなレコードだけを cardId ごとの状態として Map に入れる（後のレコードで上書き = 最新が残る）。
+/** Restore active values and the revision floor from the entire transcript. （トランスクリプト全体から、有効な値とリビジョンの下限を復元する） */
 export function restoreGeneratedUiStates(
   records: readonly StateRecordLike[],
   activeRecordUuids: readonly string[],

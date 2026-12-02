@@ -31,6 +31,13 @@ import type { AgentRecord } from './transcripts.js';
 import { serializedArgsNamePath } from './transcripts.js';
 import { briefPath } from './prompt-record.js';
 
+// 【補足】このファイルの役割: レビューのサブエージェントが「割り当てられた仕事を本当にしたか」を、
+// トランスクリプトから解析した AgentRecord（lib/transcripts.ts）に基づいて判定する基本述語群。
+// - lib/layer-audit-gate.ts が readBrief() を、lib/retirement.ts が readFindingsPointer() を使う。
+// - lib/coverage.ts や recover-findings.ts も chunkOfKey() 等を組み合わせて使う。
+// いずれも「パス名の言及」ではなく「成功したツール呼び出しの引数がパスと完全一致するか」で判定し、
+// `.bak` のような似た名前や、grep/ls での言及だけを「読んだ」と誤認しないようにしている。
+
 /**
  * An agent's own declaration that its chunk cannot be reviewed. Anchored to a
  * line start so a quotation indented into prose does not match; the chunk
@@ -52,6 +59,8 @@ const UNCOVERABLE_RE = /^\s*Uncoverable:\s*chunk\s+(\d+)\b/im;
 // キーが割り当てるチャンク。
 // chunk-13 は 13、個別監査用の reverse-audit--chunk-13--round-2--<digest> などは --chunk-N の部分に番号を持つ。
 // 単純な形式だけを解析すると後者からは番号を取れず、本番の起動指示には「chunk N of M」行もないため、チャンクを直接担当する監査者に限って差分を読んだかを確認できなくなっていた。
+// 【補足】`a ?? b` は a が null/undefined のときだけ b を評価する（Null 合体演算子）。RegExp.exec は
+// 不一致で null を返すので、まず完全形 `chunk-N`、だめなら `--chunk-N` 区切りを試す。どちらも無ければ null。
 export function chunkOfKey(key: string): number | null {
   const m = /^chunk-(\d+)$/.exec(key) ?? /--chunk-(\d+)(?:--|$)/.exec(key);
   return m ? Number(m[1]) : null;
@@ -97,6 +106,8 @@ export function declaresOwnUncoverable(
 // このラッパーは記録内の呼び出し一覧に同じ判定を適用するだけで、以下の各パス判定もここを通る。
 // findings.ts の非公開 namesPath は文章中で単語の境界にあるパス名を認識し、指示書の削除コマンドでも名前への言及として数える。
 // 両者をまとめると指示書を開かずに削除しても openedBrief を満たしてしまうので、用途の違いが分かるよう名前を分ける。
+// 【補足】serializedArgsNamePath は引数の JSON 文字列に `JSON.stringify(path)`（前後の二重引用符付き）が
+// 含まれるかを見るので、`"…/x.brief.md"` には一致しても `"…/x.brief.md.bak"` には一致しない。
 function argsNameExactPath(args: readonly string[], path: string): boolean {
   return args.some((a) => serializedArgsNamePath(a, path));
 }

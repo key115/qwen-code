@@ -11,7 +11,20 @@
  * hook + FolderTrustDialog pair. The ink hook imports FolderTrustChoice from
  * the ink component file, so reusing it would drag ink into the opentui
  * graph — the logic is inlined here, keyed directly on TrustLevel.
+ *
+ * 日本語
+ * 起動時のフォルダ信頼ゲート（#56）: ink の useFolderTrust フックと FolderTrustDialog の
+ * 組を OpenTUI に移植したもの。ink のフックは ink コンポーネントのファイルから
+ * FolderTrustChoice を import しているため、それを再利用すると opentui 側の依存グラフに
+ * ink が引き込まれてしまう。そこでロジックをここにインライン化し、TrustLevel を直接キーにしている。
  */
+
+// 【補足】このファイルの役割: 現在の作業ディレクトリ（cwd）を信頼するかを起動時に尋ねる
+// ダイアログを描画し、選択結果を trustedFolders（packages/cli/src/config/trustedFolders.ts）に保存する。
+// 信頼状態が変わった場合は relaunchApp() で CLI を再起動して新しい信頼レベルを適用する。
+// フォルダを信頼しないと、モデルが提案するコマンドの実行など危険な操作が制限される（セキュリティ機能）。
+// 【注意: 実装との差異】現時点のソースでは OpenTuiFolderTrustGate を参照しているのは
+// folder-trust-gate.test.tsx のみで、OpenTUI 本体（start-opentui-ui.tsx 等）からの import は見当たらない。
 
 import {
   useCallback,
@@ -40,14 +53,21 @@ import {
   type DialogListItem,
 } from './dialogs-shared.js';
 
+// 【補足】選択肢 1 件の型。DialogListItem<TrustLevel>（key/value を持つ）に表示用 label を
+// 交差型（&）で足している。
 type TrustOption = DialogListItem<TrustLevel> & { label: string };
 
+// 【補足】状態:
+//   isTrusted    … 現在の信頼状態（undefined = まだ決まっていない）
+//   open         … ダイアログを表示中か
+//   isRestarting … 信頼状態の変更により再起動待ちか
+// 引数は分割代入（destructuring）で受け取り、型をインラインのオブジェクト型で宣言している。
 export function OpenTuiFolderTrustGate({
   settings,
   onOpenChange,
 }: {
   settings: LoadedSettings;
-  /** Reports the gate state so the backend can suppress the composer. */
+  /** Reports the gate state so the backend can suppress the composer. （ゲートの開閉状態を通知し、バックエンドが入力欄を抑止できるようにする） */
   onOpenChange?: (open: boolean) => void;
 }) {
   const renderer = useRenderer();
@@ -58,6 +78,9 @@ export function OpenTuiFolderTrustGate({
   // useFolderTrust mount effect parity: with folder trust disabled,
   // isWorkspaceTrusted resolves to true, so the gate only opens for an
   // undecided (undefined) workspace.
+  // useFolderTrust のマウント時 effect と同等: フォルダ信頼機能が無効なら
+  // isWorkspaceTrusted は true になるので、ゲートが開くのは未決定（undefined）の
+  // ワークスペースの場合だけである。
   useEffect(() => {
     const { isTrusted: trusted } = isWorkspaceTrusted(settings.merged);
     setIsTrusted(trusted);
@@ -67,6 +90,11 @@ export function OpenTuiFolderTrustGate({
   // Change notifications only: the backend starts with the gate closed, so
   // the initial render (still undecided) reports nothing and the first
   // meaningful callback is the post-evaluation state.
+  // 変化したときだけ通知する: バックエンドはゲートが閉じた状態から始めるので、
+  // 最初の描画（まだ未決定）では何も通知せず、最初の意味のあるコールバックは
+  // 判定後の状態になる。
+  // 【補足】useRef は再描画をまたいで値を保持する入れ物（変更しても再描画は起きない）。
+  // 前回通知した値を覚えておき、同じ値の重複通知を防ぐ。
   const lastReportedOpenRef = useRef(false);
   useEffect(() => {
     if (lastReportedOpenRef.current === open) return;
@@ -100,6 +128,13 @@ export function OpenTuiFolderTrustGate({
   // onto TrustLevel): persist the decision, then either close the gate or
   // flip into the restart flow. A first run treats the workspace as trusted
   // (isTrusted ?? true), so only a "don't trust" answer relaunches.
+  // useFolderTrust.handleFolderTrustSelect と同等（FolderTrustChoice は TrustLevel と
+  // 1 対 1 に対応する）: 決定を保存し、その後ゲートを閉じるか再起動の流れに切り替える。
+  // 初回起動ではワークスペースを信頼済みとみなす（isTrusted ?? true）ので、
+  // 再起動するのは「信頼しない」と答えた場合だけである。
+  // 【補足】保存（trustedFolders.setValue）に失敗した場合は stderr にエラーを出して
+  // 何もせず戻る（ダイアログは開いたまま）。useCallback は isTrusted が変わったときだけ
+  // 関数を作り直し、下の effect の依存配列が無駄に変化しないようにする。
   const select = useCallback(
     (choice: TrustLevel) => {
       const trustedFolders = loadTrustedFolders();
@@ -129,6 +164,8 @@ export function OpenTuiFolderTrustGate({
 
   // FolderTrustDialog relaunch parity: 250ms grace, then exit with the
   // relaunch code so the parent respawns the CLI under the new trust level.
+  // FolderTrustDialog の再起動処理と同等: 250ms の猶予の後、再起動用の終了コードで終了し、
+  // 親プロセスが新しい信頼レベルで CLI を起動し直すようにする。
   useEffect(() => {
     if (!isRestarting) return;
     const timer = setTimeout(() => void relaunchApp(), 250);
@@ -138,6 +175,11 @@ export function OpenTuiFolderTrustGate({
   // Esc selects DO_NOT_TRUST (ink useKeypress parity); the raw handler runs
   // before parsed-key dispatch so the list never sees the escape. Inactive
   // while restarting, like the ink dialog's isActive guard.
+  // Esc で DO_NOT_TRUST を選ぶ（ink の useKeypress と同等）。生入力のハンドラーは
+  // 解析済みキーの振り分けより前に実行されるので、一覧側がエスケープを受け取ることはない。
+  // ink ダイアログの isActive ガードと同様に、再起動中は無効になる。
+  // 【補足】useLayoutEffect は描画直後・画面反映前に同期的に実行されるため、ダイアログが
+  // 開いた瞬間から Esc を確実に捕まえられる。ハンドラーが true を返すと入力は消費済み扱いになる。
   useLayoutEffect(() => {
     if (!open) return;
     const onRaw = (seq: string): boolean => {
@@ -157,6 +199,8 @@ export function OpenTuiFolderTrustGate({
 
   if (!open) return null;
 
+  // 【補足】描画内容: 黄色枠のダイアログに説明文 3 行 + 選択肢一覧。再起動中は
+  // 選択を無効にし、下に「再起動中」のメッセージを出す。
   return (
     <box
       flexDirection="column"

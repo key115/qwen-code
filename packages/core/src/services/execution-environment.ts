@@ -86,7 +86,8 @@ export const MANAGED_RUNTIME_OUTCOME_UNKNOWN =
  * 呼び出しが実際に効果を持ったかどうか分からないため、失敗として報告してはならず、
  * 再実行もしてはならない。
  * 【補足】packages/core/src/core/coreToolScheduler.ts で instanceof により判別され、
- * 通常のエラーとは別扱い（自動リトライしない等）になる。config.ts で生成される箇所がある。
+ * 通常のエラーとは別扱い（onManagedRuntimeOutcomeUnknown が指定されていれば、呼び出しを error 状態にせず
+ * そのコールバックへ通知して例外を再送出する）になる。config.ts で生成される箇所がある。
  */
 export class ManagedRuntimeOutcomeUnknownError extends Error {
   readonly errorKind = MANAGED_RUNTIME_OUTCOME_UNKNOWN;

@@ -716,18 +716,29 @@ export function createHostedSessionSuspension({
         ));
       // The exemption evaporated between passes: revert instead of tearing
       // down against evidence that no longer holds.
+      // 判定の合間に免除が消えた場合は、もはや成り立たない根拠に基づいて後始末せず、取り消す。
       return previous && !backgroundCertified;
     };
     let actionPark: ActionParkCandidate | undefined;
     const outcome = await runSuspensionAttempt(suspension, {
+      // 【補足】true を返すと「保留入力があり停止できない」。runSuspensionAttempt は
+      // closing マークの前後で 2 回呼ぶ（marked で 1 回目か 2 回目かを区別している）。
       pendingInputs: async () => {
         // Derived inside the attempt so a failed read reverts and rearms;
         // the pass under the gate re-reads the approval selection (§4.1).
+        //
+        // 日本語
+        // 試行の内部で導出するので、読み取りに失敗したら取り消してタイマーを再設定できる。
+        // ゲート下での（2 回目の）判定では承認設定を読み直す（§4.1）。
         if (!marked) {
           const candidate = await actionParkCandidate(session);
           if (typeof candidate === 'string') {
             // Each wait counts once, under the first reason that kept it
             // resident, so a long wait does not outweigh a short one.
+            //
+            // 日本語
+            // 各待機は、それを常駐させ続けた最初の理由で 1 回だけ数える。
+            // そうすることで長い待機が短い待機より重く数えられることを防ぐ。
             const registration = hostedActionParkRegistration(session.managed);
             if (registration && !countedParkRefusals.has(registration)) {
               countedParkRefusals.add(registration);
@@ -888,6 +899,7 @@ export function createHostedSessionSuspension({
               throw new Error('Runtime cleanup remains owed.');
             done.lease = true;
           }
+          // 【補足】手順: チャネル返信リトライのタイマーを止め、出力の公開者（publisher）を閉じる
           if (!done.publishers) {
             for (const timer of session.replyPlanRetries?.values() ?? [])
               clearTimeout(timer);
@@ -896,6 +908,11 @@ export function createHostedSessionSuspension({
             // with the final applied watermark instead of closing the
             // worker relationship (§4.9); the local listener still stops
             // because this resident is going away.
+            //
+            // 日本語
+            // 証明済みのバックグラウンド停止では、ワーカーとの関係を閉じる代わりに、最後に適用した
+            // ウォーターマーク（どこまで反映済みかの印）付きで publisher を切り離す（§4.9）。
+            // この常駐セッションは消えるので、ローカルのリスナーはそれでも停止する。
             if (backgroundCertified && broker && session.stores?.publication) {
               for (const lane of [session.backgroundLane, session.shell]) {
                 if (!lane?.publisher) continue;
@@ -913,13 +930,20 @@ export function createHostedSessionSuspension({
             await session.backgroundLane?.publisher?.close();
             done.publishers = true;
           }
+          // 【補足】ストアが「停止時の配置解放」に対応していれば、封印後に配置（placement）も解放する。
           const placement =
             session.stores?.supportsSuspensionPlacementRelease?.() === true
               ? session.placement
               : undefined;
+          // 【補足】手順: 封印（seal）。イベント取り込みを一時停止 → 書き込み権の更新停止 →
+          // 所有権を静止 → アクティベーション解放 → 起床スタンプ付きでジャーナルを close（封印）する。
           if (!done.sealed) {
             // A pusher's live-writer request would race the seal; a parked
             // Turn's pusher posts its marker after the seal instead.
+            //
+            // 日本語
+            // プッシャーのライブ書き込み要求は封印と競合（race）してしまう。停止（park）したターンの
+            // プッシャーは、代わりに封印の後で自分のマーカーを送る。
             for (const ingest of session.eventIngests?.values() ?? [])
               await ingest.pause();
             if (actionPark)
@@ -928,9 +952,18 @@ export function createHostedSessionSuspension({
             // not in the activation renewal below. End it before the release
             // and seal so a failure here leaves a lease that lapses instead of
             // one a removed resident keeps extending forever.
+            //
+            // 日本語
+            // 書き込みリース自身の更新タイマーは、下のアクティベーション更新ではなくストアクライアント内にある。
+            // 解放と封印の前にそれを止めておくことで、ここで失敗しても、除去された常駐セッションが
+            // 永遠に延長し続けるリースではなく、自然に失効するリースが残るようにする。
             session.stores!.stopWriterRenewal();
             // Outside the authority serial queue: the renewal runs inside
             // it, so waiting from within would deadlock.
+            //
+            // 日本語
+            // authority の直列キューの外で行う。更新処理はキューの中で動くため、キュー内から待つと
+            // デッドロックする。
             await session.managed.stopRenewal();
             if (placement !== undefined && !done.quiesced) {
               session.ownershipRelease ??= { operationId: randomUUID() };
@@ -941,10 +974,23 @@ export function createHostedSessionSuspension({
             // The memoized seal: a retry reconciles this same seal. The wake
             // stamp is what the pump would pick from the prefix this seal
             // closes, recomputed on every retry.
+            //
+            // 日本語
+            // メモ化された封印: リトライはこの同じ封印を調停する。起床スタンプ（wake stamp）は、
+            // この封印が閉じる接頭部分（prefix）からポンプが選ぶであろう入力を表し、リトライのたびに再計算する。
+            // 【補足】起床スタンプは、停止後に制御プレーンが「いつ」このセッションを起こすべきかを伝える情報。
+            //   - pending: 起床が必要か、dueAt: 起床予定時刻（0 は即時）
+            //   - backgroundHeld: バックグラウンド作業を保持したまま停止したか
+            //   - parkedTurn: アクション停止したターンの情報
             let wake: ManagedSessionWakeStamp | undefined;
             if (actionPark) {
               // A wake-started Turn has no Turn row to redispatch: its park
               // claims the wake at its own due time, and the scan resumes it.
+              //
+              // 日本語
+              // 起床で開始したターンには再ディスパッチすべきターン行が無い。その停止は自身の期限時刻に
+              // 起床を要求し、スキャンがそれを再開する。
+              // 【補足】`...(cond ? {...} : {})` は条件付きでプロパティを追加するスプレッド構文の慣用句。
               wake = {
                 pending: actionPark.wakeOwned,
                 dueAt: actionPark.wakeOwned ? actionPark.wakeAt : 0,
@@ -959,6 +1005,7 @@ export function createHostedSessionSuspension({
                 },
               };
             } else if (session.stores?.supportsWakeDispatch?.()) {
+              // 【補足】すぐ処理すべき起床入力があれば即時起床、無ければ最も早い遅延入力の時刻で起床予約。
               const { first, earliestDeferred } = pickWakeInputs(
                 session,
                 Date.now(),
@@ -981,8 +1028,13 @@ export function createHostedSessionSuspension({
           }
           // The park marker rides the sealed incarnation, which the
           // placement release below fences.
+          //
+          // 日本語
+          // 停止（park）マーカーは封印済みの世代（incarnation）に載る。その世代は下の配置解放によって
+          // フェンス（以後の書き込みを遮断）される。
           if (actionPark)
             await session.eventIngests?.get(actionPark.promptId)?.park();
+          // 【補足】手順: 配置（placement）の解放。結果 Promise をキャッシュし、失敗時は消して再試行可能にする。
           if (placement !== undefined) {
             const release = session.ownershipRelease!;
             release.proof ??= session.managed.authority.commitProof;
@@ -1000,9 +1052,17 @@ export function createHostedSessionSuspension({
           }
           // A confirmed seal makes placement release independently retryable;
           // activation release and the seal must not run again for its retry.
+          //
+          // 日本語
+          // 封印が確認されれば、配置解放は単独で再試行できる。その再試行のためにアクティベーション解放や
+          // 封印を再実行してはならない。
           done.writer = true;
           // Only after every step confirmed: stopLocal fences the seal
           // reconciliation requests too, so it must come last.
+          //
+          // 日本語
+          // すべての手順が確認された後にだけ行う。stopLocal は封印の調停要求もフェンスしてしまうので、
+          // 必ず最後でなければならない。
           await session.stores!.stopLocal();
           for (const stop of session.streams) stop();
         } catch (cause) {
@@ -1020,6 +1080,12 @@ export function createHostedSessionSuspension({
         // lifecycle-attached or being-replaced resident rests at true — an
         // unconditional clear there hands the wake pump and every closing
         // route a Session another operation is still driving.
+        //
+        // 日本語
+        // 取り消された試行は後始末に到達していないので、この試行が設定した起床の保留（mcpClosing）だけを
+        // 解除する。拒否された markClosing はそもそも設定しておらず、ライフサイクル操作中や置き換え中の
+        // 常駐セッションでは true のままが正しい。そこで無条件に解除すると、別の操作がまだ進めている
+        // Session を起床ポンプや close 系ルートに渡してしまう。
         if (marked) session.mcpClosing = false;
         armFor(sessionId);
       },
@@ -1029,6 +1095,7 @@ export function createHostedSessionSuspension({
     if (outcome === 'suspended') {
       suspensionStats.cleanSuspensions += 1;
       // Drop the registry entry only if no reload already reused it.
+      // 再ロードがまだそのエントリを再利用していない場合に限り、レジストリから破棄する。
       if (suspensions.get(sessionId) === suspension && !sessions.has(sessionId))
         dropSuspension(sessionId);
       writeStderrLineSafe(
@@ -1042,6 +1109,11 @@ export function createHostedSessionSuspension({
       // last steps: no callback may restart work on a removed object.
       // stopLocal stays uncalled — the original client still owes the
       // seal reconciliation.
+      //
+      // 日本語
+      // 常駐セッションは消えたが、後始末は最後の手順の前で失敗したかもしれない。除去済みのオブジェクト上で
+      // 作業を再開するコールバックがあってはならない。stopLocal は呼ばないままにする
+      // （元のクライアントは、まだ封印の調停を行う義務がある）。
       for (const stop of session.streams) stop();
       void session.managed.stopRenewal().catch(() => undefined);
       // A teardown that failed before the writer step never reached its
@@ -1049,10 +1121,17 @@ export function createHostedSessionSuspension({
       // renewing the lease forever — the bound below proves nothing while it
       // does. End that timer here too; the client stays usable for the seal
       // reconciliation, which stopLocal() would refuse.
+      //
+      // 日本語
+      // 書き込み手順の前で失敗した後始末は stopWriterRenewal に到達しておらず、除去された常駐セッションの
+      // ストアクライアントがリースを永遠に更新し続けてしまう（その間、下の時間上限は何も保証しない）。
+      // そのため、ここでもそのタイマーを止める。クライアント自体は封印の調停用に使える状態のまま残す
+      // （stopLocal() するとそれが拒否されてしまう）。
       try {
         session.stores?.stopWriterRenewal();
       } catch {
         // A client already closed or fenced has no timer left to end.
+        // すでに閉じられた/フェンスされたクライアントには止めるべきタイマーが無い。
       }
       // Bounded automatic recovery (design open question 8): renewal is
       // stopped and no further seal attempt is made, so once the writer
@@ -1065,6 +1144,16 @@ export function createHostedSessionSuspension({
       // Derived from this Session's own lease: it is client-supplied up to
       // 300s, so a constant tuned for the 60s default would clear the gate
       // while a configured lease is still live.
+      //
+      // 日本語
+      // 時間上限付きの自動回復（設計上の未決事項 8）: 更新は止まり、これ以上の封印試行も行わない。
+      // したがって書き込みリースが失効し、上限付き試行の送信中リクエストがタイムアウトすれば、
+      // 以後の取得（acquire）は世代番号を上げて古い封印をフェンスする。そのためゲートはその時間上限の後に
+      // 自動的に解除され、次のロードは安全にコールドオープンできる。運用者の介入が必要なのはストアに
+      // 到達できないままの場合だけで、それはロード自身の一時的なストア障害として表面化する。
+      // 待機中、ゲートは blocked のまま（ロードを拒否する）。
+      // 待機時間はこの Session 自身のリースから導く。リースはクライアントが最大 300 秒まで指定できるので、
+      // 既定の 60 秒向けに調整した定数では、設定されたリースがまだ有効なうちにゲートを解除してしまう。
       const reconcileMs =
         options?.suspendReconcileMs ??
         suspensionReconcileMs(session.storeDescriptor.leaseDurationMs);
@@ -1083,9 +1172,11 @@ export function createHostedSessionSuspension({
           );
         }
       }, reconcileMs);
+      // 【補足】unref() により、このタイマーだけが残っていてもプロセス終了を妨げない。
       reconcileTimer.unref?.();
     }
   };
+  // 【補足】外部へ公開する操作。attemptSuspend や suspensionLiveWork などは内部専用で公開しない。
   return {
     suspensions,
     releaseIdleOwner,

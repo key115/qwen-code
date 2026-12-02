@@ -4,6 +4,14 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: `qwen review publish-assets`（packages/cli/src/commands/review/publish-assets.ts）
+// が使う純粋関数群。証拠画像（スクリーンショット等）を
+//   1. 拡張子の許可リスト（validateAssetFile / validateAssetBatch）とサイズ上限で受け入れ判定し、
+//   2. 先頭バイトのシグネチャ（sniffImageFormat / validateAssetContent）で中身が本当に画像か確認し、
+//   3. 公開先ブランチ名（assetsBranch）・リポジトリ内パス（remoteAssetPath）・参照 URL（rawAssetUrl）を決め、
+//   4. 結果をマニフェスト（AssetsManifest）として記録する
+// ための規則を提供する。GitHub API 呼び出しやファイル読み込み（I/O）は publish-assets.ts 側が担当する。
+
 // The deterministic half of `publish-assets`: names, URLs, and the validation
 // gate for evidence images headed to the user-designated assets repository.
 //
@@ -28,6 +36,8 @@
  * and `sniffImageFormat` returns. */
 // 許可する4種類の画像形式。
 // EXTENSION_FORMAT の値であり、sniffImageFormat の戻り値でもある。
+// 【補足】文字列リテラル型のユニオン（union type）。Java の enum に近いが実行時は単なる文字列で、
+// 型チェック時にこの4値以外の代入をコンパイルエラーにする。
 export type ImageFormat = 'png' | 'jpeg' | 'gif' | 'webp';
 
 /** The container format each allowed extension claims to carry — and the
@@ -91,8 +101,26 @@ export const ASSET_HEADER_BYTES = 16;
  * `packages/core/src/utils/binary-content.ts` (best-effort kind detection for
  * fetched web content, deliberately looser). Admitting or correcting a format
  * here means checking that site too.
+ *
+ * 日本語
+ * ファイル先頭のバイト列から画像形式を判定する。
+ *
+ * 上の許可リストは拡張子ベースだが、拡張子は誰でも自由に名乗れる。内容の検査（content sniffing）が無いと、
+ * `evidence.png` に改名したシェルスクリプトがレビューの証拠プッシュ経由で公開されてしまう。この検査は
+ * 名乗った形式を先頭バイトに結び付けるが、前置きされたペイロード（本物のシグネチャの後ろに任意のバイトを
+ * 続けたもの）は通ってしまう。それを防ぐにはデコードと再エンコードが必要で、ここでは範囲外とする。
+ * シグネチャの強さは形式ごとに異なり、WEBP は 16 バイト、PNG は 8 バイト、GIF は 6 バイト、
+ * JPEG は 3 バイトだけを照合する。
+ *
+ * 同種のシグネチャ表が core にもある: `packages/core/src/utils/binary-content.ts` の `sniffFileKind`
+ * （Web から取得した内容の種類を推定するもので、意図的に判定が緩い）。ここで形式を追加・修正するときは
+ * そちらも確認すること。
+ *
+ * 【補足】戻り値 `ImageFormat | null` は「判定できなければ null」を型で表す（Java の Optional に近い役割）。
  */
 export function sniffImageFormat(header: Uint8Array): ImageFormat | null {
+  // 【補足】`at(i)` は範囲外アクセス（undefined）を `??`（null 合体演算子）で -1 に置き換えるので、
+  // 短すぎるヘッダーでも例外にならず、どのシグネチャにも一致しない（= null を返す）。
   const at = (i: number): number => header[i] ?? -1;
   const ascii = (i: number, s: string): boolean =>
     [...s].every((ch, k) => at(i + k) === ch.charCodeAt(0));
@@ -157,6 +185,8 @@ export function validateAssetContent(
   const ext = claimedExtension(basename);
   // hasOwn, not a bare index: `__proto__`/`constructor` extensions would
   // otherwise resolve to Object.prototype values and skip this refusal.
+  // 単純な添字アクセスでなく Object.hasOwn を使う。そうしないと拡張子が `__proto__` や `constructor` の場合に
+  // Object.prototype 上の値が返り、この拒否判定をすり抜けてしまう。
   const claimed = Object.hasOwn(EXTENSION_FORMAT, ext)
     ? EXTENSION_FORMAT[ext]
     : undefined;
@@ -248,6 +278,7 @@ export function rawAssetUrl(opts: {
   commitSha: string;
   remotePath: string;
 }): string {
+  // 【補足】host 未指定・空白のみなら github.com。GitHub Enterprise では呼び出し元がホスト名を渡す。
   const host = opts.host && opts.host.trim() !== '' ? opts.host : 'github.com';
   return `https://${host}/${opts.repo}/raw/${opts.commitSha}/${opts.remotePath}`;
 }
@@ -324,6 +355,7 @@ export function validateAssetFile(
 export function validateAssetBatch(
   files: ReadonlyArray<{ basename: string; bytes: number }>,
 ): { ok: true } | { ok: false; reason: string } {
+  // 【補足】先頭から順に判定し、最初に見つかった違反で即座に返す（fail-fast）。合計は累積しながら確認する。
   let total = 0;
   for (const f of files) {
     const one = validateAssetFile(f.basename, f.bytes);

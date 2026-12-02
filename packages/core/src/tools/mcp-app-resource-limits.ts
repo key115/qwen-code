@@ -76,8 +76,9 @@ export function effectiveAppResourceMaxBytes(
  * 設定が実際に強制する期限（ミリ秒）。未設定・不正値なら null を返す。その場合の実効的な
  * フォールバック値はサーバー設定の `timeout` から導出され、そちらはフィンガープリント側で別途
  * ハッシュされる。
- * 【補足】boundedAppLimit と違い fallback を埋めずに null を返すのは、「未設定」と
- * 「明示的な値」を呼び出し側（mcp-tool.ts）が区別して診断メッセージを出すため。
+ * 【補足】boundedAppLimit と違い fallback を埋めずに null を返すのは、フォールバック値がサーバーの
+ * `timeout` に依存し、ここでは決められないため。mcp-tool.ts は戻り値が null かどうかで、不正値の
+ * 診断ログ出力や「設定された期限が有効か」の判定も行っている。
  */
 export function effectiveAppResourceTimeoutMs(
   value: number | undefined,

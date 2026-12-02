@@ -281,7 +281,7 @@ function hashId(id: string): number {
  * 繰り返しジョブ: 周期の最大 10%、上限 15 分（発火時刻の後ろに加算）。
  * :00 または :30 に当たるワンショット: 最大 90 秒早める（発火時刻から減算）。
  * その他のワンショット: ジッター 0。
- * 【補足】多数のセッション／ユーザーが同じ「毎時 0 分」に一斉に LLM API を叩くのを分散させる目的。
+ * 【補足】多数のセッション／ユーザーが同じ「毎時 0 分」に一斉に LLM API を叩くのを分散させる目的【推測】。
  */
 function computeJitter(
   id: string,
@@ -1420,7 +1420,8 @@ export class CronScheduler {
     // ロックを持っていてもここで補填される。未束縛のタスクは、このセッションがロック所有者である場合
     // （`handleMissed`）だけ補填される。他のセッションに束縛されたタスクはそのセッションの責任なのでスキップする。
     // 【補足】判定: anchor（繰り返しは lastFiredAt か createdAt、ワンショットは createdAt）から次の発火時刻を求め、
-    // それが現在より過去なら期限切れ。ワンショット → missed、期限超過の繰り返し → final、それ以外 → catch-up。
+    // それが現在より過去なら期限超過（overdue）。ワンショット → missed、作成から recurringMaxAgeMs 以上
+    // 経過した（max age 超過の）繰り返し → final、それ以外の繰り返し → catch-up。
     {
       for (const t of tasks) {
         const key = durableTaskKey(t.id, t.sessionId);

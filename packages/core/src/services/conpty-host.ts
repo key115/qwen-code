@@ -109,7 +109,7 @@ const asPtyObject = (ptyProcess: unknown): object | undefined =>
  * キャンセル経路またはプロセス終了経路の `ptyProcess.kill()` が、この PTY の疑似コンソールを
  * すでに閉じたことを記録する。これにより後の `releaseConPtyHost` が二度目のクローズをしない。
  * 後の解放処理が同梱版バックエンドの conout Worker を破棄することはまだあり得る — `releasedHosts` 参照。
- * 【補足】shellExecutionService.ts のキャンセル／kill 処理から呼ばれる。
+ * 【補足】shellExecutionService.ts のキャンセル／kill 処理と、web-terminal-registry.ts のライブ解放処理から呼ばれる。
  */
 export const noteConPtyHostReleased = (ptyProcess: unknown): void => {
   const key = asPtyObject(ptyProcess);

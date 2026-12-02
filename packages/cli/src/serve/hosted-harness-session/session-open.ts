@@ -4,6 +4,19 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: hosted-harness プロファイルの「セッションを開く」ルートを実装する。
+//   - POST /session          : 新規セッションの作成（create）
+//   - POST /session/:id/load : 既存セッションのロード（コールドオープン / 常駐の再利用 /
+//                              引き継ぎ（takeover）/ リカバリー駆動 / キャンセル引き継ぎ）
+//   - app.use('/session/:id'): 以降の /session/:id/* ルートの前段ミドルウェア（停止ゲート・
+//                              アクティビティ記録・必要なら暗黙ロード）
+// 中心は巨大な内部関数 open()。リクエスト本文の検証 → 停止ゲート確認 → 常駐セッションの再利用判定 →
+// マネージドセッション（ジャーナル）を開く（openManagedSession）→ 各サブシステム（MCP / フック /
+// 拡張 / スキル / メモリ / 子エージェント / 自動化 / チャネル等）の組み立て → リカバリー処理 →
+// sessions Map へ登録して attachment 応答を返す、という流れになっている。
+// 呼び出し元: ../hosted-harness-session.ts の registerHostedHarnessSessionRoutes() が
+// registerHostedSessionOpenRoutes() を呼ぶ。状態の型は ./session-state.ts、アイドル停止は
+// ./session-suspension.ts、Runtime 所有権は ./runtime-ownership.ts を参照。
 import type { Part } from '@google/genai';
 import { parseBridgeManagedSessionStore } from '@qwen-code/acp-bridge/bridgeTypes';
 import { extensionInstructionText } from '@qwen-code/qwen-code-core/extension/managed-skill-content.js';
@@ -233,13 +246,17 @@ import {
 
 const debugLogger = createDebugLogger('HOSTED_HARNESS_SESSION');
 
-/** A Session's gate runner and the release for probes it no longer asks. */
+/** A Session's gate runner and the release for probes it no longer asks. （Session の自動化ゲート実行器と、もう問い合わせないプローブ（probe）の解放処理。） */
 function gateOptions(options: HostedAutomationGateRunnerOptions): {
   gate: ReturnType<typeof createHostedAutomationGateRunner>;
   releaseGate: ReturnType<typeof createHostedAutomationGateRelease>;
 } {
   // One memory of started probes for both, so the release of a revision
   // that went stale can ask about a probe the runner started.
+  //
+  // 日本語
+  // 開始済みプローブの記録を両者で共有する。そうすることで、古くなったリビジョンの解放処理が、
+  // 実行器が開始したプローブについて問い合わせられる。
   const shared = { ...options, startedProbes: new Map<string, string>() };
   return {
     gate: createHostedAutomationGateRunner(shared),
@@ -247,6 +264,10 @@ function gateOptions(options: HostedAutomationGateRunnerOptions): {
   };
 }
 
+// 【補足】セッションを開くルート群を Express アプリに登録する。
+// 引数は ../hosted-harness-session.ts が生成した共有状態とヘルパー一式。`Pick<T, 'a' | 'b'>` は
+// 型 T から指定したプロパティだけを持つ型を作る TS のユーティリティ型で、必要な機能だけを受け取ることを示す。
+// 戻り値 freeColdOpenSlots(): コールドオープンの空き枠数（work poll が claim 数を決めるのに使う）。
 export function registerHostedSessionOpenRoutes({
   app,
   sessions,
@@ -298,9 +319,17 @@ export function registerHostedSessionOpenRoutes({
   // journal restores and MCP reinstalls, so the instance caps how many run
   // at once (the design's candidate constant). The slot is held from the
   // restore until the open completes, released by the route's finally.
+  //
+  // 日本語
+  // コールドオープンの受付制御: アイドル停止があると、定常的な作業がジャーナル復元や MCP 再インストールの
+  // 集中（バースト）に変わるため、インスタンスは同時に実行できる数に上限を設ける（設計上の候補定数）。
+  // 枠は復元開始からオープン完了まで保持され、ルートの finally で解放される。
   const coldOpenLimit = options?.coldOpenLimit ?? HOSTED_COLD_OPEN_LIMIT;
   let coldOpensInFlight = 0;
 
+  // 【補足】コールドオープン枠を解放し、所要時間を統計に加算する。枠を取ったかどうかや開始時刻は
+  // res.locals（Express がリクエストごとに用意する自由に使える領域）に記録しておく。
+  // 二重解放を防ぐため、フラグを false にしてから減算する。
   const releaseColdOpenSlot = (res: Response): void => {
     if (!res.locals['coldOpenSlot']) return;
     res.locals['coldOpenSlot'] = false;
@@ -317,9 +346,18 @@ export function registerHostedSessionOpenRoutes({
   // first load attach reply for that Session, after its driver has started, so
   // the control plane must redrive the same load into the now-active driver.
   // The flag is never set in production.
+  //
+  // 日本語
+  // E2E テスト専用の障害注入（QWEN_E2E_DROP_LOAD_REPLY=<sessionId>。代替 Harness 上のパッケージ化された
+  // 「ロード応答喪失」シナリオが設定する）: そのドライバーが開始した後で、その Session の最初のロード応答
+  // だけを意図的に失わせる。これによりコントロールプレーンは、すでに稼働中のドライバーに対して同じロードを
+  // 再駆動（redrive）しなければならなくなる。本番環境ではこのフラグは決して設定されない。
   const dropLoadReplySession = process.env['QWEN_E2E_DROP_LOAD_REPLY'];
   let loadReplyDropped = false;
 
+  // 【補足】ロード/作成の成功応答（attachment）を返す。クライアントはここで得た clientId・
+  // lastEventId・eventEpoch を使って、以降のイベントストリーム購読やプロンプト送信を行う。
+  // recovery があれば、マネージドランタイムのリカバリー結果を _meta に添える。
   const sendAttachment = (
     res: Response,
     sessionId: string,
@@ -339,6 +377,12 @@ export function registerHostedSessionOpenRoutes({
     // replies never reach the middleware's noteActivity. Reset the idle
     // clock here so every attachment response (create, cold load, resident
     // reuse) earns a full residency period.
+    //
+    // 日本語
+    // 常駐セッションを再利用した場合でも、完了したロードはアクティビティとみなす。ロードルートはセッション用
+    // ミドルウェアより前に登録されているので、常駐再利用の応答はミドルウェアの noteActivity を通らない。
+    // そこでここでアイドル時計をリセットし、すべての attachment 応答（作成・コールドロード・常駐再利用）が
+    // 常駐期間をまるごと得られるようにする。
     noteActivity(sessionId);
     res.status(200).json({
       sessionId,
@@ -347,6 +391,7 @@ export function registerHostedSessionOpenRoutes({
       lastEventId: session.managed.authority.committedSequence,
       eventEpoch: epoch,
       // A Harness older than approvals omits this, so a caller can tell.
+      // 承認機能より古い Harness はこれを省くので、呼び出し側はその有無で判別できる。
       ...(session.approval ? { approvalMode: session.approval.mode } : {}),
       ...(session.recoveryCleanupOnly ? { recoveryCleanupOnly: true } : {}),
       ...(session.blocked || session.hooks?.hasPendingOperations
@@ -358,6 +403,10 @@ export function registerHostedSessionOpenRoutes({
     });
   };
 
+  // 【補足】常駐中のセッションに対して、引き継ぎ（takeover）による再駆動が「適用不能（inapplicable）」
+  // だった場合の応答処理。承認待ちでなければ、そのプロンプトを決着（settle）させる投影（projection）を
+  // 計算し、可能なら attachment を返した後でその決着を実行する。決着できない・セッションが入れ替わった・
+  // close 中・ターン実行中のいずれかなら、引き取った所有権を「返却義務あり（owed）」として記録し 404/409 を返す。
   const answerResidentInapplicable = async (
     res: Response,
     sessionId: string,
@@ -405,12 +454,21 @@ export function registerHostedSessionOpenRoutes({
     // The projection owes the terminal record and holds the busy flag until
     // it lands; the undriven marker's guard ends with the park's payability
     // — the first load's bare branch arms no marker on this arm either.
+    //
+    // 日本語
+    // 投影（projection）は終端レコードを書く義務を負い、それが書かれるまで busy フラグを保持する。
+    // 未駆動マーカー（recoveredTurn）のガードは、停止（park）の清算可能性とともに終わる
+    // （最初のロードの素の分岐も、この経路ではマーカーを設定しない）。
     if (settle !== null) resident.recoveredTurn = undefined;
     sendAttachment(res, sessionId, resident);
     if (settle !== null)
       runSettleProjection(resident, sessionId, settle, brokerOptions);
   };
 
+  // 【補足】キャンセル引き継ぎの対象プロンプトの状態をジャーナルから判定する。
+  //   - undefined: そのプロンプトの input.accepted が無い、または決着済みだが最新の入力ではない
+  //   - 'pending': 受理済みでまだ turn.settled が無い（キャンセル対象として有効）
+  //   - 'settled': 決着済みで、かつ最後に受理された入力がそれ（冪等な再キャンセルとして扱える）
   const cancellationTargetState = (
     managed: ManagedSession,
     promptId: string,
@@ -441,6 +499,17 @@ export function registerHostedSessionOpenRoutes({
       : undefined;
   };
 
+  // 【補足】セッションを開く中核処理（create = true なら新規作成、false ならロード）。
+  // holdCancellation は、キャンセル引き継ぎのロードで常駐セッションの hooksBusy を立てたとき、
+  // そのセッションを呼び出し側（/session/:id/load ルート）へ知らせるコールバック。
+  // ルート側は open() 完了後の finally で hooksBusy を false に戻す。
+  // 大まかな手順:
+  //   1. ツールプロファイルや各種リカバリー指定（recoveryCleanupPromptId / cancellationPromptId）の検証
+  //   2. 停止ゲート（suspension gate）が閉じていれば 409
+  //   3. エージェント定義・モデル設定・メモリ・スキル・拡張・公開子エージェント関連の入力を解析
+  //   4. 常駐セッションがあれば再利用（定義の一致確認・リカバリー状態の扱い）
+  //   5. 無ければセッションストアから書き込み権を取得し、ジャーナルを開いて各サブシステムを組み立てる
+  //   6. 必要に応じてターンのリカバリー（再駆動・キャンセル・後始末）を行い、attachment を返す
   const open = async (
     req: Request,
     res: Response,
@@ -448,6 +517,8 @@ export function registerHostedSessionOpenRoutes({
     holdCancellation?: (session: HostedSession) => void,
   ): Promise<void> => {
     const body = object(req.body);
+    // 【補足】外部ファイル/外部シェル系プロファイルは、契約（contract）の features に含まれ、
+    // ライフサイクルプロトコル v1 で、除外オプションを含まない場合だけ利用可能。
     const requestedProfile =
       body?.['toolProfile'] ??
       (!create ? sessions.get(req.params['id']!)?.toolProfile : undefined);
@@ -465,6 +536,9 @@ export function registerHostedSessionOpenRoutes({
         hasHostedExternalExcludedOptions(body, requestedProfile))
     )
       return error(res, 400, 'hosted_tool_profile_unavailable');
+    // 【補足】recoveryCleanupPromptId（リカバリーの後始末だけを行うロード）と cancellationPromptId
+    // （キャンセルのための引き継ぎロード）は互いに排他で、他のリカバリー指定とも組み合わせられない。
+    // 不正な組み合わせは 400 invalid_managed_runtime_recovery。
     let cleanupPromptId = body?.['recoveryCleanupPromptId'];
     const cancellationPromptId = body?.['cancellationPromptId'];
     if (
@@ -499,11 +573,18 @@ export function registerHostedSessionOpenRoutes({
     // passive, driven recovery, MCP-management — before any resident
     // reuse or writer acquisition. The load route is registered before
     // the session middleware, so the middleware alone cannot gate it.
+    //
+    // 日本語
+    // 停止ゲートは open() のすべての経路（作成・通常・受動・駆動リカバリー・MCP 管理）を、常駐再利用や
+    // 書き込み権取得より前に保護する。ロードルートはセッション用ミドルウェアより前に登録されているので、
+    // ミドルウェアだけではゲートをかけられない。
     if (typeof sessionId === 'string') {
       const gated = suspensions.get(sessionId);
       const refusal = gated ? suspensionRefusalCode(gated) : undefined;
       if (refusal) return error(res, 409, refusal);
     }
+    // 【補足】エージェント定義・モデル設定ダイジェスト・メモリストア ID・スキル参照を解析する。
+    // いずれかの parse* が例外を投げたら 400 invalid_hosted_agent_definition。
     let agentDefinition: HostedAgentDefinition | undefined;
     let modelConfigDigest: string | undefined;
     let memoryStoreId: string | undefined;
@@ -528,6 +609,9 @@ export function registerHostedSessionOpenRoutes({
     let publicChildModelRoute: PublicChildModelRoute | undefined;
     let publicChildExtensionAgent: HostedChildExtensionAgent | undefined;
     let initialSelection: ManagedExtensionApplyCommand | undefined;
+    // 【補足】拡張（extension）の初期選択と、公開子エージェント（public child）用のモデル経路・
+    // 拡張エージェント指定を解析・相互検証する。公開子エージェント専用の項目が親セッションで
+    // 指定されるなど、矛盾する組み合わせは例外にして 400 にする。
     try {
       if (body?.['initialSelection'] !== undefined) {
         initialSelection = parseManagedExtensionApplyCommand(
@@ -565,6 +649,9 @@ export function registerHostedSessionOpenRoutes({
       error(res, 400, 'invalid_public_child_agents_version');
       return;
     }
+    // 【補足】公開子エージェント（publicChildAgentsVersion === 1）は公開シェル系プロファイルでのみ許可され、
+    // foregroundOnly や子 Workspace/スナップショットとは併用できない。拡張パッケージ対応の契約なら
+    // MCP・フック・エージェント定義も持てる（extensionChildProfile）。
     const extensionChildProfile =
       contract.features?.includes('session-extension-packages/1') === true &&
       (contract.lifecycleV2Profiles?.includes('hosted-workspace-shell/1') ||
@@ -3507,12 +3594,16 @@ export function registerHostedSessionOpenRoutes({
       if (instance) {
         // A failed open may have acquired a writer without a release receipt.
         // Keep it unresolved until this Session attaches or the boot expires.
+        // 失敗したオープンは、解放の領収書なしで書き込み権を取得したかもしれない。この Session が
+        // アタッチされるかブートが失効するまで、未解決（unresolved）として保持する。
         if (sessions.has(sessionId)) openings.unresolved.delete(sessionId);
         else openings.unresolved.add(sessionId);
       }
     }
   };
 
+  // 【補足】ルート登録。open() は Promise を返すが Express のハンドラは結果を待たないので、
+  // `void` で「意図的に待たない」ことを示し、finally でコールドオープン枠を必ず解放する。
   app.post('/session', (req, res) => {
     void open(req, res, true).finally(() => releaseColdOpenSlot(res));
   });
@@ -3526,6 +3617,14 @@ export function registerHostedSessionOpenRoutes({
     });
   });
 
+  // 【補足】/session/:id 以下のすべてのルートの前段ミドルウェア（Java の Servlet Filter に相当）。
+  // 処理の流れ:
+  //   1. 停止ゲートが閉じていれば 409。変更系リクエストは「受理済み作業」として計数し、応答終了時に解放
+  //   2. プール管理インスタンスでは、クライアント識別の確認・所有権解放中の拒否・ドレイン中は
+  //      進行中作業の後始末に必要な一部のルートだけ通す
+  //   3. ライフサイクル操作（close/delete）中なら、許可ルート以外は 409
+  //   4. 通常の変更系リクエストは、セッションストアに「通常操作の権限」を確認（authorizeOrdinary）
+  //   5. 受理した変更系リクエストでアイドルタイマーをリセットして next()
   app.use('/session/:id', async (req, res, next) => {
     const session = sessions.get(req.params['id']);
     const suspension = suspensions.get(req.params['id']);
@@ -3540,6 +3639,15 @@ export function registerHostedSessionOpenRoutes({
       // A route that never ends its response keeps the Session resident —
       // the safe direction. Async tails that outlive the response (turns,
       // message operations, loops) are caught by the live-work recheck.
+      //
+      // 日本語
+      // リクエスト単位の作業は、ハンドラが自分の応答を終えるまで計数する。呼び出し元が切断した後でも、
+      // すべてのルートは res.json/send/error を通じてそこに到達する。ソケットの 'close' はその時点ではない。
+      // 'close' は切断した呼び出し元の非同期の後続処理がまだコミット中に発火するため、そこで解放すると
+      // 実行中の作業がある状態で後始末が始まってしまう。応答を終えないルートは Session を常駐させ続けるが、
+      // それは安全側の挙動である。応答より長生きする非同期の後続処理（ターン、メッセージ操作、ループ）は
+      // 実行中作業の再確認で捕捉される。
+      // 【補足】res.end をラップ（モンキーパッチ）して、最初の呼び出し時に 1 度だけ計数を解放している。
       if (req.method !== 'GET' && req.path !== '/heartbeat') {
         admitSuspensionWork(suspension);
         const end = res.end.bind(res) as (...args: unknown[]) => Response;
@@ -3558,6 +3666,8 @@ export function registerHostedSessionOpenRoutes({
         return error(res, 404, 'hosted_session_not_found');
       if (session.ownershipRelease)
         return error(res, 409, 'hosted_harness_quiescing');
+      // 【補足】ドレイン中（新規受付停止）でも、進行中の作業を終わらせるための操作（キャンセル・決着・
+      // ライフサイクル・ハートビート・承認の解決など）は通す。それ以外は 409 hosted_harness_quiescing。
       if (!instance.accepting) {
         const kind = object(req.body)?.['kind'];
         const observed =
@@ -3657,6 +3767,14 @@ export function registerHostedSessionOpenRoutes({
           // hides the next request's own claim. No valid claim present
           // reverts to the exact ordinary refusal of before; a refused
           // claim answers as conflict, never a silent pass.
+          //
+          // 日本語
+          // close 処理中の作業はライフサイクルとしての受付を意味するので、親自身による子の後始末は、
+          // 代わりに対応するライフサイクルの権利主張（claim）を提示する。ストア自身が、呼び出しで指定された
+          // operationId・claim 世代・ライフサイクル種別を検証する。共有クライアントは評価の間だけ claim を
+          // 保持し、どの結果でも以前に刻印された権限へ戻すので、拒否された claim や古い claim が次の
+          // リクエスト自身の claim を隠すことはない。有効な claim が無ければ、以前とまったく同じ通常の拒否に
+          // 戻る。拒否された claim は衝突（409）として応答し、黙って通すことは決してない。
           const claim = object(object(req.body)?.['authority']);
           if (
             typeof claim?.['operationId'] !== 'string' ||
@@ -3687,6 +3805,11 @@ export function registerHostedSessionOpenRoutes({
           // boundary that closes it (restores the prior stamp), so a
           // claimed cleanup revision reaches the store with the claim,
           // and nothing after it inherits noise.
+          //
+          // 日本語
+          // claim はルートハンドラ自身の永続書き込みが終わるまで刻印されたままにする。children/operations
+          // ルートだけがそれを閉じる（以前の刻印へ戻す）境界なので、claim 付きの後始末リビジョンは claim と
+          // 一緒にストアへ届き、その後の処理に余計な権限が引き継がれることはない。
           res.locals['lifecycleRestoreAuthority'] = previousAuthority;
           noteActivity(req.params['id']);
           return next();
@@ -3696,11 +3819,16 @@ export function registerHostedSessionOpenRoutes({
     }
     // Admitted mutations reset the idle timer; reads, heartbeats and
     // refused requests never do.
+    // 受理された変更系リクエストだけがアイドルタイマーをリセットする。読み取り・ハートビート・
+    // 拒否されたリクエストはリセットしない。
     if (req.method !== 'GET' && req.path !== '/heartbeat')
       noteActivity(req.params['id']);
     next();
   });
 
+  // 【補足】2 つ目の前段ミドルウェア: コンテキスト圧縮（compression）の実行中は、セッション状態を
+  // 大きく変える操作（close・detach・lifecycle・タイトル変更・ファイル巻き戻し・MCP/フック操作）を
+  // 409 session_context_busy で拒否する。
   app.use('/session/:id', (req, res, next) => {
     const session = identity(req, sessions);
     if (

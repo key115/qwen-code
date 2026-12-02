@@ -86,8 +86,8 @@ import { hasVerifiableInode } from '../utils/file-identity.js';
 // 【補足】主な利用箇所:
 // - packages/core/src/config/config.ts: Config のフィールドとして生成し getFileReadCache() で提供。
 // - packages/core/src/tools/read-file.ts: recordRead() と、未変更ファイルの再読込時の `file_unchanged` プレースホルダー判定。
-// - packages/core/src/tools/write-file.ts / edit.ts / notebook-edit.ts: recordWrite()、および
-//   priorReadEnforcement.ts（「書く前に読んだか」の強制）経由の check()。
+// - packages/core/src/tools/write-file.ts / edit.ts / notebook-edit.ts: recordWrite()。check() は
+//   write-file.ts / edit.ts では priorReadEnforcement.ts（「書く前に読んだか」の強制）経由、notebook-edit.ts では直接呼ぶ。
 // - packages/core/src/services/memoryPressureMonitor.ts: メモリ逼迫時の dropEntries() / evictNotAccessedSince()。
 // - packages/core/src/services/local-execution-environment.ts: マイクロコンパクション時の markReadEvictedFromHistory()。
 // 【補足】用語: 「マイクロコンパクション（microcompaction）」は、アイドル時に古いツール出力を会話履歴から

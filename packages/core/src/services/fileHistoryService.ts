@@ -52,7 +52,6 @@ const debugLogger = createDebugLogger('FILE_HISTORY');
 type BackupFileName = string | null;
 
 // 【補足】1 ファイル分のバックアップ記録。version はファイルごとに単調増加する版番号。
-
 export interface FileHistoryBackup {
   backupFileName: BackupFileName;
   version: number;
@@ -312,7 +311,7 @@ async function readFileOrNull(filePath: string): Promise<string | null> {
 }
 
 // 【補足】バックアップファイル名 = 元パスの SHA-256 の先頭 16 桁 + `@v<版>`。パスをそのまま使わないのは、
-// ディレクトリ構造やファイル名の文字種に依存せず平坦な 1 ディレクトリに置くため。
+// ディレクトリ構造やファイル名の文字種に依存せず平坦な 1 ディレクトリに置くため【推測】。
 // 同じパス・同じ版なら常に同じ名前になる（決定的）ので、並行呼び出しでも同じ最終パスを共有する。
 function getBackupFileName(filePath: string, version: number): string {
   const fileNameHash = createHash('sha256')
@@ -893,7 +892,7 @@ export class FileHistoryService {
   }
 
   // 【補足】セッション再開時に、記録から読み戻したスナップショットで状態を置き換える。
-  // 古い記録は絶対パスで保存されている可能性があるため maybeShortenFilePath() で cwd 相対の追跡パスに移行（migrate）する。
+  // 古い記録は絶対パスで保存されている可能性があるため【推測】 maybeShortenFilePath() で cwd 相対の追跡パスに移行（migrate）する。
   // Object.create(null) はプロトタイプを持たない空オブジェクトで、`__proto__` などのキー名でも安全に辞書として使える。
   // 呼び出し元: packages/core/src/config/config.ts、packages/cli/src/acp-integration/session/Session.ts。
   restoreFromSnapshots(snapshots: FileHistorySnapshot[]): void {

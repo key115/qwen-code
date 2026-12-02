@@ -315,7 +315,8 @@ export class QwenLogger {
     }
   }
 
-  // 【補足】properties.error_message / error_excerpt と、例外イベントの message を伏せ字に置換する。
+  // 【補足】properties.error_message / error_excerpt と、イベント直下の message（例外イベントや
+  // api_error のリソースイベント）を伏せ字に置換する。
   // event を直接書き換える（破壊的変更）。`event as RumExceptionEvent` は型アサーション（キャスト）で、
   // 実行時の検査は行わない点が Java のキャストと異なる。
   private redactEventErrorText(event: RumEvent): void {

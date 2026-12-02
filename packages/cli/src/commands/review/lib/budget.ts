@@ -876,7 +876,7 @@ export function usableLineCount(v: unknown): v is number {
  * 1/8 という粗いレートで数える。このモジュールの 2 つのサイズティアがこれを読み、コピーが 2 つあると
  * 1 つの予算オブジェクト内で 2 つのサイズ指標がずれ得る。
  */
-// 【補足】例: src=100, total=2000 → max(100, 250) = 250。
+// 【補足】例: src=100, total=2000 なら max(100, 250) = 250 となる。
 function effectiveLines(src: number, total: number): number {
   return Math.max(src, Math.floor(total / 8));
 }
@@ -1206,16 +1206,43 @@ export function launchToolBudget(
  *    numbering stay tolerated: lists are how an agent writes its own
  *    disclosures, and a disclosure lost to a bullet is unobservable —
  *    nothing downstream can tell "no gaps" from "gaps we failed to parse".
+ *
+ * 日本語
+ * 上限によって確認が止まったときにエージェントが書く申告と、その申告の全ての読み手が共有する唯一の
+ * パーサー。指示書は行形式（`Budget gap: <その確認>`）を義務付け、`check-coverage` は解析した隙間を
+ * 報告し、逆監査の退役判定は受領書（receipt）の中身を判断する前にこれらの行を取り除く。マッチャーは
+ * 1 つ、置き場所も 1 つ — 2 つ目のコピーは指示書と読み手がずれていく原因になる。
+ *
+ * 走査は「行単位」であり、3 回分のレビューの理由がまとめて効いている:
+ *
+ *  - 接頭辞の文字クラスが `\n` をまたげる単一の複数行正規表現は、病的だがありふれた返答（引用された
+ *    差分ハンク、バナーコメント）で 1 回あたり数秒かかると測定された — 各行頭からの二次的バック
+ *    トラッキング。行ごとのマッチは行をまたげないので、行をまたいでバックトラックできない。
+ *  - 隙間はマーカーと「同じ行」になければならない: 裸の `Budget gap:` 見出しが次の行を飲み込み、次行の
+ *    明示的な否定を幻の申告に変えていた。
+ *  - 形式を「引用」することが「使用」と読まれてはならない: フェンス付きコードブロック内の行と引用
+ *    （blockquote）行はスキップする — このリポジトリは自身の PR をレビューし、まさにこの差分のレビュアーは
+ *    これらの文字列を引用する。（transcripts.ts がツール呼び出し解析で防いでいるのと同じ危険。）箇条書きと
+ *    番号付けは許容したまま: リストはエージェントが自分の申告を書く書き方であり、箇条書きのせいで失われた
+ *    申告は観測できない — 下流では「隙間なし」と「解析に失敗した隙間」を区別できない。
  */
 // Linear-by-construction, for the same reason the scan is line-based: the
 // bullet's leading whitespace rides INSIDE the optional group (no
 // overlapping `[ \t]*` pair), and the gap capture is greedy to the end of
 // a pre-trimmed line (no lazy-dot vs trailing-whitespace pair) — gap lines
 // carrying long whitespace runs must not stall the parse.
+//
+// 日本語
+// 行単位の走査と同じ理由で、構造上線形時間になるようにしている: 箇条書きの先頭空白は任意グループの
+// 「内側」に入れ（重なり合う `[ \t]*` の組を作らない）、隙間のキャプチャは事前に末尾空白を削った行の
+// 末尾まで貪欲にマッチする（遅延ドットと末尾空白の組を作らない）— 長い空白の連続を含む行で解析が
+// 止まってはならない。
+// 【補足】キャプチャグループ: m[1] = 行頭のバッククォート（コードスパン形式なら '`'）、m[2] = 隙間本文。
+// 「预算缺口/预算不足/预算用尽」は中国語出力（general.outputLanguage: 中文）時の同義表現、`：` は全角コロン。
 const BUDGET_GAP_LINE_RE =
   /^(?:[ \t]*(?:[-*+]|\d+[.)]))?[ \t]*(`?)[*_~]{0,3}(?:budget gap|预算(?:缺口|不足|用尽))[*_~]{0,3}[ \t]*[:：][*_~]{0,3}[ \t]*(.+)$/i;
 
-/** A cheap pre-filter so the line walk skips returns with nothing to find. */
+/** A cheap pre-filter so the line walk skips returns with nothing to find. （見つけるものが無い返答では行走査をスキップするための安価な事前フィルター。） */
 const GAP_HINT_RE = /budget gap|预算(?:缺口|不足|用尽)/i;
 
 /**
@@ -1226,6 +1253,13 @@ const GAP_HINT_RE = /budget gap|预算(?:缺口|不足|用尽)/i;
  * parser deliberately stays line-anchored (a mid-line mention is how the
  * format is QUOTED); this is only for cutting a clause, never for minting
  * gaps.
+ *
+ * 日本語
+ * 行内の「どこにあっても」マッチする申告マーカー — 自分の行という形式を前提にできない唯一の利用者の
+ * ためのもの: 区切りの後に申告を付け足した受領書の節（`No new issues found — …; Budget gap: X`）は、
+ * そうしないと隙間の本文を自分の中身として取り込んでしまう。一般のパーサーは意図的に行頭固定のまま
+ * （行の途中での言及は形式を「引用」する書き方だから）。これは節を切るためだけのもので、隙間を生成する
+ * ためには決して使わない。
  */
 export const INLINE_BUDGET_GAP_RE =
   /(?:budget gap|预算(?:缺口|不足|用尽))[*_~`]{0,3}[ \t]*[:：]/i;
@@ -1277,12 +1311,53 @@ export const INLINE_BUDGET_GAP_RE =
  * note applies — this parse runs on every agent return). The completion
  * spans are tempered (a per-character exception lookahead), which keeps
  * them linear too.
+ *
+ * 日本語
+ * 誰かが判定を下す隙間になってはならないテンプレートや非回答 — エージェントが「申告することは何も
+ * 無い」と言っているもの。幻の隙間は下流で本物のラウンドを消費する（退役しないチャンク、Approve に
+ * "None." を開示する本文）ので、これらの形は捨てる。
+ *
+ * 1 つの分類器が、括弧を剥がしたテキストを裸でも囲み付きでも同じく判定する: #8388 の投稿本文は
+ * 先頭の `(` がマッチを妨げたせいで `(none — all planned checks completed)` を開示した。また裸と囲み付きで
+ * 判定を分けると、同一内容で 2 つの形が食い違った。語彙を 1 つの正規表現に置くのも同じ理由である。
+ *
+ * 形は意図的に「狭い」。2 種類の誤りが非対称だからである: 本物の隙間を捨てると行われなかった作業を
+ * 認証してしまう（#8388 の本文が出荷した失敗）が、プレースホルダーを残しても過剰開示になるだけ。
+ * 以下の形以外はすべて隙間として残る:
+ *
+ *  - 指示書自身の `<the check>` テンプレートと、ダッシュのみのテキスト — どちらも末尾固定なので、単に
+ *    それで「始まる」だけの内側テキストは残る。
+ *  - 末尾句読点が何であれ裸のプレースホルダートークン（`none`、`None.`、`no gaps`）、および非回答の
+ *    慣用句 `nothing skipped`、`none found`、`nothing to report`。
+ *  - 「予算内に収まった」慣用句。兄弟と同様に末尾固定（`N/A - stayed under budget`）で、下の完了の
+ *    末尾と同じ位置語と予算修飾語を使う（`stayed inside the tool-call budget`）— 1 つの慣用句族に
+ *    1 つの語彙。`budget` の後に続くテキストは残る（`N/A - stayed under budget, but the Windows matrix
+ *    never ran`）。
+ *  - 完了の慣用句 — トークン、ダッシュ、「すべて完了」の頭、そしてテキストがそれで「終わる」完了語
+ *    （`none — all planned checks completed`）。末尾の予算副詞句 1 つは許容する（`none — all checks above
+ *    completed within budget` — 完了語が末尾でなかったため、1 回のライブラウンドでこの形 3 件が 2 つの
+ *    投稿本文に届いた）。頭だけでは完了ではない（`none — all 5 Windows checks failed to start` は残る）、
+ *    完了語は「肯定」されていなければならない（`none — all checks crashed, none completed` は残る）、
+ *    範囲は例外をまたいではならない（`none — all but the Windows checks completed` は残る）。
+ *  - トークンに括弧付きの完了節が続くもの（`None (all checks completed)`）。内側の空白は許容し、同じ
+ *    否定・例外ガードを掛ける。
+ *
+ * 空白について重なり合う量指定子は 2 つと無い: プレースホルダートークンの後に長い空白が続いても線形で
+ * なければならない（モジュール冒頭の危険性の注記が当てはまる — この解析は全エージェントの返答で走る）。
+ * 完了の範囲は調整されており（文字ごとの例外先読み）、これも線形に保たれる。
  */
 // The budget-position vocabulary, spelled ONCE for the whole idiom family:
 // the stayed idiom and both completion tails read the same words. As a
 // regex literal the family was hand-copied three times, and the copies had
 // already drifted twice in two review rounds (`below` missing from one
 // branch, the qualifiers from another).
+//
+// 日本語
+// 予算位置の語彙を慣用句族全体で「1 回だけ」綴る: 「収まった」慣用句と 2 つの完了の末尾が同じ語を読む。
+// 正規表現リテラルだった頃はこの族が手で 3 回コピーされ、2 回のレビューラウンドで既に 2 度ずれていた
+// （ある分岐では `below` が欠け、別の分岐では修飾語が欠けた）。
+// 【補足】文字列として定義し、下の new RegExp(...) で組み立てる。文字列内なので `\\s` のように
+// バックスラッシュを二重にしている。
 const BUDGET_QUALIFIED =
   '(?:under|within|below|inside)\\s+(?:the\\s+)?(?:tool(?:[- ]call)?\\s+)?budget';
 const COMPLETION_TAIL = `(?:\\s+${BUDGET_QUALIFIED})?`;
@@ -1329,25 +1404,64 @@ const COMPLETION_TAIL = `(?:\\s+${BUDGET_QUALIFIED})?`;
  * of `无法…` ("unable to…"), which is a REAL gap and must survive, so a token
  * is only a token when what follows it is punctuation, whitespace, a
  * separator, or the end of the text.
+ *
+ * 日本語
+ * 中国語で書かれた同じ非回答。
+ *
+ * 上の行「検出器」は以前からバイリンガルだった（`预算缺口` と全角コロンは `GAP_HINT_RE` にある）が、
+ * この分類器はそうではなかった — そのため `general.outputLanguage: 中文` ではエージェントの「申告する
+ * ことなし」が本物の隙間になった。PR #9094 のライブレビューで実測: 逆監査エージェントが
+ * `Budget gap: 无 — 所有检查均完成，未触及工具预算上限。`（「なし — 全ての確認を完了、ツール予算の上限には
+ * 達していない」）を返し、作成された本文は `Not explored to full depth (tool budget reached)` としてその文を
+ * 引用した — 申告が自身の証拠と正反対を主張していた。
+ *
+ * **完了節は「閉じた語彙」であり、除外付きの範囲ではない。** これが設計のすべてであり、2 回目の試みである:
+ * 最初の版は節を `但`/`除` をまたがないだけの有界 `.{0,40}` 範囲として綴り、2 回のライブレビューがそれを
+ * 素通りした — 1 文字の後読みでは見えない否定（`还没有完成`、`未能完成`、`难以完成`）、完了語の前
+ * （`3 项未运行，其余完成`）や後（`安全检查完成，渗透测试未进行`）で範囲に飲み込まれた隙間節、否定された
+ * 完了を越えて後の肯定された完了まで滑った範囲。どれも危険な方向である: このモジュールの冒頭が非対称性を
+ * 述べている — 本物の隙間を捨てると行われなかった作業を認証し、プレースホルダーを残しても過剰開示に
+ * なるだけ。
+ *
+ * 閉じた語彙は素通りされ得ない。通り抜ける余地が無いからである: トークンの後のテキスト「全体」がこれらの
+ * 部品だけで組み立てられている場合にのみ節がマッチするので、実際の隙間を含む文はマッチに失敗して残される。
+ * 語句の追加はこのリストへの意図的な編集であって、量指定子を緩めた副作用ではない。
+ *
+ * 形:
+ *
+ *  - 裸のトークン（`无`、`没有`、`不适用`）。指示書が使う名詞を伴ってもよい（`无缺口`、`没有跳过的检查`）。
+ *  - トークン、区切り 1 つ、閉じた完了節（`无 — 所有检查均完成`）。予算副詞句 1 つを伴ってもよい
+ *    （`，未触及工具预算上限`）。
+ *
+ * トークンには明示的な境界が必要 — 中国語には `\b` が無い。`无` は `无法…`（「…できない」）の接頭辞で
+ * あり、それは本物の隙間なので残らなければならない。したがって直後が句読点、空白、区切り、テキスト末尾の
+ * いずれかであるときにだけトークンとみなす。
  */
 // No bare `检查` in the noun group: `没有检查` reads "did not check" — a live
 // gap — and the module's rule for ambiguity is to KEEP. `无缺口` and
 // `没有跳过的检查` are the documented placeholder nouns and still drop.
+//
+// 日本語
+// 名詞グループに裸の `检查` は入れない: `没有检查` は「確認しなかった」と読め、生きた隙間であり、
+// このモジュールの曖昧さへのルールは「残す」である。`无缺口` と `没有跳过的检查` は文書化された
+// プレースホルダー名詞なので引き続き捨てる。
 const ZH_TOKEN = '(?:无|没有|不适用|暂无)(?:缺口|跳过的?检查)?';
-/** One separator, in the forms a model actually writes (double em-dash too). */
+/** One separator, in the forms a model actually writes (double em-dash too). （モデルが実際に書く形の区切り 1 つ（二重の全角ダッシュも含む）。） */
 const ZH_SEPARATOR = '[-—–]{1,2}|[、,，:：]';
-/** "every planned check", spelled out — no free characters anywhere. */
+/** "every planned check", spelled out — no free characters anywhere. （「計画された全ての確認」を綴ったもの — 自由な文字はどこにも無い。） */
 const ZH_ALL = '(?:所有|全部|一切|全都|统统)';
 const ZH_PLANNED = '(?:计划(?:内|中)?的?|预定的?|上述|以上|本轮)';
 const ZH_CHECKS = '(?:检查|检查项|项检查|测试|审查|工作)';
 const ZH_DONE = '(?:均|都|皆)?(?:已|均已|都已)?(?:完成|完毕|结束|做完)';
-/** The one adverbial allowed after the completion word. */
+/** The one adverbial allowed after the completion word. （完了語の後に許される唯一の副詞句。） */
 const ZH_BUDGET_TAIL =
   '(?:[，,、]?\\s*(?:未触及|未达到|未超出|未用尽|没有触及|在|不超过)' +
   '(?:工具)?(?:调用)?预算(?:上限|限制|范围内)?)?';
 // ？ (U+FF1F) and 、 (U+3001) mirror the fold key's trailing strip:
 // a wrapped placeholder's inner text must judge identically to its
 // bare form, which loses those tails before the classifier sees it.
+// 日本語: ？（U+FF1F）と 、（U+3001）は重複判定キーの末尾除去に合わせたもの: 囲まれたプレースホルダーの
+// 内側テキストは裸の形と同一に判定されなければならず、裸の形は分類器に届く前にそれらの末尾を失っている。
 const ZH_TAIL = '[。．.!！…,，;；:：？、\\s]*$';
 // NO whitespace between the pieces. Four optional groups chained across `\s*`
 // is the overlapping-quantifier shape this module's header bans and its
@@ -1355,11 +1469,23 @@ const ZH_TAIL = '[。．.!！…,，;；:：？、\\s]*$';
 // put spaces between these tokens anyway, so the quantifiers bought nothing
 // but the backtracking. Whitespace is allowed exactly once, after the
 // separator, where a model actually types it.
+//
+// 日本語
+// 部品の間に空白は入れない。4 つの任意グループを `\s*` でつなぐのは、このモジュール冒頭が禁じ、
+// 「病的な入力でも線形を保つ」テストが存在する理由である、重なり合う量指定子の形である — しかも中国語は
+// そもそもこれらのトークンの間に空白を入れないので、量指定子が買っていたのはバックトラッキングだけ
+// だった。空白はモデルが実際に打つ場所、区切りの後に 1 回だけ許す。
 const ZH_COMPLETION_CLAUSE = `${ZH_ALL}?${ZH_PLANNED}?${ZH_CHECKS}?${ZH_DONE}${ZH_BUDGET_TAIL}`;
 const ZH_PLACEHOLDER =
   `${ZH_TOKEN}(?:${ZH_TAIL}` +
   `|\\s*(?:${ZH_SEPARATOR})\\s*${ZH_COMPLETION_CLAUSE}${ZH_TAIL})`;
 
+// 【補足】上の JSDoc で説明した形を 1 つの正規表現に合成したもの。先頭から順に:
+//   1. `<...>` テンプレート、2. 記号のみ、3. 中国語のプレースホルダー、
+//   4. 英語トークン（none / n/a / nothing / no gaps など）+ 末尾句読点・非回答慣用句・
+//      「stayed under budget」・完了慣用句・括弧付き完了節。
+// `(?!...)` は否定先読み（but/except 等の例外語を範囲がまたがないようにする）、
+// `(?<!...)` は否定後読み（直前が none/no/never 等の否定語なら完了とみなさない）。
 const PLACEHOLDER_GAP_RE = new RegExp(
   '^(?:<[^>]*>$' +
     '|[-—*_~`]+$' +
@@ -1380,7 +1506,7 @@ const PLACEHOLDER_GAP_RE = new RegExp(
   'i',
 );
 
-/** Keep an operator-facing NOTE readable; a gap names a check, not an essay. */
+/** Keep an operator-facing NOTE readable; a gap names a check, not an essay. （オペレーター向けの NOTE を読みやすく保つ。隙間は確認項目を名指すもので、作文ではない。） */
 const MAX_GAP_LENGTH = 160;
 const MAX_GAPS_PER_AGENT = 8;
 
@@ -1390,12 +1516,19 @@ const MAX_GAPS_PER_AGENT = 8;
  * Unicode line separators (U+2028/29 — ECMAScript line terminators, which
  * would otherwise truncate silently downstream), and the bidi embedding /
  * override range U+202A-U+202E.
+ *
+ * 日本語
+ * 隙間の文字列がターミナルや投稿本文に届く前に取り除く危険なコードポイント: C0/C1 制御文字（U+009B は
+ * 8 ビットの CSI）、DEL、Unicode の行区切り（U+2028/29 — ECMAScript の行終端子で、そうしないと下流で
+ * 黙って切り詰められる）、双方向テキストの埋め込み/上書き範囲 U+202A〜U+202E。
+ * 【補足】セキュリティ対策: エージェント（LLM）の出力はそのまま信頼できないため、端末制御シーケンスの
+ * 注入（ANSI エスケープ）や Trojan Source 型の表示偽装を防ぐ。
  */
 const DANGEROUS_CHARS_RE =
   // eslint-disable-next-line no-control-regex
   /[\u0000-\u001f\u007f-\u009f\u2028\u2029\u202a-\u202e]/g;
 
-/** Markdown wrapper pairs stripped only SYMMETRICALLY — never one side. */
+/** Markdown wrapper pairs stripped only SYMMETRICALLY — never one side. （Markdown の囲み記号の組。必ず「対称に」両側を剥がし、片側だけは剥がさない。） */
 const WRAPPER_PAIRS: Array<[string, string]> = [
   ['**', '**'],
   ['__', '__'],
@@ -1405,6 +1538,8 @@ const WRAPPER_PAIRS: Array<[string, string]> = [
   ['`', '`'],
 ];
 
+// 【補足】`**text**` → `text` のように、両端が同じ囲み記号の間は変化が無くなるまで繰り返し剥がす
+// （例: `**\`x\`**` → `` `x` `` → `x`）。
 function stripWrappers(s: string): string {
   let out = s;
   let changed = true;
@@ -1432,19 +1567,30 @@ function stripWrappers(s: string): string {
 // full stop set — including the fullwidth full stop ．(U+FF0E) beside 。
 // (U+3002): the classifier treats both as trailing, and a fold key that
 // dropped only one of them kept the double-spend open for the other.
+//
+// 日本語
+// 両方の文字体系の末尾句読点: 重複判定キーは「末尾の句点の有無だけが違う同じ隙間は 1 回だけ開示する」と
+// 約束しており、ASCII の集合だけを除去するキーは `渗透测试未进行。` と `渗透测试未进行` を 2 つの隙間として
+// 残した — まさに ZH 分岐が存在する出力言語で MAX_GAPS_PER_AGENT の枠を二重に消費する。この文字クラスは
+// ZH_TAIL の句点集合に合わせており、。（U+3002）の横の全角ピリオド ．（U+FF0E）も含む: 分類器は両方を
+// 末尾として扱うので、片方だけを除去するキーではもう片方で二重消費が残っていた。
 const TRAILING_GAP_CHAR_RE = /[.!…,;:\s。，；：！？、．]/;
 
-/** Trailing punctuation/whitespace strip for the normalize and fold keys. */
+/** Trailing punctuation/whitespace strip for the normalize and fold keys. （正規化キーと重複判定キーのための末尾句読点・空白の除去。） */
 function stripTrailingGapChars(s: string): string {
   // Walked backwards rather than replaced with an end-anchored class run:
   // that shape backtracks quadratically when a long run fails to reach
   // the end.
+  // 日本語: 末尾固定の文字クラス連続での置換ではなく後ろから歩く: その形は長い連続が末尾に届かない
+  // 場合に二次的なバックトラッキングを起こす。
   let end = s.length;
   while (end > 0 && TRAILING_GAP_CHAR_RE.test(s.charAt(end - 1))) end--;
   return s.slice(0, end);
 }
 
-/** Truncate on code points — a slice through a surrogate pair is mojibake. */
+/** Truncate on code points — a slice through a surrogate pair is mojibake. （コードポイント単位で切り詰める — サロゲートペアの途中で切ると文字化けする。） */
+// 【補足】JS の文字列は UTF-16 で、`s.slice()` は UTF-16 コード単位で切る。`[...s]`（スプレッド）は
+// コードポイント単位に分割するので、絵文字などのサロゲートペアを壊さない。
 function truncateGap(s: string): string {
   const points = [...s];
   return points.length > MAX_GAP_LENGTH
@@ -1461,7 +1607,22 @@ function truncateGap(s: string): string {
  * disclosed one gap, not two), and placeholder text (the brief's own
  * `<the check>` template, `none` in any punctuation) is dropped rather
  * than handed to the orchestrator as a gap to rule on.
+ *
+ * 日本語
+ * エージェントの最終返答に含まれる全ての予算隙間（budget gap）の申告を、着地先 2 か所 — オペレーターの
+ * ターミナル（stderr の NOTE）と投稿されるレビュー本文 — 向けに無害化して返す。危険なコードポイントは
+ * 除去し、各隙間は長さ（コードポイント単位）を、一覧は件数を制限し、重複はまとめ（返答の途中で隙間を述べ
+ * 要約で再度述べたエージェントは隙間を 1 つ申告したのであって 2 つではない）、プレースホルダー（指示書
+ * 自身の `<the check>` テンプレート、句読点が何であれ `none`）はオーケストレーターに判定対象の隙間として
+ * 渡さず捨てる。
  */
+// 【補足】lib/coverage.ts（check-coverage の集計）がエージェント記録の finalText に対して呼ぶ。
+// 処理の流れ（各行について）:
+//   1. ``` / ~~~ のフェンス内と `>` 引用行はスキップ（形式の「引用」を「使用」と誤読しない）。
+//   2. 危険文字を空白に置換してから BUDGET_GAP_LINE_RE でマッチ。
+//   3. コードスパン形式・Markdown 囲みを剥がし、末尾句読点を除去して正規化。
+//   4. 括弧を剥がした形を PLACEHOLDER_GAP_RE で判定し、プレースホルダーなら捨てる。
+//   5. 小文字化したキーで重複排除し、切り詰めて追加。最大 MAX_GAPS_PER_AGENT 件で打ち切る。
 export function budgetGapDisclosures(finalText: string): string[] {
   if (!GAP_HINT_RE.test(finalText)) return [];
   const gaps: string[] = [];
@@ -1475,18 +1636,29 @@ export function budgetGapDisclosures(finalText: string): string[] {
     if (inFence) continue;
     // A blockquote is a quotation by definition; the agent is citing the
     // format (a brief, another agent's return), not using it.
+    // 日本語: 引用（blockquote）は定義上引用であり、エージェントは形式（指示書や他エージェントの返答）を
+    // 引いているのであって使っているのではない。
     if (/^[ \t]*>/.test(line)) continue;
     // Sanitized BEFORE matching: U+2028/29 are line terminators to the
     // regex dot, and a gap carrying one would otherwise fail the match and
     // vanish — silent loss in a channel whose promise is delivery. The
     // pre-trim keeps the greedy end-anchored capture's code-span
     // `endsWith` semantics on lines with trailing whitespace.
+    //
+    // 日本語
+    // マッチの「前に」無害化する: U+2028/29 は正規表現のドットにとって行終端子であり、それを含む隙間は
+    // マッチに失敗して消えてしまう — 届けることを約束する経路での黙った欠落である。事前の末尾トリムは、
+    // 末尾空白のある行でも、貪欲な末尾固定キャプチャのコードスパン `endsWith` の意味を保つ。
     const sanitized = line.replace(DANGEROUS_CHARS_RE, ' ').trimEnd();
     const m = BUDGET_GAP_LINE_RE.exec(sanitized);
     if (!m) continue;
     // A line written as a code span (`Budget gap: …`) is only taken when
     // the backtick closes — and then unwrapped with its partner, so a
     // symbol the gap itself names in backticks keeps both of its own.
+    //
+    // 日本語
+    // コードスパンとして書かれた行（`Budget gap: …`）は、バッククォートが閉じている場合にだけ採用し、
+    // その相方と一緒に外す。こうすると、隙間自身がバッククォートで名指すシンボルは自分の両側を保つ。
     let raw = m[2] ?? '';
     if (m[1] === '`') {
       if (!raw.endsWith('`')) continue;
@@ -1507,6 +1679,16 @@ export function budgetGapDisclosures(finalText: string): string[] {
     // classes are ASCII-only, so a wrapped `none。` kept its CJK tail and
     // survived as a phantom while its identical bare twin dropped — one
     // normalize, one judgment, bare and wrapped alike.
+    //
+    // 日本語
+    // 括弧を剥がしたテキストに対し、裸でも囲み付きでも同じ 1 つの厳格な分類器で判定する — 形が狭い理由は
+    // その JSDoc に書いてある。括弧は 2 種類とも扱う: `outputLanguage: 中文` では IME が生成するのは全角の
+    // 組（U+FF08/U+FF09）であり、ASCII の組しか知らない除去では `（无 — 所有检查均完成）` が幻の隙間として
+    // 素通りした — この分類器が潰すために存在する #9094 事件の形が、まさに ZH 分岐を追加した出力言語で
+    // 生き残っていた。「対称な」組だけを外すので、混在や不均衡な囲みはそのまま残り、開示する側に倒れる。
+    // 内側テキストは裸の形（上の `normalized`）とまったく同じく末尾除去する: 英語の末尾クラスは ASCII のみ
+    // なので、囲まれた `none。` は CJK の末尾を残して幻として生き残り、同一の裸の双子は捨てられていた —
+    // 正規化は 1 つ、判定も 1 つ、裸でも囲み付きでも同じ。
     const unparenthesized = stripTrailingGapChars(
       (normalized.startsWith('(') && normalized.endsWith(')')) ||
         (normalized.startsWith('（') && normalized.endsWith('）'))
@@ -1519,6 +1701,8 @@ export function budgetGapDisclosures(finalText: string): string[] {
     // Folded on the same normalized text the classifier judged, so one gap
     // restated with and without parentheses — `(auth flow untested.)` and
     // `auth flow untested` — discloses once.
+    // 日本語: 分類器が判定したのと同じ正規化済みテキストで重複をまとめるので、括弧の有無だけが違う同じ
+    // 隙間 — `(auth flow untested.)` と `auth flow untested` — は 1 回だけ開示される。
     const key = unparenthesized.toLowerCase();
     if (seen.has(key)) continue;
     seen.add(key);
@@ -1533,7 +1717,14 @@ export function budgetGapDisclosures(finalText: string): string[] {
  * reverse-audit retirement judges a receipt on, so an agent's admission of
  * what it skipped can neither serve as the receipt's substance nor block a
  * receipt that is substantive without it.
+ *
+ * 日本語
+ * 予算隙間の申告行を取り除いた `finalText`。逆監査の退役判定が受領書（receipt）を判断する対象であり、
+ * エージェントが何を飛ばしたかの自白が、受領書の中身として扱われることも、それ抜きで中身のある受領書を
+ * 妨げることも無いようにする。
  */
+// 【補足】lib/retirement.ts の受領書判定から呼ばれる。フェンス・引用の扱いは budgetGapDisclosures() と同じだが、
+// こちらはフェンス行そのものは残す（申告行だけを除去し、それ以外の本文は変えない）。
 export function stripBudgetGapLines(finalText: string): string {
   if (!GAP_HINT_RE.test(finalText)) return finalText;
   const kept: string[] = [];
@@ -1554,6 +1745,8 @@ export function stripBudgetGapLines(finalText: string): string {
   return kept.join('\n');
 }
 
+// 【補足】任意の値を「0 以上の整数」に洗い流す。数値に変換できない・非有限・0 以下はすべて 0。
+// usableLineCount() と違い「不明」と「ゼロ」を区別しない（上記 usableLineCount の JSDoc 参照）。
 function sane(n: unknown): number {
   const v = Number(n);
   return Number.isFinite(v) && v > 0 ? Math.floor(v) : 0;

@@ -96,7 +96,8 @@ interface Asset {
 }
 
 // 【補足】GitHub からの取得結果。tagName はリリースタグ（ソース tarball にフォールバックした場合も
-// リリースのタグ）。type は実際に使った取得方法。
+// リリースのタグ）。type は型上 'git' | 'github-release' だが、downloadFromGitHubRelease() は常に
+// 'github-release' を返す（呼び出し側の extensionManager.ts がこの値を installMetadata.type に書き戻す）。
 export interface GitHubDownloadResult {
   tagName: string;
   type: 'git' | 'github-release';
@@ -473,7 +474,7 @@ function parseAnonymousPublicGitHubRepo(source: string): {
 // 【補足】git clone の代わりにアーカイブフォールバックを使うべきかを判定する。条件:
 // type が git、'public' ポリシー、保存認証情報・マーケットプレイス・プラグイン選択・外部コンテンツ無し、
 // 匿名の公開 GitHub ルートリポジトリ URL、かつローカル Git が 2.37 未満。
-// 呼び出し元: extensionManager.ts（Release 取得に失敗した後の分岐）。
+// 呼び出し元: extensionManager.ts（Release 取得に失敗した後の分岐）、このファイルの checkForExtensionUpdate()。
 export async function shouldUsePublicGitHubArchiveFallback(
   installMetadata: ExtensionInstallMetadata,
 ): Promise<boolean> {
@@ -1585,8 +1586,8 @@ export async function extractFile(
   signal?.throwIfAborted();
 }
 
-// 【補足】展開先のルートにマニフェストが無く、トップレベルにディレクトリが 1 つだけ（エントリは最大 2 個まで）
-// あり、その中にマニフェストがある場合に、中身をルートへ移動して平坦化する。
+// 【補足】展開先のルートにマニフェストが無く、トップレベルのエントリが 2 個以下で、そのうち最初に見つかった
+// ディレクトリの中にマニフェストがある場合に、中身をルートへ移動して平坦化する。
 // エントリ 2 個までを許すのは、包みディレクトリの横に付随ファイルが 1 つ置かれるケースを
 // 許容する意図と考えられる【推測】。ルートと中で同名ファイルが衝突する場合はエラーにする。
 async function flattenSingleExtensionDirectory(

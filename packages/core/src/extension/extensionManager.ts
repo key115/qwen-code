@@ -2153,7 +2153,8 @@ export class ExtensionManager {
    * 日本語
    * 名前を指定して拡張機能を読み込む。
    * 【補足】拡張機能ディレクトリの各サブディレクトリを順に完全読み込みし、マニフェストの name が（大文字小文字を
-   * 無視して）一致した最初のものを返す。ディレクトリ名と拡張機能名が一致するとは限らないため全件を調べる。
+   * 無視して）一致した最初のものを返す。ディレクトリ名から直接引かずに順に調べるのは、ディレクトリ名と
+   * 拡張機能名が一致するとは限らないため【推測】。
    */
   async loadExtensionByName(
     name: string,
@@ -2856,7 +2857,8 @@ export class ExtensionManager {
   // 【補足】インストール/更新の中核処理（非常に長いメソッド）。大まかな流れ:
   //  1. 事前検証: ワークスペースが信頼済みか、git 認証情報とインストール種別の整合性など。
   //  2. 取得: 種別に応じて一時ディレクトリへ取得する
-  //     - git / github-release: まず GitHub Release を試し、失敗したら公開アーカイブ or git clone にフォールバック。
+  //     - git / github-release: 認証情報付きなら直接 git clone。それ以外はまず GitHub Release を試し、
+  //       失敗したら公開アーカイブ or git clone にフォールバック。
   //     - archive-url: アーカイブをダウンロードして展開。npm: レジストリから取得。
   //     - local（アーカイブファイル）: 展開。local / link（ディレクトリ）: そのパスを直接使う。
   //  3. 変換: convertCompatibleExtension() で Gemini/Claude/Agent Plugins 形式を Qwen 形式に揃える。
@@ -2897,8 +2899,10 @@ export class ExtensionManager {
     if (gitCredential?.persistence === 'one_time' && previousExtensionConfig) {
       throw new ExtensionNotUpdatableError(previousExtensionConfig.name);
     }
-    // 【補足】認証付き git インストールでは、URL から ID を作ると認証情報を含む URL に依存してしまうため、
-    // ランダムな 256 ビットの installId を発行して拡張機能 ID とする（getExtensionId() 参照）。
+    // 【補足】認証付き git インストールでは、ランダムな 256 ビットの installId を発行する。getExtensionId() は
+    // 認証情報を保存する場合（credentialPersistence === 'stored'）と、一度きりの認証で snapshot 型として
+    // 記録される場合（下の one_time 分岐）に、この installId を拡張機能 ID として使う。
+    // URL 由来の ID にしないのは、認証付きの非公開ソースを URL に依存せず識別するため【推測】。
     if (gitCredential && !installMetadata.installId) {
       installMetadata.installId = randomBytes(32).toString('hex');
     }
@@ -3847,7 +3851,7 @@ export class ExtensionManager {
 
   // 【補足】準備済みハンドルの後片付け本体。発生したエラーの配列を返す（例外は投げない）。
   //  - settingsActivated / gitCredentialActivated が false（= 未コミット）のときだけ discard を呼ぶ。
-  //  - ステージングと cleanupPaths を削除し、失敗したパスだけ最大 2 回まで試す。
+  //  - ステージングと cleanupPaths を削除する。試行は最大 2 回で、2 回目は 1 回目に失敗したパスだけを再試行する。
   //  - エラーが 1 つも無ければ disposed = true にし、以後の呼び出しは何もしない（冪等）。
   // flatMap で「失敗した結果だけを 1 要素の配列に、成功は空配列に」変換して理由を集めている。
   private async cleanupPreparedExtension(
@@ -3896,7 +3900,8 @@ export class ExtensionManager {
    * 拡張機能をアンインストールする。
    * 【補足】extensionIdentifier は拡張機能名、またはインストール元（source）のどちらでもよい（大文字小文字無視）。
    * link 型は実体（リンク元）を消さず、拡張機能ディレクトリ内のメタデータ側だけを対象にする。
-   * isUpdate が true のときは更新の一部としての削除で、設定や認証情報の後片付けを省く。
+   * isUpdate が true のときは更新の一部としての削除で、保存済み git 認証情報・ユーザー設定（お気に入り等）の
+   * 後片付けとツール再読み込みを省く。
    * CLI の `qwen extensions uninstall`（packages/cli/src/commands/extensions/uninstall.ts）から呼ばれる。
    */
   async uninstallExtension(

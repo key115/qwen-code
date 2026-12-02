@@ -157,7 +157,8 @@ function hookStringFields<K extends string>(
 }
 
 // 【補足】ツールが見つからない・入力が不正など「準備段階の想定内エラー」を区別するための例外型。
-// 呼び出し側は instanceof でこれを判定し、通常のツールエラーとしてモデルに返せる。
+// packages/cli/src/serve/managed-runtime-provider-worker.ts は instanceof でこれを判定し、
+// HTTP 400（code: 'managed_runtime_tool_invalid'）として親に返す。
 export class ManagedToolPreparationError extends Error {}
 
 // 【補足】確認（confirm）の段階。'permission' は実行前の権限確認、'preflight' は PreToolUse フックが
@@ -167,7 +168,8 @@ export type ManagedToolConfirmationPhase = 'permission' | 'preflight';
 // 【補足】親（Harness）側から見たランタイムのクライアント型。マップ型
 // `{ [K in ...]: ... }` で ManagedToolRuntime の各メソッドと同じ引数（Parameters<>）を取り、
 // 戻り値を Promise 化（Awaited<ReturnType<>> を Promise で包む）した関数群を自動生成している。
-// プロセス間通信越しに呼ぶため同期メソッドも非同期になる。オプションの fileHistory 等は v2 拡張。
+// プロセス間通信越しに呼ぶため同期メソッドも非同期になる。fileHistory / prepareExecution /
+// startExecution は実装側が任意で提供する追加メンバー。
 export type ManagedToolV2Client = {
   [K in
     | 'manifest'
@@ -805,7 +807,8 @@ export class ManagedToolRuntime {
   //   - preflight が実行を許可していること（shouldProceed、または 'ask' かつ preflight 段階で確認済み）、
   //     全ての確認決定が完了していることを要求する。
   //   - 共有ファイル履歴があればその execute() で run() を包む。
-  //   - run() 外で例外が出ても result を 'not_started' として記録し、status から観測できるようにする。
+  //   - 実行処理が例外で終わった場合（run() を包む共有ファイル履歴の execute() の失敗など）、result が
+  //     未設定なら 'not_started' として記録し、status から観測できるようにする。
   execute(
     reference: ManagedToolInvocationReference,
   ): Promise<ManagedToolExecutionResult> {
@@ -1168,15 +1171,15 @@ function runtimeLocalOutcome(
 
 // 【補足】組み込みのファイル系ツール（ReadFile/WriteFile/Edit/NotebookEdit/Glob/LS/ZoomImage）を
 // 提供する ManagedToolRuntime を生成するファクトリ。
-//   - ツールモジュールは動的 import（`await import()`）で遅延読み込みする（起動コスト・循環依存の回避）。
+//   - ツールモジュールは動的 import（`await import()`）で遅延読み込みする（【推測】起動コスト・循環依存の回避）。
 //   - toolConfig が config と異なる場合は、レジストリ登録済みのツールと同じクラスを toolConfig で
 //     作り直して使う（boundTools）。LS ツールが toolConfig でのみ有効なら権限状態を確認して登録する。
 //   - tools 関数は呼ばれるたびにレジストリ上のツールとクラスが一致するものだけを返す
 //     （レジストリから外れたツールは自動的に提供されなくなる）。
 //   - policyRevision は生成時の UUID で固定。
 //   - メディア対応は ReadFile と ZoomImage のみ、入力モダリティを差し替えた派生 Config で作り直す。
-// 【推測】現時点の本番コードからの直接呼び出しは見当たらず、主に core/src/tools/managed-tool-runtime.test.ts
-// から使われている（CLI のワーカーは new ManagedToolRuntime を直接使う）。
+// 現時点で本番コードからの呼び出しは見当たらず、packages/core/src/tools/managed-tool-runtime.test.ts
+// からのみ使われている（CLI のワーカーは new ManagedToolRuntime を直接使う）。
 export async function createBuiltinManagedToolRuntime(
   config: Config,
   fileHistory?: ManagedToolRuntimeFileHistory,

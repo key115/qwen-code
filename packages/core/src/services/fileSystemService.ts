@@ -46,7 +46,6 @@ export type LineEnding = 'crlf' | 'lf';
 
 // 【補足】テキスト読み込みの結果。`_meta` には書き戻し時に元の形式を復元するための情報
 // （BOM の有無・エンコーディング・改行コード）と、切り詰め・ページング情報が入る。
-
 export type ReadTextFileResponse = {
   content: string;
   _meta?: {
@@ -210,8 +209,8 @@ export interface TextFileMutation {
 }
 
 // 【補足】TextFileIo: 「観測（inspect）→ 変更（withMutation）」をまとめて扱う、より高水準なファイル I/O。
-// これが設定されている FileSystemService では、edit/read_file ツールが独自の処理経路を取る
-// （packages/core/src/tools/edit.ts, read-file.ts の `textFileIo` 判定を参照）。
+// これが設定されている FileSystemService では、edit / write_file / read_file ツールが独自の処理経路を取る
+// （packages/core/src/tools/edit.ts, write-file.ts, read-file.ts の `textFileIo` 判定を参照）。
 // 実装例: packages/cli/src/serve/managed-csi-file-backend.ts。
 export interface TextFileIo {
   inspect(path: string, signal?: AbortSignal): Promise<TextFileObservation>;
@@ -317,7 +316,7 @@ const UTF8_BOM_EXTENSIONS = new Set(['.ps1']);
 
 // Cache so we only call getSystemEncoding() once per process
 // getSystemEncoding() をプロセスにつき 1 回だけ呼ぶためのキャッシュ
-// 【補足】getSystemEncoding() は Windows では chcp コマンド実行などを伴い重いため【推測】、モジュール変数に保持する。
+// 【補足】getSystemEncoding() は Windows では chcp コマンドを子プロセスで実行して重いため、モジュール変数に保持する。
 let cachedIsNonUtf8Windows: boolean | undefined;
 
 /**

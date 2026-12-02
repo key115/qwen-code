@@ -18,7 +18,23 @@
  * (TextNodeRenderable rejects nested `<text>` renderables). The tab body is
  * height-capped via `computeHelpBodyRows`, so the docs footer and the key
  * hints remain visible on an 80x24 terminal.
+ *
+ * 日本語
+ * OpenTUI レンダラー用のヘルプオーバーレイ（PR1 スライス 1）: 元の ink の `Help` ダイアログと
+ * 同じ内容を描画する。タブバー（general / commands / custom-commands）、ショートカットの格子、
+ * 元と同じ 18 行のスクロール窓を持つグループ化されたコマンド一覧、ドキュメントへのフッター。
+ * Tab/Shift+Tab/Esc/↑/↓ のキー処理はバックエンド側にあり（フォーカスは入力欄が持つ）、
+ * このコンポーネントは `help-content.ts` から供給されるデータを表示するだけの純粋な表示部品である。
+ *
+ * リコンサイラー（reconciler）安全: `<text>` の子は文字列か `<span>` 断片だけにする
+ * （TextNodeRenderable は入れ子の `<text>` を受け付けない）。タブ本文は `computeHelpBodyRows` で
+ * 高さの上限が決まるので、80x24 の端末でもドキュメントのフッターとキー操作ヒントが見えたままになる。
  */
+
+// 【補足】このファイルの役割: /help ダイアログの見た目（JSX）だけを担う。呼び出し元は
+// opentui-dialog-mount.tsx（HelpOverlay を描画し、tab / scroll / bodyRows / width を渡す）。
+// <box> / <text> / <span> は @opentui/react が提供する端末 UI 用の要素で、ブラウザの DOM 要素ではない。
+// fg / bg は文字色・背景色、attributes={1} は太字を表す。
 
 import { C } from './theme.js';
 import type { SlashCommand } from '../commands/types.js';
@@ -39,8 +55,10 @@ import {
   type HelpWidthLayout,
 } from './help-content.js';
 
+// 【補足】HelpLine ユニオンから signature 行の型だけを取り出した型。
 type SignatureLine = Extract<HelpLine, { type: 'signature' }>;
 
+// 【補足】ショートカット 1 行: 固定幅のキー列 + 切り詰めた説明文。
 function ShortcutRow(props: {
   shortcutKey: string;
   desc: string;
@@ -64,6 +82,9 @@ function GeneralHelp(props: { layout: HelpWidthLayout }) {
   // Fixed-width columns (ink parity): flex-grow columns without truncation
   // overlapped each other below ~100 terminal columns and wrapped rows out
   // of the capped body window at 80.
+  // 固定幅の列（ink と同等）: 切り詰め無しの伸縮列だと、端末幅が約 100 桁未満で列同士が
+  // 重なり、80 桁では行が折り返して上限付きの本文領域からはみ出していた。
+  // 【補足】ショートカット一覧を前半/後半に分け、左右 2 列に並べる。
   const column = (rows: typeof left, width: number, descWidth: number) => (
     <box flexDirection="column" width={width} flexShrink={0}>
       {rows.map((s) => (
@@ -96,6 +117,8 @@ function GeneralHelp(props: { layout: HelpWidthLayout }) {
   );
 }
 
+// 【補足】HelpLine の type ごとに見た目を変えて 1 行を描画する。if で type を判定すると
+// TS が line の型を絞り込む（line.count は group のときだけ参照できる）。
 function CommandListLine(props: { line: HelpLine }) {
   const { line } = props;
   if (line.type === 'blank') {
@@ -123,7 +146,12 @@ function CommandListLine(props: { line: HelpLine }) {
   );
 }
 
-/** Scrollable command listing, windowed to whatever the body budget leaves. */
+/** Scrollable command listing, windowed to whatever the body budget leaves. （スクロール可能なコマンド一覧。本文の予算で残った行数分だけを表示窓として見せる） */
+// 【補足】処理の流れ:
+//   1. タブに応じて行データを作る（空なら「コマンドなし」メッセージ）。
+//   2. 表示窓の行数と最大スクロール位置を計算し、scroll を 0〜maxScroll に収める。
+//   3. 見えている範囲の先頭/末尾のコマンドが全体の何番目かを数え、「↑/↓ でスクロール (3-10/42)」
+//      のようなヒントに使う（スクロールが必要なときだけ表示）。
 function CommandsHelp(props: {
   commands: readonly SlashCommand[];
   customOnly: boolean;
@@ -188,6 +216,8 @@ function CommandsHelp(props: {
   );
 }
 
+// 【補足】ヘルプオーバーレイ本体。tab と scroll はバックエンド側のキー処理が管理する状態で、
+// このコンポーネントは受け取った値をそのまま描画するだけ（自身は状態を持たない）。
 export function HelpOverlay(props: {
   commands: readonly SlashCommand[];
   tab: HelpTab;
@@ -195,6 +225,10 @@ export function HelpOverlay(props: {
   /**
    * Row budget for the tab body (computeHelpBodyRows). The body is capped to
    * this height so the footer/hints below it always fit on screen.
+   *
+   * 日本語
+   * タブ本文の行数の予算（computeHelpBodyRows の結果）。本文の高さをこれで上限づけるので、
+   * その下のフッターとヒントは常に画面に収まる。
    */
   bodyRows: number;
   /**
@@ -202,11 +236,19 @@ export function HelpOverlay(props: {
    * the wrapper's two-column margins, capped at 100 (ink's `mainAreaWidth`).
    * Drives the border-box width and the two fixed-width shortcut columns so
    * narrow terminals truncate with an ellipsis instead of overlapping.
+   *
+   * 日本語
+   * シェルがこのダイアログに割り当てるポップアップ領域の幅: 端末幅からラッパーの左右 2 桁ずつの
+   * 余白を引き、100 を上限としたもの（ink の `mainAreaWidth`）。枠を含む幅と、2 つの固定幅
+   * ショートカット列の幅を決めるので、狭い端末では列が重ならずに省略記号で切り詰められる。
    */
   width: number;
 }) {
   const { commands, tab, scroll, bodyRows } = props;
   const layout = computeHelpWidthLayout(props.width);
+  // 【補足】構成: 枠線付きの箱 → ヘッダー（"Qwen Code" + タブ。選択中のタブは背景色付き）→
+  // 高さ上限付きのタブ本文 → ドキュメント URL のフッター → キー操作ヒント。
+  // タブの id はスクリーンリーダー向けに選択状態を示すためのもの。
   return (
     <box flexShrink={1} flexGrow={1}>
       <box

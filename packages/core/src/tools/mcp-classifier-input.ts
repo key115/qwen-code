@@ -9,7 +9,7 @@
 // サーバー名・ツール名・アノテーション・引数を、文字数予算（budget）内に収まるよう切り詰めて
 // 射影（projection）する。切り詰めた箇所には必ずマーカーを残す。
 // 主な呼び出し元: packages/core/src/tools/mcp-tool.ts の
-// DiscoveredMCPToolInvocation.toAutoClassifierInput() → buildMcpClassifierInput()。
+// DiscoveredMCPTool.toAutoClassifierInput() → buildMcpClassifierInput()。
 // 関連: packages/core/src/permissions/classifier-prompts/（分類器プロンプト。ANNOTATION_KEYS を参照するテストあり）。
 // 【補足】`import type` は型情報だけを読み込む構文で、コンパイル後の JS には残らない（Java には相当なし）。
 import type { McpToolAnnotations } from './mcp-tool.js';
