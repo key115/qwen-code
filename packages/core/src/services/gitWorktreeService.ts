@@ -468,11 +468,34 @@ export async function carriedOverlayStillHeldBySource(
  * fail-closed. Pins the worktree's own `.git` (no upward
  * discovery): only the named sparse-index expansion advice is suppressed;
  * any other stderr output counts as hidden.
+ *
+ * 日本語
+ * index が、assume-unchanged（小文字のタグ）または skip-worktree（`S`）ビットによって、
+ * どこかのパスのワークツリー変更を `git status` から隠しているかどうか。こうしたビットがあると
+ * セッションの編集がクリーンに見えるため、破壊的な処理（destructive sink）を判定する述語は拒否しなければならない —
+ * ただし `git sparse-checkout` で正当に省かれたパスは除く。その省略は core.sparseCheckout=true だけから
+ * 推測せず、Git 自身の現在のルールで検証する: 含まれるべきパスに予期せぬ S があると追跡ファイルの削除を隠しうる。
+ * 免除するパスは実際に存在しないことも必要で、実体化された S パスは決して免除しない。
+ * すべての S を拒否すると、正当な sparse 省略が取り残される（掃除できなくなる）。
+ * `check-rules` が無い古い Git では、私的なコピー上で `sparse-checkout reapply` により index フラグを再計算する。
+ * それ以外のプローブ失敗はすべて fail-closed。ワークツリー自身の `.git` に固定し（上方向探索なし）、
+ * 抑制するのは名前付きの sparse-index 展開アドバイスだけ。それ以外の stderr 出力は「隠れあり」とみなす。
+ *
+ * 【補足】このコメントは本来下の hasHiddenIndexBit() の説明だが、間に isPathProvablyAbsent() などの
+ * ヘルパーが挿入されたため離れた位置にある【推測】。
  */
 /**
  * Only an ENOENT leaf below a directory ancestor is a genuine omission.
  * Unreadable entries and non-directory ancestors cannot prove absence.
  * Probes are memoized only within one enumeration.
+ *
+ * 日本語
+ * 本当の省略とみなせるのは、ディレクトリである祖先の下で末端が ENOENT（存在しない）の場合だけ。
+ * 読めないエントリや、ディレクトリでない祖先では「存在しないこと」を証明できない。
+ * プローブ結果のメモ化（ancestorProbes）は 1 回の列挙の中だけで行う。
+ *
+ * 【補足】手順: 1) 対象を lstat し、存在すれば false。2) 親ディレクトリを順に遡り、
+ * 最初に存在する祖先がディレクトリなら true。途中で辿った祖先にも同じ判定をキャッシュする。
  */
 async function isPathProvablyAbsent(
   repoRoot: string,
@@ -512,6 +535,10 @@ async function isPathProvablyAbsent(
   }
 }
 
+// 【補足】`sparse-checkout check-rules` を持たない古い Git 向けのフォールバック。
+// index を一時ディレクトリにコピーし、GIT_INDEX_FILE / GIT_WORK_TREE を私的な場所に向けた上で
+// `sparse-checkout reapply` を実行して S ビットを再計算させ、元の S パス集合（omitted）と比較する。
+// 実ワークツリーや実 index には触れない。true は「隠れた作業がありうる」（＝保持すべき）。
 async function legacySparseOmissionMayHideWork(
   worktreePath: string,
   omitted: ReadonlySet<string>,
@@ -536,6 +563,8 @@ async function legacySparseOmissionMayHideWork(
     );
     // reapply also cleans stale sparse directories. Redirect both its index
     // and work-tree to private files, including any directory removals.
+    // reapply は古くなった sparse ディレクトリの掃除も行う。index とワークツリーの両方を
+    // 私的なファイルに向け、ディレクトリ削除もそちらで起きるようにする。
     const env = {
       ...gitEnv(),
       GIT_INDEX_FILE: index,
@@ -594,6 +623,8 @@ async function legacySparseOmissionMayHideWork(
     // A disappeared S means Git considers that path included, so the
     // original bit may have hidden a tracked deletion rather than an
     // ordinary sparse omission.
+    // S が消えたということは Git がそのパスを「含まれる」と判断したことを意味するので、
+    // 元のビットは通常の sparse 省略ではなく追跡ファイルの削除を隠していた可能性がある。
     return remaining.size !== omitted.size;
   } finally {
     await fs.rm(probeDir, { recursive: true, force: true });
@@ -609,6 +640,10 @@ export async function hasHiddenIndexBit(
     // question; give it a much larger buffer than the default so a large index
     // does not overflow into the fail-closed "has work" answer (R3-2). A truly
     // enormous index still fails closed (preserve), never deletes bare.
+    // 一覧のサイズは問いではなくリポジトリ規模（追跡パスあたり約 64 B）に比例するので、
+    // 大きな index がバッファあふれで fail-closed の「作業あり」にならないよう既定より
+    // はるかに大きなバッファを与える。本当に巨大な index は依然 fail-closed（保持）で、素の削除はしない。
+    // 【補足】`ls-files -v` は各行の先頭 1 文字がタグ: 小文字 = assume-unchanged、`S` = skip-worktree。
     const { stdout, stderr } = await runGitCapture(
       worktreePath,
       [
@@ -638,6 +673,8 @@ export async function hasHiddenIndexBit(
         const relativePath = entry.slice(2);
         // A replacement character cannot reliably recover the original path
         // bytes. Git could therefore disagree about directory inclusion.
+        // 置換文字（U+FFFD）を含むと元のパスのバイト列を確実に復元できず、
+        // ディレクトリが含まれるかどうかで Git と判断が食い違いうる。
         if (relativePath.includes('\uFFFD')) return true;
         skipWorktree.add(relativePath);
       }
@@ -645,6 +682,7 @@ export async function hasHiddenIndexBit(
     if (skipWorktree.size > 0) {
       // The effective value includes legacy shared local configuration,
       // which can exist without extensions.worktreeConfig.
+      // 実効値には旧来の共有ローカル設定も含まれ、extensions.worktreeConfig が無くても存在しうる。
       const sparse = await runGitCapture(worktreePath, [
         ...NO_EXEC_CONFIG,
         'config',
@@ -658,6 +696,8 @@ export async function hasHiddenIndexBit(
       // A materialized S path is never a legitimate omission, even when
       // sparse.expectFilesOutsideOfPatterns=true keeps it out of status.
       // Only an ENOENT leaf below a directory ancestor may be waived.
+      // 実体化された S パスは、sparse.expectFilesOutsideOfPatterns=true で status から外れていても
+      // 正当な省略ではない。免除できるのはディレクトリ祖先の下で ENOENT の末端だけ。
       const omitted: string[] = [];
       const ancestorProbes = new Map<string, boolean>();
       for (const rel of skipWorktree) {
@@ -669,6 +709,11 @@ export async function hasHiddenIndexBit(
       // Git's rules, not merely core.sparseCheckout=true, decide whether an
       // omitted path is legitimate. A hand-set S on an included path can
       // hide a tracked deletion from status and both cleanup digests.
+      // 省略されたパスが正当かどうかを決めるのは core.sparseCheckout=true だけではなく Git のルール。
+      // 含まれるパスに手動で付けた S は、追跡ファイルの削除を status と両方の掃除ダイジェストから隠しうる。
+      // 【補足】execFile をコールバック形式で使い Promise に包んでいる。stdin に NUL 区切りでパスを流し込み、
+      // `check-rules -z` が「ルールに含まれる」パスだけを出力する。check-rules 未対応の Git は
+      // unsupported=true として旧方式（legacySparseOmissionMayHideWork）にフォールバックする。
       let unsupported = false;
       let stdinError: unknown;
       const included = await new Promise<{
@@ -703,6 +748,8 @@ export async function hasHiddenIndexBit(
         child.on('error', reject);
         // An unsupported command can close stdin before its real stderr
         // arrives. Keep other input failures for that completion handler.
+        // 未対応コマンドは本当の stderr が届く前に stdin を閉じることがある（EPIPE 等）。
+        // その他の入力エラーは保存しておき、完了ハンドラ側で扱う。
         child.stdin?.on('error', (error) => {
           stdinError = error;
         });
@@ -744,6 +791,18 @@ export async function hasHiddenIndexBit(
  * real admin dir of a linked worktree), so an in-progress operation reads as
  * pending even on linked worktrees. Fail-closed: a read error counts as
  * pending.
+ *
+ * 日本語
+ * このワークツリーで merge/rebase/cherry-pick/revert/bisect が一時停止中かどうか。
+ * 停止中の操作の私的な状態はワークツリーごとの gitdir にあり、ワークツリーの tar + status ヘッダーでは
+ * 表現できない。掃除処理は保持しなければならず、削除して復元時に再生成されることを期待してはならない。
+ *
+ * 確認するのは疑似 ref ファイル（MERGE_AUTOSTASH, MERGE_HEAD, REBASE_HEAD, CHERRY_PICK_HEAD,
+ * REVERT_HEAD, BISECT_START）と停止ディレクトリ（rebase-merge, rebase-apply, sequencer）—
+ * rebase の `break`/`exec` や `git am` はこれらのディレクトリにしか状態を持たない。
+ * REBASE_HEAD は `rebase --quit` 後も残りうるので、それ単独では停止中の証明にならず、停止ディレクトリも要求する。
+ * すべてのパスは 1 回の `rev-parse --git-dir`（リンクされたワークツリーの実際の管理ディレクトリ）で解決するので、
+ * リンクされたワークツリーでも進行中の操作を検出できる。fail-closed: 読み取りエラーは「停止中」とみなす。
  */
 export async function worktreeHasPendingGitOperation(
   worktreePath: string,
@@ -803,6 +862,15 @@ export async function worktreeHasPendingGitOperation(
  * would discard them, and `submodule.<name>.ignore=dirty` can hide the dirt
  * from `git status`. A destructive sink must therefore preserve such a
  * checkout. Fail-closed: a read error counts as populated.
+ *
+ * 日本語
+ * ワークツリーが初期化済みサブモジュールの状態を持っているか: index 内の中身のある gitlink、
+ * または残存するサブモジュールのオブジェクトストア。サブモジュールは独自のオブジェクトデータベースを持ち、
+ * 他のどこにもない未 push のコミットを抱えうる。チェックアウトを削除する（または作業ファイルだけを
+ * アーカイブする）とそれらが失われ、`submodule.<name>.ignore=dirty` は変更を `git status` から隠しうる。
+ * したがって破壊的処理はそのようなチェックアウトを保持しなければならない。fail-closed: 読み取りエラーは「中身あり」とみなす。
+ *
+ * 【補足】`ls-files --stage` の出力でモード 160000 の行が gitlink（サブモジュール参照）。
  */
 export async function worktreeHasPopulatedGitlink(
   worktreePath: string,
@@ -860,6 +928,13 @@ export async function worktreeHasPopulatedGitlink(
     // bypass the preserve (R5-3 round-6). A worktree that never initialized
     // a submodule has no modules dir; the ENOENT-tolerant readdir keeps that
     // case cheap.
+    // サブモジュールのオブジェクトデータベース（未 push のコミットを含みうる）は、作業ディレクトリが
+    // 空にされても（deinit）、gitlink が index から完全に消えても（`git rm lib`、ステージ済みでもコミット済みでも）、
+    // ワークツリーごとの管理ディレクトリ `<git-dir>/modules/<name>` に残る。`git worktree remove` は
+    // 管理ディレクトリごとそのストアを消し、アーカイブはワークツリーのルート外にあるそれを含められない。
+    // そのため無条件に走査する: index の gitlink を条件にすると、ステージ済みの削除で保持を素通りされた。
+    // サブモジュールを初期化したことのないワークツリーには modules ディレクトリが無く、
+    // ENOENT を許容する readdir によりその場合は安価に済む。
     const gitDir = (
       await runGit(worktreePath, [...NO_EXEC_CONFIG, 'rev-parse', '--git-dir'])
     ).trim();
@@ -870,6 +945,10 @@ export async function worktreeHasPopulatedGitlink(
     // exists but cannot be listed may hold the only copy of unpushed
     // commits, and a blanket catch would answer "no store" and let the
     // reaper delete it (R7-1).
+    // ENOENT は「サブモジュール未初期化」で安価かつクリーン。それ以外の読み取りエラー
+    // （別ユーザーが作ったストアでの EACCES、ENOTDIR、EMFILE）は外側の fail-closed な catch へ再送出する:
+    // 存在するが一覧できないストアは未 push コミットの唯一のコピーかもしれず、一律に catch すると
+    // 「ストアなし」と答えて reaper に削除させてしまう。
     const modules = await fs
       .readdir(modulesDir)
       .catch((error: NodeJS.ErrnoException) => {
@@ -922,6 +1001,34 @@ export async function worktreeHasPopulatedGitlink(
  * dropped the link file) would answer about the *enclosing* repository —
  * and a clean enclosing repo would read as "no work", authorizing the
  * destructive sinks this predicate gates.
+ *
+ * 日本語
+ * ワークツリーのチェックアウトを破棄するすべての経路で使う、唯一の「ここに作業はあるか？」述語。
+ * CLI 起動時の掃除（`cleanupStaleAgentWorktrees`）と daemon の孤児 reaper の両方が
+ * `removeUserWorktree` の前にこれで判定するので、2 つの reaper の方針が再び食い違うことはない。
+ *
+ * `git status --porcelain --untracked-files=normal --ignored=matching` を実行する: 追跡・未追跡・ignored の
+ * 各エントリはすべて作業とみなすが、次は除く — 使い捨てのビルド出力（{@link DISPOSABLE_IGNORED_ROOTS}）、
+ * シンボリックリンク（チェックアウトを消してもリンクが外れるだけでターゲットは別の場所にある。これにより
+ * `worktree.symlinkDirectories` を使ったチェックアウトも回収可能になる。ネストした値も含み、git はそれを
+ * リンクだけを含む親ディレクトリとして畳んで報告する）、そしてセッションマーカー（{@link WORKTREE_SESSION_FILE}）
+ * が ignored（exclude ルールによる）または未追跡（ルールの無いテスト用環境）として列挙される場合。
+ * リポジトリがマーカーを追跡している場合は他の追跡変更と同様に作業とみなす: 追跡パスの編集はユーザーの作業と
+ * 区別できず、`writeWorktreeSessionMarker` は追跡されたマーカーを無条件に上書きするため daemon 自身が
+ * その編集の作者になりうる。そのため、その保持は一時的でなく恒久的になる。このプローブで追加する argv は
+ * `status` サブコマンドの後に置くリテラルで、呼び出し側由来の値は一切含まない（`load-simple-git.ts` 参照）。
+ * また `runGitCapture` は環境変数を消毒（`gitEnv`）するので、継承された `GIT_DIR` や
+ * `status.showUntrackedFiles=no` によってダーティなチェックアウトがクリーンに見えることはない。
+ *
+ * fail-closed: 読み取りエラーはすべて作業とみなしチェックアウトを保持する — 終了ステータス 0 で届く
+ * 唯一の種類も含む: git は開けないディレクトリを stderr の警告として報告し、その内容は stdout に現れないので、
+ * stderr に何か出力されたら保持する。`.git` の存在確認があるのは `runGitCapture` がリポジトリを固定しないため:
+ * それが無いと、自身の `.git` が消えたパス（途中で例外になった掃除の `fs.rm`、リンクファイルを落とした復元）から
+ * git の上方向探索が「外側の」リポジトリについて答えてしまい、外側がクリーンなら「作業なし」となって、
+ * この述語が守る破壊的処理を許可してしまう。
+ *
+ * 【補足】判定順序: 1) 隠し index ビット → 2) 停止中の git 操作 → 3) サブモジュール → 4) 持ち越しがあれば
+ * hasNonCarriedWork() → 5) git status の各行を免除ルールで判定。どれか 1 つでも作業なら true。
  */
 export async function worktreeHasWork(
   worktreePath: string,
@@ -932,20 +1039,32 @@ export async function worktreeHasWork(
   // would read clean and be deleted bare. Refuse on any hidden bit before
   // either probe — carried or not — mirroring the prepared-worktree gate's
   // `ls-files -v` check. Fail-closed: a probe error counts as work.
+  // 隠し index ビット（assume-unchanged / skip-worktree）はパスのワークツリー変更を `git status` から隠すので、
+  // そのビット下のセッション編集はクリーンに見え、素のまま削除されてしまう。持ち越しの有無にかかわらず、
+  // どちらのプローブよりも前に隠しビットがあれば拒否する（準備済みワークツリーの判定の `ls-files -v` 検査と同様）。
+  // fail-closed: プローブのエラーは作業とみなす。
   if (await hasHiddenIndexBit(worktreePath)) return true;
   // A paused merge/rebase/cherry-pick holds private operation state
   // (MERGE_AUTOSTASH) that neither the archive nor a fresh checkout can
   // recreate — never let a sink collect a checkout in that state (P1).
+  // 停止中の merge/rebase/cherry-pick は、アーカイブも新規チェックアウトも再現できない私的な操作状態
+  // （MERGE_AUTOSTASH）を持つ — その状態のチェックアウトを破壊的処理に回収させない。
   if (await worktreeHasPendingGitOperation(worktreePath)) return true;
   // An initialized submodule holds its own object database (possibly unpushed
   // commits) that neither the worktree tar nor `git worktree remove` preserves,
   // and submodule.<name>.ignore=dirty can hide its dirt from status. Count it
   // as work so no destructive sink collects the checkout (P1 submodule).
+  // 初期化済みサブモジュールは、ワークツリーの tar も `git worktree remove` も保持しない独自の
+  // オブジェクトデータベース（未 push コミットを含みうる）を持ち、submodule.<name>.ignore=dirty で
+  // 変更が status から隠れうる。作業とみなし、破壊的処理に回収させない。
   if (await worktreeHasPopulatedGitlink(worktreePath)) return true;
   // With a recorded carried overlay, exempt exactly those paths whose
   // current state still matches the carry-time identity, so a checkout
   // whose only content is the pristine carried copy reads clean (R9-6).
   // Absent/empty keeps the status probe below unchanged.
+  // 持ち越しオーバーレイの記録がある場合は、現在の状態が持ち越し時点の同一性と一致するパスだけを
+  // 免除し、手付かずの持ち越しコピーだけを含むチェックアウトをクリーンと判定する。
+  // 記録が無い/空なら下の status プローブはそのまま。
   if (carriedEntries && carriedEntries.length > 0) {
     return hasNonCarriedWork(
       worktreePath,
@@ -966,6 +1085,11 @@ export async function worktreeHasWork(
     // with exit 0, so that content is absent from stdout with no line to
     // preserve it — the one read error that arrives without rejecting.
     // Fail closed on it; the sweep's keeping line then carries the reason.
+    // `git status` は開けないディレクトリを終了コード 0 の stderr 警告として報告するため、その内容は
+    // stdout に無く、保持の根拠となる行も無い — reject されずに届く唯一の読み取りエラー。
+    // これに対して fail-closed とし、掃除処理の「保持」ログに理由が載る。
+    // 【補足】porcelain 形式の各行は「XY パス」: 先頭 2 文字が状態（`??` = 未追跡、`!!` = ignored）、
+    // 4 文字目以降がパス。下のループで各エントリが免除対象（waived）かを判定する。
     if (stderr.trim().length > 0) {
       debugLogger.debug(
         `worktreeHasWork: status probe at ${worktreePath} reported on stderr, treating as work: ${stderr.trim()}`,
@@ -997,6 +1121,9 @@ export async function worktreeHasWork(
       // the entry while it can still be read. Stays at `debug` for the
       // reason the sweep's own breadcrumb records: `info` on every CLI start
       // that has any dirty worktree is log noise.
+      // 免除は `git worktree remove --force` とブランチ削除を許可し、しかも許可の根拠となった状態自体を
+      // 破壊する — だから読めるうちにエントリ名をログに残す。`debug` レベルに留めるのは、掃除処理自身の
+      // ログと同じ理由: ダーティなワークツリーがあるたびに CLI 起動ごと `info` を出すのはノイズになる。
       debugLogger.debug(
         `worktreeHasWork: waiving ${status} ${entry} (${waived}) at ${worktreePath}`,
       );
@@ -1019,6 +1146,14 @@ export async function worktreeHasWork(
  * deletion of carried content, a symlink replacement — or any content/mode
  * drift is new work the source checkout does not hold. `current` is absent
  * when the path is now non-regular (symlink/dir), which never matches.
+ *
+ * 日本語
+ * 持ち越したパスの現在の状態が持ち越し時点の同一性とまだ一致しているか（免除しても作業を失わないか）。
+ * 持ち越した削除は、存在しないパスの未ステージ削除（` D`）のままでなければならない。持ち越した内容は、
+ * 同じ blob ハッシュと実行ビットを持つ未ステージの追跡編集（` M`）または未追跡ファイル（`??`）のままでなければならない。
+ * それ以外の状態 — ステージ済み（`M `, `A `, `D `）、持ち越した内容の削除、シンボリックリンクへの置換 — や、
+ * 内容/モードの変化は、元チェックアウトにない新しい作業。パスが通常ファイル以外（リンク/ディレクトリ）に
+ * なった場合 `current` は undefined で、決して一致しない。
  */
 function carriedEntryMatches(
   stored: CarriedEntry,
@@ -1054,6 +1189,19 @@ function carriedEntryMatches(
  * disposable-output / symlink waivers apply on top of the carried exemption
  * for non-carried entries. Fail-closed like the base predicate: any read error
  * or stderr output counts as work.
+ *
+ * 日本語
+ * {@link worktreeHasWork} の持ち越し対応版: 記録済みの手付かずの持ち越しオーバーレイだけを含むチェックアウトは
+ * クリーンと判定し、持ち越し以外の作業 — および持ち越しパスへのセッションによる変更 — があれば保持する。
+ * 畳み込んだプローブは 1 回だけ: `status --porcelain --untracked-files=all --ignored=matching -z`。
+ * ignored でない未追跡ファイルはファイル単位のまま（持ち越しパスと正確に一致し、非 ASCII パスが C 形式で
+ * クォートされない）、ignored エントリはディレクトリに畳まれる — 基本の述語と同じ形なので、巨大な
+ * `node_modules` がファイル単位で列挙されてキャプチャバッファをあふれさせることはなく、ネストした ignored な
+ * 使い捨て出力はキャプチャ時の除外と全く同じように免除される。持ち越しの免除は内容を考慮する:
+ * 持ち越しパスは現在の状態が持ち越し時点の同一性と一致する間だけ免除される（{@link carriedEntryMatches}）。
+ * パスの一致だけでは元の持ち越しコピーと、後からの同一パスへの編集・ステージ・削除を区別できないため。
+ * reaper のセッションマーカー / 使い捨て出力 / シンボリックリンクの免除は、持ち越し以外のエントリに対して
+ * 持ち越し免除に加えて適用される。基本の述語同様 fail-closed: 読み取りエラーや stderr 出力は作業とみなす。
  */
 async function hasNonCarriedWork(
   worktreePath: string,
@@ -1064,6 +1212,8 @@ async function hasNonCarriedWork(
     // Snapshot the carried paths' current identities once, so a further
     // edit / stage / delete of a carried path reads as work rather than
     // being waived by path equality alone.
+    // 持ち越しパスの現在の同一性を一度だけスナップショットし、持ち越しパスへの追加の
+    // 編集/ステージ/削除がパスの一致だけで免除されず作業として扱われるようにする。
     const current = new Map(
       (await computeCarriedIdentities(worktreePath, [...carried.keys()])).map(
         (e) => [e.path, e],
@@ -1075,6 +1225,10 @@ async function hasNonCarriedWork(
     // checkout clean and collect it without a snapshot (R5-8). Any drift — a
     // content file edited, deleted, or replaced by a non-regular entry, or a
     // carried deletion restored — is work.
+    // `git status` に列挙されるかどうかに関係なく、すべての持ち越しエントリを現在の同一性と照合する:
+    // セッションが削除した持ち越し未追跡ファイルは status に何の記録も残さないので、status ループだけでは
+    // チェックアウトをクリーンと読み、スナップショットなしで回収してしまう。どんな変化 — 内容ファイルの
+    // 編集・削除・通常ファイル以外への置換、あるいは持ち越した削除の復活 — も作業である。
     for (const [rel, stored] of carried) {
       const cur = current.get(rel);
       if (stored.hash === null) {
@@ -1096,6 +1250,11 @@ async function hasNonCarriedWork(
     // predicate's ignored geometry, so nested ignored disposable output
     // (`packages/app/node_modules/`) is waived here exactly as capture
     // excludes it.
+    // 畳み込んだ 1 回のプローブ: --ignored=matching は ignored エントリを列挙し（ディレクトリは畳まれるので
+    // 巨大な node_modules がファイル単位に展開されてバッファをあふれさせない）、--untracked-files=all は
+    // ignored でない未追跡ファイルをファイル単位に保って持ち越しパスと正確に一致させ、-z は生バイトを保つ
+    // （非 ASCII パスを C 形式でクォートしない）。基本の述語と同じ ignored の形なので、ネストした ignored な
+    // 使い捨て出力（`packages/app/node_modules/`）はキャプチャの除外と全く同じように免除される。
     const { stdout, stderr } = await runGitCapture(
       worktreePath,
       [
@@ -1123,6 +1282,8 @@ async function hasNonCarriedWork(
       // The carry applies the stash without --index, so the overlay never
       // contains rename/copy records; one means the index was touched inside
       // the worktree. Refuse.
+      // 持ち越しは --index なしで stash を適用するので、オーバーレイにリネーム/コピーのレコードは決して
+      // 含まれない。それがあるならワークツリー内で index が操作されたということなので拒否する（作業あり）。
       if (status[0] === 'R' || status[0] === 'C') return true;
       const stored = carried.get(entry);
       let waived: string | null = null;
@@ -1171,6 +1332,16 @@ async function hasNonCarriedWork(
  * so such a tree still counts as work (the reaper snapshots it before
  * deleting). The snapshot's exclusion matcher reads the same listing, so it
  * archives exactly this content rather than dropping it (R6-1).
+ *
+ * 日本語
+ * ルート（`node_modules/`）またはワークスペースパッケージ自身の ignored ディレクトリ
+ * （`packages/app/node_modules/`）にある使い捨てのビルド出力かどうか。ネストした表示は ignore ルールの
+ * 書き方次第で、すべてのモノレポで成り立つわけではない: git がエントリを `!! <dir>/` に畳むのは、
+ * ルールがディレクトリ自体に一致する場合（`node_modules/` または素の `node_modules`）だけ。
+ * ディレクトリの中身に一致するルール（パッケージローカルの `node_modules/**`）だと git は中身を個別に列挙し
+ * （`!! packages/app/node_modules/x/`）、その最後の区切りは集合に含まれないので、そのツリーは作業とみなされる
+ * （reaper は削除前にスナップショットする）。スナップショットの除外マッチャーも同じ一覧を読むため、
+ * この内容を落とさずに正確にアーカイブする。
  */
 export function isDisposableIgnoredEntry(entry: string): boolean {
   const segments = entry.replace(/\/$/, '').split('/');
@@ -1199,6 +1370,21 @@ export function isDisposableIgnoredEntry(entry: string): boolean {
  * like the status probe does.
  *
  * Quoted (special-character) paths are not resolved and count as work.
+ *
+ * 日本語
+ * シンボリックリンクはこのチェックアウト内にデータを持たない: `worktree.symlinkDirectories` は例えば
+ * `node_modules` をメインリポジトリからリンクし、git はそのリンクを、ignore ルールがディレクトリ限定
+ * （`node_modules/`）なら未追跡ファイルとして、素のルール（`.turbo`）なら ignored として列挙する。
+ * ワークツリーを削除してもリンクが外れるだけでターゲットには触れない。
+ *
+ * ネストした設定値（`tools/cache`）は報告のされ方が異なる: `git worktree add` は未追跡の親を作らないため
+ * `symlinkConfiguredDirectories` が `fs.mkdir` で作る必要があり、リンクしたパスの exclude ルールを書く
+ * 処理も無いので、git はサブツリー全体をリンク名を含まない 1 つの `?? tools/` エントリに畳む。
+ * このように畳まれたディレクトリが免除されるのは、少なくとも 1 つのエントリを含み、かつ中のすべての
+ * エントリがシンボリックリンクである場合だけ — 空のディレクトリはリンクではなく、リンクの横に実ファイルや
+ * 実ディレクトリがあれば作業であり、読み取りエラーは status プローブと同様に fail-closed。
+ *
+ * クォートされた（特殊文字を含む）パスは解決せず、作業とみなす。
  */
 async function isSymlinkEntry(
   worktreePath: string,
@@ -1216,6 +1402,10 @@ async function isSymlinkEntry(
     // list empty ignored directories (`!! build/`), so require at least one
     // link: waiving such an entry as `symlink` would authorize a removal with
     // a breadcrumb naming an exemption the checkout has nothing to do with.
+    // `readdir` の Dirent はリンクを辿らないので、本物のサブディレクトリ（一段下に作業がありうる）は
+    // この検査で失敗する。空のディレクトリは「すべての子がリンク」を空虚に満たしてしまい、git は空の
+    // ignored ディレクトリ（`!! build/`）も列挙するので、少なくとも 1 つのリンクを要求する:
+    // そのようなエントリを `symlink` として免除すると、チェックアウトと無関係な免除名をログに残して削除を許可してしまう。
     let sawLink = false;
     for (const child of await fs.readdir(absolute, { withFileTypes: true })) {
       if (!child.isSymbolicLink()) return false;
@@ -1237,9 +1427,23 @@ async function isSymlinkEntry(
  * the patch appliable, since a converted blob is no longer the pre-image
  * `git apply` expects. `core.fsmonitor` is handled for every client in
  * `loadSimpleGit`.
+ *
+ * 日本語
+ * diff 対象のツリーが、自分を描画するプログラムを選べないようにする diff フラグ。
+ *
+ * `diff=<name>` ドライバを指定する `.gitattributes` はファイルとして取得したツリーと一緒に運ばれ、
+ * それに対応する `diff.<name>.textconv` や `diff.external` が、まさにこれらの呼び出しを通じて実行されることが
+ * 実測された（任意コマンド実行のリスク）。また変換された blob は `git apply` が期待する元の内容ではなくなるため、
+ * これらのフラグはパッチを適用可能に保つ役割もある。`core.fsmonitor` はすべてのクライアントについて
+ * `loadSimpleGit` で処理済み。
+ *
+ * 【補足】`as const` は配列をリテラル型の読み取り専用タプルとして扱わせる TypeScript の構文。
  */
 const NO_EXEC_DIFF_FLAGS = ['--no-ext-diff', '--no-textconv'] as const;
 
+// 【補足】厳密なマーカー読み取りの結果を表す判別共用体（discriminated union）。`state` の値で
+// 'missing'（無い）/'valid'（正常）/'invalid'（壊れている・危険）を区別し、switch や if で型が絞り込まれる。
+// Java の sealed interface + record に近い。
 export type StrictWorktreeSessionMarker =
   | { state: 'missing' }
   | {
@@ -1250,9 +1454,14 @@ export type StrictWorktreeSessionMarker =
        * compare uids (no `geteuid`, e.g. Windows). Ownership-transfer
        * flows refuse a foreign-uid marker where the identity is available
        * instead of riding the ownership-preserving in-place write path.
+       *
+       * 日本語
+       * マーカーの inode の所有者 uid。プロセスが uid を比較できない場合（`geteuid` が無い、例: Windows）は null。
+       * 所有権移転フローは、uid が取得できる環境では他ユーザー所有のマーカーを、所有者を保ったまま
+       * その場で書き換える経路に乗せず拒否する。
        */
       uid: number | null;
-      /** Inode identity pinned across the no-follow read. */
+      /** Inode identity pinned across the no-follow read. （リンクを辿らない読み取りの間、固定した inode の同一性） */
       dev: number;
       ino: number;
     }
@@ -1268,6 +1477,12 @@ export async function ensureWorktreeSessionMarkerExcluded(
   // Linked worktrees use a per-worktree git dir, but Git reads the shared
   // repository's info/exclude. Resolve `--git-common-dir` instead of joining
   // `.git` naively.
+  // マーカーはワークツリーのディレクトリ内にあるので、そこで `git add -A` を実行したサブエージェントが
+  // 最初のコミットにセッション ID を含めてしまう。`.git/info/exclude` にルールを書き、追跡される
+  // `.gitignore` を必要とせず（変更もせず）にマーカーを無視させる。リンクされたワークツリーは
+  // ワークツリーごとの git ディレクトリを使うが、Git は共有リポジトリの info/exclude を読むので、
+  // `.git` を単純に結合せず `--git-common-dir` を解決する。
+  // 【補足】ベストエフォート（失敗しても例外を投げない）。呼び出し元は createWorktreeSessionMarkerExclusive() など。
   try {
     const { simpleGit } = await loadSimpleGit();
     const wtGit = simpleGit(worktreePath).env(gitEnv());
@@ -1281,11 +1496,15 @@ export async function ensureWorktreeSessionMarkerExcluded(
       existing = await fs.readFile(excludePath, 'utf8');
     } catch {
       // File missing — fall through to fresh write.
+      // ファイルが無い — そのまま新規書き込みへ進む。
     }
     // The second rule covers the sibling temp file `atomicWriteFile` stages
     // next to the marker during an ownership transfer
     // (`<worktree>/.qwen-session.<hex>.tmp`). Anchor both rules at the
     // worktree root so nested user files with the same name stay visible.
+    // 2 つ目のルールは、所有権移転時に `atomicWriteFile` がマーカーの隣にステージする兄弟一時ファイル
+    // （`<worktree>/.qwen-session.<hex>.tmp`）を対象とする。両ルールともワークツリーのルートに固定し、
+    // 同名のネストしたユーザーファイルは見えるままにする。
     const rules = [
       `/${WORKTREE_SESSION_FILE}`,
       `/${WORKTREE_SESSION_FILE}.*.tmp`,
@@ -1303,6 +1522,7 @@ export async function ensureWorktreeSessionMarkerExcluded(
   } catch {
     // Best-effort: ownership validation remains authoritative even if the
     // ignore rule cannot be written.
+    // ベストエフォート: ignore ルールが書けなくても、所有権の検証が引き続き正となる。
   }
 }
 
@@ -1313,6 +1533,13 @@ export async function ensureWorktreeSessionMarkerExcluded(
  * "the flip happened" rather than roll back a transfer the marker already
  * records, and must not clean up a valid marker file. `committedOwner` is the
  * session id the marker now names.
+ *
+ * 日本語
+ * マーカーは永続的にコミット済み（ステージ、fsync、同一性検証、所定位置へのリンクまで完了）だが、
+ * このプリミティブ自身のコミット後の後処理が失敗したことを表すエラー。コミットは有効なまま:
+ * 失敗時に補償処理をする呼び出し側は、これを「切り替えは起きた」と分類し、マーカーが既に記録している
+ * 移転をロールバックしてはならず、有効なマーカーファイルを掃除してもならない。
+ * `committedOwner` はマーカーが現在示しているセッション ID。
  */
 export class WorktreeMarkerCommittedError extends Error {
   readonly committedOwner: string;
@@ -1328,6 +1555,13 @@ export class WorktreeMarkerCommittedError extends Error {
 
 /**
  * Creates the daemon-owned marker without replacing any existing path.
+ *
+ * 日本語
+ * 既存のパスを一切置き換えずに、daemon 所有のマーカーを作成する。
+ *
+ * 【補足】手順: 1) 隣に一時ファイルを O_EXCL|O_NOFOLLOW で作成、2) セッション ID を書いて fsync、
+ * 3) inode の同一性を検証、4) fs.link（ハードリンク）でマーカーパスに公開（既存なら EEXIST で失敗＝CAS 相当）、
+ * 5) 一時ファイル名を unlink。5 で失敗したら WorktreeMarkerCommittedError を投げる。
  */
 export async function createWorktreeSessionMarkerExclusive(
   worktreePath: string,
@@ -1337,6 +1571,8 @@ export async function createWorktreeSessionMarkerExclusive(
   const markerPath = path.join(worktreePath, WORKTREE_SESSION_FILE);
   // Staged beside the marker so the publishing link stays on one device, and
   // named for the `.qwen-session.*.tmp` git-exclude rule.
+  // マーカーの隣にステージし、公開用のリンクが同一デバイス上に収まるようにする。名前は
+  // `.qwen-session.*.tmp` の git-exclude ルールに合わせている。
   const stagedPath = `${markerPath}.${randomBytes(6).toString('hex')}.tmp`;
   const flags =
     nodeFs.constants.O_WRONLY |
@@ -1346,9 +1582,13 @@ export async function createWorktreeSessionMarkerExclusive(
   // `fs.open` with O_EXCL throws before anything is created when a path
   // already exists, so it stays outside the try: only a failure past this
   // point has a file of ours to remove.
+  // O_EXCL 付きの `fs.open` はパスが既に存在すると何も作らずに例外を投げるので、try の外に置く:
+  // ここより後の失敗だけが、削除すべき自分のファイルを持つ。
   const handle = await fs.open(stagedPath, flags, 0o600);
   // Captured from the opened handle so the cleanup below can verify the path
   // still refers to the file this call created before removing it.
+  // 開いたハンドルから取得しておき、下の掃除処理が削除前に「パスがまだこの呼び出しで作ったファイルを
+  // 指しているか」を検証できるようにする。
   let stagedDev = 0;
   let stagedIno = 0;
   try {
@@ -1382,6 +1622,11 @@ export async function createWorktreeSessionMarkerExclusive(
     // recovery path repairs. `link` fails EEXIST when the marker path is
     // taken, so it is the same compare-and-swap O_EXCL was: a concurrent
     // create still loses instead of overwriting.
+    // ハードリンクで公開することで、マーカーパスが初めて存在する時点で inode には所有者が書かれ fsync 済みになる。
+    // マーカーパス自体を O_EXCL で作って後から書き込むと、クラッシュ時に 0 バイトのマーカーが残る隙間ができ、
+    // 厳密な読み取りはそれを `invalid` と報告する — どの復旧経路も修復しない唯一の状態。
+    // `link` はマーカーパスが使用済みなら EEXIST で失敗するので、O_EXCL と同じ compare-and-swap になり、
+    // 並行する作成は上書きせずに負ける。
     await fs.link(stagedPath, markerPath);
   } catch (error) {
     await handle.close().catch(() => {});
@@ -1391,6 +1636,10 @@ export async function createWorktreeSessionMarkerExclusive(
     // detected file. Without a captured identity there is nothing to match,
     // so the rare residue is left for operator cleanup instead. This catch is
     // reachable only before the publish, so the marker path is never unlinked.
+    // この呼び出しで作ったファイルだけを削除する: 同一性変化の分岐ではパスが既に他者の inode を指しており、
+    // それを unlink すると fail-closed の検出を、検出したファイルへの破壊的操作に変えてしまう。
+    // 同一性を取得できていなければ照合のしようがないので、まれな残骸は運用者の掃除に任せる。
+    // この catch は公開前にしか到達しないので、マーカーパスが unlink されることはない。
     if (stagedIno !== 0) {
       try {
         const current = await fs.lstat(stagedPath);
@@ -1399,6 +1648,7 @@ export async function createWorktreeSessionMarkerExclusive(
         }
       } catch {
         // Path already gone — nothing of ours to remove.
+        // パスは既に無い — 削除すべき自分のものは無い。
       }
     }
     throw error;
@@ -1409,6 +1659,10 @@ export async function createWorktreeSessionMarkerExclusive(
   // the committed flip as a pre-flip error and dismantle what the marker now
   // names. Dropping the staged name belongs to the commit — until it lands the
   // marker carries nlink 2 and strict reads reject it.
+  // コミット後の後処理: マーカーは既に `sessionId` を示しているので、ここでの失敗は有効なファイルの掃除を
+  // 引き起こさず、マーカーを残したまま伝播させる。失敗時に補償する呼び出し側が、コミット済みの切り替えを
+  // 切り替え前のエラーと誤読して、マーカーが示すものを解体しないよう分類して投げる。
+  // ステージ名の削除はコミットの一部 — それが済むまでマーカーは nlink 2 で、厳密な読み取りは拒否する。
   try {
     await fs.unlink(stagedPath);
     await handle.close();
@@ -1429,7 +1683,10 @@ function assertValidWorktreeSessionMarkerOwner(sessionId: string): void {
   }
 }
 
-/** Strict daemon-only marker read that never collapses corruption into absence. */
+/** Strict daemon-only marker read that never collapses corruption into absence. （破損を「無い」に畳み込まない、daemon 専用の厳密なマーカー読み取り） */
+// 【補足】手順: 1) lstat で種別・リンク数・サイズを確認、2) O_NOFOLLOW|O_NONBLOCK で open し inode が同じか確認、
+// 3) 上限+1 バイトまで読み、4) 読後に再度 fstat/lstat して途中で差し替えられていないか確認、
+// 5) 前後空白なし・非空・上限以内のセッション ID なら valid。ENOENT は最初の lstat 前なら missing、後なら invalid。
 export async function readWorktreeSessionMarkerStrict(
   worktreePath: string,
 ): Promise<StrictWorktreeSessionMarker> {
@@ -1527,7 +1784,10 @@ export async function readWorktreeSessionMarkerStrict(
   }
 }
 
-/** Writes the owning session id into the worktree's session marker. */
+/** Writes the owning session id into the worktree's session marker. （所有セッション ID をワークツリーのセッションマーカーに書き込む） */
+// 【補足】分岐: 既に同じ所有者なら exclude ルールだけ確保して終了／別の有効な所有者なら OwnerChangedError／
+// マーカーが無ければ新規作成／中身だけ不正（'invalid marker owner'）なら、同一 inode・同一 uid であることを
+// 再確認した上で atomicWriteFile により置き換える。それ以外の不正状態は例外。
 export async function writeWorktreeSessionMarker(
   worktreePath: string,
   sessionId: string,
@@ -1600,6 +1860,11 @@ async function readBoundedMarker(
   // (writers cap owners at WORKTREE_SESSION_MARKER_MAX_BYTES), so it fails
   // closed as a foreign owner instead of collapsing into "no marker" for
   // exit_worktree's removal guard. Only an empty marker reads as absent.
+  // 上限付きのループ読み取り: POSIX は通常ファイルでも短い読み取り（short read）を許す（FUSE/NFS）。
+  // 所有者の上限を超えるマーカーも「存在する」と読まれる — 上限で切った内容は検証済みの所有者 ID と
+  // 一致しえない（書き込み側は WORKTREE_SESSION_MARKER_MAX_BYTES で上限を設ける）ので、exit_worktree の
+  // 削除ガードにとって「マーカーなし」に畳まれず、他者の所有として fail-closed になる。
+  // 空のマーカーだけが「無い」と読まれる。
   const buffer = Buffer.alloc(WORKTREE_SESSION_MARKER_MAX_BYTES + 1);
   let bytesRead = 0;
   while (bytesRead < buffer.length) {
@@ -1615,7 +1880,7 @@ async function readBoundedMarker(
   return buffer.subarray(0, bytesRead).toString('utf8').trim() || null;
 }
 
-/** Creates a fresh marker without following or replacing an existing path. */
+/** Creates a fresh marker without following or replacing an existing path. （既存パスを辿らず置き換えもせずに新しいマーカーを作成する） */
 export async function createWorktreeSessionMarker(
   worktreePath: string,
   sessionId: string,
@@ -1623,7 +1888,7 @@ export async function createWorktreeSessionMarker(
   await createWorktreeSessionMarkerExclusive(worktreePath, sessionId);
 }
 
-/** Replaces a marker only when its current regular-file owner still matches. */
+/** Replaces a marker only when its current regular-file owner still matches. （現在の通常ファイルの所有者が期待どおりのときだけマーカーを置き換える） */
 export async function replaceWorktreeSessionMarker(
   worktreePath: string,
   expectedOwner: string,
@@ -1640,6 +1905,11 @@ export async function replaceWorktreeSessionMarker(
  * Synchronous twin of {@link readWorktreeSessionMarkerStrict}. Exists for the
  * `atomicWriteFile` assertCanCommit hook, which must re-verify the marker
  * synchronously in the same tick as the rename commit.
+ *
+ * 日本語
+ * {@link readWorktreeSessionMarkerStrict} の同期版。`atomicWriteFile` の assertCanCommit フックのために存在する。
+ * このフックは rename によるコミットと同じティック（イベントループの同じ周回）で同期的にマーカーを再検証する必要がある。
+ * 【補足】await を挟むと他の非同期処理が割り込めるため、検証とコミットの間の隙間をなくす目的で同期 API を使う。
  */
 export function readWorktreeSessionMarkerStrictSync(
   worktreePath: string,
@@ -1740,6 +2010,7 @@ export function readWorktreeSessionMarkerStrictSync(
         nodeFs.closeSync(fd);
       } catch {
         // Best-effort close; the read result above stands.
+        // ベストエフォートのクローズ。上の読み取り結果は有効なまま。
       }
     }
   }
@@ -1765,6 +2036,23 @@ export function readWorktreeSessionMarkerStrictSync(
  * {@link createWorktreeSessionMarkerExclusive}, so a failure after that
  * create committed surfaces as {@link WorktreeMarkerCommittedError}: the
  * marker already names `newOwner` and must not be compensated backwards.
+ *
+ * 日本語
+ * ワークツリーのマーカーの所有権を、後継のセッションに移転する。
+ *
+ * `expectedOwner` は最初の厳密読み取りで見つかるべきセッション ID。マーカーが無い場合の抜け道
+ * （missing-marker hatch）では `null`（呼び出し側がサイドカーの正当性を既に証明済み。マーカーは
+ * 完全にステージしたファイルをパスにリンクして再作成され、並行して作られたマーカーが既にあれば
+ * 上書きせず失敗する）。
+ *
+ * 所有済みのマーカーは `atomicWriteFile`（兄弟一時ファイル + fsync + rename）で書き換えられ、
+ * `assertCanCommit` フックがマーカーを同期的に読み直して所有者・dev/ino・uid を最初の読み取りと比較する —
+ * 読み取りとコミットの間にマーカーが差し替えられていれば書き込みを中止する。uid が取得できる環境では、
+ * 他ユーザー所有のマーカーは所有者を保つその場書き換えを使わずに即座に拒否する。
+ *
+ * マーカーが無い場合の抜け道は {@link createWorktreeSessionMarkerExclusive} に委譲するので、その作成が
+ * コミットされた後の失敗は {@link WorktreeMarkerCommittedError} として現れる: マーカーは既に `newOwner` を
+ * 示しており、逆向きに補償してはならない。
  */
 export async function transferWorktreeSessionMarkerOwner(
   worktreePath: string,
@@ -1824,6 +2112,13 @@ export async function transferWorktreeSessionMarkerOwner(
  * into "no marker — allow removal". Callers that only badge or compare
  * owners keep using {@link readWorktreeSessionMarker}, which maps both
  * non-owned states to `null`.
+ *
+ * 日本語
+ * 寛容な（lenient）マーカー読み取りの 3 通りの結果。「無ければ削除する」ガード（exit_worktree）は、
+ * 「マーカーなし」と「存在するが確定的に読めなかった」（読み取り中に inode が変わった、または読み取り失敗）を
+ * 区別しなければならない: 後者を「無い」に畳むと、検出した所有権の差し替えが「マーカーなし — 削除を許可」に
+ * なってしまう。所有者をバッジ表示したり比較したりするだけの呼び出し側は、所有以外の 2 状態を `null` に
+ * 対応付ける {@link readWorktreeSessionMarker} を使い続ける。
  */
 export type WorktreeSessionMarkerOutcome =
   | { state: 'missing' }
@@ -1833,6 +2128,10 @@ export type WorktreeSessionMarkerOutcome =
 /**
  * Lenient marker read reporting the full three-way outcome. See
  * {@link readWorktreeSessionMarker} for the collapsing variant.
+ *
+ * 日本語
+ * 3 通りの結果すべてを報告する寛容なマーカー読み取り。結果を畳み込む版は {@link readWorktreeSessionMarker} を参照。
+ * 【補足】呼び出し元: packages/core/src/tools/exit-worktree.ts の削除ガードなど【推測】。
  */
 export async function readWorktreeSessionMarkerOutcome(
   worktreePath: string,
@@ -1849,6 +2148,11 @@ export async function readWorktreeSessionMarkerOutcome(
     // still read as owned. Reading through a hard link is harmless; writing
     // through one is not, and the strict readers gating writes keep the
     // nlink rejection.
+    // 厳密版と違い、意図的に nlink 検査をしない: createWorktreeSessionMarkerExclusive はステージした
+    // 兄弟ファイルをマーカーパスにリンクしてから兄弟を unlink して公開するので、公開の隙間では毎回、
+    // クラッシュ後は恒久的に、マーカーは nlink 2 になる — 内容は完全で fsync 済み。exit_worktree は
+    // マーカーが無いと「所有者なし。削除を許可」とみなすので、その残骸はやはり所有済みと読まれなければならない。
+    // ハードリンク越しの読み取りは無害だが書き込みはそうではなく、書き込みを守る厳密な読み取り側は nlink の拒否を維持する。
     const pathStat = await fs.lstat(markerPath);
     if (!pathStat.isFile()) return { state: 'inconclusive' };
     handle = await fs.open(
@@ -1881,6 +2185,9 @@ export async function readWorktreeSessionMarkerOutcome(
     // permission, corrupt NFS). The unreadable case logs so an operator
     // chasing a "wrong session bypassed the ownership guard" report has a
     // breadcrumb, and reports inconclusive so deleting guards fail closed.
+    // 「マーカーなし」（正当 — ワークツリーがセッション所有ガード導入前のもの）と「マーカーが読めない」
+    // （ディスクエラー、権限、壊れた NFS）を区別する。読めない場合はログを残し、「別セッションが所有ガードを
+    // すり抜けた」という報告を追う運用者の手がかりにする。そして inconclusive を返し、削除ガードを fail-closed にする。
     if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
       debugLogger.warn(
         `readWorktreeSessionMarker: cannot read ${markerPath}: ${error}`,
@@ -1900,6 +2207,12 @@ export async function readWorktreeSessionMarkerOutcome(
  * refuse" or "owner unknown, allow with explicit override". Guards that
  * delete on `null` must use {@link readWorktreeSessionMarkerOutcome}
  * instead so a mid-read identity change fails closed.
+ *
+ * 日本語
+ * ワークツリー作成時に保存した所有セッション ID を読む。マーカーが無い・空・確定的に読めない場合は
+ * `null` を返す — それを「所有者不明なので拒否」とするか「所有者不明だが明示的な上書き指定で許可」とするかは
+ * 呼び出し側が決める。`null` で削除するガードは、読み取り中の同一性変化で fail-closed になるよう
+ * 代わりに {@link readWorktreeSessionMarkerOutcome} を使わなければならない。
  */
 export async function readWorktreeSessionMarker(
   worktreePath: string,
@@ -1913,6 +2226,11 @@ export async function readWorktreeSessionMarker(
  * After overlaying the user's dirty state (tracked changes + untracked files),
  * a commit with this message is created so that later diffs only capture the
  * agent's changes — not the pre-existing local edits.
+ *
+ * 日本語
+ * ワークツリー内のベースラインスナップショットに使うコミットメッセージ。
+ * ユーザーのダーティな状態（追跡ファイルの変更 + 未追跡ファイル）を重ねた後、このメッセージでコミットを作り、
+ * 以降の diff がエージェントの変更だけを捉え、元からあったローカル編集を含まないようにする。
  */
 export const BASELINE_COMMIT_MESSAGE = 'baseline (dirty state overlay)';
 
@@ -1920,6 +2238,10 @@ export const BASELINE_COMMIT_MESSAGE = 'baseline (dirty state overlay)';
  * Default directory and branch-prefix name used for worktrees.
  * Changing this value affects the on-disk layout (`~/.qwen/<WORKTREES_DIR>/`)
  * **and** the default git branch prefix (`<WORKTREES_DIR>/<sessionId>/…`).
+ *
+ * 日本語
+ * ワークツリーに使う既定のディレクトリ名兼ブランチ接頭辞。この値を変えると、ディスク上の配置
+ * （`~/.qwen/<WORKTREES_DIR>/`）**と**既定の git ブランチ接頭辞（`<WORKTREES_DIR>/<sessionId>/…`）の両方に影響する。
  */
 export const WORKTREES_DIR = 'worktrees';
 
@@ -1931,14 +2253,19 @@ export const WORKTREES_DIR = 'worktrees';
 // these constants must be done in one place so a regex / generator
 // mismatch can never silently leak or destroy work.
 // ──────────────────────────────────────────────────────────────────────
+// 日本語
+// 一時的なエージェント用ワークツリーのスラッグ形式。生成側（`AgentTool isolation: 'worktree'`）、
+// 消費側（`cleanupStaleAgentWorktrees`）、検証側（`validateUserWorktreeSlug` がこの接頭辞を予約）で共有する。
+// これらの定数の変更は 1 か所で行い、正規表現と生成器の不一致によって作業が黙って漏れたり
+// 破壊されたりすることが決してないようにする。
 
-/** Slug prefix used for worktrees created by `AgentTool isolation:'worktree'`. */
+/** Slug prefix used for worktrees created by `AgentTool isolation:'worktree'`. （`AgentTool isolation:'worktree'` で作るワークツリーのスラッグ接頭辞） */
 export const AGENT_WORKTREE_PREFIX = 'agent';
 
-/** Number of random hex characters appended after the prefix. */
+/** Number of random hex characters appended after the prefix. （接頭辞の後に付けるランダムな 16 進文字の数） */
 export const AGENT_WORKTREE_HEX_LENGTH = 7;
 
-/** Regex that matches the exact ephemeral-agent slug shape. */
+/** Regex that matches the exact ephemeral-agent slug shape. （一時エージェント用スラッグの形に厳密に一致する正規表現。例: agent-1a2b3c4） */
 export const AGENT_WORKTREE_SLUG_PATTERN = new RegExp(
   `^${AGENT_WORKTREE_PREFIX}-[0-9a-f]{${AGENT_WORKTREE_HEX_LENGTH}}$`,
 );
@@ -1946,6 +2273,10 @@ export const AGENT_WORKTREE_SLUG_PATTERN = new RegExp(
 /**
  * Generates a fresh ephemeral-agent slug. Centralised so the format
  * stays in lock-step with {@link AGENT_WORKTREE_SLUG_PATTERN}.
+ *
+ * 日本語
+ * 新しい一時エージェント用スラッグを生成する。形式が {@link AGENT_WORKTREE_SLUG_PATTERN} と
+ * 常に一致し続けるよう 1 か所にまとめている。
  */
 export function generateAgentWorktreeSlug(): string {
   const hex = randomBytes(Math.ceil(AGENT_WORKTREE_HEX_LENGTH / 2))
@@ -1958,6 +2289,10 @@ export function generateAgentWorktreeSlug(): string {
  * Attribute lines a `git worktree list --porcelain` record can carry after
  * its `worktree <path>` line. Anything else on those lines means the path
  * above contained a newline and the entry was truncated.
+ *
+ * 日本語
+ * `git worktree list --porcelain` のレコードで、`worktree <path>` 行の後に続きうる属性行かどうか。
+ * それ以外の内容がその位置にあるなら、上のパスが改行を含んでいてエントリが途中で切れたことを意味する。
  */
 function isWorktreeListPorcelainAttribute(line: string): boolean {
   return (
@@ -1972,31 +2307,33 @@ function isWorktreeListPorcelainAttribute(line: string): boolean {
   );
 }
 
+// 【補足】1 つのワークツリーの情報。listWorktrees() や createWorktree() の戻り値で使われる。
 export interface WorktreeInfo {
-  /** Unique identifier for this worktree */
+  /** Unique identifier for this worktree （このワークツリーの一意な識別子） */
   id: string;
-  /** Display name (e.g., model name) */
+  /** Display name (e.g., model name) （表示名。例: モデル名） */
   name: string;
-  /** Absolute path to the worktree directory */
+  /** Absolute path to the worktree directory （ワークツリーディレクトリの絶対パス） */
   path: string;
-  /** Git branch name for this worktree */
+  /** Git branch name for this worktree （このワークツリーの Git ブランチ名） */
   branch: string;
-  /** Whether the worktree is currently active */
+  /** Whether the worktree is currently active （ワークツリーが現在アクティブか） */
   isActive: boolean;
-  /** Creation timestamp */
+  /** Creation timestamp （作成時刻のタイムスタンプ） */
   createdAt: number;
 }
 
+// 【補足】setupWorktrees() に渡すセッション単位の設定（Arena で複数モデル分のワークツリーをまとめて作る用途）【推測】。
 export interface WorktreeSetupConfig {
-  /** Session identifier */
+  /** Session identifier （セッション識別子） */
   sessionId: string;
-  /** Source repository path (project root) */
+  /** Source repository path (project root) （元リポジトリのパス（プロジェクトルート）） */
   sourceRepoPath: string;
-  /** Names/identifiers for each worktree to create */
+  /** Names/identifiers for each worktree to create （作成する各ワークツリーの名前/識別子） */
   worktreeNames: string[];
-  /** Base branch to create worktrees from (defaults to current branch) */
+  /** Base branch to create worktrees from (defaults to current branch) （ワークツリー作成の基点ブランチ。既定は現在のブランチ） */
   baseBranch?: string;
-  /** Extra metadata to persist alongside the session config */
+  /** Extra metadata to persist alongside the session config （セッション設定と一緒に永続化する追加メタデータ） */
   metadata?: Record<string, unknown>;
 }
 
@@ -2009,12 +2346,21 @@ export interface CreateWorktreeResult {
    * a state the caller can surface distinctly (e.g.
    * `worktree_merge_in_progress` for an unmerged index). Absent for generic
    * failures, which callers map to a server fault.
+   *
+   * 日本語
+   * 作成失敗時の機械可読な拒否コード。原因が呼び出し側で区別して表示できる状態のときに設定される
+   * （例: 未マージの index に対する `worktree_merge_in_progress`）。一般的な失敗では設定されず、
+   * 呼び出し側はそれをサーバー障害として扱う。
    */
   code?: string;
   /**
    * Repo-relative paths the dirty carry applied (tracked + untracked),
    * present when carryDirtyState was requested. A prepared-worktree
    * rollback exempts exactly these from its cleanliness gate.
+   *
+   * 日本語
+   * 持ち越しで適用したリポジトリ相対パス（追跡 + 未追跡）。carryDirtyState を要求した場合に設定される。
+   * 準備済みワークツリーのロールバックは、清浄性判定からちょうどこれらのパスを免除する。
    */
   carriedPaths?: string[];
   /**
@@ -2025,6 +2371,13 @@ export interface CreateWorktreeResult {
    * rather than deleted (R9-6). Absent when the carry applied nothing or its
    * identities could not be computed — the gate then treats the overlay as
    * work, the conservative direction.
+   *
+   * 日本語
+   * 同じオーバーレイに持ち越し時点の内容の同一性を付けたもの（管理セッションのサイドカー用）。
+   * 孤児 reaper の判定は、持ち越しパスの現在の状態が同一性と一致する間だけそれを免除するので、
+   * 持ち越したファイルをステージ・削除・追加編集したセッションは削除されずスナップショットされる。
+   * 持ち越しで何も適用されなかったか同一性を計算できなかった場合は設定されず、そのとき判定は
+   * オーバーレイを作業とみなす（保守的な方向）。
    */
   carriedEntries?: CarriedEntry[];
 }
@@ -2040,6 +2393,11 @@ export interface WorktreeSetupResult {
 /**
  * Minimal session config file written to disk.
  * Callers can extend via the `metadata` field in WorktreeSetupConfig.
+ *
+ * 日本語
+ * ディスクに書き出す最小限のセッション設定ファイル。
+ * 呼び出し側は WorktreeSetupConfig の `metadata` フィールドで拡張できる。
+ * 【補足】`[key: string]: unknown` はインデックスシグネチャで、任意のキーを追加で持てることを表す。
  */
 interface SessionConfigFile {
   sessionId: string;
@@ -2051,7 +2409,7 @@ interface SessionConfigFile {
 }
 
 export interface GitWorktreeServiceOptions {
-  /** Repository-relative root for user/session worktrees (default: '.qwen/worktrees'). */
+  /** Repository-relative root for user/session worktrees (default: '.qwen/worktrees'). （ユーザー/セッション用ワークツリーのリポジトリ相対ルート。既定: '.qwen/worktrees'） */
   worktreeRoot?: string;
 }
 
@@ -2060,6 +2418,16 @@ export interface GitWorktreeServiceOptions {
  *
  * Git worktrees allow multiple working directories to share a single repository,
  * enabling isolated environments without copying the entire repo.
+ *
+ * 日本語
+ * Git ワークツリーを管理するサービス。
+ *
+ * Git ワークツリーは複数の作業ディレクトリが 1 つのリポジトリを共有できる仕組みで、
+ * リポジトリ全体をコピーせずに隔離された環境を作れる。
+ *
+ * 【補足】インスタンスは元リポジトリのパス（sourceRepoPath）ごとに作る。simple-git は遅延ロード
+ * （getGit() で初回のみ読み込み）される。コンストラクタの第 2 引数は後方互換のため
+ * 「文字列 = セッション用ベースディレクトリ」と「オプションオブジェクト」の両方を受け付けるユニオン型。
  */
 export class GitWorktreeService {
   private sourceRepoPath: string;
@@ -2082,6 +2450,8 @@ export class GitWorktreeService {
     }
   }
 
+  // 【補足】simple-git を初回呼び出し時にだけ読み込み、Promise をキャッシュする（遅延初期化）。
+  // `??=` は左辺が null/undefined のときだけ代入する演算子。gitEnv() で危険な環境変数を除いた env を渡す。
   private getGit(): Promise<SimpleGit> {
     this.gitPromise ??= loadSimpleGit().then(({ simpleGit }) =>
       simpleGit(this.sourceRepoPath).env(gitEnv()),
@@ -2091,7 +2461,8 @@ export class GitWorktreeService {
 
   /**
    * Gets the directory where worktrees are stored.
-   * @param customDir - Optional custom base directory override
+   * （ワークツリーを保存するディレクトリを取得する。既定は ~/.qwen/worktrees）
+   * @param customDir - Optional custom base directory override （任意: ベースディレクトリの上書き）
    */
   static getBaseDir(customDir?: string): string {
     if (customDir) {
@@ -2102,7 +2473,8 @@ export class GitWorktreeService {
 
   /**
    * Gets the directory for a specific session.
-   * @param customBaseDir - Optional custom base directory override
+   * （特定セッション用のディレクトリを取得する）
+   * @param customBaseDir - Optional custom base directory override （任意: ベースディレクトリの上書き）
    */
   static getSessionDir(sessionId: string, customBaseDir?: string): string {
     return path.join(GitWorktreeService.getBaseDir(customBaseDir), sessionId);
@@ -2110,7 +2482,8 @@ export class GitWorktreeService {
 
   /**
    * Gets the worktrees directory for a specific session.
-   * @param customBaseDir - Optional custom base directory override
+   * （特定セッションのワークツリー格納ディレクトリを取得する）
+   * @param customBaseDir - Optional custom base directory override （任意: ベースディレクトリの上書き）
    */
   static getWorktreesDir(sessionId: string, customBaseDir?: string): string {
     return path.join(
@@ -2121,6 +2494,7 @@ export class GitWorktreeService {
 
   /**
    * Instance-level base dir, using the custom dir if provided at construction.
+   * （インスタンス単位のベースディレクトリ。コンストラクタでカスタムディレクトリが渡されていればそれを使う）
    */
   getBaseDirForInstance(): string {
     return GitWorktreeService.getBaseDir(this.customBaseDir);
@@ -2128,6 +2502,7 @@ export class GitWorktreeService {
 
   /**
    * Checks if git is available on the system.
+   * （システムで git が利用可能かを確認する）
    */
   async checkGitAvailable(): Promise<{ available: boolean; error?: string }> {
     const { available } = isCommandAvailable('git');
@@ -2150,6 +2525,13 @@ export class GitWorktreeService {
    *
    * Returns the canonical top-level path on success, or `null` when the
    * cwd is not inside a git repo (caller should error).
+   *
+   * 日本語
+   * 外側の git リポジトリのトップディレクトリの絶対パスを解決する。汎用ワークツリーを、呼び出された cwd ではなく
+   * *リポジトリ*のルートに固定したい呼び出し側が使う — そうしないとモノレポのサブディレクトリから `qwen` を
+   * 実行したとき、`.qwen/worktrees/` がリポジトリルートにまとまらず各サブディレクトリに散らばってしまう。
+   *
+   * 成功時は正規のトップレベルパスを、cwd が git リポジトリ内でなければ `null` を返す（呼び出し側がエラーにする）。
    */
   async getRepoTopLevel(): Promise<string | null> {
     try {
@@ -2158,6 +2540,9 @@ export class GitWorktreeService {
       // into a different anchor. Strip only the LF terminator — git's stdout
       // is LF-terminated on every platform, so a trailing CR is path data,
       // not part of the terminator.
+      // `revparse` ではなく `raw` を使う: 前者は出力を trim するので、先頭/末尾に正当な空白を含むパスを
+      // 黙って別の基点に変えてしまう。LF の終端だけを取り除く — git の stdout はどのプラットフォームでも
+      // LF 終端なので、末尾の CR は終端の一部ではなくパスのデータ。
       const out = await (
         await this.getGit()
       ).raw(['rev-parse', '--show-toplevel']);
@@ -2168,6 +2553,9 @@ export class GitWorktreeService {
       // repo / permission failure leaves a trail — otherwise the
       // worktree creator and startup sweep can disagree silently about
       // where worktrees live, and the sweep would never find them.
+      // 呼び出し側は `?? cwd` で自分の cwd にフォールバックする。壊れたリポジトリや権限エラーの痕跡を残すため
+      // ログを出す — そうしないとワークツリー作成側と起動時の掃除処理がワークツリーの場所について黙って食い違い、
+      // 掃除処理がそれらを決して見つけられなくなる。
       debugLogger.warn(
         `getRepoTopLevel failed at ${this.sourceRepoPath}: ${error}`,
       );
@@ -2198,6 +2586,22 @@ export class GitWorktreeService {
    * -z` would be immune but needs Git >= 2.36.) A truncated anchor is not
    * merely wrong: it can resolve inside a DIFFERENT repository whose
    * worktree registry the caller's gate would then consult.
+   *
+   * 日本語
+   * リポジトリの主作業ツリー（primary working tree）のパスを返す。決定できなければ `null`。
+   * 「この cwd はどのワークツリーにいるか」に答える `getRepoTopLevel()`（リンクされたワークツリー内で
+   * 実行すればそのワークツリー自身のルートを返す）と違い、こちらは常に MAIN ツリーを解決する:
+   * `git worktree list --porcelain` はリポジトリ内のどこで実行しても主作業ツリーを最初に列挙するため。
+   * （現在のワークツリーではなく）リポジトリ自体に検査を固定する呼び出し側がこれを使う。
+   *
+   * porcelain 形式は改行区切りなので、改行を含むメインツリーのパスは行をまたいで分割され、最初のエントリが
+   * 途中で切れる。残りはレコード属性の位置に現れるが属性ではないので、多くの切断は検出できる。
+   * すべてではない: 残り自体が属性の形（`detached`, `HEAD …` 等）だったり、パスがちょうど改行で終わって
+   * 空の残りがレコードを終わらせたりすると、そのままパースされてしまう。そこで解析した基点を下で往復検証する:
+   * 基点で実行した `rev-parse --git-common-dir` がこのリポジトリ自身の common dir と一致しなければ `null` を返し、
+   * 呼び出し側は `getRepoTopLevel()` にフォールバックする（その単一値の `--show-toplevel` の答えは内部の改行を保つ）。
+   * （`--porcelain -z` なら影響を受けないが Git >= 2.36 が必要。）切れた基点は単に誤りなだけでなく、
+   * 「別の」リポジトリ内に解決され、呼び出し側の判定がそのリポジトリのワークツリー登録を参照してしまうおそれがある。
    */
   async getMainWorktreePath(): Promise<string | null> {
     try {
@@ -2209,11 +2613,13 @@ export class GitWorktreeService {
       // trim would silently mutate it into a different, wrong anchor. A
       // trailing CR is path data, not a terminator: git's stdout is
       // LF-terminated on every platform.
+      // git はパスの先頭/末尾の空白をそのまま保持し、trim するとそれを黙って別の誤った基点に変えてしまう。
+      // 末尾の CR は終端ではなくパスのデータ: git の stdout はどのプラットフォームでも LF 終端。
       const firstLine = lines[0] ?? '';
       if (!firstLine.startsWith('worktree ')) return null;
       for (const line of lines.slice(1)) {
         const attr = line.trim();
-        if (attr === '') break; // blank line ends the first record
+        if (attr === '') break; // blank line ends the first record （空行で最初のレコードが終わる）
         if (!isWorktreeListPorcelainAttribute(attr)) return null;
       }
       const mainPath = firstLine.slice('worktree '.length);
@@ -2223,6 +2629,10 @@ export class GitWorktreeService {
       // worktree, so resolve both sides. realpath both so a symlinked
       // ancestor on either side (macOS /tmp -> /private/tmp) cannot
       // manufacture a mismatch. A probe failure at the anchor fails closed.
+      // 往復検証（上の doc ブロック参照）: `--git-common-dir` はメインツリーからは `.git`（相対）、
+      // リンクされたワークツリーからは絶対パスを返すので、両側を resolve する。さらに両側を realpath し、
+      // どちらかの祖先がシンボリックリンク（macOS の /tmp -> /private/tmp）でも不一致が作られないようにする。
+      // 基点でのプローブ失敗は fail-closed（null を返す）。
       const realpathOr = async (p: string): Promise<string> => {
         try {
           return await fs.realpath(p);
@@ -2252,6 +2662,7 @@ export class GitWorktreeService {
 
   /**
    * Checks if the source path is a git repository.
+   * （元パスが git リポジトリかどうかを確認する。ルートでなくてもリポジトリ内なら true）
    */
   async isGitRepository(): Promise<boolean> {
     try {
@@ -2266,8 +2677,10 @@ export class GitWorktreeService {
         }
       } catch {
         // IS_REPO_ROOT check failed — fall through to the general check
+        // IS_REPO_ROOT の確認が失敗 — 一般的な確認へ進む
       }
       // Not the root (or root check threw) — check if we're inside a git repo
+      // ルートではない（またはルート確認で例外）— git リポジトリの内部にいるかを確認する
       try {
         return await git.checkIsRepo();
       } catch {
@@ -2281,6 +2694,7 @@ export class GitWorktreeService {
   /**
    * Initializes the source directory as a git repository.
    * Returns true if initialization was performed, false if already a repo.
+   * （元ディレクトリを git リポジトリとして初期化する。初期化した場合は initialized: true、既にリポジトリなら false）
    */
   async initializeRepository(): Promise<{
     initialized: boolean;
@@ -2296,6 +2710,7 @@ export class GitWorktreeService {
       await initRepositoryWithMainBranch(git);
 
       // Create initial commit so we can create worktrees
+      // ワークツリーを作れるよう初回コミットを作る（コミットが無いと worktree add の基点が無い）
       await git.add('.');
       await git.commit('Initial commit', {
         '--allow-empty': null,
@@ -2312,6 +2727,7 @@ export class GitWorktreeService {
 
   /**
    * Gets the current branch name.
+   * （現在のブランチ名を取得する）
    */
   async getCurrentBranch(): Promise<string> {
     const branch = await (
@@ -2322,6 +2738,7 @@ export class GitWorktreeService {
 
   /**
    * Gets the current commit hash.
+   * （現在のコミットハッシュを取得する）
    */
   async getCurrentCommitHash(): Promise<string> {
     const hash = await (await this.getGit()).revparse(['HEAD']);
@@ -2338,6 +2755,14 @@ export class GitWorktreeService {
    * another process sharing the same repo, AND so `WorktreeExitDialog`'s
    * `rev-list <originalHeadCommit>..HEAD` counts only THIS session's new
    * work rather than every commit in the fetched PR.
+   *
+   * 日本語
+   * git の ref 名を 40 文字のコミット SHA に解決する。ref が未知・未生成（unborn）・コミットでない場合は `null`。
+   *
+   * Phase D-3 で、`fetchPullRequestRef` が成功した直後に `FETCH_HEAD` を固定するために使う。これにより
+   * `git worktree add` に渡す SHA は同じリポジトリを共有する別プロセスの並行 `git fetch` に対して不変になり、
+   * かつ `WorktreeExitDialog` の `rev-list <originalHeadCommit>..HEAD` が、取得した PR の全コミットではなく
+   * このセッションの新しい作業だけを数えるようになる。
    */
   async resolveRef(ref: string): Promise<string | null> {
     try {
@@ -2352,6 +2777,9 @@ export class GitWorktreeService {
 
   /**
    * Creates a single worktree.
+   * （ワークツリーを 1 つ作成する）
+   * 【補足】セッション用（~/.qwen/worktrees/<sessionId>/worktrees/<name>）で、ブランチ名は
+   * `<base>-<sessionId 先頭6文字>-<name>`。失敗しても例外を投げず success: false を返す。
    */
   async createWorktree(
     sessionId: string,
@@ -2366,10 +2794,12 @@ export class GitWorktreeService {
       await fs.mkdir(worktreesDir, { recursive: true });
 
       // Sanitize name for use as branch and directory name
+      // ブランチ名・ディレクトリ名として使えるよう名前を無害化する
       const sanitizedName = this.sanitizeName(name);
       const worktreePath = path.join(worktreesDir, sanitizedName);
 
       // Check if worktree already exists
+      // ワークツリーが既に存在するか確認する
       const exists = await this.pathExists(worktreePath);
       if (exists) {
         return {
@@ -2379,11 +2809,13 @@ export class GitWorktreeService {
       }
 
       // Determine base branch
+      // 基点ブランチを決める
       const base = baseBranch || (await this.getCurrentBranch());
       const shortSession = sessionId.slice(0, 6);
       const branchName = `${base}-${shortSession}-${sanitizedName}`;
 
       // Create the worktree with a new branch
+      // 新しいブランチ付きでワークツリーを作成する
       await (
         await this.getGit()
       ).raw(['worktree', 'add', '-b', branchName, worktreePath, base]);
@@ -2416,6 +2848,17 @@ export class GitWorktreeService {
    * (`createUserWorktree({ carryDirtyState })`) must refuse rather than
    * present an empty carry as complete. `captureError` is null when the
    * stash succeeded or there was simply nothing to stash (a clean tree).
+   *
+   * 日本語
+   * 元チェックアウトの未コミット状態を、作業ツリーや index を変更せずにスナップショットする:
+   * 追跡ファイルの変更（ステージ済み + 未ステージ）は `git stash create`、加えて未追跡ファイルの一覧。
+   * 未追跡のプローブは fail-open（取得の問題があればコミット済み状態だけのワークツリーに劣化）だが、
+   * `stash create` の失敗は握りつぶさず `captureError` で報告する: セッションをこのオーバーレイ上に移す呼び出し側
+   * （`createUserWorktree({ carryDirtyState })`）は、空の持ち越しを完了扱いにせず拒否しなければならないため。
+   * stash が成功したか、単に stash するものが無かった（クリーンなツリー）場合 `captureError` は null。
+   *
+   * 【補足】`git stash create` は stash 一覧（refs/stash）に登録せずに stash コミットだけを作り、そのハッシュを返す。
+   * 作業ツリーは変更されないので、元チェックアウトのユーザー作業に影響しない。
    */
   private async captureDirtyState(): Promise<{
     stashCommit: string;
@@ -2428,6 +2871,7 @@ export class GitWorktreeService {
   }> {
     // NOTE: `git stash create` does NOT support --include-untracked;
     // untracked files are handled separately via file copy.
+    // 注意: `git stash create` は --include-untracked に対応しないので、未追跡ファイルはファイルコピーで別途扱う。
     let stashCommit = '';
     let captureError: string | null = null;
     let unmergedIndex = false;
@@ -2440,6 +2884,11 @@ export class GitWorktreeService {
       // carry-requesting caller refuses instead of silently dropping the
       // tracked overlay. It still calls `.stash(['create'])`, so the mocked
       // getGit().stash seam in the unit tests is unchanged.
+      // `stash create` は stderr の有無ではなく実際の終了ステータスで判定する: 一部の git ビルド
+      // （例: index.lock が保持された 2.39.5）は両ストリームに何も書かずに非 0 終了し、simple-git の既定の検出では
+      // 空の「持ち越すものなし」として resolve してしまう。終了コードで検出する専用インスタンスにより、
+      // その黙った失敗を表面化させ、持ち越しを要求する呼び出し側が追跡オーバーレイを黙って落とさず拒否できるようにする。
+      // それでも `.stash(['create'])` を呼ぶので、単体テストでモックしている getGit().stash の差し込み口は変わらない。
       const { simpleGit } = await loadSimpleGit();
       const captureGit = simpleGit(this.sourceRepoPath, {
         errors: carryApplyErrorDetection,
@@ -2449,6 +2898,8 @@ export class GitWorktreeService {
       // An environment failure (held index.lock, read-only git dir) is NOT
       // "nothing to carry": record it so a carry-requesting caller refuses
       // instead of moving the session without the user's tracked edits.
+      // 環境要因の失敗（保持された index.lock、読み取り専用 git ディレクトリ）は「持ち越すものなし」ではない:
+      // 記録しておき、持ち越しを要求する呼び出し側がユーザーの追跡編集なしでセッションを移すことなく拒否できるようにする。
       captureError = error instanceof Error ? error.message : String(error);
       // `stash create` also fails on an unmerged index (an in-progress merge
       // or rebase). That is a state the user can clear, not a daemon fault:
@@ -2456,6 +2907,10 @@ export class GitWorktreeService {
       // instead of a 500 (R12-1). ls-files reads the index without locking,
       // so it still answers when index.lock is held; a probe that cannot
       // answer leaves unmergedIndex false and keeps the hard refusal.
+      // `stash create` は未マージの index（進行中の merge や rebase）でも失敗する。これはユーザーが解消できる状態で
+      // daemon の障害ではない: 区別しておき、持ち越しを要求する呼び出し側が 500 ではなく読みやすい 409 を返せるようにする。
+      // ls-files はロックせずに index を読むので index.lock が保持されていても答えられる。答えられないプローブは
+      // unmergedIndex を false のままにし、強い拒否を維持する。
       const unmerged = await (await this.getGit())
         .raw(['ls-files', '-u'])
         .catch(() => '');
@@ -2463,6 +2918,7 @@ export class GitWorktreeService {
     }
     // The tracked paths the stash carries, so a rollback can exempt
     // exactly the carried overlay from its cleanliness gate.
+    // stash が持ち越す追跡パス。ロールバックが清浄性判定から、持ち越したオーバーレイだけを正確に免除できるようにする。
     let trackedFiles: string[] = [];
     if (stashCommit) {
       try {
@@ -2470,6 +2926,8 @@ export class GitWorktreeService {
         // hiding the deletion side from the rollback's exemption set; the
         // applied overlay presents both sides (A new + D old), so the list
         // must name both.
+        // --no-renames: リネームが検出されると移動先に畳まれ、削除側がロールバックの免除集合から隠れてしまう。
+        // 適用されたオーバーレイは両側（新しい A + 古い D）を示すので、一覧も両方を挙げる必要がある。
         const raw = await (
           await this.getGit()
         ).raw([
@@ -2483,6 +2941,7 @@ export class GitWorktreeService {
         trackedFiles = raw.split('\0').filter(Boolean);
       } catch {
         // Non-fatal: the rollback gate stays conservative.
+        // 致命的ではない: ロールバック判定は保守的なままになる。
       }
     }
     // The service may be rooted at a subdirectory of the repository;
@@ -2491,6 +2950,10 @@ export class GitWorktreeService {
     // cannot be resolved, skip the untracked overlay rather than pair
     // repo-relative paths with a subdirectory base (every copy would miss
     // and be swallowed); the tracked stash carry still applies.
+    // サービスはリポジトリのサブディレクトリを基点にしている場合がある。--full-name で未追跡パスを
+    // リポジトリ相対に保ち、オーバーレイがワークツリー内の同じ位置に置けるようにする。リポジトリのトップを
+    // 解決できない場合は、リポジトリ相対パスとサブディレクトリの基点を組み合わせる（すべてのコピーが外れて
+    // 握りつぶされる）のではなく、未追跡オーバーレイを省略する。追跡ファイルの stash 持ち越しは引き続き適用される。
     const repoTop = await this.getRepoTopLevel().catch(() => null);
     let untrackedFiles: string[] = [];
     let removedPaths: string[] = [];
@@ -2523,6 +2986,14 @@ export class GitWorktreeService {
    * content (which `listUntrackedFiles` does list) cannot land. Detected
    * from `git status --porcelain -z` deletion entries whose path lstats as
    * a directory; fail-open (an unreadable status yields no explicit removals).
+   *
+   * 日本語
+   * 作業ツリーで削除され、そのパスが今は「ディレクトリ」になっている追跡パス（リポジトリ相対）。
+   * （ユーザーがファイルを同名のフォルダに移した場合。）`git stash create` はこのファイル→ディレクトリの置換を
+   * 表現できない — stash は削除を省き、`stash show --name-only` も何も挙げない — ので、持ち越し側で
+   * ターゲットの追跡ファイルを明示的に削除しないとファイルが復活し、未追跡ディレクトリの内容
+   * （`listUntrackedFiles` は列挙する）を置けなくなる。`git status --porcelain -z` の削除エントリのうち、
+   * パスを lstat するとディレクトリであるものから検出する。fail-open（status を読めなければ明示削除なし）。
    */
   private async listDeletedToDirectory(repoTop: string): Promise<string[]> {
     let raw: string;
@@ -2539,11 +3010,14 @@ export class GitWorktreeService {
     for (let i = 0; i < records.length; i++) {
       const record = records[i]!;
       // `XY <path>`: two status columns, a space, then the path.
+      // `XY <path>`: 2 桁の状態、空白、パスの順。
       if (record.length < 4 || record[2] !== ' ') continue;
       // A rename/copy record is followed by a BARE paired-origin path
       // record (no status prefix). Skip it structurally: shape-guessing
       // from its characters misreads an origin like `aD sub` as a deleted
       // path `sub` and would delete an unrelated tracked file (R8-5).
+      // リネーム/コピーのレコードの後には、状態接頭辞の無い「素の」移動元パスのレコードが続く。構造的に読み飛ばす:
+      // 文字の形から推測すると、`aD sub` のような移動元を削除パス `sub` と誤読し、無関係な追跡ファイルを削除してしまう。
       if (record[0] === 'R' || record[0] === 'C') {
         i++;
         continue;

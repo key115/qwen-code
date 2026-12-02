@@ -39,12 +39,21 @@ import { createDebugLogger } from '../../utils/debugLogger.js';
 import { atomicWriteJSON } from '../../utils/atomicFileWrite.js';
 import { getInboxesDir } from './teamHelpers.js';
 
+// 【補足】このファイルの役割: エージェントチームのメンバー間で構造化制御メッセージ（終了要求・計画承認・
+// タスク割り当て）をやり取りする、JSON ファイルベースの受信箱（mailbox）。受信箱は MailboxMessage の配列を
+// 1 ファイルに保存し、書き込みは「ロック → 読み込み → 配列を更新 → atomicWriteJSON で原子的に置換」の流れ。
+// 主な利用元:
+// - packages/core/src/agents/team/TeamManager.ts（sendStructuredMessage でメンバーへ送信、リーダー受信箱を
+//   500ms ごとに readInbox でロック無し確認し、未読があれば consumeUnread で取り出す）
+// - packages/core/src/tools/team-create.ts（clearAllInboxes）、packages/core/src/tools/team-delete.ts（disposeInboxLocks）
+// - ./index.ts が `export *` で再エクスポート
+// 同種の二段ロックは ./board-lock.ts にもある。
 const debug = createDebugLogger('AGENTS_TEAM_MAILBOX');
 
 // ─── Types ──────────────────────────────────────────────────
 //
 // 日本語
-// ─── 型定義 ───
+// ─── 型の定義（タイプ） ───
 
 /** Structured message types for Phase 1. （フェーズ 1 の構造化メッセージの種類です。） */
 export type MailboxMessageType =
@@ -81,8 +90,9 @@ export interface MailboxMessage {
 // ─── Lock options ───────────────────────────────────────────
 //
 // 日本語
-// ロックの設定
+// ロックの設定（オプション）
 
+// 【補足】stale: 5000 は「5 秒以上更新されないロックは放棄されたものとみなして奪ってよい」の意味。
 const LOCK_OPTIONS: lockfile.LockOptions = {
   retries: {
     retries: 10,
@@ -132,6 +142,8 @@ const LOCK_OPTIONS: lockfile.LockOptions = {
 
 const inboxLocks = new Map<string, Mutex>();
 
+// 【補足】受信箱パスに対応する Mutex を返す（無ければ作成して登録）。Node.js はシングルスレッドなので
+// get → set の間に割り込まれることはなく、この遅延生成は安全。
 function getInboxLock(inboxPath: string): Mutex {
   let lock = inboxLocks.get(inboxPath);
   if (!lock) {
@@ -188,6 +200,8 @@ async function withInboxLock<T>(
   inboxPath: string,
   fn: () => Promise<T>,
 ): Promise<T> {
+  // 【補足】runExclusive は Mutex 取得 → コールバック実行 → 解放を行い、コールバックの戻り値（Promise）を返す。
+  // lockfile.lock は対象ファイルが存在しないと ENOENT で失敗するため、呼び出し側は先に ensureInboxFile() を呼ぶ。
   return getInboxLock(inboxPath).runExclusive(async () => {
     const release = await lockfile.lock(inboxPath, LOCK_OPTIONS);
     try {
@@ -205,7 +219,7 @@ async function withInboxLock<T>(
 // ─── Path helpers ───────────────────────────────────────────
 //
 // 日本語
-// パスの補助処理
+// パスの補助処理（ヘルパー）
 
 /**
  * Absolute path to an agent's inbox file.
@@ -220,7 +234,7 @@ export function getInboxPath(teamName: string, agentName: string): string {
 // ─── Core operations ────────────────────────────────────────
 //
 // 日本語
-// 基本操作
+// 基本となる操作（コア処理）
 
 /**
  * Read all messages from an agent's inbox.
@@ -240,6 +254,9 @@ export async function readInbox(
   teamName: string,
   agentName: string,
 ): Promise<MailboxMessage[]> {
+  // 【補足】readInboxRaw() と違い、破損ファイルの隔離はせず例外をそのまま投げる。
+  // TeamManager はこの例外を受けて自前でリーダー受信箱を隔離（quarantineLeaderInbox）する。
+  // `as MailboxMessage[]` は型アサーションで、JSON の中身を実行時に検証してはいない。
   const inboxPath = getInboxPath(teamName, agentName);
   try {
     const raw = await fs.readFile(inboxPath, 'utf-8');
@@ -284,6 +301,8 @@ export async function writeMessage(
   const inboxPath = getInboxPath(teamName, toAgentName);
   await ensureInboxFile(inboxPath);
 
+  // 【補足】ロック内で「最新の配列を読む → 古い既読を除外 → 末尾に追加 → 原子的に書き戻す」。
+  // タイムスタンプが解析できない既読メッセージは、誤削除を避けるため残す（Number.isNaN の分岐）。
   await withInboxLock(inboxPath, async () => {
     const messages = await readInboxRaw(inboxPath);
     const cutoff = Date.now() - READ_RETENTION_MS;
@@ -312,6 +331,9 @@ export async function consumeUnread(
   const inboxPath = getInboxPath(teamName, agentName);
   await ensureInboxFile(inboxPath);
 
+  // 【補足】【注意: 実装との差異】英語の説明は「未読を読み取って削除（remove）」だが、実際には
+  // ファイルから削除せず read: true に書き換えるだけ（既読の物理削除は writeMessage の整理で行われる）。
+  // 一致が無ければファイルを書き換えずに空配列を返す。
   return withInboxLock(inboxPath, async () => {
     const messages = await readInboxRaw(inboxPath);
     const predicate = (m: MailboxMessage) =>
@@ -360,7 +382,7 @@ export async function clearAllInboxes(teamName: string): Promise<void> {
 // ─── Convenience: send structured message ───────────────────
 //
 // 日本語
-// 構造化メッセージを送る補助関数
+// 構造化メッセージを送る補助関数（コンビニエンス API）
 
 /**
  * Send a structured control message to an agent's mailbox.
@@ -379,6 +401,8 @@ export async function sendStructuredMessage(
     summary?: string;
   },
 ): Promise<void> {
+  // 【補足】未読（read: false）・現在時刻の ISO 8601 タイムスタンプを付けて MailboxMessage を組み立て、writeMessage に渡す。
+  // TeamManager がメンバーへ終了要求（shutdown_request）などを送る際に使う。
   await writeMessage(teamName, toAgentName, {
     from: opts.from,
     text: opts.text,
@@ -393,7 +417,7 @@ export async function sendStructuredMessage(
 // ─── Helpers ────────────────────────────────────────────────
 //
 // 日本語
-// 補助関数
+// 補助関数（ヘルパー）
 
 /** Ensure the inbox file exists (create empty array if not). （受信箱のファイルがなければ、空の配列として作成します。） */
 async function ensureInboxFile(inboxPath: string): Promise<void> {
@@ -409,6 +433,8 @@ async function ensureInboxFile(inboxPath: string): Promise<void> {
   }
 }
 
+// 【補足】【注意: 実装との差異】下の説明が参照する `readLeaderInboxOrQuarantine` という関数は現在のコードに無く、
+// 相当する処理は TeamManager.ts の quarantineLeaderInbox()（consumeLeaderInbox() から呼ばれる）にある。
 /**
  * Read inbox without locking (caller must hold lock or accept races).
  *

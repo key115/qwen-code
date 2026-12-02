@@ -102,6 +102,7 @@ export interface LoadRulesResponse {
 //
 // 日本語
 // 解析。
+// 【補足】ルールファイル（Markdown 本文 + 任意の YAML フロントマター）を解析する部分。
 
 // 【補足】先頭の `---` 〜 `---` で囲まれた YAML フロントマターと、その後の本文を取り出す正規表現。
 // キャプチャ 1 = YAML 部分（非貪欲 `*?` で最初の閉じ `---` まで）、キャプチャ 2 = 本文。
@@ -263,6 +264,7 @@ async function loadRulesFromDir(
 //
 // 日本語
 // 整形。
+// 【補足】読み込んだルールをプロンプトへ埋め込む文字列に変換する部分。
 
 /**
  * Format loaded rules into a single string with source markers,

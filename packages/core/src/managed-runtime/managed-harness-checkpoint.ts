@@ -4,6 +4,16 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: マネージド実行エンジン（managed engine）の「Harness チェックポイント」v1 の
+// 型定義・厳密パーサー・生成関数をまとめたもの。Harness はエージェントのターン（Turn）実行を
+// 包む制御層で、プロセスがクラッシュ・再起動しても安全に再開できるよう、ターンの進行段階
+// （phase）と未完了の作業（ツール実行、承認待ち、子エージェント待ち、コマンド待ちなど）を
+// セッションログに永続化する。
+// - parse*/tryParse*: 永続化されたバイト列を検証して HarnessCheckpointV1 に戻す（不正は fail-closed）。
+// - create*HarnessCheckpoint: 直前のチェックポイントから次のフェーズのチェックポイントを作る遷移関数。
+// 主な呼び出し元: packages/core/src/managed-runtime/managed-harness-factory.ts（Harness ハンドル）、
+// managed-session-authority.ts / http-managed-session-store.ts（tryParseHarnessCheckpointV1 で読み戻し）、
+// packages/cli/src/serve/hosted-runtime-recovery.ts などのホスト側復旧処理。
 import type { ManagedSessionJsonValue } from './managed-session-inbox.js';
 import {
   MANAGED_SESSION_LIMITS,
@@ -21,6 +31,16 @@ import {
 
 export const HARNESS_CHECKPOINT_SCHEMA_VERSION = 1;
 
+// 【補足】ターンの進行段階（phase）の一覧。`as const` で読み取り専用タプルのリテラル型にし、
+// 下の `(typeof X)[number]` で要素の文字列ユニオン型を導出する（Java の enum に相当する定番パターン）。
+// - before_model: モデル呼び出し前（ターン開始可能）
+// - model_output_committed: モデル出力が確定済み（次のモデル呼び出しが可能）
+// - await_action: ユーザー承認待ち（安全点 B）
+// - await_runtime: ランタイムでのツール実行待ち（安全点 C）
+// - await_agent: フォアグラウンド子エージェントの完了待ち
+// - await_command: メンバーのコマンド呼び出しがリーダーの応答待ち
+// - results_ready: ツール結果がすべて揃った
+// - turn_settled: ターン完了
 export const HARNESS_CHECKPOINT_PHASES = [
   'before_model',
   'model_output_committed',
@@ -38,6 +58,12 @@ export type HarnessCheckpointPhase = (typeof HARNESS_CHECKPOINT_PHASES)[number];
  * Phases from which R2.S2 may start a model request. Awaited approvals and
  * in-flight Runtime work are R2.S3; those phases are runnable checkpoints
  * but not a finished-turn safety point.
+ *
+ * 日本語
+ * R2.S2（設計段階の識別子）がモデルリクエストを開始してよいフェーズ。承認待ちや実行中の
+ * ランタイム作業は R2.S3 の扱いで、それらのフェーズは実行可能（runnable）なチェックポイント
+ * ではあるが、ターン完了の安全点ではない。
+ * 【補足】managed-harness-factory.ts の requireModelStart() がこの集合で判定する。
  */
 export const HARNESS_MODEL_START_PHASES: ReadonlySet<HarnessCheckpointPhase> =
   new Set([
@@ -47,11 +73,19 @@ export const HARNESS_MODEL_START_PHASES: ReadonlySet<HarnessCheckpointPhase> =
     'turn_settled',
   ]);
 
-/** Event-payload boundary for a finished turn with no pending Harness work. */
+/** Event-payload boundary for a finished turn with no pending Harness work. （保留中の Harness 作業がない完了ターンを示すイベントペイロード上の境界値） */
 export const HARNESS_TURN_COMPLETE_BOUNDARY = 'turn_complete';
 
-/** Event-payload boundary for an approval or in-flight Runtime wait. */
+/** Event-payload boundary for an approval or in-flight Runtime wait. （承認待ち、または実行中のランタイム作業待ちを示すイベントペイロード上の境界値） */
 export const HARNESS_DURABLE_WAIT_BOUNDARY = 'durable_wait';
+
+// 【補足】以下は各グループの状態を表す列挙値。いずれも `as const` + `(typeof X)[number]` パターン。
+// - ACTION_SOURCES: 承認要求の発生源（ツール呼び出し、自動実行、チーム計画、ユーザー操作）
+// - TOOL_ITEM_STATES: ツール呼び出し 1 件の状態（未開始 → 実行中 → 決着）
+// - TOOL_OUTCOME_SOURCES: ツール結果の出どころ
+// - RUNTIME_STATES: ランタイム束縛（binding）の状態（dispatch=送出済み → settled → committed）
+// - APPROVAL_STATES: 承認の状態
+// - ATTEMPT_OUTPUT_STATES: モデル呼び出し試行の出力状態（started はストリーミング中で再開不可）
 
 export const HARNESS_ACTION_SOURCES = [
   'tool_call',
@@ -105,6 +139,9 @@ export const HARNESS_ATTEMPT_OUTPUT_STATES = [
 export type HarnessAttemptOutputState =
   (typeof HARNESS_ATTEMPT_OUTPUT_STATES)[number];
 
+// 【補足】チェックポイントの識別情報。どのセッションの、どのシーケンス番号（coveredSequence）までを
+// カバーし、どのアクティベーション（activationId: 実行権を持つプロセスの世代）・ターンに属するかを持つ。
+// previousCheckpointId で直前のチェックポイントと連鎖する。
 export interface HarnessCheckpointIdentity {
   readonly schemaVersion: typeof HARNESS_CHECKPOINT_SCHEMA_VERSION;
   readonly sessionKey: ManagedSessionKey;
@@ -120,6 +157,7 @@ export interface HarnessCheckpointIdentity {
   readonly previousCheckpointId: string | null;
 }
 
+// 【補足】再開時に会話記録（recording）を正しく繋ぐための情報（最後に完了したメッセージの UUID など）。
 export interface HarnessResumeRecording {
   readonly lastCompletedUuid: string | null;
   readonly turnParentUuids: readonly string[];
@@ -133,6 +171,11 @@ export interface HarnessResumeRecording {
 /**
  * Resume state is rebuilt from the session log through `throughSequence`.
  * Large arrays live behind refs so the checkpoint does not clone the Agent.
+ *
+ * 日本語
+ * 再開状態はセッションログを `throughSequence` まで読み直して再構築する。
+ * 大きな配列（API 履歴やファイル履歴など）は参照（ref）の先に置き、チェックポイントが
+ * エージェントの状態を丸ごと複製しないようにしている。
  */
 export interface HarnessResumeGroup {
   readonly source: 'session_log';
@@ -151,11 +194,14 @@ export interface HarnessResumeGroup {
   readonly goalRecoverySourceUuid: string | null;
 }
 
+// 【補足】ターンの現在フェーズと、未処理のイベント ID。
 export interface HarnessContinuationGroup {
   readonly phase: HarnessCheckpointPhase;
   readonly pendingEventIds: readonly string[];
 }
 
+// 【補足】モデル呼び出し 1 回（attempt）の情報。routeRef は使用したモデル経路、
+// budgetConsumed は消費した予算（トークン等）を表す【推測】。
 export interface HarnessAttemptGroup {
   readonly attemptId: string;
   readonly routeRef: ManagedSessionDurableRef;
@@ -166,6 +212,9 @@ export interface HarnessAttemptGroup {
   readonly budgetConsumed: number;
 }
 
+// 【補足】ツール呼び出し（Tool Calling）1 件。functionCallId はモデルが発行した呼び出し ID、
+// executionCallId はランタイム側の実行 ID。ordinal はバッチ内の順序。consumed は結果が
+// 次のモデルリクエストに渡された（消費された）かどうか。
 export interface HarnessToolItem {
   readonly functionCallId: string;
   readonly toolName: string;
@@ -185,6 +234,8 @@ export interface HarnessToolsGroup {
   readonly items: readonly HarnessToolItem[];
 }
 
+// 【補足】ツール実行をランタイム（サンドボックス等の実行基盤）へ送出した際の束縛情報。
+// 能力・ポリシーのバージョンを記録し、再開時に同じ条件で扱えるようにする。
 export interface HarnessRuntimeBinding {
   readonly executionCallId: string;
   readonly invocationBindingId: string;
@@ -199,6 +250,7 @@ export interface HarnessRuntimeGroup {
   readonly bindings: readonly HarnessRuntimeBinding[];
 }
 
+// 【補足】ユーザー承認（権限確認）の要求とその決定。tool_call 由来なら invocationRef（呼び出し内容）が必須。
 export interface HarnessApprovalGroup {
   readonly requestId: string;
   readonly kind: string;
@@ -220,6 +272,16 @@ export interface HarnessApprovalGroup {
  * — never filtered out — until a later all-consumed group is replaced by a
  * new foreground wait or the Turn ends, so a second crash re-enters
  * idempotently instead of losing the consumption identity.
+ *
+ * 日本語
+ * このターンが待っているフォアグラウンド子エージェント呼び出し 1 件。エージェント呼び出しは
+ * Broker パイプラインを経由しないため、待ちを `tools.items` に載せられない。永続的な証跡は
+ * 実行（run）の台帳（ledger）上の識別子と、呼び出しのジャーナル上の識別子であり、
+ * 再開時はラウンドをジャーナル自体から再導出するので、呼び出し箇所の位置情報は持たない。
+ * `consumed` は結果の取り込み（fold）完了を示す。run はリストから除外されず、後で
+ * 全件 consumed のグループが新しいフォアグラウンド待ちに置き換えられるか、ターンが終わるまで
+ * 残る。こうすることで 2 回目のクラッシュ時にも冪等（idempotent）に再突入でき、
+ * 消費済みの識別情報を失わない。
  */
 export interface HarnessAgentWaitRun {
   readonly childRunId: string;
@@ -229,7 +291,7 @@ export interface HarnessAgentWaitRun {
   readonly consumed: boolean;
 }
 
-/** The foreground child-agent waits of one Turn (safety point: await_agent). */
+/** The foreground child-agent waits of one Turn (safety point: await_agent). （1 ターン分のフォアグラウンド子エージェント待ち。安全点: await_agent） */
 export interface HarnessAgentWaitGroup {
   readonly runs: readonly HarnessAgentWaitRun[];
 }
@@ -243,6 +305,15 @@ export interface HarnessAgentWaitGroup {
  * reply fold done; the call stays listed — never filtered out — until a
  * later all-folded group is replaced by a new command wait or the Turn
  * ends, so a second crash re-enters idempotently.
+ *
+ * 日本語
+ * このターンが待っているメンバーのコマンド呼び出し 1 件（H4e-b3）。待ちは `tools.items` ではなく
+ * 専用グループに載せ、寿命のルールはエージェント待ちと同じ。永続的な証跡はコマンドの
+ * outbox 上の識別子と呼び出しのジャーナル上の識別子で、再開時はラウンドをジャーナルから
+ * 再導出するため呼び出し位置は持たない。`folded` は応答の取り込み完了を示す。呼び出しは
+ * 除外されず、全件 folded のグループが新しいコマンド待ちに置き換えられるかターンが終わるまで
+ * 残るので、2 回目のクラッシュでも冪等に再突入できる。
+ * 【補足】「メンバー」「リーダー」はチーム（複数エージェント協調）機能での役割【推測】。
  */
 export interface HarnessCommandWaitRun {
   readonly commandId: string;
@@ -258,6 +329,12 @@ export interface HarnessCommandWaitRun {
  * Workspace mount it took in an earlier batch, so a resumed wait takes the
  * Runtime lease back when it did — `execute` never needs the mount, so
  * holding it through the wait cannot deadlock with the leader.
+ *
+ * 日本語
+ * 1 ターン分の保留中メンバーコマンド待ち（安全点: await_command）。`holdsWorkspaceMount` は、
+ * ターンが以前のバッチで取得したワークスペースのマウントを保持し続けているかを表す。
+ * 保持していた場合、再開された待ちはランタイムのリース（lease）を取り戻す。`execute` は
+ * マウントを必要としないため、待ちの間マウントを持ち続けてもリーダーとデッドロックしない。
  */
 export interface HarnessCommandWaitGroup {
   readonly runs: readonly HarnessCommandWaitRun[];
@@ -272,11 +349,20 @@ export interface HarnessCommandWaitGroup {
  * checkpoint of the Turn that stamped it, and a replacement owner re-arms
  * from whichever checkpoint it resumes. A checkpoint of another Turn
  * drops it.
+ *
+ * 日本語
+ * 決定事項 4 の永続ロック（H4e-b3）: あるターンのコマンド呼び出しが 1 回でもタイムアウトしたら、
+ * そのターンの以降のコマンド呼び出しはすべて即座に拒否する。これは待ちグループではなく
+ * ターンの状態である（後続のコマンドバッチはグループを置き換え、ランタイム作業はグループを
+ * 消すため）。よって、ロックを刻んだターンのすべてのチェックポイントに引き継がれ、
+ * 代替オーナー（replacement owner）はどのチェックポイントから再開してもロックを再設定する。
+ * 別のターンのチェックポイントではロックは破棄される。
  */
 export interface HarnessCommandLockGroup {
   readonly turnId: string;
 }
 
+// 【補足】ターン出力（LLM 向けコンテンツ、Hook 結果、メディア、親履歴の束縛）への参照。
 export interface HarnessOutputGroup {
   readonly llmContentRef: ManagedSessionDurableRef | null;
   readonly physicalStatus: string | null;
@@ -288,6 +374,7 @@ export interface HarnessOutputGroup {
   } | null;
 }
 
+// 【補足】ターン後に処理すべき後続作業（保留入力、キャンセル要求、ゴール許可、cron、通知、子実行など）の ID 群。
 export interface HarnessFollowUpGroup {
   readonly pendingInputIds: readonly string[];
   readonly cancelRequestIds: readonly string[];
@@ -299,6 +386,8 @@ export interface HarnessFollowUpGroup {
   readonly scopeLineage: readonly string[];
 }
 
+// 【補足】チェックポイント v1 の全体構造。null 許容のグループは該当作業がないとき null。
+// どのグループが非 null でよいかは phase ごとに assertPhaseShape() が検証する。
 export interface HarnessCheckpointV1 {
   readonly identity: HarnessCheckpointIdentity;
   readonly resume: HarnessResumeGroup;
@@ -314,6 +403,8 @@ export interface HarnessCheckpointV1 {
   readonly followUp: HarnessFollowUpGroup;
 }
 
+// 【補足】パース失敗理由: opaque = Harness のチェックポイントとして読めない（JSON でない、
+// schemaVersion がない等）、invalid = Harness 形式だが検証に失敗した。
 export type HarnessCheckpointParseFailureReason = 'opaque' | 'invalid';
 
 export type HarnessCheckpointParseResult =
@@ -324,6 +415,9 @@ export type HarnessCheckpointParseResult =
       readonly message: string;
     };
 
+// 【補足】Harness を実行してよいかの判定結果（status で判別するユニオン型）。
+// initial = まだチェックポイントがない新規セッション、runnable = 再開可能、blocked = 再開不可（理由付き）。
+// 生成元は managed-session-authority.ts の harnessRunAuthorization()【推測】。
 export type HarnessRunAuthorization =
   | { readonly status: 'initial' }
   | { readonly status: 'runnable'; readonly checkpoint: HarnessCheckpointV1 }
@@ -353,6 +447,8 @@ const ROOT_KEYS = [
   'followUp',
 ] as const;
 
+// 【補足】以下はパース用の小さなヘルパー群。いずれも不正値なら fail() で
+// ManagedSessionRecordError を投げる（`never` 型なので以降の型絞り込みが効く）。
 function fail(message: string): never {
   throw new ManagedSessionRecordError(message);
 }
@@ -443,6 +539,8 @@ function uniqueIds(ids: readonly string[], label: string): void {
   }
 }
 
+// 【補足】以下 parseXxx 群は各グループを「未知キー拒否 + 各フィールドの型/形式検証」で読み戻す。
+// 未知のフィールドを拒否するのは、将来の形式や改ざんされたデータを黙って受け入れないため。
 function parseIdentity(
   value: ManagedSessionJsonValue | undefined,
 ): HarnessCheckpointIdentity {
@@ -995,6 +1093,10 @@ function parseAgentWait(
   // Fail-closed on cardinality too: no producer ever mints an empty
   // group, and an empty one would otherwise read as an `await_agent`
   // report with zero executions (R3-3).
+  //
+  // 日本語
+  // 件数についても fail-closed（疑わしければ拒否）にする。空のグループを作る生成元は存在せず、
+  // 許してしまうと実行 0 件の `await_agent` 報告として読まれてしまう（R3-3）。
   if (runs.length === 0) {
     fail('agent wait requires at least one run.');
   }
@@ -1087,6 +1189,10 @@ function parseCommandLock(
 /**
  * The lock `previous` hands to its Turn's next checkpoint: kept within
  * the Turn that stamped it, dropped by any other Turn's checkpoint.
+ *
+ * 日本語
+ * `previous` がそのターンの次のチェックポイントへ引き継ぐロック。ロックを刻んだターン内では
+ * 保持され、他のターンのチェックポイントでは破棄される。
  */
 function carriedCommandLock(
   previous: HarnessCheckpointV1,
@@ -1100,6 +1206,10 @@ function carriedCommandLock(
 /**
  * Decision 4's lock for the checkpoint's own Turn. Only a Turn-bound
  * checkpoint can carry it: a command wait always names its Turn.
+ *
+ * 日本語
+ * チェックポイント自身のターンに対する決定事項 4 のロックを作る。ターンに紐づいた
+ * チェックポイントだけがロックを持てる（コマンド待ちは必ずターンを名指しするため）。
  */
 export function harnessCommandLockOf(
   checkpoint: HarnessCheckpointV1,
@@ -1112,7 +1222,7 @@ export function harnessCommandLockOf(
   return { turnId: checkpoint.identity.turnId };
 }
 
-/** Whether decision 4's lock binds the Turn `turnId`. */
+/** Whether decision 4's lock binds the Turn `turnId`. （決定事項 4 のロックがターン `turnId` に掛かっているか） */
 export function harnessCommandLocked(
   checkpoint: HarnessCheckpointV1,
   turnId: string,
@@ -1238,6 +1348,7 @@ function runtimeBindings(
   return runtime?.bindings ?? [];
 }
 
+// 【補足】ランタイム束縛はすべて対応するツール項目（同じ executionCallId）を持たなければならない。
 function assertRuntimeMatchesTools(
   tools: HarnessToolsGroup | null,
   runtime: HarnessRuntimeGroup | null,
@@ -1252,6 +1363,9 @@ function assertRuntimeMatchesTools(
   }
 }
 
+// 【補足】フェーズごとの「形（shape）」の不変条件を検証する。各フェーズで持ってよい／持つべき
+// グループを決め、矛盾した組み合わせ（例: 承認待ちと子エージェント待ちの同時存在）を拒否する。
+// 原則として「永続的な待ち（durable wait）は同時に 1 種類だけ」。最後の分岐は turn_settled 用。
 function assertPhaseShape(checkpoint: HarnessCheckpointV1): void {
   const { phase } = checkpoint.continuation;
   const items = toolItems(checkpoint.tools);
@@ -1299,6 +1413,9 @@ function assertPhaseShape(checkpoint: HarnessCheckpointV1): void {
     // A folded agent wait survives into the model round that owes the
     // consumption, so a second crash re-enters it instead of losing the
     // consumption identity; an unconsumed wait may only stay in await_agent.
+    // 日本語: 取り込み済みのエージェント待ちは、その消費を負うモデルラウンドまで持ち越される。
+    // これにより 2 回目のクラッシュでも消費の識別情報を失わずに再突入できる。
+    // 未消費の待ちは await_agent にしか留まれない。
     if (
       checkpoint.agentWait !== null &&
       checkpoint.agentWait.runs.some((run) => !run.consumed)
@@ -1306,6 +1423,7 @@ function assertPhaseShape(checkpoint: HarnessCheckpointV1): void {
       fail('model_output_committed cannot carry an unconsumed agent wait.');
     }
     // Same rule for a folded command wait (H4e-b3).
+    // 取り込み済みのコマンド待ちにも同じ規則を適用する（H4e-b3）。
     if (
       checkpoint.commandWait !== null &&
       checkpoint.commandWait.runs.some((run) => !run.folded)
@@ -1355,6 +1473,8 @@ function assertPhaseShape(checkpoint: HarnessCheckpointV1): void {
 
   // One durable wait domain at a time: the agent wait excludes a requested
   // approval and any in-flight Runtime work the same way those exclude it.
+  // 日本語: 永続的な待ちの種類は同時に 1 つ。エージェント待ちは、承認要求中や実行中の
+  // ランタイム作業を排除する（逆にそれらもエージェント待ちを排除する）。
   if (phase === 'await_agent') {
     if (
       checkpoint.agentWait === null ||
@@ -1365,6 +1485,8 @@ function assertPhaseShape(checkpoint: HarnessCheckpointV1): void {
     // Every run consumed means the wait already advanced — an all-consumed
     // group belongs only at model_output_committed, so reading it as still
     // awaited must fail closed too (R3-3).
+    // 日本語: 全 run が消費済みなら待ちは既に先へ進んでいる。全件消費済みのグループは
+    // model_output_committed にのみ属するので、それを待ち中として読むのも拒否する（R3-3）。
     if (checkpoint.agentWait.runs.every((run) => run.consumed)) {
       fail('await_agent cannot keep an all-consumed agent wait.');
     }
@@ -1384,6 +1506,9 @@ function assertPhaseShape(checkpoint: HarnessCheckpointV1): void {
   // replies. It obeys the same exclusions as the agent wait, and may keep
   // the Workspace mount only as a flag — the mount is the Turn's, taken in
   // an earlier batch, so it never shows as in-flight Runtime work here.
+  // 日本語: コマンド待ち（H4e-b3）はメンバーのバッチがリーダーの応答を待って保留している状態。
+  // エージェント待ちと同じ排他規則に従い、ワークスペースのマウントはフラグとしてのみ保持できる。
+  // マウントは以前のバッチで取得したターンの所有物なので、ここで実行中のランタイム作業としては現れない。
   if (phase === 'await_command') {
     if (
       checkpoint.commandWait === null ||
@@ -1438,6 +1563,8 @@ function assertPhaseShape(checkpoint: HarnessCheckpointV1): void {
   }
 }
 
+// 【補足】JSON オブジェクトから HarnessCheckpointV1 を組み立てる中核のパーサー。
+// 各グループを個別に検証した後、グループ間の整合性（ランタイムとツールの対応、フェーズの形）を検証する。
 export function parseHarnessCheckpointObject(
   value: ManagedSessionJsonValue,
 ): HarnessCheckpointV1 {
@@ -1463,6 +1590,7 @@ export function parseHarnessCheckpointObject(
   return checkpoint;
 }
 
+// 【補足】永続化されたバイト列（UTF-8 JSON）を読む。サイズ上限は maxEventBytes。失敗時は例外。
 export function parseHarnessCheckpointV1(bytes: Buffer): HarnessCheckpointV1 {
   return parseHarnessCheckpointObject(
     parseManagedSessionRecordJson(
@@ -1480,6 +1608,13 @@ export function parseHarnessCheckpointV1(bytes: Buffer): HarnessCheckpointV1 {
  * phase-shape invariant above guarantees a carried group is fully
  * consumed, so recovery and the route's phase gate share this, never
  * their own copies.
+ *
+ * 日本語
+ * チェックポイントが生きているエージェント待ちを持っているか: `await_agent` でまだ未完了か、
+ * または最後の取り込み直後で全件消費済みのグループを持ち越した `model_output_committed` か。
+ * この 2 条件は一体で扱う。持ち越し形が健全なのは、上のフェーズ形状の不変条件が
+ * 持ち越されたグループは全件消費済みであると保証しているからであり、復旧処理とルートの
+ * フェーズゲートは独自のコピーを作らずこの関数を共有する。
  */
 export function harnessCheckpointIsAgentWait(
   checkpoint: HarnessCheckpointV1,
@@ -1496,6 +1631,11 @@ export function harnessCheckpointIsAgentWait(
  * at `await_command`, or the same wait a breath past its last fold at
  * `model_output_committed` with the all-folded group carried. Recovery and
  * the route's phase gate share this predicate, never their own copies.
+ *
+ * 日本語
+ * チェックポイントが生きているコマンド待ち（H4e-b3）を持っているか: `await_command` で未完了か、
+ * 最後の取り込み直後で全件 folded のグループを持ち越した `model_output_committed` か。
+ * 復旧処理とルートのフェーズゲートは独自コピーを作らずこの述語を共有する。
  */
 export function harnessCheckpointIsCommandWait(
   checkpoint: HarnessCheckpointV1,
@@ -1507,6 +1647,11 @@ export function harnessCheckpointIsCommandWait(
   );
 }
 
+// 【補足】例外を投げない版のパーサー。結果を { ok, ... } のユニオンで返す。
+// 手順: 1) JSON として読めなければ opaque、2) オブジェクトでない／identity.schemaVersion が
+// 無ければ opaque（Harness 以外の状態とみなす）、3) 検証エラーなら invalid、
+// 4) 想定外の例外（バグ等）はそのまま再送出する。
+// 呼び出し元: managed-session-authority.ts、http-managed-session-store.ts、managed-checkpoint-history.ts など。
 export function tryParseHarnessCheckpointV1(
   bytes: Buffer,
 ): HarnessCheckpointParseResult {
@@ -1568,6 +1713,9 @@ function formatHarnessIdentity(input: {
   return `${input.checkpointId}@${input.coveredSequence} ${input.sessionKey.tenantId}/${input.sessionKey.workspaceId}/${input.sessionKey.sessionId}`;
 }
 
+// 【補足】読み戻したチェックポイントが期待するセッション・ID・シーケンスと一致するかを確認し、
+// 一致すれば runnable、しなければ identity_mismatch で blocked を返す。
+// 戻り値型の Extract<..., {status: 'runnable' | 'blocked'}> はユニオンから該当メンバーだけを取り出す型演算。
 export function authorizeParsedHarnessCheckpoint(
   checkpoint: HarnessCheckpointV1,
   expected: {
@@ -1600,6 +1748,8 @@ export function authorizeParsedHarnessCheckpoint(
   return { status: 'runnable', checkpoint };
 }
 
+// 【補足】セッション最初のチェックポイント（phase = before_model、ほぼ全グループが空）を作る。
+// managed-harness-factory.ts の commitInitialBeforeModel() から呼ばれる。
 export function createInitialHarnessCheckpoint(input: {
   readonly sessionKey: ManagedSessionKey;
   readonly checkpointId: string;
@@ -1688,6 +1838,14 @@ export function createInitialHarnessCheckpoint(input: {
  * Next-turn-ready v1 after a finished turn with no pending work. Phase is
  * `before_model` so the following model request may start; attempt/tools
  * from the completed turn stay in the log rather than in this checkpoint.
+ *
+ * 日本語
+ * 保留作業のない完了ターンの後に作る「次のターン準備完了」の v1 チェックポイント。
+ * phase を `before_model` にして次のモデルリクエストを開始できるようにする。完了したターンの
+ * attempt や tools はこのチェックポイントには入れず、ログ側に残す。
+ * 【補足】以下 create*HarnessCheckpoint 群はすべて「previous を土台にフェーズ固有の部分だけ
+ * 差し替えた新しいオブジェクト」を返す純粋関数（イミュータブル更新）。スプレッド構文 `...` で
+ * 既存フィールドをコピーしている。
  */
 export function createNextTurnReadyHarnessCheckpoint(input: {
   readonly previous: HarnessCheckpointV1;
@@ -1724,6 +1882,7 @@ export function createNextTurnReadyHarnessCheckpoint(input: {
     commandWait: null,
     // The Turn that stamped decision 4's lock has finished, whichever Turn
     // comes next.
+    // 日本語: 決定事項 4 のロックを刻んだターンは終了したので、次がどのターンであってもロックは外す。
     commandLock: null,
     output: {
       llmContentRef: null,
@@ -1739,6 +1898,9 @@ export function createNextTurnReadyHarnessCheckpoint(input: {
 /**
  * Approval wait (safety point B). Requires a committed model attempt and a
  * requested approval; does not start or settle tools.
+ *
+ * 日本語
+ * 承認待ち（安全点 B）。確定済みのモデル試行と、要求中の承認が必要。ツールの開始や決着は行わない。
  */
 export function createAwaitActionHarnessCheckpoint(input: {
   readonly previous: HarnessCheckpointV1;
@@ -1782,6 +1944,13 @@ export function createAwaitActionHarnessCheckpoint(input: {
  * group from the previous wait is replaced — its folds are already durable
  * in the journal, so the new wait owes nothing to it — while any
  * unconsumed run makes the replacement a conflict.
+ *
+ * 日本語
+ * エージェント待ちの安全点: 受理済みのフォアグラウンド子実行が 1 件以上進行中。実行そのものは
+ * リレー（relay）が担当し、取り込まれた run がすべて消費されるまで次のモデルリクエストは
+ * ブロックされる。前回の待ちから持ち越された全件消費済みグループは置き換えてよい（取り込み結果は
+ * 既にジャーナルに永続化されており、新しい待ちはそれに何も負わない）。一方、未消費の run が
+ * 1 件でもあれば置き換えは競合（エラー）になる。
  */
 export function createAwaitAgentHarnessCheckpoint(input: {
   readonly previous: HarnessCheckpointV1;
@@ -1863,6 +2032,14 @@ export function createAwaitAgentHarnessCheckpoint(input: {
  * wait is replaced — its folds are already durable in the journal — while
  * any unfolded call makes the replacement a conflict. `holdsWorkspaceMount`
  * tells a resumed wait whether it owes the Turn's Runtime lease back.
+ *
+ * 日本語
+ * コマンド待ちの安全点（H4e-b3）: バッチ内のメンバーのコマンド呼び出しが 1 件以上、リーダーの
+ * 応答待ちで保留中。実行はリレーが担当し、すべての呼び出しがジャーナルから取り込まれるまで
+ * 次のモデルリクエストはブロックされる。前回の待ちから持ち越された全件 folded のグループは
+ * 置き換えてよい（取り込み結果は既にジャーナルに永続化済み）が、未 folded の呼び出しがあれば
+ * 置き換えは競合になる。`holdsWorkspaceMount` は、再開された待ちがターンのランタイムリースを
+ * 取り戻す必要があるかを伝える。
  */
 export function createAwaitCommandHarnessCheckpoint(input: {
   readonly previous: HarnessCheckpointV1;
@@ -1942,6 +2119,12 @@ export function createAwaitCommandHarnessCheckpoint(input: {
  * folded the continuation advances to `model_output_committed` — the folded
  * replies owe the next model round, and the all-folded group rides along
  * so a second crash re-enters idempotently.
+ *
+ * 日本語
+ * 保留中のコマンド呼び出し 1 件について、その応答がコミットされた後に folded（取り込み済み）を付ける。
+ * 未完了の呼び出しが残る間は phase は `await_command` のまま。全件 folded になると
+ * `model_output_committed` へ進む（取り込んだ応答は次のモデルラウンドに渡す義務がある）。
+ * 全件 folded のグループも一緒に持ち越すので、2 回目のクラッシュでも冪等に再突入できる。
  */
 export function createConsumedCommandWaitHarnessCheckpoint(input: {
   readonly previous: HarnessCheckpointV1;
@@ -2004,6 +2187,7 @@ export function createConsumedCommandWaitHarnessCheckpoint(input: {
     },
     // A fold carrying the timeout stamps the Turn's lock; any other fold
     // keeps the lock the Turn already holds.
+    // 日本語: タイムアウトを伴う取り込みならターンのロックを刻み、それ以外は既存のロックを維持する。
     commandLock:
       input.timedOut === true
         ? harnessCommandLockOf(input.previous)
@@ -2019,6 +2203,12 @@ export function createConsumedCommandWaitHarnessCheckpoint(input: {
  * continuation advances to `model_output_committed` — the folded results owe
  * the next model round, and the consumed `agentWait` rides along so a second
  * crash re-enters idempotently instead of losing the consumption identity.
+ *
+ * 日本語
+ * 待っていた子実行 1 件について、その取り込みがコミットされた後に consumed を付ける。run が残る間は
+ * phase は `await_agent` のまま。全件消費されると `model_output_committed` へ進む（取り込んだ結果は
+ * 次のモデルラウンドに渡す義務がある）。消費済みの `agentWait` も持ち越すため、2 回目の
+ * クラッシュでも消費の識別情報を失わず冪等に再突入できる。
  */
 export function createConsumedAgentWaitHarnessCheckpoint(input: {
   readonly previous: HarnessCheckpointV1;
@@ -2084,6 +2274,10 @@ export function createConsumedAgentWaitHarnessCheckpoint(input: {
 /**
  * Safety point C: an admitted Runtime tool is in progress. Coordinator owns
  * dispatch; the next model request stays blocked until results_ready.
+ *
+ * 日本語
+ * 安全点 C: 受理済みのランタイムツールが実行中。送出（dispatch）はコーディネーターが担当し、
+ * results_ready になるまで次のモデルリクエストはブロックされる。
  */
 export function createAwaitRuntimeHarnessCheckpoint(input: {
   readonly previous: HarnessCheckpointV1;
@@ -2129,6 +2323,10 @@ export function createAwaitRuntimeHarnessCheckpoint(input: {
 /**
  * Records one admitted Runtime result. The turn stays in `await_runtime`
  * until every execution settles, then advances to `results_ready`.
+ *
+ * 日本語
+ * 受理済みのランタイム結果を 1 件記録する。すべての実行が決着するまでターンは `await_runtime` に
+ * 留まり、全件決着したら `results_ready` へ進む。
  */
 export function createResultsReadyHarnessCheckpoint(input: {
   readonly previous: HarnessCheckpointV1;

@@ -4,6 +4,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: ホスト型セッションのジャーナルに保存される Hook 関連レコード
+// （Hook 登録 HookRegistration と Hook 実行 HookExecution）の厳格な検証（parse）と、
+// 「最初のリビジョンとして妥当か（is*Start）」「前のリビジョンの後継として妥当か（is*Successor）」の判定。
+// 実行状態の遷移ルール自体は managed-extension-record.ts の ExtensionRun に委譲する。
+// 主な利用箇所: managed-extension-projection.ts（レコード種別ごとの検証関数の登録）、
+// packages/cli/src/serve/hosted-hook-session.ts（Hook 実行の記録）。
 import {
   isExtensionRunStart,
   isExtensionRunSuccessor,
@@ -19,6 +25,8 @@ import {
   type ManagedSessionJsonValue,
 } from './managed-session-records.js';
 
+// 【補足】Hook カタログの登録。catalogId/catalogRevision の版を catalogRef（保存済みリソース）に固定し、
+// run はその登録処理自体の実行状態（実行フェーズは持たない）。
 export interface HookRegistration {
   readonly registrationId: string;
   readonly catalogId: string;
@@ -27,6 +35,10 @@ export interface HookRegistration {
   readonly run: ExtensionRun;
 }
 
+// 【補足】Hook 1 回の実行記録。
+// - occurrenceId: 発火（イベント発生）単位の ID、ordinal: その発火内での順番
+// - planRef / inputRef / resultRef: 実行計画・入力・結果の保存済みリソース参照（結果は確定後のみ）
+// - onceKey: 一度だけ実行する Hook の重複防止キー、cancelRequested: 取り消し要求フラグ（一度 true なら戻らない）
 export interface HookExecution {
   readonly hookExecutionId: string;
   readonly occurrenceId: string;
@@ -70,6 +82,8 @@ function fail(message: string): never {
   throw new ManagedSessionRecordError(message);
 }
 
+// 【補足】値がプレーンオブジェクトで、キー集合が keys と完全一致することを確認する（余計なキー・欠落を拒否）。
+// ジェネリクス `<Key extends string>` で戻り値のキー型を keys から推論させる。
 function closed<Key extends string>(
   value: unknown,
   keys: readonly Key[],
@@ -90,6 +104,8 @@ function ref(value: ManagedSessionJsonValue, label: string) {
   return Object.freeze(assertManagedSessionDurableRef(value, label));
 }
 
+// 【補足】Hook 用の run は定義（カタログ）を固定し、effectId がレコード ID と一致し、
+// ツール呼び出し・ディスパッチ・配信（delivery）の情報を持たないことを要求する。
 function pinnedRun(value: unknown, effectId: string) {
   const run = parseExtensionRun(value);
   if (
@@ -107,6 +123,8 @@ function pinnedRun(value: unknown, effectId: string) {
   return run;
 }
 
+// 【補足】登録レコードを検証し、凍結（Object.freeze）した値を返す。不正なら ManagedSessionRecordError。
+// run の定義 ID/改訂がカタログ ID/改訂と一致し、実行フェーズを持たないことも確認する。
 export function parseHookRegistration(value: unknown): HookRegistration {
   const body = closed(value, REGISTRATION_KEYS);
   const registrationId = assertManagedSessionStableId(
@@ -139,6 +157,8 @@ export function parseHookRegistration(value: unknown): HookRegistration {
   });
 }
 
+// 【補足】実行レコードを検証する。run は実行状態必須、resultRef は実行が settled のときだけ持てて、
+// run 自体が settled（成功）なら resultRef が必須。
 export function parseHookExecution(value: unknown): HookExecution {
   const body = closed(value, EXECUTION_KEYS);
   const hookExecutionId = assertManagedSessionStableId(
@@ -189,6 +209,7 @@ export function parseHookExecution(value: unknown): HookExecution {
   });
 }
 
+// 【補足】検証エラー（ManagedSessionRecordError）を false に変換する。それ以外の例外は想定外なので再送出。
 function accepts(check: () => boolean): boolean {
   try {
     return check();
@@ -198,10 +219,12 @@ function accepts(check: () => boolean): boolean {
   }
 }
 
+// 【補足】JSON 文字列化して比較する簡易な深い等価判定（パース済み値はキー順が固定なので成立する）。
 function same(left: unknown, right: unknown): boolean {
   return JSON.stringify(left) === JSON.stringify(right);
 }
 
+// 【補足】is*Start: レコードの最初のリビジョンとして妥当か。実行は結果なし・取り消し要求なしで始まる必要がある。
 export function isHookRegistrationStart(value: unknown): boolean {
   return accepts(() => isExtensionRunStart(parseHookRegistration(value).run));
 }
@@ -217,6 +240,8 @@ export function isHookExecutionStart(value: unknown): boolean {
   });
 }
 
+// 【補足】登録の後継判定: 前が終端状態（settled/failed/cancelled）でなく、run 以外のフィールドが不変で、
+// run が許可された 1 ステップだけ進むこと。
 export function isHookRegistrationSuccessor(
   previous: unknown,
   next: unknown,
@@ -234,6 +259,11 @@ export function isHookRegistrationSuccessor(
   });
 }
 
+// 【補足】実行の後継判定:
+// 1. run / resultRef / cancelRequested 以外のフィールドは不変
+// 2. run は許可された遷移のみ
+// 3. cancelRequested は false→true の一方向のみ、resultRef は一度設定されたら不変
+// 4. 前が終端状態なら完全に同一（変更不可）
 export function isHookExecutionSuccessor(
   previous: unknown,
   next: unknown,

@@ -4,6 +4,16 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: 会話履歴に埋め込まれた画像（inlineData の base64）を
+// 「[Image #<id>: image/png, N bytes]」というテキスト参照に置き換え（eviction / 退避）、
+// 本体はストアに保管し、必要なものだけをリクエスト末尾に「再添付（reattach）」する仕組み。
+// 画像を毎ターン全部送るとトークン（コンテキストウィンドウ）とコストを圧迫するため、
+// 直近の画像や最新ユーザー発言が参照する画像だけを再送する。
+// 主な呼び出し元:
+//   - packages/core/src/core/llm-chat.ts の getRequestHistory()（置換と再添付）
+//   - packages/core/src/core/openaiContentGenerator/pipeline.ts、
+//     packages/core/src/core/anthropicContentGenerator/converter.ts（trailingReattachPartCount で
+//     プロンプトキャッシュのブレークポイント位置を決める）
 import type { Content, ContentListUnion } from '@google/genai';
 import type { Part } from '@google/genai';
 import { createHash } from 'node:crypto';
@@ -15,11 +25,18 @@ const IMAGE_ID_LENGTH = 12;
 // markers eviction actually wrote resolve against the store. A bare
 // `Image #<id>` echo (a model reply quoting the id, or a post-compaction
 // summary that retained marker text) must not resurrect the stored payload.
+//
+// 日本語
+// 一致判定を `imageReferenceText` の出力全体に固定し、退避処理が実際に書き込んだマーカーだけが
+// ストアの画像に解決されるようにする。裸の `Image #<id>` の反復（モデルの返答が id を引用した場合や、
+// 圧縮後の要約がマーカー文字列を残した場合）で保存済みペイロードを復活させてはならない。
+// 【補足】id は SHA-256 ハッシュ先頭 12 桁の 16 進数。'gi' フラグで大文字小文字を区別せず全件マッチ。
 const IMAGE_REFERENCE_PATTERN = new RegExp(
   `\\[Image #([a-f0-9]{${IMAGE_ID_LENGTH}}): [^\\]]+\\]`,
   'gi',
 );
 
+// 【補足】退避された画像 1 枚分のデータ。data は base64 文字列、bytes はデコード後のおおよそのバイト数。
 export interface StoredImagePayload {
   id: string;
   mimeType: string;
@@ -37,6 +54,9 @@ interface CollectedImage {
   stored: StoredImagePayload;
 }
 
+// 【補足】ストアのメモリ実装。LlmChat インスタンスごとに 1 つ保持される（llm-chat.ts）。
+// id は内容ハッシュなので、同じ画像を何度 put しても 1 エントリにまとまる（重複排除）。
+// 削除処理は無く、セッションが続く間は保持し続ける。
 export class InMemoryImagePayloadStore implements ImagePayloadStore {
   private readonly images = new Map<string, StoredImagePayload>();
 
@@ -51,6 +71,8 @@ export class InMemoryImagePayloadStore implements ImagePayloadStore {
   }
 }
 
+// 【補足】履歴中のインライン画像の総数（関数応答の入れ子パーツ内も含む）。llm-chat.ts では
+// この数が閾値（imagePayloadThreshold）以上になったら退避処理を走らせる判定に使う。
 export function countAllInlineImages(contents: Content[]): number {
   let count = 0;
   for (const _part of inlineImageParts(contents)) count++;
@@ -68,6 +90,15 @@ export function hasImagePayloadReferences(contents: Content[]): boolean {
  *
  * Returns the stored payloads in order of appearance for downstream
  * reattach decisions.
+ *
+ * 日本語
+ * 画像ペイロードをその場（in-place）でテキスト参照に置き換え、元データは渡されたストアに保存する。
+ * 履歴そのものを書き換えるので、以降の `countAllInlineImages` はより小さい数を返すようになる。
+ *
+ * 保存したペイロードを出現順に返し、後続の再添付判定に使えるようにする。
+ * 【補足】skipContent は現在送信中のユーザー発言で、これに含まれる画像は退避しない
+ * （今まさにモデルに見せたい画像だから）。part.text を設定して inlineData を delete することで、
+ * 同じ Part オブジェクトを画像からテキストに変化させている。
  */
 export function replaceImagePayloadsInPlace(
   contents: Content[],
@@ -88,6 +119,17 @@ export function replaceImagePayloadsInPlace(
  * Build reattach parts from images replaced in the current pass and stored
  * payloads referenced by markers in `referencedContents`, even when the
  * current pass replaced nothing.
+ *
+ * 日本語
+ * 今回の処理で置き換えた画像と、`referencedContents` 内のマーカーが参照する保存済みペイロードから
+ * 再添付用のパーツを組み立てる。今回何も置き換えていなくても参照があれば再添付する。
+ * 【補足】選定手順:
+ *   1. まだインラインで残っている画像（inlineIds）は二重送信になるので除外
+ *   2. 置換された画像＋履歴中マーカーが参照する画像を候補にし、新しい順に最大 maxRecentImages 枚選ぶ
+ *   3. 最後のユーザー発言が参照する画像（lastReferencedIds）は優先度が最も高いので、
+ *      上限を超えるなら古いものを shift() で押し出してでも必ず含める（上限は最低 1）
+ *   4. 先頭に「以前の画像（古い可能性あり）」を示すテキストマーカーを置き、
+ *      REATTACH_BOUNDARY_METADATA を付けてキャッシュ境界として使えるようにする
  */
 export function buildReattachParts(
   replaced: StoredImagePayload[],
@@ -153,6 +195,17 @@ export function buildReattachParts(
  * serialize `partMetadata`, and the native SDK generator strips it in
  * `LlmContentGenerator.stripPartFields` before the request is built, so it
  * never reaches the wire.
+ *
+ * 日本語
+ * 末尾の揮発領域（リクエストごとに再生成され、保存される履歴には決して入らない領域）の
+ * 先頭パーツに付ける `partMetadata` のキー。`buildReattachParts` は再添付領域の先頭テキストマーカーに、
+ * `appendAutoMemoryContext` はリクエスト専用の自動メモリカタログに、これを付ける。
+ * プロバイダーのキャッシュ処理はこのマーカーを見て、会話のキャッシュブレークポイントを
+ * 揮発部分の「後」ではなく「前」に置く。これによりキャッシュされるプレフィックスがターンをまたいで
+ * 安定する（issue #11627）。
+ * これはクライアント側だけのメタデータである。OpenAI 互換コンバーターは `partMetadata` を
+ * シリアライズせず、ネイティブ SDK のジェネレーターはリクエスト構築前に
+ * `LlmContentGenerator.stripPartFields` で取り除くため、通信路（wire）には決して乗らない。
  */
 export const REATTACH_BOUNDARY_METADATA = 'qwen-code:reattach-boundary';
 
@@ -163,6 +216,15 @@ export const REATTACH_BOUNDARY_METADATA = 'qwen-code:reattach-boundary';
  * the catalog's single text part) converts to exactly one content block on
  * both the OpenAI-compatible and the Anthropic wire, so this equals the
  * trailing volatile block count.
+ *
+ * 日本語
+ * 最後の content の末尾パーツのうち揮発領域に属するものの数。揮発領域で終わらないリクエストなら 0。
+ * 各パーツ（テキストマーカー 1 つ、続いて再送画像ごとにテキストラベルとインライン画像。
+ * またはカタログの単一テキストパーツ）は OpenAI 互換と Anthropic のどちらの通信形式でも
+ * ちょうど 1 つのコンテンツブロックに変換されるため、この値は末尾の揮発ブロック数に等しい。
+ * 【補足】処理: 最後の content のパーツから、マーカー付きパーツの最初の位置を findIndex で探し、
+ * そこから末尾までの個数を返す。ContentListUnion は配列以外の形もとり得るユニオン型なので、
+ * Array.isArray と 'parts' in last で形を確認している。
  */
 export function trailingReattachPartCount(contents: ContentListUnion): number {
   const last = Array.isArray(contents) ? contents.at(-1) : undefined;
@@ -181,6 +243,13 @@ export function trailingReattachPartCount(contents: ContentListUnion): number {
   return parts.length - firstMarked;
 }
 
+// 【補足】履歴のコピーに対して画像の退避と再添付をまとめて行う関数（元の配列は書き換えない点が
+// replaceImagePayloadsInPlace と異なる。ただし最後の user content の parts は再代入される）。
+// - preserveImagePartsForContentIndex: その位置の content は画像を残す
+// - preserveLastUserImagePartCount: 最後のユーザー発言の末尾 N パーツは画像を残す
+// 再添付対象は「直近 maxRecentImages 枚」＋「最後の content のマーカーが参照する画像」。
+// 【推測】現在の本番コードからは呼ばれておらず（Grep ではテストのみ）、llm-chat.ts は
+// replaceImagePayloadsInPlace + buildReattachParts の組み合わせを使っている。
 export function prepareImagePayloadsForRequest(
   contents: Content[],
   options: {
@@ -258,6 +327,8 @@ export function prepareImagePayloadsForRequest(
   return [...transformed, { role: 'user', parts: reattachParts }];
 }
 
+// 【補足】1 パーツを変換する。画像ならストアに保存してテキスト参照に置換し collected に記録、
+// 関数応答（functionResponse）なら入れ子のパーツを再帰的に変換する。それ以外はそのまま返す。
 function transformPart(
   part: Part,
   store: ImagePayloadStore,
@@ -294,6 +365,9 @@ function collectInlineImageIds(contents: Content[]): Set<string> {
   return ids;
 }
 
+// 【補足】`function*` はジェネレーター関数（Java の Iterator を手書きせずに書ける構文）。
+// yield で画像パーツを 1 つずつ返し、呼び出し側は for...of で遅延的に列挙する。
+// トップレベルのパーツに加え、ツール結果（functionResponse）内の画像も 1 階層分だけ見る。
 function* inlineImageParts(
   contents: Content[],
   skipContent?: Content,
@@ -319,6 +393,8 @@ function* inlineImageParts(
   }
 }
 
+// 【補足】テキスト中の画像参照マーカーから id を集める（小文字に正規化）。関数応答の入れ子パーツは
+// 再帰的に探索する。
 function collectReferencedImageIds(contents: Content[]): Set<string> {
   const ids = new Set<string>();
   const collect = (parts: Part[] | undefined): void => {
@@ -336,6 +412,8 @@ function collectReferencedImageIds(contents: Content[]): Set<string> {
   return ids;
 }
 
+// 【補足】末尾（新しい側）から走査して重複 id を除きつつ最大 maxRecentImages 件を集め、
+// 最後に reverse() して元の出現順（古い→新しい）に戻す。
 function recentUniqueImages(
   collected: CollectedImage[],
   maxRecentImages: number,
@@ -355,6 +433,8 @@ function recentUniqueImages(
   return recent.reverse();
 }
 
+// 【補足】画像パーツから保存用データを作る。id は「MIME タイプ + NUL 区切り + データ」の SHA-256 の
+// 先頭 12 桁。内容から決まる id なので、同じ画像は常に同じ id になる（コンテンツアドレス方式）。
 function imagePartToStoredPayload(part: Part): StoredImagePayload {
   const data = part.inlineData?.data ?? '';
   const mimeType = part.inlineData?.mimeType ?? 'application/octet-stream';
@@ -390,6 +470,13 @@ function reattachContextText(ids: readonly string[]): string {
 // deliberately makes no claim about which turn an image belongs to: this
 // module cannot tell where the current turn starts, and a wrong claim in
 // either direction misleads the model more than the header's caveat does.
+//
+// 日本語
+// ラベルなしの N 枚の画像の上に id のリストだけを置いても、id と画像を対応付けられない。
+// そのため 1 枚の画像を含むターンの後に複数の再送画像が続くと、「古い画像が新しい画像だ」と
+// 読まれてしまう（#12544）。再送する画像すべてに id のラベルを付ける。ラベルは、画像がどのターンに
+// 属するかについて意図的に何も主張しない。このモジュールは現在のターンの開始位置を判別できず、
+// どちらの方向に誤った主張をしても、ヘッダーの注意書き以上にモデルを誤解させるからである。
 function labeledReattachParts(stored: StoredImagePayload): Part[] {
   return [
     {
@@ -399,6 +486,8 @@ function labeledReattachParts(stored: StoredImagePayload): Part[] {
   ];
 }
 
+// 【補足】マーカー文字列に埋め込む MIME タイプを安全な形に制限する。想定外の文字（`]` など）が
+// 入るとマーカーの正規表現が壊れたりプロンプトに不正な文字列が混入したりするため。
 function safeImageMimeType(mimeType: string): string {
   return /^image\/[a-z0-9.+-]{1,64}$/i.test(mimeType)
     ? mimeType.toLowerCase()

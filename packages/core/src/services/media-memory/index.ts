@@ -10,6 +10,18 @@
  * harness (M §14 — no daemon, no MCP surface), and Stage B recall reads
  * go through the same facade. Store/type modules are internal except for
  * the record types recall consumers need.
+ *
+ * 日本語
+ * マルチモーダルのメディアメモリ（上流設計 M）。以下のサービスが「唯一の」入口である。
+ * 収集の書き込みは omni ハーネスからのみ行われ（M §14 — デーモンも MCP 経由の公開もない）、
+ * Stage B のリコール読み出しも同じファサードを経由する。ストア / 型のモジュールは内部扱いで、
+ * 公開するのはリコールの利用者が必要とするレコード型だけ。
+ *
+ * 【補足】このファイルの役割: media-memory モジュールのバレル（再エクスポート専用ファイル）。
+ * 外部（packages/core/src/omni/*.ts、config/config.ts、core/client.ts など）はここから import する。
+ * `type` 付きの export は型のみの再エクスポートで、実行時には消える（verbatimModuleSyntax 対応）。
+ * 内訳: service.ts（収集・書き込み）、registry.ts（セッション内のメディアハンドル管理）、
+ * recall.ts（読み出し）、config.ts（設定の正規化）、types.ts（レコード型）。store.ts は非公開。
  */
 
 export {

@@ -4,6 +4,19 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: Anthropic Messages API（および DeepSeek・IdeaLab などの Anthropic 互換
+// エンドポイント）と通信する ContentGenerator 実装。Qwen Code の内部表現は Google GenAI 形式
+// （GenerateContentParameters / GenerateContentResponse）なので、
+//   1. buildRequest(): GenAI 形式のリクエスト → Anthropic 形式（converter.ts で変換、thinking/effort/max_tokens 等を付与）
+//   2. client.messages.create(): SDK で送信（非ストリーミング / ストリーミング）
+//   3. processStream(): SSE イベント（message_start / content_block_delta ...）を GenAI 形式のチャンクに逐次変換
+// という流れでプロバイダー差異を吸収する。
+// 生成元: packages/core/src/core/contentGenerator.ts が authType に応じて ./index.ts の
+// createAnthropicContentGenerator() を動的 import で呼び、このクラスを生成する。
+// 利用側: packages/core/src/core/geminiChat.ts / client.ts が ContentGenerator インターフェース越しに呼ぶ。
+// 主な関心事: 認証ヘッダーの切り替え（x-api-key / Bearer）、モデル別の thinking・effort 対応、
+// ストリームの無通信監視（watchdog）、リトライ可能エラーの判定、テレメトリ報告。
+
 import Anthropic, { type ClientOptions } from '@anthropic-ai/sdk';
 import type {
   EmbedContentParameters,
@@ -30,6 +43,7 @@ import {
   clampReasoningEffort,
   type ReasoningEffort,
 } from '../reasoning-effort.js';
+// 【補足】SDK の名前空間型に短い別名を付けている（型エイリアスは実行時には存在しない）。
 type Message = Anthropic.Message;
 type MessageCreateParamsNonStreaming =
   Anthropic.MessageCreateParamsNonStreaming;
@@ -80,6 +94,10 @@ import {
 
 const debugLogger = createDebugLogger('ANTHROPIC');
 
+// 【補足】ストリーム中に発生したエラーを正規化する。まずプロキシ関連情報を秘匿（redactProxyError）し、
+// HTTP ステータスが無いエラーのうち、ゲートウェイが SSE 本文内に埋め込んだ
+// 「404: Rate limit exceeded」というメッセージを、status 429（レート制限）付きのエラーに変換する。
+// こうすることで上位のリトライ処理（retryErrorClassification）が正しくレート制限として扱える。
 function normalizeStreamError(error: unknown): unknown {
   const redacted = redactProxyError(error);
   if (!(redacted instanceof Error) || getErrorStatus(redacted) !== undefined) {
@@ -101,6 +119,7 @@ function normalizeStreamError(error: unknown): unknown {
     )
   ) {
     // The gateway's 404 is message text inside a successful SSE response.
+    // ゲートウェイの 404 は、成功した SSE レスポンスの中のメッセージ文字列として届く。
     return Object.assign(new Error(redacted.message, { cause: redacted }), {
       status: 429,
     });
@@ -115,6 +134,13 @@ function normalizeStreamError(error: unknown): unknown {
  * false positive would route DeepSeek-only behavior to a stricter backend
  * — e.g. clamping `reasoning.effort: 'max'`, where matching by model name
  * could send `'max'` to real `api.anthropic.com` and trigger HTTP 400.
+ *
+ * 日本語
+ * ホスト名のみで判定する DeepSeek の Anthropic 互換エンドポイント検出。解決後の baseURL のホスト名が
+ * `api.deepseek.com` かそのサブドメイン（例 `us.api.deepseek.com`）の場合に「だけ」true を返す。
+ * 誤検出すると DeepSeek 専用の挙動がより厳格なバックエンドへ流れてしまう判断に使う。
+ * 例えば `reasoning.effort: 'max'` の丸め処理で、モデル名で判定すると本物の `api.anthropic.com` へ
+ * `'max'` を送って HTTP 400 を起こしうる。
  */
 function isDeepSeekAnthropicHostname(
   contentGeneratorConfig: ContentGeneratorConfig,
@@ -142,6 +168,14 @@ function isDeepSeekAnthropicHostname(
  * name false positive is dangerous (e.g. `reasoning.effort: 'max'` clamping),
  * use `isDeepSeekAnthropicHostname` instead.
  * https://github.com/QwenLM/qwen-code/issues/3786
+ *
+ * 日本語
+ * DeepSeek の Anthropic 互換 API は、thinking モードのとき、`tool_use` を含む過去のアシスタントターンに
+ * thinking ブロックが無いとリクエストを拒否する（thinking の無いテキストだけのターンはそのまま受け付ける）。
+ * baseURL のホスト名またはモデル名でこのプロバイダーを検出し、コンバーターが該当ターンへ空の thinking
+ * ブロックを挿入できるようにする。モデル名によるフォールバックは意図的なもので、汎用の Anthropic 互換
+ * エンドポイント（sglang/vllm）の背後で自前運用している DeepSeek もカバーする。モデル名の誤検出が
+ * 危険な判断（例: `reasoning.effort: 'max'` の丸め）には `isDeepSeekAnthropicHostname` を使うこと。
  */
 function isDeepSeekAnthropicProvider(
   contentGeneratorConfig: ContentGeneratorConfig,
@@ -164,6 +198,16 @@ function isDeepSeekAnthropicProvider(
  * `new URL(...)` in `isAnthropicNativeBaseUrl`, which would otherwise
  * fall through the catch branch to proxy identity and ship Bearer auth
  * against the real Anthropic API.
+ *
+ * 日本語
+ * Anthropic SDK が実際に使う baseURL を、SDK 自身の分割代入デフォルトの順序に合わせて解決する:
+ * 明示的な設定 → 環境変数 `ANTHROPIC_BASE_URL` → SDK の既定値。何も設定されていなければ SDK 既定の
+ * リテラルを返すので、呼び出し側は空の場合の特別扱いなしでホスト名照合できる。
+ *
+ * どちらの入力にも SDK の `readEnv` と同様の正規化（前後空白の除去 + 空文字は未設定扱い）を行う。
+ * 設定側も trim することで、コピペで空白が混じった baseURL が `isAnthropicNativeBaseUrl` 内の
+ * `new URL(...)` を失敗させるのを防ぐ。失敗すると catch 分岐からプロキシ用の識別情報にフォールバックし、
+ * 本物の Anthropic API に対して Bearer 認証を送ってしまう。
  */
 function resolveEffectiveBaseUrl(
   contentGeneratorConfig: ContentGeneratorConfig,
@@ -182,6 +226,12 @@ function resolveEffectiveBaseUrl(
  * users hitting `api.anthropic.com` directly keep the SDK-default
  * `x-api-key` auth and a truthful `QwenCode` User-Agent (avoids identity
  * misattribution in Anthropic-side logs/quotas).
+ *
+ * 日本語
+ * 解決後の baseURL が Anthropic ネイティブの API（baseURL 未設定時の SDK 既定値を含む）かどうか。
+ * IdeaLab 系プロキシ向けの回避策（`Authorization: Bearer` 認証と `claude-cli` の User-Agent）を
+ * 有効にするかの判定に使い、`api.anthropic.com` に直接接続するユーザーは SDK 既定の `x-api-key` 認証と
+ * 正直な `QwenCode` User-Agent を維持する（Anthropic 側のログやクォータで身元が誤認されないように）。
  */
 function isAnthropicNativeBaseUrl(
   contentGeneratorConfig: ContentGeneratorConfig,
@@ -198,6 +248,9 @@ function isAnthropicNativeBaseUrl(
   }
 }
 
+// 【補足】ストリーミング中、コンテンツブロック（index ごと）の途中状態を保持する型。
+// tool_use の引数 JSON は input_json_delta として断片で届くため inputJson に連結していき、
+// thinking の署名（signature）も signature_delta で届くものを溜める。
 type StreamingBlockState = {
   type: string;
   id?: string;
@@ -216,6 +269,16 @@ type StreamingBlockState = {
 // own migration docs — Opus 4.7+/Fable 5/etc. all default to 'omitted', so
 // a caller that surfaces reasoning to users must set 'summarized' or every
 // thinking block comes back empty).
+//
+// 日本語
+// thinking の形は 2 種類ある。4.6 より前の Claude ファミリー向けの budget-tokens 形式と、4.6 以降向けの
+// adaptive 形式。メッセージパラメータの型、ストリーミングリクエストの上書き、`buildThinkingConfig` の
+// 戻り値型が、将来 3 つ目の形（例 `extended`）が追加されたときにも足並みを揃えられるよう一箇所にまとめている。
+//
+// `display` は adaptive thinking を読めるテキストとして返す（'summarized'）か、伏せる（'omitted'）かを
+// 制御する。Anthropic の移行ドキュメントによればサーバー既定は 'omitted'（Opus 4.7+/Fable 5 などは
+// すべて既定で 'omitted'）なので、推論内容をユーザーに見せる呼び出し側は 'summarized' を指定しないと
+// thinking ブロックがすべて空で返ってくる。
 type AnthropicThinkingDisplay = 'summarized' | 'omitted';
 type AnthropicThinkingParam =
   | {
@@ -235,14 +298,26 @@ type MessageCreateParamsWithThinking = MessageCreateParamsNonStreaming & {
   // effort-2025-11-24), not yet represented in the official SDK types we depend
   // on. Accepts the full ladder; xhigh/max are gated per model via
   // anthropicSupportedEffortTiers + clampReasoningEffort.
+  //
+  // 日本語
+  // Anthropic のベータ機能 output_config.effort（ベータヘッダー effort-2025-11-24 が必要）。
+  // 依存している公式 SDK の型にはまだ含まれていない。全段階を受け付けるが、xhigh/max はモデルごとに
+  // anthropicSupportedEffortTiers + clampReasoningEffort で制限される。
   output_config?: { effort: ReasoningEffort };
+  // 【補足】`A & B` は交差型（intersection type）。SDK の型に独自フィールドを足した拡張型を作っている。
 };
 
+// 【補足】Anthropic 用 ContentGenerator の本体。`implements ContentGenerator` は Java の implements と同様、
+// generateContent / generateContentStream / countTokens / embedContent などの実装を型で保証する。
 export class AnthropicContentGenerator implements ContentGenerator {
   private client: Anthropic;
   private converter: AnthropicContentConverter;
   // Latch so the 'max' clamp warning fires once per generator lifetime
   // instead of on every request that needs the downgrade.
+  // 'max' を丸めた警告を、段階を下げる必要があるリクエストのたびではなく、
+  // ジェネレーターの生存期間中 1 回だけ出すためのラッチ（一度立てたら戻さないフラグ）。
+  // 【補足】下の各 *Warned も同様の「1 回だけ警告」用フラグ。blockBindingUnsupported は
+  // サーバーが block_binding 未対応と判明したら以後送らないためのフラグ（disableUnsupportedBlockBinding 参照）。
   private effortClampWarned = false;
   private budgetDropWarned = false;
   private temperatureDropWarned = false;
@@ -252,6 +327,12 @@ export class AnthropicContentGenerator implements ContentGenerator {
   // streaming request. Same guards the OpenAI pipeline applies — the two
   // wires must not differ on whether a stalled stream is recoverable
   // (issue #9005 finding 4).
+  //
+  // 日本語
+  // ストリーム監視（watchdog）の調整値。（設定フィールド > 環境変数 > 既定値）の順で一度だけ解決するので、
+  // 環境変数の読み取りや不正値の警告はストリーミングリクエストごとではなくジェネレーターごとに 1 回になる。
+  // OpenAI のパイプラインと同じガードを適用している。停止したストリームが回復可能かどうかについて、
+  // 2 つの通信経路の挙動が異なってはならないため（issue #9005 の指摘 4）。
   private readonly streamIdleTimeoutMs: number;
   private readonly streamMaxLifetimeMs: number;
 
@@ -264,12 +345,20 @@ export class AnthropicContentGenerator implements ContentGenerator {
     // `x-app: cli`. Two locally-named booleans for the same thing would
     // obscure that coupling and tempt a future contributor to split one
     // half of the bundle without the other.
+    //
+    // 日本語
+    // 1 つの判定で、IdeaLab 系プロキシ互換の一式（`Authorization: Bearer` 認証、`claude-cli` の
+    // User-Agent、`x-app: cli`）をまとめて切り替える。同じ意味の真偽値を 2 つ別名で持つと、この結合関係が
+    // 見えにくくなり、将来の貢献者が一式の片方だけを分離したくなってしまう。
     const useProxyIdentity = !isAnthropicNativeBaseUrl(contentGeneratorConfig);
     const defaultHeaders = this.buildHeaders(useProxyIdentity);
     const baseURL = contentGeneratorConfig.baseUrl;
     // Configure fetch options for proxy support and timeout handling.
     // With proxy, dispatcher timeouts are disabled so SDK timeout controls the
     // request; without proxy, no custom dispatcher is installed.
+    // プロキシ対応とタイムアウト処理のために fetch のオプションを設定する。
+    // プロキシ使用時はディスパッチャー側のタイムアウトを無効にして SDK のタイムアウトに制御を任せる。
+    // プロキシ未使用時は独自のディスパッチャーを設定しない。
     const runtimeOptions = buildRuntimeFetchOptions(
       'anthropic',
       this.cliConfig.getProxy(),
@@ -280,6 +369,7 @@ export class AnthropicContentGenerator implements ContentGenerator {
       this.contentGeneratorConfig.customHeaders,
     );
     // SDK 0.36 ignores fetchOptions, so bind the dispatcher at the fetch boundary.
+    // SDK 0.36 は fetchOptions を無視するため、fetch 関数の境界でディスパッチャーを結び付ける。
     const fetchWithDispatcher: typeof globalThis.fetch = (input, init) =>
       sessionFetch(input, { ...init, ...runtimeOptions.fetchOptions });
     // IdeaLab-style Anthropic proxies expect `Authorization: Bearer <token>`
@@ -300,6 +390,22 @@ export class AnthropicContentGenerator implements ContentGenerator {
     // key as `X-Api-Key` to the IdeaLab proxy — leaking the credential to
     // a third-party endpoint. Explicit `null` suppresses the back-fill
     // and forces the intended auth path.
+    //
+    // 日本語
+    // IdeaLab 系の Anthropic プロキシは、SDK 既定の `x-api-key` ヘッダーではなく
+    // `Authorization: Bearer <token>` を期待する。そこで、Anthropic ネイティブ以外の baseURL を対象に
+    // するときだけ SDK の `authToken` パラメータ（ネイティブに `Authorization: Bearer` を送る）を使う。
+    // `api.anthropic.com` に直接つなぐユーザーは SDK 既定の `apiKey`（`x-api-key`）経路を維持し、
+    // Anthropic API 自体に対して壊れないようにする。
+    //
+    // 使わない側は省略せず `null` を渡す。SDK はデフォルト値付きの分割代入
+    // （`apiKey = readEnv('ANTHROPIC_API_KEY') ?? null`、`authToken` も同様）を行うが、分割代入の
+    // デフォルトは `undefined` のときにしか発動しない。フィールドを省略すると `ANTHROPIC_API_KEY` /
+    // `ANTHROPIC_AUTH_TOKEN` 環境変数で補完されてしまい、さらに SDK の認証解決は `authToken` より
+    // `apiKey` を優先する。そのため `ANTHROPIC_API_KEY=sk-ant-…` を export しているユーザー（同じシェルで
+    // Claude Code も使う人にはよくある）は、本物の Anthropic キーを `X-Api-Key` として IdeaLab プロキシへ
+    // 送ってしまい、第三者のエンドポイントに認証情報が漏れる。明示的な `null` でこの補完を抑止し、
+    // 意図した認証経路を強制する。
     this.client = new Anthropic({
       ...(useProxyIdentity
         ? { authToken: contentGeneratorConfig.apiKey, apiKey: null }
@@ -326,6 +432,10 @@ export class AnthropicContentGenerator implements ContentGenerator {
     );
   }
 
+  // 【補足】非ストリーミングで 1 回分の応答を生成する。
+  // singleAttempt（retryContext: AsyncLocalStorage で上位のリトライ層から渡される）が true なら、
+  // SDK 内部のリトライを無効化（maxRetries: 0）して上位層にリトライ制御を任せる。
+  // block_binding 未対応エラーなら、その機能を無効化して自分自身を再帰呼び出しで 1 回やり直す。
   async generateContent(
     request: GenerateContentParameters,
   ): Promise<GenerateContentResponse> {
@@ -336,6 +446,9 @@ export class AnthropicContentGenerator implements ContentGenerator {
     // generateContentStream: the Anthropic SDK leaks an abort listener onto
     // whatever signal it is handed, so keep that on a short-lived signal rather
     // than the caller's long-lived round signal.
+    // 呼び出し元のシグナルを、generateContentStream と同じ理由でリクエストごとの子シグナルで包む。
+    // Anthropic SDK は渡されたシグナルに abort リスナーを登録したまま外さない（リーク）ので、
+    // 呼び出し元の長寿命なラウンド用シグナルではなく、短命なシグナルにそれを付けさせる。
     const parentSignal = request.config?.abortSignal;
     const perRequestAc = parentSignal
       ? createChildAbortController(parentSignal)
@@ -367,6 +480,10 @@ export class AnthropicContentGenerator implements ContentGenerator {
     return this.converter.convertAnthropicResponseToLlm(response);
   }
 
+  // 【補足】ストリーミングで応答を生成する。戻り値は AsyncGenerator（for await...of で逐次チャンクを
+  // 受け取れる非同期イテレーター。Java の Iterator を非同期にしたようなもの）。
+  // 手順: リクエスト構築 → stream: true で送信 → 監視ガード（withStreamGuards）で包む →
+  // processStream で GenAI 形式に変換しながら yield する。
   async generateContentStream(
     request: GenerateContentParameters,
   ): Promise<AsyncGenerator<GenerateContentResponse>> {
@@ -387,6 +504,10 @@ export class AnthropicContentGenerator implements ContentGenerator {
     // { once: true } and never removes it) lands on a short-lived signal
     // instead of piling up on the caller's long-lived round signal. The
     // OpenAI pipeline wraps its stream the same way for the identical leak.
+    // 呼び出し元のシグナルをリクエストごとの子シグナルで包む。Anthropic SDK がリークさせる abort リスナー
+    // （core.mjs の fetchWithTimeout が { once: true } 無しで登録し、外さない）を、呼び出し元の長寿命な
+    // ラウンド用シグナルに積み上げず、短命なシグナルに付けさせるため。OpenAI のパイプラインも同じリークに
+    // 対して同様にストリームを包んでいる。
     const perRequestAc = createChildAbortController(
       request.config?.abortSignal,
     );
@@ -421,6 +542,14 @@ export class AnthropicContentGenerator implements ContentGenerator {
     // the idle timer forever while never completing (issue #8597), so it
     // aborts once `maxLifetimeMs` of accumulated upstream-wait has passed.
     // `<= 0` disables each guard. Issue #9005 finding 4.
+    //
+    // 日本語
+    // OpenAI のパイプラインと同じく、ストリームを 2 つのガードで包む（SDK の `timeout` は接続と最初の
+    // 応答までしか制限しない）。無通信監視（inactivity watchdog）は `idleMs` の間イベントが無ければ中断し、
+    // リトライ可能な ETIMEDOUT として表面化させる。寿命上限は watchdog では防げないケースをカバーする:
+    // 少しずつ流れ続けるストリーム（例: 中身の薄い `thinking_delta` フレームが延々と続く）はアイドル
+    // タイマーを永遠にリセットし続け、完了しない（issue #8597）。そこで上流待ちの累計が `maxLifetimeMs` に
+    // 達したら中断する。各ガードは `<= 0` で無効化される。issue #9005 の指摘 4。
     const idleMs = this.streamIdleTimeoutMs;
     const maxLifetimeMs = this.streamMaxLifetimeMs;
     const guardedStream =
@@ -434,6 +563,8 @@ export class AnthropicContentGenerator implements ContentGenerator {
           )
         : stream;
 
+    // 【補足】singleAttempt（上位層がリトライを管理）なら素のストリーム処理、そうでなければ
+    // 「空のストリームが返ってきたら非ストリーミングで再取得する」フォールバック付きの処理を使う。
     const redactedStream = this.redactStreamErrors(guardedStream);
     const inner = singleAttempt
       ? this.processStream(redactedStream, telemetryAttempt)
@@ -445,6 +576,9 @@ export class AnthropicContentGenerator implements ContentGenerator {
           // `perRequestAc` in its `finally` the moment the source drains — which
           // happens before the probe runs — so pass the caller's signal instead;
           // the probe derives its own short-lived child from it.
+          // 空ストリーム時のフォールバック確認には、元ストリームを読み切った後もまだ有効なシグナルが必要。
+          // 共有のストリームガードは元ストリームを読み切った瞬間に finally で `perRequestAc` を中断する
+          // （確認処理より前）ので、代わりに呼び出し元のシグナルを渡し、確認処理はそこから自前の短命な子を作る。
           request.config?.abortSignal,
           headers,
           telemetryAttempt,
@@ -452,6 +586,11 @@ export class AnthropicContentGenerator implements ContentGenerator {
     // Abort the child once the stream is fully drained or abandoned; this
     // releases the SDK request and detaches the child's listener from the
     // caller's signal.
+    // ストリームを読み切るか放棄された時点で子コントローラーを中断する。これにより SDK のリクエストが
+    // 解放され、子が呼び出し元のシグナルに付けたリスナーも外れる。
+    // 【補足】`async function*` は非同期ジェネレーター関数。`yield*` は別のジェネレーターの出力を
+    // そのまま委譲する。まだ 1 チャンクも返していない段階で block_binding 未対応エラーになった場合のみ、
+    // 機能を外して最初からやり直す（途中まで返した後の再試行は出力が重複するため行わない）。
     const disableUnsupportedBlockBinding = (error: unknown) =>
       this.disableUnsupportedBlockBinding(error, anthropicRequest);
     const retryWithoutBlockBinding = () => this.generateContentStream(request);
@@ -494,6 +633,14 @@ export class AnthropicContentGenerator implements ContentGenerator {
     // the per-request path owns that header, and copying it into
     // defaultHeaders would cause two physical headers on the wire (one
     // mixed-case, one lowercase) when the per-request override fires.
+    //
+    // 日本語
+    // ベータヘッダーは、リクエスト本文に実際に含まれる内容と一致させるため buildPerRequestHeaders で
+    // リクエストごとに計算する（#3788 のレビュー指摘を参照）。コンストラクタで設定するヘッダーは
+    // User-Agent、プロキシ専用の `x-app: cli`（useProxyIdentity が true のとき）、そしてユーザー指定の
+    // カスタムヘッダー（anthropic-beta は大文字小文字を問わず除く）。anthropic-beta はリクエストごとの
+    // 処理が管理しており、defaultHeaders にコピーするとリクエストごとの上書き時に物理的なヘッダーが
+    // 2 つ（大文字混じりと小文字）送られてしまう。
     const version = this.cliConfig.getCliVersion() || 'unknown';
     // For non-Anthropic-native baseURLs (IdeaLab-style proxies), present as
     // `claude-cli` + `x-app: cli` to satisfy proxy Team rules that restrict
@@ -502,6 +649,13 @@ export class AnthropicContentGenerator implements ContentGenerator {
     // CLI in Anthropic's logs/quotas, and we don't ship the proxy-specific
     // `x-app` header. Predicate is computed once at construction and shared
     // with the auth-mode decision so the bundle stays internally consistent.
+    //
+    // 日本語
+    // Anthropic ネイティブでない baseURL（IdeaLab 系プロキシ）に対しては、クライアントの識別で利用を
+    // 制限するプロキシの Team ルールを満たすため `claude-cli` + `x-app: cli` として名乗る。
+    // api.anthropic.com そのものに対しては正直な QwenCode の User-Agent を保ち、Anthropic のログや
+    // クォータで Claude CLI の利用と誤認されないようにし、プロキシ専用の `x-app` ヘッダーも送らない。
+    // この判定は構築時に一度だけ計算し、認証方式の判断と共有して一式の整合性を保つ。
     const userAgent = useProxyIdentity
       ? `claude-cli/${version} (external, cli)`
       : `QwenCode/${version} (${process.platform}; ${process.arch})`;
@@ -533,6 +687,16 @@ export class AnthropicContentGenerator implements ContentGenerator {
    * customHeaders escape hatch for unrelated beta features. The lookup is
    * case-insensitive — HTTP header names are case-insensitive by spec, so a
    * user-configured `Anthropic-Beta` or `ANTHROPIC-BETA` is honored too.
+   *
+   * 日本語
+   * リクエスト本文に実際に含まれるフィールドから `anthropic-beta` ヘッダーを計算する。コンストラクタ実行後に
+   * リクエストごとの `thinkingConfig.includeThoughts: false` 指定で `thinking` / `output_config` が
+   * 落とされた場合でも、ヘッダーと本文の整合性が保たれる。
+   *
+   * ユーザー指定の `customHeaders['anthropic-beta']` のフラグもマージ（重複除去）するので、無関係な
+   * ベータ機能のための既存の customHeaders による逃げ道がリクエストごとの上書きで消えない。
+   * 照合は大文字小文字を区別しない（HTTP ヘッダー名は仕様上大文字小文字を区別しないため、
+   * ユーザーが設定した `Anthropic-Beta` や `ANTHROPIC-BETA` も尊重する）。
    */
   private buildPerRequestHeaders(
     anthropicRequest: MessageCreateParamsWithThinking,
@@ -572,6 +736,18 @@ export class AnthropicContentGenerator implements ContentGenerator {
     //      dead weight.
     //   3. Anthropic-compatible proxies that disable cache stay clean —
     //      no body-side scope field means no beta either.
+    //
+    // 日本語
+    // `prompt-caching-scope-2026-01-05` ベータは、本文に `cache_control: { …, scope: 'global' }` が
+    // 実際に含まれるときだけ意味を持つ。コンバーターはそのエントリを、システムのテキストブロック
+    // （システムプロンプトを分割した場合は静的な前半部分のブロック）と、`useGlobalCacheScope` が true の
+    // ときの最後のツールエントリに出力する（`enableCacheControl !== false` かつ `forceGlobalCacheScope`
+    // が条件）。ここで条件を再計算するのではなく、組み立て済みの本文をそのフィールドについて走査することで:
+    //   1. ベータと本文側のフィールドが唯一の情報源を共有し、判定の評価と本文の出力の間で
+    //      両者がずれる余地がなくなる。
+    //   2. システムが空でツールも無い退化ケース（判定は true だが本文に scope を付ける場所が無い）で、
+    //      無意味なベータを送らずに済む。
+    //   3. キャッシュを無効化している Anthropic 互換プロキシでは、本文に scope が無いのでベータも付かない。
     if (this.hasGlobalCacheScopeOnWire(anthropicRequest)) {
       betas.push('prompt-caching-scope-2026-01-05');
     }
@@ -582,15 +758,26 @@ export class AnthropicContentGenerator implements ContentGenerator {
     // `ephemeral_1h_input_tokens` with and without it across every
     // currently-active model -- but omitting it risks a hard 400 on any
     // Anthropic-compatible backend that still enforces the beta gate.
+    //
+    // 日本語
+    // 本文に `ttl: '1h'` が含まれるときは念のため常に送る。Anthropic Messages API（Vertex AI 経由）での
+    // 実地検証では、このヘッダーに観測できる効果は無かった（現行のすべてのモデルで、ヘッダーの有無に
+    // かかわらず `ephemeral_1h_input_tokens` は同一）。ただし省略すると、まだベータの制限を課している
+    // Anthropic 互換バックエンドで 400 エラーになる危険がある。
     if (this.hasExtendedCacheTtlOnWire(anthropicRequest)) {
       betas.push('extended-cache-ttl-2025-04-11');
     }
 
+    // 【補足】Set で重複を除き、カンマ区切りの 1 ヘッダーにまとめる。ベータが無ければヘッダー自体を付けない。
     if (betas.length === 0) return undefined;
     const unique = Array.from(new Set(betas));
     return { 'anthropic-beta': unique.join(',') };
   }
 
+  // 【補足】エラーが「互換エンドポイントが thinking.block_binding フィールドを知らない」ことによる
+  // 400 かを判定し、そうなら blockBindingUnsupported を立てて true を返す（呼び出し側はやり直す）。
+  // 対象は adaptive thinking で block_binding を送った非ネイティブ endpoint のみ。メッセージに
+  // block_binding と「未知のフィールド」系の文言が両方含まれる場合に限定して誤判定を防いでいる。
   private disableUnsupportedBlockBinding(
     error: unknown,
     request: MessageCreateParamsWithThinking,
@@ -655,6 +842,29 @@ export class AnthropicContentGenerator implements ContentGenerator {
    * and the body field always agree even in degenerate cases (e.g.
    * empty-system + no-tools request — predicate true, body has nothing
    * to attach scope to, beta correctly suppressed).
+   *
+   * 日本語
+   * このリクエストで `cache_control` エントリに本文側の `scope: 'global'` フィールドを「付ける」かどうか。
+   * `enableCacheControl !== false` かつ、明示的な `forceGlobalCacheScope: true` のオプトインが必要。
+   *
+   * グローバルスコープは、Anthropic ネイティブを含むすべての baseURL でオプトイン方式（issue #15039）。
+   * API は、手前のすべてのブロックもグローバルスコープでない限りグローバルなブレークポイントを拒否するが、
+   * このコンバーターがツール一覧に使えるブレークポイントは 1 つだけ（Anthropic は 1 リクエストあたり
+   * キャッシュのブレークポイントを 4 つまでに制限しており、実際のセッションが送る数十個のツールすべてに
+   * 印を付けることはできない）。そのためツールが 2 つ以上あると、混在した形がすべてのセッションの最初の
+   * プロンプトで 400 になり、セッションをまたぐキャッシュが無い状態より悪い。セッションスコープの
+   * ブレークポイントは引き続き機能し、セッション内ではツールとシステムの前半部分をキャッシュできる。
+   * `forceGlobalCacheScope` は、検証の挙動が異なるバックエンド向けの逃げ道として残している（issue #6642）。
+   *
+   * リクエストごとに計算する: qwen-oauth 経路では `Config.handleModelChange()` が `enableCacheControl` を
+   * その場で更新する（ContentGenerator を作り直さない）。qwen-oauth 以外のプロバイダーはジェネレーターの
+   * 再生成で更新され、`baseUrl` は構築時に新しく取り込まれる（変更されない）。両フィールドを毎回読むのが
+   * 正しい防御で、コストも小さく、ホット更新の対象が将来増えても古いキャッシュによる驚きを避けられる。
+   *
+   * 対応する `prompt-caching-scope-2026-01-05` ベータヘッダーはこの判定に直接は連動しない。代わりに
+   * `buildPerRequestHeaders` が `hasGlobalCacheScopeOnWire` で組み立て済みの本文を走査するので、
+   * 退化ケース（例: システムが空でツールも無い — 判定は true だが scope を付ける場所が無く、ベータは
+   * 正しく抑止される）でもベータと本文のフィールドが常に一致する。
    */
   private useGlobalCacheScope(): boolean {
     if (this.contentGeneratorConfig.enableCacheControl === false) {
@@ -671,6 +881,13 @@ export class AnthropicContentGenerator implements ContentGenerator {
    * Used to gate the `prompt-caching-scope-2026-01-05` beta header so it
    * never ships without a matching body field, and conversely so the
    * field never ships without the beta declaring it.
+   *
+   * 日本語
+   * 組み立て済みのリクエスト本文に `cache_control: { …, scope: 'global' }` のエントリがあるか。
+   * システムブロック（TextBlockParam[] の場合）とツール配列を走査する。コンバーターがスコープ付きの
+   * キャッシュ制御を付けるのはこの 2 か所だけ。`prompt-caching-scope-2026-01-05` ベータヘッダーの
+   * 判定に使い、対応する本文フィールド無しでベータを送ること、逆にベータの宣言無しでフィールドを
+   * 送ることの両方を防ぐ。
    */
   private hasGlobalCacheScopeOnWire(
     req: MessageCreateParamsWithThinking,
@@ -708,6 +925,16 @@ export class AnthropicContentGenerator implements ContentGenerator {
    * backend, so it is sent whenever the body actually requests the 1h
    * tier -- same single-source-of-truth pattern as
    * {@link hasGlobalCacheScopeOnWire}.
+   *
+   * 日本語
+   * 組み立て済みのリクエスト本文に `cache_control: { ..., ttl: '1h' }` のエントリがあるか。
+   * システムブロック、ツール配列、メッセージのコンテンツブロックを走査する（コンバーターが
+   * `cache_control` を付ける全箇所: システムテキスト、最後のツール、末尾のユーザーメッセージ）。
+   * `extended-cache-ttl-2025-04-11` ベータヘッダーを念のため付けるかの判定に使う。実地検証では、
+   * このプロキシ/Vertex バックエンドでヘッダーの観測可能な効果は無かった（有無で
+   * `ephemeral_1h_input_tokens` は同一）が、すべての Anthropic 互換バックエンドで必須でないとは
+   * 言い切れないため、本文が実際に 1 時間の段階を要求するときは常に送る。
+   * {@link hasGlobalCacheScopeOnWire} と同じ「唯一の情報源」パターン。
    */
   private hasExtendedCacheTtlOnWire(
     req: MessageCreateParamsWithThinking,
@@ -745,6 +972,11 @@ export class AnthropicContentGenerator implements ContentGenerator {
    * `anthropic-beta` and yield the comma-separated flags from each. Multiple
    * matching entries are concatenated; later ones may produce duplicates
    * which the caller dedupes.
+   *
+   * 日本語
+   * キーが（大文字小文字を区別せず）`anthropic-beta` である customHeaders のエントリをすべて読み、
+   * それぞれのカンマ区切りのフラグを返す。一致するエントリが複数あれば連結する。後のエントリで
+   * 重複が生じうるが、それは呼び出し側で除去する。
    */
   private collectCustomBetaFlags(): string[] {
     const customHeaders = this.contentGeneratorConfig.customHeaders;
@@ -762,6 +994,12 @@ export class AnthropicContentGenerator implements ContentGenerator {
     return flags;
   }
 
+  // 【補足】GenAI 形式のリクエストを Anthropic Messages API のリクエスト本文に変換する中核処理。
+  // 大まかな手順:
+  //   1. サンプリングパラメータ（max_tokens / temperature 等）と effort / thinking / output_config を決める
+  //   2. プロバイダー判定（DeepSeek / ネイティブ Anthropic / プロキシ経由の Claude）に応じて、
+  //      履歴中の thinking ブロックの扱い（注入・除去・テキスト化・署名補完）を決める
+  //   3. converter で system / messages / tools を変換し、1 つのリクエストオブジェクトにまとめる
   private async buildRequest(
     request: GenerateContentParameters,
   ): Promise<MessageCreateParamsWithThinking> {
@@ -770,6 +1008,9 @@ export class AnthropicContentGenerator implements ContentGenerator {
     // 'max' to 'high' for stricter Anthropic backends and logs the
     // downgrade once). Both the thinking budget ladder and output_config
     // consume the result so the wire shape stays internally consistent.
+    // reasoning.effort をリクエストごとに 1 回正規化する（DeepSeek 専用の 'max' を、より厳格な Anthropic
+    // バックエンド向けに 'high' へ丸め、その段階下げを 1 回だけログに出す）。thinking の予算段階と
+    // output_config の両方がこの結果を使うので、送信する形が内部で矛盾しない。
     const effectiveEffort = this.resolveEffectiveEffort(request);
     let thinking = this.buildThinkingConfig(request, effectiveEffort);
     const outputConfig = this.buildOutputConfig(request, effectiveEffort);
@@ -777,6 +1018,11 @@ export class AnthropicContentGenerator implements ContentGenerator {
     // Compute per-request: `Config.setModel()` mutates contentGeneratorConfig
     // in place, so a constructor-time cache could go stale on a runtime
     // model switch. The detector is cheap (URL parse + string compare).
+    // リクエストごとに計算する。`Config.setModel()` は contentGeneratorConfig をその場で書き換えるため、
+    // 構築時にキャッシュすると実行中のモデル切り替えで古くなりうる。判定は軽い（URL 解析と文字列比較）。
+    // 【補足】'anthropic-manual' プロファイルでは budget_tokens を max_tokens - 1 以下に抑え、
+    // 1024 未満になるなら thinking 自体を外す。thinking 有効時は temperature を 1 に固定する
+    // （Anthropic は extended thinking 時に temperature 1 以外を受け付けないため）。
     const profile = this.getReasoningCapabilities()?.profile;
     if (profile === 'anthropic-manual' && thinking?.type === 'enabled') {
       const budget = Math.min(thinking.budget_tokens, sampling.max_tokens - 1);
@@ -802,11 +1048,22 @@ export class AnthropicContentGenerator implements ContentGenerator {
     //                    against a session whose history already contains
     //                    `thought: true` parts (suggestionGenerator /
     //                    ArenaManager / forkedAgent).
+    //
+    // 日本語
+    // DeepSeek では、HTTP 400 を避けるため、コンバーターは履歴をトップレベルの `thinking` パラメータと
+    // 整合させる必要がある:
+    //   - thinking 有効 → thinking が欠けている tool_use ターンに空の thinking を注入する（issue #3786 の原因）
+    //   - thinking 無効 → アシスタント履歴に既にある thinking ブロックを取り除き、`thinking` 設定の無い
+    //                    リクエストに余計な thinking ブロックが混ざらないようにする。履歴に既に
+    //                    `thought: true` の Part を含むセッションに対して `includeThoughts: false` を渡す
+    //                    コード経路（suggestionGenerator / ArenaManager / forkedAgent）で重要になる。
     const deepseekThinkingOn = isDeepSeek && !!thinking;
     const stripAssistantThinking = isDeepSeek && !thinking;
     // Proxy-hosted Claude: a non-DeepSeek backend on a non-native base URL.
     // Its wire shape is Anthropic's, while its history may carry thinking
     // blocks recorded by another provider without a signature.
+    // プロキシ経由の Claude: ネイティブでない baseURL 上の、DeepSeek 以外のバックエンド。送信形式は
+    // Anthropic のものだが、履歴には別プロバイダーが記録した署名なしの thinking ブロックが含まれうる。
     const isNativeAnthropic = isAnthropicNativeBaseUrl(
       this.contentGeneratorConfig,
     );
@@ -817,6 +1074,8 @@ export class AnthropicContentGenerator implements ContentGenerator {
       this.modelSupportsAdaptiveThinking(true);
     // Native signature requirements apply to replayed history even when the
     // current request disables thinking or uses a non-adaptive model.
+    // ネイティブの署名要件は、今回のリクエストで thinking を無効にしていても、adaptive 非対応モデルでも、
+    // 再送する履歴に対して適用される。
     const dropUnsignedAssistantThinking =
       (!isDeepSeek && isNativeAnthropic) || demoteForeignThoughtToText;
     // Strict Anthropic-compatible proxies (verified against SGLang v0.5.19,
@@ -835,6 +1094,18 @@ export class AnthropicContentGenerator implements ContentGenerator {
     // what a custom SGLang model id needs. Native requests use the separate
     // unsigned-thinking cleanup.
     // https://github.com/QwenLM/qwen-code/issues/11772
+    //
+    // 日本語
+    // 厳格な Anthropic 互換プロキシ（SGLang v0.5.19 で確認、#11772。llama.cpp/vLLM も同様と思われるが未検証）は、
+    // `signature` フィールド自体が無い `thinking` ブロックを拒否する（HTTP 400。例: SGLang の
+    // `thinking.signature`）が、空の署名は受け付ける。補修対象のブロックは送信リクエストではなく履歴から
+    // 来るので、意図的に `thinking` の有無を条件にしていない。#11772 の利用者（自動メモリ抽出、
+    // プロンプト候補、スキルレビュー）は `includeThoughts: false` でフォークしても署名なしブロックを再送する。
+    // 4.6 以降の adaptive モデルは対象外: その領域は `dropUnsignedAssistantThinking` が担当する（空文字列は
+    // ネイティブ API の不透明な署名の代わりにならない）。2 つの処理は互いに重ならないようにし、4.6 以降の
+    // 送信形式が決して変わらないようにする必要がある。不明・バージョン無しのモデル ID は非 adaptive として
+    // 解析され、補完の対象に残る — これはまさに独自の SGLang モデル ID に必要な挙動。ネイティブへの
+    // リクエストは別の「署名なし thinking の除去」処理を使う。
     const fillUnsignedThinkingSignature =
       isProxyHostedClaude && !this.modelSupportsAdaptiveThinking(true);
     // Opus/Sonnet 4.6+ and every 5.x family reject a request whose final
@@ -843,6 +1114,12 @@ export class AnthropicContentGenerator implements ContentGenerator {
     // model-generation behavior change, identical on the native API,
     // Vertex AI, and Bedrock, so (unlike the signature workaround above)
     // this is NOT gated on baseURL.
+    //
+    // 日本語
+    // Opus/Sonnet 4.6 以降とすべての 5.x ファミリーは、最後のメッセージが role 'assistant'
+    // （「アシスタントメッセージの先行入力（prefill）」）のリクエストを 400 で拒否する。Anthropic 自身の
+    // 移行ガイドによればこれはモデル世代による挙動変更で、ネイティブ API・Vertex AI・Bedrock で同一なので、
+    // （上の署名の回避策と違い）baseURL では条件分けしない。
     const stripTrailingAssistantPrefill =
       this.modelSupportsAdaptiveThinking(true);
 
@@ -862,6 +1139,18 @@ export class AnthropicContentGenerator implements ContentGenerator {
     // sample — `buildPerRequestHeaders` instead scans the assembled body
     // via `hasGlobalCacheScopeOnWire` so beta and body field share a
     // single source of truth.
+    //
+    // 日本語
+    // 現在のキャッシュ制御フラグをリクエストごとに 1 回取得し、コンバーターへ渡す（本文側の `cache_control`）。
+    // そうしないと、qwen-oauth 経路では `Config.handleModelChange()` が ContentGenerator を作り直さずに
+    // `enableCacheControl` をその場で更新するため、コンバーターが構築時に受け取った値と現在値がずれてしまう。
+    // （qwen-oauth 以外のプロバイダーはジェネレーター再生成で更新されるため、`baseUrl` は構築時に新しく
+    // 取り込まれ、セッション途中で変わらない。両フィールドを毎回読む防御的な実装で両方の経路をカバーする。）
+    // `useGlobalCacheScope` は `enableCacheControl` を前提とし（キャッシュが有効かつ `forceGlobalCacheScope`
+    // 指定時のみ true）、本文の `cache_control` エントリに `scope: 'global'` を付けるかを決める。
+    // 対応する `prompt-caching-scope-2026-01-05` ベータはこの取得値を経由しない。代わりに
+    // `buildPerRequestHeaders` が `hasGlobalCacheScopeOnWire` で組み立て済み本文を走査するので、
+    // ベータと本文のフィールドが唯一の情報源を共有する。
     const enableCacheControl =
       this.contentGeneratorConfig.enableCacheControl !== false;
     const useGlobalCacheScope = this.useGlobalCacheScope();
@@ -878,6 +1167,10 @@ export class AnthropicContentGenerator implements ContentGenerator {
         // adaptive models drop unsigned blocks, since an empty string
         // cannot stand in for the native API's opaque signature. The two
         // quadrants are disjoint by construction.
+        // DeepSeek 向けの正規化と注入は常にセットで行う。プロキシ経由の Claude は 2 通りに分かれる:
+        // 4.6 未満のモデルは `signature: ''` を補う（厳格な serde はキーの存在だけを要求する）一方、
+        // 4.6 以降の adaptive モデルは署名なしブロックを削除する（空文字列はネイティブ API の不透明な
+        // 署名の代わりにならないため）。2 つの領域は構造上重ならない。
         normalizeAssistantThinkingSignature: deepseekThinkingOn,
         injectThinkingOnToolUseTurns: deepseekThinkingOn,
         dropUnsignedAssistantThinking,
@@ -890,6 +1183,9 @@ export class AnthropicContentGenerator implements ContentGenerator {
         // in it; adaptive thinking relaxes this. Applied to every such turn
         // in history, not just the latest -- see
         // ensureLeadingAssistantThinking's doc in the converter.
+        // 手動（非 adaptive）の extended thinking では、tool_use が残っているアシスタントターンは
+        // thinking ブロックで始まる必要がある（adaptive thinking ではこの制約が緩い）。最新のターンだけで
+        // なく履歴中の該当ターンすべてに適用する — コンバーターの ensureLeadingAssistantThinking の説明を参照。
         ensureLeadingAssistantThinking: thinking?.type === 'enabled',
         enableCacheControl,
         useGlobalCacheScope,
@@ -900,6 +1196,10 @@ export class AnthropicContentGenerator implements ContentGenerator {
         // (memory refresh, model change), and the converter fails open to
         // the single-block layout when the request's system text doesn't
         // start with it (subagent prompts, stale prefix).
+        // リクエストごとに読む（構築時に固定しない）。クライアントはシステムプロンプトを再構築する
+        // たび（メモリ更新、モデル変更）に前半部分を記録し直す。リクエストのシステムテキストがそれで
+        // 始まらない場合（サブエージェントのプロンプト、古い前半部分）、コンバーターは安全側に倒して
+        // 単一ブロックの構成にする。
         staticSystemPrefix: this.cliConfig.getStaticSystemPrefix(),
       },
     );
@@ -924,6 +1224,16 @@ export class AnthropicContentGenerator implements ContentGenerator {
     // "tool" with a 400, so those ids fall back to auto plus an explicit
     // instruction. Callers already read either the tool arguments or JSON
     // text (BaseLlmClient.generateJson).
+    //
+    // 日本語
+    // Gemini 形式の toolConfig.functionCallingConfig.mode を Anthropic の tool_choice に対応付ける。
+    // これが無いと API は既定で tool_choice=auto となり、モデルが正当にツール呼び出しを省略しうる。
+    // これは、モデルが必ずツール呼び出しを出力しなければならない構造化された副問い合わせ（例: AUTO モードの
+    // 分類器の respond_in_schema）で問題になる。adaptive thinking のモデル（Claude 4.6 以降）は tool_use の
+    // 前にサーバー主導の thinking で出力予算を消費するため問題が悪化し、tool_choice の強制が不可欠になる。
+    // Opus 5.5、Sonnet 5.5、Fable 5.1、Mythos 5.1 は type "any" と "tool" を 400 で拒否するので、
+    // それらの ID では auto に明示的な指示文を加える形にフォールバックする。呼び出し側は既に、ツール引数と
+    // JSON テキストのどちらからでも読み取れる（BaseLlmClient.generateJson）。
     const toolChoice = this.resolveToolChoice(request, tools);
     if (
       toolChoice?.type === 'auto' &&
@@ -947,6 +1257,10 @@ export class AnthropicContentGenerator implements ContentGenerator {
         (modelVersion.family === 'fable' && modelVersion.minor >= 1))
     ) {
       // https://platform.claude.com/docs/en/build-with-claude/preserved-thinking
+      // （上記ドキュメント参照: 保持された thinking の扱い）
+      // 【補足】Opus 5.5+ / Fable 5.1+ の adaptive thinking では block_binding を付け、履歴の前半部分が
+      // 一致しない thinking ブロックはサーバー側で破棄（drop_block）させる。未対応と判明した
+      // エンドポイント（blockBindingUnsupported）には送らない。
       thinking = {
         ...thinking,
         block_binding: { prefix_mismatch_behavior: 'drop_block' },
@@ -965,6 +1279,10 @@ export class AnthropicContentGenerator implements ContentGenerator {
     };
   }
 
+  // 【補足】max_tokens / temperature / top_p / top_k を決める。
+  // 各パラメータは「設定ファイルの samplingParams」が「リクエスト側の値」より優先される（getParam）。
+  // max_tokens の決定順: ユーザー指定（設定とリクエストの小さい方）→ 環境変数 QWEN_CODE_MAX_OUTPUT_TOKENS
+  // → モデル既定の上限。既知モデルならモデルの出力上限でさらに頭打ちにする。
   private buildSamplingParameters(request: GenerateContentParameters): {
     max_tokens: number;
     temperature?: number;
@@ -990,6 +1308,9 @@ export class AnthropicContentGenerator implements ContentGenerator {
     // window clamp: when the request also carries a (clamped)
     // maxOutputTokens, the smaller of the two goes on the wire so
     // `prompt + max_tokens ≤ window` holds for samplingParams users too.
+    // OpenAI 系プロバイダーと同じ出力トークン上限ロジックを適用する。設定レベルの max_tokens は上限であり、
+    // コンテキストウィンドウによる丸めの免除ではない。リクエストにも（丸め済みの）maxOutputTokens がある場合は
+    // 小さい方を送ることで、samplingParams を使うユーザーでも `prompt + max_tokens ≤ window` が成り立つ。
     const configMaxTokens = configSamplingParams?.max_tokens as
       | number
       | undefined
@@ -1011,6 +1332,7 @@ export class AnthropicContentGenerator implements ContentGenerator {
     } else {
       // No explicit user config — check env var, then use the model limit
       // clipped to the flat output ceiling.
+      // ユーザーの明示設定が無い場合: 環境変数を確認し、無ければ一律の出力上限で頭打ちにしたモデル上限を使う。
       const envMaxTokens = parsePositiveIntegerEnvValue(
         process.env['QWEN_CODE_MAX_OUTPUT_TOKENS'],
       );
@@ -1026,6 +1348,8 @@ export class AnthropicContentGenerator implements ContentGenerator {
     // Claude 4.8+ deprecated temperature — the server rejects it with a 400.
     // Omit the parameter entirely for those models; older models keep the
     // default of 1 (Anthropic's documented neutral value).
+    // Claude 4.8 以降は temperature が非推奨となり、サーバーは 400 で拒否する。該当モデルではパラメータ自体を
+    // 省略し、それより古いモデルは既定値 1（Anthropic がドキュメントで示す中立値）を維持する。
     const temperatureDropped = this.modelRejectsTemperature();
     if (temperatureDropped && !this.temperatureDropWarned) {
       const userTemp = getParam<number>('temperature', 'temperature');
@@ -1064,6 +1388,21 @@ export class AnthropicContentGenerator implements ContentGenerator {
    * The downgrade warning fires once per generator lifetime via the
    * `effortClampWarned` latch — repeating on every request just spams
    * the log without giving users new information.
+   *
+   * 日本語
+   * このリクエストで thinking の予算段階と output_config の両方が使う effort 値を計算する。推論が無効、
+   * またはユーザーが effort を指定していない場合は undefined を返す。解決後の baseURL が DeepSeek の
+   * ホスト名で「ない」場合、DeepSeek 専用の 'max' 段階を 'high' に丸める（本物の Anthropic は low/medium/high
+   * しか受け付けず、'max' だと 400 になる）。意図的にホスト名だけの判定を使っている。より広い
+   * `isDeepSeekAnthropicProvider` のモデル名フォールバックは thinking ブロック注入の回避策
+   * （sglang/vllm 自前運用のカバー）のためのもので、ここでそれを信用すると、本物の api.anthropic.com 上で
+   * 動く例えば "deepseek-clone" という名前のモデルが丸めをすり抜けてしまう。
+   *
+   * 段階下げの警告は `effortClampWarned` ラッチにより、ジェネレーターの生存期間中 1 回だけ出す。
+   * リクエストごとに繰り返してもユーザーに新しい情報を与えずログを埋めるだけなので。
+   * 【補足】【注意: 実装との差異】上の説明は「'max' を 'high' に丸める」とあるが、現在の実装では
+   * 本物の Anthropic に対しては anthropicSupportedEffortTiers によるモデル別の丸め（xhigh/max を
+   * 対応モデルでは許可）を行い、DeepSeek ホストでは medium/xhigh を high に寄せる対応付けを行っている。
    */
   private resolveEffectiveEffort(
     request: GenerateContentParameters,
@@ -1089,6 +1428,10 @@ export class AnthropicContentGenerator implements ContentGenerator {
       // the debug log names the tier that actually runs; warn once when the
       // requested tier is remapped — mirroring the real-Anthropic clamp path
       // below.
+      // DeepSeek の Anthropic 互換 output_config.effort は low・high・max で動作し、medium と xhigh は
+      // high にまとめられる。クライアント側でも同じ対応付けを行い、デバッグログに実際に動作する段階の
+      // 名前が出るようにする。要求した段階が付け替えられたら 1 回だけ警告する（下の本物の Anthropic
+      // 向けの丸め処理と同じ方針）。
       const mapped: ReasoningEffort =
         effort === 'low' || effort === 'max' ? effort : 'high';
       if (mapped !== effort && !this.effortClampWarned) {
@@ -1104,6 +1447,9 @@ export class AnthropicContentGenerator implements ContentGenerator {
     // accepts. Opus 4.7/4.8 and the 5.x families take xhigh/max natively;
     // older models (Opus 4.6 / Sonnet 4.6 lack xhigh, Opus 4.5 lacks both)
     // clamp so we never 400 on an unsupported enum.
+    // 本物の Anthropic: 要求された段階を、このモデルが実際に受け付ける範囲に丸める。Opus 4.7/4.8 と 5.x
+    // ファミリーは xhigh/max をそのまま受け付ける。古いモデル（Opus 4.6 / Sonnet 4.6 は xhigh 非対応、
+    // Opus 4.5 は両方非対応）は丸めて、未対応の列挙値で 400 にならないようにする。
     const supported = anthropicSupportedEffortTiers(
       this.contentGeneratorConfig.model ?? '',
     );
@@ -1119,6 +1465,9 @@ export class AnthropicContentGenerator implements ContentGenerator {
     return clamped;
   }
 
+  // 【補足】設定（reasoning-overrides.ts）から、現在のモデルの推論能力プロファイル
+  // （'anthropic-adaptive' / 'anthropic-manual' / 'deepseek-anthropic' など）を解決する。
+  // プロファイルが明示されていれば、モデル名からのバージョン推定より優先される。
   private getReasoningCapabilities() {
     return resolveReasoningForModel(
       this.cliConfig,
@@ -1133,6 +1482,14 @@ export class AnthropicContentGenerator implements ContentGenerator {
    * `anthropicSupportedEffortTiers` so the family list and the date-suffix guard
    * stay in lockstep — a model parsed for effort gating is parsed identically
    * here for the thinking shape.
+   *
+   * 日本語
+   * 現在のモデルが adaptive thinking（type: 'adaptive'）に対応しているかを確認する。Claude 4.6 以降は
+   * adaptive thinking が必要で、それより古いモデルは予算ベースの設定を使う。`anthropicSupportedEffortTiers` と
+   * `parseClaudeModelVersion` を共有することで、ファミリー一覧と日付接尾辞のガードが足並みを揃え、effort の
+   * 判定で解析されたモデルは thinking の形の判定でも同じように解析される。
+   * 【補足】history 引数: true のときは「履歴の扱い」の判定用で、プロファイルが adaptive 以外に明示されて
+   * いてもモデル名のバージョンで判定を続ける。false（既定）ではプロファイル明示時はそれに従う。
    */
   private modelSupportsAdaptiveThinking(history = false): boolean {
     const profile = this.getReasoningCapabilities()?.profile;
@@ -1157,6 +1514,14 @@ export class AnthropicContentGenerator implements ContentGenerator {
    * 4.6), and unknown/unversioned ids keep the manual escape hatch, so both
    * return false. Shares `parseClaudeModelVersion` with the effort/adaptive
    * gates so the version rules can't drift.
+   *
+   * 日本語
+   * モデルが手動形式 `thinking: { type: 'enabled', budget_tokens: N }` を 400 で拒否するかどうか。
+   * Opus 4.7 以降とすべての 5.x ファミリー（Fable 5、Mythos 5、Sonnet 5 など）は手動の extended thinking を
+   * 廃止して adaptive thinking に移行したため、budget-tokens 形式のリクエストはエラーになる。これらのモデルは
+   * 代わりに `{ type: 'adaptive' }` と `output_config.effort` を使う必要がある。Opus 4.5/4.6 と Sonnet 4.6 は
+   * まだ `budget_tokens` を受け付け（4.6 では非推奨）、不明・バージョン無しの ID は手動の逃げ道を残すため、
+   * どちらも false を返す。effort/adaptive の判定と `parseClaudeModelVersion` を共有し、バージョン規則がずれない。
    */
   private modelRejectsManualThinking(): boolean {
     const profile = this.getReasoningCapabilities()?.profile;
@@ -1176,6 +1541,12 @@ export class AnthropicContentGenerator implements ContentGenerator {
    * `"temperature is deprecated for this model."` when the parameter is sent.
    * Older models (4.7 and below) and unknown/unversioned ids still accept it,
    * so both return false.
+   *
+   * 日本語
+   * モデルが `temperature` サンプリングパラメータを 400 で拒否するかどうか。Claude Opus 4.8 以降は
+   * temperature が非推奨で、サーバーがサンプリングの決定性を内部で制御し、パラメータが送られると
+   * `"temperature is deprecated for this model."` と応答する。古いモデル（4.7 以下）と不明・バージョン無しの
+   * ID はまだ受け付けるので、どちらも false を返す。
    */
   private modelRejectsTemperature(): boolean {
     const parsed = parseClaudeModelVersion(
@@ -1186,6 +1557,12 @@ export class AnthropicContentGenerator implements ContentGenerator {
     return major > 4 || (major === 4 && minor >= 8);
   }
 
+  // 【補足】リクエストに付ける `thinking` パラメータを決める。
+  //   - includeThoughts: false または推論無効 → undefined（thinking を送らない）
+  //   - 明示的な budget_tokens がある → 手動形式（ただし手動非対応モデルでは捨てて adaptive に）
+  //   - adaptive 対応モデル → { type: 'adaptive', display: 'summarized' }
+  //   - それ以外 → effort から予算段階を決めた手動形式
+  // リクエスト側の thinkingBudget（requestBudgetCap）があれば、予算をそれ以下に抑える。
   private buildThinkingConfig(
     request: GenerateContentParameters,
     effectiveEffort: ReasoningEffort | undefined,
@@ -1224,6 +1601,18 @@ export class AnthropicContentGenerator implements ContentGenerator {
     // Checked before the adaptive-thinking branch so an explicit budget isn't
     // silently dropped on models that DO still honor it — adaptive omits
     // `budget_tokens` entirely, which would discard the user override.
+    //
+    // 日本語
+    // 明示的な budget_tokens は effort の段階からの逃げ道で、effort のラベルで丸め直さずユーザーの要求を尊重する。
+    // 呼び出し側が小さい maxOutputTokens を設定する際、リクエストごとにより小さい thinkingBudget を渡すことも
+    // できる。Anthropic は budget_tokens < max_tokens を要求するので、このリクエスト単位の上限によって
+    // 範囲を絞った副問い合わせを有効に保てる。これは手動形式 `{ type: 'enabled', budget_tokens }` をまだ受け付ける
+    // モデル（Opus 4.5/4.6、Sonnet 4.6、古い 4.x、不明・バージョン無しの ID）にだけ適用される。Opus 4.7 以降と
+    // すべての 5.x ファミリーは手動 thinking を 400 で拒否し adaptive thinking を必須とするので、それらのモデルでは
+    // 予算を捨て、代わりに `output_config.effort` が thinking の深さを決める（上記 URL 参照）。
+    //
+    // adaptive thinking の分岐より先に判定するのは、予算をまだ尊重するモデルで明示的な予算が黙って捨てられない
+    // ようにするため。adaptive は `budget_tokens` を丸ごと省略するので、ユーザーの上書きが失われてしまう。
     if (
       reasoning?.budget_tokens !== undefined &&
       !this.modelRejectsManualThinking()
@@ -1238,6 +1627,9 @@ export class AnthropicContentGenerator implements ContentGenerator {
     // explicit budget_tokens in favor of adaptive thinking + output_config.
     // effort. Every other clamp in this PR leaves a one-time trace; mirror that
     // here so the dropped user override isn't silently invisible.
+    // 手動 thinking を拒否するモデル（Opus 4.7 以降、すべての 5.x）は、明示的な budget_tokens を捨てて
+    // adaptive thinking + output_config.effort を使う。この PR の他の丸め処理はすべて 1 回だけ痕跡（警告）を
+    // 残すので、ここでも同様にし、捨てられたユーザーの上書きが黙って見えなくならないようにする。
     if (
       reasoning?.budget_tokens !== undefined &&
       this.modelRejectsManualThinking() &&

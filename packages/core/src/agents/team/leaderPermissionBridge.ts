@@ -34,10 +34,20 @@ import type {
   ToolConfirmationPayload,
 } from '../../tools/tools.js';
 
+// 【補足】このファイルの役割: エージェントチーム（Team）機能で、メンバー（teammate）のツール実行承認要求を
+// リーダー側 UI へ橋渡しするモジュールスコープのシングルトン（Java の static フィールド＋static メソッドに相当）。
+// 主な利用元:
+// - packages/core/src/agents/team/TeamManager.ts（TOOL_WAITING_APPROVAL を受けて wrapConfirmWithBadge() → forwardApproval()。
+//   false が返ったら emitTeammateApprovalRequest() でチームイベントとしてホストへ回す）
+// - packages/core/src/tools/team-delete.ts（チーム削除時に unregisterLeader()）
+// 【注意: 実装との差異】冒頭の説明では「チーム作成時に registerLeader() で登録する」とあるが、
+// 本番コード内に registerLeader() の呼び出し箇所は見当たらない（テストのみ）。そのため現状は
+// forwardApproval() が常に false を返し、チームイベント経由の経路が使われると考えられる。
+
 // ─── Types ───────────────────────────────────────────────────
 //
 // 日本語
-// 型定義
+// ─── 型の定義（タイプ） ───
 
 /**
  * Approval request forwarded from a teammate to the leader's UI.
@@ -77,12 +87,14 @@ export interface LeaderApprovalCallbacks {
 // 日本語
 // シングルトンの状態
 
+// 【補足】ES モジュールはプロセス内で 1 度だけ評価されるため、このモジュール変数はプロセス全体で 1 つ。
+// 登録できるリーダーは同時に 1 人だけで、再登録すると上書きされる。
 let leaderCallbacks: LeaderApprovalCallbacks | null = null;
 
 // ─── Public API ──────────────────────────────────────────────
 //
 // 日本語
-// 公開 API
+// 公開 API（パブリックな関数群）
 
 /**
  * Register the leader's approval callbacks.
@@ -169,6 +181,10 @@ export function wrapConfirmWithBadge(
   ) => Promise<void>,
   _teammateColor?: string,
 ): ToolCallConfirmationDetails {
+  // 【補足】スプレッド構文 `...original` で元の確認情報を浅くコピーし、title の先頭に「[メンバー名]」を付け、
+  // onConfirm を respond に委譲する関数に差し替える。`Omit<T, 'onConfirm'>` は T から onConfirm を除いた型。
+  // _teammateColor は現状未使用（先頭の _ は「意図的に未使用」の慣習）。
+  // 最後の `as ToolCallConfirmationDetails` は、ユニオン型の各バリアントに合うことをコンパイラに断言する型アサーション。
   return {
     ...original,
     title: `[${teammateName}] ${original.title}`,

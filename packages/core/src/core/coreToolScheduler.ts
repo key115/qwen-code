@@ -6785,8 +6785,8 @@ export class CoreToolScheduler {
         {
           'tool.call_id': callId,
           'gen_ai.tool.call.id': scheduledCall.request.providerCallId ?? callId,
-          call_id: callId, // legacy alias — see _schedule for context
-          tool_name: canonical, // legacy alias — see _schedule for context
+          call_id: callId, // legacy alias — see _schedule for context （旧名の別名。経緯は _schedule を参照）
+          tool_name: canonical, // legacy alias — see _schedule for context （旧名の別名。経緯は _schedule を参照）
           ...(scheduledCall.request.parentCallId
             ? {
                 'tool.parent_call_id': scheduledCall.request.parentCallId,
@@ -6839,6 +6839,18 @@ export class CoreToolScheduler {
       // attempt used — `setStatusInternal` already no-ops on
       // terminal states, so the unconditional call covers both
       // `scheduled` and `executing` prelude-throw paths).
+      //
+      // 日本語
+      // _executeToolCallBody がトレース区間（span）の結果を記録するのは、本体の try/catch に入った後だけです
+      // （ERROR または CANCELLED。成功時は UNSET のまま）。前処理（例: getMessageBus）での例外は
+      // `scheduled → executing` への遷移より前に起きるため、そのままでは span が failure_kind なしの UNSET で終わり、
+      // しかもツール呼び出しが永遠に `scheduled` に留まります（checkAndNotifyCompletion が終端状態を検出できない）。
+      // そこでここで失敗ステータスとエラー応答を設定し、`finally` の finalizeToolSpan が意味のあるテレメトリを出し、
+      // スケジューラーが完了できるようにします（#4321 review-7 silent-failure-hunter HIGH-2。review-8 の wenshao
+      // Critical 指摘で、前回の試みにあった `status === 'executing'` ガードは削除された。`setStatusInternal` は
+      // 終端状態では何もしないので、無条件呼び出しで `scheduled` と `executing` 両方の前処理例外経路をカバーできる）。
+      // 【補足】ManagedRuntimeOutcomeUnknownError（管理ランタイムで結果が不明）の場合だけは、エラー状態に
+      // せずコールバックへ通知したうえで例外を再送出し、上位（呼び出し元）に判断を委ねる。
       const errorMessage =
         error instanceof Error ? error.message : String(error);
       setToolSpanFailure(
@@ -6870,11 +6882,17 @@ export class CoreToolScheduler {
     } finally {
       // _executeToolCallBody records the outcome via setToolSpan*; finalize
       // without metadata to preserve ERROR / UNSET status semantics.
+      // 日本語: _executeToolCallBody は setToolSpan* で結果を記録済みなので、ERROR / UNSET の意味を保つため
+      // メタデータなしで span を確定する。
       this.finalizeToolSpan(callId);
       this.memoryMonitor?.scheduleCheck();
     }
   }
 
+  // 【補足】PreToolUse フック（ツール実行前フック）を発火し、その判定結果とツール span を返す。
+  // フック無効・MessageBus なし・中断済みなら undefined（フック不要）を返す。
+  // ここで生成した toolUseId は preToolUseIds に保存され、後で PostToolUse と対応付けられる。
+  // 判定結果の適用は applyPreToolUse() が担当する（取得と適用を分けているのは、引数依存の検証・承認より前に適用するため）。
   private async requestPreToolUse(
     reqInfo: ToolCallRequestInfo,
     tool: AnyDeclarativeTool,
@@ -6888,6 +6906,9 @@ export class CoreToolScheduler {
     const canonicalName = canonicalToolName(reqInfo.name);
     // Hooks see actual filesystem paths, as tool validation does; the tool
     // is still built from the unmodified arguments and normalizes them once.
+    // 日本語: フックにはツール検証時と同じく実際のファイルシステムパス（シェルエスケープ解除済み）を見せる。
+    // ツール本体は未加工の引数から構築され、正規化は一度だけ行われる。
+    // 【補足】structuredClone でディープコピーするので、ここでの書き換えは reqInfo.args に影響しない。
     const toolInput = structuredClone(reqInfo.args);
     for (const key of PATH_ARG_KEYS) {
       if (typeof toolInput[key] === 'string') {
@@ -6913,7 +6934,7 @@ export class CoreToolScheduler {
               toolUseId,
               this.config.getApprovalMode(),
               signal,
-              callId, // Original API call ID (e.g., call_xxx)
+              callId, // Original API call ID (e.g., call_xxx) （元の API 呼び出し ID。例: call_xxx）
               this.hookOwners.get(callId),
             ),
           (r) =>
@@ -6926,6 +6947,9 @@ export class CoreToolScheduler {
                   // hookError). Surface that on the span too so operators
                   // see the same allow-on-failure semantics the runtime
                   // applies (#4321 review-2 DeepSeek Suggestion).
+                  // 日本語: フックの通信失敗はツール実行をブロックしない（firePreToolUseHook は hookError 付きで
+                  // shouldProceed:true を返す）。運用者がランタイムと同じ「失敗時は許可」の意味を確認できるよう、
+                  // span にも同じ値を出す（#4321 review-2 DeepSeek の提案）。
                   shouldProceed: true,
                 }
               : {
@@ -6933,6 +6957,7 @@ export class CoreToolScheduler {
                   shouldProceed: r.shouldProceed,
                   // Propagate the actual blockType ('denied' / 'ask' / 'stop')
                   // instead of collapsing every block to 'denied'.
+                  // 日本語: すべてのブロックを 'denied' にまとめず、実際の blockType（'denied' / 'ask' / 'stop'）を伝える。
                   blockType: r.shouldProceed ? undefined : r.blockType,
                   hasAdditionalContext: !!r.additionalContext,
                 },
@@ -6942,7 +6967,10 @@ export class CoreToolScheduler {
     return { result, toolSpan };
   }
 
-  /** Apply the verdict before any argument-dependent validation or approval. */
+  /** Apply the verdict before any argument-dependent validation or approval. （引数に依存する検証や承認より前に、フックの判定を適用する） */
+  // 【補足】戻り値: ブロックされた場合はエラー状態の ToolCall（呼び出し元はそれで確定させる）、続行可能なら undefined。
+  // 続行時の副作用: additionalContext の保存、'ask' の場合は preToolUseAsks に理由を登録（後の承認フローで確認を出す）、
+  // updatedInput があれば reqInfo.args を差し替えて hookReplacedInputCallIds に記録する。
   private applyPreToolUse(
     reqInfo: ToolCallRequestInfo,
     tool: AnyDeclarativeTool,
@@ -6964,6 +6992,9 @@ export class CoreToolScheduler {
       // background caller cannot prompt, and a fixed_policy invocation is
       // awaited headlessly behind the scheduler (its confirmation belongs to
       // the outer tool call), so there an 'ask' fails closed as a deny.
+      // 日本語: 'ask' には確認を表示する場所が必要。非対話・バックグラウンドの呼び出し元は確認を出せず、
+      // fixed_policy の呼び出しはスケジューラーの裏でヘッドレスに待たれる（確認は外側のツール呼び出しに属する）ため、
+      // そうした場合の 'ask' は安全側に倒して（fail closed）拒否として扱う。
       blockReason = result.blockReason || 'Tool execution blocked by hook';
       if (result.blockType === 'stop') {
         this.hookStopReasons.set(callId, blockReason);
@@ -7010,6 +7041,12 @@ export class CoreToolScheduler {
    * Rebuild a call from a PermissionRequest hook's replacement input so the
    * permission flow checks it from the start, as it did the input before.
    * Returns undefined when the input is rejected; the call is then terminal.
+   *
+   * 日本語
+   * PermissionRequest フックが返した差し替え入力で呼び出しを作り直し、以前の入力と同様に
+   * 権限フローの最初から検査させる。入力が拒否された場合は undefined を返し、その呼び出しは終端状態になる。
+   * 【補足】メディアポリシー（evaluateMediaPolicyToolCall）で再評価し、通れば setArgsInternal で引数を更新して
+   * validating 状態の呼び出しを返す。
    */
   private rebuildWithPermissionRequestInput(
     reqInfo: ToolCallRequestInfo,
@@ -7053,7 +7090,7 @@ export class CoreToolScheduler {
     );
   }
 
-  /** Ids of the session PreToolUse hooks that match the call now. */
+  /** Ids of the session PreToolUse hooks that match the call now. （現時点でこの呼び出しに一致するセッション PreToolUse フックの ID 集合） */
   private sessionPreToolUseHookIds(
     callId: string,
     toolName: string,
@@ -7075,6 +7112,11 @@ export class CoreToolScheduler {
    * CLI (unless STREAM_JSON, which can answer control requests) and
    * background agents cannot prompt, so an 'ask' there must fall back to
    * deny rather than hang forever in awaiting_approval.
+   *
+   * 日本語
+   * PreToolUse の 'ask' 判定を対話的な確認として表示できるかどうか。確認フェーズのガードと同じ条件で、
+   * 非対話 CLI（制御リクエストに応答できる STREAM_JSON は除く）とバックグラウンドエージェントは確認を出せないため、
+   * そこでの 'ask' は awaiting_approval で永遠に待つのではなく拒否にフォールバックする。
    */
   private canPromptForPreToolUseAsk(): boolean {
     const isNonInteractive =
@@ -7109,6 +7151,11 @@ export class CoreToolScheduler {
     }
   }
 
+  // 【補足】ツール実行の本体。executeSingleToolCall() から span コンテキスト内で呼ばれる。大まかな流れ:
+  // 1. パス引数の正規化と PreToolUse 後に登録されたセッションフックの検出（あれば実行せず拒否）
+  // 2. ToolInvocationGuard（外部の実行ガード）による許可判定
+  // 3. executing 状態へ遷移し、ツールを実行（出力ストリーミング、中断シグナル対応）
+  // 4. PostToolUse / PostToolUseFailure フックの発火、結果の加工と success / error / cancelled への遷移
   private async _executeToolCallBody(
     scheduledCall: ScheduledToolCall,
     signal: AbortSignal,
@@ -7122,6 +7169,9 @@ export class CoreToolScheduler {
 
     // Normalize shell-escaped path params so Post hooks see actual
     // filesystem paths, matching the normalization done in tool validation.
+    // 日本語: シェルエスケープされたパス引数を正規化し、Post フックが実際のファイルシステムパスを見られるようにする
+    // （ツール検証時の正規化と同じ）。
+    // 【補足】requestPreToolUse と違いここではコピーせず、request.args を直接書き換えている。
     for (const key of PATH_ARG_KEYS) {
       if (typeof toolInput[key] === 'string') {
         toolInput[key] = unescapePath(String(toolInput[key]).trim());
@@ -7131,9 +7181,14 @@ export class CoreToolScheduler {
     // The id PreToolUse fired with when the call was scheduled, so the
     // PostToolUse event pairs with it for consumers that correlate Pre/Post
     // by tool_use_id (audit trails, metrics).
+    // 日本語: スケジュール時に PreToolUse が発火した際の ID。tool_use_id で Pre/Post を対応付ける利用者
+    // （監査ログ、メトリクス）のために、PostToolUse イベントでも同じ ID を使う。
     const toolUseId = this.preToolUseIds.get(callId) ?? generateToolUseId();
 
     // Get MessageBus for hook execution
+    // 日本語: フック実行用の MessageBus を取得する
+    // 【補足】observeSyntheticProducer は、ツールを実際には実行せずに合成した応答（拒否・キャンセル等）を
+    // 診断用の「ツール結果境界」観測に一度だけ記録するヘルパー。
     const messageBus = this.config.getMessageBus() as MessageBus | undefined;
     const hooksEnabled = !this.config.getDisableAllHooks();
     let producerObserved = false;
@@ -7169,12 +7224,15 @@ export class CoreToolScheduler {
         });
       } catch {
         // Diagnostics must not affect tool execution.
+        // 日本語: 診断処理がツール実行に影響してはならない（例外は握りつぶす）。
       }
     };
 
     // PreToolUse ran once, when the call was scheduled. A session hook
     // registered since then (by a skill earlier in this batch) never saw
     // the call, so it is not run rather than run unchecked.
+    // 日本語: PreToolUse はスケジュール時に一度だけ実行された。その後に（同じバッチ内の前のスキルなどで）
+    // 登録されたセッションフックはこの呼び出しを見ていないため、未検査のまま実行するのではなく実行しない。
     const checkedHookIds = this.preToolUseSessionHookIds.get(callId);
     if (
       checkedHookIds &&
@@ -7248,6 +7306,7 @@ export class CoreToolScheduler {
       }
     }
 
+    // 【補足】PermissionRequest フックが承認時に返した権限ルール更新（「今後も許可」等）を、実行直前に一度だけ反映する。
     const hookPermissionUpdates =
       this.approvedHookPermissionUpdates.get(callId);
     if (hookPermissionUpdates) {
@@ -7290,6 +7349,9 @@ export class CoreToolScheduler {
             // outputUpdateHandler (stream-json progress events) but keep it
             // out of liveOutput — replacing the accumulated command output
             // with a stats object would blank the live view.
+            // 日本語: これは表示内容ではなく生存確認（ハートビート）。outputUpdateHandler（stream-json の進捗イベント）
+            // には転送するが、liveOutput には入れない。蓄積済みのコマンド出力を統計オブジェクトで置き換えると
+            // ライブ表示が空になってしまうため。
             if (this.outputUpdateHandler) {
               this.outputUpdateHandler(callId, outputChunk);
             }
@@ -7316,6 +7378,11 @@ export class CoreToolScheduler {
     // things like `onPid` and `onLiveOutput`. This will make the scheduler
     // agnostic to the invocation type.
     //
+    // 日本語
+    // TODO: ShellToolInvocation の特別扱いを取り除くようリファクタリングする。execute メソッドに汎用の
+    // コールバックオブジェクトを導入し、`onPid` や `onLiveOutput` などを扱えるようにすれば、
+    // スケジューラーは呼び出しの種類に依存しなくなる。
+    // 【補足】acquireSleepInhibitor はツール実行中に OS のスリープを抑止するハンドルを取得する（finally で解放）。
     const sleepInhibitorHandle = acquireSleepInhibitor(
       this.config,
       `Qwen Code is executing tool ${canonicalName}`,
@@ -7335,11 +7402,18 @@ export class CoreToolScheduler {
     // Set when the tool actually starts executing, so hook durations exclude
     // validation and approval time. Read from the monotonic clock so a system
     // clock adjustment during a long tool cannot skew the duration.
+    // 日本語: ツールが実際に実行を開始した時点で設定し、フックの所要時間に検証・承認の時間を含めないようにする。
+    // 単調増加クロック（performance.now()）で測るため、長時間ツールの実行中にシステム時計が調整されても
+    // 所要時間がずれない。
+    // 【補足】Java の System.nanoTime() と System.currentTimeMillis() の使い分けと同じ考え方。
     let executionStartedAt: number | undefined;
     const elapsedExecutionMs = (): number | undefined =>
       executionStartedAt === undefined
         ? undefined
         : Math.round(performance.now() - executionStartedAt);
+    // 【補足】producerToolResult: ツールが返した生の結果（加工前）。appliedOutputBudget: 出力の切り詰め（予算）が
+    // 実際に文字数を減らした場合に、その上限値と出所（explicit / global など）を記録する。
+    // これらは observeProducerOutput で出力の来歴（provenance）情報として応答に付与される。
     let producerToolResult: ToolResult | null | undefined;
     let appliedOutputBudget:
       | { value: number; source: ToolOutputBudgetSource }
@@ -7374,6 +7448,10 @@ export class CoreToolScheduler {
       // milliseconds to cap how long a single tool call may run.
       // Cap at 2^31-1 to avoid setTimeout integer overflow (Node truncates
       // larger values to 1ms with TimeoutOverflowWarning).
+      // 日本語: ツール呼び出しごとの実行タイムアウト。既定では無効（実験的機能）。
+      // QWEN_CODE_TOOL_EXECUTION_TIMEOUT_MS に正のミリ秒数を設定すると、1 回のツール呼び出しの実行時間に上限を設ける。
+      // setTimeout の整数オーバーフローを避けるため 2^31-1 で頭打ちにする（Node はそれより大きい値を
+      // TimeoutOverflowWarning を出して 1ms に切り詰めてしまう）。
       const toolExecutionTimeoutMs = Math.min(
         parsePositiveIntegerEnv(
           process.env['QWEN_CODE_TOOL_EXECUTION_TIMEOUT_MS'],
@@ -7389,6 +7467,11 @@ export class CoreToolScheduler {
       // to the derived signal. The forwarding listener is torn down once the
       // tool settles (see finally below) so it never accumulates on the
       // long-lived parent (turn) signal across tool calls.
+      // 日本語: タイムアウトが有効なときは、派生した中断シグナル（AbortSignal）でツールを実行する。これにより
+      // タイムアウト時に処理を放置して裏で走らせ続けるのではなく、実際にキャンセルできる（協調的なツールは停止し、
+      // シェルはサブプロセスを kill する）。親シグナルへのユーザー中断は派生シグナルへ転送される。転送用リスナーは
+      // ツール完了後に解除する（下の finally を参照）ので、ツール呼び出しをまたいで長寿命の親（ターン）シグナルに
+      // リスナーが溜まり続けることはない。
       let execSignal = signal;
       let timeoutController: AbortController | undefined;
 
@@ -7406,6 +7489,8 @@ export class CoreToolScheduler {
         }
       }
 
+      // 【補足】todoWorkChainContext / promptIdContext は AsyncLocalStorage（Java の ThreadLocal に近いが、
+      // async 呼び出しの連鎖に沿って値が伝播する）で、ツール内部から現在の TODO 作業チェーンやプロンプト ID を参照できるようにする。
       const inheritedTodoWorkChainId = todoWorkChainContext.getStore();
       const todoWorkChainId =
         this.config.getActiveTodoWorkChainOwner?.(
@@ -7427,6 +7512,9 @@ export class CoreToolScheduler {
         // Stash the promote AbortController on the executing tool call so
         // a UI surface (Ctrl+B keybind) can find the foreground shell's
         // promote trigger by callId.
+        // 日本語: 昇格（promote）用の AbortController を実行中のツール呼び出しに保持しておき、UI（Ctrl+B キー）が
+        // callId からフォアグラウンドのシェルの昇格トリガーを見つけられるようにする。
+        // 【補足】「昇格」はフォアグラウンドで実行中のシェルコマンドをバックグラウンド実行に切り替える操作。
         const setPromoteAbortControllerCallback = (
           ac: AbortController | undefined,
         ) => {
@@ -7441,6 +7529,7 @@ export class CoreToolScheduler {
           );
           this.notifyToolCallsUpdate();
         };
+        // 【補足】昇格可能な実行中シェルがこの呼び出しただ 1 つの場合だけ true（複数あるとどれを昇格するか曖昧になるため）。
         const canPromoteForegroundShell = () => {
           const promotableShells = this.toolCalls.filter(
             (tc) =>
@@ -7458,6 +7547,8 @@ export class CoreToolScheduler {
           promptIdContext.run(scheduledCall.request.prompt_id, () => {
             // Keep this transition and execution span at the invocation
             // boundary so setup failures remain not_started.
+            // 日本語: executing への遷移と実行 span の開始は呼び出し境界の直前に置き、準備段階の失敗は
+            // not_started のままにする。
             executionStartedAt = performance.now();
             this.setStatusInternal(callId, 'executing');
             execSpan = startToolExecutionSpan({
@@ -7487,6 +7578,9 @@ export class CoreToolScheduler {
                 canPromoteForegroundShell,
               );
             };
+            // 【補足】EXEC / TOOL_SEARCH（コードモード）のツールは内部から他のツールを入れ子で呼び出せるため、
+            // runWithToolCallRuntime で dispatchCodeModeTool を提供する。code_mode 由来の呼び出しはその出所を
+            // runWithToolCallSource で伝える。それ以外はそのまま execute() する。
             return scheduledCall.request.name === ToolNames.EXEC ||
               scheduledCall.request.name === ToolNames.TOOL_SEARCH
               ? runWithToolCallRuntime(
@@ -7517,6 +7611,8 @@ export class CoreToolScheduler {
           promptIdContext.run(scheduledCall.request.prompt_id, () => {
             // Keep this transition and execution span at the invocation
             // boundary so setup failures remain not_started.
+            // 日本語: executing への遷移と実行 span の開始は呼び出し境界の直前に置き、準備段階の失敗は
+            // not_started のままにする。
             executionStartedAt = performance.now();
             this.setStatusInternal(callId, 'executing');
             execSpan = startToolExecutionSpan({
@@ -7572,6 +7668,9 @@ export class CoreToolScheduler {
       let toolResult: ToolResult;
       let schedulerTimeoutResultSelected = false;
       let schedulerTimeoutWon = false;
+      // 【補足】タイムアウト有効時は、ツールの Promise とタイマーを競争（race）させる。
+      // 管理ランタイム（Managed runtime）のツールは実際の結果を待つ必要があるため（waitForManagedSettlement）、
+      // タイムアウトしても合成結果では解決せず、中断だけ送って本来の決着を待つ。
       if (timeoutController) {
         const waitForManagedSettlement =
           this.schedulerOptions.onManagedRuntimeOutcomeUnknown !== undefined &&
@@ -7591,6 +7690,8 @@ export class CoreToolScheduler {
               );
               // Cancel via the derived signal. Only non-Managed tools may
               // resolve with a synthetic timeout before their actual outcome.
+              // 日本語: 派生シグナル経由でキャンセルする。実際の結果より先に合成のタイムアウト結果で解決してよいのは、
+              // Managed 以外のツールだけ。
               timeoutController?.abort(
                 new DOMException(
                   `Tool execution timed out after ${toolExecutionTimeoutMs}ms`,
@@ -7608,6 +7709,8 @@ export class CoreToolScheduler {
           if (timeoutTimer) clearTimeout(timeoutTimer);
           // Tear down the parent-abort forwarding listener now that the tool
           // has settled (no-op if a user abort already removed it via `once`).
+          // 日本語: ツールが決着したので親シグナルからの中断転送リスナーを解除する
+          // （ユーザー中断で `once` により既に外れていれば何もしない）。
           removeParentAbortForward?.();
         }
       } else {
@@ -7617,6 +7720,10 @@ export class CoreToolScheduler {
       if (toolResult.hookStopReason !== undefined) {
         this.hookStopReasons.set(callId, toolResult.hookStopReason);
       }
+      // 【補足】ツールの生結果が得られた後の observeProducerOutput。応答の responseParts に
+      // 出力の来歴（呼び出し ID・ツール名・生サイズ・切り詰めの有無・予算）と復元用情報を付与し、
+      // 診断用に「加工前（producer_input）」と「加工後（producer_output）」の境界を一度だけ記録する。
+      // replacement=true は結果がフック等で丸ごと差し替えられた場合で、生サイズや切り詰め情報は付けない。
       observeProducerOutput = (
         response: CoreToolCallResponseInfo,
         replacement = false,
@@ -7749,6 +7856,7 @@ export class CoreToolScheduler {
           });
         } catch {
           // Diagnostics must not affect tool execution.
+          // 日本語: 診断処理がツール実行に影響してはならない。
         }
       };
       // A tool that observes signal.aborted and resolves with a normal
@@ -7757,6 +7865,13 @@ export class CoreToolScheduler {
       // Mirror the abort signal here — and pass `cancelled: true` so the
       // exec sub-span ends UNSET, matching setToolSpanCancelled on the
       // parent (#4212, #4302 review).
+      //
+      // 日本語
+      // signal.aborted を検知して通常の ToolResult（.error なし）で解決するツールの場合、そのままでは実行サブ span が
+      // 成功で閉じられ、親のツール span はキャンセルで終わるという食い違いが起きる。ここで中断シグナルを反映し、
+      // `cancelled: true` を渡して実行サブ span を UNSET で終わらせ、親の setToolSpanCancelled と揃える
+      // （#4212, #4302 のレビュー）。
+      // 【補足】executionStatus は aborted → 'cancelled'、エラーメッセージあり → 'error'、それ以外 → 'success'。
       const isTimeout =
         toolResult.error?.type === ToolErrorType.EXECUTION_TIMEOUT &&
         (!schedulerTimeoutResultSelected || schedulerTimeoutWon);
@@ -7804,6 +7919,12 @@ export class CoreToolScheduler {
         // `execute()` returned a result, but that alone does not mean the work
         // finished: producers that signal interruption by returning (the shell
         // tool on user cancel) set `interruptedBeforeCompletion`.
+        //
+        // 日本語
+        // PostToolUseFailure フック（ツール失敗後フック）
+        // `execute()` が結果を返しても、それだけで処理が完了したとは限らない。結果を返すことで中断を伝える
+        // ツール（ユーザーがキャンセルしたときのシェルツールなど）は `interruptedBeforeCompletion` を設定する。
+        // 【補足】これにより「完了前にキャンセル」と「完了後にキャンセル」のメッセージを使い分ける。
         let cancelMessage = toolResult.interruptedBeforeCompletion
           ? cancelledBeforeCompletionMessage(signal)
           : cancelledAfterCompletionMessage(signal);
@@ -7873,10 +7994,12 @@ export class CoreToolScheduler {
         observeProducerOutput(cancelledResponse, !toolResult.keptWhenCancelled);
         this.setStatusInternal(callId, 'cancelled', cancelledResponse);
         setToolSpanCancelled(span);
-        return; // Both code paths should return here
+        return; // Both code paths should return here （どちらのコード経路もここで return する）
       }
 
       if (cancelIfFinished()) return;
+      // 【補足】後処理（フック・永続化・切り詰め等）の途中で中断された場合に、キャンセル応答で確定させるヘルパー。
+      // タイムアウトが原因の中断（決着時点で親も中断済み）は対象外で、false を返す。
       const cancelAfterPostProcessing = (
         artifacts?: ToolArtifact[],
         preserved?: {
@@ -7894,6 +8017,7 @@ export class CoreToolScheduler {
             : createCancelledResponse(
                 scheduledCall.request,
                 // Reached only after `execute()` settled with a result.
+                // 日本語: ここに来るのは `execute()` が結果を返して決着した後だけ。
                 cancelledAfterCompletionMessage(signal),
                 executionStatus,
                 artifacts,
@@ -7906,6 +8030,9 @@ export class CoreToolScheduler {
         return true;
       };
 
+      // 【補足】ここから成功時の後処理。順番は
+      // PostToolUse フック → 大きな結果のディスク退避 → 条件付きルール/スキル有効化のリマインダー収集
+      // → モデル向け切り詰め → 遅延メタデータの追記 → 合算後の 2 回目の切り詰め → 結果の確定。
       if (!failed) {
         let content = toolResult.llmContent ?? '';
         let persistedOutputFiles = toolResult.persistedOutputFiles
@@ -7926,11 +8053,16 @@ export class CoreToolScheduler {
         // are captured here and appended AFTER the model-facing truncation
         // below, so the head/tail truncator never bisects a <system-reminder>
         // envelope or hook-injected context.
+        // 日本語: 遅延メタデータ。PostToolUse フックのコンテキストとスキル/ルールのリマインダーはここで受け取っておき、
+        // 下のモデル向け切り詰めの「後」に追記する。こうすると先頭/末尾を残す切り詰め処理が
+        // <system-reminder> の囲みやフックが挿入したコンテキストを途中で分断しない。
         let postToolUseAdditionalContext: string | undefined;
         let postToolUseArtifacts: ToolArtifact[] | undefined;
         let reminderEnvelope: string | undefined;
 
         // PostToolUse Hook
+        // 日本語: PostToolUse フック（ツール成功後フック）
+        // 【補足】waitForPostToolHook は中断シグナルと競争させてフックを待つ。中断されたら waitInterrupted を返す。
         if (hooksEnabled && messageBus) {
           const toolResponse = {
             llmContent: content,
@@ -7971,6 +8103,9 @@ export class CoreToolScheduler {
                     // a hookError). Mirror the PreToolUse fix so the span
                     // matches runtime semantics (#4321 review-2 DeepSeek
                     // Suggestion).
+                    // 日本語: フックの通信失敗は実行後の処理フローを止めない（firePostToolUseHook は hookError 付きで
+                    // shouldStop:false を返す）。PreToolUse 側の修正に合わせ、span もランタイムの意味と一致させる
+                    // （#4321 review-2 DeepSeek の提案）。
                     shouldStop: false,
                   }
                 : {
@@ -7991,6 +8126,7 @@ export class CoreToolScheduler {
 
           // Capture additional context from hook; appended after the
           // model-facing truncation below.
+          // 日本語: フックの追加コンテキストを受け取る。追記は下のモデル向け切り詰めの後で行う。
           if (postHookResult.additionalContext) {
             postToolUseAdditionalContext = postHookResult.additionalContext;
           }
@@ -7999,6 +8135,7 @@ export class CoreToolScheduler {
           }
 
           // Check if hook requested to stop execution
+          // 日本語: フックが実行停止を要求したか確認する（要求されたら結果を EXECUTION_DENIED のエラーにする）
           if (postHookResult.shouldStop) {
             if (
               cancelAfterPostProcessing(postHookResult.artifacts, {
@@ -8031,6 +8168,8 @@ export class CoreToolScheduler {
 
         // Universal post-execution truncation gate — persists oversized
         // tool results to disk before system-reminders are appended.
+        // 日本語: 全ツール共通の実行後切り詰めゲート。system-reminder を追記する前に、大きすぎるツール結果を
+        // ディスクに退避する。
         const persisted = await this.maybePersistLargeToolResult(
           callId,
           toolName,
@@ -8059,7 +8198,11 @@ export class CoreToolScheduler {
         // activation pipeline.
         //
         // 日本語
-        // ルールの有効化の処理を最後まで続けます。
+        // ツールが直前に触ったファイルシステムパスを集める。ツールによって引数名が異なる:
+        // `file_path`（read/edit/write）、`path`（ls, glob）、`filePath`（grep, lsp）、`paths`（ripGrep の配列形式）。
+        // 条件付きルールとスキル有効化はどちらも同じパス集合を基準にするので、和集合を調べる。さらに調査対象を
+        // ツール名の許可リスト（FS_PATH_TOOL_NAMES を参照）で絞り、同じ引数名を別の意味で使う MCP ツールや
+        // ファイルシステム以外のツールが有効化処理に入らないようにする。
         const inputPaths = extractToolFilePaths(toolName, toolInput);
         const resultPaths =
           isFilesystemPathTool(toolName) &&
@@ -8082,6 +8225,11 @@ export class CoreToolScheduler {
           // consumed by anyone. The announcement below stays gated on
           // `hasSkillTool`, and the bundled-reference route still reads
           // `getSkillManager()`, so a withheld agent still gets no listing.
+          // 日本語: 有効化は、他のスキル関連の仕組みと違いセッション共有の状態である。ツールポリシーで Skill ツールを
+          // 持たないサブエージェントでも有効化には関与させる必要がある。そうしないと、そのサブエージェントのファイル
+          // 読み込みで、スキルを呼び出せる親向けのパス条件付きスキルが有効化されなくなり、一度きりのルールも誰にも
+          // 消費されない。下の告知は引き続き `hasSkillTool` で制御し、同梱リファレンスの経路も `getSkillManager()` を
+          // 読むので、Skill ツールを持たないエージェントには一覧が表示されない。
           const skillManager = sessionSkillManager(this.config);
 
           // Collect every reminder block produced by this tool call, then
@@ -8091,11 +8239,16 @@ export class CoreToolScheduler {
           // produce N+1 envelopes, diluting the model's attention. One
           // wrapper / one append also lets us share the breakout-prevention
           // sanitization step (closing-tag scrub) in one place.
+          // 日本語: このツール呼び出しで生じたリマインダーをすべて集め、最後に 1 つの `<system-reminder>` にまとめて出す。
+          // 以前は一致したルールごとに 1 つ、さらにスキル有効化で 1 つ出していたため、複数パスを扱うツールでは
+          // N+1 個の囲みができ、モデルの注意が分散していた。囲みと追記を 1 回にすることで、脱出防止の
+          // サニタイズ（閉じタグの除去）も 1 か所で済む。
           const reminderBlocks: string[] = [];
 
           for (const candidatePath of candidatePaths) {
             // Inject conditional rules at most once per session per rule
             // file. The registry tracks dedup internally.
+            // 日本語: 条件付きルールは、ルールファイルごとにセッション中最大 1 回だけ注入する。重複排除はレジストリが内部で管理する。
             const rulesCtx =
               await rulesRegistry?.matchAndConsume(candidatePath);
             if (cancelIfFinished()) return;
@@ -8112,6 +8265,13 @@ export class CoreToolScheduler {
           // NOT from the tool description — which is now static and never
           // re-rendered. refreshSkills no longer calls setTools(), so activation
           // does not mutate the prompt-cache prefix.
+          // 日本語: スキル有効化は候補パス全体に対して一括で行い、SkillManager の変更リスナー（`SkillTool.refreshSkills`）が
+          // このツール呼び出しにつき 1 回だけ発火するようにする。この await は重要で、matchAndActivateByPaths は
+          // リスナーの連鎖が終わってから解決するため、下でリマインダーを追記する時点ではランタイム側が新しく
+          // 有効化されたスキルを受け付ける状態になっている（validateToolParams）。スキルがモデルに見えるのは
+          // この末尾のリマインダー（と起動時のスナップショット）経由であり、ツール説明経由ではない（ツール説明は
+          // 静的で再描画されない）。refreshSkills はもう setTools() を呼ばないので、有効化がプロンプトキャッシュの
+          // 先頭部分（prefix）を変えることもない。
           const activatedSkills =
             await skillManager?.matchAndActivateByPaths(candidatePaths);
           if (cancelIfFinished()) return;
@@ -8119,6 +8279,8 @@ export class CoreToolScheduler {
             // Gate on whether SkillTool was DECLARED to the model — the
             // registry cannot answer that. See `hasSkillTool` in
             // `CoreToolSchedulerOptions` for the mechanism and the reason.
+            // 日本語: SkillTool がモデルに「宣言」されているかで制御する（レジストリからはそれが分からない）。
+            // 仕組みと理由は `CoreToolSchedulerOptions` の `hasSkillTool` を参照。
             const hasSkillTool = this.hasSkillToolOverride
               ? this.hasSkillToolOverride()
               : !!this.toolRegistry.getTool(ToolNames.SKILL);
@@ -8131,6 +8293,11 @@ export class CoreToolScheduler {
               // file-based ones that were just activated.
               // renderAvailableSkillsBlock XML-escapes every untrusted field, so
               // a crafted extension name cannot break out of the reminder.
+              // 日本語: 新たに有効化されたスキルを description / whenToUse 付きで表示する（全一覧はもうツール説明に
+              // ないため、呼び出すべきか判断できる情報をここで渡す必要がある）。エントリは共通の収集処理から取得し
+              // （無効化やモデル呼び出し禁止の除外も同じく適用される）、今回有効化されたファイルベースのものだけを残す。
+              // renderAvailableSkillsBlock は信頼できない全フィールドを XML エスケープするので、細工された拡張名で
+              // リマインダーの外に抜け出すことはできない。
               let activatedEntries: AvailableSkillEntry[] = [];
               try {
                 const collected = await collectAvailableSkillEntries(
@@ -8165,6 +8332,10 @@ export class CoreToolScheduler {
                 // Without this, a subagent activation on a shared SkillManager
                 // would land in the subagent's discarded transcript while the
                 // parent's drain sees a genuinely-new key and duplicates.
+                // 日本語: 告知したキーを記録し、クライアントのターンごとの回収処理（drainSkillAndCommandReminders）が
+                // 告知済みとみなして同じターンの末尾リマインダーで再告知しないようにする。これがないと、共有
+                // SkillManager 上のサブエージェントでの有効化は破棄されるサブエージェントの履歴に入り、親の回収処理は
+                // 新しいキーとみなして重複告知してしまう。
                 this.config.addInlineAnnouncedSkillKeys(
                   activatedEntries.map((e) => `skill:${e.name}`),
                 );
@@ -8175,6 +8346,7 @@ export class CoreToolScheduler {
           if (reminderBlocks.length > 0) {
             const body = escapeSystemReminderTags(reminderBlocks.join('\n\n'));
             // Capture; appended after the model-facing truncation below.
+            // 日本語: ここでは保持のみ。追記は下のモデル向け切り詰めの後。
             reminderEnvelope = `<system-reminder>\n${body}\n</system-reminder>`;
           }
         }
@@ -8188,6 +8360,14 @@ export class CoreToolScheduler {
         // this also covers legacy aliases (e.g. 'task' → agent) that
         // getTool(toolName) — keyed by the raw request name — would miss,
         // silently dropping maxOutputChars / truncateKeep.
+        //
+        // 日本語
+        // --- モデル向け出力の切り詰め ---
+        // 1) まず生のツール出力を切り詰める（ツールが独自の予算を宣言していればそれ、なければ全体の閾値）。
+        //    こうすると先頭/末尾を残す切り詰め処理が、下で追記するフック/スキルのメタデータを分断しない。
+        // ツールごとの予算は解決済みのツールインスタンスから読む。schedule() は scheduledCall.tool を正規名で
+        // 解決しているので、旧名の別名（例: 'task' → agent）もカバーできる。生のリクエスト名で引く
+        // getTool(toolName) だとこれを取りこぼし、maxOutputChars / truncateKeep が黙って無視されてしまう。
         const limitsTool = scheduledCall.tool;
         const perToolMax = limitsTool.maxOutputChars;
         const perToolKeep = limitsTool.truncateKeep;
@@ -8197,6 +8377,9 @@ export class CoreToolScheduler {
         // a tool declares its own char budget, the global LINE cap must not
         // undercut it — otherwise read-file's Infinity exemption (self-managed
         // paging) and grep's char budget get silently capped at 1000 lines.
+        // 日本語: ツールごとの予算は文字数のみ（CC の maxResultSizeChars と同様）。ツールが独自の文字数予算を宣言した
+        // 場合、全体の「行数」上限がそれを下回ってはならない。さもないと read-file の Infinity 免除（自前でページング
+        // する）や grep の文字数予算が、黙って 1000 行に制限されてしまう。
         const perToolLines =
           perToolMax !== undefined ? Number.POSITIVE_INFINITY : undefined;
         const promptIdForTruncation = scheduledCall.request.prompt_id;
@@ -8226,6 +8409,7 @@ export class CoreToolScheduler {
         } catch (truncErr) {
           // A truncation/IO failure must never demote a successful tool call
           // to an error — keep the content and warn.
+          // 日本語: 切り詰めや I/O の失敗で成功したツール呼び出しをエラーに格下げしてはならない。内容はそのまま残し警告だけ出す。
           debugLogger.warn(
             `TRUNCATION failed for ${toolName}: ${
               truncErr instanceof Error ? truncErr.message : String(truncErr)
@@ -8235,6 +8419,7 @@ export class CoreToolScheduler {
 
         if (cancelIfFinished()) return;
         // 2) Append the deferred metadata now that the body is bounded.
+        // 日本語: 2) 本文のサイズが確定したので、遅延していたメタデータを追記する。
         if (postToolUseAdditionalContext) {
           content = appendAdditionalContext(
             content,
@@ -8252,6 +8437,12 @@ export class CoreToolScheduler {
         //    Part[] outputs (e.g. MCP) rely on the per-message batch budget as
         //    their second-level bound — re-truncating a Part[] would mean
         //    re-merging text parts, not worth it for the rare large-metadata case.
+        // 日本語:
+        // 3) 合算後の 2 回目のパス: メタデータを追記した結果、組み立てた文字列が予算の 2 倍（許容係数）を超えたら
+        //    もう一度だけ制限する。本文が既に退避済み（番兵文字列で始まる）の場合は、切り詰めヘッダーの入れ子を避けるため
+        //    スキップする。ここで制限するのは文字列の場合だけで、Part[] 出力（MCP など）は 1 メッセージ単位のバッチ予算を
+        //    2 段目の上限として頼る。Part[] を再度切り詰めるにはテキスト部分の再結合が必要で、メタデータが大きい
+        //    まれなケースのためにそこまでする価値はない。
         if (
           (postToolUseAdditionalContext || reminderEnvelope) &&
           typeof content === 'string' &&
@@ -8261,6 +8452,7 @@ export class CoreToolScheduler {
             perToolMax ?? this.config.getTruncateToolOutputThreshold();
           // Match the first pass's char-only semantics for per-tool budgets;
           // only the global path keeps a (doubled) line cap.
+          // 日本語: ツールごとの予算では 1 回目と同じく文字数のみとし、行数上限（2 倍）を持つのは全体閾値の経路だけ。
           const combinedLines =
             perToolMax !== undefined
               ? Number.POSITIVE_INFINITY

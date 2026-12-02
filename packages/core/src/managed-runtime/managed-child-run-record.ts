@@ -4,6 +4,16 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: `managed-child_run` レコード（親セッションが起動した「子の実行」）の
+// スキーマ検証と状態遷移ルール。kind によって 3 種類ある:
+// - 'shell': バックグラウンドで動くシェルプロセス 1 つ
+// - 'child_agent': 子エージェント用の子セッション 1 つ
+// - 'workflow': 1 つのワークフローを実行する子セッション 1 つ
+// 共通の実行状態（ExtensionRun: run.state / execution / runtime / delivery）は
+// managed-extension-record.ts で定義され、ここでは kind ごとの追加制約（停止理由・終了コード・
+// 子セッション ID・結果参照の整合性）を検査する。
+// 主な利用箇所: managed-child-operations.ts（レコード本体の構築）、managed-child-run-supervisor.ts、
+// managed-session-authority.ts（書き込み時の検証）。
 import {
   isExtensionRunStart,
   isExtensionRunSuccessor,
@@ -33,8 +43,19 @@ import { MANAGED_TOOL_RESULT_KINDS } from './managed-tool-result.js';
 // the same cases. See docs/design/2026-10-03-managed-shell-monitor-runtime.md,
 // docs/design/2026-10-06-managed-child-agent-runtime.md and
 // docs/design/2026-10-09-managed-workflow-child-kind.md.
+//
+// 日本語
+// recordRef `managed-child_run` スキーマバージョン 1 のレコード本体: `kind` ごとに閉じた形を 1 つ持ち、
+// 本体自身の `kind` フィールドで振り分ける。#12827 の H3 で `kind: "shell"`（レコードごとに
+// バックグラウンドシェル 1 つ）が定義され、H4 で子セッションの 2 種類 `kind: "child_agent"`（H4a）と
+// `kind: "workflow"`（H4c）が追加された。これらはレコードごとに子セッション 1 つで、形は共通。
+// 共有フィクスチャ contracts/managed-child-run-record-v1.fixtures.json が全形を固定し、
+// packages/managed-agent-server の ManagedExtensionRecords も同じケースをリプレイする。
+// docs/design/2026-10-03-managed-shell-monitor-runtime.md、
+// docs/design/2026-10-06-managed-child-agent-runtime.md、
+// docs/design/2026-10-09-managed-workflow-child-kind.md を参照。
 
-/** Why a background Shell ended, by the state its run ended in. */
+/** Why a background Shell ended, by the state its run ended in. （バックグラウンドシェルが終了した理由。run の終了状態ごとに許される値） */
 export const CHILD_RUN_STOP_REASONS = Object.freeze({
   settled: Object.freeze(['exited'] as const),
   failed: Object.freeze([
@@ -45,10 +66,12 @@ export const CHILD_RUN_STOP_REASONS = Object.freeze({
   cancelled: Object.freeze(['stop_requested'] as const),
 });
 
+// 【補足】`[keyof typeof X]` で全キーの値型のユニオンを取り、さらに `[number]` で配列要素型を取る。
+// 結果は 'exited' | 'start_failed' | ... | 'stop_requested' という文字列リテラルのユニオン型。
 export type ChildRunStopReason =
   (typeof CHILD_RUN_STOP_REASONS)[keyof typeof CHILD_RUN_STOP_REASONS][number];
 
-/** Why a child Session run ended, by the state its run ended in. */
+/** Why a child Session run ended, by the state its run ended in. （子セッション実行が終了した理由。run の終了状態ごと） */
 export const CHILD_AGENT_STOP_REASONS = Object.freeze({
   settled: Object.freeze(['completed'] as const),
   failed: Object.freeze([
@@ -62,62 +85,64 @@ export const CHILD_AGENT_STOP_REASONS = Object.freeze({
 export type ChildAgentStopReason =
   (typeof CHILD_AGENT_STOP_REASONS)[keyof typeof CHILD_AGENT_STOP_REASONS][number];
 
-/** The body of a `managed-child_run` schema version 1 (`kind: "shell"`). */
+/** The body of a `managed-child_run` schema version 1 (`kind: "shell"`). （`managed-child_run` v1 の本体（`kind: "shell"`）） */
 export interface ChildRun {
   readonly kind: 'shell';
   readonly shellId: string;
   readonly ownerScopeId: string;
-  /** The start call's `argsRef`, which holds the command and its directory. */
+  /** The start call's `argsRef`, which holds the command and its directory. （開始ツール呼び出しの `argsRef`。コマンドと作業ディレクトリを保持する） */
   readonly commandRef: ManagedSessionDurableRef;
-  /** The supervisor's physical start receipt, set once the process starts. */
+  /** The supervisor's physical start receipt, set once the process starts. （スーパーバイザーの物理的な開始レシート。プロセス起動時に一度だけ設定） */
   readonly startReceiptRef: ManagedSessionDurableRef | null;
-  /** The growing output manifest: `managed-tool-result-manifest` version 1. */
+  /** The growing output manifest: `managed-tool-result-manifest` version 1. （増えていく出力マニフェスト: `managed-tool-result-manifest` v1） */
   readonly outputRef: ManagedSessionDurableRef | null;
   readonly stopReason: ChildRunStopReason | null;
-  /** Set once and never cleared: a stop has been requested of the owner. */
+  /** Set once and never cleared: a stop has been requested of the owner. （一度立てたら解除しない: 所有者に停止が要求された） */
   readonly stopRequested: boolean;
-  /** Exit evidence; at least one of the pair is proven when a Shell exits. */
+  /** Exit evidence; at least one of the pair is proven when a Shell exits. （終了の証拠。シェルが終了したとき、少なくとも片方（終了コードかシグナル）が判明している） */
   readonly exitCode: number | null;
   readonly exitSignal: string | null;
   readonly run: ExtensionRun;
 }
 
-/** How the child agent's result reaches its parent. */
+/** How the child agent's result reaches its parent. （子エージェントの結果が親に届く方法） */
+// 【補足】'tool': 親のツール呼び出しの結果として返る（同期的）/ 'sent': 後から親セッションへ送られる（非同期）。
 export type ChildCompletion = 'tool' | 'sent';
-/** The Workspace isolation policy fixed at launch. */
+/** The Workspace isolation policy fixed at launch. （起動時に固定されるワークスペース分離ポリシー） */
+// 【補足】shared: 親と同じワークスペース / snapshot: スナップショットのコピー / worktree: git worktree【推測】。
 export type ChildWorkspaceMode = 'shared' | 'snapshot' | 'worktree';
 
-/** The fields of a child Session run, shared by both child Session kinds. */
+/** The fields of a child Session run, shared by both child Session kinds. （子セッション実行のフィールド。子セッション 2 種類で共通） */
 interface ChildSessionRunFields {
   readonly childRunId: string;
-  /** The parent activation scope that owns the child and receives its result. */
+  /** The parent activation scope that owns the child and receives its result. （子を所有し結果を受け取る、親のアクティベーションスコープ） */
   readonly ownerScopeId: string;
-  /** The root of the nesting tree; the owning Session for a first-level child. */
+  /** The root of the nesting tree; the owning Session for a first-level child. （入れ子ツリーのルート。第 1 階層の子では所有セッション自身） */
   readonly rootSessionId: string;
   readonly depth: number;
   readonly completion: ChildCompletion;
-  /** The launch input — the child's first prompt — held by the parent Session. */
+  /** The launch input — the child's first prompt — held by the parent Session. （起動入力＝子の最初のプロンプト。親セッションが保持する） */
   readonly inputRef: ManagedSessionDurableRef;
   readonly workspaceMode: ChildWorkspaceMode;
-  /** The relative directory within the bound Workspace, `.` for its root. */
+  /** The relative directory within the bound Workspace, `.` for its root. （結び付いたワークスペース内の相対ディレクトリ。ルートは `.`） */
   readonly workingDirectory: string;
-  /** Set once, with the dispatch that admitted the idempotent creation. */
+  /** Set once, with the dispatch that admitted the idempotent creation. （冪等な作成を受け入れたディスパッチとともに一度だけ設定） */
   readonly childSessionId: string | null;
-  /** Set at launch for a continuation, never changed. */
+  /** Set at launch for a continuation, never changed. （継続実行の場合に起動時に設定され、変更されない） */
   readonly predecessorChildRunId: string | null;
-  /** The logical result version; exactly 1 in schema version 1. */
+  /** The logical result version; exactly 1 in schema version 1. （論理的な結果バージョン。スキーマ v1 では常に 1） */
   readonly resultVersion: number;
-  /** The parent-held copy of the terminal result content. */
+  /** The parent-held copy of the terminal result content. （終端結果内容の、親が保持するコピー） */
   readonly resultRef: ManagedSessionDurableRef | null;
-  /** The parent-held copy of the child's terminal receipt. */
+  /** The parent-held copy of the child's terminal receipt. （子の終端レシートの、親が保持するコピー） */
   readonly terminalReceiptRef: ManagedSessionDurableRef | null;
   readonly stopReason: ChildAgentStopReason | null;
-  /** Set once and never cleared: a cancel request, including the cascade's. */
+  /** Set once and never cleared: a cancel request, including the cascade's. （一度立てたら解除しない: キャンセル要求（親からの連鎖キャンセルを含む）） */
   readonly stopRequested: boolean;
   readonly run: ExtensionRun;
 }
 
-/** The body of a `managed-child_run` schema version 1 (`kind: "child_agent"`). */
+/** The body of a `managed-child_run` schema version 1 (`kind: "child_agent"`). （`managed-child_run` v1 の本体（`kind: "child_agent"`）） */
 export interface ChildAgentRun extends ChildSessionRunFields {
   readonly kind: 'child_agent';
 }
@@ -126,18 +151,26 @@ export interface ChildAgentRun extends ChildSessionRunFields {
  * The body of a `managed-child_run` schema version 1 (`kind: "workflow"`):
  * a child Session that runs one workflow, whose definition pin names that
  * workflow's revision from the launch on.
+ *
+ * 日本語
+ * `managed-child_run` v1 の本体（`kind: "workflow"`）: 1 つのワークフローを実行する子セッションで、
+ * その定義ピン（definition）は起動時点からそのワークフローの改訂を指す。
  */
 export interface WorkflowRun extends ChildSessionRunFields {
   readonly kind: 'workflow';
 }
 
-/** A child run executed by a child Session of its own, of either kind. */
+/** A child run executed by a child Session of its own, of either kind. （独自の子セッションで実行される子の実行（どちらの種類も）） */
 export type ChildSessionRun = ChildAgentRun | WorkflowRun;
 
 /**
  * The body of any `managed-child_run` schema version 1 record. `ChildRun`
  * keeps the meaning H3 shipped — a background Shell — and the dispatching
  * parse returns it for `kind: "shell"`.
+ *
+ * 日本語
+ * `managed-child_run` v1 の任意のレコード本体。`ChildRun` は H3 で出荷された意味（バックグラウンドシェル）
+ * を維持しており、振り分け解析は `kind: "shell"` のときにそれを返す。
  */
 export type AnyChildRun = ChildRun | ChildSessionRun;
 
@@ -147,6 +180,14 @@ export type AnyChildRun = ChildRun | ChildSessionRun;
  * the switch names each kind, so a kind added to `AnyChildRun` fails to
  * compile here until it is classified, and none joins the child Session
  * rules by default.
+ *
+ * 日本語
+ * `record` が独自の子セッションで実行されるか。子セッション 2 種類の両方に当てはまるルールは
+ * 「シェルでない」ではなくこれを問う: switch が各 kind を列挙しているので、`AnyChildRun` に kind が
+ * 追加されると分類されるまでここがコンパイルエラーになり、デフォルトで子セッションのルールに
+ * 加わるものはない。
+ * 【補足】`record is ChildSessionRun` は型ガード（type guard）。true を返すと呼び出し側で型が絞られる。
+ * default 節の `never` 代入は網羅性チェック（exhaustiveness check）の定番イディオム。
  */
 export function isChildSessionRun(
   record: AnyChildRun,
@@ -178,7 +219,7 @@ const SHELL_KEYS = [
   'stopReason',
   'stopRequested',
 ] as const;
-/** The fields that no revision of a background Shell may change. */
+/** The fields that no revision of a background Shell may change. （バックグラウンドシェルのどの改訂でも変更してはならないフィールド） */
 const SHELL_FIXED_KEYS = [
   'commandRef',
   'kind',
@@ -187,6 +228,8 @@ const SHELL_FIXED_KEYS = [
 ] as const;
 // The closed keys of both child Session kinds: a workflow child rides the
 // child agent's lifecycle field for field.
+// 子セッション 2 種類で共通の閉じたキー集合: ワークフローの子は子エージェントのライフサイクルを
+// フィールド単位でそのまま使う。
 const CHILD_AGENT_KEYS = [
   'childRunId',
   'childSessionId',
@@ -210,6 +253,9 @@ const CHILD_AGENT_KEYS = [
 // `resultVersion` is not here on purpose: the parser forces it to 1, so no
 // two revisions can ever differ on it, and a fixed-key entry for it could
 // never refuse.
+// 子セッション実行のどの改訂でも変更してはならないフィールド。
+// `resultVersion` は意図的に含めていない: パーサーが 1 に固定するので 2 つの改訂で値が異なることは
+// あり得ず、固定キーに入れても拒否が起きることはないため。
 const CHILD_AGENT_FIXED_KEYS = [
   'childRunId',
   'completion',
@@ -227,6 +273,7 @@ const TERMINAL_RUN_STATES: readonly ExtensionRunState[] = [
   'failed',
   'cancelled',
 ];
+// 【補足】「プロセス（または子セッション）がまだ起動していない」ことを示す実行状態群。
 const UNSTARTED_EXECUTION_STATES: ReadonlyArray<ExtensionExecutionState | null> =
   [null, 'intent', 'dispatch_started', 'not_started_proven'];
 const EXIT_SIGNAL_PATTERN = /^[A-Z][A-Z0-9]{0,15}$/;
@@ -241,6 +288,7 @@ function fail(message: string): never {
   throw new ManagedSessionRecordError(message);
 }
 
+// 【補足】プレーンオブジェクトでキーが keys と完全一致することを検証し、浅いコピーを返す。
 function closed<Key extends string>(
   value: unknown,
   keys: readonly Key[],
@@ -285,10 +333,13 @@ function same(left: unknown, right: unknown): boolean {
   return JSON.stringify(left) === JSON.stringify(right);
 }
 
+// 【補足】「一度だけ設定可」の検査: 前が null なら何にでも変われるが、設定済みなら変更不可。
 function setOnce(before: unknown, after: unknown): boolean {
   return before === null || same(before, after);
 }
 
+// 【補足】停止理由の検証: 閉じた値の集合に含まれ、run が終端状態のときに限り非 null で、
+// かつ run の終端状態（settled/failed/cancelled）に対応する理由であること。
 function stopReasonOf<Reason extends string>(
   value: ManagedSessionJsonValue,
   reasons: Record<string, readonly Reason[]>,
@@ -321,6 +372,8 @@ function stopReasonOf<Reason extends string>(
   return stopReason;
 }
 
+// 【補足】stopRequested フラグの検証: stop_requested で終わったなら要求フラグが必須。
+// quota_exceeded はクォータ系の run.reason と過不足なく対応しなければならない。
 function stopFlags(
   stopReason: string | null,
   stopRequestedValue: ManagedSessionJsonValue,
@@ -341,7 +394,7 @@ function stopFlags(
   return stopRequestedValue;
 }
 
-/** Parses the body of a `managed-child_run` schema version 1 record. */
+/** Parses the body of a `managed-child_run` schema version 1 record. （`managed-child_run` v1 レコード本体を解析する） */
 export function parseChildRun(value: unknown): AnyChildRun {
   const kind =
     typeof value === 'object' && value !== null
@@ -356,7 +409,7 @@ export function parseChildRun(value: unknown): AnyChildRun {
   );
 }
 
-/** Parses a `kind: "shell"` child run and refuses any other kind. */
+/** Parses a `kind: "shell"` child run and refuses any other kind. （`kind: "shell"` の子の実行を解析し、他の kind は拒否する） */
 export function parseChildShellRun(value: unknown): ChildRun {
   const record = parseChildRun(value);
   if (record.kind !== 'shell') {
@@ -372,6 +425,8 @@ function parseChildShellRecord(value: unknown): ChildRun {
   const run = parseExtensionRun(body.run);
   // A background Shell is started by one tool call and is observed through
   // its task projection and output Artifact; it has no delivery line.
+  // バックグラウンドシェルは 1 つのツール呼び出しで開始され、タスク投影と出力アーティファクトを
+  // 通じて観測される。配信ラインは持たない。
   if (
     run.executionCallId === null ||
     run.effectId !== null ||
@@ -416,6 +471,7 @@ function parseChildShellRecord(value: unknown): ChildRun {
     return output;
   });
   // Output needs a started process: nothing writes the manifest before one.
+  // 出力には起動済みプロセスが必要: 起動前にマニフェストを書くものはない。
   if (outputRef !== null && startReceiptRef === null) {
     fail('Child run outputRef needs a start receipt.');
   }
@@ -442,6 +498,9 @@ function parseChildShellRecord(value: unknown): ChildRun {
   // proven only by an observed settled execution under its receipt, a
   // pre-start failure lands on not_started_proven, and an honored stop or a
   // later failure settles the execution that the receipt proves started.
+  // 終端した run はすべて終了時の実行ラインを示す: 自然終了は、レシートの下で観測された settled 実行に
+  // よってのみ証明され、起動前の失敗は not_started_proven になり、受け入れられた停止や起動後の失敗は、
+  // レシートが起動を証明している実行を settled にする。
   if (run.state === 'settled' && execution !== 'settled') {
     fail('Child run settled needs its settled execution.');
   }
@@ -472,6 +531,8 @@ function parseChildShellRecord(value: unknown): ChildRun {
   }
   // Exit evidence is proven exactly when a Shell exits: a stop by anyone
   // else carries no exit status, and a failure proves none either.
+  // 終了の証拠はシェルが自分で終了したときにちょうど証明される: 他者による停止は終了ステータスを持たず、
+  // 失敗も同様に何も証明しない。
   if (
     stopReason === 'exited'
       ? exitCode === null && exitSignal === null
@@ -503,6 +564,8 @@ function parseChildSessionRun(
   // A child Session run is started by one tool call; its result travels
   // the session delivery line its relay scans, never an effect identity or
   // an external delivery.
+  // 子セッション実行は 1 つのツール呼び出しで開始される。その結果は、中継（relay）が走査する
+  // セッション配信ラインを通って届き、効果 ID や外部配信を使うことはない。
   if (
     run.executionCallId === null ||
     run.effectId !== null ||
@@ -519,12 +582,16 @@ function parseChildSessionRun(
   // A workflow run exists to run one workflow revision, so the launch
   // itself names it: the pin is required from the opening revision on,
   // never merely by the dispatch.
+  // ワークフロー実行は 1 つのワークフロー改訂を走らせるために存在するので、起動そのものがそれを指定する:
+  // ピンは最初の改訂から必須であり、ディスパッチ時点で初めて付くのでは不十分。
   if (kind === 'workflow' && run.definition === null) {
     fail('Workflow run must pin its workflow definition from launch.');
   }
   // The launched definition is pinned no later than the dispatch that
   // admits the creation; the shared successor rule makes it unaddable
   // after that dispatch, so its absence can never be repaired.
+  // 起動された定義は、作成を受け入れるディスパッチまでにピン留めされる。共通の後続ルールにより
+  // そのディスパッチ以降は追加できないため、欠けていたら二度と修復できない。
   if (
     run.execution !== null &&
     run.execution !== 'intent' &&
@@ -569,6 +636,9 @@ function parseChildSessionRun(
   // the mint alone never dispatches: a never-started proof may name the
   // Session it minted (the mint is exactly what survives the create→
   // attach window), everything before that proof may not.
+  // セッションはコントロールプレーンが作成を受け入れた時点で存在し、ID の発行（mint）だけでは
+  // ディスパッチされない: 未起動の証明（not_started_proven）は発行したセッションを名指ししてよい
+  // （発行こそが作成→アタッチの間の窓を生き延びるものだから）が、その証明より前の状態では名指しできない。
   if (
     childSessionId !== null &&
     run.execution !== 'not_started_proven' &&
@@ -586,6 +656,9 @@ function parseChildSessionRun(
   // the dispatch and unaddable once dispatched, like the definition pin.
   // The never-started proof is the one terminal that has no dispatch to
   // host from: minted, never dispatched, so never bound.
+  // 子が動くセッションはランタイムバインディングがホストし、それはディスパッチとともに設定され、
+  // 定義ピンと同様にディスパッチ後は追加できない。未起動の証明は、ホスト元となるディスパッチを持たない
+  // 唯一の終端: 発行済みだがディスパッチされておらず、したがってバインドもされていない。
   if (
     childSessionId !== null &&
     run.runtime === null &&
@@ -599,6 +672,11 @@ function parseChildSessionRun(
   // The same holds of a recoverable unknown dispatch: without the binding
   // it claimed, the re-attach and the original-result paths are both
   // unreachable, so the unknown could never be recovered as H0b frames it.
+  // 起動しなかったディスパッチ（not_started_proven）はバインディングを持たなくてよいが、ディスパッチ
+  // 自体がバインディングを欠くことはあってはならない。共通の後続ルールで後から追加できず、チェーンが
+  // アタッチに到達しなくなるため。回復可能な unknown ディスパッチも同様: 主張したバインディングが
+  // 無ければ、再アタッチと元結果取得の経路がどちらも到達不能になり、H0b が想定する形で unknown を
+  // 回復できなくなる。
   if (
     (run.execution === 'dispatch_started' ||
       run.execution === 'outcome_unknown') &&
@@ -620,6 +698,8 @@ function parseChildSessionRun(
   // The result and its receipt appear only together, in the revision that
   // settles the run: a half-result can never be committed early, and a
   // settled run carries both.
+  // 結果とそのレシートは、run を確定させる改訂で必ず一緒に現れる: 中途半端な結果が先にコミットされる
+  // ことはなく、settled な run は両方を持つ。
   if ((resultRef !== null) !== (terminalReceiptRef !== null)) {
     fail('Child run resultRef and terminalReceiptRef change only together.');
   }
@@ -646,6 +726,9 @@ function parseChildSessionRun(
   // child's own settled execution, a failure before creation lands on
   // not_started_proven, and an honored stop or a later failure settles the
   // execution that the child Session's existence proves started.
+  // 終端した run はすべて終了時の実行ラインを示す: 完了は子自身の settled 実行、作成前の失敗は
+  // not_started_proven になり、受け入れられた停止や後の失敗は、子セッションの存在が起動を証明している
+  // 実行を settled にする。
   if (run.state === 'settled' && run.execution !== 'settled') {
     fail('Child run settled needs its settled execution.');
   }
@@ -693,11 +776,14 @@ function parseChildSessionRun(
   });
 }
 
-/** A normalized relative directory: `.` or NFC text without `.`/`..` segments. */
+/** A normalized relative directory: `.` or NFC text without `.`/`..` segments. （正規化された相対ディレクトリ: `.`、または `.`/`..` セグメントを含まない NFC テキスト） */
+// 【補足】ワークスペース外へのパストラバーサル（path traversal）を防ぐためのセキュリティ検査。
 function isRelativeDirectory(value: string): boolean {
   if (value === '.') return true;
   // A drive spec (`C:/x`, drive-relative `C:x`) resolves absolute on
   // Windows — the platform the backslash clause defends.
+  // ドライブ指定（`C:/x`、ドライブ相対の `C:x`）は Windows では絶対パスとして解決される
+  // （バックスラッシュの条件が防いでいるのと同じプラットフォーム）。
   if (
     value.startsWith('/') ||
     value.endsWith('/') ||
@@ -726,6 +812,10 @@ function isRelativeDirectory(value: string): boolean {
  * Whether `value` may open its chain: a Shell's run opens with no stop
  * request and no output; a child Session run (either kind) opens with the
  * delivery planned, no Session created, no result and no stop request.
+ *
+ * 日本語
+ * `value` がチェーンを開始できるか: シェルの run は停止要求なし・出力なしで開始する。子セッション実行
+ * （どちらの種類も）は配信が planned、セッション未作成、結果なし、停止要求なしで開始する。
  */
 export function isChildRunStart(value: unknown): boolean {
   return accepts(() => {
@@ -753,6 +843,15 @@ export function isChildRunStart(value: unknown): boolean {
  * The result and its receipt need no set-once rule here: they appear
  * exactly at the settling revision, and the terminal freeze forbids any
  * restatement from then on.
+ *
+ * 日本語
+ * `next` が同じレコードの後の改訂として `previous` に続けるか（kind ごと）: 識別情報は固定、run は前進のみ、
+ * シェルの開始レシートは一度だけ設定されて以後変わらず、出力は増える方向にのみ変化し、子セッション実行の
+ * セッションは一度だけ作成され、どの kind でも停止要求は立てられても解除されない。そして run が終端に
+ * なると、子セッション実行の配信ライン以外はすべて凍結される。結果とそのレシートにはここで「一度だけ」
+ * ルールは不要: ちょうど確定の改訂で現れ、以後は終端の凍結によって書き直しが禁止されるため。
+ * 【補足】シェルの「出力は増える一方」は実装上、outputRef が非 null から null に戻らないことだけを
+ * 検査しており、マニフェスト内容の増加自体はここでは確認していない。
  */
 export function isChildRunSuccessor(previous: unknown, next: unknown): boolean {
   return accepts(() => {
@@ -778,6 +877,8 @@ export function isChildRunSuccessor(previous: unknown, next: unknown): boolean {
     // Once the run is terminal the record changes only its delivery line:
     // the run's own freeze confines movement to the delivery, and nothing
     // outside the run may change at all.
+    // run が終端になると、レコードは配信ラインだけを変更する: run 自体の凍結により動きは配信に限られ、
+    // run の外側は一切変更できない。
     if (TERMINAL_RUN_STATES.includes(before.run.state)) {
       const beforeRest = { ...before, run: null };
       const afterRest = { ...after, run: null };

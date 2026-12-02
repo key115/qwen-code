@@ -19,6 +19,14 @@
 import type { DisplayMode } from '../backends/types.js';
 import type { PermissionMode } from '../../hooks/types.js';
 
+// 【補足】このファイルの役割: エージェントチーム（リーダー 1 人＋メンバー最大 10 人が協調する機能）で
+// 使う型と定数の定義のみを置く（実行時ロジックは無い）。`interface` は Java のインターフェースと違い
+// 「オブジェクトの形」を表す構造的型で、JSON に保存・復元するデータにそのまま使える。
+// 主な利用元: ./TeamManager.ts（チーム実行の中心）、./tasks.ts（SwarmTask の永続化）、./teamHelpers.ts
+// （ディレクトリ名・色の割り当て）、./identity.ts（TeammateIdentity）、packages/core/src/tools/team-create.ts /
+// task-update.ts / send-message.ts などのツール実装。
+// `import type` は型だけを取り込む構文で、コンパイル後の JS には残らない。
+
 // ─── Team File ──────────────────────────────────────────────
 //
 // 日本語
@@ -83,7 +91,7 @@ export interface TeamAllowedPath {
  * リーダー以外のチームメンバー一人です。
  */
 export interface TeamMember {
-  /** Unique agent ID (convention: "name@teamName"). */
+  /** Unique agent ID (convention: "name@teamName"). （一意なエージェント ID です。慣例として "名前@チーム名" の形式にします。） */
   agentId: string;
   /** Human-readable name. （人が読める名前です。） */
   name: string;
@@ -125,6 +133,8 @@ export interface TeamMember {
 /** Task status values. （タスクの状態の値です。） */
 export type SwarmTaskStatus = 'pending' | 'in_progress' | 'completed';
 
+// 【補足】メンバー間で共有するタスク。blocks / blockedBy でタスク間の依存関係（DAG）を表し、
+// blockedBy が全て完了するまでそのタスクは着手できない想定。ID は数値の連番を文字列で持つ（./tasks.ts が採番）。
 /**
  * A single task in the distributed task system.
  * Persisted as `~/.qwen/tasks/{teamName}/{id}.json`.
@@ -158,6 +168,8 @@ export interface SwarmTask {
 // 日本語
 // 実行時のコンテキスト
 
+// 【補足】TeamFile がディスクに保存される永続データなのに対し、TeamContext はメモリ上（Config）だけに持つ
+// 実行時状態。teammates の `Record<string, {...}>` はキーが文字列の連想配列型（Java の Map<String, X> 相当だが実体は普通のオブジェクト）。
 /**
  * Runtime context for an active team session.
  * Set on TeamCreate, cleared on TeamDelete. Stored on Config.
@@ -195,7 +207,7 @@ export interface TeamContext {
  * チームメンバーの識別情報です。同じプロセス内では AsyncLocalStorage で解決します。フェーズ 2 のペイン方式では動的コンテキストで解決します。
  */
 export interface TeammateIdentity {
-  /** Unique agent ID (convention: "name@teamName"). */
+  /** Unique agent ID (convention: "name@teamName"). （一意なエージェント ID です。慣例として "名前@チーム名" の形式にします。） */
   agentId: string;
   /** Human-readable agent name. （人が読めるエージェント名です。） */
   agentName: string;
@@ -214,7 +226,7 @@ export interface TeammateIdentity {
 // ─── Constants ──────────────────────────────────────────────
 //
 // 日本語
-// 定数
+// 定数の定義（コンスタント）
 
 /** Maximum number of teammates allowed per team. （一つのチームに参加できるチームメンバーの最大数です。） */
 export const MAX_TEAMMATES = 10;
@@ -249,7 +261,9 @@ export const TEAMMATE_COLORS = [
   '#98D8C8', // mint（ミントグリーン）
   '#DDA0DD', // plum（プラム色）
   '#F0E68C', // khaki（カーキ色）
-  '#87CEEB', // sky blue（空色）
+  '#87CEEB', // sky blue（空色のブルー）
   '#FFB347', // orange（オレンジ色）
-  '#B0E0E6', // powder blue（淡い青）
+  '#B0E0E6', // powder blue（パウダーブルー、淡い青）
 ] as const;
+// 【補足】`as const` で配列を読み取り専用のタプル型（各要素がリテラル型）にする。実際の割り当ては
+// ./teamHelpers.ts で行い、「先頭から未使用の色を選び、全部使用中なら先頭に戻る」方式。

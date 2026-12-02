@@ -4,6 +4,18 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: 設定された全 MCP（Model Context Protocol）サーバーへの接続を管理する
+// McpClientManager を定義する。主な責務:
+//   - 起動時/設定変更時のツール発見（discoverAllMcpTools 系）と ToolRegistry への登録
+//   - サーバーごとの McpClient の生成・切断・再接続、ヘルスチェック（定期 ping）と自動再接続
+//   - クライアント数の予算（budget。warn/enforce/off）管理と、警告・拒否イベントの通知
+//   - 共有トランスポートプール（mcp-transport-pool.ts）経由の接続（daemon/serve モード）
+//   - 遅延起動（lazy spawn）のサーバーに対するリソース読み込み（readResource）
+// 主な呼び出し元: packages/core/src/tools/tool-registry.ts（ToolRegistry が McpClientManager を保持し
+// discoverAllTools 等から呼ぶ）、packages/core/src/config/config.ts。
+// 関連: ./mcp-client.ts（個々の接続）、./mcp-pool-key.ts / ./mcp-pool-entry.ts / ./mcp-transport-pool.ts（共有プール）、
+// ./mcp-workspace-budget.ts（ワークスペース単位の予算）。
+
 import type { Config, MCPServerConfig } from '../config/config.js';
 import { isSdkMcpServerConfig } from '../config/config.js';
 import type { ToolRegistry } from './tool-registry.js';
@@ -33,6 +45,14 @@ import type { ReadResourceResult } from '@modelcontextprotocol/sdk/types.js';
 // `import('...')` types to avoid pulling in their RUNTIME code, but
 // mcp-pool-key.ts is pure utility (hash + string concat) with no
 // runtime side effects, so a static value import is fine.
+//
+// 日本語
+// discoverAllMcpToolsViaPool の差分計算のために `connectionIdOf` を読み込む。mcp-pool-key.ts は
+// こちらから `mcpTransportOf` を import しているが、葉（leaf）モジュールからの静的 import は安全である。
+// その import は値レベルの逆向き依存だが、ES モジュールの巻き上げ（hoisting）によって両者の
+// トップレベルコードが動く前に解決される。他のプールモジュール（mcp-transport-pool.ts、
+// mcp-pool-entry.ts）は実行時コードを読み込まないよう意図的に `import('...')` 型を使っているが、
+// mcp-pool-key.ts は副作用のない純粋なユーティリティ（ハッシュと文字列連結）なので、静的な値 import で問題ない。
 import { connectionIdOf } from './mcp-pool-key.js';
 import type { ConnectionId } from './mcp-pool-events.js';
 import {
@@ -47,27 +67,33 @@ import { warnOnUnmatchedEagerToolEntries } from '../permissions/eager-allowlist-
 import { warnOnUnmatchedDisabledToolEntries } from '../permissions/disabled-tools-coverage.js';
 
 const debugLogger = createDebugLogger('MCP');
+// 【補足】実行時に追加される MCP 設定に付く内部フラグ名。「同名サーバーが既に無い場合だけ追加する」
+// ことを示す目的と思われる。【推測】
 export const RUNTIME_MCP_IF_ABSENT_CONFIG_FLAG = '__qwenRuntimeMcpIfAbsent';
 
 /**
  * Configuration for MCP health monitoring
+ *
+ * 日本語
+ * MCP ヘルスモニタリングの設定。
  */
 export interface MCPHealthMonitorConfig {
-  /** Health check interval in milliseconds (default: 30000ms) */
+  /** Health check interval in milliseconds (default: 30000ms) （ヘルスチェック間隔（ミリ秒、既定 30000ms）） */
   checkIntervalMs: number;
-  /** Number of consecutive failures before marking as disconnected (default: 3) */
+  /** Number of consecutive failures before marking as disconnected (default: 3) （切断とみなすまでの連続失敗回数（既定 3）） */
   maxConsecutiveFailures: number;
-  /** Enable automatic reconnection (default: true) */
+  /** Enable automatic reconnection (default: true) （自動再接続を有効にするか（既定 true）） */
   autoReconnect: boolean;
-  /** Delay before reconnection attempt in milliseconds (default: 5000ms) */
+  /** Delay before reconnection attempt in milliseconds (default: 5000ms) （再接続を試みるまでの待ち時間（ミリ秒、既定 5000ms）） */
   reconnectDelayMs: number;
 }
 
+// 【補足】ヘルスモニタの既定値。
 const DEFAULT_HEALTH_CONFIG: MCPHealthMonitorConfig = {
-  checkIntervalMs: 30000, // 30 seconds
+  checkIntervalMs: 30000, // 30 seconds （30 秒ごと）
   maxConsecutiveFailures: 3,
   autoReconnect: true,
-  reconnectDelayMs: 5000, // 5 seconds
+  reconnectDelayMs: 5000, // 5 seconds （5 秒待つ）
 };
 
 /**
@@ -81,6 +107,15 @@ const DEFAULT_HEALTH_CONFIG: MCPHealthMonitorConfig = {
  * Picked 0.75 to mirror `slow_client_warning`
  * (`eventBus.ts:WARN_THRESHOLD_RATIO`) — same rationale: "warning"
  * fires before "error" with enough headroom for the operator to act.
+ *
+ * 日本語
+ * スナップショット方式の予算セル（v1）とプッシュイベント型の状態機械の両方で使う、二重しきい値
+ * ヒステリシス（hysteresis）の上側しきい値。`reservedSlots.size / clientBudget` がこの割合を
+ * 上向きに越えると `budget_warning` イベントが発火し、状態が「発火済み」に切り替わる。次に発火
+ * させるには、一度 `MCP_BUDGET_REARM_FRACTION` を下回る必要がある。
+ *
+ * 0.75 は `slow_client_warning`（`eventBus.ts:WARN_THRESHOLD_RATIO`）に合わせたもので、理由も同じ:
+ * 「エラー」より前に、運用者が対処できる余裕を持って「警告」を出すため。
  */
 export const MCP_BUDGET_WARN_FRACTION = 0.75 as const;
 
@@ -90,6 +125,11 @@ export const MCP_BUDGET_WARN_FRACTION = 0.75 as const;
  * state machine re-arms — so a server that flaps just above 0.75
  * doesn't produce a flood of identical warnings. Mirrors
  * `eventBus.ts:WARN_RESET_RATIO` (0.375 = half of the warn fraction).
+ *
+ * 日本語
+ * ヒステリシス状態機械の下側しきい値。警告が発火した後、比率がこの割合を下回るまで再武装
+ * （re-arm）しない。これにより 0.75 のすぐ上で上下するサーバーが同じ警告を大量に出すのを防ぐ。
+ * `eventBus.ts:WARN_RESET_RATIO`（0.375 = 警告割合の半分）に合わせている。
  */
 export const MCP_BUDGET_REARM_FRACTION = 0.375 as const;
 
@@ -107,6 +147,18 @@ export const MCP_BUDGET_REARM_FRACTION = 0.375 as const;
  *   per-server cell shows `errorKind: 'budget_exhausted'`, and the
  *   server name lands in `refusedServerNames`. Refusal is deterministic
  *   by `Object.entries(servers)` declaration order.
+ *
+ * 日本語
+ * MCP クライアントのガードレールにおける予算の強制モード。
+ *
+ * `off` — 計数に基づく強制を行わない（予算未設定時の既定）。`getMcpClientAccounting()` は純粋な
+ *   可観測性（observability）のために引き続き使え、スロット予約は何もしない。
+ * `warn` — 計測のみ。予約スロットは予算を超えても設定された集合を追跡し続けるので、運用者は
+ *   スナップショットで `liveCount > budget` を確認できる。接続は一切拒否しない。スナップショットの
+ *   利用側は `liveCount >= 0.75 * budget` で警告セルを表示する。
+ * `enforce` — 厳格な上限。予算を超える接続は拒否され、サーバーごとのセルに
+ *   `errorKind: 'budget_exhausted'` が表示され、サーバー名が `refusedServerNames` に入る。
+ *   どれを拒否するかは `Object.entries(servers)` の宣言順で決定的に決まる。
  */
 export type McpBudgetMode = 'enforce' | 'warn' | 'off';
 
@@ -118,9 +170,15 @@ export interface McpBudgetConfig {
    * enforces its own copy of the cap independently).
    * shared MCP pool will graduate this to per-workspace.
    * `undefined` = unlimited.
+   *
+   * 日本語
+   * **ACP セッションごと** の稼働 MCP クライアント数の上限（v1。R4 レビューでのスコープ修正 —
+   * `acpAgent.newSessionConfig` はセッションごとに新しい `Config`/`McpClientManager` を作るため、
+   * 各セッションが独立に自分の上限を強制する）。共有 MCP プールの導入でワークスペース単位に
+   * 格上げされる予定。`undefined` は無制限。
    */
   clientBudget?: number;
-  /** Behavior at and above the cap. `off` when `clientBudget` is undefined. */
+  /** Behavior at and above the cap. `off` when `clientBudget` is undefined. （上限到達以降の振る舞い。`clientBudget` が undefined なら `off`） */
   budgetMode: McpBudgetMode;
   /**
    * optional callback invoked by the manager when a budget
@@ -130,6 +188,13 @@ export interface McpBudgetConfig {
    * provided by `acpAgent.newSessionConfig` and translates each event
    * into a `connection.extNotification(...)` call carrying the
    * sessionId. Absent in `off` mode (state machine is dormant).
+   *
+   * 日本語
+   * 予算のしきい値を越えたとき（`'budget_warning'`）や、発見処理の 1 パスで 1 つ以上のサーバーが
+   * 拒否されたとき（`'refused_batch'`）にマネージャーが呼ぶ任意のコールバック。マネージャーは ACP の
+   * 通信型から切り離されたままで、コールバックは `acpAgent.newSessionConfig` が提供し、各イベントを
+   * sessionId 付きの `connection.extNotification(...)` 呼び出しに変換する。`off` モードでは存在しない
+   * （状態機械は休止している）。
    */
   onBudgetEvent?: (event: McpBudgetEvent) => void;
 }
@@ -139,6 +204,11 @@ export interface McpBudgetConfig {
  * `transport` is the family resolved at refusal time via `mcpTransportOf`;
  * `reason` is `'budget_exhausted'` until additional refusal causes are
  * defined.
+ *
+ * 日本語
+ * `'refused_batch'` イベントのペイロードに含まれる、拒否されたサーバー 1 件分。`transport` は拒否時に
+ * `mcpTransportOf` で判定したトランスポート種別。`reason` は追加の拒否理由が定義されるまでは
+ * `'budget_exhausted'` のみ。
  */
 export interface McpRefusedServer {
   name: string;
@@ -159,6 +229,17 @@ export interface McpRefusedServer {
  *   `lastRefusedServerNames.length > 0`, OR as a length-1 batch on the
  *   `readResource` lazy-spawn refusal path. `mode` is the literal
  *   `'enforce'` because `warn` mode never refuses.
+ *
+ * 日本語
+ * `onBudgetEvent` に送られるガードレールイベントの判別共用体（discriminated union。`kind` で種類を判別）。
+ *
+ * - `budget_warning` は `reservedSlots.size / clientBudget >= MCP_BUDGET_WARN_FRACTION` を上向きに
+ *   越えたときに発火し、比率が `MCP_BUDGET_REARM_FRACTION` を下回って初めて再武装する。
+ *   `liveCount`（CONNECTED のクライアント数）と `reservedCount`（進行中の予約を含む設定済み集合）の
+ *   両方を持つので、SDK 利用側はどちらの観点でも表示できる。
+ * - `refused_batch` は `discoverAllMcpTools*` の 1 パスごとに `lastRefusedServerNames.length > 0` なら
+ *   1 回発火する。また `readResource` の遅延起動が拒否された経路では長さ 1 のバッチとして発火する。
+ *   `warn` モードは拒否しないので `mode` はリテラル `'enforce'` 固定。
  */
 export type McpBudgetEvent =
   | {
@@ -178,7 +259,7 @@ export type McpBudgetEvent =
       mode: 'enforce';
     };
 
-/** Transport family per `MCPServerConfig`. `unknown` covers misconfigured entries. */
+/** Transport family per `MCPServerConfig`. `unknown` covers misconfigured entries. （`MCPServerConfig` ごとのトランスポート種別。設定不備のエントリは `unknown`） */
 export type McpTransportKind =
   | 'stdio'
   | 'sse'
@@ -192,17 +273,22 @@ export type McpTransportKind =
  * read-only `GET /workspace/mcp` route fans this out via the ACP
  * `qwen/status/workspace/mcp` ext-method. `subprocessCount` is the
  * value `pgrep -P` baseline harness can validate against.
+ *
+ * 日本語
+ * マネージャーの稼働中＋予約済み MCP 状態のスナップショット。デーモンの読み取り専用
+ * `GET /workspace/mcp` ルートが ACP の `qwen/status/workspace/mcp` 拡張メソッド経由でこれを配信する。
+ * `subprocessCount` は `pgrep -P` を基準とするテストハーネスが照合できる値である。
  */
 export interface McpClientAccounting {
-  /** Live (`MCPServerStatus.CONNECTED`) client count, all transports. */
+  /** Live (`MCPServerStatus.CONNECTED`) client count, all transports. （稼働中（CONNECTED）のクライアント数。全トランスポート合計） */
   total: number;
-  /** Live client count split by transport family. */
+  /** Live client count split by transport family. （トランスポート種別ごとの稼働クライアント数） */
   byTransport: Record<McpTransportKind, number>;
-  /** stdio + websocket — the only transports that spawn an OS process. */
+  /** stdio + websocket — the only transports that spawn an OS process. （stdio + websocket。OS プロセスを起動する唯一のトランスポート） */
   subprocessCount: number;
-  /** Server names currently holding a budget slot (in or over the cap). */
+  /** Server names currently holding a budget slot (in or over the cap). （現在予算スロットを保持しているサーバー名（上限内・超過とも）） */
   reservedSlots: string[];
-  /** Server names refused during the most recent `discoverAllMcpTools*` pass. */
+  /** Server names refused during the most recent `discoverAllMcpTools*` pass. （直近の `discoverAllMcpTools*` パスで拒否されたサーバー名） */
   refusedServerNames: string[];
 }
 
@@ -212,6 +298,12 @@ export interface McpClientAccounting {
  * time refusals don't throw (they're recorded in `refusedServerNames`
  * and reported via the snapshot), because the discovery loop is
  * best-effort and a thrown error would cancel sibling connects.
+ *
+ * 日本語
+ * 稼働数が既に `clientBudget` に達し、かつ `budgetMode === 'enforce'` のときに、`readResource` の
+ * 遅延起動経路で投げられる。発見時の拒否は例外を投げない（`refusedServerNames` に記録され
+ * スナップショットで報告される）。発見ループはベストエフォートであり、例外を投げると兄弟の接続まで
+ * 中止されてしまうため。
  */
 export class BudgetExhaustedError extends Error {
   readonly serverName: string;
@@ -225,6 +317,12 @@ export class BudgetExhaustedError extends Error {
    * accurate quantity blocking this new server from getting in.
    * `getMcpClientAccounting().total` would have been the genuine
    * "live" count and is a different number.
+   *
+   * 日本語
+   * 現在予約されているスロット数（拒否時点の `reservedSlots.size`）。`liveCount` から改名された。
+   * `reservedSlots` は予約したサーバー「名」を追跡しており、CONNECTED のクライアント数ではない —
+   * 予約済みで切断中のサーバーもスロットを消費し、それこそがこの新規サーバーを阻んでいる正確な量
+   * だからである。本当の「稼働」数は `getMcpClientAccounting().total` で、別の数値になる。
    */
   readonly reservedCount: number;
   constructor(serverName: string, budget: number, reservedCount: number) {
@@ -259,6 +357,20 @@ export class BudgetExhaustedError extends Error {
  * `sdk` is checked first because `SDK_MCP_SERVER_FIELDS` may coexist
  * with a placeholder `command` — without the sdk-first order, an
  * in-process SDK server would mis-report as `stdio`.
+ *
+ * 日本語
+ * `MCPServerConfig` をトランスポート種別に対応付ける。`mcp-client.ts:createTransport` の判定順
+ * （sdk → httpUrl → url → command）に揃えているが、将来を見越した例外が 1 つある: `tcp` は
+ * `MCPServerConfig` 上のフィールドの宣言意図どおり `websocket` に対応付けるが、`createTransport` は
+ * まだ websocket トランスポートを生成しない。`tcp` と `command` の両方を持つ設定は、計数スナップショット
+ * 上は `websocket` と表示される一方、実際の接続は `command` 経路で `stdio` として行われる。そのため
+ * `subprocessCount = stdio + websocket` の計算は、現時点では「実際の websocket サブプロセスが存在しない」
+ * ことにより正しいだけであり、websocket トランスポートが実装されたら見直しが必要。これは今後の
+ * コア側の判断事項: (a) createTransport に WS を実装する、か (b) `MCPServerConfig` と両マッパーから
+ * `tcp` を削除する、か。
+ *
+ * `sdk` を最初に判定するのは、`SDK_MCP_SERVER_FIELDS` がプレースホルダーの `command` と共存しうる
+ * ためで、sdk 優先の順序でないとプロセス内 SDK サーバーが `stdio` と誤報告されてしまう。
  */
 export function mcpTransportOf(config: MCPServerConfig): McpTransportKind {
   if (isSdkMcpServerConfig(config)) return 'sdk';
@@ -281,6 +393,15 @@ export function mcpTransportOf(config: MCPServerConfig): McpTransportKind {
  *   stderr breadcrumb is written so the misconfiguration is visible.
  * `QWEN_SERVE_MCP_BUDGET_MODE` — `enforce|warn|off`. Defaults to
  *   `warn` when a budget is set, `off` otherwise.
+ *
+ * 日本語
+ * コンストラクタの呼び出し側が予算設定を渡さない場合に、環境変数から予算設定を解決する。
+ * デーモンモード（`qwen serve`）は `qwen --acp` 子プロセスを起動する際にこれらを設定する。単独の
+ * `qwen` 起動ではこれらは未設定で、従来どおり `{ budgetMode: 'off' }`（強制なし）になる。
+ *
+ * `QWEN_SERVE_MCP_CLIENT_BUDGET` — 正の整数。数値でない・0・負・NaN は拒否（未設定扱い）し、
+ *   設定ミスが見えるよう stderr に痕跡（breadcrumb）を書き出す。
+ * `QWEN_SERVE_MCP_BUDGET_MODE` — `enforce|warn|off`。予算が設定されていれば既定 `warn`、なければ `off`。
  */
 function readBudgetFromEnv(): McpBudgetConfig {
   const rawBudget = process.env['QWEN_SERVE_MCP_CLIENT_BUDGET'];
@@ -290,6 +411,10 @@ function readBudgetFromEnv(): McpBudgetConfig {
     // Parse strictly as a decimal integer: Number('0x10')=16, Number('1e2')=100
     // and Number('1.0')=1 all pass isInteger, so a loose parse would silently
     // accept them. Only plain decimal digits should set a budget.
+    //
+    // 日本語
+    // 厳密に 10 進整数として解析する: Number('0x10')=16、Number('1e2')=100、Number('1.0')=1 はどれも
+    // isInteger を通過するため、緩い解析では黙って受け入れてしまう。素の 10 進数字だけで予算を設定する。
     const trimmed = rawBudget.trim();
     const parsed = Number(trimmed);
     if (/^\d+$/.test(trimmed) && Number.isSafeInteger(parsed) && parsed > 0) {
@@ -303,6 +428,12 @@ function readBudgetFromEnv(): McpBudgetConfig {
       // this function runs — has no such validation. Surface a
       // boot breadcrumb so operators see the misconfiguration in
       // journald / docker logs.
+      //
+      // 日本語
+      // 運用者のタイプミス（`QWEN_SERVE_MCP_CLIENT_BUDGET=abc` など）は、以前は何の表示もなく
+      // 「予算なし」に落ちていた。CLI の親（`commands/serve.ts` + `run-qwen-serve.ts`）は検証して例外を
+      // 投げるが、この関数が動く ACP 子プロセスにはその検証がない。起動時の痕跡を出して、運用者が
+      // journald / docker のログで設定ミスに気付けるようにする。
       process.stderr.write(
         `qwen serve: ignoring invalid QWEN_SERVE_MCP_CLIENT_BUDGET=` +
           `'${rawBudget}' (expected positive integer); ` +
@@ -319,6 +450,10 @@ function readBudgetFromEnv(): McpBudgetConfig {
       // above. Unknown mode value silently fell through to the
       // budget-driven default; now it gets a stderr line so the
       // typo is visible.
+      //
+      // 日本語
+      // 上の予算の痕跡と同じく運用者に見せるため。未知のモード値は以前は予算に基づく既定値へ黙って
+      // 落ちていたが、今はタイプミスが見えるよう stderr に 1 行出す。
       process.stderr.write(
         `qwen serve: ignoring invalid QWEN_SERVE_MCP_BUDGET_MODE=` +
           `'${rawMode}' (expected enforce|warn|off); falling back to ` +
@@ -346,6 +481,20 @@ function readBudgetFromEnv(): McpBudgetConfig {
   // this combination; the env-var fallback path (used by the ACP
   // child) was the laggard. Now mirrors the R7 #6 invalid-value
   // breadcrumb pattern.
+  //
+  // 日本語
+  // 予算なしモードの格下げ。当初は `enforce` だけを格下げしていたが、予算しきい値のない `warn` モードも
+  // 同様に無意味である: 予算が undefined では `liveCount >= 0.75 * budget` の比較が真になることはなく、
+  // 対処可能なものは何も発火しない。両方を `off` に格下げすることで、`emitBudgetTelemetry` におけるコメントと
+  // コードの不一致（以前は `mode !== 'off' ⇒ clientBudget が定義済み` と主張していたが、enforce では真、
+  // この修正までは warn では偽だった）を解消している。
+  //
+  // R9 #7: 格下げが起きたら stderr に痕跡を出す。修正前は格下げが無言で行われていた —
+  // 運用者が Docker Compose / k8s の環境変数で対応する予算なしに `QWEN_SERVE_MCP_BUDGET_MODE=enforce` を
+  // 設定すると、デーモンは問題なく起動し、スナップショットは `budgetMode: 'off'` を示し、強制が黙って
+  // 無効化されていた。CLI ハンドラーと `runQwenServe` の経路はどちらもこの組み合わせで例外を投げるが、
+  // 環境変数によるフォールバック経路（ACP 子プロセスが使う）だけが遅れていた。今は R7 #6 の不正値
+  // 痕跡パターンに揃えている。
   if (
     (budgetMode === 'enforce' || budgetMode === 'warn') &&
     clientBudget === undefined
@@ -371,6 +520,16 @@ function readBudgetFromEnv(): McpBudgetConfig {
  * fields it cares about and keeps the constructor signature stable
  * across future additions (e.g. when the health-monitor wire-up
  * lands a new `reconnectStrategy` knob).
+ *
+ * 日本語
+ * `McpClientManager` 構築用のオプションオブジェクト。以前の末尾 5 つの位置引数
+ * （`eventEmitter`、`sendSdkMcpMessage`、`healthConfig`、`budgetConfig`、`pool`）を置き換える。
+ * 修正前は、末尾の `pool` 引数に到達するためにテストの各所で 4 つの `undefined` を明示的に渡す必要があり、
+ * 固定位置のため並べ替えなしにオプションを追加することもできなかった。オプションオブジェクト形式なら
+ * 呼び出し側は関心のあるフィールドだけを名前で指定でき、将来の追加（例: ヘルスモニタの配線で
+ * `reconnectStrategy` 設定が加わる場合）でもコンストラクタのシグネチャが安定する。
+ * 【補足】`import('./mcp-transport-pool.js').McpTransportPool` は型だけを参照するインライン import 型で、
+ * 実行時にモジュールを読み込まない（循環依存・起動コストの回避）。
  */
 export interface McpClientManagerOptions {
   eventEmitter?: EventEmitter;
@@ -384,6 +543,16 @@ export interface McpClientManagerOptions {
  * Manages the lifecycle of multiple MCP clients, including local child processes.
  * This class is responsible for starting, stopping, and discovering tools from
  * a collection of MCP servers defined in the configuration.
+ *
+ * 日本語
+ * ローカルの子プロセスを含む、複数の MCP クライアントのライフサイクルを管理する。
+ * このクラスは、設定で定義された MCP サーバー群の起動・停止と、ツールの発見を担う。
+ * 【補足】主なフィールド:
+ *   - clients: サーバー名 → McpClient（単一セッション経路の接続）
+ *   - healthCheckTimers / consecutiveFailures / isReconnecting: ヘルスチェックと再接続の状態
+ *   - serverDiscoveryPromises: サーバーごとの進行中の発見処理（重複起動の防止）
+ *   - reservedSlots ほか: 予算（budget）の管理
+ *   - pool / pooledConnections: 共有トランスポートプール経路の接続
  */
 export class McpClientManager {
   private clients: Map<string, McpClient> = new Map();
@@ -409,6 +578,16 @@ export class McpClientManager {
    * covers the discovery-time metadata (trust / alwaysLoadTools / includeTools /
    * excludeTools) so editing those re-applies it. Set on successful connect;
    * cleared on every teardown path so a stale key can't mask a later change.
+   *
+   * 日本語
+   * 接続中のサーバーごとに、最後に接続したときの設定から求めた単一セッション用の「接続済み設定キー」を
+   * 保持する（{@link singleSessionConnectedKeyOf} を参照）。単一セッション経路専用で、プールモードでは
+   * `pooledConnections[].transportId` と独自の `desiredIds` 差分でトランスポートの同一性を追跡する。
+   * これにより `discoverAllMcpToolsIncremental` は、接続済みサーバーの設定がその場で変更されたことを
+   * 検出し、古い設定のまま放置せずに再接続できる。トランスポートのみを見る `connectionIdOf` と異なり、
+   * このキーは発見時のメタデータ（trust / alwaysLoadTools / includeTools / excludeTools）も含むので、
+   * それらを編集すると再適用される。接続成功時に設定し、あらゆる切断経路でクリアするので、古いキーが
+   * 後の変更を覆い隠すことはない。
    */
   private readonly connectedConfigKeys = new Map<string, string>();
 
@@ -419,6 +598,14 @@ export class McpClientManager {
    * past the cap. `enforce` mode refuses past the cap; `warn` mode
    * over-reserves so accounting reflects the configured set; `off`
    * doesn't reserve at all.
+   *
+   * 日本語
+   * 予算の帳簿。スロットは発見ループ内で、どの `await client.connect()` よりも前に、サーバー名で
+   * 同期的に予約される。そのため `Promise.all(discoveryPromises)` が上限を越えて 2 つ目の接続を
+   * 割り込ませることはない。`enforce` モードは上限超過を拒否し、`warn` モードは計数が設定済み集合を
+   * 反映するよう超過して予約し、`off` はそもそも予約しない。
+   * 【補足】JavaScript はシングルスレッドのイベントループなので、await を挟まない同期処理の間は
+   * 他の処理が割り込まない。これを利用してロックなしで予約の一貫性を保っている。
    */
   private readonly reservedSlots = new Set<string>();
   private readonly clientBudget?: number;
@@ -437,6 +624,16 @@ export class McpClientManager {
    * Lifetime: `add` after `tryReserveSlot` returns `'reserved'`
    * with the `.has` guard, `delete` in success / catch / finally
    * cleanup. Idempotent — multiple deletes are no-ops.
+   *
+   * 日本語
+   * 進行中の `discoverMcpToolsForServerInternal` 呼び出しによって、スロットが新規に予約された
+   * （`'already_held'` ではない）サーバー名。`runWithDiscoveryTimeout` のタイムアウト処理が、強制タイム
+   * アウト時にスロットを解放するかを判断するのに読む — 新規予約は解放する（サーバーは一度も接続して
+   * おらず、そのスロットが他のサーバーを恒久的に塞ぐべきではない）。`'already_held'` の再接続は
+   * スロットを保持する（以前は健全だったサーバーが、一時的なタイムアウトで恒久的に降格されるべきでない）。
+   *
+   * 寿命: `tryReserveSlot` が `'reserved'` を返した後に `.has` ガード付きで `add` し、成功 / catch /
+   * finally の後始末で `delete` する。冪等であり、複数回の delete は何もしない。
    */
   private readonly freshReservations = new Set<string>();
   /**
@@ -444,6 +641,10 @@ export class McpClientManager {
    * Reset at the start of each pass; survives between passes so a
    * snapshot taken between discoveries still shows the last set of
    * refusals to operators.
+   *
+   * 日本語
+   * 直近の `discoverAllMcpTools*` パスで拒否されたサーバー。各パスの開始時にリセットされ、パス間では
+   * 保持されるので、発見と発見の間に取ったスナップショットでも運用者に直近の拒否集合を示せる。
    */
   private lastRefusedServerNames: string[] = [];
   /**
@@ -462,6 +663,17 @@ export class McpClientManager {
    * refusal set with correct transport metadata. The push-event
    * idempotency invariant is held by the separate
    * `pendingRefusalNames` queue, not by clearing this map.
+   *
+   * 日本語
+   * `lastRefusedServerNames` の各エントリについて、拒否時に判定したトランスポート種別（`stdio`/`http`/...）。
+   * `'refused_batch'` イベントのペイロードはサーバーごとのトランスポートを含むので、ダッシュボードは
+   * 設定を再走査せずに「どの種類のサーバーが拒否されたか」を集計できる。
+   *
+   * 寿命は `lastRefusedServerNames` と同じ: 各 `discoverAllMcpTools*` パスの開始時、`stop()` 時、
+   * `dropRefusalEntry`（運用者がサーバーを削除/切断した）時にリセットされる。`emitRefusedBatchIfAny`
+   * ではクリアしない — 契約上、スナップショットから見える拒否状態はパス間で保持されるので、パス間の
+   * スナップショットでも直近の拒否集合を正しいトランスポート情報付きで報告できる。プッシュイベントの
+   * 冪等性は、このマップのクリアではなく別の `pendingRefusalNames` キューで保たれる。
    */
   private lastRefusedTransports = new Map<string, McpTransportKind>();
   /**
@@ -474,6 +686,13 @@ export class McpClientManager {
    * `emitRefusedBatchIfAny` drains and clears this set without
    * touching `lastRefusedServerNames`. Empty whenever there are no
    * unsent refusals, regardless of pass.
+   *
+   * 日本語
+   * まだプッシュイベントとして送出していない拒否名のキュー。`lastRefusedServerNames` はスナップショットから
+   * 見える状態であり、パス間で保持されなければならない（契約）。プッシュイベント経路には別の計数が必要で、
+   * 単一サーバー / readResource の拒否で発火した長さ 1 のバッチが、一括パス終了時の呼び出しで再送出され
+   * ないようにする。`refuseAndLog` は両方に追加し、`emitRefusedBatchIfAny` は `lastRefusedServerNames` には
+   * 触れずにこの集合を取り出してクリアする。未送出の拒否が無ければ、パスに関係なく常に空。
    */
   private pendingRefusalNames = new Set<string>();
   /**
@@ -483,6 +702,12 @@ export class McpClientManager {
    * Stays `true` permanently in `off` mode (the state machine
    * short-circuits before touching it). Initial value `true` so the
    * first crossing during a session always fires.
+   *
+   * 日本語
+   * `'budget_warning'` イベントのヒステリシス状態。`true` は「次に 75% を上向きに越えたら発火する」、
+   * `false` は「警告は発火済みで、比率が 37.5% を下回って再武装するのを待っている」を意味する。
+   * `off` モードでは状態機械がこれに触れる前に打ち切るので恒久的に `true` のまま。初期値 `true` に
+   * より、セッション中の最初の越境は必ず発火する。
    */
   private warnArmed = true;
   /**
@@ -502,6 +727,17 @@ export class McpClientManager {
    * code path that nests bulk passes — e.g. a discovery hook that
    * itself triggers reload — wouldn't accidentally clear the flag
    * mid-outer-pass).
+   *
+   * 日本語
+   * 一括発見パスが進行中かどうかを追跡する再入可能なカウンタ。`discoverAllMcpTools` /
+   * `discoverAllMcpToolsIncremental` の入口で増やし、対応する `finally` で減らす。0 より大きい間は
+   * `emitRefusedBatchIfAny` が打ち切るので、サーバーごとの拒否はキューに溜まる。一括パス自身の
+   * パス終了時の呼び出し（`bulkPassDepth--` の後に実行される）がキューを 1 回だけまとめて送出する —
+   * どの内部経路（incremental からの `discoverMcpToolsForServerInternal`、旧一括経路のインライン
+   * `refuseAndLog`）が拒否を積んだかに関係なく、文書化された「1 パスにつき 1 バッチ」の契約を守る。
+   *
+   * boolean ではなくカウンタにしているのは再入への備え（将来、一括パスを入れ子にする経路 — 例えば
+   * 自身で再読み込みを起こす発見フック — が、外側のパスの途中で誤ってフラグを消さないように）。
    */
   private bulkPassDepth = 0;
   /**
@@ -518,6 +754,16 @@ export class McpClientManager {
    * callback after `loadCliConfig` returns but BEFORE
    * `config.initialize()` fires the first discovery — so no events
    * are missed.
+   *
+   * 日本語
+   * 構築時、または構築後に `setOnBudgetEvent` で設定される任意のコールバック。非 `null` かつ
+   * `budgetMode !== 'off'` のとき、マネージャーはしきい値の越境や空でない拒否バッチのたびにこれを呼ぶ。
+   * コアを ACP の通信型から切り離しており、`acpAgent.newSessionConfig` がイベントを
+   * `connection.extNotification` に変換するアダプターを提供する。
+   *
+   * セッターがあるのは、本番の構築経路（`ToolRegistry` コンストラクタ → `loadCliConfig`）にコールバックを
+   * 通す口がないため。acpAgent は `loadCliConfig` から戻った後、かつ `config.initialize()` が最初の発見を
+   * 開始する前にコールバックを登録するので、イベントの取りこぼしはない。
    */
   private onBudgetEvent?: (event: McpBudgetEvent) => void;
 
@@ -532,6 +778,15 @@ export class McpClientManager {
    * — the `sendSdkMcpMessage` callback is per-session by design and
    * the pool's transport is workspace-level. Per-server gating in
    * `discoverMcpToolsForServer` keeps the legacy path for SDK MCP.
+   *
+   * 日本語
+   * これが存在する場合、SDK 以外の MCP サーバーの発見は、セッションごとの `McpClient` を起動する代わりに
+   * ワークスペース共有のプールへ委譲する。ここで追跡しておくことで、`disconnectServer` / `stop` が参照を
+   * 漏らさず綺麗にプールへ `release` できる（参照数が 0 になるとプールの drain タイマーが動く）。
+   *
+   * SDK MCP サーバー（`isSdkMcpServerConfig`）は常にプールを迂回する — `sendSdkMcpMessage` コールバックは
+   * 設計上セッションごとであり、プールのトランスポートはワークスペース単位だから。`discoverMcpToolsForServer`
+   * 内のサーバーごとの判定で、SDK MCP には従来経路を使い続ける。
    */
   private readonly pool?: import('./mcp-transport-pool.js').McpTransportPool;
   private readonly pooledConnections = new Map<
@@ -547,6 +802,13 @@ export class McpClientManager {
    * overwriting the first → conn1 leaks (refcount never reaches 0,
    * drain timer never fires). The mutex serializes passes; a second
    * caller awaits the same promise and sees the resolved state.
+   *
+   * 日本語
+   * `discoverAllMcpToolsViaPool` の再入防止ガード。2 つのパス（full と incremental、または incremental 2 つ）が
+   * 交互に進むと、両方が同時に `pooledConnections.has(name) === false` を見て `pool.acquire` を呼び、2 つ目の
+   * `set(name, conn2)` が 1 つ目を黙って上書きする → conn1 がリークする（参照数が 0 にならず drain タイマーも
+   * 発火しない）。このミューテックスでパスを直列化し、2 つ目の呼び出し側は同じ Promise を待って解決後の
+   * 状態を見る。
    */
   private discoveryInFlight?: Promise<void>;
 
@@ -558,9 +820,18 @@ export class McpClientManager {
    * resolving `pool.acquire` (whose 30s default timeout exceeds the
    * shutdown cap) doesn't orphan an entry by re-populating the Map
    * after `releaseAllPooledConnections` cleared it.
+   *
+   * 日本語
+   * `stop()` の 5 秒の終了猶予タイマーが `discoveryInFlight` との競争に勝ったときに true にされる。
+   * 進行中の発見パスは `pooledConnections.set(...)` を呼ぶ前にこのフラグを確認する。これにより、遅れて
+   * 解決した `pool.acquire`（既定のタイムアウト 30 秒は終了時の上限を超える）が、
+   * `releaseAllPooledConnections` がクリアした後のマップに再登録してエントリを孤立させることを防ぐ。
    */
   private stopTimedOut = false;
 
+  // 【補足】コンストラクタ。ヘルス設定は既定値にオプションを上書きマージ（スプレッド構文）し、
+  // 予算設定はオプション優先・無ければ環境変数から解決する。予算なしの enforce/warn は off に格下げする。
+  // 【補足】主な生成元: packages/core/src/tools/tool-registry.ts の ToolRegistry コンストラクタ。
   constructor(
     config: Config,
     toolRegistry: ToolRegistry,
@@ -579,6 +850,9 @@ export class McpClientManager {
     // set by `qwen serve --mcp-client-budget=N --mcp-budget-mode=X`
     // when spawning the ACP child. Standalone `qwen` invocations
     // leave both unset and get `mode: 'off'` — the pre-PR-14 default.
+    // テストは `budgetConfig` を直接注入する。本番では ACP 子プロセスを起動する
+    // `qwen serve --mcp-client-budget=N --mcp-budget-mode=X` が設定した環境変数を読む。単独の `qwen` 起動では
+    // どちらも未設定で、PR-14 以前の既定である `mode: 'off'` になる。
     const resolved = budgetConfig ?? readBudgetFromEnv();
     let resolvedMode = resolved.budgetMode;
     // mirror

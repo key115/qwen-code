@@ -4,6 +4,11 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: メディアメモリのグラフ全体（MediaMemorySnapshot）を
+// `.qwen/omni/memory.json` に読み書きする永続化層。直列化（同一ファイルへの同時書き込み防止）、
+// アトミック書き込み、破損ファイルの退避と自己修復を担う。
+// 呼び出し元: 同ディレクトリの service.ts（MediaMemoryService が transact/read を使う）。
+// GC（packages/core/src/omni/gc.ts）からも omniObjectsPrefix() などが参照される【推測】。
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { serializeFileOperation } from '../../omni/json-cache-file.js';
@@ -14,7 +19,8 @@ import type { MediaMemorySnapshot } from './types.js';
 const debugLogger = createDebugLogger('omni:memory');
 
 /** Keep at most this many `.corrupt-*` backups (newest wins) — same
- * hygiene bound as the omni JSON caches. */
+ * hygiene bound as the omni JSON caches.
+ * （`.corrupt-*` バックアップを最大この数だけ残す（新しいものを優先）— omni の JSON キャッシュと同じ整理上限。） */
 const MAX_CORRUPT_BACKUPS = 2;
 
 export const MEDIA_MEMORY_FILE_NAME = 'memory.json';
@@ -49,6 +55,21 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
  * to them already degrade gracefully — a missing version reads as an
  * `artifact_unavailable` gap) and keeps the never-fatal contract intact.
  * Same defense as the sibling `OmniJsonCacheFile.load()`.
+ *
+ * 日本語
+ * 全体の形は正しいドキュメントから、不正な「レコード値」を取り除く。
+ *
+ * 下の外枠チェック（load() 内）は 4 つのコレクションがオブジェクトであることしか保証しない。
+ * その中に非オブジェクトの値が 1 つでもあると（手作業での編集、誤ったマージ、途中で切れた同期）、
+ * あらゆる読み出し経路で生の TypeError として表面化する（`indexSnapshot` は
+ * `version.parentVersionId` を参照し、`findBindingBySha256` は `version.sha256` を読む…）。それらの例外は
+ * 読み出しラッパーで「該当なし」/空として握りつぶされるため、たった 1 つの不正値がプロジェクト内の
+ * すべてのリコールを恒久的に使えなくする。一方で外枠は正しいので、破損バックアップによる自己修復は
+ * 発動しない。
+ *
+ * 個別に取り除けば失うのは除去したレコードだけで（それらへの宙に浮いた参照は既に穏やかに劣化する —
+ * 欠けたバージョンは `artifact_unavailable` ギャップとして読まれる）、「決して致命的にならない」という
+ * 契約も保たれる。兄弟の `OmniJsonCacheFile.load()` と同じ防御策。
  */
 function pruneMalformedRecords(snapshot: MediaMemorySnapshot): void {
   const dropped: string[] = [];
@@ -69,6 +90,8 @@ function pruneMalformedRecords(snapshot: MediaMemorySnapshot): void {
   if (dropped.length > 0) {
     // Name the records: a silent prune would leave an operator debugging
     // "recall returns less than it should" with nothing to go on.
+    // 除去したレコードを名前付きで記録する。黙って除去すると、運用者は「リコールが返す件数が
+    // 想定より少ない」問題を手がかりなしにデバッグすることになる。
     debugLogger.debug(
       `dropped ${dropped.length} malformed memory record` +
         `${dropped.length === 1 ? '' : 's'}: ${dropped.join(', ')}`,

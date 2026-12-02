@@ -361,6 +361,12 @@ function projectMcpArgumentsWithBudget(
     // present omitted content as absent, which the rest of this module is
     // careful never to do. Absent params are genuinely empty, so they are
     // the one non-object input that stays unflagged.
+    //
+    // 日本語
+    // 配列・文字列・数値は、オブジェクト形の射影では表現できない内容を持つ。それを単なる `{}` と
+    // 報告すると「省略した内容を存在しないかのように見せる」ことになり、このモジュールが徹底して
+    // 避けている挙動に反する。引数が無い（undefined/null）場合は本当に空なので、フラグを立てない
+    // 唯一の非オブジェクト入力となる。
     return { value: {}, truncated: args !== undefined && args !== null };
   }
   const value = projectValue(args, 0, budget) as Record<string, unknown>;
@@ -370,6 +376,10 @@ function projectMcpArgumentsWithBudget(
 /**
  * Cap a server / tool name and strip control characters (newlines could
  * otherwise let a hostile name inject lines into the classifier prompt).
+ *
+ * 日本語
+ * サーバー名/ツール名の長さを制限し、制御文字を除去する（改行が残っていると、悪意ある名前が
+ * 分類器プロンプトに行を注入できてしまう）。
  */
 function fitName(name: string, budget: ProjectionBudget): string {
   const limit = Math.max(
@@ -379,6 +389,8 @@ function fitName(name: string, budget: ProjectionBudget): string {
   return fitString(name, limit, budget);
 }
 
+// 【補足】アノテーションから ANNOTATION_KEYS に含まれ、かつ boolean 値のものだけを抜き出す。
+// 1 つも無ければ undefined（呼び出し側で annotations キー自体を省く）。
 function projectAnnotations(
   annotations: McpToolAnnotations | undefined,
 ): McpClassifierInput['annotations'] | undefined {
@@ -402,6 +414,14 @@ export interface BuildMcpClassifierInputOptions {
  * `server` / `tool` are given explicitly because the registered
  * `mcp__server__tool` name may have been normalized for the provider.
  * Names and arguments share one budget.
+ *
+ * 日本語
+ * 保留中の MCP ツール呼び出しについて、AUTO 分類器が見るオブジェクトを構築する。
+ * 登録済みの `mcp__server__tool` 名はプロバイダー向けに正規化されている可能性があるため、
+ * `server` / `tool` は明示的に渡される。名前と引数は 1 つの予算を共有する。
+ * 【補足】手順: (1) 名前を先に射影して name_truncated を記録 → (2) truncated フラグを
+ * リセットして引数を射影 → (3) アノテーションを付与 → (4) 切り詰めフラグは true の時だけ付ける。
+ * スプレッド `...(cond ? { annotations } : {})` は条件付きでプロパティを追加する慣用句。
  */
 export function buildMcpClassifierInput(
   options: BuildMcpClassifierInputOptions,

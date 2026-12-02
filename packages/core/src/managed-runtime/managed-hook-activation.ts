@@ -4,6 +4,16 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: ホスト型（managed）セッションで「モデル呼び出し」を行う権利（モデルスロット）を
+// 1 セッションにつき 1 つだけ与え、メインのモデル試行（main attempt）と Prompt Hook 用のモデル評価を
+// ジャーナルに `model.attempt` / `message.committed` イベントとして記録する。
+// - ManagedHookActivationController: ターン（runTurn）または Hook 操作（runHookOperation）の実行を包み、
+//   スロット占有・アクティベーション切り替え・後始末を担う。
+// - LocalManagedHookModelScope: スロット保持中に使うスコープ。予算（turn budget）の束縛、試行の開始/完了を行う。
+// 主な呼び出し元: packages/cli/src/serve/hosted-harness-session/turn.ts（runTurn）、
+// packages/cli/src/serve/hosted-harness-session/lifecycle-routes.ts（Hook 操作）、
+// packages/cli/src/serve/hosted-harness-model.ts（beginMainAttempt）、
+// packages/cli/src/serve/hosted-hook-session.ts（managedHookRestoreActivationId）。
 import type { HookExecutionResult } from '../hooks/types.js';
 import type { ChatRecord } from '../services/chatRecordingService.js';
 import { createHash, randomUUID } from 'node:crypto';
@@ -29,6 +39,8 @@ import {
   type ManagedCommittedContext,
 } from './managed-model-statistics.js';
 
+// 【補足】Hook 操作の識別情報。operationId は操作単位、occurrenceId は発生（実行回）単位、
+// originTurnId はその Hook を発生させたターン（ターン外なら null）。
 export interface ManagedHookModelOperation {
   readonly operationId: string;
   readonly occurrenceId: string;
@@ -41,6 +53,15 @@ export interface ManagedHookModelOperation {
  * holds. A reader can therefore tell the restore from a load, which always
  * installs a random ID, even when the operation's own activation never
  * installed.
+ *
+ * 日本語
+ * Hook 操作の終了時に復元するアクティベーションに名前（ID）を付ける。この ID は、操作が置き換えた
+ * アクティベーション（ログに必ず残っている）から導出される。そのため、操作自身のアクティベーションが
+ * 一度もインストールされなかった場合でも、読み手は「復元」と「ロード」（ロードは常にランダム ID を
+ * インストールする）を区別できる。
+ *
+ * 【補足】SHA-1 ハッシュから UUID v5 形式の文字列を作る（バイト 6 の上位 4bit をバージョン 5、
+ * バイト 8 の上位 2bit を RFC 4122 バリアントに設定）。同じ入力からは常に同じ ID になる（決定的）。
  */
 export function managedHookRestoreActivationId(activationId: string): string {
   const bytes = createHash('sha1')
@@ -53,22 +74,29 @@ export function managedHookRestoreActivationId(activationId: string): string {
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
 }
 
+// 【補足】外部に公開するスコープの型。`Pick<T, K>` は T から指定メンバーだけを抜き出した型を作る
+// TypeScript のユーティリティ型（close や assertOwner は公開しない）。
 export type ManagedHookModelScope = Pick<
   LocalManagedHookModelScope,
   'evaluate' | 'bindBudget' | 'beginMainAttempt' | 'diagnosticsEnabled'
 >;
 
+// 【補足】メイン試行の完了関数。関数型と `{ attemptId }` の交差型（&）なので、
+// 呼び出せる関数でありながら attemptId プロパティも持つ（Java にはない表現）。
 export type ManagedMainModelAttempt = ((
   success: boolean,
   usage: unknown,
   finalChatRecord?: ChatRecord,
 ) => Promise<void>) & { readonly attemptId: string };
 
+// 【補足】セッション（authority）ごとの共有ターン予算スナップショット。WeakMap なので
+// authority が GC されれば自動的に消える（メモリリーク防止）。
 const sessionBudgets = new WeakMap<
   ManagedSession['authority'],
   { snapshot: TurnBudgetSnapshot | null }
 >();
 
+// 【補足】予算・モデル統計を復元するときに読む資源（リソース）の種類。
 const MODEL_BUDGET_RESOURCE_KINDS = new Set([
   'managed-hook-model-route',
   'managed-hook-model-usage',
@@ -76,6 +104,10 @@ const MODEL_BUDGET_RESOURCE_KINDS = new Set([
   'managed-hosted-model-usage',
 ]);
 
+// 【補足】モデルスロットを保持している間だけ有効なスコープ。
+// - open: close() 後は false になり、以降の操作は拒否される。
+// - queue: evaluate() を直列化するための Promise チェーン（前の評価が終わってから次を実行）。
+// - isOwner: 自分が現在のスロット所有者かを問い合わせるコールバック。
 class LocalManagedHookModelScope {
   private open = true;
   private queue: Promise<unknown> = Promise.resolve();
@@ -91,6 +123,12 @@ class LocalManagedHookModelScope {
     return getManagedSessionDiagnostics(this.session.authority) !== undefined;
   }
 
+  // 【補足】ターン予算（TurnBudget）をセッション共有のスナップショットに結び付ける。
+  // 1. 初回は診断（diagnostics）またはジャーナルの model.attempt イベントを新しい順に走査し、
+  //    保存済みの予算とモデル統計を復元する（プロセス再起動後の継続のため）。
+  // 2. prompt が渡され、スナップショットが別ターンのものなら、プロンプト中の予算指示を解析して
+  //    新しいスナップショットを作る（ターンだけが予算を開始できる）。
+  // 3. スナップショットがあれば budget.beginTurn() で適用し、診断にも反映する。
   async bindBudget(budget: TurnBudget, prompt?: string): Promise<void> {
     this.assertOwner();
     const sessionId = this.session.authority.sessionHeader.sessionKey.sessionId;
@@ -151,6 +189,8 @@ class LocalManagedHookModelScope {
     );
   }
 
+  // 【補足】メインのモデルループの 1 試行を開始し、完了関数（attemptId 付き）を返す。
+  // Hook 操作中は禁止。attemptId は「ターン ID:main:ランダム UUID」。
   async beginMainAttempt(
     model: string,
     recoveryRef?: ManagedSessionDurableRef,
@@ -177,6 +217,13 @@ class LocalManagedHookModelScope {
     );
   }
 
+  // 【補足】試行の共通処理。
+  // 1. ルート情報（モデル名など + 予算）をリソースとして公開し、`started` イベントを記録する。
+  // 2. 完了関数 finish を返す。finish は使用量（usage）を公開し、
+  //    - 最終メッセージなし: `output_committed`（成功）/ `abandoned`（失敗）を記録
+  //    - 最終メッセージあり（成功したメイン試行のみ）: `model.attempt` と `message.committed` の
+  //      2 イベントを 1 回の追記で原子的に記録する。再実行（replay）時に内容が異なれば競合エラー。
+  // 3. 診断が有効なら serialCommit で完了処理を直列化する。
   private async beginAttempt(
     attemptId: string,
     kind: 'hook' | 'hosted',
@@ -206,6 +253,8 @@ class LocalManagedHookModelScope {
       ),
     );
     const inputCheckpointRef = authority.latestCheckpoint?.stateRef ?? null;
+    // 【補足】試行状態を 1 件の model.attempt イベントとして追記する。commandId は
+    // attemptId と状態から決定的に作るので、同じ状態の重複追記は冪等（idempotent）に扱われる【推測】。
     const commit = async (
       state: 'started' | 'output_committed' | 'abandoned',
       usageRef: ManagedSessionDurableRef | null,
@@ -284,6 +333,7 @@ class LocalManagedHookModelScope {
       if (legacyModels) {
         for (const model of Object.values(legacyModels)) {
           // Legacy managed consumers validate an exact three-key api object.
+          // 旧来の managed 利用側は api オブジェクトがちょうど 3 キーであることを検証するため、追加キーを削除する。
           delete model.api.totalErrorLatencyMs;
           for (const source of Object.values(model.bySource)) {
             delete source.api.totalErrorLatencyMs;
@@ -334,6 +384,8 @@ class LocalManagedHookModelScope {
           ),
       };
       const { usageRef, contentRef, executionDiagnosticsRef } = finalOutput;
+      // 【補足】最終出力を構成する全参照から内容ダイジェストを作る。同じ commandId で
+      // 異なる内容が追記されようとした場合の検出に使われる。
       const contentDigest = createHash('sha256')
         .update(
           JSON.stringify([
@@ -425,6 +477,11 @@ class LocalManagedHookModelScope {
         : finish(success, usage, finalChatRecord);
   }
 
+  // 【補足】Prompt Hook のモデル評価を 1 回実行する。queue で直列化し、
+  // 1. Hook が自分のターン/発生に属するか確認
+  // 2. 同じ attemptId の試行が既にジャーナルにあれば、回復時に再実行できないため拒否
+  // 3. 試行を開始して evaluate を実行し、finally で必ず完了を記録する
+  //    （成功または blocking 結果なら output_committed、それ以外は abandoned）。
   evaluate(
     operation: ManagedHookModelOperation & {
       readonly eventName: string;
@@ -478,6 +535,7 @@ class LocalManagedHookModelScope {
         );
       }
     });
+    // 【補足】失敗してもチェーンが壊れないよう、queue 側では例外を握りつぶす（呼び出し元には pending で伝わる）。
     this.queue = pending.catch(() => undefined);
     return pending;
   }
@@ -496,11 +554,14 @@ class LocalManagedHookModelScope {
   }
 }
 
+// 【補足】セッションごとの現在のモデルスロット所有スコープ。存在すればスロット使用中。
 const modelOwners = new WeakMap<
   ManagedSession['authority'],
   LocalManagedHookModelScope
 >();
 
+// 【補足】モデルスロットの取得・解放を管理するコントローラー。同時に 2 つ実行しようとすると
+// 'Session model slot is busy.' で拒否される（排他制御）。
 export class ManagedHookActivationController {
   constructor(private readonly session: ManagedSession) {}
 
@@ -518,6 +579,13 @@ export class ManagedHookActivationController {
     return this.run(operation.originTurnId, operation, run);
   }
 
+  // 【補足】実行の本体。
+  // 1. スロットが空いていることを確認し、新しいスコープを所有者として登録する。
+  // 2. Hook 操作なら: Harness の回復待ちでないことを確認し、復元用 ID を決めてから
+  //    アクティベーションを hook_operation 型に置き換える。
+  // 3. 現在のアクティベーションが active で自分のものか確認し、run(scope) を実行する。
+  // 4. finally: スコープを閉じ（キュー待ち）、Hook 操作なら元のアクティベーションを復元し、
+  //    最後に必ずスロットを解放する（入れ子の try/finally で解放漏れを防ぐ）。
   private async run<T>(
     turnId: string | null,
     operation: ManagedHookModelOperation | null,
@@ -550,6 +618,8 @@ export class ManagedHookActivationController {
         }
         // Hosted Hook release finds the restore by this ID: neither it nor
         // the Hook operation's activation owns a Runtime.
+        // ホスト型 Hook の解放処理は、この ID で復元を見つける。復元側も Hook 操作の
+        // アクティベーションもランタイム（Runtime）を所有しないため。
         restoreActivationId = managedHookRestoreActivationId(
           this.session.activation.activationId,
         );

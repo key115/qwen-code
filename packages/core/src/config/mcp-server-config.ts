@@ -173,6 +173,9 @@ export class MCPServerConfig {
     //
     // 日本語
     // 共通設定。
+    // 【補足】timeout はツール呼び出しのタイムアウト（ミリ秒）。trust が true のサーバーは、
+    // そのツール実行時のユーザー確認を省略する（信頼済み扱い。ただしフォルダーが信頼済みの場合のみ。
+    // packages/core/src/tools/mcp-tool.ts を参照）。
     readonly timeout?: number,
     readonly trust?: boolean,
     // Metadata
@@ -187,6 +190,7 @@ export class MCPServerConfig {
     //
     // 日本語
     // OAuth 設定。
+    // 【補足】authProviderType は認証方式（上の AuthProviderType）を明示するときに使う。
     readonly oauth?: MCPOAuthConfig,
     readonly authProviderType?: AuthProviderType,
     // Service Account Configuration

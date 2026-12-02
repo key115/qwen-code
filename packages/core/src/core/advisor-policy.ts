@@ -4,8 +4,22 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: 「アドバイザー（advisor）」ツール（別モデルに独立した助言を求めるツール）を
+// いつ・どう使うべきかをモデルに伝える <system-reminder> プロンプト文字列を生成する。
+// 呼び出し元: packages/core/src/agents/runtime/agent-core.ts（サブエージェントの最初のターンで、
+// アドバイザー用モデルが設定されている場合にユーザーメッセージの先頭へ差し込む）。
+
 import { ToolNames } from '../tools/tool-names.js';
 
+// 【補足】引数:
+//   - available: advisor ツールが登録済みかつ実行許可されているか
+//   - declaredNames: 今回モデルに宣言するツール名の一覧
+// 呼び出し方法（route）は宣言状況で 2 通り:
+//   1. advisor ツールを直接宣言していれば「引数なしで advisor を呼べ」
+//   2. 直接は宣言されていないが tool_search と tool_call がある（遅延読み込みツール方式）なら
+//      「tool_search で advisor を見つけ、tool_call で呼べ」
+// どちらの手段も無い、または available が false なら undefined（リマインダーを付けない）。
+// 文中のテンプレートリテラルはモデルへのプロンプトそのものなので、文言の変更は挙動に直結する。
 export function buildAdvisorReminder(
   available: boolean,
   declaredNames: Iterable<string | undefined>,
