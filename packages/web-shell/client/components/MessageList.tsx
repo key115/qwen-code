@@ -3668,6 +3668,8 @@ export const MessageList = memo(
             // The aggregated group's synthetic id dissolves when a pending
             // approval force-expands the run; latch the first member's id too
             // so its standalone re-emission stays settled.
+            // 承認待ちで run が強制展開されると集約グループの合成 ID は消えるので、先頭メンバーの
+            // ID もラッチし、単独行として再出力されても確定状態のままにする。
             const memberId = summaryRunFirstMemberId(message.id);
             const firstThought =
               message.role === 'tool_group'
@@ -3725,6 +3727,8 @@ export const MessageList = memo(
         }
       | undefined
     >(undefined);
+    // 【補足】段階 2: mergedMessages → displayItems（並列エージェントのグループ化と
+    // ターン成果物カードの挿入）。ここでも応答中の末尾更新は前回結果を差し替えるだけにする。
     const displayItems = useMemo(() => {
       const cached = displayItemsCache.current;
       let value: DisplayItem[] | undefined;
@@ -3829,6 +3833,10 @@ export const MessageList = memo(
       loadingBackgroundNotificationHistory,
       mergedMessages.length,
     ]);
+    // 【補足】「基準線（baseline）」の考え方: 履歴読み込み中や最初のメッセージ到着時点で既に
+    // あったバックグラウンド通知は「過去のもの」として基準線に記録する。基準線より新しい通知が
+    // 届いたときだけ要約待ちの猶予（grace）を有効にし、過去の通知で復元時にターンが
+    // 開きっぱなしになるのを防ぐ。
     const backgroundSummaryGraceActive =
       !establishingBackgroundNotificationBaseline &&
       latestBackgroundNotificationId !== null &&
@@ -3845,6 +3853,9 @@ export const MessageList = memo(
     // Forced-'pending' background-agent statuses only mean "live work" where
     // reconciliation can classify them; a static transcript has no live state,
     // so a stale card there must not suppress the final footer.
+    // 強制的に 'pending' とされたバックグラウンドエージェントの状態が「実行中の作業」を意味する
+    // のは、照合（reconciliation）で分類できる場合だけ。静的なトランスクリプトには生きた状態が
+    // 無いので、そこに残った古いカードで最終フッターを抑止してはならない。
     const gateBackgroundAgentStatus = transcriptRenderMode === 'interactive';
     const latestTurnHasActiveBackgroundAgent = useMemo(
       () =>
@@ -3870,6 +3881,10 @@ export const MessageList = memo(
     // notification id: a notification that cannot change which agents are
     // unmatched — an earlier-turn agent completing, or any monitor/shell-task
     // notification — must neither restart the bound nor re-arm an expired one.
+    // 猶予のリセット/タイマーは、生の通知 ID ではなく「未対応エージェントの集合」をキーにする。
+    // どのエージェントが未対応かを変えない通知（以前のターンのエージェント完了や、
+    // monitor / shell タスクの通知など）で、上限タイマーを再始動したり、期限切れの猶予を
+    // 再設定したりしてはならない。
     const latestTurnUnmatchedAgentKey = useMemo(() => {
       const callIds = latestTurnBackgroundSummaryState?.unmatchedAgentCallIds;
       return callIds && callIds.size > 0 ? [...callIds].sort().join('|') : '';
@@ -3887,6 +3902,10 @@ export const MessageList = memo(
     // the turn itself changed, or streaming ended and the hold can gate the
     // footer again. A benign matched-notification hold never consumes the
     // latch because the timer below only runs for unmatched completions.
+    // ラッチを再設定するのは「エピソード」が変わったときだけ: 未対応集合やターン自体が
+    // 変わった、またはストリーミングが終わって保持が再びフッターを制御できるようになったとき。
+    // 無害な対応済み通知による保持がラッチを消費することはない（下のタイマーは未対応の完了の
+    // ときにしか動かないため）。
     useEffect(() => {
       setUnmatchedCompletionGraceExpired(false);
     }, [latestTurnUnmatchedAgentKey, latestTurnStartIndex, isResponding]);
@@ -3894,6 +3913,11 @@ export const MessageList = memo(
       // isResponding hides the turn anyway, so the grace must not be
       // consumed while streaming; the full window starts when the hold can
       // actually gate the final footer.
+      // 応答中（isResponding）はどのみちターンが隠れているので、ストリーミング中に猶予を
+      // 消費してはならない。保持が実際に最終フッターを制御できるようになった時点から
+      // 猶予時間をまるごと開始する。
+      // 【補足】useEffect が返す関数はクリーンアップ。依存値が変わるかアンマウント時に
+      // タイマーを解除する。
       if (!latestTurnHoldsUnmatchedAgentCompletion || isResponding) return;
       const timer = setTimeout(
         () => setUnmatchedCompletionGraceExpired(true),
@@ -3911,6 +3935,10 @@ export const MessageList = memo(
     // natural expiry: a model that finished before its background agents
     // reconciled would pin the turn — and its parallel-agents group — open
     // forever. Bound it with the same grace window as unmatched completions.
+    // 順序ルール（対応済みの完了通知より前に最終回答が既に画面にあり、要約の説明文がまだ届く
+    // 見込みの状態）には自然な期限が無い: バックグラウンドエージェントの照合前に終わった
+    // モデルは、ターン（とその並列エージェントグループ）を永遠に開いたままにしてしまう。
+    // 未対応の完了と同じ猶予時間で上限を設ける。
     const latestTurnHoldsOrderedSummary = useMemo(
       () =>
         backgroundSummaryGraceActive &&
@@ -3943,6 +3971,10 @@ export const MessageList = memo(
     // banner landing mid-wait must neither restart the bound nor re-arm an
     // expired one (the same rule the unmatched latch follows), or an active
     // background task could pin the waiting turn open indefinitely.
+    // 猶予のキーは、全体で最新のバックグラウンド通知ではなく、最新ターン自身のエージェント
+    // 完了通知にする: 待機中に monitor / shell タスクのバナーが届いても、上限タイマーを
+    // 再始動したり期限切れの猶予を再設定したりしてはならない（未対応ラッチと同じルール）。
+    // さもないと、実行中のバックグラウンドタスクが待機中のターンを無期限に開いたままにしうる。
     const latestTurnOrderedNotificationId = useMemo(() => {
       const state = latestTurnBackgroundSummaryState;
       if (!state || state.lastNotificationIndex < 0) return '';
@@ -4049,6 +4081,8 @@ export const MessageList = memo(
       entries: SessionTimelineEntry[];
     } | null>(null);
     // Signature + entries are O(transcript text); only pay while the rail can show.
+    // シグネチャとエントリの計算はトランスクリプト全文に比例するコスト（O(n)）がかかるので、
+    // タイムラインのレールが表示されうる間だけ計算する。
     const sessionTimelineEntries = useMemo(() => {
       if (!isSessionTimelineVisible) return EMPTY_SESSION_TIMELINE_ENTRIES;
       const signature = getSessionTimelineSignature(mergedMessages);
@@ -4142,6 +4176,12 @@ export const MessageList = memo(
     // (collapsed once complete). `displayItems` stays the full, pre-collapse
     // list — used only to locate rows hidden inside a collapsed turn — while
     // `visibleItems` is what actually renders.
+    // ── ターンごとの折りたたみ ──
+    // 完了したターンはプロンプト + 最終回答だけに畳まれる（トグルはプロンプト行に付く）。
+    // `collapseOverrides` はユーザーの明示的な切り替えを、ターンのユーザーメッセージ ID を
+    // キーに記録する。そこに無いターンは既定（完了したら折りたたむ）に従う。`displayItems` は
+    // 折りたたみ前の完全なリストのまま保ち（折りたたまれたターン内に隠れた行を探すためだけに
+    // 使う）、実際に描画されるのは `visibleItems`。
     const {
       collapseCompletedTurns,
       sourceReferences,
@@ -4150,6 +4190,7 @@ export const MessageList = memo(
     } = useWebShellCustomization();
     // `sourceSessionId` is the transcript's own session, which is what a mark
     // belongs to.
+    // `sourceSessionId` はこのトランスクリプト自身のセッションで、評価（mark）はそこに属する。
     const {
       ratings: assistantFeedbackRatings,
       rate: rateAssistantFeedback,
@@ -4158,6 +4199,9 @@ export const MessageList = memo(
     // A turn's mark is keyed by the daemon-stamped prompt id, which a replay
     // only carries on the prompt's own (turn-head) block — see
     // `shouldOfferAssistantFeedback` and the adapter's prompt-id pass.
+    // ターンの評価は daemon が付与したプロンプト ID をキーにしており、リプレイではその ID は
+    // プロンプト自身（ターン先頭）のブロックにしか載っていない
+    // （`shouldOfferAssistantFeedback` とアダプターのプロンプト ID 付与処理を参照）。
     const assistantFeedbackHeadById = useMemo(() => {
       const heads = new Map<string, Message>();
       for (const message of messages) {
@@ -4183,6 +4227,9 @@ export const MessageList = memo(
     });
     // Kept in a ref so a host passing the options object inline does not
     // invalidate the handler (and therefore every rendered message) per render.
+    // ref に保持することで、ホストがオプションオブジェクトをインラインで渡しても、描画のたびに
+    // ハンドラ（ひいては描画済みの全メッセージ）が無効化されないようにする。
+    // 【補足】useCallback の依存配列に入れずに最新値を参照するための定番パターン。
     const assistantFeedbackOptionsRef = useRef(assistantFeedback);
     assistantFeedbackOptionsRef.current = assistantFeedback;
     const messagesRef = useRef(messages);
@@ -4247,6 +4294,8 @@ export const MessageList = memo(
     ]);
     useLayoutEffect(() => {
       // Keep StrictMode replays and abandoned renders out of the cache.
+      // StrictMode による二重実行や破棄された描画の結果をキャッシュに入れないようにする
+      // （コミット後に走る useLayoutEffect でのみ書き込む）。
       sourcesByTurnCache.current = {
         sourceMessages: messages,
         dependencies: [
@@ -4274,6 +4323,10 @@ export const MessageList = memo(
     // arrived), and the anchor fallback (a turn collapsed while a history
     // anchor sat on it). Entries persist until the user toggles the turn or
     // the screen is cleared.
+    // 完了していても展開したまま保つターン。由来は 2 つ: ページングによる分割ターン検出
+    // （ユーザープロンプトが届く前にターン末尾が画面に表示されていた）と、アンカーの
+    // フォールバック（履歴アンカーが載っている間にターンが折りたたまれた）。エントリは
+    // ユーザーがターンを切り替えるか画面がクリアされるまで残る。
     const [paginatedExpandedTurns, setPaginatedExpandedTurns] = useState<
       ReadonlySet<string>
     >(() => new Set());

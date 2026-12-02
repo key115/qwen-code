@@ -4,6 +4,15 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: `qwen serve`（HTTP デーモン）の公開型定義をまとめたもの。
+// - ServeOptions: デーモン起動オプション。commands/serve.ts が CLI 引数から組み立て、
+//   run-qwen-serve.ts の runQwenServe() に渡す。上限値・タイムアウト・TLS・認証などの設定項目。
+// - CapabilitiesEnvelope: `GET /capabilities` の応答形。クライアント（SDK・Web Shell）は
+//   features を見て使える機能を判断する。
+// - ServeAuthProvider*: 認証プロバイダー（モデル提供元）の一覧・インストール API の型。
+// 多くのフィールドが `?`（オプショナル）なのは、後方互換のため「追加のみ（additive）」で
+// プロトコルを拡張しており、古いデーモン/クライアントでは欠けている可能性があるため。
+
 import {
   SERVE_FEATURES,
   type ServeFeature,
@@ -12,12 +21,18 @@ import {
 // Import the canonical `PermissionPolicy` union from acp-bridge
 // instead of inlining the string literals, so upstream changes
 // are compiler-flagged here.
+// 文字列リテラルを直書きせず、acp-bridge の正規の `PermissionPolicy` ユニオン型を import する。
+// 上流が変わったときにここでコンパイルエラーとして検出されるようにするため。
 import type { PermissionPolicy } from '@qwen-code/acp-bridge';
 import type { DaemonMemoryBudget } from '@qwen-code/acp-bridge/daemonMemoryBudget';
 // Type-only, so it is erased before the serve fast-path bundle closure check
 // ever sees it. Reused only for the child-heap knob: `memoryPressureMode`
 // happens to share the same two values today but is an independent switch, and
 // aliasing them would couple whichever one gains `enforce` first to the other.
+// 型のみの import なので、serve の高速起動パス（fast-path）のバンドル閉包チェックが見る前に消去される。
+// 再利用するのは子プロセスのヒープ設定だけ: `memoryPressureMode` も今はたまたま同じ 2 つの値を持つが、
+// 独立したスイッチであり、別名で共有すると先に `enforce` を得た方がもう一方まで縛ってしまう。
+// 【補足】`import type` はコンパイル後の JavaScript から完全に消える import（型チェック専用）。
 import type { ChildHeapMode } from '@qwen-code/acp-bridge/childHeapPolicy';
 import type {
   AuthType,
@@ -42,7 +57,23 @@ import type {
  *   concurrently (the ACP layer demultiplexes by sessionId).
  * `native` (Stage 2+): in-process multi-session, AsyncLocalStorage; not yet
  *   implemented.
+ *
+ * 日本語
+ * Stage 1 のデーモンモードの形。
+ *
+ * `http-bridge`（Stage 1）: 本番ではプライマリの `qwen --acp` 子プロセスを事前起動（preheat）しようとし、
+ *   失敗した場合は初回利用時に再試行する。信頼済みのセカンダリワークスペースは必要時に 1 つ起動し、
+ *   未信頼のセカンダリは起動しない。1 つのランタイム内の複数セッションは、エージェント本来の
+ *   `connection.newSession()`（`acp-integration/acpAgent.ts:194` 参照）によってその子プロセス上に
+ *   多重化され、子プロセスのプロセス / OAuth / ファイルキャッシュ / 階層メモリの解析結果を共有する。
+ *   デーモンは ACP の NDJSON を HTTP/SSE 経由で中継する。同じセッションへの複数クライアントからの
+ *   リクエストはブリッジのセッション単位 FIFO で直列化され、同じチャネル上の別セッション間の
+ *   リクエストは並行に実行できる（ACP 層が sessionId で振り分ける）。
+ * `native`（Stage 2 以降）: プロセス内マルチセッション、AsyncLocalStorage。未実装。
  */
+// 【補足】ServeProfile: 'hosted-harness' はホスト型ハーネス（外部サービスに組み込まれる運用形態）向けのプロファイル。
+// ServeChannelSelection: デーモン管理のワーカーで動かすチャネル（Slack 等の外部連携）の選択。
+// 全部か、名前指定かの判別可能ユニオン。
 export type ServeMode = 'http-bridge' | 'native';
 export type ServeProfile = 'default' | 'hosted-harness';
 
@@ -50,18 +81,20 @@ export type ServeChannelSelection =
   | { mode: 'all' }
   | { mode: 'names'; names: string[] };
 
+// 【補足】チャネルの Webhook 設定を読み込む元（ワークスペースと環境変数）。
 export interface ChannelWebhookConfigSource {
   workspaceCwd: string;
   channelNames?: readonly string[];
   env?: Readonly<Record<string, string | undefined>>;
 }
 
+// 【補足】デーモン起動オプション。数値上限の多くは「0 または Infinity で無効」という慣例に従う。
 export interface ServeOptions {
   hostname: string;
   port: number;
-  /** Launcher-owned Conversations working root, fixed until daemon restart. */
+  /** Launcher-owned Conversations working root, fixed until daemon restart. （起動側が所有する Conversations の作業ルート。デーモン再起動まで固定。） */
   conversationsDir?: string;
-  /** Deployment boundary for provider selection and exposed surfaces. */
+  /** Deployment boundary for provider selection and exposed surfaces. （プロバイダー選択と公開する API 面を決めるデプロイ上の区分。） */
   profile?: ServeProfile;
   /**
    * Bearer token required on every request. Optional when bound to loopback
@@ -73,6 +106,15 @@ export interface ServeOptions {
    * environment (spawned channel workers receive it as `QWEN_DAEMON_TOKEN`).
    * An explicitly empty value is a supplied source, not an absent one, and
    * still fails the remote-bind check.
+   *
+   * 日本語
+   * すべてのリクエストに要求する Bearer トークン。ループバック（127.0.0.1 等）にバインドする場合は
+   * 任意（開発者の利便性のため）。非ループバックにバインドし、このオプションも QWEN_SERVER_TOKEN も
+   * 無い場合、runQwenServe は起動を拒否する代わりに一時的な Bearer トークンを生成して 1 度だけ表示する。
+   * その値は `RunHandle.resolvedToken` で読み戻せる — これが唯一のプログラム上の取得経路で、生成値は
+   * デーモン自身の環境の `QWEN_SERVER_TOKEN` には書き戻されない（起動したチャネルワーカーには
+   * `QWEN_DAEMON_TOKEN` として渡される）。明示的な空文字は「指定なし」ではなく「指定された値」として
+   * 扱われ、リモートバインドのチェックに失敗する。
    */
   token?: string;
   /**
@@ -86,11 +128,24 @@ export interface ServeOptions {
    * already prints; `false` suppresses it on every path, including those two
    * — a generated bearer still reaches the operator as its own plain-text
    * line, so the veto costs access to nothing.
+   *
+   * 日本語
+   * 通常なら表示を控える場合でも、トークン入りの QR コードを表示する — 控える場合とは、運用者が
+   * 指定した（固定の）トークンで、stdout が端末でなくキャプチャされている（非 TTY）場合。既定で
+   * 抑止するのは、固定の資格情報を収集されるログに残さないため。このオプトインは、ログの経路が
+   * デーモンホストと同程度に信頼できることを宣言する。明示的な値（true/false いずれも）は
+   * `serve.tokenQr` 設定より優先され、`undefined` はフラグ省略を意味し設定が適用される。生成トークンや
+   * 対話端末では既に QR が表示されるので `true` は効果がない。`false` はその 2 つを含むすべての経路で
+   * 抑止する — 生成された Bearer は独立した平文の行として運用者に届くので、拒否しても何も失わない。
    */
   tokenQr?: boolean;
   mode: ServeMode;
   /** Registration capacity, including primary and user scratch workspaces.
    * Defaults to QWEN_SERVE_MAX_WORKSPACES or 256; accepts integers 1..256.
+   *
+   * 日本語
+   * 登録できるワークスペースの数（プライマリとユーザーの一時作業用ワークスペースを含む）。
+   * 既定は QWEN_SERVE_MAX_WORKSPACES または 256。1〜256 の整数を受け付ける。
    */
   maxRegisteredWorkspaces?: number;
   /**
@@ -108,6 +163,18 @@ export interface ServeOptions {
    * multiplex onto their workspace's single ACP child, so per-session RSS is
    * spent inside that child's heap, which nothing currently bounds beyond
    * V8's own ceiling.
+   *
+   * 日本語
+   * ワークスペースごとの同時稼働セッション数の上限。ランタイムの `bridge.sessionCount` がこの値に
+   * 達すると、新規セッションを生成する `POST /session` は 503 を返す。既存セッションへの接続
+   * （`sessionScope: 'single'` で同じワークスペース）は引き続き可能 — 既存ユーザーの再接続を妨げない。
+   * 既定は 32: 単一ユーザーの利用には十分余裕があり、セッションごとの RSS（約 30〜50 MB）と
+   * ファイルディスクリプタ（FD）の圧迫が効き始める設計上の限界 N≈50 を十分下回る。`0` または
+   * `Infinity` で無効。
+   *
+   * これはメモリではなく、公平性と FD のための調整項目。セッションはワークスペースの単一の ACP 子
+   * プロセスに多重化されるので、セッションごとの RSS はその子プロセスのヒープ内で消費され、
+   * 現状それを制限するのは V8 自身の上限だけである。
    */
   maxSessions?: number;
   /**
@@ -117,6 +184,13 @@ export interface ServeOptions {
    * workspace count when several startup/restored workspaces are present.
    * Direct embeds may leave it unlimited. Dynamic registration does not
    * recompute it. `0` or `Infinity` disables the cap.
+   *
+   * 日本語
+   * 全ワークスペースランタイムを通した同時稼働セッション数の上限（非負整数）。`runQwenServe` は
+   * 登録容量が 25 を超える場合は既定値 800 を使い、そうでなく起動時/復元されたワークスペースが
+   * 複数ある場合は、ワークスペース単位の上限と起動時のワークスペース数から既定値を導く。
+   * 直接埋め込みでは無制限のままにしてもよい。動的な登録では再計算しない。`0` または `Infinity` で無効。
+   * 【補足】判定は total-session-admission.ts の createTotalSessionAdmissionController が行う。
    */
   maxTotalSessions?: number;
   /**
@@ -126,11 +200,21 @@ export interface ServeOptions {
    * corroborated by daemon event-loop lag, or while event-loop lag alone
    * is severe; live sessions and the control plane are never gated.
    * `false` disables the monitor entirely.
+   *
+   * 日本語
+   * 新規の子プロセス起動に対する負荷ベースの受け入れ制御。有効時（既定）は定期的なモニターが、
+   * ホストの負荷が開始しきい値を超えたままでデーモンのイベントループ遅延もそれを裏付けている間、
+   * またはイベントループ遅延だけでも深刻な間、新規セッションを 503 `system_overloaded` で拒否する。
+   * 稼働中のセッションとコントロールプレーン（管理系 API）は制限されない。`false` でモニターを完全に無効化する。
    */
   loadAdmission?: boolean;
   /**
    * Per-session cap on accepted prompts that have not settled yet.
    * Defaults to 5. `0` or `Infinity` disables the cap.
+   *
+   * 日本語
+   * セッションごとの、受け付け済みでまだ完了していないプロンプト数の上限。既定は 5。
+   * `0` または `Infinity` で無効。
    */
   maxPendingPromptsPerSession?: number;
   /**
@@ -146,6 +230,15 @@ export interface ServeOptions {
    * NaN / negative values throw at boot. Independent of
    * `maxSessions` because one session can have many SSE subscribers
    * (default cap 64) plus short-lived REST calls.
+   *
+   * 日本語
+   * リスナー単位の TCP 接続数の上限（`server.maxConnections`）。既定は 256 — セッション数に関係なく
+   * 生ソケット数を制限するので、遅い/幽霊の SSE クライアントが稼働中の ACP セッションを持っていなくても
+   * デーモンの FD テーブルを占有し続けることはできない。`0`（または `Infinity`）は `server.maxConnections`
+   * を未設定のままにして上限を無効化し、Node 組み込みの無制限の既定に戻る。実際に
+   * `server.maxConnections = 0` を設定しないのは、Node 22 ではリスナーがすべての接続を拒否してしまうため。
+   * NaN や負の値は起動時に例外になる。`maxSessions` と独立しているのは、1 セッションが多数の SSE
+   * 購読者（既定の上限 64）と短命の REST 呼び出しを持ちうるため。
    */
   maxConnections?: number;
   /**
@@ -166,6 +259,21 @@ export interface ServeOptions {
    * `503` + `Retry-After` instead of a silent socket close (ACP WebSocket
    * upgrades get a body-less 503 before the upgrade). `0` (or `Infinity`)
    * disables the cap explicitly. NaN / negative values throw at boot.
+   *
+   * 日本語
+   * 同時に開いている長時間ストリームの受け入れ上限（issue #17554）: すべての SSE 面 — REST の
+   * セッションイベント、エージェントのセッションイベント、セッション/ワークスペースの生成処理、
+   * アーティファクトライブラリと横道の質問（side-question）のストリーム、ホスト型ハーネスのイベント
+   * ハンドラ — に加え、ACP の SSE と WebSocket トランスポートが対象。長時間ストリームは短いリクエストと
+   * リスナーの `maxConnections` の枠を共有する。別の上限が無いと、アイドルや停滞したストリームの群れが
+   * リスナーのスロットをすべて占有し、その後 Node は新しいソケットを HTTP 応答なしで accept 時に閉じる —
+   * `/health` や Web Shell まで巻き添えで落ちる。未設定の場合、上限は有効なリスナー上限から導かれる
+   * （80%。短いリクエスト用に 20% 以上の余裕を残す）。リスナー上限が無効なら導出された上限も無効。
+   * 上限が有効な間、ペアリング用リスナー（local-control / remote-access）は、それぞれ自身の
+   * 64 ソケットの予算の 80% にも追加で制限される。上限に達したストリームは、黙ってソケットを閉じる
+   * 代わりに `503` + `Retry-After` で拒否される（ACP WebSocket のアップグレードは、アップグレード前に
+   * 本文なしの 503 を受け取る）。`0`（または `Infinity`）で明示的に無効化。NaN や負の値は起動時に例外。
+   * 【補足】判定と計数は sse-occupancy.ts が担当する。
    */
   maxSseConnections?: number;
   /**
@@ -175,18 +283,34 @@ export interface ServeOptions {
    * finite integer — `0` / `NaN` / negative fail at boot. Larger
    * rings let clients with longer reconnect gaps replay more history only
    * while the separate `eventRingMaxBytes` budget has room.
+   *
+   * 日本語
+   * セッションごとの SSE 再送用リングバッファの深さ（件数）。`BridgeOptions.eventRingSize` として
+   * ブリッジに渡され、すべての `new EventBus(...)` の生成箇所で使われる。既定は 8000。正の有限整数で
+   * なければならない — `0` / `NaN` / 負の値は起動時に失敗する。リングを大きくすると、再接続までの間隔が
+   * 長いクライアントもより多くの履歴を再送できるが、それは別の `eventRingMaxBytes` の予算に余裕がある間だけ。
    */
   eventRingSize?: number;
   /**
    * Per-session retained SSE ring byte cap, including the latest full commands
    * snapshot. Threaded into `BridgeOptions.eventRingMaxBytes`. Defaults to
    * 8 MiB. Must be a positive safe integer up to 256 MiB, never unlimited.
+   *
+   * 日本語
+   * セッションごとに保持する SSE リングのバイト数上限（最新のコマンド一覧の完全なスナップショットを含む）。
+   * `BridgeOptions.eventRingMaxBytes` に渡される。既定は 8 MiB。256 MiB 以下の正の安全な整数で
+   * なければならず、無制限にはできない。
    */
   eventRingMaxBytes?: number;
   /**
    * Per-session in-memory compacted replay snapshot byte cap. Threaded into
    * `BridgeOptions.compactedReplayMaxBytes`. Defaults to 4 MiB. Must be a
    * positive safe integer; there is no unlimited sentinel.
+   *
+   * 日本語
+   * セッションごとの、メモリ上の圧縮済みリプレイスナップショットのバイト数上限。
+   * `BridgeOptions.compactedReplayMaxBytes` に渡される。既定は 4 MiB。正の安全な整数でなければならず、
+   * 無制限を表す番兵値はない。
    */
   compactedReplayMaxBytes?: number;
   /**
@@ -199,6 +323,15 @@ export interface ServeOptions {
    * adaptive growth — the daemon raises a breaching session's caps within a
    * pool derived from the memory budget. Pinning either one fixes both
    * dimensions at the configured baselines and disables growth entirely.
+   *
+   * 日本語
+   * セッションごとの、実行中ライブジャーナル（進行中ターンのイベント記録）に保持するリプレイ項目数の
+   * 基準（BASELINE）上限。互換性のあるテキスト/思考（thought）チャンクは上限付きの項目を共有する。
+   * `BridgeOptions.maxJournalEvents` に渡される。既定は 10 000。正の安全な整数でなければならない。
+   *
+   * 拡張の仕組み: これと `maxJournalBytes` の両方を未設定にすると適応的な拡張が有効になる —
+   * デーモンは上限を超えたセッションの上限を、メモリ予算から導いたプールの範囲内で引き上げる。
+   * どちらか一方でも固定すると、両方の次元が設定された基準値に固定され、拡張は完全に無効になる。
    */
   maxJournalEvents?: number;
   /**
@@ -212,6 +345,15 @@ export interface ServeOptions {
    * within a pool derived from the memory budget. Pinning either one fixes
    * both dimensions at the configured baselines and disables growth
    * entirely.
+   *
+   * 日本語
+   * セッションごとの、実行中ライブジャーナルの元イベントのバイト数の基準上限。切り詰めは項目単位で
+   * 行うので、保持される末尾は上限よりかなり小さくなりうる。`BridgeOptions.maxJournalBytes` に渡される。
+   * 既定は 8 MiB。正の安全な整数でなければならない。
+   *
+   * 拡張の仕組み: これと `maxJournalEvents` の両方を未設定にすると適応的な拡張が有効になる —
+   * デーモンは上限を超えたセッションの上限を、メモリ予算から導いたプールの範囲内で引き上げる。
+   * どちらか一方でも固定すると、両方の次元が設定された基準値に固定され、拡張は完全に無効になる。
    */
   maxJournalBytes?: number;
   /**
@@ -226,10 +368,23 @@ export interface ServeOptions {
    * the route falls back to this primary path.
    *
    * Defaults to `process.cwd()` when omitted.
+   *
+   * 日本語
+   * このデーモンがプライマリワークスペースとしてバインドする絶対パス。CLI パーサーは分離された
+   * ランタイムを登録するために `--workspace` の繰り返し指定を受け付けるが、この公開オプションは
+   * プライマリワークスペースの文字列のままにしてあり、既存の埋め込み利用者が内部のランタイム
+   * レジストリを理解しなくて済むようにしている。
+   *
+   * `cwd` がこのパス、または他の登録済みランタイムの正規化済みワークスペースに正規化されない
+   * `POST /session` 呼び出しは `400 workspace_mismatch` で拒否される。クライアントは `cwd` を
+   * 省略してもよく、その場合ルートはこのプライマリパスにフォールバックする。
+   *
+   * 省略時は `process.cwd()`。
    */
   workspace?: string;
   /**
    * @deprecated Project memory uses the registered workspace path.
+   *   （非推奨。プロジェクトメモリは登録済みワークスペースのパスを使う。）
    */
   memoryProjectScope?: MemoryProjectScope;
   /**
@@ -245,12 +400,27 @@ export interface ServeOptions {
    * Default `false` so existing single-user loopback workflows keep
    * working bit-for-bit. Non-loopback binds already require a token
    * irrespective of this flag.
+   *
+   * 日本語
+   * true の場合、Bearer トークンなしでは起動を拒否する — ループバックでも同様。ループバックでの
+   * トークン不要という開発者向けの既定はローカルの試作には便利だが、共有の開発環境 / CI ランナー /
+   * マルチテナントのワークステーションに載せるには危険（ローカルのどのユーザーでも `127.0.0.1:4170` に
+   * アクセスしてエージェントを操作できる）。`--require-auth` を指定すると、バインドするインターフェースに
+   * 関係なく「トークン必須」になり、グローバルな `bearerAuth` ミドルウェアが `/health` を含む全ルートを
+   * 保護する。
+   *
+   * 既定は `false` なので、既存の単一ユーザーのループバック運用はまったく同じように動き続ける。
+   * 非ループバックのバインドはこのフラグに関係なく既にトークンを必須としている。
    */
   requireAuth?: boolean;
   /**
    * Opt in to direct session shell execution. The effective policy also
    * requires either a configured bearer token or trusted-loopback mode, plus
    * a session-bound client id.
+   *
+   * 日本語
+   * セッションからの直接シェル実行を有効にする（オプトイン）。実際のポリシーでは、さらに設定済みの
+   * Bearer トークンか信頼済みループバックモードのいずれかと、セッションに紐付いたクライアント ID が必要。
    */
   enableSessionShell?: boolean;
   /**
@@ -262,17 +432,32 @@ export interface ServeOptions {
    * a LAN IP like `192.168.x.x` needs TLS. Scope is TLS termination only —
    * no auto-generation, no ACME. TLS is orthogonal to the bearer-token
    * auth layer; both still apply on non-loopback binds.
+   *
+   * 日本語
+   * PEM 形式の証明書ファイルのパス。`tlsCert` と `tlsKey` の両方が設定されると、デーモンは通常の HTTP
+   * の代わりに HTTPS（`https.createServer`）で待ち受ける。両方を一緒に指定する必要がある。主な動機は
+   * モバイル/別端末からのアクセス: ブラウザはセキュアコンテキスト専用の API（音声入力の
+   * `getUserMedia`、WebRTC）を HTTPS か `localhost` でしか公開しないので、`192.168.x.x` のような LAN の
+   * IP には TLS が必要になる。範囲は TLS の終端だけ — 証明書の自動生成も ACME もしない。TLS は Bearer
+   * トークン認証層とは独立しており、非ループバックのバインドでは両方が適用される。
    */
   tlsCert?: string;
   /**
    * Path to a PEM private key file. See `tlsCert` — both must be set
    * together to enable HTTPS.
+   *
+   * 日本語
+   * PEM 形式の秘密鍵ファイルのパス。`tlsCert` を参照 — HTTPS を有効にするには両方を一緒に設定する。
    */
   tlsKey?: string;
   /**
    * Serve the built Web Shell SPA at the daemon root (default true). Set
    * false (the CLI's `--no-web`) for an API-only daemon. No effect when the
    * Web Shell assets aren't present in the build.
+   *
+   * 日本語
+   * ビルド済みの Web Shell SPA（ブラウザ UI）をデーモンのルートで配信する（既定 true）。API のみの
+   * デーモンにするには false（CLI の `--no-web`）。ビルドに Web Shell のアセットが無い場合は効果なし。
    */
   serveWebShell?: boolean;
   /**
@@ -291,17 +476,36 @@ export interface ServeOptions {
    *
    * Positive integer required; non-positive / NaN values throw at
    * boot.
+   *
+   * 日本語
+   * バインドしたワークスペースの ACP 子プロセス内で起動される、稼働中の MCP クライアント数の上限。
+   * 設定するとデーモンは子プロセスの環境変数に `QWEN_SERVE_MCP_CLIENT_BUDGET` を渡し、core の
+   * `McpClientManager` がそれを読み取る。`mcpBudgetMode` と組み合わせて:
+   *   - `warn`（予算設定時の既定）: 拒否はせず、予算の 75% 以上でスナップショットに
+   *     `status: 'warning'` を出す。
+   *   - `enforce`: 上限を超える接続は拒否され、サーバーごとの欄に `disabledReason: 'budget'` が
+   *     表示される。どれが拒否されるかは `Object.entries(mcpServers)` の宣言順で決定的。
+   *   - `off`: 集計に基づく強制はしない（予算未設定時の暗黙の既定）。
+   *
+   * 正の整数が必須。0 以下や NaN は起動時に例外になる。
    */
   mcpClientBudget?: number;
   /**
    * Enforcement mode for `mcpClientBudget`.
    * Boot rejects `enforce` without a budget; otherwise resolves to
    * `warn` when budget set / `off` when budget unset.
+   *
+   * 日本語
+   * `mcpClientBudget` の強制モード。予算なしの `enforce` は起動時に拒否される。それ以外では、
+   * 予算設定時は `warn`、未設定時は `off` に解決される。
    */
   mcpBudgetMode?: 'enforce' | 'warn' | 'off';
   /**
    * Whether the daemon advertises the
    * `mcp_workspace_pool` + `mcp_pool_restart` capability tags.
+   *
+   * 日本語
+   * デーモンが `mcp_workspace_pool` と `mcp_pool_restart` の機能（capability）タグを公開するかどうか。
    */
   mcpPoolActive?: boolean;
   /**
@@ -313,6 +517,14 @@ export interface ServeOptions {
    * `observe` only reports the partition. Experimental `enforce` also applies
    * the fixed modeled old-space ceiling to each managed child. It does not
    * bound total process RSS.
+   *
+   * 日本語
+   * デーモンのプロセスツリー全体（ルートと、それが起動するすべての `qwen --acp` 子プロセス）の
+   * メモリ予算（MB）。未設定時は cgroup で制限されたメモリ、またはホストのメモリの半分から導出する。
+   *
+   * `childHeapMode: 'admit'` はモデル化したスロット数で子プロセスの起動を制限する。`observe` は
+   * 分割結果を報告するだけ。実験的な `enforce` はさらに、管理下の各子プロセスにモデル化した固定の
+   * old-space（V8 の古い世代ヒープ）上限を適用する。プロセス全体の RSS は制限しない。
    */
   memoryBudgetMb?: number;
   /**
@@ -327,6 +539,17 @@ export interface ServeOptions {
    * There is deliberately no `enforce`: nothing here remediates, and a value a
    * caller can pass but never use is a dead switch. It arrives with the
    * enforcement.
+   *
+   * 日本語
+   * デーモンがメモリ逼迫レベルを導出し、それに基づいて動くかどうか。
+   *
+   * `observe`（既定）は生の数値と一緒にレベルを報告し、`normal` から外れたらステータス上の問題
+   * （issue）を出す。`off` でも数値は報告する — この段階の目的はデータ収集で、まだシグナルに
+   * 動作させたくないデプロイからも集めるため — が問題は出さないので、デーモン全体の `status`
+   * 集約は変わらない。
+   *
+   * `enforce` は意図的に用意していない: ここには何も是正処理が無く、呼び出し側が渡せても使われない値は
+   * 無意味なスイッチ（dead switch）になる。強制機能が実装されるときに追加される。
    */
   memoryPressureMode?: 'off' | 'observe';
   /**
@@ -337,18 +560,35 @@ export interface ServeOptions {
    * retaining the legacy heap arguments. Experimental `enforce` also applies
    * the fixed modeled old-space ceiling to each managed child. A zero refusal
    * count does not prove the workload fits that ceiling. `off` models nothing.
+   *
+   * 日本語
+   * デーモンが予算を子プロセスごとのヒープに分割してモデル化するかどうか。
+   *
+   * `observe`（既定）は分割を計算し、拒否していたはずの起動数を数えるが、何も適用しない。`admit` は
+   * 子プロセス数だけを強制し、従来のヒープ引数を維持する。実験的な `enforce` はさらに、管理下の各子
+   * プロセスにモデル化した固定の old-space 上限を適用する。拒否数がゼロでも、ワークロードがその上限に
+   * 収まることの証明にはならない。`off` は何もモデル化しない。
    */
   childHeapMode?: ChildHeapMode;
   /**
    * Resolved once at boot by `runQwenServe` for journal growth and the child
    * policy, and reported under `limits.memory` on `GET /daemon/status`.
    * Not an operator input.
+   *
+   * 日本語
+   * 起動時に `runQwenServe` が 1 度だけ解決し、ジャーナルの拡張と子プロセスのポリシーに使い、
+   * `GET /daemon/status` の `limits.memory` に報告する。運用者が入力する値ではない。
    */
   daemonMemoryBudget?: DaemonMemoryBudget;
   /**
    * Required external pre-execution policy for managed ACP tools. Omitted
    * means fully off. The token remains daemon-local and is never forwarded to
    * the ACP child or any executor environment.
+   *
+   * 日本語
+   * 管理下の ACP ツールに対する、必須の外部実行前ポリシー（ツール実行前に外部エンドポイントへ
+   * 可否を問い合わせる）。省略時は完全に無効。トークンはデーモン内に留まり、ACP 子プロセスや
+   * どの実行環境にも転送されない。
    */
   externalToolGuard?: {
     mode: 'required';
@@ -359,6 +599,9 @@ export interface ServeOptions {
   /**
    * Cross-origin allowlist for browser clients
    * deployments.
+   *
+   * 日本語
+   * ブラウザクライアントを使うデプロイ向けの、クロスオリジン（CORS）許可リスト。
    */
   allowOrigins?: string[];
   /**
@@ -366,11 +609,19 @@ export interface ServeOptions {
    * networks. Off by default because the daemon exposes this as an HTTP
    * mutation; local development can opt in explicitly for local model
    * endpoints.
+   *
+   * 日本語
+   * 認証プロバイダーの baseUrl に localhost やプライベートネットワークを指す値を許可する。デーモンは
+   * これを HTTP の変更操作として公開するため既定ではオフ（SSRF 対策）。ローカル開発ではローカルの
+   * モデルエンドポイント用に明示的にオプトインできる。
    */
   allowPrivateAuthBaseUrl?: boolean;
   /**
    * Server-side wallclock cap on a single
    * `POST /session/:id/prompt` from receipt to completion.
+   *
+   * 日本語
+   * 1 回の `POST /session/:id/prompt` について、受信から完了までのサーバー側の実時間上限。
    */
   promptDeadlineMs?: number;
   /**
@@ -378,22 +629,28 @@ export interface ServeOptions {
    * Managed engines. No Managed engine exists for these hosts yet, so new
    * sessions run on Legacy with a durable owner and Managed owners are
    * refused on restore.
+   *
+   * 日本語
+   * 通常のすべてのワークスペースランタイムの Bridge を、Legacy と Managed のペアのエンジンで構築する。
+   * これらのホストにはまだ Managed エンジンが存在しないので、新規セッションは永続的な所有情報付きで
+   * Legacy 上で動き、Managed 所有のセッションは復元時に拒否される。
+   * 【補足】実装は session-execution-engine-selector.ts。
    */
   experimentalPairedEngines?: boolean;
-  /** Mount the experimental resident Managed Gateway and Tool Runtime path. */
+  /** Mount the experimental resident Managed Gateway and Tool Runtime path. （実験的な常駐 Managed Gateway と Tool Runtime の経路をマウントする。） */
   experimentalManagedAgents?: boolean;
-  /** Expose the private authenticated Tool-only Runtime worker protocol. */
+  /** Expose the private authenticated Tool-only Runtime worker protocol. （認証付きの非公開「ツール専用 Runtime ワーカー」プロトコルを公開する。） */
   experimentalManagedRuntimeWorker?: boolean;
   experimentalManagedRuntimeAutoLocal?: boolean;
-  /** Use a remote Runtime worker origin instead of the local provider. */
+  /** Use a remote Runtime worker origin instead of the local provider. （ローカルのプロバイダーの代わりにリモートの Runtime ワーカーのオリジンを使う。） */
   experimentalManagedRuntimeUrl?: string;
-  /** Bearer credential used only for the remote Runtime worker. */
+  /** Bearer credential used only for the remote Runtime worker. （リモートの Runtime ワーカーにだけ使う Bearer 資格情報。） */
   experimentalManagedRuntimeToken?: string;
-  /** Java Runtime Broker origin used only by the Hosted Harness profile. */
+  /** Java Runtime Broker origin used only by the Hosted Harness profile. （Hosted Harness プロファイルだけが使う Java 製 Runtime Broker のオリジン。） */
   managedRuntimeBrokerUrl?: string;
-  /** Service credential used only for Harness-to-Broker calls. */
+  /** Service credential used only for Harness-to-Broker calls. （Harness から Broker への呼び出しにだけ使うサービス資格情報。） */
   managedRuntimeBrokerToken?: string;
-  /** Deployment-generated digest for the Hosted Harness private contract. */
+  /** Deployment-generated digest for the Hosted Harness private contract. （Hosted Harness の非公開契約について、デプロイ時に生成されるダイジェスト。） */
   hostedHarnessCapabilityDigest?: string;
   /**
    * Per-SSE-connection writer stall budget (ms). A stream whose write is

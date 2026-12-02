@@ -768,7 +768,7 @@ function selectorOf(req: RequiredAgent): string {
     : `--role ${req.role}`;
 }
 
-/** A required agent, named the way a reader has to act on it. */
+/** A required agent, named the way a reader has to act on it. （必須エージェントを、読み手が対処に使える形で名指ししたもの。） */
 function roleLabel(req: RequiredAgent): string {
   if (req.role === 'chunk') return `chunk ${req.chunk}`;
   const base = BRIEFS[req.role].label;
@@ -782,6 +782,13 @@ function roleLabel(req: RequiredAgent): string {
  * (`describeChunkGap`), and a public subject would hide the id from that
  * partition. The invariant agents' file rides `on`, not ` — `: in the posted
  * sentence an em-dash reads as the subject/reason boundary.
+ *
+ * 日本語
+ * 同じ要件を PR の作者向けに名指ししたもの。内部のラベルがすでにその言い回しなら undefined。
+ * チャンクの要件はここでは意図的に `chunk N` のまま: 本文表示側がチャンク ID をまとめて訳す
+ * （`describeChunkGap`）ので、公開用の subject にするとその区分から ID が隠れてしまう。不変条件
+ * エージェントのファイルは ` — ` ではなく `on` で付ける。投稿される文では em ダッシュが subject と
+ * reason の境界として読まれるからである。
  */
 function publicRoleLabel(req: RequiredAgent): string | undefined {
   if (req.role === 'chunk') return undefined;
@@ -789,7 +796,7 @@ function publicRoleLabel(req: RequiredAgent): string | undefined {
   return req.file ? `${base} on ${req.file}` : base;
 }
 
-/** `publicRoleLabel`, for the Chinese half of a bilingual body. */
+/** `publicRoleLabel`, for the Chinese half of a bilingual body. （2 言語の本文の中国語部分向けの `publicRoleLabel`。） */
 function publicRoleLabelZh(req: RequiredAgent): string | undefined {
   if (req.role === 'chunk') return undefined;
   const base = BRIEFS[req.role].publicLabelZh;
@@ -802,6 +809,12 @@ function publicRoleLabelZh(req: RequiredAgent): string | undefined {
  * on runs since the review skill switched types, `general-purpose` on records
  * written before it. Do not match on either value — the identity line below is
  * what names an agent.
+ *
+ * 日本語
+ * 読み手が対処に使えるもの。`agentName` は起動したサブエージェントの種類なので、ここでは一様に
+ * 情報がないが、固定文字列でもない: レビュースキルが種類を切り替えて以降の実行では
+ * `review-agent`、それ以前に書かれた記録では `general-purpose`。どちらの値でも照合しないこと —
+ * エージェントを名指しするのは下の識別行である。
  */
 function label(rec: AgentRecord, chunk: number | null): string {
   if (chunk !== null) return `chunk ${chunk}`;
@@ -812,6 +825,11 @@ function label(rec: AgentRecord, chunk: number | null): string {
   // parser is shared with cost-ledger's row labels, so the round and
   // owned-file suffixes survive here too — two reverse-audit rounds must
   // not fold into one indistinguishable disclosure line.
+  // 識別行は、どこにあってもエージェントを名指しする: 起動側は文脈の行を先頭に付けるので、
+  // 1 行目だけを読むと 12 体の発見役（finder）が共通の PR 要約文 1 つでラベル付けされ、どの
+  // 開示も名前ではなく同じ切り詰められた PR の引用を表示していた。解析器は cost-ledger の
+  // 行ラベルと共有なので、ラウンドや担当ファイルの接尾辞もここで残る — 2 つの逆監査ラウンドが
+  // 区別できない 1 つの開示行にまとまってはならない。
   const identity = labelFromLaunchPrompt(rec.launchPrompt);
   if (identity !== null) return identity;
   const first = rec.launchPrompt.split('\n')[0]?.trim() ?? '';
@@ -826,6 +844,14 @@ function label(rec: AgentRecord, chunk: number | null): string {
  * wear each other's message: this one is a defect in this file, and an
  * operator told "the plan could not be used" goes off to re-capture a diff
  * that was never the problem.
+ *
+ * 日本語
+ * 3 つの結果集合が計画を分割（partition）していない。
+ *
+ * 独自のクラスにしているのは、呼び出し側の規則として、異なる失敗に互いのメッセージを使わせ
+ * ないためである。これはこのファイルの欠陥であり、「計画を使えなかった」と告げられた運用者は、
+ * 問題でもなかった差分を取り直しに行ってしまう。
+ * 【補足】`extends Error {}` だけの空クラスで、`instanceof ChunkPartitionError` で種類を判別できる。
  */
 export class ChunkPartitionError extends Error {}
 
@@ -841,6 +867,15 @@ export class ChunkPartitionError extends Error {}
  * self-consistent whatever the sets did: a ratio that cannot disagree with
  * itself cannot report a fault. The denominator now reads the plan, and a
  * denominator read from somewhere else is only right while this holds.
+ *
+ * 日本語
+ * 計画上のすべてのチャンクがちょうど 1 つの結果を持ち、計画にないチャンクを名指しする結果はない。
+ *
+ * 現状は構造上成り立つ — `covered` は `plan.chunks` から埋め、`uncoverable` はそこから引き、
+ * `missing` は残り — ので、これは入力に対してではなく、次の編集に対して構造を守る。これが
+ * あるのは、網羅の要約の分母がかつてこの 3 集合の*和*だったからで、そのせいで「17 チャンク中
+ * 17 をレビュー」は集合がどうなっても自己整合していた。自分自身と食い違えない比率は、不具合を
+ * 報告できない。現在の分母は計画から読み、別の場所から読んだ分母はこれが成り立つ間だけ正しい。
  */
 export function assertChunkPartition(
   planned: readonly number[],
@@ -888,6 +923,21 @@ export function assertChunkPartition(
  * to the session, not the review, and nothing prunes it — so a second `/review`
  * in one session would otherwise be satisfied by the first one's agents. The diff
  * path is stable across runs, which makes that collision silent.
+ *
+ * 日本語
+ * この実行のエージェントが実際に何をしたか（ハーネスの記録による）。
+ *
+ * 呼び出し側が供給するのは計画のパスだけである。トランスクリプトは CLI がエクスポートした
+ * 環境から見つけ、その内容はハーネスが起動時に書き、イベントごとにフラッシュしたものである。
+ *
+ * 計画より古いトランスクリプトは無視する。トランスクリプトのディレクトリはレビューではなく
+ * セッション単位で、何も削除しない — そうしないと、同じセッションでの 2 回目の `/review` が
+ * 1 回目のエージェントで満たされてしまう。差分のパスは実行をまたいで同じなので、その衝突は
+ * 黙って起きる。
+ * 【補足】大まかな流れ: (1) 計画とトランスクリプト・プロンプト記録を読む、(2) チャンクごとに
+ * 「指し示された行」と「差分を開いた」記録を突き合わせて covered/missing/uncoverable を決める、
+ * (3) ロスター（必須エージェント）と照合して未起動・ブリーフ未読を見つける、(4) 開示エントリを
+ * 組み立てて CoverageFromTranscripts を返す。
  */
 export function coverageFromTranscripts(
   planPath: string,
@@ -902,6 +952,13 @@ export function coverageFromTranscripts(
   // launched nothing has no current-session dir yet (the harness creates it on
   // the first launch), and this gate must read the prior attempt's evidence
   // rather than refusing as broken infrastructure. Only ENOENT is absorbed.
+  // セッションではなく*実行*のトランスクリプトを読む: 再開した実行（`--resume`）は新しい
+  // セッションで続き、中断した試行の証拠は実行台帳が記録したセッション ID の下にある。区切りは
+  // 同じ（計画の mtime）で、再開はそれを意図的に変えない。
+  // `currentDirOptional`: すべてを回復して何も起動しなかった再開後の続行には、まだ現在の
+  // セッションのディレクトリがない（ハーネスは最初の起動で作る）。このゲートは基盤が壊れて
+  // いるとして拒否するのではなく、以前の試行の証拠を読まなければならない。吸収するのは
+  // ENOENT だけ。
   const allRecords = readRunTranscripts(
     planPath,
     mtimeMs,
@@ -920,6 +977,8 @@ export function coverageFromTranscripts(
   const driftedLaunches: string[] = [];
   // Used by the verbatim-drift rescue in both the chunk loop and the roster
   // walk, and by the roster's matching seed below.
+  // チャンクのループとロスターの走査の両方にある「完全一致からのずれの救済」と、下の
+  // ロスター照合の初期値で使う。
   const openedBriefOf = (rec: AgentRecord, key: string): boolean =>
     openedBrief(rec, planPath, key);
   const disclosures: CoverageFromTranscripts['disclosures'] = [];
@@ -930,6 +989,10 @@ export function coverageFromTranscripts(
   // carries the body-register variants; the returned prose always keeps the
   // internal subject and reason, because stderr is where the codename and the
   // path are the things a reader acts on.
+  // 両方の言い回しの唯一の出所: 構造化エントリは投稿本文（compose-review）に、返す散文は
+  // stderr の配列に使う — 対で管理しないと、片方だけの編集で運用者が読むものと作者が告げられる
+  // ものが黙って食い違う。`pub` は本文用の言い回しを運ぶ。返す散文は常に内部の subject と
+  // reason を保つ。stderr ではコード名とパスこそ読み手が対処に使うものだからである。
   const disclose = (
     subject: string,
     reason: string,
@@ -961,12 +1024,22 @@ export function coverageFromTranscripts(
   // the capturing command), so this recomputation — and `compose-review`'s, which
   // calls the same helper with no effort argument — agree with `check-coverage`
   // on a medium run automatically. No effort is threaded through here.
+  // 下のロスターの節から前に出したもの: どの役割にもブリーフが作られていない場合、ロスターは
+  // 実行全体を覆う 1 行にまとまる。チャンクのトランスクリプトごとに「何も作られていない」を
+  // 繰り返すと、すでにそれを述べている行のすぐ隣に、同じ事実の写しを N 個も投稿本文に入れる
+  // ことになる。ロスターは努力度（effort）を計画自身（取得コマンドが書いた `plan.effort`）から
+  // 読むので、この再計算 — および努力度の引数なしで同じヘルパーを呼ぶ `compose-review` の
+  // 再計算 — は、medium の実行で自動的に `check-coverage` と一致する。ここでは努力度を受け渡さない。
   const rosterForRun = requiredAgents(plan as unknown as RosterPlan);
   // ONE predicate for "was this prompt built", everywhere. A partial write can
   // leave a zero-byte record, and the Step 4/5 classifier already reads that as
   // not-built — a `Map.has()` here would read the same file as built, so an
   // all-empty record dir would dodge the single collapsed diagnosis and surface
   // as a pile of false built-but-not-launched failures instead.
+  // 「このプロンプトは作られたか」の述語は、どこでも*ただ 1 つ*。部分的な書き込みは 0 バイトの
+  // 記録を残し得て、Step 4/5 の分類器はすでにそれを「作られていない」と読む — ここで `Map.has()`
+  // を使うと同じファイルを「作られた」と読むので、記録ディレクトリが全部空のとき、まとめた
+  // 1 つの診断を避けて、偽の「作ったが起動していない」失敗の山として表に出てしまう。
   const builtOf = (key: string): string | undefined => {
     const b = built.get(key);
     return b !== undefined && b.trim() !== '' ? b : undefined;
@@ -985,6 +1058,15 @@ export function coverageFromTranscripts(
   // the gap and uncoverable walks, where any qualifying record is a genuine
   // repair whichever attempt ran it; narrowed to the current session for the
   // recovery COUNT — see `supersededByCurrent`.
+  // 規則に沿った試行に置き換えられた失敗した試行は数えるのをやめなければ、レポートは決して
+  // 収束しない: 自身の FIX 行が指示する再起動は 2 つ目のトランスクリプトを*追加*し、1 つ目は
+  // idle/blind/unopened/rewritten に残り、`ok` は false のままで、同じ FIX が永遠に出力される。
+  // 記録の失敗フラグは、*別の*記録が同じ対象を満たすとき抑止する — 同じチャンクを、差分を
+  // 開いた完全一致の起動が担った場合や、同じ作成済みプロンプトがそのまま届いたエージェントが
+  // ブリーフを開いた場合である。
+  // `only` はどの記録が置き換えられるかを絞る。欠落と到達不能の走査では開いたまま（既定）に
+  // する。そこではどの試行が実行したものでも、条件を満たす記録は本物の修復だからである。
+  // 回復の*件数*では現在のセッションに絞る — `supersededByCurrent` を参照。
   const chunkSatisfied = (
     c: number,
     self: AgentRecord,

@@ -372,6 +372,7 @@ export function createChannelHarness(options: ChannelHarnessOptions) {
     else runtimeOperationReservations.delete(engine);
   }
 
+  // 【補足】予約を 1 つ解放し、現行チャネルを「タイマー待ち」に入れてから後始末を行う。
   async function releaseRuntimeOperationReservation(
     context: string,
     engine: BridgeExecutionEngine | undefined = defaultEngine,
@@ -389,6 +390,16 @@ export function createChannelHarness(options: ChannelHarnessOptions) {
    * children. Wires up the one-and-only `channel.exited` cleanup on
    * first creation so the late-arriving event tears down ALL
    * multiplexed sessions.
+   *
+   * 日本語
+   * 選択された実行エンジンの ACP チャネルを取得し、無ければ作成する（get-or-create）。
+   * N 個のセッションが `connection.newSession()` でこのチャネル上に多重化される。
+   * 同時に呼ばれた場合は `inFlightChannelSpawn` を通じて 1 つに合流（coalesce）させるので、
+   * 子プロセスを 2 つ起動することはない。初回作成時に唯一の `channel.exited` 後始末処理を
+   * 取り付けるので、後から届く終了イベントで多重化された全セッションが片付けられる。
+   * 【注意: 実装との差異】`inFlightChannelSpawn` という変数はこのファイルに無く、現在は
+   * channelLifecycle.startingFor() / startSpawn() / finishSpawn()（channel-lifecycle.ts）が合流を担う。
+   * また exited の後始末は channel-startup.ts 側（handleChannelExit）で取り付けられる。
    */
   async function ensureChannel(
     engine: BridgeExecutionEngine | undefined = defaultEngine,
@@ -402,6 +413,13 @@ export function createChannelHarness(options: ChannelHarnessOptions) {
     // mid-SIGTERM-or-already-dead and `connection.newSession()` on it
     // would either hang or land the caller with a sessionId that
     // immediately 404s on every follow-up.
+    //
+    // 日本語
+    // 終了処理中（dying）と印付けられたチャネルは使わない。その下の通信路は SIGTERM 処理中か
+    // 既に死んでおり、そこで `connection.newSession()` を呼ぶとハングするか、以降のすべての
+    // 要求で即 404 になる sessionId を呼び出し元に渡してしまう。
+    // 【補足】既存の現行チャネルが見つかった時点でアイドルタイマーを止める（これから使うため）。
+    // 起動中のものがあればその Promise を待ち、無ければ channelStartup.start() で新規起動する。
     const current = channelLifecycle.currentFor(engine);
     if (current) cancelIdleTimer(current);
     if (current && !current.isDying) return current;
@@ -419,6 +437,14 @@ export function createChannelHarness(options: ChannelHarnessOptions) {
     }
   }
 
+  // 【補足】チャネルの事前起動（preheat、ウォームアップ）。最初のセッション作成時に子プロセス
+  // 起動待ちが発生しないよう、既定エンジンのチャネルを先に起動しておく。
+  // - keepAliveMs 指定時は、その期間アイドル停止しないよう keepAliveUntil を延長する。
+  //   起動完了前でもアイドル判定に反映されるよう、pendingKeepAliveDeadlines に一時登録する。
+  // - 実行中はランタイム操作予約を 1 つ保持し、完了後（finally）に解放して後始末する。
+  // 型 `NonNullable<AcpSessionBridge['preheat']>` は「AcpSessionBridge の preheat プロパティの型から
+  // undefined/null を除いたもの」で、インターフェースのメソッド型をそのまま借りている。
+  // 引数名 options は外側の options（ハーネス引数）をシャドーイング（隠蔽）している点に注意。
   const preheat: NonNullable<AcpSessionBridge['preheat']> = async (options) => {
     if (isShuttingDown()) {
       throw new Error('AcpSessionBridge is shutting down');
@@ -469,6 +495,12 @@ export function createChannelHarness(options: ChannelHarnessOptions) {
     }
   };
 
+  // 【補足】子プロセスの起動処理（channel-startup.ts）を生成する。ハーネス引数をそのまま渡しつつ、
+  // ハーネス内部の channelLifecycle と kill 処理、そしてチャネル終了時のハンドラを差し込む。
+  // 終了時の順序: 生存監視停止 → 通信路不可の通知 → アイドルタイマー解除 → 終了前フック →
+  // チャネル表から除去 → 呼び出し元の終了ハンドラ。
+  // ensureChannel() より後で宣言されているが、ensureChannel が呼ばれるのは
+  // この関数の実行完了後なので参照は問題ない（const の TDZ に引っかからない）。
   const channelStartup = createChannelStartup({
     ...options,
     channelLifecycle,
@@ -483,6 +515,8 @@ export function createChannelHarness(options: ChannelHarnessOptions) {
     },
   });
 
+  // 【補足】ハーネスの公開 API。session-control-plane.ts から `harness.xxx` として使われる。
+  // `get current()` はゲッター（getter）で、参照のたびに最新値を返す（Java の getCurrent() 相当）。
   return {
     get current() {
       return channelLifecycle.current;
@@ -506,6 +540,9 @@ export function createChannelHarness(options: ChannelHarnessOptions) {
       return pendingKeepAliveDeadlines.size;
     },
     createConnection: createHarnessConnection,
+    // 【補足】worktree（git worktree）付きのセッション作成要求なら、`_meta` に
+    // WORKTREE_MCP_DEFER_META_KEY を立てて、子プロセス側で MCP サーバーの初期化を
+    // worktree 準備完了まで遅らせるよう指示する。既存の `_meta` は保持する。
     withWorktreeInitialization(
       request: NewSessionRequest,
       worktree: boolean,
@@ -520,6 +557,8 @@ export function createChannelHarness(options: ChannelHarnessOptions) {
           }
         : request;
     },
+    // 【補足】セッションの作業ディレクトリ変更（`cd`）を、ACP の拡張メソッド（extMethod）
+    // SERVE_CONTROL_EXT_METHODS.sessionCd として子プロセスへ要求する。任意項目は値がある時だけ送る。
     changeSessionCwd(
       channel: HarnessChannel,
       sessionId: string,
@@ -540,6 +579,9 @@ export function createChannelHarness(options: ChannelHarnessOptions) {
           : {}),
       });
     },
+    // 【補足】子プロセスを介さず、ブリッジ（デーモン）プロセス内で core の ShellExecutionService を
+    // 使ってシェルコマンドを実行する。端末サイズは 120x40 固定、stdout はストリーミングで onOutput に流す。
+    // 5 番目の引数 false は【推測】PTY（擬似端末）を使わない指定。
     executeShell(
       command: string,
       cwd: string,
@@ -574,12 +616,16 @@ export function createChannelHarness(options: ChannelHarnessOptions) {
     preheat,
     reclaimIdleChannel(info: HarnessChannel) {
       // Retire only this child; shutdown would permanently seal the bridge.
+      // この子プロセスだけを退役させる。shutdown を使うとブリッジ全体が恒久的に閉じてしまう。
+      // 【補足】容量回収（capacity reclamation）でアイドルなチャネルを解放する時に使う。
       writeStderrLine(`qwen serve: reclaiming idle ACP channel ${info.id}`);
       return retireChannel(info, 'capacity reclamation');
     },
     stopChannel(info: HarnessChannel) {
       return retireChannel(info, 'user-confirmed workspace stop');
     },
+    // 【補足】以下はブリッジ停止（shutdown）時に使う。markDying で新規作業の受付を止め、
+    // killAllSync は二度目の Ctrl+C 等の強制終了経路で同期的に子プロセスを kill する。
     markDying(channels: readonly HarnessChannel[]) {
       for (const ci of channels) {
         ci.isDying = true;
@@ -593,6 +639,7 @@ export function createChannelHarness(options: ChannelHarnessOptions) {
           info.channel.killSync();
         } catch {
           /* best-effort — already-dead child / pid race */
+          // ベストエフォート（子が既に死んでいる / pid の競合は無視する）
         }
       }
     },

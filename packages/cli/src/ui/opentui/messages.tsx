@@ -274,6 +274,12 @@ export function tailWindowPhysical(
  * caps the description head here until that distribution exists — without it
  * an MCP tool's whole args JSON (one logical row wrapping to dozens of
  * physical rows) floods the transcript column.
+ *
+ * 日本語
+ * ツールカードのインライン説明に割り当てる行数。Ink では背の高すぎるカードを静的領域の高さ配分
+ * （MaxSizedBox）で抑えるが、OpenTUI ではその配分が実装されるまでの間ここで説明の先頭部分を制限する。
+ * これが無いと、MCP ツールの引数 JSON 全体（数十の物理行に折り返される論理行 1 行）が
+ * トランスクリプト列を埋め尽くしてしまう。
  */
 export const TOOL_CARD_DESCRIPTION_ROWS = 5;
 
@@ -283,6 +289,12 @@ export const TOOL_CARD_DESCRIPTION_ROWS = 5;
  * hidden-tail and ctrl-s labels + outcome list + waiting row ≈ 33 rows)
  * still ends inside the viewport. Excludes any payload the confirmation only
  * reveals on ctrl-s expansion — that bound lives in pendingCardMaxRows.
+ *
+ * 日本語
+ * 確認待ち（pending）のツールカードの下に確保する行数。インライン確認の折りたたみ時の本文
+ * （パディング + 本文の余白 + 質問 + 20 行の本文 + 末尾隠れ表示と ctrl-s ラベル + 選択肢リスト +
+ * 待機行 ≈ 33 行）がビューポート内に収まるようにする。ctrl-s で展開したときだけ見えるペイロードは
+ * 含まない（その上限は pendingCardMaxRows 側で扱う）。
  */
 export const PENDING_CARD_VIEWPORT_RESERVE_ROWS = 43;
 
@@ -297,6 +309,16 @@ export const PENDING_CARD_VIEWPORT_RESERVE_ROWS = 43;
  * an earlier revision reserved are gone with the bordered dialog. 80 rows is
  * the viewport that bounds this: the expanded tail plus the outcome list must
  * end above the bottom edge (mem0 e2e regression).
+ *
+ * 日本語
+ * 確認待ちカードの展開済み確認表示が使えない（他の要素が占める）行数。カードの説明行より上には、
+ * バナー（6）、新規セッションで表示される起動時の通知（≈ 3）、ターン余白付きのプロンプトのエコー（2）、
+ * カード自身の末尾隠れ表示行（1）がある（確認待ちマーカーはカード行にインライン表示）。
+ * 確認表示の本文の周囲には、質問行（1）、選択肢リスト（2）、ローディング表示が使う待機行（1）がある。
+ * 合計（≈ 16）に通知の表示タイミングのずれを見込んで 18 としている。以前の版で確保していた
+ * フレームの枠線・タイトル・フッターのヒントは、枠付きダイアログの廃止とともに無くなった。
+ * これを制約するのは 80 行のビューポートで、展開された末尾と選択肢リストが下端より上で
+ * 終わる必要がある（mem0 の E2E 回帰テスト）。
  */
 export const DIALOG_EXPANDED_RESERVE_ROWS = 18;
 
@@ -306,6 +328,12 @@ export const DIALOG_EXPANDED_RESERVE_ROWS = 18;
  * (the name column takes the rest), so a budget of B rows renders about
  * B / 0.73 rows. Budgeting at 0.7 keeps the estimate on the safe side of
  * that inflation across plausible name lengths.
+ *
+ * 日本語
+ * 110 列のターミナルで実測すると、capToolCardDescription が予算計算に使う 108 列のうち、カードの
+ * flex 行が説明に割り当てるのは約 79 列（残りは名前の列）だった。そのため B 行の予算は実際には
+ * 約 B / 0.73 行で描画される。0.7 で見積もることで、ありそうな名前の長さ全般でこの膨張に対して
+ * 安全側の見積もりになる。
  */
 const CARD_DESC_WRAP_RATIO = 0.7;
 
@@ -318,6 +346,17 @@ const CARD_DESC_WRAP_RATIO = 0.7;
  * body plus chrome still fits. `descriptionWidth` is the display width of
  * the text the card would print; short terminals fall back to the settled
  * cap.
+ *
+ * 日本語
+ * 確認待ちツールカードの説明に割り当てる行数の予算。3 つの上限で制限する:
+ *  1) Ink 互換の履歴項目の上限（maxHistoryItemRows）を超えない
+ *  2) 確認ダイアログの折りたたみ本文がビューポートからあふれるほど高くしない
+ *  3) ペイロードが広くダイアログが展開表示される場合（フックが強制する確認ではカードの説明が
+ *     重複表示される）は、展開本文と周辺 UI（chrome）がまだ収まるよう縮める
+ * `descriptionWidth` はカードが表示するテキストの表示幅。背の低いターミナルでは確定済みの
+ * 上限（TOOL_CARD_DESCRIPTION_ROWS）にフォールバックする。
+ * 【補足】外側の Math.max により、どの上限が小さくても最低 TOOL_CARD_DESCRIPTION_ROWS（5 行）は確保される。
+ * 呼び出し元は transcript-view.tsx。
  */
 export function pendingCardMaxRows(
   terminalHeight: number,
@@ -346,6 +385,12 @@ export function pendingCardMaxRows(
  * are measured in terminal display columns (not UTF-16 code units) so
  * wide-character payloads engage the cap (name + description wrap inside
  * width - STATUS_INDICATOR_WIDTH columns).
+ *
+ * 日本語
+ * 指定幅で `maxRows` 行を超えて折り返しそうな説明は先頭部分だけを残し、隠れた末尾は
+ * hiddenTailLinesLabel で要約する。行は（UTF-16 のコード単位ではなく）ターミナルの表示列で測るので、
+ * 全角文字のペイロードでも上限が効く（名前 + 説明は width - STATUS_INDICATOR_WIDTH 列の中で折り返す）。
+ * 【補足】戻り値の hiddenRows は隠れた行数で、呼び出し側（transcript-view.tsx）がラベル表示に使う。
  */
 export function capToolCardDescription(
   description: string,
@@ -375,12 +420,21 @@ export function capToolCardDescription(
  * alone carries the outcome; the original appends no `· ok` / `· skipped`
  * suffix, so generic summaries are suppressed (custom ones like a line
  * count stay).
+ *
+ * 日本語
+ * ツールカードの名前・状態表示を元の ToolMessage に合わせる。カードの行は
+ * `{記号} {表示名} {説明}` の形式で、表示名は共通の「内部名 → 表示名」対応表
+ * （`run_shell_command` → `Shell`、ui/utils/tool-display-map.ts）から取り、説明はツール呼び出し自身の
+ * `getDescription()` を再現する — シェルのカードなら `echo PARITY-OK (Echo PARITY-OK)` と表示される。
+ * 結果は状態記号だけで表し、元の実装は `· ok` / `· skipped` のような接尾辞を付けないため、汎用的な
+ * 要約は表示しない（行数のような独自の要約は残す）。
+ * 【補足】対応表に無い名前（MCP ツールなど）は内部名をそのまま表示する（`??` は null/undefined のときだけ右辺を使う）。
  */
 export function toolCardName(rawName: string): string {
   return TOOL_DISPLAY_BY_NAME[rawName] ?? rawName;
 }
 
-/** Tool summaries that carry no information beyond the status glyph. */
+/** Tool summaries that carry no information beyond the status glyph. （状態記号以上の情報を持たないツール要約の一覧） */
 export const GENERIC_TOOL_SUMMARIES: ReadonlySet<string> = new Set([
   'ok',
   'error',
@@ -390,6 +444,7 @@ export const GENERIC_TOOL_SUMMARIES: ReadonlySet<string> = new Set([
   'skipped',
 ]);
 
+// 【補足】完了済みで、かつ汎用的でない要約があるときだけ ` · 要約` 接尾辞を返す（それ以外は空文字）。
 export function toolCardSummarySuffix(
   done: boolean,
   summary: string | undefined,
@@ -404,14 +459,30 @@ export function toolCardSummarySuffix(
  * of the common getDescription() shapes for the built-in tools. Live
  * sessions instead carry the real description (tool-description event) and
  * never read this fallback.
+ *
+ * 日本語
+ * スケジューラーの呼び出し情報を持たないストリーム（スクリプト化された再生 / デモ再生）向けに、
+ * ツール呼び出しの引数から呼び出し説明を再構成する。組み込みツールのよくある getDescription() の
+ * 形を再現する。ライブのセッションは本物の説明（tool-description イベント）を持っているので、
+ * このフォールバックは読まない。
+ * 【注意: 実装との差異】この JSDoc は直下の toolCardText ではなく、その次の toolCardDescription の説明。
+ * 間に toolCardText が挟まったため位置がずれている。
  */
 /** One-line, sanitized card text: fold newlines, then neutralize ANSI
  * sequences and bare control bytes (model-controlled args must not reach
- * the terminal raw). */
+ * the terminal raw).
+ * （1 行化・無害化したカード用テキスト: 改行を空白に畳み、ANSI エスケープシーケンスや裸の制御バイトを
+ * 無効化する。モデルが制御する引数を生のままターミナルに届けてはならないため。） */
+// 【補足】セキュリティ上の意味: LLM が生成した引数に端末制御シーケンスが含まれていても、
+// 画面表示を乗っ取られないようにする。
 export function toolCardText(v: string): string {
   return sanitizeMultilineForDisplay(v.replace(/\s*\n\s*/g, ' ').trim());
 }
 
+// 【補足】上の「Reconstructs the invocation description…」の JSDoc がこの関数の説明。
+// args は JSON 文字列。パースに失敗したら空文字を返す。ツール名ごとに主要な引数
+// （シェルなら command と description、ファイル系なら file_path 等）を 1 行にして返す。
+// 呼び出し元は transcript-view.tsx。
 export function toolCardDescription(rawName: string, args?: string): string {
   let parsed: Record<string, unknown> = {};
   try {
@@ -454,21 +525,26 @@ export function toolCardDescription(rawName: string, args?: string): string {
 
 export function userMessageMeta(): { glyph: string; color: string } {
   // UserMessage → PrefixedTextMessage with theme.text.accent.
+  // Ink の UserMessage → PrefixedTextMessage（theme.text.accent 色）に対応。
   return { glyph: '>', color: C.accent };
 }
 
 export function assistantMessageMeta(): { glyph: string; color: string } {
   // AssistantMessage → ICON.DIAMOND prefix, theme.text.accent.
+  // Ink の AssistantMessage → ICON.DIAMOND の接頭辞、theme.text.accent 色に対応。
   return { glyph: ICON.DIAMOND, color: C.accent };
 }
 
-/** ink ConversationMessages: under this a committed thought reads "briefly". */
+/** ink ConversationMessages: under this a committed thought reads "briefly". （Ink の ConversationMessages と同じ: 確定した思考の所要時間がこれ未満なら「briefly」と表示） */
+// 【補足】`1_000` の `_` は数値の桁区切り（Java と同じ書き方）。
 const BRIEF_THOUGHT_THRESHOLD_MS = 1_000;
 
 export interface ThinkingMeta {
   icon: string;
   label: string;
-  /** Collapsed hint suffix; empty when the block is expanded. */
+  /** Collapsed hint suffix; empty when the block is expanded. （折りたたみ時のヒント接尾辞。ブロックが展開されているときは空） */
+  // 【注意: 実装との差異】thinkingMeta() は展開時にも '(ctrl+o to collapse)' を返し、
+  // 空になるのは思考中（done=false）のときだけ。
   hint: string;
   color: string;
   collapsed: boolean;

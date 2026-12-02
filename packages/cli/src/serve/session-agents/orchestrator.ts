@@ -2128,6 +2128,15 @@ export class SessionAgentOrchestrator {
   /**
    * Periodic work: lease expiry for remote runs, stall watchdog for local
    * ones. Public so tests (and a shutdown path) can drive it.
+   *
+   * 日本語
+   * 定期処理: リモート run のリース期限切れ判定と、ローカル run のストール監視（watchdog）。
+   * テスト（とシャットダウン経路）から駆動できるよう public にしている。
+   *
+   * 【補足】SWEEP_INTERVAL_MS（5 秒）ごとに setInterval から呼ばれる。手順:
+   * 1. 未保存状態（dirty）を書き出す。 2. 期限切れの cancelledLeases を掃除する。
+   * 3. リース切れのリモート run を `offline` で終了。 4. 権限待ちでないローカル run が
+   *    stallTimeoutMs 以上無活動なら abort（abortReason = 'stalled'）。
    */
   sweep(): void {
     const now = this.now();
@@ -2154,6 +2163,7 @@ export class SessionAgentOrchestrator {
         continue;
       }
       // Paused while a person is deciding a permission.
+      // 人が権限を判断している間は（ストール判定を）一時停止する。
       if (live.frame.permission) continue;
       if (now - live.frame.activityAt >= this.stallTimeoutMs) {
         live.abortReason = 'stalled';
@@ -2165,7 +2175,9 @@ export class SessionAgentOrchestrator {
   /* ---------------------------------------------------------------------- */
   /* Internals                                                              */
   /* ---------------------------------------------------------------------- */
+  // 内部実装
 
+  // 【補足】dispose 後の新規操作を 503 で拒否する。
   private assertRunning(): void {
     if (this.stopped) {
       throw new SessionAgentError(
@@ -2176,12 +2188,16 @@ export class SessionAgentOrchestrator {
     }
   }
 
+  // 【補足】セッション状態を取得する（なければディスクから読み込み adopt する）。Promise 自体を
+  // sessions に入れるので、同時呼び出しでも同じ状態オブジェクトが共有される。起動時リカバリーの完了を待ってから読む。
   private session(sessionId: string): Promise<SessionState> {
     let state = this.sessions.get(sessionId);
     if (!state) {
       state = this.recovered.then(async () => {
         // Recovery may have adopted this session after this call began;
         // one in-memory state per session, always.
+        // この呼び出しの開始後にリカバリーがこのセッションを引き継いだかもしれない。
+        // セッションごとのメモリ上の状態は常に 1 つだけにする。
         const recovered = this.startupStates.get(sessionId);
         if (recovered) return recovered;
         const file = await readSessionAgents(this.workspaceCwd, sessionId);
@@ -2189,6 +2205,8 @@ export class SessionAgentOrchestrator {
       });
       this.sessions.set(sessionId, state);
       // A failed read must not poison the session for the daemon's life.
+      // 読み込みの失敗が、デーモンが動いている間ずっとそのセッションを使えなくしてはならない
+      // （【補足】reject された Promise をキャッシュから消し、次回再読み込みさせる）。
       state.catch(() => {
         if (this.sessions.get(sessionId) === state) {
           this.sessions.delete(sessionId);
@@ -2209,6 +2227,15 @@ export class SessionAgentOrchestrator {
    * a leased one is also fenced as cancelled, so its Host aborts. A remote
    * run that was `awaiting_approval` is in that last group: the prompt it
    * waits on was in memory only.
+   *
+   * 日本語
+   * ディスクから読んだファイルをメモリに取り込む。この時点でディスク上にある生存中の run は前のデーモンの
+   * もの（ワークスペースごとにデーモンは 1 つ）。`roster` あり（起動時リカバリー）の場合: managed-host
+   * エージェントの待機中 run は pickup 用に待機中のまま、リースの下で実行中（`running`）のリモート run は
+   * そのリース（1 期間分更新）と最終受理シーケンスごと再び引き継ぐ。それ以外の生存中 run はすべて
+   * "daemon restarted" で `failed` とし、{@link retry} の対象として提示する（スナップショット上で `retryable`）。
+   * リース付きのものは取り消し済みとしてもフェンシングし、その Host に中断させる。`awaiting_approval` だった
+   * リモート run も最後のグループに入る: 待っていた権限プロンプトはメモリ上にしかなかったため。
    */
   private adopt(
     file: SessionAgentsFile,
@@ -2237,6 +2264,7 @@ export class SessionAgentOrchestrator {
     for (const run of file.runs) {
       if (isTerminalSessionAgentRunStatus(run.status)) {
         // A run cancelled while a Host ran it keeps its lease (finishRun).
+        // Host の実行中に取り消された run はリースを保持している（finishRun 参照）。
         if (
           run.status === 'cancelled' &&
           run.lease &&
@@ -2274,6 +2302,7 @@ export class SessionAgentOrchestrator {
       run.error = SESSION_AGENT_RESTARTED_ERROR;
       run.endedAt = now;
       // No record: a further restart still offers it (see adoptUnrecorded).
+      // レコードなし: さらに再起動しても引き続き再試行対象として提示される（adoptUnrecorded 参照）。
       run.recorded = false;
       delete run.lease;
       changed = true;
@@ -2294,6 +2323,7 @@ export class SessionAgentOrchestrator {
     }
     this.restorePendingWakes(state, roster);
     // Member runs that died with the previous daemon wake no leader.
+    // 前のデーモンと共に消えたメンバー run はリーダーを起こさない。
     if (this.settleEngagements(state)) changed = true;
     if (changed) void this.persist(state).catch(() => {});
     return state;
@@ -2304,6 +2334,11 @@ export class SessionAgentOrchestrator {
    * landed (`recorded: false`): offered for retry (`retryable`), while the
    * transcript is checked for the record. A cancelled or already retried
    * one is let go. Returns whether `run` changed.
+   *
+   * 日本語
+   * 前のデーモンが終わらせたが、レコードが書き込まれたか分からない run（`recorded: false`）:
+   * トランスクリプトでレコードを確認しつつ、再試行対象（`retryable`）として提示する。取り消し済み、または
+   * 既に再試行済みのものは手放す。`run` を変更したかどうかを返す。
    */
   private adoptUnrecorded(
     file: SessionAgentsFile,
@@ -2320,6 +2355,8 @@ export class SessionAgentOrchestrator {
     }
     // A run a restart (or any dispose) failed, or one that went offline,
     // never wrote a record: there is nothing to look for.
+    // 再起動（や任意の dispose）で failed になった run や、offline になった run はレコードを書いていない:
+    // 探すものがない。
     const wroteRecord =
       run.status !== 'offline' &&
       !Object.values(SESSION_AGENT_STOPPED_ERRORS).includes(run.error ?? '');
@@ -2354,6 +2391,14 @@ export class SessionAgentOrchestrator {
    * watchRecord). An entry whose run is gone, let go (cancelled, retried) or
    * not watched, or whose leader is unavailable, wakes no one; the
    * engagement then ends as usual. Needs the roster (startup recovery).
+   *
+   * 日本語
+   * 前のデーモン停止時に、スクワッドリーダーを起こす義務を負っていたメンバー返信（`pendingWakeRunIds`、
+   * settleEngagements が保存）。それぞれの run のレコードを再び監視し（adoptUnrecorded 参照）、
+   * トランスクリプトでレコードが見つかればそのレコードでリーダーを起こし、監視をあきらめたら返信を投稿として
+   * 持たせて起こす（watchRecord 参照）。run が消えた・手放された（取り消し・再試行）・監視されていない、
+   * またはリーダーが利用不可のエントリは誰も起こさず、エンゲージメントは通常どおり終わる。
+   * ロスターが必要（起動時リカバリー時のみ）。
    */
   private restorePendingWakes(
     state: SessionState,
@@ -2392,6 +2437,9 @@ export class SessionAgentOrchestrator {
     }
   }
 
+  // 【補足】起動時リカバリー。ディスク上の全セッションのバインディングファイルを読み、引き継ぐべき run
+  // （生存中、Host に取り消しを伝える必要がある run、レコード保留の run）を持つものだけ adopt する。
+  // ロスターは必要になった時点で 1 回だけ読む（`??=`）。コンストラクターから呼ばれ、結果は this.recovered。
   private async recoverOnStartup(): Promise<void> {
     const ids = await listSessionAgentsSessionIds(this.workspaceCwd);
     if (ids.length === 0) return;
@@ -2409,6 +2457,8 @@ export class SessionAgentOrchestrator {
       // Nothing to adopt: no live run, no remote run cancelled while its
       // Host ran it (whose Host must still be told), and no finished run
       // whose record is pending (offered for retry).
+      // 引き継ぐものがない: 生存中の run がなく、Host 実行中に取り消されたリモート run（その Host にまだ
+      // 伝える必要がある）もなく、レコード保留のまま終わった run（再試行対象として提示）もない。
       if (
         file.runs.every(
           (run) =>
@@ -2428,6 +2478,8 @@ export class SessionAgentOrchestrator {
     }
   }
 
+  // 【補足】run から LiveRun（メモリ上の付随状態）を初期化する。managed-host エージェントは
+  // 実行 Host が決まるまで runtimeId を持たない。
   private newLive(
     sessionId: string,
     run: SessionAgentRun,
@@ -2467,6 +2519,13 @@ export class SessionAgentOrchestrator {
    * squad's leader; without one, a leader whose squad engagement is active
    * in this session runs in squad mode anyway (a person or agent addressing
    * the leader mid-engagement).
+   *
+   * 日本語
+   * `agent` の run をキューに入れる（またはまとめる）。`squadId` があればそのスクワッドのリーダーとして
+   * 実行する。なくても、このセッションでスクワッドのエンゲージメントが有効なリーダーはスクワッドモードで
+   * 実行される（エンゲージメント中に人やエージェントがリーダーに話しかけた場合）。
+   * 【補足】キュー規則は run-queue.ts の enqueueTrigger に委ね、ここでは LiveRun の生成とフレーム発行を行う。
+   * 新しい run の ID は `sr_<uuid>` 形式。
    */
   private enqueue(
     state: SessionState,
@@ -2497,7 +2556,7 @@ export class SessionAgentOrchestrator {
     };
   }
 
-  /** Executing runs of `agentId` in every chat session, local or remote. */
+  /** Executing runs of `agentId` in every chat session, local or remote. （全チャットセッションにおける `agentId` の実行中 run 数（ローカル・リモートとも）） */
   private executingCount(agentId: string): number {
     let count = 0;
     for (const live of this.live.values()) {

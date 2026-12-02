@@ -9303,6 +9303,10 @@ export class ShellTool extends BaseDeclarativeTool<
     // cannot route around the check by hiding the foreground sleep inside a
     // `-c` script. This matches every other sensitive check in this file
     // (directory, read-only, command-root extraction, etc.).
+    // sleep の阻止: フォアグラウンドでの 2 秒以上の sleep をブロックし、Monitor を勧める。先にシェルラッパーを取り除くので、
+    // `bash -c 'sleep 5'` / `sh -c '...'` などでフォアグラウンドの sleep を `-c` スクリプト内に隠してチェックを
+    // 回避することはできない。これはこのファイル内の他のすべての重要なチェック（directory、読み取り専用、コマンドルートの
+    // 抽出など）と同じ方針である。
     if (!params.is_background) {
       const sleepPattern = detectBlockedSleepPatternDetails(strippedCommand);
       if (sleepPattern !== null) {
@@ -9323,16 +9327,19 @@ export class ShellTool extends BaseDeclarativeTool<
     return null;
   }
 
+  // 【補足】検証済みパラメータから 1 回分の実行オブジェクトを生成する（基底クラスの build() から呼ばれる）。
   protected createInvocation(
     params: ShellToolParams,
   ): ToolInvocation<ShellToolParams, ToolResult> {
     return new ShellToolInvocation(this.config, params);
   }
 
+  // 【補足】AUTO 承認モードの自動分類器（安全かどうかを判定する仕組み）に渡す入力を作る。
   override toAutoClassifierInput(
     params: ShellToolParams,
   ): Record<string, unknown> {
     // The full command is required for safety classification — do not redact.
+    // 安全性の分類にはコマンド全体が必要 — 伏せ字にしてはならない。
     return {
       command: params.command,
       cwd: params.directory ?? this.config.getTargetDir(),

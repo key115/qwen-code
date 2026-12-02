@@ -1,3 +1,12 @@
+// 【補足】このファイルの役割: 会話トランスクリプト中の 1 メッセージ（1 行）を描画するディスパッチャー。
+// message.role（user / assistant / thinking / tool_group / plan / system / user_shell / btw /
+// insight_progress / insight_ready / insight_error）に応じて messages/ 配下の専用コンポーネントを選び、
+// さらに次の共通処理を被せる:
+//   1. ErrorBoundary で 1 メッセージ単位に描画エラーを隔離する（1 件の失敗で画面全体を壊さない）
+//   2. テキスト選択を再有効化するラッパー（data-user-selectable）
+//   3. MessageTimestamp（ホバー時刻表示・コピー/編集/削除/ターン呼び出し一覧ボタン）
+// MessageList.tsx から各メッセージについて呼ばれる。長い会話でも再描画を抑えるため、
+// React.memo + 独自比較関数 areMessageItemPropsEqual() で props が実質同じなら再描画をスキップする。
 import {
   memo,
   useCallback,
@@ -52,19 +61,21 @@ import { isTurnCallsPrompt, useOpenTurnCalls } from '../turnCallsContext';
 import { HookStatistics } from './messages/HookStatistics';
 import type { HookStatisticsTurn } from './messages/hook-statistics-context';
 
+// 【補足】props の多くは「あれば該当ボタン/機能を表示する」オプションのコールバック。
+// 追加・変更したら下の areMessageItemPropsEqual() にも比較を足さないと、変更が画面に反映されない点に注意。
 interface MessageItemProps {
   hookTurn?: HookStatisticsTurn;
   message: Message;
   pendingApproval?: PermissionRequest | null;
-  /** Run /context detail, exactly like typing it (context-usage panels). */
+  /** Run /context detail, exactly like typing it (context-usage panels). （/context detail を、入力したのと全く同じように実行する（コンテキスト使用量パネル用）） */
   onShowContextDetail?: () => void;
-  /** Open a context instruction file in a read-only preview. */
+  /** Open a context instruction file in a read-only preview. （コンテキスト指示ファイル（QWEN.md 等）を読み取り専用プレビューで開く） */
   onOpenMemoryFile?: (
     file: DaemonContextMemoryDetail,
     workspaceCwd: string,
   ) => void;
   onLocateBackgroundSource?: (messageId: string, callId?: string) => boolean;
-  /** Click an uploaded image in a user message to preview it in the right panel. */
+  /** Click an uploaded image in a user message to preview it in the right panel. （ユーザーメッセージ内のアップロード画像をクリックして右パネルでプレビューする） */
   onImagePreview?: (src: string, alt?: string) => void;
   onAttachmentPreview?: (file: AttachmentPreviewRequest) => void;
   onTurnOutputOpen?: (request: TurnOutputOpenRequest) => void;
@@ -79,6 +90,10 @@ interface MessageItemProps {
   /**
    * Open the in-place editor for this user message. Return `true` when a host
    * owns the edit lifecycle — then the inline editor stays closed.
+   *
+   * 日本語
+   * このユーザーメッセージのその場編集エディターを開く。ホストが編集のライフサイクルを自前で
+   * 管理する場合は `true` を返す — その場合インラインエディターは閉じたままになる。
    */
   onEditUserMessage?: () => boolean | void;
   onDeleteMessage?: () => void;
@@ -86,6 +101,11 @@ interface MessageItemProps {
   /**
    * Send the text the user confirmed in the inline editor. Resolves `false`
    * when the resend was refused or failed; the editor stays open then.
+   *
+   * 日本語
+   * インラインエディターでユーザーが確定したテキストを送信する。再送信が拒否・失敗した場合は
+   * `false` で解決する。そのときエディターは開いたままになる。
+   * 【補足】戻り値型 `boolean | void | Promise<boolean | void>` は同期・非同期どちらの実装も受け付けるため。
    */
   onSubmitUserMessageEdit?: (
     content: string,
@@ -95,9 +115,9 @@ interface MessageItemProps {
   showAssistantActions?: boolean;
   assistantFooterAlwaysVisible?: boolean;
   showAssistantBranch?: boolean;
-  /** Turn id marks are keyed by; unset hides the marks for this message. */
+  /** Turn id marks are keyed by; unset hides the marks for this message. （評価マーク（フィードバック）のキーとなるターン ID。未設定ならこのメッセージのマークを隠す） */
   assistantFeedbackTurnId?: string;
-  /** Admitted prompt id of the turn; unset hides the marks for this message. */
+  /** Admitted prompt id of the turn; unset hides the marks for this message. （受理されたそのターンのプロンプト ID。未設定ならこのメッセージのマークを隠す） */
   assistantFeedbackPromptId?: string;
   assistantFeedbackRating?: WebShellAssistantFeedbackRating;
   onAssistantFeedbackRate?: (
@@ -112,6 +132,7 @@ interface MessageItemProps {
   generateContent?: SessionContentGenerator;
 }
 
+// 【補足】memo(コンポーネント, 比較関数) は、比較関数が true を返すと再描画をスキップする（Java には無い React の最適化）。
 export const MessageItem = memo(function MessageItem({
   message,
   pendingApproval,
@@ -152,9 +173,13 @@ export const MessageItem = memo(function MessageItem({
   const { t } = useI18n();
   // The inline editor is owned here because the toggle (in the timestamp row)
   // and the edited bubble are siblings under this row.
+  // インラインエディターの状態はここで持つ。切り替えボタン（タイムスタンプ行にある）と
+  // 編集中の吹き出しが、この行の下で兄弟要素になっているため。
   const [editingUserMessage, setEditingUserMessage] = useState(false);
   // Held while the resend is in flight so the editor can show progress and
   // survive a refusal instead of dropping the user's text.
+  // 再送信の処理中は保持し、エディターが進捗を表示でき、拒否されてもユーザーの入力テキストを
+  // 失わずに済むようにする。
   const [submittingUserMessageEdit, setSubmittingUserMessageEdit] =
     useState(false);
   const openUserMessageEditor = useCallback(() => {
@@ -164,6 +189,8 @@ export const MessageItem = memo(function MessageItem({
   const closeUserMessageEditor = useCallback(() => {
     setEditingUserMessage(false);
   }, []);
+  // 【補足】編集送信: Promise.resolve() で同期/非同期の戻り値を統一し、例外は false（失敗）扱いにする。
+  // 結果が明示的な false でなければ成功とみなしてエディターを閉じる。
   const submitUserMessageEdit = useCallback(
     (content: string) => {
       if (!onSubmitUserMessageEdit) return;
@@ -177,6 +204,8 @@ export const MessageItem = memo(function MessageItem({
     },
     [onSubmitUserMessageEdit],
   );
+  // 【補足】親から受け取ったコールバックに、このメッセージ固有の引数（branchRecordId / promptId 等）を
+  // 束縛した関数を useMemo で作る。依存が変わらない限り同じ関数インスタンスを返し、子の不要な再描画を防ぐ。
   const boundBranchSession = useMemo(
     () =>
       onBranchSession && branchRecordId
@@ -201,6 +230,9 @@ export const MessageItem = memo(function MessageItem({
     ],
   );
   const compactMode = useContext(CompactModeContext);
+  // 【補足】ask_user_question ツール 1 件だけのツールグループで、回答済みのものは「質問と回答」として
+  // ユーザー側（右寄せ）のスタイルで表示する。ユーザーメッセージと、ターン途中に注入されたメッセージ
+  // （mid_turn_message_injected）も同様にユーザー風スタイル。
   const questionTool =
     message.role === 'tool_group' &&
     message.tools.length === 1 &&
@@ -216,6 +248,8 @@ export const MessageItem = memo(function MessageItem({
     (message.role === 'system' &&
       message.source === 'mid_turn_message_injected');
   const openTurnCalls = useOpenTurnCalls();
+  // 【補足】即時実行関数（IIFE）で role ごとの本体要素を作る。switch (message.role) の各 case 内では
+  // TypeScript が判別可能なユニオン型を絞り込むため、role 固有のプロパティ（tools, todos など）を型安全に参照できる。
   const body = ((): ReactElement | null => {
     switch (message.role) {
       case 'user':
@@ -277,6 +311,8 @@ export const MessageItem = memo(function MessageItem({
           />
         );
       case 'tool_group':
+        // 【補足】未回答で本文テキストも無い質問ツールは何も表示しない。回答済みなら QuestionAnswerMessage で表示
+        // （回答も本文も空なら非表示）。それ以外は通常の ToolGroup（ツール呼び出しの一覧/詳細パネル）。
         if (
           questionTool &&
           !questionAnswer &&
@@ -381,6 +417,10 @@ export const MessageItem = memo(function MessageItem({
   // (embeddable) transcript. `resetKeys={[message]}` lets a streamed/edited/
   // retried update recover on its own; a stable broken message stays on the
   // fallback without looping.
+  // 各メッセージの描画を隔離する: Markdown/KaTeX/Mermaid/ツールパネルでの例外は、（埋め込み可能な）
+  // トランスクリプト全体を真っ白にするのではなく、その場の注意書きに格下げする。`resetKeys={[message]}` により、
+  // ストリーミング・編集・再試行による更新で自動的に復帰でき、変化しない壊れたメッセージは
+  // ループせず fallback のままになる。
   const safeBody = (
     <ErrorBoundary
       label={`message:${message.role}`}
@@ -405,6 +445,18 @@ export const MessageItem = memo(function MessageItem({
   // even short messages wrap mid-word. The user-select re-enable rule
   // matches `[data-user-selectable] *`, so the boxless wrapper does not
   // affect it.
+  //
+  // 日本語
+  // すべてのメッセージ行でテキスト選択を再び有効にし、ユーザーが返信テキストを長押し・ドラッグで
+  // 選択できるようにする。standalone.css の一括指定 `html * { user-select: none }` は UI の枠部分の選択を
+  // 無効にしている（ネイティブアプリ風の操作感のため）。この属性でメッセージのサブツリー（Markdown 本文、
+  // コードブロック、ツールパネル、サブメッセージなどの子孫を含む）を選択可能に戻す。
+  //
+  // `display: contents` でこのラッパーをレイアウトから外す: いくつかの親（例: MessageTimestamp のチャット行）は
+  // flex コンテナで、以前はメッセージ本体そのものがその flex アイテムだった。ここに普通の div を置くと
+  // それが flex アイテムになって内容幅まで縮み、ユーザーの吹き出し（max-width: 80% が縮んだラッパー基準で
+  // 解決される）を押しつぶして、短いメッセージでも単語の途中で折り返してしまう。選択の再有効化ルールは
+  // `[data-user-selectable] *` にマッチするので、ボックスを持たないラッパーでも影響しない。
   const selectableSafeBody = (
     <div data-user-selectable="true" style={{ display: 'contents' }}>
       {safeBody}
@@ -416,6 +468,8 @@ export const MessageItem = memo(function MessageItem({
     </div>
   );
 
+  // 【補足】アシスタントメッセージ: フッター操作（コピー・分岐・評価等）を表示する場合は
+  // AssistantMessageRow 側が時刻なども描画するのでラッパー無し、そうでなければ MessageTimestamp で包む。
   if (message.role === 'assistant') {
     if (showAssistantActions) {
       return selectableSafeBody;
@@ -430,12 +484,17 @@ export const MessageItem = memo(function MessageItem({
   // The cancellation marker is a right-aligned, full-width turn-terminal row;
   // a hover timestamp would overlap its text, so skip the MessageTimestamp
   // wrapper. The data-user-selectable div is still applied for consistency.
+  // キャンセルマーカーは右寄せで全幅の「ターン終端」行なので、ホバー時の時刻表示が文字に重なってしまう。
+  // そのため MessageTimestamp のラッパーは使わない。一貫性のため data-user-selectable の div は付けたままにする。
   if (message.role === 'system' && message.source === 'prompt_cancelled') {
     return selectableSafeBody;
   }
 
   // A turn's identity is its leading user message's id, so the entry is
   // available as soon as the turn exists — including while it is still running.
+  // ターンの識別子はその先頭のユーザーメッセージの id なので、ターンが存在した時点で
+  // （まだ実行中であっても）入口を表示できる。
+  // 【補足】「ターンの呼び出し一覧（turn calls）」ボタンは、対象となるプロンプトのユーザーメッセージにだけ付く。
   const turnCallsTurnId =
     openTurnCalls &&
     message.role === 'user' &&
@@ -481,6 +540,11 @@ export const MessageItem = memo(function MessageItem({
 // so the notice sits on the right too and still reads as that user turn's prompt
 // (a left-aligned notice would look like it belongs to the previous turn's
 // output). Assistant and other rows are left-aligned, matching their layout.
+//
+// 日本語
+// 置き換える元のメッセージに位置を合わせる: ユーザーメッセージは右寄せの吹き出しなので、注意書きも右に置き、
+// そのユーザーターンのプロンプトとして読めるようにする（左寄せにすると前のターンの出力に属して見える）。
+// アシスタントやその他の行は左寄せで、それぞれのレイアウトに合わせる。
 function MessageRenderError({ align }: { align: 'start' | 'end' }) {
   const { t } = useI18n();
   return (
@@ -504,6 +568,10 @@ function MessageRenderError({ align }: { align: 'start' | 'end' }) {
   );
 }
 
+// 【補足】React.memo 用の比較関数。true なら「同じ props」とみなし再描画しない。
+// コールバックは参照比較（親が useCallback で安定化している前提）、pendingApproval は id だけ、
+// hookTurn は識別子 3 つだけを比較する。message は areMessagesEqual() で描画に効くフィールドだけを深く比較する。
+// 新しい prop を追加したらここにも比較を追加しないと、値が変わっても再描画されない不具合になる。
 function areMessageItemPropsEqual(
   prev: MessageItemProps,
   next: MessageItemProps,
@@ -582,7 +650,7 @@ function areAssistantTurnFooterInfosEqual(
   );
 }
 
-/** Re-parsed on every projection, so compared by what renders. */
+/** Re-parsed on every projection, so compared by what renders. （投影のたびに再解析されて参照が変わるので、描画に影響する内容で比較する） */
 function agentMessagesEqual(
   prev: DaemonAssistantMessage['agentMessage'],
   next: DaemonAssistantMessage['agentMessage'],
@@ -605,6 +673,7 @@ function agentMessagesEqual(
   );
 }
 
+// 【補足】`Extract<Message, { role: 'user' }>` はユニオン型 Message から role が 'user' の型だけを取り出すユーティリティ型。
 function stableFilesEqual(
   prev: Extract<Message, { role: 'user' }>['files'] | undefined,
   next: Extract<Message, { role: 'user' }>['files'] | undefined,
@@ -624,6 +693,10 @@ function stableFilesEqual(
   });
 }
 
+// 【補足】2 つのメッセージが「描画上同じ」かを role ごとに比較する。各 case で next.role も確認しているのは、
+// TypeScript に next の型を絞り込ませるため（prev の role で分岐しても next の型は自動では絞られない）。
+// 【推測】user の比較には inputAnnotations / sentFrom / agentMessage.sentTo が含まれていないので、
+// それらだけが変化した場合は再描画されない（通常は送信後に変わらない値なので問題にならない想定）。
 function areMessagesEqual(prev: Message, next: Message): boolean {
   if (prev === next) return true;
   if (prev.id !== next.id || prev.role !== next.role) return false;
@@ -773,6 +846,9 @@ function areToolListsEqual(
   return prev.every((tool, index) => areToolCallsEqual(tool, next[index]));
 }
 
+// 【補足】オブジェクト → JSON 文字列のキャッシュ。WeakMap はキーのオブジェクトが不要になれば GC で自動的に消えるので、
+// メモリリークしない（Java の WeakHashMap に相当）。オブジェクトが不変（immutable）である前提で、
+// 同じ参照を毎回 JSON.stringify するコストを省いている。その場で書き換えられた場合はキャッシュが古くなる点に注意。
 const jsonCache = new WeakMap<object, string>();
 
 function stableImagesEqual(
@@ -801,6 +877,8 @@ function stableImagesEqual(
   );
 }
 
+// 【補足】ツール引数・結果など任意の値を比較用の文字列に変換する。循環参照などで JSON.stringify が失敗したら
+// String() にフォールバックする。
 function stableJson(value: unknown): string {
   if (value === undefined) return '';
   if (value !== null && typeof value === 'object') {

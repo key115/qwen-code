@@ -4,6 +4,19 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: Hosted セッションでユーザー定義の Hook（PreToolUse / PostToolUse /
+// PermissionRequest / Stop など、エージェントの各イベントで実行される拡張処理）を実行する
+// HostedHookSession を実装する。Hook のカタログ（定義一覧）登録と、1 回のイベント発生
+// （occurrence）ごとの実行計画（plan）・各 Hook の実行結果を、セッションのジャーナル
+// （extension record の 'hook_registration' / 'hook_execution' ドメイン）に先行書き込みしながら、
+// HostedWorkspaceBroker（hosted-workspace-broker.ts）経由でワークスペースのランタイムへ配送する。
+// プロセス再起動後も記録から実行状況を照合（reconcile）・再開でき、二重実行を避けられる。
+// 主な呼び出し元:
+// - hosted-harness-session/session-open.ts / configuration-routes.ts: new HostedHookSession(...)
+// - hosted-harness-model.ts / hosted-harness-session/lifecycle-routes.ts: fire() でイベント発火
+// - hosted-workspace-tool-turn.ts: ツール実行前後の Hook、semanticInputDigest() 等の補助関数
+// Hook の種類: command（シェルコマンド）/ http / function はブローカー経由でランタイム実行、
+// prompt（LLM に判断させる Hook）だけはプロセス内で HostedPromptHookRunner により実行する。
 import { createHash } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { isDeepStrictEqual } from 'node:util';
@@ -63,18 +76,22 @@ import type { HostedWorkspaceBrokerOptions } from './hosted-workspace-broker.js'
 import { waitForTurn } from './hosted-turn-wait.js';
 import { hostedShellInputError } from './hosted-shell-input.js';
 
+// 【補足】Hook の永続記録と実状態が食い違う/結果不明などで、元の実行の照合が必要なことを示す例外。
 export class HostedHookRecoveryRequiredError extends Error {
   constructor() {
     super('Hosted Hook requires reconciliation of its original execution.');
   }
 }
 
+// 【補足】同じ occurrence ID で異なる入力が渡された（冪等キーの衝突）ことを示す例外。
 export class HostedHookInputConflictError extends Error {
   constructor() {
     super('Hook occurrence input conflict.');
   }
 }
 
+// 【補足】prompt 型 Hook をプロセス内で実行する関数の型。呼び出し側（モデル実行層）が
+// LLM 呼び出しを含む実装を注入する。
 export type HostedPromptHookRunner = (
   config: PromptHookConfig,
   event: HookEventName,
@@ -86,10 +103,26 @@ export type HostedPromptHookRunner = (
  * Marks the PreToolUse and PermissionRequest plans of a tool call whose
  * PermissionRequest ran on the input PreToolUse left. An untagged plan
  * belongs to the earlier order, which ran PermissionRequest first.
+ *
+ * 日本語
+ * PreToolUse が残した入力に対して PermissionRequest を実行したツール呼び出しの、PreToolUse と
+ * PermissionRequest の計画（plan）に付ける印。この印が無い計画は、PermissionRequest を先に実行して
+ * いた以前の順序に属する。
+ * 【補足】保存済み計画の再開時に、実行順序の取り違えを防ぐためのバージョンタグ。
+ * `typeof HOSTED_TOOL_INPUT_ORDER` は定数値そのもの（'pre-permission/2'）をリテラル型にする。
  */
 export const HOSTED_TOOL_INPUT_ORDER = 'pre-permission/2';
 export type HostedToolInputOrder = typeof HOSTED_TOOL_INPUT_ORDER;
 
+// 【補足】1 回のイベント発生（occurrence）に対する実行計画。永続リソースとして保存され、
+// 再開時にも同じ計画で実行される。
+// - registrationId: どのカタログ登録に基づく計画か
+// - input: Hook に渡す入力
+// - hooks: 実行対象の Hook 一覧（マッチ済み・重複除去済み）
+// - sequential: true なら順次実行し、前の Hook の出力で入力を書き換えながら進む
+// - messagesRef: function 型 Hook に渡す会話履歴の参照
+// - refusedInputDigest: サイズ超過で入力を保存できなかった場合の入力ダイジェスト（hooks は空になる）
+// - toolInputOrder: ツール入力の実行順序タグ
 interface HookPlan {
   readonly registrationId: string;
   readonly input: HookInput;
@@ -100,10 +133,12 @@ interface HookPlan {
   readonly toolInputOrder?: HostedToolInputOrder;
 }
 
+// 【補足】非同期でない command 型 Hook か。
 function isSynchronousCommand(hook: ManagedHookDescriptor): boolean {
   return !hook.async && hook.config.type === HookType.Command;
 }
 
+// 【補足】計画内の同期 command Hook の序数（1 始まり）一覧。Stop の旧形式ブロック判定に使う。
 function synchronousCommandOrdinals(plan: HookPlan): number[] {
   return plan.hooks.flatMap((hook, index) =>
     isSynchronousCommand(hook) ? [index + 1] : [],
@@ -112,6 +147,7 @@ function synchronousCommandOrdinals(plan: HookPlan): number[] {
 
 function isLegacyCommandStopBlock(receipt: ManagedHookResult): boolean {
   // Older Stop consumers used the continue flag to recognize this block.
+  // 日本語: 古い Stop の利用側は continue フラグでこのブロックを認識していた。
   return (
     !receipt.success &&
     receipt.outcome === 'blocking' &&
@@ -119,12 +155,15 @@ function isLegacyCommandStopBlock(receipt: ManagedHookResult): boolean {
   );
 }
 
+// 【補足】非同期 Hook が「受け付けられた」ことを示す成功結果（完了を待たずに返す）。
 function asyncAdmission(): ManagedHookResult {
   return { success: true, outcome: 'success', duration: 0 };
 }
 
 function isCommandCompletion(result: ManagedHookResult): boolean {
   // The runner also synthesizes a deny decision for a silent exit 2.
+  // 日本語: 実行側は、何も出力せず終了コード 2 で終わった場合にも deny の判定を合成する。
+  // 【補足】command Hook が実際に完了した結果か（未開始でなく、成功・出力あり・deny 判定のいずれか）。
   return (
     !result.notStarted &&
     (result.success ||
@@ -140,6 +179,9 @@ function hookExecutionResult(
   event: HookEventName,
 ): HookExecutionResult {
   // A saved async receipt may settle after the occurrence was admitted.
+  // 日本語: 保存済みの非同期 Hook の受領結果は、発生（occurrence）が受け付けられた後に確定することがある。
+  // 【補足】Stop イベントの非同期 Hook は、後から完了結果が出ても「受け付け」結果として扱い、
+  // 判定に影響させない。また旧形式の同期 command の Stop ブロックは decision='deny' に補正する。
   const { error, ...receipt } =
     event === HookEventName.Stop && hook.async && isCommandCompletion(result)
       ? asyncAdmission()
@@ -162,6 +204,7 @@ function hookExecutionResult(
   };
 }
 
+// 【補足】拡張機能バンドル由来の構成スコープ・オーナー ID の接頭辞と、Hook レコードのコミット操作名。
 const CONFIG_SCOPED_OWNER_PREFIX = 'extensions-components-';
 const HOOK_COMMIT_OPERATION = 'commitHookRecord';
 
@@ -171,6 +214,13 @@ const HOOK_COMMIT_OPERATION = 'commitHookRecord';
  * tombstones the id a later load must re-acquire (R13-1). One builder for every
  * producer, so the predicate below cannot silently stop recognising an owner
  * the Harness still constructs.
+ *
+ * 日本語
+ * アクティブな拡張機能バンドルが指名する構成スコープのオーナー ID。同じ configRevision を読み込む
+ * たびに同じ ID が再計算されるため、終端的な解放は後の読み込みが再取得しなければならない ID を
+ * 墓標化してしまう（R13-1）。生成側はすべてこの 1 つのビルダーを使い、下の判定関数が、ハーネスが
+ * まだ生成しているオーナーを黙って認識しなくなることがないようにする。
+ * 【補足】呼び出し元: hosted-harness-session/session-open.ts、configuration-routes.ts、runtime-ownership.ts。
  */
 export function hostedConfigScopedOwnerId(
   sessionKey: ManagedSessionKey,
@@ -183,15 +233,24 @@ export function hostedConfigScopedOwnerId(
  * Recognises an id built by `hostedConfigScopedOwnerId`. Only trustworthy
  * for ids the Harness constructed: a channel `inputId` is client-chosen and
  * carries no prefix rule, so shape alone never proves ownership.
+ *
+ * 日本語
+ * `hostedConfigScopedOwnerId` で作られた ID かを判定する。ハーネス自身が組み立てた ID に対してのみ
+ * 信頼できる: チャネルの `inputId` はクライアントが選ぶもので接頭辞の規則が無いため、形だけでは
+ * 所有権の証明にならない。
  */
 export function isHostedConfigScopedOwner(runtimeSessionId: string): boolean {
   return runtimeSessionId.startsWith(CONFIG_SCOPED_OWNER_PREFIX);
 }
 
+// 【補足】JSON 化した値が 60 KiB を超えるか。Hook の計画・入力・結果は 1 リソースあたり
+// 60 KiB に制限されている。
 function exceedsHookResourceLimit(value: unknown): boolean {
   return Buffer.byteLength(JSON.stringify(value)) > 60 * 1024;
 }
 
+// 【補足】サイズ制限超過時に返すブロック出力。PermissionRequest では明示的に deny + interrupt
+// （中断）にし、制限超過がツール許可として扱われないようにする（フェイルクローズ）。
 function byteLimitOutput(event: HookEventName): HookOutput {
   return {
     continue: false,
@@ -208,6 +267,9 @@ function byteLimitOutput(event: HookEventName): HookOutput {
   };
 }
 
+// 【補足】順次実行（sequential）で、前の Hook の出力を次の Hook の入力に反映する。
+// 共有ヘルパー applyHookOutputToInput() で基本反映し、PreToolUse 以外では updatedInput
+// （PermissionRequest では decision.updatedInput）を tool_input に、updatedPrompt を prompt に反映する。
 function sequentialInput(
   input: HookInput,
   result: Pick<ManagedHookResult, 'success' | 'output'>,
@@ -224,6 +286,7 @@ function sequentialInput(
   return {
     ...effective,
     // PreToolUse replacements are validated by the shared helper above.
+    // 日本語: PreToolUse の置き換えは上の共有ヘルパーで検証済み。
     ...(event !== HookEventName.PreToolUse &&
     updatedInput &&
     typeof updatedInput === 'object'
@@ -235,6 +298,8 @@ function sequentialInput(
   };
 }
 
+// 【補足】PreToolUse / PermissionRequest で、Hook による書き換え後のシェルツール入力が不正か
+// （hostedShellInputError で検出）。不正なら以降の Hook 実行を打ち切る。
 function malformedShellInput(input: HookInput, event: HookEventName): boolean {
   return (
     (event === HookEventName.PreToolUse ||
@@ -245,6 +310,9 @@ function malformedShellInput(input: HookInput, event: HookEventName): boolean {
   );
 }
 
+// 【補足】シェル入力が不正になった場合、Hook 出力中の入力置き換え（tool_input / updatedInput）を
+// 取り除き、元の（不正な）入力をそのまま updatedInput として返す。これによりツール側の検証で
+// 拒否されるようにする【推測】。出力がサイズ超過なら byteLimitOutput に理由を付けて返す。
 function shellRefusalOutput(
   output: HookOutput | undefined,
   input: HookInput,
@@ -286,6 +354,9 @@ function shellRefusalOutput(
     : refusal;
 }
 
+// 【補足】Hook 入力から、実行ごとに変わる付随情報（session_id、cwd、timestamp、messages 等）を
+// 取り除いた「意味的な入力」を返す。同一イベントかどうかの比較に使う。
+// JSON 往復で undefined 等を落とし、比較可能なプレーンオブジェクトにする。
 function semanticInput(value: object): Record<string, unknown> {
   const fields = { ...value } as Record<string, unknown>;
   for (const key of [
@@ -300,6 +371,8 @@ function semanticInput(value: object): Record<string, unknown> {
   return JSON.parse(JSON.stringify(fields)) as Record<string, unknown>;
 }
 
+// 【補足】意味的な入力の SHA-256。JSON.stringify の replacer でオブジェクトのキーを毎回ソートし、
+// キー順序に依存しない安定したダイジェストにする。hosted-workspace-tool-turn.ts でも計画照合に使う。
 export function semanticInputDigest(value: object): string {
   return createHash('sha256')
     .update(
@@ -316,6 +389,10 @@ export function semanticInputDigest(value: object): string {
     .digest('hex');
 }
 
+// 【補足】保存済み計画と一致するツール Hook のフィールドを復元する。permission_mode（default /
+// auto-edit / yolo）を候補として当てはめ、計画の入力ダイジェストと一致したものを返す。
+// サイズ超過で入力が保存されていない計画（refusedInputDigest あり）では 3 モードすべてを試す。
+// 一致しなければ undefined。呼び出し元: hosted-workspace-tool-turn.ts。
 export function recordedToolHookFields(
   plan: { input: Record<string, unknown>; refusedInputDigest?: string },
   fields: Record<string, unknown>,
@@ -339,13 +416,14 @@ export function recordedToolHookFields(
   return undefined;
 }
 
-/** Whether a saved plan was made for these event fields. */
+/** Whether a saved plan was made for these event fields. （保存済み計画がこのイベントフィールド用に作られたものか） */
 function plannedFor(plan: HookPlan, fields: object): boolean {
   return plan.refusedInputDigest
     ? plan.refusedInputDigest === semanticInputDigest(fields)
     : isDeepStrictEqual(semanticInput(plan.input), semanticInput(fields));
 }
 
+// 【補足】キャンセル時の Hook 結果（continue=false・block）。
 function cancelledResult(): ManagedHookResult {
   return {
     success: false,
@@ -359,6 +437,8 @@ function cancelledResult(): ManagedHookResult {
   };
 }
 
+// 【補足】ランタイム側にハンドラーが無い/コマンド隔離が使えないため実行できなかったか。
+// この場合は「未開始が証明済み」だがリカバリー要として扱う。
 function executionUnavailable(response: ManagedHookOperationView): boolean {
   return (
     response.state === 'settled' &&
@@ -380,6 +460,16 @@ function executionUnavailable(response: ManagedHookOperationView): boolean {
  * fence (#13856): a live background run holding the owner's Runtime is the
  * same "keep it attached, retry once it exits" shape as the module-evaluation
  * hold.
+ *
+ * 日本語
+ * オーナーが未完了の作業をまだ保持しているためにブローカーが拒否する解放。これは、モジュール評価が
+ * 放棄された操作について、ランタイムがキャンセルを確定済みと認定したときに返す形である（現行の
+ * ランタイムは、解放を試みる前にそうした評価を outcome_unknown として遮断（fence）する）。生成側は
+ * この 1 つの状態を専用コードで示す: それ以外の 409 はすべて単なる拒否のままにする。クラスの既定値は
+ * ID の不一致や想定外のプロバイダーエラーも共有する包括的なものなので、それらをフェンスとして吸収すると、
+ * Hook 作業を何も持たないセッションの close() がリカバリー要エラーで詰まってしまったからである。
+ * `runtime_session_held` もフェンスに加える（#13856）: オーナーのランタイムを保持している実行中の
+ * バックグラウンド処理は、モジュール評価の保持と同じ「接続したままにし、終了したら再試行する」形だから。
  */
 function holdFencedRelease(cause: unknown): boolean {
   return (
@@ -390,6 +480,7 @@ function holdFencedRelease(cause: unknown): boolean {
   );
 }
 
+// 【補足】値の JSON の SHA-256（ID 生成・内容比較用）。
 function digest(value: unknown): string {
   return createHash('sha256').update(JSON.stringify(value)).digest('hex');
 }
@@ -398,6 +489,10 @@ const debugLogger = createDebugLogger('HOSTED_HOOK_SESSION');
 
 // Committed record revisions are immutable objects, so each is validated
 // once however often the Session's history is scanned.
+// 日本語: コミット済みのレコードリビジョンはイミュータブルなオブジェクトなので、セッション履歴を
+// 何度走査しても各リビジョンの検証は 1 回で済ませる。
+// 【補足】WeakMap はキーのオブジェクトが不要になれば GC で自動的にエントリが消えるマップ
+// （Java の WeakHashMap に近い）。パース結果のキャッシュに使っている。
 const parsedExecutions = new WeakMap<object, HookExecution>();
 
 function savedExecution(record: unknown): HookExecution {
@@ -409,6 +504,7 @@ function savedExecution(record: unknown): HookExecution {
   return parsed;
 }
 
+// 【補足】イベント名と発生 ID から、計画マーカー（'__plan__'）レコードの ID を作る。
 export function hostedHookOccurrenceId(
   event: HookEventName,
   occurrenceId: string,
@@ -416,6 +512,8 @@ export function hostedHookOccurrenceId(
   return `hook-plan-${digest([event, occurrenceId])}`;
 }
 
+// 【補足】Hook カタログのピン（catalogId / catalogRevision / definitionDigest のちょうど 3 キー）を
+// 厳格に検証してパースする。呼び出し元: session-open.ts、configuration-routes.ts。
 export function parseHostedHookPin(value: unknown): ManagedHookCatalogPin {
   if (!value || typeof value !== 'object' || Array.isArray(value))
     throw new Error('Invalid Hook catalog pin.');
