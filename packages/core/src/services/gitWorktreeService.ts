@@ -213,7 +213,17 @@ export class WorktreeDirtyCarryConflictError extends Error {
  * or when it is an ignored directory whose last segment is in the set
  * (a monorepo's `packages/app/node_modules/`); a nested ignored file
  * outside those trees still counts as work.
+ *
+ * 日本語
+ * 中身が再生成可能なビルド成果物や依存関係である ignored（.gitignore 対象）ディレクトリ。
+ * {@link worktreeHasWork} の ignored コンテンツ検査から除外され、エージェントが `npm install` や
+ * ビルドを実行したチェックアウトでも掃除可能なままにする。それ以外の ignored エントリ
+ * （`.qwen/pr-drafts/` のようなエージェントの成果物）は引き続き「作業」とみなす。
+ * エントリが一致するのは、最初のパス区切りがこの集合に含まれる場合（ルートの出力、`node_modules/…`）か、
+ * 最後の区切りがこの集合に含まれる ignored ディレクトリの場合（モノレポの `packages/app/node_modules/`）。
+ * それらのツリー外にあるネストした ignored ファイルは作業とみなす。
  */
+// 【補足】ReadonlySet は変更メソッド（add/delete）を型上で禁止した Set。Java の Collections.unmodifiableSet に近い。
 export const DISPOSABLE_IGNORED_ROOTS: ReadonlySet<string> = new Set([
   'node_modules',
   'dist',
@@ -298,6 +308,9 @@ export async function computeCarriedIdentities(
       // Git derives the index mode from the OWNER exec bit alone (100755 vs
       // 100644). A wider mask (0o111) would read a git-visible mode change
       // like 0755→0655 as unchanged and waive it (R6-2).
+      // Git は index のモード（100755 か 100644 か）を所有者（OWNER）の実行ビットだけで決める。
+      // より広いマスク（0o111）だと、0755→0655 のような git から見えるモード変更を
+      // 「変化なし」と読んで免除してしまう。
       present.push({ path: rel, executable: (stat.mode & 0o100) !== 0 });
     }
   }
@@ -308,6 +321,10 @@ export async function computeCarriedIdentities(
     // text / a custom clean command) can normalize an edit away, so hashing
     // filtered content would read a changed carried file as pristine and let
     // the reaper delete the session's new bytes without a snapshot (R4-1).
+    // --no-filters はディスク上の生バイトをハッシュする。パスの clean フィルタ（eol / text /
+    // カスタム clean コマンド）は編集内容を正規化して消してしまうことがあるため、フィルタ後の内容を
+    // ハッシュすると変更済みの持ち越しファイルを「元のまま」と誤読し、reaper がセッションの新しい内容を
+    // スナップショットなしで削除してしまう。
     const out = await runGit(worktreePath, [
       ...NO_EXEC_CONFIG,
       'hash-object',
@@ -342,6 +359,16 @@ export async function computeCarriedIdentities(
  * source's current identities for the carried paths against the recorded ones.
  * Fail-closed: a source that cannot be read, or whose content no longer matches,
  * does NOT authorize the no-archive delete (the caller snapshots instead).
+ *
+ * 日本語
+ * 元チェックアウト（source checkout）が、持ち越したオーバーレイを内容単位でまだ保持しているか。
+ * 持ち越しのみで手付かずのワークツリーをアーカイブなしで回収してよいのは、この前提があるときだけ:
+ * オーバーレイは元のダーティ状態のコピーなので、元が保持している間はワークツリー側のコピーを消しても何も失わない。
+ * 判定（gate）はワークツリー側を検証するが、元側は先に進んでいる（差し戻し・再編集・ファイル消失）
+ * かもしれず、それを確認するものは他にない。そこで持ち越しパスについて元側の現在の同一性を記録値と比較する。
+ * fail-closed: 元を読めない、または内容が一致しない場合はアーカイブなし削除を許可しない（呼び出し側はスナップショットを取る）。
+ *
+ * 【補足】worktreePath を渡すと、元とワークツリーが同じリポジトリ（同一の git common dir）かも検証する。
  */
 export async function carriedOverlayStillHeldBySource(
   sourcePath: string,
@@ -355,6 +382,11 @@ export async function carriedOverlayStillHeldBySource(
     // fails rev-parse and falls to the catch — including an all-deletions
     // overlay, whose absent paths would otherwise lstat as ENOENT and
     // masquerade as "still absent" in a source that no longer exists.
+    // carriedFrom は元チェックアウトのサブディレクトリを指すことがある（セッションがトップより下に
+    // /cd していた場合）。オーバーレイのパスはリポジトリ相対なので、結合する前にチェックアウトの
+    // トップを解決する。元が消えている/読めない場合は rev-parse が失敗して catch に落ちる —
+    // 削除だけのオーバーレイも同様で、そうしないと存在しないパスが ENOENT となり、
+    // もはや存在しない元で「まだ存在しない（＝一致）」と誤認されてしまう。
     const sourceTop = (
       await runGit(sourcePath, [
         ...NO_EXEC_CONFIG,
@@ -368,6 +400,12 @@ export async function carriedOverlayStillHeldBySource(
     // R5-14 decoy again). When the managed worktree is known, require the
     // source to resolve into the SAME repository (identical git common
     // dir); the carry always comes from a checkout of that repository.
+    // 元チェックアウト自身の .git が消えていると、上方向の探索（upward discovery）が無関係な
+    // リポジトリに到達しうる（メインリポジトリの管理ディレクトリ下で壊れた兄弟ワークツリーが、
+    // 外側のメインリポジトリを見つけてしまう — R5-14 の囮（decoy）の再来）。管理ワークツリーが
+    // 分かっている場合は、元が同じリポジトリ（同一の git common dir）に解決されることを要求する。
+    // 持ち越しは常にそのリポジトリのチェックアウトから来るため。
+    // 【補足】Promise.all で 2 つの git コマンドを並行実行し、realpath でシンボリックリンクを解決して比較する。
     if (worktreePath !== undefined) {
       const [sourceCommon, worktreeCommon] = await Promise.all([
         runGit(sourceTop, [...NO_EXEC_CONFIG, 'rev-parse', '--git-common-dir']),
@@ -395,6 +433,7 @@ export async function carriedOverlayStillHeldBySource(
       const cur = current.get(stored.path);
       if (stored.hash === null) {
         // A missing identity can also mean a present non-regular path.
+        // 同一性が無い（undefined）のは、通常ファイル以外のパスが存在する場合もありうる。
         if (cur === undefined || cur.hash !== null) return false;
       } else if (
         cur === undefined ||

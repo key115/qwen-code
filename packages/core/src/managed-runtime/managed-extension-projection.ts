@@ -413,6 +413,10 @@ export const MANAGED_EXTENSION_RECORD_BODIES: Readonly<
 // An envelope domain's commits predates any body a later slice could
 // register, and every closed body would reject them; refuse the collision
 // at build time rather than at the Sessions' next open.
+// エンベロープドメインのコミットは、後のスライスが登録し得るどの本体よりも前に存在し、閉じた本体は
+// すべてそれを拒否してしまう。そのため衝突はセッションを次に開くときではなく、モジュール構築時
+// （このモジュールの読み込み時）に拒否する。
+// 【補足】これはトップレベルで実行されるコードなので、import した時点で検査が走る。
 const envelopeBodyCollision = Object.keys(
   MANAGED_EXTENSION_RECORD_BODIES,
 ).filter((domain) =>
@@ -493,6 +497,9 @@ const PENDING_DELIVERY = new Set([
   'unknown',
 ]);
 
+// 【補足】内部の run 状態 → 公開タスク状態への対応:
+// reserved / admitted → pending、running / waiting → そのまま（復旧理由があれば degraded）、
+// settled → completed、それ以外（failed / cancelled / recovery_blocked 等）→ 同名の状態。
 function taskState(run: ExtensionRun): ManagedTaskState {
   switch (run.state) {
     case 'reserved':
@@ -501,6 +508,7 @@ function taskState(run: ExtensionRun): ManagedTaskState {
     case 'running':
     case 'waiting':
       // Only a recovery reason fits these states: the run goes on degraded.
+      // これらの状態で付き得る理由は復旧理由だけ: その場合 run は劣化（degraded）状態で継続している。
       return run.reason === null ? run.state : 'degraded';
     case 'settled':
       return 'completed';
@@ -509,6 +517,12 @@ function taskState(run: ExtensionRun): ManagedTaskState {
   }
 }
 
+// 【補足】ランタイム（実行環境）の状態を導出する。判定順:
+// 1. 終了済み、または物理実行を伴わない run → null（ランタイム状態なし）
+// 2. ランタイム未割り当て → unbound
+// 3. 実行中でランタイムに接続済み → ready（停止要求中なら draining）
+// 4. 理由が runtime_lost → lost
+// 5. 実行意図の記録済み / ディスパッチ開始済み → provisioning（停止要求中なら draining）
 function runtimeState(
   run: ExtensionRun,
   stopRequested: boolean,
@@ -535,6 +549,20 @@ function runtimeState(
  * still provisioning (`intent`/`dispatch_started`) projects its Runtime as
  * `draining`; a lost, terminal or unbound row keeps its own Runtime state
  * (H3's `child_run`; every earlier record passes false).
+ *
+ * 日本語
+ * レコードのコミット済みリビジョンがもう 1 つ増えた後のタスクビューを、直前のビュー
+ * （最初のリビジョンなら null）、そのリビジョンの run、およびその `domain.committed` イベントが
+ * 発生した時刻から求める。時刻はジャーナル由来なので、再構築しても同じビューになる。書き手の
+ * 時計は直前の書き手より遅れている場合があるため、時刻が以前の時刻より前になることはない
+ * （Math.max で単調にしている）。停止要求済みのレコードで、run が接続中（`running_attached`）
+ * またはまだ準備中（`intent`/`dispatch_started`）であれば、そのランタイムは `draining` として
+ * 投影する。lost・終了済み・未束縛の行は自身のランタイム状態を保つ（stopRequested を渡すのは
+ * H3 の `child_run` のみで、それ以前のレコードはすべて false を渡す）。
+ *
+ * 【補足】createdAt / startedAt / settledAt は一度決まったら変わらない（previous の値を `??` で優先）。
+ * `a ?? b` は a が null / undefined のときだけ b を使う演算子（`||` と違い 0 や '' は保持される）。
+ * 呼び出し元: managed-session-authority.ts、http-managed-session-store.ts。
  */
 export function projectManagedTask(
   previous: ManagedTaskProjection | null,
@@ -561,12 +589,13 @@ export function projectManagedTask(
   });
 }
 
-/** Whether the run's delivery is in the outbox: still to send or reconcile. */
+/** Whether the run's delivery is in the outbox: still to send or reconcile. （run の配信がアウトボックスにあるか: まだ送信または整合確認が必要か） */
 export function isExtensionDeliveryPending(run: ExtensionRun): boolean {
   return run.delivery !== null && PENDING_DELIVERY.has(run.delivery.state);
 }
 
-/** What the Broker reports for one tool execution, as the Harness sees it. */
+/** What the Broker reports for one tool execution, as the Harness sees it. （Harness から見た、1 回のツール実行について Broker が報告する内容） */
+// 【補足】outcome が 'known' なら status（状態と結果）を持ち、'unknown' なら Broker も結果を知らない。
 export type ManagedRuntimeExecutionView =
   | {
       readonly outcome: 'known';
@@ -579,6 +608,15 @@ export type ManagedRuntimeExecutionView =
  * claimed but unsent dispatch into `executing`, so this side reads it as
  * dispatched: taking a call that may have been sent for an unsent one could
  * run it twice, while the reverse still ends in a proof either way.
+ *
+ * 日本語
+ * Broker の報告が証明する物理的な実行状態。ワイヤー上では「確保されたが未送信のディスパッチ」も
+ * `executing` にまとめられるため、こちら側はそれを「ディスパッチ済み」として読む: 送信済みかも
+ * しれない呼び出しを未送信とみなすと二重実行になり得るが、逆（未送信を送信済みとみなす）は
+ * いずれにせよ最終的に証明（proof）で決着するため安全である。
+ *
+ * 【補足】対応: prepared → intent、executing / cancel_requested → dispatch_started、
+ * settled → settled（結果が not_started なら not_started_proven）、Broker が不明 → outcome_unknown。
  */
 export function extensionExecutionOf(
   view: ManagedRuntimeExecutionView,

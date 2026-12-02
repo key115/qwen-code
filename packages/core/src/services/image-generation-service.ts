@@ -288,6 +288,11 @@ async function readJsonResponse(
   }
 }
 
+// 【補足】応答本文を最大 maxBytes まで読み込む。悪意あるサーバーが巨大な応答を返してメモリを
+// 食い尽くすのを防ぐため、2 段階で制限する:
+//   1. Content-Length ヘッダーが上限超えなら本文を読まずにキャンセルして例外
+//   2. ヘッダーが無い/偽りの場合に備え、ストリーム（ReadableStream）をチャンク単位で読みながら累計を監視
+// finally で reader をキャンセル・ロック解放し、途中で例外になっても接続を確実に閉じる。
 async function readBoundedBody(
   response: Response,
   maxBytes: number,
@@ -433,6 +438,8 @@ function findMiniMaxGeneratedImage(
   return undefined;
 }
 
+// 【補足】base64 文字列（data:image/png;base64, 接頭辞付きでも可）をデコードし、
+// 先頭が PNG シグネチャでなければ例外にする。
 function decodePngBase64Image(value: string): Buffer {
   const match = value.match(/^data:image\/png;base64,(.+)$/i);
   const base64 = (match?.[1] ?? value).trim();
@@ -448,6 +455,13 @@ function decodePngBase64Image(value: string): Buffer {
   return bytes;
 }
 
+// 【補足】生成結果の画像 URL から PNG を安全にダウンロードする。手順:
+//   1. URL を検証し、DNS 解決済みのターゲット（lookup 関数付き）を得る
+//   2. lookup がある場合は undici の Agent を作り、接続時の DNS 解決を検証済みアドレスに固定する
+//      （検証後に DNS が書き換わり内部ネットワークへ接続される DNS リバインディング攻撃の対策）
+//   3. `redirect: 'manual'` で fetch し、3xx なら Location を検証し直して次のループへ（最大 3 回）
+//   4. 2xx なら本文をサイズ上限付きで読み、PNG シグネチャを確認して返す
+// 各ループの finally で Agent（コネクションプール）を必ず close し、リソースリークを防ぐ。
 async function downloadPng(
   imageUrl: string,
   fetchFn: typeof fetch,
@@ -539,6 +553,10 @@ async function downloadPng(
   );
 }
 
+// 【補足】外部から返された画像 URL を検証する。HTTPS 以外、認証情報付き、プライベートホスト
+// （localhost や 10.x などの内部アドレス）は拒否。さらに resolveNetworkTarget(..., 'public') で
+// DNS 解決後のアドレスも公開アドレスかを確認する。中断（abort）が原因の失敗は
+// throwIfAborted() で中断エラーとしてそのまま伝え、それ以外は汎用の「安全でない URL」エラーにする。
 async function validateResultUrl(
   value: string,
   signal: AbortSignal,
@@ -570,6 +588,8 @@ async function validateResultUrl(
   }
 }
 
+// 【補足】呼び出し元の中断シグナルとタイムアウトを合成する。AbortSignal.any は
+// どちらか一方が発火した時点で中断される新しいシグナルを返す。
 function combineWithTimeout(
   signal: AbortSignal,
   timeoutMs: number,
@@ -577,6 +597,8 @@ function combineWithTimeout(
   return AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]);
 }
 
+// 【補足】以下は unknown な JSON から安全に値を取り出す小さなヘルパー群。
+// readString は候補キーを順に見て、最初に見つかった空でない文字列を返す（...keys は可変長引数）。
 function readString(value: unknown, ...keys: string[]): string | undefined {
   if (!isRecord(value)) return undefined;
   for (const key of keys) {
@@ -605,6 +627,8 @@ function readStringOrNumber(
   return undefined;
 }
 
+// 【補足】`value is Record<...>` はユーザー定義型ガード。true を返した分岐では value が
+// オブジェクト（配列・null 以外）として扱える。
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }

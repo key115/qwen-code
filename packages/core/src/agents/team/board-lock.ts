@@ -31,6 +31,12 @@ import { Storage } from '../../config/storage.js';
 import { isNodeError } from '../../utils/errors.js';
 import { createDebugLogger } from '../../utils/debugLogger.js';
 
+// 【補足】このファイルの役割: Agent Board（複数エージェントが共有する ~/.qwen/boards/ 配下の
+// タスク・質問（ask）などの JSON ファイル群）の、パス生成・名前検証・レコード新規作成・排他ロック・古い項目の掃除を提供する。
+// 主な利用元: ./asks.ts と ./board-tasks.ts（createBoardRecord で新規作成、withItemLock 内で
+// atomicWriteJSON による更新、pruneCollection で完了済み項目の削除）。packages/core/src/board.ts は assertSafeName を再エクスポート。
+// ロックの構造: 外側 = プロセス内 Mutex（async-mutex）、内側 = プロセス間ロック（proper-lockfile。
+// `<file>.lock` ディレクトリを作って排他する方式）。
 const debug = createDebugLogger('BOARD_LOCK');
 
 /** Root for all boards: `~/.qwen/boards/`. （全てのボードのルートは ~/.qwen/boards/ です。） */
@@ -54,12 +60,12 @@ function boardDirName(board: string): string {
   return board.toLowerCase();
 }
 
-/** `~/.qwen/boards/{board}/` */
+/** `~/.qwen/boards/{board}/` （ボード 1 つ分のディレクトリです。名前は小文字に統一します。） */
 export function getBoardDir(board: string): string {
   return path.join(getBoardsRootDir(), boardDirName(board));
 }
 
-/** `~/.qwen/boards/{board}/{collection}/` */
+/** `~/.qwen/boards/{board}/{collection}/` （ボード内のコレクション（tasks や asks など）のディレクトリです。） */
 export function getCollectionDir(board: string, collection: string): string {
   return path.join(getBoardDir(board), collection);
 }
@@ -76,6 +82,9 @@ export function getCollectionDir(board: string, collection: string): string {
 const SAFE_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const WINDOWS_DEVICE_NAME = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i;
 
+// 【補足】名前を検証し、不正なら例外を投げる。拒否するもの: SAFE_NAME に合わない名前、'.'/'..'
+// （パストラバーサル対策）、末尾が '.'（Windows では末尾ドットが無視され別名になる）、
+// CON/NUL/COM1 などの Windows 予約デバイス名。kind はエラーメッセージ用の種別名（'board name' など）。
 export function assertSafeName(kind: string, name: string): void {
   if (
     !SAFE_NAME.test(name) ||
@@ -91,6 +100,8 @@ export function assertSafeName(kind: string, name: string): void {
   }
 }
 
+// 【補足】項目 ID の形式: 接頭辞（a = ask / t = task）+ '-' + UUID v4（randomUUID() の出力）。
+// ID はファイル名になるため、外部から来た ID は assertItemId() で検証してからパスに使う。
 const ITEM_ID =
   /^[at]-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 
@@ -104,11 +115,17 @@ export function assertItemId(
   }
 }
 
+// 【補足】所有者だけが読み書きできる（0o700）ディレクトリを用意する。mkdir の mode は既存ディレクトリや
+// umask の影響で反映されないことがあるため、chmod で明示的に設定し直す。
 async function ensurePrivateDir(dir: string): Promise<void> {
   await fsp.mkdir(dir, { recursive: true, mode: 0o700 });
   await fsp.chmod(dir, 0o700);
 }
 
+// 【補足】新しいボード項目を作成するジェネリック関数（T はレコードの型。Java のジェネリックメソッドと同様）。
+// 手順: 名前検証 → ディレクトリを 0o700 で用意 → ID を生成して build(id) でレコードを作り、
+// flag 'wx'（既に存在すれば EEXIST で失敗）・権限 0o600 で書き込む。新規ファイルなので他者との競合は
+// 'wx' だけで防げ、ロックは不要。UUID の衝突は事実上起きないが、念のため最大 3 回まで再試行する。
 export async function createBoardRecord<T>(
   board: string,
   collection: string,
@@ -142,6 +159,9 @@ export async function createBoardRecord<T>(
   throw new Error(`Could not allocate a ${collection} id.`);
 }
 
+// 【補足】proper-lockfile の設定。取得失敗時は最大 30 回、5ms〜100ms の指数バックオフ（exponential backoff、
+// ランダム揺らぎあり）で再試行する。stale: 5000 は「5 秒以上更新されないロックはクラッシュしたプロセスの
+// 残骸とみなして奪ってよい」の意味。ロックが他者に奪われた（compromised）場合は警告ログのみ。
 const lockOptions: lockfile.LockOptions = {
   retries: {
     retries: 30,
@@ -154,8 +174,15 @@ const lockOptions: lockfile.LockOptions = {
   onCompromised: (err) => debug.warn('board item lock compromised:', err),
 };
 
+// 【補足】ファイルパス → プロセス内 Mutex の対応表。使い終わった Mutex は withItemLock の finally で削除し、
+// Map が際限なく大きくならないようにしている。
 const fileLocks = new Map<string, Mutex>();
 
+// 【補足】filePath に対する排他区間で fn を実行する（Java の synchronized ブロック＋ファイルロックに相当）。
+// 1. パスごとの Mutex を取得（無ければ作成）し、runExclusive で同一プロセス内の呼び出しを 1 つずつ実行。
+// 2. その中で proper-lockfile の lock() により他プロセスとも排他する。
+// 3. ファイルが存在しない（ENOENT）場合、onMissing が渡されていればその戻り値を返す（「削除済み」を正常系として扱う）。
+// 4. fn の成否にかかわらず finally でプロセス間ロックを解放し、解放失敗は警告ログのみ。
 export function withItemLock<T>(
   filePath: string,
   fn: () => Promise<T>,
@@ -204,6 +231,11 @@ export function withItemLock<T>(
     });
 }
 
+// 【補足】コレクション内で「決着（完了・回答済みなど）から olderThanMs 以上経過した」項目ファイルを削除し、
+// 削除した項目 ID の配列を返す。filenamePattern で対象ファイルを絞り、settledAt(record) が決着時刻
+// （未決着なら null）を返す。各ファイルは withItemLock 内で読み直すので、同時に更新中の項目を誤って消さない。
+// 壊れた JSON は警告して読み飛ばし、途中で消えたファイルは onMissing（() => {}）で無視する。
+// 呼び出し元: ./asks.ts / ./board-tasks.ts の掃除処理。
 export async function pruneCollection(
   board: string,
   collection: string,

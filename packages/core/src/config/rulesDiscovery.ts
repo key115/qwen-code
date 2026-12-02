@@ -126,6 +126,8 @@ export function parseRuleFile(
   const normalized = normalizeContent(rawContent);
   const match = normalized.match(FRONTMATTER_REGEX);
 
+  // 【補足】`paths` は YAML の配列でも単一文字列でも受け付け、空なら undefined（＝常時適用ルール）にする。
+  // フロントマターの YAML 解析に失敗しても警告ログだけ出し、本文はルールとして読み込みを続ける。
   let body: string;
   let paths: string[] | undefined;
   let description: string | undefined;
