@@ -2991,6 +2991,16 @@ export class DwsChannel extends PollingChannelBase<DwsCursor> {
     return true;
   }
 
+  // 【補足】文書コメントでの @メンション通知を処理する。key は通知を運んだ IM メッセージのキー、
+  // notificationKey は「文書 + コメント」単位のキー（同じコメントへの複数通知をまとめる）。
+  // 1. そのコメントが処理済みなら、通知メッセージも処理済みにして終わり
+  // 2. 同じコメントを処理中なら完了を待ち、結果に応じて処理済みにするか自分で処理し直す
+  // 3. 送信者が未許可なら、ペアリング案内を送って通知を保留（pendingDocumentNotifications）にする
+  //    （IM で文書 URL を偽装できるため、許可確認の前に文書 ID を信頼済みの送信先として登録しない）
+  // 4. 許可済みなら文書 ID を登録し、文書本文（Markdown、信頼できないデータとして文字数制限付き）を
+  //    metadata に入れた Envelope を作って handleInbound() に渡す。chatId = 文書 ID、
+  //    threadId = コメントキーなので、応答はそのコメントへの返信として投稿される
+  // 5. 失敗は recordInboundFailure() で数え、上限未満なら例外を投げ直す
   private async processDocumentNotification(
     message: DwsImMessage,
     key: string,
@@ -3014,6 +3024,13 @@ export class DwsChannel extends PollingChannelBase<DwsCursor> {
       // history poll, so the allowed user's request went unanswered forever.
       // Mark only when the comment is genuinely done, or when this sender's
       // own request is already parked. Other senders must take the slot next.
+      // R6-2: 保留エントリがあるということは、処理中だったターンが「対応しない送信者」のためにコメントを
+      // 保留（park）したことを意味し、この呼び出し元については何も示していない。ここで処理済みにすると、
+      // 許可された送信者のメンションを丸ごと消費してしまっていた: 再処理は自身の `senderId` がゲートを
+      // 通る保留エントリしか再実行せず（拒否された送信者のものは決して通らない）、このキーは以降の履歴
+      // ポーリングで毎回スキップされるので、許可されたユーザーの依頼は永遠に応答されなかった。
+      // 処理済みにするのは、コメントが本当に完了したとき、またはこの送信者自身の依頼が既に保留されている
+      // ときだけにする。それ以外の送信者は次に処理枠を取らなければならない。
       if (
         this.cursor.processedMessages.includes(notificationKey) ||
         (this.hasPendingDocumentNotification(
@@ -3035,6 +3052,8 @@ export class DwsChannel extends PollingChannelBase<DwsCursor> {
     const task = (async () => {
       // A direct message can forge a document URL, so authorize the sender
       // before promoting its parsed IDs to authenticated document targets.
+      // 個人メッセージは文書 URL を偽装できるので、解析した ID を認証済みの文書送信先に昇格させる前に
+      // 送信者を認可する。
       const gateResult = this.gate.check(message.senderId, message.senderName);
       if (!gateResult.allowed) {
         this.rememberImTarget(message.conversationId, {
@@ -3102,10 +3121,16 @@ export class DwsChannel extends PollingChannelBase<DwsCursor> {
         // checkpoint and watermark (both assigned after the loop) never
         // advance — so every 5s poll re-ran the same full agent turn,
         // forever, starving every newer notification behind it.
+        // R4-1: この経路には回数枠が無かったため、メンション経路の回数枠が塞いだのとまったく同じ失敗
+        // パターンが残っていた。例外が `pollOnce` のソート済みループから抜け出し、何も処理済みにならず、
+        // チェックポイントとウォーターマーク（どちらもループの後で代入される）が進まない — そのため 5 秒
+        // ごとのポーリングのたびに同じエージェントのフルターンが永遠に再実行され、その後ろの新しい通知を
+        // すべて処理不能にしていた。
         if (
           this.recordInboundFailure(notificationKey, error, () => {
             // Stop retrying this message without deleting another sender's
             // pending request for the same document comment.
+            // 同じ文書コメントに対する別の送信者の保留中の依頼は消さずに、このメッセージの再試行だけをやめる。
             this.removePendingDocumentNotification(
               notificationKey,
               message.senderId,
@@ -3132,6 +3157,11 @@ export class DwsChannel extends PollingChannelBase<DwsCursor> {
     }
   }
 
+  // 【補足】保留キュー（pendingMessages）のメッセージを再処理に回す（pollOnce() の最初に呼ばれる）。
+  // - 自分の発言・フィルタ対象になったもの（メンション必須化など設定変更後）は保留から外す
+  // - 再処理中の会話は飛ばし、購読元の種類ごとに同時に再処理する会話数を MAX_REPLAY_CONVERSATIONS に制限する
+  // - 選ばれた会話のメッセージは receiveImMessage() に履歴扱いで渡し、完了まで replayDispatches で追跡する
+  // 完了は待たずに戻る（処理は会話ごとの直列キューで進む）。
   private async replayPendingMessages(signal: AbortSignal): Promise<void> {
     const activeBySource = new Map<DwsImSource['kind'], number>();
     const activeConversations = new Set<string>();
@@ -3213,6 +3243,9 @@ export class DwsChannel extends PollingChannelBase<DwsCursor> {
     }
   }
 
+  // 【補足】保留中の文書通知のうち、送信者が（その後）許可され、再試行時刻を過ぎたものを再処理する。
+  // 通知を運んだ IM メッセージを保存情報から擬似的に組み立て直して processDocumentNotification() に渡し、
+  // 失敗したら deferPendingDocumentNotification() で再試行を遅らせる。
   private async replayPendingDocumentNotifications(
     signal: AbortSignal,
   ): Promise<void> {
@@ -3297,6 +3330,14 @@ export class DwsChannel extends PollingChannelBase<DwsCursor> {
     // @-mentioning the bot in MAX_PROCESSED_ITEMS distinct comments was
     // enough. Dropping the oldest parked notification loses at most a
     // pairing prompt for a mention nobody approved.
+    // 例外を投げずに追い出す（evict）。保留を解消する唯一の経路は、許可された送信者が後で同じコメントを
+    // 処理することなので、未承認の送信者のために保留されたエントリは永遠に残り、カーソルに保存されて
+    // 再起動後も生き残る。上限で例外を投げると、チェックポイント・ウォーターマーク・`markProcessedMessage`
+    // より前で `pollOnce` の個人メッセージのループが中断された — そのため以降のポーリングは広がり続ける
+    // 時間窓を再走査し、決して処理済みにならない同じメッセージで再び例外を投げ、文書メンションの履歴
+    // ポーリングが恒久的に停止した。未ペアリングのメンバー 1 人が MAX_PROCESSED_ITEMS 個の別々の
+    // コメントでボットを @メンションするだけで十分だった。最も古い保留通知を捨てても、失うのは高々
+    // 誰も承認しなかったメンションへのペアリング案内だけである。
     while (pending.length >= MAX_PROCESSED_ITEMS) {
       pending.shift();
     }
@@ -3310,6 +3351,7 @@ export class DwsChannel extends PollingChannelBase<DwsCursor> {
     this.cursor.pendingDocumentNotifications = pending;
   }
 
+  // 【補足】保留中の文書通知を削除する。senderId を指定した場合はその送信者のものだけを削除する。
   private removePendingDocumentNotification(
     notificationKey: string,
     senderId?: string,
@@ -3323,6 +3365,9 @@ export class DwsChannel extends PollingChannelBase<DwsCursor> {
     );
   }
 
+  // 【補足】保留中の文書通知の再試行回数を増やし、次回時刻を 2 秒 × 2^(回数-1)（指数は最大 8、
+  // 上限 5 分）後に設定して保存する。戻り値は待ち時間（ログ用）。配列は map で新しい要素に置き換える
+  // （元オブジェクトを直接変更しないイミュータブルな更新）。
   private deferPendingDocumentNotification(notificationKey: string): number {
     let delay = EVENT_RESTART_DELAY_MS;
     this.cursor.pendingDocumentNotifications = (
@@ -3348,6 +3393,11 @@ export class DwsChannel extends PollingChannelBase<DwsCursor> {
     return `${conversationId}\0${messageId}`;
   }
 
+  // 【補足】メッセージの「処理開始（started）」Promise を解決し、同じ会話の次のライブメッセージを
+  // 先へ進める。呼び出し元は 2 つ:
+  // - onTaskLifecycle() の 'started' イベント（expected なし）: 現在処理中の世代と一致する場合のみ解決
+  // - scheduleMessage() の完了時（expected あり）: 自分が登録した resolver と同一の場合のみ解決
+  //   （開始イベントが来なかった場合でもキューが詰まらないようにする）
   private releaseMessageStart(
     conversationId: string,
     messageId: string,
@@ -3366,6 +3416,9 @@ export class DwsChannel extends PollingChannelBase<DwsCursor> {
     resolver.resolve();
   }
 
+  // 【補足】リアクションを付ける対象（IM の会話 ID + メッセージ ID）を、chatId + messageId をキーに記録する。
+  // 文書通知では chatId が文書 ID なので、実際にリアクションを付ける通知メッセージの会話 ID を別に渡す。
+  // Map も挿入順を保持するため、上限を超えたら最も古いものを捨てる。
   private rememberInboundReactionTarget(
     chatId: string,
     messageId: string,
@@ -3404,6 +3457,9 @@ export class DwsChannel extends PollingChannelBase<DwsCursor> {
     return reaction;
   }
 
+  // 【補足】同じメッセージ（key）へのリアクション操作を Promise チェーンで直列化する。付与と削除が
+  // 並行して API に飛ぶと順序が逆転しうるため。operation には「自分がまだ最新の操作か」を判定する
+  // isLatest 関数が渡される。失敗はログのみ。
   private enqueueReactionOperation(
     key: string,
     operation: (isLatest: () => boolean) => Promise<void>,
@@ -3454,6 +3510,9 @@ export class DwsChannel extends PollingChannelBase<DwsCursor> {
     );
   }
 
+  // 【補足】タスク開始時に、元メッセージへ「処理中」リアクション（既定 🤔）を付ける。
+  // 前回の処理で付けた終了リアクションが残っていれば先に外す（同じメッセージが再処理された場合）。
+  // セッションごとにリアクションのキーを記録し、セッション終了時に後始末できるようにする。
   private startReaction(
     conversationId: string,
     messageId: string | undefined,
@@ -3510,6 +3569,9 @@ export class DwsChannel extends PollingChannelBase<DwsCursor> {
     });
   }
 
+  // 【補足】タスク終了時に「処理中」リアクションを外し、設定されていれば終了リアクションを付ける。
+  // 操作の実行時点で同じメッセージの新しい処理が始まっていれば（replacement）、外さずにその処理へ
+  // 状態を引き継ぐ。切断・世代変更・より新しい操作がある場合は終了リアクションを付けない。
   private finishReaction(
     conversationId: string,
     messageId: string | undefined,
@@ -3556,6 +3618,9 @@ export class DwsChannel extends PollingChannelBase<DwsCursor> {
     });
   }
 
+  // 【補足】ChannelBase から通知されるタスクのライフサイクルイベントのフック。
+  // started で会話キューの開始待ちを解放してリアクションを付け、終端イベント（完了・失敗・キャンセル等）で
+  // リアクションを終了状態にする。
   protected override onTaskLifecycle(event: ChannelTaskLifecycleEvent): void {
     if (event.type === 'started') {
       if (event.messageId) {
@@ -3569,6 +3634,7 @@ export class DwsChannel extends PollingChannelBase<DwsCursor> {
     }
   }
 
+  // 【補足】エージェントのセッションが異常終了したとき、そのセッションが付けた処理中リアクションをすべて外す。
   override onSessionDied(sessionId: string): void {
     const reactions = this.sessionReactionKeys.get(sessionId);
     if (reactions) {
@@ -3584,6 +3650,8 @@ export class DwsChannel extends PollingChannelBase<DwsCursor> {
     return this.cursor.selfSenderIds.includes(message.senderId);
   }
 
+  // 【補足】文書本文（Markdown）を読み、文字数を制限して返す。失敗時は空文字を返し（文脈なしで
+  // コメントだけから回答させる）、処理全体は止めない。
   private async readDocumentContext(
     documentId: string,
     signal: AbortSignal,
@@ -3600,6 +3668,8 @@ export class DwsChannel extends PollingChannelBase<DwsCursor> {
     }
   }
 
+  // 【補足】会話 ID → 送信先 の対応をカーソルに記録・更新する（保存は呼び出し側の saveCursor() で行われる）。
+  // 変更があれば true。
   private rememberImTarget(
     conversationId: string,
     target: DwsImTarget,
@@ -3625,6 +3695,7 @@ export class DwsChannel extends PollingChannelBase<DwsCursor> {
     )?.target;
   }
 
+  // 【補足】処理済みキーを記録する（最新 MAX_PROCESSED_ITEMS 件だけ保持）。保存は呼び出し側で行う。
   private markProcessedMessage(value: string): void {
     if (this.cursor.processedMessages.includes(value)) return;
     this.cursor.processedMessages.push(value);

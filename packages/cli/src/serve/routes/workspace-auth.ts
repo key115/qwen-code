@@ -113,7 +113,7 @@ function callerIsDeviceFlowInitiator(
  * GET を汚さずに `attached` フィールドを保てる。
  *
  * 【補足】userCode / verificationUri は、ユーザーがブラウザで入力・開くための認可用情報。
- * 開始者以外に見せると第三者が認可を横取りし得るので、開始者にだけ返す。
+ * 開始者にだけ返す（【推測】別クライアントがそれを使って認可を進めてしまう事故を避けるため）。
  */
 function toDeviceFlowStartResponseBody(
   view: DeviceFlowPublicView,
@@ -320,7 +320,8 @@ export function registerWorkspaceAuthRoutes(
   );
 
   // 【補足】DELETE /workspace/auth/device-flow/:id: フローをキャンセルする。
-  // clientId を渡し、キャンセル可否の判断はレジストリ（cancel）に任せる。
+  // clientId はキャンセル可否の判定ではなく、イベント・監査ログでキャンセル者を記録するために
+  // レジストリ（DeviceFlowRegistry.cancel）へ渡す。未知の ID なら 404。
   app.delete(
     '/workspace/auth/device-flow/:id',
     mutate({ strict: true }),

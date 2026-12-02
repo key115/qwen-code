@@ -91,6 +91,8 @@ export function validManagedState(value: unknown): value is ManagedEmailState {
   const state = value as ManagedEmailState;
   // The dedupe window and the routes keep the Legacy shape exactly; the
   // Legacy validator checks them against an equivalent envelope.
+  // 重複排除ウィンドウと返信ルートはレガシー版と完全に同じ形を保つ。それらはレガシー版の検証関数が
+  // 同等の外枠（envelope）に入れた状態で検証する。
   const legacyShape = {
     version: 1,
     uidValidity: state.uidValidity,

@@ -14,6 +14,14 @@
 // npm がワークスペースを作業ディレクトリにし、Vitest が選択処理で指定したルート外のパスを解決し、変更ファイルを読み込むテストだけが走ることを確かめる。
 // 他のテストは疑似実行関数に渡された文字列を検査するだけで、こうした前提の変化に気付けない。
 // 該当するテストがなくても終了値は 0 なので、Vitest が収集したファイルで判定する。
+//
+// 【補足】このファイルの役割: build-test.ts の runBuildTest() が生成する
+// 「vitest related」コマンド（diff に関係するテストだけを走らせる形）を、モック無しで本当に
+// 実行する結合テスト。一時ディレクトリに core / cli の 2 ワークスペースを持つ最小の
+// monorepo を作り、core/src/a.ts を変更したという plan.json を渡す。
+// 期待: cli 側では a.ts を import する uses-a.test.ts だけが、core 側では a.test.ts が実行される。
+// モックだけのテストは build-test.related.test.ts にあり、こちらは npm / vitest の実挙動が
+// 前提どおりかを確認する役割。
 
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
@@ -36,6 +44,8 @@ const REPO_NODE_MODULES = fileURLToPath(
   new URL('../../../../../node_modules', import.meta.url),
 );
 
+// 【補足】vitest がこのリポジトリにインストールされていない環境（node_modules が無い等）では
+// 実行できないので、describe.skipIf でスイートごとスキップする。
 describe.skipIf(!existsSync(join(REPO_NODE_MODULES, '.bin', 'vitest')))(
   'runBuildTest: the related command, executed',
   () => {
@@ -46,6 +56,12 @@ describe.skipIf(!existsSync(join(REPO_NODE_MODULES, '.bin', 'vitest')))(
       writeFileSync(join(root, file), text);
     };
 
+    // 【補足】各テストの準備:
+    // 1. isolateOperatorReviewSettings() で QWEN_HOME を一時ディレクトリに向け、
+    //    実行者自身の review 設定が結果に影響しないようにする
+    // 2. 一時ルートに本リポジトリの node_modules をシンボリックリンクで借りる（インストール不要にするため）
+    // 3. ワークスペース packages/core と、それに依存する packages/cli を作る
+    // 4. core/src/a.ts を変更ファイルとする plan.json（diff 計画）を書く
     beforeEach(() => {
       isolation = isolateOperatorReviewSettings();
       root = mkdtempSync(join(tmpdir(), 'bt-related-run-'));
@@ -96,6 +112,10 @@ describe.skipIf(!existsSync(join(REPO_NODE_MODULES, '.bin', 'vitest')))(
       rmSync(root, { recursive: true, force: true });
     });
 
+    // 【補足】ワークスペース境界をまたいで a.ts を import する cli のテストは実行され、
+    // 無関係な other.test.ts は実行されないことを、vitest の出力（収集したファイル名）で確かめる。
+    // cli のコマンドではパスがワークスペース基準の "../core/src/a.ts" になっている点も検証する
+    // （npm exec --workspace は cwd をワークスペースに移すため）。タイムアウトは実行時間を見込んで 180 秒。
     it('runs the importer of the changed file, across the workspace boundary, and nothing else', () => {
       const rep = runBuildTest({
         plan: join(root, 'plan.json'),

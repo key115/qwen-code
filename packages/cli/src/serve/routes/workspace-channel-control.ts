@@ -117,9 +117,10 @@ function parseSelection(
 }
 
 // 【補足】ワーカー由来の診断文字列を HTTP 応答に載せる前に無害化する。
-//   1. normalizeWorkerDiagnostic で表記を正規化
+//   1. normalizeWorkerDiagnostic で ANSI エスケープ・不可視文字・制御文字を除去
 //   2. redactLogCredentials でトークン等の資格情報を伏せ字にする（秘密情報の漏えい防止）
-//   3. sanitizeLogText で制御文字を除去し maxLength に切り詰める
+//   3. sanitizeLogText で maxLength（コードポイント単位）に切り詰め、改行を `\n` 表記に、
+//      残りの制御文字を空白に置き換える
 function sanitizeControlDiagnostic(value: string, maxLength: number): string {
   return sanitizeLogText(
     redactLogCredentials(normalizeWorkerDiagnostic(value)),
@@ -337,8 +338,8 @@ export function registerWorkspaceChannelControlRoutes(
     res.status(200).json(deps.getChannelWorkerControl());
   });
 
-  // 【補足】PUT /workspace/channel: チャネル選択を設定する。ワーカーを新規作成した場合は 201、
-  // 既存ワーカーの再構成なら 200。`created` は内部用のフラグなので、分割代入で取り除いてから返す。
+  // 【補足】PUT /workspace/channel: チャネル選択を設定する。チャネルが無効から有効になった
+  // （created: true）場合は 201、それ以外（有効状態での選択変更など）は 200。`created` は内部用のフラグなので、分割代入で取り除いてから返す。
   // `deps.setChannelWorkerSelection!` の `!` は非 null アサーション（外側の if で存在確認済みだが、
   // コールバック内では型の絞り込みが効かないためコンパイラーに明示している）。
   if (deps.setChannelWorkerSelection)

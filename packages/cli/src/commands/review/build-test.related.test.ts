@@ -20,10 +20,25 @@ import { relatedTestDir, TEST_COMMAND_RE } from './lib/npm-toolchain.js';
 import { buildDiffPlan } from './lib/diff-plan.js';
 import { buildPlanReport, stringifyPlanReport } from './lib/report.js';
 
+// 【補足】このファイルの役割: build-test.ts の runBuildTest() が、diff に関係するテストだけを
+// 走らせる「vitest related」形式のコマンドを組み立てる挙動を、モックで検証する単体テスト。
+// - 実際のコマンドは実行しない。runBuildTest の `exec` オプションに疑似実行関数を渡し、
+//   渡されたコマンド文字列とレポート（relatedTests / wholeSuiteReason / note / testScope）を検査する。
+// - 対象: どのワークスペースに related を使うか、どういう diff ならスイート全体（npm test）に戻すか、
+//   --resume（前回レポートからの継続）時の再計算、時間予算（budget）、注記（note）の文言。
+// - 末尾の describe は lib/npm-toolchain.ts の TEST_COMMAND_RE（再実行を許可するコマンドの
+//   許可リスト正規表現）がシェルインジェクションになりうる形を拒否することを検証する。
+// 実コマンドでの確認は build-test.related.integration.test.ts が担う。
+
 /** A clock the name scan's directory reads advance, when a test asks. */
 // テストの指定に応じて、名前を探索する際のディレクトリ読み取りごとに進む時計。
 const clock = vi.hoisted(() => ({ now: 0, step: 0 }));
 const statfsSyncMock = vi.hoisted(() => vi.fn());
+// 【補足】node:fs のモック:
+// - statfsSync: ディスク空き容量の測定（lib/disk.ts）を固定値で返すために差し替える
+// - readdirSync: 呼ばれるたびに clock.now を clock.step だけ進める。名前スキャン
+//   （変更ファイル名に言及するテストの探索）に時間がかかる状況を、Date.now のモックと組み合わせて再現する
+// それ以外は本物の fs を使う（一時ディレクトリへ実際に書き込む）。
 vi.mock('node:fs', async (importOriginal) => {
   const actual = (await importOriginal()) as typeof import('node:fs');
   const mock = {
@@ -37,6 +52,8 @@ vi.mock('node:fs', async (importOriginal) => {
   return { ...mock, default: mock };
 });
 
+// 【補足】全テスト共通の準備: 空き容量を十分（16GiB 相当）に見せ、QWEN_HOME を一時ディレクトリに
+// 向けて実行者自身の review 設定の影響を断ち、時計の進み幅を 0 に戻す。
 let reviewSettingsIsolation: ReturnType<typeof isolateOperatorReviewSettings>;
 beforeEach(() => {
   statfsSyncMock.mockReturnValue({ bavail: 16 * 1024 ** 3, bsize: 1 });
@@ -48,6 +65,7 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
+// 【補足】疑似実行関数が返す「成功したコマンド結果」の雛形。
 const result = (command: string, output = ''): CommandResult => ({
   command,
   exitCode: 0,
@@ -56,6 +74,8 @@ const result = (command: string, output = ''): CommandResult => ({
   output,
 });
 
+// 【補足】core/src/a.ts を変更したときに期待される related コマンド。npm exec --workspace は
+// cwd をそのワークスペースに移すので、パスはワークスペース基準（cli からは ../core/src/a.ts）になる。
 const CORE_RUN =
   'npm exec --workspace="packages/core" --yes=false -- vitest related --run "src/a.ts"';
 const CLI_RUN =
@@ -65,6 +85,11 @@ describe('runBuildTest: a suite runs only the tests related to the diff', () => 
   let root: string;
   let planPath: string;
 
+  // 【補足】テスト用ヘルパー:
+  // - write: ルート配下にファイルを（親ディレクトリごと）作る
+  // - manifest: ワークスペースの package.json を書く
+  // - writePlan: 変更ファイル一覧を持つ plan.json（diff 計画）を書く
+  // - runWith: 疑似 exec と追加オプションで runBuildTest を呼ぶ（既定は全コマンド成功）
   const write = (file: string, text = ''): void => {
     mkdirSync(dirname(join(root, file)), { recursive: true });
     writeFileSync(join(root, file), text);
@@ -124,6 +149,9 @@ describe('runBuildTest: a suite runs only the tests related to the diff', () => 
     return outPath;
   };
 
+  // 【補足】core と、それに依存する cli の 2 ワークスペースを持つ最小 monorepo を作る。
+  // package-lock.json と node_modules を置くのは、ツールチェーンを npm と判定させ、
+  // インストール済みとみなさせるため。
   beforeEach(() => {
     root = mkdtempSync(join(tmpdir(), 'bt-related-'));
     write('package-lock.json', '{}');
@@ -148,6 +176,8 @@ describe('runBuildTest: a suite runs only the tests related to the diff', () => 
   });
   afterEach(() => rmSync(root, { recursive: true, force: true }));
 
+  // 【補足】基本ケース: 変更された core/src/a.ts を、core と（依存側の）cli の両方に related で渡し、
+  // 注記に「diff に関係するテストだけを走らせた（スイート全体ではない）」と書くことを確認する。
   it('hands each suite the diff, and says what that leaves out', () => {
     writePlan(['packages/core/src/a.ts']);
     const rep = runWith();
@@ -170,6 +200,8 @@ describe('runBuildTest: a suite runs only the tests related to the diff', () => 
     ]);
   });
 
+  // 【補足】import では辿れない依存（テストが文書のパスを文字列で参照する）も拾うことを確認する。
+  // 変更された docs/api.md に言及する cli のテストファイルが related の引数に追加される。
   it('adds the tests that name a changed doc', () => {
     write('docs/api.md');
     write('packages/cli/src/api-docs.test.ts', "join(ROOT, 'docs/api.md')");
@@ -181,6 +213,8 @@ describe('runBuildTest: a suite runs only the tests related to the diff', () => 
     );
   });
 
+  // 【補足】依存側がパッケージ名で import する場合、実際に読まれるのはビルド出力（dist）なので、
+  // dist 内の対応ファイルも related に渡す。dist が無ければ対応を示せないので全体実行に戻る。
   it('hands a dependent the build output of the package it imports by name', () => {
     manifest('packages/core', {
       name: '@x/core',
@@ -203,6 +237,8 @@ describe('runBuildTest: a suite runs only the tests related to the diff', () => 
     ]);
   });
 
+  // 【補足】vitest.config.ts のように import グラフで影響を追えない変更があれば、related では
+  // 見落としが出るので全スイートを通常実行し、その理由（wholeSuiteReason）を注記に残す。
   it('runs every suite whole when the diff changes what no import reaches, and says why', () => {
     write('packages/core/vitest.config.ts');
     writePlan(['packages/core/src/a.ts', 'packages/core/vitest.config.ts']);
@@ -226,6 +262,8 @@ describe('runBuildTest: a suite runs only the tests related to the diff', () => 
     expect(failed.note).toContain('because it changes');
   });
 
+  // 【補足】そもそも vitest でない（jest）スイートしか無ければ related は使えないので、
+  // 「全体実行した理由」を書くのは誤解を招く。理由も注記も出さないことを確認する。
   it('gives no reason where no suite could have run related anyway', () => {
     manifest('packages/core', {
       name: '@x/core',
@@ -243,6 +281,8 @@ describe('runBuildTest: a suite runs only the tests related to the diff', () => 
     expect(rep.note).not.toContain('Every suite ran whole');
   });
 
+  // 【補足】リネームは旧パスを import していたテストを related で拾えないので全体実行に戻る。
+  // 実際の diff から buildDiffPlan → buildPlanReport で plan を作り、本番と同じ経路で読ませる。
   it('runs every suite whole for a rename, read from the plan the capture writes', () => {
     const diff = [
       'diff --git a/packages/core/src/old.ts b/packages/core/src/a.ts',
@@ -271,6 +311,8 @@ describe('runBuildTest: a suite runs only the tests related to the diff', () => 
     expect(rep.wholeSuiteReason).toBe('it renames packages/core/src/old.ts');
   });
 
+  // 【補足】test スクリプトに --coverage などの追加引数があると、related に置き換えると意味が
+  // 変わるので、そのスイートだけ npm test のまま残す（core は related のまま）。
   it('keeps a suite whole whose script is not a plain vitest run', () => {
     manifest('packages/cli', {
       name: '@x/cli',
@@ -286,6 +328,8 @@ describe('runBuildTest: a suite runs only the tests related to the diff', () => 
     expect(rep.relatedTests).toEqual(['packages/core']);
   });
 
+  // 【補足】TEST_COMMAND_RE はディレクトリ名に空白を許さないため、related コマンドにすると
+  // relatedTestDir() で読み戻せない。その場合は全体実行に戻すことを確認する。
   it('keeps a suite whole whose dir the command grammar cannot read back', () => {
     // A dependent whose dir holds a space: its related command would run,
     // narrowed, with nothing in `relatedTests` to say so.
@@ -308,6 +352,7 @@ describe('runBuildTest: a suite runs only the tests related to the diff', () => 
     ).toEqual([]);
   });
 
+  // 【補足】test スクリプトが --config で設定ファイルを指定していれば、related コマンドにも引き継ぐ。
   it('names the config the script names', () => {
     manifest('packages/core', {
       name: '@x/core',
@@ -324,6 +369,7 @@ describe('runBuildTest: a suite runs only the tests related to the diff', () => 
     );
   });
 
+  // 【補足】依存側（cli）も変更された場合でも、core のスイートは related のまま全変更パスを受け取る。
   it("leaves a dependency's suite related when its consumer changes too", () => {
     write('packages/cli/src/b.ts');
     writePlan(['packages/core/src/a.ts', 'packages/cli/src/b.ts']);
@@ -348,6 +394,8 @@ describe('runBuildTest: a suite runs only the tests related to the diff', () => 
     ]);
   });
 
+  // 【補足】ワークスペースを持たない単一パッケージのリポジトリ。--workspace を付けず、
+  // relatedTests は '.'、注記では '.' ではなく「the root package」と書くことを確認する。
   it('serves a single-package repo, naming its root as prose', () => {
     rmSync(join(root, 'packages'), { recursive: true });
     write(
@@ -367,6 +415,10 @@ describe('runBuildTest: a suite runs only the tests related to the diff', () => 
     expect(rep.note).not.toContain('In .,');
   });
 
+  // 【補足】related の実行結果によって注記の主張を変えることを確認する:
+  // - テストが 1 件も見つからない: 「関係するテストは無く、何も実行していない」と書く
+  // - タイムアウト / 起動時クラッシュ: そのディレクトリについて「related を実行した」とは主張しない
+  // 実際に検証していないものを検証済みと読ませないため。
   it('claims no related coverage for a run that found nothing, timed out, or crashed', () => {
     writePlan(['packages/core/src/a.ts']);
     const none = runWith((c) =>
@@ -405,6 +457,7 @@ describe('runBuildTest: a suite runs only the tests related to the diff', () => 
     expect(crashed.note).not.toContain('packages/cli, packages/core, only');
   });
 
+  // 【補足】テスト失敗時でも「related だけを実行した」という範囲の説明は注記に残す。
   it('carries the sentence on a failure too', () => {
     writePlan(['packages/core/src/a.ts']);
     const rep = runWith((c) =>
@@ -423,6 +476,9 @@ describe('runBuildTest: a suite runs only the tests related to the diff', () => 
     );
   });
 
+  // 【補足】名前スキャンにかかった時間を時間予算（budget）から差し引いてから、テストコマンドの
+  // 期限（timeoutMs）を決めることを確認する。readdirSync ごとに時計が 1 秒進む設定にして、
+  // 「開始時刻 + 期限」が build と test で一致する（同じ予算の残りを使う）ことを検査する。
   it('spends the name scan from the budget before it sets the deadline', () => {
     // Every directory read the scan makes takes a second.
     // スキャン中、ディレクトリの読み取りごとに 1 秒経過する。
@@ -447,6 +503,8 @@ describe('runBuildTest: a suite runs only the tests related to the diff', () => 
     expect(test.deadline + test.at).toBe(build.deadline + build.at);
   });
 
+  // 【補足】--resume: 予算切れで cli が未実行だった前回レポートから継続し、未実行の related
+  // コマンドだけを実行する。relatedTests は前回の値を持ち越さず、実行コマンドから再計算する。
   it('continues a run with the related commands the first call would have run', () => {
     writePlan(['packages/core/src/a.ts']);
     const outPath = previousReport({
@@ -478,6 +536,8 @@ describe('runBuildTest: a suite runs only the tests related to the diff', () => 
     );
   });
 
+  // 【補足】前回時間切れで打ち切られたコマンドが継続実行でも再び打ち切られた場合、注意書き
+  // （caveat）にはコマンド文字列ではなく「packages/core (related tests)」という人間向けの名前で書く。
   it('names a re-killed command in the provisional clause', () => {
     writePlan(['packages/core/src/a.ts']);
     const outPath = previousReport({
@@ -506,6 +566,7 @@ describe('runBuildTest: a suite runs only the tests related to the diff', () => 
     expect(rep.testScope?.caveat).not.toContain('vitest related --run');
   });
 
+  // 【補足】継続実行でも、全体実行の理由（package.json の変更）を前回レポートに頼らず再計算する。
   it('recomputes the whole-suite reason for a continuation', () => {
     writePlan(['packages/core/package.json', 'packages/core/src/a.ts']);
     const outPath = previousReport({
@@ -521,6 +582,8 @@ describe('runBuildTest: a suite runs only the tests related to the diff', () => 
     expect(rep.note).toContain('because it changes packages/core/package.json');
   });
 
+  // 【補足】継続実行が書く文章（note / caveat）では、related コマンドをディレクトリ名で呼び、
+  // コマンド本体や引数のパス（src/b.ts）を漏らさないことを確認する。
   it('names a related run by its dir in the prose a continuation writes', () => {
     write('packages/core/src/b.ts');
     writePlan(['packages/core/src/a.ts', 'packages/core/src/b.ts']);
@@ -553,6 +616,8 @@ describe('runBuildTest: a suite runs only the tests related to the diff', () => 
     }
   });
 
+  // 【補足】pretest / posttest スクリプトがあると、npm exec で直接 vitest を呼ぶ related では
+  // それらが実行されなくなるため、絞り込みをせず、その理由を注記に書く。
   it('says why nothing was narrowed when a gate stopped every suite', () => {
     manifest('packages/core', {
       name: '@x/core',
@@ -571,6 +636,7 @@ describe('runBuildTest: a suite runs only the tests related to the diff', () => 
     );
   });
 
+  // 【補足】予算不足でスイートが 1 つも実行されなかった場合、「全体実行した」という理由は公開しない。
   it('publishes no whole-suite reason when the budget ran no suite', () => {
     writePlan(['packages/core/package.json', 'packages/core/src/a.ts']);
     const rep = runWith((c) => result(c), { budget: 1 });
@@ -579,6 +645,8 @@ describe('runBuildTest: a suite runs only the tests related to the diff', () => 
     expect(rep.note).not.toContain('Every suite ran whole');
   });
 
+  // 【補足】PR 作者が付けたパス名に "Caveat:" が含まれていても、注意書きが抑止されないこと
+  // （注記の組み立てが文字列検索に頼っていないこと）を確認する。セキュリティ上の回帰テスト。
   it('keeps the scope caveat when a changed path spells "Caveat:"', () => {
     // The whole-suite reason interpolates a PR-authored path; a note guard
     // that greps for the marker would let the path suppress the caveat.
@@ -593,6 +661,8 @@ describe('runBuildTest: a suite runs only the tests related to the diff', () => 
     expect(rep.note).toContain(rep.testScope!.caveat);
   });
 
+  // 【補足】前回レポートが改ざんされ、build-test 自身が生成しえないコマンド（"$(id)" による
+  // コマンド置換）を含んでいたら、継続実行を拒否して例外を投げる。レポート経由の任意コマンド実行を防ぐ。
   it('refuses to resume a report whose related command it could not have written', () => {
     writePlan(['packages/core/src/a.ts']);
     const outPath = previousReport({
@@ -614,6 +684,9 @@ describe('runBuildTest: a suite runs only the tests related to the diff', () => 
   });
 });
 
+// 【補足】TEST_COMMAND_RE が related 形式について、relatedCommand が書く形だけを受理し、
+// シェルや vitest が別の意味に解釈しうる形（--yes=false 欠落、"-x" のようなオプション扱い、
+// 空白入りパス、$(id)、引用符なし、; による連結、絶対パス）をすべて拒否することを検証する。
 describe('TEST_COMMAND_RE: the related form', () => {
   it('admits what relatedCommand writes, and nothing a shell or vitest would read differently', () => {
     const admitted = [

@@ -1126,7 +1126,7 @@ export function registerWorkspaceExtensionRoutes(
     // 【補足】対話待ちオペレーションへの回答。operationId と interactionId が保留中の対話と
     // 一致しなければ 404。{ cancelled: true } ならオペレーションを失敗にして reject、
     // それ以外はプラグイン名（選択肢に含まれるもののみ）または設定値（文字列）を resolve に渡し、
-    // オペレーションを 'running' / 'preparing' に戻す。
+    // オペレーションを status 'running'・phase 'preparing' に戻す。
     app.post(
       `${base}/operations/:operationId/interactions/:interactionId`,
       mutate({ strict: true }),
@@ -1370,7 +1370,7 @@ export function registerWorkspaceExtensionRoutes(
     //   1. ボディ（source / ref / autoUpdate / allowPreRelease / registry / consent /
     //      credentialPersistence）を同期的に検証し、不正なら即 400。consent: true は必須。
     //   2. parseExtensionInstallSource で資格情報を分離。one_time 資格情報では autoUpdate 不可
-    //      （後で再取得できないため）。ローカルパスなら事前に parseInstallSource で妥当性確認。
+    //      （資格情報が保存されず後で再取得できないため【推測】）。ローカルパスなら事前に parseInstallSource で妥当性確認。
     //   3. npm / https / owner/repo 形式のいずれでもなければ 400。ref は npm 不可、registry は npm 専用。
     //   4. runQueuedExtensionMutation でオペレーション化（202）。prepare 内で種別を再検証し、
     //      他の進行中インストールを置き換え（supersede）、prepareExtensionInstall → commit。

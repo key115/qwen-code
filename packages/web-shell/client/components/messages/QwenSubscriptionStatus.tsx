@@ -4,6 +4,21 @@ import { useI18n } from '../../i18n';
 import styles from './QwenSubscriptionStatus.module.css';
 import authStyles from './AuthMessage.module.css';
 
+// 【補足】このファイルの役割: Qwen サブスクリプションのログイン状態を表示するダイアログ版コンポーネントと、
+// その状態型（QwenSubscriptionState）の定義。
+// - 状態は ./use-subscription.ts の useSubscription() が管理し、./QwenSubscriptionPanel.tsx の
+//   QwenSubscriptionView が dialog=true のときにこのコンポーネントで描画する。
+// - サイドバー版 ./QwenSubscriptionSidebarStatus.tsx も ready 状態の表示にこれを再利用する。
+// - 操作（認可ページを開く・購入ページを開く・再試行など）はすべて props のコールバックで親に委ねる。
+
+// 【補足】サブスクリプションの状態を表す判別可能なユニオン型（discriminated union）。
+// status フィールドの値で、どのプロパティを持つかが決まる（Java の sealed interface + record に近い）。
+// - waiting: ブラウザでの認可待ち。authorizationUrl は手動で開くための予備リンク
+// - purchase-required: ログイン済みだが有効な Plus/Pro 契約が無い。checking は再確認中、
+//   canCheckAgain は「購入後の再確認」ボタンを出すか、message は補足/エラーメッセージ
+// - ready: 利用可能。model は有効化で選ばれたモデル、showCommonCommands はよく使うコマンドの案内を出すか
+// - query-error: 契約状態の照会に失敗（再確認できる）
+// - error: 認可などの失敗。retry='authorization' なら認可からやり直せる
 export type QwenSubscriptionState =
   | { status: 'waiting'; authorizationUrl: string }
   | {
@@ -45,7 +60,12 @@ export function QwenSubscriptionStatus({
   onCancel,
 }: QwenSubscriptionStatusProps) {
   const { t, language } = useI18n();
+  // 【補足】purchase-required 画面で強調表示している操作の key（フォーカス/マウスオーバーで更新）。
   const [selectedAction, setSelectedAction] = useState('plans');
+  // 【補足】ready: サインイン済み・プラン有効・使用モデルを ✓ 付きで表示する。
+  // data-subscription-success はモデルまで決まった（有効化完了）ことを示す目印属性。
+  // `state.authorizationUrl!` の `!` は非 null アサーション（直前の && で存在確認済みだが、
+  // コールバック内では型の絞り込みが引き継がれないため明示している）。
   if (state.status === 'ready') {
     return (
       <div
@@ -113,9 +133,13 @@ export function QwenSubscriptionStatus({
       onClick: onUseAnotherAccount,
       disabled: false,
     });
+    // 【補足】選択中の操作が現在のボタン一覧に無ければ（canCheckAgain で一覧が変わった等）先頭を強調する。
     const activeAction = actions.some((action) => action.key === selectedAction)
       ? selectedAction
       : actions[0].key;
+    // 【補足】ボタン群の onKeyDown で ↑/↓ キーによるフォーカス移動を実装している。
+    // 無効化されていないボタンを集め、現在位置から ±1 を剰余（%）で計算して端から端へ循環させる
+    // （↑ は length - 1 を足すことで負の値を避けている）。
     return (
       <section
         aria-label={t('subscription.title')}
@@ -180,6 +204,10 @@ export function QwenSubscriptionStatus({
       </section>
     );
   }
+  // 【補足】残りの状態（waiting / query-error / error）の共通表示:
+  // - エラー系は role="alert"（スクリーンリーダーが即座に読み上げる）、それ以外は role="status"。
+  // - waiting では手動で開ける認可リンクと「承認待ち」の案内を出す。
+  // - query-error か認可からやり直せる error では「再確認」ボタン、query-error 以外では「戻る」ボタンを出す。
   return (
     <section aria-label={t('subscription.title')} className={authStyles.panel}>
       <div

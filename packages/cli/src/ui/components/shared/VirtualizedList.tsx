@@ -737,7 +737,8 @@ function VirtualizedList<T>(
     : totalHeight - (offsets[endIndex + 1] ?? totalHeight);
 
   // 【補足】コンテナの高さが測れているか、テスト環境か、幅が数値で与えられていれば描画可能。
-  // 測定前に描画すると誤ったレイアウトになるため、それまでは空のリストを返す。
+  // それまでは（下の renderedItems で）空のリストを返す。測定前に描画すると誤ったレイアウトに
+  // なるのを避けるため【推測】。
   const isReady =
     containerHeight > 0 ||
     process.env['NODE_ENV'] === 'test' ||

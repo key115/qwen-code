@@ -6,6 +6,20 @@ import {
 } from './QwenSubscriptionStatus';
 import styles from './QwenSubscriptionSidebarStatus.module.css';
 
+// 【補足】このファイルの役割: Qwen サブスクリプションの状態表示の「サイドバー（コンパクト）版」。
+// - ダイアログ版の ./QwenSubscriptionStatus.tsx と同じ props（QwenSubscriptionStatusProps）を受け取り、
+//   幅の狭い領域（VS Code 拡張のサイドバー等）向けに説明文を省いたボタン中心のレイアウトで描画する。
+// - 呼び出し元: ./QwenSubscriptionPanel.tsx の QwenSubscriptionView が dialog=false のときに使う。
+// - 状態ごとの分岐:
+//   - ready: ダイアログ版をそのまま再利用する。
+//   - purchase-required（契約が必要）: サインイン済み表示・購入待ちメッセージ・操作ボタンを表示。
+//   - それ以外（waiting / query-error / error）: 状態メッセージ、認可リンク、再試行/キャンセルボタン。
+// - テスト: QwenSubscriptionSidebarStatus.dom.test.tsx
+
+// 【補足】ホストの表示言語に関係なく常に英語で訳す翻訳関数。purchase-required の表示だけはこれを使い、
+// lang="en" を付けて英語で表示する（テスト「shows only purchase action buttons in a Chinese host」で、
+// zh-CN のホストでも英語のボタン名になることを確認している）。
+// 【推測】購入ページやプラン名が英語のみのため、表記を揃える意図と思われる。
 const english = getTranslator('en');
 
 export function QwenSubscriptionSidebarStatus(
@@ -24,6 +38,11 @@ export function QwenSubscriptionSidebarStatus(
   if (state.status === 'ready') {
     return <QwenSubscriptionStatus {...props} />;
   }
+  // 【補足】操作ボタンの組み立て: canCheckAgain（購入後の再確認が可能）なら「再確認」のみ、
+  // そうでなければ「プランを見る」「プロバイダーを切り替える」。どちらの場合も最後に「別のアカウントを使う」を足す。
+  // ボタンの見た目は plans=主ボタン、account=リンク風、その他=枠線ボタン。
+  // 【補足】state.status での if 分岐により、TypeScript はユニオン型 QwenSubscriptionState を
+  // 該当する型に絞り込む（型の絞り込み / narrowing）。そのため state.plan などに安全にアクセスできる。
   if (state.status === 'purchase-required') {
     const actions = state.canCheckAgain
       ? [
@@ -107,6 +126,8 @@ export function QwenSubscriptionSidebarStatus(
       </section>
     );
   }
+  // 【補足】失敗表示（赤字・role="alert"）にするのは、error か、再確認中でない query-error のとき。
+  // 再試行ボタンは query-error か「認可からやり直せる error」のとき、キャンセルは query-error 以外で表示する。
   const failed =
     state.status === 'error' ||
     (state.status === 'query-error' && !state.checking);

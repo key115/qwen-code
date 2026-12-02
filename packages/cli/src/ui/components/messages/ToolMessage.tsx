@@ -108,7 +108,7 @@ type DiffResultDisplay = Pick<
 >;
 
 // 【補足】プレーンテキストを maxHeight 行に収まるよう、末尾側の表示行だけを残して切り出す。
-// MaxSizedBox に巨大な文字列をそのまま渡すと全行を折り返し計算して重いため、先に軽量に切っておく。
+// MaxSizedBox に巨大な文字列をそのまま渡すと全行を折り返し計算して重いため、先に軽量に切っておく【推測】。
 // 手順:
 //   1. コードポイント単位で走査し、表示幅（全角は 2）を足し込んで maxWidth で折り返し行を作る
 //   2. 各表示行の後ろが本物の改行（hard）か折り返し（soft）かを記録する
@@ -464,14 +464,15 @@ const SubagentApprovalContext: React.FC<{
         );
         const desc = (call.description ?? '').replace(/\s*\n\s*/g, ' ').trim();
         const label = desc ? `${displayName} ${desc}` : displayName;
+        // 【補足】下の JSX コメントの訳: sanitizeMultilineForDisplay を使う理由は、素の C0 制御文字
+        // （\r、BS、BEL）が ANSI シーケンスのエスケープ処理をすり抜けるうえ、この行が許可／拒否の
+        // 判断材料になるため。
         return (
           <Box key={call.callId}>
             <Text color={theme.text.secondary} wrap="truncate-end">
               {/* sanitizeMultilineForDisplay: bare C0 controls (\r, BS,
                   BEL) pass through the ANSI-sequence escape and this
-                  line informs an allow/deny decision.
-                  （sanitizeMultilineForDisplay を使う理由: 素の C0 制御文字（\r、BS、BEL）は
-                  ANSI シーケンスのエスケープ処理をすり抜けるうえ、この行は許可／拒否の判断材料になるため。） */}
+                  line informs an allow/deny decision. */}
               {`  ${glyph} ${sanitizeMultilineForDisplay(label)}`}
             </Text>
           </Box>
@@ -953,8 +954,8 @@ export const ToolMessage: React.FC<ToolMessageProps> = ({
   const [userHasFocused, setUserHasFocused] = React.useState(false);
   const [showFocusHint, setShowFocusHint] = React.useState(false);
 
-  // 【補足】出力が更新されるたびに時刻を記録し、更新から 5 秒経つと「(ctrl+f to focus)」の
-  // ヒントを出す（下の useEffect）。長く走るシェルに対話入力が必要そうな場面を想定している【推測】。
+  // 【補足】出力が更新されるたびに時刻を記録し、最後の更新から 5 秒間出力が止まると
+  // 「(ctrl+f to focus)」のヒントを出す（下の useEffect。更新のたびにタイマーは張り直される）。長く走るシェルに対話入力が必要そうな場面を想定している【推測】。
   React.useEffect(() => {
     if (resultDisplay) {
       setLastUpdateTime(new Date());
@@ -1597,8 +1598,8 @@ export function formatInlineToolArgsJson(
 
 // 【補足】確認プロンプト（info 型、プレーンテキスト表示）に、説明（JSON オブジェクト）の値が
 // すべて含まれているかを判定する。含まれていれば見出しの説明を隠し、同じ内容の二重表示を避ける。
-// 説明が「値がすべて文字列の JSON オブジェクト」で、プロンプトの各行が JSON 文字列として解析できる
-// 場合だけ true になりうる。それ以外（解析失敗含む）は false。
+// 説明が「値がすべて文字列の空でない JSON オブジェクト」であり、その値のすべてが、プロンプトの行のうち
+// JSON 文字列として解析できたものの中に見つかる場合だけ true。それ以外（解析失敗含む）は false。
 function isDescriptionRepeatedInPrompt(
   description: string,
   prompt: string,

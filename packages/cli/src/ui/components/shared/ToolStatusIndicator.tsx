@@ -7,8 +7,10 @@
 // 【補足】このファイルの役割: ツール呼び出しの状態（Pending / Executing / Success /
 // Confirming / Canceled / Error）を 1 文字のグリフ（記号）で表示する ToolStatusIndicator と、
 // その予約幅 STATUS_INDICATOR_WIDTH を提供する。
-// 主な利用元: messages/ToolGroupMessage.tsx（ツール行の先頭）、
-// STATUS_INDICATOR_WIDTH は ui/opentui/opentui-app-shell.tsx でも参照される。
+// 主な利用元: messages/ToolMessage.tsx（ツール行の先頭）、messages/ToolGroupMessage.tsx、
+// messages/CompactToolGroupDisplay.tsx。STATUS_INDICATOR_WIDTH は ToolMessage.tsx と
+// CompactToolGroupDisplay.tsx で本文幅の計算にも使われる
+// （ui/opentui/messages.tsx には同名の別定数がある）。
 import type React from 'react';
 import { Box, Text } from 'ink';
 import { ToolCallStatus } from '../../types.js';

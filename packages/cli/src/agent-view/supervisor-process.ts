@@ -1216,7 +1216,8 @@ class AgentViewSupervisorProcessHandler
 
   // 【補足】アタッチのリース（排他的な接続権）を取得する。既に別クライアントがアタッチ中なら
   // already_attached エラー。リース取得後に失敗する経路では、必ずリースを解放してから返している。
-  // 成功すると状態を attached にし、ホストとリースの組（PreparedAttach）を返す。
+  // 成功すると状態を attaching（接続処理中）にし、ホストとリースの組（PreparedAttach）を返す。
+  // attached への更新は、ブリッジ確立時に attachSessionStream() が行う。
   private async beginAttach(
     sessionId: string,
     socket: Socket,
@@ -1670,7 +1671,7 @@ class AgentViewSupervisorProcessHandler
   // 【補足】休止処理の本体。休止 = ワーカー（PTY ホスト）を終了させてメモリ等を解放し、
   // 状態を 'hibernated' として記録すること。次にアタッチや send があれば --resume で再起動して復帰する。
   // 各セッションについて:
-  // 1. removing / adopting / ホストなしのものは修復処理だけ行って対象外。
+  // 1. removing は削除を完了させ、adopting / ホストなしのものは修復処理（refreshMissingWorkerState）だけ行って対象外。
   // 2. アタッチ中・保留入力あり・停止中・アイドル条件未達（canHibernateSession）なら対象外。
   // 3. ロック内で条件を再確認し、ピン留め（休止させない指定）も一覧を厳密に読んで確認する。
   // 4. 'hibernating' を記録 → 最新状態で再々確認 → ホスト停止 → 'hibernated' を記録。
@@ -2009,7 +2010,8 @@ class AgentViewSupervisorProcessHandler
     this.pendingWorkerControls.set(sessionId, events);
   }
 
-  // 【補足】ワーカーへ正常停止を依頼する制御メッセージを積む（WorkerRegistry.stopSession から呼ばれる）。
+  // 【補足】ワーカーへ正常停止を依頼する制御メッセージを積む。stop() が WorkerRegistry.stopSession() に渡す
+  // コールバックと、コンストラクターで WorkerRegistry に渡す「停止制御の投入」コールバックの両方から呼ばれる。
   private queueWorkerStop(sessionId: string): void {
     const events = this.pendingWorkerControls.get(sessionId) ?? [];
     events.push({
@@ -2564,6 +2566,7 @@ class WorkerRegistry {
   }
 
   // 【補足】ワーカーの ready を待つ Promise を作る。手順:
+  // 0. ready を待たない設定（shouldWaitForWorkerReady が偽、主にテスト用の差し替え時）なら即座に解決済みの Promise を返す。
   // 1. 既存の待機者がいれば「置き換えられた」エラーで打ち切る。
   // 2. 起動の世代番号を 1 増やす。
   // 3. タイムアウト付きの待機者を登録する。resolve/reject はタイマーの解除も兼ねる。
@@ -4215,8 +4218,8 @@ async function updateExitedSession(
       // after the read above must keep its terminal sessionState.
       //
       // 日本語
-      // キューの中で再検証する。並行した停止結果がキューに入っていれば、
-      // 上の読み取りより後なら、終端の sessionState を維持する。
+      // キューの中で再検証する。上の読み取りの後に並行した停止結果がキューに入った場合、
+      // その終端の sessionState を維持しなければならない。
       if (
         existing.ownership !== 'managed' ||
         existing.processState === 'hibernated'
@@ -4905,7 +4908,8 @@ function positiveIntegerParam(
 }
 
 // 【補足】adopt 要求のパラメーターを検証・整形する。セッション ID が '-' で始まるのを禁止しているのは、
-// --resume <id> の引数として CLI のオプションと誤認されるのを防ぐため（引数インジェクション対策）。
+// 【推測】CLI のオプションと誤認されるのを防ぐ多重防御（引数インジェクション対策）。
+// buildResumeWorkerArgv() は --resume=<id> の連結形式を使うので、そこだけでも誤認は起きない。
 function parseAdoptParams(params: Record<string, unknown> | undefined): {
   sessionId: string;
   resumeSessionId: string;

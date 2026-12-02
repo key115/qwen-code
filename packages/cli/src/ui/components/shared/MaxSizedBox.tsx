@@ -280,8 +280,8 @@ export const MaxSizedBox: React.FC<MaxSizedBoxProps> = ({
   // 祖先がこの列の高さを制限すると（例: 保留領域の maxHeight による安全策）、Yoga（Ink が使う
   // レイアウトエンジン）が行を圧縮して複数行を同じ Y 座標に重ね、N 行に 1 行しか見えなくなる
   // （#6809）。flexShrink={0} にすると、祖先が制限されていても各行が本来の高さで順に並ぶ。
-  // 【補足】selectionFlow / selectionBreakAfter / selectionJoiner は、このリポジトリが使う Ink の
-  // 拡張プロパティで、テキスト選択・コピー時に折り返し行を元の 1 行に戻して連結するための情報。
+  // 【補足】selectionFlow / selectionBreakAfter / selectionJoiner は、このリポジトリが
+  // patches/ink+7.0.3.patch で Ink に追加した拡張プロパティで、テキスト選択・コピー時に折り返し行を元の 1 行に戻して連結するための情報。
   const visibleLines = visibleStyledText.map((line, index) => {
     const metadata = lineMetadata.get(line)!;
     return (

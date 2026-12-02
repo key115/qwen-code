@@ -136,7 +136,7 @@ export function resolveAttachToken(
 
 // 【補足】接続先セッションが属するワークスペース（作業ディレクトリ）を決める。
 // --workspace 指定があれば絶対パス化して使い、なければデーモンのワークスペースが 1 つだけのときにそれを使う。
-// undefined の場合は SDK 側の既定（プライマリワークスペース）に任せる。
+// undefined の場合は workspaceCwd を送らず、デーモン側の既定（公開しているプライマリワークスペース）に任せる。
 export function resolveAttachWorkspace(
   record: DaemonDiscoveryRecord,
   explicit: string | undefined,
@@ -204,7 +204,7 @@ async function handleAttach(argv: AttachArgs): Promise<void> {
     const client = new DaemonClient({
       baseUrl: target.record.url,
       // Empty string suppresses the SDK's ambient QWEN_SERVER_TOKEN fallback.
-      // 空文字列を渡すと、SDK は環境の QWEN_SERVER_TOKEN を代わりに使わない。
+      // 空文字列を渡すと、SDK が環境変数 QWEN_SERVER_TOKEN へ暗黙にフォールバックするのを抑止する。
       token: resolved.token ?? '',
     });
     session = await DaemonSessionClient.load(client, argv.session, {

@@ -1,3 +1,14 @@
+// 【補足】このファイルの役割: バックグラウンドタスク（サブエージェント・シェル・モニター・ワークフロー）の
+// 一覧と詳細を表示・操作する「タスクパネル」（CLI の BackgroundTasksDialog に相当する Web 版）。
+// - 一覧表示（step='list'）と詳細表示（step='detail'）を切り替え、↑↓/Enter/Esc/←/x のキー操作に対応する。
+// - パネルが開いている間はデーモンから 3 秒ごとにタスク一覧を再取得（ポーリング）する。
+// - 停止・放棄（abandon）、ワークフローの一時停止/再開/再試行/再実行/履歴削除をデーモン SDK の
+//   useActions() 経由で呼び出す。
+// 主な呼び出し元:
+// - daemon-status-cards.tsx（トランスクリプト内のカード。センチネル付き文字列を parseTasksStatusMessage() で復元）
+// - App.tsx のタスクダイアログ（embedded モード）、components/workflows/WorkflowRunsPage.tsx（ワークフロー実行一覧）
+// - MonitorTaskDetail / ShellTaskDetail は components/artifacts/ArtifactPanel.tsx、shellTaskPanelTitle は App.tsx、
+//   TASKS_STATUS_ACTIVE_EVENT は hooks/useBackgroundTasks.ts からも使われる。
 import {
   useDaemonAvailability,
   useDaemonAvailabilityController,
@@ -46,13 +57,24 @@ import { Badge } from '../ui/badge';
 import { Button } from '../ui/button';
 import styles from './TasksStatusMessage.module.css';
 
+// 【補足】ACTIVE_EVENT: パネルの開閉を window 上のカスタムイベントで知らせ合う名前。同時に複数のパネルが
+// 開かないようにするのと、hooks/useBackgroundTasks.ts がパネル表示中かどうかを知るのに使う。
+// REFRESH_INTERVAL_MS: ポーリング間隔。LIST_MAX_ROWS: 一覧で一度に表示する最大行数（超えたらスクロール窓）。
 const ACTIVE_EVENT = 'web-shell:tasks-panel-active';
 const REFRESH_INTERVAL_MS = 3000;
 const LIST_MAX_ROWS = 8;
 // Compact web panel budget — intentionally smaller than core's
 // MAX_RECENT_ACTIVITIES (10) retention cap, which the CLI's full-height
 // detail dialog renders in full.
+//
+// 日本語
+// Web のコンパクトなパネル用の表示件数。コア側の MAX_RECENT_ACTIVITIES（保持上限 10 件）より
+// 意図的に小さくしている。CLI の全画面の詳細ダイアログはその 10 件をすべて表示する。
 const MAX_DISPLAYED_ACTIVITIES = 5;
+
+// 【補足】型の別名。DaemonSessionTaskWithWorkflowStatus は kind（'agent' | 'shell' | 'monitor' | 'workflow'）
+// で種類を区別する「判別可能なユニオン型（discriminated union）」。Exclude<…, { kind: 'workflow' }> は
+// そのうちワークフロー以外の型だけを取り出す（PlanExecutionView が旧来の 3 種類しか受け取らないため）。
 
 type DaemonSessionTaskStatus = DaemonSessionTaskWithWorkflowStatus;
 type DaemonSessionTasksStatus = DaemonSessionWorkflowTasksStatus;
@@ -61,10 +83,14 @@ type LegacyTaskStatus = Exclude<
   { kind: 'workflow' }
 >;
 
+// 【補足】トランスクリプトに保存されるタスクパネルの中身。表示開始時点のスナップショット（初期値）を持ち、
+// 表示後はポーリングで最新状態に更新される。
 export interface SerializedTasksMessage {
   snapshot: DaemonSessionTasksStatus;
 }
 
+// 【補足】表示対象: 'all' = 全タスク、'workflow-active' = 実行中のワークフローのみ、
+// 'workflow-history' = 終了したワークフローのみ（後 2 つは WorkflowRunsPage のタブで使う）。
 export type TasksStatusView = 'all' | 'workflow-active' | 'workflow-history';
 
 const {
@@ -74,6 +100,7 @@ const {
   'web-shell:tasks-status:v1:',
 );
 
+// 【補足】センチネル付き文字列を復元し、snapshot が無いもの（形の壊れたデータ）は null として弾く。
 function parseTasksStatusMessage(
   content: string,
 ): SerializedTasksMessage | null {
@@ -88,12 +115,14 @@ type TasksPanelStep = 'list' | 'detail';
 
 type TaskStatus = DaemonSessionTaskStatus['status'];
 
+// 【補足】このパネル（id）が開いた/閉じたことを window にブロードキャストする。
 function dispatchActive(id: string, sessionId: string, active: boolean): void {
   window.dispatchEvent(
     new CustomEvent(ACTIVE_EVENT, { detail: { id, sessionId, active } }),
   );
 }
 
+// 【補足】まだ終わっていない（実行中・一時停止処理中・一時停止中の）タスクかどうか。
 function isActive(task: DaemonSessionTaskStatus): boolean {
   return (
     task.status === 'running' ||
@@ -102,6 +131,8 @@ function isActive(task: DaemonSessionTaskStatus): boolean {
   );
 }
 
+// 【補足】並び順: 未終了のタスクを先に、未終了同士は開始が新しい順、終了済み同士は終了（無ければ開始）が新しい順。
+// [...tasks] で配列をコピーしてから sort する（sort は元配列を書き換えるため、props/state を壊さないように）。
 function sortTasks(
   tasks: DaemonSessionTaskStatus[],
 ): DaemonSessionTaskStatus[] {
@@ -120,6 +151,12 @@ function sortTasks(
  * spanning the active/terminal buckets stays contiguous at whichever
  * position its root earned. Every visible task list must use this (not bare
  * `sortTasks`) — selection is index-based, so list order IS the contract.
+ *
+ * 日本語
+ * パネルでの表示順: 未終了優先でソートし、そのうえで入れ子のエージェントを親の下にツリー状にまとめる。
+ * 並べ替えは後処理なので、未終了/終了済みの両方にまたがるツリーも、ルートが得た位置でひとかたまりに
+ * 保たれる。表示するタスク一覧はすべてこれを使うこと（素の `sortTasks` ではなく）— 選択は
+ * インデックスで扱うので、一覧の順序そのものが契約になる。
  */
 function arrangeTasks(
   tasks: DaemonSessionTaskStatus[],
@@ -127,6 +164,7 @@ function arrangeTasks(
   return reorderChildrenUnderParents(sortTasks(tasks));
 }
 
+// 【補足】表示対象（view）に応じて絞り込み、arrangeTasks() で並べた一覧を返す。
 function tasksForView(
   tasks: DaemonSessionTaskStatus[],
   view: TasksStatusView,
@@ -141,6 +179,8 @@ function tasksForView(
   );
 }
 
+// 【補足】再試行/再実行で作られたワークフロー実行について、元になった実行（sourceRunId）を探す。
+// 戻り値の Extract<…, { kind: 'workflow' }> はユニオン型からワークフロー型だけを取り出した型。
 function findWorkflowSourceTask(
   task: DaemonSessionTaskStatus,
   tasks: DaemonSessionTaskStatus[],
@@ -159,6 +199,8 @@ function findWorkflowSourceTask(
   return source?.kind === 'workflow' ? source : undefined;
 }
 
+// 【補足】同じワークフロー名の他の実行（履歴）を新しい順に集める。filter の
+// `(candidate): candidate is …` は「型述語（type predicate）」で、通過した要素の型をワークフロー型に絞り込む。
 function findWorkflowHistoryTasks(
   task: DaemonSessionTaskStatus,
   tasks: DaemonSessionTaskStatus[],
@@ -176,6 +218,7 @@ function findWorkflowHistoryTasks(
     .sort((a, b) => b.startTime - a.startTime);
 }
 
+// 【補足】以下 3 つは状態ごとの表示: 色の CSS クラス、国際化されたラベル、終了状態のアイコン（実行中は無し）。
 function statusClassName(status: TaskStatus): string {
   switch (status) {
     case 'running':
@@ -253,6 +296,8 @@ function ChevronIcon({ expanded }: { expanded: boolean }) {
   );
 }
 
+// 【補足】一覧の 1 行のラベル。種類ごとに接頭辞（[shell] / [monitor] / [workflow]）を付ける。
+// workflowOnly（ワークフロー専用ビュー）では [workflow] を省く。
 function rowLabel(
   task: DaemonSessionTaskStatus,
   blocking: boolean,
@@ -265,6 +310,12 @@ function rowLabel(
       // top-level session (cancelling it would end the user's turn), not
       // merely for being a foreground entry (a foreground child awaited by
       // a background parent blocks that parent, not the user).
+      //
+      // `blocking` は computeUserBlockingIds 由来 — エージェントにこの印が付くのは、
+      // 祖先の連鎖全体がトップレベルのセッションまでフォアグラウンドである場合だけ
+      // （それを取り消すとユーザーのターンが終わってしまう）。単にフォアグラウンドの項目だから
+      // 付くわけではない（バックグラウンドの親に待たれているフォアグラウンドの子は、
+      // その親をブロックしているのであってユーザーではない）。
       return blocking ? `[blocking] ${task.label}` : task.label;
     case 'shell':
       return `[shell] ${task.command}`;
@@ -275,6 +326,9 @@ function rowLabel(
   }
 }
 
+// 【補足】一覧が LIST_MAX_ROWS を超えるときに、選択行が中央付近に来るよう表示範囲（窓）を切り出す。
+// 「上にあと N 件」「下にあと N 件」の表示行に 2 行使うので、実際のタスク行は LIST_MAX_ROWS - 2 行。
+// 例: 20 件で選択 index=10 → 6 行表示、windowStart=7（7〜12 を表示、上に 7 件・下に 7 件隠れる）。
 function windowTasks(
   tasks: DaemonSessionTaskStatus[],
   selectedIndex: number,
@@ -324,6 +378,8 @@ function formatActivityLabel(
     : display;
   // The description is LLM-generated; strip bare control bytes so a stray
   // \r/BEL/ESC can't garble the panel (matches the CLI surfaces).
+  // 説明文は LLM が生成したもの。制御文字をそのまま残すと、紛れ込んだ \r/BEL/ESC でパネル表示が
+  // 崩れうるので取り除く（CLI 側の表示と同じ扱い）。
   return sanitizeControlChars(label);
 }
 
@@ -337,6 +393,18 @@ function formatActivityLabel(
  * They arrive as a `400`/`409`/`503` whose body carries `{code: 'workflow_…',
  * error}`. Every other failure keeps the generic message: an unexpected
  * error's text is not written for a reader.
+ *
+ * 日本語
+ * ワークフロー操作が拒否されたときの、デーモン自身が送ってきた説明文（送ってきた場合）。
+ *
+ * 一部の拒否は、デーモンにしか見えない状態に基づく — 実行が別プロセスで動作中として記録されている、
+ * 履歴に起動時の引数を保存できなかった、ジャーナル（実行記録）が無くなっている、2 つ目の実行者を
+ * 締め出すための記録を書き込めなかった、など — そしてそれぞれが代わりに何をすべきかを説明している。
+ * それらは本文に `{code: 'workflow_…', error}` を持つ `400`/`409`/`503` として届く。
+ * それ以外の失敗はすべて汎用メッセージのままにする: 想定外のエラーの文面は、読み手向けに
+ * 書かれたものではないからだ。
+ *
+ * 【補足】ReadonlySet<unknown> にしているのは、error.status の型が unknown のまま has() で照合できるようにするため。
  */
 const WORKFLOW_REFUSAL_STATUSES: ReadonlySet<unknown> = new Set([
   400, 409, 503,
@@ -357,6 +425,15 @@ function workflowRefusalMessage(error: unknown): string | undefined {
   return sanitizeControlChars(message.trim());
 }
 
+// 【補足】タスクパネル本体。主な props:
+// - message: 初期スナップショット。embedded: ダイアログ/ページ内に埋め込む表示（行をその場で展開する）。
+// - manageActiveEvent: ACTIVE_EVENT による「他パネルが開いたら自分を閉じる」連携をするか。
+// - keyboardShortcuts: グローバルなキー操作を有効にするか。syncSnapshot: 親から渡る snapshot の変化を反映するか。
+// - includeWorkflows / taskView / emptyLabel: ワークフローの扱いと表示対象、空のときの文言。
+// - onTasksChange: ポーリング等で新しいスナップショットを得たら親へ通知。onClose: パネルが閉じたとき。
+// - planTodos / agentTools: 上部に出す計画実行ビュー（PlanExecutionView）用のデータ。
+// - onOpenSubagent / onOpenMonitor: サブエージェント詳細やモニター詳細を別パネルで開くコールバック。
+// documentMode（HTML エクスポート等の静的描画）では操作・ポーリングを行わず、全タスクを展開表示する。
 export function TasksStatusMessage({
   message,
   embedded = false,
@@ -395,6 +472,7 @@ export function TasksStatusMessage({
   const availability = useDaemonAvailabilityController();
   const documentMode = useTranscriptRenderMode() === 'document';
   const actions = useActions();
+  // 【補足】ワークフローを含むかで再取得 API を切り替える（getWorkflowTasks はワークフローも含む一覧を返す）。
   const shouldIncludeWorkflows =
     taskView !== 'all' ||
     includeWorkflows ||
@@ -418,6 +496,12 @@ export function TasksStatusMessage({
   const [busy, setBusy] = useState(false);
   const [refreshError, setRefreshError] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
+  // 【補足】useRef は再描画をまたいで値を保持する箱（変更しても再描画は起きない）。
+  // - panelIdRef: このパネル固有のランダム ID（ACTIVE_EVENT で自分と他を区別する）。
+  // - refreshInFlightRef: ポーリングの多重実行を防ぐフラグ。pausedRef: デーモン切断中に止めていたか。
+  // - expectedSessionIdRef: 非同期処理の完了時に「まだ同じセッションを見ているか」を確かめるための最新値。
+  //   セッションが切り替わった後に古い応答で状態を上書きしないための防御（毎描画で最新値に更新）。
+  // - initialDetailStatusRef: 詳細表示を開いた時点のタスク状態（実行中→終了を検知して一覧に戻すため）。
   const panelIdRef = useRef(`tasks-${Math.random().toString(36).slice(2)}`);
   const refreshInFlightRef = useRef(false);
   const pausedRef = useRef(false);
@@ -432,6 +516,7 @@ export function TasksStatusMessage({
     if (syncSnapshot) setAllTasks(message.snapshot.tasks);
   }, [message.snapshot, syncSnapshot]);
 
+  // 【補足】セッションが切り替わったら、操作中フラグ・エラー・取り消し確認をリセットして一覧に戻す。
   useEffect(() => {
     setBusy(false);
     setActionError(null);
@@ -448,9 +533,18 @@ export function TasksStatusMessage({
   // Tree metadata is computed on the full task list (not the windowed
   // slice) so a row's indent doesn't shift when the window scrolls past
   // its parent.
+  // ツリー情報は（窓で切り出した一部ではなく）タスク一覧全体から計算する。そうすれば、
+  // 窓のスクロールで親が見えなくなっても行のインデントがずれない。
   const treeInfo = useMemo(() => computeAgentTreeInfo(tasks), [tasks]);
   const blockingIds = useMemo(() => computeUserBlockingIds(tasks), [tasks]);
 
+  // 【補足】ポーリング処理。パネルが開いていてデーモンに接続できる間、REFRESH_INTERVAL_MS ごとに一覧を再取得する。
+  // 1. デーモンが利用不可なら「止めていた」印を付けて何もしない。復帰したら即座に 1 回取得してから定期実行に戻る。
+  // 2. 取得中に別の取得を始めない（refreshInFlightRef）。
+  // 3. 応答時にセッションが変わっていたら結果を捨てる。
+  // 4. デーモン切断・セッション切断によるエラーは警告を出さない（再接続で回復するため）。それ以外は
+  //    「表示が古い可能性がある」警告（refreshError）を出す。
+  // クリーンアップ関数（return () => clearInterval）で、依存値が変わったりアンマウントされたらタイマーを止める。
   useEffect(() => {
     if (!available) {
       pausedRef.current = true;
@@ -503,6 +597,7 @@ export function TasksStatusMessage({
     return () => clearInterval(id);
   }, [availability, available, documentMode, isOpen, loadTasks, onTasksChange]);
 
+  // 【補足】選択中のタスクが一覧から消えた（フィルタで外れた等）ら、先頭のタスクを選び直して一覧に戻る。
   useEffect(() => {
     if (selectedIndex >= 0) return;
     setPendingCancelId(null);
@@ -510,6 +605,8 @@ export function TasksStatusMessage({
     setSelectedTaskId(tasks[0]?.id ?? null);
   }, [selectedIndex, step, tasks]);
 
+  // 【補足】詳細表示中に、開いた時点で未終了だったタスクが終了したら、自動的に一覧へ戻る。
+  // 詳細を開いた最初の描画で状態を記録し、以降の描画でそれと比較する。
   useEffect(() => {
     if (!isOpen || step !== 'detail') {
       initialDetailStatusRef.current = null;
@@ -542,6 +639,7 @@ export function TasksStatusMessage({
     }
   }, [isOpen, step, selectedTask]);
 
+  // 【補足】開閉状態を ACTIVE_EVENT で通知する。アンマウント時は「閉じた」を通知する。
   useEffect(() => {
     if (documentMode || !manageActiveEvent) return undefined;
     const id = panelIdRef.current;
@@ -550,6 +648,7 @@ export function TasksStatusMessage({
     return () => dispatchActive(id, sessionId, false);
   }, [documentMode, isOpen, manageActiveEvent, message.snapshot.sessionId]);
 
+  // 【補足】他のパネルが開いたという通知を受けたら、自分は閉じる（新しいパネルだけを操作対象にする）。
   useEffect(() => {
     if (documentMode || !manageActiveEvent) return undefined;
     const onActiveChange = (event: Event) => {
@@ -567,6 +666,12 @@ export function TasksStatusMessage({
     if (!documentMode && !isOpen) onClose?.();
   }, [documentMode, isOpen, onClose]);
 
+  // 【補足】タスクの停止（一時停止中のエージェントは「放棄」）。
+  // 1. 実行中・一時停止中のエージェント・未終了のワークフローだけが対象。
+  // 2. ユーザーのターンをブロックしているエージェントは 2 段階確認（1 回目は確認状態にするだけ）。
+  // 3. デーモンに cancelTask を送り、成功したら一覧を再取得して反映する。既に止まっていれば
+  //    「既に停止済み」のエラー文言を表示する。
+  // useCallback は依存配列が変わらない限り同じ関数インスタンスを返し、子への再描画伝播を抑える。
   const handleCancel = useCallback(
     async (task: DaemonSessionTaskStatus) => {
       if (documentMode || busy) return;
@@ -580,6 +685,11 @@ export function TasksStatusMessage({
       // foreground child awaited by a *background* parent unblocks that
       // parent, not the user, so it cancels on the first press like any
       // background entry. Mirrors BackgroundTasksDialog's cancel gate.
+      //
+      // 2 段階の確認を挟むのは、取り消すとユーザーのターンが終わってしまう場合だけ —
+      // `[blocking]` の行頭表示と同じ、連鎖を考慮した判定。*バックグラウンド* の親に待たれている
+      // フォアグラウンドの子は、ユーザーではなくその親のブロックを解くだけなので、
+      // 他のバックグラウンド項目と同じく 1 回押せば取り消す。BackgroundTasksDialog の取り消し判定と同じ。
       const isUserBlockingAgent =
         task.kind === 'agent' && blockingIds.has(task.id);
       if (isUserBlockingAgent && pendingCancelId !== task.id) {
@@ -627,6 +737,10 @@ export function TasksStatusMessage({
     ],
   );
 
+  // 【補足】ワークフローの一時停止/再開/再試行/再実行。changed=false なら「操作できない」旨を表示する。
+  // 再試行・再実行では新しい実行が作られるので onWorkflowRunStarted で親に知らせ、
+  // 新しい実行（result.taskId）が現在のビューにあればそれを選択状態にする。
+  // 失敗時は、デーモンが理由を説明した拒否なら workflowRefusalMessage() の文言を優先して表示する。
   const handleWorkflowAction = useCallback(
     async (
       task: Extract<DaemonSessionTaskStatus, { kind: 'workflow' }>,
@@ -683,6 +797,7 @@ export function TasksStatusMessage({
     ],
   );
 
+  // 【補足】ワークフロー実行履歴の削除。表示中の詳細が削除対象なら一覧に戻る。
   const handleWorkflowHistoryDelete = useCallback(
     async (runId: string) => {
       if (documentMode || busy) return;
@@ -728,6 +843,12 @@ export function TasksStatusMessage({
     ],
   );
 
+  // 【補足】グローバルなキー操作（hooks/useDelayedGlobalKeyDown.ts で document に登録される）。
+  // - Esc: 取り消し確認を解除 → 詳細なら一覧へ → 一覧ならパネルを閉じる。← も同様（確認解除は兼ねる）。
+  // - ↑↓: 一覧で選択を移動（端で止まる）。Enter: 一覧なら詳細を開く（埋め込みのモニターは別パネル）、詳細なら閉じる。
+  // - Space（詳細時）: 閉じる。x: 選択中のタスクを停止（Ctrl/Cmd 付きは除外）。
+  // 計画ビュー内の操作要素（data-plan-interactive）にフォーカスがあるときは Esc 以外を横取りしない。
+  // preventDefault/stopPropagation でブラウザ既定の動作や他のハンドラーへの伝播を止める。
   useDelayedGlobalKeyDown(
     (event: KeyboardEvent) => {
       if (documentMode || !keyboardShortcuts || !isOpen) return;
@@ -837,6 +958,7 @@ export function TasksStatusMessage({
     selectedTask !== null &&
     pendingCancelId === selectedTask.id;
 
+  // 【補足】画面下部に出すキー操作のヒント。取り消し確認中は確認用の文言に置き換える。
   const listHints: string[] = [];
   if (showCancelConfirm) {
     listHints.push(t('tasks.confirmStop'));
@@ -866,6 +988,7 @@ export function TasksStatusMessage({
     }
   }
 
+  // 【補足】タスクが 0 件のときの表示（計画ビューと「タスクなし」の文言だけ）。
   if (tasks.length === 0) {
     return (
       <div
@@ -909,6 +1032,8 @@ export function TasksStatusMessage({
     tasks,
     clampedSelectedIndex,
   );
+  // 【補足】埋め込み表示と document モードは全件表示（スクロールはコンテナに任せる）、
+  // 通常のパネルは窓で切り出した行だけを表示する。listOffset は窓内の位置を全体の index に戻すためのずれ。
   const listTasks = embedded || documentMode ? tasks : visible;
   const listOffset = embedded || documentMode ? 0 : windowStart;
 
@@ -967,12 +1092,16 @@ export function TasksStatusMessage({
               task.kind === 'agent' ? treeInfo.get(task.id) : undefined;
             // Indent clamps so deep trees don't starve the label column;
             // the detail view's nesting line carries the exact depth.
+            // インデントには上限を設け、深いツリーでラベル列が狭くなりすぎないようにする。
+            // 正確な深さは詳細表示の「入れ子」行が示す。
             const indentLevels = Math.min(
               tree?.visibleDepth ?? 0,
               TREE_INDENT_MAX_LEVELS,
             );
             // The ↳ marker is kept even for orphans (parent already gone,
             // depth back at 0) so "this was a nested agent" stays legible.
+            // ↳ の印は孤児（親が既に消えて深さが 0 に戻ったもの）にも残し、
+            // 「これは入れ子のエージェントだった」ことが読み取れるようにする。
             const nestedMarker =
               task.kind === 'agent' && task.parentAgentId != null;
             const orphanNote = tree?.orphaned
@@ -980,6 +1109,8 @@ export function TasksStatusMessage({
                 ? t('tasks.row.from', { parent: task.parentName })
                 : t('tasks.row.nested')
               : null;
+            // 【補足】行のクリック/Enter/Space: 埋め込みのモニターは別パネルで開き、それ以外は詳細を開く
+            // （埋め込みで既に展開中なら畳んで一覧に戻す）。
             const activateTask = () => {
               setSelectedTaskId(task.id);
               if (embedded && task.kind === 'monitor' && onOpenMonitor) {
@@ -1029,6 +1160,10 @@ export function TasksStatusMessage({
                           // another. Not while a row is expanded: focus moving
                           // into the detail must not re-target the selection
                           // (pinned by the "focus does not expand" case).
+                          // 埋め込み表示の行もフォーカスでき、グローバルなショートカット（`x` で取り消し）は
+                          // *選択中* の行に作用する — そのため、これが無いと Tab で 1 つの行に移動しながら
+                          // 別の行を取り消せてしまう。行が展開中のときは行わない: 詳細の中へフォーカスが
+                          // 移っても選択対象を変えてはならない（テストの "focus does not expand" ケースで固定）。
                           if (!embedded || step !== 'detail') {
                             setSelectedTaskId(task.id);
                           }

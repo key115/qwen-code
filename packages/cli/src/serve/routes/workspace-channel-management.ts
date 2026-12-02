@@ -51,7 +51,7 @@ import type {
 } from '../workspace-registry.js';
 
 // 【補足】MAX_ERROR_LENGTH: 応答に載せるエラーメッセージの最大長。
-// MAX_INSTANCE_NAME_BYTES: チャネルインスタンス名の最大バイト数（多くのファイルシステムの名前長上限 255 に合わせる）。
+// MAX_INSTANCE_NAME_BYTES: チャネルインスタンス名の最大バイト数（UTF-8）。【推測】多くのファイルシステムの名前長上限 255 に合わせた値。
 // WINDOWS_DEVICE_NAME: Windows で予約されたデバイス名（CON, NUL, COM1 等）。インスタンス名は
 // ディレクトリ名にも使われるため、どの OS でも安全に作れる名前に制限している。
 const MAX_ERROR_LENGTH = 512;
@@ -234,7 +234,8 @@ function parseStartup(
   return { ...revision, enabled: body['enabled'] };
 }
 
-// 【補足】ペアリングコード（外部チャットのユーザーがボットに送って利用許可を求める 8 文字コード）を検証する。
+// 【補足】ペアリングコード（未承認のユーザー/グループがボットに話しかけたときにボットが発行する 8 文字コード。
+// 運用者がこのコードを指定して承認する。packages/channels/base/src/ChannelBase.ts 参照）を検証する。
 // 文字集合は紛らわしい I / O / 0 / 1 を除いた英数字。前後空白を除き大文字に正規化して返す。
 function parsePairingCode(
   body: Record<string, unknown>,
@@ -308,7 +309,7 @@ function sendInvalidEventsQuery(res: Response, detail: string): undefined {
  *
  * 日本語
  * 読み取り専用のイベントジャーナルに対するクエリを解析する。`type` と `channel` は
- * 複数指定を受け付けるので、クライアントは末尾全体を読み込まずに、絞り込み済みの一部を要求できる。
+ * カンマ区切りのリストを受け付けるので、クライアントは末尾全体を読み込まずに、絞り込み済みの一部を要求できる。
  *
  * 【補足】【注意: 実装との差異】`type` はカンマ区切りだが、`channel` は下のコメントにあるとおり
  * カンマ区切りではなく `?channel=a&channel=b` のようにパラメーターの繰り返しで指定する。
@@ -476,7 +477,8 @@ function noStore(res: Response): void {
 // `{ runtime, service, run }` を返す（失敗時は応答を書いて undefined）。
 // `runtime.provenance === 'live-conversation'` は、内部の Conversations ランタイム
 // （Web Shell の会話機能用ワークスペース）を意味する。その場合:
-//   - GET 以外（設定変更・起動停止）は 400 live_channel_management_reserved で拒否
+//   - GET 以外（設定変更・起動停止・QR ログイン・ペアリング承認/取り消しなど）は
+//     400 live_channel_management_reserved で拒否
 //   - 処理は ConversationRuntimeActivityGate.run() で包み、デーモン終了時に完了を待てるようにする
 //     （ゲートが無ければ 503）
 // `run` は「必要ならゲートで包んで実行する」関数で、各ルートは `resolved.run(() => ...)` で使う。
@@ -722,7 +724,7 @@ export function registerWorkspaceChannelManagementRoutes(
     );
 
     // 【補足】GET /channel-qr-logins/:loginId: QR ログインの状態取得（クライアントがポーリングする）。
-    // 同期メソッドなので resolved.run で包んでいない。
+    // qrLoginState は同期メソッドで、resolved.run で包まずに直接呼んでいる。
     app.get(
       `${prefix}/channel-qr-logins/:loginId`,
       qrLoginRead,

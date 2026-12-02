@@ -1994,6 +1994,11 @@ describe('git extension helpers', () => {
     });
   });
 
+  // 【補足】downloadFromGitHubRelease()（GitHub API でリリース情報を取得し、アセットまたはソースのアーカイブを
+  // ダウンロード・展開）と downloadFromArchiveUrl() / extractArchiveFile()（https アーカイブの取得と展開）の検証。
+  // 主な観点: 中断理由の保持、タイムアウト、リダイレクト（回数上限・Location 欠落・http への格下げ拒否・
+  // 別ホストへのトークン非転送）、各ホップごとの DNS 再検査、サイズ上限、展開時の「平坦化」規則。
+  // 各テストは専用の一時ディレクトリを展開先にする。
   describe('downloadFromGitHubRelease', () => {
     let tempDir: string;
 
@@ -2007,6 +2012,9 @@ describe('git extension helpers', () => {
       await fs.rm(tempDir, { recursive: true, force: true });
     });
 
+    // 【補足】tokenHeader は GITHUB_TOKEN 設定時に GitHub API へ送られる認証ヘッダーの期待値。
+    // fromRelease / fromUrl はそれぞれ GitHub Release / アーカイブ URL からのダウンロードを tempDir に行うヘルパー。
+    // releaseJson は GitHub の「最新リリース」API の応答（アセット 1 件とタグ名）を模したもの。
     const releasesZip = 'https://example.com/releases/extension.zip';
     const tokenHeader = { Authorization: 'token secret-token' };
     const MISSING_MANIFEST =
@@ -2045,6 +2053,9 @@ describe('git extension helpers', () => {
         tag_name: 'v1.0.0',
       });
 
+    // 【補足】リリース情報の受信中に中断され、同時にストリームがエラーになった場合でも、ストリームのエラーではなく
+    // 呼び出し元の中断理由で reject されること（以下のテストも同様に、状態コードエラーより中断理由を優先する）。
+    // `function () { this.destroy(...) }` の this は Readable ストリーム自身（アロー関数では this を受け取れない）。
     it('preserves the abort reason for release metadata response errors', async () => {
       const responseError = new Error('response interrupted');
       const controller = new AbortController();
@@ -2073,6 +2084,8 @@ describe('git extension helpers', () => {
       );
     });
 
+    // 【補足】リリース情報のリクエストが応答しない場合、120 秒でタイムアウトしてリクエストを破棄し、
+    // 残留タイマーが無い（vi.getTimerCount() が 0）こと＝タイマーの後始末漏れが無いことを確認する。
     it('times out release metadata requests', async () => {
       await withFakeTimers(async () => {
         const request = {
@@ -2092,6 +2105,7 @@ describe('git extension helpers', () => {
       });
     });
 
+    // 【補足】API の応答が JSON として不正なら SyntaxError で失敗すること。
     it('rejects invalid release metadata JSON', async () => {
       mockHttpsResponses('{ invalid json');
       await expect(fromRelease()).rejects.toBeInstanceOf(SyntaxError);
@@ -2099,6 +2113,8 @@ describe('git extension helpers', () => {
 
     // The release-metadata fetch exercises fetchJson's redirect handling
     // (mirrors the downloadFile redirect matrix below).
+    // リリース情報の取得で fetchJson のリダイレクト処理を検証する
+    // （下にある downloadFile のリダイレクトの組み合わせと対になっている）。
     async function downloadViaApiRedirect(location: string) {
       vi.stubEnv('GITHUB_TOKEN', 'secret-token');
       const lookupSpy = mockPublicDns();
@@ -2114,9 +2130,12 @@ describe('git extension helpers', () => {
       return lookupSpy;
     }
 
+    // 【補足】GitHub API のリダイレクトループは 5 回の追従で打ち切ること（各ホップで DNS 再検査）。
     it('stops following GitHub API redirect loops', async () => {
       // With a network policy every hop must be re-resolved through DNS, so
       // the lookup spy counts the per-hop re-validations.
+      // ネットワークポリシーがある場合、各ホップは DNS で再解決されなければならないので、
+      // lookup のスパイでホップごとの再検証の回数を数える。
       const lookupSpy = mockPublicDns();
       replyAlways(() =>
         redirect('https://api.github.com/repos/owner/repo/releases/next'),
@@ -2126,10 +2145,12 @@ describe('git extension helpers', () => {
         'Too many redirects while fetching GitHub API data',
       );
       // The initial request plus MAX_API_REDIRECTS follow-ups.
+      // 最初のリクエストに加えて MAX_API_REDIRECTS 回の追従。
       expect(mockHttpsGet).toHaveBeenCalledTimes(6);
       expect(lookupSpy).toHaveBeenCalledTimes(6);
     });
 
+    // 【補足】Location の無いリダイレクトは失敗とし、応答の読み捨てとタイマー解除を行うこと。
     it('rejects GitHub API redirects without a location and clears the timeout', async () => {
       await withFakeTimers(async () => {
         const lookupSpy = mockPublicDns();
@@ -2140,11 +2161,13 @@ describe('git extension helpers', () => {
         );
         expect(resumeSpy).toHaveBeenCalled();
         // The single hop is resolved once against the network policy.
+        // 1 回だけのホップは、ネットワークポリシーに照らして 1 回解決される。
         expect(lookupSpy).toHaveBeenCalledTimes(1);
         expect(vi.getTimerCount()).toBe(0);
       });
     });
 
+    // 【補足】API の https → http への格下げリダイレクトは追わずに拒否すること。
     it('rejects GitHub API redirect scheme downgrades before following them', async () => {
       vi.stubEnv('GITHUB_TOKEN', 'secret-token');
       const lookupSpy = mockPublicDns();
@@ -2158,11 +2181,14 @@ describe('git extension helpers', () => {
 
       // The downgrade is rejected before any request to the http: URL, so
       // only the initial hop is resolved against the network policy.
+      // 格下げは http: の URL へリクエストする前に拒否されるので、
+      // ネットワークポリシーに照らして解決されるのは最初のホップだけである。
       expect(mockHttpsGet).toHaveBeenCalledTimes(1);
       expect(lookupSpy).toHaveBeenCalledTimes(1);
       expect(getOptions(0)?.headers).toMatchObject(tokenHeader);
     });
 
+    // 【補足】API のリダイレクト先が別ホストならトークンを外したヘッダーで要求し、同じホストなら付けたままにすること。
     it('does not forward the GitHub token to cross-host GitHub API redirects', async () => {
       const lookupSpy = await downloadViaApiRedirect(
         'https://objects.githubusercontent.com/metadata',
@@ -2173,6 +2199,9 @@ describe('git extension helpers', () => {
       // Every hop (initial API, redirected API, archive download) is
       // re-resolved against the network policy and carries the pinned lookup,
       // so a redirect can never escape to a freshly resolved blocked address.
+      // すべてのホップ（最初の API、リダイレクト後の API、アーカイブのダウンロード）はネットワークポリシーに
+      // 照らして再解決され、固定済みの lookup を持つ。そのためリダイレクトによって、新たに解決された
+      // 禁止アドレスへ抜け出すことは決してない。
       expect(lookupSpy).toHaveBeenCalledTimes(3);
       for (const call of mockHttpsGet.mock.calls) {
         const hopOptions = call[1] as GetOptions;
@@ -2189,9 +2218,11 @@ describe('git extension helpers', () => {
       expect(getOptions(1)?.headers).toMatchObject(tokenHeader);
       // Initial API hop + redirected hop + archive download, each
       // re-resolved against the network policy.
+      // 最初の API ホップ + リダイレクト後のホップ + アーカイブのダウンロード。それぞれネットワークポリシーに照らして再解決される。
       expect(lookupSpy).toHaveBeenCalledTimes(3);
     });
 
+    // 【補足】リリースのアーカイブに拡張機能のマニフェストが無ければ、その旨の分かりやすいエラーにすること。
     it('should explain when a release archive is missing an extension manifest', async () => {
       const invalidArchive = await createZipBuffer(tempDir, [
         { name: 'README.md', content: 'not an extension' },
@@ -2203,6 +2234,7 @@ describe('git extension helpers', () => {
       );
     });
 
+    // 【補足】アーカイブ URL からの正常なダウンロードと展開。
     it('should download and extract an archive URL', async () => {
       mockHttpsResponses(
         await zipManifest(tempDir, {
@@ -2218,6 +2250,7 @@ describe('git extension helpers', () => {
       );
     });
 
+    // 【補足】307 / 308 リダイレクトの相対パス（../download/...）を元 URL 基準で解決して追うこと。
     it.each([307, 308])(
       'should follow %i redirects with relative locations',
       async (statusCode) => {
@@ -2236,6 +2269,7 @@ describe('git extension helpers', () => {
       },
     );
 
+    // 【補足】Location が URL として不正でも同期的な例外にせず reject とし、応答は resume() で読み捨てること。
     it('should reject malformed redirect locations without throwing', async () => {
       const resumeSpy = replyDrained(redirect('https://[::1'));
 
@@ -2245,6 +2279,7 @@ describe('git extension helpers', () => {
       expect(resumeSpy).toHaveBeenCalled();
     });
 
+    // 【補足】200 以外の応答は本文を読み捨ててから（ソケット解放のため）失敗すること。
     it('should drain non-200 archive URL responses before rejecting', async () => {
       const resumeSpy = replyDrained(createResponse('missing', 404));
 
@@ -2254,6 +2289,8 @@ describe('git extension helpers', () => {
       expect(resumeSpy).toHaveBeenCalled();
     });
 
+    // 【補足】ソケットのアイドルタイムアウト（req.setTimeout に登録されたコールバック）が発火したら、
+    // リクエストを破棄してタイムアウトのエラーにすること。コールバックを捕まえて手動で呼び出している。
     it('should time out archive URL downloads', async () => {
       let timeoutCallback: (() => void) | undefined;
       const request = {
@@ -2275,6 +2312,8 @@ describe('git extension helpers', () => {
       expect(request.destroy).toHaveBeenCalled();
     });
 
+    // 【補足】'public' ポリシーで DNS 解決が期限（120 秒）内に終わらない場合、タイムアウトで失敗し
+    // https.get を一度も呼ばないこと。
     it('does not start an archive request when DNS outlives the deadline', async () => {
       await withFakeTimers(async () => {
         vi.spyOn(dns, 'lookup').mockImplementation(
@@ -2296,6 +2335,7 @@ describe('git extension helpers', () => {
       });
     });
 
+    // 【補足】ダウンロード中に呼び出し元が中断した場合、リクエストの 'error' ではなく中断理由で reject されること。
     it('preserves the caller abort reason for archive URL downloads', async () => {
       let errorHandler: ((error: Error) => void) | undefined;
       const request = {
@@ -2317,6 +2357,7 @@ describe('git extension helpers', () => {
       await expect(download).rejects.toBe(reason);
     });
 
+    // 【補足】受信量が上限（100 MiB）を超えたら応答を破棄して失敗すること。length だけ持つ偽のチャンクで再現している。
     it('should reject oversized archive URL downloads', async () => {
       let dataHandler: ((chunk: Buffer) => void) | undefined;
       const response = {
@@ -2343,6 +2384,7 @@ describe('git extension helpers', () => {
       expect(response.destroy).toHaveBeenCalled();
     });
 
+    // 【補足】任意のアーカイブ URL のダウンロードでは GITHUB_TOKEN を送らないこと（GitHub 以外へのトークン漏洩防止）。
     it('should not include the GitHub token for archive URL downloads', async () => {
       vi.stubEnv('GITHUB_TOKEN', 'secret-token');
       mockHttpsResponses(
@@ -2357,6 +2399,8 @@ describe('git extension helpers', () => {
       expect(getOptions(0)?.headers).toEqual({ 'User-agent': 'gemini-cli' });
     });
 
+    // 【補足】github.com のアセット URL にはトークンを付けるが、別ホスト（objects.githubusercontent.com）への
+    // リダイレクト先には付けないこと。
     it('should not forward the GitHub token to cross-host redirects', async () => {
       vi.stubEnv('GITHUB_TOKEN', 'secret-token');
       const archive = await zipManifest(tempDir, {
@@ -2375,6 +2419,8 @@ describe('git extension helpers', () => {
       expect(getOptions(2)?.headers).toEqual({ 'User-agent': 'gemini-cli' });
     });
 
+    // 【補足】同じホストでも https → http への格下げリダイレクトは、http へリクエストする前に拒否すること
+    // （平文でトークンを送らない）。
     it('should reject same-host scheme downgrade redirects before sending a token', async () => {
       vi.stubEnv('GITHUB_TOKEN', 'secret-token');
       replyEach(
@@ -2392,6 +2438,7 @@ describe('git extension helpers', () => {
       expect(getOptions(1)?.headers).toMatchObject(tokenHeader);
     });
 
+    // 【補足】ダウンロードのリダイレクトループは上限で打ち切ること。
     it('should stop following redirect loops', async () => {
       replyAlways(() => redirect(exampleZip));
 
@@ -2400,6 +2447,7 @@ describe('git extension helpers', () => {
       );
     });
 
+    // 【補足】Location の無いリダイレクトは失敗とし、応答の読み捨てとタイマーの解除を行うこと。
     it('should reject redirects without a location and clear the timeout', async () => {
       await withFakeTimers(async () => {
         const resumeSpy = replyDrained(redirect());
@@ -2412,6 +2460,7 @@ describe('git extension helpers', () => {
       });
     });
 
+    // 【補足】受信中にストリームがエラーになったら、URL と原因を含むメッセージで失敗すること。
     it('should reject when an archive URL response stream errors', async () => {
       replyOnce(
         streamingResponse(function () {
@@ -2424,6 +2473,7 @@ describe('git extension helpers', () => {
       );
     });
 
+    // 【補足】アーカイブとして壊れている（ZIP でない）場合は、有効な形式を案内するエラーにすること。
     it('should explain when an archive URL cannot be extracted', async () => {
       mockHttpsResponses(Buffer.from('not a zip'));
 
@@ -2434,6 +2484,7 @@ describe('git extension helpers', () => {
 
     // A `buildDir` (removed afterwards) keeps createZipBuffer's scratch zip
     // out of the extraction root.
+    // `buildDir`（後で削除される）を使うと、createZipBuffer の作業用 ZIP が展開先のルートに置かれずに済む。
     async function stageZip(
       file: string,
       entries: ZipEntry[],
@@ -2448,11 +2499,16 @@ describe('git extension helpers', () => {
       return archivePath;
     }
 
+    // 【補足】dir 配下に qwen-extension.json を置く ZIP エントリを作る。
     const manifestEntry = (name: string, dir = ''): ZipEntry => ({
       name: `${dir}${EXTENSIONS_CONFIG_FILENAME}`,
       content: JSON.stringify({ name, version: '1.0.0' }),
     });
 
+    // 【補足】以下は extractArchiveFile() の「平坦化（flatten）」規則の検証。
+    // 平坦化とは、アーカイブが 1 つのディレクトリで包まれていて、その中にマニフェストがある場合に、
+    // 中身を展開先の直下へ移す処理（GitHub のソースアーカイブ等は `repo-xxx/` で包まれているため）。
+    // まずマニフェストが無いアーカイブはエラーになることを確認する。
     it('should explain when a local archive is missing an extension manifest', async () => {
       const invalidArchivePath = await stageZip('invalid.zip', [
         { name: 'README.md', content: 'not an extension' },
@@ -2463,6 +2519,7 @@ describe('git extension helpers', () => {
       ).rejects.toThrow(MISSING_MANIFEST);
     });
 
+    // 【補足】tar.gz で包まれた拡張機能ディレクトリが平坦化されること。
     it('should extract and flatten a tar.gz archive with a wrapped extension directory', async () => {
       const archivePath = path.join(tempDir, 'wrapped-extension.tar.gz');
       const sourceRoot = path.join(tempDir, 'tar-source');
@@ -2482,6 +2539,7 @@ describe('git extension helpers', () => {
       );
     });
 
+    // 【補足】Qoder プラグイン・Agent Plugin のマニフェストも「対応マニフェスト」として平坦化の判定に使われること。
     it('should extract and flatten a wrapped Qoder plugin archive', async () => {
       const archivePath = await stageZip('wrapped-qoder-plugin.zip', [
         {
@@ -2521,6 +2579,8 @@ describe('git extension helpers', () => {
       );
     });
 
+    // 【補足】アーカイブファイル自体が展開先ディレクトリ内にあっても（ダウンロード直後の状態）、
+    // それを「トップレベルのエントリ」と誤認せずに平坦化し、アーカイブファイルは残っていること。
     it('should flatten wrapped archives when the archive file is in the destination', async () => {
       const archivePath = await stageZip(
         'downloaded-extension.zip',
@@ -2540,6 +2600,7 @@ describe('git extension helpers', () => {
       await expect(fs.stat(archivePath)).resolves.toBeDefined();
     });
 
+    // 【補足】ルート直下に既にマニフェストがあれば平坦化しない（包みディレクトリの方はそのまま残る）。
     it('should not flatten when the archive root already has a manifest', async () => {
       const archivePath = await stageZip('root-and-wrapper.zip', [
         manifestEntry('root-extension'),
@@ -2556,6 +2617,8 @@ describe('git extension helpers', () => {
       ).resolves.toContain('wrapped-extension');
     });
 
+    // 【補足】包みディレクトリの中身とルートのファイル名が衝突する場合は、上書きせずにエラーとし、
+    // 既存ファイルの内容が保たれていることを確認する。
     it('should reject flattening when wrapper contents collide with root files', async () => {
       const archivePath = await stageZip(
         'colliding-wrapper.zip',
@@ -2576,6 +2639,7 @@ describe('git extension helpers', () => {
       ).resolves.toContain('wrapped-extension');
     });
 
+    // 【補足】トップレベルに複数のエントリがある場合は平坦化せず、ルートにマニフェストが無いのでエラーになる。
     it('should not flatten archives with multiple top-level entries', async () => {
       const archivePath = await stageZip('multiple-entries.zip', [
         manifestEntry('wrapped-extension', 'wrapped/'),
@@ -2591,6 +2655,7 @@ describe('git extension helpers', () => {
       ).resolves.toContain('wrapped-extension');
     });
 
+    // 【補足】トップレベルがファイルだけ（ディレクトリで包まれていない）なら平坦化不要でそのまま使える。
     it('should not flatten archives without a top-level directory', async () => {
       const archivePath = await stageZip('files-only.zip', [
         manifestEntry('files-only-extension'),
@@ -2604,6 +2669,7 @@ describe('git extension helpers', () => {
       );
     });
 
+    // 【補足】包みディレクトリにも対応マニフェストが無ければ平坦化せず、エラーにする。
     it('should not flatten a top-level directory without a supported manifest', async () => {
       const archivePath = await stageZip('unsupported-wrapper.zip', [
         { name: 'wrapped/README.md', content: 'not an extension' },
@@ -2617,6 +2683,8 @@ describe('git extension helpers', () => {
       );
     });
 
+    // 【補足】isSupportedArchivePath / isSupportedArchiveUrl: 対応拡張子は .zip と .tar.gz のみ（.tgz は対象外）、
+    // URL は https のみ対応、クエリ文字列があっても拡張子を判定でき、git@ 形式は対象外。
     it('should identify supported archive paths and URLs', () => {
       expect(isSupportedArchivePath('/tmp/extension.zip')).toBe(true);
       expect(isSupportedArchivePath('/tmp/extension.tar.gz')).toBe(true);
@@ -2629,6 +2697,7 @@ describe('git extension helpers', () => {
         isSupportedArchiveUrl('https://example.com/extension.tar.gz'),
       ).toBe(true);
       // A query string must not hide the archive extension.
+      // クエリ文字列でアーカイブの拡張子が隠れてはならない。
       expect(
         isSupportedArchiveUrl('https://example.com/extension.zip?token=1'),
       ).toBe(true);
@@ -2637,6 +2706,8 @@ describe('git extension helpers', () => {
       );
     });
 
+    // 【補足】isArchiveShapedUrl: スキームを問わず（http や大文字も含む）パスがアーカイブ拡張子で終わるかを判定する。
+    // marketplace.ts の parseInstallSource() が http のアーカイブ URL を拒否する判定に使う。
     it('should classify archive-shaped URLs regardless of scheme', () => {
       expect(isArchiveShapedUrl('http://example.com/extension.zip')).toBe(true);
       expect(isArchiveShapedUrl('https://example.com/extension.tar.gz')).toBe(
@@ -2644,6 +2715,7 @@ describe('git extension helpers', () => {
       );
       expect(isArchiveShapedUrl('HTTP://example.com/ext.zip#frag')).toBe(true);
       // A query string must not hide the archive extension.
+      // クエリ文字列でアーカイブの拡張子が隠れてはならない。
       expect(isArchiveShapedUrl('http://example.com/ext.zip?token=1')).toBe(
         true,
       );
@@ -2652,10 +2724,13 @@ describe('git extension helpers', () => {
       );
       expect(isArchiveShapedUrl('http://example.com/repo')).toBe(false);
       // Unparseable URLs classify as false, never throw.
+      // 解析できない URL は false と分類され、決して例外を投げない。
       expect(isArchiveShapedUrl('http://exa mple.com/plugin.zip')).toBe(false);
     });
   });
 
+  // 【補足】findReleaseAsset(): GitHub Release のアセット一覧から、実行環境（os.platform / os.arch のモック値）に
+  // 合うものを選ぶ規則の検証。優先順位: 「platform.arch」一致 > platform のみ一致 > 汎用アセットが 1 つだけならそれ。
   describe('findReleaseAsset', () => {
     const assets = [
       { name: 'darwin.arm64.extension.tar.gz', browser_download_url: 'url1' },
@@ -2666,6 +2741,7 @@ describe('git extension helpers', () => {
     ];
 
     // Expects `list[index]` (or undefined) on the given platform and arch.
+    // 指定した platform と arch で、`list[index]`（または undefined）が選ばれることを期待する。
     function expectAsset(
       platform: string,
       arch: string,
@@ -2696,6 +2772,7 @@ describe('git extension helpers', () => {
         0,
       ));
 
+    // 【補足】汎用アセットが複数あるとどれを選ぶべきか決められないので undefined を返す。
     it('should return undefined if multiple generic assets exist', () =>
       expectAsset('darwin', 'arm64', [
         { name: 'extension-1.tar.gz', browser_download_url: 'url1' },
@@ -2703,6 +2780,9 @@ describe('git extension helpers', () => {
       ]));
   });
 
+  // 【補足】parseGitHubRepoForReleases(): GitHub の URL / `owner/repo` 短縮形から owner と repo を取り出す処理の検証。
+  // 末尾の .git だけを除去し、名前の途中の .git（GitHub Pages の owner.github.io 等）は残す。
+  // SSH 形式・GitHub 以外・パスが多すぎる場合は、案内付きのエラーにする。
   describe('parseGitHubRepoForReleases', () => {
     function expectParsed(source: string, expectedRepo = 'repo'): void {
       const { owner, repo } = parseGitHubRepoForReleases(source);
@@ -2743,6 +2823,7 @@ describe('git extension helpers', () => {
     it('should fail on a non-GitHub URL', () =>
       expectInvalid('https://example.com/owner/repo.git'));
 
+    // 【補足】エラーメッセージに含まれる URL の認証情報が伏せ字になること。
     it('should redact URL credentials in invalid source errors', async () => {
       const error = await caught(() =>
         parseGitHubRepoForReleases(
@@ -2769,9 +2850,14 @@ describe('git extension helpers', () => {
       expectInvalid('https://github.com/owner/repo/extra'));
   });
 
+  // 【補足】extractFile(): .tar.gz / .zip を展開先ディレクトリに安全に展開する処理の検証。
+  // 実際に大きなアーカイブを作り、展開途中での中断、シンボリックリンク（外へ出るもの・既存リンク経由の書き込み）の拒否、
+  // 許可オプション allowContainedSymlinks 指定時の「展開先内に収まるリンク」の扱いを確認する。
   describe('extractFile', () => {
     let tempDir: string;
 
+    // 【補足】ファイルサイズを返す（まだ存在しなければ 0）。`(error as NodeJS.ErrnoException).code` は
+    // Node.js のシステムエラーが持つエラーコード（ENOENT = ファイルが存在しない）を参照するための型アサーション。
     async function getFileSize(filePath: string): Promise<number> {
       try {
         return (await fs.stat(filePath)).size;
@@ -2786,6 +2872,12 @@ describe('git extension helpers', () => {
       // iteration count: 1_000 sub-millisecond setImmediate turns could elapse
       // while tar I/O lags on a contended runner, the source of the "Timed out
       // waiting for extracted data" flake.
+      //
+      // 日本語
+      // 反復回数ではなく実時間の予算（約 10 秒。テストの上限 15 秒未満）でポーリングする:
+      // 負荷の高いランナーで tar の I/O が遅れている間に、1 ミリ秒未満の setImmediate を 1,000 回
+      // 回し切ってしまうことがあり、それが「Timed out waiting for extracted data」という不安定な失敗（flake）の原因だった。
+      // 【補足】5 ms 間隔 × 2,000 回 ≒ 10 秒。展開先のファイルにデータが書かれ始めるまで待つ。
       for (let attempt = 0; attempt < 2_000; attempt += 1) {
         if ((await getFileSize(filePath)) > 0) return;
         await new Promise((resolve) => setTimeout(resolve, 5));
@@ -2793,6 +2885,7 @@ describe('git extension helpers', () => {
       throw new Error(`Timed out waiting for extracted data at ${filePath}`);
     }
 
+    // 【補足】ファイルサイズが 3 回連続で変化しなくなるまで待ち、そのサイズを返す（中断後に書き込みが止まったことの確認用）。
     async function waitForStableFileSize(filePath: string): Promise<number> {
       let previousSize = -1;
       let stableChecks = 0;
@@ -2825,12 +2918,17 @@ describe('git extension helpers', () => {
       return inTemp(name);
     }
 
+    // 【補足】展開先の内側に収まるシンボリックリンクだけを許可するオプション付きで展開する
+    // （古い Git の代替経路 downloadPublicGitHubArchiveFallback() が使うモード）。
     const extractAllowingLinks = (archivePath: string, dest: string) =>
       extractFile(archivePath, dest, undefined, {
         allowContainedSymlinks: true,
       });
 
     // Aborts once extraction has written data; the file must stay partial.
+    // 展開でデータが書き込まれ始めたら中断する。ファイルは途中までの状態のままでなければならない。
+    // 【補足】手順: 1) 展開を開始 2) 出力ファイルにデータが現れるまで待つ（待ちに失敗したら中断して再 throw）
+    // 3) 中断 4) 中断理由で reject されること、サイズが安定した後も完全なサイズ未満であること（途中で本当に止まったこと）を確認。
     async function expectCancelledMidway(
       archivePath: string,
       extractionDest: string,
@@ -2859,6 +2957,7 @@ describe('git extension helpers', () => {
       );
     }
 
+    // 【補足】CLAUDE.md と、それを指す相対シンボリックリンク AGENTS.md を含む tar.gz を作る（展開先内に収まるリンクの例）。
     async function tarAgentsSymlink(
       stageName: string,
       archiveName: string,
@@ -2872,6 +2971,7 @@ describe('git extension helpers', () => {
       return archivePath;
     }
 
+    // 【補足】.tar.gz の基本的な展開。
     it('should extract a .tar.gz file', async () => {
       const archivePath = inTemp('test.tar.gz');
       const extractionDest = await makeDest();
@@ -2885,6 +2985,8 @@ describe('git extension helpers', () => {
       ).toBe('hello tar');
     });
 
+    // 【補足】展開前のリンク検査（assertTarArchiveLinksAreSafe）中でも、中断すれば中断理由で reject されること。
+    // setImmediate で検査開始直後に中断している。
     it('should cancel while scanning a tar archive', async () => {
       const archivePath = inTemp('scan-cancel.tar.gz');
       await fs.writeFile(inTemp('large.bin'), randomBytes(16 * 1024 * 1024));
@@ -2897,6 +2999,7 @@ describe('git extension helpers', () => {
       await expect(scan).rejects.toBe(abortReason);
     });
 
+    // 【補足】32 MiB のランダムデータ（圧縮が効かず展開に時間がかかる）を含む tar.gz の展開を途中で中断できること。
     it('should cancel while extracting a tar archive', async () => {
       const archivePath = inTemp('extract-cancel.tar.gz');
       const content = randomBytes(32 * 1024 * 1024);
@@ -2912,6 +3015,7 @@ describe('git extension helpers', () => {
       );
     });
 
+    // 【補足】既定では tar 内のシンボリックリンクを拒否し、展開先にリンクが作られていないこと。
     it.skipIf(process.platform === 'win32')(
       'should reject symlink entries in tar archives',
       async () => {
@@ -2931,6 +3035,7 @@ describe('git extension helpers', () => {
       },
     );
 
+    // 【補足】.zip の基本的な展開。
     it('should extract a .zip file', async () => {
       const archivePath = inTemp('test.zip');
       const extractionDest = await makeDest();
@@ -2947,6 +3052,7 @@ describe('git extension helpers', () => {
       ).toBe('hello zip');
     });
 
+    // 【補足】64 MiB の ZIP の展開も途中で中断できること。
     it('should cancel while extracting a zip archive', async () => {
       const archivePath = inTemp('extract-cancel.zip');
       const content = Buffer.alloc(64 * 1024 * 1024, 0x61);
@@ -2963,6 +3069,7 @@ describe('git extension helpers', () => {
       );
     });
 
+    // 【補足】ZIP 内のシンボリックリンクのエントリも拒否すること。
     it('should reject symlink entries in zip archives', async () => {
       const archivePath = inTemp('symlink.zip');
       const extractionDest = await makeDest();
@@ -2978,6 +3085,8 @@ describe('git extension helpers', () => {
       ).rejects.toThrow();
     });
 
+    // 【補足】展開先に既に存在するシンボリックリンク（escape → 外部ディレクトリ）を経由して書き込もうとする
+    // ZIP エントリ（escape/file.txt）を拒否し、外部にファイルが作られないこと（リンク経由の書き込み攻撃の防止）。
     it.skipIf(process.platform === 'win32')(
       'should reject zip extraction through an existing symlink',
       async () => {
@@ -3001,6 +3110,9 @@ describe('git extension helpers', () => {
     // Issue #9724: the older-Git fallback installs public repositories that
     // carry in-repo symlinks. Containment is asserted here through the real
     // extraction path, not inferred from the tar library's own behaviour.
+    // Issue #9724: 古い Git 向けの代替経路は、リポジトリ内にシンボリックリンクを持つ公開リポジトリをインストールする。
+    // 封じ込め（リンクが展開先内に収まること）は、tar ライブラリ自体の挙動から推測するのではなく、
+    // 実際の展開経路を通してここで検証する。
     it.skipIf(process.platform === 'win32')(
       'extracts a tar.gz carrying a contained symlink when allowed',
       async () => {
@@ -3020,6 +3132,7 @@ describe('git extension helpers', () => {
       },
     );
 
+    // 【補足】展開先の同名パスに既にディレクトリがありリンクを作れない場合は、黙って飛ばさずに失敗すること。
     it.skipIf(process.platform === 'win32')(
       'fails when a contained symlink cannot be extracted',
       async () => {
@@ -3042,6 +3155,7 @@ describe('git extension helpers', () => {
       },
     );
 
+    // 【補足】リンク許可モードでも、展開先の外を指すリンクは拒否し、展開先には何も書かず、外部のファイル（canary）も無傷であること。
     it.skipIf(process.platform === 'win32')(
       'refuses a tar.gz whose symlink escapes the destination, writing nothing',
       async () => {
@@ -3058,6 +3172,7 @@ describe('git extension helpers', () => {
         ).rejects.toThrow('unsupported link entry');
         // The escaping link is refused before extraction begins, so the
         // destination stays empty and the file outside it is untouched.
+        // 外へ出るリンクは展開開始前に拒否されるので、展開先は空のままで、その外のファイルも無傷である。
         expect(await fs.readdir(extractionDest)).toEqual([]);
         expect(
           await fs.readFile(path.join(outsideDir, 'canary.txt'), 'utf8'),
@@ -3065,6 +3180,8 @@ describe('git extension helpers', () => {
       },
     );
 
+    // 【補足】先に作られたシンボリックリンク（alias → target）の「下」に書き込む後続エントリ（alias/child）があれば、
+    // リンクを辿った書き込みになりうるため、展開開始前に拒否して何も書かないこと。
     it.skipIf(process.platform === 'win32')(
       'rejects a later entry beneath an earlier symlink before extraction',
       async () => {
@@ -3088,6 +3205,7 @@ describe('git extension helpers', () => {
       },
     );
 
+    // 【補足】.zip / .tar.gz 以外の拡張子は展開を拒否すること。
     it('should throw an error for unsupported file types', async () => {
       const unsupportedFilePath = inTemp('test.txt');
       await fs.writeFile(unsupportedFilePath, 'some content');

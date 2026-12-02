@@ -57,7 +57,7 @@ export type Direction =
 // 日本語
 // 行内で単語単位のカーソル移動を扱う補助関数
 export const isWordCharStrict = (char: string): boolean =>
-  /[\w\p{L}\p{N}]/u.test(char); // Matches a single character that is any Unicode letter, any Unicode number, or an underscore（Unicode の字母、Unicode の数、アンダースコアのいずれか1文字に一致します。）
+  /[\w\p{L}\p{N}]/u.test(char); // Matches a single character that is any Unicode letter, any Unicode number, or an underscore（Unicode の文字（Letter）、Unicode の数字（Number）、アンダースコアのいずれか 1 文字に一致する）
 
 export const isWhitespace = (char: string): boolean => /\s/.test(char);
 
@@ -1444,7 +1444,7 @@ function calculateLayout(
 // 事前に計算済みのレイアウトをもとに、表示上のカーソル位置を求める。
 // 軽量な処理である。
 // 【補足】論理カーソル [行, 列] → 表示カーソル [表示行, 表示列] の変換。useTextBuffer() の
-// visualCursor（描画用）と、reducer の上下移動（move up/down）で使われる。
+// visualCursor（描画用）と、reducer の 'move' の表示行基準の移動（left/right/up/down/home/end）で使われる。
 function calculateVisualCursorFromLayout(
   layout: VisualLayout,
   logicalCursor: [number, number],
@@ -2216,7 +2216,8 @@ function textBufferReducerLogic(
       }
     }
 
-    // 【補足】カーソル位置を直接設定する（マウスクリック等）。範囲チェックはしないので呼び出し側の責任。
+    // 【補足】カーソル位置を直接設定する。範囲チェックはしないので呼び出し側の責任。
+    // packages/cli 内には現状これを dispatch する箇所はない（マウスクリック等は 'move_to_offset' を使う）。
     case 'set_cursor': {
       return {
         ...state,

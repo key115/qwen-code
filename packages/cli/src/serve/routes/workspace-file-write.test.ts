@@ -4,6 +4,20 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: ./workspace-file-write.ts が登録する書き込み系ルート
+// （POST /file/write, /file/edit, /file/upload, /workspaces/:workspace/file/delete）の結合テスト。
+// createServeApp()（../server.ts）で実アプリを組み立て、supertest（一部は node:http で実ソケット）から
+// リクエストを送り、一時ディレクトリ上の実ファイルの結果を確認する。
+// 主な検証観点:
+//   1. 認可: トークン無しはループバックの信頼済みリスナーだけ許可、未信頼ワークスペースは 403
+//   2. 楽観的排他（expectedHash）、create モードの非上書き、シンボリックリンク経由の書き込み防止
+//   3. アップロード: Content-Type/サイズ（50MiB）検査、同名時の自動採番 `name (n).ext`、ファイル名の
+//      255 バイト上限、ディレクトリ深さ上限、怪しいパターンの拒否、圧縮ボディの拒否
+//   4. 同時アップロード数ゲート（MAX_CONCURRENT_UPLOADS = 4）の枠が、切断・パーサー拒否などあらゆる
+//      経路で確実に解放されること（リークすると daemon 再起動まで 429 が続くため）
+// テスト中の `vi`（vi.waitFor 等）は import していないが、vitest の globals: true 設定
+// （packages/cli/vitest.config.ts）によりグローバルとして使える。
+
 import { createHash, randomBytes } from 'node:crypto';
 import { promises as fsp } from 'node:fs';
 import * as http from 'node:http';
@@ -37,6 +51,14 @@ interface Harness {
   app: ReturnType<typeof createServeApp>;
 }
 
+// 【補足】テストハーネスの生成: 一時ディレクトリの下にワークスペースを作り、それにバインドした
+// WorkspaceFileSystemFactory と createServeApp() のアプリを返す。オプション:
+//   - trusted: ワークスペースの信頼状態（既定 true）
+//   - token: Bearer トークン（指定すると変更系ルートにトークンが必要になる）
+//   - hostname: サーバーのバインド先。ループバック以外にすると「トークン無しの信頼済み
+//     ループバック」扱いにならない
+//   - generationGuard: ランタイム世代が閉じたことを模擬するガード
+//   - workspaceName: ワークスペースのディレクトリ名（特殊な名前のテスト用）
 async function makeHarness(opts?: {
   trusted?: boolean;
   token?: string;
@@ -90,6 +112,15 @@ function rawHash(data: string | Buffer): `sha256:${string}` {
  * Content-Length header. The admission pre-check cannot see the size, so the
  * request reaches the concurrency gate and the raw parser — pinning their
  * order and the pre-handler slot release on parser rejection.
+ *
+ * 日本語
+ * `totalBytes` バイトをチャンク転送エンコーディング（chunked transfer encoding）、つまり
+ * Content-Length ヘッダー無しでアップロードする。受付時の事前チェック（admission pre-check）は
+ * サイズを知ることができないので、リクエストは同時実行ゲートと raw パーサーまで到達する —
+ * これにより両者の順序と、パーサーが拒否したときのハンドラー前（pre-handler）での枠解放を固定する。
+ * 【補足】supertest ではチャンク送信を制御しにくいため、アプリを実ポートで listen させ、node:http で
+ * 4MiB ずつ書き込む。書き込みバッファが一杯（write() が false）なら 'drain' を待つ（背圧制御）。
+ * 戻り値は HTTP ステータスと応答ボディ文字列。
  */
 async function sendChunkedUpload(
   app: ReturnType<typeof createServeApp>,
@@ -128,6 +159,8 @@ async function sendChunkedUpload(
             res.on('end', () => settle(res.statusCode ?? 0, body));
             // The server rejects before draining the body; the socket can
             // be cut before the response stream reports `end`.
+            // （サーバーはボディを読み切る前に拒否するので、応答ストリームが `end` を報告する前に
+            // ソケットが切られることがある。そのため 'close' でも決着させる。）
             res.on('close', () => settle(res.statusCode ?? 0, body));
           },
         );
@@ -135,6 +168,9 @@ async function sendChunkedUpload(
         // Settle even when the socket dies before any response: otherwise
         // the promise never resolves and the test hangs into the suite
         // timeout instead of failing fast on the status assertion.
+        // （サーバーは拒否した後、ボディ送信の途中で接続を破棄することがある。応答が来る前にソケットが
+        // 死んだ場合でも決着させる: そうしないと Promise が永遠に解決せず、ステータスのアサーションで
+        // 即座に失敗する代わりに、スイートのタイムアウトまでテストがハングしてしまう。）
         req.on('error', () => settle(0, ''));
         const chunk = Buffer.alloc(4 * 1024 * 1024, 1);
         let remaining = totalBytes;
@@ -161,6 +197,8 @@ async function sendChunkedUpload(
   }
 }
 
+// 【補足】POST /file/write（テキストファイルの新規作成 create / 置換 replace）の検証。
+// 既定のハーネスはトークン 'secret' 付き。
 describe('POST /file/write', () => {
   let h: Harness;
   beforeEach(async () => {
@@ -168,6 +206,8 @@ describe('POST /file/write', () => {
   });
   afterEach(async () => teardown(h));
 
+  // 【補足】トークン未設定でループバック（127.0.0.1）にバインドした信頼済みプライマリリスナーなら、
+  // トークン無しでも書き込める（ローカル開発用の利便性）。
   it('writes through the trusted-loopback primary listener without a token', async () => {
     await teardown(h);
     h = await makeHarness();
@@ -187,6 +227,8 @@ describe('POST /file/write', () => {
     );
   });
 
+  // 【補足】ループバック以外（192.0.2.1 はドキュメント用 IP）にバインドしてトークンも無い構成では、
+  // 書き込み前に 401 token_required で拒否し、ファイルが作られないこと。
   it('denies a non-trusted tokenless embed before writing', async () => {
     await teardown(h);
     h = await makeHarness({ hostname: '192.0.2.1' });
@@ -223,6 +265,8 @@ describe('POST /file/write', () => {
     );
   });
 
+  // 【補足】書き込み境界でランタイム世代が閉じていた（workspace_generation_closed）場合、
+  // 再試行可能な 503 + Retry-After: 1（workspace_runtime_unavailable）に変換されること。
   it('maps a generation closed at the write boundary to retryable unavailable', async () => {
     await teardown(h);
     h = await makeHarness({
@@ -261,6 +305,8 @@ describe('POST /file/write', () => {
     );
   });
 
+  // 【補足】replace モードは楽観的排他制御: クライアントが読んだときのハッシュ（expectedHash）と
+  // 現在の内容のハッシュが一致するときだけ置換し、不一致なら 409 hash_mismatch（他者の変更を潰さない）。
   it('replaces only when expectedHash matches', async () => {
     const target = path.join(h.workspace, 'r.txt');
     await fsp.writeFile(target, 'old');
@@ -292,6 +338,8 @@ describe('POST /file/write', () => {
     expect(await fsp.readFile(target, 'utf-8')).toBe('new');
   });
 
+  // 【補足】create モードでは、パスがシンボリックリンクなら（リンク先の有無にかかわらず）
+  // symlink_escape で拒否し、リンク自体もリンク先も変更しないこと。
   it.each([false, true])(
     'refuses create through a symlink when its target exists=%s',
     async (targetExists) => {
@@ -316,6 +364,8 @@ describe('POST /file/write', () => {
     },
   );
 
+  // 【補足】一方 replace モードでは、ワークスペース内を指す既存のシンボリックリンクを解決して
+  // リンク先（original.txt）を更新し、レスポンスの path も解決後のパスになる。リンクは残る。
   it('retains replace-mode resolution through an existing in-workspace symlink', async () => {
     const target = path.join(h.workspace, 'original.txt');
     const alias = path.join(h.workspace, 'alias.txt');
@@ -337,6 +387,8 @@ describe('POST /file/write', () => {
     expect((await fsp.lstat(alias)).isSymbolicLink()).toBe(true);
   });
 
+  // 【補足】ファイル名として不正な生のパス（ルート自身・末尾スラッシュ・NUL 文字・怪しいドット列）を
+  // 400 で拒否し、ディレクトリなども作らないこと。%j は値を JSON 形式でテスト名に埋め込む書式。
   it.each(['.', 'folder/', 'name\0', 'bad.../file.txt'])(
     'rejects raw invalid create path %j',
     async (input) => {
@@ -352,6 +404,7 @@ describe('POST /file/write', () => {
     },
   );
 
+  // 【補足】replace モードなのに expectedHash が無いボディは不正として 400 parse_error。
   it('returns parse_error for malformed bodies', async () => {
     const res = await request(h.app)
       .post('/file/write')
@@ -362,6 +415,8 @@ describe('POST /file/write', () => {
     expect(res.body.errorKind).toBe('parse_error');
   });
 
+  // 【補足】X-Qwen-Client-Id ヘッダーで未登録のクライアント ID を名乗った場合は 400 invalid_client_id
+  // （監査イベントの発信元を偽れないようにするため【推測】）。
   it('rejects unknown supplied client ids', async () => {
     const res = await request(h.app)
       .post('/file/write')
@@ -386,6 +441,9 @@ describe('POST /file/write', () => {
   });
 });
 
+// 【補足】POST /file/edit（oldText を newText に 1 箇所置換する編集）の検証。expectedHash 必須。
+// oldText が見つからない／複数一致する場合は 422 の型付きエラー、ワークスペース外を指す
+// シンボリックリンクは解決後に symlink_escape で拒否し、外部ファイルを変更しない。
 describe('POST /file/edit', () => {
   let h: Harness;
   beforeEach(async () => {
@@ -465,6 +523,9 @@ describe('POST /file/edit', () => {
   });
 });
 
+// 【補足】POST /file/upload（バイナリアップロード、本文は application/octet-stream、パスはクエリ）の検証。
+// 同名ファイルがあれば上書きせずに `name (n).ext` へ自動採番する点、サイズ・名前・パスの各種上限、
+// 受付（admission）→ 同時実行ゲート → ボディのバッファリング、という処理順序を確認する。
 describe('POST /file/upload', () => {
   let h: Harness;
   beforeEach(async () => {
@@ -472,6 +533,7 @@ describe('POST /file/upload', () => {
   });
   afterEach(async () => teardown(h));
 
+  // 【補足】認証・Content-Type 設定済みのアップロード要求を作るヘルパー（.send() で本文を付けて送る）。
   const upload = (pathParam: string) =>
     request(h.app)
       .post('/file/upload')
@@ -508,6 +570,7 @@ describe('POST /file/upload', () => {
       hash: rawHash(Buffer.alloc(0)),
     });
     // The empty file must actually materialize on disk.
+    // （空ファイルが実際にディスク上に作られていなければならない。）
     await expect(
       fsp.readFile(path.join(h.workspace, 'empty.bin')),
     ).resolves.toEqual(Buffer.alloc(0));
@@ -557,6 +620,8 @@ describe('POST /file/upload', () => {
     // Declare a Content-Length above the cap while sending a tiny body. The
     // admission gate rejects on the header alone, before buffering, so no
     // 50 MiB transfer (and no client EPIPE) is needed to exercise the path.
+    // （上限を超える Content-Length を宣言しつつ、本文はごく小さく送る。受付ゲートはバッファリング前に
+    // ヘッダーだけで拒否するので、この経路を通すのに 50 MiB の転送（やクライアント側の EPIPE）は不要。）
     const res = await request(h.app)
       .post('/file/upload')
       .set('Host', loopbackHost())
@@ -571,12 +636,15 @@ describe('POST /file/upload', () => {
       status: 413,
       maxBytes: 50 * 1024 * 1024,
     });
+    // 【補足】エラーメッセージに別の上限値（'10 MB'）が混入していないこと【推測: 旧上限の文言の名残の検出】。
     expect(res.body.error).not.toContain('10 MB');
     await expect(
       fsp.stat(path.join(h.workspace, 'big.bin')),
     ).rejects.toMatchObject({ code: 'ENOENT' });
   });
 
+  // 【補足】ドットファイルは名前全体を語幹として扱い、`.env` → `.env (1)` と採番する
+  // （`(1).env` のように拡張子扱いしない）。元ファイルは変更されない。
   it('numbers dotfiles as whole names (.env -> .env (1))', async () => {
     await fsp.writeFile(path.join(h.workspace, '.env'), 'orig');
     const res = await upload('.env').send(Buffer.from('new'));
@@ -616,12 +684,15 @@ describe('POST /file/upload', () => {
     expect(first.status).toBe(201);
     expect(second.status).toBe(201);
     // The no-clobber create guarantees the two uploads never share a path.
+    // （既存を上書きしない（no-clobber）作成により、2 つのアップロードが同じパスになることは無い。）
     expect(first.body.path).not.toBe(second.body.path);
     expect(new Set([first.body.path, second.body.path])).toEqual(
       new Set(['race.bin', 'race (1).bin']),
     );
     // Each response path holds exactly one of the two bodies — a
     // misrouted write (same bytes twice, or an empty file) fails here.
+    // （各レスポンスのパスには 2 つの本文のどちらか一方がちょうど入っている — 書き込み先の取り違え
+    // （同じ内容が 2 回、または空ファイル）があればここで失敗する。）
     const contents = new Set(
       await Promise.all(
         [first.body.path, second.body.path].map((p) =>
@@ -639,6 +710,8 @@ describe('POST /file/upload', () => {
     expect(res.body.path).toBe('data (1)');
   });
 
+  // 【補足】要求名がシンボリックリンク（ワークスペース内を指すもの・リンク先が無いもの）でも、
+  // リンク経由で書き込まず「使用中の名前」として採番して別名で作成する。
   it('numbers instead of writing through an in-workspace symlink', async () => {
     await fsp.writeFile(path.join(h.workspace, 'real.bin'), 'orig');
     await fsp.symlink(
@@ -649,6 +722,7 @@ describe('POST /file/upload', () => {
     expect(res.status).toBe(201);
     expect(res.body.path).toBe('link (1).bin');
     // The symlink target is untouched and no file was written through it.
+    // （リンク先は変更されておらず、リンク経由で書き込まれたファイルも無い。）
     expect(
       await fsp.readFile(path.join(h.workspace, 'real.bin'), 'utf-8'),
     ).toBe('orig');
@@ -663,6 +737,7 @@ describe('POST /file/upload', () => {
     expect(res.status).toBe(201);
     expect(res.body.path).toBe('link (1).bin');
     // The dangling symlink is untouched and its target was not created.
+    // （リンク切れのシンボリックリンクはそのままで、そのリンク先も作成されていない。）
     expect(await fsp.readlink(path.join(h.workspace, 'link.bin'))).toBe(
       path.join(h.workspace, 'fresh.bin'),
     );
@@ -671,6 +746,7 @@ describe('POST /file/upload', () => {
     ).rejects.toMatchObject({ code: 'ENOENT' });
   });
 
+  // 【補足】ただしワークスペース「外」を指すシンボリックリンクは採番で回避せず、境界違反として拒否する。
   it('rejects an escaping symlink at the boundary', async () => {
     const outside = path.join(h.scratch, 'outside.bin');
     await fsp.writeFile(outside, 'external');
@@ -696,6 +772,8 @@ describe('POST /file/upload', () => {
   it('rejects a directory path deeper than the creation cap', async () => {
     // 65 components exceeds MAX_UPLOAD_DIR_DEPTH; the request must fail
     // before any directory tree is materialized.
+    // （65 階層は MAX_UPLOAD_DIR_DEPTH（64）を超える。リクエストはディレクトリツリーを 1 つも作る前に
+    // 失敗しなければならない。）
     const deep = `${Array.from({ length: 65 }, (_, i) => `d${i}`).join('/')}/f.txt`;
     const res = await upload(deep).send(Buffer.from('x'));
     expect(res.status).toBe(400);
@@ -732,6 +810,11 @@ describe('POST /file/upload', () => {
       // pre-check, before parent resolution, gate slots, and body buffering.
       // Both branches answer with the same parse_error envelope, so only the
       // admission-specific message pins which check rejected.
+      // （`docs/` は存在しない: 拒否は、親ディレクトリの解決・ゲート枠・本文バッファリングより前の、
+      // ベース名（basename）の事前チェックから来なければならない。どちらの分岐も同じ parse_error の
+      // 封筒で応答するので、どのチェックが拒否したかは受付専用のメッセージ（suspicious pattern）で固定する。）
+      // 【補足】'report.'（末尾ドット）・'report '（末尾空白）・'CON.txt'（Windows の予約デバイス名）は
+      // OS によって意図と異なるファイルを指しうる「怪しい」名前。
       const res = await upload(`docs/${name}`).send(Buffer.from('x'));
       expect(res.status).toBe(400);
       expect(res.body.errorKind).toBe('parse_error');
@@ -758,6 +841,10 @@ describe('POST /file/upload', () => {
     // Throw from an instrumented stat (same Proxy technique as the
     // disconnect test) so the pin is stage-aware: it fails if the error no
     // longer originates at the admission parent stat.
+    // （計装した stat から例外を投げる（切断テストと同じ Proxy の手法）ことで、段階を意識した固定にする:
+    // エラーが受付時の親ディレクトリ stat から発生しなくなったら、このテストは失敗する。）
+    // 【補足】本物のファクトリが返すファイルシステムを Proxy で包み、stat だけを差し替え、他の
+    // メソッドは本物に bind して委譲している。期待は 503 + Retry-After: 1。
     const realFactory = createWorkspaceFileSystemFactory({
       boundWorkspaces: [h.workspace],
       trusted: true,
@@ -803,6 +890,8 @@ describe('POST /file/upload', () => {
     await fsp.mkdir(path.join(h.workspace, 'sub'));
     // A literal forward-slash path: browsers always send POSIX separators;
     // path.join would emit a backslash on the Windows gate.
+    // （スラッシュ区切りのリテラルパスを使う: ブラウザは常に POSIX 区切りで送る。path.join だと
+    // Windows の CI ゲートではバックスラッシュになってしまう。）
     const res = await upload('sub/file.txt').send(Buffer.from('hi'));
     expect(res.status).toBe(201);
     expect(res.body.path).toBe('sub/file.txt');
@@ -817,6 +906,10 @@ describe('POST /file/upload', () => {
     // re-resolved from the workspace-relative admission dir, not from the
     // absolute root, or every upload fails with 'suspicious pattern' while
     // /file/write on the same workspace works normally.
+    // （末尾ドットのセグメントを含む正規化済みワークスペースルートは POSIX では正当だが、
+    // hasSuspiciousPathPattern に一致してしまう。候補パスは絶対パスのルートからではなく、ワークスペース
+    // 相対の受付ディレクトリから解決し直す必要がある。さもないと、同じワークスペースで /file/write は
+    // 普通に動くのに、すべてのアップロードが 'suspicious pattern' で失敗する。）
     await teardown(h);
     h = await makeHarness({ token: 'secret', workspaceName: 'my proj.' });
     const first = await upload('report.txt').send(Buffer.from('hi'));
@@ -826,6 +919,7 @@ describe('POST /file/upload', () => {
       await fsp.readFile(path.join(h.workspace, 'report.txt'), 'utf-8'),
     ).toBe('hi');
     // Numbered candidates take the same re-resolution path.
+    // （採番された候補も同じ再解決の経路を通る。）
     const second = await upload('report.txt').send(Buffer.from('v2'));
     expect(second.status).toBe(201);
     expect(second.body.path).toBe('report (1).txt');
@@ -834,6 +928,8 @@ describe('POST /file/upload', () => {
   it('handles filenames with spaces, non-ASCII, and literal % and #', async () => {
     // `#` travels as %23 and must survive exactly one server-side decode;
     // a double decode or raw-query parse would corrupt the name.
+    // （`#` は %23 として送られ、サーバー側でちょうど 1 回だけデコードされなければならない。
+    // 二重デコードや生のクエリ文字列のパースでは名前が壊れる。）
     const name = 'my 数据 %b #1.txt';
     const res = await upload(name).send(Buffer.from('v'));
     expect(res.status).toBe(201);
@@ -842,20 +938,22 @@ describe('POST /file/upload', () => {
   });
 
   it('rejects a requested basename over 255 UTF-8 bytes', async () => {
-    const longName = 'あ'.repeat(100) + '.txt'; // 100*3 + 4 = 304 bytes
+    // 【補足】多くのファイルシステムはファイル名をバイト数（255 バイト）で制限するため、文字数ではなく
+    // UTF-8 のバイト数で判定する。'あ' は UTF-8 で 3 バイト。
+    const longName = 'あ'.repeat(100) + '.txt'; // 100*3 + 4 = 304 bytes （100×3 + 4 = 304 バイト）
     const res = await upload(longName).send(Buffer.from('x'));
     expect(res.status).toBe(400);
     expect(res.body.errorKind).toBe('parse_error');
   });
 
   it('accepts a 255-byte basename and rejects a 256-byte one', async () => {
-    const atCap = 'a'.repeat(251) + '.txt'; // exactly 255 bytes
+    const atCap = 'a'.repeat(251) + '.txt'; // exactly 255 bytes （ちょうど 255 バイト）
     expect(Buffer.byteLength(atCap, 'utf-8')).toBe(255);
     const ok = await upload(atCap).send(Buffer.from('x'));
     expect(ok.status).toBe(201);
     expect(ok.body.path).toBe(atCap);
 
-    const overCap = 'a'.repeat(252) + '.txt'; // 256 bytes
+    const overCap = 'a'.repeat(252) + '.txt'; // 256 bytes （256 バイト）
     const bad = await upload(overCap).send(Buffer.from('x'));
     expect(bad.status).toBe(400);
     expect(bad.body.errorKind).toBe('parse_error');
@@ -864,6 +962,8 @@ describe('POST /file/upload', () => {
   it('returns parse_error when numbering cannot fit the 255-byte cap', async () => {
     // A 1-byte stem plus a 254-byte extension fills the whole cap, so no
     // ' (n)' suffix fits and fitFilenameToByteCap's null branch must 400.
+    // （1 バイトの語幹 + 254 バイトの拡張子で上限を使い切るので、' (n)' の接尾辞が入る余地が無く、
+    // fitFilenameToByteCap が null を返す分岐で 400 にならなければならない。）
     const name = `a.${'x'.repeat(253)}`;
     expect(Buffer.byteLength(name, 'utf-8')).toBe(255);
     await fsp.writeFile(path.join(h.workspace, name), 'orig');
@@ -951,11 +1051,14 @@ describe('POST /file/upload', () => {
     expect(res.status).toBe(400);
     expect(res.body.errorKind).toBe('parse_error');
     // No auto-numbered FILE may appear beside the directory.
+    // （ディレクトリの隣に、自動採番された「ファイル」が現れてはならない。）
     await expect(
       fsp.stat(path.join(h.workspace, 'assets (1)')),
     ).rejects.toMatchObject({ code: 'ENOENT' });
   });
 
+  // 【補足】NUL 文字を含むパスは入力不正（parse_error）として扱い、セキュリティ上の拒否を表す
+  // 監査イベント fs.denied は発行しない（件数が増えないこと）で検証する。
   it.each(['notes\u0000.txt', 'foo\u0000/x.txt'])(
     'rejects the NUL-bearing path with parse_error and no denied event',
     async (pathParam) => {
@@ -971,6 +1074,8 @@ describe('POST /file/upload', () => {
     },
   );
 
+  // 【補足】Content-Encoding: gzip のボディを黙って展開して保存せず、415 で拒否すること
+  // （展開後サイズが上限検査をすり抜ける圧縮爆弾を防ぐ意図もある【推測】）。
   it('rejects an encoded request body instead of silently decoding it', async () => {
     const res = await request(h.app)
       .post('/file/upload')
@@ -987,6 +1092,8 @@ describe('POST /file/upload', () => {
     ).rejects.toMatchObject({ code: 'ENOENT' });
   });
 
+  // 【補足】自分自身を指す（1 段）／互いを指す（2 段）循環シンボリックリンクが要求名を占有していても、
+  // 解決で無限ループやエラーにならず、使用中として採番すること。
   it('numbers past a symlink cycle occupying the requested name', async () => {
     await fsp.symlink(
       path.join(h.workspace, 'loop.txt'),
@@ -1018,6 +1125,9 @@ describe('POST /file/upload', () => {
     // `aux` matches the DOS-device pattern; `docs -> aux` is a legal POSIX
     // pair. Candidates re-resolve from the literal request dir, so the
     // canonical `aux` segment never enters the pattern check.
+    // （`aux` は DOS デバイス名のパターンに一致するが、`docs -> aux` は POSIX では正当な組み合わせ。
+    // 候補はリクエストに書かれたディレクトリから解決し直すので、正規化後の `aux` セグメントが
+    // パターン検査に入ることは無い。）
     await fsp.mkdir(path.join(h.workspace, 'aux'));
     await fsp.symlink(
       path.join(h.workspace, 'aux'),
@@ -1031,6 +1141,8 @@ describe('POST /file/upload', () => {
     ).toBe('hi');
   });
 
+  // 【補足】採番の過程で「使用中」の候補に当たることは拒否ではないので、成功したアップロードでは
+  // fs.denied 監査イベントが発行されないこと（監査ログの誤検知防止）。
   it('emits no fs.denied events for a successful auto-numbered upload', async () => {
     await fsp.writeFile(path.join(h.workspace, 'shot.png'), '0');
     await fsp.writeFile(path.join(h.workspace, 'shot (1).png'), '1');
@@ -1047,6 +1159,8 @@ describe('POST /file/upload', () => {
   it('accepts an upload above the 5 MiB text cap (binary policy at HTTP)', async () => {
     // 6 MiB > MAX_WRITE_BYTES (5 MiB) but <= MAX_UPLOAD_BYTES: proves the
     // route applies the binary-ingress cap, not the text-write default.
+    // （6 MiB は MAX_WRITE_BYTES（5 MiB）より大きく MAX_UPLOAD_BYTES 以下: ルートがテキスト書き込みの
+    // 既定上限ではなく、バイナリ受け入れ用の上限を適用していることを証明する。）
     const data = Buffer.alloc(6 * 1024 * 1024, 7);
     const res = await upload('big.bin').send(data);
     expect(res.status).toBe(201);
@@ -1060,6 +1174,8 @@ describe('POST /file/upload', () => {
     // The inclusive acceptance boundary across all three size checks:
     // admission Content-Length pre-check, express.raw limit, and the fs
     // layer's enforceWriteSize all use strict `>`.
+    // （3 つのサイズ検査すべてにわたる、上限を含む受け入れ境界: 受付時の Content-Length 事前チェック、
+    // express.raw の limit、fs 層の enforceWriteSize は、いずれも厳密な `>` を使う（＝ちょうど上限は許可）。）
     const data = Buffer.alloc(50 * 1024 * 1024, 3);
     const res = await upload('exact.bin').send(data);
     expect(res.status).toBe(201);
@@ -1071,6 +1187,7 @@ describe('POST /file/upload', () => {
 
   it('trims a long stem on numbering to stay within the 255-byte cap', async () => {
     // 249-byte stem + '.txt' = 253-byte basename (passes the admission cap).
+    // （249 バイトの語幹 + '.txt' = 253 バイトのベース名（受付時の上限は通る）。）
     const stem = 'a'.repeat(249);
     const name = `${stem}.txt`;
     await fsp.writeFile(path.join(h.workspace, name), 'orig');
@@ -1079,14 +1196,18 @@ describe('POST /file/upload', () => {
     const base = path.posix.basename(res.body.path);
     // Numbering adds ' (1)' (4 bytes) -> 257, so the stem is trimmed by
     // exactly two bytes (the minimal trim for 1-byte code points).
+    // （採番で ' (1)'（4 バイト）が加わり 257 になるので、語幹はちょうど 2 バイト削られる
+    // （1 バイト文字に対する最小の削り量）。）
     expect(Buffer.byteLength(base, 'utf-8')).toBe(255);
     expect(base.endsWith(' (1).txt')).toBe(true);
     expect(base).toBe(`${'a'.repeat(247)} (1).txt`);
     // The trimmed name is the real on-disk name with the new content.
+    // （削った名前が実際のディスク上の名前で、新しい内容が入っている。）
     expect(await fsp.readFile(path.join(h.workspace, base), 'utf-8')).toBe(
       'new',
     );
     // The original is untouched.
+    // （元のファイルは変更されていない。）
     expect(await fsp.readFile(path.join(h.workspace, name), 'utf-8')).toBe(
       'orig',
     );
@@ -1094,6 +1215,7 @@ describe('POST /file/upload', () => {
 
   it('trims a multi-byte stem on a code-point boundary when numbering', async () => {
     // 83 * 3 = 249-byte stem + '.txt' = 253 bytes (passes admission).
+    // （83 × 3 = 249 バイトの語幹 + '.txt' = 253 バイト（受付は通る）。）
     const stem = '数'.repeat(83);
     const name = `${stem}.txt`;
     await fsp.writeFile(path.join(h.workspace, name), 'orig');
@@ -1102,9 +1224,12 @@ describe('POST /file/upload', () => {
     const base = path.posix.basename(res.body.path);
     // 249 + 4 (' (1)') + 4 ('.txt') = 257 > 255, so one 3-byte code point
     // is dropped: exactly 82 chars + suffix = 254 bytes, whole code points.
+    // （249 + 4（' (1)'）+ 4（'.txt'）= 257 > 255 なので、3 バイトの文字が 1 つ落とされる: ちょうど
+    // 82 文字 + 接尾辞 = 254 バイトで、文字（コードポイント）の途中で切られることは無い。）
     expect(base).toBe(`${'数'.repeat(82)} (1).txt`);
     expect(Buffer.byteLength(base, 'utf-8')).toBe(254);
     // The API response path is the exact on-disk name.
+    // （API レスポンスのパスは、ディスク上の名前そのものである。）
     expect(await fsp.readFile(path.join(h.workspace, base), 'utf-8')).toBe(
       'new',
     );
@@ -1113,6 +1238,8 @@ describe('POST /file/upload', () => {
   it('lands on the 1000th candidate, then 409s when all are occupied', async () => {
     // Occupy a.txt, a (1).txt ... a (998).txt: candidate 999 (the 1000th
     // attempt) must still land — pinning the cap against shrinkage.
+    // （a.txt, a (1).txt … a (998).txt を埋めておく: 候補 999（1000 回目の試行）はまだ作成できなければ
+    // ならない — 上限（NUMBERED_CANDIDATE_CAP = 1000）が縮められないよう固定する。）
     await Promise.all(
       Array.from({ length: 999 }, (_, i) =>
         fsp.writeFile(
@@ -1126,6 +1253,7 @@ describe('POST /file/upload', () => {
     expect(lands.body.path).toBe('a (999).txt');
 
     // With all 1000 candidates now occupied the route gives up with 409.
+    // （1000 個の候補がすべて埋まったので、ルートは 409 で諦める。）
     const res = await upload('a.txt').send(Buffer.from('z'));
     expect(res.status).toBe(409);
     expect(res.body.errorKind).toBe('file_already_exists');
@@ -1136,6 +1264,14 @@ describe('POST /file/upload', () => {
     // full body was sent: the body parser then skips parsing and continues
     // with `req.body === undefined`. The handler must not coerce that to an
     // empty Buffer and publish a phantom 0-byte file nobody requested.
+    //
+    // 日本語
+    // 受付時の親ディレクトリ stat を保留させ、クライアントが本文をすべて送った後に切断できるようにする:
+    // するとボディパーサーはパースを飛ばし、`req.body === undefined` のまま次へ進む。ハンドラーは
+    // それを空の Buffer に読み替えて、誰も要求していない 0 バイトの幻のファイルを公開してはならない。
+    // 【補足】手順: (1) 1 回目の stat を statHold で止める、(2) stat 到達を確認して接続を破棄、
+    // (3) stat を再開、(4) 後続の 4 件のアップロードが成功し writeBytesAtomic が 4 回だけ呼ばれ、
+    // photo.jpg が存在しないことを確認する（枠の解放と幻の書き込みの不在を同時に検証）。
     const realFactory = createWorkspaceFileSystemFactory({
       boundWorkspaces: [h.workspace],
       trusted: true,
@@ -1215,6 +1351,8 @@ describe('POST /file/upload', () => {
       // Cut the connection while admission is suspended on the held stat.
       // Awaited so a timeout fails THIS test instead of escaping as an
       // unhandled rejection attributed to whatever test runs next.
+      // （受付が保留中の stat で止まっている間に接続を切る。await しておくことで、タイムアウトは
+      // 「このテスト」の失敗になり、次に走るテストのせいにされる未処理の reject として漏れ出さない。）
       await vi.waitFor(
         () => {
           expect(statCalls).toBe(1);
@@ -1224,16 +1362,21 @@ describe('POST /file/upload', () => {
       req.destroy();
       // Give the server time to process the disconnect (req becomes
       // aborted / res closed) before admission resumes.
+      // （受付が再開する前に、サーバーが切断を処理する（req が aborted に、res が closed になる）時間を与える。）
       await new Promise((r) => setTimeout(r, 100));
       releaseStat();
       await disconnected;
       // Let the resumed pipeline reach the aborted-request guard and release
       // its gate slot before the follow-ups probe the gate.
+      // （再開した処理が中断済みリクエストのガードに到達してゲート枠を解放するまで待ってから、
+      // 後続のリクエストでゲートを調べる。）
       await new Promise((r) => setTimeout(r, 150));
 
       // Four follow-up uploads through the same app: they succeed only if the
       // aborted request released its gate slot, and they pin the write count
       // (a phantom write for photo.jpg would make it five).
+      // （同じアプリへの後続アップロード 4 件: 中断したリクエストがゲート枠を解放していなければ成功しない。
+      // また書き込み回数も固定する（photo.jpg への幻の書き込みがあれば 5 回になる）。）
       const followUp = (name: string) =>
         request(app)
           .post('/file/upload')
@@ -1266,6 +1409,12 @@ describe('POST /file/upload', () => {
     // raw parser buffers. Destroying the socket before any response must
     // free the slot via the gate's pre-handler `close` listener — without it
     // four such disconnects saturate the process-global gate until restart.
+    //
+    // 日本語
+    // 遅いチャンク送信の本文は受付を通過し、raw パーサーがバッファリングしている間ゲート枠を保持する。
+    // 応答前にソケットを破棄したら、ゲートがハンドラー前に登録した `close` リスナーで枠が解放され
+    // なければならない — それが無いと、こうした切断が 4 回起きるだけでプロセス全体のゲートが
+    // 再起動まで飽和してしまう。
     const server = h.app.listen(0, '127.0.0.1');
     await new Promise<void>((resolve) => server.once('listening', resolve));
     const port = (server.address() as AddressInfo).port;
@@ -1284,6 +1433,7 @@ describe('POST /file/upload', () => {
       });
       req.on('error', () => {});
       // A single chunk with no end: the parser keeps buffering forever.
+      // （チャンクを 1 つだけ送って end しない: パーサーはずっとバッファリングし続ける。）
       req.write(Buffer.from('x'));
       return req;
     };

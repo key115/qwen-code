@@ -29,6 +29,22 @@ import {
 } from '../test-utils/model-fixtures.js';
 import { OverlayFs } from './overlayFs.js';
 
+// 【補足】このファイルの役割: packages/core/src/followup/speculation.ts（先行実行エンジン）の単体テスト。
+// 先行実行（speculation）とは、画面に出した「次の入力候補」をユーザーが確定する前に、フォークした LlmChat で
+// バックグラウンド実行しておく仕組み。書き込みは OverlayFs（コピーオンライト）に隔離され、ユーザーが Tab/Enter で
+// 採用すると acceptSpeculation() で実ファイルとメイン会話履歴に反映、別の入力をすると abortSpeculation() で破棄される。
+// 主な呼び出し元: packages/cli 側の followup/提案 UI（【推測】useFollowupSuggestions 系のフック）から startSpeculation 等が呼ばれる。
+// テストの主な観点:
+//   - 開始条件（サンドボックス時・CacheSafeParams なし・親シグナル中断済みでは開始しない）
+//   - ツール実行の境界（boundary）: 権限確認が必要なツール、ホストのガード拒否、書き込み不可などで停止する
+//   - ツール結果の整形（ID の保持、サイズ上限、画像の除去、診断用 observe 呼び出し）
+//   - unifiedAgentLoop 設定のオン/オフ両方（共有 Turn ベースのラウンド / 従来の生チャンク解析）で挙動が一致すること
+//   - ensureToolResultPairing / acceptSpeculation の履歴整形
+
+// 【補足】forkedAgent.js のモック群。vi.mock のファクトリはファイル先頭へ巻き上げられるので、そこで参照する
+// モック関数は vi.hoisted() で先に作る。getCacheSafeParams の既定値は「キャッシュ済みパラメーターあり（model: qwen-fast）」。
+// createForkedChat が返す偽チャットの sendMessageStream を各テストで差し替え、LLM の応答ストリームを再現する。
+// runForkedAgent は次の候補（pipelined suggestion）生成に使われる。
 const forkedAgentMocks = vi.hoisted(() => ({
   getCacheSafeParams: vi.fn<
     (expectedSessionId?: string) => CacheSafeParams | null
@@ -42,6 +58,8 @@ const forkedAgentMocks = vi.hoisted(() => ({
   runForkedAgent: vi.fn(),
   sendMessageStream: vi.fn(),
 }));
+// 【補足】ツール結果の境界診断（observeToolResultBoundary）だけを差し替えるモック。
+// 先行実行がツール結果を「生成（producer）」した時点の観測が正しく報告されるかを検証するために使う。
 const boundaryMocks = vi.hoisted(() => ({
   observe: vi.fn((_observation: ToolResultBoundaryObservation) => false),
 }));
@@ -73,6 +91,7 @@ vi.mock('../agents/forkedAgent.js', () => ({
     }),
   ),
   runForkedAgent: forkedAgentMocks.runForkedAgent,
+  // 【補足】モデル選択のラッパーは、受け取ったモデル名でそのままコールバックを呼ぶだけの素通し実装にしている。
   runWithForkedChatModel: vi.fn(
     async (
       _config: Config,
@@ -109,7 +128,17 @@ function responseChunk(parts: Part[]) {
   };
 }
 
+// 【補足】startSpeculation() の開始条件と、先行実行ループ内でのツール実行の可否・結果整形を検証する。
+// 多くのテストは次の共通パターン:
+//   1. Config を必要なメソッドだけ持つ偽オブジェクトとして作る（`as unknown as Config` で型を合わせる）。
+//   2. sendMessageStream を async generator（`async function* () { yield ... }`）で差し替え、1 回目の呼び出しでだけ
+//      functionCall を含むチャンクを返す（2 回目以降は何も返さない＝テキストなしでループ終了）。
+//   3. startSpeculation はループをバックグラウンドで走らせてすぐ state を返すため、vi.waitFor で
+//      state.status が 'boundary' や 'completed' になるまで待つ。
+//   4. 最後に abortSpeculation でオーバーレイを後片付けする。
 describe('startSpeculation', () => {
+  // 【補足】ツール実行サンドボックス（tools.executionSandbox）が有効なセッションでは、ホスト上で直接ツールを実行する
+  // 先行実行は安全でないため、CacheSafeParams の取得すらせずに即座に例外を投げること。
   it('rejects tool sandbox sessions before starting host speculation', async () => {
     const config = {
       getShellExecutionSandbox: () => ({}),
@@ -120,6 +149,8 @@ describe('startSpeculation', () => {
     expect(forkedAgentMocks.getCacheSafeParams).not.toHaveBeenCalled();
     expect(forkedAgentMocks.runForkedAgent).not.toHaveBeenCalled();
   });
+  // 【補足】セッション ID 付きで CacheSafeParams を引いた結果が null（未保存、または別セッションの値）なら開始しないこと。
+  // 別セッションの会話履歴を元に先行実行してしまう情報漏えいを防ぐため（forkedAgent.ts の #9233 参照）。
   it('does not start when the session-scoped lookup returns null', async () => {
     const config = {
       getSessionId: vi.fn().mockReturnValue('spec-session'),
@@ -134,6 +165,9 @@ describe('startSpeculation', () => {
     expect(forkedAgentMocks.runForkedAgent).not.toHaveBeenCalled();
   });
 
+  // 【補足】3 種類の早期リターン（サンドボックス、CacheSafeParams なし、親シグナル中断済み）のどれでも、
+  // エージェントループ開始のログマーカー（logAgentLoopEntry）が出力されないこと。
+  // AbortSignal.abort() は最初から中断済みのシグナルを作る静的メソッド。
   it('does not log the entry marker when the speculation never starts', async () => {
     // The marker must sit after the early returns: a sandboxed, cache-less or
     // pre-aborted speculation never runs a round, so it must not log a path.
@@ -171,6 +205,8 @@ describe('startSpeculation', () => {
     entrySpy.mockRestore();
   });
 
+  // 【補足】実際に開始した場合は logAgentLoopEntry(config, 'speculation') が呼ばれること。
+  // isPermissionDeferred が true を返すので、ツールを実行する前に 'boundary' で停止する（ログ確認には十分）。
   it('logs the speculation loop entry marker', async () => {
     const entrySpy = vi.spyOn(agentLoopRollout, 'logAgentLoopEntry');
     const toolRegistry = {
@@ -211,6 +247,8 @@ describe('startSpeculation', () => {
     await abortSpeculation(state);
   });
 
+  // 【補足】権限確認が後回し（permission-deferred）のツールは通常のスケジューラーで承認を経るべきなので、
+  // 先行実行では ensureTool（ツール取得）すら行わずに 'boundary' で止まること。
   it('stops before executing a permission-deferred tool', async () => {
     const ensureTool = vi.fn();
     const toolRegistry = {
@@ -261,6 +299,8 @@ describe('startSpeculation', () => {
     await abortSpeculation(state);
   });
 
+  // 【補足】ホスト側のツール呼び出しガード（ToolInvocationGuard）が拒否した場合、execute を呼ばずに 'boundary' で止まること。
+  // ガードには build() 後の正規化済み引数（/normalized/a.ts）、呼び出し ID、中断シグナル、セッション ID、cwd が渡ることも確認する。
   it('stops at a boundary when the host guard denies a speculative invocation', async () => {
     const execute = vi.fn();
     const guard = vi.fn().mockResolvedValue({
@@ -330,6 +370,9 @@ describe('startSpeculation', () => {
     await abortSpeculation(state);
   });
 
+  // 【補足】ガードが許可した場合はツールが 1 回実行され、'completed' になること。
+  // getCacheSafeParams が 2 回目にも同じセッション ID で呼ばれるのは、完了後の次候補（pipelined suggestion）生成のため。
+  // また、ツール結果の生成時に境界診断（stage: 'producer'）が報告されることも確認する。
   it('proceeds to execution when the host guard allows a speculative invocation', async () => {
     const execute = vi.fn().mockResolvedValue({
       llmContent: 'file contents',
@@ -411,6 +454,9 @@ describe('startSpeculation', () => {
     await abortSpeculation(state);
   });
 
+  // 【補足】ツールの execute が reject（例外）した場合も、producer 観測がちょうど 1 回だけ「成果物なし
+  // （state: 'none'）」として報告され、エラー内容は functionResponse の error として履歴（messages[2]）に入ること。
+  // messages は [0]=ユーザーの候補文, [1]=モデルの functionCall, [2]=ツール結果 の順。
   it('observes rejected speculative executions as terminal producers', async () => {
     const execute = vi.fn().mockRejectedValue(new Error('execution failed'));
     const toolRegistry = {
@@ -475,6 +521,9 @@ describe('startSpeculation', () => {
     await abortSpeculation(state);
   });
 
+  // 【補足】ツール結果の任意メタデータ（artifacts / persistedOutputFiles）の getter が例外を投げても、
+  // 先行実行は止まらず、本体の出力（output）は正常に履歴へ入ること。Object.defineProperties で
+  // 読み取るだけで例外になるプロパティを作っている。メタデータが読めないので成果物の状態は 'undecided'（未確定）として報告される。
   it('ignores throwing optional metadata on a speculative result', async () => {
     const result = { llmContent: 'file contents' } as {
       llmContent: string;
@@ -551,6 +600,8 @@ describe('startSpeculation', () => {
     await abortSpeculation(state);
   });
 
+  // 【補足】モデルが付けたツール呼び出し ID（call_123）が、functionCall と対応する functionResponse の両方に
+  // 保持されること。ID が一致しないと、採用後にメイン会話へ履歴を挿入したとき呼び出しと結果の対応が崩れる。
   it('preserves generated tool call ids in paired responses', async () => {
     const execute = vi.fn().mockResolvedValue({
       llmContent: 'file contents',
@@ -601,6 +652,9 @@ describe('startSpeculation', () => {
     await abortSpeculation(state);
   });
 
+  // 【補足】例外ではなく result.error として返される「ソフトな失敗」（タイムアウト等）は、functionResponse の
+  // response に error として（output ではなく）エンコードされること。呼び出し ID がある場合は ID を引き継ぎ、
+  // 無い場合は id プロパティ自体を付けない（空文字の ID を付けない）ことを、ID あり/なしの 2 パターンで検証する。
   it.each([
     { callId: 'call_timeout', description: 'with an id' },
     { callId: undefined, description: 'without an id' },
@@ -677,6 +731,7 @@ describe('startSpeculation', () => {
     // サイズを宣言した後に失敗する出力の生成元です。変換側はサイズ計測済みの本文を破棄し、
     // 代わりに error を送ります。その本文についての実サイズや
     // 切り詰め判定を parts に含めないことを確認します（#13652 R4-1）。
+    // 【補足】getToolOutputProvenance は part に付与された「出力の由来情報」（元サイズ・切り詰め有無など）を取り出す関数。
     const execute = vi.fn().mockResolvedValue({
       llmContent: [{ inlineData: { mimeType: 'image/png', data: 'BASE64' } }],
       returnDisplay: 'image',
@@ -733,6 +788,9 @@ describe('startSpeculation', () => {
     await abortSpeculation(state);
   });
 
+  // 【補足】1 ターン内の複数ツール結果の合計サイズが、ツール出力のバッチ予算（getToolOutputBatchBudget = 10,000 文字）
+  // 以下に強制的に切り詰められること（各 7,000 文字超 × 2 件）。コンテキストウィンドウの浪費を防ぐための上限で、
+  // 切り詰め後も結果の順序と ID（one, two）は保たれる。
   it('hard-caps an aggregate speculative tool response', async () => {
     const execute = vi.fn().mockImplementation(async () => ({
       llmContent: `Tool output was too large and has been truncated${'x'.repeat(7000)}`,
@@ -796,6 +854,8 @@ describe('startSpeculation', () => {
     await abortSpeculation(state);
   });
 
+  // 【補足】ツール結果に画像（inlineData）が含まれる場合、先行実行では画像解析用の追加問い合わせ（vision side query）を
+  // せずに画像を取り除き、「先行実行中は省略した」旨のテキストに置き換えること（functionResponse に parts を残さない）。
   it('strips speculative tool images without a vision side query', async () => {
     const execute = vi.fn().mockResolvedValue({
       llmContent: {
@@ -849,6 +909,9 @@ describe('startSpeculation', () => {
     await abortSpeculation(state);
   });
 
+  // 【補足】先行実行の完了後に「次の候補」（pipelined suggestion）を生成する段階でも、CacheSafeParams を
+  // セッション ID 付きで引き直す。その 2 回目の取得が null なら runForkedAgent を呼ばず、候補も設定しないこと。
+  // mockReturnValueOnce を連鎖させ、1 回目（開始時）は値あり、2 回目（候補生成時）は null を返している。
   it('does not generate a pipelined suggestion when its scoped lookup returns null', async () => {
     const config = {
       getApprovalMode: vi.fn().mockReturnValue(ApprovalMode.DEFAULT),
@@ -886,6 +949,10 @@ describe('startSpeculation', () => {
   });
 });
 
+// 【補足】次の候補生成（generatePipelinedSuggestion）が runForkedAgent に渡す preserveTools の値を検証する。
+// 使うモデルがメイン会話（CacheSafeParams.model）と同じなら true（ツール定義を含めたまま送り、プロンプトキャッシュを
+// 再利用できるようにする）、高速モデル（getFastModel）が別モデルなら false。describe.each で 2 シナリオを回し、
+// `$scenario` はテスト名に各ケースの scenario 値を埋め込む書式。
 describe.each([
   {
     scenario: 'same model (undefined)',
@@ -951,6 +1018,10 @@ describe.each([
   },
 );
 
+// 【補足】ensureToolResultPairing() の検証。先行実行の履歴をメイン会話に挿入する前に、最後のモデルメッセージに残った
+// 「対応する functionResponse の無い functionCall」を取り除く関数。LLM API は応答の無いツール呼び出しを含む
+// 履歴を拒否するため必要。content / fnCall / fnResponse は test-utils/model-fixtures.ts のメッセージ生成ヘルパー。
+// 対象は「最後のメッセージがモデルの場合」だけで、それ以外のケースでは入力をそのまま返すことも確認する。
 describe('ensureToolResultPairing', () => {
   it('returns empty array unchanged', () => {
     expect(ensureToolResultPairing([])).toEqual([]);
@@ -980,6 +1051,7 @@ describe('ensureToolResultPairing', () => {
     expect(result).toEqual(messages);
   });
 
+  // 【補足】以下 2 つが本題: 孤立した functionCall はテキストを残して除去し、functionCall しか無ければメッセージごと削除する。
   it('strips unpaired functionCalls from last model message (keeps text)', () => {
     const messages: Content[] = [
       { role: 'user', parts: [{ text: 'do something' }] },
@@ -1024,6 +1096,9 @@ describe('ensureToolResultPairing', () => {
   });
 });
 
+// 【補足】acceptSpeculation() の検証。ユーザーが候補を採用したとき、先行実行の履歴を順に llmClient.addHistory() で
+// メイン会話へ追加し、さらに markToolResultsInjected() で「このツール結果は既に通知済み」と印を付けること。
+// LlmClient は必要な 2 メソッドだけを持つ偽オブジェクトで代用している（overlayFs: null なのでファイル反映は無し）。
 describe('acceptSpeculation', () => {
   it('marks the replayed messages as already injected', async () => {
     const messages: Content[] = [
@@ -1062,6 +1137,11 @@ describe('acceptSpeculation', () => {
   });
 });
 
+// 【補足】unifiedAgentLoop 設定のオン/オフで、1 回のモデルラウンドの結果が一致することを検証する（パリティテスト）。
+//   - オフ: speculation.ts 内で生のストリームチャンクを直接解析する従来経路
+//   - オン: 共有エージェントループ（core/agent-loop.ts の runModelRound + Turn）を使う経路
+// runScenario() は同じラウンド列を両経路で実行し、履歴・ツール実行回数などのスナップショットを返すヘルパー。
+// 新しい共有ループへ移行しても先行実行の挙動が変わらないことを保証するためのテスト群。
 describe('speculation model round on the shared agent loop', () => {
   // Each scenario is the model's rounds as raw chunk parts; the mock exposes
   // them as a real response does (functionCalls derived from the parts).
@@ -1123,6 +1203,8 @@ describe('speculation model round on the shared agent loop', () => {
   });
   const text = (value: string) => ({ parts: [{ text: value }] });
 
+  // 【補足】4 つの典型シナリオ（テキストのみ、ツール 1 回、ツール 2 回の順序維持、思考 part の除外）で、
+  // オフ経路の結果を絶対値で確認したうえで、オン経路の結果がオフ経路と完全一致することを確認する。
   it.each([
     {
       name: 'text-only completion',
@@ -1172,6 +1254,8 @@ describe('speculation model round on the shared agent loop', () => {
     },
   );
 
+  // 【補足】パリティテストが「両方とも旧経路を通っていた」せいで偶然通る、という事態を防ぐための確認。
+  // 設定オンのときだけ agentLoop.runModelRound が呼ばれる（＝本当に分岐している）ことを spyOn で確かめる。
   it('runs the shared round only with the setting on (branch marker)', async () => {
     const spy = vi.spyOn(agentLoop, 'runModelRound');
     try {
@@ -1195,6 +1279,9 @@ describe('speculation partial-batch boundary hand-back', () => {
   // 途中で中断したバッチは、実行済みの応答を保持し、
   // 未実行の呼び出しを、名前ではなく順序に基づいてモデルメッセージから除きます。
   // 両方の経路が同じ部分履歴を返す必要があります。#17324 で指定された検証項目です。
+  // 【補足】runPartialBatch() は 1 回目のラウンドで複数のツール呼び出しを返し、2 件目で境界（boundary）に
+  // 当たる状況を作るヘルパー。expectPartialHandBack() は次の「部分的な引き渡し」の形を検証する:
+  //   messages = [ユーザーの候補文, 実行済み 1 件だけ残したモデルメッセージ（テキストは保持）, その 1 件の結果]
   type Scenario = {
     parts: Part[];
     isPermissionDeferred?: (name: string) => boolean;
@@ -1273,6 +1360,11 @@ describe('speculation partial-batch boundary hand-back', () => {
     });
   }
 
+  // 【補足】2 つのシナリオ:
+  //   1. 2 件目（write_file）が権限確認待ち（permission-deferred）→ 1 件目だけ実行して停止。
+  //   2. 同名ツール（read_file）2 件のうち 2 件目をガードが拒否 → 名前ではなく「順序」で 1 件目を残すこと
+  //      （名前で照合すると同名の 2 件を区別できないため）。
+  // `make` を関数にしているのは、オン/オフ各回で新しいモック（ガードの呼び出し回数など）を使うため。
   const scenarios: Array<{
     name: string;
     make: () => Scenario;
@@ -1324,6 +1416,12 @@ describe('speculation partial-batch boundary hand-back', () => {
   );
 });
 
+// 【補足】共有ラウンド（unifiedAgentLoop オン）と生チャンクのラウンド（オフ）で、意図的に挙動が「異なる」点も含めた
+// イベント処理の意味論を検証する。runEventRound() は、1 回目の sendMessageStream で任意のイベント列（チャンク、
+// retry、model_fallback 等）を流す、または例外を投げるヘルパー。送信されたリクエスト（message・abortSignal・
+// promptId）とオーバーレイの cleanup 回数もスナップショットとして返す。
+// 主な違い: 共有ラウンドは retry/fallback で途中までの出力を破棄し、ID の無い呼び出しに ID を補い、
+// 同一チャンク内のテキストを連結する。生チャンクのラウンドはチャンク以外のイベントを無視する。
 describe('speculation shared-round event semantics', () => {
   const chunk = responseChunk;
 
@@ -1392,6 +1490,7 @@ describe('speculation shared-round event semantics', () => {
       .filter((p) => p.text !== undefined)
       .map((p) => p.text);
 
+  // 【補足】「続きから」の再試行（isContinuation: true）では、それまでに届いたテキストを捨てずに追記すること。
   it('a continuation retry keeps the text it appends to', async () => {
     const on = await runEventRound(true, [
       chunk([{ text: 'The answer is ' }]),
@@ -1402,6 +1501,8 @@ describe('speculation shared-round event semantics', () => {
     expect(modelTexts(on.messages)).toEqual(['The answer is ', '42.']);
   });
 
+  // 【補足】最初からやり直す再試行・フラグ無しの再試行・モデルのフォールバックでは、共有ラウンドは打ち切った試行の
+  // テキスト（'abandoned'）を破棄するが、生チャンクのラウンドは両方残す（既知の差異として固定している）。
   it.each([
     { name: 'a fresh retry', event: { type: 'retry', isContinuation: false } },
     { name: 'an un-flagged retry', event: { type: 'retry' } },
@@ -1438,6 +1539,9 @@ describe('speculation shared-round event semantics', () => {
     },
   );
 
+  // 【補足】リクエスト自体が失敗（例: 429 クォータ超過）した場合、どちらの経路でも status が 'aborted' になり、
+  // startSpeculation の catch でオーバーレイが後片付けされること。共有ラウンドでは throwErrors: true により
+  // 失敗が reject として伝わるため、「空のラウンド＝completed」と誤判定されない。
   it('a failed request aborts and cleans the overlay on both paths', async () => {
     const off = await runEventRound(
       false,
@@ -1455,6 +1559,8 @@ describe('speculation shared-round event semantics', () => {
     expect(on.overlayCleanups).toBeGreaterThanOrEqual(1);
   });
 
+  // 【補足】名前の無い functionCall は捨てられ、ツールゲートにも渡らない（toolUseCount が 0）こと。
+  // 共有ラウンドの Turn は名前の欠落を 'undefined_tool_name' で補うため、本体側で生の名前を確認して除外している。
   it('a name-less function call is dropped, not sent to the gate', async () => {
     const off = await runEventRound(false, [
       chunk([{ functionCall: { args: { path: 'a.ts' } } }]),
@@ -1478,6 +1584,8 @@ describe('speculation shared-round event semantics', () => {
       .filter((p) => p.functionResponse)
       .map((p) => p.functionResponse!.id);
 
+  // 【補足】両経路とも、1 回目のリクエストで候補文（'read a.ts'）を、2 回目でツール結果（functionResponse）を送り、
+  // どちらも promptId 'speculation' であること。2 回目に元の候補文を再送していないことも確認する。
   it('the rounds send the suggestion then the tool results, under the speculation prompt id', async () => {
     const off = await runEventRound(false, [
       chunk([fnCall('read_file', { path: 'a.ts' }, 'call-req')]),
@@ -1509,6 +1617,8 @@ describe('speculation shared-round event semantics', () => {
     }
   });
 
+  // 【補足】共有ラウンドではリクエストの config.abortSignal に先行実行全体の中断シグナル（state.abortController.signal）
+  // そのものが渡り、abortSpeculation でリクエストも中断できること。生チャンクのラウンドはシグナルを渡さない。
   it('the shared round sends the run abort signal in the request', async () => {
     const on = await runEventRound(true, [chunk([{ text: 'done' }])]);
     expect(on.requests[0].abortSignal).toBe(on.stateSignal);
@@ -1521,6 +1631,8 @@ describe('speculation shared-round event semantics', () => {
     expect(off.requests[0].abortSignal).toBeUndefined();
   });
 
+  // 【補足】ID の無いツール呼び出しは、共有ラウンドでは生成された ID が付き、その ID が結果にも引き継がれる。
+  // 生チャンクのラウンドでは呼び出しにも結果にも ID が付かない（既知の差異）。
   it('an id-less named call gains a generated id on the shared round, none on the raw round', async () => {
     const events = [
       chunk([{ functionCall: { name: 'read_file', args: { path: 'a.ts' } } }]),
@@ -1541,6 +1653,7 @@ describe('speculation shared-round event semantics', () => {
     expect(responseIds(off.messages)).toEqual([undefined]);
   });
 
+  // 【補足】1 つのチャンク内の複数テキスト part は、共有ラウンドでは 1 つに連結され、生チャンクのラウンドでは別々に残る。
   it('a chunk with two text parts becomes one text part on the shared round', async () => {
     const on = await runEventRound(true, [
       chunk([{ text: 'a' }, { text: 'b' }]),
@@ -1557,6 +1670,7 @@ describe('speculation shared-round event semantics', () => {
     expect(modelTexts(off.messages)).toEqual(['a', 'b']);
   });
 
+  // 【補足】モデルの思考（thought: true）の part は、どちらの経路でもモデルメッセージ（＝後でメイン会話に入る履歴）に入らないこと。
   it('a thought part never reaches the model message on either round', async () => {
     const events = [
       chunk([{ text: 'reasoning', thought: true }, { text: 'done' }]),
@@ -1568,6 +1682,8 @@ describe('speculation shared-round event semantics', () => {
     expect(modelTexts(off.messages)).toEqual(['done']);
   });
 
+  // 【補足】やり直し系のイベントでは、テキストだけでなく打ち切った試行のツール呼び出しも破棄されること（共有ラウンド）。
+  // 破棄された呼び出しは実行もされない（toolUseCount が 1）。生チャンクのラウンドは両方を実行する（toolUseCount が 2）。
   it.each([
     { name: 'a fresh retry', event: { type: 'retry', isContinuation: false } },
     { name: 'an un-flagged retry', event: { type: 'retry' } },

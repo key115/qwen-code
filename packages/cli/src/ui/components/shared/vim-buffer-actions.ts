@@ -115,7 +115,7 @@ export function handleVimAction(
 // - prepareEdit: テキストを実際に変更する直前にだけ呼ぶフック。handleVimAction では pushUndo。
 //   カーソル移動だけの操作では呼ばないので undo 履歴は増えない。
 // - 戻り値: 新しい状態オブジェクト（元の state は変更しないイミュータブル更新）。
-//   変更がない場合は同じ state をそのまま返し、React の再描画を抑える。
+//   変更がない場合（範囲外の移動・削除など）は受け取った state をそのまま返す。
 // - 'change'（c 系）と 'delete'（d 系）はバッファ上の処理が同じで、挿入モードへの切り替えは
 //   hooks/vim.ts 側で行う。
 export function applyVimAction<T extends TextBufferGeometry>(

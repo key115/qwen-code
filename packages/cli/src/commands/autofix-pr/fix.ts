@@ -285,8 +285,9 @@ export function readSnapshotRoundId(
 // - 作成から FIX_SNAPSHOT_MAX_AGE_MS（30 分）以内
 // - スナップショット読み取り後に gate が新しいイベントを報告していない（reportedAt <= readAt）
 // どれかを満たさなければ no_background_fix で拒否し、スキルは前面（foreground）で修正する。
-// `!(reportedAt <= readAt)` という書き方は、readAt が NaN のときも比較結果が false → 否定で true になり、
-// 「比較できない場合は安全側（拒否）」に倒すため【推測】。
+// `!(reportedAt <= readAt)` という書き方は、readAt が NaN（スナップショットに readAt が無い）のときも
+// 比較結果が false → 否定で true になり、「比較できない場合は安全側（拒否）」に倒すため【推測】。
+// 一方 reportedAt が NaN（カーソルが読めない）の場合は `Number.isFinite(reportedAt)` で除外され、拒否しない。
 function assertRoundToFix(
   paths: AutofixPrPaths,
   prNumber: number,
@@ -331,7 +332,7 @@ function assertRoundToFix(
   // it after. A cursor that cannot be read says nothing here.
   // 周期のスナップショットが読んだ後の内容を gate が報告した場合、実行がキューに入っている。
   // 修正中にその周期が動くと処理対象なしと判断し、報告済みのイベントが二度と届かなくなる。
-  // 前面で修正して後続の周期をその後に保つ。
+  // 前面（foreground）での修正なら、その周期は修正の後に実行される。
   // 読めないカーソルはここでの根拠にしない。
   let reportedAt = Number.NaN;
   try {
@@ -381,7 +382,7 @@ export function runFixStart(args: FixStartArgs): AutofixPrFixAttempt & {
       );
     }
     // With what the skill reports: how that fix ends.
-    // この修正がどのように終わったかを、スキルが報告する内容に合わせて示す。
+    // 実行中の試行があれば、スキルが利用者に伝える内容（その修正がどう終わるか）を添えて拒否する。
     assertNoFixInFlight(paths, args.pr);
     // Only a round's sync (or a take-over, or cleanup) removes one its
     // session left behind, and the round then discards what it made.

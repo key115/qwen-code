@@ -13,7 +13,8 @@
 // ただし作業ツリーやブランチに PR に含まれない作業があるか、別のチェックアウトがブランチを使っていれば、利用者が引き継げるよう3つとも残す。
 
 // 【補足】このファイルの役割: `qwen autofix-pr cleanup <pr> [--force] [--take-over]` サブコマンド。
-// /autofix-pr スキルの「Stop」手順（PR のマージ・クローズ、ユーザーの停止指示など）から呼ばれる。
+// /autofix-pr スキル（packages/core/src/skills/bundled/autofix-pr/SKILL.md）の「Stop」節（PR のマージ・クローズ、
+// ユーザーの停止指示など）や、Start の取り消し時・単発実行（--once 等）の終了時に呼ばれる。
 // 監視には 2 種類ある:
 // - 通常の監視: prepare.ts が専用の git worktree とブランチ（paths.branch）を作る → 3 点セットで削除。
 // - in-place 監視: ユーザー自身のチェックアウトで直接作業する → 監視用ファイルと非公開 ref だけ削除。
@@ -120,7 +121,7 @@ export function unsavedWork(
         : untrustedGitfile(paths.worktreePath, trustRoot)) ??
       untrustedSubmodules(paths.worktreePath, trustRoot);
     // Not read: git would take the config of a git directory the tree holds.
-    // 中の Git ディレクトリの設定を git が読み込んでしまうため、ここでは参照しない。
+    // 信頼できない場合は中身を読まない（git を実行しない）。作業ツリー内にある Git ディレクトリの設定を git が採用してしまうため。
     if (untrusted !== null) return untrusted;
     // Inside a directory that is not a worktree of its own, git finds the
     // enclosing clone and would judge that instead.
@@ -232,7 +233,7 @@ export function runCleanup(
   } catch (err) {
     // An unreadable or PR-mismatched state file must not pin the watch:
     // --force removes only this PR's watch files without reading the state.
-    // 状態ファイルが読めないか PR 番号が一致しなくても監視を残し続けない。
+    // 状態ファイルが読めない・記録された PR 番号が食い違う、という理由で監視が消せないまま固定されてはならない。
     // --force なら状態を読まず、この PR 自身の監視ファイルだけを除く。
     if (!force) throw err;
     state = null;
@@ -242,10 +243,10 @@ export function runCleanup(
   // the work its worktree holds is still kept. The watch moves only as it
   // ends, under the lock below: moved before a step that fails, it would be
   // left owned by no running session, and its owner's gate would stop it.
-  // セッションが終了したか gate が PR の終了を確認した監視を別のセッションが止める場合、所有を引き継ぐ。
-  // --force と異なり作業ツリー内の成果は残す。
-  // 所有権を移すのは後のロックを取得して実際に終了するときだけ。
-  // それより前の手順が失敗しても、実行中の所有者がいなくなって元の gate が監視を止める状態を作らない。
+  // 別のセッションが残した監視（そのセッションが終了したもの、または gate が PR の終了を確認したもの）を止めるときは、
+  // 所有権を引き継ぐ。--force と異なり、作業ツリー内の成果は残す。
+  // 所有権を移すのは、後のロック内で実際に監視を終了するときだけ。失敗する手順より前に移してしまうと、
+  // どの実行中セッションにも所有されない監視が残り、その所有者の gate が監視を止めてしまうため。
   const takenFrom =
     state && !force && takeOver && state.sessionId !== currentSessionId()
       ? state.sessionId
@@ -354,7 +355,7 @@ export function runCleanup(
   // what is kept; and `resume` does not start its task again. A start does.
   // 3つとも保持する場合でも、監視自体は終了する。
   // タスクの削除より前にキューに入った実行や、同じセッションの別プロセスがまだ動いていても、保持した作業を破棄しないようヘルパーが拒否する。
-  // resume でそのタスクを再開せず、開始処理で改めて動かす。
+  // また resume ではそのタスクは再開されず、新たな start なら再開される。
   const endKept = (reason: string) => {
     if (!state) return;
     withWatchLock(paths, prNumber, () => {
@@ -368,7 +369,7 @@ export function runCleanup(
       // `_ended` は使わない変数であることを示す命名（eslint.config.js の varsIgnorePattern: "^_" で未使用警告を除外）。
       const { watch: _ended, ...rest } = current;
       // Ended under this session, as a stop of its own would.
-      // このセッション自身が監視を停止した場合と同じ状態で終了した。
+      // このセッション名義で終了扱いにする（このセッション自身が停止した場合と同じ形）。
       writeState(paths.statePath, {
         ...rest,
         sessionId: currentSessionId(),
@@ -385,7 +386,7 @@ export function runCleanup(
   // not, and the worktree would be gone before git said so: all three stay
   // until that checkout lets the branch go.
   // 別のチェックアウトで使われているブランチは --force でも git が削除を拒否する。
-  // 作業ツリーを先に消してからそれが分からないよう、相手がブランチを解放するまで3つとも残す。
+  // 削除を試みると git が拒否を返す前に作業ツリーだけが先に消えてしまうので、相手がブランチを解放するまで3つとも残す。
   const holder = branchHolder(root, paths.worktreePath, paths.branch);
   if (holder) {
     const reason = `${paths.branch} is checked out in ${holder.path}`;

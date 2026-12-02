@@ -410,8 +410,8 @@ export function registerWorkspaceAgentRoutes(
    * これは障害ではなく「待ち」である。そのため、ロックファイルのことなど尋ねていない相手に
    * それを引用した 500 を返すのではなく、呼び出し側が対処できる Retry-After 付きの 503 を返す。
    *
-   * 【補足】共通のエラー応答関数。ロック競合のメッセージなら 503 + `Retry-After: 11`
-   * （stale 窓 10 秒＋余裕 1 秒）、それ以外は 500 にエラーメッセージを載せる。
+   * 【補足】共通のエラー応答関数。ロック競合のメッセージなら 503 + `Retry-After: 11`、
+   * それ以外は 500 にエラーメッセージを載せる。11 秒は【推測】stale 窓 10 秒に余裕 1 秒を足した値。
    */
   const fail = (res: Response, error: unknown) => {
     const message = error instanceof Error ? error.message : String(error);
@@ -475,7 +475,8 @@ export function registerWorkspaceAgentRoutes(
           .map((agent) => agent.id),
       );
       // 【補足】`'local' as const` はリテラル型として固定する指定（string に広がらない）。
-      // レスポンス型のユニオン（'local' | 'external' など）に合わせるために必要。
+      // 【推測】下の hostRuntimes（kind: 'external'）と並べたときに kind を 'local' | 'external' の
+      // リテラルユニオンとして保ち、`execution.mode === 'local' ? localRuntime : ...` の型を正確にするため。
       const localRuntime = {
         id: LOCAL_AGENT_RUNTIME_ID,
         kind: 'local' as const,
@@ -579,8 +580,8 @@ export function registerWorkspaceAgentRoutes(
                 : sessionsForAgent.some((entry) => entry.hasTurnError)
                   ? 'error'
                   : 'idle';
-          // 【補足】`...(cond ? { key } : {})` は値があるときだけプロパティを含める定型句。
-          // JSON に `undefined` のキーを出さないためのもの。
+          // 【補足】`...(cond ? { key } : {})` は条件が真（truthy）のときだけプロパティを含める定型句。
+          // 条件が偽ならキー自体を作らないので、空文字列などもレスポンスから省かれる。
           return {
             id: agent.id,
             name: agent.name,
@@ -627,7 +628,7 @@ export function registerWorkspaceAgentRoutes(
   // 【補足】POST /hosts/enrollment: Agent Host 登録用の資格情報を発行する（201）。
   // ボディに `supersedesHostId` がある場合は既存 Host の置き換えであり、より強い認可
   // （strict な mutation ゲート）を要求する。そのため、ゲートをリクエストごとに選び分ける
-  // 小さなミドルウェアを先頭に挟んでいる（Express は配列状に並べたハンドラーを順に実行する）。
+  // 小さなミドルウェアを先頭に挟んでいる（Express は引数に並べたハンドラーを next() で順に実行する）。
   const enrollMutation = deps.mutate();
   const replaceMutation = deps.mutate({ strict: true });
   app.post(
