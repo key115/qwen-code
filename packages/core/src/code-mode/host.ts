@@ -4,6 +4,16 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: コードモードの「子プロセス側ホスト」。host-client.ts から別プロセスとして
+// 起動され（配布物では esbuild で codeModeHost.js にバンドル）、stdin で execute メッセージを受け取ると
+// QuickJS（WebAssembly 版の軽量 JavaScript エンジン）上でゲストコードを実行する。
+// Node.js の機能（process / require / fetch など）はゲストから一切見えず、ゲストが使えるのは
+// ここで注入した tools / ALL_TOOLS / text / image / audio / generatedImage / setTimeout /
+// clearTimeout / exit だけ、というサンドボックス構成になっている。
+// 主な制約: メモリ 64MiB、スタック 1MiB、CPU 時間予算 timeoutMs、タイマー 1024 個まで、出力・メディア上限。
+// 【補足】QuickJS の値は「ハンドル（QuickJSHandle）」として扱い、使い終わったら dispose() で明示的に
+// 解放する必要がある（GC 任せにできない WASM 側メモリのため）。コード中の dispose() はそのため。
+
 import { boundCodeModeOutput } from './output.js';
 
 import variant from '@jitl/quickjs-singlefile-mjs-release-sync';
@@ -33,10 +43,13 @@ const STACK_LIMIT_BYTES = 1024 * 1024;
 const MAX_LIVE_TIMERS = 1024;
 const MAX_TIMER_DELAY_MS = 2 ** 31 - 1;
 
+// 【補足】親プロセスへフレーム化したメッセージを stdout で送る。
 function write(message: HostMessage): void {
   process.stdout.write(encodeFrame(message));
 }
 
+// 【補足】任意の値（Error オブジェクト、ゲストから dump した値など）を人が読めるエラー文字列に変換する。
+// message があればそれを、無ければ JSON 化を試み、stack があれば後ろに連結し、最後に上限内へ切り詰める。
 function errorMessage(value: unknown): string {
   let message: string;
   if (value && typeof value === 'object') {
@@ -61,6 +74,9 @@ function errorMessage(value: unknown): string {
   return boundCodeModeOutput(message, CODE_MODE_MAX_OUTPUT_CHARS);
 }
 
+// 【補足】ホスト（Node 側）の値を QuickJS 内の値へ変換する。JSON 文字列を二重に stringify して
+// `JSON.parse("...")` というソースを作り、VM 内で評価することで安全に値を複製する
+// （ホストのオブジェクト参照をゲストへ直接渡さないため）。
 function jsonHandle(vm: QuickJSContext, value: unknown): QuickJSHandle {
   const source = `JSON.parse(${JSON.stringify(JSON.stringify(value))})`;
   const parsed = vm.evalCode(source, 'host-value.js');
@@ -72,6 +88,7 @@ function jsonHandle(vm: QuickJSContext, value: unknown): QuickJSHandle {
   return parsed.value;
 }
 
+// 【補足】ゲストの text() 呼び出し内容を出力に追記する（2 回目以降は改行区切り）。文字列以外は JSON 化。
 function appendBounded(
   output: string,
   value: unknown,
@@ -87,6 +104,8 @@ function appendBounded(
   return boundCodeModeOutput(output + next, maxOutputChars);
 }
 
+// 【補足】ゲストコードの戻り値（return した値）を上限内に収める。上限内ならそのまま返し、
+// 超える場合は「切り詰め済み」プレフィックス付きの JSON 文字列に置き換える。
 function boundedValue(value: unknown, maxChars: number): unknown {
   let serialized: string | undefined;
   try {
@@ -111,6 +130,9 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+// 【補足】MIME タイプと base64 文字列を検証して正規化する。検証内容:
+// MIME が `${kind}/` で始まる / base64 文字種のみ / 長さ % 4 が 1 でない（base64 として不可能な長さ）/
+// パディングがある場合は長さが 4 の倍数。bytes はデコード後のおおよそのバイト数。不正なら undefined。
 function normalizeBase64Media(
   kind: 'image' | 'audio',
   mimeTypeValue: unknown,
@@ -139,6 +161,9 @@ function normalizeBase64Media(
   };
 }
 
+// 【補足】ゲストの image() / audio() の引数を受け付ける形式に正規化する。
+// 画像は MCP の ImageContent 形式（{ type: 'image', mimeType, data }）か data URL、
+// 音声は data URL（`data:audio/xxx;base64,...`）のみ。それ以外は例外でゲストへエラーを返す。
 function normalizeMedia(
   kind: 'image' | 'audio',
   value: unknown,
@@ -170,6 +195,8 @@ function normalizeMedia(
   return media;
 }
 
+// 【補足】ゲストの generatedImage() 用。tools.image_gen() の成功結果オブジェクトをそのまま受け取り、
+// 中の画像群と出力テキスト（ヒント）を取り出す。形が合わなければ例外。
 function normalizeGeneratedImage(value: unknown): {
   images: NormalizedMedia[];
   outputHint: string;
@@ -193,6 +220,16 @@ function normalizeGeneratedImage(value: unknown): {
   };
 }
 
+// 【補足】ゲストコードを 1 回実行する本体。手順:
+//   1. 上限値のクランプと QuickJS ランタイム/コンテキストの生成（メモリ・スタック制限と割り込みハンドラ設定）
+//   2. ホスト関数（__callTool 等）をグローバルに登録
+//   3. setup.js を評価して、ホスト関数をクロージャに閉じ込めた安全な API（tools 等）を定義し、
+//      危険なグローバル（process, require, fetch など）を削除
+//   4. ゲストソースを async 即時関数で包んで評価し、その Promise の決着・ホスト障害・terminate の
+//      いずれか早いものを待つ（Promise.race）
+//   5. complete か error を親へ送信し、finally でタイマー・保留 Promise・VM を解放
+// 【補足】CPU 予算: 割り込みハンドラ（setInterruptHandler）が true を返すと QuickJS が実行を中断する。
+// ツール結果待ちやタイマー待ちの間（cpuPaused）は予算を消費しないよう一時停止している。
 async function execute(message: ExecuteMessage): Promise<void> {
   if (message.source.length > CODE_MODE_MAX_SOURCE_CHARS) {
     throw new Error('JavaScript source exceeds the size limit.');
@@ -237,6 +274,9 @@ async function execute(message: ExecuteMessage): Promise<void> {
     cpuDeadline = Date.now() + remainingCpuMs;
     cpuPaused = false;
   };
+  // 【補足】QuickJS 内の保留ジョブ（Promise の then コールバック等のマイクロタスク）を実行する。
+  // QuickJS は自動ではイベントループを回さないため、ツール結果の反映やタイマー発火のたびに手動で呼ぶ。
+  // 実行後もツール待ちやタイマーが残っていれば CPU 予算を一時停止する。
   const executePendingJobs = (): void => {
     resumeCpuBudget();
     const jobs = runtime.executePendingJobs();
@@ -265,6 +305,11 @@ async function execute(message: ExecuteMessage): Promise<void> {
     for (const { bytes: _bytes, ...item } of items) content.push(item);
   };
 
+  // 【補足】終了待ち用の Promise を 2 つ用意する。
+  //   - termination: 親から terminate が来たら undefined で解決（ゲストの結果を待たずに終わる）
+  //   - hostFailure: タイマーコールバック内の例外など、ホスト側の障害で reject
+  // `let x!: T` の `!` は「後で必ず代入される」とコンパイラに伝える明確な代入アサーション
+  // （Promise コンストラクタ内で代入するため、通常の初期化チェックを回避している）。
   let resolveTermination!: () => void;
   const termination = new Promise<undefined>((resolve) => {
     resolveTermination = () => resolve(undefined);
@@ -289,6 +334,7 @@ async function execute(message: ExecuteMessage): Promise<void> {
     clearTimeout(timer.handle);
     timer.callback.dispose();
   };
+  // 【補足】Node の setTimeout から呼ばれ、登録済みのゲスト側コールバックを VM 内で実行する。
   const fireTimer = (timerId: number): void => {
     const timer = timers.get(timerId);
     if (!timer) return;
@@ -310,6 +356,8 @@ async function execute(message: ExecuteMessage): Promise<void> {
     }
   };
 
+  // 【補足】親から届いた tool_result を、ゲスト側で待っている Promise（deferred）に反映する。
+  // 成功なら結果を VM 内の値に変換して resolve、失敗ならゲストの Error として reject する。
   const settleTool = (toolResult: ToolResultMessage): void => {
     const deferred = pending.get(toolResult.id);
     if (!deferred) return;
@@ -348,6 +396,8 @@ async function execute(message: ExecuteMessage): Promise<void> {
   };
   process.stdin.on('data', onData);
 
+  // 【補足】ゲストの tools.xxx(args) の実体。名前と引数を検証し、連番 ID と VM 内 Promise を作って
+  // 親へ tool_call を送り、その Promise をゲストへ返す（結果は後で settleTool が決着させる）。
   try {
     const callTool = vm.newFunction('__callTool', (nameHandle, argsHandle) => {
       const name = vm.getString(nameHandle);
@@ -402,6 +452,8 @@ async function execute(message: ExecuteMessage): Promise<void> {
     vm.setProp(vm.global, '__appendGeneratedImage', appendGeneratedImage);
     appendGeneratedImage.dispose();
 
+    // 【補足】ゲスト用の setTimeout。コールバックのハンドルを dup()（参照を複製して保持）し、
+    // Node 側の実タイマーで発火させる。遅延は 0〜2^31-1 ms に丸め、同時に生存できるタイマー数も制限する。
     const setTimeoutHelper = vm.newFunction(
       '__setTimeout',
       (callbackHandle, delayHandle) => {
@@ -440,6 +492,12 @@ async function execute(message: ExecuteMessage): Promise<void> {
     vm.setProp(vm.global, '__clearTimeout', clearTimeoutHelper);
     clearTimeoutHelper.dispose();
 
+    // 【補足】以下の setup.js（テンプレートリテラル内のゲスト側コード）で行うこと:
+    //   - 登録した __xxx ホスト関数をローカル変数に退避してからグローバルから削除（ゲストが直接触れない）
+    //   - tools を Proxy で包み、未知のツール名へのアクセスを例外にする（タイプミスを早期に検知）
+    //   - tools / text / exit などを書き換え・再定義不可（writable/configurable: false）で定義
+    //   - exit() は特別な凍結オブジェクトを throw し、ゲストの外側ラッパーがそれを正常終了として扱う
+    //   - process / require / fetch / WebAssembly など外部アクセスや並行処理に使えるグローバルを削除
     const toolEntries = toolNames
       .map(
         (name) =>
@@ -501,6 +559,8 @@ async function execute(message: ExecuteMessage): Promise<void> {
     }
     setup.value.dispose();
 
+    // 【補足】ゲストソースを async 関数本体として埋め込む。これによりゲストはトップレベルで
+    // await や return を書ける。exit() による脱出（__codeModeExit）は undefined を返す正常終了扱い。
     const evaluated = vm.evalCode(
       `
       (async () => {
@@ -559,6 +619,10 @@ async function execute(message: ExecuteMessage): Promise<void> {
   }
 }
 
+// 【補足】プロセスのエントリポイント（モジュール読み込み時に実行される）。stdin から最初の execute を
+// 受け取ったら 1 度だけ実行する（started フラグ）。2 回目以降の execute や他種別はここでは無視し、
+// tool_result / terminate は execute() 内で登録した別リスナーが処理する。
+// 実行完了後は stdin を pause してイベントループを空にし、プロセスを自然終了させる。
 const decoder = new FrameDecoder<ParentMessage>();
 let started = false;
 process.stdin.on('data', (chunk: Buffer) => {

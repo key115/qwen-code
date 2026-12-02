@@ -4,6 +4,14 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: AUTO 権限モードで「この MCP ツール呼び出しを許可してよいか」を
+// 判定する分類器（classifier。LLM による安全性判定）に渡す入力オブジェクトを組み立てる。
+// サーバー名・ツール名・アノテーション・引数を、文字数予算（budget）内に収まるよう切り詰めて
+// 射影（projection）する。切り詰めた箇所には必ずマーカーを残す。
+// 主な呼び出し元: packages/core/src/tools/mcp-tool.ts の
+// DiscoveredMCPToolInvocation.toAutoClassifierInput() → buildMcpClassifierInput()。
+// 関連: packages/core/src/permissions/classifier-prompts/（分類器プロンプト。ANNOTATION_KEYS を参照するテストあり）。
+// 【補足】`import type` は型情報だけを読み込む構文で、コンパイル後の JS には残らない（Java には相当なし）。
 import type { McpToolAnnotations } from './mcp-tool.js';
 
 /**
@@ -29,6 +37,26 @@ import type { McpToolAnnotations } from './mcp-tool.js';
  * in-place marker of the form `…[truncated N chars]` or `[omitted: …]`, and
  * the top-level `arguments_truncated` / `name_truncated` flags are set.
  * Omitted content is never presented as absent.
+ *
+ * 日本語
+ * AUTO モードの分類器（classifier）向けに MCP ツール呼び出しを射影（projection）したもの。
+ *
+ * MCP ツールはサードパーティのプロセスが提供するため、分類器はツール名だけでは判断できない。
+ * 例えば `mcp__slack__post_message` は `{ text: "hi" }` なら無害だが、`.env` の内容を渡せば
+ * データ持ち出し（exfiltration）になる。引数こそがエージェントがそのサーバーへ送ろうとしている
+ * ものであり、分類器の「データ持ち出し」「外部システムへの書き込み」ルールは引数に対してのみ
+ * 適用できる。
+ *
+ * 射影には上限があり、1 回の呼び出しで高速分類器のコンテキストウィンドウを溢れさせたり、
+ * タイムアウトを使い果たしたりしないようにしている。上限は *シリアライズ後* のサイズに対して
+ * かかる: 出力される各文字列（値・キー・マーカー）は JSON エンコード後の長さに、分類器が受け取る
+ * 整形済み（pretty-printed）形式の 1 行あたりのオーバーヘッドを加えて課金され、共有予算が尽きた
+ * 時点でコンテナ（配列/オブジェクト）の走査を止める。そのため整形済み出力は
+ * {@link MCP_CLASSIFIER_MAX_TOTAL_CHARS} に、ネスト階層ごとに高々 1 個のマーカーを加えた範囲に収まる。
+ *
+ * 切り詰めは常に分類器から見える: 切った箇所には `…[truncated N chars]` または `[omitted: …]`
+ * 形式のマーカーがその場に残り、トップレベルの `arguments_truncated` / `name_truncated`
+ * フラグも立つ。省略した内容を「存在しない」かのように見せることは決してない。
  */
 
 /** Max characters kept from any single string value or key. */

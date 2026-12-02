@@ -4,6 +4,19 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: Git ワークツリー（git worktree）の作成・一覧・削除・状態判定を担う中核サービス。
+// - GitWorktreeService クラス: セッション単位のワークツリー（Arena/エージェント用）と、
+//   ユーザー向けの汎用ワークツリー（`worktree-<slug>` ブランチ）の作成/削除、未コミット変更（dirty state）の
+//   持ち越し（carry）、.git/info/exclude の管理などを行う。
+// - worktreeHasWork() などの判定関数: 「このワークツリーを消してもユーザーの作業を失わないか」を
+//   fail-closed（判定不能なら「作業あり」= 保持）で判定する。CLI 起動時の掃除や daemon の reaper が使う。
+// - セッションマーカー（.qwen-session）: どのセッションがワークツリーを所有しているかを記録するファイルの
+//   作成・読み取り・所有権移転を、シンボリックリンク攻撃や競合に耐える形で行う。
+// 主な呼び出し元: packages/core/src/tools/enter-worktree.ts / exit-worktree.ts、
+// packages/core/src/agents/arena/ArenaManager.ts、packages/core/src/services/worktreeCleanup.ts、
+// packages/cli/src/serve/branch-worktree-preparation.ts、packages/cli/src/serve/server/worktree-retention.ts など。
+// 文中の (R9-6) や (P1) などはレビュー指摘の番号と思われる【推測】。
+
 import nodeFs from 'node:fs';
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
@@ -35,10 +48,10 @@ import {
 
 const debugLogger = createDebugLogger('GIT_WORKTREE_SERVICE');
 
-/** Prefix applied to every general-purpose worktree branch. */
+/** Prefix applied to every general-purpose worktree branch. （汎用ワークツリーのブランチすべてに付ける接頭辞） */
 export const WORKTREE_BRANCH_PREFIX = 'worktree-';
 
-/** Returns the canonical branch name for a worktree slug. */
+/** Returns the canonical branch name for a worktree slug. （ワークツリーのスラッグ（slug: 短い識別名）から正規のブランチ名を返す） */
 export function worktreeBranchForSlug(slug: string): string {
   return `${WORKTREE_BRANCH_PREFIX}${slug}`;
 }
@@ -51,6 +64,14 @@ export function worktreeBranchForSlug(slug: string): string {
  * stripping the fixed `refs/heads/` prefix recovers the exact branch name
  * even for a branch literally named `heads/foo`. A detached HEAD reports
  * `HEAD`, which is returned unchanged for the caller to interpret.
+ *
+ * 日本語
+ * `rev-parse --symbolic-full-name HEAD` の結果から素のブランチ名を取り出す。
+ * `--abbrev-ref` は同名のタグ（や他の ref）があって曖昧なとき短縮名を `heads/<name>` と
+ * 修飾してしまい、サイドカー（sidecar: 付随して保存される記録ファイル）に記録した素の名前と一致しなくなる。
+ * 完全な ref は名前空間に依存しないので、固定の `refs/heads/` 接頭辞を外せば、
+ * `heads/foo` という名前のブランチであっても正確なブランチ名を復元できる。
+ * detached HEAD（ブランチに紐付かない HEAD）では `HEAD` が返るので、そのまま返して呼び出し側に解釈を任せる。
  */
 function bareBranchName(symbolicRef: string): string {
   return symbolicRef.startsWith('refs/heads/')
@@ -68,7 +89,20 @@ function bareBranchName(symbolicRef: string): string {
  * would otherwise leave the error unset and record a carry that never landed
  * (or an empty "nothing to carry"). Judge by the real process exit status so
  * any non-zero exit surfaces, regardless of which stream git reported on.
+ *
+ * 日本語
+ * 未コミット変更の持ち越し（dirty-carry）で使う `stash apply` / `stash create` 呼び出し用のエラー判定。
+ * simple-git の既定動作は「終了コードが非 0 かつ stderr が空でない」ときだけエラーとみなす
+ * （`exitCode && stdErr.length`）。しかし git が stderr を空のまま失敗するケースがある —
+ * CI 環境の git ビルドでは index ロックが保持されている／git ディレクトリが読み取り専用のとき
+ * apply が非 0 で終了しつつ resolve し、git 2.39.5 では `stash create` が両ストリームに何も出さず
+ * 終了コード 1 になることが観測された。このままだとエラーが設定されず、実際には適用されていない
+ * 持ち越しを記録してしまう（あるいは空の「持ち越すものなし」になる）。
+ * そこで実際のプロセス終了ステータスで判定し、どのストリームに出力されたかに関係なく非 0 終了を必ずエラーにする。
  */
+// 【補足】SimpleGitOptions['errors'] は simple-git に渡すカスタムエラー判定関数の型。
+// NonNullable<T> は T から null/undefined を除いた型（TypeScript の組み込みユーティリティ型）。
+// 戻り値 undefined は「エラーではない」、Error を返すと simple-git がその Error で reject する。
 export const carryApplyErrorDetection: NonNullable<
   SimpleGitOptions['errors']
 > = (error, result) => {
@@ -86,6 +120,12 @@ export const carryApplyErrorDetection: NonNullable<
  * whether the current session is allowed to drop the worktree. Marker
  * writers keep it and ownership-transfer temp files out of commits via
  * the repository's common `.git/info/exclude`.
+ *
+ * 日本語
+ * ワークツリー内に置くセッションマーカーのファイル名。ワークツリー作成時に作られ、
+ * `exit_worktree` ツールが「現在のセッションがこのワークツリーを破棄してよいか」を判断するために参照する。
+ * マーカーを書く側は、リポジトリ共通の `.git/info/exclude` を使って、マーカー本体と
+ * 所有権移転時の一時ファイルがコミットに含まれないようにする。
  */
 export const WORKTREE_SESSION_FILE = '.qwen-session';
 const WORKTREE_SESSION_MARKER_MAX_BYTES = 512;
@@ -99,11 +139,23 @@ const WORKTREE_SESSION_MARKER_MAX_BYTES = 512;
  * Half the journal cap leaves room for the rest of the record. Overlays
  * above the bound are not carried (fail-open to committed state), keeping
  * every created worktree rollbackable.
+ *
+ * 日本語
+ * 持ち越したオーバーレイ（carried overlay: 元チェックアウトの未コミット変更をワークツリーに重ねたもの）の
+ * パス一覧をシリアライズしたときの上限サイズ。ブランチ準備ジャーナル（journal）は `carriedPaths` を永続化し、
+ * その読み取り側は 64 KiB（`BRANCH_WORKTREE_JOURNAL_MAX_BYTES`）を超えるレコードを拒否する。
+ * 記録できないほど大きいオーバーレイがあると、以降のすべてのフェーズ遷移（ロールバック自身の遷移も含む）が
+ * 例外を投げ、ワークツリーとジャーナルが取り残される。ジャーナル上限の半分にしてレコードの他の部分の余地を残す。
+ * 上限を超えるオーバーレイは持ち越さず（fail-open でコミット済み状態にする）、作成したすべてのワークツリーを
+ * ロールバック可能に保つ。
  */
 export const CARRIED_PATHS_MAX_BYTES = 32 * 1024;
 
 /** Root-level staged marker siblings (`.qwen-session.<hex>.tmp`), matching
  * the anchored info/exclude rule. */
+// ルート直下にステージされたマーカーの兄弟一時ファイル（`.qwen-session.<hex>.tmp`）。
+// info/exclude のルート固定ルールと一致させている。
+// 【補足】replace(...) は正規表現の特殊文字をエスケープする定番パターン。
 const WORKTREE_SESSION_TMP_PATTERN = new RegExp(
   `^${WORKTREE_SESSION_FILE.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\.[^/]*\\.tmp$`,
 );
@@ -126,6 +178,16 @@ export class WorktreeSessionMarkerOwnerChangedError extends Error {
  * `conflict`. When `restoreFailed` is true the restore itself failed (locked
  * index, read-only git dir) and the worktree may still hold a half-applied
  * overlay — a fail-open caller must NOT baseline it as committed user state.
+ *
+ * 日本語
+ * 持ち越し（dirty carry）の追跡ファイルのスナップショットをきれいに適用できなかったことを表すエラー。
+ * ワークツリーのベースと衝突した（3-way の `stash apply` がコンフリクトマーカーと未マージの index エントリを
+ * 書いた、`conflict: true`）か、書き込めない index などの環境要因で失敗した（`conflict: false`）かのどちらか。
+ * `restoreFailed` が false ならワークツリーはコミット済み状態に戻されている。呼び出し側はオーバーレイを
+ * 「持ち越し済み」と表示してはならず、`conflict` で内容の衝突と環境要因の失敗を区別できる。
+ * `restoreFailed` が true のときは復元そのものが失敗しており（index ロック、読み取り専用 git ディレクトリ）、
+ * ワークツリーに中途半端に適用されたオーバーレイが残っている可能性がある — fail-open な呼び出し側は
+ * それをコミット済みのユーザー状態としてベースライン化してはならない。
  */
 export class WorktreeDirtyCarryConflictError extends Error {
   readonly conflict: boolean;
@@ -174,6 +236,20 @@ export const DISPOSABLE_IGNORED_ROOTS: ReadonlySet<string> = new Set([
  * untracked symlink is still waived by the general symlink waiver (it holds no
  * data in this checkout — removing it only unlinks it); any other non-regular
  * carried entry reads as work, the conservative direction (R5-6).
+ *
+ * 日本語
+ * ワークツリー作成時に持ち越したダーティなオーバーレイ（dirty overlay）の 1 パスと、持ち越し時点の
+ * 内容の同一性（content identity）。管理セッションの「作業あり」判定（has-work gate）は、現在の状態が
+ * この同一性と一致している間だけ持ち越しパスを免除する。セッションが持ち越したファイルをステージ・削除・
+ * 追加編集した場合、それは元チェックアウトにない新しい作業なので、判定は作業とみなし、
+ * reaper（不要ワークツリーの回収処理）はスナップショットを取らなければならない。パスの一致だけでは
+ * 元の持ち越しコピーと同じパスへの後からの編集を区別できない。
+ *
+ * `hash === null` は持ち越した削除（持ち越しでパスが消された）を表し、そのパスがそれ以外の状態なら新しい作業。
+ * `executable` は持ち越したファイルの実行ビットで、モードだけの変更も新しい作業になる。
+ * 通常ファイル以外（シンボリックリンク、ディレクトリ）は内容の同一性を持たない。持ち越した未追跡の
+ * シンボリックリンクは一般のシンボリックリンク免除で免除される（このチェックアウト内にデータを持たず、
+ * 消してもリンクが外れるだけ）。それ以外の通常ファイルでない持ち越しエントリは、保守的な方向として作業とみなす。
  */
 export interface CarriedEntry {
   path: string;
@@ -189,6 +265,17 @@ export interface CarriedEntry {
  * symlink falls to the general symlink waiver; other non-regular entries read
  * as work). Rejects on a read/hash failure — a caller that cannot describe
  * the overlay must not record an exemption it cannot later verify.
+ *
+ * 日本語
+ * ワークツリー内のオーバーレイパスについて、持ち越し時点の内容の同一性を計算する。
+ * 存在しないパスは「持ち越した削除」、通常ファイルは `git hash-object --no-filters`（生バイト、
+ * argv の長さを抑えるためバッチ処理）でハッシュし実行ビットも記録する。通常ファイル以外は省く
+ * （未追跡シンボリックリンクは一般のシンボリックリンク免除に任せ、その他は作業とみなされる）。
+ * 読み取り/ハッシュに失敗したら reject する — オーバーレイを記述できない呼び出し側は、
+ * 後で検証できない免除を記録してはならない。
+ *
+ * 【補足】処理の流れ: 1) 各パスを lstat（リンクを辿らない stat）して ENOENT なら削除扱い、
+ * 2) 通常ファイルだけを present に集め、3) 200 件ずつ hash-object で blob ハッシュを得る。
  */
 export async function computeCarriedIdentities(
   worktreePath: string,

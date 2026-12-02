@@ -4,6 +4,17 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: チャネル連携（Slack/DingTalk 等の外部チャットとの接続）の
+// 永続レコード 2 種のスキーマ検証と状態遷移ルールを定義する。
+// - ChannelRoute（managed-channel_route）: 外部チャットのスコープ（送信者/チャット/スレッド）と
+//   1 つのセッションの対応付け（ルーティング）
+// - ChannelDelivery（managed-channel_delivery）: セッションの結果をチャネルへ送信する 1 件の配信計画。
+//   複数セグメントに分割され、セグメントごとに送信受領（receipt）を記録する
+// parse* は JSON を厳格に検証して不変オブジェクトにし、is*Start / is*Successor は
+// 「新規作成として妥当か」「前の版から次の版への更新として妥当か」を判定する。
+// 主な利用箇所: managed-session-authority.ts（レコード書き込みの検証）、
+// managed-extension-projection.ts、packages/cli/src/serve/hosted-channel-session.ts。
+// 操作側（作成・更新レコードの組み立て）は managed-channel-operations.ts。
 import {
   isExtensionRunStart,
   isExtensionRunSuccessor,
@@ -32,8 +43,21 @@ import {
 // contracts/managed-channel-record-v1.fixtures.json pin both validators,
 // and ManagedChannelRecords in packages/managed-agent-server
 // replays the same cases.
+//
+// 日本語
+// #12827 の H5a: `managed-channel_route` と `managed-channel_delivery` のレコード本体（スキーマ
+// バージョン 1）。ルートは、認証済みの（インスタンス, アカウント, 送信者, チャット, スレッド）スコープ
+// 1 つを 1 つのセッションに結び付ける永続的なバインディング。配信は、そのバインディングを通じて
+// 送り出される 1 件の正式な結果で、deliveryId をチェーンキーとし、セグメントごとに受領を 1 つ持つ。
+// どちらもセッションのタスクではないため、taskKind は null で登録される。両ドメインとも、
+// それぞれの生成側を出荷するスライス（H5b 受信、H5c 送信）までは送信（submission）が無効のまま。
+// 共有フィクスチャ contracts/managed-channel-record-v1.fixtures.json が両方の検証器を固定し、
+// packages/managed-agent-server の ManagedChannelRecords も同じケースをリプレイする。
 
-/** The route scope kinds, preserving the Legacy router's semantics. */
+/** The route scope kinds, preserving the Legacy router's semantics. （ルートのスコープ種別。従来（Legacy）ルーターの意味論を維持している） */
+// 【補足】`as const` を付けた配列から `(typeof X)[number]` で要素のユニオン型
+// （'user' | 'chat_thread' | 'thread' | 'single'）を導出する TypeScript の定番パターン。
+// Java の enum に近いが、実体は文字列リテラル。
 export const CHANNEL_ROUTE_SCOPE_KINDS = [
   'user',
   'chat_thread',
@@ -42,7 +66,7 @@ export const CHANNEL_ROUTE_SCOPE_KINDS = [
 ] as const;
 export type ChannelRouteScopeKind = (typeof CHANNEL_ROUTE_SCOPE_KINDS)[number];
 
-/** The most segments one delivery plan may carry. */
+/** The most segments one delivery plan may carry. （1 つの配信計画が持てるセグメントの最大数） */
 export const CHANNEL_DELIVERY_MAX_SEGMENTS = 64;
 
 export interface ChannelRouteScope {
@@ -56,14 +80,14 @@ export interface ChannelRoute {
   readonly routeId: string;
   readonly channelInstanceId: string;
   readonly accountId: string;
-  /** The provider-side account generation: a re-key advances it. */
+  /** The provider-side account generation: a re-key advances it. （プロバイダー側アカウントの世代。鍵の再発行で進む） */
   readonly accountGeneration: number;
-  /** The route binding revision: a rebind or rollover advances it. */
+  /** The route binding revision: a rebind or rollover advances it. （ルートのバインディング改訂番号。再バインドやロールオーバーで進む） */
   readonly routeRevision: number;
   readonly rootSessionId: string;
   readonly sessionId: string;
   readonly scope: ChannelRouteScope;
-  /** The admission policy (allowed senders, gates) as a durable pin. */
+  /** The admission policy (allowed senders, gates) as a durable pin. （受け入れポリシー（許可する送信者、ゲート）を永続参照として固定したもの） */
   readonly policyRef: ManagedSessionDurableRef;
   readonly run: ExtensionRun;
 }
@@ -71,7 +95,7 @@ export interface ChannelRoute {
 export interface ChannelDeliveryReceipt {
   readonly providerMessageId: string;
   readonly acceptedAt: number;
-  /** The provider's send response, when one was retained. */
+  /** The provider's send response, when one was retained. （プロバイダーの送信応答。保持した場合のみ） */
   readonly proofRef: ManagedSessionDurableRef | null;
 }
 
@@ -85,10 +109,10 @@ export interface ChannelDeliverySegment {
 export interface ChannelDelivery {
   readonly deliveryId: string;
   readonly routeId: string;
-  /** The route binding revision the delivery was planned against. */
+  /** The route binding revision the delivery was planned against. （この配信を計画した時点のルート改訂番号） */
   readonly routeRevision: number;
   readonly sourceTurnId: string;
-  /** The formal result the segments were split from. */
+  /** The formal result the segments were split from. （セグメント分割の元になった正式な結果） */
   readonly contentRef: ManagedSessionDurableRef;
   readonly segments: readonly ChannelDeliverySegment[];
   readonly cancelRequested: boolean;
@@ -120,7 +144,7 @@ const DELIVERY_KEYS = [
 const SCOPE_KEYS = ['kind', 'senderId', 'chatId', 'threadId'] as const;
 const SEGMENT_KEYS = ['segmentId', 'ordinal', 'contentRef', 'receipt'] as const;
 const RECEIPT_KEYS = ['providerMessageId', 'acceptedAt', 'proofRef'] as const;
-/** The route fields a rebind revision may change, and only then. */
+/** The route fields a rebind revision may change, and only then. （再バインドで改訂番号が上がるときに限り変更してよいルートのフィールド） */
 const REBIND_KEYS = [
   'accountGeneration',
   'routeRevision',
@@ -139,6 +163,8 @@ function fail(message: string): never {
   throw new ManagedSessionRecordError(message);
 }
 
+// 【補足】プレーンオブジェクトで、キーが keys と完全一致することを検証し、浅いコピーを返す。
+// プロトタイプ検査により、クラスインスタンス等の混入も拒否する。
 function closed<Key extends string>(
   value: unknown,
   keys: readonly Key[],
@@ -197,6 +223,11 @@ function parseScope(value: ManagedSessionJsonValue): ChannelRouteScope {
   // sender inside its chat, thread keys on the thread when there is one and
   // on the chat else, chat_thread keys on the chat and only refines to one
   // of its threads, and single keys on the instance alone.
+  // 従来のルーティングキーがスコープごとに導く担い手: user はチャット内の送信者をキーにし、
+  // thread はスレッドがあればスレッド、無ければチャットをキーにし、chat_thread はチャットを
+  // キーにしつつそのスレッドの 1 つに絞り込むだけで、single はインスタンスのみをキーにする。
+  // 【補足】つまり各 kind で非 null であるべき ID の組み合わせが決まっており、それ以外は不正。
+  // thread の `(chatId === null) !== (threadId === null)` は「どちらか一方だけ」（XOR）の意味。
   const { senderId, chatId, threadId } = scope;
   const carries =
     scope.kind === 'user'
@@ -212,6 +243,8 @@ function parseScope(value: ManagedSessionJsonValue): ChannelRouteScope {
   return Object.freeze(scope);
 }
 
+// 【補足】ルートに付随する実行状態（ExtensionRun）は effectId=routeId だけを持ち、
+// 定義・実行・配信などの他の要素を持ってはならない。
 function routeRun(value: unknown, routeId: string): ExtensionRun {
   const run = parseExtensionRun(value);
   if (
@@ -269,6 +302,9 @@ function parseSegments(
   // plan through every check and betraying its JSON round-trip when the
   // holes serialize as null; walk every index so a hole fails as a
   // non-object entry.
+  // Array.prototype.map は空きスロットを黙って飛ばすため、疎な（sparse）計画がすべての検査を
+  // すり抜け、穴が null としてシリアライズされたときに JSON の往復で内容が変わってしまう。
+  // そこで全インデックスを走査し、穴はオブジェクトでない要素として失敗させる。
   const segments: ChannelDeliverySegment[] = [];
   for (let index = 0; index < value.length; index += 1) {
     const body = closed(value[index], SEGMENT_KEYS);
@@ -296,6 +332,8 @@ function parseSegments(
   return Object.freeze(segments);
 }
 
+// 【補足】配信の実行状態は effectId と deliveryId がともに deliveryId で、
+// delivery.target が 'channel' の配信ラインを必ず持つ。
 function deliveryRun(value: unknown, deliveryId: string): ExtensionRun {
   const run = parseExtensionRun(value);
   if (
@@ -327,9 +365,14 @@ export function parseChannelDelivery(value: unknown): ChannelDelivery {
   const receipts = segments.map((segment) => segment.receipt !== null);
   const settled = receipts.filter(Boolean).length;
   const state = run.delivery!.state;
+  // 【補足】配信ライン状態（run.delivery.state）と、実行状態（run.state）・受領済みセグメント数の
+  // 組み合わせが整合しているかの対応表。現在の配信状態に対応するエントリが true でなければ不正。
+  // 例: delivered は run が settled かつ全セグメントに受領がある場合のみ。
   const pins: Record<string, boolean> = {
     // reserved is out in the pin's favor: a delivery exists only once it is
     // planned, and the run block refuses a reserved state with a delivery.
+    // reserved はこの対応表に含めない: 配信は計画されて初めて存在し、run 側も
+    // 配信付きの reserved 状態を拒否するため。
     planned: run.state === 'admitted' && settled === 0,
     sending:
       (run.state === 'running' ||
@@ -350,6 +393,7 @@ export function parseChannelDelivery(value: unknown): ChannelDelivery {
     rejected: run.state === 'failed' && settled < segments.length,
     // A cancellation is always someone's committed act, so the request
     // flag is part of the cancelled fact.
+    // キャンセルは必ず誰かの確定した行為なので、要求フラグもキャンセル済みという事実の一部となる。
     cancelled:
       run.state === 'cancelled' && settled === 0 && body.cancelRequested,
   };
@@ -370,6 +414,7 @@ export function parseChannelDelivery(value: unknown): ChannelDelivery {
   });
 }
 
+// 【補足】検証エラー（ManagedSessionRecordError）を false に変換する。それ以外の例外は再送出。
 function accepts(check: () => boolean): boolean {
   try {
     return check();
@@ -379,14 +424,17 @@ function accepts(check: () => boolean): boolean {
   }
 }
 
+// 【補足】JSON 文字列化による簡易的な深い等価比較（凍結済みでキー順が一定のレコード同士を前提）。
 function same(left: unknown, right: unknown): boolean {
   return JSON.stringify(left) === JSON.stringify(right);
 }
 
+// 【補足】新規作成されるルートとして妥当か（実行状態が開始状態か）。
 export function isChannelRouteStart(value: unknown): boolean {
   return accepts(() => isExtensionRunStart(parseChannelRoute(value).run));
 }
 
+// 【補足】新規作成される配信として妥当か（開始状態・キャンセル未要求・受領なし）。
 export function isChannelDeliveryStart(value: unknown): boolean {
   return accepts(() => {
     const record = parseChannelDelivery(value);
@@ -398,6 +446,11 @@ export function isChannelDeliveryStart(value: unknown): boolean {
   });
 }
 
+// 【補足】ルートの更新規則:
+// - routeId/インスタンス/アカウント/スコープは不変、実行状態は正しい遷移であること
+// - 終端状態（settled/failed/cancelled）になった後は一切変更不可
+// - 改訂番号が同じなら REBIND_KEYS も不変。改訂番号を上げるなら +1 ちょうどで、
+//   アカウント世代は後退してはならない
 export function isChannelRouteSuccessor(
   previous: unknown,
   next: unknown,
@@ -427,6 +480,8 @@ export function isChannelRouteSuccessor(
   });
 }
 
+// 【補足】配信の更新規則: 識別情報・計画内容・セグメント構成は不変、既存の受領は書き換え不可、
+// キャンセル要求は取り消し不可、実行状態は正しい遷移、終端後は変更不可。
 export function isChannelDeliverySuccessor(
   previous: unknown,
   next: unknown,
@@ -458,6 +513,9 @@ export function isChannelDeliverySuccessor(
     // Leaving unknown takes proof: a partial revision must settle a
     // segment the unknown one did not, or the next sending revision could
     // re-send a segment the provider may already hold (decision 5).
+    // unknown から抜けるには証拠が要る: partial への改訂では、unknown 版で未確定だった
+    // セグメントを少なくとも 1 つ確定させなければならない。さもないと次の sending 改訂で、
+    // プロバイダーが既に受け取っているかもしれないセグメントを再送してしまう（決定事項 5）。
     const settledOf = (record: ChannelDelivery) =>
       record.segments.filter((segment) => segment.receipt !== null).length;
     if (

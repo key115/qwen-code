@@ -4,6 +4,17 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: サブエージェント 1 回分の実行統計（ラウンド数・所要時間・ツール呼び出しの
+// 成否・トークン使用量）を集計し、要約オブジェクトや人間向けテキストに整形する。
+// 主な利用元:
+// - packages/core/src/agents/runtime/agent-core.ts（`readonly stats = new AgentStatistics()` を持ち、
+//   ツール実行ごとに recordToolCall()、LLM 応答の usage メタデータごとに recordTokens() を呼ぶ）
+// - packages/core/src/agents/runtime/agent-headless.ts（start() で計測開始、終了時に getSummary() と
+//   formatCompact() で実行サマリーを作る）、agent-interactive.ts（start() を呼ぶ）
+// 外部依存のない純粋な集計クラスで、I/O は行わない。
+
+// 【補足】ツール名ごとの利用統計。count = 呼び出し回数、success/failure = 成否の内訳、
+// lastError = 直近のエラーメッセージ、averageDurationMs = totalDurationMs / count。
 export interface ToolUsageStats {
   name: string;
   count: number;
@@ -14,6 +25,9 @@ export interface ToolUsageStats {
   averageDurationMs: number;
 }
 
+// 【補足】getSummary() が返すスナップショット。successRate は 0〜100 の百分率。
+// totalTokens は API が報告した合計値を優先し、無ければ input + output + thought の和
+// （cachedTokens は足さない。【推測】キャッシュ済みトークンは input の内数として報告されるため）。
 export interface AgentStatsSummary {
   rounds: number;
   totalDurationMs: number;
@@ -29,6 +43,9 @@ export interface AgentStatsSummary {
   toolUsage: ToolUsageStats[];
 }
 
+// 【補足】統計を可変フィールドに積み上げるクラス。startTimeMs が 0 のままなら「未開始」とみなし、
+// getSummary() の所要時間は 0 になる。toolUsage は Map<ツール名, 統計>（Java の HashMap に相当。
+// ただし JS の Map は挿入順を保持する）。
 export class AgentStatistics {
   private startTimeMs = 0;
   private rounds = 0;
@@ -42,6 +59,7 @@ export class AgentStatistics {
   private apiTotalTokens = 0;
   private toolUsage = new Map<string, ToolUsageStats>();
 
+  // 【補足】全カウンターを初期状態に戻す（agent-core.ts の統計リセット処理から呼ばれる）。
   reset(): void {
     this.startTimeMs = 0;
     this.rounds = 0;
@@ -56,10 +74,13 @@ export class AgentStatistics {
     this.toolUsage.clear();
   }
 
+  // 【補足】計測開始時刻を記録する。`now = Date.now()` はデフォルト引数で、テストでは固定時刻を渡せる。
   start(now = Date.now()) {
     this.startTimeMs = now;
   }
 
+  // 【補足】ラウンド数（LLM に問い合わせてツール実行するまでの 1 往復）は加算ではなく、
+  // agent-core.ts が数えた累計値（cumulativeRounds）で上書きする。
   setRounds(rounds: number) {
     this.rounds = rounds;
   }
@@ -70,6 +91,8 @@ export class AgentStatistics {
     durationMs: number,
     lastError?: string,
   ) {
+    // 【補足】全体カウンターとツール別統計の両方を更新する。ツール別統計が無ければ初期値を作る
+    // （`||` は左辺が undefined のとき右辺を使う）。負値や NaN の所要時間は 0 として扱い、平均値を壊さない。
     this.totalToolCalls += 1;
     if (success) this.successfulToolCalls += 1;
     else this.failedToolCalls += 1;
@@ -99,6 +122,9 @@ export class AgentStatistics {
     cached: number = 0,
     total: number = 0,
   ) {
+    // 【補足】LLM 応答 1 回分のトークン数を累積する。agent-core.ts が usage メタデータから
+    // 有限値だけを渡してくるが、念のため NaN/負値を 0 に丸める。thought は推論（思考）トークン、
+    // cached はプロンプトキャッシュに当たった入力トークン。
     this.inputTokens += Math.max(0, input || 0);
     this.outputTokens += Math.max(0, output || 0);
     this.thoughtTokens += Math.max(0, thought || 0);
@@ -133,6 +159,9 @@ export class AgentStatistics {
     };
   }
 
+  // 【補足】3〜4 行の短い完了サマリー文字列を作る。agent-headless.ts が結果の
+  // execution_summary として使う。stats.successRate は常に数値なので `??` の右辺は実質使われない
+  // （防御的な書き方）。`??` は null/undefined のときだけ右辺を使う演算子。
   formatCompact(taskDesc: string, now = Date.now()): string {
     const stats = this.getSummary(now);
     const sr =
@@ -157,6 +186,9 @@ export class AgentStatistics {
     return lines.join('\n');
   }
 
+  // 【補足】詳細版サマリー。品質（ツール成功率で 95/85/70% の閾値）・速度（10 秒/1 分/5 分の閾値）の
+  // 評価、呼び出し回数上位 5 ツール、最大 3 件の改善ヒントを含める。
+  // 【推測】本番コードからの呼び出しは見当たらず（テストのみ）、将来/デバッグ用に残されている。
   formatDetailed(taskDesc: string, now = Date.now()): string {
     const stats = this.getSummary(now);
     const sr =
@@ -223,6 +255,7 @@ export class AgentStatistics {
     return lines.join('\n');
   }
 
+  // 【補足】ミリ秒を人が読みやすい表記へ: 1 秒未満 "850ms"、1 分未満 "12.3s"、1 時間未満 "3m 5s"、それ以上 "1h 2m"。
   private fmtDuration(ms: number): string {
     if (ms < 1000) return `${Math.round(ms)}ms`;
     if (ms < 60000) return `${(ms / 1000).toFixed(1)}s`;
@@ -236,6 +269,9 @@ export class AgentStatistics {
     return `${h}h ${m}m`;
   }
 
+  // 【補足】統計からヒューリスティックに改善ヒントを作る（formatDetailed() 専用）。判定条件:
+  // 成功率 80% 未満 / 所要 60 秒超 / 合計 10 万トークン超 / 1 呼び出しあたり 5,000 トークン超 /
+  // 名前に web|fetch|search を含むツールで timeout|network エラー / 平均 10 秒超の遅いツール（最も遅いものを 1 つ）。
   private generatePerformanceTips(stats: AgentStatsSummary): string[] {
     const tips: string[] = [];
     const totalCalls = stats.totalToolCalls;

@@ -4,6 +4,16 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: 画像生成 API（DashScope の multimodal-generation 互換エンドポイント、
+// および MiniMax の image_generation API）を呼び出し、生成された PNG 画像のバイト列を返すサービス。
+// 主な呼び出し元:
+//   - packages/core/src/tools/image-gen.ts の ImageGenTool / ImageGenInvocation（LLM が呼ぶ画像生成ツール）
+//   - packages/core/src/config/config.ts（設定値 baseUrl の検証に normalizeImageGenerationBaseUrl を使用）
+// セキュリティ上の要点:
+//   - API 応答と画像ダウンロードのサイズ上限、タイムアウトを強制する
+//   - 生成結果の画像 URL は外部サーバーが返す値なので、HTTPS かつ公開ホストであることを検証し、
+//     DNS 解決結果を固定（lookup のピン留め）して SSRF / DNS リバインディングを防ぐ
+//   - リダイレクトは手動で追跡し、各ホップで同じ検証をやり直す
 import { isPrivateHost } from '../utils/fetch.js';
 import { getErrorMessage } from '../utils/errors.js';
 import {
@@ -12,6 +22,9 @@ import {
 } from '../extension/network-policy.js';
 import { loadUndici } from '../utils/runtimeFetchOptions.js';
 
+// 【補足】各種上限値。生成リクエストは最大 4 分、画像ダウンロードは最大 2 分、
+// API の JSON 応答は 1 MiB、画像本体は 10 MiB、リダイレクトは 3 回まで。
+// PNG_SIGNATURE は PNG ファイル先頭 8 バイトの固定シグネチャで、受信データが本当に PNG かの判定に使う。
 const GENERATION_TIMEOUT_MS = 240_000;
 const DOWNLOAD_TIMEOUT_MS = 120_000;
 const MAX_API_RESPONSE_BYTES = 1024 * 1024;
@@ -24,8 +37,12 @@ const PNG_SIGNATURE = Buffer.from([
 const MINIMAX_IMAGE_GENERATION_PATH = '/v1/image_generation';
 const MINIMAX_IMAGE_GENERATION_SUFFIX = '/image_generation';
 
+// 【補足】サイズ上限超過を他の通信エラーと区別するための専用エラー型。
+// downloadPng() では instanceof で判定し、このエラーだけは汎用メッセージに包まずそのまま投げ直す。
 class ResponseSizeLimitError extends Error {}
 
+// 【補足】画像生成リクエストの入力。signal は中断シグナル（AbortSignal）で、ユーザーのキャンセル時に
+// 通信を止めるために使う。fetchFn はテストでモックの fetch を差し込むための注入口（省略時はグローバル fetch）。
 export interface ImageGenerationRequest {
   baseUrl: string;
   apiKey: string;
@@ -42,10 +59,15 @@ export interface GeneratedImage {
   requestId?: string;
 }
 
+// 【補足】画像生成関数の型（関数型エイリアス）。Java の関数型インターフェースに相当し、
+// ImageGenTool のコンストラクタでテスト用の差し替え実装を受け取れるようにしている。
 export type GenerateImage = (
   request: ImageGenerationRequest,
 ) => Promise<GeneratedImage>;
 
+// 【補足】ユーザー設定の baseUrl を正規化する。HTTPS 以外、URL 内に認証情報（user:pass@）、
+// クエリ文字列、フラグメント（#...）を含むものは不正として undefined を返す。
+// 末尾のスラッシュは除去して、後続のパス連結（`${baseUrl}/...`）で二重スラッシュにならないようにする。
 export function normalizeImageGenerationBaseUrl(
   value: string | undefined,
 ): string | undefined {
@@ -69,6 +91,14 @@ export function normalizeImageGenerationBaseUrl(
   return parsed.toString().replace(/\/+$/, '');
 }
 
+// 【補足】画像生成のエントリーポイント。処理の流れ:
+//   1. baseUrl を検証・正規化（不正なら例外）
+//   2. MiniMax のホストなら generateMiniMaxImage() に委譲
+//   3. それ以外は DashScope 形式（/services/aigc/multimodal-generation/generation）へ POST
+//   4. 応答 JSON から画像 URL を探し、downloadPng() で安全にダウンロードして PNG を検証
+//   5. バイト列と（あれば）request_id を返す
+// `redirect: 'error'` は API 呼び出し自体のリダイレクトを禁止し、API キー付きリクエストが
+// 別ホストへ転送されるのを防ぐ。
 export async function generateImage(
   request: ImageGenerationRequest,
 ): Promise<GeneratedImage> {
@@ -87,6 +117,8 @@ export async function generateImage(
   )
     ? baseUrl
     : `${baseUrl}/services/aigc/multimodal-generation/generation`;
+  // 【補足】生成パラメータ。n=1（1 枚だけ生成）、prompt_extend=true（サーバー側でプロンプトを拡張）、
+  // watermark=false（透かしなし）。size はユーザー指定があるときだけ付ける。
   const parameters: Record<string, string | number | boolean> = {
     n: 1,
     prompt_extend: true,
@@ -132,6 +164,7 @@ export async function generateImage(
       payload = await readJsonResponse(response, MAX_API_RESPONSE_BYTES);
     } catch {
       // non-JSON error body — formatImageGenerationError handles missing fields
+      // エラー本文が JSON でない場合。欠けたフィールドは formatImageGenerationError 側で処理する
     }
     throw new Error(formatImageGenerationError(response.status, payload));
   }
@@ -151,6 +184,11 @@ export async function generateImage(
   };
 }
 
+// 【補足】MiniMax の画像生成 API 用の実装。DashScope とはリクエスト/レスポンス形式が異なる:
+//   - リクエスト: { model, prompt, n, prompt_optimizer, response_format, width?, height? }
+//   - 応答: data.image_urls に URL または base64 文字列、base_resp.status_code が '0' 以外ならエラー
+//     （HTTP 200 でも業務エラーを返すため、status_code を別途確認する）
+// 画像が base64 で返った場合はダウンロード不要で、直接デコードして PNG を検証する。
 async function generateMiniMaxImage(
   request: ImageGenerationRequest & { baseUrl: string; fetchFn: typeof fetch },
 ): Promise<GeneratedImage> {
@@ -195,6 +233,7 @@ async function generateMiniMaxImage(
       payload = await readJsonResponse(response, MAX_API_RESPONSE_BYTES);
     } catch {
       // non-JSON error body — formatImageGenerationError handles missing fields
+      // エラー本文が JSON でない場合。欠けたフィールドは formatImageGenerationError 側で処理する
     }
     throw new Error(formatImageGenerationError(response.status, payload));
   }
@@ -231,6 +270,7 @@ async function generateMiniMaxImage(
   };
 }
 
+// 【補足】応答本文をサイズ上限付きで読み、JSON として解析する。空の本文は {} として扱う。
 async function readJsonResponse(
   response: Response,
   maxBytes: number,
@@ -285,6 +325,10 @@ async function readBoundedBody(
   return Buffer.concat(chunks, total);
 }
 
+// 【補足】HTTP ステータスとエラー応答 JSON から、ユーザー向けのエラーメッセージを組み立てる。
+// DashScope 形式（code / message）と MiniMax 形式（base_resp.status_code / status_msg）の両方に対応し、
+// レート制限（429）、認証・権限エラー（401/403）、コンテンツ審査による拒否（DataInspectionFailed）を
+// 個別のメッセージに振り分ける。
 function formatImageGenerationError(status: number, payload: unknown): string {
   const baseResponse = isRecord(payload) ? payload['base_resp'] : undefined;
   const code =
@@ -312,6 +356,9 @@ function formatImageGenerationError(status: number, payload: unknown): string {
   return `Image generation failed${statusText}${suffix ? ` (${suffix})` : ''}.`;
 }
 
+// 【補足】DashScope 形式の応答 output.choices[].message.content[].image から最初の画像 URL を探す。
+// 応答は unknown 型なので、isRecord / Array.isArray で 1 段ずつ型を絞り込みながら辿る
+// （TypeScript の型ガードによる安全なナローイング。Java の instanceof チェック＋キャストに相当）。
 function findGeneratedImageUrl(payload: unknown): string | undefined {
   if (!isRecord(payload)) return undefined;
   const output = payload['output'];
@@ -332,6 +379,8 @@ function findGeneratedImageUrl(payload: unknown): string | undefined {
   return undefined;
 }
 
+// 【補足】baseUrl が MiniMax の公式ホスト（api.minimax.io / api.minimaxi.com）で、
+// パスが /v1 か /v1/image_generation のときだけ MiniMax 形式とみなす。
 function isMiniMaxImageGenerationBaseUrl(baseUrl: string): boolean {
   let parsed: URL;
   try {
@@ -348,6 +397,7 @@ function isMiniMaxImageGenerationBaseUrl(baseUrl: string): boolean {
   );
 }
 
+// 【補足】"1024*1024" / "1024x768" / "1024 X 768" のようなサイズ文字列を幅・高さに分解する。
 function parseImageSize(
   value: string | undefined,
 ): { width: number; height: number } | undefined {
@@ -361,6 +411,8 @@ function parseImageSize(
   return { width, height };
 }
 
+// 【補足】MiniMax 応答 data.image_urls から最初の有効な要素を取り出す。https:// で始まれば URL、
+// それ以外は base64 データとして扱う。戻り値の kind は判別可能ユニオン（discriminated union）の判別子。
 function findMiniMaxGeneratedImage(
   payload: unknown,
 ): { kind: 'url' | 'base64'; value: string } | undefined {

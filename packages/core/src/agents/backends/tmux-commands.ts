@@ -15,6 +15,13 @@
  * avoiding shell injection by passing arguments as arrays (execFile).
  */
 
+// 【補足】このファイルの役割: tmux（端末多重化ツール）の各サブコマンドを 1 関数ずつ包んだユーティリティ。
+// セッション/ウィンドウ/ペインの作成・分割・キー送信・画面取得・終了などを提供する。
+// 主な呼び出し元: ./TmuxBackend.ts（Arena で各エージェントを tmux ペインに表示するバックエンド）。
+// ./detect.ts でも isTmuxAvailable() を使う想定だが、現在はコメントアウトされている。
+// 多くの関数の最後の引数 serverName は tmux の `-L <名前>` に渡され、ユーザー既定の tmux サーバーとは
+// 別のソケット（独立した tmux サーバー）を使うためのもの。tmux の外で起動した場合、TmuxBackend は
+// プロセスごとの専用サーバーを作り、ユーザーの既存セッションと混ざらないようにしている。
 import { execCommand, isCommandAvailable } from '../../utils/shell-utils.js';
 import { createDebugLogger } from '../../utils/debugLogger.js';
 
@@ -59,8 +66,11 @@ const MIN_TMUX_VERSION = '3.0';
 // ─── Helpers ────────────────────────────────────────────────────
 //
 // 日本語
-// ─── 補助関数 ───
+// ─── 補助関数（ヘルパー）の定義 ───
 
+// 【補足】tmux を実行して {stdout, stderr, code} を返す。非 0 終了でも例外にしない
+// （tmuxHasSession のように「失敗＝存在しない」と判定したい呼び出しで使う）。
+// serverName があれば先頭に `-L serverName` を付けて専用サーバーを対象にする。
 async function tmuxResult(
   args: string[],
   serverName?: string,
@@ -76,6 +86,8 @@ async function tmuxResult(
   return result;
 }
 
+// 【補足】tmuxResult() の「失敗したら例外」版。エラーメッセージにはサブコマンド名（args[0]）と
+// 終了コード、stderr（空なら stdout）を含める。成功時は stdout のみ返す。
 async function tmux(args: string[], serverName?: string): Promise<string> {
   const result = await tmuxResult(args, serverName);
   if (result.code !== 0) {
@@ -88,11 +100,15 @@ async function tmux(args: string[], serverName?: string): Promise<string> {
 
 function parseVersion(versionStr: string): number[] {
   // "tmux 3.4" → [3, 4]
+  // （"tmux 3.4" のような文字列から [メジャー, マイナー] を取り出す。"3.3a" なら [3, 3]。
+  // 解析できなければ [0, 0]。match[1]! の `!` は「undefined ではない」と型に伝える非 null 表明）
   const match = versionStr.match(/(\d+)\.(\d+)/);
   if (!match) return [0, 0];
   return [parseInt(match[1]!, 10), parseInt(match[2]!, 10)];
 }
 
+// 【補足】current が minimum 以上かをメジャー → マイナーの順に比較する。
+// `const [a = 0, b = 0] = …` は配列の分割代入（destructuring）＋デフォルト値。
 function isVersionAtLeast(current: string, minimum: string): boolean {
   const [curMajor = 0, curMinor = 0] = parseVersion(current);
   const [minMajor = 0, minMinor = 0] = parseVersion(minimum);
@@ -103,7 +119,7 @@ function isVersionAtLeast(current: string, minimum: string): boolean {
 // ─── Public API ─────────────────────────────────────────────────
 //
 // 日本語
-// ─── 公開 API ───
+// ─── 公開 API（パブリックな関数群） ───
 
 /**
  * Check if tmux is available on the system.
@@ -155,6 +171,8 @@ export async function verifyTmux(): Promise<void> {
  * 日本語
  * tmux 内で実行している現在のセッション名を取得します。
  */
+// 【補足】以下 3 関数は serverName を取らず、環境変数 $TMUX が指す「今いる」tmux サーバーに問い合わせる。
+// `display-message -p '#{…}'` は tmux のフォーマット変数を展開して標準出力に表示する。
 export async function tmuxCurrentSession(): Promise<string> {
   const output = await tmux(['display-message', '-p', '#{session_name}']);
   return output.trim();
@@ -214,6 +232,8 @@ export async function tmuxListWindows(
     ['list-windows', '-t', sessionName, '-F', '#{window_name} #{window_id}'],
     serverName,
   );
+  // 【補足】出力は 1 行 1 ウィンドウで「名前 ID」。split(/\s+/, 2) で先頭 2 要素だけ取り、
+  // 空行や欠けた行は読み飛ばす。【推測】名前に空白を含むウィンドウは正しく扱えない（名前は内部生成のため問題にならない想定）。
   const windows: TmuxWindowInfo[] = [];
   for (const line of output.trim().split('\n')) {
     if (!line.trim()) continue;
@@ -250,6 +270,8 @@ export async function tmuxNewSession(
   opts?: { cols?: number; rows?: number; windowName?: string },
   serverName?: string,
 ): Promise<void> {
+  // 【補足】-d はデタッチ（画面に接続しない）で作成。cols/rows は仮想端末サイズ（-x/-y）で、
+  // デタッチ状態でもペイン分割の割合計算が意図どおりになるよう指定できる。
   const args = ['new-session', '-d', '-s', name];
   if (opts?.windowName) args.push('-n', opts.windowName);
   if (opts?.cols) args.push('-x', String(opts.cols));
@@ -336,6 +358,10 @@ export async function tmuxSendKeys(
   opts?: { literal?: boolean; enter?: boolean },
   serverName?: string,
 ): Promise<void> {
+  // 【補足】JSDoc にない opts.enter が true なら、最後に別引数 'Enter'（キー名）を付けて改行を送る。
+  // TmuxBackend.writeToAgent() は { literal: true } だけを指定し、ユーザー入力をそのままペインへ流す。
+  // 【推測】tmux の -l はすべてのキー引数に効くため、literal と enter を同時に使うと
+  // 改行ではなく "Enter" という文字列が送られる可能性がある（現状その組み合わせの呼び出しは無い）。
   const args = ['send-keys', '-t', paneId];
   if (opts?.literal) {
     args.push('-l');
@@ -457,6 +483,9 @@ export async function tmuxListPanes(
  * 日本語
  * `tmux list-panes -F '#{pane_id} #{pane_dead} #{pane_dead_status}'` の出力を解析します。
  */
+// 【補足】1 行「%3 1 0」→ { paneId: '%3', dead: true, deadStatus: 0 } のように変換する。
+// pane_dead は remain-on-exit が on のペインでプロセス終了後に 1 になる。TmuxBackend はこれを
+// ポーリングしてエージェントの終了と終了コードを検知する。export されているのは単体テスト用でもある。
 export function parseTmuxListPanes(output: string): TmuxPaneInfo[] {
   const panes: TmuxPaneInfo[] = [];
   for (const line of output.trim().split('\n')) {
@@ -506,6 +535,7 @@ export async function tmuxRespawnPane(
   command: string,
   serverName?: string,
 ): Promise<void> {
+  // 【補足】-k は「既存プロセスがまだ動いていても強制終了してから再起動する」指定。
   await tmux(['respawn-pane', '-k', '-t', paneId, command], serverName);
 }
 
@@ -616,6 +646,7 @@ export async function tmuxGetFirstPaneId(
     ['list-panes', '-t', target, '-F', '#{pane_id}'],
     serverName,
   );
+  // 【補足】TmuxBackend は外部セッションの最初のペインをメインペインとして記録し、以降の分割の基点にする。
   const firstLine = output.trim().split('\n')[0];
   if (!firstLine) {
     throw new Error(`No panes found in target: ${target}`);

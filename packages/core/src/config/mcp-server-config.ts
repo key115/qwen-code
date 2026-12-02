@@ -4,6 +4,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: MCP（Model Context Protocol: 外部ツールサーバーをエージェントに接続する
+// 標準プロトコル）サーバーの設定を表すクラス MCPServerConfig と、関連する型・判定関数を定義する。
+// 設定は settings.json / .mcp.json / 拡張機能 / --mcp-config などから組み立てられ
+// （明示的な new MCPServerConfig(...) は packages/cli/src/acp-integration/acpAgent.ts などにある）、
+// packages/core/src/tools/mcp-client.ts / mcp-client-manager.ts などの接続処理へ渡される。
+// 主な内容: スコープ（由来）と承認ゲート、利用不可理由、サーバー名の glob パターン照合。
+
 import type { MCPOAuthConfig } from '../mcp/oauth-provider.js';
 
 /**
@@ -79,6 +86,10 @@ export function matchesServerPattern(name: string, pattern: string): boolean {
   if (!pattern.includes('*') && !pattern.includes('?')) {
     return name === pattern;
   }
+  // 【補足】ni = name 側の位置、pi = pattern 側の位置。starPi / starNi は直近の `*` の位置と、
+  // その `*` に照合を始めた name 側の位置。不一致が起きたら直近の `*` に戻り、`*` が 1 文字多く
+  // 吸収したものとして再試行する（貪欲なバックトラックを 1 段だけ保持する方式）。
+  // 例: name='server-a', pattern='ser*a' → 'ser' 一致後、`*` が 'ver-' を吸収し、最後の 'a' が一致。
   let ni = 0;
   let pi = 0;
   let starNi = -1;
@@ -119,12 +130,19 @@ export function matchesAnyServerPattern(
   return patterns.some((p) => matchesServerPattern(name, p));
 }
 
+// 【補足】MCP サーバーへの認証方式。動的検出（OAuth の自動ディスカバリ）、Google の認証情報
+// （ADC）、サービスアカウントの借用（impersonation）のいずれか。
 export enum AuthProviderType {
   DYNAMIC_DISCOVERY = 'dynamic_discovery',
   GOOGLE_CREDENTIALS = 'google_credentials',
   SERVICE_ACCOUNT_IMPERSONATION = 'service_account_impersonation',
 }
 
+// 【補足】MCP サーバー 1 件分の設定（不変の値オブジェクト）。
+// コンストラクタ引数に `readonly` を付けた「パラメータプロパティ」構文なので、各引数がそのまま
+// 読み取り専用の公開フィールドになり、本体 `{}` は空でよい（Java の record に近い使い方）。
+// どのトランスポートを使うかは、設定されたフィールド（command / url / httpUrl / tcp）で決まる。
+// 引数は位置引数のため、新しい項目は既存の呼び出し箇所を壊さないよう常に末尾へ追加されている。
 export class MCPServerConfig {
   constructor(
     // For stdio transport

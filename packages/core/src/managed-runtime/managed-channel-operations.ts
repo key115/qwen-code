@@ -4,6 +4,14 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: チャネルランタイムの「構築側」の純粋関数群（I/O なし）。
+// - 受信イベントの識別子（ingress key / inputId / routeId / セッション作成キー / deliveryId）の導出
+// - ルートポリシー・入力エンベロープ・返信のエンコード/デコードと検証
+// - モデルに渡す入力テキスト（<channel-message> XML 風）の生成
+// - 返信テキストのセグメント分割（planChannelSegments）と切り詰め
+// - ルート/配信レコードの各改訂版ボディの組み立て（channelRoute*Body / channelDelivery*Body）
+// 実際の書き込みは packages/cli/src/serve/hosted-channel-session.ts がこれらを使って
+// commitExtensionRecord へ直列化する。検証側は managed-channel-record.ts。
 import { createHash } from 'node:crypto';
 import {
   CHANNEL_DELIVERY_MAX_SEGMENTS,
@@ -28,11 +36,18 @@ import {
 // funnel (packages/cli/src/serve/hosted-channel-session.ts), which
 // serializes these builders onto `commitExtensionRecord`. See
 // docs/design/2026-10-07-managed-channel-runtime.md.
+//
+// 日本語
+// #12827 の H5b/H5c: チャネルランタイムの純粋な構築側。コントロールプレーンとハーネスが同じように
+// 導出する受信（ingress）識別子、入力エンベロープと返信リソース、ルートポリシーの固定（pin）、
+// そしてチャネルの漏斗（funnel）がコミットするすべての改訂ボディを扱う。書き込み側は動詞の漏斗
+// （packages/cli/src/serve/hosted-channel-session.ts）を経由し、そこでこれらのビルダーが
+// `commitExtensionRecord` 上に直列化される。docs/design/2026-10-07-managed-channel-runtime.md を参照。
 
-/** The inbound and outbound bounds of the first channel runtime slice. */
+/** The inbound and outbound bounds of the first channel runtime slice. （チャネルランタイム最初のスライスにおける受信・送信の上限値） */
 export const MANAGED_CHANNEL_LIMITS = Object.freeze({
   maxTextChars: 32_000,
-  /** The inline resource bound of the hosted Session store. */
+  /** The inline resource bound of the hosted Session store. （ホスト型セッションストアのインラインリソース上限） */
   maxEnvelopeBytes: 64 * 1024,
   maxAttachments: 16,
   maxInlineAttachmentBytes: 64 * 1024,
@@ -46,14 +61,21 @@ export const MANAGED_CHANNEL_LIMITS = Object.freeze({
    * (with room left for the reply and the delivery record) and the adapter
    * re-claims the rest after each receipt. Kept well under the cap even for
    * escape-heavy text; a single segment always fits.
+   *
+   * 日本語
+   * 1 回の `claim_delivery` 応答が運べるセグメント本文の予算。コントロールプレーンはその応答を
+   * 1 MiB の JSON 応答上限で読むため、claim はこの予算に収まる先頭の未受領セグメントだけを返し
+   * （返信本体と配信レコードの分の余裕を残す）、アダプターは受領のたびに残りを再 claim する。
+   * エスケープの多いテキストでも上限を十分下回るよう設定されており、単一セグメントは必ず収まる。
    */
   maxClaimTextBytes: 512 * 1024,
   maxSubjectChars: 200,
 } as const);
 
-/** The `source` of every channel input, as the wake scheduler admits it. */
+/** The `source` of every channel input, as the wake scheduler admits it. （すべてのチャネル入力の `source` 値。ウェイクスケジューラーが受け付ける形） */
 export const CHANNEL_INPUT_SOURCE = 'channel';
 
+// 【補足】チャネル関連で publish する永続リソースの種別名。
 export const CHANNEL_RESOURCE_KINDS = Object.freeze({
   policy: 'managed-channel-policy',
   input: 'managed-input',
@@ -62,6 +84,8 @@ export const CHANNEL_RESOURCE_KINDS = Object.freeze({
   segment: 'managed-channel-segment',
 } as const);
 
+// 【補足】ハッシュ入力の区切りに NUL 文字を使う。値自体に NUL を禁止（assertNoSeparator）することで、
+// 連結の曖昧さ（"ab"+"c" と "a"+"bc" の衝突）を防ぐ。
 const SEPARATOR = '\u0000';
 
 function sha256(parts: ReadonlyArray<string | number>): string {
@@ -88,7 +112,10 @@ function positive(value: number, label: string): number {
   return value;
 }
 
-/** The four-part ingress identity of one platform event (H5 decision 2). */
+/** The four-part ingress identity of one platform event (H5 decision 2). （1 つのプラットフォームイベントの受信識別子（H5 決定事項 2）） */
+// 【注意: 実装との差異】フィールド数は 5（tenantId, channelInstanceId, accountGeneration,
+// platformEventId, semanticRevision）で、コメントの "four-part" と一致しない
+// （tenantId を範囲として別扱いしている可能性あり【推測】）。
 export interface ChannelIngressIdentity {
   readonly tenantId: string;
   readonly channelInstanceId: string;
@@ -101,6 +128,10 @@ export interface ChannelIngressIdentity {
  * The V47 `route_key`: sha256 over the tenant, the instance, the account
  * generation, the platform event and the semantic revision, NUL-joined —
  * the exact derivation of `ChannelRouteRepository.routeKey` in Java.
+ *
+ * 日本語
+ * V47 の `route_key`: テナント、インスタンス、アカウント世代、プラットフォームイベント、意味的改訂番号を
+ * NUL で連結して sha256 したもの。Java の `ChannelRouteRepository.routeKey` と完全に同じ導出。
  */
 export function channelIngressKey(identity: ChannelIngressIdentity): string {
   return sha256([
@@ -112,12 +143,14 @@ export function channelIngressKey(identity: ChannelIngressIdentity): string {
   ]);
 }
 
-/** A provider redelivery derives the same input id; two events never do. */
+/** A provider redelivery derives the same input id; two events never do. （プロバイダーの再配送は同じ入力 ID を導き、別々の 2 イベントが同じ ID になることはない） */
+// 【補足】これにより Webhook の重複配送を冪等に処理できる。
 export function channelInputId(identity: ChannelIngressIdentity): string {
   return `chin-${channelIngressKey(identity)}`;
 }
 
-/** The route chain identity: the scope, never the generation (decision 3). */
+/** The route chain identity: the scope, never the generation (decision 3). （ルートチェーンの識別子: スコープから導き、世代は含めない（決定事項 3）） */
+// 【補足】世代を含めないので、アカウントの鍵更新（ロールオーバー）後も同じルート（同じセッション）が続く。
 export function channelRouteId(params: {
   readonly channelInstanceId: string;
   readonly accountId: string;
@@ -133,7 +166,7 @@ export function channelRouteId(params: {
   ])}`;
 }
 
-/** The idempotency key of the route's Session creation (decision 4). */
+/** The idempotency key of the route's Session creation (decision 4). （ルートのセッション作成の冪等性キー（決定事項 4）） */
 export function channelSessionCreationKey(params: {
   readonly tenantId: string;
   readonly channelInstanceId: string;
@@ -146,11 +179,12 @@ export function channelSessionCreationKey(params: {
   ])}`;
 }
 
-/** One reply per input turn; a resend opens its own chain beside it. */
+/** One reply per input turn; a resend opens its own chain beside it. （入力ターンごとに返信は 1 つ。再送はその隣に独自のチェーンを開く） */
 export function channelDeliveryId(inputId: string): string {
   return `${inputId}:reply`;
 }
 
+// 【補足】再送用の deliveryId。例: `chin-...:reply:r1`。
 export function channelResendDeliveryId(
   deliveryId: string,
   attempt: number,
@@ -158,6 +192,9 @@ export function channelResendDeliveryId(
   return `${deliveryId}:r${positive(attempt, 'attempt')}`;
 }
 
+// 【補足】送信者ポリシー: allowlist（許可リストのみ）/ open（誰でも）/ disabled（受け付けない）。
+// ディスパッチモード: followup（実行中ターンの後に追加入力として処理）/ steer（実行中ターンに割り込んで
+// 方向修正）【推測】。
 export const CHANNEL_SENDER_POLICIES = [
   'allowlist',
   'open',
@@ -165,7 +202,7 @@ export const CHANNEL_SENDER_POLICIES = [
 ] as const;
 export const CHANNEL_DISPATCH_MODES = ['followup', 'steer'] as const;
 
-/** The `policyRef` content: the admission configuration pinned per route. */
+/** The `policyRef` content: the admission configuration pinned per route. （`policyRef` の中身: ルートごとに固定される受け入れ設定） */
 export interface ChannelPolicy {
   readonly adapter: string;
   readonly senderPolicy: (typeof CHANNEL_SENDER_POLICIES)[number];
@@ -184,6 +221,7 @@ function plainObject(value: unknown, label: string): Record<string, unknown> {
   return value as Record<string, unknown>;
 }
 
+// 【補足】キー集合がちょうど keys と一致するか（順不同）を検証する。
 function exactKeys(
   record: Record<string, unknown>,
   keys: readonly string[],
@@ -218,6 +256,7 @@ function nullableText(
   return value === null ? null : text(value, label, max);
 }
 
+// 【補足】エンコード時もいったん検証（decode）を通すことで、不正なポリシーを保存しないようにしている。
 export function encodeChannelPolicy(policy: ChannelPolicy): Buffer {
   return Buffer.from(JSON.stringify(decodeChannelPolicyValue(policy)), 'utf8');
 }
@@ -226,7 +265,7 @@ export function decodeChannelPolicy(bytes: Buffer): ChannelPolicy {
   return decodeChannelPolicyValue(parseJson(bytes, 'Channel policy'));
 }
 
-/** A policy as a request carries it, before it is pinned as a resource. */
+/** A policy as a request carries it, before it is pinned as a resource. （リソースとして固定される前の、リクエストに含まれる形のポリシーを検証する） */
 export function assertChannelPolicy(value: unknown): ChannelPolicy {
   return decodeChannelPolicyValue(value);
 }
@@ -274,7 +313,7 @@ export interface ChannelAttachmentStaged {
   readonly ref: ManagedSessionDurableRef;
 }
 
-/** An attachment beyond the inline bound: listed, never silently dropped. */
+/** An attachment beyond the inline bound: listed, never silently dropped. （インライン上限を超えた添付: 一覧には載せ、黙って捨てることはしない） */
 export interface ChannelAttachmentOmitted {
   readonly fileName: string;
   readonly mimeType: string;
@@ -283,6 +322,8 @@ export interface ChannelAttachmentOmitted {
   readonly omitted: 'too_large';
 }
 
+// 【補足】判別可能ユニオン（discriminated union）。`'omitted' in attachment` で
+// どちらの型かを絞り込める（Java の instanceof による分岐に相当）。
 export type ChannelAttachment =
   | ChannelAttachmentStaged
   | ChannelAttachmentOmitted;
@@ -291,6 +332,10 @@ export type ChannelAttachment =
  * The `contentRef` content of a channel input: everything the turn and the
  * reply need, committed with the input and immutable afterwards. The route
  * pin names the binding revision the reply must go back through.
+ *
+ * 日本語
+ * チャネル入力の `contentRef` の中身: ターンと返信に必要なものすべて。入力と一緒にコミットされ、
+ * 以後は不変。ルートの固定値（routeId/routeRevision）は、返信が通るべきバインディング改訂を示す。
  */
 export interface ChannelInputEnvelope {
   readonly channelInstanceId: string;
@@ -303,11 +348,11 @@ export interface ChannelInputEnvelope {
   readonly senderId: string;
   readonly chatId: string | null;
   readonly threadId: string | null;
-  /** Untrusted presentation metadata (a subject line); never authority. */
+  /** Untrusted presentation metadata (a subject line); never authority. （信頼できない表示用メタデータ（件名）。権限の根拠には決して使わない） */
   readonly subject: string | null;
   readonly text: string;
   readonly attachments: readonly ChannelAttachment[];
-  /** Adapter-opaque reply addressing, bounded JSON; echoed into the reply. */
+  /** Adapter-opaque reply addressing, bounded JSON; echoed into the reply. （アダプター固有で中身を解釈しない返信宛先情報。サイズ制限付き JSON で、返信にそのまま引き継がれる） */
   readonly replyContext: unknown;
 }
 
@@ -330,6 +375,8 @@ const ENVELOPE_KEYS = [
 
 const DIGEST = /^[a-f0-9]{64}$/;
 
+// 【補足】添付 1 件を検証する。omitted 付きなら「大きすぎて省略」、そうでなければ ref 付きで
+// ref の digest/byteLength が添付の申告値と一致することを確認する。
 function parseAttachment(value: unknown, index: number): ChannelAttachment {
   const label = `attachments[${index}]`;
   const record = plainObject(value, label);
@@ -379,6 +426,8 @@ function parseAttachment(value: unknown, index: number): ChannelAttachment {
   });
 }
 
+// 【補足】入力エンベロープ全体の検証。各 ID の長さ・NUL 禁止・正の整数、添付数、
+// replyContext のバイト数などをチェックし、凍結したオブジェクトを返す。
 function decodeEnvelopeValue(value: unknown): ChannelInputEnvelope {
   const record = plainObject(value, 'Channel input envelope');
   exactKeys(record, ENVELOPE_KEYS, 'Channel input envelope');
@@ -463,6 +512,8 @@ export function decodeChannelInputEnvelope(
   return decodeEnvelopeValue(parseJson(bytes, 'Channel input envelope'));
 }
 
+// 【補足】ユーザー由来の文字列で XML 風タグが壊されたり偽装されたりしないようにエスケープする
+// （プロンプトインジェクション対策の一部）。
 function escapeXml(value: string): string {
   return value
     .replace(/&/g, '&amp;')
@@ -474,6 +525,17 @@ function escapeXml(value: string): string {
 /**
  * The model-facing text of one channel input. The subject and the sender
  * are untrusted presentation; the route decided the authority already.
+ *
+ * 日本語
+ * 1 つのチャネル入力の、モデル向けテキスト。件名と送信者は信頼できない表示情報であり、
+ * 権限はすでにルート側で決定済み。
+ * 【補足】出力例:
+ *   <channel-message>
+ *   <channel>inst-1</channel>
+ *   <sender>U123</sender>
+ *   <platform-event-id>ev-1</platform-event-id>
+ *   <text>こんにちは</text>
+ *   </channel-message>
  */
 export function channelInputText(envelope: ChannelInputEnvelope): string {
   const lines = [
@@ -504,7 +566,7 @@ export function channelInputText(envelope: ChannelInputEnvelope): string {
   return lines.join('\n');
 }
 
-/** The `contentRef` content of a delivery: the formal reply. */
+/** The `contentRef` content of a delivery: the formal reply. （配信の `contentRef` の中身: 正式な返信） */
 export interface ChannelReply {
   readonly text: string;
   readonly replyContext: unknown;
@@ -531,10 +593,11 @@ export function decodeChannelReply(bytes: Buffer): ChannelReply {
   });
 }
 
+// 【補足】セグメントサイズ超過で切り詰めたときに末尾へ付ける通知文（ユーザーに見える文字列）。
 const TRUNCATION_NOTICE =
   '\n\n[Reply truncated because it exceeded the channel segment size limit.]';
 
-/** The notice a truncation appends, exported so further shrinks keep it. */
+/** The notice a truncation appends, exported so further shrinks keep it. （切り詰め時に付加する通知文。さらに縮める処理でも保持できるよう export している） */
 export const CHANNEL_TRUNCATION_NOTICE = TRUNCATION_NOTICE;
 
 const CAPACITY_NOTICE =
@@ -544,12 +607,22 @@ const CAPACITY_NOTICE =
  * The notice the segment-count overflow appends: the answer exceeded the
  * whole delivery's capacity, not any one segment's size. Exported so the
  * reply envelope-shrink recognizes and strips it like the size notice.
+ *
+ * 日本語
+ * セグメント数の超過時に付加する通知文: 個々のセグメントのサイズではなく、配信全体の容量を
+ * 超えたことを示す。返信エンベロープを縮める処理がサイズ通知と同様に認識・除去できるよう export している。
  */
 export const CHANNEL_CAPACITY_NOTICE = CAPACITY_NOTICE;
 
 /**
  * Cuts text at a code-point boundary under a UTF-8 byte budget and keeps
  * the given notice; within the budget the text returns unchanged.
+ *
+ * 日本語
+ * UTF-8 のバイト予算以内になるよう、コードポイント境界でテキストを切り、指定の通知文を付ける。
+ * 予算内ならテキストをそのまま返す。
+ * 【補足】`(byte & 0xc0) === 0x80` は UTF-8 の継続バイト（10xxxxxx）の判定。継続バイトの位置で
+ * 切らないよう、先頭バイトまで戻ってから切る。
  */
 export function truncateChannelTextUtf8(
   text: string,
@@ -579,6 +652,17 @@ export function truncateChannelTextUtf8(
  * never drifts). A reply past that capacity drops its tail, and the last
  * kept piece carries the truncation notice. A provider with cards or threads
  * supplies its own plan against the same segment contract.
+ *
+ * 日本語
+ * メール向けの分割計画: セグメントごとのバイト上限以下に収めた順序付きセグメント列。1 セグメントに
+ * 収まる返信はそのまま 1 つで計画する。長い返信は最大 maxSegments 個に分割し、残りが残りの
+ * セグメント予算に収まる場合はバイト予算内の行末で切ることを優先し、そうでなければコードポイント境界で
+ * 切る。maxSegments * maxSegmentBytes 以内の返信は、コードポイント境界への調整を除き全体が保持される:
+ * 後退によって全幅のピースごとに最大 3 バイトの余りが出るため、ちょうど容量ぴったりの悪意ある混在幅入力は
+ * その余り分と通知文の分だけ溢れうるが、その場合は目に見える形で印が付く（幅が均一なテキストではずれない）。
+ * 容量を超える返信は末尾を捨て、最後に残したピースに切り詰め通知を付ける。カードやスレッドを持つ
+ * プロバイダーは、同じセグメント契約に従って独自の計画を供給する。
+ * 【補足】呼び出し元: packages/cli/src/serve/hosted-channel-session.ts。
  */
 export function planChannelSegments(text: string): readonly string[] {
   const maxBytes = MANAGED_CHANNEL_LIMITS.maxSegmentBytes;
@@ -606,6 +690,13 @@ export function planChannelSegments(text: string): readonly string[] {
     // capacity check rejects a cut that would spend the 64-segment count below
     // the nominal byte capacity on long-line input. Either failure falls back
     // to the full-width cut, which keeps the whole byte capacity reachable.
+    // 行末での切断は、セグメント 1 枠を使う価値があり、かつその後ろのバイトが残りのセグメント予算に
+    // 収まる場合に限って採用する。充填量の下限は、ウィンドウ先頭（またはその 1〜2 バイト後）にある改行を
+    // 拒否する。そうしないと 1〜2 バイトのセグメント（それぞれに publish、claim エントリ、
+    // プロバイダーメッセージが発生する）が出てしまう。一方で下限は十分低く、ウィンドウ内 1 KiB 以上
+    // 先にある本物の段落区切りは受け入れ、単語の途中で切ることを避ける。容量チェックは、長い行の
+    // 入力で 64 セグメントの枠を名目上のバイト容量より前に使い切ってしまう切断を拒否する。どちらかに
+    // 失敗したら全幅での切断に戻り、バイト容量全体を使えるようにする。
     const fill = newline + 1 - offset;
     const roomForRest = (maxSegments - pieces.length - 1) * maxBytes;
     if (fill > 1024 && bytes.byteLength - (newline + 1) <= roomForRest) {
@@ -627,6 +718,7 @@ export function planChannelSegments(text: string): readonly string[] {
   return Object.freeze(pieces);
 }
 
+// 【補足】ルート用の初期実行状態（admitted、effectId=routeId のみ）。
 function routeRun(routeId: string): ExtensionRun {
   return Object.freeze({
     state: 'admitted',
@@ -642,6 +734,8 @@ function routeRun(routeId: string): ExtensionRun {
   });
 }
 
+// 【補足】リクエストから来たスコープの形だけを検証する。kind ごとの ID の組み合わせ検査は
+// managed-channel-record.ts の parseScope（レコード検証時）で行われる。
 export function assertChannelRouteScope(value: unknown): ChannelRouteScope {
   const record = plainObject(value, 'Channel route scope');
   exactKeys(record, ['kind', 'senderId', 'chatId', 'threadId'], 'scope');
@@ -660,7 +754,7 @@ export function assertChannelRouteScope(value: unknown): ChannelRouteScope {
   });
 }
 
-/** Revision 1 of a route: the binding opened with its first input. */
+/** Revision 1 of a route: the binding opened with its first input. （ルートの改訂 1: 最初の入力とともに開かれるバインディング） */
 export function channelRouteOpenBody(params: {
   readonly routeId: string;
   readonly channelInstanceId: string;
@@ -688,6 +782,10 @@ export function channelRouteOpenBody(params: {
 /**
  * A provider re-key: the next binding revision pins the newer generation.
  * An older generation is refused here, before anything is published.
+ *
+ * 日本語
+ * プロバイダー側の鍵更新: 次のバインディング改訂で新しい世代を固定する。
+ * 古い世代は、何かを publish する前にここで拒否する。
  */
 export function channelRouteRolloverBody(
   previous: ChannelRoute,
@@ -712,6 +810,9 @@ export function channelRouteRolloverBody(
   });
 }
 
+// 【補足】配信用の実行状態を作る。state は run 全体の状態、line は配信ラインの状態
+// （planned/sending/partial/delivered/unknown/rejected/cancelled）。
+// NonNullable<T> は T から null/undefined を除く型。
 function deliveryRun(
   deliveryId: string,
   state: ExtensionRun['state'],
@@ -731,7 +832,7 @@ function deliveryRun(
   });
 }
 
-/** Revision 1 of a delivery: the plan, before any send. */
+/** Revision 1 of a delivery: the plan, before any send. （配信の改訂 1: 送信前の計画） */
 export function channelDeliveryPlanBody(params: {
   readonly deliveryId: string;
   readonly routeId: string;
@@ -772,6 +873,7 @@ export function channelDeliveryPlanBody(params: {
   });
 }
 
+// 【補足】前の版をコピーし、一部変更（changes）と新しい実行状態を適用した次の版を作る。
 function withRun(
   previous: ChannelDelivery,
   state: ExtensionRun['state'],
@@ -785,13 +887,14 @@ function withRun(
   });
 }
 
-/** The dispatcher claimed the delivery (or resumed a partial one). */
+/** The dispatcher claimed the delivery (or resumed a partial one). （ディスパッチャーが配信を claim した（または部分配信を再開した）） */
 export function channelDeliverySendingBody(
   previous: ChannelDelivery,
 ): ChannelDelivery {
   return withRun(previous, 'running', 'sending');
 }
 
+// 【補足】受領（receipt）のある＝送信済みと証明されたセグメント数。
 export function channelDeliveryProvenSegments(
   delivery: ChannelDelivery,
 ): number {
@@ -801,6 +904,10 @@ export function channelDeliveryProvenSegments(
 /**
  * The provider accepted one segment. The last receipt settles the run as
  * delivered; an earlier one leaves the rest outstanding as partial.
+ *
+ * 日本語
+ * プロバイダーがセグメントを 1 つ受け付けた。最後の受領で run は delivered として確定し、
+ * それより前の受領では残りを未処理のまま partial とする。
  */
 export function channelDeliveryReceiptBody(
   previous: ChannelDelivery,
@@ -833,28 +940,29 @@ export function channelDeliveryReceiptBody(
   );
 }
 
-/** A send whose outcome cannot be proven: the provider may hold it. */
+/** A send whose outcome cannot be proven: the provider may hold it. （結果を証明できない送信: プロバイダー側が受け取っている可能性がある） */
+// 【補足】例: タイムアウトや接続断。二重送信を避けるため自動再送はせず unknown で待機する。
 export function channelDeliveryUnknownBody(
   previous: ChannelDelivery,
 ): ChannelDelivery {
   return withRun(previous, 'waiting', 'unknown');
 }
 
-/** A definitive provider refusal of the outstanding segments. */
+/** A definitive provider refusal of the outstanding segments. （未送信セグメントに対するプロバイダーの確定的な拒否） */
 export function channelDeliveryRejectedBody(
   previous: ChannelDelivery,
 ): ChannelDelivery {
   return withRun(previous, 'failed', 'rejected');
 }
 
-/** A cancel was requested; set once, never cleared. */
+/** A cancel was requested; set once, never cleared. （キャンセルが要求された。一度立てたら解除しない） */
 export function channelDeliveryCancelRequestedBody(
   previous: ChannelDelivery,
 ): ChannelDelivery {
   return Object.freeze({ ...previous, cancelRequested: true });
 }
 
-/** A planned delivery that never dispatched settles cancelled. */
+/** A planned delivery that never dispatched settles cancelled. （一度もディスパッチされなかった計画済み配信は cancelled で確定する） */
 export function channelDeliveryCancelledBody(
   previous: ChannelDelivery,
 ): ChannelDelivery {
@@ -866,7 +974,7 @@ export function channelDeliveryCancelledBody(
   return withRun(previous, 'cancelled', 'cancelled', { cancelRequested: true });
 }
 
-/** The delivery states an explicit resend may be opened from. */
+/** The delivery states an explicit resend may be opened from. （明示的な再送を開始できる配信状態か） */
 export function channelDeliveryResendable(delivery: ChannelDelivery): boolean {
   const state = delivery.run.delivery?.state;
   return (
@@ -879,6 +987,10 @@ export function channelDeliveryResendable(delivery: ChannelDelivery): boolean {
  * An explicit resend: a new chain carrying only the segments the provider
  * never provably accepted, renumbered densely, identities kept. The
  * original record stays as it is (decision 11).
+ *
+ * 日本語
+ * 明示的な再送: プロバイダーが受け付けたと証明できなかったセグメントだけを運ぶ新しいチェーン。
+ * 番号は詰めて振り直し、識別子（segmentId）は維持する。元のレコードはそのまま残す（決定事項 11）。
  */
 export function channelDeliveryResendBody(
   previous: ChannelDelivery,

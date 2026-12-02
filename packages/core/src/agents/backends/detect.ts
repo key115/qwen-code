@@ -4,15 +4,26 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: Arena（複数エージェントを並べて走らせる機能）でエージェントを
+// 起動する「表示バックエンド」（Backend）を選ぶ。バックエンドにはプロセス内実行
+// （InProcessBackend）、tmux の分割ペイン（TmuxBackend）、iTerm2（ITermBackend）があるが、
+// 現状は常に InProcessBackend を返し、tmux/iTerm2 の判定ロジックは下にコメントアウトして残してある。
+// 主な呼び出し元: packages/core/src/agents/arena/ArenaManager.ts（detectBackend(displayMode, this.config)）。
+// 関連: ./types.ts（Backend インターフェース・DISPLAY_MODE）、./tmux-commands.ts（tmux 操作）。
 import { createDebugLogger } from '../../utils/debugLogger.js';
 import type { Config } from '../../config/config.js';
 // import { TmuxBackend } from './TmuxBackend.js';
+// （TmuxBackend の import。tmux バックエンドを無効化しているためコメントアウト中）
 import { InProcessBackend } from './InProcessBackend.js';
 import { type Backend, DISPLAY_MODE, type DisplayMode } from './types.js';
 // import { isTmuxAvailable } from './tmux-commands.js';
+// （tmux が使えるか判定する関数の import。自動検出を無効化しているためコメントアウト中）
 
 const debugLogger = createDebugLogger('BACKEND_DETECT');
 
+// 【補足】detectBackend() の戻り値。backend は選ばれたバックエンドのインスタンス、
+// warning は「指定された表示モードが使えなかった」等、ユーザーに見せる警告文（任意）。
+// warning?: string の `?` は省略可能プロパティ（Java なら null 許容フィールドに近い）。
 export interface DetectBackendResult {
   backend: Backend;
   warning?: string;
@@ -48,6 +59,9 @@ export async function detectBackend(
   // 日本語
   // 現在対応しているのはプロセス内モードだけです。tmux や
   // iTerm2 のバックエンドはコードベースに残していますが、選択可能な入口には接続していません。
+  // 【補足】in-process 以外（tmux / iterm2）が指定された場合だけ警告文を作り、
+  // 呼び出し元（ArenaManager）がユーザーに表示する。指定なし（undefined）なら警告なし。
+  // 下の return 以降のコードは到達不能（unreachable）で、すべてコメントアウトされている。
   const warning =
     preference && preference !== DISPLAY_MODE.IN_PROCESS
       ? `Display mode "${preference}" is not currently supported. Using in-process mode instead.`

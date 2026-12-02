@@ -24,6 +24,14 @@
 // `paths:` のあるルールは後回しにし、モデルが一致するファイルを
 // 読み取るか編集したターンで必要に応じて挿入する。
 // トークンを節約するため、HTML コメントは取り除く。
+//
+// 【補足】このファイルの役割（呼び出し関係）:
+//   - loadRules() は packages/core/src/memory/memoryDiscovery.ts から呼ばれ、常時適用ルールは
+//     QWEN.md などのメモリと一緒にシステムプロンプトへ入る
+//   - 条件付きルールは packages/core/src/config/config.ts で ConditionalRulesRegistry に登録され、
+//     packages/core/src/core/coreToolScheduler.ts がツールで読み書きされたファイルパスごとに
+//     matchAndConsume() を呼び、一致したルールを会話コンテキストへ追加する
+// ルール読み込み元は 3 種類: グローバル（~/.qwen/rules）、プロジェクト（信頼済みのみ）、拡張機能（条件付きのみ）。
 
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
@@ -95,6 +103,13 @@ export interface LoadRulesResponse {
 // 日本語
 // 解析。
 
+// 【補足】先頭の `---` 〜 `---` で囲まれた YAML フロントマターと、その後の本文を取り出す正規表現。
+// キャプチャ 1 = YAML 部分（非貪欲 `*?` で最初の閉じ `---` まで）、キャプチャ 2 = 本文。
+// 例:
+//   ---
+//   paths: ["src/**/*.ts"]
+//   ---
+//   TypeScript では any を使わないこと。
 const FRONTMATTER_REGEX = /^---\n([\s\S]*?)\n---(?:\n|$)([\s\S]*)$/;
 
 /**
@@ -336,6 +351,9 @@ export class ConditionalRulesRegistry {
    *
    * 整形済みのルール本文。新しく一致するものがなければ undefined。
    */
+  // 【補足】呼び出し元: packages/core/src/core/coreToolScheduler.ts（ツールが扱ったファイルパスごと）。
+  // 照合はプロジェクトルートからの相対パスで行う（`paths:` の glob が相対パス前提のため）。
+  // injected（Set）に記録したルールは二度と返さないので、同じルールが会話に重複して入ることはない。
   async matchAndConsume(filePath: string): Promise<string | undefined> {
     if (this.compiledRules.length === 0) return undefined;
 
@@ -369,6 +387,8 @@ export class ConditionalRulesRegistry {
     );
   }
 
+  // 【補足】`get` はゲッター（プロパティアクセス構文 registry.totalCount で呼べるメソッド）。
+  // Java の getTotalCount() に相当するが、呼び出し側に括弧は不要。
   get totalCount(): number {
     return this.compiledRules.length;
   }
@@ -411,6 +431,7 @@ export async function loadRules(
   projectRoot: string,
   folderTrust: boolean,
   excludes: string[] = [],
+  // 【補足】extensionRuleSources: 有効な拡張機能ごとの rules ディレクトリ（JSDoc に @param 記載なし）。
   extensionRuleSources: readonly ExtensionRuleSource[] = [],
 ): Promise<LoadRulesResponse> {
   logger.debug(`Loading rules for project: ${projectRoot}`);

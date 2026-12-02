@@ -4,6 +4,17 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: ハーネス（harness）チェックポイントの「ページング保存」。
+// チェックポイント（HarnessCheckpointV1）は 1 ターン中のツール実行項目（tools.items）や
+// ランタイムバインディング（runtime.bindings）を保持し、ツール呼び出しが増えるほど肥大化する。
+// 1 件のイベント上限（MANAGED_SESSION_LIMITS.maxEventBytes）を超えないよう、
+// 完了済み（settled かつ consumed）の古い項目を「履歴ページ」として別リソースに書き出し、
+// 各ページが前のページを指す単方向連結リスト（previous）でつなぐ。ルート（アクティブな
+// チェックポイント）には末尾部分と最新ページへの参照だけを残す。
+// 主な利用箇所: managed-session-authority.ts（ManagedCheckpointHistory の生成）、
+// original-receipt-checkpoint.ts / packages/cli/src/serve/workspace-recovery-session.ts
+// （readHarnessCheckpoint で復元）、http-managed-session-store.ts と
+// managed-session-resource-references.ts（参照リソースの収集＝GC 対象判定に使う）。
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import {
@@ -27,6 +38,10 @@ import {
 } from './managed-session-records.js';
 import type { ManagedSessionResourceStore } from './managed-session-storage.js';
 
+// 【補足】保存形式の識別子と上限値。
+// - CHECKPOINT_STORAGE_PROFILE: ページング形式ルートの storageProfile 値（無ければ従来のインライン形式）
+// - CHECKPOINT_HISTORY_KIND: 履歴ページリソースの種別名
+// - 1 ページは 48KiB / 各配列 32 件まで。ページ数 4096、履歴合計 64MiB が上限
 export const CHECKPOINT_STORAGE_PROFILE = 'managed-checkpoint-paged/1';
 export const CHECKPOINT_HISTORY_KIND = 'managed-checkpoint-history';
 export const CHECKPOINT_HISTORY_PAGE_BYTES = 48 * 1024;
@@ -34,6 +49,8 @@ export const CHECKPOINT_HISTORY_PAGE_ITEMS = 32;
 const MAX_HISTORY_PAGES = 4096;
 const MAX_HISTORY_BYTES = 64 * 1024 * 1024;
 
+// 【補足】履歴チェーンの要約。ref は最新ページ、toolCount/bindingCount はアーカイブ済みの累計件数。
+// pageCount/byteLength は読み込み時（または書き出し時）に計算される実測値。
 interface History {
   readonly ref: ManagedSessionDurableRef;
   readonly toolCount: number;
@@ -42,12 +59,17 @@ interface History {
   readonly byteLength: number;
 }
 
+// 【補足】保存可能な状態に準備されたチェックポイント。
+// bytes: 実際に保存するバイト列（ページング形式ならルートのみ）、checkpoint: 論理的な全体状態、
+// history: ページングしている場合のみ存在。
 export interface PreparedHarnessCheckpoint {
   readonly bytes: Buffer;
   readonly checkpoint: HarnessCheckpointV1;
   readonly history?: History;
 }
 
+// 【補足】TypeScript のアサーション関数（`asserts condition`）。戻った後は condition が真だと
+// コンパイラが型を絞り込む。偽なら ManagedSessionRecordError を投げる（Java の Preconditions に近い）。
 function requireHistory(
   condition: unknown,
   message: string,
@@ -64,6 +86,7 @@ function object(value: unknown): Record<string, ManagedSessionJsonValue> {
   return value as Record<string, ManagedSessionJsonValue>;
 }
 
+// 【補足】オブジェクトのキー集合が keys と完全一致するか検証する（余計なフィールドを許さない「閉じた」スキーマ）。
 function closed(
   record: Record<string, unknown>,
   keys: readonly string[],
@@ -82,6 +105,7 @@ function json(
   return object(parseManagedSessionRecordJson(bytes.toString('utf8'), limit));
 }
 
+// 【補足】履歴ページへの永続参照（durable ref: kind/schemaVersion/byteLength/digest 等）を検証する。
 function historyRef(value: ManagedSessionJsonValue): ManagedSessionDurableRef {
   const ref = assertManagedSessionDurableRef(value, 'checkpoint history');
   requireHistory(
@@ -93,6 +117,7 @@ function historyRef(value: ManagedSessionJsonValue): ManagedSessionDurableRef {
   return ref;
 }
 
+// 【補足】バイト列がページング形式のルートか判定する。解析失敗時は false（インライン形式とみなす）。
 export function isPagedHarnessCheckpoint(bytes: Buffer): boolean {
   try {
     return (
@@ -104,6 +129,8 @@ export function isPagedHarnessCheckpoint(bytes: Buffer): boolean {
   }
 }
 
+// 【補足】ページング形式ルートを、論理状態（state）と履歴要約（history）に分解する。
+// 分割代入の残余（...state）で storageProfile と history を取り除いた残りが通常のチェックポイント部分。
 function physicalRoot(bytes: Buffer): {
   state: Record<string, ManagedSessionJsonValue>;
   history: History;
@@ -133,6 +160,10 @@ function physicalRoot(bytes: Buffer): {
   return { state, history: result };
 }
 
+// 【補足】1 枚の履歴ページを解析・検証する。
+// アーカイブされてよいのは完了済み（settled かつ consumed）のツール項目と、
+// settled / committed 状態のバインディングだけで、実行中のものが入っていたらエラー。
+// toolCount/bindingCount は「このページまでの累計件数」。
 export function checkpointHistoryPage(bytes: Buffer) {
   const page = json(bytes, CHECKPOINT_HISTORY_PAGE_BYTES);
   closed(page, [
@@ -194,7 +225,9 @@ export function checkpointHistoryPage(bytes: Buffer) {
   };
 }
 
-/** Physical references, including archived outcome refs; admission decides which old pages to reuse. */
+/** Physical references, including archived outcome refs; admission decides which old pages to reuse. （物理的な参照を含む本体を返す。アーカイブ済みの結果参照も含み、どの古いページを再利用するかは受け入れ側（admission）が判断する） */
+// 【補足】呼び出し元（managed-session-resource-references.ts 等）はこの JSON から
+// 参照されているリソース（ページ・成果物）を収集する。
 export function checkpointStorageBody(bytes: Buffer): ManagedSessionJsonValue {
   return isPagedHarnessCheckpoint(bytes)
     ? json(bytes, MANAGED_SESSION_LIMITS.maxEventBytes)
@@ -203,6 +236,7 @@ export function checkpointStorageBody(bytes: Buffer): ManagedSessionJsonValue {
       ) as unknown as ManagedSessionJsonValue);
 }
 
+// 【補足】リソースを読み、参照に記録された長さと SHA-256 ダイジェストが一致するか検証する（改ざん・破損検出）。
 async function verifiedRead(
   resources: Pick<ManagedSessionResourceStore, 'read'>,
   ref: ManagedSessionDurableRef,
@@ -216,6 +250,12 @@ async function verifiedRead(
   return bytes;
 }
 
+// 【補足】チェックポイント参照から論理的な全体状態を復元する。
+// 1. ルートを検証付きで読み、インライン形式ならそのまま解析して返す。
+// 2. ページング形式なら最新ページから previous をたどって全ページを読む。
+//    循環・ページ数・総バイト数・所属セッション/ターン・累計件数の整合性を毎回検証する。
+// 3. ページを古い順に並べ直し、アーカイブ済み項目 + ルートに残るアクティブ項目を連結して
+//    完全なチェックポイントを組み立てる。
 async function load(
   resources: Pick<ManagedSessionResourceStore, 'read'>,
   ref: ManagedSessionDurableRef,
@@ -319,6 +359,7 @@ async function load(
   };
 }
 
+// 【補足】キャッシュを使わずにチェックポイントを読む公開関数（復元処理向け）。
 export async function readHarnessCheckpoint(
   resources: Pick<ManagedSessionResourceStore, 'read'>,
   ref: ManagedSessionDurableRef,
@@ -326,7 +367,10 @@ export async function readHarnessCheckpoint(
   return (await load(resources, ref)).checkpoint;
 }
 
-/** One committed basis only; uncertain writes never advance this cache. */
+/** One committed basis only; uncertain writes never advance this cache. （確定済みの基準を 1 つだけ保持する。結果が不確かな書き込みではこのキャッシュを進めない） */
+// 【補足】チェックポイントの読み書きを仲介するクラス。直近に確定したチェックポイント（committed）を
+// キャッシュし、同じ参照の再読込を省く。prepare() で次の保存用バイト列を作り、必要なら
+// 履歴ページを publish する。呼び出し元は保存が確定してから remember() でキャッシュを更新する【推測】。
 export class ManagedCheckpointHistory {
   private committed?: PreparedHarnessCheckpoint & {
     readonly ref: ManagedSessionDurableRef;
@@ -342,6 +386,8 @@ export class ManagedCheckpointHistory {
     return load(this.resources, ref);
   }
 
+  // 【補足】read() と違い、データ不正（ManagedSessionRecordError）を例外ではなく
+  // { ok: false, reason: 'invalid' } の結果オブジェクトで返す。成功時はキャッシュする。
   async tryRead(
     ref: ManagedSessionDurableRef,
   ): Promise<HarnessCheckpointParseResult> {
@@ -371,6 +417,15 @@ export class ManagedCheckpointHistory {
     this.committed = { ...prepared, ref };
   }
 
+  // 【補足】チェックポイントを保存用に準備する。
+  // 1. 前回のチェックポイント（previousRef）が同じセッション/ターンで履歴を持っていれば引き継ぎ、
+  //    アーカイブ済みの先頭部分が改変されていないことを確認する。before_model フェーズ（新しい
+  //    モデル呼び出し前）では引き継がない。
+  // 2. 先頭から連続する「settled かつ consumed」のツール項目数（eligible）を数え、直近 1 ページ分
+  //    （32 件）は残したうえで 32 件単位に切り下げた数をアーカイブ目標（toolTarget）とする。
+  // 3. アーカイブ対象ツールに属し、dispatch 中でないバインディングも目標（bindingTarget）とする。
+  // 4. 目標に達するまで、48KiB に収まる範囲で項目を詰めたページを作って publish し、チェーンを延ばす。
+  // 5. 履歴が無ければ通常のインライン形式、あれば末尾部分＋履歴参照のルートを返す。
   async prepare(
     checkpoint: HarnessCheckpointV1,
     previousRef?: ManagedSessionDurableRef,
@@ -442,6 +497,8 @@ export class ManagedCheckpointHistory {
     while (toolCount < toolTarget || bindingCount < bindingTarget) {
       const pageItems: HarnessToolItem[] = [];
       const pageBindings: HarnessRuntimeBinding[] = [];
+      // 【補足】body/fits はクロージャで、pageItems/pageBindings に 1 件ずつ足しながら
+      // ページの JSON サイズが上限内か試し、超えたら戻す（貪欲法）。
       const body = () => ({
         storageProfile: `${CHECKPOINT_HISTORY_KIND}/1`,
         sessionKey: state.identity.sessionKey,

@@ -49,6 +49,18 @@ import { atomicWriteFile } from '../../utils/atomicFileWrite.js';
 import { createDebugLogger } from '../../utils/debugLogger.js';
 import type { ExtensionWorkflowDefinition } from './workflow-extension.js';
 
+// 【補足】このファイルの役割: 「保存済みワークフロー（saved workflow）」スクリプトの探索・一覧・読み込み・保存と、
+// インライン実行スクリプトの永続化/削除を担う。ワークフローとは、複数のサブエージェントを JS スクリプトで
+// 編成（オーケストレーション）する仕組みで、スクリプトは任意コードとして実行されるため、どのファイルを
+// 読んでよいかの判定（シンボリックリンク拒否・実パス確認・TOCTOU 対策）がこのファイルの中心。
+// 探索の優先順（同名なら先勝ち）: 拡張機能（名前空間付きなので実質衝突しない）→ プロジェクト
+// （<target>/.qwen/workflows）→ 信頼済み祖先ディレクトリの .qwen/workflows → ユーザー（~/.qwen/workflows）。
+// 主な呼び出し元:
+// - packages/core/src/agents/runtime/workflow-orchestrator.ts / workflow-runner.ts（resolveSavedWorkflowScript、
+//   persistInlineWorkflowScript、deleteInlineWorkflowScript）
+// - packages/cli/src/services/saved-workflow-loader.ts（listSavedWorkflows でスラッシュコマンド化）
+// - packages/cli/src/ui/components/background-view/workflow-save-overlay.tsx（saveWorkflowScript）
+// - packages/core/src/tools/workflow/workflow.ts（computeWorkflowScriptDigest、承認ダイアログ用のパス→拡張機能の対応付け）
 const debugLogger = createDebugLogger('WORKFLOW_SAVED');
 
 /**
@@ -108,6 +120,9 @@ export interface ResolvedSavedWorkflow {
 }
 
 /** Result of a {@link saveWorkflowScript} attempt. （saveWorkflowScript の実行結果です。） */
+// 【補足】判別可能なユニオン型（discriminated union）。status の値で他のプロパティの有無が決まり、
+// `if (r.status === 'saved')` と書くとその分岐内で r.path が使えると型推論される
+// （Java の sealed interface + record の組み合わせに近い）。
 export type WorkflowSaveResult =
   | { status: 'saved'; name: string; scope: SavedWorkflowScope; path: string }
   | { status: 'exists'; name: string; scope: SavedWorkflowScope; path: string }
@@ -142,6 +157,8 @@ export function validateWorkflowName(name: string): string | null {
  */
 const EXTENSION_NAME_SOURCE = '[A-Za-z0-9._-]+';
 
+// 【補足】WORKFLOW_NAME_PATTERN.source は正規表現の本体文字列。slice(1, -1) で先頭の ^ と末尾の $ を
+// 取り除き、拡張機能名部分と連結して 1 つのパターンにしている。キャプチャ 1 = 拡張機能名、2 = ワークフロー名。
 /** `<extension name>:<meta.name>` — how an extension workflow is addressed. （拡張機能のワークフローを <extension name>:<meta.name> で指定します。） */
 export const EXTENSION_WORKFLOW_NAME_PATTERN = new RegExp(
   `^(${EXTENSION_NAME_SOURCE}):(${WORKFLOW_NAME_PATTERN.source.slice(1, -1)})$`,
@@ -154,7 +171,7 @@ export function isValidWorkflowExtensionName(extensionName: string): boolean {
   return EXTENSION_NAME_PATTERN.test(extensionName);
 }
 
-/** `gcp` + `deep-research` → `gcp:deep-research`. */
+/** `gcp` + `deep-research` → `gcp:deep-research`. （拡張機能名とワークフロー名をコロンでつないだ修飾名を作ります。） */
 export function qualifyExtensionWorkflowName(
   extensionName: string,
   workflowName: string,
@@ -181,6 +198,8 @@ export function parseExtensionWorkflowName(
 export function getActiveExtensionWorkflows(
   config: Config,
 ): ExtensionWorkflowDefinition[] {
+  // 【補足】`config.getActiveExtensions?.()` はメソッドが存在しないとき（テスト用の簡易 Config など）
+  // undefined を返すオプショナル呼び出し。flatMap で各拡張機能の workflows 配列を 1 つに平坦化する。
   try {
     return (config.getActiveExtensions?.() ?? []).flatMap(
       (extension) => extension.workflows ?? [],
@@ -240,6 +259,8 @@ export async function findActiveExtensionWorkflowByPathCanonical(
   return workflows.find((workflow) => workflow.scriptPath === real);
 }
 
+// 【補足】プロジェクトスコープの保存先。対象ディレクトリ（getTargetDir）があれば <target>/.qwen/workflows、
+// 無ければ Storage 側の既定パスを使う。後続処理は `path.resolve(dir, '..', '..')` でこの <target> を逆算する。
 function getProjectWorkflowsDir(config: Config): string {
   const target = config.getTargetDir?.();
   return target
@@ -266,6 +287,9 @@ export function getWorkflowScriptRoots(config: Config): string[] {
   ];
 }
 
+// 【補足】dir 自体がシンボリックリンクなら true（存在しない等のエラーは false）。lstat はリンクを辿らずに
+// リンクそのものの情報を返す。workflow-journal.ts / workflow-checkpoint.ts / tools/workflow/workflow.ts でも
+// 「信頼ルートがリンクで外へ向けられていないか」の確認に使われる。
 export async function isSymlinkedRoot(dir: string): Promise<boolean> {
   return fs
     .lstat(dir)
@@ -273,6 +297,12 @@ export async function isSymlinkedRoot(dir: string): Promise<boolean> {
     .catch(() => false);
 }
 
+// 【補足】探索・読み込みの基点となるディレクトリ 1 件。
+// - source: 保存済みスコープ（生成ルートには無い）
+// - ancestor: 信頼済み祖先由来の .qwen/workflows か
+// - targetBoundary: プロジェクトルートの実パス。実体がこの外にあれば拒否する。null は「対象を検証できなかった」
+//   を意味し、そのルートは常に拒否される（undefined は境界チェックなし）。
+// - checked: checkRoot() の結果 Promise のキャッシュ（同じスナップショット内で何度も lstat しないため）。
 interface WorkflowRoot {
   dir: string;
   source?: SavedWorkflowScope;
@@ -281,12 +311,16 @@ interface WorkflowRoot {
   checked?: Promise<WorkflowRootCheck>;
 }
 
+// 【補足】ルート検査の結果。real = 使用可能なときの実パス、symlink = リンクだったため拒否、
+// refused = 拒否理由。real も refused も無い空オブジェクトは「存在しない/ディレクトリではない」（単に使わない）。
 interface WorkflowRootCheck {
   real?: string;
   symlink?: boolean;
   refused?: string;
 }
 
+// 【補足】1 回の一覧/解決処理で使うルート群のスナップショット。saved = 名前で探すルート（優先順）、
+// roots = saved + 生成ルート（{scriptPath} 読み込みを許すルート）、extensions = 有効な拡張機能のワークフロー。
 interface WorkflowSnapshot {
   saved: WorkflowRoot[];
   roots: WorkflowRoot[];
@@ -298,6 +332,12 @@ function isMissing(error: unknown): boolean {
   return code === 'ENOENT' || code === 'ENOTDIR';
 }
 
+// 【補足】スナップショットを組み立てる。手順:
+// 1. プロジェクト/ユーザー/生成ルートと有効な拡張機能ワークフローを取得。
+// 2. プロジェクトルート（.qwen/workflows の 2 つ上）を realpath で正規化。失敗したら targetBoundary=null
+//    （＝プロジェクトルートは拒否扱い）。
+// 3. 正規化できれば getTrustedWorkflowAncestors() で信頼済み祖先を得て、その .qwen/workflows を
+//    プロジェクトとユーザーの間に挟む（ユーザーディレクトリと同一になるものは重複除外）。
 async function workflowSnapshot(config: Config): Promise<WorkflowSnapshot> {
   const [projectDir, userDir, generated] = getWorkflowScriptRoots(config);
   const project = { dir: projectDir, source: 'project' as const };
@@ -335,6 +375,13 @@ async function workflowSnapshot(config: Config): Promise<WorkflowSnapshot> {
   };
 }
 
+// 【補足】ルートが安全に使えるかを検査する。拒否条件:
+// - targetBoundary が null（プロジェクトルートを検証できない）
+// - 祖先ルートで親の .qwen がシンボリックリンク
+// - workflows ディレクトリ自体がシンボリックリンク
+// - 実パスがプロジェクトルートの外（targetBoundary 指定時）
+// - 祖先ルートで実パスと表記が異なる（途中にリンクがある）
+// 存在しない場合は {}（使わないだけ）、それ以外の I/O エラーは例外にして呼び出し側に判断させる。
 async function checkRoot(root: WorkflowRoot): Promise<WorkflowRootCheck> {
   const refuse = (reason: string, symlink = false): WorkflowRootCheck => {
     debugLogger.warn(
@@ -368,8 +415,13 @@ async function checkRoot(root: WorkflowRoot): Promise<WorkflowRootCheck> {
   }
 }
 
+// 【補足】`??=` は「左辺が null/undefined のときだけ代入する」演算子。初回だけ checkRoot() を実行し、
+// その Promise を root.checked にキャッシュして以後は同じ結果を返す（メモ化）。
 const checkedRoot = (root: WorkflowRoot) => (root.checked ??= checkRoot(root));
 
+// 【補足】root 内の `<name>.js` が正規の保存済みワークフローならそのパスを返す。
+// 名前が規則に合わない・ルートが使えない・ファイルが無い・通常ファイルでない（リンク含む）・
+// 実パスのファイル名が一致しない（大文字小文字を区別しない FS での別名など）場合は undefined。
 async function savedCandidate(
   root: WorkflowRoot,
   name: string,
@@ -390,6 +442,9 @@ async function savedCandidate(
   return path.basename(real) === `${name}.js` ? file : undefined;
 }
 
+// 【補足】スナップショットから一覧を作る。拡張機能を先に登録し、続いて saved ルートを優先順に走査して
+// 未登録の名前だけ追加する（先勝ち＝上位スコープが同名を隠す）。ルートの読み取りに失敗したら
+// unavailable に診断を積んで走査を打ち切る（下の英語コメント参照）。結果は名前順にソート。
 async function listSnapshot(
   snapshot: WorkflowSnapshot,
 ): Promise<{ entries: SavedWorkflowEntry[]; unavailable: string[] }> {
@@ -449,6 +504,9 @@ async function listSnapshot(
   };
 }
 
+// 【補足】「許可ルートの外のファイルは読めない」エラーを作る（投げはしない）。どのルートを確認したか、
+// リンクのため拒否したルート、その他の理由で拒否したルート、拡張機能ファイル数を含めて、
+// ユーザー/モデルが原因を特定しやすいメッセージにする。
 async function outsideRoots(
   file: string,
   snapshot: WorkflowSnapshot,
@@ -486,6 +544,16 @@ async function outsideRoots(
   );
 }
 
+// 【補足】ワークフローファイルを安全に読み込む中核関数。selectedRoot は名前解決で既にルートが
+// 決まっている場合に渡される（{scriptPath} 指定時は undefined で、ここでルートを判定する）。大まかな流れ:
+// 1. ファイルとその親ディレクトリの実パス、拡張機能ファイルとの一致を求める。
+// 2. ルート未確定なら: まず基本ルート（プロジェクト/ユーザー/生成）で実パスが内側にあるものを探し、
+//    無ければ祖先ルートで「保存済みファイルとして正確に一致する」ものだけを認める。
+//    祖先ルートの配下を名乗るのに検証できないパスや、所属ルートの検査エラーは拒否/再送出する。
+// 3. どのルートにも属さず拡張機能ファイルでもなければ outsideRoots() のエラー。
+// 4. TOCTOU（検査してから使うまでの間にすり替えられる攻撃）対策: openNoFollow でリンクを辿らずに開き、
+//    開いたハンドルの inode/デバイス番号・実パス・ルートの実パスが検査時と同じか再確認してから読む。
+// 5. 戻り値: ソース本文、保存済み/拡張機能名（あれば）、提供元（source）。
 async function readWorkflowFile(
   file: string,
   snapshot: WorkflowSnapshot,
@@ -519,6 +587,9 @@ async function readWorkflowFile(
         return {};
       }
     };
+    // 【補足】spelling は「パス表記上どのルートに属すると名乗っているか」を判定するための正規化パス。
+    // 祖先ルートがある場合だけ、`/.qwen/workflows/` より手前（所有ディレクトリ）を realpath で正規化し、
+    // workflows ディレクトリ以下はリンクを解決しないまま残す（Windows は区切り文字・大文字小文字を緩く照合）。
     let spelling = lexical;
     if (snapshot.saved.some((candidate) => candidate.ancestor)) {
       const marker = `${path.sep}.qwen${path.sep}workflows${path.sep}`;
@@ -621,6 +692,8 @@ async function readWorkflowFile(
       }
     }
   }
+  // 【補足】ここからが最終確認と読み込み。ルート（または拡張機能ファイル）に属すること、通常ファイルであること、
+  // 名前解決/祖先経由ではリンクファイルを拒否することを確かめる。
   const rootReal = root && (await checkedRoot(root)).real;
   if ((!rootReal || !isSubpath(rootReal, real)) && !extension) {
     throw await outsideRoots(file, snapshot);
@@ -635,6 +708,7 @@ async function readWorkflowFile(
   const handle = await openNoFollow(
     selectedRoot || root?.ancestor ? file : real,
   );
+  // 【補足】try/finally で、検査に失敗して例外になってもファイルハンドルを必ず閉じる（Java の try-with-resources 相当）。
   try {
     const opened = await handle.stat();
     const currentReal = await fs.realpath(file);
@@ -710,6 +784,10 @@ export async function resolveSavedWorkflowScript(
   nameOrRef: string | { scriptPath: string },
   config: Config,
 ): Promise<ResolvedSavedWorkflow> {
+  // 【補足】引数は「名前文字列」か「{ scriptPath }」のユニオン型。typeof で分岐して型を絞り込む（型ガード）。
+  // スクリプト（ユーザー作成の JS）から渡される値なので、型宣言に反する値も実行時に検査している。
+  // 流れ: {scriptPath} → readWorkflowFile で直接読む / 'ext:name' → 拡張機能から探す /
+  // 'name' → saved ルートを優先順に探す / 見つからなければ利用可能な名前一覧付きのエラー。
   if (typeof nameOrRef === 'object' && nameOrRef !== null) {
     const scriptPath = nameOrRef.scriptPath;
     if (typeof scriptPath !== 'string' || scriptPath.length === 0) {
@@ -835,6 +913,9 @@ export async function saveWorkflowScript(
     source: scope,
     targetBoundary: canonicalTarget,
   };
+  // 【補足】保存先の安全確認。保存先ディレクトリがリンクでないこと、プロジェクトスコープなら
+  // 存在する最も近い祖先の実パスがプロジェクトルートの内側であることを確かめる。
+  // mkdir の前後で 2 回呼ぶのは、作成中にリンクへすり替えられるレースを検出するため。
   const assertSaveRoot = async () => {
     if (await isSymlinkedRoot(dir)) {
       throw new Error(
@@ -882,6 +963,8 @@ export async function saveWorkflowScript(
   } catch (error) {
     if (!isMissing(error)) throw error;
   }
+  // 【補足】上書き時は一時ファイル＋リネームによる原子的書き込み（途中状態のファイルが見えない）。
+  // 新規時は flag 'wx'（存在したら失敗）で、確認後に別プロセスが作ったファイルを上書きしないようにする。
   if (overwrite) {
     await atomicWriteFile(filePath, script, {
       encoding: 'utf8',

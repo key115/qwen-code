@@ -28,6 +28,15 @@
 
 import { parsePositiveIntegerEnv } from '../../utils/env.js';
 
+// 【補足】このファイルの役割: 動的ワークフロー（Workflow ツールでモデルが書く並列エージェント実行）の
+// 「規模の目安（size guideline）」と「大規模実行の警告判定」を一か所で定義する純粋関数群。I/O は環境変数の読み取りのみ。
+// 主な利用元:
+// - packages/core/src/tools/workflow/workflow.ts（buildWorkflowSizeGuidelineParagraph でツール説明に目安を追記）
+// - packages/cli/src/ui/utils/workflow-size-notice.ts（設定変更時に buildWorkflowSizeGuidelineChangeNotice をモデルへ通知）
+// - packages/core/src/agents/runtime/workflow-runner.ts（resolveWorkflowSizeCaps で閾値を決め、実行中に evaluateWorkflowSize）
+// - packages/core/src/agents/workflow-run-registry.ts（formatWorkflowSizeWarningLog）、workflow-snapshot.ts（isWorkflowSizeWarning）
+
+// 【補足】目安の選択肢を文字列リテラルのユニオン型で表す（Java の enum に近いが、実体はただの文字列）。
 export type WorkflowSizeGuideline =
   | 'unrestricted'
   | 'small'
@@ -44,6 +53,8 @@ export const WORKFLOW_SIZE_GUIDELINES: readonly WorkflowSizeGuideline[] = [
 export const DEFAULT_WORKFLOW_SIZE_GUIDELINE: WorkflowSizeGuideline = 'medium';
 
 /** Agents each guideline aims to stay under. `unrestricted` sends none. （各目安がエージェント数をこの値以下に抑えることを想定します。unrestricted は目安を渡しません。） */
+// 【補足】`Exclude<A, 'unrestricted'>` は A から 'unrestricted' を除いた型、`Record<K, number>` は
+// キー K すべてを持つオブジェクト型。これにより small/medium/large の値を書き忘れるとコンパイルエラーになる。
 export const WORKFLOW_SIZE_GUIDELINE_AGENTS: Readonly<
   Record<Exclude<WorkflowSizeGuideline, 'unrestricted'>, number>
 > = { small: 5, medium: 15, large: 50 };
@@ -79,6 +90,8 @@ export interface WorkflowSizeGuidelineSetting {
   readonly isDefault: boolean;
 }
 
+// 【補足】ユーザー定義の型ガード。戻り値型 `value is WorkflowSizeGuideline` により、true を返した分岐では
+// value がその型として扱われる（Java の instanceof パターンマッチに近い）。設定値は unknown で届くため必要。
 export function isWorkflowSizeGuideline(
   value: unknown,
 ): value is WorkflowSizeGuideline {
@@ -103,6 +116,8 @@ export function resolveWorkflowSizeGuidelineSetting(
     : { size: DEFAULT_WORKFLOW_SIZE_GUIDELINE, isDefault: true };
 }
 
+// 【補足】モデル向けの英文プロンプト片「<size> — keep workflows under N agents. …」を作る。
+// 「厳密な上限ではなく目安で、ユーザーが別の規模を求めればそれに従う」ことを明示している。
 function guidelineSentence(
   size: Exclude<WorkflowSizeGuideline, 'unrestricted'>,
 ): string {
@@ -153,6 +168,7 @@ export function buildWorkflowSizeGuidelineChangeNotice(
   );
 }
 
+// 【補足】agentCap = エージェント数の警告閾値、tokenCap = 出力トークン数の警告閾値。
 /** The thresholds a run is checked against. Resolved once per run. （実行の規模を検査するときの閾値です。実行ごとに一度だけ求めます。） */
 export interface WorkflowSizeCaps {
   readonly agentCap: number;
@@ -161,6 +177,12 @@ export interface WorkflowSizeCaps {
   readonly capFromGuideline: boolean;
 }
 
+// 【補足】警告閾値を決める。エージェント数の優先順は
+// 1. 環境変数 QWEN_CODE_WORKFLOW_SIZE_WARNING_AGENTS（正の整数）
+// 2. 目安（small=5 / medium=15 / large=50）
+// 3. unrestricted のときの既定 25。
+// トークン数は環境変数 QWEN_CODE_WORKFLOW_SIZE_WARNING_TOKENS か既定 150 万。
+// 不正な環境変数は parsePositiveIntegerEnv が 0 を返し「未設定」扱いになる。
 export function resolveWorkflowSizeCaps(
   setting: WorkflowSizeGuidelineSetting,
   env: Record<string, string | undefined> = process.env,
@@ -195,7 +217,7 @@ export interface WorkflowSizeWarning {
   readonly scheduledAgents: number;
   /** Output tokens this run's agents had spent when the warning fired. （警告を出した時点までに、このワークフローのエージェントが消費した出力トークン数です。） */
   readonly totalTokens: number;
-  /** `max(totalTokens, per-agent average × scheduledAgents)`. */
+  /** `max(totalTokens, per-agent average × scheduledAgents)`. （予測出力トークン数。実消費量と「1 エージェントあたり平均 × 予定エージェント数」の大きい方です。） */
   readonly projectedTokens: number;
   readonly agentCap: number;
   readonly tokenCap: number;
@@ -203,6 +225,8 @@ export interface WorkflowSizeWarning {
   readonly at: number;
 }
 
+// 【補足】ある時点での実行状況の標本。workflow-runner.ts がエージェントの起動・終了のたびに作り、
+// evaluateWorkflowSize() に渡す。
 export interface WorkflowSizeSample {
   /** Dispatches issued so far, excluding journal replays. （これまでに発行した実行要求の件数です。ジャーナルの再生は含みません。） */
   readonly scheduledAgents: number;
@@ -225,6 +249,11 @@ export function evaluateWorkflowSize(
   caps: WorkflowSizeCaps,
   at: number = Date.now(),
 ): WorkflowSizeWarning | null {
+  // 【補足】判定手順:
+  // 1. 1 エージェントあたりの出力トークン: 終了済みがあればその平均、無ければ仮定値 7 万。
+  // 2. 予測値 = max(実消費, 平均 × 予定エージェント数)。
+  // 3. エージェント数が閾値超え → 'agents'、そうでなく実消費か予測値が閾値超え → 'tokens'、どちらでもなければ null。
+  // 例: 30 エージェント予定・未完了・閾値 15 → 'agents'。10 エージェント・各 20 万トークン消費済み → 予測 200 万で 'tokens'。
   const perAgent =
     sample.settledAgents > 0
       ? sample.tokensSpent / sample.settledAgents
@@ -278,6 +307,7 @@ export function formatWorkflowSizeWarningLog(
 export function isWorkflowSizeWarning(
   value: unknown,
 ): value is WorkflowSizeWarning {
+  // 【補足】ディスクから読んだ JSON は型の保証が無いため、全フィールドの型と有限数値（NaN/Infinity でない）を確認する。
   if (typeof value !== 'object' || value === null) return false;
   const v = value as Record<string, unknown>;
   const finite = (key: string) =>

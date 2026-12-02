@@ -22,8 +22,28 @@ import type { OperationGrant } from './managed-extension-record.js';
 // can push the synthetic worst case past the bound; the publish-time capacity
 // guard rejects that corner fail-closed, and the reachable content-only shape
 // (empty effective MCP list) stays inside - pinned by the byte-boundary test.
+//
+// 日本語
+// 96 エントリ（有効 32 + 墓標 tombstone 64）は、最悪ケースの実効バンドル — 最も長い ID・
+// リビジョン・ダイジェストに加え、32 個のパッケージビュー、32 個の準備済みピン、16 個のベースピン —
+// が 64 KiB のインライン上限に収まる最大の合計数である。バンドルは保持配列を
+// independentMcpSelections から 1 回だけ持つ。全オプション付きのパッケージピン（settingsRevision）と
+// パッケージごとの劣化（degradation）情報が加わると、合成した最悪ケースは上限を超え得るが、
+// publish 時の容量ガードがその端のケースを fail-closed（安全側で失敗）で拒否する。実際に到達可能な
+// コンテンツのみの形（実効 MCP リストが空）は上限内に収まり、これはバイト境界テストで固定されている。
+//
+// 【補足】このファイルの役割: マネージドセッションの拡張機能（extension）設定に関する
+// ワイヤー形式の型定義と、外部入力を厳密に検証するパーサー群。
+// - ManagedExtensionApplyCommand: 拡張の選択（ピン）や MCP サーバー変更を適用するコマンド
+// - ManagedExtensionEffectiveBundle: 適用後の実効設定バンドル（パッケージビュー、MCP、Hook カタログ）
+// - ManagedExtensionRuntimeControl: ランタイム（ワーカー）へ送る制御メッセージ（prepare/activate 等）
+// 主な利用箇所: managed-extension-record.ts、managed-config-install.ts、
+// packages/cli/src/serve/hosted-extension-session.ts、packages/cli/src/serve/managed-extension-runtime.ts、
+// packages/cli/src/serve/hosted-workspace-broker.ts。
 export const MAX_MCP_SELECTION_ENTRIES = 96;
 
+// 【補足】拡張機能が提供するコマンドの実行制御メッセージ。操作許可（OperationGrant）を伴い、
+// 内部的には read_file または shell ツールとして実行される。
 export interface ManagedExtensionCommandControl {
   readonly kind: 'extension-command';
   readonly operationId: string;
@@ -35,6 +55,10 @@ export interface ManagedExtensionCommandControl {
   readonly extensionId: string;
 }
 
+// 【補足】「ピン（pin）」は特定バージョンへの固定参照。拡張 ID・パッケージのリビジョン・
+// パッケージ内容の SHA-256 ダイジェストで、どの版を使うかを一意に決める
+// （Maven の groupId:artifactId:version + チェックサムのようなもの）。
+// `settingsRevision?` の `?` は省略可能プロパティ（値が無い場合キー自体が存在しない）。
 export interface ManagedExtensionPin {
   readonly extensionId: string;
   readonly packageRevision: number;
@@ -42,6 +66,8 @@ export interface ManagedExtensionPin {
   readonly settingsRevision?: number;
 }
 
+// 【補足】拡張選択の適用コマンド。expectedRevision は楽観的排他制御（optimistic locking）用で、
+// 現在の設定リビジョンと一致しない場合は適用が拒否される。actorKey は操作者を表すハッシュ。
 export interface ManagedExtensionApplyCommand {
   readonly operationId: string;
   readonly actorKey: string;
@@ -50,6 +76,9 @@ export interface ManagedExtensionApplyCommand {
   readonly mcpChange?: ManagedExtensionMcpChange;
 }
 
+// 【補足】MCP サーバー定義のピン。ManagedExtensionMcpSelection はそれに有効/無効/削除済みの状態を加えたもの。
+// ManagedExtensionMcpChange は MCP サーバーへの 1 操作（追加・編集・削除・有効化・無効化・再読込・再起動）と、
+// その操作後のサーバー選択一覧を表す。
 export interface ManagedExtensionMcpPin {
   readonly serverId: string;
   readonly serverRevision: number;
@@ -74,6 +103,9 @@ export interface ManagedExtensionMcpChange {
   readonly servers: readonly ManagedExtensionMcpSelection[];
 }
 
+// 【補足】実効バンドル内の 1 パッケージの見え方。assetRoot は `extension://<id>/` 形式の仮想ルート、
+// contributionsRef は managed-extension-contributions.ts で publish した貢献物マニフェストへの参照。
+// degradedComponents は MCP や Hook の一部機能が使えない（劣化した）状態でロードされたことを示す。
 export interface ManagedExtensionPackageView {
   readonly pin: ManagedExtensionPin;
   readonly assetRoot: string;
@@ -81,6 +113,9 @@ export interface ManagedExtensionPackageView {
   readonly degradedComponents?: ReadonlyArray<'mcp' | 'hooks'>;
 }
 
+// 【補足】拡張設定を適用した結果の「実効設定バンドル」。base* はユーザー／ワークスペース由来の
+// 元の MCP サーバーと Hook カタログ、mcpServers / hookCatalog は拡張パッケージを合成した後の実効値。
+// executionMode はコマンド実行の隔離方式（Linux の cgroup か、開発用のプロセスグループ）。
 export interface ManagedExtensionEffectiveBundle {
   readonly kind: 'managed-extension-config-bundle';
   readonly formatVersion: 1;
@@ -96,6 +131,8 @@ export interface ManagedExtensionEffectiveBundle {
   readonly hookCatalog: ManagedHookCatalogPin | null;
 }
 
+// 【補足】ランタイムが prepare（ダウンロード・検証・展開）を終えたパッケージと、その結果全体。
+// 2 段階適用（prepare → activate）の 1 段目の応答として使われる。
 export interface ManagedExtensionPreparedPackage {
   readonly pin: ManagedExtensionPin;
   readonly assetRoot: string;
@@ -114,6 +151,12 @@ export interface ManagedExtensionPrepareResult {
   readonly hookCatalog: ManagedHookCatalogPin | null;
 }
 
+// 【補足】ランタイムへ送る拡張制御メッセージの判別可能ユニオン（kind で種類を区別）:
+// - extension-prepare: パッケージ群を準備（まだ有効化しない）
+// - extension-activate: 準備済みリビジョンを有効化
+// - extension-status: 操作の状態問い合わせ
+// - extension-reconcile: 記録上のリビジョンとランタイムの状態を一致させる
+// - extension-asset-read / extension-asset-glob: パッケージ内アセットの読み取り・パターン検索
 export type ManagedExtensionRuntimeControl =
   | {
       readonly kind: 'extension-prepare';
@@ -152,8 +195,13 @@ export type ManagedExtensionRuntimeControl =
       readonly pattern: string;
     };
 
+// 【補足】1 セッションで同時に選択できる拡張パッケージの最大数。
 export const MANAGED_EXTENSION_MAX_PACKAGES = 32;
 
+// 【補足】実効設定バンドルを厳密に検証して型付きの値に変換する。キー集合、kind / formatVersion、
+// executionMode、各リビジョン、パッケージビュー（assetRoot が `extension://<id>/` と一致、
+// contributionsRef の種類、劣化コンポーネント）、ID の重複、MCP / Hook のピンを検査する。
+// 不正なら ManagedSessionRecordError を投げる。
 export function parseManagedExtensionEffectiveBundle(
   value: unknown,
 ): ManagedExtensionEffectiveBundle {
@@ -243,6 +291,8 @@ export function parseManagedExtensionEffectiveBundle(
   };
 }
 
+// 【補足】MCP ピン配列（最大 32 件）の検証。ID・リビジョン・ダイジェストの形式は拡張ピンと同じなので、
+// フィールド名を読み替えて parseManagedExtensionPin() の検証を再利用している（hookPin も同様）。
 function mcpPins(value: unknown): readonly ManagedExtensionMcpPin[] {
   if (!Array.isArray(value) || value.length > 32) invalid('MCP selection');
   const pins = value.map((value): ManagedExtensionMcpPin => {
@@ -290,6 +340,8 @@ function hookPin(value: unknown): ManagedHookCatalogPin | null {
   };
 }
 
+// 【補足】拡張ピン 1 件の検証: ID は英数字と `._:-` の 1〜128 文字、packageRevision は 1 以上、
+// packageDigest は 64 桁の小文字 hex、settingsRevision は任意で 1 以上。結果は凍結して返す。
 export function parseManagedExtensionPin(value: unknown): ManagedExtensionPin {
   const pin = object(value, 'extension pin');
   keys(
@@ -329,6 +381,8 @@ export function parseManagedExtensionPins(
   return Object.freeze(pins);
 }
 
+// 【補足】適用コマンドの検証: operationId は UUID（v1〜v5）、actorKey は 64 桁 hex、
+// expectedRevision は 0 以上かつ MAX_SAFE_INTEGER 未満（+1 した次のリビジョンが安全な整数に収まるように）。
 export function parseManagedExtensionApplyCommand(
   value: unknown,
 ): ManagedExtensionApplyCommand {
@@ -361,6 +415,9 @@ export function parseManagedExtensionApplyCommand(
   });
 }
 
+// 【補足】MCP 選択一覧の検証。全体は最大 96 件（削除済みの墓標を含む）、削除済みでないものは 32 件、
+// 有効なものは 16 件まで。`const { state, ...pin } = candidate` は分割代入＋残余（rest）構文で、
+// state 以外のプロパティを pin にまとめる。
 function mcpSelections(
   value: unknown,
 ): readonly ManagedExtensionMcpSelection[] {
@@ -385,6 +442,7 @@ function mcpSelections(
   return selected;
 }
 
+// 【補足】MCP 変更の検証。操作対象の serverId が変更後の servers 一覧に含まれていることも要求する。
 function mcpChange(value: unknown): ManagedExtensionMcpChange {
   const change = object(value, 'MCP change');
   keys(
@@ -419,6 +477,8 @@ function mcpChange(value: unknown): ManagedExtensionMcpChange {
   };
 }
 
+// 【補足】劣化コンポーネント一覧の検証。重複不可で 'mcp' / 'hooks' のみ。戻り値は入力順に関わらず
+// 正規の順序（mcp → hooks）に並べ直すので、同じ集合なら常に同じ表現になる。
 function degradedComponents(value: unknown): ReadonlyArray<'mcp' | 'hooks'> {
   if (value === undefined) return [];
   if (!Array.isArray(value) || value.length > 2) invalid('package degradation');
@@ -441,6 +501,7 @@ function object(value: unknown, label: string): Record<string, unknown> {
   return value as Record<string, unknown>;
 }
 
+// 【補足】必須キーがすべて存在し、必須・任意以外のキーが無いことを確認する（未知フィールドを拒否）。
 function keys(
   value: Record<string, unknown>,
   required: readonly string[],
@@ -456,6 +517,7 @@ function keys(
     invalid(label);
 }
 
+// 【補足】型ガード: 安全な整数で minimum 以上ならリビジョンとして有効。
 function revision(value: unknown, minimum: number): value is number {
   return Number.isSafeInteger(value) && Number(value) >= minimum;
 }

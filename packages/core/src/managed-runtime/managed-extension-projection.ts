@@ -102,7 +102,27 @@ import {
 // contracts/managed-extension-projection-v1.fixtures.json pin it, and
 // ManagedExtensionProjection in packages/managed-agent-server
 // replays the same cases.
+//
+// 日本語
+// #12827 の H0c: Session Authority が managed-extension-record/1 の Stage H レコードを
+// どのようにキー付けし、連鎖（chain）させ、投影（project）するかを定める。
+// contracts/managed-extension-projection-v1.fixtures.json の共有フィクスチャがこれを固定しており、
+// packages/managed-agent-server の ManagedExtensionProjection（Java）も同じケースを再生して検証する。
+//
+// 【補足】このファイルの役割:
+// 1. ドメイン（tool_stage, child_run, monitor_run, team_task など）ごとのレコード本体の
+//    パーサーと「開始判定 / 後継判定」を MANAGED_EXTENSION_RECORD_BODIES に登録する
+// 2. レコードのリビジョン連鎖キーとタスク ID の導出（managedExtensionRecordKey / managedTaskId）
+// 3. レコードの実行状態（ExtensionRun）から公開用のタスクビュー（状態・ランタイム状態・時刻）を計算する
+//    projectManagedTask()
+// 4. Broker の実行報告を内部の実行状態へ変換する extensionExecutionOf()
+// 主な利用箇所: packages/core/src/managed-runtime/managed-session-authority.ts、
+// packages/core/src/managed-runtime/http-managed-session-store.ts。
+// 用語: 「投影（projection）」は、イベント／レコードの履歴から読み取り用のビューを導出すること
+// （CQRS / イベントソーシングのリードモデルに相当）。
 
+// 【補足】公開タスクの種類・状態・ランタイム状態の一覧。`as const` 配列から下の型エイリアスで
+// ユニオン型を作っており、値の一覧と型を一箇所で管理できる。
 export const MANAGED_TASK_KINDS = [
   'child_agent',
   'workflow',
@@ -140,10 +160,19 @@ export type ManagedTaskRuntimeState =
  * `taskKindOf` gives the task kind of one parsed record — a constant for
  * every body so far except `child_run`, whose kind follows the body's own
  * `kind` field — and null for a body that projects no task.
+ *
+ * 日本語
+ * Authority がコミットできる Stage H のレコード本体。`parse` は、レコードのリビジョン連鎖の
+ * キーとなる識別子と、レコードに埋め込まれた run を返す。`taskKindOf` はパース済みレコード 1 件の
+ * タスク種別を返す — 現時点では `child_run` を除くすべての本体で定数（`child_run` は本体自身の
+ * `kind` フィールドに従う）— また、タスクを投影しない本体では null を返す。
+ *
+ * 【補足】isStart は「連鎖の最初のリビジョンとして妥当か」、isSuccessor は「previous の次の
+ * リビジョンとして next が妥当な遷移か」を判定する。Authority はこれで不正な状態遷移を拒否する。
  */
 export interface ManagedExtensionRecordBody {
   readonly taskKindOf: (record: unknown) => ManagedTaskKind | null;
-  /** The parsed body is closed and frozen; the authority stores exactly it. */
+  /** The parsed body is closed and frozen; the authority stores exactly it. （パース済みの本体は閉じて凍結されており、Authority はそれをそのまま保存する） */
   parse(value: unknown): {
     readonly record: unknown;
     readonly recordId: string;
@@ -157,6 +186,15 @@ export interface ManagedExtensionRecordBody {
  * The task kind one child run projects, by its own kind. Each kind is
  * named, so a kind added to `AnyChildRun` fails to compile here rather
  * than projecting as a child agent by default.
+ *
+ * 日本語
+ * 子 run 1 件が投影するタスク種別を、その run 自身の kind から決める。各 kind を明示的に
+ * 列挙しているので、`AnyChildRun` に kind が追加されると、既定で child_agent として投影される
+ * のではなく、ここでコンパイルエラーになる。
+ *
+ * 【補足】default 節の `const exhaustive: never = record` は網羅性チェックの定番イディオム。
+ * すべてのケースを処理済みなら record は never 型に絞り込まれるが、未処理のケースがあると代入できず
+ * コンパイルエラーになる（Java 21 の sealed + switch パターンの網羅性チェックに近い）。
  */
 function childRunTaskKind(record: AnyChildRun): ManagedTaskKind {
   switch (record.kind) {
@@ -179,6 +217,18 @@ function childRunTaskKind(record: AnyChildRun): ManagedTaskKind {
  * never joins a domain that is already enabled for envelope commits: the
  * envelopes `commitDomainRecord` wrote for it predate the body, and every
  * closed body rejects their keys.
+ *
+ * 日本語
+ * これまでに定義されたレコード本体。あるドメインは、その実装スライスが本体を定義した時点で
+ * ここに加わる。送信（submission）を有効化するのは別の手順である。すでにエンベロープコミットが
+ * 有効になっているドメインに本体が加わることは決してない: `commitDomainRecord` がそのドメイン向けに
+ * 書いたエンベロープは本体より前のものであり、閉じた本体はすべてそれらのキーを拒否してしまうため。
+ *
+ * 【補足】`Partial<Record<K, V>>` は「K の各キーを任意で持つオブジェクト」という型
+ * （Java の EnumMap<K, V> に近いが、すべてのキーが存在するとは限らない）。
+ * 各エントリは、ドメイン固有のパーサー（managed-*-record.ts）を共通インターフェースに適合させる
+ * アダプターになっている。recordId はドメインごとに異なるフィールド（toolStageId, operationId,
+ * monitorId 等）から取る。
  */
 export const MANAGED_EXTENSION_RECORD_BODIES: Readonly<
   Partial<Record<ManagedSessionDomain, ManagedExtensionRecordBody>>
@@ -378,6 +428,11 @@ if (envelopeBodyCollision.length > 0) {
  * The key of one record's revision chain: SHA-256 over the Session ID, the
  * domain and the record's own identity, joined by NUL. The task ID is the
  * same key with a `task_` prefix, so both sides derive it without a lookup.
+ *
+ * 日本語
+ * 1 レコードのリビジョン連鎖のキー: セッション ID・ドメイン・レコード自身の識別子を NUL 文字で
+ * 連結したものに対する SHA-256。タスク ID は同じキーに `task_` 接頭辞を付けたものなので、
+ * TS 側と Java 側の双方が検索なしで導出できる。
  */
 export function managedExtensionRecordKey(
   sessionId: string,
@@ -393,7 +448,7 @@ export function managedTaskId(recordKey: string): string {
   return `task_${recordKey}`;
 }
 
-/** The task ID of one child run: what its launch answers and `send_message` takes. */
+/** The task ID of one child run: what its launch answers and `send_message` takes. （子 run 1 件のタスク ID: 起動時の応答で返され、`send_message` が引数として受け取る値） */
 export function managedChildTaskId(
   sessionId: string,
   childRunId: string,
@@ -403,7 +458,7 @@ export function managedChildTaskId(
   );
 }
 
-/** The part of `SessionTaskView` that the record revisions determine. */
+/** The part of `SessionTaskView` that the record revisions determine. （`SessionTaskView` のうち、レコードのリビジョンから決まる部分） */
 export interface ManagedTaskProjection {
   readonly state: ManagedTaskState;
   readonly runtimeState: ManagedTaskRuntimeState | null;
@@ -413,7 +468,7 @@ export interface ManagedTaskProjection {
   readonly settledAt: number | null;
 }
 
-/** `SessionTaskView` without the fields no H0c record produces yet. */
+/** `SessionTaskView` without the fields no H0c record produces yet. （まだどの H0c レコードも生成しないフィールドを除いた `SessionTaskView`） */
 export interface ManagedSessionTaskView extends ManagedTaskProjection {
   readonly taskId: string;
   readonly sessionId: string;
@@ -423,9 +478,13 @@ export interface ManagedSessionTaskView extends ManagedTaskProjection {
 /**
  * Run states that mean the work began. A blocked run may still prove that it
  * never started, so it sets no start of its own.
+ *
+ * 日本語
+ * 作業が開始されたことを意味する run 状態。blocked の run は「一度も開始しなかった」ことを
+ * まだ証明し得るため、それ自体では開始時刻を設定しない。
  */
 const STARTED: readonly ExtensionRunState[] = ['running', 'waiting', 'settled'];
-/** Delivery states that still need the dispatcher: to send, or to find out. */
+/** Delivery states that still need the dispatcher: to send, or to find out. （まだディスパッチャーが必要な配信状態: 送信する、または結果を確認する必要がある） */
 const PENDING_DELIVERY = new Set([
   'planned',
   'sending',

@@ -21,14 +21,39 @@ import {
 // A consumer (the resident Harness applier, or the Broker's staging ledger)
 // acknowledges the highest contiguous sequence it made durable; the worker
 // drops an entry only after that acknowledgement.
+//
+// 日本語
+// #17453 のフェーズ 3b（docs/design/2026-11-19-managed-runtime-owned-observation）:
+// ワーカーが所有するバックグラウンドキャプチャ（background capture）が生成する、順序付きの
+// 配信ストリーム（delivery stream）。各エントリは自分が新たに導入するリソースを完全な形で
+// 同梱するため、エントリとそれが参照するバイト列は必ず一緒にステージングされ、一緒に削除される。
+// 消費者（常駐 Harness の適用処理、または Broker のステージング台帳）は、永続化できた
+// 連続シーケンスの最大値を確認応答（acknowledge）し、ワーカーはその確認応答を受けて
+// 初めてエントリを破棄する。
+//
+// 【補足】このファイルの役割: 上記配信エントリの型定義と、外部（HTTP リクエストボディ等）から
+// 受け取った unknown 値を厳密に検証して型付きエントリに変換するパーサー parseManagedDeliveryEntry()。
+// 主な利用箇所:
+// - packages/cli/src/serve/managed-background-delivery.ts（エントリの生成・送信、サイズ上限定数の利用）
+// - packages/cli/src/serve/hosted-shell-publisher.ts / hosted-workspace-broker.ts（受信側のパース）
 
+// 【補足】エントリに同梱されるリソース 1 件。ref が永続参照（種類・長さ・ダイジェスト等）、
+// bytesBase64 がその中身を base64 で表したもの（JSON で運ぶためバイナリを文字列化している）。
 export interface ManagedDeliveryResource {
   readonly ref: ManagedSessionDurableRef;
   readonly bytesBase64: string;
 }
 
+// 【補足】文字列リテラルのユニオン型。Java の enum に近いが、実体はただの文字列。
+// output = 出力（マニフェスト改訂）、observation = Monitor の観測、terminal = 実行終了。
 type ManagedDeliveryEntryKind = 'output' | 'observation' | 'terminal';
 
+// 【補足】全エントリ共通のフィールド。
+// - deliverySeq: ストリーム内の配信順序番号（1 以上）。確認応答はこの値で行う。
+// - executionCallId: どのツール実行（バックグラウンド実行）に属するか。
+// - bindingGeneration: ワーカーとセッションの結び付き（binding）の世代番号。10 進文字列で保持
+//   （最大 19 桁なので number では安全に表せない可能性があるため文字列）【推測】。
+// - resources: このエントリが新たに導入するリソース群。
 interface ManagedDeliveryEntryBase {
   readonly deliverySeq: number;
   readonly executionCallId: string;
@@ -37,14 +62,17 @@ interface ManagedDeliveryEntryBase {
   readonly resources: readonly ManagedDeliveryResource[];
 }
 
-/** A manifest revision with the segment bytes, pages and manifest it adds. */
+/** A manifest revision with the segment bytes, pages and manifest it adds. （マニフェストの 1 改訂分。その改訂で追加されるセグメントのバイト列・ページ・マニフェスト本体を伴う） */
 export interface ManagedDeliveryOutputEntry extends ManagedDeliveryEntryBase {
   readonly kind: 'output';
   readonly manifestRef: ManagedSessionDurableRef;
   readonly manifestRevision: number;
 }
 
-/** One Monitor observation, its sequence fixed when the observation is made. */
+/** One Monitor observation, its sequence fixed when the observation is made. （Monitor の観測 1 件。sequence は観測した時点で確定する） */
+// 【補足】lines は観測された出力行（1 行以上）。notification はその観測をモデルへの入力
+// （ターン）として通知する場合の情報で、通知しない観測では null。
+// `{ ... } | null` のようにインライン型とのユニオンで「無い場合」を表現する。
 export interface ManagedDeliveryObservationEntry
   extends ManagedDeliveryEntryBase {
   readonly kind: 'observation';
@@ -58,9 +86,12 @@ export interface ManagedDeliveryObservationEntry
   } | null;
 }
 
+// 【補足】Monitor 実行が止まった理由: プロセス終了 / 最大イベント数到達 / 無通信タイムアウト。
 export type ManagedMonitorStopReason = 'exited' | 'max_events' | 'idle_timeout';
 
-/** The exit proof and the final manifest revision of a background run. */
+/** The exit proof and the final manifest revision of a background run. （バックグラウンド実行の終了証明と最終マニフェスト改訂） */
+// 【補足】evidence は終了コード / シグナル（どちらか一方は必ず非 null）。証拠が取れない場合は null。
+// stopRequested は停止要求によって終わったかどうか。manifestRef は出力が無い場合 null。
 export interface ManagedDeliveryTerminalEntry extends ManagedDeliveryEntryBase {
   readonly kind: 'terminal';
   readonly envelope: ToolResultEnvelope;
@@ -70,17 +101,19 @@ export interface ManagedDeliveryTerminalEntry extends ManagedDeliveryEntryBase {
   } | null;
   readonly stopRequested: boolean;
   readonly executionStatus: 'success' | 'error' | 'cancelled';
-  /** Present for monitor_run: the policy reason a proven end settles at. */
+  /** Present for monitor_run: the policy reason a proven end settles at. （monitor_run の場合のみ存在: 終了が確定したときに採用されるポリシー上の停止理由） */
   readonly monitorStopReason?: ManagedMonitorStopReason;
   readonly manifestRef: ManagedSessionDurableRef | null;
 }
 
+// 【補足】判別可能なユニオン型（discriminated union）。kind フィールドの値で TypeScript が
+// 型を絞り込めるため、Java の sealed interface + instanceof に相当する使い方ができる。
 export type ManagedDeliveryEntry =
   | ManagedDeliveryOutputEntry
   | ManagedDeliveryObservationEntry
   | ManagedDeliveryTerminalEntry;
 
-/** The largest single delivery request, sized above one 128 KiB flush batch. */
+/** The largest single delivery request, sized above one 128 KiB flush batch. （1 回の配信リクエストの最大サイズ。128 KiB のフラッシュバッチ 1 つ分より大きく取ってある） */
 export const MANAGED_DELIVERY_REQUEST_LIMIT_BYTES = 512 * 1024;
 
 // A delivery entry carries its resources base64-encoded inside a request
@@ -91,13 +124,30 @@ export const MANAGED_DELIVERY_REQUEST_LIMIT_BYTES = 512 * 1024;
 // per stream plus one manifest of at most 64 KiB — stays under 510 KB once
 // encoded. The 64-page bound then holds 16,384 segments per stream, so idle
 // partial flushes spend ordinals instead of exhausting pages.
+//
+// 日本語
+// 配信エントリはリソースを base64 化して、MANAGED_DELIVERY_REQUEST_LIMIT_BYTES（512 KiB）で
+// 上限が決まるリクエストに入れて運ぶ。それより大きいエントリは決して送信できない。
+// セグメントは 1 つごとに自身の改訂（revision）を publish し、その際にストリームの開いている
+// ページ（最大 256 個のセグメント記述子、約 25 KB）も再 publish する。そのため最大のエントリ
+// — ストリームごとのセグメント 1 つとページ 1 つ、および最大 64 KiB のマニフェスト 1 つ — は
+// エンコード後でも 510 KB 未満に収まる。さらにページ数上限 64 によりストリームあたり 16,384
+// セグメントを保持でき、アイドル時の部分フラッシュはページを使い果たすのではなく
+// 序数（ordinal）を消費するだけで済む。
+//
+// 【補足】BACKGROUND_SEGMENT_BYTES はセグメント 1 つの最大バイト数、
+// BACKGROUND_SEGMENTS_PER_PAGE は 1 ページに載るセグメント記述子の数。
+// packages/cli/src/serve/managed-background-delivery.ts でキャプチャ設定として使われる。
 export const BACKGROUND_SEGMENT_BYTES = 128 * 1024;
 export const BACKGROUND_SEGMENTS_PER_PAGE = 256;
 
+// 【補足】型ガード（戻り値型 `value is ...`）。true を返した分岐では value が
+// Record<string, unknown>（配列でないプレーンなオブジェクト）として扱える。
 function isRecord(value: unknown): value is Record<string, unknown> {
   return !!value && typeof value === 'object' && !Array.isArray(value);
 }
 
+// 【補足】object[key] が空でない文字列で、長さが max 以下であることを要求する。
 function requireString(
   object: Record<string, unknown>,
   key: string,
@@ -121,6 +171,10 @@ function requirePositiveInteger(
   return value as number;
 }
 
+// 【補足】リソース 1 件の検証。base64 をデコード→再エンコードして元の文字列と一致するかを
+// 確認する（Buffer.from は不正文字を黙って無視するため、正規形かどうかをこの方法で判定）。
+// デコード後のバイト長が ref.byteLength と一致することも確認する。
+// `{ ...(value['ref'] as object) }` はスプレッド構文による浅いコピー。
 function parseResource(value: unknown): ManagedDeliveryResource {
   if (!isRecord(value)) throw new Error('Delivery resource is invalid.');
   const ref = assertManagedSessionDurableRef(
@@ -148,6 +202,7 @@ function parseResources(value: unknown): ManagedDeliveryResource[] {
   return value.map(parseResource);
 }
 
+// 【補足】共通フィールドの検証。bindingGeneration は先頭 0 なしの 1〜19 桁の 10 進数文字列に限る。
 function parseBase(object: Record<string, unknown>): ManagedDeliveryEntryBase {
   const kind = object['kind'];
   if (kind !== 'output' && kind !== 'observation' && kind !== 'terminal') {
@@ -166,6 +221,13 @@ function parseBase(object: Record<string, unknown>): ManagedDeliveryEntryBase {
   };
 }
 
+// 【補足】信頼できない入力（ネットワーク越しに受け取った JSON）を検証し、kind ごとの
+// 型付きエントリへ変換する公開パーサー。kind に応じて分岐:
+// - output: manifestRef がツール結果マニフェストの種類であること、manifestRevision が正の整数
+// - observation: sequence が正の整数、lines が空でない文字列の配列、notification は任意
+// - terminal: envelope（ツール結果）、executionStatus、stopRequested、evidence、monitorStopReason、manifestRef
+// 不正な値は例外で拒否する。呼び出し元: packages/cli/src/serve/hosted-shell-publisher.ts、
+// packages/cli/src/serve/hosted-workspace-broker.ts（`entries.map(parseManagedDeliveryEntry)`）。
 export function parseManagedDeliveryEntry(
   value: unknown,
 ): ManagedDeliveryEntry {
@@ -218,6 +280,7 @@ export function parseManagedDeliveryEntry(
     }
     return { ...base, kind: 'observation', sequence, lines, notification };
   }
+  // 【補足】ここに来るのは kind === 'terminal' の場合のみ。
   const envelope = parseToolResultEnvelope(value['envelope']);
   const executionStatus = value['executionStatus'];
   if (
@@ -274,6 +337,8 @@ export function parseManagedDeliveryEntry(
     evidence,
     stopRequested: value['stopRequested'],
     executionStatus,
+    // 【補足】条件付きスプレッド: monitorStopReason があるときだけプロパティを追加し、
+    // 無いときはキー自体を含めない（undefined 値のキーを作らない）。
     ...(monitorStopReason ? { monitorStopReason } : {}),
     manifestRef,
   };
