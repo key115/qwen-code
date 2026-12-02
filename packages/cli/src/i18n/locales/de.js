@@ -882,7 +882,7 @@ export default {
   // Hooks - Disabled Step
   //
   // 日本語
-  // 無効なフックを扱う手順
+  // フックが無効化されているときの手順
   'Hook Configuration - Disabled': 'Hook-Konfiguration - Deaktiviert',
   'All hooks are currently disabled. You have {{count}} that are not running.':
     'Alle Hooks sind derzeit deaktiviert. Sie haben {{count}} die nicht ausgeführt werden.',
@@ -1179,7 +1179,7 @@ export default {
   // ============================================================================
   //
   // 日本語
-  // セッション要約のコマンド
+  // 要約のコマンド
   'Generate a project summary and save it to .qwen/PROJECT_SUMMARY.md':
     'Projektzusammenfassung generieren und in .qwen/PROJECT_SUMMARY.md speichern',
   'No chat client available to generate summary.':
@@ -1321,7 +1321,7 @@ export default {
   // MCP Management Dialog (translations for MCP UI components)
   //
   // 日本語
-  // MCP 管理画面の各コンポーネント
+  // MCP 管理ダイアログ（MCP の UI コンポーネント向けの訳）
   'Manage MCP servers': 'MCP servers verwalten',
   'Server Detail': 'Serverdetails',
   Tools: 'Werkzeuge',
@@ -2343,7 +2343,7 @@ export default {
   // === Same-as-English optimization ===
   //
   // 日本語
-  // === 英語と同じ文言の重複を省く ===
+  // === 英語と同じ値（Same-as-English）だった項目の最適化 ===
   'Agents:': 'Agenten:',
   'Workflows:': 'Workflows:',
   Prompt: 'Eingabe',
@@ -2475,7 +2475,8 @@ export default {
   // 日本語
   // reload-plugins コマンド
   // 【補足】単数形・複数形を別キーで持つ。packages/cli/src/ui/commands/reload-plugins-command.ts の
-  // summaryCountTerm() が件数に応じてどちらのキーを t() に渡すか選ぶ。値は英語のまま（未翻訳）。
+  // summaryCountTerm() が件数に応じてどちらのキーを t() に渡すか選ぶ。
+  // このセクションの値は末尾の 'Session recording stopped ...' の 2 件を除き英語のまま（未翻訳）。
   '{{count}} extension': '{{count}} extension',
   '{{count}} extensions': '{{count}} extensions',
   '{{count}} command': '{{count}} command',
@@ -2514,7 +2515,7 @@ export default {
   // ==========================================================================
   //
   // 日本語
-  // スキルの自動整理（/curator コマンド）
+  // 自動スキル（auto-skill）のキュレーター（/curator コマンド）
   'Maintain project auto-skills based on recent use.':
     'Projekt-Auto-Skills anhand der letzten Nutzung verwalten.',
   'Show project auto-skill lifecycle status.':

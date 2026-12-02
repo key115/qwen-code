@@ -4,6 +4,15 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: Agents ページの「ランタイムを追加（Add runtime）」ダイアログと、その周辺の純粋関数。
+// 他のマシン（コンピューター）をこのワークスペースの実行環境（ランタイム = Agent Host）として参加させる 3 つの方法を提供する:
+//   1. command:  参加用トークン付きの 1 行コマンド（`qwen serve --join <link>`）を生成し、相手マシンで実行してもらう。
+//   2. existing: 既に起動しているリモートデーモンのアドレスとトークンを入力し、こちらから接続させる（hosts/remote-connect）。
+//   3. join:     逆にこのデーモン自身が別のコーディネーター（coordinator）へランタイムとして参加する（hosts/connect）。
+// 参加完了の検知は専用通知ではなく、ロスターのポーリング（./agents-route.tsx の refresh）で runtimes が更新されることで行う。
+// - 呼び出し元: ./ThreadsPage.tsx（<AddRuntimeDialog ... />）、./agents-route.tsx（connectExistingWith / joinCoordinatorWith）。
+// - 参加リンクの書式は packages/cli/src/serve/agent-host-join.ts の parseJoinLink と揃えている。
+// トークンはシークレットなので、コマンドラインでは環境変数で渡す・コピー用表示にエコーしない等の配慮がある。
 import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import { CheckCircle2, CopyIcon, LoaderCircle } from 'lucide-react';
 import { isDaemonUnavailableError } from '../../daemon/availability';
@@ -24,18 +33,21 @@ import {
   writeClipboardText,
 } from '../../utils/clipboard';
 
+// 【補足】ダイアログが必要とするランタイム情報の最小形。kind: 'local'（このデーモン自身）/ 'external'（参加した他マシン）。
 export interface RuntimeSummary {
   id: string;
   kind: 'local' | 'external';
   label: string;
   provider: string;
-  /** Program ids the runtime reported it can run. */
+  /** Program ids the runtime reported it can run. （ランタイムが実行可能と報告したプログラム ID） */
   programs?: readonly string[];
   status: 'online' | 'offline';
-  /** The workspace it serves, on its own machine. */
+  /** The workspace it serves, on its own machine. （そのマシン上で担当しているワークスペースのパス） */
   workspaceCwd?: string;
 }
 
+// 【補足】コーディネーターが発行する参加用（enrollment）トークン。expiresAt は有効期限（ミリ秒のエポック時刻）。
+// replacementHostId は既存ランタイムの「置き換え」用に発行された場合の新ホスト ID。
 export interface JoinToken {
   token: string;
   workspaceId: string;
@@ -43,6 +55,8 @@ export interface JoinToken {
   replacementHostId?: string;
 }
 
+// 【補足】「アドレスとトークンで既存ランタイムに接続」フォームの入力。remote* はリモートデーモン側、
+// serverUrl はリモートが参加しに来るこちら（コーディネーター）のアドレス、allowHttp は平文 HTTP を許可するか。
 export interface ConnectExistingInput {
   remoteUrl: string;
   remoteToken: string;
@@ -51,7 +65,7 @@ export interface ConnectExistingInput {
   allowHttp: boolean;
 }
 
-/** `POST /hosts/connect`: this daemon joins another coordinator as a runtime. */
+/** `POST /hosts/connect`: this daemon joins another coordinator as a runtime. （このデーモンが別のコーディネーターにランタイムとして参加する） */
 export interface JoinCoordinatorInput {
   serverUrl: string;
   workspaceId: string;
@@ -59,6 +73,7 @@ export interface JoinCoordinatorInput {
   allowHttp: boolean;
 }
 
+// 【補足】参加リンク中のワークスペース ID として許す文字（英数字・_・-、1〜256 文字）。
 const JOIN_SEGMENT = /^[A-Za-z0-9_-]{1,256}$/;
 
 /**
@@ -66,6 +81,14 @@ const JOIN_SEGMENT = /^[A-Za-z0-9_-]{1,256}$/;
  * `<coordinator URL>/join/<workspace id>`. Same rules as `parseJoinLink` in
  * `packages/cli/src/serve/agent-host-join.ts` (keep the two in step); returns
  * undefined instead of throwing so a form can validate as the user types.
+ *
+ * 日本語
+ * コーディネーターが「Runtime › Add runtime」に表示するリンク `<コーディネーター URL>/join/<ワークスペース ID>` を読む。
+ * 規則は `packages/cli/src/serve/agent-host-join.ts` の `parseJoinLink` と同じ（両者を揃えておくこと）。
+ * 例外を投げずに undefined を返すので、ユーザーの入力中にフォームを検証できる。
+ *
+ * 【補足】http/https 以外、ユーザー名・パスワード・クエリ・フラグメント付き、`/join/` の後に余分なパスがある、
+ * ID が不正、のいずれかなら undefined。例: "https://host:4170/base/join/ws1" → { serverUrl: "https://host:4170/base", workspaceId: "ws1" }。
  */
 export function parseJoinLink(
   link: string,
@@ -100,6 +123,13 @@ export function parseJoinLink(
  * asks the running local `qwen serve` to join with the same link (it calls
  * that daemon's `/hosts/connect`, exactly as this dialog does). The token
  * rides in the environment, never in argv.
+ *
+ * 日本語
+ * 「コーディネーターに参加」のターミナル版: `qwen agents join <link>` は、ローカルで動作中の `qwen serve` に
+ * 同じリンクで参加するよう依頼する（このダイアログと全く同じく、そのデーモンの `/hosts/connect` を呼ぶ）。
+ * トークンは環境変数で渡し、コマンド引数（argv）には決して入れない。
+ * 【補足】argv は `ps` などで他ユーザーから見える可能性があるため、シークレットは環境変数で渡す。
+ * 値は shellQuote() でシングルクォートし、シェルの解釈（インジェクション）を防ぐ。
  */
 export function joinCoordinatorCommand(
   link: string,
@@ -109,6 +139,9 @@ export function joinCoordinatorCommand(
   return `QWEN_AGENT_HOST_ENROLLMENT_TOKEN=${shellQuote(token || '<token>')} qwen agents join ${shellQuote(link.trim())}${allowHttp ? ' --allow-http' : ''}`;
 }
 
+// 【補足】既存ランタイムを置き換える（replace）場合に、新しく現れた置き換え先ランタイムを探す。
+// 置き換え前のランタイム（supersededHostId）がまだ一覧にあれば未完了なので undefined。
+// replacementHostId が分かっていればその ID、分からなければ「待機開始時に知らなかった」オンラインの外部ランタイムを返す。
 export function findReplacementRuntime(
   runtimes: readonly RuntimeSummary[],
   knownIds: ReadonlySet<string>,
@@ -137,6 +170,16 @@ export function findReplacementRuntime(
  * or for both, when a join command is created before that remote shows up.
  * A remote connect drops the join command (see `submitExisting`), so one
  * still on screen was created after it.
+ *
+ * 日本語
+ * コンピューターが現れるのを待つ状態。`known`: 待機開始時にオンラインだったランタイム。今オンラインで
+ * 当時そうでなかったものが「新規」。「存在しなかった」ではなく「オンラインでなかった」で判定する理由:
+ * 以前に参加したことのあるマシンは保存済みの ID を再利用し、同じ ID で戻ってくるため。
+ * 待つ対象は、画面上の参加コマンドが対象とするコンピューター、アドレスとトークンのフォームで接続した
+ * リモート（`remote`）、または（そのリモートが現れる前に参加コマンドが作られた場合は）その両方。
+ * リモート接続は参加コマンドを破棄する（`submitExisting` 参照）ので、画面上に残っている参加コマンドは
+ * その接続より後に作られたものである。
+ * 【補足】at は待機開始時刻（経過秒数の表示用）。
  */
 interface RuntimeWatch {
   at: number;
@@ -147,16 +190,23 @@ interface RuntimeWatch {
    * the first new runtime is taken for it. `mayBeOnline`: a computer online
    * when it connected already served that workspace, so the remote may be
    * that one, back under its saved id, and never show up as new.
+   *
+   * 日本語
+   * `workspaceCwd`: リモートが応答したワークスペース。これにより、現れた他のコンピューターと区別できる。
+   * これが無い場合（古いデーモン）は、最初に現れた新規ランタイムをそれとみなす。`mayBeOnline`: 接続時点で
+   * 既にそのワークスペースを担当するコンピューターがオンラインだった場合、リモートはそれ（保存済み ID で
+   * 戻ってきたもの）かもしれず、新規として現れないことがある。
+   * 【補足】`mayBeOnline?: true` はリテラル型 true のみ許すオプショナルプロパティ（false は使わず省略で表す）。
    */
   remote?: { workspaceCwd?: string; mayBeOnline?: true };
 }
 
-/** Whether `watch` waits for a remote it can tell apart, still to show up. */
+/** Whether `watch` waits for a remote it can tell apart, still to show up. （`watch` が、区別可能でまだ現れていないリモートを待っているか） */
 function awaitsRemote(watch: RuntimeWatch | undefined): boolean {
   return watch?.remote?.workspaceCwd !== undefined && !watch.remote.mayBeOnline;
 }
 
-/** Whether `runtime`, new during `watch`, is the remote it waits for. */
+/** Whether `runtime`, new during `watch`, is the remote it waits for. （`watch` 中に新規に現れた `runtime` が、待っているリモートか） */
 function isWatchedRemote(
   watch: RuntimeWatch,
   runtime: RuntimeSummary,
@@ -168,6 +218,7 @@ function isWatchedRemote(
   );
 }
 
+// 【補足】オンラインのランタイム ID の集合（RuntimeWatch.known の作成に使う）。
 function onlineIds(runtimes: readonly RuntimeSummary[]): Set<string> {
   return new Set(
     runtimes
@@ -176,18 +227,25 @@ function onlineIds(runtimes: readonly RuntimeSummary[]): Set<string> {
   );
 }
 
+// 【補足】ループバック（自マシン内通信）とみなすホスト名。平文 HTTP を許可してよいかの判定に使う。
 const LOOPBACK = new Set(['localhost', '127.0.0.1', '[::1]', '::1']);
 
 /**
  * What the Host answers for a join whose token the coordinator refused
  * (invalid, expired, spent by another join, or turned down): sent again as
  * it is, it would be refused again.
+ *
+ * 日本語
+ * コーディネーターがトークンを拒否した参加（無効、期限切れ、他の参加で使用済み、または却下）に対して
+ * Host が返すエラーメッセージ。同じトークンのまま再送しても再び拒否される。
+ * 【補足】サーバー側のエラーメッセージ文字列と完全一致で判定しているため、サーバー側の文言変更に注意。
  */
 const REFUSED_JOIN_TOKEN_ERRORS: ReadonlySet<string> = new Set([
   'Invalid or expired Agent Host enrollment token.',
   'Agent Host enrollment refused.',
 ]);
 
+// 【補足】トークン拒否エラーなら true（その場合はトークン入力欄をクリアする。submitJoin 参照）。
 function isRefusedJoinToken(error: unknown): boolean {
   return error instanceof Error && REFUSED_JOIN_TOKEN_ERRORS.has(error.message);
 }
@@ -196,6 +254,10 @@ function isRefusedJoinToken(error: unknown): boolean {
  * Whether this computer's daemon refuses a coordinator address unless HTTP
  * is allowed, as its `hosts/connect` route checks it: plain HTTP off
  * loopback, where any 127.x address counts as loopback.
+ *
+ * 日本語
+ * このコンピューターのデーモンが、HTTP を許可しない限りそのコーディネーターアドレスを拒否するか
+ * （`hosts/connect` ルートと同じ判定）: ループバック以外への平文 HTTP。127.x のアドレスはすべてループバック扱い。
  */
 function refusesPlainHttp(serverUrl: string): boolean {
   const { protocol, hostname } = new URL(serverUrl);
@@ -206,10 +268,13 @@ function refusesPlainHttp(serverUrl: string): boolean {
   );
 }
 
+// 【補足】POSIX シェル用のシングルクォート。値中の ' は '"'"' （クォートを閉じ、" で ' を囲み、再び開く）に置換する。
 function shellQuote(value: string): string {
   return `'${value.replaceAll("'", `'"'"'`)}'`;
 }
 
+// 【補足】コーディネーターのアドレスを検証して URL オブジェクトにする。http/https 以外や認証情報・クエリ・
+// フラグメント付きは例外。new URL() 自体も不正な文字列なら例外を投げる。
 function coordinatorUrl(address: string): URL {
   const url = new URL(address);
   if (
@@ -224,11 +289,14 @@ function coordinatorUrl(address: string): URL {
   return url;
 }
 
+// 【補足】相手マシンで実行してもらう参加コマンドを生成する。qwen がインストール済みの場合用と、
+// npx で最新版を直接実行する場合用の 2 種類。insecure は平文 HTTP 許可フラグを付けたかどうか（UI でヒント表示に使う）。
 export function joinCommands(address: string, join: JoinToken) {
   const url = coordinatorUrl(address);
   const base = `${url.origin}${url.pathname.replace(/\/+$/, '')}`;
   const link = `${base}/join/${encodeURIComponent(join.workspaceId)}`;
   // A host refuses plain HTTP off loopback unless told the network is trusted.
+  // ホストは、ネットワークが信頼できると指示されない限り、ループバック以外への平文 HTTP を拒否する。
   const insecure = url.protocol === 'http:' && !LOOPBACK.has(url.hostname);
   const enrollment = `QWEN_AGENT_HOST_ENROLLMENT_TOKEN=${shellQuote(join.token)}`;
   const args = `serve --no-web --port 0 --join ${shellQuote(link)}${insecure ? ' --agent-host-allow-http' : ''}`;
@@ -239,6 +307,7 @@ export function joinCommands(address: string, join: JoinToken) {
   };
 }
 
+// 【補足】コマンド 1 行とコピーボタンを表示する小さなコンポーネント。クリップボード書き込み失敗は警告ログのみ。
 function CommandLine({ text }: { text: string }) {
   const { t } = useI18n();
   const [copied, setCopied] = useState(false);
@@ -272,6 +341,16 @@ function CommandLine({ text }: { text: string }) {
  * advice. `workspaceCwd`, from a remote connect: the workspace the remote
  * answered from, which its runtime reports too. `false` is a connect that
  * failed and was already reported elsewhere; a failed join throws instead.
+ *
+ * 日本語
+ * ダイアログから見た「成功した参加」の結果: 参加したコンピューターが接続設定を保存できたかどうか。
+ * `saveError` があると、再起動やワークスペースの再読み込み後に再接続しない。通知が「再実行」を勧めるのは
+ * `recorded: true` のときだけ: その場合、資格情報（credential）がこの参加のトークンを記録しているので、
+ * 同じ参加をもう一度行っても通る。フィールドが無い場合は不明（古いデーモン）、`recorded: false` は
+ * 再実行が拒否され得ることを意味し、どちらにも再実行の助言は出さない。`workspaceCwd` はリモート接続の場合の
+ * リモートが応答したワークスペースで、そのランタイムも同じ値を報告する。`false` は失敗し、既に別の場所で
+ * 報告済みの接続を表す。失敗した参加（join）は代わりに例外を投げる。
+ * 【補足】`false | {...}` というユニオン型。呼び出し側は `if (outcome)` で成功時のオブジェクトに絞り込める。
  */
 export type RuntimeJoinOutcome =
   | false
@@ -283,6 +362,14 @@ export type RuntimeJoinOutcome =
  * `recorded`; absent means unknown, not recorded, and the notice then drops
  * the remedy: a released daemon aborts the live connection on a token-bearing
  * rerun and refuses the spent token.
+ *
+ * 日本語
+ * `hosts/connect` の応答（`hosts/remote-connect` もそれをそのまま返す）を読む。古いデーモンは `saved`
+ * フィールドを送らず、常に保存できたと主張していた。`recorded` も送らない。フィールドが無ければ
+ * 「記録されていない」ではなく「不明」であり、その場合通知は対処法を出さない: リリース済みのデーモンは、
+ * トークン付きの再実行で現在の接続を中断し、使用済みトークンを拒否するため。
+ * 【補足】saved === false のときだけ { saveError, recorded? } を返し、それ以外（保存成功・不明）は空オブジェクト。
+ * saveError が文字列でなければ '' にする（undefined ではないので「保存失敗」としては扱われる）。
  */
 export function joinOutcome(answer: unknown): {
   saveError?: string;
@@ -306,6 +393,12 @@ export function joinOutcome(answer: unknown): {
 /**
  * The dialog's "I have its address and token" callback over `run`, which
  * reports a failure itself and resolves false for it.
+ *
+ * 日本語
+ * ダイアログの「アドレスとトークンがある」コールバックを `run` の上に組み立てる。`run` は失敗を自分で報告し、
+ * その場合 false で解決する。
+ * 【補足】`run` には ./agents-route.tsx の mutate()（エラー表示と再取得を行う）が渡される。
+ * onBusy は接続中フラグ（agents-route.tsx の setConnecting）。関数を返す関数（高階関数）になっている。
  */
 export function connectExistingWith(
   run: (action: () => Promise<unknown>) => Promise<boolean>,
@@ -316,6 +409,8 @@ export function connectExistingWith(
     let answer: unknown;
     // Like a join, see `joinCoordinatorWith`: its result, and the remote's
     // notice, would be lost with the dialog.
+    // 参加（join）と同様（`joinCoordinatorWith` 参照）: ダイアログが閉じる（アンマウントされる）と、
+    // その結果とリモートの通知が失われてしまうため、実行中であることを通知する。
     onBusy?.(true);
     try {
       const ok = await run(async () => {
@@ -337,7 +432,8 @@ export function connectExistingWith(
   };
 }
 
-/** The dialog's "Join a coordinator" callback; a failed join throws. */
+/** The dialog's "Join a coordinator" callback; a failed join throws. （ダイアログの「コーディネーターに参加」コールバック。参加に失敗すると例外を投げる） */
+// 【補足】こちらは mutate() を通さないため、エラーはダイアログ内（submitJoin の catch）で表示される。
 export function joinCoordinatorWith(
   join: (input: JoinCoordinatorInput) => Promise<unknown>,
   onBusy?: (busy: boolean) => void,
@@ -348,6 +444,10 @@ export function joinCoordinatorWith(
     // dialog and drop the result. Leaving the Agents page altogether still
     // does, and so does leaving it after a result that landed while the
     // dialog was closed; the daemon logs a join that went through.
+    // 実行中はページが待機する: ページを離れる（新規エージェント、ロールテンプレート、チャットでメンション、
+    // ランタイム上でエージェント作成）とダイアログがアンマウントされ、結果が失われるため。
+    // Agents ページ自体を離れた場合や、ダイアログを閉じている間に届いた結果の後で離れた場合は、
+    // やはり失われる。成功した参加はデーモンがログに残す。
     onBusy?.(true);
     try {
       return joinOutcome(await join(input));

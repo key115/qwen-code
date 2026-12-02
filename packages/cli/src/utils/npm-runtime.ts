@@ -91,7 +91,7 @@ function npmNodeAtBoot(): string {
     //
     // 日本語
     // 親プロセスはこの実行ファイルを検証済み。後から削除された場合は、
-    // 非公開の Bun で暗黙に実行せず、その Node.js のパスで npm を失敗させる。
+    // このパッケージ専用に同梱された Bun 経由で暗黙に実行せず、その Node.js のパスで npm を失敗させる。
     return entry['node'];
   } catch {
     return process.execPath;
@@ -101,7 +101,7 @@ function npmNodeAtBoot(): string {
 // Capture before project settings/env can replace the launcher's private context.
 //
 // 日本語
-// プロジェクトの設定や環境変数でランチャーの内部設定を置き換えられる前に取り込む。
+// プロジェクトの設定や環境変数によって、ランチャーが渡した専用のコンテキスト（NPM_RUNTIME_CONTEXT）が置き換えられる前に取り込む。
 const npmNodePath = npmNodeAtBoot();
 
 export function getNpmNodePath(): string {

@@ -21,7 +21,16 @@ import {
   writeClipboardText,
 } from '../../utils/clipboard';
 
-/** What the daemon returns for a new share; the secret is shown once. */
+// 【補足】このファイルの役割: 1 つのエージェントを、このワークスペース外の呼び出し元（caller）へ
+// A2A（Agent-to-Agent プロトコル、JSON-RPC 形式）で共有するためのダイアログ。
+// 共有を作るとデーモンがエンドポイント URL と一度だけ表示される秘密トークンを返し、それをコピー可能な形で
+// 表示する。既存共有の一覧と取り消し（revoke）もここで行う。
+// 主な呼び出し元: ./ThreadsPage.tsx（エージェント一覧の共有操作）。API は ./threads-api.ts の
+// createShare / listShares / revokeShare。
+
+/** What the daemon returns for a new share; the secret is shown once. （新しい共有に対しデーモンが返す内容。secret は一度しか表示されない） */
+// 【補足】callerId は共有ごとに発行される呼び出し元 ID。共有は callerId 単位の独立した許可なので、
+// 1 つを取り消しても他は動き続ける。expiresAt は有効期限（エポックミリ秒）で、無期限なら省略。
 export interface AgentShare {
   endpoint: string;
   workspaceId: string;
@@ -31,15 +40,19 @@ export interface AgentShare {
   expiresAt?: number;
 }
 
+// 【補足】既存共有の一覧表示用の要約。secret は含まない（再表示できない）。
 export interface AgentShareSummary {
   callerId: string;
   createdAt: number;
   expiresAt?: number;
 }
 
+// 【補足】ループバック（自分自身を指す）ホスト名。URL の hostname は IPv6 を角括弧付きで返すので '[::1]'。
 const LOOPBACK = new Set(['localhost', '127.0.0.1', '[::1]']);
 
-/** The daemon builds the endpoint from the address this page was opened on. */
+/** The daemon builds the endpoint from the address this page was opened on. （デーモンはこのページを開いたアドレスからエンドポイントを組み立てる） */
+// 【補足】そのため localhost で開いているとエンドポイントもループバックになり、他のマシンからは届かない。
+// その場合にダイアログで警告（collab.share.loopback）を出すための判定。URL 解析失敗時は false。
 function isLoopback(endpoint: string): boolean {
   try {
     return LOOPBACK.has(new URL(endpoint).hostname);
@@ -48,6 +61,8 @@ function isLoopback(endpoint: string): boolean {
   }
 }
 
+// 【補足】共有をすぐ試せる 1 行の curl コマンドを組み立てる。A2A の SendMessage を JSON-RPC 2.0 で送り、
+// Bearer トークンと x-qwen-* ヘッダーでワークスペース・呼び出し元・エージェントを指定する。
 function curlFor(share: AgentShare): string {
   const body = JSON.stringify({
     jsonrpc: '2.0',
@@ -73,6 +88,7 @@ function curlFor(share: AgentShare): string {
   ].join(' ');
 }
 
+// 【補足】ラベル付きの値とコピーボタン。クリップボード書き込みの失敗は警告ログに回す。
 function Copyable({ label, text }: { label: string; text: string }) {
   const { t } = useI18n();
   const [copied, setCopied] = useState(false);
@@ -106,6 +122,12 @@ function Copyable({ label, text }: { label: string; text: string }) {
  * runs under its live workspace configuration; the caller gets an endpoint,
  * a token shown once and a one-line test. Each share is its own grant, so
  * revoking one leaves the others working.
+ *
+ * 日本語
+ * 1 つのエージェントを、このワークスペース外の呼び出し元と A2A で共有する。エージェントは
+ * ワークスペースの現在の設定で動き、呼び出し元はエンドポイント、一度だけ表示されるトークン、
+ * 1 行のテストコマンドを受け取る。共有はそれぞれ独立した許可なので、1 つを取り消しても他は動き続ける。
+ * 【補足】onCreate/onList/onRevoke は親から渡される非同期コールバック（ThreadsApi の呼び出しを包んだもの）。
  */
 export function ShareAgentDialog({
   agentName,
@@ -129,6 +151,9 @@ export function ShareAgentDialog({
   const [busy, setBusy] = useState(false);
 
   // Read on open only; the caller's handler identity may change every render.
+  // 一覧はダイアログを開いたときだけ読む。呼び出し側のハンドラーは描画ごとに別の関数になりうる。
+  // 【補足】onList を useEffect の依存配列に入れると毎描画で再取得が走るため、useRef で最新の関数だけ
+  // 保持し、依存は open のみにしている（React でよく使う「最新コールバックの ref 保持」パターン）。
   const listRef = useRef(onList);
   listRef.current = onList;
   useEffect(() => {
@@ -138,6 +163,8 @@ export function ShareAgentDialog({
     void listRef.current().then(setShares, () => setShares([]));
   }, [open]);
 
+  // 【補足】作成・取り消しの共通実行ラッパー。busy で二重操作を防ぎ、成功後は一覧を再取得し、
+  // 失敗時はエラーメッセージを表示する。
   const run = async (action: () => Promise<unknown>) => {
     setBusy(true);
     setError(undefined);
@@ -151,6 +178,9 @@ export function ShareAgentDialog({
     }
   };
 
+  // 【補足】下の JSX 内コメント「One track as wide as the dialog …」の訳: ダイアログと同じ幅の
+  // グリッドトラック 1 本にする。長いコマンドやトークンはダイアログを画面外まで広げるのではなく、
+  // その中で省略表示（truncate）されなければならない。
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       {/* One track as wide as the dialog: long commands and tokens must

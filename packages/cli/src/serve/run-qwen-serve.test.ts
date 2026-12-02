@@ -17196,7 +17196,7 @@ describe('runQwenServe runtime startup failures', () => {
 // 稼働中のデーモンの下で refresh 用のチャンクが消える状況（dist/ を置き換えるその場アップグレード）を模擬する:
 // モジュールファクトリが throw するので、ヘルスプローブで始まる最初の runtime 構築での動的 import が reject する。
 // 【補足】vi.mock() はファイル先頭へ巻き上げられるので、このモックはこの describe だけでなくテストファイル全体に効く。
-// session-pr-refresh.js は runtime 構築時に動的 import されるため、他のテストでは import 失敗が握りつぶされる前提で動いている。
+// 【推測】session-pr-refresh.js は runtime 構築時に動的 import され、本番コード側の .catch で失敗が吸収されるため、他のテストもこのモック下で動作できている。
 vi.mock('./server/session-pr-refresh.js', () => {
   throw new Error(
     'Cannot find module session-pr-refresh (simulated chunk replacement)',

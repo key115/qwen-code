@@ -292,10 +292,10 @@ describe('isSafeSingleRef mirrors the daemon single-ref whitelist', () => {
   it.each([
     '-n1', // leading '-' clause: git's short --max-count option （先頭 '-' 規則: git の短い --max-count オプション）
     '--max-count=1', // leading '-' clause: a long option git would accept （先頭 '-' 規則: git が受け付ける長いオプション）
-    '--upload-pack=evil', // leading '-' clause （先頭 '-' 規則）
-    '-leading', // leading '-' clause （先頭 '-' 規則）
+    '--upload-pack=evil', // leading '-' clause （先頭が '-' の規則）
+    '-leading', // leading '-' clause （先頭が '-' の規則）
     'HEAD..HEAD~1', // '..' clause: a valid revision range （'..' 規則: 有効なリビジョン範囲）
-    'a..b', // '..' clause （'..' 規則）
+    'a..b', // '..' clause （'..' を含む規則）
     'feat@2026', // charset clause: '@' is legal in a git branch name （文字種規則: '@' は git のブランチ名としては合法）
     'HEAD;rm', // charset clause: shell metacharacter （文字種規則: シェルのメタ文字）
     '^HEAD', // leading '^' clause: --not XORs negation into inclusion （先頭 '^' 規則: --not と否定が打ち消し合い「含める」指定に反転する）

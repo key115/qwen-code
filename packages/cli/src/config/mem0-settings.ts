@@ -10,7 +10,7 @@
 // - bundledMem0Hooks(): 記憶の書き込みツール（context_remember）の実行前にユーザー確認を挟むフックを作る。
 //   呼び出し元は packages/cli/src/config/hook-settings.ts の mergeMem0Hooks()。
 // - 型 Mem0Settings は packages/cli/src/config/settingsSchema.ts の設定スキーマから参照される。
-// 外部サービスへ会話内容を送るため、URL・認証情報・書き込み権限を厳しく検証している。
+// 外部サービスと記憶の検索・保存をやり取りするため、URL・認証情報・書き込み権限を厳しく検証している。
 import { existsSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -70,7 +70,8 @@ export type Mem0Settings = z.input<typeof mem0SettingsSchema>;
 // 3. baseUrl に制御文字・空白・バックスラッシュ、認証情報・クエリ・フラグメントが無いことを確認する。
 //    http は localhost 以外では allowInsecureHttp を明示しない限り拒否する。
 // 4. リポジトリのルート（Git ルート、無ければ cwd）とホームディレクトリからハッシュを作り、
-//    プロジェクトごとに記憶を分けるスコープ ID にする（v3 系は appId、それ以外は userId）。
+//    プロジェクトごとに記憶を分けるスコープ ID にする（protocol が mem0-v3 / mem0-platform-v3 なら appId、それ以外は userId）。
+//    settings.scope で上書きでき、プロトコルに合わないスコープキーはエラーにする。
 // 5. 書き込みは設定の enableWrites と引数 allowWrites の両方が true のときだけ有効にする。
 // 6. 子プロセスには設定を環境変数 QWEN_BUNDLED_MEM0_CONFIG（JSON）で渡す。trust: false でツール承認を省略しない。
 export function createBundledMem0Server(
@@ -235,8 +236,8 @@ export function bundledMem0Hooks(
     // approval dialog showed.
     //
     // 日本語
-    // 形ではなく、同じサーバーかを確認する。`mergeMem0Hooks` はこの関数の結果を
-    // フォルダーの信頼判定を行わない唯一の出所である `systemHooks` に置く。
+    // 形が似ているか（ダックタイピング）ではなく、同一のサーバーかを確認する。`mergeMem0Hooks` はこの関数の結果を
+    // `systemHooks`（フォルダー信頼による制限を受けない唯一のフックの出所）に置く。
     // そのため、このプロセスで `createBundledMem0Server` が作ったサーバーだけを対象にする。
     // 実効 MCP マップでファイル由来の項目にはすべて、出所を示す `scope` がある。
     // `.mcp.json` は 'project'、設定は 'workspace' または 'system'
@@ -258,7 +259,7 @@ export function bundledMem0Hooks(
     return undefined;
   // 【補足】フックのコマンド文字列を組み立てる。パスに空白や引用符が含まれても安全なよう、
   // POSIX シェルでは '...' で囲み ' を '\'' にエスケープし、Windows（PowerShell）では ' を '' にする。
-  // POSIX では exec、PowerShell では & 演算子で Node.js 実行ファイルからフックのスクリプトを起動する。
+  // POSIX では exec、PowerShell では & 演算子で、サーバーと同じ JS ランタイム（server.command）からフックのスクリプトを起動する。
   const hookPath = join(dirname(server.args[0]), 'write-confirmation.js');
   const quote = (value: string) =>
     "'" +

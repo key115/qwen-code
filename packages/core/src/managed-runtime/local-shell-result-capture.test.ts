@@ -20,6 +20,14 @@ import { LocalShellResultCapture } from './local-shell-result-capture.js';
 import { parseToolResultManifestBytes } from './managed-tool-result.js';
 import type { ToolResultSegmentStore } from './managed-tool-result-store.js';
 
+// 【補足】このファイルの役割: local-shell-result-capture.ts の LocalShellResultCapture（フォアグラウンド Shell
+// 実行の生出力を欠落なくセグメントストアへ保存する ShellRawCaptureSink 実装）と、
+// services/shellExecutionService.ts の ShellExecutionService.executeLaunch() の rawCapture 連携を検証する。
+// 実際に node プロセスを子として起動し、本物のパイプ経由で出力を流す結合寄りのテストが中心。
+// 検証項目: 大量出力でのメモリ上限、プロセス終了後のパイプ吸い出し（drain）の扱い、キャンセル時の seal、
+// セグメント境界での書き込みの直列化、リース喪失・ストア拒否時の storage_failed 扱い。
+
+// 【補足】テスト用のセッションキーと、キャプチャの期待 ID（readRange で照合される）。
 const sessionKey = {
   tenantId: 'tenant-a',
   workspaceId: 'workspace-a',
@@ -44,6 +52,8 @@ afterEach(async () => {
   roots.clear();
 });
 
+// 【補足】一時ディレクトリにランタイムを作り、書き込みリース・セグメントストア（書き込み可能）・
+// セッションリソースストア（ページとマニフェストの公開先）を用意する。後始末（close/release）は各テストで行う。
 async function createStore() {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'qwen-shell-o1c-'));
   roots.add(root);
@@ -67,6 +77,14 @@ async function createStore() {
 }
 
 describe('foreground Shell local result capture', () => {
+  // 【補足】子プロセスが stdout に 1MiB×100 個（O1C_STRESS=1 なら 1024 個＝1GiB）を書き、stderr に
+  // 非 UTF-8 を含む 5 バイトを書く。検証すること:
+  //   - 全バイトが保存され、マニフェストのバイト数・SHA-256 が期待値と一致する（complete）。
+  //   - ShellExecutionService がメモリに保持する rawOutput は上限（64KiB）以内。
+  //   - ストアへの同時 publish 数は 2 以下（背圧が効いており、無制限に溜め込まない）。
+  //   - ArrayBuffer 増加 80MiB 未満、RSS 増加 256MiB 未満（25ms ごとにサンプリング）。
+  //   - readRange で stdout 末尾・stderr のバイナリがそのまま読み戻せる。
+  // observedStore は実ストアを包んで同時実行数を計測するラッパー（デコレーター）。
   it('retains 100 MiB or 1 GiB of raw pipe bytes with bounded memory', async () => {
     const { root, lease, store, resources } = await createStore();
     try {
@@ -191,6 +209,10 @@ describe('foreground Shell local result capture', () => {
     }
   }, 180_000);
 
+  // 【補足】書き込み 1 回に 1.5 秒かかる遅い sink でも、両ストリームが complete=true で終わることを検証する。
+  // ShellExecutionService はプロセス終了後、パイプの残りを吸い出すため一定時間（rawCapture では 1000ms）
+  // 待つが、sink への書き込み中はその待ち時間のタイマーを止める。遅い永続化のせいで出力が
+  // 「途中で打ち切られた」と誤判定されないことの確認。
   it('does not count slow persistence against the post-exit pipe drain', async () => {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), 'qwen-shell-drain-'));
     roots.add(root);
@@ -223,6 +245,9 @@ describe('foreground Shell local result capture', () => {
     expect(finished).toContainEqual(['stderr', true]);
   }, 10_000);
 
+  // 【補足】子プロセスが stdout を継承した孫プロセス（2.5 秒生存）を残して終了すると、パイプが閉じないので
+  // 吸い出し待ちの上限で打ち切られる。その場合 stdout は complete=false（不完全）として finish される
+  // ことを検証する（全出力を保存できたと偽らない）。
   it('marks an inherited pipe tail incomplete after the drain boundary', async () => {
     const root = await fs.mkdtemp(
       path.join(os.tmpdir(), 'qwen-shell-inherit-'),
@@ -261,6 +286,10 @@ describe('foreground Shell local result capture', () => {
     expect(finished).toContainEqual(['stdout', false]);
   }, 10_000);
 
+  // 【補足】実行中のプロセスを AbortController でキャンセルした場合でも、それまでに受け取った出力は
+  // seal され、キャプチャ状態が complete になることを検証する。最初の書き込みが届いたこと（wrote）を
+  // 待ってから abort するので、少なくとも 'prefix' が保存されている状態でキャンセルされる。
+  // `let firstWrite!: ...` の `!` は「代入前に使わない」ことをコンパイラに約束する明確な代入アサーション。
   it('can seal accepted bytes when a running process is cancelled', async () => {
     const { root, lease, store, resources } = await createStore();
     try {
@@ -309,6 +338,9 @@ describe('foreground Shell local result capture', () => {
     }
   }, 10_000);
 
+  // 【補足】ちょうど 1MiB（セグメント境界）の書き込みと 9 バイトの書き込みを、待たずに同時に投げても、
+  // 内部キューで直列化されてセグメント 0・1 の順に公開され、バイト数とダイジェストが連結結果と一致する
+  // ことを検証する。
   it('serializes overlapping writes that reach a segment boundary', async () => {
     const { lease, store, resources } = await createStore();
     try {
@@ -335,6 +367,8 @@ describe('foreground Shell local result capture', () => {
       capture.setStarted(42);
       // Node resumes a paused pipe when the child exits, so a second chunk
       // can arrive while the boundary publication is still in flight.
+      // Node は子プロセスが終了すると一時停止中のパイプを再開するので、境界でのセグメント公開が
+      // まだ処理中のうちに 2 つ目のチャンクが届くことがある。
       const first = Buffer.alloc(1024 * 1024, 0x41);
       const second = Buffer.alloc(9, 0x42);
       await Promise.all([

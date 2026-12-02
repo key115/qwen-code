@@ -229,6 +229,8 @@ describe('local tool-result disk faults', () => {
     expect((await store.publish(request)).status).toBe('ok');
   });
 
+  // 【補足】一時（.pending-*）ディレクトリへの bytes 書き込みが失敗した場合、セグメントは公開されず
+  // （prefix は 0 件・未 seal）、同じ要求を再送すれば正常に公開できることを検証する。
   it('does not publish a segment when staging write fails', async () => {
     const { store } = await harness();
     fault.mode = 'write';
@@ -258,6 +260,9 @@ describe('local tool-result disk faults', () => {
     ).toBe('ok');
   });
 
+  // 【補足】セグメントの配置（rename）自体は済んだが、ストリームディレクトリの fsync が失敗した場合を検証する。
+  // bytes はディスク上に存在するが、再送時も「配置済みだから成功」とはせず fsync をやり直し、
+  // それが成功して初めて ok を返す。その後の seal も正常に行える。
   it('retries the directory sync before acknowledging an already installed segment', async () => {
     const { store } = await harness();
     fault.target = path.join(store.root, 'capture-capture', 'stream-stdout');
@@ -293,6 +298,8 @@ describe('local tool-result disk faults', () => {
     ).toMatchObject({ status: 'ok' });
   });
 
+  // 【補足】上と同じことを seal について検証する。seal/receipt.json は配置済みでも、ディレクトリの fsync が
+  // 成功するまでは seal 成功を返さず、再送時に fsync を再試行する。
   it('retries the directory sync before acknowledging an already installed seal', async () => {
     const { store } = await harness();
     const bytes = Buffer.from('first');
@@ -324,6 +331,10 @@ describe('local tool-result disk faults', () => {
     expect((await store.seal(request)).status).toBe('ok');
   });
 
+  // 【補足】読み手の走査ではセグメント 1 とその公開済みマーカーが見えず（1 件と数える）、その直後に書き手が
+  // セグメント 1 を公開して 2 件で seal した場合を検証する。読み手は「1 件なのに seal は 2 件」という不一致を
+  // 破損とみなすが、読み取り専用モードでは書き手の途中状態を読んだ可能性があるので 1 回だけ走査をやり直し、
+  // 2 件・seal 済みと正しく報告する。missingOnce が消費されたこと（障害が実際に発火したこと）も確認する。
   it('rechecks a prefix when the seal lands after the scan', async () => {
     const { store, runtimeBaseDir } = await harness();
     const bytes = Buffer.from('first');
@@ -337,6 +348,7 @@ describe('local tool-result disk faults', () => {
       sessionKey: key,
     });
     // The reader misses segment 1 and its marker; the seal then covers both.
+    // 読み手はセグメント 1 とそのマーカーを見逃すが、その後の seal は両方（セグメント 0 と 1）を含む。
     fault.target = path.join(
       store.root,
       'capture-capture',

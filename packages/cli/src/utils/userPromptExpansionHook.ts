@@ -14,7 +14,7 @@ import { partToString } from '@qwen-code/qwen-code-core/utils/partUtils.js';
 // PartListUnion は @google/genai の型で「文字列 / Part 1 つ / Part の配列」のユニオン型（LLM に送るメッセージ内容）。
 //
 // 【補足】appendUserPromptExpansionAdditionalContext(): フックが返した追加コンテキスト（additionalContext）を、
-// 展開済みプロンプトの末尾に空行 2 つを挟んで付け足す。content の形（文字列 / 配列 / 単一 Part）に応じて
+// 展開済みプロンプトの末尾に改行 2 つ（`\n\n`、つまり空行 1 行）を挟んで付け足す。content の形（文字列 / 配列 / 単一 Part）に応じて
 // 同じ形を保ったまま追加する。追加コンテキストが空なら元の content をそのまま返す。
 export function appendUserPromptExpansionAdditionalContext(
   content: PartListUnion,

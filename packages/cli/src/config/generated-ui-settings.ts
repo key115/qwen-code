@@ -105,10 +105,10 @@ export function prepareBundledGeneratedUi(
       // VS Code GUI, which opens the entry file in an editor.
       //
       // 日本語
-      // IDE のコンパニオンが Electron バイナリーとして CLI を起動した場合、
+      // CLI 自体が IDE コンパニオンから起動された Electron バイナリーである場合、
       // ACP の起動処理は継承した環境から ELECTRON_RUN_AS_NODE を除去する（#16063）。
-      // この変数を除去した環境で子を起動すると、そのままでは VS Code の GUI が起動し、
-      // エントリーファイルがエディターで開いてしまう。
+      // この変数が無いと、この子プロセスは VS Code の GUI として起動し、
+      // エントリーファイルをエディターで開いてしまう（そのため明示的に '1' を設定する）。
       ...(process.versions['electron']
         ? { env: { ELECTRON_RUN_AS_NODE: '1' } }
         : {}),

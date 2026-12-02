@@ -25,32 +25,48 @@ import type { WorkspaceAgentSummaryView } from './ThreadsPage';
 import type { SquadInput } from './threads-api';
 import styles from './ThreadsPage.module.css';
 
+// 【補足】このファイルの役割: Agents ページの「小隊（Squads）」ビュー。小隊は 1 体のリーダーと
+// 複数のメンバーエージェントからなる集団で、チャットで `@小隊名` と呼ぶとリーダーが起動し、
+// リーダーが必要に応じてメンバーへ仕事を委任する。ここでは一覧表示・作成・編集・引退（retire）の UI を提供する。
+// 主な呼び出し元: ./ThreadsPage.tsx（SquadsSection と SquadsEmpty を描画）。保存処理は親が
+// ./threads-api.ts の createSquad / updateSquad / retireSquad を呼ぶ。
+
+// 【補足】SquadsSection の props。onCreate/onUpdate は成功時に true を返す Promise で、
+// true のときだけフォームを閉じる（失敗時は入力内容を残す）。
 export interface SquadsSectionProps {
   squads: readonly SessionSquadView[];
   agents: readonly WorkspaceAgentSummaryView[];
   pending?: boolean;
-  /** The New squad form is open (its button is in the page header). */
+  /** The New squad form is open (its button is in the page header). （新規小隊フォームが開いている。開くボタンはページヘッダーにある） */
   creating: boolean;
   onCreatingChange: (creating: boolean) => void;
   onCreate: (input: SquadInput) => Promise<boolean>;
   onUpdate: (squadId: string, input: SquadInput) => Promise<boolean>;
   onRetire: (squadId: string) => void;
-  /** Puts `@name ` into the chat composer; absent hides the button. */
+  /** Puts `@name ` into the chat composer; absent hides the button. （チャット入力欄に `@name ` を入れる。未指定ならボタンを隠す） */
   onMention?: (name: string) => void;
   /**
    * A join or remote connect from a runtime dialog is in flight: mentioning
    * would leave the page, and drop its result.
+   *
+   * 日本語
+   * ランタイムダイアログからの参加（join）またはリモート接続が進行中。メンションするとページを離れ、
+   * その結果が失われてしまうため、メンションボタンを無効化する。
    */
   connecting?: boolean;
 }
 
-/** Agents that can lead or join: not retired (a paused one may still join). */
+/** Agents that can lead or join: not retired (a paused one may still join). （リーダーやメンバーになれるエージェント: 引退していないもの。一時停止中でもメンバーにはなれる） */
+// 【補足】リーダー候補はさらに SquadForm 内で enabled（有効）なものに絞られる。
 function selectableAgents(
   agents: readonly WorkspaceAgentSummaryView[],
 ): ReadonlyArray<WorkspaceAgentSummaryView> {
   return agents.filter((agent) => !agent.retiredAt);
 }
 
+// 【補足】小隊の作成・編集フォーム。squad が渡されれば編集（初期値を埋める）、無ければ新規作成。
+// name・leaderAgentId・members は制御コンポーネント（React 状態で値を管理）、description と
+// instructions は非制御（defaultValue）で、送信時に FormData から読み出す。
 function SquadForm({
   squad,
   agents,
@@ -68,12 +84,16 @@ function SquadForm({
   const candidates = selectableAgents(agents);
   const idPrefix = useId();
   // Controlled, for the live "Called as @name" hint under it.
+  // 下の「チャットでは @name で呼び出す」ヒントを入力に合わせて更新するため、制御コンポーネントにする。
   const [name, setName] = useState(squad?.name ?? '');
   // A leader that can no longer lead must be replaced before saving.
+  // もうリーダーを務められないリーダー（leaderIssue あり）は、保存前に差し替えが必要（初期値を空にする）。
   const [leaderAgentId, setLeaderAgentId] = useState(
     squad && !squad.leaderIssue ? squad.leaderAgentId : '',
   );
   // agentId -> role, for the checked members.
+  // チェックされたメンバーの agentId → 役割（role）の Map。
+  // 【補足】useState に関数を渡すと初回描画時だけ評価される（遅延初期化）。毎描画で Map を作らずに済む。
   const [members, setMembers] = useState<Map<string, string>>(
     () =>
       new Map(
@@ -84,9 +104,12 @@ function SquadForm({
       ),
   );
   // The leader leads; it is not also one of its members.
+  // リーダーは率いる側であり、同時にメンバーにはならない。
   const memberCandidates = candidates.filter(
     (agent) => agent.id !== leaderAgentId,
   );
+  // 【補足】送信処理: ブラウザ既定のフォーム送信（ページ遷移）を preventDefault で止め、
+  // 空文字のテキスト項目は null（＝消去）に変換して SquadInput を組み立て、onSubmit に渡す。
   const submit = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     const data = new FormData(event.currentTarget);
@@ -101,6 +124,7 @@ function SquadForm({
       leaderAgentId,
       // A squad saved before leaders were kept out of the member list may
       // still name its leader there.
+      // リーダーをメンバー一覧から除外する仕組みが入る前に保存された小隊は、まだそこにリーダーを含んでいることがある。
       members: [...members]
         .filter(([agentId]) => agentId !== leaderAgentId)
         .map(([agentId, role]) => ({
@@ -113,6 +137,7 @@ function SquadForm({
   const calledAs = name.trim();
   // Who before how: name, leader, members, then the leader's instructions
   // and the description.
+  // 「誰が」を「どうやって」より先に: 名前、リーダー、メンバー、次にリーダーへの指示、最後に説明の順に並べる。
   return (
     <form
       className={styles.agentConfig}
@@ -173,6 +198,8 @@ function SquadForm({
           const checked = members.has(agent.id);
           // Checkbox, avatar, name, and a role field once checked; the row
           // keeps its height either way, so checking one moves nothing.
+          // チェックボックス、アバター、名前、チェック後は役割入力欄。行の高さはどちらでも変わらないので、
+          // チェックしても他の要素が動かない。
           return (
             <div key={agent.id} className={styles.squadMemberRow}>
               <input
@@ -244,7 +271,7 @@ function SquadForm({
   );
 }
 
-/** No squads (or a daemon without squad routes). */
+/** No squads (or a daemon without squad routes). （小隊が無い、または小隊ルートを持たないデーモンのときの空表示） */
 export function SquadsEmpty() {
   const { t } = useI18n();
   return (
@@ -263,6 +290,10 @@ export function SquadsEmpty() {
  * One row of a squad's roster: avatar, name and, in a second column every row
  * shares, its role ("leads" for the leader). Members hang off the leader on a
  * rail drawn in CSS.
+ *
+ * 日本語
+ * 小隊の名簿の 1 行: アバター、名前、そして全行で共通の 2 列目に役割（リーダーなら「率いる」）。
+ * メンバーは CSS で描いたレール（縦線）でリーダーにぶら下がる形で表示される。
  */
 function SquadRosterRow({
   name,
@@ -296,6 +327,12 @@ function SquadRosterRow({
 /**
  * The Agents page's Squads view: list, create, edit, retire. A squad is
  * addressed by `@name` in a chat, which wakes its leader (session-multi-agent design §11.5).
+ *
+ * 日本語
+ * Agents ページの小隊ビュー: 一覧・作成・編集・引退。小隊はチャットで `@name` と呼ばれ、
+ * それによりリーダーが起動する（session-multi-agent 設計書 §11.5）。
+ * 【補足】引退済み（retiredAt あり）の小隊は表示しない。leaderIssue がある小隊は無効化表示になり、
+ * メンションボタンも押せない。引退は window.confirm で確認してから onRetire を呼ぶ。
  */
 export function SquadsSection({
   squads,
@@ -311,6 +348,7 @@ export function SquadsSection({
 }: SquadsSectionProps) {
   const { t } = useI18n();
   // The squad being edited, if any.
+  // 編集中の小隊の ID（あれば）。
   const [editing, setEditing] = useState<string>();
   const visible = squads.filter((squad) => !squad.retiredAt);
   const colorOf = (agentId: string) =>

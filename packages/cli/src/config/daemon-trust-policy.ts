@@ -39,8 +39,9 @@ import { isWorkflowAncestorDirectorySafe } from './workflow-ancestor-directory-s
 const MAX_TRUSTED_FOLDERS_BYTES = 1024 * 1024;
 const MAX_SETTINGS_BYTES = 4 * 1024 * 1024;
 
-// 【補足】エラー種別。'trust_policy_unreadable' は読み取り自体の失敗（権限など）、
+// 【補足】エラー種別。'trust_policy_unreadable' はファイル情報の取得（lstat/stat）の失敗（権限など）、
 // 'trust_policy_invalid' は内容や形式の不正（JSON 不正、シンボリックリンク、サイズ超過など）。
+// readFile() 自体の失敗（ENOENT 以外）も、実装上は 'trust_policy_invalid' に分類される。
 export type DaemonTrustPolicyErrorCode =
   | 'trust_policy_invalid'
   | 'trust_policy_unreadable';
@@ -107,7 +108,8 @@ export function evaluateDaemonWorkflowAncestorTrust(
     return denied();
   }
   // 【補足】スナップショットの規則から判定用オブジェクトを作り直す（ファイルは再読み込みしない）。
-  // `{ ...obj }` はスプレッド構文による浅いコピーで、凍結済み（Object.freeze）の元オブジェクトを変更しないため。
+  // `{ ...obj }` はスプレッド構文による浅いコピー。スナップショットの trustedFolders は Object.freeze 済みなので、
+  // 判定用オブジェクト側に変更可能なコピーを渡すため【推測】。
   const folders = new LoadedTrustedFolders(
     { path: getTrustedFoldersPath(), config: { ...snapshot.trustedFolders } },
     [],

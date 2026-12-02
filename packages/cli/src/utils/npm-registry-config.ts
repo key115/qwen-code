@@ -49,7 +49,8 @@ function expandEnv(value: string): string {
 }
 
 // 【補足】.npmrc を読み、key=value を Map にして返す。ファイルが無ければ空の Map。
-// `[section]` 以降の行は無視する（npm はトップレベルのキーしか使わない）。読み込み失敗時のエラーには
+// `;` `#` で始まるコメント行と、最初の `[section]` 以降の行は無視する（ここで必要なのはトップレベルのキーだけ【推測】）。
+// 読み込み失敗時（ENOENT 以外）のエラーには
 // パスや内容を含めない。
 function readNpmrc(filename: string): Map<string, string> {
   let content: string;

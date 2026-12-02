@@ -10,7 +10,23 @@
 // require resolver BEFORE any other core export evaluates. No-op outside
 // Bun-compile mode. Kept here (not in packages/cli/index.ts) so esbuild's
 // SEA bundle doesn't have to resolve a cross-package deep import path.
+//
+// 日本語
+// 副作用目的の import（side-effect import）: Bun でコンパイルされた単一バイナリとして
+// 動いている場合、埋め込まれたネイティブモジュール（sharp, node-pty）を一時ディレクトリへ
+// 展開し、他の core の export が評価される「前に」require の解決処理を差し替える。
+// Bun コンパイルモード以外では何もしない。packages/cli/index.ts ではなくここに置くのは、
+// esbuild の SEA（Single Executable Application）バンドルがパッケージをまたぐ深い
+// import パスを解決しなくて済むようにするため。
 import './src/bootstrap/bunNativesBootstrap.js';
+
+// 【補足】このファイルの役割: `@qwen-code/core` パッケージのメイン公開窓口（facade）。
+// package.json の exports "." がこのファイル（ビルド後は dist/index.js）を指す。
+// 中身の大半は src/index.js の全再エクスポートで、そこに含まれない個別シンボルを
+// 追加で名前付き再エクスポートしている。packages/harness/cli など利用側はここ経由で
+// core の API を使う。ESM の `export * from` は Java でいえば「別パッケージの public
+// クラスをまとめて公開し直す」イメージで、`export type` は型情報のみ（実行時には消える）。
+// 他の公開窓口として sessions.ts / plugin-management.ts / process-guard.ts がある。
 
 export * from './src/index.js';
 export { isContextAttachmentMessage } from './src/attachments/context-messages.js';
@@ -20,6 +36,9 @@ export { DEFAULT_TRUNCATE_TOOL_OUTPUT_THRESHOLD } from './src/config/config.js';
 // NOTE: sessionTitleUtils is already exported via `export * from './src/index.js'`
 // which includes `export * from './services/sessionTitleUtils.js'`.
 // Do not add explicit re-exports here to avoid duplicate-export errors.
+// 注意: sessionTitleUtils は `export * from './src/index.js'` 経由ですでに公開されている
+// （src/index.js に `export * from './services/sessionTitleUtils.js'` が含まれる）。
+// 重複 export エラーを避けるため、ここで明示的に再エクスポートしないこと。
 
 export {
   getToolUseDisplayMetadata,

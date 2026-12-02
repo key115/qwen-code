@@ -6,12 +6,12 @@
 
 // Traduccions en català per al CLI de Qwen Code per Jordi Mas i Hernàndez <jmas@softcatala.org>
 // （訳）Qwen Code CLI のカタロニア語訳（翻訳者: Jordi Mas i Hernàndez）
-//
+
 // 【補足】このファイルの役割: CLI の UI 文言のカタロニア語辞書（TranslationDict）。
 // キーは英語の原文、値はカタロニア語訳。`{{name}}` はプレースホルダーで、
 // packages/cli/src/i18n/index.ts の t(key, params) が interpolate() で実引数に置き換える。
 // 読み込みは同ファイルの loadTranslationsAsync() が担い、~/.qwen/locales/ca.js（ユーザー上書き）→
-// ビルド済み dist/locales/ca.js → バンドル内の ./locales/ca.js の順に動的 import() で探す。
+// ビルド済み dist/locales/ca.js → index.ts からの相対パス ./locales/ca.js の順に動的 import() で探す。
 // 言語コード 'ca' は packages/cli/src/i18n/languages.ts の SUPPORTED_LANGUAGES に登録されている。
 // キーが無い場合は t() が英語のキーをそのまま返す（英語フォールバック）。
 // 英語へのフォールバックを禁止するキーは packages/cli/src/i18n/mustTranslateKeys.ts に列挙され、
@@ -2276,9 +2276,10 @@ export default {
   //
   // 日本語
   // reload-plugins コマンド
-  '{{count}} extension': '{{count}} extension',
   // 【補足】単数形・複数形を別キーで持つ。packages/cli/src/ui/commands/reload-plugins-command.ts の
-  // summaryCountTerm() が件数に応じてどちらのキーを t() に渡すか選ぶ。このセクションの値は英語のまま（未翻訳）。
+  // summaryCountTerm() が件数に応じてどちらのキーを t() に渡すか選ぶ。
+  // このセクションの値の大半は英語のまま（未翻訳）で、末尾のセッション記録エラーの文言だけ訳されている。
+  '{{count}} extension': '{{count}} extension',
   '{{count}} extensions': '{{count}} extensions',
   '{{count}} command': '{{count}} command',
   '{{count}} commands': '{{count}} commands',
@@ -2485,9 +2486,9 @@ export default {
   // 【補足】packages/cli/src/i18n/index.ts の localizeToolDisplayName() が
   // `toolDisplayName.<英語のツール表示名>` というキーで引く。接頭辞を付けるのは、同じ綴りの
   // 一般的な UI 文言（例: 単独の "Shell"）と衝突させないため。訳が無ければ英語名のまま表示される。
-  'toolDisplayName.Edit': 'Edita',
   // 【補足】キーの後半はツールの英語表示名そのもの（例: WriteFile）。ツール側の表示名が変わると
   // このキーも一致しなくなり、英語名にフォールバックする。
+  'toolDisplayName.Edit': 'Edita',
   'toolDisplayName.WriteFile': 'Escriu fitxer',
   'toolDisplayName.ReadFile': 'Llegeix fitxer',
   'toolDisplayName.Grep': 'Grep',

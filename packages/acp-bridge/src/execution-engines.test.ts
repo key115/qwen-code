@@ -4016,6 +4016,8 @@ describe('paired quarantine recovery', () => {
     }
   });
 
+  // 【補足】期限前に排出が終わって（セッションが無くなって）終了処理が始まった場合も、その時点から
+  // 消滅確認（15 秒）を開始し、終了しなければ channel_exit_unverified でエンジンを閉じたままにすることを検証する。
   it('starts the exit check when an early-drained channel starts terminating', async () => {
     vi.useFakeTimers();
     const managed = engineChannel('managed', {
@@ -4050,6 +4052,7 @@ describe('paired quarantine recovery', () => {
         p.bridge.spawnOrAttach({ workspaceCwd: WS_A }),
       ).rejects.toThrow('invalid');
       // The idle session is closed and the empty channel's reap begins.
+      // アイドルのセッションは閉じられ、空になったチャネルの回収（reap）が始まる。
       await flushWithoutTime();
       expect(kill).toHaveBeenCalledTimes(1);
 
@@ -4066,6 +4069,8 @@ describe('paired quarantine recovery', () => {
     }
   });
 
+  // 【補足】受け付け時点では隔離前だったフォーク（launchSessionForkAgent）も、プロンプトキューで待っている間に
+  // 隔離が始まれば、子へ送る直前の再確認で拒否されることを検証する（受け付け時の判定だけでは不十分なため）。
   it('refuses a fork whose queue wait outlasts the start of a quarantine', async () => {
     vi.useFakeTimers();
     const abandoned = deferred<NewSessionResponse>();
@@ -4092,6 +4097,9 @@ describe('paired quarantine recovery', () => {
     ]);
     // Admitted just before the abandoned creation's grace runs out; the
     // quarantine starts before the fork leaves the prompt queue.
+    //
+    // 日本語
+    // 放棄された作成の猶予が切れる直前に受け付けられる。フォークがプロンプトキューを出る前に隔離が始まる。
     const fork = p.bridge
       .launchSessionForkAgent(session.sessionId, 'fork')
       .catch((error: unknown) => error);
@@ -4104,6 +4112,8 @@ describe('paired quarantine recovery', () => {
     ).not.toContain(SERVE_CONTROL_EXT_METHODS.sessionForkAgent);
   });
 
+  // 【補足】選択時点ではエンジンが開いていた作成も、チャネル待ち（telemetry の 'channel.wait' スパンを
+  // 意図的に止めて再現）の間に隔離が始まれば、session/new を送る前に拒否されることを検証する。
   it('refuses a creation whose channel wait outlasts the start of a quarantine', async () => {
     vi.useFakeTimers();
     const abandoned = deferred<NewSessionResponse>();
@@ -4141,6 +4151,7 @@ describe('paired quarantine recovery', () => {
     ]);
     // Selection checks the engine, then the creation waits for its channel
     // while the abandoned creation's grace runs out.
+    // 選択がエンジンを確認した後、作成がチャネルを待っている間に、放棄された作成の猶予が切れる。
     const release = deferred<void>();
     channelWait = release.promise;
     const creation = p.bridge
@@ -4156,6 +4167,7 @@ describe('paired quarantine recovery', () => {
     expect(managed.agent.newSessionCalls).toHaveLength(2);
   });
 
+  // 【補足】子が自発的に始めたゴール（goal）ターンが走っている間はセッションを閉じず、ターン終了後にチャネルが終了することを検証する。
   it('keeps a session while its goal turn runs', async () => {
     const managed = engineChannel('managed', {
       newSessionImpl: (_request, agent) => ({
@@ -4188,6 +4200,7 @@ describe('paired quarantine recovery', () => {
     await vi.waitFor(() => expect(managed.killed).toBe(true));
   });
 
+  // 【補足】復元応答で hasRunningBackgroundTasks:true と報告されたセッションは、隔離の排出で閉じられず残ることを検証する。
   it('keeps a restored session while it reports running background tasks', async () => {
     const managed = engineChannel('managed', {
       newSessionImpl: () => ({ sessionId: '', ...receipt('managed') }),
@@ -4206,11 +4219,16 @@ describe('paired quarantine recovery', () => {
     await settleRealTime();
     // Nothing would ever settle it but the deadline, which is the point: a
     // running task is not interrupted by the drain.
+    //
+    // 日本語
+    // これを決着させるものは期限以外に無いが、それが狙い: 実行中のタスクは排出によって中断されない。
     expect(p.bridge.getSessionSummary('restored')).toBeDefined();
     expect(managed.agent.extMethodCalls).toEqual([]);
     expect(managed.killed).toBe(false);
   });
 
+  // 【補足】隔離前に開始した作成が隔離中に完了した場合、そのセッションは呼び出し元に返されるが、
+  // 何も実行していないので直ちに排出（閉じられ）、チャネルが終了することを検証する。
   it('drains a session whose creation lands during the quarantine', async () => {
     const created = deferred<NewSessionResponse>();
     const managed = engineChannel('managed', {
@@ -4235,6 +4253,8 @@ describe('paired quarantine recovery', () => {
     expect(p.bridge.sessionCount).toBe(0);
   });
 
+  // 【補足】ワークツリーのリセット待ち（setSessionResetPending）のセッションは、別の処理（移譲）がワークツリーを
+  // 所有しているため排出しないこと、待ちが解除（clearSessionResetPending）されたら排出することを検証する。
   it('drains a session once its worktree reset barrier is cleared', async () => {
     const managed = engineChannel('managed', {
       newSessionImpl: (_request, agent) => ({
@@ -4252,6 +4272,7 @@ describe('paired quarantine recovery', () => {
       p.bridge.spawnOrAttach({ workspaceCwd: WS_A }),
     ).rejects.toThrow('invalid');
     // A transfer owns the session's worktree, so the drain leaves it alone.
+    // 移譲（transfer）処理がセッションのワークツリーを所有しているので、排出はそれに手を出さない。
     expect(p.bridge.getSessionSummary(session.sessionId)).toBeDefined();
     expect(managed.killed).toBe(false);
 
@@ -4260,6 +4281,7 @@ describe('paired quarantine recovery', () => {
     expect(p.bridge.sessionCount).toBe(0);
   });
 
+  // 【補足】隔離中に完了した復元（load）も、呼び出し元には成功を返しつつ、直ちに排出されてチャネルが終了することを検証する。
   it('drains a session whose restore lands during the quarantine', async () => {
     const loaded = deferred<ReturnType<typeof receipt>>();
     const managed = engineChannel('managed', {
@@ -4285,6 +4307,8 @@ describe('paired quarantine recovery', () => {
     expect(p.bridge.sessionCount).toBe(0);
   });
 
+  // 【補足】従来の単一ファクトリ構成では、後始末失敗で新規作成は拒否するが、ペア構成のような排出・期限・終了は行わず、
+  // 既存セッションはプロンプトを送り続けられることを検証する（quarantineDrainTimeoutMs は検証されるだけで使われない）。
   it('keeps single-factory quarantine without a drain deadline', async () => {
     vi.useFakeTimers();
     const late = deferred<NewSessionResponse>();
@@ -4294,6 +4318,7 @@ describe('paired quarantine recovery', () => {
           ? late.promise
           : { sessionId: `legacy-${agent.newSessionCalls.length}` },
       // The late session's cleanup is refused, which requires retirement.
+      // 遅れて届いたセッションの後始末は拒否されるので、（本来なら）チャネルの退役が必要になる。
       extMethodImpl: (method, params) => ({
         closed:
           method === SERVE_CONTROL_EXT_METHODS.sessionClose &&
@@ -4320,6 +4345,7 @@ describe('paired quarantine recovery', () => {
       bridge.spawnOrAttach({ workspaceCwd: WS_A }),
     ).rejects.toMatchObject({ reason: 'new_session_cleanup_failed' });
     // Existing sessions keep prompting and are neither closed nor terminated.
+    // 既存のセッションはプロンプトを送り続けられ、閉じられることも終了させられることもない。
     await expect(
       bridge.sendPrompt(idle.sessionId, prompt(idle.sessionId, 'still here')),
     ).resolves.toMatchObject({ stopReason: 'end_turn' });
@@ -4329,6 +4355,7 @@ describe('paired quarantine recovery', () => {
     expect(channel.agent.cancelCalls).toHaveLength(0);
   });
 
+  // 【補足】quarantineDrainTimeoutMs の不正値（0・負数・小数・setTimeout の上限 2^31 以上・NaN）は構築時に例外になること。
   it('rejects an invalid drain deadline', () => {
     for (const quarantineDrainTimeoutMs of [0, -1, 1.5, 2 ** 31, NaN]) {
       expect(() => paired({ quarantineDrainTimeoutMs })).toThrow(
@@ -4338,7 +4365,9 @@ describe('paired quarantine recovery', () => {
   });
 });
 
+// 【補足】両エンジンに対して行う操作（子プロセスのリソース計測、事前起動とキープアライブ、ユーザー言語の配信）を検証する describe。
 describe('paired per-engine operations', () => {
+  // 【補足】子が報告するヒープ統計のダミー値を作る（peak から各値を機械的に導出）。
   const heap = (peak: number, names: string[]) => ({
     peakOldGenerationBytes: peak,
     peakLiveSetBytes: peak / 2,
@@ -4347,6 +4376,8 @@ describe('paired per-engine operations', () => {
     majorGcMs: peak / 10,
     unclassifiedSpaceNames: names,
   });
+  // 【補足】workspaceResource（リソース計測）の拡張メソッドに report() の結果を返す偽チャネルを作る。
+  // bothEngines は managed → legacy の順に 1 セッションずつ作り、両エンジンのチャネルを起動しておくヘルパー。
   const reporting = (
     engine: BridgeExecutionEngine,
     report: () => Record<string, unknown> | Promise<Record<string, unknown>>,
@@ -4367,6 +4398,8 @@ describe('paired per-engine operations', () => {
     return { managed, legacy };
   }
 
+  // 【補足】子プロセスのリソーススナップショットが両エンジンの値を合算すること（RSS は和、CPU は和だが 100% で頭打ち、
+  // ヒープはピークの大きい方を採用し、未分類領域名は和集合）を検証する。
   it('combines the readings of both engines in the child resource snapshot', async () => {
     const legacyReport = {
       rssBytes: 100,
@@ -4389,6 +4422,7 @@ describe('paired per-engine operations', () => {
     expect(p.bridge.getChildResourceSnapshot!()).toMatchObject({
       rssBytes: 150,
       // Each child's share of the machine adds up, within the machine.
+      // 各子のマシン使用率は合算されるが、マシン全体（100%）を超えない。
       cpuPercent: 100,
       children: 2,
       heapReported: 1,
@@ -4419,6 +4453,7 @@ describe('paired per-engine operations', () => {
     ).toHaveLength(2);
   });
 
+  // 【補足】一方の計測が失敗して古い値を使い続けている場合、合算値の古さ（ageMs）は最も古い子の値に合わせることを検証する。
   it('ages the combined reading by its oldest child', async () => {
     vi.useFakeTimers();
     let managedFails = false;
@@ -4434,6 +4469,7 @@ describe('paired per-engine operations', () => {
     await p.bridge.refreshChildResource!();
     await vi.advanceTimersByTimeAsync(10_000);
     // Only Legacy refreshes; Managed keeps its reading from 10 s earlier.
+    // 更新されるのは Legacy だけで、Managed は 10 秒前の計測値のまま。
     managedFails = true;
     await p.bridge.refreshChildResource!();
     expect(p.bridge.getChildResourceSnapshot!()).toMatchObject({
@@ -4443,6 +4479,7 @@ describe('paired per-engine operations', () => {
     });
   });
 
+  // 【補足】一方の子が応答しない（wedged）間も、もう一方の計測は続けられ、応答待ちの子へは計測要求を重ねて送らないことを検証する。
   it('keeps sampling one engine while the other child is wedged', async () => {
     const wedged = deferred<Record<string, unknown>>();
     const p = paired(
@@ -4478,6 +4515,7 @@ describe('paired per-engine operations', () => {
     await first;
   });
 
+  // 【補足】リソース計測の要求は「活動」とみなされず、空の managed チャネルのアイドル期限を延長しないことを検証する。
   it('does not keep an idle Managed channel alive by sampling it', async () => {
     vi.useFakeTimers();
     const p = paired(
@@ -4500,6 +4538,8 @@ describe('paired per-engine operations', () => {
     expect(p.legacy.killed).toBe(false);
   });
 
+  // 【補足】preheat とそのキープアライブ（keepAliveMs）は legacy にだけ適用され、managed は通常のアイドルタイムアウトに
+  // 従うこと、managed の作業が legacy のキープアライブを延長しないことを検証する。
   it('keeps preheat and keepalive on Legacy while Managed follows its idle timeout', async () => {
     vi.useFakeTimers();
     const p = paired({ channelIdleTimeoutMs: 100 });
@@ -4512,6 +4552,7 @@ describe('paired per-engine operations', () => {
     expect(p.managed.killed).toBe(true);
     expect(p.legacy.killed).toBe(false);
     // Managed work does not stretch the Legacy keepalive either.
+    // Managed の作業も、Legacy のキープアライブを延ばさない。
     const second = engineChannel('managed');
     p.managedFactory.mockResolvedValue(second.channel);
     await p.bridge.spawnOrAttach({ workspaceCwd: WS_A });
@@ -4520,7 +4561,11 @@ describe('paired per-engine operations', () => {
     expect(second.killed).toBe(false);
   });
 
+  // 【補足】ユーザー言語（UI/出力言語）の変更 setUserLanguage を両エンジンへ配信する仕組みの検証。
+  // まだ起動していない（cold）エンジンには変更を記憶しておき、そのエンジンで最初のセッションを作る前に再送する。
   describe('user language', () => {
+    // 【補足】answering: 呼ばれた操作を log 配列に `<engine>:<操作>` 形式で記録し、userLanguage には answer() を返す偽チャネル。
+    // refreshed(n): 「n セッションを更新、失敗 0」の応答を作る。
     const answering = (
       engine: BridgeExecutionEngine,
       log: string[],
@@ -4556,6 +4601,7 @@ describe('paired per-engine operations', () => {
       });
     const request = { language: 'zh', syncOutputLanguage: true };
 
+    // 【補足】言語変更が両エンジンへ送られ、更新セッション数が合算されること。
     it('reaches both engines and adds up their counts', async () => {
       const log: string[] = [];
       const p = paired(
@@ -4577,6 +4623,7 @@ describe('paired per-engine operations', () => {
       );
     });
 
+    // 【補足】一方のエンジンが失敗したら failed に 1 加えて部分成功として返し、全エンジンが失敗したときだけ reject すること。
     it('counts a failing engine as one failure and rejects only when every engine fails', async () => {
       const log: string[] = [];
       let legacyFails = false;
@@ -4605,6 +4652,9 @@ describe('paired per-engine operations', () => {
     it.each([undefined, 'workspace'] as const)(
       'sends the remembered language and scope (%s) before the first Managed session',
       async (scope) => {
+        // 【補足】どのチャネルも無いときの言語変更は SessionNotFoundError になるが記憶はされ、preheat 後の変更は
+        // 稼働中の legacy に送られ、managed には最初のセッション作成の前に 1 回だけ（scope 付きで）送られることを検証する。
+        // その後の変更は、変更時点で生きていたチャネルには二重送信されない。
         const log: string[] = [];
         const managedLanguage = vi.fn(refreshed(0));
         const languageRequest = scope
@@ -4634,6 +4684,7 @@ describe('paired per-engine operations', () => {
           languageRequest,
         );
         // A channel that was live for the change is not sent it twice.
+        // 変更時に生きていたチャネルには、その変更を二度送らない。
         await p.bridge.setUserLanguage({
           language: 'en',
           syncOutputLanguage: false,
@@ -4650,6 +4701,8 @@ describe('paired per-engine operations', () => {
     it.each([false, true])(
       'keeps a cold workspace locale across user updates with output sync %s',
       async (syncOutputLanguage) => {
+        // 【補足】ワークスペース単位（scope: 'workspace'）で記憶した言語は、その後のユーザー単位の変更（en, ru）より優先され、
+        // managed の復元前に最後に送られるのはワークスペースの 'zh' であること、出力言語の同期指定は保持されることを検証する。
         const log: string[] = [];
         const managedLanguage = vi.fn(refreshed(0));
         const p = paired(
@@ -4687,6 +4740,7 @@ describe('paired per-engine operations', () => {
       },
     );
 
+    // 【補足】ワークスペース単位の上書きが無ければ、cold 中の最後のユーザー言語（'ru'）だけが 1 回再送されること。
     it('replays the latest cold user locale when no workspace override exists', async () => {
       const managedLanguage = vi.fn(refreshed(0));
       const p = paired(
@@ -4709,6 +4763,8 @@ describe('paired per-engine operations', () => {
       });
     });
 
+    // 【補足】記憶した言語は managed の復元（load）より先に送られ、その応答が遅くても復元のタイムアウト
+    // （sessionRestoreTimeoutMs）の計測は言語送信の完了後から始まる（言語の待ち時間が復元の期限を食わない）ことを検証する。
     it('sends the remembered language before a Managed restore and its deadline', async () => {
       vi.useFakeTimers();
       const log: string[] = [];
@@ -4742,6 +4798,7 @@ describe('paired per-engine operations', () => {
       expect(log).toEqual(['managed:userLanguage:zh']);
       language.resolve({});
       // The slow language answer does not eat into the restore deadline.
+      // 言語の応答が遅くても、復元の期限は削られない。
       await vi.advanceTimersByTimeAsync(200);
       await expect(restore).resolves.toMatchObject({ sessionId: 'persisted' });
       expect(log).toEqual([
@@ -4750,6 +4807,7 @@ describe('paired per-engine operations', () => {
       ]);
     });
 
+    // 【補足】記憶した言語の再送が失敗しても、managed のセッション作成はブロックされずに成功すること。
     it('does not block a Managed session when the remembered language fails', async () => {
       const log: string[] = [];
       const p = paired(
@@ -4773,7 +4831,10 @@ describe('paired per-engine operations', () => {
   });
 });
 
+// 【補足】ワークスペース単位の変更（スキル再読み込み、設定・権限ルールの変更など）を、セッションの所有エンジンへ
+// 振り分けたり両エンジンへ伝播したりする処理と、伝播の確認応答（acknowledgement）が欠けた場合の隔離を検証する describe。
 describe('workspace change propagation', () => {
+  // 【補足】ランタイムが起動していない（cold）ときのスキル再読み込みは、子を起動せずに件数 0 を返すこと。
   it('returns zero skill refresh counts without starting a cold runtime', async () => {
     const p = paired();
 
@@ -4793,6 +4854,8 @@ describe('workspace change propagation', () => {
     expect(p.managedFactory).not.toHaveBeenCalled();
   });
 
+  // 【補足】セッションを指定したスキル再読み込みで、閉じている途中のセッションは失敗（sessionsFailed）として除外し、
+  // 残りの正常なセッションは重複を除いて所有エンジンへ 1 回のバッチ要求でまとめて送ることを検証する。
   it('excludes closing skill sessions while batching healthy selections on their owner', async () => {
     const closeStarted = deferred<void>();
     const closeReply = deferred<Record<string, unknown>>();
@@ -4860,6 +4923,8 @@ describe('workspace change propagation', () => {
     }
   });
 
+  // 【補足】指定セッションのスキル再読み込みは、それぞれの所有チャネルにだけ該当 ID を送り、指定されなかった
+  // セッションには送らず、各エンジンの件数を合算して返すことを検証する。
   it('routes selected skill refreshes only to their owner channels and merges counts', async () => {
     const refresh = (method: string, params: Record<string, unknown>) =>
       method === SERVE_CONTROL_EXT_METHODS.workspaceSkillsRefresh
@@ -4918,6 +4983,8 @@ describe('workspace change propagation', () => {
     ).not.toContain(omittedManaged.sessionId);
   });
 
+  // 【補足】空の指定は件数 0、存在しない ID を含む指定は SessionNotFoundError、形式が不正な指定は RequestError となり、
+  // いずれの場合も子へは何も送らないことを検証する。
   it('does no selected skill work for an empty, malformed, or unknown selection', async () => {
     const p = paired();
     const session = await p.bridge.spawnOrAttach({ workspaceCwd: WS_A });
@@ -4946,6 +5013,7 @@ describe('workspace change propagation', () => {
     expect(p.legacy.agent.newSessionCalls).toEqual([]);
   });
 
+  // 【補足】所有チャネルへの再読み込み要求自体が失敗したら、そのチャネルに送った指定セッション数（2）を失敗として数えること。
   it('counts the selected sessions of a failing skill owner channel', async () => {
     const p = paired(
       {},
@@ -4976,6 +5044,8 @@ describe('workspace change propagation', () => {
     });
   });
 
+  // 【補足】ワークスペース制御の処理（スキル再読み込み）が進行中の間は、ランタイム停止が 'workspace_control_pending' で
+  // ブロックされ、対象セッションを閉じても所有チャネルは終了されない（処理完了まで保持される）ことを検証する。
   it('holds the selected skill owner channel until workspace control completes', async () => {
     const gate = deferred<Record<string, unknown>>();
     const p = paired(
@@ -5012,6 +5082,7 @@ describe('workspace change propagation', () => {
     );
   });
 
+  // 【補足】ランタイム停止中は、スキル再読み込みを WorkspaceDrainingError で拒否し、子へも送らず legacy も起動しないこと。
   it('refuses selected skill refresh while its runtime is stopping', async () => {
     const closeGate = deferred<Record<string, unknown>>();
     const p = restartable(
@@ -5047,6 +5118,12 @@ describe('workspace change propagation', () => {
     }
   });
 
+  // 【補足】以下はワークスペース変更の伝播テスト用ヘルパー:
+  // - acknowledge: workspaceChange に同じ revision で acknowledged:true を返す（変更を適用できた子）
+  // - refuse: workspaceChange をエラーにする（変更を適用できなかった子）
+  // - legacySavingRules: 権限ルール設定（qwen/permissions/setRules）を受け付ける legacy（ワークスペース制御側）
+  // - denyRule: Bash を禁止するワークスペース単位の権限ルール（権限を厳しくする = tightening な変更）
+  // - changes: 子に届いた workspaceChange の kind 一覧を取り出す / collect: イベントストリームを最後まで集める
   const acknowledge = (
     method: string,
     params: Record<string, unknown>,
@@ -5093,6 +5170,8 @@ describe('workspace change propagation', () => {
     return seen;
   };
 
+  // 【補足】権限ルールの変更は、まずワークスペース制御（legacy）で適用し、その後に他の稼働中エンジン（managed）へ
+  // revision 付きの workspaceChange として伝える順序であること、確認応答があればチャネルは普通に使い続けられることを検証する。
   it('delivers a permission change to every other live engine after workspace control', async () => {
     const calls: string[] = [];
     const p = paired(
@@ -5142,6 +5221,8 @@ describe('workspace change propagation', () => {
   it.each(['sessionsFailed', 'configsFailed'] as const)(
     'keeps a channel usable after a partial User skill refresh (%s)',
     async (failure) => {
+      // 【補足】ユーザー設定のスキル再読み込みが一部のセッション/設定で失敗しても、それは「部分適用」エラーではなく
+      // 通常のエラーとして返し、チャネルを隔離しないこと、再試行では新しい revision で再送されることを検証する。
       let failed = true;
       const quarantine = recordQuarantineEvents();
       const p = paired(
@@ -5200,6 +5281,9 @@ describe('workspace change propagation', () => {
     },
   );
 
+  // 【補足】セキュリティ上重要: 権限を厳しくする変更を managed が確認応答しなかった場合、WorkspaceChangePartiallyAppliedError を
+  // 返して managed チャネルを隔離（workspace_change_unacknowledged）し、古い権限のまま走るターンは決着を待たず cancel し、
+  // キュー中のプロンプトも開始しないことを検証する。legacy は引き続き使える。
   it('quarantines an engine that does not acknowledge a permission change and cancels its turn', async () => {
     const running = deferred<void>();
     const quarantine = recordQuarantineEvents();
@@ -5252,6 +5336,7 @@ describe('workspace change propagation', () => {
     ]);
 
     // The running turn is cancelled rather than left to settle.
+    // 実行中のターンは決着を待たずに cancel される。
     await expect(first).resolves.toMatchObject({ stopReason: 'cancelled' });
     expect(p.managed.agent.cancelCalls).toHaveLength(1);
     expect(await queued).toMatchObject({
@@ -5264,6 +5349,7 @@ describe('workspace change propagation', () => {
     ).rejects.toMatchObject({ reason: 'workspace_change_unacknowledged' });
 
     // The settled session is closed, and the queued prompt never started.
+    // 決着したセッションは閉じられ、キュー中のプロンプトは一度も開始されなかった。
     const seen = await events;
     expect(seen).toContainEqual(
       expect.objectContaining({
@@ -5287,6 +5373,8 @@ describe('workspace change propagation', () => {
     ).resolves.toMatchObject({ sessionId: 'legacy-2' });
   });
 
+  // 【補足】フェンス（変更を取りこぼしたエンジンへの遮断）された後も cancel を無視して走り続けるターンには、
+  // 権限要求をすべて 'cancelled' で拒否し、ターン途中のメッセージも渡さない（キューの取り出しを空で返す）ことを検証する。
   it('refuses a fenced turn that ignores its cancel any permission or mid-turn input', async () => {
     const running = deferred<void>();
     const p = paired(
@@ -5299,6 +5387,7 @@ describe('workspace change propagation', () => {
           return { stopReason: 'end_turn' };
         },
         // This engine ignores the cancel and keeps its turn running.
+        // このエンジンは cancel を無視してターンを走らせ続ける。
         cancelImpl: () => undefined,
       }),
     );
@@ -5337,6 +5426,8 @@ describe('workspace change propagation', () => {
     }
   });
 
+  // 【補足】フェンスされたセッションで子が自発的に始めたゴールターンは、「中断（interrupted）」理由付きで cancel されること、
+  // フェンスされていない legacy のゴールターンは cancel されないことを検証する。
   it('cancels a Goal turn the child starts on a fenced session', async () => {
     const answer = deferred<Record<string, unknown>>();
     const p = paired(
@@ -5353,6 +5444,7 @@ describe('workspace change propagation', () => {
     p.choose('legacy');
     const legacy = await p.bridge.spawnOrAttach({ workspaceCwd: WS_A });
     // Answering a side question, so not settled and kept by the drain.
+    // サイド質問に回答中なので決着しておらず、排出（drain）でも残される。
     const side = p.bridge.generateSessionBtw(managed.sessionId, 'first');
     await expect(
       p.bridge.invokeWorkspaceCommand('qwen/permissions/setRules', denyRule),
@@ -5375,6 +5467,10 @@ describe('workspace change propagation', () => {
           // A fence-triggered cancel is an interruption, not user intent: the
           // child must not stamp the turn as user-cancelled, or the stopped
           // turn is durably excluded from recovery.
+          //
+          // 日本語
+          // フェンスによる cancel はユーザーの意思ではなく中断である: 子がそのターンを「ユーザーが cancel した」と
+          // 記録してはならない。そうすると止められたターンが恒久的に復旧（recovery）の対象外になってしまう。
           _meta: { [PROMPT_CANCEL_REASON_META_KEY]: 'interrupted' },
         },
       ]),
@@ -5395,6 +5491,9 @@ describe('workspace change propagation', () => {
   ] as const)(
     '%s the report of an earlier background job when the missed change %s',
     async (verdict, _change, method, params) => {
+      // 【補足】変更を取りこぼしたエンジンで、以前から動いていたバックグラウンドジョブの完了報告ターンを、
+      // 取りこぼした変更が権限を厳しくするものなら拒否し（古い権限でモデルのターンを走らせないため）、
+      // そうでない変更（スキル再読み込み）なら受け付けることを検証する。
       const p = paired(
         {},
         legacySavingRules(),
@@ -5414,6 +5513,7 @@ describe('workspace change propagation', () => {
         { promptId: 'user-1' },
       );
       // The turn left a background shell running.
+      // ターンはバックグラウンドのシェルを実行したまま終わった。
       await reportActiveWork(p.managed, 1, [
         {
           sessionId,
@@ -5427,6 +5527,9 @@ describe('workspace change propagation', () => {
 
       // A quarantine admits the report of work already under way, but no
       // model turn runs under the permissions the engine missed.
+      //
+      // 日本語
+      // 隔離はすでに進行中の作業の報告を受け付けるが、エンジンが取りこぼした権限のもとでモデルのターンは一切走らせない。
       await expect(
         p.managed.agentConnection.extMethod('_qwencode/start_turn', {
           sessionId,
@@ -5452,6 +5555,8 @@ describe('workspace change propagation', () => {
   ] as const)(
     '%s a session restored after its engine missed a change that %s',
     async (verdict, _change, method, params) => {
+      // 【補足】変更の後に復元が完了した（変更を取りこぼした）セッションについて、取りこぼした変更が権限の厳格化なら
+      // フェンス（ゴールターンを cancel）し、そうでなければフェンスしないことを検証する。
       const loaded = deferred<Record<string, unknown>>();
       const p = paired(
         {},
@@ -5475,6 +5580,7 @@ describe('workspace change propagation', () => {
 
       // The restore lands after the change and reports a running job, so the
       // drain keeps the session.
+      // 復元は変更の後に完了し、実行中のジョブを報告するので、排出（drain）はそのセッションを残す。
       loaded.resolve({
         _meta: { ...receipt('managed')._meta, hasRunningBackgroundTasks: true },
       });
@@ -5498,6 +5604,7 @@ describe('workspace change propagation', () => {
       });
 
       // A Goal turn the child starts there is cancelled only under the fence.
+      // 子がそこで始めたゴールターンは、フェンス下にある場合だけ cancel される。
       await p.managed.agentConnection.extNotification('_qwencode/start_turn', {
         sessionId: 'persisted',
         source: 'goal',

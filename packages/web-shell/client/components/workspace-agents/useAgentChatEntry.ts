@@ -1,3 +1,12 @@
+// 【補足】このファイルの役割: チャット入力欄（ChatEditor）からエージェント／小隊への @メンションを扱う
+// カスタムフック useAgentChatEntry と、その補助の純粋関数群。主な責務は 2 つ:
+// 1. @ ピッカー（WebShellAtProvider）への候補供給: ワークスペースのエージェント名簿と小隊を
+//    ./threads-api.ts で取得し、短時間（ROSTER_TTL_MS）キャッシュして候補一覧に変換する。
+// 2. 送信の振り分け: メッセージ中の @トークンが既知のエージェント／小隊を指していれば、通常の
+//    メインモデルへの送信ではなく ./session-agents-api.ts の mention() でデーモンに投稿する。
+//    指していなければ通常の onSubmit に流す。
+// 主な呼び出し元: client/App.tsx（useAgentChatEntry と recordedAgentMentionTexts を使用）。
+// メンション解析の規則は core 側の packages/core/src/agents/workspace-agents/mentions.ts と揃えている。
 import { randomUUID } from '../../utils/random-uuid.js';
 import type { DaemonClient } from '@qwen-code/sdk/daemon';
 import {
@@ -25,15 +34,26 @@ import {
   type SessionSquadView,
 } from '@qwen-code/sdk/daemon';
 
+// 【補足】ChatEditor コンポーネントの props から onSubmit の型だけを取り出した別名。
+// 送信関数のシグネチャを ChatEditor と常に一致させるため、手書きせず型から導出している。
 type Submit = ComponentProps<typeof ChatEditor>['onSubmit'];
 
-/** The mention picker reuses one roster read for this long. */
+/** The mention picker reuses one roster read for this long. （メンションピッカーは 1 回読んだ名簿をこの時間だけ再利用する） */
 const ROSTER_TTL_MS = 5_000;
 
 /**
  * The @tokens of a message, lowercased. Same rules as core's parseMentions: no
  * ASCII word character before `@`, so "请@迁移助手" counts and "a@b.dev" does
  * not; a token followed by `/` is a path, not a mention.
+ *
+ * 日本語
+ * メッセージ中の @トークンを小文字化して返す。core の parseMentions と同じ規則: `@` の直前に
+ * ASCII の単語文字が無いこと。そのため「请@迁移助手」はメンションになり、「a@b.dev」はならない。
+ * 直後に `/` が続くトークンはパスであってメンションではない。
+ *
+ * 【補足】正規表現の要点: `(?<![A-Za-z0-9_.])` は否定後読み（直前がその文字でない）、
+ * `\p{L}` / `\p{N}` は Unicode の文字・数字（`u` フラグが必要）で、中国語や日本語の名前も拾える。
+ * 名前は最大 48 文字（先頭 1 文字 + 後続 0〜47 文字）。
  */
 export function mentionTokens(text: string): string[] {
   const pattern = /(?<![A-Za-z0-9_.])@([\p{L}\p{N}][\p{L}\p{N}_-]{0,47})/gu;
@@ -47,6 +67,15 @@ export function mentionTokens(text: string): string[] {
  * next word in scripts without spaces ("@迁移助手看一下"); the longest name the
  * token starts with wins. Same addressability predicate as the picker: an
  * agent the server would skip must not divert the message.
+ *
+ * 日本語
+ * メッセージが宛てているエージェントを、メンション順に返す。空白を使わない文字体系では名前が
+ * 次の語とつながることがある（「@迁移助手看一下」）ので、トークンの先頭に一致する最も長い名前を採用する。
+ * 宛先にできるかの判定はピッカーと同じ: サーバーが無視するエージェントでメッセージの送り先を
+ * 変えてはならない。
+ *
+ * 【補足】判定条件: 有効（enabled）・未引退・トークンが名前で始まる・名前の直後が英数字や `_-` でない・
+ * 直後がラテン文字や数字でない。候補が複数なら名前の長い順にソートして先頭を採用し、重複は除く。
  */
 export function resolveMentionedAgents(
   tokens: readonly string[],
@@ -66,6 +95,8 @@ export function resolveMentionedAgents(
           // Core's `agentForToken` refuses a longer Latin word too: "@maría"
           // is not "mar", "@alice２" is not "alice". A Han or kana
           // continuation is still its own word, so it keeps resolving.
+          // core の `agentForToken` も、より長いラテン文字の語は拒否する: 「@maría」は「mar」ではなく、
+          // 「@alice２」は「alice」ではない。漢字や仮名が続く場合はそれ自体が別の語なので、解決は続く。
           !/^[\p{Script=Latin}\p{Nd}]/u.test(rest)
         );
       })
@@ -75,11 +106,12 @@ export function resolveMentionedAgents(
   return resolved;
 }
 
-/** A 32px "people" mask: squads get an icon in the picker, agents none. */
+/** A 32px "people" mask: squads get an icon in the picker, agents none. （32px の「人々」マスク画像。ピッカーで小隊にはアイコンを付け、エージェントには付けない） */
+// 【補足】data URI に埋め込んだ PNG。iconMode: 'mask' で使われ、形だけを切り抜いてテーマ色で塗る。
 export const SQUAD_PICKER_ICON =
   'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAYAAABzenr0AAAAVklEQVR42u2TMQ4AIAgD+f+ncXXRgKFWTC/pai8CZkKIJvgi1PKdRKlgRgDyU20ETkb1lwD0WqIPU88VdoaCOlsPhlo+S5QJOijU8rAEXeDGrggh3mEAQPbbJbEAqj0AAAAASUVORK5CYII=';
 
-/** Squads that can take a mention: not retired, leader able to run. */
+/** Squads that can take a mention: not retired, leader able to run. （メンションを受けられる小隊: 未引退で、リーダーが実行可能なもの） */
 function engageableSquads(
   squads: readonly SessionSquadView[],
 ): SessionSquadView[] {
@@ -90,6 +122,12 @@ function engageableSquads(
  * The squads a message addresses, by the same token rules as
  * {@link resolveMentionedAgents}. A token that names an agent exactly is the
  * agent's, as on the daemon.
+ *
+ * 日本語
+ * メッセージが宛てている小隊を、{@link resolveMentionedAgents} と同じトークン規則で返す。
+ * エージェント名と完全一致するトークンは、デーモンと同様にエージェント側のものとする。
+ * 【注意: 実装との差異】この関数本体ではエージェント名との完全一致を除外していない。
+ * 除外はデーモン側で行われる（クライアント側ではエージェントと小隊の両方に解決されうる）【推測】。
  */
 export function resolveMentionedSquads(
   tokens: readonly string[],
@@ -113,15 +151,20 @@ export function resolveMentionedSquads(
   return resolved;
 }
 
-/** The chat session an @-mention goes to, and the workspace it lives in. */
+/** The chat session an @-mention goes to, and the workspace it lives in. （@メンションの送り先チャットセッションと、その所属ワークスペース） */
 export interface AgentMentionSession {
   sessionId: string;
-  /** Unset: the hook's own `cwd`. */
+  /** Unset: the hook's own `cwd`. （未設定ならフック自身の `cwd`） */
   workspaceCwd?: string;
   /**
    * Releases a detached session client. The daemon closes an idle session
    * when its last client detaches, so this must run only after the mention
    * posts — the hook calls it in its finally.
+   *
+   * 日本語
+   * 切り離されたセッションクライアントを解放する。デーモンは最後のクライアントが離れると
+   * アイドルなセッションを閉じるので、これはメンションの投稿後にのみ実行しなければならない
+   * （フックは finally で呼ぶ）。
    */
   release?: () => void;
 }

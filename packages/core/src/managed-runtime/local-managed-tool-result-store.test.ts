@@ -24,10 +24,25 @@ import {
 import { LocalToolResultSegmentStore } from './local-managed-tool-result-store.js';
 import type { ToolResultExpectedIdentity } from './managed-tool-result-store.js';
 
+// 【補足】このファイルの役割: local-managed-tool-result-store.ts の LocalToolResultSegmentStore
+// （ツール結果＝主に Shell の stdout/stderr 生バイトのセグメントを、ローカルディスクに耐久保存するストア）の
+// 通常系・異常系テスト。主な検証項目:
+//   - 共通契約フィクスチャ（contracts/managed-tool-result-v1.fixtures.json）の publish/seal/prefix 手順の再生
+//   - マニフェスト + ページ経由の readRange（範囲読み出し）と、ID 不一致・ダイジェスト不一致の拒否
+//   - 所有者スコープ（セッションキー）・リースの検証、シンボリックリンク拒否
+//   - 子プロセスを SIGKILL してのクラッシュ復旧（local-managed-tool-result-store.test-helper.ts を fork）
+//   - 破損・消失したセグメント/seal を「無かったこと」にせず拒否し続けること
+//   - 操作の直列化、close 時の未処理操作の排出、大容量ストリームでのメモリ使用量
+// ディスク障害注入のテストは local-managed-tool-result-store.fault.test.ts にある。
+
+// 【補足】フィクスチャ JSON 内のバイト列表現。base64 文字列か、「同じバイトを length 個並べる」指定のどちらか
+// （ユニオン型。Java ならインターフェース + 2 実装クラスで表すところを、形の違うオブジェクトの「または」で表す）。
 type Bytes =
   | { readonly base64: string }
   | { readonly fill: { readonly byte: number; readonly length: number } };
 
+// 【補足】フィクスチャの 1 手順: 実行する操作（op）、要求、期待される結果（ok / refused）。
+// segmentSequences は手順列の集合、manifest / pages / stdout は readRange テスト用のデータ。
 interface Step {
   readonly op: 'publish' | 'seal' | 'prefix';
   readonly request: Record<string, unknown>;
@@ -44,6 +59,8 @@ interface Fixtures {
   readonly stdout: Bytes;
 }
 
+// 【補足】ESM のトップレベル await でフィクスチャを読み込む。import.meta.url はこのモジュール自身の URL で、
+// CommonJS の __dirname に相当する基準として使う（fileURLToPath でファイルパスに変換）。
 const fixtures = JSON.parse(
   await fs.readFile(
     fileURLToPath(
@@ -56,12 +73,16 @@ const fixtures = JSON.parse(
   ),
 ) as Fixtures;
 
+// 【補足】クラッシュ復旧テストで fork する子プロセスのスクリプト。children は起動中の子プロセス集合
+// （afterEach で必ず停止する）、childRequestId は IPC 要求と応答を対応付ける連番。
 const helperPath = fileURLToPath(
   new URL('./local-managed-tool-result-store.test-helper.ts', import.meta.url),
 );
 const children = new Set<ChildProcess>();
 let childRequestId = 0;
 
+// 【補足】ヘルパーを子プロセスとして起動する。TypeScript ソースを直接実行するため `--import tsx` を付け、
+// stdio の 4 番目に 'ipc' を指定して process.send / 'message' イベントによる通信路を開く。
 function startChild(): ChildProcess {
   const child = fork(helperPath, [], {
     execArgv: ['--import', 'tsx'],
@@ -72,6 +93,8 @@ function startChild(): ChildProcess {
   return child;
 }
 
+// 【補足】子プロセスへコマンドを送り、同じ id の応答を待つ（コールバック型の IPC を Promise に包む）。
+// 15 秒で応答が無ければタイムアウト、送信自体が失敗したら reject する。応答受信後はリスナーを外す。
 async function childCommand(
   child: ChildProcess,
   command: Record<string, unknown>,
@@ -103,6 +126,7 @@ async function childCommand(
   });
 }
 
+// 【補足】子プロセスを SIGKILL で強制終了し、'close' イベントまで待つ（既に終了していれば何もしない）。
 async function stopChild(child: ChildProcess): Promise<void> {
   if (child.exitCode !== null || child.signalCode !== null) return;
   const closed = new Promise<void>((resolve) =>
@@ -124,6 +148,8 @@ const opened = new Set<{
   lease: SessionWriterLease;
 }>();
 
+// 【補足】後始末: 子プロセス停止 → 開いたストアを閉じてリース解放 → 一時ディレクトリ削除、の順。
+// ストアやリースが残ると次のテストでロック取得に失敗するため、順序が重要。
 afterEach(async () => {
   await Promise.all([...children].map(stopChild));
   for (const { store, lease } of opened) {
@@ -135,6 +161,8 @@ afterEach(async () => {
   roots.clear();
 });
 
+// 【補足】一時ディレクトリにランタイムを作り、指定セッションの書き込みリースを取得して書き込み可能な
+// ストアを開く。返り値の各要素はテスト内で直接使える（root はシンボリックリンクのテストで利用）。
 async function harness(key = sessionKey) {
   const root = await fs.mkdtemp(
     path.join(os.tmpdir(), 'qwen-tool-result-o1b-'),
@@ -161,6 +189,8 @@ async function harness(key = sessionKey) {
   return item;
 }
 
+// 【補足】フィクスチャのバイト表現を Buffer に変換する。`'base64' in value` は型ガードとして働き、
+// TypeScript がユニオン型のどちらの形かを絞り込む。
 function bytesOf(value: Bytes): Buffer {
   return 'base64' in value
     ? Buffer.from(value.base64, 'base64')
@@ -171,6 +201,9 @@ function digest(bytes: Uint8Array): string {
   return createHash('sha256').update(bytes).digest('hex');
 }
 
+// 【補足】マニフェストから「期待 ID」（テナント・セッション・ターン・呼び出し ID・キャプチャ ID・リビジョン等）
+// を取り出す。readRange はマニフェストの ID がこれと一致しない場合に conflict で拒否する
+// （別のツール呼び出しの結果を誤って読ませないため）。分割代入で必要なフィールドだけ抜き出している。
 function identityOf(manifest: ToolResultManifest): ToolResultExpectedIdentity {
   const {
     tenantId,
@@ -197,6 +230,10 @@ function identityOf(manifest: ToolResultManifest): ToolResultExpectedIdentity {
 }
 
 describe('local managed tool-result segments', () => {
+  // 【補足】共通契約フィクスチャの各手順列を順に実行し、結果が期待値と厳密に一致することを検証する。
+  // 同じフィクスチャは Java 側のサーバー（packages/managed-agent-server の
+  // ManagedToolResultConformanceTest.java）や CLI の serve 系テストでも使われ、実装間の振る舞いを揃えている。
+  // store[step.op] はメソッド名の文字列でメソッドを呼び出す書き方（publish / seal / prefix）。
   it.each(fixtures.segmentSequences)('replays $id', async ({ steps }) => {
     const { store } = await harness();
     for (const step of steps) {
@@ -211,6 +248,15 @@ describe('local managed tool-result segments', () => {
     }
   });
 
+  // 【補足】readRange（マニフェスト → ページ → セグメントを辿った範囲読み出し）の総合テスト。流れ:
+  //   1. stdout を 3/2/4 バイトの 3 セグメントに分けて公開し、seal する。
+  //   2. ページ資源と、途中版（revision 1、1 ページ目のみ、未完了）と最終版の 2 つのマニフェストを公開する。
+  //      isToolResultManifestSuccessor で最終版が途中版の正当な後継であることも確認する。
+  //   3. 正常系: 古い版・最終版のどちらでも、セグメント境界をまたぐ範囲を正しく読める。長さ 0 も可。
+  //   4. 拒否: 途中版の範囲外、16MiB 超の長さ → invalid。期待 ID 不一致、ページの offset ずれ → conflict。
+  //      ページ内のダイジェスト改変 → digest_mismatch。
+  //   5. セグメント本体の改ざん → digest_mismatch とともに破損マーカー（corrupt-00001）が残る。
+  //      セグメントディレクトリの削除 → digest_mismatch。
   it('reads fixed manifest revisions across pages and binary boundaries', async () => {
     const { store, runtimeBaseDir } = await harness();
     const resources = LocalManagedSessionResourceStore.create({
@@ -459,6 +505,10 @@ describe('local managed tool-result segments', () => {
     });
   });
 
+  // 【補足】セグメントではなく 1 個の資源（body.ref）で内容全体を持つマニフェストの readRange を検証する。
+  // 1MiB 全体のダイジェストを逐次（ストリーミングで）検証しつつ、要求範囲（64KiB 境界をまたぐ 20 バイト）
+  // だけを返す。また読み取り専用ハンドルで、読み出し中に close() しても、close は受け付け済みの読み出しが
+  // 完了するまで待ってから終わる（finished が true になっている）ことを確認する。
   it('streams validation for a whole-content ref and keeps only the range', async () => {
     const { store, runtimeBaseDir } = await harness();
     const resources = LocalManagedSessionResourceStore.create({
@@ -524,6 +574,9 @@ describe('local managed tool-result segments', () => {
     });
   });
 
+  // 【補足】ストアを閉じてリースを解放し、新しいリースで開き直しても、同じ公開要求は同一結果を返し（冪等）、
+  // seal もできることを検証する。さらに別テナントで開くと所有者不一致（owner.json と不一致）で拒否され、
+  // 同じディレクトリに 2 つ目の書き込みハンドルを開こうとすると「writer already open」で拒否される。
   it('reopens a sealed stream and enforces owner scope', async () => {
     const item = await harness();
     const request = {
@@ -568,6 +621,9 @@ describe('local managed tool-result segments', () => {
     ).rejects.toThrow(/writer already open/);
   });
 
+  // 【補足】別セッション（session-b）のリースでは書き込み用に開けないこと、および操作のたびにリースの
+  // 有効性が確認されることを検証する。トランスクリプトをライター外から書き換えると、次の publish は
+  // 「session transcript changed」で拒否される（リースを失った書き手が書き続けるのを防ぐ）。
   it('rejects a lease for a different Session and checks it on every operation', async () => {
     const { store, transcriptPath } = await harness();
     const { lease: otherLease } = await harness({
@@ -591,6 +647,14 @@ describe('local managed tool-result segments', () => {
     ).rejects.toThrow(/session transcript changed/i);
   });
 
+  // 【補足】実プロセスを強制終了させてクラッシュ後の復旧を検証する。手順:
+  //   1. 1 個目の子: ステージング途中の残骸（.pending-crashed）を作ったまま SIGKILL。
+  //   2. 2 個目の子: 残骸があっても ordinal 0 を公開できる。続いて ordinal 1 を公開した直後に
+  //      応答を返さず自殺（publishWithoutReply）＝「書けたが ACK が失われた」状態。
+  //   3. 3 個目の子: 同じ ordinal 1 を再送すると、同一内容として ok が返る（冪等）。
+  //   4. 親プロセスで開くと 2 件・未 seal と見える。
+  //   5. 4 個目の子: seal した直後に応答なしで自殺。読み取り専用で開くと 2 件・seal 済みと見える。
+  // 子プロセスの起動を繰り返すためタイムアウトを 60 秒にしている。
   it('recovers staged, unacknowledged published, and unacknowledged sealed states across processes', async () => {
     const root = await fs.mkdtemp(
       path.join(os.tmpdir(), 'qwen-tool-result-process-'),
@@ -692,6 +756,9 @@ describe('local managed tool-result segments', () => {
     await readOnly.close();
   }, 60_000);
 
+  // 【補足】公開済みセグメントの bytes を改ざんした後に同じ要求を再送しても、上書きして「修復」せず
+  // digest_mismatch で拒否し、破損マーカー（corrupt-00000）を残すことを検証する
+  // （一度 ACK したデータを黙って差し替えると、既に読んだ側との整合性が崩れるため）。
   it('rejects corrupted published bytes without replacing an ordinal', async () => {
     const { store } = await harness();
     const request = {
@@ -719,6 +786,8 @@ describe('local managed tool-result segments', () => {
     ).resolves.toBeDefined();
   });
 
+  // 【補足】同じ ordinal に異なる内容を公開しようとすると conflict で拒否され、その候補は quarantine-* に
+  // 隔離される（調査用）こと、元のセグメントは変わらず prefix も正常なままであることを検証する。
   it('keeps a conflicting candidate isolated from the original segment', async () => {
     const { store } = await harness();
     const original = {
@@ -744,6 +813,11 @@ describe('local managed tool-result segments', () => {
     ).toBe('ok');
   });
 
+  // 【補足】ACK 済みのデータが消えた場合に「新規」として作り直さないことを段階的に検証する:
+  //   - セグメントディレクトリだけ消す → 公開済みマーカーで消失を検出し digest_mismatch、破損マーカーを残す。
+  //   - ストリームディレクトリごと消す → ストリームアンカー（published-stream-*）で検出し、prefix も publish も
+  //     拒否。ストリームディレクトリは再作成されない。
+  //   - キャプチャディレクトリごと消す → 同様に拒否され、再作成されない。
   it('does not replace a missing acknowledged segment or stream', async () => {
     const { store } = await harness();
     const request = {
@@ -787,6 +861,9 @@ describe('local managed tool-result segments', () => {
     await expect(fs.stat(capture)).rejects.toMatchObject({ code: 'ENOENT' });
   });
 
+  // 【補足】seal 済みストリームの seal ディレクトリを消しても、seal アンカー（sealed-stream-*）により
+  // 消失が検出され、prefix・seal の再送・追加の publish がすべて digest_mismatch で拒否されることを検証する
+  // （seal を忘れて追記を受け付けると、確定済みの結果が変わってしまうため）。
   it('does not forget an acknowledged seal when its directory is removed', async () => {
     const { store } = await harness();
     const bytes = Buffer.from('original');
@@ -835,6 +912,9 @@ describe('local managed tool-result segments', () => {
     });
   });
 
+  // 【補足】3 件公開後に末尾（ordinal 2）のディレクトリが消えた状態で「2 件として seal」しようとすると、
+  // 公開済みマーカーから 3 件目の存在がわかるので conflict で拒否され、seal ディレクトリも作られないことを
+  // 検証する（ACK 済みの末尾を切り捨てた seal を防ぐ）。
   it('does not seal past an acknowledged tail segment whose directory vanished', async () => {
     const { store } = await harness();
     const request = { captureId: 'capture', streamId: 'stdout' };
@@ -873,6 +953,9 @@ describe('local managed tool-result segments', () => {
     ).rejects.toMatchObject({ code: 'ENOENT' });
   });
 
+  // 【補足】publish は呼び出し時点でバイト列をコピーするので、呼び出し直後に呼び出し元が Buffer を書き換えても
+  // （bytes.fill(0x61)）保存内容は 'before' のままであることを検証する。また close() は既にキューに
+  // 積まれた操作（publish・prefix）の完了を待ってから閉じ、閉じた後の publish は「not writable」で拒否される。
   it('copies queued bytes and drains accepted work before close', async () => {
     const { store } = await harness();
     const bytes = Buffer.from('before');
@@ -916,6 +999,8 @@ describe('local managed tool-result segments', () => {
     ).toBe('before');
   });
 
+  // 【補足】1 つの書き込みハンドルに 4 つのツール結果を Promise.all で同時に投げても、内部キューで
+  // 直列化されてすべて成功し、各キャプチャに 1 件ずつ正しく保存されることを検証する。
   it('serializes concurrent tool submissions through one writable handle', async () => {
     const { store } = await harness();
     const requests = Array.from({ length: 4 }, (_, index) => ({
@@ -941,6 +1026,8 @@ describe('local managed tool-result segments', () => {
     }
   });
 
+  // 【補足】書き込みハンドルが開いている間でも、読み取り専用ハンドルは複数同時に開けること（存在しない
+  // キャプチャは 0 件として返る）、別ワークスペースのキーでは所有者不一致で拒否されることを検証する。
   it('allows parallel read-only handles and rejects another workspace owner', async () => {
     const { store, runtimeBaseDir } = await harness();
     const first = await LocalToolResultSegmentStore.openReadOnly({
@@ -968,6 +1055,8 @@ describe('local managed tool-result segments', () => {
     expect(store.root).toContain('managed-tool-result-segments-v1');
   });
 
+  // 【補足】キャプチャディレクトリが外部ディレクトリへのシンボリックリンクに差し替えられている場合、
+  // publish も prefix も「not private」で拒否することを検証する（リンク経由でストア外へ書かせない対策）。
   it('rejects a symlinked namespace parent', async () => {
     const { store, root } = await harness();
     const outside = path.join(root, 'outside');
@@ -986,6 +1075,9 @@ describe('local managed tool-result segments', () => {
     ).rejects.toThrow(/not private/);
   });
 
+  // 【補足】4MiB のチャンクを 25 個（100MiB。環境変数 O1B_STRESS=1 なら 256 個＝1GiB）公開・seal し、
+  // ストアがチャンクをメモリに保持し続けないこと（ArrayBuffer 使用量の増加が 80MiB 未満）を検証する。
+  // O1B_METRICS_PATH が指定されていれば、ピークメモリを JSON で書き出す（性能計測用）。
   it('publishes a 100 MiB or 1 GiB stream without retaining its chunks', async () => {
     const { store } = await harness();
     const count = process.env['O1B_STRESS'] === '1' ? 256 : 25;

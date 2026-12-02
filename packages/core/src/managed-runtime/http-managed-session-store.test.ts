@@ -3535,6 +3535,8 @@ describe('HTTP Managed Session store', () => {
 
   // A committed message body must be the reader-facing record the cold
   // projection will replay: the commit-time fence refuses anything else.
+  // コミットされるメッセージ本文は、コールド・プロジェクション（cold projection）が再生する
+  // 読み手向けレコードそのものでなければならない。コミット時のフェンスはそれ以外を拒否する。
   const MESSAGE_BODY = Buffer.from(
     JSON.stringify({
       uuid: 'rec-message-1',
@@ -3549,6 +3551,9 @@ describe('HTTP Managed Session store', () => {
     'utf8',
   );
 
+  // 【補足】index 番目のユーザーメッセージ（message.committed イベント）を追記するヘルパー。
+  // 第 2 引数のコールバックは、オーソリティが割り当てたシーケンス番号を受け取ってイベントを組み立てる。
+  // parentMessageId で直前のメッセージに連結し、会話の鎖を作る。
   async function appendMessage(
     session: Awaited<ReturnType<typeof openManagedSession>>,
     index: number,
@@ -3589,6 +3594,8 @@ describe('HTTP Managed Session store', () => {
     );
   }
 
+  // 【補足】ツール公開（publication）の受領証検証が、managed-tool-publications のセッション別パスに
+  // ライター資格情報付きの POST で送られること、許可されていないオーナーパスは送信前に拒否することを検証。
   it('verifies committed publication receipts with the scoped Session writer', async () => {
     const server = new FakeManagedSessionStore();
     const request = { executionCallId: 'execution-1', historyRevision: 7 };
@@ -3631,6 +3638,9 @@ describe('HTTP Managed Session store', () => {
     }
   });
 
+  // 【補足】セキュリティ: トークンが平文で流れないよう、ループバック（127.x / localhost / ::1）以外への
+  // http:// は allowInsecureHttp を明示しない限り生成時に拒否することを検証。
+  // 127.example.com のような「127 で始まるだけの外部ホスト」も拒否される点が要注意。
   it('refuses plaintext http on non-loopback hosts without an opt-in', () => {
     const options = {
       sessionKey: SESSION_KEY,
@@ -3669,6 +3679,9 @@ describe('HTTP Managed Session store', () => {
     ).not.toThrow();
   });
 
+  // 【補足】ライフサイクル操作（削除・クローズ等）の認可は、setLifecycleAuthority() で設定した
+  // 操作 ID とクレーム世代をヘッダーに載せて lifecycle:authorize へ送り、解除後は通常の execution:authorize に
+  // 戻ることを検証。どの場合もライター ID・世代の束縛は維持される。
   it('scopes lifecycle authorization to the current claim and preserves writer identity', async () => {
     const server = new FakeManagedSessionStore();
     const observed: Array<{
@@ -3732,6 +3745,10 @@ describe('HTTP Managed Session store', () => {
     }
   });
 
+  // 【補足】後始末（cleanup）の認可は、元のライターのリースが失効していても、封印済みでも、
+  // 更新（renew）せずにそのままの世代で行えることを検証。一方 'delete' のような操作では更新が必要で、
+  // 失効時は更新エラー、封印後は「writer is not active」で拒否される。
+  // vi.useFakeTimers の toFake: ['Date'] は Date だけを偽装し、setTimeout 等は本物のまま使う指定。
   it('authorizes cleanup with the original expired or sealed writer without renewing it', async () => {
     vi.useFakeTimers({ now: 1_790_000_000_000, toFake: ['Date'] });
     const server = new FakeManagedSessionStore();
@@ -3794,6 +3811,9 @@ describe('HTTP Managed Session store', () => {
     ['previous', false],
     ['same', false],
     ['ordinary', true],
+    // 【補足】送信中の更新が古いクレーム（なし / 前世代 / 同世代）で行われている間にクレームが変わった場合、
+    // 新しいクレームで改めて更新し直す（同じ世代なら合流するだけ）ことを検証。refused=true では
+    // 新クレームでの更新がフェンスされ、その 409 が呼び出し元に届くことも確認する。
   ] as const)(
     'rechecks a changed claim after an in-flight %s renewal (refused=%s)',
     async (previous, refused) => {
@@ -3861,6 +3881,8 @@ describe('HTTP Managed Session store', () => {
     },
   );
 
+  // 【補足】送信中の通常更新がクレーム設定後にフェンスされても、ライフサイクル認可は新しいクレームで
+  // 更新し直してから lifecycle:authorize を送ることを検証。
   it('renews under a newly set claim when the in-flight ordinary renewal is fenced', async () => {
     const server = new FakeManagedSessionStore();
     const claims: Array<string | null> = [];
@@ -3882,6 +3904,7 @@ describe('HTTP Managed Session store', () => {
             await barrier;
             // The close was admitted while this ordinary renewal was in
             // flight, so the store fences it on arrival.
+            // この通常更新の送信中に close が受理されたので、ストアは到着時にこれをフェンスする。
             return jsonResponse(
               {
                 error: {
@@ -3924,6 +3947,10 @@ describe('HTTP Managed Session store', () => {
     }
   });
 
+  // 【補足】ツール結果リソース（toolResultResources）は、ジャーナルコミットを待たずに
+  // /tool-results:publish へ即時公開されること（ライタートークン・世代付き、指定 resourceId を使用）を検証。
+  // あわせて、通常のリソースストアでは種類ごとのインライン上限を超えても拒否せず OSS 外部化で保存できること、
+  // toolResultResources がサポート外の kind やサイズ超過を拒否することも確認する。
   it('publishes bounded tool output immediately under the original writer grant', async () => {
     const server = new FakeManagedSessionStore();
     let publication: Record<string, unknown> | undefined;
@@ -3971,6 +3998,8 @@ describe('HTTP Managed Session store', () => {
       // Over-cap resources externalize over the OSS routes under the same
       // writer grant instead of rejecting; the cold reads below prove the
       // bytes landed server-side without a journal commit.
+      // 上限を超えたリソースは拒否されず、同じライター・グラントの下で OSS ルート経由で外部化される。
+      // 下のコールド読み取りは、ジャーナルコミット無しでバイトがサーバー側に届いたことを証明する。
       const ordinary = await stores.resourceStore.publish('ordinary', bytes);
       expect(ordinary.byteLength).toBe(bytes.length);
       expect((await stores.toolResultResources.read(ordinary)).byteLength).toBe(
@@ -4044,6 +4073,8 @@ describe('HTTP Managed Session store', () => {
     }
   });
 
+  // 【補足】公開の受領証が要求と異なる resourceId などのメタデータを返したら、それをステージせず
+  // 「different metadata」で拒否することを検証（サーバーの取り違えを検出）。
   it('refuses a changed durable publication receipt rather than staging it', async () => {
     const server = new FakeManagedSessionStore();
     const stores = createHttpManagedSessionStores({
@@ -4079,6 +4110,8 @@ describe('HTTP Managed Session store', () => {
     }
   });
 
+  // 【補足】ツール受領証のコミット（/receipts/commit）が 429 busy で拒否された場合、
+  // 全く同じトランザクション本文で再送し、結果として recordToolResult が 1 回だけコミットされることを検証。
   it('retries a busy receipt commit with the original transaction', async () => {
     const server = new FakeManagedSessionStore();
     const runtimeBaseDir = await mkdtemp(
@@ -4180,9 +4213,14 @@ describe('HTTP Managed Session store', () => {
     // The first refusal lands ~200 ms before the shared budget ends. A gate
     // that infers the spend from wall-clock time alone throws here and the
     // second fetch never happens (#13800 R2-2).
+    // 最初の拒否は共有予算が尽きる約 200ms 前に届く。経過時間を壁時計だけから推定するゲートは
+    // ここで例外を投げ、2 回目の fetch が行われない（#13800 R2-2）。
     ['a contended refusal near the deadline', 'contended'],
     // A stall that alone burns the whole request budget used to leave the
     // earned restart with an already-expired timeout (#13800 R2-2).
+    // それ単独でリクエスト予算を使い切る停滞は、以前は得られた再起動（restart）に
+    // 既に期限切れのタイムアウトを渡してしまっていた（#13800 R2-2）。
+    // 【補足】どちらのケースでも、公開コミットが 1 回だけ再起動され、同一トランザクションで成功することを検証する。
     ['a first attempt that stalls until its deadline', 'stall'],
   ] as const)(
     'restarts a publication commit after %s',
@@ -4211,6 +4249,7 @@ describe('HTTP Managed Session store', () => {
           if (requests.length === 1) {
             if (firstAttempt === 'stall') {
               // Never answers: only the request's own timeout ends it.
+              // 決して応答しない。終わらせるのはリクエスト自身のタイムアウトだけ。
               await abortableDelay(60_000, init?.signal);
             }
             await abortableDelay(1_000, init?.signal);
@@ -4222,6 +4261,8 @@ describe('HTTP Managed Session store', () => {
           // The restart honours its signal like a real fetch, so one issued
           // with the spent shared deadline as its timeout aborts before this
           // answer arrives.
+          // 再起動されたリクエストは本物の fetch と同様にシグナルに従うので、使い切った共有期限を
+          // タイムアウトとして発行されたものは、この応答が届く前に中断（abort）される。
           await abortableDelay(100, init?.signal);
           const committed = await server.fetch(
             `http://127.0.0.1:8080/internal/managed-session-store/v1/sessions/${SESSION_KEY.sessionId}/transactions:commit`,
@@ -4311,6 +4352,15 @@ describe('HTTP Managed Session store', () => {
     'uncertain-lifecycle-403',
     'ordinary-lifecycle-409',
     'uncertain-ordinary-lifecycle-409',
+    // 【補足】アクティベーション install コミットに様々な障害を注入し、結果ごとの扱いを検証する表駆動テスト。
+    // - recoverable（未コミット 503・応答喪失・本文途中切断）: 同一トランザクションを再送して 1 回だけ
+    //   コミットし、フック処理は 1 回だけ実行、書き込みは継続できる。
+    // - refused（ライフサイクルによる 403/409）: ロールバック可能な非コミット。同じ位置で再送を試み、
+    //   書き込み停止にはならず、後の再試行で成功する。
+    // - exhausted-503: 結果不明（unknown outcome）だがジャーナルは生きており、再試行で書ける。
+    // - その他（恒久 409・受領証の改ざん・不正 JSON・結果不明のライフサイクル拒否）: 書き込み停止
+    //   （writes stopped）に落とし、以後のターンも拒否する（fail closed）。
+    // 再送する場合は常に最初と同一の本文（トランザクション ID 等）であることも確認している。
   ])(
     'preserves activation transaction identity and failure fencing after %s',
     async (failure) => {
@@ -4507,6 +4557,8 @@ describe('HTTP Managed Session store', () => {
           // An exhausted 503 is an unknown outcome, not a dead journal: the
           // Store settles it against the durable head, and the retry below
           // proves the log is still writable.
+          // リトライを使い果たした 503 は「結果不明」であって「死んだジャーナル」ではない。Store が永続化
+          // されたヘッドと突き合わせて決着させ、下の再試行がログはまだ書き込み可能であることを証明する。
           await expect(operation).rejects.toThrow(
             'session log append outcome is unknown',
           );
@@ -4544,6 +4596,13 @@ describe('HTTP Managed Session store', () => {
     },
   );
 
+  // 【補足】HTTP ストアの基本ライフサイクルを通しで検証する重要テスト:
+  // 1. 作成時、session.create（定義・ルートスナップショットのバイトを同梱）と installActivation の
+  //    2 コミットが、期待リビジョン・シーケンス付きで送られる。
+  // 2. 別セッション/別テナントを名乗るレコードの追記は送信前に「different session」で拒否される。
+  // 3. メッセージをコミットしてもローカルのトランスクリプトファイル（JSONL）は作られない（ENOENT）。
+  // 4. 別ライター（harness-b）が同じセッションを開くと、同時 open は同一インスタンスを共有し、
+  //    ジャーナルからメッセージを復元（projection）でき、新しいアクティベーション（epoch 2）を install する。
   it('commits staged resources and restores without a local transcript', async () => {
     const server = new FakeManagedSessionStore();
     const runtimeBaseDir = await mkdtemp(
@@ -4741,6 +4800,10 @@ describe('HTTP Managed Session store', () => {
     await restored.close();
   });
 
+  // 【補足】ツール承認要求（requestToolAction）のコミットが、options とそこから参照される入力だけを
+  // 同梱し、無関係にステージされた入力は送らないことを検証。さらに、コミット済み内容から読み取り専用
+  // スナップショット（readOnlyManagedSessionSnapshot）を組み立て、options → input の参照を辿って入力を読めること、
+  // 無関係な入力は「missing」になることも確認する。
   it('commits Action input before a checkpoint without uploading unrelated staged input', async () => {
     const server = new FakeManagedSessionStore();
     const runtimeBaseDir = await mkdtemp(
@@ -4823,6 +4886,9 @@ describe('HTTP Managed Session store', () => {
       // The read-only snapshot inspector walks the same options -> input edge.
       // Without it the committed input is enumerated but never referenced, so
       // restoring a Session that raised a native approval would fail closed.
+      // 読み取り専用スナップショットの検査器も同じ options → input の辺を辿る。これが無いと、
+      // コミット済みの入力は列挙されるが参照されないことになり、ネイティブ承認を出したセッションの
+      // 復元が fail closed（安全側で失敗）してしまう。
       const snapshotResources = new Map<
         string,
         {
@@ -4885,6 +4951,10 @@ describe('HTTP Managed Session store', () => {
     }
   });
 
+  // 【補足】チェックポイントのコミットは、チェックポイント本体とそれが依存する API 履歴だけを送り、
+  // 未使用のリソースは送らないことを検証。後続の turn.settled イベントが古いチェックポイントを参照すると、
+  // その依存も含めて再び閉包に入ること、読み取り専用スナップショットが追加の HTTP 無しで読めること、
+  // 別ライターでのコールドリストアでチェックポイント状態と履歴が読め、未使用リソースは 404 になることも確認する。
   it('commits only checkpoint resources and their dependencies for a cold owner', async () => {
     const server = new FakeManagedSessionStore();
     const runtimeBaseDir = await mkdtemp(
@@ -4975,6 +5045,9 @@ describe('HTTP Managed Session store', () => {
     // carry a genuine reader-facing record; the old checkpoint rides in
     // pendingOwnersRef to prove a later commit ships a previously committed
     // resource.
+    // turn.settled のフェンスは結果本文を読み返すので、イベントは本物の読み手向けレコードを持たねばならない。
+    // 古いチェックポイントは pendingOwnersRef に載せ、後のコミットが以前コミット済みのリソースも
+    // 送ることを証明する。
     const turnResultRef = await first.resources.publish(
       'managed-turn-result',
       Buffer.from(
@@ -5032,6 +5105,8 @@ describe('HTTP Managed Session store', () => {
     // The settled Turn carries the checkpoint, the checkpoint's own api
     // history dependency, and the payload-referenced result record a cold
     // projection replays.
+    // 決着したターンは、チェックポイント、チェックポイント自身の API 履歴依存、そしてコールド・
+    // プロジェクションが再生するペイロード参照の結果レコードを運ぶ。
     expect(
       referencedResources.map(({ resourceId }) => resourceId).sort(),
     ).toEqual(
@@ -5135,6 +5210,9 @@ describe('HTTP Managed Session store', () => {
     }
   });
 
+  // 【補足】Java ストアの構造化エラー（{error:{code,message,...}}）を ManagedSessionStoreHttpError に
+  // 変換し、status・remoteCode・message・route・details を保持しつつ、ライタートークンを
+  // エラー文字列に含めないことを検証。
   it('surfaces structured Java errors without exposing the token', async () => {
     const fetchFn = vi.fn<typeof fetch>().mockResolvedValue(
       jsonResponse(
@@ -5165,6 +5243,8 @@ describe('HTTP Managed Session store', () => {
       message: 'The Managed Session has another writer.',
       // Review #14522: the refusing route travels in its own field — the
       // public message is shared across server predicates.
+      // レビュー #14522: 拒否したルートは専用フィールドで運ぶ（公開メッセージはサーバー側の
+      // 複数の判定条件で共通なので、メッセージからは区別できない）。
       route: 'POST /writers:acquire',
     });
     expect((error as ManagedSessionStoreHttpError).details).toEqual({
@@ -5177,6 +5257,9 @@ describe('HTTP Managed Session store', () => {
     // Review #14522 discriminator: a writer-conflict refusal must carry,
     // in fields only, the grant this writer presented and the store-head
     // verdict at the same instant — never the lease token.
+    // レビュー #14522 の判別テスト: writer conflict の拒否には、このライターが提示したグラントと、
+    // 同時点のストア・ヘッドの判定を、フィールドとしてのみ載せなければならない。リーストークンは決して載せない。
+    // 【補足】writerRefusalContext に writerId・グラント世代・ヘッド世代・リビジョン・状態が入ることを確認する。
     const leaseUntil = Date.now() + 60_000;
     const head = {
       state: 'ACTIVE',
@@ -5252,6 +5335,8 @@ describe('HTTP Managed Session store', () => {
     await stores.close().catch(() => undefined);
   });
 
+  // 【補足】公開ルートの拒否エンベロープから、スカラー値（文字列・数値・真偽値）の追加フィールドだけを
+  // details に残し、入れ子オブジェクト・配列・null は捨てることを検証。code と message しか無い場合は details 無し。
   it('carries the scalar fields of a publication refusal envelope', async () => {
     const server = new FakeManagedSessionStore();
     let grants = 0;
@@ -5290,6 +5375,7 @@ describe('HTTP Managed Session store', () => {
     try {
       await stores.journalStore.open({ sessionKey: SESSION_KEY });
       // An envelope with nothing beyond its code and message has no details.
+      // code と message 以外に何も無いエンベロープには details が付かない。
       const invalid = await stores.publication
         .request('/grants', { operation: 'reserve' })
         .catch((cause: unknown) => cause);
@@ -5319,6 +5405,9 @@ describe('HTTP Managed Session store', () => {
     }
   });
 
+  // 【補足】リカバリー停止（blockRecovery: 実行結果が不明なので自動復旧を止める）が、現在のライター世代で
+  // /recovery:block に永続化されることを検証。`handle.blockRecovery?.(...)` はメソッドが存在するときだけ
+  // 呼ぶオプショナル呼び出し。
   it('persists a fenced recovery block through the active writer', async () => {
     const server = new FakeManagedSessionStore();
     const stores = createHttpManagedSessionStores({
@@ -5347,6 +5436,8 @@ describe('HTTP Managed Session store', () => {
     await stores.close();
   });
 
+  // 【補足】リカバリーがブロックされた後の close() は、アクティベーション境界（release 等）を
+  // コミットせず、seal だけを行うことを検証。ブロック後にジャーナルを進めないため。
   it('seals without committing an activation boundary after recovery is blocked', async () => {
     const server = new FakeManagedSessionStore();
     const runtimeBaseDir = await mkdtemp(
@@ -5397,6 +5488,10 @@ describe('HTTP Managed Session store', () => {
     expect(server.sealCount).toBe(1);
   });
 
+  // 【補足】アクティベーション更新コミットが一時障害（503 / 応答喪失）で HTTP リトライ予算を使い切っても、
+  // 書き込み停止にならず、障害解消後に同じトランザクションで回復し、同じアクティベーションのまま
+  // 入力（submitInput）を受け付けられることを検証。console.info は調査用の観測値出力。
+  // フェイクタイマーで 21 秒・44 秒と進めて、定期更新のタイミングを再現している。
   it.each(['uncommitted-503', 'lost-ack'])(
     'recovers activation renewal after its HTTP retry budget is exhausted (%s)',
     async (failure) => {
@@ -5528,6 +5623,9 @@ describe('HTTP Managed Session store', () => {
     },
   );
 
+  // 【補足】テナントガードの競合（503 tenant_guard_contended）が続き、共有の競合予算を使い切った
+  // アクティベーション更新は contentionExhausted として失敗し、書き込み停止になること、その後は予算を
+  // 開き直して再送し続けない（試行回数が増えない・再取得も seal もしない）ことを検証。
   it('does not reopen a spent tenant guard budget for activation renewal', async () => {
     const startedAt = 1_790_000_000_000;
     vi.useFakeTimers({ now: startedAt });
@@ -5582,6 +5680,9 @@ describe('HTTP Managed Session store', () => {
     }
   });
 
+  // 【補足】ガード応答が遅い、またはタイムアウトの後にガード競合が返るケースで、内部のガード・リトライが
+  // 無い限りアクティベーション更新の競合処理を再起動しない（試行は 1〜2 回で打ち切り）ことを検証。
+  // expect.soft はその場で失敗しても後続のアサーションを続ける「ソフトアサーション」。
   it.each(['slow-first-guard', 'timeout-then-guard'])(
     'does not restart activation contention without an internal guard retry (%s)',
     async (failure) => {
@@ -5662,6 +5763,9 @@ describe('HTTP Managed Session store', () => {
     },
   );
 
+  // 【補足】遅延したアクティベーション更新コミットの応答が、その間に並行して行われたライター・リース
+  // 更新（より新しいリース）を古い値で上書きしないことを検証。後のジャーナル読み取りが新しいリースを使い、
+  // 余計な更新や再取得をしないことで確認する。
   it('preserves a newer writer lease when a delayed activation commit returns', async () => {
     const startedAt = 1_790_000_000_000;
     vi.useFakeTimers({ now: startedAt });
@@ -5700,6 +5804,8 @@ describe('HTTP Managed Session store', () => {
       ).toHaveLength(1);
       // The initial lease expired at +300s; the concurrent renewal granted
       // +330s. A read at +305s must use that newer grant without renewing.
+      // 初期リースは +300 秒で失効し、並行した更新は +330 秒を付与した。+305 秒の読み取りは
+      // 更新せずにその新しいグラントを使わなければならない。
       vi.setSystemTime(startedAt + 305_000);
       const journal = await stores.journalStore.open({
         sessionKey: SESSION_KEY,
@@ -5726,6 +5832,9 @@ describe('HTTP Managed Session store', () => {
     }
   });
 
+  // 【補足】アクティベーション更新が恒久的なフェンス（409 writer_conflict）を受けたら書き込みを停止し、
+  // 以後ライター・リースの維持（keepalive 更新）もアクティベーション更新も止めることを検証。
+  // 無駄なリクエストを打ち続けない／他ライターを妨げないため。seal もしない（状態は ACTIVE のまま）。
   it('stops writer keepalive after a permanent fence', async () => {
     vi.useFakeTimers({ now: 1_790_000_000_000 });
     const server = new FakeManagedSessionStore();
@@ -5784,6 +5893,8 @@ describe('HTTP Managed Session store', () => {
     }
   });
 
+  // 【補足】ストア障害（全ルート 503）がライター・リース（50 秒）より長く続いても書き込み停止にならず、
+  // 復旧後にライターを再取得（re-attest）してアクティベーションを維持し、メッセージを書き込めることを検証。
   it('re-attests after an outage outlasts the writer lease', async () => {
     vi.useFakeTimers({ now: 1_790_000_000_000 });
     const server = new FakeManagedSessionStore();
@@ -5817,6 +5928,7 @@ describe('HTTP Managed Session store', () => {
       expect(session.authority.currentActivation?.phase).toBe('active');
       // The outage's failed re-acquisitions come first; the recovered one is
       // what moved the writer generation.
+      // 障害中に失敗した再取得が先に来て、ライター世代を進めたのは回復後の再取得である。
       expect(
         server.fetch.mock.calls.filter(([input]) =>
           requestUrl(input).endsWith('/writers:acquire'),
@@ -5845,6 +5957,9 @@ describe('HTTP Managed Session store', () => {
     }
   });
 
+  // 【補足】障害中、アクティベーション更新コミットが実はストアに着地していたのに応答だけ失われた場合、
+  // 復旧後に settlePendingAppend() で決着させると、その 1 件を自分のコミットとして採用し
+  // （committedSequence +1、renewalSeq 1）、重複コミットせずに以後の書き込みを続けられることを検証。
   it('settles a renewal that landed before its acknowledgement was lost', async () => {
     vi.useFakeTimers({ now: 1_790_000_000_000 });
     const server = new FakeManagedSessionStore();
@@ -5888,6 +6003,8 @@ describe('HTTP Managed Session store', () => {
       // Let any in-flight settle poll finish, then settle on demand; assert
       // before the renewed lease expires again so a second, legitimate
       // renewal stays outside the window.
+      // 送信中の決着ポーリングを終わらせてから、明示的に決着させる。更新されたリースが再び失効する前に
+      // アサーションし、2 回目の正当な更新が検査範囲に入らないようにする。
       await vi.advanceTimersByTimeAsync(500);
       await session.authority.settlePendingAppend();
       expect(session.authority.writesStopped).toBe(false);
@@ -5917,6 +6034,8 @@ describe('HTTP Managed Session store', () => {
     }
   });
 
+  // 【補足】上と同じ状況で、リプレイ状態を読む呼び出し元（ファネルの新しいエントリー）が、
+  // 読む前に settlePendingAppend() で保留中の追記を決着させられることを検証。
   it('settles a pending append on demand before a caller reads replay state', async () => {
     vi.useFakeTimers({ now: 1_790_000_000_000 });
     const server = new FakeManagedSessionStore();
@@ -5959,8 +6078,11 @@ describe('HTTP Managed Session store', () => {
       unavailable = false;
       // Let any in-flight settle poll finish first: it rides the serial
       // queue, and under fake timers it only completes when timers advance.
+      // まず送信中の決着ポーリングを終わらせる。それは直列キューに乗っており、フェイクタイマー下では
+      // タイマーを進めたときにしか完了しない。
       await vi.advanceTimersByTimeAsync(500);
       // The funnel's new entry settles on demand before it reads replay.
+      // ファネル（入口）の新しいエントリーは、リプレイ状態を読む前に必要に応じて決着させる。
       await session.authority.settlePendingAppend();
       expect(session.authority.writesStopped).toBe(false);
       expect(session.authority.committedSequence).toBe(committedBefore + 1);
@@ -5979,6 +6101,9 @@ describe('HTTP Managed Session store', () => {
     }
   });
 
+  // 【補足】結果不明だった追記の位置に、自分のものではない（ダイジェストが異なる）トランザクションが
+  // 入っていた場合、他ライターがログを延長したと判断して書き込みを停止（フェンス）し、
+  // その後リースの更新も止めることを検証。
   it("fences a journal whose append position holds another writer's transaction", async () => {
     vi.useFakeTimers({ now: 1_790_000_000_000 });
     const server = new FakeManagedSessionStore();
@@ -6019,6 +6144,8 @@ describe('HTTP Managed Session store', () => {
       unavailable = false;
       // The revision our renewal occupied now holds a different transaction,
       // as if another writer had extended the log while ours was unknown.
+      // 自分の更新が占めたはずのリビジョンに、別のトランザクションが入っている。
+      // 自分の結果が不明な間に、別のライターがログを延長したかのような状況。
       server.editStoredTransaction(server.storedTransactions.length - 1, {
         recordDigest: 'f'.repeat(64),
       });

@@ -6,8 +6,8 @@
 
 // 【補足】このファイルの役割: Node.js のコンパイルキャッシュ（module.enableCompileCache() で有効にする、
 // V8 のコンパイル結果をディスクに保存して次回起動を速くする仕組み）のディレクトリを、子プロセスへ引き継ぐ。
-// - scripts/cli-entry.js が `serve` の高速起動経路でキャッシュを有効にし、そのディレクトリを
-//   QWEN_CODE_PENDING_COMPILE_CACHE に「保留中」として置く。
+// - scripts/cli-entry.js がプロセス内の高速起動経路でキャッシュを有効にし、`serve` サブコマンドで
+//   NODE_COMPILE_CACHE が未設定の場合だけ、そのディレクトリを QWEN_CODE_PENDING_COMPILE_CACHE に「保留中」として置く。
 // - packages/cli/src/config/environment.ts（環境変数の読み込み完了時）と
 //   packages/cli/src/serve/fast-path-settings.ts が publishPendingCompileCache() を呼び、
 //   NODE_COMPILE_CACHE として公開する（以後に起動する子プロセスが同じキャッシュを使う）。

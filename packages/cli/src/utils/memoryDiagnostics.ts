@@ -10,7 +10,9 @@
 // - writeMemoryHeapSnapshot(): V8 ヒープスナップショット（.heapsnapshot）を安全にディスクへ書き出す
 // - formatMemoryDiagnostics()/formatMemoryPressureSamples(): 人間向けのテキストレポートに整形
 // 主な呼び出し元: packages/cli/src/ui/commands/doctorCommand.ts。
-// core 側の packages/core/src/utils/memoryDiagnostics.ts（自動ダンプ用）とは別実装なので混同しないこと。
+// core 側の packages/core/src/utils/memoryDiagnostics.ts（collectMemoryDiagnostics。自動ダンプの
+// packages/core/src/services/memoryDiagnosticsDumper.ts や doctorCommand.ts の別の診断経路が使う）とは
+// 別実装なので混同しないこと。
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';

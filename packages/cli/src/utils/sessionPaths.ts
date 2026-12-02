@@ -13,7 +13,7 @@ import {
 } from '@qwen-code/qwen-code-core';
 import type { CommandContext } from '../ui/commands/types.js';
 
-// 【補足】このファイルの役割: `/about paths` コマンドで、現在のセッションに関するファイルの場所
+// 【補足】このファイルの役割: `/status paths`（別名 `/about paths`）コマンドで、現在のセッションに関するファイルの場所
 // （セッション ID、トランスクリプト、デバッグログ、プランファイル、OpenAI ログ）を収集・整形して表示する。
 // 主な呼び出し元: packages/cli/src/ui/commands/aboutCommand.ts の paths サブコマンド。
 // OPENAI_LOG_SCAN_LIMIT は、OpenAI ログディレクトリから中身を読んで照合するファイル数の上限（新しい順に 100 件）。

@@ -7,7 +7,7 @@
 // 【補足】このファイルの役割: デーモン（`qwen serve`）の信頼ポリシーの変化を監視し、変わったときだけ
 // onSnapshot コールバックに新しいスナップショットを渡すモニターを作る。
 // - 変化のきっかけ: 初回、定期ポーリング（既定 1 秒）、IDE の信頼状態の変化、trustedFolders.json の変更、手動要求。
-// - 呼び出し元: packages/cli/src/serve/run-qwen-serve.ts の createDaemonTrustPolicyMonitor()。
+// - 呼び出し元: packages/cli/src/serve/run-qwen-serve.ts が createDaemonTrustPolicyMonitor() を呼ぶ。
 // - スナップショットの読み取りと revision 計算は packages/cli/src/config/daemon-trust-policy.ts が担う。
 import { ideContextStore } from '@qwen-code/qwen-code-core';
 import {
