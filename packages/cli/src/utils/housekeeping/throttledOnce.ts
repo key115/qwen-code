@@ -68,9 +68,9 @@ export type ThrottledOnceResult =
 //
 // 日本語
 // 同じマシン上で複数のプロセスが実行しても、タスクは minIntervalMs ごとに最大 1 回だけ実行する。
-// 待機や再試行は行わず、ロックを取れなかったプロセスはすぐに戻る。
-// 実行またはスキップした理由を返す。永続化を使うスケジューラーが、
-// 真偽値だけで推測することなく、適切な間隔で再試行できる。
+// 協調的（cooperative）な方式で、待機や再試行は行わず、ロックを取れなかったプロセスはすぐに戻る。
+// 実行またはスキップした理由を返す。これにより、継続的に動き続けるスケジューラーが
+// 1 つの真偽値から推測することなく、適切な間隔で再試行できる。
 export async function runThrottledOnce(
   opts: ThrottledOnceOptions,
   task: () => Promise<void | false>,

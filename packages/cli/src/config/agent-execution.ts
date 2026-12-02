@@ -74,7 +74,8 @@ export function agentExecutionFactory(
   )
     return undefined;
   // 【補足】Windows、サンドボックス内（SANDBOX あり）、デーモン（QWEN_CODE_SERVE=1）では無効にする。
-  // 以下では、ファイル由来でない信頼できる環境変数だけをコンテナ側へ渡す（trustedProcessEnv）。
+  // 以下では、docker/podman コマンド自体を起動するときの環境（runtimeEnv）から、ファイル由来の環境変数を
+  // trustedProcessEnv() で取り除く（リポジトリの .env が DOCKER_HOST 等で接続先デーモンを変えられないようにするため）。
   // イメージ指定も同様に、ファイル由来の値は pick() で無視する。
   const runtime = agentExecutionRuntime(env, fileSourced);
   if (!runtime) return undefined;

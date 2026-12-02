@@ -30,7 +30,8 @@ import {
  *
  * 【補足】このファイルの役割: ユーザー入力の先頭に付ける `<system-reminder>` ブロックの生成。
  * 呼び出し元は ui/AppContainer.tsx の送信処理で、戻り値が null でなければユーザープロンプトの前に連結され、
- * 同時に config.setWorkflowSizeGuideline() で「伝達済みの値」が更新される。
+ * AppContainer 側は呼び出し後に「伝達済みの値」（announcedWorkflowSizeGuidelineRef）を現在値に更新し、
+ * 通知を付けた場合は config.setWorkflowSizeGuideline() にも新しいサイズ（既定値なら undefined）を設定する。
  * announced = 前回モデルに伝えた設定、current = 現在の設定値。通知本文は core の
  * agents/runtime/workflow-size.ts の buildWorkflowSizeGuidelineChangeNotice() が作る。
  */

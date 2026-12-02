@@ -34,12 +34,25 @@ import assistantStyles from '../messages/AssistantMessage.module.css';
 import detailStyles from '../messages/agent-message-details.module.css';
 import styles from './session-agent-live-runs.module.css';
 
+// 【補足】このファイルの役割: チャットのメッセージ一覧の末尾に、@メンションされたエージェントの
+// 「進行中のメッセージ」（live run カード）を描画する React コンポーネント群。
+// - SessionAgentLiveRuns: カード一覧（App.tsx が MessageList の tailContent 経由で描画）
+// - LiveRun: 1 実行分のカード（出力 Markdown、状態行、停止・再試行・却下、ツール承認カード）
+// - SquadEngagementBar / squadEngagements: 小隊（squad）の進行状況バー
+// - PendingAgentMentions: 保留中の @メンション（ユーザーメッセージとして仮表示）
+// - StopAllAgentsButton: 入力欄付近の「全エージェント停止」ボタン
+// データは ./use-session-agent-runs.ts の useSessionAgentRuns が供給する。
+
+// 【補足】`ReturnType<typeof useI18n>['t']` は「useI18n の戻り値の型の t プロパティの型」を取り出す
+// 型演算。Java には無い、既存の関数から型を逆算する書き方。
 type Translate = ReturnType<typeof useI18n>['t'];
 
-/** No agent activity for this long: say it may be stuck. */
+/** No agent activity for this long: say it may be stuck. （この時間エージェントの活動がなければ、停止している可能性を表示する） */
 export const STALL_NOTICE_MS = 5 * 60_000;
 
-/** A clock that ticks while `active`, for the stall notice. */
+/** A clock that ticks while `active`, for the stall notice. （停止通知のため、`active` の間だけ時を刻む時計） */
+// 【補足】15 秒ごとに Date.now() を状態に入れて再描画させるカスタムフック。
+// active が false になると useEffect のクリーンアップで setInterval を解除する（無駄な再描画を避ける）。
 function useNow(active: boolean): number {
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
@@ -53,6 +66,13 @@ function useNow(active: boolean): number {
 /**
  * One line saying where a live run is. Returns `attention` for the states the
  * user should notice (stuck, failed, offline).
+ *
+ * 日本語
+ * 実行が今どこにいるかを 1 行で表す。ユーザーが気づくべき状態（停止の疑い・失敗・オフライン）では
+ * `attention` を true で返す。
+ * 【補足】状態ごとの分岐: queued はキュー内の順番、awaiting_approval は承認待ち、running は
+ * 最終活動から STALL_NOTICE_MS 以上経てば「止まっているかも」、出力がまだ無く思考（thought）だけなら
+ * 「考え中」、それ以外は「作業中」。completed は文言なし（出力自体が結果のため）。
  */
 export function describeRun(
   run: SessionAgentRunFrame,
@@ -107,16 +127,23 @@ export function describeRun(
     case 'completed':
     default:
       // The output is the result; its record replaces this card shortly.
+      // 出力そのものが結果。間もなく記録がこのカードと置き換わる。
       return { attention: false };
   }
 }
 
-/** Client-side cap on a tool input preview (the daemon bounds it too). */
+/** Client-side cap on a tool input preview (the daemon bounds it too). （ツール入力プレビューのクライアント側上限文字数。デーモン側でも制限している） */
 export const INPUT_PREVIEW_MAX_CHARS = 4_000;
 
 /**
  * Tool names that run a shell command, across the programs: Qwen reports the
  * ACP kind (`execute`), Claude `Bash`, Codex `exec_command`.
+ *
+ * 日本語
+ * シェルコマンドを実行するツール名（プログラム横断）。Qwen は ACP の kind（`execute`）を、
+ * Claude は `Bash` を、Codex は `exec_command` を報告する。
+ * 【補足】エージェントは Qwen Code 以外の外部 CLI（Claude Code、Codex など）でも動きうるため、
+ * ツール名の揺れを吸収して「シェル実行の承認」として表示を揃える。比較は小文字化して行う。
  */
 const SHELL_TOOL_NAMES: ReadonlySet<string> = new Set([
   'bash',
@@ -128,13 +155,14 @@ const SHELL_TOOL_NAMES: ReadonlySet<string> = new Set([
   'run_shell_command',
 ]);
 
+// 【補足】上限を超えたプレビューを切り詰め、末尾に「…」を付ける。
 function clipPreview(text: string): string {
   return text.length > INPUT_PREVIEW_MAX_CHARS
     ? `${text.slice(0, INPUT_PREVIEW_MAX_CHARS)}…`
     : text;
 }
 
-/** The preview as JSON when it parses (a clipped preview does not). */
+/** The preview as JSON when it parses (a clipped preview does not). （JSON として解析できればその値。切り詰められたプレビューは解析できない） */
 function parsePreview(preview: string): unknown {
   try {
     return JSON.parse(preview) as unknown;
@@ -146,6 +174,12 @@ function parsePreview(preview: string): unknown {
 /**
  * What a shell tool will run: the `command` of its input (a string, or argv
  * as Codex sends it), else the preview as it came.
+ *
+ * 日本語
+ * シェルツールが実行する内容。入力の `command`（文字列、または Codex が送る argv 配列）を返し、
+ * 取れなければプレビューをそのまま返す。
+ * 【補足】`unknown` 型は Java の Object に近いが、typeof / Array.isArray などで絞り込む（型ガード）まで
+ * プロパティにアクセスできない。ここでは object かつ配列でないことを確認してから command を読む。
  */
 function shellCommandOf(preview: string): string {
   const parsed = parsePreview(preview);
@@ -164,7 +198,7 @@ function shellCommandOf(preview: string): string {
   return clipPreview(preview);
 }
 
-/** Any other tool's input, indented when it is whole JSON. */
+/** Any other tool's input, indented when it is whole JSON. （シェル以外のツール入力。完全な JSON ならインデント整形する） */
 function formatInputPreview(preview: string): string {
   const parsed = parsePreview(preview);
   return clipPreview(
@@ -178,6 +212,14 @@ function formatInputPreview(preview: string): string {
  * The run's permission prompt as the main chat's approval card reads it. A
  * shell tool shows its command as the main chat's shell approval does; any
  * other tool shows its input preview in the card's monospace content block.
+ *
+ * 日本語
+ * 実行の権限確認（permission prompt）を、メインチャットの承認カードが読む形に変換する。
+ * シェルツールはメインチャットのシェル承認と同じくコマンドを表示し、その他のツールは
+ * 入力プレビューをカードの等幅コンテンツ欄に表示する。
+ * 【補足】デーモン由来の SessionAgentPermissionPrompt を、../messages/ToolApproval.tsx が受け取る
+ * PermissionRequest（adapters/types.ts）へ写像するアダプター。これによりエージェントの承認 UI を
+ * メインチャットと共通化している。`...(cond ? { k: v } : {})` は条件付きでプロパティを追加する定番イディオム。
  */
 export function toApprovalRequest(
   permission: SessionAgentPermissionPrompt,
@@ -186,6 +228,8 @@ export function toApprovalRequest(
 ): PermissionRequest {
   // "WriteFile: docs/testing.md" heads the card as the tool with its target
   // under it, as the main chat's approval shows it.
+  // 「WriteFile: docs/testing.md」のようなタイトルは、メインチャットの承認と同様に
+  // ツール名を見出しに、対象をその下に表示する（parseTitle で分割）。
   const { description } = parseTitle(permission.title);
   const preview = permission.inputPreview || undefined;
   const isShell =
@@ -198,6 +242,7 @@ export function toApprovalRequest(
     title: permission.title || t('collab.approval.title', { agent }),
     ...(permission.toolName ? { toolName: permission.toolName } : {}),
     // ToolApproval shows a command only for an exec-kind request.
+    // ToolApproval は exec 種別のリクエストでのみコマンドを表示する。
     ...(isShell ? { toolKind: 'execute' } : {}),
     content: inputText ? [{ type: 'text', text: inputText }] : [],
     ...(inputText ? { contentIsInput: true } : {}),
@@ -222,6 +267,10 @@ export function toApprovalRequest(
 /**
  * A finished run the daemon offers to run again (`retryable`): failed by a
  * restart, offline, or one whose record a restart lost. Never a stopped one.
+ *
+ * 日本語
+ * デーモンが再実行を提案している（`retryable`）終了済みの実行か。再起動による失敗、オフライン、
+ * 再起動で記録が失われたもの。ユーザーが停止した（cancelled）実行は対象外。
  */
 export function canRetryRun(run: SessionAgentRunFrame): boolean {
   return (
@@ -235,6 +284,13 @@ export function canRetryRun(run: SessionAgentRunFrame): boolean {
  * Retry and Dismiss on a run a daemon restart or a lost runtime cut short.
  * Such a run has no record, so its card is the only place to act on it:
  * Retry queues it again as a new run, Dismiss (the cancel route) lets it go.
+ *
+ * 日本語
+ * デーモン再起動やランタイム喪失で中断された実行に付く「再試行」と「却下」ボタン。
+ * そうした実行には記録が無いので、このカードが唯一の操作場所となる。再試行は新しい実行として
+ * 再びキューに入れ、却下（cancel ルートを使う）は破棄する。
+ * 【補足】pending 状態で二重クリックを防ぎ、Promise の finally で成否にかかわらずボタンを再度有効にする。
+ * `void run()` は Promise を意図的に待たないことを明示する書き方（lint の floating promise 対策）。
  */
 function RetryableRunActions({
   runId,
@@ -280,6 +336,8 @@ function RetryableRunActions({
   );
 }
 
+// 【補足】1 つのエージェント実行のカード。見た目はメインのアシスタントメッセージ（AssistantMessage.module.css）
+// と揃え、記録が届いてカードが置き換わっても違和感がないようにしている。
 function LiveRun({
   run,
   now,
@@ -300,6 +358,9 @@ function LiveRun({
   const { t } = useI18n();
   const [stopping, setStopping] = useState(false);
   // A vote hides its card at once; a failed vote brings it back.
+  // 回答（承認・拒否の選択）すると承認カードを即座に隠し、送信に失敗したら再表示する。
+  // 【補足】楽観的更新（optimistic update）。answered に回答済みの requestId を持ち、それと同じ
+  // permission は表示しない。新しい requestId の確認が来れば自然に再び表示される。
   const [answered, setAnswered] = useState<string | undefined>();
   const terminal = isTerminalRunStatus(run.status);
   const described = describeRun(run, now, t);
@@ -307,6 +368,11 @@ function LiveRun({
     run.permission && run.permission.requestId !== answered
       ? run.permission
       : undefined;
+  // 【補足】下の JSX 内コメントの訳:
+  // - 「Steps and tokens …」: ステップ一覧とトークン数は、記録済み返信と同じ控えめなブロックに表示する。
+  //   記録が届く前後でカードの見た目が変わらないようにするため。
+  // - 「Finished, but its record waits …」: 終了したが、記録はメインの応答が落ち着くまで待っている。
+  //   その後、記録がこのカードと置き換わる。
   return (
     <div
       className={`${assistantStyles.message} ${styles.run}`}

@@ -1,3 +1,12 @@
+// 【補足】このファイルの役割: ワークフロー（プラン実行）の詳細パネル（インスペクター）を描画する
+// React コンポーネント。全体サマリー（進捗バー・実行中エージェント数・要対応数）、要対応ステップ、
+// 全ステップ一覧、選択中ステップの詳細（上流/下流の依存・紐づくサブエージェント）、
+// 最近のアクティビティ、成果物（artifacts）を表示する。
+// - 呼び出し元: client/components/artifacts/ArtifactPanel.tsx（右側パネルの 'workflow' タブで
+//   <SessionWorkflowInspector {...workflow} /> として描画）。props は client/App.tsx が組み立てる。
+// - canvasMode（App.tsx で mainView === 'cockpit' のとき true）では、中央の ./SessionWorkflowCockpit.tsx が
+//   グラフを表示しているため、ここでは選択ステップの詳細だけを出す。
+// - 派生データ（projection）は ./session-workflow-model.ts で計算する。
 import { useEffect, useMemo, useState } from 'react';
 import type {
   DaemonSessionArtifact,
@@ -27,9 +36,18 @@ import styles from './SessionWorkflowInspector.module.css';
 /**
  * Activity rows shown before the list asks to be expanded. The summary beside
  * it reports the true total, so the remainder must stay reachable.
+ *
+ * 日本語
+ * 一覧の展開を求める前に表示するアクティビティ行数。横の要約は本当の総数を表示するので、
+ * 残りの行にも（「すべて表示」ボタンで）到達できなければならない。
  */
 const ACTIVITY_PREVIEW_COUNT = 6;
 
+// 【補足】props の主な意味:
+// - selectedTodoId / onSelectedTodoIdChange: 選択中ステップ（親が状態を持つ制御コンポーネント形式）。
+// - onExpandGraph: コックピット（グラフ全画面表示）へ切り替える。
+// - onOpenSubagent / onOpenArtifact: サブエージェント詳細・成果物を開く。onOpenArtifact 未指定なら成果物ボタンは無効。
+// - canvasMode: true なら選択ステップの詳細だけを表示する簡易モード。
 export interface SessionWorkflowInspectorProps {
   todos: readonly TodoItem[];
   tools: readonly ACPToolCall[];
@@ -38,6 +56,11 @@ export interface SessionWorkflowInspectorProps {
    * The projection shared by every workflow surface for this render. The app
    * derives it once and hands the same object to the cockpit, the embedded
    * graph and this inspector; when absent it is derived from the raw props.
+   *
+   * 日本語
+   * この描画ですべてのワークフロー画面が共有する projection。アプリはこれを 1 回だけ導出し、
+   * 同じオブジェクトをコックピット、埋め込みグラフ、このインスペクターに渡す。
+   * 指定がない場合は生の props から導出する。
    */
   projection?: SessionWorkflowProjection;
   artifacts: readonly DaemonSessionArtifact[];
@@ -65,6 +88,7 @@ export function SessionWorkflowInspector({
   const { language, t } = useI18n();
   // Fallback only: with the app's shared projection this returns the
   // passed-in object without rebuilding.
+  // あくまでフォールバック: アプリの共有 projection があれば、渡されたオブジェクトを作り直さずに返す。
   const projection = useMemo(
     () =>
       sharedProjection ?? buildSessionWorkflowProjection(todos, tools, tasks),
@@ -74,12 +98,18 @@ export function SessionWorkflowInspector({
   // Dependencies are stated as Todo ids, which are addresses, not labels. The
   // step number is what the list and the graph both show, so carry it into
   // every dependency reference.
+  // 依存関係は todo ID で表現されるが、ID は「宛先」であってラベルではない。一覧とグラフの両方が
+  // 表示しているのはステップ番号なので、すべての依存参照にその番号を付けて表示する。
+  // 【補足】todo ID → 1 始まりのステップ番号の対応表。todos が変わったときだけ作り直す。
   const stepNumberById = useMemo(() => {
     const numbers = new Map<string, number>();
     todos.forEach((todo, index) => numbers.set(todo.id, index + 1));
     return numbers;
   }, [todos]);
+  // 【補足】アクティビティ一覧を全件表示するか（初期は先頭 ACTIVITY_PREVIEW_COUNT 件のみ）。
   const [showAllActivity, setShowAllActivity] = useState(false);
+  // 【補足】親から渡された選択 ID が現在のプランに無ければ、既定の todo を「実効的な選択」とみなす。
+  // 描画はこの値で即座に行い、下の useEffect で親の状態も同期させる（1 フレームのちらつきを防ぐ）。
   const effectiveSelectedTodoId = projection.todosById.has(selectedTodoId ?? '')
     ? selectedTodoId
     : defaultTodoId;
@@ -91,10 +121,14 @@ export function SessionWorkflowInspector({
     }
   }, [effectiveSelectedTodoId, onSelectedTodoIdChange, selectedTodoId]);
 
+  // 【補足】詳細を開けない理由（サブエージェントのセッションが未準備 subagentSessionReady === false など。
+  // 戻り値は i18n キー）が無い場合だけサブエージェント詳細を開く。
+  // ボタンは aria-disabled で見た目上無効にしているだけなので、クリック時にもここで再確認する。
   const openSubagentDetails = (tool: ACPToolCall) => {
     if (!getSubagentDetailsUnavailableReason(tool)) onOpenSubagent(tool);
   };
 
+  // 【補足】プランが無い場合は空状態を表示する（以降の Hook 呼び出しより後なので Hook の順序規則に違反しない）。
   if (todos.length === 0) {
     return (
       <div className={styles.empty} data-testid="workflow-inspector-empty">
@@ -116,6 +150,11 @@ export function SessionWorkflowInspector({
   // duplicate key or a second link, and drop self-references with the same
   // rule the projection's dependentsByTodo builder applies, so the
   // inspector never shows a step blocked by itself.
+  // blockedBy はモデル（LLM）が書くもので、同じ ID を繰り返したり todo 自身を指したりし得る。
+  // マッピング前に重複を除き、繰り返し参照が重複した key や 2 つ目のリンクを生まないようにする。
+  // さらに projection の dependentsByTodo 構築と同じ規則で自己参照を除外し、
+  // インスペクターが「自分自身にブロックされたステップ」を表示しないようにする。
+  // 【補足】プランに存在しない ID も除外している。
   const upstream = selectedTodo
     ? [...new Set(selectedTodo.blockedBy ?? [])].filter(
         (id) => id !== selectedTodo.id && projection.todosById.has(id),
@@ -125,12 +164,17 @@ export function SessionWorkflowInspector({
   // here rescanned every todo's `blockedBy` for the same answer. It also drops
   // a todo that lists itself in `blockedBy`, which the previous filter kept as
   // its own downstream step.
+  // projection はグラフの辺のために既にこれを導出している。ここで再計算すると同じ答えのために
+  // 全 todo の `blockedBy` を再走査していた。また、`blockedBy` に自分自身を挙げた todo も除外する
+  // （以前のフィルターは、それを自分自身の下流ステップとして残していた）。
   const downstream = selectedTodo
     ? (projection.dependentsByTodo.get(selectedTodo.id) ?? [])
     : [];
 
   // A dependency reference selects the step it names: the list of ids was
   // read-only text, so following an edge meant finding the row by eye.
+  // 依存参照をクリックすると、その参照先のステップを選択する。以前は ID の一覧が読み取り専用の
+  // テキストだったため、依存の辺をたどるには目視で行を探す必要があった。
   const dependencyLink = (todoId: string) => {
     const target = projection.todosById.get(todoId);
     const number = stepNumberById.get(todoId);
@@ -153,6 +197,10 @@ export function SessionWorkflowInspector({
     );
   };
 
+  // 【補足】選択ステップの詳細セクション。selectedTodo と selectedState が両方ある場合だけ JSX になり、
+  // それ以外は falsy 値（undefined 等）になって React は何も描画しない（`&&` による条件付きレンダリング）。
+  // サブエージェント行には、タスクがあれば実行時間・ツール呼び出し数・トークン数を metrics として表示する
+  // （startTime が 0 以下ならまだ開始していないので実行時間は出さない）。
   const detail = selectedTodo && selectedState && (
     <section className={styles.detail} data-testid="workflow-step-detail">
       <div className={styles.sectionHeading}>
@@ -258,6 +306,7 @@ export function SessionWorkflowInspector({
     </section>
   );
 
+  // 【補足】コックピット表示中はグラフが中央にあるので、ヒントと選択ステップの詳細だけを返す。
   if (canvasMode) {
     return (
       <div className={styles.inspector} data-testid="workflow-canvas-detail">
@@ -270,6 +319,13 @@ export function SessionWorkflowInspector({
     );
   }
 
+  // 【補足】通常のインスペクター表示。上から順に:
+  //   1. サマリー（全体ステータス、完了数/総数、進捗バー role="progressbar"、グラフ展開ボタン）
+  //   2. 要対応ステップ（あれば）
+  //   3. 全ステップ一覧（aria-pressed で選択状態を支援技術に伝える）
+  //   4. 選択ステップの詳細（detail）
+  //   5. 最近のアクティビティ（終了時刻、無ければ開始時刻を表示。起動ツールが分かる行はボタンにして詳細を開ける）
+  //   6. 成果物（artifacts。1 件以上あるときだけ初期状態で展開）
   return (
     <div className={styles.inspector} data-testid="workflow-inspector">
       <section className={styles.summary}>

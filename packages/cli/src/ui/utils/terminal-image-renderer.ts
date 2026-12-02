@@ -168,7 +168,7 @@ export interface PreparedInlineTerminalImage {
 }
 
 // 【補足】Kitty グラフィックスプロトコルが使えるか判定する。TTY でない・tmux 内・SSH 経由では
-// 使わない（途中経路がシーケンスを通さない恐れ）。Warp は TERM に kitty を含んでいても非対応扱い。
+// 使わない（【推測】途中経路がシーケンスを通さない恐れ）。Warp は TERM に kitty を含んでいても非対応扱い。
 // Kitty（KITTY_WINDOW_ID または TERM に kitty）と Ghostty を対応とみなす。
 export function supportsKittyImageProtocol(
   env: NodeJS.ProcessEnv = process.env,

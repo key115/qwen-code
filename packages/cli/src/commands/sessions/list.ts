@@ -20,7 +20,7 @@ import { initSessionService } from './common.js';
 import { writeStdoutLine, writeStderrLine } from '../../utils/stdioHelpers.js';
 
 // 【補足】このファイルの役割: `qwen sessions list` の実装。カレントディレクトリのプロジェクトに
-// 保存された過去のセッション（会話記録）を新しい順に一覧表示する。
+// 保存された過去のセッション（会話記録）を、記録ファイルの更新日時が新しい順に一覧表示する。
 // packages/cli/src/commands/sessions.ts で `qwen sessions` のサブコマンドとして登録される。
 // データ取得は ./common.ts の initSessionService() が作る SessionService
 // （packages/core/src/services/sessionService.ts）の listSessions() に任せ、
@@ -209,7 +209,8 @@ export async function handleList(argv: ListArgs): Promise<void> {
   }
 
   // 【補足】最大 limit 件（既定 20）を取得する。Agent Host や Agent 経由で作られた
-  // セッションは利用者が直接開いたものではないため一覧から除外する。
+  // セッション（sourceType で判別）は一覧から除外する。理由は、利用者が直接開いたものでは
+  // ないためと考えられる【推測】。
   // hasMore はまだ続きがあるかどうかを表す。
   let result: ListSessionsResult;
   try {

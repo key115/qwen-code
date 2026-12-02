@@ -20,7 +20,8 @@ export function classifyApiError(
   error: { message: string; status?: number },
   cause: unknown = error,
 ): StopFailureErrorType {
-  // 【補足】ストリーム無応答によるタイムアウトは、HTTP ステータスや文言から種類を特定できないため「不明」に分類する。
+  // 【補足】ストリーム無応答によるタイムアウトは、文言による判定より先に「不明」に分類する。
+  // 【推測】HTTP ステータスが無く、メッセージ内の語句で他の種別に誤分類されるのを避けるため。
   if (cause instanceof StreamInactivityTimeoutError) {
     return 'unknown';
   }

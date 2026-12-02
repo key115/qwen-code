@@ -1,3 +1,12 @@
+// 【補足】このファイルの役割: 「ワークフロー実行」ページ。3 つのタブを持つ:
+//   - saved:   保存済みワークフロー定義（プロジェクト / ユーザー / 拡張機能）の一覧。詳細の展開と実行。
+//   - active:  実行中（running / pausing / paused）のワークフロータスク。
+//   - history: 終了したワークフロータスク。
+// - 呼び出し元: client/App.tsx（<WorkflowRunsPage ... />）。
+// - デーモンとの通信は daemon-react-sdk の useActions()（getWorkflowTasks / readSavedWorkflow /
+//   runSavedWorkflow / refreshCommands）経由。保存済み定義の一覧は useConnection().supportedCommands から得る。
+// - active / history タブの中身は ../messages/TasksStatusMessage.tsx に委譲し、そのポーリングで最新化される。
+// 非同期処理の結果が「古いリクエスト」や「別セッション」のものなら捨てる世代番号（generation）方式が要点。
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
   DaemonSessionSavedWorkflowDetail,
@@ -30,6 +39,8 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from '../ui/tabs';
 import styles from './WorkflowRunsPage.module.css';
 
 type WorkflowTab = 'saved' | 'active' | 'history';
+// 【補足】savedWorkflows 配列の要素型を取り出す型演算。NonNullable で undefined を除き、
+// `[number]` で配列要素型を得る（Java のジェネリクスにはない、型からの型の導出）。
 type SavedWorkflow = NonNullable<
   DaemonSessionSupportedCommandsStatus['savedWorkflows']
 >[number];
@@ -40,14 +51,19 @@ interface WorkflowRunsPageProps {
   onOpenSubagent?: OpenSubagentDetails;
 }
 
+// 【補足】保存済みワークフローの詳細に表示する「最近の実行」の最大件数。
 const RECENT_RUNS_LIMIT = 3;
 
+// 【補足】詳細の読み込み状態を表す判別可能ユニオン（discriminated union）。
+// status の値で分岐すると、TypeScript が 'loaded' のときだけ detail が存在すると推論してくれる。
+// 'unavailable' はデーモンが詳細を返さなかった（null）場合、'failed' は通信エラー。
 type SavedWorkflowDetailState =
   | { status: 'loading' }
   | { status: 'loaded'; detail: DaemonSessionSavedWorkflowDetail }
   | { status: 'unavailable' }
   | { status: 'failed' };
 
+// 【補足】active タブに数える状態か（実行中・一時停止処理中・一時停止中）。それ以外は history 扱い。
 function isActiveStatus(
   status: DaemonSessionTaskWithWorkflowStatus['status'],
 ): boolean {
@@ -74,11 +90,19 @@ export function WorkflowRunsPage({
   const [detailState, setDetailState] =
     useState<SavedWorkflowDetailState | null>(null);
   const [showSource, setShowSource] = useState(false);
+  // 【補足】useRef は再描画をまたいで値を保持する可変の箱（変更しても再描画は起きない）。
+  // - activeSessionIdRef: 非同期処理の完了時点での「現在のセッション」を参照するため、毎描画で更新する。
+  // - reloadGenerationRef / detailGenerationRef: リクエストごとに増やす世代番号。完了時に自分が最新か判定する。
   const activeSessionIdRef = useRef(connection.sessionId);
   const reloadGenerationRef = useRef(0);
   const detailGenerationRef = useRef(0);
   activeSessionIdRef.current = connection.sessionId;
 
+  // 【補足】ワークフロータスクのスナップショットを再取得する。
+  // 1. セッションが無ければ状態をクリアして終了。
+  // 2. 別セッションのスナップショットが残っていれば捨てる（同じセッションなら表示を維持したまま更新）。
+  // 3. コマンド一覧の更新は投げっぱなし（fire-and-forget）にし、タスク取得の成否だけでページを制御する。
+  // 4. 応答が返った時点で世代・セッションが変わっていたら結果を破棄する（競合状態 race condition 対策）。
   const reload = useCallback(async () => {
     const sessionId = connection.sessionId;
     const generation = ++reloadGenerationRef.current;
@@ -99,6 +123,12 @@ export function WorkflowRunsPage({
       // banner, and a persistently failing refresh made the page unusable
       // while task status worked fine. The user still hears about it:
       // refreshCommands dispatches its own notice before throwing.
+      // ページの表示可否を決めるのはタスク取得だけ。supported-commands の更新は補助的なもの —
+      // 同じ Promise.all に入れていた頃は、その失敗で取得済みのスナップショットが捨てられ、
+      // 3 つのタブすべてが読み込みエラーのバナーの裏に隠れていた。また更新が失敗し続けると、
+      // タスク状態は正常なのにページが使えなくなっていた。ユーザーへの通知は失われない:
+      // refreshCommands は例外を投げる前に自前で通知を出す。
+      // 【補足】`void` は Promise を意図的に待たないことを示す（lint の floating promise 警告対策）。
       void actions.refreshCommands().catch(() => {});
       const nextSnapshot = await actions.getWorkflowTasks();
       if (
@@ -129,10 +159,12 @@ export function WorkflowRunsPage({
     }
   }, [actions, connection.sessionId]);
 
+  // 【補足】reload はセッション ID が変わると作り直されるので、マウント時とセッション切替時に再取得される。
   useEffect(() => {
     void reload();
   }, [reload]);
 
+  // 【補足】セッションが切り替わったら、実行中表示・選択中の定義・詳細などセッション固有の UI 状態をリセットする。
   useEffect(() => {
     setStartingName(null);
     setStartError(false);
@@ -142,9 +174,13 @@ export function WorkflowRunsPage({
     // Session A's failure banner must not render over session B: reload
     // clears this only on success, so without the reset a hanging load on
     // B leaves A's 'failed' banner up for a session that never failed.
+    // セッション A の失敗バナーをセッション B の上に表示してはならない: reload はこれを成功時にしか
+    // クリアしないので、リセットしないと B の読み込みが止まったままのとき、一度も失敗していない
+    // セッションに A の「失敗」バナーが出続けてしまう。
     setLoadError(false);
   }, [connection.sessionId]);
 
+  // 【補足】タブのバッジに表示する件数（kind === 'workflow' のタスクのみ数える）。
   const counts = useMemo(() => {
     let active = 0;
     let history = 0;
@@ -163,6 +199,9 @@ export function WorkflowRunsPage({
 
   // A definition that disappears from the list (deleted file, scope change)
   // takes its expanded detail with it rather than showing stale content.
+  // 一覧から消えた定義（ファイル削除、スコープ変更）は、古い内容を表示し続けるのではなく、
+  // 展開中の詳細も一緒に閉じる。
+  // 【補足】世代番号を進めて、読み込み中の詳細リクエストの結果も無効化している。
   useEffect(() => {
     if (
       selectedWorkflow !== null &&
@@ -179,6 +218,8 @@ export function WorkflowRunsPage({
     }
   }, [savedWorkflows, selectedWorkflow]);
 
+  // 【補足】保存済みワークフローの詳細（メタ情報・フェーズ・スクリプト本体）を読み込む。
+  // reload と同じく、世代番号とセッション ID で古い応答を破棄する。
   const loadDetail = useCallback(
     async (name: string) => {
       const sessionId = activeSessionIdRef.current;
@@ -209,6 +250,8 @@ export function WorkflowRunsPage({
     [actions],
   );
 
+  // 【補足】カードをクリックしたときの開閉。同じ定義（name と source の組で同一性を判定）なら閉じ、
+  // 別の定義なら選択を切り替えて詳細を読み込む。
   const toggleDetail = useCallback(
     (workflow: SavedWorkflow) => {
       if (
@@ -228,6 +271,7 @@ export function WorkflowRunsPage({
     [loadDetail, selectedWorkflow],
   );
 
+  // 【補足】ワークフロー名 → 実行履歴（開始時刻の新しい順）。保存済みカードの「最近の実行」表示に使う。
   const recentRunsByName = useMemo(() => {
     const byName = new Map<string, DaemonSessionTaskWithWorkflowStatus[]>();
     for (const task of snapshot?.tasks ?? []) {
@@ -243,6 +287,8 @@ export function WorkflowRunsPage({
     return byName;
   }, [snapshot]);
 
+  // 【補足】TasksStatusMessage のポーリングで新しいスナップショットが届いたときのコールバック。
+  // 現在のセッション以外のものは無視する。依存配列が [] なので関数の同一性が保たれ、子の再描画を抑える。
   const handleTasksChange = useCallback(
     (nextSnapshot: DaemonSessionWorkflowTasksStatus) => {
       if (nextSnapshot.sessionId !== activeSessionIdRef.current) return;
@@ -251,11 +297,14 @@ export function WorkflowRunsPage({
     [],
   );
 
+  // 【補足】実行開始後は active タブへ切り替え、親（App.tsx）にも通知する。
   const handleWorkflowRunStarted = useCallback(() => {
     setTab('active');
     onWorkflowRunStarted?.();
   }, [onWorkflowRunStarted]);
 
+  // 【補足】保存済みワークフローを実行する。実行中は startingName にその名前を入れて全実行ボタンを無効化し、
+  // started が false または例外なら startError を立てる。セッションが途中で切り替わったら結果を反映しない。
   const runSavedWorkflow = useCallback(
     async (workflow: SavedWorkflow) => {
       const sessionId = activeSessionIdRef.current;
@@ -279,6 +328,12 @@ export function WorkflowRunsPage({
     [actions, handleWorkflowRunStarted, reload],
   );
 
+  // 【補足】描画の分岐: セッションなし → 案内 / 初回読み込み中 → ローディング / それ以外 → タブ内容。
+  // 下の JSX コメント（forceMount について）の訳:
+  // forceMount にしている理由: スナップショットのライブ更新経路はこれらのペイン内のポーラーだけであり、
+  // Radix は非アクティブなペインをアンマウントする — そのため既定の 'saved' タブを開いている間、
+  // Active/History のバッジと保存済みカードの最近の実行一覧が、最後の reload 時点の値で固まっていた。
+  // Radix は強制マウントされた内容を非アクティブ時に非表示のまま保持するので、生き続けるのはポーラーだけ。
   return (
     <div className={styles.root}>
       <Tabs
@@ -493,6 +548,9 @@ export function WorkflowRunsPage({
   );
 }
 
+// 【補足】保存済みワークフロー 1 件の展開詳細。読み込み中 / 取得不可・失敗（再試行ボタン付き）/
+// 読み込み済み（説明・使いどころ・メタ情報のエラー・フェーズ一覧・最近の実行・スクリプト本体）を表示する。
+// 状態は親（WorkflowRunsPage）が持ち、ここは表示だけを担当する。
 function SavedWorkflowDetail({
   id,
   name,
@@ -648,7 +706,9 @@ function SavedWorkflowDetail({
   );
 }
 
-/** Wrap the script in a JS fence, using a longer fence than any run of backticks inside it. */
+/** Wrap the script in a JS fence, using a longer fence than any run of backticks inside it. （スクリプトを JS のコードフェンスで囲む。フェンスには、スクリプト内のどのバッククォート連続よりも長いものを使う） */
+// 【補足】Markdown として描画するため。例: スクリプト内に ``` があれば ```` で囲み、フェンスが途中で閉じないようにする。
+// 最低でも 3 個（2 + 1）。末尾に改行が無ければ 1 つ補う。
 function fenceScript(script: string): string {
   const longest = Math.max(
     2,

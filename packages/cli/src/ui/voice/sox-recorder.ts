@@ -26,7 +26,7 @@ import type {
 const SILENCE_EFFECT_ARGS = ['silence', '1', '0.1', '3%', '1', '2.0', '3%'];
 const MAX_STDERR_LENGTH = 4096;
 
-// 【補足】stderr の保持上限（文字数）。長時間録音でメモリを使いすぎないよう、エラー表示用に先頭だけ残す。
+// 【補足】上の MAX_STDERR_LENGTH は stderr の保持上限（文字数）。長時間録音でメモリを使いすぎないよう、エラー表示用に先頭だけ残す。
 // toSoxError: spawn の ENOENT（sox コマンドが無い）をインストールを促すメッセージに変換する。
 function toSoxError(error: Error): Error {
   if ((error as NodeJS.ErrnoException).code === 'ENOENT') {

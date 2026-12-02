@@ -87,7 +87,8 @@ export async function containerTrustedDirectories(
   // Close over canonical lookup roots, including Node's global search paths.
   //
   // 日本語
-  // Node.js のグローバル検索パスも含め、正規化した検索ルートをクロージャーに保持する。
+  // Node.js のグローバル検索パスも含め、正規化した検索ルートの閉包（追加したルートからさらに辿れるものまで含めた全体）を求める。
+  // 【補足】ここでの "close over" は JavaScript のクロージャーではなく「推移的に辿り尽くす」の意味。
   for (const root of roots) {
     signal.throwIfAborted();
     const lookup = createRequire(join(root, 'cli.js')).resolve.paths(

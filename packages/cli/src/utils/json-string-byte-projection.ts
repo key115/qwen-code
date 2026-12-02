@@ -147,7 +147,7 @@ export function truncateJsonStringPayload(
 
 // 【補足】JSON.stringify(value) 全体（両端の `"` 込み）が jsonByteBudget バイト以内になるよう value を切り詰める入口関数。
 // 見積もりで切り詰めた後、念のため実際に JSON.stringify して検証し、それでも超える場合は
-// マーカーだけ（さらにそれも入らなければ空文字）にフォールバックする。
+// マーカー（予算に収まる先頭部分）だけ、さらにそれも入らなければ空文字にフォールバックする。
 export function projectJsonStringToByteBudget(
   value: string,
   jsonByteBudget: number,

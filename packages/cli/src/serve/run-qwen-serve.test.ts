@@ -1228,6 +1228,7 @@ interface AcpUpgradeWireResponse {
  * omit it — a default parameter would swallow an explicit undefined);
  * `onSocket` observes the client socket; `onRequest` observes the outgoing
  * request before it is sent.
+ *
  * 日本語
  * 生のアップグレード要求を送るプローブ（`ws` クライアントは使わない）: デーモンが /acp の
  * WebSocket アップグレードに返したステータスと Retry-After ヘッダーで解決する。ソケットが
@@ -1283,6 +1284,7 @@ function probeAcpUpgradeWireResponse(
  * snapshot read is its first awaited step) so a test can keep the
  * pre-transport park window open deterministically. `bootStarted` resolves
  * once the boot begins; `releaseBoot` lets it proceed.
+ *
  * 日本語
  * 遅延起動 runtime のブートを buildRuntime の中で止めておく（最初の await がトラスト
  * ポリシーのスナップショット読み込みなので、そこを差し替える）。これにより、トランスポート確立前の
@@ -2589,6 +2591,7 @@ describe('workspace skill settings persistence', () => {
  * the runQwenServe boot path itself stays integration-tested
  * end-to-end via the daemon-process tests in
  * `integration-tests/cli/qwen-serve-routes.test.ts`.
+ *
  * 日本語
  * #4297 の取り込み 7（deepseek S1、#3262690842 への対応）。`context.fileName` の抽出ロジックを
  * 固定し、回帰で P2-1 バグ（ワークスペースが `AGENTS.md` などを設定していても init が既定の
@@ -3313,6 +3316,7 @@ B6U6dT+UdA==
  * A leaf signed by a SELF-SIGNED issuer carrying `basicConstraints CA:FALSE`.
  * Chain geometry alone calls this anchored; OpenSSL refuses the issuer the
  * purpose of signing and every handshake fails INVALID_PURPOSE.
+ *
  * 日本語
  * `basicConstraints CA:FALSE` を持つ「自己署名の」発行者が署名したリーフ。チェーンの形だけを見れば
  * アンカー済みに見えるが、OpenSSL はその発行者に署名目的を認めず、すべてのハンドシェイクが
@@ -3365,6 +3369,7 @@ c9BNon/M6I0=
  * host — the shape `openssl req -x509` produces without an explicit CA
  * extension. Measured on Node 22: trusted as its own anchor at depth 0, it
  * handshakes fine, so the CA constraint must not be applied here.
+ *
  * 日本語
  * ループバックホストをカバーする `basicConstraints CA:FALSE` の自己署名リーフ — 明示的な CA 拡張なしで
  * `openssl req -x509` が生成する形。Node 22 で実測: 自分自身をアンカーとして深さ 0 で信頼すると
@@ -3398,6 +3403,7 @@ FWlN+yXXWHUsIHCosHSqesOhS4qlxDoYihsggPJ2rWnibwMr7t6GC0Bo5xsMRWFS
  * as an issuer (`X509_check_ca` returns 3, not 2). Measured on Node 22 /
  * OpenSSL 3 with this very pair: serving the leaf with this root as the trust
  * store handshakes `authorized: true, status 200`.
+ *
  * 日本語
  * X.509 **v1** の自己署名ルートが署名したリーフ — 拡張が一切無いので `basicConstraints` も無い。
  * `X509Certificate.ca` は明示的な `CA:FALSE` と同様に `false` を返すが、OpenSSL は v1 証明書を
@@ -3450,6 +3456,7 @@ sxyEYG5sNF7HPXac1j3PqROJ8O1X1lpXWyd2MChHhhCnFCteAQ==
  * OpenSSL 3 with a real `tls.createServer`/`tls.connect` handshake using this
  * exact file as both the served chain and the trust store:
  * `authorized=false code=INVALID_PURPOSE`.
+ *
  * 日本語
  * リーフ <- 明示的な `basicConstraints CA:FALSE` を持つ中間証明書 <- CA:TRUE の自己署名ルート。
  * チェーンの形は完全で終端は CA なので、発行能力以外のチェックはすべて通ってしまう。
@@ -3525,6 +3532,7 @@ E6mwm4nEjVj2B5cT62Pv
  * the extension's presence alone called this anchored. Measured on Node
  * v22.23.0 / OpenSSL 3.0.13 with this exact file as the served chain and the
  * trust store: `authorized=false code=INVALID_PURPOSE`.
+ *
  * 日本語
  * 他の拡張は持つが `basicConstraints` も `keyCertSign` も「持たない」自己署名 v3 ルートが署名したリーフ —
  * 最小限の `openssl req -x509` 設定。`.ca` は false で basicConstraints の OID も無いので、拡張の有無だけを
@@ -3579,6 +3587,7 @@ mptrWqez+gyVuWc=
  * (`X509_check_ca` returns 4) and the same measurement returns
  * `authorized=true`, so warning on it would send an operator to reissue a CA
  * that already works.
+ *
  * 日本語
  * 上の形に対する対照群: 形は同じだが、ルートが `basicConstraints` の代わりに `keyUsage keyCertSign` を持つ。
  * OpenSSL はこれを受け入れ（`X509_check_ca` が 4 を返す）、同じ実測で `authorized=true` になる。
@@ -3633,6 +3642,7 @@ lL9BpPKvalzsE/s0y64+00JmSW6oWzLfMg==
  * refuses it. Measured on Node v22.23.0 / OpenSSL 3.0.13 with this file as
  * the served chain and the trust store: `authorized=false
  * code=INVALID_PURPOSE`.
+ *
  * 日本語
  * X.509 v1 の「中間」証明書（`-extfile` なしの `openssl x509 -req`、旧来の手順）が本物の CA:TRUE ルートの下で
  * 署名したリーフ。v1 の「ルート」を信頼させる例外は中間証明書には及ばない: OpenSSL は拒否する。
@@ -3706,6 +3716,7 @@ XfHP3tzFMIHT/tvv1dVrWFnYMgOQ30vUE0ddHXIpk0cFVAlQW4+BJw==
  * leaf+intermediate, `NODE_EXTRA_CA_CERTS` = the root):
  * `{"clientError":"PATH_LENGTH_EXCEEDED"}`, and `openssl verify` reports
  * `error 25 … path length constraint exceeded`.
+ *
  * 日本語
  * `pathlen:0` のルート -> 中間 1 つ -> デーモンのリーフ、という形 — 個々の証明書はどれも検証が通るのに
  * チェーン全体としては通らない。Node v22.23.0 / OpenSSL 3.0.13 でワーカーと同じ形
@@ -3781,6 +3792,7 @@ z8EF1AJ+8689DK5PojVAsyu8QZDPpluZOR9/nkygdWkgj3J9RtMg3Q==
  * on `checkIssued` never finds it — `int.ca` is false, `openssl verify`
  * reports `error 79 … invalid CA certificate`, and the worker-shape handshake
  * is refused.
+ *
  * 日本語
  * `basicConstraints critical CA:TRUE` を持つが keyUsage に `keyCertSign` を「含まない」中間証明書。
  * 同じホストで実測: `leaf.checkIssued(int)` は false だが `leaf.verify(int.publicKey)` は true —
@@ -3853,6 +3865,7 @@ uuMybpJUFN/3vvC2k9oJw7hlWQ/QRDzpWrWXQNUi0VtYoFkEefm81T0=
  * intermediates below it, so the constraint is satisfied exactly at its limit.
  * Measured in the worker shape: `authorized: true`, and `openssl verify` says
  * OK. This is the arm an off-by-one in the constraint check cries wolf on.
+ *
  * 日本語
  * 同じ `pathlen:0` ルートがデーモンのリーフを「直接」発行したもの — その下に中間が 0 個なので、
  * 制約をちょうど上限で満たす。ワーカー形で実測: `authorized: true`、`openssl verify` も OK。
@@ -3887,6 +3900,7 @@ HVr9fDVzYBMysDqcBmD/p0vkVolkkgrxk1RaPHYWzh4CU6S3QHazTqU+wxFcC+HJ
  * `error 32 … key usage does not include certificate signing`, and the real
  * worker-shape handshake (fullchain as the trust store) fails with that same
  * text — NOT `INVALID_PURPOSE`, and not for the reason `CA:FALSE` would give.
+ *
  * 日本語
  * `basicConstraints critical CA:TRUE` を持つが keyUsage に `keyCertSign` を含まない「自己署名」ルートが
  * 署名したリーフ — keyUsage を明記した extfile で証明書署名を書き忘れたときに `openssl req -x509` が生成する形。
@@ -4156,6 +4170,7 @@ FD7Sc2l6Dh2GBS56ZA==
  * "error 26 at 1 depth lookup: unsuitable certificate purpose". The file
  * includes the root so the chain anchors — only the purpose fails. Not a
  * real secret.
+ *
  * 日本語
  * CA である（basicConstraints CA:TRUE、keyCertSign）が `extendedKeyUsage=clientAuth` を持つ中間証明書が
  * 署名したリーフ — 多目的な社内 CA を誤った用途テンプレートで再発行すると生じる形。OpenSSL はサーバー用途の
@@ -4230,6 +4245,7 @@ gupdQ6qWEKa1z147s84N7ASbhYZhnluZs9t4gpYZ8PavMSggcPhYPxLDFshHkqo=
  * The same chain with a serverAuth-EKU intermediate — the control that
  * authorizes (measured on Node v22.23.2: `authorized: true`) and keeps the
  * chain-wide EKU rule from crying wolf. Not a real secret.
+ *
  * 日本語
  * 同じチェーンで中間証明書が serverAuth EKU を持つもの — 認可される対照群（Node v22.23.2 で実測:
  * `authorized: true`）で、チェーン全体に EKU 規則を適用しても誤警報しないことを保証する。本物の秘密情報ではない。
@@ -5740,6 +5756,7 @@ describe.skipIf(!loaderOracleAvailable)('describeWorkerTlsTrustGaps', () => {
  * `validatePolicyConfig` helper. Lock the contract so a future
  * refactor can't silently remove the `InvalidPolicyConfigError`
  * class or the validation paths.
+ *
  * 日本語
  * Wenshao レビュー #4335 / 3272493818 — `validatePolicyConfig` ヘルパーの正常系テスト。
  * 将来のリファクタリングで `InvalidPolicyConfigError` クラスや検証経路が黙って消えないよう契約を固定する。
@@ -6009,6 +6026,7 @@ describe('runQwenServe Conversations directory configuration', () => {
  * Integration test: verify daemon logger is initialized and written to
  * during `runQwenServe` boot + shutdown. Uses a fake bridge to avoid
  * spawning real `qwen --acp` child processes.
+ *
  * 日本語
  * 結合テスト: `runQwenServe` のブートとシャットダウン中にデーモンロガーが初期化され、書き込まれることを確認する。
  * 本物の `qwen --acp` 子プロセスを起動しないようにフェイクのブリッジを使う。
@@ -9146,6 +9164,7 @@ describe('runQwenServe deployment profiles', () => {
  * `permissionResponseTimeoutMs` (e.g. config- or NaN-derived) must fail
  * loud rather than reach the bridge, where it would be treated as the
  * "disabled" sentinel and silently drop the permission deadline.
+ *
  * 日本語
  * 埋め込み用 `runQwenServe` API のブート検証: 有限でない `permissionResponseTimeoutMs`（設定由来や NaN 由来など）は、
  * ブリッジに届く前に大きな音を立てて失敗しなければならない。ブリッジに届くと「無効化」の番兵値として扱われ、
@@ -9256,6 +9275,7 @@ describe('runQwenServe permissionResponseTimeoutMs validation', () => {
 /**
  * The budget is resolved at boot and reported. Whether it also sizes a child
  * depends on `childHeapMode`, which defaults to `observe` and sizes nothing.
+ *
  * 日本語
  * 予算（memory budget）はブート時に解決され、報告される。それが子プロセスのヒープサイズも決めるかどうかは
  * `childHeapMode` 次第で、既定値は `observe`（観測のみで何もサイズ指定しない）。
@@ -10177,6 +10197,7 @@ describe('runQwenServe initializeTimeoutMs validation', () => {
  * itself: only an operator `NODE_EXTRA_CA_CERTS` pointing at the root closes
  * the gap, which is what makes it able to tell the env wiring apart from a
  * hard-coded `undefined`.
+ *
  * 日本語
  * （直前の // コメントの訳）有効期間が完全に過去（notAfter = 2020-01-02）の自己署名 localhost 証明書/鍵。
  * 本物の秘密情報ではない — しかも既に期限切れなので二重に無価値。ブート時の期限切れガードの検証に使う。
@@ -22175,6 +22196,8 @@ describe('runQwenServe channel worker supervisor', () => {
     }
   });
 
+  // 【補足】不正な serve.channels 設定（all と名前の混在、スカラー値、文字列以外の要素、すべて拒否される名前）でも、
+  // 素のデーモンが正常稼働を続けることを確認。
   it.each([
     { label: 'mixed all', channels: ['all', 'telegram'] },
     { label: 'scalar', channels: 'telegram' },
@@ -22221,6 +22244,7 @@ describe('runQwenServe channel worker supervisor', () => {
     },
   );
 
+  // 【補足】安全でないチャネル名（制御文字や双方向制御文字を含む等）を無視し、制御バイトを出力（ログ等）しないことを確認。
   it('ignores unsafe configured channel names without writing control bytes', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-channel-unsafe-startup-')),
@@ -22287,6 +22311,7 @@ describe('runQwenServe channel worker supervisor', () => {
     }
   });
 
+  // 【補足】設定されたチャネルが信頼されていないワークスペース由来でも、デーモンは正常稼働を続けることを確認。
   it('keeps a bare daemon healthy when configured channels are untrusted', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-channel-untrusted-startup-')),
@@ -22321,6 +22346,7 @@ describe('runQwenServe channel worker supervisor', () => {
     }
   });
 
+  // 【補足】チャネルのリース（他プロセスとの排他）が使用中でも、デーモンは正常稼働を続けることを確認。
   it('keeps a bare daemon healthy when the configured channel lease is busy', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-channel-busy-startup-')),
@@ -22359,6 +22385,7 @@ describe('runQwenServe channel worker supervisor', () => {
     }
   });
 
+  // 【補足】設定済みチャネルワーカーの起動失敗を報告しつつ、デーモンは停止しないことを確認。
   it('reports configured channel worker startup failure without stopping the daemon', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-channel-failed-startup-')),
@@ -22437,6 +22464,10 @@ describe('runQwenServe channel worker supervisor', () => {
       // The daemon kept serving without the channel it was configured to
       // host. Before the restore record this read `stopped`, which is what a
       // channel nobody asked for reads as.
+      //
+      // 日本語
+      // デーモンは、ホストするよう設定されたチャネル無しで提供を続けた。復元記録の導入前はこれが `stopped` と読まれており、
+      // それは誰も要求していないチャネルの表示と同じだった。
       expect(JSON.parse(listed)).toMatchObject({
         instances: {
           telegram: {
@@ -22497,6 +22528,7 @@ describe('runQwenServe channel worker supervisor', () => {
     }
   });
 
+  // 【補足】マネージャーの構築に失敗しても、設定済みチャネルの起動は緩やかな失敗（fail-soft）に留まることを確認。
   it('keeps configured startup fail-soft when manager construction fails', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-channel-manager-startup-')),
@@ -22530,6 +22562,7 @@ describe('runQwenServe channel worker supervisor', () => {
     }
   });
 
+  // 【補足】起動時のマネージャー片付けとリース片付けの両方が失敗しても、デーモンは準備完了のままであることを確認。
   it('stays ready when configured startup manager and lease cleanup both fail', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-channel-manager-cleanup-')),
@@ -22578,6 +22611,7 @@ describe('runQwenServe channel worker supervisor', () => {
     }
   });
 
+  // 【補足】起動時の片付けが確認できない場合は、チャネルのリースを保持したまま準備完了を保つことを確認（二重起動を防ぐため）。
   it('retains the channel lease and stays ready when configured startup cleanup is unconfirmed', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-channel-cleanup-startup-')),
@@ -22624,6 +22658,7 @@ describe('runQwenServe channel worker supervisor', () => {
     }
   });
 
+  // 【補足】ブート後に HTTP API でチャネルを有効化・照会・冪等な再適用・停止できることを確認。
   it('enables, queries, idempotently reapplies, and stops channels after boot', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-channel-runtime-control-')),
@@ -22760,6 +22795,7 @@ describe('runQwenServe channel worker supervisor', () => {
     }
   });
 
+  // 【補足】同時に来た最初の PUT が 1 つのマネージャーとワーカーに集約される（single-flight）ことを確認。
   it('single-flights concurrent first PUTs through one manager and worker', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-channel-runtime-race-')),
@@ -22820,6 +22856,7 @@ describe('runQwenServe channel worker supervisor', () => {
     }
   });
 
+  // 【補足】マネージャー作成中の最初の PUT の後ろに DELETE が順序付けられることを確認。
   it('orders DELETE behind a first PUT that is still creating the manager', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-channel-runtime-fifo-')),
@@ -22884,6 +22921,7 @@ describe('runQwenServe channel worker supervisor', () => {
     }
   });
 
+  // 【補足】マネージャー作成前にシャットダウンが始まったら、チャネルの変更要求を拒否することを確認。
   it('rejects channel mutations once shutdown starts before manager creation', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-channel-runtime-drain-')),
@@ -22933,6 +22971,7 @@ describe('runQwenServe channel worker supervisor', () => {
     expect(workerFactory).not.toHaveBeenCalled();
   });
 
+  // 【補足】未知の runtime 選択は、リース予約や起動の前に拒否することを確認。
   it('rejects an unknown runtime selection before reserving or starting', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-channel-runtime-unknown-')),
@@ -22983,6 +23022,7 @@ describe('runQwenServe channel worker supervisor', () => {
     }
   });
 
+  // 【補足】最初の runtime PUT で、単独起動のチャネルサービスとの競合を報告することを確認。
   it('reports a standalone service conflict on the first runtime PUT', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-channel-runtime-conflict-')),
@@ -23045,6 +23085,7 @@ describe('runQwenServe channel worker supervisor', () => {
     }
   });
 
+  // 【補足】並行する runtime のリースが使用中のままなら、型付きの競合エラーを報告することを確認。
   it('reports a typed conflict when a concurrent runtime lease stays busy', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-channel-runtime-race-')),
@@ -23105,6 +23146,7 @@ describe('runQwenServe channel worker supervisor', () => {
     }
   });
 
+  // 【補足】resolveOnListen の後でワーカー起動が失敗した場合、リスナーを閉じることを確認。
   it('closes the listener when worker startup fails after resolveOnListen', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-channel-worker-fail-')),
@@ -23157,6 +23199,7 @@ describe('runQwenServe channel worker supervisor', () => {
     }
   });
 
+  // 【補足】強制的な設定リコンサイルを通じて再読み込みすることを確認。
   it('reloads through a forced settings reconcile', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-channel-worker-reload-')),
@@ -23205,6 +23248,7 @@ describe('runQwenServe channel worker supervisor', () => {
     }
   });
 
+  // 【補足】複数ワークスペース間でチャネルの所有関係が曖昧な場合、ハンドルを公開する前に拒否することを確認。
   it('rejects ambiguous multi-workspace channel ownership before exposing a handle', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-channel-worker-plan-')),
@@ -23267,6 +23311,7 @@ describe('runQwenServe channel worker supervisor', () => {
     expect(supervisorFactory).not.toHaveBeenCalled();
   });
 
+  // 【補足】プライマリだけのデーモンに secondary 専用のワーカーを追加したことが記録されることを確認。
   it('records a secondary-only worker added to a primary-only daemon', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-dynamic-worker-pidfile-')),
@@ -23373,6 +23418,7 @@ describe('runQwenServe channel worker supervisor', () => {
     }
   });
 
+  // 【補足】ワークスペースごとに別々のワーカーを統括・永続化し、動的に削除（hot-remove）できることを確認。
   it('orchestrates, persists, and hot-removes distinct workspace workers', async () => {
     const previousSharedSecret = process.env['QWEN_SHARED_WEBHOOK_SECRET'];
     process.env['QWEN_SHARED_WEBHOOK_SECRET'] = 'primary-secret';
@@ -23801,6 +23847,7 @@ describe('runQwenServe channel worker supervisor', () => {
     }
   });
 
+  // 【補足】チャネルワーカーは runtime マウント後に起動し、ブリッジのシャットダウン前に停止する順序であることを確認。
   it('starts the channel worker after runtime mount and stops it before bridge shutdown', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-channel-worker-')),
@@ -23880,6 +23927,7 @@ describe('runQwenServe channel worker supervisor', () => {
     expect(pidfile.removeServeServiceInfo).toHaveBeenCalledWith(process.pid);
   });
 
+  // 【補足】通常のデーモンに Managed ルートをマウントする場合、シグナル処理は監督側アプリケーションに任せることを確認。
   it('lets the supervising application own signals while mounting Managed routes on the ordinary daemon', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-unified-managed-')),
@@ -23935,6 +23983,7 @@ describe('runQwenServe channel worker supervisor', () => {
     }
   });
 
+  // 【補足】Managed の端末（terminal）アップグレードを本物のローカル入口経由で中継し、ブラウザの認証情報（Cookie 等）を漏らさないことを確認。
   it('relays a Managed terminal upgrade through the real local front door without leaking browser credentials', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-managed-terminal-')),
@@ -24076,6 +24125,9 @@ describe('runQwenServe channel worker supervisor', () => {
           ];
           // One write makes client-head part of the server's upgrade head,
           // rather than a later WebSocket data frame.
+          //
+          // 日本語
+          // 1 回の書き込みにすることで、client-head が後の WebSocket データフレームではなく、サーバーのアップグレード head の一部になる。
           socket.write(lines.join('\r\n') + 'client-head');
         });
         clientSocket = socket;
@@ -24164,6 +24216,10 @@ describe('runQwenServe channel worker supervisor', () => {
       const upstreamClosed = new Promise<void>((resolve) => {
         // The peer reads EOF as 'end'; a full 'close' also requires its
         // writable side to close, so either proves the tunnel was torn down.
+        //
+        // 日本語
+        // 相手は EOF を 'end' として読む。完全な 'close' には書き込み側のクローズも必要なので、
+        // どちらが来てもトンネルが破棄されたことの証明になる。
         peerSocket!.once('close', resolve);
         peerSocket!.once('end', resolve);
       });
@@ -24179,6 +24235,7 @@ describe('runQwenServe channel worker supervisor', () => {
     }
   });
 
+  // 【補足】2 回目のシャットダウンシグナルでは、チャネルワーカー・ブリッジ・PID ファイルを強制終了/削除することを確認。
   it('force-kills channel worker, bridge, and pidfile on a second shutdown signal', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-channel-worker-force-')),
@@ -24257,6 +24314,7 @@ describe('runQwenServe channel worker supervisor', () => {
     }
   });
 
+  // 【補足】SIGHUP をグレースフルシャットダウンへ回し、そのリスナーを取り除くことを確認。
   it('routes SIGHUP through graceful shutdown and removes its listener', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-sighup-shutdown-')),
@@ -24307,6 +24365,7 @@ describe('runQwenServe channel worker supervisor', () => {
     }
   });
 
+  // 【補足】チャネルワーカーの終了が確認できなかった場合、グレースフルシャットダウンを再試行できることを確認。
   it('retries graceful shutdown after an unconfirmed channel worker exit', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-channel-worker-stuck-')),
@@ -24420,6 +24479,7 @@ describe('runQwenServe channel worker supervisor', () => {
     }
   });
 
+  // 【補足】ACP プロセスのシャットダウンだけが失敗した場合は、最初のシグナルで終了することを確認。
   it('exits on the first signal when only ACP process shutdown fails', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-channel-acp-error-')),
@@ -24494,6 +24554,7 @@ describe('runQwenServe channel worker supervisor', () => {
     }
   });
 
+  // 【補足】ACP のシャットダウンも失敗した場合、再試行対象はチャネルワーカーのエラーだけであることを確認。
   it('retries only the channel worker error when ACP process shutdown also fails', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-channel-combined-error-')),
@@ -24578,6 +24639,7 @@ describe('runQwenServe channel worker supervisor', () => {
     }
   });
 
+  // 【補足】ライフサイクル集約が再試行可能なワーカーエラーを包んでいる場合も、チャネルのリースを保持することを確認。
   it('keeps the channel lease when lifecycle aggregation wraps the retryable worker error', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-channel-aggregate-error-')),
@@ -24658,6 +24720,7 @@ describe('runQwenServe channel worker supervisor', () => {
     }
   });
 
+  // 【補足】再試行可能な close が reject する前に、ロガーのフラッシュ待ちに上限を設けることを確認。
   it('bounds the logger flush before allowing a retryable close to reject', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-channel-log-stuck-')),
@@ -24744,6 +24807,7 @@ describe('runQwenServe channel worker supervisor', () => {
     expect(fs.readFileSync(logPath, 'utf8')).toContain('daemon stopped');
   });
 
+  // 【補足】失敗したチャネル撤去を再試行する際、ブリッジを強制停止することを確認。
   it('force-stops the bridge while retrying a failed channel teardown', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-channel-bridge-stuck-')),
@@ -24797,6 +24861,7 @@ describe('runQwenServe channel worker supervisor', () => {
     expect(pidfile.removeServeServiceInfo).toHaveBeenCalledWith(process.pid);
   });
 
+  // 【補足】旧来のフォールバック片付け経路で、serve 所有の PID ファイルを削除することを確認。
   it('removes serve-owned pidfile through the legacy fallback cleanup path', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-channel-worker-fallback-')),
@@ -24841,6 +24906,7 @@ describe('runQwenServe channel worker supervisor', () => {
     expect(pidfile.removeServiceInfo).toHaveBeenCalledTimes(1);
   });
 
+  // 【補足】serve 所有でない PID ファイルは、フォールバック片付けでも削除しないことを確認。
   it('keeps non-serve-owned pidfiles in the legacy fallback cleanup path', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-channel-worker-fallback-')),
@@ -24881,6 +24947,7 @@ describe('runQwenServe channel worker supervisor', () => {
     expect(pidfile.removeServiceInfo).not.toHaveBeenCalled();
   });
 
+  // 【補足】ワーカーの PID ファイルのメタデータが書けなくても serve は稼働を続けることを確認。
   it('keeps serve running when worker pidfile metadata cannot be written', async () => {
     const stderr = vi
       .spyOn(process.stderr, 'write')
@@ -24930,6 +24997,7 @@ describe('runQwenServe channel worker supervisor', () => {
     }
   });
 
+  // 【補足】再起動したワーカーが準備完了になったら、serve 所有の PID ファイルを更新することを確認。
   it('updates the serve-owned pidfile when a restarted worker becomes ready', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-channel-worker-ready-')),
@@ -24982,6 +25050,7 @@ describe('runQwenServe channel worker supervisor', () => {
     }
   });
 
+  // 【補足】チャネルワーカーのログと終了情報がデーモンログへ転送されることを確認。
   it('forwards channel worker log and exit details into the daemon log', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-channel-worker-log-')),
@@ -25059,6 +25128,7 @@ describe('runQwenServe channel worker supervisor', () => {
     }
   });
 
+  // 【補足】ワイルドカードホストにバインドした場合、ワーカーにはループバックのデーモン URL を渡すことを確認。
   it('passes a loopback daemon URL to workers when serve binds a wildcard host', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-channel-worker-loopback-')),
@@ -25098,6 +25168,7 @@ describe('runQwenServe channel worker supervisor', () => {
     }
   });
 
+  // 【補足】明示指定/設定由来のチャネルそれぞれについて、runtime 起動期限の経過後に後片付けすることを確認。
   it.each(['explicit', 'configured'])(
     'cleans up %s channels after the runtime startup deadline',
     async (source) => {
@@ -25180,6 +25251,7 @@ describe('runQwenServe channel worker supervisor', () => {
     },
   );
 
+  // 【補足】準備完了後のチャネルワーカーが終了した場合に警告を報告することを確認。
   it('reports a warning when the ready channel worker exits', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-channel-worker-status-')),
@@ -25261,6 +25333,7 @@ describe('runQwenServe channel worker supervisor', () => {
     }
   });
 
+  // 【補足】ワーカーが準備完了前に終了した場合、serve の起動を失敗させることを確認。
   it('fails serve startup when the worker exits before ready', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-channel-worker-fail-')),
@@ -25298,6 +25371,7 @@ describe('runQwenServe channel worker supervisor', () => {
     expect(pidfile.removeServeServiceInfo).toHaveBeenCalledWith(process.pid);
   });
 
+  // 【補足】listen 後にチャネルのグループ化が起動を拒否した場合、runtime を排出することを確認。
   it('drains the runtime when channel grouping rejects startup after listen', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-channel-untrusted-')),
@@ -25327,6 +25401,7 @@ describe('runQwenServe channel worker supervisor', () => {
     expect(pidfile.removeServeServiceInfo).toHaveBeenCalledWith(process.pid);
   });
 
+  // 【補足】チャネルの片付けも失敗した場合に、元の起動失敗の理由を保持することを確認。
   it('preserves the startup reason when channel cleanup also fails', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-channel-startup-cleanup-')),
@@ -25368,6 +25443,7 @@ describe('runQwenServe channel worker supervisor', () => {
     }
   });
 
+  // 【補足】起動失敗時にワーカーの終了を確認できない場合、serve の所有者（リース）を生かしたままにすることを確認。
   it('keeps the serve owner alive when failed startup cannot confirm worker exit', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-channel-worker-retained-')),
@@ -25458,6 +25534,7 @@ describe('runQwenServe channel worker supervisor', () => {
     }
   });
 
+  // 【補足】別のチャネルサービスが既に稼働中なら起動を拒否することを確認。
   it('refuses to start when another channel service is already running', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-channel-worker-busy-')),
@@ -25501,6 +25578,7 @@ describe('runQwenServe channel worker supervisor', () => {
     expect(pidfile.reserveServeServiceInfo).not.toHaveBeenCalled();
   });
 
+  // 【補足】古い PID ファイルの片付けで EEXIST になった後、PID ファイルの予約を再試行することを確認。
   it('retries channel pidfile reservation after an EEXIST stale file cleanup', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-channel-worker-stale-')),
@@ -25547,6 +25625,7 @@ describe('runQwenServe channel worker supervisor', () => {
     });
   });
 
+  // 【補足】リスナーの起動に失敗したら、チャネル PID ファイルの予約を削除することを確認。
   it('removes the channel pidfile reservation when listener startup fails', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-channel-worker-listen-')),
@@ -25584,6 +25663,7 @@ describe('runQwenServe channel worker supervisor', () => {
     expect(pidfile.removeServeServiceInfo).toHaveBeenCalledWith(process.pid);
   });
 
+  // 【補足】ポートが使用中（EADDRINUSE）なら次のポートで再試行して成功することを確認。
   it('retries the next port on EADDRINUSE and succeeds', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-port-retry-')),
@@ -25647,6 +25727,7 @@ describe('runQwenServe channel worker supervisor', () => {
     }
   });
 
+  // 【補足】hosted harness は要求されたポートから移動しない（別ポートで再試行しない）ことを確認。
   it('keeps the Hosted Harness on its requested port', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-hosted-port-')),
@@ -25704,6 +25785,7 @@ describe('runQwenServe channel worker supervisor', () => {
     ).toBe(true);
   });
 
+  // 【補足】EADDRINUSE 以外の listen エラーでは再試行しないことを確認。
   it('does not retry on non-EADDRINUSE listen errors', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-port-no-retry-')),
@@ -25740,6 +25822,7 @@ describe('runQwenServe channel worker supervisor', () => {
     expect(portsAttempted).toEqual([4170]);
   });
 
+  // 【補足】ポートの再試行回数を使い切ったら reject することを確認。
   it('rejects after exhausting all port retry attempts', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-port-exhaust-')),
@@ -25789,6 +25872,7 @@ describe('runQwenServe channel worker supervisor', () => {
     ).toBe(true);
   });
 
+  // 【補足】ポート 0（OS が割り当てるエフェメラルポート）では EADDRINUSE を再試行しないことを確認。
   it('does not retry EADDRINUSE when port is 0 (ephemeral)', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-port0-no-retry-')),
@@ -25825,6 +25909,7 @@ describe('runQwenServe channel worker supervisor', () => {
     expect(portsAttempted).toEqual([0]);
   });
 
+  // 【補足】処理済みの未捕捉例外では、チャネル PID ファイルの予約を削除しないことを確認。
   it('does not remove the channel pidfile reservation for handled uncaught exceptions', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-channel-worker-crash-')),
@@ -25883,6 +25968,7 @@ describe('runQwenServe channel worker supervisor', () => {
     }
   });
 
+  // 【補足】未処理例外で終了する場合、ワーカーの消滅が確認できるまでチャネル PID ファイルの予約を保持することを確認。
   it('preserves the channel pidfile reservation until an unhandled-exit worker is confirmed gone', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-channel-worker-unhandled-')),
@@ -25948,7 +26034,10 @@ describe('runQwenServe channel worker supervisor', () => {
   });
 });
 
+// 【補足】起動時の可観測性（警告文・stdout の listening 契約・起動時間の計測・デーモンログの出力先・
+// MCP 検出のスケジューリング・事前起動（preheat）の状態追跡）のテスト。
 describe('runQwenServe startup observability', () => {
+  // 【補足】--allow-origin '*' の警告が、認証前に公開されるすべての面を列挙していることを確認。
   it("names every pre-auth surface in the --allow-origin '*' warning", async () => {
     // This warning is the operator's only notice of what a wildcard origin
     // exposes without a token, so it must enumerate the actual pre-auth
@@ -25956,6 +26045,11 @@ describe('runQwenServe startup observability', () => {
     // every mode) and, on loopback without --require-auth, /health. If the
     // pre-auth set drifts again, this assertion is what catches the stale
     // message.
+    //
+    // 日本語
+    // この警告は、ワイルドカードオリジンがトークン無しで何を公開するかをオペレーターが知る唯一の手段なので、
+    // 実際の認証前の公開面を列挙しなければならない: Web Shell の静的アセット（どのモードでも bearerAuth より前にマウントされる）と、
+    // --require-auth 無しのループバックでは /health。認証前の集合が再びずれたとき、このアサーションが古いメッセージを捕まえる。
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-allow-origin-')),
     );
@@ -25991,6 +26085,7 @@ describe('runQwenServe startup observability', () => {
       expect(warning).toContain('/health');
       expect(warning).toContain('--require-auth');
       // The retired debug page must not resurface in the enumeration.
+      // 廃止されたデバッグページが列挙に再び現れてはならない。
       expect(warning).not.toContain('/demo');
     } finally {
       spy.mockRestore();
@@ -26114,6 +26209,7 @@ describe('runQwenServe startup observability', () => {
     return bridge;
   }
 
+  // 【補足】stdout の listening 行の契約（外部ツールが解析する形式）を保ちつつ、起動時間を stderr とステータスに出すことを確認。
   it('keeps the stdout listening contract and exposes startup timing on stderr and status', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-startup-')),
@@ -26133,6 +26229,7 @@ describe('runQwenServe startup observability', () => {
     let handle: Awaited<ReturnType<typeof runQwenServe>> | undefined;
     try {
       // The default-startup assertions exclude an unrelated host MCP opt-in.
+      // 既定起動のアサーションでは、無関係なホスト MCP のオプトインを除外する。
       delete process.env['QWEN_SERVE_CLIENT_MCP_OVER_WS'];
       handle = await runQwenServe(
         {
@@ -26180,6 +26277,7 @@ describe('runQwenServe startup observability', () => {
     }
   });
 
+  // 【補足】デーモンログの出力先に、ブート時の runtimeOutputDir 設定を使うことを確認。
   it('uses boot runtimeOutputDir for daemon logs', async () => {
     const originalRuntimeDir = process.env['QWEN_RUNTIME_DIR'];
     delete process.env['QWEN_RUNTIME_DIR'];
@@ -26231,6 +26329,7 @@ describe('runQwenServe startup observability', () => {
     }
   });
 
+  // 【補足】埋め込み利用者が daemonLogBaseDir を明示した場合はそれを使うことを確認。
   it('uses explicit daemonLogBaseDir when provided by an embedder', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-startup-log-dep-')),
@@ -26268,6 +26367,7 @@ describe('runQwenServe startup observability', () => {
     }
   });
 
+  // 【補足】既定の呼び出し元に対して、Storage の runtime 基準ディレクトリを保持（変更しない）ことを確認。
   it('preserves Storage runtime base dir for default exported callers', async () => {
     const originalRuntimeDir = process.env['QWEN_RUNTIME_DIR'];
     delete process.env['QWEN_RUNTIME_DIR'];
@@ -26319,6 +26419,7 @@ describe('runQwenServe startup observability', () => {
     }
   });
 
+  // 【補足】ACP の事前起動が成功した後に、ワークスペースの MCP サーバー検出を開始することを確認。
   it('starts workspace MCP discovery after ACP preheat succeeds', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-startup-mcp-config-')),
@@ -26370,6 +26471,7 @@ describe('runQwenServe startup observability', () => {
     }
   });
 
+  // 【補足】ブート時の MCP 検出が失敗しても、未処理の Promise reject を漏らさないことを確認。
   it('does not leak an unhandled rejection when boot MCP discovery fails', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-startup-mcp-reject-')),
@@ -26417,6 +26519,7 @@ describe('runQwenServe startup observability', () => {
     }
   });
 
+  // 【補足】多段の cause チェーンを持つ runtime 確保失敗について、最も深い原因をログに出すことを確認。
   it('logs the deepest cause from a multi-hop boot runtime ensure failure', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-startup-mcp-deep-cause-')),
@@ -26460,6 +26563,7 @@ describe('runQwenServe startup observability', () => {
     }
   });
 
+  // 【補足】Error 以外の値で失敗した場合は String(err) でログに出すことを確認。
   it('logs non-Error boot runtime ensure failures via String(err)', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-startup-mcp-string-err-')),
@@ -26500,6 +26604,7 @@ describe('runQwenServe startup observability', () => {
     }
   });
 
+  // 【補足】cause を持たない失敗では、ログ末尾に "undefined" が付かないことを確認。
   it('logs cause-less boot runtime ensure failures without an undefined suffix', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-startup-mcp-no-cause-')),
@@ -26540,6 +26645,7 @@ describe('runQwenServe startup observability', () => {
     }
   });
 
+  // 【補足】ライフサイクル非対応のためブート時 MCP 検出をスキップした場合にログを出すことを確認。
   it('logs when boot MCP discovery skips because lifecycle is unsupported', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-startup-mcp-no-lifecycle-')),
@@ -26574,6 +26680,7 @@ describe('runQwenServe startup observability', () => {
     }
   });
 
+  // 【補足】プライマリワークスペースが非アクティブのためブート時の確保をスキップした場合にログを出すことを確認。
   it('logs when boot ensure skips because primary workspace is not active', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(
@@ -26626,6 +26733,7 @@ describe('runQwenServe startup observability', () => {
     }
   });
 
+  // 【補足】プライマリ runtime が無くなったためブート時 MCP 検出をスキップした場合にログを出すことを確認。
   it('logs when boot MCP discovery skips because primary runtime is gone', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-startup-mcp-no-runtime-')),
@@ -26673,6 +26781,7 @@ describe('runQwenServe startup observability', () => {
     }
   });
 
+  // 【補足】ACP の事前起動が失敗した場合は MCP 検出を予約しないことを確認。
   it('does not schedule workspace MCP discovery when ACP preheat fails', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-startup-mcp-preheat-fail-')),
@@ -26707,6 +26816,7 @@ describe('runQwenServe startup observability', () => {
     }
   });
 
+  // 【補足】MCP 検出はプライマリワークスペースについてのみ開始することを確認。
   it('starts workspace MCP discovery only for the primary workspace', async () => {
     const root = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-startup-mcp-primary-only-')),
@@ -26759,6 +26869,7 @@ describe('runQwenServe startup observability', () => {
     }
   });
 
+  // 【補足】事前起動中にシャットダウンが始まった場合は MCP 検出を予約しないことを確認。
   it('does not schedule workspace MCP discovery when shutting down during preheat', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-startup-mcp-shutdown-')),
@@ -26794,6 +26905,7 @@ describe('runQwenServe startup observability', () => {
     }
   });
 
+  // 【補足】runtime 起動失敗後は MCP 検出を予約しないことを確認。
   it('does not schedule workspace MCP discovery after runtime startup fails', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-startup-mcp-runtime-fail-')),
@@ -26888,6 +27000,7 @@ describe('runQwenServe startup observability', () => {
     }
   });
 
+  // 【補足】内部で作成したブリッジについて、事前起動の running → succeeded の状態遷移を追跡することを確認。
   it('tracks preheat running and succeeded states for an internally-created bridge', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-startup-preheat-')),
@@ -26927,6 +27040,7 @@ describe('runQwenServe startup observability', () => {
     }
   });
 
+  // 【補足】本番では既定でプライマリワークスペースの runtime を事前起動することを確認。
   it('preheats the primary workspace runtime by default in production', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-startup-default-preheat-')),
@@ -26959,6 +27073,7 @@ describe('runQwenServe startup observability', () => {
     }
   });
 
+  // 【補足】信頼されていないプライマリワークスペースは事前起動しないことを確認。
   it('does not preheat an untrusted primary workspace', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-startup-untrusted-')),
@@ -26988,6 +27103,7 @@ describe('runQwenServe startup observability', () => {
     }
   });
 
+  // 【補足】事前起動の失敗状態とエラーメッセージを追跡することを確認。
   it('tracks preheat failed state and error message for an internally-created bridge', async () => {
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), 'qws-startup-preheat-')),

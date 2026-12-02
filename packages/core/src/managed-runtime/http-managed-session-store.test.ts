@@ -2489,6 +2489,8 @@ describe('HTTP Managed Session store', () => {
     }
   });
 
+  // 【補足】更新後リースは前進したが、応答到着とほぼ同時（残り 1ms）に終わってしまうケース。
+  // afterNextArm でタイマー設定直後に時計を 1ms 進め、ちょうど失効する境界を作っている。
   it('leaves no renewal timer armed while the acquire that replaces a lapsed grant is held, after a renewed lease ended as its answer arrived', async () => {
     vi.useFakeTimers();
     const rig = await bootWithHeldRenewalAnswer({ holdAcquires: true });
@@ -2505,6 +2507,9 @@ describe('HTTP Managed Session store', () => {
       // moving only forward, crosses that millisecond before reacquireWriter
       // checks the lease, so it has lapsed and the grant is dropped for an
       // acquire.
+      // 更新後リースは失効済みリースを越えて前進しており、その応答が次の更新を仕掛ける時点で残り 1ms。
+      // 次の更新は 250ms 先（下限値）に仕掛けられる。時計は前にしか進まず、reacquireWriter がリースを
+      // 確認する前にその 1ms を越えるので、リースは失効しており、グラントは acquire のために捨てられる。
       expect(rig.observed.renewedLeaseUntil).toBeGreaterThan(
         rig.observed.bootLeaseUntil,
       );
@@ -2526,6 +2531,10 @@ describe('HTTP Managed Session store', () => {
     }
   });
 
+  // 【補足】ホスト型ハーネスの所有権解放（quiesce-ownership → release-ownership）の検証。
+  // quiesce がライター束縛付きで送られること、release の応答が失われた後は書き込み不可になり、
+  // 全く同じ（凍結された）リクエストで再試行すると成功すること、その間に acquire や seal をしないこと、
+  // operationId を変えた再試行は「identity changed」で拒否されることを確認する。
   it('retries the frozen ownership release after a lost acknowledgement without reacquiring', async () => {
     const server = new FakeManagedSessionStore();
     const attempts: Array<Record<string, unknown>> = [];
@@ -2614,6 +2623,8 @@ describe('HTTP Managed Session store', () => {
     }
   });
 
+  // 【補足】suspensionPlacementRelease 能力があるサーバーでは、wake 付きの seal（close）の後でも
+  // 保持しているグラントで配置（placement）の解放ができることを検証。
   it('releases a quiesced placement with the retained grant after a wake seal', async () => {
     const server = new FakeManagedSessionStore();
     server.wakeDispatch = true;
@@ -2673,6 +2684,11 @@ describe('HTTP Managed Session store', () => {
     }
   });
 
+  // 【補足】CSI 退役（original CSI release）の準備の検証。送信中のアクティベーション更新コミットを
+  // ゲートで止めた状態で prepareOriginalCsiRelease() を呼ぶと、新たな更新は「admission is closed」で拒否され、
+  // 進行中の更新の完了を待ってから release 用のコミット本文を 1 つだけ組み立てる（HTTP 送信も追記もしない）。
+  // 準備結果は何度呼んでも同一で、release イベントの expiresAt は更新後の値、境界リソースの内容も整合し、
+  // 以降は通常の書き込み・close が「最終境界を所有している」として拒否されることを確認する。
   it('joins the queued original renewal and stages one exact release without HTTP or append', async () => {
     const server = new FakeManagedSessionStore();
     let enterRenewal!: () => void;
@@ -2762,6 +2778,8 @@ describe('HTTP Managed Session store', () => {
     }
   });
 
+  // 【補足】csiRetirement.joinWriter() が、送信中のライター・リース更新（/writers:renew）の完了を待って
+  // 合流し、グラントを無効化せず、その後の更新も再スケジュールしない（5 秒進めても更新は 1 回のまま）ことを検証。
   it('joins the actual writer renewal successfully without disabling its grant or rescheduling', async () => {
     vi.useFakeTimers();
     const server = new FakeManagedSessionStore();
@@ -2807,6 +2825,8 @@ describe('HTTP Managed Session store', () => {
     }
   });
 
+  // 【補足】スケジュール済みの更新が失敗し、その Promise が「実行中スロット」から外れた後でも、
+  // joinWriter() がその失敗を保持して HttpError として報告する（成功扱いしない）ことを検証。
   it('retains a failed scheduled writer renewal after its promise leaves the active slot', async () => {
     vi.useFakeTimers();
     const server = new FakeManagedSessionStore();
@@ -2829,6 +2849,9 @@ describe('HTTP Managed Session store', () => {
     }
   });
 
+  // 【補足】CSI アプリケーション退役の complete() は、状態取得（GET csi-retirement）で既に CUT 段階と分かれば
+  // finalize だけを送り、ライター取得も準備もせずに DRAINED まで進めることを検証。
+  // 退役は SETTLING → FROZEN → CUT → DRAINED の段階を progressVersion 1〜4 で進む。
   it('retries a saved cut through read-only status without acquiring or preparing a writer', async () => {
     const retirementId = randomUUID();
     const status = {
@@ -2879,6 +2902,8 @@ describe('HTTP Managed Session store', () => {
     ['FROZEN', 'DRAINED', 'frozenRequestSha256'],
     ['CUT', 'DRAINED', 'frozenRequestSha256'],
     ['CUT', 'DRAINED', 'cutSha256'],
+    // 【補足】段階を進めた応答で、保存済みのハッシュ（frozenRequestSha256 / cutSha256）が
+    // 変わっていたら「saved progress が変わった」として拒否することを検証（改ざん・取り違え検出）。
   ])(
     'refuses %s → %s when the saved %s changes',
     async (initialStage, nextStage, changedField) => {
@@ -2941,6 +2966,8 @@ describe('HTTP Managed Session store', () => {
     },
   );
 
+  // 【補足】cut の応答は正しくても、最後の finalize 応答でハッシュが変わっていれば拒否することを検証。
+  // また cut / finalize リクエストが、それまでに確認したハッシュを本文に載せて送ることも確認する。
   it.each(['frozenRequestSha256', 'cutSha256'])(
     'refuses a final %s change after a matching cut response',
     async (changedField) => {
@@ -3007,6 +3034,8 @@ describe('HTTP Managed Session store', () => {
     { stages: ['FROZEN', 'CUT', 'DRAINED'] },
     { stages: ['FROZEN', 'DRAINED'] },
     { stages: ['DRAINED'] },
+    // 【補足】現在の段階（FROZEN / CUT 済み / DRAINED 済み）に応じて、必要な残りのコマンドだけを送り、
+    // ライターを取得せずに DRAINED まで完了させることを検証。`$stages` はオブジェクト引数の値をタイトルに埋め込む記法。
   ])(
     'completes matching $stages without acquiring a writer',
     async ({ stages }) => {
@@ -3067,6 +3096,7 @@ describe('HTTP Managed Session store', () => {
     },
   );
 
+  // 【補足】コマンドの応答で段階が後退（FROZEN → SETTLING）した場合、次のコマンドを送る前に拒否することを検証。
   it('refuses backwards progress before another retirement command', async () => {
     const retirementId = randomUUID();
     const frozen = {
@@ -3112,6 +3142,7 @@ describe('HTTP Managed Session store', () => {
     ['FROZEN', 1],
     ['CUT', 4],
     ['DRAINED', 3],
+    // 【補足】段階と progressVersion が対応しない（不完全な）状態応答は、何も進めずに GET 1 回だけで拒否することを検証。
   ])(
     'refuses %s status at progress version %s before advancing',
     async (stage, progressVersion) => {
@@ -3146,6 +3177,9 @@ describe('HTTP Managed Session store', () => {
     },
   );
 
+  // 【補足】HTTP ストアを作り、定義とルートスナップショットを公開して openManagedSession() で
+  // 新規セッションを開く起動ヘルパー。allowInsecureHttp: true で非ループバックの http URL を許可している。
+  // requestTimeoutMs を渡すとリクエストごとのタイムアウトを変えられる（タイムアウト系テスト用）。
   async function bootStoresAndSession(
     server: FakeManagedSessionStore,
     requestTimeoutMs?: number,
@@ -3195,6 +3229,8 @@ describe('HTTP Managed Session store', () => {
     return { stores, session };
   }
 
+  // 【補足】サスペンド（中断）時の seal に、次回起床（wake）の情報（リビジョン・pending・dueAt）を
+  // 刻印することを検証。supportsWakeDispatch() はサーバーのグラント能力をそのまま反映する。
   it.each([false, true])(
     'stamps a clean suspension seal with its wake projection (wakeDispatch=%s)',
     async (wakeDispatch) => {
@@ -3211,6 +3247,8 @@ describe('HTTP Managed Session store', () => {
     },
   );
 
+  // 【補足】actionParking 能力がある場合、承認待ちなどで「駐車（park）」したターンの証明書
+  // （promptId・wakeAt・approvalRevision）が seal の wake に載ることを検証。
   it('carries the action-parking capability and seal certificate', async () => {
     const server = new FakeManagedSessionStore();
     server.wakeDispatch = true;
@@ -3230,6 +3268,8 @@ describe('HTTP Managed Session store', () => {
     });
   });
 
+  // 【補足】backgroundActionParking 能力は後から（次の更新 assertWritable() で）有効になり、
+  // バックグラウンド保持（backgroundHeld）と駐車証明書を同時に seal に載せられることを検証。
   it('carries a park certificate beside a background hold', async () => {
     const server = new FakeManagedSessionStore();
     server.wakeDispatch = true;
@@ -3254,6 +3294,8 @@ describe('HTTP Managed Session store', () => {
     });
   });
 
+  // 【補足】wake によって開始されたターン（owner: 'wake'）の駐車証明書が、wake のクレーム
+  // （pending: true, dueAt）と一緒に seal に載ることを検証。wakeActionParking 能力が必要。
   it("carries a wake-started Turn's park certificate with its wake claim", async () => {
     const server = new FakeManagedSessionStore();
     server.wakeDispatch = true;
@@ -3284,6 +3326,7 @@ describe('HTTP Managed Session store', () => {
     });
   });
 
+  // 【補足】引数なしの通常の close() では、seal 本文に wake フィールドを付けないことを検証。
   it('sends no wake stamp on a bare seal', async () => {
     const server = new FakeManagedSessionStore();
     server.wakeDispatch = true;
@@ -3292,6 +3335,8 @@ describe('HTTP Managed Session store', () => {
     expect(server.sealBodies.at(-1)).not.toHaveProperty('wake');
   });
 
+  // 【補足】能力フラグは起動時に固定ではなく、通常のリース更新のたびにグラント応答から更新される
+  // （有効化も無効化も反映される）ことを検証。サーバーのローリング更新に追従するため。
   it('refreshes grant capabilities on every ordinary writer renewal', async () => {
     const server = new FakeManagedSessionStore();
     const { stores, session } = await bootStoresAndSession(server);
@@ -3313,6 +3358,7 @@ describe('HTTP Managed Session store', () => {
     }
   });
 
+  // 【補足】suspensionPlacementRelease 能力も同様にグラント更新ごとに反映されることを検証。
   it('refreshes the suspension placement-release capability with the grant', async () => {
     const server = new FakeManagedSessionStore();
     const { stores, session } = await bootStoresAndSession(server);
@@ -3329,6 +3375,7 @@ describe('HTTP Managed Session store', () => {
     }
   });
 
+  // 【補足】アクティベーション更新（/writers:renew に activation 同乗）の応答からも能力が更新されることを検証。
   it('refreshes the wake-dispatch capability on an activation renewal', async () => {
     const server = new FakeManagedSessionStore();
     server.activationLeaseRenewal = true;
@@ -3346,6 +3393,8 @@ describe('HTTP Managed Session store', () => {
     }
   });
 
+  // 【補足】モデル診断（model statistics）を有効にしたセッションで、ターン内のメイン試行
+  // （model.attempt）が HTTP ストア経由でコミットされ、output_committed 状態になることを検証。
   it('commits model statistics', async () => {
     const server = new FakeManagedSessionStore();
     const { stores, session } = await bootStoresAndSession(server);
@@ -3366,6 +3415,8 @@ describe('HTTP Managed Session store', () => {
     }
   });
 
+  // 【補足】実行診断（execution diagnostics）を有効にすると、関数呼び出しを含むアシスタント・メッセージの
+  // コミットイベントに diagnosticsRef（診断リソースへの参照）が付くことを検証。
   it('commits execution diagnostics', async () => {
     const server = new FakeManagedSessionStore();
     const { stores, session } = await bootStoresAndSession(server);
@@ -3398,6 +3449,8 @@ describe('HTTP Managed Session store', () => {
     }
   });
 
+  // 【補足】診断コミットを含むセッションを閉じた後、同じサーバーで新たに起動（コールドリストア）しても
+  // 診断を再有効化でき、続けてメッセージを書き込めることを検証。
   it('continues writing and cold restores after diagnostics commits', async () => {
     const server = new FakeManagedSessionStore();
     const first = await bootStoresAndSession(server);
@@ -3437,6 +3490,8 @@ describe('HTTP Managed Session store', () => {
     }
   });
 
+  // 【補足】範囲指定のアシスタント・メッセージ撤回（message.retracted / assistantRetract）が
+  // ちょうど 1 コミットとしてストアに送られることを検証。
   it('commits a bounded retraction through the recovery commit route', async () => {
     const server = new FakeManagedSessionStore();
     const { session } = await bootStoresAndSession(server);

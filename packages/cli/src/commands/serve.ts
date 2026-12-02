@@ -132,8 +132,8 @@ export function validateManagedWebFlags(args: readonly string[]): void {
  * `--allow-origin`: the LAN listener gets its own credential and origin.
  */
 // デーモンを通じて Local Control を有効にし、ペアリング用 QR コードを表示する。
-// フラグは Web Shell やデスクトップメニューと同じサービスを呼ぶ。
-// これにより --local-control は --token や --allow-origin と組み合わせられ、LAN のリスナーは独自の認証情報とオリジンを持つ。
+// このフラグはもう Local Control を自前で実装しておらず、Web Shell やデスクトップのメニュー項目が使うのと同じサービスを呼ぶ。
+// 2 つ目の実装ではなく呼び出し側の 1 つになったので、--local-control は --token や --allow-origin と組み合わせられる（LAN のリスナーは独自の認証情報とオリジンを持つ）。
 async function startLocalControl(
   handle: RunHandle,
   address: string | undefined,
@@ -165,8 +165,8 @@ async function startLocalControl(
     // knows about. The same holds for the no-candidate and unknown-address
     // failures: their messages are rendered verbatim to browser clients, so
     // the CLI-only remedy hints belong here, not in the shared errors.
-    // サービスはアドレスを勝手に選ばず、候補を絞れないことを呼び出し元に伝える。
-    // 端末で選ぶためのフラグを知っているのはこの CLI だけ。
+    // サービスは候補が曖昧なときに勝手に選ばず、そのことを呼び出し元に伝える。
+    // 端末での答え方はフラグの指定であり、それを知っているのはこの呼び出し元だけである。
     // 候補なしや未知のアドレスのメッセージはブラウザーにもそのまま表示されるため、フラグを使った対処の案内は共有エラーに入れずここで加える。
     if (
       err instanceof Error &&
@@ -1040,9 +1040,10 @@ export const serveCommand: CommandModule<unknown, ServeArgs> = {
         process.exit(1);
       }
     }
-    // 【補足】特別モード 2: --managed。ループバック上でデーモンと Managed Agent（Java 製サーバー）を
-    // 組み込みストレージ付きで起動する。デプロイ関連の他フラグとは併用できないので、既定値から
-    // 変わっているものが 1 つでもあれば例外にする。
+    // 【補足】特別モード 2: --managed。ループバック上で、Hosted Harness（子プロセスの qwen serve）と
+    // Java 製のマネージドエージェントサーバーを起動し、このプロセスがフロントドアとして中継する
+    // （packages/cli/src/serve/managed-local-serve.ts の runManagedLocalServe()）。デプロイ関連の
+    // 他フラグとは併用できないので、既定値から変わっているものが 1 つでもあれば例外にする。
     if (argv.managed) {
       try {
         const serveIndex = process.argv.indexOf('serve');
@@ -1125,8 +1126,8 @@ export const serveCommand: CommandModule<unknown, ServeArgs> = {
       // (Linux default; only suppressed under `hidepid=2`). Steer
       // operators toward the env-var path which uses
       // `/proc/<pid>/environ` (owner-only).
-      // Linux の既定設定では --token がプロセスのコマンドラインに載り、他のローカル利用者からも見える（hidepid=2 で抑制）。
-      // 運用者には、環境情報の読み取りが所有者に限られる環境変数経由を案内する。
+      // --token は /proc/<pid>/cmdline を通じて他のローカル利用者からも見える（Linux の既定。hidepid=2 のときだけ抑制される）。
+      // 運用者には、所有者しか読めない /proc/<pid>/environ を使う環境変数経由の指定を案内する。
       writeStderrLine(
         'qwen serve: --token is visible in the process command line; ' +
           'prefer the QWEN_SERVER_TOKEN env var for any non-trivial ' +

@@ -343,7 +343,9 @@ function loadClaudeCodeJsonMcpServers(
 
 // 【補足】Claude Code 側の読み取り元の一覧を作る。並び順が取り込みの優先順位になる
 // （後の importClaudeMcpServers() は先に見つかった同名サーバーを採用するため）。
-// 同じパスを 2 回読まないよう、path で重複を除く（例: cwd がホームディレクトリの場合）。
+// 同じパスを 2 回読まないよう、path で重複を除く。
+// 【推測】現在の候補（~/.claude.json と */.claude/settings.json）はファイル名が異なり実際には重複しないため、
+// 将来候補が増えたときのための防御的な処理。
 function loadClaudeCodeMcpSources(
   homeDir: string,
   cwd: string,

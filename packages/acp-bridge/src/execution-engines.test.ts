@@ -3241,11 +3241,16 @@ describe('paired quarantine recovery', () => {
       ]);
       // Only an acknowledged workspace change (B2b) may end a quarantine early,
       // so the idle session is closed at once...
+      //
+      // 日本語
+      // 隔離を早期に終わらせられるのは確認応答されたワークスペース変更（B2b）だけなので、
+      // アイドルのセッションは即座に閉じられる……
       expect(() => p.bridge.getSessionSummary(idle.sessionId)).toThrow(
         SessionNotFoundError,
       );
       // ...and when the late restore settles and is cleaned up, the channel
       // stays quarantined.
+      // ……そして遅れていた復元が決着して後始末されても、チャネルは隔離されたままになる。
       lateRestore.resolve(receipt('managed'));
       await flushWithoutTime();
       expect(managed.agent.extMethodCalls).toContainEqual({
@@ -3258,6 +3263,7 @@ describe('paired quarantine recovery', () => {
       });
       expect(managed.killed).toBe(false);
       // A workspace runtime stop waits for the retiring channel.
+      // ワークスペースのランタイム停止は、退役中のチャネルを待つ（blockedReasons に 'stopping'）。
       expect(p.bridge.getRuntimeStopSnapshot!().blockedReasons).toContain(
         'stopping',
       );
@@ -3265,6 +3271,10 @@ describe('paired quarantine recovery', () => {
       // Once the last session settles, the drained channel retires at once;
       // its close is still bounded, so a child that never answers it is
       // retired within the close budget rather than at the deadline.
+      //
+      // 日本語
+      // 最後のセッションが決着すると、排出を終えたチャネルは即座に退役する。その close にも時間制限が
+      // あるので、応答しない子でも排出期限ではなく close の予算時間内に退役させられる。
       running.resolve({ stopReason: 'end_turn' });
       await turn;
       await flushWithoutTime();
@@ -3286,6 +3296,9 @@ describe('paired quarantine recovery', () => {
   it.each(['legacy', 'managed'] as const)(
     'closes settled %s sessions and retires the drained channel before its deadline',
     async (engine) => {
+      // 【補足】隔離されたチャネルで、決着済みセッションはクライアントが接続していても 'channel_quarantined' 理由で閉じられ、
+      // 実行中のセッションは決着を待つこと、閉じたセッションはチャネルが生きている間は復元できず、もう一方のエンジンは
+      // 使い続けられること、プロセスツリーが解放されて初めてエンジンが再び開き、新しいチャネルで復元できることを検証する。
       const other = engine === 'legacy' ? 'managed' : 'legacy';
       const running = deferred<PromptResponse>();
       const released = deferred<void>();
@@ -3339,6 +3352,7 @@ describe('paired quarantine recovery', () => {
 
       // The settled session closes although a client is attached; the
       // running one is left to settle.
+      // 決着済みのセッションはクライアントが接続中でも閉じられ、実行中のものは決着するまで残される。
       await vi.waitFor(() =>
         expect(idleEvents).toEqual(['channel_quarantined']),
       );
@@ -3349,6 +3363,7 @@ describe('paired quarantine recovery', () => {
       expect(quarantined.killed).toBe(false);
       // The closed session cannot come back while its channel still runs,
       // and the other engine keeps working.
+      // 閉じたセッションは、そのチャネルがまだ動いている間は戻って来られず、もう一方のエンジンは動き続ける。
       await expect(
         p.bridge.loadSession({ workspaceCwd: WS_A, sessionId: idle.sessionId }),
       ).rejects.toMatchObject({ reason: 'new_session_cleanup_failed' });
@@ -3370,6 +3385,7 @@ describe('paired quarantine recovery', () => {
       await collecting;
       // The root exited, but the engine opens only once the process tree is
       // released, and a runtime stop waits for it too.
+      // ルートプロセスは終了したが、エンジンが再び開くのはプロセスツリーが解放されてからで、ランタイム停止もそれを待つ。
       await expect(
         p.bridge.loadSession({ workspaceCwd: WS_A, sessionId: idle.sessionId }),
       ).rejects.toMatchObject({ reason: 'new_session_cleanup_failed' });
@@ -3397,6 +3413,10 @@ describe('paired quarantine recovery', () => {
     },
   );
 
+  // 【補足】排出期限（1 秒）に達すると実行中ターンを cancel して子を終了（kill → killSync）させるが、
+  // 期限は「終了」ではないので、子が実際に終了するまでセッション・ID・受け付け枠・エンジンは保持されること、
+  // 終了処理開始から 15 秒（QUARANTINE_EXIT_CHECK_FLOOR_MS）経っても消えなければ channel_exit_unverified になること、
+  // ルートの終了でセッションが消え、プロセスツリー解放でエンジンが再び開くことを検証する。
   it('terminates at the deadline and holds the engine until the process is gone', async () => {
     vi.useFakeTimers();
     const running = deferred<PromptResponse>();
@@ -3412,6 +3432,10 @@ describe('paired quarantine recovery', () => {
     });
     // A child that survives both termination steps; only `crash()` ends it,
     // and its process tree is released later still.
+    //
+    // 日本語
+    // 2 段階の終了処理（kill と killSync）のどちらでも死なない子。終わらせられるのは `crash()` だけで、
+    // そのプロセスツリーの解放はさらに後になる。
     const kill = vi.fn(() => new Promise<void>(() => {}));
     const killSync = vi.fn();
     const released = deferred<void>();
@@ -3419,6 +3443,9 @@ describe('paired quarantine recovery', () => {
     const quarantine = recordQuarantineEvents();
     // One release per admitted creation; the creation whose cleanup failed
     // keeps its admission until its channel is gone.
+    //
+    // 日本語
+    // 受け付けた作成ごとに解放関数を 1 つ用意する。後始末に失敗した作成は、チャネルが無くなるまで受け付け枠を保持し続ける。
     const reservations: Array<ReturnType<typeof vi.fn>> = [];
     const removed: string[] = [];
     const p = paired(
@@ -3462,6 +3489,7 @@ describe('paired quarantine recovery', () => {
       const cleanupAdmission = reservations[1]!;
 
       // Activity on the channel does not move the deadline.
+      // チャネル上で活動があっても期限は動かない（延長されない）。
       await vi.advanceTimersByTimeAsync(900);
       await managed.agentConnection.sessionUpdate({
         sessionId: busy.sessionId,
@@ -3487,6 +3515,7 @@ describe('paired quarantine recovery', () => {
       expect(kill).toHaveBeenCalledTimes(1);
       // The deadline is not an exit: the session, its ID and the engine stay
       // held, and nothing is released.
+      // 期限到達は終了ではない: セッション・その ID・エンジンは保持されたままで、何も解放されない。
       expect(p.bridge.getSessionSummary(busy.sessionId)).toBeDefined();
       expect(cleanupAdmission).not.toHaveBeenCalled();
       expect(removed).toEqual([]);
@@ -3497,6 +3526,11 @@ describe('paired quarantine recovery', () => {
       expect(killSync).toHaveBeenCalled();
       // Counted from the start of termination, and not before the registry
       // had its own termination window, however short the initialize budget.
+      //
+      // 日本語
+      // （消滅確認の期限は）終了処理の開始から数え、initialize の予算がどれほど短くても、
+      // プロセスレジストリ自身の終了猶予が過ぎる前には判定しない。
+      // 【補足】100ms（終了開始〜killSync）+ 14,800ms + 100ms ≒ 15 秒の下限で exit_unverified になる。
       await vi.advanceTimersByTimeAsync(14_800);
       expect(quarantine.named('exit_unverified')).toEqual([]);
       await vi.advanceTimersByTimeAsync(100);
@@ -3519,6 +3553,7 @@ describe('paired quarantine recovery', () => {
       p.choose('managed');
 
       // The root's exit ends the channel and its sessions...
+      // ルートプロセスの終了で、チャネルとそのセッションは終わる……
       managed.crash();
       await vi.advanceTimersByTimeAsync(0);
       expect(await turn).toBe('failed');
@@ -3528,6 +3563,7 @@ describe('paired quarantine recovery', () => {
       expect(cleanupAdmission).toHaveBeenCalledTimes(1);
       expect(removed).toEqual([busy.sessionId]);
       // ...but only the released process tree frees the engine.
+      // ……だがエンジンを解放するのは、プロセスツリーの解放だけである。
       await expect(
         p.bridge.spawnOrAttach({ workspaceCwd: WS_A }),
       ).rejects.toMatchObject({ reason: 'channel_exit_unverified' });
@@ -3549,6 +3585,9 @@ describe('paired quarantine recovery', () => {
     }
   });
 
+  // 【補足】隔離中はターン途中のメッセージ（enqueueMidTurnMessage）を同期的に拒否し、隔離前に入っていた
+  // メッセージは実行できないので、黙って捨てずに 'pending_prompt_completed'（state: removed）イベントで
+  // キュー表示から取り除くことを検証する。
   it('refuses mid-turn input on a quarantined channel and clears what can no longer run', async () => {
     const running = deferred<PromptResponse>();
     const managed = engineChannel('managed', {
@@ -3581,6 +3620,7 @@ describe('paired quarantine recovery', () => {
     );
     await vi.waitFor(() => expect(managed.agent.promptCalls).toHaveLength(1));
     // Queued before the quarantine; the running turn never drains it.
+    // 隔離前にキューに入ったもの。実行中のターンはこれを取り込まない。
     expect(
       p.bridge.enqueueMidTurnMessage(
         busy.sessionId,
@@ -3608,6 +3648,7 @@ describe('paired quarantine recovery', () => {
     await turn;
     // The undrained message cannot start a turn, so it leaves the queue view
     // instead of being dropped silently.
+    // 取り込まれなかったメッセージはターンを開始できないので、黙って捨てられる代わりにキュー表示から外される。
     await vi.waitFor(() =>
       expect(removedFromQueue).toEqual(['queued-early:removed']),
     );
@@ -3617,6 +3658,9 @@ describe('paired quarantine recovery', () => {
     await collecting;
   });
 
+  // 【補足】隔離中は、進行中のサイド質問（BTW）が終わるまでセッションを閉じずに待つ一方、新しいサイド要求
+  // （要約 recap・BTW・生成・フォーク・ワークフローの再実行・ゴールの作成/再開）はすべて拒否すること、
+  // 作業を止める操作（一時停止 pause）は許可されることを検証する。
   it('waits for side requests before closing a session and refuses new ones', async () => {
     const answer = deferred<Record<string, unknown>>();
     const managed = engineChannel('managed', {
@@ -3685,6 +3729,7 @@ describe('paired quarantine recovery', () => {
       }),
     ).rejects.toMatchObject(refused);
     // Stopping work is still allowed.
+    // 作業を止める操作は引き続き許可される。
     await expect(
       p.bridge.controlSessionWorkflowTask(session.sessionId, 'wf-1', 'pause'),
     ).resolves.toBeDefined();
@@ -3710,6 +3755,7 @@ describe('paired quarantine recovery', () => {
   it.each(['generateSessionContent', 'generateSessionBtwStream'] as const)(
     'keeps a session while %s runs',
     async (method) => {
+      // 【補足】隔離前から走っている生成ストリームは、完了するまでセッションを閉じずに残し、完了後にチャネルが終了することを検証する。
       const generated = deferred<Record<string, unknown>>();
       const managed = engineChannel('managed', {
         newSessionImpl: (_request, agent) => ({
@@ -3749,6 +3795,9 @@ describe('paired quarantine recovery', () => {
     },
   );
 
+  // 【補足】隔離中でも、バックグラウンドジョブの完了報告ターン（background_notification）は受け付けて作業を
+  // 決着させる（拒否すると子の中に溜まり続けるだけなので）。ただしそれでチャネルが再び開くことはなく、
+  // 子が何も保持しなくなったら（ハートビートの holds が空）セッションを閉じて期限前に退役することを検証する。
   it('lets background jobs that finish during a quarantine settle', async () => {
     const managed = engineChannel('managed', {
       initializeImpl: () => activeWorkInitialize(),
@@ -3785,6 +3834,7 @@ describe('paired quarantine recovery', () => {
       { promptId: 'user-1' },
     );
     // The turn left a background shell running.
+    // ターンはバックグラウンドのシェルを実行したまま終わった。
     await reportActiveWork(managed, 1, [
       {
         sessionId,
@@ -3799,6 +3849,7 @@ describe('paired quarantine recovery', () => {
     expect(p.bridge.getSessionSummary(sessionId)).toBeDefined();
 
     // The job finishes and its report is admitted, so the work can settle.
+    // ジョブが終わり、その報告は受け付けられるので、作業は決着できる。
     await expect(
       report('notification-1', {
         taskId: 'shell-1',
@@ -3807,6 +3858,7 @@ describe('paired quarantine recovery', () => {
       }),
     ).resolves.toEqual({ accepted: true });
     // That turn started more work.
+    // そのターンはさらに作業を始めた。
     await reportActiveWork(managed, 2, [
       {
         sessionId,
@@ -3816,6 +3868,7 @@ describe('paired quarantine recovery', () => {
     ]);
     await endReport('notification-1');
     // An admitted report does not reopen the channel.
+    // 報告を受け付けても、チャネルが再び開くわけではない。
     await expect(
       p.bridge.spawnOrAttach({ workspaceCwd: WS_A }),
     ).rejects.toMatchObject({ reason: 'new_session_cleanup_failed' });
@@ -3826,6 +3879,10 @@ describe('paired quarantine recovery', () => {
     // Refusing a report would only keep it queued and held in the child, so
     // reports of work an admitted turn started, or that name no turn, are
     // admitted too; the drain deadline bounds them.
+    //
+    // 日本語
+    // 報告を拒否しても、それが子の中でキューに残り保持され続けるだけなので、受け付けたターンが始めた作業の報告や、
+    // どのターンも名乗らない報告も受け付ける。それらに上限を与えるのは排出期限である。
     for (const [turnId, fields] of [
       [
         'notification-2',
@@ -3844,12 +3901,15 @@ describe('paired quarantine recovery', () => {
 
     // Once the child holds nothing, the session closes and the channel
     // retires long before its deadline.
+    // 子が何も保持しなくなれば、セッションは閉じられ、チャネルは期限よりずっと前に退役する。
     await reportActiveWork(managed, 3, [
       { sessionId, holds: [], hasRunningBackgroundTasks: false },
     ]);
     await vi.waitFor(() => expect(managed.killed).toBe(true));
   });
 
+  // 【補足】隔離されたチャネルの終了処理が始まった（期限到達で kill が呼ばれた）後は、バックグラウンド通知ターンも
+  // 受け付けない（accepted:false）ことを検証する。
   it('admits no background turn once a quarantined channel starts terminating', async () => {
     vi.useFakeTimers();
     const managed = engineChannel('managed', {
@@ -3861,6 +3921,7 @@ describe('paired quarantine recovery', () => {
         ...receipt('managed'),
       }),
       // The child refuses to close the settled session, so it stays.
+      // 子は決着済みセッションの close を拒否するので、セッションは残り続ける。
       extMethodImpl: (method) => {
         if (method === SERVE_CONTROL_EXT_METHODS.sessionClose) {
           throw new RequestError(-32600, 'close refused');
@@ -3869,6 +3930,7 @@ describe('paired quarantine recovery', () => {
       },
     });
     // The kill never returns, so the channel stays alive while it terminates.
+    // kill が返らないので、チャネルは終了処理中のまま生き続ける。
     const kill = vi.fn(() => new Promise<void>(() => {}));
     const p = paired(
       { initializeTimeoutMs: 100, quarantineDrainTimeoutMs: 1_000 },
@@ -3908,6 +3970,8 @@ describe('paired quarantine recovery', () => {
     }
   });
 
+  // 【補足】隔離中のチャネルの通信路（transport: 標準入出力のパイプなど）が壊れたら、排出期限を待たずに
+  // その時点から消滅確認（15 秒）を開始し、子が終了しなければ exit_unverified を報告することを検証する。
   it('starts the exit check when a quarantined channel loses its transport', async () => {
     vi.useFakeTimers();
     const managed = engineChannel('managed', {
@@ -3941,6 +4005,7 @@ describe('paired quarantine recovery', () => {
         p.bridge.spawnOrAttach({ workspaceCwd: WS_A }),
       ).rejects.toThrow('invalid');
       // The transport fails but the child never exits.
+      // 通信路は失敗するが、子は決して終了しない。
       transportFailed.resolve(new Error('pipe closed'));
       await flushWithoutTime();
       await vi.advanceTimersByTimeAsync(15_000);

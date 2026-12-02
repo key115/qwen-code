@@ -10,7 +10,7 @@ import { getInteractiveModSession } from '../../services/interactive-mod-session
 
 // 【補足】このファイルの役割: 音声認識（ASR）で得た生の文字起こしを、軽量・高速なモデルへの
 // 副問い合わせ（side query、本筋の会話履歴とは別の単発 LLM 呼び出し）で清書してから入力欄に入れる。
-// 呼び出し元: ui/hooks/use-prompt-voice-input.ts、serve/voice/voice-ws.ts。
+// 呼び出し元: ui/hooks/use-prompt-voice-input.ts（録音停止後の文字起こし結果に対して呼ぶ）。
 // どんな失敗でも例外を投げず元のテキスト（raw）を返す設計なので、清書が失敗しても音声入力自体は必ず成立する。
 const debugLogger = createDebugLogger('VOICE_REFINE');
 

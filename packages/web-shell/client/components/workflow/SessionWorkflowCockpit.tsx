@@ -1,3 +1,9 @@
+// 【補足】このファイルの役割: チャット画面から切り替えて表示する「ワークフロー（コックピット）」画面の
+// メイン領域を描画する React コンポーネント。ヘッダー（チャットへ戻るボタン・セッション名・
+// ワークスペース名・接続状態）と、プラン実行グラフ（../messages/PlanExecutionView.tsx）で構成される。
+// - 呼び出し元: client/App.tsx（<SessionWorkflowCockpit ... />）。
+// - 右側の詳細パネル ./SessionWorkflowInspector.tsx と、同じ projection・選択中 todo を共有する。
+// - 派生データの計算は ./session-workflow-model.ts に委譲している。
 import { useEffect, useMemo, useRef } from 'react';
 import type { DaemonSessionTaskStatus } from '@qwen-code/sdk/daemon';
 import { ArrowLeftIcon, GitBranchIcon } from 'lucide-react';
@@ -11,6 +17,10 @@ import {
 } from './session-workflow-model';
 import styles from './SessionWorkflowCockpit.module.css';
 
+// 【補足】props の主な意味:
+// - todos / tools / tasks: プランの todo、ツール呼び出し、デーモンのタスク状態（projection の材料）。
+// - selectedTodoId / onSelectedTodoIdChange: 選択中の todo を親（App.tsx）が管理する「制御コンポーネント」形式。
+// - onBackToChat: チャット表示へ戻る。onOpenSubagent: サブエージェントの詳細を開く。
 interface SessionWorkflowCockpitProps {
   sessionId: string;
   connected: boolean;
@@ -23,6 +33,11 @@ interface SessionWorkflowCockpitProps {
    * The projection shared by every workflow surface for this render. The app
    * derives it once (it also feeds the inspector beside this cockpit); when
    * absent — a standalone mount, a test — it is derived from the raw props.
+   *
+   * 日本語
+   * この描画ですべてのワークフロー画面が共有する projection。アプリはこれを 1 回だけ導出する
+   * （このコックピットの横にあるインスペクターにも渡される）。指定がない場合（単独マウントや
+   * テスト）は、生の props から導出する。
    */
   projection?: SessionWorkflowProjection;
   selectedTodoId?: string;
@@ -50,6 +65,9 @@ export function SessionWorkflowCockpit({
   // Fallback only: with a shared projection this memo returns the passed-in
   // object without rebuilding, and the embedded graph reuses it too, so one
   // render of the whole workflow surface derives the projection once.
+  // あくまでフォールバック: 共有 projection があればこの memo は渡されたオブジェクトを作り直さずに返し、
+  // 埋め込まれたグラフもそれを再利用するので、ワークフロー画面全体の 1 回の描画で projection の導出は 1 回で済む。
+  // 【補足】useMemo は依存配列の値が変わったときだけ再計算する React のメモ化フック。
   const projection = useMemo(
     () =>
       sharedProjection ?? buildSessionWorkflowProjection(todos, tools, tasks),
@@ -57,6 +75,8 @@ export function SessionWorkflowCockpit({
   );
   const defaultTodoId = getDefaultWorkflowTodoId(todos, projection);
 
+  // 【補足】選択中の todo が存在しない（未選択・プラン更新で消えた）場合は、
+  // 既定の todo（要対応 → 実行中 → 未完了 → 先頭）を自動選択して親に通知する。
   useEffect(() => {
     if (!projection.todosById.has(selectedTodoId ?? '')) {
       onSelectedTodoIdChange(defaultTodoId);
@@ -68,10 +88,13 @@ export function SessionWorkflowCockpit({
     selectedTodoId,
   ]);
 
+  // 【補足】マウント時に一度だけ「チャットへ戻る」ボタンへフォーカスを移す（キーボード操作・アクセシビリティ用）。
+  // 依存配列が [] なので初回描画後のみ実行される。
   useEffect(() => {
     backButtonRef.current?.focus();
   }, []);
 
+  // 【補足】プランがまだ無い場合は空状態の案内とチャットへ戻るボタンだけを表示する。
   if (todos.length === 0) {
     return (
       <div className={styles.emptyCockpit} data-testid="cockpit-empty">
@@ -85,6 +108,8 @@ export function SessionWorkflowCockpit({
     );
   }
 
+  // 【補足】通常表示: ワークスペース名はパスの末尾ディレクトリ名、セッション ID は先頭 8 文字だけ表示する。
+  // PlanExecutionView には showStepDetails={false} を渡し、ステップ詳細は右側のインスペクターに任せる。
   return (
     <div className={styles.cockpit} data-testid="session-workflow-cockpit">
       <header className={styles.header}>

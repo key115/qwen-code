@@ -17,8 +17,8 @@ export const DEFAULT_WINDOW_TITLE = 'qwen';
 // 【補足】ターミナルマルチプレクサー（tmux / GNU screen / Zellij / dvtm）の中で動いているかを判定する環境変数名。
 const MULTIPLEXER_ENV_KEYS = ['TMUX', 'STY', 'ZELLIJ', 'DVTM'] as const;
 
-/** Strip control characters and BiDi/line-separator controls. （制御文字と、双方向テキスト（BiDi）・行区切りの制御文字を取り除く） */
 // 【補足】タイトルに制御文字が混ざると、エスケープシーケンスを途中で終わらせて任意の端末命令を注入できてしまうため必ず無害化する。
+/** Strip control characters and BiDi/line-separator controls. （制御文字と、双方向テキスト（BiDi）・行区切りの制御文字を取り除く） */
 export function sanitizeWindowTitle(title: string): string {
   return sanitizeForOsc(title);
 }
@@ -39,6 +39,9 @@ export function sanitizeWindowTitle(title: string): string {
  *  1. 環境変数 CLI_TITLE（設定されていれば）
  *  2. folderName — 通常はワークスペースディレクトリのベース名（`Qwen - <名前>` の形になる）
  *  3. DEFAULT_WINDOW_TITLE（'qwen'）
+ *
+ * 【注意: 実装との差異】CLI_TITLE が無ければ常に `Qwen - ${folderName || DEFAULT_WINDOW_TITLE}` を使うため、
+ * folderName が無い場合の結果は 'qwen' 単独ではなく 'Qwen - qwen' になる。
  *
  * @param folderName - Optional workspace folder name for project identification. （プロジェクト識別用の任意のワークスペースフォルダー名）
  * @returns The computed window title. （計算したウィンドウタイトル）

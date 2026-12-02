@@ -12,12 +12,30 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { SessionWriterLease } from '../services/session-writer-lease.js';
 import { LocalToolResultSegmentStore } from './local-managed-tool-result-store.js';
 
+// 【補足】このファイルの役割: local-managed-tool-result-store.ts の LocalToolResultSegmentStore
+// （ツール結果のセグメントをローカルディスクに耐久保存するストア）について、ディスク障害や
+// 書き手・読み手の競合を注入して挙動を検証するテスト。node:fs/promises をモックし、
+//   - 書き込み失敗（EIO）、ディレクトリ fsync 失敗（EIO）
+//   - 「読み手が見た瞬間だけファイルが無い（stale な ENOENT）」状態と、その隙間での書き手の進行
+// を再現して、公開（publish）/ 封印（seal）/ 先頭集計（prefix）が冪等に再試行でき、
+// 中途半端な状態を「公開済み」と誤認しないことを確認する。通常系のテストは
+// local-managed-tool-result-store.test.ts にある。
+
+// 【補足】障害注入の設定。vi.hoisted() で作るのは、vi.mock() のファクトリがファイル先頭へ巻き上げられ
+// （hoist され）通常の変数より先に評価されるため。
+//   mode: 'write' = ステージング用 bytes ファイルの作成を 1 回失敗させる、'sync' = target を 'r' で開いた
+//         ハンドルの sync()（ディレクトリの fsync）を 1 回失敗させる。
+//   target: 障害対象のパス。
+//   missingOnce: 設定時、target への lstat を 1 回だけ ENOENT にする。その直前にこのコールバックを実行し、
+//                「読み手が存在確認した瞬間には無かったが、直後に書き手が作った」競合を再現する。
 const fault = vi.hoisted(() => ({
   mode: '' as '' | 'write' | 'sync',
   target: '',
   missingOnce: undefined as undefined | (() => Promise<void>),
 }));
 
+// 【補足】node:fs/promises のモック。実装（actual）をそのまま使いつつ lstat と open だけを包み、
+// fault の設定に応じて障害を注入する。各障害は 1 回発火すると自分で解除される（mode = '' など）。
 vi.mock('node:fs/promises', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:fs/promises')>();
   return {
@@ -62,6 +80,7 @@ vi.mock('node:fs/promises', async (importOriginal) => {
   };
 });
 
+// 【補足】テスト用セッションキーと、afterEach で閉じる/解放する/削除するために開いたストアの記録。
 const key = {
   tenantId: 'tenant-a',
   workspaceId: 'workspace-a',
@@ -73,6 +92,8 @@ const opened: Array<{
   lease: SessionWriterLease;
 }> = [];
 
+// 【補足】一時ディレクトリにランタイムを作り、セッション書き込みリースを取得して、書き込み可能な
+// ストアを開く（openWritable はリース必須）。
 async function harness() {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'qwen-o1b-fault-'));
   const runtimeBaseDir = path.join(root, 'runtime');
@@ -107,6 +128,11 @@ afterEach(async () => {
 });
 
 describe('local tool-result disk faults', () => {
+  // 【補足】読み取り専用の読み手が prefix() で走査中、segment-00001 と segment-00002 の存在確認が
+  // 連続して「一瞬だけ無い」状態になり、その隙間に書き手がセグメント 1・2 を公開して 3 件で seal する。
+  // 読み手は公開済みマーカー（published-NNNNN）を見てセグメントを再確認するので、隙間を
+  // 「ストリームの終わり」と誤認せず、3 件・seal 済みと報告することを検証する。
+  // 続いてセグメント 0 の中身を壊すと、ダイジェスト不一致として refused になることも確認する。
   it('rechecks a sealed prefix across consecutive stale gaps', async () => {
     const { store, runtimeBaseDir } = await harness();
     const bytes = Buffer.from('first');
@@ -177,6 +203,9 @@ describe('local tool-result disk faults', () => {
     await reader.close();
   });
 
+  // 【補足】ストアの root ディレクトリの fsync が失敗した場合、子ディレクトリ（capture-capture）は作られて
+  // いても、次の publish で「既に存在する」として fsync を省略せず、親の fsync を再試行することを検証する。
+  // 2 回目も注入した失敗で reject され、3 回目で成功する（fsync が確定するまで成功を返さない）。
   it('retries syncing a parent after its child directory already exists', async () => {
     const { store } = await harness();
     const request = {

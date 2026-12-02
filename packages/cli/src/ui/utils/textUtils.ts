@@ -15,7 +15,7 @@ import stringWidth from 'string-width';
 //   幅に合わせた切り詰め（clipToWidth / truncateToWidth）、表示行数での切り出し（sliceTextByVisualHeight）
 // - 信頼できない文字列の無害化（ANSI エスケープ・制御文字・双方向制御文字の除去/エスケープ）
 // - API キー等の機密情報の伏せ字化（sanitizeSensitiveText）
-// 100 以上のファイルから import される基盤モジュール（例: packages/cli/src/ui/components/shared/
+// 約 100 のファイルから import される基盤モジュール（例: packages/cli/src/ui/components/shared/
 // text-buffer.ts、ToolMessage.tsx、HistoryItemDisplay.tsx）。
 
 /**
@@ -166,7 +166,8 @@ export function cpSlice(str: string, start: number, end?: number): string {
  * - DEL（0x7F）: applyOperations が機能的に処理し、表示上の問題にはならない
  * - TAB（0x09）: 貼り付けたタブ区切りデータ（例: 表計算ソフトから）に必要
  * - CR/LF（0x0D/0x0A）: 改行に必要
- * 【補足】主にユーザー入力（貼り付け含む）をテキストバッファに入れる前の無害化に使う。
+ * 【補足】ユーザー入力（貼り付け含む）をテキストバッファに入れる前の無害化（shared/text-buffer.ts）や、
+ * 拡張機能の情報など外部由来の文字列を表示する前の無害化に使われる。
  */
 export function stripUnsafeCharacters(str: string): string {
   const strippedAnsi = stripAnsi(str);
@@ -654,7 +655,8 @@ const SENSITIVE_PATTERNS: Array<{ pattern: RegExp; replacement: string }> = [
  * 日本語
  * API キー、トークン、パスワードなどの機密情報になり得る部分を伏せ字にしてテキストを無害化する。
  * また、長いテキストは最大長に切り詰める。
- * 【補足】ログやエラー表示に外部由来の文字列を出す前に使う。切り詰めは UTF-16 単位で行う。
+ * 【補足】フックでブロックされたプロンプトの表示（components/HistoryItemDisplay.tsx、
+ * opentui/event-adapter.ts）で使われる。切り詰めは UTF-16 単位で行う。
  *
  * @param text The text to sanitize （無害化するテキスト）
  * @param maxLength Maximum length of the output text (default: 200) （出力テキストの最大長。既定 200）

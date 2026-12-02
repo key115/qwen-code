@@ -996,8 +996,9 @@ export interface MutantSourceFile {
  * 読めてしまい、`skippedForBudget` が防ごうとしている偽りの安心と同じになる。走査がコード状態以外で終わった
  * ファイル（引用符やバッククォートを含む正規表現リテラルで脱線する）は候補をすべて落として `derailed` で返す。
  * 同じ理由で呼び出し側はその 0 件を開示しなければならない。
- * 【注意: 実装との差異】この JSDoc は selectMutants() の説明だが、配置上は replacementMutantsOf() の直前にある
- * （直後の JSDoc 自身がその旨を断っている）。selectMutants() 本体の直上にも同趣旨の契約説明がある。
+ * 【注意: 実装との差異】この JSDoc は selectMutants() の契約説明だが、配置上は replacementMutantsOf() の直前にある。
+ * 直後の JSDoc は「`selectMutants` の契約説明は `selectMutants` の直上にある」と書くが、実際に selectMutants()
+ * の直上にあるのは翻訳時に追加した【補足】だけで、英語の契約説明はここにしかない。
  */
 /**
  * (Below: the replacement operators. `selectMutants`' own contract doc sits
@@ -1729,7 +1730,7 @@ export function classifyProbeRun(
   });
 }
 
-// 【補足】CLI 引数。report=Step 1 の plan レポート（JSON）、worktree=レビュー用 worktree、
+// 【補足】CLI 引数。report=fetch-pr / plan-diff のレポート（JSON）、worktree=レビュー用 worktree、
 // base=比較元の rev、out=結果 JSON の出力先。
 interface TestEfficacyArgs {
   report: string;
@@ -2094,11 +2095,11 @@ export function probeCleanupFailureDetail(
  *
  * 未追跡ファイルも消す。追跡側だけでは、スイートが回避できる中途半端な対策だからだ: ゼロ設定のプロジェクトが
  * コミットしない `vitest.config.ts` は未追跡で、ランナーの cwd から拾われ、以降の全実行の収集を決めてしまう。
- * 【注意: 実装との差異】本文は「`-fdx` ではなく `-fd`」と書いているが、実装（restoreProbeTreeTracked 内）は
- * `clean -ffdx -e node_modules` を使っており、その理由は実装側のコメントに書かれている（ignore 規則も
- * 検査対象コミットのものなので、それに合わせて置かれたファイルが生き残っていた）。
- * （原文の続き）借用した `node_modules` ファームとプローブが必要とする無視対象のビルド出力は残す。無視された
- * パスがまだ隠し得るものは、残留物プローブが開示しているのと同じ盲点だ。
+ * `-fdx` ではなく `-fd` を使うので、借用した `node_modules` ファームとプローブが必要とする無視対象のビルド出力は
+ * 残る。無視されたパスがまだ隠し得るものは、残留物プローブが開示しているのと同じ盲点だ。
+ * 【注意: 実装との差異】上の「`-fdx` ではなく `-fd`」に反し、実装（restoreProbeTreeTracked 内）は
+ * `clean -ffdx -e node_modules` を使い、node_modules 以外の無視対象（ビルド済み dist 等）も消す。理由は実装側の
+ * コメントにある（ignore 規則も検査対象コミットのものなので、それに一致する名前で仕込んだファイルが生き残っていた）。
  *
  * ツリーがコミットの状態ならば null、戻せなかったなら理由を返す。`.git` が「無い」のは後者であって前者ではない。
  * それはツリーを決して復元できない唯一の状態であり、`.git` は PR 自身のスイートが動くツリー内にある未追跡の
@@ -3510,7 +3511,7 @@ function hunkProbeInputs(
 }
 
 // 【補足】test-efficacy の本体（testEfficacyCommand の handler から呼ばれる）。大まかな流れ:
-// 1. plan レポートとルート package.json の workspaces を読み、planTestEfficacy() で unreachable/probes/revert を決める。
+// 1. fetch-pr / plan-diff のレポートとルート package.json の workspaces を読み、planTestEfficacy() で unreachable/probes/revert を決める。
 // 2. revert パスがツリー外を指さないか検証する（レポート JSON は信頼できない入力）。
 // 3. サンドボックス必須なのに使えない場合は、プローブツリーを作る前に拒否する。
 // 4. 使い捨てのプローブ worktree を作り、シンボリックリンクのプローブを除外し、ベースライン実行 → 陽性対照 →
@@ -4755,7 +4756,7 @@ async function runTestEfficacy(args: TestEfficacyArgs): Promise<void> {
   }
 }
 
-// 【補足】yargs のコマンド定義。`<report>` は必須の位置引数（plan レポート JSON のパス）。
+// 【補足】yargs のコマンド定義。`<report>` は必須の位置引数（fetch-pr / plan-diff のレポート JSON のパス）。
 // 使用例: qwen review test-efficacy <report> --worktree <dir> --base <sha> --out <json>
 // handler は async で runTestEfficacy() の完了を await する。
 export const testEfficacyCommand: CommandModule = {

@@ -828,6 +828,8 @@ describe('local native journal snapshots', () => {
     ).toMatchObject({ state: 'sealed', format_version: 2 });
   });
 
+  // 【補足】別のセッションキーでライターを開いた場合、変換（物理レイアウトの変更）より前に
+  // /different Session/ エラーで拒否され、ファイルが変わらないことを検証する。
   it('refuses a different writer scope before changing the physical layout', async () => {
     const f = await fixture();
     await f.first.authority.close();
@@ -840,6 +842,10 @@ describe('local native journal snapshots', () => {
     await journal.abort();
   });
 
+  // 【補足】変換済みファイルのロックを「形式 1・存在しない PID（999999）のアクティブ状態」という
+  // 古い（stale）ロックに書き換えてから再オープンする。回収後のロックは形式 2 に戻り（ダウングレードしない）、
+  // 閉じれば形式 2 で封印される。その後、形式 1 のライターとして取得しようとすると拒否される
+  // （古いバージョンの CLI がスナップショット形式を壊さないための形式バリア）。
   it('never downgrades a converted file while reclaiming a lower-format stale lock', async () => {
     const f = await fixture();
     await f.first.authority.close();
@@ -889,6 +895,9 @@ describe('local native journal snapshots', () => {
     ).rejects.toThrow();
   });
 
+  // 【補足】スナップショット資源の公開（publishJournalSnapshot）が 1 回失敗した場合、元のトランスクリプトは
+  // 変更されず、ロックは形式 2 の封印状態に戻ることを検証する。失敗を解除すれば再オープンできる。
+  // prototype をスパイしているので、内部で生成されるすべてのインスタンスに差し替えが効く。
   it('preserves the old file and a sealed barrier when publication fails', async () => {
     const f = await fixture();
     await f.first.authority.close();
@@ -914,6 +923,9 @@ describe('local native journal snapshots', () => {
     await resumed.authority.close();
   });
 
+  // 【補足】トランスクリプトの置き換え rename が「実際には成功したのに例外を返す」（結果が不確定）場合を再現する。
+  // ファイルは変換済みになっているが、ロックは形式 2 のアクティブ状態（フェンス）として残り、
+  // 形式 1 の古いライターによる引き継ぎは拒否されることを検証する。
   it('preserves a fence after an uncertain rename and rejects old writer takeover', async () => {
     const f = await fixture();
     await f.first.authority.close();
@@ -944,6 +956,9 @@ describe('local native journal snapshots', () => {
     ).rejects.toThrow();
   });
 
+  // 【補足】セッション一覧で使うタイトル取得（readManagedSessionTitleInfoSync）の検証。変換後のファイルでも
+  // スナップショット内のタイトル 'before' が読め、その後に末尾でタイトルを 'after' に更新し、大きな
+  // パディングイベント（32KiB×3）でファイル末尾の表示用読み取り窓から外れても、最新の 'after' が返る。
   it('returns the latest title even when its tail update is beyond the display window', async () => {
     const f = await fixture();
     const title = (authority: LocalManagedSessionAuthority, id: string) =>
@@ -988,6 +1003,13 @@ describe('local native journal snapshots', () => {
     await resumed.authority.close();
   });
 
+  // 【補足】先頭行が 100KB 超（fixture(100_000)）で、実行エンジン宣言が先頭 64KiB の窓に入らない
+  // スナップショットでも、マネージドセッション/マネージド実行として正しく分類されることを検証する。
+  //   - SessionService のレガシー実行・リネームは拒否される（マネージドセッションは権威経由でのみ操作可能）。
+  //   - タイトルも読める。
+  //   - ファイルを「先頭行＋改行」「改行なしの先頭行のみ」「先頭行に別の行が改行なしで連結」に
+  //     切り詰めても、マネージド実行と判定され続ける（レガシー実行に誤って落ちない）。
+  // bytes.indexOf(10) は最初の改行（LF = 10）の位置。
   it('classifies and reads a snapshot whose first control subtype is beyond the head window', async () => {
     const f = await fixture(100_000);
     await f.first.authority.commitDomainRecord(
@@ -1042,6 +1064,10 @@ describe('local native journal snapshots', () => {
     );
   });
 
+  // 【補足】約 700KB のキャンセルイベントを 25 件（計 17MB 超）コミットし、変換時に 16MiB 以下の
+  // 複数ページへ分割されることを検証する。キャンセル要求の target は任意 JSON なので、資源参照に
+  // 見える形のオブジェクト（resourceId: 'not-a-ref'）があっても依存資源として扱わないこと、
+  // 変換後もコミット証明が変わらないことも確認する。大きなデータを扱うためタイムアウトを 60 秒にしている。
   it('pages large committed prefixes without guessing refs in arbitrary cancel JSON', async () => {
     const f = await fixture();
     for (let index = 0; index < 25; index++) {
@@ -1090,6 +1116,8 @@ describe('local native journal snapshots', () => {
     await resumed.authority.close();
   }, 60_000);
 
+  // 【補足】入力内容（不透明なユーザー JSON）の中に資源参照の形をしたオブジェクトがあっても、
+  // それを依存資源と推測しないことを検証する。入力内容そのもの（contentRef）はマニフェストに含まれる。
   it('preserves opaque input JSON without treating a ref-shaped object as a dependency', async () => {
     const f = await fixture();
     const contentRef = await f.resources.publish(
@@ -1116,6 +1144,9 @@ describe('local native journal snapshots', () => {
     await resumed.authority.close();
   });
 
+  // 【補足】チャネル入力エンベロープ（encodeChannelInputEnvelope）の添付ファイルは既知の構造なので
+  // 依存資源としてマニフェストに含めるが、replyContext（不透明）内の参照風オブジェクトは含めないことを検証する。
+  // さらに添付ファイル資源を削除すると読み取りが失敗する（依存として実際に検証されている）ことも確認する。
   it('retains channel attachments while leaving opaque reply context alone', async () => {
     const f = await fixture();
     const attachment = await f.resources.publish(
