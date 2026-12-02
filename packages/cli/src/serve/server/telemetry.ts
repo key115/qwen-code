@@ -4,6 +4,17 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: デーモン（qwen serve）の HTTP リクエストを OpenTelemetry のスパン・メトリクス・
+// ログとして記録する Express ミドルウェア群。
+// - daemonInboundTraceIdCaptureMiddleware: 認証より前にマウントされ、受信 `traceparent` から呼び出し元の
+//   トレース ID を取得してアクセスログ（access-log.ts）用に保存する。serve/server.ts で app.use() される。
+// - daemonTelemetryMiddleware: 既知のルートについてリクエストスパンを作り、所要時間・ステータスを記録する。
+//   serve/server.ts で app.use() され、ワークスペース推定関数とダッシュボード用の記録関数を受け取る。
+// - resolveDaemonTelemetryRoute: 実際のリクエストパスを、ID を含まない「ルートテンプレート名」に変換する
+//   （メトリクスのラベルの種類数＝カーディナリティを抑えるため）。
+// - setDaemonTelemetryWorkspace: ハンドラー内で確定したワークスペースをスパンに帰属させる
+//   （serve/routes/session.ts から呼ばれる）。
+// テレメトリの失敗が本来のリクエスト処理を壊さないよう、ほぼ全ての処理を try/catch で囲んでいる。
 import { performance } from 'node:perf_hooks';
 import {
   emitDaemonLog,
@@ -33,6 +44,10 @@ import {
 
 export { getDaemonTelemetryInboundTraceId } from './telemetry-context.js';
 
+// 【補足】ワークスペース帰属（どのワークスペースのリクエストとしてスパンに記録するか）の決め方。
+// - handler_resolved: ルートハンドラー内でセッションからワークスペースを解決した後に
+//   setDaemonTelemetryWorkspace() で設定する（ミドルウェア時点ではパスから分からないため）。
+// - pre_resolved: ミドルウェアの resolveWorkspaceCwd(req) で事前に解決する。
 type LegacySessionTelemetryAttribution = 'handler_resolved' | 'pre_resolved';
 
 interface LegacySessionTelemetryRoute {
@@ -42,6 +57,12 @@ interface LegacySessionTelemetryRoute {
   route: string;
 }
 
+// 【補足】旧来の（ワークスペース指定を含まない）`/session...` 系ルートの一覧。テンプレートの `:id` 等は
+// パラメータとして扱われ、matchLegacySessionTelemetryRoute() で実パスと照合される。
+// 末尾の `as const satisfies readonly LegacySessionTelemetryRoute[]` は、
+// - `as const`: 各値をリテラル型（'POST' など）のまま読み取り専用として固定し、
+// - `satisfies`: 型を広げずに「この型の条件を満たすか」だけをコンパイル時に検査する（TypeScript 4.9+）。
+// Java でいえば不変リストの定数定義に、型チェックだけを付けたイメージ。
 export const legacySessionTelemetryRoutes = [
   {
     method: 'POST',
@@ -639,6 +660,8 @@ export const legacySessionTelemetryRoutes = [
   },
 ] as const satisfies readonly LegacySessionTelemetryRoute[];
 
+// 【補足】ルート解決結果。route はメトリクス/スパンに使うテンプレート名（例: 'GET /session/:id/status'）、
+// sessionId / permissionRequestId はパスから取り出した ID（スパン属性用）。
 interface ResolvedDaemonTelemetryRoute {
   route: string;
   sessionId?: string;
@@ -646,6 +669,7 @@ interface ResolvedDaemonTelemetryRoute {
   attribution?: LegacySessionTelemetryAttribution;
 }
 
+// 【補足】パスセグメントを URL デコードする。不正なエスケープ（例: `%E0%A4%A`）で例外が出たら元の文字列を返す。
 function decodePathSegment(value: string): string {
   try {
     return decodeURIComponent(value);
@@ -654,6 +678,12 @@ function decodePathSegment(value: string): string {
   }
 }
 
+// 【補足】リクエストを legacySessionTelemetryRoutes のテンプレートと照合する。
+// 1. 末尾スラッシュを除き、先頭セグメントが session / sessions / permission 以外なら即 undefined（高速化）。
+// 2. メソッドとセグメント数が一致するテンプレートについて、`:` で始まるセグメントはパラメータとして
+//    取り出し（空文字は不一致）、それ以外は大文字小文字を無視して比較する。
+// 3. 一致したら route 名と帰属方式、デコード済み sessionId を返す。permission ルートの requestId は
+//    クライアント ID と同じ形式検査（長さ・正規表現）を通ったものだけをスパン属性に載せる。
 function matchLegacySessionTelemetryRoute(
   method: string,
   requestPath: string,
@@ -715,6 +745,10 @@ function matchLegacySessionTelemetryRoute(
   return undefined;
 }
 
+// 【補足】handler_resolved ルートのハンドラーが、解決したワークスペースの cwd をレスポンスのテレメトリ
+// コンテキストに設定する。コンテキストはミドルウェアが handler_resolved ルートの場合だけ作るので、
+// それ以外のルートでは何もしない（オプトインのゲート）。最初の設定のみ有効で上書きはしない。
+// 設定した値はレスポンス完了時（finish）にハッシュ化されてスパン属性 `qwen-code.workspace.hash` になる。
 export function setDaemonTelemetryWorkspace(
   res: Response,
   workspaceCwd: string,
@@ -726,11 +760,20 @@ export function setDaemonTelemetryWorkspace(
     }
   } catch {
     // Telemetry must not affect request handling.
+    // テレメトリの失敗がリクエスト処理に影響してはならない（例外は握りつぶす）。
   }
 }
 
 // Route handlers are split across `routes/*.ts`; any added or renamed route
 // that needs daemon telemetry must keep these patterns in sync.
+//
+// 日本語
+// ルートハンドラーは `routes/*.ts` に分散している。デーモンテレメトリが必要なルートを追加・改名した場合は、
+// ここのパターンも同期させること。
+// 【補足】リクエストから「ルートテンプレート名」を求める。旧来の session 系ルート → ワークスペース付きの
+// 各種ルート（`/workspaces/:workspace/...`）→ 単数形 `/workspace/...` の順に照合し、該当しなければ
+// undefined（そのリクエストはテレメトリ対象外）。正規表現 `[^/]+` は「スラッシュ以外の 1 文字以上」で、
+// パス中の 1 セグメントに一致する。
 export function resolveDaemonTelemetryRoute(
   req: Request,
 ): ResolvedDaemonTelemetryRoute | undefined {
@@ -846,6 +889,8 @@ export function resolveDaemonTelemetryRoute(
       sessionId: decodePathSegment(workspaceArchivedExport[1]),
     };
   }
+  // 【補足】`/workspaces/<id>/xxx` 形式は、先頭を `/workspace` に置き換えて単数形と同じ名前で集計する
+  // （GET /workspaces/abc/mcp → 'GET /workspace/mcp'）。
   const pluralWorkspacePrefix = /^\/workspaces\/[^/]+/;
   if (pluralWorkspacePrefix.test(path)) {
     const suffix = path.replace(pluralWorkspacePrefix, '/workspace');
@@ -1026,6 +1071,12 @@ export function resolveDaemonTelemetryRoute(
 // log: an attacker (or a broken client) can send invalid traceparent headers
 // on every request, and an unbounded DEBUG emit per request would let
 // crafted traffic flood the daemon log.
+//
+// 日本語
+// 不正な traceparent を拒否した際の記録（パンくず＝breadcrumb ログ）はアクセスログと同様にレート制限する:
+// 攻撃者（または壊れたクライアント）が毎リクエスト不正な traceparent ヘッダーを送れるため、リクエストごとに
+// 無制限に DEBUG ログを出すと、細工したトラフィックでデーモンのログを溢れさせられてしまう。
+// 【補足】トークンバケット方式: 最大 60 トークン（バースト）、毎秒 2 トークン補充。
 const TRACEPARENT_BREADCRUMB_BURST = 60;
 const TRACEPARENT_BREADCRUMB_REFILL_PER_SECOND = 2;
 
@@ -1037,6 +1088,13 @@ const TRACEPARENT_BREADCRUMB_REFILL_PER_SECOND = 2;
  * caller's trace. The id is stored under its own symbol (see
  * telemetry-context.ts): creating the telemetry response context would
  * flip the handler-resolved workspace attribution gate.
+ *
+ * 日本語
+ * 有効な受信 `traceparent` ヘッダーから呼び出し元のトレース ID を、テレメトリのどちらのモードでも取得する。
+ * 認証・レート制限・ボディ解析より前にマウントされるため、それらの層で短絡されたリクエスト
+ * （401/429/400）や、どのルートにも一致しないリクエスト（404）のアクセスログ行も呼び出し元のトレースと
+ * 結び付けられる。ID は専用の Symbol の下に保存する（telemetry-context.ts 参照）: テレメトリのレスポンス
+ * コンテキストを作ってしまうと、handler-resolved のワークスペース帰属ゲートが切り替わってしまうため。
  */
 export function daemonInboundTraceIdCaptureMiddleware(
   req: Request,
@@ -1051,10 +1109,19 @@ export function daemonInboundTraceIdCaptureMiddleware(
     }
   } catch {
     // Telemetry must not affect request handling.
+    // テレメトリの失敗がリクエスト処理に影響してはならない（例外は握りつぶす）。
   }
   next();
 }
 
+// 【補足】テレメトリミドルウェアを生成するファクトリ関数（Express のミドルウェアは (req, res, next) 関数）。
+// 処理の流れ:
+// 1. resolveDaemonTelemetryRoute() で対象ルートか判定。対象外なら next() だけ呼んで終わる。
+// 2. pre_resolved ルートならここでワークスペースを解決し、ハッシュ化する（生のパスは送らない）。
+// 3. クライアント ID ヘッダー、遅延ランタイム待ち時間、W3C トレースコンテキストを取得する。
+// 4. withDaemonRequestSpan() でスパンを開き、その中で next() を呼んで後続ハンドラーを実行する。
+// 5. レスポンスの 'finish' か 'close' イベント（どちらか先の 1 回だけ）でスパンとメトリクスを確定する。
+// `.catch(next)` により、スパン処理中の例外は Express のエラーハンドラーへ渡される。
 export function daemonTelemetryMiddleware(
   resolveWorkspaceCwd: (req: Request) => string | undefined,
   // Optional in-process sink for the Daemon Status dashboard's time-series
@@ -1063,13 +1130,28 @@ export function daemonTelemetryMiddleware(
   // routes (those `resolveDaemonTelemetryRoute` matches) are counted, matching
   // the OTel counter's scope, so the "requests" line reflects daemon API
   // traffic rather than static-asset or unrouted noise.
+  //
+  // 日本語
+  // Daemon Status ダッシュボードの時系列グラフ用の、任意のプロセス内記録先。OTel 用に既に計算した
+  // （durationMs, statusCode）をそのまま渡すので、追加の計測はない — 単に 2 つ目の消費者が増えるだけ。
+  // 既知のルート（`resolveDaemonTelemetryRoute` が一致するもの）のみを数え、OTel カウンターと範囲を揃える。
+  // これにより「requests」の線は静的アセットやルート外のノイズではなく、デーモン API のトラフィックを表す。
   recordRequest?: (durationMs: number, statusCode: number) => void,
 ): (req: Request, res: Response, next: NextFunction) => void {
+  // 【補足】cwd → ハッシュのキャッシュ（hashDaemonWorkspace の再計算を避ける）。ワークスペースのパスは
+  // 個人情報を含み得るため、テレメトリにはハッシュ値のみを送る。
   const workspaceHashByCwd = new Map<string, string>();
   // The rejected-traceparent breadcrumb is rate-limited per middleware
   // instance like the access log: an attacker (or a broken client) can send
   // invalid traceparent headers on every request, and an unbounded DEBUG
   // emit per request would let crafted traffic flood the daemon log.
+  //
+  // 日本語
+  // 不正な traceparent 拒否のパンくずログは、アクセスログと同様にミドルウェアインスタンスごとにレート制限する:
+  // 攻撃者（または壊れたクライアント）は毎リクエスト不正な traceparent を送れるため、無制限に DEBUG ログを
+  // 出すと細工したトラフィックでデーモンのログを溢れさせられる。
+  // 【補足】acquireBreadcrumbToken() は経過時間に応じてトークンを補充し、1 個以上あれば消費して true を返す。
+  // Math.max で時刻の逆行（単調でない値）に備えている。
   let breadcrumbTokens = TRACEPARENT_BREADCRUMB_BURST;
   let breadcrumbRefillBaseline = performance.now();
   const acquireBreadcrumbToken = (): boolean => {
@@ -1109,6 +1191,7 @@ export function daemonTelemetryMiddleware(
         }
       } catch {
         // Telemetry must not affect request handling.
+        // テレメトリの失敗がリクエスト処理に影響してはならない（例外は握りつぶす）。
       }
     }
     const rawClientId = req.get(CLIENT_ID_HEADER);
@@ -1128,12 +1211,20 @@ export function daemonTelemetryMiddleware(
     // telemetry on the span-derived snake_case prefix carries the same id
     // redundantly, while telemetry-off logs have it as their only carrier —
     // no telemetry config, no trace backend needed.
+    //
+    // 日本語
+    // テレメトリが有効なら、W3C コンテキスト全体（スパンの親 + 強制サンプリング）を取り出す。キャメルケースの
+    // `traceId` アクセスログフィールドは、認証前にマウントされた daemonInboundTraceIdCaptureMiddleware が
+    // どちらのモードでも取得するので、どのデプロイでも同じ形のログクエリが使える。テレメトリ有効時はスパン由来の
+    // スネークケースの接頭辞も同じ ID を重複して持ち、テレメトリ無効時のログではそれが唯一の担い手となる —
+    // テレメトリ設定もトレース基盤も不要。
     let parentContext: ReturnType<typeof extractDaemonHttpTraceContext>;
     if (isTelemetrySdkInitialized()) {
       try {
         parentContext = extractDaemonHttpTraceContext(req.headers);
       } catch {
         // Telemetry must not affect request handling.
+        // テレメトリの失敗がリクエスト処理に影響してはならない（例外は握りつぶす）。
         parentContext = undefined;
       }
       try {
@@ -1151,6 +1242,13 @@ export function daemonTelemetryMiddleware(
           // rejected value is privacy-safe and shows *why* the join failed.
           // sanitizeLogText truncates and also neutralizes control characters
           // so a crafted header cannot forge log structure.
+          //
+          // 日本語
+          // 存在するが不正なヘッダーを拒否したときにパンくずを残し、サービス間の結合が壊れたことをリクエストを
+          // 再現せずにデーモンのログだけで診断できるようにする。traceparent はトレース ID／スパン ID／フラグしか
+          // 持たず利用者のコンテンツを含まないので、拒否した値を記録してもプライバシー上安全で、結合が失敗した
+          // 「理由」を示せる。sanitizeLogText は切り詰めに加えて制御文字を無害化するので、細工したヘッダーで
+          // ログの構造を偽造することはできない。
           emitDaemonLog(
             'Rejected invalid inbound traceparent header.',
             {
@@ -1162,21 +1260,27 @@ export function daemonTelemetryMiddleware(
             },
             {
               eventName: 'qwen-code.daemon.traceparent.invalid',
-              severityNumber: 5, // SeverityNumber.DEBUG
+              severityNumber: 5, // SeverityNumber.DEBUG （OpenTelemetry のログ重要度 5 = DEBUG）
             },
           );
         }
       } catch {
         // Telemetry must not affect request handling (covers the log emit
         // AND the header sanitization above it).
+        //
+        // 日本語
+        // テレメトリの失敗がリクエスト処理に影響してはならない（ログ出力と、その上のヘッダー無害化の両方を対象とする）。
       }
     }
     const telemetryRes = res as TelemetryResponse;
+    // 【補足】handler_resolved ルートだけ空のコンテキストを作る（`??=` は「undefined/null のときだけ代入」）。
+    // これがハンドラー内の setDaemonTelemetryWorkspace() を有効にするゲートになる。
     if (route.attribution === 'handler_resolved') {
       try {
         telemetryRes[daemonTelemetryResponseContext] ??= {};
       } catch {
         // Telemetry must not affect request handling.
+        // テレメトリの失敗がリクエスト処理に影響してはならない（例外は握りつぶす）。
       }
     }
     void withDaemonRequestSpan(
@@ -1201,6 +1305,9 @@ export function daemonTelemetryMiddleware(
       async (span) =>
         await new Promise<void>((resolve, reject) => {
           let done = false;
+          // 【補足】'finish'（正常送信完了）と 'close'（接続切断）の両方に登録するため、done フラグで 1 回だけ
+          // 実行されるようにする。成功した SSE（GET /session/:id/events の 200）は長時間接続で所要時間が
+          // 意味をなさないため、リクエスト時間のメトリクスから除外する。
           const finish = () => {
             if (done) return;
             done = true;
@@ -1215,6 +1322,7 @@ export function daemonTelemetryMiddleware(
               }
             } catch {
               // Telemetry must not affect response or metrics settlement.
+              // テレメトリの失敗がレスポンスやメトリクスの確定処理に影響してはならない。
             }
             recordDaemonHttpResponse(span, res.statusCode);
             const durationMs = Date.now() - startMs;
@@ -1234,6 +1342,13 @@ export function daemonTelemetryMiddleware(
             // request rate/latency, or the Requests chart shows a baseline of
             // ≥1/window with no external traffic (the dashboard counting itself)
             // — misleading an operator investigating load. OTel still counts it.
+            //
+            // 日本語
+            // ダッシュボード自身のステータスポーリングを、メトリクスリングのリクエスト数／レイテンシから除外する。
+            // さもないと外部トラフィックがなくても Requests グラフに 1 ウィンドウあたり 1 以上の基準線が出て
+            // （ダッシュボードが自分自身を数えている）、負荷を調査する運用者を誤解させる。OTel 側では引き続き数える。
+            // 【補足】コメントはステータスポーリングのみに触れているが、実装ではセッションのハートビート
+            // （POST /session/:id/heartbeat）も除外している（【推測】定期的な生存通知も外部負荷ではないため）。
             if (
               !successfulSse &&
               route.route !== 'GET /daemon/status' &&

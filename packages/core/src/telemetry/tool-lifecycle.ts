@@ -26,7 +26,8 @@ export const TOOL_LIFECYCLE_DRAIN_MS = 30_000;
 export type ToolLifecycleOutcome = 'success' | 'error' | 'cancelled';
 // 【補足】文字列リテラルのユニオン型（union type）。Java の enum に近いが、実体はただの文字列。
 // outcome は「呼び出しとしての結末」、executionStatus は「実際にツール本体が走ったか/どう終わったか」。
-// 例: 権限拒否で実行前に終わった呼び出しは outcome='cancelled' / executionStatus='not_started'。
+// 例: 実行前にエラーで終わった呼び出しは outcome='error' / executionStatus='not_started'
+// （agent-core.ts の .finish('error', 'not_started') など）。
 export type ToolExecutionStatus = 'not_started' | ToolLifecycleOutcome;
 // 【補足】全イベント共通のフィールド。v はスキーマバージョン、executionId は 1 回の実行ごとに
 // 新規採番する UUID（同じ callId が再実行されても区別できるようにするため【推測】）。

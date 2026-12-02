@@ -93,8 +93,8 @@ export interface CronCreateParams {
   gate?: string;
 }
 
-// 【補足】1 回の cron_create 呼び出し。確認ダイアログ（getConfirmationDetails）→ 権限判定
-// （getDefaultPermission）→ 実行（execute）の順にツールスケジューラから呼ばれる。
+// 【補足】1 回の cron_create 呼び出し。ツールスケジューラから権限判定（getDefaultPermission）→
+// 必要なら確認ダイアログ（getConfirmationDetails）→ 実行（execute）の順に呼ばれる。
 class CronCreateInvocation extends BaseToolInvocation<
   CronCreateParams,
   ToolResult

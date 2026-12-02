@@ -21,18 +21,36 @@ import type {
 } from '../tools/tools.js';
 import type { AnsiLine, AnsiOutput } from './terminalSerializer.js';
 
+// 【補足】このファイルの役割: ツール実行結果の「表示用データ」（resultDisplay。LLM に送る内容とは別の UI 向けデータ）を、
+// 長期保持する前に縮める（compaction）。巨大なシェル出力や差分を全部保持すると、CLI の履歴表示のメモリや
+// セッション記録ファイル（JSONL）が肥大化するため、種類ごとに上限を設けて先頭/末尾を残して切り詰める。
+// 用途（purpose）は 2 種類:
+//   - 'history'  : CLI の画面履歴に残す表示（packages/core/src/core/coreToolScheduler.ts、
+//                  packages/cli/src/ui/hooks/useReactToolScheduler.ts、shellCommandProcessor.ts など）
+//   - 'recording': セッション保存（packages/core/src/services/chatRecordingService.ts）と
+//                  再生（packages/acp-bridge/src/transcript-replay.ts）
+// resultDisplay はユニオン型（文字列、FileDiff、ANSI 出力、エージェント結果、TODO 等）なので、
+// 型ガード関数で種類を判定し、種類別の縮小関数に振り分ける（compactToolResultDisplay）。
+
+// 【補足】各種の保持上限（文字数 / 行数）。
 export const MAX_RETAINED_TOOL_RESULT_DISPLAY_CHARS = 32_000;
 export const MAX_RETAINED_AGENT_FIELD_CHARS = 8_000;
 export const MAX_RETAINED_FILE_DIFF_CHARS = 50_000;
 export const MAX_RETAINED_FILE_CONTENT_CHARS = 16_000;
 export const MAX_RETAINED_ANSI_OUTPUT_LINES = 200;
 
+// 【補足】文字列リテラルのユニオン型。'history' か 'recording' 以外の値は型エラーになる（軽量な enum 代わり）。
 type CompactionPurpose = 'history' | 'recording';
 
+// 【補足】文字列を一旦分割して再結合し、新しい文字列を作る。
+// 【推測】V8 では slice() した部分文字列が元の巨大文字列を内部参照し続ける（sliced string）ため、
+// 元の大きな文字列がガベージコレクションされずメモリに残る。それを断ち切るためのコピーと思われる。
 function copyString(value: string): string {
   return value.split('').join('');
 }
 
+// 【補足】以下はサロゲートペア（絵文字など、UTF-16 で 2 コード単位を使う文字）を途中で切らないための補助関数。
+// 上位サロゲート（0xD800〜0xDBFF）と下位サロゲート（0xDC00〜0xDFFF）の間で切ろうとしたら 1 つずらす。
 function isHighSurrogate(code: number): boolean {
   return code >= 0xd800 && code <= 0xdbff;
 }
@@ -58,6 +76,7 @@ function safeTailStart(value: string, index: number): number {
   return splitSurrogatePairAt(value, index) ? index + 1 : index;
 }
 
+// 【補足】切り詰めた箇所に挿入する目印の文言（用途別）。元の長さを記録してユーザーに省略を知らせる。
 function buildStringCompactionMarker(
   value: string,
   purpose: CompactionPurpose,
@@ -78,6 +97,10 @@ function buildAnsiOutputCompactionMarker(
   return `[... ${omitted} terminal lines omitted from ${target} ...]`;
 }
 
+// 【補足】文字列を limit 文字以内に縮める中核関数。
+// 手順: 1) 上限以内ならそのまま返す 2) 目印が上限以上の長さなら先頭だけを単純に切る
+// 3) それ以外は「目印を除いた予算」の 60% を先頭、40% を末尾に割り当て、先頭 + 目印 + 末尾 にする
+// （エラーメッセージ等は末尾に出ることが多いので末尾も残す）。
 function compactString(
   value: string,
   purpose: CompactionPurpose,
@@ -96,6 +119,13 @@ function compactString(
   // marker cannot fit alongside any content there is nothing to announce, so
   // hard-truncate instead of explaining the truncation at greater length than
   // the truncated text.
+  //
+  // 日本語
+  // 目印は 60〜80 文字あり、以前は上限がいくつであっても付け足されていた。そのため、それより小さい上限を
+  // 呼び出し元が指定すると、要求より長い結果が返っていた。さらに上限が入力長未満の場合、渡した文字数よりも
+  // 多い文字数が返ることさえあった（`compactStringForRecording('x'.repeat(70), 60)` が 79 文字を返した）。
+  // 目印と内容を一緒に収められない場合は知らせる余地がないので、切り詰めた本文より長い説明を付ける代わりに
+  // 単純に切り詰める。
   if (marker.length >= limit) {
     return copyString(value.slice(0, safeHeadEnd(value, Math.max(0, limit))));
   }
@@ -111,6 +141,7 @@ function compactString(
   return head + marker + tail;
 }
 
+// 【補足】CLI 履歴表示用 / セッション記録用の文字列縮小の公開 API（purpose を固定したラッパー）。
 export function compactStringForHistory(
   value: string,
   limit = MAX_RETAINED_TOOL_RESULT_DISPLAY_CHARS,
@@ -130,6 +161,14 @@ export function compactStringForRecording(
  * persisted display may omit fields its live producer always sets (a blocked
  * spawn carries no task prompt, older versions recorded leaner shapes), so
  * non-string values pass through untouched instead of throwing.
+ *
+ * 日本語
+ * トランスクリプト（記録）から再構築された表示のための、フィールド単位の縮小。保存済みの表示は、
+ * ライブで生成する側が必ず設定するフィールドを欠いていることがある（ブロックされた起動にはタスクの
+ * プロンプトが無い、古いバージョンはより簡素な形で記録していた）。そのため文字列以外の値は、
+ * 例外を投げずにそのまま通す。
+ *
+ * 【補足】ジェネリクス T で入力と同じ型を返す。`as T` は compactString の戻り値（string）を T として扱うためのアサーション。
  */
 function compactMaybeString<T>(
   value: T,
@@ -141,6 +180,8 @@ function compactMaybeString<T>(
   ) as T;
 }
 
+// 【補足】以下 isXxx は型ガード関数。`resultDisplay is FileDiff` という戻り値型により、true の場合に
+// 呼び出し側でその型として扱える。データは記録ファイル由来で信用できないため、必要なフィールドの型まで確認する。
 function isFileDiffDisplay(resultDisplay: unknown): resultDisplay is FileDiff {
   if (
     typeof resultDisplay !== 'object' ||
@@ -163,6 +204,9 @@ function isFileDiffDisplay(resultDisplay: unknown): resultDisplay is FileDiff {
   );
 }
 
+// 【補足】ファイル差分表示（Edit / WriteFile の結果）の縮小。差分本文・変更前内容・変更後内容をそれぞれ上限で切り、
+// 切り詰めたかどうかと元の長さを truncatedForSession 等のフィールドに記録する（UI が「省略あり」と表示できるように）。
+// どれも上限以内なら元のオブジェクトをそのまま返す（不要なコピーを避ける）。
 function compactFileDiff(
   display: FileDiff,
   purpose: CompactionPurpose,
@@ -224,6 +268,7 @@ function isAnsiOutputDisplay(
   );
 }
 
+// 【補足】省略を示す目印を、薄く表示（dim）する 1 行の ANSI 行として作る。
 function markerAnsiLine(text: string): AnsiLine {
   return [
     {
@@ -239,6 +284,8 @@ function markerAnsiLine(text: string): AnsiLine {
   ];
 }
 
+// 【補足】1 行内の各トークンのテキストを縮小する。何も変わらなければ元の配列をそのまま返す
+// （参照が同じかどうかで呼び出し側が「変更なし」を判定できる。React の再描画抑制にも有効）。
 function compactAnsiLine(line: AnsiLine, purpose: CompactionPurpose): AnsiLine {
   if (!Array.isArray(line)) return line;
   let changed = false;
@@ -259,6 +306,8 @@ function compactAnsiLine(line: AnsiLine, purpose: CompactionPurpose): AnsiLine {
   return changed ? compactedLine : line;
 }
 
+// 【補足】端末出力（行の配列）の縮小。200 行以内なら各行だけ縮小。超える場合は
+// 先頭に「N 行省略」の目印行を置き、末尾の 199 行（目印と合わせて 200 行）を残す（端末出力は最新が重要なため）。
 function compactAnsiOutput(
   output: AnsiOutput,
   purpose: CompactionPurpose,
@@ -310,6 +359,9 @@ function isAgentResultDisplay(
   );
 }
 
+// 【補足】サブエージェント実行結果（type: 'task_execution'）の縮小。説明・プロンプト・終了理由・結果を縮め、
+// 内部のツール呼び出し一覧からは args / responseParts / result を捨てる（`_args` のように _ 付きで受けて未使用にする
+// 分割代入のイディオム）。表示に必要な description / error / resultDisplay だけを縮小して残す。
 function compactAgentResultDisplay(
   display: AgentResultDisplay,
   purpose: CompactionPurpose,
@@ -424,6 +476,10 @@ function isFindingsResultDisplay(
 // Deterministic size estimate of one finding as retained: every string field
 // at its post-compaction length. The enum and boolean fields are bounded
 // constants, so a fixed per-entry allowance covers them and the JSON shape.
+//
+// 日本語
+// 保持される 1 件の指摘（finding）の、決定的なサイズ見積もり: すべての文字列フィールドを縮小後の長さで数える。
+// 列挙型や真偽値のフィールドは長さに上限のある定数なので、1 件あたり固定の余裕分（20）でそれらと JSON の構造を賄う。
 function findingRetainedSize(finding: ReportedFinding): number {
   return (
     (finding.id?.length ?? 0) +
@@ -444,6 +500,8 @@ function findingRetainedSize(finding: ReportedFinding): number {
   );
 }
 
+// 【補足】コードレビュー等の指摘一覧（type: 'findings_list'）の縮小。各フィールドを縮めた上で、
+// 一覧全体の合計サイズが上限を超えないよう先頭から何件残すかを決める。
 function compactFindingsResultDisplay(
   display: FindingsResultDisplay,
   purpose: CompactionPurpose,
@@ -484,6 +542,13 @@ function compactFindingsResultDisplay(
   // the evicted tail is counted, never dropped silently. (A single finding
   // cannot outgrow the budget: the schema's field maxima bound one to a
   // third of it.)
+  //
+  // 日本語
+  // フィールドごとの上限だけでは、スキーマ上最大の一覧（50 件 × 各フィールドの最大長）が数百 KB も保持され、
+  // 他のすべての表示タイプが守っている予算を素通りしてしまう。一覧は重大度の高い順に並んで届き、縮小処理は
+  // 順序を入れ替えないので、先頭部分を残せば最も重大な項目が残る。追い出した末尾の件数は数えて記録し
+  // （omittedFindings）、黙って捨てることはない。（1 件の指摘が予算を超えることはない。スキーマの各フィールド
+  // 上限により、1 件は予算の 3 分の 1 以下に収まる。）
   let total = 0;
   let kept = 0;
   for (const finding of compacted.findings) {
@@ -635,6 +700,23 @@ function compactMcpAppResultDisplay(
   // rather than persisted: the record is the single copy resume, replay and the
   // renderer all read. Terminal history only ever renders `fallbackText`, so it
   // keeps dropping both fields.
+  //
+  // 日本語
+  // 非対話（デーモン）ランタイムが記録したトランスクリプトは Web Shell で再生される。Web Shell は `html` が
+  // 空でないときだけサンドボックス化した iframe をマウントし、`ui://` リソースを再取得することはない
+  // （packages/web-shell/client/components/messages/McpApp.tsx）。記録用途でこのペイロードを消していたため、
+  // デーモンで記録された MCP App はすべて再生時にプレーンテキストへ退化していた（#10369）。対話型 TUI セッションは
+  // ここでは対象外: coreToolScheduler が記録係（recorder）に渡す前に表示を履歴用に縮小するので、
+  // それらのトランスクリプトには空の値が入ったままである。
+  //
+  // `html` は丸ごと保持する: 生成側は設定された App の上限（既定 1 MiB、tools/mcp-tool.ts）を超えるリソースを
+  // 拒否しており、マークアップの途中で切れた文書はどのみち描画できない。そのため `''`（`fallbackText` に
+  // 退化する）が、予算超過時に唯一意味のある値である。
+  //
+  // `toolResult` には生成側の上限が無く（`content[].data` の base64 や `structuredContent` をそのまま持つ）、
+  // `bridge.sendToolResult` を通じてマウントされた App に渡されるだけなので、予算超過のペイロードは保存せず
+  // ここで丸ごと捨てる。記録は、再開（resume）・再生・描画のすべてが読む唯一のコピーだからである。
+  // 端末の履歴は `fallbackText` しか描画しないので、両フィールドとも引き続き捨てる。
   const retainAppPayload = purpose === 'recording';
   const retainedToolResult =
     retainAppPayload &&
@@ -683,6 +765,10 @@ function compactTaskListResultDisplay(
   };
 }
 
+// 【補足】resultDisplay の種類を判定して適切な縮小関数に振り分けるディスパッチャー。
+// `T extends ToolResultDisplay | undefined` は境界付きジェネリクス（Java の `<T extends X>` と同様）。
+// 判定順: シェル結果 → 文字列 → undefined → AskUserQuestion の回答 → 差分 → エージェント → ANSI 出力
+// → TODO → 指摘一覧 → プラン → MCP 進捗 → チーム → タスク一覧 → MCP App。どれにも該当しなければそのまま返す。
 function compactToolResultDisplay<T extends ToolResultDisplay | undefined>(
   resultDisplay: T,
   purpose: CompactionPurpose,
@@ -774,6 +860,8 @@ function compactToolResultDisplay<T extends ToolResultDisplay | undefined>(
   return resultDisplay;
 }
 
+// 【補足】公開 API: CLI 履歴表示用（'history'）とセッション記録用（'recording'）の縮小。
+// 違いは目印の文言と、MCP App の html / toolResult を保持するかどうか（記録用のみ保持）。
 export function compactToolResultDisplayForHistory<
   T extends ToolResultDisplay | undefined,
 >(resultDisplay: T): T {

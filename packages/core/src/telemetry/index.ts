@@ -14,7 +14,7 @@
 
 // 【補足】テレメトリの送信先。LOCAL はローカルの OTLP コレクター等、GCP は Google Cloud（Cloud Trace /
 // Monitoring / Logging）への直接送信。値は settings や環境変数の文字列と対応する
-// （config.ts の parseTelemetryTargetValue() で正規化される）。
+// （telemetry/config.ts の parseTelemetryTargetValue() で正規化される）。
 export enum TelemetryTarget {
   GCP = 'gcp',
   LOCAL = 'local',

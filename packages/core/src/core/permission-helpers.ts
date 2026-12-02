@@ -358,7 +358,7 @@ const HOOK_RULE_SCOPES = new Map<unknown, 'session' | 'project' | 'user'>([
  * 【補足】フックの出力は外部プロセス由来で信頼できないため、型・形式を逐一検証し、不正なものは
  * 警告してスキップする（ツール名に括弧を含むものも拒否）。standalone セッションではプロジェクト
  * スコープへの永続化を行わない。signal（AbortSignal）が中断されたら即座に処理を打ち切る。
- * `Pick<Config, ...>` は Config から指定メソッドだけを抜き出した型で、テストでモックしやすくする。
+ * `Pick<Config, ...>` は Config から指定メソッドだけを抜き出した型で、【推測】テストでモックしやすくするため。
  */
 export async function applyPermissionRequestHookUpdates(
   updates: readonly unknown[],

@@ -856,7 +856,7 @@ export function countReasoningItems(items: ResponsesApiInputItem[]): number {
 }
 
 // 【補足】400 かつエラーコード `invalid_encrypted_content`（再送した暗号化 reasoning を
-// 復号できない。例: 別アカウント/別モデルで生成されたもの）かを判定する。直接の error だけでなく、
+// 復号できない。【推測】例: 別アカウント/別モデルで生成されたもの）かを判定する。直接の error だけでなく、
 // 特定ゲートウェイの `routify_response.error_detail` に包まれた形式にも対応する。
 // 呼び出し元: responses-pipeline.ts の connect()（ResponsesApiError.encryptedReasoningRejected に格納）。
 export function isEncryptedReasoningRejection(

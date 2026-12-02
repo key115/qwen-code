@@ -447,7 +447,8 @@ function disabledFallbackContext(parent: Context): Context {
   // （getValue / setValue / deleteValue）だけを上書きする。これにより setValue が失敗した場合でも、
   // 祖先の Context にある observer（別の exchange の controller）がこの exchange から見えてしまうことを防ぐ。
   // 【補足】createGenAiExchange() で parent.setValue() が例外を投げたときのフォールバック。
-  // requestObserverKey の読み取りには常に DISABLED_OBSERVER を返し、書き込み・削除は無視する。
+  // requestObserverKey の読み取りには常に DISABLED_OBSERVER を返し、requestObserverKey への書き込み・削除は無視する。
+  // それ以外のキーの読み書きは親 Context に委譲し、setValue / deleteValue の結果も再びこのフォールバックで包む。
   const fallback = Object.create(parent) as Context;
   fallback.getValue = (key) => {
     if (key === requestObserverKey) return DISABLED_OBSERVER;

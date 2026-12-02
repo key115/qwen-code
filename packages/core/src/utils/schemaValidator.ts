@@ -1291,6 +1291,21 @@ function fixStringifiedJsonValuesInArray(
  *
  * Recurses into nested objects so that deeply nested stringified values
  * are also repaired.
+ *
+ * 日本語
+ * 文字列化された JSON 値を本来の型に戻す。
+ * 一部の LLM は、スキーマが型の混在した anyOf/oneOf を使うとき（例: Python の `list[str] | None` は
+ * `anyOf: [{type: "array"}, {type: "null"}]` になる）、配列/オブジェクトを JSON 文字列として
+ * シリアライズする。モデルは ["url"]（実際の配列）ではなく '["url"]'（文字列）を返すことがある。
+ *
+ * この関数は、次の場合にそのような文字列を意図された型へパースし直す:
+ * 1. 値が `[` または `{` で始まる文字列である
+ * 2. スキーマが array または object を受け入れ、string は受け入れない
+ * 3. パース結果が受け入れられる型のいずれかに一致する
+ *
+ * 深く入れ子になった文字列化値も修復されるよう、入れ子のオブジェクトへ再帰する。
+ * 【補足】data のプロパティごとに、(a) オブジェクトなら再帰、(b) 配列なら要素ごと（タプル / 共通 items /
+ * 配列の配列 / プリミティブ配列で分岐）に処理、(c) 文字列ならパースを試みる、の 3 通りに分岐する。
  */
 function fixStringifiedJsonValues(
   data: Record<string, unknown>,
@@ -1300,6 +1315,8 @@ function fixStringifiedJsonValues(
 ) {
   // Guard against stack overflow from deeply nested data (e.g. recursive
   // additionalProperties schemas with matching deep data from LLMs).
+  // 深く入れ子になったデータによるスタックオーバーフローを防ぐ（例: 再帰的な additionalProperties
+  // スキーマに、LLM がそれに合わせた深いデータを返した場合）。
   if (depth > 64) return;
   const root = rootSchema ?? schema;
   const properties = getEffectiveProperties(schema, root);
@@ -1324,6 +1341,7 @@ function fixStringifiedJsonValues(
     if (!resolved) continue;
 
     // Recurse into nested objects
+    // 入れ子のオブジェクトへ再帰する
     if (typeof value === 'object' && value !== null && !Array.isArray(value)) {
       if (schemaHasObjectShape(resolved, root)) {
         fixStringifiedJsonValues(
@@ -1337,6 +1355,7 @@ function fixStringifiedJsonValues(
     }
 
     // Recurse into arrays
+    // 配列へ再帰する
     if (Array.isArray(value)) {
       if (Array.isArray(resolved['prefixItems'])) {
         // Tuple validation (prefixItems): per-element schema resolution
@@ -1388,6 +1407,7 @@ function fixStringifiedJsonValues(
                   }
                 } catch {
                   // Not valid JSON — leave unchanged
+                  // 有効な JSON ではない —— 変更せずに残す
                 }
               }
             }
@@ -1408,6 +1428,8 @@ function fixStringifiedJsonValues(
             // Array of objects — recurse into each item; also attempt
             // JSON.parse on string elements that look like stringified objects
             // (matches the prefixItems branch behaviour).
+            // オブジェクトの配列 —— 各要素へ再帰する。さらに、文字列化されたオブジェクトに見える
+            // 文字列要素には JSON.parse を試みる（prefixItems 分岐の挙動に合わせている）。
             const itemsAccepted = getAcceptedTypes(resolvedItems, root);
             for (let i = 0; i < value.length; i++) {
               const item = value[i];
@@ -1446,6 +1468,7 @@ function fixStringifiedJsonValues(
                     }
                   } catch {
                     // Not valid JSON — leave unchanged
+                    // 有効な JSON ではない —— 変更せずに残す
                   }
                 }
               }
@@ -1456,6 +1479,7 @@ function fixStringifiedJsonValues(
             resolvedItems['prefixItems']
           ) {
             // Array of arrays — recurse into each sub-array
+            // 配列の配列 —— 各サブ配列へ再帰する
             for (const subArray of value) {
               if (Array.isArray(subArray)) {
                 fixStringifiedJsonValuesInArray(
@@ -1468,6 +1492,7 @@ function fixStringifiedJsonValues(
             }
           } else {
             // Array of primitives — try to parse stringified JSON elements
+            // プリミティブの配列 —— 文字列化された JSON 要素のパースを試みる
             const itemsAccepted = getAcceptedTypes(resolvedItems, root);
             if (itemsAccepted && !itemsAccepted.has('string')) {
               for (let i = 0; i < value.length; i++) {
@@ -1491,6 +1516,7 @@ function fixStringifiedJsonValues(
                     }
                   } catch {
                     // Not valid JSON — leave unchanged
+                    // 有効な JSON ではない —— 変更せずに残す
                   }
                 }
               }
@@ -1512,6 +1538,8 @@ function fixStringifiedJsonValues(
       if (!accepted) continue;
       // Only coerce if the schema does NOT accept string — otherwise the
       // string value may be intentional.
+      // スキーマが string を受け入れない場合にのみ矯正する —— 受け入れるなら、その文字列値は
+      // 意図的なものかもしれない。
       if (accepted.has('string')) continue;
       if (!accepted.has('array') && !accepted.has('object')) {
         continue;
@@ -1528,6 +1556,7 @@ function fixStringifiedJsonValues(
         }
       } catch {
         // Not valid JSON — leave the value unchanged
+        // 有効な JSON ではない —— 値を変更せずに残す
       }
     }
   }
@@ -1542,6 +1571,18 @@ function fixStringifiedJsonValues(
  * Only coerces when:
  * 1. The value is a string that looks like a clean number
  * 2. The schema accepts integer/number but NOT string
+ *
+ * 日本語
+ * 数値の文字列を実際の数値に矯正する。
+ * LLM は数値の引数を文字列で出力することが多く（例: `{"depth": "3"}`）、厳格な MCP サーバー
+ * （例: Playwright）は "params/depth must be number" のようなスキーマ検証エラーでそれを拒否する。
+ *
+ * 次の場合にのみ矯正する:
+ * 1. 値が、きれいな数値に見える文字列である（`-?\d+(\.\d+)?`）
+ * 2. スキーマが integer/number を受け入れ、string は受け入れない
+ * 【補足】他の fix* 関数と異なり rootSchema を受け取らず、`properties` と `items` だけをたどる
+ * （$ref・合成キーワード・additionalProperties の先は、getAcceptedTypes が型を返せる範囲でのみ扱われる）。
+ * data が配列のときは items のスキーマを、オブジェクトのときは properties[key] を子スキーマとして使う。
  */
 function fixNumericValues(
   data: Record<string, unknown>,
@@ -1576,6 +1617,8 @@ function fixNumericValues(
     const num = parseFloat(trimmed);
     // Reject non-integer values (e.g. "5.5") for integer-only schemas so the
     // LLM self-corrects. Whole-number decimals (e.g. "3.0") still coerce.
+    // integer のみのスキーマでは整数でない値（例: "5.5"）を拒否し（矯正しない）、LLM に自己修正させる。
+    // 整数値の小数表記（例: "3.0"）は引き続き矯正する。
     if (wantsInteger && !wantsNumber && num % 1 !== 0) continue;
 
     const parsed = wantsNumber ? num : parseInt(trimmed, 10);
@@ -1597,6 +1640,18 @@ function fixNumericValues(
  * Handles nested objects and arrays by recursing with the appropriate sub-schema.
  * Does NOT recurse blindly into objects whose schema lacks `properties` — this
  * prevents unconditional coercion on fields with unknown types.
+ *
+ * 日本語
+ * 文字列の真偽値（"true"/"false"）を実際の真偽値に矯正する。
+ * LLM が真偽値の代わりに "true"/"false" の文字列を返すケースに対処する。これはセルフホストの LLM でよくある。
+ *
+ * スキーマが（`type`、`anyOf`、`oneOf`、`allOf` を通じて）明示的に boolean 型を受け入れる場合にのみ
+ * 矯正する。型情報の無いスキーマ（enum のみ、const のみ）は、正当な文字列値を壊さないよう手を付けない。
+ *
+ * 入れ子のオブジェクトや配列は、適切なサブスキーマで再帰して処理する。
+ * スキーマが `properties` を持たないオブジェクトへやみくもに再帰「しない」—— これにより、型が不明な
+ * フィールドに対する無条件の矯正を防ぐ。
+ * 【補足】大文字小文字は区別しない（"TRUE" も矯正対象）。
  */
 function fixBooleanValues(
   data: Record<string, unknown>,
@@ -1631,7 +1686,6 @@ function fixBooleanValues(
         if (Array.isArray(resolved?.['prefixItems'])) {
           // Tuple validation (prefixItems): per-element schema resolution
           // タプル検証（prefixItems）: 要素ごとにスキーマを解決する
-          // タプル検証（prefixItems）: 要素ごとにスキーマを解決する
           for (let i = 0; i < value.length; i++) {
             const elSchema = resolveArrayElementSchema(resolved!, root, i);
             if (!elSchema) continue;
@@ -1654,6 +1708,7 @@ function fixBooleanValues(
               const elAccepted = getAcceptedTypes(elSchema, root);
               // Same string-guard as the scalar path: don't coerce a
               // legitimate string when the element also accepts string.
+              // スカラーの経路と同じ文字列ガード: 要素が string も受け入れるなら、正当な文字列を矯正しない。
               if (elAccepted?.has('boolean') && !elAccepted.has('string')) {
                 const lower = item.toLowerCase();
                 if (lower === 'true' || lower === 'false') {
@@ -1668,18 +1723,17 @@ function fixBooleanValues(
         } else {
           // Uniform items schema
           // 全要素共通の items スキーマ
-        // 全要素共通の items スキーマ
           const itemsSchema = resolved?.['items'] as
             | Record<string, unknown>
             | undefined;
           if (itemsSchema) {
             // Resolve $ref on items schema too
             // items スキーマの $ref も解決する
-          // items スキーマの $ref も解決する
             const resolvedItems = resolvePropSchema(itemsSchema, root);
             if (!resolvedItems) continue;
             if (schemaHasObjectShape(resolvedItems, root)) {
               // Array of objects — recurse into each item
+              // オブジェクトの配列 —— 各要素へ再帰する
               for (const item of value) {
                 if (
                   typeof item === 'object' &&
@@ -1697,6 +1751,8 @@ function fixBooleanValues(
             } else {
               // Array of primitives — coerce "true"/"false" strings when
               // the items schema accepts boolean (and not also string).
+              // プリミティブの配列 —— items スキーマが boolean を受け入れる（かつ string は受け入れない）
+              // 場合に、"true"/"false" の文字列を矯正する。
               const itemsAccepted = getAcceptedTypes(resolvedItems, root);
               if (
                 itemsAccepted?.has('boolean') &&
@@ -1723,6 +1779,9 @@ function fixBooleanValues(
         // properties or additionalProperties (including via composition
         // keywords). Do NOT recurse blindly — avoids corrupting string
         // values in objects whose schema doesn't define property types.
+        // properties または additionalProperties を持つ（合成キーワード経由も含む）サブスキーマがある
+        // 場合にのみ、入れ子のオブジェクトへ再帰する。やみくもに再帰しない —— スキーマがプロパティの型を
+        // 定義していないオブジェクト内の文字列値を壊さないため。
         if (resolved && schemaHasObjectShape(resolved, root)) {
           fixBooleanValues(
             value as Record<string, unknown>,
@@ -1746,6 +1805,13 @@ function fixBooleanValues(
       // text, e.g. an old_string argument) and coercing it to a boolean would
       // corrupt the tool call. Mirrors fixStringValues / fixStringifiedJsonValues
       // and main's pre-existing guard.
+      //
+      // 日本語
+      // スキーマが boolean を明示的に受け入れ、かつ string は受け入れない場合にのみ矯正する。
+      // getAcceptedTypes が null を返す（型情報なし —— enum のみ、const のみ、空のスキーマ）場合や、
+      // string も受け入れられる場合はスキップする: その値は正当な文字列（テキストとしての "true"/"false"、
+      // 例えば old_string 引数）であり、真偽値に矯正するとツール呼び出しを壊してしまう。
+      // fixStringValues / fixStringifiedJsonValues、および main ブランチに以前からあったガードと揃えている。
       const accepted = resolved ? getAcceptedTypes(resolved, root) : null;
       if (accepted?.has('boolean') && !accepted.has('string')) {
         debugLogger.debug(
@@ -1772,6 +1838,21 @@ function fixBooleanValues(
  *
  * Handles nested objects, arrays of objects (via items.properties), and arrays
  * of primitives (via items.type).
+ *
+ * 日本語
+ * スキーマが文字列型を期待する箇所で、文字列以外の値を文字列に矯正する。
+ * `old_string` や `content` などのツール引数に、LLM が文字列ではなく数値や真偽値を返すケースに対処する。
+ * セルフホストの LLM（例: LMStudio、sglang、vllm 経由）でよくある。
+ *
+ * スカラー型（number、boolean、bigint）だけを矯正する —— オブジェクトや配列は、`{ x: 1 }` を
+ * `"[object Object]"` に矯正してしまわないよう手を付けない。
+ *
+ * 不要な矯正を避ける: 値の現在の型がすでにスキーマで受け入れられる場合（例: `anyOf: [integer, string]`
+ * 中の整数）は、値を変更しない。
+ *
+ * 入れ子のオブジェクト、オブジェクトの配列（items.properties 経由）、プリミティブの配列（items.type 経由）を扱う。
+ * 【補足】配列の要素を矯正するときは、元の配列を直接書き換えず、コピー（`coerced ??= [...value]`）を
+ * 作って data[key] に差し替える。`??=` は左辺が null/undefined のときだけ代入する演算子。
  */
 function fixStringValues(
   data: Record<string, unknown>,
@@ -1805,11 +1886,11 @@ function fixStringValues(
     if (!resolved) continue;
 
     // Recurse into nested values
+    // 入れ子の値へ再帰する
     if (typeof value === 'object' && value !== null) {
       if (Array.isArray(value)) {
         if (Array.isArray(resolved['prefixItems'])) {
           // Tuple validation (prefixItems): per-element schema resolution
-          // タプル検証（prefixItems）: 要素ごとにスキーマを解決する
           // タプル検証（prefixItems）: 要素ごとにスキーマを解決する
           let coerced: unknown[] | undefined;
           for (let i = 0; i < value.length; i++) {
@@ -1854,18 +1935,17 @@ function fixStringValues(
         } else {
           // Uniform items schema
           // 全要素共通の items スキーマ
-        // 全要素共通の items スキーマ
           const itemsSchema = resolved['items'] as
             | Record<string, unknown>
             | undefined;
           if (itemsSchema) {
             // Resolve $ref on items schema too
             // items スキーマの $ref も解決する
-          // items スキーマの $ref も解決する
             const resolvedItems = resolvePropSchema(itemsSchema, root);
             if (resolvedItems) {
               if (schemaHasObjectShape(resolvedItems, root)) {
                 // Array of objects with defined properties — recurse into each item
+                // プロパティが定義されたオブジェクトの配列 —— 各要素へ再帰する
                 for (const item of value) {
                   if (
                     typeof item === 'object' &&
@@ -1883,6 +1963,8 @@ function fixStringValues(
               } else {
                 // Array of primitives — coerce each element if items schema
                 // accepts string and the element's current type is not accepted.
+                // プリミティブの配列 —— items スキーマが string を受け入れ、要素の現在の型が
+                // 受け入れられない場合に、各要素を矯正する。
                 const itemsAccepted = getAcceptedTypes(resolvedItems, root);
                 if (itemsAccepted?.has('string')) {
                   let coerced: unknown[] | undefined;
@@ -1917,6 +1999,8 @@ function fixStringValues(
       } else {
         // Recurse into nested objects when sub-schema has properties or
         // additionalProperties (including via composition keywords).
+        // サブスキーマが properties または additionalProperties を持つ（合成キーワード経由も含む）
+        // 場合に、入れ子のオブジェクトへ再帰する。
         if (schemaHasObjectShape(resolved, root)) {
           fixStringValues(
             value as Record<string, unknown>,
@@ -1932,6 +2016,8 @@ function fixStringValues(
     // Only coerce scalar types that are plausibly model formatting mistakes.
     // Objects and arrays would stringify to "[object Object]" or similar,
     // which is almost never the intent.
+    // モデルの書式ミスとしてもっともらしいスカラー型だけを矯正する。
+    // オブジェクトや配列は "[object Object]" などに文字列化されてしまい、それが意図であることはまず無い。
     if (
       typeof value === 'number' ||
       typeof value === 'boolean' ||
@@ -1941,6 +2027,7 @@ function fixStringValues(
       if (accepted?.has('string')) {
         // Don't coerce if the value's current type is already accepted
         // (e.g., integer 42 in anyOf: [integer, string]).
+        // 値の現在の型がすでに受け入れられる場合（例: anyOf: [integer, string] 中の整数 42）は矯正しない。
         const currentType = valueToSchemaType(value);
         if (currentType && !typeIsAccepted(currentType, accepted)) {
           debugLogger.debug(

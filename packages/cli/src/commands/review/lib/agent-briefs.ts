@@ -7,6 +7,16 @@
 import { MAX_RESUME_CALLS, SHELL_TOOL_MAX_TIMEOUT_MS } from './build-budget.js';
 import { renderShellLayerBriefList } from './audit-layers.js';
 
+// 【補足】このファイルの役割: `qwen review` が並列起動するレビューエージェント（Agent 0〜7、検証、
+// 逆監査、修正監査など）の「役割一覧（RoleId）」と、各役割に渡すブリーフ（エージェント向け指示文）を
+// 一か所に定義するデータファイル。
+// 主な利用箇所:
+//   - packages/cli/src/commands/review/agent-prompt.ts（BRIEFS や各 LENS を使い起動プロンプトを組み立てる）
+//   - packages/cli/src/commands/review/lib/coverage.ts / compose-review.ts（label / publicLabel で役割名を表示）
+//   - packages/cli/src/commands/review/lib/roster.ts / repository-context.ts（必須役割の型と検証）
+//   - packages/cli/src/commands/review/lib/retirement.ts（REVERSE_AUDIT_EXAMPLE_RECEIPT の流用検出）
+// ブリーフ本文（テンプレートリテラル）は LLM に渡すプロンプトそのものなので、文言の変更はレビュー挙動の変更になる。
+
 // The review's roles, and what each one is asked to do.
 //
 // These briefs used to live in the skill, as prose telling the orchestrator what
@@ -34,8 +44,33 @@ import { renderShellLayerBriefList } from './audit-layers.js';
 //
 // They are written in the second person, addressed to the agent — not to the
 // caller. That is the difference between a specification and a prompt.
+//
+// 日本語
+// レビューの各役割と、それぞれに何をさせるか。
+//
+// 以前このブリーフはスキル（skill）側にあり、オーケストレーターが各エージェントに何を伝えるかを
+// 指示する散文だった。このスキルの経験はすべて、そこが置き場所として誤りだと示している。
+// 実際の実行におけるハーネス自身のトランスクリプトで測定した結果:
+//
+//   - スキルは3か所で差分ファイルを指定せよと書いていたのに、チャンク担当エージェント 23 件中 23 件が
+//     差分ファイルを指定しないプロンプトで起動されていた。
+//   - チャンク担当を直した後も、差分全体を見るエージェントは同じ状態で起動され続けた。コードに移したのが
+//     チャンク担当のプロンプトだけだったからである。
+//   - プロンプトを組み立てるコマンドが正しく呼ばれるようになっても、オーケストレーターは出力を
+//     「言い換え」てしまい、定型文の復唱を禁じる規則を落とし、プロジェクトのレビュー規則を独自の要約に置き換えた。
+//
+//   - Agent 0（Issue との整合性）はまったく起動されず、誰も気付かなかった。「どのエージェントが存在すべきか」が
+//     プログラム中のリストでなく文書中の一文だったからである。
+//
+// オーケストレーターが打ち直すブリーフは内容がずれていく。手渡されるブリーフはそのまま届く。
+// そのためブリーフをここに置き、どれを必ず実行するかを示す名簿（roster）をその隣に置き、
+// 実行されたことを証明する検査はハーネスのトランスクリプトを読む。
+//
+// ブリーフは呼び出し側でなくエージェントに向けて二人称で書く。それが仕様書とプロンプトの違いである。
 
-/** Every role this review can launch. Chunk agents are `chunk-<id>`. */
+/** Every role this review can launch. Chunk agents are `chunk-<id>`. （このレビューが起動しうる全役割。チャンク担当エージェントは `chunk-<id>` で表す） */
+// 【補足】文字列リテラル型のユニオン。Java の enum と違い実行時は単なる文字列だが、
+// `Record<RoleId, Brief>` と組み合わせることで BRIEFS に全役割のエントリーがあることをコンパイル時に強制できる。
 export type RoleId =
   | 'docs-nav'
   | '0'
@@ -69,6 +104,15 @@ export type RoleId =
  * BOTH the type and the runtime guard: an allow-list the type admitted while the
  * guard rejected it (or the reverse) would make the `is` predicate a lie, so
  * neither half is written by hand any more.
+ *
+ * 日本語
+ * リポジトリコンテキスト（repository context）が必須として指定できる役割。この 1 つのリストを、型と
+ * 実行時ガードの両方の唯一の情報源にする。型は許すがガードは拒否する（またはその逆の）許可リストがあると
+ * `is` 述語が嘘になるので、どちらも手書きしない。
+ *
+ * 【補足】`as const` で要素をリテラル型のタプルとして固定し、`satisfies readonly RoleId[]` で
+ * 「全要素が RoleId であること」だけを検査する（型を RoleId[] に広げない）。
+ * 下の `(typeof REPOSITORY_CONTEXT_ROLES)[number]` はタプル要素型のユニオンを取り出す TypeScript の定型句。
  */
 export const REPOSITORY_CONTEXT_ROLES = [
   '1a',
@@ -90,14 +134,19 @@ export const REPOSITORY_CONTEXT_ROLES = [
 
 export type RepositoryContextRoleId = (typeof REPOSITORY_CONTEXT_ROLES)[number];
 
+// 【補足】型ガード（type guard）関数。戻り値型 `value is X` により、true の分岐では呼び出し側で
+// value が RepositoryContextRoleId 型に絞り込まれる（Java の instanceof 後のキャストを自動化したもの）。
+// 呼び出し元: lib/repository-context.ts / lib/manifest-repository-context.ts の requiredAgents 検証、agent-prompt.ts。
 export function isRepositoryContextRoleId(
   value: string,
 ): value is RepositoryContextRoleId {
   return (REPOSITORY_CONTEXT_ROLES as readonly string[]).includes(value);
 }
 
+// 【補足】1 役割分の定義。`?` 付きのフィールドは省略可能（undefined なら既定の扱い）で、
+// 役割ごとの性質を宣言的に表すフラグとして agent-prompt.ts のプロンプト組み立てやコマンドの引数ガードが読む。
 export interface Brief {
-  /** How the role is named to a human reading a coverage failure. */
+  /** How the role is named to a human reading a coverage failure. （カバレッジ失敗を読む人間に向けた役割名） */
   label: string;
   /**
    * How the role is named in the POSTED review body — the author's register.
@@ -108,12 +157,24 @@ export interface Brief {
    * does the same for role names: the dimension, said as what it checks.
    * Distinct per role — two roles sharing a phrase would merge under one
    * subject in a grouped disclosure.
+   *
+   * 日本語
+   * 投稿されるレビュー本文での役割名（PR 作成者向けの言い回し）。
+   *
+   * 上の `label` は実行内部のコードネーム（`Agent 1c: …`）を含み、操作者が使う識別子だが PR ページ上では
+   * 意味を持たない。#7550 は同じ理由でチャンク ID を投稿本文から外しており、このフィールドは役割名について
+   * 同じことをする: 何を確認する観点なのかを言葉で示す。役割ごとに異なる値にすること。2 つの役割が同じ
+   * 言い回しを共有すると、グループ化した開示で 1 つの項目にまとめられてしまう。
    */
   publicLabel: string;
   /**
    * `publicLabel`, for the Chinese half of a bilingual posted body — rendered
    * when the PR description is written in Chinese (the plan's
    * `prDescriptionHasHan`). Same invariants: author-facing, distinct per role.
+   *
+   * 日本語
+   * 二言語の投稿本文の中国語側で使う `publicLabel`。PR 説明が中国語で書かれている場合
+   * （計画の `prDescriptionHasHan`）に表示する。不変条件は同じで、作成者向けかつ役割ごとに異なる値。
    */
   publicLabelZh: string;
   /**
@@ -124,6 +185,14 @@ export interface Brief {
    * Issue Fidelity reads an issue, and the test matrix maps behaviours to tests.
    * Giving them a workflow-security checklist would be handing a syllabus to
    * somebody sitting a different exam.
+   *
+   * 日本語
+   * パス単位のルール（path rule）をこのエージェントのブリーフに含めるか。
+   *
+   * パス単位のチェックリスト（`path-rules.ts` 参照）は「コード」の欠陥を挙げるもの。コードをレビューしない
+   * エージェントには渡さない: Build & Test はコマンドを実行し、Issue Fidelity は issue を読み、test matrix は
+   * 振る舞いとテストを対応付ける。それらにワークフローのセキュリティチェックリストを渡すのは、別の試験を
+   * 受けている人に教科書を渡すようなもの。
    */
   reviewsCode?: boolean;
   /**
@@ -131,6 +200,13 @@ export interface Brief {
    *
    * One does not, and it is not a defect: Build & Test runs commands, and its
    * evidence is their output. Everyone else who does not read the diff is a bug.
+   *
+   * 日本語
+   * このエージェントは差分（diff）を読むか。
+   *
+   * 読まない役割が 1 つあり、それは欠陥ではない: Build & Test はコマンドを実行し、その出力が証拠になる。
+   * それ以外で差分を読まないものはバグである。
+   * 【補足】実際には fix-audit も false（適用済みハンクだけを読む）。下の BRIEFS の該当箇所のコメント参照。
    */
   readsDiff: boolean;
   /**
@@ -145,6 +221,16 @@ export interface Brief {
    * it gets none of the finding machinery — no format, no severity ladder, no
    * Exclusion Criteria, no recall rule, and no project review rules; its brief
    * defines its two return shapes and that is the whole of its tail.
+   *
+   * 日本語
+   * エージェントが何を返すか。これによりプロンプト末尾の共通部分が決まる。
+   *
+   * `'findings'`（既定）は指摘の書式、重大度の定義、除外基準（Exclusion Criteria）を受け取る。
+   * `'verdicts'` は Step 4 の検証役で、自ら指摘は出さず渡された指摘を判定するので、除外基準（該当する指摘は
+   * 却下する）は受け取るが指摘の書式は受け取らない。出力形は判定であり、ブリーフがそれを定義する。
+   * `'assumptions'` は Step 6B の修正監査役で、指摘を出すことも判定することもないので、指摘関連の仕組みを
+   * 一切受け取らない（書式、重大度の段階、除外基準、再現率の規則、プロジェクトのレビュー規則のいずれも無い）。
+   * ブリーフが 2 種類の返却形を定義し、それが末尾のすべてになる。
    */
   output?: 'findings' | 'verdicts' | 'assumptions';
   /**
@@ -157,6 +243,16 @@ export interface Brief {
    * reads to its one chunk — a per-chunk agent whose brief still said "walk it
    * chunk by chunk" over all twenty chunks would read the whole diff the `--chunk`
    * design exists to spare it, because the brief is what the agent is told to obey.
+   *
+   * 日本語
+   * この役割を `--role <r> --chunk <id>` で起動し、Step 3B の逆監査役のように 1 チャンク分の担当範囲を
+   * 持たせてよいか。
+   *
+   * 2 つの読み手のための宣言的な指定である。コマンドのガードはこのフラグを持たない役割への `--chunk` を
+   * 拒否するので、新しいチャンク単位の役割はガードに名前を書き込むのでなく、ここでのデータ変更になる。
+   * またブリーフ生成側はこうした役割の差分読み込みを担当チャンクだけに絞る。ブリーフが 20 チャンク全体に
+   * ついて「チャンクごとに順に見よ」と言い続けると、`--chunk` が避けるために存在する差分全体の読み込みを
+   * エージェントは行ってしまう。エージェントが従うのはブリーフだからである。
    */
   acceptsChunk?: boolean;
   /**
@@ -176,6 +272,20 @@ export interface Brief {
    * recorded prompt (see runAgentPrompt), keyed per findings digest, so a launch
    * that drops it matches no record, and the delivery floor counts the read it
    * instructs exactly as it counts the brief's.
+   *
+   * 日本語
+   * この役割を `--role <r> --findings <file>` で起動し、コマンドが指摘リストを指す起動ブロックを出力してよいか。
+   *
+   * 検証役は指摘を判定し、逆監査役は指摘の再報告を避ける。以前は両方とも同じ方法で指摘を受け取っていた:
+   * コマンドが起動ブロックを出力し、オーケストレーターがその上に手作業でリストを付け足す。実際に使ってみると、
+   * この手作業の組み立てでプロンプトが言い換えられた（モデルがラウンド番号を付け、独自の要約を挿入し、
+   * 「ブリーフが正」と伝える行を切り詰めた）ため、エージェントがブリーフを開いていても配信確認が失敗した。
+   * このフラグがあると、コマンドはリストをダイジェスト名のファイルにコピーし、貼り付ける 1 ブロックだけを出力する。
+   * ブロックはリスト本体でなくそのファイルへのポインタである（本体を埋め込むと 12〜14 エージェントの起動が
+   * 65〜82 KB の 1 メッセージになった: issue #8597）。こうして言い換えが入り込む組み立て工程が無くなる。
+   * ポインタは記録されるプロンプトの一部であり（runAgentPrompt 参照）、指摘ダイジェストごとにキー付けされる
+   * ので、それを落とした起動はどの記録にも一致せず、配信の下限チェックはその指示による読み込みも
+   * ブリーフの読み込みと同じく数える。
    */
   acceptsFindings?: boolean;
   /**
@@ -189,6 +299,14 @@ export interface Brief {
    * audit-input key into the resume-time findings enumeration, where
    * round-bearing entries outrank the genuine lists. The guard reads which
    * roles it admits here, not a hardcoded pair.
+   *
+   * 日本語
+   * この役割は 1 回のレビューで複数回実行され、`--round` ラベルで繰り返しの起動を区別するか。
+   *
+   * `acceptsFindings` と同じ理由で宣言的にしている: 現状 `--round` は `acceptsFindings` の全役割を受け付けるが、
+   * 修正監査役は指摘を受け取るのに実行は 1 回だけ。これにラウンドラベルを付けると記録キーが名簿の要求する
+   * キーから分岐し、さらにラウンド番号が監査入力のキーに乗って再開時の指摘列挙に入り込み、ラウンド付きの
+   * エントリーが本来のリストより優先されてしまう。ガードは許可する役割をハードコードした組でなくここから読む。
    */
   multiRound?: boolean;
   /**
@@ -202,9 +320,17 @@ export interface Brief {
    * reason at the role's entry; a new role decides here, next to everything
    * else it declares, and the roster test walks `BRIEFS` so the exempt set
    * cannot drift unpinned.
+   *
+   * 日本語
+   * この役割のブリーフには、ツール呼び出し回数の緩い上限（`agentToolBudget`）を付けない。
+   *
+   * `acceptsChunk` と同じ理由で宣言的にしている: 以前この免除はプロンプト生成側にハードコードされた 3 つの
+   * 役割名で、必須作業が差分の大きさに比例しない新しい役割が、差分から導いた上限を黙って受け取る原因になった。
+   * 免除の理由は各役割のエントリーに書き、新しい役割は宣言する他の項目と並べてここで決める。名簿テストが
+   * `BRIEFS` を走査するので、免除される集合がテストに固定されないままずれることはない。
    */
   budgetExempt?: boolean;
-  /** The agent-facing text. */
+  /** The agent-facing text. （エージェントに渡す本文） */
   brief: string;
 }
 
@@ -213,6 +339,11 @@ export interface Brief {
  * example. Exported so the retirement classifier can refuse a clause that
  * parrots it — measured: agents repeat what they are handed, and a receipt
  * the prompt wrote is not evidence of a walk.
+ *
+ * 日本語
+ * 逆監査（reverse-audit）のブリーフがすべての監査役に例として渡す「受領文（receipt）」の見本。
+ * 撤回判定（retirement classifier、lib/retirement.ts）がこれをそのまま繰り返した文言を拒否できるよう export する。
+ * 測定によれば、エージェントは渡されたものを繰り返す。プロンプトが書いた受領文は、実際に確認した証拠にならない。
  */
 export const REVERSE_AUDIT_EXAMPLE_RECEIPT =
   "No issues found — re-walked the reconnect state machine and the two changed exports' call sites; every gap I checked was already in the list";
@@ -225,6 +356,15 @@ export const REVERSE_AUDIT_EXAMPLE_RECEIPT =
  * each chunk agent when the manifest declares the diff a modeled executable
  * system — one source, both topologies. Written self-contained (no back-reference
  * to a preceding bullet) so it reads correctly in either place.
+ *
+ * 日本語
+ * 「実行モデル（model-of-EXECUTION）の乖離」を探す観点（lens）: 他システムの実行時「状態」についての
+ * モデルが本物からずれているガード、サンドボックス、インタープリターを探す。3A の観点別展開では Agent 2 が
+ * これを持つ。3B の担当範囲別展開では Agent 2 が実行されないので、マニフェストが差分を「モデル化された
+ * 実行可能システム」と宣言した場合に `buildChunkAgentPrompt` が各チャンク担当に同じ観点を付ける
+ * （1 つの情報源で両方の構成に対応）。直前の箇条書きを参照しない自己完結した文にしてあるので、どちらに
+ * 置いても正しく読める。
+ * 【補足】文字列中の `\`` はテンプレートリテラル内のバッククォートのエスケープ。
  */
 export const MODELED_SYSTEM_EXECUTION_LENS = `- **A model of another system's EXECUTION, diverging in state — not only its syntax.** Beyond a parser that *reads* a format two ways, an *interpreter* — a guard, sandbox, or permission model that re-implements how another system (a shell, git, a query engine) RUNS — can have its model of that system's runtime state drift from the real thing. Syntax divergence is one token read two ways; **state divergence** is the model carrying the wrong VALUE across a boundary the real system crosses differently, so the guard allows what it would have denied. Enumerate the boundaries where the modeled system carries state across a call, and for each ask what the real system does that the model does not: what SURVIVES a function call or \`eval\` (working directory, exported vars, shell options, defined functions) that a subshell or \`$(…)\` does NOT propagate back but DOES inherit; what name-resolution order applies (a function shadowing \`git\`/\`cd\`, \`command\`/\`builtin\` bypassing it, \`export -f\` importing a function into a child shell); which options (\`set -a\`) a child or substitution inherits. The bug shape is a recursive evaluator that computes a nested body's post-state and then DISCARDS or fails to merge it, so a later check runs against state the real system has already moved past. **A second bug shape is state that only ACCUMULATES:** the real system has operations that DELETE what earlier ones added — \`unset -f\`/\`unalias\`/\`export -n -f\` remove a definition or its export attribute, \`set +a\`/\`+o\` clears an option, \`cd -\`/\`popd\` walks a directory back — so a model that grows an add-only map of definitions, export attributes, or options and never removes an entry diverges the moment the real system removes one (a \`git\` function defined, then \`unset -f\`'d, still replayed against a stale body while the real shell resolves the external program). For every piece of modeled state, check the model has a REMOVAL path for every ADD path the real system does. **When the boundary is subtle, do not argue it — run it:** build the payload, execute it against the real system (\`run_shell_command\` real bash/git in the worktree), trace the same payload through the model, and state the divergence with BOTH observed behaviours. A guard that models an executable system and is reviewed only by reading is judged against the very model of that system whose gaps are the vulnerability — the reading and the code share the blind spot by construction.`;
 
@@ -233,10 +373,21 @@ export const MODELED_SYSTEM_EXECUTION_LENS = `- **A model of another system's EX
 // (3A) and injected into the chunk brief (3B) by buildChunkAgentPrompt, each
 // under its own scope framing. Scope-neutral body; the wrapping text supplies
 // "for the whole change" vs "for your territory".
+//
+// 日本語
+// 「列挙の罠（enumeration trap）」の観点。MODELED_SYSTEM_EXECUTION_LENS と同様に、2 つの配信経路の
+// 唯一の情報源である: Agent 3b の差分全体向けブリーフ（3A）に埋め込まれ、buildChunkAgentPrompt によって
+// チャンク向けブリーフ（3B）に注入される。それぞれ独自の範囲説明で包まれる。本文は範囲に中立で、
+// 「変更全体について」か「担当範囲について」かは包む側の文が補う。
 export const ENUMERATION_TRAP_LENS = `A change that HAND-ROLLS parsing or matching of a surface whose **entrance space is unbounded** — untrusted input read a rendered format's way, a re-implemented general grammar, \`indexOf\`/\`slice\`/regex over structured input whose per-corner special-cases keep accumulating ("match what the renderer renders" logic, a growing hand-listed case set) — has **no last corner**, so enumerating cases never converges. (Adversarial input alone does NOT make a surface unbounded: a small, exhaustively specified grammar has a bounded, enumerable set of productions and IS closable by exhaustive validation — do not demand a structural replacement there. The trigger is unboundedness of the entrance space, not the mere hostility of the input.) The finding is the SHAPE, not the current corner: name the class-closing fix — defer to a real parser, the tool's own authoritative structured output, or a fail-closed decision — and file it ONCE, in place of enumerating cases. **Carry ONE demonstrated corner as the finding's witness** — the concrete input/state and the line(s) that produce the wrong outcome, executed against the real code where you can — so a verifier can confirm it at high confidence and it posts; that corner is the class's evidence, not a separate finding. Severity follows the risk the shape carries — a hand-rolled parser that can be fooled into a wrong result is **Critical**.`;
 
+// 【補足】ドキュメントのナビゲーション変更だけの PR 向けの集中レビュー（docs-nav 役割）で使う範囲制限文。
+// docs-nav 以外の役割にも agent-prompt.ts が付け足すことがある（`role !== 'docs-nav'` の分岐）。
 export const DOCS_NAV_CAUSAL_SCOPE = `**Focused navigation scope:** Review only behavior this navigation diff causes or worsens. Establish that causal base/head difference before running a probe. An unchanged example defect is out of scope unless the diff concretely changes its behavior or exposure; increased discoverability alone does not establish that. Do not audit unchanged example implementations, unrelated issue threads or their transitive runtime dependencies. Reject unrelated pre-existing candidates without investigating their implementations. Do not file incidental findings or start further audit rounds.`;
 
+// 【補足】全役割のブリーフ定義表。`Record<RoleId, Brief>` なので RoleId の全値にエントリーが必須。
+// 各エントリーの `brief` は LLM にそのまま渡されるプロンプト文字列であり、コメントで説明するのは
+// それ以外のフラグ（budgetExempt / readsDiff / output など）の理由に限る。
 export const BRIEFS: Record<RoleId, Brief> = {
   'docs-nav': {
     label: 'Docs navigation reviewer',
@@ -254,6 +405,8 @@ Report actionable candidates with their location, severity, confidence, failure 
     // Budget-exempt: Issue-sized mandatory work, not diff-sized: a small bugfix
     // referencing many issues would exhaust a diff-derived ceiling on
     // required fetches alone.
+    // 予算免除: 必須作業の量は差分でなく issue の量で決まる。多数の issue を参照する小さなバグ修正では、
+    // 差分から導いた上限を必須の取得だけで使い切ってしまう。
     budgetExempt: true,
     label: 'Agent 0: Issue fidelity & root-cause ownership',
     publicLabel: 'the linked-issue fidelity pass',
@@ -424,6 +577,16 @@ ${MODELED_SYSTEM_EXECUTION_LENS}`,
   // seam where the questions genuinely differ: *does this code already exist*
   // (3a), *is it at the right depth* (3b), and *does it match what surrounds it*
   // (3c). Each slice is short enough to be walked to the end.
+  //
+  // 日本語
+  // コード品質はかつて 1 つのエージェントが無関係な 6 つの確認（再利用、兄弟コードとの対称性、抽象度の高さ、
+  // 抽象化の適合、規約、デッドコード）を抱えていて、このファイルが他所で避けているのと同じ形だった。
+  // 不変条件エージェントは測定結果に基づき 3 分割された（PR #6457 の `QQChannel.ts`: 8 項目のチェックリスト
+  // 全体を持つ 1 エージェントはそのファイルの不変条件系の欠陥 5 件中「1 件」しか見つけず、同じモデルを
+  // 3 分割すると「5 件すべて」を見つけた）。長いチェックリストはエージェントが 6 回こなす仕事ではなく、
+  // 1 回うまくこなして止まる仕事だからである。この知見は不変条件に特有のものではない。品質チェックリストも
+  // 同じ理由で、問いが本当に異なる境目に沿って分割する: 「このコードは既に存在するか」（3a）、
+  // 「適切な深さにあるか」（3b）、「周囲と整合しているか」（3c）。各断片は最後まで確認しきれる短さにする。
   '3a': {
     reviewsCode: true,
     label: 'Agent 3a: Reuse & duplication',
@@ -605,6 +768,9 @@ You are undirected on purpose. Do not restrict yourself to the list.`,
     // diff-derived ceiling undercounts that read by however many pages the
     // discussion runs, cutting the out-of-frame walk short on exactly the
     // long-discussion PRs where the counter-frame audit matters most.
+    // Agent 0 と同じ理由で予算免除: 担当には PR コンテキストファイルの読み込みが含まれ、これは差分でなく
+    // 議論の量に比例する。差分から導いた上限は議論のページ数分だけ読み込みを過小評価し、反フレーム監査が
+    // 最も重要な長い議論の PR でこそ、枠外の確認を途中で打ち切らせてしまう。
     budgetExempt: true,
     reviewsCode: true,
     label: 'Agent 6d: Counter-frame audit',
@@ -628,6 +794,8 @@ Two rules keep this honest:
     // Budget-exempt: Deterministic build/test commands — the run costs what the
     // project scripts cost, and stopping early is the one thing it must
     // never do.
+    // 予算免除: 決定的なビルド／テストコマンドを実行する役割で、コストはプロジェクトのスクリプト次第。
+    // 途中で止めることこそ絶対にしてはならない。
     budgetExempt: true,
     label: 'Agent 7: Build & test verification',
     publicLabel: 'the build-and-test check',
@@ -655,6 +823,8 @@ Use \`Source: [build]\` or \`Source: [test]\`, never \`[review]\`.`,
     // recipe-derived, not diff-derived — the run costs what the changed
     // instructions cost to execute, and stopping mid-recipe converts the
     // divergence this role exists to expose into a disclosed budget gap.
+    // Agent 7 と同様、同じ理由で予算免除: コストは差分でなく手順（recipe）で決まり、実行するのは変更された
+    // 指示文の手順そのもの。手順の途中で止めると、この役割が暴くべき乖離が「予算不足」の開示に変わってしまう。
     budgetExempt: true,
     label: 'Agent prose-exec: Prose-execution audit',
     publicLabel: 'the prose-execution audit',
@@ -750,6 +920,7 @@ Report a **Critical** for each violation, and give **both** locations that toget
   verify: {
     // Budget-exempt: Its per-finding re-trace must not stop early; `verifyShard`
     // already governs its load.
+    // 予算免除: 指摘ごとの再追跡を途中で止めてはならない。負荷は既に `verifyShard`（検証の分割）が制御している。
     budgetExempt: true,
     reviewsCode: true,
     output: 'verdicts',
@@ -951,6 +1122,8 @@ If you find no new gap in your scope, your WHOLE return is the receipt — exact
     // the fixer edited, not by the reviewed diff the ceiling is derived from —
     // and its brief bounds it by construction: read the one input file, quote
     // the pins, write nothing.
+    // 予算免除: 負荷は `--fix` が適用したハンク量（修正者が編集した分）で決まり、上限の算出元であるレビュー対象の
+    // 差分とは関係ない。またブリーフ自体が作業を限定している（入力ファイル 1 つを読み、固定箇所を引用し、何も書かない）。
     budgetExempt: true,
     output: 'assumptions',
     acceptsFindings: true,
@@ -960,6 +1133,8 @@ If you find no new gap in your scope, your WHOLE return is the receipt — exact
     // Its input is the applied hunks, never the reviewed diff — an audit that
     // read the diff could rediscover the review's own findings, which is the
     // re-review Step 6B forbids.
+    // 入力は適用済みハンクだけで、レビュー対象の差分は渡さない。差分を読む監査はレビュー自身の指摘を
+    // 再発見しかねず、それは Step 6B が禁じる再レビューにあたる。
     readsDiff: false,
     brief: `You are a **fix audit agent**. A review has just applied its own findings to this working tree, and you audit what that edit newly assumes. You are not a reviewer and not a verifier: you do not look for defects, you do not rule on whether the findings were right, and you do not judge whether the fix was a good one. Your one question, asked of every applied hunk, is: **what does this edit assume that nothing in the tree pins?**
 
@@ -992,7 +1167,7 @@ An assumption in a hunk that closes no listed finding carries \`none\`. The \`pi
   },
 };
 
-/** Roles that read the diff and therefore need the diff-reading block. */
+/** Roles that read the diff and therefore need the diff-reading block. （差分を読むため、差分読み込み用ブロックが必要な役割か） */
 export function readsDiff(role: RoleId): boolean {
   return BRIEFS[role].readsDiff;
 }

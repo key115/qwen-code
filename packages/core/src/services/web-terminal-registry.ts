@@ -74,8 +74,8 @@ export interface WebTerminalPty {
 }
 
 // 【補足】ブラウザのタブが再接続したときに返す端末の状態スナップショット。
-// output はリプレイ用のスクロールバック、handlesPrimaryDa はサーバー側で Primary DA
-// （端末識別問い合わせ）に応答済みかどうか。
+// output はリプレイ用のスクロールバック、handlesPrimaryDa はサーバー側（ヘッドレス xterm）が
+// Primary DA（端末識別問い合わせ）への応答を受け持っているかどうか（Windows のみ true になりうる）。
 export interface WebTerminalSnapshot {
   output: string;
   exited: boolean;
@@ -451,8 +451,9 @@ export class WebTerminalRegistry {
     }
     const ptyImpl = ptyLoad.impl;
 
-    // 【補足】環境変数をコピーし、色出力を妨げる NO_COLOR/FORCE_COLOR と、npm 実行時に
-    // 混入しうる npm_config_prefix を取り除く（ユーザーのシェルに漏らさないため）。
+    // 【補足】環境変数をコピーし、色出力の挙動を上書きする NO_COLOR/FORCE_COLOR と、npm 実行時に
+    // 混入しうる npm_config_prefix を取り除く（serve プロセス側の設定をユーザーのシェルに
+    // 持ち込まないため【推測】）。
     const env = { ...(options.env ?? process.env) };
     const { file, args } =
       options.command ?? resolveWebTerminalShell(process.platform, env);
@@ -677,7 +678,9 @@ export class WebTerminalRegistry {
         //   Web 端末には child_process へのフォールバックが無いので、標準バックエンドで 1 回だけ
         //   再試行する ── 修正前のリークする挙動でも、端末がまったく起動できないよりはまし。
         //   失敗した spawn は子プロセスを作っていないので、再試行で二重起動にはならない
-        //   （#11497 の `ptySpawned` の議論）。上限超過エラーは再試行しても無駄なので再送出する。）
+        //   （#11497 の `ptySpawned` の議論）。）
+        // 【補足】Windows 以外、または同時稼働数の上限エラー（getPtyAdmissionMessage が値を返す）は
+        // 再試行しても無駄なので、そのまま再送出する。
         if (
           !useBundledConpty ||
           getPtyAdmissionMessage(firstError) !== undefined
@@ -781,7 +784,7 @@ export class WebTerminalRegistry {
         queryReplyDisposable = queryTerminal.onData((reply) => {
           // Only primary DA is independent of the browser's size, modes and theme.
           // （ブラウザのサイズ・モード・テーマに依存しないのは Primary DA だけ。）
-          // 【補足】'\x1b[?1;2c' は「VT100 + 拡張機能あり」を意味する Primary DA 応答のエスケープシーケンス。
+          // 【補足】'\x1b[?1;2c' は「Advanced Video Option 付きの VT100」を意味する Primary DA 応答のエスケープシーケンス。
           if (reply !== '\x1b[?1;2c') return;
           try {
             proc.write(reply);

@@ -18,7 +18,7 @@ import { extractLlmContent, stringifyGenAiJson } from './gen-ai-content.js';
 //   （既定は無効。個人情報や機密コードが外部の収集基盤に送られるのを防ぐため）。
 // - 長さは設定 sensitiveSpanAttributeMaxLength（constants.ts）で制限し、超えたら切り詰める。
 // 主な利用元: packages/cli/src/acp-integration/session/Session.ts（AgentOutputMessageCapture など）、
-// session-tracing.ts。@deprecated の関数は旧 API との互換用。
+// packages/core/src/core/client.ts（telemetry/index.ts 経由で再エクスポート）。@deprecated の関数は旧 API との互換用。
 
 const SHORT_TRUNCATION_SUFFIX = '...[TRUNCATED]';
 const debugLogger = createDebugLogger('GEN_AI_CONTENT');
@@ -192,7 +192,7 @@ function normalizeAgentFinishReason(
 // Session.ts がプロンプト処理ごとに生成し、次の順で呼ぶ:
 //   beginResponse() → appendText()（チャンクごと）/ observeFinishReason() → [リトライ時 restartAttempt()]
 //   → commitResponse(hasToolCalls) → writeToSpan(span)
-// 上限長を超えたら overflow として記録自体を諦める（途中で切れた応答を「最終応答」として出さないため）。
+// 上限長を超えたら overflow として記録自体を諦める（【推測】途中で切れた応答を「最終応答」として出さないため）。
 // ツール呼び出しを含む応答は最終応答ではないのでコミットしない。
 export class AgentOutputMessageCapture {
   private readonly enabled: boolean;

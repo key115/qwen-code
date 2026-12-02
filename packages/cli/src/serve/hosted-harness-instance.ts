@@ -12,6 +12,13 @@ import {
   type HostedHarnessContract,
 } from './hosted-harness-contract.js';
 
+// 【補足】このファイルの役割: ハーネスプールに所属する Hosted Harness プロセス 1 台（インスタンス）の状態管理と、
+// 制御プレーン向け内部 API（/internal/hosted-harness/v1/instance, instance:drain, metrics）を提供する。
+// 制御プレーンはこの API でインスタンスの稼働状態を観測し、ドレイン（新規受付停止 → 処理中の仕事が尽きるのを待つ）を指示する。
+// 状態遷移: ACCEPTING（受付中）→ drain 指示 → QUIESCING（処理中の仕事が残っている）→ DRAINED（すべて 0）。
+// また、セッション配置情報（placement）の検証関数 parseHostedHarnessPlacement を提供し、
+// packages/cli/src/serve/hosted-harness-session/session-open.ts から使われる。
+
 const INSTANCE_ID = /^[A-Za-z0-9._:-]{1,128}$/u;
 const UUID =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu;
@@ -22,6 +29,8 @@ export function parseHostedHarnessInstanceId(value: string): string {
   return value;
 }
 
+// 【補足】セッションをどのハーネスインスタンスに配置したかを表す placement を検証する。
+// キーはちょうど bootId / instanceId / placementEpoch で、placementEpoch は 1 以上の安全な整数（配置の世代番号）。
 export function parseHostedHarnessPlacement(
   value: unknown,
 ): HostedHarnessPlacement {
@@ -45,6 +54,8 @@ export function parseHostedHarnessPlacement(
   };
 }
 
+// 【補足】ドレイン完了判定に使う「処理中の仕事」の各カウンター（接続中セッション数・実行中ターン数・
+// オープン処理中のセッション数・保留入力数・保持中リソース数・未完了の公開（publication）数）。
 export interface HostedHarnessCounters {
   attachedSessions: number;
   activeTurns: number;
@@ -54,6 +65,13 @@ export interface HostedHarnessCounters {
   pendingPublications: number;
 }
 
+// 【補足】インスタンス状態を保持するクラス。コンストラクタ引数:
+//   - contract: instanceId 必須の契約（`A & {instanceId: string}` は交差型で、両方の型を満たすことを要求する）
+//   - counters: 現在のカウンター値を返す関数（呼ぶたびに最新値を取る）
+//   - onDrain: ドレイン開始時のコールバック（任意）
+//   - suspension: metrics に添える一時停止（suspension）関連の情報を返す関数（任意）
+// コンストラクタ引数に `private readonly` を付けると、それがそのままフィールドになる（TypeScript のパラメータプロパティ）。
+// drainOperation はドレインを指示した操作 ID（undefined なら受付中）、operations は実行中の変更系リクエスト数。
 export class HostedHarnessInstance {
   private drainOperation?: string;
   private operations = 0;
@@ -73,6 +91,8 @@ export class HostedHarnessInstance {
     return this.operations;
   }
 
+  // 【補足】実行中操作数を 1 増やし、終了時に呼ぶ関数を返す。返された関数は何度呼ばれても 1 回だけ減算する（冪等）。
+  // アロー関数のプロパティとして定義しているので、`this` が束縛され、コールバックとして渡しても安全。
   beginOperation = (): (() => void) => {
     this.operations += 1;
     let finished = false;
@@ -83,16 +103,23 @@ export class HostedHarnessInstance {
     };
   };
 
+  // 【補足】Express ミドルウェア。リクエストごとに操作数を数え、レスポンス送信完了（'finish'）で減らす。
+  // 長時間続くイベントストリーム（/events）と所有権解放（/ownership:release）はドレインを妨げないよう数えない。
   track: RequestHandler = (req, res, next) => {
     if (req.path.endsWith('/events') || req.path.endsWith('/ownership:release'))
       return next();
     const finish = this.beginOperation();
     // A disconnected response cannot prove its asynchronous operation ended.
     // Keep the owner non-releasable; the bounded shutdown takes the crash path.
+    // 切断されたレスポンスでは、その非同期処理が終わったことを証明できない。
+    // そのため所有者は解放不能のままにしておき、時間制限付きのシャットダウンがクラッシュ経路を取る。
+    // 【補足】'close'（切断）ではなく 'finish'（正常送信完了）だけで減算するので、切断時はカウントが残り DRAINED にならない。
     res.once('finish', finish);
     next();
   };
 
+  // 【補足】現在の状態のスナップショット。受付中なら ACCEPTING、ドレイン中で全カウンターが 0 なら DRAINED、
+  // それ以外は QUIESCING。`as const` で format をリテラル型に固定している。
   snapshot() {
     const counters = { ...this.counters(), inFlightMutations: this.operations };
     const state = this.accepting
@@ -115,6 +142,11 @@ export class HostedHarnessInstance {
     };
   }
 
+  // 【補足】内部 API を Express アプリに登録する。全ルートでキャッシュ禁止＋契約検査ミドルウェアを通す。
+  //   - GET  /instance: 状態スナップショット
+  //   - POST /instance:drain: {expectedBootId, operationId} を受けてドレイン開始（202）。別の operationId での
+  //     二重指示は 409、同じ operationId の再送は冪等に受理。expectedBootId で別世代プロセスへの誤指示を防ぐ
+  //   - GET  /metrics: スナップショット＋プロセスのメモリ使用量・イベントループ使用率（＋suspension 情報）
   register(app: Application): void {
     const prefix = '/internal/hosted-harness/v1';
     app.use(prefix, (req, res, next) => {

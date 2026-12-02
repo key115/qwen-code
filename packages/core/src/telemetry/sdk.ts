@@ -28,8 +28,10 @@
  * 【補足】このファイルの役割: テレメトリのライフサイクル（初期化・セッション切替・終了・
  * メトリクスのフラッシュ）を管理する公開 API。
  * - initializeTelemetry(): packages/cli/src/startup/startup-prefetch.ts（CLI 起動時の遅延タスク）、
- *   packages/cli/src/acp-integration/acpAgent.ts、packages/cli/src/serve/run-qwen-serve.ts から呼ばれる。
- * - shutdownTelemetry(): packages/cli/src/nonInteractiveCli.ts の終了時やデーモン終了時に呼ばれる。
+ *   packages/cli/src/acp-integration/acpAgent.ts、packages/cli/src/serve/run-qwen-serve.ts、
+ *   packages/core/src/config/config.ts（Config 初期化時に fire-and-forget）から呼ばれる。
+ * - shutdownTelemetry(): packages/cli/src/nonInteractiveCli.ts の終了時、Config の終了処理
+ *   （packages/core/src/config/config.ts）、デーモン終了時に呼ばれる。
  * - 状態（sdk / telemetryInitialized など）はモジュールレベル変数で持つシングルトン構成。
  */
 

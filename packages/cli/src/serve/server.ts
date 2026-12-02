@@ -4450,7 +4450,7 @@ export function createServeApp(
   registerSessionCatalogRoutes(app, workspaceRegistry);
   // 【補足】セッション系ルート（POST /session、/session/:id/prompt、SSE イベント購読など、エージェントとの
   // 対話の中核）を登録する。戻り値の resolveSubagentSessionRuntime は、サブエージェントの仮想セッションが
-  // どのランタイムに属するかを解決する関数で、後段の ACP HTTP マウントで使われる。【推測】
+  // どのランタイムに属するかを解決する関数で、後段の registerSseEventsRoutes() に渡される。
   const { resolveSubagentSessionRuntime } = registerSessionRoutes(app, {
     sessionArtifactsPersistenceAvailable:
       deps.sessionArtifactsPersistenceAvailable !== false,
@@ -4667,6 +4667,9 @@ export function createServeApp(
     safeBody,
     sendBridgeError,
   });
+  // 【補足】スキル系ルート。スキルのインストールでは GitHub からの取得に使うトークンを
+  // プライマリランタイムの環境 → デーモン起動時の環境の順に GH_TOKEN / GITHUB_TOKEN から探す。
+  // archiveInstalls はアーカイブ形式インストールの試行状態を、旧来ルートとワークスペース指定ルートで共有する。
   const archiveInstalls = new SkillInstallAttemptStore();
   registerWorkspaceSkillsRoutes(app, {
     archiveInstalls,
@@ -4735,6 +4738,15 @@ export function createServeApp(
   // below); without it, a bound task would fire only inside a session nothing
   // revives and silently go dormant. So embedders that leave the manager off
   // get UNBOUND tasks (shared-owner firing) instead.
+  // 日本語
+  // 永続的なスケジュールタスクの CRUD（Web Shell の「Scheduled tasks」ページ）。プロジェクトごとの cron
+  // ファイルを読み書きするだけで、実際の発火はセッション側のスケジューラーが担う。mutate は非厳格:
+  // 予約プロンプトの作成は POST /session/:id/prompt と同じ権限クラスであるため。
+  //
+  // ブリッジは常駐タスクセッション管理が有効な場合に「のみ」渡す。タスクを専用セッションに紐付けるのは、
+  // そのセッションを常駐させ再起動後に再読み込みする仕組み（下のキープアライブ + 再水和）がある場合に
+  // 限り安全。それが無いと、紐付きタスクは誰も復活させないセッションの中でしか発火せず、黙って休眠して
+  // しまう。そのため管理機能をオフにした埋め込みでは、代わりに「紐付けなし」のタスク（共有所有者による発火）になる。
   registerScheduledTasksRoutes(app, {
     boundWorkspace: primaryBoundWorkspace,
     mutate,
@@ -4752,6 +4764,9 @@ export function createServeApp(
   // Workspace-wide active-goal listing (the Web Shell "Goals" page). Read-only
   // GET like /daemon/status: it fans out to the live sessions and reports what
   // their in-memory goal stores hold.
+  // 日本語
+  // ワークスペース全体のアクティブなゴール一覧（Web Shell の「Goals」ページ）。/daemon/status と同様の
+  // 読み取り専用 GET: 生きているセッションへ問い合わせを広げ、各セッションのメモリ上のゴールストアの内容を報告する。
   registerGoalsRoutes(app, {
     boundWorkspace: primaryBoundWorkspace,
     bridge: primaryBridge,
@@ -4760,6 +4775,9 @@ export function createServeApp(
   });
   // The qualified listing lets a multi-workspace Web Shell aggregate every
   // registered project's goals, not just the primary's.
+  // 日本語
+  // ワークスペース指定版の一覧により、マルチワークスペースの Web Shell はプライマリだけでなく
+  // 登録済み全プロジェクトのゴールを集約できる。
   registerWorkspaceQualifiedGoalsRoutes(app, {
     workspaceRegistry,
     conversationRuntimeActivity,
@@ -4767,6 +4785,9 @@ export function createServeApp(
 
   // The primary workspace's /autofix-pr watches, read from the clone's files
   // (as `qwen autofix-pr status` lists them). Read-only.
+  // 日本語
+  // プライマリワークスペースの /autofix-pr 監視一覧。クローン内のファイルから読む
+  // （`qwen autofix-pr status` が列挙するのと同じ）。読み取り専用。
   registerAutofixPrWatchesRoutes(app, {
     boundWorkspace: primaryBoundWorkspace,
     isWorkspaceTrusted: isPrimaryWorkspaceTrusted,
@@ -4776,6 +4797,10 @@ export function createServeApp(
   // Being joined as a runtime (`hosts/service`, `hosts/connect`) needs only
   // the bearer gate, a trusted workspace and the mutation gate — not the
   // collaboration opt-in, so a running daemon can join without a restart.
+  // 日本語
+  // ランタイムとして参加される（`hosts/service`, `hosts/connect`）には、bearer ゲート・信頼済み
+  // ワークスペース・変更ゲートだけが必要で、協調機能のオプトインは不要。そのため稼働中のデーモンが
+  // 再起動なしに参加できる。
   registerAgentHostRuntimeRoutes(
     app,
     '/workspaces/:workspace/agent',
@@ -4798,6 +4823,12 @@ export function createServeApp(
   // registered or trusted after boot. The real daemon only, like
   // scheduled-task residency below: tests and embeds that call
   // createServeApp must not dial out on the strength of ~/.qwen.
+  // 日本語
+  // 信頼済みの全ワークスペース（起動後に登録・信頼されたものも含む）について、保存済みの Host 接続
+  // （`qwen agents join`, `hosts/connect`）をバックグラウンドで再接続する。下のスケジュールタスク常駐と同様に
+  // 本番デーモンのみ: createServeApp を呼ぶテストや埋め込みが ~/.qwen の内容を根拠に外部へ接続してはならない。
+  // 【補足】AbortController で停止可能にし（app.locals.stopAgentHostRestore）、モジュールは動的 import で
+  // 必要時にだけ読み込む。世代が閉じた/未信頼のランタイムには再接続しない。
   if (deps.manageScheduledTaskSessions) {
     const agentHostRestore = new AbortController();
     (app.locals as { stopAgentHostRestore?: () => void }).stopAgentHostRestore =
@@ -4829,6 +4860,10 @@ export function createServeApp(
   // refusing inside the handlers. Skipping the call leaves the routes 404,
   // which is also what the absent `agent_collaboration_v1` capability tells
   // clients.
+  // 日本語
+  // オプトインで制御し、しかもハンドラー内で拒否するのではなく「登録しない」ことで制御する。呼び出しを
+  // 省けばルートは 404 になり、それは `agent_collaboration_v1` ケイパビリティが無いことがクライアントに
+  // 伝える内容とも一致する。
   if (anyAgentCollaborationEnabled()) {
     registerWorkspaceAgentRoutes(app, {
       workspaceRegistry,
@@ -4836,6 +4871,8 @@ export function createServeApp(
       isAgentCollaborationEnabledFor,
     });
     // Session multi-agent: agents answering @-mentions in a chat session.
+    // 日本語
+    // セッション内マルチエージェント: チャットセッションで @メンションに応答するエージェント。
     registerSessionAgentRoutes(app, {
       workspaceRegistry,
       mutate,
@@ -4848,6 +4885,8 @@ export function createServeApp(
       daemonLog,
     });
     // Squads: a leader agent that coordinates member agents in a session.
+    // 日本語
+    // スクワッド（Squads）: セッション内でリーダーエージェントがメンバーエージェントを取りまとめる。
     registerSessionAgentSquadRoutes(app, {
       workspaceRegistry,
       mutate,
@@ -4860,6 +4899,10 @@ export function createServeApp(
   // manages every registered project's schedule against that project's own cron
   // file (and its own session bridge) rather than always the primary's. Each
   // request resolves + trust-checks `:workspace` before any read/write.
+  // 日本語
+  // 同じ CRUD 機能のワークスペース指定版。マルチワークスペースの Web Shell が、常にプライマリのものではなく、
+  // 登録済み各プロジェクト自身の cron ファイル（と自身のセッションブリッジ）に対してスケジュールを管理できる。
+  // 各リクエストは読み書きの前に `:workspace` を解決し、信頼チェックを行う。
   registerWorkspaceQualifiedScheduledTasksRoutes(app, {
     workspaceRegistry,
     mutate,
@@ -4872,6 +4915,9 @@ export function createServeApp(
 
   // Read-only token-usage dashboard (Daemon Status "统计" tab). Aggregate local
   // usage only; open GET like /daemon/status, with its own short TTL cache.
+  // 日本語
+  // 読み取り専用のトークン使用量ダッシュボード（Daemon Status の「统计（統計）」タブ）。ローカルの使用量のみを
+  // 集計する。/daemon/status と同様の GET で、独自の短い TTL キャッシュを持つ。
   registerUsageStatsRoutes(app, {
     getLedgerRuntimeBaseDirs: () => [
       ...workspaceRegistry
@@ -4880,6 +4926,9 @@ export function createServeApp(
         .map((runtime) => runtime.sessionRuntimeBaseDir),
       // This is the default CLI's shared ledger, not whichever runtime root
       // happens to be ambient in this daemon process.
+      // 日本語
+      // これはデフォルトの CLI が共有する台帳（ledger）であり、このデーモンプロセスでたまたま
+      // 現在有効なランタイムルートではない。
       Storage.getGlobalQwenDir(),
     ],
   });
@@ -4887,7 +4936,14 @@ export function createServeApp(
   // Resident management of scheduled-task-owned sessions — opt-in, so tests and
   // embeds that call createServeApp neither spawn sessions on boot nor hold a
   // heartbeat timer (both would read the bound workspace's real tasks file).
+  // 日本語
+  // スケジュールタスクが所有するセッションの常駐管理 — オプトイン。createServeApp を呼ぶテストや埋め込みが
+  // 起動時にセッションを生成したりハートビートタイマーを保持したりしないようにする（どちらも結び付いた
+  // ワークスペースの実際のタスクファイルを読んでしまうため）。
   if (deps.manageScheduledTaskSessions) {
+    // 【補足】スケジュールタスク用セッションを「resume」として復元する。対象ランタイムが現在の世代で
+    // あることを確認し（違えば WorkspaceGenerationClosedError）、restoreSessionCore() に委譲する。
+    // クライアント由来のオプションは無いので多くの引数は undefined。
     const restoreScheduledSession = async (
       runtime: WorkspaceRuntime,
       request: KeepaliveSessionResumeRequest,
@@ -4926,6 +4982,8 @@ export function createServeApp(
       }
       return result.session;
     };
+    // 【補足】配信先（delivery）付きでセッションに紐付いたスケジュールタスクについて、チャネルへの配信許可を
+    // 登録する（タスク発火時にそのセッションが外部チャネルへメッセージを送ってよいことを記録する）。
     const registerScheduledTaskAuthorizations = (
       workspaceCwd: string,
       tasks: readonly DurableCronTask[],
@@ -4951,6 +5009,11 @@ export function createServeApp(
     // reaper is disabled (idle timeout ≤ 0), because archiving a task closes its
     // session — so this always runs when task sessions are managed, not only
     // when a reaper is active.
+    // 日本語
+    // キープアライブ: タスク用セッションを常駐させ、子プロセス内のスケジューラーがアイドル回収されずに
+    // 動き続けるようにし、さらに回収済みの紐付きセッションが再有効化されたら復活させる。復活ループは
+    // 回収が無効（idle timeout ≤ 0）でも必要: タスクをアーカイブするとそのセッションが閉じられるため。
+    // よって回収が有効な場合に限らず、タスクセッションを管理するときは常に動かす。
     const idleTimeoutMs =
       opts.sessionIdleTimeoutMs ?? DEFAULT_SESSION_IDLE_TIMEOUT_MS;
     const keepaliveIntervalMs = computeKeepaliveIntervalMs(idleTimeoutMs);
@@ -4959,6 +5022,11 @@ export function createServeApp(
     // restart (a bound task fires only in its own session, which nothing else
     // reloads). Fire-and-forget so it never delays the server coming up; a
     // no-op when there are no bound tasks. Deliberately not awaited.
+    // 日本語
+    // 起動時にタスク所有のセッションを再水和し、再起動後にスケジューラーを再設定する（紐付きタスクは
+    // 自分のセッション内でしか発火せず、それを再読み込みするものは他に無いため）。サーバーの起動を
+    // 遅らせないよう投げっぱなし（fire-and-forget）にし、紐付きタスクが無ければ何もしない。意図的に await しない。
+    // 【補足】実行中は rehydratingWorkspaces に入れておき、ランタイム停止ルートが「作業中」と判断できるようにする。
     const rehydrateWorkspace = (runtime: WorkspaceRuntime) => {
       rehydratingWorkspaces.add(runtime);
       void runWithWorkspaceRuntimeStorage(runtime, () =>
@@ -4983,6 +5051,11 @@ export function createServeApp(
           // (returning { loaded, failed }), so this only guards an unexpected throw
           // from the function entry itself. Log rather than swallow it — a silent
           // failure here leaves every bound task dormant with no diagnostic.
+          // 日本語
+          // 外側の catch は多層防御: rehydrateScheduledTaskSessions は readCronTasks の失敗もセッションごとの
+          // 読み込みエラーも内部で捕捉する（{ loaded, failed } を返す）ので、これは関数の入口自体からの
+          // 想定外の例外だけを守る。握りつぶさずログに出す — ここで黙って失敗すると、紐付きタスクがすべて
+          // 診断情報なしに休眠してしまう。
         }),
       )
         .catch((err) => {
@@ -4999,8 +5072,14 @@ export function createServeApp(
 
     // Every trusted workspace gets its own keepalive + rehydration against its
     // own cron file + bridge.
+    // 日本語
+    // 信頼済みの各ワークスペースは、自分の cron ファイル + ブリッジに対して独自のキープアライブと再水和を持つ。
+    // 【補足】keepaliveStops / retentions はワークスペースの cwd をキーにした停止関数・worktree 保持
+    // コントローラーの表。worktree retention = セッション用 git worktree の保持・掃除を担う処理。
     const keepaliveStops = new Map<string, () => void>();
     const retentions = new Map<string, WorktreeRetentionController>();
+    // 【補足】worktree 保持処理を停止する。停止 Promise を retentionStops に登録してドレイン時に待てるようにし、
+    // 失敗は retentionStopFailures に集める（ドレインで AggregateError として報告される）。
     const stopRetentionForWorkspace = (
       workspaceCwd: string,
     ): Promise<void> | undefined => {
@@ -5021,6 +5100,8 @@ export function createServeApp(
       void stopped.then(remove, remove);
       return stopped;
     };
+    // 【補足】1 ワークスペース分の常駐管理を開始する（停止処理中・未信頼・開始済みなら何もしない）:
+    // キープアライブ開始 → worktree 保持開始 → 「作業中か」判定関数の登録 → 再水和の開始。
     const startKeepaliveForWorkspace = (runtime: WorkspaceRuntime) => {
       if (runtimeStopsClosing) return;
       const trusted = runtime.primary
@@ -5061,6 +5142,10 @@ export function createServeApp(
     // `boundWorkspace` / `acpHandle` above) so the shutdown sequence in
     // run-qwen-serve.ts can invoke it without threading it back through the
     // createServeApp return type. Stopping all is idempotent per keepalive.
+    // 日本語
+    // まとめて停止する関数を `app.locals` に置く（上の `fsFactory` / `boundWorkspace` / `acpHandle` と同じ
+    // パターン）。これで run-qwen-serve.ts の終了処理が、createServeApp の戻り値の型を経由せずに呼べる。
+    // 全停止は各キープアライブについて冪等。
     (
       app.locals as { stopScheduledTaskKeepalive?: () => void }
     ).stopScheduledTaskKeepalive = () => {
@@ -5120,6 +5205,14 @@ export function createServeApp(
   // decision. Mounted AFTER the REST routes (distinct path, no overlap)
   // and BEFORE the final error handler so malformed `/acp` bodies still
   // route through the JSON error contract below.
+  // 日本語
+  // 公式の ACP Streamable HTTP トランスポート（RFD #721）を、REST と並べて `/acp` にマウントし、同じ
+  // `bridge` インスタンスを共有する。追加的かつ切り替え可能（`QWEN_SERVE_ACP_HTTP=0` でオプトアウト）。
+  // 2 系統トランスポートの判断は `docs/design/daemon-acp-http/README.md` を参照。REST ルートの「後に」
+  // （別パスなので重複なし）、最終エラーハンドラーの「前に」マウントし、不正な `/acp` 本文も下の JSON
+  // エラー規約を通るようにする。
+  // 【補足】戻り値のハンドルは acpHandleRef.current に入り、前方で登録済みのルートが遅延参照する。
+  // WebSocket のアップグレード（/acp、/workspaces/:id/acp、/live/*、/voice/stream、ターミナル等）もここで扱う。
   acpHandleRef.current = mountAcpHttp(app, primaryBridge, {
     enabled: acpHttpEnabledAtBoot,
     boundWorkspace: primaryBoundWorkspace,
@@ -5127,6 +5220,9 @@ export function createServeApp(
     sseAdmissionCaps,
     // Phase 4 (issue #6378): pass the registry so `/workspaces/:workspace/acp`
     // mounts a per-runtime ACP dispatcher for each registered workspace.
+    // 日本語
+    // Phase 4（issue #6378）: レジストリを渡し、`/workspaces/:workspace/acp` が登録済みワークスペースごとに
+    // ランタイム単位の ACP ディスパッチャーをマウントするようにする。
     workspaceRegistry,
     isPrimaryWorkspaceTrusted,
     archiveCoordinator,
@@ -5138,10 +5234,16 @@ export function createServeApp(
     // The WS upgrade bypasses Express middleware, so it needs the same
     // listener-scoped credentials the REST gate uses — otherwise the
     // `qwen-bearer.*` subprotocol would be a way around the scoping.
+    // 日本語
+    // WS のアップグレードは Express ミドルウェアを通らないので、REST ゲートと同じリスナー単位の資格情報が
+    // 必要 — さもないと `qwen-bearer.*` サブプロトコルがスコープ制限の抜け道になってしまう。
     credentials,
     // Mirror the REST CORS allowlist onto the WS CSRF wall so an
     // explicitly permitted origin (e.g. the extension's
     // `chrome-extension://<id>`) can open the reverse tool channel.
+    // 日本語
+    // REST の CORS 許可リストを WS の CSRF 防壁にも反映し、明示的に許可されたオリジン（例: 拡張機能の
+    // `chrome-extension://<id>`）が逆方向ツールチャネルを開けるようにする。
     allowedOrigins:
       opts.allowOrigins && opts.allowOrigins.length > 0
         ? parseAllowOriginPatterns(opts.allowOrigins)
@@ -5169,6 +5271,11 @@ export function createServeApp(
     // registry and adds an SDK-type runtime MCP server in the ACP child
     // (originator = the connection id). Only meaningful when
     // `clientMcpOverWs` is on; the WS layer never builds a provider otherwise.
+    // 日本語
+    // 逆方向ツールチャネル（issue #5626, Phase 2）。接続ごとのプロバイダー: `mcp_register` を受けると、
+    // WS 側登録者の送信者を共有レジストリに記録し、ACP 子プロセスに SDK 型のランタイム MCP サーバーを
+    // 追加する（originator = 接続 ID）。`clientMcpOverWs` がオンのときだけ意味を持ち、それ以外では
+    // WS 層がプロバイダーを作ることはない。
     ...(opts.clientMcpOverWs === true
       ? {
           clientMcpProviderFactory: (connectionId: string) =>
@@ -5181,6 +5288,9 @@ export function createServeApp(
       : {}),
     // Plan C CDP tunnel (issue #5626): the `/cdp` branch + `cdp_*` routing
     // activate only when the flag is on and a registry is supplied.
+    // 日本語
+    // Plan C の CDP トンネル（issue #5626）: `/cdp` の分岐と `cdp_*` のルーティングは、フラグがオンで
+    // レジストリが渡された場合にのみ有効になる。
     cdpTunnelOverWs: opts.cdpTunnelOverWs === true,
     ...(cdpTunnelRegistry ? { cdpTunnelRegistry } : {}),
     ...(managedLocalJava
@@ -5206,6 +5316,11 @@ export function createServeApp(
     // Browser captures audio and streams raw PCM here; the daemon transcribes
     // server-side via the reused CLI voice pipeline. Shares the ACP upgrade
     // listener's loopback/CSRF/bearer checks.
+    // 日本語
+    // ブラウザが音声をキャプチャして生の PCM をここへストリームし、デーモンが再利用した CLI の音声パイプラインで
+    // サーバー側で文字起こしする。ACP のアップグレードリスナーと同じループバック/CSRF/bearer チェックを共有する。
+    // 【補足】`satisfies ExtraWsRoute` は「型として適合するか検査するが、推論された具体的な型は保つ」
+    // TypeScript の構文（`as` と違い型を無理に変換しない）。
     extraWsRoutes: [
       ...(liveVoiceSurfaceAvailable
         ? [
@@ -5218,6 +5333,8 @@ export function createServeApp(
                 }
                 // Same bar as `/voice/stream`: an untrusted workspace never
                 // gets a microphone channel into the daemon.
+                // 日本語
+                // `/voice/stream` と同じ基準: 未信頼のワークスペースにはデーモンへのマイク経路を決して与えない。
                 if (!isPrimaryWorkspaceTrusted()) {
                   ws.close(4003, 'Workspace is not trusted.');
                   return;
@@ -5259,6 +5376,9 @@ export function createServeApp(
           acquireVoiceLease: acquirePrimaryVoiceLease,
         }),
       },
+      // 【補足】Web ターミナルの WS ルート。セレクターから登録済みかつ信頼済みのランタイムを解決し、
+      // その cwd と環境変数でシェルを起動する。SSH ワークスペースなら ssh 経由でリモートのディレクトリに
+      // cd してログインシェルを exec するコマンドに置き換える。
       createTerminalWsHandler(webTerminalRegistry, (selector) => {
         const runtime = resolveRegisteredWorkspaceRuntimeByPathSelector(
           workspaceRegistry,
@@ -5295,6 +5415,8 @@ export function createServeApp(
   if (acpHandleRef.current) {
     app.locals['acpHandle'] = acpHandleRef.current;
   }
+  // 【補足】ランタイム停止機能は、子プロセス管理・ランタイム削除コントローラー・ACP ハンドル・
+  // スケジュールタスク管理がすべて揃い、かつ停止 API を実装したブリッジが少なくとも 1 つある場合だけ有効。
   runtimeStopReady = !!(
     deps.managedChildProcesses &&
     deps.workspaceRuntimeRemoval &&
@@ -5309,6 +5431,9 @@ export function createServeApp(
           typeof runtime.bridge.getRuntimeStopSnapshot === 'function',
       )
   );
+  // 【補足】子プロセス管理がある場合、アイドルな ACP 子プロセスを回収する仕組みを作る。前方の
+  // defaultBridgeChannels() の reclaimIdleChild がこの変数（let）を遅延参照し、新しい子プロセスを起動する
+  // 余地が無いときに使われていない子を止めて枠を空ける。
   if (deps.managedChildProcesses) {
     reclaimIdleAcp = createIdleAcpReclaimer({
       registry: workspaceRegistry,
@@ -5339,6 +5464,10 @@ export function createServeApp(
   // both live. Published on `app.locals` alongside `acpHandle` — the same
   // channel `runQwenServe` already uses to reach into the constructed app for
   // lifecycle work (drain, dispose).
+  // 日本語
+  // Local Control: LAN 側のリスナーは「この」アプリを配信するので、サービスは、変更対象となる資格情報ストアと
+  // CORS 許可リストの両方が存在するここで構築する。`acpHandle` と並べて `app.locals` に公開する —
+  // `runQwenServe` が構築済みアプリに手を入れてライフサイクル処理（ドレイン、破棄）を行うのと同じ経路。
   const localControlService = new LocalControlService({
     app,
     credentials,
@@ -5346,6 +5475,8 @@ export function createServeApp(
     daemonLog,
     // Resolved through the ref on each call rather than captured so Local
     // Control cannot attach to a stale ACP mount.
+    // 日本語
+    // 値を捕捉せず呼び出しのたびに ref 経由で解決し、Local Control が古い ACP マウントに接続しないようにする。
     attachWebSocket: (server) => acpHandleRef.current?.attachServer(server),
     detachWebSocket: (server) => acpHandleRef.current?.detachServer(server),
     getPort,
@@ -5356,6 +5487,8 @@ export function createServeApp(
   });
   app.locals['localControlService'] = localControlService;
 
+  // 【補足】リモートアクセス（外部から到達可能な追加リスナー等）のサービスとその制御ルート。
+  // Local Control と同様に ACP の WebSocket を ref 経由で接続/切断する。
   const remoteAccessService = new RemoteAccessService({
     app,
     credentials,
@@ -5392,6 +5525,11 @@ export function createServeApp(
   // 401s, always win; only genuine 404 misses fall through to the shell. This
   // is what keeps an attacker-controlled `Accept: text/html` from coaxing the
   // 200 shell out of an authed route.
+  // 日本語
+  // Web Shell SPA のディープリンク用フォールバック — すべての API ルートの「後」（エラーハンドラーの直前）に
+  // 登録し、実ルート（その bearerAuth の 401 を含む）が常に優先され、本当に 404 になるものだけがシェルに
+  // 落ちるようにする。これにより、攻撃者が `Accept: text/html` を付けて認証付きルートから 200 のシェルを
+  // 引き出すことを防いでいる。
   if (webShellDir) {
     mountWebShellSpaFallback(
       app,
@@ -5402,12 +5540,17 @@ export function createServeApp(
     );
   }
 
+  // 【補足】最終エラーハンドラー（Express の 4 引数ミドルウェア）。すべてのルートの最後に置き、
+  // 未処理の例外やボディパースエラーを JSON エラー形式で返す。
   installFinalErrorHandler(app);
 
   if (rateLimiter) {
     setRateLimiter(app, rateLimiter);
   }
 
+  // 【補足】ここから終了時のドレイン（drain: 新規受付を止め、進行中の処理を片付ける）処理の登録。
+  // addAppDrain は複数登録できる個別の後片付け、setAppDrain はアプリ本体のドレイン（1 つ）。
+  // どの後片付けも失敗を集めて最後に AggregateError で報告し、1 つの失敗で他の片付けが止まらないようにしている。
   let appDrainComplete = false;
   const disposeSkillsConfigStatus = async () => {
     await Promise.all([
@@ -5448,6 +5591,12 @@ export function createServeApp(
       );
     }
   });
+  // 【補足】ライフサイクルが外部から注入されていない場合のアプリ本体ドレイン（冪等: 完了後は何もしない）。
+  // 1. 進行中の処理の封印と完了待ち（更新処理、ワークスペース管理、Live、アーカイブ保守、会話ランタイム）を開始。
+  // 2. 同期的な停止関数を順に呼ぶ（stopAppResource が例外を集める）。
+  // 3. 1 の Promise と worktree 保持の停止を allSettled で待つ。
+  // 4. ACP ハンドルを破棄し、全ブリッジを shutdown()（ACP 子プロセスの終了）。
+  // 5. エラーが 1 つでもあれば AggregateError を投げ、無ければ完了フラグを立てる。
   if (!deps.serveAppLifecycle)
     serveAppLifecycle.setAppDrain(async () => {
       if (appDrainComplete) return;

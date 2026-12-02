@@ -26,7 +26,7 @@
 // 【補足】このファイルの役割: 固定ポリシー（fixed policy。設定に書かれた
 // 「メディアに対して自動で実行する前処理ルール」）の正規化済み型と、settings の生の型、
 // 構造的な Config ビュー型を定義する。主な利用元: policy/config.ts（正規化）、
-// policy/orchestrator.ts（実行）、omni/reactive-degrade.ts、omni/media-guidance.ts。
+// policy/orchestrator.ts（実行）、policy/model-access.ts、omni/index.ts、omni/reactive-degrade.ts。
 // 【補足】`export type { ... } from` は型だけの再エクスポート（verbatimModuleSyntax 下で
 // 実行時コードに残らない）。Java のような実体のある import とは異なり、ビルド後は消える。
 

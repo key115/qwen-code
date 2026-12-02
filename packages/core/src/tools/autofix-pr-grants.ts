@@ -337,7 +337,7 @@ export interface BackgroundFixEnd {
  *   1. openBackgroundFix() で生成 → grant.open()（fix-start）でマーカー作成 → startHeartbeat()
  *   2. agent.ts がエージェントを起動して attach() で ID とキャンセル関数を結び付ける
  *   3. 実行中は 30 秒ごとに beat() でマーカーの mtime を更新（ゲートや他プロセスに「生存中」を知らせる）
- *   4. エージェント終了で end() → 完了通知に followUp() の文言を添える → 次の回合で claim()
+ *   4. エージェント終了で end() → 完了通知に followUp() の文言を添える → 次のラウンドが claim() で引き取る
  *   5. 異常時（遅延・期限切れ・grant 取り消し・セッション終了）は drop()、起動失敗は abandon()
  * done が true になったら以後は何もしない（終端状態）。
  */

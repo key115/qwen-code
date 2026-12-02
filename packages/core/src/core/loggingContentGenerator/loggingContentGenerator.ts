@@ -11,7 +11,7 @@
 //     リクエストライフサイクル、GenAI 交換記録、コンテキスト使用量スナップショット
 //   - 計時: TTFT（最初の可視トークンまでの時間）、生成時間、送出時刻（request-dispatch.ts）
 //   - OpenAI 形式のリクエスト / レスポンスのファイル記録（enableOpenAILogging 時、OpenAILogger）
-//   - ストリーミング応答の連結（consolidateGeminiResponsesForLogging）
+//   - ストリーミング応答の連結（consolidateLlmResponsesForLogging）
 // 生成元: packages/core/src/core/contentGenerator.ts（index.js を動的 import して包む）。
 // 呼び出し側（llm-chat.ts / client.ts 等）は通常の ContentGenerator として使う。
 // 【補足】Java でいう Decorator パターン。implements ContentGenerator で同じインターフェースを持つ。
@@ -1373,7 +1373,8 @@ export class LoggingContentGenerator implements ContentGenerator {
       // 省く。ヘルパー自体も終了済みガードで何もしないが、最終トークン数が記録されたかのように
       // 装うのを避けたい — 記録されておらず、スパンはタイムアウト時のものである。
       // 【補足】finally はジェネレーターが正常終了・例外・呼び出し側の return()（break 等）の
-      // いずれで終わっても実行される。最終状態は cancelled > error > success > interrupted の順で判定。
+      // いずれで終わっても実行される。finally 冒頭のライフサイクル / 観測の最終状態は
+      // cancelled > error > success > interrupted の優先順で判定している。
       if (span && !spanEndedByTimeout) {
         const observedFinishReasons = exchangeController?.finalize(
           !errorOccurred && !cancelled && streamCompleted,

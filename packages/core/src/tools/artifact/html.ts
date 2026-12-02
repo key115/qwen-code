@@ -19,7 +19,7 @@
  * artifact-snapshots.ts（MAX_ARTIFACT_BYTES の参照）。
  */
 
-/** Upload/byte ceiling for a published artifact (mirrors CC's MAX_ARTIFACT_BYTES). （公開するアーティファクトのアップロード/バイト数上限。CC（Claude Code）の MAX_ARTIFACT_BYTES に合わせている） */
+/** Upload/byte ceiling for a published artifact (mirrors CC's MAX_ARTIFACT_BYTES). （公開するアーティファクトのアップロード/バイト数上限。CC（Claude Code と思われる【推測】）の MAX_ARTIFACT_BYTES に合わせている） */
 export const MAX_ARTIFACT_BYTES = 16 * 1024 * 1024; // 16 MB （16 MB）
 
 /** Minimal CSS reset injected into every artifact so bare fragments look sane. （素のフラグメントでも見た目が崩れないよう、すべてのアーティファクトに注入する最小限の CSS リセット） */
@@ -166,9 +166,10 @@ function truncate(s: string, max = 60): string {
  * 自己完結 HTML 文書に包む。
  *
  * 【補足】CSP の要点: default-src 'none' で外部読み込みを全面禁止し、インラインの script/style と
- * data: URI の画像・フォント・メディアだけを許可。connect-src 'none' で fetch 等の通信も禁止し、
- * sandbox allow-scripts でフォーム送信やトップレベル遷移なども制限する。validateSelfContained() の
+ * data: URI の画像・フォント・メディアだけを許可。connect-src 'none' で fetch 等の通信も、
+ * form-action 'none' でフォーム送信も禁止する。validateSelfContained() の
  * 検査をすり抜けた場合でも、ブラウザ側で外部送信を止めるための多層防御（defense in depth）。
+ * なお CSP 仕様上、<meta> で指定した sandbox / frame-ancestors ディレクティブはブラウザに無視される。
  * タイトルは escapeForTitle() でエスケープするが、bodyFragment はそのまま埋め込む（スクリプト実行は意図された機能）。
  */
 export function wrapArtifactHtml(

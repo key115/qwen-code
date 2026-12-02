@@ -4,6 +4,11 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: テレメトリーのログ出力やチャット記録など、任意のオブジェクトを
+// JSON 化する場面で、循環参照による TypeError を避けるために使う。主な呼び出し元:
+// packages/core/src/telemetry/loggers.ts、packages/core/src/telemetry/file-exporters.ts、
+// packages/core/src/confirmation-bus/message-bus.ts。
+
 /**
  * Safely stringifies an object to JSON, handling circular references by replacing them with [Circular].
  *
@@ -19,10 +24,6 @@
  * 重複参照（同じオブジェクトが兄弟の複数の位置に現れるもの）は完全なコピーとして保持し、
  * 非循環のグラフに対する `JSON.stringify` の振る舞いと一致させる。
  *
- * 【補足】このファイルの役割: テレメトリーのログ出力やチャット記録など、任意のオブジェクトを
- * JSON 化する場面で、循環参照による TypeError を避けるために使う。主な呼び出し元:
- * packages/core/src/telemetry/loggers.ts、packages/core/src/telemetry/file-exporters.ts、
- * packages/core/src/confirmation-bus/message-bus.ts。
  * 【補足】JSON.stringify の第 2 引数（replacer 関数）は各プロパティごとに呼ばれ、`this` には
  * その値を持つ親オブジェクトが入る（そのためアロー関数ではなく function で書いている）。
  *

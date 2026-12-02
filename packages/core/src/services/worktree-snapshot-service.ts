@@ -906,7 +906,8 @@ async function readSnapshotExclusions(
 
 // 【補足】復元後（または既存の）worktree がスナップショットと一致するかを検証する。
 // packages/cli/src/serve/server/session-worktree-restore.ts から、復元前の既存チェックアウト確認と
-// 復元後の確認に使われる。
+// 復元後の確認に使われる。ほかに同ディレクトリの worktree-orphan-cleanup.ts と
+// worktree-retention.ts も、スナップショットが現在のチェックアウトと一致するかの確認に使う。
 export async function verifyRestoredWorktreeSnapshot(options: {
   worktreePath: string;
   snapshotPath: string;
@@ -1100,9 +1101,11 @@ export interface SelectedWorktreeSnapshot
 // 同時刻なら mtime 降順、さらにパス名順）を返す。安全策として:
 //   - archiveKey にパス区切りや `..` を含めさせない（ディレクトリ外参照の防止）。
 //   - 組の各ファイルが通常ファイルかつハードリンク数 1（他所と共有されていない）であることを要求。
-//   - メタのコミット ID と sessionId が一致しなければ例外。
+//   - メタのコミット ID が不正、または sessionId が一致しなければ例外。slug が違う組は、
+//     archiveKey 未指定なら候補から外し、指定時は例外とする。
 // archiveKey 指定時に対象が見つからなければ undefined を返す。
-// 呼び出し元: packages/cli/src/serve/server/session-worktree-restore.ts、worktree-retention.ts。
+// 主な呼び出し元: packages/cli/src/serve/server/session-worktree-restore.ts、worktree-retention.ts
+// （ほかに同ディレクトリの worktree-snapshot-pairs.ts、worktree-orphan-cleanup.ts、session-list.ts 等）。
 export async function selectWorktreeSnapshot(options: {
   directory: string;
   sessionId: string;

@@ -692,7 +692,7 @@ class LspToolInvocation extends BaseToolInvocation<LspToolParams, ToolResult> {
   }
 
   // 【補足】1 ファイルの診断（コンパイルエラー・警告など）を取得する。
-  // 他の操作と違い、取得失敗時は error 付き（EXECUTION_FAILED）の結果を返す。
+  // 多くの操作と違い（workspaceDiagnostics と同様に）、取得失敗時は error 付き（EXECUTION_FAILED）の結果を返す。
   // 位置は LSP の 0 始まりから表示用の 1 始まりに変換している（+1）。
   private async executeDiagnostics(client: LspClient): Promise<ToolResult> {
     const workspaceRoot = this.config.getProjectRoot();

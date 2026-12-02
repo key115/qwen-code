@@ -59,8 +59,8 @@ const MAX_NOTIFICATION_MODEL_COMMAND_LENGTH = 500;
 export const MAX_NOTIFICATION_OUTPUT_TAIL_BYTES = 8192;
 
 // 【補足】出力テキストから制御文字を取り除く（タブ・LF・CR は残す）。C0 制御文字（0x00–0x1F）、
-// C1 制御文字（0x80–0x9F）、双方向（bidi）制御文字を除去する。ANSI エスケープやテキストの見た目を偽装する
-// bidi 文字が通知経由でモデルや画面に入り込むのを防ぐため。
+// C1 制御文字（0x80–0x9F）、双方向（bidi）制御文字を除去する。ESC（0x1B）が消えるので ANSI エスケープシーケンスは
+// 端末制御として働かなくなり、テキストの見た目を偽装する bidi 文字も通知経由でモデルや画面に入り込まない。
 function stripOutputControlChars(text: string): string {
   let out = '';
   for (let i = 0; i < text.length; i++) {
@@ -81,8 +81,9 @@ function stripOutputControlChars(text: string): string {
   return out;
 }
 
-// 【補足】出力末尾の読み取り結果を表す判別可能なユニオン型。{ text, truncated }=成功、{ error }=読み取り失敗、
-// undefined=表示できるテキストが無い。呼び出し側は `'error' in tail` のような in 演算子で分岐する。
+// 【補足】出力末尾の読み取り結果を表すユニオン型。{ text, truncated }=成功、{ error }=読み取り失敗、
+// undefined=表示できるテキストが無い。共通の種別タグは持たないので、呼び出し側は `'error' in tail` のような
+// in 演算子で分岐する（TypeScript は in による型の絞り込みを理解する）。
 export type BackgroundShellOutputTail =
   | { text: string; truncated: boolean }
   | { error: string }
@@ -456,8 +457,9 @@ export class BackgroundShellRegistry {
     // 登録したターンをここで 1 回だけ取得する。シェルがバックグラウンドになる 2 つの経路 — `is_background: true` での
     // 直接起動と、フォアグラウンド→バックグラウンドへの昇格（promote）— はどちらも `register()` を通るため。
     // 昇格したシェルでは、結果は昇格させたターン（＝結果を待つことになるターン）に帰属する。
-    // 【補足】`??=` は左辺が null/undefined のときだけ代入する演算子。promptIdContext 等は AsyncLocalStorage
-    // （非同期処理をまたいで値を引き継ぐ仕組み。Java の ThreadLocal に近い）から現在のプロンプト ID を取り出す。
+    // 【補足】`a ?? b` は a が null/undefined のときだけ b を使う演算子（上の行の `??=` は「未設定のときだけ代入」）。
+    // getInvocationContext() や promptIdContext は AsyncLocalStorage（非同期処理をまたいで値を引き継ぐ仕組み。
+    // Java の ThreadLocal に近い）から現在のプロンプト ID を取り出す。
     entry.sourceTurnId =
       getInvocationContext()?.promptId ?? promptIdContext.getStore();
     this.entries.set(entry.shellId, entry);

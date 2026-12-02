@@ -8,7 +8,7 @@
 // 音声 / 動画）」の既定値を推定する defaultModalities() と、Qwen 系モデルの推論
 // （reasoning / thinking）関連のワイヤー仕様判定ヘルパーを提供する。
 // - defaultModalities の呼び出し元: packages/core/src/models/modelConfigResolver.ts、
-//   packages/core/src/models/modelRegistry.ts（設定でモダリティが未指定のとき）
+//   packages/core/src/models/modelRegistry.ts など（設定でモダリティが未指定のとき）
 // - isQwenFamilyWireModel / isTieredEffortWireModel の呼び出し元:
 //   openaiContentGenerator/pipeline.ts、openaiContentGenerator/provider/dashscope.ts、
 //   config/config.ts など。

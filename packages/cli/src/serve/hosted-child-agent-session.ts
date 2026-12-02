@@ -98,8 +98,37 @@ import {
 // child completes in the background. Writes are serialized and replay-safe
 // by command id, exactly like the Shell funnel. See
 // docs/design/2026-10-07-managed-child-session-runtime.md.
+//
+// 日本語
+// #12827 の H4b: Session の child_agent 実行（子エージェント）とその受理（acceptance）を扱う
+// ホスト側オーケストレーター。作成と配信は Java コントロールプレーンのリレーが駆動する。
+// デュアルパス構成ではすべてのプロダクトレコードをホスト側の権威に置くため、この funnel は
+// 事実が届くたびにレコード行をコミットする: 副作用の前に起動の意図（launch intent）、
+// コントロールプレーンが証明した時点で dispatch と attach、結果と受領証のコピーが
+// 手元に揃ったときにのみ確定（settlement）、そして子がバックグラウンドで完了した場合は
+// 通知入力と 1 つのトランザクションで受理（acceptance）を記録する。書き込みは直列化され、
+// Shell の funnel と同じくコマンド ID によってリプレイ安全である。
+// docs/design/2026-10-07-managed-child-session-runtime.md を参照。
+//
+// 【補足】このファイルの役割: 親セッションから起動される「子セッション」（子エージェント
+// = child_agent、ワークフロー = workflow）のライフサイクル記録と、結果の受け渡しを担う。
+// 主な構成要素:
+// - HostedChildAgentSession クラス: 起動（launch）→ dispatch → attach → 確定（settle）→
+//   受理（accept）→ 消費（consume）の各遷移を child_run / child_acceptance レコードとして記録
+// - チーム機能（team member）向けのメッセージ送受信（member message）
+// - モデル向け文言の生成関数（childRunEndedText、childResultNotificationText 等）
+// 主な利用元:
+// - 生成: packages/cli/src/serve/hosted-harness-session/session-open.ts（session.childAgents）
+// - packages/cli/src/serve/hosted-workspace-tool-turn.ts（agent ツールの起動・待機）
+// - packages/cli/src/serve/hosted-runtime-recovery.ts（再起動後の整合回復）
+// - packages/cli/src/serve/hosted-monitor-wake-turn.ts（バックグラウンド完了通知での起床）
+// - packages/cli/src/serve/hosted-team-session.ts / hosted-session-message-session.ts
+// レコード形式と状態遷移の本体は core の managed-runtime/managed-child-operations.ts にある。
 
-/** The narrow authority/resource pair a HostedChildAgentSession commits through. */
+/** The narrow authority/resource pair a HostedChildAgentSession commits through. （HostedChildAgentSession がコミットに使う、最小限の authority/resource の組） */
+// 【補足】hosted-child-run-session.ts の HostedChildRunStore より広く、ドメイン横断の
+// 読み取り（extensionRecordsInDomain）と、レコードと同時にモデル入力（input）を
+// 書き込むコミットをサポートする。
 export interface HostedChildAgentStore {
   readonly authority: {
     settlePendingAppend(): Promise<void>;
@@ -126,6 +155,10 @@ export interface HostedChildAgentStore {
   };
 }
 
+// 【補足】子エージェント起動時の引数。completion は完了時の受け渡し方法
+// （フォアグラウンドで待つか、バックグラウンドで通知するか）、workspaceMode は
+// 子の作業領域（親と共有 / worktree / スナップショット等）、definition は使用する
+// エージェント定義のピン、publicLaunch は公開子セッションとして起動する場合の情報。
 export interface ChildAgentLaunchParams {
   readonly publicLaunch?: PublicChildLaunchSnapshot;
   readonly childRunId: string;
@@ -144,6 +177,11 @@ export interface ChildAgentLaunchParams {
  * The workflow launch (#13803 decision 3): the script the child executes
  * and its arguments ride the envelope; the pin the admission computed from
  * those exact bytes opens the chain (K3).
+ *
+ * 日本語
+ * ワークフロー起動（#13803 の決定 3）: 子が実行するスクリプトとその引数はエンベロープに
+ * 載せて運ばれる。受け付け（admission）がまさにそのバイト列から計算したピンが
+ * チェーンの起点になる（K3）。
  */
 export interface WorkflowLaunchParams {
   readonly childRunId: string;
@@ -157,8 +195,11 @@ export interface WorkflowLaunchParams {
   readonly executionCallId: string;
 }
 
+// 【補足】ホスト自身の書き込みであることを示すアクター（hosted-child-run-session.ts と同じ）。
 const TRUSTED: ManagedSessionActor = { class: 'trusted_entry' };
 
+// 【補足】digest は JSON 化したレコードのハッシュ（commandId の contentDigest 用）、
+// sha256 は生バイト列のハッシュ（リソース内容の照合用）。
 function digest(record: unknown): string {
   return createHash('sha256').update(JSON.stringify(record)).digest('hex');
 }
@@ -171,12 +212,20 @@ function sha256(bytes: Buffer): string {
  * The launch admission answer the tool turn translates into its error. The
  * caller encodes the envelope first (a bound failure there is `byte_limit`)
  * and passes its byte length here.
+ *
+ * 日本語
+ * 起動受け付けの判定結果。ツール Turn はこれを自身のエラーに変換する。呼び出し側は先に
+ * エンベロープをエンコードし（そこでの上限超過は `byte_limit`）、そのバイト長をここに渡す。
+ *
+ * 【補足】core の admitChildLaunch への薄いラッパー。ネストの深さは常に 1
+ * （子からさらに子を起動しない）として判定する。同一スコープ内の同時実行数・
+ * 起動回数・エンベロープサイズ・ワークスペース種別の対応可否などを検査する。
  */
 export function childLaunchAdmission(params: {
   readonly workspaceMode: ChildWorkspaceMode;
-  /** #13753 I2: the control plane serves child Workspaces. */
+  /** #13753 I2: the control plane serves child Workspaces. （#13753 I2: コントロールプレーンが子 Workspace を提供する） */
   readonly childWorkspaces: boolean;
-  /** #13753 I3: it also serves read-only snapshots. */
+  /** #13753 I3: it also serves read-only snapshots. （#13753 I3: 読み取り専用スナップショットも提供する） */
   readonly childSnapshots: boolean;
   readonly sameDefinition: boolean;
   readonly closing: boolean;
@@ -197,12 +246,14 @@ export function childLaunchAdmission(params: {
   });
 }
 
-/** #13753 I2: what a worktree child's terminal receipt says of its merge. */
+/** #13753 I2: what a worktree child's terminal receipt says of its merge. （#13753 I2: worktree 子の終了受領証が、そのマージについて述べている内容） */
+// 【補足】outcome: merged=親 Workspace へ未コミット変更としてマージ済み、conflicted=競合、
+// blocked=マージ不可、discarded=破棄。resultRef は子の成果を保存した git ref。
 export interface ChildWorkspaceOutcome {
   readonly outcome: 'merged' | 'conflicted' | 'blocked' | 'discarded';
   readonly code: string;
   readonly conflictPaths: readonly string[];
-  /** Conflict paths the receipt left out to stay within its byte bound. */
+  /** Conflict paths the receipt left out to stay within its byte bound. （受領証がバイト上限内に収めるために省いた競合パスの数） */
   readonly omittedConflictPaths: number;
   readonly resultRef?: string;
 }
@@ -218,6 +269,15 @@ const CHILD_WORKSPACE_RESULT_REF =
  * Reads the `workspace` member the control plane's relay adds to a
  * worktree child's terminal receipt. The receipt is the parent's opaque
  * resource, so anything off-shape answers undefined rather than a guess.
+ *
+ * 日本語
+ * コントロールプレーンのリレーが worktree 子の終了受領証に追加する `workspace` メンバーを読む。
+ * 受領証は親にとって中身が不透明（opaque）なリソースなので、形が合わないものは
+ * 推測せず undefined を返す。
+ *
+ * 【補足】検証項目: mode が 'worktree'、outcome が 4 種のいずれか、code が小文字の識別子形式、
+ * conflictPaths が文字列配列、omittedConflictPaths が非負の安全な整数、resultRef が
+ * refs/qwen/child-workspaces/<32 桁 16 進>/result 形式。
  */
 export function parseChildWorkspaceReceipt(
   bytes: Buffer,
@@ -269,7 +329,7 @@ export function parseChildWorkspaceReceipt(
   };
 }
 
-/** The rendered conflict list's own budget, whatever the paths are. */
+/** The rendered conflict list's own budget, whatever the paths are. （パスの内容に関係なく、描画する競合リスト自体に割り当てるバイト予算） */
 const CONFLICT_PATHS_TEXT_BYTES = 4 * 1024;
 
 /**
@@ -277,6 +337,14 @@ const CONFLICT_PATHS_TEXT_BYTES = 4 * 1024;
  * names the child chose, so each is quoted (a newline stays an escape,
  * never a line of its own) and stripped of display controls, and the list
  * stops at its byte budget.
+ *
+ * 日本語
+ * マージ結果をモデル向けの 1 文で表す。競合パスは子が選んだファイル名なので、
+ * それぞれを引用符で囲み（改行はエスケープのまま残し、独立した行にはしない）、
+ * 表示制御文字を取り除き、リストはバイト予算で打ち切る。
+ *
+ * 【補足】子が作ったファイル名にプロンプトインジェクション的な文字列や端末制御文字が
+ * 含まれていても、モデルへの文脈を壊さないようにするための防御。
  */
 export function childWorkspaceOutcomeText(
   outcome: ChildWorkspaceOutcome | undefined,
@@ -299,6 +367,7 @@ export function childWorkspaceOutcomeText(
       let bytes = 0;
       for (const path of outcome.conflictPaths) {
         // JSON leaves the line and paragraph separators raw.
+        // （JSON.stringify は行区切り U+2028 と段落区切り U+2029 をエスケープしないので、ここで明示的にエスケープする）
         const text = stripDisplayControlChars(JSON.stringify(path))
           .replace(/\u2028/g, '\\u2028')
           .replace(/\u2029/g, '\\u2029');
@@ -322,6 +391,11 @@ export function childWorkspaceOutcomeText(
  * #13753 I2: what a foreground answer ends with for a worktree run — its
  * merge outcome, read from the receipt the acceptance names. Empty for a
  * `shared` run. Both the live wait and the recovery gap fill use it.
+ *
+ * 日本語
+ * #13753 I2: worktree 実行のフォアグラウンド応答の末尾に付ける文。受理レコードが指す
+ * 受領証から読んだマージ結果を示す。`shared` 実行では空文字。ライブの待機と、
+ * 復旧時の欠落補完（recovery gap fill）の両方がこれを使う。
  */
 export async function childWorkspaceAnswerSuffix(
   record: ChildAgentRun | undefined,
@@ -342,6 +416,13 @@ export async function childWorkspaceAnswerSuffix(
  * its outcome, so what landed is already visible here, and what did not
  * may be kept at the result ref. Empty for a `shared` run and for one
  * that never started.
+ *
+ * 日本語
+ * #13753 I2: 開始した後に失敗またはキャンセルされた worktree 実行のフォアグラウンド応答の
+ * 末尾に付ける文。こうしたレコードには受領証が無いので、この文は「着地した」とは主張せず
+ * 順序だけを述べる: リレーは、自身が要求したマージ（子が作業を終えていた場合）の結果が
+ * 出てから実行を確定するので、着地したものはすでにここに見えており、着地しなかったものは
+ * result ref に保存されている可能性がある。`shared` 実行と、一度も開始しなかった実行では空文字。
  */
 export function childWorkspaceEndedSuffix(record: ChildSessionRun): string {
   if (record.workspaceMode !== 'worktree' || record.run.execution !== 'settled')
@@ -350,7 +431,9 @@ export function childWorkspaceEndedSuffix(record: ChildSessionRun): string {
 }
 
 /** The model-facing name of a child Session kind, defined once so every
- * answer about a run names the kind its record carries. */
+ * answer about a run names the kind its record carries.
+ * （子 Session の種類のモデル向け名称。一箇所で定義することで、実行に関するすべての応答が
+ * レコードの持つ種類名で統一される。） */
 export function childKindLabel(
   kind: ChildSessionRun['kind'],
 ): 'Child agent' | 'Workflow child' {
@@ -362,10 +445,19 @@ export function childKindLabel(
  * workspace suffix. The live answer and the recovery gap fill must agree
  * (decision 7), so the sentence is defined once, here, and names the kind
  * the record itself carries.
+ *
+ * 日本語
+ * #13753 I2: 終了した子実行の応答の最終行（ワークスペースの末尾文付き）。ライブ応答と
+ * 復旧時の欠落補完は一致していなければならない（決定 7）ので、文はここ一箇所で定義し、
+ * レコード自身が持つ種類名を使う。
+ *
+ * 【補足】出力例: "Child agent run failed (process_failed)."
  */
 export function childRunEndedText(record: ChildSessionRun): string {
   // #14387: a blocked run never ended — its outcome is unwitnessed, so the
   // sentence says blocked, never a terminal shape it did not take.
+  // （#14387: recovery_blocked の実行は終了していない — 結果が確認されていないので、
+  // 実際には取っていない終端状態ではなく「blocked」と述べる。）
   const blocked = record.run.state === 'recovery_blocked';
   const state = blocked
     ? 'recovery blocked'
@@ -380,30 +472,40 @@ export function childRunEndedText(record: ChildSessionRun): string {
  * envelope: design 5 names the notification the summary of an accepted
  * result whose full bytes ride the acceptance record, so the remainder
  * after its own envelope is owed entirely, never wedged by an escape.
+ *
+ * 日本語
+ * 通知自体のバイト予算。同梱される入力と、起床 Turn がその後に作るユーザーの
+ * `managed-message` エンベロープの両方が持つ 64 KiB のインライン上限より十分小さい。
+ * 設計 5 は通知を「受理済み結果の要約」と位置づけており、完全なバイト列は受理レコードに
+ * 載る。したがって通知自身のエンベロープを除いた残りはすべて確保され、
+ * エスケープによって上限に食い込むことはない。
  */
 export const CHILD_NOTIFICATION_INLINE_LIMIT = 48 * 1024;
 
+// 【補足】通知本文を切り詰めたときに末尾へ付ける目印。
 const TRUNCATION_MARKER =
   '\n… (truncated: the full result is on the acceptance record, H4b decision 5)';
 
-/** Multiline stripping: display-control chars per line; newlines kept. */
+/** Multiline stripping: display-control chars per line; newlines kept. （複数行対応の除去: 行ごとに表示制御文字を除き、改行は残す） */
 function stripMultilineControlChars(text: string): string {
   return text.split('\n').map(stripDisplayControlChars).join('\n');
 }
 
-/** The text of a background child's result, wrapped for its waiting turn. */
+/** The text of a background child's result, wrapped for its waiting turn. （バックグラウンド子の結果テキストを、それを待つ Turn 向けに包んだもの） */
 export function childResultNotificationText(params: {
   /** The task id the launch's own answer returned (task_…), so the model
    * can follow the child's terminal list surface — never the internal
-   * `promptId:callId` marker. */
+   * `promptId:callId` marker.
+   * （起動時の応答が返したタスク ID（task_…）。モデルが子の終端一覧の画面をたどれるようにする。
+   * 内部用の `promptId:callId` 目印は決して使わない。） */
   readonly taskId: string;
-  /** The record kind of the child that finished ('child_agent' | 'workflow'). */
+  /** The record kind of the child that finished ('child_agent' | 'workflow'). （終了した子のレコード種別） */
   readonly kind: 'child_agent' | 'workflow';
   readonly description: string;
   readonly text: string;
-  /** H4e-b1: the member name of a child run on a team roster. */
+  /** H4e-b1: the member name of a child run on a team roster. （H4e-b1: チーム名簿上での子実行のメンバー名） */
   readonly teammate?: string;
-  /** #13753 I2: a worktree child's merge outcome, already rendered. */
+  /** #13753 I2: a worktree child's merge outcome, already rendered. （#13753 I2: worktree 子のマージ結果。描画済みの文字列） */
   readonly workspace?: string;
   readonly plan?: {
     readonly requestId: string;
@@ -411,6 +513,9 @@ export function childResultNotificationText(params: {
     readonly text: string;
   };
 }): string {
+  // 【補足】<task-notification> という XML 風のタグで包んだ通知文を組み立てる。
+  // 値はすべて escapeXml でエスケープし、子の出力がタグ構造を壊せないようにする。
+  // plan があればプラン承認要求（plan-approval-request）も含める。
   const label = childKindLabel(params.kind);
   const head = [
     '<task-notification>',
@@ -443,6 +548,10 @@ export function childResultNotificationText(params: {
  * Wraps `text` between `head` and `tail`, escaped, within the notification
  * budget: an overlong text is cut with `marker` naming where the full
  * bytes stay.
+ *
+ * 日本語
+ * `text` をエスケープして `head` と `tail` の間に包み、通知の予算内に収める。
+ * 長すぎるテキストは切り詰め、完全なバイト列がどこに残っているかを示す `marker` を付ける。
  */
 export function boundedNotificationText(
   head: string,
@@ -455,6 +564,9 @@ export function boundedNotificationText(
   // What actually publishes wraps the envelope in JSON.stringify on the
   // managed-input resource, and the bound reads those serialized bytes —
   // measuring the XML text alone would overshoot under escape inflation.
+  // （実際に保存されるのは managed-input リソース上で JSON.stringify されたエンベロープであり、
+  // 上限はその直列化後のバイト数で測る — XML テキストだけを測ると、エスケープによる
+  // 膨張分を見落として上限を超えてしまう。）
   const serialized = (body: string) =>
     Buffer.byteLength(JSON.stringify({ text: head + body + tail }), 'utf8');
   if (serialized(escaped) <= CHILD_NOTIFICATION_INLINE_LIMIT) {
@@ -463,6 +575,11 @@ export function boundedNotificationText(
   // The cut is a code-POINT slice: a UTF-16 code-unit cut could land
   // between a surrogate pair and emit an unpaired surrogate to the
   // model-facing notification — one split pair, never a character.
+  // （切断はコードポイント単位で行う。UTF-16 のコードユニット単位で切るとサロゲートペアの
+  // 間で切れ、モデル向け通知に対になっていないサロゲートを出してしまう — それは文字ではなく
+  // 分断されたペアの片割れにすぎない。）
+  // 【補足】スプレッド `[...str]` は文字列をコードポイント単位の配列に分解する。
+  // 収まる最大のコードポイント数を二分探索（binary search）で求める。
   const codePoints = [...stripped];
   const fits = (points: number): boolean =>
     serialized(escapeXml(codePoints.slice(0, points).join('') + marker)) <=
@@ -482,12 +599,28 @@ export function boundedNotificationText(
  * owes its handover, nor over more messages than the settlement saw — the
  * message would arrive at a run that has ended. The relay answers it by
  * watching again, never by counting an attempt.
+ *
+ * 日本語
+ * H4d-b: 親からのメッセージがまだ引き渡し（handover）を終えていない間、または確定処理が
+ * 把握した数より多くのメッセージがある状態では、子実行を確定できない — そのメッセージは
+ * すでに終了した実行に届いてしまうからである。リレーはこれに対し、試行回数を数えるのではなく
+ * 再度監視（watch）することで応える。
  */
 export class ChildMessagesPendingError extends Error {}
 
 /**
  * Where `send_message` to a child task went, with what its answer must
  * tell about the run it reached (H4e-b2), read on the writes chain.
+ *
+ * 日本語
+ * 子タスクへの `send_message` がどこへ届いたか。到達した実行について応答が伝えるべき
+ * 情報（H4e-b2）を含み、書き込みチェーン上で読み取られる。
+ *
+ * 【補足】kind による判別共用体:
+ * - 'message': 実行中の子へそのままメッセージとして届いた
+ * - 'continuation': 終了済みの子に対し、続きの実行（continuation）を新たに起動して届けた
+ * - 'refused': 届けられなかった（reason に理由）
+ * `& HostedRouteDetails` は交差型（intersection type）で、両方のプロパティを併せ持つ型を作る。
  */
 export type ChildMessageRoute =
   | ({
@@ -502,8 +635,14 @@ export type ChildMessageRoute =
   | { readonly kind: 'refused'; readonly reason: string };
 
 export class HostedChildAgentSession {
+  // 【補足】書き込み直列化用の Promise チェーン（hosted-child-run-session.ts と同じ方式）。
   private writes: Promise<void> = Promise.resolve();
 
+  // 【補足】コンストラクター引数:
+  // - sourceCancelled: 指定プロンプト（子を起動した親の Turn）がキャンセル済みかを返す関数
+  // - launchEnabled: 新しい子の起動を現在許可しているかを返す関数（セッション終了中は false 等）
+  // TypeScript の「パラメータープロパティ」（`private readonly x` を引数に書くとフィールドになる）と
+  // デフォルト引数を使っている。
   constructor(
     private readonly store: HostedChildAgentStore,
     private readonly key: ManagedSessionKey,
@@ -512,6 +651,9 @@ export class HostedChildAgentSession {
     private readonly launchEnabled: () => boolean = () => true,
   ) {}
 
+  // 【補足】起床 Turn（turnId）が「キャンセルされた起動元に紐づく通知」かを判定する。
+  // 受理通知（:accept:notify）やブロック通知（:blocked:notify）の Turn ID から子実行 ID を
+  // 取り出し、その子を起動した親プロンプトがキャンセル済みなら true を返す。
   async cancelledNotification(turnId: string): Promise<boolean> {
     if (this.sourceCancelled(turnId)) return true;
     const suffix = [':accept:notify', ':blocked:notify'].find((value) =>
@@ -525,6 +667,7 @@ export class HostedChildAgentSession {
   private async cancelledLaunch(record: ChildSessionRun): Promise<boolean> {
     if (record.kind !== 'child_agent') return false;
     let bytes: Buffer;
+    // 【補足】読み取り失敗は一時的エラーとして包み直し、起床処理側で再試行させる。
     try {
       bytes = await this.store.resources.read(record.inputRef);
     } catch (cause) {
@@ -548,10 +691,15 @@ export class HostedChildAgentSession {
       : undefined;
   }
 
+  // 【補足】起動元プロンプトがキャンセル済みの全ての子に停止要求を出す。
   async stopCancelledSources(): Promise<void> {
     await this.cancelSourcePrompt();
   }
 
+  // 【補足】公開子セッション（publicLaunch）のうち、起動元プロンプトがキャンセルされたものに
+  // stopRequested を立てる。promptId を指定すればそのプロンプト由来の子だけが対象。
+  // fence は書き込みチェーン内で先に待つ処理（他の書き込みとの順序合わせ）。
+  // commandId は `<childRunId>:source-cancel` 固定なので、何度呼んでも一度しか適用されない。
   cancelSourcePrompt(
     promptId?: string,
     fence?: () => Promise<unknown>,
@@ -594,7 +742,9 @@ export class HostedChildAgentSession {
   }
 
   /** The last committed body of one child run, parsed. Both child Session
-   * kinds answer: the relay and cascade verbs are kind-blind (#13803 K2). */
+   * kinds answer: the relay and cascade verbs are kind-blind (#13803 K2).
+   * （1 つの子実行について最後にコミットされた本体をパースしたもの。両方の子 Session 種別
+   * （child_agent / workflow）が対象: リレーとカスケードの操作は種別を区別しない（#13803 K2）。） */
   record(childRunId: string): ChildSessionRun | undefined {
     const existing = this.store.authority.extensionRecord(
       'child_run',
@@ -605,7 +755,7 @@ export class HostedChildAgentSession {
     return isChildSessionRun(record) ? record : undefined;
   }
 
-  /** The last committed acceptance of one child run, parsed. */
+  /** The last committed acceptance of one child run, parsed. （1 つの子実行について最後にコミットされた受理レコードをパースしたもの） */
   acceptance(childRunId: string): ChildAcceptance | undefined {
     const existing = this.store.authority.extensionRecord(
       'child_acceptance',
@@ -617,6 +767,13 @@ export class HostedChildAgentSession {
   /**
    * Every child Session run one owner scope launched, ended or not. The
    * quotas count child Sessions, so both child Session kinds count.
+   *
+   * 日本語
+   * 1 つの所有者スコープが起動したすべての子 Session 実行（終了の有無を問わない）。
+   * 上限（quota）は子 Session 単位で数えるため、両方の種別が数に入る。
+   *
+   * 【補足】chains（HostedChildChains）が渡されればそのキャッシュ済み一覧を使い、
+   * 無ければ権威ストアから child_run ドメインを全件読み直す。
    */
   launchedChildRunsOf(
     ownerScopeId: string,
@@ -631,7 +788,7 @@ export class HostedChildAgentSession {
     return runs.filter((record) => record.ownerScopeId === ownerScopeId);
   }
 
-  /** The non-terminal child Session runs of one owner scope. */
+  /** The non-terminal child Session runs of one owner scope. （1 つの所有者スコープの、終端状態でない子 Session 実行） */
   activeChildRunsOf(
     ownerScopeId: string,
     chains?: HostedChildChains,
@@ -642,16 +799,19 @@ export class HostedChildAgentSession {
         // #14387: a recovery-blocked run is parked — evidence of an
         // unwitnessed execution, never live work — so it does not hold a
         // launch-admission slot (matching the relay's hasLiveTurn gate).
+        // （#14387: recovery_blocked の実行は駐車状態 — 確認されていない実行の痕跡であって
+        // 稼働中の作業ではない — なので、起動受け付けの枠を占有しない（リレーの
+        // hasLiveTurn ゲートと一致させる）。）
         record.run.state !== 'recovery_blocked',
     );
   }
 
-  /** The task id a launch answered for one child run. */
+  /** The task id a launch answered for one child run. （起動時に 1 つの子実行に対して返したタスク ID） */
   taskIdOf(childRunId: string): string {
     return managedChildTaskId(this.key.sessionId, childRunId);
   }
 
-  /** The child agent run one task id names, of any chain generation. */
+  /** The child agent run one task id names, of any chain generation. （タスク ID が指す子エージェント実行。チェーンのどの世代でもよい） */
   runForTask(
     taskId: string,
     chains?: HostedChildChains,
@@ -676,6 +836,14 @@ export class HostedChildAgentSession {
    * The newest run of a continuation chain. A continuation proven never to
    * have started left its predecessor untouched (H4d-a decision 9), so the
    * chain's head stays at the predecessor until another one starts.
+   *
+   * 日本語
+   * 継続（continuation）チェーンの最新の実行。一度も開始しなかったと証明された継続は
+   * 先行実行に手を触れずに残す（H4d-a 決定 9）ので、別の継続が開始するまでチェーンの
+   * 先頭は先行実行のままである。
+   *
+   * 【補足】子エージェントへのメッセージは「最初の実行 → 継続 1 → 継続 2 …」というチェーンを
+   * 作る。メッセージの送り先はこのチェーンの先頭（最新の実行）になる。
    */
   chainHead(
     run: ChildAgentRun,
@@ -686,6 +854,9 @@ export class HostedChildAgentSession {
     // One definition of the head serves this routing and H4e-b2's member
     // views alike. A chain starts at a committed run and the authority
     // keeps a continuation's kind, so its head is a child agent run.
+    // （先頭の定義を 1 つにして、このルーティングと H4e-b2 のメンバー表示の両方で使う。
+    // チェーンはコミット済みの実行から始まり、権威は継続の種別を保つので、先頭は必ず
+    // 子エージェント実行である。）
     const head = chains.head(run.childRunId);
     const record = head && this.record(head.childRunId);
     if (record === undefined)
@@ -697,7 +868,7 @@ export class HostedChildAgentSession {
     return record;
   }
 
-  /** Every message this Session sent to one child run, in any state. */
+  /** Every message this Session sent to one child run, in any state. （この Session が 1 つの子実行へ送ったすべてのメッセージ。状態は問わない） */
   messagesTo(childRunId: string): readonly SessionMessage[] {
     return this.store.authority
       .extensionRecordsInDomain('session_message')
@@ -710,7 +881,7 @@ export class HostedChildAgentSession {
       );
   }
 
-  /** The parent's messages to one child run that still owe their handover. */
+  /** The parent's messages to one child run that still owe their handover. （親から 1 つの子実行へのメッセージのうち、まだ引き渡しが済んでいないものの数） */
   undeliveredMessagesTo(childRunId: string): number {
     return this.messagesTo(childRunId).filter(isUndeliveredMessage).length;
   }
@@ -719,6 +890,11 @@ export class HostedChildAgentSession {
    * One step on this funnel's writes chain. The body must commit through
    * the store directly: a verb of this class inside it would wait on the
    * chain it runs in.
+   *
+   * 日本語
+   * この funnel の書き込みチェーン上の 1 ステップ。本体（body）はストアを直接使って
+   * コミットしなければならない: 本体の中でこのクラスの操作を呼ぶと、自分が実行されている
+   * チェーンの完了を待つことになり、デッドロックする。
    */
   serialized<T>(body: () => Promise<T>): Promise<T> {
     return this.inWrites(body);
@@ -732,6 +908,26 @@ export class HostedChildAgentSession {
    * new run with the message as its first prompt, any other ending is a
    * named refusal. A re-driven call names the same message or the same
    * continuation again.
+   *
+   * 日本語
+   * H4d-b: 子タスクへの `send_message`。ルーティングの判断とそのコミットは確定処理と
+   * 同じ書き込みチェーンを共有するため、メッセージは「実行が確定する前に開かれる（そして
+   * 引き渡しまで確定を保留させる）」か「実行が終了済みであることを見つける」かのどちらかになる。
+   * 完了済みの実行は、そのメッセージを最初のプロンプトとする新しい実行として継続され、
+   * それ以外の終わり方の場合は理由を明示した拒否になる。再実行された呼び出しは、
+   * 同じメッセージまたは同じ継続を再び指し示す。
+   *
+   * 【補足】判定の流れ（すべて inWrites 内で直列に実行）:
+   * 1. 同じ messageId がすでに送信済みならリプレイとして同じ経路を返す
+   * 2. 同じ continuationRunId の継続がすでに起動済みならリプレイとして返す
+   * 3. taskId から子実行を探す（ワークフローや未知の ID なら拒否）
+   * 4. 未開始の継続は先行実行へさかのぼり、チームメンバーかどうかを判定する
+   * 5. プラン承認の判断（planDecision）があれば、その有効性を検証
+   * 6. 継続用の起動エンベロープを試しに作り、サイズ上限を確認
+   * 7. チェーン先頭が実行中なら: 停止中/セッション終了中/スナップショット/送信上限を確認して
+   *    session_message をコミット（kind='message'）
+   * 8. 先頭が正常完了なら: チーム状態・起動受け付けを確認して継続を起動（kind='continuation'）
+   * 9. それ以外の終了状態なら拒否
    */
   sendToChild(params: {
     readonly taskId: string;
@@ -741,11 +937,13 @@ export class HostedChildAgentSession {
     readonly executionCallId: string;
     readonly closing: boolean;
     /** #13753 I2: the host serves child Workspaces, which a continued
-     * worktree run needs as its first launch did; absent means it does not. */
+     * worktree run needs as its first launch did; absent means it does not.
+     * （#13753 I2: ホストが子 Workspace を提供するか。継続される worktree 実行は最初の起動と
+     * 同様にこれを必要とする。未指定は提供しないことを意味する。） */
     readonly childWorkspaces?: boolean;
-    /** A plan decision can only launch a continuation, never send a message. */
+    /** A plan decision can only launch a continuation, never send a message. （プランの判断は継続の起動のみ可能で、メッセージ送信にはならない） */
     readonly continuationOnly?: boolean;
-    /** Run all continuation checks without publishing or committing. */
+    /** Run all continuation checks without publishing or committing. （保存やコミットをせずに、継続に関する全チェックだけを実行する） */
     readonly preflight?: boolean;
     readonly planDecision?: {
       readonly requestId: string;
@@ -753,7 +951,8 @@ export class HostedChildAgentSession {
       readonly childRunId: string;
     };
     /** #13753 I3: the host also serves snapshots, which a continued
-     * snapshot run needs likewise. */
+     * snapshot run needs likewise.
+     * （#13753 I3: ホストがスナップショットも提供するか。継続されるスナップショット実行も同様に必要とする。） */
     readonly childSnapshots?: boolean;
   }): Promise<ChildMessageRoute> {
     return this.inWrites(async () => {
@@ -786,6 +985,8 @@ export class HostedChildAgentSession {
         // H4e-b2 decision 5: a member's continuation opens with its
         // preamble, whose presence follows the team and may have changed
         // since, so the committed instruction is read for its form.
+        // （H4e-b2 決定 5: メンバーの継続はプリアンブルで始まる。その有無はチームに従い、
+        // その後変わっている可能性があるので、コミット済みの指示を読んでその形で判定する。）
         if (
           continued.predecessorChildRunId === null ||
           !isSentInstruction(envelope.prompt, params.text)
@@ -807,6 +1008,8 @@ export class HostedChildAgentSession {
       if (run === undefined) {
         // A workflow child's task id is a real task — the refusal says why
         // it takes no message instead of denying it exists.
+        // （ワークフロー子のタスク ID は実在するタスクなので、存在を否定するのではなく、
+        // なぜメッセージを受け取らないのかを拒否理由で説明する。）
         const workflow = this.store.authority
           .extensionRecordsInDomain('child_run')
           .map((entry) => parseChildRun(entry.record))
@@ -826,6 +1029,9 @@ export class HostedChildAgentSession {
       // predecessor untouched (H4d-a decision 9), so its task id routes
       // from that predecessor: an answer that named it must still reach
       // the chain, never read as an ended child.
+      // （一度も開始しなかった継続は先頭ではなく、先行実行に手を触れていない（H4d-a 決定 9）。
+      // したがってそのタスク ID は先行実行からルーティングする: その ID を返した応答も
+      // チェーンに届かなければならず、終了した子として扱ってはならない。）
       let from = run;
       while (
         from.run.execution === 'not_started_proven' &&
@@ -839,12 +1045,16 @@ export class HostedChildAgentSession {
       // H4e-b2 decision 2: a run of an open team member's chain is that
       // member, and every continuation of it opens its instruction with
       // the member preamble (decision 5).
+      // （H4e-b2 決定 2: 開いているチームメンバーのチェーン上の実行はそのメンバーであり、
+      // その継続はすべてメンバー用プリアンブルで指示を始める（決定 5）。）
       const member = hostedOpenTeamChainMember(
         this.store.authority.extensionRecordsInDomain('team_state'),
         chains,
         from.childRunId,
       );
       const planDecision = params.planDecision;
+      // 【補足】プラン承認の判断を届ける場合: 対象がアクティブなチームの該当メンバーで、
+      // プランが待機中（preflight 時）または判断内容が一致し、かつそれが最新のプランであることを確認する。
       if (planDecision !== undefined) {
         const stored = this.store.authority.extensionRecord(
           'team_plan',
@@ -890,6 +1100,9 @@ export class HostedChildAgentSession {
           : // H4e-b3 decision 9: plan mode follows the roster entry until an
             // approved plan of this member exists; team_plan stays disabled
             // here, so the read only ever sees a b3d journal's records.
+            // （H4e-b3 決定 9: このメンバーの承認済みプランが存在するまで、プランモードは名簿の
+            // 設定に従う。ここでは team_plan は無効のままなので、読み取りで見えるのは
+            // b3d ジャーナルのレコードだけである。）
             teamMemberPreamble(
               {
                 name: member.name,
@@ -906,6 +1119,9 @@ export class HostedChildAgentSession {
       // envelope, built from the chain's own description and definition,
       // which no later state changes — so a running and a completed task
       // answer the same text alike.
+      // （上限はより小さい運搬手段で決まる: チェーン自身の説明と定義から作る継続の起動
+      // エンベロープであり、これは後の状態変化で変わらない — したがって実行中のタスクにも
+      // 完了済みのタスクにも、同じテキストなら同じ結果を返す。）
       const launch = decodeChildLaunchEnvelope(
         await this.store.resources.read(run.inputRef),
       );
@@ -939,10 +1155,12 @@ export class HostedChildAgentSession {
       }
       const headTask = this.taskIdOf(head.childRunId);
       // H4e-b2 decision 3: a member's refusal names the member.
+      // （H4e-b2 決定 3: メンバーに関する拒否ではメンバー名を挙げる。）
       const subject =
         member === undefined
           ? `Child agent task ${headTask}`
           : `Member "${member.name}" (task ${headTask})`;
+      // 【補足】ここから先頭（head）が実行中の場合の分岐: メッセージとして直接届ける。
       if (!isTerminalRunState(head.run.state)) {
         if (params.continuationOnly || params.preflight) {
           return {
@@ -961,6 +1179,8 @@ export class HostedChildAgentSession {
                   ? // Stopped before it attached, it may end without
                     // starting, which hands the member back to its
                     // predecessor.
+                    // （attach 前に停止された場合、開始せずに終わる可能性があり、
+                    // その場合メンバーは先行実行に戻る。）
                     `Member "${member.name}" is being stopped before its latest continuation started and cannot receive messages now. If that continuation ends without starting, the member takes messages again: check task_list once it settles.`
                   : `Member "${member.name}" is being stopped and cannot receive messages.`,
           };
@@ -975,12 +1195,18 @@ export class HostedChildAgentSession {
         // be committed that it could never receive; once it completes, a
         // message continues it as a new snapshot run. It sits below the
         // closing arm because a closing Session admits no continuation.
+        // （#13753 I3: スナップショット子にはメッセージレーンが無いので、決して受け取れない
+        // ものをコミットしてはならない。完了後であれば、メッセージは新しいスナップショット実行
+        // として継続させる。終了中の Session は継続を受け付けないため、この分岐は closing の
+        // 分岐より後に置いている。）
         if (head.workspaceMode === 'snapshot') {
           return {
             kind: 'refused',
             reason: `${subject} is a read-only snapshot and takes no messages while it runs. Wait for its result; a message sent after it completes continues it as a new snapshot.`,
           };
         }
+        // 【補足】実行あたりの送信総数（maxPerRun）と、未配達の同時保留数（maxInFlightPerRun）の
+        // 2 種類の上限を確認してから、本文を保存し session_message をコミットする。
         const sentBefore = this.messagesTo(head.childRunId);
         const limits = MANAGED_SESSION_MESSAGE_RUNTIME_LIMITS;
         if (sentBefore.length >= limits.maxPerRun) {
@@ -1029,6 +1255,7 @@ export class HostedChildAgentSession {
       if (head.stopReason !== 'completed' || head.stopRequested) {
         // A member is relaunched under a new name: a plain agent launch
         // would not join the team.
+        // （メンバーは新しい名前で再起動する: 普通のエージェント起動ではチームに参加しない。）
         return {
           kind: 'refused',
           reason:
@@ -1043,6 +1270,9 @@ export class HostedChildAgentSession {
       // any child, and the roster follows its chain. A closing team admits
       // no new work while it drains (H4e-a decision 8); once its team is
       // deleted, a former member continues as a plain child.
+      // （H4e-b2 決定 2: アクティブなチームのメンバーは他の子と同様に継続され、名簿はその
+      // チェーンに追従する。終了処理中のチームは排出（drain）の間、新しい作業を受け付けない
+      // （H4e-a 決定 8）。チームが削除された後は、元メンバーは普通の子として継続する。）
       if (member !== undefined && member.team.lifecycle !== 'active') {
         return {
           kind: 'refused',
@@ -1051,6 +1281,8 @@ export class HostedChildAgentSession {
       }
       // A continuation is a launch: it owes the launch admission (H4d-a
       // decision 9), which neither the authority nor the store checks.
+      // （継続は起動の一種であり、起動受け付けの判定を受けなければならない（H4d-a 決定 9）。
+      // これは権威もストアも検査しないので、ここで行う。）
       const admission = childLaunchAdmission({
         workspaceMode: head.workspaceMode,
         childWorkspaces: params.childWorkspaces === true,
@@ -1082,6 +1314,8 @@ export class HostedChildAgentSession {
           chains,
         );
       }
+      // 【補足】継続の起動: エンベロープを保存し、先頭の実行を先行実行とする新しい child_run を
+      // continuationRunId をコマンド ID としてコミットする（再実行しても二重起動しない）。
       const inputRef = await this.store.resources.publish(
         'managed-input',
         envelope,
@@ -1115,7 +1349,9 @@ export class HostedChildAgentSession {
     });
   }
 
-  /** A committed route with what its answer must tell (H4e-b2). */
+  /** A committed route with what its answer must tell (H4e-b2). （コミット済みの経路と、その応答が伝えるべき内容（H4e-b2）） */
+  // 【補足】ジェネリクス `Route extends {...}` は「kind と childRunId を持つ任意の型」を受け取り、
+  // 戻り値ではその具体的な型を保ったまま HostedRouteDetails を合成する（Java の境界付き型パラメーターに相当）。
   private routed<
     Route extends {
       readonly kind: 'message' | 'continuation';
@@ -1143,13 +1379,25 @@ export class HostedChildAgentSession {
    * with the lead's own, capped to 4 in flight and 16 in all. A re-driven
    * send names the same `msgc_` id with the same content and is answered
    * sent, so nothing is sent twice.
+   *
+   * 日本語
+   * H4e-b3 決定 8（b3c）: メンバー間メッセージを「実行中の相手にだけ」送る処理。リーダーの
+   * funnel 上で、開いているチームの名簿の 1 ポジションに対して実行される。先頭の確認と
+   * コミットはこの 1 本の書き込みチェーン上で行われるので、その間に受信者の状態は変わらない。
+   * この送信は継続へはルーティングせず、H4b の同時実行上限も H4c の起動予算も消費しない:
+   * 完了・終了・停止中の先頭には届かない。メンバー間メッセージは、先頭に対する H4d-b の
+   * 「同時保留 8 件・実行あたり 64 件」の枠をリーダー自身のメッセージと共有し、さらに
+   * 同時保留 4 件・合計 16 件に制限される。再実行された送信は同じ内容の同じ `msgc_` ID を
+   * 指すので「送信済み」と応答され、二重送信は起きない。
+   *
+   * 【補足】戻り値は送信済み（sent）か、届かなかった理由（notReached.reason）のどちらか。
    */
   sendToRunningMember(params: {
-    /** The roster entry's run: the launch the recipient's chain started from. */
+    /** The roster entry's run: the launch the recipient's chain started from. （名簿エントリの実行: 受信者のチェーンの起点となった起動） */
     readonly rootChildRunId: string;
     readonly content: Buffer;
     readonly messageId: string;
-    /** The `member_message` command that sends it. */
+    /** The `member_message` command that sends it. （これを送信する `member_message` コマンド） */
     readonly executionCallId: string;
   }): Promise<
     | { readonly kind: 'sent' }
@@ -1198,6 +1446,8 @@ export class HostedChildAgentSession {
       }
       // R1-3: a completed head that was stopped before completing is not
       // the `finished` case — the leader cannot continue it either.
+      // （R1-3: 完了前に停止要求された上で完了した先頭は `finished` のケースではない —
+      // リーダーもそれを継続できない。）
       if (view.stopRequestedCompletion) {
         return { kind: 'notReached', reason: 'completed_after_stop' };
       }
@@ -1218,6 +1468,8 @@ export class HostedChildAgentSession {
       ) {
         return { kind: 'notReached', reason: 'count_limit' };
       }
+      // 【補足】メンバー間メッセージは ID の接頭辞（MEMBER_MESSAGE_ID_PREFIX）で識別し、
+      // 共通上限に加えてメンバー専用の上限も適用する。
       const memberSent = sentBefore.filter((message) =>
         message.messageId.startsWith(MEMBER_MESSAGE_ID_PREFIX),
       );
@@ -1261,6 +1513,15 @@ export class HostedChildAgentSession {
    * side effect. The retried launch returns its opening command, so the
    * creation idempotency the control plane derives from this record can
    * never diverge from it.
+   *
+   * 日本語
+   * リビジョン 1（`startChildRun`）: 物理的な副作用の前に記録する起動の意図。再試行された
+   * 起動は最初のコマンドを返すので、コントロールプレーンがこのレコードから導出する作成時の
+   * 冪等性がこれと食い違うことはない。
+   *
+   * 【補足】リプレイ時は保存済みエンベロープと照合し（matches）、一致すれば保存済みの
+   * エンベロープを返す。呼び出し元は hosted-workspace-tool-turn.ts（agent ツールの起動処理）で、
+   * 戻り値の inputRef を後続処理の routeRef として使う。
    */
   async admit(
     params: ChildAgentLaunchParams & {
@@ -1270,6 +1531,13 @@ export class HostedChildAgentSession {
        * the sent one alone or behind one well-formed preamble block, since
        * whether the launch carries one follows a team that may have changed
        * since, and goes on with the committed envelope as it is.
+       *
+       * 日本語
+       * H4e-b2 決定 5: `prompt` がメンバー用プリアンブルで始まる場合の、モデルが送った元の
+       * プロンプト。リプレイでは、コミット済みのプロンプトが「送られたものそのもの」か
+       * 「整形式のプリアンブル 1 ブロックの後ろに送られたものが続く」形であれば受け入れる。
+       * 起動にプリアンブルが付くかどうかはその後変わりうるチームに依存するためであり、
+       * 受け入れた後はコミット済みのエンベロープをそのまま使って処理を続ける。
        */
       readonly sentPrompt?: string;
     },
@@ -1321,6 +1589,10 @@ export class HostedChildAgentSession {
   /**
    * Revision 1 of a `workflow` launch (#13803 K1): same discipline as
    * {@link admit}, with the workflow envelope and the pin opening the chain.
+   *
+   * 日本語
+   * `workflow` 起動のリビジョン 1（#13803 K1）: {@link admit} と同じ規律で、ワークフロー用
+   * エンベロープとピンがチェーンの起点になる。ワークフローの workspaceMode は常に 'shared'。
    */
   async admitWorkflow(params: WorkflowLaunchParams): Promise<{
     readonly inputRef: ManagedSessionDurableRef;
@@ -1354,7 +1626,10 @@ export class HostedChildAgentSession {
   /** A restated launch names the same record. The shared launch path of
    * both kinds — publish, commit, replay by matching evidence (byte
    * identity, or the sent-instruction reading a restated child launch
-   * tolerates): anything else conflicts, never a second chain. */
+   * tolerates): anything else conflicts, never a second chain.
+   * （言い直された起動は同じレコードを指す。両種別に共通の起動経路 — 保存、コミット、
+   * 証拠の一致によるリプレイ（バイト列の同一性、または言い直された子の起動が許容する
+   * 「送られた指示」としての読み方）。それ以外は競合とし、2 本目のチェーンは決して作らない。） */
   private async admitLaunch(
     params: {
       readonly childRunId: string;
@@ -1370,7 +1645,11 @@ export class HostedChildAgentSession {
       /** Encoded only where a fresh launch publishes them (or the default
        * matcher compares them): a replay restating a launch whose encoding
        * would now pass the envelope bound still names its committed record
-       * (#13858 R3-4). */
+       * (#13858 R3-4).
+       * （新規起動で保存するとき（または既定の照合関数が比較するとき）だけエンコードする。
+       * 現在のエンコードではエンベロープ上限を超えるような起動の言い直しでも、
+       * コミット済みのレコードを指し示せるようにするため（#13858 R3-4）。）
+       * 【補足】そのため bytes は値ではなく遅延評価の関数（() => Buffer）になっている。 */
       readonly bytes: () => Buffer;
       readonly build: (inputRef: ManagedSessionDurableRef) => ChildSessionRun;
       readonly matches?: (committedBytes: Buffer) => boolean;
@@ -1418,6 +1697,10 @@ export class HostedChildAgentSession {
    * The control plane admitted the idempotent creation. Step-aware against
    * relays that restate finished work: an identical restatement is a no-op,
    * anything else conflicts instead of rewriting history.
+   *
+   * 日本語
+   * コントロールプレーンが冪等な作成を受け付けた。完了済みの作業を言い直すリレーに対して
+   * ステップを意識して振る舞う: 同一の言い直しは no-op、それ以外は履歴を書き換えずに競合とする。
    */
   dispatchStarted(
     childRunId: string,
@@ -1445,7 +1728,7 @@ export class HostedChildAgentSession {
     });
   }
 
-  /** The child Session's Harness is confirmed live, once and identically. */
+  /** The child Session's Harness is confirmed live, once and identically. （子 Session のハーネスが稼働中であることを、一度だけ・同一内容で確認した） */
   attach(childRunId: string, childSessionId: string): Promise<void> {
     return this.revise(childRunId, (previous) => {
       if (previous.childSessionId !== null) {
@@ -1462,6 +1745,13 @@ export class HostedChildAgentSession {
    * `commitChildResult`: the unique logical terminal result. The parent's
    * copies are published before the settling revision may name them; a
    * result beyond the copy bound is refused here, before any commit.
+   *
+   * 日本語
+   * `commitChildResult`: 論理的に一意な終端結果。親側のコピーは、確定リビジョンがそれを
+   * 名指しする前に保存される。コピー上限を超える結果は、コミット前にここで拒否される。
+   *
+   * 【補足】戻り値は保存した結果（resultRef）の参照。リプレイ時は保存済みの結果・受領証と
+   * バイト単位で一致すれば既存の参照を返し、異なれば競合エラーにする。
    */
   async settleCompleted(
     childRunId: string,
@@ -1469,7 +1759,9 @@ export class HostedChildAgentSession {
       readonly result: Buffer;
       readonly receipt: Buffer;
       /** The parent's messages to this run the caller saw before choosing
-       * the result; a later one holds the settlement (H4d-b). */
+       * the result; a later one holds the settlement (H4d-b).
+       * （呼び出し側が結果を選ぶ前に把握していた、この実行への親からのメッセージ数。
+       * それより後のメッセージがあれば確定は保留される（H4d-b）。） */
       readonly messageCount?: number;
     },
   ): Promise<ManagedSessionDurableRef> {
@@ -1484,6 +1776,13 @@ export class HostedChildAgentSession {
     // terminal revision the successor rule must refuse. The read, guard,
     // publications and the commit all queue into the one writes chain,
     // so a racing settle can never scan a half-committed chain.
+    // （確定リビジョンのコミット後に応答が失われても、保存済みのコピーは読める状態で残る:
+    // リプレイはバイトの同一性を確認したうえでそれらを再利用し、新しいリソースや、後続規則が
+    // 拒否せざるを得ない終端リビジョンを作らない。読み取り・ガード・保存・コミットはすべて
+    // 1 本の書き込みチェーンに並ぶので、競合する確定処理が半端にコミットされたチェーンを
+    // 走査することはない。）
+    // 【補足】inWrites ではなく this.writes を直接使うのは、戻り値（resultRef）を返しつつ
+    // チェーン側では成功・失敗のどちらでも undefined に変換して後続を止めないため。
     const write = this.writes.then(async () => {
       const existing = this.store.authority.extensionRecord(
         'child_run',
@@ -1545,7 +1844,7 @@ export class HostedChildAgentSession {
     return write;
   }
 
-  /** A proven failure; a pre-creation failure lands on not_started_proven. */
+  /** A proven failure; a pre-creation failure lands on not_started_proven. （証明された失敗。作成前の失敗は not_started_proven に着地する） */
   settleFailed(
     childRunId: string,
     params: {
@@ -1557,7 +1856,9 @@ export class HostedChildAgentSession {
       readonly started: boolean;
       readonly childSessionId?: string;
       /** Present when the caller chose the failure from the child's newest
-       * turn; a give-up never waits on a message. */
+       * turn; a give-up never waits on a message.
+       * （呼び出し側が子の最新 Turn から失敗と判断した場合にのみ指定する。
+       * 諦め（give-up）による失敗はメッセージを待たない。） */
       readonly messageCount?: number;
     },
   ): Promise<void> {
@@ -1579,6 +1880,13 @@ export class HostedChildAgentSession {
    * settles blocked — never re-executed, never failed as if observed. A
    * background (sent) child owes its parent the blocked line — it never
    * produces a result, so the notification rides this commit.
+   *
+   * 日本語
+   * #14387: この子を実行していたハーネスの世代が失われ、プロセス内実行の結果は確認できない
+   * ままになった（ワークフローの node:vm 上の作業は、新しい世代に痕跡を残さない）。
+   * レコードは blocked として確定する — 再実行もせず、観測したかのように失敗扱いにもしない。
+   * バックグラウンド（sent）の子は親に blocked の行を伝える義務がある — 結果を出すことは
+   * ないので、通知はこのコミットに同乗させる。
    */
   settleRecoveryBlocked(
     childRunId: string,
@@ -1600,6 +1908,8 @@ export class HostedChildAgentSession {
       if (isDeepStrictEqual(previous, next)) return;
       // The line renders the blocked revision this commit lands, never
       // the running one it replaces (#14165 FG10d).
+      // （通知の行は、置き換えられる実行中のリビジョンではなく、このコミットで記録される
+      // blocked リビジョンを描画する（#14165 FG10d）。）
       const notification =
         previous.completion === 'sent' &&
         !(await this.cancelledLaunch(previous))
@@ -1622,7 +1932,10 @@ export class HostedChildAgentSession {
     });
   }
 
-  /** The blocked line for a background child, which never has a result. */
+  /** The blocked line for a background child, which never has a result. （結果を持たないバックグラウンド子のための blocked 通知） */
+  // 【補足】ManagedSessionInputRequest は「親セッションへのモデル入力」として権威ストアに
+  // 書き込まれ、親を起床（wakeReason: 'input'）させて新しい Turn でこの通知を読ませる。
+  // inputId/turnId に `:blocked:notify` を付けるので、cancelledNotification() で識別できる。
   private async buildBlockedNotification(
     childRunId: string,
     child: ChildSessionRun,
@@ -1657,7 +1970,7 @@ export class HostedChildAgentSession {
     };
   }
 
-  /** A stop was requested of the owner; set once, never cleared. */
+  /** A stop was requested of the owner; set once, never cleared. （所有者に停止が要求された。一度設定したら解除しない） */
   requestStop(
     childRunId: string,
     /**
@@ -1665,6 +1978,11 @@ export class HostedChildAgentSession {
      * stop, so an interrupted turn's recovery tells "my caller committed
      * it" from someone else's. The default keeps the revision-shaped id
      * the user-facing cancel paths use.
+     *
+     * 日本語
+     * H4e-b3 b3a: この停止を要求したツール呼び出しを識別する証拠。中断された Turn の復旧時に、
+     * 「自分の呼び出しがコミットした」のか他者によるものかを区別できるようにする。
+     * 既定値では、ユーザー向けキャンセル経路が使うリビジョン形式の ID のままとなる。
      */
     evidence?: { readonly operation: string; readonly commandId: string },
   ): Promise<void> {
@@ -1675,7 +1993,7 @@ export class HostedChildAgentSession {
     );
   }
 
-  /** `cancelChildRun`/`closeChildScope`: the request was honored. */
+  /** `cancelChildRun`/`closeChildScope`: the request was honored. （`cancelChildRun`/`closeChildScope`: 要求が実行された） */
   settleCancelled(
     childRunId: string,
     params: { readonly started: boolean; readonly childSessionId?: string },
@@ -1690,6 +2008,12 @@ export class HostedChildAgentSession {
    * transaction carries the notification input and the wake the authority
    * generates for it; on the tool arm the acceptance commits alone, and the
    * tool result folds the accepted delivery step into its own commit.
+   *
+   * 日本語
+   * `acceptChildResult`: 受理の受領証。sent 側（バックグラウンド完了）では、同じ
+   * トランザクションが通知入力と、権威がそのために生成する起床（wake）を運ぶ。
+   * tool 側（フォアグラウンド待機）では受理だけを単独でコミットし、ツール結果が
+   * 受理済みの配信ステップを自身のコミットに取り込む。
    */
   async accept(
     childRunId: string,
@@ -1698,6 +2022,8 @@ export class HostedChildAgentSession {
     // One serialization for all of: the replay check, both notification
     // resources, and the acceptance commit — a re-driven acceptance mints
     // nothing twice.
+    // （リプレイ確認、2 つの通知リソース、受理コミットのすべてを 1 回の直列化で行う —
+    // 再実行された受理が何かを二度作ることはない。）
     return this.inWrites(async () => {
       const child = this.mustRecord(childRunId);
       const acceptance = childAcceptanceBody(child, {
@@ -1744,6 +2070,13 @@ export class HostedChildAgentSession {
    * The relay's independent step: the run's delivery reaches accepted. A
    * wake-turn consumption can outrun this commit: accepted or consumed is
    * already past, so it restates nothing, and anything else conflicts.
+   *
+   * 日本語
+   * リレーの独立したステップ: 実行の配信状態が accepted に到達する。起床 Turn による消費が
+   * このコミットより先に進むことがある: accepted または consumed ならすでに通過済みなので
+   * 何も書き直さず、それ以外の状態からは競合とする。
+   *
+   * 【補足】配信状態（delivery.state）の遷移: accepting → accepted → consumed。
    */
   markAccepted(childRunId: string): Promise<void> {
     return this.revise(childRunId, (previous) => {
@@ -1765,6 +2098,13 @@ export class HostedChildAgentSession {
    * revision — a wake turn can outrun the relay's accepted commit, so an
    * accepting run takes accepted and consumed as two commits here, and the
    * relay's later accepted is a no-op by the check above it.
+   *
+   * 日本語
+   * 消費する Turn が確定した: まず受理レコードの配信状態を進め、その後に実行側のステップを
+   * 順に進める（逆方向のチェックは、実行側のステップを受理チェーンの状態で制限するもので、
+   * その逆ではない）。各ステップは個別のリビジョンになる — 起床 Turn はリレーの accepted
+   * コミットより先に進むことがあるので、accepting 状態の実行はここで accepted と consumed を
+   * 2 回のコミットとして受け取り、後から来るリレーの accepted は上記のチェックにより no-op になる。
    */
   async markConsumed(childRunId: string): Promise<void> {
     const acceptance = this.acceptance(childRunId);
@@ -1801,6 +2141,11 @@ export class HostedChildAgentSession {
     }
   }
 
+  // 【補足】バックグラウンド子の完了通知（親へのモデル入力）を組み立てる。
+  // 1. この子が提出し承認待ち（waiting）のチームプランがあれば、その本文を添える
+  // 2. worktree 子ならマージ結果の文を添える
+  // 3. チームメンバーならメンバー名を添える
+  // 4. childResultNotificationText で <task-notification> 文を作り、managed-input として保存
   private async buildResultNotification(
     childRunId: string,
     child: ChildSessionRun,
@@ -1841,6 +2186,8 @@ export class HostedChildAgentSession {
           };
     // #13753 I2: a worktree child's receipt reports its merge, which the
     // waiting turn must see beside the result.
+    // （#13753 I2: worktree 子の受領証はマージ結果を報告しており、待機中の Turn は結果と
+    // 併せてそれを見なければならない。）
     const workspace =
       child.workspaceMode === 'worktree' && child.terminalReceiptRef !== null
         ? childWorkspaceOutcomeText(
@@ -1854,6 +2201,7 @@ export class HostedChildAgentSession {
       turnId: inputId,
       // The source names the record kind that produced the result; the
       // wake and consumption predicates admit both (#13803 K2).
+      // （source は結果を生んだレコードの種別を示す。起床と消費の判定はどちらの種別も受け付ける（#13803 K2）。）
       source: child.kind,
       contentRef: await this.store.resources.publish(
         'managed-input',
@@ -1870,6 +2218,9 @@ export class HostedChildAgentSession {
               // accepted after its team was deleted still names its member.
               // H4e-b2 decision 6: a continuation is labeled through its
               // chain root while that root is on the open team's roster.
+              // （実行は参加した名簿のラベルを保持するので、チーム削除後に受理された結果でも
+              // メンバー名を示す。H4e-b2 決定 6: 継続には、そのチェーンの起点が開いている
+              // チームの名簿にある間、起点経由でラベルが付く。）
               teammate:
                 hostedTeamMembership(
                   this.store.authority.extensionRecordsInDomain('team_state'),
@@ -1903,6 +2254,12 @@ export class HostedChildAgentSession {
    * the run still owes its handover and none opened after the caller read
    * them: messages are never deleted, so a count above what the caller saw
    * is a message its choice of result could not have accounted for.
+   *
+   * 日本語
+   * 確定が子の最新 Turn に基づいて成立するのは、この実行へのメッセージで引き渡し未了のものが
+   * 無く、かつ呼び出し側が読んだ後に開かれたものも無い場合に限る: メッセージは削除されないので、
+   * 呼び出し側が見た数を超えていれば、それは結果の選択時に考慮できなかったメッセージである。
+   * 【補足】条件を満たさなければ ChildMessagesPendingError を投げ、リレーに再監視させる。
    */
   private assertSettlementSawEveryMessage(
     childRunId: string,
@@ -1926,7 +2283,11 @@ export class HostedChildAgentSession {
   }
 
   /** One queued chain: the replay check, the body and resource work, and
-   * the commit, so a re-driven verb mints nothing twice. */
+   * the commit, so a re-driven verb mints nothing twice.
+   * （1 つのキューに並んだ処理: リプレイ確認、本体とリソース操作、コミットを一続きにし、
+   * 再実行された操作が何も二度作らないようにする。）
+   * 【補足】body の結果（成功/失敗）は呼び出し元へそのまま返し、チェーン側では
+   * 成功・失敗のどちらも undefined に変換して後続の書き込みを止めない。 */
   private async inWrites<T>(body: () => Promise<T>): Promise<T> {
     const run = this.writes.then(body);
     this.writes = run.then(
@@ -1936,6 +2297,9 @@ export class HostedChildAgentSession {
     return run;
   }
 
+  // 【補足】既存 child_run レコードを 1 リビジョン進める共通ヘルパー。step で次の状態を計算し、
+  // 変化が無ければ何もしない。commandId は既定で `<childRunId>:<次リビジョン>`、
+  // evidence が渡されればその operation/commandId を使う（requestStop の呼び出し元識別用）。
   private revise(
     childRunId: string,
     step: (previous: ChildSessionRun) => ChildSessionRun,
@@ -2010,6 +2374,8 @@ export class HostedChildAgentSession {
   ): Promise<void> {
     const write = this.writes.then(async () => {
       const existing = this.store.authority.extensionRecord(domain, recordId);
+      // 【補足】新規起動（startChildRun）は、起動元プロンプトがキャンセル済み、または
+      // 起動が無効化されている場合は拒否する（既存レコードのリプレイは対象外）。
       if (
         operation === 'startChildRun' &&
         existing === undefined &&

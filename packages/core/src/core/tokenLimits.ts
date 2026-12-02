@@ -703,7 +703,6 @@ export function knownTokenLimit(
  * token limits. After initialization, code should use contentGeneratorConfig.contextWindowSize
  * or contentGeneratorConfig.maxOutputTokens directly.
  *
- *
  * 日本語
  * 指定された種類に応じて、モデル名に対するトークン上限を返す。
  *

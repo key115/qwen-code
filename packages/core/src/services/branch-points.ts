@@ -17,8 +17,8 @@ import { isInternalCodeModeToolResult } from '../utils/transcript-records.js';
 //    resolveCompletedTurnBranchCandidateFromRecords() で判定し、条件を満たせば subtype='branch_checkpoint' の
 //    system レコード（payload: 開始位置とアシスタントレコードの uuid）を追記する。未完了のツール呼び出しは
 //    collectPendingBranchToolCalls / updatePendingBranchToolCalls で逐次追跡する。
-// 2. 読み取り側: packages/core/src/services/sessionService.ts（フォーク時の検証）、session-transcript-reader.ts、
-//    ACP の Session.ts などが resolveBranchPoints() でチェックポイントを再検証し、有効な分岐点だけを採用する。
+// 2. 読み取り側: packages/core/src/services/sessionService.ts（フォーク時の検証）や session-transcript-reader.ts が
+//    resolveBranchPoints() でチェックポイントを再検証し、有効な分岐点だけを採用する。
 //    ファイルの改ざん・破損・クラッシュ後の不整合があっても、記録時と同じ規則で再計算して一致したものだけを信用する。
 
 // 【補足】Pick<T, K> は T から K のプロパティだけを取り出した型を作るユーティリティ型。判定に必要な項目だけに依存させている。

@@ -49,7 +49,6 @@ export interface BridgeToolResultImagesParams {
 
 // 【補足】functionResponse.parts（ツール結果に入れ子になったマルチモーダル Part）を取り出す。
 // 配列でなければ undefined（＝入れ子の Part を持たないツール結果）。
-
 function getNestedParts(part: Part): Part[] | undefined {
   const parts = part.functionResponse?.parts;
   return Array.isArray(parts) ? (parts as Part[]) : undefined;

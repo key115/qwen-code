@@ -859,7 +859,7 @@ async function hooksMayRunPrCode(
  * 一覧に出していること。`status` が読む状態ファイルはラウンドのコードの手が届く場所にあるので、確認済みの監視が
  * 許す範囲を「狭める」方向にしか使わない。
  * 【補足】戻り値は `{ watch }`（許可）か `{ refused: 理由 }`（拒否）。in-place 監視（ユーザー自身のチェックアウトで
- * 修復する）は常に確認付き（attended）なので拒否する。grant() と、許可後に定期的に再確認する check コールバックから呼ばれる。
+ * 修復する）は常に確認付き（attended）なので拒否する。grant() と、修復エージェント起動時に再確認する check コールバック（autofix-pr-grants.ts 経由）から呼ばれる。
  */
 export async function checkUnattendedWatch(
   config: Config,

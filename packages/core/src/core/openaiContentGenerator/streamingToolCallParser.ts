@@ -162,8 +162,8 @@ export class StreamingToolCallParser {
         error: new Error(`Invalid tool call index: ${index}`),
       };
     }
-    // 【補足】id も名前も署名も無く、引数も空白だけのチャンク。文字列の途中（引数中の空白は意味がある）
-    // でなければ何もせずに返す。
+    // 【補足】id も名前も署名も無く、引数も空白だけのチャンク。このインデックスにまだバッファが無いか、
+    // JSON の外側（depth 0 かつ文字列外）にいるなら何もせずに返す。JSON の途中なら空白も引数の一部として下で連結する。
     if (!id && !validName && !chunk.trim() && thoughtSignature === undefined) {
       const depth = this.depths.get(index) ?? 0;
       const inString = this.inStrings.get(index) ?? false;
@@ -217,8 +217,9 @@ export class StreamingToolCallParser {
         // Check if the requested index is already occupied by a different complete tool call
         // 新しいツール呼び出し ID。
         // 要求されたインデックスが、別の完了済みツール呼び出しで既に占有されていないか確認する。
-        // 【補足】占有されていて既存側が完了済みなら、空いている最小のインデックスへ逃がす。
-        // 既存側が未完了なのに別 id が来た場合は、同一性の矛盾としてフラグを立てる。
+        // 【補足】既存スロットが別の id を持ち、かつ完了済みなら、空いている最小のインデックスへ逃がす
+        // （既存側に名前が無ければ同一性の矛盾フラグも立てる）。既存側が未完了なのに別 id が来た場合は、
+        // 付け替えずに同一性の矛盾としてフラグを立てる。
         if (this.buffers.has(index)) {
           const existingBuffer = this.buffers.get(index)!;
           const existingDepth = this.depths.get(index)!;
@@ -356,7 +357,8 @@ export class StreamingToolCallParser {
 
     // Update metadata
     // メタデータを更新する
-    // 【補足】同じ id のまま名前が変わった場合は同一性の矛盾としてフラグを立て、元の名前を保持する。
+    // 【補足】id が変わっていない（同じ id、または id 無しの継続チャンク）のに既存の名前と異なる名前が
+    // 届いた場合は、同一性の矛盾としてフラグを立て、元の名前を保持する。
     const identityChanged = Boolean(id && meta.id && meta.id !== id);
     if (id) meta.id = id;
     if (validName) {

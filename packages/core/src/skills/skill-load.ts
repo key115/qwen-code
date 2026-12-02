@@ -71,7 +71,7 @@ export async function loadSkillsFromDir(
       // 日本語
       // ディレクトリと、ディレクトリを指すシンボリックリンクを処理する。
       // 普通のファイルは黙って飛ばす（各スキルはディレクトリでなければならない）。
-      // 【注意: 実装との差異】「黙って」とあるが、実装は debugLogger.warn でログを出している（ユーザーへの表示はない）。
+      // 【補足】「黙って」は onError に通知せずユーザーにも表示しないという意味で、debugLogger.warn でデバッグログには残る。
       const isDirectory = entry.isDirectory();
       const isSymlink = entry.isSymbolicLink();
 
@@ -442,6 +442,8 @@ export function parsePriorityField(
  * 拡張機能が提供するスキル（フロントマターパーサーと validateConfig を通らない）が、`NaN` や数値以外の
  * 値で並び順を壊すのを防ぐ。そうした値は `(a ?? 0) - (b ?? 0)` ではそのまま `NaN` として伝播してしまう。
  * 【補足】ソート比較関数が NaN を返すと Array.prototype.sort の結果が不定になるため、0 に倒している。
+ * 実際の呼び出し箇所は packages/cli/src/ui/commands/skillsCommand.ts（`/skills` 表示）で、
+ * SkillManager.listSkills() の結果を優先度順に並べ替える比較関数の中で使われる。
  */
 export function normalizeSkillPriority(priority: unknown): number {
   return typeof priority === 'number' && Number.isFinite(priority)

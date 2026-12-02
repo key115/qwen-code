@@ -19,6 +19,16 @@ import type { PathMutexRegistry } from '../fs/path-mutex-registry.js';
 import type { WorkspaceGenerationGuard } from '../workspace-registry.js';
 import { isWithinRoot } from '../../config/path-comparison.js';
 
+// 【補足】このファイルの役割: qwen serve でエージェントがファイルを読み書きする際に使う
+// 「ワークスペースファイルシステム（WorkspaceFileSystemFactory）」の生成と、その設定値の解決を担う。
+//   - parseNewFileModePolicy(): 新規作成ファイルのパーミッション方針を環境変数から読む
+//   - createDefaultFsAuditEmit(): 監査イベントの既定（何もしない＋警告ログ）送信関数
+//   - resolveBridgeFsFactory(): SSH ワークスペース / 注入済み / ローカル既定のどれを使うか決める
+//   - resolveBoundWorkspacesFromIdeEnv(): IDE から渡された複数ワークスペースルートの正規化
+// 呼び出し元: packages/cli/src/serve/run-qwen-serve.ts（serverModule 経由で各ランタイム生成時）、
+// packages/cli/src/serve/server.ts の createServeApp()（既定のブリッジ配線）。
+
+// 【補足】IDE 連携（VS Code 拡張など）が、開いているワークスペースのルート群を渡す環境変数。
 const IDE_WORKSPACE_PATH_ENV_VAR = 'QWEN_CODE_IDE_WORKSPACE_PATH';
 const NEW_FILE_MODE_ENV_VAR = 'QWEN_SERVE_NEW_FILE_MODE';
 
@@ -39,6 +49,21 @@ const NEW_FILE_MODE_ENV_VAR = 'QWEN_SERVE_NEW_FILE_MODE';
  * `'owner'` — a typo in a security-relevant knob must never silently
  * widen file visibility. Mode preservation for existing files is
  * unaffected by either policy.
+ *
+ * 日本語
+ * 環境変数 `QWEN_SERVE_NEW_FILE_MODE` を、ワークスペースファイルシステムの
+ * 新規ファイルモード方針に変換する。
+ *
+ * 受け付ける値（大文字小文字を区別せず、前後の空白は無視）:
+ *   - 未設定 / 空 / `owner` / `0600` → `'owner'` — デーモンの umask に関係なく、新規ファイルを
+ *     所有者のみ読み書き可能な `0600` で作る（既定値。従来からのフェイルクローズドな姿勢を維持）。
+ *   - `system` → `'system'` — 標準的な POSIX の `0o666 & ~umask` に従う。エージェントが作る
+ *     ファイルも、マシン上の他のプロセスと同様にデーモンプロセスの umask
+ *     （例: systemd ユニットの `UMask=0002`）を尊重する。
+ *
+ * それ以外の値は stderr に警告を出して拒否し、`'owner'` にフォールバックする。
+ * セキュリティに関わる設定のタイプミスで、ファイルの可視範囲が黙って広がってはならないため。
+ * 既存ファイルのモード保持は、どちらの方針でも影響を受けない。
  */
 export function parseNewFileModePolicy(
   env: NodeJS.ProcessEnv = process.env,
@@ -62,6 +87,16 @@ export function parseNewFileModePolicy(
  * logs instead of disappearing. `runQwenServe` replaces this with a
  * real per-session emit, so legitimate production traffic never hits
  * the warning.
+ *
+ * 日本語
+ * 何もしない（no-op）ファイルシステム監査イベント送信関数を作る。ただし破棄したイベントが
+ * `WARN_EVERY` 件たまるごとに警告をログに出す。既定のファクトリーはこれを使うので、監査イベントが
+ * 黙って捨てられるような退行（regression）があっても運用ログに現れ、見過ごされない。
+ * `runQwenServe` はこれを実際のセッション単位の送信関数に置き換えるため、正当な本番トラフィックで
+ * この警告が出ることはない。
+ * 【補足】警告は 1 件目と 100 件ごとに出す（ログの洪水を避けるため）。droppedCount は
+ * クロージャ内の変数で、返した関数が呼ばれるたびに共有される（Java の匿名クラスが外側の
+ * 可変フィールドを持つのに近い）。
  */
 export function createDefaultFsAuditEmit(): (event: BridgeEvent) => void {
   const WARN_EVERY = 100;
@@ -96,6 +131,22 @@ export function createDefaultFsAuditEmit(): (event: BridgeEvent) => void {
  * sites have different correct defaults:
  *   - `runQwenServe` defaults to `trusted: true`
  *   - `createServeApp` defaults to `trusted: false` (test-safe)
+ *
+ * 日本語
+ * `runQwenServe` と `createServeApp` の既定ブリッジ配線の両方で使う、共通の
+ * `WorkspaceFileSystemFactory` 構築処理。「注入されたファクトリーがあればそれを使い、
+ * なければ指定の信頼（trust）と監査送信の設定で作る」というロジックを一箇所にまとめる。
+ *
+ * 信頼（trust）は意図的に**必須**パラメータにしている — 2 つの呼び出し元で正しい既定値が異なるため:
+ *   - `runQwenServe` の既定は `trusted: true`
+ *   - `createServeApp` の既定は `trusted: false`（テストで安全な側）
+ *
+ * 【補足】判定順:
+ *   1. 先頭ワークスペースが SSH ワークスペースとして登録済み（readSshWorkspace）なら SSH 用
+ *      ファクトリーを作る。SSH は独立した FS 境界が必要なので、複数ワークスペースや注入
+ *      ファクトリーとの併用はエラーにする。
+ *   2. 注入ファクトリーがあればそれを返す（テストや外部からの差し替え用）。
+ *   3. それ以外はローカル FS 用の既定ファクトリーを作る。
  */
 export function resolveBridgeFsFactory(input: {
   boundWorkspaces: readonly string[];
@@ -104,10 +155,14 @@ export function resolveBridgeFsFactory(input: {
   emit?: (event: BridgeEvent) => void;
   customIgnoreFiles?: string[];
   pathLocks?: PathMutexRegistry;
+  // 【補足】`Pick<T, 'k'>` は型 T からプロパティ k だけを抜き出したユーティリティ型。
+  // ここでは assertOpen() さえあればよい、という最小限の依存を表す（Java ならインターフェース分離）。
   generationGuard?: Pick<WorkspaceGenerationGuard, 'assertOpen'>;
   /**
    * New-file mode policy for the default factory. Undefined reads
    * `QWEN_SERVE_NEW_FILE_MODE` (default `'owner'` = `0600`).
+   * （既定ファクトリー用の新規ファイルモード方針。未指定なら `QWEN_SERVE_NEW_FILE_MODE` を読む
+   * （既定は `'owner'` = `0600`）。）
    */
   newFileMode?: NewFileModePolicy;
 }): WorkspaceFileSystemFactory {
@@ -140,6 +195,15 @@ export function resolveBridgeFsFactory(input: {
   });
 }
 
+// 【補足】サーバーが扱うワークスペースルート一覧（boundWorkspaces）を決める。先頭が常にプライマリ。
+// 手順:
+//   1. プライマリを正規化（canonicalizeWorkspace: 実パス化など）。失敗したらプライマリのみ
+//   2. IDE 環境変数のパス群を正規化し、重複を除く（失敗したものはスキップ）
+//   3. IDE のパスが 1 つもプライマリと重ならない（親子関係にない）なら、古い（stale）IDE 情報と
+//      みなして無視し、プライマリのみを返す
+//   4. includeWorkspace フィルターがあれば適用
+//   5. dropNestedWorkspacesPreservingPrimary() で入れ子のルートを取り除く
+// 呼び出し元: packages/cli/src/serve/run-qwen-serve.ts。
 export function resolveBoundWorkspacesFromIdeEnv(
   primaryWorkspace: string,
   ideWorkspacePath = process.env[IDE_WORKSPACE_PATH_ENV_VAR],
@@ -187,6 +251,10 @@ export function resolveBoundWorkspacesFromIdeEnv(
   return dropNestedWorkspacesPreservingPrimary(filteredWorkspaces);
 }
 
+// 【補足】IDE 環境変数の値をパスの配列にする。2 形式に対応:
+//   - JSON 文字列配列（`[` で始まる場合）: 例 `["/a","/b"]`
+//   - 旧形式: OS のパス区切り文字（POSIX は `:`、Windows は `;`）で連結した文字列
+// どちらも空文字と相対パスは除外する。JSON として不正なら旧形式でパースし直す。
 function parseIdeWorkspacePathEnv(value: string | undefined): string[] {
   if (value === undefined || value.length === 0) return [];
   if (value.trimStart().startsWith('[')) {
@@ -203,6 +271,7 @@ function parseIdeWorkspacePathEnv(value: string | undefined): string[] {
       throw new Error('IDE workspace path JSON must be a string array');
     } catch {
       // Fall through to the legacy delimiter parser below.
+      // 下の旧形式（区切り文字）パーサーにフォールスルーする。
     }
   }
   return value
@@ -210,6 +279,12 @@ function parseIdeWorkspacePathEnv(value: string | undefined): string[] {
     .filter((workspace) => workspace.length > 0 && path.isAbsolute(workspace));
 }
 
+// 【補足】入れ子のワークスペースルートを除去する（親フォルダーが子を既にカバーしているため）。
+//   1. 先頭（プライマリ）は必ず残す。他のルートのうちプライマリと同一・親・子の関係にあるものは除く
+//   2. 残りの非プライマリ同士で、他のルートの配下にあるものを除く
+// 例: プライマリ /w/app、候補 /w、/x、/x/sub → 結果 [/w/app, /x]
+// 【補足】isWithinRoot(child, parent) は child が parent 配下（同一含む）かを判定する
+// （packages/cli/src/config/path-comparison.ts）。
 function dropNestedWorkspacesPreservingPrimary(
   workspaces: readonly string[],
 ): string[] {

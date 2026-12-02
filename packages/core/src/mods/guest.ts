@@ -4,6 +4,14 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: Mod（拡張機能）を実行するサンドボックス（QuickJS という軽量
+// JavaScript エンジン）の「中」で動かすゲスト側ランタイムのソースコードを、文字列として定義する。
+// packages/core/src/mods/mod-worker.ts が `vm.evalCode(MOD_GUEST_FACTORY, 'mod-host.js')` で
+// この文字列を評価してファクトリ関数を得て、bridge / status / identity / drawnOn を渡して呼び出す。
+// 【補足】重要: MOD_GUEST_FACTORY はテンプレートリテラル（String.raw`...`）であり、その中の
+// `//` コメントも含めて全体が「文字列の値」である。中にコメントを追加すると実行されるコードが
+// 変わるため、日本語の説明はすべてこのテンプレートリテラルの外（上）に書いている。
+// `${...}` の部分だけはホスト側（Node.js）で評価され、イベント名一覧などの定数が JSON として埋め込まれる。
 import { CLAUDE_CODE_EVENTS } from './claude-events.js';
 import {
   DESKTOP_ELEMENTS,
@@ -14,6 +22,64 @@ import {
 import { MOD_MAX_DEPTH } from './types.js';
 
 // Executed only inside QuickJS. The factory's handles stay private to the host.
+//
+// 日本語
+// QuickJS の中でのみ実行される。ファクトリが受け取るハンドルはホスト側に対して非公開のまま保たれる。
+//
+// 【補足】ファクトリの引数（ホスト = mod-worker.ts から渡される関数・値）:
+// - bridge(id, kind, json, token?): ゲスト → ホストへの API 呼び出し（Promise を返す）
+// - status(id, kind, value?): ホストへ同期的に状態を問い合わせる／通知する（中断状態・残り時間など）
+// - identity: プラグイン名とルートの JSON 文字列
+// - drawnOn: 描画先のサーフェス（'desktop' ならデスクトップ用の要素表も用意する）
+// 【補足】戻り値のオブジェクトのメソッド（ホストから呼ばれる）:
+// - load(register, options): Mod の register(on, options) を呼んでフックを登録させ、
+//   登録されたイベント名と描画サイトの一覧を JSON で返す
+// - run(json): 1 つのイベントを、一致するフックの連鎖（ミドルウェア風に next(e) で次へ渡す）で処理する
+// - recover(json): フックの連鎖でエラーが起きた後、.catch() で登録されたハンドラーで回復を試みる
+// - abort(id) / finish(id): イベント処理の中断通知と後始末
+//
+// 【補足】テンプレート内の英語コメントの訳（文字列の中なので、ここにまとめて記載）:
+// - "Stops before nesting deep enough to exhaust the host's native stack. ..." →
+//   ホストのネイティブスタックを使い果たすほど深くネストする前に停止する。Map のメソッドを
+//   ここで保持しておくので、Mod がそれらを書き換えてもこのチェックを無効化できない。
+// - "Elements are frozen plain data, built as Claude Code's constructors and its JSX factory
+//   build them; the host draws them." → 要素は凍結（freeze）された単なるデータで、Claude Code の
+//   コンストラクタと JSX ファクトリが作るのと同じ形で作られる。描画するのはホスト側である。
+// - "A component, as in Claude Code, gets its children flattened, always an array." →
+//   コンポーネントは Claude Code と同様に、平坦化された children を常に配列として受け取る。
+// - "The element tables, read by the event's surface: the terminal's, and the desktop's on a host
+//   that draws there." → 要素表。イベントのサーフェスに応じて読まれる。ターミナル用と、
+//   デスクトップに描画するホストではデスクトップ用。
+// - "A known event Qwen does not run yet registers without ever matching." →
+//   Qwen がまだ実行しない既知のイベントは、登録はできるが一度も一致しない。
+// - "The signal stays here: aborting it rejects the wait at once." →
+//   シグナルはゲスト側に留まる。中断すると待機は即座に reject される。
+// - "The signal stays here, as a sleep's does; aborting it cuts the call, which then resolves
+//   aborted. No hook reads it." → sleep と同様にシグナルはゲスト側に留まる。中断すると呼び出しが
+//   打ち切られ、aborted として解決される。どのフックもこのシグナルを読まない。
+// - "A read of one key is the read of the object, projected." →
+//   1 つのキーの読み取りは、オブジェクト全体を読んでからそのキーを取り出すことと同じ。
+// - "A row left without a destination is a first-party row." →
+//   送信先が指定されていない行はファーストパーティ（自社向け）の行として扱う。
+// - "Async, so an input too large for the bridge rejects like a wrong shape." →
+//   async にしているので、ブリッジに対して大きすぎる入力も、形が不正な入力と同じく reject になる。
+// - "Async, so a value that is no JSON (a cycle) rejects as a wrong shape does." →
+//   async にしているので、JSON にできない値（循環参照）も、形が不正な場合と同じく reject になる。
+// - "A read of the table, not a dispatch." → 要素表の読み取りであり、ホストへのディスパッチではない。
+// - "Data, not methods: it stays the frozen plain object JSON and await expect." →
+//   メソッドではなくデータ。JSON や await が想定する、凍結された単なるオブジェクトのまま保つ。
+// - "A render hook names the sites its matcher's component allows, so the host raises a site only
+//   where some hook may hear it." → 描画フックは、マッチャーの component が許す描画サイトを申告する。
+//   これによりホストは、いずれかのフックが受け取りうるサイトでのみイベントを発生させる。
+// - "A caught late-drop error must not leave a stale plugin fallback." →
+//   捕捉された「遅れた drop」エラーが、古いプラグインのフォールバックを残してはならない。
+// - "What a hook answers after its next is not checked: only a drop counts." →
+//   フックが next の後に何を返すかは検査しない。drop だけが意味を持つ。
+//
+// 【補足】安全対策の要点: JSON.parse 等の組み込み関数を最初に退避して Mod による改ざんを防ぐ、
+// 受け渡す値はすべて freeze する、マッチャーの大きさ・深さ・危険な正規表現（ネストした量指定子による
+// ReDoS や g/y フラグ）を制限する、フックの登録数を 128 までに制限する、未対応 API へのアクセスは
+// Proxy で明示的なエラーにする、など。
 export const MOD_GUEST_FACTORY = String.raw`
 ((bridge, status, identity, drawnOn) => {
   const parse = JSON.parse.bind(JSON);

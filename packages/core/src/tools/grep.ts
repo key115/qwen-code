@@ -1021,7 +1021,7 @@ class GrepToolInvocation extends BaseToolInvocation<
       // --- Strategy 3: Pure JavaScript Fallback ---
       // （戦略 3: 純粋な JavaScript 実装によるフォールバック）
       // 【補足】外部コマンドに頼らないので最も遅いが、どの環境でも動く。git の一覧が取れれば
-      // allowedFiles で ignore 済みファイルに限定する。
+      // allowedFiles で ignore 設定を考慮した候補ファイルだけに限定する。
       debugLogger.debug(
         'GrepLogic: Falling back to JavaScript grep implementation.',
       );

@@ -18,12 +18,12 @@
  * どの層からでも利用できるよう依存を持たない（import が無い）ようにしている — `modelsConfig.ts` も
  * 含めてである。`modelsConfig.ts` は `contentGenerator.ts` を経由して `modelId.ts` と循環 import の関係に
  * あり、接頭辞をそちらから import すると初期化時にクラッシュしてしまう。
- *
- * 【補足】このファイルの役割: 実行時に登録されたモデル（RuntimeModelSnapshot）を識別する ID
- * `$runtime|<authType>|<modelId>` の組み立てと分解を行う。主な利用元: packages/core/src/models/modelsConfig.ts、
- * packages/core/src/models/model-preferences.ts、packages/core/src/utils/modelId.ts、
- * packages/core/src/services/chatRecordingService.ts。
  */
+
+// 【補足】このファイルの役割: 実行時に登録されたモデル（RuntimeModelSnapshot）を識別する ID
+// `$runtime|<authType>|<modelId>` の組み立てと分解を行う。主な利用元: packages/core/src/models/modelsConfig.ts、
+// packages/core/src/models/model-preferences.ts、packages/core/src/utils/modelId.ts、
+// packages/core/src/services/chatRecordingService.ts。
 
 /** Runtime model snapshot ID prefix; format `$runtime|${authType}|${modelId}`. （実行時モデルのスナップショット ID の接頭辞。形式は `$runtime|${authType}|${modelId}`） */
 export const RUNTIME_SNAPSHOT_PREFIX = '$runtime|';

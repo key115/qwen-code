@@ -23,8 +23,10 @@ export type { SandboxStatus };
 // 【補足】bwrap の状態ストリームを判定する。wire は改行区切りの JSON 行、exitCode はリレーが観測した bwrap の終了コード。
 // 判定の順序:
 // 1. 上限超過または改行で終わらない（途中で切れた）→ 不明。
-// 2. bwrap の stdio セットアップ失敗（終了コード 125）→ 未実行が確定（payloadExitObserved: false）。
-// 3. 'stdio-failed' 行がある → 不明（exit-code 記録があれば「実行対象は終了した」ことだけ付記）。
+// 2. 入力ブリッジ（qwen-landlock-run --relay-stdin）が stdin 中継の準備に失敗した行のみ ＋ 終了コード 125
+//    → bwrap を起動していないので未実行が確定（payloadExitObserved: false）。
+// 3. 入力ブリッジの中継失敗を表す 'stdio-failed' 行がある → 不明（exit-code 記録があれば「実行対象は終了した」ことだけ付記）。
+//    （これらの状態行は packages/core/vendor/landlock-run/src/stdio-relay.h が fd 3 に書き出す）
 // 4. ちょうど 2 行（child-pid 行と exit-code 行）で、exit-code がリレーの観測値と一致 → confirmed。
 // 5. それ以外 → 不明（exit-code 記録の有無を payloadExitObserved に付記）。
 export function parseBwrapStatus(

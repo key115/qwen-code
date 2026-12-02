@@ -165,7 +165,8 @@ export function formatRecordArtifactReminder(workspacePath: string): string {
 }
 
 // 【補足】書き込まれたファイルのパスを、ワークスペース基準の正規化パス（workspacePath）に変換する。
-// FileSystemService に textFileIo（独自のテキストファイル I/O 実装。管理ランタイム等で使われる【推測】）が
+// FileSystemService に textFileIo（独自のテキストファイル I/O 実装。例: packages/cli/src/serve/managed-csi-file-backend.ts の
+// ManagedCsiFileBackend が提供する）が
 // 無い場合のみ、ローカル fs の realpath でシンボリックリンクを解決する。worktree 上で動作している場合は worktree ルートも考慮し、
 // node_modules のような除外ディレクトリ配下ならスキップする。
 function resolveRecordedWorkspaceFile(

@@ -55,14 +55,33 @@ import {
 import { buildSessionHistoryFromConversation } from '@qwen-code/qwen-code-core/services/session-api-history.js';
 import type { HostedModelSelection } from './hosted-model-selection.js';
 
+// 【補足】このファイルの役割: Managed Session の会話履歴を、HTTP ルート経由の要求で
+// 「手動コンテキスト圧縮（/compress 相当）」するオーケストレーター HostedContextCompression を提供する。
+// 圧縮は history_maintenance レコードとして権威ストアに記録される永続的な操作で、
+// プロセスが途中で落ちても resume() で再開できる。
+// 大まかな流れ:
+// 1. admit(): 現時点の履歴を切り出し（historyCutSequence）、圧縮要求（履歴・指示・
+//    プロバイダー/ポリシーのピン）をリソースとして保存し、phase='admitted' でコミット
+// 2. execute(): 一時的な CLI Config を作り、core の ChatCompressionService で要約を生成。
+//    候補（candidate）を保存して phase='candidate' → 最終的に chat_compression システム
+//    レコードを作り、compaction（置換範囲）付きで phase='settled' をコミット
+// - 生成・呼び出し元: packages/cli/src/serve/hosted-harness-session/lifecycle-routes.ts
+//   （session.compression を遅延生成し、admit/status/resume を呼ぶ）
+// - 圧縮ロジック本体: packages/core/src/services/chatCompressionService.ts
+
 const debugLogger = createDebugLogger('HOSTED_CONTEXT_COMPRESSION');
 
+// 【補足】クライアントが送る圧縮要求。operationId は冪等キー、expectedCompactionRevision は
+// 楽観的排他のための「最後の圧縮イベントのシーケンス番号」、modelSelection は任意のモデル指定。
 export interface HostedCompressionIntent {
   operationId: string;
   expectedCompactionRevision: number;
   modelSelection?: HostedModelSelection;
 }
 
+// 【補足】admit 時に保存する圧縮要求の完全なスナップショット。再開時にこれを読み戻して
+// 同じ入力で圧縮をやり直せるようにする。providerPin/policyPin は「保存時と同じ
+// LLM プロバイダー設定・圧縮ポリシーか」を再開時に検証するためのダイジェスト。
 interface CompressionRequest extends HostedCompressionIntent {
   version: 1;
   historyCutSequence: number;
@@ -75,11 +94,15 @@ interface CompressionRequest extends HostedCompressionIntent {
   contextPrefixLength: number;
 }
 
+// 【補足】LLM が生成した圧縮後の履歴候補。保存しておけば、確定前にクラッシュしても
+// LLM を再度呼ばずに候補から確定処理を再開できる。
 interface PersistedCandidate extends ChatCompressionCandidate {
   promptIds: Array<string | null>;
   contextPrefixLength: number;
 }
 
+// 【補足】コンストラクター引数。busy は「Turn 実行中などで圧縮できない」判定、
+// hasPendingHooks は未処理フックの有無、fireHook は PreCompact/PostCompact フックの発火関数。
 interface CompressionOptions {
   session: ManagedSession;
   cwd: string;
@@ -94,9 +117,13 @@ interface CompressionOptions {
     fields: HookInput,
   ) => Promise<unknown>;
   /** A route-driven compaction is fresh context too: the loop resolver must
-   * re-deliver the full guidance on the next fire, not a dangling reminder. */
+   * re-deliver the full guidance on the next fire, not a dangling reminder.
+   * （ルート経由の圧縮も新しいコンテキストとして扱う。loop リゾルバーは次回の発火時に、
+   * 宙に浮いたリマインダーではなく完全なガイダンスを再配信しなければならない。） */
   onCompactionCommitted?: () => void;
 }
+
+// 【補足】HTTP 応答用の圧縮状態。status は内部の phase/run.state を 5 状態に丸めたもの。
 
 export interface HostedCompressionStatus {
   operationId: string;
@@ -110,6 +137,9 @@ function digest(value: unknown): string {
   return createHash('sha256').update(JSON.stringify(value)).digest('hex');
 }
 
+// 【補足】圧縮要求の受け付け拒否。code（例: session_context_busy,
+// compaction_revision_conflict, idempotency_conflict）は lifecycle-routes.ts で
+// HTTP エラー応答のコードとして使われる。
 export class HostedCompressionRefusal extends Error {
   constructor(readonly code: string) {
     super(code);
@@ -117,11 +147,14 @@ export class HostedCompressionRefusal extends Error {
 }
 
 export class HostedContextCompression {
+  // 【補足】admitting: admit() の準備中フラグ（同時 admit の排除）。
+  // running: バックグラウンドで実行中の execute() の Promise（同時実行は 1 つまで）。
   private admitting = false;
   private running?: Promise<void>;
 
   constructor(private readonly options: CompressionOptions) {}
 
+  // 【補足】受け付け準備中、または未完了の履歴メンテナンス操作が権威ストアにあれば busy。
   get busy(): boolean {
     return (
       this.admitting ||
@@ -129,6 +162,7 @@ export class HostedContextCompression {
     );
   }
 
+  // 【補足】現在の圧縮リビジョン = 最後の 'context.compacted' イベントのシーケンス番号（無ければ 0）。
   get revision(): number {
     const authority = this.options.session.authority;
     return (
@@ -170,6 +204,8 @@ export class HostedContextCompression {
     };
   }
 
+  // 【補足】read/publish はメッセージ本文用のチャンク分割形式（managed-message-chunks）で
+  // 大きな JSON を保存/読み出しする。履歴全体を含むため通常のインライン上限を超えうる。
   private async read<T>(ref: ManagedSessionDurableRef): Promise<T> {
     return JSON.parse(
       (
@@ -188,6 +224,17 @@ export class HostedContextCompression {
     );
   }
 
+  // 【補足】圧縮要求を受け付ける。手順:
+  // 1. 同じ operationId の記録があれば、保存済み要求と内容が一致するか確認して
+  //    resume() し、現在の状態を返す（冪等なリプレイ）
+  // 2. busy またはリビジョン不一致なら拒否
+  // 3. committedSequence までのイベントから、確定済み Turn（turn.settled）と
+  //    システムレコード・既存の圧縮レコードだけを使って API 履歴を再構築する
+  //    （未応答のプロンプトは除外）
+  // 4. 一時 Config を作ってプロバイダー/ポリシーのピンを計算し、要求を保存（Config は必ず shutdown）
+  // 5. 準備中に Turn が始まっていないか再確認し、phase='admitted' のレコードをコミット
+  // 6. resume() でバックグラウンド実行を開始し、状態を返す
+  // コミット前の予期しない失敗は context_compression_preparation_failed に変換する。
   async admit(
     intent: HostedCompressionIntent,
   ): Promise<HostedCompressionStatus> {
@@ -263,6 +310,8 @@ export class HostedContextCompression {
             includeCompressed: true,
           }),
           completedToolCallIds: [...(history.completedToolCallIds ?? [])],
+          // 【補足】`satisfies` は値の型を CompressionRequest に適合するか検査するが、
+          // 推論された型自体は変えない TypeScript の演算子（キャストの `as` より安全）。
         } satisfies CompressionRequest);
       } finally {
         await config.shutdown({
@@ -272,6 +321,7 @@ export class HostedContextCompression {
       }
       if (this.options.busy())
         throw new HostedCompressionRefusal('session_context_busy');
+      // 【補足】診断機能が有効なセッションでは schemaVersion 2（モデル統計の参照を持つ形式）を使う。
       const record: HistoryMaintenance = {
         ...(getManagedSessionDiagnostics(this.options.session.authority)
           ? { schemaVersion: 2 as const, modelStatsRef: null }
@@ -315,6 +365,9 @@ export class HostedContextCompression {
     }
   }
 
+  // 【補足】未完了の履歴メンテナンス操作があれば、バックグラウンドで execute() を開始する
+  // （await しない fire-and-forget）。すでに実行中、または書き込み停止中なら何もしない。
+  // 失敗はデバッグログに残すだけで、状態はレコード側（recovery_blocked/failed）で表現される。
   resume(): void {
     if (this.running || this.options.session.authority.writesStopped) return;
     const current = this.options.session.authority.activeHistoryMaintenance;
@@ -332,6 +385,9 @@ export class HostedContextCompression {
     await this.running;
   }
 
+  // 【補足】圧縮結果に影響する設定（圧縮設定・圧縮用モデル・高速モデル・構成済みモデル一覧）の
+  // ダイジェスト。`Awaited<ReturnType<typeof loadCliConfig>>` は「loadCliConfig が返す
+  // Promise の中身の型」を表す型レベルの式。
   private policyPin(config: Awaited<ReturnType<typeof loadCliConfig>>): string {
     return digest({
       compression: config.getChatCompression(),
@@ -347,6 +403,12 @@ export class HostedContextCompression {
     });
   }
 
+  // 【補足】圧縮専用の一時的な CLI Config を作る。安全側の設定:
+  // - Workspace 設定・環境ファイルを読まず、ワークスペースを非信頼として扱う（safeMode）
+  // - ツール実行は常に拒否（toolInvocationGuard）、LSP/MCP 探索/スキル/チェックポイントは無効
+  // - フックは PreCompact/PostCompact のみ、ホスト側の fireHook に委譲する
+  // モデルはセッションのモデル設定、または要求の modelSelection / エージェント定義のモデルに固定し、
+  // 最後に認証を更新して返す。初期化途中で失敗したら shutdown してから例外を再送出する。
   private async createConfig(
     intent: HostedCompressionIntent,
     instructions: string,
@@ -447,6 +509,7 @@ export class HostedContextCompression {
     }
   }
 
+  // 【補足】コミットの入口。診断機能があれば serialCommit で他の診断用コミットと直列化する。
   private async commit(
     record: HistoryMaintenance,
     compaction?: {
@@ -475,6 +538,8 @@ export class HostedContextCompression {
   ): Promise<void> {
     const session = this.options.session;
     const diagnostics = getManagedSessionDiagnostics(session.authority);
+    // 【補足】schemaVersion 2 で、候補生成・確定・復旧ブロックのいずれかに到達した時点で
+    // まだモデル統計を保存していなければ、そのスナップショットを保存して参照を付ける。
     if (
       record.schemaVersion === 2 &&
       record.modelStatsRef === null &&
@@ -495,6 +560,9 @@ export class HostedContextCompression {
         'history_maintenance',
         record.operationId,
       )?.revision ?? 0;
+    // 【補足】commandId は「operationId:次リビジョン」。compaction を渡したときは、
+    // 履歴の置換（指定シーケンス範囲のメッセージを要約に差し替える）も同じコミットで行われる。
+    // アクターは harness（現在のアクティベーションを添えて、古いプロセスからの書き込みを防ぐ【推測】）。
     await session.authority.commitHistoryMaintenance(
       {
         operation: 'contextCompression',
@@ -516,9 +584,21 @@ export class HostedContextCompression {
     return diagnostics ? diagnostics.run('compression', run) : run();
   }
 
+  // 【補足】圧縮の実行本体。手順:
+  // 1. 保存済み要求を読み、Config を再構築し、ピンが一致するか検証（不一致なら失敗）
+  // 2. 履歴にプロンプト ID と既存圧縮の目印を付け直してチャットに設定
+  // 3. 候補が保存済みならそれを使い（PostCompact フックだけ発火）、無ければ
+  //    phase='generating' をコミットしてから ChatCompressionService.compress() を呼ぶ。
+  //    onPreparedCompaction コールバックで候補を保存し phase='candidate' をコミットする
+  // 4. 圧縮されなかった場合: NOOP なら outcome='noop'、それ以外は 'failed' で確定して終了
+  // 5. 候補から chat_compression システムレコードを作って保存し、置換範囲
+  //    （compactedThroughSequence+1 〜 historyCutSequence のメッセージ）とともに settled をコミット
+  // 例外時: 候補が保存済みか未処理フックがあれば recovery_blocked（後で再開可能）、
+  // そうでなければ failed で確定する。書き込み停止中はそのまま例外を投げる。
   private async executeOwned(initial: HistoryMaintenance): Promise<void> {
     let current = initial;
     let config: Awaited<ReturnType<typeof loadCliConfig>> | undefined;
+    // 【補足】中断されることのないダミーのシグナル（圧縮は途中キャンセルしない設計）。
     const signal = new AbortController().signal;
     try {
       const request = await this.read<CompressionRequest>(current.requestRef);

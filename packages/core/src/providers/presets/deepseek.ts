@@ -20,7 +20,8 @@ export const deepseekProvider: ProviderConfig = {
   baseUrl: 'https://api.deepseek.com',
   envKey: 'DEEPSEEK_API_KEY',
   // 【補足】reasoning は推論（thinking）機能の宣言。profile 'deepseek-openai' は
-  // packages/core/src/core/deepseek-reasoning.ts の DeepSeek 用リクエスト変換を選ぶ識別子。
+  // DeepSeek 用の推論パラメータ変換（packages/core/src/core/deepseek-reasoning.ts、
+  // packages/core/src/core/openaiContentGenerator/provider/deepseek.ts など）を選ぶ識別子。
   // efforts は選択可能な推論強度、defaultEffort は既定値、disableField は推論を無効化する際に
   // 送る API フィールド名（ここでは `thinking`）を表す。
   models: [

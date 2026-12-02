@@ -1,5 +1,6 @@
 // 【補足】このファイルの役割: provider/ 配下の各プロバイダークラスと共通型をまとめて再エクスポートする
-// バレル（barrel）ファイル。../index.ts の determineProvider() や ../pipeline.ts はここから import する。
+// バレル（barrel）ファイル。../index.ts（determineProvider()）、../openaiContentGenerator.ts、../types.ts が
+// ここから import する（../pipeline.ts は ./dashscope.js などを個別に直接 import している）。
 // `export { X } from './x.js'` は「x.js の X をそのままこのモジュールからも公開する」ESM 構文。
 // import パスが `.js` なのは、TS をコンパイルした後の ESM 実行時のファイル名に合わせるため。
 // 注意: openrouter.ts（isOpenRouterHostname）や dashscope-detection.ts はここからは公開されておらず、

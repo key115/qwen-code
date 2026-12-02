@@ -297,7 +297,7 @@ export function validateReasoningCapabilities(
     /^token-plan\..+\.maas\.aliyuncs\.com$/.test(host);
   // 【補足】profile の推定（明示指定 input.profile があればそれを優先）。ネストした三項演算子の判定順:
   //   gemini / vertex-ai 認証 → 'gemini'
-  //   openai-responses 認証、または OpenRouter ホスト → 'openai-reasoning'
+  //   openai-responses 認証、または openai 認証かつ OpenRouter ホスト → 'openai-reasoning'
   //   anthropic 認証 → モデル名に deepseek を含めば 'deepseek-anthropic'、
   //                    Claude 4.6 以上なら 'anthropic-adaptive'、それ以外は 'anthropic-manual'
   //   qwen 系モデル → DashScope ホストなら継承元の disableField に応じて 'dashscope-effort' / 'dashscope-thinking'、
@@ -598,7 +598,8 @@ export function resolveReasoningForModel(
  *   4. toggleOnly なら選択値（無ければ profile ありのとき空オブジェクト＝有効）を返す
  *   5. 段階型なら、選択値 → 既定段階の順に effort を決め、既知の DeepSeek なら DeepSeek 用に正規化し、
  *      最後に対応段階へ丸め込む（profile がある場合か既知 DeepSeek の場合のみ）
- * 呼び出し元: anthropicContentGenerator.ts、packages/cli/src/acp-integration/model-configuration.ts。
+ * 呼び出し元: openaiContentGenerator/pipeline.ts、anthropicContentGenerator.ts、
+ * packages/cli/src/acp-integration/model-configuration.ts など。
  */
 export function getEffectiveReasoning(
   generation: Pick<ContentGeneratorConfig, 'reasoning'> &

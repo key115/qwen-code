@@ -11,6 +11,16 @@ import {
 } from '@qwen-code/qwen-code-core/managed-runtime/managed-extension-package.js';
 import { normalizeWorkspaceRelativePath } from './managed-workspace-binding.js';
 
+// 【補足】このファイルの役割: Session で選択された拡張機能パッケージの読み取り専用アセットに、
+// 既存ツール（read_file / glob / run_shell_command）からアクセスできるようにする。
+// - extensionToolDeclaration: モデルに見せるツール宣言へ extension_source /
+//   extension_context 引数を追加する
+// - extensionToolInput: モデルが渡した引数を検証し、内部用の managedExtension メタデータへ変換する
+// どちらも packages/cli/src/serve/hosted-workspace-tool-turn.ts から呼ばれる。
+// 変換後の managedExtension は packages/cli/src/serve/managed-runtime-tool-executor.ts が読み取る。
+
+// 【補足】Session の拡張機能設定。revision は設定のリビジョン番号、packages は
+// 選択されたパッケージのピン（ID・リビジョン・digest の完全一致指定）と、そのアセットの配置ルート。
 export interface HostedExtensionToolConfig {
   readonly revision: number;
   readonly packages: ReadonlyArray<{
@@ -19,6 +29,7 @@ export interface HostedExtensionToolConfig {
   }>;
 }
 
+// 【補足】パッケージピンを表す JSON Schema。packageDigest は SHA-256 の 16 進 64 文字。
 const sourceSchema = {
   type: 'object',
   properties: {
@@ -30,6 +41,11 @@ const sourceSchema = {
   additionalProperties: false,
 };
 
+// 【補足】拡張機能パッケージが選択されていて、かつ対象ツールが read_file / glob /
+// run_shell_command の場合だけ、ツールのパラメーター Schema を複製（structuredClone）して
+// 追加の引数を足す。Shell には extension_context、それ以外には extension_source を追加し、
+// oneOf で「選択済みピンのいずれか 1 つと完全一致」に制限する。説明文にも使い方を追記する。
+// 元の tool オブジェクトは変更しない（イミュータブル）。
 export function extensionToolDeclaration(
   tool: FunctionDeclaration,
   config?: HostedExtensionToolConfig,
@@ -61,6 +77,16 @@ export function extensionToolDeclaration(
   };
 }
 
+// 【補足】モデルからのツール引数を実行用の引数へ変換する。手順:
+// 1. extension_source / extension_context を取り除いた通常引数（ordinary）を作る
+// 2. モデルが内部専用の managedExtension を直接渡してきたら拒否（なりすまし防止）
+// 3. 拡張指定が無ければ通常引数をそのまま返す
+// 4. ツールと引数の組み合わせ（Shell は context、read_file/glob は source）を検証
+// 5. ピンが Session 設定で選択済みのパッケージと完全一致するか確認
+// 6. read_file/glob では `extension://<id>/<path>` をパッケージ相対パスへ正規化
+//    （別の拡張機能 ID を指していたら拒否）
+// 7. Shell はフォアグラウンド実行のみ許可（バックグラウンド・モニターは拒否）
+// 8. 通常引数に managedExtension（セッション ID・設定リビジョン・ピン）を付けて返す
 export function extensionToolInput(
   harnessSessionId: string,
   config: HostedExtensionToolConfig | undefined,

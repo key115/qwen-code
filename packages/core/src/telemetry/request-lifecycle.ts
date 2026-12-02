@@ -18,7 +18,8 @@ import { isChatRecordingSuppressed } from '../utils/chat-recording-suppression-c
 // - 発行先は 2 つ: (1) ChatRecordingService への UI テレメトリ記録（セッション履歴の JSONL）、
 //   (2) Config.notifyRequestLifecycle() 経由のリスナー（例: packages/cli/src/acp-integration/
 //   session/Session.ts が onRequestLifecycle() で購読し、ACP クライアントへ進捗を伝える）。
-// - 内部用プロンプト（要約生成など）や記録抑止中のリクエストはどちらにも発行しない。
+// - 内部用プロンプト（プロンプト候補生成・投機実行・side-query など）や記録抑止中のリクエストは
+//   どちらにも発行しない。
 
 const debugLogger = createDebugLogger('REQUEST_LIFECYCLE');
 
@@ -72,7 +73,8 @@ export function startRequestLifecycle(
   promptId: string,
   model: string,
 ) {
-  // 【補足】内部用プロンプト ID（圧縮・タイトル生成など）や、記録抑止コンテキスト
+  // 【補足】内部用プロンプト ID（'prompt_suggestion' / 'forked_query' / 'speculation' /
+  // 'side-query:' 接頭辞。utils/internalPromptIds.ts 参照）や、記録抑止コンテキスト
   // （AsyncLocalStorage ベース）の中ではイベントを一切発行しない。
   const suppressed =
     isInternalPromptId(promptId) || isChatRecordingSuppressed();

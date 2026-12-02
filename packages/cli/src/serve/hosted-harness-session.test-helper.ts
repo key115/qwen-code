@@ -4,6 +4,17 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: hosted-harness セッションルート（hosted-harness-session.ts）の
+// 多数のテストファイル（hosted-harness-session.*.test.ts、約 40 ファイル）が共有するテスト用フィクスチャ。
+// 主な内容:
+//   - vi.mock による依存モジュールの差し替え（HTTP セッションストアをローカル JSONL ジャーナルで代替、
+//     モデル実行・ワークフロー実行をスタブ化、ドメイン有効化ゲートの切り替えなど）
+//   - テスト間で共有する可変状態 `state`（モックの呼び出し記録や故障注入フック）
+//   - Express アプリを立ち上げる app()、MCP/フック付きセッションを作る mcpApp()/hookApp()
+//   - ジャーナルへ過去のターン履歴を書き込むヘルパー、beforeEach/afterEach の共通処理
+// 注意: このファイルは「テストファイル本体」ではなく、テストから import されるヘルパーである。
+// vi.mock はファイル先頭へ巻き上げ（hoist）られるため、ハーネスのモジュールより先にこのファイルを
+// import する必要がある（下の英語コメント参照）。
 import { createHash, randomUUID } from 'node:crypto';
 import { getApiHistoryPromptId } from '@qwen-code/qwen-code-core/utils/api-history-metadata.js';
 import { CompressionStatus } from '@qwen-code/qwen-code-core/core/turn.js';
@@ -56,12 +67,20 @@ import type {
 } from '@qwen-code/qwen-code-core/managed-runtime/managed-hook-protocol.js';
 
 // Import this fixture before Harness modules so Vitest installs its mocks first.
+// Vitest がモックを先にインストールできるよう、このフィクスチャはハーネスのモジュールより前に import すること。
+
+// 【補足】vi.hoisted() は、vi.mock のファクトリ（モジュール読み込み時に実行される）からも参照できるよう、
+// 変数の初期化を巻き上げる仕組み。通常の const はファクトリ実行時点では未初期化のため使えない。
+// wakeDeps: 監視ウェイクのターン実行関数に渡されたパラメータの記録（last）と、ターン開始を
+// テスト側で止めておくためのゲート Promise（runTurnGate）。
 
 const wakeDeps = vi.hoisted(() => ({
   last: undefined as unknown,
   runTurnGate: undefined as Promise<void> | undefined,
 }));
 
+// 【補足】ジャーナルのドメイン・種別ごとの有効化ゲートを、テストケース単位で開閉するためのフラグ。
+// 例: monitorRun を false にすると monitor_run ドメインへの書き込みが拒否される状況を再現できる。
 const domainEnablement = vi.hoisted(() => ({
   childRun: true,
   monitorRun: true,
@@ -69,6 +88,8 @@ const domainEnablement = vi.hoisted(() => ({
   teamPlan: false,
 }));
 
+// 【補足】managed-session-records.js の有効化チェック関数だけを差し替え、それ以外は本物を使う
+// （importOriginal で元モジュールを取得し、スプレッドで上書きする部分モックのパターン）。
 vi.mock(
   '@qwen-code/qwen-code-core/managed-runtime/managed-session-records.js',
   async (importOriginal) => {
@@ -80,6 +101,9 @@ vi.mock(
       ...actual,
       // #13856: monitor_run is enabled in production, so the real gate
       // decides it; the hook stays for a case that needs it shut.
+      // #13856: monitor_run は本番で有効なので本物のゲートが判定する。閉じる必要のあるケースのために
+      // フックだけ残している。
+      // 【補足】team_plan は本番未有効だが、domainEnablement.teamPlan が true なら通す。
       assertManagedSessionDomainEnabled: (
         domain: Parameters<typeof actual.assertManagedSessionDomainEnabled>[0],
       ) => {
@@ -97,6 +121,10 @@ vi.mock(
       // needs the shell kind shut closes it per test. A kind production
       // has not enabled stays a fixture, admitted so the case runs what it
       // is about rather than the kind gate.
+      // H4b: レコードのコミットは、受け入れモックとは別に種別ごとにゲートされる。shell 種別は本番で
+      // 有効（#13856）なので、本番リストにある種別はすべて本物のゲートを通る。shell 種別を閉じる
+      // 必要のあるケースはテストごとに閉じる。本番で未有効の種別はフィクスチャとして通し、ケースが
+      // 種別ゲートではなく本来の対象を検証できるようにする。
       assertManagedSessionChildRunKindEnabled: (kind: string) => {
         if (kind === 'shell' && !domainEnablement.childRun) {
           throw new actual.ManagedSessionRecordError(
@@ -115,6 +143,9 @@ vi.mock(
   },
 );
 
+// 【補足】監視ウェイクのターン実行関数を包み、渡されたパラメータを wakeDeps.last に記録する。
+// wakeDeps.runTurnGate が設定されていれば、ターン実行をそのゲートが解決するまで待たせる
+// （ウェイクターン実行中の状態をテストで観察するため）。
 vi.mock('./hosted-monitor-wake-turn.js', async (importOriginal) => {
   const actual =
     await importOriginal<typeof import('./hosted-monitor-wake-turn.js')>();
@@ -134,6 +165,8 @@ vi.mock('./hosted-monitor-wake-turn.js', async (importOriginal) => {
   };
 });
 
+// 【補足】「開始されなかった子ラン」の調停処理を観察・一時停止するためのフック。
+// fn で呼び出しを記録し、gate が設定されていれば 1 回だけその解決を待ってから本物を実行する。
 const neverStartedReconcile = vi.hoisted(() => ({
   fn: vi.fn((input: unknown) => input),
   gate: undefined as Promise<void> | undefined,
@@ -158,6 +191,13 @@ vi.mock('./hosted-never-started-reconcile.js', async (importOriginal) => {
   };
 });
 
+// 【補足】テスト全体で共有する可変状態。主なフィールド:
+//   - root: テスト用一時ディレクトリ（ジャーナルやリソースの保存先）
+//   - wakeDispatch / actionParking / ...: ストアが対応する機能（supports*）のオン/オフ
+//   - storeOptions / ownership* / ingestRequests: モックストアへの呼び出し記録
+//   - ownershipReleaseFault / appendFault: 故障注入フック（所有権解放やジャーナル追記を失敗させる）
+//   - approvalSelections: セッションごとの承認モード選択（定義・受理時に記録される）
+//   - model / workflow: モデル実行・ワークフロー実行のモック（既定は固定テキストを返す）
 const state = vi.hoisted(() => ({
   root: '',
   wakeDispatch: false,
@@ -247,6 +287,9 @@ const state = vi.hoisted(() => ({
 
 // HTTP-store fixtures retain their original container; native local snapshot
 // preparation is verified by the Core snapshot and process-recovery suites.
+// HTTP ストアのフィクスチャは元のコンテナ形式を保つ。ネイティブなローカルスナップショットの準備は、
+// Core 側のスナップショットとプロセス回復のテストスイートで検証している。
+// 【補足】ローカル書き込みリースを 'certified' 引き継ぎポリシーと固定のロックスキーマで取得させる。
 vi.mock(
   '@qwen-code/qwen-code-core/managed-runtime/local-managed-session-writer.js',
   async (importOriginal) => ({
@@ -264,6 +307,11 @@ vi.mock(
   }),
 );
 
+// 【補足】HTTP セッションストアのモック。本物はリモートのストアサーバーへ HTTP で通信するが、
+// テストではローカルの JSONL ジャーナルとローカルリソースストアで代替する。
+// createHttpManagedSessionStores が返すオブジェクトは、ジャーナル・リソース・認可・所有権解放・
+// イベント ingest・オートメーション API などのストア機能をすべてインメモリ／ローカルで模擬し、
+// 呼び出しを state に記録する。
 vi.mock(
   '@qwen-code/qwen-code-core/managed-runtime/http-managed-session-store.js',
   async (importOriginal) => ({
@@ -273,6 +321,8 @@ vi.mock(
     HTTP_MANAGED_SESSION_STORE_CONTRACT: { maxInlineResourceBytes: 64 * 1024 },
     // The load route's catch classifies with instanceof against this class;
     // the wholesale module mock must still export it or the handler dies.
+    // load ルートの catch はこのクラスに対する instanceof で分類する。モジュール全体のモックでも
+    // これを export しておかないとハンドラーが落ちる。
     ManagedSessionStoreHttpError: class ManagedSessionStoreHttpError extends Error {
       constructor(
         readonly status: number,
@@ -298,6 +348,10 @@ vi.mock(
         // A generic factory refusal. The descriptor under test carries
         // allowInsecureHttp, so borrowing the real store's plaintext-gate
         // message would pin a refusal production cannot produce here.
+        // 汎用的なファクトリの拒否。テスト対象の記述子は allowInsecureHttp を持っているので、
+        // 本物のストアの平文 HTTP ゲートのメッセージを借りると、本番ではここで起こり得ない拒否を
+        // テストで固定してしまう。
+        // 【補足】baseUrl に 'rejected-store' を含めると、ストア生成失敗のケースを再現できる。
         throw new ManagedSessionRecordError(
           'store factory refused the descriptor.',
         );
@@ -306,6 +360,8 @@ vi.mock(
         runtimeBaseDir: state.root,
         sessionKey: options.sessionKey,
       });
+      // 【補足】リソース発行（publish）を横取りし、セッション定義や受理情報に含まれる承認モード選択を
+      // state.approvalSelections に記録する（approvalSelection() の応答に使う）。
       resourceStore.publish = async (...args) => {
         const published =
           await LocalManagedSessionResourceStore.prototype.publish.apply(
@@ -340,6 +396,8 @@ vi.mock(
           `${options.sessionKey.sessionId}.jsonl`,
         ),
       });
+      // 【補足】ジャーナルの open を包み、appendTransaction に故障注入（state.appendFault）を、
+      // seal に呼び出し順序の記録（ownershipTransitions）を差し込む。
       let journal: Awaited<ReturnType<typeof journalStore.open>> | undefined;
       const openJournal = journalStore.open.bind(journalStore);
       journalStore.open = async (request) => {
@@ -347,6 +405,8 @@ vi.mock(
         journal = opened;
         // Dispatch through the prototype at call time so a test's prototype
         // spy still intercepts; a pre-bound copy would shadow it.
+        // 呼び出し時点でプロトタイプ経由でディスパッチし、テストのプロトタイプ spy が引き続き
+        // 横取りできるようにする。事前に bind したコピーだと spy を覆い隠してしまう。
         const proto = Object.getPrototypeOf(opened) as {
           appendTransaction: (records: readonly unknown[]) => Promise<void>;
           seal: typeof opened.seal;
@@ -370,6 +430,9 @@ vi.mock(
         };
         return opened;
       };
+      // 【補足】ここから下がモックのストアオブジェクト本体。supports* は state のフラグで機能対応を切り替え、
+      // ingestEvents は常に受理して cursor を進め、releaseOwnership はジャーナルを封印して
+      // RELEASED の領収書を返す。
       return {
         supportsWakeDispatch: () => state.wakeDispatch,
         supportsActionParking: () => state.actionParking,
@@ -492,6 +555,7 @@ vi.mock(
   }),
 );
 
+// 【補足】実際の LLM 呼び出しの代わりに state.model / state.workflow を使わせる。
 vi.mock('./hosted-harness-model.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('./hosted-harness-model.js')>()),
   runHostedHarnessTextTurn: state.model,
@@ -502,6 +566,7 @@ vi.mock('./hosted-workflow-turn.js', async (importOriginal) => ({
   runHostedWorkflowTurn: state.workflow,
 }));
 
+// 【補足】テストで使う固定 ID（ブート ID、セッション ID、プロンプト ID）。いずれも UUID v4 形式。
 const BOOT_ID = '11111111-1111-4111-8111-111111111111';
 
 const SESSION_ID = '22222222-2222-4222-8222-222222222222';
@@ -510,10 +575,16 @@ const PROMPT_ID = '33333333-3333-4333-8333-333333333333';
 
 // Keep slow-host slack, but make all settle waits share the current test's
 // remaining time, including waits hidden inside helper functions.
+// 低速ホスト向けの余裕は残しつつ、ヘルパー関数内に隠れた待機も含め、すべての待機（settle wait）が
+// 現在のテストの残り時間を共有するようにする。
+// 【補足】settleTimeoutMs は let で宣言して export しているので、ESM のライブバインディングにより
+// beforeEach で再代入した最新の関数が import 側からも見える（Java の static フィールド参照に近い）。
 const MAX_SETTLE_TIMEOUT_MS = isSlowTestHost() ? 45_000 : 10_000;
 
 let settleTimeoutMs: () => number;
 
+// 【補足】本物の HTTP ストアのリソースストアを作り、ローカルリソースストアの publish 時にも
+// 本物のインライン上限チェックを通すようにする（上限超過の挙動を検証するテスト用）。
 async function enforceInlineResourceLimit() {
   const actual = await vi.importActual<
     typeof import('@qwen-code/qwen-code-core/managed-runtime/http-managed-session-store.js')
@@ -541,6 +612,9 @@ async function enforceInlineResourceLimit() {
   });
 }
 
+// 【補足】イベントページを検証するアサーションヘルパー。ターンが 1 回だけ正常完了し、
+// 回答テキストが複数のストリーミングチャンク（agent_message_chunk）に分かれて届き、連結すると
+// 期待テキストになること、さらにジャーナル上の assistant レコードがその全文を 1 パートで持つことを確認する。
 function expectFullStreamedAnswer(
   page: {
     events: Array<{ type: string; data?: Record<string, unknown> }>;
@@ -579,8 +653,11 @@ function expectFullStreamedAnswer(
   expect(answer?.daemonPromptId).toBe(PROMPT_ID);
 }
 
+// 【補足】テスト中に起動した HTTP サーバー。afterEach で全て閉じる。
 const listeners = new Set<Server>();
 
+// 【補足】全テスト共通の前処理: settle 待ちのタイムアウトを現在のテストの残り時間から計算し、
+// Broker の能力解決をスタブ化し、state の記録をクリアする。
 beforeEach(({ task }) => {
   settleTimeoutMs = createSettleTimeout(task.timeout, MAX_SETTLE_TIMEOUT_MS);
   wakeDeps.runTurnGate = undefined;
@@ -616,6 +693,13 @@ afterEach(async () => {
   listeners.clear();
 });
 
+// 【補足】hosted-harness のルートを登録した Express アプリを 127.0.0.1 のランダムポートで起動する。
+// 引数:
+//   - withBroker: ダミー Broker 接続情報を渡すか（Broker を使う機能のテスト用）
+//   - instanceId: プール管理インスタンスとして動かすか（ownership:release 等のテスト用）
+//   - extensionPackages: false なら契約から 'session-extension-packages/1' 機能を外す
+//   - suspensionOptions / caps: アイドル停止や SSE 受付上限の設定
+// 戻り値の Server には harnessRegistration（registerHostedHarnessSessionRoutes の戻り値）を付けておく。
 async function app(
   withBroker = false,
   instanceId?: string,
@@ -661,18 +745,22 @@ async function app(
   ).harnessRegistration = registration;
   listeners.add(listener);
   // Match supertest's IPv4 URL; wildcard IPv6 can share an unrelated IPv4 port.
+  // supertest の IPv4 URL に合わせる。ワイルドカードの IPv6 だと無関係な IPv4 ポートと共有しうる。
   await new Promise<void>((resolve) =>
     listener.listen(0, '127.0.0.1', resolve),
   );
   return listener;
 }
 
+// 【補足】hosted-harness 契約ミドルウェアが要求するプロトコルバージョンとブート ID のヘッダーを付ける。
+// ジェネリクス `<T extends supertest.Test>` で、渡した型のまま返して呼び出し側のメソッドチェーンを保つ。
 function headers<T extends supertest.Test>(request: T): T {
   return request
     .set('X-Qwen-Harness-Protocol-Version', '1')
     .set('X-Qwen-Harness-Boot-Id', BOOT_ID);
 }
 
+// 【補足】セッション作成時に渡す managedSessionStore 記述子（モックストアが使う）。
 function store() {
   return {
     baseUrl: 'https://store.test',
@@ -686,6 +774,14 @@ function store() {
 /**
  * Parks a Turn that drove nothing durable: the model refuses before any
  * file-history prepare, leaving only the unsettled input in the journal.
+ *
+ * 日本語
+ * 永続的なものを何も動かさなかったターンを停止（park）させる: モデルがファイル履歴の準備より前に
+ * 拒否するので、ジャーナルには未清算の入力だけが残る。
+ *
+ * 【補足】手順: セッション作成 → モデルが HostedToolRecoveryRequiredError を投げるよう設定 →
+ * /prompt 送信 → /status が recoveryBlocked=true・実行中プロンプト無しになるまで待つ →
+ * セッションを DELETE。profile=true ならファイル系ツールプロファイル付きで作成する。
  */
 async function parkBlockedTextTurn(profile: boolean) {
   const server = await app(true);
@@ -722,6 +818,10 @@ async function parkBlockedTextTurn(profile: boolean) {
   await headers(supertest(server).delete(`/session/${SESSION_ID}`));
 }
 
+// 【補足】MCP サーバー付きセッションを作るヘルパー。HostedWorkspaceBroker の acquire / release /
+// control をスパイで置き換え、MCP 制御（configure / discover / status / cancel / 操作）に
+// 疑似応答を返す。unknownConfigure=true なら configure の結果を outcome_unknown（結果不明）にして
+// リカバリー経路を検証できる。戻り値の requests / replies / brokerOwners で Broker への要求を観察する。
 async function mcpApp(
   unknownConfigure = false,
   serverIds = ['demo'],
@@ -814,12 +914,16 @@ async function mcpApp(
   return { server, authorize, requests, replies, brokerOwners };
 }
 
+// 【補足】テスト用フックカタログの pin（カタログ ID・リビジョン・定義 digest）。
 const hookPin = {
   catalogId: 'test',
   catalogRevision: 1,
   definitionDigest: 'b'.repeat(64),
 };
 
+// 【補足】フックカタログ付きセッションを作るヘルパー。Broker の warm / acquire / authorizeLifecycle /
+// release / hookControl をスパイ化し、hook-catalog 要求にはカタログを、フック実行には成功結果
+// （additionalContext: 'checked'）を返す。asyncEnd=true なら SessionEnd フックを非同期扱いにする。
 async function hookApp(
   toolProfile = 'hosted-workspace-files/1',
   asyncEnd = false,
@@ -908,6 +1012,10 @@ async function hookApp(
   };
 }
 
+// 【補足】ジャーナルに「清算済みの 1 ターン」を直接書き込むヘルパー。入力を submitInput で登録し、
+// user → assistant（バックグラウンド agent ツール呼び出し）→ tool_result の 3 レコードと、
+// 指定した outcome / stopReason の turn_result システムレコードを書き込む。
+// 履歴の射影や圧縮・巻き戻しのテストで、過去ターンを用意するために使う。
 async function writeSettledToolHistory(
   managed: ManagedSession,
   promptId: string,
@@ -1017,7 +1125,12 @@ async function writeSettledToolHistory(
 
 /** A settled cancelled group beside a completed one, covered by an old-format
  * compression snapshot whose promptIds are legacy rewind marks (not journal
- * turn ids). Returns the snapshot record's uuid. */
+ * turn ids). Returns the snapshot record's uuid.
+ *
+ * 日本語
+ * 清算済みのキャンセルされたグループと完了したグループを並べ、それらを旧形式の圧縮スナップショットで
+ * 覆う。そのスナップショットの promptIds は旧来の巻き戻しマーク（ジャーナルのターン ID ではない）である。
+ * スナップショットレコードの uuid を返す。 */
 async function writeCancelledGroupWithLegacySnapshot(
   managed: ManagedSession,
 ): Promise<string> {
@@ -1063,7 +1176,12 @@ async function writeCancelledGroupWithLegacySnapshot(
 
 /** Rebuilds the api history the real runner would hand the model from the
  * mocked runner's input (hosted-harness-model.ts initialMessages pipeline), so
- * a witness can inspect the actual request rather than the raw record list. */
+ * a witness can inspect the actual request rather than the raw record list.
+ *
+ * 日本語
+ * モック化したランナーの入力から、本物のランナーがモデルに渡すはずの API 履歴を再構築する
+ * （hosted-harness-model.ts の initialMessages パイプライン）。これにより検証側は、生のレコード一覧
+ * ではなく実際のリクエスト内容を確認できる。 */
 function runnerApiHistory(input: {
   history?: ChatRecord[];
   excludedPromptIds?: ReadonlySet<string>;
@@ -1079,6 +1197,8 @@ function runnerApiHistory(input: {
   );
 }
 
+// 【補足】テキストセッション系テストの前処理。Broker のワークスペース文脈・ファイル履歴をスタブ化し、
+// ディスパッチゲートをリセット、一時ディレクトリを作り、state のフラグ・記録・モックを初期状態に戻す。
 async function setupHostedTextSession() {
   vi.spyOn(
     HostedWorkspaceBroker.prototype,
@@ -1114,6 +1234,8 @@ async function setupHostedTextSession() {
   }));
 }
 
+// 【補足】describe 内で呼ぶと、setupHostedTextSession を beforeEach に、セッション削除・モック復元・
+// 一時ディレクトリ削除を afterEach に登録する。
 function useHostedTextSession() {
   beforeEach(setupHostedTextSession);
   afterEach(async () => {
@@ -1123,6 +1245,12 @@ function useHostedTextSession() {
     // wait itself is bounded: a Session fenced behind a never-answering
     // Runtime poll holds the close until the reconcile budget, and such a
     // Session is a plain Hook Session with no pump to quiesce.
+    // Broker のモックを外す前にウェイクポンプを静止させる: DELETE はウェイクスケジューラを閉じるので、
+    // 清算の再試行がテストより長生きして次に走るテストへログを出すことがない。既に消えたセッションは
+    // 404 を返す。待機自体には上限がある: 決して応答しないランタイムポーリングの後ろで封鎖された
+    // セッションは、調停の予算が尽きるまで close を保持するが、そのようなセッションはポンプを持たない
+    // 単純なフックセッションなので静止させる必要はない。
+    // 【補足】そのため Promise.race で最大 5 秒だけ待つ。
     await Promise.all(
       [...listeners].map((listener) =>
         Promise.race([
@@ -1136,12 +1264,15 @@ function useHostedTextSession() {
       recursive: true,
       force: true,
       // A wake pump's final writes can still be in flight at teardown.
+      // 後片付けの時点でも、ウェイクポンプの最後の書き込みがまだ進行中でありうる。
+      // 【補足】そのため削除失敗時に最大 5 回、100ms 間隔で再試行する。
       maxRetries: 5,
       retryDelay: 100,
     });
   });
 }
 
+// 【補足】テストファイルから使う定数・ヘルパー・共有状態をまとめて export する。
 export {
   BOOT_ID,
   PROMPT_ID,

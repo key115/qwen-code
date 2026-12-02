@@ -44,7 +44,8 @@ import {
 // - 出力トークン上限（ホスト側の上限）、ビジョンモデル用パラメータ、リクエストメタデータの付与
 // - glm 系モデルでツール無しリクエストの content を文字列に平坦化
 // 判定は dashscope-detection.ts の isDashScopeProvider()、選択は ../index.ts の determineProvider()（最優先）。
-// 利用側: ../pipeline.ts（buildRequest に reattachBlockCount を渡す）、../../../config/config.ts、../../../omni/upload-config.ts。
+// 利用側: ../pipeline.ts（buildRequest に reattachBlockCount を渡す）、../../../config/config.ts、../../../omni/upload-config.ts、
+// ../../../qwen/qwenContentGenerator.ts（Qwen OAuth 用にこのプロバイダーを直接生成する）。
 
 const debugLogger = createDebugLogger('DashScopeOpenAICompatibleProvider');
 
@@ -1367,7 +1368,14 @@ export class DashScopeOpenAICompatibleProvider extends DefaultOpenAICompatiblePr
   /**
    * Check if cache control should be disabled based on configuration.
    *
-   * @returns true if cache control should be enabled, false otherwise
+   * 日本語
+   * 設定に基づいてキャッシュ制御を無効にすべきかを確認する。
+   * 【注意: 実装との差異】説明文は「無効にすべきか」だが、戻り値は「有効にすべきなら true」である
+   * （@returns の記述が正しい）。enableCacheControl が明示的に false のときだけ無効になり、未設定なら有効。
+   * 【補足】isolatedRoute（独立ルート）の場合は自身の contentGeneratorConfig を、そうでなければ
+   * cliConfig の現在の設定を参照する。
+   *
+   * @returns true if cache control should be enabled, false otherwise （キャッシュ制御を有効にすべきなら true、そうでなければ false）
    */
   private shouldEnableCacheControl(): boolean {
     const config = this.contentGeneratorConfig.isolatedRoute

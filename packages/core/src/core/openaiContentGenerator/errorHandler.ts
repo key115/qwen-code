@@ -127,7 +127,9 @@ export class EnhancedErrorHandler implements ErrorHandler {
     );
 
     // Allow subclasses to suppress error logging for specific scenarios
-    // （特定の状況ではサブクラスがエラーログを抑制できるようにする。例: ユーザーによるキャンセル）
+    // （特定の状況ではサブクラスがエラーログを抑制できるようにする）
+    // 【補足】実際の判定はコンストラクタで受け取ったコールバック経由で、OpenAIContentGenerator の
+    // shouldSuppressErrorLogging()（ユーザー起点のキャンセル時に true）が使われる。
     if (!this.shouldSuppressErrorLogging(redactedError, request)) {
       debugLogger.error(
         'OpenAI API Error:',

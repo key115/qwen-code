@@ -47,7 +47,8 @@ export interface Question {
   multiSelect?: boolean;
 }
 
-// 【補足】ツール引数全体。metadata.source は分析用の識別子（例: /remember コマンド由来なら "remember"）で、ユーザーには表示しない。
+// 【補足】ツール引数全体。metadata.source は分析（analytics）用の識別子（例: /remember コマンド由来なら "remember"）。
+// metadata は getConfirmationDetails() でそのまま UI 側の確認詳細にも渡される。
 export interface AskUserQuestionParams {
   questions: Question[];
   metadata?: {

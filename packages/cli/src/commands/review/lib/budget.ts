@@ -28,18 +28,55 @@
 //     the elastic parts do. No arm of it can drop a required agent: that is the
 //     roster's job, the roster reads `effort`, and a size input must not become
 //     a back door into shrinking coverage.
+//
+// 日本語
+// この差分にどれだけのレビュー量を割くべきか — 差分サイズから導出し、プラン（plan）に記録し、
+// 全員が同じ値を読む。
+//
+// ロスター（roster）は「どの観点（dimension）のレビューが必要か」を決めるもので、意図的に
+// サイズを見ない。4 行の差分でも 400 行の差分でもセキュリティ観点は同じく必要である。
+// ロスターが答えないのは、実行のうちサイズに応じて伸縮する部分が「どれだけ歩き回るべきか」
+// — low ティアの観点（angle）ローテーション、任意のドメイン専門家エージェント、検証役の
+// シャード幅 — である。以前これらは固定定数だったが、固定定数は両端で間違う。9 行の誤字修正に
+// 7 回のインライン走査をすれば 6 回は空振りであり、「ドメインが支配的なら最大 2 名の専門家」は、
+// 支配的ドメインなど持ちようがない小さな差分にまで支配性の判定を促してしまう。
+//
+// 2 つの性質は、ここで既に `effort` が採っている方式を借りている:
+//
+//  1. **フラグではなくプランに置く。** 呼び出し側が渡せる予算は呼び出し側が水増しできる予算
+//     である。また全ての読み手（観点を実行するオーケストレーター、後から何が必要だったかを
+//     確認する処理）は同じ数値を見なければならない。さもないと実行が何を約束したかで食い違う。
+//
+//  2. **観点（dimension）そのものを削ることは決してない。** 以下はすべて伸縮部分の作業量を
+//     調整するだけで、必須エージェントを落とす分岐はない。それはロスターの役目であり、ロスターは
+//     `effort` を読む。サイズ入力がカバレッジ縮小の裏口になってはならない。
 
-/** The size inputs the budget is derived from. */
+// 【補足】このファイルの役割: `/review` コマンドの「レビュー予算」を差分サイズから算出する純粋関数群。
+// - reviewBudget(): low ティアの観点数・専門家エージェント上限・検証シャード幅・ツール呼び出し上限・
+//   逆監査（reverse audit）ラウンド上限をまとめた ReviewBudget を返す。lib/report.ts がプラン作成時に呼び、
+//   結果はプランの `budget` フィールドに保存される。
+// - isTerritoryFanOut()/sizeTier()/reverseAuditRoundTier(): 差分サイズによるトポロジー判定
+//   （3A=観点ごとのファンアウト、3B=領域ごとのファンアウト、huge=巨大差分）。roster.ts・deadline.ts が読む。
+// - reverseAuditRoundCap()/launchToolBudget(): agent-prompt.ts がエージェント起動時にプランから上限を読み直す。
+// - budgetGapDisclosures()/stripBudgetGapLines(): エージェント出力中の「Budget gap: …」行（予算切れで
+//   できなかった確認の申告）を解析する。lib/coverage.ts・lib/retirement.ts が使う。
+// このモジュールは意図的に import を持たない（循環参照を避け、どこからでも読めるようにするため）。
+
+/** The size inputs the budget is derived from. （予算算出の元になるサイズ入力。） */
 export interface BudgetInput {
   /**
    * Diff lines in `source` files — the same number the topology gate turns on,
    * and for the same reason: test and prose lines inflate a diff without adding
    * anything for a reviewer to get wrong.
+   *
+   * 日本語
+   * ソースファイルの差分行数。トポロジー判定ゲートが使うのと同じ数値で、理由も同じ:
+   * テストや文章の行は差分を膨らませるが、レビュアーが見落とし得るものを増やさない。
    */
   srcDiffLines: number;
-  /** Total diff lines, including tests, prose and generated files. */
+  /** Total diff lines, including tests, prose and generated files. （テスト・文章・生成ファイルを含む差分の総行数。） */
   diffLines: number;
-  /** Number of changed files represented in the diff plan. */
+  /** Number of changed files represented in the diff plan. （差分プランに含まれる変更ファイル数。） */
   changedFiles: number;
 }
 
@@ -51,12 +88,24 @@ export interface BudgetInput {
  * inspected `process.env` would make every caller's tests depend on the
  * machine they run on. They arrive together because they answer the same
  * question from two sides — how many reverse-audit rounds this plan may run.
+ *
+ * 日本語
+ * ラウンド上限が依存する、実行マシン側の 2 つの事実。
+ *
+ * どちらもキャプチャコマンドが解決して引数で渡し、ここでは読み取らない。このモジュールは
+ * import を持たず、もし予算計算が設定を読み込んだり `process.env` を調べたりすると、全呼び出し元の
+ * テストが実行マシンに依存してしまう。2 つが一緒に渡されるのは、同じ問い — このプランが逆監査を
+ * 何ラウンド回してよいか — に両側から答えるものだからである。
  */
 export interface BudgetContext {
   /**
    * The standing `review.reverseAuditRounds` setting, when the operator set a
    * usable one — a settings value, not an environment one. It can only lower
    * the round tier; see `cappedRoundTier`.
+   *
+   * 日本語
+   * オペレーターが有効な値を設定している場合の `review.reverseAuditRounds` 設定値（環境変数ではなく
+   * 設定ファイルの値）。ラウンドティアを下げることしかできない。`cappedRoundTier` を参照。
    */
   operatorRoundCap?: number;
   /**
@@ -68,6 +117,14 @@ export interface BudgetContext {
    * one: it is a liveness bound the round gate enforces, not a kill the
    * reduction was sized against, and it must not cut a healthy local run's
    * recall at plan time. `hasReviewDeadline` answers this question.
+   *
+   * 日本語
+   * この実行に「明示的な」時計があるか — ゲートが尊重する値の `QWEN_REVIEW_DEADLINE_EPOCH`、
+   * またはキャプチャが記録した `--deadline <分>` のいずれか。huge ティアの「完走可能性のための削減」を
+   * 適用するかどうかを決める（`HUGE_REVERSE_AUDIT_ROUNDS` 参照）。キャプチャが自前で書き込む既定の
+   * 期限（lib/deadline.ts）は意図的にこれに含めない。それはラウンドゲートが強制する生存性
+   * （liveness）の上限であって、削減の根拠となった強制終了ではなく、健全なローカル実行の再現率
+   * （recall）をプラン作成時に削ってはならないからである。この問いには `hasReviewDeadline` が答える。
    */
   hasDeadline?: boolean;
   /**
@@ -75,10 +132,18 @@ export interface BudgetContext {
    * recorded round cap reads the SAME topology the fix-audit posture flips
    * (`isFixAuditRound`), instead of stamping the small tier's ten rounds on
    * a plan whose builder will enforce the territory tier's five.
+   *
+   * 日本語
+   * キャプチャコマンドが下した増分（incremental）判定（あれば）。これにより、記録されるラウンド上限が
+   * 修正監査（fix-audit）姿勢が切り替えるのと「同じ」トポロジーを読む（`isFixAuditRound`）。
+   * そうしないと、ビルダーが領域ティアの 5 を強制するプランに small ティアの 10 ラウンドを
+   * 記録してしまう。
    */
   incremental?: unknown;
 }
 
+// 【補足】reviewBudget() の戻り値。プランの `budget` フィールドとして JSON 保存され、
+// agent-prompt.ts（エージェントへの指示書生成）や compose-review.ts などが読み返す。
 export interface ReviewBudget {
   /**
    * How many of the low tier's directed angles to walk (Step 3C, A–F).
@@ -87,6 +152,13 @@ export interface ReviewBudget {
    * ones defined by *how they walk* rather than by a topic — line-by-line,
    * removed behaviour, and the language's own pitfalls — and each is answerable
    * on a diff of any size. The rest earn their turn as there is more to see.
+   *
+   * 日本語
+   * low ティアで走査する指向性観点（Step 3C の A〜F）の数。
+   *
+   * 常に 3 以上。常に走査する価値のある 3 つは、トピックではなく「どう走査するか」で定義される
+   * もの — 1 行ずつ読む、削除された振る舞い、その言語特有の落とし穴 — であり、どれもどんなサイズの
+   * 差分にも適用できる。残りは見るべきものが増えるにつれて順番が回ってくる。
    */
   inlineAngles: number;
   /**
@@ -95,6 +167,12 @@ export interface ReviewBudget {
    * This is a stopping signal, not a finding quota: a clean diff may still
    * report nothing after the re-pass. Capping it by the number of changed
    * files keeps a one-file fix from being pressured to invent four findings.
+   *
+   * 日本語
+   * 指摘候補数がこれを下回ったら、low effort では決定的な再走査（re-pass）を 1 回行う義務がある。
+   *
+   * これは停止シグナルであって指摘のノルマではない。きれいな差分なら再走査後も何も報告しなくてよい。
+   * 変更ファイル数で上限を掛けることで、1 ファイルの修正に 4 件の指摘をでっち上げる圧力をかけない。
    */
   candidateFloor: number;
   /**
@@ -105,6 +183,13 @@ export interface ReviewBudget {
    * entirely in view, a second reader of the same few hunks is the same reader:
    * there is no "what did the first pass not get to" when the first pass got to
    * all of it.
+   *
+   * 日本語
+   * low ティアの「隙間掃除（gap sweep）」を実行するか。
+   *
+   * sweep は重複排除済みの指摘一覧を持った新しいレビュアーとして差分を読み直し、一覧に無いものだけを
+   * 探す。全体を一度に視野に収められる小さな差分では、同じ数ハンクを読む 2 人目は 1 人目と同じである。
+   * 1 回目で全部を見たなら「1 回目が手を付けられなかった部分」は存在しない。
    */
   sweep: boolean;
   /**
@@ -116,6 +201,14 @@ export interface ReviewBudget {
    * domain every time, because forty lines are usually all one thing. Dominance
    * is only meaningful once there is enough code for a diff to have been about
    * several things and not be.
+   *
+   * 日本語
+   * Agent 8（差分特化の専門家ファインダー）の起動数上限（high effort のみ）。
+   *
+   * 下限未満ではゼロであり、これがこのフィールドの本質的な半分である。専門家は「1 つのドメインが
+   * 差分を支配している」ときに起動されるが、それは判断であり、40 行についての判断は毎回支配的ドメインを
+   * 見つけてしまう（40 行はたいてい 1 つのことしかしていないため）。支配性は、差分が複数のことに
+   * 関わり得るだけのコード量があって初めて意味を持つ。
    */
   specialistCap: number;
   /**
@@ -125,6 +218,13 @@ export interface ReviewBudget {
    * re-stated in the skill's prose and in whatever reads it. It is a property of
    * how much a verifier can re-trace before its quality collapses on the tail of
    * its list, which is a fact about the verifier and not about the diff.
+   *
+   * 日本語
+   * Step 4 の検証エージェント 1 体あたりの指摘数 — 検証エージェントは `ceil(N / verifyShard)` 体。
+   *
+   * 意図的に固定値。スキルの文章とそれを読む側で別々に書かれないよう、数値の置き場所を 1 つにする
+   * ためにここにある。検証役が一覧の後半で品質を落とさずに追跡し直せる量の性質であり、差分ではなく
+   * 検証役についての事実である。
    */
   verifyShard: number;
   /**
@@ -141,6 +241,17 @@ export interface ReviewBudget {
    * findings from the evidence in hand, and disclose what it did not get to
    * — a disclosed gap feeds the whiff and receipt machinery; an undisclosed
    * crawl only feeds the wall clock.
+   *
+   * 日本語
+   * すべてのファインダー/監査役の指示書（brief）に埋め込む、ツール呼び出し回数のソフト上限。
+   * 検証役（負荷は `verifyShard` が制御）と Build & Test（呼び出しは決定的なコマンド）には適用しない。
+   *
+   * ファンアウトの 1 波の所要時間は最も遅いエージェントで決まり、最も遅いのは決まって「迷子」の
+   * エージェントである。同じ 14 エージェントの波を 2 回測ったところ 11.7 分と 41 分で、差は個々の
+   * エージェントがツリー探索に 40〜100 回のモデル呼び出しを費やしたことによる。同程度の差分で健全な
+   * エージェントは 25〜45 回に収まる。上限はソフトである: 指示書はエージェントに、予算に達したら
+   * 探索をやめ、手元の証拠から指摘を書き、手が回らなかったものを申告するよう伝える。申告された隙間は
+   * whiff/receipt の仕組みに流れるが、申告されない這い回りは所要時間を増やすだけである。
    */
   agentToolBudget: number;
   /**
@@ -174,6 +285,30 @@ export interface ReviewBudget {
    * the reverse audit is a dimension of the high-effort contract. What the CLI
    * writes here is a tier value, or — when the operator set a
    * `review.reverseAuditRounds` ceiling below it — that ceiling.
+   *
+   * 日本語
+   * 逆監査（reverse audit）ループのラウンド上限。**トポロジーごとに 1 つの値**
+   * （`reverseAuditRoundTier`）: 3A 差分では `SMALL_REVERSE_AUDIT_ROUNDS`、3B では
+   * `LARGE_REVERSE_AUDIT_ROUNDS`、完全なループがどんな予算内にも終わらないほど大きな差分では
+   * 削減された `HUGE_REVERSE_AUDIT_ROUNDS`。
+   *
+   * 逆監査の 1 ラウンドは、増えていく指摘一覧に照らして差分を読み直すので、コストは差分に比例する。
+   * 3A では監査役 1 体、3B では退役していないチャンクごとに 1 体、4,000 行の PR では 1 ラウンド約 90 分で、
+   * 5 ラウンドだけで（450 分）ファンアウトや後処理を数える前に CI の 6 時間上限を超える。この開きが
+   * 1 つの数値にしない理由である: 同じ上限で 1 エージェントと 19 並列のファンアウトを値付けできない。
+   * 時間予算付きの CI 実行では、収まらないラウンドは期限ゲートが既に拒否する。この静的上限はその下の
+   * 安全帯（belt）である。ローカル実行にも期限 — プランの既定値（`lib/deadline.ts`）— はあるが、
+   * それはこの上限での健全な実行が費やす時間より「上」に設定された生存性の上限なので、ローカルでは
+   * 上限ラウンドまでに収束しなかったループを止めるのは依然としてこの上限であり、huge ティアの削減は
+   * 適用されない。削減は実行が収まらなければならない天井への対応であり、既定の期限はそうではない
+   * ため、明示的な時計の無い巨大差分は 3B ティアとして読む。明示的な期限がある場合 huge ティアは
+   * 2 ではなく 3 に削減される — 2 で収束できないからではなく（全ラウンド空振りの 1・2 ラウンド目の形は、
+   * 収束チェックが上限ゲートより先に走るので、上限 2 以上なら 3 ラウンド目のビルド時に CONVERGED に
+   * 達する）、ホットなチャンクに上限到達前の追加監査ラウンドを 1 回与えるためである。
+   *
+   * 予算はループを何ラウンド回すかを調整するだけで、回すかどうかは決めない: 逆監査は high effort の
+   * 契約の一観点である。CLI がここに書くのはティアの値か、オペレーターがそれより低い
+   * `review.reverseAuditRounds` 上限を設定していればその上限である。
    */
   reverseAuditRounds: number;
 }
@@ -181,6 +316,9 @@ export interface ReviewBudget {
 /**
  * Below this many source lines, a diff is small enough that a second pass over
  * it is the first pass again.
+ *
+ * 日本語
+ * ソース行数がこれ未満の差分は小さく、2 回目の走査は 1 回目の繰り返しにしかならない。
  */
 const SWEEP_FLOOR = 25;
 
@@ -196,6 +334,16 @@ const SWEEP_FLOOR = 25;
  * that arithmetic does not hold, and it stopped loops that were still
  * confirming Criticals for a saving of ~5 calls. The loop's real terminator
  * is two consecutive dry rounds; every cap here is the belt under it.
+ *
+ * 日本語
+ * **3A** 差分の逆監査ラウンド上限（SKILL.md Step 5 の「プランの `reverseAuditRounds` 上限で止める」）。
+ *
+ * 10 とする理由: 3A では 1 ラウンドが**差分全体を読む監査役 1 体**であり、追加ラウンドは 1 コンテキストに
+ * 収まる小さな差分に対する 1 エージェントにすぎず、レビュー全体の 17〜28 呼び出し（このティア導入前は
+ * 17〜23 なので、追加 5 ラウンドは 5 呼び出し）に比べて安い。5 は 3A の値段だったことはない: それは
+ * 3B の計算（`ラウンド数 × チャンク数`）を当てはまらないトポロジーに適用したもので、まだ Critical を
+ * 確認し続けていたループを約 5 呼び出しの節約のために止めていた。ループの本当の終了条件は 2 回連続の
+ * 空振りラウンドであり、ここの上限はすべてその下の安全帯である。
  */
 export const SMALL_REVERSE_AUDIT_ROUNDS = 10;
 
@@ -205,6 +353,12 @@ export const SMALL_REVERSE_AUDIT_ROUNDS = 10;
  * (`19 × 5 = 95` on PR #6457's shape, before retirement trims the odd
  * rounds). `compose-review` imports it directly as the cap it names when a
  * stop marker arrives without one.
+ *
+ * 日本語
+ * **3B** 差分の逆監査ラウンド上限 — 従来からの値であり、1 ラウンドが退役していないチャンクごとに
+ * 監査役 1 体のコストになる場合には今も正しい値（PR #6457 の形では退役で奇数ラウンドが削られる前で
+ * `19 × 5 = 95`）。`compose-review` は、上限値を伴わない停止マーカーが届いたときに表示する上限として
+ * これを直接 import する。
  */
 export const LARGE_REVERSE_AUDIT_ROUNDS = 5;
 
@@ -229,6 +383,21 @@ export const LARGE_REVERSE_AUDIT_ROUNDS = 5;
  * large 3B diff and gets the 3B tier.
  * Trading recall away to fit a ceiling that is not there is a pure loss, and
  * the tier this reduction cuts from is the one where recall matters most.
+ *
+ * 日本語
+ * 巨大差分向けに削減した上限 — 3。収束の下限 2 より 1 ラウンド多く、上限でループが止まる前に
+ * ホットなチャンクへ使われる。収束可能性のための最小値ではない: 逆監査の収束チェックはラウンド上限
+ * ゲートより先に走るため、全空振りの 1・2 ラウンド目の形は上限 2 以上なら CONVERGED に達する。
+ *
+ * **実行に「明示的な」期限がある場合にのみ適用する** — CI のエポックまたは `--deadline <分>` であり、
+ * プランの既定期限は含まない。巨大差分の方が早く収束するという主張ではない — 明らかにそうではなく、
+ * 欠陥も領域も多いので、再現率の観点では小さい差分より「多い」ラウンドに値する。これは壁（時間の天井）
+ * についての主張である: 約 90 分のラウンド 5 回は CI の 6 時間上限に収まらず、途中で強制終了された
+ * レビューは何も投稿しない。だから報告される 3 ラウンドは失われる 5 ラウンドに勝る（実測。DESIGN.md
+ * — The six-hour timeouts）。そのような天井が無い場合 — `QWEN_REVIEW_DEADLINE_EPOCH` もフラグも無く、
+ * 唯一の期限が健全な実行より上に設定されたプラン既定値であるローカル実行 — は前提が無いので削減も無い:
+ * その巨大差分は単なる大きな 3B 差分として 3B ティアを得る。存在しない天井に合わせて再現率を手放すのは
+ * 純粋な損失であり、しかもこの削減が削るのは再現率が最も重要なティアである。
  */
 export const HUGE_REVERSE_AUDIT_ROUNDS = 3;
 
@@ -242,6 +411,14 @@ export const HUGE_REVERSE_AUDIT_ROUNDS = 3;
  * measure) slightly over-counts against source body lines, which only ever
  * makes this fire a little EARLIER — the safe direction for a
  * finishability gate.
+ *
+ * 日本語
+ * 差分を「巨大（huge）」とみなす実効行数のしきい値。巨大差分では逆監査に上限が掛かり、Agent 8 の
+ * 専門家は起動されない。タイムアウト調査から決めた: 何も投稿せずに終わった 6 時間の CI レビューは
+ * 4,000〜5,300 行の PR だった（逆監査 1 ラウンドだけで約 90 分）。3,000 はその帯より余裕をもって下で
+ * 発動しつつ、一般的なケースには完全なループを残す。`effective`（プランのソース重み付き行範囲指標）は
+ * ソース本体の行数よりやや多めに数えるが、それはこのしきい値を少し「早く」発動させるだけで、完走可能性
+ * ゲートとしては安全側である。
  */
 const HUGE_DIFF_FLOOR = 3000;
 
@@ -249,17 +426,26 @@ const HUGE_DIFF_FLOOR = 3000;
  * The topology gate's two numbers — the same pair the skill's prose turns on
  * (SKILL.md Step 3: "`srcDiffLines` ≤ 500 and `diffLines` ≤ 3200 — use the
  * dimension fan-out in Step 3A").
+ *
+ * 日本語
+ * トポロジーゲートの 2 つの数値 — スキルの文章が判定に使うのと同じ組
+ * （SKILL.md Step 3:「`srcDiffLines` ≤ 500 かつ `diffLines` ≤ 3200 なら Step 3A の観点別ファンアウトを使う」）。
  */
 const FAN_OUT_SRC_FLOOR = 500;
 const FAN_OUT_TOTAL_FLOOR = 3200;
 
-/** A plan, as far as a size-derived decision needs it. */
+/** A plan, as far as a size-derived decision needs it. （サイズ由来の判定に必要な範囲でのプラン。） */
+// 【補足】フィールドが `unknown` なのは、プランが JSON ファイルから読み戻された未検証の値であり、
+// 古い CLI のプランや手編集・破損したプランも来得るため。各関数が型チェックしてから使う。
 export interface DiffSize {
   srcDiffLines?: unknown;
   diffLines?: unknown;
   /**
    * The capture command's incremental ruling, carried so the fix-audit
    * posture can reach the topology gate — see `isFixAuditRound`.
+   *
+   * 日本語
+   * キャプチャコマンドの増分判定。修正監査姿勢がトポロジーゲートに届くよう運ばれる。`isFixAuditRound` 参照。
    */
   incremental?: unknown;
 }
@@ -283,7 +469,23 @@ export interface DiffSize {
  * import-free; the topology gate and the round-cap tier read it here, and
  * the floor's fix-audit arm plus the brief builder's posture frame read it
  * back directly.
+ *
+ * 日本語
+ * このプランが Critical 限定姿勢の**修正監査ラウンド（fix-audit round）**か — つまり、キャプチャが
+ * そのラウンドの投稿姿勢を Critical のみに解決した増分再レビューか（issue #10104）。
+ *
+ * この事実は `effort` と同じ理由で、呼び出し側の引数ではなく必ずプランから読む: 呼び出し側が主張できる
+ * 形は、いずれ主張されてしまう形である。キャプチャコマンド（`fetch-pr`）は、姿勢が解決され「かつ」
+ * ラウンドがアンカーに範囲限定された場合にだけ `incremental.posture` を書く。この読み手はさらに scope の
+ * 存在も要求する — 全範囲の差分に対して姿勢を主張する手編集プランが、全範囲に必要なロスターを縮めては
+ * ならない。不正な形はすべて「修正監査ラウンドではない」= 通常の完全な形として読む。それが安全側である。
+ *
+ * import を持たないモジュールである必要があるため `isTerritoryFanOut` の隣に置いている。トポロジーゲートと
+ * ラウンド上限ティアはここで読み、フロアの fix-audit 分岐と指示書ビルダーの姿勢フレームは直接読み返す。
  */
+// 【補足】`plan?.incremental` のオプショナルチェーン `?.` は、plan が null/undefined なら例外を出さず
+// undefined を返す（Java の null チェックを簡潔に書いたもの）。`as { ... }` は型アサーション（実行時の
+// 変換は無く、コンパイラへの宣言のみ）なので、その後の typeof チェックで実際の型を確かめている。
 export function isFixAuditRound(plan: { incremental?: unknown }): boolean {
   const inc = plan?.incremental;
   if (typeof inc !== 'object' || inc === null) return false;
@@ -305,6 +507,16 @@ export function isFixAuditRound(plan: { incremental?: unknown }): boolean {
   // stricter than the builder's only where the builder would still render
   // an incremental frame (an interaction-only scope): that then reads as
   // the ordinary full shape — the safe direction, as always here.
+  //
+  // 日本語
+  // scope は指示書ビルダーが適用するのと同じ基準 — 空でないアンカーと、本当に配列である差分ファイル
+  // 一覧 — を満たさなければならない。そうでないと、`incrementalScopeOf` が拒否する scope の横に姿勢が
+  // あるとき、指示書は全範囲に戻るのにロスターだけが縮み、1 つのプランについて 2 つの読み手が食い違う。
+  // 基準はビルダー自身の一覧の読み方に合わせている: `incrementalScopeOf` は文字列でない要素だけを拒否し、
+  // '' は受理した「後で」除外する。だから有効なパスと空文字列が混ざった一覧はビルダー側で増分フレームを
+  // 描画するので、ここでも姿勢を有効にしなければならない（全か無かの基準では、指示書は狭まるのに
+  // 以下の読み手は全範囲になっていた）。ビルダーより厳しいのは、ビルダーがそれでも増分フレームを描画する
+  // 場合（interaction のみの scope）だけで、そのときは通常の完全な形として読む — ここでは常にそれが安全側。
   const scope = rec.scope as
     | { anchor?: unknown; deltaFiles?: unknown }
     | null
@@ -333,7 +545,20 @@ export function isFixAuditRound(plan: { incremental?: unknown }): boolean {
  * which changed" is a seam pointing at nothing). Lives here beside
  * `isFixAuditRound` for the same reason it does: this module is
  * import-free, so every reader can reach it without a cycle.
+ *
+ * 日本語
+ * プランの `incremental.scope.interaction[]` の 1 エントリを受理するかの判定。全ての読み手（#10136）—
+ * エントリの scope 種別を描画する指示書ビルダーと、`compose-review` のラウンド形状の開示 — で共有する。
+ * 基準が 2 つあると、指示書が描画しなかったエントリを本文が数えてしまう。（ロスターは
+ * `isFixAuditRound` だけを通してプランを読み、エントリは開かない。）
+ *
+ * 指示書が描画しないものはすべて `null`: パスが無い、生き残る `importsChanged` の辺が無い（エントリは
+ * その辺そのものであり、「 を import していて、それが変わったから」は何も指さない継ぎ目である）。
+ * `isFixAuditRound` と同じ理由でここに置く: このモジュールは import を持たないので、どの読み手からも
+ * 循環なしに到達できる。
  */
+// 【補足】戻り値型 `{ ... } | null` はユニオン型（Java なら null 許容の戻り値に相当）。
+// `(p): p is string => ...` は型ガード付きの filter で、結果の配列型を string[] に絞り込む。
 export function interactionEntryOf(raw: unknown): {
   path: string;
   importsChanged: string[];
@@ -360,7 +585,17 @@ export function interactionEntryOf(raw: unknown): {
  * in `roster.ts` because it is a *size* ruling and this module is where size
  * rulings live; `roster.ts` imports it back (this module has no imports of its
  * own, so the direction cannot cycle).
+ *
+ * 日本語
+ * トポロジーゲートのコード版。
+ *
+ * スキルの文章が判定に使うのと同じ 2 つの数値。ロスター、読み手、ラウンド上限が「どのファンアウトが
+ * 必要だったか」で食い違わないようにここにある — 食い違うと、本来起動すべきでなかった 11 体の
+ * エージェントを起動し忘れたとレビューが指摘される形で表に出る。`roster.ts` ではなく `budget.ts` に
+ * あるのは、これが「サイズ」の判定であり、サイズの判定はこのモジュールに置くから。`roster.ts` はこれを
+ * import し返す（このモジュール自身は import を持たないので、依存方向が循環しない）。
  */
+// 【補足】true = 3B（領域/チャンクごとのファンアウト）、false = 3A（観点ごとのファンアウト）。
 export function isTerritoryFanOut(plan: DiffSize): boolean {
   // A fix-audit round keeps the territory shape whatever its size: the
   // narrowed delta is usually 3A-sized, but the round's whole point is one
@@ -371,6 +606,14 @@ export function isTerritoryFanOut(plan: DiffSize): boolean {
   // tier reads the same posture beside `sizeTier` (which never sees it, so
   // the default wall stays a size ruling) — so none of them can disagree
   // about which fan-out the round owed.
+  //
+  // 日本語
+  // 修正監査ラウンドはサイズにかかわらず領域（territory）形を保つ: 狭めた差分はたいてい 3A サイズだが、
+  // このラウンドの要点は修正コミットの領域ごとに説明責任を持つ監査役を 1 体置くことであり、姿勢が
+  // Critical 以外の指摘を保留する差分を 14 の観点レンズで歩き直すことではない。ここで判定することで
+  // 「述語は 1 つ」の契約が守られる — ロスターとトポロジー不一致の注記はこのゲートを読み、ラウンド上限
+  // ティアは `sizeTier` の隣で同じ姿勢を読む（`sizeTier` 自体は姿勢を見ないので、既定期限はサイズの
+  // 判定のまま）— ため、どれもラウンドが必要としたファンアウトについて食い違えない。
   if (isFixAuditRound(plan)) return true;
   const src = Number(plan?.srcDiffLines ?? 0);
   const total = Number(plan?.diffLines ?? 0);
@@ -407,6 +650,31 @@ export function isTerritoryFanOut(plan: DiffSize): boolean {
  * exactly like a zero-line diff. A numeric-string size (`"1"`) coerces too,
  * which would have let a hand-edited huge plan reach the SMALL tier through
  * the very clamp `reverseAuditRoundCap` adds to prevent it.
+ *
+ * 日本語
+ * この差分の**トポロジー**に応じた逆監査ラウンド上限。
+ *
+ * トポロジーごとに 1 つの数値とする。上限を掛ける対象のコストが、トポロジー間で 2 桁違うからである:
+ * 3A のラウンドは監査役 1 体（数分）、3B のラウンドは退役していないチャンクごとに 1 体、巨大差分の
+ * ラウンドは約 90 分。だから単一の上限は一方の端で無意味か他方の端で致命的になり、5 は両方だった —
+ * 巨大ケース（何も投稿しなかった 6 時間の CI レビュー）を抑えるには緩すぎ、3A ではまだ Critical を
+ * 確認していたループを止めるほど厳しすぎた。
+ *
+ * huge ティアを最初に判定し、それが優先する: これは「完走可能性」の判定であり、巨大差分はそもそも
+ * 構造上領域ファンアウトになる。
+ *
+ * 使えるサイズを持たないプラン — 古い CLI のもの、または壊れたもの — は LARGE ティアとして読む。
+ * これは現在すべてのプランが得ている値なので、バージョン差異のケースが今より多くのラウンドを渡される
+ * ことは無く、上限としては安全側である（このモジュールの他のフォールバックは「カバレッジを増やす」側に
+ * 倒すが、これは「コストを減らす」側に倒す。サイズ不明のプランは 5,800 行のものかもしれないから）。
+ *
+ * **使えるかどうかは型変換の前に判定し、後ではない。** `Number()` は `null`、`''`、`false`、`[]` を
+ * 有限の `0` に変えるので、変換してから `isFinite` で確かめると、これらを使える値とみなしてサイズ不明の
+ * プランに SMALL ティア — 最も高価なティア — を渡してしまう（一方で兄弟の `{}` は正しくフォールバック
+ * する）。この形は仮定ではない: `JSON.stringify` は `NaN` の行数を `null` として書くので、まさにこの
+ * フォールバックが想定する壊れたプランは 0 行の差分とそっくりな形で届く。数値文字列（`"1"`）も変換
+ * されてしまうため、手編集された巨大プランが、`reverseAuditRoundCap` がそれを防ぐために加えたクランプ
+ * そのものを通って SMALL ティアに届いてしまうところだった。
  */
 export function reverseAuditRoundTier(
   size: DiffSize,
@@ -422,6 +690,13 @@ export function reverseAuditRoundTier(
       // block rides along. Huge and large need no override: large is
       // already the territory tier, and huge is a finishability ruling that
       // still wins.
+      //
+      // 日本語
+      // 修正監査ラウンドは、狭めた差分の大きさにかかわらず、切り替わった先の領域ティア
+      // （`isTerritoryFanOut`）で値付けする。姿勢は `sizeTier` の中ではなく「ここで」読む: そちらは既定期限も
+      // 共有するサイズの判定であり、姿勢はサイズではない — 同じプランは増分ブロックの有無にかかわらず同じ
+      // サイズと読まれなければならない。huge と large には上書き不要: large は既に領域ティアであり、huge は
+      // 依然として優先する完走可能性の判定である。
       return isFixAuditRound(size)
         ? LARGE_REVERSE_AUDIT_ROUNDS
         : SMALL_REVERSE_AUDIT_ROUNDS;
@@ -430,6 +705,11 @@ export function reverseAuditRoundTier(
       // applies only where there is one — an EXPLICIT clock; the plan's
       // default wall is not one. Without that a huge diff is simply a large
       // 3B diff and gets the 3B tier — see `HUGE_REVERSE_AUDIT_ROUNDS`.
+      //
+      // 日本語
+      // huge の削減は「壁の内側に収まる」ための判定なので、壁がある場合 — 明示的な時計がある場合 — に
+      // だけ適用する。プランの既定期限は壁ではない。それが無ければ巨大差分は単なる大きな 3B 差分であり
+      // 3B ティアを得る — `HUGE_REVERSE_AUDIT_ROUNDS` 参照。
       return hasDeadline
         ? HUGE_REVERSE_AUDIT_ROUNDS
         : LARGE_REVERSE_AUDIT_ROUNDS;
@@ -437,11 +717,15 @@ export function reverseAuditRoundTier(
     default:
       // `sizeTier` is exhaustive; the default is the lint rule's, and reads
       // the same tier the unsized fallback does.
+      // 日本語: `sizeTier` は網羅的なので default は lint ルールのためのもので、サイズ不明時の
+      // フォールバックと同じティアを読む。
       return LARGE_REVERSE_AUDIT_ROUNDS;
   }
 }
 
-/** The three topologies a plan's size selects — see `sizeTier`. */
+/** The three topologies a plan's size selects — see `sizeTier`. （プランのサイズが選ぶ 3 つのトポロジー。`sizeTier` 参照。） */
+// 【補足】文字列リテラルのユニオン型。Java の enum に近いが、実体はただの文字列で、
+// switch での網羅性をコンパイラがチェックできる。
 export type SizeTier = 'small' | 'large' | 'huge';
 
 /**
@@ -456,13 +740,27 @@ export type SizeTier = 'small' | 'large' | 'huge';
  *
  * An unusable pair (a corrupted plan, a `null` where `JSON.stringify` wrote a
  * `NaN`) reads as LARGE — the tier the flat, pre-tiering cap belonged to.
+ *
+ * 日本語
+ * 検証済みの行数だけから決まるプランのトポロジーティア。
+ *
+ * このモジュールのサイズ依存の判定 — 上記のラウンド上限と既定のレビュー期限（lib/deadline.ts）— が
+ * 読む「唯一の」導出であり、同じプランについての 2 つの判定がサイズで食い違わないようにする。かつて
+ * `reverseAuditRoundTier` が修正されたのとまったく同じ欠陥 — 同じ 2 数値の独立した 2 つの導出のうち、
+ * 一方が他方の拒否したゴミ値を素通りさせた — のために、そこから切り出された。
+ *
+ * 使えない組（壊れたプラン、`JSON.stringify` が `NaN` を書いた `null`）は LARGE と読む — ティア導入前の
+ * 固定上限が属していたティアである。
  */
+// 【補足】usableLineCount は型ガード（`v is number`）なので、2 行目の if を通過した後は
+// src/total が number 型に絞り込まれ、effectiveLines に渡せる。
 export function sizeTier(size: DiffSize): SizeTier {
   const src = size?.srcDiffLines;
   const total = size?.diffLines;
   if (!usableLineCount(src) || !usableLineCount(total)) return 'large';
   if (effectiveLines(src, total) >= HUGE_DIFF_FLOOR) return 'huge';
   // The validated pair, not `size` again — see the note above.
+  // 日本語: `size` を再度渡すのではなく検証済みの組を渡す — 上の注記を参照。
   return isTerritoryFanOut({ srcDiffLines: src, diffLines: total })
     ? 'large'
     : 'small';
@@ -495,7 +793,31 @@ export function sizeTier(size: DiffSize): SizeTier {
  * it leaves no round at all for a loop that reports anything, so the first
  * finding makes the stop non-converged. Either way the purchase is a capped
  * verdict rather than a cheaper review.
+ *
+ * 日本語
+ * トポロジーティアとオペレーターの要求から、記録すべきラウンド上限を決める — **オペレーターは
+ * 下げることしかできない。**
+ *
+ * この非対称性がこのつまみの設計のすべてであり、設定を許すことへの臆病さではない。引き上げを拒否するのは、
+ * 設定可能な単一の数値こそがティア化で取り除いたものだからである: 1 ラウンドは小さい差分では
+ * エージェント 1 体、巨大差分では約 90 分なので、オペレーターが選んだ 1 つの回数は少なくとも 1 つの
+ * トポロジーで誤りになり、最も誤るのは「何も投稿しない 6 時間レビューを止める」ために上限が存在する
+ * トポロジーである。下げる方にはそうした危険はない — ループを早く終わらせるだけである。
+ *
+ * オペレーターが本当に「もっと長く回したい」と言う 2 つの意味は、どちらも別の場所に直接の表現があり、
+ * どちらもラウンド数ではない:「huge ティアが想定するより時間がある」はレビュー期限であり、受付ゲートが
+ * 既にラウンドをそれに照らして値付けしている。「まだ本物の欠陥を見つけている間は続けて」は指摘の性質で
+ * あって、事前に選ぶ数値ではない。
+ *
+ * `HUGE_REVERSE_AUDIT_ROUNDS` 未満も拒否する。`reverseAuditRoundCap` がプラン中でそれを拒否するのと
+ * 同じ理由だが、以前の草稿が挙げた理由ではない。上限 **1** は収束ペアの 2 つ目を拒否するので、ループは
+ * 収束の定義である 2 回の空振り監査を作れず、すべての実行が非収束で止まる。上限 **2** は全空振りの
+ * ループなら収束させる（収束チェックは上限ゲートより先に走る）が、何かを報告したループにはラウンドが
+ * まったく残らないので、最初の指摘で停止が非収束になる。いずれにせよ得られるのは安いレビューではなく
+ * 上限で打ち切られた判定である。
  */
+// 【補足】reviewBudget() から呼ばれる。operatorCap が「整数」かつ「3 以上」かつ「ティア未満」のときだけ
+// それを採用し、それ以外（未設定・不正値・ティア以上）はティアの値をそのまま返す。
 export function cappedRoundTier(
   size: DiffSize,
   operatorCap: number | undefined,
@@ -523,7 +845,18 @@ export function cappedRoundTier(
  * question. `sane()` launders garbage into `0` because its readers (angles,
  * the sweep, the tool budget) have a safe floor to land on; the tier has no
  * such floor — landing on `0` there means "small diff", the costliest cap.
+ *
+ * 日本語
+ * このモジュールがプランのサイズ算出に使ってよい行数: 実在し、有限で、非負の `number`。それ以外 —
+ * 欠落、`null`、数値文字列、真偽値、`NaN`、`Infinity`、負数 — は「サイズ不明」のプランであり、
+ * 「サイズがゼロ」のプランとは別の事実である。
+ *
+ * 下の `sane()` とは意図的に共有「しない」。`sane()` は逆の問いに答える: 読み手（観点数、sweep、
+ * ツール予算）には安全な下限があるので、ゴミ値を `0` に洗い流す。ティアにはそうした下限が無く、
+ * `0` に着地すると「小さい差分」= 最も高価な上限を意味してしまう。
  */
+// 【補足】戻り値型 `v is number` は TypeScript の型述語（type predicate）。true を返した分岐では
+// 呼び出し側で v が number 型として扱われる（Java の instanceof パターンマッチに近い）。
 export function usableLineCount(v: unknown): v is number {
   return typeof v === 'number' && Number.isFinite(v) && v >= 0;
 }
@@ -535,15 +868,23 @@ export function usableLineCount(v: unknown): v is number {
  * has to read, so a large non-source diff counts at a coarser eighth rate.
  * Both size tiers in this module read it, and two copies of it are two size
  * measures that can drift apart inside one budget object.
+ *
+ * 日本語
+ * プランのソース重み付き行範囲指標を 1 か所にまとめたもの。
+ *
+ * 全部が非ソース（ドキュメント、lockfile）の差分でも誰かが読む行はあるので、大きな非ソース差分は
+ * 1/8 という粗いレートで数える。このモジュールの 2 つのサイズティアがこれを読み、コピーが 2 つあると
+ * 1 つの予算オブジェクト内で 2 つのサイズ指標がずれ得る。
  */
+// 【補足】例: src=100, total=2000 → max(100, 250) = 250。
 function effectiveLines(src: number, total: number): number {
   return Math.max(src, Math.floor(total / 8));
 }
 
-/** Below this, "one domain dominates the diff" is not a finding about the diff. */
+/** Below this, "one domain dominates the diff" is not a finding about the diff. （これ未満では「1 つのドメインが差分を支配する」は差分についての所見にならない。） */
 const SPECIALIST_FLOOR = 80;
 
-/** Source lines per additional inline angle, above the always-walk three. */
+/** Source lines per additional inline angle, above the always-walk three. （常に走査する 3 観点に加え、観点を 1 つ追加するのに必要なソース行数。） */
 const LINES_PER_ANGLE = 60;
 
 export const MIN_INLINE_ANGLES = 3;
@@ -557,6 +898,12 @@ export const VERIFY_SHARD = 8;
  * above every healthy per-agent count measured on real reviews (25-45) and
  * below the wandering pathology (40-100+). One extra call per twenty
  * effective lines lets a larger territory earn a longer walk.
+ *
+ * 日本語
+ * 下限は小さい差分の走査が正当に必要とする量（指示書 + チャンクの読み取り + いくつかの外側関数の
+ * 読み取りと grep）。上限は実際のレビューで測った健全なエージェントあたりの回数（25〜45）より上、
+ * 迷走の病理（40〜100 以上）より下に置く。実効 20 行ごとに 1 回追加することで、広い領域ほど長い走査を
+ * 得られる。
  */
 export const MIN_AGENT_TOOL_BUDGET = 30;
 export const MAX_AGENT_TOOL_BUDGET = 60;
@@ -576,7 +923,21 @@ const LINES_PER_TOOL_CALL = 20;
  * see `BudgetContext`. Nothing else in the budget is tunable from outside, and
  * that stays true: the rest of these fields size the work a review owes, and a
  * caller who can shrink them is a caller who shrinks them.
+ *
+ * 日本語
+ * プランのレビュー予算。
+ *
+ * 負数・非有限・欠落の入力は例外を投げずにすべてゼロとして読む: これはプランを書いている最中に計算され、
+ * 行数が `NaN` で届いたためにプランの書き込みが失敗するとレビュー全体が失われるが、予算が下限に着地しても
+ * 失うのは走査不足の小さな差分 1 件だけである。意図的に安い側へ倒す — 下限は「最小」の作業であって最大
+ * ではないので、壊れた入力でも 3 観点を走査し、検証も行う。
+ *
+ * `context` はラウンド上限が依存するマシン側の 2 つの事実を運ぶ（`BudgetContext` 参照）。予算のそれ以外は
+ * 外部から調整できず、今後もそうあり続ける: 残りのフィールドはレビューが負う作業量を決めるものであり、
+ * それを縮められる呼び出し側は実際に縮めてしまう。
  */
+// 【補足】lib/report.ts がプラン（plan.json）作成時に呼び、結果をプランの `budget` に保存する。
+// `context: BudgetContext = {}` はデフォルト引数（省略時は空オブジェクト）。
 export function reviewBudget(
   input: BudgetInput,
   context: BudgetContext = {},
@@ -604,6 +965,12 @@ export function reviewBudget(
     // the per-chunk fan-out already covers the ground. Finishability over
     // an added depth pass, in exactly the band where the review otherwise
     // posts nothing.
+    //
+    // 日本語
+    // 巨大ゾーンでは Agent 8 を起動しない。専門家は基本ファンアウトに上乗せされる差分全体の走査であり、
+    // 完走できないほど大きな差分では、その追加走査こそが投稿ゼロを確定させる限界コストになる — 一方で
+    // チャンクごとのファンアウトが既に範囲をカバーしている。レビューが投稿ゼロになりかねない帯域では、
+    // 追加の深掘りよりも完走を優先する。
     specialistCap:
       src >= SPECIALIST_FLOOR && effective < HUGE_DIFF_FLOOR ? 2 : 0,
     verifyShard: VERIFY_SHARD,
@@ -617,6 +984,14 @@ export function reviewBudget(
     // tier from it would record the SMALL tier's ten rounds for a plan whose
     // size failed to arrive, where the flat cap recorded five. The tier does
     // its own usability check precisely so this call can hand it the truth.
+    //
+    // 日本語
+    // 上で `sane()` した組ではなく「生の」入力を渡す。`sane()` は壊れた数値を `0` に洗い流し、`0` は
+    // 立派な小さい差分なので、それでティアを決めると、サイズが届かなかったプランに（固定上限なら 5 を
+    // 記録したところを）SMALL ティアの 10 ラウンドを記録してしまう。ティアは独自に使えるかどうかを
+    // 検査するので、この呼び出しは真の値をそのまま渡せる。
+    // 【補足】`{ ...input, incremental: ... }` はスプレッド構文で、input の全プロパティをコピーした
+    // 新しいオブジェクトに incremental を追加している。
     reverseAuditRounds: cappedRoundTier(
       { ...input, incremental: context.incremental },
       context.operatorRoundCap,
@@ -668,7 +1043,41 @@ export function reviewBudget(
  * plan): one cannot reach convergence at all, and two leaves no round for a
  * loop that reports anything — see `cappedRoundTier` for why neither buys a
  * cheaper review. Both fall back to the tier, never less.
+ *
+ * 日本語
+ * **プラン**が持つ逆監査ラウンド上限。これを強制または説明する全ての読み手（受付ゲートとコールド
+ * チェックの注記。どちらも `agent-prompt` 内）のためのもの。退役スケジューラは意図的に上限を無視する —
+ * 予定されたコールドチェックを許すかは注記作成側の問いであって、スケジュールの問いではない。
+ *
+ * `plan.budget` ではなくプラン全体を受け取るのは、許容範囲が今やグローバルな帯ではなくプラン「自身の
+ * トポロジーティア」だからである。`hasDeadline` を受け取るのは、巨大差分ではそのティアが時計に依存する
+ * から（明示的な期限ありで 3、なしで 5）。したがってキャプチャ時と異なる時計を見る読み手は異なる帯で
+ * クランプするが、それは重要な方向で安全である: 時計なしでキャプチャされ時計ありで読まれたプランは
+ * 短い方のティアに切られ、その逆は起きない。これで実際に得られるもの（スローガンではなく実際の挙動）:
+ *
+ *  - **手編集したプランはティアをまたげない。** このフィールドは CLI が書くもので、ここには呼び出し側が
+ *    上書きできるものは無い。ティアにクランプすることで、5,800 行のプランに打ち込まれた
+ *    `reverseAuditRounds: 10` は何も得ない（単一の上限 10 なら受け入れていた）。
+ *  - **`reverseAuditRounds` をまったく持たないプラン**（予算導入前の CLI のもの）は、1 つの固定値では
+ *    なく自身のトポロジーのティアとして読まれる。
+ *
+ * これが「しない」こと 2 つ（このコメントの以前の草稿は主張していたが、コードは一度もしていなかった）:
+ *
+ *  - 古い小さいプランを 10 に引き上げることは**しない**。ティア導入前の CLI は `reverseAuditRounds: 5` を
+ *    書き、5 は 3A プランの `[3, 10]` の帯に入るので 5 として尊重される。ティアに到達するのは欠落か
+ *    帯外の値だけである。帯内の値を移行することは、プランが明記する数値を上書きすることを意味し、
+ *    CLI が書いたフィールドの読み手が決してしてはならないことである。
+ *  - 常により多く監査する側に倒すわけでは**ない**。フィールドの無い**巨大**プランは、固定フォールバックが
+ *    5 と読んだところを 3 と読む — 意図的に少なく — ただし明示的な期限のある実行でだけ。期限が無ければ
+ *    huge ティアは 5 でフォールバックは変わらない。削減は完走可能性の判定であり、それが存在するのは
+ *    6 時間走って何も投稿しなかったレビューのためである。
+ *
+ * 範囲は CLI が書く最小の上限 `HUGE_REVERSE_AUDIT_ROUNDS` を下限とする。1 や 2 は帯外（手編集プラン）:
+ * 1 は収束に到達できず、2 は何かを報告したループにラウンドを残さない — どちらも安いレビューにならない
+ * 理由は `cappedRoundTier` を参照。どちらもティアにフォールバックし、それより少なくはならない。
  */
+// 【補足】agent-prompt.ts の逆監査ラウンド受付ゲート等から呼ばれる。
+// 計算: プランの budget.reverseAuditRounds が「整数 かつ 3 ≦ v ≦ ティア」ならそれを、そうでなければティアを返す。
 export function reverseAuditRoundCap(
   plan: unknown,
   hasDeadline: boolean,
@@ -704,7 +1113,25 @@ export function reverseAuditRoundCap(
  *
  * `territoryLines: null` is a whole-diff launch — no territory smaller
  * than the plan's, so the clamped plan allowance is used as-is.
+ *
+ * 日本語
+ * 起動ごとのツール上限: この起動の探索許容量に、この起動の必須読み取り数を「加えた」もの。
+ *
+ * ここの各項はレビューの指摘で形作られた。25,000 行差分の差分全体ロールには 63 回のチャンク読み取りが
+ * 「割り当てられる」— 固定の 60 呼び出し上限では分析が始まる前に読書リストで使い切ってしまうので、必須の
+ * 読み取りは許容量の内側ではなく上に乗せる。範囲限定のエージェント（1 チャンク、1 つの重いファイル）が
+ * 差分全体の上限を継承すると、予算が削るために存在する迷走の余地がそのまま残るので、範囲限定の起動の
+ * 許容量は自身の領域から同じレートで導出する。そしてプランに記録された数値がすべての起動の権威であり
+ * 続ける — スキルは「全ての読み手は 1 つの数値を見る」と約束しているので、範囲限定の導出はプランの許容量を
+ * 「下げる」ことしかできず上げることはできない。またプランの値は両方向に同じ [下限, 上限] 帯へクランプ
+ * される: バージョン差異や手編集で `0.5` や `100000` を持つプランが、3 回や 10 万回の指示書になっては
+ * ならない。
+ *
+ * `territoryLines: null` は差分全体の起動 — プランより小さい領域は無いので、クランプしたプランの許容量を
+ * そのまま使う。
  */
+// 【補足】上の JSDoc は本来 launchToolBudget() の説明だが、間に MAX_TOTAL_TOOL_CALLS の定義が
+// 挟まっているため、エディタのホバー表示では launchToolBudget に紐づかない点に注意。
 /**
  * The hard ceiling on the TOTAL a brief may state. The allowance is
  * clamped, but the reads term comes from the same unchecked-cast plan —
@@ -713,9 +1140,19 @@ export function reverseAuditRoundCap(
  * enough that no legitimate reading list reaches it (a 63-chunk 3B
  * fan-out with paged chunks and the findings list sits well under),
  * low enough that a garbled plan cannot erase the ceiling.
+ *
+ * 日本語
+ * 指示書が提示してよい「合計」の絶対上限。許容量はクランプされるが、読み取り数の項も同じ未検証キャストの
+ * プランから来る — 壊れた `chars` 1e9 が 4 万回呼び出しの指示書として素通りしたことがあり、それはまさに
+ * クランプが不可能にするための数値だった。正当な読書リストが到達しないほど高く（ページ分割チャンクと
+ * 指摘一覧を含む 63 チャンクの 3B ファンアウトでも十分下回る）、壊れたプランが上限を消せないほど低い。
  */
 export const MAX_TOTAL_TOOL_CALLS = 200;
 
+// 【補足】agent-prompt.ts でエージェント起動ごとに呼ばれる。計算手順:
+//   1. base = プランの agentToolBudget を [30, 60] にクランプ（0/不正値なら 30）。
+//   2. 範囲限定の起動なら、領域行数から同じ式で算出した値と base の小さい方を許容量にする。
+//   3. 許容量 + 必須読み取り数 を返す。ただし MAX_TOTAL_TOOL_CALLS（200）を超えない。
 export function launchToolBudget(
   planBudget: number,
   territoryLines: number | null,

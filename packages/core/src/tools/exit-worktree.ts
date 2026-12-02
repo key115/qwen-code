@@ -767,7 +767,8 @@ async function resolveManagedWorktreeFromCwd(
   // 候補が本当に `extracted.repoRoot` の linked git worktree であることを確認し、
   // `worktree.root: "worktrees"` の設定で `~/worktrees/repo` にある独立したリポジトリが、`~/` の管理対象の
   // worktree と誤認されないようにする。
-  // 【補足】linked worktree では `.git` がディレクトリではなくファイル（本体の .git を指す gitdir: 行）になる性質を使って判定する。
+  // 【補足】linked worktree では `.git` がディレクトリではなくファイル（本体の .git を指す gitdir: 行）になる性質を使って判定する
+  // （worktree.root が既定以外に設定されている場合だけ行う）。
   const parsed = parseWorktreeRoot(worktreeRoot);
   if (!parsed.isDefault) {
     try {

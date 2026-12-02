@@ -77,6 +77,9 @@ export const enum ColorMode {
   RGB = 2,
 }
 
+// 【補足】xterm のバッファセル（1 文字分のマス）をラップし、属性・色・カーソル位置かどうかを
+// 比較しやすい形で保持する内部クラス。cell が null の場合は空白セルとして扱う。
+// 既定色は -1 で表す。
 class Cell {
   private readonly cell: IBufferCell | null;
   private readonly x: number;
@@ -163,6 +166,7 @@ class Cell {
     return (this.attributes & attribute) !== 0;
   }
 
+  // 【補足】書式が同じか（文字そのものは比較しない）。カーソル位置のセルは反転表示するため別書式として扱う。
   equals(other: Cell): boolean {
     return (
       this.attributes === other.attributes &&
@@ -175,6 +179,10 @@ class Cell {
   }
 }
 
+// 【補足】現在表示中の画面（ビューポート、terminal.rows 行分）を書式付きトークン列に変換する。
+// scrollOffset: 何行分上へスクロールした位置を表示するか（0 = 最新の画面）。
+// 処理: 各行について左から 1 セルずつ見て、書式が変わるたびにそれまでの文字列を 1 トークンとして確定する
+// （ランレングス的な圧縮）。カーソル位置は inverse（反転）として表現する。
 export function serializeTerminalToObject(
   terminal: Terminal,
   scrollOffset: number = 0,
@@ -185,10 +193,12 @@ export function serializeTerminalToObject(
   const defaultBg = '';
 
   // Clamp scrollOffset to valid range [0, viewportY]
+  // scrollOffset を有効範囲 [0, viewportY] に収める
   const clampedOffset = Math.max(0, Math.min(scrollOffset, buffer.viewportY));
   const startRow = buffer.viewportY - clampedOffset;
 
   // Only show cursor when viewing the live viewport (no scroll)
+  // カーソルは最新のビューポートを表示している（スクロールしていない）ときだけ表示する（-1 は「カーソルなし」）
   const cursorX = clampedOffset === 0 ? buffer.cursorX : -1;
   const cursorY = clampedOffset === 0 ? buffer.cursorY : -1;
 
@@ -255,6 +265,8 @@ export function serializeTerminalToObject(
 }
 
 // ANSI color palette from https://en.wikipedia.org/wiki/ANSI_escape_code#8-bit
+// https://en.wikipedia.org/wiki/ANSI_escape_code#8-bit に基づく ANSI カラーパレット
+// 【補足】256 色: 0〜15 が標準 16 色、16〜231 が 6x6x6 の RGB キューブ、232〜255 がグレースケール 24 段階。
 const ANSI_COLORS = [
   '#000000',
   '#800000',
@@ -514,6 +526,8 @@ const ANSI_COLORS = [
   '#eeeeee',
 ];
 
+// 【補足】xterm の色値を '#rrggbb' 文字列に変換する。RGB モードでは 0xRRGGBB の数値をビットシフトで
+// 各成分に分解し、2 桁の 16 進数にする。PALETTE モードでは ANSI_COLORS から引く。既定色は defaultColor。
 export function convertColorToHex(
   color: number,
   colorMode: ColorMode,

@@ -162,7 +162,9 @@ export interface ErrorData {
  * 日本語
  * 認証情報を消去すべきことを示す独自エラークラス。
  * トークン更新中に 400 エラーが発生した（＝リフレッシュトークンが期限切れまたは無効）場合に投げられる。
- * 【補足】これを受けた SharedTokenManager は保存済み認証情報を削除し、ユーザーに再ログインを求める。
+ * 【補足】これを受けた SharedTokenManager（performTokenRefresh）はメモリキャッシュを消去し、REFRESH_FAILED の
+ * TokenManagerError に変換して投げる。結果として getQwenOAuthClient() はデバイスフローでの再ログインに進む
+ * （requireCachedCredentials 指定時は再ログインを促すエラーになる）。
  * 【注意: 実装との差異】説明は「400 エラー」だが、refreshAccessToken() は 400 と 401 の両方でこのエラーを投げる
  * （投げる前に clearQwenCredentials() でファイルも削除済み）。
  * `public originalError?` はコンストラクタ引数に修飾子を付けて同名フィールドを自動定義する TypeScript の省略記法
@@ -784,7 +786,7 @@ export class QwenOAuth2Client implements IQwenOAuth2Client {
 
 // 【補足】認証 UI に送るイベント名。AuthUri は認可 URL・コードの表示依頼、AuthProgress は進行状況
 // （success / error / timeout / rate_limit 等）、AuthCancel は UI 側からのキャンセル要求（逆方向）。
-// 受信側の例: packages/cli のログインダイアログや packages/vscode-ide-companion の認証通知処理。
+// 受信側の例: packages/cli/src/ui/hooks/useQwenAuth.ts（TUI のログイン状態）、packages/cli/src/acp-integration/acpAgent.ts。
 export enum QwenOAuth2Event {
   AuthUri = 'auth-uri',
   AuthProgress = 'auth-progress',
@@ -820,7 +822,7 @@ export const qwenOAuth2Events = new EventEmitter();
 //   1. SharedTokenManager.getValidCredentials() でキャッシュ（メモリ / oauth_creds.json）から有効な認証情報を得る。
 //      期限切れ間近なら内部で自動更新される。成功すればそのクライアントを返す。
 //   2. 失敗した場合、原因（リフレッシュトークン無し、更新失敗、ネットワークエラー）をログに出す。
-//   3. requireCachedCredentials が true（起動時の初期認証など、対話的ログインをしてはいけない場面）ならエラー。
+//   3. requireCachedCredentials が true（起動時の初期認証や /model でのモデル切り替えなど、対話的ログインをしてはいけない場面）ならエラー。
 //   4. それ以外はデバイスフロー（authWithQwenDeviceFlow）で対話的にログインし、失敗時は理由別のメッセージで例外を投げる。
 // 呼び出し元: packages/core/src/core/contentGenerator.ts の createContentGenerator()。
 export async function getQwenOAuthClient(

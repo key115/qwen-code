@@ -578,7 +578,8 @@ function safeStringify(value: unknown): string {
  * `error_message`、`error_type` 属性）がある場合にスパンを ERROR とする。
  * `success: false` はエラーとして扱わない。拒否・キャンセルされた操作は正常な結果の 1 つであり、失敗ではない。
  * 【注意: 実装との差異】説明に挙がっていないが、実装では `error.message` 属性も ERROR の判定に使っている。
- * また tool_call イベントで status が 'cancelled' のものは、エラー属性より優先して UNSET になる。
+ * 【補足】tool_call イベントで status が 'cancelled' のものは、エラー属性より優先して UNSET になる
+ * （関数本体の先頭のコメント参照）。属性が無ければ OK。
  */
 function deriveSpanStatus(attrs: Record<string, unknown> | undefined): {
   code: SpanStatusCode;

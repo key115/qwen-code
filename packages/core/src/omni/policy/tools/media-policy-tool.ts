@@ -423,8 +423,8 @@ const MAX_OUTPUT_STEM_LENGTH = 48;
  * 防御はせず文書化に留める残存ケース: 同じ元ファイルに対して、自然なバリアントを持たない同一操作を
  * 「異なるチューニング」で 2 回実行した場合 — 例えば異なる高さへの 2 回のダウンスケール — は同じ名前に
  * なり、後の結果が優先される。これは操作が自分自身を上書きするだけで、無関係な成果物を壊すわけではない。
- * 【補足】このコメントは本来 policyOutputFileName() の説明だが、間に policyOutputStem() が挿入されたため
- * 位置が離れている。生成例: `/x/My Video.mov` + operation 'clip' + variant '90s+75s' + '.mp4'
+ * 【補足】このコメントは内容上 policyOutputFileName() の説明だが、直後に policyOutputStem() の JSDoc と
+ * 定義が並んでいるため位置が離れている（【推測】後から policyOutputStem() が切り出されて間に入った）。生成例: `/x/My Video.mov` + operation 'clip' + variant '90s+75s' + '.mp4'
  * → `My-Video-clip-90s+75s.mp4`。
  */
 /**

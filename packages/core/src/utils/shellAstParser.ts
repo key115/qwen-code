@@ -12,8 +12,34 @@
  *   2. `parseShellCommand()`    – parse a command string into a tree-sitter Tree
  *   3. `isShellCommandReadOnlyAST()` – AST-based read-only command detection
  *   4. `extractCommandRules()`  – extract minimum-scope wildcard permission rules
+ *
+ * 日本語
+ * シェル AST パーサー — web-tree-sitter + tree-sitter-bash で実装。
+ *
+ * 提供する機能:
+ *   1. `initParser()`           – パーサーの遅延初期化（lazy）シングルトン
+ *   2. `parseShellCommand()`    – コマンド文字列を tree-sitter の構文木（Tree）にパースする
+ *   3. `isShellCommandReadOnlyAST()` – AST ベースで「読み取り専用コマンドか」を判定する
+ *   4. `extractCommandRules()`  – 最小スコープのワイルドカード権限ルールを抽出する
  */
 
+// 【補足】このファイルの役割:
+// シェルコマンド文字列を tree-sitter-bash（WASM 版）で構文解析し、次の 2 つの判断材料を作る。
+//   (a) 安全性分類: 'read-only' / 'write' / 'unknown' の 3 値（classifyShellCommandSafety 等）。
+//       'unknown' は「安全と断定できない」の意味で、呼び出し側は確認ダイアログを出す側に倒す。
+//   (b) 権限ルール抽出: 「常に許可」用の `git clone *` のような最小スコープのルール文字列。
+// 主な呼び出し元:
+//   - packages/core/src/permissions/permission-manager.ts（isShellCommandReadOnlyAST* で自動許可判定）
+//   - packages/core/src/tools/shell.ts（読み取り専用判定と extractCommandRules による許可ルール生成）
+//   - packages/core/src/core/plan-mode-shell-policy.ts / followup/speculationToolGate.ts（classifyShellCommandSafety*）
+//   - packages/core/src/services/cron-gate.ts / tools/cron-create.ts（extractCommandRules）
+// 関連ファイル: shell-safety-rules.ts（sed/awk の詳細判定）、shellReadOnlyChecker.ts（WASM が
+// 使えない時の正規表現ベースのフォールバック）、git-config-safety.ts（ローカル git 設定の危険検出）。
+// 設計方針: 判断に迷うものは必ず 'unknown'（安全側）に倒す。誤って read-only と判定すると、
+// ユーザー確認なしに書き込み系コマンドが実行されてしまうため。
+
+// 【補足】`import type` は型情報だけを取り込む ESM 構文で、コンパイル後の JS には残らない
+// （Java の import とは異なり実行時の依存を作らない）。実体は initParser() 内で動的 import する。
 import type Parser from 'web-tree-sitter';
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
@@ -27,10 +53,13 @@ import {
   hasShellPatternExpansion,
 } from './shell-safety-rules.js';
 
+// 【補足】文字列リテラルのユニオン型（union type）。Java の enum に近いが、実体は単なる文字列で、
+// この 3 つ以外の値をコンパイル時に弾く。'unknown' は「判定不能＝安全とは言えない」を表す。
 export type ShellCommandSafety = 'read-only' | 'write' | 'unknown';
 type Safety = ShellCommandSafety;
 // ---------------------------------------------------------------------------
 // Constants
+// （定数の定義）
 // ---------------------------------------------------------------------------
 
 /**
@@ -43,6 +72,22 @@ type Safety = ShellCommandSafety;
  * In source / transpiled mode (Vitest, tsx, etc.), the `?binary` specifier is
  * unknown to Node's module resolver and the import throws.  The catch block
  * falls back to reading the file directly from node_modules.
+ *
+ * 日本語
+ * WASM ファイルを Uint8Array として読み込む。
+ *
+ * バンドルモード（wasmBinaryPlugin を使った esbuild ビルド）では、`?binary` 付きの import が
+ * ビルド時に変換されて WASM のバイト列がインライン埋め込みされるため、`dynamicImport` は成功し
+ * すぐにバイト列を返す — 外部のベンダーファイルは不要。
+ *
+ * ソース／トランスパイル実行モード（Vitest、tsx など）では、`?binary` 指定子は Node の
+ * モジュール解決が知らないため import が例外を投げる。catch ブロックで node_modules から
+ * 直接ファイルを読む方法にフォールバックする。
+ *
+ * 【補足】isBundleMode は「このモジュール自身のファイルパスに src/ や dist/src/ を含まない」
+ * ことで判定している（単一ファイルにバンドルされた dist/cli.js から実行されている状況）。
+ * `process.getBuiltinModule?.('fs')` はオプショナルチェーン付き呼び出しで、Node のバージョンに
+ * よって関数が無い場合は undefined になり、`??` で静的 import した fs にフォールバックする。
  */
 async function loadWasmBinary(
   dynamicImport: () => Promise<unknown>,
@@ -60,6 +105,7 @@ async function loadWasmBinary(
   try {
     if (isBundleMode) {
       // Bundle mode: esbuild replaces `?binary` imports with inline Uint8Array.
+      // バンドルモード: esbuild が `?binary` import をインラインの Uint8Array に置き換えている。
       const mod = await dynamicImport();
       const wasmBinary = (mod as { default?: unknown }).default;
       if (wasmBinary instanceof Uint8Array && wasmBinary.byteLength > 0) {
@@ -68,9 +114,13 @@ async function loadWasmBinary(
     }
   } catch {
     // Fall through to node_modules lookup below.
+    // 下の node_modules 探索に処理を流す。
   }
 
   // Source / dev mode: read the file directly from node_modules.
+  // ソース／開発モード: node_modules からファイルを直接読む。
+  // 【補足】ESM には CommonJS の require が無いため createRequire で作り、require.resolve で
+  // パッケージ内ファイルの絶対パスを解決している。
   const require = createRequire(import.meta.url);
   const filePath = require.resolve(fallbackSpecifier);
   return new Uint8Array(nativeFs.readFileSync(filePath));
@@ -79,6 +129,14 @@ async function loadWasmBinary(
 /**
  * Root commands considered read-only by default (no sub-command analysis needed
  * unless explicitly listed in COMMANDS_WITH_SUBCOMMANDS).
+ *
+ * 日本語
+ * デフォルトで読み取り専用とみなすルートコマンド（COMMANDS_WITH_SUBCOMMANDS に明示的に
+ * 載っていない限り、サブコマンド解析は不要）。
+ *
+ * 【注意: 実装との差異】COMMANDS_WITH_SUBCOMMANDS という定数はこのファイルに存在しない。
+ * 実際には git/find/sed/awk/sort/tree/uniq/printf/rg/less/more などは evaluateCommandSafety()
+ * 内の個別分岐で引数まで検査され、ここに載っていても無条件に read-only にはならない。
  */
 const READ_ONLY_ROOT_COMMANDS = new Set([
   'awk',
@@ -116,9 +174,11 @@ const READ_ONLY_ROOT_COMMANDS = new Set([
   'whoami',
 ]);
 
+// 【補足】ファイルシステムを変更することが明らかなルートコマンド。これに一致すると（--help 等を
+// 除き）'write' と判定される。find -exec の中で呼ばれるコマンドの判定にも使う。
 const WRITE_ROOT_COMMAND =
   /^(chgrp|chmod|chown|cp|install|ln|mkdir|mkfifo|mknod|mv|rename|rm|rmdir|shred|touch|truncate|unlink)$/;
-/** Git sub-commands considered read-only. */
+/** Git sub-commands considered read-only. （読み取り専用とみなす git サブコマンド。） */
 const READ_ONLY_GIT_SUBCOMMANDS = new Set([
   'blame',
   'branch',
@@ -133,37 +193,60 @@ const READ_ONLY_GIT_SUBCOMMANDS = new Set([
   'status',
   'describe',
 ]);
+// 【補足】リポジトリや作業ツリーを変更する git サブコマンド。
 const WRITE_GIT_SUBCOMMAND =
   /^(add|am|checkout|cherry-pick|clean|clone|commit|fetch|gc|init|merge|mv|pull|push|rebase|reset|restore|revert|rm|stash|switch)$/;
-/** git remote actions that mutate state. */
+/** git remote actions that mutate state. （状態を変更する git remote のアクション。） */
 const WRITE_GIT_REMOTE_ACTION =
   /^(add|remove|rm|rename|set-branches|set-head|set-url|update)$/;
+// 【補足】外部ヘルパー（外部 diff ツール、textconv フィルタ、GPG 署名検証、ページャ等）を起動しうる
+// git オプション。これらは設定次第で任意プログラムを実行するため、read-only とは断定しない。
 const GIT_EXTERNAL_HELPER_OPTION =
   /^--(?:ext-diff|filters|show-signature|textconv|open-files-in-pager)(?:=|$)/;
+// 【補足】git commit の「値を取る」オプション（-m <msg> など）。値部分（例: メッセージ中の
+// "--help"）をフラグと誤認しないよう、withoutOptionValues() で値を読み飛ばすのに使う。
 const GIT_COMMIT_VALUE_OPTION =
   /^(?:-[CcFmt]|--(?:author|cleanup|date|file|fixup|message|pathspec-from-file|reedit-message|reuse-message|squash|template|trailer))$/;
-/** git branch flags that mutate state. */
+/** git branch flags that mutate state. （状態を変更する git branch のフラグ。） */
 const WRITE_GIT_BRANCH_FLAG =
   /^(?:-[cCdDmMu](?:.|$)|--(?:delete|move|copy|set-upstream(?:-to)?|unset-upstream|create-reflog|edit-description)(?:=|$))/;
+// 【補足】git branch を「一覧表示モード」にするフラグ。これがあればブランチ名引数があっても
+// 作成ではなくフィルタとして扱われる。
 const GIT_BRANCH_LIST_FLAG =
   /^(?:-[alr]|--(?:all|list|remotes|show-current|contains|no-contains|merged|no-merged|points-at))(?:=|$)/;
 
+// 【補足】find の出力先ファイルへ書き込む述語（-fls / -fprint / -fprintf）。
 const BLOCKED_FIND_PREFIXES = ['-fls', '-fprint', '-fprintf'];
+// 【補足】次の引数を値として取る find の述語。値を読み飛ばして誤判定（値を述語と誤認）を防ぐ。
 const FIND_VALUE_PREDICATE =
   /^-(?:[ac]?newer|newer[a-z]{2}|[acm](?:min|time)|context|fstype|gid|group|i?(?:lname|name|path|regex)|inum|links|maxdepth|mindepth|path|perm|printf|regextype|samefile|size|type|uid|used|user|wholename|xtype)$/;
 
+// 【補足】値を取る uniq のオプション。uniq は 2 つ目の位置引数が出力ファイルになるため、
+// 位置引数を正しく数えるのに使う（evaluateUniqSafety）。
 const UNIQ_VALUE_OPTIONS = new Set(
   '-f --skip-fields -s --skip-chars -w --check-chars'.split(' '),
 );
 /**
  * Write-redirection operators in file_redirect nodes.
  * Input-only redirections (`<`, `<<`, `<<<`) are safe.
+ *
+ * 日本語
+ * file_redirect ノード内の書き込みリダイレクト演算子。
+ * 入力専用のリダイレクト（`<`, `<<`, `<<<`）は安全。
  */
 const WRITE_REDIRECT_OPERATORS = new Set(['>', '>>', '&>', '&>>', '>|']);
 
 /**
  * Map of root command → known sub-command sets.
  * Used by `extractCommandRules()` to identify sub-commands vs arguments.
+ *
+ * 日本語
+ * ルートコマンド → 既知サブコマンド集合 のマップ。
+ * `extractCommandRules()` が「サブコマンド」と「引数」を見分けるのに使う。
+ *
+ * 【補足】`Record<string, Set<string>>` は Java の `Map<String, Set<String>>` 相当の
+ * オブジェクト型。ここに無いルートコマンドは、最初の引数がサブコマンドとはみなされず
+ * `<root> *` というルールになる。
  */
 const KNOWN_SUBCOMMANDS: Record<string, Set<string>> = {
   git: new Set([
@@ -535,10 +618,10 @@ const KNOWN_SUBCOMMANDS: Record<string, Set<string>> = {
     'version',
     'wait',
   ]),
-  make: new Set([]), // make targets are positional, not subcommands
+  make: new Set([]), // make targets are positional, not subcommands （make のターゲットは位置引数であり、サブコマンドではない）
 };
 
-/** Docker multi-level sub-command support (e.g., `docker compose up`). */
+/** Docker multi-level sub-command support (e.g., `docker compose up`). （Docker の多段サブコマンド対応（例: `docker compose up`）。） */
 const DOCKER_COMPOSE_SUBCOMMANDS = new Set([
   'build',
   'config',
@@ -571,22 +654,39 @@ const DOCKER_COMPOSE_SUBCOMMANDS = new Set([
 
 // ---------------------------------------------------------------------------
 // Parser Singleton
+// （パーサーのシングルトン）
 // ---------------------------------------------------------------------------
 
+// 【補足】モジュールスコープの変数でシングルトンを保持している（Java の static フィールド相当）。
+// initPromise は初期化中の Promise を共有し、同時に複数の呼び出しが来ても WASM のロードを
+// 1 回だけにするためのもの（二重初期化の防止）。
 let parserInstance: Parser | null = null;
 let bashLanguage: Parser.Language | null = null;
 let parserClass: typeof Parser;
 let initPromise: Promise<void> | null = null;
-/** Set to true permanently once WASM initialisation fails. */
+/** Set to true permanently once WASM initialisation fails. （WASM の初期化に失敗したら以後ずっと true にする。） */
 let parserInitFailed = false;
 
 /**
  * Initialise the tree-sitter Parser singleton.
  * Safe to call multiple times – only the first call does real work.
+ *
+ * 日本語
+ * tree-sitter パーサーのシングルトンを初期化する。
+ * 何度呼んでも安全 — 実際の処理を行うのは最初の呼び出しだけ。
+ *
+ * 【補足】手順:
+ *   1. 既に初期化済みなら即 return。恒久的に失敗済みなら例外（呼び出し側は正規表現版へフォールバック）。
+ *   2. 初期化中なら同じ initPromise を返して完了を待たせる。
+ *   3. web-tree-sitter 本体と tree-sitter-bash の 2 つの WASM を読み込み、Parser を生成する。
+ *   4. 失敗時は状態を破棄して parserInitFailed = true にし、以後の再試行をしない。
+ * packages/core/src/index.ts から initShellAstParser として公開され、起動時の事前ウォームアップ
+ * にも使われる【推測】。
  */
 export async function initParser(): Promise<void> {
   if (parserInstance) return;
   // Once init has permanently failed, skip retrying to prevent hangs.
+  // 初期化が恒久的に失敗した後は、ハングを防ぐため再試行しない。
   if (parserInitFailed)
     throw new Error(
       'tree-sitter WASM failed to initialise; using regex-based fallback',
@@ -595,6 +695,7 @@ export async function initParser(): Promise<void> {
 
   initPromise = (async () => {
     // Dynamically import the web-tree-sitter runtime to minimize synchronous bundle size.
+    // 同期的に読み込まれるバンドルサイズを最小化するため、web-tree-sitter ランタイムは動的 import する。
     const { default: ParserClass } = (await import(
       'web-tree-sitter'
     )) as unknown as { default: typeof Parser };
@@ -619,12 +720,17 @@ export async function initParser(): Promise<void> {
     bashLanguage = null;
     // Mark as permanently failed so callers can use the regex fallback
     // instead of retrying (which could cause the agent to hang).
+    //
+    // 日本語
+    // 恒久的な失敗として記録し、呼び出し側が再試行（エージェントのハングにつながりうる）ではなく
+    // 正規表現ベースのフォールバックを使えるようにする。
     parserInitFailed = true;
     initPromise = null;
     try {
       failedParser?.delete();
     } catch {
       // Preserve the initialization error.
+      // 初期化時のエラーの方を保持する（delete の失敗は握りつぶす）。
     }
     throw err;
   });
@@ -635,6 +741,17 @@ export async function initParser(): Promise<void> {
 /**
  * Parse a shell command string into a tree-sitter Tree.
  * Initialises the parser lazily if needed.
+ *
+ * 日本語
+ * シェルコマンド文字列を tree-sitter の構文木（Tree）にパースする。
+ * 必要に応じてパーサーを遅延初期化する。
+ *
+ * 【補足】返された Tree は WASM 側のメモリを持つため、呼び出し側が使用後に tree.delete() で
+ * 解放する必要がある（JS の GC では回収されない）。
+ * パースが例外になった場合は、WASM パーサーが壊れた可能性があるので古いインスタンスを破棄し、
+ * 新しいインスタンスに差し替える。差し替えにも失敗したら parserInitFailed = true にして
+ * 以後は正規表現版フォールバックに切り替える。いずれの場合も元の例外は再送出する。
+ * 末尾の `!` は非 null アサーション（null でないことをコンパイラに断言する TS 構文）。
  */
 export async function parseShellCommand(command: string): Promise<Parser.Tree> {
   await initParser();
@@ -653,6 +770,7 @@ export async function parseShellCommand(command: string): Promise<Parser.Tree> {
         replacement?.delete();
       } catch {
         // Preserve the parse error.
+        // パース時のエラーの方を保持する。
       }
       bashLanguage = null;
       parserInitFailed = true;
@@ -666,16 +784,24 @@ export async function parseShellCommand(command: string): Promise<Parser.Tree> {
 
 // ---------------------------------------------------------------------------
 // AST Helpers
+// （AST ヘルパー）
 // ---------------------------------------------------------------------------
 
 type SyntaxNode = Parser.SyntaxNode;
 
+// 【補足】変数展開を表す tree-sitter-bash のノード型（$VAR / ${VAR} / $((...))）。
+// 展開結果は実行時まで分からないため、引数に含まれると判定を 'unknown' に倒す材料になる。
 const SHELL_EXPANSION_TYPES = new Set(
   'simple_expansion expansion arithmetic_expansion'.split(' '),
 );
+// 【補足】子に複数の文（statement）を持つだけのノード型。これらは子の安全性を合成して判定する。
 const CHILD_STATEMENT =
   /^(?:pipeline|list|subshell|compound_statement|negated_command)$/;
-/** Collect all descendant nodes of given types. */
+/**
+ * Collect all descendant nodes of given types. （指定した型の子孫ノードをすべて集める。）
+ * 【補足】再帰ではなく明示的なスタックで深さ優先探索する（深いネストでのスタックオーバーフロー回避）。
+ * outermostOnly=true の場合、一致したノードの内側には潜らない（最も外側のものだけ集める）。
+ */
 function collectDescendants(
   node: SyntaxNode,
   types: Set<string>,
@@ -699,6 +825,12 @@ function collectDescendants(
 /**
  * Extract the command_name text from a `command` node.
  * Handles leading variable_assignment(s) gracefully.
+ *
+ * 日本語
+ * `command` ノードから command_name のテキストを取り出す。
+ * 先頭に変数代入（`FOO=1 cmd`）があってもうまく扱う。
+ * 【補足】小文字化して返す。呼び出し側は元の表記（rawRoot）と比べ、大文字混在（`Rm` 等）を
+ * 'unknown' 扱いにしている（evaluateCommandSafety 参照）。
  */
 function getCommandName(commandNode: SyntaxNode): string | null {
   const nameNode = commandNode.childForFieldName('name');
@@ -708,6 +840,11 @@ function getCommandName(commandNode: SyntaxNode): string | null {
 
 /**
  * Argument node extraction using field name iteration.
+ *
+ * 日本語
+ * フィールド名を順に調べて引数ノードを抽出する。
+ * 【補足】tree-sitter の文法では引数ノードに 'argument' というフィールド名が付く。
+ * リダイレクトや変数代入は除外され、純粋な引数だけが順序どおり返る。
  */
 function getArgumentNodes(commandNode: SyntaxNode): SyntaxNode[] {
   const args: SyntaxNode[] = [];
@@ -724,6 +861,11 @@ function getArgumentNodes(commandNode: SyntaxNode): SyntaxNode[] {
  * Strip outer quotes from a token text.
  * tree-sitter preserves quotes in argument text (e.g., `'s/foo/bar/e'`),
  * but for pattern matching we need the unquoted content.
+ *
+ * 日本語
+ * トークンテキストの外側の引用符を取り除く。
+ * tree-sitter は引数テキストに引用符を残したまま返す（例: `'s/foo/bar/e'`）が、
+ * パターン照合には引用符を除いた中身が必要。
  */
 function stripOuterQuotes(text: string): string {
   if (text.length >= 2) {
@@ -737,6 +879,8 @@ function stripOuterQuotes(text: string): string {
   return text;
 }
 
+// 【補足】引数ノードが変数展開やグロブ／ブレース展開などを含むか（＝実行時の実際の引数が
+// 静的に確定しないか）を判定する。含む場合、引数を検査する系のコマンドは 'unknown' に倒される。
 function hasShellExpansion(node: SyntaxNode): boolean {
   return (
     collectDescendants(node, SHELL_EXPANSION_TYPES).length > 0 ||
@@ -745,17 +889,26 @@ function hasShellExpansion(node: SyntaxNode): boolean {
   );
 }
 
+// 【補足】複数の判定結果を合成する。優先順位は write > unknown > read-only。
+// つまり 1 つでも write があれば全体が write、1 つでも unknown があれば unknown になる
+// （パイプや && で繋いだコマンド全体の判定に使う）。`...results` は可変長引数（Java の varargs 相当）。
 function mergeSafety(...results: ShellCommandSafety[]): ShellCommandSafety {
   if (results.includes('write')) return 'write';
   if (results.includes('unknown')) return 'unknown';
   return 'read-only';
 }
 
+// 【補足】`--`（オプション終端）より前の引数だけを返す。`--` 以降はファイル名などの位置引数で、
+// `-` で始まってもオプションではないため、オプション検査の対象から外すのに使う。
 function beforeTerminator(args: string[]): string[] {
   const end = args.indexOf('--');
   return args.slice(0, end < 0 ? args.length : end);
 }
 
+// 【補足】--help / --version が（オプションとして）指定されているか。指定されていると本来の
+// 動作をせず説明を出すだけの可能性があるが、ツールによっては無視されることもあるため、
+// 呼び出し側では read-only でも write でもなく 'unknown' に倒す材料として使う。
+// valueOptions に挙げたオプションの直後の値（例: `-o --help`）は除外する。
 function hasHelp(args: string[], valueOptions: string[] = []): boolean {
   return beforeTerminator(args).some(
     (arg, index, options) =>
@@ -764,6 +917,8 @@ function hasHelp(args: string[], valueOptions: string[] = []): boolean {
   );
 }
 
+// 【補足】valueOption に一致するオプションの直後の「値」を取り除いた引数列を返す。
+// 例: ['-m', '--help', '-a'] → ['-m', '-a']（コミットメッセージ "--help" をフラグと誤認しない）。
 function withoutOptionValues(args: string[], valueOption: RegExp): string[] {
   const result: string[] = [];
   for (let i = 0; i < args.length; i++) {
@@ -773,6 +928,9 @@ function withoutOptionValues(args: string[], valueOption: RegExp): string[] {
   return result;
 }
 
+// 【補足】`-o <file>` / `-o<file>` / `--output <file>` / `--output=<file>` のような出力先指定を検出する。
+// 出力先あり → 'write'、値が欠けている → 'unknown'、指定なし → null（判定に影響しない）。
+// long/short でどちらの形式を見るかを切り替える（例: git diff は --output のみ、tree は -o のみ）。
 function evaluateOutputOption(args: string[], long = true, short = true) {
   for (let i = 0; i < args.length; i++) {
     const arg = args[i]!;
@@ -788,6 +946,15 @@ function evaluateOutputOption(args: string[], long = true, short = true) {
   return null;
 }
 
+// 【補足】git コマンドの安全性判定。手順:
+//   1. 引数なし / --version は read-only。先頭がオプション（例: `git -c x=y ...`）は unknown
+//      （-c で任意の設定＝任意コマンド実行を注入できるため）。
+//   2. invokesHelper: 外部ヘルパー起動オプションや、署名検証を伴う %G? 系フォーマット等の有無。
+//   3. 書き込み系サブコマンドは write。ただし --help や --dry-run / -n 付きは unknown。
+//   4. 読み取り系リストに無いサブコマンドは unknown。
+//   5. diff/log/show の --output、blame の --output は出力ファイルへの書き込み扱い。
+//   6. remote と branch はアクション／フラグ次第で読み取りにも書き込みにもなるので個別に判定。
+// 呼び出し元: evaluateCommandSafety()。
 function evaluateGitSafety(args: string[]): ShellCommandSafety {
   const first = args[0];
   if (!first || first === '--version') return 'read-only';
@@ -863,6 +1030,9 @@ function evaluateGitSafety(args: string[]): ShellCommandSafety {
   return 'read-only';
 }
 
+// 【補足】find コマンドの安全性判定。-delete や -fprint 系は write。-exec/-execdir/-ok/-okdir は
+// 起動されるコマンドを取り出し、書き込み系なら write、kill 系なら processSafety() で判定し、
+// それ以外は unknown（任意コマンド実行になりうるため）。値を取る述語は値を読み飛ばす。
 function evaluateFindSafety(args: string[]): ShellCommandSafety {
   let result: ShellCommandSafety = 'read-only';
   for (let i = 0; i < args.length; i++) {
@@ -904,6 +1074,8 @@ function evaluateFindSafety(args: string[]): ShellCommandSafety {
   return result;
 }
 
+// 【補足】sed / awk はスクリプト内容（sed の w コマンドや -i、awk の system() 等）の解析が必要なため、
+// shell-safety-rules.ts の共通実装に委譲する（正規表現版チェッカーと同じ規則を共有するため）。
 function evaluateSedSafety(args: string[]): ShellCommandSafety {
   return classifySedCommandSafety(args);
 }
@@ -912,6 +1084,8 @@ function evaluateAwkSafety(args: string[]): ShellCommandSafety {
   return classifyAwkCommandSafety(args);
 }
 
+// 【補足】uniq は `uniq [INPUT [OUTPUT]]` の形式で、2 つ目の位置引数が出力ファイルになる。
+// 位置引数が 2 つ以上なら write、そうでなければ read-only。値オプションの値が欠けていたら unknown。
 function evaluateUniqSafety(args: string[]): ShellCommandSafety {
   let positional = 0;
   for (let i = 0; i < args.length; i++) {
@@ -925,6 +1099,12 @@ function evaluateUniqSafety(args: string[]): ShellCommandSafety {
   return positional >= 2 ? 'write' : 'read-only';
 }
 
+// 【補足】kill / killall / pkill の判定。プロセスを終了させる操作は副作用があるので基本は write。
+// ただし次のような「実際にはシグナルを送らない／判定できない」ケースは unknown にする:
+//   - 引数なし・ヘルプ・バージョン表示
+//   - シグナル一覧表示（-l, -L, --list, --table）
+//   - シグナル 0（プロセス存在確認のみ。-0, -s 0, --signal=0 など）
+//   - オプションやシグナル値にシェルのメタ文字（$ ` * ? など）を含み静的に確定しない
 function processSafety(root: string, args: string[]): Safety {
   const options = beforeTerminator(args);
   const signalZero = /^(?:SIG)?0+$/i;
@@ -959,6 +1139,11 @@ function processSafety(root: string, args: string[]): Safety {
   return 'write';
 }
 
+// 【補足】ノード内のコマンド置換 `$(...)` / バッククォート、プロセス置換 `<(...)` を評価する。
+//   - 置換が無い場合: `${var@P}`（プロンプト展開。内部でコマンド置換を実行しうる）があれば unknown、
+//     無ければ read-only。
+//   - 置換がある場合: 中の文を再帰評価し、さらに最低でも unknown とする（置換の結果が
+//     コマンド名や引数になると静的に判定できないため、read-only とは断定しない）。
 function evaluateSubstitutions(node: SyntaxNode): ShellCommandSafety {
   const substitutions = collectDescendants(
     node,
@@ -986,6 +1171,14 @@ function evaluateSubstitutions(node: SyntaxNode): ShellCommandSafety {
   );
 }
 
+// 【補足】単一の `command` ノードの安全性判定（このファイルの中核）。処理の流れ:
+//   1. ルートコマンド名で分岐（書き込み系 / kill 系 / git / find / sed / awk / sort・tree /
+//      uniq / tee / dd / 対話的ページャ等 / その他）。
+//   2. 引数を検査する系のコマンドで引数に変数展開等があれば、read-only を unknown に格下げ。
+//   3. 書き込み判定でも --help 付きなら unknown（ただし個別関数で既に考慮済みのものは除く）。
+//   4. `FOO=bar cmd` のような環境変数付き実行は unknown（PAGER や GIT_* 等で挙動が変わるため）。
+//   5. リダイレクトとコマンド置換の判定を mergeSafety で合成して返す。
+// 呼び出し元: evaluateStatementSafety()。
 function evaluateCommandSafety(commandNode: SyntaxNode): ShellCommandSafety {
   const rawRoot = commandNode.childForFieldName('name')?.text;
   const root = getCommandName(commandNode);
@@ -1063,6 +1256,9 @@ function evaluateCommandSafety(commandNode: SyntaxNode): ShellCommandSafety {
   );
 }
 
+// 【補足】リダイレクトの安全性判定。`>` / `>>` 等のファイルへの書き込みは write。
+// `>&` は `2>&1` のような fd 複製（数字や `-`）なら安全、ファイル名なら write、
+// 展開を含んで行き先が確定しなければ unknown。リダイレクト先のコマンド置換も評価する。
 function evaluateRedirectionSafety(node: SyntaxNode): ShellCommandSafety {
   let result: ShellCommandSafety = 'read-only';
   for (const redirect of node.namedChildren) {
@@ -1088,10 +1284,18 @@ function evaluateRedirectionSafety(node: SyntaxNode): ShellCommandSafety {
   return result;
 }
 
+// 【補足】子の文をすべて評価して合成する。floor は結果の下限（'unknown' を渡すと最良でも unknown）。
 function childrenSafety(node: SyntaxNode, floor: Safety = 'read-only'): Safety {
   return mergeSafety(floor, ...node.namedChildren.map(evaluateStatementSafety));
 }
 
+// 【補足】文（statement）ノード 1 つを評価する再帰の入口。ノード型ごとの扱い:
+//   - command: evaluateCommandSafety
+//   - pipeline/list/subshell/compound_statement/negated_command: 子を合成
+//   - redirected_statement: 本体 + リダイレクトを合成
+//   - 変数代入: 単独の代入文なら read-only（シェル変数の設定のみ）、他と組み合わさると unknown
+//   - 関数定義: unknown
+//   - それ以外（if/for/while/case 等）: 子を評価しつつ最低でも unknown
 function evaluateStatementSafety(node: SyntaxNode): ShellCommandSafety {
   if (node.type === 'command') return evaluateCommandSafety(node);
   if (CHILD_STATEMENT.test(node.type)) return childrenSafety(node);
@@ -1111,6 +1315,12 @@ function evaluateStatementSafety(node: SyntaxNode): ShellCommandSafety {
   return childrenSafety(node, 'unknown');
 }
 
+// 【補足】ローカル git 設定（.git/config）によって、一見読み取り専用の git diff / git status が
+// 任意コマンドを実行しうるかを調べる（diff.external や core.fsmonitor に悪意あるコマンドを
+// 仕込んだリポジトリ対策）。
+//   - cd / pushd の後に git diff/status がある場合は、どのリポジトリの設定が効くか分からないので true。
+//   - それ以外は cwd の設定を getLocalGitConfigRisk()（git-config-safety.ts）で調べる。
+// true を返すと classifyInternal() は 'unknown' を返す。
 function localGitConfigMakesCommandUnsafe(
   root: SyntaxNode,
   cwd: string,
@@ -1140,6 +1350,8 @@ function localGitConfigMakesCommandUnsafe(
   return (usesDiff && risk.diffExternal) || (usesStatus && risk.fsmonitor);
 }
 
+// 【補足】AST が使えない時（正規表現フォールバック時）の上記判定の簡易版。文字列中に git が
+// 現れれば、サブコマンドに関わらずローカル git 設定のリスクで判断する（より保守的）。
 function fallbackGitConfigMakesCommandUnsafe(
   command: string,
   cwd: string,
@@ -1150,6 +1362,13 @@ function fallbackGitConfigMakesCommandUnsafe(
   return risk.diffExternal || risk.fsmonitor;
 }
 
+// 【補足】安全性分類の本体。手順:
+//   1. パースし、空またはパースエラー（root.hasError）なら unknown。
+//   2. トップレベルの各文を評価して合成する。
+//   3. read-only でも行継続 `\` + 改行を含む場合は、それを除去した文字列でも再分類し、
+//      結果が食い違えば unknown（行継続を使った判定すり抜けの防止）。
+//   4. cwd が与えられていれば、ローカル git 設定による危険を確認する。
+// try/finally で、成否に関わらず WASM 側の Tree を必ず解放している。
 async function classifyInternal(
   command: string,
   cwd?: string,
@@ -1176,6 +1395,10 @@ async function classifyInternal(
     tree.delete();
   }
 }
+// 【補足】公開 API: コマンドを 'read-only' / 'write' / 'unknown' に分類する。パーサー初期化失敗を
+// 含むあらゆる例外は catch して 'unknown' を返す（正規表現版へのフォールバックはしない）。
+// 呼び出し元: packages/core/src/core/plan-mode-shell-policy.ts、followup/speculationToolGate.ts。
+// 下の ...InDirectory 版は cwd のローカル git 設定リスクも考慮する。
 export async function classifyShellCommandSafety(
   command: string,
 ): Promise<ShellCommandSafety> {
@@ -1201,8 +1424,22 @@ export async function classifyShellCommandSafetyInDirectory(
  *   - Command substitution ($(), ``)
  *   - Sub-shells, heredocs, etc.
  *
- * @param command - The shell command string to evaluate.
- * @returns `true` if the command only performs read-only operations.
+ *
+ * 日本語
+ * シェルコマンドが読み取り専用かを AST ベースで判定する。
+ *
+ * shellReadOnlyChecker.ts の正規表現ベースの `isShellCommandReadOnly()` を置き換えるもの。
+ * この版は tree-sitter-bash を使い、次のものを正確にパースする:
+ *   - 複合コマンド（&&, ||, ;, |）
+ *   - リダイレクト（>, >>）
+ *   - コマンド置換（$(), ``）
+ *   - サブシェル、ヒアドキュメントなど
+ *
+ * 【補足】'unknown' も false になる（read-only と断定できたときだけ true）。
+ * 呼び出し元: packages/core/src/permissions/permission-manager.ts（自動許可判定）。
+ *
+ * @param command - The shell command string to evaluate. （評価するシェルコマンド文字列）
+ * @returns `true` if the command only performs read-only operations. （読み取り操作のみを行うなら `true`）
  */
 export async function isShellCommandReadOnlyAST(
   command: string,
@@ -1210,6 +1447,9 @@ export async function isShellCommandReadOnlyAST(
   return isShellCommandReadOnlyInternal(command);
 }
 
+// 【補足】cwd 付き版。ローカル git 設定（diff.external / core.fsmonitor）による危険も考慮する。
+// 呼び出し元: packages/core/src/tools/shell.ts、permissions/permission-manager.ts、
+// memory/memory-scoped-agent-config.ts、packages/cli/src/serve/hosted-monitor-session.ts。
 export async function isShellCommandReadOnlyASTInDirectory(
   command: string,
   cwd: string,
@@ -1226,6 +1466,11 @@ async function isShellCommandReadOnlyInternal(
   // If the WASM parser is permanently unavailable (e.g. WASM file missing
   // after a symlinked install), fall back to the regex-based checker so the
   // agent remains functional instead of hanging or crashing.
+  //
+  // 日本語
+  // WASM パーサーが恒久的に使えない場合（例: シンボリックリンク経由のインストールで WASM ファイルが
+  // 見つからない）は、正規表現ベースのチェッカーにフォールバックし、エージェントがハングや
+  // クラッシュせずに動き続けられるようにする。
   if (parserInitFailed) {
     return (
       isShellCommandReadOnly(command) &&
@@ -1238,6 +1483,10 @@ async function isShellCommandReadOnlyInternal(
   } catch {
     // Unexpected runtime failure (e.g. WASM init error on first call) –
     // fall back to the regex-based checker rather than propagating the error.
+    //
+    // 日本語
+    // 予期しない実行時エラー（例: 初回呼び出し時の WASM 初期化エラー）の場合は、
+    // エラーを伝播させずに正規表現ベースのチェッカーにフォールバックする。
     return (
       isShellCommandReadOnly(command) &&
       !(cwd && fallbackGitConfigMakesCommandUnsafe(command, cwd))
@@ -1247,6 +1496,7 @@ async function isShellCommandReadOnlyInternal(
 
 // ---------------------------------------------------------------------------
 // Public API: extractCommandRules
+// （公開 API としての extractCommandRules）
 // ---------------------------------------------------------------------------
 
 /**
@@ -1256,6 +1506,18 @@ async function isShellCommandReadOnlyInternal(
  *   - root + known subcommand + `*` if there are remaining args
  *   - root + `*` if no known subcommand but has args
  *   - root only if the command has no args at all
+ *
+ * 日本語
+ * `command` AST ノードから、単純コマンドのルート + サブコマンドを取り出す。
+ *
+ * 最小スコープの原則に従ったルール文字列を返す:
+ *   - 既知のサブコマンドがあり残りの引数もあれば: ルート + サブコマンド + `*`
+ *   - 既知のサブコマンドは無いが引数があれば: ルート + `*`
+ *   - 引数がまったく無ければ: ルートのみ
+ *
+ * 【補足】先頭のフラグ（`-` で始まる引数）は読み飛ばしてからサブコマンドを探す
+ * （例: `git -C dir status` は `git -C` が先頭フラグなので dir がサブコマンド候補になり、
+ * 既知でないため `git *` になる）。サブコマンド部分は元の大文字小文字のまま出力する。
  */
 function extractRuleFromCommand(commandNode: SyntaxNode): string | null {
   const rootName = getCommandName(commandNode);
@@ -1265,6 +1527,7 @@ function extractRuleFromCommand(commandNode: SyntaxNode): string | null {
   const argTexts = argNodes.map((n) => n.text);
 
   // Skip leading flags to find potential subcommand
+  // 先頭のフラグを読み飛ばし、サブコマンド候補を探す
   let idx = 0;
   while (idx < argTexts.length && argTexts[idx]!.startsWith('-')) {
     idx++;
@@ -1279,6 +1542,7 @@ function extractRuleFromCommand(commandNode: SyntaxNode): string | null {
       rule = `${rootName} ${argTexts[idx]!}`;
 
       // Docker multi-level: docker compose <sub>
+      // Docker の多段サブコマンド: docker compose <sub>
       if (
         rootName === 'docker' &&
         potentialSub === 'compose' &&
@@ -1288,6 +1552,7 @@ function extractRuleFromCommand(commandNode: SyntaxNode): string | null {
         if (DOCKER_COMPOSE_SUBCOMMANDS.has(composeSub)) {
           rule = `${rootName} compose ${argTexts[idx + 1]!}`;
           // Remaining args after compose sub
+          // compose のサブコマンドの後に残りの引数がある場合
           if (idx + 2 < argTexts.length) {
             rule += ' *';
           }
@@ -1296,6 +1561,7 @@ function extractRuleFromCommand(commandNode: SyntaxNode): string | null {
       }
 
       // Remaining args after subcommand
+      // サブコマンドの後に残りの引数がある場合
       if (idx + 1 < argTexts.length) {
         rule += ' *';
       }
@@ -1304,6 +1570,7 @@ function extractRuleFromCommand(commandNode: SyntaxNode): string | null {
   }
 
   // No known subcommand – if there are any args, append *
+  // 既知のサブコマンドが無い — 引数が 1 つでもあれば * を付ける
   if (argTexts.length > 0) {
     rule += ' *';
   }
@@ -1314,6 +1581,12 @@ function extractRuleFromCommand(commandNode: SyntaxNode): string | null {
 /**
  * Recursively extract rules from a statement node.
  * Handles pipeline, list, redirected_statement, etc.
+ *
+ * 日本語
+ * 文ノードから再帰的にルールを抽出する。
+ * pipeline、list、redirected_statement などを扱う。
+ * 【補足】`.filter(Boolean)` は null を除去するイディオム。`as string[]` は型アサーション
+ * （filter では型が絞り込まれないためコンパイラに型を教えている）。
  */
 function extractRulesFromStatement(node: SyntaxNode): string[] {
   switch (node.type) {
@@ -1344,11 +1617,17 @@ function extractRulesFromStatement(node: SyntaxNode): string[] {
     case 'variable_assignment':
     case 'variable_assignments':
       // Pure assignments – no rule needed
+      // 純粋な代入 — ルールは不要
       return [];
 
     default:
       // For complex constructs (if/while/for/case), try to extract from
       // named children conservatively
+      //
+      // 日本語
+      // 複雑な構文（if/while/for/case）については、名前付きの子から保守的に抽出を試みる
+      // 【注意: 実装との差異】コメントは「子から抽出を試みる」とあるが、実装は常に空配列を返し、
+      // 何も抽出しない（結果として、そうした構文には「常に許可」ルールが作られない）。
       return [];
   }
 }
@@ -1361,8 +1640,22 @@ function extractRulesFromStatement(node: SyntaxNode): string[] {
  *   - Compound commands are split → separate rules for each part
  *   - No arguments → no wildcard suffix
  *
- * @param command - The full shell command string.
- * @returns Deduplicated list of permission rule strings.
+ * 日本語
+ * シェルコマンドから、最小スコープのワイルドカード権限ルールを抽出する。
+ *
+ * ルールは最小スコープの原則に従う:
+ *   - ルートコマンド + サブコマンドは残し、引数は `*` に置き換える
+ *   - 複合コマンドは分割される → 各部分ごとに別のルール
+ *   - 引数が無い → ワイルドカードの接尾辞を付けない
+ *
+ * 【補足】ユーザーが確認ダイアログで「常に許可」を選んだ際に保存する Bash(...) ルールの元になる。
+ * 呼び出し元: packages/core/src/tools/shell.ts、tools/monitor.ts、tools/cron-create.ts、
+ * services/cron-gate.ts。classify 系と違い、例外（パーサー初期化失敗など）は呼び出し側に伝播する。
+ * また tree.delete() は try/finally ではないため、例外時には解放されない【推測: parse 成功後は
+ * 例外が起きにくいため実害は小さい】。
+ *
+ * @param command - The full shell command string. （シェルコマンド文字列全体）
+ * @returns Deduplicated list of permission rule strings. （重複を除いた権限ルール文字列のリスト）
  *
  * @example
  * extractCommandRules('git clone https://github.com/foo/bar.git')
@@ -1400,15 +1693,21 @@ export async function extractCommandRules(command: string): Promise<string[]> {
   tree.delete();
 
   // Deduplicate while preserving order
+  // 順序を保ったまま重複を除く（Set は挿入順を保持する）
   return [...new Set(rules)];
 }
 
 // ---------------------------------------------------------------------------
 // Reset (for testing)
+// （リセット（テスト用））
 // ---------------------------------------------------------------------------
 
 /**
  * Reset the parser singleton. Only intended for testing.
+ *
+ * 日本語
+ * パーサーのシングルトンをリセットする。テスト専用。
+ * 【補足】parserInitFailed も false に戻すため、フォールバック状態からの復帰にも使われる。
  * @internal
  */
 export function _resetParser(): void {
@@ -1424,6 +1723,10 @@ export function _resetParser(): void {
 /**
  * Force the parser into the "init failed" state. Only intended for testing
  * fallback behaviour without actually breaking WASM loading.
+ *
+ * 日本語
+ * パーサーを強制的に「初期化失敗」状態にする。実際に WASM の読み込みを壊さずに
+ * フォールバック動作をテストするためだけのもの。
  * @internal
  */
 export function _setParserFailedForTesting(): void {

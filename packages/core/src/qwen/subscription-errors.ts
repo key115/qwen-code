@@ -16,7 +16,8 @@ import {
 
 // 【補足】このファイルの役割: Qwen Subscription のゲートウェイ（api.qwen.ai）や OAuth 処理で発生したエラーを
 // SubscriptionOAuthError（./subscription-oauth-client.ts）に正規化し、ユーザー向けメッセージへ変換する。
-// 主な呼び出し元: ./subscription-content-generator.ts（LLM 呼び出しの HTTP エラー変換）、./subscription-session.ts、
+// 主な呼び出し元: ./subscription-content-generator.ts（トークン取得失敗のメッセージ化・応答ログ）、
+// ./subscription-session.ts（OAuth/ゲートウェイの HTTP エラー変換）、packages/core/src/core/openaiContentGenerator/errorHandler.ts、
 // packages/core/src/tools/web-search-subscription.ts、packages/cli/src/core/auth.ts（再ログイン要否の判定）。
 
 const debugLogger = createDebugLogger('QWEN_SUBSCRIPTION');
@@ -111,7 +112,7 @@ export function subscriptionHttpError(
 // 【補足】SubscriptionOAuthError をユーザー向けの 1 文メッセージに変換する。優先順位:
 //   1. 4xx/5xx でサーバーが説明文を返していれば（かつセッション失効でなければ）それをそのまま使う
 //   2. セッション失効・401 → 「/auth で再ログインしてください」
-//   3. 429 → 混雑メッセージ
+//   3. 429 → リクエスト過多（しばらく待って再試行）のメッセージ
 //   4. 認証情報ファイルの読み書き失敗（stage が credentials / cleanup） → 権限・ディスク容量の確認を促す
 //   5. ネットワークエラー / タイムアウト → リフレッシュ中かどうかで文言を分ける
 //   6. それ以外 → 汎用メッセージ（HTTP ステータスがあれば付記）

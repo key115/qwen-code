@@ -169,7 +169,7 @@ export class EndSessionEvent implements BaseTelemetryEvent {
 }
 
 // 【補足】ユーザーがプロンプトを送信したときのイベント。prompt 本文は任意で、
-// 設定（telemetry.logPrompts）が許す場合にだけログへ載る（loggers.ts の logUserPrompt で判定）。
+// 設定（telemetry.logPrompts）が許す場合にだけ OTel ログ属性へ載る（loggers.ts の logUserPrompt で判定）。
 export class UserPromptEvent implements BaseTelemetryEvent {
   'event.name': 'user_prompt';
   'event.timestamp': string;

@@ -175,7 +175,8 @@ class ExitPlanModeToolInvocation extends BaseToolInvocation<
     return 'allow';
   }
 
-  // 【補足】承認ダイアログの内容を作る。teammate やサブエージェントの場合は基底クラスの既定（確認なし）に任せる。
+  // 【補足】承認ダイアログの内容を作る。plan-required teammate やサブエージェントの場合は基底クラスの既定
+  // （汎用の type: 'info' 確認）に任せる。
   // 計画モード外ならエラーを投げて呼び出しを拒否する。
   // onConfirm はユーザーが選んだ選択肢（ToolConfirmationOutcome）を受け取り、移行先のモードを決める:
   //  - RestorePrevious: 計画前のモード（または設定された計画実行モード）に戻す

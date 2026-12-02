@@ -13,6 +13,7 @@ export interface OpenAIResponseParsingOptions {
   taggedThinkingTags?: boolean;
   // 【補足】reasoning_content チャネルで思考が届いた後に、content 側に続くタグ形式の思考も解析する。
   taggedThinkingTagsAfterReasoning?: boolean;
-  // 【補足】reasoning チャネルを使わず content だけで漏れ出た思考タグを思考として扱う。
+  // 【補足】reasoning チャネルを使わず content だけに漏れ出た思考タグを検出し、出力の保留・末尾の孤立タグ除去・
+  // 漏れとしての拒否などで扱う（converter.ts の classifyContentOnlyThinkingTagPrefix と trailing-thinking-tag-filter.ts）。
   contentOnlyThinkingTagLeaks?: boolean;
 }

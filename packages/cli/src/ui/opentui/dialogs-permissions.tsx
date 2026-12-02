@@ -15,7 +15,26 @@
  * confirm). Rule parsing reuses the original core `parseRule`; fs-based
  * directory validation is a pure exported helper. Mutation is the
  * backend's job — the dialog reports intents through callbacks.
+ *
+ * 日本語
+ * ink 版 `/permissions` ダイアログ（ui/components/PermissionsDialog.tsx）の OpenTUI 版:
+ * Allow/Ask/Deny/Workspace のタブバー、入力で絞り込めるルール一覧（先頭に「Add a new rule…」）、
+ * ルール追加 → 保存先スコープ選択の流れと削除確認の流れ、そしてワークスペースのディレクトリ画面
+ * （起動時のディレクトリはインラインで表示、「Add directory…」項目、削除確認）を備える。
+ * ルールの解析は元の core の `parseRule` を再利用し、ファイルシステムを使うディレクトリ検証は
+ * export された純粋なヘルパーにしている。実際の変更はバックエンドの仕事で、ダイアログは
+ * コールバックを通じて「何をしたいか（意図）」を伝えるだけ。
  */
+
+// 【補足】このファイルの役割: ツール実行の権限ルール（例: `Bash(ls:*)` を常に許可）と、ワークスペースに
+// 含める信頼済みディレクトリを管理する `/permissions` ダイアログ。
+//  - 画面（view）は 7 種類の状態機械: rule-list → add-rule-input → add-rule-scope、rule-list → delete-confirm、
+//    ws-dir-list → ws-add-dir-input、ws-dir-list → ws-remove-confirm。
+//  - 権限ルールは core の permissions/rule-parser.ts の parseRule で検証する（構文エラーならその場で表示）。
+//  - ルールやディレクトリの追加・削除は onAddRule / onDeleteRule / onAddDirectory / onRemoveDirectory で
+//    呼び出し元（opentui-dialog-mount.tsx → dialog-data.ts）に委ね、設定ファイルへの保存はそちらで行う。
+//  - ディレクトリ入力では Tab で fs.readdirSync によるパス補完を行う。
+// セキュリティ上重要: ここで許可したルールは、ツール実行時に確認なしで実行されるかどうかを左右する。
 
 import * as fs from 'node:fs';
 import * as os from 'node:os';
@@ -57,6 +76,10 @@ import {
   truncateToWidth,
 } from '../utils/textUtils.js';
 
+// 【補足】ディレクトリ入力欄の補完候補を返す（最大 6 件）。
+// 手順: `~` をホームディレクトリに展開 → 末尾が区切り文字ならそのディレクトリ内を、そうでなければ
+// 親ディレクトリ内で basename が前方一致するものを探す → 隠しディレクトリ（`.` 始まり）を除外。
+// 読み取りに失敗（存在しない・権限なし）したら空配列を返す。同期 I/O だが入力のたびに数件読むだけなので許容している【推測】。
 function directoryCompletions(input: string): string[] {
   const trimmed = input.trim();
   if (!trimmed) return [];
@@ -82,6 +105,9 @@ function directoryCompletions(input: string): string[] {
   }
 }
 
+// 【補足】1 行入力欄の表示部品。windowLineAtCaret（line-edit.ts）でカーソル周辺が幅に収まるよう切り出し、
+// カーソル位置の文字をアクセント色の背景で描いて疑似カーソルにする。値が空ならプレースホルダーを薄く表示する。
+// sanitizeTerminalLine で制御文字などを除去し、端末エスケープシーケンスの混入を防ぐ。
 function PermissionInput({
   value,
   caret,
@@ -108,6 +134,8 @@ function PermissionInput({
   );
 }
 
+// 【補足】タブ ID。allow（確認なしで許可）/ ask（毎回確認）/ deny（拒否）はルールの種類、
+// workspace はディレクトリ管理タブ。
 export type PermissionsTabId = 'allow' | 'ask' | 'deny' | 'workspace';
 
 export interface PermissionsTabDef {
@@ -116,7 +144,7 @@ export interface PermissionsTabDef {
   description: string;
 }
 
-/** Parity of getTabs() in PermissionsDialog.tsx. */
+/** Parity of getTabs() in PermissionsDialog.tsx. （PermissionsDialog.tsx の getTabs() と同等） */
 export function getPermissionsTabs(): PermissionsTabDef[] {
   return [
     {
@@ -142,7 +170,10 @@ export function getPermissionsTabs(): PermissionsTabDef[] {
   ];
 }
 
-/** Parity of describeRule in PermissionsDialog.tsx. */
+/** Parity of describeRule in PermissionsDialog.tsx. （PermissionsDialog.tsx の describeRule と同等） */
+// 【補足】ルール文字列を人が読める説明に変換する。正規表現で「ツール名」と「括弧内の指定子」に分解する:
+//  例: "WebFetch" → 「Any use of the WebFetch tool」、"Bash(ls:*)" → 「Bash commands matching 'ls:*'」
+// `match[1]!` の `!` は非 null アサーション（ここでは必ず値があると TypeScript に伝える）。
 export function describePermissionRule(raw: string): string {
   const match = raw.match(/^([^(]+?)(?:\((.+)\))?$/);
   if (!match) return raw;
@@ -157,7 +188,7 @@ export function describePermissionRule(raw: string): string {
   });
 }
 
-/** Parity of scopeLabel in PermissionsDialog.tsx. */
+/** Parity of scopeLabel in PermissionsDialog.tsx. （PermissionsDialog.tsx の scopeLabel と同等。ルールの出所を表示用の文言にする） */
 export function permissionScopeLabel(scope: string): string {
   switch (scope) {
     case 'user':
@@ -171,7 +202,7 @@ export function permissionScopeLabel(scope: string): string {
   }
 }
 
-/** Parity of getPermScopeItems in PermissionsDialog.tsx. */
+/** Parity of getPermScopeItems in PermissionsDialog.tsx. （PermissionsDialog.tsx の getPermScopeItems と同等。新しいルールの保存先の選択肢: プロジェクト設定か、ユーザー設定か） */
 export function getPermissionScopeItems(): Array<{
   label: string;
   description: string;
@@ -194,6 +225,8 @@ export function getPermissionScopeItems(): Array<{
   ];
 }
 
+// 【補足】一覧に表示する 1 件の権限ルール。raw はルール文字列そのもの、scope は出所（'user' / 'workspace' / 'session'）。
+// dialog-data.ts が設定から組み立てて渡す。
 export interface PermissionRuleEntry {
   raw: string;
   toolName: string;
@@ -201,7 +234,10 @@ export interface PermissionRuleEntry {
   scope: string;
 }
 
-/** The workspace-directory add validation, exactly as the ink dialog runs it. */
+/** The workspace-directory add validation, exactly as the ink dialog runs it. （ワークスペースへのディレクトリ追加時の検証。ink 版ダイアログとまったく同じ手順で行う） */
+// 【補足】手順: 空入力 → error: ''（何も表示しない）/ `~` 展開と絶対パス化 / 存在確認 / ディレクトリか確認 /
+// realpathSync でシンボリックリンクを解決 / 既に登録済みか / 既存ディレクトリの配下か（isPathWithinRoot）。
+// 問題がなければ { resolved: 解決済みパス } を返す。戻り値はエラーか結果のどちらかを持つオブジェクト。
 export function validateWorkspaceDirectory(
   input: string,
   currentDirectories: readonly string[],
@@ -271,10 +307,17 @@ export interface OpenTuiPermissionsDialogProps {
    * The popup region's row budget. The rule and directory lists window from
    * it rather than painting a constant fifteen rows, so a short region's
    * clip never hides a row the digits and Enter can still commit.
+   *
+   * 日本語
+   * ポップアップ領域の行数予算。ルール一覧とディレクトリ一覧は一定の 15 行を描画するのではなく
+   * この値から窓を決める。そのため、低い領域のクリップが、数字キーや Enter でまだ確定できてしまう行を
+   * 隠すことはない。
    */
   availableTerminalHeight?: number;
 }
 
+// 【補足】ダイアログ本体。props の rules / directories は呼び出し元が最新の設定から渡し直す
+// （このコンポーネント自身は設定を書き換えず、コールバックで意図を伝えるだけ）。
 export function OpenTuiPermissionsDialog(props: OpenTuiPermissionsDialogProps) {
   const {
     rules,
@@ -290,6 +333,8 @@ export function OpenTuiPermissionsDialog(props: OpenTuiPermissionsDialogProps) {
   const { width } = useTerminalDimensions();
   // These views are bare boxes — no DialogFrame — so every run inside them
   // is charged and clipped against the region's own width.
+  // 日本語: これらの画面は DialogFrame を使わない素の箱なので、中のすべての文字列は領域そのものの幅で
+  // 行数を計上し、切り詰める。
   const areaWidth = dialogAreaWidth(width);
   const tabs = getPermissionsTabs();
   const {
@@ -298,6 +343,8 @@ export function OpenTuiPermissionsDialog(props: OpenTuiPermissionsDialogProps) {
     setCursor: setActiveTabIndex,
   } = useBatchSafeCursor();
   const activeTab = tabs[activeTabIndex]!;
+  // 【補足】useBatchSafeState / useBatchSafeCursor（batch-cursor.ts）は state と ref に同時に書き込むフック。
+  // 貼り付けや高速入力で複数のキーが 1 回の描画の間に届いても、ハンドラーが ref から最新値を読めるようにする。
   const {
     value: view,
     ref: viewRef,
@@ -306,6 +353,8 @@ export function OpenTuiPermissionsDialog(props: OpenTuiPermissionsDialogProps) {
   const [searchQuery, setSearchQuery] = useState('');
   // Enter lands in the same burst as the characters typed into the field, so
   // the handler submits the ref rather than the pre-burst render value.
+  // 日本語: Enter は入力欄に打ち込まれた文字と同じ連続入力の中で届くので、ハンドラーは連続入力前の
+  // 描画時の値ではなく ref の値を送信する。
   const { value: newRuleInput, setValue: setNewRuleInput } =
     useBatchSafeState('');
   const [ruleInputError, setRuleInputError] = useState('');
@@ -322,6 +371,9 @@ export function OpenTuiPermissionsDialog(props: OpenTuiPermissionsDialogProps) {
     cursorRef: completionIndexRef,
     setCursor: setCompletionIndex,
   } = useBatchSafeCursor();
+  // 【補足】useLineEdit（line-edit.ts）は 1 行入力欄のカーソル移動・挿入・削除を扱うフック。第 3 引数は
+  // 編集状態をリセットするためのキーで、ディレクトリ入力では dirInputEpoch を混ぜて、補完確定時などに
+  // カーソル位置を作り直せるようにしている【推測】。
   const ruleLine = useLineEdit(
     newRuleInput,
     (text) => {
@@ -346,6 +398,9 @@ export function OpenTuiPermissionsDialog(props: OpenTuiPermissionsDialogProps) {
     [newDirInput, view],
   );
 
+  // 【補足】表示用データの組み立て: 現在のタブの種類のルールだけを取り出し、検索語で絞り込み、
+  // 先頭に「Add a new rule…」の特別な行（value '__add__'）を置く。ディレクトリ一覧も同様に先頭に
+  // 「Add directory…」を置き、起動時から含まれるディレクトリ（削除不可）は一覧から除いて上に別表示する。
   const currentTabRules =
     activeTab.id === 'workspace'
       ? []
@@ -378,6 +433,13 @@ export function OpenTuiPermissionsDialog(props: OpenTuiPermissionsDialogProps) {
   // description is paid for the rows it actually wraps into at this width —
   // the workspace tab's takes two at 80 columns — since a run left
   // uncharged paints over a row the window thinks it owns.
+  // 日本語: ルール一覧画面がリスト以外に使う行: タブバー（1）、タブの説明とその余白（2）、枠付き検索ボックスと
+  // その余白（4）、空行（1）、フッターヒント（2）。Workspace タブの装飾は、タブバー、説明、空行、
+  // フッターヒント（5）に、リストの上に表示する起動時ディレクトリ 1 件につき 1 行を加えたもの。
+  // 説明は、この幅で実際に折り返される行数を計上する（Workspace タブの説明は 80 桁で 2 行になる）。
+  // 計上し忘れた文字列は、窓が自分のものだと思っている行の上に重ねて描画されてしまうため。
+  // 【補足】以下、各画面の「入力欄を表示できるか（*InputVisible）」「補完候補を何件出せるか（completionRows）」
+  // 「ルール/ディレクトリを何行出せるか（maxRulesToShow / maxDirsToShow）」を、固定行数 + 折り返し行数で算出している。
   const regionHeight = clampDialogHeight(props.availableTerminalHeight);
   const workspaceDescription = t(
     'Qwen Code can read files in the workspace, and make edits when auto-accept edits is on.',
@@ -463,6 +525,7 @@ export function OpenTuiPermissionsDialog(props: OpenTuiPermissionsDialogProps) {
           ),
         );
 
+  // 【補足】ルール一覧: 「Add a new rule…」なら入力画面へ、既存ルールなら削除確認画面へ遷移する。
   const ruleList = useDialogSelect({
     items: ruleListItems,
     focused: view === 'rule-list' && activeTab.id !== 'workspace',
@@ -483,6 +546,8 @@ export function OpenTuiPermissionsDialog(props: OpenTuiPermissionsDialogProps) {
     },
   });
 
+  // 【補足】ディレクトリ一覧: 「Add directory…」なら入力画面へ、追加済みディレクトリなら削除確認画面へ。
+  // 起動時のディレクトリ（initialDirSet）は削除対象にしない。
   const dirList = useDialogSelect({
     items: dirListItems,
     focused: view === 'ws-dir-list' && activeTab.id === 'workspace',
@@ -512,6 +577,11 @@ export function OpenTuiPermissionsDialog(props: OpenTuiPermissionsDialogProps) {
   // is the container's width minus the `›` box (2) and that box — the bare
   // region's width for the list views, four columns less for the scope step,
   // whose DialogFrame pays border and padding first.
+  // 日本語: ink はすべての行に `wrap="truncate"` を指定している。ルールやパスを切り詰めないと行が物理的に
+  // 2 行へ折り返され、窓が 1 行として計上した分と食い違う。DialogSelect は番号枠の幅をリスト全体の長さから
+  // 決めるので、ラベルの予算はコンテナの幅から `›` 枠（2）とその番号枠を引いたもの。コンテナの幅は、
+  // 一覧画面では素の領域の幅、スコープ選択ステップでは（DialogFrame が先に枠線とパディングを取るので）
+  // それより 4 桁少ない幅になる。
   const rowLabelWidth = (containerWidth: number, itemCount: number) =>
     Math.max(0, containerWidth - 2 - (String(itemCount).length + 2));
   // The scope step's chrome: the frame (4), the two spacer rows (2) and the
@@ -521,6 +591,11 @@ export function OpenTuiPermissionsDialog(props: OpenTuiPermissionsDialogProps) {
   // the rule block is measured the same way — the rule text is whatever was
   // typed, so a flat count under-pays the moment it wraps. The block paints
   // two columns in.
+  // 日本語: スコープ選択ステップの装飾: 枠（4）、2 つの空行（2）、フッターの余白行（1）は、どの文字列も
+  // 折り返して入り込めない行。タイトル・質問文・フッターには、描画される幅で折り返した行数を計上する
+  // （フッターは枠の下、1 桁内側に描画される）。ルールのブロックも同じように計測する。ルール文字列は
+  // ユーザーが入力したものなので、一律の行数では折り返した途端に不足するからである。ブロックは
+  // 2 桁内側に描画される。
   const scopeRuleBlockRows =
     wrappedRows(sanitizeTerminalLine(pendingRuleText), areaWidth - 6) +
     wrappedRows(

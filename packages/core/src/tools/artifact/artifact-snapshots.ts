@@ -13,7 +13,8 @@
 //   snapshots/<uuid>/references/<owner>     … 参照しているセッション（とフォーク操作）ごとの空ファイル
 // 最後の参照が消えたときだけ本体を削除する（複数セッション・フォークで共有されうるため）。
 // 主な呼び出し元: artifact-tool.ts（saveArtifactSnapshot）、packages/cli/src/serve/routes/session.ts
-// （readArtifactSnapshot）、packages/acp-bridge/src/sessionArtifacts.ts（retain/delete）。
+// （readArtifactSnapshot）、packages/acp-bridge/src/sessionArtifacts.ts と
+// packages/core/src/services/sessionService.ts（retain/delete）。
 import { createHash, randomUUID } from 'node:crypto';
 import { constants, promises as fs } from 'node:fs';
 import path from 'node:path';
@@ -217,7 +218,7 @@ async function snapshotDirectory(
 }
 
 // 【補足】スナップショットに参照（所有者）を追加する。セッション復元やフォークで同じスナップショットを
-// 引き継ぐときに acp-bridge の sessionArtifacts.ts から呼ばれる。
+// 引き継ぐときに acp-bridge の sessionArtifacts.ts や core の services/sessionService.ts から呼ばれる。
 // operationId なしで、同じセッションの参照が既にあれば何もしない。
 // 参照ファイルは 'wx'（排他作成）で作るので、既に存在する（EEXIST）場合は成功扱い。
 export async function retainArtifactSnapshot(

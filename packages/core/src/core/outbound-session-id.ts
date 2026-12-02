@@ -5,7 +5,7 @@
  */
 
 // 【補足】このファイルの役割: LLM プロバイダーへの HTTP リクエストを送る fetch 関数をラップし、
-// (1) 特定の社内ゲートウェイ（Routify）宛ての HTTPS リクエストに `session_id` ヘッダーを付与して
+// (1) 特定のゲートウェイ（Routify。SESSION_ID_HEADER_HOSTS の alibaba-inc.com 配下ホスト）宛ての HTTPS リクエストに `session_id` ヘッダーを付与して
 //     サーバー側でセッション単位の相関（correlation）を取れるようにする、
 // (2) customHeaders 内の `${session_id}` プレースホルダーをリクエストごとに展開する
 //     （outbound-dynamic-headers.ts に委譲）、

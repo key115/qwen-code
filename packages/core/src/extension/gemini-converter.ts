@@ -17,7 +17,8 @@
 // 主な呼び出し元: packages/core/src/extension/extension-converter.ts の convertCompatibleExtension 系の処理
 // （qwen-extension.json が無く gemini-extension.json がある場合）、managed-package.ts（設定のみ変換）。
 // また、シンボリックリンク封じ込め用のユーティリティ isPathWithin / realPathWithin / copyDirectory を
-// claude-converter.ts・qoder-converter.ts・extension-store.ts と共有している（信頼できないリポジトリから
+// 他ファイルと共有している（claude-converter.ts は 3 つすべて、qoder-converter.ts・extension-store.ts は
+// realPathWithin のみを import）。これは信頼できないリポジトリから
 // 取得した拡張機能がホスト上の任意ファイルを読み出す攻撃を防ぐためのセキュリティ上重要な部分）。
 
 import * as fs from 'node:fs';

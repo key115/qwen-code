@@ -443,9 +443,10 @@ function getExecutionBackendError(
   }
   return undefined;
 }
-// 【補足】validateToolParams() で読み込んだフォークプロファイルを、同じ引数オブジェクトに紐づけて
-// 実行時（execute）まで受け渡すためのキャッシュ。WeakMap なので引数オブジェクトが GC されれば自動で消える
-// （Java の WeakHashMap に相当）。
+// 【補足】AgentTool.createInvocation() で読み込んだフォークプロファイルを引数オブジェクトに紐づけ、
+// toAutoClassifierInput()（AUTO モードの分類器への入力作成）から参照できるようにするキャッシュ。
+// 実行（execute）側はプロファイルを AgentToolInvocation のコンストラクタ引数で直接受け取る。
+// WeakMap なので引数オブジェクトが GC されれば自動で消える（Java の WeakHashMap に相当）。
 const resolvedForkProfiles = new WeakMap<AgentParams, ForkProfile>();
 const FORK_PROFILE_SAFE_MODE_ERROR =
   'Parameter "fork_profile" is unavailable in safe mode because project profiles are local customizations.';
@@ -544,7 +545,7 @@ function runInBackgroundDescription(teamEnabled: boolean): string {
  * - 既定のフォールバックは auto-edit（サブエージェントには自律性が必要なため）
  * 【補足】isTrustedFolder は「信頼済みフォルダ」かどうか。信頼されていないリポジトリでは、
  * リポジトリ側のエージェント定義が自ら強い権限（YOLO/AutoEdit/Auto）を得ることを防ぐ。
- * 呼び出し元はこのファイルの execute() のほか、agents/background-agent-resume.ts など。
+ * 呼び出し元はこのファイルの AgentToolInvocation.execute()（コード上の呼び出しはここのみ。テストからも直接呼ばれる）。
  */
 export function resolveSubagentApprovalMode(
   parentApprovalMode: ApprovalMode,
@@ -1587,8 +1588,9 @@ The background-agent rules above apply to background forks unchanged.${delegatio
 
     // Some models emit an empty placeholder for the unused optional field.
     // With isolation selected, normalize it away before downstream routing.
-    // 一部のモデルは未使用の省略可能フィールドに空のプレースホルダーを出力する。isolation が選ばれている場合に
-    // 備え、後段の振り分けの前に（空文字や null の working_dir を）取り除いて正規化する。
+    // 一部のモデルは未使用の省略可能フィールドに空のプレースホルダーを出力する。isolation が選ばれている
+    // （working_dir は使わない）場合は、後段の振り分けの前にそれを取り除いて正規化する。
+    // 【補足】実際の条件は isolation の有無を見ておらず、空文字・空白のみ・null の working_dir は常に undefined にする。
     // 【補足】validateToolParams は検証だけでなく params を直接書き換える点に注意（副作用あり）。
     if (
       (typeof params.working_dir === 'string' &&
@@ -3482,7 +3484,7 @@ class AgentToolInvocation extends BaseToolInvocation<AgentParams, ToolResult> {
     // ─── 隔離関連の状態をメソッドの最外スコープへ引き上げる ───
     // このメソッドの外側の try/catch は、実行前の失敗（例: createApprovalModeOverride の例外）に対する
     // 最後の防衛線。`worktreeIsolation` と `cleanupWorktreeIsolation` が try の内側にあると catch から
-    // 到達できず、用意した worktree が 30 日ごとの起動時掃除まで漏れたままになる — レビュー #4073 第 2 ラウンド。
+    // 到達できず、用意した worktree が、起動時の掃除（30 日以上経過したものを消す。services/worktreeCleanup.ts）で消えるまで漏れたままになる — レビュー #4073 第 2 ラウンド。
     // 【補足】以下はコンテナ実行環境の破棄処理。executionDisposal を `??=` で 1 回だけ作ることで、
     // 中断時と通常終了時の両方から呼ばれても dispose が二重実行されない（冪等）。
     let executionEnvironment: ExecutionEnvironment | undefined;
@@ -4111,7 +4113,7 @@ class AgentToolInvocation extends BaseToolInvocation<AgentParams, ToolResult> {
         // 日本語
         // 以前はトップレベルのフォアグラウンドのサブエージェントがモデルごとの同時実行上限を完全にすり抜けていた: 上限は
         // バックグラウンドの予約経路にしか無かったので、スキル（例: /batch）や複数の Agent 呼び出しを含む 1 つのメッセージが、
-        // 低容量のモデル上で N 個のフォアグラウンドエージェントを同時に展開し、VRAM を使い果たしうた。ここでモデルごとの
+        // 低容量のモデル上で N 個のフォアグラウンドエージェントを同時に展開し、VRAM を使い果たしうる状態だった。ここでモデルごとの
         // 枠を予約し、`agents.maxParallelAgentsByModel` がフォアグラウンド起動にも効くようにする。この確保は
         // フォアグラウンド用で、モデルの上限には（バックグラウンド起動と共有で）数えられるが、全体のバックグラウンド予算と
         // 所有者単位の通知からは除外される。よって同期的なフォアグラウンド実行がバックグラウンドの容量を消費したり、
@@ -4802,15 +4804,6 @@ class AgentToolInvocation extends BaseToolInvocation<AgentParams, ToolResult> {
         const bgAbortController = new AbortController();
         bindExecutionAbort(bgAbortController.signal);
 
-        // 【補足】下の英語コメントの訳:
-        // バックグラウンドエージェントにはインライン UI が無いので、確認が必要なツール呼び出しは既定で自動「拒否」される
-        // （YOLO のような自動承認ではない）。PermissionRequest フックは引き続き動き、判定を上書きできる。エージェント定義が
-        // `approvalMode: bubble` を使い、かつセッションが対話モードの場合は、通常の承認経路を開いて（TOOL_WAITING_APPROVAL を
-        // 発火し）、確認要求を親セッションの Background tasks UI に表示する — 下の `registry.bridgeApprovalEvents` を参照。
-        // 非対話セッションは答えられないので自動拒否のまま。（`bubble` は `default` の実行挙動に解決されるので、解決済みモードは
-        // すでに確認を要求する — これは「拒否 → 表示」を切り替えるだけ。）
-        // バックグラウンドタスクレジストリへの登録は初期化が成功した「後に」だけ行う — 構築が例外を投げた場合、先に登録した
-        // 幻の 'running' エントリが、非対話モードの待機ループを永遠にぶら下げてしまうため。
         // Background agents have no inline UI, so a tool call that still needs
         // confirmation is by default auto-denied rather than auto-approved
         // (YOLO). PermissionRequest hooks still run and can override. When the
@@ -4824,6 +4817,16 @@ class AgentToolInvocation extends BaseToolInvocation<AgentParams, ToolResult> {
         // Register in the background task registry only AFTER init succeeds —
         // if construction throws, a pre-registered phantom 'running' entry
         // would hang the non-interactive hold-back loop forever.
+        //
+        // 日本語
+        // バックグラウンドエージェントにはインライン UI が無いので、確認が必要なツール呼び出しは既定で自動「拒否」される
+        // （YOLO のような自動承認ではない）。PermissionRequest フックは引き続き動き、判定を上書きできる。エージェント定義が
+        // `approvalMode: bubble` を使い、かつセッションが対話モードの場合は、通常の承認経路を開いて（TOOL_WAITING_APPROVAL を
+        // 発火し）、確認要求を親セッションの Background tasks UI に表示する — 下の `registry.bridgeApprovalEvents` を参照。
+        // 非対話セッションは答えられないので自動拒否のまま。（`bubble` は `default` の実行挙動に解決されるので、解決済みモードは
+        // すでに確認を要求する — これは「拒否 → 表示」を切り替えるだけ。）
+        // バックグラウンドタスクレジストリへの登録は初期化が成功した「後に」だけ行う — 構築が例外を投げた場合、先に登録した
+        // 幻の 'running' エントリが、非対話モードの待機ループを永遠にぶら下げてしまうため。
         const bgEventEmitter = backgroundEventEmitter!;
         const bgSubagent = subagent;
         const bgInitialMessages = initialMessages;
@@ -5899,7 +5902,9 @@ class AgentToolInvocation extends BaseToolInvocation<AgentParams, ToolResult> {
       // span, inheriting its traceId so the trace tree stays unified.
       // qwen-code.subagent スパンで包む（#3731 フェーズ 3）。フォアグラウンドの呼び出しは AGENT ツールの
       // `qwen-code.tool` スパンの子スパンとなり、その traceId を継承するのでトレースのツリーが一体のまま保たれる。
-      // 【補足】goalPermit: トップレベル起動の場合のみ、現在のゴール（/goal 機能）のターン文脈を取得しておく【推測】。
+      // 【補足】goalPermit: トップレベル起動の場合のみ、現在のゴールのターン文脈（goalTurnContext）を取得しておき、
+      // 下の finally でサブエージェントの消費トークンをそのターンに計上する（billGoalTurnTokens）。
+      // ゴールが /goal 機能に対応するかは【推測】。
       const goalPermit = getCurrentAgentId()
         ? undefined
         : goalTurnContext.getStore();

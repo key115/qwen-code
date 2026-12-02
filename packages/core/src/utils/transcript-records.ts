@@ -4,12 +4,27 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: セッション記録ファイル（トランスクリプト。1 行 1 レコードの JSONL）の
+// レコードを検証・整形し、「現在有効な会話の枝（ブランチ）」を復元するための共通ロジック。
+// レコードは uuid / parentUuid で親子関係を持つ木構造になっており（巻き戻し rewind や分岐で枝分かれする）、
+// 末端（leaf）から親を辿ることで 1 本の会話履歴を得る（Git のコミット履歴を HEAD から辿るのに近い）。
+// 主な利用箇所:
+//   - packages/core/src/services/sessionService.ts（セッション再開時の履歴読み込み、prepareTranscriptRecords）
+//   - packages/core/src/services/chatRecordingService.ts（記録）
+//   - packages/acp-bridge/src/transcript-replay.ts、packages/cli/src/ui/utils/resumeHistoryUtils.ts（UI への再生）
+//   - packages/core/src/hooks/user-prompt-submit-context.ts（フックが付与したコンテキストの包み込み）
+// 不正なレコードは例外にせず診断情報（diagnostics）として集め、可能な限り読み込みを続ける設計。
+
+// 【補足】レコードの主種別: ユーザー発話 / アシスタント応答 / ツール結果 / システム（メタデータ等）。
 export type TranscriptRecordType =
   | 'user'
   | 'assistant'
   | 'tool_result'
   | 'system';
 
+// 【補足】読み込み時に見つかった問題の報告。affectsCompleteness が true なら「復元した履歴が不完全かもしれない」
+// ことを示す。recordIndex（ファイル内の位置）/ recordId（uuid）/ path（問題のフィールド）で場所を特定する。
+// `readonly` は再代入不可のプロパティ（Java の final フィールドに近い）。
 export interface TranscriptProjectionDiagnostic {
   readonly code: string;
   readonly severity: 'info' | 'warning' | 'error';
@@ -20,6 +35,8 @@ export interface TranscriptProjectionDiagnostic {
   readonly path?: string;
 }
 
+// 【補足】検証済みの 1 レコードの形。uuid と parentUuid で木構造を作り、message.parts に Gemini 形式の Part 配列を持つ。
+// forkedFrom はセッションを分岐（fork）した場合の元セッション/メッセージ。中身の詳細な型は unknown のまま扱う。
 export interface TranscriptRecordInput {
   readonly uuid: string;
   readonly parentUuid: string | null;
@@ -42,29 +59,42 @@ export interface TranscriptRecordInput {
   };
 }
 
+// 【補足】UserPromptSubmit フックが追加したコンテキストを、ユーザーの本文と区別するために囲むタグ。
+// モデルにはタグ付きで送られるが、UI 表示時にはこの部分を取り除く。
 export const USER_PROMPT_SUBMIT_CONTEXT_OPEN =
   '<qwen:user-prompt-submit-context>';
 export const USER_PROMPT_SUBMIT_CONTEXT_CLOSE =
   '</qwen:user-prompt-submit-context>';
 
+// 【補足】ユーザーレコードを UI 表示用に投影（projection）した結果。`<TPart = unknown>` はデフォルト型引数付きジェネリクス。
 export interface UserTranscriptDisplayProjection<TPart = unknown> {
   /**
    * Authoritative pre-hook display text when provenance metadata is present.
    * An empty string is meaningful and must not fall back to model-facing parts.
+   *
+   * 日本語
+   * 由来（provenance）のメタデータがある場合の、フック適用前の正式な表示テキスト。
+   * 空文字にも意味があり、モデル向けの parts にフォールバックしてはならない。
    */
   readonly displayText: string | undefined;
   /**
    * User-visible model parts. With display metadata, text parts are omitted in
    * favor of `displayText`; non-text parts (for example images) are retained.
+   *
+   * 日本語
+   * ユーザーに見せるモデル用 parts。表示用メタデータがある場合、テキストの Part は `displayText` を優先して
+   * 省かれる。テキスト以外の Part（例えば画像）は残される。
    */
   readonly parts: readonly TPart[];
 }
 
+// 【補足】親チェーンの欠落: childUuid の親として記録された missingParentUuid のレコードが見つからない。
 export interface TranscriptReplayGapInput {
   readonly childUuid: string;
   readonly missingParentUuid: string;
 }
 
+// 【補足】prepareTranscriptRecords() の結果: 有効な枝のレコード（古い順）、欠落、診断情報。
 export interface PreparedTranscriptRecords {
   readonly sessionId?: string;
   readonly records: readonly TranscriptRecordInput[];
@@ -77,6 +107,8 @@ export type TranscriptRecordPreparationErrorCode =
   | 'leaf_not_found'
   | 'mixed_session_ids';
 
+// 【補足】回復不能な入力エラー（配列でない / 指定 leaf が無い / 複数セッションの混在）を表す例外。
+// コンストラクタ引数に `readonly code` と書くと、同名のプロパティ宣言と代入を兼ねる（パラメータプロパティ）。
 export class TranscriptRecordPreparationError extends TypeError {
   constructor(
     readonly code: TranscriptRecordPreparationErrorCode,
@@ -91,6 +123,7 @@ export interface PrepareTranscriptRecordsOptions {
   readonly leafUuid?: string;
 }
 
+// 【補足】leaf から親を辿った結果: uuids（古い順）、欠落、循環を検出した場合の uuid。
 export interface TranscriptUuidChainResult {
   readonly uuids: readonly string[];
   readonly gaps: readonly TranscriptReplayGapInput[];
@@ -106,6 +139,12 @@ const RECORD_TYPES = new Set<TranscriptRecordType>([
   'system',
 ]);
 
+// 【補足】以下はシステムレコードの subtype 分類:
+//   - ARTIFACT_RECORD_SUBTYPES: セッションの成果物（アーティファクト）に関する記録
+//   - MANAGED_SESSION_RECORD_SUBTYPES: マネージドセッション用の記録
+//   - NON_CONVERSATION_RECORD_SUBTYPES: 会話の流れ（leaf 選択や親チェーン）に含めないメタデータ
+//   - KNOWN_RECORD_SUBTYPES: 既知の subtype 一覧（これ以外は診断情報 unknown_record_or_part を出す）
+// `...SET` のスプレッドで別の Set の要素を展開して含めている。
 const ARTIFACT_RECORD_SUBTYPES = new Set([
   'session_artifact_event',
   'session_artifact_snapshot',
@@ -172,6 +211,10 @@ function isObjectRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+// 【補足】表示テキストの末尾に自動付与された添付ファイル参照トークン（`@attachment:///<id>`）を取り除く。
+// systemPayload.attachmentReferences から期待されるトークン列を組み立て、表示テキストがそれと完全一致なら空文字、
+// 末尾が「空行 + トークン列」ならその部分を除いたテキストを返す。一致しなければ変更しない。
+// 呼び出し元: packages/acp-bridge/src/transcript-replay.ts。
 export function stripGeneratedAttachmentTokens(
   displayText: string,
   systemPayload: unknown,
@@ -198,10 +241,13 @@ export function stripGeneratedAttachmentTokens(
     : displayText;
 }
 
+// 【補足】フックのコンテキストを開始/終了タグで囲む（packages/core/src/hooks/user-prompt-submit-context.ts から呼ばれる）。
 export function wrapUserPromptSubmitContext(context: string): string {
   return `${USER_PROMPT_SUBMIT_CONTEXT_OPEN}\n${context}\n${USER_PROMPT_SUBMIT_CONTEXT_CLOSE}`;
 }
 
+// 【補足】テキスト全体がちょうど 1 つのタグ付きコンテキストブロックかを判定する。
+// 本文中にタグが入れ子/重複している場合は偽装の可能性があるため false にする。
 export function isUserPromptSubmitContextPartText(text: string): boolean {
   const trimmed = text.trim();
   const prefix = `${USER_PROMPT_SUBMIT_CONTEXT_OPEN}\n`;
@@ -232,6 +278,21 @@ function isUserPromptSubmitContextPart(part: unknown): boolean {
  * final hook-context part as equivalent pairing evidence. For tag-only
  * third-party records with no metadata, only that complete final part is
  * removed. Legacy records without either shape retain their model-facing parts.
+ *
+ * 日本語
+ * トランスクリプトのレコードから、ユーザーに見せる投影（projection）を選ぶ。
+ *
+ * 新しいユーザープロンプトのレコードは、正式な `systemPayload.displayText` と、`hookContext` という由来情報を
+ * 組で持つ。リリース済みの `displayText` のみのレコードでは、末尾にある完全なフックコンテキストの Part を
+ * 同等の組であることの証拠として扱う。メタデータが無くタグだけを持つサードパーティのレコードでは、
+ * その末尾の完全な Part だけを取り除く。どちらの形も持たない旧来のレコードは、モデル向けの parts をそのまま保持する。
+ *
+ * 【補足】分岐をまとめると:
+ *   1. payload が「ユーザープロンプト由来」（hookContext あり、または末尾にフック Part あり）かつ displayText あり
+ *      → displayText を採用し、parts からはテキスト Part を除く（画像等は残す）
+ *   2. payload が無く、末尾にフック Part がある → 末尾 Part だけ除く
+ *   3. それ以外 → parts をそのまま返す
+ * 呼び出し元: packages/acp-bridge/src/transcript-replay.ts、packages/cli/src/ui/utils/resumeHistoryUtils.ts など。
  */
 export function projectUserTranscriptForDisplay<TPart>(record: {
   readonly message?: {
@@ -265,6 +326,9 @@ export function projectUserTranscriptForDisplay<TPart>(record: {
   return { displayText: undefined, parts };
 }
 
+// 【補足】診断情報オブジェクトを作るヘルパー。severity を省略すると affectsCompleteness に応じて
+// 'warning'（不完全になり得る）か 'info' になる（デフォルト引数で前の引数を参照できる）。
+// `Pick<T, K>` は型 T からプロパティ K だけを取り出した型。
 function diagnostic(
   code: string,
   message: string,
@@ -286,6 +350,7 @@ function diagnostic(
   };
 }
 
+// 【補足】会話の流れを構成するレコードか（アーティファクト記録や NON_CONVERSATION のシステム記録ではないか）。
 export function isTranscriptConversationRecord(
   record: Pick<TranscriptRecordInput, 'type' | 'subtype'>,
 ): boolean {
@@ -310,6 +375,14 @@ export function isTranscriptArtifactRecord(record: {
   );
 }
 
+// 【補足】有効な会話の枝（activeRecordUuids）に属する「横付けの」アーティファクト記録の uuid を選ぶ。
+// アーティファクト記録は会話チェーンの外にぶら下がるので、巻き戻しで捨てられた枝のものを除外する必要がある。
+// アルゴリズム:
+//   1. 会話レコードが 1 つも無ければ、全アーティファクト記録を返す（下の英語コメント参照）。
+//   2. 後ろから走査し、各位置について「次に現れる有効レコード」と「次に現れる遮断レコード
+//      （有効枝に属さない会話レコード等）」を記録する。
+//   3. 前から走査し、アーティファクト記録が有効な区間内にあり、かつ親が直前の有効レコードか
+//      既に採用したアーティファクト記録であれば採用する。親が null の場合は最初の有効レコードより前で区間内なら採用する。
 export function selectActiveSideArtifactRecordUuids(
   records: ReadonlyArray<{
     type?: unknown;
@@ -330,6 +403,14 @@ export function selectActiveSideArtifactRecordUuids(
   // that holds conversation records anywhere (even off the active chain,
   // e.g. rewound away) keeps the active-segment rule below, which
   // excludes the abandoned branch's artifacts.
+  //
+  // 日本語
+  // 会話のターンを一度も持たなかったトランスクリプト（すべてのレコードがシステムのメタデータ）には、区切りの
+  // 基準となる会話の末尾も、除外すべき放棄された枝も無い。すべての横付けアーティファクト記録はセッション唯一の
+  // 枝に属する。すべて含めることで、この投影がトランスクリプト全体の再構築で数える集合、および記録係が刻印する
+  // 集合と同じものを返すようにする。そうしないと、どの画面が最後に開いたかによって、派生したサイドカーファイルが
+  // 2 つの定義の間で揺れ動いてしまう。どこかに会話レコードを持つファイル（有効なチェーン外、例えば巻き戻しで
+  // 外れたものでも）は、放棄された枝のアーティファクトを除外する、下の有効区間ルールに従う。
   if (!records.some((record) => record.type !== 'system')) {
     return records
       .filter((record) => isTranscriptArtifactRecord(record))
@@ -420,6 +501,13 @@ export function isGeneratedUiStateRecord(record: {
 /**
  * A side save belongs to the active branch if it hangs from a conversation
  * record on that branch. Follow any non-conversation parents to that record.
+ *
+ * 日本語
+ * 横付けの保存記録（生成 UI の状態）は、有効な枝上の会話レコードにぶら下がっていれば、その枝に属する。
+ * 会話レコード以外の親は、その会話レコードに到達するまで辿る。
+ *
+ * 【補足】seen セットで親チェーンの循環を検出し、無限ループを防ぐ。呼び出し元:
+ * packages/core/src/services/generated-ui-state.ts、services/sessionService.ts。
  */
 export function selectActiveGeneratedUiStateRecordUuids(
   records: ReadonlyArray<
@@ -449,6 +537,7 @@ export function selectActiveGeneratedUiStateRecordUuids(
   return selected;
 }
 
+// 【補足】コードモード内部のツール結果レコード（ユーザーに直接見せない内部記録）かどうか。
 export function isInternalCodeModeToolResult(record: {
   readonly type?: unknown;
   readonly subtype?: unknown;
@@ -458,6 +547,10 @@ export function isInternalCodeModeToolResult(record: {
   );
 }
 
+// 【補足】ファイルから読んだ 1 レコード（unknown）を検証し、TranscriptRecordInput に正規化する。
+// 致命的な問題（オブジェクトでない、uuid/parentUuid/sessionId が不正、type が未知）なら record を返さずスキップ。
+// 軽微な問題（不正な timestamp、未知の subtype、message の形の不正）は診断情報を付けた上で、
+// 該当フィールドを undefined にしてレコード自体は残す（できるだけ履歴を復元するため）。
 export function validateTranscriptRecord(
   value: unknown,
   recordIndex?: number,
@@ -601,6 +694,8 @@ export function validateTranscriptRecord(
   };
 }
 
+// 【補足】復元の起点となる leaf（末端）レコードを選ぶ。指定があればそれが会話レコードとして存在するか確認し、
+// 無ければファイル末尾から遡って最初に見つかった会話レコード（= 最後に書かれた会話）を使う。
 export function selectTranscriptLeaf(
   records: readonly TranscriptRecordInput[],
   leafUuid?: string,
@@ -620,6 +715,9 @@ export function selectTranscriptLeaf(
   return undefined;
 }
 
+// 【補足】leaf から parentUuid を辿ってルートまでの uuid 列を作る（最後に reverse して古い順にする）。
+// 停止条件: 親が null（ルート到達）/ レコードが見つからない / 親が見つからない（gap として記録）/
+// 既に訪問済み（循環。cycleUuid として記録）。lookup は uuid → レコードを返す関数で、呼び出し側が検索方法を決める。
 export function walkTranscriptUuidChain(
   leafUuid: string,
   lookup: (uuid: string) => TranscriptRecordInput | undefined,
@@ -654,6 +752,9 @@ export function walkTranscriptUuidChain(
   return { uuids, gaps, ...(cycleUuid ? { cycleUuid } : {}) };
 }
 
+// 【補足】同じ uuid を持つ複数のレコード断片（ストリーミング中に分割して追記されたもの等）を 1 つにまとめる。
+// message.parts は連結し、usageMetadata は最後のものを、toolCallResult と model は最初に現れたものを採用し、
+// timestamp は最も新しいもの（ISO 文字列の辞書順比較）を採用する。
 export function aggregateTranscriptRecordFragments<
   T extends TranscriptRecordInput,
 >(records: readonly T[]): T {
@@ -692,6 +793,15 @@ export function aggregateTranscriptRecordFragments<
   return base as T;
 }
 
+// 【補足】トランスクリプトの生レコード配列から、有効な会話の枝を復元するメイン関数。
+// 手順:
+//   1. 各レコードを validateTranscriptRecord() で検証（診断情報を収集）
+//   2. sessionId が複数混在していれば例外（別セッションのファイルを混ぜた可能性）
+//   3. leaf を選択（指定 leaf が無ければ例外、会話レコードが無ければ空の結果 + 'artifact_only' 診断）
+//   4. 会話レコードを uuid ごとに断片としてまとめる（親 uuid が食い違えば診断）
+//   5. leaf から親チェーンを辿り、欠落（history_gap）や循環（parent_cycle）を診断として記録
+//   6. チェーン上の各 uuid の断片を aggregateTranscriptRecordFragments() で 1 レコードに統合して返す
+// 呼び出し元: packages/core/src/services/sessionService.ts、services/chatRecordingService.ts。
 export function prepareTranscriptRecords(
   values: readonly unknown[],
   options: PrepareTranscriptRecordsOptions = {},
@@ -809,6 +919,8 @@ export function prepareTranscriptRecords(
   };
 }
 
+// 【補足】UI テレメトリイベントが、リクエスト/ツール/フックのライフサイクルイベントかを判定する。
+// 呼び出し元: packages/core/src/services/usageHistoryService.ts、services/sessionService.ts（集計対象の選別に使う）。
 export function isLifecycleUiTelemetryEvent(uiEvent: unknown): boolean {
   if (
     typeof uiEvent !== 'object' ||

@@ -27,6 +27,21 @@ import {
   type ModToolResult,
 } from './tool-events.js';
 
+// 【補足】このファイルの役割: モデルが要求したツール呼び出しを、Mod の tool.call フック
+// （ミドルウェア）経由で実行し、その結果を通常のツール応答（ToolCallResponseInfo）に組み立て直す。
+// 呼び出し元: packages/cli/src/services/interactive-mod-tool-scheduler.ts（ツールスケジューラの Mod 対応版）。
+//   1. modToolRequest() で「Mod に見せてよいツール呼び出しか」を判定し、実際に実行される形に正規化する。
+//   2. executeModTool() で Mod ミドルウェアを呼び、Mod が next() するたびに実ツールを実行する。
+// 安全上の要点: Mod は結果の見せ方を変えられるが、拒否・キャンセルされた実行を「成功」に
+// 見せかけることはできず、どの試行で出た停止要求（hookStopReason）も維持される。
+
+// 【補足】ツール呼び出しを Mod に見せる対象か判定し、見せるなら正規化したリクエストを返す
+// （undefined なら Mod を通さず通常実行）。除外されるもの:
+//   - ゴール文脈（goalContext）付きの呼び出し、固定ポリシー由来（fixed_policy）の呼び出し
+//   - 構造化出力・ツール検索・メモリ検索などの内部ツール
+// 遅延ロードツールを呼ぶための中継ツール（ToolNames.TOOL_CALL）の場合は、引数 name/arguments から
+// 実際の対象ツールを解決し（arguments が JSON 文字列ならパース）、対象が「遅延かつ非表示」の登録ツールで
+// ある場合に限り、対象ツール名と引数に差し替えたリクエストを返す。
 export async function modToolRequest(
   config: Config,
   request: ToolCallRequestInfo,
@@ -82,6 +97,17 @@ export async function modToolRequest(
   return { ...request, name: target.name, args };
 }
 
+// 【補足】Mod の tool.call ミドルウェアを通してツールを実行する。
+// 引数: request = モデルが出した元の呼び出し、execution = modToolRequest() で正規化した呼び出し、
+//   middleware = Mod チェーン（mod-session.ts の toolCall() が作り runtime.ts の runTool() を呼ぶ）、
+//   execute = 実ツールを 1 回実行する関数（スケジューラ側）。
+// 流れ:
+//   1. ツール引数をトップレベルに展開した Mod 入力を作る。予約フィールドと同名の引数は $shadowed に退避。
+//   2. middleware を呼ぶ。Mod が next(changed) を呼ぶたびに（最大 64 回）、予約フィールドを除いた引数に
+//      $shadowed を戻して実ツールを実行し、結果を ref 番号付きで Mod に返す（refs に保存）。
+//      結果 JSON が大きすぎる（MOD_MAX_BYTES の半分超）・深すぎる場合は代わりのメッセージを返す。
+//   3. Mod の最終回答から、モデルに返す ToolCallResponseInfo を組み立てる（後半の分岐を参照）。
+// ミドルウェア自体が例外を投げた場合は deny 扱いにする。
 export async function executeModTool(
   request: ToolCallRequestInfo,
   execution: ToolCallRequestInfo,
@@ -114,6 +140,9 @@ export async function executeModTool(
       value: Exclude<ModToolResult, { deny: string }>;
     }
   >();
+  // 【補足】latest = 最後に実行した試行、executed = 実際に「実行された」試行の代表
+  // （success を優先し、success が無ければ error。not_started/cancelled は含めない）、
+  // hookStopReason = いずれかの試行で最初に出たターン停止要求。
   let latest: CompletedToolCall | undefined;
   let executed: CompletedToolCall | undefined;
   let hookStopReason: string | undefined;
@@ -179,6 +208,7 @@ export async function executeModTool(
     answer = { deny: `Mod tool dispatch failed: ${String(error)}` };
   }
   // The Mod selects the visible result, but any native attempt can stop the turn.
+  // どの結果を見せるかは Mod が選ぶが、ターンを止める要求はどのネイティブ試行から出たものでも有効にする。
   const finish = (
     response: ToolCallResponseInfo,
     completed?: CompletedToolCall,
@@ -194,6 +224,13 @@ export async function executeModTool(
   const selected = referenced?.completed ?? latest;
   const native = selected?.response;
   // A result rewrite cannot turn refusal or cancellation into successful work.
+  // 結果を書き換えても、拒否やキャンセルを「成功した作業」に変えることはできない。
+  // 【補足】以降の分岐:
+  //   (a) 最後の試行が未開始（not_started。権限拒否など）かキャンセルなら、Mod の回答は無視する。
+  //       それ以前に実行済みの試行が無ければ最後の応答をそのまま返し、あれば
+  //       「前の試行は実行されたが後の試行が失敗した」というエラー応答を作る。
+  //   (b) Mod が ref で参照した結果を無加工で返した場合は、元のネイティブ応答をそのまま使う。
+  //   (c) それ以外（deny、または書き換えた結果）は Mod の値から新しい応答を組み立てる。
   if (
     latest?.response.error &&
     (latest.response.executionStatus === 'not_started' ||
@@ -236,6 +273,10 @@ export async function executeModTool(
       executed ?? referenced.completed,
     );
   }
+  // 【補足】(c) の組み立て。deny の場合、ツールが既に実行済みかどうかで文言を変える
+  // （実行済みなら「結果を Mod が差し止めた」、未実行なら「Mod が拒否した」）。
+  // Mod の result が { output?, error? } の文字列だけなら関数応答としてそのまま使い、
+  // それ以外は output に文字列化して包む。
   const message =
     'deny' in answer
       ? `${executed ? 'The tool ran; a Mod withheld its result. ' : 'Tool denied by Mod. '}${answer.deny}`

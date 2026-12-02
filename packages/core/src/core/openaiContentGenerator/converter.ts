@@ -541,7 +541,7 @@ const PARAMETERLESS_SCHEMA_KEYS = new Set([
   'writeOnly',
 ]);
 
-// 【補足】スキーマが SchemaValidator（Ajv ベース【推測】）で厳密モードのままコンパイルできるかを
+// 【補足】スキーマが SchemaValidator（Ajv のラッパー。../../utils/schemaValidator.ts）の compileStrict() で厳密モードのままコンパイルできるかを
 // 判定し、結果をキャッシュする。妥当なスキーマならクライアント側で引数検証できるので、
 // 送信用スキーマを緩めても安全、という判断（canValidateLocally）に使われる。
 function isStrictlyValidSchema(schema: object): boolean {
@@ -2832,8 +2832,8 @@ export function corroborateTruncationFromCompletionTokens(
 }
 
 // 【補足】OpenAI の finish_reason 文字列を Gemini の FinishReason 列挙値に変換する。
-// ツール呼び出しによる終了（tool_calls / function_call）も STOP 扱い（Gemini では functionCall パートの
-// 有無で判断するため）。未知の値は FINISH_REASON_UNSPECIFIED。大文字小文字は無視する。
+// ツール呼び出しによる終了（tool_calls / function_call）も STOP 扱い（ツール呼び出しかどうかは functionCall パートの
+// 有無で判断できるため【推測】）。未知の値は FINISH_REASON_UNSPECIFIED。大文字小文字は無視する。
 function mapOpenAIFinishReasonToLlm(openaiReason: string | null): FinishReason {
   if (typeof openaiReason !== 'string') {
     return FinishReason.FINISH_REASON_UNSPECIFIED;

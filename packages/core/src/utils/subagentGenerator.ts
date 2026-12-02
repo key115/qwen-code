@@ -8,6 +8,16 @@ import type { Content } from '@google/genai';
 import type { Config } from '../config/config.js';
 import { runSideQuery } from './sideQuery.js';
 
+// 【補足】このファイルの役割: ユーザーが自然言語で書いた「こういうサブエージェントが欲しい」という説明から、
+// LLM を使ってサブエージェント定義（name / description / systemPrompt）を自動生成する。
+// 主な呼び出し元:
+//   - packages/cli/src/ui/components/subagents/create/DescriptionInput.tsx（/agents の作成ウィザード）
+//   - packages/cli/src/acp-integration/acpAgent.ts（ACP 経由の IDE 連携）
+// LLM 呼び出しは sideQuery.ts の runSideQuery() を JSON モード（スキーマ付き）で使う。
+
+// 【補足】サブエージェント設計用のシステムプロンプト（英語のまま LLM に送られる文字列リテラルなので変更不可）。
+// 要旨: 「意図の抽出 → 専門家ペルソナの設計 → 詳細な指示の作成 → 品質管理の組み込み →
+// 小文字とハイフンの識別子作成 → whenToUse 用の使用例（<example>）を含める」よう指示している。
 const SYSTEM_PROMPT = `You are an elite AI agent architect specializing in crafting high-performance agent configurations. Your expertise lies in translating user requirements into precisely-tuned agent specifications that maximize effectiveness and reliability.
 
 **Important Context**: You may have access to project-specific instructions from QWEN.md files and other context that may include coding standards, project structure, and custom requirements. Consider this context when creating agents to ensure they align with the project's established patterns and practices.
@@ -74,9 +84,12 @@ Key principles for your system prompts:
 Remember: The agents you create should be autonomous experts capable of handling their designated tasks with minimal additional guidance. Your system prompts are their complete operational manual.
 `;
 
+// 【補足】ユーザーの説明文を埋め込んだユーザーメッセージを作るアロー関数。
 const createUserPrompt = (userInput: string): string =>
   `Create an agent configuration based on this request: "${userInput}"`;
 
+// 【補足】LLM に要求する JSON の形（JSON Schema）。name / description / systemPrompt の 3 つが必須。
+// runSideQuery() 内の SchemaValidator でもこのスキーマで応答を検証する。
 const RESPONSE_SCHEMA: Record<string, unknown> = {
   type: 'object',
   properties: {
@@ -112,6 +125,16 @@ export interface SubagentGeneratedContent {
  * @param config - Initialized Config instance
  * @param abortSignal - AbortSignal for cancelling the request
  * @returns Promise resolving to generated subagent content
+ *
+ * 日本語
+ * LLM を使ってサブエージェントの設定内容を生成する。
+ * - userDescription: サブエージェントに何をさせたいかというユーザーの説明
+ * - config: 初期化済みの Config インスタンス
+ * - abortSignal: リクエストをキャンセルするための AbortSignal
+ * - 戻り値: 生成されたサブエージェント内容に解決される Promise
+ *
+ * 【補足】空の説明は即座にエラー。スキーマ検証エラー等は、UI で扱いやすいよう
+ * 'Invalid response from LLM: missing required fields' という統一メッセージに変換して投げ直す。
  */
 export async function subagentGenerator(
   userDescription: string,
@@ -135,6 +158,10 @@ export async function subagentGenerator(
       // Subagent specs are user-facing artifacts that get reused indefinitely.
       // Pin to the main model and keep reasoning on — quality matters more
       // than the cost of a one-shot generation.
+      //
+      // 日本語
+      // サブエージェント定義はユーザーが目にする成果物で、その後も無期限に再利用される。
+      // そのためメインモデルに固定し、推論（reasoning）も有効にする。1 回限りの生成コストより品質を重視する。
       model: config.getModel(),
       config: {
         thinkingConfig: { includeThoughts: true },
@@ -145,6 +172,8 @@ export async function subagentGenerator(
           : null,
     });
   } catch (error) {
+    // 【補足】runSideQuery のスキーマ検証失敗メッセージ、または応答が JSON オブジェクトでなかった場合の
+    // 検証器のメッセージ（'Value of params must be an object'。schemaValidator.ts の SchemaValidator.validate() 由来）を統一エラーに変換する。
     if (
       error instanceof Error &&
       (error.message.startsWith('Invalid side query response:') ||

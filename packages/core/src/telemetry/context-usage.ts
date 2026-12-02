@@ -55,7 +55,7 @@ export interface ContextUsageV1 {
 }
 
 // 【補足】OTel のスパン属性値の長さ制限が設定されていれば、1024 とそのうち小さい方を上限にする。
-// 上限を超える JSON は属性として出さない（途中で切られた不正な JSON を出さないため）。
+// 上限を超える JSON は属性として出さない（【推測】途中で切られた不正な JSON を出さないため）。
 export function configureContextUsageAttributeLengthLimit(
   otelSpanAttributeValueLengthLimit: number | undefined,
 ): void {

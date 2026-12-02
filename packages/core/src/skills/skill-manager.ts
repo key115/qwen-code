@@ -1429,7 +1429,7 @@ export class SkillManager {
       return skills;
     }
 
-    // 【補足】bundled レベルは dist/bundled に加え、設定が返す generated-ui 用ディレクトリ（存在すれば）も読む。
+    // 【補足】bundled レベルは dist/bundled に加え、config.getBundledGeneratedUiSkillsDir() が返す generated-ui 用ディレクトリ（返された場合のみ）も読む。
     if (level === 'bundled') {
       const bundledDir = this.bundledSkillsDir;
       debugLogger.debug(`Loading bundled skills from: ${bundledDir}`);

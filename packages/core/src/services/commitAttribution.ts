@@ -37,7 +37,7 @@
 
 // 【補足】このファイルの役割: AI がツール（edit / write_file / notebook-edit / シェル経由の書き込み）で
 // 変更した文字数をファイル単位で記録し、コミット時に git notes 用の JSON（CommitAttributionNote）を作る。
-// - recordEdit(): packages/core/src/tools/edit.ts、notebook-edit.ts、shell.ts から呼ばれる。
+// - recordEdit(): packages/core/src/tools/edit.ts、write-file.ts、notebook-edit.ts、shell.ts から呼ばれる。
 // - generateNotePayload() / validateAgainst() / matchCommittedFiles() など: shell.ts の
 //   attachCommitAttribution()（git commit 検知後の処理）から使われる。
 // - toSnapshot() / restoreFromSnapshot(): core/client.ts・config/config.ts でのセッション保存・再開時に使われる。
@@ -504,7 +504,7 @@ export class CommitAttributionService {
    * （外部エディターでの貼り付け置換、`git checkout`、手動保存など）ことになる。新しい編集を適用する前に
    * `aiContribution` と `aiCreated` を 0/false にリセットし、ユーザーがその後上書きした過去の AI の作業が
    * 次のコミットに計上されないようにする。
-   * 【補足】oldContent が null ＝ 新規作成。呼び出し元: tools/edit.ts、tools/notebook-edit.ts、tools/shell.ts。
+   * 【補足】oldContent が null ＝ 新規作成。呼び出し元: tools/edit.ts、tools/write-file.ts、tools/notebook-edit.ts、tools/shell.ts。
    */
   recordEdit(
     filePath: string,

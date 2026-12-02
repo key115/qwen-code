@@ -7,7 +7,8 @@
 // 【補足】このファイルの役割: LLM の利用量（トークン数・リクエスト数・ツール呼び出し・スキル・変更行数など）を
 // セッション単位で集計し、グローバルな `~/.qwen/usage_record.jsonl` に永続化・読み込み・集約するサービス。
 // 主な処理は次の 4 系統:
-//   1. 書き込み: persistSessionUsage()（packages/cli/src/utils/usage-persistence.ts から /clear・終了時に呼ばれる）
+//   1. 書き込み: persistSessionUsage()（packages/cli/src/utils/usage-persistence.ts から終了・/clear・
+//      /resume・/branch・ACP セッション終了時に呼ばれる）
 //   2. 削除前の救済: prepare/commitUsageBeforeTranscriptDeletion()（packages/core/src/services/sessionService.ts が
 //      トランスクリプト（セッション JSONL）削除前に呼び、利用量が失われないよう記録を残す）
 //   3. 読み込み: loadUsageHistory()（CLI の /stats、packages/cli/src/ui/utils/statsDataService.ts）と
@@ -258,8 +259,9 @@ export function metricsToRunUsageRecord(
 }
 
 // 【補足】現在の実行の利用量を usage_record.jsonl に 1 行同期追記する。
-// packages/cli/src/utils/usage-persistence.ts（/clear 時の clearCommand.ts、ACP の acpAgent.ts から）
-// 経由で呼ばれる。同期書き込み（writeLineSync）なのはプロセス終了直前でも確実に書き切るため【推測】。
+// packages/cli/src/utils/usage-persistence.ts の persistLiveUsage()（終了時の persistRunUsageOnExit()、
+// /resume・/branch 時の flushRunUsageOnSessionSwap()）と persistSessionUsageOnClose()（/clear の
+// clearCommand.ts、ACP の acpAgent.ts）経由で呼ばれる。同期書き込み（writeLineSync）なのはプロセス終了直前でも確実に書き切るため【推測】。
 export function persistSessionUsage(params: {
   sessionId: string;
   startTime: Date;
@@ -392,7 +394,7 @@ const MAX_TRAILING_PARSE_CHARS = 64 * 1024;
 // 【補足】文字列内かどうか・エスケープ中かどうか・括弧の深さ（depth）を追う小さな状態機械（state machine）。
 // depth === 1（トップレベルオブジェクトの直下）にある `"forkedFrom"` キーだけを true とし、
 // 直前が `{` か `,`、直後が `:` であること（＝値ではなくキーであること）も確認する。
-// forkedFrom は /fork などで親セッションから引き継いだレコードの印で、利用量の二重計上を防ぐために除外する。
+// forkedFrom は /branch などで親セッションから引き継いだレコードの印で、利用量の二重計上を防ぐために除外する。
 function hasTopLevelForkedFrom(line: string): boolean {
   const key = '"forkedFrom"';
   let depth = 0;
@@ -666,6 +668,19 @@ async function summarizeTranscriptFile(
   // so a symlinked transcript's usage is neither replayed, migrated, nor
   // salvaged. The session-list readers follow the link, so the session still
   // appears there without its usage.
+  //
+  // 日本語
+  // 共有の no-follow ヘルパー（読み取り専用、使える環境では O_NONBLOCK）で開き、開いた fd 上で
+  // 種別を再確認する: 「確認してから使う」までの隙間は列挙処理全体にまたがるので、Phase 1 の後で
+  // 書き手のいない FIFO（名前付きパイプ）に差し替えられたパスで読み込みが止まってはならない。
+  // O_NONBLOCK は open がブロックしないようにするためのもので、非通常ファイルを拒否するのは
+  // 下の fd レベルの isFile() チェックである。シンボリックリンクの方針: シンボリックリンクを辿る
+  // Phase 1 の statSync 事前フィルタと違い、このヘルパーは最終要素がシンボリックリンクなら拒否する
+  // （ELOOP）ので、シンボリックリンクのトランスクリプトはスキップされる。この拒否は共有リーダーの
+  // 全呼び出し元（ダッシュボードの再生、永続化するマイグレーション、削除前の救済）に適用されるため、
+  // シンボリックリンクのトランスクリプトの利用量は再生・移行・救済のいずれもされない。セッション一覧の
+  // リーダーはリンクを辿るので、そのセッションは一覧には（利用量なしで）表示される。
+  // 【補足】TOCTOU（Time-of-check to time-of-use）競合への対策。
   const handle = await openNoFollow(filePath, { nonBlocking: true }).catch(
     async (error: unknown) => {
       // A volume with no inode numbers (FAT/exFAT, some SMB) cannot prove
@@ -673,6 +688,12 @@ async function summarizeTranscriptFile(
       // plain non-blocking open, keeping the fd-level isFile() recheck below as
       // the type guard (the gitDiff.ts posture). A genuine symlink refusal or
       // identity race keeps code ELOOP and must still throw.
+      //
+      // 日本語
+      // inode 番号を持たないボリューム（FAT/exFAT、一部の SMB）では同一性を証明できず、また利用量の
+      // 再生は同一性に敏感な処理ではない: そのため通常の非ブロッキング open に格下げし、型ガードとしては
+      // 下の fd レベルの isFile() 再確認を残す（gitDiff.ts と同じ方針）。本物のシンボリックリンク拒否や
+      // 同一性の競合は ELOOP コードのままなので、引き続き例外を投げなければならない。
       if (!isUnverifiableIdentityError(error)) throw error;
       return fs.promises.open(
         filePath,
@@ -683,6 +704,11 @@ async function summarizeTranscriptFile(
   // Own the fd explicitly (autoClose: false + finally close). The finally closes
   // the descriptor on every exit — including a stat() that rejects before any
   // stream exists to close it, which would otherwise leak the fd on each retry.
+  //
+  // 日本語
+  // fd の所有権を明示的に持つ（autoClose: false + finally で close）。finally はどの終了経路でも
+  // ディスクリプタを閉じる。ストリームが作られる前に stat() が reject した場合も含まれ、そうしないと
+  // リトライのたびに fd がリークする。
   try {
     if (!(await handle.stat()).isFile()) {
       throw new Error(`non-regular transcript: ${filePath}`);
@@ -702,6 +728,16 @@ async function summarizeTranscriptFile(
           // First-match extraction: a record's own `timestamp` precedes any nested
           // payload, so this is the record's timestamp even on huge tool-result
           // lines. Tolerant of non-compact writers (spaces around the colon).
+          //
+          // 日本語
+          // 親から引き継いだレコードはスキップするが、その後のブランチ固有の入力・テレメトリー・
+          // ツールは残す。このマーカーを調べるためだけに大きなツールペイロードを JSON パースしては
+          // ならない（選択的スキャンの意味がなくなる）。
+          // 最初の一致を取り出す: レコード自身の `timestamp` はネストしたペイロードより前にあるので、
+          // 巨大なツール結果の行でもこれがレコードのタイムスタンプになる。非コンパクトな書き手
+          // （コロン前後の空白）にも寛容。
+          // 【補足】前半 3 行（フォーク除外）の処理は、この位置ではなく上の
+          // retainTranscriptRows() で既に行われている。
           const ts = extractJsonStringField(line, 'timestamp');
           const rowTime = ts === undefined ? NaN : Date.parse(ts);
           if (Number.isFinite(rowTime)) {
@@ -709,6 +745,11 @@ async function summarizeTranscriptFile(
           } else {
             hasUnreadableTime = true;
           }
+          // 【補足】最初のレコード（ヘッダー）だけはパースし、sessionId と cwd から
+          // `${sessionId}\0${cwd}` というキーを作る。projectScope があれば、このキーで
+          // セッション固有の境界（beforeMs / afterMs / 既知リクエスト ID / 将来の実行の時間窓）を引き直す。
+          // expectedSupplementalKey と一致しない（別プロジェクト/別セッションの）ファイルは
+          // rejectedSupplemental を立てて即 null を返す。
           if (!header) {
             const recs = jsonl.parseLineTolerant<ChatRecord>(line, filePath);
             if (recs.length > 0) {
@@ -769,6 +810,8 @@ async function summarizeTranscriptFile(
 
           // An unreadable row time cannot prove that the event enters the
           // future run's window; retain it rather than truncating usage.
+          // 読めない行時刻では、そのイベントが将来の実行の時間窓に入ると証明できないので、
+          // 利用量を切り捨てるのではなく残す。
           const included =
             effectiveBeforeMs === undefined ||
             !Number.isFinite(rowTime) ||
@@ -786,6 +829,12 @@ async function summarizeTranscriptFile(
             }
           }
 
+          // 【補足】`"ui_telemetry"` を含む行だけをパースする（選択的スキャン）。各イベントについて:
+          //   1. 利用量イベント（api_response / api_error / tool_call）かどうかと、イベント時刻を求める。
+          //   2. 将来の実行（future run）が自分で記録済みの時間窓・リクエスト ID に入るものは除外し、
+          //      本来数えられていたはずなら suppressedFutureOwnedResponse を立てる。
+          //   3. 残ったものを telemetry.addEvent() で集計し、開始/終了時刻を更新する。
+          //   4. afterMs より後で、既知でない execution_id を持つ API イベントは補完分（supplement）として別に集める。
           if (line.includes('"ui_telemetry"')) {
             for (const record of jsonl.parseLineTolerant<ChatRecord>(
               line,
@@ -943,6 +992,12 @@ async function summarizeTranscriptFile(
       // null: a failed scan must not be memoized as an authoritative "no usage"
       // result, or one transient error hides the session until its file changes.
       // The rebuild worker's catch skips the cache write, so the next load retries.
+      //
+      // 日本語
+      // 読み込みエラー（EMFILE/EACCES/EIO/EBUSY など）は null を返さず再スローする: 失敗したスキャンを
+      // 「利用量なし」という確定結果としてメモ化してはならない。そうすると一時的なエラー 1 回で、
+      // ファイルが変更されるまでそのセッションが見えなくなる。再構築ワーカーの catch はキャッシュ
+      // 書き込みをスキップするので、次回の読み込みで再試行される。
       debugLogger.debug(
         `summarizeTranscriptFile: cannot read ${filePath}: ${e}`,
       );
@@ -955,6 +1010,10 @@ async function summarizeTranscriptFile(
     // Closing is best-effort: a close() failure must not discard a scan whose
     // bytes were fully read, nor mask a pending read error (the no-follow-open
     // helper guards its own close the same way).
+    //
+    // 日本語
+    // close はベストエフォート: close() の失敗で、バイトを読み切ったスキャン結果を捨ててはならず、
+    // 保留中の読み込みエラーを隠してもならない（no-follow-open ヘルパーも自分の close を同じように守っている）。
     await handle.close().catch((closeErr: unknown) => {
       debugLogger.debug(
         `summarizeTranscriptFile: close failed for ${filePath}: ${closeErr}`,
@@ -1002,6 +1061,12 @@ async function summarizeTranscriptFile(
   // never JSON-parsed; take its last TOP-LEVEL timestamp via a depth-aware raw
   // scan so a glued large tail ends at the later record while a nested payload
   // timestamp can never hijack the record's own end time.
+  //
+  // 日本語
+  // パースするのは小さな末尾行だけ（`}{` 連結の安価な回復）。大きな末尾行はまさにこのスキャンが
+  // 飛ばすためのペイロードなので、決して JSON パースしない。代わりに深さを意識した生テキスト走査で
+  // 最後の「トップレベル」timestamp を取る。これで連結された大きな末尾は後ろのレコードの時刻で終わり、
+  // ネストしたペイロードの timestamp がレコード自身の終了時刻を乗っ取ることもない。
   let endTs: string | undefined;
   if (lastLine.length <= MAX_TRAILING_PARSE_CHARS) {
     const lastRecs = jsonl.parseLineTolerant<ChatRecord>(lastLine, filePath);
@@ -1021,6 +1086,9 @@ async function summarizeTranscriptFile(
       ? headerStart
       : (latestEventTime ?? NaN);
   // A malformed tail timestamp must not erase otherwise measurable usage.
+  // 末尾のタイムスタンプが壊れていても、他の手段で計測できる利用量を消してはならない。
+  // 【補足】終了時刻の優先順: 末尾レコードの timestamp → 最後に取り込んだ行の timestamp →
+  // ヘッダーの timestamp → 最後のイベント時刻。
   const endTime = Number.isFinite(parsedEnd)
     ? parsedEnd
     : Number.isFinite(fallbackEnd)
@@ -1028,6 +1096,8 @@ async function summarizeTranscriptFile(
       : (latestEventTime ?? NaN);
   // An out-of-order header cannot make a run's duration negative. Without a
   // readable header, only times from events actually counted provide a start.
+  // 順序の乱れたヘッダーによって実行時間が負になることはない（min で終了時刻以下に抑える）。
+  // 読めるヘッダーが無い場合は、実際に集計したイベントの時刻だけを開始時刻の根拠にする。
   const startTime = Number.isFinite(headerStart)
     ? Math.min(headerStart, endTime)
     : firstEventTime !== undefined && Number.isFinite(endTime)
@@ -1057,6 +1127,8 @@ async function summarizeTranscriptFile(
     ),
     transcriptRebuild: true,
   };
+  // 【補足】将来の実行が所有する API 応答を除外しただけで、独立したツール呼び出しの証拠も無いレコードは
+  // WeakSet に印を付けておく。後段の重複排除（replay reduction）でこの印を参照する。
   if (suppressedFutureOwnedResponse && !hasIndependentToolEvidence) {
     futureOwnedReplayRecords.add(record);
   }
@@ -1079,6 +1151,12 @@ async function summarizeTranscriptFile(
 /**
  * A run can replace a transcript only when its window covers the entire
  * transcript. Ordinary cumulative records retain their legacy authority.
+ *
+ * 日本語
+ * 実行（run）レコードがトランスクリプトを置き換えられるのは、その時間窓がトランスクリプト全体を
+ * 覆う場合だけ。通常の累積レコードは従来どおりの権威（それがあれば十分）を保つ。
+ * 【補足】既存の usage_record.jsonl に、再構築したレコード（rebuilt）を既にカバーするレコードがあるかを
+ * 判定する。true なら削除前の救済で書き込む必要がない。
  */
 function isTranscriptAlreadyCovered(
   existing: UsageSummaryRecord,
@@ -1097,6 +1175,12 @@ function isTranscriptAlreadyCovered(
   );
 }
 
+// 【補足】トランスクリプト削除前の救済の「準備」段階（読み取りのみ）。トランスクリプトを再生して
+// レコードを作り、既に usage_record.jsonl でカバーされていれば null を返す。
+// packages/core/src/services/sessionService.ts の prepareUsageSalvageBestEffort() が削除前に呼び、
+// 変更前チェックをすべて通過してファイルを消した後で commitUsageSalvageBestEffort() が確定する。
+// 2 段階に分けるのは、拒否されたライフサイクル変更で利用量が確定してしまうのを避けるため
+// （sessionService.ts 側のコメントによる）。内部の例外は捕捉して null を返す。
 export async function prepareUsageBeforeTranscriptDeletion(
   transcriptPath: string,
 ): Promise<PreparedUsageBeforeTranscriptDeletion | null> {
@@ -1119,6 +1203,8 @@ export async function prepareUsageBeforeTranscriptDeletion(
       // Unreadable history: write anyway — the read side dedupes by
       // sessionId (last-wins), so a duplicate is bounded and preferable to
       // silently losing the session's usage.
+      // 履歴が読めない場合でも書き込む: 読み取り側は sessionId で重複排除する（後勝ち）ので、
+      // 重複は限定的であり、セッションの利用量を黙って失うよりはましである。
       debugLogger.debug(
         `persistUsageBeforeTranscriptDeletion: cannot read history: ${e}`,
       );
@@ -1130,6 +1216,8 @@ export async function prepareUsageBeforeTranscriptDeletion(
   }
 }
 
+// 【補足】救済の「確定」段階。prepare と commit の間に他プロセスが書き込んだ可能性があるので、
+// usage_record.jsonl を同期的に読み直して再確認してから 1 行追記する。書いたら true。例外は投げない。
 export function commitUsageBeforeTranscriptDeletion(
   prepared: PreparedUsageBeforeTranscriptDeletion,
 ): boolean {
@@ -1165,6 +1253,11 @@ export function commitUsageBeforeTranscriptDeletion(
 /**
  * Salvages a session's usage before transcript deletion (#7384). Never throws,
  * and skips sessions that already have a persisted authoritative summary.
+ *
+ * 日本語
+ * トランスクリプト削除前にセッションの利用量を救済する（#7384）。例外は投げず、権威ある要約が
+ * 既に永続化されているセッションはスキップする。
+ * 【補足】prepare と commit を続けて実行するだけの簡易版。
  */
 export async function persistUsageBeforeTranscriptDeletion(
   transcriptPath: string,
@@ -1173,6 +1266,9 @@ export async function persistUsageBeforeTranscriptDeletion(
   return prepared ? commitUsageBeforeTranscriptDeletion(prepared) : false;
 }
 
+// 【補足】読み込んだ履歴配列が「どのトランスクリプト群（root 配下、sessionId → ファイルパス）から
+// 作られたか」を表す付帯情報。配列そのものにプロパティを足さず、下の WeakMap で配列オブジェクトに
+// 紐付ける（配列が GC されれば自動的に消える。Java の WeakHashMap に近い）。
 export interface TranscriptScope {
   readonly root: string;
   readonly pathsBySessionId: ReadonlyMap<string, ReadonlySet<string>>;
@@ -1198,6 +1294,8 @@ export function getTranscriptScope(
   return transcriptScopesByHistory.get(records);
 }
 
+// 【補足】sessionId → そのセッションが記録されたプロジェクトパスの集合、というマップを作る
+// （existing があればコピーしてから追記する。引数は変更しない）。
 export function projectKeysFromRecords(
   records: readonly UsageSummaryRecord[],
   existing?: ReadonlyMap<string, ReadonlySet<string>>,
@@ -1231,6 +1329,9 @@ function hasUsablePersistedIdentity(record: UsageSummaryRecord): boolean {
   );
 }
 
+// 【補足】`\0`（NUL 文字）はパスにも ID にも現れないので、2 つの値を連結する区切り文字として安全。
+// hasUsablePersistedIdentity() は JSONL から読んだ（型が保証されない）レコードが識別に使えるかを確認する。
+// replayRunStartTime() は startTime が無い古いレコードでも timestamp - durationMs で開始時刻を推定する。
 function replayRunStartTime(record: UsageSummaryRecord): number | undefined {
   if (Number.isFinite(record.startTime) && record.startTime >= 0) {
     return record.startTime;
@@ -1247,62 +1348,87 @@ function replayRunStartTime(record: UsageSummaryRecord): number | undefined {
 }
 
 // The API id is removed before replay reduction; retain its ownership privately.
+// API の ID は再生結果の縮約（replay reduction）前に取り除かれるので、その所有情報はここで非公開に保持する。
 const futureOwnedReplayRecords = new WeakSet<UsageSummaryRecord>();
 
+// 【補足】rebuildFromSessionJsonl()（トランスクリプト再生による利用量再構築）のオプション。
+// loadUsageHistory() と loadUsageHistoryWithLive() がそれぞれの用途に合わせて組み立てて渡す。
 interface RebuildFromSessionJsonlOptions {
-  /** Owning root for projects/chats; defaults to the global Qwen directory. */
+  /** Owning root for projects/chats; defaults to the global Qwen directory. （projects/chats を持つルート。既定はグローバルな Qwen ディレクトリ） */
   qwenHomeDir?: string;
-  /** Durable records already loaded by the caller, shared read-only. */
+  /** Durable records already loaded by the caller, shared read-only. （呼び出し元が既に読み込んだ永続化済みレコード。読み取り専用で共有） */
   knownRecords?: readonly UsageSummaryRecord[];
   /**
    * Session to exclude from the one-time persistence migration (the caller's
    * in-progress session — {@link persistSessionUsage} writes its authoritative
    * record on `/clear` or exit). It is still returned in the rebuilt records.
+   *
+   * 日本語
+   * 一度きりの永続化マイグレーションから除外するセッション（呼び出し元の実行中セッション。
+   * その権威あるレコードは `/clear` や終了時に {@link persistSessionUsage} が書く）。
+   * 再構築したレコードの戻り値には引き続き含まれる。
    */
   skipSessionInRebuild?: string;
-  /** If known, limit the active-session exclusion to this exact project. */
+  /** If known, limit the active-session exclusion to this exact project. （分かっていれば、実行中セッションの除外をこのプロジェクトに限定する） */
   currentProjectRoot?: string;
-  /** Persist rebuilt records as a migration. Read-only callers pass `false`. */
+  /** Persist rebuilt records as a migration. Read-only callers pass `false`. （再構築レコードをマイグレーションとして永続化する。読み取り専用の呼び出し元は `false` を渡す） */
   persist?: boolean;
-  /** Shared read clock when an outer loader partitions persisted records. */
+  /** Shared read clock when an outer loader partitions persisted records. （外側のローダーが永続化済みレコードを分割する際に共有する読み取り時刻） */
   readAt?: number;
   /**
    * Only replay transcripts whose file mtime is at/after this epoch-ms. Bounds
    * the scan when merging recent live sessions into an already-persisted
    * history (see {@link loadUsageHistoryWithLive}); undefined replays all.
+   *
+   * 日本語
+   * ファイルの mtime がこのエポックミリ秒以降のトランスクリプトだけを再生する。永続化済みの履歴に
+   * 最近のライブセッションをマージするときのスキャン範囲を制限する（{@link loadUsageHistoryWithLive}
+   * 参照）。undefined ならすべて再生する。
    */
   sinceMs?: number;
   /**
    * Session ids whose cumulative records already cover the whole transcript,
    * or which have a real transcript reconstruction. A run-only id must not be
    * skipped: its older transcript may belong to a disjoint run.
+   *
+   * 日本語
+   * 累積レコードがトランスクリプト全体を既にカバーしている、または本物のトランスクリプト再構築を
+   * 持つセッション ID。実行単位（run）のレコードしかない ID はスキップしてはならない: その古い
+   * トランスクリプトは別の（重ならない）実行に属している可能性がある。
    */
   skipSessionIds?: ReadonlySet<string>;
   /**
    * A single verified project chats directory, use only for scoped replay.
    * Unscoped loads and ambiguous/duplicate project identities enumerate all
    * project directories to preserve first-occurrence order.
+   *
+   * 日本語
+   * 検証済みの単一プロジェクトの chats ディレクトリ。スコープ付き再生でのみ使う。スコープなしの
+   * 読み込みや、プロジェクトの識別が曖昧/重複する場合は、最初の出現順を保つため全プロジェクト
+   * ディレクトリを列挙する。
    */
   projectChatsDirs?: readonly string[];
-  /** Restrict replay to known run ids rather than discovering other sessions. */
+  /** Restrict replay to known run ids rather than discovering other sessions. （他のセッションを探索せず、既知の実行の ID に再生を限定する） */
   onlySessionIds?: ReadonlySet<string>;
-  /** Exact known run keys allowed outside sinceMs, addressed by transcript path. */
+  /** Exact known run keys allowed outside sinceMs, addressed by transcript path. （sinceMs の範囲外でも許可する既知の実行キー。トランスクリプトのパスで引く） */
   supplementalTranscriptPaths?: ReadonlyMap<string, string>;
-  /** Map project/session keys to the earliest boundary of their own runs. */
+  /** Map project/session keys to the earliest boundary of their own runs. （プロジェクト/セッションキー → そのセッション自身の実行の最も早い境界時刻） */
   beforeMsBySession?: ReadonlyMap<string, number>;
-  /** Optional raw-id boundary given explicitly by the loadUsageHistory caller. */
+  /** Optional raw-id boundary given explicitly by the loadUsageHistory caller. （loadUsageHistory の呼び出し元が明示的に渡す、生の ID 単位の境界時刻。任意） */
   beforeMsByCallerSession?: ReadonlyMap<string, number>;
-  /** Preserve independently identified calls after the latest known run end. */
+  /** Preserve independently identified calls after the latest known run end. （既知の最後の実行終了より後で、独立に識別された呼び出しを残すための境界時刻） */
   afterMsBySession?: ReadonlyMap<string, number>;
-  /** API calls already owned by known runs, for suppression of duplicate tails. */
+  /** API calls already owned by known runs, for suppression of duplicate tails. （既知の実行が既に所有している API 呼び出し。重複した末尾を抑制するために使う） */
   knownRequestIdsBySession?: ReadonlyMap<string, ReadonlySet<string>>;
 }
 
+// 【補足】summarizeTranscriptFile() の戻り値。`| null` は空/ヘッダー無しのトランスクリプトを表す。
+// 境界値（beforeMs 等）を一緒に返すのは、キャッシュエントリの有効性判定（同じ境界で再生したか）に使うため。
 type TranscriptSummary = {
   sessionId: string;
-  /** Project/session key chosen by the actual header and its own scope. */
+  /** Project/session key chosen by the actual header and its own scope. （実際のヘッダーとそのスコープから選ばれたプロジェクト/セッションキー） */
   projectKey?: string;
-  /** Replay boundaries actually applied after identifying that header. */
+  /** Replay boundaries actually applied after identifying that header. （ヘッダーを識別した後に実際に適用した再生境界） */
   beforeMs?: number;
   afterMs?: number;
   excludedRequestIdsKey?: string;
@@ -1332,11 +1458,21 @@ interface ReplayCacheEntry {
  * in memory (not on disk) to preserve the "opening the dashboard never writes
  * `~/.qwen`" invariant. Replaced wholesale each load so entries for transcripts
  * that aged out of the window are pruned.
+ *
+ * 日本語
+ * 読み取り専用のライブマージで使う、プロセス内・トランスクリプト単位の再生キャッシュ。デーモンは
+ * 長時間動き続けるので、トランスクリプトを読み直すのはファイルのシグネチャ（mtime/size）か正確な
+ * 時間境界が変わったときだけ。トランスクリプトは追記専用なので、増えれば必ず size が変わりエントリが
+ * 無効になる。「ダッシュボードを開いても `~/.qwen` には決して書き込まない」という不変条件を守るため
+ * ディスクではなくメモリに置く。読み込みのたびに丸ごと置き換えるので、時間窓から外れた
+ * トランスクリプトのエントリは刈り取られる。
+ * 【補足】ルート（qwenHomeDir）ごとにキャッシュを持ち、最大 MAX_REPLAY_CACHE_ROOTS 個まで保持する。
+ * Map は挿入順を保つので、get 時に delete → set し直すことで簡易的な LRU（最近使ったものを末尾へ）になる。
  */
 const MAX_REPLAY_CACHE_ROOTS = 64;
 const replayCachesByRoot = new Map<string, Map<string, ReplayCacheEntry>>();
 
-/** Bound retained runtime roots without deleting reconstructible evidence. */
+/** Bound retained runtime roots without deleting reconstructible evidence. （保持するランタイムルートの数を制限する。再構築可能な証拠（トランスクリプト）は削除しない） */
 function getReplayCacheForRoot(
   root: string,
 ): Map<string, ReplayCacheEntry> | undefined {
@@ -1360,6 +1496,9 @@ function setReplayCacheForRoot(
   }
 }
 
+// 【補足】指定セッション群のトランスクリプトがある chats ディレクトリを、永続化済みレコードの
+// project から一意に特定できれば、その一覧を返す（スキャン対象を絞れる）。1 つでも曖昧
+// （候補 0 個/2 個以上、ファイルが見つからない等）なら undefined を返し、呼び出し側は全ディレクトリ探索に戻る。
 function scopedProjectChatsDirs(
   records: readonly UsageSummaryRecord[],
   sessionIds: ReadonlySet<string> | undefined,
@@ -1383,6 +1522,8 @@ function scopedProjectChatsDirs(
     );
     // The caller supplies a verified workspace only for its active session.
     // Unknown or unrelated ids must still use directory discovery.
+    // 呼び出し元が検証済みのワークスペースを渡すのは自分の実行中セッションについてだけ。
+    // 未知または無関係な ID は引き続きディレクトリ探索を使わなければならない。
     if (
       recordChatsDirs.size === 0 &&
       sessionId === currentSessionId &&
@@ -1402,6 +1543,7 @@ function scopedProjectChatsDirs(
       )
     ) {
       // A same-id record elsewhere cannot bound the active project's transcripts.
+      // 別の場所にある同じ ID のレコードでは、実行中プロジェクトのトランスクリプト範囲を限定できない。
       return undefined;
     }
     const chatsDir = [...recordChatsDirs][0]!;
@@ -1411,6 +1553,7 @@ function scopedProjectChatsDirs(
         !fs.existsSync(path.join(chatsDir, `${sessionId}.jsonl`))
       ) {
         // Persisted metadata can predate a transcript move. Retain discovery.
+        // 永続化されたメタデータはトランスクリプトの移動より古いことがある。探索を維持する。
         return undefined;
       }
     } catch {
@@ -1425,11 +1568,21 @@ function scopedProjectChatsDirs(
     : undefined;
 }
 
-/** Test-only: clear the per-transcript replay cache between cases. */
+/** Test-only: clear the per-transcript replay cache between cases. （テスト専用: テストケース間でトランスクリプト単位の再生キャッシュをクリアする） */
 export function _resetReplayCacheForTest(): void {
   replayCachesByRoot.clear();
 }
 
+// 【補足】`~/.qwen/projects/*/chats/*.jsonl`（セッションのトランスクリプト）を再生して利用量レコードを
+// 再構築する中核関数。loadUsageHistory()（スコープなしの全体移行時は既定で persist=true: 結果を
+// usage_record.jsonl へ移行書き込み。スコープ付きの補完時は persist=false）と
+// loadUsageHistoryWithLive()（persist=false: 読み取り専用、メモリ内キャッシュを使用）から呼ばれる。
+// 大まかな流れ:
+//   0. 既知レコードから「読み取り時刻より未来に終わる実行」が所有するリクエスト ID と時間窓を集める
+//      （これらは再生から除外し、二重計上を防ぐ）。
+//   1. Phase 1: chats ディレクトリを列挙し、stat/ファイル名による安価なフィルタで候補を選ぶ。
+//   2. Phase 2: 候補を REBUILD_CONCURRENCY 並列で summarizeTranscriptFile() にかける（キャッシュがあれば再利用）。
+//   3. 結果をディレクトリ順に重複排除し、persist なら追記、そうでなければキャッシュを差し替えて返す。
 async function rebuildFromSessionJsonl(
   options: RebuildFromSessionJsonlOptions = {},
 ): Promise<UsageSummaryRecord[]> {
@@ -1515,6 +1668,11 @@ async function rebuildFromSessionJsonl(
   // Cache the exact temporal scope separately for each file, so a bounded
   // supplement cannot borrow a whole-transcript snapshot or disable every
   // unrelated file's ordinary warm read.
+  // ファイルごとに正確な時間スコープを分けてキャッシュする。こうすることで、範囲を限定した補完分が
+  // トランスクリプト全体のスナップショットを借用したり、無関係なファイルの通常のウォーム読み込みを
+  // 無効化したりすることがない。
+  // 【補足】キャッシュを使うのは読み取り専用（persist=false）のときだけ。cachedReplayFile() は、
+  // 許可されたプロジェクトキーと「将来の実行の所有情報」が一致するエントリだけを返す。
   const useCache = !persist;
   const replayCacheRoot = path.resolve(
     qwenHomeDir ?? Storage.getGlobalQwenDir(),
@@ -1562,6 +1720,10 @@ async function rebuildFromSessionJsonl(
     }
   }
 
+  // 【補足】既知レコードから索引を作る:
+  //   - projectKeysBySession: sessionId → そのセッションの「sessionId\0project」キー集合
+  //   - maxCumulativeTimestampByKey: キーごとの累積（非 runScoped・非再構築）レコードの最新時刻
+  //   - coveredProjectKeysBySession / coveredTranscriptPathsBySession: 既にカバー済みでスキップ可能なキー/パス
   const projectKeysBySession = new Map<string, Set<string>>();
   const coveredProjectKeysBySession = new Map<string, Set<string>>();
   const maxCumulativeTimestampByKey = new Map<string, number>();
@@ -1607,6 +1769,7 @@ async function rebuildFromSessionJsonl(
       coveredTranscriptPathsBySession.set(record.sessionId, paths);
     } catch {
       // An unknown project/path pair cannot authorize skipping a file replay.
+      // 未知のプロジェクト/パスの組では、ファイル再生のスキップを許可できない。
     }
   }
   const skippedSessionIds = new Set(
@@ -1614,6 +1777,8 @@ async function rebuildFromSessionJsonl(
   );
   // Phase 1 — enumerate candidate transcripts in directory order, applying the
   // cheap stat/name filters before any file read.
+  // Phase 1 — 候補のトランスクリプトをディレクトリ順に列挙し、ファイルを読む前に安価な
+  // stat/名前フィルタを適用する。
   const selectedSessionIds = new Set(
     [...onlySessionIds].map((key) => key.split('\0')[0]!),
   );
@@ -1627,6 +1792,8 @@ async function rebuildFromSessionJsonl(
       try {
         // The prompt terminal ledger sidecar (<id>.ledger.jsonl) is not a
         // transcript — only real session JSONL files carry usage evidence.
+        // プロンプト終端台帳のサイドカー（<id>.ledger.jsonl）はトランスクリプトではない。
+        // 利用量の証拠を持つのは本物のセッション JSONL ファイルだけ。
         files = fs
           .readdirSync(chatsDir, { withFileTypes: true })
           .filter(
@@ -1696,6 +1863,12 @@ async function rebuildFromSessionJsonl(
       // wedging — the scan opens with O_NONBLOCK, so no open can block, and the
       // fd-level isFile() recheck in summarizeTranscriptFile is what refuses a
       // non-regular file swapped in after this enumeration.
+      //
+      // 日本語
+      // 安価な事前フィルタ: 非通常エントリはここでスキップし、特殊ファイルごとに無駄な
+      // open/fstat/close をしないようにする。読み込みが固まるのを防いでいるのはこれではない —
+      // スキャンは O_NONBLOCK で開くので open がブロックすることはなく、この列挙の後に差し替えられた
+      // 非通常ファイルを拒否するのは summarizeTranscriptFile 内の fd レベルの isFile() 再確認である。
       if (!stats.isFile()) {
         debugLogger.debug(
           `rebuildFromSessionJsonl: skipping non-regular entry ${filePath}`,
@@ -1708,6 +1881,9 @@ async function rebuildFromSessionJsonl(
     }
   }
 
+  // 【補足】候補を実際に再生するものへ絞り込む。既にカバー済みで、キャッシュが同じファイル状態・
+  // 境界なしの結果を持っていれば、再生せずキャッシュを次世代へ引き継ぐ。sinceMs（直近の時間窓）より
+  // 古いファイルは、補完用に明示的に要求されたもの（supplementalTranscriptPaths）を除いて捨てる。
   const replayCandidates: Array<{
     filePath: string;
     stats: fs.Stats;
@@ -1771,6 +1947,8 @@ async function rebuildFromSessionJsonl(
     }
     // An explicitly requested run may need an older boundary supplement;
     // unrelated unrecorded transcripts still honor the trailing window.
+    // 明示的に要求された実行には、より古い境界の補完分が必要なことがある。無関係で未記録の
+    // トランスクリプトは引き続き直近の時間窓に従う。
     const outsideTrailingWindow =
       sinceMs !== undefined && stats.mtimeMs < sinceMs;
     const usedSupplementalExemption =
@@ -1785,6 +1963,11 @@ async function rebuildFromSessionJsonl(
   // Phase 2 — summarize each candidate (replay-cache hit or selective scan)
   // with bounded concurrency. Summaries are keyed by path so the dedup below
   // can still walk them in directory order.
+  // Phase 2 — 各候補を同時実行数を制限しながら要約する（再生キャッシュのヒット、または選択的スキャン）。
+  // 要約はパスをキーに保持するので、下の重複排除は引き続きディレクトリ順に辿れる。
+  // 【補足】worker を REBUILD_CONCURRENCY 個起動し、共有の cursor から次の候補を取る（ワーカープール方式）。
+  // await の間に他の worker が進むが、`cursor++` 自体は同期処理なので同じ候補を 2 回取ることはない。
+  // キャッシュは「同じプロジェクトキー・mtime・size・境界値」の場合のみ再利用し、それ以外は再スキャンする。
   const summarizedByPath = new Map<string, TranscriptSummary>();
   let cursor = 0;
   const worker = async (): Promise<void> => {
@@ -1908,6 +2091,8 @@ async function rebuildFromSessionJsonl(
 
   // Phase 3 — keep one authoritative record per project/session in directory
   // order. A shared id in another project is not a superseding conversation.
+  // Phase 3 — プロジェクト/セッションごとに権威あるレコードを 1 つだけ、ディレクトリ順で残す。
+  // 別プロジェクトで同じ ID が使われていても、それは上書きする会話ではない。
   const results: UsageSummaryRecord[] = [];
   const seenSessionIds = new Set<string>();
   for (const { filePath } of replayCandidates) {
@@ -1924,11 +2109,17 @@ async function rebuildFromSessionJsonl(
 
   // Swap in the freshly-built cache so entries for transcripts that aged out
   // of the window (or were deleted) are pruned rather than accumulating.
+  // 新しく作ったキャッシュに差し替えることで、時間窓から外れた（または削除された）
+  // トランスクリプトのエントリが蓄積せずに刈り取られる。
   if (nextCache) setReplayCacheForRoot(replayCacheRoot, nextCache);
 
   // Persist rebuilt records as a one-time migration so later reads are fast.
   // Read-only callers (e.g. the daemon dashboard, which serves a GET) pass
   // `persist: false` so opening the dashboard never writes to `~/.qwen`.
+  // 以後の読み込みを速くするため、再構築したレコードを一度きりのマイグレーションとして永続化する。
+  // 読み取り専用の呼び出し元（例: GET を処理するデーモンのダッシュボード）は `persist: false` を
+  // 渡すので、ダッシュボードを開いても `~/.qwen` には決して書き込まない。
+  // 【補足】書き込まないもの: 実行中のセッション、境界付きで再生したもの、補完分、既にカバー済みの再構築レコード。
   if (persist && results.length > 0) {
     const usagePath = getUsageHistoryPath();
     const persistedCoverage = [...knownRecords];
@@ -1936,6 +2127,8 @@ async function rebuildFromSessionJsonl(
       // Skip the in-progress current session: persistSessionUsage() will write
       // its authoritative record on /clear or exit. Writing here would create
       // a permanent duplicate in usage_record.jsonl (issue #4994).
+      // 実行中の現在のセッションはスキップする: その権威あるレコードは /clear や終了時に
+      // persistSessionUsage() が書く。ここで書くと usage_record.jsonl に恒久的な重複ができる（issue #4994）。
       if (
         skipSessionInRebuild &&
         record.sessionId === skipSessionInRebuild &&
@@ -1983,6 +2176,26 @@ async function rebuildFromSessionJsonl(
  * rather than guessing at unknown overlap. Run boundaries may also limit a
  * reconstruction to events before the earliest run. Those supplements stay
  * in memory rather than becoming a new whole-session authority.
+ *
+ * 日本語
+ * 1 つのセッション/プロジェクトの組に対する重複レコードをまとめる。
+ *
+ * 累積レコード（`runScoped` なし）は会話全体の消費量を持つので、同じ id の複数レコードはその
+ * コピーであり、最後のものが最も完全: 後勝ち（last-wins）。これは issue #4994 により
+ * `usage_record.jsonl` に既に重複を抱えているユーザーも守る。
+ *
+ * 実行単位（run-scoped）のレコードは自分の実行の消費量だけを持つので、時間窓が重ならないものは
+ * 別々の実行であり、すべて残さなければならない — まとめてしまうと最後以外のすべての実行が黙って
+ * 失われる。カバー候補は両方向を検討した後でのみ追加するので、カバー済みの橋渡しレコードが余分な
+ * リクエストとして残ることはない。通常の累積レコードは実行単位のレコードに負ける。トランスクリプト
+ * 再構築は別の出自（provenance）を持つ: 重ならない履歴は残り、同じ時間窓は重複とみなし、実行の
+ * 時間窓とカウンターを完全に覆う再構築は、両方を足すことなくその実行を置き換えられる。部分的に
+ * 重なる再構築は、未知の重なりを推測するのではなく捨てる。実行の境界によって、再構築が最も早い
+ * 実行より前のイベントに限定されることもある。そうした補完分は、新たなセッション全体の権威には
+ * ならずメモリ内に留まる。
+ * 【注意: 実装との差異】この JSDoc は内容上、直下の requestIdsOverlap() ではなく
+ * 下の dedupBySessionId() の説明である。requestIdsOverlap() 自体は「2 つのレコードの
+ * requestExecutionIds に共通の ID があるか」を返す（どちらかが ID を持たなければ undefined＝判定不能）。
  */
 function requestIdsOverlap(
   left: UsageSummaryRecord,
@@ -1993,6 +2206,8 @@ function requestIdsOverlap(
   return left.requestExecutionIds.some((id) => rightIds.has(id));
 }
 
+// 【補足】両方の ID 配列が妥当（空文字なし・重複なし）で、共通の ID を持ちつつ、どちらかにしか無い
+// ID もある（＝一部だけ重なる）場合に true。
 function requestIdsPartiallyOverlap(
   left: UsageSummaryRecord,
   right: UsageSummaryRecord,
@@ -2016,6 +2231,8 @@ function requestIdsPartiallyOverlap(
   );
 }
 
+// 【補足】一方のレコードがもう一方を吸収するとき、スキル集計はより多くを記録している側（totalCalls →
+// totalSuccess → totalFail → byName の網羅度の順で比較）を採用して winner に載せ替える。
 function withCoveredRunSkills(
   winner: UsageSummaryRecord,
   covered: UsageSummaryRecord,
@@ -2044,6 +2261,8 @@ function withCoveredRunSkills(
 }
 
 // Model execution identity does not prove best-effort tool/file telemetry survived.
+// モデル実行の ID が一致しても、ベストエフォートのツール/ファイルのテレメトリーが残っている証明にはならない。
+// 【補足】そのため、ツール呼び出し数・変更行数についても rebuilt が run 以上であることを別途確認する。
 function toolsAndFilesCoverRun(
   rebuilt: UsageSummaryRecord,
   run: UsageSummaryRecord,
@@ -2080,6 +2299,9 @@ function rebuildCoversRun(
   allowLaterStart = false,
 ): boolean {
   // Exit/persist is a separate clock from the last transcript event.
+  // 終了/永続化の時刻は、トランスクリプトの最後のイベントとは別の時計である。
+  // 【補足】rebuildCoversRun(): 再構築レコード（rebuilt）が実行レコード（run）を完全に包含するか —
+  // 開始時刻・全リクエスト ID・モデルごとの全カウンター・ツール/ファイルがすべて run 以上なら true。
   if (!allowLaterStart && rebuilt.startTime > run.startTime) return false;
   if (
     run.requestExecutionIds &&
@@ -2112,6 +2334,14 @@ function rebuildCoversRun(
   );
 }
 
+// 【補足】重複排除の本体（説明は上の requestIdsOverlap() に付いた英語 JSDoc を参照）。
+// 「sessionId\0project」キーでグループ化し、グループごとに:
+//   1. 実行単位レコードが無ければ、最後の累積レコードか最新の再構築レコードの一方だけを残す。
+//   2. 実行単位レコードは、時間窓とリクエスト ID が重なるもの同士だけを統合し、他はすべて残す。
+//   3. 最新の再構築/ID 付きスナップショットが実行を包含できるなら、それで置き換える（スキルは実行側から足し戻す）。
+//   4. 補完分は、そのリクエスト ID がまだどこにも数えられていない場合だけ追加する。
+// 呼び出し元: このファイルの loadUsageHistory()・deduplicateIdentifiedRootHistory() など、
+// packages/cli/src/ui/utils/statsDataService.ts、packages/core/src/services/usage-dashboard-service.ts。
 export function dedupBySessionId(
   records: UsageSummaryRecord[],
 ): UsageSummaryRecord[] {
@@ -2138,6 +2368,7 @@ export function dedupBySessionId(
           )
         : undefined;
       // Replay can emit a whole snapshot beside its own bounded tail.
+      // 再生は、自身の範囲限定の末尾（補完分）と並べて全体のスナップショットも出力することがある。
       const validRequestIds = (ids: readonly string[] | undefined) =>
         Array.isArray(ids) &&
         ids.length > 0 &&
@@ -2167,6 +2398,7 @@ export function dedupBySessionId(
         const k = kept[i]!;
         const overlaps = k.startTime < r.timestamp && r.startTime < k.timestamp;
         // Exact windows, including zero-length ones, are duplicate copies.
+        // 長さ 0 のものを含め、時間窓が完全に一致するものは重複コピーである。
         const sameWindow =
           k.startTime === r.startTime && k.timestamp === r.timestamp;
         if ((overlaps || sameWindow) && requestIdsOverlap(k, r) !== false) {
@@ -2247,6 +2479,8 @@ export function dedupBySessionId(
           // Transcript replay has no skill-invocation channel. These known
           // per-run counts are retained instead of discarding the whole
           // reconstruction merely because skills cannot be replayed.
+          // トランスクリプト再生にはスキル呼び出しの経路が無い。スキルを再生できないという理由だけで
+          // 再構築全体を捨てる代わりに、既知の実行ごとのスキル件数をここで引き継ぐ。
           const skills = {
             totalCalls: latestRebuild.skills?.totalCalls ?? 0,
             totalSuccess: latestRebuild.skills?.totalSuccess ?? 0,
@@ -2307,6 +2541,10 @@ export function dedupBySessionId(
   return out;
 }
 
+// 【補足】「同じ消費の複製か」を判定するための同一性キーを作る。sessionId・project・ソート済み
+// リクエスト ID・モデルごとの全カウンターを JSON 文字列にしたもので、2 つのレコードのキーが一致すれば
+// 同一の消費のコピーとみなせる。ID 数とリクエスト数が一致しないなど、識別情報が不完全・不正なら undefined。
+// 補完分（transcriptSupplement）は対象外。usage-dashboard-service.ts でも使われる。
 export function identifiedConsumptionKey(
   record: UsageSummaryRecord,
 ): string | undefined {
@@ -2355,6 +2593,7 @@ export function identifiedConsumptionKey(
     return undefined;
   }
   // Matching ID sets do not prove a copy when their consumption differs.
+  // ID の集合が一致しても、消費量が異なればコピーである証明にはならない（だから models もキーに含める）。
   return JSON.stringify([
     record.sessionId,
     record.project,
@@ -2363,6 +2602,9 @@ export function identifiedConsumptionKey(
   ]);
 }
 
+// 【補足】以下 3 つは「どちらのレコードがより多くの情報を持っているか」を比べるための小さな指標関数。
+// byNameCoverage: 名前別カウンターの合計、toolDurationCoverage: ツール実行時間の合計、
+// hasFiniteRecordClock: 時刻系フィールドがすべて有限数か。
 function byNameCoverage(
   byName:
     | Record<string, { count: number; success: number; fail: number }>
@@ -2399,6 +2641,12 @@ function hasFiniteRecordClock(record: UsageSummaryRecord): boolean {
   );
 }
 
+// 【補足】複数の履歴配列をまたいで、identifiedConsumptionKey() が一致する（＝同一消費のコピーである）
+// レコードを 1 つに統合する。引数の配列を splice でその場で書き換える（破壊的変更）点に注意。
+// 統合時は、時刻は権威ある実行レコードから、ツール/ファイル/スキルは最も多く記録している
+// レコードから、レイテンシはモデルごとの最大値を採る。
+// 戻り値は、runDeltas に含まれていた実行差分のうち統合後も残ったレコードの集合。
+// 呼び出し元: reconcileEndedWithFutureDeltas()、packages/core/src/services/usage-dashboard-service.ts。
 export function deduplicateIdentifiedRootHistory(
   histories: UsageSummaryRecord[][],
   runDeltas?: ReadonlySet<UsageSummaryRecord>,
@@ -2422,6 +2670,9 @@ export function deduplicateIdentifiedRootHistory(
     const originals = new Map<UsageSummaryRecord, UsageSummaryRecord>();
     // Only an exact full-consumption match permits treating a native snapshot
     // as a candidate copy of a run-scoped record for this local reduction.
+    // 消費全体が完全一致する場合に限り、このローカルな縮約のためにネイティブのスナップショットを
+    // 実行単位レコードのコピー候補として扱ってよい。
+    // 【補足】元レコードを汚さないようコピーを作り、originals でコピー → 元レコードを逆引きできるようにする。
     const compared = group.map((record) => {
       const copy =
         record.transcriptRebuild === true
@@ -2593,6 +2844,9 @@ export function deduplicateIdentifiedRootHistory(
   return retainedRunDeltas;
 }
 
+// 【補足】終了済みのレコード群（records）と、timestamp が読み取り時刻より未来にある
+// 実行の差分（futureDeltas）・スナップショット（futureSnapshots）を突き合わせて 1 つの履歴にまとめる。
+// 未来側に累積スナップショットがあるセッションの、終了済み側の累積レコードは除外してから結合する。
 function reconcileEndedWithFutureDeltas(
   records: UsageSummaryRecord[],
   futureDeltas: UsageSummaryRecord[],
@@ -2627,6 +2881,9 @@ function reconcileEndedWithFutureDeltas(
   return combined;
 }
 
+// 【補足】再構築レコードのうち、未来に終わる既知の実行が既に所有しているリクエストしか含まないもの
+// （および、それを除外した結果中身が空になったもの）を取り除く。rebuildFromSessionJsonl() の
+// 冒頭と同じ基準（timestamp > now）で「未来の実行」を判定する。
 function withoutFutureOwnedRebuilds(
   records: readonly UsageSummaryRecord[],
   knownRecords: readonly UsageSummaryRecord[],
@@ -2668,6 +2925,9 @@ function withoutFutureOwnedRebuilds(
   });
 }
 
+// 【補足】永続化済みレコードから、トランスクリプト再生の範囲（どのセッションを再生/スキップするか、
+// セッションごとの before/after 境界、既知のリクエスト ID）を決めた結果。
+// transcriptReplayScope() が作り、rebuildFromSessionJsonl() のオプションに変換される。
 interface TranscriptReplayScope {
   onlySessionIds: Set<string>;
   skipSessionIds: Set<string>;
@@ -2677,6 +2937,14 @@ interface TranscriptReplayScope {
   knownRequestIdsBySession: Map<string, Set<string>>;
 }
 
+// 【補足】永続化済みレコードを 1 件ずつ見て再生範囲を決める。主なルール:
+//   - 権威あるスナップショット（終了済みの再構築レコード）や終了済みの累積レコードがあるキー
+//     → skipSessionIds（再生不要。ただし onlySessionIds に入ったキーは最後に skip から外す）
+//   - 実行単位レコードや未来に終わるレコードがあるキー → onlySessionIds（再生対象に限定）
+//   - 実行単位レコードの終了時刻の最大値 → afterMsBySession（それ以降の呼び出しは補完分候補）
+//   - 実行単位レコードのリクエスト ID → knownRequestIdsBySession（補完分から除外）
+//   - 実行単位レコードの開始時刻の最小値 → beforeMsBySession（それ以降は実行側が記録済みなので再生しない）
+// refreshTranscriptSnapshots=true（ライブ読み込み）では、再構築スナップショットも権威とみなさず再生し直す。
 function transcriptReplayScope(
   records: UsageSummaryRecord[],
   currentSessionId?: string,
@@ -2734,6 +3002,7 @@ function transcriptReplayScope(
     }
     if (record.runScoped === true && Number.isFinite(record.timestamp)) {
       // Execution IDs identify consumed responses even without a usable start.
+      // 使える開始時刻が無くても、実行 ID によって消費済みの応答を識別できる。
       for (const id of Array.isArray(record.requestExecutionIds)
         ? record.requestExecutionIds
         : []) {
@@ -2765,6 +3034,8 @@ function transcriptReplayScope(
     }
     // A corrupt end cannot truncate ordinary replay with response identity.
     // An identity-less legacy run retains its bounded supplement fallback.
+    // 壊れた終了時刻があっても、応答 ID を持つ通常の再生を切り詰めることはできない。
+    // ID を持たない旧形式の実行は、範囲限定の補完という代替手段を保持する。
     if (
       record.runScoped === true &&
       (!refreshTranscriptSnapshots || !record.requestExecutionIds) &&
@@ -2792,6 +3063,12 @@ function transcriptReplayScope(
   return scope;
 }
 
+// 【補足】CLI の /stats 用に利用量履歴を読み込む（packages/cli/src/ui/utils/statsDataService.ts から呼ばれる）。
+//   1. usage_record.jsonl を読み、識別情報が使えるレコードだけ残す。
+//   2. 全セッションが既にカバー済みで未来のレコードも無ければ、重複排除して即返す（高速経路）。
+//   3. そうでなければ rebuildFromSessionJsonl() でトランスクリプトを再生して不足分を補い、
+//      終了済み/未来のレコードを reconcileEndedWithFutureDeltas() で統合して返す。
+// skipSessionInRebuild には呼び出し元の実行中セッション ID を渡す（永続化マイグレーションから除外するため）。
 export async function loadUsageHistory(
   skipSessionInRebuild?: string,
   options?: {
@@ -2825,6 +3102,8 @@ export async function loadUsageHistory(
   const skippedSessionKeys = scope.coveredSessionKeys;
   // A migrated snapshot from another project does not prove that the active
   // project's own same-id transcript has been inspected.
+  // 別プロジェクトから移行されたスナップショットがあっても、実行中プロジェクト自身の同じ ID の
+  // トランスクリプトが検査済みであることの証明にはならない。
   const activeProjectIsCovered =
     !skipSessionInRebuild ||
     (options?.projectRoot !== undefined &&
@@ -2834,6 +3113,8 @@ export async function loadUsageHistory(
   // An empty history needs the original full migration, not a scope limited
   // to the active session. That protects other old transcripts before the
   // in-progress session is excluded from durable migration.
+  // 履歴が空の場合は、実行中セッションに限定したスコープではなく、元々の全体マイグレーションが必要。
+  // これにより、実行中セッションを永続化マイグレーションから除外する前に、他の古いトランスクリプトを守れる。
   const requestedProjectsAreCovered = [...scope.onlySessionIds].every((key) =>
     key === skipSessionInRebuild
       ? activeProjectIsCovered
@@ -2899,9 +3180,12 @@ export async function loadUsageHistory(
       ? scope.knownRequestIdsBySession
       : undefined,
     // Scoped supplements are ephemeral, never an authoritative disk migration.
+    // スコープ付きの補完分は一時的なもので、権威あるディスクへのマイグレーションには決してしない。
     persist: scoped ? false : (options?.persistRebuild ?? true),
     readAt: readNow,
   });
+  // 【補足】読み取り時刻 readNow を境に「終了済み」と「未来（timestamp > readNow）」に分け、
+  // 未来側はさらに実行差分（runScoped）とスナップショットに分けてから統合する。
   const endedRebuilt = withoutFutureOwnedRebuilds(
     rebuilt,
     fullHistory,
@@ -2942,6 +3226,8 @@ export async function loadUsageHistory(
     : records;
 }
 
+// 【補足】usage_record.jsonl をそのまま読む（再生・重複排除なし）。読めなければ空配列。
+// usage-dashboard-service.ts と loadUsageHistoryWithLive() から使われる。
 export async function loadPersistedUsageHistory(
   qwenHomeDir?: string,
 ): Promise<UsageSummaryRecord[]> {
@@ -2976,23 +3262,46 @@ export async function loadPersistedUsageHistory(
  *
  * The transcript scan is bounded to a trailing window (mtime-based) so an
  * established history does not pay a full cross-project replay on every load.
+ *
+ * 日本語
+ * 永続化済みの利用量履歴を読み込み、**さらに** `usage_record.jsonl` に一度も書かれなかった
+ * セッション — 特にデーモン / Web Shell のセッション（利用量を永続化するのは TUI の `/clear` 経路だけ）
+ * や、まだ実行中のセッション — をマージする。
+ *
+ * {@link loadUsageHistory} は、履歴ファイルが存在する場合のマイグレーションで既知の実行単位 ID しか
+ * 補完しないが、こちらは永続化された行を持たないトランスクリプトも対象にする。旧形式の累積レコードと
+ * 実際のトランスクリプト再構築は権威あるスナップショットのまま。一方、実行単位の増分は、それと
+ * 重ならないより古いトランスクリプト履歴と共存できる。デーモンの利用量ダッシュボードはこれを読むので、
+ * その合計にはライブの Web Shell の活動が反映される。読み取り専用: `usage_record.jsonl` には決して書かない。
+ *
+ * トランスクリプトのスキャンは（mtime ベースの）直近の時間窓に制限されるので、履歴が蓄積済みの場合でも
+ * 読み込みのたびにプロジェクト横断の全再生を払うことはない。
+ * 【注意: 実装との差異】【推測】「利用量を永続化するのは TUI の `/clear` 経路だけ」という記述は古い
+ * 可能性がある。現在は packages/cli/src/utils/usage-persistence.ts により終了時・/resume・/branch、
+ * および ACP セッションのクローズ時（acpAgent.ts の persistSessionUsageOnClose()）にも永続化される。
+ * 呼び出し元: packages/core/src/services/usage-dashboard-service.ts。
  */
 export async function loadUsageHistoryWithLive(options?: {
   /**
    * Only replay transcripts touched at/after this epoch-ms. Defaults to a
    * {@link LIVE_REBUILD_WINDOW_DAYS}-day trailing window (covers the dashboard's
    * summary + daily charts; see the constant for the heatmap trade-off).
+   *
+   * 日本語
+   * このエポックミリ秒以降に更新されたトランスクリプトだけを再生する。既定は
+   * {@link LIVE_REBUILD_WINDOW_DAYS} 日の直近の時間窓（ダッシュボードの集計と日別グラフをカバーする。
+   * ヒートマップとのトレードオフは定数の説明を参照）。
    */
   sinceMs?: number;
-  /** Explicit owning root of projects/chats, not the ambient runtime root. */
+  /** Explicit owning root of projects/chats, not the ambient runtime root. （projects/chats を所有するルートを明示する。周囲のランタイムのルートではない） */
   qwenHomeDir?: string;
-  /** Already-read durable records for this particular transcript root. */
+  /** Already-read durable records for this particular transcript root. （このトランスクリプトルートについて既に読み込んだ永続化済みレコード） */
   persistedRecords?: readonly UsageSummaryRecord[];
-  /** Return only replay results when false; durable records still bound replay. */
+  /** Return only replay results when false; durable records still bound replay. （false なら再生結果だけを返す。永続化済みレコードは引き続き再生範囲の制限に使う） */
   includePersistedRecords?: boolean;
-  /** Unpartitioned durable-history presence for bounded transcript discovery. */
+  /** Unpartitioned durable-history presence for bounded transcript discovery. （分割前の永続化履歴が存在するか。トランスクリプト探索を時間窓で制限するかの判断に使う） */
   hasPersistedHistory?: boolean;
-  /** Keep replay ownership and the ended/future split on the same clock. */
+  /** Keep replay ownership and the ended/future split on the same clock. （再生の所有判定と終了済み/未来の分割を同じ時刻基準で行うための読み取り時刻） */
   readAt?: number;
 }): Promise<UsageSummaryRecord[]> {
   const now = options?.readAt ?? Date.now();
@@ -3017,11 +3326,15 @@ export async function loadUsageHistoryWithLive(options?: {
   // Even with run-scoped records, an incremental live merge still bounds
   // unrecorded transcripts by mtime. Only an empty history uses the original
   // full replay; sinceMs: 0 remains the explicit unbounded escape hatch.
+  // 実行単位のレコードがあっても、増分のライブマージでは未記録のトランスクリプトを mtime で制限する。
+  // 履歴が空の場合だけ元々の全再生を使う。sinceMs: 0 は、明示的に無制限にするための抜け道として残る。
   const sinceMs =
     options?.sinceMs ??
     ((options?.hasPersistedHistory ?? allPersisted.length > 0)
       ? now - LIVE_REBUILD_WINDOW_DAYS * MS_PER_DAY
       : undefined);
+  // 【補足】再生対象（onlySessionIds）の各キーについて、期待されるトランスクリプトパス → キーの対応を作る。
+  // これらは時間窓の外でも再生を許可される（補完の例外）。同じパスに別のキーが対応する曖昧な場合は除外する。
   const supplementalTranscriptPaths = new Map<string, string>();
   const ambiguousSupplementalPaths = new Set<string>();
   for (const record of allPersisted) {
@@ -3047,6 +3360,7 @@ export async function loadUsageHistoryWithLive(options?: {
       }
     } catch {
       // An unknown project/path pair cannot grant a replay exemption.
+      // 未知のプロジェクト/パスの組には再生の例外を与えられない。
     }
   }
 
@@ -3070,6 +3384,7 @@ export async function loadUsageHistoryWithLive(options?: {
   });
 
   // Provenance and window checks preserve disjoint runs per project/session.
+  // 出自と時間窓のチェックにより、プロジェクト/セッションごとの重ならない実行は保持される。
   const endedRebuilt = withoutFutureOwnedRebuilds(rebuilt, allPersisted, now);
   const futureDeltas = futurePersisted.filter(
     (record) => record.runScoped === true,
@@ -3096,6 +3411,9 @@ export async function loadUsageHistoryWithLive(options?: {
     : merged;
 }
 
+// 【補足】期間指定（TimeRange）を開始/終了の Date に変換する。today はローカル時刻の当日 0 時から、
+// week/month は当日 0 時の 7 日前/30 日前から、all はエポック（1970 年）から現在まで。
+// statsDataService.ts と usage-dashboard-service.ts からも使われる。
 export function getTimeRangeBounds(
   range: TimeRange,
   now: Date = new Date(),
@@ -3128,6 +3446,11 @@ export function getTimeRangeBounds(
   return { start, end };
 }
 
+// 【補足】重複排除済みのレコード群を期間で絞り込み、1 つのレポート（AggregatedReport）に合算する。
+// 補完分（transcriptSupplement）はトークン/リクエスト数だけ加算し、セッション数・所要時間・ツール・
+// ファイル・スキルには数えない（【推測】補完分は既存の実行に付随する断片であり、独立したセッションではないため）。
+// timestamp が不正なレコードは range === 'all' のときだけ含める。
+// 呼び出し元: packages/cli/src/ui/utils/statsDataService.ts、packages/core/src/services/usage-dashboard-service.ts。
 export function aggregateUsage(
   records: UsageSummaryRecord[],
   range: TimeRange,
@@ -3257,6 +3580,8 @@ export function aggregateUsage(
 
   // Cap like topTools so the aggregate (and the dashboard payload) stays
   // bounded when a range spans many distinct skills.
+  // topTools と同様に上限を設け、期間内に多数の異なるスキルがあっても集計結果（とダッシュボードの
+  // ペイロード）が一定の大きさに収まるようにする。
   const topSkills = [...skillCounts.entries()]
     .map(([name, s]) => ({ name, ...s }))
     .sort((a, b) => b.count - a.count)

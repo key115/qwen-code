@@ -12,8 +12,9 @@ const debugLogger = createDebugLogger('RESOURCE_REGISTRY');
 // 【補足】このファイルの役割: MCP（Model Context Protocol）サーバーが `resources/list` で公開した
 // リソース（ファイルやドキュメントなど URI で識別される読み取り可能データ）をメモリ上に保持するレジストリ。
 // Config（packages/core/src/config/config.ts）が 1 インスタンスを生成し、getResourceRegistry() で公開する。
-// 登録は packages/core/src/tools/mcp-client-manager.ts のリソース探索処理から、
-// 削除・クリアは同ファイルおよび packages/core/src/tools/tool-registry.ts のサーバー切断/再探索時に行われる。
+// 登録は packages/core/src/tools/mcp-client.ts の discoverResources() など MCP のリソース探索処理から、
+// 削除・クリアは packages/core/src/tools/mcp-client-manager.ts や packages/core/src/tools/tool-registry.ts の
+// サーバー切断/再探索時に行われる。
 
 /**
  * Registry of resources discovered from MCP servers (`resources/list`).

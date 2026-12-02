@@ -93,6 +93,22 @@ import {
 } from './worktree-reset-errors.js';
 import { WorktreeRestoreUnavailableError } from './worktree-restore-errors.js';
 
+// 【補足】このファイルの役割: qwen serve の各ルートで発生した例外を、HTTP ステータスコードと
+// 構造化 JSON ボディ（`{ error, code, ... }`）に変換する「例外 → HTTP 応答」の一元マッピング。
+//   - sendBridgeError(): 主関数。既知のエラークラス（instanceof）と、ACP 子プロセス由来の
+//     `data.errorKind` を順に判定し、該当しなければ 500 として記録・応答する
+//   - sendPermissionVoteError(): 権限投票（permission vote）ルート固有のエラーを先に処理する
+//   - errorMessage() / errorPayload(): 任意の throw 値から表示用文字列・5xx ボディを作る
+// 呼び出し元: packages/cli/src/serve/routes/session.ts、routes/permission.ts、server.ts など多数の
+// ルートハンドラーの catch 節（`sendBridgeError(res, err, { route, sessionId })`）。
+// 【補足】設計上の約束: クライアント（SDK）は `code` で分岐する前提なので、code の値は安定した
+// 契約として扱われる。Retry-After ヘッダーや retryable は「再試行してよいか」の合図。
+// 予期されたエラー（4xx 等）は recordExpectedBridgeError() で warn、予期しない 5xx は
+// reportBridgeError() で error として記録する。
+// Java でいえば、Spring の @ExceptionHandler 群を 1 つの長い if/instanceof 連鎖で書いたもの。
+
+// 【補足】ログ用の文脈情報。route と sessionId は既知のキー、それ以外の任意キー（インデックス
+// シグネチャ `[key: string]: ...`）は追加の文脈としてログに出る（bridgeErrorExtraContext 参照）。
 export type BridgeErrorContext = {
   route?: string;
   sessionId?: string;
@@ -103,17 +119,29 @@ export type BridgeErrorContext = {
    * `init_timeout` response promise `sideEffectPossible: false`. Routes
    * that mutate before or around initialization must leave it unset so the
    * response reports an unknown outcome instead.
+   *
+   * 日本語
+   * 呼び出し元が「このリクエスト経路では、チャネル初期化（initialize）のハンドシェイクが、
+   * あらゆる永続的な変更（git ブランチ/ワークツリーの準備、確定したフォーク、送信済みの ACP
+   * リクエスト）より厳密に先に行われる」と表明するフラグ。この場合に限り、`init_timeout` 応答で
+   * `sideEffectPossible: false`（副作用なし）を約束できる。初期化の前や途中で変更を行うルートは
+   * 未設定のままにし、応答では結果不明として報告させること。
    */
   initPrecedesMutations?: boolean;
   [key: string]: string | number | boolean | undefined;
 };
 
+// 【補足】sendBridgeError と同じ形の関数型。ルート登録関数に依存注入で渡すときに使う【推測】。
 export type SendBridgeError = (
   res: Response,
   err: unknown,
   ctx?: BridgeErrorContext,
 ) => void;
 
+// 【補足】予期しないエラー（主に 5xx）を記録する。次の 3 系統に出す:
+//   1. recordDaemonBridgeError / recordDaemonError: テレメトリ（OpenTelemetry のメトリクス/span）
+//   2. emitDaemonLog: OpenTelemetry のログ（メッセージは 1024 文字で切る）
+//   3. daemonLog があれば構造化ロガーへ error として、無ければ stderr へスタック付きで 1 行
 function reportBridgeError(
   err: unknown,
   ctx: BridgeErrorContext | undefined,
@@ -158,6 +186,9 @@ function reportBridgeError(
   );
 }
 
+// 【補足】セッション書き込み所有権（1 つのセッションを書き込めるのは 1 プロセスだけ）関連の
+// errorKind ごとの、クライアント向け固定メッセージ。`as const` でキーと値をリテラル型として固定し、
+// 下の `SESSION_WRITER_ERROR_MESSAGES[kind]` を型安全に引けるようにしている。
 const SESSION_WRITER_ERROR_MESSAGES = {
   session_writer_conflict:
     'This session is already open in another Qwen process.',
@@ -167,6 +198,8 @@ const SESSION_WRITER_ERROR_MESSAGES = {
   session_writer_unavailable: 'Session write ownership could not be verified.',
 } as const;
 
+// 【補足】ctx から既知キー（route/sessionId/initPrecedesMutations）と undefined を除いた
+// 追加の文脈だけを取り出す。
 function bridgeErrorExtraContext(
   ctx: BridgeErrorContext | undefined,
 ): Record<string, string | number | boolean> {
@@ -185,6 +218,8 @@ function bridgeErrorExtraContext(
   return extra;
 }
 
+// 【補足】予期されたエラー（クライアント起因・一時的な混雑など）を記録する。テレメトリには
+// 残すが、構造化ロガーへは error ではなく warn で出し、スタックも出さない。
 function recordExpectedBridgeError(
   err: Error,
   ctx: BridgeErrorContext | undefined,
@@ -208,6 +243,9 @@ function recordExpectedBridgeError(
   });
 }
 
+// 【補足】権限投票ルート（ツール実行の許可/拒否をクライアントが投票する API）用のエラー変換。
+// 投票固有の 4 種類を先に処理し、それ以外は sendBridgeError() に委ねる。
+// 呼び出し元: packages/cli/src/serve/routes/permission.ts（依存注入で受け取って呼ぶ）。
 export function sendPermissionVoteError(
   res: Response,
   err: unknown,
@@ -218,6 +256,9 @@ export function sendPermissionVoteError(
   // originally offered (e.g. forging `ProceedAlways*` when the
   // prompt's `hideAlwaysAllow` policy suppressed it). 400, not
   // 404 — the requestId IS known, but the chosen option isn't.
+  // BkwQI: 投票者の `optionId` が、エージェントが元々提示した選択肢の集合に無かった
+  // （例: プロンプトの `hideAlwaysAllow` ポリシーで隠された `ProceedAlways*` を偽造した場合）。
+  // 404 ではなく 400 — requestId 自体は既知だが、選ばれた選択肢が不正だから。
   if (err instanceof InvalidPermissionOptionError) {
     res.status(400).json({
       error: err.message,
@@ -230,6 +271,8 @@ export function sendPermissionVoteError(
   // Designated voter mismatch / `local-only` remote
   // rejection. 403 because the request is well-formed and the voter
   // was authenticated; the policy refuses their vote.
+  // 指定投票者の不一致 / `local-only` によるリモートからの投票拒否。リクエストは正しい形式で
+  // 投票者も認証済みだが、ポリシーがその投票を拒否するので 403。
   if (err instanceof PermissionForbiddenError) {
     res.status(403).json({
       error: err.message,
@@ -244,6 +287,9 @@ export function sendPermissionVoteError(
   // implementation has not landed in this build yet. 501 (not 500)
   // so the SDK can render "your daemon is older than your settings
   // expect; upgrade" rather than a generic Internal Server Error.
+  // 運用者が設定した権限ポリシーの実装が、このビルドにはまだ入っていない。500 ではなく 501 にして、
+  // SDK が一般的な Internal Server Error ではなく「デーモンが設定の想定より古いので
+  // アップグレードしてください」と表示できるようにする。
   if (err instanceof PermissionPolicyNotImplementedError) {
     res.status(501).json({
       error: err.message,
@@ -257,6 +303,9 @@ export function sendPermissionVoteError(
   // between agent and daemon (not a client mistake), so 500 is the
   // right shape; structured `code` lets the SDK distinguish from
   // unrelated 500s.
+  // エージェントが宣言した `allowedOptionIds` に、キャンセル投票用の番兵値（sentinel）が含まれていた。
+  // これはクライアントの誤りではなく、エージェントとデーモン間の契約違反なので 500 が適切。
+  // 構造化された `code` により、SDK は無関係な 500 と区別できる。
   if (err instanceof CancelSentinelCollisionError) {
     res.status(500).json({
       error: err.message,
@@ -279,6 +328,27 @@ export function sendPermissionVoteError(
  * — see how they call `sendBridgeError(res, err, { route: 'POST
  * /session/:id/prompt', sessionId })`. Optional so test/dev call
  * sites that don't care about the log can omit it.
+ *
+ * 日本語
+ * 投げられたブリッジのエラーを HTTP 応答に対応付ける。
+ *
+ * `ctx` は運用者向け: route と sessionId を stderr のログ行に含めることで、素の
+ * `ECONNRESET` / `ENOMEM` のスタックトレースでも、クライアントのログとタイムスタンプで突き合わせる
+ * ことなく、特定のセッションとリクエストに帰属させられる。ルートハンドラーから渡す —
+ * `sendBridgeError(res, err, { route: 'POST /session/:id/prompt', sessionId })` のような呼び方を参照。
+ * ログを気にしないテスト/開発用の呼び出し箇所のために省略可能にしている。
+ *
+ * 【補足】判定の大まかな順序:
+ *   1. 特定の code を持つエラー・添付アップロード・生成 UI 状態・ソース操作エラー
+ *   2. タイムアウト系（initialize / restore / newSession）と ACP チャネル隔離（quarantine）
+ *   3. デーモン/ランタイムの状態（draining、起動中、初期化失敗、容量超過）
+ *   4. セッション・トランスクリプト・ワークスペース初期化・MCP・ワークツリー・信頼ゲート等の
+ *      ドメイン固有エラー（instanceof で判定）
+ *   5. 上限・過負荷・キュー満杯・ビジー（503/409 + Retry-After）
+ *   6. ACP 子プロセスから JSON-RPC で返ったエラーの `data.errorKind`（文字列）による判定
+ *   7. どれにも該当しなければ 500（reportBridgeError でログに残す）
+ * 先に一致した分岐が勝つので、順序自体に意味がある（例: 初期化エラーの cause が容量超過なら
+ * 503 の容量エラーとして返す）。
  */
 export function sendBridgeError(
   res: Response,
@@ -286,6 +356,8 @@ export function sendBridgeError(
   ctx?: BridgeErrorContext,
   daemonLog?: DaemonLogger,
 ): void {
+  // 【補足】`'code' in err` は in 演算子による型の絞り込み（プロパティの存在確認）。
+  // セッションの退役（retirement）処理で柵（fence）が張られている間の操作は 409。
   if (
     err instanceof Error &&
     'code' in err &&
@@ -322,6 +394,8 @@ export function sendBridgeError(
     res.status(status).json({ error: err.message, code: err.code });
     return;
   }
+  // 【補足】ソース（セッションに添付する参照元）操作のエラーは、直接投げられた SessionSourceError
+  // と、ACP 子プロセス経由で data.errorKind に載って届いたものの両方を同じ表で変換する。
   const sourceErrorKind =
     err instanceof SessionSourceError
       ? err.code
@@ -359,6 +433,10 @@ export function sendBridgeError(
       // handshake runs before the ACP newSession request is dispatched), so
       // clients that understand the structured body can safely distinguish
       // this timeout from an ambiguous mutation outcome.
+      // 呼び出し元は、この経路では初期化があらゆる永続的変更より厳密に先行すると表明している
+      // （単純なセッション作成: initialize ハンドシェイクは ACP の newSession リクエスト送信より前に
+      // 走る）。そのため構造化ボディを理解するクライアントは、このタイムアウトを「変更結果が曖昧な
+      // 失敗」と安全に区別できる。
       res.status(504).json({
         error: err.message,
         code: 'init_timeout',
@@ -376,6 +454,11 @@ export function sendBridgeError(
     // safe-retry contract: no Retry-After, no retryable, and no
     // sideEffectPossible claim — the mutation outcome is unknown, and a
     // contract-trusting client must not auto-retry.
+    // この経路では、変更が初期化より前に、あるいは初期化と交互に行われうる（POST /session での
+    // ブランチ/ワークツリー準備、ブランチやサイドタスクの復元フローでの確定済みフォーク）。
+    // 安全な再試行の契約なしでタイムアウトを報告する: Retry-After なし、retryable なし、
+    // sideEffectPossible の主張もなし — 変更の結果は不明であり、契約を信頼するクライアントが
+    // 自動再試行してはならない。
     res.status(504).json({
       error: err.message,
       code: 'init_timeout',
@@ -390,6 +473,9 @@ export function sendBridgeError(
     // The state this 504 leaves behind is the abandoned-restore fence, which
     // outlives one full budget. A 5s hint here just buys one wasted round trip
     // before the 409 tells the client the real backoff.
+    // この 504 が後に残す状態は「放棄された復元の柵（fence）」で、これは予算 1 回分より長く続く。
+    // ここで 5 秒のヒントを出しても、409 が本当の待ち時間を伝えるまでに無駄な往復を 1 回
+    // 増やすだけである（だから restoreRetryAfterSeconds() でタイムアウトから算出した値を使う）。
     res.set('Retry-After', String(restoreRetryAfterSeconds(err.timeoutMs)));
     res.status(504).json({
       error: err.message,
@@ -419,6 +505,8 @@ export function sendBridgeError(
     // Quarantine lasts until the channel drains, which is strictly longer than
     // the fence — and a fresh-id request never reaches the 409 that carries the
     // correct hint, so this header is the only backoff signal it gets.
+    // 隔離（quarantine）はチャネルが空になるまで続き、これは柵より厳密に長い — しかも新しい ID の
+    // リクエストは正しいヒントを持つ 409 に到達しないので、このヘッダーが唯一の待機の合図になる。
     res.set('Retry-After', String(err.retryAfterSeconds));
     res.status(503).json({
       error: err.message,
@@ -446,6 +534,10 @@ export function sendBridgeError(
     });
     return;
   }
+  // 【補足】スタンドアロンセッションサービスのエラー。容量不足・隔離中は 503、不正リクエストは 400、
+  // 未発見は 404、作成/削除の結果不明・ロールバック・操作失敗などは 500、それ以外は 409。
+  // 500 のときは、作成診断情報（creationDiagnostic）を含むエラーをそのまま記録せず、
+  // name/code/stack だけを写した安全なエラーに差し替えてから記録する（診断情報のログ流出防止【推測】）。
   if (err instanceof StandaloneSessionServiceError) {
     const status = err.capacity
       ? 503
@@ -504,6 +596,8 @@ export function sendBridgeError(
     });
     return;
   }
+  // 【補足】ランタイム初期化エラーの原因（cause）が ACP 子プロセス数の上限超過なら、
+  // 一般的な初期化失敗ではなく容量エラーとして返す（クライアントが原因を区別できるように）。
   const capacityError =
     err instanceof WorkspaceRuntimeInitializationError ? err.cause : err;
   if (capacityError instanceof AcpChildCapacityExceededError) {
@@ -542,6 +636,8 @@ export function sendBridgeError(
     res.status(409).json({ error: err.message, code: err.code });
     return;
   }
+  // 【補足】別プロジェクトのセッションを参照した場合は、存在を漏らさないよう
+  // 一般的な「Session not found.」の 404 にする。
   if (err instanceof SessionStorageEntryError) {
     const foreign = err.reason === 'foreign_project';
     res.status(foreign ? 404 : 409).json({
@@ -563,6 +659,8 @@ export function sendBridgeError(
     // The response names no cause, so the log keeps it: an operator must be
     // able to tell a transcript that cannot prove its owner from an owner
     // that cannot run here.
+    // 応答には原因を書かないので、ログに残す: 運用者は「所有者を証明できないトランスクリプト」と
+    // 「ここでは実行できない所有者」とを区別できなければならない。
     recordExpectedBridgeError(err, ctx, daemonLog);
     res.status(409).json({
       error:
@@ -642,6 +740,9 @@ export function sendBridgeError(
     // Body carries the resolved path + size so SDK clients can render
     // a "file already exists; pass force: true to overwrite" prompt
     // without re-stat'ing the workspace.
+    // 対象ファイルが空白以外の内容で既に存在し、呼び出し元が `force: true` を渡さなかった。
+    // ボディに解決済みパスとサイズを載せるので、SDK クライアントはワークスペースを再度 stat せずに
+    // 「ファイルが既に存在します。上書きするには force: true を渡してください」と表示できる。
     res.status(409).json({
       error: err.message,
       code: 'workspace_init_conflict',
@@ -653,6 +754,8 @@ export function sendBridgeError(
   if (err instanceof WorkspaceInitPathEscapeError) {
     // The configured `context.fileName` resolves outside the bound
     // workspace. 400 because this is a fixable misconfiguration.
+    // 設定された `context.fileName` が、バインドされたワークスペースの外を指している。
+    // 修正可能な設定ミスなので 400。
     res.status(400).json({
       error: err.message,
       code: 'workspace_init_path_escape',
@@ -664,6 +767,8 @@ export function sendBridgeError(
   if (err instanceof WorkspaceInitSymlinkError) {
     // Either the target file is a symlink, or a parent directory is
     // a symlink that escapes the workspace.
+    // 対象ファイル自体がシンボリックリンクであるか、親ディレクトリがワークスペースの外へ
+    // 抜けるシンボリックリンクである。
     res.status(400).json({
       error: err.message,
       code: 'workspace_init_symlink',
@@ -676,6 +781,8 @@ export function sendBridgeError(
     // Race-condition: EEXIST after absence check or ENOENT after
     // content check (concurrent writer). Distinct
     // `code: 'workspace_init_race'` for dashboard classification.
+    // 競合状態: 不在確認の後に EEXIST、または内容確認の後に ENOENT（並行して書き込む者がいる）。
+    // ダッシュボードで分類できるよう、専用の `code: 'workspace_init_race'` を使う。
     res.status(400).json({
       error: err.message,
       code: 'workspace_init_race',
@@ -693,6 +800,7 @@ export function sendBridgeError(
   }
   if (err instanceof McpServerNotFoundError) {
     // Stable 404 for "MCP server name not in config".
+    // 「MCP サーバー名が設定に無い」ことを表す安定した 404。
     res.status(404).json({
       error: err.message,
       code: 'mcp_server_not_found',
@@ -702,6 +810,7 @@ export function sendBridgeError(
   }
   if (err instanceof McpServerRestartFailedError) {
     // 502 because the MCP server failed to come back online.
+    // MCP サーバーがオンラインに復帰できなかったので 502（上流の不良ゲートウェイ扱い）。
     res.status(502).json({
       error: err.message,
       code: 'mcp_server_restart_failed',
@@ -753,6 +862,10 @@ export function sendBridgeError(
     // session. 409 + the shared reset code: callers that know the reset flow
     // (Channel worker) retry the task; non-Channel callers get a bounded
     // message with no path or transfer internals.
+    // ワークツリーリセットのルートが、置き換えられた（superseded）セッションに対して張る
+    // プロンプトの関門。409 ＋ 共通のリセット用 code: リセットの流れを知っている呼び出し元
+    // （Channel ワーカー）はタスクを再試行し、Channel 以外の呼び出し元には、パスや引き継ぎの
+    // 内部情報を含まない限定的なメッセージが返る。
     res.status(409).json({
       error: err.message,
       code: 'worktree_reset_active',
@@ -828,6 +941,8 @@ export function sendBridgeError(
   if (err instanceof TrustGateError) {
     // Trust-folder rejection. 403 because the workspace's trust posture
     // forbids the privileged mode.
+    // 信頼フォルダー（trusted folder）による拒否。ワークスペースの信頼状態が特権モードを
+    // 禁じているので 403。
     res.status(403).json({
       error: err.message,
       code: 'trust_gate',
@@ -945,6 +1060,29 @@ export function sendBridgeError(
     // safe (canonicalized at boot from operator-controlled
     // `--workspace` / `process.cwd()`) but quoted symmetrically for
     // readability.
+    //
+    // 日本語
+    // 各ブリッジは 1 つのワークスペースランタイムに束縛されている。選択されたブリッジに届いた
+    // ワークスペース越えの POST はここで拒否する。
+    // 404 ではなく 400（デーモン自体は「正常」だが、クライアントが未登録のランタイムを選んだか、
+    // 不一致のブリッジに到達した）。ボディに両方のパスを含めるので、クライアントはレジストリを
+    // 更新する、ワークスペースを登録する、正しいランタイムを選ぶ、のいずれかで対処できる。
+    //
+    // 運用者向けログ行: SessionNotFoundError（URL 文脈の豊富なセッション単位の 404）と違い、
+    // workspace_mismatch はオーケストレーション/デプロイのずれ（ワークスペースが未登録、または
+    // ランタイム選択とブリッジ振り分けの不一致）を示す。痕跡を残さないと、全クライアントの
+    // リクエストが黙って 400 になっている間も、デーモンのログは健全に見えてしまう。上流の
+    // bearer/リスナーのポリシーで受け入れられたリクエストに限られるので、探査型 DoS による
+    // ログのノイズは、設定されたデプロイ境界の範囲に収まる。
+    // セキュリティ: `err.requested` はリクエストボディ由来
+    // （`req.workspaceCwd` → `canonicalizeWorkspace` → ここ）。`path.resolve` と
+    // `realpathSync.native` は、どちらもパス要素内の制御文字を保持する — 区切り文字 / `..` / `.`
+    // を正規化し、シンボリックリンクをたどるだけである。`{"cwd": "/legit/path\nqwen serve:
+    // FAKE LOG LINE"}` のようなボディだと、本物らしいデーモンのログ行が 2 行出力されてしまい、
+    // 行単位のログ転送（Splunk / Loki / journald → SIEM）を悪用される。`JSON.stringify` は制御文字を
+    // エスケープし引用符で囲むので、注入の試みは偽造された行ではなく、引用符付きの目に見える
+    // ノイズとして現れる。`err.bound` は安全（起動時に運用者が制御する `--workspace` /
+    // `process.cwd()` から正規化済み）だが、読みやすさのため対称的に引用符で囲む。
     writeStderrLine(
       `qwen serve: workspace_mismatch (POST /session): ` +
         `runtime bound to ${JSON.stringify(err.bound)}, ` +
@@ -972,6 +1110,10 @@ export function sendBridgeError(
     // 500 — the typed translation keeps both layers in agreement so
     // SDK clients can branch on `code` regardless of which layer
     // surfaced the rejection.
+    // ルート層の 400 と同じワイヤ形式（`server.ts` はブリッジを呼ぶ前に body['sessionScope'] を
+    // 検証する）。ルートを経由しない直接の組み込み/テストの呼び出し元は、そうしないと一般的な
+    // 500 を見ることになる — 型付きの変換によって両層の挙動を揃え、どちらの層が拒否を表に出しても
+    // SDK クライアントが `code` で分岐できるようにする。
     res.status(400).json({
       error: err.message,
       code: 'invalid_session_scope',
@@ -992,6 +1134,9 @@ export function sendBridgeError(
     // is intentionally conservative (5s) because a session that
     // finishes a prompt frees a slot quickly under normal load;
     // a client that backs off too aggressively wastes capacity.
+    // 503 Service Unavailable ＋ `Retry-After` は「対応はできるが、今は満杯」を表す定番の形。
+    // ヒントは意図的に控えめ（5 秒）にしている。通常の負荷ではプロンプトを終えたセッションが
+    // すぐ枠を空けるので、待ちすぎるクライアントは容量を無駄にするため。
     res.set('Retry-After', '5');
     res.status(503).json({
       error: err.message,
@@ -1001,6 +1146,9 @@ export function sendBridgeError(
     });
     return;
   }
+  // 【補足】デーモン全体のセッション総数上限。ワークスペース単位の上限と同じ 503 / code だが、
+  // scope で区別でき、運用者向けに warn ログ（どの操作・どのワークスペースか）も残す。
+  // `err as X & { ... }` は交差型へのアサーションで、クラス定義に無い任意プロパティを読むため。
   if (err instanceof TotalSessionLimitExceededError) {
     const totalSessionError = err as TotalSessionLimitExceededError & {
       operation?: string;
@@ -1055,6 +1203,7 @@ export function sendBridgeError(
     });
     // Host load drains more slowly than a session slot frees, so the hint
     // is longer than the count gates' 5s.
+    // ホストの負荷は、セッション枠が空くよりゆっくり下がるので、ヒントは件数ゲートの 5 秒より長くする。
     res.set('Retry-After', '15');
     res.status(503).json({
       error: err.message,
@@ -1082,6 +1231,10 @@ export function sendBridgeError(
     // longer hint from the bridge, because the late ACP request has to settle
     // before the id frees up — a 5s cadence there is a tight loop against a
     // 409 the client cannot clear. `reason` lets clients tell the two apart.
+    // 通常の進行中の復元は、`SessionLimitExceededError` の 5 秒のヒント（上記）に合わせる。
+    // タイムアウトした復元が残した柵は、ブリッジから遥かに長いヒントを持ってくる。遅れて届く ACP
+    // リクエストが落ち着いてから ID が解放されるためで — そこで 5 秒周期にすると、クライアントには
+    // 解消できない 409 に対する密なループになってしまう。`reason` でクライアントは両者を区別できる。
     res.set('Retry-After', String(err.retryAfterSeconds));
     res.status(409).json({
       error: err.message,
@@ -1115,6 +1268,11 @@ export function sendBridgeError(
   }
   // Errors from the ACP child with `data.errorKind` carry structured
   // error semantics. Map known kinds to stable HTTP status codes.
+  // ACP 子プロセスから届く、`data.errorKind` を持つエラーは構造化されたエラーの意味を持つ。
+  // 既知の種別を安定した HTTP ステータスコードに対応付ける。
+  // 【補足】ACP（Agent Client Protocol）は JSON-RPC ベースなので、子プロセス（エージェント本体）の
+  // エラーは Error のインスタンスではなく `{ code, message, data }` 形式のオブジェクトで届く。
+  // そのため instanceof ではなく data.errorKind の文字列で判定する。
   if (err && typeof err === 'object') {
     const data = (err as { data?: unknown }).data;
     if (data && typeof data === 'object') {
@@ -1222,6 +1380,8 @@ export function sendBridgeError(
         // A temporary refusal while a Runtime worker's stop is unproven:
         // the reason travels in the message, and 503 says "retry later",
         // never the resume-conflict 409 the engine selector's errors take.
+        // Runtime ワーカーの停止が確認できていない間の一時的な拒否: 理由はメッセージに載せ、
+        // 503 で「後で再試行」を伝える。実行エンジン選択のエラーが使う「再開の競合」409 には決してしない。
         recordExpectedBridgeError(
           err instanceof Error ? err : new Error(errorMessage(err)),
           ctx,
@@ -1360,6 +1520,8 @@ export function sendBridgeError(
       }
       // An operation this session does not offer, such as a directory change
       // in an SSH workspace or a Managed session.
+      // このセッションが提供していない操作。例えば SSH ワークスペースや Managed セッションでの
+      // ディレクトリ変更（cd）。
       if (kind === 'unsupported_operation') {
         res.status(400).json({
           error: errorMessage(err),
@@ -1452,6 +1614,11 @@ export function sendBridgeError(
   // structured daemon logger (which tees to stderr + log file). When
   // absent (tests, direct embeds), fall back to the legacy stderr-only
   // `writeStderrLine` path.
+  // 5xx は、運用者がデーモンのログで見る必要がある種類のエラーである — ブリッジの ENOMEM、
+  // エージェントのスタックトレース、想定外の throw など。ここでログに残さないと、呼び出し元が
+  // レスポンスボディを消費した時点で 500 はすべて消えてしまう。`daemonLog` が渡されていれば
+  // 構造化デーモンロガー（stderr とログファイルの両方に出す）を経由し、無ければ（テスト、直接の
+  // 組み込み）従来の stderr のみの `writeStderrLine` 経路にフォールバックする。
   reportBridgeError(err, ctx, daemonLog);
   res.status(500).json(errorPayload(err));
 }
@@ -1461,6 +1628,13 @@ export function sendBridgeError(
  * yields `[object Object]` for JSON-RPC-shaped errors (`{code, message,
  * data}`) which are exactly what the ACP SDK forwards from the agent. Try
  * the `message` field first, fall back to JSON-stringify, then `String`.
+ *
+ * 日本語
+ * 任意の throw 値を役に立つ文字列に変換する。素の `String(err)` は、JSON-RPC 形式のエラー
+ * （`{code, message, data}`）に対して `[object Object]` になってしまうが、これはまさに ACP SDK が
+ * エージェントから転送してくる形である。まず `message` フィールドを試し、次に JSON 文字列化、
+ * 最後に `String` にフォールバックする。
+ * 【補足】JSON.stringify は循環参照などで例外を投げうるので try/catch で囲んでいる。
  */
 export function errorMessage(err: unknown): string {
   if (err instanceof Error) return err.message;
@@ -1471,6 +1645,7 @@ export function errorMessage(err: unknown): string {
       return JSON.stringify(err);
     } catch {
       /* fall through */
+      // （下の String(err) にフォールスルーする）
     }
   }
   return String(err);
@@ -1496,6 +1671,21 @@ export function errorMessage(err: unknown): string {
  * will need an opt-in `--redact-errors` flag (or per-deployment
  * policy hook) that strips `data` and replaces it with an
  * error-class identifier.
+ *
+ * 日本語
+ * 5xx 応答の JSON ボディを組み立てる。ACP SDK は `{code: -32000, message: "Internal error",
+ * data: {reason: "model quota exceeded"}}` のような JSON-RPC 形式のエラーを転送してくる —
+ * `code`/`data` を捨てると、別々の失敗（クォータ / レート制限 / 認証 / クラッシュ）がクライアント側で
+ * すべて同じ不透明な `"Internal error"` という文字列に潰れてしまう。両フィールドを転送し、
+ * 呼び出し元がレスポンスボディだけで原因を切り分けられるようにする。`error` は、元の形で `error`
+ * だけを読んでいたクライアントとの後方互換のため、人が読める文字列のまま残す。
+ *
+ * BSA0G（指摘）は承知のうえ: `data` をそのまま転送すると、エラーごとの詳細（上流のツール失敗に
+ * 含まれるファイルパス、API 応答の断片など）が、5xx 応答を観測する認証済みの全 SSE 購読者に漏れる。
+ * Stage 1 の単一ユーザー / 小規模チームの信頼モデル（認証済みクライアントはすべて同一人物か、
+ * その人が信頼する協力者）ではこれは許容でき、しかも詳細なエラーの切り分け価値は高い。
+ * Stage 2 のマルチテナント環境では、`data` を除去してエラー種別の識別子に置き換える、オプトインの
+ * `--redact-errors` フラグ（またはデプロイ単位のポリシーフック）が必要になる。
  */
 function errorPayload(err: unknown): {
   error: string;

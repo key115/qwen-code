@@ -1090,7 +1090,7 @@ export class SharedTokenManager {
    * 日本語
    * キャッシュ済みのデータをすべて消去し、マネージャーを初期状態に戻す。
    * 【補足】lastCheck も 0 にするので、次の getValidCredentials() では間引きされずに必ずファイルを確認する。
-   * 呼び出し元: ./qwenOAuth2.ts の cacheQwenCredentials() / clearQwenCredentials()。
+   * 呼び出し元: ./qwenOAuth2.ts の cacheQwenCredentials() / clearQwenCredentials()、./qwenContentGenerator.ts の clearToken()。
    */
   clearCache(): void {
     this.updateCacheState(null, 0, 0);

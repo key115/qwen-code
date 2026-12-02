@@ -64,6 +64,7 @@ export function isOfficialOpenAIEndpoint(
 // 【補足】モデル名が gpt-<major>[.<minor>] 形式で、バージョンが 5.6 以上なら明示キャッシュ対応とみなす。
 // 例: gpt-5.6 → true, gpt-5.5-mini → false, gpt-6 → true, gpt-4o → false。
 // 正規表現の `(?:[-.]|$)` はバージョン番号の直後が区切り文字か文字列末尾であることを要求する。
+// Responses API 側の packages/core/src/core/openaiResponsesContentGenerator/prompt-caching.ts からも使われる。
 export function supportsExplicitOpenAIPromptCaching(model: string): boolean {
   const match = /^gpt-(\d+)(?:\.(\d+))?(?:[-.]|$)/i.exec(model);
   if (!match) return false;

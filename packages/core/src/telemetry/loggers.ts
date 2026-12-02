@@ -1643,8 +1643,9 @@ export function logWorkflowSizeWarning(
 
 // ─── Auto-Memory Log Functions ───────────────────────────────────────────────
 // ─── 自動メモリのログ関数 ───
-// 【補足】自動メモリ（extract / dream / recall / delivery / search / migration）は QwenLogger には送らず、
-// OTel ログとメトリクスにだけ記録する。ログには詳細な件数を、メトリクスには低カーディナリティな属性だけを載せる。
+// 【補足】自動メモリ（extract / dream / recall / delivery / search / migration / recall mode transition）は
+// QwenLogger には送らず、OTel にだけ記録する。extract / dream / recall / delivery はログとメトリクスの両方、
+// search / migration / recall mode transition はログのみ。メトリクスには低カーディナリティな属性だけを載せる。
 
 export function logMemoryExtract(
   config: Config,

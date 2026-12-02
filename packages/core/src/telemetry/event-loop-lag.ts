@@ -11,8 +11,9 @@ import { monitorEventLoopDelay } from 'node:perf_hooks';
 // - 同期処理が長時間 CPU を占有すると遅延が大きくなり、ストール（stall）として onNewMaxStall で通知する。
 // - ノート PC のスリープなどでホストが停止していた時間は「CPU を使っていない長い空白」として判別し、
 //   ストール扱いしない（ヒストグラムをリセットする）。
-// 主な利用元: packages/cli/src/acp-integration/acpAgent.ts（ACP 子プロセス。ストール検知で再起動判断に使う）、
-// packages/cli/src/serve/run-qwen-serve.ts（デーモン）。統計値は event-loop-lag-metrics.ts でメトリクス化される。
+// 主な利用元: packages/cli/src/acp-integration/acpAgent.ts（ACP 子プロセス。ストール時に stderr へ
+// `[perf] acp agent event loop stall` を出し、packages/channels/base/src/AcpBridge.ts がそれを読んで
+// 閾値超過なら子プロセスを再起動させる）、packages/cli/src/serve/run-qwen-serve.ts（デーモン。core-runtime.ts 経由）。統計値は event-loop-lag-metrics.ts でメトリクス化される。
 
 // 【補足】遅延統計のスナップショット（ミリ秒）。平均・中央値・99 パーセンタイル・最大。
 export interface EventLoopLagSnapshot {

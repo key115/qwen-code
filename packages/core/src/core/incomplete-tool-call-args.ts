@@ -49,8 +49,9 @@
  *   1. 付与: openaiContentGenerator/pipeline.ts と openaiContentGenerator/converter.ts が、修復した引数を持つ
  *      パーツに markToolCallArgumentsIncomplete() を呼ぶ。
  *   2. 引き継ぎ: toolCallIdUtils.ts の正規化処理が carryIncompleteArgumentsMarker() でコピー先へ移す。
- *   3. 参照: core/turn.ts と agents/runtime/agent-core.ts が toolCallArgumentsWereIncomplete() で判定し、
- *      不完全な書き込み系ツールの実行を拒否する。
+ *   3. 参照: core/turn.ts と agents/runtime/agent-core.ts（および packages/cli の acp-integration/session/Session.ts）が
+ *      toolCallArgumentsWereIncomplete() で判定し、ツール呼び出し要求に `hadIncompleteArguments: true` を付ける。
+ *      スケジューラー側のガードがこれを見て、不完全な書き込み系ツールの実行を拒否する。
  * Symbol は一意なキーを作る JavaScript の仕組みで、文字列キーと衝突せず、JSON.stringify にも出ない。
  */
 import type { FunctionCall, Part } from '@google/genai';
@@ -80,7 +81,8 @@ export function markToolCallArgumentsIncomplete(
   }
 }
 
-// 【補足】マーカーが付いているか（＝引数が修復済みの不完全なものか）を返す。turn.ts / agent-core.ts から呼ばれる。
+// 【補足】マーカーが付いているか（＝引数が修復済みの不完全なものか）を返す。turn.ts / agent-core.ts /
+// cli の Session.ts、および本ファイルの carryIncompleteArgumentsMarker() から呼ばれる。
 export function toolCallArgumentsWereIncomplete(
   functionCall: FunctionCall,
 ): boolean {

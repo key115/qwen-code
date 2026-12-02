@@ -9,6 +9,16 @@ import * as path from 'node:path';
 import { createDebugLogger } from '../../utils/debugLogger.js';
 import { resolveContainedExistingPath } from './paths.js';
 
+// 【補足】このファイルの役割: Agent Plugins v1 仕様（agent-plugins.org）のプラグインマニフェスト
+// （プラグインルート直下の plugin.json）を判定・検証し、Qwen Code の拡張設定へ変換する。
+// 主な呼び出し元:
+//   - packages/core/src/extension/extensionManager.ts の loadExtensionManifest()
+//     （getAgentPluginSchemaStatus() で形式判定 → loadAgentPluginManifest() で読み込み）
+//   - packages/core/src/extension/extension-converter.ts（インストール時の形式判定）
+//   - packages/core/src/extension/github.ts（リポジトリが拡張かどうかの判定）
+
+// 【補足】マニフェストのファイル名、サポートするスキーマ URL（v1.0.0 のみ）、
+// 同じ仕様の別バージョンかを見分けるための URL 接頭辞、version 省略時の既定値。
 export const AGENT_PLUGIN_MANIFEST = 'plugin.json';
 export const AGENT_PLUGIN_SCHEMA =
   'https://agent-plugins.org/schemas/1.0.0/plugin.schema.json';
@@ -16,6 +26,8 @@ export const AGENT_PLUGIN_SCHEMA_PREFIX = 'https://agent-plugins.org/schemas/';
 export const DEFAULT_AGENT_PLUGIN_VERSION = '1.0.0';
 
 const debugLogger = createDebugLogger('AGENT_PLUGINS_V1');
+// 【補足】仕様で定義されたトップレベルのフィールド。これ以外は警告ログを出して無視する（エラーにはしない）。
+// 一方 author 内のフィールド（AUTHOR_FIELDS）は未知のものがあるとエラーになる（validateAuthor 参照）。
 const MANIFEST_FIELDS = new Set([
   '$schema',
   'name',
@@ -30,6 +42,10 @@ const MANIFEST_FIELDS = new Set([
 ]);
 const AUTHOR_FIELDS = new Set(['name', 'email', 'url']);
 
+// 【補足】plugin.json の判定結果を表す文字列リテラルのユニオン型（Java の enum に近い）。
+//   'supported'   … v1.0.0 スキーマの Agent Plugin（または判定不能だが読み込みを試みるべきもの）
+//   'unsupported' … agent-plugins.org の別バージョンのスキーマ
+//   'unrelated'   … Agent Plugin ではない（plugin.json が無い/読めない/$schema が無いか別物）
 export type AgentPluginSchemaStatus = 'supported' | 'unsupported' | 'unrelated';
 
 export interface AgentPluginExtensionConfig {

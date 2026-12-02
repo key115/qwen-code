@@ -1456,6 +1456,7 @@ export class ChatCompressionService {
       ? reactiveContextCeiling
       : (compactionModelWindow ?? contextLimit);
 
+    // 【補足】signal が無い場合は、決して中断されないダミーの AbortController のシグナルを使う。
     const abortSignal = signal ?? new AbortController().signal;
     abortSignal.throwIfAborted();
     // The output budget runColdCompression requests: the fixed ceiling
@@ -1464,7 +1465,6 @@ export class ChatCompressionService {
     // output count against it.
     // runColdCompression が要求する出力予算: 固定の上限を、受け取るモデルの残りウィンドウで頭打ちにしたもの（issue #7960）。
     // 下の切り詰めガードが報告された出力数とこれを比較するので、外側のスコープに置いている。
-    // 【補足】signal が無い場合は、決して中断されないダミーの AbortController のシグナルを使う。
     let coldOutputBudget = COMPACT_MAX_OUTPUT_TOKENS;
     // The window that request was sized against, which the snapshot check
     // below compares its reported usage with.

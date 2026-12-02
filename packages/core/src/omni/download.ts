@@ -557,12 +557,12 @@ export async function downloadMediaUrl(params: {
       let res: Response;
       try {
         res = await fetchFn(currentUrl, {
+          // 【補足】redirect: 'manual' にして自動追従を止め、リダイレクト先を自分で検証する。
           redirect: 'manual',
           signal: combined,
           // Not in the DOM RequestInit type; undici reads it (same cast as
           // services/image-generation-service.ts).
           // DOM の RequestInit 型には無いが、undici はこれを読む（services/image-generation-service.ts と同じキャスト）。
-          // 【補足】redirect: 'manual' にして自動追従を止め、リダイレクト先を自分で検証する。
           dispatcher,
         } as RequestInit);
       } catch (err) {

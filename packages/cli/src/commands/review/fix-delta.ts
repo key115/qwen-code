@@ -44,6 +44,14 @@
 // 2 時点間のコミットは検出して知らせる。
 // 監査結果は元の判定を変えない補足情報であり、Git が編集を隠しうるすべてのケースを各回で列挙する代わりに、対象範囲を明示する。
 
+// 【補足】このファイルの役割: `qwen review fix-delta` サブコマンドの実装。
+// /review スキル（packages/core/src/skills/bundled/review/SKILL.md）の --fix 実行時に 2 回呼ばれる:
+//   1. 最初の edit の前に `fix-delta --snapshot --out <snap.json>` で作業ツリーをツリーオブジェクトとして記録
+//   2. 最後の edit の後に `fix-delta --since <snap.json> --out <diff>` で、記録との差分（修正担当が加えたハンク）を出力
+// 出力された差分は Step 6B の修正監査（fix audit）の入力になる。
+// コマンドは packages/cli/src/commands/review.ts で fixDeltaCommand として登録される。
+// git 呼び出しは ./lib/git.ts のラッパー（gitWithEnv で GIT_INDEX_FILE を差し替える）経由で行う。
+
 import type { CommandModule } from 'yargs';
 import {
   mkdirSync,
@@ -190,6 +198,10 @@ export function snapshotWorkingTree(
     join(git('-C', root, 'rev-parse', '--absolute-git-dir'), 'qwen-fix-delta-'),
   );
   const env = { GIT_INDEX_FILE: join(scratch, 'index') };
+
+  // 【補足】手順: (1) read-tree で一時インデックスを seed（または空）で初期化 → (2) add -A で作業ツリーを一時インデックスに登録
+  // → (3) write-tree でツリーオブジェクトを作り SHA を返す。環境変数 GIT_INDEX_FILE で git に一時インデックスを使わせるので、
+  // 利用者の .git/index は変わらない。finally で一時ディレクトリを必ず削除する（例外時も含む）。
   try {
     gitWithEnv(env, [
       '-C',
@@ -243,14 +255,20 @@ function headCommit(root: string): string | null {
   );
 }
 
+// 【補足】SHA-1（40 桁）と SHA-256（64 桁）の両方のオブジェクト ID を受け付ける形式チェック。スナップショット JSON の検証に使う。
 const SHA = /^[0-9a-f]{40,64}$/;
 
+// 【補足】コマンド引数。--snapshot と --since はどちらか一方だけを指定する（runFixDelta の冒頭で検証）。
 export interface FixDeltaArgs {
   snapshot: boolean;
   since?: string;
   out: string;
 }
 
+// 【補足】fix-delta の本体（fixDeltaCommand.handler から呼ばれる。テストからも直接呼べるよう export）。
+// --snapshot モード: HEAD を起点に作業ツリーを記録し {root, tree, head} の JSON を --out に書く。
+// --since モード: スナップショットを検証（形式・同じリポジトリか・ツリーが存在するか）→ スナップショットのツリーを起点に現在を記録
+// → diff-tree で 2 つのツリーの差分を --out に書く → 変更ファイル一覧、HEAD の移動、対象範囲（FIX_DELTA_SCOPE）を stderr に開示。
 export function runFixDelta(args: FixDeltaArgs): void {
   // Presence, not truthiness: yargs parses a bare `--since` as the empty
   // string, and `--snapshot --since` must not run in snapshot mode.
@@ -356,6 +374,7 @@ export function runFixDelta(args: FixDeltaArgs): void {
         );
   writeFileSync(resolve(args.out), diff);
 
+  // 【補足】ここからは監査を読む人（LLM オーケストレーター）向けの開示。差分の有無と変更ファイル（最大 8 件）を示す。
   if (diff.length === 0) {
     writeStderrLine(
       'fix-delta: the tree is unchanged since the snapshot — nothing was ' +
@@ -395,6 +414,7 @@ export function runFixDelta(args: FixDeltaArgs): void {
   writeStderrLine(FIX_DELTA_SCOPE);
 }
 
+// 【補足】yargs のコマンド定義。packages/cli/src/commands/review.ts で `qwen review fix-delta` として登録される。
 export const fixDeltaCommand: CommandModule = {
   command: 'fix-delta',
   describe:

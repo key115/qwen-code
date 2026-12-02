@@ -190,7 +190,8 @@ function indexLoadedSkillBodies(outputs: Iterable<string>): LoadedSkillBodies {
 }
 
 // 【補足】このセッションで読み込まれたスキル本文を集める。Skill ツールの実装は
-// ダックタイピング（メソッドの存在を `in` と typeof で確認）で扱い、優先順位は:
+// ダックタイピング（メソッドの存在を `in` と typeof で確認）で扱う。Skill ツールが無いか
+// getLoadedSkillNames() を持たなければ空の索引を返す。持つ場合の優先順位は:
 //   1. getLoadedSkillContents() があれば、それが返す実際の出力文字列を使う
 //   2. なければ getLoadedSkillNames() とスキルマネージャのキャッシュから、
 //      buildSkillLlmContent() で出力文字列を再構築する

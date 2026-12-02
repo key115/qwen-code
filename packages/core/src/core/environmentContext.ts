@@ -545,8 +545,9 @@ export function buildDeferredToolsReminder(
 }
 
 // 【補足】起動後に MCP ツールが増えた/消えたことを知らせる差分リマインダー（会話末尾に差し込む）。
-// 起動時プレリュードを書き換えないことでプロンプトキャッシュを維持する。呼び出し元: core/client.ts の
-// drainPendingAddedMcpToolsReminder 系処理。Added 版は削除なしの Changed 版の薄いラッパー。
+// 起動時プレリュードを書き換えないことでプロンプトキャッシュを維持する。Added 版は削除なしの
+// Changed 版（buildChangedMcpToolsReminder）の薄いラッパー。実運用では core/client.ts の
+// drainPendingAddedMcpToolsReminder() が Changed 版を直接呼んでいる。
 export function buildAddedMcpToolsReminder(
   deferredTools: DeferredToolSummary[],
 ): string | null {
@@ -1203,7 +1204,8 @@ export function isSystemReminderContent(content: Content): boolean {
 
 // 【補足】テキスト中のすべての `<system-reminder>…</system-reminder>` ブロックを取り除いた文字列を返す。
 // 閉じタグが無い開始タグ以降は切り捨てる。呼び出し元: followup/suggestionGenerator.ts（フォローアップ提案の
-// 入力整形）、memory/extractionAgentPlanner.ts（メモリー抽出の入力整形）。正規表現ではなく indexOf の
+// 入力整形）、memory/extractionAgentPlanner.ts（メモリー抽出の入力整形）、services/sessionTitle.ts、
+// services/sessionRecap.ts など。正規表現ではなく indexOf の
 // 線形走査で実装している。
 export function stripSystemReminderBlocks(text: string): string {
   let out = '';

@@ -30,6 +30,17 @@ import {
 import { registerHostedHarnessSessionRoutes } from './hosted-harness-session.js';
 import { HostedWorkspaceBroker } from './hosted-workspace-broker.js';
 
+// 【補足】このファイルの役割: Hosted ハーネスセッションの「引き継ぎ（takeover）」系テストで共有するテスト補助。
+// 引き継ぎとは、ターンの途中で所有プロセスが落ちた（クラッシュした）セッションを、別の世代（bootId が異なる）の
+// ハーネスプロセスが Session Store から読み込み（load）、未決着のターンを回復・継続すること。
+// ここでは次のシナリオ部品を提供する:
+//   - parkToolTurn: ツール実行中で止まった（パーキングされた）ターンを作り、所有者のクラッシュを模擬する
+//   - replacementApp / replacementHeaders / loadReplacement: 別 bootId（BOOT_ID_2）の置き換えサーバーを立てて読み込む
+// 利用元: hosted-harness-session.takeover-*.test.ts、workflow-launch.test.ts。
+// 共通の土台は hosted-harness-session.test-helper.ts（app・store・headers・state 等）。
+
+// 【補足】各テストの前後処理を登録する。beforeEach でディスパッチゲート（同時実行制御）を初期化し、
+// 一時ディレクトリを用意し、モデルモックを「'hello back' を返す」既定動作にする。afterEach で後片付け。
 function useRuntimeTakeover() {
   beforeEach(async () => {
     vi.spyOn(
@@ -55,18 +66,25 @@ function useRuntimeTakeover() {
       recursive: true,
       force: true,
       // A wake pump's final writes can still be in flight at teardown.
+      // 後片付けの時点でも、ウェイクポンプ（起床処理）の最後の書き込みがまだ進行中のことがある（ので削除を再試行する）。
       maxRetries: 5,
       retryDelay: 100,
     });
   });
 }
 
+// 【補足】置き換え（引き継ぎ側）プロセスの bootId。元プロセスの BOOT_ID とは異なる世代を表す。
 const BOOT_ID_2 = '77777777-7777-4777-8777-777777777777';
 
 /** Captured per parked turn so tests can assert which loads acquire the
- * Runtime lease: a cold load never does, a passive takeover adopts it. */
+ * Runtime lease: a cold load never does, a passive takeover adopts it.
+ * （パーキングされたターンごとに捕捉し、どの読み込みが Runtime のリース（lease）を取得するかをテストで検証できるようにする。
+ * コールドロードは決して取得せず、パッシブな引き継ぎはリースを引き継ぐ（adopt）） */
 let acquireSpy: MockInstance<HostedWorkspaceBroker['acquire']>;
 
+// 【補足】BOOT_ID_2 の契約で動く置き換えサーバー（Express + http.Server）を 127.0.0.1 の空きポートで起動する。
+// instanceId を渡すとプール所属インスタンスとして振る舞い、suspensionOptions で一時停止関連のタイミングを調整できる。
+// サーバーには harnessRegistration を付けてテストから参照できるようにし、listeners に登録して後で閉じる。
 async function replacementApp(
   instanceId?: string,
   suspensionOptions?: {
@@ -106,18 +124,22 @@ async function replacementApp(
   return listener;
 }
 
+// 【補足】置き換えサーバー向けの契約ヘッダー（プロトコルバージョン 1 と BOOT_ID_2）を付ける。
+// `<T extends supertest.Test>` は上限付きジェネリクス（Java の <T extends Test> と同じ）で、メソッドチェーンの型を保つ。
 function replacementHeaders<T extends supertest.Test>(request: T): T {
   return request
     .set('X-Qwen-Harness-Protocol-Version', '1')
     .set('X-Qwen-Harness-Boot-Id', BOOT_ID_2);
 }
 
+// 【補足】Session Store の接続設定に書き込み主体 ID（writerId）を付けたもの。引き継ぎ側が別の書き込み者として振る舞うため。
 function storeFor(writerId: string) {
   return { ...store(), writerId };
 }
 
 const FILE_PROFILE = 'hosted-workspace-files/1';
 
+// 【補足】パーキングさせる既定のツール呼び出し（a.txt への write_file）。
 const CALL = {
   name: 'write_file',
   callId: 'call-1',
@@ -132,6 +154,19 @@ const CALL = {
  * unsettled in the journal. With `runtimeBinding`, warm() returns the
  * Runtime binding production supplies, so the parked owner commits a real
  * hosted.cleanup obligation.
+ *
+ * 日本語
+ * ワークスペースのターンを、パーキングされた await_runtime チェックポイントまで進める。Broker の execute は
+ * 所有者が cancel によって「クラッシュ」させられるまで止まったままになり、ターンはジャーナル上で未決着のまま残る。
+ * `runtimeBinding` を指定すると warm() が本番と同じ Runtime の束縛情報を返すので、パーキングされた所有者は
+ * 実際の hosted.cleanup 義務をコミットする。
+ * 【補足】手順:
+ *   1. Broker モックを設定（execute は中断シグナル（AbortSignal）が来るまで解決しない Promise を返す）
+ *   2. POST /session でセッション作成 → モデルモックがツール呼び出しを toolTurn.execute に渡すよう設定
+ *   3. POST /session/:id/prompt でプロンプト投入（202）→ execute が呼ばれるまで待つ
+ *   4. POST /cancel で中断（＝クラッシュ扱い）→ status が「実行中なし・回復ブロック中」になるまで待つ
+ *   5. retainOwner でなければ DELETE でセッションを閉じる（所有者がいなくなった状態を作る）
+ * brokerFailure を渡すと execute を 1 回だけその例外で失敗させ、cancel の代わりにする。
  */
 async function parkToolTurn(
   retainOwnerOrCalls: boolean | Array<typeof CALL> = false,
@@ -140,6 +175,8 @@ async function parkToolTurn(
   brokerFailure?: Error,
 ) {
   // Callers pass either a retainOwner flag or the parked call list.
+  // 呼び出し側は、retainOwner フラグかパーキングさせる呼び出しの一覧のどちらかを渡す。
+  // 【補足】`boolean | Array<typeof CALL>` のユニオン型を Array.isArray で判別している（型ガード）。
   const retainOwner = retainOwnerOrCalls === true;
   const calls = Array.isArray(retainOwnerOrCalls) ? retainOwnerOrCalls : [CALL];
   vi.spyOn(HostedWorkspaceBroker.prototype, 'warm').mockImplementation(
@@ -255,10 +292,15 @@ async function parkToolTurn(
   }
   // Only the parked owner's own acquires are behind us; a takeover's
   // acquire must be visible to the asserting test.
+  // ここまでの acquire 呼び出しはパーキングされた所有者自身のものだけ。引き継ぎ側の acquire を検証側のテストが
+  // 見分けられるよう、呼び出し記録をクリアする。
   acquireSpy.mockClear();
   return { server, clientId: created.body.clientId as string };
 }
 
+// 【補足】置き換えサーバーを起動し、POST /session/:id/load で同じセッションを読み込む。
+// passive=false なら driveRuntimeRecovery（能動的に回復を駆動）、true なら passiveManagedRuntimeRecovery を指定する。
+// 戻り値の loaded はレスポンスで、テストがステータスや本文を検証する。
 async function loadReplacement(passive = false, toolProfile = FILE_PROFILE) {
   const server = await replacementApp();
   const loaded = await replacementHeaders(
@@ -267,11 +309,16 @@ async function loadReplacement(passive = false, toolProfile = FILE_PROFILE) {
     managedSessionStore: storeFor(BOOT_ID_2),
     toolProfile,
     // Only the coordinator's takeover may drive or report a parked Turn.
+    // パーキングされたターンを駆動・報告できるのは、コーディネーターによる引き継ぎだけ。
+    // 【補足】`[式]: 値` は計算プロパティ名（computed property name）で、passive に応じてキー名を切り替えている。
     [passive ? 'passiveManagedRuntimeRecovery' : 'driveRuntimeRecovery']: true,
   });
   return { server, loaded };
 }
 
+// 【補足】Broker.acquire をスパイし、モジュール変数 acquireSpy に保持して返す。
+// `export { acquireSpy }` は ESM のライブバインディング（live binding）なので、再代入後の値もインポート側から見える
+// （Java の static フィールドの参照に近い）。
 function spyOnAcquire() {
   acquireSpy = vi.spyOn(HostedWorkspaceBroker.prototype, 'acquire');
   return acquireSpy;

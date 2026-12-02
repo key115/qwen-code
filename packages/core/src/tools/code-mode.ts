@@ -121,7 +121,7 @@ export function normalizeCodeModeToolName(name: string): string {
 }
 
 // 【補足】登録済みツールから exec 用の束縛計画を作る。
-//   1. 名前順にソート（結果を決定的にし、衝突時にどちらが残るかを安定させる。プロンプトキャッシュにも有利）
+//   1. 名前順にソート（結果を決定的にし、衝突時にどちらが残るかを安定させる。プロンプトキャッシュにも有利【推測】）
 //   2. callable でない・allowedNames に無いツールを除外
 //   3. jsName が既に使われていれば衝突として記録して除外、そうでなければ採用
 // isDeferred はレジストリ側から渡される判定関数（tool-registry.ts の isDeferredAndHidden():

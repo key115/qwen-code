@@ -192,7 +192,7 @@ export function resolveGenAiOperationName(
 
 // 【補足】gen_ai.output.type を Gemini 系のリクエスト設定から推定する（他のプロバイダーは undefined）。
 // まず responseMimeType（"; charset=..." 等のパラメータは除く）で判定し、
-// 無ければ responseModalities がちょうど 1 種類のときだけそれを採用する。
+// 無いか既知の分類に当てはまらなければ、responseModalities がちょうど 1 種類のときだけそれを採用する。
 export function resolveGenAiOutputType(
   authType: GenAiAuthType | undefined,
   config:

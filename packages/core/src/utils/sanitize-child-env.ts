@@ -5,6 +5,10 @@
  */
 
 import { PRIVATE_ACP_CAPABILITY_ENV } from './invocation-context.js';
+// 【補足】このファイルの役割: 子プロセスへ渡す環境変数から Qwen 内部の秘密情報を取り除く。
+// 主な呼び出し元: packages/core/src/services/shellExecutionService.ts（シェルコマンド）、
+// packages/core/src/tools/monitor.ts、packages/core/src/tools/mcp-client.ts（stdio MCP サーバー）、
+// packages/core/src/hooks/envInterpolator.ts（isInternalSecretEnvVar による $VAR 置換の制限）。
 
 /**
  * Env vars that carry Qwen-internal credentials or private parent
@@ -57,11 +61,6 @@ import { PRIVATE_ACP_CAPABILITY_ENV } from './invocation-context.js';
  * 正当にそれらの継承に依存している（`gh`、AWS CLI、`npm publish` など）ので、ここで除去すると
  * ユーザーのコマンドが壊れてしまう。より広範なサードパーティ認証情報の除去は、すでにそれが存在する
  * サンドボックス / MCP の基盤の経路に限定したままにしている。
- *
- * 【補足】このファイルの役割: 子プロセスへ渡す環境変数から Qwen 内部の秘密情報を取り除く。
- * 主な呼び出し元: packages/core/src/services/shellExecutionService.ts（シェルコマンド）、
- * packages/core/src/tools/monitor.ts、packages/core/src/tools/mcp-client.ts（stdio MCP サーバー）、
- * packages/core/src/hooks/envInterpolator.ts（isInternalSecretEnvVar による $VAR 置換の制限）。
  */
 export const INTERNAL_SECRET_ENV_VARS: readonly string[] = [
   'QWEN_SERVER_TOKEN',

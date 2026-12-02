@@ -4,6 +4,16 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: 拡張機能（extension）のインストール状態と有効/無効設定を管理する「拡張ストア」。
+// - 状態は storeDir（既定 ~/.qwen/extension-store）の state.json に世代番号（generation）付きで保存する。
+// - インストール/更新/アンインストールはジャーナル（transactions/*.json）付きのトランザクションで行い、
+//   クラッシュ後も次回のロック取得時に復旧（ロールバック）する。Windows のディレクトリロックにも対応。
+// - 旧形式の extensions/extension-enablement.json を互換用の「投影（projection）」として書き出し、外部編集も取り込む。
+// - 実行中のエージェントターンが拡張を読んでいる間は書き込みを拒否する（turn-readers.ts の読み取りリース）。
+// 主な利用者: packages/core/src/extension/extensionManager.ts（ExtensionManager）、
+// packages/cli/src/serve/routes/workspace-extensions-controller.ts、packages/cli/src/config/managed-compatibility.ts。
+// 関連: override.ts（パスルール）、turn-readers.ts、../utils/atomicFileWrite.ts（アトミック書き込み）。
+
 import * as crypto from 'node:crypto';
 import * as fs from 'node:fs';
 import { promises as fsp } from 'node:fs';
@@ -83,7 +93,7 @@ export interface ExtensionIdentity {
 
 // 【補足】getActivation() の戻り値。default/workspace は設定値、effective は最終的に適用される状態、
 // source はその判定根拠（どの設定が効いたか）を表す。
-// 'cli_override' はこのファイル内では返さない（呼び出し側で CLI 引数による上書きを表現するための値と【推測】）。
+// 'cli_override' はこのファイル内では返さない。extensionManager.ts が CLI 引数による上書き時に effective/source を差し替えて設定する。
 export interface ExtensionActivationResult {
   default: ExtensionActivation;
   workspace: WorkspaceActivation;
@@ -670,7 +680,9 @@ function parseState(
 // 【補足】拡張ストア本体。公開メソッドはすべて withLock()（プロセス内ミューテックス＋プロセス間ロックファイル）
 // の中で動き、ロック取得のたびに破損状態の復旧と未完了トランザクションの回復を先に行う。
 // 「Unlocked」で終わる private メソッドはロック保持中に呼ぶ前提で、自身ではロックを取らない。
-// ExtensionManager（packages/core/src/extension/extensionManager.ts）が 1 インスタンスを保持して使う。
+// 主な利用者は ExtensionManager（packages/core/src/extension/extensionManager.ts のコンストラクタで生成・保持）。
+// そのほか packages/cli/src/config/managed-compatibility.ts（inspectEmptiness() のみ）や
+// packages/cli/src/serve/workspace-skills-status.ts でも生成される。
 export class ExtensionStore {
   readonly extensionsDir: string;
   readonly storeDir: string;
@@ -693,9 +705,9 @@ export class ExtensionStore {
     this.lockPath = path.join(this.storeDir, 'lock');
   }
 
-  // 【補足】エージェントプラグイン（agent-plugins-v1）が永続データを置くディレクトリのパスを返す（作成はしない）。
+  // 【補足】エージェントプラグインが永続データを置くディレクトリのパス（storeDir/plugin-data/agent-plugins/<id>）を返す（作成はしない）。
   // id を検証してからパスに埋め込むので、パストラバーサルを防げる。
-  // 呼び出し元: extensionManager.ts（MCP サーバー起動時などに渡す）。
+  // 呼び出し元: extensionManager.ts（loadAgentPluginMcpServers() に渡し、stdio MCP サーバー用のデータルートにする）。
   agentPluginDataRoot(extensionId: string): string {
     if (!/^[a-f0-9]{64}$/.test(extensionId)) {
       throw new Error(`Invalid extension id "${extensionId}".`);
@@ -746,9 +758,9 @@ export class ExtensionStore {
     }
   }
 
-  // 【補足】空判定の本体。順に (1) extensionsDir にディレクトリがあれば installed、
+  // 【補足】空判定の本体。順に (1) extensionsDir にディレクトリ（またはディレクトリへのシンボリックリンク）があれば installed、
   // (2) storeDir に進行中トランザクションや想定外のエントリがあれば unknown、
-  // (3) enablement ファイルの状態、(4) state.json の内容とレガシー投影ハッシュの一致、を確認する。
+  // (3) enablement ファイルの状態、(4) state.json にポリシーがあれば installed、無ければレガシー投影ハッシュの一致、を確認する。
   private async inspectEmptinessOnce(): Promise<ExtensionStoreEmptiness> {
     // The manager loads directories only; files there are control files.
     // マネージャーが読み込むのはディレクトリだけで、そこにあるファイルは制御用ファイルである。
@@ -1294,7 +1306,7 @@ export class ExtensionStore {
   // 2. 目標スナップショット targetSnapshot を作る（install は新規ポリシー作成または宣言エントリの採用）。
   // 3. 同じ配置先に未解決トランザクションが無いことを確認（assertNoPendingTransaction）。
   // 4. ジャーナルを phase='prepared' で書く。
-  // 5. 既存ディレクトリを rollback/<id> へ退避（rename。Windows でロック中なら copy に切替）。
+  // 5. 既存ディレクトリを rollback/<transactionId> へ退避（rename。Windows でロック中なら copy に切替）。
   // 6. staging を配置先へ移動（copy 戦略ならコピー＋不要ファイルの削除）。phase='artifact_swapped'。
   // 7. state.json を書く（ここがコミットポイント）。phase='state_committed'。
   // 8. バックアップ・staging・ジャーナルを削除（失敗しても次回の復旧で再試行）。
@@ -2444,7 +2456,8 @@ export class ExtensionStore {
   //    - 同グループの新しいジャーナルが先送り（decided）された → 古い方も同じ理由で印を付けて待たせる。
   //    - ロールバック阻止中で再試行期限前 → 配置先が実質復元済みなら待機扱い、そうでなければ拒否例外。
   //    - それ以外 → ロールバックを試みる。失敗したら held/fault を分類して記録する。
-  // 3. 最初に発生した復旧不能エラーを最後に投げる（他のグループの復旧は続行してから）。
+  // 3. ロールバック試行で発生した最初のエラーを最後に投げる（他のグループの復旧は続行してから）。
+  //    ただし待機枠中の拒否（windowRefusal）と印の書き込み失敗は、その場で即座に投げる。
   private async recoverTransactionsUnlocked(): Promise<void> {
     const transactionsDir = path.join(this.storeDir, 'transactions');
     // One allowance per recovery pass, so stacked journals cannot multiply it.
@@ -2799,7 +2812,7 @@ export class ExtensionStore {
     }
   }
 
-  // 【補足】state.json が壊れている、または（previous があるのに）消えている場合の復旧。
+  // 【補足】state.json が壊れている、または存在しない場合の復旧（正常に読めればすぐ return）。
   // 候補: (a) phase='state_committed' のジャーナルの targetSnapshot、(b) state.previous.json。
   // 最も世代の大きい候補で state.json と enablement を書き直す。
   // 候補が無く、state も previous も単に存在しない（初回起動）なら何もしない。それ以外は破損として例外。
@@ -3205,7 +3218,7 @@ export class ExtensionStore {
     }
   }
 
-  // 【補足】ジャーナルに従って配置先を取引前の状態へ戻す。
+  // 【補足】ジャーナルに従って配置先をトランザクション開始前の状態へ戻す。
   // - rename 戦略: バックアップがあれば配置先を削除してバックアップを rename で戻す。バックアップが無い install で
   //   staging も消えている（＝staging が配置先へ移動済み）なら、新しく置いた配置先を削除する。
   // - copy 戦略: 配置先を残したまま、種類の食い違いを除去 → バックアップを上書きコピー → 余分なファイルを削除。

@@ -128,7 +128,7 @@ export function preserveModelProviderPlaceholders(
       (pair) => pair.providerId === matches[0]?.providerId,
     );
     // 【補足】raw と source の JSON が異なる＝プレースホルダーが展開されたエントリ。
-    // そのようなエントリが重複している場合のみ、どの raw を使うべきか判断できないためエラーにする。
+    // 同一グループ内に重複があり、かつそのいずれかが展開済みエントリの場合のみ、どの raw を使うべきか判断できないためエラーにする。
     if (
       sourceMatches.length > 1 &&
       sourceMatches.some(

@@ -190,8 +190,9 @@ export class OmniRecallMediaMemoryTool extends BaseDeclarativeTool<
             // （パス形式）も受け入れる長さにしている — 境界が不適切だと、注記に表示された
             // パスそのものを解決前に Ajv（JSON Schema 検証ライブラリ）が拒否してしまい、
             // 再試行に使える短い識別子も無いため。
-            // 【注意: 実装との差異】原文は "an over-long bound"（長すぎる上限）と書いているが、
-            // 文脈上パスを拒否してしまうのは「短すぎる上限」であり、表現が逆になっていると思われる。
+            // 【補足】【推測】原文は "an over-long bound"（長すぎる上限）と書いているが、
+            // 文脈上パスを拒否してしまうのは「短すぎる上限」であり、表現が逆になっていると思われる
+            // （実装の maxLength: 4096 は絶対パスを受け入れる十分な長さで、意図どおりに動く）。
             items: { type: 'string', minLength: 1, maxLength: 4096 },
             minItems: 1,
             description:

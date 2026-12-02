@@ -557,8 +557,8 @@ export async function readLoopTaskFile({
     // 唯一の正常系ログ（ここにある他のログはすべてスキップか失敗）。ティックが実際にファイルを
     // 拾ったことを運用担当が確認できるようにする。記録するのは相対的な source ラベルとバイト数だけで、
     // 絶対パスは記録しない（OS のユーザー名やディレクトリ構成がデバッグログに漏れるため）。
-    // 【注意: 実装との差異】上のスキップ分岐のデバッグログ（'skipping symlinked project loop.md' 等）は
-    // filePath / resolved として絶対パスを記録している。絶対パスを避けているのはこの正常系ログだけである。
+    // 【補足】「絶対パスを記録しない」はこの正常系ログについての説明。上のスキップ分岐のデバッグログ
+    // （'skipping symlinked project loop.md' 等）は filePath などとして絶対パスを記録している。
     debugLogger.debug('read loop.md', {
       source,
       bytes: buffer.byteLength,

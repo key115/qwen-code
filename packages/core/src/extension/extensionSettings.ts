@@ -224,7 +224,7 @@ const getEnvFilePath = (
 // 【補足】インストール/更新時に、拡張機能が宣言した設定値をユーザーに尋ねて保存する。
 // extensionManager.ts のインストール処理から、envFilePathOverride = ステージングディレクトリの `.env`、
 // deferKeychainMutations = true で呼ばれる。処理の流れ:
-//  1. 新旧どちらにも settings が無ければ selector を消して終了。
+//  1. 新旧どちらにも settings が無ければ終了（envFilePathOverride 指定時のみ、その隣の selector を削除）。
 //  2. 新しい settings が空（旧にはあった）なら `.env` を空にし、キーチェーンの全消去を（遅延）登録。
 //  3. getSettingsChanges() で新旧の差分を求め、削除された設定を消し、新規/変更された設定だけ
 //     requestSetting でプロンプトする（変わっていない設定は previousSettings の値を引き継ぐ）。
@@ -338,7 +338,7 @@ export async function maybePromptForSettings(
 
   const envContent = formatEnvContent(nonSensitiveSettings);
 
-  // 【補足】noFollow: true はパス上のシンボリックリンクを辿らず、リンク自体を通常ファイルで置き換える指定
+  // 【補足】noFollow: true は書き込み先パス自体がシンボリックリンクでも辿らず、リンク自体を通常ファイルで置き換える指定
   // （utils/atomicFileWrite.ts 参照）。事前に置かれたシンボリックリンク経由で別のファイルへ書かされるのを防ぐ。
   await atomicWriteFile(envFilePath, envContent, { noFollow: true });
   // 【補足】機密設定がある場合は、全機密値を 1 つの JSON にまとめた新しいバンドルを UUID キーで保存し、
@@ -424,8 +424,8 @@ async function applyOrDeferKeychainMutations(
   };
 }
 
-// 【補足】「KEY=VALUE」形式の .env テキストを生成する。値に空白を含むときだけダブルクォートで囲む
-// （値中の改行や引用符はエスケープしない点に注意）。
+// 【補足】「KEY=VALUE」形式の .env テキストを生成する。値に半角スペースを含むときだけダブルクォートで囲む
+// （タブ・改行・引用符はエスケープも引用もしない点に注意）。
 function formatEnvContent(settings: Record<string, string>): string {
   let envContent = '';
   for (const [key, value] of Object.entries(settings)) {
@@ -437,7 +437,8 @@ function formatEnvContent(settings: Record<string, string>): string {
 
 // 【補足】ターミナルで設定値を 1 件対話入力させる既定の実装（prompts ライブラリを使用）。
 // 機密設定は 'password' 型で入力文字を伏せる。ExtensionManager に requestSetting が
-// 渡されていない場合のフォールバックとして使われる。
+// 渡されていない場合のフォールバックとして使われるほか、CLI の `qwen extensions settings set`
+// （packages/cli/src/commands/extensions/settings.ts）が updateSetting() に直接渡している。
 export async function promptForSetting(
   setting: ExtensionSetting,
 ): Promise<string> {
@@ -452,7 +453,8 @@ export async function promptForSetting(
 // 【補足】指定スコープの設定値をすべて読み出し「envVar → 値」のマップで返す。
 //  1. `.env` を dotenv でパースして非機密値を得る。
 //  2. USER スコープで selector があれば v2 バンドルを読み、無ければ旧形式（envVar ごとの個別保存）を読む。
-//  3. 各機密設定について、override（updateSetting で後から変更された値）> バンドル > 旧形式 の優先順で値を決める。
+//  3. 各機密設定の値を決める。selector がある場合は override（updateSetting で後から変更された値）を優先し、
+//     無ければバンドル内の値を使う。selector が無い場合は旧形式（envVar 名のキー）から読む。
 // selector があるのにバンドルが見つからない場合は不整合として例外を投げる。
 export async function getScopedEnvContents(
   extensionConfig: ExtensionConfig,
@@ -511,7 +513,7 @@ export async function getScopedEnvContents(
 }
 
 // 【補足】USER と WORKSPACE の両スコープの設定値をマージして返す（同じキーは WORKSPACE が優先）。
-// 拡張機能の MCP サーバー起動時の環境変数や、更新時の旧設定値（extensionManager.ts）として使われる。
+// extensionManager.ts のインストール/更新処理で、更新時に旧設定値（previousSettings）を読み出すのに使われる。
 export async function getEnvContents(
   extensionConfig: ExtensionConfig,
   extensionId: string,

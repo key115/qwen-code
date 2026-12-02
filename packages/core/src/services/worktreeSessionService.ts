@@ -9,10 +9,11 @@
 // `--resume` 時に worktree の文脈を安全に復元する。加えて、セッションのランタイム（プロセス）が
 // 今も生きているかを runtime.json と pid から判定する機能も持つ。
 // 主な呼び出し元:
-//   - restoreWorktreeContext(): packages/cli/src/startup/worktreeStartup.ts、ui/AppContainer.tsx、
-//     acp-integration/session/Session.ts、acp-integration/acpAgent.ts（TUI/ヘッドレス/ACP の再開処理）
+//   - restoreWorktreeContext(): packages/cli/src/ui/AppContainer.tsx、nonInteractiveCli.ts、
+//     acp-integration/acpAgent.ts（TUI/ヘッドレス/ACP の再開処理）
 //   - readWorktreeSessionStrict()/createWorktreeSession(): packages/cli/src/serve/ 配下（デーモン側）
-//   - isSessionRuntimeActive(): core/src/tools/exit-worktree.ts、core/src/services/session-registry.ts
+//   - isSessionRuntimeActive(): core/src/tools/exit-worktree.ts、cli/src/ui/AppContainer.tsx
+//   - getSessionRuntimeLiveness(): cli/src/startup/worktreeStartup.ts
 // 設計上の要点: サイドカーは改ざん・部分書き込み・並行書き換えされうる入力として扱い、
 // 読み取り時に inode 同一性・サイズ上限・形式を検査し、worktree パスが管理下のディレクトリ配下に
 // あるかを検証する。生存判定は「疑わしければ生きている（unknown）」側に倒す（他セッションの
@@ -653,7 +654,7 @@ async function fsyncParentDirectory(filePath: string): Promise<void> {
 //      他のプロセスが先に作ったサイドカーを上書きしない（rename だと上書きしてしまう）。
 //   3. 一時ファイルを unlink し、親ディレクトリを fsync。
 // 失敗時は、自分が作った一時ファイル（inode で同一性確認）だけを消す。
-// 呼び出し元: packages/cli/src/serve/routes/session.ts、serve/workspace-route-runtime.ts。
+// 呼び出し元: packages/cli/src/serve/routes/session.ts。
 export async function createWorktreeSession(
   filePath: string,
   session: WorktreeSession,
@@ -802,7 +803,7 @@ export async function clearWorktreeSessionDurable(
 }
 
 // 【補足】セッションのランタイムが「非稼働と確定していない」なら true（unknown も稼働扱い＝安全側）。
-// 呼び出し元: core/src/tools/exit-worktree.ts、core/src/services/session-registry.ts、cli/src/ui/AppContainer.tsx。
+// 呼び出し元: core/src/tools/exit-worktree.ts、cli/src/ui/AppContainer.tsx。
 export async function isSessionRuntimeActive(
   sessionId: string,
   projectRoots: string | readonly string[],

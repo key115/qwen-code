@@ -10,7 +10,8 @@
 // 使用量の永続化（packages/cli/src/utils/usage-persistence.ts）、ワークフローのトークン予算
 // （packages/core/src/agents/runtime/workflow-budget.ts）などがここを読む。
 // 主な入力経路:
-//   - packages/core/src/telemetry/loggers.ts の logApiResponse / logApiError / logToolCall が addEvent() を呼ぶ
+//   - packages/core/src/telemetry/loggers.ts の logApiResponse / logApiError / logToolCall（ほか logApiCancel 等）
+//     が addEvent() を呼ぶ（UiEvent 以外の種別は as でキャストして渡されるが、集計対象外として無視される）
 //   - セッション再開（resume）時は packages/core/src/services/sessionService.ts / core/client.ts が
 //     保存済みイベントを addReplayedEvent() で再生する
 // シングルトン uiTelemetryService（ファイル末尾）として共有され、EventEmitter の 'update' イベントで
@@ -853,7 +854,8 @@ export class UiTelemetryService extends EventEmitter {
     this.#closedSessions.delete(sessionId);
   }
 
-  // 【補足】スキル実行を集計する。loggers.ts の logSkillLaunch() から呼ばれる。
+  // 【補足】スキル実行を集計する。loggers.ts の recordSkillInvocation() から呼ばれる
+  // （その呼び出し元は packages/core/src/tools/skill.ts）。
   recordSkillInvocation(
     skillName: string,
     success: boolean,
@@ -1141,7 +1143,8 @@ export class UiTelemetryService extends EventEmitter {
   }
 
   // 【補足】セッションを削除し closed として記録する。closed 集合が上限を超えたら最も古いものから捨てる
-  // （Set は挿入順を保持するので values().next() が最古）。呼び出し元: packages/cli/src/acp-integration/acpAgent.ts。
+  // （Set は挿入順を保持するので values().next() が最古）。呼び出し元: packages/cli/src/acp-integration/acpAgent.ts、
+  // packages/cli/src/ui/commands/clearCommand.ts。
   removeSession(sessionId: string): void {
     this.#sessionOutputBaselines.delete(sessionId);
     this.#sessionMetrics.delete(sessionId);
@@ -1248,7 +1251,8 @@ export class UiTelemetryService extends EventEmitter {
     // whole tool-call-only request. Leave them out of timing entirely.
     // `generation_ms` が存在する前に記録されたイベントは、ツール呼び出しの準備を可視出力として数える
     // ようになる前のものでもあり、その TTFT がツール呼び出しだけのリクエスト全体に及ぶことがある。
-    // そうしたイベントは計時から完全に除外する（内部用プロンプトも除外）。
+    // そうしたイベントは計時から完全に除外する。
+    // 【補足】下の条件では、値が不正（非有限・負数）な場合や内部用プロンプト（isInternalPromptId）も除外している。
     if (
       ttftMs === undefined ||
       !Number.isFinite(ttftMs) ||

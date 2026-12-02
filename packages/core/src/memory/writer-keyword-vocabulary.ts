@@ -4,12 +4,19 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: 既存メモリで使われているキーワードの一覧（語彙スナップショット）を
+// プロンプト用の文字列に描画する。メモリを書く側のエージェント（writer）に渡し、新しいメモリでも
+// 既存の表記に揃えたキーワードを使わせることで、検索（想起）時のヒット率を上げる狙い【推測】。
+// 呼び出し元: packages/core/src/memory/extractionAgentPlanner.ts、dreamAgentPlanner.ts、
+// user-dream-agent-planner.ts、remember.ts、metadata-migration.ts。
 import { AUTO_MEMORY_SCOPES, type AutoMemoryScope } from './types.js';
 import {
   normalizeAutoMemoryKeyword,
   type ScannedAutoMemoryDocument,
 } from './structured-scan.js';
 
+// 【補足】スナップショット全体の最大文字数と、スコープごとの予算のうち高頻度キーワード
+// （stable）に割り当てる割合（70%、残り 30% は最近使われた低頻度キーワード（recent）用）。
 const DEFAULT_MAX_CHARS = 8_000;
 const HIGH_FREQUENCY_BUDGET_RATIO = 0.7;
 const TRUNCATION_WARNING =
@@ -17,6 +24,8 @@ const TRUNCATION_WARNING =
 
 const SCOPE_ORDER: readonly AutoMemoryScope[] = AUTO_MEMORY_SCOPES;
 
+// 【補足】キーワードごとの集計値。documentFrequency は出現した文書数、recencyMs はそのキーワードを
+// 含む文書の最新の更新時刻（mtime）。
 interface KeywordStats {
   value: string;
   normalized: string;
@@ -28,6 +37,10 @@ interface WriterKeywordVocabularyOptions {
   scopes?: readonly AutoMemoryScope[];
 }
 
+// 【補足】他のメモリでも再利用する価値がある一般的なキーワードかを判定する。次は除外する:
+// URL、パス区切りを含むもの、issue/PR 番号（"issue 123", "#123" など）、
+// 全大文字の定数風識別子（例: "MAX_TURNS"）、括弧・ドット・"::" を含むコード風の表記。
+// つまり特定の対象を指す固有の識別子は語彙として推奨しない。
 function isReusableKeyword(keyword: string): boolean {
   const normalized = keyword.trim();
   if (!normalized) return false;
@@ -42,6 +55,8 @@ function isReusableKeyword(keyword: string): boolean {
   return true;
 }
 
+// 【補足】文書群からキーワードを集計する（大文字小文字を無視、同一文書内の重複は 1 回に数える）。
+// 表示用の value には最初に現れた表記を使う。
 function collectKeywordStats(
   docs: readonly ScannedAutoMemoryDocument[],
 ): KeywordStats[] {
@@ -74,6 +89,7 @@ function collectKeywordStats(
   return [...stats.values()];
 }
 
+// 【補足】高頻度用の並び順: 出現文書数の多い順 → 新しい順 → 辞書順。
 function sortHighFrequency(a: KeywordStats, b: KeywordStats): number {
   return (
     b.documentFrequency - a.documentFrequency ||
@@ -82,10 +98,14 @@ function sortHighFrequency(a: KeywordStats, b: KeywordStats): number {
   );
 }
 
+// 【補足】低頻度用の並び順: 新しい順 → 辞書順。
 function sortRecentLowFrequency(a: KeywordStats, b: KeywordStats): number {
   return b.recencyMs - a.recencyMs || a.normalized.localeCompare(b.normalized);
 }
 
+// 【補足】候補を先頭から順に、描画後の文字数（"keyword (N)" と区切り ", " の 2 文字）が
+// maxChars に収まる範囲で選ぶ。収まらない候補が出た時点で打ち切る。used は選択済みキーワードの
+// 集合で、stable と recent の両方に同じキーワードが出ないようにするために共有される。
 function takeWithinBudget(
   candidates: readonly KeywordStats[],
   maxChars: number,
@@ -111,6 +131,19 @@ function renderKeywords(keywords: readonly KeywordStats[]): string {
     .join(', ');
 }
 
+// 【補足】語彙スナップショットを描画する。出力例:
+//   ## Existing keyword vocabulary
+//   ...
+//   project scope:
+//   stable: build cache (5), vitest (3)
+//   recent: release notes (1)
+//   omitted: 12 keywords due to budget
+// 手順:
+// 1. 指定スコープ（既定は全スコープ）ごとにキーワードを集計する。
+// 2. 各スコープの見出し等の固定部分の最大文字数を先に差し引き、残りをスコープ数で等分する。
+// 3. スコープごとに、出現 2 文書以上を stable、2 文書以下を recent の候補として予算内で選ぶ
+//    （ちょうど 2 文書のものは両方の候補になるが、used により重複しない）。
+// 4. それでも DEFAULT_MAX_CHARS を超えた場合は末尾を切り詰め、警告行を付ける。
 export function renderWriterKeywordVocabularySnapshot(
   docs: readonly ScannedAutoMemoryDocument[],
   options: WriterKeywordVocabularyOptions = {},
@@ -133,6 +166,12 @@ export function renderWriterKeywordVocabularySnapshot(
   // present and `omitted` at its widest. This literal must mirror that frame —
   // if the wording below drifts, the budget stops covering the render and the
   // snapshot falls back to the raw slice at the end, cutting a scope mid-token.
+  //
+  // 日本語
+  // 下のループが出力するスコープごとの枠（見出しやラベル）の最悪ケースの文字数。すべてのラベルが
+  // 出力され、`omitted` の数値が最大桁になる場合を想定する。このリテラルはその枠と完全に
+  // 一致させなければならない。下の文言がずれると予算が描画結果を賄えなくなり、スナップショットは
+  // 最後の単純な切り詰めにフォールバックして、スコープの途中（トークンの途中）で切れてしまう。
   const structuralOverhead = scopedStats.reduce(
     (total, { scope, stats }) =>
       total +

@@ -95,7 +95,7 @@ export class TrailingThinkingTagFilter {
         // spaces alone must still allow the known orphan suffix to be stripped.
         // インデントされたコードは段落を中断できない（Markdown の仕様）。改行 1 つと 4 スペース
         // だけの場合は、既知の孤立した末尾（閉じタグ）をなお除去できなければならない。
-        // 【補足】前の行も現在の行も空行で始まり、4 桁以上インデントされた非空白文字が来たら
+        // 【補足】直前の行が空行で、現在の行が 4 文字分以上の空白インデントの後に非空白文字で始まったら
         // インデントコードブロックとみなしてラッチを立てる。
         this.literalContent ||=
           this.currentLineBlank &&

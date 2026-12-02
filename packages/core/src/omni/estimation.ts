@@ -92,7 +92,8 @@ export function estimateRawResourceTokens(
   };
 
   // 【補足】modality（'audio' | 'image' | 'video' …）で分岐。各 case 内で media.metadata の
-  // 必要フィールドを分割代入（destructuring）で取り出している。
+  // 必要フィールドを取り出す（image/video では分割代入（destructuring）を使用）。
+  // それ以外のモダリティは default で 'unavailable' になる。
   switch (media.modality) {
     case 'audio': {
       const durationMs = media.metadata.durationMs;

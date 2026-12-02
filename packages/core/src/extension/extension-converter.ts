@@ -29,6 +29,16 @@ import {
   getAgentPluginSchemaStatus,
 } from './agent-plugins-v1/manifest.js';
 
+// 【補足】このファイルの役割: インストール対象のディレクトリがどの形式の拡張/プラグインかを判定し、
+// 必要なら Qwen Code ネイティブ形式（qwen-extension.json）へ変換する振り分け役。
+// 実際の変換は gemini-converter.ts / claude-converter.ts / qoder-converter.ts が行う。
+// 呼び出し元: packages/core/src/extension/extensionManager.ts（インストール/更新処理）、
+// packages/core/src/extension/github.ts（GitHub からの取得時）。
+
+// 【補足】拡張として認識するマニフェストファイルの一覧（判定の目印）。
+// [0] qwen-extension.json、[3] .claude-plugin/plugin.json のように添字で参照されている箇所があるので順序に意味がある。
+// `as const` を付けると要素がリテラル型の readonly タプルになる（Java の不変 List に近いが、型レベルで値まで固定される）。
+// github.ts でもリポジトリが拡張かどうかの判定に使われる。
 export const SUPPORTED_EXTENSION_MANIFESTS = [
   EXTENSIONS_CONFIG_FILENAME,
   'gemini-extension.json',
@@ -37,6 +47,20 @@ export const SUPPORTED_EXTENSION_MANIFESTS = [
   QODER_PLUGIN_MANIFEST,
 ] as const;
 
+// 【補足】形式を判定して変換し、{ 変換後ディレクトリ, 由来（originSource）, 外部コンテンツを含むか } を返す。
+// 判定の優先順位（上から順に最初に当てはまったもの）:
+//   1. Agent Plugins v1 の plugin.json（pluginName 指定時はこの判定自体をスキップ）
+//      - 未対応バージョンのスキーマならエラー、対応版なら変換なしで originSource='AgentPlugins'。
+//   2. qwen-extension.json がある → ネイティブ形式なので変換なし（'QwenCode'）。
+//   3. gemini-extension.json → Gemini 拡張を変換（'Gemini'）。
+//   4. pluginName 指定あり → Claude のマーケットプレイスから該当プラグインを選んで変換（'Claude'）。
+//      変換結果にルートの Agent Plugins マニフェストが残っていると後段で agent-plugins-v1 と
+//      誤判定されるため削除する【推測】。externalContent はマーケットプレイスのリポジトリ外
+//      （github/url/git-subdir 等）のソースを取り込んだかを示す（claude-converter.ts の resolvePluginSource 参照）。
+//   5. .qoder-plugin/plugin.json → Qoder プラグインを変換（'Qoder'）。
+//   6. .claude-plugin/plugin.json → 単体の Claude プラグインを変換（'Claude'）。
+//   どれにも当てはまらなければ元のディレクトリを 'QwenCode' として返す（後続の読み込みで失敗しうる）。
+// signal は処理の前後で中断済みかを確認するのに使われる（変換中は convertClaudePluginPackage にも渡す）。
 export async function convertCompatibleExtension(
   extensionDir: string,
   pluginName?: string,
@@ -75,6 +99,9 @@ export async function convertCompatibleExtension(
     // detection: a repo can carry both a marketplace and a root plugin
     // manifest, and silently substituting the latter installs different
     // content than the one selected.
+    // マーケットプレイスでの明示的な選択は、ルートのマニフェスト検出より優先しなければならない:
+    // 1 つのリポジトリがマーケットプレイスとルートのプラグインマニフェストの両方を持つことがあり、
+    // 黙って後者に置き換えると、選択されたものとは異なる内容をインストールしてしまう。
     const converted = await convertClaudePluginPackage(
       extensionDir,
       pluginName,

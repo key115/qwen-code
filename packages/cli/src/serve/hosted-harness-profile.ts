@@ -13,8 +13,16 @@ import {
 import { resolveHostedHarnessWorkUrl } from './hosted-harness-work-poll.js';
 import { isLoopbackBind } from './loopback-binds.js';
 
+// 【補足】このファイルの役割: `qwen serve --profile hosted-harness` 起動時のオプション組み合わせを検証する。
+// Hosted Harness は制御プレーンの背後で動く専用プロファイルなので、ループバック限定・HTTP ブリッジ必須・
+// Bearer トークン必須・Web UI/シェル/チャネル/WebSocket トンネル/ブラウザ Origin 不可、といった制約を課し、
+// 不正な組み合わせは起動前に例外で拒否する（安全でない公開を防ぐため）。
+// 呼び出し元: packages/cli/src/serve/run-qwen-serve.ts と server.ts の validateHostedHarnessProfile()。
+
 const HOSTED_HARNESS_MAX_SESSIONS_ENV = 'QWEN_HOSTED_HARNESS_MAX_SESSIONS';
 
+// 【補足】環境変数 QWEN_HOSTED_HARNESS_MAX_SESSIONS から同時セッション上限を読む。未設定なら undefined（上限なし）。
+// 1〜9 桁の正の整数のみ許可（先頭 0 不可）。
 export function hostedHarnessMaxSessions(): number | undefined {
   const value = process.env[HOSTED_HARNESS_MAX_SESSIONS_ENV];
   if (value === undefined) return undefined;
@@ -25,6 +33,10 @@ export function hostedHarnessMaxSessions(): number | undefined {
   return Number(value);
 }
 
+// 【補足】`Omit<ServeOptions, 'workspace'>` は ServeOptions から workspace プロパティを除いた型。
+// 検証の流れ: (1) 未実装の実験的モードを拒否 → (2) hosted-harness 以外のプロファイルでハーネス専用オプションが
+// 指定されていれば拒否（無ければ何もせず return）→ (3) hosted-harness の必須条件を順に確認 →
+// (4) ワークポーリング URL 指定時の追加条件 → (5) 最大セッション数の形式確認。
 export function validateHostedHarnessProfile(
   opts: Omit<ServeOptions, 'workspace'>,
 ): void {
@@ -106,6 +118,8 @@ export function validateHostedHarnessProfile(
     resolveHostedHarnessWorkUrl(workUrl);
     // Only a pool member may claim, and claims are loaded through this
     // process's own plain loopback listener.
+    // 取得（claim）できるのはプールのメンバーだけで、取得した仕事はこのプロセス自身の平文（TLS なし）の
+    // ループバックリスナー経由で読み込まれる。そのためインスタンス ID 必須・TLS 不可とする。
     if (process.env['QWEN_HOSTED_HARNESS_INSTANCE_ID'] === undefined)
       throw new Error(
         `${HOSTED_HARNESS_WORK_URL_ENV} requires QWEN_HOSTED_HARNESS_INSTANCE_ID.`,

@@ -29,7 +29,7 @@ import {
 // 【補足】このファイルの役割: Landlock（Linux 5.13+ のカーネル機能。非特権プロセスが自身のファイルアクセス権を
 // 絞り込める LSM）をバックエンドにしたサンドボックス実行。bwrap が使えない環境（ユーザー名前空間が無効な
 // コンテナ等）向けの代替手段で、ネイティブ補助バイナリ qwen-landlock-run が実際の制限を適用する。
-// Landlock はファイルシステムの書き込み制限のみ担い、ネットワーク遮断やパスの隠蔽（mask）はできないため、
+// この実装の Landlock バックエンドはファイルシステムの書き込み制限のみを担い、ネットワーク遮断やパスの隠蔽（mask）はできないため、
 // enforcement は常に 'partial'（部分的な強制）になる。
 // 呼び出し元: packages/core/src/sandbox/execute-sandbox.ts（実行）、
 // packages/core/src/sandbox/runtime-shell-policy.ts（probeLandlock による利用可否の事前確認）。

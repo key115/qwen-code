@@ -6,6 +6,14 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: `/statusline` コマンドで開く「ステータスライン設定」ダイアログの OpenTUI 版。
+// ink 版 packages/cli/src/ui/components/StatusLineDialog.tsx と同じ機能を、共通部品
+// （dialogs-shared.tsx の useDialogSelect / DialogSelect / DialogFrame）で組み立てている。
+// 表示項目のチェック切り替え（Space）、文字入力によるインクリメンタル検索、プレビュー表示、
+// Enter での保存（settings の ui.statusLine に書き込み）を行う。
+// 選択肢の定義や保存形式への変換は ../status-line-model.ts、プレビュー行の生成は
+// ../statusLinePresets.ts が担当する。呼び出し元: opentui-dialog-mount.tsx。
+
 import { useMemo, useRef, useState } from 'react';
 import { useKeyboard, useTerminalDimensions } from '@opentui/react';
 import type { Config } from '@qwen-code/qwen-code-core/config/config.js';
@@ -33,6 +41,8 @@ import {
 import { toOriginalKey } from './key-map.js';
 import { C } from './theme.js';
 
+// 【補足】引数は分割代入（destructuring）で受け取り、`availableTerminalHeight = 18` は既定値。
+// `UseHistoryManagerReturn['addItem']` はインデックスアクセス型で「addItem プロパティの関数型」を指す。
 export function OpenTuiStatusLineDialog({
   config,
   settings,
@@ -49,6 +59,9 @@ export function OpenTuiStatusLineDialog({
   availableTerminalHeight?: number;
 }) {
   const { width } = useTerminalDimensions();
+  // 【補足】full: 見出し・検索欄・プレビュー・ヒントなどの固定行（STATUS_LINE_DIALOG_FIXED_ROWS）に加えて
+  // 最低 1 行のリストを表示できる高さがあるか。足りなければ枠なしの「リストだけ」の縮小表示になり、
+  // 検索入力も無効になる。budget はテキストを切り詰める桁数（表示モードに応じて枠の内側か外側か）。
   const full = availableTerminalHeight >= STATUS_LINE_DIALOG_FIXED_ROWS + 1;
   const budget = Math.max(
     0,
@@ -58,7 +71,11 @@ export function OpenTuiStatusLineDialog({
   const [selected, setSelected] = useState(() =>
     buildInitialSelectedKeys(settings),
   );
+  // 【補足】selected（チェック済みのキー一覧）を state と ref の両方に持つ。ref は Enter での保存や
+  // Space の連打時に、再描画を待たずに最新の選択を読むため。
   const selectedRef = useRef(selected);
+  // 【補足】検索文字列で選択肢を絞り込む（区切り行 separator は検索結果から除外）。
+  // useMemo は依存値が変わったときだけ再計算するメモ化。
   const items = useMemo(() => {
     const search = query.trim().toLowerCase();
     return !full || !search
@@ -82,6 +99,12 @@ export function OpenTuiStatusLineDialog({
         : availableTerminalHeight,
     ),
   );
+  // 【補足】Enter で呼ばれる保存処理:
+  //  1. 書き込み先スコープ（System/Workspace/User 等）を getEffectiveStatusLineScope で決める
+  //  2. 選択キーから設定オブジェクトを作り、既存の hideContextIndicator だけは引き継ぐ
+  //     （スプレッド構文 `...` でオブジェクトをマージ。条件付きで空オブジェクトを混ぜる定番の書き方）
+  //  3. settings.setValue で 'ui.statusLine' に保存し、履歴に INFO メッセージを追加
+  //  4. チャット記録サービスにスラッシュコマンドの結果として記録し、ダイアログを閉じる
   const save = () => {
     const scope = getEffectiveStatusLineScope(settings);
     const old = settings.forScope(scope).settings.ui?.statusLine;
@@ -110,6 +133,7 @@ export function OpenTuiStatusLineDialog({
     maxItemsToShow,
     onSelect: save,
   });
+  // 【補足】Space / クリックで行のチェックを反転する。配列は新しいものを作って置き換える（React の不変更新）。
   const toggle = (index: number) => {
     const item = items[index];
     if (!item || item.disabled) return;
@@ -120,6 +144,11 @@ export function OpenTuiStatusLineDialog({
     selectedRef.current = next;
     setSelected(next);
   };
+  // 【補足】ダイアログ全体のキー処理（↑/↓/Enter は useDialogSelect 側が処理する）:
+  //  - Esc: 検索文字があればクリア、なければ閉じる
+  //  - Space: ハイライト行のチェック切り替え
+  //  - Backspace/Delete: 検索文字を 1 文字削除
+  //  - 印字可能な ASCII 1 文字（'!'〜'~'）: 検索文字に追加。ただし j/k はリスト移動用なので除外
   useKeyboard((event) => {
     const key = toOriginalKey(event);
     if (key.name === 'escape') {
@@ -141,6 +170,9 @@ export function OpenTuiStatusLineDialog({
       setQuery((value) => value + key.sequence);
     }
   });
+  // 【補足】本体の描画。full のときだけ見出し・検索欄・プレビュー・操作ヒントを出す。
+  // `<>...</>` は React のフラグメント（余分なラッパー要素を作らないグループ化）。
+  // attributes={1} は太字、{2} は薄字（dim）を表す OpenTUI のテキスト属性ビット【推測】。
   const body = (
     <>
       {full && (

@@ -31,8 +31,8 @@
  * `invocation.getConfirmationDetails()` を呼んだ後でしか得られないため。
  * 【補足】このファイルの役割: 上記 L3→L4 の評価（evaluatePermissionFlow）と、L5 判定用の小さな
  * 述語関数（needsConfirmation / isPlanModeBlocked / isAutoEditApproved 等）を提供する。
- * 主な呼び出し元: ./coreToolScheduler.ts、packages/cli/src/acp-integration/session/Session.ts、
- * tools/web-fetch.ts、tools/exit-worktree.ts。
+ * 主な呼び出し元: ./coreToolScheduler.ts、packages/cli/src/acp-integration/session/Session.ts
+ * （tools/web-fetch.ts・tools/exit-worktree.ts はコメントでこのフローの挙動に言及している）。
  */
 
 import type { AnyToolInvocation } from '../tools/tools.js';
@@ -69,16 +69,6 @@ export interface PermissionFlowResult {
 /**
  * Execute the L3→L4 permission flow.
  *
- * @param config - The CLI config
- * @param invocation - The tool invocation
- * @param toolName - Name of the tool being called
- * @param toolParams - Parameters passed to the tool
- * @returns The permission decision and related metadata.
- *   `finalPermission` can be 'allow', 'deny', 'ask', or 'default'.
- *   The 'default' state is produced when the tool's default permission
- *   returns something other than the standard values (e.g. an edge case
- *   in the tool's getDefaultPermission implementation).
- *
  * 日本語
  * L3→L4 の権限フローを実行する。
  * （@param config: CLI の設定 / invocation: ツール呼び出し / toolName: 呼び出すツール名 /
@@ -91,6 +81,16 @@ export interface PermissionFlowResult {
  * 2. L4: 権限チェック用コンテキストを作り、PermissionManager のルールで上書き評価
  * 3. ツールが requiresUserInteraction（例: ユーザーへの質問）なら、deny 以外を強制的に 'ask' にする
  * 4. deny の場合は、モデルに返す拒否理由メッセージを組み立てる
+ *
+ * @param config - The CLI config
+ * @param invocation - The tool invocation
+ * @param toolName - Name of the tool being called
+ * @param toolParams - Parameters passed to the tool
+ * @returns The permission decision and related metadata.
+ *   `finalPermission` can be 'allow', 'deny', 'ask', or 'default'.
+ *   The 'default' state is produced when the tool's default permission
+ *   returns something other than the standard values (e.g. an edge case
+ *   in the tool's getDefaultPermission implementation).
  */
 export async function evaluatePermissionFlow(
   config: Config,

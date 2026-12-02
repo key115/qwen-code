@@ -4,6 +4,15 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: hosted-harness でアイドル状態のセッションを「停止（suspension）」して
+// メモリ上の常駐（resident）から外す処理と、ドレイン時のアイドル所有権解放（releaseIdleOwner）を実装する。
+// 汎用の状態機械（gate: 'open' | 'closing' | 'blocked'、タイマー、リトライ）は
+// ../hosted-session-suspension.ts にあり、ここではそれに渡す「適格性判定（eligibility）」
+// 「同期的な closing マーク」「後始末（teardown）の各手順」を HostedSession 向けに供給する。
+// 主な呼び出し元: ../hosted-harness-session.ts の registerHostedHarnessSessionRoutes() が
+// createHostedSessionSuspension() を呼び、戻り値（armFor / noteActivity / dropSuspension /
+// releaseIdleOwner / suspensions）を session-open.ts などのルートへ配る。
+// 設計文書: docs/design/2026-11-16-managed-stateless-harness.md（§4.x の参照はこの文書の節番号）。
 import { randomUUID } from 'node:crypto';
 import type { HostedHarnessReleaseReceipt } from '@qwen-code/qwen-code-core/managed-runtime/hosted-harness-release.js';
 import type { ManagedSessionWakeStamp } from '@qwen-code/qwen-code-core/managed-runtime/managed-session-storage.js';
@@ -72,6 +81,12 @@ import {
   wakeDispatchOwnsInput,
 } from './wake-recovery.js';
 
+// 【補足】セッションが保持している「後始末が必要なリソース」の数を数える。
+// フック・MCP・未解放ゲート・出力公開者（publisher）・保持中 Runtime・リース・モニターループ・
+// 未完了の子実行/モニター実行（child_run / monitor_run）をそれぞれ 1 として合計する。
+// `Number(Boolean(x))` は「x があれば 1、無ければ 0」に変換する慣用句。
+// 呼び出し元: releaseIdleOwner()（0 でなければ解放しない）と ../hosted-harness-session.ts の
+// インスタンス負荷報告（heldResources の合計）。
 export const heldResources = (session: HostedSession): number =>
   Number(Boolean(session.hooks)) +
   Number(Boolean(session.mcp)) +
@@ -94,10 +109,21 @@ export const heldResources = (session: HostedSession): number =>
     0,
   );
 
+// 【補足】createHostedSessionSuspension() の戻り値の型。`ReturnType<typeof f>` で関数の戻り値型を
+// 推論から取り出しており、別途インターフェースを書かずに済ませている（Java には無い書き方）。
 export type HostedSessionSuspension = ReturnType<
   typeof createHostedSessionSuspension
 >;
 
+// 【補足】アイドル停止の仕組み一式を生成するファクトリ。引数はオブジェクトの分割代入
+// （destructuring）で受け取る（Java の名前付き引数の代わりのような書き方）。
+//   - sessions / openings / released: ../hosted-harness-session.ts が持つ共有状態
+//   - instance: プール管理インスタンス（ドレイン判定 accepting などに使う。単独運用なら undefined）
+//   - options: 停止間隔・リトライ設定、brokerOptions: Runtime を管理する Broker への接続情報
+//   - suspensionStats: 統計カウンタ（ここで加算する）
+//   - releaseLeaseNow: runtime-ownership.ts が提供する Runtime リースの即時解放関数
+// 戻り値: suspensions（ゲートのレジストリ）、releaseIdleOwner、dropSuspension、armFor、noteActivity。
+// クラスではなくクロージャ（内部関数が外側の変数を捕捉する）で状態を隠蔽している。
 export function createHostedSessionSuspension({
   sessions,
   openings,
@@ -123,10 +149,22 @@ export function createHostedSessionSuspension({
   // Idle-suspension gates, keyed by Session id beside the residents: an
   // uncertain teardown keeps refusing loads after its resident is gone,
   // so the gate cannot live on the resident object alone.
+  //
+  // 日本語
+  // アイドル停止のゲート。常駐セッションとは別に Session ID をキーとして保持する。
+  // 後始末の結果が不確定な場合、常駐セッションが消えた後もゲートはロードを拒否し続けるため、
+  // ゲートを常駐オブジェクトだけに持たせることはできない。
   const suspensions = new Map<string, SessionSuspension>();
   // The idle period is a candidate constant, not a configuration: only a
   // shorter test value is accepted, so the variable can never disable
   // suspension (like the load reply fault injection in session-open.ts).
+  //
+  // 日本語
+  // アイドル期間は設定値ではなく定数の候補である。テスト用に「より短い」値だけを受け付けるので、
+  // この変数で停止機能を無効化することは決してできない（session-open.ts のロード応答の障害注入と同様）。
+  // 【補足】優先順位: 環境変数 QWEN_E2E_IDLE_SUSPEND_MS → options.idleSuspendMs →
+  // 既定値 HOSTED_IDLE_SUSPEND_MS（10 分）。いずれも 0 より大きく既定値未満のときだけ採用する。
+  // `(() => { ... })()` は即時実行関数（IIFE）で、複数分岐の結果を const に代入するために使う。
   const idleSuspendMs = (() => {
     const testValue = Number(process.env['QWEN_E2E_IDLE_SUSPEND_MS']);
     if (
@@ -143,8 +181,21 @@ export function createHostedSessionSuspension({
       : HOSTED_IDLE_SUSPEND_MS;
   })();
 
+  // 【補足】停止（park）拒否理由を統計に数えた登録（registration）を記録する。WeakSet は
+  // キーへの弱参照を持つ集合で、登録オブジェクトが不要になれば GC で自動的に消える（メモリリーク防止）。
   const countedParkRefusals = new WeakSet<HostedActionParkRegistration>();
 
+  // 【補足】インスタンスがドレイン中（新規受付停止）のとき、アイドルなセッションの所有権を
+  // 制御プレーンへ返却（release）し、領収書（receipt）を返す。
+  // 呼び出し元: ../hosted-harness-session.ts の所有権解放ルートと、ドレインループ startOwnershipDrain。
+  // 戻り値 undefined は「今は解放できない（忙しい・条件外）」を意味し、例外は「結果不確定で調停が必要」。
+  // 処理の流れ:
+  //   1. 配置情報が無い / インスタンスが無い / まだ受付中なら何もしない
+  //   2. 停止ゲートが open 以外（停止処理中など）なら拒否
+  //   3. 初回なら、実行中ターン・ブロック・保持リソース・未処理入力などが一切無いことを確認して
+  //      ownershipRelease を設定（以後の再呼び出しはこの operationId で同じ処理を再試行する）
+  //   4. 未処理入力が無いことを確認 → 所有権を静止（quiesce）→ 解放用のコミット証明を準備 → 解放
+  //   5. ストリームやローカルストアを止め、sessions から除去し、receipt を released に記録
   async function releaseIdleOwner(
     sessionId: string,
     session: HostedSession,
@@ -153,6 +204,11 @@ export function createHostedSessionSuspension({
     if (!session.placement || !instance || instance.accepting) return undefined;
     // Drain and suspension mark in synchronous sections; whichever marks
     // first wins, the other refuses.
+    //
+    // 日本語
+    // ドレインと停止は、どちらも同期区間でマークを付ける。先にマークした方が勝ち、もう一方は拒否する。
+    // 【補足】JS はシングルスレッドのイベントループなので、await を挟まない同期区間は
+    // 他の処理に割り込まれない。これがロックの代わりになっている。
     const gated = suspensions.get(sessionId);
     if (gated && gated.gate !== 'open') return undefined;
     if (!session.ownershipRelease) {
@@ -180,6 +236,8 @@ export function createHostedSessionSuspension({
     }
     const release = session.ownershipRelease;
     try {
+      // 【補足】`??=` は「左辺が null/undefined のときだけ代入」。進行中の解放 Promise があれば
+      // それを共有し、同じ解放処理を二重に走らせない。
       release.result ??= (async () => {
         if (!release.proof) {
           const projected = await session.managed.sink.project();
@@ -212,8 +270,14 @@ export function createHostedSessionSuspension({
       await session.stores!.stopLocal();
       // Drop the client-files registration wherever the Session is dropped, so
       // a releasing instance does not leave a live relay client behind.
+      //
+      // 日本語
+      // Session を破棄する箇所では必ずクライアントファイル（client-files）の登録も破棄する。
+      // そうしないと、解放中のインスタンスが生きた中継クライアントを残してしまう。
       await session.clientFiles?.close();
       session.clientFiles = undefined;
+      // 【補足】冪等な再送に同じ receipt を返せるよう記録する。256 件を超えたら最も古いものを捨てる
+      // （Map は挿入順を保つので keys().next() が最古のキー）。`!` は非 null アサーション。
       released.set(sessionId, { clientId: session.clientId, receipt });
       if (released.size > 256) released.delete(released.keys().next().value!);
       sessions.delete(sessionId);
@@ -226,6 +290,8 @@ export function createHostedSessionSuspension({
         dropSuspension(sessionId);
       return receipt;
     } catch (cause) {
+      // 【補足】失敗した Promise をキャッシュしたままにしないよう消し、次回の呼び出しで再試行できるようにする。
+      // ownershipRelease 自体（operationId と proof）は残すので、再試行は同じ操作として扱われる。
       release.result = undefined;
       writeStderrLineSafe(
         `qwen serve: Hosted ownership release requires reconciliation: ${String(cause)}`,
@@ -238,7 +304,13 @@ export function createHostedSessionSuspension({
   // (docs/design/2026-11-16-managed-stateless-harness.md). The state
   // machine lives in hosted-session-suspension.ts; this block supplies
   // eligibility, the synchronous mark, and the non-terminal teardown.
+  //
+  // 日本語
+  // アイドル停止。ステートレスな Hosted Harness 設計（docs/design/2026-11-16-managed-stateless-harness.md）の
+  // フェーズ 1。状態機械は hosted-session-suspension.ts にあり、このブロックは適格性判定、
+  // 同期的なマーク付け、非終端（セッションを削除しない）の後始末を供給する。
 
+  // 【補足】Session ID に対応するゲートを取得し、無ければ新規作成して登録する（get-or-create）。
   const suspensionFor = (sessionId: string): SessionSuspension => {
     let suspension = suspensions.get(sessionId);
     if (!suspension) {
@@ -250,12 +322,20 @@ export function createHostedSessionSuspension({
 
   // Dropping an entry must disarm its timer too: the callback outlives the
   // map entry, and a leaked timer keeps firing for a Session nobody holds.
+  //
+  // 日本語
+  // エントリを破棄するときはタイマーも解除しなければならない。コールバックは Map のエントリより
+  // 長生きするため、漏れたタイマーは誰も保持していない Session に対して発火し続けてしまう。
   const dropSuspension = (sessionId: string): void => {
     const entry = suspensions.get(sessionId);
     if (entry) disarmIdleSuspension(entry);
     suspensions.delete(sessionId);
   };
 
+  // 【補足】常駐セッションのアイドルタイマーを（再）設定する。idleSuspendMs 経過すると
+  // attemptSuspend() を起動する。session-open.ts でセッションを常駐させた後や、
+  // 停止試行が取り消された（reverted）後の rearm から呼ばれる。
+  // suspension.rearm に再設定用の関数を保存しておき、noteActivity() からも呼べるようにしている。
   const armFor = (sessionId: string): void => {
     const session = sessions.get(sessionId);
     if (!session) return;
@@ -265,7 +345,14 @@ export function createHostedSessionSuspension({
       // Tie the fire to the entry that armed it. A dropped entry's timer stays
       // armed, and attemptSuspend re-resolves both actors by id: without this
       // guard an orphaned timer suspends the resident a later reload built.
+      //
+      // 日本語
+      // 発火を、それを設定したエントリに結び付ける。破棄されたエントリのタイマーは設定されたまま残り、
+      // attemptSuspend は両者（常駐セッションとゲート）を ID で引き直す。このガードが無いと、
+      // 孤児になったタイマーが、後の再ロードで作られた別の常駐セッションを停止してしまう。
       if (suspensions.get(sessionId) !== suspension) return;
+      // 【補足】`void promise.catch(...)` は「結果を待たない（fire-and-forget）が、未処理の
+      // 拒否（unhandled rejection）にはしない」ための書き方。タイマーのコールバックは async にできないため。
       void attemptSuspend(sessionId).catch((cause) => {
         writeStderrLineSafe(
           `qwen serve: Hosted Session ${sessionId} suspension attempt failed: ${sanitizeDaemonLogLine(String(cause))}`,
@@ -277,6 +364,8 @@ export function createHostedSessionSuspension({
     suspension.rearm();
   };
 
+  // 【補足】セッションへのアクセス（ルート呼び出しなど）があったことを記録し、アイドルタイマーを
+  // リセットする。ゲートが open 以外（停止処理中など）なら何もしない。
   const noteActivity = (sessionId: string): void => {
     const suspension = suspensions.get(sessionId);
     if (!suspension || suspension.gate !== 'open') return;
@@ -284,18 +373,31 @@ export function createHostedSessionSuspension({
     suspension.rearm?.();
   };
 
+  // 【補足】「アクション停止（action park）」の候補。ツール承認待ちなどで待機中のターンを、
+  // 常駐させたままにせず、状態を保存してセッションごと停止できる場合の情報をまとめたもの。
+  //   - registration: 待機中アクションの登録情報、promptId: 待機中ターンの ID
+  //   - wakeAt: 起床予定時刻（承認期限とターン締め切りの早い方）
+  //   - approvalRevision: 承認設定のリビジョン（ライブポーリング時のみ）
+  //   - cleanupExempt: このターン以外に後始末の負債が無く、後始末チェックを免除できるか
+  // `interface` を関数内に宣言できるのは TS の特徴（型はコンパイル時のみ存在）。
   interface ActionParkCandidate {
     readonly registration: HostedActionParkRegistration;
     readonly promptId: string;
     readonly wakeAt: number;
     readonly approvalRevision?: number;
     readonly cleanupExempt: boolean;
-    /** A wake-started Turn: the wake scan, not a Turn row, resumes it. */
+    /** A wake-started Turn: the wake scan, not a Turn row, resumes it. （起床（wake）で開始したターン。ターン行ではなく起床スキャンがこれを再開する。） */
     readonly wakeOwned: boolean;
   }
 
   // Undefined means no Turn is waiting; a refusal names why a waiting Turn
   // cannot park, in the order the terms are checked.
+  //
+  // 日本語
+  // undefined は待機中のターンが無いことを意味する。拒否（refusal）の場合は、待機中のターンを
+  // 停止（park）できない理由を、条件を確認した順に名前（文字列）で返す。
+  // 【補足】戻り値は「候補オブジェクト | 拒否理由の文字列 | undefined」のユニオン型。
+  // 呼び出し側は `typeof candidate === 'string'` で拒否かどうかを判別する（型ガード）。
   const actionParkCandidate = async (
     session: HostedSession,
   ): Promise<ActionParkCandidate | HostedActionParkRefusal | undefined> => {
@@ -322,6 +424,10 @@ export function createHostedSessionSuspension({
     if (!accepted) return 'input_missing';
     // A wake-started Turn parks only where the pump resumes its wait, and
     // only on a control plane that accepts its wake-claiming certificate.
+    //
+    // 日本語
+    // 起床で開始したターンは、ポンプ（wake pump）がその待機を再開できる場合に限り、かつ
+    // 起床を要求する証明書（wake-claiming certificate）を受け付けるコントロールプレーン上でのみ停止できる。
     const wakeOwned = isWakeOwnedInput(accepted);
     if (
       wakeOwned &&
@@ -332,6 +438,12 @@ export function createHostedSessionSuspension({
     // The pump owns wake inputs, so the unsettled set never holds a wake
     // Turn's own: it must hold nothing else. A second wake input still
     // refuses at the gate, which reads every pending input.
+    //
+    // 日本語
+    // 起床入力はポンプが所有するので、未決着の集合に起床ターン自身の入力が入ることはない。
+    // したがって（起床ターンの場合）未決着集合は空でなければならない。2 つ目の起床入力があっても、
+    // すべての保留入力を読むゲート側で拒否される。
+    // 【補足】通常ターンの場合は「未決着入力がちょうど 1 件で、それが待機中ターン自身」であることを要求する。
     const unsettled = unsettledInputs(session);
     if (
       wakeOwned
@@ -356,8 +468,13 @@ export function createHostedSessionSuspension({
     if (shape) return shape;
     // A drained MCP owner comes back under a new connection, so its tool
     // names would no longer match the saved batch.
+    //
+    // 日本語
+    // ドレインされた MCP の所有者は新しい接続で戻ってくるため、そのツール名が保存済みのバッチと
+    // 一致しなくなる可能性がある。
     if (session.mcp && !session.mcp.parkable()) return 'mcp_not_parkable';
     // The pump resumes only a native wait.
+    // ポンプが再開できるのはネイティブな（ツール承認の）待機だけ。
     if (commandStep && wakeOwned) return 'wake_owned';
     if (
       (await hostedOriginalPromptText(
@@ -366,6 +483,8 @@ export function createHostedSessionSuspension({
       )) === undefined
     )
       return 'original_prompt_missing';
+    // 【補足】承認をライブポーリングで待っている場合は、現在の承認設定で本当に「確認が必要（asks）」かを
+    // 確かめる。設定が変わって自動許可になっているなら停止せず、そのまま進めさせる。
     let approvalRevision: number | undefined;
     if (registration.livePoll) {
       const settings = registration.settings;
@@ -406,6 +525,14 @@ export function createHostedSessionSuspension({
   // teardown targets the next load re-acquires, not residency pins; the
   // runtime lease is released by teardown step 3. Instance-wide terms are
   // not per-Session eligibility.
+  //
+  // 日本語
+  // 実行中の作業だけを判定する。永続的な所有者（hooks、mcp、publisher）は次のロードで再取得される
+  // 後始末対象であって、常駐を固定する理由ではない。Runtime のリースは後始末の手順 3 で解放される。
+  // インスタンス全体に関わる条件は、Session ごとの適格性判定には含めない。
+  // 【補足】true を返すと「まだ作業中なので停止できない」。引数:
+  //   - backgroundCertified: バックグラウンド作業があっても停止してよいと証明済みか（§4.8）
+  //   - actionPark: アクション停止の候補（あれば実行中ターンや未決着入力・ストリームを許容する）
   const suspensionLiveWork = (
     session: HostedSession,
     backgroundCertified = false,
@@ -423,6 +550,12 @@ export function createHostedSessionSuspension({
     // and the owner close in teardown step 3 refuses while it does. Without
     // these terms every idle period would spend its retries and hand the
     // Session a blocked gate for a known-pending operation.
+    //
+    // 日本語
+    // 進行中フラグだけでなく、永続レコードも確認する。ディスパッチのポーリングが諦めた操作は、
+    // ルートが mcpBusy を解除した後も保留のまま残り、その間は後始末手順 3 の所有者 close が拒否する。
+    // これらの条件が無いと、アイドル期間のたびにリトライを使い果たし、保留中と分かっている操作の
+    // せいで Session のゲートを blocked にしてしまう。
     (session.mcp?.hasPendingOperations() ?? false) ||
     (session.mcp?.hasUnsettledConfigurations ?? false) ||
     (session.hooks?.hasPendingOperations ?? false) ||
@@ -438,11 +571,21 @@ export function createHostedSessionSuspension({
     // Liveness, not object presence: unregister() drops the client and
     // registration but leaves the object on the Session, so testing the field
     // would make the Session permanently un-suspendable after one panel use.
+    //
+    // 日本語
+    // オブジェクトの有無ではなく生存状態（liveness）を見る。unregister() はクライアントと登録を
+    // 破棄するがオブジェクト自体は Session に残すので、フィールドの有無で判定すると、
+    // パネルを一度使っただけで Session が永久に停止不能になってしまう。
     session.clientFiles?.active === true ||
     // An open Harness event stream is a reader this teardown would cut. The
     // design's predicate names it beside the Turn's own stream.
+    //
+    // 日本語
+    // 開いている Harness のイベントストリームは、この後始末が切断してしまう読み手である。
+    // 設計上の判定条件でも、ターン自身のストリームと並んでこれが挙げられている。
     (!actionPark && session.streams.size > 0) ||
     // The background terms a certified suspension exempts (§4.8).
+    // 証明済みの停止（certified suspension）であれば免除されるバックグラウンド関連の条件（§4.8）。
     (!backgroundCertified &&
       ((actionPark?.cleanupExempt
         ? false
@@ -460,10 +603,16 @@ export function createHostedSessionSuspension({
                 !['settled', 'failed', 'cancelled'].includes(entry.run.state),
             ),
         ))) ||
+    // 【補足】公開シェル系プロファイルで MCP を使っていて、ライフサイクルプロトコルが v2 未満のときは
+    // 停止に対応していないとみなし、常に「作業中」扱いにする。
     (session.mcp !== undefined &&
       isHostedWorkspacePublicShellProfile(session.toolProfile) &&
       session.lifecycleProtocolVersion !== 2);
 
+  // 【補足】モニター通知（promptId が `<monitorId>:notify:...` 形式）による起床ターンで、
+  // そのモニター実行がすでに決着（settled）している場合、モニターが保持していた
+  // Runtime Session を Broker 上で解放し、heldRuntimeTurns から取り除く。
+  // 解放済み（releaseIsSatisfied）と判定できないエラーは無視して次へ進む（保持は残る）。
   const releaseSettledMonitorHold = async (
     session: HostedSession,
     broker: HostedWorkspaceBrokerOptions,
@@ -504,6 +653,16 @@ export function createHostedSessionSuspension({
     }
   };
 
+  // 【補足】アイドルタイマー発火時に 1 回の停止試行を行う中核処理。
+  // ../hosted-session-suspension.ts の runSuspensionAttempt() に以下のコールバックを渡す:
+  //   1. pendingInputs: 保留入力があるか（＝停止不可か）を判定。アクション停止候補もここで算出
+  //   2. markClosing: 同期的に作業中でないことを再確認し、ゲートを closing にする
+  //   3. liveWork: 受理済み作業の完了待ち後の再確認
+  //   4. beforeTeardown: 不可逆境界の直前。アクション停止なら待機中登録を凍結（freeze）
+  //   5. teardown: 起床停止 → 所有者 close → リース解放 → 公開者 close → 封印（seal）→
+  //      配置解放 → ローカル停止、の順に実行（失敗時は done フラグで済んだ手順を飛ばして再試行）
+  //   6. removeResident / rearm: 常駐の除去、または取り消し時のタイマー再設定
+  // 結果 'suspended' / 'reverted' / 'blocked' に応じて統計とログを更新する。
   const attemptSuspend = async (sessionId: string): Promise<void> => {
     const session = sessions.get(sessionId);
     const suspension = suspensions.get(sessionId);
@@ -514,6 +673,10 @@ export function createHostedSessionSuspension({
     let lastTeardownError: unknown;
     // Capped retries resume at the failed step: only precise retries of
     // the same operations are allowed past the irreversible boundary.
+    //
+    // 日本語
+    // 回数上限付きのリトライは失敗した手順から再開する。不可逆境界を越えた後は、
+    // 同じ操作を正確に再試行することだけが許される。
     const done = {
       wake: false,
       owners: false,
@@ -526,6 +689,13 @@ export function createHostedSessionSuspension({
     // The background certificate is re-derived on every eligibility pass,
     // so an exemption the teardown relies on is never older than the last
     // check before the irreversible boundary (§4.8).
+    //
+    // 日本語
+    // バックグラウンド証明書は適格性判定のたびに導き直される。したがって後始末が頼る免除は、
+    // 不可逆境界の直前の最後のチェックより古くなることはない（§4.8）。
+    // 【補足】証明書とは「バックグラウンド作業（モニター・子実行など）は Runtime 側で観測・継続でき、
+    // セッションを停止しても失われない」という確認結果。戻り値 true は「前回は証明されていたのに
+    // 今回は失われた」ことを示し、その場合は停止を取り消す。
     let backgroundCertified = false;
     const refreshBackgroundCertificate = async (): Promise<boolean> => {
       const previous = backgroundCertified;
@@ -534,6 +704,8 @@ export function createHostedSessionSuspension({
         // The seal only stamps the background hold under wake dispatch; a
         // certificate without it would suspend a Session into a seal its
         // recovery cannot read.
+        // 封印（seal）がバックグラウンド保持を刻印するのは起床ディスパッチ（wake dispatch）下のみ。
+        // それ無しの証明書では、リカバリーが読めない封印の状態で Session を停止してしまう。
         session.stores?.supportsWakeDispatch?.() === true &&
         (await backgroundSuspensionCertificate(
           session.managed,
@@ -565,6 +737,8 @@ export function createHostedSessionSuspension({
             actionPark = undefined;
           } else actionPark = candidate;
         } else if (actionPark) {
+          // 【補足】2 回目（closing マーク後）は、候補が同じ登録のまま有効かを確認し直す。
+          // 変わっていたら停止できない（true を返す）。
           const current = await actionParkCandidate(session);
           if (
             typeof current === 'string' ||
@@ -592,6 +766,10 @@ export function createHostedSessionSuspension({
           // A Monitor may exit after emitting this wake. Its terminal no longer
           // certifies a background hold, but the originating Runtime still needs
           // a confirmed release before the wake's approval can park.
+          //
+          // 日本語
+          // Monitor はこの起床を発行した後に終了することがある。その終了はもはやバックグラウンド保持を
+          // 証明しないが、起床の承認を停止（park）する前に、発生元の Runtime の解放を確認する必要がある。
           if (
             !marked &&
             !blocked &&
@@ -603,6 +781,8 @@ export function createHostedSessionSuspension({
           if (!marked && blocked) suspensionStats.eligibilityFailures += 1;
           return blocked;
         }
+        // 【補足】アクション停止でない通常の場合: 保留入力があっても、それがすべて起床ディスパッチ
+        // （制御プレーン側が後で起床させてくれる入力）の所有であれば停止してよい。
         let blocked = pending.length > 0;
         if (blocked && session.stores?.supportsWakeDispatch?.()) {
           const projected = await session.managed.sink.project();
@@ -616,6 +796,8 @@ export function createHostedSessionSuspension({
           suspensionStats.eligibilityFailures += 1;
         return blocked || certificateLost;
       },
+      // 【補足】同期的な最終確認とゲートの closing 化。作業中・試行開始後のアクティビティ・
+      // 所有権解放中・ライフサイクル操作中・ドレイン中のいずれかなら false（停止しない）。
       markClosing: (attemptStart) => {
         if (
           suspensionLiveWork(session, backgroundCertified, actionPark) ||
@@ -632,6 +814,9 @@ export function createHostedSessionSuspension({
         marked = true;
         // The wake pump reads mcpClosing through wakeBusy(), so internal
         // wake work obeys the same gate as the routes.
+        //
+        // 日本語
+        // 起床ポンプは wakeBusy() 経由で mcpClosing を読むので、内部の起床処理もルートと同じゲートに従う。
         session.mcpClosing = true;
         return true;
       },
@@ -642,6 +827,10 @@ export function createHostedSessionSuspension({
         if (!park) return true;
         // A poll or resolution in flight refuses the freeze; the attempt
         // reverts and the next idle period tries again.
+        //
+        // 日本語
+        // ポーリングや解決（承認の応答処理）が進行中なら凍結（freeze）は拒否される。その場合この試行は
+        // 取り消され、次のアイドル期間に再試行する。
         if (
           hostedActionParkRegistration(session.managed) !== park.registration ||
           !park.registration.freeze()
@@ -651,17 +840,23 @@ export function createHostedSessionSuspension({
         session.deadlineTimer = undefined;
         return true;
       },
+      // 【補足】不可逆な後始末。例外を投げると runSuspensionAttempt がバックオフ付きで再試行し、
+      // 上限に達すると 'blocked' になる。各手順は done フラグで完了済みを記録し、再試行時に飛ばす。
       teardown: async () => {
         try {
+          // 【補足】手順: 起床スケジューラを止める
           if (!done.wake) {
             session.monitorWake?.close();
             done.wake = true;
           }
+          // 【補足】手順: フックと MCP の所有者を非終端（再ロードで再取得できる形）で閉じる
           if (!done.owners) {
             await session.hooks?.close({ terminal: false });
             await session.mcp?.suspend();
             done.owners = true;
           }
+          // 【補足】手順: Runtime リースを解放し、Broker 上の後始末負債（cleanup debt）を清算する。
+          // releaseLeaseNow が true を返す＝解放が証明できなかった、なので例外にして再試行させる。
           if (!done.lease) {
             if (
               await releaseLeaseNow(

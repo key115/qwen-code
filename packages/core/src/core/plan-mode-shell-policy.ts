@@ -61,7 +61,9 @@ type ApplicablePlanModeShellDecision = {
   noApprovalMessage: typeof NO_APPROVAL_MESSAGE;
 };
 
-/** @internal （内部用 API。ポリシー評価の結果。対象外なら 'not-applicable'、対象なら分類とスナップショットを持つ） */
+// 【補足】ポリシー評価の結果（@internal = 内部用 API）。対象外なら 'not-applicable'、対象なら分類と
+// スナップショットを持つ。
+/** @internal */
 export type PlanModeShellDecision =
   | { classification: 'not-applicable' }
   | ApplicablePlanModeShellDecision;
@@ -136,10 +138,11 @@ function effectiveWorkingDirectory(
     : config.getTargetDir();
 }
 
-/** @internal （内部用 API。plan モード中のシェル/monitor 呼び出しを分類し、スナップショットを作る） */
-// 【補足】シェル/monitor 以外のツール、または plan モード以外なら 'not-applicable'。monitor は
+// 【補足】内部用 API（@internal）。plan モード中のシェル/monitor 呼び出しを分類し、スナップショットを作る。
+// シェル/monitor 以外のツール、または plan モード以外なら 'not-applicable'。monitor は
 // 監視用ラッパーを外した実コマンド（safetyCommand）で分類する。分類中に中断されたら例外を再送出し、
 // 分類器自体の失敗は安全側に倒して 'unknown'（＝ユーザー承認が必要）とする。
+/** @internal */
 export async function evaluatePlanModeShellPolicy(input: {
   config: Config;
   toolName: string;
@@ -213,11 +216,12 @@ export async function evaluatePlanModeShellPolicy(input: {
   };
 }
 
-/** @internal （内部用 API。現在の状態がスナップショットと一致するかを検証し、不一致ならエラーメッセージを返す） */
-// 【補足】戻り値が undefined なら有効、文字列なら STALE_APPROVAL_MESSAGE（無効）。検証内容:
+// 【補足】内部用 API（@internal）。現在の状態がスナップショットと一致するかを検証し、不一致ならエラー
+// メッセージを返す。戻り値が undefined なら有効、文字列なら STALE_APPROVAL_MESSAGE（無効）。検証内容:
 // plan モードのままか / モードの版番号が同じか / 作業ディレクトリ・引数が深い比較で同一か /
 // PermissionManager が今は deny を返さないか。権限評価は非同期なので、その後にもう一度
 // matchesSnapshot() で再確認している（await 中の状態変化への対策）。
+/** @internal */
 export async function validatePlanModeShellContext(input: {
   config: Config;
   decision: PlanModeShellDecision;
@@ -269,10 +273,11 @@ export async function validatePlanModeShellContext(input: {
   return matchesSnapshot() ? undefined : STALE_APPROVAL_MESSAGE;
 }
 
-/** @internal （内部用 API。確認ダイアログの内容を plan モード向けに加工する） */
-// 【補足】分類が unknown 以外なら「常に許可」を隠すだけ。unknown の場合、exec 型には警告を追加し、
-// edit 型（ファイル書き込みを伴うもの）には変更・IDE 差分表示も無効にして正確なコマンドを警告に示す。
-// 質問型や想定外の型では承認手段が無いため、noApprovalMessage で例外を投げて実行しない。
+// 【補足】内部用 API（@internal）。確認ダイアログの内容を plan モード向けに加工する。
+// 確認の型が ask_user_question なら分類に関係なく noApprovalMessage で例外を投げる。分類が unknown 以外なら
+// 「常に許可」を隠すだけ。unknown の場合、exec 型には警告を追加し、edit 型には変更（modify）と IDE 差分表示も
+// 無効にして正確なシェルコマンドを警告に示す。それ以外の型では承認手段が無いため例外を投げて実行しない。
+/** @internal */
 export function decoratePlanModeShellConfirmation(
   decision: PlanModeShellDecision,
   confirmation: ToolCallConfirmationDetails,
@@ -312,10 +317,11 @@ export function decoratePlanModeShellConfirmation(
   throw new Error(decision.noApprovalMessage);
 }
 
-/** @internal （内部用 API。ユーザーの承認結果を検証し、無効なら Cancel に差し替える） */
-// 【補足】Cancel はそのまま通す。それ以外は、(1) 状態がスナップショットと一致する、(2) 結果が
+// 【補足】内部用 API（@internal）。ユーザーの承認結果を検証し、無効なら Cancel に差し替える。
+// Cancel はそのまま通す。それ以外は、(1) 状態がスナップショットと一致する、(2) 結果が
 // ProceedOnce（今回だけ許可）である、(3) 承認時に内容（newContent / updatedInput）が書き換えられて
 // いない、のすべてを満たす場合のみ ProceedOnce を返す。「常に許可」系は plan モードでは受け付けない。
+/** @internal */
 export async function validatePlanModeShellApproval(input: {
   config: Config;
   decision: PlanModeShellDecision;

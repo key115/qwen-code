@@ -9,11 +9,12 @@
 // （advisor モデル）に独立した助言を求めるためのツール。引数は取らず、現在の会話履歴・システム指示・
 // ツール宣言を JSON にまとめて advisor モデルに送り、返ってきた助言テキストをツール結果として返す。
 // - 登録: packages/core/src/config/config.ts の syncAdvisorToolRegistration() が、advisor モデルが
-//   設定されていて bare/safe モードでない場合に、動的 import で new AdvisorTool(this) を遅延登録する。
+//   設定されていて bare/safe モードでなく、無効化ツールにも含まれない場合に、registerLazyTool() で
+//   動的 import による new AdvisorTool(this) のファクトリーを登録し、直後に ensureTool() で実体化する。
 // - advisor への問い合わせ: packages/core/src/agents/forkedAgent.ts の runForkedAgent()（キャッシュ経路、
 //   ツールなしの 1 ターン問い合わせ）を使う。
 // - 表示: 戻り値の returnDisplay（type: 'advisor_advice'）は packages/core/src/tools/tools.ts で型定義され、
-//   CLI 側で専用表示される。
+//   CLI 側（packages/cli/src/ui/components/messages/AdvisorMessage.tsx など）で専用表示される。
 
 import type { Content, Part } from '@google/genai';
 import { runForkedAgent } from '../agents/forkedAgent.js';
@@ -279,7 +280,7 @@ class AdvisorToolInvocation extends BaseToolInvocation<
 }
 
 // 【補足】advisor ツールの宣言（ツールレジストリに登録される本体）。BaseDeclarativeTool に渡す
-// コンストラクタ引数は順に: 名前、表示名、説明、種別（Kind.Think = 思考補助系で副作用なし）、
+// コンストラクタ引数は順に: 名前、表示名、説明、種別（Kind.Think = 思考補助系。MUTATOR_KINDS には含まれない）、
 // パラメータスキーマ、isOutputMarkdown=true、canUpdateOutput=false、shouldDefer=true
 // （初期の関数宣言リストに載せず、ToolSearch で発見して tool_call 経由で呼ぶ遅延ツール）、
 // alwaysLoad=false、searchHint（ToolSearch のキーワード一致用語）。

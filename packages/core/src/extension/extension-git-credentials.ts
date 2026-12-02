@@ -16,12 +16,22 @@ import {
   type SecretStorage,
 } from '../mcp/token-storage/types.js';
 
+// 【補足】このファイルの役割: 非公開 Git リポジトリからインストールした拡張機能の認証情報
+// （ユーザー名/パスワードやトークン）を安全に保存・取得・削除する。
+// 認証情報そのものは OS のキーチェーン（keychain）または暗号化ファイルに保存し、拡張機能ディレクトリには
+// 「どのバックエンドのどのキーに保存したか」だけを書いたセレクタ（selector）ファイルを置く 2 段構成。
+// 保存基盤は MCP の OAuth トークン保存と共通（packages/core/src/mcp/token-storage/）。
+// 呼び出し元: packages/core/src/extension/extensionManager.ts（インストール/更新/アンインストール時）、
+// packages/core/src/extension/github.ts（更新時に保存済み認証情報を読む）。
+
+// 【補足】セレクタファイル名、キーチェーン上のサービス名、シークレットのキーの接頭辞（v1 は形式のバージョン）。
 export const EXTENSION_GIT_CREDENTIAL_SELECTOR_FILENAME =
   '.qwen-extension-git-credentials.json';
 
 const GIT_CREDENTIAL_SERVICE_NAME = 'Qwen Code Extension Git Credentials';
 const GIT_CREDENTIAL_KEY_PREFIX = '$qwen:extension-git:v1:';
 
+// 【補足】'stored' は保存して以後の更新でも使う、'one_time' はこのインストール操作でのみ使い保存しない。
 export type ExtensionCredentialPersistence = 'stored' | 'one_time';
 
 export interface GitCredential {
@@ -33,6 +43,8 @@ export interface ExtensionGitCredential extends GitCredential {
   persistence: ExtensionCredentialPersistence;
 }
 
+// 【補足】拡張機能ディレクトリに JSON で保存されるセレクタの中身。秘密そのものは含まない。
+// backend は保存先（'keychain' または 'encrypted_file'）、secretKey は保存時に使ったキー。
 export interface ExtensionGitCredentialSelector {
   version: 1;
   backend: TokenStorageType;
@@ -44,6 +56,8 @@ export interface ResolvedStoredGitCredential {
   selector: ExtensionGitCredentialSelector;
 }
 
+// 【補足】保存を「準備」した状態のハンドル。インストールが成功したら commit()、失敗したら discard() で
+// 保存済みシークレットを削除する（2 段階コミットの簡易版）。
 export interface PreparedStoredGitCredential {
   storageType: TokenStorageType;
   selector: ExtensionGitCredentialSelector;
@@ -51,6 +65,9 @@ export interface PreparedStoredGitCredential {
   discard(): Promise<void>;
 }
 
+// 【補足】保存済み認証情報が読めない（セレクタが無い/壊れている、シークレットが消えている等）ことを表すエラー。
+// 原因の詳細は cause に入れ、メッセージは固定にして秘密やパスを漏らさない【推測】。
+// 呼び出し側は code プロパティでこの種別を判別できる。
 export class ExtensionCredentialUnavailableError extends Error {
   readonly code = 'extension_credential_unavailable';
 
@@ -66,12 +83,19 @@ export class ExtensionCredentialUnavailableError extends Error {
 const selectorPath = (extensionDir: string): string =>
   path.join(extensionDir, EXTENSION_GIT_CREDENTIAL_SELECTOR_FILENAME);
 
+// 【補足】セレクタに記録されたバックエンドに対応するストレージを直接生成する。
+// 保存時は HybridTokenStorage（キーチェーンが使えればそれ、だめなら暗号化ファイル）に任せるが、
+// 読み出し・削除は保存時に実際に使われたバックエンドを確実に使うためにこちらを使う。
 function createSelectedStorage(backend: TokenStorageType): SecretStorage {
   return backend === TokenStorageType.KEYCHAIN
     ? new KeychainTokenStorage(GIT_CREDENTIAL_SERVICE_NAME)
     : new FileTokenStorage(GIT_CREDENTIAL_SERVICE_NAME);
 }
 
+// 【補足】セレクタ JSON を検証する。version が 1、backend が既知の値、secretKey が所定の接頭辞で始まること。
+// 接頭辞チェックにより、改ざんされたセレクタで同じストレージ内の無関係なシークレット
+// （例: MCP の OAuth トークン）を読ませることを防ぐ【推測】。
+// `'version' in value` は in 演算子による型の絞り込み（narrowing）。
 function parseSelector(content: string): ExtensionGitCredentialSelector {
   const value: unknown = JSON.parse(content);
   if (
@@ -92,6 +116,9 @@ function parseSelector(content: string): ExtensionGitCredentialSelector {
   return value as ExtensionGitCredentialSelector;
 }
 
+// 【補足】セレクタファイルを読む。lstat で確認し、通常ファイルでない・シンボリックリンク・4096 バイト超なら拒否
+// （拡張機能ディレクトリの中身は信頼できないので、リンク経由で別ファイルを読ませない）。
+// どんな失敗も ExtensionCredentialUnavailableError に包んで投げる。
 async function readSelector(
   extensionDir: string,
 ): Promise<ExtensionGitCredentialSelector> {
@@ -123,6 +150,8 @@ function parseCredential(content: string): GitCredential {
   return { username: value.username, password: value.password };
 }
 
+// 【補足】拡張機能ディレクトリのセレクタから保存済み認証情報を取り出す（更新時の git 認証に使う）。
+// 呼び出し元: extensionManager.ts、github.ts。失敗時は ExtensionCredentialUnavailableError。
 export async function resolveStoredGitCredential(
   extensionDir: string,
 ): Promise<ResolvedStoredGitCredential> {
@@ -144,6 +173,8 @@ export async function removeGitCredentialSelector(
   await fs.rm(selectorPath(extensionDir), { force: true });
 }
 
+// 【補足】セレクタを原子的に書き込む（一時ファイル→リネーム）。権限は 0o600（所有者のみ読み書き）を強制し、
+// 書き込み先がシンボリックリンクならたどらない（noFollow）。
 export async function writeGitCredentialSelector(
   extensionDir: string,
   selector: ExtensionGitCredentialSelector,
@@ -155,6 +186,12 @@ export async function writeGitCredentialSelector(
   });
 }
 
+// 【補足】新しい認証情報を保存する準備をする（extensionManager.ts のインストール/更新処理から呼ばれる）。
+//   1. ランダム UUID 付きのキーでシークレットを保存（HybridTokenStorage が保存先を自動選択）。
+//   2. 実際に使われたバックエンドとキーをセレクタとして extensionDir に書く。
+//      書き込みに失敗したら保存したシークレットを消して例外を投げ直す（孤立した秘密を残さない）。
+//   3. commit()/discard() を持つハンドルを返す。discard() は commit 前に 1 回だけシークレットを削除する。
+//      セレクタファイル自体は削除しない（ステージングディレクトリごと破棄される想定【推測】）。
 export async function prepareStoredGitCredential(
   extensionDir: string,
   credential: GitCredential,
@@ -190,6 +227,9 @@ export async function prepareStoredGitCredential(
   };
 }
 
+// 【補足】アンインストール等で認証情報を削除するための関数を返す。
+// セレクタは今のうちに読んでおき（ディレクトリ削除前に読む必要がある）、実際のシークレット削除は
+// 返されたクロージャを後で呼んだときに行う。呼び出し元: extensionManager.ts。
 export async function prepareStoredGitCredentialDeletion(
   extensionDir: string,
 ): Promise<() => Promise<void>> {

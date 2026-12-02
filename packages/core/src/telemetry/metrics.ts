@@ -856,7 +856,7 @@ export function recordToolCallMetrics(
     ...baseMetricDefinition.getCommonAttributes(config),
     ...attributes,
     // 【補足】`??`（Null 合体演算子）: status が null/undefined のときだけ右辺を使う。
-    // 旧来の success: boolean からの後方互換として status を補完している。
+    // status（任意項目）が渡されなければ、必須の success: boolean から 'success' / 'error' を補完する。
     status: attributes.status ?? (attributes.success ? 'success' : 'error'),
   };
   toolCallCounter.add(1, metricAttributes);
@@ -904,8 +904,8 @@ export function recordApiResponseMetrics(
   const metricAttributes: Attributes = {
     ...baseMetricDefinition.getCommonAttributes(config),
     model: attributes.model,
-    // 【補足】成功時はステータスコードが無いことが多いので 'ok' を入れ、エラー時（下の recordApiErrorMetrics）は
-    // 'error' を入れる。同じ API_REQUEST_COUNT カウンタを成功/失敗で共有し、status_code 属性で区別する。
+    // 【補足】status_code が無ければ、成功時はここで 'ok'、エラー時（下の recordApiErrorMetrics）は
+    // 'error' で補う。同じ API_REQUEST_COUNT カウンタを成功/失敗で共有し、status_code 属性で区別する。
     status_code: attributes.status_code ?? 'ok',
   };
   apiRequestCounter.add(1, metricAttributes);
@@ -1448,7 +1448,7 @@ export function recordMemoryRecallMetrics(
 
 // 【補足】チャネル（DingTalk・Feishu・MS Teams・メール等の外部メッセージングとの連携）でのメモリ呼び出しを記録する。
 // 他の record*() と異なり config を受け取らず、共通属性（session.id）も付けない。
-// 呼び出し元: packages/cli/src/commands/channel/start.ts、daemon-worker.ts。
+// packages/cli/src/commands/channel/start.ts と daemon-worker.ts が channelMemoryRecallObserver コールバックとして渡す。
 // cache はキャッシュ経路（hit/miss/bypass）、result は結果の分類で、どちらも値の種類が有限（bounded）。
 export function recordChannelMemoryRecallMetrics(observation: {
   durationMs: number;

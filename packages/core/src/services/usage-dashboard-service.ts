@@ -562,7 +562,8 @@ function partialLiveModelUsage(
       : undefined;
   };
 
-  // 【補足】候補ごとにパス 1 → 2 → 3 → 4 の順で試し、最初に整合したものを採用する。
+  // 【補足】パス 1 → 2 → 3 → 4 の順に、各パスで全候補を試し、最初に整合した候補を採用する
+  // （厳しいパスで全候補が不成立のときだけ、次の緩いパスへ進む）。
   let deductedInput: number | undefined;
   let remTotal: number | undefined;
   for (const candidateInput of candidateInputs) {
@@ -1101,7 +1102,8 @@ function ledgerCoversModel(
  * 期間全体の比較では、別モデルの台帳をこの記録のカバーとして扱ってはならない。セッションの証拠が
  * ある場合は、別ランタイムの活動ではなく、このセッションを指す一致でなければならない。
  * `sortedLedgerDays` により、多数の記録を処理する呼び出し側がソートを 1 回で共有できる。
- * 【補足】statsDataService.ts で、台帳で完全に置き換えられる記録を判定するのに使われる。
+ * 【補足】packages/cli/src/ui/utils/statsDataService.ts の canUseLedgerDelta() で、すべての記録が
+ * 台帳でカバーされているか（台帳だけで差分を出せるか）の判定に使われる。
  */
 export function recordTouchesLedgerDays(
   record: UsageSummaryRecord,
@@ -1807,8 +1809,9 @@ export async function loadUsageDashboardSources(
       .catch(() => undefined);
     return {
       root: canonical,
-      // 【補足】デバイス番号と inode でディレクトリの同一性を判定する（ハードリンク・バインドマウント等の
-      // 別名パスでも同じルートとみなせる）。bigint: true は大きな inode 番号の精度落ちを防ぐため。
+      // 【補足】デバイス番号と inode でディレクトリの同一性を判定する（realpath で解決できない
+      // バインドマウント等の別名パスでも同じルートとみなせる）。
+      // 【推測】bigint: true は大きな inode 番号が Number で精度落ちするのを防ぐため。
       key: stats?.ino ? `dev-ino:${stats.dev}:${stats.ino}` : canonical,
     };
   };

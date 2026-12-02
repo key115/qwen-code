@@ -11,7 +11,8 @@ import type { GenerateContentResponse } from '@google/genai';
 // ツールの引数がすべて届く前に「〇〇ツールを準備中」と UI に表示するために使う。
 // - 設定側: openaiContentGenerator/converter.ts、anthropicContentGenerator.ts が受信途中のツール呼び出しを見つけて付与し、
 //   llm-chat.ts の送信ループが ID を正規化済みの ID（reserveModelToolCallId）に置き換えて付け直す。
-// - 読み取り側: packages/cli/src/acp-integration/session/tool-call-preparation-tracker.ts（ACP クライアントへの準備中通知）。
+// - 読み取り側: turn.ts・llm-chat.ts（core 内でのイベント化・ID の付け直し）、
+//   packages/cli/src/acp-integration/session/tool-call-preparation-tracker.ts（ACP クライアントへの準備中通知）など。
 // GenerateContentResponse は外部パッケージ（@google/genai）の型で、フィールドを足せないため WeakMap で関連付ける
 // （stream-transport-retry.ts の markFlushedToolCallPark と同じ手法）。
 

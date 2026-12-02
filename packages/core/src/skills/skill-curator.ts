@@ -22,7 +22,8 @@ import { SKILL_NAME_PATTERN, validateSkillName } from './types.js';
 
 // 【補足】このファイルの役割: 「自動生成スキル（auto-skill）」のライフサイクルを管理するキュレーター。
 // auto-skill とは、エージェントが作業から学習して自動生成するプロジェクトスキル
-// （packages/core/src/memory/learn-skill-agent.ts 等が `.qwen/skills/auto-skill-<name>/SKILL.md` に作る。
+// （スキルレビューエージェント packages/core/src/memory/skillReviewAgentPlanner.ts が
+// `.qwen/skills/auto-skill-<name>/SKILL.md` に作る。
 // フロントマターに `source: auto-skill` を持つ）。使われなくなったものを次の流れで整理する:
 //   active（使用中）→ 30 日無活動で stale（古い）→ 90 日無活動で archived（`.qwen/archived-skills/` へ移動）
 // ピン留め（pinned）されたスキルは自動整理の対象外。状態は `.qwen/skill-curator.json` に保存する。

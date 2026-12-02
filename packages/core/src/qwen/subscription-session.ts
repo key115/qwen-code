@@ -238,7 +238,8 @@ export class QwenSubscriptionSession {
   }
 
   // 【補足】資格情報を原子的に書き込む。トークンを含むのでパーミッション 0o600（所有者のみ読み書き）を強制し、
-  // noFollow でシンボリックリンク経由の書き込みを拒否する。assertCanCommit は rename 直前に呼ばれる。
+  // noFollow でシンボリックリンクをたどらず（リンク先へ書き込まずリンク自体を通常ファイルで置き換える）、
+  // 仕込まれたリンク経由でトークンが別の場所へ書かれるのを防ぐ。assertCanCommit は取り消し不能なコミット（rename 等）の直前に呼ばれる。
   private write(
     credentials: Credentials,
     assertCanCommit: () => void,
@@ -288,7 +289,7 @@ export class QwenSubscriptionSession {
 
   // 【補足】デバイス認可フローでサインインする。onDevice にはユーザーコード・URL を渡し、UI で表示させる。
   // 流れ:
-  // 1. ロック中: 既存の資格情報（有効なら保持）に signInAttempt を記録して保存し、デバイスコードを取得。
+  // 1. ロック中: 既存の資格情報（現在の OAuth 設定と一致すれば保持、そうでなければ新規作成）に signInAttempt を記録して保存し、デバイスコードを取得。
   // 2. ロック外: ユーザーの承認をポーリングで待つ（数分かかり得るのでロックを握ったままにしない）。
   // 3. ロック中: signInAttempt が自分のものか確認（別プロセスが新たにサインインを始めていたら 'session_changed'）。
   //    一致すれば新トークンと revision を保存し、ユーザー情報を取得して返す。
@@ -584,8 +585,9 @@ export class QwenSubscriptionSession {
       return { models, cached: false, ...(modelMetadata && { modelMetadata }) };
     } catch (error) {
       signal?.throwIfAborted();
-      // 【補足】stage 付き（トークン更新・資格情報操作の失敗）や status 無し・4xx のエラーはキャッシュで隠さず投げる。
-      // それ以外（5xx、ネットワーク障害、スキーマ不一致など）はキャッシュ済みモデル一覧へフォールバックする。
+      // 【補足】SubscriptionOAuthError のうち stage 付き（トークン更新・資格情報操作の失敗）、status 無し（session_changed 等）、
+      // 4xx のものはキャッシュで隠さず投げる。それ以外（5xx、接続失敗などの通常の Error、スキーマ不一致など）は
+      // キャッシュ済みモデル一覧へフォールバックする。
       if (
         error instanceof SubscriptionOAuthError &&
         (error.stage || !error.status || error.status < 500)

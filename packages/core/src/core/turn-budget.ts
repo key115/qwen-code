@@ -30,7 +30,8 @@
  * 指示はユーザーが入力した文章から読み取り、ハーネスや `@` 参照が付け加えたものからは読まない —
  * 添付ファイルやシステムリマインダーの中の `+500k` は他人の文章だからである。
  *
- * 【補足】主な呼び出し元: packages/core/src/managed-runtime/managed-hook-activation.ts
+ * 【補足】主な呼び出し元: packages/core/src/core/client.ts と
+ * packages/core/src/managed-runtime/managed-hook-activation.ts
  * （parseTurnBudgetDirective / extractTurnBudgetDirectiveText でプロンプトから読み取り、TurnBudget.beginTurn() で記録）。
  * TurnBudget のインスタンスは packages/core/src/config/config.ts が Config ごとに 1 つ持ち（getTurnBudget()）、
  * packages/cli/src/serve/hosted-hook-model.ts などがワークフロー起動時に読み取る。

@@ -700,8 +700,9 @@ interface MemoryRecords {
  * 日本語
  * ストアの破損自己修復を「使わずに」メモリ台帳を読む。ストアは破損した文書を退避し（稼働中の
  * ファイルをリネームし）空の状態で続行する — 想起にとっては正しいが、エクスポートは自分が読むものを
- * 決して変更してはならない（しかもそのバックアップは保持期間の間ずっと GC を黙ってブロックしてしまう。
- * gc.ts の recentlyRecoveredFromCorruption を参照）。どんな失敗でも会話記録だけの出力に劣化する。
+ * 決して変更してはならない（しかもそのバックアップは保持期間の間ずっと GC を黙ってブロックしてしまう）。
+ * どんな失敗でも会話記録だけの出力に劣化する。
+ * 【補足】GC をブロックする判定は gc.ts の recentlyRecoveredFromCorruption()（`memory.json.corrupt-<ts>` を検出）。
  */
 async function readSnapshotRaw(
   omniRootDir: string,

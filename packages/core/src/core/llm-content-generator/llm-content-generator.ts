@@ -319,8 +319,8 @@ function sleepWithSignal(ms: number, signal?: AbortSignal): Promise<void> {
 // 【補足】GoogleGenAI クライアントの内部 HTTP 層を差し替える（モンキーパッチ）。差し替えに成功したら true。
 // SDK に公開の fetch フックが無いため、非公開の `apiClient.apiCall` と
 // `includeExtraHttpOptionsToRequestInit` を上書きする。行うこと:
-//   1. サードパーティゲートウェイ宛てなら `Authorization: Bearer <apiKey>` を補う
-//      （ユーザーが x-goog-api-key を明示していた場合は除く）。
+//   1. Vertex AI ではなくサードパーティゲートウェイ宛てなら `Authorization: Bearer <apiKey>` を補う
+//      （Authorization が既にある場合や、ユーザーが x-goog-api-key を明示していた場合は除く）。
 //   2. 同梱の undici fetch + dispatcher を使い、プロキシ設定と Node.js 既定の 300 秒タイムアウト回避を適用。
 //   3. 接続フェーズ（応答ヘッダー到着まで）にタイムアウトを設ける。要求ごとの上書き値は WeakMap で対応付ける。
 //   4. httpOptions.retryOptions が指定されたときだけ SDK レベルで再試行する。
@@ -631,7 +631,7 @@ function installIsolatedTransport(
     }
     return response;
   };
-  // 【補足】サードパーティゲートウェイ宛てのストリームでは、末尾の `[DONE]` を取り除くラッパーを挟む。
+  // 【補足】Vertex AI ではなくサードパーティゲートウェイ宛てのストリームでは、末尾の `[DONE]` を取り除くラッパーを挟む。
   if (typeof apiClient.processStreamResponse === 'function') {
     const processStreamResponse =
       apiClient.processStreamResponse.bind(apiClient);

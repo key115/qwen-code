@@ -329,7 +329,8 @@ export type ExtensionRequestOptions = {
 
 // 【補足】ExtensionManager のコンストラクタ引数。request* 系はユーザーとの対話（同意確認・設定値入力・
 // マーケットプレイスからのプラグイン選択）を UI 層から注入するためのコールバック（依存性注入）。
-// 省略時は何も尋ねずに進む既定実装が使われる（コンストラクタ参照）。
+// 省略時、requestConsent / requestChoicePlugin は何も尋ねずに進む既定実装になる（コンストラクタ参照）。
+// requestSetting は省略するとインストール時に extensionSettings.ts の promptForSetting（ターミナル対話）が使われる。
 export interface ExtensionManagerOptions {
   /** Working directory for project-level extensions （プロジェクトレベルの拡張機能用の作業ディレクトリ） */
   workspaceDir?: string;
@@ -584,10 +585,11 @@ async function loadCommandsFromDir(dir: string): Promise<string[]> {
 
 // 【補足】拡張機能のライフサイクル全体を管理するクラス（ファイル冒頭の説明を参照）。
 // 主な状態:
-//  - extensionCache: 名前（小文字）→ Extension の読み込みキャッシュ。null は未読み込み。
+//  - extensionCache: 拡張機能名（extension.name）→ Extension の読み込みキャッシュ。null は未読み込み。
 //  - storeSnapshot / runtimeGeneration: ExtensionStore の最新スナップショットと、その世代番号。
-//  - turnReaders / refreshing: 会話ターン実行中の読み取りリース数と、キャッシュ再構築中のカウンタ
-//    （ターン中に拡張機能の中身が差し替わらないよう調整するため【推測】）。
+//  - turnReaders / refreshing: 会話ターン実行中の読み取りリース数と、キャッシュ再構築中のカウンタ。
+//    ターン中に拡張機能の中身が差し替わらないよう、acquireTurnExtensionLease() とキャッシュ再構築が
+//    互いを排除するのに使う。
 export class ExtensionManager {
   private extensionCache: Map<string, Extension> | null = null;
   private storeSnapshot: ExtensionStoreSnapshot | undefined;
@@ -1077,7 +1079,8 @@ export class ExtensionManager {
 
   // 【補足】拡張機能内のスキルの有効/無効を、ワークスペース単位でまとめて（1〜100 件）設定する。
   // 入力は外部（HTTP ルート等）から来うるので、実行時に形式と所属を検証してから ExtensionStore に書き込む。
-  // beforeCommit はストアへ書く直前に呼ばれるフック（呼び出し側の所有権確認などに使う【推測】）。
+  // beforeCommit はストアへ書く直前に呼ばれるフック。packages/cli/src/serve/routes/workspace-extensions.ts は
+  // assertGenerationOpen を渡し、書き込み直前に対象の世代がまだ有効かを確認している。
   async setExtensionSkillStates(
     extensionId: string,
     workspacePath: string,

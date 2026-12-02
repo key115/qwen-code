@@ -8,8 +8,9 @@
 // 読み込み・検証する。プロファイルは <projectRoot>/.qwen/fork-profiles/<name>.md に置かれる
 // YAML フロントマター（frontmatter）だけの Markdown ファイルで、子エージェントに許可するツール一覧
 // （tools）と、プロンプトへ添える短いヒント（promptHint）を定義する。
-// 主な呼び出し元: packages/core/src/tools/agent/agent.ts の AgentTool.build()（loadForkProfile）と
-// パラメータ検証（validateForkProfileName）。ツール一覧の検証は fork-subagent.ts の
+// 主な呼び出し元: packages/core/src/tools/agent/agent.ts の AgentTool.createInvocation()
+// （build() の過程で呼ばれ、loadForkProfile を使う）と AgentTool.validateToolParams()
+// （validateForkProfileName を使う）。ツール一覧の検証は fork-subagent.ts の
 // validateForkToolList() に委譲している。
 // プロジェクト内ファイルという「信頼しきれない入力」を扱うため、パス逸脱・サイズ・形式を厳しく検査する。
 import * as fs from 'node:fs';

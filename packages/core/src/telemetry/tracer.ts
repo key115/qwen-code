@@ -7,10 +7,13 @@
 // 【補足】このファイルの役割: OpenTelemetry（OTel）トレーサーの薄いラッパー。
 // 任意の非同期処理をスパン（span: 処理区間の計測単位）で囲む withSpan()、手動制御用の
 // startSpanWithContext()、OTel 側の例外を呼び出し元へ漏らさない safeSetStatus() などを提供する。
-// 主な利用箇所: packages/acp-bridge/src/session-control-plane.ts（telemetry.withSpan 経由）、
-// packages/core/src/core/coreToolScheduler.ts（safeSetStatus）、
+// 主な利用箇所: packages/core/src/core/coreToolScheduler.ts（safeSetStatus）、
 // packages/core/src/core/loggingContentGenerator/loggingContentGenerator.ts（API 呼び出しスパンのステータス文言）、
-// packages/core/src/telemetry/sdk.ts（createSessionRootContext）。
+// packages/core/src/telemetry/sdk.ts（createSessionRootContext）、
+// packages/core/src/telemetry/daemon-tracing.ts（shouldForceSampled）。
+// 【注意】acp-bridge の telemetry.withSpan は daemon-tracing.ts の withDaemonBridgeSpan であり、
+// 本ファイルの withSpan とは別物。本ファイルの withSpan/startSpanWithContext は現時点で
+// 本番コードからの import は見当たらない（テスト tracer.test.ts で使用）。
 // OTel SDK が未初期化ならトレーサーは noop（何もしない実装）になるので、呼び出し側は常に安全に使える。
 import {
   trace,
@@ -354,7 +357,7 @@ export function shouldForceSampled(): boolean {
  * and existing tests.
  *
  * 日本語
- * @deprecated スパンの親子付けにはもう使われていない。現在は各インタラクションが独自の traceId を持つ
+ * （非推奨: 上の @deprecated タグの訳）スパンの親子付けにはもう使われていない。現在は各インタラクションが独自の traceId を持つ
  * トレースルートになる。後方互換性と既存テストのために残している。
  *
  * 【補足】セッション ID から決定的な traceId（deriveTraceId）を持つ「合成ルートスパン」を作り、

@@ -58,8 +58,10 @@ export async function recordGrepResultFileReads(
             // 日本語
             // 通常の Grep は「読んだ」扱い（read credit）を与えるが、復旧後に必須となる
             // 明示的な Read のベースラインは、検索スニペットでは更新しない。
-            // 【補足】readBaselineNeedsRefresh が立っているエントリは、Read ツールで改めて
-            // 全文を読むまで編集を許可しない設計のため、ここで記録を上書きしてはいけない。
+            // 【補足】readBaselineNeedsRefresh が立っているエントリは、Read ツールでテキストを
+            // 読み直す（部分読みでも可）まで WriteFile を待たせ、Edit も復旧用ガードを使い続ける。
+            // cacheable な recordRead はこのフラグを解除してしまう（../services/fileReadCache.ts）ため、
+            // grep のスニペットでは記録せずに戻る。
             return;
           }
           cache.recordRead(filePath, stats, {

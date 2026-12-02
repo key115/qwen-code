@@ -1072,7 +1072,7 @@ export function extractLlmContent(request: object): GenAiContentAttributes {
 
 // 【補足】値を JSON 文字列にしてスパン属性値として返す。長さが maxLength
 // （設定 getTelemetrySensitiveSpanAttributeMaxLength() の値）を超えたら、途中で切り詰めた不正な JSON を
-// 出すのではなく undefined を返して属性ごと省略する。requireObject が true ならオブジェクト以外も拒否する。
+// 出すのではなく undefined を返して属性ごと省略する。requireObject が true ならオブジェクト以外（null・配列・プリミティブ）を拒否する。
 export function stringifyGenAiJson(
   value: unknown,
   maxLength: number,

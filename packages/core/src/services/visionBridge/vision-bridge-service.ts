@@ -41,8 +41,8 @@ const debugLogger = createDebugLogger('VISION_BRIDGE');
 // ターン終了後に signal が不要になれば計数も勝手に解放されるので、明示的な掃除が不要。
 // JS はシングルスレッドなので、await を挟まない読み取り→書き込みは他の処理に割り込まれない。
 const turnImageCounts = new WeakMap<AbortSignal, number>();
-// 【補足】Bridge モデルの出力（文字起こし）の最大トークン数。
 
+// 【補足】Bridge モデルの出力（文字起こし）の最大トークン数。
 const BRIDGE_MAX_OUTPUT_TOKENS = 2048;
 export const VISION_BRIDGE_TIMEOUT_MS = 30_000;
 // One retry on timeout, with a fresh timeout budget per attempt: a transient

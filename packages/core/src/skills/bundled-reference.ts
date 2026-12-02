@@ -284,7 +284,8 @@ export type BundledReferenceSurface =
   | 'withheld';
 
 // 【補足】route を surface に変換する。違いは 'inline' のときだけで、SKILL.md が読めなければ
-// 'pointer' に格下げする。agent-delegation-skill.ts の resolveAgentDelegationSurface() から呼ばれる。
+// 'pointer' に格下げする。agent-delegation-skill.ts の resolveAgentDelegationSurface() と
+// workflow-authoring-skill.ts から呼ばれる。
 export function resolveBundledReferenceSurface(
   config: Config,
   skillName: string,

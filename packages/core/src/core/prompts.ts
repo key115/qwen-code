@@ -290,16 +290,6 @@ export function isSystemMdActive(): boolean {
  * Processes a custom system instruction by appending user memory if available.
  * This function should only be used when there is actually a custom instruction.
  *
- * @param customInstruction - Custom system instruction (ContentUnion from @google/genai)
- * @param userMemory - Back-compat convenience slot for context files.
- *   @deprecated Prefer composing layers explicitly via `assembleSystemPrompt`
- *   (e.g. `assembleSystemPrompt({ base: getCustomSystemPrompt(instruction), contextFiles })`)
- *   so a single site owns the layer order. Passing memory here *and* wrapping
- *   the result in `assembleSystemPrompt({ contextFiles })` double-includes it.
- * @param appendInstruction - Back-compat convenience slot for the append prompt.
- *   @deprecated Prefer the `appendPrompt` slot of `assembleSystemPrompt`.
- * @returns Processed custom system instruction with user memory and extra append instructions applied
- *
  * 日本語
  * カスタムのシステム指示を処理し、ユーザーメモリがあれば追記する。実際にカスタム指示がある場合にだけ
  * 使うこと。
@@ -312,6 +302,16 @@ export function isSystemMdActive(): boolean {
  * - 戻り値: ユーザーメモリと追記指示を適用したカスタムシステム指示
  * 【補足】customInstruction は文字列・Part 配列・Content・単一 Part のいずれかの形を取り得るので、
  * 下で形ごとにテキストを取り出している（`'parts' in x` はプロパティ有無による型の絞り込み）。
+ *
+ * @param customInstruction - Custom system instruction (ContentUnion from @google/genai)
+ * @param userMemory - Back-compat convenience slot for context files.
+ *   @deprecated Prefer composing layers explicitly via `assembleSystemPrompt`
+ *   (e.g. `assembleSystemPrompt({ base: getCustomSystemPrompt(instruction), contextFiles })`)
+ *   so a single site owns the layer order. Passing memory here *and* wrapping
+ *   the result in `assembleSystemPrompt({ contextFiles })` double-includes it.
+ * @param appendInstruction - Back-compat convenience slot for the append prompt.
+ *   @deprecated Prefer the `appendPrompt` slot of `assembleSystemPrompt`.
+ * @returns Processed custom system instruction with user memory and extra append instructions applied
  */
 export function getCustomSystemPrompt(
   customInstruction: GenerateContentConfig['systemInstruction'],
@@ -950,21 +950,6 @@ export function loadCoreSystemPromptSource(): CoreSystemPromptSource {
 /**
  * Builds the stable base system prompt (identity, mandates, tool guidance).
  *
- * @param userMemory - Back-compat convenience slot for context files.
- *   @deprecated Prefer composing layers explicitly via `assembleSystemPrompt`
- *   (e.g. `assembleSystemPrompt({ base: getCoreSystemPrompt(undefined, model), contextFiles })`)
- *   so a single site owns the layer order. Passing memory here *and* wrapping
- *   the result in `assembleSystemPrompt({ contextFiles })` double-includes it.
- * @param model - Model id, used to select model-specific prompt variants.
- * @param appendInstruction - Back-compat convenience slot for the append prompt.
- *   @deprecated Prefer the `appendPrompt` slot of `assembleSystemPrompt`.
- * @param interactionMode - Interactive vs. headless prompt variant.
- * @param outputStyle - Active output style, layered onto the base prompt.
- *   Ignored when `QWEN_SYSTEM_MD` replaces the base prompt (see below).
- * @param todoWriteEnabled - Whether the default prompt may advertise Todo.
- * @param codeModeOnly - Whether the model's only callable ordinary tool is
- *   `exec`, which selects the code-mode tool guidance and worked examples.
- *
  * 日本語
  * 安定したベースシステムプロンプト（アイデンティティ、必須事項、ツール指針）を組み立てる。
  * - userMemory: コンテキストファイル用の後方互換の便宜的な引数。非推奨: 層の順序を 1 か所で管理するため、
@@ -983,6 +968,21 @@ export function loadCoreSystemPromptSource(): CoreSystemPromptSource {
  * 指定時はスタイル無しのベースをファイルへ書き出す → (5) スタイルを適用し、assembleSystemPrompt() で
  * メモリと追記プロンプトを連結して返す。
  * 主な呼び出し元: ./client.ts（チャット開始時）、packages/cli の /context コマンドなど。
+ *
+ * @param userMemory - Back-compat convenience slot for context files.
+ *   @deprecated Prefer composing layers explicitly via `assembleSystemPrompt`
+ *   (e.g. `assembleSystemPrompt({ base: getCoreSystemPrompt(undefined, model), contextFiles })`)
+ *   so a single site owns the layer order. Passing memory here *and* wrapping
+ *   the result in `assembleSystemPrompt({ contextFiles })` double-includes it.
+ * @param model - Model id, used to select model-specific prompt variants.
+ * @param appendInstruction - Back-compat convenience slot for the append prompt.
+ *   @deprecated Prefer the `appendPrompt` slot of `assembleSystemPrompt`.
+ * @param interactionMode - Interactive vs. headless prompt variant.
+ * @param outputStyle - Active output style, layered onto the base prompt.
+ *   Ignored when `QWEN_SYSTEM_MD` replaces the base prompt (see below).
+ * @param todoWriteEnabled - Whether the default prompt may advertise Todo.
+ * @param codeModeOnly - Whether the model's only callable ordinary tool is
+ *   `exec`, which selects the code-mode tool guidance and worked examples.
  */
 export function getCoreSystemPrompt(
   userMemory?: string,
@@ -1721,21 +1721,6 @@ function getToolCallExamples(model?: string): string {
  * preventing the AI from making any modifications to the system until the user confirms
  * the proposed plan. It overrides other instructions to ensure read-only behavior.
  *
- * @returns A formatted system reminder string that enforces plan mode restrictions
- *
- * @example
- * ```typescript
- * const reminder = getPlanModeSystemReminder();
- * // Returns: "<system-reminder>Plan mode is active..."
- * ```
- *
- * @remarks
- * Plan mode ensures the AI will:
- * - Only perform read-only operations (research, analysis)
- * - Present a comprehensive plan via ExitPlanMode tool
- * - Wait for user confirmation before making any changes
- * - Override any other instructions that would modify system state
- *
  * 日本語
  * plan モードで動作するためのシステムリマインダーのメッセージを生成する。
  *
@@ -1750,6 +1735,21 @@ function getToolCallExamples(model?: string): string {
  * - システム状態を変更するような他の指示を上書きする
  * 【補足】planOnly 引数で、計画の提示方法（末尾の文面）を切り替える。plan モード中は毎ターン注入される。
  * plan-mode-entry-policy.ts は、enter_plan_mode の出力がこの文面で始まるかを判定して保護対象にしている。
+ *
+ * @returns A formatted system reminder string that enforces plan mode restrictions
+ *
+ * @example
+ * ```typescript
+ * const reminder = getPlanModeSystemReminder();
+ * // Returns: "<system-reminder>Plan mode is active..."
+ * ```
+ *
+ * @remarks
+ * Plan mode ensures the AI will:
+ * - Only perform read-only operations (research, analysis)
+ * - Present a comprehensive plan via ExitPlanMode tool
+ * - Wait for user confirmation before making any changes
+ * - Override any other instructions that would modify system state
  */
 export function getPlanModeSystemReminder(planOnly = false): string {
   return `<system-reminder>
@@ -1809,13 +1809,13 @@ Your plan is ready when you have addressed all ambiguities and it covers: what t
  * reminder silently disappearing is not a signal models reliably notice
  * (#7671).
  *
- * @param currentMode - The approval mode active when delivery is claimed
- *
  * 日本語
  * 承認済みの `exit_plan_mode` フロー以外で plan モードが変わった後、最初にモデルへ送るターンで 1 回だけ
  * 注入するリマインダー。plan モードが有効な間は {@link getPlanModeSystemReminder} が毎ターン再注入されるため、
  * リマインダーが黙って消えるだけでは、モデルが確実に気付けるシグナルにならない（#7671）。
  * （@param currentMode: 配信を確定した時点で有効な承認モード）
+ *
+ * @param currentMode - The approval mode active when delivery is claimed
  */
 export function getManualPlanExitSystemReminder(currentMode: string): string {
   return `<system-reminder>
@@ -1828,11 +1828,11 @@ Plan mode is no longer active. This notice supersedes any earlier reminder that 
 /**
  * Generates a system reminder about an active Arena session.
  *
- * @param configFilePath - Absolute path to the arena session's `config.json` （Arena セッションの `config.json` への絶対パス）
- * @returns A formatted system reminder string wrapped in XML tags （XML タグで包んだ整形済みのシステムリマインダー文字列）
- *
  * 日本語
  * 有効な Arena セッション（複数エージェントを並行実行して比較する機能）についてのシステムリマインダーを生成する。
+ *
+ * @param configFilePath - Absolute path to the arena session's `config.json` （Arena セッションの `config.json` への絶対パス）
+ * @returns A formatted system reminder string wrapped in XML tags （XML タグで包んだ整形済みのシステムリマインダー文字列）
  */
 export function getArenaSystemReminder(configFilePath: string): string {
   return `<system-reminder>An Arena session is active. For details, read: ${configFilePath}. This message is for internal use only. Do not mention this to user in your response.</system-reminder>`;
@@ -2039,11 +2039,12 @@ Call respond_in_schema function with A VALID JSON OBJECT as argument:
 
 /**
  * Get an insight analysis prompt by type.
- * @param type - The type of insight prompt to retrieve （取得するインサイトプロンプトの種類）
- * @returns The prompt string for the specified type （指定した種類のプロンプト文字列）
  *
  * 日本語
  * 種類を指定してインサイト分析用のプロンプトを取得する。
+ *
+ * @param type - The type of insight prompt to retrieve （取得するインサイトプロンプトの種類）
+ * @returns The prompt string for the specified type （指定した種類のプロンプト文字列）
  */
 export function getInsightPrompt(type: InsightPromptType): string {
   return INSIGHT_PROMPTS[type];

@@ -23,7 +23,7 @@ import { MAX_STATUS_BYTES, parseBwrapStatus } from './bwrap-status.js';
 // の形で起動する。ビルド時は sandboxBwrapRelay.js としてバンドルされる（sandbox-execution.ts の sandboxAsset() 参照）。
 // 処理の流れ:
 // 1. 親プロセス（qwen 本体）の PID を確認し、親が消えたら自分も終了する（孤児化防止）。
-// 2. 状態記録ファイル（statusPath）を O_EXCL で新規作成する。存在すること自体が「bwrap 起動直前まで進んだ」証拠になる。
+// 2. 状態記録ファイル（statusPath）を O_EXCL | O_NOFOLLOW で新規作成する（既存ファイルやシンボリックリンクへのすり替えを防ぐ）。
 // 3. 実行対象用の環境変数を JSON ファイルから読み、すぐに削除する（秘密値をディスクに残さない）。
 // 4. bwrap を --json-status-fd 3 付きで起動し、fd 3 から届く JSON 状態行を集める。
 // 5. 終了時に parseBwrapStatus() で「実行対象が確かに実行され終了したか」を判定し、状態ファイルに書いて終了コードを中継する。
@@ -70,7 +70,8 @@ const env = Object.fromEntries(
 );
 // 【補足】fd 0（stdin）の種類を調べ、bwrap にそのまま継承させてよいか判定する。
 // ソケット・文字デバイス（端末や /dev/null）・匿名パイプならそのまま共有できる。
-// 名前付きパイプ（FIFO）等の場合は /proc/self/fd/0 のリンク先が 'pipe:' で始まるか（匿名パイプか）で判断する。
+// fstat 上 FIFO と判定された場合（匿名パイプと名前付きパイプの両方が該当）は、/proc/self/fd/0 のリンク先が
+// 'pipe:' で始まる（＝匿名パイプ）ときだけ共有する。通常ファイルのリダイレクト等も共有しない。
 // 共有できない場合は inputBridge（ネイティブ補助バイナリ）経由で stdin を中継する。それも無ければ起動を諦め、
 // 「未実行（payloadExitObserved: false）」を記録して終了コード 125 で終わる。
 const input = fstatSync(0);

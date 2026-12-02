@@ -4,12 +4,21 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: インストール済み拡張機能（extension）のディレクトリから Mod の
+// エントリモジュールとマニフェスト情報を安全に読み込む。
+// - readModFile: 拡張機能ディレクトリ内のファイルを、symlink を拒否しつつサイズ上限付きで読む
+//   （呼び出し元: 本ファイル、packages/core/src/mods/module-loader.ts）
+// - loadModSource: qwen-extension.json / .claude-plugin/plugin.json / hooks.json を読み、
+//   Mod 定義（ModDefinition）を返す。Mod でなければ undefined
+// - loadModDependencies: マニフェストの dependencies だけを読む
+// 呼び出し元: packages/cli/src/services/mod-session.ts。
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { openNoFollow } from '../utils/no-follow-open.js';
 import { MOD_MAX_BYTES, type ModDefinition } from './types.js';
 import { parseModDependencies } from './dependencies.js';
 
+// 【補足】file が root の「配下」にあるかを判定する（root 自身は含まない: relative が空文字なら false）。
 function isContainedFile(root: string, file: string): boolean {
   const relative = path.relative(root, file);
   return (
@@ -20,6 +29,15 @@ function isContainedFile(root: string, file: string): boolean {
   );
 }
 
+// 【補足】拡張機能内のファイルを安全に読み込む。手順:
+// 1. 字面上のパスが root 配下か確認する。
+// 2. root からファイルまでの各パス要素を lstat し、途中に symlink があれば拒否する。
+//    対象がディレクトリなら code: 'EISDIR' 付きのエラーにする（呼び出し元が判別できるよう）。
+// 3. realpath 後も root 配下か再確認する。
+// 4. openNoFollow（symlink を辿らずに開く）で開き、通常ファイルかつ MOD_MAX_BYTES（256 KiB）以下かを
+//    確認してから、上限 + 1 バイトのバッファへ読み込む。stat 後にファイルが伸びた場合も
+//    上限超過を検出できるようにするため +1 にしている。
+// 戻り値の entry は実パス、source は UTF-8 文字列としての内容。
 export async function readModFile(
   root: string,
   file: string,
@@ -59,6 +77,8 @@ export async function readModFile(
   }
 }
 
+// 【補足】JSON マニフェストを読み込む。先頭の BOM（\uFEFF）を除去してから JSON.parse し、
+// オブジェクトでなければエラー。ファイルが存在しない（ENOENT）場合は undefined を返す。
 async function readManifest(
   root: string,
   relative: string,
@@ -83,12 +103,21 @@ async function readManifest(
   }
 }
 
+// 【補足】拡張機能が Mod かどうかを判定し、Mod 定義を読み込む。手順:
+// 1. qwen-extension.json の hooks が拡張機能外を指す文字列なら、従来のフック機構の担当なので undefined。
+// 2. hooks ファイルのパスを決める（qwen → claude の plugin.json → 既定 'hooks/hooks.json' の順）。
+//    拡張機能外を指す場合は undefined。
+// 3. hooks ファイルに 'modules' キーが無ければ通常のフック定義なので undefined（Mod ではない）。
+// 4. modules はちょうど 1 つの相対パスで、拡張子が JS/TS/JSX 系でなければエラー。
+// 5. マニフェストは claude の上に qwen を重ねて（qwen 優先で）マージし、エントリの内容・userConfig・
+//    dependencies を返す。
 export async function loadModSource(
   extensionPath: string,
 ): Promise<ModDefinition | undefined> {
   const root = await fs.realpath(extensionPath);
   const qwen = await readManifest(root, 'qwen-extension.json');
   // External Qwen hook manifests belong to the existing classic hook loader.
+  // （日本語: 外部の Qwen フックマニフェストは、既存の従来型フックローダーの担当である。）
   if (
     typeof qwen?.['hooks'] === 'string' &&
     (path.isAbsolute(qwen['hooks']) ||
@@ -97,6 +126,7 @@ export async function loadModSource(
     return undefined;
   }
   // Conversion preserves the effective Claude manifest and its relative paths.
+  // （日本語: 変換処理は、有効な Claude マニフェストとその相対パスをそのまま保持する。）
   const claude = await readManifest(root, '.claude-plugin/plugin.json');
   const hooksPath =
     typeof qwen?.['hooks'] === 'string'
@@ -105,6 +135,7 @@ export async function loadModSource(
         ? claude['hooks']
         : 'hooks/hooks.json';
   // Claude conversion ignores these paths; discovery must not revive them.
+  // （日本語: Claude からの変換処理はこれらのパスを無視するので、探索処理でも復活させてはならない。）
   if (
     path.isAbsolute(hooksPath) ||
     !isContainedFile(root, path.resolve(root, hooksPath))
@@ -135,6 +166,8 @@ export async function loadModSource(
   };
 }
 
+// 【補足】マニフェストから依存関係だけを読み込む（qwen-extension.json が plugin.json より優先）。
+// 呼び出し元: packages/cli/src/services/mod-session.ts（Mod でない通常の依存プラグインにも使う）。
 export async function loadModDependencies(extensionPath: string) {
   const root = await fs.realpath(extensionPath);
   const qwen = await readManifest(root, 'qwen-extension.json');

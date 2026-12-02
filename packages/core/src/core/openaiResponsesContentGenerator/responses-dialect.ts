@@ -78,7 +78,8 @@ export interface ResponsesWireDialect {
    * 日本語
    * 署名の無い平文の推論アイテム（`{ id, plaintext: true }`）を、通常の assistant メッセージに
    * 格下げせず、`type: 'reasoning'` アイテムとしてそのまま再送してよいか。
-   * 【補足】公式 OpenAI は推論アイテムの再送に暗号化された内容（encrypted_content）を要求するため false。
+   * 【補足】OPENAI_RESPONSES_DIALECT では false、DASHSCOPE_RESPONSES_DIALECT では true。
+   * 公式 OpenAI は推論アイテムの再送に暗号化された内容（encrypted_content）を前提とするため false にしている【推測】。
    */
   readonly supportsPlaintextReasoningReplay: boolean;
   /**

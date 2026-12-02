@@ -157,6 +157,7 @@ export const LoadingIndicator: React.FC<LoadingIndicatorProps> = ({
   // 【補足】確認待ち（WaitingForConfirmation）中はタイマー/キャンセル案内を隠す（ツール承認ダイアログが主役のため）。
   // 狭い端末でフレーズがある場合は、タイマーを次の行に積む（stackCancelAndTimer）。
 
+  // 【補足】JSX 内の {/* Spacer */} は flexGrow={1} の空 Box で、余白を埋めて rightContent を右端に寄せる。
   return (
     <Box paddingLeft={2} flexDirection="column">
       {/* Main loading line （メインのローディング行） */}
@@ -188,11 +189,7 @@ export const LoadingIndicator: React.FC<LoadingIndicatorProps> = ({
             </Text>
           )}
         </Box>
-        {!isNarrow && (
-          <Box flexGrow={1}>
-            {/* Spacer （余白を埋めて rightContent を右端に寄せるスペーサー） */}
-          </Box>
-        )}
+        {!isNarrow && <Box flexGrow={1}>{/* Spacer */}</Box>}
         {!isNarrow && rightContent && <Box>{rightContent}</Box>}
       </Box>
       {stackCancelAndTimer && cancelAndTimerContent && (

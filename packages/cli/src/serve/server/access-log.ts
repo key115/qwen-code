@@ -10,6 +10,18 @@ import type { Application, Response } from 'express';
 import type { DaemonLogContext, DaemonLogger } from '../daemon-logger.js';
 import { getDaemonTelemetryInboundTraceId } from './telemetry-context.js';
 
+// 【補足】このファイルの役割: qwen serve の HTTP アクセスログ用 Express ミドルウェア。
+// レスポンス完了（'finish' イベント）時にルート・ステータス・所要時間などを DaemonLogger に出す。
+// ログの洪水を防ぐため、トークンバケット（token bucket）方式でレート制限し、超過分は
+// 件数だけ集計して後で「access logs suppressed」としてまとめて警告する。
+// 認証前のゲート（Host 許可リスト、CORS、同一オリジン検査）で拒否したリクエストは、
+// 別の小さな予算で数える（下の英語コメント参照）。
+// 呼び出し元: packages/cli/src/serve/server.ts の installAccessLogMiddleware(app, daemonLog)。
+// 終了時は packages/cli/src/serve/run-qwen-serve.ts が sealAndFlushSuppressed() を呼ぶ。
+// 拒否マークは auth.ts / server/self-origin.ts / routes/web-shell-pairing.ts が res.locals に付ける。
+
+// 【補足】パスからセッション ID を抜き出す正規表現。トークンバケットの設定値:
+// 通常は最大 60 件まで連続で出せ（BURST）、毎秒 2 件ずつ回復する（REFILL）。
 const SESSION_ID_RE = /\/session\/([^/]+)/;
 const ACCESS_LOG_BURST = 60;
 const ACCESS_LOG_REFILL_PER_SECOND = 2;
@@ -23,15 +35,27 @@ const ACCESS_LOG_REFILL_PER_SECOND = 2;
 // deliberately NOT marked: they were charged below the access log
 // pre-change too, so a no-Origin flood starves the operator budget exactly
 // as before — the split covers only the reject classes this reorder moved.
+//
+// 日本語
+// 認証前に拒否されたゲート拒否（Host 許可リスト、CORS の壁、リモートの同一オリジン認証情報
+// チェック）は、別のより小さな予算から消費し、抑制件数も別の集計器に数える。これらがこの
+// ミドルウェアを共有しているのは、壁（ゲート）がこれより上（前段）に移動したからにすぎない。
+// 分けないと、認証情報を持たないホストが毎秒 2 件超の拒否トラフィックを流し続けるだけで、
+// 約 30 秒でバースト予算を使い切り、運用者（OPERATOR）自身の認証済みリクエストのログ行が
+// 集計警告の陰に抑制され続けてしまう。bearerAuth の 401 は意図的にマークしていない。
+// それらは変更前もアクセスログより下（後段）で課金されていたので、Origin 無しの洪水は以前と
+// まったく同じく運用者の予算を枯渇させる — この分割は、今回の並べ替えで移動した拒否種別だけを対象にする。
 const ACCESS_LOG_REJECT_BURST = 30;
 const ACCESS_LOG_REJECT_REFILL_PER_SECOND = 1;
+// 【補足】ログに出す各値の最大バイト数（巨大な URL やヘッダーによるログ肥大化を防ぐ）。
 const ROUTE_MAX_BYTES = 2 * 1024;
 const SESSION_ID_MAX_BYTES = 256;
 const CLIENT_ID_MAX_BYTES = 256;
 
+// 【補足】app.locals にコントローラーを置くときのキー名。
 export const ACCESS_LOG_CONTROLLER_LOCAL = 'accessLogController';
 
-/** res.locals key the pre-auth gates set on their reject path. */
+/** res.locals key the pre-auth gates set on their reject path. （認証前ゲートが拒否経路で設定する res.locals のキー） */
 export const ACCESS_LOG_REJECT_LOCAL = 'accessLogPreAuthReject';
 
 /**
@@ -39,6 +63,11 @@ export const ACCESS_LOG_REJECT_LOCAL = 'accessLogPreAuthReject';
  * body — a route helper's `error()` or app-level middleware such as the
  * Hosted Harness contract gate: without these the access log records the
  * status but never the branch that produced it.
+ *
+ * 日本語
+ * `{error, code}` 形式のボディでリクエストを拒否する主体 — ルートヘルパーの `error()` や、
+ * Hosted Harness の契約ゲートのようなアプリレベルのミドルウェア — が使う res.locals のキー。
+ * これが無いと、アクセスログはステータスを記録できても、それを生んだ分岐（理由）を記録できない。
  */
 export const ACCESS_LOG_ERROR_CODE_LOCAL = 'accessLogErrorCode';
 export const ACCESS_LOG_ERROR_REASON_LOCAL = 'accessLogErrorReason';
@@ -47,6 +76,12 @@ export const ACCESS_LOG_ERROR_REASON_LOCAL = 'accessLogErrorReason';
  * Records the rejecting branch of an `{error, code}` refusal so the access
  * log can attribute every status >= 400: every emitter calls this, never
  * each wires the locals itself.
+ *
+ * 日本語
+ * `{error, code}` 形式の拒否を行った分岐を記録し、アクセスログがステータス 400 以上の全件に
+ * 原因を紐付けられるようにする。拒否を出す側はみなこの関数を呼び、各自で locals を直接
+ * 配線しないこと。
+ * 【補足】呼び出し元の例: packages/cli/src/serve/hosted-harness-contract.ts、sse-occupancy.ts。
  */
 export function markAccessLogError(
   res: Response,
@@ -59,6 +94,8 @@ export function markAccessLogError(
   if (reason !== undefined) locals[ACCESS_LOG_ERROR_REASON_LOCAL] = reason;
 }
 
+// 【補足】シャットダウン時に使う操作。sealAndFlushSuppressed() は以降のログ出力を止め（seal）、
+// 溜まっている抑制件数を最後に 1 回だけ警告として書き出す。
 export interface AccessLogController {
   sealAndFlushSuppressed(): void;
 }
@@ -67,6 +104,8 @@ export interface AccessLogAppLocals {
   [ACCESS_LOG_CONTROLLER_LOCAL]?: AccessLogController;
 }
 
+// 【補足】抑制したログの件数をステータスクラス別に集計する入れ物。DaemonLogContext を拡張して
+// いるので、そのままログのコンテキスト（構造化フィールド）として渡せる。
 interface SuppressedCounts extends DaemonLogContext {
   suppressed: number;
   status2xx: number;
@@ -96,6 +135,9 @@ function countSuppressed(counts: SuppressedCounts, status: number): void {
   else counts.statusOther += 1;
 }
 
+// 【補足】req.rawHeaders は [名前, 値, 名前, 値, ...] の平坦な配列（Node の生ヘッダー）。
+// 同名ヘッダーが複数あっても最初の 1 つだけを返す（req.headers だと結合されるため、生の値を使う）。
+// targetName は小文字で渡す前提。
 function firstRawHeader(
   rawHeaders: readonly string[],
   targetName: string,
@@ -106,6 +148,9 @@ function firstRawHeader(
   return undefined;
 }
 
+// 【補足】文字列を UTF-8 で maxBytes 以下に切り詰める。切り詰めた場合は元のバイト数も返す。
+// `(byte & 0xc0) === 0x80` は UTF-8 の継続バイト（マルチバイト文字の 2 バイト目以降）の判定。
+// 切断位置が文字の途中にならないよう、継続バイトでなくなるまで後退する。
 function truncateUtf8(
   value: string,
   maxBytes: number,
@@ -120,6 +165,11 @@ function truncateUtf8(
   };
 }
 
+// 【補足】アクセスログミドルウェアを登録し、コントローラーを返す。daemonLog が無い場合は
+// ミドルウェアを登録せずコントローラーだけ返す（ログ無効時）。monotonicNow は単調増加時計
+// （performance.now()）で、テストで時間を差し替えられるよう引数になっている。
+// 【補足】トークンバケット: tokens は残り予算。refill() が経過時間に応じて回復させ（上限 BURST）、
+// 1 行出すごとに 1 消費する。1 未満なら出力せず抑制件数として数える。
 export function installAccessLogMiddleware(
   app: Application,
   daemonLog: DaemonLogger | undefined,
@@ -133,6 +183,7 @@ export function installAccessLogMiddleware(
   const suppressed = emptySuppressedCounts();
   const suppressedRejects = emptySuppressedCounts();
 
+  // 【補足】Math.max で時計の後退を無視する（負の経過時間で予算が減らないように）。
   const refill = (): void => {
     const now = Math.max(monotonicNow(), refillBaseline);
     tokens = Math.min(
@@ -153,10 +204,15 @@ export function installAccessLogMiddleware(
     rejectRefillBaseline = now;
   };
 
+  // 【補足】抑制件数があれば警告ログとして書き出し、集計をリセットする。
+  // context.with(ROOT_CONTEXT, ...) は OpenTelemetry のアクティブコンテキストを空にして実行する。
+  // 集計警告が、たまたま処理中だったリクエストのトレース（span）に紐付かないようにするため。
   const flushSuppressed = (counts: SuppressedCounts): boolean => {
     if (!daemonLog || counts.suppressed === 0) return false;
     context.with(ROOT_CONTEXT, () => {
       // Snapshot before reset: the logger may read the bag asynchronously.
+      // リセット前にスナップショットを取る（`{ ...counts }` でコピー）。ロガーが値の入れ物を
+      // 非同期に読む可能性があるため。
       daemonLog.warn('access logs suppressed', { ...counts });
     });
     Object.assign(counts, emptySuppressedCounts());
@@ -172,6 +228,7 @@ export function installAccessLogMiddleware(
         flushSuppressed(suppressedRejects);
       } catch {
         // Diagnostic logging must not prevent daemon shutdown.
+        // 診断ログの失敗がデーモンのシャットダウンを妨げてはならない。
       }
     },
   };
@@ -179,6 +236,11 @@ export function installAccessLogMiddleware(
 
   if (!daemonLog) return controller;
 
+  // 【補足】本体のミドルウェア。除外対象:
+  //   - GET /health と POST .../heartbeat（頻繁なポーリングでログが埋まるのを防ぐ）
+  //   - 正常（200）に終わった GET .../events（SSE の長時間接続。完了時のログは不要と判断）
+  // ログはレスポンス送信完了（res の 'finish'）時に出すので、ステータスと所要時間が確定している。
+  // `const { method, path: reqPath } = req` は分割代入で、path を reqPath という名前で取り出している。
   app.use((req, res, next) => {
     const { method, path: reqPath } = req;
     if (
@@ -204,6 +266,10 @@ export function installAccessLogMiddleware(
         );
         // Select the accumulator and the budget BEFORE flushing: a reject
         // flood must never spend an operator token, not even on the flush.
+        // フラッシュより前に集計器と予算を選ぶ。拒否の洪水が運用者用のトークンを、
+        // たとえフラッシュのためであっても消費してはならない。
+        // 【補足】各予算で: (1) 抑制件数が溜まっていて予算があれば 1 トークン使って集計警告を出す、
+        // (2) 予算が尽きていれば今回の行も抑制件数に数えて終了、(3) 予算があれば 1 消費して通常行を出す。
         if (isPreAuthReject) {
           if (suppressedRejects.suppressed > 0 && rejectTokens >= 1) {
             rejectTokens -= 1;
@@ -239,6 +305,9 @@ export function installAccessLogMiddleware(
         // on this line already; this field covers telemetry-off deployments,
         // where it is the only traceId link between a daemon log line and the
         // caller that sent the traceparent header.
+        // テレメトリ有効時は、デーモンのリクエスト span がこの行に既にトレースの接頭辞を付けている。
+        // このフィールドはテレメトリ無効の環境向けで、そこではデーモンのログ行と、traceparent
+        // ヘッダーを送った呼び出し元とを結ぶ唯一の traceId の手がかりになる。
         const inboundTraceId = getDaemonTelemetryInboundTraceId(res);
         const locals = res.locals as Record<string, unknown> | undefined;
         const errorCode =
@@ -251,6 +320,9 @@ export function installAccessLogMiddleware(
           typeof locals?.[ACCESS_LOG_ERROR_REASON_LOCAL] === 'string'
             ? (locals[ACCESS_LOG_ERROR_REASON_LOCAL] as string)
             : undefined;
+        // 【補足】構造化ログのフィールドを組み立てる。条件付きスプレッド `...(cond ? {...} : {})` で、
+        // 値があるフィールドだけを含める（切り詰めた場合は元のバイト数も添える）。
+        // 400 以上は warn、それ未満は info レベルで出す。
         const ctx = {
           route: route.value,
           ...(route.originalBytes
@@ -282,6 +354,7 @@ export function installAccessLogMiddleware(
         else daemonLog.info('request completed', ctx);
       } catch {
         // Logging failure must not affect the request.
+        // ログ出力の失敗がリクエストに影響してはならない。
       }
     });
     next();

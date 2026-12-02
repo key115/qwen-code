@@ -4,6 +4,14 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: /review が起動するレビューエージェントのプロンプト先頭にある
+// 「You are review agent `<role>` — ...」という識別行（identity line）を解析し、
+// 表示用ラベル（`chunk 3` / `agent <role> (round 2)` / `agent <role> (<path>)` など）に変換する。
+// 主な呼び出し元:
+//   - packages/cli/src/commands/review/cost-ledger.ts（labelFromIdentityLine: コスト台帳の行ラベル）
+//   - packages/cli/src/commands/review/lib/coverage.ts（labelFromLaunchPrompt: カバレッジ開示のラベル）
+// 識別行を生成する側は agent-prompt（起動プロンプトの組み立て）で、書式を変えるときはここも合わせる必要がある。
+
 // The identity line `agent-prompt` bakes into every launch it builds —
 // `You are review agent `<role>` — <label>[ (round N)].[ Your file: `<path>`.]`
 // — and the ONE parser for it. Two independent copies existed (cost-ledger's
@@ -39,6 +47,8 @@
 // ここではプロンプト中の任意の文字列でなく役割欄全体を判定するので、先頭と末尾を固定する。
 const CHUNK_ROLE_RE = /^chunk\s+(\d+)\s+of\s+\d+$/i;
 
+// 【補足】識別行そのものの正規表現。キャプチャ1 = バッククォート内の役割名、キャプチャ2 = 残り（ラベル・
+// `(round N)`・`Your file: ...` を含む）。行全体に `^...$` で固定しているので、行の途中に引用された識別行には一致しない。
 const IDENTITY_LINE_RE = /^You are review agent `([^`\n]+)`(.*)$/;
 
 /**
@@ -64,6 +74,8 @@ export function labelFromIdentityLine(line: string): string | null {
   // そのため全行の解析が失敗し、どのラベルも先頭の説明文に戻る事態を防ぐ。
   const m = IDENTITY_LINE_RE.exec(line.replace(/\r$/, ''));
   if (!m) return null;
+  // 【補足】配列の分割代入（destructuring）。先頭要素（一致全体）を読み飛ばし、キャプチャ1・2を role・rest に受け取る。
+  // 以下は優先順位どおりに判定する: 区画担当 → ラウンド番号 → 担当ファイル → 役割名のみ。
   const [, role, rest] = m;
   const chunk = CHUNK_ROLE_RE.exec(role);
   if (chunk) return `chunk ${chunk[1]}`;
@@ -89,6 +101,8 @@ export function labelFromLaunchPrompt(prompt: string): string | null {
   // that a line-array materializes for nothing.
   // 行の配列に分けず、複数行の文字列を一回走査する。
   // カバレッジを調べるたびに全エージェントの記録に対して呼ぶため、差分ほどの長さがあるプロンプトの末尾まで配列に展開する無駄を避ける。
+  // 【補足】`m` フラグ（multiline）で `^` が各行頭に一致する。最初に見つかった識別行 1 行だけを取り出し、
+  // 解析自体は labelFromIdentityLine に任せる（書式の解釈を 1 箇所にまとめるため）。
   const m = /^You are review agent `[^`\n]+`[^\n]*/m.exec(prompt);
   return m ? labelFromIdentityLine(m[0]) : null;
 }

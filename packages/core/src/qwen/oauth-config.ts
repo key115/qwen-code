@@ -16,10 +16,11 @@ export const QWEN_SUBSCRIPTION_BASE_URL =
 export const QWEN_SUBSCRIPTION_MODEL = 'qwen3.8-max';
 export const QWEN_SUBSCRIPTION_WEB_SEARCH_URL =
   'https://api.qwen.ai/api/v1/mcp/web_search';
-// 【補足】設定上の apiKey に入れておくダミー値（プレースホルダー）。実際のアクセストークンは
-// 有効期限があり動的に更新されるため、設定には固定キーを持たせず、リクエスト直前に
-// ContentGenerator（./qwenContentGenerator.ts / ./subscription-content-generator.ts）が本物のトークンに差し替える。
-// modelConfigResolver.ts が ContentGeneratorConfig.apiKey にこの値を設定する。
+// 【補足】設定上の apiKey に入れておくダミー値（プレースホルダー）。SUBSCRIPTION 用と OAUTH 用の 2 つがある。
+// 実際のアクセストークンは有効期限があり動的に更新されるため、設定には固定キーを持たせず、
+// リクエスト時に ContentGenerator が本物のトークンを使う
+// （SUBSCRIPTION 用は ./subscription-content-generator.ts のカスタム fetch、OAUTH 用は ./qwenContentGenerator.ts）。
+// packages/core/src/models/modelConfigResolver.ts が ContentGeneratorConfig.apiKey にこれらの値を設定する。
 export const QWEN_SUBSCRIPTION_TOKEN_PLACEHOLDER =
   'QWEN_SUBSCRIPTION_DYNAMIC_TOKEN';
 export const QWEN_OAUTH_TOKEN_PLACEHOLDER = 'QWEN_OAUTH_DYNAMIC_TOKEN';

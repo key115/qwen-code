@@ -45,7 +45,8 @@
 //    （pointer / pointer-via-tool-search / inline / withheld）を決める。
 // 2. buildAgentDelegationSection() で、その見せ方に応じた文字列を返す。
 // 判定ロジック本体は bundled-reference.ts にあり、workflow-authoring-skill.ts と共有している。
-// agent.ts のコンストラクタで一度だけ呼ばれ、結果がツール説明文に埋め込まれる。
+// agent.ts の AgentTool コンストラクタで resolveAgentDelegationSurface() が一度だけ呼ばれて結果が保持され、
+// 説明文を組み立て直す updateDescriptionAndSchema() のたびに buildAgentDelegationSection() で節が生成される。
 
 import type { Config } from '../config/config.js';
 import { ToolDisplayNames } from '../tools/tool-names.js';

@@ -9,7 +9,23 @@
  *
  * Provides string-level JSON field extraction (no full parse) and head/tail
  * file reading for fast session metadata access on large JSONL files.
+ *
+ * 日本語
+ * セッションのメタデータを効率よく読むための、移植性のあるセッションストレージ用ユーティリティ。
+ *
+ * 文字列レベルでの JSON フィールド抽出（全体をパースしない）と、ファイルの先頭/末尾だけを読む処理を
+ * 提供し、大きな JSONL ファイルでもセッションのメタデータに高速にアクセスできるようにする。
  */
+
+// 【補足】このファイルの役割: 会話記録（セッションのトランスクリプト）は 1 行 1 JSON レコードの JSONL
+// ファイルとして追記保存され、数十 MB に達することがある。セッション一覧（/resume のピッカー等）で
+// 全ファイルを JSON.parse していては遅すぎるため、次の工夫でタイトル等のメタデータだけを高速に読む:
+// - ファイル末尾（と必要なら先頭）の 64KB だけを読む（LITE_READ_BUF_SIZE）
+// - 行全体をパースせず、`"key":"value"` を文字列走査で抜き出す（途中で切れた行にも強い）
+// - 「マネージドセッション」形式（ジャーナル＋スナップショット）のヘッダー/ドメインレコードの判定・読み取り
+// 主な呼び出し元: packages/core/src/services/sessionService.ts（セッション一覧・タイトル取得）、
+// packages/core/src/services/chatRecordingService.ts（記録）、
+// packages/core/src/services/session-transcript-reader.ts、packages/core/src/managed-runtime/** など。
 
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
@@ -28,9 +44,13 @@ import {
 } from './local-managed-journal-snapshot.js';
 import { ManagedSessionRecordError } from './managed-session-format.js';
 
-/** Size of the head/tail buffer for lite metadata reads (64KB). */
+/** Size of the head/tail buffer for lite metadata reads (64KB). （軽量メタデータ読み取りで使う先頭/末尾バッファのサイズ＝64KB。） */
 export const LITE_READ_BUF_SIZE = 64 * 1024;
 
+// 【補足】ファイルが previousSize より大きくなっていれば（別プロセス/別処理が追記した場合）、
+// 最新の末尾 64KB を読み直して { text, size } を返す。大きくなっていなければ undefined。
+// stat と read の間に書き込みが割り込む競合に対して、1 回だけの上限付き再読み込みを行うための部品。
+// fd はファイルディスクリプター（OS が開いたファイルに割り当てる整数）。
 function readLatestTailIfGrown(
   fd: number,
   previousSize: number,
@@ -52,11 +72,17 @@ function readLatestTailIfGrown(
 
 // ---------------------------------------------------------------------------
 // JSON string field extraction — no full parse, works on truncated lines
+// JSON 文字列フィールドの抽出 —— 全体をパースせず、途中で切れた行でも動く
 // ---------------------------------------------------------------------------
 
 /**
  * Unescape a JSON string value extracted as raw text.
  * Only allocates a new string when escape sequences are present.
+ *
+ * 日本語
+ * 生テキストとして抜き出した JSON 文字列値のエスケープを解除する。
+ * エスケープシーケンスがある場合にのみ新しい文字列を割り当てる。
+ * 【補足】`"..."` で囲んで JSON.parse に任せる。不正なエスケープなら元の文字列をそのまま返す。
  */
 export function unescapeJsonString(raw: string): string {
   if (!raw.includes('\\')) return raw;
@@ -67,6 +93,8 @@ export function unescapeJsonString(raw: string): string {
   }
 }
 
+// 【補足】フィールド検索の一致結果。keyOffset: `"key"` の開始位置、valueStart/valueEnd: 値（引用符の内側）の
+// 範囲、nextSearchOffset: 次の検索を始める位置（閉じ引用符の直後）。
 interface JsonStringFieldMatch {
   keyOffset: number;
   valueStart: number;
@@ -78,6 +106,13 @@ function isInlineJsonWhitespace(char: string | undefined): boolean {
   return char === ' ' || char === '\t';
 }
 
+// 【補足】searchFrom 以降で、`"key"` ＋（空白/タブ）＋ `:` ＋（空白/タブ）＋ `"値"` の形をした最初の
+// フィールドを探す。値は閉じ引用符まで（`\"` 等のエスケープを考慮）走査し、途中で改行が出たり、
+// 閉じ引用符が無いまま終わったりした場合（＝クラッシュ等で途中で切れた行）は一致とみなさない。
+// `fieldSearch:` はラベル付き文で、`continue fieldSearch` により内側のループから外側のループの
+// 次の反復へ直接進む（Java のラベル付き continue と同じ）。
+// 注意: 値が文字列でないフィールド（数値・null 等）は対象外。`"key"` が値の中に現れた場合も
+// 形が一致すれば拾ってしまうので、呼び出し側は lineContains 等で行を絞り込む。
 function findNextJsonStringField(
   text: string,
   key: string,
@@ -140,6 +175,11 @@ function findNextJsonStringField(
  * Extracts a simple JSON string field value from raw text without full parsing.
  * Allows same-line spaces/tabs around the colon.
  * Returns the first match, or undefined if not found.
+ *
+ * 日本語
+ * 生テキストから、全体をパースせずに単純な JSON 文字列フィールドの値を抜き出す。
+ * コロンの前後には同じ行内の空白/タブを許す。
+ * 最初の一致を返し、見つからなければ undefined を返す。
  */
 export function extractJsonStringField(
   text: string,
@@ -166,6 +206,20 @@ export function extractJsonStringField(
  *
  * When `lineContains` is provided, only lines containing that substring are
  * considered matches (same semantics as the single-field version).
+ *
+ * 日本語
+ * extractJsonStringField と似ているが、`primaryKey` の「最後の」整形式の出現を探し、その「同じ行」から
+ * `otherKeys` の値をすべて抜き出して返す。`extractLastJsonStringField` を 2 回別々に呼ぶと、古い行が
+ * 一方のフィールドしか持たない場合に別々のレコードから値を拾ってしまう —— この関数は返すフィールドが
+ * すべて同じレコード由来であることを保証する。
+ *
+ * 検証: primaryKey の一致は、その文字列値に正しい閉じ引用符がある場合にのみ数える。クラッシュで途中で
+ * 切れた末尾のレコード（閉じ `"` の無い `"customTitle":"x`）は無視する —— さもないと「最新の一致」の
+ * 競争に勝ってしまい、副フィールドが存在しない部分的な行から抜き出そうとしてしまう。
+ *
+ * `lineContains` が指定された場合、その部分文字列を含む行だけを一致とみなす（単一フィールド版と同じ意味）。
+ * 【補足】戻り値は全キーを持つオブジェクトで、見つからないキーの値は undefined。
+ * `{ [primaryKey]: undefined }` は計算されたプロパティ名（computed property name）の構文。
  */
 export function extractLastJsonStringFields(
   text: string,
@@ -188,6 +242,7 @@ export function extractLastJsonStringFields(
     searchFrom = match.nextSearchOffset;
 
     // Keep metadata matches on the same JSONL record.
+    // メタデータの一致を同じ JSONL レコード（行）内に留める。
     const lineStart = text.lastIndexOf('\n', match.keyOffset) + 1;
     const eol = text.indexOf('\n', match.keyOffset);
     const lineEnd = eol < 0 ? text.length : eol;
@@ -197,6 +252,7 @@ export function extractLastJsonStringFields(
     }
 
     // We accept this match; keep it if it's the latest so far.
+    // この一致を採用する。ここまでで最新なら保持する。
     if (match.keyOffset > bestOffset) {
       bestOffset = match.keyOffset;
       bestLineStart = lineStart;
@@ -221,14 +277,21 @@ export function extractLastJsonStringFields(
  * Distinguishes "the newest record omits this field" from "no such record
  * was in view" — a difference `extractLastJsonStringField` erases, because
  * it keeps looking at older lines until some line does carry the field.
+ *
+ * 日本語
+ * マーカーを含む「最後の」行でフィールドを探した結果。
+ * 「最新のレコードがこのフィールドを省略している」と「そのようなレコードが見える範囲に無かった」を区別する ——
+ * `extractLastJsonStringField` はどこかの行がフィールドを持つまで古い行を探し続けるため、この違いが消えてしまう。
  */
 export interface LastMatchingLineField {
-  /** A line containing the marker was found in the scanned text. */
+  /** A line containing the marker was found in the scanned text. （走査したテキスト内にマーカーを含む行が見つかったか。） */
   matched: boolean;
-  /** The field's value on that line — `undefined` when the line omits it. */
+  /** The field's value on that line — `undefined` when the line omits it. （その行でのフィールドの値 —— 行が省略していれば `undefined`。） */
   value: string | undefined;
 }
 
+// 【補足】パース済みレコードからフィールドを読む関数の型。呼び出し元が自前の（正式な）パーサーで
+// レコードを解釈したい場合に渡す。
 export type MatchingRecordFieldReader = (
   record: unknown,
 ) => LastMatchingLineField;
@@ -237,6 +300,13 @@ export type MatchingRecordFieldReader = (
  * Outcome of {@link readLastMatchingLineFieldSync}. A miss is not one thing:
  * only `absent` proves the record does not exist, and callers that would
  * otherwise fall back to a weaker source need to tell the three apart.
+ *
+ * 日本語
+ * {@link readLastMatchingLineFieldSync} の結果。見つからない場合は 1 種類ではない: レコードが存在しないことを
+ * 証明するのは `absent` だけであり、そうでなければより弱い情報源にフォールバックする呼び出し元は、
+ * 3 つを区別する必要がある。
+ * 【補足】matched を判別子とする判別可能ユニオン（discriminated union）。matched が true なら value を、
+ * false なら reason を持つ。
  */
 export type LastMatchingLineScan =
   | { matched: true; value: string | undefined }
@@ -247,6 +317,12 @@ export type LastMatchingLineScan =
        * - `out-of-window` — the file is larger than the scan window and the
        *   line is not in the tail; a newer record may exist out of reach.
        * - `unreadable` — the file could not be stat'ed, opened, or read.
+       *
+       * 日本語
+       * - `absent` —— ファイル全体を走査し、そのような行は無かった。
+       * - `out-of-window` —— ファイルが走査ウィンドウより大きく、行が末尾に無かった。届かない範囲に
+       *   より新しいレコードがあるかもしれない。
+       * - `unreadable` —— ファイルを stat・オープン・読み取りできなかった。
        */
       reason: 'absent' | 'out-of-window' | 'unreadable';
     };
@@ -271,6 +347,31 @@ export type LastMatchingLineScan =
  * `readRecordField` lets lifecycle callers interpret complete candidates
  * with their authoritative parser. When that parser is present, a malformed
  * newest marker is decisive and cannot expose an older lifecycle value.
+ *
+ * 日本語
+ * マッチするすべての行にわたる `key` の最後の出現ではなく、`lineContains` を含む「最後の行」から `key` を読む。
+ *
+ * ライフサイクル系のレコードでは、これが唯一正しい読み方である。後のエントリーが正当にフィールドを
+ * 落とすレコード群 —— 例えばクリアされた Goal の `goal_state` レコードは `goal: null` を持ち `objective` を
+ * 持たない —— を「フィールドは前のレコードの値のまま」と読んではならない。`matched: true` かつ
+ * `value: undefined` がその答えであり、そもそもそのようなレコードが見えなかったことを意味する
+ * `matched: false` とは異なる。
+ * フィールドを書き始めたが文字列を閉じていない、クラッシュで切れた行はスキップする。フィールドを省略した
+ * 整形式のマッチ行は（それが最新なら）決定的なままである。
+ *
+ * 先頭の部分的な行（バッファの途中から始まる行）は、完全な後半部分のレコードだけを提供する。途中で切れた
+ * 外側のレコードが勝つことはないが、その前半部分に連結された後続のレコードは回復できる。
+ *
+ * `readRecordField` を使うと、ライフサイクル系の呼び出し元は完全な候補を自身の正式なパーサーで解釈できる。
+ * そのパーサーがある場合、壊れた最新のマーカーは決定的であり、古いライフサイクル値を露出させることはない。
+ * 【補足】処理の流れ（末尾から逆向きに lineContains を探す）:
+ * 1. 行全体を JSON.parse できれば、そのレコードで判定する。
+ * 2. できなければ（壊れた行・先頭の部分行）、マーカー直前の `{` から後半部分を切り出してパースを試みる。
+ * 3. それも駄目なら _recoverObjectsFromLine で行内の完全なオブジェクトを回復して試す。
+ * 4. readRecordField 指定時は、マーカーを含む最新行が解釈できなくても「matched: true, value: undefined」で
+ *    打ち切る（古い行の値を誤って採用しないため）。
+ * - wholeLines: true ならテキストの先頭行も完全な行として扱う（ファイル全体を読めた場合）。
+ * - recordMatches: パース済みレコードが本当に対象レコードかを確認する追加の述語。
  */
 export function extractJsonStringFieldFromLastMatchingLine(
   text: string,
@@ -280,6 +381,9 @@ export function extractJsonStringFieldFromLastMatchingLine(
   recordMatches?: (record: unknown) => boolean,
   readRecordField?: MatchingRecordFieldReader,
 ): LastMatchingLineField {
+  // 【補足】line の recordStart 位置の `{` が「独立したレコードの開始」になり得るかを判定する。
+  // 直前が `[` `,` `:` なら外側の JSON の値の一部なので不可。それ以外は、前半部分を簡易走査して
+  // 文字列の内側か、括弧の深さが 0（＝外側の構造の外）であれば可。
   const canStartRecoveredSuffix = (line: string, recordStart: number) => {
     const previous = line.slice(0, recordStart).trimEnd().at(-1);
     if (previous === '[' || previous === ',' || previous === ':') return false;
@@ -337,6 +441,7 @@ export function extractJsonStringFieldFromLastMatchingLine(
         continue;
       } catch {
         // Recover complete records from a malformed physical line below.
+        // 壊れた物理行からの完全なレコードの回復は、以下で行う。
       }
     }
 
@@ -354,6 +459,7 @@ export function extractJsonStringFieldFromLastMatchingLine(
           }
         } catch {
           // The marker does not belong to a complete suffix record.
+          // このマーカーは完全な後半部分のレコードに属していない。
         }
       }
       markerOffset =
@@ -362,6 +468,9 @@ export function extractJsonStringFieldFromLastMatchingLine(
           : line.lastIndexOf(lineContains, markerOffset - 1);
     }
 
+    // 【補足】readRecordField 指定時は、回復したレコードのうち「行内で最新のマーカー位置
+    // （authoritativeMarkerOffset）」に対応するものだけを採用する。より古いマーカーのレコードで
+    // 最新のものを上書きしないためのチェック。
     if (!leadingPartial) {
       const recovered = _recoverObjectsFromLine<unknown>(line);
       for (let i = recovered.length - 1; i >= 0; i--) {
@@ -416,6 +525,22 @@ export function extractJsonStringFieldFromLastMatchingLine(
  *
  * Worst-case I/O: 1 × LITE_READ_BUF_SIZE per file (plus one re-read when a
  * concurrent writer grows the file, matching the sibling reader's bound).
+ *
+ * 日本語
+ * {@link extractJsonStringFieldFromLastMatchingLine} のファイル版: マーカーを含む最後の行を、
+ * 末尾ウィンドウだけから読む。
+ *
+ * 先頭ウィンドウへのフォールバックは意図的に無い。{@link readLastJsonStringFieldSync} がフォールバック
+ * できるのは、タイトルの読み取りは「古く」なることはあっても「間違う」ことはないからである: 先頭にある
+ * タイトルは、そのセッションが実際に持っていたタイトルである。ライフサイクル系のフィールドは違う ——
+ * ウィンドウより大きなファイルで先頭ウィンドウに当たったということは、状態をクリアしたものを含め、
+ * 後続の不明な数のレコードが読めないということであり、その値は信頼できない。`reason: 'absent'` は
+ * 走査がファイル全体を見たことを報告し、呼び出し元が「そのようなレコードは存在しない」と
+ * 「そのようなレコードに届かなかった」を区別できるようにする。
+ *
+ * 最悪の I/O: ファイルあたり 1 × LITE_READ_BUF_SIZE（同時に書き込む者がファイルを伸ばした場合は
+ * もう 1 回の再読み込みが加わり、兄弟の読み取り関数と同じ上限になる）。
+ * 【補足】scratchBuffer: 多数のファイルを順に読むとき、呼び出し元が使い回すバッファ（割り当て削減）。
  */
 export function readLastMatchingLineFieldSync(
   filePath: string,
@@ -462,6 +587,10 @@ export function readLastMatchingLineFieldSync(
 
     // A concurrent writer may have appended a newer lifecycle record between
     // the stat and the read; one bounded re-read catches it.
+    // stat と read の間に、同時に書き込む者がより新しいライフサイクルレコードを追記したかもしれない。
+    // 上限付きの 1 回の再読み込みでそれを捕まえる。
+    // 【補足】最初の読み取りでファイル全体が見えて（absent）、伸びた分も 64KB 以内なら、
+    // 伸びた後の末尾ウィンドウで全追記分を見たことになるので absent と判断してよい。
     const grownTail = readLatestTailIfGrown(fd, firstTail.size, buffer);
     if (grownTail) {
       const fromGrownTail = scanTail(grownTail);
@@ -485,6 +614,7 @@ export function readLastMatchingLineFieldSync(
         fs.closeSync(fd);
       } catch {
         // best-effort: the result is already decided
+        // ベストエフォート: 結果はすでに決まっている（クローズ失敗は無視する）
       }
     }
   }
@@ -498,6 +628,13 @@ export function readLastMatchingLineFieldSync(
  * When `lineContains` is provided, only matches on lines that also contain
  * the given substring are considered. This prevents false matches from user
  * content that happens to contain the same key pattern.
+ *
+ * 日本語
+ * extractJsonStringField と似ているが、「最後の」出現を探す。
+ * 追記されていくフィールド（customTitle、aiTitle など）で、最新のエントリーを優先したい場合に便利。
+ *
+ * `lineContains` が指定された場合、その部分文字列も含む行での一致だけを考慮する。これにより、
+ * たまたま同じキーのパターンを含むユーザーの内容（会話本文）による誤一致を防ぐ。
  */
 export function extractLastJsonStringField(
   text: string,
@@ -513,6 +650,7 @@ export function extractLastJsonStringField(
     searchFrom = match.nextSearchOffset;
 
     // If lineContains is specified, verify the current line contains it
+    // lineContains が指定されていれば、現在の行がそれを含むことを確認する
     if (lineContains) {
       const lineStart = text.lastIndexOf('\n', match.keyOffset) + 1;
       const lineEnd = text.indexOf('\n', match.keyOffset);
@@ -534,6 +672,7 @@ export function extractLastJsonStringField(
 
 // ---------------------------------------------------------------------------
 // File I/O — tail-first scan with head-window fallback
+// ファイル I/O —— 末尾を先に走査し、先頭ウィンドウにフォールバックする
 // ---------------------------------------------------------------------------
 
 /**
@@ -574,6 +713,35 @@ export function extractLastJsonStringField(
  *   allocates per-call — preserves the simple call site for one-off
  *   reads (rename, single-session lookup) while letting `listSessions`
  *   skip the per-file alloc.
+ *
+ * 日本語
+ * JSONL ファイルから JSON 文字列フィールドの値を読み、最新の出現（ファイル順で最後のもの）を返す。
+ *
+ * 上限のある 2 つのウィンドウだけを使い、ファイル全体は決して走査しない:
+ *   1. ファイルの最後の LITE_READ_BUF_SIZE バイトを走査する。これが通常の経路である。
+ *      `ChatRecordingService` が 32KB ごと（タイトルの再アンカー閾値で、末尾ウィンドウのサイズより小さい）、
+ *      および各ライフサイクルイベント（ターン終了、セッション切り替え、シャットダウン、再開）のたびに、
+ *      メタデータレコードを EOF（ファイル末尾）に再アンカー（再書き込み）するため。
+ *   2. 末尾に一致が無ければ、ファイルの最初の LITE_READ_BUF_SIZE バイトを走査する。新しいセッションで
+ *      設定されたメタデータレコードは、ユーザー/アシスタントのターンに押し出される前はオフセット 0 付近に
+ *      置かれるので、再アンカーの不変条件より前のビルドで作られたセッション（旧来のケース）を先頭ウィンドウで拾える。
+ *
+ * どちらのウィンドウにもフィールドが無ければ `undefined` を返す。より強い保証が必要な呼び出し元は、
+ * 書き込み側が先頭または末尾の不変条件を維持するよう手配しなければならない —— 設計上、ここで
+ * ピッカーの応答速度を網羅性と引き換えにすることはしない。
+ *
+ * 通常の最悪 I/O: ファイルあたり 2 × LITE_READ_BUF_SIZE = 128KB。
+ * 最初の stat から末尾での不一致までの間に、同時に書き込む者がファイルを伸ばした場合は、新しい EOF アンカーを
+ * 捕まえるために最新の末尾をもう 1 回読む。再試行回数の上限は固定のまま保つ。
+ *
+ * @param lineContains 一致したフィールドと同じ行に現れなければならない任意の部分文字列。
+ *   {@link extractLastJsonStringField} を参照。
+ * @param scratchBuffer 同じ一覧処理で多数のファイルに再利用する、呼び出し元所有の任意の Buffer。
+ *   {@link LITE_READ_BUF_SIZE} バイト以上必要。各呼び出しでは先頭の `length` バイトだけを書き込み・
+ *   デコードするので、読み取り範囲より後ろの古いデータを見ることはない（今書いたバイトより先は読まない）。
+ *   同じバッファを末尾と先頭の読み取りの両方に使う —— 順番に行うので再利用は安全。省略した場合は
+ *   呼び出しごとに割り当てる —— 単発の読み取り（名前変更、単一セッションの検索）の呼び出しを簡潔に保ちつつ、
+ *   `listSessions` はファイルごとの割り当てを省ける。
  */
 export function readLastJsonStringFieldSync(
   filePath: string,
@@ -591,11 +759,16 @@ export function readLastJsonStringFieldSync(
     // not exist, e.g. Windows) refuses a symlink planted over the session
     // file — defense in depth so a planted link can't redirect a metadata
     // read to an unrelated file (#8227).
+    // O_NOFOLLOW（そのフラグが無い環境、例えば Windows では代替の同一性チェック）により、セッション
+    // ファイルの位置に仕込まれたシンボリックリンクを拒否する —— 仕込まれたリンクでメタデータの読み取りを
+    // 無関係なファイルへ誘導されないための多層防御（#8227）。
     fd = openSyncNoFollow(filePath);
 
     // Phase 1: tail window — fast path. This is where every well-behaved
     // session keeps its current title (ChatRecordingService re-anchors
     // it within the tail window).
+    // フェーズ 1: 末尾ウィンドウ —— 高速経路。正常なセッションはすべて現在のタイトルをここに置いている
+    // （ChatRecordingService が末尾ウィンドウ内に再アンカーする）。
     const tailLength = Math.min(fileSize, LITE_READ_BUF_SIZE);
     const tailOffset = fileSize - tailLength;
     const buffer =
@@ -625,12 +798,16 @@ export function readLastJsonStringFieldSync(
 
     // If the whole file fit in the tail window, head == tail; nothing more
     // to do.
+    // ファイル全体が末尾ウィンドウに収まっていれば、先頭＝末尾なので、これ以上することは無い。
     if (tailOffset === 0) return undefined;
 
     // Phase 2: head window — fallback for legacy sessions and the
     // edge case where the title got written near offset 0 and the
     // re-anchor invariant hasn't kicked in yet (e.g. a session
     // recorded by a build that predates the re-anchor logic).
+    // フェーズ 2: 先頭ウィンドウ —— 旧来のセッションと、タイトルがオフセット 0 付近に書かれ、まだ
+    // 再アンカーの不変条件が効いていないエッジケース（例: 再アンカーのロジックより前のビルドで記録された
+    // セッション）へのフォールバック。
     const headLength = Math.min(fileSize, LITE_READ_BUF_SIZE);
     const headBytes = fs.readSync(fd, buffer, 0, headLength, 0);
     if (headBytes > 0) {
@@ -640,6 +817,10 @@ export function readLastJsonStringFieldSync(
       // silently skipped by the extractor (no terminating `"` before EOS).
       // For boundary-straddling pre-invariant records, that means the title
       // is lost. Truncating at the last newline keeps us on whole lines.
+      // 末尾の不完全な行を捨てる: 先頭ウィンドウ内で始まり、閉じ引用符が 64KB より後ろにあるレコードは、
+      // 抽出関数によって黙ってスキップされる（文字列の終わりより前に終端の `"` が無いため）。
+      // 境界をまたぐ不変条件以前のレコードでは、タイトルが失われることになる。最後の改行で切り詰めれば、
+      // 完全な行だけを扱える。
       const headText =
         headBytes < fileSize
           ? rawHead.slice(0, rawHead.lastIndexOf('\n') + 1)
@@ -659,6 +840,7 @@ export function readLastJsonStringFieldSync(
         fs.closeSync(fd);
       } catch {
         // best-effort: we already have our result (or decided there is none)
+        // ベストエフォート: 結果はすでに得ている（または無いと判断済み）
       }
     }
   }
@@ -676,6 +858,18 @@ export function readLastJsonStringFieldSync(
  *
  * Missing fields (primary or secondary) appear in the returned object with
  * value `undefined`. I/O errors yield `undefined` for every key.
+ *
+ * 日本語
+ * {@link readLastJsonStringFieldSync} と似ているが、同じ一致行から複数のフィールドを不可分に
+ * （1 回のファイル走査で、整合した組として）抜き出す。
+ *
+ * 主キー（primaryKey）が「勝つ」行を決める（`lineContains` も含む行での最新の出現）。要求された他の
+ * フィールドはすべてその同じ行から取り出す —— それより前や後のレコードからは決して取らない —— ので、
+ * 呼び出し元は整合したレコードのスナップショットを得られる。ペイロードのフィールドとそのメタデータが
+ * 対になったレコード（例: `customTitle` + `titleSource`）で便利。
+ *
+ * 見つからないフィールド（主・副とも）は、返されるオブジェクトに値 `undefined` として現れる。
+ * I/O エラーの場合はすべてのキーが `undefined` になる。
  */
 export function readLastJsonStringFieldsSync(
   filePath: string,
@@ -698,10 +892,13 @@ export function readLastJsonStringFieldsSync(
     // not exist, e.g. Windows) refuses a symlink planted over the session
     // file — defense in depth so a planted link can't redirect a metadata
     // read to an unrelated file (#8227).
+    // （単一フィールド版と同じ）シンボリックリンクを拒否してオープンする多層防御（#8227）。
     fd = openSyncNoFollow(filePath);
 
     // Phase 1: tail window fast path. See the single-field variant for
     // the head-or-tail invariant and buffer-pool semantics.
+    // フェーズ 1: 末尾ウィンドウの高速経路。先頭または末尾の不変条件とバッファ使い回しの意味については
+    // 単一フィールド版を参照。
     const tailLength = Math.min(fileSize, LITE_READ_BUF_SIZE);
     const tailOffset = fileSize - tailLength;
     const buffer =
@@ -735,11 +932,13 @@ export function readLastJsonStringFieldsSync(
 
     // Phase 2: head window — fallback for legacy sessions written
     // before the title-anchor invariant existed.
+    // フェーズ 2: 先頭ウィンドウ —— タイトルアンカーの不変条件ができる前に書かれた旧来のセッションへのフォールバック。
     const headLength = Math.min(fileSize, LITE_READ_BUF_SIZE);
     const headBytes = fs.readSync(fd, buffer, 0, headLength, 0);
     if (headBytes > 0) {
       const rawHead = buffer.toString('utf-8', 0, headBytes);
       // Truncate to whole lines — see the single-field variant for why.
+      // 完全な行に切り詰める —— 理由は単一フィールド版を参照。
       const headText =
         headBytes < fileSize
           ? rawHead.slice(0, rawHead.lastIndexOf('\n') + 1)
@@ -762,11 +961,16 @@ export function readLastJsonStringFieldsSync(
         fs.closeSync(fd);
       } catch {
         // best-effort
+        // ベストエフォート
       }
     }
   }
 }
 
+// 【補足】従来形式（レガシー）のセッションファイルからタイトル情報を読む。
+// `"subtype":"custom_title"` を含む最新の行から customTitle とその由来 titleSource
+// （'auto' = AI が自動生成 / 'manual' = ユーザーが /rename 等で設定）を同じレコードから取り出す。
+// 呼び出し元: packages/core/src/services/sessionService.ts（セッション一覧のタイトル表示）など。
 export function readSessionTitleInfoFromFileSync(
   filePath: string,
   scratchBuffer?: Buffer,
@@ -793,6 +997,16 @@ export function readSessionTitleInfoFromFileSync(
  * reference, so the writer and every reader must derive it identically -- a
  * second derivation that disagreed would leave published bodies unreadable.
  * Structurally a `ManagedSessionKey`, defined here so `utils/` stays a leaf.
+ *
+ * 日本語
+ * ローカルに保存されたセッションの Managed セッションキー。
+ *
+ * このキーはログのレコードと、それらが参照するリソース本体の両方を指し示すので、書き込み側とすべての
+ * 読み取り側はまったく同じ方法で導出しなければならない —— 食い違う 2 つ目の導出があると、公開済みの
+ * 本体が読めなくなる。構造的には `ManagedSessionKey` だが、`utils/` を依存の末端（leaf）に保つため
+ * ここで定義している。
+ * 【補足】tenantId は常に 'local'、workspaceId はプロジェクトルートのハッシュ。
+ * TypeScript は構造的型付け（structural typing）なので、同じ形のオブジェクトなら型名が違っても代入できる。
  */
 export function localManagedSessionKey(
   projectRoot: string,
@@ -809,6 +1023,12 @@ export function localManagedSessionKey(
  * Session-owned Managed resources live beside the session under the controlled
  * runtime base directory. Defined here so `utils/` stays a leaf layer and the
  * resource store and this reader cannot drift apart.
+ *
+ * 日本語
+ * セッションが所有する Managed リソースは、管理されたランタイムのベースディレクトリ配下で、セッションの
+ * 隣に置かれる。`utils/` を末端の層に保ち、リソースストアとこの読み取り処理が食い違わないよう、ここで定義する。
+ * 【補足】sessionId がパス区切りや `..` を含むとディレクトリトラバーサル（意図しない場所への到達）に
+ * なり得るため、単一のパス要素であることを検査してから `<base>/resources/<sessionId>` を返す。
  */
 export function managedSessionResourceRoot(
   runtimeBaseDir: string,
@@ -824,6 +1044,11 @@ export function managedSessionResourceRoot(
  * Checked directly rather than through `path.basename` so the guard holds even
  * where `node:path` is stubbed, and so it cannot be weakened by a platform's
  * separator handling.
+ *
+ * 日本語
+ * `path.basename` を使わず直接チェックする。`node:path` がスタブ化されている環境でもガードが成り立ち、
+ * またプラットフォームごとの区切り文字の扱いによって弱められないようにするため。
+ * 【補足】空文字、`/` や `\` を含むもの、`.`、`..` を拒否する。
  */
 export function isSinglePathSegment(value: string): boolean {
   return (
@@ -831,12 +1056,20 @@ export function isSinglePathSegment(value: string): boolean {
   );
 }
 
+// 【補足】Managed セッション形式のレコードを見分けるための subtype 名と、行の絞り込みに使う
+// 文字列マーカー（JSON.parse 前の高速な事前フィルター）。
 const MANAGED_HEADER_SUBTYPE = 'managed_session_header_v1';
 const MANAGED_HEADER_MARKER = `"subtype":"${MANAGED_HEADER_SUBTYPE}"`;
 const EXECUTION_ENGINE_SUBTYPE = 'session_execution_engine';
 const MANAGED_METADATA_MARKER = '"domain":"session_metadata"';
 const MANAGED_SOURCE_MARKER = '"domain":"session_source"';
 
+// 【補足】テキスト（複数行の JSONL）から、marker を含み「コミット済み」の domain イベント行のうち最新のものを返す。
+// Managed セッションのログでは、イベント（managed_session_event_v1）を書いた後に、その連番範囲
+// （firstSequence〜lastSequence）を確定するコミットレコード（managed_session_commit_v1）を書く。
+// 末尾から逆向きに走査し、まずコミットレコードで範囲を得て、その範囲内の 'domain.committed' イベントで
+// marker を含む行を探す。コミットされていない（書きかけの）イベントは無視される。
+// 最後の行は不完全な可能性があるので pop() で捨てる。JSON.parse の例外は呼び出し元の catch に任せる。
 function lastCommittedDomainLine(
   text: string,
   marker: string,
@@ -893,6 +1126,17 @@ function lastCommittedDomainLine(
  * The header must parse as a record of its own subtype: literal marker text
  * left in a legacy line by an interrupted or glued append does not make the
  * transcript Managed.
+ *
+ * 日本語
+ * トランスクリプトが Managed セッションのヘッダーを持つなら true。
+ *
+ * 積極的な識別である。実行エンジンの読み取り処理は、完全性の診断があるトランスクリプトには
+ * `unavailable` を報告するため、従来（Legacy）セッションを後退させずに Legacy 専用の操作を制限する
+ * ゲートとしては使えない —— それとは異なる。
+ *
+ * ヘッダーは、それ自身の subtype のレコードとしてパースできなければならない: 中断された追記や連結された
+ * 追記によって従来形式の行に残ったマーカー文字列は、トランスクリプトを Managed にしない。
+ * 【補足】先頭 64KB でヘッダーを探し、無ければローカルジャーナル（スナップショット形式）のヘッダーを確認する。
  */
 export function isManagedSessionTranscriptSync(
   filePath: string,
@@ -908,7 +1152,7 @@ export function isManagedSessionTranscriptSync(
   }
 }
 
-/** True for a parsed record that is itself the Managed Session header. */
+/** True for a parsed record that is itself the Managed Session header. （パース済みレコードがそれ自体 Managed セッションのヘッダーなら true。） */
 function isManagedHeaderRecord(record: unknown): boolean {
   if (!record || typeof record !== 'object') return false;
   const { type, subtype } = record as Record<string, unknown>;
@@ -919,6 +1163,13 @@ function isManagedHeaderRecord(record: unknown): boolean {
  * The first Managed header record of the head, when one parses. Lines are
  * parsed the way the owner reader parses them — a `\u`-spelled marker
  * counts, raw marker text inside an unparseable or glued line does not.
+ *
+ * 日本語
+ * パースできる場合、先頭部分にある最初の Managed ヘッダーレコード。行は所有者の読み取り処理と同じ方法で
+ * パースする —— `\u` で綴られたマーカーは数えるが、パースできない行や連結された行の中の生のマーカー文字列は
+ * 数えない。
+ * 【補足】JSON では `"s"` を `"s"` のようにも書けるため、`\u` を含む行はマーカーが見えなくても
+ * パースして確認する。
  */
 function findManagedHeaderRecord(
   head: string,
@@ -955,6 +1206,19 @@ function headCarriesManagedHeader(head: string, filePath: string): boolean {
  * Gates executing, recording, renaming and forking a session with Legacy.
  * Operations that depend on the Managed Session log format use
  * {@link isManagedSessionTranscriptSync}: an owner record alone is no log.
+ *
+ * 日本語
+ * トランスクリプトが Managed エンジンの所有であると積極的に識別できるなら true: Managed セッションの
+ * ヘッダーを持つか、`managed` を指名する実行エンジンの所有者レコードを持つ場合。大きな最初の所有者レコードは
+ * 表示用ウィンドウを超えることがあるので、必要なら上限付きの制御レコード 1 件として読む。
+ *
+ * 行は所有者の読み取り処理と同じ方法でパースするので、所有者レコードが丸ごとパースできれば、他のレコードと
+ * 同じ行を共有していても数える。行をパースするのは、その行が所有者の subtype を指名し得る場合だけ: 文字どおりに、
+ * または `\u` エスケープ（その文字やアンダースコアを綴れる唯一の JSON エスケープ）を通じて。
+ *
+ * Legacy でのセッションの実行・記録・名前変更・フォークを制限する（ゲートする）。
+ * Managed セッションのログ形式に依存する操作は {@link isManagedSessionTranscriptSync} を使う:
+ * 所有者レコードだけではログにならない。
  */
 export function isManagedExecutionTranscriptSync(filePath: string): boolean {
   return readManagedExecutionEvidenceSync(filePath) === true;
@@ -964,6 +1228,12 @@ export function isManagedExecutionTranscriptSync(filePath: string): boolean {
  * The evidence {@link isManagedExecutionTranscriptSync} looks for, telling a
  * transcript whose head cannot be read (`undefined`) apart from one that is
  * missing or empty (`false`).
+ *
+ * 日本語
+ * {@link isManagedExecutionTranscriptSync} が探す証拠。先頭が読めないトランスクリプト（`undefined`）と、
+ * 存在しないか空のトランスクリプト（`false`）を区別する。
+ * 【補足】戻り値は true / false / undefined の 3 値。ENOENT（ファイルが無い）は false、それ以外の
+ * 読み取りエラーは undefined（判断不能）。
  */
 export function readManagedExecutionEvidenceSync(
   filePath: string,
@@ -979,6 +1249,8 @@ export function readManagedExecutionEvidenceSync(
   // One parse pass serves both gates; a line is parsed only when it could
   // name the header subtype (the wrapped marker) or the owner subtype (the
   // bare string), literally or through a `\u` escape.
+  // 1 回のパースで両方のゲートに使う。行をパースするのは、ヘッダーの subtype（引用符付きのマーカー）
+  // または所有者の subtype（裸の文字列）を、文字どおりまたは `\u` エスケープで指名し得る場合だけ。
   const found = head.split('\n').some((line) => {
     if (
       !line.includes(MANAGED_HEADER_MARKER) &&
@@ -1014,6 +1286,12 @@ export function readManagedExecutionEvidenceSync(
  * engine is `managed`. It is the one definition of that positive evidence.
  * The owner reader validates owner records more strictly and reports one it
  * rejects as unavailable, never as Legacy.
+ *
+ * 日本語
+ * パース済みのトランスクリプトのレコードが Managed エンジンを所有者として指名していれば true:
+ * 実行エンジンの subtype を持つ system レコードで、ペイロードの engine が `managed` のもの。
+ * この積極的な証拠の唯一の定義である。所有者の読み取り処理は所有者レコードをより厳密に検証し、拒否したものは
+ * Legacy ではなく unavailable として報告する。
  */
 export function isManagedOwnerRecord(record: unknown): boolean {
   if (!record || typeof record !== 'object') return false;
@@ -1027,6 +1305,7 @@ export function isManagedOwnerRecord(record: unknown): boolean {
   );
 }
 
+// 【補足】先頭ウィンドウを読む（例外を投げない版）。空ファイルや読み取りエラーは undefined。
 function readTranscriptHeadSync(
   filePath: string,
   scratchBuffer?: Buffer,
@@ -1039,7 +1318,7 @@ function readTranscriptHeadSync(
   }
 }
 
-/** The head window, or `''` for an empty transcript; throws when unreadable. */
+/** The head window, or `''` for an empty transcript; throws when unreadable. （先頭ウィンドウ。空のトランスクリプトなら `''`。読めなければ例外を投げる。） */
 function readTranscriptHeadOrThrowSync(
   filePath: string,
   scratchBuffer?: Buffer,
@@ -1061,7 +1340,7 @@ function readTranscriptHeadOrThrowSync(
       try {
         fs.closeSync(fd);
       } catch {
-        /* best-effort */
+        /* best-effort （ベストエフォート: クローズ失敗は無視する） */
       }
     }
   }
@@ -1079,6 +1358,18 @@ function readTranscriptHeadOrThrowSync(
  *
  * Ordinary layouts use head/tail windows; snapshot layouts read their complete
  * committed tail and manifest anchor.
+ *
+ * 日本語
+ * Managed セッションはタイトルを、本体がリソースストアにあるコミット済みの `session_metadata` ドメイン
+ * レコードに保持する。そのため `custom_title` レコードを探す従来の走査では何も見つからず、空のタイトルを
+ * 報告してしまう。
+ *
+ * トランスクリプトが Managed でなければ `undefined` を返し、呼び出し元は従来の読み取り処理にフォールバックする。
+ * 一度も名前変更されていない Managed セッション（本当にカスタムタイトルが無い）には `{}` を返す。
+ * 表示は寛容に保つ: 本体が読めない場合は、セッション一覧に例外を投げ込むのではなく `{}` を返す。
+ *
+ * 通常のレイアウトでは先頭/末尾のウィンドウを使う。スナップショットのレイアウトでは、コミット済みの末尾全体と
+ * マニフェストのアンカーを読む。
  */
 export function readManagedSessionTitleInfoSync(
   filePath: string,
@@ -1110,6 +1401,13 @@ export function readManagedSessionTitleInfoSync(
  *
  * Returns `undefined` when the transcript is not Managed, so the caller falls
  * back to the legacy reader, and `{}` for a Managed session with no source.
+ *
+ * 日本語
+ * Managed セッションの作成元（ソース）。タイトルと同じ方法で読む: そのレコードはコミット済みの
+ * `session_source` ドメイン本体にあるので、`session_source` 行を探す従来の走査では何も見つからない。
+ *
+ * トランスクリプトが Managed でなければ `undefined` を返して呼び出し元を従来の読み取り処理に
+ * フォールバックさせ、ソースの無い Managed セッションには `{}` を返す。
  */
 export function readManagedSessionSourceSync(
   filePath: string,
@@ -1155,6 +1453,25 @@ export function readManagedSessionSourceSync(
  *
  * Ordinary layouts use head/tail windows. Snapshot layouts scan the complete
  * committed physical tail before falling back to the manifest anchor.
+ *
+ * 日本語
+ * ドメインのマーカーに対応する最新のコミット済みレコードを見つけ、その本体を読む。
+ *
+ * `undefined` はトランスクリプトが Managed ヘッダーを持たないことを意味する。呼び出し元はこれによって
+ * 「Managed ではないので従来の読み取り処理を使う」と「Managed だが報告するものが無い」（`{}`）を区別する。
+ * 表示は寛容に保つ: 本体が読めない場合は、セッション一覧への例外ではなく後者として扱う。
+ *
+ * 通常のレイアウトは先頭/末尾のウィンドウを使う。スナップショットのレイアウトは、マニフェストのアンカーに
+ * フォールバックする前に、コミット済みの物理的な末尾全体を走査する。
+ * 【補足】処理の流れ:
+ * 1. 先頭 64KB から Managed ヘッダーレコードを探し、ローカルジャーナルのヘッダーも確認する。
+ * 2. ジャーナルが 'managed-session/2'（スナップショット形式）なら、スナップショットから本体を読む。
+ * 3. ヘッダーに記録された sessionId からリソースのルートディレクトリを決める（ファイル名は信用しない）。
+ * 4. 末尾ウィンドウ（無ければ先頭）から最新のコミット済みドメイン行を探し、recordRef（kind / resourceId /
+ *    byteLength / digest）を取り出す。
+ * 5. リソースファイルを読み、サイズと SHA-256 ダイジェストが一致した場合のみ JSON として返す
+ *    （改ざん・書きかけのファイルを検出）。
+ * いずれかで例外が出たら `{}` を返す。
  */
 function readManagedDomainBodySync(
   filePath: string,
@@ -1178,6 +1495,8 @@ function readManagedDomainBodySync(
     const headText = buffer.toString('utf-8', 0, headBytes);
     // Classify the way the header gates do: a parsed header record, not raw
     // marker text a glued legacy line may carry.
+    // ヘッダーによるゲートと同じ方法で分類する: 連結された従来形式の行が持ち得る生のマーカー文字列ではなく、
+    // パースできたヘッダーレコードで判断する。
     const header = findManagedHeaderRecord(headText, filePath) as
       | { managedSession?: { sessionKey?: { sessionId?: unknown } } }
       | undefined;
@@ -1201,6 +1520,7 @@ function readManagedDomainBodySync(
 
     /* The recorded identity, not the file name, decides where the resources
        live. */
+    // リソースの置き場所を決めるのは、ファイル名ではなく記録された識別子である。
     const recordedId = header.managedSession?.sessionKey?.sessionId;
     if (typeof recordedId !== 'string' || recordedId.length === 0) return {};
     const resourceRoot = managedSessionResourceRoot(runtimeBaseDir, recordedId);
@@ -1258,7 +1578,7 @@ function readManagedDomainBodySync(
       try {
         fs.closeSync(fd);
       } catch {
-        /* best-effort */
+        /* best-effort （ベストエフォート: クローズ失敗は無視する） */
       }
     }
   }

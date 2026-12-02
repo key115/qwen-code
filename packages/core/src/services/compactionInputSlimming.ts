@@ -9,10 +9,10 @@
 // - slimCompactionInput(): 画像・PDF などのインラインメディアをプレースホルダー文字列に置き換え、
 //   必要に応じて署名なし思考（thought）の削除や、HTTP 413 対策の長文切り詰めを行う。
 //   chatCompressionService.ts の圧縮処理から呼ばれる。
-// - estimatePartChars() / estimateContentChars(): tokenEstimation.ts、llm-chat.ts、client.ts、
-//   microcompaction/microcompact.ts など多数から、履歴サイズの見積もりに使われる。
+// - estimatePartChars() / estimateContentChars(): tokenEstimation.ts、microcompaction/microcompact.ts、
+//   tools/tool-output-size.ts、cli の contextCommand.ts などから、履歴サイズの見積もりに使われる。
 // - resolveCompactionTuning() / resolveSlimmingConfig(): 圧縮後に復元するファイル数・画像数や
-//   スクリーンショット起因の自動圧縮しきい値を決める（postCompactAttachments.ts などが利用）。
+//   スクリーンショット起因の自動圧縮しきい値を決める（chatCompressionService.ts、core/llm-chat.ts などが利用）。
 // - 切り詰め時に <system-reminder> などの「封筒（envelope）」タグが閉じられないまま残ると、
 //   後続のすべてが封筒の中身と誤解されるため、閉じタグを補う処理（truncateKeepingEnvelopes）を持つ。
 import type { Content, Part } from '@google/genai';
@@ -49,7 +49,7 @@ import {
  *
  * この関数は入力を決して書き換えない（mutate しない）。新しい `Content[]` を返す
  * （変更が無かった場合は、入力と同一参照のものを返す）。
- * 【補足】この JSDoc は直下の定数ではなく、下の slimCompactionInput() を含むモジュール全体の説明。
+ * 【補足】この JSDoc は直下の定数の説明ではなく、内容上は下の slimCompactionInput() の説明（定義から離れた位置に置かれている）。
  */
 
 // 【補足】画像 1 枚あたりの推定トークン数の既定値。環境変数 QWEN_IMAGE_TOKEN_ESTIMATE や

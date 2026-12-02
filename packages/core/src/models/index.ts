@@ -4,6 +4,10 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: models モジュールの公開窓口（バレル: barrel ファイル）。
+// 各ファイルの型・クラス・関数をまとめて再エクスポートし、packages/core/src/index.ts から
+// `export ... from './models/index.js'` でパッケージ外へ公開される。
+// `type X` 付きの再エクスポートは型のみで、コンパイル後の JS には残らない（verbatimModuleSyntax 対応）。
 export {
   type ModelWireApi,
   type ModelCapabilities,

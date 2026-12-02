@@ -4,6 +4,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: ユーザーメモリ（プロジェクト横断の User Memory）を整理・統合する
+// 「dream」処理を、フォークしたサブエージェント（forked agent）に実行させる。
+// - USER_DREAM_SYSTEM_PROMPT: サブエージェント向けのシステムプロンプト（ルール集）
+// - buildUserConsolidationTaskPrompt: 具体的な作業指示（タスクプロンプト）を組み立てる
+// - planUserAutoMemoryDreamByAgent: 権限を絞った設定でサブエージェントを起動する
+// 呼び出し元: packages/core/src/memory/user-dream.ts の runManagedUserAutoMemoryDream()。
+// 【補足】プロンプト文字列は LLM に渡す固定文言なので変更してはならない。
 import type { Config } from '../config/config.js';
 import {
   runForkedAgent,
@@ -25,9 +32,13 @@ import {
   MEMORY_FRONTMATTER_EXAMPLE,
 } from './prompt.js';
 
+// 【補足】サブエージェントの既定の上限（ターン数と実行時間）。設定値があればそちらを優先する。
 const MAX_TURNS = 8;
 const MAX_TIME_MINUTES = 5;
 
+// 【補足】システムプロンプトの要点: User Memory ディレクトリだけを扱う／pinned/ 配下は読み取り専用／
+// 意味的な重複は 1 ファイルに統合／1 ファイル 1 事実／frontmatter に category・usage_scenarios・
+// keywords を必ず書く／MEMORY.md（インデックス）は編集しない（ランタイムが再構築する）。
 const USER_DREAM_SYSTEM_PROMPT = `You are consolidating durable, cross-project User Memory for an AI coding assistant.
 
 You may use only the supplied User Memory directory. Do not infer project-specific facts, inspect project files, or read session transcripts.
@@ -48,6 +59,13 @@ Rules:
 Memory file format reference:
 ${MEMORY_FRONTMATTER_EXAMPLE.join('\n')}`;
 
+// 【補足】サブエージェントへのタスク指示を組み立てる。内容は大きく 2 部構成:
+// 1. "Inspect and consolidate": ファイルを読み、メタデータの補完・重複除去・長すぎるメモリの圧縮／分割を行う。
+//    keywordVocabularySnapshot（既存キーワードの一覧、writer-keyword-vocabulary.ts で生成）を
+//    渡すと、既存語彙に揃えたキーワード付けを促せる。
+// 2. "Schedule safe deletions": エージェント自身はファイルを削除せず、削除予定を
+//    DREAM_OPERATIONS_FILENAME の JSON に書く。実際の削除は dream-operations.ts の
+//    applyDreamOperations() がランタイム側で検証してから行う（安全のため）。
 export function buildUserConsolidationTaskPrompt(
   memoryRoot: string,
   options: { keywordVocabularySnapshot?: string } = {},
@@ -92,6 +110,15 @@ export function buildUserConsolidationTaskPrompt(
   ].join('\n');
 }
 
+// 【補足】ユーザーメモリ dream 用のサブエージェントを起動し、結果を返す。
+// 手順:
+// 1. 既存のユーザーメモリをスキャン（失敗しても空配列で続行）してキーワード語彙を作る。
+// 2. createMemoryScopedAgentConfig で「ユーザーメモリのみ読み書き可・プロジェクトメモリ不可・
+//    pinned/ 保護」に制限した Config を作る（サンドボックス的な権限制限）。
+// 3. runForkedAgent で、ファイル読み書き系ツール（read_file / grep / ls / write_file / edit）だけを
+//    渡して実行する。suppressChatRecording でこの会話はセッション記録に残さない。
+// 4. 完了（'completed'）以外なら例外を投げる。
+// abortSignal（中断シグナル AbortSignal）は呼び出し元（manager.ts）からのキャンセル用。
 export async function planUserAutoMemoryDreamByAgent(
   config: Config,
   projectRoot: string,
@@ -131,6 +158,11 @@ export async function planUserAutoMemoryDreamByAgent(
     // No cancelled arm: on the only path that produces one, the manager
     // marks the record 'cancelled' before aborting and then skips the
     // error update, so this text would never reach anyone.
+    //
+    // 日本語
+    // キャンセル用の分岐は設けていない。キャンセルが発生する唯一の経路では、マネージャーが
+    // 中断（abort）する前にレコードを 'cancelled' にし、その後のエラー更新をスキップするので、
+    // ここのメッセージは誰にも届かないため。
     throw new Error(
       terminateReasonMessage(result.terminateReason, 'User Dream agent failed'),
     );

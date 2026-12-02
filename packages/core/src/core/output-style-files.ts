@@ -45,7 +45,7 @@ export const OUTPUT_STYLES_DIR_NAME = 'output-styles';
  *
  * 日本語
  * これより大きいスタイルファイルはスキップする（スタイルはプロンプトであって文書ではない）。
- * この上限は、システムプロンプトに注入されるファイルテキストの社内標準上限である
+ * この上限は、システムプロンプトに注入されるファイルテキストに対するこのコードベース共通の上限である
  * `LOOP_TASK_FILE_MAX_BYTES` と同じ。このサイズのスタイルファイルでも、セッション中の毎リクエストで
  * 約 6k トークンを消費する。
  */
@@ -438,8 +438,8 @@ async function readBoundedStyleFile(readPath: string): Promise<Buffer> {
  * `confineTo` はスタイルファイルが解決先として収まるべきルート: プロジェクトスタイルなら
  * プロジェクトルート、ユーザースタイルならユーザーのルート。
  * 【補足】【注意: 実装との差異】コメントではユーザー側を「`~/.qwen` root」としているが、実際の呼び出し
- * （loadOutputStyleCatalog）では getUserOutputStylesRoot() が返すホームディレクトリ（QWEN_HOME
- * 指定時のみ ~/.qwen 相当）が渡される。
+ * （loadOutputStyleCatalog）では getUserOutputStylesRoot() の値、すなわち通常はホームディレクトリ（QWEN_HOME
+ * 指定時は Storage.getGlobalQwenDir() が返すディレクトリ）が渡される。
  */
 export async function loadOutputStylesFromDir(
   dir: string,

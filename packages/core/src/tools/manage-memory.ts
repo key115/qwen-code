@@ -13,7 +13,8 @@ import { BaseDeclarativeTool, BaseToolInvocation, Kind } from './tools.js';
 import { ToolDisplayNames, ToolNames } from './tool-names.js';
 
 // 【補足】このファイルの役割: LLM 向けツール `manage_memory` の実装。ユーザーが「覚えて / 更新して /
-// 忘れて」と明示したときだけ、長期メモリ（プロジェクトをまたいで保持される事実）を追加・更新・削除する。
+// 忘れて」と明示したときだけ、長期メモリ（セッションをまたいで保持される事実。スコープは
+// ユーザー / プロジェクト）を追加・更新・削除する。
 // - remember: ../memory/remember.ts の runManagedRememberByAgent() に委譲（エージェントが適切な
 //   メモリファイルとスコープを判断して書き込む）。
 // - forget: Config.getMemoryManager().forget() で該当エントリを削除。

@@ -59,9 +59,10 @@ const debugLogger = createDebugLogger('RESPONSES_CONVERTER');
 
 // 【補足】このファイルの役割: Gemini 形式（@google/genai の Content / Part / Tool）と
 // OpenAI Responses API 形式（input アイテム、SSE イベント）の相互変換を行う。
-// 主な公開関数（すべて responses-pipeline.ts から呼ばれる）:
+// 主な公開関数（normalizeResponsesParameters 以外は responses-pipeline.ts から呼ばれる）:
 // - convertGeminiContentsToResponsesInput: 会話履歴（Content[]）→ Responses の input アイテム配列
-// - convertGeminiToolsToResponsesTools / normalizeResponsesParameters: ツール宣言 → Responses の tools
+// - convertGeminiToolsToResponsesTools: ツール宣言 → Responses の tools
+//   （パラメータスキーマの正規化に、このファイル内で normalizeResponsesParameters を使う）
 // - cleanOrphanedFunctionCalls: 対応する結果の無い function_call などを除去
 // - convertResponsesEventToGemini + ResponsesStreamState: SSE イベント → GenerateContentResponse
 // 送信形式のベンダー差異は responses-dialect.ts の ResponsesWireDialect（能力フラグ）で吸収する。
@@ -1420,7 +1421,7 @@ export function convertGeminiContentsToResponsesInput(
         // 【補足】出力アイテムの種類を決める: custom_tool_call の結果は文字列のみの custom_tool_call_output、
         // インライン画像があれば [テキスト, 画像...] の配列を output に持つ function_call_output、
         // それ以外は文字列 output の function_call_output。
-        // 【注意】fr.id が無い場合に合成した call_id は対応する function_call 側の ID と一致しないため、
+        // 【補足】fr.id が無い場合に合成した call_id は対応する function_call 側の ID と一致しないため、
         // 後段の cleanOrphanedFunctionCalls で孤立ペアとして除去されうる【推測】。
         const callId = fr.id || `call_${Date.now()}_${callIdCounter++}`;
         if (isCustomToolOutput) {

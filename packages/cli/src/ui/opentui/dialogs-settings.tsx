@@ -15,7 +15,24 @@
  * original key binding and footer string. Settings data and side effects
  * reuse the framework-neutral utils/settingsUtils helpers, so the rows are
  * sourced from the same schema as the ink dialog.
+ *
+ * 日本語
+ * ink 版 `/settings` ダイアログ（ui/components/SettingsDialog.tsx）の OpenTUI 版: Settings/Status/Stats の
+ * 上部タブバー、検索ボックス、窓表示される設定リスト（真偽値のトグル、列挙値の巡回、数値/文字列の
+ * インライン編集、ui.theme のようなサブダイアログ行）、Tab で切り替えるスコープ選択モード、説明行、
+ * 再起動の案内、そして元のすべてのキー割り当てとフッター文言を備える。設定データと副作用は
+ * フレームワーク非依存の utils/settingsUtils ヘルパーを再利用するので、行は ink 版ダイアログと
+ * 同じスキーマから生成される。
  */
+
+// 【補足】このファイルの役割: `/settings` ダイアログの OpenTUI 版。前半は export された純粋関数
+// （タブ名、行の生成・検索フィルター、トグル値の計算、編集値の解析、編集バッファ操作）で、
+// 単体テスト dialogs-settings.test.ts から直接検証される。後半の OpenTuiSettingsDialog が本体で、
+// 3 つのタブ（settings: 設定一覧 / status: `/status` と同じシステム情報 / stats: OpenTuiStatsDialog を埋め込み）と、
+// settings タブ内の 3 つのフォーカス領域（tabs / search / list）、およびスコープ選択モードを持つ。
+// 設定の保存は config/settingsUtils.ts の saveModifiedSettings で LoadedSettings に書き込み、
+// 再起動が必要な設定（requiresRestart）は再起動案内を出して `r` キーで onRestartRequest を呼ぶ。
+// 呼び出し元: opentui-dialog-mount.tsx。
 
 import { useEffect, useState } from 'react';
 import { useKeyboard, useTerminalDimensions } from '@opentui/react';
@@ -73,6 +90,7 @@ import { OpenTuiStatsDialog } from './dialogs-stats-skills.js';
 import { followScrollOffset, wrappedRows } from './dialogs-core.js';
 import { clampDialogHeight } from '../utils/layoutUtils.js';
 
+// 【補足】上部タブの種類（文字列リテラルのユニオン型）と、Tab キーで巡回する順序。
 export type SettingsTab = 'settings' | 'status' | 'stats';
 
 export const SETTINGS_TAB_ORDER: readonly SettingsTab[] = [
@@ -81,6 +99,7 @@ export const SETTINGS_TAB_ORDER: readonly SettingsTab[] = [
   'stats',
 ];
 
+// 【補足】設定リストで一度に表示する最大行数。
 export const SETTINGS_LIST_MAX_ITEMS = 8;
 
 // Rows the dialog spends outside the settings list: the frame's border and
@@ -96,6 +115,17 @@ export const SETTINGS_LIST_MAX_ITEMS = 8;
 // footer hint are clipped to the frame's content width at paint time, the
 // way ink's wrap="truncate" keeps them to the charged row; the restart
 // prompt stays wrapped, so its rows are measured and charged on top.
+//
+// 日本語
+// ダイアログが設定リスト以外に使う行数: 枠の線とパディング（4）、タブバーとその下の空行（2）、
+// 枠付き検索ボックスとその下の空行（4）、説明行とその余白（2）、フッターヒント（2）。ink の
+// SettingsDialog も同じ項目を差し引いてから、残りにリストを窓表示する（ink のフッターは 1 行だが、
+// この移植版の FooterHint は余白行を持つ）。スクロール矢印は一律の計上には含めない: 矢印は窓が
+// リストの真部分集合で、かつ行に余裕があるときだけ描画されるので、予算はちょうどその大きさのときだけ
+// リスト行から矢印分を支払う（モード選択リストの予算から移植した規則）。一律に計上すると、矢印が
+// 描画されないすべての大きさで ink より 1 行少なく表示されてしまった。説明とフッターヒントは、ink の
+// wrap="truncate" が計上した 1 行に収めるのと同様に、描画時に枠の内容幅へ切り詰める。再起動の案内は
+// 折り返したままなので、その行数は計測して上乗せで計上する。
 const SETTINGS_LIST_CHROME_ROWS = 14;
 // The scope step beside it has no search box, arrows, description or restart
 // prompt: its chrome is the frame (4), the tab bar and its spacer (2), the
@@ -104,9 +134,14 @@ const SETTINGS_LIST_CHROME_ROWS = 14;
 // rows the region could not pay — measured at region ten, where one down
 // moved the highlight onto a row nothing painted and onHighlight retargeted
 // every later write.
+// 日本語: その隣のスコープ選択ステップには検索ボックス・矢印・説明・再起動案内がない。装飾は
+// 枠（4）、タブバーとその空行（2）、`> Apply To` のタイトルとその空行（2）、そしてこのステップが
+// 常に描画するフッターヒント（2）。ヒントを計上し忘れていたときは、領域が払えない 2 行をリストに
+// 与えてしまっていた（領域の高さ 10 で実測。↓ を 1 回押すとハイライトが何も描画されていない行へ移り、
+// onHighlight がその後のすべての書き込み先を変えてしまった）。
 const SETTINGS_SCOPE_CHROME_ROWS = 10;
 
-/** Parity of configTabLabel in SettingsDialog.tsx. */
+/** Parity of configTabLabel in SettingsDialog.tsx. （SettingsDialog.tsx の configTabLabel と同等。タブの表示名を i18n で翻訳して返す） */
 export function settingsTabLabel(tab: SettingsTab): string {
   switch (tab) {
     case 'settings':
@@ -120,6 +155,8 @@ export function settingsTabLabel(tab: SettingsTab): string {
   }
 }
 
+// 【補足】Enter でその場の編集ではなく別ダイアログ（テーマ選択、エディター選択、モデル選択）を開く設定キー。
+// `as const` を付けると配列が readonly のタプル型になり、要素が string ではなくリテラル型として推論される。
 export const SUB_DIALOG_SETTING_KEYS = [
   'ui.theme',
   'general.preferredEditor',
@@ -127,6 +164,7 @@ export const SUB_DIALOG_SETTING_KEYS = [
   'visionModel',
 ] as const;
 
+// 【補足】リテラル型のタプルに任意の string で includes を呼ぶため、`readonly string[]` にキャストしている。
 export function isSubDialogSetting(key: string): boolean {
   return (SUB_DIALOG_SETTING_KEYS as readonly string[]).includes(key);
 }
@@ -134,8 +172,12 @@ export function isSubDialogSetting(key: string): boolean {
 // The rule itself lives in `utils/aux-model-selector.ts` next to the rest of
 // the selector-scrub surface, so the ink and OpenTUI `/settings` rows cannot
 // drift apart. Re-exported here for this dialog's existing unit test.
+// 日本語: この規則自体は、セレクター関連の他の処理と並べて `utils/aux-model-selector.ts` に置いている。
+// そうすることで ink 版と OpenTUI 版の `/settings` の行表示が食い違わない。ここでは、このダイアログの
+// 既存の単体テストのために再エクスポートしている。
 export { formatSettingRowValue };
 
+// 【補足】設定リストの 1 行。key は 'ui.theme' のようなドット区切りの設定パス、type はスキーマ上の型。
 export interface SettingsListItem {
   key: string;
   label: string;
@@ -143,7 +185,9 @@ export interface SettingsListItem {
   type?: SettingsType;
 }
 
-/** The settings rows, sourced from the same schema as the ink dialog. */
+/** The settings rows, sourced from the same schema as the ink dialog. （設定リストの行。ink 版ダイアログと同じスキーマから生成する） */
+// 【補足】excludeWorkspaceRestricted: Workspace スコープ選択時は、ワークスペース単位で変更できない設定を除外する。
+// ラベルと説明は i18n の t() で翻訳し、翻訳が空なら元の文字列を使う。
 export function buildSettingsListItems(options?: {
   excludeWorkspaceRestricted?: boolean;
 }): SettingsListItem[] {
@@ -160,7 +204,7 @@ export function buildSettingsListItems(options?: {
   });
 }
 
-/** Parity of the settings-list search filter (label, key, desc, scope msg). */
+/** Parity of the settings-list search filter (label, key, desc, scope msg). （設定リストの検索フィルターと同等。ラベル・キー・説明・スコープメッセージのいずれかに部分一致すれば残す） */
 export function filterSettingsItems(
   items: readonly SettingsListItem[],
   query: string,
@@ -182,6 +226,11 @@ export function filterSettingsItems(
 /**
  * Parity of the toggle action's value computation: booleans flip, enums
  * advance to the next option and loop back to the first.
+ *
+ * 日本語
+ * トグル操作の値計算と同等: 真偽値は反転し、列挙値は次の選択肢へ進み、最後の次は最初に戻る。
+ * 【補足】トグル対象外の型（数値・文字列など）や定義がない場合は undefined を返し、呼び出し側は何もしない。
+ * 真偽値の反転は nextBooleanSettingValue（settingsUtils.ts）に任せ、未設定時の既定値（unsetToggleValue）も考慮する。
  */
 export function nextToggleValue(
   definition:
@@ -217,6 +266,11 @@ export function nextToggleValue(
  * Parity of commitEdit's value parsing. Numbers must parse (empty or NaN
  * cancels the edit, returned as null); outputLanguage commits the trimmed
  * value with empty meaning 'auto'; other string keys keep the raw buffer.
+ *
+ * 日本語
+ * commitEdit の値解析と同等。数値は解析できなければならない（空または NaN なら編集をキャンセルし、
+ * null を返す）。outputLanguage は前後の空白を除いた値を確定し、空は 'auto' を意味する。
+ * その他の文字列キーは入力バッファをそのまま使う。
  */
 export function parseEditCommit(
   key: string,
@@ -235,12 +289,17 @@ export function parseEditCommit(
   return buffer;
 }
 
+// 【補足】インライン編集中の文字列と、カーソル位置（文字単位のインデックス）。
 export interface EditBufferState {
   buffer: string;
   cursor: number;
 }
 
-/** Inline-edit buffer operations (grapheme-counted like the ink editor). */
+/** Inline-edit buffer operations (grapheme-counted like the ink editor). （インライン編集バッファの操作。ink のエディターと同様に書記素単位で数える） */
+// 【補足】`[...state.buffer]` は文字列をコードポイント単位の配列に分解する（サロゲートペアの絵文字などを
+// 1 文字として扱える。Java の String.codePoints() に近い）。どの関数も元の state を変更せず新しいオブジェクトを返す。
+// 【注意: 実装との差異】コメントは「書記素（grapheme）単位」とあるが、実装はスプレッド構文による
+// コードポイント単位であり、結合文字（濁点の合成など）は複数に数えられる（ink 版も cpSlice/cpLen によるコードポイント単位）。
 export function editInsert(
   state: EditBufferState,
   ch: string,
@@ -283,11 +342,13 @@ export function editMoveCursor(
   }
 }
 
+// 【補足】onSelect: Esc で閉じるとき（undefined）と、サブダイアログ設定を Enter/→ で選んだとき（設定キー）に呼ばれる。
+// onRestartRequest: 再起動案内で `r` を押したときに呼ばれる。
 export interface OpenTuiSettingsDialogProps {
   settings: LoadedSettings;
   onSelect: (settingName: string | undefined, scope: SettingScope) => void;
   onRestartRequest?: () => void;
-  /** Backend seam for runtime side effects (vim sync, approval mode). */
+  /** Backend seam for runtime side effects (vim sync, approval mode). （実行時の副作用（vim モードの同期、承認モード）をバックエンドに伝えるための接続点） */
   onSettingApplied?: (key: string, value: SettingsValue) => void;
   config?: Config;
   availableTerminalHeight?: number;
@@ -303,6 +364,15 @@ export function OpenTuiSettingsDialog(props: OpenTuiSettingsDialogProps) {
     availableTerminalHeight,
   } = props;
 
+  // 【補足】主な状態:
+  //  - mode: 設定一覧 / スコープ選択
+  //  - activeSettingIndex(+Ref) / scrollOffset: 設定リストのカーソルとスクロール位置（このリストは
+  //    useDialogSelect を使わず独自に管理する。トグル・編集など行ごとの操作が多いため【推測】）
+  //  - activeTab / focusZone: 上部タブと、settings タブ内でキー入力を受ける領域
+  //  - pendingSettings: 選択中スコープの設定のコピー（表示用の作業コピー）
+  //  - modifiedSettings / restartRequiredSettings: 変更済み・再起動が必要な設定キーの集合
+  //  - editingKey / edit: インライン編集中の設定キーと入力バッファ
+  //  - systemInfo / statusError / statusReloadNonce: Status タブのデータと再読み込み用カウンター
   const [mode, setMode] = useState<'settings' | 'scope'>('settings');
   const [selectedScope, setSelectedScope] = useState<SettingScope>(
     SettingScope.User,
@@ -339,6 +409,8 @@ export function OpenTuiSettingsDialog(props: OpenTuiSettingsDialogProps) {
   );
 
   // Rebase the pending snapshot on scope switches, mirroring the ink effect.
+  // 日本語: スコープを切り替えたら、保留中のスナップショットをそのスコープの設定で作り直す（ink のエフェクトと同じ）。
+  // 【補足】structuredClone はディープコピーを作る標準 API。元の設定オブジェクトを直接変更しないため。
   useEffect(() => {
     setPendingSettings(
       structuredClone(settings.forScope(selectedScope).settings),
@@ -347,6 +419,9 @@ export function OpenTuiSettingsDialog(props: OpenTuiSettingsDialogProps) {
   }, [selectedScope, settings]);
 
   // Status tab data (same source as `/status`).
+  // 日本語: Status タブのデータ（`/status` と同じ取得元）。
+  // 【補足】Status タブが表示されたときだけ getExtendedSystemInfo を非同期に呼ぶ。他のタブに移ると破棄する。
+  // statusReloadNonce を依存配列に含めているので、この値を増やすと再取得される（エラー時の再試行用）。
   useEffect(() => {
     if (activeTab !== 'status') {
       setSystemInfo(null);
@@ -370,6 +445,8 @@ export function OpenTuiSettingsDialog(props: OpenTuiSettingsDialogProps) {
 
   // Keep the selection valid as the search query narrows the list (ink has
   // the same [searchQuery] reset effect).
+  // 日本語: 検索語でリストが絞り込まれても選択が有効なままになるようにする（ink にも同じ [searchQuery] の
+  // リセット用エフェクトがある）。
   useEffect(() => {
     setActiveSettingIndex(0);
     setScrollOffset(0);
@@ -387,6 +464,9 @@ export function OpenTuiSettingsDialog(props: OpenTuiSettingsDialogProps) {
   // fixed-height region is squeezed, and a list that still asks for eight
   // rows there overpaints its neighbours into illegibility while Enter keeps
   // committing the row under the cursor.
+  // 日本語: ink の SettingsDialog が同じ差し引き方で行うように、マウント側から渡された領域に合わせて
+  // リストを窓表示する。高さ固定の領域の中で大きさ未指定の枠は押しつぶされ、それでも 8 行を要求する
+  // リストは隣の要素に重ねて描画して判読不能になる。その間も Enter はカーソル下の行を確定し続けてしまう。
   const regionHeight = clampDialogHeight(availableTerminalHeight);
   const { width } = useTerminalDimensions();
   const contentWidth = dialogContentWidth(width);
@@ -394,6 +474,9 @@ export function OpenTuiSettingsDialog(props: OpenTuiSettingsDialogProps) {
   // is short a row at any content width under 83 columns — and the list is
   // granted a row the region cannot pay for. Charge the rows the text
   // actually takes, measured at the frame's content width.
+  // 日本語: 再起動の案内は折り返すテキストとして描画されるので、ink が払う一律 1 行の計上では、
+  // 内容幅が 83 桁未満のときに 1 行足りない。その結果、領域が払えない 1 行がリストに与えられてしまう。
+  // そこで、枠の内容幅で計測した実際の行数を計上する。
   const restartRows = showRestartPrompt
     ? wrappedRows(restartText, contentWidth)
     : 0;
@@ -403,6 +486,8 @@ export function OpenTuiSettingsDialog(props: OpenTuiSettingsDialogProps) {
       : regionHeight - SETTINGS_LIST_CHROME_ROWS - restartRows;
   // The arrows cost two rows and exist only when the window can scroll, so a
   // window of one or two rows spends them on items instead.
+  // 日本語: 矢印は 2 行を使い、窓がスクロールできるときだけ存在する。そのため 1〜2 行の窓では
+  // その 2 行を項目の表示に回す。
   const arrowsPaint =
     listRows === undefined
       ? true
@@ -422,6 +507,11 @@ export function OpenTuiSettingsDialog(props: OpenTuiSettingsDialogProps) {
   // no anchor to follow to — the rule would walk the offset off the top row
   // and back on every list change — so it is left alone until the budget
   // paints rows again, the rule the shared hook keeps.
+  // 日本語: 窓自体の大きさが変わったとき（画面サイズの変更や、再起動案内が 1 行を取ったとき）には、
+  // useDialogSelect のスクロール追従エフェクトと同様にハイライトへ追従し直す。窓が古いままだと、
+  // ハイライトが何も描画されていない行に取り残されたまま、Enter はそれを確定し続けてしまう。
+  // 0 行の窓には追従先の基準がない（規則がリストの変化のたびにオフセットを先頭行の外へ動かしては
+  // 戻すことになる）ので、予算が再び行を描画できるまでそのままにする。共通フックと同じ規則。
   useEffect(() => {
     if (maxItemsToShow < 1) return;
     setScrollOffset((prev) =>
@@ -432,6 +522,9 @@ export function OpenTuiSettingsDialog(props: OpenTuiSettingsDialogProps) {
         // window's offset and paint fewer rows than the budget grants; clamp
         // to the last full start first, the same bound selectionWindow
         // derives at paint time.
+        // 日本語: 追従規則はハイライトが窓の中にある間はオフセットを動かさない。そのため窓が大きくなると
+        // 小さい窓のときのオフセットを引き継ぎ、予算が許すより少ない行しか描画しなくなる。そこでまず、
+        // 「最後まで埋まる窓の開始位置」に制限する。selectionWindow が描画時に導くのと同じ上限。
         Math.min(prev, Math.max(0, items.length - maxItemsToShow)),
         items.length,
         maxItemsToShow,
@@ -442,6 +535,8 @@ export function OpenTuiSettingsDialog(props: OpenTuiSettingsDialogProps) {
   // A collapse to a zero-row window unpaints the row an in-flight edit is
   // open on, and the edit's commit path sits above the zero-row guard — left
   // open it would still write on Escape, a value the frame no longer shows.
+  // 日本語: 窓が 0 行に縮むと、編集中の行が描画されなくなる。しかも編集の確定処理は 0 行ガードより
+  // 前にあるので、編集を開いたままにすると Esc で（枠にもう表示されていない）値を書き込んでしまう。
   useEffect(() => {
     if (maxItemsToShow < 1) setEditingKey(null);
   }, [maxItemsToShow]);
@@ -453,6 +548,11 @@ export function OpenTuiSettingsDialog(props: OpenTuiSettingsDialogProps) {
     maxItemsToShow > 0 &&
     scrollOffset + maxItemsToShow < items.length;
 
+  // 【補足】1 つの設定値を適用する中心処理。どちらの分岐でも saveModifiedSettings で即座に保存する:
+  //  - 再起動不要: 保存後、必要なら実行時の副作用を反映（ワークフローキーワードの有効化、onSettingApplied）し、
+  //    変更済み/再起動必要の集合からキーを外す
+  //  - 再起動必要: 保存し、restartRequiredSettings に追加して再起動案内を表示させる
+  // `{} as Settings` は空オブジェクトを Settings 型とみなす型アサーション（Java のキャストに近いが実行時検査なし）。
   const applySettingValue = (key: string, value: SettingsValue) => {
     setPendingSettings((prev) => setPendingSettingValueAny(key, value, prev));
     if (!requiresRestart(key)) {
@@ -489,6 +589,7 @@ export function OpenTuiSettingsDialog(props: OpenTuiSettingsDialogProps) {
     }
   };
 
+  // 【補足】トグル（Enter/Space）: 現在の実効値から次の値を計算して適用する。
   const toggleCurrent = (key: string) => {
     const definition = getSettingDefinition(key);
     const currentValue = getEffectiveValue(key, pendingSettings, {});
@@ -503,6 +604,8 @@ export function OpenTuiSettingsDialog(props: OpenTuiSettingsDialogProps) {
     setEdit({ buffer: initialValue, cursor: [...initialValue].length });
   };
 
+  // 【補足】インライン編集の確定。解析失敗（null）や検証エラー（validateSettingValue がエラーを返す）なら
+  // 保存せずに編集を終了する。いずれの場合も最後に編集状態をクリアする。
   const commitEdit = (key: string) => {
     const definition = getSettingDefinition(key);
     const parsed = parseEditCommit(key, definition?.type, edit.buffer);
@@ -521,6 +624,7 @@ export function OpenTuiSettingsDialog(props: OpenTuiSettingsDialogProps) {
     setEdit({ buffer: '', cursor: 0 });
   };
 
+  // 【補足】選択中の設定をスキーマの既定値に戻す。カーソル位置の行が key と一致する場合だけ実行する。
   const resetCurrentToDefault = (key: string) => {
     const currentSetting = items[activeSettingIndexRef.current];
     if (!currentSetting || currentSetting.key !== key) return;
@@ -533,6 +637,8 @@ export function OpenTuiSettingsDialog(props: OpenTuiSettingsDialogProps) {
     });
   };
 
+  // 【補足】再起動案内で `r` を押したときの処理: 未保存の再起動必要な変更があれば保存し、
+  // 案内を消して onRestartRequest（プロセス終了・再起動の要求）を呼ぶ。
   const applyRestart = () => {
     const restartRequiredSet = new Set(
       getRestartRequiredFromModified(modifiedSettings),
@@ -560,6 +666,9 @@ export function OpenTuiSettingsDialog(props: OpenTuiSettingsDialogProps) {
   // Decision 70's rule for the mode dialog's Tab step, applied here: a
   // region too short for even one scope row must not leave the keys a row
   // nothing painted — onHighlight alone retargets every later write.
+  // 日本語: モード選択ダイアログの Tab ステップに対する Decision 70 の規則をここでも適用する:
+  // スコープ行を 1 行も表示できないほど低い領域では、キー操作が何も描画されていない行を
+  // 指したままにしてはならない。onHighlight だけでその後のすべての書き込み先が変わってしまうため。
   const scopeMaxItemsToShow =
     regionHeight === undefined
       ? scopeItems.length
@@ -582,6 +691,14 @@ export function OpenTuiSettingsDialog(props: OpenTuiSettingsDialogProps) {
     onHighlight: (scope) => setSelectedScope(scope),
   });
 
+  // 【補足】ダイアログ全体のキー処理。上から順に判定して早期 return する優先順位付きの分岐:
+  //  1. Status タブでエラー表示中の `r` → 再取得
+  //  2. focusZone === 'tabs' → ←/→/Tab でタブ切り替え、↓/Enter で本体へ、Esc で閉じる
+  //  3. settings 以外のタブ → ↑ でタブバーへ。Stats タブのキーは埋め込みダイアログに任せる
+  //  4. スコープ選択モード → Esc/Tab で設定一覧に戻る（↑/↓/Enter は scopeList が処理）
+  //  5. focusZone === 'search' → 検索文字の入力・削除、↑/↓ でフォーカス移動、Tab でスコープ選択へ
+  //  6. 設定リスト → Tab でスコープ選択、編集中なら編集キー、そうでなければ移動/確定/リセット/検索開始
+  // `1 | -1` は数値リテラルのユニオン型で、1 か -1 しか渡せない。
   useKeyboard((key) => {
     const original = toOriginalKey(key);
     const { name, ctrl } = original;
@@ -597,6 +714,7 @@ export function OpenTuiSettingsDialog(props: OpenTuiSettingsDialogProps) {
     };
 
     // Status-tab retry affordance works from any focus zone.
+    // 日本語: Status タブの再試行操作は、どのフォーカス領域からでも使える。
     if (activeTab === 'status' && statusError && name === 'r') {
       setStatusError(false);
       setStatusReloadNonce((n) => n + 1);
@@ -623,6 +741,8 @@ export function OpenTuiSettingsDialog(props: OpenTuiSettingsDialogProps) {
       // The Stats tab embeds OpenTuiStatsDialog whose own handlers drive
       // Tab and Esc (Esc defocuses to the tab bar via onClose) — don't
       // double-handle them here.
+      // 日本語: Stats タブは OpenTuiStatsDialog を埋め込んでおり、Tab と Esc はそのダイアログ自身の
+      // ハンドラーが処理する（Esc は onClose 経由でフォーカスをタブバーに戻す）。ここで二重に処理しない。
       if (activeTab === 'stats') return;
       if (name === 'escape') onSelect(undefined, selectedScope);
       return;
@@ -638,6 +758,7 @@ export function OpenTuiSettingsDialog(props: OpenTuiSettingsDialogProps) {
         return;
       }
       // List keys (↑/↓/Enter/digits) handled by the scope useDialogSelect.
+      // 日本語: リストのキー（↑/↓/Enter/数字）はスコープ用の useDialogSelect が処理する。
       return;
     }
 
@@ -667,10 +788,15 @@ export function OpenTuiSettingsDialog(props: OpenTuiSettingsDialogProps) {
     // Settings tab, list focused. Tab toggles the scope selector (ink
     // parity: setMode from the previous value — a fixed 'settings' would be
     // a no-op, since mode is always 'settings' in this branch).
+    // 日本語: settings タブでリストにフォーカスがある場合。Tab でスコープ選択を切り替える（ink と同等:
+    // 直前の値から setMode する。この分岐では mode は常に 'settings' なので、固定で 'settings' を
+    // 設定すると何も起きない）。
     if (name === 'tab') {
       setMode((prev) => (prev === 'settings' ? 'scope' : 'settings'));
       return;
     }
+    // 【補足】インライン編集中: Backspace/Delete/←/→/Home/End でバッファを操作し、Esc と Enter はどちらも確定する。
+    // 数値型の設定では数字と `-+.` だけ、文字列型では制御文字以外の 1 文字を受け付ける。
     if (editingKey) {
       if (name === 'backspace') {
         setEdit((s) => editBackspace(s));
@@ -722,6 +848,13 @@ export function OpenTuiSettingsDialog(props: OpenTuiSettingsDialogProps) {
     // (its sequence is a printable blank, but the commit branch reads its
     // name — hence the strict `> ' '` below), the k/j highlight aliases, and
     // a digit on a numeric row, which opens an edit on a row nothing paints.
+    // 日本語: 行数予算が 0 行ならリスト行は 1 行も描画されない。カーソル下の行は何も描画されていない行
+    // なので、それを移動・確定するキーは拒否したままにする。行を対象としないキーは引き続き使える:
+    // Tab（上で処理済み）、Escape、再起動案内の `r`、先頭行からの ↑ による検索ボックスへの移動
+    // （そこからタブバーへ）、そして入力による検索開始。ただし印字可能な文字のうち 3 種類は、処理の流れが
+    // 先に行操作のキーとして解釈するため拒否したままにする: スペースバー（シーケンスは印字可能な空白だが、
+    // 確定の分岐は name で判定する。そのため下では厳密に `> ' '` としている）、ハイライト移動の別名である
+    // k/j、そして数値型の行での数字（何も描画されていない行で編集を開いてしまう）。
     const typeToSearchKey =
       !ctrl &&
       original.sequence.length === 1 &&
@@ -743,6 +876,16 @@ export function OpenTuiSettingsDialog(props: OpenTuiSettingsDialogProps) {
       !typeToSearchKey
     )
       return;
+    // 【補足】通常時のリスト操作:
+    //  - ↑: 先頭行なら検索ボックスへ、そうでなければ 1 行上へ（窓の上端を越えたらスクロール）
+    //  - ↓: 1 行下へ（末尾なら先頭に戻る）
+    //  - Enter/Space: サブダイアログ設定なら Enter で onSelect(key) に委ねる、数値/文字列なら編集開始、
+    //    それ以外（真偽値/列挙値）はトグル
+    //  - →: サブダイアログ設定を開く
+    //  - 数字: 数値型の行なら編集開始（その数字を初期値に）、それ以外は検索に入力
+    //  - Ctrl+C / Ctrl+L: 既定値に戻す
+    //  - `r`（再起動案内表示中）: 再起動
+    //  - その他の印字可能文字: 検索ボックスへフォーカスを移して入力
     if (keyMatchers[Command.SELECTION_UP](original)) {
       if (activeSettingIndexRef.current === 0) {
         setFocusZone('search');
@@ -818,12 +961,17 @@ export function OpenTuiSettingsDialog(props: OpenTuiSettingsDialogProps) {
 
   // The bar is charged as one row; the hint gets the columns the tabs leave
   // rather than wrapping onto a second.
+  // 日本語: タブバーは 1 行として計上しているので、ヒントは 2 行目に折り返さず、タブが残した桁数に収める。
   const settingsTabsWidth = SETTINGS_TAB_ORDER.reduce(
     (total, tab) =>
       total + getCachedStringWidth(` ${settingsTabLabel(tab)} `) + 2,
     0,
   );
 
+  // 【補足】描画の構成: タブバー → 空行 → タブ別の本体（status: システム情報 / stats: 統計ダイアログを埋め込み /
+  // settings かつスコープ選択: Apply To リスト / settings: 検索ボックス + 設定リスト）→ 説明行 → フッターヒント → 再起動案内。
+  // 設定リストの各行は「● ラベル [スコープメッセージ]   値」の形で、値の末尾 `*` は既定値から変更されていること、
+  // `▸` はサブダイアログを開く行であることを示す。
   return (
     <DialogFrame>
       <box flexDirection="row">
@@ -1001,6 +1149,11 @@ export function OpenTuiSettingsDialog(props: OpenTuiSettingsDialogProps) {
             // the window charged as one. The value box keeps its natural
             // width (flexShrink 0); the label box gets what the indicator,
             // the margin and the value leave.
+            // 日本語: ink はラベルと値を切り詰める（wrap="truncate"）。ラベルを切り詰めないと行が 2 行目に
+            // 折り返され、窓が 1 行として計上した行が物理的に 2 行になってしまう。値の箱は自然な幅を保ち
+            // （flexShrink 0）、ラベルの箱はインジケーター・余白・値が残した桁数を使う。
+            // 【補足】スコープメッセージ（例: 「Workspace でも変更されています」）は、ラベルと一緒に全体が
+            // 収まるときだけ表示する。
             const labelBudget = Math.max(
               0,
               contentWidth - 3 - getCachedStringWidth(displayValue),

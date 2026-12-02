@@ -301,7 +301,8 @@ const NOOP_SPAN = trace.wrapSpanContext({
 });
 
 // 【補足】非同期処理の流れに沿って「今どの interaction / tool の中にいるか」を伝える ALS。
-// withInteractionSpan() や runInToolSpanContext() の run() 内で設定される。
+// withInteractionSpan() や runInToolSpanContext() の run() 内、および startInteractionSpan() の
+// enterWith() で設定される。
 const interactionContext = new AsyncLocalStorage<SpanContext | undefined>();
 const toolContext = new AsyncLocalStorage<SpanContext | undefined>();
 /**
@@ -2425,7 +2426,8 @@ export function getActiveInteractionSpan(promptId?: string): Span | undefined {
 }
 
 // 【補足】長時間のストリーミング等で子スパンが発生しない間も、interaction が TTL で掃除されないよう
-// 活動時刻を更新する。expectedOwner が現在の interaction と一致する場合のみ更新し、true を返す。
+// 活動時刻を更新する。promptId で引いた実行中の interaction が expectedOwner と一致する場合のみ
+// 更新し、true を返す。
 export function recordInteractionActivity(
   promptId: string,
   expectedOwner: Span,

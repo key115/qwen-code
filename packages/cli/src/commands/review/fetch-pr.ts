@@ -370,6 +370,8 @@ type FetchPrResult = PlanReport & {
    * スタックの次の PR で入る `--resume` の下準備で、その判定はこれをディスク上の差分ファイルと比較する。
    * 不一致は入力が変わったことを意味し、入力が変われば再実行する。チェックポイントのキーは内容であって、
    * パスやタイムスタンプではない。このコミット時点では読み手は存在しない。差分を取得していなければ null。
+   * 【注意: 実装との差異】現在は `--resume` が実装済みで、このファイルの tryResume() がディスク上の差分ハッシュを
+   * ./lib/resume.ts の assessResume() に渡し、前回レポートの diffSha256 と照合している。「読み手は存在しない」は古い記述。
    */
   diffSha256: string | null;
   /**
@@ -883,6 +885,18 @@ function fileLineCount(ref: string, path: string): number {
  * (`git check-ref-format --branch` accepts `refs/heads/x`), but as a
  * fetch/merge-base argument they resolve QUALIFIED refs the server
  * controls — a wrong base disclosed only by a misdescribing warning.
+ *
+ * 日本語
+ * サーバーが制御するブランチ名が git の引数（argv）に届くときの許可リスト形式。素のブランチ名だけを許す
+ * （aone.ts のガードの双子。各経路で何が誤るかはそちらのコメントを参照）。フェイルクローズ:
+ * 珍しいが合法な名前は、git 呼び出しの中で推測するのではなく、メタデータ段階の明確なエラーで拒否する。
+ * 疑似 ref の集合も同じ拒否に乗る。`FETCH_HEAD` は「たった今」取得した PR の head に解決され
+ * （merge-base(head, head) = 全範囲のメタデータの横で空差分）、`ORIG_HEAD` は任意の祖先に解決される。
+ * どちらも形式上は合法だが、黙って誤った結果になる。照合は大文字小文字を区別しない。大文字小文字を区別しない
+ * ファイルシステム（macOS/Windows の既定）では `.git/fetch_head` が `.git/FETCH_HEAD` と同一視されるので、
+ * 小文字表記でも同じ疑似 ref に届くからである。`refs/` で始まる名前も同じく拒否する。これらは合法な
+ * ブランチ名（`git check-ref-format --branch` は `refs/heads/x` を受け入れる）だが、fetch/merge-base の
+ * 引数としてはサーバーが制御する「修飾付き」ref に解決され、誤った説明の警告でしか気づけない誤ったベースになる。
  */
 const GIT_PSEUDO_REFS =
   /^(FETCH|ORIG|MERGE|CHERRY_PICK|REVERT|REBASE|BISECT)_HEAD$/i;
@@ -897,7 +911,7 @@ function isPlainBranchName(name: string): boolean {
   );
 }
 
-/** The real git surface `resolveMergeBase` runs against. */
+/** The real git surface `resolveMergeBase` runs against. （`resolveMergeBase`（lib/merge-base.ts）が使う実際の git 操作） */
 const gitProbe: GitProbe = {
   // `--` ends option parsing: the base ref is server-controlled platform
   // metadata (GitHub `baseRefName`, Aone `targetBranch`), and a dash-leading
@@ -926,6 +940,27 @@ const gitProbe: GitProbe = {
   // remote — the refspec fetch fails every time), so the bound on retrying
   // the deterministic member lives where the class is ruled — the demotion
   // arm below and SKILL.md's once-cap — never on the status.
+  //
+  // 日本語
+  // `--` でオプション解析を終える。ベース ref はサーバーが制御するプラットフォームのメタデータ
+  // （GitHub の `baseRefName`、Aone の `targetBranch`）であり、ダッシュで始まる値を git のオプションとして
+  // 渡してはならない（`git fetch origin --upload-pack=<payload>` は、攻撃者が指定したプログラムを
+  // レビュー担当者の認証情報でリモートホスト上で実行してしまう）。
+  //
+  // fetch は追跡 ref も生成していなければならない。素の名前で「タグ」を fetch すると FETCH_HEAD だけを書いて
+  // 終了コード 0 になる（`* tag v1.0 -> FETCH_HEAD`）。fetch は「成功」するが `origin/<ref>` は存在せず、
+  // 素の名前へのフォールバックはレビュー担当者の「ローカル」タグに対して merge-base を取ってしまう
+  // （baseFetchFailed が誤って false のまま、誤ったベースの差分）。そこで fetch は「明示的なブランチ refspec」にする。
+  // 取得元は完全修飾（git は素の名前を同名のタグに推測解決（dwim）し、追跡 ref を更新せずに 0 で終わる。
+  // これは push 可能でサーバーが制御する影で、更新もしていない鮮度ガードを通過してしまう）、取得先は修飾付きの追跡 ref。
+  // 最後の確認も完全修飾（`refs/remotes/…`）で行う。修飾なしの `origin/<ref>` は refs/tags と refs/heads を
+  // 「先に」解決するので、`origin/<ref>` という名前のタグやブランチ（同様に push 可能で、クローン時に自動で
+  // 運ばれる）があれば、追跡 ref がなくても確認を通過してしまうからである。
+  //
+  // 終了ステータスは兄弟のプローブと同様に「保持する」（gitOpt ではなく gitExit）が、ここでは何も分岐しない。
+  // git は一時的な障害でも決定的な拒否（リモートでベースブランチが削除され、refspec の fetch が毎回失敗する）
+  // でも同じく 128 で終わるので、決定的なケースの再試行回数の上限は種類を判定する場所、すなわち下の
+  // 格下げ（demotion）分岐と SKILL.md の「1 回まで」の制限に置き、ステータスには置かない。
   fetch: (remote, ref) =>
     gitExit(
       'fetch',
@@ -949,6 +984,18 @@ const gitProbe: GitProbe = {
     // cache, and a stale or truncated one answers this walk from data the
     // object store no longer agrees with — a wrong merge base, which is the
     // one input every clamp and the whole narrowing are computed against.
+    //
+    // 日本語
+    // アンカーのプローブと同じく終了コードで 3 分岐する。終了コード 1 だけが決定的な「共通祖先なし」で、
+    // それ以外（128 の致命的エラー、120 秒のタイムアウトによる kill、プロセス起動失敗）は git が使えない状態として
+    // 例外を投げる。そうすればラウンドは再試行可能な種類に格下げされ、同じ null に畳み込まれて決定的な理由を
+    // 刻印されることはない。1 つだけ、どうしても畳み込まれてしまうケースがあり終了コードでは区別できない:
+    // git は走査中にオブジェクトストアを読めない場合にも 1 で終わるので、その障害は孤立した履歴と区別できない。
+    // 下の分岐がそれを開示する。
+    //
+    // `core.commitGraph=false` は #9092 の固定で、維持している。commit-graph はキャッシュであり、
+    // 古いまたは切り詰められたものは、オブジェクトストアともう一致しないデータからこの走査に答えてしまう。
+    // その結果は誤った merge base で、これはすべての切り詰めと絞り込み全体の計算の基になる唯一の入力である。
     const { out, status } = gitExit(
       '-c',
       'core.commitGraph=false',
@@ -967,9 +1014,12 @@ function tryRemove(action: () => void): void {
     action();
   } catch {
     /* idempotent — silent on missing target */
+    // 日本語: 冪等（idempotent）。対象が存在しなくても何も言わない。
   }
 }
 
+// 【補足】前回の中断した実行が残した PR 用ワークツリーと `qwen-review/pr-<n>` ブランチを削除する。
+// runFetchPr() の新規取得の冒頭（手順 1）から呼ばれる。
 function cleanStale(prNumber: string): void {
   // The result is READ, because `releaseWorktree` can now refuse: an ancestor
   // symlink above the temp dir means the removal would land in whatever
@@ -977,6 +1027,12 @@ function cleanStale(prNumber: string): void {
   // left the sweep looking successful and the next `worktree add` wedged at a
   // path nobody was told about — the same "something that should be gone is
   // still there, and nothing said so" the cleanup path reports everywhere else.
+  //
+  // 日本語
+  // 結果を「読む」。`releaseWorktree` は拒否することがあるからだ。一時ディレクトリより上の祖先にシンボリックリンクが
+  // あると、削除はそれが指す別のチェックアウトに及んでしまうので、削除を辞退してその旨を返す。それを無視すると
+  // 掃除は成功したように見え、次の `worktree add` は誰にも知らされていないパスで詰まる。これは cleanup 経路が
+  // 他のどこでも報告している「消えているはずのものが残っていて、何も言われない」と同じ問題である。
   const { existed, freed, reason } = releaseWorktree(worktreePath(prNumber));
   if (existed && !freed) {
     writeStderrLine(
@@ -988,10 +1044,15 @@ function cleanStale(prNumber: string): void {
   // repository from `process.cwd()` and is a reference-transaction hook
   // channel, so an ungated one runs whatever hooks a planted pointer
   // configures. `gitOpt` never throws, which is what `tryRemove` was for.
+  //
+  // 日本語
+  // 直接プロセスを起動せず `lib/git` のラッパー経由で実行する。`branch -D` は `process.cwd()` からリポジトリを
+  // 探し、reference-transaction フックの経路でもあるので、ゲートなしで実行すると仕込まれたポインタが設定した
+  // 任意のフックが走ってしまう。`gitOpt` は例外を投げないので、`tryRemove` の役目も果たす。
   if (refExists(ref)) gitOpt('branch', '-D', ref);
 }
 
-/** sha256 of a file's raw bytes, or null when it cannot be read. */
+/** sha256 of a file's raw bytes, or null when it cannot be read. （ファイルの生バイトの sha256。読めなければ null） */
 function sha256OfFile(path: string): string | null {
   try {
     return createHash('sha256').update(readFileSync(path)).digest('hex');
@@ -1000,6 +1061,8 @@ function sha256OfFile(path: string): string | null {
   }
 }
 
+// 【補足】判別可能なユニオン型（discriminated union）。`resumed` の true/false で形が変わり、
+// `if (outcome.resumed)` で分岐すると TypeScript が各分岐内の型を自動で絞り込む（Java の sealed interface に近い）。
 type ResumeOutcome =
   | { resumed: true }
   | { resumed: false; reason: ResumeRefusal; priorFetchedSha: string | null };
@@ -1011,6 +1074,13 @@ type ResumeOutcome =
  * account. On a continuation the plan file is NOT touched: its mtime is the
  * run epoch that keeps the first attempt's records, stamps and transcripts
  * inside every reader's fence.
+ *
+ * 日本語
+ * `--resume` の高速経路。中断した試行の状態を判定し、条件が成り立てばそれを続行する。どのプローブも
+ * このコマンド自身が集める事実（git、gh、ファイルハッシュ、CLI が書いたマーカー）であり、
+ * オーケストレーターの申告には頼らない。続行時はプランファイルに「触れない」。その mtime は、
+ * 最初の試行の記録・刻印・トランスクリプトをすべての読み手のフェンス内に保つ実行開始時刻（run epoch）だからである。
+ * 【補足】runFetchPr() で args.resume が真のときに呼ばれる。判定本体は ./lib/resume.ts の assessResume()。
  */
 function tryResume(
   args: FetchPrArgs,
@@ -1029,6 +1099,12 @@ function tryResume(
   // posts. Only the live head OID is needed — a moved head is the one
   // upstream change resume refuses. The read goes through the same platform
   // reader the fresh path uses, so an Aone clone resolves the same way.
+  //
+  // 日本語
+  // フォージ（GitHub 等のホスティング）に到達できない場合は「動いていない」とみなす。ワークツリーと差分のハッシュが
+  // 内容を固定しており、何かを投稿する前に presubmit の headDrift が再確認するからである。必要なのは
+  // リモートの現在の head OID だけで、head の移動が resume が拒否する唯一の上流の変化である。読み込みは
+  // 新規経路と同じプラットフォームリーダーを通すので、Aone のクローンも同じように解決される。
   let liveHeadSha: string | null = null;
   try {
     const oid = platform.getFetchMeta(Number(prNumber), ownerRepo).headRefOid;
@@ -1039,6 +1115,9 @@ function tryResume(
   // The resume cap: how many times this review has already been resumed.
   // Both counters are the CLI's own record; the marker is primary and the
   // session ledger cross-caps it, minus the original run's own first entry.
+  // 日本語: resume の上限。このレビューがすでに何回再開されたか。どちらのカウンターも CLI 自身の記録で、
+  // マーカーが主、セッション台帳（ledger）が元の実行自身の最初のエントリを除いた数で上限を相互に抑える。
+  // 【補足】現在のセッションの分は除外して数える（同じセッションでの再 --resume は同じ再開とみなすため）。
   const marker = readResumeMarker(out);
   const currentSessionId = process.env['QWEN_CODE_SESSION_ID']?.trim();
   const ledgerResumes = ledgerResumeCount(out, {
@@ -1061,6 +1140,17 @@ function tryResume(
   // docs all promise: the flag never fails a run that could start over. So
   // this returns a refusal like every other one, the fresh path runs, and the
   // planted tree is swept on the way.
+  //
+  // 日本語
+  // このツリー自身のポインタ（.git ファイル）を通して何かを読む前に確認する。`--resume` は、まさに取り締まる対象の
+  // レーンでサンドボックスと共存しており、読むツリーは前回の実行のコンテナ内コマンドが書き込めたものである。
+  // `status` は「インデックスを更新する」ので、仕込まれた `core.fsmonitor` は判定の証拠を集めるコマンドの中で
+  // ホスト上で実行されてしまう（攻撃は resume が成功する必要すらない）。`untrustedGitfile` を参照。
+  // クラッシュではなく「新規実行に回す拒否」にする。ここで例外を投げると `runFetchPr` の外へ伝播し、
+  // 外側の catch がリースをロールバックして再送出し、仕込まれたツリーを「削除する」はずの `cleanStale` に
+  // 到達しない。それはこのファイル、`--resume` の説明、ドキュメントのすべてが約束する
+  // 「やり直せる実行をこのフラグが失敗させることはない」に反する。そのため他と同様に拒否を返し、
+  // 新規経路が走り、その途中で仕込まれたツリーが掃除される。
   if (untrustedGitfile(wt) !== null) {
     return {
       resumed: false,
@@ -1074,6 +1164,12 @@ function tryResume(
   // in the PR. `core.fsmonitor` inert here too: the gate above proves the
   // pointer, this proves the command cannot be turned into an execution even
   // if some future path reaches it ungated.
+  //
+  // 日本語
+  // `--porcelain` はクリーンなツリーでは何も出力しない。null（コマンドが実行できなかった）は「汚れている」として扱う。
+  // `--untracked-files=normal` を明示するので、`status.showUntrackedFiles=no` の設定で PR に含まれない残骸を
+  // 隠すことはできない。ここでも `core.fsmonitor` を無効化する。上のゲートはポインタの安全性を証明し、
+  // こちらは将来の経路がゲートなしで到達してもこのコマンドが任意実行に変えられないことを保証する。
   const status = gitOpt(
     '-c',
     'core.fsmonitor=',
@@ -1117,6 +1213,16 @@ function tryResume(
   // continuation's first admission would still cross the death gap and
   // price a round at hours; without the stamps the gate falls back to its
   // conservative constant.
+  //
+  // 日本語
+  // 予算の後始末: 続行は新しい期限の下で走る（CI は試行ごとに epoch を再計算し、プランに記録された制限時間は
+  // 新しいセッションの台帳エントリから再スタートする）ので、時間予算による停止は死んだ試行のものであって
+  // この実行のものではなく、クリアする。
+  // ラウンド上限による停止は時間ではなくラウンド数の話で、監査がラウンド上限に達したことを示す信頼できる
+  // CLI 自身の記録なので残し、ラウンドの刻印もそのまま残す（コスト見積もりはこの試行の刻印しか読まないので、
+  // 新しいセッションがそこから中断の空白時間を見積もることはない）。それ以外の停止は刻印と一緒にクリアする。
+  // 「同じ」セッションでの resume は試行を続行するので、死んだ試行の最後の刻印から続行の最初の承認までの間隔が
+  // 中断の空白をまたぎ、1 ラウンドを数時間と見積もってしまうからである。刻印がなければゲートは保守的な定数にフォールバックする。
   const stop = readBudgetStop(out);
   const roundCapStands = stop !== null && stop.cause === 'round-cap';
   if (stop !== null && !roundCapStands) {
@@ -1137,6 +1243,15 @@ function tryResume(
   // a shell that keeps none.) Only where a plan wall would date from the
   // entry: a plan without one, or a run the environment's epoch bounds,
   // has no wall to date, and the note would contradict the one after it.
+  //
+  // 日本語
+  // 続行が従う制限時間は「この」セッションの台帳エントリから数える。`appendRunSession` は例外を投げない
+  // 帳簿付けなので、記録されなかったときはその旨を伝える。その場合、制限時間は最初の試行から数えられ、
+  // 下の通知が残り時間（または使い切ったこと）を伝える。ビルダーが拒否するラウンドに展開を浪費する前に知らせるためである。
+  // （ここでは常にセッション ID が設定されている。上のリースの識別チェックは ID なしでは実行を拒否するので、
+  // エントリがないのは台帳への記録が失敗したことを意味し、記録を持たないシェルではない。）
+  // プランの制限時間がエントリから数えられる場合だけ出す。制限時間のないプランや、環境の epoch が上限を決める
+  // 実行には数えるべき制限時間がなく、この通知は次の通知と矛盾してしまう。
   if (
     recordedPlanDeadline(out) !== null &&
     !envDeadlineInForce(process.env) &&
@@ -1152,11 +1267,14 @@ function tryResume(
   // The plan is not rewritten on resume, so a `--deadline` passed now cannot
   // land in it; say so — and say what the plan actually holds, read from the
   // plan alone, rather than assert a wall it may never have recorded.
+  // 日本語: resume ではプランを書き直さないので、今渡された `--deadline` はプランに入らない。その旨を伝え、
+  // 記録されていないかもしれない制限時間を断言するのではなく、プランだけから読んだ実際の内容を伝える。
   if (parseDeadlineOption(args.deadline) !== 'default') {
     const recorded = recordedPlanDeadline(out);
     const minutes = recorded === null ? '' : minutesText(recorded.seconds);
     // "In force" the way the gates decide it — a finite, positive epoch —
     // not the presence of a string: a malformed value is no clock at all.
+    // 日本語: 「有効」はゲートと同じ基準（有限で正の epoch）で判定し、文字列の有無では判定しない。不正な値は時計とみなさない。
     const epochInForce = envDeadlineInForce(process.env);
     writeStderrLine(
       'fetch-pr: --deadline is ignored on a resumed run — ' +
@@ -1180,6 +1298,8 @@ function tryResume(
   // Read the marker back: `recordResume` deduplicates by session, so a
   // second `--resume` in the SAME session is the same resume, and deriving
   // the number from the pre-write count would announce attempt 2 for it.
+  // 日本語: マーカーを読み戻す。`recordResume` はセッション単位で重複を除くので、「同じ」セッションでの 2 回目の
+  // `--resume` は同じ再開である。書き込み前の件数から番号を導くと、それを試行 2 と告げてしまう。
   const attempt = Math.max(1, readResumeMarker(out).resumes.length);
   // `restartsSpent` is the resume marker's ONE consumer beyond idempotency:
   // the resumed session initialises Step 7's once-per-review restart bound
@@ -1187,6 +1307,13 @@ function tryResume(
   // reset on every resume. `effort` names the level the continuation is
   // pinned to (the plan's, deliberately untouched), so a continuation never
   // silently runs at a level the caller did not expect.
+  //
+  // 日本語
+  // `restartsSpent` は冪等性以外でのマーカーの「唯一の」消費者である。再開したセッションは Step 7 の
+  // 「レビューごとに 1 回まで」の再起動上限をここから初期化する。ここで読まなければ、記録された再起動は
+  // resume のたびに黙ってリセットされてしまう。`effort` は続行が固定される水準（プランのもので、意図的に変更しない）を
+  // 示すので、続行が呼び出し側の予期しない水準で黙って走ることはない。
+  // 【補足】この JSON 1 行が stdout に出る再開時の機械向け契約で、LLM（スキル）がこれを読んで続行する。
   const pinnedEffort =
     prev !== null && typeof prev.effort === 'string' && prev.effort !== ''
       ? prev.effort
@@ -1209,9 +1336,19 @@ function tryResume(
   return { resumed: true };
 }
 
+// 【補足】fetch-pr の本体。fetchPrCommand.handler から呼ばれる。大まかな流れ:
+//   1. 引数の検証（PR 番号、owner/repo、--deadline）
+//   2. 起動ディレクトリの信頼性チェックと一時ディレクトリ確保
+//   3. ワークツリーのリース（排他ロック）取得。以降の失敗では catch でリースをロールバック
+//   4. プラットフォーム（GitHub / Aone）の判定と認証、--resume なら tryResume() で続行を試みる
+//   5. 古いワークツリーの掃除 → PR head の fetch → メタデータ取得 → merge-base 解決 → ワークツリー作成
+//   6. 差分の取得、--since の増分スコープ判定、プラン作成とレポート JSON の書き出し
+// 【補足】async 関数は Promise を返す（Java の CompletableFuture に相当）。呼び出し側は await で完了を待つ。
 async function runFetchPr(args: FetchPrArgs): Promise<void> {
   // Sampled HERE, at the start of the round: see `reviewModelId`.
+  // 日本語: ラウンドの開始時点である「ここ」で取得する。`reviewModelId` を参照。
   const roundModelId = roundModelIdFrom(process.env);
+  // 【補足】分割代入で別名を付けている（`pr_number: prNumber` は args.pr_number を prNumber という変数に入れる）。
   const { pr_number: prNumber, owner_repo: ownerRepo, remote, out } = args;
 
   // The lease gate below only engages `pr-\d+` targets, but `cleanStale`
@@ -1220,6 +1357,12 @@ async function runFetchPr(args: FetchPrArgs): Promise<void> {
   // gate, or a malformed number sails past it lease-less and deletes a live
   // holder's state — #9205 with the lock never engaged. Same check, same
   // message shape, as the sibling commands.
+  //
+  // 日本語
+  // 下のリースゲートは `pr-\d+` 形式の対象にしか働かないが、`cleanStale` は「どんな」入力でも
+  // `worktreePath(prNumber)` を破壊する（`path.join` は `'5/.'` すら PR 5 のツリーに正規化する）。
+  // ゲートの前にそれ以外の形をすべて拒否しないと、不正な番号がリースなしでゲートをすり抜け、
+  // 動作中の保持者の状態を削除してしまう（ロックが効かないままの #9205）。兄弟コマンドと同じチェック・同じメッセージ形式。
   if (!/^\d+$/.test(prNumber) || Number(prNumber) <= 0) {
     throw new Error(
       `fetch-pr: pr_number must be a positive integer, got ${JSON.stringify(prNumber)}`,
@@ -1237,6 +1380,13 @@ async function runFetchPr(args: FetchPrArgs): Promise<void> {
   // `--resume` skips the shell bar here: the flag is ignored on a resumed
   // plan, and a resume that falls through to a fresh capture meets that bar
   // right after the fallthrough is ruled, before anything is destroyed.
+  //
+  // 日本語
+  // 不正な、または短すぎる --deadline は使い方の誤りであり、ここで他の引数チェックと一緒に失敗させなければならない。
+  // 検出・認証・ワークツリーのリースの後、プランを書く時点で失敗させてはならない。基準は 2 つ
+  // （環境に依存しない下限と、このシェルでのコスト見積もり）。同じ検証が `captureDeadline` 内でも再度走るが、
+  // 環境が同じなら純粋である。`--resume` のときはここでシェル側の基準を省く。再開したプランではこのフラグは
+  // 無視されるし、新規取得にフォールバックした resume は、フォールバックが決まった直後、何かを破壊する前にその基準に当たる。
   validateDeadlineFlag(process.env, args.deadline, {
     shellPriced: !args.resume,
   });
@@ -1247,6 +1397,13 @@ async function runFetchPr(args: FetchPrArgs): Promise<void> {
   // worktree lease before dying at the fetch) and leading zeros (the label
   // would not round-trip through Number). The skill path is guarded by
   // parse-args' digit grammar; this is the direct-CLI surface.
+  //
+  // 日本語
+  // 数値変換の前に検証する。Number('1e3') は 1000 になるので、検証しないトークンは ref・ワークツリー・レポートが
+  // すべて呼び出し側のラベルを持ったまま「別の」PR の head を取得してしまう。`[1-9]` は `0` も拒否する
+  // （PR 0 は存在しない。メッセージは「正の」整数を約束しており、受け入れると検出・認証・ワークツリーのリースを
+  // 実行した後で fetch で失敗していた）。先頭ゼロも拒否する（ラベルが Number を往復しても元に戻らない）。
+  // スキル経由は parse-args の数字文法で守られており、こちらは CLI を直接使う場合の防御である。
   if (!/^[1-9]\d*$/.test(prNumber)) {
     throw new Error(
       `pr_number must be a positive integer, got ${JSON.stringify(prNumber)}`,
@@ -1285,6 +1442,29 @@ async function runFetchPr(args: FetchPrArgs): Promise<void> {
   //
   // Says nothing outside a mount (`mountRootFor` answers null), so an ordinary
   // `qwen review` from a normal checkout never reaches the question.
+  //
+  // 日本語
+  // 手順 4 ではなく、この実行の最初の git コマンドの「前」に確認する。このコマンドが明示的な `-C` なしで行う
+  // すべての git 呼び出し（`cleanStale` の `worktree remove --force`、手順 2 の `git fetch`、ブランチの
+  // ロールバック）は `process.cwd()` からリポジトリを探す。`mountRootFor` が説明する入れ子の配置
+  // （別のレビューのワークツリー内で動くレビュー）では、起動ディレクトリは外側のレビューの読み書き可能な
+  // マウント内にあり、外側の PR のコンテナ内ビルドが、ここで git が解決するポインタを書き換えられる。
+  // 書き換えられたポインタ経由の `git fetch` は、仕込まれたリポジトリの転送設定（`core.sshCommand`、
+  // `remote.*.uploadpack`、`url.*.insteadOf` の書き換え）を読み込み、ホスト上で実行してしまう。
+  // 手順 4 の `worktree add` だけをゲートしても、それより前のすべてのコマンドはまさにゲートが疑うべき
+  // ポインタを通して解決していた。
+  //
+  // `lib/git` のラッパーが今は同じ問いを発する（`assertTrustedLaunchDir` 参照）にもかかわらずここに残すのは、
+  // このコマンドが git 呼び出しの前に git 以外の状態を変えるからである。リースの読み込みと書き込みはどちらも
+  // `cleanStale` より前に行われ、リースを登録してから最初の git コマンドで死ぬ実行は無駄にロックを取ってしまう。
+  // 順序のテストはまさにそれ（リース読み込みなし、掃除なし、git 呼び出しなし）を固定している。
+  //
+  // `--resume` のゲートのような「新規経路に回す拒否」ではなく例外を投げる。あちらは新規経路が安全なので
+  // フォールバックできるが、ここでは新規経路こそが汚染されている。このプロセスが正直に特定できないリポジトリで
+  // 実行してよいコマンドは残っていない（`cleanStale` も同じポインタを通して掃除してしまう）。
+  //
+  // マウントの外では何も言わない（`mountRootFor` は null を返す）ので、通常のチェックアウトからの普通の
+  // `qwen review` がこの問いに達することはない。
   const launchUntrusted = untrustedRepositoryFrom(process.cwd());
   if (launchUntrusted !== null) {
     throw new Error(
@@ -1306,6 +1486,14 @@ async function runFetchPr(args: FetchPrArgs): Promise<void> {
   // goes on to create the directory. BEFORE the lease gate: the lease no
   // longer lives under `.qwen/tmp`, but a round that cannot write its side
   // files must not take the lock either.
+  //
+  // 日本語
+  // 作業用（scratch）ディレクトリ。ワークスペースがリダイレクトしていれば、ワークツリー・差分・プランがそこに
+  // 置かれる前に即座に拒否する（`ensureReviewTmpDir` 参照）。起動ディレクトリのゲートより「後」で、前ではない。
+  // このガードはインデックスを一覧（`gitRaw`）し `.qwen/tmp` を作成するが、上のゲートは git 呼び出しも
+  // 状態変更もそれより前に起きないと約束しているからである。ラッパー単独でも一覧を拒否するが、ガードの
+  // `catch` はその拒否を一覧の失敗と言い換え、リポジトリの外ではそのままディレクトリを作成してしまう。
+  // リースゲートより「前」: リースはもう `.qwen/tmp` の下にはないが、補助ファイルを書けないラウンドがロックを取ってもいけない。
   ensureReviewTmpDir('fetch-pr');
 
   // The lease is also a lock. The worktree path is fixed per PR number, so
@@ -1316,6 +1504,14 @@ async function runFetchPr(args: FetchPrArgs): Promise<void> {
   // has still clobbered the holder's lease and state. Same-session re-fetches
   // (drift restarts, later rounds of a multi-prompt review) pass: ownership
   // is per session, not per prompt.
+  //
+  // 日本語
+  // リースはロックでもある。ワークツリーのパスは PR 番号ごとに固定なので、下の古いワークツリー掃除は
+  // 「別の」セッションがレビュー中のワークツリーを削除しかねない。#9205 はまさにそうしてラウンド 4 のレビューを
+  // 実行途中で破壊した。何かに触れる前に拒否する。拒否はリースの書き込みと `cleanStale` の両方より前でなければならない。
+  // どちらかの後で失敗した fetch-pr でも、保持者のリースと状態をすでに壊しているからである。
+  // 同じセッションからの再取得（head ずれによる再起動、複数プロンプトにまたがるレビューの後続ラウンド）は通す。
+  // 所有権はプロンプト単位ではなくセッション単位である。
   const leaseTarget = `pr-${prNumber}`;
   const sessionId = process.env['QWEN_CODE_SESSION_ID'];
   const promptId = process.env['QWEN_CODE_PROMPT_ID'];
@@ -1324,6 +1520,11 @@ async function runFetchPr(args: FetchPrArgs): Promise<void> {
   // gate and destroys it mid-run (#9205 again). Refuse before touching
   // anything: the fail-closed rule the gate applies to taking over a
   // lease applies to acquiring one too.
+  //
+  // 日本語
+  // 両方の ID がないとリースの書き込みは何もしない。リースなしの実行はレビュー状態全体を無防備に作り、
+  // 後続のセッションが空のゲートを通過して実行途中で破壊する（再び #9205）。何かに触れる前に拒否する。
+  // ゲートがリースの引き継ぎに適用するフェイルクローズの規則は、リースの取得にも適用される。
   if (!sessionId || !promptId) {
     throw new Error(
       `fetch-pr: QWEN_CODE_SESSION_ID and QWEN_CODE_PROMPT_ID must both ` +
@@ -1350,10 +1551,17 @@ async function runFetchPr(args: FetchPrArgs): Promise<void> {
   // would block every later review of this PR until deleted by hand.
   // Roll it back on every throw; the branch rollbacks stay where the
   // ref they remove is created.
+  //
+  // 日本語
+  // 上のロックは他のセッションのリースを見つけた後続セッションをすべて拒否するので、この時点以降の「どんな」
+  // 失敗で残ったリースも、手で削除するまでこの PR の後続レビューをすべて妨げてしまう。
+  // 例外のたびにロールバックする。ブランチのロールバックは、削除対象の ref を作る場所に置いたままにする。
   try {
     // 0. Register the lease. Inside the rollback so a failed write
     //    (ENOSPC, lost acquire race) cannot escape the catch; the
     //    rollback's removal is safe when nothing was written.
+    // 日本語: 0. リースを登録する。ロールバックの try の内側に置くので、書き込み失敗（ENOSPC、取得競争での敗北）も
+    //    catch から逃れられない。何も書かれていなくてもロールバックの削除は安全である。
     createReviewWorktreeLease({
       sessionId,
       promptId,
@@ -1370,6 +1578,13 @@ async function runFetchPr(args: FetchPrArgs): Promise<void> {
     // to GitHub here. Runs INSIDE the lease gate: the refusal above must
     // precede every call this command makes — the detection probe included
     // — and a detection/auth failure rolls the lease back through the catch.
+    //
+    // 日本語
+    // レビュー対象のリモートからプラットフォームを選ぶ（なければ cwd のクローンの origin にフォールバック）。
+    // Aone のクローンは a1 経由で Aone の ref を、GitHub のクローンは gh 経由で `pull/<n>/head` を取得する。
+    // ホスト名はトリムする。isAoneHost はトリムしないので、空白付きの `--host` はここで黙って GitHub 扱いに落ちてしまう。
+    // リースゲートの「内側」で実行する。上の拒否はこのコマンドが行うすべての呼び出し（検出のプローブを含む）より前でなければならず、
+    // 検出・認証の失敗は catch を通してリースをロールバックする。
     let remoteUrl: string | undefined;
     try {
       remoteUrl = git('remote', 'get-url', remote).trim();
@@ -1389,6 +1604,14 @@ async function runFetchPr(args: FetchPrArgs): Promise<void> {
     // resume falls through to the fresh path and announces why; head
     // movement is recorded AFTER the fresh plan lands, so the marker entry
     // postdates the new epoch.
+    //
+    // 日本語
+    // `--resume` は破壊的な手順より前に判定する。続行は下の掃除（ワークツリーこそ再開する状態）にも
+    // プランの書き込み（その mtime が実行開始時刻）にも到達してはならない。上のプラットフォーム検出は
+    // 非破壊的で、resume のプローブがフォージを読むための認証を与える。リースはすでに再開後の実行もカバーしている
+    // （続行はこのコマンドが戻った後もこのワークツリーで作業を続け、cleanup が他と一緒にリースを解放する）。
+    // 拒否された resume は新規経路にフォールバックしてその理由を告げる。head の移動は新しいプランが書かれた「後」に
+    // 記録するので、マーカーのエントリは新しい epoch より後の日時になる。
     let resumeRefusal: ResumeRefusal | null = null;
     let priorFetchedSha: string | null = null;
     if (args.resume) {
@@ -1400,6 +1623,12 @@ async function runFetchPr(args: FetchPrArgs): Promise<void> {
         // Without putting it back, every resumed review had no anchor and
         // `base-tree` refused for the rest of it. The value restored is the
         // lease's own prior, never the report or the plan.
+        //
+        // 日本語
+        // 続行は、ホスト側の merge base を記録する解決処理より前に戻る。そして上のリース取得はすでにアンカーを
+        // 落としている（意図的。`createReviewWorktreeLease` 参照）。戻さなければ、再開したレビューはすべて
+        // アンカーを持たず、`base-tree` が残りの間ずっと拒否していた。復元する値はリース自身の以前の値であって、
+        // レポートやプランの値ではない。
         restoreReviewWorktreeLeaseMergeBase(
           process.cwd(),
           leaseTarget,
@@ -1412,6 +1641,11 @@ async function runFetchPr(args: FetchPrArgs): Promise<void> {
       // destroyed and the head fetched, not at the plan write after them —
       // and before the two lines below, which promise a fresh review (the
       // stdout one is a machine contract: "the report at --out is new").
+      //
+      // 日本語
+      // この後の新規レビューはフラグを「記録する」ので、resume の判定で省いたシェル側の基準を今満たさなければならない。
+      // 古いワークツリーを破壊し head を取得する前（その後のプラン書き込み時ではなく）、かつ新規レビューを約束する
+      // 下の 2 行の前である（stdout の方は「--out のレポートは新しい」という機械向けの契約）。
       try {
         validateDeadlineFlag(process.env, args.deadline);
       } catch (err) {
@@ -1436,6 +1670,14 @@ async function runFetchPr(args: FetchPrArgs): Promise<void> {
       // (after the plan write), never before the fact. Other refusals (dirty
       // worktree, tampered diff, effort/model mismatch) are interruption-
       // state problems, not re-review intent, and get no guidance.
+      //
+      // 日本語
+      // 再レビューの案内は、「更新後の再レビュー」で実際に到達する拒否を対象にする: 中断した試行が残っているのに
+      // head が動いた（head-moved）、状態が存在しない（no-report。完了したラウンドが片付けた、初めての --resume、
+      // またはレポートが読めない。メッセージはどれかを推測しない）、レポートは残っているが試行のワークツリーが消えた
+      // （worktree-gone。#15998 のレビュー R1-2/R1-3）。どの分岐も他の出力と同じアンカー条件を含む。再起動コストの文は
+      // recordRestart が実際に走る場所（プラン書き込み後）で出し、事前には出さない。その他の拒否（汚れたワークツリー、
+      // 改ざんされた差分、effort/モデルの不一致）は中断状態の問題であって再レビューの意図ではないので、案内は出さない。
       const reReviewTail =
         ' This fresh run IS the re-review — at high effort its incremental' +
         ' check scopes the delta when the recorded anchor survives. After' +
@@ -1462,11 +1704,14 @@ async function runFetchPr(args: FetchPrArgs): Promise<void> {
     }
 
     // 1. Clean any stale worktree / branch from an earlier run.
+    // 日本語: 1. 以前の実行が残した古いワークツリー/ブランチを片付ける。
     cleanStale(prNumber);
 
     // 2. Fetch PR HEAD into a unique local ref. The refspec source is
     //    platform-specific: GitHub `pull/<n>/head`, Aone
     //    `refs/merge-requests/<global-id>/head`.
+    // 日本語: 2. PR の HEAD を一意なローカル ref に取得する。refspec の取得元はプラットフォームごとに異なる
+    //    （GitHub は `pull/<n>/head`、Aone は `refs/merge-requests/<global-id>/head`）。
     try {
       git(
         'fetch',
@@ -1482,10 +1727,15 @@ async function runFetchPr(args: FetchPrArgs): Promise<void> {
     // refs/heads, so a planted tag with the throwaway branch's name (fully
     // attacker-known, no pid here) would silently name the tag's commit as
     // the fetched head while the worktree shows the real one.
+    // 日本語: 「修飾付き」で解決する。修飾なしの `ref` は refs/heads より「先に」refs/tags で解決されるので、
+    // 使い捨てブランチと同名のタグ（名前は攻撃者に完全に既知で、ここには pid もない）を仕込まれると、
+    // ワークツリーは本物を表示しているのに、取得した head としてそのタグのコミットを黙って指してしまう。
     const fetchedSha = git('rev-parse', `refs/heads/${ref}`);
 
     // 3. Fetch PR metadata via the platform. Cross-repo flag tells the LLM
     //    whether to switch into lightweight mode.
+    // 日本語: 3. プラットフォーム経由で PR のメタデータを取得する。別リポジトリ（cross-repo）フラグは、
+    //    LLM に軽量モードへ切り替えるべきかを伝える。
     let meta: PrMetadata;
     try {
       const fetchMeta = platform.getFetchMeta(Number(prNumber), ownerRepo);
@@ -1495,6 +1745,7 @@ async function runFetchPr(args: FetchPrArgs): Promise<void> {
         baseRefName: fetchMeta.baseRefName,
         // Platforms without advertised stats (Aone) fill these from the
         // captured diff after step 5.
+        // 日本語: 統計を公開しないプラットフォーム（Aone）は、手順 5 の後に取得した差分からこれらを埋める。
         additions: fetchMeta.additions ?? 0,
         deletions: fetchMeta.deletions ?? 0,
         changedFiles: fetchMeta.changedFiles ?? 0,
@@ -1513,6 +1764,14 @@ async function runFetchPr(args: FetchPrArgs): Promise<void> {
       // clone-time symref merge-base, rev-parse metasyntax, the empty
       // string). A hostile platform value dies here with the metadata rolled
       // back, not inside a git invocation.
+      //
+      // 日本語
+      // ベース ref はサーバーが制御するメタデータで、下のベース fetch を通して git の引数に届く。fetch プローブは
+      // `--` を渡すが、それはオプション解析を終えるだけである。許可リスト方式で検証し、素のブランチ名だけを受け入れる
+      // （aone.fetchDiff のターゲットガードの双子。そのコメントが各経路の誤った結果を挙げている: オプション表記、
+      // `+` の強制 refspec、`src:dst` のコロン refspec、`HEAD` の黙った fetch と古いクローン時のシンボリック ref での
+      // merge-base、rev-parse のメタ構文、空文字列）。敵対的なプラットフォームの値は git 呼び出しの中ではなく、
+      // メタデータをロールバックしてここで失敗する。
       if (!isPlainBranchName(meta.baseRefName)) {
         throw new Error(
           `refusing base ref ${JSON.stringify(meta.baseRefName)} from the ` +
@@ -1522,6 +1781,7 @@ async function runFetchPr(args: FetchPrArgs): Promise<void> {
     } catch (err) {
       // Roll back the fetched ref so the next run starts clean — through the
       // gated wrapper, for the reason `cleanStale` gives.
+      // 日本語: 次の実行がまっさらに始まるよう、取得した ref をロールバックする。`cleanStale` で述べた理由で、ゲート付きラッパー経由で行う。
       gitOpt('branch', '-D', ref);
       throw new Error(
         `Failed to fetch PR #${prNumber} metadata: ${(err as Error).message}`,
@@ -1529,6 +1789,7 @@ async function runFetchPr(args: FetchPrArgs): Promise<void> {
     }
     // Aone does not advertise diff stats; compute them from the captured diff
     // once it exists. Tracked so the recomputed numbers replace the zeros.
+    // 日本語: Aone は差分統計を公開しないので、取得した差分ができたらそこから計算する。再計算した数値で 0 を置き換えるため、フラグで追跡する。
     const needsLocalStats = platform.kind !== 'github';
 
     // 4. Create the ephemeral worktree.
@@ -1555,6 +1816,25 @@ async function runFetchPr(args: FetchPrArgs): Promise<void> {
     // create worktree at …` — indistinguishable from an infrastructure
     // failure. Outside, it propagates to the lease rollback, which spawns no
     // git at all, and reaches the user unmangled.
+    //
+    // 日本語
+    // 4. 一時的なワークツリーを作成する。
+    //
+    // 書き込みの直前に「2 回目」の確認を行う。この関数の先頭に引き上げたゲートは、fetch と掃除が汚染された
+    // ポインタを通して走るのを防ぐ。こちらは、その答えと `worktree add` が行うチェックアウト（仕込まれたフィルターを
+    // 実行する手順）との間の時間窓を狭める。どちらも同じユーザーによる書き込みの TOCTOU 窓は閉じられない
+    // （`scratch-tree` も同じ残存リスクを記載している）が、1 回のプロセス起動は、窓を 1 コマンド分ではなく
+    // 1 関数分にするための安い代償である。
+    //
+    // 判定するポインタは新しいツリーのものではなく「起動ディレクトリ」のものである。`git()` は cwd を設定しないので、
+    // `worktree add` は `process.cwd()` からリポジトリを探す。`wt` 自身のポインタをゲートしても意味がない
+    // （まだ存在しないツリーには疑うべきポインタもない）。
+    //
+    // try の「外」に置く。下の catch はロールバックだからである。内側で投げると、拒否は取得した ref を削除する
+    // 経路に捕まり、`branch -D` は reference-transaction フックの経路である。ゲートが「このポインタを通して解決するな」
+    // と言った直後に、その拒否自身がそれを行い、仕込まれたフックを実行したうえで `Failed to create worktree at …`
+    // と報告していた（インフラ障害と区別がつかない）。外側なら、git を一切起動しないリースのロールバックへ伝播し、
+    // 歪められずに利用者へ届く。
     const freshUntrusted = untrustedRepositoryFrom(process.cwd());
     if (freshUntrusted !== null) {
       throw new Error(
@@ -1581,6 +1861,21 @@ async function runFetchPr(args: FetchPrArgs): Promise<void> {
     // stop test, so asking at the leaf adds it to the same walk at no cost:
     // a real directory or an absent path there is not a link, and the walk
     // proceeds to the ancestors exactly as before.
+    //
+    // 日本語
+    // 作成先そのものとその祖先（R27-9）。`cleanStale` は `wt` のパスが本物である証明にはならない。
+    // 祖先にシンボリックリンクがあると `releaseWorktree` は掃除を「辞退」し（`git.ts`）、1 行出力してリンクを残す。
+    // すると `mkdirSync(dirname(wt))` はリンクを「通って」作成し、`git worktree add wt ref` はリンク先に PR の
+    // コードを作成・チェックアウトしてしまう。そこはレビュー用一時ディレクトリの外で、`mountRootFor` は null を返し、
+    // ビルド/テスト段階は仕込んだ者が選んだディレクトリでサンドボックスなしに走る。上のゲートと同じ理由で
+    // ロールバックの try の外に置く。
+    //
+    // 走査は親ではなく `wt` 自身から始める。末端（leaf）のリンクは 2 つのうち安上がりな仕込み方である。
+    // `releaseWorktree` は到達できるリンクは削除するが、その解放が `freed: false` を返すと（`.qwen/tmp` での
+    // EACCES で十分）`cleanStale` は「警告するだけ」でここまで進み、末端のリンク越しの `git worktree add` は
+    // リンク先に作成・チェックアウトする（git 2.43 で計測、終了コード 0 で外部ディレクトリにツリーができる）。
+    // `redirectedAncestor` は停止判定の前に最初の要素を lstat するので、末端から問えば追加コストなしで同じ走査に入る。
+    // 本物のディレクトリや存在しないパスはリンクではなく、走査はこれまでどおり祖先へ進む。
     const wtRedirected = redirectedAncestor(resolve(wt));
     if (wtRedirected !== null) {
       throw new Error(
@@ -1605,16 +1900,24 @@ async function runFetchPr(args: FetchPrArgs): Promise<void> {
     //    chunk agents read ranges out of it and `diffHashOf` hashes it. What
     //    the round trip does not do is normalise CRLF (that would rewrite
     //    every hunk of a CRLF file) or drop the trailing newline.
+    //
+    // 日本語
+    // 5. 差分をファイルに保存して分割する。取得結果は UTF-8 テキストにデコードしてテキストとして書き戻すので、
+    //    UTF-8 として不正なバイト列は U+FFFD になる。このファイルは「読む」だけで適用はしない（チャンク担当の
+    //    エージェントが範囲を読み、`diffHashOf` がハッシュする）。この往復で行わないのは CRLF の正規化
+    //    （CRLF ファイルのすべてのハンクを書き換えてしまう）と末尾改行の削除である。
     let mergeBaseSha: string | null;
     let baseFetchFailed: boolean;
-    /** The merge-base probe threw: the surface, not the history. */
+    /** The merge-base probe threw: the surface, not the history. （merge-base プローブが例外を投げた。履歴ではなく git 側の問題） */
     let mergeBaseUnavailable = false;
     try {
+      // 【補足】`({ a, b } = f())` は既存変数への分割代入。先頭の `(` がないと `{` がブロック文と解釈されるため括弧で囲む。
       ({ sha: mergeBaseSha, baseFetchFailed } = resolveMergeBase(
         remote,
         meta.baseRefName,
         // QUALIFIED — the head side is dwim-shadowable exactly like the
         // fetchedSha read above.
+        // 日本語: 修飾付き。head 側も上の fetchedSha の読み込みとまったく同じく、推測解決（dwim）で影を差されうる。
         `refs/heads/${ref}`,
         gitProbe,
       ));
@@ -1624,6 +1927,8 @@ async function runFetchPr(args: FetchPrArgs): Promise<void> {
       // probe's exit split throws it. The round degrades like any base-less
       // one; the fetch result is lost in the throw, and with no sha and the
       // retryable reason stamped below, nothing rules on it.
+      // 日本語: 決定的な「共通祖先なし」以外の終了で、プローブの終了コード分岐が投げたもの。ラウンドはベースなしの
+      // 場合と同様に劣化する。fetch の結果は例外で失われ、sha がなく下で再試行可能な理由が刻まれるので、誰もこれで判定しない。
       mergeBaseSha = null;
       baseFetchFailed = false;
       mergeBaseUnavailable = true;
@@ -1667,6 +1972,28 @@ async function runFetchPr(args: FetchPrArgs): Promise<void> {
     // on. That ruling used to be read from `plan.baseFetchFailed` alone,
     // inside the mount, where the reviewed code could flip it to "fresh" and
     // have the anchor authenticate a stale base; see `mergeBaseStale`.
+    //
+    // 日本語
+    // 解決した merge base を、何もマウントしないレビューリースのディレクトリにある、ホスト側のリースに記録する。
+    //
+    // `base-tree` は A/B 比較のベース側をこの sha でビルド・認証するが、読むプランは `.qwen/tmp` に書かれる。
+    // そこはサンドボックスがレビュー対象コードに読み書き可能で渡すディレクトリで、しかも最初の `base-tree` の要求の
+    // 数分前から存在する。ホスト側の写しがなければ、フェンスが固定する値は最初の要求時点でプランに書かれている値になり、
+    // その固定はマウント側の選択をそれ自身で認証することになる。写しがあれば、`base-tree` はこの取得が実際に解決した値と
+    // 一致しないプランを拒否する。merge base がないときは記録しない（その場合 `base-tree` は自分で A/B を利用不可と報告する）。
+    //
+    // ここでは決して致命的ではないが、無害でもない（以前のこのコメントは無害だと書いていた）。リースに merge base が
+    // ないと `base-tree` は今は「拒否する」。そうしないとマウントから書き換え可能なプランが再び唯一の権威になるからである。
+    // したがって記録できなかった取得はこのレビューの A/B レーンを失い、`base-tree` が出す通知が取り戻し方
+    // （このコマンドの再実行）を伝える。fetch 自体は成功しており、この書き込みのために取得を失敗させる方が悪い取引なので、
+    // 例外ではなくデバッグログにする。
+    //
+    // merge base を解決できたなら「無条件に」記録する。以前は `baseFetchFailed` の場合に省いていたが、その省略こそが
+    // 「前の」ラウンドの値をリースに残し、その値に書き戻されたプランを「認証」させてしまった。アンカーはプランを所有する
+    // 取得に属さなければならないので、（古いかもしれない）merge base を解決した取得はそれを記録する。それが古いかもしれない
+    // という取得自身の判定も一緒に記録し、`base-tree` は古いベースのラウンドをそれで拒否する。その判定は以前はマウント内の
+    // `plan.baseFetchFailed` だけから読んでいたので、レビュー対象コードがそれを「新しい」に反転させ、アンカーに古いベースを
+    // 認証させることができた。`mergeBaseStale` を参照。
     if (mergeBaseSha !== null) {
       recordReviewWorktreeLeaseMergeBase(
         process.cwd(),
@@ -1691,6 +2018,15 @@ async function runFetchPr(args: FetchPrArgs): Promise<void> {
     // producer that published on every success leaked an empty delta's path
     // into the full-range judgment and recommended a live PR for closure on
     // an infrastructure state.
+    //
+    // 日本語
+    // ユーザー設定で変えられるすべての項目は `lib/diff-flags.ts` で固定しており、`capture-local` と共有するので、
+    // 2 つの取得経路が解析結果の異なる差分を生むようにずれることはない。取得失敗時は null（呼び出し側は
+    // 「空を取得した」と「取得できなかった」を区別する）。取得処理は「テキストだけ」を返す。`diffPath` を公開するのは
+    // 受け入れる呼び出し側の判断である。`isEmptyDiff` の不変条件は「`diffPath` は判定対象の差分の取得に成功したときだけ
+    // 設定される」であり、成功のたびに公開する生成側は、空の差分（delta）のパスを全範囲の判定に漏らし、
+    // インフラの状態を理由に生きている PR をクローズ推奨にしてしまった。
+    // 【補足】readRange は `<left>..<fetchedSha>` の差分を生バイトで取得するローカル関数（アロー関数）。
     const readRange = (left: string): Buffer | null => {
       try {
         // BYTES, not text. `diffSha256` identifies the published diff for the
@@ -1698,6 +2034,9 @@ async function runFetchPr(args: FetchPrArgs): Promise<void> {
         // contains bytes that are not valid UTF-8: decoding first collapses
         // them onto U+FFFD, so the digest would no longer name what was
         // written. The decode happens where text is actually wanted.
+        // 日本語: テキストではなく「バイト」。`diffSha256` は resume の比較で公開した差分を識別するが、バイナリに近い
+        // ファイルや latin1 のファイルの差分は UTF-8 として不正なバイトを含む。先にデコードすると U+FFFD に潰れ、
+        // ダイジェストが書いた内容を表さなくなる。デコードはテキストが本当に必要な場所で行う。
         return gitRaw(
           ...PINNED_DIFF_CONFIG,
           'diff',
@@ -1719,6 +2058,14 @@ async function runFetchPr(args: FetchPrArgs): Promise<void> {
      * the command after the worktree existed and before any report was
      * written — the failure class the partition catch below calls out as one
      * that must not take the whole review with it.
+     *
+     * 日本語
+     * ある範囲を「レビュー対象の差分」として公開する（ファイル書き込みと 2 つのパスの設定）。書き込みに失敗したら false。
+     *
+     * 以前は取得の try/catch が書き込みも覆っていたので、容量不足や読み取り専用の一時ボリュームでは差分なしの
+     * レポートができ、ラウンドは部分的なカバー範囲を開示したうえで続行していた。代わりに例外を投げさせると、
+     * ワークツリー作成後・レポート書き込み前にコマンドが死んでしまう。これは下の分割処理の catch が
+     * 「レビュー全体を道連れにしてはならない」と指摘している種類の失敗である。
      */
     const publish = (bytes: Buffer): boolean => {
       try {
@@ -1734,6 +2081,8 @@ async function runFetchPr(args: FetchPrArgs): Promise<void> {
       // two ranges before publishing one, so hashing at capture time would name
       // bytes no reader ever sees; hashing a decode of them would name bytes
       // nobody wrote.
+      // 日本語: 「書き込んだ」もののダイジェストを、バイトそのものに対して取る。ラウンドは 1 つを公開する前に 2 つの範囲を
+      // 読むことがあるので、取得時にハッシュすると誰も見ないバイトを指してしまい、デコード結果をハッシュすると誰も書いていないバイトを指してしまう。
       diffSha256 = createHash('sha256').update(bytes).digest('hex');
       return true;
     };
@@ -1745,6 +2094,12 @@ async function runFetchPr(args: FetchPrArgs): Promise<void> {
     // that keeps an anchor from scoping WIDER than the PR's own diff. Every
     // refusal falls back to the full range with its reason in the report —
     // never silently.
+    //
+    // 日本語
+    // 増分アンカーを先に判定する。有効なアンカーは差分を `since..head` に絞り、「取得」には merge base を参照しない
+    // （その範囲にベースは不要なので、ベース fetch の失敗が増分経路を損なわない）。ただし判定には参照する。
+    // アンカーが PR 自身の差分より「広く」範囲を取らないようにする切り詰めとしてである。どの拒否も
+    // 理由をレポートに残して全範囲にフォールバックし、黙って行うことはない。
     let anchor: {
       incremental: IncrementalDecision;
       diffBase: string | null;
@@ -1755,6 +2110,12 @@ async function runFetchPr(args: FetchPrArgs): Promise<void> {
     // to `"shaA,shaB"`, the comma fails the hex allowlist, and a valid
     // in-history anchor is refused as `unknown-commit` with no git probe run
     // at all. The LAST value wins — a repeated flag means "use this one".
+    //
+    // 日本語
+    // yargs は「繰り返された」フラグを配列にまとめる。すでに `--since` を持つコマンドに 2 つ目を追加する復旧フローが
+    // まさにその原因である。正規化しないと配列は `"shaA,shaB"` に文字列化され、カンマが 16 進の許可リストに落ち、
+    // 履歴内の有効なアンカーが git プローブを一度も走らせずに `unknown-commit` として拒否される。
+    // 「最後の」値を採用する（繰り返しのフラグは「こちらを使え」の意味）。
     const rawSince = Array.isArray(args.since)
       ? (args.since as string[])[args.since.length - 1]
       : args.since;
@@ -1763,6 +2124,9 @@ async function runFetchPr(args: FetchPrArgs): Promise<void> {
     // through to the no-anchor path rather than reaching the hex test and,
     // later, `since.slice(…)` — which crashed the command after the worktree
     // existed and before any report was written.
+    // 日本語: yargs の真偽値否定機能は、`type: 'string'` と宣言したオプションでも `--no-since` を `false` にする。
+    // 文字列以外はアンカーなしの経路に回し、16 進テストや後の `since.slice(…)` に届かせない
+    // （以前はワークツリー作成後・レポート書き込み前にコマンドがクラッシュしていた）。
     const sinceArg = typeof rawSince === 'string' ? rawSince : undefined;
     // WHO certified it, gated before the history is consulted at all: "clean
     // up to this sha" is the recorded identity's verdict, and `fetch-pr`
@@ -1777,6 +2141,16 @@ async function runFetchPr(args: FetchPrArgs): Promise<void> {
     // and two providers exposing one model name passed each other's gate.
     // With the check here there is no identity comparison left in prompt text
     // at all — the orchestrator copies two fields and reads a decision.
+    //
+    // 日本語
+    // 「誰が」認証したかを、履歴を参照する前にゲートする。「この sha まで問題なし」は記録された識別子（モデル）の判定であり、
+    // `fetch-pr` はアンカーを「履歴」に照らして検証するだけで、誰が認証したかには照らさない。したがって別のモデルの
+    // アンカーは祖先関係としては完璧でも、このラウンドをそのモデルがレビューしていないコードを越えて絞り込んでしまう。
+    //
+    // スキル側ではなくここで判定するのは、この比較をプロンプト文で書いた版がすべて誤っていたからである。
+    // `{{model}}` は「素の」`config.getModel()` を埋め込むが、CLI が書く識別子はすべてプロバイダー修飾付きなので、
+    // 両者は同じ種類の文字列ですらなく、同じモデル名を公開する 2 つのプロバイダーは互いのゲートを通過してしまった。
+    // ここで確認すればプロンプト文に識別子の比較は一切残らず、オーケストレーターは 2 つのフィールドをコピーして判定結果を読むだけになる。
     const rawSinceModel = Array.isArray(args.sinceModel)
       ? args.sinceModel[args.sinceModel.length - 1]
       : args.sinceModel;
@@ -1818,6 +2192,15 @@ async function runFetchPr(args: FetchPrArgs): Promise<void> {
             // a transient failure the recovery flow retries forever. The
             // hex allowlist already keeps the value flag-safe, and commit-ness
             // is `resolveCommit`'s job, which now runs before ancestry.
+            //
+            // 日本語
+            // 述語（predicate）は「いいえ」を終了コード 1 で答える。それ以外の失敗は git が使えない状態であり、
+            // アンカーについての判定ではなくそのように報告する。両者は逆の復旧フロー（一時的なものは再試行し、
+            // 決定的なものは決して再試行しない）につながるからである。
+            // ここでは `^{commit}` で剥がさない。剥がすと実際の git は形式は正しいが未知の sha に 128 を返すので、
+            // 「確実に存在しない」分岐に到達できず、未知のアンカーはすべて一時的な失敗と報告され、復旧フローが
+            // 永遠に再試行していた。16 進の許可リストがすでに値をフラグとして安全に保っており、コミットかどうかは
+            // `resolveCommit` の役目で、今はそれが祖先判定より先に走る。
             commitExists: (sha) => {
               const { status } = gitExit('cat-file', '-e', sha);
               if (status === 0) return true;
@@ -1826,6 +2209,9 @@ async function runFetchPr(args: FetchPrArgs): Promise<void> {
               // names nothing (a SHA-256 marker read against SHA-1 history).
               // Both are the object's absence — deterministic, never retried.
               // Only a spawn failure or a signal is the surface failing.
+              // 日本語: 1 = 「そのオブジェクトはない」、128 = 「有効なオブジェクト名ではない」。後者は何も指さない短縮形や
+              // 長すぎる 16 進（SHA-1 の履歴に対して読んだ SHA-256 のマーカー）に git が返すもの。どちらもオブジェクトの
+              // 不在で、決定的であり再試行しない。git 側の失敗はプロセス起動失敗とシグナルだけである。
               if (status === 1 || status === 128) return false;
               throw new GitUnavailable();
             },
@@ -1840,6 +2226,9 @@ async function runFetchPr(args: FetchPrArgs): Promise<void> {
             // the anchor, because `gitOpt` returns null for every non-zero
             // exit. 128 means "not a commit" (a blob, a tree, a name this
             // history cannot resolve); anything else is the surface.
+            // 日本語: 兄弟と同じ 3 分岐。以前は一時的な git の失敗をアンカーの判定に畳み込んでいた唯一のプローブだった
+            // （`gitOpt` は 0 以外のすべての終了で null を返すため）。128 は「コミットではない」（blob、tree、
+            // この履歴で解決できない名前）を意味し、それ以外は git 側の問題である。
             resolveCommit: (sha) => {
               const { out, status } = gitExit('rev-parse', `${sha}^{commit}`);
               if (status === 0) return out;
@@ -1854,6 +2243,10 @@ async function runFetchPr(args: FetchPrArgs): Promise<void> {
           // update also rebased) — rule it without ancestry; the two heads'
           // diff is the update's delta. A force-pushed GitHub history keeps
           // the tests: there they are the detection.
+          // 日本語: AGit-Flow のルール（設計 D7）。Aone の更新は 1 つの CR コミットをその場で「amend」してキャッシュした
+          // head を孤立させるので、head テストはすべての更新のアンカーを拒否する（切り詰めは更新がリベースも伴うときだけ発火）。
+          // 祖先関係なしで判定し、2 つの head の差分を更新の差分とする。force-push された GitHub の履歴ではテストを残す
+          // （そちらではテストこそが検出手段である）。
           { noAncestry: platform.kind === 'aone' },
         );
       } catch (err) {
@@ -1861,6 +2254,8 @@ async function runFetchPr(args: FetchPrArgs): Promise<void> {
         // The git surface, not the anchor: an error exit or a kill says
         // nothing about whether the anchor is valid, and calling it
         // `not-an-ancestor` would tell the recovery flow never to retry.
+        // 日本語: アンカーではなく git 側の問題。エラー終了や kill はアンカーの妥当性について何も語らず、
+        // `not-an-ancestor` と呼ぶと復旧フローに「決して再試行するな」と伝えてしまう。
         anchor = {
           incremental: {
             since: sinceArg,
@@ -1874,11 +2269,15 @@ async function runFetchPr(args: FetchPrArgs): Promise<void> {
       // yargs parses a bare `--since` (and `--since ""`) to the empty string.
       // Reporting it as `unknown-commit` would assert this history never held
       // a sha nobody supplied.
+      // 日本語: yargs は値なしの `--since`（および `--since ""`）を空文字列に解析する。`unknown-commit` と報告すると、
+      // 誰も指定していない sha をこの履歴が持ったことがないと断言することになる。
       writeStderrLine(
         'Ignoring --since with no value; reviewing the full diff.',
       );
     }
-    /** Refuse the anchor, keeping every demotion one shape. */
+    /** Refuse the anchor, keeping every demotion one shape. （アンカーを拒否する。すべての格下げを同じ形に保つ） */
+    // 【補足】`NonNullable<IncrementalDecision['reason']>` はインデックスアクセス型で reason の型を取り出し、
+    // undefined を除いたもの（= 理由のリテラル型ユニオン）。
     const demote = (
       reason: NonNullable<IncrementalDecision['reason']>,
     ): void => {
@@ -1895,6 +2294,12 @@ async function runFetchPr(args: FetchPrArgs): Promise<void> {
     // are defined against (both compare the PR's whole diff, never a delta),
     // and the containment oracle the clamp cannot be. Reading it costs one
     // `git diff`; the savings incremental review exists for are agent time.
+    //
+    // 日本語
+    // ベースが存在する限り、増分ラウンドでも「全」範囲を最初に一度読む。冗長な取得ではない。それはすべての拒否が
+    // 着地するフォールバックであり、`emptyDiff`/`collapsedFromUpstream` が定義される基準量（どちらも差分ではなく
+    // PR 全体の差分と比較する）であり、切り詰めでは担えない包含判定の基準（oracle）でもある。読むコストは
+    // `git diff` 1 回で、増分レビューが節約したいのはエージェントの時間である。
     const fullBytes = mergeBaseSha === null ? null : readRange(mergeBaseSha);
     const fullText = fullBytes === null ? null : fullBytes.toString('utf8');
     if (mergeBaseSha === null) {
@@ -1910,6 +2315,12 @@ async function runFetchPr(args: FetchPrArgs): Promise<void> {
     // own recorded invocation (never the orchestrator's account of it), and
     // the side file is the same one compose's recovery reads next to this
     // plan, so the prediction and the resolution share their facts.
+    //
+    // 日本語
+    // 取得時に読むラウンドの姿勢（posture、#10104）。アンカーで範囲を絞ろうとしているラウンドだけが問う。
+    // 修正監査の形は前回ラウンド以降のコミットを Critical のみで再レビューするためのもので、使えるアンカーが
+    // なければ「以降」がないからである。下限は CLI 自身が記録した呼び出し（オーケストレーターの申告ではない）で、
+    // 補助ファイルは compose の復旧処理がこのプランの隣で読むものと同じなので、予測と決定が同じ事実を共有する。
     let postureCause: CriticalPostureCause | null = null;
     if (anchor?.diffBase) {
       let sideLedger: unknown = null;
@@ -1946,6 +2357,19 @@ async function runFetchPr(args: FetchPrArgs): Promise<void> {
           // at all. The two-names shape that term exists for — an Aone web
           // host beside its git host — is absorbed downstream instead, by
           // `hostsEquivalent`, and a bare-number record compares no host.
+          //
+          // 日本語
+          // ホストの軸は「この」コマンドが持つ証拠に結びつける（#10136）: 明示的なフラグ、なければレビュー対象リモートの
+          // ホスト（submit 自身の連鎖が読む cwd の origin で、上でこの fetch のプラットフォーム選択に使ったもの）、
+          // なければ gh のフォールバック（GH_HOST、なければ github.com）。`resolveGhHost` 単独では記録された Aone や
+          // GHE のホストを返さないので、フラグなしの取得では URL 形式の記録にある操作者の明示的な `suggestion` を
+          // 見逃していた。それは全体の形を保てという指示に反して絞り込んだ形を使ってしまう唯一の見逃しである。
+          //
+          // submit の連鎖には、こちらが意図的に省く 4 つ目の項がある（#10136 ラウンド 23）: 「記録された」結びつき。
+          // あちらでは書き込みが向かうホストで、記録が提供しない状態から読む。こちらでは記録こそが読む対象なので、
+          // 軸を記録自身のホストに結びつけると `recordedSeverityFloor` が値をそれ自身と比較し、軸が判定しなくなる。
+          // その項が存在する理由である 2 つの名前の形（git ホストと並ぶ Aone の web ホスト）は、代わりに下流の
+          // `hostsEquivalent` が吸収し、番号だけの記録はホストを比較しない。
           callerHost:
             (typeof args.host === 'string' && args.host.trim()) ||
             (remoteUrl ? parseRemoteUrl(remoteUrl)?.host : undefined) ||
@@ -1955,23 +2379,30 @@ async function runFetchPr(args: FetchPrArgs): Promise<void> {
           // record path is honoured only with no session id present, and
           // this command refuses to run without one (the lease needs it) —
           // the seam would be dead code wearing a flag.
+          // 日本語: ここには意図的に `skillArgs` の差し込み口を設けない。呼び出し側が指定する記録パスはセッション ID がない
+          // ときだけ尊重されるが、このコマンドは ID なしでは実行を拒否する（リースに必要）ので、差し込み口はフラグを
+          // まとったデッドコードになってしまう。
         })?.floor,
         sideLedger,
       });
     }
-    /** True when the FINAL published diff is the incremental delta. */
+    /** True when the FINAL published diff is the incremental delta. （最終的に公開した差分が増分の差分であるとき true） */
     let scopedDelta = false;
-    /** The PR's own hunks, narrowed to what changed since the anchor. */
+    /** The PR's own hunks, narrowed to what changed since the anchor. （PR 自身のハンクを、アンカー以降に変わった部分に絞ったもの） */
     let narrowed: Buffer | null = null;
-    /** What the narrowing selected, before the widening adds to it. */
+    /** What the narrowing selected, before the widening adds to it. （拡張で追加される前の、絞り込みが選んだもの） */
     let selection: NarrowSelection | null = null;
-    /** The selection plus one import hop, and the record of why. */
+    /** The selection plus one import hop, and the record of why. （選択に import 1 ホップ分を加えたものと、その理由の記録） */
     let widened: WidenedScope | null = null;
+    // 【補足】ここから増分スコープの組み立て。else-if の連鎖で「劣化（demote）理由」を順に判定し、
+    // すべて通過したときだけ絞り込んだ差分を publish する。どこかで落ちれば全範囲（fullBytes）を公開する。
     if (anchor?.diffBase) {
       // An anchor that resolved to the merge base names the range already in
       // hand: re-running the identical `git diff` would spend the capture (and
       // its timeout) twice on the same bytes. Reachable without adversary —
       // commits older than the last round's head landing in the base.
+      // 日本語: merge base に解決されたアンカーは、すでに手元にある範囲を指す。同じ `git diff` を再実行すると、同じバイトに
+      // 取得（とそのタイムアウト）を 2 回費やす。悪意がなくても到達する（前回ラウンドの head より古いコミットがベースに入る場合）。
       const deltaBytes =
         anchor.diffBase === mergeBaseSha
           ? fullBytes
@@ -1980,12 +2411,15 @@ async function runFetchPr(args: FetchPrArgs): Promise<void> {
       if (deltaBytes === null || delta === null) {
         // Infrastructure, not anchor validity — but the report must not claim
         // an incremental scope the capture never produced.
+        // 日本語: インフラの問題でアンカーの妥当性ではない。ただし取得が生まなかった増分スコープをレポートが主張してはならない。
         demote('capture-failed');
       } else if (delta.trim() === '') {
         // Commits since the anchor change no bytes: nothing new to review.
         // Same outcome as anchor-at-head, and the full range is published
         // below for the flows that continue anyway (a model change,
         // --comment).
+        // 日本語: アンカー以降のコミットはバイトを変えていない（新たにレビューするものがない）。アンカーが head と同じ場合と
+        // 同じ結果で、それでも続行するフロー（モデル変更、--comment）のために下で全範囲を公開する。
         anchor.incremental.upToDate = true;
       } else if (mergeBaseUnavailable) {
         // `git merge-base` could not answer: the probe's exit split throws on
@@ -1994,6 +2428,9 @@ async function runFetchPr(args: FetchPrArgs): Promise<void> {
         // Something did fail, and the re-run re-runs exactly that probe, so
         // this is the retryable class — the same ruling the anchor probes'
         // GitUnavailable gets.
+        // 日本語: `git merge-base` が答えられなかった。プローブの終了コード分岐は、決定的な終了コード 1「共通祖先なし」以外
+        // （128 の致命的エラー、120 秒のタイムアウト kill、起動失敗）ですべて例外を投げる。何かが失敗しており、再実行は
+        // まさにそのプローブを再実行するので、これは再試行可能な種類であり、アンカープローブの GitUnavailable と同じ判定になる。
         demote('capture-failed');
       } else if (mergeBaseSha === null && baseFetchFailed) {
         // No merge base because the FETCH failed and no local base ref
@@ -2008,6 +2445,14 @@ async function runFetchPr(args: FetchPrArgs): Promise<void> {
         // will. Something did fail, so this keeps the retryable reason;
         // SKILL.md's recovery paragraph bounds the retry to ONCE so the
         // deterministic member cannot re-fail every round until the cap.
+        //
+        // 日本語
+        // fetch が失敗し、merge base を解決できるローカルのベース ref も残っていなかったため merge base がない
+        // （git 側で失敗した merge-base の走査は上の分岐で、こちらではない）。この種類には終了コードで分けられない 2 つの
+        // ケースがある（git はどちらも 128 で終わる）: 一時的な障害（ベース fetch がネットワークの瞬断に当たった新しい CI の
+        // クローン。再実行は失敗した部品そのものを再実行し成功しうる）と、決定的な拒否（リモートでベースブランチが削除され、
+        // refspec の fetch が毎回同じく失敗する。決して成功しない）。何かが失敗しているので再試行可能な理由を保つ。
+        // SKILL.md の復旧の段落が再試行を「1 回」に制限するので、決定的なケースが上限まで毎ラウンド失敗し続けることはない。
         demote('capture-failed');
       } else if (mergeBaseSha === null) {
         // No merge base although the fetch SUCCEEDED: `git merge-base` found
@@ -2022,11 +2467,22 @@ async function runFetchPr(args: FetchPrArgs): Promise<void> {
         // when it cannot read the object store on the walk, so a fault there
         // stamps this reason at any exit-status resolution, and the
         // determinism claimed here is unprovable for that member.
+        //
+        // 日本語
+        // fetch は「成功した」のに merge base がない: `git merge-base` が共通祖先を見つけられなかった（無関係な履歴の PR）。
+        // 絞り込みの基準となる PR 差分がないのでスコープは作らない。しかし何も例外を投げておらず、`capture-failed` と呼ぶと
+        // 起きていないインフラ障害を主張し、SKILL.md の復旧フローが再試行する種類にラウンドを入れてしまう。再実行しても
+        // まったく同じになるので、決定的な理由を付ける。プローブが残す「共通祖先なし」の信号は終了コード 1 だけで、
+        // それ以外の終了は上の再試行可能な分岐に行く。1 つだけ畳み込まれてしまうケースがある: git は走査中にオブジェクト
+        // ストアを読めないときにも 1 で終わるので、その障害はどの終了コード判定でもこの理由が付き、ここで主張する決定性は
+        // そのケースについては証明できない。
         demote('nothing-to-narrow');
       } else if (fullBytes === null || fullText === null) {
         // A base WAS resolved and its capture threw — the 120s git timeout the
         // large long-lived PR `--since` exists for. That is infrastructure,
         // and a re-run can succeed, so this one keeps `capture-failed`.
+        // 日本語: ベースは解決できたが、その取得が例外を投げた（`--since` が想定する大きく長寿命な PR での 120 秒の git タイムアウト）。
+        // これはインフラの問題で再実行で成功しうるので、`capture-failed` を保つ。
         demote('capture-failed');
       } else if (
         (selection = selectNarrowing(fullBytes, deltaBytes)) === null
@@ -2042,6 +2498,14 @@ async function runFetchPr(args: FetchPrArgs): Promise<void> {
         // refusal — the two captures key the same change differently (a path
         // or a rename), so narrowing would drop a change the PR's diff
         // displays.
+        //
+        // 日本語
+        // 絞り込みが公開できるものを何も見つけなかった。全範囲を保つとレビューは広くなるが誤りにはならないので、すべて安全である:
+        // 「指摘に従って元に戻した」ラウンドでコミットが行をベースと同じに戻し、戻したファイルが `base..head` にまったく
+        // 現れなくなった場合（PR の差分がまだ持っている戻したファイルはここに来ない。結合はフェイルクローズしてそのセクション全体を
+        // 公開する）、取得のバイトが UTF-8 として正しくない場合、パーサーが読めない差分の場合、そしてフェイルクローズの拒否
+        // （2 つの取得が同じ変更を異なるキー（パスやリネーム）で表すため、絞り込むと PR の差分が表示する変更を落としてしまう）。
+        // 【補足】`(selection = selectNarrowing(...)) === null` は条件式内での代入。代入結果を比較しつつ変数にも保存している。
         demote('nothing-to-narrow');
       } else if (
         // One import hop past what the round touched. The narrowing is sound
@@ -2051,6 +2515,13 @@ async function runFetchPr(args: FetchPrArgs): Promise<void> {
         // next re-anchor. The widening never narrows — with no edge to follow
         // it returns the narrowing's own paths — so the unwidened round is
         // the floor rather than a second path that could disagree with it.
+        //
+        // 日本語
+        // ラウンドが変更したものから import を 1 ホップ先まで広げる。絞り込みは一方向にしか健全でない: 呼び出し先の「古い」形に
+        // 対して問題なしとされた呼び出し元は定義上変更されていないので、どの差分取得にも現れず、変更ファイルだけのスコープでは
+        // 次の再アンカー時にその境目（seam）が退役してしまう。拡張は決して狭めない（辿るエッジがなければ絞り込み自身のパスを返す）
+        // ので、拡張前のラウンドが下限となり、それと食い違いうる別経路にはならない。
+        // 【補足】カンマ演算子 `(a = ..., b = ...) === null` で、widened を計算してから narrowed を計算し、後者を null と比較している。
         ((widened = widenScope({
           anchor: anchor.diffBase ?? anchor.incremental.since,
           selection,
@@ -2062,6 +2533,8 @@ async function runFetchPr(args: FetchPrArgs): Promise<void> {
         // no section the full capture carries, which the guards above already
         // rule out — but it is the same "nothing to publish" either way, and
         // the full range is the safe answer to it.
+        // 日本語: `assembleSections` が何も選ばないのは、拡張後の集合が全体取得に含まれるセクションを 1 つも指さないときだけで、
+        // 上のガードがそれをすでに排除している。それでもどちらも同じ「公開するものがない」であり、全範囲が安全な答えである。
         demote('nothing-to-narrow');
       } else {
         if (publish(narrowed)) {
@@ -2084,10 +2557,14 @@ async function runFetchPr(args: FetchPrArgs): Promise<void> {
           // probe welds --base into its brief): it covers every published hunk
           // and never a byte the PR's diff does not display, while the anchor
           // range can carry hunks an undo round netted out of it.
+          // 日本語: 公開したハンクは `mergeBaseSha..head` のハンクとバイト単位で同一なので、独自に差分を再計算する下流の消費者
+          // （Agent 7 のテスト有効性プローブは --base を指示に埋め込む）が調べるべきはその範囲である。それは公開したすべての
+          // ハンクを含み、PR の差分が表示しないバイトは含まない。一方アンカーからの範囲は、元に戻したラウンドが相殺したハンクを含みうる。
           anchor.incremental.diffBase = mergeBaseSha;
         } else {
           // The scope was built but could not be written: degrade like any
           // other capture failure rather than scoping to a file nobody has.
+          // 日本語: スコープは作れたが書き込めなかった。誰も持っていないファイルに範囲を絞るのではなく、他の取得失敗と同様に劣化させる。
           demote('capture-failed');
         }
       }
@@ -2104,14 +2581,26 @@ async function runFetchPr(args: FetchPrArgs): Promise<void> {
       // full-range capture cost a PR whose base branch was deleted its stop
       // branch on every same-sha retry, whose only possible answer was
       // "up to date".
+      //
+      // 日本語
+      // `upToDate` は全範囲が使えなくても格下げ「しない」。それは「アンカー」についての事実（それ以降何も入っていない）で、
+      // 差分の取得（アンカーが head の場合は算術）で証明され、どちらの証明もベースを参照しない。主に役立つフローは
+      // プランを一切使わない（「前回のレビュー以降に新しい変更なし」でラウンドを止める）。それを越えて続くフローは
+      // 他の劣化ラウンドと同様に `diffPath` を読む。アンカーの事実を無関係な全範囲の取得に依存させると、ベースブランチが
+      // 削除された PR は、答えが「最新」しかありえない同じ sha での再試行のたびに停止分岐を失っていた。
     }
     // `buildDiffPlan` throws when the chunks do not tile the diff — a coverage
     // hole. That must be loud, but it must not take the whole review with it: the
     // throw would fire after the worktree exists and before any report is
     // written. Degrade to the documented `diffPath: null` path instead, which
     // tells the skill to fall back and warn the user that coverage is partial.
+    //
+    // 日本語
+    // `buildDiffPlan` はチャンクが差分を隙間なく覆わない（カバー漏れがある）と例外を投げる。それは目立たせるべきだが、
+    // レビュー全体を道連れにしてはならない（例外はワークツリー作成後・レポート書き込み前に起きる）。代わりに
+    // ドキュメント化された `diffPath: null` 経路に劣化させ、スキルにフォールバックと「カバー範囲が部分的」という警告を促す。
     let plan;
-    /** The rescue tiled but its write failed — a capture fault, not a tiling one. */
+    /** The rescue tiled but its write failed — a capture fault, not a tiling one. （救済の分割は成功したが書き込みに失敗した。分割ではなく取得の失敗） */
     let rescueWriteFailed = false;
     /**
      * The partitioner refused. Tracked, not inferred from the refusal reason:
@@ -2119,6 +2608,11 @@ async function runFetchPr(args: FetchPrArgs): Promise<void> {
      * full-range diff then fails to tile keeps THAT reason, so reading the
      * reason to narrate the planless round told the operator "no diff could be
      * captured" moments after the capture succeeded and the partitioner warned.
+     *
+     * 日本語
+     * 分割器が拒否した。拒否理由から推測せずフラグで追跡する。独自の原因（例えば `not-an-ancestor`）で拒否された
+     * アンカーで、その後全範囲の差分が分割できなかった場合は「その」理由が残るので、理由を読んでプランなしのラウンドを
+     * 説明すると、取得が成功し分割器が警告した直後に操作者へ「差分を取得できなかった」と伝えてしまっていた。
      */
     let partitionFailed = false;
     try {
@@ -2138,6 +2632,9 @@ async function runFetchPr(args: FetchPrArgs): Promise<void> {
       // optimization, the full range is the review. Retry it, and demote under
       // the reason that names what actually happened (the capture succeeded;
       // the partitioner did not).
+      // 日本語: 差分（delta）の分割失敗で、すでに手元にある「全」範囲なら分割できるかもしれないのに、ラウンドを差分なしで
+      // 終えてはならない。差分は最適化で、全範囲こそがレビューである。全範囲で再試行し、実際に起きたこと
+      // （取得は成功、分割器は失敗）を表す理由で格下げする。
       if (
         scopedDelta &&
         fullBytes !== null &&
@@ -2154,6 +2651,11 @@ async function runFetchPr(args: FetchPrArgs): Promise<void> {
           // recorded selection identity (`buildPlanReport` below digests
           // `diffText`) over the text `rescued` was chunked from and the
           // bytes now on disk — not over the delta this branch abandoned.
+          // 日本語: ここでの書き込み失敗は劣化であって分割失敗ではない。内側の catch がそれを「両方の範囲が分割を拒否」に
+          // 飲み込み、null の `diffPath` の横にプランのチャンクを出荷してはならない。`publish` はパスだけでなく `diffText` の
+          // 唯一の書き手でもあるので、差し替えの「前に」公開することで、プランに記録される選択の識別子（下の `buildPlanReport` が
+          // `diffText` をダイジェストする）を、`rescued` の分割元テキストと今ディスクにあるバイトに対して保てる
+          // （この分岐が放棄した差分に対してではなく）。
           if (publish(fullBytes)) {
             plan = rescued;
             scopedDelta = false;
@@ -2167,10 +2669,13 @@ async function runFetchPr(args: FetchPrArgs): Promise<void> {
             // full review — and, below, calling this a partition failure —
             // would both name the wrong thing. The write failure is the cause,
             // and it is the retryable one.
+            // 日本語: 救済の分割はできたが書き込めなかった。何も救済されていない（プランは空のまま、`diffPath` は null のまま）ので、
+            // フルレビューと告げることも、下でこれを分割失敗と呼ぶことも誤りになる。原因は書き込み失敗で、それは再試行可能なものである。
             rescueWriteFailed = true;
           }
         } catch {
           // Both ranges refuse to tile — keep the diff-less report.
+          // 日本語: 両方の範囲が分割を拒否した。差分なしのレポートを保つ。
         }
       }
       // Whether or not the retry rescued the plan, the ruling cannot stand:
@@ -2182,6 +2687,14 @@ async function runFetchPr(args: FetchPrArgs): Promise<void> {
       // welded `--base` reading `diffBase`) cannot apply — an upToDate ruling
       // never carries one. Stripping it published "the anchor is invalid" for
       // an anchor that IS the head.
+      //
+      // 日本語
+      // 再試行がプランを救済したかどうかにかかわらず、判定はそのままにできない。全範囲（または差分なし）のプランの上に
+      // `incremental: {effective: true}` があると、他の読み手はすべて merge base を使うのに Agent 7 だけを差分のベースに
+      // 向かわせてしまう（1 ラウンドに 2 つのスコープ）。
+      // upToDate のラウンドでは行わない。`upToDate` はアンカーについての事実で、その停止フローはプランを使わず、格下げの根拠
+      // （`diffBase` を読む Agent 7 の埋め込み `--base`）も当てはまらない（upToDate の判定はそれを持たない）。
+      // それを剥がすと、head そのものであるアンカーについて「アンカーは無効」と公開していた。
       if (anchor?.incremental.effective && !anchor.incremental.upToDate) {
         demote(rescueWriteFailed ? 'capture-failed' : 'partition-failed');
       }
@@ -2202,6 +2715,17 @@ async function runFetchPr(args: FetchPrArgs): Promise<void> {
     // The incremental status line is emitted AFTER planning, so it describes
     // the state the report actually publishes — a demotion above must not be
     // narrated as a scoped round.
+    //
+    // 日本語
+    // 差分がまったくない状態で終わる拒否はすべて、最初に何がアンカーを拒否したかにかかわらず、プランなしの理由を報告する。
+    // 下流が読む契約は「1 つの理由が劣化フローを示す」である。以前は 3 つの形（分割失敗、全範囲の取得も失敗した差分の例外、
+    // merge base のない差分の例外）が、0 チャンクのプランの上に `capture-failed` を公開し、スキルの理由ごとの説明は
+    // 全範囲が手元にあると言っていた。元の拒否は失われない（下のステータス行がそれを示す）。
+    // 理由の付け直しはしない。理由は拒否の「原因」（例外を投げた取得、拒否した分割器、無効と判定されたアンカー）を表し、
+    // プランが存在するかはレポートがすでに持つ `diffPath` で表す。1 つのフィールドに両方の事実を持たせたことが、
+    // 決定的な分割失敗をスキルが再試行する種類に改名し、妥当性の拒否を無効なアンカーの再実行を誘う名前の下に置いてしまった。
+    // 増分のステータス行はプラン作成の「後」に出力するので、レポートが実際に公開する状態を説明する
+    // （上で格下げしたものを絞り込み済みラウンドとして語ってはならない）。
     if (anchor) {
       const inc = anchor.incremental;
       writeStderrLine(
@@ -2215,6 +2739,8 @@ async function runFetchPr(args: FetchPrArgs): Promise<void> {
                   : // `rescueWriteFailed` means the full range DID tile and only
                     // its write failed, so the partitioner is not what left the
                     // round planless — the write is.
+                    // 日本語: `rescueWriteFailed` は全範囲の分割は成功し書き込みだけが失敗したことを意味するので、
+                    // ラウンドをプランなしにしたのは分割器ではなく書き込みである。
                     partitionFailed && !rescueWriteFailed
                     ? 'the diff could not be partitioned — coverage will be partial.'
                     : 'no diff could be captured — coverage will be partial.'
@@ -2234,6 +2760,7 @@ async function runFetchPr(args: FetchPrArgs): Promise<void> {
           ).srcDiffLines;
         } catch {
           // Advisory measurement only; compose-review stays silent without it.
+          // 日本語: 参考値の計測にすぎない。これがなければ compose-review は何も言わないだけである。
         }
       }
     }
@@ -2245,6 +2772,12 @@ async function runFetchPr(args: FetchPrArgs): Promise<void> {
     // capture, and a backfill run before it would advertise the delta's
     // numbers beside a diffPath pointing at the full merge-base diff. The
     // numbers must describe the SAME diff the report points at.
+    //
+    // 日本語
+    // Aone は差分統計を公開しないので、取得した差分から埋め、レポートの diffStat と stderr の要約に実際の数値を載せる。
+    // `diffText` が「確定」する上のプラン作成/救済の「後」に実行する。分割の救済は差分スコープの取得の上に全範囲を
+    // 再公開しうるので、その前に埋めると、merge-base 全体の差分を指す diffPath の横に差分（delta）の数値を出してしまう。
+    // 数値はレポートが指すのと「同じ」差分を表さなければならない。
     if (needsLocalStats) {
       const stats = computeDiffStats(diffText);
       meta.additions = stats.additions;
@@ -2255,6 +2788,8 @@ async function runFetchPr(args: FetchPrArgs): Promise<void> {
     // 6. Emit the report. The window opening survives drift restarts: this
     // command overwrites its own report, and a reset boundary would hide any
     // bypass write made during the abandoned attempt from cleanup's audit.
+    // 日本語: 6. レポートを出力する。監査期間の開始時刻は head ずれによる再起動をまたいで引き継ぐ。このコマンドは自身の
+    // レポートを上書きするので、境界をリセットすると、放棄した試行中の（submit を経由しない）書き込みが cleanup の監査から隠れてしまう。
     const fetchedAt = new Date().toISOString();
     let auditSince = fetchedAt;
     let prevRaw: string | null = null;
@@ -2264,6 +2799,9 @@ async function runFetchPr(args: FetchPrArgs): Promise<void> {
       // ENOENT is the normal first attempt for this target — silent. Any other
       // read failure (EACCES, EISDIR, I/O) is NOT "no previous report"; name it
       // so an operator is not sent toward the wrong cause.
+      // 日本語: ENOENT はこの対象の通常の初回試行なので何も言わない。それ以外の読み込み失敗（EACCES、EISDIR、I/O）は
+      // 「前回のレポートがない」ではないので、操作者を誤った原因に向かわせないよう明示する。
+      // 【補足】`(err as NodeJS.ErrnoException).code` は Node.js のシステムエラーのコード（'ENOENT' など）を取り出す型アサーション。
       const code = (err as NodeJS.ErrnoException).code;
       if (code !== 'ENOENT') {
         writeStderrLine(
@@ -2299,6 +2837,11 @@ async function runFetchPr(args: FetchPrArgs): Promise<void> {
           // (`"+275760-…"`) parses to the far future while sorting
           // lexicographically BEFORE any `"2026-…"` string — a string
           // comparison inherits exactly the forgery this bound rejects.
+          // 日本語: `< auditSince`（= `fetchedAt`、つまり現在）は上限でもある。期間の開始はより前の試行へ「戻る」方向にしか
+          // 動かず、先へは進まない。そのため壊れた遠い未来の `auditSince`（`"2099-…"`）はここで拒否される（それは期間を
+          // 実際のすべてのコメントより先に押しやり、黙って問題なしの監査を報告してしまう）。比較は「数値で」行う。
+          // `toISOString()` の出力はたまたま時系列順に並ぶが、偽造された拡張年形式（`"+275760-…"`）は遠い未来として
+          // 解析される一方、辞書順ではどの `"2026-…"` よりも「前」に並ぶので、文字列比較はこの上限が拒否する偽造をそのまま受け継いでしまう。
           Date.parse(prevSince) < Date.parse(auditSince)
         ) {
           auditSince = prevSince;
@@ -2308,6 +2851,8 @@ async function runFetchPr(args: FetchPrArgs): Promise<void> {
         // truncated JSON. Silently resetting the window to this fetch would let
         // a bypass write from the abandoned attempt escape the audit, so warn:
         // the window may not reach it.
+        // 日本語: ファイルは存在するが解析できない（書き込み途中のクラッシュは切り詰められた JSON を残す）。黙って期間を
+        // この取得時点にリセットすると、放棄した試行からの迂回書き込みが監査を逃れてしまうので、期間が届かないかもしれないと警告する。
         writeStderrLine(
           `WARNING: the previous fetch report at ${out} is not valid JSON (a crash mid-write?); ` +
             `the audit window starts at this fetch and may not reach an earlier abandoned attempt.`,
@@ -2319,6 +2864,9 @@ async function runFetchPr(args: FetchPrArgs): Promise<void> {
     // reviewed pairs are defined — plan files at `mergeBaseSha..fetchedSha` —
     // and written beside the plan unconditionally: promotion into the cache is
     // Step 8's clean-high-effort decision, not the capture's.
+    // 日本語: 内容判定（content-verdict）の候補。「この」ラウンドが問題なしで終われば、リベース後のラウンドが引き継げるもの。
+    // レビュー対象のペア（`mergeBaseSha..fetchedSha` のプランのファイル）が定まるのがこの時点なのでここで計算し、
+    // プランの隣に無条件で書く。キャッシュへの昇格は取得処理ではなく Step 8 の「high effort で問題なし」の判断である。
     let cacheCandidatePath: string | undefined;
     if (diffPath !== null && mergeBaseSha && roundModelId === '') {
       // An anchor certified by nobody: the gate reads an empty identity as
@@ -2328,6 +2876,9 @@ async function runFetchPr(args: FetchPrArgs): Promise<void> {
       // rides its marker, and for every PR round the absent field routes
       // Step 8 to the hand-written fallback, which persists the ledger and
       // omits `lastModelId`.
+      // 日本語: 誰も認証していないアンカー（ゲートは空の識別子を不一致とみなすので、候補には認証すべきものがない）。
+      // ローカル取得はキーを省いて `cache-commit` に台帳だけを昇格させるが、こちらはここで候補を保留する。投稿する PR ラウンドの
+      // 台帳はマーカーに乗り、PR のラウンドではフィールドがないと Step 8 は手書きのフォールバック（台帳を保存し `lastModelId` を省く）に回るからである。
       writeStderrLine(
         'WARNING: the runtime published no model identity; the cache ' +
           'candidate is withheld (an anchor certified by nobody is refused ' +
@@ -2339,6 +2890,8 @@ async function runFetchPr(args: FetchPrArgs): Promise<void> {
       // paths against git's cwd, and a fetch started from a subdirectory would
       // otherwise record every pair as (absent, absent) — a candidate that
       // later transfers clean verdicts over anything.
+      // 日本語: リポジトリのルートに固定する。内部の pathspec 付き ls-tree はパスを git の cwd 基準で解決するので、
+      // サブディレクトリから開始した fetch はすべてのペアを（なし, なし）と記録してしまう（後で何に対しても問題なしの判定を引き継ぐ候補になる）。
       const pairs = blobPairs(
         gitOpt('rev-parse', '--show-toplevel') ?? '.',
         mergeBaseSha,
@@ -2349,6 +2902,8 @@ async function runFetchPr(args: FetchPrArgs): Promise<void> {
         // Guarded for the reason the plan-partition step above is: this runs
         // after the worktree exists and before the report is written, and a
         // convenience artifact must never take the whole fetch with it.
+        // 日本語: 上のプラン分割ステップと同じ理由でガードする。これはワークツリー作成後・レポート書き込み前に走り、
+        // 便宜的な成果物が fetch 全体を道連れにしてはならない。
         try {
           cacheCandidatePath = tmpFile(
             `pr-${prNumber}`,
@@ -2358,6 +2913,9 @@ async function runFetchPr(args: FetchPrArgs): Promise<void> {
           // deterministic path would redirect the write onto its target. The
           // directory above it is the entry guard's — a redirected
           // `.qwen/tmp` refused the round before anything was written.
+          // 日本語: `noFollow` は末端の要素を守る。この決まったパスに仕込まれたシンボリックリンクは書き込みをリンク先へ
+          // 向けてしまう。その上のディレクトリは入口のガードの担当で、リダイレクトされた `.qwen/tmp` は何かを書く前にラウンドを拒否している。
+          // 【補足】atomicWriteFileSync は一時ファイルに書いてから rename する原子的書き込み（途中でクラッシュしても半端なファイルが残らない）。
           atomicWriteFileSync(
             cacheCandidatePath,
             JSON.stringify(
@@ -2376,6 +2934,11 @@ async function runFetchPr(args: FetchPrArgs): Promise<void> {
                 // Never empty here: the branch above withholds the whole
                 // candidate when the runtime published nothing, because
                 // `cache-commit` refuses an anchor certified by nobody.
+                // 日本語: このアンカーを「誰が」認証したかを、Step 8 が `{{model}}` から後でマージするのではなく「ここ」で記録する。
+                // あちらは「素の」モデル ID を埋め込むが、この CLI が比較する識別子はすべてプロバイダー修飾付きなので、同じモデル名を
+                // 公開する 2 つのプロバイダー設定が同じトークンを書き、互いの同一モデルゲート（アンカーが依拠する契約）を通過してしまった。
+                // ここでは決して空にならない。ランタイムが何も公開しなければ上の分岐が候補全体を保留する（`cache-commit` は誰も認証していない
+                // アンカーを拒否するため）。
                 lastModelId: roundModelId,
               },
               null,
@@ -2395,6 +2958,8 @@ async function runFetchPr(args: FetchPrArgs): Promise<void> {
         // Out loud, like the write failure above: a listing that failed —
         // an `ls-tree` error, or a filename the decode could not name
         // faithfully — otherwise reads exactly like a PR with no diff.
+        // 日本語: 上の書き込み失敗と同様に声に出して伝える。一覧の失敗（`ls-tree` のエラー、またはデコードで正しく表せない
+        // ファイル名）は、そうしないと差分のない PR とまったく同じに見えてしまう。
         writeStderrLine(
           'WARNING: could not list the blob pairs for the cache candidate; ' +
             "this round cannot anchor the next one's rebase survival, but " +
@@ -2406,6 +2971,8 @@ async function runFetchPr(args: FetchPrArgs): Promise<void> {
     // Ruled once, up front: the report's `emptyDiff` flag below and the
     // prebuild gate after the write read the same answer (the rationale for
     // its two guards sits with the flag).
+    // 日本語: 最初に一度だけ判定する。下のレポートの `emptyDiff` フラグと、書き込み後の prebuild のゲートが同じ答えを読む
+    // （2 つのガードの根拠はフラグのところにある）。
     const emptyDiff = isEmptyDiff({
       diffPath: fullText === null ? null : diffRel,
       baseFetchFailed,
@@ -2424,6 +2991,9 @@ async function runFetchPr(args: FetchPrArgs): Promise<void> {
       // fine, but downstream readers that re-validate (compose-review's plan
       // identity, the agent-prompt weld) must see the same canonical form, or
       // a padded host silently drops to github.com anchor links.
+      // 日本語: 「トリム済み」のホストを記録する。setGhHost は空白付きでも有効なフラグを正しく振り分けるが、再検証する下流の読み手
+      // （compose-review のプラン識別子、agent-prompt の埋め込み）は同じ正規形を見なければならず、そうでないと空白付きの
+      // ホストは黙って github.com のアンカーリンクに落ちる。
       host: args.host?.trim() || null,
       worktreePath: wt,
       baseRefName: meta.baseRefName,
@@ -2448,6 +3018,18 @@ async function runFetchPr(args: FetchPrArgs): Promise<void> {
       // emptied PR went unflagged because its own delta was not empty. Both
       // are full-range facts, so both read `fullText` on EVERY round, delta
       // -scoped or not.
+      //
+      // 日本語
+      // ゲートが 2 つあるのは、スキルがこれに基づいて「置き換え済みとして PR をクローズする」ことを推奨するからで、ここで
+      // 誤ると最も高くつく判定である。`diffPath`（取得に「成功」したときだけ設定）: 例外を投げた取得も diffText を空にするので、
+      // それでクローズするとインフラのエラーで生きている PR を閉じてしまう。`baseFetchFailed`: その場合 merge base は
+      // 「古い可能性のあるローカル ref から解決」されており（上の警告がそう言う）、すでに head のコミットを含む古いベース ref
+      // との差分は空になる（原因が 1 つ遠いだけの同じ誤った推奨）。
+      // どちらのフラグも PR の「全体」の差分についての事実であり、ラウンドのスコープについてではないので、どちらも `fullText`
+      // （ベースがあればこのコマンドが今は常に読む範囲）を読む。公開した差分をキーにすると、差分ラウンドは誤った量を 2 回判定していた:
+      // 縮小比率は増分ラウンドのたびに GitHub の PR 全体の統計に対して発火し、空になった PR は自身の差分が空でないため検出されなかった。
+      // どちらも全範囲の事実なので、差分スコープかどうかにかかわらず「毎」ラウンド `fullText` を読む。
+      // 【補足】`...(cond ? { k: v } : {})` は条件付きでプロパティを追加するスプレッド構文の定番の書き方（false 側は空オブジェクトで何も足さない）。
       ...(emptyDiff ? { emptyDiff: true } : {}),
       // Collapse detection compares recomputed reality against GitHub's
       // advertised stat: a 4x shrink past a 200-line floor is a rebase-lag
@@ -2477,6 +3059,22 @@ async function runFetchPr(args: FetchPrArgs): Promise<void> {
       // containment would fire a false "overlapping merged PRs collapsed
       // this PR"). Skip it when the stats are locally derived; a genuine
       // upstream collapse cannot be disclosed without an independent fact.
+      //
+      // 日本語
+      // 縮小（collapse）検出は、再計算した実態を GitHub が公開する統計と比較する。200 行の下限を超えたうえでの 4 倍の縮小は
+      // 端数ではなくリベース遅れの兆候である。どちらの閾値も意図的に粗い（これは開示であってゲートではない）。
+      //
+      // 両側は別のツールが生成するので、比率の下に下限を置く理由がある。重要な食い違いはリネーム検出である。ここでは
+      // `--find-renames` を固定し GitHub は独自のものを適用するので、類似度が 2 つの閾値の反対側に来る移動は一方だけを縮める。
+      // 4 倍はそのためのもので、閾値の不一致はファイル 1 つ分しか比率を動かさないが、本物の上流での縮小は PR の大きさ分動かす。
+      // 比率が同じ量を 2 回測ったものではないからこそ、開示にとどめている。
+      // 上の比較はどちらも merge-base の「全」範囲を GitHub が公開する PR 全体の統計と比べる。差分スコープの差分は一方の側だけ
+      // 別の量になる。増分の差分は常に公開統計よりはるかに小さいので、縮小比率は増分レビューのたびに発火してしまう。
+      // どちらのフラグも全範囲の事実なので、差分スコープかどうかにかかわらず「毎」ラウンド `fullText` を読む。
+      // 縮小の開示には「2 つの独立した」量が必要: プラットフォームが公開する PR 全体の統計と、再計算した全範囲の件数。
+      // GitHub 以外では公開側の値は「同じ」取得テキストからローカルに導出したもの（情報源が 2 つではなく 1 つ）で、差分スコープの
+      // ラウンドでは全範囲の件数の横に差分スコープの値が並ぶ（包含判定を通過した変更の多い差分が「重複してマージされた PR がこの PR を
+      // 縮めた」と誤って発火する）。統計がローカル導出なら省略する。独立した事実なしに本物の上流での縮小は開示できない。
       ...(needsLocalStats
         ? {}
         : isCollapsedFromUpstream({
@@ -2530,6 +3128,7 @@ async function runFetchPr(args: FetchPrArgs): Promise<void> {
         : {}),
     };
 
+    // 【補足】ここでレポート JSON（--out）を書き出す。LLM 側のスキルや後続サブコマンドはこのファイルを読む。
     writeFileSync(out, stringifyPlanReport(result), 'utf8');
 
     // 6. Prebuild the worktree — install and compile it through Agent 7's
@@ -2543,6 +3142,14 @@ async function runFetchPr(args: FetchPrArgs): Promise<void> {
     //    Best-effort by contract — the prebuild records a reason instead of
     //    throwing — and absent from the report entirely when not asked for,
     //    so every local review reads the plan it always did.
+    //
+    // 日本語
+    // 6. この実行が要求したとき（CI は要求する。issue #10108）、Agent 7 自身の `build-test` を通してワークツリーを
+    //    prebuild（インストールとコンパイル）する。`build-test` はファイル一覧をプランから読むのでプラン書き込みの後、
+    //    プランは結果付きで書き直され、台帳はプランの mtime をキーにする（下流のすべてのフェンスが読む実行開始時刻は
+    //    「最終」書き込みのものでなければならない）ので下のセッション台帳の前に行う。空差分では行わない（スキルはエージェント
+    //    起動前にそこで止まり、誰も使わないインストールは純粋なコストである）。契約上ベストエフォートで（prebuild は例外を投げずに
+    //    理由を記録する）、要求されなければレポートにまったく現れないので、すべてのローカルレビューは従来どおりのプランを読む。
     if (
       prebuildRequested() &&
       !emptyDiff &&
@@ -2555,6 +3162,9 @@ async function runFetchPr(args: FetchPrArgs): Promise<void> {
         // the whole fetch-pr call — the fail-open path never gets to
         // record anything. Warn and skip instead: the pre-prebuild flow is
         // exactly the status quo this module exists to improve on.
+        // 日本語: CI はオプトインを、予算を賄うセッションシェルの既定値と一緒に設定する。ローカルのオプトインには組み込みの
+        // 120 秒の既定値しかなく、その下で始めた prebuild はインストール途中で fetch-pr の呼び出しごと死に、フェイルオープンの経路は
+        // 何も記録できない。代わりに警告して省略する。prebuild 以前のフローは、このモジュールが改善しようとしている現状そのものである。
         writeStderrLine(
           `Prebuild skipped: ${PREBUILD_ENV} is set, but the session shell ` +
             `default cannot carry the ${PREBUILD_BUDGET_S}s budget — the ` +
@@ -2566,6 +3176,8 @@ async function runFetchPr(args: FetchPrArgs): Promise<void> {
         // that emits nothing until it returns (runBuildTest captures its
         // stdio), so a run killed mid-prebuild must leave a line naming
         // where it died.
+        // 日本語: 下の呼び出しは最大 PREBUILD_BUDGET_S 秒ブロックし、戻るまで何も出力しない（runBuildTest が標準入出力を
+        // 捕捉する）ので、prebuild 途中で kill された実行がどこで死んだかを示す 1 行を残しておく。
         writeStderrLine(
           `Prebuilding the worktree via build-test (${PREBUILD_ENV}=1, ` +
             `budget ${PREBUILD_BUDGET_S}s)...`,
@@ -2592,16 +3204,20 @@ async function runFetchPr(args: FetchPrArgs): Promise<void> {
     // Record this session against the plan just written: a later `--resume`
     // reads the ledger to find this attempt's transcripts. After the plan
     // write, so the entry sits inside the run-epoch fence it is read through.
+    // 日本語: 書いたばかりのプランに対してこのセッションを記録する。後の `--resume` は台帳を読んでこの試行のトランスクリプトを探す。
+    // プラン書き込みの後に行うので、エントリはそれを読むときの実行開始時刻のフェンス内に収まる。
     appendRunSession(out);
     if (resumeRefusal === 'head-moved') {
       // The once-per-review restart bound, now a fact on disk. Recorded after
       // the plan write for the same fence reason as the session entry.
+      // 日本語: 「レビューごとに 1 回まで」の再起動上限を、ディスク上の事実にする。セッションエントリと同じフェンスの理由でプラン書き込み後に記録する。
       recordRestart(
         out,
         `head-moved ${priorFetchedSha?.slice(0, 7) ?? 'unknown'}->${fetchedSha.slice(0, 7)}`,
       );
       // The cost is announced only once it is a fact (review R1-3 on
       // #15998): a fresh path that fails before this point charged nothing.
+      // 日本語: コストは事実になってから告げる（#15998 のレビュー R1-3）。この時点より前に失敗した新規経路は何も消費していない。
       writeStderrLine(
         "This refusal spent the run's one head-movement restart.",
       );
@@ -2610,6 +3226,7 @@ async function runFetchPr(args: FetchPrArgs): Promise<void> {
     if (diffPath) writeStdoutLine(`Wrote review diff to ${diffPath}`);
     // Surface diff stats to stderr so a human running the command interactively
     // sees something useful even without inspecting the JSON.
+    // 日本語: 対話的にコマンドを実行する人が JSON を見なくても有用な情報を得られるよう、差分統計を stderr に出す。
     writeStderrLine(
       `PR #${prNumber} (${ownerRepo}): ${meta.changedFiles} files, +${meta.additions}/-${meta.deletions}, base=${meta.baseRefName}, head=${meta.headRefName}`,
     );
@@ -2636,6 +3253,10 @@ async function runFetchPr(args: FetchPrArgs): Promise<void> {
     // manual-recovery path for a stuck one) survives too. Best-effort,
     // like the branch rollbacks: a failure here must not mask the
     // original cause.
+    // 日本語: ロールバックするのは「この」実行が作ったリースだけ。再取得は自身の以前のリースを持ったまま入ってくるので、それを
+    // 削除すると拒否されたセッションが再試行した瞬間にこのセッションの稼働中のワークツリーがさらされる。削除前に比較するので、
+    // この実行中に別のセッションが書いたリース（詰まったものを手動で復旧する経路）も残る。ブランチのロールバックと同様に
+    // ベストエフォートで、ここでの失敗が元の原因を覆い隠してはならない。
     if (holder === null) {
       tryRemove(() =>
         clearReviewWorktreeLeaseIfOwned(process.cwd(), leaseTarget, {
@@ -2658,6 +3279,15 @@ async function runFetchPr(args: FetchPrArgs): Promise<void> {
  * `diffText` empty (`diffPath` is set only on success), and a merge base
  * resolved from a stale local ref can already contain the head commits and so
  * diff to empty. Either would close a live PR on an infrastructure error.
+ *
+ * 日本語
+ * 取得の結果、レビューするものが何もなかったかどうか。
+ *
+ * スキルがこれに基づいて「動く」（置き換え済みとして PR のクローズを推奨する）ので、ここで誤ると最も高くつく開示であり、
+ * しかもテストのない唯一のものだったため、純粋関数として切り出した。2 つのガードはどちらも不可欠で、どちらも差分そのものの
+ * 話ではない: 例外を投げた取得も `diffText` を空にする（`diffPath` は成功時だけ設定される）。また古いローカル ref から
+ * 解決した merge base はすでに head のコミットを含み、差分が空になりうる。どちらもインフラのエラーで生きている PR を閉じてしまう。
+ * 【補足】呼び出し元は runFetchPr()（レポートの emptyDiff と prebuild のゲート）。テストから直接呼べるよう export している。
  */
 export function isEmptyDiff(i: {
   diffPath: string | null;
@@ -2680,6 +3310,15 @@ export function isEmptyDiff(i: {
  * keeps small PRs, where one file IS the ratio, out of it entirely. A
  * disclosure, never a gate, precisely because it is not the same quantity
  * measured twice.
+ *
+ * 日本語
+ * 再計算した差分が GitHub の公開統計に比べて縮んでいる（リベース遅れの兆候）かどうか。
+ *
+ * どちらの閾値も意図的に粗い。理由は両側が「別の」ツールで生成されるからである。ローカルでは `--find-renames` を固定し、
+ * GitHub は独自のものを適用するので、類似度が 2 つの閾値の反対側に来る移動は一方だけを縮める。4 倍はそれを越えるためのもので、
+ * 閾値の不一致はファイル 1 つ分しか比率を動かさないが、本物の上流での縮小は PR の大きさ分動かす。200 行の下限は、
+ * ファイル 1 つがそのまま比率になる小さな PR を完全に除外する。同じ量を 2 回測ったものではないからこそ、ゲートではなく開示である。
+ * 【補足】判定式: ベース取得成功 && 差分が空でない && 公開統計(追加+削除) >= 200 && 再計算の変更行数 × 4 <= 公開統計。
  */
 export function isCollapsedFromUpstream(i: {
   diffText: string;
@@ -2698,6 +3337,14 @@ export function isCollapsedFromUpstream(i: {
   // because the body's claims may be perfectly current and the real cause is
   // an infrastructure failure. A disclosure that steers how the body is read
   // has to be as sure of its base as a gate does.
+  //
+  // 日本語
+  // 兄弟と同じガードを同じ理由で置く。ここに欠けていたのは比率ではなくガードの方だった。`isEmptyDiff` は merge base が
+  // 古い可能性のあるローカル ref から来たときに判定を辞退する。そのようなベースはすでに head のコミットを含み、差分が空に
+  // なりうるからである。同じ原因の「部分的な」形はここに来る: head のコミットの大半を持つ古い ref は再計算した差分を 4 倍の比率を
+  // 越えて縮め、このフラグは Agent 0 に「重複してマージされた PR がこれを縮めたので、本文は履歴の説明として読め」という話を伝える。
+  // 本文の主張は完全に最新かもしれず、本当の原因はインフラの失敗なので、それは肝心な点で誤っている。本文の読み方を左右する開示は、
+  // ゲートと同じくらいそのベースに確信を持たなければならない。
   const advertised = i.additions + i.deletions;
   return (
     !i.baseFetchFailed &&
@@ -2720,6 +3367,16 @@ export function isCollapsedFromUpstream(i: {
  * comments, a `--flag` in a script. Each one silently dropped a real changed
  * line, and every drop pushes the ratio toward a false `collapsedFromUpstream`
  * (the disclosure fires when the recomputed count comes in LOW).
+ *
+ * 日本語
+ * unified diff の変更行（+/-）の数。ヘッダーは除く。computeDiffStats の唯一のハンク状態走査器に委譲するので、両者が
+ * 食い違うことはない（isCollapsedFromUpstream はこれを公開統計と比較し、Aone では公開統計そのものが computeDiffStats から
+ * 来る。走査器が 1 つでなければ、比率は 2 つのコピーが一致することに依存してしまう）。
+ *
+ * 判定は接頭辞の形ではなく「位置」で行う。接頭辞での推測（`^-(?!--)`）は `--` で始まるすべての行を除外せざるを得ないが、
+ * 内容自体が `--` で始まる「削除」行は `--- …` として届く（Markdown の罫線や YAML のドキュメント区切り、SQL や Lua の
+ * コメント、スクリプト中の `--flag`）。そのどれもが本物の変更行を黙って落とし、落とすたびに比率は誤った
+ * `collapsedFromUpstream` に近づく（再計算した件数が「少ない」ときに開示が発火するため）。
  */
 export function countDiffChangedLines(diffText: string): number {
   const { additions, deletions } = computeDiffStats(diffText);
@@ -2735,6 +3392,14 @@ export function countDiffChangedLines(diffText: string): number {
  * track hunk state and count every `+`/`-` line in it; `diff --git` opens
  * the next file's header block and `\ No newline at end of file` is a marker,
  * not content.
+ *
+ * 日本語
+ * unified diff から直接数えた追加行数・削除行数・変更ファイル数（唯一のハンク状態走査器。countDiffChangedLines を参照）。
+ * プラットフォームが差分統計を公開しない場合（Aone）に使う。GitHub の `gh pr view` は報告するので GitHub では公開値を保つ。
+ * ハンクの中では位置が曖昧でない（そこでは `---`/`+++` がファイルヘッダーになりえない）ので、ハンク状態を追跡してその中の
+ * すべての `+`/`-` 行を数える。`diff --git` は次のファイルのヘッダーブロックを開き、`\ No newline at end of file` は
+ * 内容ではなくマーカーである。
+ * 【補足】処理: `diff --git` でファイル数+1・ハンク外へ、`@@` でハンク内へ、ハンク内の `+`/`-` を数える（`\` 行は除く）。
  */
 export function computeDiffStats(diffText: string): {
   additions: number;
@@ -2762,6 +3427,8 @@ export function computeDiffStats(diffText: string): {
   return { additions, deletions, changedFiles };
 }
 
+// 【補足】yargs のコマンド定義（CommandModule）。command で位置引数、builder でオプション、handler で処理本体を指定する。
+// packages/cli/src/commands/review.ts の `.command(fetchPrCommand)` で `qwen review fetch-pr` として登録される。
 export const fetchPrCommand: CommandModule = {
   command: 'fetch-pr <pr_number> <owner_repo>',
   describe:
@@ -2833,6 +3500,8 @@ export const fetchPrCommand: CommandModule = {
           "the recorded identity's verdict and this command validates an " +
           'anchor against the history, never against who certified it.',
       }),
+  // 【補足】--host を gh CLI 用に設定してから本体を実行する。`as unknown as FetchPrArgs` は
+  // yargs の汎用型から独自の型への二段階キャスト（型安全性を一時的に外すので、Java のダウンキャストより緩い）。
   handler: async (argv) => {
     setGhHost((argv as { host?: string }).host);
     await runFetchPr(argv as unknown as FetchPrArgs);

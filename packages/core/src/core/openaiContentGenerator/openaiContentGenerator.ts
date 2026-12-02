@@ -112,7 +112,8 @@ export class OpenAIContentGenerator implements ContentGenerator {
 
   // 【補足】埋め込み（embedding）ベクトルの生成。contents からテキストを抽出し、
   // OpenAI の embeddings API を呼ぶ。モデル名は固定（text-embedding-ada-002）。
-  // 失敗時はプロキシ認証情報などを伏せた（redact）エラーを記録してから再スローする。
+  // 失敗時はプロキシ認証情報などを伏せた（redact）エラーをログに記録し、そのメッセージを
+  // 'OpenAI API error: ...' として持つ新しい Error を投げる（元のエラーオブジェクトはそのまま再スローしない）。
   async embedContent(
     request: EmbedContentParameters,
   ): Promise<EmbedContentResponse> {

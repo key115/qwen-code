@@ -5,12 +5,13 @@
  */
 
 // 【補足】このファイルの役割: ユーザー入力履歴（↑キーで呼び戻せるプロンプト履歴）と
-// 会話チェックポイント（/chat save 等で保存する Content[]）をプロジェクト単位の一時
+// 会話チェックポイント（タグ名付きで保存する Content[]。現時点で本番コードからの
+// saveCheckpoint / loadCheckpoint 呼び出しは見当たらない）をプロジェクト単位の一時
 // ディレクトリ（Storage.getProjectTempDir()）に JSON で永続化する Logger クラス。
 // - 履歴: <tmp>/<project-hash>/logs.json（全セッション共有の 1 ファイル）
 // - チェックポイント: 同ディレクトリの checkpoint-<タグ>.json（タグごとに別ファイル）
 // 主な呼び出し元: packages/cli/src/ui/hooks/useLogger.ts（new Logger）、
-// packages/cli/src/ui/AppContainer.tsx（キャンセル時の removeLastUserMessage）、
+// packages/cli/src/ui/AppContainer.tsx（キャンセル時の removeLastUserMessage、↑履歴の getPreviousUserMessages）、
 // packages/cli/src/ui/hooks/useDeleteCommand.ts（/delete 時の removeSessionsMessages）。
 // 「テレメトリのロガー」ではなく、ユーザー向け履歴ストアである点に注意。
 import path from 'node:path';
@@ -67,7 +68,7 @@ export interface ModelSwitchEvent {
  * （`%` + 2 桁の 16 進コード）に置き換える。
  * 【注意: 実装との差異】実際は encodeURIComponent なので、`!`、`~`、`*`、`'`、`(`、`)` は
  * エンコードされずそのまま残る。また非 ASCII 文字は UTF-8 の複数バイト分の %XX になる。
- * チェックポイントのタグ（/chat save <tag>）からファイル名を作る _checkpointPath で使われる。
+ * チェックポイントのタグからファイル名を作る _checkpointPath で使われる。
  *
  * @param str The input string to encode. （エンコードする入力文字列）
  * @returns The encoded, filename-safe string. （エンコード済みでファイル名に安全な文字列）

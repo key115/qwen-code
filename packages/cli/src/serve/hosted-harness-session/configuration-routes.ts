@@ -4,6 +4,19 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: hosted-harness セッションの「構成（configuration）」系 HTTP ルートを登録する。
+// 対象は拡張機能（extension: スキル・エージェント・MCP サーバー・フック等をまとめたパッケージ）の管理、
+// フック（hooks）の登録と手動実行、クライアントファイル中継（client-files）の登録、MCP サーバーの管理・
+// 設定・操作（resource_read / prompt_get）など。
+// また、拡張機能マネージャーの生成関数 createHostedExtensionsManager() や、
+// セッション側のスキルカタログを差し替える selectExtensionCatalog() などの共有ヘルパーも提供する。
+// 主な呼び出し元:
+//   - ../hosted-harness-session.ts: createHostedExtensionsManager() と registerHostedConfigurationRoutes()
+//   - ./session-open.ts: selectExtensionCatalog() / extensionBootstrapIncomplete()（セッション読込時）
+//   - ./turn.ts / ./takeover-routes.ts: extensionAgentsOf()（ターンに渡す拡張エージェント一覧）
+// 多くのルートは session.mcpBusy / hooksBusy / active / blocked 等のフラグで排他制御し、
+// 他の処理と衝突する場合は 409 を返す（Java の synchronized の代わりに、単一スレッドの
+// イベントループ上でフラグによる簡易ロックを使っている）。
 import {
   extensionInstructionText,
   managedSkillCatalogEntry,
@@ -76,6 +89,17 @@ import { settleCancelledHookTurn } from './turn-cancellation.js';
 /**
  * Lifts a Session's recovery block. The named reason belongs to the block,
  * so it is cleared with it here rather than by hand at each lift site.
+ *
+ * 日本語
+ * セッションのリカバリーブロックを解除する。名前付きの理由はブロックに属するので、
+ * 解除箇所ごとに手作業で消すのではなく、ここでブロックと一緒に消す。
+ *
+ * 【注意: 実装との差異】この JSDoc は liftRecoveryBlock（./runtime-ownership.ts）の説明であり、
+ * 直下の selectExtensionCatalog の実際の処理とは一致しない。selectExtensionCatalog は、
+ * 有効になった拡張パッケージ群からスキルカタログ（session.skills）・有効バンドル・
+ * 拡張コンテキスト（<extension_context> タグで包んだ指示テキスト）をセッションへ設定する。
+ * 元のスキルカタログは初回だけ session.baseSkills に退避し、以降はそれを土台に再構築する。
+ * 呼び出し元: ./session-open.ts（読込時）と、下の enable コールバック（適用時）。
  */
 export function selectExtensionCatalog(
   session: HostedSession,
@@ -96,6 +120,8 @@ export function selectExtensionCatalog(
     .join('\n\n');
 }
 
+// 【補足】土台のスキルカタログに、各拡張パッケージが提供するスキルとコマンドを加えた新カタログを作る。
+// 拡張エージェント名が重複していれば例外を投げる（validate コールバックからも検証目的で呼ばれる）。
 function extensionSkillCatalog(
   base: HostedSkillCatalog | undefined,
   packages: readonly HostedExtensionPackage[],
@@ -123,6 +149,9 @@ function extensionSkillCatalog(
   );
 }
 
+// 【補足】有効な拡張バンドルが提供するエージェント定義の一覧を、ターンへ渡せる形に整形して返す。
+// descriptor には設定リビジョン・バンドル参照・パッケージの pin などを入れ、どの構成から来た
+// エージェントかを追跡できるようにする。有効バンドルが無ければ空配列。
 export function extensionAgentsOf(session: HostedSession) {
   const bundleRef = session.extensions?.activeBundleRef;
   if (!bundleRef || !session.extensionBundle) return [];
@@ -149,6 +178,9 @@ export function extensionAgentsOf(session: HostedSession) {
   });
 }
 
+// 【補足】セッション作成時に指定された初期拡張選択（initialSelection）や、子セッション用の拡張エージェント
+// バインディングがあるのに、まだ有効な構成として適用し終えていないかを判定する。true の間は
+// セッションを blocked 扱いにする（下の extensions/management ルート参照）。
 export async function extensionBootstrapIncomplete(
   session: HostedSession,
   manager: HostedExtensionSession,
@@ -168,6 +200,16 @@ export async function extensionBootstrapIncomplete(
   );
 }
 
+// 【補足】セッションごとの拡張機能マネージャー（HostedExtensionSession）を遅延生成する関数を返す
+// ファクトリ。クロージャで brokerOptions と contract を捕捉する（Java の匿名クラスがフィールドを
+// 捕捉するのに近い）。
+// 生成時の流れ:
+//   1. Broker が無い・前景専用・子セッション（子ブートストラップ以外）・対応外のツールプロファイル・
+//      lifecycle v2 非対応なら「利用不可」として例外
+//   2. 既に生成済みならそれを返す（セッションに 1 つ）
+//   3. ジャーナルの config_install レコードを読み、統合（unified）形式か旧 MCP 設定かを判定
+//   4. 初期の MCP サーバー一覧とフックカタログを決め、validate / drain / enable の 3 つの
+//      コールバックを渡して HostedExtensionSession を作り open() する
 export function createHostedExtensionsManager(
   brokerOptions: HostedWorkspaceBrokerOptions | undefined,
   contract: HostedHarnessContract,
@@ -224,6 +266,8 @@ export function createHostedExtensionsManager(
             : parseHostedHookPin(session.definition['hookCatalog'])),
       },
       {
+        // 【補足】validate: 適用前の検証。スキルカタログが作れるか、拡張エージェントを使うなら
+        // 公開子セッションプロファイル（publicChildAgentsVersion === 1）かを確認する。
         validate: (packages) => {
           extensionSkillCatalog(session.baseSkills ?? session.skills, packages);
           if (
@@ -235,6 +279,9 @@ export function createHostedExtensionsManager(
               'Extension agents require the public child Session profile.',
             );
         },
+        // 【補足】drain: 新構成の適用前に、古い構成のフック・MCP 接続を退避（排出）させる。
+        // フックカタログが変わるならフックセッションを閉じ、MCP サーバーもフックも無くなるなら
+        // MCP セッションを閉じる。
         drain: async (bundle, forceMcpServerId) => {
           if (
             session.hooks &&
@@ -253,6 +300,9 @@ export function createHostedExtensionsManager(
             session.mcp = undefined;
           }
         },
+        // 【補足】enable: 新構成を有効化する。設定リビジョンごとの所有者 ID（ownerId）で Broker を作り、
+        // 必要なら MCP セッション・フックセッションを作り直し、フック登録・MCP 有効化・
+        // フック準備完了待ちを行ってから、最後にスキルカタログを差し替える。
         enable: async (bundle, packages, operationId) => {
           const ownerId = hostedConfigScopedOwnerId(
             session.managed.authority.sessionHeader.sessionKey,
@@ -271,6 +321,10 @@ export function createHostedExtensionsManager(
             // toggle does not accumulate owners.size>1 (R15-3, the live-path
             // counterpart of the cold-load sweep). The active owner's own drained
             // rows are untouched, so a failed apply is never stranded.
+            // 終端でない破棄（discard）は、置き換え済みの所有者の下に排出済み（drained）の行を残しうる。
+            // 構築前にそれらを解放し、稼働中に off→on→off→on と切り替えても所有者数（owners.size）が
+            // 1 を超えて溜まらないようにする（R15-3。コールドロード時の掃除処理の稼働経路版）。
+            // 現在の所有者自身の排出済み行には触れないので、失敗した適用が取り残されることはない。
             await HostedMcpSession.releaseSupersededDrained(
               session.managed,
               ownerId,
@@ -304,6 +358,10 @@ export function createHostedExtensionsManager(
             // owner. Swapping the broker under a held mount would orphan the
             // claim, and refusing the swap would park a previously-valid apply
             // at recovery_required.
+            // フックカタログの pin は同じまま所有者が移った（configRevision が変わった）ので、drain は
+            // このフックセッションを残した。ここで閉じてマウントの確保（claim）を解放し、下の再構築で
+            // 新しい所有者に結び付ける。マウントを保持したまま Broker を差し替えると確保が孤立し、
+            // 差し替えを拒否すると、以前は有効だった適用が recovery_required で止まってしまう。
             await session.hooks.close();
             session.hooks = undefined;
           }
@@ -350,6 +408,8 @@ export function createHostedExtensionsManager(
   };
 }
 
+// 【補足】ReturnType<typeof f> は「関数 f の戻り値の型」を取り出す TypeScript のユーティリティ型。
+// ここでは extensionsManager 関数そのものの型を他ファイル（session-open.ts）と共有するために使う。
 export type HostedExtensionsManager = ReturnType<
   typeof createHostedExtensionsManager
 >;
@@ -367,6 +427,9 @@ export function registerHostedConfigurationRoutes({
   contract: HostedHarnessContract;
   extensionsManager: HostedExtensionsManager;
 }): void {
+  // 【補足】GET /session/:id/hooks: 現在のフックカタログを返す。handler（実行用の内部オブジェクト）は
+  // 分割代入で取り除き、config からは type だけを公開する。`handler: _handler` は
+  // 「handler を _handler という名前で受けて使わない」ことを示す慣習。
   app.get('/session/:id/hooks', (req, res) => {
     const session = identity(req, sessions);
     if (!session) return error(res, 404, 'hosted_session_not_found');
@@ -387,6 +450,10 @@ export function registerHostedConfigurationRoutes({
     });
   });
 
+  // 【補足】POST /session/:id/client-files: ブラウザーのディレクトリ許可を前段に立てたリレー
+  // （Streamable HTTP の MCP エンドポイント）へ接続するクライアント（HostedClientFilesSession）の
+  // 登録（register）/ 解除（unregister）。登録時は serverId・世代番号・
+  // http(s) の URL・トークンを検証し、提供ツール数を返す。
   app.post('/session/:id/client-files', async (req, res) => {
     const session = identity(req, sessions);
     if (!session) return error(res, 404, 'hosted_session_not_found');
@@ -398,6 +465,10 @@ export function registerHostedConfigurationRoutes({
       // binding is gone. Only register needs the idle/teardown gates. A stale
       // teardown carries the generation it closed; if a newer registration has
       // since installed, leave that catalog alone.
+      // unregister はターン中や後片付け（teardown）中でも受け付ける: カタログと接続を捨てるだけなので、
+      // 以降のターンは結び付き（binding）が失われたツールを広告しなくなる。アイドル/後片付けの
+      // ゲートが必要なのは register だけである。古い後片付けは自分が閉じた世代番号を持っているので、
+      // その後に新しい登録が入っていれば、そのカタログには手を付けない。
       const files = session.clientFiles;
       const generation = body?.['generation'];
       if (
@@ -411,6 +482,8 @@ export function registerHostedConfigurationRoutes({
     // Refuse register mid-teardown like the sibling mutation routes: the
     // registration would otherwise be installed after close cleared it and
     // before the session leaves the map, orphaning a relay client.
+    // 兄弟の変更系ルートと同様に、後片付け中の register は拒否する: さもないと close が登録を消した後、
+    // セッションがマップから外れる前に登録がインストールされ、リレークライアントが孤立してしまう。
     if (session.mcpClosing) return error(res, 409, 'hosted_session_closing');
     if (session.mcpBusy || session.mcpRecovering)
       return error(res, 409, 'hosted_mcp_operation_active');
@@ -424,6 +497,11 @@ export function registerHostedConfigurationRoutes({
     // relay client would hold a connection for tools no Turn hands out while
     // the panel reports connected. Refuse like the sibling management lanes;
     // unregister above stays admitted in every state.
+    // 前景専用・メモリのみ（toolProfile 無し）・外部プロファイルのセッションは、client-files の
+    // カタログを宣言しない — ターンがその経路を落とすか、外部分岐が clientFilesDeclarations を
+    // 呼ばない — ので、リレークライアントを登録すると、どのターンも配らないツールのために接続を保持し、
+    // パネルには「接続済み」と表示されてしまう。兄弟の管理経路と同様に拒否する。上の unregister は
+    // どの状態でも受け付けたままにする。
     if (
       session.foregroundOnly ||
       !session.toolProfile ||
@@ -473,6 +551,10 @@ export function registerHostedConfigurationRoutes({
     }
   });
 
+  // 【補足】POST /session/:id/hooks/operations: Notification または UserPromptExpansion の
+  // フックイベントを手動で 1 回実行する。未完了のフック操作が残っている場合は、同じ operationId の
+  // 再送（ジャーナルに既に記録がある）以外は 409（リカバリー必要）。実行は非同期で、
+  // hooksBusy フラグで同時実行を防ぐ。
   app.post('/session/:id/hooks/operations', (req, res) => {
     const session = identity(req, sessions);
     if (!session) return error(res, 404, 'hosted_session_not_found');
@@ -546,6 +628,9 @@ export function registerHostedConfigurationRoutes({
       });
   });
 
+  // 【補足】フック操作の状態取得（cancel=false）とキャンセル（cancel=true）で共通のハンドラを作る
+  // 高階関数。計画（__plan__）以外なら発生分（occurrence）の状態も更新し、ライフサイクル処理中で
+  // なければキャンセルされたフックターンの清算も行う。
   const hookStatus = (cancel: boolean) => (req: Request, res: Response) => {
     const session = identity(req, sessions);
     if (!session) return error(res, 404, 'hosted_session_not_found');
@@ -571,6 +656,8 @@ export function registerHostedConfigurationRoutes({
     hookStatus(true),
   );
 
+  // 【補足】POST /session/:id/hooks/registrations: フックカタログ（pin）を登録する。拡張機能構成が
+  // 有効な場合は拡張機能経由で設定すべきなので 409。expectedRevision による楽観的排他制御を行う。
   app.post('/session/:id/hooks/registrations', (req, res) => {
     const session = identity(req, sessions);
     if (!session) return error(res, 404, 'hosted_session_not_found');
@@ -612,6 +699,8 @@ export function registerHostedConfigurationRoutes({
       });
   });
 
+  // 【補足】拡張機能を使わない（旧来の）MCP 管理用マネージャーを作る。利用条件は拡張機能マネージャーと
+  // ほぼ同じ（Broker あり・ルートセッション・対応プロファイル・lifecycle v2）。
   const mcpManager = (session: HostedSession) => {
     if (
       !brokerOptions ||
@@ -646,6 +735,9 @@ export function registerHostedConfigurationRoutes({
       .catch(() => error(res, 409, 'hosted_extension_management_unavailable'));
   });
 
+  // 【補足】拡張スキルの取り込み（import）用に、'skill-management' 所有者の Broker を作る。
+  // owner が渡されたら、そのランタイムバインディング・世代に一致することを Broker に期待させる
+  // （候補一覧を取得したときと同じランタイムに対して操作することを保証する）。
   function skillBroker(
     session: HostedSession,
     owner?: { bindingId: string; generation: string },
@@ -676,6 +768,9 @@ export function registerHostedConfigurationRoutes({
     return broker;
   }
 
+  // 【補足】リクエストの owner（{bindingId, generation}）を厳密に検証する。generation は 10 進文字列で、
+  // BigInt で int64 の最大値以下であることを確認する（JS の number では 2^53 を超える整数を正確に
+  // 表せないため BigInt を使う）。
   function skillOwner(value: unknown): {
     bindingId: string;
     generation: string;
@@ -694,6 +789,10 @@ export function registerHostedConfigurationRoutes({
     return { bindingId: owner['bindingId'], generation: owner['generation'] };
   }
 
+  // 【補足】以下 3 ルートは拡張スキルの取り込みフロー:
+  //   1. candidates: ワークスペース上の取り込み候補一覧と、そのランタイムの owner を返す
+  //   2. snapshot: 指定パス・digest のスキルのスナップショット準備を依頼する
+  //   3. archives/:preparationId: 準備されたアーカイブを offset 指定でチャンク取得する
   app.get('/session/:id/extensions/skills/candidates', (req, res) => {
     const session = identity(req, sessions);
     if (!session) return error(res, 404, 'hosted_session_not_found');
@@ -841,6 +940,13 @@ export function registerHostedConfigurationRoutes({
     },
   );
 
+  // 【補足】拡張機能構成の変更系 3 ルートをループで登録する:
+  //   - apply: POST /session/:id/extensions/management（新しい構成コマンドを投入）
+  //   - continue: 途中で止まった操作を続行
+  //   - recover-previous: 失敗した操作から以前の構成へ戻す
+  // `as const` で配列要素をリテラル型（'apply' | 'continue' | 'recover-previous'）として扱う。
+  // 子セッション（publicChildExtensionAgent）では、親から引き継いだ構成と完全一致するコマンドしか
+  // 受け付けない（子の拡張構成は不変）。処理後は未完了状態に応じて session.blocked を更新する。
   for (const action of ['apply', 'continue', 'recover-previous'] as const) {
     const path =
       action === 'apply'
@@ -948,6 +1054,9 @@ export function registerHostedConfigurationRoutes({
     });
   }
 
+  // 【補足】MCP 管理系ルート。拡張機能構成が有効なら拡張機能マネージャー経由、
+  // そうでなければ旧来の HostedMcpManager 経由で処理する。recoveryCleanupOnly
+  // （後片付け専用でロードされたセッション）では利用できない。
   app.get('/session/:id/mcp/management', (req, res) => {
     const session = identity(req, sessions);
     if (!session) return error(res, 404, 'hosted_session_not_found');
@@ -1068,6 +1177,8 @@ export function registerHostedConfigurationRoutes({
     res.json({ catalogs: session.mcp.getCatalogs() });
   });
 
+  // 【補足】POST /session/:id/mcp/configurations: 単一 MCP サーバーの設定を
+  // expectedRevision 付きで変更する。接続数上限エラーはそのメッセージをエラーコードとして返す。
   app.post('/session/:id/mcp/configurations', (req, res) => {
     const session = identity(req, sessions);
     if (!session) return error(res, 404, 'hosted_session_not_found');
@@ -1114,6 +1225,10 @@ export function registerHostedConfigurationRoutes({
       });
   });
 
+  // 【補足】POST /session/:id/mcp/operations: MCP サーバーへの resource_read（リソース読み取り）または
+  // prompt_get（プロンプト取得）を実行する。リクエスト形を厳密に検証し、孤立サロゲート（\p{Cs}）を
+  // 含む文字列は拒否する（不正な UTF-16 を外部へ送らないため）。ブロック中または未完了操作がある場合は、
+  // 同じ operationId の再送でない限り 409。
   app.post('/session/:id/mcp/operations', (req, res) => {
     const session = identity(req, sessions);
     if (!session) return error(res, 404, 'hosted_session_not_found');
@@ -1201,6 +1316,8 @@ export function registerHostedConfigurationRoutes({
       });
   });
 
+  // 【補足】MCP 操作のキャンセルと状態取得。どちらも mcpRecovering カウンタを増減させ、
+  // 実行中は他の MCP 変更系ルートを 409 で止める（カウンタなので複数同時に進行しうる）。
   app.post('/session/:id/mcp/operations/:operationId/cancel', (req, res) => {
     const session = identity(req, sessions);
     if (!session) return error(res, 404, 'hosted_session_not_found');

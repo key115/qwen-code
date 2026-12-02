@@ -10,7 +10,7 @@
 //   - PermissionManager: 設定のルール（allow/ask/deny）からツール呼び出しの可否を判定する中心クラス
 //   - rule-parser / shell-semantics: ルール文字列の解析と、シェルコマンドを操作単位に分解する処理
 //   - autoMode / denialTracking: auto モード（分類器 LLM が自動で許可・拒否を判断）の判定と、拒否回数の追跡・フォールバック
-//   - destructive-commands: 破壊的なコマンド（rm -rf 等）の検出
+//   - destructive-commands: 作業内容やインフラを破棄する破壊的なコマンド（git reset --hard、terraform destroy 等）の検出
 // `export type { ... }` / `type Foo` 指定は型だけの再エクスポートで、コンパイル後の JS からは消える
 // （verbatimModuleSyntax 有効時は型を明示的に区別する必要がある）。
 

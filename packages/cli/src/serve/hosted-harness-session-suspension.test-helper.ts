@@ -20,11 +20,20 @@ import * as approvalContinuation from './hosted-approval-continuation.js';
 import { HostedShellPublisher } from './hosted-shell-publisher.js';
 import { HostedWorkspaceBroker } from './hosted-workspace-broker.js';
 
+// 【補足】このファイルの役割: Hosted ハーネスセッションの「一時停止（suspension）／承認待ちでのパーキング（parking）」
+// 系テストで共有するテスト補助。モデルがツール承認を要求して待機状態に入る（パーキングされる）ターンを、
+// モデルモック（state.model）と Broker モックで再現する関数を提供する。
+// 利用元: hosted-harness-session.approval-parking.test.ts、suspension.test.ts、wake-approval-parking.test.ts。
+// 共通の土台（state・SESSION_ID・headers 等）は hosted-harness-session.test-helper.ts。
+
+// 【補足】指定ミリ秒だけ待つ Promise（Java の Thread.sleep に相当するが、スレッドを止めずイベントループに制御を返す）。
 const sleep = (ms: number) =>
   new Promise<void>((resolve) => {
     setTimeout(resolve, ms);
   });
 
+// 【補足】指定クライアント ID としてセッション状態（GET /session/:id/status）を取得する supertest リクエストを作る。
+// headers() は契約ヘッダー（プロトコルバージョンと Boot-Id）を付与する共通ヘルパー。
 const statusOf = (server: Server, clientId: string) =>
   headers(supertest(server).get(`/session/${SESSION_ID}/status`)).set(
     'X-Qwen-Client-Id',
@@ -32,6 +41,12 @@ const statusOf = (server: Server, clientId: string) =>
   );
 
 // A write_file approval the model raises once; only a resumed Turn ends.
+// モデルが一度だけ write_file の承認を要求するターンを模擬する。終了するのは再開されたターンだけ。
+// 【補足】最初の呼び出しでは toolTurn.execute() に write_file 呼び出しを渡し、承認待ちでパーキングされることを期待する
+// （execute から戻って処理が続いたら「予期せず続行した」として例外）。承認後の再開呼び出し
+// （resumeFromToolResults あり）では 'resumed' を返してターンを完了させる。
+// warm のモックは `function (this: HostedWorkspaceBroker)` で this を受け取り、runtime の束縛情報を設定する
+// （アロー関数では this を受け取れないため通常の function 式を使っている）。
 function mockApprovalTurn(promptId = PROMPT_ID): void {
   vi.spyOn(HostedWorkspaceBroker.prototype, 'warm').mockImplementation(
     async function (this: HostedWorkspaceBroker) {
@@ -89,6 +104,14 @@ function mockApprovalTurn(promptId = PROMPT_ID): void {
 // A public Shell approval the model raises once, with the Broker and output
 // mocks each Shell lane needs to run it after the decision. `saved` observes
 // the continuation the resume reads.
+// モデルが一度だけ公開 Shell（run_shell_command）の承認を要求するターンを模擬する。決定後に各 Shell 経路が
+// 実行に必要とする Broker と出力のモックも用意する。`saved` は、再開時に読まれる継続情報（continuation）を観測する。
+// 【補足】引数:
+//   - background: true なら `npm run dev` をバックグラウンド実行（出力キャプチャは detached）、false なら `touch notes.txt`
+//   - shellLane: true なら v3 ではない従来の prepare/execute 経路でも Shell の結果（受領・acknowledge）を返すよう設定
+//   - promptId: ターン ID
+// 実ストア（LocalManagedSessionResourceStore）に stdout/stderr が空のツール結果マニフェストを公開し、
+// それを executeV3 の応答エンベロープに含める。戻り値は各スパイで、テスト側で呼び出し回数や引数を検証する。
 async function mockPublicShellApproval(
   background = false,
   shellLane = false,
@@ -197,6 +220,9 @@ async function mockPublicShellApproval(
       'registerPublisher',
     ).mockResolvedValue('1');
   }
+  // 【補足】出力公開（publication）サービスへの HTTP リクエストのモック。ルートごとに、
+  // /grants → OPEN 状態、.../finished → 実行結果のエンベロープ、.../admissions/prepare → 本文をストアへ公開した参照、
+  // を返し、想定外のルートは例外にしてテストを失敗させる。
   state.publicationRequest.mockImplementation(
     async (
       resourceStore: LocalManagedSessionResourceStore,
@@ -228,6 +254,8 @@ async function mockPublicShellApproval(
       };
       // The production model pins this route before every public-children
       // request; the saved plan is readable as public Shell only with it.
+      // 本番のモデル処理は、公開子エージェント向けの各リクエストの前にこのルートを固定する。保存された計画は、
+      // このルートがある場合にだけ公開 Shell として読める。
       toolTurn!.setChildModelRoute!('test-model', {
         authType: 'openai',
         endpointDigest: 'a'.repeat(64),
@@ -251,6 +279,7 @@ async function mockPublicShellApproval(
     },
   );
   // A background Shell registers its output publisher before it asks.
+  // バックグラウンド Shell は、承認を求める前に出力の公開者（publisher）を登録する。
   if (background)
     vi.spyOn(
       HostedWorkspaceBroker.prototype,
@@ -263,6 +292,8 @@ async function mockPublicShellApproval(
   return { prepareV3, executeV3, prepare, execute, saved };
 }
 
+// 【補足】テスト用サーバーに付けられたハーネス登録オブジェクトから、一時停止の統計（suspensionStats）を取得する。
+// `Server & {...}` は交差型によるキャストで、テスト補助がサーバーに追加したプロパティへ型安全にアクセスするため。
 const statsOf = (server: Server) =>
   (
     server as Server & {

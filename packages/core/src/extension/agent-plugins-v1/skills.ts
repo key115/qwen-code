@@ -13,8 +13,20 @@ import { isNodeError } from '../../utils/errors.js';
 import { parse as parseYaml } from '../../utils/yaml-parser.js';
 import { resolveContainedExistingPath } from './paths.js';
 
+// 【補足】このファイルの役割: Agent Plugins v1 形式のプラグインに含まれるスキル
+// （`<pluginRoot>/skills/<スキル名>/SKILL.md`）を探索し、Agent Skills 仕様に従って検証・パースして
+// SkillConfig に変換する。
+// 呼び出し元: packages/core/src/extension/extensionManager.ts（loadAgentPluginSkills）、
+// packages/core/src/skills/turn-skill-snapshot.ts（parseAgentPluginSkill で SKILL.md を再パース）。
 const debugLogger = createDebugLogger('AGENT_PLUGINS_V1');
 
+// 【補足】skills/ 直下の各ディレクトリを走査して SkillConfig の配列を返す。例外は外へ投げない。
+//   - skills/ が無い（ENOENT）→ 空配列（スキルなしのプラグインとして正常扱い）。
+//   - skills/ がルート外を指す・読めない等 → onError を呼び、全スキルを無効化して空配列。
+//   - 個々のスキルの失敗 → onError を呼び、そのスキルだけスキップして他は続行。
+// onError は「スキルが本当に無いのか、検出に失敗したのか」を呼び出し側
+// （extensionManager.ts の skillsDiscoveryHasErrors フラグ）で区別するためのコールバック。
+// `onError?.(error)` はオプショナルチェーン呼び出しで、onError が undefined なら何もしない。
 export async function loadAgentPluginSkills(
   pluginRoot: string,
   onError?: (error: unknown) => void,
@@ -49,6 +61,9 @@ export async function loadAgentPluginSkills(
     return [];
   }
   const skills: SkillConfig[] = [];
+  // 【補足】各エントリについて、スキルディレクトリと SKILL.md の両方がプラグインルート内に
+  // 収まっているか（シンボリックリンクでの脱出がないか）を確認してから読み込む。
+  // ディレクトリでない/SKILL.md が通常ファイルでないエントリは黙ってスキップする。
   for (const entry of entries) {
     const skillDir = path.join(resolvedSkillsPath, entry.name);
     try {
@@ -75,6 +90,16 @@ export async function loadAgentPluginSkills(
   return skills;
 }
 
+// 【補足】SKILL.md の内容をパースして SkillConfig を作る。不正なら Error を投げる。
+// 手順:
+//   1. normalizeContent で改行コード等を正規化し、先頭の `---` 〜 `---` で囲まれた
+//      YAML フロントマター（frontmatter）と本文を正規表現で分離する。
+//   2. name: 64 文字以下・英小文字/数字/'-'・先頭末尾は英数字・'--' 不可。
+//      さらに親ディレクトリ名と一致する必要がある（directoryName は既定で SKILL.md の親ディレクトリ名）。
+//   3. description: 1〜1024 文字。license / compatibility / metadata / allowed-tools は型と長さを検証。
+//   4. level: 'extension'、extensionSkillFormat: 'agent-plugins-v1' を付けて返す。
+// 文字数は Array.from で数えるため、サロゲートペア（絵文字など）も 1 文字として扱われる
+// （`string.length` は UTF-16 コード単位数なので 2 になる）。
 export function parseAgentPluginSkill(
   content: string,
   filePath: string,
@@ -163,6 +188,7 @@ function validateAllowedTools(value: unknown): void {
   }
 }
 
+// 【補足】コードポイント単位の文字数（Array.from は文字列をコードポイントごとに分割する）。
 function countCharacters(value: string): number {
   return Array.from(value).length;
 }

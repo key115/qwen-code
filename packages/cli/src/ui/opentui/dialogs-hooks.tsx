@@ -12,7 +12,22 @@
  * ink HooksManagementDialog. The rows come from core `buildHooksListing`, so
  * they carry the registry's real enabled state and include the hooks skills,
  * `/goal` and the SDK registered for this session.
+ *
+ * 日本語
+ * OpenTUI 版 /hooks: このセッションで実行され得るフックを閲覧する読み取り専用ブラウザー。
+ * ink の HooksManagementDialog と同様に、イベント → マッチャー → フック → 1 つのフックの詳細、と
+ * 段階的に掘り下げていく。行データは core の `buildHooksListing` から得るので、レジストリ上の
+ * 実際の有効/無効状態を反映し、スキル・`/goal`・SDK がこのセッション用に登録したフックも含まれる。
  */
+
+// 【補足】このファイルの役割:
+//  - フック（hooks: ツール実行前後などのイベントで設定済みのコマンド/HTTP/プロンプト等を走らせる仕組み）の
+//    一覧を 4 段階（events / matchers / handlers / detail）で閲覧する OpenTuiHooksDialog を提供する。
+//  - 段階遷移や表示文言を決める純粋関数（openHookEvent / previousHooksDialogView / hookDetailFields 等）も
+//    export し、dialogs-hooks.test.tsx から単体テストされる。
+//  - 主な利用元: opentui-dialog-mount.tsx（<OpenTuiHooksDialog> をマウント）。
+//  - データ源: packages/core/src/hooks/hooks-listing.ts の buildHooksListing(config)。
+//  - 編集機能は無く、追加・変更は settings.json を直接編集するよう案内するだけ。
 
 import { useMemo, useRef, useState } from 'react';
 import wrapAnsi from 'wrap-ansi';
@@ -65,9 +80,12 @@ import {
 import { readHooksEnabled } from './dialogs-misc.js';
 import { C } from './theme.js';
 
+// 【補足】MAX_ROWS: 一覧/本文の最大表示行数。DETAIL_LABEL_WIDTH: 詳細画面のラベル列の幅（桁数）。
 const MAX_ROWS = 12;
 const DETAIL_LABEL_WIDTH = 18;
 
+// 【補足】長い文字列を指定幅で折り返し（wrapAnsi, hard: true で単語途中でも折る）、
+// 1 行ずつ別々の <text height={1}> として並べる表示用コンポーネント。詳細画面のスクロール本文で使う。
 function DetailText({
   value,
   width,
@@ -81,7 +99,7 @@ function DetailText({
 }) {
   return (
     <box width={width} flexDirection="column" flexShrink={0}>
-      {/* Separate physical rows avoid native multiline Text losing its tail when scrolled. */}
+      {/* Separate physical rows avoid native multiline Text losing its tail when scrolled. （物理行を分けておくと、ネイティブの複数行 Text がスクロール時に末尾を失う問題を避けられる） */}
       {wrapAnsi(value, width, { hard: true, trim: false })
         .split('\n')
         .map((line, index) => (
@@ -99,6 +117,10 @@ function DetailText({
   );
 }
 
+// 【補足】ダイアログの現在の画面（段階）を表す判別可能ユニオン型（discriminated union）。
+// `step` の値で型が絞り込まれ、step ごとに持つフィールドが違う（Java の sealed interface + record に近い）。
+//  - events: イベント一覧 / matchers: あるイベントのマッチャー一覧
+//  - handlers: フック一覧（matcher 未指定ならイベント全体）/ detail: index 番目のフックの詳細
 export type HooksDialogView =
   | { step: 'events' }
   | { step: 'matchers'; event: HookEventName }
@@ -116,6 +138,8 @@ export interface HookMatcherSummary {
   count: number;
 }
 
+// 【補足】表示対象の全イベント（DISPLAY_HOOK_EVENTS の順）について、登録フック数と短い説明をまとめる。
+// フックが 0 件のイベントも一覧に残す（件数表示を省くだけ）。
 export function summarizeHookEvents(
   rows: readonly HooksListingRow[],
 ): HookEventSummary[] {
@@ -126,7 +150,11 @@ export function summarizeHookEvents(
   }));
 }
 
-/** Matcher groups of one event, in the order they first appear. */
+/**
+ * Matcher groups of one event, in the order they first appear. （1 つのイベントのマッチャーごとのグループ。最初に現れた順）
+ * 【補足】Map は挿入順を保持するので、出現順のまま件数を集計できる。normalizeMatcher で
+ * 空や未指定のマッチャーを共通の表記にそろえてからグループ化している。
+ */
 export function summarizeHookMatchers(
   rows: readonly HooksListingRow[],
   event: HookEventName,
@@ -140,7 +168,7 @@ export function summarizeHookMatchers(
   return [...counts].map(([matcher, count]) => ({ matcher, count }));
 }
 
-/** The hooks under an event, narrowed to one matcher group when given. */
+/** The hooks under an event, narrowed to one matcher group when given. （イベント配下のフック。matcher 指定時はそのグループに絞る） */
 export function selectHookRows(
   rows: readonly HooksListingRow[],
   event: HookEventName,
@@ -153,14 +181,19 @@ export function selectHookRows(
   );
 }
 
-/** Enter on an event: events without matcher support skip the matcher step. */
+/** Enter on an event: events without matcher support skip the matcher step. （イベント上で Enter: マッチャー非対応のイベントはマッチャー段階を飛ばしてフック一覧へ進む） */
 export function openHookEvent(event: HookEventName): HooksDialogView {
   return supportsMatchers(event)
     ? { step: 'matchers', event }
     : { step: 'handlers', event };
 }
 
-/** Esc walks back one step; undefined means close the dialog. */
+/**
+ * Esc walks back one step; undefined means close the dialog. （Esc で 1 段階戻る。undefined はダイアログを閉じる意味）
+ * 【補足】handlers から戻るとき、matcher 未指定（＝マッチャー段階を飛ばして来た）なら events へ戻る。
+ * default 節の `const exhaustive: never = view` は網羅性チェックのイディオムで、
+ * 新しい step を追加して case を書き忘れるとコンパイルエラーになる。
+ */
 export function previousHooksDialogView(
   view: HooksDialogView,
 ): HooksDialogView | undefined {
@@ -183,6 +216,8 @@ export function previousHooksDialogView(
   }
 }
 
+// 【補足】セッション全体でフックが動かない理由があれば、タイトル下に黄色で出す警告文を返す。
+// 優先順位は safe モード > bare モード > disableAllHooks 設定。どれでもなければ undefined（表示なし）。
 export function hooksBannerText(listing: HooksListing): string | undefined {
   if (listing.safeMode) {
     return t('Safe mode is on, so no hooks run in this session.');
@@ -199,6 +234,12 @@ export function hooksBannerText(listing: HooksListing): string | undefined {
 /**
  * Timeout with its unit: function hooks count milliseconds, command hooks
  * still read 1000 or more as legacy milliseconds, everything else seconds.
+ *
+ * 日本語
+ * 単位付きのタイムアウト表示: function フックはミリ秒、command フックは 1000 以上を旧形式の
+ * ミリ秒として解釈し、それ以外はすべて秒。
+ * 【補足】判定は packages/core/src/hooks/hook-timeout.ts の isLegacyMillisecondHookTimeout と同じ基準。
+ * 例: command フックで 30 → "30 s"、5000 → "5000 ms"。
  */
 export function formatHookTimeout(row: HooksListingRow): string {
   const timeout = row.timeout;
@@ -213,6 +254,7 @@ export function formatHookTimeout(row: HooksListingRow): string {
   return `${timeout} s`;
 }
 
+// 【補足】詳細画面で「実行内容」を示すラベルをフック種別に応じて変える（HTTP は URL、prompt はプロンプト、他はコマンド）。
 function literalLabel(hookType: HookType): string {
   switch (hookType) {
     case HookType.Http:
@@ -224,7 +266,7 @@ function literalLabel(hookType: HookType): string {
   }
 }
 
-/** The Status value for a row: enabled, or disabled with the reason. */
+/** The Status value for a row: enabled, or disabled with the reason. （行の Status 値: enabled、または理由付きの disabled） */
 export function hookStatusText(row: HooksListingRow): string {
   if (row.enabled) return t('enabled');
   return row.disabledReason
@@ -232,6 +274,9 @@ export function hookStatusText(row: HooksListingRow): string {
     : t('disabled');
 }
 
+// 【補足】無効化理由コード（core 側で判定）を表示文言に変換する。
+// untrusted = フォルダー未信頼、pendingApproval = ユーザー未承認、rejected = 承認拒否、
+// registryDisabled = このセッション中だけオフにされたもの。
 function disabledReasonText(reason: HooksListingDisabledReason): string {
   switch (reason) {
     case 'bareMode':
@@ -256,6 +301,10 @@ function disabledReasonText(reason: HooksListingDisabledReason): string {
   }
 }
 
+// 【補足】詳細画面に並べる「ラベル, 値」の組（タプル配列）を作る。値があるものだけを順に追加する。
+// `[label: string, value: string]` は名前付きタプル型で、実体は長さ 2 の配列。
+// `.filter((option): option is string => ...)` は型ガード付きの filter で、
+// 結果の型を (string | undefined)[] から string[] に絞り込む。
 export function hookDetailFields(
   row: HooksListingRow,
 ): Array<[label: string, value: string]> {
@@ -294,6 +343,7 @@ function hookCountLabel(count: number): string {
     : t('{{count}} hooks', { count: String(count) });
 }
 
+// 【補足】config が無い場合（テストや初期化前）に使う空の一覧。disableAllHooks 設定だけは反映する。
 function emptyListing(settings: LoadedSettings): HooksListing {
   return {
     rows: [],
@@ -307,12 +357,19 @@ export interface OpenTuiHooksDialogProps {
   config?: Config;
   settings: LoadedSettings;
   onClose: () => void;
-  /** Optional line under the title, for a status such as a reload. */
+  /** Optional line under the title, for a status such as a reload. （タイトル下に出す任意の行。再読み込みなどの状態表示用） */
   notice?: string;
-  /** The popup region's row budget; every list step windows from it. */
+  /** The popup region's row budget; every list step windows from it. （ポップアップ領域の行予算。各一覧段階はここから表示範囲を決める） */
   availableTerminalHeight?: number;
 }
 
+// 【補足】/hooks ダイアログ本体。処理の流れ:
+//  1. buildHooksListing で一覧のスナップショットを作り、view（現在の段階）を state で持つ。
+//  2. 各段階の一覧データ（イベント / マッチャー / フック行）を useMemo で導出する。
+//  3. タイトル・注記・バナー・フッターの折り返し行数を測って枠（chrome）の行数を求め、
+//     scrollDialogLayout / regionListWindow で一覧の表示行数を決める（低い端末でも枠がはみ出さない）。
+//  4. 段階ごとに useDialogSelect を用意し、focused で現在の段階のものだけがキー入力に反応する。
+//  5. Esc は previousHooksDialogView で 1 段階戻り、最上位なら onClose。
 export function OpenTuiHooksDialog({
   config,
   settings,
@@ -321,6 +378,7 @@ export function OpenTuiHooksDialog({
   availableTerminalHeight,
 }: OpenTuiHooksDialogProps) {
   // A snapshot for the life of the dialog: it remounts on every open.
+  // ダイアログ表示中は固定のスナップショット: 開くたびに再マウントされるので、それで最新になる。
   const listing = useMemo(
     () => (config ? buildHooksListing(config) : emptyListing(settings)),
     [config, settings],
@@ -337,6 +395,8 @@ export function OpenTuiHooksDialog({
     [events],
   );
 
+  // 【補足】matcherEvent / handlerEvent は、現在の段階に応じて「どのイベントを表示中か」を取り出したもの。
+  // 該当段階でなければ undefined にし、その段階の一覧は空配列になる（無駄な計算をしない）。
   const matcherEvent = view.step === 'matchers' ? view.event : undefined;
   const matchers = useMemo(
     () =>
@@ -364,6 +424,7 @@ export function OpenTuiHooksDialog({
         : selectHookRows(listing.rows, handlerEvent, handlerMatcher),
     [listing.rows, handlerEvent, handlerMatcher],
   );
+  // 【補足】フック一覧の項目値は handlerRows 内の添字（number）。detail 段階ではこの添字で行を引く。
   const handlerItems = useMemo<Array<DialogListItem<number>>>(
     () => handlerRows.map((_, index) => ({ key: String(index), value: index })),
     [handlerRows],
@@ -381,6 +442,8 @@ export function OpenTuiHooksDialog({
   const bannerRows = banner ? 1 + wrappedRows(banner, contentWidth) : 0;
   // The events step's read-only note wraps (95 columns at full width), so it
   // is charged by the row, like the notice and the banner.
+  // events 段階の「読み取り専用です」という注記は折り返す（全幅で 95 桁）ので、
+  // notice やバナーと同様に実際の行数で計上する。
   const eventsNoteRows = wrappedRows(
     t(
       'This menu is read-only. To add or modify hooks, edit settings.json directly or ask Qwen Code.',
@@ -391,6 +454,9 @@ export function OpenTuiHooksDialog({
   // charged a flat row: the header's count, the step titles and — in the
   // handlers step — the user-supplied matcher all wrap on narrow terminals,
   // and a flat constant pays for one row where two paint.
+  // 枠内のテキストはすべて、固定の 1 行として数えずに内容幅で測る。ヘッダーの件数、各段階の
+  // タイトル、そして handlers 段階ではユーザーが設定したマッチャー文字列も、狭い端末では折り返す。
+  // 固定値だと、実際は 2 行描かれるところを 1 行分しか確保しないことになる。
   const total = listing.rows.length;
   const countText =
     total === 1
@@ -414,6 +480,9 @@ export function OpenTuiHooksDialog({
   // the list's margin row (1) and the footer hint's margin (1). The footer
   // hint is charged the rows it wraps into at the content width, like the
   // header, the notice and the banner.
+  // 折り返し得ない行: 枠 (4)、本文の余白行 (1)、一覧の余白行 (1)、フッターのヒントの余白 (1)。
+  // フッターのヒント自体は、ヘッダー・notice・バナーと同様に内容幅で折り返した行数で計上する。
+  // 【補足】この 4+1+1+1=7 が下の listChrome の fixed: 7。detail 段階は一覧の余白が無いので fixed: 6。
   const footerText =
     view.step === 'events'
       ? t('Enter to select · Esc to cancel')
@@ -438,6 +507,8 @@ export function OpenTuiHooksDialog({
     ...listChrome(headerRows + noticeRows + bannerRows),
     fixed: 6,
   };
+  // 【補足】detail 段階でも index の行が存在しない（一覧が変わった等）場合は handlers 画面を描くので、
+  // その場合は handlers の枠行数を使う（下の switch の描画分岐と一致させている）。
   const currentChrome =
     view.step === 'events'
       ? eventsChrome
@@ -452,6 +523,8 @@ export function OpenTuiHooksDialog({
     chromeRows(currentChrome),
     MAX_ROWS,
   );
+  // 【補足】一覧の表示行数を計算する。compact（領域が枠を払えないほど低い）ときは、
+  // 枠線分（2 行、枠線も無ければ 0）だけを差し引く。`typeof eventsChrome` は値から型を取り出す構文。
   const windowFor = (chrome: typeof eventsChrome, count: number) =>
     regionListWindow(
       regionHeight,
@@ -462,12 +535,18 @@ export function OpenTuiHooksDialog({
   const eventsWindow = windowFor(eventsChrome, eventItems.length);
   const matchersWindow = windowFor(matchersChrome, matcherItems.length);
   const handlersWindow = windowFor(handlersChrome, handlerItems.length);
+  // 【補足】空表示や詳細画面のスクロールボックスへの参照。存在するとき ↑↓/PageUp 等でスクロールさせる。
   const bodyScroll = useRef<ScrollBoxRenderable>(null);
   // Every list row is charged one physical row in the windows above, so each
   // label's runs clip to the columns the row actually owns: the content width
   // minus DialogSelect's indicator and number columns.
+  // 上の表示範囲計算では一覧の各行を物理 1 行として数えているので、各ラベルの文字列は
+  // その行が実際に使える桁数（内容幅 − DialogSelect の選択マーカー列と番号列）で切り詰める。
+  // 【補足】折り返して 2 行になると行数計算が狂うため、折り返さず切り詰めるのが重要。
   const labelBudget = (itemCount: number) =>
     Math.max(0, contentWidth - 4 - String(itemCount).length);
+  // 【補足】段階ごとの選択リスト。resyncKey が変わる（別イベント/別マッチャーを開く）と
+  // カーソル位置がリセットされる。onSelect で view を次の段階へ進める。
   const eventSelect = useDialogSelect({
     items: eventItems,
     focused: view.step === 'events',
@@ -502,6 +581,8 @@ export function OpenTuiHooksDialog({
     },
   });
 
+  // 【補足】ダイアログ全体のキー処理。スクロールボックスが表示中ならスクロール操作を受け付け、
+  // Esc なら 1 段階戻る（最上位なら閉じる）。一覧のカーソル移動は useDialogSelect 側が担当する。
   useKeyboard((key) => {
     const name = toOriginalKey(key).name;
     if (bodyScroll.current) {
@@ -522,6 +603,8 @@ export function OpenTuiHooksDialog({
     }
   });
 
+  // 【補足】マウスホイール用のハンドラーを作る高階関数（関数を返す関数）。
+  // wheel(select, length) が (direction) => {...} を返し、ハイライト位置を 0〜length-1 に収めて 1 つ動かす。
   const wheel =
     (
       select: {
@@ -541,6 +624,8 @@ export function OpenTuiHooksDialog({
         ),
       );
 
+  // 【補足】events 段階の描画。各行は「イベント名 (件数)  説明」で、使える桁数（budget）から
+  // 前の部分の表示幅（getCachedStringWidth: 全角を 2 桁と数える）を引きながら順に切り詰める。
   const renderEvents = () => (
     <box flexDirection="column">
       {!bodyLayout.compact ? (
@@ -596,6 +681,7 @@ export function OpenTuiHooksDialog({
     </box>
   );
 
+  // 【補足】一覧が空のときの案内文（スクロールボックス内に表示）。
   const renderEmpty = (message: string) => (
     <scrollbox
       ref={bodyScroll}
@@ -613,6 +699,9 @@ export function OpenTuiHooksDialog({
     </scrollbox>
   );
 
+  // 【補足】matchers 段階の描画。マッチャー文字列はユーザー設定由来なので、sanitizeTerminalLine で
+  // 制御文字（ANSI エスケープシーケンス等）や双方向テキスト制御文字を除去し、改行もスペースに
+  // 平らにしてから表示する（端末表示の改ざん防止と、1 行に収めて行数計算を崩さないため）。
   const renderMatchers = (event: HookEventName) => (
     <box flexDirection="column">
       {!bodyLayout.compact ? (
@@ -658,6 +747,8 @@ export function OpenTuiHooksDialog({
     </box>
   );
 
+  // 【補足】handlers 段階の描画。各行は「[種別 (async)] 表示テキスト  · 出所  disabled」。
+  // 無効なフックは黄色の disabled を付けて区別する。
   const renderHandlers = (event: HookEventName, matcher?: string) => (
     <box flexDirection="column">
       {!bodyLayout.compact ? (
@@ -732,7 +823,9 @@ export function OpenTuiHooksDialog({
 
   const renderDetail = (row: HooksListingRow) => {
     // The native scrollbox reserves one column for its vertical scrollbar.
+    // ネイティブのスクロールボックスは縦スクロールバー用に 1 桁を確保する。
     const scrollContentWidth = Math.max(1, contentWidth - 1);
+    // 【補足】幅が狭くラベル列（18 桁）+ 値 2 桁も取れないときは、ラベルと値を横並びでなく縦積みにする。
     const stacked = scrollContentWidth < DETAIL_LABEL_WIDTH + 2;
     const valueWidth = stacked
       ? scrollContentWidth
@@ -779,6 +872,7 @@ export function OpenTuiHooksDialog({
     );
   };
 
+  // 【補足】現在の段階に応じて本文を選ぶ。detail で行が見つからなければ handlers 画面にフォールバックする。
   let body;
   let footer: string;
   switch (view.step) {

@@ -197,7 +197,7 @@ export interface WorkflowContext {
 
 // 【補足】Workflow ツールが実際に使える状況かを調べ、使えるならその文脈を返す。使えなければ null。
 // null になる条件: ワークフロー機能が無効／ツールレジストリに Workflow ツールが無い／
-// Workflow ツールが ToolSearch の背後に隠れているのに ToolSearch・ToolCall ツールが無い（呼び出す手段が無い）。
+// Workflow ツールが ToolSearch の背後に隠れているのに ToolSearch か ToolCall ツールのどちらかが無い（呼び出す手段が無い）。
 // nameOnly モードではスクリプト作成をさせないので surface は求めない。
 export function resolveWorkflowContext(config: Config): WorkflowContext | null {
   if (!config.isWorkflowsEnabled()) return null;

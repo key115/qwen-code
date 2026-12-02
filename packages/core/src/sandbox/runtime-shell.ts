@@ -22,7 +22,7 @@ import { assertShellSandboxCwd } from './runtime-shell-policy.js';
 // 【補足】このファイルの役割: シェルコマンド実行の入口。サンドボックス設定（Config.getShellExecutionSandbox()）の有無で
 // 通常実行（ShellExecutionService.execute）とサンドボックス実行（execute-sandbox.ts の executeSandbox）を切り替える。
 // 呼び出し元: packages/core/src/tools/shell.ts（Shell ツール）、packages/core/src/tools/monitor.ts、
-// packages/core/src/services/cron-gate.ts。
+// packages/core/src/services/cron-gate.ts、CLI 側の packages/cli/src/ui/hooks/shellCommandProcessor.ts（`!` シェルモード）など。
 
 // 【補足】サンドボックス有効時の処理:
 // 1. プロジェクトディレクトリと cwd がワークスペース内にあるか検証（assertShellSandboxCwd）。
