@@ -40,6 +40,48 @@
 // worktree is a cold checkout, so this is an install AND a build. It is worth it for one claim that turns on it and wasted on
 // a review with none, which is why the verifier's brief offers it per finding
 // instead of the pipeline spending it up front.
+//
+// 日本語
+// `qwen review base-tree`: マージベース（merge base）にビルド済みのツリーを用意し、変更後の
+// 挙動に関する主張を「読む」のではなく「測れる」ようにする。
+//
+// このパイプラインの他のすべてのステップは 1 つのツリーしか見ない。エージェントは PR の
+// コードを読み、検証役（verifier）は PR のコードで失敗シナリオを追い、何かを実際に実行する
+// probe 機能でさえ PR のコードだけに対して実行する。マージベースは分かっている
+// （`fetch-pr` が `mergeBaseSha` を解決する）が、使われるのは diff の範囲を選ぶ 1 点だけで、
+// 誰もそれをビルドしたことがなかった。
+//
+// そのため、ある種の主張はすべて読むことで判断されていた。「これは既存の出力を保つ」
+// 「これはフィールドを 1 つ追加するだけ」「キャンセルされた呼び出しは以前も失敗と同じに
+// 見えていた」。どれも 2 つのプログラムの「差」についての主張なのに、レビューは常に片方しか
+// 手元に持っていなかった。diff を読んで古い挙動を推定する作業こそ、静かに間違えるステップで
+// ある: 新しい行は常に目の前にあって常に正しく見え、ユーザーから見える挙動が変わるか
+// どうかは、diff が一度も触れないコードで決まることが多い。
+//
+// ビルド済みのベースツリーがあれば、同じ入力を両方に与えて 2 つの出力を比較できる。それは
+// ここにある他のどれとも異なる種類の証拠であり — より強い議論ではなく「観測」である —
+// プログラムが以前何をしていたかについての意見の相違に決着をつけられる唯一の種類である。
+//
+// **このコマンドが意図的に「しない」こと: 何かを実行すること。** ツリーを作ってビルドする
+// だけで、それは高価で厄介で失敗しやすい半分である（正しい SHA の detached worktree、
+// クラッシュした実行が残した古い兄弟ツリー、最小のビルド集合、拡張ループ、実際のビルドが
+// 間に合う期限）。「何を」実行するかはレビュアーの問いであって、このコマンドの問いではない —
+// それは検証対象の主張に完全に依存し、固定のシナリオではほとんど合わない。だからレポートは
+// パスを返して身を引く。
+//
+// これが毎回のレビューの一部ではなくオンデマンドなのはコストのため: ベースの worktree は
+// コールドなチェックアウトなので、インストール「と」ビルドが必要になる。それに依存する主張が
+// 1 つあれば価値があり、無いレビューでは無駄になる。だから検証役の指示書はパイプラインが
+// 前もって費やすのではなく、指摘（finding）ごとにこれを提供する。
+//
+// 【補足】このファイルの役割: `qwen review base-tree` サブコマンドの実装（runBaseTree()）。
+// packages/cli/src/commands/review.ts で `.command(baseTreeCommand)` として登録される。
+// 主な処理は (1) マージベース SHA で detached worktree を作成（lib/worktree.ts）、
+// (2) build-test.ts の runBuildTest() を buildOnly で実行、(3) ビルド済みツリーの記録と
+// 信頼性管理（lib/base-tree-trust.ts）、(4) 既存ツリーの再利用判定。再利用判定では、
+// コンテナ内ビルドが書き換えうるツリーに対して git を安全に実行するため、設定の無効化
+// （GIT_NEUTRALIZE）、コンテンツフィルタの無効化、.git ポインタの再確認など多重の防御を行う。
+// 複数のレビュー shard が同じベースツリーを共有しうるので、ロックと「破棄しない」方針が重要。
 
 import type { CommandModule } from 'yargs';
 import { spawnSync } from 'node:child_process';
@@ -93,31 +135,40 @@ import {
   type TrustState,
 } from './lib/base-tree-trust.js';
 
+// 【補足】base-tree コマンドの出力（--out と stdout に JSON で書かれる）。検証役エージェントは
+// available と path を見て A/B 比較を行うかを決める。
 export interface BaseTreeReport {
   /**
    * True when a tree stands at `path` and its build succeeded — the only state
    * in which an A/B comparison means anything. A tree that would not compile
    * cannot be run, and a difference measured against one that half-built is not
    * a difference between the two programs.
+   *
+   * 日本語
+   * `path` にツリーが存在し、そのビルドが成功した場合に true — A/B 比較が意味を持つ唯一の
+   * 状態。コンパイルできないツリーは実行できず、半分だけビルドされたツリーに対して測った
+   * 差は 2 つのプログラムの差ではない。
    */
   available: boolean;
-  /** Absolute path to the base worktree, when one was created. */
+  /** Absolute path to the base worktree, when one was created. （ベースの worktree の絶対パス（作成された場合）。） */
   path?: string;
-  /** The commit it holds — the merge base of the PR and its target branch. */
+  /** The commit it holds — the merge base of the PR and its target branch. （保持しているコミット — PR とそのターゲットブランチのマージベース。） */
   baseSha?: string;
-  /** The build that ran there; null when the tree could not be created or a fast-path reuse found it already built. */
+  /** The build that ran there; null when the tree could not be created or a fast-path reuse found it already built. （そこで実行したビルド。ツリーを作成できなかった場合や、高速経路の再利用でビルド済みと判明した場合は null。） */
   build: BuildTestReport | null;
-  /** What happened, in one line. Rendered to the reviewer verbatim. */
+  /** What happened, in one line. Rendered to the reviewer verbatim. （何が起きたかを 1 行で。レビュアーにそのまま表示される。） */
   note: string;
 }
 
+// 【補足】base-tree の引数。on*Window 系はテスト専用のフック（seam）で、競合状態の
+// 「窓」（チェックと実行の間の時間差、TOCTOU）をテストから再現するために使う。
 export interface BaseTreeArgs {
   plan: string;
   worktree: string;
   out?: string;
   timeout: number;
   install: boolean;
-  /** Test seam: the build step. Production runs the real `runBuildTest`. */
+  /** Test seam: the build step. Production runs the real `runBuildTest`. （テスト用の差し替え口: ビルド手順。本番では実際の `runBuildTest` を実行する。） */
   build?: (worktree: string) => BuildTestReport;
   /**
    * Test seam: runs inside the reuse arm, between the inventory walk and the
@@ -131,12 +182,29 @@ export interface BaseTreeArgs {
    * first for anything planted before the call, so without this seam the
    * re-ask is unreachable from a test and a mutation that deletes it
    * survives. Undefined in production.
+   *
+   * 日本語
+   * テスト用の差し替え口: 再利用分岐の中、インベントリ走査とインデックスを更新する
+   * `git status` の間で実行される。
+   *
+   * この隙間は実在する窓である — ビルド済みツリーの走査は約 1 秒かかる — そこに入り込む
+   * のは書き換えられた `<base>/.git` で、その後の `status` は仕込まれたリポジトリの
+   * `filter.<driver>.clean` をホスト上で実行してしまう。ゲートはそこでポインタの問いを
+   * 再確認する。そして窓を再現する手段の無いガードは、どのテストでも検証できない:
+   * 呼び出し前に仕込まれたものには入口のチェックが先に発火するので、この差し替え口が
+   * 無いと再確認はテストから到達不能になり、それを削除する変更（mutation）が生き残って
+   * しまう。本番では undefined。
    */
   onReuseWindow?: () => void;
   /**
    * Test seam: runs in the post-build stage, between the HEAD read and the
    * pointer re-ask before its index-refreshing `status` — the same window
    * `onReuseWindow` stages for the reuse arm. Undefined in production.
+   *
+   * 日本語
+   * テスト用の差し替え口: ビルド後の段階で、HEAD の読み取りと、インデックスを更新する
+   * `status` の前のポインタ再確認との間で実行される — `onReuseWindow` が再利用分岐で
+   * 再現するのと同じ窓。本番では undefined。
    */
   onCertifyWindow?: () => void;
   /**
@@ -144,12 +212,21 @@ export interface BaseTreeArgs {
    * wait and before the screen and the pointer are asked again — the window
    * its un-blanked refresh must not be steered through. Undefined in
    * production.
+   *
+   * 日本語
+   * テスト用の差し替え口: `settleCheckoutIndex` の中で、秒境界をまたぐ待機の後、
+   * スクリーンとポインタが再確認される前に実行される — フィルタを無効化しない更新が
+   * 誘導されてはならない窓。本番では undefined。
    */
   onSettleWindow?: () => void;
   /**
    * Test seam: runs in the post-build stage after the index refresh and before
    * the pointer is asked again ahead of the inventory's own spawns. Undefined
    * in production.
+   *
+   * 日本語
+   * テスト用の差し替え口: ビルド後の段階で、インデックス更新の後、インベントリ自身の
+   * spawn の前にポインタが再確認されるまでの間で実行される。本番では undefined。
    */
   onInventoryWindow?: () => void;
 }
@@ -169,6 +246,23 @@ export interface BaseTreeArgs {
 // measured at 6+ MB) blows straight through spawnSync's 1 MiB default, and
 // the fence's record silently never lands when it does — the cap is a
 // ceiling, not an allocation.
+//
+// 日本語
+// 両方のヘルパーでサニタイズ済みの env を使う: export された GIT_DIR はすべての呼び出しの
+// リポジトリ探索を一斉にリダイレクトする — ベースツリーはリダイレクト先のリポジトリに追加
+// され、その再利用チェックは HEAD をそこから読む。与えられたツリーに対するチェックは
+// すべて通るのに、違うプログラムとの A/B になってしまう。
+//
+// どの呼び出しも、lib/worktree.ts の `revParse` が持つのと同じ設定無効化を伴う: これらの
+// 読み取りは、コンテナ化されたビルドが直前まで読み書き可能で保持していたツリーに対して
+// 走る。仕込まれた `core.fsmonitor` は普通のインデックス読み取りで発火し、仕込まれた
+// `core.hooksPath` はフックを取るあらゆるコマンドに便乗する — `-c` で固定すれば、解決された
+// リポジトリ自身の設定がどこを指していても、どちらも無害な引数になる。`maxBuffer` を
+// 指定するのは、実際のビルド済みツリーの ignored 一覧（node_modules/ と dist/ 配下の約 10 万
+// パス、6 MB 超と測定）が spawnSync のデフォルト 1 MiB をあっさり超え、そうなると
+// フェンスの記録が黙って書かれなくなるため — この上限は割り当てではなく天井である。
+// 【補足】`-c core.fsmonitor=` は fsmonitor フック（任意コマンド実行になりうる）を無効化し、
+// `-c core.hooksPath=/dev/null/no-hooks` は存在しえないパスを指定して git フックを無効化する。
 const GIT_NEUTRALIZE = [
   '-c',
   'core.fsmonitor=',
@@ -185,6 +279,15 @@ const GIT_NEUTRALIZE = [
  * device; `GIT_CONFIG_NOSYSTEM` skips the system file (`GIT_CONFIG_SYSTEM`
  * beside it for completeness, against a build that reads it anyway). What
  * git never reads, no attribute can select.
+ *
+ * 日本語
+ * 測定用の spawn では、ユーザーが所有する設定スコープを根元で断つ: レビュアーのグローバル
+ * 設定とシステム設定はマウントの外にあり、ユーザー自身の契約として信頼されるが、そこから
+ * ドライバーを「選ぶ」のはツリーの攻撃者が書き込める `.gitattributes` なので、無効化済みの
+ * 測定ではそもそもそれらを解決してはならない。`GIT_CONFIG_GLOBAL` はグローバルファイルの
+ * 一覧全体（`~/.gitconfig` と XDG のファイル）を null デバイスで置き換え、
+ * `GIT_CONFIG_NOSYSTEM` はシステムファイルをスキップする（念のため `GIT_CONFIG_SYSTEM` も
+ * 並べて、それでも読むビルドに備える）。git が決して読まないものは、どの属性も選べない。
  */
 const NO_USER_CONFIG_ENV: NodeJS.ProcessEnv = {
   GIT_CONFIG_NOSYSTEM: '1',
@@ -204,9 +307,20 @@ const GIT_MAX_BUFFER = 512 * 1024 * 1024;
  * compared to `revParse`'s 30 s because these ARE the big reads (a real
  * tree's listing measured 131 ms and its `status` more), and a ceiling is
  * not a budget: it only has to be shorter than the caller's own.
+ *
+ * 日本語
+ * lib/worktree.ts の `revParse` と同様に、ここでのすべての spawn に期限を付ける。
+ *
+ * これらはコンテナ化されたビルドが直前まで読み書き可能で保持していたツリーに対して走り、
+ * 戻らない `git` は理論上の話ではない: 到達不能なマウント上に仕込まれたリポジトリや、
+ * ブロックする `filter.<driver>.clean` は、出力もレポートも無いまま shard をハングさせる —
+ * そのラウンドの A/B レーンは抑止され、インフラの問題として読まれる。`revParse` の 30 秒
+ * より長めなのは、これらが大きな読み取りだから（実ツリーの一覧が 131 ms、`status` は
+ * それ以上と測定）。天井は予算ではない: 呼び出し元自身の期限より短くさえあればよい。
  */
 const GIT_TIMEOUT_MS = 120_000;
 
+// 【補足】追加の環境変数なしで git を実行し、stdout を trim して返す。失敗時は例外を投げる。
 function gitOut(cwd: string, ...args: string[]): string {
   return gitOutWith(cwd, {}, ...args);
 }
@@ -214,6 +328,10 @@ function gitOut(cwd: string, ...args: string[]): string {
 /**
  * HEAD as read through the tree's pointer, or null when git could not answer.
  * A read that could not be made is not a moved HEAD — see `unreadableNote`.
+ *
+ * 日本語
+ * ツリーのポインタ（.git）経由で読んだ HEAD。git が答えられなかった場合は null。
+ * 読めなかったことは HEAD が動いたことを意味しない — `unreadableNote` 参照。
  */
 function readHead(tree: string): string | null {
   try {
@@ -231,6 +349,15 @@ function readHead(tree: string): string | null {
  * arms let the throw reach their arm-wide catch instead, whose fall-through is
  * the rebuild — `dropBuiltTree`, then `discardWorktree` — so a measurement that
  * could not be made deleted the tree a sibling shard was mid-A/B in.
+ *
+ * 日本語
+ * この実行がビルドしたツリーについて、その状態を「読めなかった」場合の辞退（decline）
+ * メッセージ。
+ *
+ * `gitOutZ` 自身の契約は、呼び出し元が読み取り失敗を「他の『列挙できなかった』と同じように
+ * 扱う — 辞退し、決して破棄しない」ことである。かつての再利用分岐は例外を分岐全体の catch に
+ * 届かせており、そのフォールスルー先は再ビルド — `dropBuiltTree`、次に `discardWorktree` —
+ * だったので、行えなかった測定が、兄弟 shard が A/B の最中だったツリーを削除していた。
  */
 function unreadableNote(
   baseSha: string,
@@ -258,6 +385,12 @@ function unreadableNote(
  * how a filter screen's blanks (`filterBlankEnv`) reach the one command that
  * would otherwise run a content filter: `sanitizedGitEnv` strips every
  * inherited `GIT_CONFIG_KEY_n`, and these are added back after it.
+ *
+ * 日本語
+ * サニタイズ済みの環境の「上に」追加の環境変数を重ねる `gitOut`。フィルタスクリーンの
+ * 無効化設定（`filterBlankEnv`）は、こうしてコンテンツフィルタを実行しうる唯一のコマンドに
+ * 届けられる: `sanitizedGitEnv` は継承した `GIT_CONFIG_KEY_n` をすべて取り除き、これらは
+ * その後に追加し直される。
  */
 function gitOutWith(
   cwd: string,
@@ -298,6 +431,27 @@ function gitOutWith(
  * The screen is repo-local by design, but the spawn resolves the whole
  * stack, so the env also cuts the global and system scopes at the source
  * (`NO_USER_CONFIG_ENV`) — see `statusFilterBlanks` below.
+ *
+ * 日本語
+ * ツリーの解決済み設定が定義するすべてのコンテンツフィルタの無効化設定、または設定を
+ * 最後まで読めなかった理由。
+ *
+ * `worktreeResidue` が同じ `status` 更新に使う形であり、理由も同じ: 自身の設定でフィルタを
+ * 定義するリポジトリ（git-lfs `--local`、git-crypt）は測定を保てる。拒否すると永久に測定
+ * できなくなる — しかもビルド分岐が認定している間にここで拒否すると、ベースツリーを得られる
+ * のは「ビルドした」問い合わせだけになり、「ツリーを削除せよ」という回復手段が無限ループする。
+ * 無効化できないのはスクリーンが見えなかったフィルタなので、その半分は引き続き拒否する —
+ * `unread` だけ。宙に浮いた include は捨てる。`checkoutFilterCommands` が同じ問い
+ * （「この spawn はコマンドを実行するか」）に対して捨てるのとまったく同じで、git はそれを
+ * スキップするので、更新はそこから何も読まず何も実行しない。それで拒否すると、
+ * `actions/checkout` が `includeIf` を残したすべての CI チェックアウトが暗転していた
+ * （測定は `FilterScreen.dangling` 参照）。
+ *
+ * スクリーンは設計上リポジトリローカルだが、spawn は設定スタック全体を解決するので、env は
+ * グローバルとシステムのスコープも根元で断つ（`NO_USER_CONFIG_ENV`）— 下の
+ * `statusFilterBlanks` 参照。
+ * 【注意: 実装との差異】この JSDoc は内容から statusFilterBlanks() の説明だが、直後にある
+ * のは unseenConfigNote()（再測定できない場合の辞退メッセージを作る関数）である。
  */
 function unseenConfigNote(baseSha: string, reason: string): string {
   return (
@@ -307,6 +461,8 @@ function unseenConfigNote(baseSha: string, reason: string): string {
   );
 }
 
+// 【補足】戻り値はユニオン型 `NodeJS.ProcessEnv | string`。オブジェクトなら git に渡す
+// フィルタ無効化用の env、文字列なら「安全に測れない理由」（呼び出し側は typeof で判別する）。
 function statusFilterBlanks(tree: string): NodeJS.ProcessEnv | string {
   const screen = filterScreenForTree(tree);
   if (screen === null) {
@@ -333,6 +489,18 @@ function statusFilterBlanks(tree: string): NodeJS.ProcessEnv | string {
   // trade is `settleCheckoutIndex`'s: its trigger covers the full stack, so a
   // filter that lives only in `~/.gitconfig` (git-lfs installed the default
   // way) still gets its stat-fresh index first.
+  //
+  // 日本語
+  // スクリーンが見るのはリポジトリローカルの設定だけだが、下の spawn は設定スタック全体を
+  // 解決する: レビュアーのグローバル設定やシステム設定にある `filter.<driver>.clean` も
+  // 同じく実行可能で、ドライバーを選ぶのはツリー自身の攻撃者が書き込める `.gitattributes`
+  // である。それらの名前はこのスクリーンの「最後まで読む」基準では列挙できず — しかも
+  // チェックアウトゲートの「1 件でも当たれば拒否」リストに流してはならない — ので、名前で
+  // 無効化する代わりに、測定ではユーザー設定を「一切」読まない: git が読まないものはどの
+  // 属性も選べず、正規化するグローバルドライバーが書き換えをこっそりインデックス済み blob に
+  // 戻すこともできない。このトレードオフの誠実な半分は `settleCheckoutIndex` 側にある:
+  // そのトリガーはスタック全体をカバーするので、`~/.gitconfig` にしか無いフィルタ
+  // （標準的な方法でインストールした git-lfs）でも、まず stat が新しいインデックスを得られる。
   return { ...NO_USER_CONFIG_ENV, ...filterBlankEnv(screen.filters) };
 }
 
@@ -374,6 +542,42 @@ function statusFilterBlanks(tree: string): NodeJS.ProcessEnv | string {
  * nothing pays one extra `git config` read and no wait. Best effort: a
  * refresh that does not land leaves the blanked check to refuse, which is the
  * fail-closed answer.
+ *
+ * 日本語
+ * 新しいチェックアウトのインデックスを、リポジトリ自身のフィルタを「有効にして」一度だけ
+ * 落ち着かせる（settle）。こうすると、その後のフィルタ無効化済みの更新が本来比較すべき
+ * ものを比較できる。
+ *
+ * `worktree add` はコンテンツフィルタが選ぶすべてのファイル（git-lfs `--local`、
+ * git-crypt）に smudge を適用するので、作業ツリー上のバイト列はクリーン化された blob では
+ * ない。そして git は「際どくクリーン（racily clean）」を秒単位で判定しうる — 測定した git
+ * はそうで、ナノ秒で比較するビルドはそうではない: インデックスが書かれたのと同じ秒に
+ * タイムスタンプが入るファイルは、以後の更新のたびに「内容」を比較しなければならない。
+ * フィルタ無効化済みの更新はクリーンフィルタ無しでそれを比較し、blob と異なるバイト列を
+ * 見つけて「変更あり」と報告する — git 2.47.3 で測定 — ので、ビルド後のチェックはそうした
+ * ツリーをすべて拒否し、再利用分岐も辞退していた: フィルタ対象の追跡ファイルを持つ
+ * リポジトリでは A/B レーンが死んでいた。
+ *
+ * 秒が切り替わった後に 1 回更新すれば、それらのファイルをフィルタ経由で比較し、ファイル
+ * より新しいインデックスを書く。以後のフィルタ無効化済みの更新は「変わった」ものだけを
+ * 比較し — しかも生のバイト列で比較するので、より厳格になる。
+ *
+ * これはフィルタを実行する。意図的に、そしてここでだけ: リポジトリ自身の設定が定義する
+ * フィルタを、`worktree add` がまさにそのフィルタ経由でチェックアウトしたばかりのツリーに
+ * 対して、ビルドが窓を開ける前に実行する — チェックアウト自身の smudge がすでに持つのと
+ * 同じ露出である。待機自体が開ける窓は、再利用分岐が窓を閉じるのと同じ方法で閉じる:
+ * 待機後、spawn の直前にスクリーンとポインタを「再度」確認し、その間に設定が変わって
+ * いれば何も settle しない — 現れたフィルタキー、現れたり消えたりした include 先（宙に
+ * 浮いていたファイルから既知のキーが新しいコマンドを得る経路）、読めなくなった設定。
+ * 見えないのは、すでに読めていた設定ファイル内で既知のキーの下のコマンドがその場で書き
+ * 換えられた場合である: そうしたファイルを書ける者は `worktree add` 自身の smudge が何を
+ * 実行するかをすでに選べるので、窓はそこに何も加えない。また、待機中に共通ディレクトリの
+ * `worktrees/` 配下に作られたワークツリー単位の `config.worktree` も見えない — スクリーンは
+ * そのファイルが無い間はそれを列挙しない — が、それはホスト側、マウントの外にあり、レビュー
+ * 対象コードが実行するものは何も書けない。解決済み設定が何も変換しないリポジトリは
+ * `git config` の読み取りを 1 回余分に払うだけで、待機は無い。ベストエフォート: 更新が
+ * 成功しなければフィルタ無効化済みのチェックが拒否することになり、それがフェイルクローズの
+ * 答えである。
  */
 function settleCheckoutIndex(tree: string, onWindow?: () => void): void {
   const before = filterScreenForTree(tree);
@@ -389,9 +593,23 @@ function settleCheckoutIndex(tree: string, onWindow?: () => void): void {
   // below, because that scope is the one the mount can rewrite during the
   // wait; global and system config are the user's own, which nothing the
   // reviewed code runs can write.
+  //
+  // 日本語
+  // リポジトリローカルのスクリーンだけでは「チェックアウトはバイト列を変換したか」に
+  // 答えられない: レビュアーのグローバル設定やシステム設定にだけ定義されたフィルタ
+  // （標準的な方法でインストールした git-lfs）も同じく smudge し、フィルタ無効化済みの
+  // 測定はもうそれらのスコープを一切読まない — なので settle していないグローバル限定
+  // フィルタのツリーは smudge 済みバイト列をクリーン化された blob と比較して拒否されていた:
+  // `~/.gitconfig` にフィルタがあるすべてのリポジトリで A/B レーンが死んでいた。そこで
+  // トリガーは git 自身の解決済み設定に尋ねる。リポジトリローカルのスクリーンは下の
+  // 「窓」のガードとして残す。待機中にマウントが書き換えられるのはそのスコープだからで、
+  // グローバルとシステムの設定はユーザー自身のもので、レビュー対象コードが実行するものは
+  // 何も書けない。
   if (before.filters.length === 0 && !resolvedContentTransformForTree(tree)) {
     return;
   }
+  // 【補足】次の秒境界 + 20ms まで同期的に待つ。Atomics.wait() は SharedArrayBuffer 上で
+  // スレッドをブロックする「同期 sleep」の慣用句（Node.js には Thread.sleep() 相当が無いため）。
   const wait = 1000 - (Date.now() % 1000) + 20;
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, wait);
   onWindow?.();
@@ -418,6 +636,12 @@ function settleCheckoutIndex(tree: string, onWindow?: () => void): void {
  * right after `node_modules/` that is not a dot-directory. The dot-directories
  * other than `.bin` (`.vite`, `.cache`) are where the A/B's own caches land,
  * and no bare specifier can name one.
+ *
+ * 日本語
+ * `node_modules` 配下で、npm の PATH や Node のモジュール解決の走査が到達するパス:
+ * `.bin` ディレクトリ自体とその中身、またはパッケージ — `node_modules/` の直後にある
+ * ドットディレクトリ以外のエントリ。`.bin` 以外のドットディレクトリ（`.vite`、`.cache`）は
+ * A/B 自身のキャッシュが置かれる場所で、どの素の指定子（bare specifier）もそれを指せない。
  */
 const RESOLVED_UNDER_NODE_MODULES =
   /(?:^|\/)node_modules\/(?:\.bin(?:\/|$)|[^./])/;
@@ -427,6 +651,11 @@ const RESOLVED_UNDER_NODE_MODULES =
  * choose what runs: `.npmrc` (`script-shell`, `node-options`), a nested
  * `package.json` (a new prefix, with its own `scripts`), and the yarn and
  * pnpm equivalents — Yarn PnP's resolution map among them.
+ *
+ * 日本語
+ * パッケージマネージャーが実行するツリーから「名前で」読み、何が実行されるかを選ぶ
+ * ファイル: `.npmrc`（`script-shell`、`node-options`）、入れ子の `package.json`（独自の
+ * `scripts` を持つ新しい prefix）、および yarn と pnpm の同等物 — Yarn PnP の解決マップも含む。
  */
 const PACKAGE_MANAGER_CONFIG = new Set([
   '.npmrc',
@@ -456,6 +685,23 @@ const PACKAGE_MANAGER_CONFIG = new Set([
  * manager's config. `npm ci` writes all of these, and those are recorded.
  * What remains tolerated is a plain data file at a new path — see
  * `inventoryMatches` for what that still leaves open.
+ *
+ * 日本語
+ * ツリーに現在存在し記録には無いパスのうち、その「形」が実行権を与える最初のもの —
+ * 無ければ null。
+ *
+ * `inventoryMatches` は追加を許容する。A/B 自身のキャッシュやカバレッジ出力がこのツリーに
+ * 置かれるからである。しかしすべての追加が出力ではない。新しい
+ * `<tree>/node_modules/.bin/node` はコマンドである: npm run-script はそのディレクトリを
+ * PATH の先頭に追加するので、ベース側が実行するすべてで `/usr/bin/node` より優先される。
+ * かつてこれを許容した理由 — どうせ祖先の `.bin` のほうが優先される — は、
+ * `unfencedResolutionAncestor` がまさにその祖先を拒否し始めた時点で成り立たなくなった。
+ *
+ * そこで実行権を与える形は取り戻す（許容しない）。どれも誠実な A/B が書くことのないもの:
+ * シンボリックリンク（任意のファイルやディレクトリの代役になれる）、実行ビット、`.bin` や
+ * パッケージディレクトリ配下のパス、パッケージマネージャーの設定。`npm ci` はこれらすべてを
+ * 書くが、それらは記録済みである。許容し続けるのは新しいパスにある素のデータファイルだけ —
+ * それでも何が開いたままかは `inventoryMatches` 参照。
  */
 function executableAddition(
   tree: string,
@@ -471,12 +717,18 @@ function executableAddition(
     // execute bit. The file test is kept to regular files because a link's
     // own mode carries every bit, which would otherwise answer the link
     // question by accident.
+    // `lstat` を通じて、パスの「今の」状態に尋ねる: リンク — 任意のファイルや
+    // ディレクトリの代役になれる — か、実行ビットを持つ通常ファイルか。ファイルの判定を
+    // 通常ファイルに限るのは、リンク自身のモードはすべてのビットを持つので、そうしないと
+    // リンクの問いに偶然答えてしまうから。
     let st: Stats;
     try {
       st = lstatSync(joinBytes(tree, Buffer.from(p, 'latin1')));
     } catch (err) {
       // Gone since the walk: nothing stands there to run. Anything else is
       // a path this cannot describe, which refuses like every other arm.
+      // 走査後に消えた: そこには実行されるものが何も無い。それ以外は記述できないパスで、
+      // 他のすべての分岐と同様に拒否する。
       if ((err as NodeJS.ErrnoException).code === 'ENOENT') continue;
       return p;
     }
@@ -508,6 +760,28 @@ function executableAddition(
  * omits every path under it, so anything dropped there afterwards is
  * invisible to the fence. The caller treats the throw the way it treats any
  * other "could not enumerate" — decline, never destroy.
+ *
+ * 日本語
+ * NUL 区切り形式（`-z`）の出力を「生のバイト列」で返す。
+ *
+ * `encoding` を指定しないので `stdout` は Buffer で届く: ファイル名はテキストではなく
+ * バイト列であり、utf8 としてデコードするとデコードできないバイトがすべて U+FFFD に置き
+ * 換えられる — それこそ `-z` 形式が保とうとしているものである。マウント内での
+ * `touch $'plant-\xff-name.js'` 1 回だけで、デコード後のパスが ENOENT で `lstat` に失敗し、
+ * 列挙全体から例外が飛び出し、ビルドは記録をまったく持たずに終わった — インフラ問題に
+ * 見える note によって、そのラウンドの A/B レーンが抑止された。バイト列で受け取り、
+ * バイト列で比較し、バイト列で記録する（`inventoryKey` 参照）。
+ *
+ * `.trim()` も適用しない — `gitOut` の trim は先頭が空白のファイル名を食べてしまい、ここ
+ * でのレコード区切りは空白ではなく NUL である。
+ *
+ * 成功した一覧で stderr が空でないのは「不完全な」回答であって、無視してよい警告ではない:
+ * `ls-files` は読めなかったディレクトリを `warning: unable to readdir …` と報告し、その
+ * サブツリーを飛ばし、それでも終了コード 0 を返す。短い一覧を返すと、その配下のすべての
+ * パスを黙って省いたベースラインを書くことになり、その後そこに置かれたものはフェンス
+ * （fence）から見えなくなる。呼び出し元はこの例外を他の「列挙できなかった」と同じに扱う —
+ * 辞退し、決して破棄しない。
+ * 【補足】戻り値は末尾の NUL を 1 つ取り除いた Buffer（subarray はコピーせずビューを返す）。
  */
 function gitOutZ(cwd: string, ...args: string[]): Buffer {
   const r = spawnSync('git', [...GIT_NEUTRALIZE, ...args], {
@@ -533,6 +807,7 @@ function gitOutZ(cwd: string, ...args: string[]): Buffer {
     : out;
 }
 
+// 【補足】出力を使わない git 実行（worktree add などの副作用目的）。失敗時は例外を投げる。
 function git(cwd: string, ...args: string[]): void {
   const r = spawnSync('git', [...GIT_NEUTRALIZE, ...args], {
     cwd,
@@ -570,6 +845,27 @@ function git(cwd: string, ...args: string[]): void {
  * it wrong: a gitlink in the index makes `--others` emit nothing at all for
  * that path — no files and no collapsed entry — so it is enumerated
  * separately (`gitlinkPaths`).
+ *
+ * 日本語
+ * ツリーの未追跡（untracked）「かつ」無視（ignored）エントリを、ツリーからの相対の生バイト
+ * パスで返す。
+ *
+ * `git status` でも 2 回の呼び出しでもなく、1 回の `ls-files` 呼び出し: status は
+ * ディレクトリを 1 つの `dir/` エントリにまとめてしまい、ビルドが残したディレクトリの
+ * 「中に」置かれた仕込み — `dist/cli.js`、`node_modules/.bin/<x>`、まさにホスト側の A/B が
+ * 実行するもの — は集合の所属を何も変えない。そして `--exclude-standard` 無しの `--others`
+ * はすでに未追跡と無視の和集合を返すので、以前払っていた 2 回のフィルタ付き走査は、1 回分の
+ * 答えを 2 回買っていたにすぎない。
+ *
+ * `ls-files --others` は「未登録の」入れ子リポジトリのところでまとめてしまう: そこで降下を
+ * 止め、`dir/` という 1 エントリだけを出力する。git URL から取得した依存や、マウント内で
+ * 実行された `git init` はこれを生む。`expandCollapsed` はそれらを拒否せず自分で走査する —
+ * 拒否すると正当なツリーでそのラウンドの A/B レーンを殺してしまい、それはこのフェンスが
+ * 起こさないよう繰り返し求められている失敗である。
+ *
+ * 「登録済みの」サブモジュールは別の形で、以前ここにあった注記は間違っていた: インデックス
+ * 内の gitlink があると `--others` はそのパスについて何も出力しない — ファイルも、まとめた
+ * エントリも — ので、別途列挙する（`gitlinkPaths`）。
  */
 function untrackedPaths(tree: string): Buffer[] {
   const split = (out: Buffer): Buffer[] => {
@@ -594,6 +890,16 @@ function untrackedPaths(tree: string): Buffer[] {
   // No sort either: the inventory is a map, so the order it is built in
   // moves no comparison, and git's own output order is already
   // deterministic for the record's readability.
+  //
+  // 日本語
+  // 走査は 2 回ではなく 1 回。`--others` に無視パスを飛ばさせるのは `--exclude-standard`
+  // なので、それ無しの 1 回の `--others` が、2 回のフィルタ付き走査で別々に払っていた
+  // 和集合を返す — 無視ディレクトリ、入れ子リポジトリ、素の未追跡ファイルを持つ fixture で
+  // 測定したところ、フィルタ無しの走査はちょうどその連結を返した。実際の規模では約 10 万
+  // パスを 2 回ではなく 1 回列挙することになる。
+  //
+  // ソートもしない: インベントリはマップなので、構築順はどの比較にも影響せず、git 自身の
+  // 出力順は記録の読みやすさのためにすでに決定的である。
   const out: Buffer[] = [];
   for (const entry of split(gitOutZ(tree, 'ls-files', '-z', '--others'))) {
     if (entry[entry.length - 1] === SEP_BYTE) {
@@ -611,6 +917,13 @@ function untrackedPaths(tree: string): Buffer[] {
   // the inventory while the tree was certified around it. Verified against
   // git 2.43: a superproject with a committed gitlink lists neither
   // `deps/lib` nor anything under it.
+  // …そして登録済みのサブモジュールすべて。これはフェンスのどちらの分岐からも本来見え
+  // ない。gitlink（インデックス上のモード 160000）があると `ls-files --others` はその
+  // パスについて何も出力しない — 中のファイルも、「未登録の」入れ子リポジトリが得る
+  // まとめた `dir/` エントリさえも — し、`status --porcelain --untracked-files=no` は
+  // 動いたポインタは報告しても中身は決して報告しない。そのため、サブツリー全体が
+  // インベントリから欠けたまま、その周りのツリーが認定されていた。git 2.43 で確認:
+  // gitlink をコミットしたスーパープロジェクトは `deps/lib` もその配下も列挙しない。
   for (const rel of gitlinkPaths(tree)) {
     expandCollapsed(tree, rel, out);
   }
@@ -628,6 +941,16 @@ function untrackedPaths(tree: string): Buffer[] {
  * A path that is registered but not materialised on disk is skipped — there
  * is nothing to walk, and the gitlink's own pointer is tracked state the
  * `status` arm already rules on.
+ *
+ * 日本語
+ * 登録済みサブモジュールのパスを、ツリーからの相対の生バイトパスで返す。
+ *
+ * `ls-files --stage` が権威である: gitlink はモード `160000` で、`-z` 形式はこの
+ * モジュールの他の部分と同様に名前をバイト単位で正確に保つ。spawn が 1 回増えるが（R1-11 で
+ * 1 回減らしたばかりだった）、このリポジトリで測定すると未追跡の走査の 175 ms に対して
+ * 8 ms で済む。作業ツリーではなくインデックスを読むからである。
+ * 登録されているがディスク上に実体化していないパスはスキップする — 走査するものが無く、
+ * gitlink 自身のポインタは `status` 分岐がすでに判定する追跡済みの状態である。
  */
 function gitlinkPaths(tree: string): Buffer[] {
   const out: Buffer[] = [];
@@ -640,6 +963,9 @@ function gitlinkPaths(tree: string): Buffer[] {
       const record = staged.subarray(at, end);
       // `<mode> <object> <stage>\t<path>` — the tab is the only separator a
       // path cannot contain.
+      // `<mode> <object> <stage>\t<path>` — タブはパスに含まれえない唯一の区切り文字。
+      // 【補足】正確には -z 形式ではパス中のタブもそのまま出るが、最初のタブより前に
+      // パスは来ないので、最初のタブで分割すれば安全という意味【推測】。
       const tab = record.indexOf(0x09);
       if (tab > 0 && record.subarray(0, 6).toString('latin1') === '160000') {
         const rel = record.subarray(tab + 1);
@@ -651,6 +977,13 @@ function gitlinkPaths(tree: string): Buffer[] {
         // with the link standing in it. Containment is the walk's to rule
         // on too — its entrance resolves the path — so a forged `../` name
         // is refused there rather than walked.
+        // 存在する gitlink は、ディレクトリかどうかにかかわらず「すべて」走査に回す。
+        // 走査は非ディレクトリをそのままのエントリとして記述する — リンクはリンクとして、
+        // ツリー外へ逃げるものは記述不能として — が、ここで捨てると、ツリー外へのリンクに
+        // すり替えられたサブモジュール（`--others` からも、`ignore = all` なら `status`
+        // からも見えない）が、リンクが立ったまま認定されてしまっていた。包含関係の判定も
+        // 走査の担当である — 入口でパスを解決する — ので、偽造された `../` 名は走査されず
+        // そこで拒否される。
         try {
           lstatSync(joinBytes(tree, rel));
           out.push(rel);
@@ -658,6 +991,9 @@ function gitlinkPaths(tree: string): Buffer[] {
           // Registered but never materialised: nothing to walk. Anything
           // else is a path that could not be described, and the walk's own
           // stat refuses it — never a silent omission from the baseline.
+          // 登録済みだが実体化されていない: 走査するものは無い。それ以外は記述できな
+          // かったパスで、走査自身の stat がそれを拒否する — ベースラインから黙って
+          // 省かれることは決してない。
           if ((err as NodeJS.ErrnoException).code !== 'ENOENT') out.push(rel);
         }
       }
@@ -668,7 +1004,7 @@ function gitlinkPaths(tree: string): Buffer[] {
   return out;
 }
 
-/** `/` as a byte — what git terminates a collapsed directory entry with. */
+/** `/` as a byte — what git terminates a collapsed directory entry with. （バイトとしての `/` — git がまとめたディレクトリエントリの末尾に付けるもの。） */
 const SEP_BYTE = 0x2f;
 
 /**
@@ -683,6 +1019,19 @@ const SEP_BYTE = 0x2f;
  * byte space, like every path this module judges; a path that no longer
  * resolves is not an escape — the stat that follows finds nothing there, as for
  * any other churn.
+ *
+ * 日本語
+ * バイトパスを「解決した結果」がツリーの内側にあるか。
+ *
+ * 名前ではなく解決後のパスで判定する。偽造されたインデックスや仕込まれたリポジトリからの
+ * 一覧は、git 自身の書き込み経路が拒否する `..` 名を含みうるし、きれいな名前でも、git の
+ * 一覧取得から走査までの間にツリー外へのリンクにすり替えられた親を経由して到達されうる —
+ * `lstat` は最後以外のすべての要素を辿り、`readdirSync` はすべてを辿る。解決すれば両方に
+ * 同時に答えられるが、字面上の `..` テストは前者にしか答えられない。`realpath` は、この
+ * モジュールが判定するすべてのパスと同じく `latin1` のバイト空間で動く。もう解決できない
+ * パスは脱出ではない — 続く stat がそこに何も見つけないだけで、他の変動と同じである。
+ * 【補足】関数を返す関数（高階関数）。ツリーのルートの realpath を一度だけ計算し、
+ * 各パスの判定ではそれを使い回す。
  */
 function resolvesInsideTree(tree: string): (abs: Buffer) => boolean {
   const resolveBytes = (p: Buffer): string | null => {
@@ -718,6 +1067,18 @@ function resolvesInsideTree(tree: string): (abs: Buffer) => boolean {
  * — the tree itself first, because a top-level entry is judged against the
  * tree and never cached, so a tree swapped for a link mid-walk is seen only
  * there. A swap and a swap back inside the walk is the residual.
+ *
+ * 日本語
+ * 一覧に載ったパスの「親」を解決した結果がツリーの内側にあるか — 親ディレクトリごとに
+ * キャッシュする。実際のインベントリは数千のディレクトリの下に約 10 万のパスを列挙する
+ * からである。最後の要素は stat が記述する担当: そこにあるリンクはリンクとして記録される。
+ *
+ * キャッシュは親の最初の答えを、その配下の後続エントリすべてに使い回すので、その答えの
+ * 「後で」リンクにすり替えられた親は、走査の残りの間 `lstat` にリンクを辿らせてしまって
+ * いた。`escapedSince` は走査完了後にキャッシュ済みの「内側」をすべて再確認し、もう内側に
+ * 解決されない最初の親を返す — 最初にツリー自体を確認する。トップレベルのエントリは
+ * ツリーに対して判定されキャッシュされないので、走査中にリンクにすり替えられたツリーは
+ * そこでしか見えないからである。走査中にすり替えて元に戻すケースは残存リスクである。
  */
 function parentInsideTree(tree: string): {
   inside: (rel: Buffer) => boolean;
@@ -753,6 +1114,12 @@ function parentInsideTree(tree: string): {
  * counts as unmeasurable. A real built tree lists ~100k paths in total, so a
  * single nested repository past this is not a dependency — and an inventory
  * this walk could not finish must decline rather than be recorded short.
+ *
+ * 日本語
+ * 入れ子リポジトリ 1 つが寄与してよいエントリ数の上限。これを超えると一覧は測定不能と
+ * みなす。実際のビルド済みツリーは全体で約 10 万パスなので、単独でこれを超える入れ子
+ * リポジトリは依存物ではない — そしてこの走査が終えられなかったインベントリは、短いまま
+ * 記録されるのではなく辞退しなければならない。
  */
 const MAX_COLLAPSED_ENTRIES = 200_000;
 
@@ -763,6 +1130,15 @@ const MAX_COLLAPSED_ENTRIES = 200_000;
  * `withFileTypes` so the walk never follows a link: a symlink inside a
  * nested repository is recorded as a link (see `untrackedInventory`), never
  * descended into.
+ *
+ * 日本語
+ * git がまとめてしまったディレクトリを深さ優先で列挙し、ツリーからの相対バイトパスを
+ * `out` に追加する。
+ *
+ * `withFileTypes` を使うので走査はリンクを決して辿らない: 入れ子リポジトリ内の
+ * シンボリックリンクはリンクとして記録され（`untrackedInventory` 参照）、その中へ降りる
+ * ことはない。
+ * 【補足】再帰ではなく明示的なスタック（配列）で深さ優先探索している。
  */
 function expandCollapsed(tree: string, rel: Buffer, out: Buffer[]): void {
   const insideTree = resolvesInsideTree(tree);
@@ -786,6 +1162,21 @@ function expandCollapsed(tree: string, rel: Buffer, out: Buffer[]): void {
     // directory target as undescribable, which is the truthful refusal — and
     // skips a path that vanished, like any other churn. Never skipped HERE:
     // an inventory that silently omits a subtree is not a baseline.
+    //
+    // 日本語
+    // `readdirSync` は渡されたパスのシンボリックリンクを「辿る」ので、上の
+    // `withFileTypes` の保証が及ぶのは子要素だけで、開こうとしているディレクトリ自体には
+    // 及ばない。そのディレクトリは git が一覧にしたとき（まとめた `dir/`）や親を読んだ
+    // ときには本物だったが、走査は数秒後に、兄弟が書き込んでいるかもしれないツリー上で
+    // 走る。その窓でリンクにすり替えられると、リンク先の「ホストの」ファイルをツリーの
+    // ものとして記録してしまっていた — 一覧取得前に仕込まれた同じリンクなら拒否されるのに、
+    // 認定してしまう。
+    //
+    // そこでまずパスを `lstat` し、もう本物のディレクトリではないものは、それ自体を
+    // 1 エントリとしてエントリごとの stat に渡す。その stat はリンクをリンクとして記述し —
+    // ツリー外へ逃げるディレクトリターゲットは記述不能として記述し、それが誠実な拒否である —
+    // 消えたパスは他の変動と同様にスキップする。「ここで」スキップすることは決してない:
+    // サブツリーを黙って省いたインベントリはベースラインではない。
     let before: Stats | undefined;
     try {
       before = lstatSync(abs);
@@ -803,6 +1194,12 @@ function expandCollapsed(tree: string, rel: Buffer, out: Buffer[]): void {
     // names under it and are re-`lstat`ed above, and a swap that lands under
     // the root after it was read is caught before anything is RECORDED, by
     // `untrackedInventory`'s parent checks — though not before it is read.
+    // 走査の入口で、何かを読む前に「解決後の」パスに尋ねる: 偽造された `..` 名や、リンクに
+    // すり替えられた親を経由して到達したきれいな名前は、`readdirSync` にその背後のホスト
+    // ディレクトリを読ませてしまう。尋ねるのはルートだけ: 子は `readdirSync` が返すその
+    // 配下の名前から来て上で再度 `lstat` され、読んだ後にルート配下ですり替えが起きた
+    // 場合は、何かが「記録」される前に `untrackedInventory` の親チェックが捕まえる —
+    // ただし読まれる前ではない。
     if (dir === rel && !insideTree(abs)) {
       throw new Error(
         `the listing reaches a directory (${rel.toString('utf8')}) that resolves outside the tree`,
@@ -814,6 +1211,9 @@ function expandCollapsed(tree: string, rel: Buffer, out: Buffer[]): void {
       // ...and asked again after the read, for a swap DURING it: the same
       // real directory both times, or the listing is refused (R4-1). A double
       // swap back to the very same inode is the residual.
+      // …そして読んだ後にもう一度尋ねる。読み取り「中」のすり替えに備えて: 前後で同じ
+      // 本物のディレクトリでなければ一覧を拒否する（R4-1）。まったく同じ inode に戻す
+      // 二重のすり替えは残存リスクである。
       const after = lstatSync(abs);
       if (
         !after.isDirectory() ||
@@ -825,6 +1225,8 @@ function expandCollapsed(tree: string, rel: Buffer, out: Buffer[]): void {
     } catch (err) {
       // Unreadable is the same class as `ls-files`' own readdir warning: an
       // inventory that omits a subtree is not a baseline.
+      // 読めないことは `ls-files` 自身の readdir 警告と同じ種類である: サブツリーを省いた
+      // インベントリはベースラインではない。
       throw new Error(
         `could not enumerate the nested repository at ${dir.toString('utf8')}: ` +
           `${(err as Error).message}`,
@@ -838,6 +1240,11 @@ function expandCollapsed(tree: string, rel: Buffer, out: Buffer[]): void {
       // command inside that repository — which nothing here runs, but a
       // developer might — rewrites it. Recording it would make an honest
       // repository's own housekeeping read as tampering.
+      // 入れ子リポジトリ自身の `.git` には決して降りない。それはビルド出力ではなく git の
+      // 管理情報である: その中のすべての loose object と pack が記録され、問い合わせの
+      // たびに再 stat され、そのリポジトリ内での普通の git コマンド — ここでは何も実行
+      // しないが、開発者は実行しうる — がそれを書き換える。記録すると、誠実なリポジトリ
+      // 自身のハウスキーピングが改ざんとして読まれてしまう。
       if (entry.isDirectory() && name.equals(Buffer.from('.git'))) continue;
       const child = Buffer.concat([dir, Buffer.from([SEP_BYTE]), name]);
       if (++seen > MAX_COLLAPSED_ENTRIES) {

@@ -2342,6 +2342,10 @@ export function endSubagentSpan(
   // `activeSpans`, so `!spanCtx` is the normal teardown — not a race.
   // Review wenshao @ #4410 + own silent-failure
   // hunter follow-up.
+  // （日本語訳）警告は `isTelemetrySdkInitialized()` で絞り、テレメトリ無効時にサブエージェント
+  // 呼び出しのたびに出ないようにする: その場合 `startSubagentSpan` は `activeSpans` に登録されない
+  // NOOP_SPAN を返すので、`!spanCtx` は通常の後片付けであり競合ではない。wenshao のレビュー @ #4410 と、
+  // 自前の silent-failure hunter による追加対応。
   if (!spanCtx) {
     if (isTelemetrySdkInitialized()) {
       debugLogger.warn(

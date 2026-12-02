@@ -4,6 +4,16 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: デーモン（`qwen serve` のようなバックグラウンドで動くエージェント本体）から
+// 届く ACP（Agent Client Protocol）準拠のイベントストリームを、Ink TUI が扱う履歴アイテム
+// （HistoryItem / tool_group）や権限要求の更新（DaemonTuiUpdate）に変換するアダプター。
+// - reduceDaemonEventToTuiUpdates: 1 イベント → 0 個以上の UI 更新、という純粋な変換（reducer）。
+// - DaemonTuiAdapter: イベント購読ループ（pump）の開始・停止・再接続位置（lastEventId）の管理と、
+//   プロンプト送信・キャンセル・モデル切替・権限応答の RPC を担うクラス。
+// デーモンから来るデータは信頼境界の外側とみなし、表示前に ANSI エスケープや制御文字、
+// 双方向テキスト制御文字を除去（サニタイズ）する。端末を乗っ取るエスケープシーケンス注入を防ぐため。
+// 【補足】調査時点では本番コードからの import は見当たらず、daemon-tui-adapter.test.ts から利用されている。
+
 import type {
   ContentBlock,
   RequestPermissionRequest,
@@ -27,6 +37,8 @@ import {
 } from '../types.js';
 import { SUPERSEDED_FINDINGS_MESSAGE } from '../utils/findings-coalescing.js';
 
+// 【補足】デーモンから届く 1 イベント。id は再接続時の再開位置、v はプロトコルバージョン（1 のみ対応）、
+// type はイベント種別（'session_update' 等）、data は種別ごとのペイロード（未検証なので unknown）。
 export interface DaemonTuiEvent {
   id?: number;
   v: 1;
@@ -40,6 +52,9 @@ export interface DaemonTuiPromptResult {
   [key: string]: unknown;
 }
 
+// 【補足】デーモンのセッションに対するクライアント側インターフェース（依存性逆転のための抽象。
+// テストではモックを渡せる）。events() は非同期ジェネレーター（AsyncGenerator）で、
+// `for await` でイベントを 1 件ずつ受け取る（Java の Iterator を非同期にしたもの）。
 export interface DaemonTuiSessionClient {
   readonly sessionId: string;
   readonly workspaceCwd: string;
@@ -61,6 +76,8 @@ export interface DaemonTuiSessionClient {
   ): Promise<boolean>;
 }
 
+// 【補足】UI に渡す更新の判別共用体（discriminated union）。type フィールドの値で TS が
+// 残りのフィールドの型を絞り込める（Java の sealed interface + パターンマッチに近い）。
 export type DaemonTuiUpdate =
   | {
       type: 'history';
@@ -100,6 +117,8 @@ export interface DaemonTuiAdapterOptions {
   onUpdate: (update: DaemonTuiUpdate) => void;
 }
 
+// 【補足】reducer が保持する状態。ツール呼び出しを ID で保持し、挿入順（toolCallOrder）も記録して
+// 上限（MAX_TOOL_CALLS）を超えたら古いものから捨てる。プロンプト送信ごとにクリアされる。
 export interface DaemonTuiReducerState {
   toolCallsById: Map<string, IndividualToolCallDisplay>;
   toolCallOrder: string[];
@@ -114,6 +133,10 @@ function clearDaemonTuiReducerState(state: DaemonTuiReducerState): void {
   state.toolCallOrder.length = 0;
 }
 
+// 【補足】以下は表示量の上限と、端末制御シーケンス除去用の正規表現。
+// OSC（ESC ]…BEL/ST）、DCS 等の文字列系（ESC P/X/^/_ … ST）、CSI（ESC [ …）、C1 制御（ESC @〜_）、
+// 8 ビット版の C1 CSI（0x9B）と C1 文字列（0x90 等 … 0x9C）、双方向テキスト制御文字（Trojan Source 対策）。
+// UNKNOWN_EVENT_TYPES 等は警告を一度だけ出すためのモジュールレベルの集合（上限付きでメモリ増加を防ぐ）。
 const MAX_TOOL_CALLS = 128;
 const MAX_PLAN_ENTRIES = 200;
 const MAX_DISPLAY_TEXT_LENGTH = 20_000;
@@ -132,6 +155,8 @@ const UNKNOWN_EVENT_TYPES = new Set<string>();
 const UNSUPPORTED_PROTOCOL_VERSIONS = new Set<string>();
 const debugLogger = createDebugLogger('DAEMON_TUI_ADAPTER');
 
+// 【補足】`value is Record<...>` は型ガード（type predicate）。true を返した場合、呼び出し側で
+// value の型がその型に絞り込まれる。unknown のデータを安全に扱うための基本部品。
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null;
 }
@@ -154,6 +179,7 @@ function getSessionUpdate(data: unknown): Record<string, unknown> | undefined {
   return data['update'];
 }
 
+// 【補足】ACP の 'plan' 更新（計画のエントリ配列）を「1. [status] content」形式のテキストに整形する。
 function formatPlan(entries: unknown): string | undefined {
   if (!Array.isArray(entries)) {
     return undefined;
@@ -170,6 +196,8 @@ function formatPlan(entries: unknown): string | undefined {
   return lines.length > 0 ? lines.join('\n') : undefined;
 }
 
+// 【補足】デーモン側のツール状態文字列（ACP 表記と内部表記の両方）を TUI の ToolCallStatus に変換する。
+// 未知の値は安全側に倒して Error 扱いにする。
 function mapToolStatus(status: unknown): ToolCallStatus {
   switch (status) {
     case 'pending':
@@ -193,6 +221,8 @@ function mapToolStatus(status: unknown): ToolCallStatus {
   }
 }
 
+// 【補足】切断理由やエラーメッセージ用のサニタイズ。制御シーケンスと改行以外の制御文字を除去し、
+// 最大 500 文字に切り詰める。
 function sanitizeReason(reason: string): string {
   const withoutAnsi = stripControlSequences(reason);
   let sanitized = '';
@@ -209,6 +239,8 @@ function sanitizeReason(reason: string): string {
   return sanitized;
 }
 
+// 【補足】表示テキスト用のサニタイズ。タブと改行は残し、それ以外の制御文字を除去、
+// MAX_DISPLAY_TEXT_LENGTH（2 万文字）で切り詰める。
 function sanitizeDisplayText(text: string): string {
   const stripped = stripControlSequences(text);
   let sanitized = '';
@@ -229,6 +261,8 @@ function sanitizeDisplayText(text: string): string {
   return sanitized;
 }
 
+// 【補足】除去の順序が重要: 先に長い文字列系シーケンス（OSC/DCS/C1 文字列）を丸ごと消し、
+// その後で短い CSI や単独の ESC+1 文字を消す。逆にすると中身だけが表示に残ってしまう。
 function stripControlSequences(value: string): string {
   return value
     .replace(BIDI_CONTROL_RE, '')
@@ -244,6 +278,7 @@ function isC1Control(code: number): boolean {
   return code >= 0x80 && code <= 0x9f;
 }
 
+// 【補足】任意の JSON 風の値を再帰的に走査し、すべての文字列をサニタイズする（構造は維持）。
 function sanitizeDaemonValue(value: unknown): unknown {
   if (typeof value === 'string') {
     return sanitizeDisplayText(value);
@@ -278,6 +313,10 @@ function isEnumValue(value: unknown, allowed: readonly string[]): boolean {
 // Anything short of the full typed shape — a discriminator-only payload, a
 // missing array, a bad enum — falls back to the plain-text rendering instead
 // of crashing the TUI.
+// findings_list の信頼境界: このチェックを通過したペイロードは FindingsDisplay に渡され、
+// FindingsDisplay は `findings` とそのフィールドを無条件に読み取る。完全な型の形を満たさないもの
+// （判別子だけのペイロード、配列の欠落、不正な列挙値など）は、TUI をクラッシュさせる代わりに
+// プレーンテキスト表示にフォールバックする。
 function isFindingsListDisplay(value: unknown): boolean {
   if (!isRecord(value) || !Array.isArray(value['findings'])) {
     return false;
@@ -317,6 +356,10 @@ function isFindingsListDisplay(value: unknown): boolean {
   );
 }
 
+// 【補足】ツール結果（rawOutput）を TUI の resultDisplay 形式に変換する。
+// 既知の構造化表示（vision bridge 通知、advisor、findings_list、diff、ANSI 出力、todo 等）は
+// サニタイズしたうえで構造のまま渡し、専用コンポーネントで描画させる。
+// それ以外は JSON 文字列化してテキストとして表示する（JSON 化できない値は String() で文字列化）。
 function formatToolResultDisplay(
   value: unknown,
 ): IndividualToolCallDisplay['resultDisplay'] {
@@ -356,6 +399,9 @@ function formatToolResultDisplay(
     // full shape check falls back to the text rendering below no matter
     // what other keys it carries, so `ansiOutput`/`fileDiff` cannot smuggle
     // it past the guard and into FindingsDisplay.
+    // 判別子を優先した拒否: 完全な形のチェックに失敗した findings_list レコードは、他にどんなキーを
+    // 持っていても下のテキスト表示にフォールバックする。これにより `ansiOutput`/`fileDiff` を
+    // 抱き合わせてガードをすり抜け、FindingsDisplay に到達させることはできない。
     if (isFindingsListDisplay(value)) {
       return sanitizeDaemonValue(
         value,
@@ -381,6 +427,7 @@ function formatToolResultDisplay(
   }
 }
 
+// 【補足】ACP の tool_call の content 配列（{ content: { text } } または { text }）からテキストを抽出して連結する。
 function formatToolContentText(value: unknown): string | undefined {
   if (!Array.isArray(value)) {
     return undefined;
@@ -402,6 +449,7 @@ function formatToolContentText(value: unknown): string | undefined {
   return parts.length > 0 ? parts.join('\n') : undefined;
 }
 
+// 【補足】セッション終了系イベント用に「切断通知」と「エラー履歴」の 2 つの更新をまとめて作る。
 function terminalUpdates(
   event: DaemonTuiEvent,
   reason: string,
@@ -424,6 +472,11 @@ function terminalUpdates(
   ];
 }
 
+// 【補足】ACP の tool_call / tool_call_update を、状態（state）に蓄積したツール呼び出しとマージし、
+// 現在のツール一覧全体を 1 つの tool_group 履歴アイテムとして返す。
+// - _meta.toolLifecycle だけを持ち状態も内容もない更新は無視する（ライフサイクル通知のみのため）。
+// - 新しい値がないフィールドは前回値（previous）を引き継ぐ（差分更新に対応）。
+// - state が無い場合はその 1 件だけの tool_group を返す。
 function toolUpdateToHistoryItem(
   update: Record<string, unknown>,
   state?: DaemonTuiReducerState,
@@ -462,6 +515,8 @@ function toolUpdateToHistoryItem(
     // Confirmation UI is driven by daemon permission_request events. The
     // in-process ToolCallConfirmationDetails shape contains callbacks and is
     // not directly serializable across the daemon boundary.
+    // 確認 UI はデーモンの permission_request イベントで駆動する。プロセス内の
+    // ToolCallConfirmationDetails の形はコールバックを含むため、デーモン境界を越えて直接シリアライズできない。
     confirmationDetails: previous?.confirmationDetails,
   };
 
@@ -479,6 +534,8 @@ function toolUpdateToHistoryItem(
     // A delivered findings list REPLACES the session's earlier one: the
     // projection keeps a single logical report, so the previous list's
     // entry takes the replacement marker instead of rendering beside it.
+    // 新たに届いた findings リストは、セッション内の以前のリストを「置き換える」。投影（projection）は
+    // 論理的に 1 つのレポートだけを保持するため、以前のリストの項目は並べて描画せず、置き換え済みマーカーにする。
     if (isFindingsListDisplay(tool.resultDisplay)) {
       for (const [id, entry] of state.toolCallsById) {
         if (id === toolCallId) continue;
@@ -497,6 +554,8 @@ function toolUpdateToHistoryItem(
   };
 }
 
+// 【補足】permission_request イベントのデータが最低限必要な形（requestId, sessionId, toolCall, options）を
+// 満たしているか検証する型ガード。満たさないイベントは無視される。
 function isPermissionRequestData(
   value: unknown,
 ): value is RequestPermissionRequest & { requestId: string } {
@@ -514,6 +573,8 @@ function isPermissionRequestData(
   );
 }
 
+// 【補足】権限要求の表示用テキストをサニタイズする。ただし toolCallId は照合キーなので元の値のまま残す
+// （サニタイズで値が変わると応答時に対応が取れなくなるため）。
 function sanitizePermissionRequest(
   request: RequestPermissionRequest & { requestId: string },
 ): RequestPermissionRequest & { requestId: string } {
@@ -536,6 +597,7 @@ function sanitizePermissionRequest(
   };
 }
 
+// 【補足】権限要求の結果を 'cancelled' か 'selected'+optionId の 2 形だけに正規化する。それ以外は undefined。
 function sanitizePermissionOutcome(value: unknown): unknown | undefined {
   if (!isRecord(value)) {
     return undefined;
@@ -580,12 +642,22 @@ function shouldReportUnsupportedProtocolVersion(version: unknown): boolean {
 // Wire close-reason tokens are internal identifiers; only the stop path has
 // copy of its own. Everything else renders the same generic line rather than
 // leaking tokens like `client_close` into the transcript.
+// 通信上のクローズ理由トークンは内部識別子であり、独自の文言を持つのは停止経路だけ。
+// それ以外はすべて同じ汎用の 1 行を表示し、`client_close` のようなトークンを会話記録に漏らさない。
 const SESSION_CLOSED_REASON_COPY: Record<string, string> = {
   client_close: 'Session closed',
   last_client_detached: 'Session closed after the last client detached',
   idle_timeout: 'Session closed after idle timeout',
 };
 
+// 【補足】デーモンイベント 1 件を UI 更新の配列に変換する reducer（state を渡した場合はツール状態を更新する）。
+// 主な分岐:
+// - session_update: エージェントの発話チャンク → 'gemini_content' 履歴、tool_call 系 → tool_group 更新、
+//   plan → info 履歴。ユーザー発話や思考（thought）チャンクは表示しない。
+// - permission_request / permission_resolved: 権限ダイアログの表示・解決。
+// - model_switched / model_fallback: モデル切替・フォールバックの通知。
+// - session_closed / session_died / client_evicted / stream_error: 切断として扱う。
+// - 未知の種別: 一度だけ警告ログを出して無視（前方互換性）。
 export function reduceDaemonEventToTuiUpdates(
   event: DaemonTuiEvent,
   state?: DaemonTuiReducerState,
@@ -759,6 +831,13 @@ export function reduceDaemonEventToTuiUpdates(
   }
 }
 
+// 【補足】デーモンセッションと TUI をつなぐ状態付きアダプター。
+// lifecycle は 'idle' → 'running' → 'stopping' → 'idle' と遷移する。
+// - start(): イベント購読ループ（pumpEvents）を開始。停止処理中に呼ばれたら停止完了後に再開する予約をする。
+// - stop(): AbortController で購読を中断し、最大 STOP_TIMEOUT_MS（5 秒）だけ終了を待つ。
+//   時間切れなら強制的に idle に戻す。
+// - pumpGeneration: 古い pump の finally が新しい pump の状態を壊さないよう、世代番号で区別する。
+// - busy: 同時に 2 つのプロンプトを送らないためのフラグ。
 export class DaemonTuiAdapter {
   private readonly session: DaemonTuiSessionClient;
   private readonly onUpdate: (update: DaemonTuiUpdate) => void;
@@ -812,10 +891,14 @@ export class DaemonTuiAdapter {
         }
       } catch {
         /* pump errors are converted into updates */
+        /* pump のエラーは更新（disconnected 等）に変換済みなので、ここでは無視する */
       }
     }
   }
 
+  // 【補足】プロンプトを送信し、ターン終了まで待つ。応答内容自体は events() 経由のイベントで届く。
+  // 送信前に reducer 状態をクリアして、ツール一覧を新しいターン分だけにする。
+  // 失敗時はデーモンとの接続が壊れたとみなして切断扱いにし、サニタイズ済みのエラーを投げる。
   async sendPrompt(
     prompt: string | ContentBlock[],
   ): Promise<DaemonTuiPromptResult> {
@@ -900,10 +983,15 @@ export class DaemonTuiAdapter {
     return this.session.workspaceCwd;
   }
 
+  // 【補足】TS の getter（プロパティのように `adapter.lastEventId` で読める）。再接続時の再開位置。
   get lastEventId(): number | undefined {
     return this.lastSeenEventId ?? this.session.lastEventId;
   }
 
+  // 【補足】イベント購読ループ本体。lastEventId から再開（resume）しつつイベントを受け取り、
+  // プロトコルバージョンを確認して reducer に通し、得られた更新を onUpdate に渡す。
+  // ストリームが中断以外の理由で終わったら切断として通知する。finally では、自分が最新の世代の場合のみ
+  // 状態を idle に戻し、再開予約があれば start() し直す。
   private async pumpEvents(
     signal: AbortSignal,
     generation: number,
@@ -979,6 +1067,8 @@ export class DaemonTuiAdapter {
     }
   }
 
+  // 【補足】RPC 失敗の報告。disconnect 指定かつ実行中なら購読を中断して切断として扱い、
+  // それ以外はエラーを履歴に表示するだけにする。
   private reportDaemonFailure(
     error: unknown,
     options: { disconnect?: boolean } = {},
@@ -1003,6 +1093,7 @@ export class DaemonTuiAdapter {
       this.onUpdate(update);
     } catch {
       /* isolate renderer callback failures from the daemon event pump */
+      /* 描画側コールバックの失敗が、デーモンのイベント購読ループに波及しないよう隔離する */
     }
   }
 
@@ -1012,6 +1103,8 @@ export class DaemonTuiAdapter {
     }
   }
 
+  // 【補足】pump の終了とタイムアウトを Promise.race で競わせ、時間内に終わったら true を返す。
+  // timeout.unref() はこのタイマーだけが残っていても Node プロセスの終了を妨げないようにする指定。
   private async waitForPumpToDrain(pump: Promise<void>): Promise<boolean> {
     let timedOut = false;
     let timeout: ReturnType<typeof setTimeout> | undefined;
@@ -1037,6 +1130,8 @@ export class DaemonTuiAdapter {
     return !timedOut;
   }
 
+  // 【補足】pump が時間内に終わらなかった場合の強制リセット。世代番号を進めることで、
+  // 後から古い pump の finally が実行されても状態を上書きしないようにする。
   private forceIdleAfterPumpTimeout(): void {
     const staleController = this.eventController;
     staleController?.abort();

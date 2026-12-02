@@ -169,7 +169,7 @@ export function registerWebShellPairingRoutes(
   //   未指定なら interfaces 一覧を返し、クライアントに address を選ばせる）
   // - 特定ホストで bind している場合: そのホスト名を使う
   // 招待テーブルは期限切れを掃除した上で最大 64 件に制限し、溢れたら最も古いもの（Map は挿入順）を捨てる。
-  // encrypted は HTTPS かどうか（HTTP だと LAN 上で盗聴されうることを UI で警告するため【推測】）。
+  // encrypted は HTTPS かどうか。Web Shell の LocalControlQrButton.tsx がこれを見て「暗号化あり / HTTP」の表示を切り替える。
   app.post(
     '/web-shell/pairing',
     bearerAuth(credentials),

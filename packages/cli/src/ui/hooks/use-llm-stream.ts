@@ -4,6 +4,18 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: 対話モード（Ink による TUI）の中核となる React フック useLlmStream を定義する。
+// ユーザー入力（通常プロンプト・スラッシュコマンド・@ コマンド・シェルモード）を受け取り、
+// LLM クライアント（LlmClient）へ送信し、返ってくるストリーミングイベント（テキスト・思考・ツール呼び出し・
+// エラー・圧縮など）を画面の履歴（history）へ反映する。ツール呼び出しはスケジューラー
+// （useReactToolScheduler.ts）へ渡し、その結果を次の「ラウンド」として再び LLM に送る（エージェントループ）。
+// さらに Goal（自律目標）ターン、Mod（拡張）ターン、バックグラウンド通知・チームメイト通知のキュー、
+// 実行中ターンへの割り込み入力（steer / mid-turn drain）、キャンセル処理、テレメトリ記録も担う。
+// 主な呼び出し元: packages/cli/src/ui/AppContainer.tsx（useLlmStream(...) の戻り値 submitQuery 等を UI に配線）。
+// 関連: ./shared-loop-round.ts（共有ループのラウンド実行）、./ink-tool-executor.ts、
+// packages/core/src/core/client.ts（LLM 送信）、packages/core/src/core/turn.ts（ストリームイベント定義）。
+// Java で例えると「UI スレッドに状態を持つ巨大なコントローラークラス」を、関数 + useRef/useState で表現したもの。
+
 import {
   completeRestoreToolResponse,
   type RestoreToolResponseBinding,
@@ -203,6 +215,13 @@ const debugLogger = createDebugLogger('GEMINI_STREAM');
  * line shown to the user in its place — the same two-text split the
  * unified notification queue uses, so teammate reports don't dump the
  * whole raw envelope into the conversation as a user bubble.
+ *
+ * 日本語
+ * キューに積まれた「チームメイト → リーダー」宛てメッセージ。`modelText` はリーダーのモデルへ
+ * 送る nonce（使い捨て識別子）付きの完全なエンベロープ、`display` はその代わりにユーザーへ表示する
+ * 簡潔な `● …` 行。統合通知キューと同じ「モデル用テキスト / 表示用テキスト」の二本立てにすることで、
+ * チームメイトの報告が生のエンベロープのままユーザー発言の吹き出しとして会話に流れ込むのを防ぐ。
+ * 【補足】displayed は表示済みかどうかのフラグ（二重表示防止）。
  */
 interface TeammateQueueEntry {
   modelText: string;
@@ -210,6 +229,10 @@ interface TeammateQueueEntry {
   displayed?: boolean;
 }
 
+// 【補足】ツール実行後の「続き（continuation）」= ツール結果を LLM に返す次ラウンドを誰が所有しているかを表す。
+// promptId と中断シグナル（signal）でラウンドを識別し、survivesGenerationChange が true なら
+// 世代（generation、ターン世代カウンタ）が変わってもキャンセル扱いにしない。
+// detached / foreground の AbortController は、前景ターンから切り離して継続する場合の制御用。
 interface ToolContinuationOwner {
   restoreResponseBinding?: RestoreToolResponseBinding;
   promptId: string;
@@ -225,6 +248,15 @@ interface ToolContinuationOwner {
 // always move together; these helpers are the single place that writes both so
 // the invariant (inline flag true => model id set) can't be broken by editing
 // one ref in isolation, and every set/clear is traceable via debug logs.
+//
+// 日本語
+// ターン単位のモデル上書き（model override）は連動する 2 つの ref で保持する: モデル ID と、
+// それが明示的なインライン指定 `/model <id> <prompt>` 由来かを示すフラグ（インライン指定は
+// そのターンの残りの間、スキルツールによる上書きより優先されなければならない）。
+// 2 つは常に一緒に変化するため、両方を書き込む唯一の場所をこのヘルパーに集約し、
+// 片方だけを変更して不変条件（インラインフラグ true ⇒ モデル ID が設定済み）が壊れるのを防ぐ。
+// また、すべての設定/解除がデバッグログで追跡できる。
+// 【補足】`{ current: ... }` は React の useRef が返す ref オブジェクトと同じ形（構造的型付け）。
 function applyModelOverride(
   modelOverrideRef: { current: string | undefined },
   inlineActiveRef: { current: boolean },
@@ -247,10 +279,15 @@ function clearModelOverride(
   applyModelOverride(modelOverrideRef, inlineActiveRef, undefined, false);
 }
 
+// 【補足】ターン実行中に割り込み入力された @ コマンド（ファイル参照など）の解決に許す最大時間（10 秒）。
+// `10_000` は数値区切り文字（Java の 10_000 と同じ記法）。
 const MID_TURN_AT_COMMAND_RESOLVE_TIMEOUT_MS = 10_000;
 const MID_TURN_AT_COMMAND_RESOLVE_TIMEOUT_MESSAGE =
   'Mid-turn @ command resolution timed out';
 
+// 【補足】プロバイダーが同じツール呼び出しを重複して返した場合に、実行せず合成した応答
+// （duplicateResponses）を保留しておく入れ物。callOrder は元の呼び出し順序で、
+// 実行した結果と重複応答を正しい順序で並べ直して LLM に返すために使う。
 interface PendingDuplicateToolResponses {
   executableCallIds: Set<string>;
   promptId: string | undefined;
@@ -261,12 +298,19 @@ interface PendingDuplicateToolResponses {
   }>;
 }
 
+// 【補足】ターン実行中にユーザーが追加入力した「舵取り（steer）」メッセージを解決した結果。
+// parts は LLM に送る内容、accept() は採用を確定する関数、restoreMessages は
+// 送れなかった場合にキューへ戻すメッセージ。
 interface ResolvedSteerMessages {
   parts: Part[];
   accept: () => void;
   restoreMessages: QueuedMessage[];
 }
 
+// 【補足】Goal（自律目標）機能のターンと、そのターンの実行許可（permit）を結び付ける。
+// turnKey でランタイム側のターンを識別し、controller でターンを中断する。
+// origin は Goal ランタイムが自動起動したターン（'runtime'）かユーザー入力由来（'user'）か。
+// 下の GoalTurnAdmission は TypeScript のユーティリティ型 Omit で permit を除いた型（許可前の受付情報）。
 interface GoalTurnBinding {
   permit: GoalTurnPermit;
   turnKey: string;
@@ -276,15 +320,20 @@ interface GoalTurnBinding {
 
 type GoalTurnAdmission = Omit<GoalTurnBinding, 'permit'>;
 
+// 【補足】前景（foreground）で実行中の Mod（拡張機能）ターン。ending はターンの終わり方
+// （中断 'aborted' / エラー 'error'）で、未設定なら正常終了扱い。
 interface ForegroundModTurn {
   turn: ModTurn;
   promptId: string;
   ending?: 'aborted' | 'error';
   // Ends the turn's turn.start hooks, whichever round the cancel ends.
+  // （どのラウンドでキャンセルが起きても、そのターンの turn.start フックを終了させる。）
   cancel: AbortController;
 }
 
 // Records how the Mod turn of `promptId` ended; the first ending stands.
+// （`promptId` の Mod ターンがどう終わったかを記録する。最初に記録された終わり方が優先される。）
+// 【補足】`??=` は「左辺が null/undefined のときだけ代入」する Null 合体代入演算子。
 function recordModTurnEnding(
   modTurn: ForegroundModTurn | null,
   promptId: string | undefined,
@@ -295,6 +344,9 @@ function recordModTurnEnding(
   if (ending === 'aborted') modTurn.cancel.abort();
 }
 
+// 【補足】2 つの Goal 実行許可が同一か（goalId・revision・turnId がすべて一致するか）を判定する。
+// 下の sharedGoalPermit は、ツール結果バッチ内の全結果が同じ Goal 文脈を持つことを確認し、
+// 混在していれば例外を投げる（全部 undefined なら Goal 外のバッチとして undefined を返す）。
 function sameGoalPermit(left: GoalTurnPermit, right: GoalTurnPermit): boolean {
   return (
     left.goalId === right.goalId &&
@@ -321,6 +373,11 @@ function sharedGoalPermit(
  * Pull the assistant's most recent visible text from the UI history. Used as
  * an intent prefix for tool-use summary generation so the summarizer knows
  * what the user was trying to accomplish.
+ *
+ * 日本語
+ * UI 履歴からアシスタントの直近の可視テキストを取り出す。ツール使用サマリー生成時の
+ * 「意図」の前置きとして使い、要約器がユーザーの目的を把握できるようにする。
+ * 【補足】履歴を末尾から逆順に走査し、空でないモデル出力（type が 'gemini' 系）を探す。
  */
 function extractLastAssistantText(history: HistoryItem[]): string | undefined {
   for (let i = history.length - 1; i >= 0; i--) {
@@ -340,6 +397,9 @@ function stripLeadingBlankLines(text: string): string {
   return text.replace(/^(?:[ \t]*\r?\n)+/, '');
 }
 
+// 【補足】run() の Promise と「中断シグナルで reject される Promise」を Promise.race で競わせ、
+// 中断されたら即座に失敗させるヘルパー（ジェネリクス <T> は Java の総称型と同様）。
+// finally でイベントリスナーを外し、リークを防ぐ。中断時に run() 自体は止まらない点に注意。
 async function resolveWithAbort<T>(
   signal: AbortSignal,
   run: () => Promise<T>,
@@ -373,6 +433,11 @@ async function resolveWithAbort<T>(
  * Flatten `functionResponse` parts into a compact string for the summarizer.
  * The summarizer itself truncates to 300 chars per field, so we just join
  * whatever is available without re-serializing.
+ *
+ * 日本語
+ * `functionResponse` パーツを要約器向けのコンパクトな値へ平坦化する。要約器自身が
+ * フィールドごとに 300 文字へ切り詰めるので、ここでは再シリアライズせず手元の値を並べるだけ。
+ * 【補足】要素が 1 つならその値自体、複数なら配列を返す（戻り値型が unknown なのはそのため）。
  */
 function extractToolResultText(parts: Part[] | Part | undefined): unknown {
   if (!parts) return '';
@@ -394,6 +459,10 @@ function extractToolResultText(parts: Part[] | Part | undefined): unknown {
 
 /**
  * Checks if image parts have supported formats and returns unsupported ones
+ *
+ * 日本語
+ * 画像パーツが対応形式かを確認し、非対応の MIME タイプを返す。
+ * 【補足】inlineData（Base64 埋め込み）と fileData（URI 参照）の両方を調べる。
  */
 function checkImageFormatsSupport(parts: PartListUnion): {
   hasImages: boolean;
@@ -419,6 +488,7 @@ function checkImageFormatsSupport(parts: PartListUnion): {
     let mimeType: string | undefined;
 
     // Check inlineData
+    // （inlineData を確認）
     if (
       'inlineData' in part &&
       part.inlineData?.mimeType?.startsWith('image/')
@@ -428,12 +498,14 @@ function checkImageFormatsSupport(parts: PartListUnion): {
     }
 
     // Check fileData
+    // （fileData を確認）
     if ('fileData' in part && part.fileData?.mimeType?.startsWith('image/')) {
       hasImages = true;
       mimeType = part.fileData.mimeType;
     }
 
     // Check if the mime type is supported
+    // （その MIME タイプが対応しているか確認）
     if (mimeType && !isSupportedImageMimeType(mimeType)) {
       unsupportedMimeTypes.push(mimeType);
     }
@@ -446,6 +518,8 @@ function checkImageFormatsSupport(parts: PartListUnion): {
   };
 }
 
+// 【補足】1 回のストリーム処理の結果。完了 / ユーザーによるキャンセル / エラー。
+// TypeScript の enum は数値列挙（Completed=0...）で、Java の enum と違いメソッドは持てない。
 enum StreamProcessingStatus {
   Completed,
   UserCancelled,
@@ -456,7 +530,7 @@ interface StreamProcessingResult {
   status: StreamProcessingStatus;
   scheduledToolContinuation: boolean;
   userPromptBlocked: boolean;
-  /** A shared round's tool batch, which the turn awaits. */
+  /** A shared round's tool batch, which the turn awaits. （共有ラウンドのツールバッチ。ターンはこれを待つ。） */
   sharedToolBatch?: SharedToolBatchHandle;
 }
 
@@ -464,12 +538,17 @@ interface StreamProcessingResult {
  * The next round of a turn whose tool batch completed: it takes the input
  * queued for the tool boundary, adds it after the batch's results and sends
  * the round, or stops when the turn was cancelled meanwhile.
+ *
+ * 日本語
+ * ツールバッチが完了したターンの「次のラウンド」。ツール境界でキューに溜まった入力を取り出し、
+ * バッチの結果の後ろに追加してラウンドを送信する。その間にターンがキャンセルされていれば停止する。
+ * 【補足】型としては「引数なしで Promise<void> を返す関数」（Java の Supplier<CompletableFuture<Void>> 相当）。
  */
 type ToolResultRound = () => Promise<void>;
 
-/** What the next round after a tool batch needs of its completion step. */
+/** What the next round after a tool batch needs of its completion step. （ツールバッチ後の次ラウンドが、完了処理から受け取る必要のある情報。） */
 interface ToolResultRoundState {
-  /** The batch's results; the input taken at the boundary is added. */
+  /** The batch's results; the input taken at the boundary is added. （バッチの結果。境界で取り出した入力がここに追加される。） */
   responsesToSend: Part[];
   promptId: string | undefined;
   continuationOwner: ToolContinuationOwner | undefined;
@@ -481,28 +560,36 @@ interface ToolResultRoundState {
     errorType?: string,
     endsModTurn?: boolean,
   ) => void;
-  /** The shared batch's scheduler hold, released right before the send. */
+  /** The shared batch's scheduler hold, released right before the send. （共有バッチによるスケジューラーの保持。送信直前に解放される。） */
   releaseScheduler?: () => void;
 }
 
-/** Whether the turn of a shared tool batch waits for it. */
+/** Whether the turn of a shared tool batch waits for it. （共有ツールバッチのターンがバッチを待つかどうか。） */
 interface SharedToolBatchTurn {
-  /** The turn did not wait: the batch sends its next round itself. */
+  /** The turn did not wait: the batch sends its next round itself. （ターンは待たなかった。バッチが自分で次ラウンドを送る。） */
   left: boolean;
-  /** The next round the batch left to the turn. */
+  /** The next round the batch left to the turn. （バッチがターン側に委ねた次ラウンド。） */
   round?: ToolResultRound;
 }
 
-/** A shared round's tool batch, as the turn that sent the round sees it. */
+/** A shared round's tool batch, as the turn that sent the round sees it. （ラウンドを送ったターンから見た、共有ラウンドのツールバッチ。） */
 interface SharedToolBatchHandle {
   /**
    * Settles once the batch and its completion step are done, with the next
    * round when the step continues the turn. The turn sends that round.
+   *
+   * 日本語
+   * バッチとその完了処理が終わると確定（settle）する。完了処理がターンを継続する場合は
+   * 次ラウンドを値として持ち、ターンがそのラウンドを送信する。
    */
   done: Promise<ToolResultRound | undefined>;
   /**
    * For a turn that does not wait for the batch: the batch sends its next
    * round itself. Returns the round when the step has already decided it.
+   *
+   * 日本語
+   * バッチを待たないターン向け: バッチが自分で次ラウンドを送る。
+   * 完了処理がすでに次ラウンドを決めていれば、そのラウンドを返す。
    */
   leave(): ToolResultRound | undefined;
 }
@@ -510,40 +597,56 @@ interface SharedToolBatchHandle {
 /**
  * A shared model round's tool calls, which run as one batch of the shared
  * loop on the TUI's scheduler (`experimental.unifiedAgentLoop`).
+ *
+ * 日本語
+ * 共有モデルラウンドのツール呼び出し群。TUI のスケジューラー上で、共有ループの 1 バッチとして
+ * まとめて実行される（実験的設定 `experimental.unifiedAgentLoop` 有効時）。
  */
 interface SharedToolBatch {
   calls: ToolCallRequestInfo[];
   batchId: string;
   modelOverride: string | undefined;
   promptId: string | undefined;
-  /** Provider call fingerprints: history's, then this turn's. */
+  /** Provider call fingerprints: history's, then this turn's. （プロバイダー呼び出しのフィンガープリント。履歴分、続いてこのターン分。） */
   handled: Map<string, string>;
   responded: Set<string>;
   releaseReplayReservations: () => void;
-  /** The round's loop call, whose batch waits for this one. */
+  /** The round's loop call, whose batch waits for this one. （このラウンドのループ呼び出し。そのバッチはこのバッチを待つ。） */
   loop: ReturnType<typeof startSharedLoopRound>;
 }
 
-/** A shared tool batch's results, for `handleCompletedTools`. */
+/** A shared tool batch's results, for `handleCompletedTools`. （`handleCompletedTools` に渡す、共有ツールバッチの結果。） */
 interface SharedToolBatchResults {
   /**
    * The finalized results by call, replays included, each with its
    * recording, which waits until the result is sent.
+   *
+   * 日本語
+   * 呼び出しごとの確定済み結果（リプレイ分を含む）。各結果は記録処理（record）を伴い、
+   * 記録は結果が送信されるまで保留される。
    */
   responses: Array<{ callId: string; parts: Part[]; record?: () => void }>;
-  /** The calls the TUI does not count again: those the batch counted. */
+  /** The calls the TUI does not count again: those the batch counted. （TUI 側で再カウントしない呼び出し = バッチ側でカウント済みのもの。） */
   ranCallIds: ReadonlySet<string>;
   promptId: string | undefined;
   /**
    * The session and chat the scheduler completed the batch in, captured
    * before the batch finalized its results, as the current path captures
    * them when the scheduler completes its batch.
+   *
+   * 日本語
+   * スケジューラーがバッチを完了させたセッションとチャット。従来経路がスケジューラーの
+   * バッチ完了時に取得するのと同様に、バッチが結果を確定する前に取得しておく。
    */
   owner: { sessionId: string; chat: unknown };
   /**
    * The executed calls that launched a background agent. The completion
    * step checks the background slots when it sends, since the batch may
    * wait for another stream to end first.
+   *
+   * 日本語
+   * バックグラウンドエージェントを起動した実行済み呼び出し。バッチは先に別のストリームの
+   * 終了を待つことがあるため、完了処理は送信時点でバックグラウンド枠を確認する。
    */
   backgroundLaunchCallIds: ReadonlySet<string>;
   /**
@@ -551,11 +654,16 @@ interface SharedToolBatchResults {
    * right before it is sent, since its calls need the scheduler. When the
    * completion step stops instead, the batch calls it once the step
    * returned.
+   *
+   * 日本語
+   * スケジューラーがキュー済みバッチを開始できるようにする関数。次ラウンドの呼び出しも
+   * スケジューラーを必要とするため、次ラウンドが送信直前にこれを呼ぶ。完了処理が継続せず
+   * 停止する場合は、完了処理が戻った後にバッチ側が呼ぶ。
    */
   releaseScheduler?: () => void;
 }
 
-/** Whether a result launched a background agent. */
+/** Whether a result launched a background agent. （その結果がバックグラウンドエージェントを起動したか。） */
 function launchedBackgroundAgent(
   request: ToolCallRequestInfo,
   response: ToolCallResponseInfo,
@@ -575,6 +683,11 @@ function launchedBackgroundAgent(
 /**
  * Whether a background agent launch spent the last background slot, so the
  * turn stops rather than wait on it.
+ *
+ * 日本語
+ * バックグラウンドエージェントの起動で最後のバックグラウンド枠を使い切ったか。
+ * 使い切った場合、ターンはそれを待たずに停止する。
+ * 【補足】同時実行上限が 1 で、かつ新規起動できない状態のときだけ true。
  */
 function backgroundSlotsSpent(config: Config): boolean {
   const registry = config.getBackgroundTaskRegistry();
@@ -590,6 +703,13 @@ function backgroundSlotsSpent(config: Config): boolean {
  * the round's tool calls and turns the client's terminal events into a stop
  * reason. `loop` is the call once the processor started it; the caller
  * closes it, so a processor that leaves without the batch skips it.
+ *
+ * 日本語
+ * 共有エージェントループ（`experimental.unifiedAgentLoop`）上の 1 ラウンド。ラウンドと
+ * そのツールバッチは 1 回の `runAgentLoop` 呼び出しの中で実行され、ラウンドのツール呼び出しを
+ * 集め、クライアントの終端イベントを停止理由（stop reason）に変換する。`loop` はプロセッサーが
+ * 開始した後のその呼び出し。閉じるのは呼び出し側なので、バッチを伴わずに抜けたプロセッサーは
+ * それをスキップする。
  */
 interface SharedModelRound {
   client: LlmClient;
@@ -598,17 +718,24 @@ interface SharedModelRound {
   loop?: ReturnType<typeof startSharedLoopRound>;
 }
 
-/** Ends a shared model round from inside its event callback. */
+/** Ends a shared model round from inside its event callback. （イベントコールバックの内部から共有モデルラウンドを終了させる。） */
+// 【補足】例外のように throw して大域脱出するための値クラス（Error を継承しない）。
+// `constructor(readonly result ...)` は引数プロパティ（parameter property）構文で、
+// フィールド宣言と代入を同時に行う（Java のレコードのコンストラクタに近い）。
 class StreamProcessingEnded {
   constructor(readonly result: StreamProcessingResult) {}
 }
 
 const EDIT_TOOL_NAMES = new Set([
   ToolNames.EDIT,
-  'replace', // legacy alias, may still arrive from older providers
+  'replace', // legacy alias, may still arrive from older providers （旧来の別名。古いプロバイダーから届く可能性がある）
   ToolNames.WRITE_FILE,
   ToolNames.NOTEBOOK_EDIT,
 ]);
+// 【補足】STREAM_UPDATE_THROTTLE_MS: ストリーム受信ごとに React の再描画をすると重いため、
+// 60ms 単位で間引いて（throttle）まとめて画面更新する。
+// STREAM_PENDING_ITEM_MAX_CHARS: 確定前（pending）の表示項目に溜める最大文字数。超えたら
+// 確定済み履歴（Ink の <Static>）へ書き出して再描画コストを抑える。
 const STREAM_UPDATE_THROTTLE_MS = 60;
 const STREAM_PENDING_ITEM_MAX_CHARS = 16_384;
 // Rows kept in reserve below the commit budget so the incremental commit fires
@@ -616,10 +743,18 @@ const STREAM_PENDING_ITEM_MAX_CHARS = 16_384;
 // pending item's rendered height under the safety budget stops that clip from
 // engaging and hiding a table (or slicing the tail) in step with the commit
 // cycle.
+//
+// 日本語
+// コミット予算の下に予備として確保しておく行数。これにより、MarkdownDisplay の安全網としての
+// 切り詰め（予備 2 行）より「前に」段階的コミットが発火する。pending 項目の描画高さを安全予算内に
+// 保つことで、その切り詰めが働いてコミット周期に合わせて表が隠れたり末尾が切れたりするのを防ぐ。
 const STREAM_PENDING_COMMIT_RESERVE_ROWS = 5;
 // Conservative estimate of the rows the composer/footer occupy, used to derive
 // a content-area height from terminalHeight before the live value is known.
+// （入力欄/フッターが占める行数の控えめな見積もり。実際の値が分かる前に、terminalHeight から
+// コンテンツ領域の高さを求めるのに使う。）
 const STREAM_PENDING_COMPOSER_RESERVE_ROWS = 12;
+// 【補足】ローディング表示に出す「思考（thought）」説明文の最大文字数。
 const LOADING_THOUGHT_DESCRIPTION_MAX_CHARS = 4_096;
 
 /**
@@ -632,12 +767,26 @@ const LOADING_THOUGHT_DESCRIPTION_MAX_CHARS = 4_096;
  * a clean idle edge. Only interim monitor pulses are gated; terminal
  * notifications and cron fires stay prompt. Queued pulses still batch-drain
  * into a single catch-up turn once the window elapses, so no update is lost.
+ *
+ * 日本語
+ * 途中経過（status 'running'）のモニター通知がきっかけで起動するモデルターン同士の最小間隔（#10818）。
+ * ポーリングのたびに出力するコマンドを監視するモニターは 1 行ごとに <task-notification> を 1 つ出す。
+ * セッション単位の最小間隔がないと、各パルスがそれぞれモデルターンを起動し、約 0.5Hz のパルスで
+ * セッションが常に busy になってしまう。Esc で実行中ターンをキャンセルしても次のパルスが即座に
+ * 別ターンを開始し、ユーザーの入力がきれいなアイドル状態をつかめない。制限するのは途中経過の
+ * モニターパルスだけで、終了通知や cron の発火は即時のまま。キューに溜まったパルスは間隔が経過した
+ * 時点で 1 つの追いつきターンにまとめて流し込むため、更新は失われない。
  */
 export const INTERIM_MONITOR_MIN_TURN_INTERVAL_MS = 10_000;
 
 /**
  * How long the notification batch at the front of `queue` still waits out
  * {@link INTERIM_MONITOR_MIN_TURN_INTERVAL_MS}, or 0 when it can run now.
+ *
+ * 日本語
+ * `queue` 先頭の通知バッチが {@link INTERIM_MONITOR_MIN_TURN_INTERVAL_MS} を満たすまで
+ * あと何ミリ秒待つか。今すぐ実行できるなら 0。
+ * 【補足】先頭が途中経過モニター通知でなければ待たない（0 を返す）。
  */
 function interimMonitorWaitMs(
   queue: readonly QueuedNotification[],
@@ -660,6 +809,11 @@ function interimMonitorWaitMs(
  * An overflow summary taken from the tally and awaiting a turn to carry it.
  * `displayed` mirrors the per-notification flag so a re-queued summary is not
  * rendered twice.
+ *
+ * 日本語
+ * 集計（tally）から取り出され、運んでくれるターンを待っている溢れ（overflow）サマリー。
+ * `displayed` は通知ごとのフラグと同じ役割で、キューに戻されたサマリーが二重に描画されないようにする。
+ * 【補足】通知キューが上限を超えて破棄した通知を「N 件破棄した」とまとめて伝えるためのもの。
  */
 interface PendingDroppedSummary {
   displayText: string;
@@ -673,6 +827,13 @@ interface PendingDroppedSummary {
  * feed the shared admission rule and name what was lost when overflow discards
  * an entry; `monitor` stays separate because the drain also uses it to prune
  * pulses from monitors that were cancelled while queued.
+ *
+ * 日本語
+ * 統合通知キューの 1 エントリ。`kind`・`taskId`・`interim` は共通の受け入れ（admission）規則に
+ * 使われ、溢れで破棄されたときに何が失われたかを示す。`monitor` を別にしているのは、
+ * キューから取り出す処理（drain）が、キュー待ちの間にキャンセルされたモニターのパルスを
+ * 間引くためにも使うから。
+ * 【補足】onDelivered / onDeliveryFailed は配送成功・失敗時のコールバック（通知元への結果通知）。
  */
 interface QueuedNotification {
   displayText: string;
@@ -688,12 +849,15 @@ interface QueuedNotification {
   displayed?: boolean;
 }
 
+// 【補足】溢れ時に破棄してはいけない「保護対象」の通知か（エージェント・ワークフロー・cron）。
 function isProtectedNotification(item: QueuedNotification): boolean {
   return (
     item.kind === 'agent' || item.kind === 'workflow' || item.kind === 'cron'
   );
 }
 
+// 【補足】スロットリング中にバッファへ溜めるストリームイベント。kind で種類を判別する
+// 判別共用体（discriminated union）。Java なら sealed interface + record に相当する。
 type BufferedStreamEvent =
   | { kind: 'content'; value: string }
   | { kind: 'image'; value: InlineImageData }
@@ -720,6 +884,11 @@ function clampLoadingThoughtDescription(description: string): string {
  * there are not that many lines. Converts a fitPendingSlice line count into a
  * commit boundary; callers pass it through `findLastSafeSplitPoint` so the cut
  * never lands inside a fenced code block.
+ *
+ * 日本語
+ * `text` の `keptLines` 行目の直後の文字インデックス。そこまで行がなければ -1。
+ * fitPendingSlice が返す行数をコミット境界（確定位置）に変換する。呼び出し側はこれを
+ * `findLastSafeSplitPoint` に通し、切れ目がコードフェンス（```）の内部に来ないようにする。
  */
 function charIndexAfterLine(text: string, keptLines: number): number {
   if (keptLines <= 0) return -1;
@@ -739,16 +908,26 @@ function charIndexAfterLine(text: string, keptLines: number): number {
  * waiting for React state to flush. Closes the race where
  * `pendingHistoryItem` was just set from a stream chunk but the consumer's
  * React-state copy still reads as empty.
+ *
+ * 日本語
+ * `onCancelSubmit` に渡す同期スナップショット。React の state が反映されるのを待たずに、
+ * モデルが意味のある途中出力を生成したかをキャンセルハンドラーが判断できるようにする。
+ * ストリームのチャンクで `pendingHistoryItem` が設定された直後なのに、受け手側の React state の
+ * コピーがまだ空に見えるという競合（race）を塞ぐ。
+ * 【注意: 実装との差異】この JSDoc は内容的に下の CancelSubmitInfo の説明だが、間に
+ * PromptSubmitted の宣言が挟まっているため位置がずれている（TS 上は PromptSubmitted に付く）。
  */
-/** What the Mods' `prompt.submit` hooks let in, when they heard a prompt. */
+/** What the Mods' `prompt.submit` hooks let in, when they heard a prompt. （Mod の `prompt.submit` フックがプロンプトを受け取ったときに通したもの。） */
 interface PromptSubmitted {
-  /** A rewrite: its text, and the same with its pastes collapsed. */
+  /** A rewrite: its text, and the same with its pastes collapsed. （書き換え結果: そのテキストと、貼り付け部分を折りたたんだ表示用テキスト。） */
   rewritten?: { text: string; display: string };
   context?: string[];
 }
 
+// 【補足】ターンキャンセル時に AppContainer.tsx 側の onCancelSubmit へ渡される情報。
+// 主に「キャンセルしたプロンプトを入力欄へ自動で戻す（auto-restore）か」を判断するのに使われる。
 export interface CancelSubmitInfo {
-  /** `pendingHistoryItemRef.current` captured before any cancel mutation. */
+  /** `pendingHistoryItemRef.current` captured before any cancel mutation. （キャンセルによる変更が入る前に取得した `pendingHistoryItemRef.current`。） */
   pendingItem: HistoryItemWithoutId | null;
   /**
    * The USER history item that this turn added, if any. `null` when the
@@ -757,6 +936,12 @@ export interface CancelSubmitInfo {
    * consumers verify identity even when `addItem` skipped a
    * consecutive-duplicate user message (text alone would wrongly match
    * the older row).
+   *
+   * 日本語
+   * このターンが追加したユーザー履歴項目（あれば）。ユーザー履歴項目を追加しない経路
+   * （Cron、通知、スラッシュコマンドの `submit_prompt`、リトライなど）を通ったターンでは `null`。
+   * `addItem` が連続する重複ユーザーメッセージを省いた場合でも、`id` で同一性を確認できる
+   * （テキストだけで比べると古い行に誤って一致してしまう）。
    */
   lastTurnUserItem: {
     id: number;
@@ -765,7 +950,7 @@ export interface CancelSubmitInfo {
     humanInput?: HumanPromptInput;
     hasUnknownInput?: boolean;
     pasteExpansions?: ReadonlyMap<string, string>;
-    /** Prompt as sent to the model, when it differed from `text`. */
+    /** Prompt as sent to the model, when it differed from `text`. （`text` と異なる場合の、実際にモデルへ送ったプロンプト。） */
     modelText?: string;
   } | null;
   /**
@@ -773,6 +958,11 @@ export interface CancelSubmitInfo {
    * `lastTurnUserItem`. A concurrent BTW command writes a newer USER entry,
    * so the cancel handler must keep the log intact rather than remove the
    * side-question by mistake.
+   *
+   * 日本語
+   * Logger の最新 USER エントリを削除したとき、その対象が `lastTurnUserItem` に限られるか。
+   * 並行して実行された BTW コマンド（/btw の横道質問）はより新しい USER エントリを書き込むため、
+   * キャンセルハンドラーはその横道質問を誤って消さないよう、ログをそのまま残す必要がある。
    */
   canUndoLastLoggedUserMessage: boolean;
   /**
@@ -780,6 +970,11 @@ export interface CancelSubmitInfo {
    * the pre-cancel flush of throttle-buffered events. Lets the
    * auto-restore guard reject a turn that produced meaningful text even
    * when the consumer's React history snapshot is still stale.
+   *
+   * 日本語
+   * このターン中に content イベントが届いていれば true（キャンセル前にスロットリング用バッファを
+   * 吐き出す flush 中に届いたものも含む）。受け手側の React 履歴スナップショットが古いままでも、
+   * 意味のあるテキストを生成したターンを自動復元ガードが除外できるようにする。
    */
   turnProducedMeaningfulContent: boolean;
   /**
@@ -788,6 +983,12 @@ export interface CancelSubmitInfo {
    * UserQuery, adds no UI user item, so the cancel handler's auto-restore
    * branch bails before its orphan strip runs. The handler uses this flag to
    * strip that prompt so it can't merge into the user's next real message.
+   *
+   * 日本語
+   * キャンセルされたターンが Goal の継続ターンだったときに true。このターンは合成された継続
+   * プロンプトをチャット履歴に追加するが、UserQuery と違って UI のユーザー項目を追加しないため、
+   * キャンセルハンドラーの自動復元分岐は孤立プロンプト除去の前に抜けてしまう。ハンドラーは
+   * このフラグを使ってそのプロンプトを除去し、ユーザーの次の本物のメッセージと結合されないようにする。
    */
   wasGoalTurn: boolean;
   /**
@@ -795,6 +996,11 @@ export interface CancelSubmitInfo {
    * `$.prompt.submit`. Like a Goal continuation it adds no UI user item, so
    * the handler strips its framed prompt: the person stopped it, and the next
    * prompt must not reach the model behind it.
+   *
+   * 日本語
+   * キャンセルされたターンが、Mod が `$.prompt.submit` で投入したプロンプトを実行していたときに
+   * true。Goal 継続と同様に UI ユーザー項目を追加しないため、ハンドラーはその枠付きプロンプトを
+   * 除去する: ユーザーが止めたのだから、次のプロンプトがその後ろにくっついてモデルに届いてはならない。
    */
   wasModPromptTurn: boolean;
 }
@@ -802,6 +1008,15 @@ export interface CancelSubmitInfo {
 /**
  * Manages the LLM stream, including user input, command processing,
  * API interaction, and tool call lifecycle.
+ *
+ * 日本語
+ * LLM ストリームを管理する。ユーザー入力、コマンド処理、API とのやり取り、
+ * ツール呼び出しのライフサイクルを含む。
+ * 【補足】React のカスタムフック（関数コンポーネントから毎レンダー呼ばれる関数）。
+ * 状態は useState（変更で再描画）と useRef（変更しても再描画しない可変の入れ物）に保持する。
+ * 非同期処理のコールバックからは最新値を読むため ref を多用している（クロージャが古い state を
+ * 掴む「stale closure」問題の回避）。戻り値は submitQuery・cancelOngoingRequest・streamingState などで、
+ * AppContainer.tsx が入力欄や表示に配線する。引数の多くは AppContainer から渡されるコールバック/ref。
  */
 export const useLlmStream = (
   llmClient: LlmClient,
@@ -840,9 +1055,14 @@ export const useLlmStream = (
   // pending item's rendered height so it commits to <Static> before it can grow
   // tall enough to trigger the scroll-to-top redraw. A ref (not a value) because
   // it is computed after this hook is called in AppContainer.
+  // （現在のコンテンツ領域の高さ = 端末から入力欄/ヘッダーを除いた高さ。pending 項目の描画高さを
+  // 制限し、先頭へスクロールして全体を再描画する事態を招くほど高くなる前に <Static> へ確定させるのに使う。
+  // 値ではなく ref なのは、AppContainer でこのフックを呼んだ「後」に計算されるため。）
   availableTerminalHeightRef?: React.RefObject<number>,
   // Live terminal width, paired with the height ref so the commit loop reads
   // both dimensions consistently across a mid-stream resize.
+  // （現在の端末幅。高さ ref と対にすることで、ストリーム途中のリサイズでもコミット処理が
+  // 幅と高さを一貫して読める。）
   terminalWidthRef?: React.RefObject<number>,
   midTurnRestoreRef?: React.RefObject<
     ((messages: QueuedMessage[]) => void) | null
@@ -859,12 +1079,16 @@ export const useLlmStream = (
   } | null>,
   // Hands a typed prompt that was not sent back to the composer, with the
   // pastes its placeholders stand for.
+  // （送信されなかった入力プロンプトを、プレースホルダーが表す貼り付け内容と一緒に入力欄へ戻す。）
   onPromptReturned?: (
     text: string,
     pasteExpansions?: ReadonlyMap<string, string>,
   ) => void,
   isCommandCancellationBlocked?: () => boolean,
 ) => {
+  // 【補足】ここからフック本体。abortControllerRef は現在の前景ターンを中断するための
+  // AbortController（Esc キーでのキャンセル時に abort() される）。
+  // goalTurnBindingsRef は turnId → GoalTurnBinding の対応表で、Goal ターンの許可と中断を管理する。
   const [workflowKeywordActive, setWorkflowKeywordActive] = useState(false);
   const workflowConfigRef = useRef(config);
   workflowConfigRef.current = config;
@@ -877,6 +1101,9 @@ export const useLlmStream = (
   const activeGoalTurnRef = useRef<GoalTurnBinding | null>(null);
   const activeGoalAdmissionRef = useRef<GoalTurnAdmission | null>(null);
   const goalTurnBindingsRef = useRef(new Map<string, GoalTurnBinding>());
+  // 【補足】bindGoalTurn: Goal の実行許可をターンに結び付け、アクティブな Goal ターンとして登録する。
+  // 同じ turnId・turnKey・permit で未中断の既存バインディングがあればそれを再利用する（冪等）。
+  // useCallback は関数の参照をレンダー間で固定する React API（依存配列 [] なので初回のみ生成）。
   const bindGoalTurn = useCallback(
     (
       permit: GoalTurnPermit,
@@ -908,6 +1135,7 @@ export const useLlmStream = (
     },
     [],
   );
+  // 【補足】releaseGoalTurn: バインディングを登録表とアクティブ参照から外す（自分自身が登録されている場合のみ）。
   const releaseGoalTurn = useCallback((binding: GoalTurnBinding) => {
     if (goalTurnBindingsRef.current.get(binding.permit.turnId) === binding) {
       goalTurnBindingsRef.current.delete(binding.permit.turnId);
@@ -922,6 +1150,14 @@ export const useLlmStream = (
       activeGoalAdmissionRef.current = null;
     }
   }, []);
+  // 【補足】failClosedGoalTurn: Goal ターンを「安全側に倒して（fail-closed）」閉じる。手順:
+  //   1. ターンの AbortController を中断する
+  //   2. Goal ランタイムの現在の許可がこのバインディングと一致する場合のみ続行
+  //   3. Goal が active なら pause を dispatch（理由はユーザー中断か失敗かで切り替え）
+  //   4. チャット記録を flush して永続化
+  //   5. 許可がまだ同じなら finishTurn でターンを終了
+  //   6. 何が起きても finally でバインディングを解放する
+  // 各段階の失敗はログに残すだけで握りつぶす（キャンセル経路で例外を投げないため）。
   const failClosedGoalTurn = useCallback(
     async (
       binding: GoalTurnBinding,
@@ -954,6 +1190,10 @@ export const useLlmStream = (
               // the durable user-facing reason: a caller that has a sentence
               // for the reader passes it as `pauseReason`, and everything
               // else falls back to the builder's detail-free wording.
+              // （`reason` は中断の原因で、兄弟ホストがセンチネル定数と比較し、デバッグログにも
+              // そのまま出したい値。これはスケジューラーの診断情報なので、永続化されるユーザー向けの
+              // 理由には決して使わない: 読み手向けの文章を持つ呼び出し元は `pauseReason` で渡し、
+              // それ以外はビルダーの詳細を含まない定型文言にフォールバックする。）
               reason:
                 options?.pauseReason ??
                 (options?.userCancelled
@@ -983,6 +1223,7 @@ export const useLlmStream = (
     },
     [config, releaseGoalTurn],
   );
+  // 【補足】予約したがモデルに届かなかった（送信前に終わった）Goal ターンをランタイムへ返却する。
   const releaseUndeliveredGoalTurn = useCallback(
     async (turnKey: string | undefined): Promise<void> => {
       if (!turnKey) return;
@@ -998,17 +1239,31 @@ export const useLlmStream = (
     },
     [config],
   );
+  // 【補足】flushBufferedStreamEventsRef: スロットリング中のバッファを即時に吐き出す関数の集合
+  // （キャンセル前などに呼んで取りこぼしを防ぐ）。turnCancelledRef: 現ターンがユーザーにキャンセルされたか。
   const flushBufferedStreamEventsRef = useRef<Set<() => void>>(new Set());
   const turnCancelledRef = useRef(false);
   // Whether the turn running now (or the last one) runs a Mod's own prompt.
+  // （現在の（または直前の）ターンが Mod 自身のプロンプトを実行しているか。）
   const modPromptTurnRef = useRef(false);
+  // 【補足】isSubmittingQueryRef: 送信処理が進行中か（二重送信防止のロック的役割）。
+  // submissionLeaseGenerationRef: 送信の「世代」番号。キャンセルや新規送信で進め、古い非同期処理の
+  // 結果が新しいターンに混入しないよう比較に使う。
   const isSubmittingQueryRef = useRef(false);
   const submissionLeaseGenerationRef = useRef(0);
   // Re-runs the drain of the Mods' prompts (`$.prompt.submit`). One queued
   // or put back while another submission held the session waits for that one
   // to settle: it may start no turn (a cron's command, a notification dropped
   // before sending), so the session can stay idle throughout.
+  //
+  // 日本語
+  // Mod のプロンプト（`$.prompt.submit`）の取り出し処理を再実行させるためのトリガー。別の送信が
+  // セッションを占有している間にキューされた（または戻された）ものは、その送信の完了を待つ。
+  // その送信はターンを開始しないこともある（cron のコマンドや送信前に破棄された通知など）ため、
+  // セッションがずっとアイドルのままになり得るので、完了時にこのカウンタを進めて再実行する。
   const [modPromptTrigger, setModPromptTrigger] = useState(0);
+  // 【補足】送信中フラグを更新し、共有 ref（メッセージキュー側）にも反映する。true→false に
+  // 変わったとき（送信完了時）にキューへ完了を通知し、Mod の保留プロンプトがあれば取り出しを再起動する。
   const setSubmissionInFlight = useCallback(
     (inFlight: boolean) => {
       const changed = isSubmittingQueryRef.current !== inFlight;
@@ -1027,6 +1282,11 @@ export const useLlmStream = (
   // because the tool-round boundary drains it (#8172): in a multi-round
   // task `streamingState` never reaches Idle between rounds, so waiting
   // for the Idle drain would hold teammate messages for the whole task.
+  //
+  // 日本語
+  // チームメイトメッセージのキュー。ツールラウンド境界でも取り出す（#8172）ため、ここ
+  // （`handleCompletedTools` より上）で宣言する。複数ラウンドのタスクでは `streamingState` が
+  // ラウンド間で Idle にならないので、Idle 時の取り出しを待つとタスク全体の間メッセージが滞留してしまう。
   const teammateQueueRef = useRef<TeammateQueueEntry[]>([]);
   const [teammateTrigger, setTeammateTrigger] = useState(0);
   // A TeamManager swap invalidates every teammate batch of the outgoing
@@ -1035,6 +1295,12 @@ export const useLlmStream = (
   // clears the queue; this generation counter covers the in-flight ones:
   // every drain captures the generation, and both its restore and its
   // settlement refuse to act on the queue/journal once it has moved.
+  //
+  // 日本語
+  // TeamManager の差し替えは、旧チームのチームメイトバッチをすべて無効にする — キュー内のものも、
+  // 取り出し済みだがまだ確定していないもの（ツールラウンドの送信中にあるもの）も。差し替えハンドラーは
+  // キューを消去し、この世代カウンタが送信中のものをカバーする: 取り出しのたびに世代を記録し、
+  // 世代が進んでいたら restore も確定処理もキュー/配送記録に手を出さない。
   const teammateQueueGenerationRef = useRef(0);
   // Shared drain protocol for both delivery paths (tool-round boundary
   // and Idle fallback): splice the pending batch, render one compact
@@ -1045,6 +1311,15 @@ export const useLlmStream = (
   // the two call sites. What each call site does with the batch AFTER
   // draining (submission shape, acceptance/restore settlement) stays at
   // the call site, because the two paths genuinely differ there.
+  //
+  // 日本語
+  // 2 つの配送経路（ツールラウンド境界と Idle 時のフォールバック）で共有する取り出し手順:
+  // 保留中のバッチを splice で取り出し、報告ごとにコンパクトな `● …` 通知行を描画し
+  // （完全なエンベロープはモデルにだけ送る）、バッチを再キューして Idle 取り出しを再始動する
+  // 冪等な restore 関数を返す。これを 1 か所にまとめることで、表示の約束事と復元方針が 2 つの
+  // 呼び出し箇所の間でずれるのを防ぐ。取り出し「後」にバッチをどう扱うか（送信の形、受理/復元の確定）は
+  // 2 経路で本当に異なるので、呼び出し側に残している。
+  // 【補足】splice(0) は配列の全要素を取り出して元配列を空にする（破壊的操作）。
   const drainTeammateQueue = useCallback((): {
     entries: TeammateQueueEntry[];
     restore: () => void;
@@ -1077,8 +1352,15 @@ export const useLlmStream = (
       // (the swap handler clears only the queue, not this closure).
       // Drop them instead — the same fate as the queued entries the swap
       // handler clears.
+      // （このバッチの送信中に TeamManager の差し替えで世代が進んだ場合: エントリはもう存在しない
+      // チームのものなので、再キューすると「新しい」チームのセッションへ送信されてしまう（差し替え
+      // ハンドラーが消すのはキューだけで、このクロージャは消さない）。そこで代わりに破棄する —
+      // 差し替えハンドラーが消すキュー内エントリと同じ運命。）
+      // 【注意: 実装との差異】このコメントが説明する「破棄」処理は直前の if ブロック（世代不一致で return）
+      // であり、コメント直下の unshift は世代一致時の再キュー処理。コメント位置が処理とずれている。
       teammateQueueRef.current.unshift(...entries);
       // Re-arm the Idle drain in case no further state change happens.
+      // （以降に状態変化が起きない場合に備えて、Idle 時の取り出しを再始動する。）
       setTeammateTrigger((n) => n + 1);
     };
     return { entries, restore, generation };
@@ -1099,6 +1381,18 @@ export const useLlmStream = (
   // messages while still returning a freshly-generated id — text alone
   // would let the auto-restore guard wrongly match an older USER row
   // when the user re-submits the same prompt.
+  //
+  // 日本語
+  // 「このターンの」prepareQueryForLlm が追加したユーザー履歴項目（あれば）を記録する。
+  // 各ターンの開始時（prepareQueryForLlm を通らない Retry も含む）に null へリセットする。
+  // Cron / 通知 / スラッシュの submit_prompt 経路はユーザー項目を追加しないので、それらのターンでは
+  // null のまま。キャンセルハンドラーはこれを使い、巻き戻そうとしている `lastUserItem` が本当に
+  // キャンセルされたターン由来かを確認する — このガードがないと、USER 以外のターンをキャンセルした際、
+  // 後ろに合成メッセージしか続かない古いユーザー項目を誤って切り詰めてしまう。
+  //
+  // 同一性をテキストだけでなく `{ id, text }` で持つのは、`useHistoryManager.addItem` が連続する
+  // 重複ユーザーメッセージを省きつつも新しい id を返すため — テキストだけだと、ユーザーが同じ
+  // プロンプトを再送したときに自動復元ガードが古い USER 行に誤って一致してしまう。
   const lastTurnUserItemRef = useRef<{
     id: number;
     text: string;
@@ -1106,7 +1400,7 @@ export const useLlmStream = (
     humanInput?: HumanPromptInput;
     hasUnknownInput?: boolean;
     pasteExpansions?: ReadonlyMap<string, string>;
-    /** Prompt as sent to the model, when it differed from `text`. */
+    /** Prompt as sent to the model, when it differed from `text`. （`text` と異なる場合の、実際にモデルへ送ったプロンプト。） */
     modelText?: string;
   } | null>(null);
   const canUndoLastLoggedUserMessageRef = useRef(false);
@@ -1116,7 +1410,13 @@ export const useLlmStream = (
   // (React history hasn't re-rendered) and would wrongly truncate the
   // committed text alongside the cancelled prompt. Reset at turn start
   // alongside lastTurnUserItemRef.
+  // （このターンで最初に content イベントが届いた時点で true にする — キャンセル前の flush 中でも同様。
+  // そうしないと AppContainer の自動復元ガードは flush 内で addItem されたばかりの内容を見られず
+  // （React の履歴がまだ再描画されていない）、確定済みテキストをキャンセルされたプロンプトと一緒に
+  // 誤って切り詰めてしまう。ターン開始時に lastTurnUserItemRef と一緒にリセットする。）
   const turnSawContentEventRef = useRef(false);
+  // 【補足】lastPromptErroredRef: 直前のプロンプトがエラーで終わったか（retryLastPrompt の可否判断に使う）。
+  // goalTerminalErrorRef: Goal ターンが継続不能なエラーで終わったか。
   const lastPromptErroredRef = useRef(false);
   const goalTerminalErrorRef = useRef(false);
   // Envelope parts stripped from `lastPromptRef` when their drained
@@ -1144,6 +1444,26 @@ export const useLlmStream = (
   // a text-only match would then re-attach the debt and deliver the
   // report twice. The fingerprint carries the entry's tool-response
   // parts (unique callIds), which a colliding younger entry cannot share.
+  //
+  // 日本語
+  // 取り出したチームメイトバッチが「受理」された（push が成功し、エンベロープがセッション履歴に入ったので
+  // リトライで再送してはならない）ときに `lastPromptRef` から取り除いたエンベロープのパーツ。
+  // この「負債（debt）」は `retryLastPrompt` で再付与されるが、それは push したエントリがリトライ時点で
+  // 末尾の孤立エントリである場合 — つまり受理されたラウンドが内容を生成する「前に」終端的に失敗した場合 —
+  // に限る: Retry 経路は保存済みペイロードを再 push する前にその孤立エントリを取り除くため、エンベロープを
+  // 欠いたままのペイロードだと、配送記録は「配送済み」と主張しているのにエンベロープが黙って失われてしまう。
+  // 消費は受け入れ判定（admission）に連動する: 評価は受け入れゲートを通ると分かった後で `retryLastPrompt`
+  // 内でのみ行われ、消費されたレコードはリトライ自身の送信の「確定キャリア」へ移され、そのリトライの
+  // 再 push エントリが着地した時点で改めて負債として記録される — したがって 1 回のリトライを生き延びた
+  // エンベロープは、後の別ペイロードのリトライで再び孤立しても保護される。
+  //
+  // 各レコードは `pushedEntryParts`（受理時点で取得した、push された履歴エントリのパーツ）も持ち、
+  // リトライ時の照合用の同一性フィンガープリントとする。エンベロープのテキストだけでは同一性にならない:
+  // チームメイトのエンベロープは決定的な機械生成テキスト（例: 繰り返される `<team_error>` 通知）なので、
+  // バイト単位で同一の再送が「より新しい」エントリを孤立させ、この負債自身のエントリは履歴の途中に
+  // 無事残っている、ということが起こり得る — テキストだけで照合すると負債を再付与して報告を 2 回届けてしまう。
+  // フィンガープリントにはエントリのツール応答パーツ（一意な callId）が含まれ、衝突する新しいエントリは
+  // それを共有できない。
   const boundaryEnvelopeRetryDebtRef = useRef<
     Array<{ envelopeParts: Part[]; pushedEntryParts: Part[] }>
   >([]);
@@ -1151,6 +1471,9 @@ export const useLlmStream = (
   // Wrapper around addItem that attaches timestamp to gemini items for display.
   // Only 'gemini' (new assistant turn) gets a timestamp; 'gemini_content'
   // (same turn, performance-split continuation) does not.
+  // （addItem のラッパー。表示用に gemini 項目へタイムスタンプを付ける。タイムスタンプを付けるのは
+  // 'gemini'（新しいアシスタントターン）だけで、'gemini_content'（同一ターンを性能上の理由で分割した
+  // 続き）には付けない。）
   const commitItem = useCallback(
     (item: HistoryItemWithoutId, userMessageTimestamp: number): number => {
       if (item.type === 'gemini' && !(item as HistoryItemLlm).timestamp) {
@@ -1164,11 +1487,19 @@ export const useLlmStream = (
   const dualOutput = useDualOutput();
   const [isResponding, setIsResponding] = useState<boolean>(false);
   // React state can lag by one render; this tracks the actual stream lifetime.
+  // （React の state は 1 レンダー遅れることがあるので、実際のストリーム生存期間はこちらで追跡する。
+  // 【補足】値は同時に開いているモデルストリームの数。）
   const activeModelStreamsRef = useRef(0);
   // Shared tool batches that settled during a model stream, waiting for no
   // stream to be active, as the current path holds such a batch. The drain
   // resumes them and waits until each is `done`, so their results join the
   // queue it drains.
+  //
+  // 日本語
+  // モデルストリーム中に確定した共有ツールバッチで、アクティブなストリームがなくなるのを待っているもの
+  // （従来経路がそうしたバッチを保留するのと同様）。取り出し処理がそれらを再開し、各々が `done` に
+  // なるまで待つので、その結果は取り出し中のキューに合流する。
+  // 【補足】resume は Promise の resolve 関数そのもの。呼ぶと待機中の Promise が解決する。
   const modelStreamsIdleWaitersRef = useRef<
     Array<{ resume: () => void; done: Promise<void> }>
   >([]);
@@ -1183,14 +1514,22 @@ export const useLlmStream = (
   );
   // While the drain waits on the batches it resumed, completed batches join
   // its queue, as during a model stream.
+  // （取り出し処理が再開したバッチを待っている間は、モデルストリーム中と同様に、完了したバッチは
+  // そのキューに合流する。）
   const completedToolBatchDrainHoldsRef = useRef(0);
   // The quota switch as it is now, for tool batches that settle or drain
   // renders after it changed.
+  // （クォータ超過によるモデル切替フラグの現在値。変更後のレンダーで確定・取り出しされる
+  // ツールバッチが最新値を読めるようにする。）
   const modelSwitchedFromQuotaErrorRef = useRef(modelSwitchedFromQuotaError);
   useLayoutEffect(() => {
     modelSwitchedFromQuotaErrorRef.current = modelSwitchedFromQuotaError;
   }, [modelSwitchedFromQuotaError]);
   // A continuation may be admitted while an earlier submission is finalizing.
+  // （前の送信が終了処理中に、継続（continuation）が受け入れられることがある。）
+  // 【補足】そのため世代ごとに進行中の作業数を数える参照カウント方式にしている。
+  // retainSubmissionActivity(generation) で +1 し、返された解放関数で -1。現世代の数が 0 かつ
+  // モデルストリームもなければ settleSubmissionStateIfIdle が「応答中」「送信中」を解除する。
   const submissionActivitiesByGenerationRef = useRef(new Map<number, number>());
   const settleSubmissionStateIfIdle = useCallback(() => {
     const currentGeneration = submissionLeaseGenerationRef.current;
@@ -1234,6 +1573,10 @@ export const useLlmStream = (
   // every render). Use useLayoutEffect instead of writing during render —
   // writing refs in the render phase is unsafe under React's concurrent
   // rendering (a bailed-out render could leave the ref with a dropped value).
+  // （最新の履歴を ref に保持し、handleCompletedTools が `history` に依存せずに読めるようにする
+  // （依存するとレンダーごとにツールスケジューラーが作り直される）。レンダー中に書き込まず useLayoutEffect を
+  // 使うのは、React の並行レンダリングではレンダー段階での ref 書き込みが安全でないため
+  // （中断されたレンダーが破棄された値を ref に残しうる）。）
   const historyRef = useRef<HistoryItem[]>(history);
   useLayoutEffect(() => {
     historyRef.current = history;
@@ -1242,21 +1585,35 @@ export const useLlmStream = (
   // summaries intentionally outlive the turn, and mid-turn @ resolution may run
   // before submitQuery installs the next turn controller.
   // cancelOngoingRequest aborts these controllers so Ctrl+C still cancels them.
+  // （実行中の補助処理。ターン単位ではなくバッチ単位の処理もある: サマリーは意図的にターンより
+  // 長生きし、ターン途中の @ 解決は submitQuery が次のターン用コントローラーを設定する前に走ることがある。
+  // cancelOngoingRequest がこれらのコントローラーを中断するので、Ctrl+C でも確実にキャンセルされる。）
   const auxiliaryAbortRefsRef = useRef<Set<AbortController>>(new Set());
   // The Mods hear the foreground turn from its admission until the stream
   // goes idle; a cancel or a failure on the way records how it ended.
+  // （Mod は前景ターンを受け入れ時点からストリームがアイドルになるまで観測する。途中のキャンセルや
+  // 失敗は、そのターンがどう終わったかとして記録される。）
   const modTurnRef = useRef<ForegroundModTurn | null>(null);
   // Whether the quiet cancel `$.turn.abort` asked for ended anything.
+  // （`$.turn.abort` が要求した静かなキャンセルが、実際に何かを終了させたか。）
   const cancelForModRef = useRef<() => boolean>(() => false);
   const quietCancelRef = useRef(false);
   // A turn whose stream ends at once may never render as Responding.
+  // （ストリームが即座に終わるターンは、一度も Responding として描画されないことがある。
+  // 【補足】そのため Mod ターンの ID を state に持ち、描画状態の判定に使う。）
   const [modTurnId, setModTurnId] = useState<string>();
+  // 【補足】useStateAndRef は state と同じ値を ref にも保持する自作フック（./useStateAndRef.ts）。
+  // pendingHistoryItem は「まだ確定していない、ストリーミング中のモデル出力」1 件。
+  // 確定すると addItem で履歴に移る（Ink の <Static> 領域へ）。
   const [pendingHistoryItem, pendingHistoryItemRef, setPendingHistoryItem] =
     useStateAndRef<HistoryItemWithoutId | null>(null);
   // Mixed assistant output needs multiple live rows to preserve
   // text/image/reasoning ordering. Keep completed runs in the dynamic region until
   // the response reaches a normal commit boundary so a fresh retry or model
   // fallback can still discard the entire failed attempt.
+  // （テキスト/画像/推論が混在するアシスタント出力は、その順序を保つために複数の「動的な」行を必要とする。
+  // 完了した区間も、応答が通常のコミット境界に達するまでは動的領域に残しておく。そうすれば
+  // 新たなリトライやモデルのフォールバックが起きても、失敗した試行全体を破棄できる。）
   const [
     pendingAssistantItems,
     pendingAssistantItemsRef,
@@ -1294,6 +1651,9 @@ export const useLlmStream = (
   // Streamed model reasoning for the current turn. Rendered (height-limited)
   // after preceding assistant output, then stored as a collapsible
   // `gemini_thought` block when the next answer/tool/turn begins.
+  // （現ターンでストリーミング中のモデルの推論（reasoning）。先行するアシスタント出力の後に
+  // （高さ制限付きで）描画し、次の回答/ツール/ターンが始まった時点で折りたたみ可能な
+  // `gemini_thought` ブロックとして保存する。）
   const [pendingThoughtItem, pendingThoughtItemRef, setPendingThoughtItem] =
     useStateAndRef<HistoryItemWithoutId | null>(null);
   const thoughtStartTimeRef = useRef<number | null>(null);
@@ -1301,6 +1661,8 @@ export const useLlmStream = (
   const lastThoughtGroupIdRef = useRef(0);
   // Commit the streamed reasoning to history as a collapsible block (or drop
   // it). Called when the answer/tool/turn begins, or on cancel/error.
+  // （ストリーミングされた推論を折りたたみブロックとして履歴に確定する（または破棄する）。
+  // 回答/ツール/ターンの開始時、またはキャンセル/エラー時に呼ばれる。）
   const commitPendingThought = useCallback(
     (userMessageTimestamp: number, deferForInterleaving = false) => {
       const pendingThought = pendingThoughtItemRef.current;
@@ -1367,6 +1729,9 @@ export const useLlmStream = (
     pendingRetryCountdownItemRef,
     setPendingRetryCountdownItem,
   ] = useStateAndRef<HistoryItemWithoutId | null>(null);
+  // 【補足】pendingRetryErrorItem / pendingRetryCountdownItem: レート制限などでリトライ待ちの間に
+  // 表示する「エラー行」と「カウントダウン行」（startRetryCountdown が毎秒更新する）。
+  // clearPendingState: 確定前の表示項目をすべて消す（戻り値として AppContainer へ渡され、画面クリア系の処理から呼ばれる）。
   const clearPendingState = useCallback(() => {
     setWorkflowKeywordActive(false);
     setPendingAssistantItems([]);
@@ -1380,6 +1745,9 @@ export const useLlmStream = (
   const retryCountdownTimerRef = useRef<ReturnType<typeof setInterval> | null>(
     null,
   );
+  // 【補足】processedMemoryToolsRef: メモリ保存ツールの結果を処理済みとして記録する callId の集合
+  // （二重のメモリ再読込を防ぐ）。submitPromptOnCompleteRef: ツール完了時に送信すべきプロンプトの予約。
+  // refreshContextFilesOnWriteRef: コンテキストファイル（QWEN.md 等）への書き込み後に再読込するか。
   const processedMemoryToolsRef = useRef<Set<string>>(new Set());
   const submitPromptOnCompleteRef = useRef<(() => Promise<void>) | null>(null);
   const refreshContextFilesOnWriteRef = useRef(false);
@@ -1387,7 +1755,12 @@ export const useLlmStream = (
   // True when the current turn's model override came from an explicit inline
   // `/model <id> <prompt>`. Skill-tool overrides must not clobber a user's
   // explicit choice mid-turn, so this takes precedence until the next user turn.
+  // （現ターンのモデル上書きが明示的なインライン `/model <id> <prompt>` 由来なら true。スキルツールの
+  // 上書きがターン途中でユーザーの明示的な選択を潰してはならないので、次のユーザーターンまでこれが優先される。）
   const inlineModelOverrideActiveRef = useRef<boolean>(false);
+  // 【補足】ツール結果を受けて「ターン全体用のモデル」（例: 画像を扱えるビジョンモデル）へ切り替えてよいか。
+  // インライン上書き中は不可。【推測】末尾が '\0' の上書き値はターン全体用モデルの印で、別のモデルへの
+  // 再切替を防ぐために使われている。
   const canUseToolResultFullTurnModel = useCallback((model: string) => {
     const current = modelOverrideRef.current;
     return (
@@ -1398,12 +1771,20 @@ export const useLlmStream = (
   // Provider tool-call id → (name, args) fingerprint of calls admitted for
   // execution in the current submit; merged with the history-derived map for
   // duplicate provider-id replay detection.
+  // （現在の送信で実行が認められた呼び出しの「プロバイダーのツール呼び出し ID → (名前, 引数) の
+  // フィンガープリント」。履歴から導いたマップと合わせて、重複したプロバイダー ID のリプレイ検出に使う。）
   const handledToolCallFingerprintsRef = useRef<Map<string, string>>(new Map());
   // Scoped to a top-level submit and cleared below before a new user prompt.
   // Repeated duplicate provider ids within that submit are terminal/drop-only.
+  // （トップレベルの送信単位で有効で、新しいユーザープロンプトの前に後述の箇所でクリアされる。
+  // その送信内で重複 ID が繰り返された場合は終端扱い/破棄のみとする。）
   const duplicateProviderToolCallResponseIdsRef = useRef<Set<string>>(
     new Set(),
   );
+  // 【補足】以下はツール呼び出し ID をキーにした管理表:
+  //   interactionOwnersByToolCallIdRef  … テレメトリのインタラクションスパン（計測区間）の所有者
+  //   continuationOwnersByToolCallIdRef … ツール結果を返す次ラウンドの所有者（ToolContinuationOwner）
+  //   detachedToolContinuationAbortControllersRef … 前景ターンから切り離して続くツール処理の中断用
   const pendingSharedReplayIdsRef = useRef(new Set<string>());
   const pendingDuplicateToolResponsesRef = useRef<
     PendingDuplicateToolResponses[]
@@ -1419,14 +1800,19 @@ export const useLlmStream = (
   );
   // Batches that completed while a model stream was active, with the shared
   // batch's results when it ran them.
+  // （モデルストリームがアクティブな間に完了したバッチ。共有バッチが実行した場合はその結果も持つ。）
   const pendingCompletedToolBatchesRef = useRef<
     Array<{ tools: TrackedToolCall[]; shared?: SharedToolBatchResults }>
   >([]);
+  // 【補足】以下の *Ref は後方で定義される関数を前方から呼ぶための「関数ポインタ」的な ref。
+  // フック内の関数同士が相互に参照し合う（循環依存）ため、初期値はダミー関数にしておき、
+  // 実体の定義後に .current へ代入する。
   const sendToolResultRoundRef = useRef<
     (round: ToolResultRoundState) => Promise<void>
   >(async () => {});
   // On the shared loop the completion step returns the next round instead
   // of sending it.
+  // （共有ループでは、完了処理は次ラウンドを送信する代わりに返す。）
   const handleCompletedToolsRef = useRef<
     (
       completedTools: TrackedToolCall[],
@@ -1442,6 +1828,7 @@ export const useLlmStream = (
   >(async () => undefined);
   // The client the TUI holds now, for a shared batch that settles renders
   // after it started.
+  // （TUI が現在保持しているクライアント。開始から何レンダーも後に確定する共有バッチが最新値を読むため。）
   const llmClientRef = useRef(llmClient);
   useLayoutEffect(() => {
     llmClientRef.current = llmClient;
@@ -1462,8 +1849,11 @@ export const useLlmStream = (
   // --- Real-time token display ---
   // Accumulates output character count across the whole turn (not per API call).
   // Uses a ref to avoid re-renders on every text_delta.
+  // （--- リアルタイムのトークン表示 ---
+  // 出力文字数をターン全体で累積する（API 呼び出しごとではない）。text_delta のたびに再描画しないよう ref を使う。）
   const streamingResponseLengthRef = useRef(0);
   // Tracks whether we are receiving content (↓) or waiting for API (↑).
+  // （内容を受信中（↓）か、API の応答待ち（↑）かを追跡する。）
   const [isReceivingContent, setIsReceivingContent] = useState(false);
   const {
     startNewPrompt,
@@ -1479,12 +1869,21 @@ export const useLlmStream = (
   // collapse the transient double render of one batch by identity — callIds
   // are not an identity (ids are re-minted after core-history compaction and
   // providers can reuse wire ids across turns).
+  //
+  // 日本語
+  // tool_group の重複折りたたみ用のバッチ識別子（#9420）: バッチのスケジュール時に発行し、
+  // 動的に表示中の pending グループと、下の onComplete が確定する履歴項目の両方に刻む。これにより
+  // MainContent は 1 つのバッチが一時的に二重描画されるのを同一性で折りたためる — callId は同一性にならない
+  // （コア履歴の圧縮後に ID が振り直され、プロバイダーはターンをまたいで通信上の ID を再利用しうる）。
   const toolBatchIdByCallIdRef = useRef(new Map<string, string>());
   const toolBatchCounterRef = useRef(0);
   // Per-mount nonce: checkpoint JSON persists stamped history and /restore
   // loads it into a session whose counter restarts at 0 — without it, a
   // restored committed row would collide with a freshly minted batch and
   // the collapse would drop the wrong row.
+  // （マウントごとの nonce: チェックポイント JSON は刻印済みの履歴を永続化し、/restore はそれを
+  // カウンタが 0 から再開するセッションに読み込む — nonce がないと、復元された確定行が新規発行の
+  // バッチと衝突し、折りたたみが誤った行を消してしまう。）
   const toolBatchNonceRef = useRef(Math.random().toString(36).slice(2));
   const registerToolBatch = useCallback(
     (requests: ToolCallRequestInfo | ToolCallRequestInfo[]) => {
@@ -1503,12 +1902,17 @@ export const useLlmStream = (
     [],
   );
 
+  // 【補足】ツールスケジューラー（useReactToolScheduler.ts）の生成。戻り値は
+  // [現在のツール呼び出し一覧, スケジュール関数, 送信済みマーク関数] のタプル（配列の分割代入）。
+  // 引数: 完了時コールバック、設定、エディタ取得、エディタ終了時、フルターンモデル可否、Mod への観測通知。
   const [toolCalls, scheduleToolCalls, markToolsAsSubmitted] =
     useReactToolScheduler(
       // This onComplete is called when ALL scheduled tools for a given batch
       // are done.
       // Without the shared batch's results the completion step sends the
       // next round itself.
+      // （この onComplete は、あるバッチでスケジュールされたツールが「すべて」完了したときに呼ばれる。
+      // 共有バッチの結果を伴わない場合、完了処理は次ラウンドを自分で送信する。）
       async (completedToolCallsFromScheduler) => {
         await commitCompletedToolBatchRef.current(
           completedToolCallsFromScheduler,
@@ -1526,6 +1930,9 @@ export const useLlmStream = (
         ),
     );
 
+  // 【補足】実行中ツール群を表示用の tool_group へ変換したもの（useMemo で toolCalls 変化時のみ再計算）。
+  // 下の activeToolPtyId は実行中シェルコマンドの PTY（擬似端末）プロセス ID（AppContainer が端末リサイズ時の
+  // PTY サイズ変更やシェル入力の転送先判定に使う）。
   const pendingToolCallGroupDisplay = useMemo(() => {
     if (!toolCalls.length) return undefined;
     const group = mapTrackedToolCallsToDisplay(
@@ -1550,6 +1957,8 @@ export const useLlmStream = (
 
   const loopDetectedRef = useRef(false);
   // Type and reason of the stop behind loopDetectedRef, for its message.
+  // （loopDetectedRef の原因となった停止の種類と理由。メッセージ表示に使う。
+  // 【補足】ループ検出 = モデルが同じツール呼び出しや同じ出力を繰り返す状態を core 側が検知したもの。）
   const loopStopRef = useRef<LoopStop | undefined>(undefined);
 
   const stopRetryCountdownTimer = useCallback(() => {
@@ -1561,6 +1970,9 @@ export const useLlmStream = (
 
   /**
    * Clears the retry countdown timer and pending retry items.
+   *
+   * 日本語
+   * リトライのカウントダウンタイマーと、リトライ待ちの表示項目を消去する。
    */
   const clearRetryCountdown = useCallback(() => {
     stopRetryCountdownTimer();
@@ -1575,6 +1987,9 @@ export const useLlmStream = (
 
   // Holds the skipDelay callback from the current rate-limit RetryInfo.
   // Managed symmetrically: set in startRetryCountdown, cleared in clearRetryCountdown.
+  // （現在のレート制限 RetryInfo の skipDelay コールバックを保持する。対称的に管理する:
+  // startRetryCountdown で設定し、clearRetryCountdown で消去する。
+  // 【補足】skipDelay を呼ぶと待ち時間を飛ばして即座にリトライできる。）
   const skipRetryDelayRef = useRef<(() => void) | null>(null);
 
   const startRetryCountdown = useCallback(
@@ -1587,12 +2002,15 @@ export const useLlmStream = (
         message ?? t('Rate limit exceeded. Please wait and try again.');
 
       // Countdown line updates every second (dim/secondary color)
+      // （カウントダウン行は毎秒更新する（淡色/セカンダリ色）。
+      // 【補足】setInterval で 1 秒ごとに updateCountdown を呼び、残り 0 秒でタイマーを止める。）
       const updateCountdown = () => {
         const elapsedMs = Date.now() - startTime;
         const remainingMs = Math.max(0, delayMs - elapsedMs);
         const remainingSec = Math.ceil(remainingMs / 1000);
 
         // Update error item with hint containing countdown info (short format)
+        // （カウントダウン情報を含むヒント付きでエラー項目を更新する（短い形式）。）
         const hintText = `Retrying in ${remainingSec}s… (attempt ${attempt}/${maxRetries})`;
 
         setPendingRetryErrorItem({
@@ -1628,8 +2046,11 @@ export const useLlmStream = (
     ],
   );
 
+  // 【補足】useEffect が返す関数はクリーンアップ（アンマウント時に実行）。タイマーのリークを防ぐ。
   useEffect(() => () => stopRetryCountdownTimer(), [stopRetryCountdownTimer]);
 
+  // 【補足】onExec: シェルモード（! コマンド）の実行中、送信アクティビティを保持して「応答中」表示にし、
+  // 完了（done）を待って解放する。下の useShellCommandProcessor（./shellCommandProcessor.ts）に渡される。
   const onExec = useCallback(
     async (done: Promise<void>) => {
       const shellAbortController = abortControllerRef.current;
@@ -1667,6 +2088,8 @@ export const useLlmStream = (
     terminalHeight,
   );
 
+  // 【補足】シェルモードの PTY を優先し、なければツール（run_shell_command）の PTY を使う。
+  // PTY がなくなったらシェル入力へのフォーカスを解除する（下の useEffect）。
   const activePtyId = activeShellPtyId || activeToolPtyId;
 
   useEffect(() => {
@@ -1675,11 +2098,17 @@ export const useLlmStream = (
     }
   }, [activePtyId, setShellInputFocused]);
 
+  // 【補足】UI 全体の状態（StreamingState）を導出する。優先順位:
+  //   1. 承認待ちのツールがある、または実行中サブエージェントが確認待ち → WaitingForConfirmation
+  //   2. 応答中、または実行中/予定/検証中のツール、もしくは結果をまだ LLM に返していない完了ツールがある → Responding
+  //   3. それ以外 → Idle
+  // この値が Idle に戻ることが、キュー済みメッセージ・通知の送信開始など多くの useEffect のきっかけになる。
   const streamingState = useMemo(() => {
     if (toolCalls.some((tc) => tc.status === 'awaiting_approval')) {
       return StreamingState.WaitingForConfirmation;
     }
     // Check if any executing subagent task has a pending confirmation
+    // （実行中のサブエージェントタスクに保留中の確認があるかを調べる）
     if (
       toolCalls.some((tc) => {
         if (tc.status !== 'executing') return false;
@@ -1718,6 +2147,8 @@ export const useLlmStream = (
   useEffect(() => {
     if (streamingState === StreamingState.Idle) setWorkflowKeywordActive(false);
   }, [streamingState]);
+  // 【補足】ストリームが Idle になったら、前景の Mod ターンを終わり方（ending）付きで完了させる。
+  // 下の YOLO モード（全ツール自動承認）の useEffect は、Idle 到達時に会話終了テレメトリを記録する。
   const finishModTurn = useCallback(() => {
     const current = modTurnRef.current;
     modTurnRef.current = null;
@@ -1749,14 +2180,27 @@ export const useLlmStream = (
     }
   }, [streamingState, config, history]);
 
+  // 【補足】cancelOngoingRequest: 実行中のリクエスト（ターン）をキャンセルする。Esc / Ctrl+C で
+  // AppContainer.tsx から呼ばれる。実際にキャンセルしたら true、何もしなければ false を返す。
+  // 主な手順:
+  //   1. スロットリング中のストリームイベントを flush し、その後で pending 項目をスナップショット
+  //   2. キャンセル済みフラグを立て、送信の世代を進め、前景の AbortController を abort
+  //   3. テレメトリのインタラクションスパンを終了、/loop の待機中ウェイクアップと補助処理を中断
+  //   4. API キャンセルをログ記録し、途中までの出力を履歴に確定、"Request cancelled." を表示
+  //   5. onCancelSubmit（AppContainer 側）へスナップショットを渡す（プロンプトの自動復元判断用）
   const cancelOngoingRequest = useCallback((): boolean => {
     // Set for one call by `$.turn.abort`: the same cancel, without its
     // notice, the loop stop or the composer restore.
+    // （`$.turn.abort` が 1 回の呼び出し分だけ設定するフラグ: 同じキャンセルだが、通知表示・ループ停止・
+    // 入力欄への復元を行わない。）
     const quiet = quietCancelRef.current;
     quietCancelRef.current = false;
     // Keep the submission lease until the command's state change settles.
+    // （コマンドの状態変化が落ち着くまで送信リース（占有権）を保持する。）
     if (isCommandCancellationBlocked?.()) return false;
     setWorkflowKeywordActive(false);
+    // 【補足】既にキャンセル済みのターンで再度キャンセルされた場合（2 回目の Esc 等）は、
+    // 前景から切り離して続いていたツール処理も中断する。
     if (turnCancelledRef.current) {
       for (const controller of detachedToolContinuationAbortControllersRef.current) {
         controller.abort();
@@ -1766,6 +2210,8 @@ export const useLlmStream = (
     }
     // A Mod can end its turn before React renders the turn's admission:
     // the turn and the stream it opened already count.
+    // （Mod は、React がターンの受け入れを描画する前にターンを終わらせることがある: そのターンと
+    // それが開いたストリームはすでに有効なものとして数える。）
     const hasIdleSubmission =
       streamingState === StreamingState.Idle &&
       isSubmittingQueryRef.current &&
@@ -1781,6 +2227,8 @@ export const useLlmStream = (
     // The person stopped the session's work: the Mods' prompts still queued
     // do not start once it is idle, nor do those the stopped turn's hooks
     // submit. A Mod that ends a turn keeps them.
+    // （ユーザーがセッションの作業を止めた: キューに残っている Mod のプロンプトはアイドルになっても
+    // 開始しないし、止めたターンのフックが投入するプロンプトも同様。Mod 自身がターンを終える場合は残す。）
     if (!quiet) getInteractiveModSession(config)?.stopSubmittedPrompts();
     if (modTurnRef.current) {
       modTurnRef.current.ending = 'aborted';
@@ -1794,6 +2242,13 @@ export const useLlmStream = (
     // wrongly conclude the model produced nothing — and the subsequent
     // commitItem(pendingHistoryItemRef.current) below would commit content
     // that auto-restore then truncates away.
+    //
+    // 日本語
+    // スロットリングされたストリームのチャンクを「最初に」flush し、ターンごとの bufferedEvents に
+    // 溜まっているものをスナップショット前に `pendingHistoryItemRef.current` へ反映させる。flush 前に
+    // スナップショットすると、スロットリング間隔（STREAM_UPDATE_THROTTLE_MS）内に届いた content イベントを
+    // 取りこぼし、AppContainer の自動復元が「モデルは何も生成しなかった」と誤判断する — さらに下の
+    // commitItem(pendingHistoryItemRef.current) が確定した内容を、自動復元が切り捨ててしまう。
     for (const flushBufferedStreamEvents of flushBufferedStreamEventsRef.current) {
       flushBufferedStreamEvents();
     }
@@ -1802,6 +2257,9 @@ export const useLlmStream = (
     // in AppContainer) need to decide whether the model produced meaningful
     // in-flight content — reading the React-state copy at the consumer
     // would race with stream chunks that haven't re-rendered yet.
+    // （flush の「後」、かつ addItem / setPendingHistoryItem(null) が ref を変更する「前」にスナップショットする。
+    // `onCancelSubmit` の利用者（AppContainer の自動復元）は、モデルが意味のある途中出力を生成したかの判断に
+    // これを必要とする — 利用者側で React state のコピーを読むと、まだ再描画されていないチャンクと競合する。）
     const pendingItemAtCancel = pendingHistoryItemRef.current;
     turnCancelledRef.current = true;
     submissionLeaseGenerationRef.current += 1;
@@ -1835,11 +2293,15 @@ export const useLlmStream = (
     // wakeups so the loop doesn't resume after the cancelled tick. Only clears
     // session wakeups (never cron jobs); lazily-creating an empty scheduler
     // here is inert.
+    // （実行中のティックを中断すると、自己ペース型の /loop は終了する: 保留中のループのウェイクアップを
+    // 破棄し、キャンセルされたティックの後にループが再開しないようにする。消すのはセッションの
+    // ウェイクアップだけ（cron ジョブは消さない）。ここで空のスケジューラーが遅延生成されても無害。）
     const loopWakeupsCancelled = quiet
       ? 0
       : (config.getCronScheduler()?.cancelAllWakeups() ?? 0);
     // Cancel any in-flight auxiliary work so its Promise.then doesn't add
     // stale content after the user cancelled.
+    // （実行中の補助処理をキャンセルし、ユーザーのキャンセル後に Promise.then が古い内容を追加しないようにする。）
     for (const ac of auxiliaryAbortRefsRef.current) {
       ac.abort();
     }
@@ -1849,9 +2311,13 @@ export const useLlmStream = (
     // This is needed because cancellation during tool execution won't
     // flow through sendMessageStream where the inline reportCancelled()
     // lives — tools get cancelled and handleCompletedTools returns early.
+    // （アリーナモードなら、アリーナのステータス報告先にキャンセルを報告する。ツール実行中のキャンセルは、
+    // インラインの reportCancelled() がある sendMessageStream を通らない — ツールはキャンセルされ、
+    // handleCompletedTools は早期 return する — ため、ここで報告が必要。）
     config.getArenaAgentClient()?.reportCancelled();
 
     // Log API cancellation
+    // （API キャンセルをログ（テレメトリ）に記録する）
     const prompt_id = config.getSessionId() + '########' + getPromptCount();
     const cancellationEvent = new ApiCancelEvent(
       modelOverrideRef.current ?? config.getModel(),
@@ -1901,6 +2367,18 @@ export const useLlmStream = (
     // non-synthetic item here (e.g., a meaningful assistant block),
     // either move the auto-restore check to read functional setState
     // or revisit isSyntheticHistoryItem.
+    //
+    // 日本語
+    // 利用者のコールバックを try/finally で包み、AppContainer のキャンセルハンドラーが例外を投げても
+    // ストリームが `Responding` のまま取り残されない（UI がロックされ、Esc が効かず、ユーザーが再起動する
+    // 羽目になる）ようにする。状態のリセットは必ず実行される。
+    //
+    // 結合に関する注意: AppContainer の自動復元ガードが読む `historyRef.current` には、上で addItem により
+    // 追加したばかりの INFO/pending 項目はまだ含まれない（React は更新をバッチ処理する）。ガードの正しさは、
+    // ここで追加する項目が合成的なもの（info/error 等）であり続け、「末尾が合成項目のみか」の判定がそれらの
+    // 有無にかかわらず同じ答えを返すことに依存している。ここで非合成の項目（例: 意味のあるアシスタント
+    // ブロック）を追加する場合は、自動復元の判定を関数形式の setState で読むよう移すか、
+    // isSyntheticHistoryItem を見直すこと。
     try {
       if (!quiet)
         onCancelSubmit({
@@ -1932,16 +2410,25 @@ export const useLlmStream = (
     setSubmissionInFlight,
   ]);
   // `$.turn.abort` arrives from the Mod worker, outside any render.
+  // （`$.turn.abort` は Mod のワーカーから、レンダーの外で届く。
+  // 【補足】そのため最新の cancelOngoingRequest を呼ぶ関数を ref に置いておく。）
   useLayoutEffect(() => {
     cancelForModRef.current = () => {
       // A turn already cancelled is not the Mod's to end; a second cancel
       // would also abort the detached work the first one spared.
+      // （すでにキャンセル済みのターンは Mod が終わらせるものではない。2 回目のキャンセルは、
+      // 1 回目が残しておいた切り離し済みの処理まで中断してしまう。）
       if (turnCancelledRef.current) return false;
       quietCancelRef.current = true;
       return cancelOngoingRequest();
     };
   }, [cancelOngoingRequest]);
 
+  // 【補足】applyVisionBridgeIfNeeded: 送信内容に画像が含まれ、現在のモデルが画像を扱えない場合の
+  // 「ビジョンブリッジ」処理。2 通りある:
+  //   (a) エージェント動作可能なビジョンモデルが設定されていれば、このターン全体をそのモデルへ切り替える
+  //   (b) そうでなければ runVisionBridge で画像をテキスト説明に変換して送る
+  // 戻り値 shouldProceed が false なら送信を中止する（中断時など）。
   const applyVisionBridgeIfNeeded = useCallback(
     async (
       parts: PartListUnion | null,
@@ -1998,6 +2485,8 @@ export const useLlmStream = (
       );
       // Surface one notice: egress + transcript on success, reason on failure,
       // and egress disclosure after cancellation if data was already sent.
+      // （通知を 1 つ表示する: 成功時は外部送信（egress）の事実と書き起こし、失敗時は理由、
+      // キャンセル後でもデータがすでに送られていれば外部送信の開示。）
       if (bridgeResult.status !== 'skipped' || bridgeResult.egressOccurred) {
         addItem(
           {
@@ -2019,6 +2508,8 @@ export const useLlmStream = (
       // The bridge produced no usable replacement. Never forward images to a
       // text-only model (it can't read them): drop them and proceed on the
       // remaining text, or stop if nothing is left.
+      // （ブリッジが使える置き換えを生成しなかった。テキスト専用モデルに画像を渡すことは決してしない
+      // （読めないため）: 画像を落として残りのテキストで進めるか、何も残らなければ中止する。）
       const textOnly = splitImageParts(parts).nonImageParts;
       return textOnly.length > 0
         ? { parts: textOnly, shouldProceed: true }
@@ -2027,6 +2518,13 @@ export const useLlmStream = (
     [addItem, config],
   );
 
+  // 【補足】prepareQueryForLlm: ユーザー入力などを LLM へ送れる形に前処理する。submitQuery から呼ばれる。
+  // 入力の種類で分岐する:
+  //   - 通知（Notification）/ チームメイト（Teammate）/ Mod のプロンプト → 前処理せずそのまま送る
+  //   - ユーザー入力 → Mod の prompt.submit フック（書き換え/破棄）→ Logger 記録 → スラッシュコマンド処理
+  //     → シェルモード → @ コマンド（ファイル参照の展開）→ 通常プロンプトとして履歴に追加
+  // 戻り値: queryToSend（送る内容。null なら送らない）、shouldProceed（LLM 送信を続けるか）、
+  // scheduledClientTool（スラッシュコマンドがツール実行を要求した場合）、promptSubmitted（Mod フックの結果）。
   const prepareQueryForLlm = useCallback(
     async (
       query: PartListUnion,
@@ -2050,7 +2548,7 @@ export const useLlmStream = (
         request: ToolCallRequestInfo;
         restoreResponseBinding?: RestoreToolResponseBinding;
       };
-      /** What the Mods' `prompt.submit` hooks let in, when they heard it. */
+      /** What the Mods' `prompt.submit` hooks let in, when they heard it. （Mod の `prompt.submit` フックがプロンプトを受け取ったときに通したもの。） */
       promptSubmitted?: PromptSubmitted;
     }> => {
       if (turnCancelledRef.current && !preserveTurnOwnership) {
@@ -2064,6 +2562,9 @@ export const useLlmStream = (
       // this — paths that don't add a USER history item (Cron /
       // Notification / slash submit_prompt) leave it null so cancel
       // never wrongly targets an older user item.
+      // （ターン開始時にリセットする。これに代入するのは下の「ユーザーが入力したテキスト」経路だけ —
+      // USER 履歴項目を追加しない経路（Cron / 通知 / スラッシュの submit_prompt）では null のままにし、
+      // キャンセルが古いユーザー項目を誤って対象にしないようにする。）
       if (!preserveTurnOwnership) {
         lastTurnUserItemRef.current = null;
       }
@@ -2079,6 +2580,9 @@ export const useLlmStream = (
         // added the display item to history. Just pass the model text
         // through to the API. Cron prompts still go through the normal
         // slash/@-command/shell preprocessing path below.
+        // （通知メッセージ（例: バックグラウンドエージェントの完了）は、通知の取り出しループで前処理済みで、
+        // 表示項目もすでに履歴に追加されている。モデル用テキストをそのまま API に渡すだけ。
+        // Cron のプロンプトは引き続き下の通常のスラッシュ/@ コマンド/シェルの前処理経路を通る。）
         if (submitType === SendMessageType.Notification) {
           onDebugMessage(
             `Received notification (${trimmedQuery.length} chars)`,
@@ -2089,6 +2593,8 @@ export const useLlmStream = (
         // A Mod's own prompt already passed the Mods' `prompt.submit` hooks,
         // and the person did not type it: it is not recalled, reads no `@`
         // reference and runs no command, and its row names the Mod.
+        // （Mod 自身のプロンプトは既に Mod の `prompt.submit` フックを通過済みで、ユーザーが入力したものでもない:
+        // 入力履歴の呼び出し対象にならず、`@` 参照も読まず、コマンドも実行しない。表示行には Mod 名を出す。）
         if (modPrompt) {
           addItem(
             {
@@ -2107,6 +2613,11 @@ export const useLlmStream = (
         // command, and a leading `/` or an `@path` would be
         // reinterpreted against the leader's session. Pass the
         // envelope straight through to the model, like Notification.
+        // （チームメイトのエンベロープはモデルが書いたテキストで、チームメイトの取り出し処理によって
+        // `● …` 通知として描画済み。下のスラッシュ/シェル/@ 前処理に入れてはならない: `!` シェルモードが
+        // 有効だとチームメイトの報告がシェルコマンドとして「実行」されてしまい、先頭の `/` や `@path` が
+        // リーダーのセッションに対して解釈し直されてしまう。通知と同様にエンベロープをそのままモデルへ渡す。
+        // 【補足】プロンプトインジェクション的な事故を防ぐセキュリティ上の分岐。）
         if (submitType === SendMessageType.Teammate) {
           onDebugMessage(
             `Received teammate message (${trimmedQuery.length} chars)`,
@@ -2116,6 +2627,7 @@ export const useLlmStream = (
 
         onDebugMessage(`Received user query (${trimmedQuery.length} chars)`);
         // Handle UI-only commands first
+        // （UI 専用コマンドを先に処理する）
         const isSlash = isSlashCommand(trimmedQuery);
         // One-shot notices the TUI folded into this prompt stay on the model
         // side only: the recall log, the transcript row and the cancel-restore
@@ -2124,6 +2636,11 @@ export const useLlmStream = (
         // is the fallback for producers outside this process; slash commands
         // keep their own text. Logged before the slash and shell arms can
         // return, so handled commands stay recallable.
+        // （TUI がこのプロンプトに織り込んだ一度きりの通知はモデル側だけに留める: 入力履歴ログ、会話の表示行、
+        // キャンセル時の復元バッファは入力欄側の表現を使う（#11553）。逆方向の解析では、注入された
+        // エンベロープとユーザーが入力したものを区別できないため。除去（strip）はこのプロセス外の生成元向けの
+        // フォールバックで、スラッシュコマンドは自身のテキストを保つ。スラッシュやシェルの分岐が return する前に
+        // ログに記録するので、処理済みコマンドも呼び出し可能なまま残る。）
         let userText =
           displayText ??
           submittedPrompt ??
@@ -2133,6 +2650,8 @@ export const useLlmStream = (
           : userText;
         // The Mods hear a prompt the person typed before anything reads it:
         // the recall log, the transcript row, `@` references and the send.
+        // （Mod は、ユーザーが入力したプロンプトを、他の何か — 入力履歴ログ、表示行、`@` 参照、送信 — が
+        // 読む前に受け取る。【補足】対象は通常のユーザー入力のみで、スラッシュコマンドとシェルモードは除く。）
         const mods =
           submitType === SendMessageType.UserQuery &&
           !isSlash &&
@@ -2150,6 +2669,8 @@ export const useLlmStream = (
           }
           // A dropped prompt is neither shown nor recalled, since it may hold
           // what the hook kept out; the composer gets it back to edit.
+          // （破棄されたプロンプトは、フックが締め出した内容を含んでいる可能性があるため、表示も履歴登録もしない。
+          // 編集できるよう入力欄に戻す。【補足】`'drop' in submitted` はプロパティ有無による型の絞り込み。）
           if ('drop' in submitted) {
             addItem(
               { type: MessageType.ERROR, text: submitted.drop },
@@ -2168,6 +2689,8 @@ export const useLlmStream = (
             // The typed text as the composer sent it: pastes framed. What the
             // composer put ahead of it, attachment references and model-only
             // notices, stays ahead of the rewrite.
+            // （入力欄が送ったままの入力テキスト: 貼り付け部分は枠付き。入力欄がその前に付けたもの
+            // （添付参照やモデル専用の通知）は、書き換え後のテキストの前に残す。）
             const typed = (
               pasteExpansions?.size
                 ? framePasteExpansion(userText, pasteExpansions)
@@ -2184,6 +2707,8 @@ export const useLlmStream = (
               : '';
             // Each paste comes back whole to be collapsed and framed again,
             // or the rewrite is refused rather than sent unframed.
+            // （各貼り付けは丸ごと戻ってきて再び折りたたみ・枠付けされる。そうできなければ、枠なしで送るのではなく
+            // 書き換えを拒否する。）
             const collapsed = collapseRewrite(
               userText,
               rewritten,
@@ -2210,6 +2735,8 @@ export const useLlmStream = (
             promptSubmitted.rewritten = { text: rewritten, display: userText };
           }
         }
+        // 【補足】入力履歴（上矢印キーで呼び出せるログ）へ記録し、その後スラッシュコマンドなら
+        // slashCommandProcessor.ts の handleSlashCommand で処理する。結果の type で分岐する。
         await logger?.logMessage(MessageSenderType.USER, recallText);
         if (abortSignal.aborted) {
           return { queryToSend: null, shouldProceed: false };
@@ -2243,6 +2770,9 @@ export const useLlmStream = (
                 // commands scheduling a tool are the in-process `client`
                 // channel — subject to the same media-policy modelAccess
                 // gate as model calls, never to fixed-policy semantics.
+                // （クライアント直接の出自（omni ポリシー設計）: ツールをスケジュールするスラッシュコマンドは
+                // プロセス内の `client` チャネル — モデル呼び出しと同じメディアポリシーの modelAccess ゲートの
+                // 対象であり、固定ポリシーの意味論は決して適用しない。）
                 executionOrigin: { kind: 'client' },
               };
               return {
@@ -2274,6 +2804,14 @@ export const useLlmStream = (
               // here rather than trust the producer: any slash command can set
               // `modelOverride`, so the consumer enforces that it names a model
               // on the active provider before redirecting API calls to it.
+              //
+              // 日本語
+              // ターン単位のモデル上書き（例: インライン `/model <id> <prompt>`）。上の「新しいユーザーターン」の
+              // リセットの後、ストリーム送信の前に実行されるので、このターンに適用される — そして ToolResult/Retry では
+              // リセットがスキップされるため、ツールループの間も持続し、次のユーザーターンで解除される。
+              // 生成元を信用せずここでプロバイダーの同一性を再検証する: どのスラッシュコマンドでも `modelOverride` を
+              // 設定できるので、API 呼び出しをそこへ向ける前に、アクティブなプロバイダー上のモデルを指していることを
+              // 消費側で強制する。
               if (slashCommandResult.modelOverride) {
                 if (
                   isInlineModelOverrideAllowed(
@@ -2313,6 +2851,8 @@ export const useLlmStream = (
               return { queryToSend: null, shouldProceed: false };
             }
             default: {
+              // 【補足】網羅性チェック（exhaustiveness check）: 全ケースを処理していれば slashCommandResult は
+              // never 型になる。新しい type が追加されて処理漏れがあるとここでコンパイルエラーになる。
               const unreachable: never = slashCommandResult;
               throw new Error(
                 `Unhandled slash command result type: ${unreachable}`,
@@ -2325,6 +2865,9 @@ export const useLlmStream = (
         // user submitted it; the live flag may have flipped while the
         // entry waited in the queue (#11626). Other producers record no
         // intent and route on the live flag, as before.
+        // （キューに入った送信は、ユーザーが送信した時点のシェル意図を保持している。キューで待っている間に
+        // 現在のフラグが切り替わっている可能性があるため（#11626）。意図を記録しない他の生成元は、
+        // 従来どおり現在のフラグで振り分ける。）
         const routeToShell = shellModeIntent ?? shellModeActive;
         if (routeToShell && handleShellCommand(trimmedQuery, abortSignal)) {
           return { queryToSend: null, shouldProceed: false };
@@ -2337,6 +2880,9 @@ export const useLlmStream = (
         // avoid a duplicate `> …` line. Preprocessing (@/slash/shell)
         // still runs for Cron. (Teammate envelopes returned earlier
         // and never reach this point.)
+        // （Cron のプロンプトはキューの取り出し処理によって `● …` 通知として描画済みなので、`> …` 行が
+        // 重複しないようユーザーメッセージの履歴項目を省く。前処理（@/スラッシュ/シェル）は Cron でも実行する。
+        // （チームメイトのエンベロープはもっと前で return しており、ここには来ない。））
         if (submitType !== SendMessageType.Cron) {
           const insertedId = addItem(
             {
@@ -2346,6 +2892,8 @@ export const useLlmStream = (
               promptId: prompt_id,
               // The envelope masked a leading `?` from the lexical fallback in
               // isRealUserTurn; an un-noticed prompt keeps that fallback.
+              // （エンベロープは isRealUserTurn の字句的フォールバックから先頭の `?` を隠していた。
+              // 通知を含まないプロンプトはそのフォールバックを維持する。）
               ...(userText === trimmedQuery ? {} : { sentToModel: true }),
             } as HistoryItemWithoutId,
             userMessageTimestamp,
@@ -2355,6 +2903,10 @@ export const useLlmStream = (
           // skipped insertion (consecutive-duplicate user); the older
           // matching USER in history carries a DIFFERENT id, so the
           // mismatch makes auto-restore bail correctly in that case.
+          // （キャンセルハンドラーがテキストだけでなく同一性も確認できるよう、id とテキストを記録する。
+          // `addItem` は挿入を省いた場合（連続重複ユーザー）でも新しい id を返す。履歴中の一致する古い USER は
+          // 「別の」id を持つので、その場合は不一致により自動復元が正しく中止される。）
+          // 【補足】`...(cond ? {} : { x })` は条件付きでプロパティを追加するスプレッド構文のイディオム。
           if (!preserveTurnOwnership) {
             lastTurnUserItemRef.current = {
               id: insertedId,
@@ -2365,6 +2917,7 @@ export const useLlmStream = (
               ...(hasUnknownInput ? { hasUnknownInput } : {}),
               // What the model actually read, so a cancel + resubmit does not
               // drop the one-shot notice this turn consumed.
+              // （モデルが実際に読んだもの。キャンセルして再送しても、このターンが消費した一度きりの通知を落とさない。）
               ...(userText === trimmedQuery ? {} : { modelText: trimmedQuery }),
             };
           }
@@ -2379,10 +2932,22 @@ export const useLlmStream = (
           // delivers its postMessage), guaranteeing React renders first
           // without the ~1ms timer overhead of setTimeout(0).
           // Only needed for non-Cron submissions since Cron skips addItem().
+          //
+          // 日本語
+          // マクロタスク経由で処理を譲り、@ コマンド処理と API 呼び出しへ進む前に Ink/React がユーザー
+          // メッセージの描画を反映できるようにする。React 19.2.4（Ink 7.0.3）は MessageChannel.postMessage
+          // （マクロタスク）で描画をスケジュールするため、マイクロタスクでの譲渡（await Promise.resolve()）では
+          // React に描画の機会が与えられない — 継続処理が先に走ってしまう。setImmediate は I/O イベントの後の
+          // check フェーズ（MessageChannel が postMessage を配送する所）で発火するので、setTimeout(0) の
+          // 約 1ms のタイマーオーバーヘッドなしに React が先に描画することを保証する。
+          // Cron は addItem() を省くので、Cron 以外の送信でだけ必要。
+          // 【補足】Node.js のイベントループ: マイクロタスク（Promise）→ timers → poll(I/O) → check(setImmediate) の順。
           await new Promise((r) => setImmediate(r));
         }
 
         // Handle @-commands (which might involve tool calls)
+        // （@ コマンドを処理する（ツール呼び出しを伴うことがある）。
+        // 【補足】@path 形式のファイル参照を atCommandProcessor.ts の handleAtCommand で読み込み、内容を展開する。）
         if (isAtCommand(trimmedQuery)) {
           const atCommandResult = await handleAtCommand({
             query: trimmedQuery,
@@ -2410,6 +2975,7 @@ export const useLlmStream = (
         localQueryToSendToLlm = bridgeResult.parts;
       } else {
         // It's a function response (PartListUnion that isn't a string)
+        // （関数応答（文字列ではない PartListUnion）の場合。【補足】ツール結果を LLM に返すラウンドなど。）
         localQueryToSendToLlm = query;
       }
 
@@ -2439,7 +3005,13 @@ export const useLlmStream = (
   );
 
   // --- Stream Event Handlers ---
+  // （--- ストリームイベントのハンドラー群 ---
+  // 【補足】processLlmStreamEvents が LLM から受け取るイベントの種類ごとに、以下の handleXxxEvent を呼ぶ。）
 
+  // 【補足】handleContentEvent: モデルのテキスト出力（content イベント）を処理する。
+  // 受け取ったチャンクをバッファに連結し、pending 項目（ストリーミング中の表示）を更新する。
+  // 長くなりすぎたら安全な位置で分割して前半を履歴（<Static>）へ確定し、描画コストとちらつきを抑える。
+  // 戻り値は更新後のバッファ（呼び出し側が次のチャンクで再び渡す）。
   const handleContentEvent = useCallback(
     (
       eventValue: ContentEvent['value'],
@@ -2449,16 +3021,24 @@ export const useLlmStream = (
     ): string => {
       if (turnCancelledRef.current) {
         // Prevents additional output after a user initiated cancel.
+        // （ユーザーによるキャンセル後に追加の出力が出ないようにする。）
         return '';
       }
       // Track output chars for real-time token estimation & mark as receiving.
+      // （リアルタイムのトークン推定のため出力文字数を数え、受信中としてマークする。）
       streamingResponseLengthRef.current += eventValue.length;
       setIsReceivingContent(true);
       // Pin "this turn produced meaningful content" so the cancel
       // handler's snapshot reflects content events even when they land
       // during the pre-cancel flush (their addItem hasn't re-rendered
       // React history by the time AppContainer's guard runs).
+      // （「このターンは意味のある内容を生成した」を固定し、キャンセル前の flush 中に届いた content イベントも
+      // キャンセルハンドラーのスナップショットに反映されるようにする（AppContainer のガードが走る時点では、
+      // それらの addItem はまだ React の履歴に再描画されていない）。）
       turnSawContentEventRef.current = true;
+      // 【補足】直前の pending 項目が画像付きならそれを確定待ち列へ移し、テキスト用の新しい pending 項目を始める。
+      // pending 項目がモデル出力でなければ（ツール表示など）それを確定し、新しい 'gemini' 項目を開始する。
+      // startAsContinuation が true なら同一応答の続きとして 'gemini_content' で始める。
       let newLlmMessageBuffer = currentLlmMessageBuffer + eventValue;
       const pendingItem = pendingHistoryItemRef.current;
       if (
@@ -2493,6 +3073,7 @@ export const useLlmStream = (
       }
       // Split large messages for better rendering performance. Ideally,
       // we should maximize the amount of output sent to <Static />.
+      // （描画性能のため大きなメッセージを分割する。理想的には <Static /> へ送る出力量を最大化したい。）
       let nextPendingType: 'gemini' | 'gemini_content' =
         pendingHistoryItemRef.current?.type === 'gemini_content'
           ? 'gemini_content'
@@ -2521,6 +3102,14 @@ export const useLlmStream = (
         // broken up so that there are more "statically" rendered.
         // Repair fences when the split lands inside a code block so the tail
         // does not render as prose (see splitFencedMarkdown).
+        //
+        // 日本語
+        // この LLM メッセージを分割する必要があることを示す。分割は主に性能上の配慮。App.tsx のルートには
+        // 内容を静的または動的に描画する <Static> コンポーネントがある。最後のメッセージ以外はすべて静的として
+        // 扱い、ストリーミング中に履歴全体を毎秒何度も再描画するのを防ぐ。この変更以前は端末が激しくちらついていた。
+        // これにより大きなメッセージが分割され、「静的に」描画される部分が増える。
+        // 分割位置がコードブロック内に来た場合はフェンスを修復し、後半が地の文として描画されないようにする
+        // （splitFencedMarkdown を参照）。
         const { before: beforeText, after: afterText } = splitFencedMarkdown(
           newLlmMessageBuffer,
           safeSplitPoint,
@@ -2553,12 +3142,28 @@ export const useLlmStream = (
       //  - Conservative fallback when the content-area height is not yet known
       //    (ref is 0 before the first render populates it): derive from
       //    terminalHeight so a short terminal does not use an over-large budget.
+      //
+      // 日本語
+      // 描画高さを考慮した段階的コミット。pending（動的）項目の「推定」描画高さが表示領域の予算に収まるよう、
+      // まとまった単位で <Static> へ確定する。MarkdownDisplay の安全網スライス（fitPendingSlice — 表はブロック
+      // 単位で数え、幅広/CJK の行は折り返して数える）と「同じ」計算方法を使うので両者の判断が一致し、
+      // 切り詰めがコミット周期に合わせて発動したりちらついたりしない。
+      //
+      //  - `if` ではなく `while`: 1 回のスロットル更新で多くの行が追加されうるので、残りが収まるまで確定し続ける。
+      //  - 空行によるブロック境界で「のみ」確定する。表/リスト/コードブロックがヘッダーのない続き（生の "| ... |"
+      //    テキストとして描画されてしまう）に切られないようにするため。まだストリーミング中の表（末尾の空行が
+      //    まだない）は pending のまま — 表示上は MarkdownDisplay の制限で抑えられる — 完成してから丸ごと確定する。
+      //  - `findLastSafeSplitPoint`: コードフェンス内でも決して切らない。
+      //  - コンテンツ領域の高さがまだ分からない場合（最初の描画で設定されるまで ref は 0）の控えめな
+      //    フォールバック: terminalHeight から導き、低い端末が大きすぎる予算を使わないようにする。
       const viewportRows =
         (availableTerminalHeightRef?.current ?? 0) > 0
           ? availableTerminalHeightRef!.current
           : Math.max(4, terminalHeight - STREAM_PENDING_COMPOSER_RESERVE_ROWS);
       // Read width from the same live ref as the height so a mid-stream resize
       // is handled consistently; fall back to the render-time width.
+      // （高さと同じ現在値の ref から幅を読み、ストリーム途中のリサイズでも一貫させる。なければ描画時の幅を使う。
+      // 【補足】`!`（非 null アサーション）は「ここでは null/undefined でない」とコンパイラに伝える記法。）
       const commitWidth =
         (terminalWidthRef?.current ?? 0) > 0
           ? terminalWidthRef!.current
@@ -2588,6 +3193,15 @@ export const useLlmStream = (
         // so nothing ever commits until the stream finalizes and dumps it all at
         // once. Committing an over-tall completed block to <Static> is fine; only
         // the live pending frame must stay within the viewport.
+        //
+        // 日本語
+        // 保持する先頭部分（kept prefix）以前の最後の空行まで戻る — ブロックを孤立させずに確定チャンクを
+        // 終えられる唯一の場所。keptLines - 1 ではなく keptLines「から」探し始める: 1 つのブロックが予算より
+        // 高い場合、fitPendingSlice はブロック全体を計上し、kept = そのブロック末尾の空行を返すので、境界は
+        // ちょうど keptLines にある。keptLines - 1 から探すとそれを見逃し、それより前の空行も見つからず
+        // （ブロック内にはなく、直前の空行は確定済み）、処理が停滞する — 以降のブロックはすべて keptLines の
+        // 先に追加され、ストリーム終了時に一気に吐き出されるまで何も確定しない。高すぎる完成済みブロックを
+        // <Static> に確定するのは問題ない。表示領域内に収める必要があるのは動的な pending フレームだけ。
         let boundaryLine = -1;
         for (let k = Math.min(keptLines, bufferLines.length - 1); k >= 0; k--) {
           if (bufferLines[k]!.trim() === '') {
@@ -2606,6 +3220,14 @@ export const useLlmStream = (
           // gutter), so commit the budget-fit prefix and keep streaming. Restrict
           // this to code blocks: other tall blocks (tables/lists) must stay whole
           // and are still kept pending.
+          //
+          // 日本語
+          // 保持する先頭部分以前に空行の境界がない。表示領域より高いコードブロックはブロック途中に空行を
+          // 持たないので、ブロック全体が pending のまま — 先頭部分で固まったまま — 閉じたときに初めて
+          // スクロールバックへ入る（100 行のコードブロックで見られた「停滞してから一気に出る」現象）。
+          // フェンス内での強制分割は今は安全なので（splitFencedMarkdown がフェンスを閉じて開き直し、余白も
+          // 継続する）、予算に収まる先頭部分を確定してストリーミングを続ける。これはコードブロックに限る:
+          // 他の高いブロック（表/リスト）は丸ごと保たねばならず、引き続き pending のままにする。
           const capIndex = charIndexAfterLine(newLlmMessageBuffer, keptLines);
           const fenceInfo =
             capIndex > 0

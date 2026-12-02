@@ -4,6 +4,11 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: ユーザーが設定したアップロードコマンド（例: aws s3 cp …）を
+// 子プロセスとして実行してアーティファクトを公開する「host」バックエンド（ArtifactPublisher 実装）。
+// 設定値は settings の artifact.host.*（ArtifactHostConfig）。create-publisher.ts から生成される。
+// セキュリティ上の要点: コマンド文字列は自前でトークン分割し、シェルを介さない execFile で実行するため、
+// {file}/{key} に埋め込まれる値がシェルのメタ文字としてコマンド注入（command injection）に使われない。
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { promises as fs } from 'node:fs';
@@ -16,15 +21,19 @@ import type {
   PublishedArtifact,
 } from './publisher.js';
 
+// 【補足】コールバック形式の execFile を Promise を返す関数に変換（promisify）して await 可能にする。
 const execFileAsync = promisify(execFile);
 
-/** Runs the upload command. Injectable so tests don't spawn processes. */
+/** Runs the upload command. Injectable so tests don't spawn processes. （アップロードコマンドを実行する。テストで実プロセスを起動しないよう差し替え可能） */
 export type RunCommand = (
   command: string,
   args: string[],
   signal?: AbortSignal,
 ) => Promise<void>;
 
+// 【補足】既定の実行関数。signal が中断されると子プロセスは kill される。
+// maxBuffer は標準出力/標準エラーの蓄積上限（10 MiB）で、超えるとエラーになる。
+// 終了コードが 0 以外なら execFile が reject するので、アップロード失敗は例外として上に伝わる。
 const defaultRunCommand: RunCommand = async (command, args, signal) => {
   await execFileAsync(command, args, { signal, maxBuffer: 10 * 1024 * 1024 });
 };
@@ -33,6 +42,16 @@ const defaultRunCommand: RunCommand = async (command, args, signal) => {
  * Splits a command string into argv, honoring single/double quotes. The result
  * is executed with `execFile` (no shell), so placeholder values cannot inject
  * extra commands. Throws on an unterminated quote.
+ *
+ * 日本語
+ * コマンド文字列を、シングル/ダブルクォートを考慮して argv（引数配列）に分割する。結果は
+ * `execFile`（シェルなし）で実行されるので、プレースホルダーの値が追加のコマンドを注入することはない。
+ * 閉じられていないクォートがあれば例外を投げる。
+ *
+ * 【補足】簡易的な字句解析器: クォート内の空白は区切りにならず、クォート文字自体は取り除かれる。
+ * `started` フラグにより '' や "" のような空引数も 1 トークンとして保持される。
+ * バックスラッシュによるエスケープには対応していない。
+ * 例: `aws s3 cp {file} "s3://b/{key}"` → ['aws','s3','cp','{file}','s3://b/{key}']
  */
 export function tokenizeCommand(command: string): string[] {
   const tokens: string[] = [];
@@ -67,6 +86,8 @@ export function tokenizeCommand(command: string): string[] {
   return tokens;
 }
 
+// 【補足】トークン中の {file} と {key} をすべて置換する（split/join は全置換のイディオム）。
+// トークン分割の「後」に置換するので、値に空白が含まれても 1 引数のまま保たれる。
 function substitute(token: string, file: string, key: string): string {
   return token.split('{file}').join(file).split('{key}').join(key);
 }
@@ -75,6 +96,8 @@ function substituteKey(token: string, key: string): string {
   return token.split('{key}').join(key);
 }
 
+// 【補足】キー接頭辞を正規化・検証する。未指定なら 'artifacts'、前後の '/' を除去し、
+// URL 上で特別な意味を持つ #, ?, % や空白を含む場合は拒否する（返す URL と実際の保存先がずれるのを防ぐ）。
 function normalizeKeyPrefix(raw: string | undefined): string {
   const prefix = (raw || 'artifacts').replace(/^\/+|\/+$/g, '');
   if (!prefix) {
@@ -95,6 +118,11 @@ function normalizeKeyPrefix(raw: string | undefined): string {
  * shareable URL. The remote key is `{prefix}/{id}/index.html` (id = source path
  * hash), so it is deterministic — re-publishing overwrites the same key and the
  * URL stays stable.
+ *
+ * 日本語
+ * 方式 C: ユーザー設定のコマンドでアーティファクトをアップロードし、共有用 URL を返す。
+ * リモートキーは `{prefix}/{id}/index.html`（id は元ファイルパスのハッシュ）で決定的なので、
+ * 再公開すると同じキーが上書きされ、URL も変わらない。
  */
 export class HostPublisher implements ArtifactPublisher {
   readonly kind = 'host';
@@ -104,6 +132,13 @@ export class HostPublisher implements ArtifactPublisher {
     private readonly run: RunCommand = defaultRunCommand,
   ) {}
 
+  // 【補足】処理手順:
+  //   1. uploadCommand / urlTemplate の存在とプレースホルダー（{file}, {key}）を検証
+  //      （どれかが欠けると「アップロード先」と「返す URL」が一致しなくなるため、早期にエラー）
+  //   2. 一時ディレクトリ（mkdtemp）に index.html を書き出す
+  //   3. コマンドをトークン分割 → プレースホルダー置換 → execFile で実行
+  //   4. finally で一時ディレクトリを必ず削除（失敗・中断時も）
+  //   5. urlTemplate の {key} を置換した URL を返す（filePath は返さない）
   async publish(
     input: PublishArtifactInput,
     signal?: AbortSignal,

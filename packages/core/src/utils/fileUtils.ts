@@ -2445,6 +2445,13 @@ export async function processSingleFileContent(
           // and trip the same request-validation 400 that aborts the session
           // (#9291). Validate decodability before forwarding; when sharp is
           // unavailable, keep the legacy forward-verbatim behaviour.
+          //
+          // 日本語
+          // GIF は概要描画器を通らないので、まだ誰もバイト列を検証していない: 破損した、またはラベルの誤った .gif が
+          // プロバイダーに届くと、セッションを中断させる同じリクエスト検証の 400 を引き起こす（#9291）。
+          // 転送前にデコード可能かを検証する。sharp（画像処理のネイティブライブラリ）が使えない場合は、
+          // 従来の「そのまま転送」の挙動を維持する。
+          // 【補足】`await import('sharp').catch(() => undefined)` は任意依存の動的読み込み。未インストールでも例外にしない。
           const sharpModule = await import('sharp').catch(() => undefined);
           if (sharpModule) {
             try {
@@ -2717,6 +2724,10 @@ export async function processSingleFileContent(
           // Render unavailable/failed — fall through to the text-based
           // guidance / error below so the user still gets an actionable
           // message (e.g. install poppler-utils).
+          //
+          // 日本語
+          // 描画が使えない/失敗した — 下のテキストベースの案内 / エラーへ進み、ユーザーが対処可能なメッセージ
+          // （例: poppler-utils をインストールする）を受け取れるようにする。
           const renderError = render.success
             ? 'renderer returned no page images'
             : render.error;
@@ -2729,6 +2740,15 @@ export async function processSingleFileContent(
         //     Failed extraction is irreducible. Overflow is only irreducible
         //     when the request already targets a single page; multi-page text
         //     stays text-first and falls through to narrower-range guidance.
+        //
+        // 日本語
+        // (2) テキスト専用モデル向けに、枚数を制限した vision ブリッジ候補を準備する。
+        //     抽出の失敗はこれ以上分割しても解決しない。溢れについては、要求が既に 1 ページだけを対象にしている
+        //     場合にのみ解決不能とみなす。複数ページのテキストはテキスト優先のままにし、より狭い範囲を指定するよう
+        //     案内する処理へ進む。
+        // 【補足】一度に描画するのは最大 VISION_BRIDGE_MAX_IMAGES ページ。残りがあれば continuation（続き）情報を作り、
+        //     「pages "X-Y" で続きを read_file してください」という指示テキストを付ける。certainty は
+        //     総ページ数が分かっている（'known'）か、推測（'possible'）かを表す。
         const isSinglePageRead = pageRange
           ? pageRange.firstPage === pageRange.lastPage
           : pdfPageCount === 1;
@@ -2837,6 +2857,8 @@ export async function processSingleFileContent(
                 text: `[Rendered PDF pages ${firstPage}-${renderedLastPage} of ${JSON.stringify(displayName)} for transcription; ${omitted}. ${instruction} read_file on the original PDF with pages "${continuation.firstPage}-${suggestedLast}" to continue.]`,
               });
             }
+            // 【補足】read_file から呼ばれた（preparePdfForVisionBridge）場合は、ブリッジでの文字起こしに
+            // 失敗したときに代わりに返すエラー結果（fallback）も添えた候補情報を作る。
             let candidate: PDFVisionBridgeCandidate | undefined;
             if (preparePdfForVisionBridge) {
               let fallback: PDFVisionBridgeFallback;
@@ -2890,6 +2912,7 @@ export async function processSingleFileContent(
 
         if (pdfResult.success) {
           // Overflowed text: guidance to narrow the range.
+          // テキストが溢れた: 範囲を狭めるよう案内する。
           const guidance = buildPDFTextTooLargeGuidance(
             displayName,
             estimatedTokens,
@@ -2899,6 +2922,7 @@ export async function processSingleFileContent(
             `PDF text extraction output exceeds token limit: file=${relativePathForDisplay}, pages=${normalizedPages ?? 'all'}, limit=${PDF_TEXT_RESULT_MAX_TOKENS}`,
           );
           // (3) Reference (no pages, `@`-attached): guidance without a failed read.
+          // (3) 参照（ページ指定なし、`@` 添付）: 読み込み失敗にせず案内だけを返す。
           if (!pageRange && largePdfBehavior === 'reference') {
             return {
               llmContent: guidance,
@@ -2907,6 +2931,7 @@ export async function processSingleFileContent(
             };
           }
           // (4) Text fallback: surface the too-large guidance as an error.
+          // (4) テキストのフォールバック: 「大きすぎる」旨の案内をエラーとして返す。
           return {
             llmContent: guidance,
             returnDisplay: `PDF text too large: ${relativePathForDisplay}`,
@@ -2919,6 +2944,10 @@ export async function processSingleFileContent(
         // pdftotext failed or not available and no render path handled it —
         // return a helpful error (scanned PDF on a text-only model without an
         // available bridge, or poppler entirely missing).
+        //
+        // 日本語
+        // pdftotext が失敗したか利用できず、どの描画経路でも処理できなかった — 役立つエラーを返す
+        // （利用可能なブリッジの無いテキスト専用モデルでのスキャン PDF、または poppler がまったく無い場合）。
         return {
           llmContent: `[Cannot extract text from PDF: "${displayName}". ${pdfResult.error}]`,
           returnDisplay: `Failed to read pdf: ${relativePathForDisplay}`,
@@ -2949,6 +2978,9 @@ export async function processSingleFileContent(
       }
       default: {
         // Should not happen with current detectFileType logic
+        // 現在の detectFileType のロジックでは起こらないはず
+        // 【補足】網羅性チェック（exhaustive check）: FileType の全ケースを処理していれば fileType は never 型になる。
+        // 新しい種別を追加して case を書き忘れると、ここでコンパイルエラーになる（TS 特有のテクニック）。
         const exhaustiveCheck: never = fileType;
         return {
           llmContent: `Unhandled file type: ${exhaustiveCheck}`,
@@ -2958,6 +2990,8 @@ export async function processSingleFileContent(
       }
     }
   } catch (error) {
+    // 【補足】中断（AbortSignal）は呼び出し側に伝えるため再送出し、それ以外の予期しない例外は
+    // READ_CONTENT_FAILURE のツール結果に変換して返す（例外でツール実行全体を落とさない）。
     if (signal?.aborted || isAbortError(error)) {
       throw error;
     }
@@ -2971,6 +3005,9 @@ export async function processSingleFileContent(
   }
 }
 
+// 【補足】ファイル読み込みエラーをツール結果に変換する。ENOENT（存在しない）は FILE_NOT_FOUND、
+// それ以外は READ_CONTENT_FAILURE。戻り値型 `ProcessedFileReadResult & { error: string }` は
+// 交差型（intersection type）で、「error が必ず存在する ProcessedFileReadResult」を表す。
 export function getFileReadErrorResult(
   error: unknown,
   displayPath: string,
@@ -2997,6 +3034,8 @@ export function getFileReadErrorResult(
   };
 }
 
+// 【補足】テキストの範囲読み込みで読むバイト数の上限を、設定の文字数上限から導出する。
+// 無制限（Infinity）なら事実上無制限、不正値ならデフォルト値、それ以外は「文字数 × 4」とデフォルトの大きい方。
 export function getRangeReadByteLimit(config: Config): number {
   const charLimit = config.getTruncateToolOutputThreshold();
   if (charLimit === Number.POSITIVE_INFINITY) {
@@ -3007,9 +3046,12 @@ export function getRangeReadByteLimit(config: Config): number {
   }
   // Leave enough byte headroom for UTF-8 text so the character budget remains
   // the primary truncation control for normal source/log content.
+  // UTF-8 テキスト用に十分なバイト数の余裕を残し、通常のソース/ログの内容では文字数予算が
+  // 主な切り詰めの制御であり続けるようにする（UTF-8 は 1 文字最大 4 バイトのため × 4）。
   return Math.max(DEFAULT_RANGE_READ_BYTES, Math.floor(charLimit) * 4);
 }
 
+// 【補足】readFileWithLineAndLimit() 用に maxOutputBytes を正規化する（Infinity はそのまま、未指定・不正値はデフォルト）。
 function normalizeRangeReadByteLimit(maxOutputBytes: number | undefined) {
   if (maxOutputBytes === Number.POSITIVE_INFINITY) {
     return Number.POSITIVE_INFINITY;
@@ -3019,6 +3061,7 @@ function normalizeRangeReadByteLimit(maxOutputBytes: number | undefined) {
     : DEFAULT_RANGE_READ_BYTES;
 }
 
+// 【補足】ファイル（またはディレクトリ）が存在するかを非同期に確認する（F_OK = 存在確認のみ）。
 export async function fileExists(filePath: string): Promise<boolean> {
   try {
     await fsPromises.access(filePath, fs.constants.F_OK);

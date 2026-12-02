@@ -43,7 +43,7 @@ import {
  *    `?.()` はメソッドが存在しない場合に呼び出しを省略するオプショナルチェーン。
  * 2. 表示名を sanitizeDisplayText で無害化（制御文字等を除去）し、空になったら name にフォールバック。
  * 3. 表示名または name に部分一致するものを残し、前方一致を優先、次に辞書順でソート。
- * 4. 上位 MAX_SUGGESTIONS_TO_SHOW 件を Suggestion 形式に変換。value は `extension:<name>` 形式の参照文字列。
+ * 4. 上位 MAX_SUGGESTIONS_TO_SHOW 件を Suggestion 形式に変換。value は `ext:<name>` 形式の参照文字列。
  *    `'extension' as const` はリテラル型として固定するための指定（string に広がらないようにする）。
  */
 export function getExtensionSuggestions(

@@ -4,6 +4,19 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: `qwen serve` デーモンのワークスペース「書き込み系」
+// ファイルルートを Express に登録する。
+//   - POST /file/write（新規作成 / 置換）、POST /file/edit（文字列置換による編集）
+//   - POST /workspaces/:workspace/{file/delete, directory/delete, directory/create,
+//     file/write, file/edit}（ワークスペース修飾付き。信頼済みワークスペースのみ）
+//   - POST /file/upload と /workspaces/:workspace/file/upload（バイナリアップロード。
+//     同名ファイルは上書きせず `name (1).ext` のように自動採番）
+// すべて `deps.mutate({ strict: true })`（packages/cli/src/serve/auth.ts の
+// createMutationGate）を通すため、運用者権限（Bearer トークン等）が必要。
+// 実ファイル操作・パス検証は `../fs/index.js` の WorkspaceFileSystem に委譲し、
+// エラー封筒・ヘッダーは workspace-file-read.ts の sendFsError/applyReadHeaders を共有する。
+// 登録は packages/cli/src/serve/server.ts の createServeApp() から行われる。
+
 import * as path from 'node:path';
 import type { Application, Request, RequestHandler, Response } from 'express';
 import express from 'express';
@@ -33,6 +46,11 @@ import {
 } from '../workspace-route-runtime.js';
 import type { WorkspaceRegistry } from '../workspace-registry.js';
 
+// 【補足】server.ts から注入される依存。
+//   - bridge: ACP セッションブリッジ。登録済みクライアント ID の確認に使う（プライマリ用）。
+//   - mutate: 変更系ルート用の認可ゲート（Express ミドルウェア）を作るファクトリ。
+//   - parseClientId: X-Qwen-Client-Id ヘッダーの検証。null なら 400 送信済み。
+//   - safeBody: req.body を安全に Record として取り出すヘルパー（JSON でない場合も空オブジェクト等にする【推測】）。
 interface RegisterDeps {
   bridge: AcpSessionBridge;
   mutate: (opts?: { strict?: boolean }) => RequestHandler;
@@ -40,6 +58,10 @@ interface RegisterDeps {
   safeBody: (req: Request) => Record<string, unknown>;
 }
 
+// 【補足】以下 getFsFactory / routeName は workspace-file-read.ts と同じ仕組み。
+// 修飾付きルートならリクエストに付与されたルートコンテキストのランタイムを、
+// そうでなければ app.locals のプライマリ用ファクトリを使う。
+// getBridge も同様に、修飾付きならそのワークスペースのブリッジを返す。
 function getFsFactory(
   req: Request,
   res: Response,
@@ -70,6 +92,13 @@ function getBridge(req: Request, deps: RegisterDeps): AcpSessionBridge {
   return getWorkspaceRouteContext(req)?.runtime.bridge ?? deps.bridge;
 }
 
+// 【補足】400 parse_error 封筒を送り、常に null を返す。呼び出し側で
+// `return sendParseError(...)` と書けば「検証失敗 = null」の規約にそのまま乗れる。
+// _route 引数は未使用（先頭の `_` は未使用であることを示す慣習）。
+//
+// 以下の requireBodyString / optionalBoolean / optionalString / optionalLineEnding /
+// requiredHash / optionalHash は、JSON ボディの各フィールド検証ヘルパー。
+// 戻り値の規約: 値 = 正常、undefined = 省略（任意項目のみ）、null = 400 送信済み。
 function sendParseError(res: Response, _route: string, error: string): null {
   applyReadHeaders(res);
   res.status(400).json({
@@ -134,6 +163,10 @@ function optionalLineEnding(
   return value;
 }
 
+// 【補足】expectedHash は楽観的排他制御（optimistic concurrency control）用。
+// クライアントが読み取り時に得た `sha256:<hex>` を送り、サーバー側の現在内容の
+// ハッシュと一致しなければ書き込みを拒否する（他者の変更を黙って上書きしないため）。
+// isContentHash は型ガードで、真なら value は ContentHash 型に絞り込まれる。
 function requiredHash(
   body: Record<string, unknown>,
   res: Response,
@@ -167,6 +200,10 @@ function optionalHash(
   return value;
 }
 
+// 【補足】ヘッダーで渡されたクライアント ID が、このワークスペースのブリッジに
+// 登録済み（knownClientIds）かを確認する。未登録なら 400 invalid_client_id。
+// 書き込みの「発信元クライアント」を監査・イベント通知に記録するため、
+// 任意の ID を名乗れないようにしている【推測】。ID 省略時は undefined（匿名）で続行。
 function resolveOriginatorClientId(
   clientId: string | undefined,
   deps: RegisterDeps,
@@ -187,6 +224,11 @@ function resolveOriginatorClientId(
   return clientId;
 }
 
+// 【補足】POST /file/write: テキストファイルをアトミックに書き込む。
+//   - mode='create': 新規作成のみ（既存ファイルは上書きしない no-clobber）。expectedHash は任意。
+//   - mode='replace': 既存ファイルの置換。expectedHash 必須（楽観ロック）。
+// 新規作成時は 201、置換時は 200 を返す。bom / encoding / lineEnding で
+// 書き出し形式を指定でき、省略時は fs 層の既定（既存ファイルの形式を維持等）に従う。
 async function handlePostFileWrite(
   req: Request,
   res: Response,

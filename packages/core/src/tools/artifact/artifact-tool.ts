@@ -4,6 +4,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: LLM から呼べる「Artifact」ツールの本体。モデルが Write/Edit で書いた
+// body のみの HTML フラグメントファイルを読み込み、自己完結性を検証し、完全な HTML 文書に包んで
+// ArtifactPublisher（local / host / oss）で公開する。必要ならブラウザで開き、Web Shell 向けに
+// 公開時点の版のスナップショットも保存する。
+// ツールの登録は packages/core/src/config/config.ts（動的 import で ArtifactTool を生成）。
+// Java で例えると、ArtifactTool がツール定義（スキーマ + ファクトリ）、ArtifactToolInvocation が
+// 1 回分の呼び出し（コマンドオブジェクト）に当たる。
 import { createHash } from 'node:crypto';
 import path from 'node:path';
 import { PUBLISHED_CONTENT_SHA256_METADATA_KEY } from '../../services/session-artifact-persistence.js';
@@ -41,19 +48,22 @@ import {
   saveArtifactSnapshot,
 } from './artifact-snapshots.js';
 
-/** Opens a URL in the browser. Injectable so tests don't launch a browser. */
+/** Opens a URL in the browser. Injectable so tests don't launch a browser. （URL をブラウザで開く。テストでブラウザを起動しないよう差し替え可能） */
 export type UrlOpener = (
   url: string,
   options: { allowFile: boolean; allowedFilePaths: string[] },
 ) => Promise<void>;
 
+// 【補足】モデルから渡されるツール引数。プロパティ名が snake_case なのは LLM 向け JSON スキーマに合わせているため。
 export interface ArtifactToolParams {
-  /** Absolute path to the body-only HTML fragment file to publish. */
+  /** Absolute path to the body-only HTML fragment file to publish. （公開する body のみの HTML フラグメントファイルの絶対パス） */
   file_path: string;
-  /** Concise title for the artifact (browser tab / listing). */
+  /** Concise title for the artifact (browser tab / listing). （アーティファクトの簡潔なタイトル。ブラウザのタブや一覧に表示） */
   title?: string;
 }
 
+// 【補足】モデルに提示するツール説明（プロンプトの一部）。使い方・制約（body のみ、自己完結、
+// レスポンシブ）や、同じパスで再実行すると同じ URL に再デプロイされることを伝える。
 const DESCRIPTION = `Publishes a self-contained HTML page as an interactive Artifact, optionally opens it in the browser depending on settings, and returns a shareable link when a remote host is configured. Use it to turn session output into a durable, interactive page — a PR walkthrough, an architecture tour, a project dashboard. Use this, not record_artifact, for HTML.
 
 Workflow:
@@ -69,6 +79,7 @@ Set artifact.autoOpen=false in settings.json, or QWEN_ARTIFACT_NO_AUTO_OPEN=1, t
 
 const debugLogger = createDebugLogger('artifact');
 
+// 【補足】ユーザーがキャンセルしたときの結果。error を付けないので、失敗ではなく正常な中断として扱われる。
 function cancelledArtifactResult(): ToolResult {
   const message = 'Artifact publishing was cancelled.';
   return {
@@ -77,6 +88,9 @@ function cancelledArtifactResult(): ToolResult {
   };
 }
 
+// 【補足】1 回の Artifact ツール呼び出しを表すクラス。権限確認（getDefaultPermission /
+// getConfirmationDetails）と実行（execute）を担う。ツールスケジューラ（core/coreToolScheduler.ts）が
+// 確認 → execute の順に呼ぶ。
 class ArtifactToolInvocation extends BaseToolInvocation<
   ArtifactToolParams,
   ToolResult
@@ -101,7 +115,7 @@ class ArtifactToolInvocation extends BaseToolInvocation<
     return `Publishing artifact from ${shortenPath(relativePath)}`;
   }
 
-  /** Publishing writes outside the project and may open a browser — always ask. */
+  /** Publishing writes outside the project and may open a browser — always ask. （公開はプロジェクト外に書き込み、ブラウザを開く可能性もあるので、常にユーザーに確認する） */
   override getDefaultPermission(): Promise<PermissionDecision> {
     return Promise.resolve('ask');
   }
@@ -124,6 +138,8 @@ class ArtifactToolInvocation extends BaseToolInvocation<
     // Remote backends (host/oss) upload the HTML to a server and hand back a
     // shareable link — say so in the prompt so the user knows the page leaves
     // their machine before they approve.
+    // リモートバックエンド（host/oss）は HTML をサーバーへアップロードし共有リンクを返す。
+    // 承認前にページが手元のマシンの外へ出ることをユーザーが分かるよう、確認文で明示する。
     const prompt =
       this.publisher.kind === 'local'
         ? `Publish ${shortenPath(relativePath)} as an interactive Artifact${openSuffix}.`
@@ -134,15 +150,28 @@ class ArtifactToolInvocation extends BaseToolInvocation<
       prompt,
       onConfirm: async () => {
         // Persistence handled by coreToolScheduler via PM rules.
+        // （「常に許可」等の）永続化は coreToolScheduler が権限管理（PM）ルール経由で処理する。
       },
     };
     return Promise.resolve(details);
   }
 
+  // 【補足】実行手順:
+  //   1. フラグメントファイルを読む（上限超過・不存在・読み取り失敗・中断をそれぞれ結果に変換）
+  //   2. validateSelfContained() で外部依存などを検査
+  //   3. タイトルを決め（未指定ならファイル名から拡張子を除いたもの）、wrapArtifactHtml() で文書化
+  //   4. 包んだ後のバイト数を再チェック（CSS リセット等の分だけ増えるため）
+  //   5. パブリッシャーで公開（id はファイルパス由来なので同じパスなら同じ URL）
+  //   6. 設定で有効ならブラウザで開く（失敗してもログのみ）
+  //   7. スナップショットが有効なら保存し、ToolArtifact として結果に添付
+  // 失敗はすべて例外ではなく error 付きの ToolResult として返し、モデルが内容を見て修正できるようにする。
   async execute(signal: AbortSignal): Promise<ToolResult> {
     const { file_path } = this.params;
 
     // Read the fragment the model wrote.
+    // モデルが書いたフラグメントを読み込む。
+    // 【補足】直接 fs を使わず FileSystemService 経由なのは、ACP（IDE 連携）時にエディタ側の
+    // ファイル内容を読めるようにするため【推測】。maxOutputBytes を超えると _meta.truncatedByBytes が立つ。
     let fragment: string;
     try {
       const { content, _meta } = await this.config
@@ -182,6 +211,7 @@ class ArtifactToolInvocation extends BaseToolInvocation<
     }
 
     // Reject external dependencies / full-document wrappers.
+    // 外部依存や文書全体のラッパーを含むものは拒否する。
     const contentError = validateSelfContained(fragment);
     if (contentError) {
       return {
@@ -197,6 +227,7 @@ class ArtifactToolInvocation extends BaseToolInvocation<
     const html = wrapArtifactHtml(fragment, title);
 
     // Enforce the size cap on the published document.
+    // 公開する文書にサイズ上限を適用する。
     const bytes = byteLength(html);
     if (bytes > MAX_ARTIFACT_BYTES) {
       const message = `Artifact is too large (${bytes} bytes > ${MAX_ARTIFACT_BYTES} byte limit). Trim the content or split it across multiple artifacts.`;
@@ -208,6 +239,7 @@ class ArtifactToolInvocation extends BaseToolInvocation<
     }
 
     // Publish (idempotent per source path → stable URL).
+    // 公開する（元ファイルのパスごとに冪等 → URL は安定）。
     let managedId: string;
     let url: string;
     let filePath: string | undefined;
@@ -222,6 +254,8 @@ class ArtifactToolInvocation extends BaseToolInvocation<
     } catch (err) {
       // A user-initiated cancel (Esc / aborted signal) is not a failure —
       // surface it as a cancellation rather than a publish error.
+      // ユーザーによるキャンセル（Esc / 中断されたシグナル）は失敗ではないので、
+      // 公開エラーではなくキャンセルとして表面化させる。
       if (signal.aborted || isAbortError(err)) {
         return cancelledArtifactResult();
       }
@@ -235,6 +269,8 @@ class ArtifactToolInvocation extends BaseToolInvocation<
 
     // Open in the browser unless disabled. Best-effort: never fail the publish
     // because the browser could not be launched.
+    // 無効化されていなければブラウザで開く。ベストエフォート: ブラウザを起動できなくても公開自体は失敗させない。
+    // 【補足】openBrowserSecurely には file:// を許可し、開いてよいファイルを公開先パスだけに限定して渡す。
     if (this.shouldAutoOpen) {
       try {
         await this.openUrl(url, {
@@ -248,6 +284,8 @@ class ArtifactToolInvocation extends BaseToolInvocation<
       }
     }
 
+    // 【補足】結果に添付するアーティファクト記述子。UI（Web Shell 等）がリンク表示や履歴に使う。
+    // 本文の SHA-256 を metadata に入れ、後でスナップショットと照合できるようにする。
     const artifacts: ToolArtifact[] = [
       {
         kind: 'html',
@@ -264,6 +302,9 @@ class ArtifactToolInvocation extends BaseToolInvocation<
         },
       },
     ];
+    // 【補足】スナップショット（当時の版の保存）が有効な場合のみ保存する。保存直後に中断されていたら
+    // スナップショットを削除して「公開はしたが履歴版は破棄した」と返す。保存失敗も公開自体は成功扱いで、
+    // error を付けずにメッセージで知らせる。
     const saveVersion = this.config.isArtifactSnapshotsEnabled();
     if (saveVersion) {
       try {
@@ -310,6 +351,14 @@ class ArtifactToolInvocation extends BaseToolInvocation<
  * The Artifact tool: publishes a self-contained HTML fragment as an interactive
  * page and opens it. The backend is pluggable via {@link ArtifactPublisher}
  * (local file://, a custom upload command, or native OSS).
+ *
+ * 日本語
+ * Artifact ツール: 自己完結した HTML フラグメントを対話的なページとして公開し、開く。
+ * バックエンドは {@link ArtifactPublisher} で差し替え可能（ローカルの file://、独自のアップロードコマンド、
+ * ネイティブ OSS）。
+ *
+ * 【補足】コンストラクタの publisher / openUrl はテスト用の注入口。省略時は設定から
+ * createArtifactPublisher() で生成し、openBrowserSecurely を使う。
  */
 export class ArtifactTool extends BaseDeclarativeTool<
   ArtifactToolParams,
@@ -349,6 +398,9 @@ export class ArtifactTool extends BaseDeclarativeTool<
     this.publisher = publisher ?? createArtifactPublisher(config);
   }
 
+  // 【補足】ツール引数の事前検証（invocation 生成前に基底クラスから呼ばれる）。
+  // file_path をトリム・アンエスケープ（シェル風のエスケープを解除）して params に書き戻し、
+  // 空でないこと・絶対パスであることを確認する。エラー文字列を返すとモデルにエラーとして返る。
   protected override validateToolParamValues(
     params: ArtifactToolParams,
   ): string | null {
@@ -363,6 +415,7 @@ export class ArtifactTool extends BaseDeclarativeTool<
     return null;
   }
 
+  // 【補足】AUTO 権限モードでの安全性分類器（auto classifier）に渡す入力。パスとタイトルだけを渡す。
   override toAutoClassifierInput(
     params: ArtifactToolParams,
   ): Record<string, unknown> {

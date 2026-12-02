@@ -494,7 +494,7 @@ export async function fetchGitBranches(
 // 【補足】for-each-ref の出力（1 行 1 ブランチ、フィールドは NUL 区切り）を GitBranchInfo[] に変換する。
 // フィールド順: [0]短縮名 [1]HEAD なら '*' [2]upstream [3]upstream の追跡状態（"ahead 1, behind 2" / "gone"）
 // [4]コミット日時 [5]件名 [6]symref の参照先 [7]push 先 [8]push 先の追跡状態。
-// 【注意】件名（subject）に改行は含まれない前提で '\n' 分割している（%(subject) は 1 行目のみを返す）。
+// 【補足】件名（subject）は 1 行で出力される前提で '\n' 分割している（%(subject) は件名部分のみを返すため【推測】）。
 function parseBranchLines(raw: string): GitBranchInfo[] {
   if (!raw.trim()) return [];
   return (
@@ -712,7 +712,7 @@ export interface GitCheckoutOptions {
 
 // 【補足】チェックアウト失敗の分類コード（文字列リテラルのユニオン型。クライアントが分岐に使う安定した値）。
 // - operation_in_progress: merge / rebase 等の途中状態のため拒否
-// - force_unsupported: 強制チェックアウトできない状況
+// - force_unsupported: ワークスペースがリポジトリのサブディレクトリなので強制（破棄）できない
 // - checkout_failed: その他のチェックアウト失敗
 export type GitCheckoutFailureCode =
   | 'operation_in_progress'
@@ -847,11 +847,21 @@ async function runCheckout(
       // succeeds but whose checkout then refuses leaves the new branch
       // pointing at the clicked commit — non-destructive, and the retry
       // target.
+      //
+      // 日本語
+      // 破棄する「前に」追跡ブランチを紐付ける: `checkout -f --track` は、まずインデックスと作業ツリーを
+      // 切り替え先のツリーに書き換え、その後で git が設定できない追跡の紐付け（リモートが削除された、
+      // あるいは fetch の refspec が狭められた古いリモート追跡 ref）に失敗するため、古いブランチのまま
+      // 半分だけ切り替わったツリーが残ってしまう。`branch --track` ならチェックアウト前に無害に失敗する。
+      // その後の新しいローカルブランチへの強制チェックアウトは、他の強制切り替えと同様に検証と破棄をアトミックに行う。
+      // 紐付けは成功したがチェックアウトが拒否された場合は、新しいブランチがクリックしたコミットを指したまま残る——
+      // これは非破壊的であり、再試行の対象になる。
       await runGit(cwd, ['branch', '--track', localName, ref], env);
       await runGit(cwd, ['checkout', '-f', localName, '--'], env);
     } else {
       // `--track` forces commit-ish interpretation of the verified
       // remote-tracking ref, so no pathspec terminator is needed.
+      // `--track` は検証済みのリモート追跡 ref をコミット指定として解釈させるので、pathspec 終端（`--`）は不要。
       await runGit(cwd, ['checkout', '--track', ref], env);
     }
     const head = (
@@ -861,6 +871,8 @@ async function runCheckout(
   }
   // `--` terminates options/pathspecs so a validated ref can never be
   // reinterpreted as a path (e.g. `.` wiping the working tree).
+  // `--` でオプション/pathspec を終端し、検証済みの ref が決してパスとして再解釈されないようにする
+  // （例: `.` と解釈されて作業ツリーが消されること）。
   await runGit(cwd, ['checkout', ...forceFlag, ref, '--'], env);
   const headRaw = await runGit(
     cwd,
@@ -878,6 +890,13 @@ async function runCheckout(
 /**
  * Create a new branch and check it out. Throws if the branch already exists
  * or the working tree is dirty.
+ *
+ * 日本語
+ * 新しいブランチを作成してチェックアウトする。ブランチが既に存在する場合や作業ツリーが汚れている場合は例外を投げる。
+ * 【補足】【注意: 実装との差異】`git checkout -b` は未コミット変更を新ブランチに持ち越せるため、
+ * 汚れた作業ツリーでも通常は失敗しない（この関数自体にも汚れのチェックは無い）。
+ * post-checkout フックが失敗した場合は、元のブランチ（または元のコミット）へ戻し、作りかけのブランチを削除する
+ * ロールバックを行う（ただしフックが新ブランチ上にコミットを作っていたら、それを失わないようブランチは残す）。
  */
 export async function gitCreateBranch(
   cwd: string,
@@ -900,6 +919,12 @@ export async function gitCreateBranch(
   // post-checkout hook. If that hook fails the call throws even though the
   // workspace is already on the new branch; capture the previous HEAD so we
   // can roll the half-created branch back instead of leaving it in place.
+  //
+  // 日本語
+  // `git checkout -b` は ref を作成して HEAD を切り替えた「後で」post-checkout フックを実行する。そのフックが
+  // 失敗すると、ワークスペースはすでに新しいブランチ上にあるのに呼び出しは例外を投げる。そこで直前の HEAD を
+  // 記録しておき、作りかけのブランチを放置せずにロールバックできるようにする。
+  // 【補足】originalRef はブランチ名（detached なら空）、その場合は originalCommit に完全 SHA を記録する。
   const originalRef = (
     await runGit(
       cwd,
@@ -913,6 +938,9 @@ export async function gitCreateBranch(
   // The commit the new branch starts from: the resolved startPoint when given,
   // otherwise the current HEAD. Used on rollback to detect commits a failing
   // post-checkout hook may have created on the new branch.
+  // 新しいブランチの起点となるコミット: startPoint が指定されていればそれを解決したもの、無ければ現在の HEAD。
+  // ロールバック時に、失敗した post-checkout フックが新ブランチ上に作ったかもしれないコミットを検出するために使う。
+  // 【補足】`^{commit}` はタグ等をコミットまで剥がして解決する git のリビジョン構文。
   const startCommit = (
     await runGit(
       cwd,
@@ -944,6 +972,9 @@ export async function gitCreateBranch(
       // branch (the ref points at them). Deleting the branch would discard
       // those commits, so keep the branch when its HEAD has moved past the
       // start commit instead of force-deleting it.
+      // 失敗した post-checkout フックが新しいブランチ上にコミットを作っているかもしれない（ref がそれを指している）。
+      // ブランチを削除するとそのコミットが失われるので、ブランチの先端が起点コミットから進んでいる場合は
+      // 強制削除せずに残す。
       const newHead = (
         await runGit(cwd, ['rev-parse', `refs/heads/${name}`], env).catch(
           () => '',
@@ -962,6 +993,7 @@ export async function gitCreateBranch(
   return { branch: name, detached: false };
 }
 
+// 【補足】push の結果。失敗時は例外になるため、実際には success は常に true で返る。
 export interface GitPushResult {
   success: boolean;
   output: string;
@@ -974,6 +1006,14 @@ export interface GitPushResult {
  * `--set-upstream <remote> <branch>`, resolving the push remote with Git's
  * precedence (branch.<name>.pushRemote, remote.pushDefault,
  * branch.<name>.remote, sole remote, then origin).
+ *
+ * 日本語
+ * 現在のブランチを push する。`setUpstream` が要求され、ブランチに既に upstream がある場合は、設定済みのリモートを
+ * 保つために素の `git push` を使う。upstream が無い場合に限り `--set-upstream <remote> <branch>` にフォールバックし、
+ * push 先リモートを Git の優先順位（branch.<name>.pushRemote、remote.pushDefault、branch.<name>.remote、
+ * 唯一のリモート、最後に origin）で解決する。
+ * 【補足】force 指定時は `--force` ではなく `--force-with-lease` を使い、リモートが想定外に更新されていたら
+ * 上書きしない安全な強制 push にしている。runGit の第 1 引数が 'push' なので gitRemoteEnv()（認証用変数あり）で実行される。
  */
 export async function gitPush(
   cwd: string,
@@ -994,6 +1034,7 @@ export async function gitPush(
       );
     }
     // If the branch already tracks an upstream, push without rewriting it.
+    // ブランチが既に upstream を追跡しているなら、それを書き換えずに push する。
     const hasUpstream = await runGit(
       cwd,
       ['rev-parse', '--abbrev-ref', `${branch}@{u}`],
@@ -1008,6 +1049,11 @@ export async function gitPush(
     // pull remote, then the sole configured remote, then `origin`. Pushing
     // with the pull remote when a push remote is configured would publish to
     // the wrong repository (e.g. the shared upstream instead of a fork).
+    //
+    // 日本語
+    // upstream が無い——Git の優先順位で push 先リモートを解決する: branch.<name>.pushRemote、次に remote.pushDefault、
+    // 次にブランチの pull 元リモート、次に唯一設定されたリモート、最後に `origin`。push 用リモートが設定されているのに
+    // pull 元リモートへ push すると、誤ったリポジトリ（例: フォークではなく共有の本家）に公開してしまう。
     let remote = (
       await runGit(cwd, ['config', `branch.${branch}.pushRemote`], env).catch(
         () => '',
@@ -1038,6 +1084,7 @@ export async function gitPush(
   return { success: true, output: output.trim() };
 }
 
+// 【補足】pull の結果。output は git の出力（と stash 復元に関する通知）。
 export interface GitPullResult {
   success: boolean;
   output: string;
@@ -1046,21 +1093,35 @@ export interface GitPullResult {
    * changes failed (a conflict, or an incoming file at an untracked path).
    * Git keeps the stash entry, so nothing is lost; `output` carries git's
    * notice and the entry's SHA.
+   *
+   * 日本語
+   * pull は成功したが、自動 stash した変更の復元に失敗した（衝突、または未追跡パスに取り込まれたファイルがある）
+   * 場合に存在し true になる。git は stash エントリを保持するので何も失われない。`output` には git の通知と
+   * エントリの SHA が入る。
    */
   stashRestoreConflict?: boolean;
   /**
    * Present and true when the pull and restore succeeded but a stash entry
    * was kept on the stack (a failed drop, or a displaced entry that needs
    * recovering); `output` carries the notice and `stashSha` the entry.
+   *
+   * 日本語
+   * pull と復元は成功したが、stash エントリがスタックに残された（drop の失敗、または復旧が必要な押し出された
+   * エントリ）場合に存在し true になる。`output` に通知、`stashSha` にそのエントリが入る。
    */
   stashKept?: boolean;
   /**
    * SHA of the kept auto-stash entry when `stashRestoreConflict` or
    * `stashKept` is set.
+   *
+   * 日本語
+   * `stashRestoreConflict` または `stashKept` が設定されているときの、保持された自動 stash エントリの SHA。
    */
   stashSha?: string;
 }
 
+// 【補足】pull のオプション。rebase: `git pull --rebase` にする。fetchOnly: fetch だけ行い作業ツリーは更新しない
+// （gitPull() 参照）。
 export interface GitPullOptions {
   rebase?: boolean;
   fetchOnly?: boolean;
@@ -1068,6 +1129,10 @@ export interface GitPullOptions {
    * Stash local changes (including untracked files) before pulling and
    * restore them afterwards, so a dirty working tree does not block the
    * update. Mutually exclusive with `force`.
+   *
+   * 日本語
+   * pull の前にローカルの変更（未追跡ファイルを含む）を stash し、後で復元する。これにより汚れた作業ツリーが
+   * 更新の妨げにならない。`force` とは同時指定不可。
    */
   stash?: boolean;
   /**
@@ -1076,10 +1141,16 @@ export interface GitPullOptions {
    * validated first: it is refused unless it is a fast-forward, and nothing
    * is discarded for an update that could not be applied. Mutually
    * exclusive with `stash`.
+   *
+   * 日本語
+   * pull の前にローカルの変更（追跡ファイルの変更と未追跡ファイル。無視ファイルは保持）をすべて破棄する。
+   * 破壊的なので、先に更新を検証する: fast-forward でなければ拒否し、適用できなかった更新のために何かを
+   * 破棄することはない。`stash` とは同時指定不可。
    */
   force?: boolean;
 }
 
+// 【補足】pull 失敗の分類コード。diverged はローカルとリモートが分岐していて fast-forward できない（force 時）ことを表す。
 export type GitPullFailureCode =
   | 'operation_in_progress'
   | 'force_unsupported'
@@ -1091,6 +1162,11 @@ export type GitPullFailureCode =
  * was put back into a known state. `code` is stable for clients; `message`
  * carries git's own detail and, when the auto-stash could not be restored,
  * the entry that still holds the user's changes.
+ *
+ * 日本語
+ * 拒否された、またはリポジトリを既知の状態に戻した後で失敗した stash / force pull。`code` はクライアント向けの
+ * 安定した値で、`message` には git 自身の詳細と、自動 stash を復元できなかった場合にはユーザーの変更を
+ * 保持しているエントリの情報が入る。
  */
 export class GitPullFailure extends Error {
   readonly code: GitPullFailureCode;
@@ -1102,6 +1178,7 @@ export class GitPullFailure extends Error {
   }
 }
 
+// 【補足】pull 前の自動 stash エントリに付けるメッセージの接頭辞。`git stash list` でユーザーが見分けられる。
 const AUTO_STASH_MESSAGE = 'qwen-code: auto-stash before pull';
 
 // Sequencer states a stash or discard would silently destroy: `git stash
@@ -1109,6 +1186,13 @@ const AUTO_STASH_MESSAGE = 'qwen-code: auto-stash before pull';
 // REVERT_HEAD (a resolved-but-uncommitted merge, pick or revert lives only
 // there), and a stopped rebase or am parks in the rebase directories. The
 // plain pull is not guarded — git itself refuses to merge in these states.
+//
+// 日本語
+// stash や破棄によって黙って失われてしまう、シーケンサー（複数ステップ操作）の状態: `git stash push` と
+// `git reset --hard` はどちらも MERGE_HEAD / CHERRY_PICK_HEAD / REVERT_HEAD を消す（解決済みだが未コミットの
+// merge・cherry-pick・revert はそこにしか存在しない）。また停止中の rebase や am は rebase 用ディレクトリに状態を置く。
+// 素の pull はガードしない——git 自身がこれらの状態での merge を拒否するからである。
+// 【補足】各要素は [.git 内のパス名, 操作名（メッセージ用）] のタプル。ReadonlyArray / readonly で変更不可にしている。
 const OPERATION_STATE_PATHS: ReadonlyArray<readonly [string, string]> = [
   ['MERGE_HEAD', 'merge'],
   ['CHERRY_PICK_HEAD', 'cherry-pick'],
@@ -1117,6 +1201,8 @@ const OPERATION_STATE_PATHS: ReadonlyArray<readonly [string, string]> = [
   ['rebase-apply', 'rebase or am'],
 ];
 
+// 【補足】execFile が投げたエラーから、ユーザーに見せる詳細（git の stdout + stderr）を取り出す。
+// `'stdout' in err` はプロパティの有無を調べる型ガードで、execFile 由来のエラーかを判別している。
 function gitDetail(err: unknown): string {
   if (err && typeof err === 'object' && ('stdout' in err || 'stderr' in err)) {
     const e = err as { stdout?: string; stderr?: string };
@@ -1124,11 +1210,14 @@ function gitDetail(err: unknown): string {
     if (detail) return detail;
     // Some git commands exit silently against a stale lock; say so rather
     // than surfacing only the command line.
+    // 一部の git コマンドは古いロックファイルがあると何も出力せずに終了する。コマンドラインだけを示すのではなく、
+    // その旨を伝える。
     return 'git exited without diagnostic output; a stale lock file (e.g. .git/index.lock) or another git process is the usual cause';
   }
   return err instanceof Error ? err.message : String(err);
 }
 
+// 【補足】execFile のエラーから数値の終了コードを取り出す（kill された場合などは undefined）。
 function exitCode(err: unknown): number | undefined {
   const code = (err as { code?: unknown } | null)?.code;
   return typeof code === 'number' ? code : undefined;
@@ -1140,6 +1229,12 @@ function exitCode(err: unknown): number | undefined {
  * (`signal`) — may already have written MERGE_HEAD or the rebase dir, so
  * it counts as 1 (state possibly created); the tip-identity check still
  * decides whether that state is actually the pull's own.
+ *
+ * 日本語
+ * 復旧処理のための、失敗した pull の終了コード。数値コード無しで kill された pull——自前の 30 秒タイムアウト
+ * （`killed`）や外部・OOM による kill（`signal`）——は既に MERGE_HEAD や rebase ディレクトリを書いている
+ * 可能性があるので 1（状態が作られたかもしれない）とみなす。その状態が本当にこの pull 自身のものかは、
+ * 先端コミットの一致チェックが引き続き判断する。
  */
 function pullExitCode(err: unknown): number | undefined {
   const code = exitCode(err);
@@ -1149,7 +1244,9 @@ function pullExitCode(err: unknown): number | undefined {
   return undefined;
 }
 
-/** Absolute paths of the given `--git-path` names, in order. */
+/** Absolute paths of the given `--git-path` names, in order. （指定した `--git-path` 名の絶対パスを、指定順に返す） */
+// 【補足】`git rev-parse --git-path X` は、リンクされたワークツリーでも正しい .git 内の実パスを返す
+// （.git がファイルで別ディレクトリを指す場合も考慮される）。
 async function gitPaths(
   cwd: string,
   names: readonly string[],
@@ -1167,6 +1264,11 @@ async function gitPaths(
  * Name of the git operation currently parked in this worktree, if any.
  * Resolved through `--git-path` so linked worktrees and a branch that
  * happens to be named `MERGE_HEAD` cannot mislead it.
+ *
+ * 日本語
+ * このワークツリーで現在中断中（parked）の git 操作があれば、その名前を返す。
+ * `--git-path` 経由で解決するので、リンクされたワークツリーや、たまたま `MERGE_HEAD` という名前のブランチに
+ * 惑わされることはない。
  */
 async function operationInProgress(
   cwd: string,
@@ -1189,6 +1291,12 @@ async function operationInProgress(
  * --hard`), so the window in which a terminal can park one unseen is the
  * command itself. `action` names the blocked operation in the message;
  * the checkout flows convert the typed failure to their own class.
+ *
+ * 日本語
+ * 操作が中断中なら拒否する。その状態を取り込んだり破壊したりするコマンド（`stash push`、`reset --hard`）の
+ * 直前に毎回呼ばれるので、ターミナル側で気付かれずに操作が中断状態にされ得る時間窓は、そのコマンド自体の
+ * 実行時間だけになる。`action` はメッセージ中で阻止された操作を示す。チェックアウト系のフローは、この型付きの
+ * 失敗を自分のクラス（GitCheckoutFailure）に変換する。
  */
 async function refuseOperationInProgress(
   cwd: string,
@@ -1207,6 +1315,10 @@ async function refuseOperationInProgress(
 /**
  * SHA of the upstream tip of `ref` (the checked-out branch by default), or
  * '' when it does not resolve.
+ *
+ * 日本語
+ * `ref`（既定はチェックアウト中のブランチ）の upstream 先端の SHA。解決できなければ ''。
+ * 【補足】`<ref>@{upstream}` は git のリビジョン構文で、ref が空なら現在のブランチの upstream を指す。
  */
 async function upstreamSha(
   cwd: string,
@@ -1226,6 +1338,7 @@ async function upstreamSha(
   }
 }
 
+// 【補足】ファイルを読んで前後の空白を除いた文字列を返す。読めなければ ''（.git 内の状態ファイル読み取り用）。
 function readTrimmed(file: string): string {
   try {
     return fs.readFileSync(file, 'utf8').trim();
@@ -1244,6 +1357,14 @@ function readTrimmed(file: string): string {
  * parked meanwhile, whatever its tip — is left alone; the caller then
  * reports the stash entry as kept. Best-effort: a probe failure aborts
  * nothing, so the caller still reaches its typed failure.
+ *
+ * 日本語
+ * 失敗した `git pull` が残した merge または rebase を中止する——ただしそれだけを。出所（provenance）は git 自身から
+ * 判断する: merge や rebase が既に存在するとき、`git pull` はツリーに触れる前に終了コード 128 で終わる。したがって
+ * 終了コード 1（git が統合を試みて衝突で停止した）の後に存在する状態は、その pull が作ったものである。さらにその状態は
+ * pull が統合した upstream の先端を指していなければならない。それ以外——その間にターミナルで中断された merge
+ * など、先端が何であれ——には手を付けない。その場合、呼び出し側は stash エントリを「保持した」と報告する。
+ * ベストエフォート: 調査に失敗したら何も中止しないので、呼び出し側は引き続き型付きの失敗に到達する。
  */
 async function abortOwnPullState(
   cwd: string,
@@ -1259,6 +1380,7 @@ async function abortOwnPullState(
     );
     if (fs.existsSync(mergeHead!)) {
       // A merge keeps HEAD on the branch, so its upstream resolves directly.
+      // merge 中も HEAD はブランチ上にあるので、upstream は直接解決できる。
       const upstream = await upstreamSha(cwd, env);
       if (upstream && readTrimmed(mergeHead!) === upstream) {
         await runGit(cwd, ['merge', '--abort'], env);
@@ -1269,6 +1391,8 @@ async function abortOwnPullState(
       if (!fs.existsSync(dir)) continue;
       // A rebase detaches HEAD; the branch being replayed is recorded in
       // head-name, and its upstream is what the pull rebased onto.
+      // rebase は HEAD を detached にする。再適用中のブランチは head-name に記録されており、
+      // その upstream が pull の rebase 先（onto）である。
       const headName = readTrimmed(path.join(dir, 'head-name')).replace(
         /^refs\/heads\//,
         '',
@@ -1281,14 +1405,17 @@ async function abortOwnPullState(
     }
   } catch {
     // Leave whatever is there; the restore step reports the entry as kept.
+    // 何があってもそのままにする。復元ステップがエントリを「保持した」と報告する。
   }
 }
 
+// 【補足】`git stash list` の 1 エントリ（コミット SHA と件名）。
 interface StashEntry {
   sha: string;
   subject: string;
 }
 
+// 【補足】stash スタックを上（stash@{0}）から順に列挙する。配列のインデックスがそのまま stash@{n} の n になる。
 async function stashEntries(
   cwd: string,
   env?: Readonly<Record<string, string | undefined>>,
@@ -1306,12 +1433,18 @@ async function stashEntries(
 /**
  * SHA git reports for a dropped entry (`Dropped refs/stash@{1} (<sha>)`,
  * stable under the `LC_ALL=C` the git env pins). Exported for tests.
+ *
+ * 日本語
+ * 削除（drop）されたエントリについて git が報告する SHA（`Dropped refs/stash@{1} (<sha>)`。git 用環境で固定している
+ * `LC_ALL=C` の下では書式が安定している）。テストのためにエクスポートしている。
+ * 【補足】40 桁（SHA-1）〜64 桁（SHA-256 リポジトリ）の 16 進数に対応する。
  */
 export function parseDroppedStashSha(output: string): string | undefined {
   const match = /\(([0-9a-f]{40,64})\)\s*$/m.exec(output.trim());
   return match?.[1];
 }
 
+// 【補足】restoreStash() の結果。restored: 変更を作業ツリーに戻せたか、output: ユーザー向けの通知。
 interface StashRestore {
   restored: boolean;
   output: string;
@@ -1327,6 +1460,17 @@ interface StashRestore {
  * and ours is reported as kept. Every step after the apply is best-effort
  * and reports what it could not do, naming the entry by SHA — the changes
  * are in the tree by then, so nothing here may turn into a failure.
+ *
+ * 日本語
+ * 自動 stash を「識別子（SHA）で」復元して削除する。`stash pop` は決して使わない: pop は `refs/stash` の一番上に
+ * あるものを取るが、そこにはその間にユーザーのターミナルが push したエントリがあるかもしれないからである。
+ * apply に失敗したらエントリはそのまま残る。git には識別子指定の drop が無いので、drop の直前に解決したスロット
+ * （stash@{n}）を指定して drop し、git が削除したと報告した SHA を確認する: 並行した push でスロットがずれて
+ * 別のエントリが消えた場合は、そのエントリを書き戻し、自分のエントリは「保持した」と報告する。
+ * apply 以降の各ステップはベストエフォートで、できなかったことをエントリの SHA を示して報告する——その時点で
+ * 変更は作業ツリーに戻っているので、ここでの何かが失敗扱いになってはならない。
+ * 【補足】手順: (1) `stash apply <sha>` (2) `stash list` で自分の SHA の位置を探す (3) `stash drop stash@{n}`
+ * (4) 削除された SHA が自分のものでなければ `stash store` で書き戻す。
  */
 async function restoreStash(
   cwd: string,
@@ -1335,6 +1479,8 @@ async function restoreStash(
 ): Promise<StashRestore> {
   // A clean apply only prints a `git status` dump, which is noise next to
   // the pull's own output; keep the restore silent unless something is off.
+  // 問題の無い apply は `git status` の内容を出力するだけで、pull 自体の出力の横ではノイズになる。
+  // 何か問題が無い限り、復元は無言で行う。
   let output = '';
   try {
     await runGit(cwd, ['stash', 'apply', sha], env);
@@ -1367,6 +1513,7 @@ async function restoreStash(
   if (dropped !== undefined && dropped !== sha) {
     // The slot moved under us; put the other entry back where git can see
     // it and leave ours in place.
+    // 足元でスロットが動いた。もう一方のエントリを git から見える場所に書き戻し、自分のエントリはそのまま残す。
     const subject = (
       await runGit(cwd, ['log', '-1', '--format=%s', dropped], env).catch(
         () => '',
@@ -1385,6 +1532,7 @@ async function restoreStash(
   return { restored: true, output };
 }
 
+// 【補足】`git pull`（rebase 指定時は `git pull --rebase`）の引数を組み立てる。
 function pullArgs(opts?: GitPullOptions): string[] {
   const args = ['pull'];
   if (opts?.rebase) args.push('--rebase');
@@ -1398,6 +1546,12 @@ function pullArgs(opts?: GitPullOptions): string[] {
  * are typed refusals — nothing has been touched at this point; a branch
  * with no upstream configured fails with git's own message, as a plain
  * pull always has.
+ *
+ * 日本語
+ * フロー自身が行った fetch の後で解決した upstream 先端の SHA（以前に prune された追跡 ref も、リモートブランチが
+ * 再び存在すれば戻っている）。detached HEAD と、設定済みだがリモートブランチが消えた upstream は型付きの拒否になる
+ * ——この時点ではまだ何も変更していない。upstream が設定されていないブランチは、素の pull が常にそうであったように
+ * git 自身のメッセージで失敗する。
  */
 async function validatedUpstream(
   cwd: string,
@@ -1431,9 +1585,12 @@ async function validatedUpstream(
   }
   // No upstream is configured: surface git's own message so the route
   // classifies it as it always has.
+  // upstream が設定されていない: git 自身のメッセージを表に出し、ルート側がこれまでどおりに分類できるようにする。
+  // 【補足】このコマンドは upstream が無ければ例外を投げるので、通常は次の行に到達しない。
   await runGit(cwd, ['rev-parse', '--abbrev-ref', '@{upstream}'], env);
   // Reachable only when the upstream appeared between the probes; refuse
   // conservatively instead of proceeding on a tip that was never validated.
+  // 2 つの調査の間に upstream が出現した場合にのみ到達する。検証されていない先端で処理を進めず、保守的に拒否する。
   throw new GitPullFailure(
     'pull_failed',
     'cannot update: the upstream branch could not be resolved; nothing was changed',
@@ -1450,6 +1607,15 @@ async function validatedUpstream(
  * nothing to stash. `action` and `label` adapt the wording and the entry
  * subject prefix to the calling flow (pull or checkout); the prefix stays
  * user-visible so `git stash list` recovery by message keeps working.
+ *
+ * 日本語
+ * 自動 stash を push し、それが作ったエントリを出所によって特定する: push 前の一覧に無く、件名にこのリクエストの
+ * ラベルを含むエントリである。ラベルの末尾はリクエストごとのノンス（使い捨ての乱数値）なので、別のリクエストが
+ * 先にツリーを stash したためにこのリクエスト自身の push が何もしなかった（"No local changes to save"）場合でも、
+ * 並行リクエストのエントリやターミナルからの push を誤って自分のものとして採用することはない。stash するものが
+ * 無かった場合は undefined を返す。`action` と `label` は、呼び出し元のフロー（pull または checkout）に合わせて
+ * 文言とエントリ件名の接頭辞を変える。接頭辞はユーザーに見えるままにしてあるので、`git stash list` のメッセージで
+ * 探して復旧する方法は引き続き使える。
  */
 async function pushAutoStash(
   cwd: string,
@@ -1458,6 +1624,7 @@ async function pushAutoStash(
 ): Promise<string | undefined> {
   const action = opts?.action ?? 'update';
   const label = opts?.label ?? AUTO_STASH_MESSAGE;
+  // 【補足】件名 = ラベル + UUID 先頭 8 文字のノンス。push 前のエントリ SHA 集合 before と比較して新規エントリを特定する。
   const subject = `${label} ${randomUUID().slice(0, 8)}`;
   const before = new Set((await stashEntries(cwd, env)).map((e) => e.sha));
   await refuseOperationInProgress(cwd, env, action);
@@ -1470,6 +1637,8 @@ async function pushAutoStash(
   } catch (err) {
     // Nothing was stashed or pulled (git refuses atomically, e.g. on an
     // intent-to-add entry); report why the update was not attempted.
+    // 何も stash も pull もされていない（git はアトミックに拒否する。例: intent-to-add のエントリがある場合）。
+    // 更新を試みなかった理由を報告する。
     throw new GitPullFailure(
       'pull_failed',
       `cannot stash the local changes, so the ${action} was not attempted:\n${gitDetail(err)}`,
@@ -1481,6 +1650,7 @@ async function pushAutoStash(
   } catch (err) {
     // The changes are in the stash but the entry's SHA was never learned:
     // point at it by its message and stop before pulling.
+    // 変更は stash に入ったが、エントリの SHA を知ることができなかった: メッセージでエントリを示し、pull の前に止める。
     throw new GitPullFailure(
       'pull_failed',
       `cannot identify the auto-stash entry, so the ${action} was not attempted; your changes are in the entry labelled "${subject}" in git stash list:\n${gitDetail(err)}`,
@@ -1492,6 +1662,7 @@ async function pushAutoStash(
   if (created.length > 1) {
     // A nonce collision is not a recovery this flow can reason about;
     // refuse rather than pick someone else's entry.
+    // ノンスの衝突は、このフローが推論できる復旧ではない。他人のエントリを選ぶよりも拒否する。
     throw new GitPullFailure(
       'pull_failed',
       `cannot identify the auto-stash entry uniquely, so the ${action} was not attempted; your changes are in an entry labelled "${subject}" in git stash list`,
@@ -1500,6 +1671,12 @@ async function pushAutoStash(
   return created.length === 1 ? created[0]!.sha : undefined;
 }
 
+// 【補足】stash 付き pull の手順:
+// 1. 中断中の操作が無いことを確認 → `fetch --prune` → upstream を検証（ここまでは何も変更しない）
+// 2. pushAutoStash() で変更を stash（変更が無ければ stashed は undefined）
+// 3. `git pull` を実行
+//    - 失敗: この pull が作った merge/rebase 状態だけを中止し、stash を復元してから GitPullFailure を投げる
+//    - 成功: stash を復元し、結果に応じて stashKept / stashRestoreConflict を付けて返す
 async function stashPull(
   cwd: string,
   opts: GitPullOptions,
@@ -1520,11 +1697,15 @@ async function stashPull(
       // Nothing to restore, but the update still failed under the stash
       // flow — report it as such so the client shows git's reason instead
       // of re-offering the same resolution.
+      // 復元するものは無いが、stash フローの下で更新が失敗したことに変わりはない——そのように報告し、
+      // クライアントが同じ解決策を再提示するのではなく git の理由を表示するようにする。
       throw new GitPullFailure('pull_failed', `update failed:\n${detail}`);
     }
     const restore = await restoreStash(cwd, stashed, env);
     // The kept-entry notice, when there is one, leads: it is what the user
     // needs first, and the route caps the message length.
+    // 保持したエントリについての通知がある場合は、それを先頭に置く: ユーザーが最初に必要とする情報であり、
+    // ルート側はメッセージの長さに上限を設けている（後ろが切られても重要な部分が残るように）。
     throw new GitPullFailure(
       'pull_failed',
       restore.restored
@@ -1540,6 +1721,8 @@ async function stashPull(
     // displaced entry needs recovering. Mark the result so the client can
     // keep that notice visible; it is the only record of where the
     // entries went.
+    // 復元処理が通知を残した——エントリを drop できなかった、または押し出されたエントリの復旧が必要。
+    // クライアントがその通知を表示し続けられるよう結果に印を付ける。それがエントリの行き先の唯一の記録だからである。
     return {
       success: true,
       stashKept: true,
@@ -1556,6 +1739,13 @@ async function stashPull(
   };
 }
 
+// 【補足】変更を破棄してから pull する（強制 pull）。手順:
+// 1. 中断中の操作が無いこと、cwd がリポジトリのルートであること（サブディレクトリなら force_unsupported）を確認
+// 2. `fetch --prune` → upstream を検証 → `merge-base --is-ancestor HEAD <upstream>` で fast-forward 可能か確認
+//    （不可なら diverged で拒否。ここまで何も破棄していない）
+// 3. `reset --hard` と `clean -fd` で変更を破棄（無視ファイルは clean に -x が無いので残る）
+// 4. 検証済みの SHA へ `merge --ff-only`
+// realpath で比較するのはシンボリックリンク経由のパスでも同一ディレクトリを正しく判定するため。
 async function forcePull(
   cwd: string,
   env?: Readonly<Record<string, string | undefined>>,
@@ -1569,6 +1759,8 @@ async function forcePull(
   ) {
     // `git reset --hard` acts on the whole repository, so a discard issued
     // from a workspace below the root would also erase changes outside it.
+    // `git reset --hard` はリポジトリ全体に作用するので、ルートより下のワークスペースから破棄を行うと
+    // ワークスペース外の変更まで消してしまう。
     throw new GitPullFailure(
       'force_unsupported',
       'cannot discard changes: the workspace is a subdirectory of its repository, so discarding would also reset changes outside the workspace; resolve them from a terminal',
@@ -1578,6 +1770,9 @@ async function forcePull(
   // on the remote does not pass the check on its stale tracking ref), then
   // refuse unless the update is a fast-forward. A diverged branch would need
   // a merge that could stop on conflicts after the local changes were gone.
+  // 何かを破壊する前に検証する: fetch し（prune 付きなので、リモートで削除されたブランチが古い追跡 ref のせいで
+  // チェックを通過することはない）、更新が fast-forward でなければ拒否する。分岐したブランチは merge が必要になり、
+  // ローカルの変更が消えた後で衝突によって停止しかねない。
   await runGit(cwd, ['fetch', '--prune'], env);
   const validated = await validatedUpstream(cwd, env);
   try {
@@ -1600,6 +1795,12 @@ async function forcePull(
   // refusal after the local changes are already gone. A fast-forward is
   // the same commit whether merged or rebased, so the `rebase` option has
   // nothing to add here.
+  //
+  // 日本語
+  // 検証したまさにそのコミットを SHA で統合する: `git pull` だと再度 fetch してしまうし、シンボリックな
+  // `@{upstream}` でさえ並行した fetch で動き得る——どちらも、ローカルの変更が既に消えた後で、検証済みの
+  // fast-forward を拒否に変えてしまう可能性がある。fast-forward は merge でも rebase でも同じコミットになるので、
+  // ここでは `rebase` オプションは何も加えない。
   let output: string;
   try {
     output = await runGit(cwd, ['merge', '--ff-only', validated], env);
@@ -1609,6 +1810,9 @@ async function forcePull(
     // checkout. Type it: the raw text would send the route's classifier
     // back to dirty_working_tree and the panel would loop on a discard
     // that can never succeed.
+    // 検証済みの fast-forward でも拒否されることはある——例: skip-worktree ビットを持つ追跡ファイルは reset+clean
+    // の後も残り、チェックアウトを妨げる。これを型付きの失敗にする: 生のテキストのままだと、ルート側の分類器が
+    // dirty_working_tree に戻してしまい、パネルは決して成功しない破棄を延々と提案し続けることになる。
     throw new GitPullFailure(
       'pull_failed',
       `discard applied, but the update failed:\n${gitDetail(err)}`,
@@ -1626,6 +1830,15 @@ async function forcePull(
  * that refusal and mirror what a user would do in a terminal — stash around
  * the pull, or discard and pull — with the repository returned to a known
  * state whenever the update itself fails.
+ *
+ * 日本語
+ * リモートから pull（fetch + merge）、または fetch のみを行う。
+ *
+ * `stash` も `force` も無ければ、これまでどおりの素の `git pull` である: 環境の git 設定が適用され、
+ * 汚れた作業ツリーは git によって拒否される。2 つのオプションは、その拒否に対してブランチピッカー（UI）が提示する
+ * 解決策であり、ユーザーがターミナルで行うこと——pull の前後で stash する、または破棄してから pull する——を
+ * 再現する。更新自体が失敗した場合は常にリポジトリを既知の状態に戻す。
+ * 【補足】fetchOnly は `git fetch --all --prune`。呼び出し元: packages/cli/src/serve/routes/workspace-git-branches.ts。
  */
 export async function gitPull(
   cwd: string,
@@ -1639,6 +1852,8 @@ export async function gitPull(
     // A fetch-only request has nothing to stash around or discard for;
     // refuse rather than silently dropping the resolution the caller
     // asked for.
+    // fetch のみのリクエストでは、前後で stash したり破棄したりする対象が無い。呼び出し側が求めた解決策を
+    // 黙って捨てるのではなく拒否する。
     throw new Error('fetchOnly cannot be combined with stash or force');
   }
   if (opts?.fetchOnly) {
@@ -1651,18 +1866,26 @@ export async function gitPull(
   return { success: true, output: output.trim() };
 }
 
+// 【補足】checkout 前の自動 stash エントリに付けるメッセージの接頭辞。
 const CHECKOUT_AUTO_STASH_MESSAGE = 'qwen-code: auto-stash before checkout';
 
 /**
  * The shared stash helpers type their refusals as GitPullFailure; the
  * checkout flows surface the same codes under their own class so the
  * route's contract stays checkout-specific.
+ *
+ * 日本語
+ * 共有の stash ヘルパーは拒否を GitPullFailure として型付けする。チェックアウト系のフローは同じコードを
+ * 自分のクラス（GitCheckoutFailure）で表に出し、ルート側の契約をチェックアウト固有のものに保つ。
+ * 【補足】GitPullFailure 以外のエラーは変換せずにそのまま投げ直す（戻り値型は GitCheckoutFailure だが、throw もあり得る）。
  */
 function asCheckoutFailure(err: unknown): GitCheckoutFailure {
   if (err instanceof GitPullFailure) {
     // The shared helpers only emit operation_in_progress and pull_failed;
     // map the pull-specific code onto the checkout contract instead of
     // widening it with codes a checkout can never produce.
+    // 共有ヘルパーが出すのは operation_in_progress と pull_failed だけである。チェックアウトでは決して起きない
+    // コードで契約を広げるのではなく、pull 固有のコードをチェックアウトの契約に対応付ける。
     const code: GitCheckoutFailureCode =
       err.code === 'operation_in_progress'
         ? 'operation_in_progress'
@@ -1672,6 +1895,7 @@ function asCheckoutFailure(err: unknown): GitCheckoutFailure {
   throw err;
 }
 
+// 【補足】refuseOperationInProgress() のチェックアウト版（失敗を GitCheckoutFailure に変換する）。
 async function refuseCheckoutOperationInProgress(
   cwd: string,
   env?: Readonly<Record<string, string | undefined>>,
@@ -1689,6 +1913,12 @@ async function refuseCheckoutOperationInProgress(
  * alone cannot tell a completed switch from a pre-touch refusal. An empty
  * sha means the probe failed (or HEAD is unborn): identity comparisons
  * must not trust it.
+ *
+ * 日本語
+ * HEAD のブランチ名とコミット。切り替えはコミットを動かさずにブランチのポインタだけを動かすことがある
+ * （現在のコミットを指す ref への切り替え）ので、コミットだけでは「切り替え完了」と「何も触る前の拒否」を
+ * 区別できない。sha が空なら調査に失敗した（または HEAD がまだコミットを持たない unborn 状態）ことを意味し、
+ * 同一性の比較でそれを信用してはならない。
  */
 async function headState(
   cwd: string,
@@ -1717,6 +1947,14 @@ async function headState(
  * attribution only — git's own checkout remains the authority that
  * performs the switch; a resolution diverging from git's can under-report
  * a completed switch but never discards for a refused one.
+ *
+ * 日本語
+ * HEAD が今、`runCheckout(ref)` が着地したはずの場所にあるかどうか: リモート追跡 ref なら接頭辞を除いたローカル名
+ * （runCheckout のどちらの分岐もそのブランチを作成または再利用する）、ローカル名や DWIM（推測による自動作成）の名前なら
+ * そのブランチ自身、detached になる対象（タグ、SHA、完全な ref——git はこれらで HEAD を detached にする）なら ref の
+ * コミット。`checkout HEAD` はその場で破棄するので、HEAD がまったく動いていないことが条件になる。
+ * あくまで事後的な判定にすぎない——切り替えを実行する権威は git 自身のチェックアウトである。git と異なる解決をしても、
+ * 完了した切り替えを過少報告することはあっても、拒否された切り替えのために破棄することは決してない。
  */
 async function headAtCheckoutTarget(
   cwd: string,
@@ -1765,6 +2003,15 @@ async function headAtCheckoutTarget(
  * multi-MB tracked change, silently disabling the completion witness
  * exactly where it is needed. null means the probe failed (or timed out);
  * a completion witness must not trust it.
+ *
+ * 日本語
+ * HEAD に対する追跡ツリーのパッチ（blob ID を含む）の SHA-256。フックがファイルを書き換えると、ステータスコードが
+ * 同じままでもこの値は変わる。ストリームで受けながら逐次ハッシュする——パッチの大きさはワークスペースの編集量に
+ * 比例し、バッファすると数 MB の追跡変更で maxBuffer を超えて失敗し、まさに必要な場面で完了の証拠（witness）が
+ * 黙って無効になってしまうからである。null は調査が失敗（またはタイムアウト）したことを意味し、完了の証拠として
+ * 信用してはならない。
+ * 【補足】`--no-ext-diff --no-textconv` で、リポジトリ設定の外部 diff ドライバ（任意コマンド実行になり得る）を使わせない。
+ * forceCheckout() / stashCheckout() で、チェックアウト失敗時に作業ツリーが変化したか（切り替えが完了したか）の判定に使う。
  */
 function trackedDiff(
   cwd: string,
@@ -1774,6 +2021,10 @@ function trackedDiff(
     // Detached so a timed-out probe can kill the whole process group:
     // the git wrapper may have children of its own (a shim's sleep, a
     // diff driver), and killing only the wrapper would orphan them.
+    // detached にして、タイムアウトした調査がプロセスグループ全体を kill できるようにする:
+    // git のラッパーは自分の子プロセス（shim の sleep や diff ドライバ）を持つことがあり、ラッパーだけを kill すると
+    // それらが孤児プロセスとして残ってしまう。
+    // 【補足】process.kill(-pid) の負の PID はプロセスグループ全体へのシグナル送信（POSIX の仕様）。
     const child = spawn(
       'git',
       ['diff', 'HEAD', '--no-ext-diff', '--no-textconv', '--no-color'],
@@ -1805,9 +2056,12 @@ function trackedDiff(
   });
 }
 
+// 【補足】切り替え自体は完了したが git checkout が失敗を報告した（post-checkout フックの拒否など）ときのメッセージ。
 const SWITCH_COMPLETED_FAILURE =
   'switched, but the checkout reported a failure (a post-checkout hook may have refused)';
 
+// 【補足】変更を破棄してチェックアウトする（gitCheckout の force 指定時）。
+// cwd がリポジトリのルートでなければ force_unsupported で拒否し、`checkout -f` と `clean` で破棄・切り替えを行う。
 async function forceCheckout(
   cwd: string,
   ref: string,
@@ -1821,6 +2075,8 @@ async function forceCheckout(
   ) {
     // A forced checkout acts on the whole repository, so a discard issued
     // from a workspace below the root would also erase changes outside it.
+    // 強制チェックアウトはリポジトリ全体に作用するので、ルートより下のワークスペースから破棄を行うと
+    // ワークスペース外の変更まで消してしまう。
     throw new GitCheckoutFailure(
       'force_unsupported',
       'cannot discard changes: the workspace is a subdirectory of its repository, so discarding would also reset changes outside the workspace; resolve them from a terminal',
@@ -1835,6 +2091,16 @@ async function forceCheckout(
   // The completion probes are read-only; the parked-operation guard stays
   // the LAST statement before the destructive command, so a merge parked
   // while the probes run is still refused.
+  //
+  // 日本語
+  // git は ref の検証と追跡ファイルの変更の破棄を 1 つのアトミックな手順（`checkout -f`）で行う: git が拒否する切り替え
+  // ——解決できない ref、別のワークツリーが使用中のブランチ、skip-worktree の衝突、checkout.guess で無効化された DWIM——
+  // は作業ツリーに触れないので、失敗が確定している切り替えのために何かが破棄されることはない。手書きの ref 事前チェックは
+  // 行わない: git 自身の解決（リモート設定、refspec、DWIM）が権威である。完了判定のための調査は読み取り専用で、
+  // 中断中操作のガードは破壊的コマンドの直前の「最後の」文に置いたままにする。こうすれば調査中に中断された merge も
+  // 拒否される。
+  // 【補足】headBefore / wasDirty / trackedBefore は、チェックアウトが例外を投げたときに「実は切り替えが完了していたか」を
+  // 判定するための事前スナップショット。
   const headBefore = await headState(cwd, env);
   const wasDirty =
     (
@@ -1865,6 +2131,18 @@ async function forceCheckout(
     // qualifies; only a hook restoring the user's exact edit bytes stays
     // indistinguishable. Identity evidence is trusted only when both
     // probes resolved a commit.
+    //
+    // 日本語
+    // post-checkout フックは、git が変更を破棄して HEAD を動かした「後で」拒否することがある。完了は要求された対象に
+    // 帰属させる: HEAD は今、このチェックアウトが着地したはずの場所になければならない。そうすれば、並行する別の主体が
+    // HEAD を別の場所へ動かした場合や、同一性の調査が失敗した場合に、git が拒否した切り替えを「完了」と認定してしまう
+    // ことも、そのために残留物の clean が走ることもない。同一性（ブランチ/コミット）の変化が移動の証拠になる。
+    // HEAD が既に乗っている対象（同じブランチ、同じコミット、HEAD そのもの）は同一性を変えずに破棄するので、
+    // 追跡ツリーがリセットの証拠にならなければならない: 汚れ→きれいになったか、HEAD に対する diff が変化したか
+    // （拒否したフックが追跡ファイルを再び汚すと「きれいなツリー」の読み取りは使えなくなるが、ユーザーの編集は diff から
+    // 消えている）。何も触る前の拒否なら diff はバイト単位で同一のままなので、決して条件を満たさない。区別できないのは、
+    // フックがユーザーの編集とまったく同じバイト列を復元した場合だけである。同一性の証拠は、両方の調査がコミットを
+    // 解決できた場合にのみ信用する。
     const headAfter = await headState(cwd, env);
     const nowClean =
       (
@@ -1908,6 +2186,8 @@ async function forceCheckout(
   }
   // The forced checkout overwrites untracked files in its way but leaves
   // other untracked residue behind; remove it (ignored files are kept).
+  // 強制チェックアウトは邪魔になる未追跡ファイルは上書きするが、それ以外の未追跡の残留物は残す。それを削除する
+  // （無視ファイルは保持される）。
   try {
     await runGit(cwd, ['clean', '-fd'], env);
   } catch (err) {
@@ -1919,6 +2199,11 @@ async function forceCheckout(
   return result;
 }
 
+// 【補足】変更を stash してからチェックアウトする（gitCheckout の stash 指定時）。手順:
+// 1. 中断中の操作が無いことを確認 → pushAutoStash() で変更を stash（ラベルは checkout 用）
+// 2. HEAD の状態を記録し、もう一度中断中操作を確認してから runCheckout()
+// 3. 失敗時: HEAD が動いていれば（フックによる拒否など）stash は保持して報告、動いていなければ stash を復元して報告
+// 4. 成功時: stash は自動では戻さず、結果に stashSha を付けて返す（新ブランチに旧ブランチの変更を適用するかはユーザーが判断）
 async function stashCheckout(
   cwd: string,
   ref: string,
@@ -1939,6 +2224,9 @@ async function stashCheckout(
   // while the identity probe runs must still be refused. The push already
   // succeeded and the tree is clean, so the refusal must name the kept
   // entry — it is the only record of the user's changes.
+  // ガードはチェックアウト直前の最後の文に置いたままにする: 同一性の調査中に中断された merge も拒否しなければならない。
+  // push は既に成功しツリーはきれいなので、拒否のメッセージは保持したエントリを示す必要がある——それがユーザーの
+  // 変更の唯一の記録だからである。
   try {
     await refuseCheckoutOperationInProgress(cwd, env);
   } catch (err) {
@@ -1948,6 +2236,9 @@ async function stashCheckout(
       // the entry exists and is the only record of the user's changes,
       // so it must reach the client even when the guard itself failed
       // untyped.
+      // 詳細より先にエントリを示す: ルート側はクライアントに見せるメッセージの長さを制限している。生の調査失敗も
+      // ここで型付けする——エントリは存在し、ユーザーの変更の唯一の記録なので、ガード自体が型無しで失敗した場合でも
+      // クライアントに届かなければならない。
       const code =
         err instanceof GitCheckoutFailure ? err.code : 'checkout_failed';
       const detail = err instanceof Error ? err.message : String(err);
@@ -1971,6 +2262,13 @@ async function stashCheckout(
     // Any HEAD move keeps the entry — unlike force, no destructive step
     // hangs on attributing the move to this call, and restoring onto a
     // moved HEAD is the hazard.
+    //
+    // 日本語
+    // post-checkout フックは git が HEAD を動かした「後で」拒否することがある。そこでエントリを復元すると、旧ブランチの
+    // 変更をユーザーが今切り替えたばかりのブランチに適用してしまう（しかも問題無く apply できると唯一の記録である
+    // エントリが drop されてしまう）。そのためエントリは保持し、代わりに切り替えが完了したことを報告する。
+    // HEAD がどう動いてもエントリは保持する——force の場合と違い、移動をこの呼び出しに帰属させることに依存する
+    // 破壊的なステップは無く、動いた HEAD の上に復元することこそが危険だからである。
     const headAfter = await headState(cwd, env);
     if (
       headBefore.branch !== headAfter.branch ||
@@ -1978,6 +2276,8 @@ async function stashCheckout(
     ) {
       // Name the kept entry ahead of the git detail: the route bounds the
       // client-visible message, and the entry is the user's only record.
+      // git の詳細より先に保持したエントリを示す: ルート側はクライアントに見せるメッセージを制限しており、
+      // エントリはユーザーの唯一の記録だからである。
       throw new GitCheckoutFailure(
         'checkout_failed',
         stashed === undefined
@@ -1989,6 +2289,8 @@ async function stashCheckout(
     if (stashed === undefined) {
       // Nothing to restore, but the checkout still failed under the stash
       // flow — report git's reason instead of re-offering the resolution.
+      // 復元するものは無いが、stash フローの下でチェックアウトが失敗したことに変わりはない——解決策を再提示するのではなく
+      // git の理由を報告する。
       throw new GitCheckoutFailure(
         'checkout_failed',
         `checkout failed:\n${detail}`,
@@ -1999,6 +2301,8 @@ async function stashCheckout(
     // (the listing or drop failed, or a displaced entry was stored back):
     // report its SHA whenever it is still on the stack, not only when the
     // apply itself failed.
+    // 復元に成功しても通知が空でなければ、エントリは残っている（一覧取得や drop に失敗した、または押し出された
+    // エントリを書き戻した）。apply 自体が失敗した場合に限らず、スタックにまだ残っているなら常にその SHA を報告する。
     const entryKept = !restore.restored || restore.output !== '';
     throw new GitCheckoutFailure(
       'checkout_failed',
@@ -2010,9 +2314,11 @@ async function stashCheckout(
   }
   // The entry is kept: restoring the old branch's changes onto the new one
   // is the user's call, not a side effect of switching.
+  // エントリは保持する: 旧ブランチの変更を新ブランチに復元するかはユーザーが決めることであり、切り替えの副作用ではない。
   return stashed === undefined ? result : { ...result, stashSha: stashed };
 }
 
+// 【補足】コミット結果（作成したコミットの短縮 SHA と件名）。
 export interface GitCommitResult {
   sha: string;
   subject: string;
@@ -2022,6 +2328,13 @@ export interface GitCommitResult {
  * Commit changes. With `all: true`, stages every change in the working tree
  * (including untracked files) via `git add -A` before committing, so the
  * commit matches what the UI displays.
+ *
+ * 日本語
+ * 変更をコミットする。`all: true` の場合は、コミット前に `git add -A` で作業ツリーのすべての変更
+ * （未追跡ファイルを含む）をステージし、コミット内容が UI の表示と一致するようにする。
+ * 【補足】all 指定時は `git write-tree` で現在のインデックスをツリーオブジェクトとして保存しておき、コミットが失敗したら
+ * （pre-commit フックの拒否など）`git read-tree` でステージング状態を元に戻す。
+ * 呼び出し元: packages/cli/src/serve/routes/workspace-git-branches.ts のコミットルート。
  */
 export async function gitCommit(
   cwd: string,
@@ -2032,6 +2345,8 @@ export async function gitCommit(
   // Snapshot the index before `git add -A` so a failed commit (e.g. a
   // rejecting pre-commit hook) can restore the user's original staging
   // instead of leaving the whole working tree staged.
+  // `git add -A` の前にインデックスのスナップショットを取り、コミットが失敗した場合（例: pre-commit フックによる拒否）に
+  // 作業ツリー全体がステージされたまま残るのではなく、ユーザーの元のステージング状態を復元できるようにする。
   let savedIndex: string | null = null;
   if (opts?.all) {
     const tree = (
@@ -2042,6 +2357,8 @@ export async function gitCommit(
     } else {
       // write-tree fails on an unmerged index; add -A would destroy the
       // conflict state with no way to roll back.
+      // write-tree は未マージ（衝突中）のインデックスでは失敗する。そこで add -A すると、ロールバックの手段が無いまま
+      // 衝突状態を壊してしまう。
       const unmerged = (
         await runGit(cwd, ['ls-files', '--unmerged'], env)
       ).trim();
@@ -2065,6 +2382,8 @@ export async function gitCommit(
       await runGit(cwd, ['read-tree', savedIndex], env).catch((rollbackErr) => {
         // A failed rollback leaves the whole `add -A` result staged; surface
         // it so the stale index can be diagnosed instead of failing silently.
+        // ロールバックに失敗すると `add -A` の結果全体がステージされたまま残る。黙って失敗するのではなく、
+        // 古いインデックスを診断できるように表に出す。
         // eslint-disable-next-line no-console
         console.error('git index rollback failed:', rollbackErr);
       });

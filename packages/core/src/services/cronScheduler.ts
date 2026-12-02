@@ -3,7 +3,29 @@
  * In-memory jobs live and die with the process. Durable jobs persist
  * under the user runtime dir (~/.qwen/tmp/<project-hash>/) and survive
  * restarts.
+ *
+ * 日本語
+ * 永続（ファイル保存）タスクに任意で対応する cron スケジューラー。
+ * メモリ上のジョブはプロセスと運命を共にする。永続ジョブはユーザーの実行時ディレクトリ
+ * （~/.qwen/tmp/<project-hash>/）配下に保存され、再起動後も生き残る。
  */
+
+// 【補足】このファイルの役割（追加説明）:
+// cron_create / cron_list / cron_delete ツール（packages/core/src/tools/cron-*.ts）、/loop の
+// 自己ペース起床（tools/loop-wakeup.ts）、デーモンのスケジュールタスク機能を支える中核クラス CronScheduler。
+// - 生成: packages/core/src/config/config.ts の Config.getCronScheduler()（セッションごとに 1 つ）。
+// - 発火の受け手: start(onFire) で渡されるコールバック。CLI の対話 UI
+//   （packages/cli/src/ui/hooks/use-llm-stream.ts）や ACP セッション
+//   （packages/cli/src/acp-integration/session/Session.ts）が、発火したジョブの prompt を
+//   ユーザー入力のようにモデルへ送る。
+// - 主要な仕組み:
+//   1. 1 秒ごとの tick() で、cron 式が現在の分に一致するジョブを発火（ジッター付き）
+//   2. 永続タスクはタスクファイル（cronTasksFile.ts）に保存し、プロジェクト単位のロック
+//      （cronTasksLock.ts）を持つセッションだけが発火させる。ロックの無いセッションは定期的に取得を試みる
+//   3. ファイル監視（fs.watch）で他プロセスによる変更を検知してリロード
+//   4. 所有者不在の間に期限が来たタスクは、引き継ぎ時に missed / catch-up / final として補填発火
+//   5. ゲート（cron-gate.ts）付きタスクは、発火時にシェルコマンドを実行して届けるかどうかを決める
+// 非同期処理の競合（停止後に続行する継続処理、書き込み中のリロード等）を防ぐためのガード用フィールドが多い。
 
 import { closeFileWatcher } from '../utils/file-watcher-cleanup.js';
 import * as fsSync from 'node:fs';
@@ -52,7 +74,9 @@ const debugLogger = createDebugLogger('CRON_SCHEDULER');
 
 /** Max jobs the scheduler keeps in its in-memory map. Also the durable-task
  * load cap and the daemon route's per-file create cap — exported so all three
- * share one source of truth. */
+ * share one source of truth.
+ * （スケジューラーがメモリ上のマップに保持するジョブの最大数。永続タスクの読み込み上限であり、
+ * デーモンのルートでのファイルごとの作成上限でもある ―― 3 つが単一の定義を共有するよう export している） */
 export const MAX_JOBS = 50;
 export const DEFAULT_RECURRING_MAX_AGE_DAYS = 7;
 // Recurring jobs auto-expire this long after creation by default (claw-code
@@ -60,6 +84,12 @@ export const DEFAULT_RECURRING_MAX_AGE_DAYS = 7;
 // a forgotten schedule keeps firing). Age is evaluated at fire time — an
 // aged job fires one final time, then is deleted. Overridable per scheduler
 // instance (see the constructor); Infinity disables expiry.
+//
+// 日本語
+// 繰り返しジョブは、既定では作成からこの期間が経つと自動的に期限切れになる（claw-code と同等:
+// 「今週は毎時 PR を確認して」をカバーしつつ、忘れられたスケジュールが発火し続ける期間に上限を設ける）。
+// 経過時間は発火時に評価される ―― 期限を過ぎたジョブは最後に一度だけ発火し、その後削除される。
+// スケジューラーのインスタンスごとに上書き可能（コンストラクタ参照）。Infinity で期限切れを無効化。
 const DEFAULT_RECURRING_MAX_AGE_MS =
   DEFAULT_RECURRING_MAX_AGE_DAYS * 24 * 60 * 60 * 1000;
 
@@ -67,7 +97,11 @@ const DEFAULT_RECURRING_MAX_AGE_MS =
  * layer: `0` and `Infinity` both disable expiry, positive values pass
  * through, and negative or NaN input falls back to `fallback`.
  * Unit-agnostic — the config layer normalizes days, the scheduler
- * constructor milliseconds. */
+ * constructor milliseconds.
+ * （繰り返しジョブの期限切れ規約を一手に担う関数で、設定層と共有する: `0` と `Infinity` はどちらも
+ * 期限切れを無効化し、正の値はそのまま通し、負の値や NaN は `fallback` に戻す。
+ * 単位には依存しない ―― 設定層は日数を、スケジューラーのコンストラクタはミリ秒を正規化する）
+ * 【補足】NaN は `value > 0` が false になるので fallback に落ちる。 */
 export function normalizeRecurringMaxAge(
   value: number,
   fallback: number,
@@ -76,9 +110,12 @@ export function normalizeRecurringMaxAge(
   return value > 0 ? value : fallback;
 }
 // Recurring: up to 10% of period, capped at 15 minutes.
+// 繰り返し: 周期の最大 10%、上限 15 分。
 const MAX_RECURRING_JITTER_MS = 15 * 60 * 1000;
 // One-shot: up to 90s early for jobs landing on :00 or :30.
+// ワンショット: :00 または :30 に当たるジョブは最大 90 秒早める。
 const MAX_ONESHOT_JITTER_MS = 90 * 1000;
+// 【補足】ロック非保持時に所有権の取得を試みる間隔（5 秒）と、ファイル変更通知をまとめる待ち時間（300ms）。
 const LOCK_PROBE_INTERVAL_MS = 5000;
 const FILE_DEBOUNCE_MS = 300;
 // Loop wakeups (self-paced /loop) align with Claude Code's ScheduleWakeup:
@@ -86,11 +123,22 @@ const FILE_DEBOUNCE_MS = 300;
 // heartbeat for non-finite input. Unlike cron jobs the fire time is exact
 // (second resolution, not minute-rounded) and lives in a separate map — not
 // subject to MAX_JOBS, never durable.
+//
+// 日本語
+// ループの起床（自己ペースの /loop）は Claude Code の ScheduleWakeup に合わせている: 要求された
+// 遅延は [60, 3600] 秒に丸め込まれ、有限でない入力には 1200 秒の既定ハートビートを使う。cron ジョブと
+// 違い発火時刻は正確（分に丸めず秒単位）で、別のマップに保持される ―― MAX_JOBS の対象外で、決して永続化されない。
+// 【補足】WAKEUP_CHAIN_MAX_AGE_MS は起床の連鎖全体に許す最大期間（24 時間）。
 export const WAKEUP_MIN_SECONDS = 60;
 export const WAKEUP_MAX_SECONDS = 3600;
 const WAKEUP_DEFAULT_SECONDS = 1200;
 const WAKEUP_CHAIN_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 
+// 【補足】スケジューラーがメモリ上で扱うジョブ。永続タスク（DurableCronTask）から変換されたものと、
+// セッション限定のものの両方を表す。onFire コールバックにはこの形で渡される。
+//   - expiresAt: 繰り返しジョブの期限（作成時刻 + recurringMaxAgeMs）
+//   - fireAtMs: 発火予定時刻（ワンショットや起床で使う）
+//   - jitterMs: 発火時刻のずらし量（正なら遅らせ、負なら早める）
 export interface CronJob {
   id: string;
   cronExpr: string;
@@ -101,40 +149,58 @@ export interface CronJob {
   fireAtMs?: number;
   lastFiredAt?: number;
   jitterMs: number;
-  /** Persisted under ~/.qwen (per-project) — survives restarts. */
+  /** Persisted under ~/.qwen (per-project) — survives restarts. （~/.qwen 配下（プロジェクト単位）に保存され、再起動後も残る） */
   durable?: boolean;
   /**
    * Id of the session this durable task is bound to. When set, the task fires
    * ONLY in that session (independent of the per-project durable lock), so its
    * transcript is the task's run history; the lock owner never fires it. When
    * absent, the task uses the shared model: only the lock owner fires it.
+   *
+   * 日本語
+   * この永続タスクが束縛されているセッションの ID。設定されている場合、タスクはそのセッションでのみ
+   * 発火する（プロジェクト単位の永続ロックとは無関係）ので、そのトランスクリプトがタスクの実行履歴になる。
+   * ロック所有者はこれを発火させない。無い場合は共有モデルを使う: ロック所有者だけが発火させる。
    */
   boundSessionId?: string;
   /** Whether a daemon-backed consumer should execute this fire in the bound
-   * task session or dispatch it into a fresh child session. */
+   * task session or dispatch it into a fresh child session.
+   * （デーモン側の利用者が、この発火を束縛先のタスクセッションで実行するか、新しい子セッションに
+   * ディスパッチするか） */
   sessionMode?: 'persistent' | 'per_run';
-  /** Model service selected for a fresh per-run session. */
+  /** Model service selected for a fresh per-run session. （per-run の新規セッション用に選択されたモデルサービス） */
   modelServiceId?: string;
-  /** Named group assigned to a fresh per-run session. */
+  /** Named group assigned to a fresh per-run session. （per-run の新規セッションに割り当てる名前付きグループ） */
   groupId?: string;
-  /** Human-readable task label used to name a fresh per-run session. */
+  /** Human-readable task label used to name a fresh per-run session. （per-run の新規セッションの命名に使う、人間が読めるタスク名） */
   name?: string;
   /**
    * On a gated fire only: the task's own prompt, while `prompt` carries the
    * text the gate delivered (its output, or a failure notice). A fresh
    * per-run session is titled from this, as a manual run's is.
+   *
+   * 日本語
+   * ゲート付きの発火でのみ設定される: タスク本来のプロンプト。このとき `prompt` には、ゲートが届けた
+   * テキスト（その出力、または失敗通知）が入っている。per-run の新規セッションは、手動実行と同様に
+   * これを基にタイトルが付けられる。
    */
   taskPrompt?: string;
   delivery?: CronTaskDelivery;
-  /** Identifies one natural fire across persistence and session annotation. */
+  /** Identifies one natural fire across persistence and session annotation. （永続化とセッション注記をまたいで、1 回の自然発火を識別する ID） */
   runId?: string;
-  /** One-shot that was due while no owning session ran — fired late. */
+  /** One-shot that was due while no owning session ran — fired late. （所有セッションが動いていない間に期限が来たワンショット ―― 遅れて発火した） */
   missed?: boolean;
+  // 【補足】TODO 作業の連鎖 ID。発火したプロンプトを特定の TODO 作業の流れに紐付けるために
+  // 利用側が使う【推測】。
   todoWorkChainId?: string;
   /**
    * Shell command the scheduler runs at each fire, outside the model: silence
    * skips the fire, output delivers it with the output attached. See
    * `cron-gate.ts`.
+   *
+   * 日本語
+   * スケジューラーが各発火時にモデルの外で実行するシェルコマンド: 無出力なら発火をスキップし、
+   * 出力があればその出力を添えて届ける。`cron-gate.ts` を参照。
    */
   gate?: string;
   gateStatus?: CronGateStatus;
@@ -142,6 +208,11 @@ export interface CronJob {
    * In-memory only: `cron_create` confirmed this gate with the user or the
    * classifier in this process, so a default-mode session may run it
    * unattended. Never persisted — a reloaded task relies on rules or mode.
+   *
+   * 日本語
+   * メモリ上のみ: このプロセス内で `cron_create` がユーザーまたは分類器にこのゲートを確認済みなので、
+   * 既定モードのセッションでも無人で実行してよい。決して保存されない ―― 再読み込みされたタスクは
+   * ルールまたはモードに頼る。
    */
   gateApproved?: boolean;
 }
@@ -150,6 +221,10 @@ export interface CronJob {
  * A second-resolution, session-only one-shot wakeup used by self-paced
  * `/loop` (loop_wakeup). Kept separate from cron jobs: never persisted,
  * never counted against MAX_JOBS, fired at an exact ms (not minute-rounded).
+ *
+ * 日本語
+ * 自己ペースの `/loop`（loop_wakeup）が使う、秒単位・セッション限定のワンショット起床。cron ジョブとは
+ * 別に保持する: 決して保存されず、MAX_JOBS にも数えられず、正確なミリ秒時刻で発火する（分に丸めない）。
  */
 interface SessionWakeup {
   id: string;
@@ -166,6 +241,13 @@ interface SessionWakeup {
  * and 'final' (aged-out recurring, fired raw one last time) remove their
  * tasks from disk; 'catch-up' (overdue recurring, fired raw) persists the
  * lastFiredAt stamp instead — the task stays scheduled.
+ *
+ * 日本語
+ * 所有者としての読み込み時／引き継ぎ時に検出した補填（catch-up）作業で、onFire の受け口ができるまで
+ * キューに溜めておく。種類によって配信後の処理が決まる:
+ * 'missed'（ワンショット。確認を先に求める 1 つの通知にまとめられる）と 'final'（期限切れの繰り返しジョブ。
+ * 最後に一度そのまま発火する）はタスクをディスクから削除する。'catch-up'（期限超過の繰り返しジョブ。
+ * そのまま発火する）は代わりに lastFiredAt の記録を保存する ―― タスクはスケジュールされたまま残る。
  */
 type PendingFire =
   | { kind: 'missed'; tasks: DurableCronTask[] }
@@ -174,6 +256,11 @@ type PendingFire =
 
 /**
  * Deterministic hash from a string ID, returned as a positive integer.
+ *
+ * 日本語
+ * 文字列 ID から決定的に求めたハッシュを正の整数で返す。
+ * 【補足】Java の String.hashCode() と同じ 31 倍法。`| 0` で 32 ビット整数に切り詰めている。
+ * 同じ ID なら毎回同じジッターになるようにするため（再起動しても発火時刻がぶれない）。
  */
 function hashId(id: string): number {
   let hash = 0;
@@ -188,6 +275,13 @@ function hashId(id: string): number {
  * Recurring jobs: up to 10% of period, capped at 15 minutes (added after fire time).
  * One-shot jobs landing on :00 or :30: up to 90s early (subtracted before fire time).
  * Other one-shot jobs: 0 jitter.
+ *
+ * 日本語
+ * ジョブ ID と cron の周期から決定的なジッター（発火時刻のずらし量）を導出する。
+ * 繰り返しジョブ: 周期の最大 10%、上限 15 分（発火時刻の後ろに加算）。
+ * :00 または :30 に当たるワンショット: 最大 90 秒早める（発火時刻から減算）。
+ * その他のワンショット: ジッター 0。
+ * 【補足】多数のセッション／ユーザーが同じ「毎時 0 分」に一斉に LLM API を叩くのを分散させる目的。
  */
 function computeJitter(
   id: string,
@@ -198,6 +292,7 @@ function computeJitter(
 
   if (recurring) {
     // Estimate period by computing two consecutive fire times
+    // 連続する 2 つの発火時刻を求めて周期を推定する
     const now = new Date();
     try {
       const first = nextFireTime(cronExpr, now);
@@ -215,23 +310,32 @@ function computeJitter(
   // on :00 or :30 — the wall-clock marks humans round to. Checked on the
   // computed fire time rather than the raw minute field, so lists, steps,
   // and ranges that land on those marks are covered too (claw-code parity).
+  //
+  // 日本語
+  // ワンショット: 発火時刻が :00 または :30 ―― 人が丸めがちな時刻 ―― に当たる場合だけ、最大 90 秒
+  // 早めるジッターを適用する。cron の分フィールドそのものではなく計算後の発火時刻で判定するので、
+  // それらの時刻に当たるリスト・ステップ・範囲指定もカバーされる（claw-code と同等）。
   try {
     const next = nextFireTime(cronExpr, new Date());
     if (next.getMinutes() % 30 === 0) {
       // Negative jitter = fire early
+      // 負のジッター = 早めに発火
       return -(hash % MAX_ONESHOT_JITTER_MS);
     }
   } catch {
     // fall through
+    // 何もせず下へ進む
   }
 
   return 0;
 }
 
+// 【補足】ジッター量を分単位に切り上げたもの。tick がスロット（発火すべき分）を見つけられる時間幅に使う。
 function cronJitterWindowMinutes(jitterMs: number): number {
   return Math.ceil(Math.abs(jitterMs) / 60_000);
 }
 
+// 【補足】あるスロットの分（slotMinuteMs）が、現在の tick からジッター幅の範囲内に見えるかどうか。
 function isCronSlotVisibleToTick(
   slotMinuteMs: number,
   currentMs: number,
@@ -248,8 +352,12 @@ function isCronSlotVisibleToTick(
 // Single id scheme, shared with the daemon's scheduled-tasks route via
 // cronTasksFile so route-created and tool-created durable tasks are
 // indistinguishable on disk.
+// 単一の ID 方式。cronTasksFile を介してデーモンの scheduled-tasks ルートと共有しているので、
+// ルート作成とツール作成の永続タスクはディスク上で区別がつかない。
 const generateId = generateCronTaskId;
 
+// 【補足】起床の遅延秒数を [WAKEUP_MIN_SECONDS, WAKEUP_MAX_SECONDS] に丸め込む。NaN/Infinity は既定値。
+// tools/loop-wakeup.ts からも使われる【推測】。
 export function clampWakeupSeconds(delaySeconds: number): number {
   if (!Number.isFinite(delaySeconds)) return WAKEUP_DEFAULT_SECONDS;
   return Math.min(
@@ -261,6 +369,10 @@ export function clampWakeupSeconds(delaySeconds: number): number {
 /**
  * Maps a wakeup onto the minimal CronJob shape onFire consumers read (they
  * only use `prompt`). cronExpr `@wakeup` marks its origin.
+ *
+ * 日本語
+ * 起床を、onFire の利用側が読む最小限の CronJob の形に変換する（利用側は `prompt` しか使わない）。
+ * cronExpr の `@wakeup` が起床由来であることを示す。
  */
 function wakeupToJob(wakeup: SessionWakeup): CronJob {
   return {
@@ -276,34 +388,52 @@ function wakeupToJob(wakeup: SessionWakeup): CronJob {
   };
 }
 
+// 【補足】表示用にプロンプトを 60 文字以内（超える場合は 57 文字 + '...'）に切り詰める。
 function truncatePrompt(prompt: string): string {
   return prompt.length > 60 ? prompt.slice(0, 57) + '...' : prompt;
 }
 
+// 【補足】永続タスクのマップ上のキー。同じタスク ID でも束縛先セッションが違えば別タスクとして扱うため、
+// [sessionId, id] の JSON 文字列をキーにする（例: '[null,"abc12345"]'）。
 function durableTaskKey(id: string, sessionId?: string | null): string {
   return JSON.stringify([sessionId ?? null, id]);
 }
 
+// 【補足】ジョブの jobs マップ上のキー。永続ジョブは durableTaskKey、セッション限定ジョブは ID そのもの。
 function runtimeJobKey(job: CronJob): string {
   return job.durable ? durableTaskKey(job.id, job.boundSessionId) : job.id;
 }
 
 export class CronScheduler {
   // All jobs — session-only and durable — live in this one map.
+  // すべてのジョブ ―― セッション限定も永続も ―― はこの 1 つのマップに入る。
   private jobs = new Map<string, CronJob>();
   // Loop wakeups live separately: second-resolution, never durable, never
   // counted against MAX_JOBS. Delivered through the same onFire as cron.
+  // ループの起床は別に保持する: 秒単位で、決して永続化されず、MAX_JOBS にも数えない。
+  // cron と同じ onFire を通じて届けられる。
   private wakeups = new Map<string, SessionWakeup>();
   // Start of the self-paced wakeup chain — a session-level 24h budget that
   // spans the whole session. Deliberately NOT reset when a wakeup fires or
   // is cancelled: re-arm leaves at most one pending wakeup, so resetting on
   // an empty map would restart the clock every fire and let a continuous
   // loop escape the cap. Reset only by stop()/destroy() (a new session).
+  //
+  // 日本語
+  // 自己ペースの起床連鎖の開始時刻 ―― セッション全体にまたがる、セッション単位の 24 時間の予算。
+  // 起床が発火・キャンセルされてもあえてリセットしない: 再設定では保留中の起床は最大 1 つしか残らないので、
+  // マップが空になったときにリセットすると発火のたびに時計が再スタートし、連続するループが上限を
+  // すり抜けてしまう。リセットするのは stop()/destroy()（新しいセッション）のときだけ。
   private wakeupChainStartedAt: number | null = null;
   // Set once disable() runs (the session's token-limit breaker). Permanent
   // for this scheduler's lifetime — distinct from a stopped-but-restartable
   // timer, so LoopWakeup can reject wakeups that would never fire.
+  // disable()（セッションのトークン上限ブレーカー）が実行されたら一度だけ設定される。このスケジューラーの
+  // 寿命の間ずっと有効 ―― 停止しても再開可能なタイマーとは区別され、LoopWakeup は決して発火しない
+  // 起床を拒否できる。
   private _disabled = false;
+  // 【補足】tick 用の setInterval タイマーと、start() で登録される発火コールバック。
+  // `ReturnType<typeof setInterval>` は Node とブラウザで戻り値型が違うのを吸収する書き方。
   private timer: ReturnType<typeof setInterval> | null = null;
   private onFire: ((job: CronJob) => void) | null = null;
   // Guard a consumer installs when it cannot execute certain durable jobs. A
@@ -313,47 +443,80 @@ export class CronScheduler {
   // leaving the tick for the owning interactive session instead of silently
   // consuming it for work the consumer never ran. Session-only jobs and durable
   // jobs in a consumer that can run them are unaffected (predicate unset/false).
+  //
+  // 日本語
+  // 特定の永続ジョブを実行できない利用側が設定するガード。ヘッドレス実行は `.qwen/loop.md` の
+  // センチネルを展開できないので、そのような永続ジョブをここでスキップ対象にする: すると発火もされず、
+  // 保存済みの発火状態（lastFiredAt の記録／ワンショットの削除）も進められない。これにより、利用側が
+  // 実行していない作業のために tick を黙って消費せず、所有する対話セッションに残しておける。
+  // セッション限定ジョブや、実行できる利用側での永続ジョブには影響しない（述語が未設定か false）。
   private skipDurableFire: ((job: CronJob) => boolean) | null = null;
 
   // --- Durable (file-backed) support ---
+  // --- 永続（ファイル保存）対応 ---
   private durableEnabled = false;
   // Bumped by stop(). Async durable work captures the value before each
   // await and bails if it changed — a continuation that resumes after
   // stop() must not install state (or keep a lock) that stop() already
   // cleaned up or can no longer see.
+  // stop() で増やされる。非同期の永続処理は各 await の前にこの値を控えておき、変わっていたら中断する ――
+  // stop() の後に再開した継続処理が、stop() が既に片付けた（あるいはもう見えない）状態を設定したり、
+  // ロックを持ち続けたりしてはならない。
+  // 【補足】世代番号（generation）によるキャンセル検知は、AbortController を使わない軽量な
+  // 「古い非同期処理を無効化する」パターン。
   private durableGeneration = 0;
   private sessionId: string | null = null;
   // Distinguishes this scheduler's lock from one written by another
   // scheduler instance with the same pid+sessionId (session reload) —
   // adopting such a lock means owning a file whose unlink is in flight.
+  // このスケジューラーのロックを、同じ pid+sessionId を持つ別のスケジューラーインスタンス
+  // （セッションのリロード）が書いたロックと区別する ―― そのようなロックを採用すると、削除処理が
+  // 進行中のファイルを所有することになってしまう。
   private readonly lockId = generateId();
   // Release from a previous stop() that may not have landed yet. A new
   // acquire must wait it out so it can't grab the doomed lock file.
+  // 以前の stop() による、まだ完了していないかもしれない解放処理。新しい取得はその完了を待たなければ
+  // ならない（消される運命のロックファイルを掴まないように）。
   private pendingRelease: Promise<void> | null = null;
+  // 【補足】このセッションがプロジェクト単位の永続ロックを所有しているか（＝未束縛の永続タスクを発火させる担当か）。
   private isOwner = false;
   // Durable ids whose on-disk removal hasn't landed yet — a reload that
   // reads the file before the write completes must not resurrect them.
+  // ディスク上の削除がまだ反映されていない永続 ID ―― 書き込み完了前にファイルを読むリロードが、
+  // それらを復活させてはならない。
   private pendingRemoval = new Set<string>();
   // Durable ids whose initial on-disk write hasn't landed yet — a reload
   // that reads the file before the write completes must not reconcile
   // the live job away (or clear its pendingRemoval guard) as if it had
   // been deleted on disk.
+  // 最初のディスク書き込みがまだ反映されていない永続 ID ―― 書き込み完了前にファイルを読むリロードが、
+  // ディスク上で削除されたかのように生きているジョブを照合で消し去ったり、その pendingRemoval ガードを
+  // 解除したりしてはならない。
   private pendingAdd = new Set<string>();
   // Durable one-shots this continuously-running scheduler loaded while it was
   // eligible to fire them. Cleared on stop so a later enable still treats
   // genuinely overdue work as missed.
+  // この継続稼働中のスケジューラーが、発火させる資格を持っている間に読み込んだ永続ワンショット。
+  // stop 時にクリアされるので、後で再有効化したときも本当に期限切れの作業は missed として扱われる。
   private armedDurableOneShots = new Set<string>();
   // Exact persisted snapshots for active per-run one-shots. The tick removes
   // such a task before its async fresh-session dispatch finishes; retain the
   // original so a rejected dispatch can put the unexecuted task back without
   // dropping route-only fields such as session ownership.
+  // 実行中の per-run ワンショットの、保存されていたままの正確なスナップショット。tick はそのような
+  // タスクを、新規セッションへの非同期ディスパッチが終わる前に削除してしまう。元の内容を保持しておけば、
+  // ディスパッチが拒否されたときに、セッション所有権のようなルート専用フィールドを失わずに
+  // 未実行のタスクを元に戻せる。
   private restorablePerRunOneShots = new Map<
     string,
     { task: DurableCronTask; index: number; runId?: string }
   >();
+  // 【補足】発火により消費済み（ディスクから削除済み）の per-run ワンショットのキー集合。
   private consumedPerRunOneShots = new Set<string>();
   // The durable deletion observation recorded by the task-file mutation that
   // removed each consumed one-shot.
+  // 消費済みの各ワンショットを削除したタスクファイル変更が記録した、永続的な削除の観測結果
+  // （復元時に isCronTaskDeletionObservationIntact で比較する）。
   private consumedPerRunRemovalGenerations = new Map<
     string,
     CronTaskDeletionObservation
@@ -361,9 +524,13 @@ export class CronScheduler {
   // Ids of legacy tasks (a pre-removal `isolated` task with a `condition`
   // precondition) already reported as skipped, so the fail-closed remediation
   // breadcrumb is logged once per task rather than on every file reload.
+  // スキップしたことを既に報告済みの旧タスク（`condition` 前提条件付きの、削除前の `isolated` タスク）の ID。
+  // 安全側に倒した旨の対処案内を、ファイルのリロードのたびではなくタスクごとに 1 回だけログに出すため。
   private warnedLegacyConditionIds = new Set<string>();
   // Ids of bare `runMode: 'isolated'` legacy tasks already warned about — they
   // still run (no safety gate), so this is a one-time behavior-change notice.
+  // 既に警告済みの、前提条件なし `runMode: 'isolated'` 旧タスクの ID ―― これらは引き続き実行される
+  // （安全ゲートが無いため）ので、これは一度だけの動作変更の通知。
   private warnedLegacyRunModeIds = new Set<string>();
   // Durable ids whose lastFiredAt persist is in flight after a fire — the tick
   // (on-time) OR a catch-up delivery. A reload racing that async write reads the
@@ -385,8 +552,26 @@ export class CronScheduler {
   // and can re-fire that slot once. Fully closing that narrow cross-instance
   // window would need a durable stamp (in the tasks file or a lock file); it's
   // accepted here as a sub-second restart-timing edge.
+  //
+  // 日本語
+  // 発火後の lastFiredAt の保存が進行中の永続 ID ―― tick（定刻）による発火でも、補填配信でもよい。
+  // その非同期書き込みと競合するリロードは、ディスク上の古い記録を読むことになるので、同じスロットを
+  // 再検出して再発火してはならない。実際に記録／配信された発火だけがここに入るので、バッファされただけで
+  // 捨てられた補填は入らず、引き続き再検出される。
+  //
+  // ID ごとの参照カウント（単純な Set ではない）: 同じタスクが同時に 2 つの保存を進行中にすることがある
+  // （最初の書き込みが反映される前に再度発火した場合）。最初の完了でクリアすると、2 つ目の書き込みが
+  // まだ保留中なのにガードが外れてしまう。カウントを使えば、その ID の最後の進行中の保存が完了するまで保持される。
+  //
+  // 制限事項: このガードはインスタンス単位のメモリ上の状態。1 つのスケジューラー内で、リロードが保存と
+  // 競合するのは防げる。新しいスケジューラーインスタンス（デーモン再起動、keepalive による復帰、
+  // セッションのリロード）をまたいでは残らない: 新しいインスタンスは空のマップで始まるので、前のインスタンスが
+  // 保存の進行中に死んだ場合、新しい方はディスク上の古い記録を読み、そのスロットを一度だけ再発火しうる。
+  // このインスタンス間の狭い隙間を完全に塞ぐには永続的な記録（タスクファイルかロックファイル内）が必要で、
+  // ここでは 1 秒未満の再起動タイミングの端のケースとして許容している。
   private firePersistPending = new Map<string, number>();
 
+  // 【補足】firePersistPending の参照カウントを増やす／減らす（0 になったら削除）。
   private markFirePersistPending(ids: Iterable<string>): void {
     for (const id of ids) {
       this.firePersistPending.set(
@@ -403,6 +588,7 @@ export class CronScheduler {
       else this.firePersistPending.delete(id);
     }
   }
+  // 【補足】タスクファイルの変更監視、ロック取得の定期プローブ、ファイル変更通知のデバウンス用タイマー。
   private fileWatcher: fsSync.FSWatcher | null = null;
   private lockProbeTimer: ReturnType<typeof setInterval> | null = null;
   private debounceTimer: ReturnType<typeof setTimeout> | null = null;
@@ -410,17 +596,28 @@ export class CronScheduler {
   // fires its job via forceFireJob after a short delay so integration
   // tests don't wait for the wall-clock minute boundary. Cleared on
   // stop()/destroy() so a session teardown never leaks a pending fire.
+  // テスト専用の自動発火タイマー（QWEN_CODE_TEST_CRON_FAST）。各タイマーは短い遅延の後に
+  // forceFireJob でジョブを発火させるので、結合テストが壁時計の分の境目を待たずに済む。
+  // stop()/destroy() でクリアされるので、セッションの終了処理で保留中の発火が漏れることはない。
   private testFireTimers = new Map<string, ReturnType<typeof setTimeout>>();
   // Catch-up work detected before start() installed onFire — flushed
   // through onFire as soon as it exists.
+  // start() が onFire を設定する前に検出された補填作業 ―― onFire ができ次第、それを通して吐き出される。
   private pendingFires: PendingFire[] = [];
   // Fire-and-forget writes (tick persists, delivered missed-fire
   // removals), chained so stop() can hold the lock until they land — a
   // successor reading the file pre-write would re-run the same work.
+  // 結果を待たない書き込み（tick による保存、配信済みの missed 発火の削除）を数珠つなぎにしたもの。
+  // stop() がそれらの完了までロックを保持できるようにする ―― 書き込み前のファイルを読んだ後継者は、
+  // 同じ作業を再実行してしまうため。
+  // 【補足】`this.pendingPersist = this.pendingPersist.then(...)` の形で Promise を連結し、書き込みを
+  // 順番に実行させる（簡易的な非同期キュー）。
   private pendingPersist: Promise<void> = Promise.resolve();
 
   /** Age after which recurring jobs expire, evaluated at fire time.
-   * Infinity = never expire. Guarded in the constructor. */
+   * Infinity = never expire. Guarded in the constructor.
+   * （繰り返しジョブが期限切れになる経過時間。発火時に評価する。Infinity = 期限切れなし。
+   * コンストラクタで値を検査済み） */
   private readonly recurringMaxAgeMs: number;
 
   /** `projectRoot` anchors durable storage; without it only session-only
@@ -430,7 +627,13 @@ export class CronScheduler {
    * constructor and the config layer: `0` and `Infinity` both mean
    * "never expire" — so a direct caller passing `0` gets disabled
    * expiry, not the default — while negative or NaN input falls back to
-   * the 7-day default rather than expiring everything at birth. */
+   * the 7-day default rather than expiring everything at birth.
+   * （`projectRoot` は永続ストレージの基準。無い場合はセッション限定ジョブだけが動く。本番では
+   * `Config.getCronScheduler()` 経由で生成され、常にこれ（と設定された `recurringMaxAgeMs`）が渡される。
+   * `normalizeRecurringMaxAge` がこのコンストラクタと設定層の両方の期限切れ規約を担う: `0` と `Infinity` は
+   * どちらも「期限切れなし」を意味する ―― したがって直接 `0` を渡した呼び出し側は既定値ではなく期限切れ無効に
+   * なる ―― 一方、負の値や NaN は生成直後にすべてを期限切れにするのではなく、7 日の既定値に戻る）
+   * 【補足】options.runGate はゲート実行関数（cron-gate.ts の createCronGateRunner() の戻り値）。 */
   constructor(
     private readonly projectRoot: string | null = null,
     recurringMaxAgeMs: number = DEFAULT_RECURRING_MAX_AGE_MS,

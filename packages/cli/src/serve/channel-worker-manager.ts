@@ -30,6 +30,23 @@ import {
   ChannelControlWorkspaceLimitError,
 } from './channel-control-capacity.js';
 
+// 【補足】このファイルの役割: デーモン全体で「どのチャネルを動かすか（チャネル選択）」を管理する
+// ChannelWorkerManager を実装する。下位の ChannelWorkerGroup（channel-worker-group.ts。ワークスペースごとの
+// ワーカー群）を生成・差し替えし、確定済みの選択（committedSelection）と遷移状態（transition）を保持する。
+// 主な呼び出し元:
+//   - run-qwen-serve.ts（createChannelWorkerManager({...}) で生成、起動時の startInitial、ワークスペースの drain/削除連携）
+//   - routes/workspace-channel-control.ts（チャネルの開始・停止・リロード API）
+//   - channel-management-service.ts（設定保存後のチャネル有効化など）
+//   - server.ts（状態表示）
+// 設計上の要点:
+//   1. すべての変更操作は enqueue() による「レーン（lane）」で直列化される。Promise チェーンを
+//      ミューテックス代わりに使い、前の操作が終わってから次の操作が始まる（Java の単一スレッド Executor に近い）。
+//   2. 変更の失敗は ChannelWorkerControlError に分類され、ロールバックの成否を含めて HTTP 応答へ伝わる。
+//   3. lease（実体は run-qwen-serve.ts のチャネルサービス用 pidfile 予約）を、チャネルが有効な間だけ保持する。
+//   4. draining（シャットダウン中）・hardKilled（同期 kill 済み）で新規操作を拒否する。
+//
+// 【補足】UI・API に公開される遷移状態: idle（待機）/ starting（初回起動中）/ reconciling（構成変更中）/
+// stopping（停止中）/ rolling_back（失敗からの巻き戻し中）。
 export type ChannelWorkerControlTransition =
   | 'idle'
   | 'starting'
@@ -37,6 +54,8 @@ export type ChannelWorkerControlTransition =
   | 'stopping'
   | 'rolling_back';
 
+// 【補足】マネージャーの公開状態。selection は確定済みの選択（null = 無効）、
+// pendingSelection は変更中に目標としている選択、workers は各ワークスペースのワーカー状態。
 export interface ChannelWorkerControlState {
   enabled: boolean;
   selection: ServeChannelSelection | null;
@@ -45,12 +64,16 @@ export interface ChannelWorkerControlState {
   workers: ChannelWorkerGroupSnapshot[];
 }
 
+// 【補足】選択変更の結果。changed=何か変わったか、replaced=既存の選択を置き換えたか、
+// partial=要求したチャネルの一部しか接続できていないか。
 export interface ChannelWorkerSetResult {
   changed: boolean;
   replaced: boolean;
   partial: boolean;
   state: ChannelWorkerControlState;
-  /** Internal HTTP status hint; omitted from the response body. */
+  /** Internal HTTP status hint; omitted from the response body. （内部用の HTTP ステータスのヒント。レスポンス本文には含めない） */
+  // 【補足】true（チャネルが無効 → 有効になった）のとき routes/workspace-channel-control.ts が 201 Created を返し、
+  // それ以外は 200 を返す。応答前に分割代入で取り除かれる。
   created?: boolean;
 }
 
@@ -59,6 +82,11 @@ export interface ChannelWorkerStopResult {
   state: ChannelWorkerControlState;
 }
 
+// 【補足】チャネル制御操作の失敗。code は HTTP 応答の分類に使われる:
+//   channel_worker_start_failed / channel_worker_stop_failed … 起動・停止の失敗
+//   channel_worker_not_enabled … リロード対象のワーカーがない
+//   channel_runtime_owner_mismatch … チャネルが期待したワークスペースに属していない
+//   daemon_draining … デーモンがシャットダウン中
 export class ChannelWorkerControlError extends Error {
   readonly code:
     | 'channel_worker_start_failed'
@@ -93,6 +121,12 @@ export class ChannelWorkerControlError extends Error {
   }
 }
 
+// 【補足】createChannelWorkerManager() の引数。すべて run-qwen-serve.ts から注入される:
+//   resolveGroups … チャネル選択を「ワークスペースごとのグループ」に解決する（channel-workspace-grouping.ts 経由）
+//   createGroup   … ChannelWorkerGroup を生成する（createChannelWorkerGroup）
+//   reserveLease / releaseLease … チャネルサービスの pidfile（他プロセスとの排他）を予約・解放する
+//   initialLeaseReserved … 起動時点ですでに予約済みか
+//   onCommittedSelection / onStateChange … 確定・状態変化の通知
 export interface CreateChannelWorkerManagerOptions {
   resolveGroups: (
     selection: ServeChannelSelection,
@@ -109,6 +143,9 @@ export interface CreateChannelWorkerManagerOptions {
   onStateChange?: (state: ChannelWorkerControlState) => void;
 }
 
+// 【補足】マネージャーの公開インターフェース。setSelection（選択の置き換え）、setChannelEnabled（1 チャネルの有効/無効）、
+// addChannels（追加のみ）、stopSelection（全停止）、reload / reloadWorkspace（強制再起動）、
+// refreshWorkspaces（ワークスペース構成の変化に追従）、shutdown / killAllSync（終了）など。
 export interface ChannelWorkerManager {
   startInitial(selection: ServeChannelSelection): Promise<void>;
   setSelection(
@@ -125,6 +162,12 @@ export interface ChannelWorkerManager {
    * already committed are left alone, and a committed `all` selection is never
    * rewritten. `precondition` is evaluated in the lane too, immediately before
    * anything is committed; when it returns false nothing changes.
+   *
+   * 日本語
+   * 確定済みの選択に名前を追加する。その選択の読み取りは制御レーンの中で行うので、結果はそれより前に
+   * キューに入ったすべての変更の上に積み上がる。すでに確定済みの名前はそのまま残し、確定済みの
+   * `all` 選択は決して書き換えない。`precondition` もレーンの中で、何かを確定する直前に評価され、
+   * false を返した場合は何も変わらない。
    */
   addChannels(
     names: readonly string[],
@@ -161,6 +204,8 @@ export interface ChannelWorkerManager {
   killAllSync(): void;
 }
 
+// 【補足】「このチャネルはこのワークスペースが所有しているはず」という期待値。
+// 別のワークスペースに解決されたら channel_runtime_owner_mismatch として拒否する（誤操作防止）。
 export interface ChannelWorkerRequiredOwner {
   name: string;
   workspaceCwd: string;
@@ -172,6 +217,7 @@ const DISABLED_SNAPSHOT: ChannelWorkerSnapshot = {
   channels: [],
 };
 
+// 【補足】選択・グループのディープコピー。内部状態を外部と共有しないための防御的コピー。
 function cloneSelection(
   selection: ServeChannelSelection,
 ): ServeChannelSelection {
@@ -201,6 +247,7 @@ function selectionsEqual(
   return left.names.every((name, index) => name === right.names[index]);
 }
 
+// 【補足】要求したチャネル（requestedChannels）のうち、接続済み（channels）でないものが 1 つでもあれば部分成功。
 function isPartial(workers: readonly ChannelWorkerGroupSnapshot[]): boolean {
   return workers.some((worker) => {
     if (!worker.requestedChannels) return false;
@@ -216,6 +263,7 @@ function groupIncludesName(
   return group.selection.mode === 'all' || group.selection.names.includes(name);
 }
 
+// 【補足】解決後のグループで、指定チャネルを含むワークスペースがちょうど 1 つで、それが期待したものかを検証する。
 function assertRequiredOwner(
   targetGroups: readonly ChannelWorkspaceGroup[],
   requiredOwner: ChannelWorkerRequiredOwner,
@@ -238,6 +286,7 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+// 【補足】起動エラー（supervisor 由来またはグループの reconcile 由来）から、チャネル接続失敗の詳細を取り出す。
 function startupFailureDetails(error: unknown): {
   startupFailures?: readonly ChannelStartupAttemptFailure[];
   startupFailuresTruncated?: boolean;
@@ -259,6 +308,14 @@ function startupFailureDetails(error: unknown): {
   };
 }
 
+// 【補足】ChannelWorkerManager を生成するファクトリ関数。状態はクロージャ内のローカル変数で保持する:
+//   committedSelection / committedGroups … 最後に確定した選択とグループ構成
+//   pendingSelection / transition … 変更中の目標と遷移状態
+//   group … 現在の ChannelWorkerGroup（チャネル無効時は undefined）
+//   leaseReserved … pidfile を予約中か
+//   draining … shutdown 開始後（新規操作を拒否）/ hardKilled … killAllSync 済み（進行中の操作も中断）
+//   lane … 操作を直列化する Promise チェーンの末尾
+//   workspaceDrains … drain 中のワークスペース（グループ作り直し時に引き継ぐ）
 export function createChannelWorkerManager(
   opts: CreateChannelWorkerManagerOptions,
 ): ChannelWorkerManager {
@@ -288,6 +345,10 @@ export function createChannelWorkerManager(
     opts.onStateChange?.(snapshot());
   };
 
+  // 【補足】操作を直列化するレーン。`<T>` はジェネリクス（Java と同様だが、アロー関数では引数の前に書く）。
+  // 前の操作が成功しても失敗しても（then の第 2 引数）次の operation を実行する。lane 自体は
+  // 結果を捨てて常に成功する Promise にしておき、1 つの失敗が後続の操作を巻き込まないようにする。
+  // 呼び出し元には operation 自身の結果（成功・失敗）をそのまま返す。
   const enqueue = <T>(operation: () => Promise<T>): Promise<T> => {
     const result = lane.then(operation, operation);
     lane = result.then(
@@ -303,6 +364,7 @@ export function createChannelWorkerManager(
       'Daemon is shutting down.',
     );
 
+  // 【補足】lease（pidfile）の予約・解放。二重予約・二重解放を防ぐため leaseReserved フラグで冪等にしている。
   const reserve = (selection: ServeChannelSelection) => {
     if (leaseReserved) return;
     opts.reserveLease(selection);
@@ -315,6 +377,7 @@ export function createChannelWorkerManager(
     leaseReserved = false;
   };
 
+  // 【補足】遷移状態を更新して通知する。状態表示 API がリアルタイムに進捗を見られるようにするため。
   const setTransition = (
     next: ChannelWorkerControlTransition,
     pending?: ServeChannelSelection,
@@ -324,6 +387,7 @@ export function createChannelWorkerManager(
     notify();
   };
 
+  // 【補足】変更成功時に選択とグループ構成を確定し、遷移を idle に戻して通知する。
   const commit = (
     selection: ServeChannelSelection | undefined,
     groups: readonly ChannelWorkspaceGroup[],
@@ -336,6 +400,8 @@ export function createChannelWorkerManager(
     notify();
   };
 
+  // 【補足】下位からの各種エラーを ChannelWorkerControlError に変換する。ワークスペース数の上限エラーはそのまま返す。
+  // reconcile エラーなら stopFailed を見て stop/start のどちらの失敗かを決め、ロールバック情報を引き継ぐ。
   const classifyFailure = (
     error: unknown,
     fallbackCode: 'channel_worker_start_failed' | 'channel_worker_stop_failed',
@@ -363,6 +429,14 @@ export function createChannelWorkerManager(
     );
   };
 
+  // 【補足】選択を適用する中核処理（必ずレーン内から呼ばれる）。手順:
+  //   1. 同じ選択でワーカーが健全なら何もしない（changed: false）。
+  //   2. 遷移を starting / reconciling にし、選択をワークスペースごとのグループに解決、上限確認、lease 予約。
+  //   3. グループがまだなければ新規作成して start()。失敗したら停止・lease 解放して rolledBack を報告。
+  //      initial（起動時）は lease が最初から予約済みなので、失敗時も解放しない。
+  //   4. グループがあれば reconcile() で差分適用。失敗時は classifyFailure で分類して投げる。
+  //   5. 成功したら commit して結果を返す。
+  // hardKilled はどの await の後でも再確認する（await 中に killAllSync が呼ばれ得るため）。
   const applySelection = async (
     selection: ServeChannelSelection,
     initial: boolean,
@@ -492,6 +566,8 @@ export function createChannelWorkerManager(
     }
   };
 
+  // 【補足】確定済みのチャネル名一覧。`all` 選択の場合は名前が設定に現れないので、
+  // 実際のワーカーが要求・接続しているチャネル名を集めて返す。
   const committedChannelNames = (): string[] => {
     if (!committedSelection) return [];
     if (committedSelection.mode === 'names') {
@@ -506,6 +582,7 @@ export function createChannelWorkerManager(
     return [...names];
   };
 
+  // 【補足】稼働中のワーカーの中で、指定チャネルを持つものがちょうど 1 つで、期待したワークスペースのものかを検証する。
   const assertCommittedOwner = (
     requiredOwner: ChannelWorkerRequiredOwner,
   ): void => {
@@ -528,6 +605,7 @@ export function createChannelWorkerManager(
     }
   };
 
+  // 【補足】全ワーカーを停止し lease を解放して、選択を「なし」で確定する（レーン内から呼ばれる）。
   const stopSelectionNow = async (): Promise<ChannelWorkerStopResult> => {
     const hadState = group !== undefined || leaseReserved;
     if (!hadState) {
@@ -555,6 +633,8 @@ export function createChannelWorkerManager(
         await applySelection(selection, true);
       });
     },
+    // 【補足】以下の公開メソッドは共通して、draining なら即座に拒否し、そうでなければ enqueue で
+    // レーンに積んで直列実行する（setSelection は選択の丸ごと置き換え）。
     setSelection(selection, requiredOwner) {
       if (draining) {
         return Promise.reject(drainingError());
@@ -586,6 +666,7 @@ export function createChannelWorkerManager(
         );
       });
     },
+    // 【補足】1 チャネルだけを有効化・無効化する。無効化で残りが空になったら全停止する。
     setChannelEnabled(owner, enabled) {
       if (draining) {
         return Promise.reject(drainingError());
@@ -628,6 +709,8 @@ export function createChannelWorkerManager(
       }
       return enqueue(stopSelectionNow);
     },
+    // 【補足】確定済みの選択で全ワーカーを強制的に再起動する（設定ファイル変更の反映用）。
+    // 戻り値はプライマリ（なければ先頭）のワーカーのスナップショット。
     reload() {
       if (draining) {
         return Promise.reject(drainingError());
@@ -666,6 +749,8 @@ export function createChannelWorkerManager(
         );
       });
     },
+    // 【補足】指定ワークスペースのワーカーだけを強制的に再起動する。そのワークスペースが本当に
+    // name のチャネルを所有していることを事前に検証する。
     reloadWorkspace(workspaceCwd, name) {
       if (draining) {
         return Promise.reject(drainingError());
@@ -735,6 +820,8 @@ export function createChannelWorkerManager(
     primarySnapshot: () => group?.primarySnapshot() ?? { ...DISABLED_SNAPSHOT },
     snapshots: () => group?.snapshots() ?? [],
     committedChannelNames,
+    // 【補足】Webhook 投入とメッセージ配信はレーンを通さず即座にグループへ転送する（高頻度で、構成変更と直列化する必要がないため）。
+    // `as ReturnType<...>` は型アサーションで、reject 済み Promise の型をメソッドの戻り値型に合わせているだけ。
     enqueueWebhookTask(task) {
       if (!group || draining) {
         return Promise.reject(
@@ -761,6 +848,7 @@ export function createChannelWorkerManager(
       }
       return group.deliverChannelMessage(request, workspaceCwd);
     },
+    // 【補足】ワークスペースの drain 開始・取り消し。グループが後で作り直されても引き継げるよう、マネージャー側でも記録する。
     beginWorkspaceDrain(workspaceCwd) {
       workspaceDrains.add(workspaceCwd);
       group?.beginWorkspaceDrain(workspaceCwd);
@@ -772,6 +860,9 @@ export function createChannelWorkerManager(
     workspaceActivity(workspaceCwd) {
       return group?.workspaceActivity(workspaceCwd) ?? 0;
     },
+    // 【補足】ワークスペースのワーカーを外す。permanent なら確定済みの選択・グループ構成からも
+    // そのワークスペースのチャネルを取り除き、残りが空なら全停止する。グループ側の削除失敗と
+    // マネージャー状態の更新失敗が両方起きた場合は AggregateError（複数のエラーを束ねる標準の例外）で両方を伝える。
     removeWorkspace(workspaceCwd, options) {
       return enqueue(async () => {
         try {
@@ -829,6 +920,7 @@ export function createChannelWorkerManager(
         notify();
       });
     },
+    // 【補足】ワークスペースの登録・信頼状態の変化に追従して、確定済みの選択を再解決し reconcile する（強制再起動はしない）。
     refreshWorkspaces() {
       return enqueue(async () => {
         if (!group || !committedSelection) return;
@@ -851,6 +943,7 @@ export function createChannelWorkerManager(
       });
     },
     workerChanged: notify,
+    // 【補足】デーモン終了時の正常停止。draining を立てて新規操作を拒否し、レーンに積まれた操作の後で全停止する。
     shutdown() {
       draining = true;
       return enqueue(async () => {
@@ -868,6 +961,8 @@ export function createChannelWorkerManager(
         commit(undefined, []);
       });
     },
+    // 【補足】同期的な強制終了（プロセス終了ハンドラ用）。レーンを待たずに子プロセスを kill し、
+    // hardKilled により進行中の操作も以後の await 後に中断させる。
     killAllSync() {
       draining = true;
       hardKilled = true;

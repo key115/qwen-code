@@ -13,7 +13,23 @@
  * `capability-parity.test.ts` checks against the code; `legacy` and `absent`
  * carry a reason instead. The matrix reports; it never requires a difference
  * to be closed.
+ *
+ * 日本語
+ * 機能パリティ（同等性）の対応表（issue #15075）: `qwen serve` の機能タグのうち、
+ * Managed Agent（マネージド実行基盤）側がどれを提供しているかを示す。
+ *
+ * 旧来（legacy）のタグはすべてちょうど 1 行を持つので、Managed 側での判断なしに新しい
+ * タグを追加することはできない。`managed` は Managed 側の根拠（evidence）を挙げ、
+ * `capability-parity.test.ts` がそれをコードと突き合わせて検証する。`legacy` と `absent`
+ * は根拠の代わりに理由を持つ。この対応表は報告するだけで、差分を埋めることを要求はしない。
  */
+
+// 【補足】このファイルの役割: 旧来のローカルデーモン（`qwen serve`）と Managed Agent
+// （packages/managed-agent-server の Java 実装【推測】）の機能差を、データとして
+// 一元管理する。`Record<ServeFeature, ParityRow>` 型にしているので、
+// SERVE_CAPABILITY_REGISTRY に新しいタグが追加されると、ここに行を足さない限り
+// 型エラーになる（追加漏れをコンパイル時に検出する仕組み）。
+// 利用者は主に capability-parity.test.ts（根拠トークンの検証と対応表の固定）。
 
 import {
   SERVE_CAPABILITY_REGISTRY,
@@ -25,14 +41,22 @@ import {
  * committed twin by the test. This module stays pure data and pure functions:
  * it ships in `dist`, where a path resolved from the source tree would be
  * wrong and the fixture, which lives in another package, is absent.
+ *
+ * 日本語
+ * 呼び出し側が渡す、Managed 側のルートのラベルとテンプレート。テストがコミット済みの
+ * 「双子（twin）」ファイルから読み取る。このモジュールは純粋なデータと純粋関数だけに
+ * とどめる。`dist` に同梱されるため、ソースツリーから解決したパスは誤りになり、
+ * 別パッケージにあるフィクスチャも存在しないから。
  */
 export interface ManagedSurfaceSet {
-  /** `SurfaceRegistry` capability of each route; a twin repeats its label. */
+  /** `SurfaceRegistry` capability of each route; a twin repeats its label. （各ルートの `SurfaceRegistry` の capability 名。双子のルートは同じラベルを繰り返す） */
   labels: ReadonlySet<string>;
-  /** Every route template, as the twin records it. */
+  /** Every route template, as the twin records it. （双子ファイルに記録された全ルートのテンプレート） */
   routes: ReadonlySet<string>;
 }
 
+// 【補足】対応表の 3 列: 旧来のみ / 両方 / Managed のみ。`as const` で読み取り専用タプルにし、
+// 次の行で要素のリテラル型ユニオンを ParityColumn として導出している。
 export const PARITY_COLUMNS = ['legacy only', 'both', 'managed only'] as const;
 
 export type ParityColumn = (typeof PARITY_COLUMNS)[number];
@@ -41,12 +65,17 @@ export type ParityColumn = (typeof PARITY_COLUMNS)[number];
  * `managed`: the Managed path stands behind the tag, naming its evidence.
  * `legacy`: a legacy-daemon concern the Managed control plane does not own.
  * `absent`: a Managed gap, with the reason it is deliberately absent.
+ *
+ * 日本語
+ * `managed`: Managed 側がそのタグを提供しており、根拠を挙げる。
+ * `legacy`: 旧来のデーモン固有の関心事で、Managed のコントロールプレーンは扱わない。
+ * `absent`: Managed 側の欠落で、意図的に無い理由を付ける。
  */
 export type ParityStanding = 'managed' | 'legacy' | 'absent';
 
 export interface ParityRow {
   standing: ParityStanding;
-  /** `managed` evidence tags, plus the row's reason for `legacy`/`absent`. */
+  /** `managed` evidence tags, plus the row's reason for `legacy`/`absent`. （`managed` なら根拠トークン（カンマ区切り）、`legacy`/`absent` ならその行の理由） */
   evidence: string;
 }
 
@@ -59,6 +88,18 @@ export interface ParityRow {
  *   route in the committed twin.
  * - `docs:<path>`: the file exists (documented behavior with no route or
  *   tool to point at).
+ *
+ * 日本語
+ * 根拠トークンは Managed 側のコードを指し、種類ごとに指し示す先と照合される:
+ *
+ * - `tool:<name>`: Hosted Workspace のプロファイルがそのツールを宣言している。
+ * - `surface:<capability>`: `SurfaceRegistry.Capability` に、コミット済みの双子ファイル上で
+ *   マウントされたルートがある。
+ * - `docs:<path>`: そのファイルが存在する（指し示せるルートやツールが無い、文書化された
+ *   振る舞い）。
+ *
+ * 【補足】下の LEGACY_ONLY / NO_MANAGED_EQUIVALENT は、理由文字列から `legacy` / `absent`
+ * の行を作る小さなヘルパー（対応表を読みやすくするため）。
  */
 const LEGACY_ONLY = (reason: string): ParityRow => ({
   standing: 'legacy',
@@ -69,9 +110,10 @@ const NO_MANAGED_EQUIVALENT = (reason: string): ParityRow => ({
   evidence: reason,
 });
 
-/** The Managed standing of each legacy tag, keyed by the registry. */
+/** The Managed standing of each legacy tag, keyed by the registry. （各旧来タグの Managed 側での立ち位置。キーはレジストリのタグ） */
 export const CAPABILITY_PARITY: Record<ServeFeature, ParityRow> = {
   // --- transport and daemon discovery: only the Control plane serves these ---
+  // （--- トランスポートとデーモン発見: これらはコントロールプレーンだけが提供する ---）
   health: LEGACY_ONLY('managed deploys behind its own probes, not /health'),
   daemon_status: LEGACY_ONLY('no daemon status document in Managed'),
   daemon_update: LEGACY_ONLY('Managed upgrades are deployments'),
@@ -269,6 +311,9 @@ export const CAPABILITY_PARITY: Record<ServeFeature, ParityRow> = {
   // Fixed-interval /loop: cron_create passes a gate through to the
   // definition, probed before each firing by the same gateCommandError the
   // daemon's scheduled-task gate uses, so a quiet watch spends no turn.
+  // （固定間隔の /loop: cron_create はゲートを定義にそのまま渡し、デーモンの
+  // スケジュールタスクのゲートと同じ gateCommandError で各発火の前に確認するので、
+  // 変化の無い監視ではターンを消費しない）
   scheduled_task_gate: {
     standing: 'managed',
     evidence: 'tool:cron_create',
@@ -333,6 +378,14 @@ export const CAPABILITY_PARITY: Record<ServeFeature, ParityRow> = {
   // configuration, and Managed answers `supported: false` unless the Harness
   // advertises `session-mcp-management/1`. The routes are mounted either way,
   // so the row claims the surface and records both limits here.
+  //
+  // 日本語
+  // Managed はセッションの MCP サーバーを Harness 経由で、リビジョン確認付き・冪等に
+  // 管理する（追加・編集・削除・有効化・無効化・再読み込み・再起動）。違いは 2 つ:
+  // デーモンのルートはワークスペース単位の設定を変更するのに対し、Managed は Harness が
+  // `session-mcp-management/1` を広告しない限り `supported: false` を返す。どちらの場合も
+  // ルートはマウントされているので、この行はその経路を提供していると主張し、両方の制限を
+  // ここに記録する。
   workspace_mcp_manage: {
     standing: 'managed',
     evidence: 'surface:MCP_MANAGEMENT',
@@ -643,6 +696,8 @@ export const CAPABILITY_PARITY: Record<ServeFeature, ParityRow> = {
   // The Managed terminal is a WebSocket upgrade; its admission ticket is
   // minted over the labelled terminal-ticket route, with the design as
   // secondary evidence.
+  // （Managed のターミナルは WebSocket のアップグレードで、その入場チケットはラベル付きの
+  // terminal-ticket ルートで発行される。設計文書は補助的な根拠）
   web_terminal: {
     standing: 'managed',
     evidence:
@@ -650,6 +705,8 @@ export const CAPABILITY_PARITY: Record<ServeFeature, ParityRow> = {
   },
 };
 
+// 【補足】capabilityParityMatrix() の戻り値。プロパティ名に空白を含むので引用符付きの
+// キーになっている。'managed only' は旧来タグを持たないので ServeFeature ではなく string。
 export interface CapabilityParityMatrix {
   'legacy only': ServeFeature[];
   both: ServeFeature[];
@@ -662,9 +719,17 @@ export interface CapabilityParityMatrix {
  * rather than capabilities the daemon lacks; the two-column reading above
  * already accounts for them, so listing them as "managed only" would only
  * restate that.
+ *
+ * 日本語
+ * 旧来のタグが背後に無い Managed のルートラベルと、それぞれがパリティの主張ではない理由。
+ * これらはデーモンに欠けている機能ではなく、デーモンが別の形でモデル化している
+ * Managed の操作である。上の 2 列での読み方で既に説明がついているので、
+ * 「managed only」として列挙しても同じことを言い直すだけになる。
+ * 【補足】managedOnlyLabels() はこの集合に含まれるラベルを「Managed のみ」列から除外する。
  */
 export const MANAGED_ONLY_NOT_A_GAP = new Set([
   // Covered by a legacy tag the row maps at a different granularity.
+  // （行が別の粒度で対応付けている旧来タグでカバーされているもの）
   'SESSION_GET',
   'SESSION_RENAME',
   'SESSION_DELETE',
@@ -687,6 +752,7 @@ export const MANAGED_ONLY_NOT_A_GAP = new Set([
   'WORKSPACE_FILES_READ',
   'WORKSPACE_FILES_UPLOAD_QUERY',
   // Tenant resources and admission the daemon has no counterpart for.
+  // （デーモンに対応物の無い、テナントのリソースと入場制御）
   'AGENT_DEFINITION_GET',
   'AGENT_DEFINITION_UPDATE',
   'AUTOMATION_CREATE',
@@ -698,18 +764,26 @@ export const MANAGED_ONLY_NOT_A_GAP = new Set([
   'CHANNEL_DELIVERY_LIST',
   'RUNTIME_NODE_LIST',
   // Loopback operator registration has no client capability.
+  // （ループバック（ローカル）の運用者向け登録で、クライアント向けの機能ではない）
   'EXTERNAL_STORAGE_REGISTER',
   'EXTERNAL_WORKSPACE_MATERIALIZE',
   // Internal relay MCP leg the Hosted Harness connects back to, behind the
   // relay credential, never a client capability.
+  // （Hosted Harness が中継用の資格情報を使って接続し返す内部の中継 MCP 区間。
+  // クライアント向けの機能ではない）
   'INTERNAL_CLIENT_FILES_MCP',
   // Internal work poll and request replies the Hosted Harness calls with its
   // bearer token to claim released Sessions and answer requests for the ones
   // it holds, never a client capability.
+  // （Hosted Harness が自身のベアラートークンで呼ぶ内部の作業ポーリングとリクエスト応答。
+  // 解放されたセッションを引き取り、保持中のセッションへのリクエストに答えるためのもので、
+  // クライアント向けの機能ではない）
   'HARNESS_WORK_POLL',
   'HARNESS_WORK_REPLY',
   // Internal writer and publication routes: between the control plane and its
   // own stores, behind writer credentials, never a client capability.
+  // （内部の書き込み・公開ルート: コントロールプレーンと自身のストアの間のもので、
+  // 書き込み用資格情報の背後にあり、クライアント向けの機能ではない）
   'PUB_ADMISSION_PREPARE',
   'PUB_FINISH',
   'PUB_FINISHED',
@@ -750,6 +824,10 @@ export const MANAGED_ONLY_NOT_A_GAP = new Set([
   // adapter deployment (tenant header + isolated internal listener), never a
   // client capability. The PR-watch binding/injection routes are the same
   // trusted-adapter surface for bound-session proactive delivery.
+  // （内部のチャネルアダプター経路: コントロールプレーンと信頼されたアダプターの
+  // デプロイ（テナントヘッダー + 隔離された内部リスナー）の間のもので、クライアント向けの
+  // 機能ではない。PR 監視のバインド / 注入ルートも、紐付けられたセッションへの能動的な
+  // 配信のための同じ信頼済みアダプター経路）
   'CHANNEL_ADAPTER_REGISTER',
   'CHANNEL_ADAPTER_DISCONNECT',
   'CHANNEL_ADAPTER_INBOUND',
@@ -775,6 +853,19 @@ export const MANAGED_ONLY_NOT_A_GAP = new Set([
  * `SESSION_RECOVERY_QUERY` reads a Session's recovery state and
  * `SESSION_RECOVERY_RECHECK` re-runs its recovery checks.
  * Personal MemoryStore create/list differs from Workspace memory-file CRUD.
+ *
+ * 日本語
+ * 対応表が「旧来側に対応物なし」として報告する Managed の機能。各エントリーは除外ではなく
+ * 本物の差分で、Managed 側は提供しているが `SERVE_CAPABILITY_REGISTRY` にはタグが無い。
+ * このリストを固定することで列がチェックされる（判断なしにルートが追加・削除されると
+ * テストスイートが失敗する）一方、対応表を読む人にはそのシグナルが見えたまま残る。
+ *
+ * extension 系のラベルは Managed のパッケージのライフサイクルを表し、その
+ * セッション固定（Session-pinned）の契約はデーモンの拡張 API とは異なる。
+ * `SESSION_CONTEXT_COMPRESSION` はセッションのコンテキストを圧縮し、
+ * `SESSION_RECOVERY_QUERY` はセッションの復旧状態を読み、
+ * `SESSION_RECOVERY_RECHECK` は復旧チェックを再実行する。
+ * 個人用 MemoryStore の作成・一覧は、ワークスペースのメモリーファイルの CRUD とは異なる。
  */
 export const MANAGED_ONLY_REPORTED: readonly string[] = [
   'CLIENT_FILES_REGISTER',
@@ -808,7 +899,9 @@ export const MANAGED_ONLY_REPORTED: readonly string[] = [
 ];
 
 /**
- * Every `surface:` target a row cites, so a claim is one place only. */
+ * Every `surface:` target a row cites, so a claim is one place only.
+ * （いずれかの行が引用している `surface:` の対象すべて。主張が 1 か所だけになるようにする）
+ * 【補足】`managed` 行の evidence をカンマで分割し、`surface:XXX` の XXX を集める。 */
 function citedLabels(): Set<string> {
   const cited = new Set<string>();
   for (const row of Object.values(CAPABILITY_PARITY)) {
@@ -825,6 +918,12 @@ function citedLabels(): Set<string> {
  * The Managed route labels no row cites: a route the Managed control plane
  * serves with no legacy tag behind it. Derived from the twin, so a newly
  * mounted route shows up here instead of needing a hand edit.
+ *
+ * 日本語
+ * どの行からも引用されていない Managed のルートラベル: Managed のコントロールプレーンが
+ * 提供しているが、背後に旧来のタグが無いルート。双子ファイルから導出するので、
+ * 新たにマウントされたルートは手作業の編集なしにここに現れる
+ * （MANAGED_ONLY_NOT_A_GAP に含まれるものは除き、名前順にソートして返す）。
  */
 export function managedOnlyLabels(surface: ManagedSurfaceSet): string[] {
   const cited = citedLabels();
@@ -834,6 +933,9 @@ export function managedOnlyLabels(surface: ManagedSurfaceSet): string[] {
     .sort();
 }
 
+// 【補足】3 列の対応表を組み立てる。レジストリの各タグを、managed なら「both」、
+// legacy / absent なら「legacy only」に振り分け、「managed only」は managedOnlyLabels()
+// の結果を使う。
 export function capabilityParityMatrix(
   surface: ManagedSurfaceSet,
 ): CapabilityParityMatrix {

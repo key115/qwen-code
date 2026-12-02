@@ -16,12 +16,26 @@ import {
   type ConversationRootIdentity,
 } from '../../utils/conversation-directory-identity.js';
 
+// 【補足】このファイルの役割: standalone 会話セッションの削除を「クラッシュ安全」に行うための
+// 先行書き込みジャーナル（write-ahead journal）。削除は 2 段階で、各段階の開始前にレコードを書く:
+//   1. prepared: 削除対象（セッション ID・トランスクリプト位置・ルート/ディレクトリの device+inode）を記録
+//   2. staged:   ディレクトリを ".deleting" 名へ退避した後に記録（prepared と内容は phase 以外同一）
+//   3. 完了後 clear() でレコードを消す
+// デーモン再起動時は listSessionIds()/read() で未完了の削除を見つけ、再開または巻き戻す。
+// 保存先: <stableBaseDir>/conversations/deletions/delete-<uuid>.<phase>.json（権限 0600、ディレクトリ 0700）。
+// 生成: packages/cli/src/serve/server.ts、利用: packages/cli/src/serve/conversations/standalone-session-service.ts。
+// 全操作で「ディレクトリが同じ実体か（device+inode）」を再検証し、すり替え・改ざんを検出したら
+// StandaloneDeletionJournalError('compromised') を投げる（安全側に倒す設計）。
+
+// 【補足】定数: ジャーナルのサブディレクトリ名、1 レコードの最大バイト数、保存用セッション ID の形式、
+// ジャーナルファイル名の形式（UUID とフェーズを抽出する正規表現）。
 const JOURNAL_DIRECTORY = 'deletions';
 const MAX_RECORD_BYTES = 8 * 1024;
 const STORAGE_SESSION_ID_PATTERN = /^[0-9a-fA-F-]{32,36}$/;
 const JOURNAL_FILE_PATTERN =
   /^delete-([0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})\.(prepared|staged)\.json$/;
 
+// 【補足】レコードに保存される同一性情報。JSON にシリアライズするため number（安全整数の範囲）で持つ。
 export interface StandaloneDeletionRootIdentity {
   canonicalPath: string;
   device: number;
@@ -46,6 +60,8 @@ export type StandaloneDeletionDirectory =
       inodeVerifiable: boolean;
     };
 
+// 【補足】レコード本体。V1 は旧形式（読み取りのみ対応）、V2 はトランスクリプト（会話ログ）の親ディレクトリの
+// 同一性も持ち、書き込みは V2 のみ許可される。version で判別する判別共用体。
 interface StandaloneDeletionRecordBase {
   phase: 'prepared' | 'staged';
   sessionId: string;
@@ -75,6 +91,7 @@ export interface StandaloneDeletionJournalEntry {
   staged?: StandaloneDeletionRecord;
 }
 
+// 【補足】conflict=既にレコードがある等の競合（状態の前提違い）、compromised=改ざん・すり替え・不正形式の検出。
 export type StandaloneDeletionJournalErrorReason = 'conflict' | 'compromised';
 
 export class StandaloneDeletionJournalError extends Error {
@@ -94,18 +111,31 @@ export class StandaloneDeletionJournalError extends Error {
 // compare a private replacement tree EQUAL to the real one (#11848).
 // `inodeVerifiable` is `ino !== 0n` — with exact ids the only unverifiable
 // case left is a volume reporting no id at all (FAT/exFAT/SMB-style).
+//
+// 日本語
+// ジャーナル内部の同一性ペア。これらはメモリ上のみ（`directoryIdentities` にキャッシュされ、
+// 開いている永続化用ディレクトリハンドルが保持する）で、レコードにはシリアライズされない。
+// そのためファイルシステムの ID を bigint のまま保持する: 64 ビットのファイル ID が JS の
+// 安全整数範囲を超えるボリューム（NTFS）でも端から端まで正確になる。number ベースの `Stats`
+// では異なる 2 つのディレクトリが丸められて同じ同一性になり、下の差し替えチェックが
+// 私的な置換ツリーを本物と「等しい」と判定してしまう（#11848）。
+// `inodeVerifiable` は `ino !== 0n` — 正確な ID であれば、検証不能なのは ID をまったく報告しない
+// ボリューム（FAT/exFAT/SMB 系）だけになる。
 interface DirectoryIdentity {
   device: bigint;
   inode: bigint;
   inodeVerifiable: boolean;
 }
 
+// 【補足】fsync 用に開いたままのディレクトリハンドルと、その期待同一性の組。
 interface DurableDirectory {
   path: string;
   identity: DirectoryIdentity;
   handle: fs.FileHandle;
 }
 
+// 【補足】レコードの unlink は済んだがディレクトリの fsync に失敗した clear() を保持する。
+// メモリ上で「まだ存在する」扱いにし、次回 clear() で fsync を再試行する。
 interface PendingJournalClear {
   entry: StandaloneDeletionJournalEntry;
   directory: DurableDirectory;
@@ -115,6 +145,8 @@ function isMissing(error: unknown): boolean {
   return (error as NodeJS.ErrnoException).code === 'ENOENT';
 }
 
+// 【補足】呼び出し側から渡されたセッション ID を検証・正規化する。不正ならパストラバーサル等を
+// 防ぐため compromised として拒否する（ID はファイル名の一部になるため）。
 function parseSessionId(value: string): string {
   const parsed = parseCallerSuppliedSessionId(value);
   if (parsed.kind !== 'valid') {
@@ -123,6 +155,7 @@ function parseSessionId(value: string): string {
   return parsed.sessionId;
 }
 
+// 【補足】device が一致し、inode 検証可能なら inode も一致すれば同一ディレクトリとみなす。
 function sameDirectoryIdentity(
   left: DirectoryIdentity,
   right: DirectoryIdentity,
@@ -153,6 +186,23 @@ function sameDirectoryIdentity(
 //   (`Number.isSafeInteger(ino) && ino > 0`). Applying it to the exact
 //   bigint ids this module now stats would report every >2^53 NTFS id
 //   unverifiable and re-open #11848.
+//
+// 日本語
+// 検証可能性は bigint の非ゼロ規則: `{ bigint: true }` の stats ではファイルシステムの ID が正確なので、
+// 検証不能なのは ID をまったく報告しないボリューム（`ino === 0` — FAT/exFAT/SMB 系）だけである。
+// そのようなボリュームでは上の比較関数は device のみの比較に劣化し、同一デバイス上のどの 2 つの
+// ジャーナルディレクトリも等しいと判定される — これは受け入れ済みのフェイルオープン（fail-open）で、
+// そこで拒否するとそれらのボリュームではジャーナルがまったく使えなくなるためである。
+//
+// この規則は関数呼び出しではなくここで再記述しており、2 つの代替案はいずれも意図的に退けている
+// （この再記述は cli 側の判定関数の宣言箇所 utils/conversation-directory-identity.ts の台帳に記載済み）:
+// - core の `hasVerifiableInode`（packages/core/src/utils/file-identity.ts）は同じ非ゼロ規則で
+//   `number | bigint` を受け付けるが、このモジュールは serve のエントリから読み込まれ、core を
+//   import グラフに含めない — serve/managed-scratch-workspace.ts がまさにこの判定関数について
+//   記録しているバンドル閉包（bundle-closure）上のトレードオフである。
+// - cli にある同名の number 型の判定関数は「別の」規則（`Number.isSafeInteger(ino) && ino > 0`）である。
+//   このモジュールが現在取得している正確な bigint ID にそれを適用すると、2^53 を超える NTFS の ID が
+//   すべて検証不能と判定され、#11848 が再発する。
 function directoryIdentityOf(stat: BigIntStats): DirectoryIdentity {
   return {
     device: stat.dev,
@@ -161,6 +211,8 @@ function directoryIdentityOf(stat: BigIntStats): DirectoryIdentity {
   };
 }
 
+// 【補足】オブジェクトのキー集合が expected（ソート済み前提）と完全一致するか。余分なキーを持つ
+// 改ざんレコードを拒否するために使う。
 function exactKeys(
   value: Record<string, unknown>,
   expected: readonly string[],
@@ -172,6 +224,8 @@ function exactKeys(
   );
 }
 
+// 【補足】`value is Record<...>` はユーザー定義型ガード（type guard）。true を返した分岐では
+// TypeScript が value の型をその型に絞り込む（Java の instanceof パターンマッチに近い）。
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
@@ -180,6 +234,8 @@ function isIdentityNumber(value: unknown): value is number {
   return Number.isSafeInteger(value) && (value as number) >= 0;
 }
 
+// 【補足】device/inode/inodeVerifiable（と pathField が true なら canonicalPath）を検証して取り出す。
+// inodeVerifiable と inode===0 の整合性も確認する。不正なら undefined。
 function parseIdentity(
   value: unknown,
   pathField: boolean,
@@ -210,6 +266,10 @@ function parseIdentity(
   };
 }
 
+// 【補足】ディスクから読んだ（または書き込もうとする）レコードを厳格に検証する。
+// キー集合の完全一致、phase・sessionId の一致、ルート同一性が現在のルートと一致すること、
+// ディレクトリ名がセッション ID から導出される名前と一致すること等を確認し、1 つでも
+// 外れれば compromised。戻り値は検証済みの値だけで再構築した新しいオブジェクト（余計なものを持ち込まない）。
 function parseRecord(
   value: unknown,
   expectedSessionId: string,
@@ -333,6 +393,7 @@ function parseRecord(
   };
 }
 
+// 【補足】staged レコードが prepared レコードと phase 以外まったく同じかを JSON 文字列比較で確認する。
 function sameImmutableRecord(
   prepared: StandaloneDeletionRecord,
   staged: StandaloneDeletionRecord,
@@ -342,6 +403,11 @@ function sameImmutableRecord(
   );
 }
 
+// 【補足】ジャーナル本体。フィールド:
+// - stateDirectory / journalDirectory: <base>/conversations と <base>/conversations/deletions。
+// - directoryIdentities: 3 つの管理ディレクトリについて初回観測時の同一性を記憶し、以後の差し替えを検出する。
+// - canonicalBaseDir: base の realpath。途中で変わったら compromised。
+// - pendingClears: fsync 未完了の clear（PendingJournalClear 参照）。
 export class StandaloneDeletionJournal {
   private readonly stateDirectory: string;
   private readonly journalDirectory: string;
@@ -357,6 +423,8 @@ export class StandaloneDeletionJournal {
     this.journalDirectory = path.join(this.stateDirectory, JOURNAL_DIRECTORY);
   }
 
+  // 【補足】そのセッションの削除レコード（prepared か staged）が存在するか。存在すれば
+  // standalone-session-service.ts 側は削除進行中としてセッションを扱わない。
   async hasRecord(rawSessionId: string): Promise<boolean> {
     const sessionId = parseSessionId(rawSessionId);
     const identity = await this.inspectJournalDirectory();
@@ -369,6 +437,7 @@ export class StandaloneDeletionJournal {
     return exists;
   }
 
+  // 【補足】未完了の削除レコードを持つセッション ID を最大 limit 件（ソート順）返す。起動時の回復処理で使われる。
   async listSessionIds(limit = 32): Promise<string[]> {
     const ids = new Set(this.pendingClears.keys());
     const identity = await this.inspectJournalDirectory();
@@ -392,6 +461,7 @@ export class StandaloneDeletionJournal {
     return [...ids].sort().slice(0, Math.max(0, limit));
   }
 
+  // 【補足】prepared/staged を読み、整合性（staged があるなら prepared も必須かつ同一内容）を確認して返す。
   async read(
     rawSessionId: string,
     currentRoot: ConversationRootIdentity,
@@ -413,6 +483,7 @@ export class StandaloneDeletionJournal {
     return { prepared, ...(staged ? { staged } : {}) };
   }
 
+  // 【補足】第 1 段階のレコードを書く。既存レコードがあれば conflict。
   async writePrepared(
     record: StandaloneDeletionRecordV2,
     currentRoot: ConversationRootIdentity,
@@ -432,6 +503,7 @@ export class StandaloneDeletionJournal {
     await this.writePhase(validated);
   }
 
+  // 【補足】第 2 段階のレコードを書く。prepared が存在し staged がまだ無く、内容が同一であることが前提。
   async writeStaged(
     record: StandaloneDeletionRecordV2,
     currentRoot: ConversationRootIdentity,
@@ -451,6 +523,8 @@ export class StandaloneDeletionJournal {
     await this.writePhase(validated);
   }
 
+  // 【補足】削除完了後にレコードを消す。staged → prepared の順に unlink してからディレクトリを fsync する。
+  // unlink 後の fsync で失敗した場合は pendingClears に保持し（ハンドルも開いたまま）、次回 clear で再試行する。
   async clear(
     rawSessionId: string,
     currentRoot: ConversationRootIdentity,
@@ -521,6 +595,11 @@ export class StandaloneDeletionJournal {
     );
   }
 
+  // 【補足】レコードファイルを安全に読む手順:
+  // 1. lstat でファイル属性を確認（通常ファイル・リンク数 1・サイズ・権限 0600・所有者）。
+  // 2. O_NOFOLLOW で開き（シンボリックリンクなら ELOOP → compromised）、開いたハンドルの stat が
+  //    lstat と同じ実体・サイズであることを確認（開く間のすり替え検出）。
+  // 3. JSON として解析し parseRecord で厳格に検証する。
   private async readPhase(
     sessionId: string,
     phase: 'prepared' | 'staged',
@@ -571,6 +650,11 @@ export class StandaloneDeletionJournal {
     }
   }
 
+  // 【補足】レコードをアトミックに書く手順（一時ファイル + rename の定石）:
+  // 1. ジャーナルディレクトリを用意し、対象ファイルが無いことを確認。
+  // 2. 一時ファイルを O_CREAT|O_EXCL（既存なら失敗）で 0600 作成し、書き込み・fsync。
+  // 3. ディレクトリ同一性と対象不在を再確認してから rename し、ディレクトリを fsync して永続化。
+  // 失敗時は一時ファイルを削除。EEXIST は conflict に変換する。
   private async writePhase(record: StandaloneDeletionRecordV2): Promise<void> {
     const serialized = `${JSON.stringify(record)}\n`;
     if (Buffer.byteLength(serialized) > MAX_RECORD_BYTES) {
@@ -619,6 +703,7 @@ export class StandaloneDeletionJournal {
     }
   }
 
+  // 【補足】base → conversations（0700 必須）→ deletions の順にディレクトリを作成し、親を fsync する。
   private async ensureJournalDirectory(): Promise<DirectoryIdentity> {
     await this.ensureStateDirectory(this.stableBaseDir, false);
     const owner = await this.ensureStateDirectory(this.stateDirectory, true);
@@ -644,6 +729,8 @@ export class StandaloneDeletionJournal {
     return (await this.inspectJournalDirectory())!;
   }
 
+  // 【補足】ディレクトリを（必要なら親から再帰的に）作成する。作成前後で親の同一性が変わっていないこと、
+  // 親を fsync して作成を永続化することを確認する。ルート（dirname が自分自身）まで来たら compromised。
   private async ensureStateDirectory(
     directory: string,
     requirePrivate: boolean,
@@ -679,6 +766,7 @@ export class StandaloneDeletionJournal {
     return this.inspectPrivateDirectory(directory, requirePrivate);
   }
 
+  // 【補足】base ディレクトリと conversations ディレクトリを検査し、base の realpath が以前と同じかを確認する。
   private async inspectStateParent(): Promise<void> {
     await this.inspectPrivateDirectory(this.stableBaseDir, false);
     const canonical = await fs.realpath(this.stableBaseDir);
@@ -692,6 +780,7 @@ export class StandaloneDeletionJournal {
     await this.inspectPrivateDirectory(this.stateDirectory);
   }
 
+  // 【補足】ジャーナルディレクトリを検査して同一性を返す。まだ存在しなければ undefined（レコード無し扱い）。
   private async inspectJournalDirectory(): Promise<
     DirectoryIdentity | undefined
   > {
@@ -713,6 +802,11 @@ export class StandaloneDeletionJournal {
     // `hasVerifiableInode` then reports false on both sides of a comparison,
     // and a complete private replacement of the journal tree compares EQUAL
     // to the original (#11848).
+    // `{ bigint: true }`: この同一性に基づく差し替えチェックは 64 ビットの NTFS ファイル ID を正確に
+    // 見る必要がある — number ベースの `Stats` では丸められ、`hasVerifiableInode` が比較の両側で
+    // false を報告し、ジャーナルツリーの完全な私的置換が元のものと「等しい」と判定されてしまう（#11848）。
+    // 【補足】このあと: シンボリックリンク・非ディレクトリ・（POSIX で）権限 0700 以外・他ユーザー所有を拒否し、
+    // 管理対象の 3 ディレクトリについては初回の同一性と比較する。一度見たディレクトリが消えたのも compromised。
     let stat: BigIntStats;
     try {
       stat = await fs.lstat(directory, { bigint: true });
@@ -758,6 +852,8 @@ export class StandaloneDeletionJournal {
     }
   }
 
+  // 【補足】レコードファイルとして許される条件: 通常ファイル、非シンボリックリンク、ハードリンク数 1
+  // （別の場所からの改ざんを防ぐ）、サイズ 1〜MAX_RECORD_BYTES、POSIX では 0600 かつ自ユーザー所有。
   private assertRecordFile(stat: Awaited<ReturnType<typeof fs.lstat>>): void {
     if (
       !stat.isFile() ||
@@ -802,6 +898,7 @@ export class StandaloneDeletionJournal {
     }
   }
 
+  // 【補足】fsync のためにディレクトリを O_NOFOLLOW で開き、開いた実体が期待同一性と一致することを確認する。
   private async openDurableDirectory(
     directory: string,
     expected: DirectoryIdentity,
@@ -832,6 +929,8 @@ export class StandaloneDeletionJournal {
     }
   }
 
+  // 【補足】開いておいたディレクトリハンドルを fsync し、前後で同一性を再確認する。
+  // Windows はディレクトリ fsync が EACCES/EINVAL/EPERM で失敗しうるため、それらは無視する。
   private async syncDurableDirectory(
     directory: DurableDirectory,
   ): Promise<void> {

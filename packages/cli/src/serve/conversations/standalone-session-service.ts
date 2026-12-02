@@ -4,6 +4,20 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: `qwen serve` デーモンの「standalone セッション」（特定プロジェクトに属さない
+// Live 会話。Conversations ルート直下の専用ディレクトリ conversation-<hash> を作業ディレクトリとする）の
+// 作成・取得・一覧・復元（load/resume）・名前変更・エクスポート・アーカイブ・削除を一手に担うサービス層。
+// - 生成: packages/cli/src/serve/server.ts（new StandaloneSessionService({...})）。
+// - 主な呼び出し元: packages/cli/src/serve/routes/standalone-sessions.ts（/standalone/sessions 系 HTTP ルート）、
+//   packages/cli/src/serve/live/live-task-service.ts（スケジュールタスク実行での createWithInitialPrompt 等）、
+//   packages/cli/src/serve/create-sub-session.ts（子セッション作成）、routes/session.ts / acp-http/dispatch.ts（互換経路）。
+// - 下位層: ACP ブリッジ（runtime.bridge = ACP 子プロセスを管理する @qwen-code/acp-bridge）、
+//   ConversationWorkspace（conversation-workspace.ts: ディレクトリの同一性検証）、
+//   StandaloneDeletionJournal（standalone-deletion-journal.ts: 削除のクラッシュ回復用ジャーナル）、
+//   SessionArchiveCoordinator（server/session-archive.ts: セッション ID 単位の共有/排他ロック）。
+// 設計上の要点: 「安全に完了 or ロールバックできない」状況では runtime を終端隔離（terminal quarantine）して
+// 以後の作成を止める（fail closed）。ディスク上の状態とメモリ上の状態のずれを常に疑い、再検証を多用する。
+
 import {
   applySessionStartupConfig,
   isSessionStartupConfigError,
@@ -100,6 +114,11 @@ import {
   recordDaemonError,
 } from '@qwen-code/qwen-code-core/telemetry/daemon-tracing.js';
 
+// 【補足】セッション作成が失敗したときの診断情報（運用者向けテレメトリ/ログに出す）。
+// phase = どの段階で失敗したか、reason = 失敗原因の分類、dispatchState = ACP 子プロセスへ
+// 作成要求を送ったか（送っていれば相手側に残骸がある可能性）、cleanupOutcome = 後始末の結果。
+// TypeScript の文字列リテラルのユニオン型（'a' | 'b'）は Java の enum に近いが、実体はただの文字列。
+// recordCreationFailure() で OpenTelemetry 属性に変換され、エラーオブジェクトにも添付される。
 interface CreationDiagnostic {
   sessionId: string;
   relatedSessionId?: string;
@@ -130,6 +149,8 @@ interface CreationDiagnostic {
     | 'unknown';
 }
 
+// 【補足】1 回の作成試行を表す可変オブジェクト。createInternal() で生成し、createUnderExclusive() 等が
+// 処理を進めるたびに diagnostic.phase などを書き換える（参照渡しで状態を共有する）。cause は根本原因のエラー。
 interface CreationAttempt {
   diagnostic: CreationDiagnostic;
   cause?: unknown;
@@ -137,6 +158,8 @@ interface CreationAttempt {
 
 const debugLogger = createDebugLogger('STANDALONE_SESSION_SERVICE');
 
+// 【補足】このサービスが投げるエラーコード一覧。HTTP ステータスへの変換は
+// packages/cli/src/serve/server/error-response.ts 側で行われる。クライアントはこの code で分岐する。
 export type StandaloneSessionServiceErrorCode =
   | 'invalid_request'
   | 'standalone_session_not_found'
@@ -155,6 +178,10 @@ export type StandaloneSessionServiceErrorCode =
   | 'transcript_deletion_outcome_unknown'
   | 'working_directory_recovery_failed';
 
+// 【補足】このサービス固有の例外クラス。retryable = クライアントが再試行してよいか、
+// capacity = ACP 子プロセス数の上限超過時の内訳（429/503 応答で返す）。
+// コンストラクタ引数の `readonly code` のように修飾子付き引数は TypeScript の
+// 「パラメータプロパティ」で、Java でいうフィールド宣言＋代入を一度に書く省略記法。
 export class StandaloneSessionServiceError extends Error {
   override readonly name = 'StandaloneSessionServiceError';
   creationDiagnostic?: Readonly<CreationDiagnostic>;
@@ -171,6 +198,8 @@ export class StandaloneSessionServiceError extends Error {
   }
 }
 
+// 【補足】POST /standalone/sessions のリクエスト。sessionId はクライアント側が決める UUID（冪等性のため）。
+// startupConfig = 起動時に適用する設定（モデル等）、modelServiceId = 使用するモデルサービス、approvalMode = ツール承認モード。
 export interface CreateStandaloneSessionRequest {
   startupConfig?: SessionStartupConfig;
   sessionId: string;
@@ -178,6 +207,8 @@ export interface CreateStandaloneSessionRequest {
   approvalMode?: ApprovalMode;
 }
 
+// 【補足】子セッション（親 standalone セッションから派生するサブセッション）作成要求。
+// promptId は最初に送るプロンプトの ID、sourceType/sourceId はスケジュールタスク等の発生元識別に使う。
 export interface CreateStandaloneChildSessionRequest
   extends CreateStandaloneSessionRequest {
   parentSessionId: string;
@@ -186,17 +217,21 @@ export interface CreateStandaloneChildSessionRequest
   sourceId?: string;
 }
 
+// 【補足】作成結果。projectlessOutputDirectory = このセッション専用の作業ディレクトリ（エージェントの cwd）。
 export interface CreatedStandaloneSession {
   session: BridgeSession;
   projectlessOutputDirectory: string;
   workingDirectory: { state: 'ready' };
 }
 
+// 【補足】GET /standalone/session-options の応答型。Omit<T, K> は型 T からプロパティ K を除いた型を作る
+// ユーティリティ型（Java には直接の対応なし）。ワークスペースのパス等の内部情報をクライアントに出さないため除外している。
 export type StandaloneSessionOptions = Omit<
   ServeWorkspaceProvidersStatus,
   'workspaceCwd' | 'acpChannelLive'
 >;
 
+// 【補足】repairDirectory() の結果。'recreated' は作業ディレクトリが消えていたので空で作り直したことを示す。
 export interface StandaloneSessionDirectoryResult {
   sessionId: string;
   projectlessOutputDirectory: string;
@@ -211,6 +246,9 @@ export interface StandaloneSessionMetadataResult {
   displayName: string;
 }
 
+// 【補足】archive/unarchive/delete は複数 ID を一括処理し、ID ごとに成功・失敗を振り分けて返す
+// （1 件の失敗で全体を失敗にしない）。以下の *Result 型がその振り分け先の配列を持つ。
+// fileCleanupPending = 削除自体は確定したが付随ファイルの後片付けが残っている ID。
 export interface StandaloneBatchError {
   sessionId: string;
   code: StandaloneSessionServiceErrorCode | SessionWriterErrorKind;
@@ -238,6 +276,9 @@ export interface DeleteStandaloneSessionsResult {
   fileCleanupPending: string[];
 }
 
+// 【補足】初期プロンプト付きで作成した結果。lastEventId はプロンプト送信直前のイベント ID で、クライアントは
+// ここから SSE（Server-Sent Events）を再生すれば取りこぼしがない。turn はプロンプト処理完了を表す Promise。
+// ReturnType<AcpSessionBridge['sendPrompt']> は「sendPrompt メソッドの戻り値の型」を取り出す型演算。
 export interface CreatedStandaloneChildSession
   extends CreatedStandaloneSession {
   initialPrompt: {
@@ -257,6 +298,8 @@ export interface StandaloneSessionSummary extends BridgeSessionSummary {
   context: { kind: 'standalone' };
 }
 
+// 【補足】get() で、作成処理がまだ進行中の ID を問い合わせたときに返す仮の状態。
+// StandaloneSessionLookup はサマリーか作成中かのユニオン型で、呼び出し側は 'state' in x 等で判別する。
 export interface StandaloneSessionCreating {
   sessionId: string;
   state: 'creating';
@@ -281,6 +324,8 @@ export interface ListStandaloneSessionsResult {
   truncated?: boolean;
 }
 
+// 【補足】load/resume で受け付けるオプション。Pick<T, K> は型 T から K のプロパティだけを抜き出す型。
+// ブリッジの復元リクエストのうちクライアントが指定してよい項目だけに絞っている。
 export type RestoreStandaloneSessionOptions = Pick<
   BridgeRestoreSessionRequest,
   | 'clientId'
@@ -301,12 +346,29 @@ export interface RestoredStandaloneSession extends BridgeRestoredSession {
   };
 }
 
+// 【補足】コンストラクタに注入する依存関係（DI）。具体実装は server.ts で組み立てられる。
+// - ensureRuntime: Conversations 用 WorkspaceRuntime（ACP ブリッジ＋セッション保存先）を起動/取得する。
+// - assertRuntimeCurrent: 渡した runtime がまだ現役か検査し、入れ替わっていれば例外を投げる。
+//   非同期処理の await の前後で runtime が差し替わる可能性があるため、本クラスは何度もこれを呼ぶ。
+// - quarantineRuntime: runtime を隔離（以後の利用を止める）。終端隔離 beginTerminalQuarantine() から呼ぶ。
+// - runRuntimeActivity: runtime の「利用中」区間を登録して実行する（シャットダウンと競合させないため）。
+// - workspace: ディレクトリ操作。Pick で必要なメソッドだけに型を絞り、テストでモックしやすくしている。
+// - deletionJournal: 削除の途中経過をディスクに記録し、クラッシュ後の回復に使う。
+// - lifecycle: セッション ID 単位の共有/排他ロック（runSharedMany / runExclusiveAfterShared）。
+// - requestedSessionIdAdmission: クライアント指定 ID の予約（同じ ID の同時作成/復元を防ぐ）。
+// - hasForeignSessionOwner: 他の runtime（別ワークスペース）がその ID を使っていないか確認する。
+// - invalidateSessionListCache: セッション一覧キャッシュの無効化。
 export interface StandaloneSessionServiceOptions {
   daemonLog?: Pick<DaemonLogger, 'warn'>;
   /**
    * Channel label for standalone transcript exports, resolved once per
    * daemon at boot (same value as the workspace-session export route) so
    * both export surfaces bucket identically.
+   *
+   * 日本語
+   * standalone のトランスクリプト（会話記録）エクスポートに付けるチャネルラベル。
+   * デーモン起動時に一度だけ解決される（ワークスペースセッションのエクスポートルートと同じ値）ので、
+   * 両方のエクスポート経路が同じ区分（bucket）で集計される。
    */
   exportChannel?: string;
   ensureRuntime(): Promise<WorkspaceRuntime>;
@@ -340,6 +402,9 @@ export interface StandaloneSessionServiceOptions {
   invalidateSessionListCache(runtime: WorkspaceRuntime): void;
 }
 
+// 【補足】作成処理中のセッションを表すメモリ上のエントリ（this.creating マップの値）。
+// scope = トップレベルか子か、state = 実行中か、終端隔離で凍結されたか（凍結されたら finally でも消さない）。
+// reservation = requestedSessionIdAdmission で取った ID 予約（作成終了時に release する）。
 interface CreatingEntry {
   readonly canonicalSessionId: string;
   readonly runtime: WorkspaceRuntime;
@@ -348,6 +413,10 @@ interface CreatingEntry {
   reservation?: { release(): void };
 }
 
+// 【補足】セッションごとの作業ディレクトリの記録（this.directoryStates の値）。
+// pinned = 作成/検査時に記録したディレクトリの同一性（パス・デバイス番号・inode）。以後これと一致するかで改ざんを検知する。
+// agentBound = ACP 子プロセス側にディレクトリを束縛（binding）済みかどうか。eventEpoch はそのときのイベントバスの世代
+// （デーモン再起動等で変わる）、released は束縛の確定後に保持を解放したか。両方一致して初めて「再利用可能」と判断する。
 interface DirectoryState {
   pinned: ConversationDirectoryIdentity;
   agentBound?: {
@@ -361,6 +430,10 @@ interface PreparedRestoreDirectory {
   state: 'ready' | 'recreated';
 }
 
+// 【補足】ディスク上（永続化済み）のセッションの状態。kind で判別する判別共用体（discriminated union）。
+// missing=存在しない / conflict=大文字小文字違いの ID が複数ある等で一意に決まらない /
+// foreign=存在するが standalone 以外（通常のワークスペースセッション等）/ standalone=該当（保存 ID・場所・メタデータ付き）。
+// storageSessionId はディスク上の実際の綴り（大文字小文字を区別しない FS での表記揺れ対策で正規化 ID と区別する）。
 type StoredStandaloneState =
   | { kind: 'missing' }
   | { kind: 'conflict' }
@@ -372,6 +445,10 @@ type StoredStandaloneState =
       source: LoadableConversationSession;
     };
 
+// 【補足】「runtime の終端隔離を開始した」ことを呼び出し階層の上へ伝えるための内部専用例外。
+// completion は隔離処理の完了 Promise。上位（restore()/createInternal() の catch）はこれを待ってから
+// 利用者向けエラー（conflict / creation_outcome_unknown）に変換する。途中の catch 節は
+// `instanceof TerminalQuarantineSignal` なら握りつぶさず再送出する決まりになっている。
 class TerminalQuarantineSignal extends Error {
   constructor(
     readonly completion: Promise<void>,
@@ -385,6 +462,15 @@ class TerminalQuarantineSignal extends Error {
  * Whether a bridge refusal is the Managed engine's liftable quarantine
  * refusal: pending proof, never a terminal verdict a runtime freeze should
  * follow.
+ *
+ * 日本語
+ * ブリッジからの拒否が、Managed エンジンの「解除可能な」隔離による拒否かどうかを判定する。
+ * これは証明待ち（Runtime ワーカーの停止が確認されれば解除される）の一時的な状態であり、
+ * runtime を凍結すべき終端的な判定ではない。
+ *
+ * 【補足】エラーの data.errorKind が 'managed_engine_quarantined' かを見る。unknown 型の値を
+ * typeof / null チェックで段階的に絞り込む書き方は TypeScript の型ガード（narrowing）の典型例。
+ * 該当すれば呼び出し側は retryable な managed_engine_quarantined エラーに変換する。
  */
 function isManagedEngineQuarantineRefusal(error: unknown): boolean {
   const data =
@@ -406,6 +492,9 @@ function invalidRequest(): StandaloneSessionServiceError {
   );
 }
 
+// 【補足】クライアント指定のセッション ID を検証し、正規化（小文字化）した ID を返す。不正なら invalid_request。
+// Extract<T, U> はユニオン型 T のうち U に代入可能なメンバーだけを取り出す型（ここでは kind: 'valid' の場合）。
+// 以降のコードで `sessionId` と書かれている変数はすべてこの正規化済み ID。
 function parseRequiredSessionId(
   value: unknown,
 ): Extract<CallerSuppliedSessionIdParseResult, { kind: 'valid' }> {
@@ -414,6 +503,9 @@ function parseRequiredSessionId(
   return parsed;
 }
 
+// 【補足】エラーコードから定型メッセージ付きの StandaloneSessionServiceError を作るファクトリ。
+// retryable の既定値は「working_directory_missing なら true」（引数の既定値に式を書ける点が Java と異なる）。
+// Record<K, V> は「キー K の全てに値 V を持つオブジェクト」型で、コード追加時にメッセージの書き忘れを型エラーで検出できる。
 function serviceError(
   code: StandaloneSessionServiceErrorCode,
   sessionId: string,
@@ -459,6 +551,8 @@ function serviceError(
   );
 }
 
+// 【補足】記録済みディレクトリ同一性を、ブリッジ（ACP 子プロセス側）へ渡す「期待値」形式に変換する。
+// 子プロセスはこの root/child のパス・device・inode と実物を照合し、一致したときだけ cwd 束縛を受け入れる。
 function toBridgeExpectation(
   canonicalSessionId: string,
   identity: ConversationDirectoryIdentity,
@@ -479,6 +573,9 @@ function toBridgeExpectation(
   };
 }
 
+// 【補足】ディスク上の一覧項目（SessionListItem）から API 応答用サマリーを組み立てる（非ライブ時の既定値:
+// clientCount=0, hasActivePrompt=false）。`...(cond ? { x } : {})` は「条件を満たすときだけプロパティを足す」
+// スプレッド構文の定番イディオムで、undefined のプロパティを応答 JSON に出さないために使う。
 function toStandaloneSummary(
   item: SessionListItem,
   workspaceCwd: string,
@@ -511,6 +608,7 @@ function toStandaloneSummary(
   };
 }
 
+// 【補足】ISO 文字列の 2 つの時刻のうち新しい方を返す（片方が無ければもう片方）。
 function laterTimestamp(
   first: string | undefined,
   second: string | undefined,
@@ -520,6 +618,9 @@ function laterTimestamp(
   return Date.parse(first) >= Date.parse(second) ? first : second;
 }
 
+// 【補足】ディスク上のサマリーに、ブリッジが保持するライブ情報（接続クライアント数、実行中プロンプト、
+// 権限待ち、ターンエラー等）を上書きマージする。PR 一覧はライブ側を優先し、同じ番号の永続側エントリを除いて結合する。
+// 呼び出し元: getWithRequiredScope()（GET /standalone/sessions/:id）。
 function mergeLiveStandaloneSummary(
   persisted: StandaloneSessionSummary,
   live: BridgeSessionSummary,
@@ -568,6 +669,8 @@ function mergeLiveStandaloneSummary(
   return merged;
 }
 
+// 【補足】2 つのディレクトリ同一性が完全一致するか（パスだけでなく device/inode、ルート側も含めて比較）。
+// 同じパスでも削除→再作成されれば inode が変わるので、「同じ実体か」を判定できる。
 function isSameDirectoryIdentity(
   first: ConversationDirectoryIdentity,
   second: ConversationDirectoryIdentity,

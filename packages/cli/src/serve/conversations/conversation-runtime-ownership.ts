@@ -16,6 +16,20 @@ import {
   conversationRuntimeUnavailableError,
 } from './conversation-runtime-errors.js';
 
+// 【補足】このファイルの役割: 同一マシン上で複数の `qwen serve` デーモンが起動した場合に、
+// Conversations ランタイムを「1 プロセスだけが所有する」ことをファイルで保証する排他制御。
+// <stableBaseDir>/conversations/runtime-owner.json に所有者（pid + インスタンス固有の nonce）を書き、
+// その読み書きは proper-lockfile（ディレクトリ作成ベースのプロセス間ロック）で保護する。
+// 所有者プロセスが死んでいれば記録を回収（reclaim）して引き継ぐ。
+// - checkLegacyConversationRuntimeOwner(): packages/cli/src/serve/server.ts の ConversationRuntimeManager
+//   生成時に checkLegacyOwner として注入され、旧方式の所有記録が生きていれば in_use エラーにする。
+// - createConversationRuntimeOwnership(): 取得/解放 API。現状はテスト
+//   （conversation-runtime-ownership.test.ts）からのみ呼ばれている。
+// 所有権の引き継ぎは packages/cli/src/serve/live/discovery.ts の handoffLiveDiscoveryOwner() と連携する。
+// ファイルやディレクトリの改ざん・すり替えを検出したら「compromised（再試行不可）」の終端エラーにする。
+
+// 【補足】定数: 所有者ディレクトリ名・ファイル名・ロック名、所有者ファイルの最大サイズ、
+// nonce の形式、回収後に旧所有者の後始末を待つ猶予時間（ミリ秒）。
 const OWNER_DIRECTORY = 'conversations';
 const OWNER_FILE = 'runtime-owner.json';
 const OWNER_LOCK = '.runtime-owner.lock';
@@ -29,18 +43,24 @@ interface ConversationRuntimeOwnerRecord {
   instanceNonce: string;
 }
 
+// 【補足】ディレクトリの同一性（device + inode）。すり替え検出に使う。
 interface DirectoryIdentity {
   dev: number | bigint;
   ino: number | bigint;
 }
 
+// 【補足】ファイル内部でのみ使う「状態が安全でない（改ざん・不正形式）」マーカー例外。
+// 外へ出す前に conversationRuntimeOwnershipCompromisedError（再試行不可）へ変換される。
 class UnsafeOwnershipStateError extends Error {}
 
+// 【補足】所有権の公開インターフェース。acquire は取得（reclaimed=死んだ旧所有者から回収したか）、
+// release は解放（実際に解放したら true、未取得なら false）。
 export interface ConversationRuntimeOwnership {
   acquire(): Promise<{ reclaimed: boolean }>;
   release(): Promise<boolean>;
 }
 
+// 【補足】isProcessAlive / wait / lockOptions はテストで差し替えるための注入ポイント。
 export interface ConversationRuntimeOwnershipOptions {
   stableBaseDir: string;
   pid: number;
@@ -55,6 +75,8 @@ export function getConversationRuntimeOwnerPath(stableBaseDir: string): string {
   return path.join(stableBaseDir, OWNER_DIRECTORY, OWNER_FILE);
 }
 
+// 【補足】シグナル 0 を送るとプロセスの存在確認だけができる（実際には何も送らない）。
+// ESRCH（該当プロセス無し）以外のエラー（EPERM: 他ユーザーのプロセス等）は「生存」とみなす（安全側）。
 function processIsAlive(pid: number): boolean {
   try {
     process.kill(pid, 0);
@@ -74,6 +96,8 @@ function isMissing(error: unknown): boolean {
   return (error as NodeJS.ErrnoException).code === 'ENOENT';
 }
 
+// 【補足】JSON から読んだ値が所有者レコードとして正しい形か厳格に検証する
+// （キーがちょうど 3 つ、version=1、pid は正の安全整数、nonce は規定パターン）。
 function assertOwnerRecord(value: unknown): ConversationRuntimeOwnerRecord {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) {
     throw new UnsafeOwnershipStateError();
@@ -115,6 +139,8 @@ function sameRecord(
   );
 }
 
+// 【補足】ディレクトリが実ディレクトリ（非シンボリックリンク）で、POSIX では自ユーザー所有、
+// requirePrivateMode なら権限 0700 であることを確認し、その同一性を返す。
 async function inspectDirectory(
   directory: string,
   requirePrivateMode: boolean,
@@ -133,6 +159,8 @@ async function inspectDirectory(
   return { dev: stat.dev, ino: stat.ino };
 }
 
+// 【補足】ディレクトリが無ければ親から再帰的に作成する。作成前後で親の同一性が変わらないことを確認し、
+// 作成時は 0700 に chmod する（umask の影響を打ち消すため）。
 async function ensureDirectory(
   directory: string,
   requirePrivateMode: boolean,
@@ -174,6 +202,8 @@ async function assertDirectoryIdentity(
   }
 }
 
+// 【補足】proper-lockfile のロックはディレクトリとして作られるため、ロックパスが存在するなら
+// 自ユーザー所有の実ディレクトリでなければならない（シンボリックリンク等による攻撃を拒否）。
 async function assertLockShapeIfPresent(lockPath: string): Promise<void> {
   let stat: Awaited<ReturnType<typeof fs.lstat>>;
   try {
@@ -193,6 +223,8 @@ async function assertLockShapeIfPresent(lockPath: string): Promise<void> {
   }
 }
 
+// 【補足】所有者ファイルを安全に読む: lstat で属性検査 → O_NOFOLLOW で開く → 開いたハンドルの stat が
+// lstat と同じ実体であることを確認 → JSON 解析 → 形式検証。ファイルが無ければ undefined。
 async function readOwnerRecord(
   ownerPath: string,
 ): Promise<ConversationRuntimeOwnerRecord | undefined> {
@@ -259,6 +291,7 @@ async function readOwnerRecord(
   }
 }
 
+// 【補足】ディレクトリを fsync し、rename/unlink を永続化する（Windows ではディレクトリ fsync をしない）。
 async function syncDirectory(directory: string): Promise<void> {
   if (process.platform === 'win32') return;
   const handle = await fs.open(directory, fsConstants.O_RDONLY);
@@ -269,6 +302,10 @@ async function syncDirectory(directory: string): Promise<void> {
   }
 }
 
+// 【補足】ファイルベースの所有権実装。状態遷移:
+//   unclaimed（未取得）→ provisional（記録を書いたが確定前）→ owned（取得完了）→ released（解放済み）
+// 一度 compromise（terminalError 設定）されたら以後の acquire/release は常にそのエラーを投げる。
+// acquire/release はそれぞれ single-flight（同時呼び出しは同じ Promise を共有）。
 class FileConversationRuntimeOwnership implements ConversationRuntimeOwnership {
   private readonly stableBaseDir: string;
   private readonly ownerDirectory: string;
@@ -303,6 +340,8 @@ class FileConversationRuntimeOwnership implements ConversationRuntimeOwnership {
     this.isProcessAlive = options.isProcessAlive ?? processIsAlive;
     this.wait = options.wait ?? delay;
     this.handoffGraceMs = options.handoffGraceMs ?? DEFAULT_HANDOFF_GRACE_MS;
+    // 【補足】既定のロック設定: 5 秒更新が無ければ stale（放棄）とみなし、1 秒ごとに更新、
+    // 取得失敗時は最大 40 回、10〜50ms のランダム化した間隔で再試行する。
     this.lockOptions = options.lockOptions ?? {
       stale: 5_000,
       update: 1_000,
@@ -334,6 +373,14 @@ class FileConversationRuntimeOwnership implements ConversationRuntimeOwnership {
     return pending;
   }
 
+  // 【補足】所有権取得の手順:
+  // 1. 終端エラー・解放済み・解放中なら compromise。
+  // 2. 所有者ディレクトリを用意し、proper-lockfile でロックを取得（動的 import で必要時のみ読み込む）。
+  // 3. ロック・ディレクトリの形と同一性を再確認し、既存の所有者レコードを読む。
+  // 4. commitOwner: 既に自分なら provisional、他人が生きていれば in_use、死んでいれば回収して書き込み、
+  //    無ければ新規書き込み。これを Live discovery の所有権引き継ぎ（handoffLiveDiscoveryOwner）内で実行する。
+  // 5. ロックを解放。ロックが侵害（onCompromised）されていたり解放に失敗したら compromise。
+  // 6. 回収した場合は旧所有者の後始末のため handoffGraceMs 待ち、provisional を owned に確定する。
   private async acquireOnce(): Promise<{ reclaimed: boolean }> {
     if (this.terminalError) throw this.terminalError;
     if (this.state === 'released') {
@@ -394,6 +441,7 @@ class FileConversationRuntimeOwnership implements ConversationRuntimeOwnership {
           waitForHandoffGrace: false,
         },
       );
+      // 【補足】`||=` は論理和代入（reclaimed が false のときだけ右辺を代入）。
       reclaimed ||= handoff.reclaimed;
     } catch (error) {
       operationError = error;
@@ -425,6 +473,9 @@ class FileConversationRuntimeOwnership implements ConversationRuntimeOwnership {
     return { reclaimed };
   }
 
+  // 【補足】所有権解放の手順: 進行中の acquire を待つ → 未取得/解放済みなら false →
+  // ロック取得 → 所有者レコードが自分のものであることを確認 → unlink → released → ディレクトリ fsync。
+  // 自分の記録でなければ（他者に奪われた・改ざん）compromise。
   private async releaseOnce(): Promise<boolean> {
     if (this.acquirePending) {
       await this.acquirePending.catch(() => undefined);
@@ -489,6 +540,8 @@ class FileConversationRuntimeOwnership implements ConversationRuntimeOwnership {
     return true;
   }
 
+  // 【補足】未取得時はディレクトリを作成、取得後は存在と同一性を検査するのみ
+  // （取得後に消えていたら改ざんとみなして compromise）。
   private async prepareOwnerDirectory(): Promise<DirectoryIdentity> {
     try {
       if (this.state === 'unclaimed') {
@@ -508,6 +561,9 @@ class FileConversationRuntimeOwnership implements ConversationRuntimeOwnership {
     }
   }
 
+  // 【補足】所有者レコードをアトミックに書き込む（一時ファイル 'wx'=排他作成 → fsync → rename）。
+  // rename 直前に、既存レコードが expected（回収対象または無し）のままであることを再確認する。
+  // Windows では既存ファイルへの rename が失敗しうるため、先に unlink してから rename する。
   private async commitRecord(
     identity: DirectoryIdentity,
     expected: ConversationRuntimeOwnerRecord | undefined,
@@ -559,6 +615,9 @@ class FileConversationRuntimeOwnership implements ConversationRuntimeOwnership {
     }
   }
 
+  // 【補足】acquire 中の例外を公開エラーに分類する: 所有者が生きている → in_use（再試行可）、
+  // 改ざん・Live discovery の状態異常・provisional 中の失敗・ロック侵害 → compromise（終端）、
+  // その他の I/O 失敗 → unavailable（再試行可）。
   private mapAcquireError(error: unknown): ConversationRuntimeOwnershipError {
     if (error instanceof ConversationRuntimeOwnershipError) return error;
     if (
@@ -581,12 +640,16 @@ class FileConversationRuntimeOwnership implements ConversationRuntimeOwnership {
     return conversationRuntimeUnavailableError(error);
   }
 
+  // 【補足】最初の compromise 原因だけを終端エラーとして記録する（`??=` は未設定時のみ代入）。
   private compromise(cause?: unknown): ConversationRuntimeOwnershipError {
     this.terminalError ??= conversationRuntimeOwnershipCompromisedError(cause);
     return this.terminalError;
   }
 }
 
+// 【補足】旧方式の所有者ファイルが残っていないか確認する。ディレクトリが無ければ何もしない。
+// 所有者が生きていれば in_use、死んでいればロック下で再確認してからファイルを削除（回収）し、
+// 猶予時間だけ待つ。ConversationRuntimeManager.ensureOnce() から初回取得時に呼ばれる。
 export async function checkLegacyConversationRuntimeOwner(
   options: Pick<
     ConversationRuntimeOwnershipOptions,
@@ -674,6 +737,8 @@ export async function checkLegacyConversationRuntimeOwner(
   }
 }
 
+// 【補足】ファクトリ関数。オプション（絶対パス・正の pid・nonce 形式・猶予時間）を検証してから実装を返す。
+// 実装クラスを export せずインターフェースだけを公開する設計。
 export function createConversationRuntimeOwnership(
   options: ConversationRuntimeOwnershipOptions,
 ): ConversationRuntimeOwnership {

@@ -9,29 +9,50 @@ import * as path from 'node:path';
 import { isValidRefName } from './gitDirect.js';
 import { runGit } from './git-branches.js';
 
+// 【補足】このファイルの役割: Web Shell の Git パネルにある「リモート（remote）管理」の
+// 実処理（一覧・追加・削除）を git CLI の呼び出しで実装するモジュール。
+// - 主な呼び出し元: packages/cli/src/serve/routes/workspace-git-remotes.ts（daemon の HTTP ルート）が
+//   fetchGitRemotes / gitRemoteAdd / gitRemoteRemove / isValidRemoteName などを使う。
+// - git の実行は packages/core/src/utils/git-branches.ts の runGit()（execFile ラッパー）に委ねる。
+// - 設計の中心は「安全性」: 名前/URL の検証（コマンド注入や見えない文字によるなりすまし対策）、
+//   config スコープ（local/worktree と global/system）の区別、削除時に失われる設定の可視化、
+//   削除後に残る追跡ブランチ（refs/remotes/<name>/*）や upstream 設定の後始末など。
+// - 長い英語コメントは git の挙動のエッジケースを説明しているので、訳と併せて読むと設計意図が分かる。
+
+/**
+ * 【補足】パネルの 1 行（1 つのリモート）を表すデータ。fetchGitRemotes() が生成し、
+ * HTTP ルート経由で Web Shell クライアントへ JSON として返される。
+ * extra* / promisor / customRefspec / otherSettings は「削除すると何が失われるか」を
+ * UI で警告（バッジ表示）するための情報。
+ */
 export interface GitRemoteInfo {
   name: string;
-  /** First configured `remote.<name>.url`; empty when the section has none. */
+  /** First configured `remote.<name>.url`; empty when the section has none. （最初に設定された `remote.<name>.url`。セクションに url が無ければ空文字） */
   fetchUrl: string;
-  /** First configured pushurl, falling back to `fetchUrl` when absent. */
+  /** First configured pushurl, falling back to `fetchUrl` when absent. （最初に設定された pushurl。無ければ `fetchUrl` にフォールバック） */
   pushUrl: string;
-  /** Configured fetch URLs beyond the first (multi-fetch remotes). */
+  /** Configured fetch URLs beyond the first (multi-fetch remotes). （2 個目以降の fetch URL の数。複数 url を持つリモート） */
   extraFetchUrls: number;
-  /** Configured push URLs beyond the first (mirror-push remotes). */
+  /** Configured push URLs beyond the first (mirror-push remotes). （2 個目以降の push URL の数。ミラー push するリモート） */
   extraPushUrls: number;
-  /** `remote.<name>.promisor` is set: the remote feeds a partial clone. */
+  /** `remote.<name>.promisor` is set: the remote feeds a partial clone. （`remote.<name>.promisor` が有効: このリモートが部分クローン（partial clone）の供給元） */
   promisor: boolean;
-  /** `remote.<name>.partialclonefilter` value when configured. */
+  /** `remote.<name>.partialclonefilter` value when configured. （設定されている場合の `remote.<name>.partialclonefilter` の値） */
   partialCloneFilter?: string;
-  /** Any configured fetch refspec differs from git's add-time default. */
+  /** Any configured fetch refspec differs from git's add-time default. （設定済み fetch refspec のいずれかが、git が add 時に書くデフォルトと異なる） */
   customRefspec: boolean;
   /**
    * Count of other `remote.<name>.*` settings (proxy, mirror, tagopt, …)
    * that removal destroys and re-adding cannot restore.
+   *
+   * 日本語
+   * その他の `remote.<name>.*` 設定（proxy, mirror, tagopt など）の個数。
+   * 削除すると消え、再追加しても復元できない設定。
    */
   otherSettings: number;
 }
 
+// 【補足】ASCII 制御文字（0x00-0x1F と DEL）を検出する正規表現。URL 検証で使う。
 // eslint-disable-next-line no-control-regex
 const CONTROL_CHARS = /[\x00-\x1f\x7f]/;
 
@@ -43,6 +64,16 @@ const CONTROL_CHARS = /[\x00-\x1f\x7f]/;
 // Unicode properties rather than a hand list — the set grows with Unicode,
 // so an enumeration always has an unlisted corner. Space is deliberately
 // NOT here: local-path remotes may contain it.
+//
+// 日本語
+// 書き込み時に拒否する「見えない文字」の文字クラス。web-shell 側の表示用サニタイザと
+// 歩調を合わせている: C0/C1 制御文字、書式文字（format characters）、Default_Ignorable 集合
+// （Tag ブロック U+E0000-E0FFF やハングルのフィラー文字などは幅ゼロ・描画ゼロ）に加え、
+// 無視可能ではないが表示を崩す行区切り/段落区切り（U+2028/U+2029）。
+// 手書きの列挙ではなく Unicode プロパティ（\p{...}）から導出している — Unicode の更新で
+// 集合は増えるため、列挙だと必ず漏れが出る。スペースは意図的に含めない:
+// ローカルパスのリモートにはスペースが含まれ得るため。
+// 【補足】末尾の `u` フラグは Unicode モード。`\p{...}`（Unicode プロパティエスケープ）を使うのに必須。
 const INVISIBLE_CHARS =
   /[\u2028\u2029\p{Cc}\p{Cf}\p{Default_Ignorable_Code_Point}]/u;
 
@@ -57,6 +88,19 @@ const INVISIBLE_CHARS =
 // argv — git's grammar accepts it, so the gate must too). Anchored at the
 // start so an IPv6 literal (`ssh://git@[::1]/repo.git`) or an scp-like
 // path is unaffected: only a scheme immediately followed by `::` matches.
+//
+// 日本語
+// git の transport-helper 形式 `<name>::<arg>` は、接続時に `git-remote-<name>` を実行する。
+// 未知のヘルパー名は `protocol.allow = user` がデフォルトで、固定で禁止されている
+// `ext` や `fd` でさえ config ファイルや GIT_ALLOW_PROTOCOL で再有効化できる。これは
+// 呼び出しごとの環境変数の除去では取り除けない — そのため書き込み経路ではこの形式自体を拒否する。
+// スキーム部の文字集合は git の transport 名の形式に従い、「先頭は英字」という規則は無い
+// （`7z::archive` も他のヘルパーと同様に `git-remote-7z` を実行する）。さらに空の名前も許す
+// （`::sh -c id` は PATH 上の `git-remote-` を、ペイロードを argv にして exec する — git の
+// 文法が受け付ける以上、ゲートも検出しなければならない）。先頭にアンカーしているので、
+// IPv6 リテラル（`ssh://git@[::1]/repo.git`）や scp 形式のパスには影響しない:
+// スキームの直後に `::` が続く場合だけがマッチする。
+// 【補足】つまり任意コマンド実行（RCE）の入口を塞ぐためのセキュリティ上のチェック。
 const EXECUTING_HELPER_URL = /^[A-Za-z0-9_.+-]*::/;
 
 /**
@@ -65,6 +109,14 @@ const EXECUTING_HELPER_URL = /^[A-Za-z0-9_.+-]*::/;
  * base; on top of it reject `/` (a remote is a single config subsection as
  * git writes it), a leading `-`, and invisible characters (a name that
  * renders identically to an existing remote is a deletion-spoofing surface).
+ *
+ * 日本語
+ * `name` が `git remote add` に渡してよい名前かどうか。git は `refs/remotes/<name>/*` に
+ * refname の規則を適用するので、ブランチ名の判定関数（isValidRefName）が土台として正しい。
+ * そのうえで `/`（git が書く形ではリモートは単一の config サブセクション）、先頭の `-`、
+ * 見えない文字（既存リモートと見た目が同じ名前は、削除対象のなりすましに使える）を拒否する。
+ * 【補足】先頭 `-` を拒否するのは、git がオプションとして解釈する（引数注入）のを防ぐため。
+ * workspace-git-remotes.ts の追加ルートと gitRemoteAdd() の両方で使われる。
  */
 export function isValidRemoteName(name: string): boolean {
   return (
@@ -80,6 +132,11 @@ export function isValidRemoteName(name: string): boolean {
  * non-empty string (https/ssh/scp-like/local paths), so this guards the exec
  * vector (leading `-`), the transport-helper form, the display surface
  * (invisible characters) and rejects blanks.
+ *
+ * 日本語
+ * `url` を `git remote add` に渡して安全かどうか。git は空でなければほぼ何でも受け付ける
+ * （https/ssh/scp 形式/ローカルパス）ので、ここでは実行の入口（先頭の `-`）、
+ * transport-helper 形式、表示面での問題（見えない文字）を防ぎ、空文字を拒否する。
  */
 export function isValidRemoteUrl(url: string): boolean {
   return (
@@ -107,6 +164,21 @@ export function isValidRemoteUrl(url: string): boolean {
 // never-configured slashed name would 404 only AFTER the converge-arm
 // sweep destroyed them. The panel refuses the shape; the terminal's
 // `git remote remove` remains the tool for it.
+//
+// 日本語
+// 削除は git が既に設定として持っているリモートが対象なので、git 自身より厳しくしてはならない:
+// 手で編集した `.git/config` には追加用の判定が拒否する名前（先頭 `-`、スペース、制御文字、
+// 見えない文字）が入り得て、それを片付ける製品内の手段はこのパネルしかない。
+// 実行の入口（オプション注入）は名前の拒否ではなく argv 上の `--` で防ぐ。
+// 一覧に出る行はすべてこの判定を通る（config キーは空にならず NUL も含まない）が、git 自身が
+// 削除を拒むことはある — 例えば解析できない fetch refspec が設定されていると何も変更する前に
+// git が異常終了し、ルートはそれを 409 remote_config_unparsable に分類する。
+// 例外が 1 つ: スラッシュを含む名前の追跡ブランチ名前空間は、接頭辞にあたるリモートの名前空間の
+// サブディレクトリになる（refs/remotes/origin/staging/* は refs/remotes/origin/* の中にある）。
+// そのため削除後の掃除処理は、そのリモート自身の ref と接頭辞リモートのブランチ ref を区別できない —
+// しかも一度も設定されていないスラッシュ付きの名前は、収束（converge）アームの掃除が ref を
+// 消してしまった「後で」ようやく 404 になる。パネルはこの形を拒否し、ターミナルの
+// `git remote remove` がその手段として残る。
 export function isRemovableRemoteName(name: string): boolean {
   return name.length > 0 && !name.includes('\0') && !name.includes('/');
 }
@@ -119,6 +191,16 @@ function isNoMatchConfigError(err: unknown): boolean {
   // A killed or failed spawn also carries empty output, so key on git's
   // documented exit code and the absence of a kill signal — otherwise a
   // timed-out read would answer 200 with an empty list.
+  //
+  // 日本語
+  // config の読み取りは、何もマッチしないとき出力なしで終了コード 1 を返す: これはリモートが
+  // 無いリポジトリであって失敗ではない。（`--list` は代わりに 0 で終わるので、通常の空リストは
+  // fetchGitRemotes のスコープ絞り込みから来る。この形は、古い `--get-regexp` のように応答する
+  // 読み取りへのガード。）強制終了や起動失敗でも出力は空になるため、git が文書化している
+  // 終了コードと「kill シグナルが無いこと」を判定キーにする — さもないとタイムアウトした読み取りが
+  // 空リストの 200 として返ってしまう。
+  // 【補足】err は child_process の execFile が投げるエラー（code/killed/signal/stdout/stderr を持つ）。
+  // TypeScript では catch の err は unknown なので、型アサーション（as）で形を仮定して読む。
   if (!err || typeof err !== 'object') return false;
   const e = err as {
     stdout?: unknown;
@@ -136,6 +218,8 @@ function isNoMatchConfigError(err: unknown): boolean {
   );
 }
 
+// 【補足】`git remote add <name>` が書き込むデフォルトの fetch refspec。これと異なる refspec が
+// あれば「カスタム設定あり（削除で失われる）」として customRefspec バッジを立てる。
 function defaultRefspec(name: string): string {
   return `+refs/heads/*:refs/remotes/${name}/*`;
 }
@@ -146,6 +230,14 @@ function defaultRefspec(name: string): string {
 // diagnostics live on stderr, which stays). Runs AFTER the no-match
 // discrimination: blanking stdout earlier would turn an exit-1-with-dump
 // failure into a false no-match.
+//
+// 日本語
+// config ダンプの stdout には全スコープのレコード — global や system の URL、認証ヘルパー
+// （credential helper）、ユーザー情報 — が含まれ得る。ルートはエラー文をクライアントへ転送するので、
+// このモジュールの外に出してはならない（git の診断メッセージは stderr にあり、そちらは残す）。
+// 「マッチなし」の判別より後に実行する: 先に stdout を空にすると、ダンプ付きの exit 1 失敗が
+// 誤って「マッチなし」に見えてしまう。
+// 【補足】エラーオブジェクトをその場で書き換える（破壊的変更）点に注意。
 function stripConfigDump(err: unknown): void {
   if (err && typeof err === 'object' && 'stdout' in err) {
     (err as { stdout: unknown }).stdout = '';
@@ -164,6 +256,18 @@ function stripConfigDump(err: unknown): void {
 // unparseable value, a key raced away — is false: one bad key must not
 // fail the whole listing. A KILLED read is not a negative answer,
 // though: it rethrows (dump stripped), like every sibling read.
+//
+// 日本語
+// bool キーの実効値を、ホストの git 自身に答えさせる: `--type=bool` は値を厳密に
+// "true"/"false" に正規化する。git の整数 bool 文法（strtoimax の表記規則、単位係数、
+// maybe_bool の境界）はホストの git が答えるべきもので、モジュール内に解析表を持つと
+// バージョンを合わせられないパーサの複製になる。スコープでは絞らない: fetch/push は全スコープで
+// キーを解決するので、バッジも同じにする。`--get-all` を使うのは、複数値の
+// `remote.<name>.promisor` が git では「加算的」— どれか 1 つが true なら promisor 登録される
+// （`[true, false]` の組でも遅延 fetch する）— であって「最後の値が勝つ」ではないから。
+// 本当の非ゼロ終了 — 解析できない値、競合でキーが消えた等 — は false とする: 1 つの壊れたキーで
+// 一覧全体を失敗させてはならない。ただし強制終了された読み取りは否定の答えではないので、
+// 他の読み取りと同様に（ダンプを除去して）再スローする。
 async function gitConfigBool(
   cwd: string,
   key: string,
@@ -187,12 +291,16 @@ async function gitConfigBool(
 
 // A spawn that never produced git's answer (timeout kill, signal): not a
 // value the caller may read as a negative.
+// （日本語）git の答えを得られなかった起動（タイムアウトによる kill、シグナル）: 呼び出し側が
+// 「否定の答え」として読んではいけない値。
 function isKillError(err: unknown): boolean {
   if (!err || typeof err !== 'object') return false;
   const e = err as { killed?: unknown; signal?: unknown };
   return e.killed === true || typeof e.signal === 'string';
 }
 
+// 【補足】config から集めた 1 リモート分（[remote "<name>"] セクション）の中間データ。
+// fetchGitRemotes() 内で集計し、最後に GitRemoteInfo へ変換する。
 interface RemoteSection {
   urls: string[];
   pushUrls: string[];
@@ -203,6 +311,10 @@ interface RemoteSection {
 
 // git's `config --list --show-scope` scope words; only the two the
 // repository itself owns are listed (see fetchGitRemotes).
+// （日本語）git の `config --list --show-scope` が出すスコープ名。一覧に出すのはリポジトリ自身が
+// 所有する 2 つだけ（fetchGitRemotes 参照）。
+// 【補足】CONFIG_SCOPES は -z 出力のレコード境界判定（スコープ語かキーか）に使い、
+// REPOSITORY_SCOPES は「パネルで管理・削除できる範囲」の絞り込みに使う。
 const CONFIG_SCOPES = new Set([
   'system',
   'global',
@@ -213,6 +325,9 @@ const CONFIG_SCOPES = new Set([
   // records are real and git resolves them, so the verification folds
   // must see them (the listing and the sweep filter on
   // REPOSITORY_SCOPES regardless).
+  // （日本語）Apple Git は実行時プレフィックスのデフォルト設定ファイルを `unknown` と表示する。
+  // レコードは実在し git も解決するので、検証用の集計では見えなければならない
+  // （一覧と掃除処理はいずれにせよ REPOSITORY_SCOPES で絞る）。
   'unknown',
 ]);
 const REPOSITORY_SCOPES = new Set(['local', 'worktree']);
@@ -224,6 +339,8 @@ interface ConfigRecord {
   valueless: boolean;
   // Present only when the dump was read withOrigin: the record's
   // `--show-origin` spelling (`file:<path>`, `command line`, …).
+  // （日本語）withOrigin で読んだときだけ存在する: レコードの `--show-origin` 表記
+  // （`file:<path>`、`command line` など）。
   origin?: string;
 }
 
@@ -232,6 +349,15 @@ interface ConfigRecord {
 // scope word can never be mistaken for a key because config keys always
 // carry a dot. withOrigin adds the `--show-origin` field:
 // `scope\0origin\0key\nvalue\0`.
+//
+// 日本語
+// `-z --show-scope` のレコード走査。全利用箇所で共有する: 各レコードは `scope\0key\nvalue\0`
+// （値なしキーは `scope\0key\0`）で、config キーには必ずドットが含まれるため、裸のスコープ語が
+// キーと取り違えられることはない。withOrigin では `--show-origin` のフィールドが加わり
+// `scope\0origin\0key\nvalue\0` になる。
+// 【補足】`function*` はジェネレーター関数（Java の Iterator を簡潔に書ける構文）。yield で
+// 1 レコードずつ返し、呼び出し側は for...of で消費する。stride は 1 レコードの NUL 区切り
+// フィールド数（scope,entry = 2 / scope,origin,entry = 3）。スコープ語で始まらない断片は読み飛ばす。
 function* iterConfigRecords(
   raw: string,
   withOrigin = false,
@@ -285,6 +411,36 @@ function* iterConfigRecords(
  * split mis-parses. Under `-z --show-scope` each record is
  * `scope\0key\nvalue\0` (a valueless key is `scope\0key\0`), so the scope,
  * key and value boundaries are all unambiguous.
+ *
+ * 日本語
+ * リポジトリ自身が編集できるスコープ — `local` config と、`extensions.worktreeConfig` が
+ * 有効ならワークツリー単位の `config.worktree` — に設定されたリモートを一覧する。これはパネルの
+ * 管理画面であり、各行は `git remote remove` が編集するリポジトリスコープのセクションである。
+ * git の全スコープ横断の解決結果ではない（同名セクションが global と local に分かれている場合、
+ * git は fetch/push を両方から解決するが、ここで一覧・変更できるのはリポジトリ側の半分だけ）。
+ * `git config --local` 単独はこのスコープより「狭い」: `.git/config` の `include.path` で
+ * 取り込まれたキーも git は `local` と表示するし、ワークツリーのリモートは別ファイルにある。
+ * そのため `--local` で読むと一覧が不足し、`git remote add` が行き詰まり（git の重複チェックは
+ * include された名前を見る）、`git remote remove` が分割セクションの include 側を残したまま
+ * 成功を報告してしまう。`--list --show-scope` で読みスコープ欄で絞れば、リポジトリ所有の
+ * レコードをすべて拾いつつ、継承された `global`/`system` のリモートは除外できる（git もそれらは
+ * 削除できない）。`git remote` + `get-url` ではなく config を読むことで、insteadOf による
+ * URL 書き換えの影響を受けず、複数値の url も漏れなく扱える。一覧自体は git プロセス 1 回で、
+ * `promisor` を持つセクションだけ名前ごとに `--type=bool` の読み取りが 1 回追加される
+ * （bool の文法はホストの git バージョン依存なのでモジュール内で解析しない）。そうしたセクションは
+ * 部分クローンでのみ現れる稀なもの。
+ *
+ * レコードは NUL 区切り（`-z`）で読む: config の値はエスケープされた改行を含み得て、行単位の
+ * 形式ではそれが 2 行に分かれて出力される。またサブセクション名はスペースを含み得て、スペース区切りの
+ * キー/値分割では誤解析する。`-z --show-scope` では各レコードが `scope\0key\nvalue\0`
+ * （値なしキーは `scope\0key\0`）なので、スコープ・キー・値の境界がすべて曖昧さなく決まる。
+ *
+ * 【補足】処理の流れ:
+ * 1. `rev-parse --git-dir` でリポジトリかどうかを確認（非リポジトリなら git の定型エラーで throw）。
+ * 2. `config --list --show-scope -z` で全 config を 1 回で取得。
+ * 3. `remote.<name>.<subkey>` を名前ごとに RemoteSection へ集計（local/worktree スコープのみ）。
+ * 4. GitRemoteInfo[] に変換して返す（promisor だけ追加で git に問い合わせ）。
+ * env は runGit に渡す環境変数（呼び出し元で安全化された git 用の環境）。
  */
 export async function fetchGitRemotes(
   cwd: string,
@@ -293,6 +449,9 @@ export async function fetchGitRemotes(
   // Probe first: outside a repository `git config --list` fails with texts
   // that vary by version, while rev-parse carries git's canonical
   // "not a git repository" message the route classifier keys on.
+  // （日本語）まず確認する: リポジトリ外では `git config --list` の失敗メッセージがバージョンで
+  // 異なるが、rev-parse ならルートの分類器が判定キーにしている git 標準の
+  // "not a git repository" メッセージを出す。
   await runGit(cwd, ['rev-parse', '--git-dir'], env);
   let raw: string;
   try {
@@ -307,6 +466,9 @@ export async function fetchGitRemotes(
   // promisor remotes cross-scope, and the badge read below resolves the
   // same way — a local remote whose promisor key lives in the global
   // config still feeds a partial clone, and removing it still loses it.
+  // （日本語）どのスコープの promisor レコードでもセクションに印を付ける: git は promisor リモートを
+  // スコープ横断で登録し、下のバッジ用読み取りも同じように解決する — promisor キーが global
+  // config にある local リモートも部分クローンの供給元であり、削除すればそれも失われる。
   const promisorNames = new Set<string>();
   for (const record of iterConfigRecords(raw)) {
     const { scope, key, value } = record;
@@ -314,6 +476,7 @@ export async function fetchGitRemotes(
     const rest = key.slice('remote.'.length);
     const dot = rest.lastIndexOf('.');
     // `remote.<name>.<subkey>`: the subkey is always the last component.
+    // （日本語）`remote.<name>.<subkey>`: サブキーは常に最後の要素（名前自体はドットを含み得るので lastIndexOf）。
     if (dot <= 0) continue;
     const name = rest.slice(0, dot);
     const sub = rest.slice(dot + 1);
@@ -335,6 +498,7 @@ export async function fetchGitRemotes(
     else if (sub === 'partialclonefilter') section.partialCloneFilter = value;
     else if (sub === 'promisor') {
       // Not an "other" setting — it drives the badge via promisorNames.
+      // （日本語）「その他」の設定には数えない — promisorNames 経由でバッジに反映される。
     } else section.otherSettings += 1;
   }
   const remotes: GitRemoteInfo[] = [];
@@ -348,6 +512,9 @@ export async function fetchGitRemotes(
       // With no pushurl key git pushes to EVERY url, so the push fan-out
       // falls back to the url list — `git remote -v` reports all of
       // them, and the badge must not under-report what a removal loses.
+      // （日本語）pushurl キーが無いと git は「すべての」url に push するので、push 先の数は
+      // url リストにフォールバックする — `git remote -v` も全件を表示するし、バッジは削除で
+      // 失われるものを過少に報告してはならない。
       extraPushUrls: Math.max(
         0,
         (section.pushUrls.length > 0
@@ -372,6 +539,12 @@ export async function fetchGitRemotes(
 /**
  * Add a remote and return the fresh list. Throws when the name or URL fails
  * validation, or when git rejects the add (e.g. duplicate name).
+ *
+ * 日本語
+ * リモートを追加し、更新後の一覧を返す。名前や URL が検証に失敗した場合、または git が追加を
+ * 拒否した場合（例: 名前の重複）に例外を投げる。
+ * 【補足】呼び出し元は packages/cli/src/serve/routes/workspace-git-remotes.ts の追加ルート。
+ * URL は trim() してから検証・使用する。
  */
 export async function gitRemoteAdd(
   cwd: string,
@@ -391,6 +564,10 @@ export async function gitRemoteAdd(
   // so a same-named global remote would otherwise surface the shadow
   // refusal (409) where git's canonical not-a-repository answer (404)
   // belongs — the same ordering fetchGitRemotes keeps with its probe.
+  // （日本語）継承スコープの事前チェックより先に、リポジトリかどうかを確認する: リポジトリ外では
+  // スコープ読み取りが継承 config 付きで 0 終了するので、同名の global リモートがあると、
+  // git 標準の「リポジトリではない」応答（404）であるべき所に、シャドーイング拒否（409）が
+  // 出てしまう — fetchGitRemotes の事前確認と同じ順序。
   await runGit(cwd, ['rev-parse', '--git-dir'], env);
   // git's remote family WRITES (the duplicate check, the section edit)
   // only the repository scope (local, include-sourced, worktree), while
@@ -400,6 +577,13 @@ export async function gitRemoteAdd(
   // resolves from records the panel does not show (a multi-valued url
   // pushes to both). Refuse up front — a deliberate shadow belongs to
   // the terminal, not to a 200 from here.
+  //
+  // 日本語
+  // git の remote 系コマンドが「書き込む」（重複チェック、セクション編集）のはリポジトリスコープ
+  // （local、include 由来、worktree）だけだが、fetch/push は全スコープで名前を「解決」する:
+  // 重複チェックは継承されたセクションを見ないため、パネルの Add がそれと同名の衝突を黙って作り、
+  // git はパネルに表示されないレコードからそれを解決してしまう（複数値の url なら両方に push する）。
+  // 最初に拒否する — 意図的なシャドーイングはターミナルで行うべきで、ここから 200 を返すべきではない。
   const existing = await remoteSectionScopes(cwd, name, env);
   for (const scope of existing) {
     if (scope !== 'local' && scope !== 'worktree') {
@@ -407,6 +591,7 @@ export async function gitRemoteAdd(
     }
   }
   // `--` terminates options so a config-held name can never read as a flag.
+  // （日本語）`--` でオプションを終端し、config 由来の名前が決してフラグとして解釈されないようにする。
   await runGit(cwd, ['remote', 'add', '--', name, trimmedUrl], env);
   return fetchGitRemotes(cwd, env);
 }
@@ -415,6 +600,24 @@ export async function gitRemoteAdd(
  * Remove a remote (and its remote-tracking refs, per git semantics) and
  * return the fresh list. Throws when git reports no such remote, or when the
  * section survives the removal (an included config file git will not edit).
+ *
+ * 日本語
+ * リモートを削除し（git の仕様どおりリモート追跡 ref も削除）、更新後の一覧を返す。git が
+ * 「そのリモートは無い」と報告した場合、または削除後もセクションが残った場合（git が編集しない
+ * include された config ファイル）に例外を投げる。
+ *
+ * 【補足】このファイルで最も複雑な関数。大まかな流れ:
+ * 1. 事前チェック: 継承スコープ/include ファイルにセクションがある、pushInsteadOf エイリアスで名前が
+ *    解決され続ける、といった「git が途中まで壊してから失敗する」ケースを先に拒否する。
+ * 2. 削除前に、このリモートを指すブランチ（upstream 設定）のスナップショットを取る（pointingBranches）。
+ * 3. `git remote remove -- <name>` を実行。
+ * 4. 失敗時: バックアップから upstream キーを復元し、worktree スコープのセクション削除で完了させるか、
+ *    既にセクションが無い（前回の途中失敗）なら後始末を「収束（converge）」させてから git のエラーを投げる。
+ * 5. 成功時: 残った追跡 ref・upstream キー・兄弟ワークツリーのキーを掃除し、本当に名前が解決されなく
+ *    なったかを検証（certify）してから一覧を返す。
+ * 呼び出し元: packages/cli/src/serve/routes/workspace-git-remotes.ts の削除ルート。
+ * エラーメッセージ文字列はルート側（sendGitError）が文字列一致で HTTP ステータスに分類するため、
+ * 文言を変えると分類が壊れる点に注意。
  */
 export async function gitRemoteRemove(
   cwd: string,
@@ -433,10 +636,20 @@ export async function gitRemoteRemove(
   // any record of the section lives outside the two files a removal
   // edits; the post-removal gates stay as the backstop for everything
   // the pre-flight cannot foresee.
+  //
+  // 日本語
+  // git の rm は「失敗し得る前に」変更を加える: まず追跡 ref を削除し、このリモートを指すブランチの
+  // キーを unset し、その後で書き込めないファイルにあるセクションのリネームで異常終了する — さらに
+  // 分割セクション（同名が継承スコープにも設定されている）では、local 側を破壊した後に 0 で終了し、
+  // 継承側の生き残りによって名前は解決され続ける。セクションのレコードが、削除で編集される
+  // 2 ファイル以外にひとつでもあれば、何かを壊す前に最初に拒否する。事前チェックで予見できない
+  // ことについては、削除後のゲートが最後の防衛線（backstop）として残る。
   const sectionCheck = await remoteSectionRemovalBlock(cwd, name, env);
   // No name in either message: sendGitError classifies on message text,
   // and a config-chosen name could carry a keyword another branch
   // claims.
+  // （日本語）どちらのメッセージにも名前を入れない: sendGitError はメッセージ本文で分類するので、
+  // config で選ばれた名前に別の分岐が使うキーワードが含まれ得るから。
   if (sectionCheck.block === 'inherited') {
     throw new Error('remote already configured in an inherited scope');
   }
@@ -466,6 +679,24 @@ export async function gitRemoteRemove(
   // UI never shows the cause: fail-closed, with the terminal (removing
   // the alias) the only escape while it lives. The converge arm keeps
   // its own copy of the check to skip its sweep.
+  //
+  // 日本語
+  // `url.<base>.pushInsteadOf` の接頭辞があると、どんな削除の後でも裸の名前が push 側で解決され
+  // 続ける（`gh:` エイリアスのパターン）: fetch 側には応答するものが無く（git には push 側の
+  // 解決を確かめる手段が無い）、config ダンプが答えになる — ブロックチェックで読んだばかりのダンプを
+  // 使うので 2 回目のプロセス起動は不要。git の rm が何かを壊す「前に」拒否する — 破壊後の拒否だと、
+  // certify 経路の掃除がもう届かない upstream キーがまさに取り残される（再試行は 404 の収束アームに
+  // 落ちるが、そこも同じエイリアスで掃除をスキップする）。しかも削除後は裸の名前が黙ってエイリアスの
+  // base にリダイレクトされる（pushInsteadOf は `remote.<name>.url` が先に解決されなくなって初めて
+  // 名前を書き換える）ので、「削除済み」の名前が生きた push 先のまま残る。対象はリポジトリスコープの
+  // セクションを「持つ」名前だけ: 継承スコープのみのレコードはリポジトリスコープで壊すものが無いことを
+  // 意味する（ブロックチェックと同じ方針 — クライアントの古い行の収束が判定キーにしている git の 404 に
+  // そのまま落とす）し、一度も設定されていないエイリアス形の名前は 404 + 収束スキップの方針を保つ
+  // （掃除するものが無い）。継承スコープ（global/system/unknown）のエイリアスでも拒否する — push の
+  // 解決はスコープをまたぐ — ので、原因がパネルに一切表示されないファイルにあることもある。また 409 は
+  // どのスコープのエイリアスも名指ししないので UI は原因を表示しない: フェイルクローズ（安全側に倒す）
+  // で、エイリアスが残る限りターミナル（エイリアスの削除）だけが脱出手段。収束アームは掃除を
+  // スキップするために同じチェックの独自コピーを持つ。
   if (
     [...remoteSectionScopesFromRaw(sectionCheck.raw, name, true)].some(
       (scope) => REPOSITORY_SCOPES.has(scope),
@@ -480,6 +711,9 @@ export async function gitRemoteRemove(
   // local-scope keys: a branch whose `remote` key lives at local scope
   // but whose `merge`/`pushRemote` keys are worktree-scoped is otherwise
   // unattributable post-removal.
+  // （日本語）git rm が local スコープのキーを unset する「前に」、`name` を指すブランチを
+  // スナップショットしておく: `remote` キーは local スコープにあるが `merge`/`pushRemote` キーは
+  // worktree スコープにある、というブランチは、削除後にはどのリモートのものか判別できなくなる。
   const pointed = await pointingBranches(cwd, name, env);
   let removeError: unknown = null;
   try {
@@ -492,6 +726,10 @@ export async function gitRemoteRemove(
   // config section" AFTER git has already deleted the tracking refs and
   // upstream keys, so every retry would repeat the destruction. Complete
   // the removal in the scope git could not write.
+  // （日本語）git が編集するのは .git/config だけ: ワークツリー単位の config.worktree にある
+  // セクションは `git remote remove` を "Could not remove config section" で生き延びるが、その時点で
+  // git は追跡 ref と upstream キーを既に削除しているので、再試行のたびに破壊が繰り返される。
+  // git が書き込めなかったスコープで削除を完了させる。
   if (removeError !== null) {
     // git can die AFTER deleting the tracking refs and unsetting the
     // pointing branch keys (a stale ref lock, a worktree-section write
@@ -507,6 +745,18 @@ export async function gitRemoteRemove(
     // letting the original error surface un-rolled-back (a killed gate
     // PROBE answers no-discount inside the gate — the safe direction —
     // rather than aborting the loop ahead of the merge arm).
+    //
+    // 日本語
+    // git は追跡 ref を削除し、指しているブランチのキーを unset した「後で」異常終了し得る（古い
+    // ref ロック、worktree セクションの書き込み失敗）: ローカルのバックアップをここ — !completed の
+    // throw や収束の分類より上 — で巻き戻すことで、変更の後に続くどの拒否もロールバックを飛ばせない
+    // ようにする — 再試行すると既に壊れた config からスナップショットを読み直してしまうため。
+    // 復元は「欠けている」キーだけを書き戻すので、git が何も変えていない場合（不正な refspec）、
+    // 収束アームのキーがまだ残っている場合、スナップショットが空の場合は何もしない。固まった
+    // リポジトリでは拒否が表に出る前に復元の読み取りのタイムアウト分を待つことになる — ここでは
+    // ロールバックがレイテンシより優先される。復元のための CONFIG 読み取りが kill された場合は、
+    // 元のエラーをロールバック無しで表に出さないよう再スローする（ゲート内の PROBE が kill された
+    // 場合は、merge アームより前でループを中断するのではなく、安全側である「割り引かない」と答える）。
     await restoreLocalUpstreamBackups(cwd, pointed, name, env, () =>
       discountGate(cwd, name, env),
     );
@@ -517,6 +767,11 @@ export async function gitRemoteRemove(
     // NEVER read as the completion signal: git died before mutating, the
     // row stayed, and the refusal has its own classifier answer
     // (remote_config_unparsable), which the completion would bury.
+    // （日本語）git は config で選ばれた refspec の値を fatal 行の中にそのまま出力し、その値は
+    // 本物の改行を含み得る — そのため完了を示すフレーズは行頭でマッチさせ（正規表現の `m` フラグで
+    // `^` が各行頭にマッチ）、fatal の解析失敗を決して完了シグナルと読んではならない: git は変更前に
+    // 終了しており行は残っていて、その拒否には独自の分類（remote_config_unparsable）がある。
+    // 完了扱いにするとそれが埋もれてしまう。
     const completed =
       !/^(?:error|fatal): invalid refspec/m.test(detail) &&
       /^(?:error|fatal): Could not remove config section/m.test(detail) &&
@@ -541,6 +796,20 @@ export async function gitRemoteRemove(
         // section is gone, and sweeping risks the live one.
         // Pure string test, ahead of the scope read: no spawn for a
         // name git resolves without a section.
+        //
+        // 日本語
+        // セクションを持たない名前で事前確認をスキップするもの（`.` や、スラッシュより前にコロンがある
+        // scp 形式の表記 — 名前の判定は `/` を除外するので、URL 形やスラッシュ後コロンの形は upstream
+        // の「値」としてのみ現れ、unmask ゲートで扱う）は、寛容な名前判定を通ってしまう。そしてブランチが
+        // そのような値を追跡しているリポジトリは「生きた」config を持っており、値一致の掃除は 404 の
+        // 裏でそれを破壊してしまう。裸の単語やドット入りの名前は事前確認に到達し、宙ぶらりんなら
+        // そこで拒否される。このスキップは残余リスクを 1 つ受け入れている: git は scp 形式の「セクション」
+        // 名（最初のスラッシュより前にコロン）も受け付けるので、その形の名前で手作りされたリモートの
+        // 初回の後始末が掃除の途中で死ぬと、再試行で何も収束しない — 受け入れる理由は、セクションが
+        // 消えた後では 2 つの状態（一度もセクションを持たない生きた upstream と、失敗した削除で
+        // 孤立したもの）が区別できず、掃除すると生きている方を壊す危険があるため。
+        // 純粋な文字列判定でスコープ読み取りより前に置く: セクション無しで git が解決する名前には
+        // プロセス起動をしない。
         !isSectionlessUpstream(name) &&
         (await remoteSectionScopes(cwd, name, env)).size === 0 &&
         // Bare words are distinguishable post-hoc: a name git still
@@ -557,18 +826,36 @@ export async function gitRemoteRemove(
         // upstream (git's behavior, mirrored — outside the converge
         // arm, as both design docs state). Fail-closed: a blind
         // resolver read throws rather than sweeping.
+        //
+        // 日本語
+        // 裸の単語は事後に判別できる: config セクションが無くても git がまだ「解決する」名前
+        // （insteadOf エイリアス — 何も触らずに no-such-remote で失敗することを確認済み）も生きた
+        // upstream である — 掃除を git の 404 の裏で走らせてはならない。ここでの resolver の条件は
+        // insteadOf エイリアスの名前を扱う（それらは何も触らずに no-such-remote になるので掃除の
+        // スキップは安全）。旧来の `$GIT_DIR/remotes|branches` ファイルはこのアームに到達しない —
+        // ファイル単独なら git の rm は毎回 "Could not remove config section"（409）で死に、
+        // セクション + ファイルなら初回の certify ゲートで、生きた upstream に対する破壊をスキップする
+        // （git の挙動に合わせたもので、両設計ドキュメントにあるとおり収束アームの外で行う）。
+        // フェイルクローズ: resolver の読み取りができなければ掃除せずに例外を投げる。
         !(await remoteStillResolves(cwd, name, env)) &&
         // A bare word naming a DIRECTORY repo inside the worktree is a
         // live local-path upstream (git resolves the path transport),
         // which the resolver never sees — `--get-url` echoes the name
         // verbatim without consulting the filesystem (probed). Probe
         // the path before sweeping.
+        // （日本語）ワークツリー内のディレクトリ型リポジトリを指す裸の単語は、生きたローカルパスの
+        // upstream である（git はパス transport として解決する）が、resolver はそれを見ない —
+        // `--get-url` はファイルシステムを見ずに名前をそのまま返す（確認済み）。掃除の前にパスを調べる。
         !(await bareWordResolvesAsRepoPath(cwd, name, env)) &&
         // A `url.<base>.pushInsteadOf = <prefix>` alias keeps a bare
         // name resolving PUSH-side (the `gh:` pattern) while nothing
         // fetch-side answers it — no resolver probe can see it (git has
         // no push-side equivalent), so the dump itself answers. A
         // prefix over-match skips the sweep: the safe polarity.
+        // （日本語）`url.<base>.pushInsteadOf = <prefix>` エイリアスは、fetch 側に応答が無い
+        // 状態でも裸の名前を push 側で解決させ続ける（`gh:` パターン）— resolver の確認では見えない
+        // （git に push 側の同等機能は無い）ので、ダンプ自体に答えさせる。接頭辞の過剰マッチは
+        // 掃除をスキップするだけなので安全側。
         !(await pushInsteadOfAliases(cwd, env)).some((alias) =>
           name.startsWith(alias),
         )
@@ -591,6 +878,20 @@ export async function gitRemoteRemove(
         // no longer sweepable here: the foreign-dest-namespace
         // exclusion (remoteTrackingRefs) owns them for the surviving
         // remote.
+        //
+        // 日本語
+        // セクションは既に無い — 以前の試行がセクションを削除した後、後始末を終える前に死んだので、
+        // このままでは再試行がここで行き止まる。後始末（upstream キーと、refspec 無しの削除が残す
+        // 孤立した追跡 ref）を収束させてから、git の答えを表に出す。裸 ref の除外: 名前空間を持たない
+        // 最上位の `refs/remotes/<name>` は、一度も設定されていない名前の生きた状態であり得る
+        // （リモート HEAD のシンボリック ref、フラットな fetch レイアウトのスラッシュ無しブランチ ref）
+        // — それを掃除すると 404 の裏で破壊してしまう。受け入れた残余: 「以前に」設定されていた名前の
+        // 裸 ref の残骸は、この除外によって孤立する（以前の試行がセクションを消して後始末の途中で
+        // 死んだ場合。セクションが消えた後では 2 つの状態が区別できず、掃除は生きた方を壊す危険がある
+        // — 下のセクション無し名前の残余と同じトレードオフ）。フラットなレイアウトのスラッシュ付き
+        // ブランチ ref（`refs/remotes/release/1.0`）はもうここでは掃除できない: 外部 dest 名前空間の
+        // 除外（remoteTrackingRefs）が、生き残っているリモートのためにそれらを確保する。
+        // 【補足】最後の引数 false は「裸の ref（refs/remotes/<name> そのもの）を含めない」指定。
         await deleteRemoteTrackingRefs(cwd, name, env, false);
         // Same re-verify the certify path runs: the sweep is
         // best-effort per ref, so a surviving ref (a stale lock) must
@@ -598,6 +899,10 @@ export async function gitRemoteRemove(
         // namespace with no remote left to prune it. The bare-ref
         // exclusion applies here too, or the deliberately skipped live
         // ref would read as a survivor and turn the 404 into a 409.
+        // （日本語）certify 経路と同じ再検証: 掃除は ref ごとのベストエフォートなので、生き残った
+        // ref（古いロック）があれば拒否すべきで、404 に収束させてはならない — そうすると、刈り取る
+        // リモートがもう無い幽霊の名前空間が放置される。裸 ref の除外はここにも適用する。さもないと
+        // 意図的にスキップした生きた ref が生き残りに見え、404 が 409 になってしまう。
         if ((await remoteTrackingRefs(cwd, name, env, false)).length > 0) {
           throw new Error('remote still configured after removal');
         }
@@ -605,6 +910,7 @@ export async function gitRemoteRemove(
         await sweepSiblingWorktreeKeys(cwd, name, env);
         // Same resolution check as the main path: an inert survivor
         // does not refuse.
+        // （日本語）メイン経路と同じ解決チェック: 効力の無い生き残りでは拒否しない。
         if (await sweptUpstreamResolving(cwd, pointed, name, env)) {
           throw new Error('remote still configured after removal');
         }
@@ -622,6 +928,17 @@ export async function gitRemoteRemove(
         // never pointed at leaves both resolve arms silent and falls
         // through to git's 404 — the answer the client's stale-row
         // convergence keys on.
+        //
+        // 日本語
+        // ここで適用されるのは、スナップショット範囲の unmask 判定の半分だけ: 掃除は certify 経路と
+        // 同じシャドーイングキーを unset するので、掃除によってシャドーが外れた宙ぶらりんのレコードは
+        // 拒否しなければならない — しかし、削除されたリモートを名指しする生き残りレコードは、この
+        // アームでは「既存の」状態である（掃除は編集可能なシャドーを unset するだけなので、スナップ
+        // ショットが指していなかったものを表に出すことはない）。unmask 判定の他に拒否の原因は 3 つ残る:
+        // スナップショットが指していたブランチで掃除がシャドーを外した、削除名を名指しする継承レコード、
+        // または削除名を名指しする継承 `remote.pushDefault`（resolve チェックの 2 アーム）、そして掃除
+        // 自身の再検証。スナップショットが指していなかった継承「ブランチキー」の生き残りでは、どちらの
+        // resolve アームも反応せず git の 404 に落ちる — クライアントの古い行の収束が判定キーにしている答え。
         const upstreamCtx = await readUpstreamContext(cwd, env);
         if (
           await unmaskedPointedUpstream(cwd, pointed, name, env, upstreamCtx)
@@ -641,15 +958,26 @@ export async function gitRemoteRemove(
   // the rollback of git's own collateral damage (the restored values
   // name surviving remotes, so no downstream gate or sweep can claim
   // them).
+  //
+  // 日本語
+  // git rm の実効値によるマッチは、シャドーされたコピーが「生き残る」リモートを指していた LOCAL の
+  // [branch <b>] セクションまで削除し得る（worktree スコープのレコードがそれをシャドーしていた場合）:
+  // ブランチの実効 upstream は削除されたリモートだったが、ユーザーの local config には git が壊す
+  // 筋合いの無いフォールバックがあった。それらのレコードを「直ちに」復元する — 破壊後のどのゲートよりも
+  // 上で行うことで、後の拒否が git 自身の巻き添え被害のロールバックを飛ばせないようにする（復元された
+  // 値は生き残るリモートを指すので、後続のゲートや掃除がそれを奪うことはない）。
   await restoreLocalUpstreamBackups(cwd, pointed, name, env, () =>
     discountGate(cwd, name, env),
   );
+  // 【補足】ここからは git rm 成功後の検証（certify）フェーズ。一覧を取り直し、名前がまだ残っていないか確認する。
   let remotes = await fetchGitRemotes(cwd, env);
   let completedHalf = false;
   if (remotes.some((remote) => remote.name === name)) {
     // git exited 0 over a split section (an included config file, or a
     // worktree half): finish the worktree half when that is where the
     // survivor lives, then verify again.
+    // （日本語）分割セクション（include された config ファイル、または worktree 側の半分）に対して
+    // git が 0 で終了した: 生き残りが worktree 側にあればその半分を完了させ、再度検証する。
     if (await removeWorktreeScopeSection(cwd, name, env)) {
       completedHalf = true;
       remotes = await fetchGitRemotes(cwd, env);
@@ -661,6 +989,10 @@ export async function gitRemoteRemove(
     // more (only missing keys are rewritten, so the pair is idempotent)
     // or the destroyed local survivor copy is never written back over
     // the include-held residue.
+    // （日本語）上の復元は worktree 側の半分がまだ残っている間に実行されたので、割引ゲートはこの
+    // ブロックが削除したセクションを見ていた: もう一度復元する（欠けたキーだけを書き直すので 2 回
+    // 実行しても冪等）。さもないと、破壊された local の生き残りコピーが include 側の残骸の上に
+    // 書き戻されないままになる。
     await restoreLocalUpstreamBackups(cwd, pointed, name, env, () =>
       discountGate(cwd, name, env),
     );
@@ -668,6 +1000,8 @@ export async function gitRemoteRemove(
   if (remotes.some((remote) => remote.name === name)) {
     // No name in the message: sendGitError classifies on message text, and
     // a config-chosen name could carry a keyword another branch claims.
+    // （日本語）メッセージに名前を入れない: sendGitError は本文で分類するので、config で選ばれた
+    // 名前に別の分岐が使うキーワードが含まれ得るから。
     throw new Error('remote still configured after removal');
   }
   // The repository-scope listing cannot see a same-name survivor in an
@@ -691,6 +1025,21 @@ export async function gitRemoteRemove(
   // half needs anyway. The pre-flight owns the steady-state shape (a
   // section plus its alias refuses before destruction); this half is
   // the backstop for an alias racing in after the pre-flight read.
+  //
+  // 日本語
+  // リポジトリスコープの一覧では、継承スコープにある同名の生き残り — あるいは config の「外」から
+  // git が解決するもの（旧来の $GIT_DIR/remotes/<name> ファイル、branches/<name>、insteadOf
+  // エイリアス）— は見えないが、git はそれを解決し続ける: パネルが「削除した」と言ったリモートに
+  // fetch/push が届き続けてしまう。それぞれ別の生き残りを見るので 2 つのチェックを行う: 全スコープの
+  // セクション読み取りは、事前チェックが見られなかった継承レコード（読み取り後に競合して入った継承側の
+  // 編集、またはマッチなしの素通り）に対する最後の防衛線で、git 自身の resolver は config 以外の
+  // 供給源を捕まえる — `ls-remote --get-url` はリモートに接続せずに名前を展開し、何も応答しないときに
+  // だけ入力をそのまま返す。（push 側エイリアスの形は破壊前の事前チェックで拒否済み — 事前チェック参照。）
+  // 全スコープのダンプは両方の形を一度に答える — いずれかのスコープに残るセクションと、裸の名前を
+  // push 側で解決させ続ける `url.*.pushInsteadOf` 接頭辞（下の resolver は fetch 側で push
+  // エイリアスは見えない。git に push 側の resolver 確認は無い）— しかも、セクション側の判定でどのみち
+  // 必要な読み取り以外にプロセス起動は増えない。定常状態の形（セクション + そのエイリアス）は事前チェックが
+  // 破壊前に拒否する。こちらは事前チェックの読み取り後に競合して入ったエイリアスへの最後の防衛線。
   let unionDump: string;
   try {
     unionDump = await runGit(
@@ -723,6 +1072,13 @@ export async function gitRemoteRemove(
   // phantom group. Sweep the namespace now that the removal is
   // certified, and re-verify — a surviving ref refuses rather than
   // certifying the phantom group.
+  //
+  // 日本語
+  // git の rm は、解析できる fetch refspec を通してしかリモート追跡 ref を削除しない: refspec の無い
+  // セクション（`git remote add --mirror=push`、または fetch キーを手で消したもの）は 0 で終わる —
+  // あるいはセクション書き込みで失敗する — ので、refs/remotes/<name>/* が刈り取るリモートも無いまま
+  // 孤立し、ブランチ選択 UI は幽霊のグループを表示し続ける。削除が証明（certify）されたので名前空間を
+  // 掃除し、再検証する — ref が生き残っていれば、幽霊グループを証明するのではなく拒否する。
   await deleteRemoteTrackingRefs(cwd, name, env);
   if ((await remoteTrackingRefs(cwd, name, env)).length > 0) {
     throw new Error('remote still configured after removal');
@@ -737,6 +1093,16 @@ export async function gitRemoteRemove(
   // swept-resolving re-verify, the sibling sweep, the surviving-keys
   // gate) can re-sweep a merge key the rollback just restored over an
   // include-held residue naming the removed name on a pointed branch.
+  //
+  // 日本語
+  // git の rm は、指しているブランチの branch.<b>.remote/merge と pushRemote キーを unset する —
+  // ただし自分が書き込めるファイルでだけなので、config.worktree にあるキーは（worktree セクションの
+  // 場合に限らず）どの削除でも生き残り、次の pull が fatal になる宙ぶらりんの
+  // `branch.<b>.remote = <消えた名前>` になる。削除が証明されたのでここで消す — 上で拒否された削除は
+  // ここに到達しない。記録済みの残余（両設計ドキュメント）: この後始末より「下」で起きる拒否
+  // （swept-resolving 再検証、兄弟ワークツリーの掃除、surviving-keys ゲート）は、ロールバックが
+  // 復元したばかりの merge キーを、指していたブランチ上で削除名を名指しする include 側の残骸の上から
+  // 再び掃除してしまうことがある。
   await unsetUpstreamKeys(cwd, pointed, name, env);
   // Re-verify by RESOLUTION, not presence: an entry that survived the
   // sweep (a lock, an include-held file) refuses only when it still
@@ -744,6 +1110,10 @@ export async function gitRemoteRemove(
   // surviving-remote record is inert (the same doctrine the
   // surviving-keys gate follows), and a merge survivor resolves to "."
   // regardless.
+  // （日本語）存在ではなく「解決結果」で再検証する: 掃除を生き延びたエントリ（ロック、include 側の
+  // ファイル）は、まだ削除名に解決される場合にだけ拒否する — 生き残るリモートのレコードにシャドー
+  // されている残骸は無害（surviving-keys ゲートと同じ方針）で、merge の生き残りはいずれにせよ "." に
+  // 解決される。
   if (await sweptUpstreamResolving(cwd, pointed, name, env)) {
     throw new Error('remote still configured after removal');
   }
@@ -751,6 +1121,9 @@ export async function gitRemoteRemove(
   // to every read above, which all run the INVOKING worktree's scope
   // chain. A sibling's key naming the removed remote dangles in the
   // same repository; sweep it the same way.
+  // （日本語）リンクされた各ワークツリーはそれぞれ自分の config.worktree を持つ — 上のどの読み取りにも
+  // 見えない（すべて「呼び出し元」ワークツリーのスコープ連鎖で実行されるため）。兄弟ワークツリーの
+  // キーが削除済みリモートを名指ししていると同じリポジトリ内で宙ぶらりんになるので、同様に掃除する。
   await sweepSiblingWorktreeKeys(cwd, name, env);
   // The same keys held outside .git/config survive too, into the
   // identical dangling state: an include.path'd file (scope-local), or
@@ -758,12 +1131,18 @@ export async function gitRemoteRemove(
   // unsets can even UNMASK a same-valued inherited record). Those files
   // are outside what this module will edit, so a survivor must REFUSE,
   // not be swept.
+  // （日本語）.git/config の外にある同じキーも生き残り、同じ宙ぶらりん状態になる: include.path で
+  // 取り込まれたファイル（スコープは local）、または継承された global/system ファイル（git の rm が
+  // unset したシャドーする local コピーが、同じ値の継承レコードを「露出」させることさえある）。
+  // それらのファイルはこのモジュールが編集する範囲の外なので、生き残りは掃除せず「拒否」しなければならない。
   if (await survivingUpstreamKeys(cwd, name, pointed, env)) {
     throw new Error('remote still configured after removal');
   }
   return remotes;
 }
 
+// 【補足】execFile のエラーから stdout/stderr（無ければ message）を取り出して 1 つの文字列にする。
+// gitRemoteRemove() が git の失敗理由（"No such remote" 等）を正規表現で判定するために使う。
 function execDetail(err: unknown): string {
   if (err && typeof err === 'object') {
     const e = err as { stdout?: unknown; stderr?: unknown; message?: unknown };
@@ -781,6 +1160,14 @@ function execDetail(err: unknown): string {
 // rev-parse answers relative to the passed cwd or absolute. Canonicalize to the resolved absolute path plus its realpath
 // (fixtures live under a symlinked TMPDIR), forward slashes throughout —
 // git prints those even on Windows.
+//
+// 日本語
+// git とファイルシステムの間でパスが取り得る表記: git は `--show-origin` のパスを、ワークツリーの
+// TOPLEVEL 配下にあればそこからの相対パスで、そうでなければ絶対パス（シンボリックリンク未解決）で
+// 出力する。rev-parse は渡した cwd からの相対パスか絶対パスで答える。解決済み絶対パスとその realpath
+// （テストのフィクスチャはシンボリックリンクされた TMPDIR 配下にある）の両方に正規化し、区切りは
+// すべてスラッシュにする — git は Windows でもスラッシュで出力するため。
+// 【補足】戻り値は「同じファイルを指し得る表記の集合」。比較は Set.has() で行う。
 async function pathSpellings(cwd: string, file: string): Promise<Set<string>> {
   const resolved = path.resolve(cwd, file).replace(/\\/g, '/');
   const spellings = new Set([resolved]);
@@ -788,12 +1175,17 @@ async function pathSpellings(cwd: string, file: string): Promise<Set<string>> {
     spellings.add((await fs.promises.realpath(resolved)).replace(/\\/g, '/'));
   } catch {
     // config.worktree need not exist.
+    // （日本語）config.worktree は存在しなくてもよい（realpath の失敗は無視）。
   }
   return spellings;
 }
 
 // The two config files a removal can edit — the common config and the
 // per-worktree config.worktree — in every spelling a dump may name them.
+// （日本語）削除で編集され得る 2 つの config ファイル — 共通の config とワークツリー単位の
+// config.worktree — を、ダンプが名指しし得るあらゆる表記で返す。
+// 【補足】Promise.all で 2 つの rev-parse を並行実行している（--git-dir はワークツリー固有、
+// --git-common-dir はリンクされたワークツリー間で共有される .git ディレクトリ）。
 async function editableConfigSpellings(
   cwd: string,
   env?: Readonly<Record<string, string | undefined>>,
@@ -819,6 +1211,9 @@ async function editableConfigSpellings(
 // the worktree toplevel during setup and prints relative to THAT, not to
 // the daemon-supplied cwd (a subdir of the worktree). `--show-toplevel`
 // fails for a bare repo — no chdir happens there, so the cwd is the base.
+// （日本語）`--show-origin` の相対パスが基準とするディレクトリ: git はセットアップ中にワークツリーの
+// toplevel へ chdir し、daemon から渡された cwd（ワークツリーのサブディレクトリ）ではなく「そこ」からの
+// 相対で出力する。ベアリポジトリでは `--show-toplevel` が失敗する — そこでは chdir しないので cwd が基準。
 async function repoTopLevel(
   cwd: string,
   env?: Readonly<Record<string, string | undefined>>,
@@ -828,6 +1223,8 @@ async function repoTopLevel(
   } catch (err) {
     // A killed probe is not a bare-repo answer: read with the wrong base
     // it would refuse every removal from a subdir cwd.
+    // （日本語）kill された確認はベアリポジトリという答えではない: 誤った基準で読むと、サブディレクトリの
+    // cwd からの削除をすべて拒否してしまう。
     if (isKillError(err)) {
       stripConfigDump(err);
       throw err;
@@ -861,6 +1258,26 @@ async function repoTopLevel(
 // BEFORE any record is inspected, so git's canonical not-a-repository
 // answer keeps winning over these refusals (the add path pins the same
 // ordering at its not-a-repo ordering witness in git-remotes.test.ts).
+//
+// 日本語
+// 削除前のセクション拒否判定。全スコープの origin 注記付きダンプ 1 回で答える:
+// - 'inherited': `remote.<name>.*` のレコードがリポジトリスコープの「外」（global/system/unknown/
+//   command）にあり、「かつ」セクションがリポジトリスコープのレコードも持つ。git rm はまず local 側、
+//   追跡 ref、指しているブランチのキーを破壊し、継承側の生き残りが名前を解決させ続ける — gitRemoteAdd が
+//   事前チェックで行うのと同じ拒否を、破壊の後ではなく前に行う。継承レコード「のみ」のセクションには
+//   破壊されるリポジトリ側が無いので、git 自身の no-such-remote 404 に落とす — クライアントの古い行の
+//   収束が判定キーにしている答え（帯域外の削除後の幽霊行はどちらの答えでも再読み込みして消える —
+//   `remote_still_configured` はパネルの古い一覧の再読み込み対象に入っている — ので、404 と 409 の
+//   選択は方針とメッセージの正確さの問題で、行が残り続けるかどうかではない）。
+// - 'included': リポジトリスコープのレコードの ORIGIN が、削除で編集できる 2 ファイル以外である —
+//   それを生むのは include.path で取り込まれたファイルだけ（スコープ表示は `local` なのでスコープ欄では
+//   区別できず、レコードの origin でしか分からない）。
+// リポジトリかどうかの順序は下の読み取りで決まる: config ダンプはリポジトリ外でも（継承 config 付きで）
+// 0 で終わるが、editableConfigSpellings 内の `rev-parse` 確認がレコードを調べる「前に」そこで例外を
+// 投げるので、git 標準の not-a-repository の答えがこれらの拒否より優先され続ける（追加経路も
+// git-remotes.test.ts の not-a-repo 順序の検証で同じ順序を固定している）。
+// 【補足】戻り値の raw は読み取ったダンプそのもの。呼び出し元（gitRemoteRemove）が pushInsteadOf
+// エイリアス判定などで再利用し、git の追加起動を避ける。
 async function remoteSectionRemovalBlock(
   cwd: string,
   name: string,
@@ -891,6 +1308,8 @@ async function remoteSectionRemovalBlock(
     if (!key.startsWith(prefix)) continue;
     // Section identity, not prefix: a sibling remote whose name extends
     // this one (`a.b` next to `a`) must not count as a record of `a`.
+    // （日本語）接頭辞ではなくセクションの同一性で判定する: 名前がこのリモートを延長した兄弟リモート
+    // （`a` の隣の `a.b`）を `a` のレコードとして数えてはならない。
     const rest = key.slice('remote.'.length);
     const dot = rest.lastIndexOf('.');
     if (dot <= 0 || rest.slice(0, dot) !== name) continue;
@@ -906,6 +1325,9 @@ async function remoteSectionRemovalBlock(
     let editableOrigin = false;
     // Relative origins are printed against the worktree TOPLEVEL (git
     // chdirs during setup), not the passed cwd, which may be a subdir.
+    // （日本語）相対 origin はワークツリーの TOPLEVEL 基準で出力される（git はセットアップ中に chdir する）。
+    // 渡された cwd（サブディレクトリかもしれない）基準ではない。
+    // 【補足】origin.slice(5) は先頭の 'file:' を取り除いたパス部分。
     for (const spelling of await pathSpellings(originBase, origin.slice(5))) {
       if (editable.has(spelling)) {
         editableOrigin = true;
@@ -917,6 +1339,8 @@ async function remoteSectionRemovalBlock(
   // The inherited refusal protects the DESTRUCTION case — a repository
   // half existing to be destroyed. Nothing repository-scoped means
   // nothing to destroy: fall through to git's own no-such-remote.
+  // （日本語）継承による拒否は「破壊」のケース — 破壊されるリポジトリ側が存在する場合 — を守るもの。
+  // リポジトリスコープに何も無ければ破壊するものも無い: git 自身の no-such-remote に落とす。
   if (repoRecordSeen && inheritedSeen) return { block: 'inherited', raw };
   return { block: included ? 'included' : null, raw };
 }
@@ -927,6 +1351,10 @@ async function remoteSectionRemovalBlock(
 // the remote fetchable with no config record at all. `--get-url` is
 // documented not to contact the remote. Fail-closed on any failure —
 // a blind read is not a negative answer.
+// （日本語）セクションが消えた後も git がその名前を「解決」するかどうか — config レコードの検査では
+// 得られない証明: 旧来の $GIT_DIR/remotes/<name> ファイル（tarball 時代や手作りのクローン）は、
+// config レコードが全く無くてもリモートを fetch 可能にし続ける。`--get-url` はリモートに接続しないと
+// 文書化されている。どんな失敗でもフェイルクローズ — 見えない読み取りは否定の答えではない。
 async function remoteStillResolves(
   cwd: string,
   name: string,
@@ -938,6 +1366,9 @@ async function remoteStillResolves(
     // LF — strip only that terminator: a config-held name may itself
     // carry edge whitespace (or a trailing CR), which the lenient
     // removal predicate admits.
+    // （日本語）git は応答の無い名前を「そのまま」末尾の LF 1 つ付きで返す — その終端だけを取り除く:
+    // config 由来の名前自体が前後の空白（や末尾 CR）を含み得て、寛容な削除判定はそれを許すため
+    // （trim() は使えない）。
     return (out.endsWith('\n') ? out.slice(0, -1) : out) !== name;
   } catch (err) {
     stripConfigDump(err);
@@ -955,6 +1386,15 @@ async function remoteStillResolves(
 // ask it (a coincidental same-named directory must not make a
 // configured remote unremovable). Fail-closed like the resolver's: a
 // kill rethrows; a non-repository answer is simply false.
+//
+// 日本語
+// 裸の単語の名前が、ローカル transport の upstream（同名のディレクトリ型リポジトリやバンドル
+// ファイル）として解決されるかどうか: git の `ls-remote --get-url` resolver はファイルシステムを
+// 一切見ないので、パスについては別途答えが必要 — 再実装せず git 自身に問う。収束アームは削除する
+// 「名前」についてこれを問い、unmask ゲートは upstream の「値」（スナップショットが有効だったと証明する
+// 設定済み upstream — 偶然のディレクトリではない）について問う。名前をキーにした certify ゲートは
+// これを問うてはならない（偶然同名のディレクトリがあるせいで、設定済みのリモートを削除不能にしては
+// ならない）。resolver と同様にフェイルクローズ: kill は再スロー、リポジトリでないという答えは単に false。
 async function bareWordResolvesAsRepoPath(
   cwd: string,
   name: string,
@@ -977,6 +1417,20 @@ async function bareWordResolvesAsRepoPath(
   // transports only — and insteadOf aliases are answered by the
   // resolver probes ahead of it.
   // Fail-closed: a kill rethrows stripped; any other failure is false.
+  //
+  // 日本語
+  // git 自身の transport が答える: 同名のディレクトリ型リポジトリ、またはワークツリー toplevel にある
+  // バンドルファイル（セットアップで git はそこへ chdir するので基準の導出は不要 — サブディレクトリの
+  // cwd から確認済み）。`--resolve-git-dir` を使う方式はバンドルを見逃し（git はバンドルのマジック
+  // バイトを嗅ぎ分け、拡張子に依存しない）、基準も手で求める必要がある。`--exit-code` は付けない:
+  // ref の無いリポジトリは 2 で終わり、未解決と読まれてしまう。isSectionlessUpstream が短絡する値
+  // （ローカルリポジトリ `.`、URL、最初のスラッシュより前にコロンがある scp 形式、そして win32 では
+  // 両方の区切り形式の UNC 表記と、NTFS が拒否する末尾を持つドライブレター URL — git はそれらを
+  // ssh/SMB に回す）は、どの呼び出し箇所でもこの確認をスキップするので、ここに届くのは裸の単語と
+  // ローカルパスの形だけ — 最初のスラッシュより後のコロンは git 自身の規則でローカル transport であり、
+  // win32 では NTFS で有効なドライブレターのパスもローカル — つまりローカル transport のみで、
+  // insteadOf エイリアスはこれより前の resolver 確認で答えられる。
+  // フェイルクローズ: kill は（ダンプを除去して）再スロー、それ以外の失敗は false。
   try {
     await runGit(cwd, ['ls-remote', '--', name], env);
     return true;
@@ -996,6 +1450,11 @@ async function bareWordResolvesAsRepoPath(
 // `ls-remote --push` exits 129), so the config record is the only
 // answer. Fail-closed: a read failure throws rather than answering
 // "no aliases".
+// （日本語）全スコープのダンプから `url.*.pushInsteadOf` エイリアスの「値」（ユーザーが入力する接頭辞 —
+// `gh:` パターン）を取り出す。push 側のエイリアスはどの resolver 確認からも見えない:
+// `ls-remote --get-url` は fetch 側専用で、git には push 側の `--get-url` が無い（確認済み:
+// `ls-remote --push` は 129 で終わる）ので、config レコードが唯一の答え。フェイルクローズ:
+// 読み取り失敗は「エイリアス無し」と答えずに例外を投げる。
 async function pushInsteadOfAliases(
   cwd: string,
   env?: Readonly<Record<string, string | undefined>>,
@@ -1013,6 +1472,9 @@ async function pushInsteadOfAliases(
 // The same parse over a dump the caller already holds (the removal
 // pre-flight's `--show-origin` read), so the alias check costs no
 // second spawn.
+// （日本語）呼び出し元が既に持っているダンプ（削除事前チェックの `--show-origin` 読み取り）に対する
+// 同じ解析。これによりエイリアス判定で 2 回目のプロセス起動が不要になる。
+// 【補足】config キーは git が小文字に正規化して出力するので、'.pushinsteadof' と小文字で比較している。
 function pushInsteadOfAliasesFromRaw(
   raw: string,
   withOrigin: boolean,
@@ -1022,6 +1484,9 @@ function pushInsteadOfAliasesFromRaw(
     // An empty value would prefix-match EVERY name (`startsWith('')`),
     // making the converge arm unreachable and the unmask push arms
     // never-refusing — the opposite of both gates' polarity.
+    // （日本語）空の値は「すべての」名前に接頭辞マッチしてしまい（`startsWith('')` は常に true）、
+    // 収束アームに到達不能になり、unmask の push アームは決して拒否しなくなる — 両ゲートが意図する
+    // 安全側の向きと正反対。
     if (
       record.value &&
       record.key.startsWith('url.') &&
@@ -1050,6 +1515,19 @@ function pushInsteadOfAliasesFromRaw(
 // path verbatim — and a dangling one counts as unresolved (refusal).
 // Fail-closed toward refusal: a read that cannot answer (other than a
 // kill, which propagates) counts as unresolved.
+//
+// 日本語
+// 裸の単語の upstream 値を git が「解決」するかどうか — unmask ゲートの問い。「何らかの
+// `remote.<value>.*` レコードが存在する」で答えると両方向に誤る: URL の無いセクション（裸の
+// `[remote "foo"] proxy = …`）はレコード集合に名前を入れるが何も解決せず、旧来の
+// `$GIT_DIR/remotes/<name>` ファイルはレコード無しで解決される。この確認に届くのは裸の単語と
+// ローカルパスの形だけ — `.`、URL、scp 形式（最初のスラッシュより前にコロン）は先に
+// isSectionlessUpstream で短絡する（win32 では UNC 表記と NTFS で無効なドライブレター URL も
+// 加わり、NTFS で有効なドライブレターのパスはローカル transport としてここに届く）。スラッシュ後に
+// コロンがあるパスはローカル transport で、裸の単語と同様にここに届く。「存在する」パスと宙ぶらりんの
+// パスは、この resolver の隣にあるパス確認（certify 側）で区別される — `--get-url` 単独ではどんな
+// パスもそのまま返す — そして宙ぶらりんのものは未解決（拒否）とみなす。
+// 拒否の方向にフェイルクローズ: 答えられない読み取り（伝播する kill を除く）は未解決とみなす。
 async function remoteNameResolves(
   cwd: string,
   value: string,
@@ -1059,6 +1537,7 @@ async function remoteNameResolves(
     const out = await runGit(cwd, ['ls-remote', '--get-url', '--', value], env);
     // Same echo rule as remoteStillResolves: the unanswered name comes
     // back verbatim plus exactly one trailing LF.
+    // （日本語）remoteStillResolves と同じエコー規則: 応答の無い名前は末尾の LF 1 つ付きでそのまま返る。
     return (out.endsWith('\n') ? out.slice(0, -1) : out) !== value;
   } catch (err) {
     if (isKillError(err)) {
@@ -1071,6 +1550,7 @@ async function remoteNameResolves(
 
 // The config scopes holding `remote.<name>.*` records, from the same scoped
 // read the listing uses.
+// （日本語）`remote.<name>.*` レコードを持つ config スコープの集合を、一覧と同じスコープ付き読み取りから求める。
 async function remoteSectionScopes(
   cwd: string,
   name: string,
@@ -1084,6 +1564,9 @@ async function remoteSectionScopes(
     // polarity ("no survivor"), so only a true no-match may be read as
     // empty: a killed or failed read must surface, or the add pre-flight
     // and the removal verification would certify past their own guard.
+    // （日本語）下流の検証ゲートは空の答えを「生き残り無し」というフェイルオープン方向で使うので、
+    // 本当のマッチ無しだけを空として読んでよい: kill や失敗した読み取りは表に出さなければならない。
+    // さもないと追加の事前チェックや削除の検証が自分自身のガードをすり抜けて証明してしまう。
     if (isNoMatchConfigError(err)) return new Set();
     stripConfigDump(err);
     throw err;
@@ -1091,6 +1574,8 @@ async function remoteSectionScopes(
   return remoteSectionScopesFromRaw(raw, name, false);
 }
 
+// 【補足】remoteSectionScopes の解析部分。既に読んだダンプ（raw）を再利用したい呼び出し元
+// （gitRemoteRemove の事前チェック・certify）から直接呼ばれる。
 function remoteSectionScopesFromRaw(
   raw: string,
   name: string,
@@ -1103,6 +1588,7 @@ function remoteSectionScopesFromRaw(
     if (!key.startsWith(prefix)) continue;
     // Section identity, not prefix: a sibling remote whose name extends
     // this one (`a.b` next to `a`) must not count as a local copy of `a`.
+    // （日本語）接頭辞ではなくセクションの同一性で判定: `a` の隣の `a.b` を `a` の local コピーと数えない。
     const rest = key.slice('remote.'.length);
     const dot = rest.lastIndexOf('.');
     if (dot > 0 && rest.slice(0, dot) === name) scopes.add(scope);
@@ -1117,6 +1603,15 @@ function remoteSectionScopesFromRaw(
 // case that must keep answering remote_still_configured, and a survivor in
 // any OTHER scope (global/system/command) is git's own resolution surface
 // the caller's scope-complete check must still see.
+//
+// 日本語
+// `git remote remove` はワークツリー単位の config.worktree を編集できないので、そうした削除はここで
+// 完了させる。生き残りが worktree スコープ「だけ」にある場合に限る: extensions.worktreeConfig が
+// 無ければ `--worktree` 指定は黙って `--local` を意味してしまう。local スコープの生き残りは
+// include された config のケースで、remote_still_configured を返し続けなければならない。そして
+// それ以外のスコープ（global/system/command）の生き残りは git 自身の解決対象であり、呼び出し元の
+// 全スコープチェックが引き続き見なければならない。
+// 【補足】戻り値 true = worktree セクションを削除できた（＝削除が完了した）。
 async function removeWorktreeScopeSection(
   cwd: string,
   name: string,
@@ -1136,33 +1631,49 @@ async function removeWorktreeScopeSection(
   return true;
 }
 
+// 【補足】掃除（unset）対象の 1 つの config キー。scope は書き込み先ファイル（local=.git/config、
+// worktree=config.worktree）を表す。
 interface UpstreamKey {
   scope: 'local' | 'worktree';
   key: string;
   // Present for remote/pushRemote/pushDefault keys: only the entries
   // whose value is the removed remote may go (a multi-valued key can
   // also point at a surviving remote), via --fixed-value.
+  // （日本語）remote/pushRemote/pushDefault キーで設定される: 値が削除対象リモートであるエントリだけを
+  // --fixed-value で消してよい（複数値のキーは生き残るリモートも指し得るため）。
   fixedValue?: string;
 }
 
+// 【補足】削除「前」に取るスナップショット。pointingBranches() が作り、gitRemoteRemove() の
+// 各段階（掃除・復元・検証）に引き回される。
 interface PointingBranches {
   // Branches whose effective `branch.<b>.remote` is the removed remote —
   // git's rm unsets their remote/merge keys, and their pushRemote when it
   // points at the removed remote.
+  // （日本語）実効 `branch.<b>.remote` が削除対象リモートであるブランチ — git の rm はその remote/merge
+  // キーを unset し、pushRemote も削除対象を指していればそれも unset する。
   fetch: Set<string>;
   // Branches whose effective `branch.<b>.pushRemote` is the removed
   // remote — git unsets that key independently of the remote match; the
   // branch's merge key belongs to its surviving FETCH upstream and stays.
+  // （日本語）実効 `branch.<b>.pushRemote` が削除対象リモートであるブランチ — git は remote の一致とは
+  // 独立にそのキーを unset する。ブランチの merge キーは生き残る FETCH upstream のものなので残る。
   push: Set<string>;
   // The effective pre-removal `remote.pushDefault` across ALL scopes, so
   // the unmask gate can tell "the sweep unset a shadowing copy" (this
   // pointed at the removed remote) from "a dangling inherited value was
   // always there" (not this removal's to refuse).
+  // （日本語）削除前の全スコープにわたる実効 `remote.pushDefault`。これにより unmask ゲートは
+  // 「掃除がシャドーしていたコピーを unset した」（これが削除対象を指していた）と「宙ぶらりんの継承値が
+  // 元からあった」（この削除が拒否すべきものではない）を区別できる。
   pushDefault: string | undefined;
   // Per-pointed-branch LOCAL-scope upstream records (value lists). git
   // rm's effective-value match deletes the whole local [branch <b>]
   // section even when the shadowed local copy named a SURVIVING remote
   // — restoring that copy needs its pre-removal values.
+  // （日本語）指していたブランチごとの LOCAL スコープ upstream レコード（値のリスト）。git rm の
+  // 実効値マッチは、シャドーされた local コピーが「生き残る」リモートを指していても local の
+  // [branch <b>] セクション全体を削除する — そのコピーを復元するには削除前の値が必要。
   localBackup: Map<
     string,
     { remote?: string[]; merge?: string[]; pushremote?: string[] }
@@ -1170,6 +1681,8 @@ interface PointingBranches {
   // The local-scope `remote.pushDefault` value list: git rm's
   // handle_push_default writes the common config when the EFFECTIVE
   // value matched, destroying a shadowed local copy naming a survivor.
+  // （日本語）local スコープの `remote.pushDefault` の値リスト: git rm の handle_push_default は
+  // 「実効」値が一致すると共通 config に書き込み、生き残りを指すシャドーされた local コピーを壊す。
   pushDefaultBackup: string[] | undefined;
 }
 
@@ -1177,6 +1690,11 @@ interface PointingBranches {
 // resolved the way git does: worktree scope beats local, and the LAST
 // value within each wins. Read BEFORE `git remote remove` — git unsets
 // the local-scope keys itself, so attribution must be captured up front.
+// （日本語）fetch または push の upstream 設定で `name` に紐づくブランチを、git と同じ方法で解決する:
+// worktree スコープが local に勝ち、各スコープ内では「最後の」値が勝つ。`git remote remove` の
+// 「前に」読む — git 自身が local スコープのキーを unset するので、紐づけは事前に取得しておく必要がある。
+// 【補足】collect はキーごとに値を配列へ積む小さなヘルパー（アロー関数）。lastOf は配列末尾（.at(-1)）=
+// 実効値を返す。`as const` は配列をリテラル型のタプルにし、sub の型を 'remote'|'merge'|'pushremote' に絞る。
 async function pointingBranches(
   cwd: string,
   name: string,
@@ -1202,6 +1720,8 @@ async function pointingBranches(
     const { scope, key, value } = record;
     // The dump is in scope order: the last record wins, every scope
     // included — the way `git push` resolves the default.
+    // （日本語）ダンプはスコープ順に並ぶ: 全スコープを通して最後のレコードが勝つ — `git push` が
+    // デフォルトを解決するのと同じ方法。
     if (key === 'remote.pushdefault') {
       pushDefault = value;
       if (scope === 'local') {
@@ -1233,6 +1753,7 @@ async function pointingBranches(
   for (const key2 of new Set([...local.keys(), ...worktree.keys()])) {
     if (key2.endsWith('.merge')) continue;
     // The last value per scope wins, then worktree beats local.
+    // （日本語）スコープ内では最後の値が勝ち、次に worktree が local に勝つ。
     if ((lastOf(worktree, key2) ?? lastOf(local, key2)) !== name) continue;
     const branch = key2.slice(0, key2.lastIndexOf('.'));
     (key2.endsWith('.remote') ? pointed.fetch : pointed.push).add(branch);
@@ -1268,6 +1789,20 @@ async function pointingBranches(
 // remote goes — a multi-valued key's non-effective entry is residue
 // whose later surfacing would dangle. A key with SEVERAL values
 // contributes only the matching entries (--fixed-value).
+//
+// 日本語
+// 削除前スナップショットに対して消すべき upstream キーを、リポジトリ自身の編集可能スコープ
+// （local + worktree）から求める: git の rm は書き込めるファイルでしかそれらを unset せず、
+// 複数値のキーは警告付きで「スキップ」する — そのため config.worktree にあるキーや、複数値の local キーは
+// どの削除でも生き残り、宙ぶらりんの `branch.<b>.remote = <消えた名前>` になる。fetch で指していた
+// ブランチは、remote（値で一致）、merge（同じスコープの remote キーが「生き残る」リモートを指す
+// エントリを持たない場合のみ — 持っていればブランチは upstream を保ち、merge 側も残る）、
+// pushRemote（値で一致）を失う。push で指していたブランチは pushRemote（値で一致）だけを失う —
+// その merge キーは生き残る fetch upstream のものだから。加えて、削除対象を指すエントリを持つ
+// `remote.pushDefault`（他と同様に値で一致 — git の rm は複数値の pushDefault も警告付きで
+// スキップする）。さらにスナップショットとは独立に: 削除対象と値が一致する branch.<b>.remote/pushRemote
+// のエントリは「どれでも」消す — 複数値キーの非実効エントリは残骸であり、後で表に出ると宙ぶらりんになる。
+// 複数の値を持つキーは一致するエントリだけを対象にする（--fixed-value）。
 async function upstreamKeysToSweep(
   cwd: string,
   pointed: PointingBranches,
@@ -1280,12 +1815,16 @@ async function upstreamKeysToSweep(
   } catch (err) {
     // Same dump guard as the listing and scope reads (`--list` exits 0 on
     // empty, so any failure here must abort, not read as "no keys").
+    // （日本語）一覧やスコープ読み取りと同じダンプのガード（`--list` は空でも 0 で終わるので、ここでの
+    // 失敗はすべて中断すべきで、「キー無し」と読んではならない）。
     stripConfigDump(err);
     throw err;
   }
   // Per scope, per key: ALL values — a multi-valued key's non-last entry
   // naming the removed remote is residue to sweep even when the
   // effective (last) value points at a surviving remote.
+  // （日本語）スコープごと・キーごとに「すべての」値を保持する — 実効（最後の）値が生き残るリモートを
+  // 指していても、削除対象を指す複数値キーの最後以外のエントリは掃除すべき残骸だから。
   const byScope = new Map<'local' | 'worktree', Map<string, string[]>>();
   for (const record of iterConfigRecords(raw)) {
     if (record.scope !== 'local' && record.scope !== 'worktree') continue;
@@ -1303,6 +1842,9 @@ async function upstreamKeysToSweep(
   const pushKey = (key: UpstreamKey): void => {
     // Escaped, not a literal byte: a raw NUL in the source makes grep
     // and ripgrep treat the whole module as binary.
+    // （日本語）生のバイトではなくエスケープで書く: ソース中に生の NUL があると grep や ripgrep が
+    // モジュール全体をバイナリ扱いしてしまう。
+    // 【補足】seen で (scope, key) の重複登録を防いでいる。
     const id = `${key.scope}\u0000${key.key}`;
     if (!seen.has(id)) {
       seen.add(id);
@@ -1319,6 +1861,10 @@ async function upstreamKeysToSweep(
       // SURVIVING remote — otherwise the branch still has its upstream
       // here and the merge half must stay. A scope with no remote key
       // at all is sweepable (the worktree-merge/local-remote shape).
+      // （日本語）merge キーは同じスコープのブランチの remote キーと対になる: その remote キーが
+      // 「生き残る」リモートを指すエントリを持たないときだけ掃除する — 持っていればブランチはこの
+      // スコープで upstream を保っており、merge 側は残すべき。remote キーが全く無いスコープは
+      // 掃除してよい（worktree に merge、local に remote がある形）。
       const remoteValues = byKey.get(`branch.${branch}.remote`);
       if (
         (remoteValues === undefined ||
@@ -1350,6 +1896,8 @@ async function upstreamKeysToSweep(
     // A multi-valued key's non-effective entry naming the removed remote
     // is residue even when the branch's EFFECTIVE upstream is a surviving
     // remote — sweep by value, independent of the pointed snapshot.
+    // （日本語）ブランチの「実効」upstream が生き残るリモートであっても、削除対象を指す複数値キーの
+    // 非実効エントリは残骸 — スナップショットとは独立に、値で掃除する。
     for (const [key, values] of byKey) {
       if (!key.startsWith('branch.')) continue;
       const rest = key.slice('branch.'.length);
@@ -1381,6 +1929,20 @@ async function upstreamKeysToSweep(
 // Ownership resolves against the configured set PLUS the removed name:
 // at sweep time the section is gone, but its namespace is still being
 // swept.
+//
+// 日本語
+// 削除される名前が「所有する」リモート追跡 ref。refs/remotes/ 配下の ref は、'/' 境界で「最長」の
+// 接頭辞になる名前のリモートに属する — `refs/remotes/a/b/main` はリモート `a/b` のもので `a` の
+// ものではない — ので、文字列の接頭辞で掃除すると、設定済みのスラッシュ付き兄弟リモートの ref を
+// 壊してしまう。完全一致の ref `refs/remotes/<name>`（単一の宛先への fetch が残す）は、CERTIFY
+// 経路ではそのリモート自身のもの。no-such-remote の収束アームでは「結果」から除外する
+// （includeBareRef false）: そこでは名前空間を持たない最上位の ref が生きた状態（リモート HEAD の
+// シンボリック ref、フラットな fetch レイアウトの `refs/remotes/main`）であり得て、rm の残骸とは
+// 限らないため。この除外は最長接頭辞の「解決」には一切触れない — 設定済みのスラッシュ付き兄弟が
+// ちょうど所有する裸 ref は、その所有者を保たなければならない。さもないと短い接頭辞に落ちて 404 の
+// 裏で掃除されてしまう。所有の解決は、設定済みの集合に削除される名前を「加えた」もので行う:
+// 掃除の時点でセクションは消えているが、その名前空間はまだ掃除中だから。
+// 【補足】3 つの git コマンド（ref 一覧、リモート名一覧、fetch refspec）を Promise.all で並行実行する。
 async function remoteTrackingRefs(
   cwd: string,
   name: string,
@@ -1406,6 +1968,11 @@ async function remoteTrackingRefs(
       // sibling read: a newline-bearing fetch value would otherwise
       // hide its own namespace (or inject a fake `remote.<x>.fetch`
       // line) under line framing.
+      // （日本語）生き残るリモートは自分の名前空間の「外」に ref を所有し得る（refs/remotes/release/* を
+      // 宛先とする 2 つ目の fetch refspec や、フラットな refs/remotes/*）: 名前の接頭辞で所有を
+      // 決めると、そうした生きた ref を未設定の名前の掃除に渡してしまう。宛先の名前空間を読み、
+      // 外部のものとして扱う。他の読み取りと同様に NUL 区切り: 改行を含む fetch 値は、行区切りだと
+      // 自分の名前空間を隠したり、偽の `remote.<x>.fetch` 行を注入したりし得るため。
       runGit(
         cwd,
         ['config', '-z', '--get-regexp', '^remote\\..*\\.fetch$'],
@@ -1419,9 +1986,14 @@ async function remoteTrackingRefs(
   } catch (err) {
     // for-each-ref exits 0 on empty, so any failure here must abort,
     // not read as "no refs" — the caller's verification is fail-closed.
+    // （日本語）for-each-ref は空でも 0 で終わるので、ここでの失敗はすべて中断すべきで「ref 無し」と
+    // 読んではならない — 呼び出し元の検証はフェイルクローズだから。
     stripConfigDump(err);
     throw err;
   }
+  // 【補足】foreignRoots: 生き残るリモートの fetch refspec の宛先（refs/remotes/ 以下の相対パス）。
+  // ここに含まれる ref は掃除対象から外す。'' は「refs/remotes/ 全体」を意味する（最も安全側）。
+  // refspec は `+src:dst` 形式なので、最後の ':' より後ろが宛先。
   const foreignRoots = new Set<string>();
   for (const entry of fetchRaw.split('\0')) {
     if (entry === '') continue;
@@ -1445,6 +2017,10 @@ async function remoteTrackingRefs(
       // refs/remotes/ tree as foreign so the sweep deletes nothing
       // there. Surviving-remote keys are read AFTER the removal, so
       // the removed name's own residue is never suppressed by this.
+      // （日本語）それ以外の位置のワイルドカード（git が受け付ける `refs/remotes/*/main` や
+      // `or*/main` のような途中ワイルドカードの宛先）は、対象の名前空間を限定できない — フェイルクローズ:
+      // refs/remotes/ 全体を外部扱いにし、そこでは何も削除しない。生き残るリモートのキーは削除の「後」に
+      // 読むので、削除された名前自身の残骸がこれで抑止されることはない。
       foreignRoots.add('');
     }
   }
@@ -1458,6 +2034,9 @@ async function remoteTrackingRefs(
       // remote's live tracking state, whatever name prefix it sits
       // under — never sweep over it (the flat `refs/remotes/*` dest
       // owns everything below it, root '').
+      // （日本語）生き残るリモートの宛先名前空間の中にある ref は、どの名前の接頭辞の下にあっても
+      // そのリモートの生きた追跡状態 — 決して掃除しない（フラットな `refs/remotes/*` 宛先は配下すべてを
+      // 所有する、ルートは ''）。
       const rel = ref.slice('refs/remotes/'.length);
       for (const root of foreignRoots) {
         if (root === '' || rel === root || rel.startsWith(`${root}/`)) {
@@ -1471,10 +2050,16 @@ async function remoteTrackingRefs(
       // by a CONFIGURED slashed sibling (`refs/remotes/a/b` is remote
       // `a/b`'s) fall through to the shorter prefix and be swept over
       // a 404.
+      // （日本語）収束アームは削除される名前自身の名前空間なし最上位 ref（一度も設定されていない名前の
+      // 生きた状態）を除外するが、上の所有解決は「完全な」まま保たなければならない: その中で裸 ref の
+      // 候補を抑止すると、設定済みのスラッシュ付き兄弟がちょうど所有する裸 ref（`refs/remotes/a/b` は
+      // リモート `a/b` のもの）が短い接頭辞に落ちて、404 の裏で掃除されてしまう。
       return includeBareRef || ref !== `refs/remotes/${name}`;
     });
 }
 
+// 【補足】ref を所有するリモート名を「最長接頭辞一致」で返す（該当なしは undefined）。
+// 例: names=['a','a/b'] なら refs/remotes/a/b/main の所有者は 'a/b'。
 function owningRemote(ref: string, names: string[]): string | undefined {
   let best: string | undefined;
   for (const n of names) {
@@ -1489,6 +2074,9 @@ function owningRemote(ref: string, names: string[]): string | undefined {
 // remoteTrackingRefs for the ownership rule), best-effort per ref: the
 // caller's re-verification decides whether a survivor certifies or
 // refuses.
+// （日本語）削除される名前が「所有する」リモート追跡 ref をすべて削除する（所有の規則は
+// remoteTrackingRefs 参照）。ref ごとのベストエフォート: 生き残りがあったときに証明するか拒否するかは
+// 呼び出し元の再検証が決める。
 async function deleteRemoteTrackingRefs(
   cwd: string,
   name: string,
@@ -1501,11 +2089,16 @@ async function deleteRemoteTrackingRefs(
       // itself — dereferencing would delete its TARGET (a local branch
       // the sweep must never touch), which is what git's own rm does
       // with REF_NO_DEREF.
+      // （日本語）--no-deref: 名前空間配下のシンボリック ref はそれ自体を削除する — 参照先を辿ると
+      // その「ターゲット」（掃除が決して触れてはならないローカルブランチ）を削除してしまう。git 自身の
+      // rm も REF_NO_DEREF で同じことをしている。
       await runGit(cwd, ['update-ref', '--no-deref', '-d', ref], env);
     } catch {
       // Re-verified by the caller: a ref that survives (a killed delete,
       // a concurrent fetch re-adding it) must not be certified as
       // cleaned.
+      // （日本語）呼び出し元で再検証される: 生き残った ref（kill された削除、並行する fetch による
+      // 再追加）を「掃除済み」と証明してはならない。
     }
   }
 }
@@ -1513,6 +2106,9 @@ async function deleteRemoteTrackingRefs(
 // The config records of one worktree's config.worktree file, read from
 // that worktree (`--worktree` alone reads exactly that scope when
 // extensions.worktreeConfig is on).
+// （日本語）あるワークツリーの config.worktree ファイルの config レコードを、そのワークツリーから読む
+// （extensions.worktreeConfig が有効なら `--worktree` 単独でちょうどそのスコープを読む）。
+// 【補足】戻り値は「キー → 値の配列」の Map（複数値キーに対応）。
 async function worktreeScopeRecords(
   cwd: string,
   env?: Readonly<Record<string, string | undefined>>,
@@ -1524,6 +2120,9 @@ async function worktreeScopeRecords(
     // extensions.worktreeConfig on but no config.worktree file yet: the
     // worktree scope is empty. git reports that as a missing-file fatal;
     // anything else (a kill, a parse failure) is not a negative answer.
+    // （日本語）extensions.worktreeConfig は有効だが config.worktree ファイルがまだ無い: worktree
+    // スコープは空。git はそれをファイル欠落の fatal として報告する。それ以外（kill、解析失敗）は
+    // 否定の答えではない。
     const detail =
       err && typeof err === 'object'
         ? String(
@@ -1534,6 +2133,9 @@ async function worktreeScopeRecords(
         : '';
     // Without extensions.worktreeConfig there IS no worktree scope to
     // read: git refuses the selector outright.
+    // （日本語）extensions.worktreeConfig が無ければ読むべき worktree スコープ自体が無い: git は
+    // そのセレクタを即座に拒否する。
+    // 【補足】正規表現の `s` フラグは `.` を改行にもマッチさせる（dotAll）。
     if (
       /unable to read config file.*No such file/s.test(detail) ||
       /--worktree cannot be used/s.test(detail)
@@ -1561,6 +2163,13 @@ async function worktreeScopeRecords(
 // those files, so a sibling's key would dangle in the same repository.
 // Fail-closed per worktree: a killed or failed read/write refuses the
 // certification rather than silently skipping a sibling.
+// （日本語）削除されたリモートを指す upstream キーを、リンクされた「すべての」ワークツリーの
+// config.worktree から掃除する: 呼び出し元ワークツリーの読み取りはそれらのファイルを決して見ないので、
+// 兄弟ワークツリーのキーは同じリポジトリ内で宙ぶらりんになる。ワークツリーごとにフェイルクローズ:
+// kill や失敗した読み書きは、兄弟を黙ってスキップするのではなく証明を拒否する。
+// 【補足】手順: (1) `git worktree list --porcelain -z` を解析 → (2) prunable と自分自身をスキップ →
+// (3) 兄弟が同じ共通 .git ディレクトリを共有するか検証（偽装された gitdir 対策）→
+// (4) 兄弟の config.worktree を読み、リモートのセクション上書きがあれば拒否、該当キーを unset。
 async function sweepSiblingWorktreeKeys(
   cwd: string,
   name: string,
@@ -1577,6 +2186,8 @@ async function sweepSiblingWorktreeKeys(
   let ownCommonSpellings: Set<string> | undefined;
   // `-z` terminates every FIELD (record separator = an empty field), so
   // a path carrying a literal newline stays intact.
+  // （日本語）`-z` はすべての「フィールド」を NUL で終端する（レコード区切り = 空フィールド）ので、
+  // 改行文字そのものを含むパスも壊れない。
   const records: string[][] = [];
   let lines: string[] = [];
   for (const field of listed.split('\0')) {
@@ -1596,6 +2207,9 @@ async function sweepSiblingWorktreeKeys(
     // git process can run from it, and `git worktree prune` deletes its
     // admin dir. Skipping is not the fail-closed exemption — nothing is
     // readable there.
+    // （日本語）`prunable` レコードのディレクトリは（帯域外で削除され）もう無い: そこからは git プロセスを
+    // 実行できず、`git worktree prune` がその管理ディレクトリを削除する。スキップはフェイルクローズの
+    // 例外扱いではない — そこには読めるものが何も無いだけ。
     if (
       record.some((line) => line === 'prunable' || line.startsWith('prunable '))
     )
@@ -1604,6 +2218,10 @@ async function sweepSiblingWorktreeKeys(
     // BEFORE the ownership probes so a repo whose only record is its
     // own pays no probe spawn — just the one lazy toplevel read its
     // record triggers, reused by every later sibling.
+    // （日本語）呼び出し元のワークツリーはメイン経路で掃除済み: 所有確認より「前に」スキップすることで、
+    // 自分自身のレコードしか無いリポジトリは確認用のプロセス起動を払わない — そのレコードが引き起こす
+    // 遅延 toplevel 読み取り 1 回だけで、以後の兄弟で再利用される。
+    // 【補足】topSpellings! の `!` は非 null アサーション（undefined でないとコンパイラに伝える）。
     if (topSpellings === undefined) {
       topSpellings = await pathSpellings(cwd, await repoTopLevel(cwd, env));
     }
@@ -1618,6 +2236,12 @@ async function sweepSiblingWorktreeKeys(
     // it. Verify the sibling shares this repository's common dir
     // before any read or write; a genuine `git worktree add ../feat`
     // sibling passes (same common dir), a planted victim does not.
+    // （日本語）`worktree list` のレコードは、このリポジトリ自身の .git/worktrees/*/gitdir ファイルから
+    // 逆向きのポインタ無しで組み立てられる: 仕込まれた gitdir は「無関係な」リポジトリを指し得て、
+    // この掃除はそこを cwd にして「書き込み」（`config --worktree --fixed-value --unset-all`）を行う。
+    // 読み書きの前に、兄弟がこのリポジトリと共通ディレクトリを共有することを検証する。本物の
+    // `git worktree add ../feat` の兄弟は通り（共通ディレクトリが同じ）、仕込まれた被害者は通らない。
+    // 【補足】セキュリティ上の対策（悪意あるリポジトリ設定による他リポジトリへの書き込み防止）。
     let siblingCommon: string;
     try {
       siblingCommon = (
@@ -1660,10 +2284,14 @@ async function sweepSiblingWorktreeKeys(
     // section override — the name still resolves for that worktree once
     // the shared section goes. Deliberate per-worktree state: refuse,
     // mirroring the include-held doctrine.
+    // （日本語）ここにある remote.<name>.* レコードは、兄弟ワークツリー自身のワークツリー単位の
+    // セクション上書き — 共有セクションが消えても、そのワークツリーでは名前が解決され続ける。
+    // 意図的なワークツリー単位の状態なので、include 側の方針に倣って拒否する。
     for (const key of byKey.keys()) {
       if (!key.startsWith(`remote.${name}.`)) continue;
       // Section identity, not prefix: a sibling remote whose name
       // EXTENDS this one (`a.b` next to `a`) is not an override of `a`.
+      // （日本語）接頭辞ではなくセクションの同一性: 名前を延長した兄弟リモート（`a` の隣の `a.b`）は `a` の上書きではない。
       const rest = key.slice('remote.'.length);
       const dot = rest.lastIndexOf('.');
       if (dot > 0 && rest.slice(0, dot) === name) {
@@ -1690,6 +2318,10 @@ async function sweepSiblingWorktreeKeys(
         // multi-valued key keeps the branch's upstream — the merge half
         // stays, mirroring the main path). A merge whose remote lives
         // in the shared config is not this file's to decide.
+        // （日本語）merge キーは同じファイル内のブランチの remote キーと対になる: その remote キーが
+        // ここで値による掃除の対象であり、「かつ」生き残るリモートを指すエントリを持たない場合だけ
+        // 掃除する（複数値のキーはブランチの upstream を保つ — merge 側は残る。メイン経路と同じ）。
+        // remote が共有 config にある merge は、このファイルが決めることではない。
         const remoteValues = byKey.get(`branch.${rest.slice(0, dot)}.remote`);
         if (
           remoteValues !== undefined &&
@@ -1709,12 +2341,16 @@ async function sweepSiblingWorktreeKeys(
         await runGit(wt, args, env);
       } catch {
         // re-verified just below
+        // （日本語）直後で再検証する
       }
     }
     // Re-verify: a key that survived (a killed unset, a concurrent
     // re-add) must refuse rather than be certified cleaned. Only the
     // swept shapes count — an unrelated branch subkey that happens to
     // carry the name (a description, say) is not the sweep's business.
+    // （日本語）再検証: 生き残ったキー（kill された unset、並行する再追加）は、掃除済みと証明するのでは
+    // なく拒否しなければならない。数えるのは掃除対象の形だけ — たまたま名前を含む無関係なブランチの
+    // サブキー（例えば description）は掃除の関知するところではない。
     const after = await worktreeScopeRecords(wt, env);
     for (const [key, values] of after) {
       if (key === 'remote.pushdefault' && values.includes(name)) {
@@ -1741,6 +2377,15 @@ async function sweepSiblingWorktreeKeys(
 // include (a `--add` for an ABSENT key creates its section at EOF, past
 // the include directive, and wins last-value resolution; an in-section
 // insert keeps a later include-held record effective).
+//
+// 日本語
+// あるブランチキーの local スコープの値。未設定なら []（出力なしで exit 1）。kill は答えではない。
+// include を「有効」にして読む: これらの存在チェックが比較されるスナップショットは、config ダンプの
+// `local` と表示されたレコードを取得しており、git は include.path で取り込まれたファイルのレコードも
+// `local` と表示する — 素の `--local`（include 無効）だと include 側の生き残りを「無い」と読み、
+// .git/config に再追加してキーを重複させ、include を恒久的にシャドーしてしまう（「無い」キーへの
+// `--add` は EOF にセクションを作り、include ディレクティブより後ろになって最後の値として勝つ。
+// セクション内への挿入なら、後ろの include 側レコードが有効なまま保たれる）。
 async function localBranchKeyValues(
   cwd: string,
   key: string,
@@ -1756,6 +2401,9 @@ async function localBranchKeyValues(
     // empty LINE under the default framing and would read as absent —
     // the restore would then re-add a key git never destroyed, doubling
     // it on every removal. Split on NUL, dropping the final terminator.
+    // （日本語）NUL 区切り: 「空の」値（`remote.pushDefault = `）はデフォルトの区切りだと空「行」として
+    // 出力され、無いと読まれてしまう — すると復元処理が git の壊していないキーを再追加し、削除のたびに
+    // 倍増する。NUL で分割し、最後の終端だけを落とす（filter で「最後の要素が空」の場合だけ除く）。
     return out.split('\0').filter((v, i, a) => v !== '' || i < a.length - 1);
   } catch (err) {
     if (isNoMatchConfigError(err)) return [];
@@ -1800,6 +2448,33 @@ async function localBranchKeyValues(
 // (fail-closed: HEAD refused those shapes too, losing strictly more).
 // Fail-closed: a restore that cannot run refuses the certification
 // rather than leaving the branch silently untracked.
+//
+// 日本語
+// git の rm が実効値マッチによって壊した local スコープの upstream レコードを復元する: LOCAL コピーが
+// 「生き残る」リモートを指していた（worktree スコープのレコードにシャドーされていた）指し先ブランチは、
+// [branch <b>] セクション全体を失う。書き直すのは「無い」キーだけ — 生き残ったキー（git がスキップした
+// 複数値のもので、上で値により掃除済み）や include 側のキー（存在チェックは include 有効で読む）は
+// 決して重複させない。削除名と「等しい」既存の値を割り引く（無視する）のは、remote.<name> セクションが
+// 「呼び出し元」ワークツリーのスコープ連鎖のすべてのスコープから消えていて（兄弟ワークツリーの
+// ワークツリー単位のセクションはこの読み取りから見えない。兄弟の掃除までは他のどの読み取りでも同様 —
+// 記録済みの残余）、「かつ」名前がもう一切解決されない場合だけ — resolver の確認（旧来の
+// `$GIT_DIR/remotes/<name>` ファイル、insteadOf エイリアス）とローカルパスの確認（同名のディレクトリ型
+// リポジトリやバンドルファイル: git の transport は config レコード無しでそれらに応答し、`--get-url` は
+// ファイルシステムを見ない）の両方。そのとき値は宙ぶらりんの残骸であり、それを割り引くことで初めて
+// 壊されたローカルコピーを書き戻せる（git が [branch <b>] セクション全体を削除した場合、再作成された
+// セクションは EOF — include ディレクティブより後ろ — に置かれ、残骸をシャドーする）。セクションが
+// まだ残っている間（git はブランチキーを unset した「後で」死に得る — 古い ref ロック — セクションは
+// 生きたまま）や、名前がまだ解決される間は、名前と等しい include 側の値は「まだ有効な」upstream であり、
+// 割り引くと削除が拒否される一方でロールバックがブランチの向き先を黙って変えてしまう。生き残る
+// セクションには代わりにセクション内挿入を行うので、後ろの include 側レコードが実効順位で勝ち続けられ、
+// 削除は拒否される（フェイルクローズ、この修正以前と同じ）。記録済みの残余: git の rm が無関係な理由
+// （触らない `rebase`/`description` 系のキー）で [branch <b>] セクションを残し、その「後ろ」に
+// [include] ディレクティブがある場合、セクション内挿入はディレクティブより前に入り、残骸が実効順位を
+// 保ち、削除は恒久的に拒否される — ゲートが認めた割引は無駄になる（フェイルクローズ: HEAD でもそれらの
+// 形は拒否されており、失うものはむしろ多かった）。
+// フェイルクローズ: 復元が実行できない場合は、ブランチを黙って追跡なしにするのではなく証明を拒否する。
+// 【補足】sectionGone はコールバック（呼び出し元では discountGate をラップしたアロー関数）。必要に
+// なったときだけ遅延評価し、結果を gateMemo にキャッシュする。
 async function restoreLocalUpstreamBackups(
   cwd: string,
   pointed: PointingBranches,
@@ -1815,6 +2490,12 @@ async function restoreLocalUpstreamBackups(
   // exists for it (discriminating it would need a >=2-pointed-branch
   // spawn-counting harness for zero behavioral gain), because the
   // memo can only change spawn COUNT, never an outcome.
+  // （日本語）ゲートの答えは 1 回の復元パスの中では変わらない（ループ自身の書き込みは branch/pushDefault
+  // キーであり、セクション読み取りも resolver 確認もそれらを参照しない）ので、指し先ブランチ +
+  // pushDefault ごとではなくパスごとに 1 回だけプロセス起動のコストを払う。レイテンシのためだけの
+  // ガードで、先送りとして記録済み: これに対する振る舞いの検証は無い（判別するには 2 本以上の指し先
+  // ブランチでプロセス起動回数を数えるハーネスが必要で、振る舞い上の利益はゼロ）。メモ化が変え得るのは
+  // 起動「回数」だけで、結果は決して変わらないため。
   let gateMemo: boolean | undefined;
   const sectionGoneOnce = async (): Promise<boolean> => {
     if (gateMemo === undefined) gateMemo = await sectionGone();
@@ -1841,6 +2522,13 @@ async function restoreLocalUpstreamBackups(
     // directory repo keeps the name live, an include-held value equal
     // to the name is the still-effective upstream and discounting it
     // would let the rollback silently re-point the branch.
+    // （日本語）パスごとにゲート判定は 1 回（上のメモ）: 割引が安全なのは、remote.<name> セクションが
+    // 呼び出し元の連鎖のすべてのスコープから消え、名前が解決されなくなった後だけ — セクションが残って
+    // いる間（git はブランチキーを unset した「後で」死に得る）や、旧来のファイル、エイリアス、同名の
+    // ディレクトリ型リポジトリが名前を生かしている間は、名前と等しい include 側の値はまだ有効な upstream
+    // であり、割り引くとロールバックがブランチの向き先を黙って変えてしまう。
+    // 【補足】三項演算子により、割引が必要になり得る場合（今の値に name があり、復元すべき値もある）に
+    // だけゲートを評価する。それ以外は true（割引しても結果に影響しない）とする。
     const sectionGoneNow =
       (remoteNowRaw.includes(name) && remoteRestore.length > 0) ||
       (pushNowRaw.includes(name) && pushRestore.length > 0)
@@ -1865,6 +2553,10 @@ async function restoreLocalUpstreamBackups(
     // git's rm skips while still deleting the merge): the merge
     // question is "does a remote record stand?", not "is the residue
     // discountable".
+    // （日本語）merge キーはブランチの upstream と対になる — remote をここで復元した場合、「または」
+    // （割り引くかどうかにかかわらず）そのブランチの remote レコードがまだ残っている場合に復元する
+    // （全エントリが削除名の複数値 remote キーは git の rm がスキップするが、merge は削除してしまう）:
+    // merge についての問いは「remote レコードが残っているか」であり、「残骸を割り引けるか」ではない。
     if (remoteRestored || remoteNowRaw.length > 0) {
       const mergeNow = await localBranchKeyValues(
         cwd,
@@ -1897,6 +2589,8 @@ async function restoreLocalUpstreamBackups(
   // git rm's handle_push_default writes the common config when the
   // EFFECTIVE pushDefault matched — a shadowed local copy naming a
   // survivor goes with it. Restore the non-name values.
+  // （日本語）git rm の handle_push_default は、「実効」pushDefault が一致すると共通 config に
+  // 書き込む — 生き残りを指すシャドーされた local コピーも一緒に消える。削除名以外の値を復元する。
   const pdRestore = (pointed.pushDefaultBackup ?? []).filter((v) => v !== name);
   if (pdRestore.length > 0) {
     const pdNowRaw = await localBranchKeyValues(cwd, 'remote.pushdefault', env);
@@ -1939,6 +2633,23 @@ async function restoreLocalUpstreamBackups(
 // direction — rather than aborting the rollback loop ahead of the merge
 // arm and the later branches; the certification gates downstream still
 // fail closed on the same read.
+//
+// 日本語
+// 3 つの復元呼び出し箇所（失敗経路、メイン経路、completedHalf の 2 回目のパス）が共有する割引ゲート:
+// remote.<name> セクションが呼び出し元ワークツリーのスコープ連鎖のすべてのスコープから消えていて
+// （remoteSectionScopes はその連鎖のダンプを集計する。兄弟ワークツリーのワークツリー単位のセクションは
+// ここから見えない — 下の証明後の後始末で記録している merge の揺り戻しの残余と並ぶ、記録済みの残余）、
+// 「かつ」名前がもう一切解決されないこと — resolver の確認（旧来の `$GIT_DIR/remotes/<name>` や
+// `branches/<name>` ファイル、insteadOf エイリアス）とローカルパスの確認（同名のディレクトリ型
+// リポジトリやバンドルファイル: git の transport は config レコード無しでそれらに応答するが、
+// `--get-url` はファイルシステムを見ない）。セクションを持たない名前（`.` や scp 形式の表記）は文字列判定
+// だけで「割引なし」に短絡する — パス確認をすると scp 形式はネットワークに出てしまうため。名前をキーにした
+// 証明（CERTIFICATION）ゲートと違い、このゲートはパス確認をしてよい: これが決めるのは rm を生き延びた
+// レコードをシャドーしてよいかであって、リモートを削除できるかではない — 偶然同名のディレクトリが
+// 問題になるのは、生き残ったレコードが名前と等しい場合だけ。答えられない確認（kill、固まった resolver）は
+// merge アームや後続ブランチより前でロールバックのループを中断するのではなく、安全側の「割引なし」と答える。
+// 下流の証明ゲートは同じ読み取りで引き続きフェイルクローズする。
+// 【補足】戻り値 true = 「削除名と等しい残骸を割り引いて（無視して）よい」。
 async function discountGate(
   cwd: string,
   name: string,
@@ -1950,6 +2661,10 @@ async function discountGate(
   // has no push-side resolver probe) — an include-held residue equal to
   // the name is then a LIVE push upstream, not dangling residue, and
   // must not be discounted.
+  // （日本語）スコープの判定と push エイリアスの判定は 1 つのダンプを共有する: `url.*.pushInsteadOf`
+  // 接頭辞は裸の名前を push 側で解決させ続けるが、下の resolver 確認は fetch 側でそれが見えない（git には
+  // push 側の resolver 確認が無い）— そのとき名前と等しい include 側の残骸は宙ぶらりんの残骸ではなく
+  // 「生きた」push upstream であり、割り引いてはならない。
   let gateDump: string;
   try {
     gateDump = await runGit(
@@ -1979,6 +2694,9 @@ async function discountGate(
   // resolves through git's transport with no config record, and the
   // probe for the path leg would put the scp-like shape on the network
   // — the string test answers it: such a name is LIVE, no discount.
+  // （日本語）セクションを持たない「名前」（`.` やスラッシュより前にコロンがある scp 形式の表記）は
+  // config レコード無しで git の transport を通じて解決され、パス判定の確認をすると scp 形式は
+  // ネットワークに出てしまう — 文字列判定で答える: そうした名前は「生きている」ので割引なし。
   if (isSectionlessUpstream(name)) return false;
   try {
     return (
@@ -1990,6 +2708,9 @@ async function discountGate(
   }
 }
 
+// 【補足】unmask ゲート用に全スコープのダンプを集計した結果。lastValue はキーごとの実効値
+// （最後の値）、pushurlSections は pushurl を持つリモート名、pushAliasMatches は push 側エイリアスに
+// 接頭辞一致するかを判定する関数（クロージャ）。
 interface UpstreamContext {
   lastValue: Map<string, string>;
   pushurlSections: Set<string>;
@@ -1998,6 +2719,8 @@ interface UpstreamContext {
 
 // The all-scope dump folded the way the unmask gates read it: last value
 // per key, pushurl-carrying sections, and push-side alias prefixes.
+// （日本語）unmask ゲートが読む形に集計した全スコープのダンプ: キーごとの最後の値、pushurl を持つ
+// セクション、push 側エイリアスの接頭辞。
 async function readUpstreamContext(
   cwd: string,
   env?: Readonly<Record<string, string | undefined>>,
@@ -2008,6 +2731,8 @@ async function readUpstreamContext(
   } catch (err) {
     // Same dump guard as the listing and scope reads (`--list` exits 0 on
     // empty, so any failure here must abort, not read as "no survivor").
+    // （日本語）一覧やスコープ読み取りと同じダンプのガード（`--list` は空でも 0 で終わるので、ここでの
+    // 失敗はすべて中断すべきで、「生き残り無し」と読んではならない）。
     stripConfigDump(err);
     throw err;
   }
@@ -2017,10 +2742,16 @@ async function readUpstreamContext(
   // echoes the bare name — the push-side unmask arms must count it as
   // resolving. (The fetch arm stays resolver-only: a pushurl-only
   // upstream is genuinely fetch-dangling.)
+  // （日本語）pushurl レコードを持つセクション: pushurl「だけ」のセクションは push 側で解決される
+  // （git push は届く）が、fetch 側の resolver 確認は裸の名前をそのまま返す — push 側の unmask アームは
+  // それを「解決される」と数えなければならない。（fetch アームは resolver のみのまま: pushurl だけの
+  // upstream は fetch 側では本当に宙ぶらりんだから。）
   const pushurlSections = new Set<string>();
   // Push-side alias prefixes (`url.*.pushInsteadOf`): a value they
   // prefix-match resolves push-side while nothing fetch-side answers
   // it — count it as live, the same polarity as pushurlSections.
+  // （日本語）push 側エイリアスの接頭辞（`url.*.pushInsteadOf`）: それに接頭辞一致する値は、fetch 側に
+  // 応答が無くても push 側で解決される — pushurlSections と同じ向きで「生きている」と数える。
   const pushAliases: string[] = [];
   for (const record of iterConfigRecords(raw)) {
     lastValue.set(record.key, record.value);
@@ -2053,6 +2784,14 @@ async function readUpstreamContext(
 // (global/system) record that nothing shadows does. Both live in files
 // this module will not edit, so refusal is the only answer. Merge keys
 // are ignored: a merge-only survivor resolves to "." and is inert.
+//
+// 日本語
+// 証明済みの削除の後で、まだ削除されたリモートに「解決」される upstream キーがあるかどうか。レコードは
+// git 自身の実効値の意味論で集計する — ダンプはスコープ順で最後の値が勝つ — ので、より優先度の高い
+// スコープの、生き残るリモートを指すレコードにシャドーされたレコードでは拒否せず、何にもシャドーされて
+// いない include 側（スコープは local）や継承（global/system）のレコードでは拒否する。どちらもこの
+// モジュールが編集しないファイルにあるので、拒否が唯一の答え。merge キーは無視する: merge だけの
+// 生き残りは "." に解決され無害。
 async function survivingUpstreamKeys(
   cwd: string,
   name: string,
@@ -2085,6 +2824,18 @@ async function survivingUpstreamKeys(
 // removal's to refuse — which is why the converge arm runs THIS half
 // alone (its sweep unsets the same shadows, but nothing on that arm
 // certifies a removal).
+//
+// 日本語
+// スナップショット範囲の UNMASK 判定: git の rm や収束アームの掃除が、指し先ブランチの解決に使われて
+// いた編集可能なレコードを unset すると、シャドーされていた継承レコードが表に出る — そして「それ」が
+// どこにもセクションを持たないリモート（以前に削除された、あるいはここには元々無い）を指していれば、
+// 結局ブランチは宙ぶらりんになる。調べるのはスナップショットで指していたエントリだけ: スナップショットは
+// その値が削除対象リモート「だった」ことを証明する（ブランチと pushDefault の解決の両方）ので、値が
+// 変わったのはこの削除のせいである。他の場所にある既存の宙ぶらりん upstream（あるいはこの削除が一度も
+// シャドーしていなかった宙ぶらりんの pushDefault）は、この削除が拒否すべきものではない — だからこそ
+// 収束アームは「この」判定だけを実行する（その掃除は同じシャドーを unset するが、そのアームでは削除を
+// 証明するものは何も無い）。
+// 【補足】戻り値 true = 「宙ぶらりんの upstream が露出した → 削除を拒否すべき」。
 async function unmaskedPointedUpstream(
   cwd: string,
   pointed: PointingBranches,
@@ -2123,6 +2874,9 @@ async function unmaskedPointedUpstream(
   // pre-removal snapshot saw it resolve to the removed remote (an
   // editable copy git's rm or the sweep unset) does a surfaced
   // sectionless value blame this removal.
+  // （日本語）`remote.pushDefault` にも同じ unmask の形を適用する: 削除前のスナップショットがそれを
+  // 削除対象リモートに解決されると見ていた場合（git の rm や掃除が unset した編集可能なコピー）にだけ、
+  // 表に出たセクション無しの値をこの削除のせいとみなす。
   if (pointed.pushDefault === name) {
     const value = lastValue.get('remote.pushdefault');
     if (
@@ -2152,10 +2906,25 @@ async function unmaskedPointedUpstream(
 // to the resolver + path probes: an EXISTING path resolves (valid
 // upstream, no refusal) while a dangling slashed value (`ghost/fork`,
 // a relative path that does not exist) must refuse.
+//
+// 日本語
+// git がリモートセクション「無しで」解決する値: ローカルリポジトリ（`.`）と、ネットワークの表記 —
+// URL（`https:…`、`ssh:…`）または scp 形式の `[user@]host:path` — これらは確認するとネットワークに
+// 出てしまう形なので、確認をスキップする。git が scp 形式と読むのは、コロンが最初のスラッシュより
+// 「前」にある場合だけ: `/srv/mirrors/app:1` はローカルパスであり、それを短絡すると unmask ゲートが
+// 宙ぶらりんの upstream に対してフェイルオープンしてしまう（まさにこの判定が拒否するために存在する種類）。
+// git がローカル transport と読む値 — 裸の単語、コロンの無いパス形、スラッシュ後コロンのパス — は
+// すべて resolver + パス確認に落ちる: 「存在する」パスは解決され（有効な upstream、拒否なし）、
+// 宙ぶらりんのスラッシュ付きの値（`ghost/fork`、存在しない相対パス）は拒否しなければならない。
+// 【補足】この説明は下の isSectionlessUpstream() のためのもの（間に Windows 用ヘルパーが挟まっている）。
 
 // git's has_dos_drive_prefix (compat/win32/path-utils.c): any non-NUL
 // ASCII character — or one whole non-ASCII code point — plus a colon,
 // not just a letter; returns the prefix length (0 when absent).
+// （日本語）git の has_dos_drive_prefix（compat/win32/path-utils.c）の移植: 英字に限らず、NUL 以外の
+// 任意の ASCII 文字 — または非 ASCII のコードポイント 1 つ丸ごと — の後にコロンが続く形。接頭辞の長さを
+// 返す（無ければ 0）。
+// 【補足】`[...value][0]` は文字列をコードポイント単位に分割した先頭要素（サロゲートペアは length 2）。
 function dosDrivePrefixLength(value: string): number {
   const first = value.codePointAt(0);
   if (first === undefined || first === 0) return 0;
@@ -2170,14 +2939,23 @@ function dosDrivePrefixLength(value: string): number {
 // names, and segments ending in a space or period make the path
 // invalid, and git then routes the url to SSH instead of the local
 // transport.
+// （日本語）ドライブ接頭辞の後ろの部分に対する git の is_valid_win32_path（compat/mingw.c）の移植 —
+// url_is_local_not_ssh が has_dos_drive_prefix に追加する条件: NTFS で禁止された文字、予約された
+// デバイス名、空白やピリオドで終わるセグメントがあるとパスは無効になり、git はその url をローカル
+// transport ではなく SSH に回す。
+// （下の eslint-disable の理由の訳: NTFS はパス中の制御文字を禁止しており、それにマッチさせるのが目的。）
 // eslint-disable-next-line no-control-regex -- NTFS forbids control characters in paths; matching them is the point.
 const WIN32_FORBIDDEN_CHAR = /[:<>"|?*\x00-\x1f]/;
 // git matches a reserved name as a PREFIX terminated by end-of-string,
 // `.`, `:`, or a directory separator (after an optional run of spaces)
 // — `aux.txt` and `lpt0` are reserved too — and the LPT arm accepts
 // ANY digit while the COM arm is 1-9.
+// （日本語）git は予約名を、文字列末尾・`.`・`:`・ディレクトリ区切り（任意個の空白の後）で終わる
+// 「接頭辞」としてマッチさせる — `aux.txt` や `lpt0` も予約扱い — そして LPT は任意の数字を、COM は
+// 1-9 を受け付ける。
 const WIN32_RESERVED_PREFIX =
   /^(?:conin\$|conout\$|con|aux|com[1-9]|lpt[0-9]|nul|prn)/i;
+// 【補足】パスの 1 セグメントが Windows で無効か（予約デバイス名、末尾の空白/ピリオド）を判定する。
 function win32SegmentIsInvalid(segment: string): boolean {
   const reserved = WIN32_RESERVED_PREFIX.exec(segment);
   if (reserved) {
@@ -2192,11 +2970,14 @@ function win32SegmentIsInvalid(segment: string): boolean {
   if (segment.endsWith(' ')) return true;
   // git exempts all-period segments of length <= 2 (`.` and `..`);
   // any other trailing space/period run is invalid.
+  // （日本語）git は長さ 2 以下のピリオドだけのセグメント（`.` と `..`）を例外とする。それ以外で
+  // 末尾に空白/ピリオドが続くものは無効。
   if (periods > 0 && !(segment.length === periods && periods <= 2)) {
     return true;
   }
   return false;
 }
+// 【補足】ドライブ接頭辞の後ろ（tail）が NTFS で有効なローカルパスなら true。
 function win32DriveTailIsLocalPath(tail: string): boolean {
   if (WIN32_FORBIDDEN_CHAR.test(tail)) return false;
   for (const segment of tail.split(/[\\/]/)) {
@@ -2216,6 +2997,18 @@ function win32DriveTailIsLocalPath(tail: string): boolean {
 // keeps every probe off the wire. On POSIX a backslash is an ordinary
 // name character — the probes decide. Exported for unit tests: the
 // win32 legs are not executable off-win32.
+//
+// 日本語
+// 確認すると処理がブロックしたりネットワーク越しに到達したりする win32 の形: 2 種類の区切り文字を
+// 「どんな組み合わせで」使った UNC 表記でも（SMB）、そして NTFS が拒否する末尾を持つドライブレター URL —
+// git はそれらをドライブレターをホストとして ssh に回すので、確認すると config の文字列から ssh を起動
+// してしまう。NTFS で有効な末尾を持つドライブレター URL は win32 ではローカル transport であり、確認に
+// 届かなければならない。POSIX ではドライブレターの形はすべて scp 形式の ssh（ホスト `C` — 追跡済み）
+// なので、下の「最初のスラッシュより前のコロン」規則がセクション無しと答え、確認をネットワークから遠ざける。
+// POSIX ではバックスラッシュは普通の名前の文字 — 確認が判断する。単体テストのために export している:
+// win32 の分岐は win32 以外では実行できないため。
+// 【補足】呼び出し元: gitRemoteRemove（収束アーム）、discountGate、unmaskedPointedUpstream。
+// 戻り値 true = 「セクション無しで解決される値（生きている扱い・確認をスキップ）」。
 export function isSectionlessUpstream(value: string): boolean {
   if (value === '.') return true;
   // Deliberate over-approximation (fail-safe for the discount gate):
@@ -2223,6 +3016,10 @@ export function isSectionlessUpstream(value: string): boolean {
   // SMB, so they stay sectionless on win32. git's UNC test accepts ANY
   // mix of the two separators (is_dir_sep on both leading chars), so
   // `\\/srv/share` and `/\\srv\\share` are UNC too.
+  // （日本語）意図的な過大近似（割引ゲートにとっての安全側）: UNC 表記は git にとってはローカル
+  // （コロンが無い）だが、確認すると SMB でブロックするので、win32 ではセクション無し扱いのままにする。
+  // git の UNC 判定は 2 種類の区切りの任意の組み合わせを受け付ける（先頭 2 文字とも is_dir_sep）ので、
+  // `\\/srv/share` や `/\\srv\\share` も UNC。
   const lead0 = value[0];
   const lead1 = value[1];
   if (
@@ -2234,6 +3031,8 @@ export function isSectionlessUpstream(value: string): boolean {
   }
   // git's expression order: the colon/slash legs answer LOCAL before
   // the drive prefix is consulted (`/::` has slash 0 < colon 1).
+  // （日本語）git の評価順: ドライブ接頭辞を見る前に、コロン/スラッシュの判定がローカルと答える
+  // （`/::` はスラッシュ 0 < コロン 1）。
   const colon = value.indexOf(':');
   if (colon < 0) return false;
   const slash = value.indexOf('/');
@@ -2250,6 +3049,10 @@ export function isSectionlessUpstream(value: string): boolean {
 // entry the sweep could not edit (an include-held file) that is
 // SHADOWED by a surviving-remote record is inert, exactly the
 // shadowed-survivor doctrine the surviving-keys gate states.
+// （日本語）掃除の後で、まだ削除された名前に「解決」される upstream キーがあるかどうか — 再検証の問い。
+// 問題は存在ではない: 掃除で編集できなかったエントリ（include 側のファイル）が、生き残るリモートの
+// レコードに「シャドー」されていれば無害 — surviving-keys ゲートが述べるシャドーされた生き残りの方針
+// そのもの。
 async function sweptUpstreamResolving(
   cwd: string,
   pointed: PointingBranches,
@@ -2279,6 +3082,10 @@ async function sweptUpstreamResolving(
 // Unset every upstreamKeysToSweep entry, best-effort per key: the
 // caller's re-verification decides whether a surviving key certifies or
 // refuses.
+// （日本語）upstreamKeysToSweep の各エントリを unset する。キーごとのベストエフォート: 生き残ったキーを
+// 証明するか拒否するかは呼び出し元の再検証が決める。
+// 【補足】fixedValue があれば `--fixed-value --unset-all key value` で「値が一致するエントリだけ」を消す。
+// `--${scope}` は '--local' または '--worktree' になる（書き込み先ファイルの指定）。
 async function unsetUpstreamKeys(
   cwd: string,
   pointed: PointingBranches,
@@ -2309,6 +3116,8 @@ async function unsetUpstreamKeys(
     } catch {
       // Re-verified by the caller: a key that survives (a killed unset, a
       // concurrent re-add) must not be certified as cleaned.
+      // （日本語）呼び出し元で再検証される: 生き残ったキー（kill された unset、並行する再追加）を
+      // 掃除済みと証明してはならない。
     }
   }
 }

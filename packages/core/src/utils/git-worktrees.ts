@@ -11,22 +11,40 @@ import { runGit, runGitCapture, streamGitRecords } from './git-branches.js';
 import { openNoFollow, openSyncNoFollow } from './no-follow-open.js';
 import { NO_EXEC_CONFIG } from './gitUtils.js';
 
+// 【補足】このファイルの役割: git ワークツリー（`git worktree`）の一覧・削除・ロック・prune と、
+// 削除前の安全確認（サブモジュールのリポジトリや到達不能コミットが失われないか）を提供する。
+// - 主な呼び出し元: packages/cli/src/serve/routes/workspace-git-worktrees.ts（Web Shell の
+//   ワークツリー管理ルート）。core の index.ts からも再エクスポートされる。
+// - git 実行は packages/core/src/utils/git-branches.ts の runGit / runGitCapture / streamGitRecords。
+// - すべての git 呼び出しに gitUtils.ts の NO_EXEC_CONFIG（core.fsmonitor 等、リポジトリ設定経由で
+//   任意プログラムが実行されるのを防ぐ `-c` 引数）を付けている。
+// - リポジトリ側が書いたファイル（gitdir ポインタ、.git ファイル）は、シンボリックリンク追従なし・
+//   FIFO でブロックしない・サイズ上限ありで読む（悪意あるリポジトリから daemon を守るため）。
+// - 「見られなかった」を「無かった」と混同しないため、判定は 'present'|'absent'|'unknown' の 3 値で返す。
+
+/**
+ * 【補足】`git worktree list --porcelain -z` の 1 レコードを表す。parseGitWorktreeList() が生成。
+ */
 export interface GitWorktreeEntry {
-  /** Absolute path as git records it. */
+  /** Absolute path as git records it. （git が記録しているとおりの絶対パス） */
   path: string;
   head: string;
-  /** Short branch name; `null` when detached or bare. */
+  /** Short branch name; `null` when detached or bare. （短いブランチ名。detached またはベアなら `null`） */
   branch: string | null;
   detached: boolean;
   bare: boolean;
-  /** Present when the worktree is locked; the reason when git recorded one. */
+  /** Present when the worktree is locked; the reason when git recorded one. （ロック中なら存在。git が理由を記録していればその理由） */
   locked?: string;
   /**
    * Present when git has marked the entry stale: its directory is gone, or
    * the directory outlived its gitfile. git never marks a locked one.
+   *
+   * 日本語
+   * git がエントリを古い（stale）と判定したときに存在する: ディレクトリが消えている、または
+   * ディレクトリが gitfile（`.git` ファイル）より長く残っている。ロック中のものを git がこう判定することは無い。
    */
   prunable?: string;
-  /** The repository's main worktree, which git lists first and never removes. */
+  /** The repository's main worktree, which git lists first and never removes. （リポジトリのメインワークツリー。git は最初に列挙し、決して削除しない） */
   isMain: boolean;
 }
 
@@ -36,10 +54,18 @@ export interface GitWorktreeEntry {
  * Three answers, not two, because the caller is about to delete a directory:
  * a probe that could not look has not found nothing, and collapsing the two
  * is how a repository the user was never told about goes with the removal.
+ *
+ * 日本語
+ * 入れ子のリポジトリを探した結果。
+ *
+ * 2 値ではなく 3 値なのは、呼び出し元がディレクトリを削除しようとしているから: 見ることができなかった
+ * 確認は「何も見つからなかった」わけではなく、2 つを一緒にすると、ユーザーが知らされていない
+ * リポジトリが削除と一緒に消えることになる。
+ * 【補足】TypeScript の文字列リテラルのユニオン型（Java の enum に近い使い方）。
  */
 export type NestedRepositoryAnswer = 'present' | 'absent' | 'unknown';
 
-/** The answer that has to win when two looks disagree. */
+/** The answer that has to win when two looks disagree. （2 つの確認結果が食い違うとき優先すべき答え。present > unknown > absent） */
 function weightier(
   a: NestedRepositoryAnswer,
   b: NestedRepositoryAnswer,
@@ -58,11 +84,23 @@ function weightier(
  * `O_NOFOLLOW` — or'ing it in there opens straight through a link (#8227) —
  * so it goes through the shared helper's lstat-and-verify fallback instead;
  * and a FIFO is not something a path on its filesystems can be.
+ *
+ * 日本語
+ * リポジトリが書いたファイルを、シンボリックリンクを辿らず、FIFO で待たずに開く。
+ *
+ * `O_NOFOLLOW` があるプラットフォームではカーネルがリンクを拒否し、`O_NONBLOCK` が FIFO による
+ * daemon スレッドの占有を防ぐ。Windows には `O_NOFOLLOW` が無い — そこで OR すると素通しでリンクを
+ * 開いてしまう（#8227）— ので、代わりに共有ヘルパー（no-follow-open.ts）の lstat して検証する
+ * フォールバックを通す。また Windows のファイルシステム上のパスは FIFO にはなり得ない。
+ * 【補足】`as number | undefined` は型アサーション。Node の型定義上は number だが、Windows では
+ * 実際には undefined になるため、それを型に反映させている。
  */
 const NO_FOLLOW = fs.constants.O_NOFOLLOW as number | undefined;
 const POINTER_OPEN_FLAGS =
   fs.constants.O_RDONLY | (NO_FOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0);
 
+// 【補足】ポインタファイルを安全に開く（非同期版 / 同期版）。O_NOFOLLOW が無い環境（Windows）では
+// no-follow-open.ts のヘルパーに切り替える。
 function openPointer(file: string): Promise<fsPromises.FileHandle> {
   return NO_FOLLOW === undefined
     ? openNoFollow(file)
@@ -75,7 +113,7 @@ function openPointerSync(file: string): number {
     : fs.openSync(file, POINTER_OPEN_FLAGS);
 }
 
-/** How much of a repository-written pointer file is worth reading. */
+/** How much of a repository-written pointer file is worth reading. （リポジトリが書いたポインタファイルを読む上限バイト数。これを超えるものは読まない） */
 const GITDIR_POINTER_MAX_BYTES = 8192;
 
 /**
@@ -92,6 +130,20 @@ const GITDIR_POINTER_MAX_BYTES = 8192;
  * the on-disk spelling back: on a case-insensitive volume that answers with
  * a case git never recorded, and the comparison fails on a worktree that
  * merely changed case.
+ *
+ * 日本語
+ * シンボリックリンクをすべて解決した `target`。解決できなければ `target` 自身（絶対パス化したもの）。
+ *
+ * git はバックポインタをシンボリックリンク解決済みで記録するので、呼び出し元が持つパス — git が
+ * `/private/tmp/x` と書いたところの `/tmp/x` — と比べると、同じディレクトリについて「別の
+ * ワークツリー」と答えてしまう。
+ *
+ * export しているのは daemon も同じパスの組を比較するから: 「同じディレクトリ」の 2 つの表記は、
+ * その比較の両側で同じ意味でなければならず、これの 2 つ目のコピーを作ると食い違いが生まれる。
+ * 意図的に `realpathSync.native` は使わない。それはプラットフォームに問い合わせてディスク上の表記を
+ * 返す: 大文字小文字を区別しないボリュームでは git が記録したことの無い大文字小文字で答え、単に
+ * 大文字小文字が変わっただけのワークツリーで比較が失敗する。
+ * 【補足】呼び出し元: packages/cli/src/serve/routes/workspace-git-worktrees.ts（パス比較）。
  */
 export function realpathOrSelf(target: string): string {
   try {
@@ -109,6 +161,14 @@ export function realpathOrSelf(target: string): string {
  * volume and under Unicode normalisation. Use it to decide whether two paths
  * are the same place; use {@link realpathOrSelf} to compare against a path
  * git recorded, where git's own spelling is the one that has to match.
+ *
+ * 日本語
+ * プラットフォームが表記するとおりの `target`。解決できなければ `target` 自身。
+ *
+ * {@link realpathOrSelf} と違い、ファイルシステムが実際に保持している名前を問い合わせる。それは
+ * 大文字小文字を区別しないボリュームや Unicode 正規化の下では呼び出し元の表記と異なる。2 つのパスが
+ * 同じ場所かを判定するにはこれを使い、git が記録したパスと比較するには {@link realpathOrSelf} を使う
+ * （そこでは git 自身の表記が一致しなければならない）。
  */
 export function realpathOnDiskOrSelf(target: string): string {
   try {
@@ -126,6 +186,15 @@ export function realpathOnDiskOrSelf(target: string): string {
  * without following a symlink and without blocking on a FIFO, because the
  * repository chooses what is there. A relative pointer is resolved against
  * the directory holding it, which is what git writes it relative to.
+ *
+ * 日本語
+ * `<admin>/<id>/gitdir` が指すワークツリー。無ければ `null`。
+ *
+ * 行単位ではなく丸ごと読む: git はパスをそのまま書き、パスは改行を含み得る — だから一覧は `-z` を
+ * 要求している。リポジトリが中身を選べるので、シンボリックリンクを辿らず FIFO でブロックせずに開く。
+ * 相対ポインタは、それを含むディレクトリ基準で解決する（git がその基準で相対パスを書くため）。
+ * 【補足】<admin> は `.git/worktrees`、<id> は各ワークツリーの管理ディレクトリ名。gitdir ファイルの
+ * 中身は「ワークツリー側の .git ファイルのパス」なので、dirname でワークツリーのディレクトリになる。
  */
 async function readGitdirPointer(
   adminEntryDir: string,
@@ -143,6 +212,16 @@ async function readGitdirPointer(
  * to read — a symlink, a FIFO, one past the bound, one it is not allowed to
  * open — may well be the entry git read to list the worktree being asked
  * about, and answering about that worktree then means saying so.
+ *
+ * 日本語
+ * {@link readGitdirPointer} の詳細版で、「ポインタが無い」と「あるが読まない」を区別する。
+ *
+ * git は読めるポインタを通してしかワークツリーを列挙しないので、ポインタが無い（欠落または空の）
+ * エントリは、列挙されたどのワークツリーにも属さない。これが読むのを拒否するもの — シンボリックリンク、
+ * FIFO、上限超え、開く権限が無いもの — は、問い合わせ対象のワークツリーを列挙するために git が読んだ
+ * エントリかもしれず、そのワークツリーについて答えるならその旨を伝える必要がある。
+ * 【補足】戻り値は `{ at: パス }` | 'missing' | 'unreadable' のユニオン型。呼び出し側は
+ * typeof === 'object' で分岐する（型の絞り込み / narrowing）。
  */
 async function readGitdirPointerAnswer(
   adminEntryDir: string,
@@ -166,6 +245,9 @@ async function readGitdirPointerAnswer(
     // happened to use: a relative pointer resolved against `/tmp/x` answers
     // with a path git never wrote, and the worktree it names is usually gone
     // — so nothing further can resolve it back.
+    // （日本語）呼び出し元がたまたま使った表記ではなく、ポインタを含む実ディレクトリ基準で解決する:
+    // `/tmp/x` 基準で解決した相対ポインタは git が書いたことの無いパスを返し、それが指すワークツリーは
+    // 大抵もう消えている — なので後から解決し直すこともできない。
     return {
       at: realpathOrSelf(
         path.dirname(path.resolve(realpathOrSelf(adminEntryDir), raw)),
@@ -178,12 +260,16 @@ async function readGitdirPointerAnswer(
   }
 }
 
+// 【補足】porcelain 形式の 1 行 `<key> <value>` から値を取り出す。値なしの行（例: `detached`）は ''、
+// キーが違えば undefined を返す。
 function attribute(line: string, key: string): string | undefined {
   if (line === key) return '';
   return line.startsWith(`${key} `) ? line.slice(key.length + 1) : undefined;
 }
 
-/** Parse `git worktree list --porcelain -z` output. */
+/** Parse `git worktree list --porcelain -z` output. （`git worktree list --porcelain -z` の出力を解析する） */
+// 【補足】-z 形式では各属性行が NUL 終端され、空フィールド（連続 NUL）がレコード区切りになる。
+// `worktree <path>` 行で新しいエントリを開始し、最初のエントリがメインワークツリー（isMain）。
 export function parseGitWorktreeList(raw: string): GitWorktreeEntry[] {
   const entries: GitWorktreeEntry[] = [];
   let current: GitWorktreeEntry | null = null;
@@ -222,7 +308,7 @@ export function parseGitWorktreeList(raw: string): GitWorktreeEntry[] {
   return entries;
 }
 
-/** List every worktree of the repository containing `cwd`, main first. */
+/** List every worktree of the repository containing `cwd`, main first. （`cwd` を含むリポジトリの全ワークツリーを、メインを先頭に列挙する） */
 export async function listGitWorktrees(
   cwd: string,
   env?: Readonly<Record<string, string | undefined>>,

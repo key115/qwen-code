@@ -4,6 +4,17 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: フック機能全体の司令塔（facade）である HookSystem クラスを定義する。
+// 内部で HookRegistry（設定からのフック登録）、HookRunner（コマンド/HTTP/関数/プロンプト型の実行）、
+// HookAggregator（複数フック結果の統合）、HookPlanner（実行計画の作成）、HookEventHandler（各イベントの
+// 発火処理）、SessionHooksManager（セッションフック）を組み立て、外部には fireXxxEvent() 群と
+// セッションフック/非同期フックの API を提供する。FileChanged フック用のファイル監視
+// （FileChangedWatcher）の開始・停止・監視パス更新もここで管理する。
+// 生成元: packages/core/src/config/config.ts（`new HookSystem(this, options?.managedHookDispatcher)`）。
+// 利用先: core/client.ts、ツール実行系、CLI の UI など、`config.getHookSystem()` 経由で各所から呼ばれる。
+// 【補足】managedDispatcher（ホスト型サーバー用の管理フック配送）が渡された場合は、ローカルの
+// レジストリ初期化・ファイル監視を行わず、フック有無の判定もディスパッチャーへ委ねる。
+
 import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 import { statSync } from 'node:fs';
@@ -58,15 +69,19 @@ import { runWithInvocationContext } from '../utils/invocation-context.js';
 import { promptIdContext } from '../utils/promptIdContext.js';
 
 // Re-export MessagesProvider for external use
+// 外部から使えるよう MessagesProvider を再エクスポートする
 export type { MessagesProvider } from './types.js';
 
 const debugLogger = createDebugLogger('TRUSTED_HOOKS');
 
 /**
  * Main hook system that coordinates all hook-related functionality
+ * （フック関連のすべての機能を取りまとめるメインのフックシステム）
  */
 
 export class HookSystem {
+  // 【補足】runtimeId: この HookSystem インスタンスを一意に識別する ID。フック実行の所有者
+  // （owner）情報に含め、別ランタイム由来の実行と区別するために使う。
   readonly runtimeId: string = randomUUID();
   private readonly hookRegistry: HookRegistry;
   private readonly hookRunner: HookRunner;
@@ -74,8 +89,16 @@ export class HookSystem {
   private readonly hookPlanner: HookPlanner;
   private readonly hookEventHandler: HookEventHandler;
   private readonly sessionHooksManager: SessionHooksManager;
-  /** Optional provider for automatically fetching conversation history */
+  /** Optional provider for automatically fetching conversation history （会話履歴を自動取得するための任意のプロバイダー） */
   private messagesProvider?: MessagesProvider;
+  // 【補足】ファイル監視関連の状態:
+  //   - fileWatcher: FileChanged フック用の監視インスタンス（必要になったときに遅延生成）。
+  //   - dynamicWatchPaths: SessionStart / FileChanged フックの出力 watchPaths で動的に指定された監視パス。
+  //   - fileWatchingAllowed: initialize() で skipFileWatching が指定されなければ true。
+  //   - fileWatchingSessionId: 監視が属しているセッション ID（セッションが変わったら監視を作り直す）。
+  //   - fileWatchingEndedSession: SessionEnd 済みのセッション。次の SessionStart まで監視を再開させない。
+  //   - fileWatcherClosing: 監視停止処理の Promise（停止完了を待つために連結していく）。
+  //   - closed: close() 済みフラグ。configWarnings: 設定読み込み時の警告メッセージ（重複排除のため Set）。
   private fileWatcher?: FileChangedWatcher;
   private dynamicWatchPaths: string[] = [];
   private fileWatchingAllowed = false;
@@ -90,15 +113,19 @@ export class HookSystem {
     private readonly managedDispatcher?: ManagedHookDispatcher,
   ) {
     // Get allowed HTTP URLs from config
+    // Config から HTTP フックの許可 URL を取得する
     const allowedHttpUrls = config.getAllowedHttpHookUrls();
 
     // Initialize components
+    // 構成要素を初期化する
     this.hookRegistry = new HookRegistry(config, {
       emitFeedback: (_type, message) => this.configWarnings.add(message),
     });
-    this.hookRunner = new HookRunner(allowedHttpUrls, config); // Pass config for prompt hooks
+    this.hookRunner = new HookRunner(allowedHttpUrls, config); // Pass config for prompt hooks （プロンプトフック用に config を渡す）
     this.hookAggregator = new HookAggregator();
     this.hookPlanner = new HookPlanner(this.hookRegistry);
+    // 【補足】セッションフックが増減したら、現在のセッションに関するものに限りファイル監視対象を
+    // バックグラウンドで再計算する（FileChanged のセッションフックが監視パスに影響するため）。
     this.sessionHooksManager = new SessionHooksManager((sessionId) => {
       if (sessionId === this.config.getSessionId())
         this.refreshFileWatchingInBackground();
@@ -117,6 +144,10 @@ export class HookSystem {
 
   /**
    * Initialize the hook system
+   * （フックシステムを初期化する）
+   * 【補足】設定ファイル・拡張機能からフックを読み込んでレジストリを構築し、FileChanged 用の
+   * ファイル監視を開始する。managedDispatcher がある場合は何もしない。
+   * skipFileWatching はファイル監視が不要な実行形態（非対話実行など）向け【推測】。
    */
   async initialize(options?: { skipFileWatching?: boolean }): Promise<void> {
     if (this.managedDispatcher) return;
@@ -128,6 +159,7 @@ export class HookSystem {
     debugLogger.debug('Hook system initialized successfully');
   }
 
+  // 【補足】設定変更後にフック設定を読み直し、ファイル監視対象を更新する。
   async reload(): Promise<void> {
     if (this.managedDispatcher) return;
     this.configWarnings.clear();
@@ -136,7 +168,7 @@ export class HookSystem {
     debugLogger.debug('Hook system reloaded successfully');
   }
 
-  /** Hooks from settings and extensions that were skipped or partly ignored. */
+  /** Hooks from settings and extensions that were skipped or partly ignored. （settings と拡張機能のフックのうち、スキップされた・一部無視されたものに関する警告） */
   getConfigWarnings(): string[] {
     return [...this.configWarnings];
   }
@@ -144,6 +176,9 @@ export class HookSystem {
   /**
    * Set the messages provider for automatic conversation history passing
    * to function hooks during execution
+   *
+   * 日本語
+   * 実行中に関数フックへ会話履歴を自動で渡すためのメッセージプロバイダーを設定する。
    */
   setMessagesProvider(provider: MessagesProvider): void {
     this.messagesProvider = provider;
@@ -152,6 +187,7 @@ export class HookSystem {
 
   /**
    * Get the current messages provider
+   * （現在のメッセージプロバイダーを取得する）
    */
   getMessagesProvider(): MessagesProvider | undefined {
     return this.messagesProvider;
@@ -159,6 +195,8 @@ export class HookSystem {
 
   /**
    * Get the hook event bus for firing events
+   * （イベント発火用のフックイベントバスを取得する）
+   * 【補足】実体は HookEventHandler。HookSystem の fireXxx() を経由せず直接使う呼び出し元向け。
    */
   getEventHandler(): HookEventHandler {
     return this.hookEventHandler;
@@ -166,6 +204,7 @@ export class HookSystem {
 
   /**
    * Get hook registry for management operations
+   * （管理操作用にフックレジストリを取得する）
    */
   getRegistry(): HookRegistry {
     return this.hookRegistry;
@@ -173,17 +212,22 @@ export class HookSystem {
 
   /**
    * Enable or disable a hook
+   * （フックを有効化または無効化する）
+   * 【補足】FileChanged フックの有効/無効は監視対象に影響するため、監視パスも再計算する。
    */
   setHookEnabled(hookName: string, enabled: boolean): void {
     this.hookRegistry.setHookEnabled(hookName, enabled);
     this.refreshFileWatchingInBackground();
   }
 
+  // 【補足】HookSystem の終了処理。closed を立ててファイル監視を停止する（以後の監視再開を防ぐ）。
   async close(): Promise<void> {
     this.closed = true;
     await this.stopFileWatching();
   }
 
+  // 【補足】ファイル監視を停止する。監視インスタンスを即座に切り離し、close() の完了は
+  // fileWatcherClosing に連結して後から待てるようにする（停止が重なっても全部を待てる）。
   private stopFileWatching(): Promise<void> {
     this.fileWatchingSessionId = undefined;
     this.dynamicWatchPaths = [];
@@ -198,16 +242,30 @@ export class HookSystem {
     return this.fileWatcherClosing;
   }
 
+  // 【補足】作業ディレクトリが変わったときに呼ばれ、相対ファイル名の監視対象を再解決する。
   async refreshFileWatchingForWorkingDirectory(): Promise<void> {
     await this.refreshFileWatching();
   }
 
+  // 【補足】監視パスの再計算を待たずに起動する（fire-and-forget）。`void` 演算子で Promise を
+  // 意図的に放置していることを示し、失敗は警告ログだけにとどめる。
   private refreshFileWatchingInBackground(): void {
     void this.refreshFileWatching().catch((error: unknown) => {
       debugLogger.warn(`Failed to update FileChanged watch paths: ${error}`);
     });
   }
 
+  // 【補足】FileChanged フック用の監視対象を計算し直し、FileChangedWatcher に反映する中核処理。
+  //   1. 監視が許可されていない・終了済み・セッション終了済みなら何もしない。
+  //   2. 管理実行・リモート実行環境・シェルサンドボックス利用時は監視しない（ローカルのファイルを
+  //      見ても意味が無い、または見るべきでないため【推測】）。
+  //   3. セッションが切り替わっていたら古い監視を止めてから続行する。
+  //   4. result（フック出力）に watchPaths があれば、絶対パスの配列に限り動的監視パスとして採用する。
+  //   5. 信頼されたレジストリエントリとセッションエントリの matcher から、正規表現でない
+  //      単純なファイル名（例: ".env|package.json"）を取り出し、作業ディレクトリ基準の絶対パスにする。
+  //      存在するファイル、またはまだ存在しない（ENOENT）ものだけを静的監視対象とする。
+  //   6. 該当フックが 1 つも無いか全フック無効なら監視パスは空にする。
+  //   7. 監視パスがあり監視インスタンスが無ければ生成し、setPaths() で反映する。
   private async refreshFileWatching(
     result?: AggregatedHookResult,
     eventName?: HookEventName,
@@ -291,6 +349,9 @@ export class HookSystem {
       entries.length + sessionEntries.length === 0
         ? []
         : [...this.dynamicWatchPaths, ...staticFiles];
+    // 【補足】owner は監視コールバック内でフックを実行する際の所有者情報。Object.freeze で不変にする。
+    // コールバックでは呼び出し文脈（invocation context / promptId）を切り離した上で
+    // runWithHookExecutionOwner により所有者を設定し、セッションが変わっていれば発火しない。
     if (!this.fileWatcher && paths.length > 0) {
       const owner = Object.freeze({
         runtimeId: this.runtimeId,
@@ -317,6 +378,8 @@ export class HookSystem {
     );
   }
 
+  // 【補足】FileChanged イベントを発火し、結果の watchPaths を監視対象へ反映する。
+  // 呼び出し元: 上の FileChangedWatcher のコールバック。
   async fireFileChangedEvent(
     filePath: string,
     event: FileChangeEvent,
@@ -336,6 +399,8 @@ export class HookSystem {
 
   /**
    * Get all registered hooks for display/management
+   * （表示・管理用に、登録済みのすべてのフックを取得する）
+   * 【補足】hooks-listing.ts の buildHooksListing() から使われる。
    */
   getAllHooks(): HookRegistryEntry[] {
     return this.hookRegistry.getAllHooks();
@@ -345,6 +410,12 @@ export class HookSystem {
    * Check if there are any enabled hooks registered for a specific event.
    * This is a fast-path check to avoid expensive MessageBus round-trips
    * when no hooks are configured for a given event.
+   *
+   * 日本語
+   * 特定のイベントに対して有効なフックが登録されているかを確認する。
+   * あるイベントにフックが 1 つも設定されていないときに、コストの高い MessageBus の往復を
+   * 避けるための高速経路のチェックである。
+   * 【補足】レジストリ（設定由来）にあれば true、無ければセッションフックを確認する。
    */
   hasHooksForEvent(eventName: string, sessionId?: string): boolean {
     if (this.managedDispatcher)
@@ -354,6 +425,9 @@ export class HookSystem {
     return this.sessionHooksManager.hasHooksForEvent(event, sessionId);
   }
 
+  // 【補足】指定ツール名にマッチするフックが実際にあるか（イベント登録だけでなくマッチャーまで
+  // 評価する）を判定する。セッションフックのうち信頼ゲート付きのものは、フォルダーが明示的に
+  // 信頼されている場合だけ数える。PreToolUse 等の発火前の絞り込みに使われる【推測】。
   hasHooksMatchingTool(
     eventName: string,
     toolName: string,
@@ -378,10 +452,17 @@ export class HookSystem {
     );
   }
 
+  // 【補足】管理フックディスパッチャー（ホスト型サーバー）経由で動作しているか。
   isManaged(): boolean {
     return this.managedDispatcher !== undefined;
   }
 
+  // 【補足】以下の fireXxxEvent() 群は、ほぼ HookEventHandler への委譲である。多くは集約結果の
+  // finalOutput を createHookOutput() でイベント種別ごとの出力クラス（DefaultHookOutput の派生）に
+  // 包んで返し、フックが何も出力しなければ undefined を返す。Stop 系・Todo 系などは集約結果
+  // （AggregatedHookResult）をそのまま返す。
+  // UserPromptSubmit: ユーザーがプロンプトを送信した直後（モデル送信前）に発火。ブロックや
+  // 追加コンテキストの注入ができる。
   async fireUserPromptSubmitEvent(
     prompt: string,
     signal?: AbortSignal,
@@ -399,6 +480,8 @@ export class HookSystem {
       : undefined;
   }
 
+  // 【補足】InstructionsLoaded: QWEN.md 等の指示ファイルが読み込まれたときに発火（情報通知のみ）。
+  // instructionsLoadedCallback.ts から呼ばれる。
   async fireInstructionsLoadedEvent(
     filePath: string,
     memoryType: InstructionMemoryType,
@@ -424,6 +507,10 @@ export class HookSystem {
   /**
    * Fire a UserPromptExpansion event after a slash command returns a prompt and
    * before that expanded prompt is submitted to the model.
+   *
+   * 日本語
+   * スラッシュコマンドがプロンプトを返した後、その展開済みプロンプトがモデルへ送信される前に
+   * UserPromptExpansion イベントを発火する。
    */
   async fireUserPromptExpansionEvent(
     commandName: string,
@@ -442,6 +529,9 @@ export class HookSystem {
       : undefined;
   }
 
+  // 【補足】Stop: メインエージェントが応答を終えようとするときに発火。フックがブロックすると
+  // モデルに続行させられる（stopHookActive は、既に Stop フックによる継続中かどうか）。
+  // 連続ブロック回数の上限は stopHookCap.ts を参照。
   async fireStopEvent(
     stopHookActive: boolean = false,
     lastAssistantMessage: string = '',
@@ -458,6 +548,7 @@ export class HookSystem {
 
   /**
    * Fire a MessageDisplay event - called repeatedly as the assistant's reply streams
+   * （MessageDisplay イベントを発火する — アシスタントの応答がストリーミングされる間、繰り返し呼ばれる）
    */
   async fireMessageDisplayEvent(
     messageId: string,
@@ -473,6 +564,12 @@ export class HookSystem {
     );
   }
 
+  // 【補足】SessionStart: セッション開始時（新規・再開・クリア後など）に発火。
+  // 手順: (1) 別セッションの監視が残っていれば止める → (2) 停止完了を待つ → (3) 待つ間に
+  // close やセッション切り替え・終了が起きていたら中止 → (4) フック実行 → (5) 状態が変わっていなければ
+  // 「終了済み」状態を解除して監視を再開し、出力の watchPaths を反映する。
+  // await を挟むたびに状態を再確認しているのは、非同期処理の間に別の処理が状態を変え得るため
+  // （競合状態 / race condition 対策）。
   async fireSessionStartEvent(
     source: SessionStartSource,
     model: string,
@@ -518,6 +615,8 @@ export class HookSystem {
       : undefined;
   }
 
+  // 【補足】SessionEnd: セッション終了時に発火。終了済みとして記録し、フック実行とファイル監視の
+  // 停止を並行して進め（両方の Promise を先に作ってから await）、両方の完了を待つ。
   async fireSessionEndEvent(
     reason: SessionEndReason,
     signal?: AbortSignal,
@@ -532,6 +631,7 @@ export class HookSystem {
       : undefined;
   }
 
+  // 【補足】SessionDelete: 保存済みセッションが削除されたときに発火。
   async fireSessionDeleteEvent(
     deletedSessionId: string,
     signal?: AbortSignal,
@@ -547,6 +647,8 @@ export class HookSystem {
 
   /**
    * Fire a PreToolUse event - called before tool execution
+   * （PreToolUse イベントを発火する — ツール実行前に呼ばれる）
+   * 【補足】フックはツール呼び出しの拒否（deny）・許可・入力の書き換え（updatedInput）ができる。
    */
   async firePreToolUseEvent(
     toolName: string,
@@ -571,6 +673,7 @@ export class HookSystem {
 
   /**
    * Fire a PostToolUse event - called after successful tool execution
+   * （PostToolUse イベントを発火する — ツール実行が成功した後に呼ばれる）
    */
   async firePostToolUseEvent(
     toolName: string,
@@ -599,6 +702,7 @@ export class HookSystem {
 
   /**
    * Fire a PostToolUseFailure event - called when tool execution fails
+   * （PostToolUseFailure イベントを発火する — ツール実行が失敗したときに呼ばれる）
    */
   async firePostToolUseFailureEvent(
     toolUseId: string,
@@ -629,6 +733,7 @@ export class HookSystem {
 
   /**
    * Fire a PostToolBatch event - called once after a tool-call batch resolves
+   * （PostToolBatch イベントを発火する — ツール呼び出しのバッチ全体が完了した後に 1 回呼ばれる）
    */
   async firePostToolBatchEvent(
     toolCalls: PostToolBatchToolCall[],
@@ -647,6 +752,8 @@ export class HookSystem {
 
   /**
    * Fire a PreCompact event - called before conversation compaction
+   * （PreCompact イベントを発火する — 会話の圧縮（compaction）の前に呼ばれる）
+   * 【補足】圧縮はコンテキストウィンドウ節約のため履歴を要約に置き換える処理。
    */
   async firePreCompactEvent(
     trigger: PreCompactTrigger,
@@ -665,6 +772,7 @@ export class HookSystem {
 
   /**
    * Fire a Notification event
+   * （Notification イベントを発火する。例: 権限確認待ち・入力待ちの通知）
    */
   async fireNotificationEvent(
     message: string,
@@ -685,6 +793,7 @@ export class HookSystem {
 
   /**
    * Fire a SubagentStart event - called when a subagent is spawned
+   * （SubagentStart イベントを発火する — サブエージェントが起動されたときに呼ばれる）
    */
   async fireSubagentStartEvent(
     agentId: string,
@@ -705,6 +814,7 @@ export class HookSystem {
 
   /**
    * Fire a SubagentStop event - called when a subagent finishes
+   * （SubagentStop イベントを発火する — サブエージェントが終了するときに呼ばれる）
    */
   async fireSubagentStopEvent(
     agentId: string,
@@ -732,6 +842,10 @@ export class HookSystem {
   /**
    * Fire a StopFailure event - called when an API error ends the turn
    * Fire-and-forget: output and exit codes are ignored
+   *
+   * 日本語
+   * StopFailure イベントを発火する — API エラーでターンが終了したときに呼ばれる。
+   * 撃ちっぱなし（fire-and-forget）: 出力と終了コードは無視される。
    */
   async fireStopFailureEvent(
     error: StopFailureErrorType,
@@ -749,6 +863,7 @@ export class HookSystem {
 
   /**
    * Fire a PostCompact event - called after conversation compaction completes
+   * （PostCompact イベントを発火する — 会話の圧縮が完了した後に呼ばれる）
    */
   async firePostCompactEvent(
     trigger: PostCompactTrigger,
@@ -767,6 +882,7 @@ export class HookSystem {
 
   /**
    * Fire a PermissionRequest event
+   * （PermissionRequest イベントを発火する。ツール実行の権限確認ダイアログを出す前に、フックが許可/拒否を代行できる）
    */
   async firePermissionRequestEvent(
     toolName: string,
@@ -789,6 +905,7 @@ export class HookSystem {
 
   /**
    * Fire a PermissionDenied event
+   * （PermissionDenied イベントを発火する。ツール実行の権限が拒否されたときの通知）
    */
   async firePermissionDeniedEvent(
     toolName: string,
@@ -814,6 +931,10 @@ export class HookSystem {
   /**
    * Fire a TodoCreated event
    * Called when a new todo item is added to the list
+   *
+   * 日本語
+   * TodoCreated イベントを発火する。
+   * 新しい ToDo 項目がリストに追加されたときに呼ばれる。
    */
   async fireTodoCreatedEvent(
     todoId: string,
@@ -836,6 +957,10 @@ export class HookSystem {
   /**
    * Fire a TodoCompleted event
    * Called when a todo item's status changes to 'completed'
+   *
+   * 日本語
+   * TodoCompleted イベントを発火する。
+   * ToDo 項目の状態が 'completed' に変わったときに呼ばれる。
    */
   async fireTodoCompletedEvent(
     todoId: string,
@@ -856,6 +981,8 @@ export class HookSystem {
   }
 
   // ==================== Session Hooks API ====================
+  // ==================== セッションフック API ====================
+  // 【補足】以下は SessionHooksManager への薄い委譲。SDK 連携やスキルから使われる。
 
   /**
    * Add a function hook for a session
@@ -866,6 +993,13 @@ export class HookSystem {
    * @param errorMessage Error message to display on failure
    * @param options Additional options
    * @returns Hook ID for later removal
+   *
+   * 日本語
+   * セッションに関数フックを追加する。
+   * 引数: sessionId = セッション ID、event = フックイベント名、matcher = マッチャーパターン
+   * （例: 'Bash'、'*'、'Write|Edit'、または正規表現）、callback = 実行する関数コールバック、
+   * errorMessage = 失敗時に表示するエラーメッセージ、options = 追加オプション。
+   * 戻り値: 後で削除するためのフック ID。
    */
   addFunctionHook(
     sessionId: string,
@@ -901,6 +1035,11 @@ export class HookSystem {
    * @param hook Hook configuration (command or HTTP)
    * @param options Additional options
    * @returns Hook ID
+   *
+   * 日本語
+   * セッションにコマンド型または HTTP 型のフックを追加する。
+   * 引数: sessionId = セッション ID、event = フックイベント名、matcher = マッチャーパターン、
+   * hook = フック設定（コマンド型または HTTP 型）、options = 追加オプション。戻り値: フック ID。
    */
   addSessionHook(
     sessionId: string,
@@ -929,6 +1068,11 @@ export class HookSystem {
    * @param event Hook event name
    * @param hookId Hook ID to remove
    * @returns True if hook was found and removed
+   *
+   * 日本語
+   * ID を指定して関数フックを削除する。
+   * 引数: sessionId = セッション ID、event = フックイベント名、hookId = 削除するフック ID。
+   * 戻り値: フックが見つかって削除できれば true。
    */
   removeFunctionHook(
     sessionId: string,
@@ -948,6 +1092,11 @@ export class HookSystem {
    * @param sessionId Session ID
    * @param hookId Hook ID to remove
    * @returns True if hook was found and removed
+   *
+   * 日本語
+   * ID を指定してフックを削除する（全イベントを検索する）。
+   * 引数: sessionId = セッション ID、hookId = 削除するフック ID。
+   * 戻り値: フックが見つかって削除できれば true。
    */
   removeSessionHook(sessionId: string, hookId: string): boolean {
     const removed = this.sessionHooksManager.removeHook(sessionId, hookId);
@@ -958,6 +1107,10 @@ export class HookSystem {
    * Check if a session has any hooks registered
    * @param sessionId Session ID
    * @returns True if session has hooks
+   *
+   * 日本語
+   * セッションにフックが 1 つでも登録されているか確認する。
+   * 引数: sessionId = セッション ID。戻り値: フックがあれば true。
    */
   hasSessionHooks(sessionId: string): boolean {
     return this.sessionHooksManager.hasSessionHooks(sessionId);
@@ -966,24 +1119,33 @@ export class HookSystem {
   /**
    * Clear all hooks for a session
    * @param sessionId Session ID
+   *
+   * 日本語
+   * セッションのフックをすべて消去する。引数: sessionId = セッション ID。
    */
   clearSessionHooks(sessionId: string): void {
     this.sessionHooksManager.clearSessionHooks(sessionId);
     // Also clear async hooks for this session
+    // このセッションの非同期フックもあわせて消去する
     this.getAsyncRegistry().clearSession(sessionId);
   }
 
   /**
    * Get the session hooks manager
+   * （セッションフックマネージャーを取得する）
    */
   getSessionHooksManager(): SessionHooksManager {
     return this.sessionHooksManager;
   }
 
   // ==================== Async Hooks API ====================
+  // ==================== 非同期フック API ====================
+  // 【補足】非同期フック = `async: true` のコマンドフック。バックグラウンドで実行され、
+  // その出力は次のターンでモデルに届けられる。管理は AsyncHookRegistry（HookRunner が保持）。
 
   /**
    * Get the async hook registry
+   * （非同期フックのレジストリを取得する）
    */
   getAsyncRegistry(): AsyncHookRegistry {
     return this.hookRunner.getAsyncRegistry();
@@ -991,6 +1153,7 @@ export class HookSystem {
 
   /**
    * Get all pending async hooks
+   * （保留中（実行中）のすべての非同期フックを取得する）
    */
   getPendingAsyncHooks(): PendingAsyncHook[] {
     return this.getAsyncRegistry().getPendingHooks();
@@ -998,6 +1161,7 @@ export class HookSystem {
 
   /**
    * Get pending async hooks for a specific session
+   * （特定セッションの保留中の非同期フックを取得する）
    */
   getPendingAsyncHooksForSession(sessionId: string): PendingAsyncHook[] {
     return this.getAsyncRegistry().getPendingHooksForSession(sessionId);
@@ -1005,6 +1169,7 @@ export class HookSystem {
 
   /**
    * Get and clear pending async output for delivery to the next turn
+   * （次のターンに届けるため、保留中の非同期出力を取得して消去する）
    */
   getPendingAsyncOutput(): PendingAsyncOutput {
     return this.getAsyncRegistry().getPendingOutput();
@@ -1012,6 +1177,7 @@ export class HookSystem {
 
   /**
    * Check if there are any pending async outputs
+   * （保留中の非同期出力があるか確認する）
    */
   hasPendingAsyncOutput(): boolean {
     return this.getAsyncRegistry().hasPendingOutput();
@@ -1019,6 +1185,7 @@ export class HookSystem {
 
   /**
    * Check if there are any running async hooks
+   * （実行中の非同期フックがあるか確認する）
    */
   hasRunningAsyncHooks(): boolean {
     return this.getAsyncRegistry().hasRunningHooks();
@@ -1026,6 +1193,7 @@ export class HookSystem {
 
   /**
    * Check for timed out async hooks and mark them
+   * （タイムアウトした非同期フックを調べて印を付ける）
    */
   checkAsyncHookTimeouts(): void {
     this.getAsyncRegistry().checkTimeouts();
@@ -1033,6 +1201,7 @@ export class HookSystem {
 
   /**
    * Update allowed HTTP hook URLs
+   * （HTTP フックの許可 URL を更新する）
    */
   updateAllowedHttpUrls(allowedUrls: string[]): void {
     this.hookRunner.updateAllowedHttpUrls(allowedUrls);

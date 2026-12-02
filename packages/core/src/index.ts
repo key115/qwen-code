@@ -4,18 +4,32 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: `@qwen-code/qwen-code-core` パッケージのルート（barrel）エントリ。
+// core 内の各モジュールの公開 API を `export * from` / 名前付き `export { ... } from` で
+// まとめて再エクスポート（re-export）し、packages/cli・packages/sdk・daemon（qwen serve）など
+// 他パッケージから `import { Config } from '@qwen-code/qwen-code-core'` の形で使えるようにする。
+// Java でいえば、各パッケージのクラスを 1 か所から公開するファサード的な役割。
+// 注意: ルートを import すると core 全体が評価されるため、packages/cli の本番コードは
+// 定義元モジュール（例: '@qwen-code/qwen-code-core/utils/debugLogger.js'）から直接 import する規約がある
+// （AGENTS.md「Core imports in cli」）。`export type { ... }` は型だけを公開し実行時には消える（TS 固有）。
+// 本ファイルにはロジックは無く、どのシンボルを外部公開するか（公開 API の境界）を決めることが責務。
+
 // ============================================================================
 // Configuration & Models
+// 設定とモデル
 // ============================================================================
 
 // Core configuration
+// コア設定（Config クラスなど）
 export * from './config/config.js';
 export { Storage } from './config/storage.js';
 
 // Permission system
+// 権限（パーミッション）システム
 export * from './permissions/index.js';
 
 // Model configuration
+// モデル設定（既定モデル名、モデルレジストリ、プロバイダー設定の解決など）
 export {
   DEFAULT_QWEN_MODEL,
   DEFAULT_QWEN_FLASH_MODEL,
@@ -56,11 +70,13 @@ export {
 } from './models/index.js';
 
 // Output formatting
+// 出力フォーマット（JSON 出力など）
 export * from './output/json-formatter.js';
 export * from './output/types.js';
 
 // ============================================================================
 // Core Engine
+// コアエンジン（LLM クライアント、ターン処理、ツールスケジューラなど）
 // ============================================================================
 
 export * from './core/client.js';
@@ -76,7 +92,7 @@ export { isOpenRouterHostname } from './core/openaiContentGenerator/provider/ope
 export * from './core/coreToolScheduler.js';
 export * from './core/permissionFlow.js';
 export * from './core/permission-helpers.js';
-/** @internal */
+/** @internal （内部用: パッケージ外の一般利用を想定しない公開） */
 export {
   type PlanModeShellDecision,
   evaluatePlanModeShellPolicy,
@@ -84,7 +100,7 @@ export {
   decoratePlanModeShellConfirmation,
   validatePlanModeShellApproval,
 } from './core/plan-mode-shell-policy.js';
-/** @internal */
+/** @internal （内部用: パッケージ外の一般利用を想定しない公開） */
 export {
   PLAN_MODE_ENTRY_SIBLING_SKIP_MESSAGE,
   findPlanModeEntryBatchBoundaryIndex,
@@ -111,23 +127,36 @@ export * from './core/turn-interruption.js';
 
 // ============================================================================
 // Tools
+// ツール
 // ============================================================================
 
 // Tool names and registry
+// ツール名とツールレジストリ
 export * from './tools/tool-names.js';
 export * from './tools/tool-error.js';
 export * from './tools/tool-registry.js';
 export * from './tools/tools.js';
 
 // Individual tools — MCP/SDK infrastructure only (tool classes are lazy-loaded)
+// 個別ツール — ここでは MCP/SDK の基盤部分のみを公開する（ツールクラス本体は遅延ロード（lazy-load）される）
+// 【補足】ツールクラスを eager に export すると、ルート import 時に全ツールのモジュールが評価され
+// 起動が遅くなるため、ツール実装は tool-registry 側で必要時に動的 import される。
 export * from './tools/mcp-client.js';
 export * from './tools/mcp-client-manager.js';
 // Shared MCP resource content formatter (used by the `@` injection path and
 // the read_mcp_resource tool).
+//
+// 日本語
+// MCP リソース内容の共通フォーマッタ（`@` による参照の差し込み処理と
+// read_mcp_resource ツールの両方で使われる）。
 export * from './tools/mcp-resource-content.js';
 export { runWithTimeout } from './tools/mcp-discovery-timeout.js';
 // pool primitives consumed by acpAgent (daemon
 // pool construction) and downstream daemon status routes.
+//
+// 日本語
+// MCP トランスポートプールの基本部品。acpAgent（daemon でのプール構築）と、
+// その下流の daemon ステータス系ルートから利用される。
 export {
   McpTransportPool,
   type DrainResult,
@@ -162,6 +191,7 @@ export {
 export * from './managed-runtime/managed-session-records.js';
 
 // Selective re-exports of types/utilities from tool files (avoids loading full tool modules)
+// ツールファイルから型・ユーティリティだけを選択的に再エクスポートする（ツールモジュール全体のロードを避けるため）
 export {
   buildSkillLlmContent,
   applySkillAllowedTools,
@@ -169,6 +199,12 @@ export {
   // whose caller must apply the folder-trust gate itself, and skipping that
   // gate is how #11067 happened. Callers outside this module use
   // `applySkillSideEffects`, which applies the gate for them.
+  //
+  // 日本語
+  // `applySkillHooks` は意図的に export していない。これは呼び出し側が自分で
+  // フォルダ信頼（folder-trust）ゲートを適用しなければならない唯一の入口であり、
+  // そのゲートを飛ばしたことが #11067 の原因だった。このモジュール外の呼び出し元は、
+  // ゲートを代わりに適用してくれる `applySkillSideEffects` を使う。
   applySkillSideEffects,
   canApplySkillSideEffects,
 } from './tools/skill-utils.js';
@@ -188,6 +224,14 @@ export * from './services/session-organization-service.js';
 // Note: runtime value imports (e.g. `new EditTool(...)`) must use the direct
 // module path (e.g. `@qwen-code/qwen-code-core/dist/tools/edit.js`) as these
 // classes are now lazy-loaded and are not exported as values from the package root.
+//
+// 日本語
+// eager ロードの対象から外したツールクラスについて、後方互換のため型だけを再エクスポートする。
+// これにより下流の利用側で TypeScript の型互換性が保たれる。
+// 注意: 実行時の値としての import（例: `new EditTool(...)`）は、これらのクラスが遅延ロードになり
+// パッケージルートから値としては export されていないため、直接のモジュールパス
+// （例: `@qwen-code/qwen-code-core/dist/tools/edit.js`）を使う必要がある。
+// 【補足】`export type` は型情報のみの export で、コンパイル後の JS からは消える（Java には無い区別）。
 export type { EditTool, EditToolParams } from './tools/edit.js';
 export type {
   ExitPlanModeTool,
@@ -252,6 +296,11 @@ export type { WriteFileTool, WriteFileToolParams } from './tools/write-file.js';
 // Exported for the cross-package contract test in packages/cli (see the
 // function's own doc comment) — the daemon's file-read route must resolve the
 // workspacePath this produces.
+//
+// 日本語
+// packages/cli のパッケージ横断の契約テスト（contract test）のために export している
+// （関数自身の doc コメント参照）— ここで生成される workspacePath を、daemon の
+// ファイル読み取りルートが解決できなければならない。
 export {
   buildRecordArtifactReminder,
   buildWorkspaceArtifactMetadata,
@@ -355,13 +404,18 @@ export type {
 
 // ============================================================================
 // Providers
+// プロバイダー（LLM API 提供元ごとの実装）
 // ============================================================================
 
 export * from './providers/index.js';
 
 // ============================================================================
 // Services
+// サービス（圧縮、セッション記録、cron、ファイル、IPC、セッション管理など）
 // ============================================================================
+// 【補足】下の './ipc/*' 群は、同一マシン上の別 qwen セッション同士がメッセージをやり取りする
+// ピア間通信（UNIX ドメインソケット: UDS）の部品。inbound-gate（受信側の流量制御）、
+// peer-admission（受信の可否判定）、peer-envelope（モデルへの提示用エンベロープ）などを含む。
 
 export {
   computeThresholds,
@@ -504,6 +558,7 @@ export * from './utils/conversation-branches.js';
 export * from './services/sessionTitle.js';
 export * from './services/sleepInhibitor.js';
 // Named exports keep @internal test helpers out of the barrel.
+// 名前付き export にすることで、@internal なテスト用ヘルパーを barrel（このファイル）に含めないようにしている。
 export {
   apiResponseEventToTokenUsageRecord,
   exportTokenUsageSummary,
@@ -594,16 +649,26 @@ export * from './utils/toolResultDisplayCompaction.js';
 
 // ============================================================================
 // Managed Auto-Memory
+// 管理型の自動メモリ（Auto-Memory）
 // ============================================================================
 
 // MemoryManager is the single public API for all memory operations.
 // Production code: config.getMemoryManager().method(...)
 // Tests: new MemoryManager()
+//
+// 日本語
+// MemoryManager はメモリ操作全体に対する唯一の公開 API。
+// 本番コード: config.getMemoryManager().method(...)
+// テスト: new MemoryManager()
 export * from './memory/manager.js';
 export { getExtractNoopSkipTurns } from './memory/extract-cadence.js';
 
 // Foundational utilities (paths, storage scaffold, type definitions, constants)
 // that are legitimately needed by UI code (MemoryDialog, commands, etc.)
+//
+// 日本語
+// UI 側コード（MemoryDialog やコマンドなど）が正当に必要とする基盤ユーティリティ
+// （パス、ストレージの雛形、型定義、定数）。
 export * from './memory/types.js';
 export * from './memory/paths.js';
 export * from './memory/store.js';
@@ -617,10 +682,16 @@ export * from './memory/learn-skill-agent.js';
 // Issue : write helper for hierarchical context files,
 // re-exported so the `qwen serve` daemon can mutate workspace memory
 // via `POST /workspace/memory` without depending on internal paths.
+//
+// 日本語
+// Issue（番号は空欄のまま）: 階層的なコンテキストファイル（QWEN.md など）への書き込みヘルパー。
+// `qwen serve` の daemon が内部パスに依存せずに `POST /workspace/memory` 経由で
+// ワークスペースのメモリを更新できるよう再エクスポートしている。
 export * from './memory/writeContextFile.js';
 
 // ============================================================================
 // IDE Support
+// IDE 連携サポート
 // ============================================================================
 
 export * from './ide/ide-client.js';
@@ -636,6 +707,7 @@ export * from './ide/types.js';
 
 // ============================================================================
 // LSP Support
+// LSP（Language Server Protocol）サポート
 // ============================================================================
 
 export * from './lsp/constants.js';
@@ -650,6 +722,7 @@ export * from './lsp/types.js';
 
 // ============================================================================
 // MCP (Model Context Protocol)
+// MCP（Model Context Protocol）関連（OAuth 認証、トークン保存など）
 // ============================================================================
 
 export {
@@ -677,6 +750,7 @@ export { hashMcpServerConfig } from './mcp/configHash.js';
 
 // ============================================================================
 // Telemetry
+// テレメトリ（ログ・計測イベント）
 // ============================================================================
 
 export { QwenLogger } from './telemetry/qwen-logger/qwen-logger.js';
@@ -716,6 +790,7 @@ export type { LoopStopDetail } from './telemetry/types.js';
 
 // ============================================================================
 // Extensions, Skills, Subagents & Agents
+// 拡張機能・スキル・サブエージェント・エージェント
 // ============================================================================
 
 export * from './extension/index.js';
@@ -728,12 +803,14 @@ export * from './agents/index.js';
 
 // ============================================================================
 // Follow-up Suggestions
+// フォローアップ提案（次の入力候補の提示）
 // ============================================================================
 
 export * from './followup/index.js';
 
 // ============================================================================
 // Utilities
+// ユーティリティ
 // ============================================================================
 
 export * from './utils/atomicFileWrite.js';
@@ -838,12 +915,14 @@ export * from './utils/output-language-table.js';
 
 // ============================================================================
 // OAuth & Authentication
+// OAuth と認証（Qwen OAuth2）
 // ============================================================================
 
 export * from './qwen/qwenOAuth2.js';
 
 // ============================================================================
 // Message Bus Types
+// メッセージバス（確認・フック実行要求の受け渡し）の型
 // ============================================================================
 
 export {
@@ -855,6 +934,7 @@ export { MessageBus } from './confirmation-bus/message-bus.js';
 
 // ============================================================================
 // Testing Utilities
+// テスト用ユーティリティ（および code-mode のツール呼び出しランタイム）
 // ============================================================================
 
 export { makeFakeConfig } from './test-utils/config.js';
@@ -877,6 +957,7 @@ export {
 
 // ============================================================================
 // Hooks
+// フック（ユーザー定義のイベントフック）
 // ============================================================================
 
 export * from './hooks/types.js';
@@ -931,11 +1012,13 @@ export { wrapUserPromptSubmitContext } from './utils/transcript-records.js';
 
 // ============================================================================
 // Goals (/goal command runtime)
+// ゴール（/goal コマンドの実行時処理）
 // ============================================================================
 
 export * from './goals/index.js';
 
 // Export hook triggers for all hook events
+// すべてのフックイベントに対するフック発火関数を export する
 export {
   fireNotificationHook,
   firePermissionRequestHook,
@@ -958,6 +1041,7 @@ export {
 
 // ============================================================================
 // Startup profiler — cross-package event sink (first-screen perf observability)
+// 起動プロファイラ — パッケージ横断のイベント受け口（初回画面表示までの性能を観測するため）
 // ============================================================================
 
 export {
@@ -969,6 +1053,7 @@ export {
 
 // ============================================================================
 // Omni multimodal experiment — upload-based media delivery
+// Omni マルチモーダル実験機能 — アップロード方式でのメディア受け渡し
 // ============================================================================
 
 export {

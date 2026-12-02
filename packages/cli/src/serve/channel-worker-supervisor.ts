@@ -1,3 +1,13 @@
+// 【補足】このファイルの役割: `qwen serve` デーモンが、外部チャット連携（Slack/DingTalk 等の
+// チャネルアダプタ）を動かす「チャネルワーカー」子プロセスを fork で起動・監視・再起動・停止する
+// スーパーバイザー（監督役）を提供する。Erlang/Akka の supervisor と同じ考え方。
+// - ワーカーとは Node.js の IPC チャネルで通信し、ready / heartbeat / 起動レポート / webhook タスク /
+//   チャネル配信 / channel-loop MCP 等のメッセージをやり取りする。
+// - 子プロセスの stdout/stderr を行単位で読み取り、秘密情報を伏せて（redact）デーモンのログに転送する。
+// - 異常終了時は再起動ポリシー（回数・時間窓・遅延）に従って自動再起動し、heartbeat が途絶えたら強制終了する。
+// - 自己署名 TLS で待ち受けるデーモンにワーカーが接続できるよう、NODE_EXTRA_CA_CERTS 用の CA バンドルを用意する。
+// 主な呼び出し元: packages/cli/src/serve/run-qwen-serve.ts（遅延 import して createChannelWorkerSupervisor /
+// resolveWorkerCaCertPath を使う）。ワークスペースごとのグループ分けは channel-workspace-grouping.ts。
 import { fork } from 'node:child_process';
 import type { ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
@@ -76,17 +86,21 @@ import {
   type ChannelLoopMcpIpcSend,
 } from './channel-loop-mcp-ipc.js';
 
+// 【補足】heartbeat が 45 秒途絶えたらワーカーを「固まった」とみなす。ログは 1 行 4096 文字、
+// 改行なしで溜められるバッファは 64KiB まで（それを超える巨大行は切り詰めて残りを捨てる）。
 const DEFAULT_CHANNEL_WORKER_HEARTBEAT_TIMEOUT_MS = 45_000;
 const MAX_WORKER_LOG_LINE_LENGTH = 4096;
 const MAX_WORKER_LOG_BUFFER_LENGTH = 64 * 1024;
 const MAX_WORKER_LOG_DISCARDED_REMAINDER_LENGTH = MAX_WORKER_LOG_BUFFER_LENGTH;
 
+// 【補足】再起動ポリシー: windowMs の時間窓内で最大 maxRestarts 回まで、delaysMs[i] 待ってから再起動する。
 export interface ChannelWorkerRestartPolicy {
   maxRestarts: number;
   windowMs: number;
   delaysMs: number[];
 }
 
+// 【補足】SIGKILL を送ってもワーカーが終了しなかったときの停止エラー。
 export class ChannelWorkerStopError extends Error {
   constructor(message = 'Channel worker did not exit after SIGKILL.') {
     super(message);
@@ -98,6 +112,8 @@ export interface ChannelStartupAttemptFailure extends ChannelStartupFailure {
   workspaceCwd: string;
 }
 
+// 【補足】ワーカー起動失敗のエラー。ワーカーが報告したチャネルごとの起動失敗に、
+// どのワークスペースのワーカーだったか（workspaceCwd）を付けて保持する。
 export class ChannelWorkerStartupError extends Error {
   readonly startupFailures: ChannelStartupAttemptFailure[];
   readonly startupFailuresTruncated: boolean;
@@ -126,6 +142,8 @@ const DEFAULT_RESTART_POLICY: ChannelWorkerRestartPolicy = {
   delaysMs: [1_000, 5_000, 15_000],
 };
 
+// 【補足】ワーカーの状態: disabled（未起動）→ starting → running →（異常終了）exited/failed、
+// 明示的な stop() 後は stopped。
 export type ChannelWorkerState =
   | 'disabled'
   | 'starting'
@@ -134,6 +152,8 @@ export type ChannelWorkerState =
   | 'failed'
   | 'stopped';
 
+// 【補足】ワーカー状態のスナップショット（ステータス API で返す読み取り専用の写し）。
+// channels は実際に起動したチャネル、requestedChannels は要求されたチャネル名。
 export interface ChannelWorkerSnapshot {
   enabled: boolean;
   state: ChannelWorkerState;
@@ -155,6 +175,8 @@ export interface ChannelWorkerSnapshot {
   adapters?: ChannelAdapterSnapshot[];
 }
 
+// 【補足】スーパーバイザーの公開 API。start/stop/restart、プロセス終了時に同期的に全停止する killAllSync、
+// 状態取得 snapshot、チャネルへのメッセージ配信 deliverChannelMessage、webhook タスク投入 enqueueWebhookTask。
 export interface ChannelWorkerSupervisor {
   start(): Promise<void>;
   stop(): Promise<void>;
@@ -162,6 +184,10 @@ export interface ChannelWorkerSupervisor {
    * Stop the current worker (if any) and relaunch it. The relaunched worker
    * re-reads settings.json, so this is how settings changes are applied
    * without restarting the whole daemon. Rejects if the relaunch fails.
+   *
+   * 日本語
+   * 現在のワーカー（あれば）を停止して再起動する。再起動したワーカーは settings.json を読み直すため、
+   * デーモン全体を再起動せずに設定変更を反映する手段となる。再起動に失敗すると reject する。
    */
   restart(): Promise<ChannelWorkerSnapshot>;
   killAllSync(): void;
@@ -172,6 +198,8 @@ export interface ChannelWorkerSupervisor {
   enqueueWebhookTask(task: ChannelWebhookTask): Promise<ChannelWebhookAccepted>;
 }
 
+// 【補足】子プロセスに必要な最小限のインターフェース（Node の ChildProcess の部分集合）。
+// テストで偽の子プロセスを渡せるように独自に定義している（構造的型付けなので ChildProcess もそのまま適合する）。
 export interface ChannelWorkerChild {
   pid?: number;
   killed?: boolean;
@@ -193,6 +221,7 @@ export interface ChannelWorkerChild {
   once(event: 'error', listener: (err: Error) => void): this;
 }
 
+// 【補足】ワーカー起動関数の型。stdio の 4 番目 'ipc' で親子間の IPC チャネル（process.send）を開く。
 export type SpawnChannelWorker = (
   execPath: string,
   argv: string[],
@@ -228,6 +257,11 @@ export interface CreateChannelWorkerSupervisorOptions {
    * multi-workspace mode the caller passes the owning runtime's effective env
    * overlay so the worker inherits that workspace's `.env` instead of the
    * daemon base env.
+   *
+   * 日本語
+   * 起動するワーカーの基礎となる環境変数。既定は `process.env`。マルチワークスペースモードでは
+   * 呼び出し側が所有ランタイムの実効環境変数オーバーレイを渡すため、ワーカーはデーモンの基本環境ではなく
+   * そのワークスペースの `.env` を引き継ぐ。
    */
   workerBaseEnv?: Readonly<NodeJS.ProcessEnv>;
   /**
@@ -244,6 +278,18 @@ export interface CreateChannelWorkerSupervisorOptions {
    * it from the NEW contents — the same restart loop. Either way, rotating
    * `--tls-cert` requires a daemon restart; see the HTTPS / TLS notes in
    * docs/users/qwen-serve.md.
+   *
+   * 日本語
+   * 自己署名 TLS で待ち受けるデーモンを呼び出す際にワーカーが追加で信頼すべき PEM 証明書。
+   * ワーカーの `NODE_EXTRA_CA_CERTS` として注入される。
+   *
+   * 運用者の CA が設定されていない場合はパスとして渡され、Node は（再）起動のたびにそれを読み直す —
+   * 一方デーモンは起動時に読んだバイト列で配信し続ける。そのためデーモンを再起動せずにこのファイルを
+   * その場で差し替えると、再起動されたワーカーは「新しい」内容を信頼し「古い」配信証明書と照合することになり、
+   * デーモンが再起動されるまで再起動ループに陥る。運用者 CA があっても防げない: `resolveWorkerCaCertPath` は
+   * 両方のソースのスタンプを取るため、このファイルをその場で差し替えるとマージ済みバンドルが無効になり、
+   * 新しい内容から再構築される — 同じ再起動ループになる。いずれにせよ `--tls-cert` の差し替えには
+   * デーモンの再起動が必要である。docs/users/qwen-serve.md の HTTPS / TLS の注記を参照。
    */
   tlsCaCertPath?: string;
   startupTimeoutMs?: number;
@@ -253,6 +299,8 @@ export interface CreateChannelWorkerSupervisorOptions {
   onLog?: (entry: ChannelWorkerLogEntry) => void;
   restartPolicy?: ChannelWorkerRestartPolicy;
   heartbeatTimeoutMs?: number;
+  // 【補足】channel-loop MCP（ワーカー側セッションが MCP ツール経由でデーモンとやり取りする仕組み）の
+  // 登録/解除コールバック。ワーカーから IPC で要求が来たときに呼ばれる。
   registerChannelLoopMcp?: (request: {
     sessionId: string;
     ownerId: string;
@@ -264,10 +312,13 @@ export interface CreateChannelWorkerSupervisorOptions {
   ) => Promise<void>;
 }
 
+// 【補足】チャネル選択をワーカーのコマンドライン引数 `--channel=<name>` の配列に変換する。
 function selectionChannelArgs(selection: ServeChannelSelection): string[] {
   return channelSelectionNames(selection).map((name) => `--channel=${name}`);
 }
 
+// 【補足】既定のワーカー起動: child_process.fork で Node スクリプト（CLI エントリ）を子プロセスとして起動する。
+// fork は IPC チャネル付きの spawn。argv[0] がスクリプト、残りが引数。
 function defaultSpawnWorker(
   execPath: string,
   argv: string[],
@@ -286,6 +337,7 @@ function defaultSpawnWorker(
   return child as ChildProcess & ChannelWorkerChild;
 }
 
+// 【補足】IPC メッセージの型ガード（type guard）。`message is {...}` が true を返した分岐では型が絞り込まれる。
 function isReadyMessage(message: unknown): message is {
   type: 'ready';
   pid?: number;
@@ -317,6 +369,7 @@ function requestedChannelNames(
   return selection.mode === 'names' ? [...selection.names] : undefined;
 }
 
+// 【補足】ワーカーのログやエラーから伏せるべき秘密（デーモントークンと、ワーカー環境変数中の秘密値）。
 function workerLogRedactionOptions(
   daemonToken: string | undefined,
   workerEnv: NodeJS.ProcessEnv,
@@ -344,6 +397,7 @@ function notifyExit(
     onExit?.(snapshot);
   } catch {
     // onExit is bookkeeping; worker exit handling must not crash the daemon.
+    // onExit は記録用にすぎない。ワーカー終了処理がデーモンをクラッシュさせてはならない。
   }
 }
 
@@ -355,6 +409,7 @@ function notifyReady(
     onReady?.(snapshot);
   } catch {
     // onReady is bookkeeping; worker readiness must not crash the daemon.
+    // onReady は記録用にすぎない。ワーカーの準備完了処理がデーモンをクラッシュさせてはならない。
   }
 }
 
@@ -366,9 +421,12 @@ function notifyLog(
     onLog?.(entry);
   } catch {
     // onLog is bookkeeping; worker log forwarding must not crash the daemon.
+    // onLog は記録用にすぎない。ワーカーログの転送がデーモンをクラッシュさせてはならない。
   }
 }
 
+// 【補足】子プロセスの 'exit' イベントを最大 timeoutMs 待つ。終了すれば true、タイムアウトなら false。
+// settled フラグで二重解決を防ぎ、timer.unref() でこのタイマーがプロセス終了を妨げないようにしている。
 function waitForExit(
   child: ChannelWorkerChild,
   timeoutMs: number,
@@ -399,15 +457,20 @@ const NODE_EXTRA_CA_CERTS_ENV = 'NODE_EXTRA_CA_CERTS';
  * Merged bundles keyed by `${operatorCaPath}\0${daemonCertPath}`. Workers are
  * respawned on every restart, so without this the daemon would mint a fresh
  * bundle directory per spawn and leak all of them.
+ *
+ * 日本語
+ * `${operatorCaPath}\0${daemonCertPath}` をキーとするマージ済みバンドル。ワーカーは再起動のたびに
+ * 起動し直されるので、これが無いとデーモンは起動ごとに新しいバンドルディレクトリを作り、そのすべてを漏らしてしまう。
  */
 const mergedWorkerCaBundles = new Map<string, MergedWorkerCaBundle>();
 
 interface MergedWorkerCaBundle {
   bundlePath: string;
-  /** `${mtimeMs}:${size}` of each source file, in merge order. */
+  /** `${mtimeMs}:${size}` of each source file, in merge order. （マージ順に並べた各ソースファイルの `${mtimeMs}:${size}`） */
   sourceStamps: readonly string[];
 }
 
+// 【補足】ファイルの更新時刻とサイズから簡易スタンプを作り、内容の差し替えを検出する。
 function sourceStamp(filePath: string): string {
   const stat = fs.statSync(filePath);
   return `${stat.mtimeMs}:${stat.size}`;
@@ -420,6 +483,12 @@ function sourceStamp(filePath: string): string {
  * dedup identical text — so without this a crash-looping worker appends one
  * identical multi-line warning per restart, burying the very log stream the
  * operator reads to diagnose the loop.
+ *
+ * 日本語
+ * 既に警告済みのパスの組。キーは `mergedWorkerCaBundles` と同じ形式。フォールバック分岐はどれも
+ * キャッシュせずに戻り、`launch()` は 'initial' と 'restart' の起動ごとに環境変数を作り直し、
+ * `process.emitWarning` は同一テキストを重複排除しない — そのためこれが無いと、クラッシュループ中の
+ * ワーカーが再起動のたびに同じ複数行の警告を追加し、運用者がループの診断に読むログそのものを埋もれさせてしまう。
  */
 const warnedWorkerCaMergeFallbacks = new Set<string>();
 
@@ -429,6 +498,15 @@ const warnedWorkerCaMergeFallbacks = new Set<string>();
  * would let a flapping message defeat the dedup entirely; the paths alone
  * swallowed the second, now-accurate diagnosis (`ENOENT` before a mount
  * appears, then a DER export afterwards sends the operator to fix mounts).
+ *
+ * 日本語
+ * マージがフォールバックした大まかな理由。失敗の種類が「変わった」ときは一度だけ再警告し、
+ * クラッシュループ中は重複排除されたままにするため。`reason` 自体は errno のテキストを含み、
+ * メッセージが揺れると重複排除が完全に効かなくなる。逆にパスだけをキーにすると、2 回目の（今度は正確な）
+ * 診断が握りつぶされてしまう（マウント前の `ENOENT` の後に DER 形式の書き出しが来ると、運用者は
+ * マウントを直しに行ってしまう）。
+ * 【補足】`as const` で配列を読み取り専用のリテラル型タプルにし、下の型定義で `[number]` により
+ * 要素のユニオン型（'read-error' | ...）を取り出している。
  */
 const WORKER_CA_MERGE_FALLBACK_FAMILIES = [
   'read-error',
@@ -460,6 +538,8 @@ function warnWorkerCaMergeFallback(
   // Falling back to the daemon cert alone silently drops the operator CA
   // the merge above exists to preserve, and Node says nothing when the
   // remaining cert loads fine — so say it here.
+  // デーモン証明書だけにフォールバックすると、上のマージが守ろうとしている運用者 CA が黙って外れる。
+  // しかも残った証明書が正常に読み込めれば Node は何も言わない — だからここで警告する。
   process.emitWarning(
     `qwen: failed to merge ${NODE_EXTRA_CA_CERTS_ENV} "${operatorCaPath}" ` +
       `with the daemon cert "${daemonCertPath}": ${reason}; channel ` +
@@ -475,6 +555,13 @@ function warnWorkerCaMergeFallback(
  * crossed Node's `MaxListenersExceededWarning` threshold and printed that
  * leak warning into the very log stream `warnWorkerCaMergeFallback` dedups to
  * keep readable.
+ *
+ * 日本語
+ * このプロセスが作成したバンドルディレクトリ。まとめて後始末される。作成ごとに `process.once('exit')`
+ * を登録していた以前の実装では、再構築のたびにリスナー・クロージャ・孤立ディレクトリが 1 つずつ溜まった —
+ * そしてマージキャッシュは意図的に再構築される（運用者 CA のその場差し替え、tmp クリーナーによる削除）ため、
+ * 長時間動くデーモンは Node の `MaxListenersExceededWarning` のしきい値を超え、`warnWorkerCaMergeFallback`
+ * が読みやすく保つために重複排除しているまさにそのログにリーク警告を出力していた。
  */
 const mintedWorkerCaBundleDirs = new Set<string>();
 let workerCaBundleExitHookRegistered = false;
@@ -484,6 +571,7 @@ function cleanupWorkerCaBundleDir(dir: string): void {
     fs.rmSync(dir, { recursive: true, force: true });
   } catch {
     // Best effort: a tmp cleaner may already have taken it.
+    // ベストエフォート: tmp クリーナーが既に削除しているかもしれない。
   }
 }
 
@@ -494,6 +582,11 @@ function writeMergedWorkerCaBundle(contents: string): string {
   // the write, a pre-planted regular file keeps attacker ownership and mode
   // while receiving the cert — the private key too, for a combined PEM).
   // Same defence as standalone-update.ts's extract dir.
+  // mkdtempSync はランダムな接尾辞付きの 0700 ディレクトリを作るため、共有 tmpdir 内の固定名
+  // `qwen-worker-ca-<pid>.pem` のようにバンドルパスを事前に仕込まれることがない（CWE-377/CWE-59:
+  // 事前に仕込まれたシンボリックリンクは書き込み先をリダイレクトし、事前に仕込まれた通常ファイルは
+  // 攻撃者の所有権と権限を保ったまま証明書を — 結合 PEM なら秘密鍵まで — 受け取ってしまう）。
+  // standalone-update.ts の展開ディレクトリと同じ防御。
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'qwen-worker-ca-'));
   // Nothing else references this directory, so the daemon owns its lifetime —
   // and it owns it from the moment it exists, not from the moment the write
@@ -503,6 +596,11 @@ function writeMergedWorkerCaBundle(contents: string): string {
   // cert and never unwinds this. Registering afterwards left every failing
   // respawn one more untracked 0700 directory that the exit hook — which
   // walks the registry and nothing else — could not see.
+  // このディレクトリは他から参照されないので、その寿命はデーモンが管理する — それも書き込み成功時からではなく、
+  // 存在した瞬間から。書き込みで例外が出ると（サイズ制限付き tmpfs の /tmp で ENOSPC/EDQUOT: ディレクトリ
+  // エントリは入るが約 2KB の本体が入らない）、`resolveWorkerCaCertPath` の read-error フォールバックに落ち、
+  // デーモン証明書を返してここを巻き戻さない。書き込み後に登録していた以前は、失敗する再起動ごとに
+  // 追跡されない 0700 ディレクトリが 1 つずつ増え、登録簿だけを見る exit フックからは見えなかった。
   mintedWorkerCaBundleDirs.add(dir);
   if (!workerCaBundleExitHookRegistered) {
     workerCaBundleExitHookRegistered = true;
@@ -519,6 +617,12 @@ function writeMergedWorkerCaBundle(contents: string): string {
  * whole body, named so a test can run it: nothing else observes process exit,
  * so the registration, the sweep and the reset were all unpinned, and what it
  * swept is what makes "a superseded bundle leaves the registry" observable.
+ *
+ * 日本語
+ * このプロセスが作成したマージ済みバンドルディレクトリをすべて削除して登録簿を空にし、削除した
+ * ディレクトリを返す。これは `exit` フックの本体そのもので、テストから実行できるよう名前を付けている:
+ * プロセス終了を観測するものは他に無いため、登録・掃除・リセットはどれも検証されておらず、
+ * 掃除した内容を返すことで「置き換えられたバンドルは登録簿から外れる」ことが観測可能になる。
  */
 export function cleanupMintedWorkerCaBundleDirs(): string[] {
   const swept = [...mintedWorkerCaBundleDirs];
@@ -529,6 +633,12 @@ export function cleanupMintedWorkerCaBundleDirs(): string[] {
   return swept;
 }
 
+// 【補足】ワーカーの NODE_EXTRA_CA_CERTS に設定するパスを決める。
+// - 既存設定（運用者 CA）が無い、またはデーモン証明書と同じ → デーモン証明書のパスをそのまま返す。
+// - 両方ある → NODE_EXTRA_CA_CERTS は 1 ファイルしか受け付けないため、両者の PEM ブロックを連結した
+//   バンドルを一時ディレクトリに作って返す（スタンプが変わらない限りキャッシュを再利用）。
+// - マージできない（読めない・PEM ブロックが無い等）→ 警告を出してデーモン証明書だけを返す。
+// 呼び出し元: createWorkerEnv()、および packages/cli/src/serve/run-qwen-serve.ts。
 export function resolveWorkerCaCertPath(
   daemonCertPath: string,
   existing: string | undefined,
@@ -544,6 +654,10 @@ export function resolveWorkerCaCertPath(
       // place (before this bundle existed a respawned worker read that file
       // live), and an external tmp cleaner ages out the bundle directory,
       // leaving the cache pointing at a dead path. Re-stat both ends.
+      // キャッシュヒットが古くなる経路は 2 つあり、どちらもデーモンは正常に見えたままワーカーが
+      // 再起動ループに陥る: 運用者が CA ファイルをその場で差し替える（このバンドル導入前は、
+      // 再起動したワーカーがそのファイルを直接読んでいた）場合と、外部の tmp クリーナーがバンドル
+      // ディレクトリを削除し、キャッシュが存在しないパスを指す場合。両端を stat し直す。
       fs.statSync(cached.bundlePath);
       if (
         sources.every((src, i) => sourceStamp(src) === cached.sourceStamps[i])
@@ -552,6 +666,7 @@ export function resolveWorkerCaCertPath(
       }
     } catch {
       // Unreadable source or vanished bundle: rebuild below.
+      // ソースが読めない、またはバンドルが消えた: 下で再構築する。
     }
     // No eviction here on purpose. Control always reaches the rebuild below,
     // which overwrites this key on success, and every future hit re-stats the
@@ -559,6 +674,10 @@ export function resolveWorkerCaCertPath(
     // entry can never be handed out, and deleting it changes no observable
     // behaviour. The rebuild itself is pinned by the rotation and tmp-cleaner
     // tests.
+    // ここで意図的に削除（eviction）はしない。制御は必ず下の再構築に到達し、成功すればこのキーを上書きする。
+    // また今後のヒットはすべて返す前にバンドルを stat し直し両スタンプを比較するので、古いエントリが
+    // 渡されることはなく、削除しても観測可能な挙動は変わらない。再構築自体は差し替えと tmp クリーナーの
+    // テストで検証されている。
   }
   try {
     const sourceStamps = sources.map(sourceStamp);
@@ -567,6 +686,9 @@ export function resolveWorkerCaCertPath(
     // merely *readable* operator file is not enough — one Node's loader
     // rejects takes the daemon cert down with it, which is strictly worse
     // than the fallback below.
+    // NODE_EXTRA_CA_CERTS は単一ファイルしか取らないため、運用者が設定した CA（例: 社内プロキシ）が
+    // デーモン証明書と並んで機能し続けるようにマージする。運用者ファイルが単に「読める」だけでは不十分 —
+    // Node のローダーが拒否するファイルはデーモン証明書まで道連れにし、下のフォールバックより明確に悪い。
     const operatorBlocks = extractCertificateBlocks(
       fs.readFileSync(existing, 'utf8'),
       existing,
@@ -581,6 +703,9 @@ export function resolveWorkerCaCertPath(
         // hand-edited to fix lines that are already correct — and after boot
         // this warning is the only diagnostic they get, so it has to name the
         // same three the boot-time check does.
+        // ファイルが拒否される原因は 1 つではなく 3 つある: マーカー、デコード、DER。マーカーだけを原因と
+        // すると、CA が途中で切れていたり手編集されている運用者に、既に正しい行を直させてしまう — そして起動後は
+        // この警告が唯一の診断情報なので、起動時のチェックと同じ 3 つを挙げなければならない。
         'it holds no PEM certificate block Node can load (every ' +
           '-----BEGIN/END CERTIFICATE----- marker must sit alone on its own ' +
           'line and every block must decode, and a DER file is never read ' +
@@ -609,6 +734,8 @@ export function resolveWorkerCaCertPath(
     if (superseded) {
       // This rebuild orphaned the previous bundle; the exit hook would hold
       // one per rotation until the daemon stops.
+      // この再構築で以前のバンドルは孤立した。放置すると exit フックが差し替えごとに 1 つずつ
+      // デーモン停止まで抱え込むことになる。
       const dir = path.dirname(superseded.bundlePath);
       mintedWorkerCaBundleDirs.delete(dir);
       cleanupWorkerCaBundleDir(dir);
@@ -616,6 +743,8 @@ export function resolveWorkerCaCertPath(
     // The merge works again, so a LATER failure of the same pair is new
     // information — without this, the first failure's key silenced it forever
     // and the workers restart-looped with no diagnostic at all.
+    // マージが再び成功したので、同じ組の「後の」失敗は新しい情報である — これが無いと最初の失敗の
+    // キーがそれを永久に黙らせ、ワーカーは何の診断もなく再起動ループしていた。
     for (const family of WORKER_CA_MERGE_FALLBACK_FAMILIES) {
       warnedWorkerCaMergeFallbacks.delete(
         workerCaMergeFallbackKey(existing, daemonCertPath, family),
@@ -629,6 +758,8 @@ export function resolveWorkerCaCertPath(
       // An inspection that could not run blames nothing about the file's
       // contents; sharing the read-error family would let a first ENOENT
       // silence the later, now-accurate inspection-failure diagnosis.
+      // 実行できなかった検査はファイル内容のせいにしない。read-error と同じ種類にすると、最初の ENOENT が
+      // 後の（今度は正確な）検査失敗の診断を黙らせてしまう。
       err instanceof ExtraCaInspectionError
         ? 'inspection-failed'
         : 'read-error',
@@ -638,6 +769,11 @@ export function resolveWorkerCaCertPath(
   }
 }
 
+// 【補足】ワーカープロセスの環境変数を組み立てる:
+// - 再起動ラッパーを無効化（QWEN_CODE_NO_RELAUNCH）し、デーモン起動であることを示す QWEN_CODE_SERVE=1 を付与。
+// - TLS 用 CA、ワーカー識別用センチネル（ランダム UUID）、デーモン URL・ワークスペースを設定。
+// - 親の各種トークン（サーバートークン・外部ツールガード・マネージドランタイムブローカー等）は削除し、
+//   ワーカーに渡すべきデーモントークンだけを改めて設定する（秘密の最小権限化）。
 function createWorkerEnv(opts: {
   daemonUrl: string;
   daemonToken?: string;
@@ -650,6 +786,8 @@ function createWorkerEnv(opts: {
   // Marks the worker (and the ACP children it spawns) as daemon-spawned so
   // the ACP channel fallback reports channel=daemon in usage statistics
   // (see cli/src/config/acp-channel-fallback.ts).
+  // ワーカー（およびそれが起動する ACP 子プロセス）をデーモン起動であると印付けし、ACP チャネルの
+  // フォールバックが利用統計で channel=daemon と報告するようにする（cli/src/config/acp-channel-fallback.ts 参照）。
   env['QWEN_CODE_SERVE'] = '1';
   if (opts.tlsCaCertPath) {
     env[NODE_EXTRA_CA_CERTS_ENV] = resolveWorkerCaCertPath(
@@ -670,6 +808,9 @@ function createWorkerEnv(opts: {
   return env;
 }
 
+// 【補足】ワーカーの stdout/stderr ストリームを行単位に分割し、タブ置換・正規化・秘密の伏せ字・長さ制限を
+// 施して onLog に渡す。戻り値は改行で終わっていない残りバッファを吐き出す関数（終了時に呼ぶ）。
+// 巨大な 1 行（64KiB 超）は 1 エントリだけ切り詰めて出し、次の改行まで（最大 64KiB 分）の残りを捨てる。
 function attachWorkerLogStream(
   stream: WorkerLogStream | undefined,
   streamName: ChannelWorkerLogEntry['stream'],
@@ -706,6 +847,8 @@ function attachWorkerLogStream(
     if (buffer.length <= MAX_WORKER_LOG_BUFFER_LENGTH) return;
     // Keep one truncated entry for the huge logical line, then drop its tail
     // until the next newline so a single worker write cannot flood daemon logs.
+    // 巨大な論理行は切り詰めた 1 エントリだけを残し、次の改行までの残りを捨てる。これによりワーカーの
+    // 1 回の書き込みでデーモンのログが溢れないようにする。
     flushLine(buffer);
     buffer = '';
     discardingOversizedLineRemainder = true;
@@ -751,6 +894,9 @@ function attachWorkerLogStream(
   return flushPartial;
 }
 
+// 【補足】スーパーバイザー本体を生成するファクトリ関数。クラスではなくクロージャ（関数内のローカル変数を
+// 状態として保持する内部関数群）で実装されている。Java のクラスの private フィールドに相当するのが
+// 以下の let/const 変数。
 export function createChannelWorkerSupervisor(
   opts: CreateChannelWorkerSupervisorOptions,
 ): ChannelWorkerSupervisor {
@@ -769,6 +915,12 @@ export function createChannelWorkerSupervisor(
       `heartbeatTimeoutMs (${heartbeatTimeoutMs}) must exceed the worker heartbeat interval (${CHANNEL_WORKER_HEARTBEAT_INTERVAL_MS}ms) or be 0 to disable.`,
     );
   }
+  // 【補足】主な状態:
+  // - child: 現在のワーカー子プロセス。activePromptAuthorization: そのワーカーに発行したプロンプト認可トークン。
+  // - snapshot: 外部に見せる状態。stopping: stop 中フラグ（終了を異常扱いせず再起動しない）。
+  // - restartTimer / staleHeartbeatTimer: 再起動待ちと heartbeat 途絶検出のタイマー。
+  // - restartAttemptTimes: 時間窓内の再起動回数を数えるための時刻リスト。
+  // - pendingXxx: IPC 要求 ID → 応答待ち Promise の resolve/reject とタイムアウトタイマー（要求/応答の相関付け）。
   let child: ChannelWorkerChild | undefined;
   let activePromptAuthorization: string | undefined;
   let snapshot: ChannelWorkerSnapshot = {
@@ -809,6 +961,7 @@ export function createChannelWorkerSupervisor(
   let restarting: Promise<ChannelWorkerSnapshot> | undefined;
   let disposed = false;
 
+  // 【補足】内部状態を外部に漏らさないよう、配列・オブジェクトを複製したスナップショットを返す（防御的コピー）。
   const snapshotCopy = (): ChannelWorkerSnapshot => ({
     ...snapshot,
     channels: [...snapshot.channels],
@@ -864,6 +1017,8 @@ export function createChannelWorkerSupervisor(
     pending.reject(err);
   };
 
+  // 【補足】ワーカーからの webhook タスク結果メッセージを、対応する待機中 Promise に結び付けて解決/拒否する。
+  // 結果メッセージであれば（対応する待機が無くても）true を返し、他のハンドラに回さない。
   const settleWebhookTask = (message: unknown): boolean => {
     if (!isChannelWebhookTaskResultMessage(message)) return false;
     const pending = pendingWebhookTasks.get(message.id);
@@ -950,6 +1105,8 @@ export function createChannelWorkerSupervisor(
     return true;
   };
 
+  // 【補足】再起動予算（restart budget）の管理: 時間窓（windowMs）より古い再起動記録を捨て、
+  // 窓内の回数が maxRestarts 未満なら再起動可能。遅延は回数に応じて delaysMs から選ぶ（末尾で頭打ち）。
   const pruneRestartAttempts = (nowMs: number) => {
     restartAttemptTimes = restartAttemptTimes.filter(
       (attemptMs) => nowMs - attemptMs < restartPolicy.windowMs,
@@ -992,6 +1149,8 @@ export function createChannelWorkerSupervisor(
     };
   };
 
+  // 【補足】再起動を予約する。stop 中なら何もしない。予算切れなら state='failed' にして諦める。
+  // 予約時は nextRestartAt を記録し、遅延後に launch('restart') を実行する（失敗時は再度ここに戻る）。
   const scheduleRestart = (): boolean => {
     if (stopping) return false;
     const nowMs = Date.now();
@@ -1037,6 +1196,8 @@ export function createChannelWorkerSupervisor(
     notifyExit(opts.onExit, snapshotCopy());
   };
 
+  // 【補足】heartbeat 監視タイマーを（再）設定する。heartbeat を受け取るたびに呼ばれ、期限までに次が来なければ
+  // ワーカーが固まったとみなして SIGKILL する（その後の exit で通常の再起動経路に乗る）。0 以下なら監視しない。
   const armStaleHeartbeatTimer = (startedChild: ChannelWorkerChild) => {
     clearStaleHeartbeatTimer();
     if (heartbeatTimeoutMs <= 0) return;
@@ -1052,6 +1213,13 @@ export function createChannelWorkerSupervisor(
     staleHeartbeatTimer.unref();
   };
 
+  // 【補足】ワーカーを 1 回起動する中核処理。流れ:
+  // 1. 引数（`<cli> channel daemon-worker --channel=...`）と環境変数を作る。
+  // 2. センチネル UUID をプロンプト認可トークンとして登録（ワーカーからのプロンプト要求を認可するため）。
+  // 3. snapshot を starting に更新（restart なら再起動回数を加算）。
+  // 4. spawnWorker で起動し、stdout/stderr のログ転送と IPC ハンドラを設定。
+  // 5. 返す Promise は ready メッセージ受信で解決、起動前の終了・エラー・タイムアウトで失敗。
+  //    initial では呼び出し元へ reject、restart では resolve して再起動経路で処理する。
   const launch = async (kind: 'initial' | 'restart'): Promise<void> => {
     clearStaleHeartbeatTimer();
     const argv = [
@@ -1152,6 +1320,8 @@ export function createChannelWorkerSupervisor(
       snapshot = { ...snapshot, pid: startedChild.pid };
     }
 
+    // 【補足】channel-loop MCP の登録は起動（launch）ごとに一意の ownerId で行い、このワーカーが終了したら
+    // 自分が登録したセッションだけを解除できるようにする。
     const channelLoopMcpOwnerId = `channel-worker:${randomUUID()}`;
     const registeredChannelLoopMcpSessions = new Set<string>();
     const activeChannelLoopMcpControls = new Set<string>();
@@ -1163,6 +1333,8 @@ export function createChannelWorkerSupervisor(
         ? startedChild.send.call(startedChild, message, callback)
         : startedChild.send.call(startedChild, message);
     };
+    // 【補足】デーモン → ワーカーへ MCP メッセージを送り、結果メッセージ（同じ id）を待つ。
+    // 同時実行数の上限とタイムアウトを持ち、送信失敗時は即座に reject する。
     const sendChannelLoopMcpMessage = (
       sessionId: string,
       payload: unknown,
@@ -1213,6 +1385,9 @@ export function createChannelWorkerSupervisor(
     cleanupChannelLoopMcpRegistrations =
       cleanupLaunchChannelLoopMcpRegistrations;
 
+    // 【補足】起動完了（ready）までを待つ Promise。内部フラグ:
+    // settled=Promise を確定済み、ready=ready 受信済み、exitObserved=exit 受信済み、
+    // terminatingBeforeReady=ready 前の強制終了処理中。
     await new Promise<void>((resolve, reject) => {
       let settled = false;
       let ready = false;
@@ -1229,6 +1404,9 @@ export function createChannelWorkerSupervisor(
         startedChild.removeListener('message', handleMessage);
         clearStaleHeartbeatTimer();
       };
+      // 【補足】ready 前に失敗したワーカーを終了させる: SIGTERM → 猶予後も生きていれば SIGKILL →
+      // それでも終了しなければ自動再起動を無効化（stopping=true）して failed にする（ゾンビ化したワーカーを
+      // 増やさないため）。
       const terminateBeforeReady = () => {
         cleanupLaunch();
         if (terminatingBeforeReady) return;
@@ -1270,6 +1448,7 @@ export function createChannelWorkerSupervisor(
           resolve();
         }
       };
+      // 【補足】ワーカーがチャネルごとの起動失敗を報告済みなら、詳細付きの ChannelWorkerStartupError にする。
       const startupError = (message: string): Error => {
         const failures = snapshot.startupFailures;
         return failures && failures.length > 0
@@ -1292,6 +1471,7 @@ export function createChannelWorkerSupervisor(
         failBeforeReady(startupError(error));
         terminateBeforeReady();
       };
+      // 【補足】起動レポートを受け取るたびに ack を返す（ワーカー側は ack を待ってから次を送るフロー制御）。
       const acknowledgeStartupReport = () => {
         const send = startedChild.send;
         if (!send) {
@@ -1312,6 +1492,9 @@ export function createChannelWorkerSupervisor(
           failStartupProtocol('acknowledgement failed.');
         }
       };
+      // 【補足】ワーカーからの起動失敗レポートを処理する。件数上限（MAX_CHANNEL_STARTUP_FAILURES）を超えたら
+      // 「切り詰め」マーカーのみ許可し、それ以外はプロトコル違反として起動失敗にする。各フィールドは
+      // 秘密の伏せ字と長さ制限をかけてから snapshot に積み、該当アダプタの状態を error にする。
       const handleStartupReport = (message: unknown) => {
         if (!isChannelStartupReportMessage(message)) {
           failStartupProtocol('invalid startup report.');
@@ -1377,6 +1560,8 @@ export function createChannelWorkerSupervisor(
         };
         acknowledgeStartupReport();
       };
+      // 【補足】ready 受信時の処理: state='running' にし、実際に接続したチャネル（channels）と要求チャネルから
+      // アダプタごとの状態（connected / error）を組み立て、heartbeat 監視を開始し、onReady を通知して resolve する。
       const completeReady = (message: {
         pid?: number;
         channels?: string[];
@@ -1433,6 +1618,8 @@ export function createChannelWorkerSupervisor(
         }
         // Use daemon clock, not worker-supplied message.at — a compromised
         // adapter could inject arbitrary data via the IPC heartbeat.
+        // ワーカーから送られた message.at ではなくデーモンの時計を使う — 侵害されたアダプタが IPC の
+        // heartbeat 経由で任意のデータを注入できてしまうため。
         snapshot = {
           ...snapshot,
           lastHeartbeatAt: new Date().toISOString(),
@@ -1451,8 +1638,11 @@ export function createChannelWorkerSupervisor(
           });
         } catch {
           // The worker request owns the timeout when IPC is already closed.
+          // IPC が既に閉じている場合、タイムアウト処理はワーカー側の要求が受け持つ。
         }
       };
+      // 【補足】ワーカーからの channel-loop MCP 登録/解除要求を処理し、結果を IPC で返す。
+      // 登録完了時点でワーカーが入れ替わっていたら（child !== startedChild）登録を取り消して失敗扱いにする。
       const handleChannelLoopMcpControl = (
         message: ChannelLoopMcpControlMessage,
       ) => {
@@ -1515,6 +1705,10 @@ export function createChannelWorkerSupervisor(
             activeChannelLoopMcpControls.delete(message.id);
           });
       };
+      // 【補足】ワーカーからの IPC メッセージの振り分け。応答系（配信結果・webhook 結果・MCP 結果）を先に処理し、
+      // 次に MCP 制御要求、最後に起動レポート / ready（ready 前のみ）/ heartbeat を処理する。
+      // 古いワーカー（child !== startedChild）からのメッセージは無視する。
+      // 【補足】function 宣言は巻き上げ（hoisting）されるため、上の cleanupLaunch から先に参照できる。
       function handleMessage(message: unknown) {
         if (child !== startedChild) return;
         if (settleChannelDelivery(message)) {
@@ -1538,6 +1732,9 @@ export function createChannelWorkerSupervisor(
           handleHeartbeat(message);
         }
       }
+      // 【補足】ワーカー終了時の処理: 認可トークンを失効、状態を exited（ready 後）/ failed（ready 前）に更新、
+      // 応答待ちの IPC 要求をすべて reject、MCP 登録を解除。ready 後または再起動中の終了なら再起動を予約し、
+      // まだ Promise が確定していなければ起動失敗として確定させる。
       function settleExit(code: number | null, signal: NodeJS.Signals | null) {
         if (child !== startedChild) return;
         revokePromptAuthorization();
@@ -1577,6 +1774,8 @@ export function createChannelWorkerSupervisor(
           failBeforeReady(startupError(snapshot.error ?? message));
         }
       }
+      // 【補足】子プロセスの 'error' イベント（起動失敗や IPC 送信失敗など）。ready 後なら SIGTERM して
+      // exit 経由で再起動させ、ready 前なら起動失敗として終了処理を行う。
       function settleError(err: Error) {
         if (child !== startedChild || exitObserved) return;
         if (settled && ready) {
@@ -1599,6 +1798,7 @@ export function createChannelWorkerSupervisor(
           );
         }
       }
+      // 【補足】起動タイムアウト: 期限までに ready が来なければ failed にしてワーカーを終了させる。
       startupTimer = setTimeout(() => {
         const timeoutMs =
           opts.startupTimeoutMs ?? CHANNEL_WORKER_STARTUP_TIMEOUT_MS;
@@ -1625,6 +1825,9 @@ export function createChannelWorkerSupervisor(
       // `disposed` is latched only by killAllSync() (hard shutdown), so the
       // supported stop()/start() reuse lifecycle is preserved; this guard just
       // prevents a relaunch into a daemon that is being force-torn-down.
+      // `disposed` は killAllSync()（強制シャットダウン）でのみ立てられるため、サポートされている
+      // stop()/start() の再利用ライフサイクルは維持される。このガードは強制的に解体中のデーモンへの
+      // 再起動を防ぐだけである。
       if (disposed) return;
       if (child) {
         if (stopping) {
@@ -1639,6 +1842,8 @@ export function createChannelWorkerSupervisor(
       restartAttemptTimes = [];
       await launch('initial');
     },
+    // 【補足】正常停止: 再起動・heartbeat タイマーを止め、応答待ちを reject し、SIGTERM →（猶予後）SIGKILL。
+    // SIGKILL でも終了しなければ ChannelWorkerStopError を投げる。
     async stop() {
       clearRestartTimer();
       clearStaleHeartbeatTimer();
@@ -1684,9 +1889,14 @@ export function createChannelWorkerSupervisor(
     async restart() {
       // A hard shutdown (killAllSync) latches `disposed`; a reload racing that
       // must not relaunch a worker into a tearing-down daemon.
+      // 強制シャットダウン（killAllSync）は `disposed` を立てる。それと競合する再読み込みは、
+      // 解体中のデーモンにワーカーを再起動してはならない。
       if (disposed) return snapshotCopy();
       // Coalesce concurrent reloads onto one stop+relaunch so a burst of
       // reload requests cannot fork multiple workers.
+      // 同時の再読み込みを 1 回の stop + 再起動にまとめ、再読み込み要求が殺到しても複数のワーカーを
+      // fork しないようにする。
+      // 【補足】`??=` は「未設定のときだけ代入」。進行中の restarting Promise があればそれを共有する。
       restarting ??= (async () => {
         try {
           await supervisor.stop();
@@ -1694,6 +1904,9 @@ export function createChannelWorkerSupervisor(
           // killAllSync latched `disposed` mid-reload — avoiding an orphaned
           // fork. It also resets the restart budget, so a worker previously
           // parked in `failed` recovers on an explicit reload.
+          // start() は子プロセスがまだ付いている場合（stop がクリアしたはず）や、再読み込み中に killAllSync が
+          // `disposed` を立てた場合に何もせず戻る — 孤立した fork を避けるため。また再起動予算もリセットするので、
+          // 以前 `failed` で止まっていたワーカーも明示的な再読み込みで回復する。
           await supervisor.start();
           return snapshotCopy();
         } finally {
@@ -1702,6 +1915,8 @@ export function createChannelWorkerSupervisor(
       })();
       return restarting;
     },
+    // 【補足】プロセス終了時などに同期的に呼ばれる強制停止。await できない文脈のため SIGKILL を送るだけで
+    // 終了は待たない。以後 start/restart は何もしない（disposed）。
     killAllSync() {
       disposed = true;
       rejectPendingWebhookTasks(
@@ -1747,6 +1962,9 @@ export function createChannelWorkerSupervisor(
     snapshot() {
       return snapshotCopy();
     },
+    // 【補足】デーモン → ワーカーへチャネル配信（外部チャットへのメッセージ送信）を依頼する。
+    // running 中のみ受け付け、同時実行数の上限・IPC タイムアウトを持つ。結果はワーカーからの結果メッセージで
+    // settleChannelDelivery() により解決される。
     async deliverChannelMessage(request) {
       const startedChild = child;
       if (!startedChild || snapshot.state !== 'running') {
@@ -1805,6 +2023,8 @@ export function createChannelWorkerSupervisor(
         }
       });
     },
+    // 【補足】受信した webhook（外部サービスからの HTTP 通知）をワーカーにタスクとして渡す。
+    // 仕組みは deliverChannelMessage と同じ要求/応答の相関付け（id → pending）。
     async enqueueWebhookTask(task) {
       const startedChild = child;
       if (!startedChild || snapshot.state !== 'running') {

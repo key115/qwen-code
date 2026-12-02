@@ -4,6 +4,16 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: CLI がどの IDE（の統合ターミナル）上で動いているかを判定する。
+// - detectIde() は packages/core/src/ide/ide-client.ts の IdeClient.getInstance() から呼ばれ、
+//   接続先 IDE の表示名（/ide コマンドやステータス表示に使う）を決める。
+// - detectIdeFromEnv() は VS Code コンパニオン拡張側（packages/vscode-ide-companion/src/extension.ts,
+//   ide-server.ts）からも使われ、拡張がどの VS Code 派生製品で動いているかを知るのに使う。
+// 判定は主に環境変数（各 IDE が統合ターミナルに注入する変数）に基づく。
+
+// 【補足】サポート対象 IDE の識別子と表示名の一覧。`as const` を付けることで各プロパティが
+// リテラル型（例: name の型が string ではなく 'vscode'）として固定され、読み取り専用になる
+// （Java の enum に近い使い方だが、実体はただのオブジェクト）。
 export const IDE_DEFINITIONS = {
   devin: { name: 'devin', displayName: 'Devin' },
   replit: { name: 'replit', displayName: 'Replit' },
@@ -21,10 +31,15 @@ export interface IdeInfo {
   displayName: string;
 }
 
+// 【補足】Google Cloud Shell（エディタ含む）上かどうかを環境変数で判定する。
+// `!!` は値を boolean に変換する JavaScript の慣用句（undefined/空文字 → false）。
 export function isCloudShell(): boolean {
   return !!(process.env['EDITOR_IN_CLOUD_SHELL'] || process.env['CLOUD_SHELL']);
 }
 
+// 【補足】環境変数だけを見て IDE を推定する。上から順に評価し、最初に一致したものを返す。
+// VS Code 派生の製品（Cursor 等）も TERM_PROGRAM=vscode を設定するため、より固有の変数を先に調べ、
+// どれにも一致しなければ素の VS Code とみなす。
 export function detectIdeFromEnv(): IdeInfo {
   if (process.env['__COG_BASHRC_SOURCED']) {
     return IDE_DEFINITIONS.devin;
@@ -50,6 +65,9 @@ export function detectIdeFromEnv(): IdeInfo {
   return IDE_DEFINITIONS.vscode;
 }
 
+// 【補足】環境変数で「VS Code」と判定された場合に、IDE プロセスのコマンド名に 'code' が
+// 含まれるかで本物の VS Code かを再確認する。含まれなければ未知の VS Code フォーク（汎用名 'IDE'）とする。
+// ideProcessInfo は process-utils.ts の getIdeProcessInfo() で取得した親 IDE プロセスの情報。
 function verifyVSCode(
   ide: IdeInfo,
   ideProcessInfo: {
@@ -69,6 +87,11 @@ function verifyVSCode(
   return IDE_DEFINITIONS.vscodefork;
 }
 
+// 【補足】最終的な IDE 判定。
+// 1. ideInfoFromFile（IDE 拡張が書き出した接続情報ファイル内の ideInfo）に名前があればそれを最優先で使う。
+// 2. なければ TERM_PROGRAM が 'vscode' でない場合は未対応として undefined を返す。
+// 3. 環境変数から推定し、VS Code ならプロセス名で検証する。
+// 引数の `ideInfoFromFile?:` の `?` は省略可能な引数（Java のオーバーロード不要で undefined 可）。
 export function detectIde(
   ideProcessInfo: {
     pid: number;
@@ -84,6 +107,7 @@ export function detectIde(
   }
 
   // Only VSCode-based integrations are currently supported.
+  // 現在サポートしているのは VS Code ベースの統合のみ。
   if (process.env['TERM_PROGRAM'] !== 'vscode') {
     return undefined;
   }
