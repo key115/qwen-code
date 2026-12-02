@@ -2134,6 +2134,9 @@ const REFRESH_APPEND_BOOKKEEPING_EVENT_TYPES = new Set([
   // `publishWorkspaceEvent` while idle. The `auth_device_flow_*` members
   // mirror the closed `DeviceFlowEventEmission` union — audit that union
   // when it grows.
+  // 日本語: ワークスペース単位の配信（ワークスペースサービス、git 監視、メモリ/エージェントの CRUD、
+  // デバイスフロー登録）は、アイドル中に `publishWorkspaceEvent` 経由ですべてのセッションバスへ届く。
+  // `auth_device_flow_*` の要素は閉じたユニオン型 `DeviceFlowEventEmission` を写したもの — そのユニオンが増えたら監査すること。
   'tool_toggled',
   'workspace_initialized',
   'mcp_server_restarted',
@@ -2161,6 +2164,13 @@ const REFRESH_APPEND_BOOKKEEPING_EVENT_TYPES = new Set([
  * latest-wins state snapshots (`available_commands_update` from a
  * skills/settings refresh, the legacy dual-emit `current_mode_update`, and
  * title metadata in `session_info_update`), plus Hook lifecycle diagnostics.
+ *
+ * 日本語
+ * アイドル中に発行され、永続化トランスクリプト向けのターン内容を持たない `session_update` フレーム。
+ * したがって本物のターンの `session_update` のように、保留中の終端エラーのリフレッシュ追記を無効化してはならない:
+ * ユーザーシェルの出力ストリーム（リフレッシュが読むトランスクリプトではなくモデルの会話履歴に注入される）、
+ * 最新値優先の状態スナップショット（スキル/設定の更新による `available_commands_update`、旧来の二重発行
+ * `current_mode_update`、`session_info_update` のタイトルメタデータ）、および Hook のライフサイクル診断。
  */
 function isIdleBookkeepingSessionUpdate(event: BridgeEvent): boolean {
   if (event.type !== 'session_update') return false;
@@ -2190,6 +2200,8 @@ function isIdleBookkeepingSessionUpdate(event: BridgeEvent): boolean {
   }
   // A /send receipt records a message without starting a new turn here.
   // Ordinary agent mentions still count as turn content.
+  // 日本語: /send の受領記録は、ここで新しいターンを開始せずにメッセージを記録する。
+  // 通常のエージェントのメンションは引き続きターン内容として数える。
   if (subtype !== 'user_message_chunk') return false;
   const agentMessage = metaRecord['qwenAgentMessage'];
   if (!agentMessage || typeof agentMessage !== 'object') return false;
@@ -2209,6 +2221,11 @@ function isIdleBookkeepingSessionUpdate(event: BridgeEvent): boolean {
  * neither idle bookkeeping nor the synthetic journal-truncation marker
  * (which `liveJournalSnapshot` unshifts without ever ingesting it as
  * content) counts as newer turn content.
+ *
+ * 日本語
+ * リフレッシュ追記ガードの背後にある「ターン内容か」の判定: アイドル記録でも、合成された
+ * ジャーナル切り詰めマーカー（`liveJournalSnapshot` が先頭に挿入するだけで内容としては取り込まない）でもない
+ * ものは、すべて新しいターン内容として数える。
  */
 function isRefreshAppendTurnContent(event: BridgeEvent): boolean {
   if (event.type === 'history_truncated') return false;
@@ -2259,6 +2276,11 @@ function broadcastTurnError(
   // expiry, teardown flush) publishes the event alone — otherwise a queued
   // failure would advertise a `turnError` for a turn that never ran and
   // arm a retry the active prompt didn't earn.
+  // 日本語
+  // セッション単位のターン状態（`turnError` は要約に出て、`retryAllowed` はリトライ受理判定で使われる）は、
+  // アクティブなターンの失敗だけを反映しなければならない。キュー待ちプロンプトの終端（期限切れ、破棄時の一括終端）は
+  // イベントだけを発行する — さもないと、キュー待ちの失敗が実行されてもいないターンの `turnError` を広告し、
+  // アクティブなプロンプトが得ていないリトライを許可してしまう。
   if (mutateTurnState) {
     entry.retryAllowed = true;
     entry.turnError = {
@@ -2293,10 +2315,15 @@ function broadcastTurnError(
       // untouched — the prompt never ran, so its terminal is not a newer
       // turn boundary for the replay (but see `publishPromptTerminal`: a
       // queued boundary that folds newer turn content supersedes it).
+      // 日本語
+      // バスが発行を落とした（破棄途中で閉じた）場合は undefined。その場合リフレッシュ追記ガードは単に再生するものが無い。
+      // キュー待ちプロンプトの終端（mutateTurnState=false）はイベントだけを発行し、アクティブなターンの
+      // リフレッシュ再生記録には触れない — そのプロンプトは実行されていないので、その終端は再生にとって新しい
+      // ターン境界ではない（ただし `publishPromptTerminal` 参照: 新しいターン内容を畳み込むキュー待ちの境界はそれを上書きする）。
       entry.turnErrorEvent = published;
     }
   } catch {
-    /* bus may be closed during session teardown */
+    /* bus may be closed during session teardown （訳: セッション破棄中はバスが閉じている可能性がある） */
   }
 }
 
@@ -2305,6 +2332,12 @@ function broadcastTurnError(
  * admitted (202) must observe exactly one of these, published as either a
  * `turn_complete` (complete / cancelled) or `turn_error` event keyed by
  * `promptId`.
+ *
+ * 日本語
+ * 受理されたプロンプトの正式な終端結果。受理（202）されたすべてのプロンプトは、これらのうち
+ * ちょうど 1 つを観測しなければならず、`promptId` をキーとする `turn_complete`（完了/キャンセル）か
+ * `turn_error` イベントとして発行される。
+ * 【補足】`kind` を判別子とする判別可能ユニオン（discriminated union）。Java の sealed interface + record に近い。
  */
 type PromptTerminal =
   | { kind: 'complete'; result: { stopReason?: string; [k: string]: unknown } }
@@ -2327,6 +2360,8 @@ function truncateTurnText(text: string): {
   return { text: text.slice(0, end), truncated: true };
 }
 
+// 【補足】終端状態をセッションのオーバーレイ（terminalTurnStatuses）に記録し、件数が
+// TERMINAL_TURN_STATUS_OVERLAY_LIMIT（64）を超えたら古いものから追い出す（挿入順を保つ Map の性質を利用）。
 function rememberTerminalTurnStatus(
   entry: SessionEntry,
   pending: PendingPromptEntry,
@@ -2369,6 +2404,7 @@ function rememberTerminalTurnStatus(
   entry.terminalTurnStatuses.set(pending.promptId, status);
   // A fresh bridge-published terminal replaces any enriched answer for the
   // same promptId.
+  // 日本語: ブリッジが新たに発行した終端は、同じ promptId の補強済み回答を置き換える。
   entry.enrichedTerminalPromptIds.delete(pending.promptId);
   while (entry.terminalTurnStatuses.size > TERMINAL_TURN_STATUS_OVERLAY_LIMIT) {
     const oldest = entry.terminalTurnStatuses.keys().next().value;
@@ -2383,6 +2419,10 @@ function rememberTerminalTurnStatus(
  * for the same settled promptId are served from memory instead of forcing a
  * full child transcript scan each time. Shares the overlay's bounded
  * eviction.
+ *
+ * 日本語
+ * `getSessionTurnStatus` の回答をオーバーレイへ書き戻し、同じ決着済み promptId への後続のポーリングを、
+ * 毎回子のトランスクリプト全体を走査させずにメモリから返せるようにする。オーバーレイの件数上限付き追い出しを共有する。
  */
 function rememberEnrichedTerminalTurnStatus(
   entry: SessionEntry,
@@ -2412,6 +2452,17 @@ function rememberEnrichedTerminalTurnStatus(
  * list, so a first watermark behind `createdAt` (wall-clock rollback between
  * creation and the first terminal) would move an already-emitted row's key
  * backward mid-pass and let the strictly-older filter return it twice.
+ *
+ * 日本語
+ * セッションの活動水位を、壁時計（wall time）と自分の前回値の両方より先へ進める。追加の 1 ミリ秒は論理的な
+ * タイブレーカーで、同じ壁時計ミリ秒内に複数の終端が来た場合や時計が巻き戻った場合でも `updatedAt` を
+ * 厳密に増加させる（時間の長さではない）。したがって時計が前へ跳んだ場合は壁時計が追いつくまでその値に留まる —
+ * 下方修正すると、クライアントが行の並べ替えに使う単調性が壊れる。
+ *
+ * 最初の前進は `createdAt` を下限とする: 水位の無い行は `createdAt` をキーにしており、ライブ専用の
+ * セッションカーソルは発行済み ID の一覧を持たないので、`createdAt` より前の最初の水位（作成と最初の終端の
+ * 間に壁時計が巻き戻った場合）は、発行済みの行のキーを走査途中で後ろへ動かし、「厳密に古い」フィルタが
+ * その行を二度返してしまう。
  */
 function advanceTurnActivity(entry: SessionEntry): void {
   const createdAtMs = Date.parse(entry.createdAt);
@@ -2427,6 +2478,10 @@ function advanceTurnActivity(entry: SessionEntry): void {
  * or teardown, so it is logged and swallowed. Synchronous by design — the
  * daemon-shutdown flush path requires the record to land before process
  * exit.
+ *
+ * 日本語
+ * ベストエフォートの台帳（ledger）追記: 失敗がプロンプト実行や破棄処理を止めてはならないので、ログに出して握りつぶす。
+ * 意図的に同期処理 — デーモン停止時のフラッシュ経路では、プロセス終了前に記録が書かれている必要がある。
  */
 function appendPromptLedgerBestEffort(
   entry: SessionEntry,
@@ -2450,6 +2505,11 @@ function appendPromptLedgerBestEffort(
  * in-memory `rememberTerminalTurnStatus` mapping so the ledger and the SSE
  * terminal agree, including the `stopReason: 'cancelled'` special case that
  * the complete path reports as a cancellation.
+ *
+ * 日本語
+ * PromptTerminal を永続化する台帳レコードへ変換する。メモリ上の `rememberTerminalTurnStatus` の対応付けと
+ * 同じにして、台帳と SSE の終端が一致するようにする。完了経路がキャンセルとして報告する
+ * `stopReason: 'cancelled'` の特殊ケースも含む。
  */
 function promptLedgerTerminalRecord(
   pendingEntry: PendingPromptEntry,
@@ -2496,6 +2556,13 @@ function promptLedgerTerminalRecord(
  * on `promptId` see one and only one `turn_complete`/`turn_error`.
  * `originatorClientId` is always taken from the pending entry so callers
  * can't disagree with the admission-time attribution.
+ *
+ * 日本語
+ * 受理されたプロンプトの正式な終端イベントをちょうど 1 回だけ発行する。すべての終端経路
+ * （エージェントの決着、キューからの削除、期限切れ、セッションの close/kill/クラッシュ時の一括終端）は
+ * ここに集約され、プロンプトごとの `terminalPublished` ラッチ（一度立つと戻らないフラグ）が以降の試行を抑止するので、
+ * `promptId` をキーにする利用者は `turn_complete`/`turn_error` をちょうど 1 つだけ見る。
+ * `originatorClientId` は常に保留エントリから取るので、呼び出し元が受理時の帰属と食い違うことはない。
  */
 function publishPromptTerminal(
   entry: SessionEntry,
@@ -2506,6 +2573,8 @@ function publishPromptTerminal(
     // Dedup here is the designed steady state, not an anomaly: deadline
     // expiry, queued removal, and teardown flush each race the prompt's
     // natural settle, so the loser lands here on every such turn.
+    // 日本語: ここでの重複排除は異常ではなく設計上の定常状態: 期限切れ、キューからの削除、破棄時の一括終端は
+    // いずれもプロンプトの自然な決着と競争するので、そうしたターンでは毎回負けた側がここに来る。
     writeServeDebugLine(
       `publishPromptTerminal: suppressed duplicate ${terminal.kind} terminal ` +
         `for prompt ${pendingEntry.promptId} (session ${entry.sessionId})`,
@@ -2526,12 +2595,19 @@ function publishPromptTerminal(
   // `activePromptId` is already cleared when a genuine active terminal
   // lands here. Queued terminals publish their event alone and must
   // neither set nor clear session-scoped turn state.
+  // 日本語
+  // 実行中プロンプトの終端だけがアクティブなターンに属する。（`activePromptId` ではなく）`state === 'running'` で
+  // 判定するのは意図的: 通常の決着経路では `settleActivePromptState` が終端発行より前に `promptPromise.finally` で
+  // 実行されるので、本物のアクティブな終端がここに来た時点で `activePromptId` はすでにクリアされている。
+  // キュー待ちの終端はイベントだけを発行し、セッション単位のターン状態を設定もクリアもしてはならない。
   const mutateTurnState = pendingEntry.state === 'running';
   if (mutateTurnState) {
     // Written before the terminal is published so a client that observed the
     // terminal and then starts a live-state request cannot read a stale
     // watermark. A queued-only terminal is not conversation activity and
     // leaves the watermark alone.
+    // 日本語: 終端を発行する前に書き込む。終端を観測してからライブ状態を要求したクライアントが古い水位を読まないようにするため。
+    // キュー待ちだけの終端は会話の活動ではないので水位を動かさない。
     advanceTurnActivity(entry);
   }
   if (!mutateTurnState && entry.turnErrorEvent) {
@@ -2541,6 +2617,11 @@ function publishPromptTerminal(
     // That content supersedes the stale error, so drop the refresh-replay
     // record before the fold — otherwise the append would re-place the
     // stale error AFTER the newer content.
+    // 日本語
+    // キュー待ちの終端もバス上ではターン境界である: それを取り込むとライブジャーナルが畳み込まれてリセットされ、
+    // 保留中のエラー終端以降に記録された新しいターン内容という、ガードにとって唯一の証拠が消える。
+    // その内容は古いエラーを上書きするので、畳み込む前にリフレッシュ再生記録を捨てる —
+    // さもないと追記処理が古いエラーを新しい内容の「後ろ」に置き直してしまう。
     const journal = entry.events.liveJournalSnapshot() ?? [];
     if (journal.some(isRefreshAppendTurnContent)) {
       entry.turnErrorEvent = undefined;
@@ -2590,6 +2671,14 @@ function publishPromptTerminal(
  * existing `onAbort` listener while the bus is still open, so a trailing
  * `prompt_cancelled` after the terminal frame is expected — consumers
  * settling on the terminal by `promptId` are unaffected.
+ *
+ * 日本語
+ * 破棄中（close/kill/チャネルのクラッシュ/デーモン停止）のセッションにまだ保留中のプロンプトすべてに
+ * エラー終端を発行し、その後各プロンプトを中断（abort）して、FIFO に残ったノードが running に昇格せず
+ * 送出前チェックでスキップされるようにする。`entry.events.close()` より前に実行すること — それ以降、
+ * バスは発行を握りつぶす。同じプロンプトの後からの決着は `publishPromptTerminal` に再入してラッチで重複排除される。
+ * 実行中プロンプトでは、バスがまだ開いている間に中断が既存の `onAbort` リスナーを発火させるので、
+ * 終端フレームの後に `prompt_cancelled` が続くのは想定どおり — `promptId` で終端を待つ利用者には影響しない。
  */
 function flushPromptTerminals(
   entry: SessionEntry,
@@ -2606,7 +2695,7 @@ function flushPromptTerminals(
         new DOMException('Prompt aborted', 'AbortError'),
       );
     } catch {
-      /* listeners must not break teardown */
+      /* listeners must not break teardown （訳: リスナーが破棄処理を壊してはならない） */
     }
   }
 }
@@ -2646,7 +2735,13 @@ function validateSessionDisplayName(displayName: string): void {
  * Extract the full text content from prompt content blocks for the pending
  * prompt queue. Takes the first `text` block and falls back to an image
  * placeholder for image-only prompts.
+ *
+ * 日本語
+ * 保留プロンプトキュー用に、プロンプトのコンテンツブロックから全文テキストを取り出す。最初の `text` ブロックを取り、
+ * 画像のみのプロンプトでは画像のプレースホルダーにフォールバックする。
  */
+// 【補足】【注意: 実装との差異】上の JSDoc は「最初の text ブロックを取る」とあるが、実装が複数 text ブロックを
+// どう扱うかは本体を確認のこと（ここでは未検証）。
 function extractPromptText(
   prompt: readonly BridgePromptContentBlock[],
 ): string {
@@ -2752,6 +2847,8 @@ function enrichTerminalTurnStatus(
     // The bridge's display projection is trusted; the child-recorded text
     // only backfills when the terminal has none, so hidden channel context
     // the child derived from raw blocks never replaces it.
+    // 日本語: ブリッジの表示用投影は信頼できる。子が記録したテキストは終端にテキストが無い場合の補完にだけ使い、
+    // 子が生ブロックから導いた隠れたチャネル文脈が、表示用テキストを置き換えることはない。
     ...(terminal.promptText === undefined && persisted.promptText !== undefined
       ? { promptText: persisted.promptText }
       : {}),
@@ -2784,6 +2881,13 @@ function enrichTerminalTurnStatus(
  * The trusted prompt display projection always stays the terminal's. Every
  * other combination keeps the overlay outcome and enriches it with
  * persisted text.
+ *
+ * 日本語
+ * オーバーレイの終端と、同じプロンプトについて子が永続化した記録をマージする。ブリッジ合成のエラー終端
+ * （プロンプト期限切れ、破棄時の一括終端）は、子が決着してエラー以外の結果を永続化した時点で、ポーリング面では
+ * 置き換えられる: 期限切れは呼び出し元を解放するだけでエージェントを殺さないので、永続化された結果こそ実際に起きたこと。
+ * 信頼済みのプロンプト表示用投影は常に終端側のものを残す。それ以外の組み合わせではオーバーレイの結果を保ち、
+ * 永続化されたテキストで補強する。
  */
 function mergeTerminalWithPersisted(
   terminal: BridgeTurnStatus,
@@ -2817,6 +2921,10 @@ function latestTerminalTurnStatus(
  * Extract attachment content blocks from a prompt for storage in the
  * pending-prompt queue. References use the session attachment store; legacy
  * audio blocks remain inline. This lets refreshed clients restore the payload.
+ *
+ * 日本語
+ * 保留プロンプトキューに保存するため、プロンプトから添付コンテンツブロックを取り出す。参照はセッションの
+ * 添付ストアを使い、旧来の音声ブロックはインラインのまま。これによりリフレッシュしたクライアントがペイロードを復元できる。
  */
 function extractMediaBlocks(
   prompt: readonly BridgePromptContentBlock[],
@@ -2836,17 +2944,25 @@ function extractMediaBlocks(
   return media.length > 0 ? media : undefined;
 }
 
+// 【補足】以下はタイムアウト・上限などの定数群。単位は特記なき限りミリ秒（_MS）/バイト（_BYTES）。
+// `10_000` の `_` は数値リテラルの桁区切り（Java と同じ書き方）。
 const DEFAULT_INIT_TIMEOUT_MS = 10_000;
 const DEFAULT_QUARANTINE_DRAIN_TIMEOUT_MS = 300_000;
 // A quarantined child is reported as not confirmed gone only after the process
 // registry had time to finish its own termination: its 10s exit deadline plus
 // its state polling. A short initialize budget must not turn a slow but normal
 // release into a call for an operator.
+// 日本語: 隔離された子を「消滅が確認できない」と報告するのは、プロセスレジストリが自身の終了処理
+// （10 秒の終了期限 + 状態ポーリング）を終える時間が経ってからに限る。短い初期化予算のせいで、
+// 遅いが正常な解放を運用者への呼び出しに変えてはならない。
 const QUARANTINE_EXIT_CHECK_FLOOR_MS = 15_000;
 const PERSIST_TIMEOUT_MS = 5_000;
 // Bounded retries for the sub-session `parentSessionId` transcript write on the
 // spawn critical path — a transport/timeout hiccup gets a couple more tries
 // before the child is reported as live-only (`parentSessionPersisted:false`).
+// 日本語: 起動のクリティカルパスで行う、サブセッションの `parentSessionId` のトランスクリプト書き込みの上限付きリトライ —
+// トランスポート/タイムアウトの一時的な不調には数回の再試行を与え、それでも駄目なら子をライブ専用
+// （`parentSessionPersisted:false`）として報告する。
 const MAX_PARENT_PERSIST_ATTEMPTS = 3;
 const MCP_RESTART_TIMEOUT_MS = 300_000;
 const WORKSPACE_MEMORY_REMEMBER_TIMEOUT_MS = 300_000;
@@ -2857,6 +2973,11 @@ const DAEMON_RETRY_META_KEY = 'qwen.daemon.retry';
 // flag), so an external `POST /session/:id/prompt` can never smuggle it in to
 // trigger a continuation that skips `continueLastTurn()`'s accept/reject
 // pre-check. Mirrors how `DAEMON_RETRY_META_KEY` is stripped and re-armed.
+// 日本語
+// 信頼済みの継続マーカー。`sendPrompt` はすべての呼び出し元からこれを取り除き、信頼済みの `continueSession` 送出
+// （`isContinue` フラグ）のときだけ付け直す。これにより外部の `POST /session/:id/prompt` がこれを紛れ込ませて、
+// `continueLastTurn()` の受理/拒否の事前チェックを飛ばした継続を起こすことはできない。
+// `DAEMON_RETRY_META_KEY` を取り除いて付け直すのと同じやり方。
 const DAEMON_CONTINUE_META_KEY = 'qwen.daemon.continueLastTurn';
 const DAEMON_CONFIRM_CANCELLATION_META_KEY = 'qwen.daemon.confirmCancellation';
 /**
@@ -2867,10 +2988,18 @@ const DAEMON_CONFIRM_CANCELLATION_META_KEY = 'qwen.daemon.confirmCancellation';
  * (which would false-fire on any GPT-style slow start). The race is a
  * safety net against a wedged ACP channel — there is no HTTP-side
  * disconnect cancellation in v1 (see server.ts route comment).
+ *
+ * 日本語
+ * `qwen/control/session/recap` の最終防衛（backstop）タイムアウト。下層のサイドクエリは
+ * `maxOutputTokens: 300` の 1 回きりの試行なので、健全な呼び出しは 1〜5 秒で終わる。60 秒を上限にして
+ * モデルプロバイダーの一時的な不調を吸収しつつ、10 秒の `initTimeoutMs` 既定値（GPT 系の遅い立ち上がりで
+ * 誤発火する）は引き継がない。この race は固まった ACP チャネルへの安全網 — v1 では HTTP 側の切断による
+ * キャンセルは無い（server.ts のルートのコメント参照）。
  */
 const SESSION_RECAP_TIMEOUT_MS = 60_000;
 // The child answers a row ask within 60 seconds; this backstop is for a
 // wedged channel.
+// 日本語: 子は行（row）の問い合わせに 60 秒以内に答える。この最終防衛は固まったチャネル用。
 const SESSION_MOD_ROW_TIMEOUT_MS = 75_000;
 const SESSION_GENERATION_TIMEOUT_MS = 65_000;
 const SESSION_BTW_STREAM_TIMEOUT_MS = 310_000;
@@ -2887,6 +3016,12 @@ const MAX_SHELL_OUTPUT_FOR_HISTORY = 10_000;
 // Intentionally a fixed const for now; if this ever needs tuning, promote it to
 // a `BridgeOptions` knob the same way `maxPendingPromptsPerSession` (the
 // analogous bound `/prompt` enforces, default 5) is wired.
+// 日本語
+// 未取り出しのターン途中メッセージのセッションごとの上限: 取り出し地点の無いビジーなターン
+// （ツールを使わない長い生成）で、クライアントがメモリ上のキューに無制限にメッセージを積めてはならない。
+// 上限を超えると `enqueueMidTurnMessage` は所有権を取らずに拒否する。
+// 当面は意図的に固定の定数。調整が必要になったら、`maxPendingPromptsPerSession`（`/prompt` が課す同様の上限、
+// 既定 5）と同じように `BridgeOptions` の設定項目へ昇格させる。
 const MAX_MID_TURN_QUEUE_DEPTH = 20;
 const MAX_QUEUED_INLINE_ATTACHMENT_BYTES = 100 * 1024 * 1024;
 
@@ -2909,6 +3044,7 @@ function inlineAttachmentBlockBytes(
 
 const DEFAULT_MAX_SESSIONS = 32;
 // Keep in sync with CLI serve/server.ts and SDK DaemonClient.ts.
+// 日本語: CLI の serve/server.ts と SDK の DaemonClient.ts と値を揃えること。
 const DEFAULT_MAX_PENDING_PROMPTS_PER_SESSION = 5;
 const CHAT_RECORD_UUID_RE =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -2918,11 +3054,18 @@ const CHAT_RECORD_UUID_RE =
  * 1 000 000-frame ring already pins ~500 MB per session — well past
  * any realistic workload. Not a security boundary (the flag is
  * operator-controlled), just typo defense.
+ *
+ * 日本語
+ * `BridgeOptions.eventRingSize` の緩い上限。運用者の打ち間違いでデーモンがメモリ不足（OOM）になる前に検出する。
+ * `BridgeEvent` 1 件あたり約 500 B とすると、1 000 000 フレームのリングはセッションあたり約 500 MB を占有する —
+ * 現実的な負荷を大きく超える。セキュリティ境界ではなく（フラグは運用者が制御する）、単なる打ち間違い対策。
  */
 const MAX_EVENT_RING_SIZE = 1_000_000;
 // Human permissions wait indefinitely by default and still resolve through
 // voter cancellation, session cancellation, and shutdown. Operators can set
 // `BridgeOptions.permissionResponseTimeoutMs` when they need a wall-clock cap.
+// 日本語: 人間による権限判断は既定では無期限に待ち、投票者のキャンセル・セッションのキャンセル・シャットダウンで解決する。
+// 壁時計での上限が必要なら、運用者が `BridgeOptions.permissionResponseTimeoutMs` を設定できる。
 const DEFAULT_PERMISSION_TIMEOUT_MS = 0;
 // Bd1z5: per-session cap on pending permissions in flight. A chatty
 // agent making rapid `requestPermission` calls would otherwise grow
@@ -2932,15 +3075,23 @@ const DEFAULT_PERMISSION_TIMEOUT_MS = 0;
 // resolve as cancelled and emit a stderr warning so operators see
 // the limit being hit. Configurable via
 // `BridgeOptions.maxPendingPermissionsPerSession`.
+// 日本語
+// Bd1z5: セッションごとに同時に保留できる権限要求の上限。頻繁に `requestPermission` を呼ぶエージェントだと
+// `pendingPermissions` が無制限に増えてしまう — 各エントリは UUID + クロージャ + バスイベント。
+// 64 は `DEFAULT_MAX_SUBSCRIBERS` に合わせた値（購読者 1 人あたり保留 1 件が妥当な余裕）。超過した要求は
+// キャンセル扱いで解決され、運用者が上限到達に気付けるよう stderr に警告を出す。
+// `BridgeOptions.maxPendingPermissionsPerSession` で設定可能。
 const DEFAULT_MAX_PENDING_PER_SESSION = 64;
 const DEFAULT_SESSION_REAP_INTERVAL_MS = 60_000;
 const DEFAULT_SESSION_IDLE_TIMEOUT_MS = 30 * 60_000;
 /** Default grace period for the prompt-settled close deferral. 0 = disabled
  * (original behavior). Poll-based CLI callers opt in via BridgeOptions or the
  * `qwen serve --session-prompt-settled-close-grace-ms` flag. */
+// （上の JSDoc の訳）プロンプト決着後のクローズ延期の既定猶予期間。0 = 無効（元の挙動）。ポーリング型の CLI 呼び出し元は
+// BridgeOptions か `qwen serve --session-prompt-settled-close-grace-ms` フラグで有効化する。
 const DEFAULT_SESSION_PROMPT_SETTLED_CLOSE_GRACE_MS = 0;
 
-/** Goal and workflow actions that start work rather than stop or record it. */
+/** Goal and workflow actions that start work rather than stop or record it. （作業を止めたり記録したりするのではなく、作業を開始する Goal/ワークフロー操作。） */
 const GOAL_ACTIONS_STARTING_WORK: ReadonlySet<string> = new Set([
   'create',
   'replace',
@@ -2955,7 +3106,7 @@ const WORKFLOW_ACTIONS_STARTING_WORK: ReadonlySet<string> = new Set([
   'run-script',
 ]);
 
-/** The fresh resource readings of a Bridge's live children, combined. */
+/** The fresh resource readings of a Bridge's live children, combined. （ブリッジの生存中の子プロセスの最新リソース測定値を合算したもの。） */
 interface ChildResourceTotals {
   rssBytes: number;
   cpuPercent: number;
@@ -2969,6 +3120,10 @@ interface ChildResourceTotals {
  * Two children's heap marks as one: each high-water mark keeps its maximum,
  * the way the daemon combines workspaces, and an unknown space seen by either
  * child stays named.
+ *
+ * 日本語
+ * 2 つの子のヒープ計測値を 1 つにまとめる: 各最高水位（high-water mark）は最大値を取り（デーモンがワークスペースを
+ * まとめるのと同じ方法）、どちらかの子が見た未知の領域（space）は名前を残す。
  */
 function maxChildHeap(a: ChildHeapReport, b: ChildHeapReport): ChildHeapReport {
   return {

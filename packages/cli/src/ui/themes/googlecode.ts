@@ -4,8 +4,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: 組み込みテーマ「Google Code」（明るい背景向け）の定義。
+// 旧 Google Code のシンタックスハイライト配色を基にしたテーマ。Gray だけは theme.ts の lightTheme から流用している。
+// theme-manager.ts の ThemeManager コンストラクタで組み込みテーマ一覧（availableThemes）に登録される。
 import { type ColorsTheme, Theme, lightTheme } from './theme.js';
 
+// 【補足】UI の基本配色（ColorsTheme 型。theme.ts で定義）。AccentYellowDim / AccentRedDim は
+// 控えめな警告・エラー表示用で、多くのテーマで共通の値を使っている。
 const googleCodeColors: ColorsTheme = {
   type: 'light',
   Background: 'white',
@@ -26,6 +31,9 @@ const googleCodeColors: ColorsTheme = {
   GradientColors: ['#066', '#606'],
 };
 
+// 【補足】Theme コンストラクタの引数: (表示名, 種類 'dark'|'light', highlight.js クラス名 → CSS スタイル, 基本配色)。
+// セマンティックカラー（第 5 引数）を省略しているため、Theme コンストラクタが基本配色から既定の割り当てを作る。
+// スタイルのうち Ink で使われるのは color だけで、fontStyle などは無視される（theme.ts の _buildColorMap 参照）。
 export const GoogleCode: Theme = new Theme(
   'Google Code',
   'light',

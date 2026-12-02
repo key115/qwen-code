@@ -12,6 +12,14 @@ import {
   clampInlineMediaPart,
 } from './inlineMediaLimit.js';
 
+// 【補足】このファイルの役割: inlineMediaLimit.ts（LLM に送るインライン画像などのメディアサイズ上限）の
+// ユニットテスト。base64 からのバイト数概算、環境変数による上限の上書き、上限超過メディアを
+// テキストのプレースホルダーへ置き換える処理を検証する。
+// 本体の主な呼び出し元: tools/mcp-tool.ts、omni/tool-result-media.ts、
+// services/visionBridge/tool-result-vision-bridge.ts（ツール結果に含まれるメディアのサイズ制御）。
+
+// 【補足】base64 文字列をデコードせずに、長さとパディング（=）からデコード後のバイト数を概算する関数のテスト。
+// 大きなメディアを実際にデコードするとメモリを消費するため、長さだけで判定できることが重要。
 describe('approxBase64Bytes', () => {
   it('estimates decoded byte length from base64 length', () => {
     expect(approxBase64Bytes('QUJD')).toBe(3); // "ABC"
@@ -31,6 +39,9 @@ describe('approxBase64Bytes', () => {
   });
 });
 
+// 【補足】上限値の取得。環境変数 QWEN_CODE_MAX_INLINE_MEDIA_BYTES が正の整数のときだけ採用し、
+// 数値でない・0 以下・小数ならデフォルト（10MB）にフォールバックすることを確認する。
+// process.env はプロセス全体で共有されるため、afterEach で元の値に戻して他テストへの影響を防いでいる。
 describe('getMaxInlineMediaBytes', () => {
   const ENV_KEY = 'QWEN_CODE_MAX_INLINE_MEDIA_BYTES';
   const original = process.env[ENV_KEY];
@@ -70,6 +81,8 @@ describe('getMaxInlineMediaBytes', () => {
   });
 });
 
+// 【補足】Part（Gemini 形式のコンテンツ片）単位でサイズ上限を適用する関数のテスト。
+// 上限内・メディア以外ならそのまま（同一参照）返し、上限超過なら inlineData を外してテキストの説明に置き換える。
 describe('clampInlineMediaPart', () => {
   it('returns the part unchanged when within the limit', () => {
     const part = { inlineData: { mimeType: 'image/png', data: 'QUJD' } };
@@ -93,6 +106,8 @@ describe('clampInlineMediaPart', () => {
 
   it('names the default limit and remedy at the call sites that override neither', () => {
     // Most callers take the default remedy; the tool-result sites override it.
+    // ほとんどの呼び出し元はデフォルトの対処案内を使う。ツール結果を扱う箇所だけがそれを上書きする。
+    // 【補足】ここでは上書きなしで呼んだ場合のプレースホルダー文言（上限の説明と、ユーザーへの対処案内）を検証している。
     const part = {
       inlineData: { mimeType: 'image/png', data: 'A'.repeat(2000) },
     };
@@ -103,6 +118,9 @@ describe('clampInlineMediaPart', () => {
     );
   });
 
+  // 【補足】プロンプトインジェクション対策の確認。悪意ある MIME タイプ（改行や `[SYSTEM:` を含む）が
+  // プレースホルダー文字列にそのまま埋め込まれると、LLM が偽のシステム指示として解釈しうるため、
+  // 改行と角括弧付きの偽指示が除去（サニタイズ）されることを確認する。
   it('sanitizes the mime type in the placeholder to prevent injection', () => {
     const part = {
       inlineData: {

@@ -1,3 +1,13 @@
+// 【補足】このファイルの役割: ワークスペース上の大きな PDF を、ファイル全体をダウンロードせずに
+// 必要なバイト範囲だけ daemon から読み込んで 1 ページずつ <canvas> に描画するプレビュー。
+// PDF.js（pdfjs-dist）の PDFDataRangeTransport（範囲読み込み用のトランスポート）を使い、
+// PDF.js が要求した範囲を workspaceActions.readFileBytes(offset, maxBytes) でチャンク単位に読む。
+// ArtifactPanel.tsx から lazy(() => import('./WorkspacePdfRangePreview')) で遅延読み込みされる
+// （PDF.js は大きいため、必要になるまでバンドルを読み込まない）。
+// 「全体を開く」ボタン（onOpenFull）で通常の全体読み込みプレビューに切り替えられる。
+// 【補足】import の `?url` / `?worker&inline` は Vite（ビルドツール）の拡張構文で、それぞれ
+// 「ファイルの URL を得る」「Web Worker をバンドルにインライン化して生成クラスを得る」という意味。
+
 import { useEffect, useRef, useState } from 'react';
 import {
   getDocument,
@@ -14,8 +24,14 @@ import { Button } from '../ui/button';
 import type { ArtifactWorkspaceActions } from './useArtifactWorkspaceTarget';
 import PdfWorker from './pdf-preview.worker?worker&inline';
 
+// 【補足】1 回の読み込み単位（256 KiB）。PDF.js の rangeChunkSize にも同じ値を渡して要求範囲を揃える。
 const CHUNK_BYTES = 256 * 1024;
 
+// 【補足】props:
+// - workspacePath: 表示する PDF のワークスペース内パス。
+// - workspaceActions: stat（サイズ・更新時刻の取得）と readFileBytes（範囲読み込み）だけを使う。
+// - initialStat: 開いた時点のサイズと更新時刻。読み込み中にファイルが変わったら検出してエラーにする。
+// - onOpenFull: 範囲読み込みをやめて全体を開く。
 export default function WorkspacePdfRangePreview({
   workspacePath,
   workspaceActions,
@@ -34,6 +50,12 @@ export default function WorkspacePdfRangePreview({
   const [readyPage, setReadyPage] = useState(0);
   const [error, setError] = useState<string>();
 
+  // 【補足】PDF 文書の読み込みエフェクト（パスや初期 stat が変わるたびにやり直す）。処理の流れ:
+  // 1. 専用の Web Worker（PdfWorker）を起動し、PDF.js の PDFWorker にポートとして渡す。
+  // 2. PDFDataRangeTransport を作り、PDF.js からの範囲要求（requestDataRange）を readRange() で処理する。
+  // 3. getDocument() で読み込みを開始し、完了したら document state に保存する（描画は別エフェクト）。
+  // 4. クリーンアップ（dispose）で読み込みタスク・Worker を破棄する。disposed フラグで破棄後の
+  //    非同期処理が state を更新しないようにする。
   useEffect(() => {
     let disposed = false;
     let port: Worker | undefined;
@@ -55,12 +77,16 @@ export default function WorkspacePdfRangePreview({
         port?.terminate();
       }
     };
+    // 【補足】エラーを表示して全リソースを破棄する。最初の 1 回だけ有効（以後は disposed で無視）。
     const fail = (reason: unknown) => {
       if (disposed) return;
       setError(extractErrorDetail(reason));
       dispose();
     };
 
+    // 【補足】PDF.js が追加リソース（CMap フォント対応表・画像デコード用 WASM）を取得するときに使う
+    // ファクトリ（getDocument の BinaryDataFactory に渡す）。外部 CMap は取得せずエラーにし、
+    // WASM はバンドル済みの jbig2 / openjpeg だけを許可する。任意の外部 URL へのアクセスを防ぐ意図【推測】。
     class PdfResources {
       async fetch({ kind, filename }: { kind: string; filename: string }) {
         if (kind === 'cMapUrl') {
@@ -85,6 +111,11 @@ export default function WorkspacePdfRangePreview({
 
     const { sizeBytes, modifiedMs } = initialStat;
 
+    // 【補足】[begin, end) のバイト範囲を CHUNK_BYTES ずつ読み、PDF.js に渡す。
+    // - readFileBytes は Base64 で返すため atob() でバイナリ文字列に戻し、1 バイトずつ Uint8Array に詰める。
+    // - 各チャンクでファイルサイズ・オフセット・返却バイト数を検証し、途中でファイルが変わっていたらエラー。
+    // - 最後に stat でサイズと更新時刻を再確認してから onDataRange() で PDF.js に渡す
+    //   （異なる版の断片を混ぜて壊れた描画をしないため）。
     async function readRange(begin: number, end: number) {
       const bytes = new Uint8Array(end - begin);
       for (let offset = begin; offset < end; offset += CHUNK_BYTES) {
@@ -116,11 +147,15 @@ export default function WorkspacePdfRangePreview({
       if (!disposed) range.onDataRange(begin, bytes);
     }
 
+    // 【補足】初期データ無し（null）で範囲トランスポートを作り、範囲要求ハンドラを差し替える。
     const range = new PDFDataRangeTransport(sizeBytes, null);
     range.requestDataRange = (begin, end) => {
       if (!disposed) void readRange(begin, end).catch(fail);
     };
 
+    // 【補足】新しいファイルを開くので表示状態をリセットしてから読み込みを開始する。
+    // Worker の error / messageerror イベントは Worker 自体の失敗を示すので、即座にエラー表示する。
+    // disableAutoFetch / disableStream で、表示に必要な範囲以外を先読みしないよう PDF.js に指示する。
     setDocument(undefined);
     setPage(1);
     setReadyPage(0);
@@ -153,6 +188,10 @@ export default function WorkspacePdfRangePreview({
     return dispose;
   }, [workspacePath, workspaceActions, initialStat, t]);
 
+  // 【補足】ページ描画エフェクト。文書とページ番号が揃ったら、そのページを取得し、
+  // 長辺が最大 1600px（拡大率は最大 2 倍）になるよう倍率を決めて canvas に描画する。
+  // 描画完了後に readyPage を更新し、それまでは「読み込み中」を表示して前後ページボタンを無効にする。
+  // ページ切替やアンマウント時には cancelled を立て、進行中の描画タスクをキャンセルする。
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!document || !canvas) return;
@@ -181,6 +220,8 @@ export default function WorkspacePdfRangePreview({
     };
   }, [document, page]);
 
+  // 【補足】描画: 上部ツールバー（前へ／ページ番号／次へ、全体を開く）と、エラー表示または canvas。
+  // canvas に key={page} を付け、ページごとに新しい要素にしている（前ページの描画を引きずらないため【推測】）。
   return (
     <div className="flex h-full min-h-0 flex-col">
       <div className="flex flex-wrap items-center justify-between gap-1 border-b border-border p-1">

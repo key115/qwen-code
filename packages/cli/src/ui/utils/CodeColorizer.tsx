@@ -49,6 +49,18 @@ const CJK_RE = /[\u4E00-\u9FFF\u3400-\u4DBF]/g; // CJK Unified + Extension A
  * 2. High CJK ratio (>30%) → Chinese text block that confuses auto-detection
  *
  * Returns `true` if the line should skip `highlightAuto` and render as plain text.
+ *
+ * 日本語
+ * 経験則（ヒューリスティック）: 実際のコードではなさそうで、`lowlight.highlightAuto()` を混乱させる
+ * 行を検出する。言語指定のないコードブロック内の罫線文字（ASCII アートの年表や図など）は、
+ * 想定外の言語文法を発動させ、レンダラーをクラッシュさせる異常な HAST ツリーを生むことがある。
+ *
+ * 検出方針:
+ * 1. 構造的な罫線文字（│ ├ └ ┌ など）を含む → ほぼ確実に図
+ * 2. CJK 文字の比率が高い（30% 超）→ 自動判定を混乱させる中国語テキストのブロック
+ *
+ * その行で `highlightAuto` を使わずプレーンテキストとして描画すべきなら `true` を返す。
+ * 【補足】このファイル内の highlightAndRenderLine() から、言語指定が無い場合にだけ使われる。
  */
 export function looksLikeDiagramOrArt(line: string): boolean {
   const trimmed = line.trim();
@@ -56,11 +68,16 @@ export function looksLikeDiagramOrArt(line: string): boolean {
 
   // Strategy 1: Structural box-drawing characters are a strong signal.
   // These characters (│ ├ └ ┌ ┐ ┘ ┬ ┴ ┼) almost never appear in real code.
+  //
+  // 日本語
+  // 方針 1: 構造的な罫線文字は強い手がかり。これらの文字は実際のコードにはほとんど現れない。
   if (STRUCTURAL_BOX_RE.test(trimmed)) {
     return true;
   }
 
   // Strategy 2: High CJK ratio indicates a Chinese text block.
+  // 方針 2: CJK 文字の比率が高ければ中国語テキストのブロックとみなす。
+  // 【補足】分母は空白を除いた文字数。`|| []` は一致なしで match() が null を返す場合への備え。
   const cjkMatches = trimmed.match(CJK_RE) || [];
   const totalChars = trimmed.replace(/\s/g, '').length;
   if (totalChars > 0 && cjkMatches.length / totalChars > 0.3) {
@@ -79,7 +96,23 @@ export function looksLikeDiagramOrArt(line: string): boolean {
 // is already resolved by the time any colorize call lands. The fallback
 // below still handles the brief window before resolution and any
 // permanent-failure path (latched inside lowlightLoader).
+//
+// 日本語
+// lowlight は重い（バンドル後約 1.5 MB、V8 での構文解析に約 36〜60 ms）。そのため `./lowlightLoader.js`
+// から動的 import で遅延読み込みし、実際に構文強調が必要になったときにだけ解析される別の
+// esbuild チャンクに置いている。ink の追記専用 <Static> 領域にコードブロックがプレーンテキストのまま
+// 確定し、セッション中ずっと残るのを避けるため、AppContainer はマウント時の effect で
+// `loadLowlight()` を起動する。通常は、色付け処理が呼ばれる頃には import が完了している。
+// 下のフォールバック処理は、完了前の短い時間帯と、恒久的な失敗（lowlightLoader 内で状態を固定）の
+// 場合に対応する。
+// 【補足】<Static> は一度描画した内容を再描画しない Ink の領域なので、そこに入った後で lowlight が
+// 読み込まれても色は付かない。だから起動直後に先回りして読み込む。
 
+// 【補足】HAST ノード 1 つを React ノードに変換する再帰関数。
+// - text ノード: 継承した色（なければテーマ既定色）で <Text> を返す。
+// - element ノード: className（例: 'hljs-keyword'）からテーマの色を探し、子へ渡すだけ。
+// - root ノード: 子を順に描画する。子が無ければ null（呼び出し側が生テキストに切り替える）。
+// 引数 node の型はユニオン型で、`node.type` の比較によって TypeScript が各分岐で型を絞り込む。
 function renderHastNode(
   node: Root | Element | HastText | RootContent,
   theme: Theme,
@@ -107,6 +140,7 @@ function renderHastNode(
     //
     // 日本語
     // この要素のクラスに対して明示された色を探す。
+    // 【補足】クラスは末尾から探し、最初に色が見つかったものを採用する（後ろのクラスほど優先）。
     for (let i = nodeClasses.length - 1; i >= 0; i--) {
       const color = theme.getInkColor(nodeClasses[i]);
       if (color) {
@@ -117,10 +151,17 @@ function renderHastNode(
 
     // Determine the color to pass down: Use this element's specific color
     // if found; otherwise, continue passing down the already inherited color.
+    //
+    // 日本語
+    // 子に渡す色を決める。この要素固有の色が見つかればそれを使い、無ければ既に受け継いだ色をそのまま渡す。
     const colorToPassDown = elementColor || inheritedColor;
 
     // Recursively render children, passing the determined color down
     // Ensure child type matches expected HAST structure (ElementContent is common)
+    //
+    // 日本語
+    // 決めた色を渡しながら子を再帰的に描画する。
+    // 子の型が想定どおりの HAST 構造（一般的には ElementContent）に合うようにする。
     const children = node.children?.map(
       (child: ElementContent, index: number) => (
         <React.Fragment key={index}>
@@ -131,6 +172,12 @@ function renderHastNode(
 
     // Element nodes now only group children; color is applied by Text nodes.
     // Use a React Fragment to avoid adding unnecessary elements.
+    //
+    // 日本語
+    // 要素ノードは子をまとめるだけになり、色は Text ノード側で付ける。
+    // 不要な要素を増やさないよう React Fragment を使う。
+    // 【補足】Ink では <Text> の中に <Box> を入れられないなどの制約があるため、ラッパー要素を作らない
+    // ほうが安全【推測】。
     return <React.Fragment>{children}</React.Fragment>;
   }
 
@@ -149,6 +196,10 @@ function renderHastNode(
 
     // Pass down the initial inheritedColor (likely undefined from the top call)
     // Ensure child type matches expected HAST structure (RootContent is common)
+    //
+    // 日本語
+    // 最初に受け継いだ inheritedColor（最上位の呼び出しからなら通常 undefined）を子に渡す。
+    // 子の型が想定どおりの HAST 構造（一般的には RootContent）に合うようにする。
     return node.children?.map((child: RootContent, index: number) => (
       <React.Fragment key={index}>
         {renderHastNode(child, theme, inheritedColor)}
@@ -172,6 +223,16 @@ function renderHastNode(
  * matters in the failure case: when the load is permanently broken, the
  * loader rejects synchronously and a per-line trigger would emit hundreds
  * of duplicate debug-log entries per code block.
+ *
+ * 日本語
+ * lowlight のインスタンスがまだ用意できておらず、ローダーの失敗後クールダウン中でもなければ、
+ * 遅延読み込み `loadLowlight()` を 1 回起動する。現在のインスタンスを返す（読み込み中やクールダウン中は
+ * まだ `null` のことがある）。この処理をここに集約することで、呼び出し側は読み込み開始を頻繁に
+ * 通る経路（ホットパス）から外せる。`colorizeCode` は描画する行ごとではなくブロックごとに 1 回だけ
+ * 起動する。これは失敗時に重要で、読み込みが恒久的に壊れているとローダーは同期的に reject するため、
+ * 行ごとに起動するとコードブロック 1 つにつき数百件の重複したデバッグログが出てしまう。
+ * 【補足】`void promise.catch(...)` は「結果を待たない（fire-and-forget）」ことを明示する書き方。
+ * catch を付けないと未処理の Promise 拒否（unhandled rejection）になる。
  */
 function ensureLowlightLoading(): Lowlight | null {
   const ll = getLowlightInstance();
@@ -184,6 +245,11 @@ function ensureLowlightLoading(): Lowlight | null {
   return null;
 }
 
+// 【補足】1 行を構文強調して React ノードを返す。強調できない場合はいずれも元の文字列 line を返す
+// （文字列も有効な React ノード）。言語指定が無いか lowlight 未登録の言語なら highlightAuto()
+// で自動判定し、登録済みなら highlight(language, line) を使う。
+// 【補足】行単位で強調するため、複数行にまたがる構文（ブロックコメントや複数行文字列など）は
+// 正しく色付けされないことがある【推測】。
 function highlightAndRenderLine(
   line: string,
   language: string | null,
@@ -193,6 +259,10 @@ function highlightAndRenderLine(
   // Until lowlight resolves (or after a permanent failure), fall back to a
   // plain-text rendering of the line. The next React render of the
   // surrounding subtree will pick up the highlighted version on success.
+  //
+  // 日本語
+  // lowlight の読み込みが完了するまで（または恒久的に失敗した後）は、行をプレーンテキストで描画する。
+  // 読み込みに成功すれば、周囲のサブツリーが次に React で再描画されたときに強調版が使われる。
   if (!lowlight) {
     return line;
   }
@@ -201,6 +271,11 @@ function highlightAndRenderLine(
   // look like diagrams or ASCII art. Box-drawing + CJK + arrow characters
   // can confuse lowlight's auto-detection, producing anomalous HAST trees
   // that crash the renderer during React commit phase (Yoga layout).
+  //
+  // 日本語
+  // 言語が未指定（null）の場合、図や ASCII アートに見える行では highlightAuto を使わない。
+  // 罫線・CJK・矢印の文字は lowlight の自動判定を混乱させ、異常な HAST ツリーを生み、
+  // React のコミットフェーズ（Yoga レイアウト計算中）にレンダラーをクラッシュさせることがある。
   if (!language && looksLikeDiagramOrArt(line)) {
     return line;
   }
@@ -219,6 +294,9 @@ function highlightAndRenderLine(
   }
 }
 
+// 【補足】1 行だけを色付けする公開関数。行番号や高さ制限の枠は付けない。
+// packages/cli/src/ui/components/messages/DiffRenderer.tsx が差分の各行に使う。
+// theme 省略時は現在有効なテーマを使う。
 export function colorizeLine(
   line: string,
   language: string | null,
@@ -248,6 +326,24 @@ export function colorizeLine(
  *     code block that was split across streaming commits (see splitFencedMarkdown)
  *     continue its gutter numbering instead of restarting at 1.
  * @returns A React.ReactNode containing Ink <Text> elements for the highlighted code.
+ *
+ * 日本語
+ * 選択したテーマを使い、Ink アプリケーション向けに構文強調したコードを描画する。
+ * （各タグの訳）
+ * - code: 強調するコード文字列。
+ * - language: 言語識別子（例: 'javascript'、'css'、'html'）。
+ * - availableHeight: 描画する行数の上限（任意）。超えた分は古い行（上側）が切り取られる。
+ * - maxWidth: 描画幅の上限（任意）。
+ * - options: 表示の上書き設定。
+ *   - `theme` — 使用するテーマ（既定は現在有効なテーマ）
+ *   - `settings` — 読み込み済み設定（showLineNumbers の判定に使う）
+ *   - `tabWidth` — タブ 1 つあたりの空白数。既定は 4
+ *   - `startLineNumber` — 先頭行に表示する番号。既定は 1。ストリーミング中の確定処理
+ *     （splitFencedMarkdown 参照）で分割されたコードブロックが、1 からやり直さずに行番号を
+ *     続けられるようにする。
+ * - 戻り値: 強調されたコードの Ink <Text> 要素を含む React.ReactNode。
+ * 【補足】【注意: 実装との差異】この JSDoc は内容的には下の colorizeCode() 関数の説明だが、
+ * 直後にある ColorizeCodeOptions インターフェースに付いている（エディタのホバー表示もそちらに出る）。
  */
 export interface ColorizeCodeOptions {
   theme?: Theme;

@@ -1644,7 +1644,9 @@ export function createDaemonWorkspaceService(
      * 4. 既存内容で動作を決める: 内容あり → force なら上書き、無ければ競合エラー /
      *    空白のみ → 何もしない（noop）/ 存在しない → 新規作成
      * 5. 新規作成は 'wx'（排他的作成）、上書きは O_NOFOLLOW でオープンし、オープン後に親を再検証
-     *    （TOCTOU 対策）。最後に 'workspace_initialized' イベントを発行する【推測】。
+     *    （TOCTOU 対策）。最後に 'workspace_initialized' イベントを発行する。
+     * 【補足】作成時は空ファイルを書き、上書き時は内容を 0 バイトに切り詰めるだけで、
+     * テンプレート本文はここでは書かない（本文の生成は別処理の担当と思われる【推測】）。
      */
     async initWorkspace(
       ctx: WorkspaceRequestContext,
@@ -1688,6 +1690,8 @@ export function createDaemonWorkspaceService(
       }
 
       // Symlink check on the target itself.
+      // 対象ファイル自体のシンボリックリンクチェック。
+      // 【補足】lstat はリンクを辿らずにリンク自体の情報を返す（stat はリンク先を返す）。
       try {
         const lst = await fs.lstat(target);
         if (lst.isSymbolicLink()) {
@@ -1713,9 +1717,11 @@ export function createDaemonWorkspaceService(
         const code = (err as { code?: unknown } | null | undefined)?.code;
         if (code !== 'ENOENT') throw err;
         // ENOENT — target doesn't exist; fresh create is fine.
+        // ENOENT — 対象が存在しないので、新規作成してよい。
       }
 
       // Determine action based on existing file state.
+      // 既存ファイルの状態から動作を決める。
       let action: 'created' | 'overwrote' | 'noop' = 'created';
       try {
         const existing = await fs.readFile(target, 'utf8');
@@ -1727,6 +1733,7 @@ export function createDaemonWorkspaceService(
           action = 'overwrote';
         } else {
           // Whitespace-only file: treat as noop.
+          // 空白だけのファイル: 何もしない（noop）として扱う。
           action = 'noop';
         }
       } catch (err) {
@@ -1734,11 +1741,16 @@ export function createDaemonWorkspaceService(
         const code = (err as { code?: unknown } | null | undefined)?.code;
         if (code !== 'ENOENT') throw err;
         // ENOENT — fall through to create.
+        // ENOENT — そのまま新規作成へ進む。
       }
 
       // Write the file.
+      // ファイルを書き込む。
       if (action === 'created') {
         // Atomic exclusive create to close TOCTOU window.
+        // TOCTOU の隙を塞ぐため、原子的な排他作成を行う。
+        // 【補足】'wx' フラグは「存在しなければ作成、存在すれば EEXIST で失敗」を OS レベルで一度に行う。
+        // `import('node:fs/promises').FileHandle` は型だけを動的 import 構文で参照する書き方。
         let fh: import('node:fs/promises').FileHandle;
         try {
           assertActiveGeneration();
@@ -1761,6 +1773,8 @@ export function createDaemonWorkspaceService(
           // Post-open parent re-verification narrows the parent-symlink
           // TOCTOU window between `canonicalizeExistingAncestor` and
           // `fs.open`. Must verify before writing content.
+          // オープン後の親ディレクトリ再検証で、`canonicalizeExistingAncestor` と `fs.open` の間の
+          // 親シンボリックリンクに関する TOCTOU の隙を狭める。内容を書き込む前に検証しなければならない。
           await verifyParentPostOpen(target, wsCanonical, fh);
           assertActiveGeneration();
           await fh.writeFile('', 'utf8');
@@ -1770,6 +1784,10 @@ export function createDaemonWorkspaceService(
       } else if (action === 'overwrote') {
         // Use O_WRONLY | O_NOFOLLOW to avoid following symlinks that
         // may have been swapped in between our lstat check and this open.
+        // lstat チェックとこのオープンの間にすり替えられたかもしれないシンボリックリンクを辿らないよう、
+        // O_WRONLY | O_NOFOLLOW を使う。
+        // 【補足】O_NOFOLLOW が無いプラットフォーム（Windows など）では `?? 0` でフラグなしになる。
+        // 'w' フラグを使わないのは、オープン時点で切り詰めず、検証後に切り詰めるため。
         let overwriteFh: import('node:fs/promises').FileHandle;
         try {
           assertActiveGeneration();
@@ -1802,8 +1820,10 @@ export function createDaemonWorkspaceService(
         }
         try {
           // Post-open parent re-verification (same as create path).
+          // オープン後の親ディレクトリ再検証（新規作成の経路と同じ）。
           await verifyParentPostOpen(target, wsCanonical, overwriteFh);
           // Truncate AFTER verify, using the fd we already hold.
+          // 検証の後で、既に保持している fd を使って切り詰める。
           assertActiveGeneration();
           await overwriteFh.truncate(0);
         } finally {
@@ -1811,6 +1831,7 @@ export function createDaemonWorkspaceService(
         }
       }
       // action === 'noop' — no write needed.
+      // action === 'noop' — 書き込み不要。
 
       assertActiveGeneration();
       publishWorkspaceEvent({
@@ -1822,6 +1843,14 @@ export function createDaemonWorkspaceService(
       return { path: target, action };
     },
 
+    /**
+     * 【補足】MCP サーバーを ACP 子プロセス経由で再起動する（期限 MCP_RESTART_SERVER_DEADLINE_MS）。
+     * - 失敗時は JSON-RPC エラーの data.errorKind を見て、ドメインエラー
+     *   （McpServerNotFoundError / McpServerRestartFailedError）に変換する。
+     * - 成功時は結果の形（types.ts の RestartMcpServerResult）に応じて
+     *   'mcp_server_restarted' / 'mcp_server_restart_refused' イベントを発行する。
+     *   プール（同名サーバーの複数エントリ）の場合はエントリごとに発行し、不正なエントリはログを出して飛ばす。
+     */
     async restartMcpServer(
       ctx: WorkspaceRequestContext,
       serverName: string,
@@ -1861,6 +1890,7 @@ export function createDaemonWorkspaceService(
 
       assertActiveGeneration();
       // Pool-mode: fan out per-entry events.
+      // プールモード: エントリごとのイベントに展開して発行する。
       if ('entries' in result) {
         const entries = Array.isArray(result.entries) ? result.entries : [];
         if (!Array.isArray(result.entries)) {
@@ -1928,6 +1958,14 @@ export function createDaemonWorkspaceService(
       return result;
     },
 
+    /**
+     * 【補足】設定全体の再読み込み。手順:
+     * 1. デーモン側の環境変数（.env / settings.env）を再読み込みする（失敗してもログのみ）。
+     * 2. ACP 子プロセスに workspaceReload（タイムアウト 30 秒）を送り、子側の設定・セッションを更新させる。
+     *    部分適用エラーなら得られた結果を採用し、子プロセスが居なければ 'ACP child not running'。
+     * 3. 'settings_reloaded' イベントを発行し、同じ内容を ReloadResponse として返す。
+     * 子プロセス側の失敗は例外にせず childError に入れて返す。
+     */
     async reload(ctx: WorkspaceRequestContext) {
       assertActiveGeneration();
       let runtimeEnvironmentApplied: boolean | undefined;
@@ -2022,6 +2060,13 @@ export function createDaemonWorkspaceService(
       };
     },
 
+    /**
+     * 【補足】モデルプロバイダー設定だけを再読み込みする。
+     * - subscriptionSignedOut（サブスクリプションのサインアウト）時は、まず子プロセスを起動しておき、
+     *   親（デーモン）側の環境同期は行わない。
+     * - それ以外は親側の起動用環境を同期する（専用関数が無ければ reloadDaemonEnv で代用）。
+     * - 次に子プロセスへ workspaceModelProvidersReload を送る。どこかで失敗すれば failed=true。
+     */
     async reloadModelProviders(_ctx: WorkspaceRequestContext, options) {
       assertActiveGeneration();
       if (options?.subscriptionSignedOut) {
@@ -2062,6 +2107,8 @@ export function createDaemonWorkspaceService(
           { timeoutMs: 30_000 },
         );
         if ((child.configsFailed ?? 0) > 0) failed = true;
+        // 【補足】戻り値 status: 'applied'（反映済み）/ 'deferred'（子プロセス不在で次回起動時に反映）/
+        // 'failed'（どこかで失敗）。
         if (options?.subscriptionSignedOut) {
           assertActiveGeneration();
         }
@@ -2083,6 +2130,9 @@ export function createDaemonWorkspaceService(
       invalidateWorkspaceSkillsInventory();
     },
 
+    // 【補足】子プロセスに workspaceSkillsRefresh（reason: 'all' = 設定とスキル内容の両方）を送り、
+    // 指定セッション（省略時は全セッション）のスキルを再読み込みさせる。成否にかかわらず
+    // finally でデーモン側のスキル状態キャッシュを無効化する。
     async refreshWorkspaceSkills(_ctx, sessionIds) {
       assertActiveGeneration();
       try {
@@ -2102,6 +2152,8 @@ export function createDaemonWorkspaceService(
       }
     },
 
+    // 【補足】ブリッジに注入された一斉再読み込み関数に委譲する。SessionNotFoundError 以外の失敗は
+    // 例外にせず { refreshed: 0, failed: 1 } を返す（未配線の場合も同様）。
     async refreshExtensionsForAllSessions(sessionIds) {
       assertActiveGeneration();
       try {

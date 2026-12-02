@@ -4,6 +4,19 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: セッションごとの「成果物（artifact）」一覧を管理するストア
+// SessionArtifactStore と、その入力検証・正規化・マージ・永続化の補助関数群。
+// 成果物とは、ツール（write_file / edit / record_artifact 等）・フック・クライアントが報告した
+// ワークスペース内ファイル、外部 URL、管理領域のファイル、公開済み HTML プレビュー等のこと。
+// - 1 セッションにつき 1 つのストアが session-control-plane.ts でセッション作成時に生成され
+//   （entry.artifacts）、bridgeClient.ts（ツール結果からの自動記録）や
+//   session-control-plane.ts の list/upsert/remove 系メソッドから使われる。
+// - 永続化は SessionArtifactPersistence 経由で ACP の拡張メソッド（sessionArtifactsPersist）として
+//   子プロセスへ送られ、セッション記録に「イベント（差分）」と「スナップショット（全体）」として残る。
+//   セッションの load/resume 時には restore() でスナップショットから復元される。
+// - packages/cli/src/serve/server/session-artifact-library.ts はライブセッションが無い状態で
+//   readPersistedLibrary() を使い、永続化済みの一覧を読み出す。
+// 全ての公開操作は enqueue() で直列化され、同時に呼ばれても状態が競合しないようになっている。
 import { createHash } from 'node:crypto';
 import { promises as fs, type BigIntStats, type Stats } from 'node:fs';
 import type { FileHandle } from 'node:fs/promises';
@@ -47,6 +60,15 @@ import {
 } from '@qwen-code/qwen-code-core/noFollowOpen';
 import { writeStderrLine } from './internal/stderrLine.js';
 
+// 【補足】以下は文字列リテラルのユニオン型（Java の enum に相当）。
+// - Kind: 成果物の種類（UI での表示・プレビュー方法を決める）
+// - Storage: 実体の置き場所。workspace＝ワークスペース内ファイル、external_url＝外部 URL、
+//   managed＝デーモン管理領域、published＝信頼された発行元が公開した HTML 等
+// - Source: 誰が報告したか（tool / hook / client）
+// - Status: ワークスペースファイルの現在状態（available＝存在、missing＝消えた、changed＝内容が変わった）
+// - Retention: 保持方針。core の SessionArtifactRetention から 'pinned' を除いたもの
+//   （`Exclude<T, U>` は T から U を取り除く型演算。このランタイムは pinned をサポートしない）。
+//   ephemeral＝ライブのみ（永続化しない）、restorable＝永続化して復元対象にする
 export type DaemonSessionArtifactKind =
   | 'file'
   | 'link'
@@ -73,6 +95,14 @@ export type DaemonSessionArtifactRetention = Exclude<
   'pinned'
 >;
 
+// 【補足】定数群の意味:
+// - SOURCE_RESERVATIONS: 上限超過時の追い出し（eviction）で、作成元ごとに最低限確保する件数【推測】
+// - WORKSPACE_STATUS_REFRESH_TTL_MS / BATCH_SIZE: ワークスペースファイルの状態確認（stat/hash）を
+//   5 秒以内なら再実行しない／20 件ずつ並列で行う
+// - SNAPSHOT_AFTER_DURABLE_EVENTS: 永続イベントが 50 件たまったらスナップショットを取る
+//   （失敗が続くと MAX_SNAPSHOT_BACKOFF_MULTIPLIER 倍まで間隔を延ばす）
+// - MAX_TOMBSTONED_IDS / MAX_STICKY_EPHEMERAL_IDS: 削除済み（tombstone）・ephemeral 固定 ID の記憶上限
+// - MAX_WORKSPACE_HASH_BYTES: 内容ハッシュを計算するファイルの最大サイズ（100MiB）
 const SOURCE_RESERVATIONS: Record<DaemonSessionArtifactSource, number> = {
   tool: 100,
   client: 50,
@@ -86,17 +116,23 @@ const MAX_TOMBSTONED_IDS = 500;
 const MAX_STICKY_EPHEMERAL_IDS = 500;
 const MAX_WORKSPACE_HASH_BYTES = 100 * 1024 * 1024;
 // Built-in file-write tools whose results auto-record workspace artifacts.
+// 組み込みのファイル書き込みツールのうち、その結果からワークスペース成果物を自動記録するもの。
 const WORKSPACE_AUTO_RECORD_TOOL_NAMES: ReadonlySet<string> = new Set([
   'write_file',
   'edit',
   'notebook_edit',
 ]);
+// 【補足】URL などに含まれる秘密情報らしき値（Bearer トークン、sk- で始まる API キー、
+// GitHub トークン、40 桁以上の 16 進、48 文字以上の Base64 風文字列）を検出する正規表現。
+// 秘密を含む URL を成果物として記録・永続化しないために使う（isSecretLikeUrlValue）。
 const SECRET_TOKEN_VALUE_PATTERN =
   /(?:^|\s)(?:bearer\s+\S{8,}|sk-[A-Za-z0-9_-]{12,}|(?:gh[pousr]|github_pat)_[A-Za-z0-9_/-]{12,}|[a-f0-9]{40,}|[A-Za-z0-9+/]{48,}={0,2})(?:$|\s)/i;
 const RESTORE_FAILED_WARNING_PREFIX = 'artifact snapshot restore failed';
 const RESTORE_PARTIAL_FAILED_WARNING_PREFIX =
   'artifact snapshot restore partially failed';
 
+// 【補足】restore() が返す警告のうち「復元失敗／部分失敗」を表すものかを判定する。
+// 呼び出し側（session-control-plane.ts 等）が、復元失敗を通常の警告と区別するために使う【推測】。
 export function isArtifactRestoreFailureWarning(warning: string): boolean {
   return (
     warning.startsWith(RESTORE_FAILED_WARNING_PREFIX) ||
@@ -104,6 +140,9 @@ export function isArtifactRestoreFailureWarning(warning: string): boolean {
   );
 }
 
+// 【補足】ツール結果などが報告する成果物の最小形。workspacePath / managedId / url のいずれか 1 つが
+// 実体の場所（ロケーター）になる（validateLocator で検証）。metadata は任意のキー/値で、
+// 値はスカラー（文字列・数値・真偽値・null）のみ。
 export interface ToolArtifactLike {
   kind?: DaemonSessionArtifactKind;
   storage?: DaemonSessionArtifactStorage;
@@ -117,6 +156,8 @@ export interface ToolArtifactLike {
   metadata?: Record<string, string | number | boolean | null>;
 }
 
+// 【補足】ストアへの入力（upsertMany の引数）。ToolArtifactLike に作成元・保持方針・
+// 所有クライアント・元になったツール呼び出し等の付帯情報を加えたもの。
 export interface SessionArtifactInput extends ToolArtifactLike {
   source?: DaemonSessionArtifactSource;
   retention?: DaemonSessionArtifactRetention;
@@ -128,14 +169,23 @@ export interface SessionArtifactInput extends ToolArtifactLike {
   /**
    * Refresh an existing workspace artifact at `workspacePath`; never create
    * one. Dropped when `workspacePath` is absent.
+   *
+   * 日本語
+   * `workspacePath` にある既存のワークスペース成果物を更新するだけで、新規作成は決してしない。
+   * `workspacePath` が無い場合はこの入力自体が捨てられる。
    */
   updateOnly?: boolean;
 }
 
+// 【補足】復元時の入力型。永続化済みデータには 'pinned' が残っている可能性があるので、
+// retention を core 側の広い型に差し替えている（`Omit<T, K>` は T から K を除いた型、`&` は交差型）。
 type RestoreSessionArtifactInput = Omit<SessionArtifactInput, 'retention'> & {
   retention?: SessionArtifactRetention;
 };
 
+// 【補足】クライアント（HTTP API / Web UI）に返す公開用の成果物表現。
+// id は sessionId と識別キー（workspace:/managed:/url:）から決定的に作られる（stableSessionArtifactId）。
+// restoreState / persistenceWarning / persistedAt は永続化・復元の状態を UI に伝えるための情報。
 export interface DaemonSessionArtifact {
   id: string;
   kind: DaemonSessionArtifactKind;
@@ -163,11 +213,15 @@ export interface DaemonSessionArtifact {
   clientId?: string;
 }
 
+// 【補足】削除理由: eviction＝上限超過による追い出し、explicit＝明示的な削除や置き換え、
+// unpin_to_ephemeral＝永続（restorable）から ephemeral へ降格したため永続側から取り除く。
 export type SessionArtifactRemovalReason =
   | 'eviction'
   | 'explicit'
   | 'unpin_to_ephemeral';
 
+// 【補足】1 件の変更。durableTombstoneRequired が true の削除は、永続記録にも
+// 「削除済み（tombstone）」を書かないと、次回復元時に復活してしまうことを表す。
 export interface SessionArtifactChange {
   action: 'created' | 'updated' | 'removed';
   artifactId: string;
@@ -176,10 +230,12 @@ export interface SessionArtifactChange {
   durableTombstoneRequired?: boolean;
 }
 
+// 【補足】内部専用の変更型。削除された成果物の所有クライアント ID を tombstone 記録用に保持する。
 type InternalSessionArtifactChange = SessionArtifactChange & {
   removedClientId?: string;
 };
 
+// 【補足】list() / readPersistedLibrary() の戻り値（API 応答のエンベロープ）。v はスキーマ版数。
 export interface SessionArtifactsEnvelope {
   v: 1;
   sessionId: string;
@@ -200,6 +256,8 @@ export interface SessionArtifactMutationResult {
   warningDetails?: SessionArtifactWarningDetail[];
 }
 
+// 【補足】警告の構造化版。durability は変更が永続化されたか（durable）、ライブのみ（live_only）、
+// 利用不可（unavailable）かを示し、retryable はクライアントが再試行してよいかを示す。
 export interface SessionArtifactWarningDetail {
   code: string;
   operation: 'upsert' | 'remove' | 'restore';
@@ -209,16 +267,22 @@ export interface SessionArtifactWarningDetail {
   message: string;
 }
 
+// 【補足】restore() のオプション。
+// - preserveLiveEphemeral: 復元時に、現在ライブにある ephemeral 成果物を残す（rewind 等で使用【推測】）
+// - workspaceAccess 'metadata-only': ワークスペースのファイルに触れず、記録済みの状態だけで復元する
 export interface SessionArtifactRestoreOptions {
   preserveLiveEphemeral?: boolean;
   workspaceAccess?: 'metadata-only';
 }
 
+// 【補足】永続化の抽象。実装は session-control-plane.ts の createSessionArtifactPersistence() で、
+// ACP 拡張メソッドを通じて子プロセスにイベント／スナップショットの記録を依頼する。
 export interface SessionArtifactPersistence {
   recordEvent(payload: SessionArtifactEventRecordPayload): Promise<void>;
   recordSnapshot(payload: SessionArtifactSnapshotRecordPayload): Promise<void>;
 }
 
+// 【補足】入力検証エラー（HTTP 400 相当）。field は問題のあった入力フィールド名。
 export class SessionArtifactValidationError extends Error {
   readonly code = 'VALIDATION_FAILED';
 
@@ -231,6 +295,7 @@ export class SessionArtifactValidationError extends Error {
   }
 }
 
+// 【補足】別クライアントが所有する成果物を変更・削除しようとしたときのエラー（HTTP 403 相当）。
 export class SessionArtifactAuthorizationError extends Error {
   readonly code = 'SESSION_ARTIFACT_FORBIDDEN';
 
@@ -245,6 +310,8 @@ export class SessionArtifactAuthorizationError extends Error {
   }
 }
 
+// 【補足】ストアのコンストラクタ引数。runtimeBaseDir は HTML プレビュー等のスナップショット実体の
+// 保存先ルート、maxArtifacts は 1 セッションあたりの成果物上限（既定 200）。
 interface SessionArtifactStoreOptions {
   sessionId: string;
   workspaceCwd: string;
@@ -255,12 +322,23 @@ interface SessionArtifactStoreOptions {
    * Configured `worktree.root` (or lazy resolver) for the owning workspace so
    * dot-prefixed custom roots (such as `.worktrees/<slug>/...`) do not trip
    * the skipped-directory gate during directory artifact expansion.
+   *
+   * 日本語
+   * 所有ワークスペースで設定された `worktree.root`（または遅延評価の解決関数）。これにより、
+   * ドットで始まるカスタムルート（`.worktrees/<slug>/...` など）が、ディレクトリ成果物の展開時に
+   * 「スキップ対象ディレクトリ」の判定に引っかからないようにする。
    */
   worktreeRoot?:
     | string
     | (() => string | undefined | Promise<string | undefined>);
 }
 
+// 【補足】normalizeInput() で検証・正規化済みの成果物。
+// - identityKey: 同一性判定キー（workspace:<path> / managed:<id> / url:<url>）
+// - receivedSeq: 受信順序（同一バッチ内での後勝ち判定に使う）
+// - retentionExplicit / retentionSource: 保持方針が明示指定されたか、誰が指定したか
+// - trustedPublisher: 信頼された発行元からの入力か（published ストレージを許可するか）
+// - lastStatAt: 最後にワークスペース状態を確認した時刻（TTL 判定用）
 interface NormalizedArtifact extends DaemonSessionArtifact {
   identityKey: string;
   receivedSeq: number;
@@ -270,6 +348,8 @@ interface NormalizedArtifact extends DaemonSessionArtifact {
   lastStatAt?: number;
 }
 
+// 【補足】ストア内部に保持する形。insertSeq は一覧表示順、lastObserved* は前回観測した
+// ファイルの内容ハッシュ・サイズ・更新時刻（変更検知 changed の判定に使う）。
 interface StoredArtifact extends NormalizedArtifact {
   insertSeq: number;
   durableTombstoneRequired?: boolean;
@@ -280,12 +360,20 @@ interface StoredArtifact extends NormalizedArtifact {
   lastObservedMtimeMs?: number;
 }
 
+// 【補足】復元時に「記録時点のファイル状態」として渡す期待値。現在のファイルと比較して changed を判定する。
 interface WorkspaceStatusExpected {
   sizeBytes?: number;
   mtimeMs?: string | number | boolean | null;
   sha256?: string | number | boolean | null;
 }
 
+// 【補足】セッション単位の成果物ストア本体。主な状態:
+// - artifacts: ID → 成果物（ライブの一覧）
+// - tombstonedIds / tombstonedClientIds: 削除済み ID（ツール結果の再送などで復活させないため）
+// - stickyEphemeralIds: ユーザーが ephemeral に降格した ID（以後の入力で restorable に戻さない）
+// - markerArtifacts: tombstone / sticky の ID に対応する最後の成果物情報（スナップショットに含める）
+// - persistenceSeq: 永続イベント・スナップショットの通し番号
+// - operationQueue: 操作を直列化する Promise チェーン（enqueue() 参照）
 export class SessionArtifactStore {
   private readonly sessionId: string;
   private readonly workspaceCwd: string;
@@ -311,6 +399,8 @@ export class SessionArtifactStore {
     PersistedSessionArtifact
   >();
   // Failed removals or partial restores can leave ownership without a live record.
+  // 削除の失敗や部分的な復元により、ライブの記録が無いのにスナップショットの所有権だけが残ることがある。
+  // 【補足】そうしたスナップショット ID を覚えておき、次のスナップショット記録成功時に整理する。
   private readonly pendingSnapshotRemovals = new Set<string>();
   private lastRestoreWarnings: string[] = [];
   private legacyOnlyRestore = false;
@@ -325,6 +415,8 @@ export class SessionArtifactStore {
     this.worktreeRootOption = options.worktreeRoot;
   }
 
+  // 【補足】worktreeRoot オプションを解決する。文字列ならそのまま、関数なら呼び出す（同期/非同期どちらも可）。
+  // 解決に失敗しても例外は投げず undefined（＝カスタムルートなし）として扱う。
   private async resolveConfiguredWorktreeRoot(): Promise<string | undefined> {
     if (this.worktreeRootOption === undefined) return undefined;
     try {
@@ -338,10 +430,12 @@ export class SessionArtifactStore {
     }
   }
 
+  // 【補足】1 回の upsert で受け付ける入力件数の上限（成果物上限の 2 倍）。呼び出し側が事前チェックに使う。
   inputBatchLimit(): number {
     return this.maxArtifacts * 2;
   }
 
+  // 【補足】ワークスペースの実パス（realpath）のキャッシュを捨てる。cwd が変わったとき等に呼ばれる【推測】。
   resetWorkspaceResolutionCache(): void {
     this.realWorkspaceCwdPromise = undefined;
   }
@@ -350,12 +444,19 @@ export class SessionArtifactStore {
   // stay plain (no enqueue): listRestored() calls it from inside its own
   // enqueue, and a nested enqueue would queue behind the outer one and never
   // resolve.
+  // 日本語
+  // list() と listRestored() が共有する、同期的な公開用射影。単純なままにしておく（enqueue しない）
+  // 必要がある。listRestored() は自身の enqueue の内側からこれを呼ぶので、入れ子で enqueue すると
+  // 外側の操作の後ろに並んでしまい、永遠に解決しない（デッドロック）。
   private snapshotPublicArtifacts(): DaemonSessionArtifact[] {
     return Array.from(this.artifacts.values())
       .sort((a, b) => a.insertSeq - b.insertSeq)
       .map(toPublicArtifact);
   }
 
+  // 【補足】成果物一覧を返す。返す前にワークスペースファイルの状態を更新し、
+  // 自動記録されたがファイルが消えた成果物を忘れる。最後の復元時の警告も合わせて返す。
+  // `...(条件 ? { warnings } : {})` は、条件を満たすときだけプロパティを追加するイディオム。
   async list(): Promise<SessionArtifactsEnvelope> {
     return this.enqueue(async () => {
       await this.refreshWorkspaceStatuses();
@@ -379,6 +480,10 @@ export class SessionArtifactStore {
   // Restored-snapshot read for the load/resume response. Skips the workspace
   // status refresh so it adds no stat/hash latency to session restore; the
   // client's normal gated list() refreshes status shortly after.
+  // 日本語
+  // load/resume 応答用に、復元済みスナップショットを読み出す。ワークスペース状態の更新を省くので、
+  // セッション復元に stat / ハッシュ計算の遅延を加えない。状態はクライアントが直後に行う
+  // 通常の list() で更新される。
   async listRestored(): Promise<DaemonSessionArtifact[]> {
     return this.enqueue(async () => this.snapshotPublicArtifacts());
   }
@@ -386,10 +491,15 @@ export class SessionArtifactStore {
   // Synchronous live public artifact count for session summaries. Reads the
   // committed map size without enqueueing or refreshing workspace status, so
   // the synchronous summary projection can call it on the list path.
+  // 日本語
+  // セッション概要向けの、同期的なライブ公開成果物数。enqueue もワークスペース状態の更新もせず、
+  // コミット済みの Map のサイズを読むだけなので、同期的な概要射影から一覧取得経路で呼べる。
   count(): number {
     return this.artifacts.size;
   }
 
+  // 【補足】1 件取得。必要なら（TTL 切れなら）その成果物のファイル状態だけ更新し、
+  // 自動記録でファイルが消えていればストアから忘れたうえで結果を返す。
   async get(artifactId: string): Promise<DaemonSessionArtifact | undefined> {
     return this.enqueue(async () => {
       const artifact = this.artifacts.get(artifactId);
@@ -409,6 +519,17 @@ export class SessionArtifactStore {
     });
   }
 
+  // 【補足】成果物の追加・更新（upsert）を一括で行う中心メソッド。処理の流れ:
+  // 1. 各入力について、updateOnly 等で対象が無いものを捨て、ディレクトリなら中のファイルへ展開し、
+  //    normalizeInput() で検証・正規化する（strict でなければ不正な入力はログに出して捨てる）。
+  // 2. coalesceByIdentity() で同一 ID の入力を後勝ちでまとめる。
+  // 3. 既存が無ければ created、あれば所有者チェック後に mergeArtifact() で統合して updated。
+  //    ID が変わる置き換えや ephemeral への降格では、旧 ID の removed 変更も追加する。
+  // 4. HTML スナップショット等の実体に参照を付け（retainArtifactSnapshot）、上限超過分を追い出す。
+  // 5. persistChanges() で永続化。永続削除（tombstone）を伴う変更が永続化できなければ全体を巻き戻す。
+  // オプション: validationStrict＝検証失敗で例外、persistenceStrict＝永続化失敗で例外（どちらも
+  // 未指定なら strict の値）、trustedPublisher＝published ストレージを許可。
+  // 呼び出し元: bridgeClient.ts（ツール結果の自動記録）、session-control-plane.ts（HTTP からの登録）
   async upsertMany(
     inputs: SessionArtifactInput[],
     options: {
@@ -474,6 +595,7 @@ export class SessionArtifactStore {
       }
       const changes: SessionArtifactChange[] = [];
       let rollbackArtifacts: DaemonSessionArtifact[] = [];
+      // 【補足】失敗時に操作前の状態（before）へ戻し、今回参照を付けたスナップショット実体を回収する。
       const rollback = async () => {
         this.restoreState(before);
         await this.reclaimSnapshotFiles(rollbackArtifacts);
@@ -510,6 +632,9 @@ export class SessionArtifactStore {
           try {
             // Agent file writes keep a client-owned artifact's content in
             // sync; the merge never takes over its title, source, or owner.
+            // 日本語
+            // エージェントのファイル書き込みは、クライアント所有の成果物の内容を同期させるだけで、
+            // マージによってタイトル・作成元・所有者を奪うことはない（だから所有者チェックを省く）。
             if (!isWorkspaceAutoRecordInput(artifact)) {
               this.denyCrossClientMutation('upsert', existing.id, existing, {
                 clientId: artifact.clientId,
@@ -527,6 +652,8 @@ export class SessionArtifactStore {
           }
           const updated = mergeArtifact(existing, artifact);
           if (updated.changed) {
+            // 【補足】既に永続化された成果物が「スナップショットを持たない公開ファイル URL」に
+            // 置き換わった場合は、永続側に tombstone を残す（旧記録の復活を防ぐ）。
             const supersededHosted =
               updated.artifact.id === existing.id &&
               wasDurablyJournaled(existing) &&
@@ -612,6 +739,8 @@ export class SessionArtifactStore {
           );
         }
 
+        // 【補足】永続削除（tombstone）を伴う変更があれば、persistenceStrict でなくても永続化を必須とし、
+        // 失敗したらライブの変更を巻き戻して警告だけを返す（ライブと永続記録の食い違いを避けるため）。
         const hasStrictDurableTransition = changes.some(
           shouldCommitBeforeDurablePersistence,
         );
@@ -693,6 +822,9 @@ export class SessionArtifactStore {
     });
   }
 
+  // 【補足】信頼された発行元が published 成果物を報告したとき、置き換え（昇格）対象の既存成果物を探す。
+  // 同じ URL の成果物、または managedId が一致するワークスペース成果物／published 成果物が対象。
+  // 例: ワークスペースの HTML ファイルを公開すると、そのワークスペース成果物が published に置き換わる。
   private findPublishedUpgradeTarget(
     artifact: NormalizedArtifact,
   ): StoredArtifact | undefined {
@@ -737,6 +869,11 @@ export class SessionArtifactStore {
    * An `updateOnly` input, or an auto-recorded file write whose artifact the
    * user deleted, may only refresh an artifact that already exists. Resolved
    * before the input is stat'd or hashed so unknown files cost nothing.
+   *
+   * 日本語
+   * `updateOnly` の入力、またはユーザーが成果物を削除済みのファイルへの自動記録の書き込みは、
+   * 既存の成果物を更新することしかできない。入力を stat したりハッシュ計算したりする前に判定するので、
+   * 未知のファイルには一切コストがかからない。
    */
   private async isUnmatchedWorkspaceUpdate(
     input: SessionArtifactInput,
@@ -768,6 +905,8 @@ export class SessionArtifactStore {
     );
   }
 
+  // 【補足】ワークスペースパスに対応する published 成果物（managedId が一致するもの）を探す。
+  // 公開済みのファイルを再度書き込んだとき、新規作成ではなく公開済み成果物の更新として扱うため。
   private findPublishedWorkspaceTarget(
     artifact: Pick<NormalizedArtifact, 'storage' | 'workspacePath'>,
   ): StoredArtifact | undefined {
@@ -789,6 +928,9 @@ export class SessionArtifactStore {
     return undefined;
   }
 
+  // 【補足】永続化済みスナップショットから、ストアの状態を変えずに公開用一覧を組み立てる。
+  // ワークスペースには触れず（metadata-only）、ハッシュ計算もしない。正規化できないものは警告にする。
+  // 呼び出し元: packages/cli/src/serve/server/session-artifact-library.ts（ライブでないセッションの一覧表示）
   async readPersistedLibrary(
     snapshot: RebuiltSessionArtifactSnapshot,
   ): Promise<SessionArtifactsEnvelope> {
@@ -849,6 +991,9 @@ export class SessionArtifactStore {
     };
   }
 
+  // 【補足】成果物を 1 件削除する。workspaceOwner（ワークスペース所有者として認証済みの管理ルート）
+  // でなければ所有クライアントの一致を確認する。永続化済み（ephemeral 以外）なら tombstone の
+  // 永続化を先に行い、失敗したら削除を取り消して警告を返す。
   async remove(
     artifactId: string,
     options?: { clientId?: string; workspaceOwner?: boolean },
@@ -863,6 +1008,12 @@ export class SessionArtifactStore {
       // any caller that already passed session mutation auth.
       // Management routes act for the authenticated workspace owner; legacy
       // client routes cannot grant this authority.
+      // 日本語
+      // 所有者付きのクライアント作成成果物は、同じクライアント ID を要求する。
+      // ツール/フックの成果物はセッション単位の出力なので、セッション変更の認証を通過した
+      // 呼び出し元なら誰でも削除できる。
+      // 管理ルートは認証済みのワークスペース所有者として動作する。旧来のクライアントルートは
+      // この権限を与えられない。
       if (!options?.workspaceOwner)
         this.denyCrossClientMutation('remove', artifactId, existing, options);
       const removedAt = new Date().toISOString();
@@ -931,6 +1082,15 @@ export class SessionArtifactStore {
     });
   }
 
+  // 【補足】永続化済みスナップショット（セッション記録から再構築したもの）でストアを置き換える。
+  // セッションの load/resume/rewind 時に session-control-plane.ts から呼ばれる。処理の流れ:
+  // 1. 現在の状態を退避し、ストアを空にして tombstone / sticky / marker をスナップショットから読み込む。
+  // 2. 各成果物を正規化して格納（旧形式のローカル公開物は捨て、pinned は restorable に降格）。
+  // 3. 1 件も復元できなかった、またはスナップショットが不完全で既存のライブ成果物がある場合は、
+  //    退避した状態に戻して「復元失敗」警告を返す（ライブの成果物を失わないため）。
+  // 4. preserveLiveEphemeral なら ephemeral 成果物を戻し、上限超過分を追い出し、
+  //    復元されなかった旧成果物のスナップショット実体を回収する。
+  // 戻り値は警告文字列の配列（空なら完全成功）。
   async restore(
     snapshot: RebuiltSessionArtifactSnapshot | undefined,
     options: SessionArtifactRestoreOptions = {},
@@ -1058,6 +1218,10 @@ export class SessionArtifactStore {
           // and existing references (EEXIST); anything it still throws is a
           // bookkeeping failure, so keep the restored record and let the read
           // path report the snapshot as unavailable instead of dropping it.
+          // 日本語
+          // retainArtifactSnapshot は実体の欠落（ENOENT）と既存の参照（EEXIST）を既に許容している。
+          // それでも投げる例外は管理情報の失敗なので、復元した記録は残し、読み出し側で
+          // スナップショットを「利用不可」と報告させる（記録ごと捨てはしない）。
           try {
             await retainArtifactSnapshot(
               stored,
@@ -1162,6 +1326,8 @@ export class SessionArtifactStore {
     });
   }
 
+  // 【補足】現在の状態の完全なスナップショットを永続化する。成功すれば通し番号を進め、
+  // イベント数・失敗カウンタをリセットする。失敗してもライブ状態は変えず、警告だけを返す。
   async recordSnapshot(): Promise<string[]> {
     const persistence = this.persistence;
     if (!persistence) {
@@ -1192,6 +1358,8 @@ export class SessionArtifactStore {
     });
   }
 
+  // 【補足】直近の restore() が「旧形式の公開物しか無く全て捨てた」かどうかを一度だけ読み出してリセットする
+  // （読み取りと同時にフラグを下ろす consume パターン）。
   consumeLegacyOnlyRestore(): boolean {
     const value = this.legacyOnlyRestore;
     this.legacyOnlyRestore = false;

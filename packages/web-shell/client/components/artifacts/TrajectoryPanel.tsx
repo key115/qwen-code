@@ -806,6 +806,11 @@ export function TrajectoryPanel({
     )
       setTemporaryFolds(undefined);
   }, [temporaryFolds, filterActive, trajectory, loadPage, signature]);
+  // 【補足】実際に使う折りたたみ集合。フィルター中は一致行の祖先グループを自動で開き、その上に
+  // 一時的な上書き（currentOverrides）を適用する。
+  // その後: rangeRows（フィルター・範囲で残る行と、その見出し）→ visualRows（折りたたみを反映した
+  // 実際の表示行）→ visibleKeys の順に絞り込む。activeVisualKey は選択行が折りたたまれて見えない場合に
+  // 代わりに強調する、見えている最も近い祖先の行。hiddenCounts は各グループ内に隠れている行数。
   const collapsed = useMemo(() => {
     if (!filterActive) return baseCollapsed;
     const keys = new Set(baseCollapsed);
@@ -851,6 +856,11 @@ export function TrajectoryPanel({
   // The boundary rows sit in the virtualizer's padding rather than in its
   // items, so keyboard selection and the grid's row indices skip them. The top
   // one is always there while records are, so its height never moves a row.
+  //
+  // 日本語
+  // 境界行（「これより前」「これより後」の行）は仮想スクロールの項目ではなく余白（padding）に置くので、
+  // キーボード選択やグリッドの行番号はそれらを飛ばす。上側の境界行はレコードがある限り常に存在するので、
+  // その高さが行を動かすことはない。
   const bottomBoundary = windowMode === 'history';
   const virtualizer = useVirtualizer({
     count: visualRows.length,
@@ -863,6 +873,8 @@ export function TrajectoryPanel({
   });
   // The first row's start is below the top boundary, so aligning to it would
   // scroll that boundary, and the way to earlier records, out of view.
+  // （最初の行は上側の境界行の下から始まるので、そこに合わせると境界行、つまり前のレコードへの入口が
+  // 画面外に出てしまう。そのため index 0 ではオフセット 0 までスクロールする）
   const scrollRowIntoView = useCallback(
     (index: number) => {
       if (index === 0) virtualizer.scrollToOffset(0);
@@ -871,6 +883,9 @@ export function TrajectoryPanel({
     [virtualizer],
   );
 
+  // 【補足】グループ（ターンやサブエージェント）の開閉。開閉で行数が変わっても画面先頭の行が動かないよう
+  // pendingAnchorRef に錨を記録してから状態を変える。フィルター中は一時的な上書きとして、それ以外は
+  // 永続的な折りたたみ状態として保存する。
   const toggleGroup = useCallback(
     (key: string) => {
       if (!trajectory || !layout?.groups.has(key)) return;
@@ -879,6 +894,8 @@ export function TrajectoryPanel({
       if (element) {
         // Negative while the top boundary is in view, so restoring the anchor
         // keeps that boundary where it was rather than scrolling past it.
+        // （上側の境界行が見えている間は負の値になるので、錨を復元しても境界行は元の位置に留まり、
+        // それを越えてスクロールしない）
         const top = element.scrollTop - ROW_HEIGHT;
         const index = Math.max(
           0,
@@ -919,6 +936,8 @@ export function TrajectoryPanel({
     ],
   );
 
+  // 【補足】開閉後の描画直後に、錨の行（見えなければその祖先）が同じ位置に来るようスクロールを戻す。
+  // (index + 1) の +1 は上側の境界行の分。
   useLayoutEffect(() => {
     const anchor = pendingAnchorRef.current;
     if (!anchor || !layout || !scrollRef.current) return;
@@ -938,6 +957,14 @@ export function TrajectoryPanel({
   // Put the offset back when the box regains a size. The reset can land either
   // side of the resize callback, so restoring once is not enough — the second
   // attempt on the next frame is what makes it stick.
+  //
+  // 日本語
+  // 要素を非表示にすると scroll イベント無しにスクロール位置が 0 にリセットされ、右パネルの全画面切り替えは
+  // その途中でドック（表）に対してまさにそれを行う。仮想スクロールは最後に見た位置の行を描画し続けるので、
+  // すべての行が表示領域の下に置かれ、読み手には合計を表示したままのヘッダーと空白の表が残される。
+  //
+  // 箱が再びサイズを持ったら位置を戻す。リセットはリサイズのコールバックの前後どちらにも来得るので、
+  // 一度戻すだけでは不十分で、次フレームでの 2 回目の試みによって確実に戻る。
   const hasRows = visualRows.length > 0;
   useLayoutEffect(() => {
     const element = scrollRef.current;
@@ -961,6 +988,8 @@ export function TrajectoryPanel({
 
   // The tail is what a reader wants first: the newest turn is the one they
   // just watched run.
+  // （読み手が最初に見たいのは末尾: 最新のターンは今まさに実行を見ていたものだから。最初の読み込み完了時に
+  // 一度だけ末尾までスクロールする）
   useEffect(() => {
     if (status !== 'ready' || settledOnceRef.current || visualRows.length === 0)
       return;
@@ -977,6 +1006,8 @@ export function TrajectoryPanel({
     [activeVisualKey, visualRows],
   );
 
+  // 【補足】詳細ビューを開いたら、次フレームで選択行を表示範囲内にスクロールする。selectedIndex は ref で
+  // 読み、選択の変化ではなく「開いたとき」だけ実行されるようにしている。
   const activeIndexRef = useRef(selectedIndex);
   activeIndexRef.current = selectedIndex;
   useLayoutEffect(() => {
@@ -988,6 +1019,7 @@ export function TrajectoryPanel({
     return () => cancelAnimationFrame(frame);
   }, [inspectorOpen, scrollRowIntoView]);
 
+  // 【補足】キーボードでの選択移動。範囲内に収めて選択し、詳細を開いていれば詳細の対象も切り替える。
   const moveSelection = useCallback(
     (nextIndex: number) => {
       if (visualRows.length === 0) return;
@@ -1015,6 +1047,10 @@ export function TrajectoryPanel({
    * Pointer selection. The scrolled box is the grid's only tab stop, so a
    * click has to hand focus back to it: the rows themselves are not focusable,
    * and leaving focus on the document would strand the arrow keys.
+   *
+   * 日本語
+   * ポインターによる選択。スクロールする箱がグリッドの唯一のタブストップなので、クリック後はフォーカスを
+   * そこへ戻す必要がある: 行自体はフォーカスできず、フォーカスを document に残すと矢印キーが効かなくなる。
    */
   const selectRow = useCallback(
     (key: string, focus = true) => {
@@ -1029,6 +1065,7 @@ export function TrajectoryPanel({
     [inspectorOpen, trajectory, loadPage, pauseFollowing],
   );
 
+  // 【補足】詳細ビューを開く。キーが現在の trajectory の行かターン見出しでなければ何もしない。
   const openInspector = useCallback(
     (key = selectedKey) => {
       if (!trajectory || !loadPage || !key) return;
@@ -1046,7 +1083,7 @@ export function TrajectoryPanel({
     [trajectory, loadPage, selectedKey, pauseFollowing, turnsByKey],
   );
 
-  /** A click selects the row and opens its details. */
+  /** A click selects the row and opens its details. （クリックで行を選択し、その詳細を開く） */
   const openRow = useCallback(
     (key: string) => {
       selectRow(key);
@@ -1057,6 +1094,8 @@ export function TrajectoryPanel({
 
   // Docked, details cover the records and the records are inert beneath them,
   // so focus can only go back once they are live again.
+  // （ドッキング時は詳細がレコードを覆い、下のレコードは inert（操作不可）になるので、フォーカスを戻せるのは
+  // レコードが再び操作可能になってから。そのため戻す処理を pendingRecordsFocusRef に預けておく）
   const recordsRef = useRef<HTMLDivElement>(null);
   const pendingRecordsFocusRef = useRef<(() => void) | undefined>(undefined);
   const detailOpen = inspectorOpen || !!selectedExecution;
@@ -1064,6 +1103,7 @@ export function TrajectoryPanel({
   const recordsInert = detailOpen && detailPresentation === 'drill-in';
   useLayoutEffect(() => {
     // An attribute rather than the prop: React 18 does not know `inert`.
+    // （props ではなく属性として設定する: React 18 は `inert` を知らないため）
     recordsRef.current?.toggleAttribute('inert', recordsInert);
     const focus = pendingRecordsFocusRef.current;
     if (recordsInert || !focus) return;
@@ -1077,12 +1117,15 @@ export function TrajectoryPanel({
     scrollRef.current?.focus({ preventScroll: true });
   }, []);
 
+  // 【補足】詳細を閉じ、表が操作可能に戻ったらグリッドにフォーカスを戻す。
   const closeInspector = useCallback(() => {
     setInspectorOpen(false);
     setInspectorSelection(undefined);
     focusRecords(focusGrid);
   }, [focusRecords, focusGrid]);
 
+  // 【補足】表（グリッド）のキー操作: Escape で範囲選択解除、Enter で詳細を開く、←/→ でグループの開閉、
+  // ↑/↓/Home/End/PageUp/PageDown で選択移動。
   const handleKeyDown = useCallback(
     (event: React.KeyboardEvent<HTMLDivElement>) => {
       // Keys pressed on a control inside the grid, such as a boundary row's
@@ -1090,6 +1133,11 @@ export function TrajectoryPanel({
       // records: those hand focus back to the grid. A row's own buttons are out
       // of the tab order and only hold focus because they were clicked; the
       // grid keeps their keys.
+      //
+      // 日本語
+      // グリッド内のコントロール（境界行のボタンなど）で押されたキーはそのコントロールのものだが、レコード間を
+      // 移動するキーは例外で、フォーカスをグリッドへ戻す。行自身のボタンはタブ順に含まれず、クリックされたから
+      // フォーカスを持っているだけなので、それらのキーはグリッドが処理する。
       if (
         event.target !== event.currentTarget &&
         (event.target as HTMLElement).tabIndex >= 0
@@ -1101,6 +1149,7 @@ export function TrajectoryPanel({
       if (event.key === 'Escape') {
         // Only claimed when there is a selection to drop; otherwise Escape is
         // left to whatever encloses the panel.
+        // （解除する選択があるときだけ処理する。それ以外の Escape はパネルを囲む側に任せる）
         if (range !== undefined) {
           event.preventDefault();
           setRange(undefined);
@@ -1167,6 +1216,8 @@ export function TrajectoryPanel({
     () => (trajectory ? summarizeTrajectory(trajectory) : undefined),
     [trajectory],
   );
+  // 【補足】詳細ビューの対象解決。選択がターン見出しなら、そのターンの最初のユーザー行を row として渡す
+  // （窓の外で切れていれば undefined）。選択が古い trajectory に対するものなら対象無し（stale 表示）。
   const inspectorCurrent =
     inspectorSelection !== undefined &&
     inspectorSelection.of === trajectory &&
@@ -1188,6 +1239,7 @@ export function TrajectoryPanel({
       : trajectory?.rows[inspectorIndex];
   // A refresh that failed keeps the window it replaced, so an empty one is
   // still empty rather than loading.
+  // （失敗した再読み込みは置き換え前のウィンドウを保つので、空のウィンドウは読み込み中ではなく空のまま扱う）
   const empty =
     (status === 'ready' || (status === 'error' && trajectory !== undefined)) &&
     visualRows.length === 0;
@@ -1199,6 +1251,7 @@ export function TrajectoryPanel({
     summary !== undefined &&
     summary.plottedCount === 0 &&
     summary.missingStartCount > 0;
+  // 【補足】範囲・フィルター・折りたたみのいずれかが有効なとき、表示中の行数と全行数を数える（読み上げ用）。
   const rangeCounts = useMemo(() => {
     if (!trajectory || (!range && !filterActive && collapsed.size === 0))
       return undefined;
@@ -1220,9 +1273,16 @@ export function TrajectoryPanel({
   /**
    * A span pressed outside the selected time: the selection is dropped so its
    * row can be shown, and the reveal waits for the unfiltered table to render.
+   *
+   * 日本語
+   * 選択した時間の外のスパンが押された場合: その行を表示できるよう範囲選択を解除し、絞り込みの無い表が
+   * 描画されるのを待ってから行を表示位置へスクロールする。
    */
   const pendingRevealRef = useRef<string | undefined>(undefined);
 
+  // 【補足】セッションの切り替え、またはウィンドウの移動（過去 / 新しい側へ）が起きたら、レンダー中に
+  // 選択・詳細・折りたたみ・範囲・スクロール関連の状態をまとめてリセットする。同じセッション内の
+  // ウィンドウ移動なら先頭へスクロールし、選択が失われたことを記録する（selectionLost）。
   if (
     windowScope.loader !== loadPage ||
     windowScope.version !== navigationVersion
@@ -1254,6 +1314,8 @@ export function TrajectoryPanel({
     }
   }, [navigationVersion, hasRows, virtualizer, scrollTo]);
 
+  // 【補足】「最新へ戻る」の完了処理。読み込みが失敗したら一時停止のまま、成功して新しい最新ウィンドウが
+  // 届いたら追従を再開し、選択・フィルター・範囲をクリアして末尾までスクロールする。
   const pendingLatestScroll = useRef(false);
   useEffect(() => {
     const pending = followState.loader === loadPage && followState.pending;
@@ -1293,12 +1355,16 @@ export function TrajectoryPanel({
     scrollTo(element, element.scrollHeight);
     // The control that asked for the return may be gone with the state it
     // showed; the records are where the reader lands.
+    // （復帰を要求したコントロールは、それが表示していた状態とともに消えているかもしれない。
+    // 読み手の着地先はレコードの表にする）
     if (isFocusUnclaimed(element.getRootNode()))
       element.focus({ preventScroll: true });
   }, [following, visualRows, scrollTo]);
 
   // Moving the window re-renders the boundary rows, and when a filter empties
   // the list they move out of the grid; focus follows the button pressed.
+  // （ウィンドウを移動すると境界行が描画し直され、フィルターで一覧が空になると境界行はグリッドの外へ移る。
+  // フォーカスは押されたボタン（data-testid で探し直す）について行く）
   const pendingBoundaryFocusRef = useRef<string | undefined>(undefined);
   useLayoutEffect(() => {
     const testId = pendingBoundaryFocusRef.current;
@@ -1308,6 +1374,7 @@ export function TrajectoryPanel({
     if (!isFocusUnclaimed(panel.getRootNode())) return;
     // At the start of the session there is nothing earlier to load, and the
     // button is gone; the records take focus instead.
+    // （セッションの先頭ではそれ以前に読み込むものが無くボタンも消えるので、代わりにレコードの表がフォーカスを受ける）
     (
       panel.querySelector<HTMLElement>(`[data-testid="${testId}"]`) ??
       scrollRef.current
@@ -1317,6 +1384,11 @@ export function TrajectoryPanel({
   // Measured again whenever the rows grow or the grid comes and goes, since
   // neither fires a scroll event: rows added below a paused reader move the
   // tail away, and a grid replaced by a placeholder has no tail at all.
+  //
+  // 日本語
+  // 行が増えたときやグリッドが現れた・消えたときにも測り直す。どちらも scroll イベントを発生させないため:
+  // 一時停止中の読み手の下に行が追加されると末尾は遠ざかり、プレースホルダーに置き換わったグリッドには
+  // 末尾そのものが無い。【補足】末尾から 1 行分以上離れていれば awayFromTail=true（「最新へ移動」ボタンを表示）。
   const measureTail = useCallback(() => {
     const element = scrollRef.current;
     setAwayFromTail(
@@ -1331,7 +1403,9 @@ export function TrajectoryPanel({
     measureTail();
   }, [measureTail, totalSize, gridShown]);
 
-  /** A span stands for one row: select it and bring it into view. */
+  /** A span stands for one row: select it and bring it into view. （スパンは 1 行を表す: その行を選択して表示範囲に入れる） */
+  // 【補足】行が今の表に見えていなければ、隠している原因（フィルター・範囲・折りたたみ）を必要なだけ解除し、
+  // pendingRevealRef に記録して次の描画後にスクロールさせる。
   const selectSpan = useCallback(
     (rowKey: string) => {
       const index = visualRows.findIndex((row) => row.key === rowKey);
@@ -1391,6 +1465,8 @@ export function TrajectoryPanel({
     ],
   );
 
+  // 【補足】検索結果の前後移動（ツールバーの ↑↓ ボタンや Enter）。一致行の中で現在の選択の次 / 前を
+  // 循環的に選び、その祖先グループを一時的に開いて表示させる。
   const navigateResult = useCallback(
     (direction: 1 | -1, nextFilter = filter) => {
       if (!filtering(nextFilter) || !searchIndex || !trajectory || !layout)
@@ -1446,6 +1522,8 @@ export function TrajectoryPanel({
     // One attempt, on the first render after the selection was dropped. A key
     // left waiting would scroll the table to it at some unrelated later
     // change, long after the press that asked for it.
+    // （選択が外れた後の最初の描画で一度だけ試みる。キーを待たせたままにすると、要求した操作からずっと後の
+    // 無関係な変更のときに突然表がその行へスクロールしてしまう）
     pendingRevealRef.current = undefined;
     const index = visualRows.findIndex((row) => row.key === key);
     if (index >= 0) scrollRowIntoView(index);
@@ -1453,6 +1531,8 @@ export function TrajectoryPanel({
 
   // Named the way the row reads, which already says a failed request failed
   // in words — the red of the span is never the only signal.
+  // （行の表記と同じ名前を付ける。行の表記は失敗したリクエストが失敗したことを既に言葉で述べているので、
+  // スパンの赤色だけが手がかりになることはない）【補足】概観ストリップのスパンのホバー文言を作る。
   const describeSpan = useCallback(
     (span: TimelineSpan) => {
       const parts = [labelOf(span.row, t).text];
@@ -1488,6 +1568,10 @@ export function TrajectoryPanel({
   // The strip stays mounted while it has nothing to show, so the first
   // execution of a session still counts as news; a list that has since
   // emptied has no news left to jump to.
+  // （ストリップは表示するものが無くてもマウントしたままなので、セッション最初の実行も新着として数えられる。
+  // その後空になった一覧には、移動先となる新着が残っていない）
+  // 【補足】pill: 集計バーの追従状態ピル、warnings: 警告一覧、topBoundary: 表の先頭の境界行の状態
+  // （'start' セッション先頭 / 'earlier' より前がある / 'loading' / 'failed'）。
   const newExecutions = executionsUpdated && executions.rows.length > 0;
   const pill = trajectoryPillState({
     windowMode,
@@ -1503,6 +1587,8 @@ export function TrajectoryPanel({
     // Without a live stream there is no lifecycle to be incomplete: the
     // projection reports that case as incomplete, and saying so on every
     // finished session would be noise.
+    // （ライブストリームが無ければ「不完全」になるライフサイクルもそもそも無い。投影処理はその場合も
+    // 不完全と報告するが、終了済みのすべてのセッションでそれを言うのは雑音になる）
     lifecycleIncomplete:
       (lifecycle.incomplete && lifecycle.status !== 'unavailable') ||
       lifecycle.truncated,
@@ -1510,6 +1596,7 @@ export function TrajectoryPanel({
   const topBoundary = trajectoryTopBoundary({
     truncated,
     // A refresh of the latest window leaves the start of it where it is.
+    // （最新ウィンドウの再読み込みでは先頭の位置は変わらないので、読み込み中表示にしない）
     loading: status === 'loading' && loadingKind !== 'latest',
     olderFailure,
   });
@@ -1517,9 +1604,13 @@ export function TrajectoryPanel({
     range && timeline
       ? `${formatTimelinePoint(timeline, range.start, range.end - range.start, language)} – ${formatTimelinePoint(timeline, range.end, range.end - range.start, language)}`
       : undefined;
+  // 【補足】表の先頭に置く境界行。読み込み失敗なら再試行ボタン、より前があれば「さらに前を読み込む」ボタン、
+  // セッションの先頭なら「ここが先頭」と表示する。
   const boundaryRow = (
     // A live region rather than role="status": inside the grid, a role other
     // than row would break the grid's ownership rules.
+    // （role="status" ではなく aria-live 領域にする: グリッド内で row 以外の role を使うと、グリッドの
+    // 所有関係のルールに反するため）
     <div
       className={styles.boundary}
       aria-live="polite"
@@ -1543,6 +1634,8 @@ export function TrajectoryPanel({
             }}
             // Not `disabled`: a disabled button drops the focus of a reader
             // who just pressed it, and this one goes busy as it is pressed.
+            // （`disabled` にしない: disabled のボタンは押した直後の読み手のフォーカスを失わせるが、
+            // このボタンは押した瞬間に処理中になるため）
             aria-disabled={
               status === 'loading' ||
               (olderFailure !== undefined && !isRetryableFailure(olderFailure))
@@ -1591,6 +1684,9 @@ export function TrajectoryPanel({
     </div>
   );
 
+  // 【補足】過去のウィンドウを表示中に表の末尾に置く境界行。「より新しいものを読み込む」と「最新へ戻る」ボタン。
+  // 下の JSX 内の英語コメントの訳: 「Newer は最新の 1 ウィンドウ手前（最初のブックマーク、またはブックマークが
+  // 解放された時点）で止まるので、戻る手段をその横に置く」。
   const newerRow = (
     <div className={styles.boundary}>
       <button
@@ -1635,6 +1731,8 @@ export function TrajectoryPanel({
     </div>
   );
 
+  // 【補足】詳細ビューの要素。実行ストリップで選んだ実行があればそれを、無ければ表で選んだ行 / ターンを表示する。
+  // 実行の詳細から「表で探す」（onLocateExecution）を押すと、対応する履歴行を選択して詳細を開き直す。
   const inspectorHidden = inspectorRow && !inspectorTurn;
   const detail = selectedExecution ? (
     <TrajectoryDetail
@@ -1719,6 +1817,15 @@ export function TrajectoryPanel({
     />
   ) : undefined;
 
+  // 【補足】下の JSX 内の英語コメントの訳:
+  // - 概観ストリップの前: 「中身に関係なく最初から固定の高さでマウントしておく。スクロールする行の flex の兄弟
+  //   なので、箱が現れたり大きくなったりすると読み手の下のすべての行が動いてしまう。計時情報が無い旨の通知も
+  //   同じ理由でその中に置く」。
+  // - 表の前の読み上げ領域: 「ウィンドウを移動すると選択が外れて詳細も閉じる。それが見えない読み手にはここで
+  //   伝える。フィルターでプレースホルダーに置き換わり得るグリッドの外に置く」。
+  // 【補足】レイアウト: 表（records）と詳細を ResizablePanelGroup で左右に分割する。幅が狭い（drill-in）場合は
+  // 詳細を表と同じパネル内に重ね、広い（side）場合は右側にリサイズ可能なパネルとして置く。
+  // 表は仮想スクロールで、各行は translateY で絶対配置される（ROW_HEIGHT 固定）。
   return (
     <div ref={panelRef} className={styles.panel} data-testid="trajectory-panel">
       <TrajectorySummaryBar
@@ -1884,6 +1991,8 @@ export function TrajectoryPanel({
                     // Real time keeps the gaps between turns on the axis, and a
                     // stretch dragged inside one has nothing in it. Said here, with
                     // the way back beside it, rather than left as a blank table.
+                    // （実時刻モードではターン間の空白も軸に残るので、その中でドラッグした範囲には何も無い。
+                    // 空の表のままにせず、ここでそれを伝え、横に戻る手段を置く）
                     <div
                       className={styles.placeholder}
                       data-testid="trajectory-range-empty"
@@ -2063,6 +2172,8 @@ export function TrajectoryPanel({
   );
 }
 
+// 【補足】ターン見出し行。開閉ボタン、ターン番号（先頭が窓の外で切れていれば「部分的」表記）、
+// ユーザーのプロンプトの最初の行、折りたたみ中の隠れ件数、ターンの集計（リクエスト数・ツール数・時間）を表示する。
 function TurnHeaderRow({
   turn,
   prompt,
@@ -2084,6 +2195,8 @@ function TurnHeaderRow({
   // A click selects the turn and opens its details, as on every other row,
   // and is deliberately not a <button>: the grid keeps a single tab stop, and
   // a focusable header would let DOM focus and the selection drift apart.
+  // （クリックで他の行と同様にターンを選択して詳細を開く。あえて <button> にしない: グリッドのタブストップを
+  // 1 つに保つためで、フォーカス可能な見出しがあると DOM のフォーカスと選択がずれてしまう）
   return (
     <div
       className={`${styles.turnHeader} ${selected ? styles.selected : ''}`}
@@ -2128,6 +2241,9 @@ function TurnHeaderRow({
   );
 }
 
+// 【補足】レコード 1 行。開閉ボタン（グループの場合）、入れ子マーカー、種別バッジ、本文、親が解決できない
+// 旨の注記、範囲外の文脈行の注記、ウォーターフォール（TrajectoryWaterfallCell）、右側の指標を表示する。
+// context は「フィルター・範囲には一致しないが、一致行の親として表示している行」を示す。
 function RecordRow({
   row,
   grouped,
@@ -2228,6 +2344,8 @@ function RecordRow({
   );
 }
 
+// 【補足】グループの開閉ボタン。tabIndex=-1 でタブ順から外し（グリッドを唯一のタブストップに保つ）、
+// stopPropagation で行のクリック（選択・詳細表示）が同時に起きないようにする。
 function FoldButton({
   collapsed,
   name,

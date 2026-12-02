@@ -1,3 +1,11 @@
+// 【補足】このファイルの役割: チャットの各ターン（AI の応答）の末尾に表示する「成果（Turn Outputs）」カード群。
+// 1. そのターンで編集・作成したファイルの一覧（差分レビューを開くボタン付き）
+// 2. そのターンで登録された成果物（artifact）のカード（プレビュー／開く／ダウンロード）
+// 3. そのターンで作成されたスケジュールタスク（cron）のカード
+// components/MessageList.tsx から <TurnOutputs ... /> として描画される。カードを押したときの
+// 「右パネルで開く」要求は TurnOutputOpenRequest 型で表し、App.tsx の handleTurnOutputOpen が処理する。
+// ほかに、成果物のプレビュー可否・外部 URL 判定などのヘルパー関数も export しており、他のパネルから再利用される。
+
 import { useWebShellCustomization } from '../../customization';
 import type {
   DaemonBackgroundTurn,
@@ -28,6 +36,8 @@ import { useOptionalWorkspaceRuntime } from '../../utils/workspace-context.js';
 import { useArtifactWorkspaceTargetFromRuntime } from './artifact-workspace-target.js';
 import styles from './TurnOutputs.module.css';
 
+// 【補足】ターン内のファイル変更 1 件。status は新規作成か変更か、isArtifact は成果物として
+// 登録されたファイルか、additions/deletions は追加・削除行数、diffs はツール呼び出しごとの差分の列。
 export interface TurnOutputFileChange {
   path: string;
   status: 'created' | 'modified';
@@ -38,6 +48,8 @@ export interface TurnOutputFileChange {
   diffs: TurnOutputFileDiff[];
 }
 
+// 【補足】差分 1 件。fullContent が true の場合、newText は（部分ではなく）ファイル全体の内容であり、
+// getFileChangePreviewContent() でプレビュー表示にそのまま使える。
 export interface TurnOutputFileDiff {
   oldText: string;
   newText: string;
@@ -53,12 +65,22 @@ export interface TurnOutputScheduledTask {
   prompt: string;
   recurring: boolean;
   durable: boolean;
+  // 【補足】recurring は繰り返し実行か一度きりか、durable は再起動後も残る永続タスクか。
   /**
    * True when created via `cron_create(durable: true)` with default unbound
    * `sessionMode` (not `'current'`). `qwen serve`'s keepalive adopts such
    * tasks into their own dedicated `scheduled_task` session shortly after
    * creation, so their runtime `sessionId` differs from the creating chat's
    * `sourceSessionId`.
+   *
+   * 日本語
+   * `cron_create(durable: true)` で、`sessionMode` を既定の未バインド（`'current'` ではない）のまま
+   * 作成された場合に true。`qwen serve` のキープアライブ処理は、そうしたタスクを作成直後に
+   * 専用の `scheduled_task` セッションへ引き取る（adopt）。そのため実行時の `sessionId` は、
+   * 作成元チャットの `sourceSessionId` と異なる。
+   *
+   * 【補足】ArtifactPanel.tsx のスケジュールタスク照合で、セッション id が一致しなくても
+   * 同一タスクとみなすための判定に使われる。
    */
   unboundCreation?: boolean;
   workspaceId?: string;
@@ -66,6 +88,7 @@ export interface TurnOutputScheduledTask {
   liveStatus?: 'active' | 'paused';
 }
 
+// 【補足】成果の種別を表す文字列リテラルのユニオン型（Java の enum に近いが、実体はただの文字列）。
 export type TurnOutputKind = 'file' | 'artifact' | 'scheduled_task';
 
 export const TURN_OUTPUT_KINDS: readonly TurnOutputKind[] = [
@@ -74,8 +97,11 @@ export const TURN_OUTPUT_KINDS: readonly TurnOutputKind[] = [
   'scheduled_task',
 ];
 
+// 【補足】折りたたみ時に表示する件数。超えた分は「さらに表示」ボタンで展開する。
 export const TURN_OUTPUT_VISIBLE_LIMIT = 3;
 
+// 【補足】展開中なら全件、そうでなければ先頭 TURN_OUTPUT_VISIBLE_LIMIT 件を返す。
+// <T> はジェネリクス（Java の <T> と同様）で、ファイル変更にも成果物にも使える。
 export function visibleTurnOutputs<T>(
   items: readonly T[],
   expanded: boolean,
@@ -83,6 +109,11 @@ export function visibleTurnOutputs<T>(
   return expanded ? items : items.slice(0, TURN_OUTPUT_VISIBLE_LIMIT);
 }
 
+// 【補足】右パネルで何かを開く要求。kind を判別子とする「判別可能ユニオン（discriminated union）」で、
+// `switch (request.kind)` で分岐すると TS が各ケースのフィールドを型として絞り込む。
+// 全ケース共通のフィールド（sourceSessionId）は `& { ... }`（交差型）で後から付け足している。
+// 種類: バックグラウンドタスク / 差分レビュー / 画像 / 添付ファイル / 成果物 / スケジュールタスク / サブエージェント。
+// App.tsx の handleTurnOutputOpen が受け取り、右パネルのタブとして開く。
 export type TurnOutputOpenRequest = (
   | {
       id: string;
@@ -156,10 +187,12 @@ export type TurnOutputOpenRequest = (
       workspaceCwd?: string;
     }
 ) & {
-  /** Session whose transcript produced this output. */
+  /** Session whose transcript produced this output. （この成果を生成したトランスクリプトを持つセッション） */
   sourceSessionId?: string;
 };
 
+// 【補足】成果物を表示するか判定する関数の型。埋め込み先（ホストアプリ）がカスタマイズ設定
+// （useWebShellCustomization の filterArtifact）として渡し、表示対象を絞り込める。
 export type ArtifactFilter = (
   artifact: DaemonSessionArtifact,
   context: { turnId: string; sourceSessionId?: string },
@@ -182,6 +215,8 @@ interface TurnOutputsProps {
   onError?: (error: unknown, fallback: string) => void;
 }
 
+// 【補足】onOpenRequest が渡されていれば右パネルで開く要求を出し、無ければ従来の個別コールバック
+// （onReviewChanges / onOpenArtifact / onOpenScheduledTask）にフォールバックする。
 function TurnOutputsComponent({
   turnId,
   changes,
@@ -202,6 +237,8 @@ function TurnOutputsComponent({
         filterArtifact(artifact, { turnId, sourceSessionId }),
       )
     : allArtifacts;
+  // 【補足】ワークスペース（cwd）に対応する操作群（ファイル読み出し等）と workspaceId を解決する。
+  // ダウンロードや、開く要求に workspaceId を添えるために使う（artifact-workspace-target.ts 参照）。
   const workspace = useOptionalWorkspaceRuntime();
   const workspaceTarget = useArtifactWorkspaceTargetFromRuntime(
     workspace,
@@ -218,11 +255,15 @@ function TurnOutputsComponent({
   ) {
     return null;
   }
+  // 【補足】フックはすべて上で呼び終えてから早期 return している（React のフックは条件付きで
+  // 呼べないルールのため）。表示件数・残り件数・合計行数を計算する。
   const visibleChanges = visibleTurnOutputs(changes, showAllChanges);
   const remainingChanges = changes.length - TURN_OUTPUT_VISIBLE_LIMIT;
   const visibleArtifacts = visibleTurnOutputs(artifacts, showAllArtifacts);
   const remainingArtifacts = artifacts.length - TURN_OUTPUT_VISIBLE_LIMIT;
   const totals = sumLineStats(changes);
+  // 【補足】以下 3 つは各カードの「開く」処理。`...(cond ? { key } : {})` は条件付きでプロパティを
+  // 追加するイディオムで、値が無いときはキー自体を含めない（undefined を入れない）ためのもの。
   const openReview = (selectedPath?: string) => {
     if (onOpenRequest) {
       onOpenRequest({
@@ -286,6 +327,9 @@ function TurnOutputsComponent({
     onOpenScheduledTask(task);
   };
 
+  // 【補足】描画: ファイル変更カード（合計行数・レビューボタン・ファイル行）、成果物カード、
+  // スケジュールタスクカードの順。成果物は外部 URL なら新規ページで開き、ワークスペース上の
+  // ファイルが利用不可なら開くボタンを無効化し、ダウンロード可能ならダウンロードボタンを付ける。
   return (
     <div className={styles.root}>
       {changes.length > 0 && (
@@ -457,6 +501,8 @@ function TurnOutputsComponent({
   );
 }
 
+// 【補足】成果物 1 件のカード。種類・サイズ・変更有無のメタ情報と、ダウンロード／開く（プレビュー）
+// ボタンを表示する。
 function ArtifactCard({
   artifact,
   externalUrl,
@@ -478,6 +524,10 @@ function ArtifactCard({
   useEffect(() => {
     // StrictMode replays setup -> cleanup -> setup without re-running useRef's
     // initializer, so restore the flag or every download looks cancelled.
+    // 日本語
+    // StrictMode（開発時の React の検査モード）はセットアップ → クリーンアップ → セットアップを再実行するが、
+    // useRef の初期化子は再実行しない。そのためここでフラグを戻さないと、すべてのダウンロードが
+    // キャンセル済みに見えてしまう。
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
@@ -486,6 +536,8 @@ function ArtifactCard({
   const size = formatArtifactSize(artifact.sizeBytes);
   const blockedReason = getWorkspaceArtifactOpenBlockReason(artifact, t);
   const displayName = artifactDisplayName(artifact);
+  // 【補足】ダウンロード処理。isCancelled コールバック（アンマウント済みなら true）を渡し、
+  // 画面を離れた後の保存ダイアログやエラー表示を抑止する。失敗時は onError（無ければ console.error）。
   const handleDownload = async () => {
     if (!onDownload || downloading) return;
     setDownloading(true);
@@ -515,6 +567,16 @@ function ArtifactCard({
   // a live web-preview tab additionally needs the webPreview panel and a URL
   // parseWebPreviewUrl accepts, which the card cannot verify, so every other
   // publication keeps Open rather than risk promising a metadata-only view.
+  // 日本語
+  // 描画される成果物（HTML・Markdown・画像）はレンダリング済みプレビュータブで直接開くため、
+  // ボタン名を汎用の「開く」ではなく「プレビュー」にする。
+  // 外部 URL の成果物はパネル内でメタ情報と「開く」リンクしか表示しないので、種類上は描画対象でも「開く」のまま。
+  // 管理（managed）成果物は既定のパネルでは中身を持たない（メタ情報のみ）ため、埋め込み先ホストが
+  // プレビューを引き受ける場合を除き、これも「開く」のまま。
+  // 公開（published）成果物が「プレビュー」を約束できるのは、保存済みの web プレビューのスナップショットの場合だけ。
+  // ライブの web プレビュータブにはさらに webPreview パネルと parseWebPreviewUrl が受け付ける URL が必要だが、
+  // カードからはそれを確認できない。そのため、それ以外の公開物はメタ情報だけの表示を約束してしまう
+  // リスクを避け、「開く」のままにする。
   const rendered =
     isRenderedArtifact(artifact) &&
     artifact.storage !== 'external_url' &&
@@ -593,6 +655,8 @@ function ArtifactCard({
   );
 }
 
+// 【補足】スケジュールタスク 1 件のカード。cron 式を人間が読める文言にしたもの（describeCron）、
+// 繰り返し／一度きり、稼働中／一時停止の状態を表示する。
 function ScheduledTaskCard({
   task,
   scheduleLabel,
@@ -695,7 +759,11 @@ function ChevronIcon({ open }: { open: boolean }) {
   );
 }
 
+// 【補足】memo で包み、props が変わらない限り再描画しない（長い会話で全ターン分が並ぶため）。
 export const TurnOutputs = memo(TurnOutputsComponent);
+
+// 【補足】成果物が描画対象（HTML/Markdown/画像）で、同じターンでそのファイルの全内容を書いた差分があれば、
+// その内容をプレビュー用に返す。ディスクから読み直す前に即座にプレビューを表示するため【推測】。
 
 export function getArtifactPreviewContent(
   artifact: DaemonSessionArtifact,
@@ -712,6 +780,7 @@ export function getArtifactPreviewContent(
   return getFileChangePreviewContent(change);
 }
 
+// 【補足】最も新しい（末尾の）全内容の差分を後ろから探して返す。部分編集しか無ければ undefined。
 export function getFileChangePreviewContent(change: TurnOutputFileChange) {
   for (let index = change.diffs.length - 1; index >= 0; index--) {
     const diff = change.diffs[index];
@@ -726,6 +795,10 @@ function isRenderedArtifact(artifact: DaemonSessionArtifact) {
   // images): normalise mime parameters (text/html; charset=utf-8) and honour
   // image/* mime even when the path has no extension. PDF/DOCX/XLSX are
   // rendered by the panel through their own viewers but keep "Open" here.
+  // 日本語
+  // 「プレビュー」と表示する種類（HTML・Markdown・画像）について、パネル側の判定と揃える。
+  // MIME のパラメータ（text/html; charset=utf-8）を正規化し、パスに拡張子が無くても image/* の MIME なら画像とみなす。
+  // PDF/DOCX/XLSX はパネル側で専用ビューアにより描画されるが、ここでは「開く」のままにする。
   const mimeType = normalizeArtifactMimeType(artifact.mimeType);
   return (
     artifact.kind === 'html' ||
@@ -736,6 +809,7 @@ function isRenderedArtifact(artifact: DaemonSessionArtifact) {
   );
 }
 
+// 【補足】拡張子だけで描画対象ファイル（HTML/Markdown/画像）かを判定する。
 export function isRenderedFilePath(value: string) {
   const path = value.toLowerCase();
   return (
@@ -747,10 +821,13 @@ export function isRenderedFilePath(value: string) {
   );
 }
 
+// 【補足】差分レビュー画面でダウンロードボタンを出せるファイル（HTML/Markdown）か。
 export function isDownloadableReviewFilePath(value: string) {
   return /\.(?:html?|md|markdown)$/i.test(value);
 }
 
+// 【補足】ワークスペース上に実在する成果物だけダウンロード可能。戻り値の型 `artifact is ...` は
+// 型ガード（type guard）で、true を返したとき呼び出し側で workspacePath が string と確定する。
 function canDownloadArtifact(
   artifact: DaemonSessionArtifact,
 ): artifact is DaemonSessionArtifact & { workspacePath: string } {
@@ -761,6 +838,8 @@ function canDownloadArtifact(
   );
 }
 
+// 【補足】ワークスペース保存の成果物は、ファイルが存在する（available / changed）ときだけ開ける。
+// それ以外の保存形態（managed・published・external_url 等）は常に開ける扱い。
 export function canOpenWorkspaceArtifact(
   artifact: DaemonSessionArtifact,
 ): boolean {
@@ -775,6 +854,11 @@ export function canOpenWorkspaceArtifact(
  * a new page instead of the side panel. Only a URL the shell may hand to the
  * external opener qualifies, and published deliveries stay with the panel's
  * live preview (`handleTurnOutputOpen`).
+ *
+ * 日本語
+ * リンク成果物はリソースへの入り口なので、そのカードはサイドパネルではなく新しいページでアドレスを開く。
+ * 対象になるのは、シェルが外部オープナーに渡してよい URL だけである。また、公開（published）された配信物は
+ * パネルのライブプレビュー（App.tsx の `handleTurnOutputOpen`）で扱う。
  */
 export function getArtifactExternalUrl(
   artifact: DaemonSessionArtifact,
@@ -786,6 +870,7 @@ export function getArtifactExternalUrl(
   return isExternalOpenUrl(url) ? url : undefined;
 }
 
+// 【補足】成果物を開けない理由（ツールチップ用の文言）を返す。開けるなら undefined。
 export function getWorkspaceArtifactOpenBlockReason(
   artifact: DaemonSessionArtifact,
   t: (key: string, vars?: Record<string, string | number>) => string,
@@ -798,6 +883,7 @@ export function getWorkspaceArtifactOpenBlockReason(
     : t('turnOutputs.artifactMissing');
 }
 
+// 【補足】表示用にワークスペースの cwd 部分を取り除いた相対パスにする。
 export function displayPath(path: string, workspaceCwd?: string) {
   return stripWorkspacePath(path, workspaceCwd);
 }

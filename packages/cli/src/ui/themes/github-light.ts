@@ -4,8 +4,14 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: 組み込みテーマ「GitHub Light」（明るい背景向け）の定義。
+// GitHub の light 配色を基にした、シンタックスハイライト用の配色と UI の基本配色（ColorsTheme）を持つ。
+// '#458' のような 3 桁の 16 進表記は '#445588' の省略形（color-utils.ts の resolveColor() が受け付ける）。
+// theme-manager.ts の ThemeManager コンストラクタで組み込みテーマ一覧（availableThemes）に登録される。
 import { type ColorsTheme, Theme } from './theme.js';
 
+// 【補足】UI の基本配色（ColorsTheme 型。theme.ts で定義）。AccentYellowDim / AccentRedDim は
+// 控えめな警告・エラー表示用で、多くのテーマで共通の値を使っている。
 const githubLightColors: ColorsTheme = {
   type: 'light',
   Background: '#f8f8f8',
@@ -26,6 +32,9 @@ const githubLightColors: ColorsTheme = {
   GradientColors: ['#458', '#008080'],
 };
 
+// 【補足】Theme コンストラクタの引数: (表示名, 種類 'dark'|'light', highlight.js クラス名 → CSS スタイル, 基本配色)。
+// セマンティックカラー（第 5 引数）を省略しているため、Theme コンストラクタが基本配色から既定の割り当てを作る。
+// スタイルのうち Ink で使われるのは color だけで、fontStyle などは無視される（theme.ts の _buildColorMap 参照）。
 export const GitHubLight: Theme = new Theme(
   'GitHub Light',
   'light',
