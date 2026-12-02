@@ -29,11 +29,20 @@
 // Codex は最小限の環境で MCP サーバーを起動するため、設定やバナー、更新確認、HOME に依存する処理を介さない。
 // config.ts は毎回このコマンドを登録するので、MCP SDK と zod の読み込みは実行時まで遅らせ、session-send-mcp-server.ts が担当する。
 
+// 【補足】このファイルの役割（補足）: session_send の「軽い部分」を集めたモジュール。
+// - 定数（環境変数名・ツール名・モデル向け説明文）と、デーモンへの POST 処理 postSessionSend()。
+// - yargs 用のコマンド定義 sessionSendMcpCommand（../agents.ts が `qwen agents` 配下に登録。describe: false でヘルプに出さない）。
+// - ../../cli.ts の高速経路用の引数解析 readSessionSendMcpUrl()。
+// デーモン側でこのコマンドと URL・トークンを組み立てるのは ../../serve/session-agents/ 配下と
+// ../../serve/routes/session-agents.ts（POST の受け口）。
 import type { Argv, CommandModule } from 'yargs';
 
 export const SESSION_SEND_TOKEN_ENV = 'QWEN_SESSION_SEND_TOKEN';
 export const SESSION_SEND_TOOL_NAME = 'session_send';
 const POST_TIMEOUT_MS = 30_000;
+
+// 【補足】以下 2 つの文字列は MCP のツール説明としてモデル（LLM）にそのまま見せるプロンプトの一部。
+// 文面を変えるとモデルの振る舞い（いつ・どう session_send を使うか）が変わるため、評価が必要とされている。
 
 // TODO(multi-agent): model-facing text — needs eval before release
 // モデルに提示する文面なので、リリース前に評価が必要。
@@ -55,6 +64,9 @@ export async function postSessionSend(
   text: string,
   fetchImpl: typeof fetch = fetch,
 ): Promise<string> {
+  // 【補足】トークンが無ければ送信せずに失敗させる。成功（2xx）なら 'sent'。失敗時は、応答本文が JSON なら
+  // message（無ければ error）をステータスに添えてエラー文にする。30 秒で中断（AbortSignal.timeout）。
+  // fetchImpl はテストでモックに差し替えるための引数。
   if (!token) throw new Error(`${SESSION_SEND_TOKEN_ENV} is not set.`);
   const response = await fetchImpl(url, {
     method: 'POST',
@@ -86,6 +98,9 @@ interface SessionSendMcpArgs {
   url: string;
 }
 
+// 【補足】通常の yargs 経由でこのコマンドが実行された場合の定義（通常は cli.ts の高速経路が先に処理するので、
+// こちらは高速経路を通らない起動方法向けの受け皿）。`as unknown as Argv<...>` は yargs の型推論が
+// 引数型と合わないのを二段キャストで合わせているだけで、実行時の意味はない。
 export const sessionSendMcpCommand: CommandModule<object, SessionSendMcpArgs> =
   {
     command: 'session-send-mcp',
@@ -115,6 +130,8 @@ export const sessionSendMcpCommand: CommandModule<object, SessionSendMcpArgs> =
 export function readSessionSendMcpUrl(
   argv: readonly string[],
 ): string | undefined {
+  // 【補足】--url 以外のトークンが 1 つでもあれば即 undefined（想定外の引数は受け付けない厳格な解析）。
+  // --url が複数回あれば最後の値が残る。`url || undefined` で空文字も undefined に正規化する。
   let url: string | undefined;
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i]!;

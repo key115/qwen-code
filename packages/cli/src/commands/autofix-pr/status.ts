@@ -10,6 +10,16 @@
 // qwen autofix-pr status は各監視が記録した状態を、ロックも GitHub への問い合わせも使わずクローン内のファイルだけから読む。
 // /autofix-pr status と /autofix-pr resume は所有セッションを問わずすべての監視を確認できる。
 
+// 【補足】このファイルの役割: `qwen autofix-pr status [pr]` サブコマンドの実装。
+// - packages/cli/src/commands/autofix-pr.ts が statusCommand をサブコマンドとして登録する。
+// - runStatus() は packages/cli/src/serve/routes/autofix-pr-watches.ts（デーモンの HTTP ルート）からも
+//   git: false / session: null で呼ばれ、Web Shell の監視一覧の元データになる。
+// - バンドルスキル packages/core/src/skills/bundled/autofix-pr/SKILL.md は、このコマンドが出力する JSON を読んで状況を判断する。
+// - state.ts が決める .qwen/tmp/autofix-pr-<PR>-*.json などのファイルを読むだけで、ロック取得・GitHub API 呼び出し・
+//   状態の書き換えは一切しない（読み取り専用）。
+// - 関連: state.ts（状態ファイルの形式とパス）、cleanup.ts（unsavedWork）、worktree.ts（git の信頼性検査）、
+//   fix.ts（バックグラウンド修正エージェントのマーカー）、schedule.ts（監視間隔の既定値）。
+
 import { existsSync, readdirSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import type { CommandModule } from 'yargs';
@@ -40,6 +50,9 @@ import {
 } from './state.js';
 import { fixInFlight, fixSnapshotPath, readFixMarker } from './fix.js';
 
+// 【補足】1 つの監視（watch: 1 つの PR を自動修正のために定期チェックする設定）について、
+// status が JSON で返す 1 要素の形。Java の DTO に近いが、TypeScript の interface は実行時には存在しない
+// 型チェック専用の宣言。`string | null` のようなユニオン型で「値がない」状態を型として明示している。
 export interface WatchStatus {
   pr: number;
   repo: string;
@@ -120,6 +133,7 @@ export interface WatchStatus {
   } | null;
 }
 
+// 【補足】runStatus() の戻り値全体。`unreadable?:` の `?` は省略可能プロパティで、問題があったときだけ作られる。
 export interface StatusOutcome {
   /** When this was read, for comparing `lastCheck` with. */
   // lastCheck と比較する、今回の読み取り時刻。
@@ -162,11 +176,17 @@ function cursorOf(
   }
 }
 
+// 【補足】ISO 8601 形式の時刻 2 つのうち新しい方を返す。片方が null ならもう片方を返す
+// （`??` は左辺が null/undefined のときだけ右辺を使う Null 合体演算子）。
 function latest(a: string | null, b: string | null): string | null {
   if (a === null || b === null) return a ?? b;
   return Date.parse(a) >= Date.parse(b) ? a : b;
 }
 
+// 【補足】fix.ts が書く修正エージェントのマーカーを読み、WatchStatus.fix を組み立てる。
+// fresh は fixInFlight() が非 null、つまり試行がまだ実行中か、周期による引き取り待ちであることを示す。
+// `ReturnType<typeof autofixPrPaths>` は「関数 autofixPrPaths の戻り値の型」を取り出すユーティリティ型で、
+// 型を別途宣言せずに再利用するための TypeScript 固有の書き方。
 function fixOf(
   paths: ReturnType<typeof autofixPrPaths>,
   now: number,
@@ -180,6 +200,8 @@ function fixOf(
   };
 }
 
+// 【補足】ファイルの最終更新時刻（mtime）を ISO 文字列で返す。存在しない・読めない場合は null。
+// checked/snapshot ファイルの mtime を「最後に gate が実行された時刻」「最後に周期を準備した時刻」として使う。
 function modifiedAt(path: string): string | null {
   try {
     return statSync(path).mtime.toISOString();
@@ -188,6 +210,14 @@ function modifiedAt(path: string): string | null {
   }
 }
 
+// 【補足】status の本体。処理の流れ:
+//   1. 走査対象の作業ツリー（args.roots → args.root → cloneWorktreeRoots() の優先順）を決め、
+//      vouchedScanRoots() で本当にこのクローンに属するものだけに絞る。
+//   2. 各ルートの .qwen/tmp から状態ファイル名を探し、PR 番号 → ルートの対応表（rootByPr）を作る。
+//   3. PR 番号の昇順に状態ファイルを読み、gate カーソル・最終チェック時刻・作業ツリーの有無・
+//      git の信頼性・未保存の作業・修正エージェントの状態を集めて WatchStatus にする。
+//   4. 読めなかった PR は例外で全体を止めず、unreadable に理由付きで積む。
+// 引数はオブジェクト 1 つで受ける（Java のオーバーロードや名前付き引数の代わりによく使う TypeScript の書き方）。
 export function runStatus(args: {
   pr?: number;
   /** false skips `worktreeWork` (null), a git scan of the worktree. */
@@ -260,6 +290,8 @@ export function runStatus(args: {
       continue;
     }
     for (const pr of found) {
+      // 【補足】同じ PR の状態ファイルが複数のルートにある場合は先に見つけた方を使うが、
+      // 先の方の作業ツリーが消えていて後の方が実在するなら、後者に差し替える。
       const prev = rootByPr.get(pr);
       if (
         prev === undefined ||
@@ -271,6 +303,8 @@ export function runStatus(args: {
     }
   }
   const numbers = [...rootByPr.keys()].sort((a, b) => a - b);
+  // 【補足】args.session が undefined（未指定）なら現在のセッション ID を使い、null なら「どのセッションでもない」と扱う。
+  // TypeScript では undefined と null を別の値として区別できる点が Java と異なる。
   const session =
     args.session === undefined ? currentSessionId() : args.session;
   const now = Date.now();
@@ -314,6 +348,8 @@ export function runStatus(args: {
         preparedAt: state.preparedAt ?? null,
         thisSession: state.sessionId === session,
         lastCheck,
+        // 【補足】every は分単位の監視間隔。2 間隔分（ミリ秒換算で 2 * every * 60_000）以内にチェックがあれば
+        // 「最近チェックされた」と判定する。`60_000` の `_` は数値の桁区切りで、値は 60000。
         checkedRecently:
           lastCheck !== null &&
           now - Date.parse(lastCheck) < 2 * every * 60_000,
@@ -366,6 +402,7 @@ export function runStatus(args: {
       });
     } catch (err) {
       const message = (err as Error).message;
+      // 【補足】`??=` は左辺が null/undefined のときだけ代入する演算子。unreadable 配列を初回だけ作る。
       (outcome.unreadable ??= []).push({
         pr,
         // Whatever went wrong, it names the file and the way out.
@@ -379,6 +416,8 @@ export function runStatus(args: {
   return outcome;
 }
 
+// 【補足】yargs のサブコマンド定義。`qwen autofix-pr status [pr] [--no-work]` を受け取り、
+// runStatus() の結果を 1 行の JSON として標準出力に書く（人が読む表ではなく、スキルや UI が機械的に読む前提）。
 export const statusCommand: CommandModule = {
   command: 'status [pr]',
   describe:

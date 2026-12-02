@@ -7,6 +7,11 @@
 import { AuthType } from '../../core/contentGenerator.js';
 import type { ProviderConfig } from '../types.js';
 
+// 【補足】このファイルの役割: MiniMax（OpenAI 互換 API）のプロバイダープリセット定義。
+// 【補足】このファイルは ../all-providers.ts の ALL_PROVIDERS に登録され、CLI の認証ダイアログ（AuthDialog）と
+// プロバイダー設定ウィザード（packages/cli/src/ui/auth/）から参照される。各フィールドの意味は ../types.ts の ProviderConfig を参照。
+// baseUrl が配列（BaseUrlOption[]）なので、設定ウィザードで「International / China」の接続先を選ばせる。
+// imageOnly: true のモデル（image-01 等）は画像生成専用で、通常のチャット用モデルとしては使われない。
 export const minimaxProvider: ProviderConfig = {
   id: 'minimax',
   label: 'MiniMax API Key',

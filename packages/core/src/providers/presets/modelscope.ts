@@ -7,6 +7,10 @@
 import { AuthType } from '../../core/contentGenerator.js';
 import type { ProviderConfig } from '../types.js';
 
+// 【補足】このファイルの役割: ModelScope（魔搭）の API 推論サービス（OpenAI 互換）のプロバイダープリセット定義。
+// 【補足】このファイルは ../all-providers.ts の ALL_PROVIDERS に登録され、CLI の認証ダイアログ（AuthDialog）と
+// プロバイダー設定ウィザード（packages/cli/src/ui/auth/）から参照される。各フィールドの意味は ../types.ts の ProviderConfig を参照。
+// モデル ID は ModelScope 上の「組織名/モデル名」形式。modelsEditable: true なのでユーザーがモデルを追加・削除できる。
 export const modelscopeProvider: ProviderConfig = {
   id: 'modelscope',
   label: 'ModelScope API Key',

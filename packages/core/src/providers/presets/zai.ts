@@ -7,6 +7,10 @@
 import { AuthType } from '../../core/contentGenerator.js';
 import type { ProviderConfig } from '../types.js';
 
+// 【補足】このファイルの役割: Z.AI（GLM シリーズ、OpenAI 互換 API）のプロバイダープリセット定義。
+// 【補足】このファイルは ../all-providers.ts の ALL_PROVIDERS に登録され、CLI の認証ダイアログ（AuthDialog）と
+// プロバイダー設定ウィザード（packages/cli/src/ui/auth/）から参照される。各フィールドの意味は ../types.ts の ProviderConfig を参照。
+// baseUrl は通常の API キー用エンドポイントと Coding Plan（コーディング向け定額プラン）用エンドポイントから選ぶ。
 export const zaiProvider: ProviderConfig = {
   id: 'zai',
   label: 'Z.AI API Key',

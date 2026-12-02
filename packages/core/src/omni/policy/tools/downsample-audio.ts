@@ -4,6 +4,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: `omni_downsample_audio` ツールの実装。音声を ffmpeg で低ビットレート・
+// 低サンプルレート・少ないチャンネル数の AAC（.m4a）に再エンコードし、サイズを小さくする非可逆な劣化ツール。
+// 各目標値は元音声の値を超えないよう制限（clamp）し、「アップサンプリング」で逆に大きくなることを防ぐ。
+// 開示テキストには実際に起きた損失（高域の欠落、チャンネル合成など）だけを書く（決定事項 D8 の正確性）。
+// 共通基盤は media-policy-tool.ts、ffmpeg/ffprobe は packages/core/src/omni/ffmpeg.ts。登録は config.ts。
+
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import type {
@@ -33,22 +39,25 @@ import {
 
 export const OMNI_DOWNSAMPLE_AUDIO_TOOL_NAME = ToolNames.OMNI_DOWNSAMPLE_AUDIO;
 
-/** Fixed-call default parameters (mapping doc §6). */
+/** Fixed-call default parameters (mapping doc §6). （固定呼び出し時の既定パラメータ（マッピング文書 §6）。
+ * 【補足】既定は 64kbps / 16kHz / モノラル — 音声理解には十分で、サイズを大きく削減できる値。） */
 export const DOWNSAMPLE_AUDIO_DEFAULTS = {
   bitrateKbps: 64,
   sampleRateHz: 16_000,
   channels: 1,
 } as const;
 
+// 【補足】ツール引数の型。どれも省略時は DOWNSAMPLE_AUDIO_DEFAULTS が使われる。
 export interface DownsampleAudioParams extends MediaPolicyIoParams {
-  /** Output bit rate in kbit/s. */
+  /** Output bit rate in kbit/s. （出力ビットレート（kbit/s）。） */
   bitrateKbps?: number;
-  /** Output sample rate in Hz. */
+  /** Output sample rate in Hz. （出力サンプルレート（Hz）。） */
   sampleRateHz?: number;
-  /** Output channel count. */
+  /** Output channel count. （出力チャンネル数。） */
   channels?: number;
 }
 
+// 【補足】調整可能パラメータの JSON Schema（ツール引数スキーマと settingsSchema で共用）。
 const TUNABLE_SCHEMA_PROPERTIES = {
   bitrateKbps: {
     type: 'number',
@@ -68,6 +77,7 @@ const TUNABLE_SCHEMA_PROPERTIES = {
   },
 } as const;
 
+// 【補足】メディアポリシー記述子: 入力は音声、出力は audio/mp4 のメディア（非可逆・必須）と開示テキスト。
 const DESCRIPTOR: MediaPolicyToolDescriptor = {
   kind: 'media_policy',
   version: '1',
@@ -88,6 +98,7 @@ const DESCRIPTOR: MediaPolicyToolDescriptor = {
   },
 };
 
+// 【補足】1 回のダウンサンプル呼び出し。OmniDownsampleAudioTool.createInvocation() で生成される。
 class DownsampleAudioInvocation extends BaseMediaPolicyToolInvocation<DownsampleAudioParams> {
   constructor(
     params: DownsampleAudioParams,
@@ -123,6 +134,13 @@ class DownsampleAudioInvocation extends BaseMediaPolicyToolInvocation<Downsample
       // clamp, a source already below the targets re-encodes into a
       // LARGER derivative that the transport guard counts as progress,
       // under a disclosure claiming losses that never happened.
+      //
+      // 日本語
+      // 決して「アップサンプリング」しない: 各目標値をプローブした元の値で制限する（downsample-image の
+      // withoutEnlargement や、downscale-video の probe.height に対する Math.min と同じガード）。この制限が
+      // ないと、すでに目標値を下回る元音声が「より大きい」派生物に再エンコードされ、それを転送ガードは前進と
+      // 数えてしまい、しかも開示テキストは起きてもいない損失を主張することになる。
+      // 【補足】ffprobe の bitRate は bit/s 単位なので /1000 で kbps に換算している。
       const bitrateKbps =
         probe.bitRate !== undefined
           ? Math.min(requestedBitrateKbps, Math.ceil(probe.bitRate / 1000))
@@ -151,6 +169,8 @@ class DownsampleAudioInvocation extends BaseMediaPolicyToolInvocation<Downsample
           this.params.inputPath,
           // Audio-only output: a cover-art video stream would otherwise be
           // carried along (and can even fail the m4a mux).
+          // （音声のみを出力する: そうしないとカバーアートの映像ストリームが一緒に運ばれてしまう
+          // （m4a への多重化（mux）を失敗させることさえある）。）
           '-vn',
           '-c:a',
           'aac',
@@ -164,6 +184,7 @@ class DownsampleAudioInvocation extends BaseMediaPolicyToolInvocation<Downsample
         ],
         { signal, timeoutMs: this.timeoutMs },
       );
+      // 【補足】runFfmpeg は reject しないため、中断 → 終了コードの順で明示的に確認する。
       if (signal.aborted) {
         return mediaPolicyToolError('audio downsampling aborted');
       }
@@ -187,6 +208,14 @@ class DownsampleAudioInvocation extends BaseMediaPolicyToolInvocation<Downsample
       // channel drop merges the stereo image; and when the clamps left
       // every parameter at the source's own values the only change is
       // the lossy re-encode itself.
+      //
+      // 日本語
+      // D8 の正確性: 実際に起きた損失だけを主張する。サンプルレートやビットレートの低下は高周波の細部を
+      // 失わせ、チャンネル数の低下はステレオ像を 1 つに合成する。制限の結果すべてのパラメータが元の値のままなら、
+      // 変化は非可逆な再エンコードそのものだけである。
+      // 【補足】損失文言（中国語）: '高频细节丢失' = 高域の細部が失われた、'声道合并' = チャンネルを合成、
+      // '重新编码压缩' = 再エンコードによる圧縮。開示例: 「原 320kbps/44kHz 立体声 → 64kbps/16kHz 单声道，
+      // 高频细节丢失，声道合并」。
       const drops: string[] = [];
       if (
         (probe.bitRate !== undefined &&
@@ -201,6 +230,7 @@ class DownsampleAudioInvocation extends BaseMediaPolicyToolInvocation<Downsample
       const lossNote = drops.length > 0 ? drops.join('，') : '重新编码压缩';
       const disclosure = `原 ${originalBitrate}${originalRate}${describeChannels(probe.channels)} → ${bitrateKbps}kbps/${Math.round(sampleRateHz / 1000)}kHz${describeChannels(channels)}，${lossNote}`;
 
+      // 【補足】outputFileName は上の outputPath と同じ引数で再計算している（同じ名前になる純粋関数）。
       return mediaPolicyToolSuccess({
         outputDir: this.params.outputDir,
         outputFileName: policyOutputFileName({
@@ -224,6 +254,10 @@ class DownsampleAudioInvocation extends BaseMediaPolicyToolInvocation<Downsample
  * `omni_downsample_audio` — lossy audio degradation (ffmpeg): re-encode
  * to AAC at a low bit rate, sample rate, and channel count (mapping doc
  * §6).
+ *
+ * 日本語
+ * `omni_downsample_audio` — 非可逆な音声の劣化（ffmpeg）: 低いビットレート、サンプルレート、チャンネル数の
+ * AAC に再エンコードする（マッピング文書 §6）。
  */
 export class OmniDownsampleAudioTool extends BaseMediaPolicyTool<DownsampleAudioParams> {
   constructor(config: MediaPolicyToolConfigView) {
@@ -249,6 +283,7 @@ export class OmniDownsampleAudioTool extends BaseMediaPolicyTool<DownsampleAudio
     return DESCRIPTOR;
   }
 
+  // 【補足】呼び出しごとにタイムアウトを解決して Invocation を作る。
   protected createInvocation(
     params: DownsampleAudioParams,
   ): ToolInvocation<DownsampleAudioParams, ToolResult> {

@@ -23,6 +23,15 @@ import { ToolDisplayNames, ToolNames } from './tool-names.js';
 import type { ToolInvocation, ToolLocation, ToolResult } from './tools.js';
 import { BaseDeclarativeTool, BaseToolInvocation, Kind } from './tools.js';
 
+// 【補足】このファイルの役割: zoom_image ツール（画像の一部を切り出して拡大表示する読み取り専用ツール）の実装。
+// LLM が画像内の小さな文字・数値・図の細部を確認したいときに呼ぶ。座標は表示画像に対して 0〜1000 に
+// 正規化した整数で指定し、常に元のフル解像度画像を基準とする。
+// 実際の切り出し・リサイズ処理は packages/core/src/utils/image-view.ts の renderNormalizedImageCrop() が行う。
+// 登録箇所: packages/core/src/config/config.ts の registerLazy(ToolNames.ZOOM_IMAGE, ...)（遅延 import）。
+// ツール実装の基本構造: BaseDeclarativeTool（ツール定義・パラメータ検証）が createInvocation() で
+// BaseToolInvocation（1 回の呼び出し。権限判定・実行）を生成する、という 2 段構成。
+
+// 【補足】ツールのパラメータ。(x1,y1) が左上、(x2,y2) が右下（いずれも 0〜1000 の正規化座標）。
 export interface ZoomImageParams {
   file_path: string;
   x1: number;
@@ -31,6 +40,8 @@ export interface ZoomImageParams {
   y2: number;
 }
 
+// 【補足】失敗時の ToolResult を作る。llmContent（モデルに返す内容）と returnDisplay（UI 表示）に同じメッセージを入れ、
+// error にエラー種別を付ける。
 function failureResult(message: string, type: ToolErrorType): ToolResult {
   return {
     llmContent: message,
@@ -39,6 +50,9 @@ function failureResult(message: string, type: ToolErrorType): ToolResult {
   };
 }
 
+// 【補足】1 回分のツール呼び出しを表すクラス。
+// constructor の `private readonly config: Config` はパラメータプロパティ（parameter property）で、
+// 引数宣言と同時にフィールドを定義・代入する TypeScript 独自の構文（Java ならフィールド宣言＋代入が必要）。
 class ZoomImageInvocation extends BaseToolInvocation<
   ZoomImageParams,
   ToolResult
@@ -50,6 +64,7 @@ class ZoomImageInvocation extends BaseToolInvocation<
     super(params);
   }
 
+  // 【補足】UI の確認ダイアログ等に表示する短い説明（相対パスと座標）。
   override getDescription(): string {
     const relativePath = makeRelative(
       this.params.file_path,
@@ -62,12 +77,19 @@ class ZoomImageInvocation extends BaseToolInvocation<
     return [{ path: this.params.file_path }];
   }
 
+  // 【補足】既定の権限判定は通常のファイル読み取りと同じルール（packages/core/src/tools/file-read-permission.ts）に従う。
   override getDefaultPermission(): Promise<PermissionDecision> {
     return Promise.resolve(
       getFileReadDefaultPermission(this.config, this.params.file_path),
     );
   }
 
+  // 【補足】実行本体。処理の流れ:
+  // 1. 中断済みなら即座に例外（throwIfAborted）。
+  // 2. 現在のモデルが画像入力に対応していなければ失敗を返す（拡大画像を渡しても読めないため）。
+  // 3. renderNormalizedImageCrop で切り出し・拡大した画像を得る。失敗時は ImageViewError のコードを
+  //    ToolErrorType に対応付けて失敗結果を返す。
+  // 4. 説明テキストと画像（base64 の inlineData）を Part 配列として LLM に返し、テレメトリにファイル読み取りを記録する。
   override async execute(signal: AbortSignal): Promise<ToolResult> {
     signal.throwIfAborted();
     if (this.config.getEffectiveInputModalities().image !== true) {
@@ -76,6 +98,7 @@ class ZoomImageInvocation extends BaseToolInvocation<
         ToolErrorType.READ_CONTENT_FAILURE,
       );
     }
+    // 【補足】Awaited<ReturnType<typeof fn>> は「fn の戻り値 Promise が解決した後の型」を取り出す型演算。
     let view: Awaited<ReturnType<typeof renderNormalizedImageCrop>>;
     try {
       view = await renderNormalizedImageCrop(
@@ -84,6 +107,7 @@ class ZoomImageInvocation extends BaseToolInvocation<
         signal,
       );
     } catch (error) {
+      // 【補足】中断による失敗はツールエラーではなく中断として上位に伝える。
       signal.throwIfAborted();
       const message =
         error instanceof Error ? error.message : 'Failed to decode image.';
@@ -111,6 +135,7 @@ class ZoomImageInvocation extends BaseToolInvocation<
       `Oriented source: ${view.sourceWidth}x${view.sourceHeight}; source crop: ` +
       `${view.selectedWidth}x${view.selectedHeight}; returned view: ` +
       `${view.outputWidth}x${view.outputHeight}.`;
+    // 【補足】Gemini 形式の Part 配列。テキスト Part と画像 Part（inlineData）を並べてモデルに渡す。
     const llmContent: Part[] = [
       { text },
       {
@@ -141,6 +166,8 @@ class ZoomImageInvocation extends BaseToolInvocation<
   }
 }
 
+// 【補足】ツール定義クラス。名前・説明・JSON スキーマ（モデルに提示する関数宣言）を持ち、
+// パラメータ検証の後に ZoomImageInvocation を生成する。
 export class ZoomImageTool extends BaseDeclarativeTool<
   ZoomImageParams,
   ToolResult
@@ -187,6 +214,9 @@ export class ZoomImageTool extends BaseDeclarativeTool<
         },
         required: ['file_path', 'x1', 'y1', 'x2', 'y2'],
       },
+      // 【補足】以下の位置引数は DeclarativeTool のコンストラクター（packages/core/src/tools/tools.ts）に対応:
+      // isOutputMarkdown=true, canUpdateOutput=false, shouldDefer=true（初期の関数宣言リストから外し、
+      // ToolSearch 経由で必要時に発見させる）, alwaysLoad=false, searchHint（ToolSearch 用キーワード）。
       true,
       false,
       true,
@@ -195,6 +225,9 @@ export class ZoomImageTool extends BaseDeclarativeTool<
     );
   }
 
+  // 【補足】実行前のパラメータ検証。エラーメッセージ文字列を返すと呼び出しは拒否され、null なら合格。
+  // 絶対パス必須・座標の大小関係・.qwenignore による除外を確認する。
+  // 【補足】params.file_path をここで書き換えて（trim と unescapePath）正規化している点に注意（副作用あり）。
   protected override validateToolParamValues(
     params: ZoomImageParams,
   ): string | null {

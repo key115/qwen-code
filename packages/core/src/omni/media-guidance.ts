@@ -147,13 +147,11 @@ const MEDIA_TOOL_CAPABILITIES: ReadonlyArray<[string, string]> = [
 function collectPolicyDescriptions(config: Config): string[] {
   const policies = config.getOmniProcessingConfig?.()?.fixedPolicies;
   if (!policies) return [];
-  return (
-    [...policies]
-      .sort((a, b) => b.priority - a.priority || a.id.localeCompare(b.id))
-      .map((p) => p.description)
-      // 【補足】`(d): d is string` は型ガード付きの filter。結果の型が string[] に絞り込まれる。
-      .filter((d): d is string => typeof d === 'string' && d.length > 0)
-  );
+  // 【補足】`(d): d is string` は型ガード付きの filter。結果の型が string[] に絞り込まれる。
+  return [...policies]
+    .sort((a, b) => b.priority - a.priority || a.id.localeCompare(b.id))
+    .map((p) => p.description)
+    .filter((d): d is string => typeof d === 'string' && d.length > 0);
 }
 
 /**

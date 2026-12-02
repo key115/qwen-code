@@ -22,6 +22,19 @@ import type {
 } from './types.js';
 import type { ToolExecutionStatus } from '../core/turn.js';
 
+// 【補足】このファイルの役割: OpenTelemetry のメトリクス（Counter = 累積カウンタ、Histogram = 値の分布）
+// を定義・生成し、各種イベントの数値を記録する record*() 関数群を提供する。
+// - 初期化: packages/core/src/telemetry/sdk.ts の initializeTelemetry() が SDK 起動後に
+//   initializeMetrics(config) を呼び、ここで全メトリクス計器（instrument）を生成する。
+// - 記録: 主に packages/core/src/telemetry/loggers.ts の log*() 関数が、ログ出力と同時に
+//   record*Metrics() を呼ぶ（例: logToolCall → recordToolCallMetrics）。
+// - getMeter() は daemon-metrics.ts / event-loop-lag-metrics.ts など他のメトリクスモジュールも共有する。
+// 計器はモジュールスコープの `let` 変数に保持され、初期化前やテレメトリ無効時は undefined のまま。
+// そのため record*() は冒頭で「未初期化なら何もしない（no-op）」ガードを持つ。
+// メトリクス名はすべて `${SERVICE_NAME}.xxx`（SERVICE_NAME は constants.ts、例: 'qwen-code'）の形式。
+
+// 【補足】以下はメトリクス名の定数。OTLP バックエンド（Prometheus 等）上での系列名になるため、
+// 変更すると既存ダッシュボードとの互換性が失われる点に注意。
 const TOOL_RESULT_CHARS = `${SERVICE_NAME}.tool.result.chars`;
 const TOOL_RESULT_TOKENS = `${SERVICE_NAME}.tool.result.tokens`;
 const TOOL_CALL_COUNT = `${SERVICE_NAME}.tool.call.count`;
@@ -37,16 +50,22 @@ const CONTENT_RETRY_COUNT = `${SERVICE_NAME}.chat.content_retry.count`;
 const CONTENT_RETRY_FAILURE_COUNT = `${SERVICE_NAME}.chat.content_retry_failure.count`;
 // Phase 4b — Counts HTTP-status retries emitted by `retryWithBackoff` at LLM
 // call sites. Tagged by `model` so operators can graph per-model retry rate.
+// フェーズ 4b — LLM 呼び出し箇所で `retryWithBackoff` が行う HTTP ステータス起因の
+// リトライ回数を数える。`model` でタグ付けし、運用者がモデル別のリトライ率をグラフ化できるようにする。
 const API_RETRY_COUNT = `${SERVICE_NAME}.api.retry.count`;
 const MODEL_SLASH_COMMAND_CALL_COUNT = `${SERVICE_NAME}.slash_command.model.call_count`;
 export const SUBAGENT_EXECUTION_COUNT = `${SERVICE_NAME}.subagent.execution.count`;
 
 // Goal Metrics
+// Goal（ゴール機能）関連のメトリクス
 const GOAL_TRANSITION_COUNT = `${SERVICE_NAME}.goal.transition.count`;
 const GOAL_TOKENS_USED = `${SERVICE_NAME}.goal.tokens_used`;
 const GOAL_TURN_COUNT = `${SERVICE_NAME}.goal.turn_count`;
 
-/** The Goal stops a user reads as the end of a run. */
+/** The Goal stops a user reads as the end of a run. （ユーザーが「実行の終わり」と受け取る Goal の停止理由。） */
+// 【補足】Extract<Union, Subset> はユニオン型から指定したメンバーだけを取り出すユーティリティ型。
+// 下の isGoalOutcomeCause は戻り値型が `cause is GoalOutcomeCause` の「型ガード（type guard）」で、
+// true を返した分岐内では cause がこの絞り込まれた型として扱われる（Java の instanceof 後のキャストが不要になるイメージ）。
 type GoalOutcomeCause = Extract<
   GoalStateEventCause,
   'complete' | 'blocked' | 'usage_limited'
@@ -60,6 +79,7 @@ function isGoalOutcomeCause(
 }
 
 // Arena Metrics
+// Arena（複数モデルを競わせる機能）関連のメトリクス
 const ARENA_SESSION_COUNT = `${SERVICE_NAME}.arena.session.count`;
 const ARENA_SESSION_DURATION = `${SERVICE_NAME}.arena.session.duration`;
 const ARENA_AGENT_COUNT = `${SERVICE_NAME}.arena.agent.count`;
@@ -68,6 +88,7 @@ const ARENA_AGENT_TOKENS = `${SERVICE_NAME}.arena.agent.tokens`;
 const ARENA_RESULT_SELECTED = `${SERVICE_NAME}.arena.result.selected`;
 
 // Performance Monitoring Metrics
+// パフォーマンス監視用メトリクス
 const STARTUP_TIME = `${SERVICE_NAME}.startup.duration`;
 const MEMORY_USAGE = `${SERVICE_NAME}.memory.usage`;
 const CPU_USAGE = `${SERVICE_NAME}.cpu.usage`;
@@ -81,6 +102,7 @@ const REGRESSION_PERCENTAGE_CHANGE = `${SERVICE_NAME}.performance.regression.per
 const BASELINE_COMPARISON = `${SERVICE_NAME}.performance.baseline.comparison`;
 
 // Auto-Memory Metrics
+// 自動メモリ（Auto-Memory）機能関連のメトリクス
 const MEMORY_EXTRACT_COUNT = `${SERVICE_NAME}.memory.extract.count`;
 const MEMORY_EXTRACT_DURATION = `${SERVICE_NAME}.memory.extract.duration`;
 const MEMORY_DREAM_COUNT = `${SERVICE_NAME}.memory.dream.count`;
@@ -100,6 +122,15 @@ const baseMetricDefinition = {
   // can enable QWEN_TELEMETRY_METRICS_INCLUDE_SESSION_ID or
   // telemetry.metrics.includeSessionId. Spans and logs always carry
   // session.id for trace/log correlation.
+  //
+  // 日本語
+  // メトリクスへの session.id 付与はオプトイン（明示的に有効化した場合のみ）。セッションごとに
+  // 新しい値になるため、デフォルトで付けるとどのメトリクスバックエンドでも時系列（time series）が
+  // 際限なく増殖（カーディナリティ爆発）してしまう。セッション単位でメトリクスを切り分けたい運用者は
+  // QWEN_TELEMETRY_METRICS_INCLUDE_SESSION_ID または telemetry.metrics.includeSessionId を有効にできる。
+  // スパンとログはトレース/ログの相関付けのため、常に session.id を持つ。
+  //
+  // 【補足】getCommonAttributes() は全 record*() 関数が属性の先頭にスプレッドする「共通属性」。
   getCommonAttributes: (config: TelemetryRuntimeConfig): Attributes => {
     const out: Attributes = {};
     if (config.getTelemetryMetricsIncludeSessionId()) {
@@ -109,6 +140,11 @@ const baseMetricDefinition = {
   },
 };
 
+// 【補足】Counter（単調増加カウンタ）の定義表。キーがメトリクス名、値が生成オプションと
+// assign（生成した計器をモジュール変数へ代入するコールバック）。initializeMetrics() がこの表を
+// ループして一括生成する。`attributes: {} as {...}` は実行時には空オブジェクトだが、型情報だけを
+// 運ぶためのダミーで、下の MetricDefinitions 型が各メトリクスの属性型を取り出すのに使う。
+// `[TOOL_CALL_COUNT]: ...` は計算プロパティ名（computed property name）で、定数の値をキーにする構文。
 const COUNTER_DEFINITIONS = {
   [TOOL_CALL_COUNT]: {
     description:
@@ -226,6 +262,9 @@ const COUNTER_DEFINITIONS = {
   },
 } as const;
 
+// 【補足】Histogram（値の分布: 件数・合計・バケット別件数）の定義表。unit は単位
+// （'{token}' のような波括弧は UCUM 形式の「注記付き無次元単位」）。advice.explicitBucketBoundaries は
+// バケット境界の推奨値で、Goal のトークン数のように桁が大きく変わる値を適切に集計するために指定している。
 const HISTOGRAM_DEFINITIONS = {
   [TOOL_RESULT_CHARS]: {
     description: 'Raw and injected textual tool-result characters per call.',
@@ -304,6 +343,7 @@ const HISTOGRAM_DEFINITIONS = {
   },
 } as const;
 
+// 【補足】パフォーマンス監視用の定義表。initializePerformanceMonitoring() で、テレメトリ有効時のみ生成される。
 const PERFORMANCE_COUNTER_DEFINITIONS = {
   [REGRESSION_DETECTION]: {
     description: 'Performance regression detection events.',
@@ -426,6 +466,10 @@ const PERFORMANCE_HISTOGRAM_DEFINITIONS = {
   },
 } as const;
 
+// 【補足】4 つの定義表の型を交差型（&）で合成し、マップ型（mapped type）`[K in keyof ...]` で
+// 「メトリクス名 → { attributes: 属性型 }」の型を作る。record*() の引数型を
+// `MetricDefinitions[typeof TOOL_CALL_COUNT]['attributes']` のように書くことで、
+// 定義表の属性型と記録時の引数型を一箇所で同期させている（Java ならジェネリクス付きの定数クラスに相当）。
 type AllMetricDefs = typeof COUNTER_DEFINITIONS &
   typeof HISTOGRAM_DEFINITIONS &
   typeof PERFORMANCE_COUNTER_DEFINITIONS &
@@ -437,6 +481,7 @@ export type MetricDefinitions = {
   };
 };
 
+// 【補足】以下の enum は値が文字列の「文字列 enum」。メトリクス属性値としてそのまま送信される。
 export enum FileOperation {
   CREATE = 'create',
   READ = 'read',
@@ -473,6 +518,8 @@ export enum ApiRequestPhase {
   TOKEN_PROCESSING = 'token_processing',
 }
 
+// 【補足】計器（instrument）を保持するモジュールスコープ変数群。Java のクラスの static フィールドに近い。
+// 定義表の assign コールバック、または initializeMetrics() 内の直接代入で設定される。
 let cliMeter: Meter | undefined;
 let toolCallCounter: Counter | undefined;
 let toolExecutionCounter: Counter | undefined;
@@ -496,8 +543,9 @@ let goalTurnCountHistogram: Histogram | undefined;
 let modelSlashCommandCallCounter: Counter | undefined;
 
 // Performance Monitoring Metrics
+// パフォーマンス監視用メトリクス
 let startupTimeHistogram: Histogram | undefined;
-let memoryUsageGauge: Histogram | undefined; // Using Histogram until ObservableGauge is available
+let memoryUsageGauge: Histogram | undefined; // Using Histogram until ObservableGauge is available （ObservableGauge が使えるようになるまでは Histogram で代用）
 let cpuUsageGauge: Histogram | undefined;
 let toolQueueDepthGauge: Histogram | undefined;
 let toolExecutionBreakdownHistogram: Histogram | undefined;
@@ -508,6 +556,7 @@ let regressionDetectionCounter: Counter | undefined;
 let regressionPercentageChangeHistogram: Histogram | undefined;
 let baselineComparisonHistogram: Histogram | undefined;
 // Arena Metrics
+// Arena 関連メトリクス
 let arenaSessionCounter: Counter | undefined;
 let arenaSessionDurationHistogram: Histogram | undefined;
 let arenaAgentCounter: Counter | undefined;
@@ -516,6 +565,7 @@ let arenaAgentTokensCounter: Counter | undefined;
 let arenaResultSelectedCounter: Counter | undefined;
 
 // Auto-Memory Metrics
+// 自動メモリ関連メトリクス
 let memoryExtractCounter: Counter | undefined;
 let memoryExtractDurationHistogram: Histogram | undefined;
 let memoryDreamCounter: Counter | undefined;
@@ -528,9 +578,14 @@ let channelMemoryRecallSelectedCountHistogram: Histogram | undefined;
 let memoryRecallDeliveryCounter: Counter | undefined;
 let memoryRecallDeliveryLatencyHistogram: Histogram | undefined;
 
+// 【補足】二重初期化防止フラグと、パフォーマンス監視が有効かどうかのフラグ。
+// record*() はこれらを確認し、無効時は何も記録しない。
 let isMetricsInitialized = false;
 let isPerformanceMonitoringEnabled = false;
 
+// 【補足】サービス名で Meter（計器を作るファクトリ）を遅延取得してキャッシュする。
+// OpenTelemetry の API は SDK 未登録でも no-op 実装を返すため、ここで例外になることはない。
+// 戻り値型は `| undefined` だが実際には常に Meter が返る。
 export function getMeter(): Meter | undefined {
   if (!cliMeter) {
     cliMeter = metrics.getMeter(SERVICE_NAME);
@@ -538,6 +593,10 @@ export function getMeter(): Meter | undefined {
   return cliMeter;
 }
 
+// 【補足】全メトリクス計器を生成する。sdk.ts の initializeTelemetry() から SDK 起動成功後に 1 回呼ばれる。
+// 手順: 1. Counter 定義表から生成 → 2. サブエージェント/Arena の計器を個別生成 →
+// 3. Histogram 定義表から生成 → 4. セッション開始を 1 カウント → 5. 自動メモリ系を生成 →
+// 6. パフォーマンス監視系を生成 → 7. 初期化済みフラグを立てる。
 export function initializeMetrics(config: TelemetryRuntimeConfig): void {
   if (isMetricsInitialized) return;
 
@@ -545,6 +604,8 @@ export function initializeMetrics(config: TelemetryRuntimeConfig): void {
   if (!meter) return;
 
   // Initialize core metrics
+  // コアメトリクスを初期化する
+  // 【補足】Object.entries() は [キー, 値] の配列を返す。分割代入で値オブジェクトから必要なプロパティだけ取り出している。
   Object.entries(COUNTER_DEFINITIONS).forEach(
     ([name, { description, valueType, assign }]) => {
       assign(meter.createCounter(name, { description, valueType }));
@@ -557,6 +618,7 @@ export function initializeMetrics(config: TelemetryRuntimeConfig): void {
   });
 
   // Arena metrics
+  // Arena 関連メトリクス
   arenaSessionCounter = meter.createCounter(ARENA_SESSION_COUNT, {
     description: 'Counts arena sessions by status and display backend.',
     valueType: ValueType.INT,
@@ -594,15 +656,20 @@ export function initializeMetrics(config: TelemetryRuntimeConfig): void {
         description,
         unit,
         valueType,
+        // 【補足】`'advice' in definition` は「advice プロパティを持つ定義だけ」を判定する in 演算子による型ガード。
+        // Goal 系のヒストグラムにだけバケット境界の推奨値を渡す。
         ...('advice' in definition ? { advice: definition.advice } : {}),
       }),
     );
   });
 
   // Increment session counter after all metrics are initialized
+  // 全メトリクスの初期化後にセッションカウンタを 1 増やす
+  // 【補足】初期化はプロセス（セッション）ごとに 1 回なので、これが「セッション開始数」になる。
   sessionCounter?.add(1, baseMetricDefinition.getCommonAttributes(config));
 
   // Auto-Memory metrics
+  // 自動メモリ関連メトリクス
   memoryExtractCounter = meter.createCounter(MEMORY_EXTRACT_COUNT, {
     description:
       'Counts auto-memory extraction runs, tagged by trigger and status.',
@@ -682,6 +749,7 @@ export function initializeMetrics(config: TelemetryRuntimeConfig): void {
     },
   );
   // Initialize performance monitoring metrics if enabled
+  // 有効であればパフォーマンス監視メトリクスを初期化する
   initializePerformanceMonitoring(config);
 
   isMetricsInitialized = true;
@@ -694,6 +762,16 @@ export function initializeMetrics(config: TelemetryRuntimeConfig): void {
  * The Goal id and revision stay on the log record: every Goal is a new value,
  * the same unbounded time-series fan-out the opt-in `session.id` guards
  * against.
+ *
+ * 日本語
+ * Goal の状態遷移を 1 件カウントし、ユーザーが「実行の終わり」と受け取る 3 つの結末
+ * （complete / blocked / usage_limited）の場合は、そこに至るまでに Goal が消費した量
+ * （トークン数・ターン数）を記録する。
+ *
+ * Goal の id とリビジョンはログレコード側にだけ残す。Goal ごとに新しい値になるため、
+ * オプトインの `session.id` が防いでいるのと同じ「時系列の際限ない増殖」を招くから。
+ *
+ * 【補足】loggers.ts の logGoalState() から呼ばれる。
  */
 export function recordGoalStateMetrics(
   config: Config,
@@ -718,6 +796,9 @@ export function recordGoalStateMetrics(
   }
 }
 
+// 【補足】以下の record*Metrics() はいずれも loggers.ts の対応する log*() 関数から呼ばれる。
+// 共通パターン: 1. 計器が未生成 or 未初期化なら即 return → 2. 共通属性 + 個別属性を合成 →
+// 3. Counter.add(値, 属性) / Histogram.record(値, 属性) で記録。
 export function recordChatCompressionMetrics(
   config: Config,
   attributes: MetricDefinitions[typeof EVENT_CHAT_COMPRESSION]['attributes'],
@@ -729,6 +810,9 @@ export function recordChatCompressionMetrics(
   });
 }
 
+// 【補足】ツール結果のサイズ（文字数・推定トークン数）を記録する。phase 属性で
+// 'raw'（ツールが返した生の結果、省略され得る）と 'injected'（切り詰め後、実際に LLM へ渡した結果）を区別する。
+// 両者を比較すると、切り詰め（truncation）でどれだけコンテキストを節約できたかが分かる。
 export function recordToolResultSizeMetrics(
   config: Config,
   event: ToolResultSizeEvent,
@@ -771,9 +855,12 @@ export function recordToolCallMetrics(
   const metricAttributes: Attributes = {
     ...baseMetricDefinition.getCommonAttributes(config),
     ...attributes,
+    // 【補足】`??`（Null 合体演算子）: status が null/undefined のときだけ右辺を使う。
+    // 旧来の success: boolean からの後方互換として status を補完している。
     status: attributes.status ?? (attributes.success ? 'success' : 'error'),
   };
   toolCallCounter.add(1, metricAttributes);
+  // 【補足】レイテンシのヒストグラムは function_name のみで集計し、属性の組み合わせ数（系列数）を抑える。
   toolCallLatencyHistogram.record(durationMs, {
     ...baseMetricDefinition.getCommonAttributes(config),
     function_name: attributes.function_name,
@@ -817,6 +904,8 @@ export function recordApiResponseMetrics(
   const metricAttributes: Attributes = {
     ...baseMetricDefinition.getCommonAttributes(config),
     model: attributes.model,
+    // 【補足】成功時はステータスコードが無いことが多いので 'ok' を入れ、エラー時（下の recordApiErrorMetrics）は
+    // 'error' を入れる。同じ API_REQUEST_COUNT カウンタを成功/失敗で共有し、status_code 属性で区別する。
     status_code: attributes.status_code ?? 'ok',
   };
   apiRequestCounter.add(1, metricAttributes);
@@ -862,9 +951,13 @@ export function recordFileOperationMetric(
 }
 
 // --- New Metric Recording Functions ---
+// --- 新しいメトリクス記録関数 ---
 
 /**
  * Records a metric for when an invalid chunk is received from a stream.
+ *
+ * 日本語
+ * ストリームから不正なチャンク（chunk）を受信したときのメトリクスを記録する。
  */
 export function recordInvalidChunk(config: Config): void {
   if (!invalidChunkCounter || !isMetricsInitialized) return;
@@ -873,6 +966,9 @@ export function recordInvalidChunk(config: Config): void {
 
 /**
  * Records a metric for when a retry is triggered due to a content error.
+ *
+ * 日本語
+ * コンテンツエラー（空ストリームなど）によってリトライが発生したときのメトリクスを記録する。
  */
 export function recordContentRetry(config: Config): void {
   if (!contentRetryCounter || !isMetricsInitialized) return;
@@ -881,6 +977,9 @@ export function recordContentRetry(config: Config): void {
 
 /**
  * Records a metric for when all content error retries have failed for a request.
+ *
+ * 日本語
+ * あるリクエストについて、コンテンツエラーによるリトライがすべて失敗したときのメトリクスを記録する。
  */
 export function recordContentRetryFailure(config: Config): void {
   if (!contentRetryFailureCounter || !isMetricsInitialized) return;
@@ -895,6 +994,12 @@ export function recordContentRetryFailure(config: Config): void {
  * Tagged by `model` so operators can graph per-model retry rate. Called from
  * `logApiRetry` in loggers.ts which is wired to `retryWithBackoff`'s `onRetry`
  * callback at the 4 LLM call sites.
+ *
+ * 日本語
+ * フェーズ 4b — LLM 呼び出し箇所での HTTP ステータス起因のリトライ 1 回分のメトリクスを記録する。
+ * `model` でタグ付けし、運用者がモデル別のリトライ率をグラフ化できるようにする。
+ * loggers.ts の `logApiRetry` から呼ばれ、それは 4 か所の LLM 呼び出し箇所で
+ * `retryWithBackoff` の `onRetry` コールバックに接続されている。
  */
 export function recordApiRetry(
   config: Config,
@@ -907,6 +1012,7 @@ export function recordApiRetry(
   });
 }
 
+// 【補足】`/model` スラッシュコマンドでモデルが切り替えられた回数を、切替先モデル名ごとに数える。
 export function recordModelSlashCommand(
   config: Config,
   event: ModelSlashCommandEvent,
@@ -919,6 +1025,7 @@ export function recordModelSlashCommand(
 }
 
 // Performance Monitoring Functions
+// パフォーマンス監視関数
 
 export function initializePerformanceMonitoring(
   config: TelemetryRuntimeConfig,
@@ -929,6 +1036,11 @@ export function initializePerformanceMonitoring(
   // Check if performance monitoring is enabled in config
   // For now, enable performance monitoring when telemetry is enabled
   // TODO: Add specific performance monitoring settings to config
+  //
+  // 日本語
+  // 設定でパフォーマンス監視が有効か確認する。
+  // 現時点ではテレメトリが有効ならパフォーマンス監視も有効にする。
+  // TODO: パフォーマンス監視専用の設定項目を config に追加する。
   isPerformanceMonitoringEnabled = config.getTelemetryEnabled();
 
   if (!isPerformanceMonitoringEnabled) return;
@@ -939,6 +1051,7 @@ export function initializePerformanceMonitoring(
     },
   );
 
+  // 【補足】こちらは HISTOGRAM_DEFINITIONS と違い advice（バケット境界）を渡さない。定義表側にも advice は無い。
   Object.entries(PERFORMANCE_HISTOGRAM_DEFINITIONS).forEach(
     ([name, { description, unit, valueType, assign }]) => {
       assign(meter.createHistogram(name, { description, unit, valueType }));
@@ -946,6 +1059,10 @@ export function initializePerformanceMonitoring(
   );
 }
 
+// 【補足】以下のパフォーマンス系 record*() は isMetricsInitialized ではなく isPerformanceMonitoringEnabled で
+// ガードする。telemetry/index.ts から公開されているが、コア内の呼び出し元は限られる
+// （例: recordMemoryUsage は packages/core/src/services/memoryPressureMonitor.ts から呼ばれる）。
+// details はスプレッドで属性に平坦化される（入れ子のオブジェクトは属性値にできないため）。
 export function recordStartupPerformance(
   config: Config,
   durationMs: number,
@@ -1076,6 +1193,8 @@ export function recordPerformanceRegression(
 
   regressionDetectionCounter.add(1, metricAttributes);
 
+  // 【補足】ベースラインが 0 だと変化率が計算できない（0 除算で Infinity/NaN）ため、変化率の記録はスキップする。
+  // 変化率 = (現在値 - ベースライン) / ベースライン × 100。
   if (attributes.baseline_value !== 0 && regressionPercentageChangeHistogram) {
     const percentageChange =
       ((attributes.current_value - attributes.baseline_value) /
@@ -1112,12 +1231,17 @@ export function recordBaselineComparison(
 }
 
 // Utility function to check if performance monitoring is enabled
+// パフォーマンス監視が有効かどうかを確認するユーティリティ関数
 export function isPerformanceMonitoringActive(): boolean {
   return isPerformanceMonitoringEnabled && isMetricsInitialized;
 }
 
 /**
  * Records a metric for subagent execution events.
+ *
+ * 日本語
+ * サブエージェント実行イベント（開始/完了/失敗/キャンセル）のメトリクスを記録する。
+ * 【補足】terminateReason は終了理由がある場合のみ属性に追加する。
  */
 export function recordSubagentExecutionMetrics(
   config: Config,
@@ -1141,6 +1265,9 @@ export function recordSubagentExecutionMetrics(
 }
 
 // ─── Arena Metric Recording Functions ───────────────────────────
+// ─── Arena メトリクス記録関数 ───
+// 【補足】Arena は同じタスクを複数モデルのエージェントに並行実行させ、結果を比較・選択する機能。
+// セッション開始/終了、各エージェントの完了（所要時間・トークン）、勝者モデルの選択を記録する。
 
 export function recordArenaSessionStartedMetrics(config: Config): void {
   if (!isMetricsInitialized) return;
@@ -1173,6 +1300,7 @@ export function recordArenaAgentCompletedMetrics(
     model_id: modelId,
   });
 
+  // 【補足】トークン数が 0 の場合は記録しない（type 属性で input/output を区別）。
   if (inputTokens > 0) {
     arenaAgentTokensCounter?.add(inputTokens, {
       ...common,
@@ -1223,6 +1351,11 @@ export function recordArenaSessionEndedMetrics(
 }
 
 // ─── Auto-Memory Metric Recording Functions ─────────────────────────────────
+// ─── 自動メモリのメトリクス記録関数 ───
+// 【補足】自動メモリは会話から知識を抽出（extract）し、定期的に統合・重複除去（dream）し、
+// 次のターンで関連メモリを呼び出す（recall）機能。それぞれの実行回数と所要時間を記録する。
+// patches_count / deduped_entries / docs_selected は引数として受け取るが、メトリクス属性には含めない
+// （値の種類が多く系列が増えるため。詳細はログ側に残る【推測】）。
 
 export function recordMemoryExtractMetrics(
   config: Config,
@@ -1285,6 +1418,12 @@ export function recordMemoryRecallMetrics(
      * that experiment is enabled. An existing series must not gain the
      * dimension — not even as a constant `false` — on deployments where the
      * experiment is off, or every deployment would split the time series.
+     *
+     * 日本語
+     * 値が定義されているときだけ付与する。`selector_skipped` 次元は #13003 の
+     * 「セレクタースキップ」実験に属するため、呼び出し側はその実験が有効なときにだけ渡す。
+     * 実験が無効なデプロイメントでは、既存の系列にこの次元を（定数 `false` としてでも）
+     * 追加してはならない。さもないと全デプロイメントで時系列が分裂してしまう。
      */
     selector_skipped?: boolean;
   },
@@ -1307,6 +1446,10 @@ export function recordMemoryRecallMetrics(
   });
 }
 
+// 【補足】チャネル（DingTalk・Feishu・MS Teams・メール等の外部メッセージングとの連携）でのメモリ呼び出しを記録する。
+// 他の record*() と異なり config を受け取らず、共通属性（session.id）も付けない。
+// 呼び出し元: packages/cli/src/commands/channel/start.ts、daemon-worker.ts。
+// cache はキャッシュ経路（hit/miss/bypass）、result は結果の分類で、どちらも値の種類が有限（bounded）。
 export function recordChannelMemoryRecallMetrics(observation: {
   durationMs: number;
   cache: 'hit' | 'miss' | 'bypass';
@@ -1329,6 +1472,8 @@ export function recordChannelMemoryRecallMetrics(observation: {
   );
 }
 
+// 【補足】メモリ呼び出しの「先読み（prefetch）開始から、プロンプトへの注入または破棄まで」の遅延と結末を記録する。
+// discard_reason は破棄された場合のみ付く。
 export function recordMemoryRecallDeliveryMetrics(
   config: Config,
   latencyMs: number,

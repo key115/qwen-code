@@ -7,6 +7,10 @@
 import { AuthType } from '../../core/contentGenerator.js';
 import type { ProviderConfig } from '../types.js';
 
+// 【補足】このファイルの役割: Alibaba Cloud ModelStudio（百炼 / DashScope）の従量課金（Pay-as-you-go）API キー用
+// プロバイダープリセット定義。DashScope の OpenAI 互換モード（/compatible-mode/v1）を使う。
+// ../all-providers.ts の ALL_PROVIDERS に登録され、CLI の認証ダイアログで「Alibaba ModelStudio」グループに表示される。
+// 関連: ./alibaba-coding-plan.ts（Coding Plan）、./alibaba-token-plan.ts（Token Plan）は別の API キー種別を扱う。
 export const alibabaStandardProvider: ProviderConfig = {
   id: 'alibabaStandard',
   label: 'Standard API Key',
@@ -43,6 +47,11 @@ export const alibabaStandardProvider: ProviderConfig = {
     },
   ],
   envKey: 'DASHSCOPE_API_KEY',
+  // 【補足】静的モデル一覧。推論設定は 2 系統ある:
+  //   - toggleOnly + disableField 'enable_thinking': 思考のオン/オフのみ（Qwen3.x / GLM / Kimi K2 系）
+  //   - efforts + defaultEffort: 推論強度を段階的に選べる。disableField が 'reasoning_effort' のモデルは
+  //     reasoning_effort パラメータで、'enable_thinking' のモデルは enable_thinking で無効化を表現する。
+  // canDisable: false / thinkingMandatory: true は思考を無効化できないモデル（glm-5.3、kimi-k3 等）。
   models: [
     {
       id: 'qwen3.6-plus',
@@ -280,6 +289,8 @@ export const alibabaStandardProvider: ProviderConfig = {
   supportsModelDiscovery: true,
   modelNamePrefix: 'ModelStudio Standard',
   apiKeyPlaceholder: 'sk-...',
+  // 【補足】`sk-` で始まり、かつ Token Plan / Coding Plan 用の `sk-sp-` ではないキーだけを受け付ける
+  // （誤って別プラン用のキーを入れた場合に案内するため）。null は「問題なし」を意味する。
   validateApiKey: (key) =>
     key.startsWith('sk-') && !key.startsWith('sk-sp-')
       ? null

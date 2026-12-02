@@ -4,6 +4,17 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割:
+// - サブエージェント作成ウィザード（`/agents create`）の全体を統括するコンポーネント。
+//   DialogManager.tsx が uiState.isSubagentCreateDialogOpen のときに描画する。
+// - 状態は useReducer(wizardReducer)（../reducers.tsx）で一元管理し、各ステップの子コンポーネント
+//   （LocationSelector / GenerationMethodSelector / DescriptionInput / TextEntryStep / ToolSelector /
+//   ColorSelector / CreationSummary）に dispatch を渡して状態を更新させる（Redux 風の単方向データフロー）。
+// - ステップ番号 → 種別の対応は ../utils.ts の getStepKind() が生成方法ごとに決める:
+//     Qwen 生成: 1 場所 → 2 生成方法 → 3 説明入力(LLM) → 4 ツール → 5 色 → 6 確認
+//     手動作成:  1 場所 → 2 生成方法 → 3 名前 → 4 システムプロンプト → 5 説明 → 6 ツール → 7 色 → 8 確認
+// - Esc キーの処理はこのコンポーネントで集中管理する（最初のステップでは中止、それ以外は 1 つ戻る）。
+
 import { useReducer, useCallback, useMemo } from 'react';
 import { Box, Text } from 'ink';
 import { wizardReducer, initialWizardState } from '../reducers.js';
@@ -29,11 +40,14 @@ interface AgentCreationWizardProps {
 
 /**
  * Main orchestrator component for the subagent creation wizard.
+ * （サブエージェント作成ウィザードを統括するメインコンポーネント。）
  */
 export function AgentCreationWizard({
   onClose,
   config,
 }: AgentCreationWizardProps) {
+  // 【補足】useReducer は「現在の状態」と「アクションを送る dispatch 関数」を返す。
+  // dispatch({ type: ... }) を呼ぶと wizardReducer が新しい状態オブジェクトを返し、再描画される。
   const [state, dispatch] = useReducer(wizardReducer, initialWizardState);
 
   const handleNext = useCallback(() => {
@@ -50,6 +64,7 @@ export function AgentCreationWizard({
   }, [onClose]);
 
   // Centralized ESC key handling for the entire wizard
+  // ウィザード全体の Esc キー処理を一か所に集約する。
   useKeypress(
     (key) => {
       if (key.name !== 'escape') {
@@ -57,22 +72,27 @@ export function AgentCreationWizard({
       }
 
       // LLM DescriptionInput handles its own ESC logic when generating
+      // LLM で生成中は DescriptionInput 自身が Esc を処理する（生成の中断）。
       const kind = getStepKind(state.generationMethod, state.currentStep);
       if (kind === 'LLM_DESC' && state.isGenerating) {
-        return; // Let DescriptionInput handle it
+        return; // Let DescriptionInput handle it （DescriptionInput に処理を任せる）
       }
 
       if (state.currentStep === WIZARD_STEPS.LOCATION_SELECTION) {
         // On first step, ESC cancels the entire wizard
+        // 最初のステップでは、Esc でウィザード全体を中止する。
         handleCancel();
       } else {
         // On other steps, ESC goes back to previous step
+        // それ以外のステップでは、Esc で 1 つ前のステップに戻る。
         handlePrevious();
       }
     },
     { isActive: true },
   );
 
+  // 【補足】各ステップコンポーネントに共通で渡す props（WizardStepProps, ../types.ts）。
+  // 子は state を読み、dispatch で状態を更新し、onNext/onPrevious/onCancel で画面遷移を要求する。
   const stepProps: WizardStepProps = useMemo(
     () => ({
       state,
@@ -85,6 +105,7 @@ export function AgentCreationWizard({
     [state, dispatch, handleNext, handlePrevious, handleCancel, config],
   );
 
+  // 【補足】ヘッダー: 現在のステップ種別に応じた「Step N: ～」の見出しを描画する。
   const renderStepHeader = useCallback(() => {
     const getStepHeaderText = () => {
       const kind = getStepKind(state.generationMethod, state.currentStep);
@@ -123,6 +144,7 @@ export function AgentCreationWizard({
   const renderStepFooter = useCallback(() => {
     const getNavigationInstructions = () => {
       // Special case: During generation in description input step, only show cancel option
+      // 特例: 説明入力ステップで生成中は、キャンセル操作だけを表示する。
       const kind = getStepKind(state.generationMethod, state.currentStep);
       if (kind === 'LLM_DESC' && state.isGenerating) {
         return t('Esc to cancel');
@@ -133,6 +155,7 @@ export function AgentCreationWizard({
       }
 
       // Steps that have ↑↓ navigation (RadioButtonSelect components)
+      // ↑↓ で選択するステップ（RadioButtonSelect を使うコンポーネント）。
       const kindForNav = getStepKind(state.generationMethod, state.currentStep);
       const hasNavigation =
         kindForNav === 'LOCATION' ||
@@ -159,6 +182,12 @@ export function AgentCreationWizard({
     );
   }, [state.currentStep, state.isGenerating, state.generationMethod]);
 
+  // 【補足】本体: ステップ種別ごとに対応する子コンポーネントを返す。
+  // `{...stepProps}` は JSX のスプレッド構文で、オブジェクトの全プロパティを props として展開して渡す。
+  // TextEntryStep に異なる key を付けているのは、ステップが変わったときに React に別インスタンスとして
+  // 扱わせ、テキスト入力の内部状態を引き継がないようにするため。
+  // ToolSelector / ColorSelector は WizardStepProps ではなく専用の props（onSelect）を受け取り、
+  // 選択時に dispatch してから handleNext() で次へ進む。
   const renderStepContent = useCallback(() => {
     const kind = getStepKind(state.generationMethod, state.currentStep);
     switch (kind) {
@@ -180,7 +209,7 @@ export function AgentCreationWizard({
             height={1}
             initialText={state.generatedName}
             onChange={(text) => {
-              const value = text; // keep raw, trim later when validating
+              const value = text; // keep raw, trim later when validating （ここでは生の値を保持し、trim は検証時に行う）
               dispatch({ type: 'SET_GENERATED_NAME', name: value });
             }}
             validate={(text) =>
@@ -281,7 +310,7 @@ export function AgentCreationWizard({
 
   return (
     <Box flexDirection="column">
-      {/* Main content wrapped in bounding box */}
+      {/* Main content wrapped in bounding box （メインの内容を枠で囲む） */}
       <Box
         borderStyle="single"
         borderColor={theme.border.default}

@@ -9,7 +9,7 @@
 // ファイルを「認識 → 固定ポリシー（劣化）→ 転送ガード → ハッシュ → オブジェクトストアへ昇格 →
 // DashScope へアップロード」と処理し、モデルに渡す oss:// URL と開示テキスト等を返す。
 // 主な呼び出し元:
-//   - packages/core/src/utils/fileUtils.ts（read_file 等のファイル読み込み結果の omni 配信）
+//   - packages/core/src/utils/fileUtils.ts（read_file 等のファイル読み込み。readMediaViaOmniDelivery 経由）
 //   - packages/core/src/omni/tool-result-media.ts（ツール結果に含まれるメディアの配信）
 //   - packages/cli/src/ui/hooks/atCommandProcessor.ts（@ファイル / @URL 参照の配信）
 // その他、開示 Part の組み立てヘルパー（buildAdditionalMediaParts / buildTranscriptParts）、
@@ -978,6 +978,8 @@ export async function processMediaForOmniDelivery(
       };
     }
 
+    // 【補足】キャッシュミス: コンテンツアドレス型ストアへ昇格（既にあれば deduped=true）し、
+    // そのオブジェクトを DashScope へアップロードして oss:// URL を得る。成功したらキャッシュに記録する。
     const extension = extensionForMime(item.recognized.detectedMimeType);
     let objectPath: string;
     let deduped: boolean;
@@ -1012,6 +1014,9 @@ export async function processMediaForOmniDelivery(
       // sanitize with the concrete path AND the store root, since a path with
       // a space in a segment defeats the pattern pass (segment classes break
       // at whitespace) and only exact replacement is immune.
+      // アップロードのエラーにはオブジェクトストアのパスが埋め込まれうる（spawn/fs の失敗）— 具体的な
+      // パスとストアのルートの両方で除去する。セグメントに空白を含むパスはパターン処理をすり抜ける
+      // （セグメントのクラスは空白で切れる）ので、完全一致の置換だけがそれに強い。
       throw new OmniDeliveryError(
         sanitizeErrorMessage(err, [objectPath, store.getOmniRootDir()]),
         { cause: err },
@@ -1036,6 +1041,12 @@ export async function processMediaForOmniDelivery(
   // primary's own fate is decided (each return site below calls this
   // exactly once): the primary uploads first, and a fail-closed throw on
   // the primary never wastes extra uploads.
+  // 追加のメディア成果物（複数出力の固定ポリシー、#8187 多产物投递 = 複数成果物の配信）: それぞれを
+  // 転送上限に照らして判定し、主たるものと同じパイプラインでアップロードする。違反した追加分は
+  // 作り直すのではなく明示的に省略する（ポリシー設計 §10.2）— すでにポリシーの産物であり、派生物に
+  // 対する 2 度目の派生処理はこの段階の範囲外。主たるものの結果が決まるまで遅延させる（下の各 return
+  // 箇所はこれをちょうど 1 回呼ぶ）: 主たるものが先にアップロードされ、主たるものが fail closed で
+  // throw したときに追加分のアップロードが無駄になることはない。
   const processAdditionalMedia = async (): Promise<
     OmniAdditionalMediaDelivery[] | undefined
   > => {
@@ -1043,6 +1054,8 @@ export async function processMediaForOmniDelivery(
     // Extras are independent (content-addressed store + per-file serialized
     // upload cache), so they upload concurrently; map keeps output order
     // aligned with the policy's deliverable order.
+    // 追加分は互いに独立（コンテンツアドレス型ストア＋ファイル単位で直列化されたアップロードキャッシュ）
+    // なので並行してアップロードする。map を使うことで、出力の順序がポリシーの成果物の順序と揃う。
     return Promise.all(
       extraDeliveries.map(
         async (extra): Promise<OmniAdditionalMediaDelivery> => {
@@ -1084,6 +1097,14 @@ export async function processMediaForOmniDelivery(
   // explicitly OMITTED (policy design §10.2) rather than delivered
   // oversized. Without a normalized processing config (stub configs,
   // embedders skipping initialize) the guard keeps its fail-closed throw.
+  // 最終的な配信集合に対する転送ガード（決定 D1）: 判定するバイト数とトークン見積もりは、実際に
+  // 配信されるもの。Stage B: 違反があれば、まず転送ガード用ポリシー（モダリティだけでマッチ — `when` は
+  // 無く、3 つのモダリティすべてを網羅していることは設定の正規化時に強制される）を最大
+  // `limits.maxTransportPasses` パスまで実行する。それでも上限を超えるリソースは、大きすぎるまま配信する
+  // のではなく明示的に省略する（ポリシー設計 §10.2）。正規化された処理設定が無い場合（スタブ Config、
+  // initialize を省略する埋め込み利用者）、ガードは fail closed の throw を維持する。
+  // 【補足】ループの終了条件: 違反が解消した／パス数の上限／適用できるガードポリシーが無い／進展が無い
+  // （no_op）のいずれか。各パスで final（配信対象）が置き換わり、再評価される。
   let guard = evaluateTransportLimits(config, final.recognized, displayName);
   if (guard.violation && processingConfig) {
     const maxPasses = processingConfig.limits.maxTransportPasses;
@@ -1095,6 +1116,11 @@ export async function processMediaForOmniDelivery(
       // bring under the limit. Coverage of all three modalities is
       // enforced at config normalization, so the filter never strands a
       // modality without a policy.
+      // パスごとに再フィルターする: ガードポリシーはリソースを別のモダリティに変換しうる（例: 動画 →
+      // 抽出した音声）ので、「次の」パスではそのモダリティのガードポリシーを実行しなければならない —
+      // ループ前の集合のままだと黙って何もせず、正しいポリシーなら上限内に収められたはずのリソースを
+      // 省略してしまう。3 つのモダリティすべての網羅は設定の正規化時に強制されるので、このフィルターが
+      // ポリシーの無いモダリティを取り残すことはない。
       const guardPolicies = processingConfig.transportGuardPolicies.filter(
         (p) => p.mediaTypes.includes(final.recognized.modality),
       );
@@ -1121,6 +1147,8 @@ export async function processMediaForOmniDelivery(
             // The guard pass derives FROM the current final resource, so
             // its memory lineage hangs off that resource's own binding
             // (a derivative's version when preprocessing degraded it).
+            // ガードのパスは「現在の」最終リソースから派生させるので、そのメモリ上の系譜はそのリソース
+            // 自身のバインディング（前処理が劣化させていた場合は派生物の版）にぶら下がる。
             memory: memoryService
               ? { service: memoryService, sourceBinding: final.memoryBinding }
               : undefined,
@@ -1135,6 +1163,11 @@ export async function processMediaForOmniDelivery(
         // over the limit" already stands, so consumers with an inline
         // fallback (the tool-result funnel) must withhold the bytes, not
         // fall back to delivering exactly what the guard rejected.
+        // 準拠する代替手段の無いガードポリシーの失敗: fail closed — ガードの設定ミスが、上限超過のメディアを
+        // 送ることに劣化してはならない（ポリシー設計 §10.2）。（汎用の配信エラーではなく）ガードのエラーとして
+        // 投げる: 「このリソースは上限を超えている」という判定はすでに確定しているので、インラインの
+        // フォールバックを持つ利用側（ツール結果の取り込み口）は、ガードが拒否したものをそのまま配信する
+        // フォールバックをせず、バイト列を送らないようにしなければならない。
         throw guardRejection(
           `Transport-guard processing failed for ${displayName}: ` +
             `${sanitizeErrorMessage(err, [final.filePath, store.getOmniRootDir()])}`,
@@ -1149,6 +1182,10 @@ export async function processMediaForOmniDelivery(
       // pass that omitted the source without producing any deliverable
       // must fall through to the zero-deliverable throw below, even when
       // an earlier pass already collected a transcript.
+      // 書き起こしだけによるガードの決着（§6.2）: ガードポリシーが上限超過のメディアをテキストだけの
+      // 成果物に置き換えた — メディアを一切送らないことで違反が解消する。累積の書き起こしではなく
+      // 「このパスの」fileDeliveries をキーにする: ソースを省略したのに何の成果物も生まなかったガードの
+      // パスは、前のパスがすでに書き起こしを集めていても、下の「成果物 0 個」の throw に落ちなければならない。
       if (deliveries.length === 0 && fileDeliveries.length > 0) {
         return textOnlyDelivery(final.recognized, guard.estimate, {
           disclosure: final.disclosure,
@@ -1158,6 +1195,8 @@ export async function processMediaForOmniDelivery(
       if (deliveries.length !== 1) {
         // Same guard-error class as the pass failure above: the violation
         // verdict stands, so inline fallbacks must withhold.
+        // 上のパス失敗と同じガードのエラー種別: 違反の判定は確定しているので、インラインの
+        // フォールバックはバイト列を送ってはならない。
         throw guardRejection(
           `Transport-guard policies produced ${deliveries.length} media deliverables for ${displayName}; exactly one is supported.`,
         );
@@ -1165,12 +1204,17 @@ export async function processMediaForOmniDelivery(
       if (deliveries[0].filePath === final.filePath) {
         // No progress (every guard policy was a no_op for this input) —
         // further passes would repeat the same work.
+        // 進展なし（どのガードポリシーもこの入力には no_op だった）— これ以上パスを重ねても同じ作業の繰り返しになる。
         break;
       }
       // Chain the disclosures instead of replacing: when preprocessing
       // already degraded the resource and the guard degrades it AGAIN,
       // the model must be told about both steps (decision D8 — every
       // lossy step is disclosed, not just the last one).
+      // 開示は置き換えずに連結する: 前処理がすでにリソースを劣化させていて、ガードがそれを「さらに」
+      // 劣化させた場合、モデルには両方のステップを伝えなければならない（決定 D8 — 最後の 1 つだけでなく、
+      // 情報の失われるすべてのステップを開示する）。
+      // 【補足】連結の区切りは全角セミコロン `；`。
       const priorDisclosure = final.disclosure;
       final = deliveries[0];
       if (priorDisclosure && final.disclosure) {
@@ -1185,6 +1229,7 @@ export async function processMediaForOmniDelivery(
       guard = evaluateTransportLimits(config, final.recognized, displayName);
     }
   }
+  // 【補足】ここまでで違反が残っていれば: 処理設定が無ければ throw（fail closed）、あれば omission 付きで返す。
   if (guard.violation) {
     if (!processingConfig) {
       throw guardRejection(guard.violation);
@@ -1208,6 +1253,7 @@ export async function processMediaForOmniDelivery(
       resourceId: sessionResourceId,
     };
   }
+  // 【補足】ステップ 4（通常経路）: ガードを通過した final をアップロードし、配信結果を返す。
   const tokenEstimate = guard.estimate;
   const uploaded = await uploadResource(final, tokenEstimate);
   return {
@@ -1229,6 +1275,8 @@ export async function processMediaForOmniDelivery(
 /** Read-result shape consumed by fileUtils.processSingleFileContent for
  * media Parts (structurally mirrors ProcessedFileReadResult's media case
  * without importing fileUtils, which would create a cycle). */
+// fileUtils.processSingleFileContent がメディア Part 用に消費する読み込み結果の形（fileUtils を import
+// すると循環になるので、import せずに ProcessedFileReadResult のメディアの場合を構造的に写している）。
 export interface OmniMediaReadResult {
   llmContent:
     | string
@@ -1256,6 +1304,14 @@ export interface OmniMediaReadResult {
  * applies. For images, a text part with dimensions and a zoom hint is
  * emitted alongside the fileData part (zoom_image reads the original from
  * disk and stays functional under upload delivery).
+ *
+ * 日本語
+ * fileUtils 向けのラッパー: 配信パイプラインを実行し、結果をファイル読み込みの結果の形に整える。配信
+ * エラーでは fail closed（インラインへのフォールバックなし）。ユーザーによる中断は再 throw し、呼び出し側の
+ * 中断処理が適用されるようにする。画像の場合は、寸法と zoom のヒントを含むテキスト Part を fileData Part と
+ * 一緒に出力する（zoom_image はディスクから元ファイルを読むので、アップロード配信でも機能し続ける）。
+ * 【補足】呼び出し元: packages/core/src/utils/fileUtils.ts（omni 配信が有効なときのメディア読み込み）。
+ * 出力の Part 順: [ハンドル/パス注釈?, (画像寸法テキスト?), 開示?, fileData, 追加メディア…, 書き起こし…]。
  */
 export async function readMediaViaOmniDelivery(params: {
   filePath: string;
@@ -1280,12 +1336,14 @@ export async function readMediaViaOmniDelivery(params: {
       onHookStop: captureFixedPolicyHookStopReporter(),
     });
     // §6.2/D8 ordering contract documented on buildTranscriptParts.
+    // §6.2/D8 の順序の契約は buildTranscriptParts に記載されている。
     const transcriptParts = buildTranscriptParts(
       displayName,
       delivery.transcripts,
     );
     // Additional media Parts (multi-output fixed policies): materialized
     // right after the primary media slot in every branch below.
+    // 追加メディアの Part（複数出力の固定ポリシー）: 下のどの分岐でも、主たるメディアの位置の直後に具体化する。
     const additionalParts = buildAdditionalMediaParts(
       displayName,
       delivery.additionalMedia,
@@ -1302,6 +1360,16 @@ export async function readMediaViaOmniDelivery(params: {
     // still recovers the handle from the path (resolveByFileRef). Path-less
     // sources (tool/URL media, whose fileRef is an internal object-store
     // locator) keep the handle form — no usable path exists to show.
+    // セッションのリソースハンドル（M §5.2）: どの分岐でも Part 群の先頭に置く — 省略された配信や
+    // 書き起こしだけの配信でも、モデルにはソースを想起・再処理するためのハンドルが残る。開示がメディア
+    // Part との D8 の隣接を保てるよう「先頭」に置く。
+    // モデルから見えるローカルのソース — そのレジストリのバインディングの fileRef が、モデルが読んだ
+    // まさにそのパス（短命ではないユーザー入力）— は、不透明なハンドルではなくその絶対パスで参照する:
+    // モデルはすでにパスを持っていて再読み込みやツールへの指定ができるので、ハンドルは冗長なノイズになる。
+    // 想起（能動ツールも受動セレクターも）は、それでもパスからハンドルを復元する（resolveByFileRef）。
+    // パスを持たないソース（ツール／URL のメディア。その fileRef は内部オブジェクトストアのロケーター）は
+    // ハンドル形式のまま — 見せられる有用なパスが存在しない。
+    // 【補足】`(() => { ... })()` は即時実行関数式（IIFE）。条件分岐の結果を const に一度で代入するために使っている。
     const handleParts: Array<{ text: string }> = (() => {
       if (!delivery.resourceId) return [];
       const binding = config
@@ -1313,6 +1381,10 @@ export async function readMediaViaOmniDelivery(params: {
         // strip and leaks the path fragment, so fall back to the single-line
         // handle form. The tag marks this Part harness-written so the exporter
         // can tell it from a byte-identical user paste.
+        // 改行文字をそのまま含むパス（POSIX では正当）は複数行の注釈を出力してしまい、その継続行が
+        // セレクターの行単位の除去をすり抜けてパスの断片を漏らすので、1 行のハンドル形式にフォールバックする。
+        // タグはこの Part がハーネスの書いたものであることを示し、エクスポーターがバイト単位で同一の
+        // ユーザーの貼り付けと区別できるようにする。
         return [harnessPathAnnotationPart(filePath)];
       }
       return [
@@ -1323,6 +1395,8 @@ export async function readMediaViaOmniDelivery(params: {
       // Explicit omission (policy design §10.2): the media is withheld and
       // the omission notice text stands in its place. Not an error — the
       // read succeeded; the transport guard's verdict is the content.
+      // 明示的な省略（ポリシー設計 §10.2）: メディアは送られず、省略通知のテキストがその代わりになる。
+      // エラーではない — 読み込みは成功しており、転送ガードの判定そのものが内容になる。
       const omissionPart = {
         text: formatOmissionText(displayName, delivery.omission.reason),
       };
@@ -1348,6 +1422,10 @@ export async function readMediaViaOmniDelivery(params: {
       // primary (additional media deliverables, if any, still are). The
       // primary disclosure (chained prior lossy steps, decision D8) still
       // renders: the transcript was derived through those steps.
+      // 書き起こしだけの配信（§6.2）: ポリシーがメディアをテキストだけの成果物に置き換えた — 主たるものに
+      // ついてはメディア Part を出力しない（追加のメディア成果物があれば、それは出力する）。主たるものの
+      // 開示（連結された過去の情報損失ステップ、決定 D8）は引き続き表示する: 書き起こしはそれらの
+      // ステップを経て導出されたものだから。
       const disclosureParts = delivery.disclosure
         ? [{ text: formatDisclosureText(displayName, delivery.disclosure) }]
         : [];
@@ -1384,6 +1462,9 @@ export async function readMediaViaOmniDelivery(params: {
       // pushed right below and steer the model away from zoom_image, the
       // exact remedy for degradation-stripped detail (it reads the
       // original from disk).
+      // 劣化の経路では `delivery.recognized` は「派生物」を認識し直したものなので、width/height は縮小後の
+      // 寸法 — それを「フル解像度」と呼ぶと直下に置く開示と矛盾し、劣化で失われた細部への正しい対処である
+      // zoom_image（ディスクから元ファイルを読む）からモデルを遠ざけてしまう。
       parts.push({
         text: delivery.disclosure
           ? `Image ${displayName}: delivered at ${width}x${height} px ` +
@@ -1395,6 +1476,8 @@ export async function readMediaViaOmniDelivery(params: {
     }
     // Disclosure IMMEDIATELY before its media part (decision D8): provider
     // converters that relocate media move the adjacent pair together.
+    // 開示はそのメディア Part の「直前」に置く（決定 D8）: メディアを移動させるプロバイダー変換器は、
+    // 隣接するペアをまとめて移動させる。
     if (delivery.disclosure) {
       parts.push({
         text: formatDisclosureText(displayName, delivery.disclosure),
@@ -1403,6 +1486,7 @@ export async function readMediaViaOmniDelivery(params: {
     parts.push(fileDataPart);
     parts.push(...additionalParts);
     parts.push(...transcriptParts);
+    // 【補足】Part が fileData 1 つだけなら配列ではなく単体で返す（従来の読み込み結果の形に合わせる）。
     const llmContent = parts.length === 1 ? fileDataPart : parts;
     return {
       llmContent,
@@ -1420,6 +1504,13 @@ export async function readMediaViaOmniDelivery(params: {
     // functionResponse, so an unsanitized message here would leak the
     // absolute path on every failed read_file. Sanitize once, use twice,
     // and name the file by displayName rather than its real path.
+    // fail closed: インライン base64 への黙ったフォールバックはしない — フォールバックすると 10MB 上限の
+    // 驚きが復活し、モデルが元のメディアを見たとユーザーに誤解させてしまう。
+    //
+    // llmContent と error の「両方」がモデルに見える: READ_CONTENT_FAILURE の場合、スケジューラーは
+    // （除去済みの llmContent ではなく）`error` を functionResponse に入れるので、ここで除去していない
+    // メッセージを使うと、read_file が失敗するたびに絶対パスが漏れてしまう。1 回除去して 2 回使い、
+    // ファイルは実パスではなく displayName で呼ぶ。
     const message = sanitizeErrorMessage(err, [filePath]);
     return {
       llmContent: `[Omni media delivery failed for ${displayName}: ${message}]`,
@@ -1434,6 +1525,10 @@ export async function readMediaViaOmniDelivery(params: {
  * (downloading more than can be delivered is pointless), including when
  * `omni.ingestion.localization.url.maxFileBytes` is explicitly configured
  * higher. */
+// 実効的なダウンロードのバイト上限 — アップロードチャネルの上限を決して超えない（配信できる以上に
+// ダウンロードしても無意味）。`omni.ingestion.localization.url.maxFileBytes` が明示的により大きく
+// 設定されている場合も同様。
+// 【補足】呼び出し元: packages/cli/src/ui/hooks/atCommandProcessor.ts（downloadMediaUrl の maxBytes）。
 export function effectiveMaxDownloadFileBytes(config: Config): number {
   const uploadCap = effectiveMaxUploadFileBytes(config);
   const configured = config.getOmniUrlDownloadMaxFileBytes?.();
@@ -1449,10 +1544,17 @@ export function effectiveMaxDownloadFileBytes(config: Config): number {
 // CLI, and every module added to its graph regroups esbuild's chunks — which
 // is how the ACP agent's static closure acquired iconv-lite's 550 KB of
 // encoding tables (scripts/check-serve-fast-path-bundle.js caught it).
+// 再アンカーは CLI の `@` 参照の取り込み口から到達する。そこは他のすべての omni 呼び出しのために
+// このモジュールをすでに動的に読み込んでいる。意図的にルートのバレルには載せない: そのバレルは CLI 全体で
+// 静的に import されており、そのグラフにモジュールを追加するたびに esbuild のチャンク分割が組み変わる —
+// それが原因で ACP エージェントの静的な閉包が iconv-lite の 550 KB のエンコーディング表を抱え込んだ
+// （scripts/check-serve-fast-path-bundle.js が検出した）。
 export { reanchorRememberedMedia } from './memory-recall.js';
 
 // Trajectory export (S6): a pure reader over transcript + memory.json,
 // exposed through the omni door for the wrapper script and E2E tests.
+// 軌跡のエクスポート（S6）: 会話記録＋memory.json を読むだけの純粋な読み手で、ラッパースクリプトと
+// E2E テストのために omni の入口から公開している。
 export {
   exportOmniTrajectory,
   serializeOmniTrajectory,

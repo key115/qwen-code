@@ -12,6 +12,15 @@
 // 作業ツリー、監視用ブランチ、状態ファイルはまとめて削除する。
 // ただし作業ツリーやブランチに PR に含まれない作業があるか、別のチェックアウトがブランチを使っていれば、利用者が引き継げるよう3つとも残す。
 
+// 【補足】このファイルの役割: `qwen autofix-pr cleanup <pr> [--force] [--take-over]` サブコマンド。
+// /autofix-pr スキルの「Stop」手順（PR のマージ・クローズ、ユーザーの停止指示など）から呼ばれる。
+// 監視には 2 種類ある:
+// - 通常の監視: prepare.ts が専用の git worktree とブランチ（paths.branch）を作る → 3 点セットで削除。
+// - in-place 監視: ユーザー自身のチェックアウトで直接作業する → 監視用ファイルと非公開 ref だけ削除。
+// 「失われる作業がないか」の判定（unsavedWork）は status.ts からも再利用される。
+// 結果は標準出力に JSON 1 行（removed: true/false と理由）で返し、スキルがそれを読んで報告する。
+// 状態ファイルの読み書きは state.ts の withWatchLock() でロックして、並行ヘルパーとの競合を防ぐ。
+
 import type { CommandModule } from 'yargs';
 import {
   existsSync,
@@ -60,6 +69,9 @@ import {
  */
 // 接続できるリモートで PR の先端を調べ、そのコミットがローカルにあれば使う。
 // push ヘルパーを通さず作業ツリーからプッシュした内容は、記録上の先端が変わっていなくても PR に含まれている。
+// 【補足】`refs/pull/<n>/head` は GitHub が各 PR に用意する特殊な ref。remoteRef()（worktree.ts）で
+// git ls-remote で問い合わせて SHA を得る（読めなければ undefined/null → 空文字扱い）。SHA-1（40 桁）/ SHA-256（64 桁）の 16 進数でなければ無視し、
+// `cat-file -e <sha>^{commit}` でそのコミットがローカルに存在するときだけ返す（存在しないと rev-list で比較できない）。
 function livePrHead(state: AutofixPrState, prNumber: number): string | null {
   const sha = remoteRef(state.remote, `refs/pull/${prNumber}/head`) ?? '';
   if (!/^[0-9a-f]{40,64}$/.test(sha)) return null;
@@ -78,6 +90,16 @@ function livePrHead(state: AutofixPrState, prNumber: number): string | null {
 // 作業ツリーの HEAD、またはそれがなければブランチのコミットを調べる。
 // 監視が記録した先端、プッシュ済みの先端のどちらにもなく、さらに必要な場合だけリモートの liveHead を確認しても含まれないものを数える。
 // 記録された先端がなければ未反映のコミットを否定できない。
+// 【補足】判定手順（上から順に、最初に見つかった理由を返す）:
+// 1. 作業ツリーがあれば、その .git ファイルやサブモジュールが信頼できるクローンを指しているか検査
+//    （改ざんされた .git を通して git を実行すると、攻撃者の設定（フック等）が動きうるため先に弾く）。
+// 2. 作業ツリーが本当に独立した git 作業ツリーか（show-toplevel が自分自身か）。
+// 3. 未コミットの変更があるか（git status --porcelain、in-place なら checkoutHoldsWork）。
+// 4. 作業ツリー HEAD とブランチのそれぞれについて、既知の PR 先端（prHeads）に含まれないコミット数を
+//    `git rev-list --count <対象> --not <PR 先端...>` で数える。0 でなければリモートの最新先端（liveHead）も
+//    加えて再計算し、それでも残れば「PR に無いコミットがある」として保持理由を返す。
+// liveHead は遅延評価のコールバック（`??=` で最初に必要になったときだけ 1 回呼ぶ）。ネットワーク問い合わせを最小化する。
+// trustRoot / inPlace は既定値付き引数で、status.ts からの呼び出しやテストで差し替えられる。
 export function unsavedWork(
   paths: AutofixPrPaths,
   prHeads: string[] | null,
@@ -176,6 +198,15 @@ export function unsavedWork(
   return null;
 }
 
+// 【補足】cleanup の本体。大まかな流れ:
+// 1. 修正エージェントが作業中なら拒否（assertNoFixInFlight）。状態ファイルを読む（--force なら読めなくても続行）。
+// 2. --take-over なら、他セッションが所有する監視を引き継いで止められるようにする（takenFrom）。
+// 3. in-place 監視なら監視用ファイルと headRef だけ消して終了。
+// 4. 通常監視: カレントディレクトリが作業ツリー内なら拒否（自分のいる場所は消せない）。
+// 5. ブランチが別のチェックアウトで使われていれば、すべて残して監視だけ終了（endKept）。
+// 6. --force でなければ unsavedWork() で失われる作業を確認し、あれば残して監視だけ終了。
+// 7. 作業ツリー解放 → ブランチ削除 → headRef 削除 → 監視ファイル削除（remove）。ロック内で所有権を再確認する。
+// 8. --force なら取り残されたロックや不正なゲートカーソルも掃除し、結果 JSON を出力する。
 export function runCleanup(
   prNumber: number,
   force: boolean,
@@ -333,6 +364,8 @@ export function runCleanup(
       // その間に引継ぎがあった場合は新しい所有者の監視として続行する。
       if (!force) assertStoppable(current);
       assertNoFixInFlight(paths, prNumber);
+      // 【補足】分割代入の残余（rest）構文で watch プロパティだけを除いたコピーを作る。
+      // `_ended` は使わない変数であることを示す命名（eslint.config.js の varsIgnorePattern: "^_" で未使用警告を除外）。
       const { watch: _ended, ...rest } = current;
       // Ended under this session, as a stop of its own would.
       // このセッション自身が監視を停止した場合と同じ状態で終了した。
@@ -388,6 +421,8 @@ export function runCleanup(
     }
   }
 
+  // 【補足】実際の削除処理。releaseWorktree()（review/lib/git.ts）は worktree の登録解除と
+  // ディレクトリ削除を行い、消せなかった場合は理由を返す。戻り値は keepHistory() が残した履歴ファイルのパス。
   const remove = (watch: AutofixPrState | null): string | null => {
     const released = releaseWorktree(paths.worktreePath);
     if (released.existed && !released.freed) {

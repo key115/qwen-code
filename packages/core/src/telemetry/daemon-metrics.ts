@@ -9,6 +9,15 @@ import { ValueType } from '@opentelemetry/api';
 import { SERVICE_NAME } from './constants.js';
 import { getMeter } from './metrics.js';
 
+// 【補足】このファイルの役割: `qwen serve` デーモン（HTTP サーバーとして複数セッションを束ねる常駐プロセス）
+// の OpenTelemetry メトリクス（カウンター・ヒストグラム・ゲージ）を定義し、記録用関数を提供する。
+// - 初期化: packages/cli/src/serve/run-qwen-serve.ts などから initializeDaemonMetrics() と
+//   registerDaemonGaugeCallbacks() が呼ばれる。
+// - 記録: packages/cli/src/serve/server/telemetry.ts（HTTP リクエスト）、server/error-response.ts
+//   （ブリッジエラー）、core-runtime.ts などから recordDaemon*() が呼ばれる。
+// テレメトリ無効時（getMeter() が undefined）や初期化前は、記録関数はすべて何もしない（no-op）。
+
+// 【補足】メトリクス名。`${...}` はテンプレートリテラルで、'qwen-code.daemon.http.request.count' のように展開される。
 const DAEMON_HTTP_REQUEST_COUNT = `${SERVICE_NAME}.daemon.http.request.count`;
 const DAEMON_HTTP_REQUEST_DURATION = `${SERVICE_NAME}.daemon.http.request.duration`;
 const DAEMON_SESSION_ACTIVE = `${SERVICE_NAME}.daemon.session.active`;
@@ -22,6 +31,8 @@ const DAEMON_PIPE_MESSAGE_BYTES = `${SERVICE_NAME}.daemon.pipe.message_bytes`;
 const DAEMON_SSE_ACTIVE = `${SERVICE_NAME}.daemon.sse.active`;
 const DAEMON_PROCESS_HEAP_USED = `${SERVICE_NAME}.daemon.process.heap_used`;
 
+// 【補足】メトリクス属性 error_type に出してよい既知のエラー名の許可リスト。
+// 任意の文字列を属性値にするとカーディナリティ（系列数）が爆発するため、未知のものは 'unknown' にまとめる。
 const KNOWN_ERROR_TYPES = new Set([
   'SessionNotFoundError',
   'WorkspaceMismatchError',
@@ -46,6 +57,7 @@ const KNOWN_ERROR_TYPES = new Set([
   'PermissionForbiddenError',
 ]);
 
+// 【補足】モジュールレベルの状態。initializeDaemonMetrics() が一度だけ計器（instrument）を作成し、以後は再利用する。
 let initialized = false;
 
 let httpRequestCounter: Counter | undefined;
@@ -63,6 +75,9 @@ function normalizeErrorType(err: unknown): string {
   return KNOWN_ERROR_TYPES.has(name) ? name : 'unknown';
 }
 
+// 【補足】デーモン用の計器を作成する。冪等（2 回目以降は何もしない）。Meter が無い（テレメトリ SDK 未初期化）
+// ときは initialized を立てずに戻るので、後で SDK 初期化後に再度呼べば作成される。
+// ヒストグラムの explicitBucketBoundaries は集計バケットの境界値（ミリ秒・バイト）。
 export function initializeDaemonMetrics(): void {
   if (initialized) return;
   const meter = getMeter();
@@ -144,6 +159,8 @@ export function initializeDaemonMetrics(): void {
   initialized = true;
 }
 
+// 【補足】ゲージ（現在値型のメトリクス）の値をメトリクス収集時に問い合わせるためのコールバック群。
+// アクティブセッション数・SSE 接続数・ヒープ使用量をデーモン側から提供する。
 export interface DaemonGaugeCallbacks {
   sessionCount: () => number;
   sseCount: () => number;
@@ -152,6 +169,8 @@ export interface DaemonGaugeCallbacks {
 
 let gaugesRegistered = false;
 
+// 【補足】ObservableGauge を作成し、エクスポート周期ごとに呼ばれるコールバックを登録する（冪等）。
+// コールバック内の例外は握りつぶし、メトリクス収集全体を止めないようにしている。
 export function registerDaemonGaugeCallbacks(
   callbacks: DaemonGaugeCallbacks,
 ): void {
@@ -202,6 +221,10 @@ export function registerDaemonGaugeCallbacks(
   gaugesRegistered = true;
 }
 
+// 【補足】HTTP リクエスト 1 件を記録する。ステータスコードは 2xx/4xx/5xx のようなクラスにまとめて
+// カーディナリティを抑える。deferredRuntimePath は、リクエストを契機にランタイムを起動した
+// （started_on_request）か、起動中のものに合流した（joined）かを表す。
+// 以下の record* 関数はいずれも初期化前なら何もしない。`?.` はオプショナルチェーンで、undefined なら呼ばない。
 export function recordDaemonHttpRequest(
   durationMs: number,
   route: string,
@@ -229,6 +252,7 @@ export function recordDaemonChannelLifecycle(
   expected?: boolean,
 ): void {
   if (!initialized) return;
+  // 【補足】expected が指定されたときだけ属性に含める（スプレッド構文で条件付きプロパティを追加するイディオム）。
   channelLifecycleCounter?.add(1, {
     action,
     ...(expected != null ? { expected } : {}),
@@ -255,6 +279,7 @@ export function recordDaemonCancel(): void {
   cancelCounter?.add(1);
 }
 
+// 【補足】デーモンと ACP 子プロセス間のパイプ通信の方向（受信 / 送信）。
 export type DaemonPipeDirection = 'inbound' | 'outbound';
 
 export function recordDaemonPipeMessage(

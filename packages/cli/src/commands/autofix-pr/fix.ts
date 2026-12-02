@@ -15,6 +15,15 @@
 // エージェント終了後に処理を続ける周期がその試行を引き取る。
 // マーカーが有効な間、作業ツリーや PR を変更するヘルパーは拒否し、gate も通知を出さない。
 
+// 【補足】このファイルの役割: バックグラウンド修正の「試行マーカー（fix marker）」ファイルの管理。
+// - fix-start: マーカー（paths.fixPath、JSON）を作成する。core 側
+//   （packages/core/src/tools/autofix-pr-grants.ts）がエージェント起動時に呼び、以後 30 秒ごとに
+//   ファイルの更新時刻（mtime）を書き換えるハートビートで「生きている」ことを示す。
+// - fix-end: エージェント終了後、周期（round）のスナップショットを引き取り（リネーム）、マーカーを削除する。
+// - assertNoFixInFlight(): 他のヘルパー（ci-log, push, cleanup, prepare, sync, reply 等）が
+//   作業ツリーを触る前に呼ぶ排他チェック。マーカーが新鮮（fresh）なら fix_in_flight で拒否する。
+// プロセス間でメモリを共有できないため、ファイルの存在と mtime を「分散ロック＋生存確認」として使う設計。
+
 import { lstatSync, readFileSync, renameSync, rmSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import type { CommandModule } from 'yargs';
@@ -36,6 +45,8 @@ import {
 } from './state.js';
 import { AutofixPrRefusal } from './refusal.js';
 
+// 【補足】マーカーファイルの JSON 形式。`version: 1` はリテラル型（値 1 しか許さない型）で、
+// 将来の形式変更を検出するためのバージョン番号。
 export interface AutofixPrFixAttempt {
   version: 1;
   attempt: string;
@@ -84,6 +95,9 @@ function assertAttemptId(attempt: string): void {
   }
 }
 
+// 【補足】`value is AutofixPrFixAttempt` は TS の「型ガード（type predicate）」。true を返した場合、
+// 呼び出し元ではその値が AutofixPrFixAttempt 型として扱われる（Java の instanceof 後のキャストを関数化したもの）。
+// ディスク上の JSON は改ざん・破損の可能性があるので、各フィールドの型と形式を一つずつ検証している。
 function isFixAttempt(value: unknown): value is AutofixPrFixAttempt {
   const v = value as Partial<AutofixPrFixAttempt> | null;
   return (
@@ -142,6 +156,12 @@ export function fixInFlight(
 
 /** The attempt of a marker read already, when it is fresh. */
 // 読み取り済みのマーカーが有効だった場合の試行。
+// 【補足】「新鮮」の 4 条件（すべて満たす必要がある）:
+// 1. mtime が未来すぎない（時計のずれ CLOCK_SKEW_MS まで許容）
+// 2. 最後の更新（ハートビート）から FIX_FRESH_MS（90 秒）以内
+// 3. 開始時刻が未来すぎない
+// 4. 開始から FIX_MAX_AGE_MS（255 分）未満
+// `ReturnType<typeof readFixMarker>` は関数の戻り値型を取り出す TS のユーティリティ型。
 export function freshAttempt(
   marker: ReturnType<typeof readFixMarker>,
   now = Date.now(),
@@ -259,6 +279,14 @@ export function readSnapshotRoundId(
  */
 // 監視の先端で最近準備された、まだどの試行も引き取っていない修正用のスナップショットを必要とする。
 // 試行はこの周期に属し、セッションが同じ作業ツリーで起動する任意のエージェントに属するわけではない。
+// 【補足】バックグラウンド修正を開始してよいかの検査。条件:
+// - snapshot.json が通常ファイルとして存在し、action が "fix"
+// - その headSha が監視の記録した先端と一致し、task が監視のタスクと一致
+// - 作成から FIX_SNAPSHOT_MAX_AGE_MS（30 分）以内
+// - スナップショット読み取り後に gate が新しいイベントを報告していない（reportedAt <= readAt）
+// どれかを満たさなければ no_background_fix で拒否し、スキルは前面（foreground）で修正する。
+// `!(reportedAt <= readAt)` という書き方は、readAt が NaN のときも比較結果が false → 否定で true になり、
+// 「比較できない場合は安全側（拒否）」に倒すため【推測】。
 function assertRoundToFix(
   paths: AutofixPrPaths,
   prNumber: number,
@@ -327,6 +355,10 @@ export interface FixStartArgs {
   attempt: string;
 }
 
+// 【補足】fix-start の本体。withWatchLock() 内で、監視状態の検証 → in-place/タスク無しの拒否 →
+// 実行中・放置済みマーカーが無いことの確認 → assertRoundToFix() → マーカーをアトミックに書き込む。
+// 戻り値の型 `AutofixPrFixAttempt & { marker: string }` は交差型（intersection type）で、
+// 両方のプロパティを併せ持つ型を表す（Java の多重インターフェース実装に近い）。
 export function runFixStart(args: FixStartArgs): AutofixPrFixAttempt & {
   marker: string;
 } {
@@ -387,6 +419,8 @@ export interface FixEndArgs {
   abandon?: boolean;
 }
 
+// 【補足】fix-end の結果はユニオン型（どちらか一方の形）。lostSnapshot: true を持つかどうかで呼び出し側
+// （スキル）が「周期を続行する」か「次の周期に任せる」かを判断する。
 export type FixEndResult =
   | {
       attempt: string;
@@ -408,6 +442,12 @@ export type FixEndResult =
   // マーカーは古くなるまで残し、次の周期で修正を破棄してやり直す。
   | { attempt: string; lostSnapshot: true };
 
+// 【補足】fix-end の本体。
+// 1. マーカーの attempt ID が引数と一致するか確認（不一致なら既に破棄済み）。
+// 2. abandon でなければ snapshot.json を fix-snapshot.json へリネームして「引き取り」、
+//    後続の試行が同じスナップショットから再開しないようにする。
+// 3. マーカーを削除し、スナップショットの roundId と依頼文（brief）のパスを返す。
+// マーカー削除より先にリネームするのは、途中で失敗しても次の sync が後始末できる状態を保つため。
 export function runFixEnd(args: FixEndArgs): FixEndResult {
   assertAttemptId(args.attempt);
   const paths = autofixPrPaths(resolveWatchRoot(args.pr), args.pr);

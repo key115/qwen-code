@@ -7,7 +7,16 @@
 /**
  * This module handles extension settings management.
  * Settings are stored in .env files within extension directories.
+ *
+ * 日本語
+ * このモジュールは拡張機能の設定管理を扱う。
+ * 設定は各拡張機能ディレクトリ内の .env ファイルに保存される。
  */
+
+// 【補足】このファイルの役割: 拡張機能ディレクトリ直下の .env を読み書きする簡易ユーティリティ。
+// 調査時点では packages/core / packages/cli の本番コードからの import は見当たらず、
+// settings.test.ts からのみ使われている（index.ts からも再エクスポートされていない）。
+// 実際の拡張設定の管理は extensionSettings.ts 側が担っていると考えられる【推測】。
 
 import * as fs from 'node:fs';
 import * as path from 'node:path';
@@ -19,6 +28,15 @@ import type { ExtensionSetting } from './extensionSettings.js';
  * - KEY=VALUE format
  * - Comments starting with #
  * - Empty lines
+ *
+ * 日本語
+ * .env ファイルの内容をキーと値の組に解析する。
+ * 次のものを扱う簡易パーサー:
+ * - KEY=VALUE 形式
+ * - # で始まるコメント
+ * - 空行
+ * 【補足】値の前後が同じ引用符（" または '）で囲まれていれば外す。エスケープシーケンスや
+ * 複数行の値、`export KEY=...` 形式には対応しない。
  */
 export function parseEnvFile(content: string): Record<string, string> {
   const result: Record<string, string> = {};
@@ -28,20 +46,23 @@ export function parseEnvFile(content: string): Record<string, string> {
     const trimmed = line.trim();
 
     // Skip empty lines and comments
+    // 空行とコメント行は読み飛ばす
     if (!trimmed || trimmed.startsWith('#')) {
       continue;
     }
 
     // Parse KEY=VALUE
+    // KEY=VALUE を解析する（最初の = で分割するので、値に = が含まれていてもよい）
     const equalIndex = trimmed.indexOf('=');
     if (equalIndex === -1) {
-      continue; // Invalid line, skip
+      continue; // Invalid line, skip （不正な行なので読み飛ばす）
     }
 
     const key = trimmed.substring(0, equalIndex).trim();
     const value = trimmed.substring(equalIndex + 1).trim();
 
     // Remove quotes if present
+    // 引用符があれば取り除く
     let cleanValue = value;
     if (
       (value.startsWith('"') && value.endsWith('"')) ||
@@ -58,6 +79,9 @@ export function parseEnvFile(content: string): Record<string, string> {
 
 /**
  * Generate .env file content from key-value pairs.
+ *
+ * 日本語
+ * キーと値の組から .env ファイルの内容を生成する。
  */
 export function generateEnvFile(settings: Record<string, string>): string {
   const lines: string[] = [];
@@ -68,6 +92,8 @@ export function generateEnvFile(settings: Record<string, string>): string {
 
   for (const [key, value] of Object.entries(settings)) {
     // Quote values that contain spaces
+    // 空白を含む値はダブルクォートで囲む
+    // 【補足】値自体に " や改行が含まれる場合のエスケープは行わない。
     const quotedValue = value.includes(' ') ? `"${value}"` : value;
     lines.push(`${key}=${quotedValue}`);
   }
@@ -77,6 +103,10 @@ export function generateEnvFile(settings: Record<string, string>): string {
 
 /**
  * Load settings from extension .env file.
+ *
+ * 日本語
+ * 拡張機能の .env ファイルから設定を読み込む。
+ * 【補足】ファイルが無い（ENOENT）場合は空オブジェクトを返し、それ以外の I/O エラーは呼び出し側へ再送出する。
  */
 export async function loadExtensionSettings(
   extensionPath: string,
@@ -96,6 +126,9 @@ export async function loadExtensionSettings(
 
 /**
  * Save settings to extension .env file.
+ *
+ * 日本語
+ * 設定を拡張機能の .env ファイルに保存する（既存の内容は上書き）。
  */
 export async function saveExtensionSettings(
   extensionPath: string,
@@ -112,6 +145,15 @@ export async function saveExtensionSettings(
  *
  * Note: This validates that environment variables are properly set.
  * In Gemini Extension format, all settings are treated as strings.
+ *
+ * 日本語
+ * 設定値を設定定義（settingsConfig）に照らして検証する。
+ * 検証エラーの配列を返す（問題が無ければ空配列）。
+ *
+ * 注: 環境変数が正しく設定されているかを検証する。
+ * Gemini Extension 形式では、すべての設定は文字列として扱われる。
+ * 【補足】引数の型が Record<string, string> なので、実際には「文字列以外」のエラーは
+ * 型どおりの呼び出しでは発生しない（実行時に型が崩れた値を渡された場合の防御）。
  */
 export function validateSettings(
   settings: Record<string, string>,
@@ -123,6 +165,7 @@ export function validateSettings(
     const value = settings[config.envVar];
 
     // All settings are optional in Gemini Extension format
+    // Gemini Extension 形式ではすべての設定が任意（未設定でもエラーにしない）
     if (value !== undefined && typeof value !== 'string') {
       errors.push(
         `Setting "${config.name}" (${config.envVar}) must be a string`,
@@ -136,6 +179,12 @@ export function validateSettings(
 /**
  * Merge extension settings into process environment.
  * This allows MCP servers and other extension components to access settings.
+ *
+ * 日本語
+ * 拡張機能の設定をプロセスの環境変数（process.env）にマージする。
+ * これにより MCP サーバーなど拡張機能のコンポーネントが設定値を参照できる。
+ * 【補足】既に定義済みの環境変数は上書きしない（ユーザーの環境変数が優先）。
+ * process.env はプロセス全体で共有されるグローバル状態なので、以降に起動する子プロセスにも影響する。
  */
 export function applySettingsToEnv(settings: Record<string, string>): void {
   for (const [key, value] of Object.entries(settings)) {

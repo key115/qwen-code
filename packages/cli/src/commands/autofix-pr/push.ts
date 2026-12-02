@@ -13,6 +13,16 @@
 // 他の人が先にプッシュしていれば上書きせず resync を返す。
 // pre-push フックを実行し、強制更新は行わない。
 
+// 【補足】このファイルの役割: `qwen autofix-pr push <pr> [--task] [--snapshot-round]` サブコマンド。
+// /autofix-pr スキルが修正をコミットした後に呼び、PR のブランチへ安全にプッシュする。
+// 安全策の一覧:
+// - 早送り（fast-forward）のみ: 作業ツリーの HEAD が既知の PR 先端の子孫であることを確認（履歴の書き換え禁止）。
+// - --force-with-lease: リモートのブランチが既知の先端のままである場合だけ更新（他者のプッシュを上書きしない）。
+// - プッシュ先（pushTarget）と head ブランチ名を GitHub に再確認（状態ファイルの改ざんでプッシュ先を変えさせない）。
+// - 既定ブランチ（main 等）へのプッシュは禁止。プッシュ回数の上限（MAX_PUSHES）を設ける。
+// 結果は PushOutcome の JSON 1 行で、pushed=false の場合は action（resync / stop）でスキルの次の行動を示す。
+// liveDestination() と withLiveBase() は sync.ts からも使われる。
+
 import type { CommandModule } from 'yargs';
 import { execFileSync } from 'node:child_process';
 import { writeStdoutLine } from '../../utils/stdioHelpers.js';
@@ -56,6 +66,8 @@ import { AutofixPrRefusal } from './refusal.js';
 // 9分に制限すればシェルツールの最大10分以内にプッシュが終わり、ヘルパーが結果を記録する時間も残る。
 const PUSH_TIMEOUT_MS = 9 * 60_000;
 
+// 【補足】`gh pr view --json ...` の応答のうち使う部分の型。state は文字列リテラルのユニオン型で、
+// Java の enum のように取りうる値を限定している（ただし実行時の検証は行わない、ただの型注釈）。
 interface LivePr {
   state: 'OPEN' | 'CLOSED' | 'MERGED';
   headRefName: string;
@@ -154,6 +166,7 @@ export interface PushOutcome {
  */
 // git push --porcelain は参照ごとに、フラグ、元と先、要約をタブ区切りで1行返す。
 // リースの前提が崩れたときは [rejected] (stale info) となる。
+// 【補足】porcelain 出力の先頭フラグ `!` は「拒否された ref」を表す。
 export function leaseRejected(porcelain: string): boolean {
   return porcelain
     .split('\n')
@@ -186,6 +199,11 @@ function remoteHead(
   return remoteRef(target, `refs/heads/${headRef}`, worktreePath);
 }
 
+// 【補足】git push を子プロセスとして同期実行（execFileSync、シェルを介さないので引数のインジェクションが起きない）。
+// 失敗しても例外を投げず、{ ok, stdout, stderr } で結果を返す。呼び出し元 pushLocked() がリースの拒否か、
+// 応答だけが失われた成功か、本当の失敗かを判別するために stdout/stderr の両方が必要なため。
+// networkGitEnv()（worktree.ts）は、サニタイズした git 環境に GIT_TERMINAL_PROMPT=0（認証プロンプトで固まらない）と
+// 利用者の SSH/認証用の環境変数（GIT_ASKPASS 等）だけを加えた、リモート接続用の環境。
 function pushRef(
   worktreePath: string,
   target: string,
@@ -238,8 +256,11 @@ function pushRef(
   }
 }
 
+// 【補足】--snapshot-round に許す形式（英数字で始まる 1〜64 文字）。不正な値を状態ファイルに記録しないための入力検証。
 const SNAPSHOT_ROUND_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
 
+// 【補足】push の入口。引数検証の後、withWatchLock() で監視ロックを取り、ロック内で pushLocked() を実行する。
+// ロックにより、同じ PR の他のヘルパー（sync, reply など）と状態ファイルの読み書きが衝突しない。
 export function runPush(
   prNumber: number,
   task?: string,
@@ -257,6 +278,14 @@ export function runPush(
   );
 }
 
+// 【補足】push の本体（ロック内）。手順:
+// 1. 状態・所有権・修正エージェント不在を確認し、snapshot-round の一致を確かめる（lastPush 記録の可否）。
+// 2. 作業ツリーが信頼できるか（requireWorktree）、未コミット変更が無いか確認。
+// 3. HEAD が既知の先端と同じなら「何もしない」、子孫でなければエラー、プッシュ上限なら stop。
+// 4. GitHub で PR が OPEN か・プッシュ先が変わっていないか・既定ブランチでないかを確認。
+// 5. リモートが既に HEAD を持っていれば resync（他所からのプッシュ）。
+// 6. git push（リース付き）。失敗時は「実は届いていた」「リース拒否＝他者のプッシュ」→ resync、それ以外 → push_failed。
+// 7. 成功したら状態ファイルの lastKnownHeadSha / pushedShas / pushCount / lastPush を更新する。
 function pushLocked(
   paths: AutofixPrPaths,
   prNumber: number,
@@ -408,6 +437,8 @@ function pushLocked(
     );
   }
 
+  // 【補足】前回の lastPush をいったん取り除き、今回のスナップショットで認可された場合だけ付け直す。
+  // lastPush は reply.ts がレビュースレッドを「解決済み」にしてよいかの根拠に使う（state.ts の lastPush 定義参照）。
   const { lastPush: _prevPush, ...baseState } = current;
   writeState(paths.statePath, {
     ...baseState,

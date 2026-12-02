@@ -12,6 +12,16 @@
 // qwen autofix-pr schedule は監視の定期タスクを状態ファイルに記録し、cron、gate、prompt を出力する。
 // スキルはそれらからそのままタスクを作り、後のセッションは元の引数から組み直さず /autofix-pr resume で同じタスクを再開できる。
 
+// 【補足】このファイルの役割: PR の「継続監視（watch）」を定期実行タスクとして登録するための情報を作る。
+// /autofix-pr スキル（packages/core/src/skills/bundled/autofix-pr/SKILL.md）が
+// `qwen autofix-pr schedule <pr>` を呼び、出力 JSON の cron/gate/prompt をそのまま cron_create ツール
+// （packages/core/src/tools/cron-create.ts）に渡してタスクを作る。
+// - cron: 実行間隔（WATCH_INTERVALS の分数）
+// - gate: 発火ごとにモデルを介さず実行されるシェルコマンド。snapshot.ts の `snapshot --gate` を呼び、
+//   対応すべき変化が無ければ LLM を起動せずに済ませる（トークン節約）。
+// - prompt: gate が通ったときにセッションへ送られる `/autofix-pr tick ...` 指示。
+// 登録内容は state.ts の状態ファイル（watch フィールド）にも書き、後のセッションが再開できるようにする。
+
 import { randomBytes } from 'node:crypto';
 import { existsSync, lstatSync, readFileSync } from 'node:fs';
 import type { CommandModule } from 'yargs';
@@ -40,6 +50,9 @@ export const DEFAULT_EVERY = 2;
 // オプションとして解釈されてはいけない。
 const SESSION_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 
+// 【補足】schedule の出力（cron_create へ渡す値）の形。`recurring: true` や `durable?: true` は
+// リテラル型（値が true だけを許す型）で、Java の boolean と違い false を代入できない。
+// sessionMode: 'current' は「このセッションにひも付けて実行する」ことを示す。
 export interface ScheduledTask {
   cron: string;
   recurring: true;
@@ -89,6 +102,9 @@ export function scheduledTask(
     );
   }
   const repo = `${state.owner}/${state.repo}`;
+  // 【補足】60 分間隔だけは `*/60` が cron として不正（分フィールドは 0〜59）なので毎時 0 分にする。
+  // gate 内の `${QWEN_CODE_CLI:-qwen}` はシェル変数展開（未設定なら qwen）で、TS のテンプレートリテラルとして
+  // 展開されないよう `\$` でエスケープしている。
   return {
     cron: watch.every === 60 ? '0 * * * *' : `*/${watch.every} * * * *`,
     recurring: true,
@@ -127,6 +143,8 @@ export function readInstructions(path: string): string {
   // Format characters (bidi controls, zero-width ones) would make the
   // prompt say other than it shows.
   // 双方向制御文字や幅ゼロの文字などの書式文字があると、プロンプトの見た目と内容が食い違うおそれがある。
+  // 【補足】\p{Cf} は Unicode の書式文字カテゴリ、\p{Cc} は制御文字。u フラグで Unicode プロパティ指定が有効になる。
+  // 改行・タブ・制御文字の連続は空白 1 個にまとめ、プロンプトを 1 行に収める。
   const text = readFileSync(path, 'utf8')
     .replace(/\p{Cf}/gu, '')
     .replace(/[\s\p{Cc}]+/gu, ' ')
@@ -154,6 +172,10 @@ export interface ScheduleArgs {
   again?: boolean;
 }
 
+// 【補足】schedule サブコマンドの本体。戻り値の `ScheduledTask & AutofixPrWatchOptions` は交差型
+// （両方のプロパティを併せ持つ型）で、cron/gate/prompt に加え every/reply/task などの監視設定も出力する。
+// 流れ: 引数検証 → 指示ファイル読み込み（ロック外）→ ロック内で状態確認・権限確認 → 新タスク ID 発行 → 状態に保存。
+// --again は別セッションが監視を引き継いだとき（/autofix-pr resume）に、記録済み設定で再登録するためのもの。
 export function runSchedule(
   args: ScheduleArgs,
 ): ScheduledTask & AutofixPrWatchOptions {
@@ -209,6 +231,8 @@ export function runSchedule(
         `PR #${args.pr}'s author cannot push to the repository; ${hint} is available for it.`,
       );
     }
+    // 【補足】Omit<T, 'task'> は T から task プロパティを除いた型を作るユーティリティ型。
+    // task ID は下で毎回新しく発行するため、ここでは含めない。
     let options: Omit<AutofixPrWatchOptions, 'task'>;
     if (args.again) {
       if (!state.watch) {
@@ -253,6 +277,8 @@ export function runSchedule(
   });
 }
 
+// 【補足】yargs のコマンド定義。boolean オプションは `--no-reply` のように `--no-` 接頭辞で false にでき、
+// handler では argv['reply'] === false を noReply に読み替えて runSchedule() に渡す。
 export const scheduleCommand: CommandModule = {
   command: 'schedule <pr>',
   describe:

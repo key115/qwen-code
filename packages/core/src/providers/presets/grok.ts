@@ -7,6 +7,10 @@
 import { AuthType } from '../../core/contentGenerator.js';
 import type { ProviderConfig } from '../types.js';
 
+// 【補足】このファイルの役割: xAI Grok（OpenAI 互換 API）のプロバイダープリセット定義。
+// 【補足】このファイルは ../all-providers.ts の ALL_PROVIDERS に登録され、CLI の認証ダイアログ（AuthDialog）と
+// プロバイダー設定ウィザード（packages/cli/src/ui/auth/）から参照される。各フィールドの意味は ../types.ts の ProviderConfig を参照。
+// GROK_ENV_KEY / GROK_BASE_URL は ../index.ts から個別に再エクスポートされ、他モジュールから参照できる定数。
 export const GROK_ENV_KEY = 'XAI_API_KEY';
 export const GROK_BASE_URL = 'https://api.x.ai/v1';
 

@@ -15,6 +15,16 @@
 // 対象は PR に今も存在し、信頼された作成者から新しいコメントがあるスレッドだけ。
 // 自己返信を防ぐマーカーを本文末尾に付け、投稿 ID が分かった時点で記録するので、失敗後の再試行でも同じ返信を二重投稿しない。
 
+// 【補足】このファイルの役割: 1 周期（round）の最後に /autofix-pr スキルから
+// `qwen autofix-pr reply <pr> <plan.json>` として呼ばれ、LLM が書いた「返信計画（ReplyPlan）」を検証して
+// GitHub に投稿し、何を対応済みにしたかを状態ファイル（state.ts の AutofixPrState）に記録する。
+// LLM は文面と対応関係を決めるだけで、「本当に投稿してよいか（信頼された作成者の新しいコメントか、
+// 現在の head の失敗か）」の判定はすべてここで決定的に行う。
+// 主な関連: snapshot.ts（buildSnapshot/fetchPrData で PR の現状を取得）、fix.ts（周期のスナップショットの場所）、
+// push.ts（lastPush.snapshotRoundId を記録し、スレッド解決の可否判定に使われる）。
+// 冪等性（idempotency）の工夫: POST 前に pendingPosts へ投稿予定（本文ハッシュ）を書き、応答が失われても
+// 次回の実行が PR 上の自分の返信を本文ハッシュで見つけて「採用（adopt）」する。
+
 import type { CommandModule } from 'yargs';
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
@@ -64,6 +74,10 @@ const MAX_BODY_CHARS = 65_536;
 // 長すぎれば切り詰める。
 const MAX_NEEDS_HUMAN_CHARS = 300;
 
+// 【補足】ReplyPlan は LLM（スキル）が JSON ファイルとして書き出す計画の型。
+// handled などに入る ID はスナップショットが示すコメント ID（GraphQL の node ID 文字列）、
+// replyTo はスレッド先頭コメントの数値 ID（REST API の databaseId）。すべて省略可能（`?`）で、
+// parsePlan() が欠けた項目を空配列などで埋めた Required<ReplyPlan> に変換する。
 export interface ReplyPlan {
   /** Replies to review threads, by the thread's first comment. Set
    * `resolve: true` only when the round verified and pushed a fix for that
@@ -98,6 +112,8 @@ export interface ReplyPlan {
   needsHuman?: string[];
 }
 
+// 【補足】文字列リテラルのユニオン型。Java の enum に近いが実体は単なる文字列で、出力 JSON にそのまま載る。
+// スレッドを解決しなかった理由を表す（replyLocked() 末尾の fail-closed 判定で使用）。
 export type ResolveSkipReason =
   | 'no_post'
   | 'disabled'
@@ -142,6 +158,9 @@ export interface ReplyOutcome {
   resolveSkipped: Array<{ replyTo: number; reason: ResolveSkipReason }>;
 }
 
+// 【補足】計画 JSON の値は unknown 型（何が入っているか不明）として受け取り、実行時に形を検査してから
+// string[] として扱う。TypeScript の型は実行時には消えるため、外部入力はこうした手動検査が必要。
+// 不正なら TypeError を投げ、readPlan() が plan_invalid の拒否に変換する。
 function stringList(value: unknown, what: string): string[] {
   if (value === undefined) return [];
   if (
@@ -159,6 +178,8 @@ function bodyOf(value: unknown, what: string): string {
   }
   // A body that already carries the marker at its end keeps one copy.
   // マーカーがすでに末尾にあれば、その1つだけを残す。
+  // 【補足】REPLY_MARKER は state.ts の HTML コメント `<!-- qwen-autofix-pr:v1 -->`。
+  // GitHub 上では見えず、snapshot.ts の isOwnReply() がこれで自分の返信を見分け、自分自身に返信しないようにする。
   const trimmed = value.trimEnd();
   const text = trimmed.endsWith(REPLY_MARKER)
     ? trimmed
@@ -178,6 +199,8 @@ export function parsePlan(raw: unknown): Required<ReplyPlan> {
   if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
     throw new TypeError('the reply plan must be a JSON object');
   }
+  // 【補足】未知のフィールドがあればエラーにする。LLM の書き間違い（例: handledCheck）を黙って無視すると、
+  // 対応したつもりの項目が記録されずに残るため。
   const plan = raw as Record<string, unknown>;
   const known = new Set([
     'replies',
@@ -298,6 +321,8 @@ export function parsePlan(raw: unknown): Required<ReplyPlan> {
 
 /** The head SHA a check attempt key names (`<check>@<head>@<attempt>`). */
 // チェック試行のキー（<check>@<head>@<attempt>）が指す先端の SHA。
+// 【補足】正規表現で末尾の「@<40〜64 桁の 16 進 SHA>@<試行>」を探し、SHA 部分を返す（SHA-1 は 40 桁、SHA-256 は 64 桁）。
+// `?.[1] ?? null` は「一致しなければ null」の簡潔な書き方（オプショナルチェーンと null 合体演算子）。
 function keyHead(key: string): string | null {
   return /@([0-9a-f]{40,64})@[^@]*$/.exec(key)?.[1] ?? null;
 }
@@ -323,6 +348,8 @@ function roundSnapshot(path: string): {
   if (!isRegularFile(path)) {
     return { checks: new Set(), headSha: null, roundId: null };
   }
+  // 【補足】スナップショットファイルは snapshot.ts の runSnapshot() が書き出し（roundId は randomUUID()）、
+  // fix.ts の roundSnapshotPath() がその場所を返す。壊れていても例外にせず「情報なし」として扱う。
   let parsed: unknown;
   try {
     parsed = JSON.parse(readFileSync(path, 'utf8'));
@@ -368,6 +395,10 @@ function actionable(snapshot: Snapshot): {
   untrusted: Set<string>;
   checks: Set<string>;
 } {
+  // 【補足】snapshot.events は SnapshotEvent の判別可能なユニオン（discriminated union）。
+  // switch (event.type) の各 case 内では TypeScript が型を絞り込むため、event.comments や event.key に安全にアクセスできる。
+  // 戻り値: threads=返信先スレッド→回答可能なコメント ID、comments=対応可能な全コメント、
+  // untrusted=信頼されない作成者のコメント（対応不可）、checks=現在報告中の失敗チェックのキー。
   const threads = new Map<number, Set<string>>();
   const comments = new Set<string>();
   const untrusted = new Set<string>();
@@ -407,6 +438,7 @@ function bodyHash(body: string): string {
     .digest('hex');
 }
 
+// 【補足】先頭コメントの databaseId が replyTo と一致するレビュースレッドのコメント一覧を返す（無ければ空配列）。
 function threadComments(pr: PrData, replyTo: number): CommentNode[] {
   return (
     pr.reviewThreads.nodes.find(
@@ -415,6 +447,8 @@ function threadComments(pr: PrData, replyTo: number): CommentNode[] {
   );
 }
 
+// 【補足】`gh api --method POST <path> --input -` で REST API にコメントを投稿する。本文 JSON は標準入力で渡す
+// （コマンドライン引数に載せないので長さ制限やシェルのエスケープを気にしなくてよい）。戻り値の id は node_id（GraphQL ID）。
 function postComment(path: string, body: string): { id: string; url: string } {
   // Not retried: a POST that reached GitHub before a proxy error would be
   // posted twice.
@@ -436,6 +470,9 @@ function postComment(path: string, body: string): { id: string; url: string } {
   return { id: response.node_id, url: response.html_url ?? '' };
 }
 
+// 【補足】スレッドを解決する直前に、スレッドと親 PR（状態・head SHA・リポジトリ名）を 1 回の GraphQL 問い合わせで
+// まとめて取り直すためのクエリ。別々に読むと、その間に状態が変わる（TOCTOU）おそれがあるため 1 応答にまとめている。
+// comments(last: 100) の hasPreviousPage が true なら履歴が欠けているとして解決しない（incomplete_history）。
 const RECHECK_REVIEW_THREAD_QUERY = `
   query($id: ID!) {
     node(id: $id) {
@@ -487,6 +524,9 @@ interface LiveThreadSnapshot {
   };
 }
 
+// 【補足】戻り値は ok フィールドで分岐する判別可能なユニオン。ok: false は「問い合わせ自体が失敗した」
+// （呼び出し元で recheck_failed）、ok: true かつ thread: null は「スレッドが存在しない」（thread_not_found）を表す。
+// 例外を投げずに結果で表すことで、呼び出し元が理由ごとに解決をスキップできる。
 function fetchLiveThread(
   threadId: string,
 ): { ok: true; thread: LiveThreadSnapshot | null } | { ok: false } {
@@ -528,6 +568,9 @@ const RESOLVE_REVIEW_THREAD_MUTATION = `
   }
 `;
 
+// 【補足】GraphQL の resolveReviewThread ミューテーションでスレッドを「解決済み」にする。
+// 失敗時の transient は isTransientGhError()（review/lib/gh.ts）で判定した一時障害かどうかで、
+// 呼び出し元はこれが true のときだけ 1 回再試行する。
 function resolveReviewThread(threadId: string):
   | { resolved: true }
   | {
@@ -625,6 +668,8 @@ function readPlan(path: string): Required<ReplyPlan> {
   }
 }
 
+// 【補足】reply サブコマンドの本体。計画ファイルの読み込みと検証はロックの外で済ませ、
+// 状態ファイルの読み書きと GitHub への投稿は withWatchLock() の中（replyLocked）で行う。
 export function runReply(args: ReplyArgs): ReplyOutcome {
   const plan = readPlan(args.planPath);
   const paths = autofixPrPaths(resolveWatchRoot(args.pr), args.pr);
@@ -636,6 +681,14 @@ function replyLocked(
   plan: Required<ReplyPlan>,
   paths: AutofixPrPaths,
 ): ReplyOutcome {
+  // 【補足】処理の流れ:
+  //   1. 前提確認（監視中か、修正中でないか、監視開始時の --no-reply/--no-resolve と矛盾しないか、PR が OPEN か）
+  //   2. 前回中断した投稿（pendingPosts）を PR 上で探して採用する
+  //   3. 計画の返信・handled・handledChecks を現在のスナップショットと照合（投稿前にすべて検証）
+  //   4. needsHuman（人の対応待ち）を記録
+  //   5. スレッド返信を投稿 → 要約コメントを必要なら投稿 → 残りの handled/handledChecks/競合を記録
+  //   6. resolve: true のスレッドを fail-closed で解決
+  // state は let で宣言し、record() で更新のたびに置き換えて状態ファイルにも書き戻す（途中で失敗しても進捗が残る）。
   let state = requireState(paths.statePath, args.pr);
   assertWatching(state, args.task);
   assertNoFixInFlight(paths, args.pr);
@@ -674,6 +727,8 @@ function replyLocked(
       `PR #${args.pr} is ${pr.state.toLowerCase()}; nothing is posted on it.`,
     );
   }
+  // 【補足】Partial<T> は T の全プロパティを省略可能にした型。変更したいフィールドだけを渡し、
+  // スプレッド構文 `{ ...state, ...patch }` で上書きしたコピーを作って即座にファイルへ保存する。
   const record = (patch: Partial<AutofixPrState>) => {
     state = { ...state, ...patch };
     writeState(paths.statePath, state);
@@ -757,6 +812,9 @@ function replyLocked(
     });
   }
 
+  // 【補足】offer は「今この PR で対応してよいもの」の一覧。計画の内容はすべてこれと照合し、
+  // 含まれないものを指定していれば plan_invalid で拒否する。done は対応済みコメント ID の集合で、
+  // 以降の投稿で随時追加される。
   const offer = actionable(buildSnapshot(pr, state));
   const handledBefore = new Set(state.handledCommentIds);
   const done = new Set(handledBefore);
@@ -826,6 +884,8 @@ function replyLocked(
         `${key} is not the \`key\` of a ci_failed event (<check>@<head>@<attempt>).`,
       );
     }
+    // 【補足】監視が把握する head と API の head の両方に一致するキーだけを記録対象にする。
+    // 一致しなければ別の head の失敗なので、エラーにはせず ignoredChecks として数えるだけにする。
     if (keyHead(key) !== head || keyHead(key) !== pr.headRefOid) {
       ignoredChecks += 1;
       continue;
@@ -906,6 +966,7 @@ function replyLocked(
     resolvedThreads: [],
     resolveSkipped: [],
   };
+  // 【補足】まだ done に無い ID だけを対応済みに追加し、その新規分を返す（件数は出力の handledCommentIds に加算）。
   const addHandled = (ids: string[]) => {
     const fresh = [...new Set(ids)].filter((id) => !done.has(id));
     for (const id of fresh) done.add(id);
@@ -942,6 +1003,7 @@ function replyLocked(
     };
   };
 
+  // 【補足】--no-post（監視開始時の --no-reply）なら投稿せず、対応済みの記録だけを行う。
   for (const reply of pending) {
     if (!args.post) {
       record({
@@ -1069,6 +1131,9 @@ function replyLocked(
     (reply) => reply.resolve === true,
   );
   if (resolveCandidates.length > 0) {
+    // 【補足】pushedThisRound の条件: 現在の head をこの監視がプッシュし、周期開始時の head とは異なり、
+    // 最後のプッシュ（push.ts が記録する lastPush）がこの周期のスナップショット roundId にひも付いていること。
+    // すべて満たさなければ「この周期の修正で直った」と証明できないので解決しない。
     const pushedThisRound =
       state.pushedShas.includes(head) &&
       roundSnap.headSha !== null &&
@@ -1172,6 +1237,9 @@ function replyLocked(
             });
             break;
           }
+          // 【補足】取り直したスレッドだけを含む PrData を組み立て、同じ buildSnapshot() に通して
+          // 「返信後に信頼された作成者の新しいコメントが付いていないか」を判定する。
+          // `PrData['reviewThreads']['nodes'][number]` はインデックスアクセス型で、配列要素の型を取り出す書き方。
           const liveThreadNode: PrData['reviewThreads']['nodes'][number] = {
             id: live.id,
             isResolved: live.isResolved,
@@ -1226,6 +1294,7 @@ function replyLocked(
   return outcome;
 }
 
+// 【補足】yargs のコマンド定義。結果の ReplyOutcome を JSON 1 行で標準出力に書き、スキルがそれを読んで報告する。
 export const replyCommand: CommandModule = {
   command: 'reply <pr> <plan>',
   describe:

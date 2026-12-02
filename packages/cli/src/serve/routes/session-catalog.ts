@@ -207,12 +207,18 @@ export function registerSessionCatalogRoutes(
           'workspace_runtime_unavailable',
           'Workspace runtime is not active.',
         );
+      // 【補足】読み込み開始時点のランタイム世代（generation）を捕捉する。isCurrent() は、
+      // その世代がまだ現役（エントリが登録されたまま・active・同じ世代）かを後から確認する関数。
+      // ワークスペースの再起動や登録解除と読み込みが競合したとき、古い世代の結果を返さないために使う。
       const { generation, isCurrent } = captureWorkspaceEntryCurrency(
         workspaceRegistry,
         entry,
       );
       if (!generation || !isCurrent()) return unavailable();
       const runtime = generation.runtime;
+      // 【補足】未信頼で拒否するのはプライマリだけ。非プライマリの未信頼ワークスペースは
+      // 下の read() で mergeLive / allowSidecarWrite を false にし、ディスク上の一覧だけを
+      // 読み取り専用で返す（ライブセッションとのマージやサイドカー書き込みをしない）。
       if (runtime.primary && !runtime.trusted) {
         return failedBatchMember(
           workspace,
@@ -223,6 +229,13 @@ export function registerSessionCatalogRoutes(
         );
       }
       try {
+        // 【補足】1 ワークスペースの読み込み処理。
+        // - withDaemonSpan: テレメトリ（トレーシング）のスパンで囲む。属性はワークスペースパスのハッシュのみ
+        //   （生のパスを送らないため）
+        // - runWithWorkspaceRuntimeStorage: そのワークスペース用のストレージ設定下で実行する
+        // - paginateMerged: ライブセッションとディスク上の記録をマージした後でページングする
+        // - includeGroups 指定時、ページにグループが含まれていなければ組織化サービスから別途取得する
+        // - 世代が入れ替わっていたら（!isCurrent()）グループ取得を省いて早期に返し、呼び出し側で 503 にする
         const read = () =>
           withDaemonSpan(
             'qwen-code.daemon.session_catalog.member',
@@ -258,10 +271,15 @@ export function registerSessionCatalogRoutes(
                 return { ...page, ...(groups ? { groups } : {}) };
               }),
           );
+        // 【補足】未信頼ワークスペースの読み込みでは、デバッグログをセッションに紐付けない
+        // （runWithoutDebugLogSession）。【推測】未信頼ワークスペースの内容が
+        // 現在のセッションのデバッグログに混入しないようにするため。
         const page = await (runtime.trusted
           ? read()
           : runWithoutDebugLogSession(read));
         if (!isCurrent()) return unavailable();
+        // 【補足】各セッションに workspaceCwd を付与し、クライアントがどのワークスペースの
+        // セッションかを判別できるようにする。その後、メンバー単位の応答サイズ上限を確認する。
         const result: CatalogMember = {
           workspace,
           workspaceId: runtime.workspaceId,
@@ -283,6 +301,12 @@ export function registerSessionCatalogRoutes(
         }
         return result;
       } catch (error) {
+        // 【補足】例外の分類:
+        // - 世代が閉じた／入れ替わった → 503（一時的に利用不可）
+        // - InvalidCursorError → 400 invalid_cursor
+        // - SessionOrganizationError → そのエラーコード。group_not_found は 404、
+        //   ストア読み込み不能（session_organization_store_unreadable）は 500、それ以外は 400
+        // - 想定外の例外 → 500 session_catalog_failed（内部メッセージは返さない）
         if (isGenerationClosedError(error) || !isCurrent())
           return unavailable();
         const known =
@@ -310,6 +334,11 @@ export function registerSessionCatalogRoutes(
       }
     };
 
+    // 【補足】同時実行数を制限したワーカープール。
+    // min(READ_CONCURRENCY, 件数) 個の非同期ワーカーを作り、各ワーカーが共有カウンタ nextIndex から
+    // 次の添字を取って readMember() を実行する。JavaScript はシングルスレッドのイベントループなので
+    // `nextIndex++` は競合しない（await の間に他ワーカーが進むだけ）。結果は添字の位置に入れるので、
+    // 完了順に関係なく要求順が保たれる。中断（abort）されたら新しい読み込みを始めない。
     const workspaces: CatalogMember[] = new Array(selections.length);
     let nextIndex = 0;
     try {
@@ -327,6 +356,8 @@ export function registerSessionCatalogRoutes(
           },
         ),
       );
+      // 【補足】切断済みなら応答を書かない。テレメトリにメンバー数と、
+      // いずれかのメンバーが打ち切られた（truncated）かを記録してから 200 で返す。
       if (!controller.signal.aborted) {
         addDaemonRequestAttribute(
           'qwen-code.daemon.session_catalog.members',

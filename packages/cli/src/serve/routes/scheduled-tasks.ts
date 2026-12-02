@@ -28,7 +28,43 @@
  * registerScheduledTaskCrudRoutes}; they differ only in how the target
  * workspace and its bridge are resolved per request, so a multi-workspace Web
  * Shell manages each project's schedule against that project's own file.
+ *
+ * 日本語
+ * 永続 cron ファイル（`scheduled_tasks.json`）に対する「スケジュールタスク」の CRUD。
+ *
+ * Web Shell の「Scheduled tasks」画面の背後にあるデーモン側の窓口。core の `cronTasksFile`
+ * ヘルパー（アトミック書き込み、プロセス間ロック）を通じてプロジェクトごとの永続タスクファイルを
+ * 読み書きするだけで、独自のスケジューラーは動かさない。ここで作成されたタスクは cron_create の
+ * 永続タスクと同じ方法で発火する: 永続 cron を有効にしたエージェントセッションがディスクから
+ * 読み込み（ファイル監視、300 ms のデバウンス）、cron の時刻に発火させる。タスクを無効化
+ * （`enabled: false`）するとディスク上には残るが、スケジューラーはスキップする。
+ *
+ * 書き込みは非厳格（non-strict）な `mutate()` ゲートを使う。スケジュールされたプロンプトの作成は
+ * `POST /session/:id/prompt` と同じ能力区分（どちらもツールアクセス付きで実行されるプロンプトを
+ * キューに入れる）であり、そのルートも非厳格なので、トークンなしのループバック Web Shell でも
+ * 自分のスケジュールを管理できる。
+ *
+ * 同じ CRUD ハンドラーを 2 回マウントする: 1 回は修飾なし（`/scheduled-tasks`、プライマリ
+ * ワークスペースに紐付く）、もう 1 回はワークスペース修飾付き
+ * （`/workspaces/:workspace/scheduled-tasks`、登録済みの任意のワークスペースの cron ファイルと
+ * セッションブリッジを解決する）。両者は {@link registerScheduledTaskCrudRoutes} を共有し、
+ * リクエストごとの対象ワークスペースとブリッジの解決方法だけが異なる。これによりマルチワークスペースの
+ * Web Shell は、各プロジェクトのスケジュールをそのプロジェクト自身のファイルに対して管理できる。
  */
+
+// 【補足】このファイルの役割（全体像）:
+// - registerScheduledTasksRoutes / registerWorkspaceQualifiedScheduledTasksRoutes:
+//   packages/cli/src/serve/server.ts から呼ばれ、REST ルートを登録する入口。
+// - registerScheduledTaskCrudRoutes: 一覧・作成・更新・削除・手動実行・実行履歴などの共通ハンドラー本体。
+// - createScheduledTaskWithExistingSession: 既存セッションをタスクに紐付けて作成する。REST に加えて
+//   packages/cli/src/serve/run-qwen-serve.ts（cron ツールの「現在のセッションで定期実行」）からも呼ばれる。
+// - scheduledTaskSessionName: タスク名から表示用セッション名を作る。
+//   packages/cli/src/serve/scheduled-task-keepalive.ts からも使われる。
+// 用語: 「bound session（紐付けセッション）」= タスクの発火時にプロンプトが送られるセッション。
+// sessionMode が 'persistent' なら毎回同じセッションに、'per_run' なら発火ごとに子セッションを作る。
+// 「gate」= 発火時にモデルを使わず実行するシェルコマンドで、結果次第で実行可否を決める仕組み。
+// cron ファイルの読み書きは core の updateCronTasks()（ロック付きの読み取り→変更→書き込み）で行い、
+// 並行する書き込み（スケジューラー、他クライアント）との競合をロールバックや観測 ID で防いでいる。
 
 import type { Application, Request, RequestHandler, Response } from 'express';
 import { isDeepStrictEqual } from 'node:util';
@@ -102,6 +138,10 @@ import { createSessionOrganizationService } from '../session-organization-helper
 // caps DURABLE loads against a durable-only budget of MAX_JOBS (independent of
 // session-only jobs), so a task accepted here is always loadable — no silent
 // "created but never fires". Rejecting past the cap returns a clean 409.
+// ファイルごとの作成上限。スケジューラーの MAX_JOBS と共通。スケジューラーは永続タスクの読み込みを、
+// セッション限定ジョブとは独立した永続専用の MAX_JOBS 枠で制限するため、ここで受理したタスクは
+// 必ず読み込める（「作成されたのに発火しない」という黙った失敗が起きない）。上限超過は素直な 409 で拒否する。
+// 【補足】以下は入力検証用の長さ上限（プロンプト 10 万文字、名前・cron 式 200 文字など）。
 const MAX_SCHEDULED_TASKS = MAX_JOBS;
 const MAX_PROMPT_LENGTH = 100_000;
 const MAX_NAME_LENGTH = 200;
@@ -111,6 +151,18 @@ const MAX_ROUTING_ID_LENGTH = MAX_CRON_TASK_ROUTING_ID_LENGTH;
 /**
  * The slice of the session bridge this route needs. Narrowed to a structural
  * type so tests can stub it without the full bridge.
+ *
+ * 日本語
+ * このルートが必要とするセッションブリッジの一部分。構造的型（structural type）に絞り込んで
+ * あるので、テストではブリッジ全体を用意せずにスタブできる。
+ *
+ * 【補足】TypeScript の interface は構造的型付け（ダックタイピング）なので、Java のように
+ * `implements` を宣言しなくても、同じ形のメソッドを持つオブジェクトなら代入できる。
+ * 実体は @qwen-code/acp-bridge の AcpSessionBridge。主なメソッド:
+ * - spawnOrAttach: タスク用セッションを新規作成（または接続）する
+ * - sendPrompt: セッションにプロンプトを送る（手動実行で使用）
+ * - closeSession: セッションを閉じる
+ * - getSessionSummary: セッションの所属ワークスペースや実行中かどうかを取得する
  */
 export interface ScheduledTasksSessionBridge {
   spawnOrAttach(req: {
@@ -135,15 +187,20 @@ export interface ScheduledTasksSessionBridge {
     context?: BridgeClientRequestContext,
     opts?: CloseSessionOpts,
   ): Promise<unknown>;
-  /** Persist a restorable transcript anchor for an eligible default session. */
+  /** Persist a restorable transcript anchor for an eligible default session. （対象となる既定セッションについて、復元可能なトランスクリプトの起点を永続化する。） */
   ensureDefaultSessionPersisted?(sessionId: string): Promise<void>;
   /** Advance the in-memory session-catalog revision after a successful
    * persisted removal driven by task cleanup. Optional so existing
    * structural test fakes stay source-compatible; the production bridge
-   * always provides it. */
+   * always provides it.
+   * （タスクの後始末による永続セッション削除が成功した後、メモリ上のセッションカタログの
+   * リビジョンを進める。既存の構造的テストフェイクとソース互換を保つため任意だが、
+   * 本番のブリッジは常に提供する。） */
   markSessionCatalogChanged?(): void;
   /** Give the task's session a readable name so it's recognizable in the
-   * session list (rather than a bare id). Best-effort. */
+   * session list (rather than a bare id). Best-effort.
+   * （タスクのセッションに読みやすい名前を付け、セッション一覧で（ID だけでなく）
+   * 判別できるようにする。ベストエフォート。） */
   updateSessionMetadata(
     sessionId: string,
     metadata: {
@@ -163,6 +220,8 @@ export interface ScheduledTasksSessionBridge {
 
 // Cap for the derived session display name — a session label, not the full
 // prompt (which can be up to MAX_PROMPT_LENGTH).
+// 派生するセッション表示名の上限。これはセッションのラベルであり、プロンプト全文
+// （最大 MAX_PROMPT_LENGTH）ではない。
 const MAX_SESSION_NAME_LENGTH = 60;
 
 /** Builds a readable session name for a task — or one of its per-run child
@@ -171,13 +230,28 @@ const MAX_SESSION_NAME_LENGTH = 60;
  * leave a bare-id session — plus Unicode Bidi_Control marks (ALM/LRM/RLM,
  * embedding/override, isolates) as a Trojan-Source-style reordering defense for
  * the session list — and truncates on a code-point boundary so slicing can't
- * leave a lone surrogate rendered as `�`. */
+ * leave a lone surrogate rendered as `�`.
+ *
+ * 日本語
+ * タスク（またはその実行ごとの子セッション）の読みやすいセッション名を、タスク名（無ければプロンプト）
+ * から作る。端末制御シーケンス（C0/C1/DEL/ANSI）を取り除く — ブリッジのタイトル検査はこれらを
+ * 拒否するため、除去しない制御文字が 1 つあるだけで名前変更全体が黙って失敗し、ID だけのセッションが
+ * 残ってしまう。加えて Unicode の Bidi_Control 記号（ALM/LRM/RLM、埋め込み／上書き、アイソレート）も
+ * 除去し、セッション一覧での Trojan Source 型の並べ替え攻撃を防ぐ。さらにコードポイント境界で
+ * 切り詰め、切断で孤立したサロゲートが `�` と表示されないようにする。
+ *
+ * 【補足】JavaScript の文字列は UTF-16 なので、絵文字などは 2 単位（サロゲートペア）で表される。
+ * 単純に slice() するとペアの途中で切れる可能性があるため、境界を 1 単位戻す処理をしている。 */
 export function scheduledTaskSessionName(label: string): string {
   const cleaned = stripTerminalControlSequences(label)
     // Unicode Bidi_Control marks: ALM (U+061C), LRM/RLM (U+200E/200F), the
     // embedding/override set (U+202A..U+202E), and the isolates (U+2066..U+2069).
     // stripTerminalControlSequences does not cover these; they can visually
     // reorder or invisibly mislead the session name.
+    // Unicode の Bidi_Control 記号: ALM (U+061C)、LRM/RLM (U+200E/200F)、埋め込み／上書き
+    // (U+202A..U+202E)、アイソレート (U+2066..U+2069)。stripTerminalControlSequences は
+    // これらを扱わない。表示上の並びを入れ替えたり、見えない形でセッション名を誤認させたりし得る。
+    // 【補足】その後、前後の空白を除き、連続する空白（改行含む）を 1 つの半角スペースにまとめる。
     .replace(/[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, '')
     .trim()
     .replace(/\s+/g, ' ');
@@ -186,6 +260,8 @@ export function scheduledTaskSessionName(label: string): string {
     let cut = MAX_SESSION_NAME_LENGTH - 1;
     // Don't slice between a surrogate pair — back off one unit if the boundary
     // lands right after a high surrogate.
+    // サロゲートペアの間で切らない — 境界が上位サロゲートの直後に来たら 1 単位戻す。
+    // 【補足】末尾に `…` を付けるので、本文は MAX_SESSION_NAME_LENGTH - 1 単位までにする。
     const boundary = cleaned.charCodeAt(cut - 1);
     if (boundary >= 0xd800 && boundary <= 0xdbff) cut -= 1;
     short = `${cleaned.slice(0, cut)}…`;
@@ -198,6 +274,20 @@ export function scheduledTaskSessionName(label: string): string {
  * `workspaceCwd`, and `bridge` mints/tears down the task's bound session. A
  * missing bridge means tasks are created unbound (shared per-project
  * durable-owner firing) — the same fallback a bridge-less embedding gets.
+ *
+ * 日本語
+ * スケジュールタスクのリクエストが操作する対象ワークスペース。cron ファイルは `workspaceCwd` 配下にあり、
+ * `bridge` はタスクの紐付けセッションを作成・破棄する。ブリッジが無い場合、タスクは紐付けなし
+ * （プロジェクト単位で共有される永続オーナーによる発火）で作成される — ブリッジを持たない
+ * 組み込み利用と同じフォールバック。
+ *
+ * 【補足】各フィールド:
+ * - runtimeBaseDir: セッション等の実行時データを置くベースディレクトリ
+ * - cleanupSession: 紐付けセッションの後始末方法（あればこちらを優先して使う）
+ * - assertGenerationOpen: ワークスペースランタイムの世代がまだ有効かを確認し、閉じていれば例外を投げる。
+ *   長い非同期処理の途中や書き込み確定の直前で呼び、古い世代での書き込みを防ぐ
+ * - activity: デーモン停止（drain）中に新しい作業を受け付けないためのゲート
+ * - resolveLiveSessionOwner: セッション ID がどのワークスペースランタイムに属するかを引く関数
  */
 export interface ScheduledTaskTarget {
   workspaceCwd: string;
@@ -209,6 +299,10 @@ export interface ScheduledTaskTarget {
   resolveLiveSessionOwner?: WorkspaceRegistry['resolveLiveSessionOwner'];
 }
 
+// 【補足】既存セッションに紐付けてタスクを作るときの入力。
+// - sessionMode: 'persistent' = 毎回そのセッションにプロンプトを送る / 'per_run' = 発火ごとに子セッションを作る
+// - modelServiceId / groupId: per_run 時のみ有効（子セッションのモデルとセッショングループ）
+// - delivery: 実行結果の配信先（チャネル連携など）
 export interface ExistingSessionScheduledTaskCreateInput {
   sessionId: string;
   cron: string;
@@ -220,10 +314,14 @@ export interface ExistingSessionScheduledTaskCreateInput {
   groupId?: string;
   name?: string;
   delivery?: CronTaskDelivery;
-  /** Shell command run at each fire outside the model (a scheduled-task gate). */
+  /** Shell command run at each fire outside the model (a scheduled-task gate). （発火のたびにモデルの外で実行されるシェルコマンド（スケジュールタスクのゲート）。） */
   gate?: string;
 }
 
+// 【補足】既存セッション紐付け作成で発生する業務エラー。HTTP ステータスとエラーコードを持ち、
+// REST ハンドラーはそのまま応答に変換し、cron ツール経由ではメッセージがツール結果として使われる。
+// `readonly status` のようにコンストラクタ引数に修飾子を付けると、同名のフィールドが自動で宣言・代入される
+// （TypeScript の「パラメータプロパティ」）。
 export class ExistingSessionScheduledTaskCreateError extends Error {
   constructor(
     readonly status: number,
@@ -235,6 +333,16 @@ export class ExistingSessionScheduledTaskCreateError extends Error {
   }
 }
 
+// 【補足】既存セッションをタスクに紐付けてよいかを検査し、不可なら
+// ExistingSessionScheduledTaskCreateError を投げる。検査項目（順に）:
+// 1. ブリッジがあるか（無ければ 409 session_binding_unavailable）
+// 2. （cron ツール経由なら）呼び出し元のプロンプトがまだ実行中か
+// 3. セッションの所有ランタイムが利用可能・一意・同じワークスペースか
+// 4. セッションが存在し、同じワークスペースに属するか
+// 5. 実行中のプロンプトや保留中のやり取り（権限確認など）が無いか
+//    （cron ツール経由は呼び出し元自身が実行中なので allowActivePrompt=true で許容）
+// 6. 既に別タスク用に予約されていないか、サブセッション／特殊な起動元のセッションでないか
+// 作成処理の冒頭と、cron ファイル更新のロック内の両方で呼ばれ、その間の状態変化も検出する。
 function assertReusableScheduledTaskSession(
   target: ScheduledTaskTarget,
   sessionId: string,
@@ -250,6 +358,8 @@ function assertReusableScheduledTaskSession(
     );
   }
   assertCallerPromptActive?.();
+  // 【補足】`ReturnType<NonNullable<...>>` は「resolveLiveSessionOwner 関数の戻り値の型」を
+  // 型レベルで取り出す記法（関数型から戻り値型を抽出するユーティリティ型）。
   let owner:
     | ReturnType<NonNullable<ScheduledTaskTarget['resolveLiveSessionOwner']>>
     | undefined;
@@ -326,6 +436,8 @@ function assertReusableScheduledTaskSession(
         : 'The requested session is busy; wait for its active prompt or pending interaction to finish before binding it to a task',
     );
   }
+  // 【補足】タスク専用に作られたセッション（sourceType 'scheduled_task'）は再利用できない。
+  // 親セッションを持つもの・起動元 ID を持つもの・既定以外の起動元のものも、タスクの所有者にはなれない。
   if (summary.sourceType === 'scheduled_task') {
     throw new ExistingSessionScheduledTaskCreateError(
       409,
@@ -346,6 +458,14 @@ function assertReusableScheduledTaskSession(
   }
 }
 
+// 【補足】既存セッションを紐付けたスケジュールタスクを作成し、cron ファイルに追記する。
+// options.source で呼び出し経路を区別する（判別可能なユニオン型。source の値で型が絞り込まれる）:
+// - 'rest': REST の作成ルートから。セッションを ensureDefaultSessionPersisted() で永続化してから紐付ける
+// - 'cron-tool': run-qwen-serve.ts 経由で cron ツールから。呼び出し元セッション自身が実行中なので
+//   実行中プロンプトを許容し、assertCallerPromptActive で呼び出し元の生存を確認する
+// 手順: 入力検証（cron 式・プロンプト・ゲート）→ セッション検査 →（REST なら永続化）→
+// タスクオブジェクト生成 → ロック下で再検査しつつ追記 → 世代が閉じていたらロールバック。
+// sessionOwnedByTask: false は「セッションはタスクの所有物ではない」= タスク削除時にセッションを消さない意味。
 export async function createScheduledTaskWithExistingSession(
   target: ScheduledTaskTarget,
   input: ExistingSessionScheduledTaskCreateInput,
@@ -412,6 +532,8 @@ export async function createScheduledTaskWithExistingSession(
         'Session persistence is not available for this workspace',
       );
     }
+    // 【補足】`.call(target.bridge, ...)` で this をブリッジに束縛して呼ぶ。メソッドを変数に取り出すと
+    // JavaScript では this が失われるため（Java のメソッド参照とは異なる挙動）。
     try {
       await ensurePersisted.call(target.bridge, input.sessionId);
     } catch (error) {
@@ -437,6 +559,10 @@ export async function createScheduledTaskWithExistingSession(
 
   const now = Date.now();
   // withTaskGate keeps the downgrade fuse (`condition`) in step with the gate.
+  // withTaskGate はダウングレード用のヒューズ（`condition`）をゲートと整合させる。
+  // 【補足】lastFiredAt を「現在の分の頭」に設定し、作成直後の同じ分に即発火しないようにしている。
+  // condition は旧バージョン向けの互換フィールドで、ゲート付きタスクを古いバイナリが
+  // 無条件に実行しないようにする安全装置（packages/core/src/services/cronTasksFile.ts の withTaskGate 参照）。
   const task: DurableCronTask = withTaskGate(
     {
       id: generateCronTaskId(),
@@ -460,6 +586,9 @@ export async function createScheduledTaskWithExistingSession(
     },
     gate,
   );
+  // 【補足】updateCronTasks はファイルロックを取って現在のタスク配列を読み、コールバックの戻り値を
+  // 書き戻す（read-modify-write）。コールバック内で例外を投げれば書き込みは行われない。
+  // before/after は、書き込み後に世代閉鎖を検知した場合のロールバック用に保存しておく。
   let before: DurableCronTask[] | undefined;
   let after: DurableCronTask[] | undefined;
   await runWithScheduledTaskTarget(target, () =>
@@ -511,6 +640,8 @@ export async function createScheduledTaskWithExistingSession(
   return task;
 }
 
+// 【補足】ハンドラー用: ワークスペース世代が閉じていればエラー応答を送って false を返す。
+// 世代閉鎖以外の例外はそのまま再送出する。
 function requireOpenGeneration(
   target: ScheduledTaskTarget,
   res: Response,
@@ -524,6 +655,9 @@ function requireOpenGeneration(
   }
 }
 
+// 【補足】直前の cron ファイル変更を取り消す。ファイル内容が自分の書き込んだ after と完全一致
+// （isDeepStrictEqual）する場合だけ before に戻す。その間に他の書き込みが入っていれば何もしない
+// （他者の変更を巻き戻さないための安全策）。失敗はログに出すだけで例外にはしない。
 async function rollbackCronMutation(
   target: ScheduledTaskTarget,
   before: DurableCronTask[] | undefined,
@@ -553,6 +687,21 @@ async function rollbackCronMutation(
  * executed. Restores at the task's original position and no-ops when the task
  * is still present or was explicitly deleted. Failed tasks stay paused with
  * their run outcome until the user re-enables them.
+ *
+ * 日本語
+ * 手動実行のディスパッチに失敗した単発（one-shot）タスクを元に戻す。
+ *
+ * {@link rollbackCronMutation} と違い、ファイル全体の一致ではなくタスク ID をキーにする。
+ * ディスパッチ中の時間幅は広く、無関係な書き込み（繰り返しタスクの発火記録の保存、keepalive による
+ * タスクの紐付け、他クライアントの PATCH）が同じワークスペースのファイルに入り得る。一致を条件にした
+ * 取り消しでは黙って見送られ、一度も実行されていないスケジュールが永久に失われてしまう。
+ * 元の位置に復元し、タスクがまだ存在する場合や明示的に削除された場合は何もしない。
+ * 失敗したタスクは実行結果付きで一時停止（enabled: false）のまま残り、ユーザーが再有効化するまで待つ。
+ *
+ * 【補足】「明示的に削除された」かどうかは削除観測（deletion observation）で判定する。
+ * cron ファイル層は削除 ID（タスク ID やセッション ID 由来の guardIds）ごとに削除の世代と履歴を記録しており、
+ * 単発タスクを消費した時点の観測（removalObservation）と復元時点の観測（restoreObservation）を比べて、
+ * その間に誰かが同じタスクを削除していれば復元しない（ユーザーの削除を復活させないため）。
  */
 async function restoreConsumedOneShot(
   target: ScheduledTaskTarget,
@@ -629,6 +778,9 @@ async function restoreConsumedOneShot(
   });
 }
 
+// 【補足】紐付けセッションを片付ける（ベストエフォート、失敗は無視）。
+// cleanupSession があればそれに任せ、無ければブリッジでセッションを閉じてから
+// SessionService で永続データを削除し、削除できたらセッションカタログの変更を通知する。
 async function teardownBoundSession(
   target: ScheduledTaskTarget,
   sessionId: string,
@@ -646,6 +798,15 @@ async function teardownBoundSession(
   }
 }
 
+// 【補足】per_run モードのタスクを手動実行する: タスクの紐付けセッションを親とする子セッション
+// （スレッド）を新規作成し、そこへ実行用プロンプトを送る。戻り値は子セッションの ID。
+// 手順:
+// 1. spawnOrAttach で子セッションを作成（指定モデルが適用できなければ失敗）
+// 2. 表示名を「タスク名＋実行時刻」に設定（失敗しても続行）
+// 3. sendPrompt でプロンプト送信。ターン完了は待たず、「プロンプトが受理された（onPromptAdmitted）」
+//    時点か、ターンが先に失敗した時点まで待つ（Promise.race）
+// 4. groupId があれば子セッションをそのグループに所属させる（失敗はログのみ）
+// 途中で例外が出たら子セッションを片付けてから再送出する。
 async function dispatchTaskToFreshSession(
   target: ScheduledTaskTarget,
   task: DurableCronTask,
@@ -682,7 +843,10 @@ async function dispatchTaskToFreshSession(
       });
     } catch {
       // The prompt can still run with the generated session id as its label.
+      // 生成されたセッション ID をラベルにしたままでも、プロンプトは実行できる。
     }
+    // 【補足】外部から resolve できる Promise を作るイディオム。`!`（確定代入アサーション）は
+    // 「Promise のコンストラクタ内で必ず代入される」とコンパイラに伝えるためのもの。
     let markPromptAdmitted!: () => void;
     const promptAdmitted = new Promise<void>((resolve) => {
       markPromptAdmitted = resolve;
@@ -711,6 +875,7 @@ async function dispatchTaskToFreshSession(
         onPromptAdmitted: markPromptAdmitted,
       },
     );
+    // 【補足】ターン全体の失敗は後からでもログに残す（未処理の Promise 拒否にしないため）。
     void turn.catch((error) => {
       writeStderrLine(
         `qwen serve: scheduled-task session ${child.sessionId} prompt failed: ${error instanceof Error ? error.message : String(error)}`,
@@ -751,15 +916,26 @@ async function dispatchTaskToFreshSession(
  * Resolves the target workspace for one request. Returns null when it can't be
  * resolved (unknown or untrusted `:workspace`), in which case the resolver has
  * ALREADY sent the error response and the handler must just return.
+ *
+ * 日本語
+ * 1 つのリクエストの対象ワークスペースを解決する。解決できない（`:workspace` が未知または未信頼）
+ * 場合は null を返す。そのときリゾルバーは「既に」エラー応答を送っているので、ハンドラーは
+ * 単に return すればよい。
  */
 type ResolveScheduledTaskTarget = (
   req: Request,
   res: Response,
 ) => ScheduledTaskTarget | null;
 
+// 【補足】共通 CRUD ルート登録関数の依存。resolveTarget がリクエストごとの対象ワークスペースを
+// 決める（修飾なし版は常にプライマリ、修飾付き版は :workspace から解決）。
+// safeBody はリクエストボディを安全にオブジェクトとして取り出す関数、
+// channelDeliveryAuthorizations はチャネル配信先（delivery）を使ってよいかの認可ストア。
 interface RegisterScheduledTaskCrudRoutesDeps {
   /** Path prefix the five routes mount under: `''` for the primary
-   * (unqualified) surface, `'/workspaces/:workspace'` for the qualified one. */
+   * (unqualified) surface, `'/workspaces/:workspace'` for the qualified one.
+   * （5 つのルートをマウントするパスのプレフィックス。プライマリ（修飾なし）用は `''`、
+   * 修飾付き用は `'/workspaces/:workspace'`。） */
   prefix: string;
   resolveTarget: ResolveScheduledTaskTarget;
   mutate: (opts?: { strict?: boolean }) => RequestHandler;
@@ -767,6 +943,8 @@ interface RegisterScheduledTaskCrudRoutesDeps {
   channelDeliveryAuthorizations?: ChannelDeliveryAuthorizationStore;
 }
 
+// 【補足】修飾なし版（プライマリワークスペース用）の依存。boundWorkspace はプライマリの cwd、
+// getRuntime は現在のプライマリランタイム（あれば世代チェック等に使う）。
 interface RegisterScheduledTasksRoutesDeps {
   boundWorkspace: string;
   mutate: (opts?: { strict?: boolean }) => RequestHandler;
@@ -774,6 +952,8 @@ interface RegisterScheduledTasksRoutesDeps {
   /**
    * Session bridge used to mint or validate a task session. When absent,
    * creates without `sessionId` remain unbound.
+   * （タスク用セッションの作成や検証に使うセッションブリッジ。無い場合、`sessionId` なしの
+   * 作成は紐付けなしのままになる。）
    */
   bridge?: ScheduledTasksSessionBridge;
   channelDeliveryAuthorizations?: ChannelDeliveryAuthorizationStore;
@@ -797,6 +977,12 @@ interface RegisterWorkspaceQualifiedScheduledTasksRoutesDeps {
    * resident + rehydrated when scheduled-task session management is on, so
    * binding without it would leave the task firing in a session nothing
    * revives. Off → tasks are created unbound (shared-owner firing).
+   *
+   * （true のとき、修飾付きルート経由で作成したタスクは対象ワークスペース内の専用セッションに
+   * 紐付く（そのブリッジがセッションを作る）。プライマリ側の `bridge` ゲートと揃える必要がある —
+   * デーモンはスケジュールタスクのセッション管理が有効なときだけ紐付けセッションを常駐・再水和
+   * （rehydrate）させるので、無効なのに紐付けると、誰も復活させないセッションでタスクが発火し続けてしまう。
+   * false → タスクは紐付けなし（共有オーナーによる発火）で作成される。）
    */
   manageScheduledTaskSessions: boolean;
   cleanupSession?: (
@@ -806,6 +992,10 @@ interface RegisterWorkspaceQualifiedScheduledTasksRoutesDeps {
   conversationRuntimeActivity?: ConversationRuntimeActivityGate;
 }
 
+// 【補足】対象ワークスペースの runtimeBaseDir を有効にした状態で fn を実行する。
+// Storage.runWithResolvedRuntimeBaseDir は非同期コンテキスト（AsyncLocalStorage 系）にベースディレクトリを
+// 載せ、その中で行うファイル操作（cron ファイル等）が正しいディレクトリを向くようにする。
+// `Awaited<T>` は「T が Promise ならその中身の型」を表すユーティリティ型。
 async function runWithScheduledTaskTarget<T>(
   target: ScheduledTaskTarget,
   fn: () => T | Promise<T>,
@@ -818,7 +1008,11 @@ async function runWithScheduledTaskTarget<T>(
 }
 
 /** On-the-wire task shape — normalizes the optional on-disk fields so the
- * client never has to special-case `undefined` name/enabled/runs. */
+ * client never has to special-case `undefined` name/enabled/runs.
+ * （通信上のタスク形状。ディスク上の任意フィールドを正規化し、クライアントが name/enabled/runs の
+ * `undefined` を特別扱いしなくて済むようにする。） */
+// 【補足】ディスク上の DurableCronTask を API 応答用に変換したもの（変換は下の toView()）。
+// 省略可能なフィールドを null や [] に揃えるのが主目的。
 interface ScheduledTaskView {
   id: string;
   name: string | null;
@@ -835,12 +1029,14 @@ interface ScheduledTaskView {
   groupId: string | null;
   runs: CronTaskRun[];
   delivery?: CronTaskDelivery;
-  /** The gate command, or null for an ungated task. */
+  /** The gate command, or null for an ungated task. （ゲートコマンド。ゲートなしのタスクでは null。） */
   gate: string | null;
-  /** Summary of the gate's recent runs; null until the gate first ran. */
+  /** Summary of the gate's recent runs; null until the gate first ran. （ゲートの最近の実行の要約。ゲートが初めて実行されるまでは null。） */
   gateStatus: CronGateStatus | null;
 }
 
+// 【補足】ゲートは繰り返しタスク専用であることを示すエラーメッセージ（作成・更新の両方で使う）。
+// 単発タスクだと、ゲートが何も出力しなかった場合に何も配信されないままタスクが消費されてしまうため。
 const GATE_REQUIRES_RECURRING_MESSAGE =
   'A gate needs a recurring task: a one-shot whose gate prints nothing would be consumed with nothing delivered';
 
@@ -851,7 +1047,15 @@ const GATE_REQUIRES_RECURRING_MESSAGE =
  * with no cron parser shipped to the browser. Uses the scheduler's jittered
  * fire time (`nextDurableFireMs`), not the bare cron boundary, so the countdown
  * matches when the task actually fires (the tick offsets each fire by a
- * deterministic per-task jitter of up to the jitter window). */
+ * deterministic per-task jitter of up to the jitter window).
+ *
+ * 日本語
+ * 有効なタスクの次回発火時刻（エポックミリ秒）。タスクが無効（発火しない）か、cron から
+ * 次回を算出できない場合は null。GET 時点のスナップショットで、クライアントはこれを基準に
+ * カウントダウンする。サーバー側で計算することで、どんな cron 形式（手書きのものも含む）でも
+ * core の唯一の次回発火計算に従い、ブラウザに cron パーサーを載せずに済む。cron の境界そのものではなく
+ * スケジューラーのジッター付き発火時刻（`nextDurableFireMs`）を使うので、カウントダウンは実際の発火と一致する
+ * （tick は各発火を、タスクごとに決定的なジッター（最大でジッター窓まで）だけずらす）。 */
 function computeNextRunAt(task: DurableCronTask): number | null {
   if (task.enabled === false) return null;
   return nextDurableFireMs(task);
@@ -871,12 +1075,19 @@ function toView(task: DurableCronTask): ScheduledTaskView {
     // management UI never shows it as active or offers a Run affordance for a
     // task the scheduler refuses to fire. Fail closed on the read path too, not
     // just the tick. `POST /:id/run` rejects it as a second guard.
+    // enabled が無ければ有効扱い — ツールで作られたタスクはこれを書かない。
+    // 旧形式のガード付きタスク（isolated 実行モード＋前提条件。どちらも廃止済み）は「実行不可」
+    // として報告する — `enabled: false` かつ `nextRunAt` なし。これにより、スケジューラーが発火を
+    // 拒否するタスクを管理 UI が有効と表示したり「実行」操作を出したりしない。tick だけでなく
+    // 読み取り経路でもフェイルクローズ（fail closed）にする。`POST /:id/run` も二重のガードとして拒否する。
     enabled: task.enabled !== false && !taskHasLegacyCondition(task),
     createdAt: task.createdAt,
     lastFiredAt: task.lastFiredAt,
     nextRunAt: taskHasLegacyCondition(task) ? null : computeNextRunAt(task),
     // The task's bound session (its run-history transcript), or null for an
     // unbound tool-created/legacy task.
+    // タスクの紐付けセッション（その実行履歴のトランスクリプト）。ツール作成／旧形式の
+    // 紐付けなしタスクでは null。
     sessionId:
       typeof task.sessionId === 'string' && task.sessionId.length > 0
         ? task.sessionId
@@ -886,6 +1097,7 @@ function toView(task: DurableCronTask): ScheduledTaskView {
     groupId: task.groupId ?? null,
     // Absent runs (tool-created / never-fired) normalizes to [] so the client
     // never special-cases undefined.
+    // runs が無い（ツール作成／未発火）場合は [] に正規化し、クライアントが undefined を特別扱いしないようにする。
     runs: Array.isArray(task.runs) ? task.runs : [],
     ...(task.delivery !== undefined ? { delivery: task.delivery } : {}),
     gate:
@@ -898,6 +1110,9 @@ function toView(task: DurableCronTask): ScheduledTaskView {
 // nextFireTime rejects expressions that parse but never match a real date
 // (e.g. "0 0 30 2 *") — which would otherwise persist a task that silently
 // never fires. Returns an error message, or null when valid.
+// cron_create と同じ検証: parseCron は構文の誤りを拒否し、nextFireTime は構文上は正しいが
+// 実在の日付に一致しない式（例: "0 0 30 2 *" = 2 月 30 日）を拒否する — さもないと
+// 黙って一度も発火しないタスクが保存されてしまう。エラーメッセージを返し、妥当なら null。
 function validateCron(cron: string): string | null {
   try {
     parseCron(cron);
@@ -916,6 +1131,16 @@ function validateCron(cron: string): string | null {
  * the anchor. Returns null when the cron can't be parsed. The `*`-vs-full-range
  * wildness flags are included because dom/dow wildness changes cron's firing
  * semantics even when the expanded sets match.
+ *
+ * 日本語
+ * cron 式の「実効的な」スケジュールを表す正規化文字列。表記が違っても同じように発火する 2 つの式
+ * （`0 9 * * *` と `00 9 * * *`、余分な空白、日曜日の `7` と `0`）が等しく比較されるようにする。
+ * PATCH で起点（anchor）を据え直す前に、スケジュールが本当に変わったかを判断するのに使う。
+ * cron を解析できなければ null を返す。`*` と全範囲指定の「ワイルド」フラグも含めるのは、
+ * 展開後の集合が同じでも、日（dom）／曜日（dow）のワイルドさで cron の発火の意味が変わるため。
+ *
+ * 【補足】出力例: "0|9|1,2,...,31|1,...,12|0,...,6|W|W"（分|時|日|月|曜日|domワイルド|dowワイルド）。
+ * 標準 cron では日と曜日が両方指定されると OR 条件になるため、ワイルドかどうかが意味を持つ。
  */
 function canonicalCron(cron: string): string | null {
   try {
@@ -935,11 +1160,17 @@ function canonicalCron(cron: string): string | null {
   }
 }
 
+// 【補足】クエリ `?expectedSessionId=` で指定される「対象タスクが紐付いているはずのセッション」。
+// 同じファイル内にタスク ID が重複し得る（【推測】手編集や旧バージョンが書いたファイルなど）ため、
+// 紐付けセッションも合わせて指定することで操作対象を一意に特定する（楽観的な所有者チェック）。
+// provided=false は未指定（ID だけで照合）、sessionId=null は「紐付けなしのタスク」を期待する意味。
 interface ExpectedScheduledTaskOwner {
   provided: boolean;
   sessionId: string | null;
 }
 
+// 【補足】クエリから expectedSessionId を読み取る。`expectedSessionId[...]=` のような配列・オブジェクト形式
+// （Express のクエリパーサーが解釈するもの）や文字列以外は 400 で拒否する。空文字は null（紐付けなし）を意味する。
 function readExpectedScheduledTaskOwner(
   req: Request,
   res: Response,
@@ -966,6 +1197,8 @@ function readExpectedScheduledTaskOwner(
   return { provided: true, sessionId: value || null };
 }
 
+// 【補足】削除観測（deletion observation）で使う削除 ID を作る。期待する所有者が指定されていれば
+// `[sessionId, id]` の JSON、未指定なら旧形式のタスク ID ベースの削除 ID。
 function scheduledTaskDeletionGuardId(
   id: string,
   expectedOwner: ExpectedScheduledTaskOwner,
@@ -975,6 +1208,9 @@ function scheduledTaskDeletionGuardId(
     : cronTaskLegacyDeletionId(id);
 }
 
+// 【補足】ID（と、指定されていれば期待する紐付けセッション）に一致するタスクの添字を探す。
+// 一致がちょうど 1 件なら index を返し、0 件なら -1、2 件以上なら -1 と ambiguous=true を返す
+// （曖昧なまま操作すると別のタスクを書き換えてしまうため）。
 function findScheduledTaskIndex(
   tasks: readonly DurableCronTask[],
   id: string,
@@ -996,6 +1232,7 @@ function findScheduledTaskIndex(
   return { index: matches === 1 ? index : -1, ambiguous: matches > 1 };
 }
 
+// 【補足】ID が曖昧なら 409 を送って true を返す（呼び出し側は true なら return する）。
 function sendAmbiguousScheduledTaskIdError(
   res: Response,
   ambiguous: boolean,
@@ -1008,6 +1245,8 @@ function sendAmbiguousScheduledTaskIdError(
   return true;
 }
 
+// 【補足】ブリッジが過負荷（SystemOverloadedError。負荷率やイベントループ遅延が閾値超え）で
+// 新しいセッション作成を拒否したときの応答。503 と Retry-After: 15 秒を返し、原因を stderr に記録する。
 function sendScheduledTaskOverload(
   res: Response,
   error: SystemOverloadedError,
@@ -1026,6 +1265,14 @@ function sendScheduledTaskOverload(
   });
 }
 
+// 【補足】スケジュールタスクの共通 CRUD ルート 5 本を登録する。
+//   GET    {prefix}/scheduled-tasks          一覧
+//   POST   {prefix}/scheduled-tasks          作成
+//   PATCH  {prefix}/scheduled-tasks/:id      更新
+//   DELETE {prefix}/scheduled-tasks/:id      削除
+//   POST   {prefix}/scheduled-tasks/:id/run  手動実行
+// registerScheduledTasksRoutes（prefix=''）と registerWorkspaceQualifiedScheduledTasksRoutes
+// （prefix='/workspaces/:workspace'）の両方から呼ばれる。
 function registerScheduledTaskCrudRoutes(
   app: Application,
   deps: RegisterScheduledTaskCrudRoutesDeps,
@@ -1039,6 +1286,12 @@ function registerScheduledTaskCrudRoutes(
   } = deps;
   const base = `${prefix}/scheduled-tasks`;
 
+  // 【補足】ハンドラーを包む高階関数。リクエストごとに:
+  // 1. resolveTarget で対象ワークスペースを解決（失敗時はリゾルバーが応答済み）
+  // 2. activity ゲートがあればその中で実行（デーモン停止（drain）中は新規作業を拒否し、
+  //    実行中の作業は停止処理が待つ）
+  // 3. 世代が閉じていないことを確認してから本来のハンドラーを呼ぶ
+  // drain 由来のエラーは sendActivityGateError で応答に変換する。
   const withTarget =
     (
       handler: (
@@ -1067,6 +1320,9 @@ function registerScheduledTaskCrudRoutes(
     };
 
   // ── List ──────────────────────────────────────────────────────────
+  // ── 一覧 ──
+  // 【補足】cron ファイルを読み、各タスクを toView() で API 形式に変換して `{ v: 1, tasks }` を返す。
+  // v はレスポンス形式のバージョン番号。
   app.get(
     base,
     withTarget(async (_req, res, target) => {
@@ -1081,6 +1337,8 @@ function registerScheduledTaskCrudRoutes(
         // A malformed/corrupt file throws (fix-or-delete contract) rather than
         // reading as empty — surface it instead of hiding the user's tasks
         // behind a silent [].
+        // 不正／破損したファイルは空として読まず例外を投げる（「直すか消すか」の契約）—
+        // 黙って [] を返してユーザーのタスクを隠すのではなく、エラーとして表に出す。
         writeStderrLine(
           `qwen serve: GET ${base} failed: ${err instanceof Error ? err.message : String(err)}`,
         );
@@ -1094,6 +1352,17 @@ function registerScheduledTaskCrudRoutes(
   );
 
   // ── Create ────────────────────────────────────────────────────────
+  // ── 作成 ──
+  // 【補足】処理の流れ:
+  // 1. ボディの各フィールドを検証（cron, prompt, name, recurring, enabled, sessionMode,
+  //    modelServiceId, groupId, sessionId, delivery, 廃止フィールド, gate）。不正なら 400
+  // 2. sessionId 指定あり → 既存セッションに紐付けて作成（createScheduledTaskWithExistingSession）
+  // 3. 指定なし・ブリッジあり → タスク専用セッションを新規作成（sourceType 'scheduled_task'）して紐付け
+  //    指定なし・ブリッジなし → 紐付けなしで作成
+  // 4. ロック下で上限・ID 重複を確認しながら cron ファイルに追記
+  // 5. 失敗・競合時は作ったセッションを片付け、世代閉鎖時は追記もロールバック
+  // 6. delivery 付きならチャネル配信の認可を登録し、201 で作成したタスクを返す
+  // mutate() は非厳格ゲート（ファイル冒頭の説明参照）。
   app.post(
     base,
     mutate(),
@@ -1193,6 +1462,7 @@ function registerScheduledTaskCrudRoutes(
         });
         return;
       }
+      // 【補足】モデル指定とグループ指定は、発火ごとに子セッションを作る per_run でのみ意味を持つ。
       if (
         sessionMode !== 'per_run' &&
         (modelServiceId !== undefined || groupId !== undefined)
@@ -1204,6 +1474,7 @@ function registerScheduledTaskCrudRoutes(
         });
         return;
       }
+      // 【補足】指定されたセッショングループが実在するかを確認する。
       if (typeof groupId === 'string') {
         const groups = await runWithScheduledTaskTarget(target, () =>
           createSessionOrganizationService(workspaceCwd).listGroups(),
@@ -1216,6 +1487,8 @@ function registerScheduledTaskCrudRoutes(
           return;
         }
       }
+      // 【補足】呼び出し側が指定したセッション ID を解析する。kind は 'valid' / 'invalid' / 未指定 の
+      // 判別可能なユニオン。'valid' なら既存セッションへの紐付けとして扱う。
       const parsedSessionId = parseCallerSuppliedSessionId(body['sessionId']);
       if (parsedSessionId.kind === 'invalid') {
         res.status(400).json({
@@ -1229,6 +1502,8 @@ function registerScheduledTaskCrudRoutes(
         parsedSessionId.kind === 'valid'
           ? parsedSessionId.sessionId
           : undefined;
+      // 【補足】delivery（実行結果をチャネル（チャット連携等）へ配信する設定）を解析する。
+      // 解析エラー（ChannelDeliveryError）は 400、それ以外の例外は想定外として再送出する。
       let delivery: PublicChannelDelivery | undefined;
       if (body['delivery'] !== undefined) {
         try {
@@ -1246,13 +1521,16 @@ function registerScheduledTaskCrudRoutes(
         });
         return;
       }
+      // 【補足】廃止されたフィールド（runMode, condition）が送られてきたら、黙って無視せず 400 で知らせる。
       const removedField = findRemovedTaskField(body);
       if (removedField) {
         res.status(400).json(removedFieldError(removedField));
         return;
       }
+      // 【補足】recurring / enabled は未指定なら true（明示的に false のときだけ false）。
       const recurring = body['recurring'] !== false;
       const enabled = body['enabled'] !== false;
+      // 【補足】gate は null も「ゲートなし」として扱う。gateCommandError がコマンドの形式を検証する。
       let gate: string | undefined;
       if (body['gate'] !== undefined && body['gate'] !== null) {
         const gateError = gateCommandError(body['gate']);
@@ -1273,6 +1551,7 @@ function registerScheduledTaskCrudRoutes(
       }
       const taskId = generateCronTaskId();
 
+      // 【補足】per_run は子セッションを作ってプロンプトを送れるブリッジが必須。
       if (sessionMode === 'per_run' && (!bridge || !bridge.sendPrompt)) {
         res.status(409).json({
           error: 'Fresh-session dispatch is not available for this workspace',
@@ -1281,6 +1560,9 @@ function registerScheduledTaskCrudRoutes(
         return;
       }
 
+      // 【補足】既存セッション紐付けの経路。検証・永続化・追記はすべて
+      // createScheduledTaskWithExistingSession に任せ、ここでは結果を HTTP 応答に変換する。
+      // workspace_runtime_unavailable は一時的な状態なので Retry-After: 1 を付ける。
       if (providedSessionId !== undefined) {
         try {
           const task = await createScheduledTaskWithExistingSession(
@@ -1302,6 +1584,8 @@ function registerScheduledTaskCrudRoutes(
             },
             { source: 'rest' },
           );
+          // 【補足】配信先付きタスクなら、そのセッションがこのタスクの発火時に配信先へ送ってよいことを
+          // 認可ストア（packages/cli/src/serve/channel-delivery-authorization.ts）に登録する。
           if (task.delivery && task.sessionId) {
             channelDeliveryAuthorizations?.registerScheduledTask(workspaceCwd, {
               sessionId: task.sessionId,
@@ -1335,10 +1619,14 @@ function registerScheduledTaskCrudRoutes(
         return;
       }
 
+      // 【補足】新規セッション作成の経路。sessionMintedHere は「このリクエストでセッションを作った」印で、
+      // 失敗時にそのセッションだけを片付けるために使う。
       let boundSessionId: string | undefined;
       let sessionMintedHere = false;
       if (bridge) {
         // Best-effort pre-check; the write-lock checks below are authoritative.
+        // ベストエフォートの事前チェック。正式な判定は下の書き込みロック内のチェック。
+        // 【補足】上限超過が明らかなら、無駄にセッションを作る前に断る。
         try {
           const tasks = await runWithScheduledTaskTarget(target, () =>
             readCronTasks(workspaceCwd),
@@ -1352,8 +1640,11 @@ function registerScheduledTaskCrudRoutes(
           }
         } catch {
           // Read failure → skip the pre-check; the write below is authoritative.
+          // 読み込み失敗 → 事前チェックを飛ばす。正式な判定は下の書き込み。
         }
         if (!requireOpenGeneration(target, res)) return;
+        // 【補足】タスク専用セッションを作成する。sourceType/sourceId でタスクとの対応を記録し、
+        // 作成後に世代が閉じていたら即座に片付ける。表示名の設定は失敗しても続行する。
         try {
           const session = await runWithScheduledTaskTarget(target, () =>
             bridge.spawnOrAttach({
@@ -1380,6 +1671,7 @@ function registerScheduledTaskCrudRoutes(
             );
           } catch {
             // metadata update is non-critical
+            // メタデータ更新は致命的ではない
           }
         } catch (err) {
           if (sendActivityGateError(res, err)) return;
@@ -1401,6 +1693,7 @@ function registerScheduledTaskCrudRoutes(
 
       const now = Date.now();
       // withTaskGate keeps the downgrade fuse (`condition`) in step with the gate.
+      // withTaskGate はダウングレード用のヒューズ（`condition`）をゲートと整合させる。
       const task: DurableCronTask = withTaskGate(
         {
           id: taskId,
@@ -1410,6 +1703,8 @@ function registerScheduledTaskCrudRoutes(
           createdAt: now,
           // Pin to the creation minute so the scheduler can't fire during the
           // minute the task was created — same guard cronScheduler.create uses.
+          // 作成した分（minute）の頭に固定し、タスクを作成したその分のうちにスケジューラーが
+          // 発火させないようにする — cronScheduler.create と同じガード。
           lastFiredAt: now - (now % 60_000),
           enabled,
           sessionMode,
@@ -1432,12 +1727,19 @@ function registerScheduledTaskCrudRoutes(
       // rejected create (the loser of a concurrent create at the cap boundary,
       // which passes the pre-check but loses the authoritative write) would leave
       // a named session in the list with no owning task.
+      // 作成を確定できなかったとき、作ったばかりのセッションをベストエフォートで破棄する。
+      // closeSession は稼働中の子プロセスを止めるだけで、removeSession は永続化された
+      // トランスクリプト／タイトル記録も削除する — 両方必要。さもないと拒否された作成
+      // （上限ぎりぎりでの同時作成の敗者。事前チェックは通ったが正式な書き込みで負けたもの）が、
+      // 所有タスクの無い名前付きセッションを一覧に残してしまう。
       const rollbackSession = async () => {
         if (boundSessionId !== undefined && sessionMintedHere) {
           await teardownBoundSession(target, boundSessionId);
         }
       };
 
+      // 【補足】updateCronTasks のコールバック内から結果を外へ伝えるためのフラグ群。
+      // コールバックが入力配列をそのまま返すと「書き込みなし」となり、フラグで後から 409 に変換する。
       let overCap = false;
       let duplicateId = false;
       let rollbackBefore: DurableCronTask[] | undefined;
@@ -1454,6 +1756,9 @@ function registerScheduledTaskCrudRoutes(
               // Cap check under the write lock so two concurrent creates can't both
               // slip past a stale count. Returning the input unchanged is a no-op
               // (no write), which the flag below turns into a 409.
+              // 上限チェックを書き込みロック下で行い、同時に 2 つの作成が古い件数を見て
+              // 両方すり抜けることを防ぐ。入力をそのまま返すのは何もしない（書き込みなし）ことであり、
+              // 下のフラグがそれを 409 に変換する。
               if (tasks.length >= MAX_SCHEDULED_TASKS) {
                 overCap = true;
                 return tasks;
@@ -1478,6 +1783,7 @@ function registerScheduledTaskCrudRoutes(
         });
         return;
       }
+      // 【補足】書き込み後に世代が閉じていたら（ランタイムの入れ替え等と競合）、追記とセッションを取り消す。
       if (rollbackBefore && rollbackAfter) {
         try {
           target.assertGenerationOpen?.();
@@ -1524,6 +1830,14 @@ function registerScheduledTaskCrudRoutes(
   );
 
   // ── Update (name / enabled / cron / prompt / recurring / delivery) ──
+  // ── 更新（name / enabled / cron / prompt / recurring / delivery） ──
+  // 【補足】部分更新（PATCH）。処理の流れ:
+  // 1. ボディの各フィールドをロック外で事前検証し、patch（設定する値）と clearXxx（削除するフィールド）に振り分ける
+  // 2. ロック下で対象タスクを探し、現在の状態に依存する拒否条件（旧形式・アーカイブ由来の無効化・
+  //    per_run への変換可否・ゲートと単発の組み合わせなど）をフラグで記録
+  // 3. 許可されれば新しいタスクを組み立て、必要に応じてスケジュールの起点（anchor）を据え直して書き込む
+  // 4. ロック外でフラグを HTTP ステータスに変換して応答する
+  // 【補足】`Partial<T>` は T の全フィールドを省略可能にしたユーティリティ型。
   app.patch(
     `${base}/:id`,
     mutate(),
@@ -1543,6 +1857,11 @@ function registerScheduledTaskCrudRoutes(
       // Pre-validate every provided field OUTSIDE the write lock — cron parsing
       // and type checks don't need it, and validating inside the mutate callback
       // would mean holding the lock to reject a bad request.
+      // 指定された全フィールドを書き込みロックの「外」で事前検証する — cron の解析や型チェックに
+      // ロックは不要で、mutate コールバック内で検証すると、不正なリクエストを拒否するためだけに
+      // ロックを保持することになる。
+      // 【補足】missingGroupId は「指定グループが存在しない」ことを記録しておき、拒否するかはロック内で
+      // 現在のタスクの groupId と比べて決める（既に同じ ID が設定済みなら再送として許容する）。
       const patch: Partial<DurableCronTask> = {};
       let clearName = false;
       let clearDelivery = false;
@@ -1557,6 +1876,8 @@ function registerScheduledTaskCrudRoutes(
         return;
       }
 
+      // 【補足】`'cron' in body` はキーの存在判定。キーが無ければ「変更しない」、
+      // あれば値を検証する（PATCH の意味論）。
       if ('cron' in body) {
         const cron =
           typeof body['cron'] === 'string' ? body['cron'].trim() : '';
@@ -1637,8 +1958,13 @@ function registerScheduledTaskCrudRoutes(
         // sessionMode on every PATCH, so gating on the raw value here would make
         // a prompt-only edit of an existing per_run task unsavable wherever
         // fresh-session dispatch is unavailable.
+        // per_run の受け入れチェックは、タスクの「現在の」モードが分かる下の mutation 内にある。
+        // 編集ダイアログは毎回の PATCH でタスク自身の sessionMode を再送するので、ここで生の値で
+        // 判定すると、新規セッションへのディスパッチが使えない環境では、既存の per_run タスクの
+        // プロンプトだけの編集すら保存できなくなってしまう。
         patch.sessionMode = body['sessionMode'];
       }
+      // 【補足】modelServiceId / groupId / delivery / gate は null（や空文字）で「削除」を意味する。
       if ('modelServiceId' in body) {
         const value = body['modelServiceId'];
         if (value === null || value === '') {
@@ -1701,6 +2027,7 @@ function registerScheduledTaskCrudRoutes(
           patch.gate = (body['gate'] as string).trim();
         }
       }
+      // 【補足】変更点が 1 つも無いリクエストは 400 empty_patch。
       if (
         Object.keys(patch).length === 0 &&
         !clearName &&
@@ -1716,6 +2043,8 @@ function registerScheduledTaskCrudRoutes(
         return;
       }
 
+      // 【補足】ロック内の判定結果を外へ運ぶフラグ。blockedXxx が立った場合はファイルを書き換えず
+      // （入力配列をそのまま返す）、ロック解放後に対応するエラー応答を返す。
       let found = false;
       let ambiguousId = false;
       let updated: DurableCronTask | undefined;
@@ -1739,7 +2068,7 @@ function registerScheduledTaskCrudRoutes(
                 return tasks;
               }
               const idx = match.index;
-              if (idx === -1) return tasks; // not found → no write
+              if (idx === -1) return tasks; // not found → no write （見つからない → 書き込みなし）
               found = true;
               const current = tasks[idx]!;
               if (
@@ -1752,21 +2081,27 @@ function registerScheduledTaskCrudRoutes(
               // Both per-run admission checks apply to an actual CONVERSION.
               // Re-sending the mode the task already has changes nothing, so it
               // must not be refused (see the note on `patch.sessionMode` above).
+              // per_run の 2 つの受け入れチェックは、実際の「変換」にだけ適用する。タスクが既に持つ
+              // モードを再送しても何も変わらないので、拒否してはならない（上の `patch.sessionMode` の注記参照）。
               const convertingToPerRun =
                 patch.sessionMode === 'per_run' &&
                 current.sessionMode !== 'per_run';
               if (convertingToPerRun && (!bridge || !bridge.sendPrompt)) {
                 blockedSessionModeUnavailable = true;
-                return tasks; // no write
+                return tasks; // no write （書き込みなし）
               }
               // `dispatchTaskToFreshSession` needs a bound session to attribute
               // the child to and throws without one. Tool-created durable tasks
               // start unbound (`cron_create` omits sessionId), so accepting the
               // conversion here would leave a task whose every manual run 500s
               // with a phantom failed-run record until keepalive binds it.
+              // `dispatchTaskToFreshSession` は子セッションの帰属先となる紐付けセッションを必要とし、
+              // 無ければ例外を投げる。ツールで作られた永続タスクは紐付けなしで始まる（`cron_create` は
+              // sessionId を省く）ので、ここで変換を受け入れると、keepalive が紐付けるまで手動実行のたびに
+              // 500 になり、幻の失敗実行記録が残るタスクになってしまう。
               if (convertingToPerRun && !current.sessionId) {
                 blockedSessionModeUnbound = true;
-                return tasks; // no write
+                return tasks; // no write （書き込みなし）
               }
               // A legacy guarded task (isolated + precondition, both removed) can't be
               // enabled: `toView` reports it disabled, so the only PATCH the Web Shell
@@ -1774,19 +2109,27 @@ function registerScheduledTaskCrudRoutes(
               // back disabled again, an Enable control that can never succeed with no
               // error explaining why. Reject the enable with the recreate remediation
               // instead of acknowledging an update that changes nothing runnable.
+              // 旧形式のガード付きタスク（isolated＋前提条件。どちらも廃止済み）は有効化できない:
+              // `toView` が無効と報告するため、Web Shell がそれに送る PATCH は「有効化」トグルだけになる。
+              // ここで 200 を返すと読み戻しでまた無効と表示され、理由のエラーも無いまま決して成功しない
+              // 有効化操作になってしまう。何も実行可能にならない更新を受理する代わりに、
+              // 作り直しを案内して有効化を拒否する。
               if (patch.enabled === true && taskHasLegacyCondition(current)) {
                 blockedLegacy = true;
-                return tasks; // no write
+                return tasks; // no write （書き込みなし）
               }
               // A legacy guarded task's `condition` is its own fail-closed
               // marker, not a gate's downgrade fuse: clearing a gate would strip
               // it (always-run), and setting one would dress it up as a gate.
+              // 旧形式ガード付きタスクの `condition` は、ゲートのダウングレード用ヒューズではなく
+              // それ自体がフェイルクローズの目印。ゲートを消すとそれが外れて（常に実行に）なり、
+              // ゲートを設定するとゲートに見せかけてしまう。
               if (
                 (patch.gate !== undefined || clearGate) &&
                 taskHasLegacyCondition(current)
               ) {
                 blockedLegacy = true;
-                return tasks; // no write
+                return tasks; // no write （書き込みなし）
               }
               // A task disabled BY archiving its session (`disabledByArchive`) can't
               // be re-enabled through this generic PATCH: its bound session is still
@@ -1795,16 +2138,27 @@ function registerScheduledTaskCrudRoutes(
               // lifecycle must stay coupled — the caller has to unarchive the session
               // (which clears the marker and reloads it). Reject and leave the file
               // untouched.
+              // セッションのアーカイブによって無効化されたタスク（`disabledByArchive`）は、この汎用 PATCH では
+              // 再有効化できない: 紐付けセッションはまだアーカイブされたままで発火できないため、ここで
+              // `enabled: true` にすると、決して実行されないカウントダウン付きの有効なタスクが表示されてしまう。
+              // タスクとセッションのライフサイクルは連動させる必要があり、呼び出し側はセッションのアーカイブを
+              // 解除しなければならない（それで目印が消え、再読み込みされる）。拒否してファイルは触らない。
               if (
                 patch.enabled === true &&
                 current.disabledByArchive === true
               ) {
                 blockedByArchive = true;
-                return tasks; // no write
+                return tasks; // no write （書き込みなし）
               }
+              // 【補足】現在のタスクに patch を上書きマージ（スプレッド構文）して新しいタスクを作る。
+              // 元の current は変更しない（イミュータブルに扱う）。
               let next: DurableCronTask = { ...current, ...patch };
               // `name: null/""` clears the field rather than storing an empty name,
               // so toView reports it as unnamed and isValidTask never sees a "".
+              // `name: null/""` は空の名前を保存するのではなくフィールドを削除する。これにより toView は
+              // 名前なしと報告し、isValidTask が "" を目にすることはない。
+              // 【補足】per_run 以外ではモデル・グループ指定は意味を持たないので削除し、
+              // per_run と delivery の組み合わせは拒否する。
               if (clearName) delete next.name;
               if (clearDelivery) delete next.delivery;
               if (clearModelServiceId) delete next.modelServiceId;
@@ -1820,6 +2174,8 @@ function registerScheduledTaskCrudRoutes(
               // The downgrade fuse (`condition`) moves with the gate, and a
               // changed or cleared gate starts its status over: the summary
               // described a different command.
+              // ダウングレード用ヒューズ（`condition`）はゲートと一緒に動き、ゲートが変更・削除されたら
+              // その状態（gateStatus）はリセットする: 要約は別のコマンドについてのものだったため。
               if (clearGate || patch.gate !== undefined) {
                 next = withTaskGate(next, clearGate ? undefined : patch.gate);
                 if (clearGate || patch.gate !== current.gate) {
@@ -1830,6 +2186,9 @@ function registerScheduledTaskCrudRoutes(
               // gate, or turns the task one-shot): a task already in it, from
               // an older daemon or a hand edit, keeps its other edits and can
               // still clear the gate.
+              // 拒否するのは、この編集がその組み合わせ（ゲート付きの単発）を作り出す場合（ゲートを設定する、
+              // または単発に変える）だけ。古いデーモンや手編集で既にその状態にあるタスクは、
+              // 他の編集を保存でき、ゲートを消すこともできる。
               if (
                 next.gate !== undefined &&
                 !next.recurring &&
@@ -1841,11 +2200,19 @@ function registerScheduledTaskCrudRoutes(
               }
               // Re-seat the task's schedule anchor to "now" whenever an edit would
               // otherwise let the scheduler retroactively fire an already-past slot.
+              // 編集によってスケジューラーが過ぎた枠を遡って発火させてしまう場合には、
+              // タスクのスケジュール起点（anchor）を「現在」に据え直す。
+              // 【補足】スケジューラーは起点（繰り返しは lastFiredAt、単発は createdAt）以降で最初の cron 時刻を
+              // 発火対象とし、取りこぼした時刻があれば追いつき（catch-up）発火する。起点が古いままだと、
+              // 再有効化や cron 変更の直後に過去の時刻ぶんの発火が起きてしまう。
               const justReEnabled =
                 current.enabled === false && patch.enabled === true;
               // Compare the EFFECTIVE schedule, not the raw string: a cosmetic edit
               // (`0 9 * * *` → `00 9 * * *`, whitespace) must not re-seat the anchor
               // and drop a legitimately-pending catch-up fire.
+              // 生の文字列ではなく「実効的な」スケジュールを比較する: 見た目だけの編集
+              // （`0 9 * * *` → `00 9 * * *`、空白）で起点を据え直して、正当に保留中の追いつき発火を
+              // 失ってはならない。
               const cronChanged =
                 patch.cron !== undefined &&
                 canonicalCron(patch.cron) !== canonicalCron(current.cron);
@@ -1861,6 +2228,12 @@ function registerScheduledTaskCrudRoutes(
               // window only spans the jitter around now). Keep the consumed
               // anchors so the scheduler's missed-one-shot pass delivers it —
               // the confirm-first notification is the one-shot retry surface.
+              // 最後の実行がディスパッチ失敗だった単発タスクを単に再有効化するのは「再試行」の要求であって
+              // スケジュール変更ではない: その枠は失敗した発火で既に消費されており、起点を据え直すと
+              // 取り残される（日付固定の cron の次回は最大 1 年先になり、tick の候補窓は現在の前後のジッター幅しか
+              // 見ない）。消費済みの起点をそのまま残し、スケジューラーの「取りこぼした単発」処理に配信させる —
+              // 確認優先（confirm-first）の通知が単発タスクの再試行の窓口となる。
+              // 【補足】`.at(-1)` は配列の末尾要素を取る（負の添字が使える ES2022 のメソッド）。
               const retryFailedOneShot =
                 !next.recurring &&
                 justReEnabled &&
@@ -1872,6 +2245,11 @@ function registerScheduledTaskCrudRoutes(
               // it's later re-enabled in a SEPARATE request (the re-enable patch has no
               // schedule change of its own to trigger the re-seat). Re-seating a paused
               // task's anchor is harmless — it doesn't fire until enabled.
+              // 起点の据え直しは enabled に「関係なく」行う: 一時停止中に行ったスケジュール編集が古い起点を
+              // 残すと、後で「別の」リクエストで再有効化したときに遡って発火してしまう（再有効化の PATCH 自体には
+              // 据え直しを起こすスケジュール変更が無いため）。一時停止中のタスクの起点を据え直しても無害 —
+              // 有効化されるまで発火しない。
+              // 【補足】`{ ... }` は単なるブロック文で、now / minute のスコープをこの中に限定するためのもの。
               {
                 const now = Date.now();
                 const minute = now - (now % 60_000);
@@ -1883,6 +2261,9 @@ function registerScheduledTaskCrudRoutes(
                   // re-enable / cron edit / one-shot→recurring flip doesn't retroactively
                   // fire a past slot (matters most for a bound task, whose catch-up runs
                   // on every file-watch reload).
+                  // 繰り返しタスクの起点は lastFiredAt: 現在から再開し、再有効化／cron 編集／
+                  // 単発→繰り返しへの切り替えで過去の枠を遡って発火させない（特に紐付けタスクで重要。
+                  // その追いつき処理はファイル監視による再読み込みのたびに走るため）。
                   next.lastFiredAt = minute;
                 } else if (
                   !next.recurring &&
@@ -1895,6 +2276,11 @@ function registerScheduledTaskCrudRoutes(
                   // long-past slot as a MISSED one-shot and fires + permanently deletes
                   // it. A one-shot disabled past its slot then re-enabled would
                   // otherwise be silently destroyed on the next reload.
+                  // 単発タスクの起点は createdAt。スケジュール変更（cron 編集、または繰り返し→単発）か
+                  // 再有効化のときに据え直し、タスクが「次の」該当時刻に発火するようにする — さもないと
+                  // スケジューラーは元のずっと過去の枠を「取りこぼした単発」と読み、発火させたうえで永久に
+                  // 削除してしまう。枠を過ぎてから無効化され、その後再有効化された単発タスクは、
+                  // 次の再読み込みで黙って消されてしまうことになる。
                   next.createdAt = now;
                   next.lastFiredAt = minute;
                 }
@@ -1938,6 +2324,10 @@ function registerScheduledTaskCrudRoutes(
       // for a task id that does not exist is a missing TASK, not a bad group.
       // (`updated` stays unset on every blocked path below, so only `found`
       // gates here; the !updated backstop stays at the tail.)
+      // 404 はグループのチェックより先でなければならない: 存在しないタスク ID に対して存在しない
+      // グループを指定した PATCH は、不正なグループではなく「タスクが無い」ケースである。
+      // （下の拒否経路ではどれも `updated` は未設定のままなので、ここでは `found` だけで判定する。
+      // !updated の最終防衛線は末尾に残してある。）
       if (!found) {
         res
           .status(404)
@@ -2008,6 +2398,12 @@ function registerScheduledTaskCrudRoutes(
       // should follow. Only when the effective label actually changed, so a bare
       // cron/enabled edit doesn't touch the session. Best-effort: a metadata
       // failure must not fail the PATCH the schedule already committed.
+      // 紐付けセッションの表示名を、タスクの実効的なラベル（名前、名前が無ければプロンプト）と同期させる —
+      // セッションは作成時にタスクにちなんで命名されたので、名前変更（または名前なし状態でのプロンプト編集）
+      // にも追従すべき。実効ラベルが実際に変わったときだけ行い、cron／enabled だけの編集ではセッションに
+      // 触れない。ベストエフォート: メタデータの失敗で、既に確定したスケジュールの PATCH を失敗させてはならない。
+      // 【補足】sessionOwnedByTask === false（既存セッションを紐付けた場合）はユーザー所有のセッションなので
+      // 名前を書き換えない。
       const effectiveLabelChanged =
         patch.name !== undefined ||
         clearName ||
@@ -2027,8 +2423,10 @@ function registerScheduledTaskCrudRoutes(
           });
         } catch {
           // non-critical — the schedule change already persisted
+          // 致命的ではない — スケジュールの変更は既に永続化済み
         }
       }
+      // 【補足】配信設定の変更をチャネル配信の認可ストアに反映する（設定あり → 登録、削除 → 取り消し）。
       if (updated.delivery && updated.sessionId) {
         channelDeliveryAuthorizations?.registerScheduledTask(workspaceCwd, {
           sessionId: updated.sessionId,
@@ -2050,6 +2448,9 @@ function registerScheduledTaskCrudRoutes(
   );
 
   // ── Delete ────────────────────────────────────────────────────────
+  // ── 削除 ──
+  // 【補足】タスクを cron ファイルから取り除き、タスク所有のセッションなら閉じ、配信認可を取り消す。
+  // 既存セッションを紐付けたタスク（sessionOwnedByTask === false）のセッションは残す。
   app.delete(
     `${base}/:id`,
     mutate(),
@@ -2068,6 +2469,9 @@ function registerScheduledTaskCrudRoutes(
       // remove it in one cycle, closing the TOCTOU window a separate
       // read-then-remove would open (and cutting three file reads to one). A
       // task-owned session is torn down after; a caller-owned session survives.
+      // 1 回のアトミックな読み取り→変更→書き込みで、タスクの紐付けセッションの取得と削除を同時に行い、
+      // 読み取りと削除を分けた場合に生じる TOCTOU（チェックと使用の間の競合）の隙を塞ぐ（ファイル読み込みも
+      // 3 回から 1 回に減る）。タスク所有のセッションはその後で破棄し、呼び出し側所有のセッションは残す。
       let boundSessionId: string | undefined;
       let sessionOwnedByTask = true;
       let removed = false;
@@ -2076,6 +2480,8 @@ function registerScheduledTaskCrudRoutes(
       let rollbackAfter: DurableCronTask[] | undefined;
       try {
         await runWithScheduledTaskTarget(target, async () => {
+          // 【補足】cron ファイル自体が無ければ（ENOENT）何もせず抜け、下で 404 になる。
+          // 【推測】削除のためだけに空ファイルを作ってしまわないようにする意図。
           try {
             await access(getCronFilePath(workspaceCwd));
           } catch (error) {
@@ -2095,7 +2501,7 @@ function registerScheduledTaskCrudRoutes(
                 return tasks;
               }
               const idx = selection.index;
-              if (idx === -1) return tasks; // not found → no write
+              if (idx === -1) return tasks; // not found → no write （見つからない → 書き込みなし）
               const match = tasks[idx]!.sessionId;
               if (typeof match === 'string' && match.length > 0) {
                 boundSessionId = match;
@@ -2110,6 +2516,10 @@ function registerScheduledTaskCrudRoutes(
               assertCanCommit: target.assertGenerationOpen,
               // Rejected owners and ambiguous ids cannot veto restoration.
               // A bound-owner intent also records a consumed task's deletion.
+              // 所有者不一致で拒否された要求や曖昧な ID は、（単発タスクの）復元を拒否する根拠にはならない。
+              // 紐付け所有者を指定した削除意図は、消費済みタスクの削除としても記録される。
+              // 【補足】deletionIds で記録した削除 ID は restoreConsumedOneShot() の削除観測で参照され、
+              // 手動実行の失敗による復元より、ユーザーの明示的な削除が優先されるようにする。
               deletionIds: () =>
                 ambiguousId
                   ? []
@@ -2153,6 +2563,9 @@ function registerScheduledTaskCrudRoutes(
       // Remove the now-orphaned live session only after its child confirms that
       // no background work still owns it. The idle reaper retries after holds
       // clear; the transcript remains on disk as history either way.
+      // 孤立した稼働中セッションは、その子プロセスが「もうバックグラウンド作業が保持していない」と
+      // 確認してから閉じる（closeIfUnheld）。保持が外れた後はアイドル回収処理が再試行する。
+      // いずれにせよトランスクリプトは履歴としてディスクに残る。
       if (boundSessionId && sessionOwnedByTask && bridge) {
         try {
           await runWithScheduledTaskTarget(target, () =>
@@ -2180,6 +2593,17 @@ function registerScheduledTaskCrudRoutes(
   // Persistent tasks are recorded here and executed by the client in their
   // bound session. Per-run tasks are dispatched here because only the daemon
   // can create the fresh child session and attribute it to this run.
+  // ── 手動実行 ──
+  // persistent タスクはここで実行を記録するだけで、実行自体はクライアントが紐付けセッションで行う。
+  // per_run タスクはここでディスパッチする。新しい子セッションを作り、この実行に帰属させられるのは
+  // デーモンだけだから。
+  // 【補足】処理の流れ:
+  // 1. ロック下で対象タスクを探し、旧形式・無効化済みなら拒否。実行記録（runs）を追加し、
+  //    単発タスクならストアから取り除く（同時に削除観測を取得）
+  // 2. 世代閉鎖ならロールバック
+  // 3. per_run なら dispatchTaskToFreshSession() で子セッションへ送信。失敗したら実行記録に失敗を書き込み、
+  //    単発タスクは一時停止状態で復元する
+  // 4. 記録された実行と（per_run なら）子セッション ID を返す
   app.post(
     `${base}/:id/run`,
     mutate(),
@@ -2199,6 +2623,9 @@ function registerScheduledTaskCrudRoutes(
       // a precise timestamp behaves correctly, and — unlike rounding — it can't
       // collide with the creation-minute anchor that describeLastRun reads as
       // "never run" when a task is run manually within its creation minute.
+      // 手動実行は（スケジューラーの発火のように分単位に丸めず）正確な時刻で記録する: スケジューラーは
+      // 枠を `slot > lastFiredAt` で比較するので正確なタイムスタンプでも正しく動き、しかも丸めと違って、
+      // 作成した分の中で手動実行したときに describeLastRun が「未実行」と読む作成分の起点と衝突しない。
       const now = Date.now();
       const runId = generateCronTaskId();
       let found = false;
@@ -2220,7 +2647,7 @@ function registerScheduledTaskCrudRoutes(
                 return tasks;
               }
               const idx = match.index;
-              if (idx === -1) return tasks; // not found → no write
+              if (idx === -1) return tasks; // not found → no write （見つからない → 書き込みなし）
               found = true;
               const current = tasks[idx]!;
               // A legacy guarded task (isolated + precondition, both removed) must not
@@ -2229,19 +2656,30 @@ function registerScheduledTaskCrudRoutes(
               // `enabled` may still be true, so the disabled check below is not enough.
               // Executing it here would run the prompt with its safety gate ignored,
               // which is exactly what the removal must never allow.
+              // 旧形式のガード付きタスク（isolated＋前提条件。どちらも廃止済み）は「どの」経路からも
+              // 実行してはならない。スケジューラーは既にスキップし、一覧表示も無効と報告している。直接の
+              // `/run` も拒否する — ディスク上の `enabled` はまだ true のことがあるので、下の無効チェックだけでは
+              // 足りない。ここで実行すると安全ゲートを無視してプロンプトを走らせることになり、それこそ
+              // 廃止によって決して許してはならないことである。
               if (taskHasLegacyCondition(current)) {
                 blockedLegacy = true;
-                return tasks; // no write
+                return tasks; // no write （書き込みなし）
               }
               // A disabled task must not record a manual run: it's paused (and if it
               // was disabled by archiving its session, that session can't even fire),
               // so stamping lastFiredAt + a 'manual' entry would write a phantom "ran"
               // record. Mirrors the PATCH route's refusal to re-enable such tasks and
               // the UI, where onRunPrompt already rejects before recording.
+              // 無効化されたタスクは手動実行を記録してはならない: 一時停止中であり（セッションのアーカイブで
+              // 無効化されたならそのセッションは発火すらできない）、lastFiredAt と 'manual' の記録を刻むと
+              // 幻の「実行済み」記録を書き込んでしまう。そうしたタスクの再有効化を拒否する PATCH ルートや、
+              // 記録前に既に拒否する UI（onRunPrompt）と同じ方針。
               if (current.enabled === false) {
                 blockedDisabled = true;
-                return tasks; // no write
+                return tasks; // no write （書き込みなし）
               }
+              // 【補足】実行記録を追加する。appendCronRun は件数上限（MAX_TASK_RUNS）付きのリング状履歴に時刻順で追記し、新しい配列を返す。
+              // persistent タスクの記録には実行先セッション ID を付ける（per_run は子セッションが後で決まる）。
               const next: DurableCronTask = {
                 ...current,
                 lastFiredAt: now,
@@ -2259,6 +2697,9 @@ function registerScheduledTaskCrudRoutes(
               // so the scheduler doesn't ALSO fire it at its original scheduled time
               // (its slot is still in the future, so stamping lastFiredAt=now wouldn't
               // stop that fire). The response still returns the recorded run.
+              // 単発タスクの手動実行は、それ自体が唯一の発火 — ストアから取り除き、スケジューラーが
+              // 元の予定時刻に「さらに」発火させないようにする（その枠はまだ未来にあるので、lastFiredAt=now を
+              // 刻むだけではその発火を止められない）。応答では記録された実行をそのまま返す。
               rollbackBefore = tasks;
               const nextTasks = !current.recurring
                 ? tasks.filter((_, i) => i !== idx)
@@ -2268,6 +2709,9 @@ function registerScheduledTaskCrudRoutes(
             },
             {
               assertCanCommit: target.assertGenerationOpen,
+              // 【補足】単発タスクを消費（ストアから除去）する前に、そのタスクに関わる削除 ID の世代を観測しておく。
+              // ディスパッチ失敗時に restoreConsumedOneShot() がこの観測（removalObservation）と比べ、
+              // 間に明示的な削除が入っていないかを確かめる。
               observeDeletionIds: (tasks) => {
                 const match = findScheduledTaskIndex(tasks, id, expectedOwner);
                 if (match.ambiguous || match.index < 0) return [];
@@ -2343,6 +2787,10 @@ function registerScheduledTaskCrudRoutes(
           .json({ error: 'Task not found', code: 'task_not_found' });
         return;
       }
+      // 【補足】per_run タスクは、ここで子セッションを作ってディスパッチする。
+      // persistOutcome は実行記録（runId で特定）に結果（子セッション ID またはディスパッチ失敗）を
+      // 書き足す関数。単発タスクは既にストアから消えているので、繰り返しタスクだけを対象にする。
+      // `updated!` の `!` は非 null アサーション（ここでは undefined でないことが確定している）。
       if (updated.sessionMode === 'per_run') {
         const persistOutcome = async (outcome: CronRunSessionOutcome) => {
           if (!updated!.recurring) return;
@@ -2376,6 +2824,8 @@ function registerScheduledTaskCrudRoutes(
                 // Matches the success path and rollbackCronMutation: a lost
                 // marker leaves a run record indistinguishable from an
                 // un-attributed run, so say so rather than swallowing it.
+                // 成功経路や rollbackCronMutation と同様: 目印が失われると、実行記録は帰属先不明の実行と
+                // 区別できなくなるので、握りつぶさずにその旨を出力する。
                 writeStderrLine(
                   `qwen serve: POST ${base}/${id}/run could not record the failed dispatch: ${persistError instanceof Error ? persistError.message : String(persistError)}`,
                 );
@@ -2386,6 +2836,9 @@ function registerScheduledTaskCrudRoutes(
             // could not race its scheduled slot. A synchronous admission
             // failure preserves the failed run for inspection, paused until
             // explicitly re-enabled. A concurrent delete vetoes restoration.
+            // 上の mutation は、予定の枠と競合しないようディスパッチ前にこの単発タスクを消費した。
+            // 受け入れ時点での同期的な失敗では、失敗した実行を調査用に残し、明示的に再有効化されるまで
+            // 一時停止状態にする。並行して削除が行われていれば復元は見送る。
             await restoreConsumedOneShot(
               target,
               rollbackBefore,
@@ -2420,6 +2873,7 @@ function registerScheduledTaskCrudRoutes(
           );
         });
       }
+      // 【補足】単発タスクは手動実行で消費されたので、その配信認可を取り消す。
       if (!updated.recurring && updated.sessionId) {
         channelDeliveryAuthorizations?.revokeScheduledTask(
           workspaceCwd,
@@ -2432,6 +2886,9 @@ function registerScheduledTaskCrudRoutes(
       // single fire, so the returned view must not advertise a future nextRunAt on
       // an entity the next GET omits (the shipped dialog reloads, but an embedder
       // gets this object from the SDK).
+      // 消費された単発タスクはストアから取り除かれた — その手動実行が唯一の発火だったので、返すビューは、
+      // 次の GET には含まれない実体について未来の nextRunAt を示してはならない（同梱のダイアログは再読み込み
+      // するが、組み込み利用者は SDK からこのオブジェクトを受け取る）。
       if (!updated.recurring) view.nextRunAt = null;
       res.status(200).json(view);
     }),
@@ -2441,6 +2898,15 @@ function registerScheduledTaskCrudRoutes(
 /**
  * The primary (unqualified) `/scheduled-tasks` surface, bound to the daemon's
  * primary workspace. Every request resolves to the same fixed workspace + bridge.
+ *
+ * 日本語
+ * デーモンのプライマリワークスペースに紐付いた、プライマリ（修飾なし）の `/scheduled-tasks` 窓口。
+ * すべてのリクエストが同じ固定のワークスペース＋ブリッジに解決される。
+ *
+ * 【注意: 実装との差異】ワークスペース（boundWorkspace）は固定だが、ブリッジは getRuntime() が返す
+ * 現在のランタイムの bridge が優先される（runtime?.bridge ?? bridge）ため、ランタイムが入れ替われば
+ * リクエストごとに変わり得る。また getRuntime がランタイムを返さない間は 503、未信頼なら 403 になる。
+ * 【補足】登録元: packages/cli/src/serve/server.ts の registerScheduledTasksRoutes(app, {...})。
  */
 export function registerScheduledTasksRoutes(
   app: Application,
@@ -2484,6 +2950,9 @@ export function registerScheduledTasksRoutes(
         // the bridge only when resident task-session management is on, and a
         // bound task must always have something to keep it resident + rehydrate
         // it — the same gate the qualified surface enforces below.
+        // ランタイムのブリッジは「有効な」deps のブリッジを置き換えるだけで、deps の `bridge` が undefined のときに
+        // 紐付けを再び有効にしてはならない。server.ts は常駐タスクセッション管理が有効なときだけブリッジを渡し、
+        // 紐付けタスクには必ずそれを常駐させ再水和する仕組みが必要 — 下の修飾付き窓口が課すのと同じゲート。
         bridge: bridge === undefined ? undefined : (runtime?.bridge ?? bridge),
         ...(runtime?.generationGuard
           ? {
@@ -2511,6 +2980,17 @@ export function registerScheduledTasksRoutes(
  * same gate the other qualified routes use — then targets that workspace's cron
  * file and, when session management is on, its bridge. Lets a multi-workspace
  * Web Shell manage every registered project's schedule, not just the primary's.
+ *
+ * 日本語
+ * ワークスペース修飾付きの `/workspaces/:workspace/scheduled-tasks` 窓口。各リクエストは
+ * `:workspace`（ワークスペース ID または絶対パス）を登録済みランタイムに解決し、読み書きの前に
+ * 信頼済みであることを要求する（他の修飾付きルートと同じゲート）。そのうえでそのワークスペースの
+ * cron ファイルと、セッション管理が有効ならそのブリッジを対象にする。マルチワークスペースの Web Shell が、
+ * プライマリだけでなく登録済みの全プロジェクトのスケジュールを管理できるようにする。
+ *
+ * 【補足】Conversations ランタイム（provenance 'live-conversation'）に対しては追加の制約がある:
+ * activity ゲートが無ければ利用不可とし、sessionId を指定しない作成（新しいセッションを作ってしまう）は
+ * 400 live_session_creation_reserved で拒否する（そのワークスペースのセッション作成は会話機能専用）。
  */
 export function registerWorkspaceQualifiedScheduledTasksRoutes(
   app: Application,
@@ -2570,6 +3050,8 @@ export function registerWorkspaceQualifiedScheduledTasksRoutes(
           : {}),
         // Mirror the primary surface: only bind a session when management is on,
         // so a bound task always has something to keep it resident + rehydrate it.
+        // プライマリ窓口と揃える: セッション管理が有効なときだけセッションを紐付け、紐付けタスクには
+        // 必ずそれを常駐させ再水和する仕組みがあるようにする。
         bridge: manageScheduledTaskSessions ? runtime.bridge : undefined,
         ...(runtime.generationGuard
           ? {
@@ -2594,15 +3076,29 @@ export function registerWorkspaceQualifiedScheduledTasksRoutes(
  * ignored as unknown keys and the caller would silently get a plain,
  * unconditional shared task — a materially different task from the one it asked
  * for. Detected on both POST and PATCH so those clients fail closed.
+ *
+ * 日本語
+ * 以前のバージョンでは受け付けていたが、このバージョンで廃止したフィールド（isolated 実行モードと
+ * その前提条件）。これを含むボディは、古い SDK、キャッシュされた Web Shell、または実行ごとの／ガード付きの
+ * タスクを作っているつもりの手書きクライアントから来ている。検証しなければ未知のキーとして無視され、
+ * 呼び出し側は黙って、単純で無条件の共有タスク — 求めたものとは実質的に異なるタスク — を得てしまう。
+ * POST と PATCH の両方で検出し、そうしたクライアントをフェイルクローズにする。
+ *
+ * 【補足】`as const` を付けると配列が読み取り専用のタプル型 `readonly ['runMode', 'condition']` になり、
+ * 要素がただの string ではなくリテラル型として扱われる。
  */
 const REMOVED_TASK_FIELDS = ['runMode', 'condition'] as const;
 
+// 【補足】ボディに廃止フィールドがあればその名前を返す。戻り値型の `(typeof X)[number]` は
+// 「X の要素型」= 'runMode' | 'condition' のユニオン型。
 function findRemovedTaskField(
   body: Record<string, unknown>,
 ): (typeof REMOVED_TASK_FIELDS)[number] | undefined {
   return REMOVED_TASK_FIELDS.find((field) => field in body);
 }
 
+// 【補足】廃止フィールドに対する 400 応答のボディ。代替手段（タスクのプロンプトから
+// create_sub_session ツールを呼ぶ）を案内する。
 function removedFieldError(field: string): { error: string; code: string } {
   return {
     error: `\`${field}\` is no longer supported: the isolated scheduled-task run mode was removed. Every task now runs in its bound session; call the \`create_sub_session\` tool from the task prompt for per-run isolation.`,
@@ -2615,6 +3111,12 @@ function removedFieldError(field: string): { error: string; code: string } {
  *  - absent / null / empty-string → `{ value: undefined }` (unnamed / clear)
  *  - a non-empty string within the length cap → `{ value: trimmed }`
  *  - anything else → `{ error }`
+ *
+ * 日本語
+ * 任意の `name` フィールドを解析する。受け付けるもの:
+ *  - 未指定 / null / 空文字 → `{ value: undefined }`（名前なし / 削除）
+ *  - 長さ上限内の空でない文字列 → `{ value: 前後の空白を除いた値 }`
+ *  - それ以外 → `{ error }`
  */
 function parseNameField(raw: unknown): { value?: string; error?: string } {
   if (raw === undefined || raw === null) return { value: undefined };

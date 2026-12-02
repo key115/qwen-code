@@ -11,6 +11,17 @@
 // qwen autofix-pr prepare は、この場所から PR の監視と修正ができるかを調べ、プッシュ可能な作業ツリーと状態ファイルを用意する。
 // 所有セッションから再実行すると既存状態を報告し、カーソルや進行中の作業を失わず監視を再開できる。
 
+// 【補足】このファイルの役割: `qwen autofix-pr prepare <pr> --repo <owner>/<repo>` サブコマンド。
+// /autofix-pr スキルが PR の監視を開始（または再開）するときに最初に呼ぶ。主な処理:
+// 1. 適格性チェック（eligibilityError）: PR が OPEN か、ブランチ名が安全か、閲覧者にプッシュ権限があるか。
+// 2. PR 作成者の権限確認（authorCanPush）: 信頼できない第三者の PR のコードを利用者の認証情報の下で
+//    実行しないための安全策（設計第 8 節）。
+// 3. リモート解決（remotesFor / pushTargetFor）: `git remote -v` からフェッチ元とプッシュ先を決める。
+// 4. 専用 git worktree とブランチの作成、または --in-place なら利用者のチェックアウトをそのまま使う。
+// 5. 状態ファイル（state.ts の AutofixPrState）を書き込み、結果を JSON 1 行で標準出力に報告（report）。
+// 既存の監視があれば「再開（resumed: true）」として扱い、--take-over で他セッションから所有権を移せる。
+// pushTargetFor() は push.ts の liveDestination() からも呼ばれ、プッシュ先が変わっていないかの再検証に使われる。
+
 import type { CommandModule } from 'yargs';
 import { existsSync, mkdirSync, statSync } from 'node:fs';
 import { dirname } from 'node:path';
@@ -60,6 +71,8 @@ import { assertNoFixInFlight, clearAbandonedFix } from './fix.js';
 import { checkoutHoldsWork, isAncestor, networkGit } from './worktree.js';
 import { AutofixPrRefusal } from './refusal.js';
 
+// 【補足】`gh pr view --json <PR_FIELDS>` の応答形状。JSON.parse の結果を `as PrView` で型付けしているだけで、
+// 実行時の型検証はしない（gh の出力を信頼する前提）。
 export interface PrView {
   number: number;
   state: 'OPEN' | 'CLOSED' | 'MERGED';
@@ -84,11 +97,16 @@ const PR_FIELDS =
   'number,state,url,isDraft,headRefName,headRefOid,baseRefName,' +
   'isCrossRepository,maintainerCanModify,headRepository,headRepositoryOwner,author';
 
+// 【補足】GitHub のリポジトリ権限（viewerPermission）のうち、プッシュ可能とみなす値。READ / TRIAGE は不可。
 const WRITE_PERMISSIONS = new Set(['WRITE', 'MAINTAIN', 'ADMIN']);
 
 /** Why this PR cannot be watched and pushed to by `viewer`, or null. */
 // viewer がこの PR を監視しプッシュできない理由を返す。
 // 可能なら null。
+// 【補足】判定の順序: PR の状態 → head リポジトリの存在 → head/base ブランチ名の安全性 →
+// 既定ブランチへの直接プッシュ禁止 → プッシュ権限。
+// 権限は「同一リポジトリの PR ならリポジトリへの書き込み権限」「フォークからの PR ならフォーク所有者本人か、
+// 書き込み権限＋『メンテナーによる編集を許可（maintainerCanModify）』」のいずれかが必要。
 export function eligibilityError(
   pr: PrView,
   repo: RepoView,
@@ -122,6 +140,8 @@ export function eligibilityError(
   return `${viewer} cannot push to the fork ${pr.headRepositoryOwner.login}/${pr.headRepository.name}: the PR does not allow edits from maintainers.`;
 }
 
+// 【補足】リモートが見つからない場合のプッシュ先 URL を組み立てる。protocol は `gh config get git_protocol` の値
+// （https / ssh）。例: pushUrl('github.com', 'o', 'r', 'ssh') → 'git@github.com:o/r.git'。
 export function pushUrl(
   host: string,
   owner: string,
@@ -138,6 +158,8 @@ export function pushUrl(
     : `git@${host}:${owner}/${repo}.git`;
 }
 
+// 【補足】`git remote -v` の出力から、指定リポジトリをフェッチ元とするリモートがちょうど 1 つならその名前を返す。
+// 0 個や複数個（どれを使うべきか曖昧）なら null。matchRemotes は review/lib/remote-match.ts の照合関数。
 function onlyRemote(
   remoteV: string,
   owner: string,
@@ -240,6 +262,9 @@ function authorCanPush(slug: string, author: string, viewer: string): boolean {
   }
 }
 
+// 【補足】prepare の結果をスキルへ JSON 1 行で伝える。extra には resumed / inPlace / tookOver / wasEnded や
+// localCopy() の結果（利用者のローカルブランチに未プッシュ作業があるか）を含める。
+// `Record<string, unknown>` は「任意の文字列キーと任意型の値を持つオブジェクト」（Java の Map<String, Object> 相当）。
 function report(state: AutofixPrState, extra: Record<string, unknown>): void {
   writeStdoutLine(
     JSON.stringify({
@@ -270,6 +295,8 @@ function report(state: AutofixPrState, extra: Record<string, unknown>): void {
 // 利用者が持つ監視対象の先端ブランチのローカルコピーについて、PR にないコミット、チェックアウト内の未コミット作業、読み取れなかった情報を報告する。
 // git が判定できなかっただけで「作業なし」とはしない。
 // プッシュ先リモートの先端ブランチを上流にしているローカルブランチだけが該当する。
+// 【補足】`Pick<T, 'a' | 'b'>` は型 T から指定プロパティだけを抜き出す TS のユーティリティ型。
+// 呼び出し側は完全な状態でなくても、必要な 3 項目さえ持つオブジェクトを渡せる。
 function localCopy(
   state: Pick<
     AutofixPrState,
@@ -333,6 +360,8 @@ function worktreeCheckouts(branch: string): string[] | null {
 
 /** `git worktree list --porcelain` records, split into fields. */
 // git worktree list --porcelain のレコードをフィールドに分割する。
+// 【補足】porcelain 出力は「worktree <path>」「HEAD <sha>」「branch refs/heads/<name>」の行が並び、
+// 空行（-z 時は空フィールド）でレコードが区切られる。branch 行が対象ブランチのレコードの path を集める。
 function parseWorktrees(fields: string[], branch: string): string[] {
   const paths: string[] = [];
   let worktree: string | null = null;
@@ -406,6 +435,9 @@ export interface PrepareArgs {
  */
 // デーモンセッションが修正エージェントのコマンドを実行できるのは、自身の作業ディレクトリかそのセッションが所有する作業ツリー内だけ。
 // 範囲外に作業ツリーを作れてもテスト、コミット、プッシュはできないため、新規作成より前、既存の作業ツリーを利用可能と報告するより前に拒否する。
+// 【補足】QWEN_CODE_SERVE=1 は `qwen serve`（デーモン）配下で動いていることを示す環境変数。
+// 通常の対話 CLI ではこの制限は無いので即 return する。realpathNearestExisting() は、まだ存在しない
+// パスでも存在する最も近い祖先までシンボリックリンクを解決した実パスを返す（core の utils/paths.ts）。
 function assertSessionCanRunWorktree(root: string, worktreePath: string): void {
   if (process.env['QWEN_CODE_SERVE'] !== '1') return;
   const sessionDir = realpathNearestExisting(process.cwd());
@@ -445,6 +477,9 @@ function reconcileHistory(
   local: AutofixPrHistory | null,
   localRoot: string,
 ): AutofixPrHistory | null {
+  // 【補足】`new Set([...a, ...b])` を再び配列に展開することで重複を除いた和集合を作る。
+  // copies には「このルートの履歴」と「同じクローンの他の作業ツリーにある履歴」を集め、
+  // 確定済み一覧は和集合、保留中の一覧と handledConflictSha は最も新しい（mtime が最大の）コピーから採る。
   const union = (a: string[] = [], b: string[] = []) => [
     ...new Set([...a, ...b]),
   ];
@@ -521,6 +556,14 @@ function reconcileHistory(
 // prepare --in-place は、利用者自身の PR 先端ブランチのチェックアウトを作業場所にする。
 // 監視専用の作業ツリーやブランチは作らない。
 // 書き込み前に前提をすべて確認し、自動で状態を修復したり利用者の作業を破棄したりしない。
+// 【補足】in-place 版 prepare の流れ:
+// 1. セッションの位置とチェックアウトの位置関係を検査（デーモン配下なら最上位がセッションのディレクトリ内）。
+// 2. 監視ファイル置き場がシンボリックリンク経由でないか、監視ファイルが git 管理下にないかを確認。
+// 3. 既存の監視があれば「同じ PR・同じリポジトリ・同じチェックアウトの in-place 監視」に限り再開を許す。
+// 4. GitHub で PR の適格性と作成者の権限を確認し、リモートとプッシュ先を解決。
+// 5. HEAD が PR の head ブランチで、その上流が <pushTarget>/<branch> であることを要求（自動では直さない）。
+// 6. 再開なら非公開 ref へフェッチして状態を更新、新規なら未コミット変更が無くローカル先端が PR 先端以前で
+//    あることを確認した上で、ロック内で状態ファイルを新規作成する。
 function runInPlacePrepare(
   args: PrepareArgs,
   owner: string,
@@ -839,6 +882,13 @@ function runInPlacePrepare(
   });
 }
 
+// 【補足】prepare の入口（通常の worktree 監視）。大きく 2 つの経路がある:
+// A. 既存の監視があり作業ツリーも残っている → 「再開」: 所有権確認（--take-over 可）、作成者権限とリモートを
+//    GitHub / git から取り直し、ロック内で状態を更新して report(resumed: true) を出力して終了。
+// B. 新規、または作業ツリーだけ消えた監視 → 適格性チェック後、ロック内で
+//    残骸の検査 → `git fetch <remote> +refs/pull/<n>/head:refs/heads/<branch>` → `git worktree add` →
+//    履歴の照合（reconcileHistory）→ 状態ファイル作成 → report(resumed: false)。
+// どちらも withWatchLock() で排他し、ロック取得前に読んだ状態はロック内で読み直す（TOCTOU 対策）。
 export function runPrepare(args: PrepareArgs): void {
   if (!isOwnerRepo(args.repo)) {
     throw new TypeError(`--repo must be <owner>/<repo>, got ${args.repo}`);
@@ -900,6 +950,8 @@ export function runPrepare(args: PrepareArgs): void {
   let tookOver = false;
   let recreated = false;
   let wasEnded: AutofixPrState['ended'];
+  // 【補足】`AutofixPrState['ended']` はインデックスアクセス型で、AutofixPrState の ended プロパティの型を取り出す。
+  // isTakeOver()（state.ts）は --take-over 指定があり、かつ監視の所有者が現在のセッションと異なるときに true を返す。
   const takesOver = (state: AutofixPrState) => isTakeOver(state, args.takeOver);
   if (existing) {
     sameWatch(existing);
@@ -1057,6 +1109,8 @@ export function runPrepare(args: PrepareArgs): void {
   // 開始は一度に1件だけ。
   // 同じ PR を2セッションで同時に始めると両方が残作業の検査を通り、worktree add に失敗した側がもう一方の作ったばかりの作業ツリーとブランチを巻き戻してしまう。
   mkdirSync(dirname(paths.lockPath), { recursive: true });
+  // 【補足】ここから先はロック内で実行。ロック内で throw された例外は withWatchLock() がロックを解放した上で
+  // 呼び出し元へ伝播し、最終的に refusal.ts の withRefusals() が JSON の拒否行に変換する。
   const state = withWatchLock(paths, args.pr, () => {
     // What was read before the lock may have moved since: another session
     // took the watch over, or a helper recorded more. Read it again.
@@ -1270,6 +1324,8 @@ export function runPrepare(args: PrepareArgs): void {
   });
 }
 
+// 【補足】yargs のコマンド定義。`--take-over` のようなケバブケースのオプションは、yargs が自動で
+// キャメルケース（argv['takeOver']）の別名も作るので、handler ではそちらを読んでいる。
 export const prepareCommand: CommandModule = {
   command: 'prepare <pr>',
   describe:

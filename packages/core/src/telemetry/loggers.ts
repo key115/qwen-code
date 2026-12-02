@@ -8,9 +8,30 @@ import type { LogAttributes, LogRecord } from '@opentelemetry/api-logs';
 import { logs } from '@opentelemetry/api-logs';
 import { SemanticAttributes } from '@opentelemetry/semantic-conventions';
 import type { Config } from '../config/config.js';
+
+// 【補足】このファイルの役割: テレメトリイベント（ツール呼び出し、API 応答/エラー、セッション開始、
+// 拡張機能、Arena、自動メモリなど）を受け取り、複数の出力先（シンク, sink）へ振り分ける log*() 関数群。
+// 典型的な 1 関数の流れ:
+//   1. uiTelemetryService.addEvent() — CLI の /stats 表示などで使うセッション内統計（uiTelemetry.ts）
+//   2. recordUiTelemetryEventToChat() — チャット記録（ChatRecordingService）に保存し、セッション再開時に統計を復元
+//   3. QwenLogger.getInstance(config)?.logXxxEvent() — 利用統計（usage statistics）が有効なときの RUM 送信
+//      （qwen-logger/qwen-logger.ts。無効時は getInstance が undefined を返し、`?.` で何もしない）
+//   4. isTelemetrySdkInitialized() が false ならここで終了（OpenTelemetry 無効時）
+//   5. OpenTelemetry のログレコードを logs.getLogger(SERVICE_NAME).emit() で送出
+//   6. metrics.ts の record*Metrics() でメトリクスを記録
+// 関数ごとに 1〜6 のどれを行うかは異なる（例: logHookCall は 3 のみ、logPromptSuggestion は 5 のみ）。
+// 主な呼び出し元: packages/core/src/core/coreToolScheduler.ts（logToolCall）、
+// packages/core/src/core/loggingContentGenerator/loggingContentGenerator.ts（logApiResponse / logApiError）、
+// packages/core/src/config/config.ts（logStartSession / logSessionEnd）、
+// packages/cli/src/ui/hooks/use-llm-stream.ts（logUserPrompt）など。
+// 各イベントの型定義は ./types.js、イベント名定数は ./constants.js にある。
+
 // The #13003 experiment flag is read through its single definition, kept in a
 // no-import leaf module so telemetry can share it with `memory/recall.ts`
 // (which owns the flag but already imports this file) without a module cycle.
+// #13003 実験フラグは、その唯一の定義から読み込む。定義は import を持たない末端モジュールに置かれており、
+// テレメトリが `memory/recall.ts`（フラグの所有者だが、既にこのファイルを import している）と
+// モジュール循環を起こさずにフラグを共有できるようにしている。
 import { isSkipSelectorOnUniqueStrongHitEnabled } from '../memory/recall-experiment.js';
 import { isInternalPromptId } from '../utils/internalPromptIds.js';
 import { safeJsonStringify } from '../utils/safeJsonStringify.js';
@@ -159,15 +180,22 @@ import { ToolErrorType } from '../tools/tool-error.js';
 import { createDebugLogger } from '../utils/debugLogger.js';
 import { emitSessionEnd, emitSessionStart } from './session-events.js';
 
+// 【補足】ユーザーのプロンプト本文をログに含めるかどうか。プライバシー配慮のため設定で切り替える
+// （telemetry.logPrompts 設定。未指定時は true）。false なら長さ（prompt_length）だけが記録される。
 const shouldLogUserPrompts = (config: Config): boolean =>
   config.getTelemetryLogPromptsEnabled();
 
+// 【補足】全ログレコードに付ける共通属性。メトリクス（metrics.ts）と違い、ログには常に session.id を付ける
+// （ログは 1 件ずつ保存されるため時系列の増殖問題が無く、トレースとの相関付けに必要）。
 function getCommonAttributes(config: Config): LogAttributes {
   return {
     'session.id': config.getSessionId(),
   };
 }
 
+// 【補足】UI テレメトリイベントをチャット記録（セッションの永続ログ）に書き込む。セッション再開（resume）時に
+// トークン数などの統計を再生するために使われる。フォークしたエージェント等で記録抑止中
+// （isChatRecordingSuppressed() が true）の場合は書き込まない。
 function recordUiTelemetryEventToChat(config: Config, uiEvent: UiEvent): void {
   if (isChatRecordingSuppressed()) return;
   config.getChatRecordingService()?.recordUiTelemetryEvent(uiEvent);
@@ -175,6 +203,8 @@ function recordUiTelemetryEventToChat(config: Config, uiEvent: UiEvent): void {
 
 export { getCommonAttributes };
 
+// 【補足】ToolCallEvent の execution_status を必須（NonNullable で undefined/null を除外）にした型。
+// 交差型（&）で既存の型に制約を上書きしている。
 type NormalizedToolCallEvent = ToolCallEvent & {
   execution_status: NonNullable<ToolCallEvent['execution_status']>;
 };
@@ -183,6 +213,15 @@ type NormalizedToolCallEvent = ToolCallEvent & {
  * Normalizes a tool call event for telemetry sinks. Error fields are
  * deleted (not set to undefined) on success so downstream consumers
  * see key-absent rather than key-present-with-undefined.
+ *
+ * 日本語
+ * テレメトリのシンク向けにツール呼び出しイベントを正規化する。成功時はエラー系フィールドを
+ * （undefined を代入するのではなく）削除するので、下流の利用者からは「キーが存在する
+ * が値が undefined」ではなく「キー自体が無い」状態に見える。
+ *
+ * 【補足】正規化の内容: 空の function_name は 'unknown_tool' に置換、success は status から再計算、
+ * execution_status が無ければ 'unknown'、エラー時は error_type が空なら ToolErrorType.UNKNOWN を補う。
+ * スプレッドで浅いコピーを作るので、引数の event 自体は変更しない。
  */
 export function normalizeToolCallEvent(
   event: ToolCallEvent,
@@ -208,6 +247,9 @@ export function normalizeToolCallEvent(
 
 const debugLogger = createDebugLogger('TELEMETRY_SINK');
 
+// 【補足】シンク 1 つ分の処理を try/catch で包み、例外をデバッグログに落として握りつぶす。
+// テレメトリの失敗でツール実行そのもの（ツールスケジューラーの処理）を壊さないための「ベストエフォート」実行。
+// また、あるシンクが失敗しても後続のシンクは独立して実行される。
 function runToolTelemetrySink(sink: () => void): void {
   try {
     sink();
@@ -216,6 +258,9 @@ function runToolTelemetrySink(sink: () => void): void {
   }
 }
 
+// 【補足】セッション開始時に CLI の設定内容（モデル、サンドボックス、MCP サーバー、承認モードなど）を記録する。
+// packages/core/src/config/config.ts から呼ばれる。最後の emitSessionStart() は session-events.ts の
+// セッション開始イベント（previousSessionId があれば前のセッションとの関連付け）を送出する。
 export function logStartSession(
   config: Config,
   event: StartSessionEvent,
@@ -313,6 +358,11 @@ export function logUserRetry(config: Config, event: UserRetryEvent): void {
   logger.emit(logRecord);
 }
 
+// 【補足】ツール呼び出し 1 件の完了を記録する。packages/core/src/core/coreToolScheduler.ts や
+// packages/cli/src/acp-integration/session/Session.ts から呼ばれる。
+// 各シンクを runToolTelemetrySink() で個別に保護しているのが他の log*() との違い
+// （ツール実行パスの途中で呼ばれるため、テレメトリ例外の影響を最小化する）。
+// 内部用のプロンプト ID（バックグラウンド処理）のイベントはチャット記録に残さない。
 export function logToolCall(config: Config, event: ToolCallEvent): void {
   const normalizedEvent = normalizeToolCallEvent(event);
   const uiEvent = {
@@ -339,6 +389,8 @@ export function logToolCall(config: Config, event: ToolCallEvent): void {
       ...normalizedEvent,
       'event.name': EVENT_TOOL_CALL,
       'event.timestamp': new Date().toISOString(),
+      // 【補足】ログ属性値はプリミティブ型である必要があるため、引数オブジェクトを JSON 文字列化する
+      // （safeJsonStringify は循環参照があっても例外にならない）。
       function_args: safeJsonStringify(normalizedEvent.function_args, 2),
     };
     if (normalizedEvent.error) {
@@ -372,6 +424,9 @@ export function logToolCall(config: Config, event: ToolCallEvent): void {
   });
 }
 
+// 【補足】ツール結果のサイズを記録する。event.layer はどの段階で計測したか（producer / persistence /
+// per_tool / combined / batch / injection）を表す。ログは全段階で出すが、メトリクスは
+// 'injection'（LLM へ注入する最終段階）のときだけ記録する（段階ごとの重複計上を避けるため【推測】）。
 export function logToolResultSize(
   config: Config,
   event: ToolResultSizeEvent,
@@ -401,6 +456,7 @@ export function logToolResultPersisted(
   event: ToolResultPersistedEvent,
 ): void {
   // Output paths stay local; this event's public sinks carry numbers only.
+  // 出力先のパスはローカルに留める。このイベントの公開シンクには数値だけを載せる。
   runToolTelemetrySink(() => {
     QwenLogger.getInstance(config)?.logToolResultPersistedEvent(event);
   });
@@ -432,6 +488,9 @@ export function logToolOutputTruncated(
     ...event,
     // event class's `eventName` (short, no prefix) leaks via spread — override with
     // full namespaced constant for OTel compliance. Same pattern as other event loggers.
+    // イベントクラスの `eventName`（短い、プレフィックス無しの名前）がスプレッドで漏れ込むので、
+    // OTel 準拠のため名前空間付きの完全な定数で上書きする。他のイベントロガーと同じパターン。
+    // 【補足】オブジェクトリテラルでは後に書いたプロパティが優先されるため、`...event` の後に置くことで上書きになる。
     'event.name': EVENT_TOOL_OUTPUT_TRUNCATED,
     'event.timestamp': new Date().toISOString(),
   };
@@ -494,6 +553,9 @@ export function logApiRequest(
   sessionId?: string,
 ): void {
   // QwenLogger.getInstance(config)?.logApiRequestEvent(event);
+  // （無効化されたコード: API リクエストイベントは QwenLogger へは送信しない）
+  // 【補足】sessionId 引数があれば共通属性の session.id を上書きする（サブエージェント等、
+  // config のセッションとは別の ID で記録したい場合【推測】）。
   if (!isTelemetrySdkInitialized()) return;
 
   const attributes: LogAttributes = {
@@ -562,6 +624,8 @@ export function logRipgrepRuntimeRecovery(
 ): void {
   // Runtime recovery is separate from startup fallback; it describes a selected
   // ripgrep binary that started but did not complete normally.
+  // 実行時リカバリーは起動時のフォールバックとは別物で、選択された ripgrep バイナリが
+  // 起動はしたが正常に完了しなかったことを表す。
   QwenLogger.getInstance(config)?.logRipgrepRuntimeRecoveryEvent(event);
   if (!isTelemetrySdkInitialized()) return;
 
@@ -580,6 +644,8 @@ export function logRipgrepRuntimeRecovery(
   logger.emit(logRecord);
 }
 
+// 【補足】LLM API 呼び出しのエラーを記録する。loggingContentGenerator.ts から呼ばれる。
+// uiSubagentIdentity があれば UI 統計上で「どのサブエージェントのエラーか」を区別できるよう属性を追加する。
 export function logApiError(
   config: Config,
   event: ApiErrorEvent,
@@ -601,6 +667,8 @@ export function logApiError(
   uiTelemetryService.addEvent(uiEvent, config.getSessionId());
   // Feed the daemon-status model-API-health charts: one model API error per
   // failed attempt, drained per live model round by the ACP MessageEmitter.
+  // デーモンステータス画面の「モデル API 健全性」チャートへの入力: 失敗した試行 1 回につき
+  // モデル API エラーを 1 件記録し、ACP の MessageEmitter がモデルのラウンドごとに取り出す（drain）。
   apiActivityTracker.recordError();
   if (!isInternalPromptId(event.prompt_id)) {
     recordUiTelemetryEventToChat(config, uiEvent);
@@ -665,12 +733,18 @@ export function logApiCancel(config: Config, event: ApiCancelEvent): void {
   logger.emit(logRecord);
 }
 
+// 【補足】LLM API の応答（成功）を記録する。loggingContentGenerator.ts から呼ばれる。
+// OTel のメトリクスでは、リクエスト数・レイテンシに加えて、トークン使用量を
+// input / output / cache / thought の 4 種類に分けて記録する。
+// 利用統計が有効な場合は tokenUsageService にもベストエフォートで記録する。
 export function logApiResponse(
   config: Config,
   event: ApiResponseEvent,
   sessionId?: string,
   uiSubagentIdentity?: UiSubagentIdentity,
 ): void {
+  // 【補足】分割代入の残余（rest）構文で first_visible_offset_ms だけを取り除いた apiEvent を作る。
+  // この値は UI 用イベントにだけ（定義されているときのみ）載せ、OTel ログには含めない。
   const { first_visible_offset_ms, ...apiEvent } = event;
   const uiEvent = {
     ...apiEvent,
@@ -844,6 +918,10 @@ export function logConversationFinishedEvent(
   logger.emit(logRecord);
 }
 
+// 【補足】チャット履歴の圧縮（コンテキストウィンドウ節約のための要約）を記録する。
+// chatCompressionService.ts / llm-chat.ts から呼ばれる。
+// 【補足】他の log*() と異なり isTelemetrySdkInitialized() のガードが無い。SDK 未初期化時は
+// OTel API の no-op ロガーに emit され、メトリクス側は isMetricsInitialized で弾かれるため実害はない。
 export function logChatCompression(
   config: Config,
   event: ChatCompressionEvent,
@@ -1012,9 +1090,26 @@ export function logContentRetryFailure(
  *      interaction or tool, NOT the failed LLM span — that span has already
  *      ended by the time onRetry fires).
  *   3. `recordApiRetry` Counter increment for per-model retry-rate dashboards.
+ *
+ * 日本語
+ * フェーズ 4b — LLM 呼び出し箇所で `retryWithBackoff` から（`onRetry` コールバックへの
+ * オプトインを介して）発火する、HTTP ステータス起因のリトライイベントを送出する。
+ * `llmChat` のコンテンツ復旧ループが発火する `logContentRetry` とは別物。
+ *
+ * 振り分け先（シンク 0 は SDK ガードより前に最初に実行されるので、テレメトリ無効でもリトライは
+ * カウントされる。シンク 1〜3 は `logContentRetry` と同じ形）:
+ *   0. `apiActivityTracker` のインクリメント — デーモンステータスの「モデル API 健全性」チャート用
+ *      （ACP の MessageEmitter がモデルのラウンドごとに取り出す）。
+ *   1. QwenLogger による RUM 取り込み（Aliyun 内部の統計）
+ *   2. `logger.emit()` による OTel ログシグナル — LogToSpanProcessor が拾い、呼び出し元のアクティブな
+ *      スパン（通常は interaction または tool スパン。失敗した LLM スパンではない — onRetry が発火する
+ *      時点でそのスパンは既に終了している）の下に兄弟スパンとして橋渡しされる。
+ *   3. モデル別リトライ率ダッシュボード向けの `recordApiRetry` カウンターのインクリメント。
+ *
+ * 【補足】呼び出し元: packages/core/src/core/client.ts、baseLlmClient.ts、llm-chat.ts など。
  */
 export function logApiRetry(config: Config, event: ApiRetryEvent): void {
-  apiActivityTracker.recordRetry(); // sink 0 — see fan-out above
+  apiActivityTracker.recordRetry(); // sink 0 — see fan-out above （シンク 0 — 上の振り分け先の説明を参照）
   QwenLogger.getInstance(config)?.logApiRetryEvent(event);
   if (!isTelemetrySdkInitialized()) return;
 
@@ -1105,6 +1200,8 @@ export function logModelSlashCommand(
 
 export function logHookCall(config: Config, event: HookCallEvent): void {
   // Log to QwenLogger for RUM telemetry only
+  // RUM テレメトリ用に QwenLogger にだけ記録する
+  // 【補足】フック（hooks）の呼び出しは OTel には送らない。呼び出し元は packages/core/src/hooks/hookEventHandler.ts。
   QwenLogger.getInstance(config)?.logHookCallEvent(event);
 }
 
@@ -1156,6 +1253,8 @@ export function logExtensionUninstall(
   logger.emit(logRecord);
 }
 
+// 【補足】async 関数だが内部に await は無く、戻り値の Promise は即座に解決される。
+// また isTelemetrySdkInitialized() のガードが無い（未初期化時は no-op ロガーへの emit になる）。
 export async function logExtensionUpdateEvent(
   config: Config,
   event: ExtensionUpdateEvent,
@@ -1271,6 +1370,8 @@ export function logSkillLaunch(config: Config, event: SkillLaunchEvent): void {
   logger.emit(logRecord);
 }
 
+// 【補足】スキル呼び出しを UI 統計（uiTelemetryService）にだけ記録する。OTel や QwenLogger には送らない。
+// 呼び出し元: packages/cli/src/ui/hooks/slashCommandProcessor.ts、nonInteractiveCliCommands.ts など。
 export function recordSkillInvocation(
   config: Config,
   event: { skillName: string; success: boolean },
@@ -1394,6 +1495,8 @@ export function logArenaSessionEnded(
   );
 }
 
+// 【補足】プロンプト候補（次の入力のサジェスト）の結末（受理/無視など）を OTel ログにだけ記録する。
+// 任意項目は値があるときだけ属性に追加する。呼び出し元: packages/cli/src/ui/AppContainer.tsx 等。
 export function logPromptSuggestion(
   config: Config,
   event: PromptSuggestionEvent,
@@ -1446,6 +1549,8 @@ export function logPromptSuggestion(
   logger.emit(logRecord);
 }
 
+// 【補足】投機的実行（speculation: プロンプト候補をユーザーが受理する前に先行実行しておく機能【推測】）の結果を記録する。
+// 呼び出し元: packages/cli/src/ui/AppContainer.tsx。
 export function logSpeculation(config: Config, event: SpeculationEvent): void {
   if (!isTelemetrySdkInitialized()) return;
 
@@ -1474,6 +1579,9 @@ export function logSpeculation(config: Config, event: SpeculationEvent): void {
 }
 
 // ─── Workflow Log Functions (#4721) ──────────────────────────────────────────
+// ─── ワークフローのログ関数（#4721）───
+// 【補足】ワークフロー（複数エージェントを段階的に起動する仕組み）のキーワード発火・実行結果・
+// 規模警告を OTel ログにだけ記録する（メトリクスは無し）。
 
 export function logWorkflowKeyword(
   config: Config,
@@ -1534,6 +1642,9 @@ export function logWorkflowSizeWarning(
 }
 
 // ─── Auto-Memory Log Functions ───────────────────────────────────────────────
+// ─── 自動メモリのログ関数 ───
+// 【補足】自動メモリ（extract / dream / recall / delivery / search / migration）は QwenLogger には送らず、
+// OTel ログとメトリクスにだけ記録する。ログには詳細な件数を、メトリクスには低カーディナリティな属性だけを載せる。
 
 export function logMemoryExtract(
   config: Config,
@@ -1642,6 +1753,14 @@ export function logMemoryRecall(
     // series and legacy-mode recalls do not mix a constant `false` into the
     // experiment's control series. Logs keep any explicit decision,
     // regardless of the experiment flag.
+    //
+    // 日本語
+    // selector_skipped というメトリクス次元は #13003 の「セレクタースキップ」実験に属する。
+    // そのため、実験が有効で、かつ呼び出しモードにスキップ判断があった場合（structured モード。
+    // legacy モードの呼び出しではイベントのフィールドが undefined のまま）にだけ付与する。
+    // これにより、フラグが無いデプロイメントではこれらの系列の既存の属性空間が保たれ、
+    // legacy モードの呼び出しが実験の対照群（control）系列に定数 `false` を混入させることもない。
+    // ログの方は、実験フラグに関係なく明示的な判断をすべて保持する。
     ...(isSkipSelectorOnUniqueStrongHitEnabled() &&
     typeof event.selector_skipped === 'boolean'
       ? { selector_skipped: event.selector_skipped }

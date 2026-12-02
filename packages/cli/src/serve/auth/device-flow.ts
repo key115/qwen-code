@@ -21,7 +21,35 @@
  *     events, or logs — wrapped in a `BrandedSecret` whose `toJSON` returns
  *     `'[redacted]'`
  *   - polling state is owned by the daemon; SDK liveness is irrelevant
+ *
+ * 日本語
+ * `qwen serve` 用のデバイスフロー認可レジストリ。`POST /workspace/auth/device-flow`
+ * で開始される OAuth 2.0 デバイス認可グラント（Device Authorization Grant, RFC 8628）を
+ * 仲介し、リモートの SDK クライアントがデーモンにログインを依頼できるようにする。
+ * トークンはクライアントではなく **デーモン側** のファイルシステムに保存される。
+ * クライアントは検証 URL とユーザーコードを表示するだけ。
+ *
+ * 主な契約:
+ *   - `providerId` ごとにシングルトン（同じ POST の繰り返しは冪等に既存フローを引き継ぐ）
+ *   - ワークスペース全体で同時に有効なフローは最大 4 件（濫用対策）
+ *   - 終了状態のエントリーは `TERMINAL_GRACE_MS` の間保持し、SDK が再接続しても
+ *     GET で結果を確認できるようにする
+ *   - 秘密情報（`device_code`, PKCE verifier）は HTTP ボディ・イベント・ログに決して
+ *     出さない。`toJSON` が `'[redacted]'` を返す `BrandedSecret` で包む
+ *   - ポーリング状態はデーモンが所有し、SDK 側が生きているかどうかは関係ない
  */
+
+// 【補足】このファイルの役割: `qwen serve`（HTTP デーモン）でのリモートログイン用
+// デバイスフロー（RFC 8628）の状態管理を一手に担う DeviceFlowRegistry と、
+// プロバイダー実装が満たすべきインターフェース（DeviceFlowProvider）を定義する。
+// - プロバイダー実装: packages/cli/src/serve/auth/qwen-device-flow-provider.ts
+// - 生成: packages/cli/src/serve/server/device-flow-registry.ts
+// - HTTP ルートからの利用: packages/cli/src/serve/routes/workspace-auth.ts と
+//   packages/cli/src/serve/acp-http/dispatch.ts が start()/get()/cancel() を呼ぶ
+// - 破棄: packages/cli/src/serve/server.ts のシャットダウン処理で dispose()
+// - イベントは DeviceFlowEventSink 経由でワークスペースの SSE に配信される
+// Java でいえば「状態機械 + タイマー駆動のポーリングスケジューラ」を 1 クラスに
+// まとめたものに近い。
 
 import { randomUUID } from 'node:crypto';
 
@@ -39,6 +67,21 @@ import { randomUUID } from 'node:crypto';
  *
  * Replaces each with `?` so the operator can still see SOMETHING was
  * present at that index (length-preserving) instead of silently dropping.
+ *
+ * 日本語
+ * stderr や監査ログ（audit breadcrumb）に値を埋め込んだときに、ログ行の偽装や
+ * 端末制御シーケンスの注入に使われうるバイトを置き換える。
+ *
+ * ASCII の C0/C1 制御文字と DEL に加え、ASCII だけを見るフィルタを悪意ある IdP
+ * （ID プロバイダー）がすり抜けるのに使える Unicode の紛らわしい制御文字も対象:
+ *   - U+200B–U+200F: ゼロ幅文字 + LRM/RLM
+ *   - U+2028–U+2029: 行区切り / 段落区切り（端末上では改行と同等）
+ *   - U+202A–U+202E: 双方向テキストの EMBEDDING / OVERRIDE 制御
+ *   - U+2066–U+2069: 双方向テキストの ISOLATE 制御（CVE-2021-42574）
+ *   - U+FEFF: BOM / ゼロ幅ノーブレークスペース
+ *
+ * 黙って削除するのではなく各文字を `?` に置き換える（長さを保つ）ので、
+ * 運用者はその位置に「何かがあった」ことを確認できる。
  */
 const SANITIZE_FOR_STDERR_RE = new RegExp(
   // ASCII C0 (0x00–0x1f), DEL (0x7f), C1 (0x80–0x9f), plus Unicode
@@ -48,14 +91,28 @@ const SANITIZE_FOR_STDERR_RE = new RegExp(
   //   \u202a–\u202e: bidirectional EMBEDDING / OVERRIDE controls
   //   \u2066–\u2069: bidirectional ISOLATE controls (CVE-2021-42574)
   //   \ufeff:         BOM / ZWNBSP
+  //
+  // \u65e5\u672c\u8a9e
+  // ASCII C0\uff080x00\u20130x1f\uff09\u3001DEL\uff080x7f\uff09\u3001C1\uff080x80\u20130x9f\uff09\u3068\u3001\u4e0a\u8a18\u306e Unicode
+  // \u7d1b\u3089\u308f\u3057\u3044\u5236\u5fa1\u6587\u5b57\u3092 1 \u3064\u306e\u6587\u5b57\u30af\u30e9\u30b9\u306b\u307e\u3068\u3081\u305f\u6b63\u898f\u8868\u73fe\u3002
+  // \u3010\u88dc\u8db3\u3011String.raw \u3092\u4f7f\u3046\u306e\u306f `\x00` \u306a\u3069\u3092\u30c6\u30f3\u30d7\u30ec\u30fc\u30c8\u30ea\u30c6\u30e9\u30eb\u5074\u3067\u89e3\u91c8\u3055\u305b\u305a\u3001
+  // \u305d\u306e\u307e\u307e RegExp \u306e\u30a8\u30b9\u30b1\u30fc\u30d7\u8868\u8a18\u3068\u3057\u3066\u6e21\u3059\u305f\u3081\u3002
   String.raw`[\x00-\x1f\x7f-\x9f\u200b-\u200f\u2028-\u202e\u2066-\u2069\ufeff]`,
   'g',
 );
 
+// 【補足】IdP から返ってきた文字列（ヒントや URL など）を stderr に書く前に必ず通す
+// サニタイズ関数。qwen-device-flow-provider.ts からも import されて使われる。
 export function sanitizeForStderr(value: string): string {
   return value.replace(SANITIZE_FOR_STDERR_RE, '?');
 }
 
+// 【補足】以下はデバイスフローのタイミング・上限に関する定数群。
+// - DEFAULT_INTERVAL_MS: IdP が interval を返さないときのポーリング間隔（RFC 8628 の既定 5 秒）
+// - TERMINAL_GRACE_MS: 終了状態のエントリーを保持する猶予（5 分）。SDK 再接続時の GET 用
+// - SWEEP_INTERVAL_MS: 期限切れ・猶予切れエントリーを掃除するスイーパーの周期
+// - MAX_CONCURRENT: ワークスペース全体で同時に pending にできるフロー数の上限
+// - SLOW_DOWN_BUMP_MS: IdP が `slow_down` を返したときに間隔へ加算する量（RFC 8628 §3.5 の 5 秒）
 export const DEVICE_FLOW_DEFAULT_INTERVAL_MS = 5_000;
 export const DEVICE_FLOW_TERMINAL_GRACE_MS = 5 * 60_000;
 export const DEVICE_FLOW_SWEEP_INTERVAL_MS = 30_000;
@@ -67,6 +124,13 @@ export const DEVICE_FLOW_SLOW_DOWN_BUMP_MS = 5_000;
  * in `pending` until the sweeper catches the upstream `expires_in` —
  * potentially minutes. 30s is generous for a normal local FS write
  * but short enough that operators see disk problems quickly.
+ *
+ * 日本語
+ * `provider.persist()` の処理時間の上限。ディスク I/O が固まった場合（NFS の停止、
+ * 暗号化ボリュームの競合など）、これが無いとスイーパーが上流の `expires_in` を
+ * 検出するまで（数分かかりうる）フローが `pending` のまま止まってしまう。
+ * 30 秒は通常のローカル FS 書き込みには十分な余裕があり、かつ運用者がディスクの
+ * 問題にすぐ気づける程度に短い。
  */
 export const DEVICE_FLOW_PERSIST_TIMEOUT_MS = 30_000;
 /**
@@ -77,6 +141,14 @@ export const DEVICE_FLOW_PERSIST_TIMEOUT_MS = 30_000;
  * requests for the same provider until daemon restart. 30s matches
  * `DEVICE_FLOW_PERSIST_TIMEOUT_MS` and is well over typical IdP
  * round-trip times for `device/code` (sub-second on a healthy IdP).
+ *
+ * 日本語
+ * `provider.start()` の処理時間の上限。IdP が応答しない場合（ネットワーク分断、
+ * `requestDeviceAuthorization` エンドポイントの無応答）、これが無いと `inFlightStarts`
+ * 内のその `providerId` 用スロットが永久に埋まったままになり、デーモンを再起動するまで
+ * 同じプロバイダーへの後続の `POST /workspace/auth/device-flow` がすべてブロックされる。
+ * 30 秒は `DEVICE_FLOW_PERSIST_TIMEOUT_MS` と揃えた値で、`device/code` の通常の往復時間
+ * （健全な IdP なら 1 秒未満）より十分長い。
  */
 export const DEVICE_FLOW_START_TIMEOUT_MS = 30_000;
 /**
@@ -88,6 +160,15 @@ export const DEVICE_FLOW_START_TIMEOUT_MS = 30_000;
  * makes the timeout authoritative regardless of provider cooperation.
  * 30s is the same generosity the start/persist phases use and is well
  * over a healthy IdP's polling round-trip.
+ *
+ * 日本語
+ * 1 回の `provider.poll()` 呼び出しの上限時間。`DEVICE_FLOW_START_TIMEOUT_MS` や
+ * `DEVICE_FLOW_PERSIST_TIMEOUT_MS` と対称な設定。IdP のトークンエンドポイントが
+ * ハングした場合（TCP 接続は確立したが応答が無い）、これが無いとレジストリの
+ * ポーリング処理の Promise が無期限に止まる。エントリーの `cancelController.signal`
+ * は協調的な（プロバイダーが従えば効く）中断経路で、このタイムアウトとの競争
+ * （Promise.race）はプロバイダーが協力しなくても確実に打ち切るためのもの。
+ * 30 秒は start/persist と同じ余裕で、健全な IdP の往復時間より十分長い。
  */
 export const DEVICE_FLOW_POLL_TIMEOUT_MS = 30_000;
 /**
@@ -96,6 +177,12 @@ export const DEVICE_FLOW_POLL_TIMEOUT_MS = 30_000;
  * ceiling for any well-behaved IdP. A malicious or buggy IdP returning
  * `1e12` would otherwise pin the per-provider singleton for years.
  * Clamping silently bounds the worst case to 1 hour.
+ *
+ * 日本語
+ * IdP が返す `expires_in` の、運用上安全な上限値。RFC 8628 §6.1 は 5〜30 分を
+ * 「妥当」としており、まともな IdP なら実用上 1 時間が上限。悪意ある・バグのある
+ * IdP が `1e12` を返すと、プロバイダーごとのシングルトン枠が何年も占有されてしまう。
+ * 黙って切り詰める（clamp）ことで最悪ケースを 1 時間に抑える。
  */
 export const DEVICE_FLOW_MAX_EXPIRES_IN_SEC = 60 * 60;
 /**
@@ -106,6 +193,13 @@ export const DEVICE_FLOW_MAX_EXPIRES_IN_SEC = 60 * 60;
  * would expire before any user could authorize. Floor lifts those
  * pathological values to 30s so the user gets at least one chance to
  * complete the IdP page.
+ *
+ * 日本語
+ * IdP が返す `expires_in` の、運用上安全な下限値。`DEVICE_FLOW_MAX_EXPIRES_IN_SEC`
+ * と対称。挙動のおかしい IdP が `expires_in: 0.5` を返すと `expiresAt = now() + 500ms`
+ * となり、最初のポーリングが `expiresAt` より後に発火して、ユーザーが認可する前に
+ * エントリーが期限切れになる。下限によってそうした異常値を 30 秒に引き上げ、
+ * ユーザーが IdP のページで操作を完了する機会を最低 1 回は確保する。
  */
 export const DEVICE_FLOW_MIN_EXPIRES_IN_SEC = 30;
 /**

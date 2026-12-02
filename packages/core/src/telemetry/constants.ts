@@ -4,7 +4,15 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: OpenTelemetry テレメトリで使う定数（サービス名、ログイベント名、
+// スパン名、スパン属性名・値）を一元定義する。loggers.ts（イベント送信）、session-tracing 系
+// （スパン作成）、config.ts（設定の検証）、CLI の settingsSchema.ts などから参照される。
+// 名前を 1 か所にまとめることで、送信側・ドキュメント・集計側の表記ずれを防ぐ。
+
+// 【補足】OpenTelemetry の service.name リソース属性に使うサービス名。
 export const SERVICE_NAME = 'qwen-code';
+
+// 【補足】以下はログイベント名（OTel LogRecord の event.name）。qwen-code. 接頭辞で名前空間を分けている。
 
 export const EVENT_USER_PROMPT = 'qwen-code.user_prompt';
 export const EVENT_USER_RETRY = 'qwen-code.user_retry';
@@ -39,6 +47,11 @@ export const EVENT_PROTOCOL_TAG_SANITIZED =
 // 429 / 5xx errors at LLM call sites. Distinct from EVENT_CONTENT_RETRY,
 // which is fired by llmChat for InvalidStreamError retries on a separate
 // retry budget. See docs/design/telemetry-llm-request-timing-design.md.
+//
+// 日本語
+// Phase 4b — LLM 呼び出し箇所で 429 / 5xx エラー時に `retryWithBackoff` が出す HTTP ステータス起因の
+// リトライのテレメトリ。EVENT_CONTENT_RETRY とは別物で、そちらは llmChat が InvalidStreamError の
+// リトライ時に別のリトライ予算で発火する。docs/design/telemetry-llm-request-timing-design.md を参照。
 export const EVENT_API_RETRY = 'qwen-code.api_retry';
 export const EVENT_CONVERSATION_FINISHED = 'qwen-code.conversation_finished';
 export const EVENT_MALFORMED_JSON_RESPONSE =
@@ -52,9 +65,12 @@ export const EVENT_AUTH = 'qwen-code.auth';
 export const EVENT_USER_FEEDBACK = 'qwen-code.user_feedback';
 export const EVENT_TOOL_OUTPUT_TRUNCATED = 'qwen-code.tool_output_truncated';
 
+// 【補足】機微なスパン属性（プロンプト本文やツール入出力など）を記録するときの最大文字数。
+// 既定 1MiB、設定で指定できる上限は 100MiB。config.ts の設定解決と CLI の settingsSchema.ts で使われる。
 export const DEFAULT_SENSITIVE_SPAN_ATTRIBUTE_MAX_LENGTH = 1024 * 1024;
 export const SENSITIVE_SPAN_ATTRIBUTE_MAX_LENGTH_LIMIT = 100 * 1024 * 1024;
 
+// 【補足】値が 1 以上・上限以下の安全な整数（Number.isSafeInteger: 2^53-1 以内の整数）かを判定する。
 export function isValidSensitiveSpanAttributeMaxLength(value: number): boolean {
   return (
     Number.isSafeInteger(value) &&
@@ -64,26 +80,31 @@ export function isValidSensitiveSpanAttributeMaxLength(value: number): boolean {
 }
 
 // Prompt Suggestion Events
+// プロンプト候補（サジェスト）関連のイベント
 export const EVENT_PROMPT_SUGGESTION = 'qwen-code.prompt_suggestion';
 export const EVENT_SPECULATION = 'qwen-code.speculation';
 
 // Workflow Events (#4721)
+// ワークフロー関連のイベント（#4721）
 export const EVENT_WORKFLOW_KEYWORD = 'qwen-code.workflow_keyword';
 export const EVENT_WORKFLOW_RUN = 'qwen-code.workflow_run';
 export const EVENT_WORKFLOW_SIZE_WARNING = 'qwen-code.workflow_size_warning';
 
 // Arena Events
+// Arena（複数エージェント比較）関連のイベント
 export const EVENT_ARENA_SESSION_STARTED = 'qwen-code.arena_session_started';
 export const EVENT_ARENA_AGENT_COMPLETED = 'qwen-code.arena_agent_completed';
 export const EVENT_ARENA_SESSION_ENDED = 'qwen-code.arena_session_ended';
 
 // Performance Events
+// パフォーマンス関連のイベント
 export const EVENT_STARTUP_PERFORMANCE = 'qwen-code.startup.performance';
 export const EVENT_MEMORY_USAGE = 'qwen-code.memory.usage';
 export const EVENT_PERFORMANCE_BASELINE = 'qwen-code.performance.baseline';
 export const EVENT_PERFORMANCE_REGRESSION = 'qwen-code.performance.regression';
 
 // Managed Auto-Memory Events
+// 管理された自動メモリ（Auto-Memory）関連のイベント
 export const EVENT_MEMORY_EXTRACT = 'qwen-code.memory.extract';
 export const EVENT_MEMORY_DREAM = 'qwen-code.memory.dream';
 export const EVENT_MEMORY_RECALL = 'qwen-code.memory.recall';
@@ -94,25 +115,36 @@ export const EVENT_MEMORY_RECALL_MODE_TRANSITION =
   'qwen-code.memory.recall_mode_transition';
 
 // Session Tracing Span Names
+// セッショントレーシングのスパン名
+// 【補足】interaction（ユーザー入力 1 回分）→ llm_request / tool → tool.execution のような親子関係でトレースが組まれる。
 export const SPAN_INTERACTION = 'qwen-code.interaction';
 export const SPAN_LLM_REQUEST = 'qwen-code.llm_request';
 export const SPAN_TOOL = 'qwen-code.tool';
 export const SPAN_TOOL_EXECUTION = 'qwen-code.tool.execution';
-/** Brackets the time a tool spends in `awaiting_approval` waiting on the user. */
+/** Brackets the time a tool spends in `awaiting_approval` waiting on the user. （ツールが `awaiting_approval` 状態でユーザーの承認を待っている時間を囲むスパン） */
 export const SPAN_TOOL_BLOCKED_ON_USER = 'qwen-code.tool.blocked_on_user';
-/** Wraps each pre/post-tool-use hook fire site for per-hook latency / decision tracking. */
+/** Wraps each pre/post-tool-use hook fire site for per-hook latency / decision tracking. （ツール使用前後のフック発火箇所それぞれを包み、フックごとのレイテンシと判定を追跡するスパン） */
 export const SPAN_HOOK = 'qwen-code.hook';
 /**
  * Wraps a single subagent invocation. Parents the LLM/tool/hook spans the
  * subagent emits, so concurrent subagents (parallel AGENT tool calls) get
  * isolated subtrees instead of interleaving under the parent interaction
  * (#3731 Phase 3).
+ *
+ * 日本語
+ * 1 回のサブエージェント呼び出しを包むスパン。サブエージェントが出す LLM/ツール/フックのスパンの親になるので、
+ * 並行するサブエージェント（並列の AGENT ツール呼び出し）は親 interaction の下で入り混じらず、
+ * それぞれ独立したサブツリーになる（#3731 Phase 3）。
  */
 export const SPAN_SUBAGENT = 'qwen-code.subagent';
 
 // Tool failure kind span attribute and vocabulary — shared across
 // coreToolScheduler, session-tracing, and telemetry docs so the
 // write sites and documented values cannot drift.
+//
+// 日本語
+// ツール失敗の種類を表すスパン属性名とその語彙。coreToolScheduler、session-tracing、
+// テレメトリのドキュメントで共有し、書き込み箇所と文書化された値がずれないようにする。
 export const TOOL_FAILURE_KIND_ATTRIBUTE = 'tool.failure_kind';
 export const TOOL_FAILURE_KIND_CANCELLED = 'cancelled';
 export const TOOL_FAILURE_KIND_PRE_HOOK_BLOCKED = 'pre_hook_blocked';

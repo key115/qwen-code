@@ -233,7 +233,7 @@ export function BaseSelectionList<
               </Text>
             </Box>
 
-            {/* Item number （項目番号） */}
+            {/* Item number （項目の番号） */}
             {showNumbers && (
               <Box
                 marginRight={1}

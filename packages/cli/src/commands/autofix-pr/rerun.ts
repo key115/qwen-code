@@ -10,6 +10,14 @@
 // qwen autofix-pr rerun は修正エージェントがインフラ障害と判断した実行の失敗ジョブをやり直す。
 // 各チェックにつき同じ先端では再実行は1回だけで、その後同じ先端で失敗すれば実際の失敗として扱う。
 
+// 【補足】このファイルの役割: CI 失敗を「インフラ起因（不安定なランナー、ネットワーク断など）」と
+// LLM エージェントが判断したとき、/autofix-pr スキルから `qwen autofix-pr rerun <pr> <run-id>` として呼ばれる。
+// packages/cli/src/commands/autofix-pr.ts で withRefusals() に包まれてサブコマンド登録される。
+// 「先端（head）」は PR ブランチの先頭コミット SHA。再実行枠は「チェックの識別子@head SHA@基準チェック実行」
+// という文字列キーで状態ファイル（state.ts の rerunChecks / heldChecks）に記録され、snapshot.ts の
+// rerunFrom()/checkEvents() が同じキーを読んで「再実行済みか」「後発の実行が結果を出したか」を判断する。
+// 出力は RerunOutcome の JSON 1 行で、スキル側がそれを読んで次の行動（resync・延期・人に任せる）を決める。
+
 import type { CommandModule } from 'yargs';
 import { writeStdoutLine } from '../../utils/stdioHelpers.js';
 import {
@@ -53,6 +61,10 @@ export interface RerunOutcome {
   reason?: string;
 }
 
+// 【補足】rerun サブコマンドの本体。run-id を検証してから、監視ディレクトリのロック（withWatchLock）を
+// 取った状態で rerunLocked() を実行する。ロックは同じ PR を扱う別プロセス（定期実行の tick や
+// バックグラウンド修正）と状態ファイルの読み書きが競合しないようにするため。
+// task は定期タスク ID で、assertWatching() が「このタスクがまだ監視の担当か」を確認するのに使う。
 export function runRerun(
   prNumber: number,
   runId: number,
@@ -71,6 +83,12 @@ function rerunLocked(
   runId: number,
   task: string | undefined,
 ): RerunOutcome {
+  // 【補足】処理の流れ:
+  //   1. 状態ファイルの読み込みと前提確認（監視中か、修正処理が走っていないか、gh 認証済みか）
+  //   2. PR が OPEN でなければ拒否、head が前回把握した SHA から動いていれば resync を返す
+  //   3. 指定 run の失敗ジョブを集め、同じ head で再実行済みのチェックがあれば「本物の失敗」として返す
+  //   4. run がまだ進行中なら枠を確保（heldChecks）して延期（deferred）を返す
+  //   5. 枠を消費済みとして先に書き込み、`gh run rerun --failed` を実行。成功なら失敗を対応済みにする
   const state = requireState(paths.statePath, prNumber);
   assertWatching(state, task);
   assertNoFixInFlight(paths, prNumber);
@@ -83,6 +101,8 @@ function rerunLocked(
       `PR #${prNumber} is ${pr.state.toLowerCase()}; nothing is re-run on it.`,
     );
   }
+  // 【補足】エージェントが失敗を判断した後に新しいコミットが積まれていれば、その失敗は古い head のもの。
+  // 再実行せず action: 'resync' を返し、スキル側に snapshot からやり直させる。
   if (pr.headRefOid !== state.lastKnownHeadSha) {
     return {
       rerun: false,
@@ -132,6 +152,8 @@ function rerunLocked(
   const holds = jobs.map(
     ({ floor }, index) => `${runId}:${rerunKeys[index]}@${floor}`,
   );
+  // 【補足】repeated: すでに再実行枠を使った（または他の実行が確保している）チェック。
+  // この run 自身が延期時に確保した枠（holds）は除外する。これがあれば再実行はせず「本物の失敗」とみなす。
   const repeated = jobs
     .filter(
       (_, index) => already.has(rerunKeys[index]) && !held.has(holds[index]),
@@ -165,6 +187,9 @@ function rerunLocked(
       reason: `${repeated.join(', ')} was re-run on this head already; treat the failure as real`,
     };
   }
+  // 【補足】run 内にまだ実行中のジョブがあると GitHub は再実行を受け付けない。
+  // そこで枠を「確保」として heldChecks に、run ID を deferredRuns に記録して延期する。
+  // deferredRuns は snapshot.ts 側で読まれ、run 完了後に失敗を再報告するのに使われる。
   if (failed.some(({ runDone }) => !runDone)) {
     writeState(paths.statePath, {
       ...state,
@@ -210,6 +235,8 @@ function rerunLocked(
       `${state.owner}/${state.repo}`,
     );
   } catch (err) {
+    // 【補足】TypeScript の catch 変数は unknown 型なので、`as Error` で型アサーションしてから message を読む
+    // （Java の catch (IOException e) のように型を宣言することはできない）。
     const message = (err as Error).message;
     // A refusal (4xx: no permission, a run too old) re-ran nothing, so the
     // budget is given back; anything else may have reached GitHub.
@@ -244,6 +271,8 @@ function rerunLocked(
   return { rerun: true, runId, checks };
 }
 
+// 【補足】yargs のコマンド定義。builder で位置引数とオプションを宣言し、handler で runRerun() の結果を
+// JSON 1 行として標準出力に書く。yargs は `run-id` を camelCase の argv['runId'] としても提供する。
 export const rerunCommand: CommandModule = {
   command: 'rerun <pr> <run-id>',
   describe:

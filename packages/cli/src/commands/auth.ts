@@ -4,10 +4,19 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: 廃止済みの `qwen auth` コマンド（およびその旧サブコマンド）を受け付け、
+// 「このコマンドは削除された。代わりに /auth や環境変数で設定せよ」という案内を表示して終了する。
+// register-top-level-commands.ts の registerTopLevelCommands() から、引数に auth が含まれるときだけ
+// 遅延 import（dynamic import）される。認証の実際の設定は対話モードの /auth スラッシュコマンド
+// （packages/cli/src/ui/commands/authCommand.ts）や環境変数・settings.json で行う。
+
 import { authCommandMetadata } from './auth-command-metadata.js';
 import type { Argv, CommandModule } from 'yargs';
 import { t } from '../i18n/index.js';
 
+// 【補足】色付けは標準出力が端末（TTY）で、かつ NO_COLOR 環境変数（色を無効化する慣習的な変数）が
+// 未設定のときだけ行う。パイプやファイルへのリダイレクト時に ANSI エスケープが混入するのを防ぐ。
+// `process.env['NO_COLOR']` とブラケット記法なのは、tsconfig.json の noPropertyAccessFromIndexSignature 設定のため。
 const shouldUseColor = () =>
   Boolean(process.stdout.isTTY && !process.env['NO_COLOR']);
 
@@ -40,10 +49,14 @@ export const buildRemovalNotice = (): string =>
     '',
   ].join('\n');
 
+// 【補足】process.exit(0) を write のコールバック内で呼ぶのは、出力がパイプ等で非同期に
+// 書き出される場合でも、書き込み完了前にプロセスが終了して案内文が欠けないようにするため。
 export const printRemovalNotice = () => {
   process.stdout.write(buildRemovalNotice(), () => process.exit(0));
 };
 
+// 【補足】以前存在したサブコマンド名。`qwen auth status` のように旧サブコマンドを指定しても
+// yargs の「不明なコマンド」エラーにせず、同じ削除案内を表示するために非表示（describe: false）で登録する。
 const legacySubcommands = [
   'status',
   'coding-plan',
@@ -53,6 +66,9 @@ const legacySubcommands = [
   'qwen-oauth',
 ];
 
+// 【補足】CommandModule は yargs のコマンド定義型（Java でいえばコマンドを表すインターフェース実装）。
+// strict(false) で未知のオプションや位置引数（[legacyArgs..]）を許容し、どんな旧形式の呼び出しでも
+// 必ず printRemovalNotice に到達させる。
 export const authCommand: CommandModule = {
   ...authCommandMetadata,
   builder: (yargs: Argv) => {

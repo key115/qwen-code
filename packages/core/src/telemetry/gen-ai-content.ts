@@ -1048,6 +1048,8 @@ export function extractAnthropicContent(
   };
 }
 
+// 【補足】Gemini（@google/genai の GenerateContentParameters）形式。システム指示とツールは config の下にある。
+// llm-content-generator.ts 経由のリクエストのほか、detailed-span-attributes.ts からも呼ばれる。
 export function extractLlmContent(request: object): GenAiContentAttributes {
   const value = request as Record<string, unknown>;
   const config = record(value['config']);
@@ -1068,6 +1070,9 @@ export function extractLlmContent(request: object): GenAiContentAttributes {
   };
 }
 
+// 【補足】値を JSON 文字列にしてスパン属性値として返す。長さが maxLength
+// （設定 getTelemetrySensitiveSpanAttributeMaxLength() の値）を超えたら、途中で切り詰めた不正な JSON を
+// 出すのではなく undefined を返して属性ごと省略する。requireObject が true ならオブジェクト以外も拒否する。
 export function stringifyGenAiJson(
   value: unknown,
   maxLength: number,
@@ -1091,6 +1096,16 @@ export function stringifyGenAiJson(
   }
 }
 
+// 【補足】モデル応答（gen_ai.output.messages）を蓄積するクラス。1 回の API 試行（attempt）ごとに
+// gen-ai-request.ts の GenAiExchangeController.newOutput() で生成され、recordXxx() で応答やチャンクを受け取り、
+// finalize() で最終的な JSON 文字列を返す。
+// - enabled（captureContent）が false でも finish reason は集計する（本文は記録しないが終了理由は記録する）。
+// - overflow: 変換失敗や上限超過で本文の記録を断念した状態。以後パートは蓄積しない。
+// - observedResponse: 一度でも応答を観測したか。観測していなければ出力属性は付けない。
+// - explicitEmpty: choices / candidates が空配列で返ってきた。この場合は "[]" を記録する。
+// - estimatedLength: 出力 JSON の推定長。初期値 2 は外側の "[]" の分。
+// 【補足】TypeScript のコンストラクタ引数に private readonly を付けると、Java でいう
+// 「フィールド宣言 + コンストラクタでの代入」を 1 行で書ける（パラメータプロパティ）。
 export class GenAiOutputAccumulator {
   private candidates = new Map<number, StreamCandidate>();
   private overflow = false;
@@ -1103,6 +1118,8 @@ export class GenAiOutputAccumulator {
     private readonly maxLength: number,
   ) {}
 
+  // 【補足】候補 index 昇順の finish reason 一覧（例: ['stop'] / ['tool_calls']）。
+  // GenAiExchangeController.finalize() 経由で loggingContentGenerator.ts に返され、ログ・スパンに使われる。
   get finishReasons(): string[] | undefined {
     const values = [...this.candidates.entries()]
       .sort(([left], [right]) => left - right)
@@ -1111,6 +1128,8 @@ export class GenAiOutputAccumulator {
     return values.length > 0 ? values : undefined;
   }
 
+  // 【補足】OpenAI 互換の非ストリーミング応答（choices[].message）を記録する。
+  // 候補の index は choice.index（安全な整数のときのみ）を優先し、無ければ配列内の位置を使う。
   recordOpenAiResponse(response: object): void {
     const choices = (response as Record<string, unknown>)['choices'];
     if (!Array.isArray(choices)) return;
@@ -1141,6 +1160,12 @@ export class GenAiOutputAccumulator {
     }
   }
 
+  // 【補足】OpenAI 互換のストリーミングチャンク（choices[].delta）を記録する。
+  // - reasoning / content / refusal の断片はそれぞれ同名キーのパートに連結する。
+  // - tool_calls の断片は tool_calls[].index ごとに 'tool:N' キーへ集約し、最初のチャンクで来る id / name と、
+  //   以降のチャンクで少しずつ届く function.arguments（JSON 文字列の断片）を連結する。
+  // - 追加するたびに reserve() で推定長を予約し、上限を超えたら overflow にして記録をやめる。
+  // pipeline.ts（openaiContentGenerator）が reportOpenAiChunk() 経由で各チャンクごとに呼ぶ。
   recordOpenAiChunk(chunk: object): void {
     const choices = (chunk as Record<string, unknown>)['choices'];
     if (!Array.isArray(choices)) return;
@@ -1245,6 +1270,7 @@ export class GenAiOutputAccumulator {
     }
   }
 
+  // 【補足】Anthropic の非ストリーミング応答。候補は常に 1 つ（index 0）で、stop_reason が finish reason。
   recordAnthropicResponse(response: object): void {
     this.observedResponse = true;
     const value = response as Record<string, unknown>;
@@ -1270,6 +1296,13 @@ export class GenAiOutputAccumulator {
     if (finishReason) candidate.finishReason = finishReason;
   }
 
+  // 【補足】Anthropic のストリーミング（SSE）イベントを記録する。処理するのは message_start /
+  // content_block_start / content_block_delta / message_delta のみで、content_block_stop・message_stop・ping は無視。
+  // - ここでの index は「content block の番号」で、候補番号ではない（候補は常に 0）。'block:N' キーに対応付ける。
+  // - tool_use ブロックは content_block_start で id / name / 初期 input を受け取り、input_json_delta の
+  //   partial_json を連結して引数を組み立てる（初期 input は最初の delta で置き換える。argumentsFromStart 参照）。
+  // - signature_delta は思考ブロックの署名で本文ではないため記録しない。
+  // - message_delta の stop_reason が finish reason になる。
   recordAnthropicEvent(event: object): void {
     const value = event as Record<string, unknown>;
     const type = string(value['type']);
@@ -1390,6 +1423,8 @@ export class GenAiOutputAccumulator {
     }
   }
 
+  // 【補足】Gemini 形式の非ストリーミング応答（candidates[].content）。content が無い候補は
+  // 空パートの assistant メッセージとして記録する（安全フィルタで本文が無い場合など【推測】）。
   recordLlmResponse(response: object): void {
     const candidates = (response as Record<string, unknown>)['candidates'];
     if (!Array.isArray(candidates)) return;
@@ -1422,6 +1457,9 @@ export class GenAiOutputAccumulator {
     }
   }
 
+  // 【補足】Gemini 形式のストリーミングチャンク。チャンク内のパート位置と type を組み合わせたキー
+  // （例: 'part:0:text'）に text / reasoning を連結し、それ以外のパート（関数呼び出し等）は値として置く。
+  // 通常は各チャンクの parts[0] にテキスト断片が入るため、同じキーに連結されて 1 つのテキストになる。
   recordLlmChunk(chunk: object): void {
     const candidates = (chunk as Record<string, unknown>)['candidates'];
     if (!Array.isArray(candidates)) return;
@@ -1467,6 +1505,11 @@ export class GenAiOutputAccumulator {
     }
   }
 
+  // 【補足】蓄積した内容から gen_ai.output.messages の JSON 文字列を作る。
+  // - success が false（エラー・キャンセル）なら、finish reason の無い候補に 'error' を設定する。
+  // - 無効 / overflow / 応答未観測なら undefined（属性なし）。
+  // - finish reason の無い候補が 1 つでもあれば、途中で途切れた不完全な出力とみなして全体を省略する。
+  // - tool_call の引数文字列はここで初めて parseArguments() で JSON として解釈する。
   finalize(success: boolean): string | undefined {
     if (!success) {
       for (const candidate of this.candidates.values()) {
@@ -1526,10 +1569,13 @@ export class GenAiOutputAccumulator {
     return stringifyGenAiJson(output, this.maxLength);
   }
 
+  // 【補足】変換中に例外が出たとき、gen-ai-request.ts の GenAiExchangeController.record() から呼ばれ、
+  // 蓄積中の本文を破棄する（finish reason は残る）。
   discardContent(): void {
     this.markOverflow();
   }
 
+  // 【補足】index の候補を取得し、無ければ新規作成する（get-or-create）。
   private candidate(index: number): StreamCandidate {
     let candidate = this.candidates.get(index);
     if (!candidate) {
@@ -1539,6 +1585,10 @@ export class GenAiOutputAccumulator {
     return candidate;
   }
 
+  // 【補足】非ストリーミング応答で得た完成済みメッセージを、ストリーミングと同じ StreamPart 形式に
+  // 戻して格納する（finalize() の処理をストリーミング / 非ストリーミングで共通化するため）。
+  // tool_call の引数は一旦 JSON 文字列に戻し、finalize() で再びパースされる。
+  // 最後にメッセージ全体のシリアライズ長を検査し、上限超過なら overflow にする。
   private setComplete(index: number, message: JsonObject): void {
     const candidate = this.candidate(index);
     candidate.role = string(message['role']) ?? 'assistant';
@@ -1581,6 +1631,8 @@ export class GenAiOutputAccumulator {
     if (serialized === undefined) this.markOverflow();
   }
 
+  // 【補足】テキスト系の断片を key のパートに連結する。既存パートと type が食い違うのは想定外の
+  // ストリームなので overflow にする。新規パートなら {"type":..,"content":""} の分の長さも予約する。
   private append(
     candidate: StreamCandidate,
     key: string,
@@ -1604,6 +1656,7 @@ export class GenAiOutputAccumulator {
     }
   }
 
+  // 【補足】完成済みパートを key に置く。同じ key の既存値を置き換える場合は差分の長さだけ予約する。
   private setValue(
     candidate: StreamCandidate,
     key: string,
@@ -1620,12 +1673,19 @@ export class GenAiOutputAccumulator {
     if (!this.enabled || this.overflow) return false;
     // This is a cheap lower-bound memory guard. finalize() applies the exact
     // compact-JSON length limit, including string escaping.
+    //
+    // 日本語
+    // これは低コストな「下限見積もり」によるメモリ保護である。正確な（空白なし JSON の）長さ制限は、
+    // 文字列のエスケープも含めて finalize() で適用する。
+    // 【補足】ストリーミングで巨大な応答を無制限にメモリへ溜め込まないよう、追加のたびに推定長を加算し、
+    // 上限を超えた時点で overflow にして以後の蓄積を止める。
     this.estimatedLength += length;
     if (this.estimatedLength <= this.maxLength) return true;
     this.markOverflow();
     return false;
   }
 
+  // 【補足】本文の記録を断念し、蓄積済みパートを破棄してメモリを解放する（finishReason は保持する）。
   private markOverflow(): void {
     this.overflow = true;
     for (const candidate of this.candidates.values()) candidate.parts.clear();

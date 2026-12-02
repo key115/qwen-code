@@ -7,6 +7,11 @@
 import { AuthType } from '../../core/contentGenerator.js';
 import type { ProviderConfig, ModelSpec } from '../types.js';
 
+// 【補足】このファイルの役割: Alibaba Cloud ModelStudio の「Token Plan」（月次クレジット枠付きサブスクリプション、
+// 個人版・チーム版あり、専用エンドポイント）のプロバイダープリセット定義。
+// ../all-providers.ts の ALL_PROVIDERS に登録され、CLI の認証ダイアログ（uiGroup: 'alibaba'）に表示される。
+// 関連: ./alibaba-standard.ts（従量課金）、./alibaba-coding-plan.ts（Coding Plan）。
+
 // ---------------------------------------------------------------------------
 // Constants
 // ---------------------------------------------------------------------------
@@ -19,8 +24,13 @@ export const TOKEN_PLAN_CHINA_BASE_URL =
   'https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1';
 export const TOKEN_PLAN_GLOBAL_BASE_URL =
   'https://token-plan.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1';
+// 【補足】TOKEN_PLAN_BASE_URL は中国リージョンの別名。../index.ts から公開されており、
+// 【推測】リージョン選択が導入される前の単一 URL 定数との互換のために残されている。
 export const TOKEN_PLAN_BASE_URL = TOKEN_PLAN_CHINA_BASE_URL;
 
+// 【補足】Token Plan で利用できるモデルの静的一覧（supportsModelDiscovery: true のため、
+// `/models` から取得できればそちらが優先される。../model-discovery.ts 参照）。
+// 推論設定の読み方は ./alibaba-standard.ts と同じ（toggleOnly 系 / efforts 系、canDisable: false は思考必須）。
 const TOKEN_PLAN_MODELS: ModelSpec[] = [
   {
     id: 'qwen3.7-plus',
@@ -316,6 +326,9 @@ export const tokenPlanProvider: ProviderConfig = {
     baseUrl === TOKEN_PLAN_GLOBAL_BASE_URL
       ? 'ModelStudio Token Plan for Global/Intl'
       : 'ModelStudio Token Plan',
+  // 【補足】環境変数名が一致し、かつ「baseUrl がどちらかのリージョン」または「表示名が
+  // `[ModelStudio Token Plan]` で始まる」モデル設定を、このプロバイダー所有とみなす。
+  // 表示名による判定は、baseUrl がユーザーにより変更された既存エントリも再インストール時に置き換えられるようにするため【推測】。
   ownsModel: (model) =>
     model.envKey === TOKEN_PLAN_ENV_KEY &&
     ((typeof model.baseUrl === 'string' &&

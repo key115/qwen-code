@@ -9,6 +9,12 @@
 // qwen autofix-pr の親コマンド。
 // PR を監視し、専用の作業ツリーで修正する /autofix-pr スキルのために、結果が一意に決まる処理を提供する。
 
+// 【補足】このファイルの役割: `qwen autofix-pr <サブコマンド>` の親コマンド定義。
+// LLM エージェント（/autofix-pr スキル）が「判断」を担い、git/gh 操作のように毎回同じ結果になるべき手順は
+// これらのサブコマンド（prepare, snapshot, ci-log, push, fix-start/fix-end, cleanup など）に任せる設計。
+// packages/cli/src/config/config.ts で、引数に 'autofix-pr' が含まれるときだけ dynamic import され登録される。
+// 各サブコマンドは refusal.ts の withRefusals() で包まれ、「拒否（Refusal）」を整形されたエラーとして出力する。
+
 import type { Argv, CommandModule } from 'yargs';
 import { prepareCommand } from './autofix-pr/prepare.js';
 import { snapshotCommand } from './autofix-pr/snapshot.js';

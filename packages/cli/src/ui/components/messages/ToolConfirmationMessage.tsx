@@ -4,6 +4,19 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: ツール実行前のユーザー承認（パーミッション確認）ダイアログ。
+// core のツールスケジューラーが返す確認詳細（ToolCallConfirmationDetails）の type ごとに本文と選択肢を組み立てる:
+//   - 'edit'             : ファイル編集。差分（DiffRenderer）と警告。外部エディタでの修正も選べる
+//   - 'exec'             : シェルコマンド実行。コマンド本文と「このプロジェクト/このユーザーで常に許可」
+//   - 'plan'             : プランモード終了（exit_plan_mode）。プラン本文（Markdown）と、o キーでエディタ表示
+//   - 'info'             : Web 取得などの情報系。プロンプトと取得予定 URL
+//   - 'ask_user_question': AskUserQuestionDialog に丸ごと委譲
+//   - それ以外（'mcp'）  : MCP サーバーのツール実行
+// 選択結果は ToolConfirmationOutcome（ProceedOnce / ProceedAlways* / Cancel など）として
+// confirmationDetails.onConfirm に渡され、スケジューラーがツールを実行/拒否する。
+// compactMode はサブエージェント実行中の承認バナー（インライン表示）用の縮小レイアウト。
+// 主な呼び出し元: packages/cli/src/ui/components/messages/ToolGroupMessage.tsx、ToolMessage.tsx（compactMode）、
+// packages/cli/src/ui/components/background-view/BackgroundTasksDialog.tsx。
 import type React from 'react';
 import { useEffect, useMemo, useState } from 'react';
 import { promises as fs } from 'node:fs';
@@ -39,6 +52,8 @@ import { AskUserQuestionDialog } from './AskUserQuestionDialog.js';
 // Cap the body height of inline subagent approval banners so a
 // multi-line command can't dominate the screen. MaxSizedBox renders
 // a "... N more lines" footer past this cap.
+// 複数行のコマンドが画面を占領しないよう、インラインのサブエージェント承認バナーの本文の高さに上限を設ける。
+// この上限を超えると MaxSizedBox が「... N more lines」というフッターを表示する。
 const COMPACT_BODY_MAX_LINES = 5;
 
 export interface ToolConfirmationMessageProps {
@@ -60,6 +75,11 @@ export const ToolConfirmationMessage: React.FC<
   contentWidth,
   compactMode = false,
 }) => {
+  // 【補足】autoModeFallback: AUTO 承認モード（分類器 classifier が自動で許可判断するモード）で判断できず、
+  // 手動確認に回された理由。分類器が利用不能（classifier_unavailable / consecutive_unavailable）のときは、
+  // 「Default モードへ切り替えて今回だけ許可」という選択肢を追加で提示する（offersSwitchToDefault）。
+  // hidesAlwaysAllow: 「常に許可」系の選択肢を隠す指定。`'hideAlwaysAllow' in confirmationDetails` は
+  // プロパティの存在で型を絞り込む書き方（ユニオン型のうち、そのプロパティを持つ型だけに絞れる）。
   const { onConfirm } = confirmationDetails;
   const autoModeFallback = confirmationDetails.autoModeFallback;
   const offersSwitchToDefault =
@@ -75,6 +95,11 @@ export const ToolConfirmationMessage: React.FC<
   // quiet itself, or one Enter aimed at "Open Link" also approves the
   // pending tool call. Mirrors the main view's InputPrompt gate; the
   // teammate tab renders this same dialog (via HistoryItemDisplay).
+  // 右クリックのコンテキストメニューが開いている間は、そのメニューがキーボードを占有する。
+  // KeypressContext の配信は戻り値を捨てるブロードキャストなので、オーバーレイ側はダイアログ向けのキーを
+  // 消費できない — ダイアログ自身が黙る必要がある。そうしないと「Open Link」を狙った 1 回の Enter が、
+  // 保留中のツール呼び出しまで承認してしまう。メインビューの InputPrompt のゲートと同じ方式。
+  // チームメイトのタブも（HistoryItemDisplay 経由で）この同じダイアログを描画する。
   const { menu: contextMenu } = useContextMenu();
   const inputActive = isFocused && contextMenu === null;
 
@@ -92,6 +117,10 @@ export const ToolConfirmationMessage: React.FC<
   // memo and the guards that skip the probe when the option can't be offered
   // anyway (compact mode renders a fixed option list, non-edit confirmations
   // and `hideModify` never offer it).
+  // インストールされていないエディタに対して「外部エディタで修正」を提示しても起動に失敗するだけなので
+  // （#10745）、先に利用可能か調べる。`isEditorAvailable` は PATH 上のバイナリを探すためにシェルを呼び出すので、
+  // useMemo でメモ化し、どのみち選択肢を提示できない場合はその調査を省くガードを入れている
+  // （compact モードは固定の選択肢リストを描画し、edit 以外の確認や `hideModify` では提示しない）。
   const editorAvailable = useMemo(
     () =>
       !compactMode &&
@@ -105,6 +134,9 @@ export const ToolConfirmationMessage: React.FC<
   const [ideClient, setIdeClient] = useState<IdeClient | null>(null);
   const [isDiffingEnabled, setIsDiffingEnabled] = useState(false);
 
+  // 【補足】IDE 連携モード（VS Code 拡張など）のときだけ IDE クライアントを非同期に取得し、IDE 側の差分表示が
+  // 有効かを調べる。isMounted フラグは、非同期処理の完了前にアンマウントされた場合に setState しないためのもの
+  // （React でよく使うパターン。クリーンアップ関数で false にする）。
   useEffect(() => {
     let isMounted = true;
     if (config.getIdeMode()) {
@@ -132,6 +164,16 @@ export const ToolConfirmationMessage: React.FC<
     // call the trust gate refused, and an unhandled rejection trips the
     // process-level handler (llm.tsx), which shows a "file a bug report"
     // banner and opens the debug console over a correctly-refused action.
+    //
+    // 日本語
+    // IDE の差分を解決する前に onConfirm を呼び、CLI 側の結果（例: ProceedAlways）が先に処理されるようにする。
+    // そうしないと resolveDiffFromCli がスケジューラーの ideConfirmation の .then() ハンドラーを ProceedOnce で
+    // 起動してしまい、意図した CLI の結果と競合（レース）する。
+    //
+    // ここで reject（拒否）を握りつぶす: スケジューラーは信頼ゲート（trust gate）が拒否した呼び出しを終了処理した後に
+    // 例外を再送出する。未処理の reject はプロセスレベルのハンドラー（llm.tsx）を作動させ、正しく拒否された操作に対して
+    // 「バグ報告をしてください」バナーを表示し、デバッグコンソールを開いてしまうため。
+    // 【補足】`Promise.resolve(x)` で onConfirm の戻り値が Promise でなくても Promise として扱えるようにしている。
     void Promise.resolve(onConfirm(outcome)).catch(() => {});
 
     if (
@@ -149,6 +191,7 @@ export const ToolConfirmationMessage: React.FC<
     }
   };
 
+  // 【補足】信頼済みフォルダ（trusted folder）でなければ「常に許可」系の選択肢は出さない（権限の恒久的な付与を防ぐ）。
   const isTrustedFolder = config.isTrustedFolder();
 
   const launchEditor = useLaunchEditor();
@@ -159,6 +202,12 @@ export const ToolConfirmationMessage: React.FC<
   // yet the user is asked to approve it. `o` writes the FULL plan to a temp
   // file and opens it in the configured editor so the decision is informed;
   // the dialog stays open (nothing is confirmed) while the user reads.
+  // #7001: 長いプランは確認ダイアログの高さ予算を超えて切り詰められることがある（#6882 以降は
+  // 「... N more lines not shown ...」の表示付き）が、それでもユーザーは承認を求められる。`o` キーでプランの
+  // 全文を一時ファイルに書き出して設定済みのエディタで開き、十分な情報の上で判断できるようにする。
+  // ユーザーが読んでいる間もダイアログは開いたまま（何も確定しない）。
+  // 【補足】fs.mkdtemp で OS の一時ディレクトリに qwen-plan-XXXX を作り、その中の plan.md に書き出す。
+  // 失敗時はエラーメッセージを planViewError に保存し、ヒント行の代わりに表示する。
   const openFullPlanInEditor = () => {
     if (confirmationDetails.type !== 'plan') return;
     setPlanViewError(null);
@@ -173,6 +222,8 @@ export const ToolConfirmationMessage: React.FC<
     });
   };
 
+  // 【補足】ダイアログ全体のキー処理: Esc / Ctrl+C でキャンセル、プラン確認中の `o`（修飾キーなし）でエディタ表示。
+  // 選択肢の上下移動や決定は RadioButtonSelect 側が処理する。
   useKeypress(
     (key) => {
       if (!inputActive) return;
@@ -194,7 +245,7 @@ export const ToolConfirmationMessage: React.FC<
 
   const handleSelect = (item: ToolConfirmationOutcome) => handleConfirm(item);
 
-  let bodyContent: React.ReactNode | null = null; // Removed contextDisplay here
+  let bodyContent: React.ReactNode | null = null; // Removed contextDisplay here （ここにあった contextDisplay は削除済み）
   let question: string;
 
   const options: Array<RadioSelectItem<ToolConfirmationOutcome>> = new Array<
@@ -203,10 +254,18 @@ export const ToolConfirmationMessage: React.FC<
 
   // Body content is now the DiffRenderer, passing filename to it
   // The bordered box is removed from here and handled within DiffRenderer
+  // 本文は DiffRenderer になり、ファイル名を渡している。
+  // 枠付きのボックスはここから取り除かれ、DiffRenderer 内で扱われる。
+  // 【補足】この 2 行は edit タイプについての過去の経緯メモ。現在は type ごとに下の分岐で bodyContent を作る。
 
+  // 【補足】本文に使える高さ（行数）を計算する。全体の高さから、外側のパディング・質問行・選択肢の行数・
+  // AUTO モードの警告などの「周囲の要素」の高さを引く。選択肢の数に依存するため、options を積んだ後に呼ぶ必要がある。
+  // 内部で使う warningContentWidth は後方で const 宣言されているが、この関数が呼ばれるのは宣言後なので問題ない
+  // （関数宣言は巻き上げ（hoisting）されるが、const は宣言行より前に参照すると TDZ エラーになる点に注意）。
   function availableBodyContentHeight() {
     if (options.length === 0) {
       // This should not happen in practice as options are always added before this is called.
+      // この関数が呼ばれる前に必ず選択肢が追加されるので、実際にはここには来ないはず。
       throw new Error('Options not provided for confirmation message');
     }
 
@@ -218,6 +277,9 @@ export const ToolConfirmationMessage: React.FC<
     // surrounding the main body content. Compact mode drops outer padding
     // and inter-section margins, and renders a reduced option list rather
     // than the full options array.
+    // 本文の周囲にある UI 要素が消費する縦方向のスペース（行数）を計算する。
+    // compact モードでは外側のパディングとセクション間のマージンを省き、全選択肢の配列ではなく
+    // 縮小した選択肢リストを描画する。
     const PADDING_OUTER_Y = compactMode ? 0 : 2;
     const MARGIN_BODY_BOTTOM = compactMode ? 0 : 1;
     const HEIGHT_QUESTION = 1;
@@ -244,11 +306,14 @@ export const ToolConfirmationMessage: React.FC<
 
   // The warning box uses marginLeft={1} and paddingX={1}. Regular mode also
   // renders inside the outer box's padding={1}.
+  // 警告のボックスは marginLeft={1} と paddingX={1} を使う。通常モードでは、さらに外側のボックスの padding={1} の内側に描画される。
+  // 【補足】そのため本文幅 - 3（marginLeft 1 + paddingX 左右 2）- 通常モードなら外側パディング左右 2。
   const warningContentWidth = Math.max(
     contentWidth - 3 - (compactMode ? 0 : 2),
     1,
   );
 
+  // 【補足】警告一覧の描画行数（折り返し込み）+ 下マージン 1 行を見積もる。wrapAnsi を Ink の Text と同じ設定で使う。
   function warningsHeight(warnings: string[]): number {
     if (warnings.length === 0) return 0;
     const wrappedRows = warnings.reduce(
@@ -263,6 +328,8 @@ export const ToolConfirmationMessage: React.FC<
     return wrappedRows + 1;
   }
 
+  // 【補足】ここから確認タイプごとの分岐。各分岐で question（質問文）、options（選択肢）、bodyContent（本文）を決める。
+  // edit: 外部エディタで修正中（isModifying）なら「保存して閉じてください」とだけ表示して早期 return する。
   if (confirmationDetails.type === 'edit') {
     if (confirmationDetails.isModifying) {
       return (
@@ -313,6 +380,11 @@ export const ToolConfirmationMessage: React.FC<
       key: 'No, suggest changes (esc)',
     });
 
+    // 【補足】edit の本文の高さ配分:
+    //   1) 本文の高さ（compact なら最大 COMPACT_BODY_MAX_LINES 行）を求める
+    //   2) 警告 + 差分の最小高さ（MINIMUM_MAX_HEIGHT）が収まらない場合（constrainWarnings）は、警告側にも上限を設け、
+    //      警告は 1 行ずつ truncate（改行は ↵ に置換）、上限 1 行なら最後の警告だけを表示する
+    //   3) 残りを差分に割り当てる。差分の高さが最小値未満なら「... diff hidden ...」（1 行のとき）か非表示
     const warnings = confirmationDetails.warnings ?? [];
     let bodyHeight = availableBodyContentHeight();
     if (compactMode) {
@@ -404,6 +476,9 @@ export const ToolConfirmationMessage: React.FC<
       </Box>
     );
   } else if (confirmationDetails.type === 'exec') {
+    // 【補足】exec: シェルコマンドの実行確認。permissionRules があれば「git status を常に許可」のような
+    // 人が読めるルール名（buildHumanReadableRuleLabel）を選択肢の文言に入れる。
+    // ProceedAlwaysProject はプロジェクト設定、ProceedAlwaysUser はユーザー設定に許可ルールを保存する。
     const executionProps =
       confirmationDetails as ToolExecuteConfirmationDetails;
 
@@ -454,13 +529,22 @@ export const ToolConfirmationMessage: React.FC<
     // Each warning may wrap across multiple visual rows on a narrow
     // terminal. Account for the warning container's effective content width
     // and use the same wrapping semantics as Ink's Text renderer.
+    //
+    // 日本語
+    // 警告は、MaxSizedBox で高さを制限したコマンド本文の *下* に、marginTop={1} の兄弟 Box として描画される。
+    // 警告は MaxSizedBox の上限の外側にあるので、その占有分を事前に確保しておく必要がある。そうしないと、
+    // 小さいターミナルでは exec ブロック全体が availableTerminalHeight / COMPACT_BODY_MAX_LINES を超え、
+    // 選択肢の一覧が画面外に押し出されてしまう。
+    //
+    // 狭いターミナルでは、各警告が複数の表示行に折り返されることがある。警告コンテナの実効的な本文幅を考慮し、
+    // Ink の Text レンダラーと同じ折り返しの規則を使う。
     const warnings = executionProps.warnings ?? [];
     const warningsCount = warnings.length;
     const reservedWarningsHeight = warningsHeight(warnings);
 
     let bodyContentHeight = availableBodyContentHeight();
     if (bodyContentHeight !== undefined) {
-      bodyContentHeight -= 2; // Account for padding;
+      bodyContentHeight -= 2; // Account for padding; （パディングの分を差し引く）
     }
     if (compactMode) {
       bodyContentHeight = Math.min(
@@ -471,6 +555,8 @@ export const ToolConfirmationMessage: React.FC<
     // Subtract the warnings footprint last so it applies in both the
     // normal-height and compact-cap paths. Floor at 1 so a long warning
     // list never zeroes out the command body.
+    // 警告の占有分は最後に差し引き、通常の高さと compact の上限の両方の経路に適用されるようにする。
+    // 最小値を 1 にして、警告が長くてもコマンド本文が 0 行にならないようにする。
     if (bodyContentHeight !== undefined && reservedWarningsHeight > 0) {
       bodyContentHeight = Math.max(
         bodyContentHeight - reservedWarningsHeight,
@@ -502,6 +588,11 @@ export const ToolConfirmationMessage: React.FC<
       </Box>
     );
   } else if (confirmationDetails.type === 'plan') {
+    // 【補足】plan: プランモードを抜けるときの確認。選択肢は
+    //   「以前のモード（prePlanMode）に戻す」/「編集を自動承認（AUTO_EDIT）」（信頼済みフォルダのみ）/
+    //   「編集を手動承認」/「キャンセルしてプランを続ける」。
+    // ここでは型アサーション（as）不要: 上の if で type === 'plan' と判定した時点で、TypeScript が
+    // ユニオン型を ToolPlanConfirmationDetails に絞り込んでいる（判別可能なユニオン discriminated union）。
     const planProps = confirmationDetails;
 
     question = planProps.title;
@@ -516,6 +607,9 @@ export const ToolConfirmationMessage: React.FC<
     // untrusted folder the trust gate refuses it, so exit_plan_mode would only
     // ever answer "Failed to exit plan mode". The two remaining exits
     // (proceed once / restore previous) both stay available untrusted.
+    // 「編集を自動承認」は特権の昇格（AUTO_EDIT）である: 信頼されていないフォルダでは信頼ゲートがこれを拒否するので、
+    // exit_plan_mode は「Failed to exit plan mode」としか応答できなくなる。残りの 2 つの出口
+    // （今回だけ続行 / 以前のモードに戻す）は、信頼されていなくてもどちらも利用できる。
     if (isTrustedFolder) {
       options.push({
         key: 'proceed-always',
@@ -535,6 +629,7 @@ export const ToolConfirmationMessage: React.FC<
     });
 
     // Reserve one row for the "o open full plan" hint below the plan body.
+    // プラン本文の下にある「o open full plan」のヒント用に 1 行を確保する。
     const rawPlanHeight = compactMode
       ? Math.min(
           availableBodyContentHeight() ?? COMPACT_BODY_MAX_LINES,
@@ -556,10 +651,16 @@ export const ToolConfirmationMessage: React.FC<
           // (including the option buttons below). Opt into the same pre-slice
           // the streaming path uses so the body respects the viewport budget.
           // See #6867.
+          // 実行中（ペンディング）のアイテムは MainContent の maxHeight + overflow="hidden" のラッパー内に描画され、
+          // Ink は下側を切り落とす。高さを考慮した事前の切り出しが無いと、長いプランは末尾（下の選択肢ボタンを含む）を
+          // 黙って失う。ストリーミング経路と同じ事前の切り出しを有効にし、本文がビューポートの予算を守るようにする。
+          // #6867 を参照。
           enforceHeightBudget
         />
         {/* The plan can be height-truncated above, and the user is about to
-            approve it — always offer a way to read the WHOLE thing. See #7001. */}
+            approve it — always offer a way to read the WHOLE thing. See #7001.
+            プランは上で高さにより切り詰められている可能性があり、しかもユーザーはそれを承認しようとしている —
+            だから常に全文を読む手段を提示する。#7001 を参照。 */}
         {planViewError ? (
           <Text color={theme.status.error} wrap="truncate">
             {planViewError}
@@ -572,6 +673,8 @@ export const ToolConfirmationMessage: React.FC<
       </Box>
     );
   } else if (confirmationDetails.type === 'info') {
+    // 【補足】info: Web 取得（web_fetch など）の確認。URL がプロンプトと同一の 1 件だけなら重複表示しない（displayUrls）。
+    // renderPromptAsPlainText のときは Markdown 解釈せず、行ごとにそのまま表示する。
     const infoProps = confirmationDetails;
     const displayUrls =
       infoProps.urls &&
@@ -650,6 +753,7 @@ export const ToolConfirmationMessage: React.FC<
     );
   } else if (confirmationDetails.type === 'ask_user_question') {
     // Use dedicated dialog for ask_user_question type
+    // ask_user_question タイプには専用のダイアログを使う
     return (
       <AskUserQuestionDialog
         confirmationDetails={confirmationDetails}
@@ -660,6 +764,8 @@ export const ToolConfirmationMessage: React.FC<
     );
   } else {
     // mcp tool confirmation
+    // MCP ツールの確認
+    // 【補足】MCP（Model Context Protocol）サーバーが提供するツールの実行確認。サーバー名とツール名を表示する。
     const mcpProps = confirmationDetails as ToolMcpConfirmationDetails;
 
     bodyContent = (
@@ -715,6 +821,8 @@ export const ToolConfirmationMessage: React.FC<
     });
   }
 
+  // 【補足】分類器が利用不能な場合、「Default モードに切り替えて今回だけ許可（推奨）」を Cancel の直前に差し込む。
+  // splice(index, 0, item) は配列の index 位置に要素を挿入する（Java の List.add(index, item) 相当）。
   if (offersSwitchToDefault) {
     const cancelIndex = options.findIndex(
       (option) => option.value === ToolConfirmationOutcome.Cancel,
@@ -731,6 +839,7 @@ export const ToolConfirmationMessage: React.FC<
     );
   }
 
+  // 【補足】AUTO モードからのフォールバックなら、その理由（⚠ メッセージ）を本文の先頭に付け足す。
   if (autoModeFallback) {
     bodyContent = (
       <Box flexDirection="column">
@@ -748,6 +857,10 @@ export const ToolConfirmationMessage: React.FC<
   // restate what the body already shows (the full command, or the labeled
   // server + tool). Use the generic prompt so the question line acts as a
   // body→options transition without duplicating information.
+  // exec/mcp の確認では、タイプ固有の質問文は本文に既に表示されている内容（コマンド全体、またはラベル付きの
+  // サーバー + ツール）を繰り返すことになる。汎用の問いかけを使い、情報を重複させずに質問行が
+  // 本文→選択肢へのつなぎの役割を果たすようにする。
+  // 【補足】これは compact モードのときだけ適用される。
   const renderedQuestion =
     compactMode &&
     (confirmationDetails.type === 'exec' || confirmationDetails.type === 'mcp')
@@ -758,6 +871,10 @@ export const ToolConfirmationMessage: React.FC<
   // project/user-scope "Always allow" variants would clutter the inline
   // subagent banner) but still shows the per-type body and question so the
   // parent knows what is being approved.
+  // compact モードでは選択肢を固定の 3 つに減らす（プロジェクト/ユーザー単位の「常に許可」の各種は、
+  // インラインのサブエージェントのバナーを散らかしてしまうため）。ただし、何を承認するのかが親に分かるよう、
+  // タイプごとの本文と質問は引き続き表示する。
+  // 【補足】分類器が利用不能なら Default モード切替の選択肢が加わり、最大 4 つになる。
   const renderedOptions: Array<RadioSelectItem<ToolConfirmationOutcome>> =
     compactMode
       ? [
@@ -796,6 +913,8 @@ export const ToolConfirmationMessage: React.FC<
 
   // Compact mode strips outer padding, inter-section margins, and explicit
   // width — the parent (SubagentExecutionRenderer) already provides those.
+  // compact モードでは外側のパディング、セクション間のマージン、明示的な幅を取り除く —
+  // 親（SubagentExecutionRenderer）が既にそれらを提供しているため。
   const outerPadding = compactMode ? 0 : 1;
   const sectionMargin = compactMode ? 0 : 1;
   const outerWidth = compactMode ? undefined : contentWidth;

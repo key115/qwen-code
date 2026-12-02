@@ -7,6 +7,11 @@
 import { AuthType } from '../../core/contentGenerator.js';
 import type { ProviderConfig } from '../types.js';
 
+// 【補足】このファイルの役割: DeepSeek（OpenAI 互換 API）のプロバイダープリセット定義。
+// ユーザーが API キーを入力するだけで、baseUrl・環境変数名・モデル一覧が自動設定される。
+// 【補足】このファイルは ../all-providers.ts の ALL_PROVIDERS に登録され、CLI の認証ダイアログ（AuthDialog）と
+// プロバイダー設定ウィザード（packages/cli/src/ui/auth/）から参照される。各フィールドの意味は ../types.ts の ProviderConfig を参照。
+// `: ProviderConfig` の型注釈により、オブジェクトリテラルのフィールドがコンパイル時に検証される。
 export const deepseekProvider: ProviderConfig = {
   id: 'deepseek',
   label: 'DeepSeek API Key',
@@ -14,6 +19,10 @@ export const deepseekProvider: ProviderConfig = {
   protocol: AuthType.USE_OPENAI,
   baseUrl: 'https://api.deepseek.com',
   envKey: 'DEEPSEEK_API_KEY',
+  // 【補足】reasoning は推論（thinking）機能の宣言。profile 'deepseek-openai' は
+  // packages/core/src/core/deepseek-reasoning.ts の DeepSeek 用リクエスト変換を選ぶ識別子。
+  // efforts は選択可能な推論強度、defaultEffort は既定値、disableField は推論を無効化する際に
+  // 送る API フィールド名（ここでは `thinking`）を表す。
   models: [
     {
       id: 'deepseek-v4-pro',

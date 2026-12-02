@@ -6,6 +6,11 @@
 
 import { DEFAULT_QWEN_CUSTOM_IGNORE_FILE_NAMES } from './qwenIgnoreParser.js';
 
+// 【補足】このファイルの役割: ファイル探索・読み込み時に、どの ignore ルール
+// （.gitignore / .qwenignore / 追加のカスタム ignore ファイル）を適用するかの設定型と既定値を定義する。
+// ファイル探索サービス（FileDiscoveryService）やツール（glob, read-many-files など）の
+// フィルタリング設定として使われる【推測】。
+// スプレッド構文 `[...X]` で配列をコピーしているのは、既定値の配列を共有して誤って変更しないため。
 export interface FileFilteringOptions {
   respectGitIgnore: boolean;
   respectQwenIgnore: boolean;
@@ -13,6 +18,9 @@ export interface FileFilteringOptions {
 }
 
 // For memory files
+// メモリファイル（QWEN.md などのコンテキストファイル）用
+// 【補足】メモリファイルは .gitignore で除外されていても読み込みたいので respectGitIgnore を false にしている。
+// .qwenignore とカスタム ignore ファイルは尊重する。packages/core/src/config/config.ts で使われる。
 export const DEFAULT_MEMORY_FILE_FILTERING_OPTIONS: FileFilteringOptions = {
   respectGitIgnore: false,
   respectQwenIgnore: true,
@@ -20,6 +28,7 @@ export const DEFAULT_MEMORY_FILE_FILTERING_OPTIONS: FileFilteringOptions = {
 };
 
 // For all other files
+// それ以外のすべてのファイル用（.gitignore も .qwenignore も尊重する）
 export const DEFAULT_FILE_FILTERING_OPTIONS: FileFilteringOptions = {
   respectGitIgnore: true,
   respectQwenIgnore: true,

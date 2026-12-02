@@ -17,7 +17,28 @@
  * and heartbeat and event responses bring as well; the result carries the
  * program's native session id so the next turn resumes it. A run the person
  * stops on the coordinator is aborted here and posts no result.
+ *
+ * 日本語
+ * Agent Host プロトコル（v2）の Host 側実装。
+ *
+ * このデーモンはランタイムとしてコーディネーターのワークスペースに参加する: 1 回だけ登録（enroll）し
+ * （認証情報は `~/.qwen/agent-hosts/` 配下に 0600 で保存）、5 秒ごとにプログラムのプローブ結果と保持中の
+ * リース（lease）を添えてハートビートを送り、セッションのターンをロングポーリング（long-poll）で受け取り、
+ * コーディネーターがローカルで使うのと同じアダプターで最大 {@link MAX_CONCURRENT_HOST_TURNS} 件を同時実行する。
+ * アダプターのイベントは順序付きのバッチで送り返す。権限リクエストは人の判定を待ち、その判定は
+ * 判定用ロングポーリング（ターンが待っている間だけ開く）で即座に届くほか、ハートビートやイベント送信の応答にも
+ * 含まれて届く。結果にはプログラム固有のネイティブセッション ID が含まれ、次のターンはそれを再開（resume）する。
+ * コーディネーター上で人が停止した実行（run）は、ここで中断され結果を送らない。
  */
+
+// 【補足】このファイルの役割（全体像）:
+// - 認証情報・登録用シークレットの永続化（ロック付きアトミック書き込み）と、登録（enroll）/ 再参加 / 置き換え（Replace）
+// - startAgentHostConnection(): 接続を開始し、ハートビート・ターン取得・判定ポーリングの各ループを回す
+// - 割り当てられたターンを session-agents のアダプター（qwen / claude / codex）で実行し、イベントと結果をコーディネーターへ送信
+// 主な呼び出し元: packages/cli/src/commands/serve.ts（`qwen serve --join` の起動時）、
+// packages/cli/src/serve/routes/agent-host-connection.ts（`POST …/hosts/connect`）、
+// packages/cli/src/serve/agent-host-connections.ts（起動時の再接続ループ）。
+// コーディネーター側の対応するルートは packages/cli/src/serve/routes/agent-hosts.ts。
 
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import * as fs from 'node:fs/promises';
@@ -75,21 +96,22 @@ import {
   type HostDecision,
 } from './agent-host-decisions.js';
 
+// 【補足】タイミングとサイズの上限定数群。HEARTBEAT_MS はハートビート間隔、RETRY_MS は通信失敗時の再試行間隔。
 const HEARTBEAT_MS = 5_000;
 const RETRY_MS = 2_000;
-/** Adapter events are batched this long before they are posted. */
+/** Adapter events are batched this long before they are posted. （アダプターのイベントは送信前にこの時間だけ溜めてバッチ化する） */
 const EVENT_FLUSH_MS = 250;
-/** How long one decisions long-poll stays open (the coordinator's maximum). */
+/** How long one decisions long-poll stays open (the coordinator's maximum). （判定用ロングポーリング 1 回が開いている時間＝コーディネーター側の上限） */
 const DECISIONS_WAIT_MS = 25_000;
-/** Bounds the coordinator's validation of a decisions poll accepts. */
+/** Bounds the coordinator's validation of a decisions poll accepts. （判定ポーリングに対してコーディネーターの検証が受け付ける上限） */
 const MAX_AWAITED = 16;
 const MAX_SEEN_PER_AWAITED = 8;
-/** With no renewal for a lease term the run is gone on the coordinator. */
+/** With no renewal for a lease term the run is gone on the coordinator. （リース期間内に更新が無ければ、その run はコーディネーター上で消えている） */
 const TURN_LEASE_MS = HOST_TURN_LEASE_MS;
-/** Turns this Host runs at once. */
+/** Turns this Host runs at once. （この Host が同時に実行するターン数） */
 export const MAX_CONCURRENT_HOST_TURNS = 4;
 const MAX_BATCH_EVENTS = 500;
-/** UTF-8 bytes of text per batch; the coordinator parses at most 2 MB. */
+/** UTF-8 bytes of text per batch; the coordinator parses at most 2 MB. （1 バッチあたりのテキストの UTF-8 バイト数。コーディネーターは最大 2 MB まで解析する） */
 const MAX_BATCH_BYTES = 1_000_000;
 const MAX_RESULT_OUTPUT = 262_144;
 const MAX_RESULT_ERROR = 4_096;
@@ -104,9 +126,17 @@ interface AgentHostCredential {
    * {@link enrollmentTokenHash} of the token this credential enrolled with,
    * or last spent re-joining: run again, that command goes on with it.
    * Absent from what older versions wrote.
+   *
+   * 日本語
+   * この認証情報が登録に使ったトークン、または最後に再参加で消費したトークンの {@link enrollmentTokenHash}。
+   * 同じコマンドを再実行すれば、この認証情報でそのまま続行される。古いバージョンが書いたものには無い。
    */
   enrollmentTokenHash?: string;
 }
+
+// 【補足】接続開始時のオプション。bridge は Host 側でターンを実行するための ACP ブリッジ、
+// enrollmentToken は初回登録・再参加時の 1 回限りトークン、generationGuard はワークスペースのランタイムが
+// 置き換わった（世代が閉じた）ことを検知して接続を止めるためのガード。
 
 export interface AgentHostConnectionOptions {
   bridge: AcpSessionBridge;
@@ -119,6 +149,9 @@ export interface AgentHostConnectionOptions {
   generationGuard?: WorkspaceGenerationGuard;
 }
 
+// 【補足】コーディネーター URL を検証・正規化する。http/https 以外やユーザー情報・クエリ・フラグメント付きは拒否し、
+// ループバック以外への平文 http は allowHttp（--agent-host-allow-http）が無ければ拒否する（認証情報の盗聴対策）。
+// 末尾の `/` は除去する。
 export function normalizeServerUrl(value: string, allowHttp = false): string {
   const url = new URL(value);
   if (
@@ -138,6 +171,8 @@ export function normalizeServerUrl(value: string, allowHttp = false): string {
   return url.toString().replace(/\/$/, '');
 }
 
+// 【補足】（サーバー URL, ワークスペース ID, ローカルのワークスペースパス）の SHA-256 をファイル名にする。
+// 接続ごとに別ファイルになり、パスに URL などの任意文字列が直接入らない。
 function credentialPath(
   serverUrl: string,
   workspaceId: string,
@@ -175,6 +210,14 @@ async function readCredential(
 /**
  * `onlyOverSaved`: write only over a credential still saved, not one
  * removed meanwhile (revoked, say).
+ *
+ * 日本語
+ * `onlyOverSaved`: まだ保存されている認証情報の上にだけ書き込み、その間に削除された（例えば失効した）
+ * ものの上には書かない。
+ *
+ * 【補足】楽観的な整合性チェック: 現在のファイル内容が `expected`（呼び出し側が最後に見た値）とも
+ * 新しい `credential` とも一致しなければ、他の処理が先に書き換えたとみなしてエラーにする。
+ * 書き込みは一時ファイル（`wx`・0600）→ rename のアトミック方式で、各段階でロック保持を確認する。
  */
 async function writeCredential(
   filePath: string,
@@ -229,16 +272,20 @@ async function writeCredential(
  * A secret this Host saved before it enrolled, and the tokens (as hashes)
  * it was sent with, which tell an enrollment a command ran from another
  * command's.
+ *
+ * 日本語
+ * この Host が登録前に保存したシークレットと、それと一緒に送ったトークン（のハッシュ）。
+ * トークンのハッシュによって、ある登録がどのコマンド実行から来たものかを区別できる。
  */
 interface EnrollmentSecret {
   secret: string;
   tokenHashes: string[];
 }
 
-/** How many of the tokens a saved secret was sent with it keeps. */
+/** How many of the tokens a saved secret was sent with it keeps. （保存済みシークレットが、一緒に送ったトークンを何個まで覚えておくか） */
 const MAX_ENROLLMENT_TOKENS = 8;
 
-/** How a saved enrollment secret names its token. */
+/** How a saved enrollment secret names its token. （保存済み登録シークレットがトークンを識別する方法＝トークンの SHA-256。平文トークンはディスクに残さない） */
 function enrollmentTokenHash(token: string): string {
   return createHash('sha256').update(token).digest('hex');
 }
@@ -255,6 +302,18 @@ function enrollmentTokenHash(token: string): string {
  * command finds it. `replacing`: the saved one is of no use (a Replace found
  * it enrolled), so a new one replaces it, unless another enrollment of this
  * connection already did.
+ *
+ * 日本語
+ * この Host が登録に使うシークレット。登録する「前に」保存しておく: コーディネーターはそのハッシュしか
+ * 保持せず、同じ処理でトークンを消費してしまうので、応答を受け取ってから初めてディスクに書くシークレットは、
+ * 応答が届かなかった場合（タイムアウト、接続断、このデーモンの停止、保存失敗）に失われる。再試行では保存済みの
+ * シークレットを再送し、コーディネーターはそれを「成立済みの登録」として応答する。`enrolled` が既に保持している
+ * シークレットは完了済みの登録のものなので、新しいシークレットを作る。返すシークレットは `tokenHash` と一緒に
+ * 送ったものとして記録されるので、このコマンドを再実行すれば見つかる。`replacing`: 保存済みのものは役に立たない
+ * （Replace が既に登録済みであることを見つけた）ので、この接続の別の登録が既に置き換えていない限り、
+ * 新しいもので置き換える。
+ *
+ * 【補足】要するに「冪等な登録」のための仕組み。応答が失われても、同じシークレットで再送すれば二重登録にならない。
  */
 async function enrollmentSecret(
   filePath: string,
@@ -294,6 +353,11 @@ async function enrollmentSecret(
  * refused outright with after it replaced `earlier`: that Replace did
  * nothing, and the retry that finishes the earlier enrollment needs it. Only
  * while the file still holds `refused`, under one lock.
+ *
+ * 日本語
+ * `refused`（`earlier` を置き換えた後に Replace が即座に拒否されたシークレット）の代わりに `earlier` を元に戻す:
+ * その Replace は何もしておらず、以前の登録を完了させる再試行には `earlier` が必要になるため。
+ * ファイルがまだ `refused` を保持している場合に限り、1 つのロックの下で行う。
  */
 async function swapBackEnrollmentSecret(
   filePath: string,
@@ -310,7 +374,8 @@ async function swapBackEnrollmentSecret(
   );
 }
 
-/** Runs `run` under the saved secret's lock, with a way to save one. */
+/** Runs `run` under the saved secret's lock, with a way to save one. （保存済みシークレットのロックを取った状態で `run` を実行し、シークレットを保存する手段 `save` を渡す） */
+// 【補足】`<T>` はジェネリクス（Java と同様）。run の戻り値の型がそのまま withEnrollmentSecret の戻り値になる。
 async function withEnrollmentSecret<T>(
   filePath: string,
   run: (save: (saved: EnrollmentSecret) => Promise<void>) => Promise<T>,
@@ -345,6 +410,10 @@ async function withEnrollmentSecret<T>(
  * Undefined when none is saved. One that cannot be read, or is not one this
  * version wrote, stops the enrollment rather than being replaced: an
  * enrollment may hold it.
+ *
+ * 日本語
+ * 保存されていなければ undefined。読めないもの、またはこのバージョンが書いた形式でないものは、置き換えずに
+ * 登録自体を止める: 進行中の登録がそれを保持しているかもしれないため。
  */
 async function readEnrollmentSecret(
   filePath: string,
@@ -391,7 +460,7 @@ async function readEnrollmentSecret(
 
 const MALFORMED_ENROLLMENT_SECRET = 'EMALFORMEDSECRET';
 
-/** The enroll route's answer to an enrollment the coordinator turned down. */
+/** The enroll route's answer to an enrollment the coordinator turned down. （コーディネーターが登録を拒否したときの enroll ルートの応答か＝401 かつ拒否を示すメッセージ/フラグ） */
 function isEnrollmentRefusal(error: unknown): boolean {
   return (
     (error as { status?: number }).status === 401 &&
@@ -408,6 +477,13 @@ function isEnrollmentRefusal(error: unknown): boolean {
  * `revoked`: `secret` was revoked, so a file that cannot be read (or is not
  * one) goes too, as it may hold it, and a failure is thrown: the caller
  * keeps the credential, so the next attempt drops both.
+ *
+ * 日本語
+ * 保存済みの登録シークレット `secret` を削除する。その間にこの接続の別の登録が保存したものは消さない。
+ * 失敗はログに残すだけ: 保存済みの認証情報が保持するシークレットが再び登録に使われることはないため。
+ *
+ * `revoked`: `secret` が失効しているので、読めない（または形式が違う）ファイルも、それを保持している可能性が
+ * あるため削除し、失敗は例外として投げる: 呼び出し側は認証情報を残すので、次の試行で両方が削除される。
  */
 async function clearEnrollmentSecret(
   filePath: string,
@@ -445,6 +521,9 @@ async function clearEnrollmentSecret(
   }
 }
 
+// 【補足】認証情報ファイル用のロック（proper-lockfile）。短い間隔で最大 10 回再試行する。
+// onCompromised を指定しないとロック喪失時にタイマー内で例外が投げられデーモンが落ちるため、記録だけ行い、
+// assertHeld() で書き込み前に喪失を検出する。agent-host-connections.ts の lockConnections と同様の考え方。
 async function lockCredential(filePath: string) {
   let compromised: Error | undefined;
   const release = await lockfile.lock(filePath, {
@@ -465,6 +544,8 @@ async function lockCredential(filePath: string) {
   };
 }
 
+// 【補足】失効した認証情報ファイルを削除する。ただしファイルの中身が `expected` と同じ（hostId と secret が一致）
+// 場合だけ。その間に再登録で新しい認証情報に置き換わっていれば消さない。
 async function removeRevokedCredential(
   filePath: string,
   expected: AgentHostCredential,
@@ -485,6 +566,10 @@ async function removeRevokedCredential(
   }
 }
 
+// 【補足】コーディネーターへの JSON リクエストの共通処理。10 秒タイムアウト、リダイレクト禁止（認証ヘッダーを
+// 別ホストへ送らないため）。失敗時は Error に status や enrollmentRefused / cancelled フラグを
+// Object.assign で付け足して投げ、呼び出し側が isRevocation / isCancellation 等で判定できるようにする。
+// `...init` が後ろにあるので、呼び出し側が signal を渡せばデフォルトのタイムアウトは上書きされる。
 async function requestJson<T>(url: string, init: RequestInit): Promise<T> {
   const response = await fetch(url, {
     signal: AbortSignal.timeout(10_000),
@@ -515,7 +600,7 @@ async function requestJson<T>(url: string, init: RequestInit): Promise<T> {
   return result;
 }
 
-/** The coordinator's 409 for a run the person stopped. */
+/** The coordinator's 409 for a run the person stopped. （人が停止した run に対してコーディネーターが返す 409 か） */
 export function isCancellation(error: unknown): boolean {
   return (
     (error as { status?: number } | null | undefined)?.status === 409 &&
@@ -523,7 +608,7 @@ export function isCancellation(error: unknown): boolean {
   );
 }
 
-/** A 4xx the same request will get again; 408 and 429 are worth a retry. */
+/** A 4xx the same request will get again; 408 and 429 are worth a retry. （同じリクエストを送っても再び返される 4xx か。408 と 429 は再試行する価値があるので除外） */
 function isPermanentRejection(error: unknown): boolean {
   const status = (error as { status?: number }).status;
   return (
@@ -543,6 +628,13 @@ function isPermanentRejection(error: unknown): boolean {
  * treating them as revocation deletes the credential and strands the Host
  * until an operator re-joins it by hand. The route answers with the same
  * exported constant, so the two halves cannot drift apart silently.
+ *
+ * 日本語
+ * agent-host ルート自身による認証情報の拒否の場合だけ true。単なる 401 は、ランタイムの起動途中や、
+ * コラボレーション機能がオフでルートがマウントされていない間に、コーディネーターの Bearer ゲートから
+ * 返されることもある — どちらもこの Host の認証情報については何も示しておらず、それを失効と扱うと
+ * 認証情報を削除してしまい、運用者が手作業で再参加させるまで Host が取り残される。ルートは同じ
+ * エクスポート定数で応答するので、両側が気付かないうちに食い違うことはない。
  */
 export function isRevocation(error: unknown): boolean {
   return (
@@ -552,7 +644,7 @@ export function isRevocation(error: unknown): boolean {
   );
 }
 
-/** Where the credential for this (coordinator, workspace, cwd) lives. */
+/** Where the credential for this (coordinator, workspace, cwd) lives. （この（コーディネーター, ワークスペース, cwd）の認証情報の置き場所） */
 function credentialFiles(
   serverUrl: string,
   workspaceId: string,
@@ -561,11 +653,14 @@ function credentialFiles(
   const legacy = credentialPath(serverUrl, workspaceId, workspaceCwd);
   // Old clients delete their legacy file on revocation without checking its
   // identity. Keep updated credentials outside that deletion path.
+  // 古いクライアントは失効時に、中身を確認せずに旧形式（legacy）のファイルを削除する。更新後の認証情報は
+  // その削除対象から外れた場所（`.v2.json`）に置く。
   return {
     legacy,
     current: legacy.replace(/\.json$/, '.v2.json'),
     // Its own file: an older client reading the credential would refuse a
     // record without a Host id.
+    // 専用のファイルにする: 古いクライアントが認証情報として読むと、Host ID の無いレコードを拒否してしまうため。
     enrollment: legacy.replace(/\.json$/, '.enrolling.json'),
   };
 }
@@ -574,6 +669,12 @@ function credentialFiles(
  * True when a saved credential would let this connection resume, false when
  * none exists, and undefined when one could not be read (malformed, EACCES,
  * I/O): that is not evidence of revocation, so callers must not prune on it.
+ *
+ * 日本語
+ * 保存済みの認証情報でこの接続を再開できるなら true、存在しなければ false、読めなかった（形式不正、EACCES、
+ * I/O エラー）なら undefined: 読めないことは失効の証拠ではないので、呼び出し側はそれを理由にレコードを
+ * 削除してはならない。
+ * 【補足】呼び出し元: agent-host-connections.ts の restoreAgentHostConnections()（再接続ループ）。
  */
 export async function hasAgentHostCredential(target: {
   serverUrl: string;
@@ -590,6 +691,7 @@ export async function hasAgentHostCredential(target: {
     );
   } catch {
     // A target that does not normalize can never resume.
+    // 正規化できない接続先は決して再開できない。
     return false;
   }
   try {
@@ -606,6 +708,8 @@ function hostUrl(credential: AgentHostCredential, suffix: string): string {
   return `${credential.serverUrl}/agent-hosts/${encodeURIComponent(credential.workspaceId)}/${encodeURIComponent(credential.hostId)}/${suffix}`;
 }
 
+// 【補足】Host 用 API の認証ヘッダー。`Authorization: AgentHost <secret>` という独自スキームを使う
+// （デーモン利用者向けの Bearer トークンとは別系統の認証）。
 function hostHeaders(credential: AgentHostCredential): Record<string, string> {
   return {
     authorization: `AgentHost ${credential.secret}`,
@@ -613,6 +717,9 @@ function hostHeaders(credential: AgentHostCredential): Record<string, string> {
   };
 }
 
+// 【補足】ターン取得のロングポーリング。コーディネーターは最大 waitMs までリクエストを保留し、割り当てるターンが
+// あれば返し、なければ 204 を返す。AbortSignal.any で「接続停止シグナル」と「待ち時間 + 10 秒のタイムアウト」の
+// どちらかが発火すれば fetch を中断する。
 async function pickup(
   credential: AgentHostCredential,
   waitMs = 25_000,
@@ -643,7 +750,9 @@ async function pickup(
   return result.assignment;
 }
 
-/** One decisions long-poll; resolves with the decisions it brought. */
+/** One decisions long-poll; resolves with the decisions it brought. （判定のロングポーリング 1 回分。届いた判定の配列で resolve する） */
+// 【補足】awaiting（待っている権限リクエストと使用済みキー）を送ることで、コーディネーターは未使用の判定が
+// 出るまで応答を保留できる（agent-host-decisions.ts の decisionsForAwaited 参照）。
 async function pollDecisions(
   credential: AgentHostCredential,
   awaiting: HostAwaitedPermission[],
@@ -664,50 +773,64 @@ async function pollDecisions(
   return Array.isArray(response.decisions) ? response.decisions : [];
 }
 
-/** The `session_send` MCP server command for a run, or undefined. */
+/** The `session_send` MCP server command for a run, or undefined. （run 用の `session_send` MCP サーバーのコマンド。リレーが無ければ undefined） */
 export function sessionSendServerFor(
   relay: Pick<AgentHostRelayRun, 'url' | 'token'> | undefined,
 ): AgentAdapterTurnInput['sessionSendServer'] {
   return relay ? buildSessionSendServer(relay.url, relay.token) : undefined;
 }
 
+// 【補足】権限リクエスト 1 件に対する待機者。Promise の resolve/reject を保持し、判定が届いたら resolve(optionId) する。
 interface PermissionWaiter {
   resolve(optionId: string): void;
   reject(error: Error): void;
 }
 
-/** One assignment this Host is executing. */
+/** One assignment this Host is executing. （この Host が実行中の割り当て 1 件分の状態） */
 interface HostTurn {
   assignment: HostTurnAssignment;
+  // 【補足】ターン中断用。人の停止・リース喪失・接続停止のいずれでも abort される。
   controller: AbortController;
   /**
    * The coordinator refused this lease, or the person stopped the run there;
    * nothing more is sent for it.
+   *
+   * 日本語
+   * コーディネーターがこのリースを拒否した、または人がそちらで run を停止した。以後この run については何も送らない。
    */
   lost: boolean;
   relay?: AgentHostRelayRun;
+  // 【補足】最後にリースが更新された時刻。TURN_LEASE_MS を超えて更新されなければ run は失われたとみなす。
   renewedAt: number;
+  // 【補足】イベントバッチの連番。コーディネーターはこれで重複送信や順序を判定する。
   sequence: number;
   pending: AgentAdapterEvent[];
-  /** Sent but unacknowledged; retried with the same sequence. */
+  /** Sent but unacknowledged; retried with the same sequence. （送信済みだが未確認のバッチ。同じ連番で再送する） */
   inflight?: Pick<HostTurnEventBatch, 'sequence' | 'events'>;
+  // 【補足】送信処理を直列化する Promise チェーン（前の送信が終わってから次を送る）。
   sendChain: Promise<void>;
   flushTimer?: ReturnType<typeof setTimeout>;
-  /** The current waiter per requestId; a re-armed wait replaces it. */
+  /** The current waiter per requestId; a re-armed wait replaces it. （requestId ごとの現在の待機者。再提示された待機はこれを置き換える） */
   waiters: Map<string, PermissionWaiter>;
-  /** A decision no waiter took yet, per requestId (the newest wins). */
+  /** A decision no waiter took yet, per requestId (the newest wins). （まだどの待機者も受け取っていない判定。requestId ごとに最新のものが優先） */
   early: Map<string, { key: string; optionId: string }>;
   /**
    * Keys of the decisions each requestId's waiters already took. The
    * coordinator resends a decision until it sees `permission_resolved`; a
    * re-armed wait takes only a decision it has not used.
+   *
+   * 日本語
+   * 各 requestId の待機者が既に受け取った判定のキー。コーディネーターは `permission_resolved` を見るまで
+   * 判定を再送するので、再提示された待機は未使用の判定だけを受け取る。
    */
   used: Map<string, string[]>;
-  /** requestIds the adapter reported resolved; later decisions are stale. */
+  /** requestIds the adapter reported resolved; later decisions are stale. （アダプターが解決済みと報告した requestId。以降に届く判定は古いもの） */
   resolved: Set<string>;
 }
 
-/** Splits off the next batch: bounded in count and in text size. */
+/** Splits off the next batch: bounded in count and in text size. （次のバッチを切り出す: 件数とテキストサイズの両方に上限がある） */
+// 【補足】最低 1 件は必ず含める（count > 0 の条件）ので、1 件だけで上限を超える巨大イベントでも詰まらない。
+// splice は配列から先頭 count 件を取り除いて返す（pending 自体が変更される）。
 function takeBatch(pending: AgentAdapterEvent[]): AgentAdapterEvent[] {
   let bytes = 0;
   let count = 0;
@@ -727,7 +850,7 @@ function takeBatch(pending: AgentAdapterEvent[]): AgentAdapterEvent[] {
   return pending.splice(0, count);
 }
 
-/** Bounded so the coordinator's validation never refuses an answer. */
+/** Bounded so the coordinator's validation never refuses an answer. （コーディネーターの検証が結果を拒否しないよう、出力とエラーの長さを切り詰める） */
 function boundResult(result: AgentAdapterTurnResult): AgentAdapterTurnResult {
   return {
     ...result,
@@ -738,6 +861,8 @@ function boundResult(result: AgentAdapterTurnResult): AgentAdapterTurnResult {
   };
 }
 
+// 【補足】このプロセス内で稼働中の接続の一覧（モジュールスコープのシングルトン）。キーは connectionKey()。
+// stop は接続全体を止める AbortController、start は接続開始処理の Promise（同じ接続要求の重複時に共有する）。
 const activeConnections = new Map<
   string,
   {
@@ -745,7 +870,7 @@ const activeConnections = new Map<
     generationGuard?: WorkspaceGenerationGuard;
     stop: AbortController;
     start: Promise<{ recorded: boolean }>;
-    /** {@link enrollmentTokenHash} of the join that started it, if any. */
+    /** {@link enrollmentTokenHash} of the join that started it, if any. （この接続を開始した参加（join）のトークンの {@link enrollmentTokenHash}。あれば） */
     tokenHash?: string;
   }
 >();
@@ -761,6 +886,15 @@ function connectionKey(
 /**
  * `recorded`: the credential file records this join's token, so the same
  * join again goes on with it; a rerun of one that records nothing is refused.
+ *
+ * 日本語
+ * `recorded`: 認証情報ファイルがこの参加のトークンを記録しているので、同じ参加をもう一度行えばそれで続行できる。
+ * 何も記録していない参加の再実行は拒否される。
+ *
+ * 【補足】接続を開始する公開エントリポイント。同じキーの接続が既にあり、同じブリッジ・同じ世代・同じトークン
+ * （またはトークン無し）で、まだ停止していなければ、既存の start Promise をそのまま返す（重複接続を作らない）。
+ * それ以外は既存接続を abort して置き換える。開始に失敗したら、自分が登録したエントリだけを一覧から外す。
+ * 呼び出し元: commands/serve.ts（--join）、routes/agent-host-connection.ts、agent-host-connections.ts。
  */
 export async function startAgentHostConnection(
   options: AgentHostConnectionOptions,
@@ -781,6 +915,8 @@ export async function startAgentHostConnection(
       existing.generationGuard === options.generationGuard &&
       // The same join sent again waits for (or keeps) the one under way:
       // replacing it could cut off an answer that spent its token.
+      // 同じ参加が再送された場合は、進行中のものを待つ（または維持する）: 置き換えると、トークンを
+      // 消費済みの応答を途中で切ってしまうおそれがあるため。
       (!options.enrollmentToken || existing.tokenHash === tokenHash) &&
       !existing.stop.signal.aborted
     ) {
@@ -807,7 +943,7 @@ export async function startAgentHostConnection(
   }
 }
 
-/** True while a connection to this (coordinator, workspace, cwd) runs. */
+/** True while a connection to this (coordinator, workspace, cwd) runs. （この（コーディネーター, ワークスペース, cwd）への接続が稼働中の間 true） */
 export function isAgentHostConnectionRunning(target: {
   serverUrl: string;
   workspaceId: string;
@@ -832,6 +968,11 @@ export function isAgentHostConnectionRunning(target: {
  * Stops a running connection (its turns are aborted and their leases lapse
  * on the coordinator). The saved credential stays; revocation is the
  * coordinator's call. Returns false when no such connection was running.
+ *
+ * 日本語
+ * 稼働中の接続を停止する（そのターンは中断され、リースはコーディネーター上で期限切れになる）。
+ * 保存済みの認証情報は残る。失効させるかどうかはコーディネーターが決めること。該当する接続が稼働して
+ * いなければ false を返す。
  */
 export function stopAgentHostConnection(target: {
   serverUrl: string;
@@ -851,6 +992,11 @@ export function stopAgentHostConnection(target: {
   return true;
 }
 
+// 【補足】接続処理の本体。大まかな流れ:
+// 1. 世代ガードと停止シグナルを確認し、URL を正規化（非ループバックの http なら警告を出す）
+// 2. プログラムのプローブ → 認証情報の読み込み、無ければ登録（enroll）/ 再参加 / 置き換え
+// 3. ハートビート・ターン取得（pickup）・判定ポーリングの各ループを開始し、割り当てられたターンを実行する
+// assertOpen() は主要な await の後に呼ばれ、途中で世代が閉じたり停止されたりしたら例外で処理を打ち切る。
 async function connectAgentHost(
   options: AgentHostConnectionOptions,
   stop: AbortController,
@@ -880,6 +1026,8 @@ async function connectAgentHost(
   // The qwen program is this daemon's own bridge, so it is always there; the
   // fallback only keeps enrollment (which needs one program) from failing on
   // a probe error.
+  // qwen プログラムはこのデーモン自身のブリッジなので常に存在する。このフォールバックは、プローブの
+  // エラーで登録（少なくとも 1 つのプログラムが必要）が失敗しないようにするためだけのもの。
   const providersFor = (current: readonly HostProgramProbe[]): string[] => {
     const ids = availablePrograms(current);
     return ids.length > 0 ? ids : ['qwen'];
@@ -898,6 +1046,8 @@ async function connectAgentHost(
   const discardRevokedCredential = async (expected: AgentHostCredential) => {
     // Its enrollment secret first, should that have stayed: enrolled again
     // once the credential is gone, it would bring the revoked secret back.
+    // 登録シークレットが残っていればそれを先に消す: 認証情報が消えた後に再登録されると、失効した
+    // シークレットを復活させてしまうため。
     await clearEnrollmentSecret(files.enrollment, expected.secret, true);
     await removeRevokedCredential(filePath, expected);
     await removeRevokedCredential(legacyFilePath, expected);
@@ -909,6 +1059,13 @@ async function connectAgentHost(
    * and its MCP servers are fixed when it is (re)created, so the relay token
    * belongs to the (chat session, agent) binding, like the coordinator's own
    * qwen agents (see qwen-acp.ts); posts go to that binding's current turn.
+   *
+   * 日本語
+   * リモートの `qwen` ターン用の `session_send`。隠しセッションは run より長生きし、その MCP サーバーは
+   * セッションの（再）作成時に固定されるので、リレーのトークンはコーディネーター自身の qwen エージェントと同様に
+   * （チャットセッション, エージェント）のバインディングに属する（qwen-acp.ts 参照）。投稿はそのバインディングの
+   * 現在のターンへ送られる。
+   * 【補足】Claude/Codex は run ごとにリレーを開くが（下の runAssignment 内）、qwen はセッション単位で使い回す点が異なる。
    */
   const qwenRelayBindings = new Map<
     string,
@@ -925,6 +1082,9 @@ async function connectAgentHost(
       // A daemon that cannot offer a relay has no token to lose: report the
       // binding current, or every turn would close and re-resume the hidden
       // session. Only a lost token on a relay-capable daemon is stale.
+      // リレーを提供できないデーモンには失うトークンも無い: バインディングを「最新」と報告する。そうしないと
+      // 毎ターン隠しセッションを閉じて再開してしまう。古いとみなすのは、リレー可能なデーモンでトークンを
+      // 失った場合だけ。
       isCurrent: () => !hasAgentHostRelay() || qwenRelayBindings.has(key),
       rotate: () => {
         qwenRelayBindings.get(key)?.relay.close();
@@ -934,6 +1094,7 @@ async function connectAgentHost(
           const current = runId ? turns.get(runId) : undefined;
           // A post outside a turn has nowhere to go: the coordinator only
           // accepts events for a leased run.
+          // ターン外の投稿には行き先が無い: コーディネーターはリース中の run のイベントしか受け付けない。
           if (current) pushEvent(current, { type: 'session_send', text });
         });
         if (!relay) return undefined;
@@ -946,6 +1107,9 @@ async function connectAgentHost(
     leases?: HostLeaseStatus[];
     decisions?: HostDecision[];
   }
+  // 【補足】ハートビート送信。プロトコルバージョン・プログラム一覧・保持中の run（リース）を報告し、
+  // 応答でリースの状態と未配送の判定を受け取る。enrollmentToken を付けると、既存の認証情報で再参加
+  // （トークンの消費）を行う。
   const sendHeartbeat = async (
     target: AgentHostCredential,
     enrollmentToken?: string,
@@ -969,11 +1133,18 @@ async function connectAgentHost(
         ...(enrollmentToken ? { enrollmentToken } : {}),
       }),
     });
+  // 【補足】保存済み認証情報があり、かつトークン付きで参加し直す場合の分岐:
+  // - トークン付きハートビートが成功 → この認証情報でトークンを消費した（再参加成功）
+  // - 409 REPLACEMENT_REQUIRED → コーディネーターが置き換え（Replace）を求めているので新規登録へ
+  // - 401 → トークン無しで再確認。失効なら認証情報を破棄して新規登録へ。認証情報が有効なら、トークンは
+  //   既に消費済み。このコマンドの以前の実行が残した登録シークレットがあれば新規登録経路で再送し、
+  //   無ければ「トークン無効/期限切れ」とする。
   if (savedCredential && options.enrollmentToken) {
     const tokenHash = enrollmentTokenHash(options.enrollmentToken);
     try {
       await sendHeartbeat(savedCredential, options.enrollmentToken);
       // This credential spent the token: run again, the command goes on.
+      // この認証情報がトークンを消費した: コマンドを再実行すれば、そのまま続行できる。
       if (savedCredential.enrollmentTokenHash !== tokenHash) {
         credential = { ...savedCredential, enrollmentTokenHash: tokenHash };
       }
@@ -998,12 +1169,19 @@ async function connectAgentHost(
         // command's first run got this credential and failed after that,
         // run again, it goes on with what it got; its record decides first,
         // so a secret left behind by its enrollment cannot outrank it.
+        // 保存済みの認証情報は有効で、トークンは消費済み。このコマンドの最初の実行がこの認証情報を得た後に
+        // 失敗したのなら、再実行すれば得たもので続行する。その記録を先に判定するので、その登録が残した
+        // シークレットがそれより優先されることはない。
         if (credential && savedCredential.enrollmentTokenHash !== tokenHash) {
           // A Replace this command ran (the secret was sent with this
           // token), whose answer was lost, left a secret of its own: sent
           // again, it is answered as that enrollment. Another command's is
           // not taken, and whatever else this command did (a Replace
           // refused outright did nothing), it did not get this credential.
+          // このコマンドが実行した Replace（シークレットはこのトークンと一緒に送られた）の応答が失われ、
+          // 独自のシークレットが残っている場合: それを再送すれば、その登録として応答される。別のコマンドの
+          // シークレットは使わない。このコマンドが他に何をしたにせよ（即座に拒否された Replace は何もしていない）、
+          // この認証情報を得たわけではない。
           const pending = await readEnrollmentSecret(files.enrollment).catch(
             () => undefined,
           );
@@ -1022,6 +1200,8 @@ async function connectAgentHost(
   }
   // Whether the credential file records this join's token, so a failed
   // first heartbeat can point at a rerun that goes on with it.
+  // 認証情報ファイルがこの参加のトークンを記録しているか。記録していれば、最初のハートビートが失敗しても
+  // 「再実行すれば続行できる」と案内できる。
   let recorded = false;
   if (!credential) {
     if (!options.enrollmentToken) {
@@ -1053,6 +1233,9 @@ async function connectAgentHost(
         // replacement under it takes a new one through its capability), and
         // kept it would carry a failed join's identity into the next. A
         // coordinator that could not complete says nothing of that.
+        // 即座に拒否された場合、このシークレットでは何も登録されていない（その下で段階的に行われる置き換えは
+        // 自身の権限で新しいシークレットを取る）。残しておくと、失敗した参加の身元を次の参加に持ち込んでしまう。
+        // 処理を完了できなかったコーディネーターの応答は、そのことについて何も示さない（なので消さない）。
         if (isEnrollmentRefusal(error) && !keepOnRefusal) {
           await clearEnrollmentSecret(files.enrollment, secret);
         }
@@ -1061,6 +1244,7 @@ async function connectAgentHost(
     };
     const tokenHash = enrollmentTokenHash(enrollmentToken);
     // Saved first: a save that fails here leaves the token unspent.
+    // 先に保存する: ここで保存に失敗しても、トークンは未消費のまま残る。
     let proposed = await enrollmentSecret(
       files.enrollment,
       savedCredential,
@@ -1079,6 +1263,8 @@ async function connectAgentHost(
       }
       // A Replace, and this Host's saved secret already enrolled it (an
       // earlier join whose answer was lost): the Replace takes one of its own.
+      // Replace であり、この Host の保存済みシークレットが既にそれを登録していた（応答が失われた以前の参加）:
+      // Replace は自分専用のシークレットを使う。
       const earlier = proposed;
       assertOpen();
       proposed = await enrollmentSecret(
@@ -1093,6 +1279,8 @@ async function connectAgentHost(
       } catch (retryError) {
         // Refused outright (expired, or its target gone), the Replace did
         // nothing, and the earlier enrollment still needs its secret.
+        // 即座に拒否された（期限切れ、または対象が消えた）場合、Replace は何もしておらず、以前の登録には
+        // まだそのシークレットが必要なので元に戻す。
         if (isEnrollmentRefusal(retryError)) {
           await swapBackEnrollmentSecret(
             files.enrollment,
@@ -1105,6 +1293,7 @@ async function connectAgentHost(
     }
     assertOpen();
     // An older coordinator ignores the proposed secret and mints its own.
+    // 古いコーディネーターは提案したシークレットを無視して自分で発行するので、応答の secret を使う。
     credential = {
       schemaVersion: 1,
       serverUrl,
@@ -1122,6 +1311,7 @@ async function connectAgentHost(
   } else if (credential !== savedCurrentCredential) {
     // Only the token it spent changed. A failed save costs only a rerun of
     // this command, refused as it was before.
+    // 変わったのは消費したトークンだけ。保存に失敗しても、このコマンドの再実行が以前と同様に拒否されるだけで済む。
     await writeCredential(filePath, credential, savedCurrentCredential, {
       onlyOverSaved: true,
     }).then(
@@ -1135,6 +1325,7 @@ async function connectAgentHost(
     );
   } else {
     // The saved credential already records this token.
+    // 保存済みの認証情報は既にこのトークンを記録している。
     recorded = true;
   }
   const activeCredential = credential;
@@ -1142,10 +1333,16 @@ async function connectAgentHost(
   /* -------------------------------------------------------------------- */
   /* Turns                                                                */
   /* -------------------------------------------------------------------- */
+  // ターン（Turns）: 実行中ターンの喪失・取消と、権限判定の受け渡し。
 
   /**
    * Stops a turn this Host may no longer finish: the adapter is cancelled,
    * then the `session_send` relay closes, and no result is posted.
+   *
+   * 日本語
+   * この Host がもう完了できないターンを止める: アダプターをキャンセルし、次に `session_send` リレーを閉じ、
+   * 結果は送らない。
+   * 【補足】保留中のイベントは捨て、権限待ちの待機者はすべて reject し、判定ポーリングを張り直す。
    */
   const loseTurn = (turn: HostTurn, reason: string, cancelled = false) => {
     if (turn.lost) return;
@@ -1171,7 +1368,8 @@ async function connectAgentHost(
   const cancelTurn = (turn: HostTurn) =>
     loseTurn(turn, 'The run was cancelled on the coordinator.', true);
 
-  /** Hands decision `key` to the current waiter of `requestId`. */
+  /** Hands decision `key` to the current waiter of `requestId`. （判定 `key` を `requestId` の現在の待機者に渡す） */
+  // 【補足】used には直近 MAX_SEEN_PER_AWAITED 件のキーだけを残す（`slice(1 - N)` で末尾 N-1 件 + 新しいキー）。
   const takeDecision = (
     turn: HostTurn,
     requestId: string,
@@ -1193,6 +1391,11 @@ async function connectAgentHost(
   /**
    * Applies decisions from any response. Idempotent: a resent decision is
    * taken once, and only by a waiter that has not used it.
+   *
+   * 日本語
+   * どの応答から届いた判定でも適用する。冪等（idempotent）: 再送された判定は 1 回だけ、しかもまだそれを
+   * 使っていない待機者にだけ受け取られる。
+   * 【補足】待機者がまだいない（アダプターが権限要求を出す前に判定が届いた）場合は early に保持しておく。
    */
   const applyDecisions = (decisions: readonly HostDecision[] = []) => {
     let taken = false;
@@ -1220,8 +1423,9 @@ async function connectAgentHost(
   /* -------------------------------------------------------------------- */
   /* Decisions long-poll                                                  */
   /* -------------------------------------------------------------------- */
+  // 判定のロングポーリング（Decisions long-poll）。
 
-  /** The requests this Host's turns wait on, with the keys each has used. */
+  /** The requests this Host's turns wait on, with the keys each has used. （この Host のターンが待っている権限リクエストと、それぞれが使用済みのキー） */
   const awaitedPermissions = (): HostAwaitedPermission[] => {
     const awaited: HostAwaitedPermission[] = [];
     for (const turn of turns.values()) {
@@ -1237,6 +1441,8 @@ async function connectAgentHost(
     }
     // TODO(multi-agent): past this many open requests the rest wait for the
     // heartbeat; 4 turns rarely hold more than one each.
+    // TODO(multi-agent): この件数を超えた分の未解決リクエストはハートビートを待つ。4 ターンがそれぞれ
+    // 2 件以上を抱えることはまれ。
     return awaited.slice(0, MAX_AWAITED);
   };
 
@@ -1245,6 +1451,12 @@ async function connectAgentHost(
    * Keeps exactly one decisions long-poll open while any turn waits on a
    * person, restarted whenever the set of waits changes so the coordinator
    * always matches against the current ones.
+   *
+   * 日本語
+   * いずれかのターンが人の判断を待っている間、判定のロングポーリングをちょうど 1 本だけ開いておく。
+   * 待ちの集合が変わるたびに張り直し、コーディネーターが常に現在の待ちと照合するようにする。
+   * 【補足】古いポーリングは AbortController で中断する。ループは待ちが無くなるか中断されるまで続き、
+   * 失効（revocation）を検知したら認証情報を破棄して接続全体（stop）を止める。
    */
   const refreshDecisionPoll = () => {
     decisionPoll?.abort();
@@ -1272,6 +1484,8 @@ async function connectAgentHost(
           }
           // A coordinator without the decisions route answers 404 for
           // good; the heartbeat still brings decisions, so back off to it.
+          // 判定ルートを持たないコーディネーターはずっと 404 を返す。ハートビートでも判定は届くので、
+          // その間隔まで待機を延ばす。
           await delay(
             isPermanentRejection(error) ? HEARTBEAT_MS : RETRY_MS,
             undefined,
@@ -1283,7 +1497,9 @@ async function connectAgentHost(
     })();
   };
 
-  /** Posts the next batch (or retries the unacknowledged one). */
+  /** Posts the next batch (or retries the unacknowledged one). （次のバッチを送る＝未確認のバッチがあればそれを再送する） */
+  // 【補足】inflight が無いときだけ連番を進めて新しいバッチを切り出す。送信失敗時は inflight を残し、
+  // 同じ連番で再送することで、コーディネーター側で重複を除去できる（少なくとも 1 回配送 + 冪等化）。
   const sendBatch = async (turn: HostTurn): Promise<void> => {
     if (turn.lost || stop.signal.aborted) return;
     if (!turn.inflight) {
@@ -1323,6 +1539,7 @@ async function connectAgentHost(
       }
       if (status === 409 || status === 404 || isRevocation(error)) {
         // The run moved on (re-leased, or this Host was removed).
+        // run は先に進んだ（別にリースし直された、またはこの Host が削除された）。
         loseTurn(turn, extractErrorMessage(error));
         return;
       }
@@ -1338,10 +1555,15 @@ async function connectAgentHost(
       }
       // Transient: keep the batch and retry it with the same sequence (the
       // coordinator answers `duplicate` if the first one had landed).
+      // 一時的な失敗: バッチを保持し、同じ連番で再送する（最初の送信が実は届いていた場合、
+      // コーディネーターは `duplicate` と応答する）。
       scheduleFlush(turn, RETRY_MS);
     }
   };
 
+  // 【補足】flush は送信を sendChain に連結して直列化する。scheduleFlush はタイマーで遅延実行し（既に予約済みなら
+  // 何もしない）、unref() でこのタイマーがプロセス終了を妨げないようにする。pushEvent はイベントを溜めて
+  // フラッシュを予約する。
   const flush = (turn: HostTurn): Promise<void> => {
     turn.sendChain = turn.sendChain.then(() => sendBatch(turn));
     return turn.sendChain;

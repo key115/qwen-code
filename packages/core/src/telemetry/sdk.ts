@@ -14,6 +14,23 @@
  * down, per configured protocol — the OTLP exporter chains) lives in
  * `sdk-impl.ts` and is loaded via dynamic `import()` only when telemetry is
  * actually enabled.
+ *
+ * 日本語
+ * テレメトリ SDK 分割（issue #4748）の軽量ファサード。
+ *
+ * ホットパスのモジュール（`loggers.ts`、`session-tracing.ts`）は、すべてのテレメトリ呼び出しを
+ * 静的 import した `isTelemetrySdkInitialized()` で判定するため、このモジュールは軽量でなければ
+ * ならない: 実行時の `@opentelemetry/*` 依存は `@opentelemetry/api` だけ。重い SDK の組み立て
+ * （NodeSDK、計装（instrumentation）、さらにその下で、設定されたプロトコルごとの OTLP
+ * エクスポーター群）はすべて `sdk-impl.ts` にあり、テレメトリが実際に有効なときだけ動的
+ * `import()` で読み込まれる。
+ *
+ * 【補足】このファイルの役割: テレメトリのライフサイクル（初期化・セッション切替・終了・
+ * メトリクスのフラッシュ）を管理する公開 API。
+ * - initializeTelemetry(): packages/cli/src/startup/startup-prefetch.ts（CLI 起動時の遅延タスク）、
+ *   packages/cli/src/acp-integration/acpAgent.ts、packages/cli/src/serve/run-qwen-serve.ts から呼ばれる。
+ * - shutdownTelemetry(): packages/cli/src/nonInteractiveCli.ts の終了時やデーモン終了時に呼ばれる。
+ * - 状態（sdk / telemetryInitialized など）はモジュールレベル変数で持つシングルトン構成。
  */
 
 import { DiagLogLevel, diag } from '@opentelemetry/api';
@@ -29,6 +46,8 @@ import { setShellTracePropagation } from './trace-context.js';
 import { endAllInteractionSpans } from './session-tracing.js';
 import { emitSessionEnd, emitSessionStart } from './session-events.js';
 
+// 【補足】OTel 内部の診断ログ（diag）を、qwen-code のデバッグロガー（'OTEL' タグ）へ流す
+// アダプター。verbose は対応するレベルが無いので debug に寄せている。
 function createTelemetryDiagLogger(): DiagLogger {
   const debugLogger = createDebugLogger('OTEL');
   return {
@@ -43,13 +62,29 @@ function createTelemetryDiagLogger(): DiagLogger {
 // For troubleshooting, set the log level to DiagLogLevel.DEBUG.
 // OTel SDK diagnostics must not write to console because console output can be
 // surfaced in user-visible UI. Keep diagnostics in the debug log instead.
+//
+// 日本語
+// トラブルシューティング時はログレベルを DiagLogLevel.DEBUG にする。
+// OTel SDK の診断出力はコンソールに書いてはならない（コンソール出力はユーザーに見える UI に
+// 表示されうるため）。代わりにデバッグログに残す。
+// 【補足】この行はモジュール読み込み時（import 時）に一度だけ実行される副作用。
 diag.setLogger(createTelemetryDiagLogger(), DiagLogLevel.WARN);
 
 // Ceiling for sdk.shutdown() when called directly (e.g. non-interactive mode).
 // In interactive mode, runExitCleanup() imposes its own tighter per-function
 // (2s) and overall (5s) timeouts, so this value is effectively unreachable there.
+//
+// 日本語
+// sdk.shutdown() を直接呼んだ場合（例: 非対話モード）の上限時間。
+// 対話モードでは runExitCleanup() が独自に、より厳しい関数単位（2 秒）と全体（5 秒）の
+// タイムアウトを課すため、そちらではこの値に実質到達しない。
 const SHUTDOWN_TIMEOUT_MS = 10_000;
 
+// 【補足】モジュールレベルの状態:
+// - sdk: 起動済みの NodeSDK インスタンス
+// - telemetryInitialized: 起動完了フラグ（ホットパスはこれだけを見る）
+// - telemetryInitPromise / telemetryShutdownPromise: 同時呼び出しを 1 本にまとめるための進行中 Promise
+// - activeMetricReader: forceFlushMetrics() 用に保持するメトリクスリーダー
 let sdk: NodeSDK | undefined;
 let telemetryInitialized = false;
 let telemetryInitPromise: Promise<void> | undefined;
@@ -62,6 +97,9 @@ const OTEL_EXPORTER_ENV_VARS = [
   'OTEL_METRICS_EXPORTER',
 ] as const;
 
+// 【補足】NodeSDK.start() の間だけ OTEL_*_EXPORTER 環境変数を一時的に削除し、終了後に元へ戻す。
+// （typeof OTEL_EXPORTER_ENV_VARS)[number] は `as const` 配列の要素型（3 つの文字列リテラルの
+// ユニオン）を取り出す TypeScript の書き方。
 function startSdkWithExplicitExporters(currentSdk: NodeSDK): void {
   const previousValues = new Map<
     (typeof OTEL_EXPORTER_ENV_VARS)[number],
@@ -76,6 +114,9 @@ function startSdkWithExplicitExporters(currentSdk: NodeSDK): void {
     // qwen-code supplies explicit exporters for every enabled signal. Prevent
     // sdk-node's OTEL_*_EXPORTER auto-configuration from constructing a second
     // exporter (the bundled CLI intentionally omits those packages).
+    // qwen-code は有効な全信号に対して明示的にエクスポーターを渡している。sdk-node の
+    // OTEL_*_EXPORTER による自動構成が 2 つ目のエクスポーターを作らないようにする
+    // （バンドル版 CLI はそれらのパッケージを意図的に含めていない）。
     currentSdk.start();
   } finally {
     for (const name of OTEL_EXPORTER_ENV_VARS) {

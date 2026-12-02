@@ -4,6 +4,19 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: 拡張機能を Git / GitHub / アーカイブ URL から取得する処理の集まり。
+// - cloneFromGit(): git clone（深さ 1）→ 指定 ref を fetch → checkout してコミット SHA を返す。
+// - downloadFromGitHubRelease(): GitHub Release のアセット（プラットフォーム別）またはソース tarball を取得・展開。
+// - downloadPublicGitHubArchiveFallback(): 古い Git（2.37 未満）で 'public' ネットワークポリシーを守れない場合に、
+//   git clone の代わりに codeload.github.com のアーカイブを使う代替経路。
+// - downloadFromArchiveUrl() / extractArchiveFile() / extractFile(): https のアーカイブ（.tar.gz / .zip）の
+//   ダウンロードと安全な展開。
+// - checkForExtensionUpdate(): インストール種別（git / github-release / npm / local 等）ごとの更新確認。
+// 主な呼び出し元: extensionManager.ts のインストール・更新処理、managed-package.ts、
+// packages/cli/src/commands/extensions/update.ts。
+// 共通の方針: ログ・エラーメッセージ中の URL 認証情報は redactUrlCredentials() で伏せる。
+// networkPolicy='public' の場合は、名前解決結果を検査して社内ネットワーク等への接続を防ぐ（SSRF 対策）。
+
 import { getErrorMessage } from '../utils/errors.js';
 import * as crypto from 'node:crypto';
 import * as os from 'node:os';
@@ -46,12 +59,16 @@ import {
 } from './extension-git-credentials.js';
 import { createExtensionGitClient } from './extension-git-client.js';
 
+// 【補足】定数: 対応アーカイブ拡張子、アーカイブのダウンロード絶対タイムアウト（120 秒）と最大サイズ（100 MiB）、
+// 'public' ポリシーで git を使う場合に必要な Git の最低バージョン（2.37。http.curloptResolve 等の設定に必要と考えられる【推測】）。
+// `as const` は値をリテラル型・読み取り専用として固定する（配列なら readonly タプル型になる）。
 const debugLogger = createDebugLogger('EXT_GITHUB');
 const SUPPORTED_ARCHIVE_EXTENSIONS = ['.tar.gz', '.zip'] as const;
 const ARCHIVE_DOWNLOAD_TIMEOUT_MS = 120_000;
 const ARCHIVE_DOWNLOAD_MAX_BYTES = 100 * 1024 * 1024;
 const MINIMUM_PINNED_GIT_VERSION = { major: 2, minor: 37 } as const;
 
+// 【補足】以下は GitHub REST API の応答のうち、ここで使う項目だけを表した型（snake_case は API の命名のまま）。
 interface GithubReleaseData {
   assets: Asset[];
   tag_name: string;
@@ -78,11 +95,14 @@ interface Asset {
   browser_download_url: string;
 }
 
+// 【補足】GitHub からの取得結果。tagName はリリースタグ（ソース tarball にフォールバックした場合も
+// リリースのタグ）。type は実際に使った取得方法。
 export interface GitHubDownloadResult {
   tagName: string;
   type: 'git' | 'github-release';
 }
 
+// 【補足】パス名の末尾が対応アーカイブ拡張子（大文字小文字無視）ならその拡張子を返す。
 function getSupportedArchiveExtensionFromPathname(
   pathname: string,
 ): string | undefined {
@@ -92,6 +112,7 @@ function getSupportedArchiveExtensionFromPathname(
   );
 }
 
+// 【補足】URL を解析してパス名部分の拡張子を判定する（クエリ文字列は除外される）。解析できなければ undefined。
 function getSupportedArchiveExtension(url: string): string | undefined {
   let pathname: string;
   try {
@@ -102,6 +123,7 @@ function getSupportedArchiveExtension(url: string): string | undefined {
   return getSupportedArchiveExtensionFromPathname(pathname);
 }
 
+// 【補足】ローカルファイルパスが対応アーカイブか（呼び出し元: extensionManager.ts のローカルアーカイブ判定）。
 export function isSupportedArchivePath(source: string): boolean {
   return getSupportedArchiveExtensionFromPathname(source) !== undefined;
 }
@@ -115,11 +137,21 @@ export function isSupportedArchivePath(source: string): boolean {
  * re-deriving the pathname themselves, so a future change to how a URL's
  * pathname is derived (matrix parameters, percent-decoding, …) keeps every
  * consumer in sync automatically.
+ *
+ * 日本語
+ * スキームに関係なく、アーカイブの形をした URL かどうか。
+ *
+ * 「この URL のパス名が対応アーカイブ拡張子で終わるか」を判定する唯一の情報源。
+ * スキームのポリシー（HTTPS のみのダウンロード、安全でないスキームの拒否）が必要な呼び出し側は、
+ * パス名を自前で導き直すのではなく、この関数の上にそのポリシーを重ねる。そうすれば将来 URL のパス名の
+ * 導き方（マトリクスパラメータ、パーセントデコード等）を変えても、すべての利用箇所が自動的に揃う。
+ * 【補足】利用箇所: marketplace.ts の parseInstallSource()（http:// のアーカイブを専用エラーで拒否）。
  */
 export function isArchiveShapedUrl(source: string): boolean {
   return getSupportedArchiveExtension(source) !== undefined;
 }
 
+// 【補足】https:// かつアーカイブ拡張子の URL か。marketplace.ts で type='archive-url' の判定に使われる。
 export function isSupportedArchiveUrl(source: string): boolean {
   let parsedUrl: URL;
   try {
@@ -134,6 +166,9 @@ export function isSupportedArchiveUrl(source: string): boolean {
   );
 }
 
+// 【補足】元のエラーと同じクラス（プロトタイプ）・同じプロパティ（stack 等）を持つ複製を作り、
+// message だけを伏せ字済みの文字列に差し替える。Error の cause に元エラーをそのまま入れると
+// URL 中の認証情報がログに漏れるため、型情報は保ったまま安全な cause にする。
 function createRedactedErrorCause(error: unknown, message: string): Error {
   if (!(error instanceof Error)) {
     return new Error(message);
@@ -148,10 +183,13 @@ function createRedactedErrorCause(error: unknown, message: string): Error {
   return cause;
 }
 
+// 【補足】環境変数 GITHUB_TOKEN（プライベートリポジトリやレート制限緩和に使う）。
 function getGitHubToken(): string | undefined {
   return process.env['GITHUB_TOKEN'];
 }
 
+// 【補足】GITHUB_TOKEN があり、ソースが https://github.com で URL 自体にユーザー名が無い場合だけ、
+// git の HTTPS 認証情報（ユーザー名にトークン）として使う。他ホストにトークンを送らないための限定。
 function getGitHubCredential(source: string): GitCredential | undefined {
   const token = getGitHubToken();
   if (!token) return undefined;
@@ -179,6 +217,13 @@ type LocalGitVersion = {
 // The local Git version cannot change within a process lifetime, so probe it
 // once instead of spawning a `git version` subprocess from both the fallback
 // gate and the pinned-Git assert for every extension.
+//
+// 日本語
+// ローカルの Git のバージョンはプロセスの生存中に変わらないので、一度だけ調べる。
+// フォールバック判定と pinned-Git（接続先固定の Git）の確認の両方で、拡張機能ごとに
+// `git version` サブプロセスを起動するのを避けるため。
+// 【補足】Promise 自体をキャッシュするので、同時に複数回呼ばれても子プロセスは 1 回だけ起動される。
+// `??=` は「左辺が null/undefined のときだけ代入」する演算子。
 let localGitVersionPromise: Promise<LocalGitVersion> | undefined;
 
 function getLocalGitVersion(): Promise<LocalGitVersion> {
@@ -189,10 +234,12 @@ function getLocalGitVersion(): Promise<LocalGitVersion> {
   return localGitVersionPromise;
 }
 
+// 【補足】テスト用: キャッシュしたバージョンを消す。
 export function resetLocalGitVersionCacheForTesting(): void {
   localGitVersionPromise = undefined;
 }
 
+// 【補足】Git のバージョンが MINIMUM_PINNED_GIT_VERSION（2.37）以上か。
 function isPinnedGitVersionSupported(version: {
   major: number;
   minor: number;
@@ -208,6 +255,7 @@ async function isPinnedGitSupported(): Promise<boolean> {
   return isPinnedGitVersionSupported(await getLocalGitVersion());
 }
 
+// 【補足】'public' ポリシーでの git 利用前に呼び、Git が古ければ対処法を含むエラーにする。
 async function assertPinnedGitSupported(): Promise<void> {
   const version = await getLocalGitVersion();
   if (!isPinnedGitVersionSupported(version)) {
@@ -220,6 +268,11 @@ async function assertPinnedGitSupported(): Promise<void> {
   }
 }
 
+// 【補足】'public' ポリシーで git に渡す `-c` 設定群。
+// - http.curloptResolve: 検査済みの IP アドレスに名前解決を固定（DNS リバインディング対策）
+// - http.followRedirects=false: リダイレクトで別ホストへ誘導されるのを防ぐ
+// - http.proxy=: プロキシ設定を無効化
+// - protocol.allow=never + protocol.https.allow=always: https 以外のプロトコル（file:, ssh: 等）を禁止
 function createPinnedGitConfig(curlResolve: string): string[] {
   return [
     `http.curloptResolve=${curlResolve}`,
@@ -230,6 +283,8 @@ function createPinnedGitConfig(curlResolve: string): string[] {
   ];
 }
 
+// 【補足】取得する ref（ブランチ・タグ・コミット）を決める。未指定なら HEAD。
+// `-` で始まる ref は git コマンドのオプションとして解釈される恐れがある（引数インジェクション）ので拒否する。
 function resolveGitRef(ref: string | undefined): string {
   const resolvedRef = ref || 'HEAD';
   if (resolvedRef.startsWith('-')) {
@@ -240,8 +295,18 @@ function resolveGitRef(ref: string | undefined): string {
 
 /**
  * Clones a Git repository to a specified local path.
- * @param installMetadata The metadata for the extension to install.
- * @param destination The destination path to clone the repository to.
+ *
+ * 日本語
+ * Git リポジトリを指定したローカルパスにクローンする。
+ * 【補足】処理の流れ:
+ * 1. 'public' ポリシーなら HTTPS 必須・Git 2.37 以上を確認し、検査済みの接続先に固定する設定を作る。
+ * 2. 認証情報（引数、無ければ GITHUB_TOKEN）付きで git クライアントを作る（extension-git-client.ts）。
+ * 3. 深さ 1 で clone → 指定 ref を fetch → FETCH_HEAD を checkout。
+ * 4. チェックアウトしたコミット SHA を返す（呼び出し側で gitCommit として保存される）。
+ * 失敗時は中断（abort）ならそのまま中断として再送出し、それ以外は認証情報を伏せたエラーに包み直す。
+ * hideSource=true（一時的な認証情報で取得する場合）は、エラーメッセージにソース URL 自体を出さない。
+ * @param installMetadata The metadata for the extension to install.（インストールする拡張機能のメタデータ）
+ * @param destination The destination path to clone the repository to.（クローン先のパス）
  */
 export async function cloneFromGit(
   installMetadata: ExtensionInstallMetadata,
@@ -285,6 +350,10 @@ export async function cloneFromGit(
     signal?.throwIfAborted();
     // On Windows, symlinks require elevated privileges by default, so we
     // disable them to avoid "Permission denied" errors during checkout.
+    //
+    // 日本語
+    // Windows ではシンボリックリンクの作成に既定で管理者権限が必要なため、
+    // チェックアウト時の "Permission denied" エラーを避けるために無効化する。
     const symlinkValue = os.platform() === 'win32' ? 'false' : 'true';
     await git.clone(installMetadata.source, './', [
       '-c',
@@ -307,6 +376,7 @@ export async function cloneFromGit(
     signal?.throwIfAborted();
 
     // Detached HEAD is expected here — we only need the fetched content.
+    // ここでは detached HEAD（ブランチに属さない HEAD）になるのが想定どおり — 取得した内容だけが必要なため。
     await git.checkout('FETCH_HEAD');
     signal?.throwIfAborted();
     return (await git.revparse(['HEAD'])).trim();
@@ -328,13 +398,18 @@ export async function cloneFromGit(
   }
 }
 
+// 【補足】GitHub のリポジトリ指定（`owner/repo` または https://github.com/owner/repo(.git)）から
+// owner と repo を取り出す。github.com 以外や形式違いは例外。
+// 呼び出し元: marketplace.ts（マーケットプレイス設定の取得）、extensionManager.ts、このファイルの Release 取得処理。
 export function parseGitHubRepoForReleases(source: string): {
   owner: string;
   repo: string;
 } {
   // Default to a github repo path, so `source` can be just an org/repo
+  // github のリポジトリパスを既定のベースにするので、`source` は org/repo だけでもよい
   const parsedUrl = URL.parse(source, 'https://github.com');
   // The pathname should be "/owner/repo".
+  // パス名は "/owner/repo" であるはず。
   const parts = parsedUrl?.pathname.substring(1).split('/');
   if (parts?.length !== 2 || parsedUrl?.host !== 'github.com') {
     throw new Error(
@@ -345,6 +420,11 @@ export function parseGitHubRepoForReleases(source: string): {
   // Strip a trailing `.git` suffix (from clone-style URLs like `owner/repo.git`)
   // only. An unanchored replace would mangle repo names that merely contain
   // `.git`, e.g. GitHub Pages repos named `<user>.github.io`.
+  //
+  // 日本語
+  // 末尾の `.git`（`owner/repo.git` のような clone 形式の URL 由来）だけを取り除く。
+  // 位置を固定しない置換だと、`.git` を含むだけのリポジトリ名（例: GitHub Pages の
+  // `<user>.github.io`）を壊してしまう。
   const repo = parts[1].replace(/\.git$/, '');
 
   if (owner.startsWith('git@github.com')) {
@@ -356,6 +436,8 @@ export function parseGitHubRepoForReleases(source: string): {
   return { owner, repo };
 }
 
+// 【補足】古い Git 向けアーカイブフォールバックの対象になれるか、URL を厳しく検査する。
+// 認証情報・ポート・クエリ・フラグメントを含まない https://github.com/{owner}/{repo}[.git] だけを許す。
 function parseAnonymousPublicGitHubRepo(source: string): {
   owner: string;
   repo: string;
@@ -388,6 +470,10 @@ function parseAnonymousPublicGitHubRepo(source: string): {
   return { owner: match[1], repo: match[2] };
 }
 
+// 【補足】git clone の代わりにアーカイブフォールバックを使うべきかを判定する。条件:
+// type が git、'public' ポリシー、保存認証情報・マーケットプレイス・プラグイン選択・外部コンテンツ無し、
+// 匿名の公開 GitHub ルートリポジトリ URL、かつローカル Git が 2.37 未満。
+// 呼び出し元: extensionManager.ts（Release 取得に失敗した後の分岐）。
 export async function shouldUsePublicGitHubArchiveFallback(
   installMetadata: ExtensionInstallMetadata,
 ): Promise<boolean> {
@@ -411,9 +497,16 @@ export async function shouldUsePublicGitHubArchiveFallback(
 
 // A Git LFS pointer is a small text file (~130 bytes). Only files small
 // enough to plausibly be pointers are read, keeping the scan cheap.
+//
+// 日本語
+// Git LFS のポインタは小さなテキストファイル（約 130 バイト）。ポインタでありうる程度に小さいファイルだけを
+// 読むことで、走査のコストを抑える。
 const GIT_LFS_POINTER_PREFIX = 'version https://git-lfs.github.com/spec/v1';
 const MAX_LFS_POINTER_SCAN_BYTES = 512;
 
+// 【補足】展開したアーカイブが git clone と同じ結果になるか（git の意味論を保っているか）を検査する。
+// サブモジュール（ルートの .gitmodules）や Git LFS のポインタファイルがあると、アーカイブには本当の中身が
+// 含まれないため拒否する。スタック（pending 配列）を使った非再帰の深さ優先走査。
 async function assertArchivePreservesGitSemantics(destination: string) {
   const pending = [destination];
   while (pending.length > 0) {
@@ -432,6 +525,8 @@ async function assertArchivePreservesGitSemantics(destination: string) {
       }
       // Git gives submodule semantics only to a root-level `.gitmodules`;
       // a nested copy is an inert regular file.
+      // Git がサブモジュールとして扱うのはルート直下の `.gitmodules` だけで、
+      // 入れ子の場所にあるコピーは何の効果もない普通のファイルである。
       if (isArchiveRoot && entry.name === '.gitmodules') {
         throw new Error(
           'Older-Git fallback does not support repositories with submodules.',
@@ -443,6 +538,13 @@ async function assertArchivePreservesGitSemantics(destination: string) {
       // and attribute macros or case-variant names also bypass a
       // grammar-only check. Any LFS-tracked file arrives as a raw pointer
       // file, so scanning for pointer content catches every variant.
+      //
+      // 日本語
+      // Git LFS の検出は `.gitattributes` の文法ではなく、ポインタファイルの内容で行う。
+      // codeload のアーカイブは `.gitattributes` の `export-ignore` に従うので、属性ファイル自体が
+      // 展開後のツリーから隠されうるし、属性マクロや大文字小文字違いの名前も文法だけのチェックをすり抜ける。
+      // LFS 管理のファイルはすべて生のポインタファイルとして届くので、ポインタの内容を走査すれば
+      // どの変種も検出できる。
       const stats = await fs.promises.stat(entryPath);
       if (stats.size > MAX_LFS_POINTER_SCAN_BYTES) {
         continue;
@@ -463,6 +565,15 @@ async function assertArchivePreservesGitSemantics(destination: string) {
 // every path regardless of export-ignore, so verify it directly: a root
 // `.gitmodules` blob or any gitlink (type `commit`) entry means the archive
 // would silently drop submodule content.
+//
+// 日本語
+// codeload のアーカイブは `.gitattributes` の `export-ignore` に従うので、リポジトリはルートの
+// `.gitmodules` をアーカイブから取り除き、上記の展開後ツリーでの存在チェックをすり抜けられる。
+// コミットのツリーオブジェクトは export-ignore に関係なくすべてのパスを列挙するので、それを直接検証する:
+// ルートの `.gitmodules` blob や gitlink（type が `commit`）のエントリがあれば、アーカイブでは
+// サブモジュールの内容が黙って欠落することを意味する。
+// 【補足】GitHub API の git/trees を recursive=1 で取得する。一覧が切り詰められた（truncated）場合は
+// 検証できないので安全側に倒して拒否する。
 async function assertGitHubTreeHasNoSubmodules(
   owner: string,
   repo: string,
@@ -491,6 +602,8 @@ async function assertGitHubTreeHasNoSubmodules(
   }
 }
 
+// 【補足】ref（ブランチ名・タグ・HEAD 等）を GitHub API でコミット SHA（40 桁 16 進）に解決する。
+// SHA に固定してからアーカイブを取得するので、検査したツリーと取得した内容が一致する。
 async function resolvePublicGitHubCommitSha(
   owner: string,
   repo: string,
@@ -509,6 +622,11 @@ async function resolvePublicGitHubCommitSha(
   return commitData.sha.toLowerCase();
 }
 
+// 【補足】古い Git 向けのフォールバック本体。手順:
+// 1. URL を検査し、ref をコミット SHA に解決。2. ツリーにサブモジュールが無いことを確認。
+// 3. codeload.github.com から SHA 指定の tar.gz を取得（GITHUB_TOKEN は送らない＝匿名）。
+// 4. 資源上限付きで展開（リポジトリ内に閉じたシンボリックリンクは許可）。
+// 5. 一時アーカイブを削除し、LFS 等が無いことを確認して SHA を返す。
 export async function downloadPublicGitHubArchiveFallback(
   installMetadata: ExtensionInstallMetadata,
   destination: string,
@@ -526,6 +644,8 @@ export async function downloadPublicGitHubArchiveFallback(
   await assertGitHubTreeHasNoSubmodules(owner, repo, commitSha, signal);
   // A random staging name avoids clobbering (or being filtered out as) a
   // repository file that happens to share the archive name.
+  // ランダムな一時ファイル名にすることで、たまたまアーカイブと同じ名前を持つリポジトリ内のファイルを
+  // 上書きしたり、そのファイルとして除外されたりするのを避ける。
   const archivePath = path.join(
     destination,
     `github-source-${crypto.randomUUID()}.tar.gz`,
@@ -543,6 +663,12 @@ export async function downloadPublicGitHubArchiveFallback(
     // case is a root `AGENTS.md -> CLAUDE.md`), and this fallback is the only
     // way to install them without Git 2.37+. Targets that escape the archive
     // root or do not point directly to an archived file are still refused.
+    //
+    // 日本語
+    // 公開リポジトリが正当な理由でリポジトリ内のシンボリックリンクを持つことはある（報告された例は
+    // ルートの `AGENTS.md -> CLAUDE.md`）し、Git 2.37 以上が無い環境でそれをインストールする手段は
+    // このフォールバックしかない。ただしアーカイブのルート外を指すリンクや、アーカイブ内のファイルを
+    // 直接指さないリンクは引き続き拒否する。
     allowContainedSymlinks: true,
   });
   await fs.promises.unlink(archivePath);

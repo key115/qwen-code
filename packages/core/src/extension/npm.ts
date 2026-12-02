@@ -1,6 +1,20 @@
 /**
  * npm registry support for extension installation and updates.
+ *
+ * 日本語
+ * 拡張機能のインストールと更新のための npm レジストリ対応。
  */
+
+// 【補足】このファイルの役割: npm パッケージとして公開された拡張機能を、npm コマンドを使わずに
+// レジストリの HTTP API から直接取得・展開する。
+// 1. パッケージ名を解析し（parseNpmPackageSource）、.npmrc からレジストリ URL と認証トークンを決める。
+// 2. パッケージのメタデータ（JSON）を取得し、要求バージョン / dist-tag から実際のバージョンを決める。
+// 3. tarball（.tgz）をダウンロードし、危険なリンクが無いか検査してから展開する。
+// 主な呼び出し元: extensionManager.ts（インストール時、type='npm'）、managed-package.ts、
+// github.ts の checkForExtensionUpdate()（更新確認で checkNpmUpdate() を呼ぶ）、
+// marketplace.ts の parseInstallSource()（isNpmPackage() による種類判定）。
+// セキュリティ面: リダイレクト先が別オリジンなら認証トークンを送らない、サイズ・時間・リダイレクト回数の上限、
+// ネットワークポリシー（SSRF 対策）の適用、ログ出力時の URL 認証情報の伏せ字化。
 
 import * as fs from 'node:fs';
 import type { ClientRequest, IncomingMessage } from 'node:http';
@@ -18,17 +32,23 @@ import {
 } from './archive-safety.js';
 import { resolveNetworkTarget } from './network-policy.js';
 
+// 【補足】各種上限値: tarball ダウンロードの絶対タイムアウト（120 秒）と最大サイズ（100 MiB）、
+// メタデータ JSON の最大サイズ（10 MiB）、リダイレクトの最大回数（10 回）。
 const debugLogger = createDebugLogger('EXT_NPM');
 const NPM_ARCHIVE_DOWNLOAD_TIMEOUT_MS = 120_000;
 const NPM_ARCHIVE_DOWNLOAD_MAX_BYTES = 100 * 1024 * 1024;
 const NPM_METADATA_MAX_BYTES = 10 * 1024 * 1024;
 const NPM_MAX_REDIRECTS = 10;
 
+// 【補足】ダウンロード結果。version は実際に解決されたバージョン（呼び出し側で releaseTag として保存される）。
 export interface NpmDownloadResult {
   version: string;
   type: 'npm';
 }
 
+// 【補足】npm レジストリが返すパッケージメタデータ（packument）のうち、ここで使う部分だけを表した型。
+// 'dist-tags' は latest / beta などのタグ → バージョンの対応、versions はバージョンごとの配布情報。
+// 【補足】shasum は型に定義されているが、このファイルではダウンロード後の整合性検証に使っていない。
 interface NpmPackageMetadata {
   'dist-tags': Record<string, string>;
   versions: Record<
@@ -42,6 +62,8 @@ interface NpmPackageMetadata {
   >;
 }
 
+// 【補足】Location ヘッダー（相対 URL のこともある）を現在の URL 基準で絶対 URL に解決する。
+// 不正な URL なら、認証情報を伏せたメッセージで例外にする。
 function resolveNpmRedirectUrl(currentUrl: string, location: string): URL {
   try {
     return new URL(location, currentUrl);
@@ -58,6 +80,12 @@ function resolveNpmRedirectUrl(currentUrl: string, location: string): URL {
  *   "@ali/openclaw-tmcp-dingtalk" → { name: "@ali/openclaw-tmcp-dingtalk" }
  *   "@ali/openclaw-tmcp-dingtalk@1.2.0" → { name: "@ali/openclaw-tmcp-dingtalk", version: "1.2.0" }
  *   "@ali/openclaw-tmcp-dingtalk@latest" → { name: "@ali/openclaw-tmcp-dingtalk", version: "latest" }
+ *
+ * 日本語
+ * npm パッケージのソース文字列を、パッケージ名と任意のバージョンに分解する。
+ * 例は上記のとおり（スコープ付き名、バージョン指定、dist-tag 指定）。
+ * 【補足】正規表現の第 1 グループがパッケージ名（`@scope/name` または `name`）、
+ * 第 2 グループが `@` の後ろのバージョンまたはタグ。一致しなければ例外。
  */
 export function parseNpmPackageSource(source: string): {
   name: string;
@@ -79,11 +107,17 @@ export function parseNpmPackageSource(source: string): {
 
 /**
  * Check if a string looks like a scoped npm package.
+ *
+ * 日本語
+ * 文字列がスコープ付き npm パッケージ（`@scope/name`）らしいか確認する。
  */
 export function isScopedNpmPackage(source: string): boolean {
   return /^@[a-zA-Z0-9_.-]+\/[a-zA-Z0-9_.-]+(@.+)?$/.test(source);
 }
 
+// 【補足】スコープ付き、またはスコープなしの npm パッケージ名（任意で @バージョン付き）らしいかを判定する。
+// スコープなし名は `/`・`\`・`:` を含まないので、owner/repo 形式やパス、URL とは区別される。
+// 呼び出し元: marketplace.ts の parseInstallSource()、packages/cli/src/serve/routes/workspace-extensions.ts。
 export function isNpmPackage(source: string): boolean {
   return (
     isScopedNpmPackage(source) ||
@@ -99,6 +133,17 @@ export function isNpmPackage(source: string): boolean {
  * 2. Scoped registry from .npmrc (e.g. @ali:registry=https://...)
  * 3. Default registry from .npmrc
  * 4. Fallback: https://registry.npmjs.org/
+ *
+ * 日本語
+ * パッケージ用の npm レジストリ URL を決める。
+ *
+ * 優先順位:
+ * 1. CLI での明示的な上書き（registryOverride 引数）
+ * 2. .npmrc のスコープ別レジストリ（例: @ali:registry=https://...）
+ * 3. .npmrc の既定レジストリ
+ * 4. 最終手段: https://registry.npmjs.org/
+ * 【補足】.npmrc はカレントディレクトリ → ホームディレクトリの順に読み、先に見つかった値を採用する。
+ * 末尾の `/` は除去して返す。npm 本体の .npmrc 解釈（環境変数展開やグローバル設定）は再現していない。
  */
 export function resolveNpmRegistry(
   scope: string | undefined,
@@ -123,6 +168,8 @@ export function resolveNpmRegistry(
       for (const line of lines) {
         const trimmed = line.trim();
         // Scoped registry: @scope:registry=https://...
+        // スコープ別レジストリ: @scope:registry=https://...
+        // 【補足】スコープ名は正規表現の特殊文字をエスケープしてから RegExp に埋め込む。
         const scopeMatch = scope
           ? trimmed.match(
               new RegExp(
@@ -134,6 +181,7 @@ export function resolveNpmRegistry(
           scopedRegistry = scopeMatch[1].trim().replace(/\/$/, '');
         }
         // Default registry: registry=https://...
+        // 既定レジストリ: registry=https://...
         const defaultMatch = trimmed.match(/^registry\s*=\s*(.+)/);
         if (defaultMatch && !defaultRegistry) {
           defaultRegistry = defaultMatch[1].trim().replace(/\/$/, '');
@@ -141,6 +189,7 @@ export function resolveNpmRegistry(
       }
     } catch {
       // .npmrc doesn't exist at this path, continue
+      // このパスに .npmrc が無いので次へ進む
     }
   }
 
@@ -153,6 +202,15 @@ export function resolveNpmRegistry(
  * Priority:
  * 1. NPM_TOKEN environment variable for the configured registry origin
  * 2. Registry-specific _authToken from .npmrc
+ *
+ * 日本語
+ * レジストリ用の npm 認証トークンを取得する。
+ *
+ * 優先順位:
+ * 1. 設定済みレジストリのオリジンに対する NPM_TOKEN 環境変数
+ * 2. .npmrc のレジストリ別 _authToken
+ * 【補足】NPM_TOKEN は「.npmrc 等で設定されたレジストリ（ambientTokenRegistryUrl）」と同じオリジンへの
+ * 要求にだけ使う。インストール記録に保存された別レジストリ（registryUrl）へ環境のトークンを漏らさないため。
  */
 function getNpmAuthToken(
   registryUrl: string,
@@ -179,6 +237,13 @@ function getNpmAuthToken(
   //   //host/
   // This handles both host-only entries (//registry.npmjs.org/:_authToken=...)
   // and path-scoped entries (//pkgs.dev.azure.com/org/_packaging/feed/npm/registry/:_authToken=...)
+  //
+  // 日本語
+  // .npmrc のエントリと照合するため、レジストリ URL から候補となる接頭辞を作る。
+  // "https://host/path/to/registry/" なら、上記の順（長い方から）に試す。
+  // これでホストだけのエントリ（//registry.npmjs.org/:_authToken=...）と、
+  // パス付きのエントリ（//pkgs.dev.azure.com/org/_packaging/feed/npm/registry/:_authToken=...）の両方に対応できる。
+  // 【補足】実際の候補文字列は先頭の `//` と末尾の `/` を除いた形（例: host/path/to/registry）で比較している。
   const parsed = new URL(registryUrl);
   const registryPrefixes: string[] = [];
   const pathSegments = parsed.pathname
@@ -197,6 +262,7 @@ function getNpmAuthToken(
       for (const line of lines) {
         const trimmed = line.trim();
         // Format: //host[/path]/:_authToken=TOKEN
+        // 形式は //host[/path]/:_authToken=TOKEN となる
         const match = trimmed.match(/^\/\/(.+?)\/:_authToken\s*=\s*(.+)/);
         if (match) {
           const entryPrefix = match[1].replace(/\/$/, '');
@@ -207,12 +273,20 @@ function getNpmAuthToken(
       }
     } catch {
       // .npmrc doesn't exist at this path, continue
+      // このパスに .npmrc が無いので次へ進む
     }
   }
 
   return undefined;
 }
 
+// 【補足】npm レジストリから JSON を取得する汎用関数。`<T>` はジェネリクス（Java と同様の型パラメータ）で、
+// 呼び出し側が期待する型（NpmPackageMetadata）を指定する。ただし実行時の型検証はしない。
+// - 301/302 リダイレクトは再帰呼び出しで追う（最大 NPM_MAX_REDIRECTS 回）。
+//   リダイレクト先が元と同じオリジンのときだけ認証トークンを引き継ぐ（トークン漏えい防止）。
+// - 200 以外はエラー、本文が NPM_METADATA_MAX_BYTES を超えたら打ち切ってエラー。
+// - 中断シグナル（AbortSignal）で中断された場合は signal.reason（中断理由）で reject する。
+// resolveNetworkTarget() が返す Promise の then の中で新しい Promise を作る、コールバック API の Promise 化。
 function fetchNpmJson<T>(
   url: string,
   authToken?: string,
@@ -330,6 +404,14 @@ function fetchNpmJson<T>(
 
 /**
  * Download a file from a URL, following redirects.
+ *
+ * 日本語
+ * リダイレクトを追いながら URL からファイルをダウンロードする。
+ * 【注意: 実装との差異】このコメントは直下の NpmDownloadContext インターフェースではなく、
+ * その次の downloadNpmFileRedirect() 関数の説明になっている（位置がずれている）。
+ * 【補足】NpmDownloadContext は、リダイレクトをまたいで「現在進行中の要求・応答・書き込みファイル」を共有する状態。
+ * downloadNpmFile() のタイムアウト処理が、どの段階にいても進行中のものを destroy() できるようにするため。
+ * requestGeneration は何番目の要求かを数え、古い要求で activeRequest を上書きしないためのカウンター。
  */
 interface NpmDownloadContext {
   activeRequest?: ClientRequest;
@@ -339,6 +421,10 @@ interface NpmDownloadContext {
   timedOut: boolean;
 }
 
+// 【補足】1 回分の HTTP GET を行い、リダイレクトなら自分自身を再帰呼び出しする。
+// 200 なら dest へストリーム書き込み（res.pipe(file)）し、ファイルが閉じたら resolve する。
+// settled フラグで finish / fail がそれぞれ一度だけ効くようにしている（複数のエラーイベント対策）。
+// 受信サイズが NPM_ARCHIVE_DOWNLOAD_MAX_BYTES を超えたら応答とファイルを破棄して失敗にする。
 function downloadNpmFileRedirect(
   url: string,
   dest: string,
@@ -474,6 +560,9 @@ function downloadNpmFileRedirect(
   );
 }
 
+// 【補足】tarball のダウンロード全体に絶対タイムアウト（120 秒）をかけるラッパー。
+// AbortSignal.any() で「呼び出し元の中断シグナル」と「タイムアウト用シグナル」を合成し、どちらでも中断できるようにする。
+// タイムアウト時は context 経由で進行中の要求・応答・ファイルをすべて破棄する。
 function downloadNpmFile(
   url: string,
   dest: string,
@@ -531,6 +620,11 @@ function downloadNpmFile(
 
 /**
  * Download and extract an extension from an npm registry.
+ *
+ * 日本語
+ * npm レジストリから拡張機能をダウンロードして展開する。
+ * 【補足】installMetadata.registryUrl を書き換える副作用がある（後の更新確認で同じレジストリを使うため）。
+ * archiveSafety は archive-safety.ts の展開前チェックの設定（Managed パッケージでは資源上限も強制する）。
  */
 export async function downloadFromNpmRegistry(
   installMetadata: ExtensionInstallMetadata,
@@ -546,11 +640,14 @@ export async function downloadFromNpmRegistry(
   const registryUrl = installMetadata.registryUrl || configuredRegistryUrl;
 
   // Store resolved registry for future update checks
+  // 解決したレジストリを、今後の更新確認のために保存する
   installMetadata.registryUrl = registryUrl;
 
   const authToken = getNpmAuthToken(registryUrl, configuredRegistryUrl);
 
   // Fetch package metadata
+  // パッケージのメタデータを取得する
+  // 【補足】スコープ付き名の `/` は `%2f` にエンコードする（npm レジストリ API の慣習）。
   const encodedName = name.replaceAll('/', '%2f');
   const metadataUrl = `${registryUrl}/${encodedName}`;
   debugLogger.debug(
@@ -566,6 +663,9 @@ export async function downloadFromNpmRegistry(
   );
 
   // Resolve version
+  // バージョンを解決する
+  // 【補足】要求がバージョン番号ならそのまま、dist-tag（beta 等）ならタグが指すバージョン、
+  // 未指定または 'latest' なら latest タグのバージョンを使う。
   let resolvedVersion: string;
   if (requestedVersion && requestedVersion !== 'latest') {
     if (metadata.versions[requestedVersion]) {
@@ -599,11 +699,17 @@ export async function downloadFromNpmRegistry(
   // Only send auth token if the tarball is hosted on the same registry host.
   // Private registries often point dist.tarball at a CDN on a different domain;
   // forwarding the registry token there would leak credentials.
+  //
+  // 日本語
+  // tarball がレジストリと同じホストにある場合だけ認証トークンを送る。
+  // プライベートレジストリでは dist.tarball が別ドメインの CDN を指すことが多く、
+  // そこへレジストリのトークンを転送すると認証情報が漏れてしまう。
   const registryHost = new URL(registryUrl).host;
   const tarballHost = new URL(tarballUrl).host;
   const tarballAuthToken = tarballHost === registryHost ? authToken : undefined;
 
   // Download tarball
+  // tarball をダウンロードする
   const tarballPath = path.join(destination, 'package.tgz');
   await downloadNpmFile(
     tarballUrl,
@@ -615,6 +721,9 @@ export async function downloadFromNpmRegistry(
   signal?.throwIfAborted();
 
   // Extract tarball
+  // tarball を展開する
+  // 【補足】展開前に assertTarArchiveLinksAreSafe() で、展開先の外を指すシンボリックリンク／ハードリンク等が
+  // 無いか検査する（tar 展開によるパストラバーサル対策）。
   await assertTarArchiveLinksAreSafe(tarballPath, signal, archiveSafety);
   signal?.throwIfAborted();
   await tar.x({
@@ -624,6 +733,7 @@ export async function downloadFromNpmRegistry(
   signal?.throwIfAborted();
 
   // npm tarballs contain a `package/` wrapper directory — flatten it
+  // npm の tarball は `package/` というラッパーディレクトリを含むので、平坦化する（中身を一段上に移す）
   const packageDir = path.join(destination, 'package');
   if (fs.existsSync(packageDir)) {
     const entries = await fs.promises.readdir(packageDir);
@@ -639,6 +749,7 @@ export async function downloadFromNpmRegistry(
   }
 
   // Clean up tarball
+  // tarball を削除する
   signal?.throwIfAborted();
   await fs.promises.unlink(tarballPath);
 
@@ -654,6 +765,12 @@ export async function downloadFromNpmRegistry(
 
 /**
  * Check if an npm-installed extension has an update available.
+ *
+ * 日本語
+ * npm からインストールした拡張機能に更新があるか確認する。
+ * 【補足】インストール時に保存した releaseTag（実際にインストールしたバージョン）と、
+ * 追従対象の dist-tag が指す最新バージョンを比較する。どんな例外も ERROR 状態として返し、
+ * 呼び出し元（github.ts の checkForExtensionUpdate()）に例外を伝えない。ただし中断（abort）だけは再送出する。
  */
 export async function checkNpmUpdate(
   installMetadata: ExtensionInstallMetadata,
@@ -681,6 +798,7 @@ export async function checkNpmUpdate(
     );
 
     // If pinned to an exact version, it's always up-to-date
+    // 特定のバージョンに固定されていれば、常に最新とみなす
     if (
       requestedVersion &&
       requestedVersion !== 'latest' &&
@@ -690,6 +808,7 @@ export async function checkNpmUpdate(
     }
 
     // Resolve the target dist-tag (default: "latest")
+    // 追従する dist-tag を決める（既定は "latest"）
     const targetTag =
       requestedVersion && metadata['dist-tags'][requestedVersion]
         ? requestedVersion

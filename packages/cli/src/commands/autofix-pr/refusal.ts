@@ -18,6 +18,13 @@
 // 拒否時は標準エラーの最終行に refused、next、message を含む JSON オブジェクトを1つ出して終了コード1とする。
 // git や gh の失敗、ファイルの読み取り不能など、他のエラーも failed というコードの拒否として扱う。
 
+// 【補足】このファイルの役割: autofix-pr の全ヘルパー共通の「拒否（refusal）」の仕組み。
+// 1. 各ヘルパー（prepare.ts, push.ts, fix.ts, cleanup.ts, ci-log.ts など）は、続行できない状況で
+//    AutofixPrRefusal（コード付きの例外）を throw する。
+// 2. autofix-pr.ts が各サブコマンドを withRefusals() で包み、例外を捕まえて JSON 1 行に変換する。
+// 3. /autofix-pr スキル（LLM エージェント）はその JSON の next フィールドを見て次の行動を決める。
+// エラー文言の解釈を LLM に任せず、機械可読なコードで分岐させるのが設計意図。
+
 import { stripVTControlCharacters } from 'node:util';
 import type { ArgumentsCamelCase, CommandModule } from 'yargs';
 import { writeStderrLine } from '../../utils/stdioHelpers.js';
@@ -71,6 +78,9 @@ export const REFUSAL_CODES = [
   'failed',
 ] as const;
 
+// 【補足】`as const` で配列を読み取り専用のリテラル型タプルにし、`(typeof X)[number]` で
+// その要素のユニオン型（'busy' | 'partial' | ...）を取り出している。
+// Java の enum に近いが、実体はただの文字列で、配列（実行時の値）と型を一か所で定義できる。
 export type RefusalCode = (typeof REFUSAL_CODES)[number];
 
 /**
@@ -124,6 +134,10 @@ const ROUND_COMMANDS = new Set([
   'rerun',
 ]);
 
+// 【補足】ヘルパー名（command）と拒否コードの組み合わせから、スキルが取るべき次の手順を決める。
+// 同じコードでも呼び出し元によって意味が変わる（例: worktree_dirty は sync なら discard、push なら needs_human）。
+// 末尾の default 節は `never` 型への代入で網羅性チェックを行う TS の定番パターン。
+// RefusalCode に新しい値を追加して case を書き忘れると、ここでコンパイルエラーになる。
 export function nextStep(command: string, code: RefusalCode): RefusalNext {
   switch (code) {
     case 'busy':
@@ -169,6 +183,9 @@ export function nextStep(command: string, code: RefusalCode): RefusalNext {
   }
 }
 
+// 【補足】ヘルパーが「想定内の理由で続行しない」ことを表す例外。
+// `readonly code` はコンストラクタ引数に修飾子を付けた「パラメータプロパティ」で、
+// Java でいうフィールド宣言＋コンストラクタ内代入を 1 行で書く TS の省略記法。
 export class AutofixPrRefusal extends Error {
   constructor(
     readonly code: RefusalCode,
@@ -203,6 +220,10 @@ const UNSAFE =
   /[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u200b-\u200f\u2028-\u202e\u2066-\u2069\ufeff]/g;
 /* eslint-enable no-control-regex */
 
+// 【補足】任意の例外を拒否行（RefusalLine）に変換する。AutofixPrRefusal 以外はすべて failed 扱い。
+// メッセージは制御文字を除去した後、JSON 化した長さが MAX_REFUSAL_MESSAGE を超える間、
+// 先頭と末尾を half 文字ずつ残して中央を「…」で省略し、half を半分ずつ縮めて収まるまで繰り返す。
+// （JSON 化でエスケープにより長さが増えるため、単純な切り詰めでなくループで確認している。）
 export function refusalOf(command: string, error: unknown): RefusalLine {
   const code = error instanceof AutofixPrRefusal ? error.code : 'failed';
   const whole = stripVTControlCharacters(
@@ -229,6 +250,9 @@ export function refusalOf(command: string, error: unknown): RefusalLine {
 // ヘルパー command を yargs から実行する形。
 // 拒否は例外にせず標準エラーに JSON 1行で表示する。
 // 例外を出すと CLI の予期しない重大エラー用ハンドラーへ届き、スタックが表示されてしまう。
+// 【補足】元の CommandModule をスプレッドでコピーし、handler だけを try/catch 付きの非同期関数に差し替える
+// デコレーター的なラッパー。終了は process.exit() ではなく process.exitCode = 1 を設定するだけなので、
+// 標準エラーへの書き込みが完了してから Node.js が自然に終了する。
 export function withRefusals(command: CommandModule): CommandModule {
   const name = String(command.command).split(' ')[0];
   return {

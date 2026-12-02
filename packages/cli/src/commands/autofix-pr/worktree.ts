@@ -7,6 +7,14 @@
 // The checks every helper that writes from the autofix worktree makes first.
 // autofix の作業ツリーから書き込みを行うすべてのヘルパーが最初に行う確認。
 
+// 【補足】このファイルの役割: autofix-pr の各ヘルパー（sync.ts, push.ts, prepare.ts, cleanup.ts, snapshot.ts,
+// status.ts）が作業ツリーで git を実行・書き込みする前に使う、検証と git 実行の共通関数群。
+// 背景となる脅威: 修正周期では LLM が PR のコード（信頼できない内容）を作業ツリーで扱う。作業ツリー内の .git や
+// サブモジュールの gitfile を書き換えられると、core.fsmonitor などの設定経由で次の git 実行時に任意コマンドが走りうる。
+// そのため git に尋ねず、ファイルを直接読んで「元のクローンが管理する Git ディレクトリを指しているか」を確かめる。
+// 主な関数: untrustedGitfile / untrustedCheckoutGit / untrustedSubmodules（信頼性検査）、requireWorktree（前提条件の検査）、
+// networkGit / networkGitEnv / remoteRef（リモート通信）、hasUncommittedChanges / checkoutHoldsWork / isAncestor（状態の判定）。
+
 import { execFileSync } from 'node:child_process';
 import { existsSync, lstatSync, readFileSync, realpathSync } from 'node:fs';
 import {
@@ -54,8 +62,15 @@ export function untrustedGitfile(
   } catch {
     // None: git walks up, and finds a git directory a round's code may have
     // planted beside the worktree, naming it as its `core.worktree`.
+    // .git がない場合、git は親ディレクトリへさかのぼって探索する。周期のコードが作業ツリーの横に
+    // 仕込んだ Git ディレクトリが core.worktree でこの作業ツリーを指していれば、それを使ってしまう。
     return `${worktreePath} is not a git worktree: it has no gitfile of its own`;
   }
+  // 【補足】ここからの検証手順:
+  //   1. gitfile の中身（gitdir: <path>）を git と同じ規則で読み取る。
+  //   2. 元のクローンの共通 Git ディレクトリ（--git-common-dir）の worktrees/ 直下にある項目を指しているか確認する。
+  //   3. その項目の gitdir ファイルが、逆にこの作業ツリーの .git を指し返しているか確認する（相互参照の一致）。
+  // どこかで食い違えば理由の文字列を返し、全部通れば null（＝信頼できる）。
   const pointer = gitfilePointer(text);
   if (typeof pointer !== 'string') return `${dotGit} ${pointer.refused}`;
   const common = gitOpt('-C', root, 'rev-parse', '--git-common-dir');
@@ -159,6 +174,8 @@ export function untrustedSubmodules(
 // gitfile が指すパスを git と同じ方法で読む（setup.c の read_gitfile_gently）。
 // 冒頭の gitdir: と空白1つを除き、末尾の改行を取り除いた残りが空白を含めてパスになる。
 // 異なる解釈をすると、git の実際の解決先と検証対象が食い違う可能性がある。
+// 【補足】戻り値はユニオン型 `string | { refused: string }`。呼び出し側は `typeof pointer !== 'string'` という
+// 型ガードで分岐し、以降の行では TypeScript が型を自動で絞り込む（Java の instanceof 後のキャストが不要なイメージ）。
 function gitfilePointer(text: string): string | { refused: string } {
   if (!text.startsWith('gitdir: ')) {
     return { refused: 'is not a gitfile git reads' };
@@ -261,6 +278,8 @@ function untrustedSubmodulesIn(
     } catch {
       return `${dotGit} points to ${pointer}, which does not exist`;
     }
+    // 【補足】relative(common, entry) が空文字列・`..` 始まり・絶対パスなら、entry は common の外側（または common 自体）。
+    // つまり git submodule が管理する場所ではないので信頼しない。
     const inside = relative(common, entry);
     if (
       inside === '' ||
@@ -315,6 +334,9 @@ export function requireWorktree(
   trustRoot: string = root,
   inPlace = false,
 ): void {
+  // 【補足】検査の順序: 存在 → シンボリックリンクでない → 祖先にシンボリックリンクがない → .git の信頼性 →
+  // git から見たトップレベルが自分自身 → 監視用ブランチをチェックアウトしている。
+  // 信頼性検査（untrusted*）を git コマンド実行より前に置いているのが重要で、順序を入れ替えると悪意ある設定を読んでしまう。
   const worktreePath = paths.worktreePath;
   if (!existsSync(worktreePath)) {
     throw new Error(
@@ -495,6 +517,8 @@ export function branchHolder(
 // git worktree prune は古い記録を除くがロック済みのものを残す。
 // git worktree remove はロック済み、.git が消えている、またはクローン自身のチェックアウトなら拒否する。
 // 表示のままどのディレクトリからでも実行できるよう、パスを引用し、作業場所にはそのクローンで直前に git を実行した anchor を指定する。
+// 【補足】戻り値は「…is checked out in <path>」の直後に連結される文の断片（先頭が `. ` や `, `）。
+// 呼び出し元は requireWorktree() の SwitchBackRefused メッセージや cleanup.ts など。
 export function freeing(
   { path, main, stale, locked }: Holder,
   anchor: string,
@@ -516,6 +540,8 @@ export function freeing(
 /** `sync --discard` asked to switch the worktree back to the watch's
  * branch, and git refused: the worktree cannot be cleaned. */
 // sync --discard が監視用ブランチへ戻すよう要求したが git が拒否したため、作業ツリーを片付けられない。
+// 【補足】AutofixPrRefusal（refusal.ts）のサブクラスで、拒否コードは 'failed'。sync.ts の syncLocked() は
+// `instanceof SwitchBackRefused` で捕まえ、例外ではなく synced:false の結果として返す。
 export class SwitchBackRefused extends AutofixPrRefusal {
   constructor(message: string) {
     super('failed', message);
@@ -540,6 +566,9 @@ const USER_TRANSPORT_ENV = [
 
 /** The environment of a git call that reaches a remote, as the user would. */
 // 利用者と同じ方法でリモートに接続する git 呼び出しに渡す環境。
+// 【補足】sanitizedGitEnv()（review/lib/worktree.ts）で危険な GIT_* 環境変数を取り除いた上で、
+// リモート接続・認証に必要な利用者の設定（USER_TRANSPORT_ENV）だけを戻す。GIT_TERMINAL_PROMPT=0 で
+// パスワード入力待ちによるハング（非対話実行で永久に止まること）を防ぐ。
 export function networkGitEnv(): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {
     ...sanitizedGitEnv(),
@@ -573,6 +602,8 @@ export function networkGit(args: string[]): string {
 // git ls-remote で target の ref が指すコミットを取得する。
 // リモートを読めなければ undefined、読めても参照がなければ null。
 // ls-remote は末尾が一致する長い参照も返し、その行が先になることがあるため、指定した ref 自体の行だけを使う。
+// 【補足】戻り値は `string | null | undefined` の 3 状態。undefined（読めない）と null（存在しない）を区別し、
+// 呼び出し元（push.ts, snapshot.ts, cleanup.ts）が「通信失敗」と「ブランチ削除済み」を別扱いできるようにしている。
 export function remoteRef(
   target: string,
   ref: string,
@@ -628,6 +659,8 @@ export function checkoutHoldsWork(path: string): boolean | null {
   );
   if (status === null) return null;
   const records = status.split('\0').filter((record) => record !== '');
+  // 【補足】porcelain v1 の各レコードは `XY <path>`（先頭 2 文字が状態、3 文字目が空白）。
+  // `??` は未追跡ファイルなので、record.slice(3) がパスになる。
   const onlyWatchDir = (record: string) =>
     record.startsWith('??') && isUnderQwen(record.slice(3));
   if (records.some((record) => !onlyWatchDir(record))) return true;
@@ -680,6 +713,8 @@ export function hasUncommittedChanges(worktreePath: string): boolean {
  */
 // 作業ツリーで ancestor が descendant の祖先か同じコミットかを調べる。
 // git の終了コード1は否定を意味し、他の異常終了では判定できない。
+// 【補足】`git merge-base --is-ancestor` の終了コードで判定する。gitProbe は例外を投げず status を返すヘルパー。
+// sync.ts の分岐（早送り可能か、履歴が書き換えられたか）の中心となる判定。
 export function isAncestor(
   worktreePath: string,
   ancestor: string,

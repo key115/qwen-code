@@ -942,9 +942,17 @@ interface TurnAnatomy {
  * the documentation regions that depend on both, then the lexer's view of the
  * remaining prose, then the example regions. Every guard downstream reads this
  * object; none of them re-derives a mask or rescans the text for itself.
+ *
+ * 日本語
+ * ターンに関するすべての構造的な事実を、依存関係の順に一度だけ導出する: 要素の対応付け、
+ * 次にパラメーターのデータが持つ区間、次にフェンスの状態、次にその両方に依存する文書化領域、
+ * 次に残りの文章に対する字句解析器の見方、最後に example 領域。後段のすべてのガードはこのオブジェクトを読み、
+ * どのガードも自分で覆い隠し（マスク）を導出し直したりテキストを再走査したりしない。
  */
 function deriveTurnAnatomy(text: string): TurnAnatomy {
   const pairing = pairElements(text);
+  // 【補足】閉じたパラメーター要素のうち、他の要素の内側に入れ子になっていない最も外側のものだけを
+  // 値の区間（valueSpans）として採用する（開始位置順に並べ、前の区間の内側で始まるものは捨てる）。
   const valueSpans: Span[] = [];
   let valueEnd = 0;
   for (const span of [...pairing.closed].sort(
@@ -973,6 +981,17 @@ function deriveTurnAnatomy(text: string): TurnAnatomy {
   // fail-open this module exists to prevent. A block is only quoted markup
   // when the value it starts inside ends before the turn does (see #13492's
   // truncated-stream cases).
+  // ストリームが閉じた値は、どこから見てもデータである。閉じなかった値は、コメントの走査にとってはデータ —
+  // その内部は依然として値のデータとして扱われるので、そこにある終端記号でコメントは終わらず、その中で始まる
+  // 閉じていないコメントがターンの残りを拒否してはならない — だが、文書化のマーカー自体を隠してはならない:
+  // 隠すと、途中で切れたストリームの後にあるマーカーが、その後ろのすべてを守るのを黙ってやめてしまう。
+  // それこそがこのモジュールが防ぐために存在する「安全側に倒れない失敗（fail-open）」である。ブロックが
+  // 引用されたマークアップとみなされるのは、それが始まる値がターンの終わりより前に終わる場合だけである
+  // （#13492 の途中で切れたストリームのケースを参照）。
+  //
+  // 【補足】ここでは、呼び出しの直接の子なのに閉じられていないパラメーター（owned）について、
+  // 「開始位置 〜 所属する呼び出しの終了タグ（または次の呼び出し終了タグ、無ければ末尾）」を openValueSpans とし、
+  // 所属する呼び出しが閉じていればその範囲を blockSkipSpans にも加える。
   const openValueSpans: Span[] = [];
   const blockSkipSpans: Span[] = [...valueSpans];
   let closerIndex = 0;
@@ -994,6 +1013,7 @@ function deriveTurnAnatomy(text: string): TurnAnatomy {
     ]);
     if (owner.close !== null) blockSkipSpans.push([start, owner.close]);
   }
+  // 【補足】ここから依存順に導出: データ区間 → 行インデックス → フェンス表 → 文書化領域 → example 領域。
   const dataSpans = mergeSpans(valueSpans);
   const lines = buildLineIndex(text, dataSpans);
   const fences = buildFenceTable(lines);
@@ -1023,6 +1043,22 @@ function deriveTurnAnatomy(text: string): TurnAnatomy {
  * indented code blocks are skipped: they document the format rather than
  * emitting a tool call. See #8003.
  * Returns an array of extracted tool calls, or an empty array if none found.
+ *
+ * 日本語
+ * プレーンテキストの内容から XML 風のツール呼び出しを抽出する。
+ * フェンスの中、明示的な example ラッパーの中、HTML コメントの中、インデントされたコードブロックの中にある
+ * 呼び出しブロックは飛ばす: それらはツール呼び出しを発行しているのではなく、書式を説明しているからである。#8003 を参照。
+ * 抽出したツール呼び出しの配列を返す。見つからなければ空配列。
+ *
+ * 【補足】処理の流れ（各ブロック候補について）:
+ *   1. TOOL_CALL_PATTERN で候補を見つけ、引用されたマークアップの内側で始まるものは飛ばす
+ *   2. 開始タグの境界を引用符の対応で検証（正規表現の境界と食い違えばそのブロックだけ捨てる）
+ *   3. 呼び出しを引用している値の中に落ちた終了タグは、その値の後ろの終了タグまで延長する
+ *   4. パラメーターを抽出（同名の重複があればブロックを捨てる）し、値をデコード・解析する
+ *   5. 延長で飲み込んだ範囲に自分のパラメーター以外が含まれる、閉じていない呼び出し開始タグが残る、
+ *      パラメーター外にタグやフェンスがある、のいずれかならブロックを捨てる
+ *   6. 最後に、文書化領域・フェンス・example 領域にかかるブロックを除外する
+ * 捨てたときは TOOL_CALL_PATTERN.lastIndex を調整して、次の候補の探索位置を決めている。
  */
 function recoverableToolCallBlocks(text: string): ToolCallBlock[] {
   const {
@@ -1049,6 +1085,10 @@ function recoverableToolCallBlocks(text: string): ToolCallBlock[] {
     // whenever the name attribute opens with one quote character and closes
     // with the other — the name group's delimiters are independent classes —
     // which silently drops every parameter before that offset.
+    // `match[0]` はちょうど「開始タグ + 本体 + 終了タグ」なので、本体の長さが、このブロックの開始タグと
+    // パラメーターとの区切りを決める。区切り位置を走査で求めると、name 属性が一方の引用符で始まり
+    // もう一方の引用符で終わる場合 — name グループの区切り文字は独立した文字クラスなので起こり得る —
+    // に本体の内側のオフセットを返してしまい、そのオフセットより前のパラメーターがすべて黙って失われる。
     let closeStart = match.index + match[0].length - closeTag.length;
     const lazyCloseStart = closeStart;
     const paramsStart = lazyCloseStart - (match[2] ?? match[4]).length;
@@ -1059,12 +1099,18 @@ function recoverableToolCallBlocks(text: string): ToolCallBlock[] {
       // attribute. Reject the block without costing the turn, and resume at
       // the flat match end: any offset inside the block comes from the same
       // quote-pairing walk just distrusted and can re-enter its body.
+      // 信用できないのはこのブロックの境界だけ: name に引用符の連続があると引用符で囲まれていない `>` が
+      // 無くなるか、引用符の対応によって平坦な境界が属性の内側に入ってしまう。ターン全体を犠牲にせず
+      // このブロックだけを拒否し、平坦な一致の終わりから再開する: ブロック内側のどのオフセットも、
+      // いま信用しなかった引用符の対応付けの走査から得たものであり、本体に再び入り込み得るため。
       TOOL_CALL_PATTERN.lastIndex = match.index + match[0].length;
       continue;
     }
     // A value the block quotes a call in owns the flat close that landed
     // inside it; the block's own closer is the first one past that value. The
     // spans are sorted and disjoint and `closeStart` only moves forward.
+    // ブロックが呼び出しを引用している値は、その内側に落ちた平坦な終了タグを所有する。ブロック自身の
+    // 終了タグは、その値を過ぎた最初のものである。区間は整列済みで重ならず、`closeStart` は前にしか進まない。
     for (const [start, end] of quotedValueSpans) {
       if (end <= closeStart) continue;
       if (start > closeStart) break;
@@ -1079,6 +1125,8 @@ function recoverableToolCallBlocks(text: string): ToolCallBlock[] {
     const blockEnd = closeStart + closeTag.length;
     TOOL_CALL_PATTERN.lastIndex = blockEnd;
 
+    // 【補足】Object.create(null) はプロトタイプを持たない空オブジェクト。パラメーター名が "__proto__" や
+    // "toString" でも、組み込みプロパティと衝突しない（`paramName in args` の判定も正しく働く）。
     const args: Record<string, unknown> = Object.create(null) as Record<
       string,
       unknown
@@ -1086,16 +1134,21 @@ function recoverableToolCallBlocks(text: string): ToolCallBlock[] {
     let outsideParameters = '';
     let cursor = 0;
     // Text-coordinate spans of the parameter elements this block consumed.
+    // このブロックが消費したパラメーター要素の、テキスト座標での区間。
     const parameterSpans: Array<[number, number]> = [];
     // Only the values this block's own scan consumed may be excised from
     // `unquotedParameters`: excising a value that merely lies inside the block
     // hides a call opener the flat scan dispatched verbatim inside an argument.
+    // `unquotedParameters` から取り除いてよいのは、このブロック自身の走査が消費した値だけ: 単にブロックの
+    // 内側にあるだけの値を取り除くと、平坦な走査が引数の中にそのまま流し込んだ呼び出しの開始タグが隠れてしまう。
     const consumedValueSpans: Array<[number, number]> = [];
     let duplicateParameter = false;
     PARAMETER_PATTERN.lastIndex = 0;
     let paramMatch: RegExpExecArray | null;
     while ((paramMatch = PARAMETER_PATTERN.exec(paramsBlock)) !== null) {
       const parameterStart = paramsStart + paramMatch.index;
+      // 【補足】深さ対応付けで確定した値の区間がこの要素と同じ位置から始まるなら、正規表現の最短一致ではなく
+      // その区間を値の範囲として採用する（値の中に </parameter> が入れ子になっていても正しく切り出せる）。
       const owned = ownedValueSpans.find(
         ([start, end]) => start === parameterStart && end <= closeStart,
       );
@@ -1117,6 +1170,8 @@ function recoverableToolCallBlocks(text: string): ToolCallBlock[] {
       // A second element with the same name would silently overwrite the
       // first, and the advance can pull a stray element behind a quoted value
       // into the block. Duplicate names are ambiguous, so reject the block.
+      // 同じ名前の 2 つ目の要素は 1 つ目を黙って上書きしてしまい、また延長処理によって引用された値の後ろにある
+      // 迷子の要素がブロックに引き込まれることもある。名前の重複は曖昧なので、ブロックを拒否する。
       if (paramName in args) {
         duplicateParameter = true;
       } else {
@@ -1142,6 +1197,10 @@ function recoverableToolCallBlocks(text: string): ToolCallBlock[] {
     // every parameter behind it and reinserts the block's own markup into the
     // visible turn. What the advance swallowed must therefore be nothing but
     // the block's own parameter elements and the values inside them.
+    // 延長処理が飛び越えてよいのは、このブロックが所有する領域だけ: 後方の終了タグの探索には制限が無いので、
+    // これが無いと、後に続く文章で言及されただけの終了タグにまでブロックが結び付き、その後ろのパラメーターが
+    // すべて黙って失われ、ブロック自身のマークアップが表示されるターンに再び挿入されてしまう。したがって、
+    // 延長処理が飲み込んだものは、ブロック自身のパラメーター要素とその中の値だけでなければならない。
     if (
       closeStart > lazyCloseStart &&
       textOutside(text, parameterSpans, lazyCloseStart, closeStart).trim() !==
@@ -1157,6 +1216,14 @@ function recoverableToolCallBlocks(text: string): ToolCallBlock[] {
     // inside an accepted value is that value's own text — a value may document
     // this syntax literally — and counting it as unclosed rejected the intact
     // call, which then never ran and left its raw markup visible.
+    // 終了タグの欠落によって、後のブロックのパラメーターを借りたり、早すぎる位置で一致した function の
+    // 終了タグより前の引数だけを復元したりしてはならないので、パラメーターが消費しなかった呼び出しの開始タグは
+    // 拒否する。終了タグを借りたとみなすのは、飲み込んだ領域に入れ子の呼び出しが含まれる場合だけ:
+    // 受け入れた値の中の開始タグはその値自身のテキストであり — 値はこの構文を文字どおり説明していることがある —
+    // それを閉じていないものとして数えると、無傷の呼び出しが拒否され、実行されずに生のマークアップが
+    // 表示されたままになっていた。
+    // 【補足】3 つの条件: (1) 値の外に呼び出し開始タグが残っている、(2) パラメーター要素の外に呼び出し・
+    // パラメーターのタグがある、(3) パラメーター要素の外にコードフェンス行がある。
     if (
       /<(?:function|invoke)(?:[\s=>]|$)/.test(unquotedParameters) ||
       /<\/?(?:function|invoke|parameter)(?:[\s=>]|$)/.test(outsideParameters) ||
@@ -1166,6 +1233,7 @@ function recoverableToolCallBlocks(text: string): ToolCallBlock[] {
       continue;
     }
 
+    // 【補足】パラメーターが 1 つも無いブロックは復元しない（tryRecoverXmlToolCalls の説明にあるとおり、文章として残す）。
     if (toolName && Object.keys(args).length > 0) {
       blocks.push({
         name: toolName,
@@ -1182,6 +1250,11 @@ function recoverableToolCallBlocks(text: string): ToolCallBlock[] {
       // Both ends, like the fence and example guards below: a comment opener
       // inside the block's own body masks its tail, so probing only `start`
       // dispatches a call the module just classified as documentation.
+      // 下のフェンスと example のガードと同じく両端を調べる: ブロック自身の本体の中にあるコメント開始記号が
+      // その後半を覆い隠すので、`start` だけを調べると、このモジュールが文書化と分類したばかりの呼び出しを
+      // 実行してしまう。
+      // 【補足】example については、ブロックの末尾が example 領域内でも、その領域の開始位置がブロック自身の
+      // パラメーター値の中にある場合（値が <example> を含んでいるだけ）は除外しない。
       !spanContains(documentationSpans, start) &&
       !spanContains(documentationSpans, end - 1) &&
       !fences.insideFence(start) &&
@@ -1198,6 +1271,8 @@ function recoverableToolCallBlocks(text: string): ToolCallBlock[] {
   );
 }
 
+// 【補足】復元可能なツール呼び出しを { name, args } の配列として返す公開関数（位置情報は落とす）。
+// 【推測】主にテストや外部からの検証用で、本番の復元経路は tryRecoverXmlToolCalls() を使う。
 export function extractXmlToolCalls(text: string): ExtractedToolCall[] {
   return recoverableToolCallBlocks(text).map(({ name, args }) => ({
     name,
@@ -1211,6 +1286,15 @@ export function extractXmlToolCalls(text: string): ExtractedToolCall[] {
  * functionCall parts and the remaining text (with recovered XML
  * blocks removed). Parameterless tool-call blocks are preserved as
  * plain text since extractXmlToolCalls intentionally skips them.
+ *
+ * 日本語
+ * XML 形式のテキスト内容からツール呼び出しの復元を試みる。XML のツール呼び出しが見つかり、それが内容の
+ * 大部分を占めていれば、functionCall パートと、残りのテキスト（復元した XML ブロックを取り除いたもの）を返す。
+ * パラメーターの無い呼び出しブロックは、extractXmlToolCalls が意図的に飛ばすので、プレーンテキストのまま残る。
+ *
+ * 【補足】「大部分を占める」の判定: どのブロックにも属さない文章（proseOnly）がテキスト全体の 80% を超えるなら、
+ * 書式の説明が主の文章とみなして復元しない。復元した呼び出しには `xml-recovered-<連番>-<時刻>` という ID を付ける。
+ * 呼び出し元: packages/core/src/core/llm-chat.ts（ストリーム終了後、構造化されたツール呼び出しが無かった場合）。
  */
 export function tryRecoverXmlToolCalls(text: string): {
   recovered: boolean;
@@ -1233,6 +1317,10 @@ export function tryRecoverXmlToolCalls(text: string): {
   // that markup to prose refused a turn whose only call was recovered. Text
   // that merely looks like a tag stays prose, as it does on the base. See
   // #13492.
+  // この計測は、どのブロックも主張しなかった部分だけを文章として数え、その境界は引数の抽出と同じ完全なもの
+  // を使う: 拒否されたブロックは、最短一致のパターンが対としてしか削除できない開始タグを残すので、
+  // そのマークアップを文章に計上すると、唯一の呼び出しが復元されたターンを拒否してしまっていた。
+  // タグに見えるだけのテキストは、元の挙動と同じく文章のままとする。#13492 を参照。
   const proseRanges: Array<[number, number]> = [...removedRanges];
   TOOL_CALL_PATTERN.lastIndex = 0;
   let claimed: RegExpExecArray | null;
@@ -1246,11 +1334,15 @@ export function tryRecoverXmlToolCalls(text: string): {
   if (text.length > 0 && proseOnly.length / text.length > 0.8) {
     return { recovered: false, functionCallParts: [], remainingText: text };
   }
+  // 【補足】呼び出しを取り除いた結果、中身が空になった <tool_call></tool_call> / <function_calls></function_calls>
+  // ラッパーも取り除く。ただし元のテキストで最初から空だったもの（例として書かれたもの）は残す。
+  // 3 行以上の連続改行は 2 行にまとめる。
   const remainingText = withoutRecoveredCalls
     .replace(
       /<tool_call>\s*<\/tool_call>|<function_calls>\s*<\/function_calls>/g,
       (wrapper, offset: number) => {
         // Map back before stripping calls so originally empty examples survive.
+        // 呼び出しを取り除く前の位置に対応付け直し、元から空だった例が残るようにする。
         let originalOffset = offset;
         for (const [start, end] of removedRanges) {
           if (start > originalOffset) break;

@@ -177,8 +177,8 @@ export function resolvePolicyToolSettings(
  * 残り時間を返し、下限は 1ms とする。これで runFfmpeg は常に正のタイムアウトを受け取り、予算を使い切った
  * パスはすぐに失敗する。
  * 【補足】戻り値はクロージャ（関数）で、deadline をキャプチャして状態を保持する。
- * 使用例: extract-keyframes.ts / extract-audio.ts で `const budget = createPolicyToolTimeoutBudget(ms)` とし、
- * 各 ffmpeg 実行時に `budget()` を呼ぶ。
+ * 使用例: downscale-video.ts / extract-keyframes.ts / caption-audio.ts で
+ * `const remainingTimeoutMs = createPolicyToolTimeoutBudget(ms)` とし、各 ffmpeg 実行・リクエスト時に呼ぶ。
  */
 export function createPolicyToolTimeoutBudget(totalMs: number): () => number {
   let deadline: number | undefined;
@@ -297,8 +297,20 @@ export abstract class BaseMediaPolicyTool<
    * config stores one normalized settings object per initialize() — so the
    * result is memoized on that object's identity, and a re-initialize
    * (which swaps the object) recomputes naturally.
+   *
+   * 日本語
+   * モデルに見せる宣言（決定事項 D6）: すべての宣言公開面が読む唯一の射影点。元のスキーマから
+   * `modelAccess.lockedArguments` のキーを除き、`modelAccess.parameterSchema` が設定されていればそれに絞り込み、
+   * 任意の説明文の上書きを適用したもの。検証（validation）は意図的にこの射影を使わない
+   * （{@link validateToolParams} 参照）。
+   *
+   * 射影は（元スキーマ, 設定オブジェクト）に対して純粋（同じ入力なら同じ結果）で、設定は initialize() ごとに
+   * 正規化された設定オブジェクトを 1 つ保持する — そのため結果はそのオブジェクトの同一性でメモ化され、
+   * 再 initialize（オブジェクトが差し替わる）があれば自然に再計算される。
+   * 【補足】射影の実体は packages/core/src/omni/policy/model-access.ts の projectMediaPolicyToolDeclaration()。
    */
   override get schema(): FunctionDeclaration {
+    // 【補足】`!==` による参照比較なので、設定が再読み込みされて別オブジェクトになった時だけ再計算される。
     const settings = this.configView.getOmniPolicyToolsSettings?.();
     if (!this.projectedSchema || this.projectedSchema.settings !== settings) {
       this.projectedSchema = {
@@ -320,6 +332,12 @@ export abstract class BaseMediaPolicyTool<
    * `schema` a narrowed view (lockedArguments removed), while validation
    * must keep accepting the harness-injected arguments the projection
    * hides (policy design §9.4).
+   *
+   * 日本語
+   * モデルに見せる `schema` ゲッターではなく、ツールの「元の」パラメータスキーマに対して検証する:
+   * Stage B の modelAccess 射影は `schema` を絞り込んだビュー（lockedArguments を除いたもの）にするが、
+   * 検証は射影が隠したハーネス注入の引数も引き続き受け付けなければならない（ポリシー設計 §9.4）。
+   * 【補足】スキーマ検証（型・必須）→ 値レベル検証（validateToolParamValues）の 2 段階。エラー文字列 or null を返す。
    */
   override validateToolParams(params: TParams): string | null {
     const errors = SchemaValidator.validate(this.parameterSchema, params);
@@ -419,7 +437,7 @@ const MAX_OUTPUT_STEM_LENGTH = 48;
  * {@link policyOutputFileName} が `inputPath` から派生するすべての成果物の先頭に付ける、無害化（sanitize）
  * 済みの元ファイル語幹。ツールが自分の出力の正確な接頭辞を再構成できるよう公開している（例: ディスク上に
  * ある同じ元ファイル由来の過去成果物を数える）。無害化ルールを重複実装せずに済む。
- * 【補足】呼び出し元の例: extract-keyframes.ts（既存キーフレームの番号付けに使用）。
+ * 【補足】呼び出し元の例: clip-video.ts（同じ元動画の既存クリップ数を数えるソフト予算に使用）。
  */
 export function policyOutputStem(inputPath: string): string {
   const raw = path.basename(inputPath, path.extname(inputPath));
@@ -604,6 +622,13 @@ export function ffmpegFailureMessage(
  * output path, and exactly one lossy media artifact whose
  * `metadata.omniDisclosure` carries the disclosure text the orchestrator
  * validates and delivers adjacent to the media (decision D8).
+ *
+ * 日本語
+ * ポリシーツールの成功結果: モデル向けの要約と出力の絶対パス、そして非可逆（lossy）なメディア成果物を
+ * ちょうど 1 つ含む。その `metadata.omniDisclosure` には開示テキストが入り、オーケストレーターがそれを検証して
+ * メディアのすぐ隣に配信する（決定事項 D8）。
+ * 【補足】「開示（disclosure）」は、元メディアからどう劣化させたか（例: 解像度を縮小した、切り出した）を
+ * モデルに正直に伝えるための文。モデルが劣化版を原本と誤解しないようにする。
  */
 export function mediaPolicyToolSuccess(args: {
   outputDir: string;
@@ -614,7 +639,8 @@ export function mediaPolicyToolSuccess(args: {
   sizeBytes: number;
   disclosure: string;
   /** `metadata.omniRole` label (e.g. 'transcript' for the §6.2 transcript
-   * protocol); omitted for plain media derivatives. */
+   * protocol); omitted for plain media derivatives.
+   * （`metadata.omniRole` のラベル（例: §6.2 の文字起こしプロトコル用の 'transcript'）。通常のメディア派生物では省略する。） */
   role?: string;
 }): ToolResult {
   const outputPath = path.join(args.outputDir, args.outputFileName);
@@ -624,6 +650,8 @@ export function mediaPolicyToolSuccess(args: {
     title: args.title,
     // Relative to the invocation's staging directory — the orchestrator
     // resolves and re-validates containment before promotion.
+    // （呼び出しのステージングディレクトリからの相対パス — オーケストレーターは昇格（promotion）前に
+    // パスを解決し、ディレクトリ内に収まっていることを再検証する。）
     workspacePath: args.outputFileName,
     mimeType: args.mimeType,
     sizeBytes: args.sizeBytes,

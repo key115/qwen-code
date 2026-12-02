@@ -7,6 +7,13 @@
 import { AuthType } from '../../core/contentGenerator.js';
 import type { ProviderConfig } from '../types.js';
 
+// 【補足】このファイルの役割: Kimi（Moonshot AI、OpenAI 互換 API）のプロバイダープリセット定義。
+// 【補足】このファイルは ../all-providers.ts の ALL_PROVIDERS に登録され、CLI の認証ダイアログ（AuthDialog）と
+// プロバイダー設定ウィザード（packages/cli/src/ui/auth/）から参照される。各フィールドの意味は ../types.ts の ProviderConfig を参照。
+// baseUrl は International / China の 2 つから選択する。
+// reasoning の書き方は 2 通り: efforts（推論強度の段階を選べる）と toggleOnly: true（オン/オフのみ）。
+// canDisable: false と thinkingMandatory: true は「思考を無効化できないモデル」であることを表し、
+// 無効化用のフィールドをリクエストに付けないようにする。
 export const moonshotProvider: ProviderConfig = {
   id: 'moonshot',
   label: 'Kimi (Moonshot AI) API Key',

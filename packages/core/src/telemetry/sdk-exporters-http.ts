@@ -13,6 +13,19 @@
  * `sdk-impl.ts#startTelemetrySdk`, so telemetry-enabled processes using the
  * gRPC or file exporters skip this chain entirely. Do not import this module
  * statically.
+ *
+ * 日本語
+ * OTLP HTTP エクスポーターの構築部分（issue #7264、#4748 の続き）。
+ *
+ * HTTP プロトコルのエクスポーターと、それを通じて共有の OTLP シリアライズ層
+ * （otlp-transformer + otlp-exporter-base。バンドル後 約 0.9 MiB）をこのモジュールが抱える。
+ * 必ず `sdk-impl.ts#startTelemetrySdk` 内の動的 `import()` 経由でのみ読み込むこと。そうすれば
+ * gRPC やファイルのエクスポーターを使うテレメトリ有効プロセスはこの一式を丸ごと読み込まずに済む。
+ * このモジュールを静的 import しないこと。
+ *
+ * 【補足】このファイルの役割: OTLP プロトコルが 'http' のとき、信号ごと（traces/logs/metrics）に
+ * 別々の URL へ送るエクスポーターを作る。URL が undefined の信号はエクスポーターを作らない。
+ * gRPC 版と違い、信号ごとに URL を分けられるのが特徴（otlp-urls.ts で各 URL を解決）。
  */
 
 import { OTLPTraceExporter as OTLPTraceExporterHttp } from '@opentelemetry/exporter-trace-otlp-http';
@@ -24,6 +37,8 @@ import {
   type LogToSpanDiagnosticsSink,
 } from './log-to-span-processor.js';
 
+// 【補足】tracesUrl/logsUrl/metricsUrl は sdk-impl.ts で解決済みの各信号の送信先。
+// logToSpan はログ用エンドポイントが無い場合の「ログ→スパン変換ブリッジ」の設定。
 export interface HttpExporterOptions {
   tracesUrl: string | undefined;
   logsUrl: string | undefined;
@@ -59,6 +74,12 @@ export function createHttpExporters(
     // Bridge: no logs endpoint but traces endpoint exists.
     // Convert log records to spans. Use a dedicated trace exporter so the
     // bridge owns its own forceFlush/shutdown lifecycle.
+    // ブリッジ: ログ用エンドポイントは無いがトレース用エンドポイントはある場合。
+    // ログレコードをスパンに変換して送る。専用のトレースエクスポーターを使うことで、
+    // ブリッジが自身の forceFlush/shutdown のライフサイクルを独立して持てるようにする。
+    // 【補足】例えばトレースしか受け付けないバックエンド（Jaeger 等）でもログ由来の
+    // イベントを見られるようにするための仕組み。詳細は log-to-span-processor.ts。
+    // `...(cond && {...})` は cond が偽ならプロパティを追加しない条件付きスプレッドの書き方。
     logToSpanProcessor = new LogToSpanProcessor(
       new OTLPTraceExporterHttp({ url: tracesUrl }),
       {

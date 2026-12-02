@@ -14,6 +14,23 @@ import {
   type RemoteAccessService,
 } from '../remote-access.js';
 
+// 【補足】このファイルの役割: LAN 上の別端末からデーモンへ接続するための「リモートアクセス入口」を
+// 管理する HTTP ルートを登録する。実処理は packages/cli/src/serve/remote-access.ts の RemoteAccessService。
+//   GET  /remote-access               : 状態取得（管理権限が無ければ active だけを返す）
+//   POST /remote-access/enable        : リモート用リスナーを開く（address / port / origins を指定可）
+//   POST /remote-access/disable       : リスナーを閉じる
+//   POST /remote-access/reveal        : 接続用トークンを含む状態を返す
+//   POST /remote-access/reset-token   : トークンを再発行する
+//   POST /remote-access/origins       : 許可するオリジン（Origin ヘッダー）一覧を更新する
+// 登録元は packages/cli/src/serve/server.ts。
+
+// 【補足】canManage: 管理操作を許可する条件（すべて満たす必要がある）:
+//   1. デーモンのプライマリ待ち受けアドレスがループバックである（外部公開構成なら外部で設定済みとみなし管理不可）
+//   2. プライマリリスナー経由（リモート用リスナーやペアリング用リスナー経由ではない）
+//   3. 接続元ソケットのアドレスがループバック（同じマシンからの操作）
+//   4. 運用者権限（operator authority）を持つ要求である（auth.ts の requestHasOperatorAuthority）
+// つまり「このマシン上の正規のローカル設定画面」からしか操作できない。リモート端末から自分で
+// トークンを読み出したり権限を広げたりできないようにするためのセキュリティ境界。
 export function registerRemoteAccessRoutes(
   app: Application,
   deps: {
@@ -34,6 +51,8 @@ export function registerRemoteAccessRoutes(
     requestHasOperatorAuthority(req, deps.trustedLoopbackMode);
 
   // This is process-global administration, never selected-workspace state.
+  // これはプロセス全体の管理機能であり、選択中のワークスペースの状態では決してない。
+  // 【補足】トークン等を含むので Cache-Control: no-store でブラウザ等にキャッシュさせない。
   app.get('/remote-access', (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     if (!canManage(req)) {
@@ -51,6 +70,10 @@ export function registerRemoteAccessRoutes(
     });
   });
 
+  // 【補足】5 つの操作ルートを for ループでまとめて登録する。`as const` により action の型が
+  // 'enable' | 'disable' | ... のリテラルユニオンになり、下の三項演算子の分岐を型安全に書ける。
+  // 各ルートの共通処理: strict な mutate ゲート → canManage で 403 → ドレイン中なら 503 →
+  // ボディ検証（address は文字列、port は数値、origins は文字列配列）→ サービス呼び出し。
   for (const action of [
     'enable',
     'disable',
@@ -117,6 +140,7 @@ export function registerRemoteAccessRoutes(
                     : deps.service.reveal();
           res.json({ ...status, canManage: true, externallyConfigured });
         } catch (error) {
+          // 【補足】RemoteAccessError（入力不正・状態の競合など想定内のエラー）は 409 とコードを返す。
           if (error instanceof RemoteAccessError) {
             res.status(409).json({ code: error.code, error: error.message });
             return;
@@ -125,6 +149,11 @@ export function registerRemoteAccessRoutes(
           // carry internal detail such as an absolute server path. Log it for
           // the operator and answer the client with a generic message instead
           // of echoing the raw error (R1-6).
+          //
+          // 日本語
+          // 想定外の失敗（例: 起動後に証明書ファイルが削除された）は、サーバー上の絶対パスなどの内部情報を
+          // 含み得る。運用者向けにはログへ記録し、クライアントには生のエラーをそのまま返さず汎用メッセージで
+          // 応答する（R1-6）。
           writeStderrLineSafe(
             `qwen serve: remote access operation failed: ${
               error instanceof Error

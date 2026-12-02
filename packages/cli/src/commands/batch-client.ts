@@ -12,11 +12,18 @@
 // エージェントが用意する Batch ワークフロー（batch-workflow.ts）用の DashScope Batch API の HTTP クライアント。
 // 共通の fetch 処理で失敗時の HTTP ステータスを伝える。
 // プロバイダーによる明確な拒否（4xx）と、受理後にソケットが切れた場合や 5xx など成否不明の場合では復旧方法が正反対なので、両者を区別できるようにする。
+
+// 【補足】このファイルの役割: OpenAI 互換の Batch API（/files と /batches）を呼ぶ薄い HTTP クライアント。
+// - 唯一の利用元は batch-workflow.ts（submit / collect / cancel / retry などの処理）。
+// - 接続先とキーは BatchEndpoint（batch.ts で定義: apiKey, baseUrl, model）で受け取る。
+// - 失敗時は status 付きの BatchApiError を投げ、呼び出し側が 4xx（確実な拒否）と 5xx・切断（成否不明）を区別する。
+// - Node.js 標準の fetch / FormData / Blob（Web API 互換）を使っており、外部 HTTP ライブラリには依存しない。
 import fs from 'node:fs';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import type { BatchEndpoint, BatchJob } from './batch.js';
 
+// 【補足】バッチジョブの終端状態（これ以上変化しない状態）の集合。batch-workflow.ts でポーリングを終えるかの判定に使う。
 export const SETTLED_STATUSES = new Set([
   'completed',
   'failed',
@@ -65,6 +72,8 @@ export function assertValidWindow(window: string): void {
   }
 }
 
+// 【補足】標準の Error に任意の HTTP ステータスを足した型。interface で Error を拡張し、
+// batchRequest() 内で `error.status = ...` と後付けする（Java のように専用の例外クラスを作らない軽量な書き方）。
 export interface BatchApiError extends Error {
   status?: number;
 }
@@ -79,6 +88,9 @@ export interface BatchApiError extends Error {
 const BATCH_ROUTE =
   /^\/(?:batches|files)(?:\/[A-Za-z0-9][A-Za-z0-9._-]*(?:\/(?:cancel|content))?)?(?:\?[A-Za-z0-9_=&.-]*)?$/;
 
+// 【補足】全リクエスト共通の入口。手順: 1) ルートを BATCH_ROUTE で検証 → 2) Authorization: Bearer ヘッダーを付けて fetch →
+// 3) 2xx 以外なら本文の先頭 500 文字を含む BatchApiError を投げる。
+// ヘッダーは `{ Authorization, ...init.headers }` の順で合成するので、呼び出し側が同名ヘッダーを渡すと上書きできる。
 export async function batchRequest(
   ep: BatchEndpoint,
   route: string,
@@ -117,6 +129,8 @@ export async function uploadBatchJsonl(
   ).json()) as { id: string };
 }
 
+// 【補足】アップロード済みファイル ID を入力としてバッチジョブを作成する。エンドポイントは常に /v1/chat/completions。
+// `as BatchJob` は型アサーションで、応答 JSON の形を検証せずにその型として扱う（実行時チェックは行わない）。
 export async function createBatchJob(
   ep: BatchEndpoint,
   inputFileId: string,
@@ -135,9 +149,12 @@ export async function createBatchJob(
   ).json()) as BatchJob;
 }
 
+// 【補足】ジョブの現在状態を 1 件取得する（ポーリング用）。
 export const getBatchJob = async (ep: BatchEndpoint, id: string) =>
   (await (await batchRequest(ep, `/batches/${id}`)).json()) as BatchJob;
 
+// 【補足】ジョブの取り消しを要求する。取り消しは非同期で即座には確定しないため、batch-workflow.ts の cancelLocked() は
+// 返った状態を表示し、確定後に collect で部分的な結果を回収するよう案内する。
 export async function cancelBatchJob(
   ep: BatchEndpoint,
   id: string,
@@ -161,6 +178,8 @@ export async function listBatchJobs(
 ): Promise<BatchJob[]> {
   const jobs: BatchJob[] = [];
   let after: string | undefined;
+  // 【補足】カーソル方式のページング。has_more が false になるか、空ページか、最後の ID が取れなくなるまで
+  // `after=<最後のジョブ ID>` を付けて次のページを読む。`for (;;)` は Java と同じ無限ループ。
   for (;;) {
     const query = after ? `?limit=${limit}&after=${after}` : `?limit=${limit}`;
     const page = (await (
@@ -192,6 +211,9 @@ export async function downloadRemoteFile(
 ): Promise<void> {
   const res = await batchRequest(ep, `/files/${fileId}/content`);
   if (!res.body) throw new Error(`empty response for ${fileId}`);
+  // 【補足】fetch の res.body は Web Streams 形式なので Readable.fromWeb() で Node.js のストリームに変換し、
+  // pipeline() で書き込みストリームへ流す（バックプレッシャーとエラー伝播を自動処理）。
+  // mode: 0o600 は所有者のみ読み書き可能なファイル権限（結果に機密が含まれうるため）。
   const partial = `${target}.part`;
   try {
     await pipeline(

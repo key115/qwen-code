@@ -378,7 +378,7 @@ export const AskUserQuestionDialog: React.FC<AskUserQuestionDialogProps> = ({
         if (isSubmitTab) {
           if (selectedIndex === 0) {
             // Submit
-            // 送信
+            // 送信する
             void handleSubmit();
           } else {
             // Cancel
@@ -427,7 +427,7 @@ export const AskUserQuestionDialog: React.FC<AskUserQuestionDialogProps> = ({
   if (isSubmitTab) {
     return (
       <Box flexDirection="column" padding={1}>
-        {/* Tabs （タブ） */}
+        {/* Tabs （タブを並べる） */}
         <Box marginBottom={1} flexDirection="row" gap={1}>
           {confirmationDetails.questions.map((q, idx) => {
             const isAnswered = getAnswerForQuestion(idx) !== undefined;
@@ -541,7 +541,7 @@ export const AskUserQuestionDialog: React.FC<AskUserQuestionDialogProps> = ({
         </Box>
       )}
 
-      {/* Question （質問文） */}
+      {/* Question （質問文を表示する） */}
       <Box flexDirection="column" marginBottom={1}>
         {!hasMultipleQuestions && (
           <Box marginBottom={1}>
@@ -553,7 +553,7 @@ export const AskUserQuestionDialog: React.FC<AskUserQuestionDialogProps> = ({
         <Text>{currentQuestion!.question}</Text>
       </Box>
 
-      {/* Options （選択肢） */}
+      {/* Options （選択肢を並べる） */}
       <Box flexDirection="column" marginBottom={1}>
         {currentQuestion!.options.map((opt, index) => {
           const isSelected = selectedIndex === index;

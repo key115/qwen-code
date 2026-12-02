@@ -4,6 +4,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: `omni_extract_audio` ツールの実装。動画から ffmpeg で映像ストリームを捨て、
+// 音声トラックだけを WAV/MP3/M4A として取り出す。既定は 16kHz モノラル WAV で、ASR（音声認識）ツール
+// omni_transcribe_audio（transcribe-audio.ts）にそのまま渡せる形。視覚情報をすべて失う表現変換なので、
+// 技術的に可逆な WAV 出力でも開示テキストが必須。
+// 共通基盤は media-policy-tool.ts、ffmpeg/ffprobe は packages/core/src/omni/ffmpeg.ts。登録は config.ts。
+
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import type {
@@ -34,7 +40,9 @@ import {
 export const OMNI_EXTRACT_AUDIO_TOOL_NAME = ToolNames.OMNI_EXTRACT_AUDIO;
 
 /** Fixed-call default parameters (mapping doc §6.1): 16 kHz mono WAV is
- * the ASR-recommended input shape, chaining into omni_transcribe_audio. */
+ * the ASR-recommended input shape, chaining into omni_transcribe_audio.
+ * （固定呼び出し時の既定パラメータ（マッピング文書 §6.1）: 16kHz モノラル WAV は ASR が推奨する入力形式で、
+ * omni_transcribe_audio へそのまま連鎖できる。） */
 export const EXTRACT_AUDIO_DEFAULTS = {
   format: 'wav',
   sampleRateHz: 16_000,
@@ -42,15 +50,17 @@ export const EXTRACT_AUDIO_DEFAULTS = {
   bitrateKbps: 64,
 } as const;
 
+// 【補足】出力形式ごとの情報（clip-audio.ts と同じ構造）: 拡張子、MIME、ラベル、コーデック引数の生成関数。
 interface OutputFormat {
-  /** Output extension, with the leading dot. */
+  /** Output extension, with the leading dot. （先頭のドットを含む出力拡張子。） */
   extension: string;
   mimeType: string;
   label: string;
-  /** Codec args; lossy formats consume the bit rate. */
+  /** Codec args; lossy formats consume the bit rate. （コーデック引数。非可逆形式だけがビットレートを使う。） */
   codecArgs(bitrateKbps: number): string[];
 }
 
+// 【補足】wav は 16bit PCM（pcm_s16le）、mp3 は libmp3lame、m4a は AAC でエンコードする。
 const OUTPUT_FORMATS: Record<string, OutputFormat> = {
   wav: {
     extension: '.wav',
@@ -72,17 +82,19 @@ const OUTPUT_FORMATS: Record<string, OutputFormat> = {
   },
 };
 
+// 【補足】ツール引数の型。どれも省略時は EXTRACT_AUDIO_DEFAULTS が使われる。
 export interface ExtractAudioParams extends MediaPolicyIoParams {
-  /** Output container/codec: wav (PCM), mp3, or m4a (AAC). */
+  /** Output container/codec: wav (PCM), mp3, or m4a (AAC). （出力コンテナ/コーデック: wav（PCM）、mp3、m4a（AAC）。） */
   format?: 'wav' | 'mp3' | 'm4a';
-  /** Output sample rate in Hz. */
+  /** Output sample rate in Hz. （出力サンプルレート（Hz）。） */
   sampleRateHz?: number;
-  /** Output channel count. */
+  /** Output channel count. （出力チャンネル数。） */
   channels?: number;
-  /** Output bit rate in kbit/s (mp3/m4a only; wav is PCM). */
+  /** Output bit rate in kbit/s (mp3/m4a only; wav is PCM). （出力ビットレート kbit/s（mp3/m4a のみ。wav は PCM）。） */
   bitrateKbps?: number;
 }
 
+// 【補足】調整可能パラメータの JSON Schema（ツール引数スキーマと settingsSchema で共用）。
 const TUNABLE_SCHEMA_PROPERTIES = {
   format: {
     type: 'string',
@@ -118,6 +130,10 @@ const DESCRIPTOR: MediaPolicyToolDescriptor = {
       kind: 'media',
       // One spec, three possible containers: the orchestrator matches the
       // recognized mime against this list (mapping doc §6.1).
+      //
+      // 日本語
+      // 1 つの仕様で 3 種類のコンテナがありうる: オーケストレーターは認識した MIME をこのリストと照合する
+      // （マッピング文書 §6.1）。
       mimeTypes: ['audio/wav', 'audio/mpeg', 'audio/mp4'],
       required: true,
       lossy: true,
@@ -131,6 +147,7 @@ const DESCRIPTOR: MediaPolicyToolDescriptor = {
   },
 };
 
+// 【補足】1 回の音声抽出呼び出し。OmniExtractAudioTool.createInvocation() で生成される。
 class ExtractAudioInvocation extends BaseMediaPolicyToolInvocation<ExtractAudioParams> {
   constructor(
     params: ExtractAudioParams,
@@ -172,6 +189,7 @@ class ExtractAudioInvocation extends BaseMediaPolicyToolInvocation<ExtractAudioP
           '-i',
           this.params.inputPath,
           // Drop the video stream entirely — the audio track is the output.
+          // （映像ストリームは丸ごと捨てる — 出力は音声トラックである。）
           '-vn',
           ...output.codecArgs(bitrateKbps),
           '-ar',
@@ -182,6 +200,8 @@ class ExtractAudioInvocation extends BaseMediaPolicyToolInvocation<ExtractAudioP
         ],
         { signal, timeoutMs: this.timeoutMs },
       );
+      // 【補足】runFfmpeg は reject しないため、中断 → 終了コードの順で明示的に確認する。
+      // 音声トラックが無い動画は ffmpeg が非 0 で終了し、ここで失敗として返る。
       if (signal.aborted) {
         return mediaPolicyToolError('audio extraction aborted');
       }
@@ -195,6 +215,8 @@ class ExtractAudioInvocation extends BaseMediaPolicyToolInvocation<ExtractAudioP
         );
       }
 
+      // 【補足】開示テキスト（中国語）の例: 「原视频 600s/120MB → 音轨 WAV/16kHz 单声道，视觉信息全部丢弃」
+      // （元動画 → 音声トラック、視覚情報はすべて破棄）。
       const outputSizeBytes = (await fs.stat(outputPath)).size;
       const originalDuration =
         probe.durationMs !== undefined
@@ -223,6 +245,11 @@ class ExtractAudioInvocation extends BaseMediaPolicyToolInvocation<ExtractAudioP
  * doc §6.1). The representation change — the visual channel is discarded
  * — makes this lossy by definition, so the disclosure obligation applies
  * even to the technically-lossless WAV output.
+ *
+ * 日本語
+ * `omni_extract_audio` — 動画からの音声トラック抽出（ffmpeg）: 映像ストリームを捨て、音声を WAV/MP3/M4A に
+ * 再エンコードする（マッピング文書 §6.1）。表現の変換 — 視覚チャンネルが捨てられる — により定義上非可逆
+ * なので、技術的には可逆な WAV 出力であっても開示義務が適用される。
  */
 export class OmniExtractAudioTool extends BaseMediaPolicyTool<ExtractAudioParams> {
   constructor(config: MediaPolicyToolConfigView) {
@@ -248,6 +275,7 @@ export class OmniExtractAudioTool extends BaseMediaPolicyTool<ExtractAudioParams
     return DESCRIPTOR;
   }
 
+  // 【補足】呼び出しごとにタイムアウトを解決して Invocation を作る。
   protected createInvocation(
     params: ExtractAudioParams,
   ): ToolInvocation<ExtractAudioParams, ToolResult> {

@@ -4,10 +4,19 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: OTel GenAI セマンティック規約の属性値を決めるヘルパー群。
+// - resolveGenAiProviderName(): gen_ai.provider.name（'openai' / 'anthropic' / 'dashscope' 等）を
+//   認証種別・ベース URL のホスト名・API キーの環境変数名から推定する。
+// - resolveGenAiOperationName(): gen_ai.operation.name（'chat' / 'generate_content'）。
+// - resolveGenAiOutputType(): gen_ai.output.type（Gemini 系でのみ判定）。
+// 主な呼び出し元: core/loggingContentGenerator/loggingContentGenerator.ts のコンストラクタと
+// llm_request スパン作成処理。
 import { QWENCLOUD_MAAS_HOSTS } from '../core/dashscope-source-config.js';
 
+// 【補足】文字列リテラルのユニオン型。Java の enum に近いが、実行時は単なる文字列として扱われる。
 export type GenAiOperationName = 'chat' | 'generate_content';
 export type GenAiOutputType = 'text' | 'json' | 'image' | 'speech';
+// 【補足】このモジュールが知っている認証種別（utils/auth-type.ts の AuthType の値と対応する文字列）。
 export type GenAiAuthType =
   | 'openai'
   | 'openai-responses'
@@ -17,12 +26,16 @@ export type GenAiAuthType =
   | 'vertex-ai'
   | 'anthropic';
 
+// 【補足】プロバイダー判定に使う入力。ContentGeneratorConfig の一部フィールドと構造的に互換
+// （TypeScript は構造的型付けなので、同名・同型のフィールドを持つオブジェクトならそのまま渡せる）。
 interface ProviderConfig {
   authType?: GenAiAuthType;
   baseUrl?: string;
   apiKeyEnvKey?: string;
 }
 
+// 【補足】API キーの環境変数名 → プロバイダー名の対応表。ホスト名から判定できない
+// （独自プロキシ経由など）場合の手がかりとして使う。値は OTel 規約の gen_ai.provider.name に合わせた名前。
 const PROVIDER_BY_ENV_KEY: Readonly<Record<string, string>> = {
   ANTHROPIC_API_KEY: 'anthropic',
   BAILIAN_CODING_PLAN_API_KEY: 'dashscope',
@@ -45,10 +58,13 @@ const PROVIDER_BY_ENV_KEY: Readonly<Record<string, string>> = {
   ZAI_API_KEY: 'z_ai',
 };
 
+// 【補足】hostname が domain そのものかそのサブドメインかを判定する。
+// `.${domain}` で比較するのは、"evilopenai.com" が "openai.com" に誤って一致しないようにするため。
 function isHostOrSubdomain(hostname: string, domain: string): boolean {
   return hostname === domain || hostname.endsWith(`.${domain}`);
 }
 
+// 【補足】ベース URL のホスト名から既知のプロバイダーを判定する。判定できなければ undefined。
 function providerFromHostname(hostname: string): string | undefined {
   if (
     isHostOrSubdomain(hostname, 'dashscope.aliyuncs.com') ||
@@ -60,6 +76,10 @@ function providerFromHostname(hostname: string): string | undefined {
     // `token-plan.` subscription endpoints. Imported from the attribution leaf
     // rather than repeated here: that leaf has no imports of its own, so it
     // cannot close a cycle back through the provider layer (#15107).
+    // QwenCloud の MaaS ホスト。サブドメイン一致によって、それらの `token-plan.` サブスクリプション
+    // エンドポイントもカバーされる。ここに重複して書かず、帰属情報（attribution）の末端モジュールから
+    // import している。その末端モジュール自体は何も import しないので、プロバイダー層を経由した
+    // 循環 import を作ることがない（#15107）。
     QWENCLOUD_MAAS_HOSTS.some((domain) =>
       isHostOrSubdomain(hostname, domain),
     ) ||
@@ -113,6 +133,8 @@ function parsedUrl(value: string | undefined): URL | undefined {
   }
 }
 
+// 【補足】URL を比較用に正規化する（末尾スラッシュを除去。ユーザー情報やハッシュは含めない）。
+// 例: "https://proxy.example.com/v1/" → "https://proxy.example.com/v1"
 function normalizedEndpoint(value: string | undefined): string | undefined {
   const url = parsedUrl(value);
   if (!url) return undefined;
@@ -120,6 +142,12 @@ function normalizedEndpoint(value: string | undefined): string | undefined {
   return `${url.protocol}//${url.host}${pathname}${url.search}`;
 }
 
+// 【補足】gen_ai.provider.name を決める。判定の優先順位:
+//   1. qwen-oauth 認証なら 'dashscope'
+//   2. ベース URL が DASHSCOPE_PROXY_BASE_URL（環境変数。呼び出し側が渡す）と一致すれば 'dashscope'
+//   3. ベース URL のホスト名から判定
+//   4. API キーの環境変数名から判定（大文字に正規化して表を引く）
+//   5. 認証種別ごとの既定値（不明なら OpenAI 互換とみなして 'openai'）
 export function resolveGenAiProviderName(
   config: ProviderConfig,
   dashscopeProxyBaseUrl?: string,
@@ -153,6 +181,7 @@ export function resolveGenAiProviderName(
   }
 }
 
+// 【補足】Gemini / Vertex AI は generateContent API なので 'generate_content'、それ以外は 'chat'。
 export function resolveGenAiOperationName(
   authType: GenAiAuthType | undefined,
 ): GenAiOperationName {
@@ -161,6 +190,9 @@ export function resolveGenAiOperationName(
     : 'chat';
 }
 
+// 【補足】gen_ai.output.type を Gemini 系のリクエスト設定から推定する（他のプロバイダーは undefined）。
+// まず responseMimeType（"; charset=..." 等のパラメータは除く）で判定し、
+// 無ければ responseModalities がちょうど 1 種類のときだけそれを採用する。
 export function resolveGenAiOutputType(
   authType: GenAiAuthType | undefined,
   config:

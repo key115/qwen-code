@@ -24,6 +24,16 @@
 // 古い履歴で作業を続けて削除済みの内容を復活させないよう、新しい履歴に置き換え未プッシュの試行を破棄する。
 // --discard は未プッシュの周期を終了するため、作業ツリーの内容によらず PR の先端に戻す。
 
+// 【補足】このファイルの役割: `qwen autofix-pr sync <pr> [--discard] [--task]` サブコマンドの実装。
+// - packages/cli/src/commands/autofix-pr.ts が withRefusals(syncCommand) として登録し、AutofixPrRefusal を
+//   機械可読な JSON 1 行に変換する（refusal.ts）。
+// - /autofix-pr スキル（packages/core/src/skills/bundled/autofix-pr/SKILL.md）が各周期（round）の最初に呼び、
+//   出力 JSON（SyncOutcome）の synced / action / reason を見て次の手順（マージ、修正、終了など）を決める。
+// - 主な依存: state.ts（状態ファイル・ロック）、worktree.ts（作業ツリーの検証と git 実行）、push.ts（PR の最新情報）、
+//   fix.ts（バックグラウンド修正の検出）。
+// - 2 つの作業モードがある: 専用の作業ツリー（git worktree）で修正する通常モードと、
+//   利用者自身のチェックアウトで直接修正する in-place モード。in-place では利用者のファイルを決して消さない方針。
+
 import type { CommandModule } from 'yargs';
 import { execFileSync } from 'node:child_process';
 import { realpathSync } from 'node:fs';
@@ -60,6 +70,8 @@ import {
 import { assertNoFixInFlight, clearAbandonedFix } from './fix.js';
 import { AutofixPrRefusal } from './refusal.js';
 
+// 【補足】sync の結果。synced が true なら作業ツリーは PR の先端（またはそれを含む状態）にそろい、次の修正に進める。
+// false の場合は reason（人と LLM 向けの説明）や action（'merge' なら手元でマージが必要）で次の行動を示す。
 export interface SyncOutcome {
   synced: boolean;
   headSha: string;
@@ -100,6 +112,9 @@ export function runSync(
   discard = false,
   task?: string,
 ): SyncOutcome {
+  // 【補足】監視の状態を持つ作業ツリー（ルート）を特定し、PR ごとのロック（withWatchLock）の中で処理する。
+  // 同じ PR に対する他のヘルパー（push, snapshot など）と同時に作業ツリーを動かさないための排他制御。
+  // ロックを取れなければ 'busy' の拒否になる。
   const root = resolveWatchRoot(prNumber);
   const paths = autofixPrPaths(root, prNumber);
   return withWatchLock(paths, prNumber, () => {
@@ -119,6 +134,16 @@ export function runSync(
   });
 }
 
+// 【補足】ロック取得後の sync 本体。大まかな流れ:
+//   1. 状態ファイルを読み（requireState）、監視中かつ起動元タスクが正しいか確認する（assertWatching）。
+//   2. 作業ツリーが使える状態か確認する（requireWorktree）。
+//   3. PR ブランチの最新の先端（prHead）をフェッチする（discard 時は失敗しても既知の先端で続行）。
+//   4. 既知の先端（known）・現在の HEAD・prHead の祖先関係で分岐する:
+//      - discard: 強制的に prHead へリセットし、未追跡ファイルも消す。
+//      - known が prHead の祖先でない: 履歴が書き換えられたので prHead へリセット（in-place では拒否）。
+//      - HEAD が prHead より遅れているだけ: 早送り（--ff-only）マージ。
+//      - 双方に独自のコミットがある: action: 'merge' を返し、マージを LLM 側に任せる（リベースは禁止）。
+//   5. サブモジュールをそろえ、状態ファイルに新しい既知の先端を書き込み、最後に作業ツリーがクリーンか確認する。
 function syncLocked(
   paths: AutofixPrPaths,
   prNumber: number,
@@ -176,6 +201,8 @@ function syncLocked(
   // FETCH_HEAD は作業ツリーごとにあるので、専用作業ツリー方式では利用者のチェックアウトに影響しない。
   // in-place では作業場所自体が利用者のチェックアウトで、IDE や別端末のフェッチが取得と読み取りの間に FETCH_HEAD を書き換えることがある。
   // prepare と同じく監視用の非公開参照に取得し、そこから読む。
+  // 【補足】アロー関数をローカル変数に入れたクロージャー。呼ぶたびに PR の最新状態（liveDestination）を取得し、
+  // 外側の current も書き換える（Java のラムダと違い、外側の let 変数を再代入できる）。
   const fetchPrHead = (): string => {
     const live = liveDestination(state, prNumber);
     if (live.state !== 'OPEN') {
@@ -243,6 +270,8 @@ function syncLocked(
   // Not the PR head's either: a round that merged it holds its commits.
   // PR にはない、その周期の作業ツリー独自のコミット。
   // 周期が PR の先端をマージしていればその先端のコミットも手元にあるため、これらは独自分から除く。
+  // 【補足】`git rev-list --count HEAD --not known prHead` は「HEAD から到達できるが known と prHead からは
+  // 到達できない」コミット数。gitOpt が失敗して null を返すと `?? 'NaN'` で NaN になり、直後の検査で例外にする。
   const own = Number(
     gitOpt(
       '-C',
@@ -324,6 +353,8 @@ function syncLocked(
     );
     alignSubmodules(worktree);
     if (own > 0) dropped = own;
+    // 【補足】ここに来るのは「known は prHead の祖先（履歴は書き換えられていない）」場合。
+    // HEAD が prHead と異なり、かつ HEAD が prHead をまだ含んでいないなら、早送りかマージが必要。
   } else if (head !== prHead && !isAncestor(worktree, prHead, head)) {
     if (!isAncestor(worktree, head, prHead)) {
       return {
@@ -379,6 +410,9 @@ function syncLocked(
           prHead,
         );
       } catch (err) {
+        // 【補足】git の標準エラー出力から「would be overwritten by merge」の後に並ぶファイル名を拾い、
+        // どの無視対象ファイルと衝突したかを利用者に具体的に示す。`as { stderr?: unknown }` は型アサーションで、
+        // execFileSync の例外オブジェクトが stderr プロパティを持つ前提で読む（実行時の変換はしない）。
         const stderr = String((err as { stderr?: unknown }).stderr ?? '');
         const lines = stderr.split('\n');
         const header = lines.findIndex((line) =>
@@ -468,6 +502,8 @@ function syncLocked(
         : `${worktree} is not clean at ${prHead.slice(0, 12)}: it has uncommitted or untracked files, or a submodule git could not move; run \`qwen autofix-pr sync ${prNumber} --discard\``,
     };
   }
+  // 【補足】スプレッド構文 `...(条件 ? {} : { key })` で、値があるときだけプロパティを足している。
+  // JSON 出力に不要なキー（undefined 値）を含めないための書き方。`true as const` はリテラル型 true として扱わせる指定。
   return {
     synced: true,
     headSha: prHead,
@@ -528,6 +564,10 @@ function alignSubmodules(
   );
 }
 
+// 【補足】alignSubmodules() から再帰的に呼ばれ、1 階層ずつサブモジュールを記録どおりのコミットへリセットする。
+// depth は入れ子の深さで、8 を超えたら打ち切る（循環や極端な入れ子への防御）。
+// 各サブモジュールについて: 自分の管理下か確認 → 不足コミットをフェッチ → 作業を守る指定なら残す →
+// in-place なら無視対象ファイルとの衝突を確認 → reset --hard と clean → 次の階層へ。
 function alignLevel(
   repository: string,
   alignment: Alignment,
@@ -567,6 +607,8 @@ function alignLevel(
     // ここにはサブモジュールの Git ディレクトリがまだない。
   }
   for (const record of listed.split('\0')) {
+    // 【補足】`<sha> <path>` を分解する。40〜64 桁は SHA-1（40）と SHA-256（64）の両方に対応するため。
+    // `s` フラグで `.` が改行にも一致し、改行を含むパスでも 1 件として扱える。
     const match = /^([0-9a-f]{40,64}) (.+)$/s.exec(record);
     if (!match) continue;
     const [, sha, path] = match;
@@ -713,6 +755,8 @@ function ignoredCollisions(dir: string, sha: string): string[] | null {
   const ignoreCase =
     gitOpt('-C', dir, 'config', '--bool', 'core.ignorecase') === 'true';
   const norm = (p: string): string => (ignoreCase ? p.toLowerCase() : p);
+  // 【補足】ignoredSet は無視対象のパスそのもの、ignoredAncestors はその祖先ディレクトリの集合。
+  // 例: 無視対象 `node_modules/a/b.js` → ignoredAncestors に `node_modules` と `node_modules/a` が入る。
   const ignoredSet = new Set<string>();
   const ignoredAncestors = new Set<string>();
   for (const raw of ignoredRaw.split('\0')) {
@@ -773,6 +817,9 @@ function dirtyOrUnreadable(worktree: string): boolean {
   }
 }
 
+// 【補足】サブモジュールに不足しているコミットを origin から 1 件フェッチする。
+// タイムアウトは 1 件あたりの上限と sync 全体の残り予算の小さい方。時間切れは SIGKILL で確実に止める。
+// 失敗しても例外にせず、後続のリセット失敗 → synced:false という形で呼び出し元に伝わる。
 function fetchSubmoduleCommit(
   dir: string,
   sha: string,
@@ -801,6 +848,8 @@ function fetchSubmoduleCommit(
   }
 }
 
+// 【補足】yargs のサブコマンド定義。runSync() の結果（SyncOutcome）を 1 行の JSON で標準出力に書く。
+// --task は定期タスクの識別子で、置き換え済みの古いタスクからの実行を assertWatching() で弾くために使う。
 export const syncCommand: CommandModule = {
   command: 'sync <pr>',
   describe:

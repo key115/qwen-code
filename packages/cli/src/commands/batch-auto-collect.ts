@@ -15,6 +15,14 @@
 // ローカルの記録を読み、通常の HTTP でプロバイダーへ問い合わせ、CLI と同じ collectTask を実行する。
 // モデルを呼び出さないので待機に料金はかからない。
 // 再試行は再び課金されるため自動化せず、通知には方法だけを示す。
+
+// 【補足】このファイルの役割: 対話セッション中にバックグラウンドで Batch タスク（/batch-api でエージェントが
+// 用意した DashScope Batch API ジョブ）の結果を回収する仕組み。
+// - 呼び出し元: packages/cli/src/startup/startup-prefetch.ts が startBatchAutoCollect() を起動時に呼ぶ。
+// - 実際の回収処理は batch-workflow.ts の collectTask()（`qwen batch collect` と同じ処理）に委ねる。
+// - タスク記録の読み書きは batch-task.ts の BatchTaskStore、HTTP は batch-client.ts。
+// - 流れ: tick() で記録を走査 → 未回収かつこのプロジェクトのタスクを抽出 → 確認時刻に達したものを collectTask →
+//   結果を 1 行の通知にまとめて notify() → 次回までの待ち時間を返す。
 import fs from 'node:fs';
 import path from 'node:path';
 import type { BatchEndpoint } from './batch.js';
@@ -31,6 +39,8 @@ import {
 } from './batch-workflow.js';
 import { isWithinRoot } from '../config/path-comparison.js';
 
+// 【補足】collector の依存をまとめたオプション。log / env / api / now が任意（`?:`）なのは、
+// テストでモック（偽の API や固定時刻）を差し込めるようにするため（依存性注入の簡易版）。
 export interface BatchAutoCollectOptions {
   /** Project root of this session; only its tasks are collected. */
   // このセッションのプロジェクトルート。
@@ -84,6 +94,8 @@ const realPath = (p: string) => {
 const belongsTo = (sessionRoot: string, taskRoot: string) =>
   isWithinRoot(realPath(taskRoot), realPath(sessionRoot));
 
+// 【補足】まだ回収が必要なタスクか判定する。いずれかの試行（attempt）が「送信結果が不明（ambiguous）」か、
+// 「作成済み（created）でバッチ ID があり未回収」なら開いている（open）とみなす。
 const isOpen = (task: BatchTask) =>
   task.attempts.some(
     (attempt) =>
@@ -131,6 +143,11 @@ export function describeCollect(summary: CollectSummary): string | undefined {
   return parts.join('; ') + '.';
 }
 
+// 【補足】collector 本体を生成するファクトリー関数。内部状態（Map / Set / let 変数）はクロージャーに閉じ込められ、
+// 返すオブジェクトは tick() だけを公開する（Java でいう private フィールドを持つクラスの代わり）。
+// - records: BatchTaskStore.list() のキャッシュ（更新時刻とサイズのスタンプが変わらなければ記録を読み直さない）
+// - nextPollAt / pollDelay: タスクごとの次回問い合わせ時刻と現在の間隔（指数バックオフ）
+// - warnedAmbiguous / warnedFailure / warnedNoEndpoint: 同じ警告を何度も出さないための記録
 export function createBatchAutoCollector(
   options: BatchAutoCollectOptions,
 ): BatchAutoCollector {
@@ -153,6 +170,8 @@ export function createBatchAutoCollector(
   let warnedNoEndpoint = false;
   let nextResolveAt = 0;
 
+  // 【補足】指数バックオフ（exponential backoff）。初回は FIRST_POLL_DELAY_MS/2 * 2 = 60 秒、以降 2 倍ずつ伸ばし、
+  // 上限 MAX_POLL_DELAY_MS（5 分）で頭打ちにする。
   const backOff = (id: string) => {
     const delay = Math.min(
       (pollDelay.get(id) ?? FIRST_POLL_DELAY_MS / 2) * 2,
@@ -178,6 +197,8 @@ export function createBatchAutoCollector(
     );
   };
 
+  // 【補足】1 タスクを collectTask() で回収し、変化があれば通知する。out は捨て、err はログへ流す。
+  // `...(options.api ? { api: options.api } : {})` は api が指定されたときだけプロパティを追加するスプレッド構文。
   const collectOne = async (ep: BatchEndpoint, task: BatchTask) => {
     let summary: CollectSummary | undefined;
     try {
@@ -211,6 +232,12 @@ export function createBatchAutoCollector(
     if (notice) options.notify(notice);
   };
 
+  // 【補足】1 回の走査。戻り値は次の tick までの待ち時間（ミリ秒）。手順:
+  //   1. ローカルのタスク記録を読み、開いていて、このプロジェクト配下のタスクに絞る。
+  //   2. 手動で照合された警告済みタスクを再びポーリング対象に戻す。
+  //   3. 確認時刻に達したタスクがあればエンドポイント（API キー・リージョン）を解決し、順に collectOne する。
+  //   4. 失敗はタスクごとに数え、キー切り替えや 3 回連続失敗のときだけ一度通知する。
+  //   5. 最も早い次回確認時刻から待ち時間を計算する（1 秒〜IDLE_SCAN_MS の範囲に収める）。
   const tick = async (): Promise<number> => {
     let tasks: BatchTask[];
     try {
@@ -333,6 +360,9 @@ export function createBatchAutoCollector(
 // 起動直後に未回収分を確認し、以降は tick が返す間隔で実行する。
 // この処理だけでプロセスを生存させず、例外を呼び出し側に伝えない。
 export function startBatchAutoCollect(options: BatchAutoCollectOptions): void {
+  // 【補足】setTimeout の再帰呼び出しで定期実行する（setInterval と違い、前回の tick 完了後に次を予約するので重ならない）。
+  // `.unref?.()` はタイマーがイベントループを生かし続けないようにする Node.js の機能で、`?.` は unref が無い環境でも
+  // 安全に呼ぶためのオプショナルチェーン。`void run()` は Promise を意図的に待たないことを明示する書き方。
   const collector = createBatchAutoCollector(options);
   const run = async () => {
     let delay = IDLE_SCAN_MS;

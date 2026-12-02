@@ -4,6 +4,15 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: `qwen attach --session <id>` コマンドの実装。
+// `qwen serve`（デーモン）で動いている既存セッションに、端末からテキスト専用クライアントとして接続する。
+// 処理の流れ:
+// 1. ディスカバリーファイル（serve/daemon-discovery.ts）から稼働中デーモンを列挙し、接続先を 1 つ選ぶ。
+// 2. ベアラートークンを決め（--token → QWEN_SERVER_TOKEN → 保存済みトークン）、SDK の DaemonClient で接続する。
+// 3. 過去のイベント（リプレイ）を表示した後、イベントストリームを購読してアシスタントの出力を端末に流す。
+// 4. readline で入力行を受け取り、session.prompt() でデーモンに送る。権限承認は Web Shell 側で行う。
+// register-top-level-commands.ts の registerTopLevelCommands() から遅延 import される。
+
 import { commandMetadata } from './command-metadata.js';
 import { createInterface } from 'node:readline/promises';
 import { resolve } from 'node:path';
@@ -36,10 +45,15 @@ interface AttachArgs {
   workspace?: string;
 }
 
+// 【補足】エラーメッセージを端末に安全に出すための整形。sanitizeTerminalText で制御文字や
+// エスケープシーケンスを除いた上で、タブと改行も除いて 1 行に収める（ログ偽装や画面崩れの防止）。
 export function formatAttachError(message: string): string {
   return sanitizeTerminalText(message).replace(/[\t\n]/g, '');
 }
 
+// 【補足】ディスカバリー記録のデーモンが生存しているかの既定判定。
+// 別の PID 名前空間（コンテナ等）で起動された記録はこちらから PID を確認できないので、生存とみなして候補に残す。
+// 確認できる場合は、プロセスの生存に加えて起動時刻が記録と一致するか（PID 再利用でないか）も見る。
 function defaultAttachRecordAlive(record: DaemonDiscoveryRecord): boolean {
   if (!pidResolvableHere(record, currentPidNamespace())) return true;
   return (
@@ -48,6 +62,10 @@ function defaultAttachRecordAlive(record: DaemonDiscoveryRecord): boolean {
   );
 }
 
+// 【補足】接続先デーモンを 1 つに決める。戻り値は record か error のどちらか一方を持つオブジェクトで、
+// 例外ではなく値で失敗を返す（呼び出し元 handleAttach() がメッセージを表示して終了コード 1 にする）。
+// --port 指定時はそのポートの候補、未指定時は候補がちょうど 1 つのときだけ成功する。
+// alive 引数はテストで差し替えるための依存注入（既定値付き引数）。
 export function selectAttachRecord(
   entries: readonly DaemonDiscoveryEntry[],
   port: number | undefined,
@@ -73,6 +91,13 @@ export function selectAttachRecord(
   return { record: candidates[0]!.record };
 }
 
+// 【補足】デーモンへ送るベアラートークンを決める（認証）。優先順位:
+// 1. --token で明示されたもの（常に使う）
+// 2. 環境変数 QWEN_SERVER_TOKEN、なければ readDaemonToken() で読む保存済みトークン
+// 2 は「暗黙の（ambient）資格情報」なので、待ち受けているプロセスが本当に記録を書いたデーモン本人だと
+// listenerIdentityVerified()（commands/daemon.ts）で確認できたときだけ送る。
+// 確認できないと、PID を再利用した無関係のサーバーへトークンを漏らす危険があるため（セキュリティ上の配慮）。
+// `||` を使っているので、環境変数が空文字列のときも保存済みトークンにフォールバックする。
 export function resolveAttachToken(
   record: DaemonDiscoveryRecord,
   explicit: string | undefined,
@@ -109,6 +134,9 @@ export function resolveAttachToken(
       };
 }
 
+// 【補足】接続先セッションが属するワークスペース（作業ディレクトリ）を決める。
+// --workspace 指定があれば絶対パス化して使い、なければデーモンのワークスペースが 1 つだけのときにそれを使う。
+// undefined の場合は SDK 側の既定（プライマリワークスペース）に任せる。
 export function resolveAttachWorkspace(
   record: DaemonDiscoveryRecord,
   explicit: string | undefined,
@@ -118,6 +146,13 @@ export function resolveAttachWorkspace(
   return record.workspaces.length === 1 ? record.workspaces[0] : undefined;
 }
 
+// 【補足】attach の本体。終了処理が 2 段階あるのがポイント:
+// - earlyShutdown: 接続確立前（セッションのロード中など）の Ctrl+C / SIGTERM 用。AbortController で
+//   ロードを中断し、可能ならセッションから detach し、最長 500ms 待って終了コード 130（SIGINT の慣例値）で終了する。
+//   setTimeout(...).unref() は「このタイマーだけではプロセスを生かし続けない」指定。
+// - shutdown: 対話ループ開始後の終了用。購読を中断し readline を閉じ、最後の finally で detach する。
+// shuttingDown フラグは、await の前後で状態が変わっていないかを確認するためのもの（非同期処理の途中で
+// シグナルが来た場合に、続きの処理をせず抜けるため）。
 async function handleAttach(argv: AttachArgs): Promise<void> {
   ignoreBrokenPipe();
   let shuttingDown = false;
@@ -158,6 +193,8 @@ async function handleAttach(argv: AttachArgs): Promise<void> {
   }
   const workspaceCwd = resolveAttachWorkspace(target.record, argv.workspace);
 
+  // 【補足】SDK は dynamic import（await import(...)）で読み込む。attach を使わない起動では
+  // SDK のロードコストを払わないため【推測】。型だけはファイル先頭の `import type` で静的に参照している。
   let session: DaemonSessionClient;
   try {
     const { DaemonClient, DaemonSessionClient } = await import(
@@ -195,6 +232,10 @@ async function handleAttach(argv: AttachArgs): Promise<void> {
     return;
   }
 
+  // 【補足】ここから表示・入力のための状態。
+  // atLineStart: 直前の出力が改行で終わっているか（エラー行を出す前に endLine() で改行を補うため）。
+  // promptInFlight: 送信中のプロンプト数。0 のときだけターン完了時に入力プロンプトを再表示する。
+  // notifyTurnSettled: readline 作成後に差し替えられるコールバック（それまでは何もしない）。
   let atLineStart = true;
   let terminalClosed = false;
   let promptInFlight = 0;
@@ -210,6 +251,10 @@ async function handleAttach(argv: AttachArgs): Promise<void> {
     process.stdout.write('\n');
     atLineStart = true;
   };
+  // 【補足】デーモンからの生イベントを normalizeDaemonEvent()（SDK の UI 用正規化）で表示用アイテムに変換し、
+  // 種類ごとに出力する。アシスタント本文と思考（thought）は標準出力へ、権限要求・エラー・再同期要求は
+  // 標準エラーへ出す。suppressOwnUserEcho: true で、自分が送ったユーザー入力のエコーは表示しない。
+  // turn_complete / turn_error でターンが終わったら notifyTurnSettled() で入力プロンプトを戻す。
   const renderEvent = (event: DaemonEvent): void => {
     const settled =
       event.type === 'turn_complete' || event.type === 'turn_error';
@@ -255,6 +300,8 @@ async function handleAttach(argv: AttachArgs): Promise<void> {
     if (settled) notifyTurnSettled();
   };
 
+  // 【補足】接続時点までの履歴（圧縮済みリプレイ＋直近のライブジャーナル）を先に描画してから、
+  // 以降のライブイベント購読に移る。
   const snapshot = session.consumeReplaySnapshot();
   for (const event of [...snapshot.compactedReplay, ...snapshot.liveJournal]) {
     renderEvent(event);
@@ -266,6 +313,10 @@ async function handleAttach(argv: AttachArgs): Promise<void> {
     return;
   }
 
+  // 【補足】イベント購読ループ。session.events() は非同期イテレーター（AsyncIterator）で、
+  // 即時実行の async 関数（IIFE）内で next() を await し続ける。eventsDone はそのループの完了を表す Promise で、
+  // 関数末尾で await することで「ストリームが終わるまで attach を続ける」形になる。
+  // 終了要求（shuttingDown）以外でストリームが終わった場合は異常終了（終了コード 1）とする。
   const subscriptionAbort = new AbortController();
   let shutdownStarted = false;
   const iterator = session.events({ signal: subscriptionAbort.signal });
@@ -311,6 +362,8 @@ async function handleAttach(argv: AttachArgs): Promise<void> {
     rl.close();
     void iterator.return(undefined).catch(() => {});
   };
+  // 【補足】接続確立後は earlyShutdown を外して shutdown に付け替える。
+  // readline は端末モードで Ctrl+C を自分で受け取るので、rl の SIGINT と process の SIGINT の両方に登録している。
   rl.on('SIGINT', shutdown);
   rl.on('close', shutdown);
   process.once('SIGINT', shutdown);
@@ -318,6 +371,8 @@ async function handleAttach(argv: AttachArgs): Promise<void> {
   process.removeListener('SIGINT', earlyShutdown);
   process.removeListener('SIGTERM', earlyShutdown);
   if (shuttingDown) shutdown();
+  // 【補足】入力 1 行ごとにプロンプトを送信する。送信は待たずに（void で Promise を捨てて）進め、
+  // 失敗はメッセージ表示のみ。応答本文は prompt() の戻り値ではなく、上のイベント購読経由で表示される。
   rl.on('line', (line) => {
     atLineStart = true;
     const text = line.trim();
@@ -348,6 +403,8 @@ async function handleAttach(argv: AttachArgs): Promise<void> {
   });
   rl.prompt();
 
+  // 【補足】ストリーム終了（正常・異常・シグナルのいずれでも）後に、リスナー解除・readline クローズ・
+  // セッションからの detach をまとめて行う後始末。detach はデーモン上のセッション自体は終了させない。
   try {
     await eventsDone;
   } finally {

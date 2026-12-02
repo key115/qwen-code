@@ -488,7 +488,7 @@ const ALL_QWEN_VENDOR_METHODS: readonly string[] = [
   `${QWEN_METHOD_NS}file/write`,
   `${QWEN_METHOD_NS}file/edit`,
   // Wave 1: auth
-  // 第 1 弾: 認証
+  // 第 1 弾: 認証まわり
   `${QWEN_METHOD_NS}workspace/auth/status`,
   `${QWEN_METHOD_NS}workspace/auth/device_flow/start`,
   `${QWEN_METHOD_NS}workspace/auth/device_flow/get`,
@@ -7080,11 +7080,15 @@ export class AcpDispatcher {
           notification(`${QWEN_METHOD_NS}notify`, {
             // Spread first so a stray `kind` in event.data can't shadow the
             // discriminator the client's error handler keys on.
+            // 先にスプレッドしてから kind を書くことで、event.data に紛れ込んだ `kind` が、クライアントのエラー処理が
+            // 判別に使う値を上書きできないようにする（オブジェクトリテラルでは後に書いたキーが勝つ）。
             ...(event.data as object),
             kind: 'stream_error',
           }),
           // Pass the bus cursor through if present; a synthetic terminal frame
           // has no bus id (event.id undefined) so no SSE `id:` line is written.
+          // バスのカーソルがあればそのまま渡す。合成された終端フレームはバス id を持たない（event.id が undefined）ので、
+          // SSE の `id:` 行は書かれない。
           event.id,
         );
         return;
@@ -7095,6 +7099,9 @@ export class AcpDispatcher {
         // `event.id` is undefined for the synthetic control frames (no SSE
         // `id:` line, so they don't burn a slot in the resume sequence) and
         // set for ring-backed daemon events.
+        // client_evicted / slow_client_warning / state_resync_required / model_switched / approval_mode_changed / …
+        // → 中身を解釈しない（opaque）Qwen の notify 通知にする。合成された制御フレームでは `event.id` が undefined
+        // （SSE の `id:` 行が無いので、再開用の連番の枠を消費しない）、リングに載るデーモンイベントでは設定されている。
         conn.sendSession(
           sessionId,
           notification(`${QWEN_METHOD_NS}notify`, {
@@ -7111,6 +7118,13 @@ export class AcpDispatcher {
    * Resolve a client's JSON-RPC response to an agent→client request.
    * `fromLoopback` is the CURRENT request's loopback bit (the vote POST may
    * arrive from a different peer than `initialize`).
+   *
+   * 日本語
+   * エージェント→クライアント方向の要求に対する、クライアントの JSON-RPC 応答を解決する。`fromLoopback` は「現在の」
+   * リクエストのループバック判定（投票の POST は `initialize` とは別のピアから届くことがある）。
+   * 【補足】translateEvent() が送った `session/request_permission` リクエストへの返事がここに来る（旧経路。新経路は
+   * handleInRuntime() の 'session/permission'）。error 応答なら cancelled として、result なら parsePermissionResponse()
+   * で検証してからブリッジへ投票し、成功したら保留エントリを消す。失敗時はキャンセルにフォールバックする。
    */
   private resolveClientResponse(
     conn: AcpConnection,
@@ -7119,6 +7133,8 @@ export class AcpDispatcher {
   ): void {
     // Our outbound request ids are strings (`_qwen_perm_<conn>_N`); a client echoes
     // the same id verbatim. Anything else can't match a pending entry.
+    // こちらが送る要求の id は文字列（`_qwen_perm_<conn>_N`）で、クライアントは同じ id をそのまま返す。
+    // それ以外の id は保留エントリと一致し得ない。
     const id = msg.id;
     if (typeof id !== 'string') return;
     const pendingRef = this.findPendingClientRequest(conn, id);
@@ -7130,6 +7146,9 @@ export class AcpDispatcher {
       // vote silently. The POST already returned 202, so without a log line the
       // operator has no grep-friendly signal to correlate against a permission
       // prompt that stays blocked until teardown's `abandonPendingForSession`.
+      // `session/permission` ハンドラーと同様に、接続をまたぐ投票を黙って捨てることはしない。POST は既に 202 を返して
+      // いるので、ログ行が無いと、teardown の `abandonPendingForSession` までブロックされ続ける権限プロンプトと
+      // 突き合わせるための grep しやすい手がかりが運用者に残らない。
       writeStderrLine(
         `qwen serve: /acp permission vote dropped: responding connection ${logSafe(
           conn.connectionId.slice(0, 8),
@@ -7146,6 +7165,10 @@ export class AcpDispatcher {
       // A run launched by a turn with no originator (cron, a runtime goal, a
       // background report) has no observers: like a turn's own approval, the
       // error of the connection holding the request ends it, or nothing would.
+      // 観察者（他の接続）の通信エラーでは、承認は再試行可能なまま残す。発行元自身の ACP エラーはその要求を終わらせ、
+      // ワークフローを解放する。発行元の無いターン（cron、ランタイムのゴール、バックグラウンドレポート）から起動された
+      // 実行には観察者がいない: ターン自身の承認と同様に、要求を保持している接続のエラーで終わらせる。そうしないと
+      // 何もそれを終わらせられない。
       if (
         pendingConn !== conn ||
         (originator !== undefined &&
@@ -7165,6 +7188,9 @@ export class AcpDispatcher {
     // bridge vote OR the cancel fallback runs — if both somehow fail, the
     // entry survives so a later session/connection teardown
     // (`abandonPendingForSession`) can still release the mediator.
+    // 注意: 保留エントリはまだ削除しない。ブリッジへの投票かキャンセルのフォールバックのどちらかが実行されるまで残す。
+    // 万一両方失敗しても、エントリが残っていれば、後のセッション/接続の teardown（`abandonPendingForSession`）が
+    // 仲介役を解放できる。
 
     try {
       // A client error response that reaches here cancels the request. Otherwise validate +
@@ -7175,6 +7201,11 @@ export class AcpDispatcher {
       // extra `outcome` sub-fields straight to the bridge. A malformed result
       // throws here (as the old direct cast made the bridge throw) and is
       // caught below, where the fallback releases prompt-scoped requests.
+      // ここに届いたクライアントのエラー応答は要求のキャンセルとして扱う。それ以外は、`session/permission` ハンドラーが使うのと
+      // 「同じ」`parsePermissionResponse` で結果を検証・ホワイトリスト化する。この PR でこの経路は（`findPendingClientRequest`
+      // により）共同所有するあらゆる接続に広がったので、共通の検証が無いと共同所有者が任意のトップレベル引数や余分な
+      // `outcome` のサブフィールドをブリッジへ直接注入できてしまう。形式不正な結果はここで throw され（以前は直接キャストで
+      // ブリッジ側が throw していた）、下の catch で捕まり、フォールバックがプロンプトに紐づく要求を解放する。
       const vote =
         'error' in msg
           ? { outcome: { outcome: 'cancelled' } }
@@ -7205,6 +7236,8 @@ export class AcpDispatcher {
       // landed. If it also failed, keep the entry so teardown's
       // `abandonPendingForSession` can retry — otherwise the mediator is
       // permanently stuck with no recovery path.
+      // 削除する「前に」キャンセルし、キャンセルが通った場合に「だけ」エントリを消す。キャンセルも失敗したらエントリを残し、
+      // teardown の `abandonPendingForSession` が再試行できるようにする。そうしないと仲介役は回復手段の無いまま恒久的に詰まる。
       const cancelled = this.cancelAbandonedPermission(
         pending,
         pendingConn.sessions.get(pending.sessionId)?.clientId,
@@ -7213,6 +7246,9 @@ export class AcpDispatcher {
     }
   }
 
+  // 【補足】session/prompt の実処理。ブリッジの sendPrompt() を await し、ターン終了時の結果（stopReason など）を
+  // セッションストリームで返す。LLM の応答トークンやツール呼び出しの途中経過はこの戻り値ではなく、
+  // ブリッジのイベント（session_update）として pumpSessionEvents() 経由で別途ストリーミングされる。
   private async handlePrompt(
     conn: AcpConnection,
     sessionId: string,
@@ -7224,11 +7260,17 @@ export class AcpDispatcher {
     // session/connection teardown can abort an in-flight prompt — otherwise
     // a disconnecting client leaves the agent running, burning model quota
     // and holding the session's prompt FIFO.
+    // AbortController をバインディングに置いておき、`session/cancel` やセッション/接続の teardown が実行中のプロンプトを
+    // 中断できるようにする。そうしないと、切断したクライアントがエージェントを走らせたままにし、モデルの利用枠を浪費し、
+    // セッションのプロンプト FIFO を占有し続ける。
     const binding = conn.getOrCreateSession(sessionId);
     // Abort any prior in-flight prompt for this session before replacing the
     // controller — two concurrent `session/prompt`s would otherwise orphan
     // the first (it runs to completion in the bridge FIFO, burning quota,
     // and `session/cancel` could only reach the latest controller).
+    // コントローラーを置き換える前に、このセッションで実行中の以前のプロンプトを中断する。そうしないと同時に 2 つの
+    // `session/prompt` が来たとき最初のものが孤児になる（ブリッジの FIFO で最後まで実行されて利用枠を浪費し、
+    // `session/cancel` は最新のコントローラーにしか届かない）。
     binding.promptAbort?.abort();
     const abort = new AbortController();
     binding.promptAbort = abort;
@@ -7250,6 +7292,11 @@ export class AcpDispatcher {
         // `sendPrompt` field by name (e.g. a priority/temperature override),
         // force-stamp it here like the REST surface does (`{ ...body,
         // sessionId, prompt }`) so it can't become client-controlled.
+        // セキュリティ上の注意: `params.sessionId` は既にルーティング用の `sessionId` と等しい（どちらも同じ params 由来）ので、
+        // 現状ルーティングの食い違いは無い。eventDetailMode は意図的なデーモン拡張で、REST の prompt と同様にこのターンの
+        // 共有の保持/配送を制御する。将来ブリッジが特権的な `sendPrompt` フィールド（例: 優先度や temperature の上書き）を
+        // 名前で信頼するようになったら、REST 側（`{ ...body, sessionId, prompt }`）と同様にここで強制的に上書きし、
+        // クライアントが制御できないようにすること。
         params as unknown as Parameters<HttpAcpBridge['sendPrompt']>[1],
         abort.signal,
         {
@@ -7277,11 +7324,13 @@ export class AcpDispatcher {
       } else {
         // Notification-form prompt (no id): no response frame to send, so a
         // failure would vanish silently — log it for the operator.
+        // 通知形式（id 無し）のプロンプト: 返す応答フレームが無いので、失敗が黙って消えてしまう。運用者向けにログを残す。
         writeStderrLine(
           `qwen serve: /acp prompt error (${logSafe(sessionId)}, notification): ${logSafe(errMsg(err))}`,
         );
       }
     } finally {
+      // 【補足】後続のプロンプトがコントローラーを差し替えていない場合だけ片付ける（自分のものだけ消す）。
       if (binding.promptAbort === abort) {
         binding.promptAbort = undefined;
         conn.promptSettled(sessionId);
@@ -7289,6 +7338,9 @@ export class AcpDispatcher {
     }
   }
 
+  // 【補足】接続スコープのストリームへ成功応答を送る。id が無い（通知）場合は送らず、レシートは discarded 扱い。
+  // 配送が 'failed' になったら、接続が生きていれば同じ id で INTERNAL_ERROR を送り直し、クライアントが応答を
+  // 永久に待たないようにする。戻り値の Promise<DeliveryResult> は配送結果（呼び出し側で無視されることが多い）。
   private replyConn(
     conn: AcpConnection,
     id: JsonRpcId | undefined,
@@ -7313,6 +7365,7 @@ export class AcpDispatcher {
     return delivery;
   }
 
+  // 【補足】所有権レシート付きの応答（session/new・load・resume・fork 用）。配送結果がレシートに通知される。
   private replyOwnership(
     conn: AcpConnection,
     id: JsonRpcId,
@@ -7322,6 +7375,8 @@ export class AcpDispatcher {
     void this.replyConn(conn, id, result, receipt);
   }
 
+  // 【補足】セッションスコープのストリームへ応答（成功、または errorFrame 指定時はエラー）を送る。
+  // バインディングが既に無ければ接続ストリームへフォールバックする。
   private replySession(
     conn: AcpConnection,
     sessionId: string,
@@ -7336,6 +7391,9 @@ export class AcpDispatcher {
     // `sendSession` is lookup-only — it would SILENTLY DROP this frame,
     // violating the JSON-RPC one-response-per-request contract. Fall back to
     // the connection-scoped stream so an id'd request always gets its reply.
+    // 処理中にセッションが破棄された場合（例: 同時に `session/close` された）、バインディングとセッションストリームは消えており、
+    // `sendSession` は検索のみなのでこのフレームを「黙って捨てて」しまい、JSON-RPC の「1 リクエストに 1 応答」の契約に
+    // 反する。id 付きのリクエストが必ず応答を受け取れるよう、接続スコープのストリームにフォールバックする。
     if (conn.sessions.has(sessionId)) {
       // Out-of-band reply: `sendSessionReply` defers it behind an in-flight ring
       // replay so a prompt finishing mid-replay can't overtake not-yet-sent
@@ -7348,6 +7406,16 @@ export class AcpDispatcher {
       // teardown); `getSessionLastEventId` throws then. Fall back to an
       // unanchored defer (released at the next boundary) — never let a missing
       // watermark turn a reply into a thrown error.
+      //
+      // 日本語
+      // 帯域外（out-of-band）の応答: `sendSessionReply` は、実行中のリングリプレイの後ろにこれを遅延させ、リプレイ途中で
+      // 終わったプロンプトの結果が、まだ送られていないコンテンツフレームを追い越さないようにする（§1.8 W1）。応答を「今の」
+      // バス先頭 id にアンカーする（これより前に来るべきコンテンツイベントはすべて id ≤ これ）。そうすればポンプはその id まで
+      // 配送してから解放するので、末尾のコンテンツが `replay_complete` の後ろでライブイベントとしてまだ流れていても正しい順序になる。
+      //
+      // ACP のバインディングは、ブリッジのセッションより一瞬長く生き残ることがある（同時進行の teardown）。その場合
+      // `getSessionLastEventId` は throw する。その際はアンカー無しの遅延（次の境界で解放）にフォールバックする。
+      // ウォーターマークが無いことで応答が throw されたエラーに化けることがあってはならない。
       let anchorId: number | undefined;
       try {
         anchorId = this.bridge.getSessionLastEventId(sessionId);
@@ -7355,6 +7423,8 @@ export class AcpDispatcher {
         // Expected on the teardown race; log a breadcrumb so an operator can
         // tell that benign case apart from an unexpected bridge regression that
         // starts exercising this fallback (which would otherwise be invisible).
+        // teardown との競合では想定内。ただし手がかりをログに残し、運用者がこの無害なケースと、このフォールバックを
+        // 通り始めるような想定外のブリッジのリグレッション（ログが無ければ見えない）を区別できるようにする。
         anchorId = undefined;
         writeStderrLine(
           `qwen serve: /acp replySession(${logSafe(sessionId)}) ` +
@@ -7380,6 +7450,8 @@ export class AcpDispatcher {
       // Fallback fired — log it so an operator can correlate "reply arrived on
       // the connection stream, not the session stream" with a mid-flight
       // session teardown.
+      // フォールバックが発動した。運用者が「応答がセッションストリームではなく接続ストリームに届いた」ことを、
+      // 処理中のセッション破棄と関連づけられるようにログを残す。
       writeStderrLine(
         `qwen serve: /acp replySession(${logSafe(sessionId)}) binding gone mid-flight, ` +
           `reply routed to connection stream ${conn.connectionId.slice(0, 8)}`,
@@ -7390,4 +7462,5 @@ export class AcpDispatcher {
 }
 
 // Re-export so tests can reference the request type without the json-rpc path.
+// テストが json-rpc のパスを経由せずにリクエスト型を参照できるよう再エクスポートする（`export type` なので実行時には消える）。
 export type { JsonRpcRequest };

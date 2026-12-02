@@ -4,6 +4,16 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: permissions（ツール実行の権限管理）モジュールのバレル（barrel）ファイル。
+// 配下の各ファイルの公開 API をまとめて再エクスポートし、`../permissions/index.js` から一括で import できるようにする。
+// 主な内容:
+//   - PermissionManager: 設定のルール（allow/ask/deny）からツール呼び出しの可否を判定する中心クラス
+//   - rule-parser / shell-semantics: ルール文字列の解析と、シェルコマンドを操作単位に分解する処理
+//   - autoMode / denialTracking: auto モード（分類器 LLM が自動で許可・拒否を判断）の判定と、拒否回数の追跡・フォールバック
+//   - destructive-commands: 破壊的なコマンド（rm -rf 等）の検出
+// `export type { ... }` / `type Foo` 指定は型だけの再エクスポートで、コンパイル後の JS からは消える
+// （verbatimModuleSyntax 有効時は型を明示的に区別する必要がある）。
+
 export * from './types.js';
 export * from './rule-parser.js';
 export { PermissionManager } from './permission-manager.js';

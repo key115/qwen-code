@@ -27,13 +27,33 @@ import { createMediaMemoryRecallService } from './memory-recall.js';
  * runs in that mode, and vice versa. Read-only by constitution (D11):
  * the tool consults persistent media memory and binds session handles;
  * it never writes a record.
+ *
+ * 日本語
+ * アクティブモードの想起（recall）手段（M §9, D10）: `omni.memory.recall.mode === 'active'`
+ * のときに「だけ」登録される — このモードでは sideQuery による選択器は動かず、逆も同様
+ * （排他的）。設計原則（D11）として読み取り専用: このツールは永続化されたメディアメモリを
+ * 参照してセッションのハンドルを紐付けるだけで、レコードを書き込むことは決してない。
  */
+
+// 【補足】このファイルの役割: モデルが呼び出すツール `omni_recall_media_memory` を定義する。
+// 過去のセッションで処理済みのメディア（文字起こし、キーフレーム、技術メタデータ、処理履歴）を
+// 再処理せずに引き出すための読み取り専用ツール。実際の検索ロジックは
+// ./memory-recall.ts の createMediaMemoryRecallService() と
+// packages/core/src/services/media-memory/ 配下（recall.ts, registry.ts 等）にある。
+// 登録元: packages/core/src/config/config.ts（動的 import して new OmniRecallMediaMemoryTool(this)）。
+// 構成は Tool（宣言・パラメータ検証）と Invocation（1 回の実行）の 2 クラスに分かれる、
+// このリポジトリのツール共通パターン（packages/core/src/tools/tools.ts）。
 
 export interface OmniRecallMediaMemoryParams {
   /** Resource references from a delivered-media annotation: the absolute
    * path from a 【媒体路径】 annotation (a model-visible local file), or the
    * opaque session handle from a 【媒体资源】 annotation (path-less media).
-   * Both resolve to the same session binding. */
+   * Both resolve to the same session binding.
+   * （配信済みメディアの注記から得たリソース参照: 【媒体路径】（メディアパス）注記の絶対パス
+   * （モデルから見えるローカルファイル）か、【媒体资源】（メディアリソース）注記の不透明な
+   * セッションハンドル（パスを持たないメディア）。どちらも同じセッションバインディングに解決される。）
+   * 【補足】他のフィールド: query=自由記述の検索要求、kinds/roles=エントリ種別/成果物ロールでの
+   * 絞り込み、includeHistoricalVersions=置き換え済みの旧バージョンも対象にするか、limit=最大件数。 */
   resourceIds: string[];
   query: string;
   kinds?: OmniMemoryRecallKind[];
@@ -42,6 +62,8 @@ export interface OmniRecallMediaMemoryParams {
   limit?: number;
 }
 
+// 【補足】ツール呼び出し 1 回分の実行単位。execute() で想起サービスを呼び、結果を JSON 文字列として
+// モデルへ返す（llmContent）。returnDisplay は UI 表示用の短い要約。
 class OmniRecallMediaMemoryInvocation extends BaseToolInvocation<
   OmniRecallMediaMemoryParams,
   ToolResult
@@ -63,6 +85,8 @@ class OmniRecallMediaMemoryInvocation extends BaseToolInvocation<
     if (!service) {
       // Defensive: registration is gated on the normalized memory config,
       // so a missing config here means a stub/uninitialized embedding.
+      // 防御的処理: 登録は正規化済みメモリ設定の有無でゲートされているので、ここで設定が
+      // 無いのはスタブ/未初期化の組み込み環境を意味する。
       return {
         llmContent:
           'Media memory is not available in this session (omni memory is ' +
@@ -75,6 +99,8 @@ class OmniRecallMediaMemoryInvocation extends BaseToolInvocation<
       };
     }
     try {
+      // 【補足】`...(cond ? { key } : {})` は「値が指定されたときだけキーを含める」条件付きスプレッド。
+      // undefined のキーを明示的に渡さないことで、サービス側の既定値が使われる。
       const result = await service.recall({
         resourceIds: this.params.resourceIds,
         query: this.params.query,
@@ -109,6 +135,8 @@ class OmniRecallMediaMemoryInvocation extends BaseToolInvocation<
       if (err instanceof MediaMemoryRecallRejection) {
         // Whole-request rejection (M §9.2): the request itself is invalid
         // — a parameter-level error the model can correct and retry.
+        // リクエスト全体の拒否（M §9.2）: リクエスト自体が不正 — モデルが修正して再試行できる
+        // パラメータレベルのエラーとして返す。
         return {
           llmContent: `Recall request rejected (${err.reason}): ${err.message}`,
           returnDisplay: `Recall rejected: ${err.reason}`,
@@ -118,11 +146,14 @@ class OmniRecallMediaMemoryInvocation extends BaseToolInvocation<
           },
         };
       }
+      // 【補足】想定外の例外は再スローし、ツールスケジューラ側の共通エラー処理に任せる。
       throw err;
     }
   }
 }
 
+// 【補足】ツール本体（宣言側）。名前・説明・JSON Schema をモデルに公開し、
+// validateToolParamValues() で設定依存の追加検証を行い、createInvocation() で実行単位を作る。
 export class OmniRecallMediaMemoryTool extends BaseDeclarativeTool<
   OmniRecallMediaMemoryParams,
   ToolResult
@@ -155,6 +186,12 @@ export class OmniRecallMediaMemoryTool extends BaseDeclarativeTool<
             // a ~16-char media-<n>-<hex> handle — an over-long bound would let
             // Ajv reject the very path the annotation displayed, before
             // resolution, with no shorter identifier to retry.
+            // maxLength は ~16 文字の media-<n>-<hex> ハンドルだけでなく、完全な絶対パス
+            // （パス形式）も受け入れる長さにしている — 境界が不適切だと、注記に表示された
+            // パスそのものを解決前に Ajv（JSON Schema 検証ライブラリ）が拒否してしまい、
+            // 再試行に使える短い識別子も無いため。
+            // 【注意: 実装との差異】原文は "an over-long bound"（長すぎる上限）と書いているが、
+            // 文脈上パスを拒否してしまうのは「短すぎる上限」であり、表現が逆になっていると思われる。
             items: { type: 'string', minLength: 1, maxLength: 4096 },
             minItems: 1,
             description:
@@ -179,6 +216,8 @@ export class OmniRecallMediaMemoryTool extends BaseDeclarativeTool<
             },
             // An empty list would read as "restrict to nothing" and return a
             // silent miss; omit the key instead to mean "all kinds".
+            // 空リストは「何にも絞り込まない（＝何も返さない）」と読まれ、黙って空振りになる。
+            // 「すべての種別」を意味したいならキー自体を省略させる。
             minItems: 1,
             uniqueItems: true,
             description:
@@ -208,10 +247,11 @@ export class OmniRecallMediaMemoryTool extends BaseDeclarativeTool<
         required: ['resourceIds', 'query'],
         additionalProperties: false,
       },
-      false, // isOutputMarkdown — structured JSON payload
-      false, // canUpdateOutput
-      true, // shouldDefer — recall is an occasional lookup (matches web_fetch)
-      false, // alwaysLoad
+      false, // isOutputMarkdown — structured JSON payload （出力は Markdown ではなく構造化 JSON）
+      false, // canUpdateOutput （実行中の出力更新はしない）
+      true, // shouldDefer — recall is an occasional lookup (matches web_fetch) （遅延ロード対象 — 想起はたまに使う検索なので。web_fetch と同じ扱い）
+      false, // alwaysLoad （常時ロードしない）
+      // 【補足】searchHint: 遅延ロード（shouldDefer）されたツールをツール検索で見つけるためのキーワード。
       'recall media memory transcript keyframe history resource',
     );
   }
@@ -221,6 +261,7 @@ export class OmniRecallMediaMemoryTool extends BaseDeclarativeTool<
   ): string | null {
     const maxFiles =
       this.config.getOmniMemoryConfig()?.recall.active.maxFilesPerCall;
+    // 【補足】戻り値は「エラーメッセージ文字列」か「問題なし（null）」。設定が無ければ上限チェックしない。
     if (maxFiles === undefined) return null;
     // Count DISTINCT FILES, not raw references: one file is addressable by
     // two identifiers (its 【媒体路径】 path and its 【媒体资源】 handle), so a
@@ -228,6 +269,12 @@ export class OmniRecallMediaMemoryTool extends BaseDeclarativeTool<
     // `resolveBindings` dedups per resolved binding (recall.ts), so the tool
     // cap must count the same unit. Each unresolvable identifier still counts
     // once, so the downstream unknown-reference rejection is not pre-empted.
+    // 生の参照数ではなく「重複のないファイル数」を数える: 1 つのファイルは 2 つの識別子
+    // （【媒体路径】のパスと【媒体资源】のハンドル）で指せるので、同じファイルを両方の形で
+    // 指定した正当な呼び出しを二重に数えてはならない。`resolveBindings` は解決後の
+    // バインディング単位で重複排除するので（recall.ts）、ツール側の上限も同じ単位で数える
+    // 必要がある。解決できない識別子もそれぞれ 1 回は数えるので、下流の
+    // 「不明な参照」による拒否が先回りで潰されることはない。
     const registry = this.config.getOmniMediaResourceRegistry?.();
     const resolved = new Set<string>();
     const unresolvable = new Set<string>();

@@ -21,29 +21,47 @@ import type {
   ClaudeMarketplacePluginConfig,
 } from './claude-converter.js';
 
+// 【補足】このファイルの役割: 拡張機能（extension / plugin）の「マーケットプレイス」ソースの管理と、
+// そこからインストール可能なプラグイン一覧を発見（discover）する処理をまとめたもの。
+// - SourceRegistryStore: ユーザーが追加したマーケットプレイス一覧を JSON ファイルに永続化する。
+// - discoverPlugins(): 各マーケットプレイスの設定（marketplace.json 等）を読み、プラグイン一覧を平坦化する。
+// 主な呼び出し元: packages/core/src/extension/extensionManager.ts（ExtensionManager の
+// コンストラクタで SourceRegistryStore を生成、discoverPlugins() メソッドから本ファイルの discoverPlugins を呼ぶ）。
+// その結果は CLI の Discover タブ（packages/cli/src/ui/components/extensions/tabs/DiscoverTab.tsx 等）で表示される。
+// マーケットプレイス由来の文字列は信頼できない入力なので、表示前に制御文字を除去する点がセキュリティ上の要点。
+
 const debugLogger = createDebugLogger('SOURCE_REGISTRY');
 
+// 【補足】ソースの種類を表す文字列リテラルのユニオン型。Java の enum に近いが、実体はただの文字列。
 export type ExtensionSourceType = 'github' | 'git' | 'http' | 'local';
 
 /**
  * A persisted marketplace source the user has added (Marketplaces tab).
+ *
+ * 日本語
+ * ユーザーが追加し、永続化されたマーケットプレイスのソース（Marketplaces タブで表示）。
  */
 export interface ExtensionSource {
-  /** Display name (from the marketplace config `name`, or derived). */
+  /** Display name (from the marketplace config `name`, or derived). （表示名。マーケットプレイス設定の `name`、または導出された名前） */
   name: string;
-  /** Source input; explicit-cwd local additions persist an absolute path. */
+  /** Source input; explicit-cwd local additions persist an absolute path. （ソースの入力値。cwd を明示したローカル追加では絶対パスを保存する） */
   source: string;
   type: ExtensionSourceType;
-  /** ISO timestamp recorded when the source was added. */
+  /** ISO timestamp recorded when the source was added. （ソース追加時に記録した ISO 形式のタイムスタンプ） */
   addedAt?: string;
-  /** ISO timestamp of the last successful (re)fetch / update. */
+  /** ISO timestamp of the last successful (re)fetch / update. （最後に（再）取得・更新が成功した時刻の ISO タイムスタンプ） */
   lastUpdatedAt?: string;
 }
 
 /**
  * A single installable plugin surfaced by the Discover view.
+ *
+ * 日本語
+ * Discover 画面に表示される、インストール可能な 1 つのプラグイン。
+ * 【注意: 実装との差異】この JSDoc は直後の DiscoveredPluginComponents ではなく、
+ * 下の DiscoveredPlugin インターフェースを説明していると思われる（位置がずれている）。
  */
-/** Components a plugin declares in its marketplace entry ("Will install"). */
+/** Components a plugin declares in its marketplace entry ("Will install"). （プラグインがマーケットプレイスのエントリで宣言する構成要素。「Will install（インストールされるもの）」表示用） */
 export interface DiscoveredPluginComponents {
   skills?: string[];
   commands?: string[];
@@ -52,7 +70,7 @@ export interface DiscoveredPluginComponents {
 }
 
 export interface DiscoveredPlugin {
-  /** Name of the marketplace this plugin came from. */
+  /** Name of the marketplace this plugin came from. （このプラグインの取得元マーケットプレイス名） */
   marketplaceName: string;
   name: string;
   description?: string;
@@ -60,18 +78,21 @@ export interface DiscoveredPlugin {
   author?: string;
   homepage?: string;
   category?: string;
-  /** Best-effort last-updated string when the marketplace entry provides one. */
+  /** Best-effort last-updated string when the marketplace entry provides one. （マーケットプレイスのエントリが提供していれば、ベストエフォートで取得した最終更新文字列） */
   lastUpdated?: string;
-  /** Best-effort install/download count when the marketplace entry provides one. */
+  /** Best-effort install/download count when the marketplace entry provides one. （エントリが提供していれば、ベストエフォートで取得したインストール/ダウンロード数） */
   installs?: number;
-  /** Components the plugin declares (for the "Will install" summary). */
+  /** Components the plugin declares (for the "Will install" summary). （プラグインが宣言する構成要素。「Will install」要約用） */
   components?: DiscoveredPluginComponents;
-  /** Source string suitable for `parseInstallSource`. */
+  /** Source string suitable for `parseInstallSource`. （`parseInstallSource` にそのまま渡せるソース文字列） */
   installSource: string;
-  /** Whether an extension with this name is already installed. */
+  /** Whether an extension with this name is already installed. （同名の拡張機能がすでにインストール済みかどうか） */
   installed: boolean;
 }
 
+// 【補足】以下の asNameList / asMcpNames / pluginLastUpdated / pluginInstalls は、
+// マーケットプレイスの JSON（形式が揃っていない外部データ）から表示用の値を安全に取り出すヘルパー。
+// 型が期待と違う場合は undefined を返し、UI 側で「表示しない」扱いにする。
 function asNameList(
   value: string | string[] | undefined,
 ): string[] | undefined {
@@ -93,6 +114,10 @@ function pluginComponents(
 ): DiscoveredPluginComponents | undefined {
   // Component names render raw in the Discover "Will install" summary, so scrub
   // them like the other untrusted marketplace fields to block ANSI injection.
+  //
+  // 日本語
+  // 構成要素名は Discover の「Will install」要約にそのまま描画されるため、
+  // 他の信頼できないマーケットプレイス由来フィールドと同様に無害化し、ANSI エスケープの注入を防ぐ。
   const components: DiscoveredPluginComponents = {
     skills: asNameList(plugin.skills)?.map((s) => sanitizeDisplay(s)),
     commands: asNameList(plugin.commands)?.map((s) => sanitizeDisplay(s)),
@@ -105,6 +130,8 @@ function pluginComponents(
 function pluginLastUpdated(
   plugin: ClaudeMarketplacePluginConfig,
 ): string | undefined {
+  // 【補足】`as unknown as Record<...>` は型定義に無いキーを読むための二段キャスト。
+  // マーケットプレイスごとにキー名が異なる（lastUpdated / updatedAt / updated）ので順に試す。
   const record = plugin as unknown as Record<string, unknown>;
   const value =
     record['lastUpdated'] ?? record['updatedAt'] ?? record['updated'];
@@ -126,6 +153,13 @@ function pluginInstalls(
  * Classifies a marketplace source string into a {@link ExtensionSourceType}
  * using format heuristics only (no network / filesystem access required for a
  * confident answer, beyond an optional existence check the caller may do).
+ *
+ * 日本語
+ * マーケットプレイスのソース文字列を、書式のヒューリスティックだけで {@link ExtensionSourceType} に分類する
+ * （呼び出し側が任意で行う存在チェックを除き、ネットワークやファイルシステムへのアクセスは不要）。
+ * 【補足】判定順: `git@` / `sso://` → git、http(s) URL → github.com なら github それ以外は http、
+ * `owner/repo` 形式 → github、どれにも当たらなければ local。
+ * 呼び出し元: extensionManager.ts でマーケットプレイス追加時に type を決めるのに使う。
  */
 export function parseExtensionSourceType(source: string): ExtensionSourceType {
   const trimmed = source.trim();
@@ -160,6 +194,14 @@ function isOwnerRepoShorthand(source: string): boolean {
  * which the existing installer resolves against the marketplace's
  * `marketplace.json`. For direct-JSON (`http`) sources it is derived from
  * the per-plugin `source` field.
+ *
+ * 日本語
+ * 発見したプラグインについて、`parseInstallSource` に渡すインストールソース文字列を組み立てる。
+ * リポジトリ/ローカルのソースでは `<marketplace>:<pluginName>` 形式になり、既存のインストーラーが
+ * マーケットプレイスの `marketplace.json` を参照して解決する。JSON を直接指す（`http`）ソースでは、
+ * プラグインごとの `source` フィールドから導出する。
+ * 【補足】http ソースは遠隔の第三者が中身を決められるため、ローカルパス（絶対パス・`.`・`~` 始まり）を
+ * 指すエントリは拒否し、プラグイン名だけを返す（パストラバーサル等のセキュリティ対策）。
  */
 function resolveInstallSource(
   marketplace: ExtensionSource,
@@ -172,6 +214,10 @@ function resolveInstallSource(
   if (typeof src === 'string') {
     // A remote marketplace must not be able to point the installer at an
     // arbitrary local filesystem path (e.g. "/opt/secret" or "../../etc").
+    //
+    // 日本語
+    // リモートのマーケットプレイスが、インストーラーを任意のローカルファイルシステムパス
+    // （例: "/opt/secret" や "../../etc"）へ向けられてはならない。
     if (path.isAbsolute(src) || src.startsWith('.') || src.startsWith('~')) {
       debugLogger.warn(
         `Ignoring local path source "${src}" from remote marketplace "${marketplace.source}".`,
@@ -187,6 +233,10 @@ function resolveInstallSource(
     // Same local-path guard as the string-source branch above: a remote
     // marketplace must not be able to redirect the installer at a local
     // filesystem path via the structured `{ source: 'url' }` form either.
+    //
+    // 日本語
+    // 上の文字列ソース分岐と同じローカルパス対策: 構造化された `{ source: 'url' }` 形式でも、
+    // リモートのマーケットプレイスがインストーラーをローカルのパスへ誘導できないようにする。
     if (
       typeof src.url === 'string' &&
       (path.isAbsolute(src.url) ||
@@ -209,6 +259,14 @@ function resolveInstallSource(
  * so a hostile source could otherwise embed ANSI/OSC sequences to move the
  * cursor, clear lines, or spoof UI. Install resolution uses the raw plugin
  * fields, so sanitizing the display copy here is safe.
+ *
+ * 日本語
+ * 信頼できないマーケットプレイス由来テキストから、端末のエスケープ/制御シーケンスを取り除く。
+ * プラグインのメタデータはユーザーがインストールに同意する前に TUI へ描画されるため、
+ * 悪意あるソースが ANSI/OSC シーケンスを埋め込んでカーソル移動・行消去・UI 偽装を行えてしまう。
+ * インストールの解決には生のプラグインフィールドを使うので、ここで表示用のコピーだけを無害化しても安全。
+ * 【補足】下の 3 行は TypeScript の関数オーバーロード宣言。string を渡せば string、
+ * undefined を含みうる値なら string | undefined が返る、と型を絞り込むためのもの（実装は最後の 1 つ）。
  */
 
 function sanitizeDisplay(text: string): string;
@@ -216,9 +274,12 @@ function sanitizeDisplay(text: string | undefined): string | undefined;
 function sanitizeDisplay(text: string | undefined): string | undefined {
   if (text === undefined) return undefined;
   // Delegates to the single shared implementation so the rule can't drift.
+  // 共通実装 1 つに委譲し、無害化のルールが場所ごとにずれないようにする。
   return stripAnsiAndControl(text);
 }
 
+// 【補足】1 つのマーケットプレイス設定から DiscoveredPlugin の配列を作る。
+// 表示用フィールドはすべて sanitizeDisplay を通し、installSource / installed は生の値から作る。
 function pluginsFromConfig(
   marketplace: ExtensionSource,
   config: ClaudeMarketplaceConfig,
@@ -232,6 +293,11 @@ function pluginsFromConfig(
     // `t()` (no escaping), so they need the same scrubbing as the other
     // untrusted display fields. `category` has no sink today but is wrapped for
     // consistency / future-proofing.
+    //
+    // 日本語
+    // `version` と `lastUpdated` は同意前の Discover 詳細画面で `t()`（エスケープなし）経由で描画されるため、
+    // 他の信頼できない表示フィールドと同じ無害化が必要。`category` は現状描画箇所が無いが、
+    // 一貫性と将来への備えのためにラップしている。
     version: sanitizeDisplay(plugin.version),
     author: sanitizeDisplay(plugin.author?.name),
     homepage: sanitizeDisplay(plugin.homepage),

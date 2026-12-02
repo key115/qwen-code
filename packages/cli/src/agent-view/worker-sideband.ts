@@ -4,6 +4,16 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: Agent View のワーカー（supervisor が起動した qwen セッション）側から
+// supervisor へ状態を報告し、指示を受け取る「サイドバンド（端末出力とは別の制御用通信路）」のクライアント。
+// - supervisor 側はワーカー起動時に createAgentViewWorkerSidebandEnv() で環境変数（セッション ID・
+//   ソケットのエンドポイント・ワーカー用トークン・作業ディレクトリ）を渡す
+//   （呼び出し元: ./supervisor-dispatch.ts、./supervisor-process.ts）。
+// - ワーカー側はその環境変数を読み、workerEvent（ready/heartbeat/state 等の通知）と
+//   workerControl（prompt/answer/stop/redraw 等の指示の取得＝ポーリング）を送る。
+// - サーバー側の受け口と認可は ./supervisor-server.ts（authorizeSideband）。
+// 【補足】基準コミット時点では、ワーカー側の関数（readAgentViewWorkerControlEvents、
+// reportAgentViewWorkerState、startAgentViewWorkerHeartbeat など）をテスト以外から呼ぶ箇所は見当たらない（git grep で確認）。
 import { callAgentViewSupervisor } from './supervisor-client.js';
 import type {
   AgentViewInputKind,
@@ -12,6 +22,8 @@ import type {
   AgentViewWorkerEvent,
 } from './protocol.js';
 
+// 【補足】supervisor → ワーカーへ情報を渡す環境変数名。WORKER='1' がワーカーとして起動された印。
+// TOKEN はセッションごとの秘密値で、サイドバンド要求の認可に使われる。
 export const QWEN_AGENT_VIEW_WORKER = 'QWEN_AGENT_VIEW_WORKER';
 export const QWEN_AGENT_VIEW_SESSION_ID = 'QWEN_AGENT_VIEW_SESSION_ID';
 export const QWEN_AGENT_VIEW_SIDEBAND = 'QWEN_AGENT_VIEW_SIDEBAND';
@@ -26,6 +38,8 @@ export const AGENT_VIEW_WORKER_ENV_KEYS = [
   QWEN_AGENT_VIEW_ACTIVE_CWD,
 ] as const;
 
+// 【補足】`as const` 配列の要素型を取り出して文字列リテラルのユニオン型にする定型句
+// （'QWEN_AGENT_VIEW_WORKER' | 'QWEN_AGENT_VIEW_SESSION_ID' | ...）。Java の enum に近い使い方。
 export type AgentViewWorkerEnvKey = (typeof AGENT_VIEW_WORKER_ENV_KEYS)[number];
 
 export interface AgentViewWorkerSidebandEnv {
@@ -35,6 +49,9 @@ export interface AgentViewWorkerSidebandEnv {
   activeCwd: string;
 }
 
+// 【補足】ワーカーイベントのユニオン型から type ごとに 1 種類を取り出し（Extract）、
+// sessionId を除いた（Omit）型を並べ直したもの。sessionId は送信時に環境変数から自動で付けるので、
+// 呼び出し側には渡させない。
 type AgentViewWorkerEventWithoutSession =
   | Omit<Extract<AgentViewWorkerEvent, { type: 'ready' }>, 'sessionId'>
   | Omit<Extract<AgentViewWorkerEvent, { type: 'heartbeat' }>, 'sessionId'>
@@ -54,6 +71,12 @@ export interface AgentViewWorkerHeartbeat {
   dispose(): void;
 }
 
+// 【補足】モジュールスコープの状態（セッション ID をキーにした Map）。プロセス内で共有される。
+// - lastStateReportKeys: 最後に送信成功した state イベントの JSON。同じ内容の重複送信を省く。
+// - stateReportChains: セッションごとの送信 Promise チェーン。state 報告を必ず順番に送るための直列化。
+// - pendingStateReports: プロンプト処理中の報告で、まだ届いたと確認できていないもの（再送用）。
+// - activePrompts: supervisor から受け取ったプロンプトの進行段階
+//   （received: 受信 → ready: ワーカーが idle を報告 → accepted: その後 working を報告＝処理開始）。
 const lastStateReportKeys = new Map<string, string>();
 const stateReportChains = new Map<string, Promise<void>>();
 const pendingStateReports = new Map<string, AgentViewWorkerStateReport>();
@@ -62,6 +85,7 @@ const activePrompts = new Map<
   { promptId: string; phase: 'received' | 'ready' | 'accepted' }
 >();
 
+// 【補足】supervisor 側で、ワーカー子プロセスに渡す環境変数のセットを組み立てる。
 export function createAgentViewWorkerSidebandEnv(
   config: AgentViewWorkerSidebandEnv,
 ): Record<AgentViewWorkerEnvKey, string> {
@@ -80,6 +104,8 @@ export function isAgentViewWorkerEnv(
   return env[QWEN_AGENT_VIEW_WORKER] === '1';
 }
 
+// 【補足】ワーカー側で環境変数を読み取る。ワーカーでない、または必要な値が 1 つでも欠けていれば undefined
+// （＝サイドバンド通信は行わない）。以降の関数はすべてこれを起点に、通常の qwen 実行時は何もしない。
 export function readAgentViewWorkerSidebandEnv(
   env: NodeJS.ProcessEnv = process.env,
 ): AgentViewWorkerSidebandEnv | undefined {
@@ -104,6 +130,8 @@ export function readAgentViewWorkerSidebandEnv(
   };
 }
 
+// 【補足】ワーカーイベント（workerEvent）を supervisor に送る。sessionId とワーカートークンを付与し、
+// supervisor 側の authorizeSideband がこのトークンで認可する。
 export async function sendAgentViewWorkerEvent(
   event: AgentViewWorkerEventWithoutSession,
   env: NodeJS.ProcessEnv = process.env,
@@ -126,6 +154,12 @@ export async function sendAgentViewWorkerEvent(
   });
 }
 
+// 【補足】supervisor に溜まっている制御イベント（prompt/answer/stop/redraw）を取りに行く（ポーリング）。手順:
+// 1. 未確認の state 報告があれば先に再送する（プロンプトの受理状況を supervisor に確実に伝えるため）。
+// 2. workerControl を 1 秒タイムアウトで呼ぶ。
+// 3. 応答を型ガードで検証し、不正な要素は捨てる。
+// 4. 同じ promptId のプロンプトが再配信されても重複実行しないよう、処理中のものは除外する。
+//    新しいプロンプトは activePrompts に 'received' として登録する。
 export async function readAgentViewWorkerControlEvents(
   env: NodeJS.ProcessEnv = process.env,
 ): Promise<AgentViewWorkerControlEvent[]> {
@@ -161,6 +195,14 @@ export async function readAgentViewWorkerControlEvents(
   });
 }
 
+// 【補足】ワーカーの状態（idle/working/completed 等）を state イベントとして報告する。
+// 1. プロンプトの段階を進める: received で idle 報告 → ready、ready で working 報告 → accepted。
+//    accepted（または今回 accepted になった）なら報告に promptId を付け、supervisor が
+//    「どのプロンプトの処理結果か」を対応付けられるようにする。promptId 付きの報告は未確認（pending）として保持する。
+// 2. 送信は stateReportChains でセッションごとに直列化し、前の送信が失敗しても次を続ける。
+// 3. 直前に送れた内容と同じなら送らない。送信成功で pending を消し、終端状態（idle/completed/stopped/failed）なら
+//    プロンプトの追跡を終える。送信失敗時は lastStateReportKeys を消し、次回同じ内容でも再送させる。
+// 4. finally で、自分が最後のチェーンなら Map から外す（Map が肥大化しないように）。
 export async function reportAgentViewWorkerState(
   report: AgentViewWorkerStateReport,
   env: NodeJS.ProcessEnv = process.env,
@@ -244,6 +286,9 @@ export async function reportAgentViewWorkerState(
   }
 }
 
+// 【補足】15 秒ごとにハートビート（生存通知）を送るタイマーを開始する。supervisor はこれで
+// ワーカーが生きているかを判断する【推測】。unref() でタイマーがプロセス終了を妨げないようにし、
+// 戻り値の dispose() で停止できる。送信失敗は無視する。
 export function startAgentViewWorkerHeartbeat(
   env: NodeJS.ProcessEnv = process.env,
   intervalMs = 15_000,
@@ -260,6 +305,7 @@ export function startAgentViewWorkerHeartbeat(
   };
 }
 
+// 【補足】テスト専用。モジュールスコープの状態をテスト間で持ち越さないよう全消去する。
 export function resetAgentViewWorkerStateReportForTests(): void {
   lastStateReportKeys.clear();
   stateReportChains.clear();
@@ -267,6 +313,9 @@ export function resetAgentViewWorkerStateReportForTests(): void {
   activePrompts.clear();
 }
 
+// 【補足】supervisor から受け取った制御イベントを実行時に検証する型ガード。
+// 共通で sequence（整数）と at（文字列）を要求し、type ごとに必須フィールドを確認する。
+// answer の outcome は承認ダイアログの選択肢（一度だけ許可／常に許可／キャンセル等）のいずれかに限る。
 function isAgentViewWorkerControlEvent(
   value: unknown,
 ): value is AgentViewWorkerControlEvent {

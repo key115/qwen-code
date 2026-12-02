@@ -15,6 +15,15 @@
 // タスクの理解と小さな計画ファイルの作成はエージェントが担う。
 // ここでは要求の構築、課金前の意図の記録、送信、後からの回収、検証、配信、各試行の利用量の集計を決まった手順で行う。
 // このファイルからモデルは呼び出さず、Batch とリアルタイムでは料金体系が違うため、ここで集計する利用量は対話セッションのリアルタイムのキャッシュ統計に含めない。
+
+// 【補足】このファイルの役割: `qwen batch` サブコマンド群の業務ロジック本体。
+// - 呼び出し元: packages/cli/src/commands/batch.ts（yargs のコマンド定義）が runPlan / collectTask / retryTask /
+//   cancelTask / cleanTask / listTasks / checkReadiness を呼ぶ。batch-auto-collect.ts も collectTask を使う。
+// - 依存: batch-client.ts（HTTP）、batch-task.ts（タスク記録＝台帳 task.json とロック）、batch-docs.ts（要求の組み立て・結果の検証と配信）。
+// - 試行（attempt）の送信状態 submitState の遷移: intent（送信予定を記録）→ uploaded（入力ファイルをアップロード済み）→
+//   created（バッチ作成成功）。作成の成否が不明なら unknown。uploaded / unknown は「成否不明（ambiguous）」として扱い、
+//   collect が provider のバッチ一覧と照合（reconcile）するまで retry / cancel を拒否する。
+// - 設計の核心: お金が動く操作（アップロード・作成）の前後で必ず台帳を保存し、クラッシュしても二重課金や結果の喪失が起きないようにする。
 import fs from 'node:fs';
 import path from 'node:path';
 import {
@@ -78,6 +87,8 @@ const BATCH_PRICE_FACTOR = 0.5;
 const ENV_PRICE_INPUT = 'QWEN_BATCH_INPUT_PRICE_PER_1M_USD';
 const ENV_PRICE_OUTPUT = 'QWEN_BATCH_OUTPUT_PRICE_PER_1M_USD';
 
+// 【補足】Batch API 呼び出しを抽象化したインターフェース。本番は liveApi（batch-client.ts の関数群）を使い、
+// テストでは WorkflowDeps.api に偽実装を渡して HTTP なしで動作を検証できる（依存性注入）。
 export interface WorkflowApi {
   uploadJsonl(
     ep: BatchEndpoint,
@@ -116,6 +127,8 @@ const liveApi: WorkflowApi = {
   },
 };
 
+// 【補足】各処理に渡す依存一式。out は標準出力相当、err は標準エラー相当のコールバック。
+// sleep / api / lockWaitMs は任意で、テストで時間待ちや API を差し替えるために使う。
 export interface WorkflowDeps {
   ep: BatchEndpoint;
   /** Project root for `run`: sources/targets resolve against it. Task
@@ -138,6 +151,8 @@ export interface WorkflowDeps {
 const realSleep = (ms: number) =>
   new Promise<void>((resolve) => setTimeout(resolve, ms));
 
+// 【補足】環境変数から 100 万トークンあたりの単価（USD）を読む。未設定・空文字なら undefined（金額見積もりなし）、
+// 数値でない・0 以下なら設定ミスとして例外にする。
 const unitPrice = (
   env: Record<string, string | undefined>,
   name: string,
@@ -174,6 +189,10 @@ interface AttemptAssembly {
   sources: Record<string, string>;
 }
 
+// 【補足】1 回の試行分のリクエストを組み立て、JSONL 文字列とトークン見積もりを返す。
+// batch-docs.ts の assembleRequests() で各行を作った後、ここで provider の上限（件数・1 行のバイト数・ファイル全体のバイト数）を
+// 検証し、出力トークンの予測値と「最悪ケースの上限（boundOutputTokens）」を合計する。
+// 1 件でも上限が有限でない要求があると boundOutputTokens は undefined になり、maxCostUsd の検証ができなくなる。
 function assembleAttempt(
   task: BatchTask,
   attemptNumber: number,
@@ -269,6 +288,8 @@ function assembleAttempt(
   };
 }
 
+// 【補足】見積もりを人が読む 1 行の文章にする。単価が両方設定されていれば金額（予測と最悪ケース）も計算する。
+// 金額 = (入力トークン × 入力単価 + 出力トークン × 出力単価) / 1,000,000 × 0.5（Batch 割引）。
 function costLine(
   assembly: AttemptAssembly,
   env: Record<string, string | undefined>,
@@ -341,9 +362,11 @@ function enforceBudget(
   }
 }
 
+// 【補足】項目の最新の試行がこの試行か（lastAttempt 未設定なら所有とみなす）。古い試行の結果で新しい状態を上書きしないための判定。
 const ownedBy = (item: TaskItem, attempt: TaskAttempt) =>
   (item.lastAttempt ?? attempt.attempt) === attempt.attempt;
 
+// 【補足】タスク作成時の接続先を記録する。API キーそのものは保存せず、SHA-256 の先頭 12 桁（指紋）だけを残す。
 const endpointOf = (ep: BatchEndpoint) => ({
   baseUrl: ep.baseUrl,
   // Enough to notice a different key; not enough to recover or use one.
@@ -420,6 +443,12 @@ function outputLimitOf(
 // アップロードから作成までの各段階の間で意図を記録する。
 // 誤った判断で二重に課金されるため、どのリモートオブジェクトが存在しうるかを台帳だけで判断できるようにする。
 // アップロード後、作成前にクラッシュしても入力ファイルの唯一の記録を失わないよう、attempt はあらかじめ task.attempts に入れておく。
+// 【補足】送信処理の手順と、各段階で台帳に保存する状態:
+//   1. submitState='intent' を保存 → 入力 JSONL をローカルの試行ディレクトリにも保存。
+//   2. ファイルをアップロード → inputFileId を記録し 'uploaded' を保存。
+//   3. バッチ作成 → 成功なら batchId を記録し 'created'。
+//   4. 作成が 4xx（408 以外）なら確実な拒否: アップロード済みファイルを消し、項目を failed にして例外。
+//   5. それ以外（5xx・切断・ID なし）なら成否不明: 'unknown' を保存し、collect での照合を促す例外。
 async function submitAttempt(
   deps: WorkflowDeps,
   task: BatchTask,
@@ -531,6 +560,7 @@ async function submitAttempt(
  */
 // 計画はエージェントが通常のファイル操作でプロジェクトの .qwen/batch/plans/ に書く。
 // 作業用のファイルで、ソースではない。
+// 【補足】計画ファイルが .qwen/batch/ 配下にあれば、そこに `*` だけの .gitignore を作り、Git の管理対象から外す。
 function keepPlansOutOfGit(cwd: string, planPath: string): void {
   const plansHome = path.join(cwd, '.qwen', 'batch');
   if (!planPath.startsWith(plansHome + path.sep)) return;
@@ -554,6 +584,8 @@ export interface RunOptions {
  * and every file the results will be written to.
  */
 // 有料送信で利用者が承認する対象には、プロバイダーが課金する全内容（入力、指示、モデル、固定したパラメーターを含むすべての要求行、完了期限、実行アカウント）と、結果を書き込む各ファイルが含まれる。
+// 【補足】承認対象の内容をまとめて SHA-256 にかけ、先頭 16 桁をダイジェストにする。
+// `--dry-run` で表示した値を `--expect` に渡すと、その後に内容が変わっていれば送信を拒否できる（承認と送信の一致を保証）。
 const snapshotDigest = (task: BatchTask, assembly: AttemptAssembly) =>
   sha256(
     [
@@ -580,6 +612,11 @@ function describeTargets(task: BatchTask): string {
   );
 }
 
+// 【補足】`qwen batch run <plan> [--dry-run] [--expect <digest>]` の本体。手順:
+//   1. 計画ファイルを読み検証 → タスク記録を作成し、生成設定を固定（freezeRequest）、接続先を記録。
+//   2. 最初の試行（attempt 1）を組み立て、見積もり・予算チェック・ダイジェスト照合を行う（失敗したらタスク記録を消す）。
+//   3. dry-run なら見積もりとダイジェストを表示して終了（何もアップロードしない）。
+//   4. そうでなければタスクのロックを取って submitAttempt() で送信する。
 export async function runPlan(
   deps: WorkflowDeps,
   planFile: string,
@@ -683,6 +720,10 @@ export async function runPlan(
   deps.out(`collect later with: qwen batch collect ${task.id}`);
 }
 
+// 【補足】成否不明の試行を provider のバッチ一覧と照合する。入力ファイル ID が一致するバッチが
+//   - ちょうど 1 件: その試行は作成済み（created）と確定し、batchId を記録して true を返す。
+//   - 複数件: 推測せず、手動確認を促すメッセージを出す。
+//   - 0 件: 作成は届かなかった可能性が高いが、自動で再送はせず手順だけ案内する。
 async function reconcileUnknownAttempt(
   deps: WorkflowDeps,
   task: BatchTask,
@@ -776,6 +817,8 @@ function jobErrorsOf(job: BatchJob): string[] {
  * one --timeout covers every open batch, not each of them in turn. */
 // 確定するか、回収全体の deadline（エポックからのミリ秒）が来るまでポーリングする。
 // --timeout は各バッチを順番に待つ時間ではなく、すべての未確定バッチを合わせた制限時間。
+// 【補足】`collect --wait` 用のポーリング。待ち時間は 10 秒から倍々に増やし最大 60 秒（指数バックオフ）。
+// 一時的なエラー（429, 5xx, 408, 切断）は警告して続行し、確実なクライアントエラーか期限切れなら例外にする。
 async function waitForSettled(
   deps: WorkflowDeps,
   batchId: string,
@@ -844,6 +887,8 @@ export interface CollectSummary {
   jobErrors: string[];
 }
 
+// 【補足】`qwen batch collect <task> [--wait] [--timeout]` の本体。--wait なら先にロックなしで確定まで待ち、
+// その後タスクのロックを取って collectLocked() で実際の回収を行う。batch-auto-collect.ts からも呼ばれる。
 export async function collectTask(
   deps: WorkflowDeps,
   taskId: string,
@@ -876,6 +921,13 @@ export async function collectTask(
   });
 }
 
+// 【補足】回収処理の全体像:
+//   1. 成否不明の試行を照合（reconcileUnknownAttempt）。
+//   2. 作成済みの各試行について collectAttempt(): ジョブ状態の取得 → 結果ファイル（output / error）のダウンロード →
+//      各行を classifyResult で判定 → deliverResult でプロジェクト内のファイルに書き出す → 利用量を集計。
+//   3. 結果が不完全なら一度だけ再ダウンロードを促し、それでも足りなければ欠けた項目を失敗にする。
+//   4. 回収が終わったバッチのリモートファイル（入力・出力・エラー）を削除する。
+//   5. 全体の集計を表示し、CollectSummary を返す（一部失敗時は summary を付けた例外）。
 async function collectLocked(
   deps: WorkflowDeps,
   store: BatchTaskStore,
@@ -915,6 +967,9 @@ async function collectLocked(
   // ダウンロードのエラーやプロバイダーの一時的な不調で1つのバッチを回収できなくても、他のバッチが配信した結果まで隠さない。
   // すべて個別に回収してまとめて報告した後で失敗とする。
   const attemptFailures: string[] = [];
+  // 【補足】1 試行分の回収。外側の task / store / itemById などをクロージャーで参照する。
+  // 状態フラグの意味: collected（回収完了）、remoteCleaned（リモート削除完了）、remoteKept（調査用にリモートを残す）、
+  // harvestShort（前回の回収で結果行が不足していた）、finalStatus（回収完了時のジョブ状態）。
   const collectAttempt = async (attempt: TaskAttempt): Promise<void> => {
     const batchId = attempt.batchId as string;
     // A collected attempt is fully local: re-reading it re-tries held
@@ -1023,6 +1078,8 @@ async function collectLocked(
     // プロバイダー側にもない結果ファイル（404）は戻らないので、回収のたびに処理を止めず、足りない項目を後で失敗にする。
     let downloadedThisPass = false;
     let resultsGone = false;
+    // 【補足】ファイル ID があり、記録済みのローカルコピーが無い場合だけダウンロードする。
+    // 404 は「provider 側にもう無い」ので resultsGone を立てて undefined を返し、それ以外のエラーは呼び出し元へ投げる。
     const download = async (
       fileId: string | undefined,
       recorded: string | undefined,
@@ -1069,6 +1126,8 @@ async function collectLocked(
       deps.err(`[batch] attempt ${attempt.attempt}: skipping ${message}`);
     // The item a result line belongs to, if it is one of this attempt's.
     // この試行に属する結果行であれば、その行に対応する項目。
+    // 【補足】custom_id は batch-task.ts の customIdOf() で「項目 ID + 試行番号」を符号化した文字列。
+    // parseCustomId() で分解し、この試行の番号と一致する場合だけ項目を返す。
     const itemOf = (customId: string | undefined) => {
       const identity = customId ? parseCustomId(customId) : undefined;
       return identity?.attempt === attempt.attempt
@@ -1352,6 +1411,8 @@ async function collectLocked(
     }
     // Callers that report progress (auto-collect) still get what changed.
     // 自動回収などの進捗を出す呼び出し元には、ここでも変わった内容を返す。
+    // 【補足】Object.assign で Error オブジェクトに summary プロパティを後付けする。
+    // batch-auto-collect.ts の collectOne() は `(error as { summary? }).summary` でこれを取り出し、部分的な成果を通知する。
     throw Object.assign(
       new Error(`collect incomplete: ${attemptFailures.join('; ')}`),
       { summary },
@@ -1367,6 +1428,7 @@ export interface RetryOptions {
   maxOutputTokens?: number;
 }
 
+// 【補足】`qwen batch retry <task> [--max-output-tokens N]` の本体。タスクのロック内で retryLocked() を実行する。
 export async function retryTask(
   deps: WorkflowDeps,
   taskId: string,
@@ -1380,6 +1442,12 @@ export async function retryTask(
   );
 }
 
+// 【補足】再試行の手順:
+//   1. 成否不明の送信があれば拒否（先に collect で照合させる）。
+//   2. 対象を選ぶ: failed、元文書が変わって held になったもの、一度もバッチにならなかった pending。
+//   3. 出力切れ（truncated）の項目は、より大きい --max-output-tokens がない限り除外する（同じ失敗で再課金されるため）。
+//   4. 未回収のバッチがあれば拒否（結果が既にあるかもしれないのに再度支払うのを防ぐ）。
+//   5. 新しい試行番号で組み立て → 予算チェック → submitAttempt() で送信。
 async function retryLocked(
   deps: WorkflowDeps,
   store: BatchTaskStore,
@@ -1514,6 +1582,7 @@ async function retryLocked(
 // /batch-api の事前確認。
 // エージェントが準備に費用をかける前に、認証情報、エンドポイント、Batch ルートが使えることを調べ、実行時に固定される内容を示す。
 // 課金対象の要求は送らない。
+// 【補足】api.probe() は `GET /batches?limit=1`（課金されない一覧取得）で、キーと Batch ルートが有効かを確かめる。
 export async function checkReadiness(deps: WorkflowDeps): Promise<void> {
   const api = deps.api ?? liveApi;
   await api.probe(deps.ep);
@@ -1539,6 +1608,8 @@ export async function checkReadiness(deps: WorkflowDeps): Promise<void> {
 
 /** Local only: reads the task store; no endpoint or credentials needed. */
 // ローカルのタスクストアを読むだけで、エンドポイントや認証情報は不要。
+// 【補足】`Pick<WorkflowDeps, 'env' | 'out' | 'err'>` は WorkflowDeps から指定したプロパティだけを持つ型を作るユーティリティ型。
+// 一覧表示には接続先（ep）が不要なので、必要なものだけを要求している。
 export async function listTasks(
   deps: Pick<WorkflowDeps, 'env' | 'out' | 'err'>,
 ): Promise<void> {
@@ -1592,6 +1663,8 @@ export interface CleanOptions {
 // ローカルのタスク記録を削除する。
 // バッチのキャンセルやリモートファイルの削除はしない。
 // この記録が結果の回収や成否不明の送信を照合する唯一の手段なので、まだどちらかが必要な可能性があれば、強制指定を除き拒否する。
+// 【補足】`qwen batch clean <task> [--force]` の本体。拒否条件: 未回収・成否不明のバッチがある、または
+// 保留中（held）の結果がある（リモートは削除済みなので記録が唯一のコピー）。--force でも警告は必ず出す。
 export async function cleanTask(
   deps: Pick<WorkflowDeps, 'env' | 'out' | 'err' | 'lockWaitMs'>,
   taskId: string,
@@ -1677,6 +1750,9 @@ export async function cancelTask(
   });
 }
 
+// 【補足】`qwen batch cancel <task>` の本体（cancelTask() からロック内で呼ばれる）。最新の未回収バッチを選び、
+// 既に確定していれば collect を案内し、そうでなければ取り消しを要求する。取り消しは非同期で即座には完了しない。
+// `[...task.attempts].reverse()` は配列をコピーしてから逆順にする（reverse() は元の配列を書き換えるため）。
 async function cancelLocked(
   deps: WorkflowDeps,
   store: BatchTaskStore,

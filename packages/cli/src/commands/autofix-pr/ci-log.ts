@@ -10,6 +10,13 @@
 // qwen autofix-pr ci-log は、失敗した各ジョブのログの末尾を修正エージェントが読めるファイルに保存する。
 // 長いログがシェルツールの出力でプレビューに切り詰められるのを避ける。
 
+// 【補足】このファイルの役割: `qwen autofix-pr ci-log <pr> <run-id>` サブコマンド。
+// /autofix-pr スキルが snapshot で ci_failed イベント（runId 付き）を受け取ったときに呼ぶ。
+// 処理: 監視状態の検証 → gh api でジョブ一覧を取得 → 失敗ジョブごとにログ取得・末尾抽出（tailJob）→
+// `<監視ルート（resolveWatchRoot）>/.qwen/tmp/autofix-pr-<pr>-ci-<runId>.log` にアトミック書き込み →
+// 標準出力に `{"path": ..., "jobs": [...]}` の JSON を 1 行出す（スキルはこの path を修正エージェントに渡す）。
+// 親コマンド autofix-pr.ts で withRefusals() に包まれて登録される。
+
 import type { CommandModule } from 'yargs';
 import { atomicWriteFileSync } from '@qwen-code/qwen-code-core/utils/atomicFileWrite.js';
 import { join } from 'node:path';
@@ -29,6 +36,7 @@ import {
 import { assertNoFixInFlight } from './fix.js';
 import { AutofixPrRefusal } from './refusal.js';
 
+// 【補足】GitHub Actions のジョブの conclusion のうち「失敗」とみなす値。cancelled や skipped は含めない。
 const FAILED_JOB_CONCLUSIONS = new Set(['failure', 'timed_out']);
 
 /**
@@ -39,6 +47,10 @@ const FAILED_JOB_CONCLUSIONS = new Set(['failure', 'timed_out']);
  */
 // ジョブごとに最後の ##[error] 行までの末尾 limit 行を残し、各行の先頭にジョブ名を付ける。
 // ログはジョブ後の後処理まで続くが、失敗の情報は失敗したステップの末尾にある。
+// 【補足】具体例: limit=3、ログが [a, b, ##[error]x, c, d]（c, d は後処理）の場合
+// → later=2 で [a, b, ##[error]x] に切り詰め、dropped=0 → 結果は "job\ta", "job\tb", "job\t##[error]x",
+//   "job\t… 2 later lines omitted"。各行にタブ区切りでジョブ名を付けるので、複数ジョブを 1 ファイルに並べても区別できる。
+// findLastIndex は ES2023 の配列メソッド（末尾から条件に合う要素の位置を探す）。
 export function tailJob(name: string, log: string, limit: number): string[] {
   const parts: string[] = [];
   let lines = log.split('\n').filter((line) => line !== '');
@@ -73,6 +85,9 @@ function jobLog(repo: string, jobId: number): string {
     // 古い gh にはその検査もフラグもない。
     log = gh('api', '--allow-escape-sequences', path);
   } catch (err) {
+    // 【補足】--allow-escape-sequences を知らない古い gh は "unknown flag" で失敗するので、
+    // その場合に限りフラグなしで再実行する。他のエラー（404 など）はそのまま呼び出し元へ投げる。
+    // `err as { stderr?: unknown }` は型アサーション（Java のキャストに近いが実行時検査はしない）。
     if (
       !String((err as { stderr?: unknown }).stderr).includes('unknown flag')
     ) {
@@ -89,6 +104,14 @@ function jobLog(repo: string, jobId: number): string {
 // 時間が過ぎた後のジョブは一覧には載せるがログを読まない。
 const CI_LOG_BUDGET_MS = 8 * 60_000;
 
+// 【補足】ci-log の本体。前提条件の検証順序:
+// 1. --lines と run id が正の整数か（assertPositiveInteger）
+// 2. この PR の監視状態ファイルが存在するか（requireState、なければ not_prepared の拒否）
+// 3. このセッション・タスクが監視を担当しているか（assertWatching）
+// 4. 修正エージェントが作業中でないか（fix.ts の assertNoFixInFlight、作業中なら fix_in_flight の拒否）
+// 5. gh の接続先ホスト設定と認証確認
+// その後、ジョブ一覧取得とログのダウンロードを CI_LOG_BUDGET_MS の時間予算内で行う。
+// gh() は review/lib/gh.ts のラッパーで、gh CLI を同期実行（execFileSync 系）し一時エラーは再試行する。
 export function runCiLog(
   prNumber: number,
   runId: number,
@@ -173,6 +196,9 @@ export function runCiLog(
     'tmp',
     `autofix-pr-${prNumber}-ci-${runId}.log`,
   );
+  // 【補足】一時ファイルに書いてからリネームするアトミック書き込み（途中で読まれても壊れた内容にならない）。
+  // NO_FOLLOW はシンボリックリンクをたどらず置き換える指定（state.ts）。PR のコードが仕込んだリンク経由で
+  // .qwen/tmp の外へ書き込まされるのを防ぐセキュリティ対策。
   atomicWriteFileSync(path, text, NO_FOLLOW);
   writeStdoutLine(JSON.stringify({ path, jobs }));
 }

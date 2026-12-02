@@ -13,6 +13,13 @@
 // 各項目につき単独で成立するチャット要求を1つ組み、返った結果を検証して渡す。
 // 入力文書1つに対して完成した出力文書1つを返す仕様で、モデルは本文だけを返す。
 // 出力内のパスやコマンドはデータとして扱い、実行しない。
+
+// 【補足】このファイルの役割: Batch ワークフローの「文書変換」部分（入力の組み立てと出力の検証・配信）。
+// - 呼び出し元は batch-workflow.ts（submit 時に freezeRequest / assembleRequests、collect 時に parseOutputJsonl /
+//   classifyResult / deliverResult）。FrozenRequest 型は batch-task.ts の記録に、GenerationConfigLike は batch.ts で使われる。
+// - 1 項目 = 1 つの Chat Completions リクエスト行（JSONL の 1 行）で、custom_id で結果と項目を対応付ける。
+// - セキュリティ上の要点: 入力・出力パスはプロジェクトルート外を指せない（シンボリックリンクも実パスで確認）、
+//   モデル出力のツール呼び出しは実行しない、既存ファイルは上書きしない。
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
@@ -24,6 +31,7 @@ import { isWithinRoot } from '../config/path-comparison.js';
 import type { BatchPlan, TaskItem } from './batch-task.js';
 import { customIdOf, targetProblem } from './batch-task.js';
 
+// 【補足】文字列の SHA-256 を 16 進文字列で返す。送信時の元文書と回収時の元文書が同一か（途中で編集されていないか）の判定に使う。
 export const sha256 = (text: string) =>
   crypto.createHash('sha256').update(text).digest('hex');
 
@@ -49,6 +57,9 @@ export const estimateTokens = (text: string) => {
   return Math.max(1, Math.ceil((3 * latin + 8 * wide) / 12));
 };
 
+// 【補足】assembleRequests() が返す 1 項目分の組み立て結果。line が JSONL に書く 1 行（custom_id, method, url, body）、
+// inputTokens は見積もり用の概算トークン数、sourceSha256 は送信時の元文書のハッシュ。
+// `Record<string, unknown>` は「キーが文字列で値の型は未確定」なオブジェクト型（Java の Map<String, Object> に近い）。
 export interface AssembledRequest {
   customId: string;
   itemId: string;
@@ -57,6 +68,7 @@ export interface AssembledRequest {
   sourceSha256: string;
 }
 
+// 【補足】組み立て段階（ファイル読み込み・パス検証）の失敗を表す例外。呼び出し側が instanceof で他のエラーと区別できるよう専用クラスにしている。
 export class AssemblyError extends Error {}
 
 /**
@@ -113,6 +125,8 @@ export const outputBudgetKey = (params: Record<string, unknown> = {}) =>
 // 段階指定に対応する系列では reasoning_effort、それ以外の Qwen では enable_thinking を使う。
 // 段階指定モデルで有効にする場合は無効化用の上書きを外し、既定値か明示した強度を残す。
 // ほかのモデル系列には何も設定しない。
+// 【補足】戻り値は「このモデル系列で思考モードを設定できたか」。false なら呼び出し側（freezeRequest）が
+// 「再現できなかった」旨を notes に記録する。params は呼び出し側のオブジェクトを直接書き換える（破壊的変更）。
 export function setThinking(
   params: Record<string, unknown>,
   model: string | undefined,
@@ -135,6 +149,12 @@ export function setThinking(
   return false;
 }
 
+// 【補足】リアルタイム（通常のチャット）の生成設定から、Batch 用リクエストのパラメーターを作って固定する。手順:
+//   1. samplingParams → extra_body の順に統合（後勝ち）し、null/undefined の値を捨てる。
+//   2. reasoning: false（思考無効）なら setThinking() で無効化を試み、できなければ notes に残す。
+//   3. 思考が必須のモデル（thinkingMandatory）なら無効化指定を取り除き、その旨を notes に残す。
+//   4. 思考の強度（effort / budget_tokens）が再現されない場合も notes に残す。
+// 呼び出し元: batch-workflow.ts のタスク作成処理（deps.ep.generationConfig を渡す）。
 export function freezeRequest(
   config: GenerationConfigLike | undefined,
   model?: string,
@@ -224,6 +244,9 @@ export function assembleRequests(
   model: string,
   request?: FrozenRequest,
 ): AssembledRequest[] {
+  // 【補足】各項目について: パス検証（文字列上 → 実パス）→ 元文書の読み込み → messages（system と、指示 + <document> で
+  // 囲んだ本文の user）を作成 → 固定パラメーターに model / messages / 出力上限 / 思考設定を重ねて body を作る。
+  // attempt は再試行の回数で、customIdOf(item.id, attempt) により試行ごとに異なる custom_id になる。
   const requests: AssembledRequest[] = [];
   for (const item of items) {
     const sourcePath = resolveInsideRoot(projectRoot, item.source);
@@ -352,6 +375,8 @@ export function parseOutputJsonl(
   return lines;
 }
 
+// 【補足】判別可能なユニオン型（discriminated union）。kind フィールドの値で 'ok' と 'failed' を区別し、
+// `if (v.kind === 'ok')` の後では TypeScript が content の存在を保証する（Java の sealed interface + record に近い）。
 export type ResultVerdict =
   | { kind: 'ok'; content: string }
   | {
@@ -392,6 +417,8 @@ export function classifyResult(line: OutputLine): ResultVerdict {
         }>;
       }
     | undefined;
+  // 【補足】判定順: provider エラー → HTTP ステータス → choices の有無 → finish_reason（length は出力切れ）→
+  // ツール呼び出しの有無 → 本文が空でないか。すべて通ったときだけ 'ok'。`?.[0]` は配列が undefined でも安全に読むオプショナルチェーン。
   const choice = body?.choices?.[0];
   if (!choice) {
     return { kind: 'failed', reason: 'response body has no choices' };
@@ -432,6 +459,8 @@ export function classifyResult(line: OutputLine): ResultVerdict {
 
 const summarize = (value: unknown) => JSON.stringify(value)?.slice(0, 300);
 
+// 【補足】配信結果。delivered は書き込み済み（または同一内容が既に存在）、held は何らかの理由で保留（reason を利用者に示す）。
+// sourceChanged が true のときは、元文書が送信後に変わったため retry で再送できることを示す。
 export type DeliveryOutcome =
   | { kind: 'delivered'; targetPath: string }
   | { kind: 'held'; reason: string; sourceChanged?: true };
@@ -483,6 +512,9 @@ export function deliverResult(
       };
     }
   }
+  // 【補足】ここからの手順: 1) 既存の最も近い祖先ディレクトリを探す → 2) その実パスがプロジェクト内か、
+  // targetProblem()（batch-task.ts）で禁止場所でないか確認 → 3) mkdir → 4) 作成後の実パスを再確認 →
+  // 5) 既存ファイルとの比較 → 6) 'wx'（存在すれば失敗）フラグで排他的に書き込む。
   const parent = path.dirname(targetPath);
   const realRoot = fs.realpathSync(projectRoot);
   // Containment must be proven before anything is created: with a symlink

@@ -26,6 +26,17 @@
 // 作業ツリーを必要とせず、報告済みの内容を専用カーソルで管理する。
 // 前回からの状態変化だけを出力し、変化がなければ出力しないので、セッションが起きるのは変化があるときだけ。
 
+// 【補足】このファイルの役割: autofix-pr の「目」にあたるモジュール。GitHub GraphQL API（gh api graphql 経由）で
+// PR の状態・CI チェック・レビュー/スレッド/コメントを読み、信頼判定（classify）を経て SnapshotEvent の配列と
+// 次の action（stop/resync/fix/wait）にまとめる。
+// - 準備済みモード: /autofix-pr スキルの各周期の最初に `qwen autofix-pr snapshot <pr>` として呼ばれ（runSnapshot）、
+//   結果を周期のスナップショットファイル（fix.ts の roundSnapshotPath）にも保存する。
+// - ゲートモード: schedule.ts が作る定期タスクの gate コマンド `snapshot <pr> --gate ...` として、
+//   LLM を介さず cron 発火ごとに実行される（runGate）。変化が無ければ何も出力せず、セッションは起こされない。
+// 他ファイルからも部品として使われる: reply.ts（buildSnapshot/fetchPrData/heldKeys/isOwnReply）、
+// rerun.ts（checkEvents/failedJobsOfRun/rerunFrom）、push.ts/sync.ts など。
+// 主な処理の流れ: fetchPrData()（ページング込みで取得）→ buildSnapshot()/buildGateSnapshot()（イベント化）→ JSON 1 行で出力。
+
 import type { CommandModule } from 'yargs';
 import { randomUUID } from 'node:crypto';
 import {
@@ -87,6 +98,9 @@ import {
 } from './fix.js';
 import { AutofixPrRefusal } from './refusal.js';
 
+// 【補足】以下の定数は GraphQL クエリ文字列の断片。テンプレートリテラル `${...}` で組み合わせて PR_QUERY や
+// ページング用クエリを作る。`... on CheckRun { }` はインラインフラグメントで、ユニオン型ノードのうち
+// CheckRun（GitHub Actions などのチェック実行）と StatusContext（古いコミットステータス API）で取得項目を分けている。
 const CHECK_CONTEXT_FIELDS = `nodes {
   __typename
   ... on CheckRun {
@@ -126,6 +140,9 @@ nodes {
   }
 }`;
 
+// 【補足】PR を 1 回で読むメインクエリ。viewer.login は gh で認証中のユーザー（自分の返信の判別に使う）。
+// commits(last: 1) は PR の先頭コミット（head）で、その CI 結果（statusCheckRollup）とチェックスイートを取る。
+// 各コネクションは 100 件までなので、続きは下の *_PAGE_QUERY で fetchPrData() が追加取得する。
 const PR_QUERY = `query($owner: String!, $name: String!, $number: Int!) {
   viewer { login }
   repository(owner: $owner, name: $name) {
@@ -249,6 +266,9 @@ export interface CommentNode {
   replyUnknown?: true;
 }
 
+// 【補足】__typename で区別する判別可能なユニオン型（discriminated union）。
+// `ctx.__typename === 'CheckRun'` と比較すると、その分岐内で TypeScript が型を CheckRun 側に絞り込む
+// （Java なら instanceof とキャストで書くところを、フィールド値の比較で行う）。
 type CheckContext =
   | {
       __typename: 'CheckRun';
@@ -324,6 +344,8 @@ interface ReviewThreads {
   }>;
 }
 
+// 【補足】PR_QUERY の応答（repository.pullRequest 部分）の型。fetchPrData() が追加ページを結合した後の形で、
+// buildSnapshot()/buildGateSnapshot() や reply.ts・rerun.ts がこれを入力にする。
 export interface PrData {
   state: 'OPEN' | 'CLOSED' | 'MERGED';
   isDraft: boolean;
@@ -354,6 +376,8 @@ export interface PrData {
   };
 }
 
+// 【補足】コメント作成者の信頼レベル。これに当てはまらない作成者のコメントは 'untrusted' として
+// 一覧には載るが、autofix は対応しない（プロンプトインジェクション対策: 第三者のコメントで LLM を操作させない）。
 export type Trust = 'owner' | 'member' | 'collaborator' | 'pr_author' | 'bot';
 
 export interface CommentRef {
@@ -368,6 +392,12 @@ export interface CommentRef {
   bodyTruncated?: true;
 }
 
+// 【補足】スナップショットが報告するイベントの判別可能なユニオン。type フィールドで種類を見分ける。
+// - merged/closed: PR が閉じた（監視終了）  - head_moved_externally: 監視以外が head をプッシュした
+// - conflict: マージ競合  - ci_pending/ci_failed: CI 実行中/失敗
+// - review_thread/review/issue_comment: 信頼された作成者の新しい依頼  - untrusted_comment: 対応しないコメント
+// - abandoned_fix: 中断されたバックグラウンド修正（ゲート専用）
+// `({...} & CommentRef)` は交差型で、CommentRef のフィールドも併せ持つことを表す。
 export type SnapshotEvent =
   | { type: 'merged' | 'closed' }
   | { type: 'head_moved_externally'; sha: string }
@@ -432,6 +462,9 @@ export type SnapshotEvent =
   // その項目は次のラウンドでもう一度扱う。
   | { type: 'abandoned_fix'; startedAt: string | null };
 
+// 【補足】snapshot コマンドの出力。action はスキルが次に取る行動:
+// stop=監視終了（PR が閉じた等）、resync=外部プッシュを取り込むため sync が必要、
+// fix=対応すべきイベントがある、wait=今は何もしない（CI 実行中など）。
 export interface Snapshot {
   action: 'stop' | 'resync' | 'fix' | 'wait';
   headSha: string;
@@ -493,6 +526,8 @@ const MAX_OFF_PAGE_COMMENT_IDS = 2000;
  */
 // ボットが対象になるのはレビューとそのスレッドだけ。
 // PR の会話欄に投稿するのはカバレッジや CI の要約などの報告であり、作業依頼ではないため、信頼外の依頼としても列挙せず除外する。
+// 【補足】判定順: 作成者なし（削除済みアカウント等）→ untrusted、ボット → 会話欄なら ignore・それ以外は bot、
+// authorAssociation が OWNER/MEMBER/COLLABORATOR → それぞれの信頼レベル、PR 作成者本人 → pr_author、それ以外 → untrusted。
 export function classify(
   node: CommentNode,
   kind: 'review' | 'thread' | 'issue_comment',
@@ -521,11 +556,15 @@ function runIdFrom(
   runsPrefix: string,
   actions: boolean,
 ): number | null {
+  // 【補足】runsPrefix は `https://<host>/<owner>/<repo>/actions/runs/` の形（checkEvents() で作る）。
+  // その直後の数字列を実行 ID として取り出す。例: `.../actions/runs/12345/job/678` → 12345。
   if (!actions || !url?.toLowerCase().startsWith(runsPrefix)) return null;
   const match = /^(\d+)(?:[/?#]|$)/.exec(url.slice(runsPrefix.length));
   return match ? Number(match[1]) : null;
 }
 
+// 【補足】Extract<U, X> はユニオン型 U から X に代入可能なメンバーだけを取り出すユーティリティ型。
+// ここでは SnapshotEvent のうち ci_failed の形だけを CiFailed として名前を付けている。
 type CiFailed = Extract<SnapshotEvent, { type: 'ci_failed' }>;
 
 /**
@@ -555,6 +594,8 @@ function latestContexts(nodes: CheckContext[]): CheckContext[] {
   // そのジョブからチェック結果は分からないので、一つ前の実行結果を維持する。
   const skipped = (ctx: CheckContext) =>
     ctx.__typename === 'CheckRun' && ctx.conclusion === 'SKIPPED';
+  // 【補足】識別子（checkIdentity）ごとに 1 件を残す。置き換えるのは、
+  // 既存がスキップで新しい方が非スキップのとき、または両者のスキップ状態が同じで新しい方の試行順が後のとき。
   const latest = new Map<string, CheckContext>();
   for (const ctx of nodes) {
     const key = checkIdentity(ctx);
@@ -585,6 +626,7 @@ function heldByDeferral(
   deferred: Set<number>,
   held: Set<string>,
 ): boolean {
+  // 【補足】held の要素は rerun.ts が延期時に書く `<runId>:<identity>@<head>@<checkRunId>` 形式の文字列。
   const run = failure.event.runId;
   return (
     !failure.runDone &&
@@ -598,6 +640,8 @@ function heldByDeferral(
 /** What makes two runs attempts of one check (see `latestContexts`). */
 // 二つの実行を同じチェックの試行と見なすための条件（`latestContexts` 参照）。
 function checkIdentity(ctx: CheckContext): string {
+  // 【補足】戻り値の例: コミットステータスなら `status:ci/jenkins`、チェック実行なら
+  // `run:<アプリID>:<ワークフローID>:<トリガーイベント>:<ジョブ名>`（例: `run:15368:1234:pull_request:build`）。
   if (ctx.__typename !== 'CheckRun') return `status:${ctx.context}`;
   const suite = ctx.checkSuite;
   const run = suite?.workflowRun;
@@ -626,6 +670,9 @@ function checkRunAttempt(
   head: string,
   rerun: Map<string, number>,
 ): string {
+  // 【補足】CODE_EVENTS（pull_request / pull_request_target / push）以外のトリガー、つまりレビューやコメントで
+  // 起動したワークフローは `#on:<ワークフローID>:<イベント>`（再実行後は `#rerun:...`）を試行キーにする。
+  // コードの変更で起動したものは `#<チェック実行ID>` で、実行ごとに別の試行になる。
   const run = ctx.checkSuite?.workflowRun;
   if (run && !CODE_EVENTS.has(run.event)) {
     // Once re-run on the head, a failure of a later run is the one the
@@ -658,6 +705,8 @@ export function rerunFrom(rerunChecks: Iterable<string>): Map<string, number> {
   for (const entry of rerunChecks) {
     // A job name may hold a line break.
     // ジョブ名に改行が含まれることがある。
+    // 【補足】`[\s\S]*` は改行を含む任意の文字列（`.` は改行に一致しないため）。末尾の `@数字` を基準実行 ID として分離し、
+    // 同じキーが複数あれば大きい方（より新しい基準）を採用する。分割代入 `const [key, run] = ...` で 2 値を同時に受け取る。
     const match = /^([\s\S]*)@(\d+)$/.exec(entry);
     const [key, run] = match ? [match[1], Number(match[2])] : [entry, 0];
     from.set(key, Math.max(from.get(key) ?? 0, run));
@@ -665,6 +714,7 @@ export function rerunFrom(rerunChecks: Iterable<string>): Map<string, number> {
   return from;
 }
 
+// 【補足】試行の新旧を比べるための数値。チェック実行は databaseId（単調増加）、ステータスは作成時刻のミリ秒値。
 function attemptOrder(ctx: CheckContext): number {
   return ctx.__typename === 'CheckRun'
     ? ctx.databaseId
@@ -722,6 +772,9 @@ export function checkEvents(
     pageInfo: { hasNextPage: false },
     nodes: [],
   };
+  // 【補足】runsPrefix は PR の URL（https://github.com/<owner>/<repo>/pull/<n>）から `/pull/<n>` を除き
+  // `/actions/runs/` を付けたもの。PR 自身のリポジトリの Actions 実行かを runIdFrom() で判定するのに使う。
+  // 各チェックは latestContexts() で最新の試行だけに絞ってから、未完了→pending、失敗→failed に振り分ける。
   const failed: FailedCheck[] = [];
   const pending: string[] = [];
   const rerun = rerunFrom(rerunChecks);
@@ -788,6 +841,8 @@ export function checkEvents(
 // キャンセル、スキップ、一覧に未掲載のものは項目を作らない。
 // `running` はコミットのチェックが少なくとも一つ未終了であることを示す。
 // 別のジョブに依存するジョブや CI 終了後に投稿するステータスなど、未掲載のものが後から現れることがある。
+// 【補足】ReadonlyMap に任意の running フラグを足した交差型。Java でいえば「読み取り専用 Map を継承し、
+// フィールドを 1 つ追加したクラス」に相当するが、TypeScript では型の合成だけで表現できる。
 export type CheckResults = ReadonlyMap<string, CheckResult> & {
   readonly running?: boolean;
 };
@@ -815,6 +870,8 @@ function checkResults(
   return results;
 }
 
+// 【補足】1 つのチェックの結果を passed/failed/pending に変換する。floor 以下の databaseId の実行は
+// 「再実行の結果がまだ出ていない」ので pending とみなす。CANCELLED などどれにも当たらなければ undefined（結果なし）。
 function checkResult(
   ctx: CheckContext,
   floor: number | undefined,
@@ -881,6 +938,10 @@ export function trackFailingChecks(
   state: AutofixPrState,
   resultsOn: (sha: string) => CheckResults | null = () => null,
 ): FailingCheck[] {
+  // 【補足】これは無限修正ループを防ぐ「修正プッシュ予算」の計算。同じチェックが監視自身のプッシュの後で
+  // 失敗し続けたら pushes が増え、MAX_CHECK_FIX_PUSHES に達すると buildSnapshot() が ci_failed に exhausted を付けて
+  // 人に任せる。戻り値は状態ファイルの failingChecks に保存される新しい記録の配列。
+  // resultsOn は過去の head のチェック結果を問い合わせるコールバックで、既定値 `() => null` は「問い合わせない」。
   const records = state.failingChecks ?? [];
   const commit = pr.commits.nodes[0]?.commit;
   if (
@@ -976,6 +1037,8 @@ export function trackFailingChecks(
   const asked = new Map(
     records.filter(spends).map((record) => [record.identity, recent(record)]),
   );
+  // 【補足】末尾の `!` は非 null アサーション（non-null assertion）で、「ここでは必ず値がある」とコンパイラに伝える。
+  // spends() が true の記録だけが asked に入っており、spend() もその記録にしか呼ばれないため成り立つ。
   const spend = (record: FailingCheck, check: string): FailingCheck => {
     const { passed, failed, open } = asked.get(record.identity)!;
     if (passed) return fresh(record.identity, check);
@@ -1021,6 +1084,9 @@ export function trackFailingChecks(
       ctx.__typename === 'CheckRun' ? ctx.name : ctx.context,
     );
   }
+  // 【補足】既存の記録ごとの扱い: 現在 passed → 記録を削除、他人のプッシュ（at < 0）→ 回数を 0 に戻す、
+  // 監視のプッシュ後に再失敗（spends）→ 回数を消費、同じ head で失敗 → 未確定分を整理、それ以外 → そのまま。
+  // ループの後、まだ記録のない新しい失敗チェックを追加する。
   const kept: FailingCheck[] = [];
   const updated: FailingCheck[] = [];
   const seen = new Set<string>();
@@ -1149,6 +1215,8 @@ export function commitCheckResults(
   } catch {
     return null;
   }
+  // 【補足】Object.assign で Map オブジェクト自体に running プロパティを追加し、CheckResults 型として返す。
+  // 例外（gh の失敗）や読み切れなかった場合は null で「結果不明」を表し、呼び出し側（trackFailingChecks の resultsOn）は pending と扱う。
   if (cut) return null;
   const results = checkResults(contexts, floors);
   return Object.assign(results, {
@@ -1182,6 +1250,8 @@ export function failedJobsOfRun(
   const runsPrefix =
     `${pr.url.replace(/\/pull\/\d+\/?$/, '')}/actions/runs/`.toLowerCase();
   const nodes = commit.statusCheckRollup?.contexts.nodes ?? [];
+  // 【補足】rerun.ts の rerunLocked() から呼ばれる。latest は PR 全体での各チェックの最新試行、
+  // ofRun は指定 run に属するチェック実行だけ。flatMap で「条件外なら空配列、該当なら 1 要素」を返して絞り込みと変換を同時に行う。
   const latest = new Map(
     latestContexts(nodes).map((ctx) => [checkIdentity(ctx), ctx]),
   );
@@ -1232,6 +1302,8 @@ export function heldKeys(
   pr: PrData,
   state: Pick<AutofixPrState, 'rerunChecks' | 'heldChecks' | 'deferredRuns'>,
 ): Set<string> {
+  // 【補足】Pick<T, K> は T から指定プロパティだけを抜き出した型。状態全体ではなく必要な 3 項目だけを要求することで、
+  // 呼び出し側（reply.ts の replyLocked() など）が部分的なオブジェクトでも渡せる。
   const deferred = new Set(state.deferredRuns ?? []);
   const held = new Set(state.heldChecks ?? []);
   return new Set(
@@ -1340,6 +1412,10 @@ function startupFailures(suites: CheckSuite[]): FailedCheck[] {
   return failed;
 }
 
+// 【補足】ここから下は、承認（APPROVED）レビュー本文の Markdown を remark（unified エコシステム）で
+// 構文木（mdast: Markdown Abstract Syntax Tree）に変換して調べるための補助関数群。
+// 正規表現だけで判定すると、コードブロックや引用の中の「- [ ]」まで誤検出するため、構文木を使っている。
+// MdastNode は必要なフィールドだけを持つ最小限の型定義。
 interface MdastNode {
   type: string;
   value?: string;
@@ -1408,6 +1484,11 @@ function mdastListHasUncheckedTask(list: MdastNode): boolean {
 // `APPROVED` のレビュー本文に、集計のために取り上げるべき保留事項のチェックリストがあるかを、CommonMark と GFM の構文木から判定する。
 // インデント付きコードブロック、長めの閉じフェンス、インラインコード、引用ブロックを正しく扱い、単なる承認では何も報告しない。
 export function approvalHasDeferredChecklist(body: string): boolean {
+  // 【補足】トップレベルのノードを順に見て、次のいずれかがあれば true:
+  //   1. `<!-- qwen-review-deferred -->` マーカー（コード/引用の中は除く）
+  //   2. 未チェックのタスクリスト項目 `- [ ] ...`（入れ子リストも含む）
+  //   3. 「Deferred」で始まる見出し/段落の直後に、中身のあるリスト
+  // `as unknown as MdastNode` は二段階の型アサーションで、互換性のない型へ強制的に変換するときの書き方。
   if (!body.trim()) return false;
   const root = approvalMarkdownParser.parse(body) as unknown as MdastNode;
   const children = root.children ?? [];
@@ -1450,6 +1531,9 @@ function commentEvents(
   skipped: string[];
   truncated: string[];
 } {
+  // 【補足】isNew はモードごとに異なる「新着か」の判定関数（関数を引数で受け取る＝Java の Predicate に相当）。
+  // 準備済みモードでは「対応済み・投稿済み ID に無い」、ゲートモードでは「ゲートのカーソルで報告済みでない」。
+  // ref/untrusted はノードをイベント用の形に変換する小さなヘルパー（アロー関数）。
   const ref = (node: CommentNode, trust: Trust): CommentRef => ({
     id: node.id,
     author: node.author!.login,
@@ -1576,6 +1660,7 @@ function queriedCommentIds(pr: PrData): Set<string> {
   return ids;
 }
 
+// 【補足】ラウンド（LLM による修正作業）を起こす価値のあるイベントか。ci_pending や untrusted_comment などは対象外。
 function isActionable(event: SnapshotEvent): boolean {
   return (
     event.type === 'conflict' ||
@@ -1618,6 +1703,9 @@ export function buildSnapshot(
   state: AutofixPrState,
   branchHead?: string | null,
 ): Snapshot {
+  // 【補足】準備済みモードのスナップショットを組み立てる中核関数。runSnapshot() のほか、reply.ts からも
+  // 「今対応してよいもの」を求めるために呼ばれる。状態ファイルは変更しない純粋な変換（PR データ + 状態 → Snapshot）。
+  // branchHead は省略可能（`?:`）で、undefined なら遅延判定（lagging）を行わない。
   const seen = new Set([...state.handledCommentIds, ...state.postedCommentIds]);
   const isNew = (node: CommentNode) =>
     !seen.has(node.id) && !isOwnReply(node, state.viewer);
@@ -1646,6 +1734,8 @@ export function buildSnapshot(
     };
   }
 
+  // 【補足】外部プッシュの判定: API の head が既知の head と違い、遅延でもない場合。branchHead を読めなかったとき
+  // （undefined）は、監視自身が過去にプッシュした SHA なら API の遅延とみなし、外部プッシュとは判定しない。
   const movedExternally =
     !lagging &&
     pr.headRefOid !== known &&
@@ -1712,6 +1802,8 @@ export function buildSnapshot(
   events.push(...comments.events);
   truncated.push(...comments.truncated);
 
+  // 【補足】action の優先順位: 外部プッシュがあれば resync（まず sync で作業ツリーを追従させる）、
+  // 対応すべきイベントがあれば fix、どちらもなければ wait。
   const action = movedExternally
     ? 'resync'
     : events.some(isActionable)
@@ -1736,6 +1828,8 @@ export function buildSnapshot(
 // チェックの失敗がすでにスナップショットにあるラウンドだけが問い合わせるため、ゲートの読み取り回数は増えない。
 // ヒントのためにラウンドを失敗させないよう、エラー時は false を返す。
 export function baseIsBehind(state: AutofixPrState, headSha: string): boolean {
+  // 【補足】REST の compare API（`base...head`）の status は ahead/behind/diverged/identical のいずれか。
+  // behind/diverged ならベース側に head に無いコミットがある。`--jq .status` で gh にフィールドを抜き出させている。
   try {
     const status = gh(
       'api',
@@ -1806,6 +1900,12 @@ export function buildGateSnapshot(
   cursor: AutofixPrGateCursor,
   watch: GateWatch = { knownHeads: [], seenCommentIds: [] },
 ): { snapshot: Snapshot | null; cursor: AutofixPrGateCursor } {
+  // 【補足】ゲートの中核。準備済みモードとの違いは「前回報告した内容（カーソル）との差分だけを返す」こと。
+  // 引数の cursor は直接書き換えず、配列もコピーした next を作って更新し、呼び出し元（runGate）が保存する
+  // （【推測】引数を書き換えないことで、呼び出し元が元のカーソルと新しいカーソルを区別して扱えるようにしている）。
+  // 処理の流れ: PR 終了判定 → 外部プッシュ → 競合 → 失敗チェック（試行キーで未報告のものだけ）→
+  // 新着コメント → 出力サイズ上限に収める（fitGateOutput）→ カーソルの整理 → 打ち切りの報告判定。
+  // 戻り値の snapshot が null なら、ゲートは何も出力せずセッションを起こさない。
   const next: AutofixPrGateCursor = {
     ...cursor,
     reportedCommentIds: [...cursor.reportedCommentIds],
@@ -1971,6 +2071,9 @@ export function buildGateSnapshot(
         : perRun
           ? checkRunId
           : undefined;
+    // 【補足】reported(k): キー k が報告済み（またはラウンドが対処済み）か。実行ごとの印が必要なキーは
+    // カーソルの `~<チェック実行ID>` と比較し、それ以外はキーの有無で判定する。
+    // mark(k): カーソルに保存する形（必要なら `~<チェック実行ID>` を付ける）に変換する。
     const reported = (k: string) => {
       if (handledChecks.has(k)) return true;
       const run = upTo(k);
@@ -2012,6 +2115,7 @@ export function buildGateSnapshot(
   // What does not fit the gate's output is not marked reported, so the next
   // run reports it.
   // ゲートの出力に収まらなかったものには報告済みの印を付けず、次の実行で報告する。
+  // 【補足】ここで渡す action: 'resync' は出力サイズを見積もるための仮の値で、最終的な action は関数末尾で決める。
   const shown = fitGateOutput(
     (all, deferred) => ({
       ...base,
@@ -2105,6 +2209,8 @@ export function buildGateSnapshot(
     ...[...reportedTruncated].filter((name) => late.has(name)),
   ];
 
+  // 【補足】新しいイベントも新たな打ち切りもなければ null（ゲートは無出力 → セッションを起こさない）。
+  // カーソルは更新されている可能性があるので、どちらの場合も next を返して保存させる。
   if (events.length === 0 && !newlyCut) {
     return { snapshot: null, cursor: next };
   }
@@ -2174,6 +2280,10 @@ function fitGateOutput(
   fixed: SnapshotEvent[],
   candidates: SnapshotEvent[],
 ): { events: SnapshotEvent[]; deferred: number } {
+  // 【補足】ゲートの出力は定期タスク経由で LLM のプロンプトに入るため、GATE_OUTPUT_BUDGET_BYTES
+  // （review/lib/gate-budget.ts）以内に収める必要がある。line は出力 1 行を組み立てる関数で、
+  // 候補を 1 件足すたびに JSON のバイト数を測って上限を超えないか（fits）を確認する。
+  // `candidates.entries()` は [インデックス, 要素] の組を返すイテレーター（Java の拡張 for にインデックスが付いた形）。
   const shown: SnapshotEvent[] = [];
   const fits = (event: SnapshotEvent) =>
     jsonBytes(line([...fixed, ...shown, event], candidates.length)) <=
@@ -2210,6 +2320,9 @@ export interface PrTarget {
   prNumber: number;
 }
 
+// 【補足】`gh api graphql -f query=... -f owner=... -f name=... -F number=...` を実行して JSON を返す共通関数。
+// gh（review/lib/gh.ts）は子プロセスとして GitHub CLI を同期実行し、標準出力を文字列で返す。
+// extra でページングのカーソル（after/before）などの追加変数を渡す。
 function graphql(query: string, target: PrTarget, extra: string[]): unknown {
   return JSON.parse(
     gh(
@@ -2314,6 +2427,8 @@ function markOrphanReplies(
   check: ReplyCheck,
   gateDeadline: number,
 ): void {
+  // 【補足】キャッシュは「コメント GraphQL ID → 返信先の数値 ID（文字列）または null（返信ではない）」の JSON オブジェクト。
+  // Record<string, string | null> は Java の Map<String, String> に近いが、実体は普通のオブジェクト。
   const cache = readReplyCache(check.cachePath);
   // Kept as each answer comes, so a run that fails or is killed later
   // keeps what it learned. Read again: another helper may have learned
@@ -2348,6 +2463,8 @@ function markOrphanReplies(
     ) {
       continue;
     }
+    // 【補足】parent の 3 状態: undefined=未照会、null=返信ではない（スレッドを開いた依頼）、文字列=返信先 ID。
+    // 返信と判明したら replyTo に `#<id>` を入れ、commentEvents() がボットの返信として依頼から外す。
     let parent: string | null | undefined =
       first.id in cache ? cache[first.id] : undefined;
     if (parent === undefined) {
@@ -2392,6 +2509,14 @@ function markOrphanReplies(
   }
 }
 
+// 【補足】PR の全データを取得する入口。PR_QUERY で 1 ページ目を取り、続きを
+//   1. チェック（statusCheckRollup.contexts、古い順なので after で次ページ）
+//   2. チェックスイート（last で取ったので before で前ページ。起動失敗の検出用）
+//   3. レビュースレッド（after で次ページ）
+// の順にページングし、それぞれ上限ページ数と deadline（ゲートでは時間予算）で打ち切る。
+// 時間切れで読み残したものは partial で呼び出し元に知らせる。replyCheck があればボットコメントの返信判定も行う。
+// 呼び出し元: runSnapshot()/runGate()、reply.ts の replyLocked()、rerun.ts の rerunLocked() など。
+// deadline の既定値 Number.POSITIVE_INFINITY は「時間制限なし」。
 export function fetchPrData(
   target: PrTarget,
   replyCheck?: ReplyCheck,
@@ -2424,6 +2549,8 @@ export function fetchPrData(
   // Each loop's page count tells a page cap, which every run meets alike,
   // from the time running out.
   // 各ループの読み取りページ数から、毎回同じ条件で達するページ上限と、時間切れによる打ち切りを区別する。
+  // 【補足】for の初期化部を空にし、条件部でページング継続条件（次ページあり・カーソルあり・上限未満・期限前）を判定する形。
+  // 取得したノードは元の pr オブジェクトの配列に push で直接追記していく（pr をその場で拡張する）。
   let checkPages = 1;
   for (
     ;
@@ -2575,6 +2702,8 @@ export interface SnapshotArgs {
 /** Creates or touches `path`; a link is not followed. */
 // `path` を新規作成するか更新時刻を変更する。
 // リンクはたどらない。
+// 【補足】`touch` 相当の処理。flag: 'wx' は「存在しない場合だけ作成」（排他的作成）で、競合時は例外になる。
+// ファイルの更新時刻を「最後にチェックした時刻」の印として使う（呼び出し元は runGate()）。
 function markChecked(path: string): void {
   try {
     const now = new Date();
@@ -2613,6 +2742,8 @@ function staleTask(
   session: string,
   task: string | undefined,
 ): Record<string, string> | null {
+  // 【補足】戻り値は stop イベントとして出力されるオブジェクト（type: watch_ended / watched_elsewhere）。
+  // runGate() は GitHub を読む前と後の 2 回これを呼び、問い合わせ中の引き継ぎも検出する。
   if (session === '') return null;
   const named = { gateSession: session, ...(task ? { gateTask: task } : {}) };
   // Gone, stopped by a cleanup that kept its worktree, or — for a task made
@@ -2640,6 +2771,15 @@ function staleTask(
   return null;
 }
 
+// 【補足】`snapshot --gate` の本体。定期タスク（schedule.ts の gate 文字列）から cron 発火ごとに LLM を介さず実行される。
+// 処理の流れ:
+//   1. 対象リポジトリとホストを決める（--repo / 既存カーソル / 状態ファイル）
+//   2. staleTask() で「このタスクがまだ監視の担当か」を確認し、違えば stop を出力して終了
+//   3. 修正エージェントが作業中なら何も出力せず終了（変化はカーソルに残り、次のラウンドで報告）
+//   4. fetchPrData() を時間予算付きで実行 → buildGateSnapshot() で差分を計算
+//   5. もう一度 staleTask() と修正中マーカーを確認 → 放棄された修正があれば報告に加える
+//   6. カーソルを保存してから、差分があれば JSON 1 行を出力（出力があるとセッションが起こされる）
+// 状態ファイルは読むだけで書かない（書くのはゲートカーソルとチェック時刻ファイルのみ）。
 function runGate(args: SnapshotArgs): void {
   const deadline = Date.now() + GATE_READ_BUDGET_MS;
   // A blank --host is refused here: resolved, it would be '', recorded as
@@ -2763,6 +2903,8 @@ function runGate(args: SnapshotArgs): void {
   // to read later saw everything it may report.
   // 今回の実行が PR を読み終えた時刻。
   // それより後に読み始めたラウンドのスナップショットは、この実行が報告し得るものをすべて確認している。
+  // 【補足】カーソルが無い初回は `existing ?? {...}` で初期値を作る（`??` は左辺が null/undefined のときだけ右辺を使う）。
+  // viewer と prAuthor は毎回最新の値で上書きする。
   const readAt = Date.now();
   const cursor: AutofixPrGateCursor = {
     ...(existing ?? {
@@ -2857,6 +2999,9 @@ export function withAbandonedFix(
   marker: ReturnType<typeof readFixMarker>,
   base: Pick<Snapshot, 'headSha' | 'isDraft' | 'url'> | null = null,
 ): { snapshot: Snapshot | null; cursor: AutofixPrGateCursor } {
+  // 【補足】ReturnType<typeof readFixMarker> は「readFixMarker 関数（fix.ts）の戻り値の型」を取り出す書き方で、
+  // 型を別途 export しなくても再利用できる。カーソルの reportedAbandonedFix に試行キーを記録し、同じ放棄を二度報告しない。
+  // 既存の出力が wait なら fix に格上げし、出力が無ければ abandoned_fix だけのスナップショットを新たに作る。
   if (!marker) return result;
   const key = marker.attempt?.attempt ?? `unreadable@${marker.mtimeMs}`;
   if (result.cursor.reportedAbandonedFix === key) return result;
@@ -2889,6 +3034,13 @@ export function withAbandonedFix(
   };
 }
 
+// 【補足】snapshot サブコマンドの本体。--gate なら runGate() に任せ、それ以外は準備済みモード:
+//   1. 状態ファイルを読み、監視中・修正中でないことを確認
+//   2. fetchPrData() で PR を取得（ボットコメントの返信判定は strict）
+//   3. API と既知の head が違えば git でリモートブランチの実際の head を読む（遅延か外部プッシュかの判別用）
+//   4. trackFailingChecks() で修正プッシュ予算を更新（変化がある場合だけロックを取って状態に保存）
+//   5. buildSnapshot() でイベント化し、必要ならベースとの比較（baseBehind）を付ける
+//   6. 全文をスナップショットファイルに保存し、標準出力には要約（イベント数・種類・ファイルパス・roundId）だけを出す
 export function runSnapshot(args: SnapshotArgs): void {
   if (args.gate) {
     runGate(args);
@@ -2934,6 +3086,8 @@ export function runSnapshot(args: SnapshotArgs): void {
   // The re-runs the watch started, as `trackFailingChecks` asks about.
   // `trackFailingChecks` が問い合わせる、監視が開始した再実行。
   const reruns = rerunFrom(state.rerunChecks ?? []);
+  // 【補足】resultsOn はメモ化（memoization）付きの問い合わせ関数。同じ SHA は 1 回しか GitHub に聞かず、
+  // 問い合わせは MAX_CHECK_LOOKUPS 件まで（超えた分は null=不明）。floors はその SHA での再実行の基準実行 ID。
   const resultsOn = (sha: string) => {
     if (!looked.has(sha)) {
       const floors = new Map(
@@ -2954,6 +3108,8 @@ export function runSnapshot(args: SnapshotArgs): void {
   // one): those leave the lock to the other helpers, as before.
   // マージ済みの PR、すでに読んだ先端、すべて成功した先端など、大半の読み取りは記録を変えない。
   // そうした場合は従来どおり他のヘルパーのためにロックを取得しない。
+  // 【補足】ロックの外で一度計算し、変化があるときだけロックを取って状態ファイルを読み直し、再計算してから書く
+  // （ダブルチェック）。ロック待ちの間に他のヘルパーが状態を更新していても、その最新状態を基に記録できる。
   const current =
     !known(state) || unchanged(state, trackFailingChecks(pr, state, resultsOn))
       ? state
@@ -2998,6 +3154,10 @@ export function runSnapshot(args: SnapshotArgs): void {
   // `read_file` は行単位で読み、一回に返せるのは25,000文字までだが、GitHub の本文は65,536文字まで受け付ける。
   // このスナップショットを取ったラウンドのタスクも保存する。
   // バックグラウンドで実行できるのはそのラウンドの修正だけ（`fix-start`）。
+  // 【補足】roundId はこの周期を識別する UUID。push.ts が lastPush.snapshotRoundId として記録し、
+  // reply.ts がスレッド解決時に「この周期のプッシュか」を照合する。
+  // JSON.stringify の第 2 引数は replacer で、キーが body の文字列値だけを bodyLines() で行配列に変換する。
+  // atomicWriteFileSync は一時ファイルに書いてから置き換えるため、読み手が書きかけのファイルを見ることがない。
   const roundId = randomUUID();
   atomicWriteFileSync(
     paths.snapshotPath,
@@ -3038,6 +3198,8 @@ const BODY_LINE_MAX = 2_000;
  */
 // スナップショットファイルでは本文を行単位で保持し、一項目に収まらない行は断片の配列にする。
 // 改行を挟まずに結合すれば元の行に戻り、文字の途中では分けない。
+// 【補足】`[...line]` は文字列をコードポイント単位の配列に分解する（サロゲートペアの絵文字などを 1 文字として扱う）。
+// line.length は UTF-16 のコード単位数なので、それで分割すると文字の途中で切れることがある。
 export function bodyLines(body: string): Array<string | string[]> {
   return body.split('\n').map((line) => {
     if (line.length <= BODY_LINE_MAX) return line;
@@ -3065,6 +3227,8 @@ export function roundReplyCheck(
   };
 }
 
+// 【補足】yargs のコマンド定義。packages/cli/src/commands/autofix-pr.ts で withRefusals() に包まれて登録される。
+// `argv['repo'] as string | undefined` は yargs の argv が緩い型のため、型アサーションで明示している。
 export const snapshotCommand: CommandModule = {
   command: 'snapshot <pr>',
   describe:

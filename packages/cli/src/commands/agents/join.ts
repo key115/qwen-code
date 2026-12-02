@@ -15,6 +15,14 @@
 // デーモン自身の POST /workspaces/<cwd>/agent/hosts/connect を呼ぶと、デーモンが登録と接続情報の保存を行い、再起動後も再接続する。
 // 保存に失敗しても今回は参加し、再接続できないことを伝える。
 
+// 【補足】このファイルの役割: `qwen agents join <link>` サブコマンドの実装（HTTP クライアント側）。
+// - コマンド登録: ../agents.ts が joinCommand を `qwen agents` の配下に登録する。
+// - 参加リンクの解析は ../../serve/agent-host-join.ts の parseJoinLink()（serverUrl と workspaceId を取り出す）。
+// - 実際の登録・接続・保存はローカルデーモン（qwen serve）側の /agent/hosts/connect ルートが行い、
+//   このコマンドはそこへ POST して結果を人に分かる文章で表示するだけ。
+// - 登録用トークン（enrollment token）は秘密情報なので、環境変数か、画面に表示しない TTY 入力で受け取る。
+// 失敗時のメッセージは「要求がデーモンに届いたか分からない」ケースを特に丁寧に扱う
+// （トークンが使い捨てで、安易な再実行が拒否されうるため）。
 import type { CommandModule } from 'yargs';
 import { parseJoinLink } from '../../serve/agent-host-join.js';
 import {
@@ -24,6 +32,7 @@ import {
 } from '../../serve/channel-worker-env.js';
 import { writeStderrLine, writeStdoutLine } from '../../utils/stdioHelpers.js';
 
+// 【補足】ローカルデーモンの既定 URL（ループバックの 4170 番ポート）と、登録用トークンを渡す環境変数名。
 export const DEFAULT_DAEMON_URL = 'http://127.0.0.1:4170';
 export const ENROLLMENT_TOKEN_ENV = 'QWEN_AGENT_HOST_ENROLLMENT_TOKEN';
 
@@ -34,6 +43,10 @@ export const ENROLLMENT_TOKEN_ENV = 'QWEN_AGENT_HOST_ENROLLMENT_TOKEN';
  */
 // 失敗した要求がデーモンに届いた可能性を判定する。
 // タイムアウトや送信後の切断では届いている可能性があり、接続を拒否された場合は届いていない。
+
+// 【補足】fetch の失敗理由で判定する。AbortSignal.timeout による中断は name が 'TimeoutError'。
+// Node の fetch（undici）はソケット系エラーを error.cause.code に入れるので、そこを `?.` で安全に読む。
+// ECONNREFUSED（接続拒否）は「届いていない」ので false になる。
 function mayHaveReachedDaemon(error: unknown): boolean {
   if ((error as Error | undefined)?.name === 'TimeoutError') return true;
   const code = (error as { cause?: { code?: string } } | undefined)?.cause
@@ -59,6 +72,8 @@ function mayStillComplete(baseUrl: string, answered = false): string {
   return `The daemon at ${baseUrl} ${answered ? 'answered without confirming the join' : 'did not finish answering'}; the join may still complete. Check its log before trying again: if the daemon recorded this join's token, the same command again goes on with it; one it refuses needs a new token.`;
 }
 
+// 【補足】yargs が解析したコマンド引数。ハイフン付きのオプション名はそのままキーになるので
+// 'daemon-url' のように引用符付きのプロパティ名で定義している。
 export interface JoinArgs {
   link: string;
   'daemon-url'?: string;
@@ -67,6 +82,8 @@ export interface JoinArgs {
   'allow-http'?: boolean;
 }
 
+// 【補足】runAgentsJoin の外部依存（fetch・環境変数・カレントディレクトリ・入出力）をまとめたもの。
+// テスト（./join.test.ts）でモックに差し替えるための依存性注入（DI）。本番値は下の joinCommand.handler で渡す。
 export interface JoinDeps {
   fetch: typeof fetch;
   env: NodeJS.ProcessEnv;
@@ -111,6 +128,12 @@ export function readHiddenLine(
   const wasRaw = input.isRaw === true;
   input.setRawMode(true);
   write(question);
+
+  // 【補足】raw モードではキー入力が 1 文字ずつ（エコーなしで）届くので、自前で行編集を行う。
+  // onData は小さな状態機械（state machine）で、escape 変数がエスケープシーケンスの読み取り途中かを表す。
+  // 制御文字の意味: \r/\n=Enter、\u0004=Ctrl+D、\u0003=Ctrl+C、\u007f/\b=Backspace、\u001b=ESC。
+  // Backspace は `[...line]` でコードポイント単位に分割してから末尾を削るので、絵文字などのサロゲートペアも壊さない。
+  // finish では必ずリスナーを外し、raw モードを元に戻し、stdin を pause してプロセス終了を妨げないようにする。
   return new Promise<string | undefined>((resolve) => {
     let line = '';
     // Escape sequences (arrow keys, bracketed paste markers, mouse reports)
@@ -170,6 +193,8 @@ export function readHiddenLine(
   });
 }
 
+// 【補足】本番用のトークン入力。質問文は stderr に書く（stdout を汚さず、パイプ時の出力と混ざらないように）。
+// TTY でなければ readHiddenLine が undefined を返し、呼び出し側が環境変数の設定を案内する。
 async function promptTokenFromTty(): Promise<string | undefined> {
   const answer = await readHiddenLine(
     'Enrollment token (from the join dialog, not shown): ',
@@ -181,6 +206,14 @@ async function promptTokenFromTty(): Promise<string | undefined> {
 
 /** Returns the process exit code. */
 // プロセスの終了コードを返す。
+// 【補足】処理の流れ:
+// 1. 参加リンクを解析（失敗なら使い方を表示して 1）。
+// 2. 登録用トークンを環境変数 → TTY 入力の順で取得（無ければ 1）。
+// 3. 接続先デーモン URL（--daemon-url → 環境変数 → 既定値）、デーモン認証用トークン（--token → 環境変数 2 種）、
+//    対象ワークスペース（--workspace → cwd）を決める。`||` は空文字も未指定扱い、`??` は null/undefined だけを未指定扱いにする違いに注意。
+// 4. POST /workspaces/<ワークスペース>/agent/hosts/connect を 90 秒タイムアウトで送る。redirect: 'error' でリダイレクトを拒否し、
+//    Bearer トークンが別ホストへ送られる事態を防ぐ【推測】。
+// 5. 応答を解釈し、成功・失敗・不明の 3 通りでメッセージと終了コードを決める。
 export async function runAgentsJoin(
   argv: JoinArgs,
   deps: JoinDeps,
@@ -242,6 +275,9 @@ export async function runAgentsJoin(
       deps.err(mayStillComplete(baseUrl));
       return 1;
     }
+
+    // 【補足】要求が届いていない（接続拒否など）＝デーモンが起動していない。代わりに `qwen serve --join` で
+    // 起動時に参加させる方法を案内する。
     deps.err(`No running qwen serve daemon answered at ${baseUrl}.`);
     deps.err(
       `Start one that joins directly instead:\n  ${ENROLLMENT_TOKEN_ENV}=<token> qwen serve --join ${argv.link}${argv['allow-http'] ? ' --agent-host-allow-http' : ''}`,
@@ -276,6 +312,9 @@ export async function runAgentsJoin(
     );
     return 1;
   }
+
+  // 【補足】ここに来るのは非 2xx 応答。401/403 はローカルデーモンの認証失敗、404 で error 本文が無いのは
+  // ワークスペースを扱っていないか、このルートを持たない古いデーモン。それ以外はデーモンのエラー文をそのまま表示する。
   if (!response.ok || !result.connected) {
     if (response.status === 401 || response.status === 403) {
       deps.err(
@@ -325,6 +364,8 @@ export async function runAgentsJoin(
   return 0;
 }
 
+// 【補足】yargs のコマンド定義（CommandModule）。builder で引数を宣言し、handler で本番用の依存を渡して実行する。
+// 終了コードは process.exit ではなく process.exitCode に設定し、出力のフラッシュなどを待って自然終了させる。
 export const joinCommand: CommandModule<unknown, JoinArgs> = {
   command: 'join <link>',
   describe:
