@@ -4,6 +4,17 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: hosted-harness プロファイル（`qwen serve` をマネージドランタイムの実行ノードとして
+// 動かすモード）における「1 ターン（ユーザー入力 1 件に対するエージェントの応答処理）」の実行本体。
+//   - executeHostedTurn(): 1 ターンを実行する中核。モデル呼び出し（runHostedHarnessTextTurn）、
+//     ワークスペースツール付きターン（HostedWorkspaceToolTurn）、ワークフロー起動、承認待ち・質問待ちの駐車、
+//     ファイル履歴のコミット、終端レコード（turn_result）の書き込みまでを担う。
+//     呼び出し元: 本ファイルの prompt ルート、takeover-routes.ts、wake-scheduler.ts、../hosted-monitor-wake-turn.ts。
+//   - startHostedRecoveredTurn(): セッション再ロード時に、中断されていたターンを再開する（session-open.ts から）。
+//   - registerHostedPromptRoute(): HTTP ルート `POST /session/:id/prompt` を登録する
+//     （packages/cli/src/serve/hosted-harness-session.ts から）。
+// 状態の永続化はすべて session.managed（authority = イベントジャーナル、sink = チャットレコード、
+// resources = 永続リソース）経由で行い、プロセスが落ちても別世代が続きから復旧できるようにしている。
 import type { Part } from '@google/genai';
 import { WorkflowStartCancelledError } from '@qwen-code/qwen-code-core/agents/runtime/workflow-runner.js';
 import { convertToFunctionErrorResponse } from '@qwen-code/qwen-code-core/core/coreToolScheduler.js';
@@ -147,12 +158,19 @@ import {
   unsettledInputs,
 } from './wake-recovery.js';
 
+// 【補足】prompt リクエストの digest（`sha256:` + 16 進 64 桁）の形式チェック用正規表現。
 const DIGEST = /^sha256:[0-9a-f]{64}$/u;
 
 /**
  * The prompt deadline timer and the cancel route abort the same controller,
  * so the deadline aborts with a distinguishing reason; settlement reads it
  * back to keep an expiry from being recorded as a user cancellation.
+ *
+ * 日本語
+ * プロンプトの期限タイマーとキャンセルルートは同じ AbortController を中断するので、期限切れは
+ * 区別用の理由（reason）付きで中断する。決着処理はそれを読み戻し、期限切れが
+ * ユーザーキャンセルとして記録されないようにする。
+ * 【補足】Error インスタンスの同一性（===）で判定するため、モジュール内で 1 つだけ作る番兵値（sentinel）。
  */
 const HOSTED_TURN_DEADLINE = new Error(
   'The Hosted Harness Turn deadline expired.',
@@ -163,6 +181,11 @@ const HOSTED_TURN_DEADLINE = new Error(
  * gets: each status round-trip is itself bounded by the broker's fetch
  * timeout, and a stalled Runtime must not multiply that bound by every
  * pending record while the route waits.
+ *
+ * 日本語
+ * プロンプト受付ゲートでの Hook 調停（reconcile）1 パスには、ブローカーのポーリング 1 回と同じ猶予を与える：
+ * 各ステータス往復自体がブローカーの fetch タイムアウトで上限付けされており、停止した Runtime が、
+ * ルートの待機中に保留レコードの件数分だけその上限を掛け算で膨らませてはならない。
  */
 const HOSTED_HOOK_RECONCILE_BUDGET_MS = 30_000;
 

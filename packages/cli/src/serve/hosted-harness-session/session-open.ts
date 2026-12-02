@@ -673,6 +673,8 @@ export function registerHostedSessionOpenRoutes({
       error(res, 400, 'hosted_tool_profile_unavailable');
       return;
     }
+    // 【補足】foregroundOnly（フォアグラウンド作業のみ。バックグラウンド実行や MCP・フック・子 Workspace を
+    // 使わない軽量モード）は、ファイル系・外部系・shell/1 プロファイルでのみ許可される。
     const requestedForegroundOnly = body?.['foregroundOnly'];
     let foregroundOnly = requestedForegroundOnly === true;
     if (
@@ -710,6 +712,9 @@ export function registerHostedSessionOpenRoutes({
       error(res, 400, 'hosted_tool_profile_unavailable');
       return;
     }
+    // 【補足】フックカタログと MCP サーバー定義の解析。どちらも Broker（Hosted Workspace）が必要。
+    // MCP 専用プロファイルでは作成時（またはライフサイクル以外のロード時）に MCP サーバー定義を必須とし、
+    // 作成時は Runtime の最大接続数（MANAGED_MCP_MAX_CONNECTIONS）を超えてはならない。
     let mcpServers: readonly HostedMcpServerPin[] | undefined;
     let hookCatalog: ManagedHookCatalogPin | undefined;
     try {
@@ -750,6 +755,8 @@ export function registerHostedSessionOpenRoutes({
     }
     // The mode is pinned at creation, so a deployment's later mode affects
     // only new Sessions; a load uses the saved one.
+    // 承認モードは作成時に固定されるので、デプロイ側で後からモードを変えても影響するのは新しい Session だけ。
+    // ロード時は保存済みのモードを使う。
     const approval =
       create && toolProfile !== undefined
         ? parseHostedApprovalSettings(
@@ -779,6 +786,8 @@ export function registerHostedSessionOpenRoutes({
       error(res, 400, 'invalid_hosted_session');
       return;
     }
+    // 【補足】マネージドセッションストア（ジャーナルを永続化する外部ストア）の接続記述子を解析する。
+    // writerId はこのデーモンのブート ID と一致しなければならない（別世代の Harness 宛ての要求を拒否）。
     let store;
     try {
       store = parseBridgeManagedSessionStore(body?.['managedSessionStore']);
@@ -797,6 +806,8 @@ export function registerHostedSessionOpenRoutes({
       error(res, 409, 'hosted_harness_generation_mismatch');
       return;
     }
+    // 【補足】プール管理インスタンスでは、配置情報（placement）がこのインスタンス・このブートを指し、
+    // かつ安全な（HTTPS・書き込みトークン付きの）ストアであることを要求する。単独運用で配置が指定されたら拒否。
     let placement: HostedHarnessPlacement | undefined;
     try {
       if (instance) {
@@ -816,6 +827,9 @@ export function registerHostedSessionOpenRoutes({
     }
     if (instance && !instance.accepting)
       return error(res, 409, 'hosted_harness_quiescing');
+    // 【補足】ライフサイクル権限（close/delete のためにロードする場合の権利主張）を解析する。
+    // 作成時には指定できず、プロトコルバージョンは 1 または 2。プロファイルがそのバージョンの
+    // ライフサイクルに対応していなければ 409 hosted_lifecycle_profile_unavailable。
     let lifecycle: ManagedSessionLifecycleAuthority | undefined;
     try {
       lifecycle = lifecycleAuthority(body?.['lifecycleAuthority']);
@@ -847,12 +861,18 @@ export function registerHostedSessionOpenRoutes({
     ) {
       return error(res, 409, 'hosted_lifecycle_profile_unavailable');
     }
+    // 【補足】ここから常駐セッション（resident）の扱い。既に常駐していれば、要求内容（配置・プロファイル・
+    // エージェント定義・モデル設定・メモリ・スキル）が常駐側と一致するかを検証し、不一致なら 409 にする。
     let resident = sessions.get(sessionId);
     if (resident && !isDeepStrictEqual(resident.placement, placement))
       return error(res, 409, 'hosted_harness_placement_mismatch');
     // H4f × H4d-b: the load of a stopped run's child carries the stop, so
     // its wake pump starts none of its message inputs, not even the first
     // pass this load kicks before the stop itself arrives.
+    //
+    // 日本語
+    // H4f × H4d-b: 停止された実行の子のロードは停止指示を伴う。そのため、その起床ポンプはメッセージ入力を
+    // 1 つも開始しない（停止指示自体が届く前にこのロードが起動する最初のパスでさえも）。
     const stopMessages = body?.['stopMessages'] === true;
     const childWorkspaces = body?.['childWorkspaces'] === true;
     const childSnapshots = childWorkspaces && body?.['childSnapshots'] === true;
@@ -899,9 +919,14 @@ export function registerHostedSessionOpenRoutes({
       error(res, 409, 'hosted_agent_definition_conflict');
       return;
     }
+    // 【補足】passiveRecovery: 受動的な引き継ぎ（中断ターンを再駆動せず、状態だけ引き取る）。
+    // driveRecovery: 中断ターンを積極的に再駆動するリカバリー。
     const passiveRecovery = body?.['passiveManagedRuntimeRecovery'] === true;
     const driveRecovery = body?.['driveRuntimeRecovery'] === true;
     // Even a passive cold load may resume a model or pay cleanup debt.
+    // 受動的なコールドロードであっても、モデルの再開や後始末負債の清算を行うことがある。
+    // 【補足】以下は mcpManagementOnly（MCP 管理操作のためだけのアタッチ）の分岐。常駐セッションが必須で、
+    // 定義が完全に一致する場合にだけ、ストアの書き込み可能性を確認して attachment を返す。
     if (body?.['mcpManagementOnly'] === true) {
       if (
         create ||
@@ -954,6 +979,9 @@ export function registerHostedSessionOpenRoutes({
       return;
     }
     const takeoverFlags = passiveRecovery || driveRecovery;
+    // 【補足】常駐セッションへのキャンセル引き継ぎロード。対象プロンプトが決着済み、または実行中そのものなら
+    // そのまま attachment を返す（キャンセル自体は後続の cancel ルートが行う）。未決着で他の作業が無ければ
+    // hooksBusy を立てて保持し、以降の処理へ進む。
     if (resident && typeof cancellationPromptId === 'string') {
       const key = resident.managed.authority.sessionHeader.sessionKey;
       const definition = resident.definition;
@@ -1008,6 +1036,10 @@ export function registerHostedSessionOpenRoutes({
       resident.hooksBusy = true;
       holdCancellation?.(resident);
     }
+    // 【補足】リカバリー後始末のロード、または「後始末専用」で常駐しているセッションへのロード。
+    //   - cleanupPromptId あり: 元ターンのリカバリー状態を検査し、後始末（cleanupOriginalRecovery）を実行
+    //   - passiveRecovery: 定義が一致すればそのまま attachment
+    //   - それ以外: 後始末専用の常駐を一度閉じて破棄し（resident = undefined）、以降で通常のコールドオープンをやり直す
     if (
       resident &&
       (cleanupPromptId !== undefined || resident.recoveryCleanupOnly)
@@ -1094,6 +1126,8 @@ export function registerHostedSessionOpenRoutes({
     }
     // H4b: a child Session arrives with its ancestry; the definition
     // document persists it so a later load answers the same depth.
+    // H4b: 子 Session は自分の祖先情報（系譜 lineage）を伴って作成される。定義ドキュメントがそれを
+    // 永続化するので、後のロードでも同じ深さを答えられる。
     let lineage:
       | {
           parentSessionId: string;
@@ -1140,6 +1174,9 @@ export function registerHostedSessionOpenRoutes({
       error(res, 400, 'invalid_hosted_lineage');
       return;
     }
+    // 【補足】常駐セッションへのライフサイクル（close/delete）用ロード。定義が一致し実行中作業が無ければ、
+    // ストアにライフサイクル権限を設定して書き込み可能かを確認し、mcpClosing を立てて attachment を返す。
+    // 失敗したら以前の権限に戻す。
     if (resident !== undefined && lifecycle) {
       if (
         !isDeepStrictEqual(store, resident.storeDescriptor) ||

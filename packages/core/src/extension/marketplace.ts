@@ -11,7 +11,7 @@
 // - parseInstallSource(): packages/cli/src/commands/extensions/install.ts、
 //   packages/cli/src/ui/commands/extensionsCommand.ts、extensionManager.ts、
 //   packages/cli/src/serve/routes/workspace-extensions.ts
-// - loadMarketplaceConfigFromSource(): extensionManager.ts（マーケットプレイス一覧 / Discover 画面）
+// - loadMarketplaceConfigFromSource(): extensionManager.ts、sourceRegistry.ts（マーケットプレイス一覧 / Discover 画面）
 // ネットワーク取得はタイムアウト・サイズ上限・ネットワークポリシー（SSRF 対策）付きで、失敗時は null を返す設計。
 
 import type { ExtensionConfig } from './extensionManager.js';
@@ -101,7 +101,8 @@ function parseSourceAndPluginName(source: string): {
         // コロンの後ろが pluginName らしいか（ポート番号やパスでないか）を確認する
         const potentialPluginName = afterScheme.substring(lastColonIndex + 1);
         // Plugin name should not contain '/' and should not be a number (port)
-        // プラグイン名は '/' を含まず、数字（ポート番号）で始まらないこと
+        // プラグイン名は '/' を含まず、数値（ポート番号）であってはならない
+        // 【補足】実装の正規表現 /^\d+/ は「数字で始まる」かを見ているので、`8080abc` のような名前も区切りとみなさない。
         // 【補足】git@github.com:owner/repo.git の `:` の後ろは '/' を含むので区切りとはみなされない。
         if (
           potentialPluginName &&
@@ -395,7 +396,7 @@ async function readLocalMarketplaceConfig(
 
 // 【補足】cwd 基準で source を絶対パスにし、それが実在すればその絶対パスを、そうでなければ元の文字列を返す。
 // cwd 未指定なら何もしない。相対パス指定のローカル拡張機能を、プロセスのカレントディレクトリでなく
-// 指定ディレクトリ基準で解決するために使う（呼び出し元: extensionManager.ts）。
+// 指定ディレクトリ基準で解決するために使う（呼び出し元: extensionManager.ts、sourceRegistry.ts）。
 export async function resolveExistingLocalExtensionSource(
   source: string,
   cwd?: string,
@@ -552,7 +553,8 @@ export class InsecureArchiveUrlError extends Error {}
 // 【補足】インストール元文字列を ExtensionInstallMetadata に変換する中心関数。
 // 判定の優先順位: ローカルパス（実在）→ https アーカイブ URL → git URL → npm パッケージ → owner/repo（GitHub）。
 // git / owner/repo / ローカルの場合はマーケットプレイス定義も探し、見つかれば marketplaceConfig と
-// originSource='Claude' を付ける（後続の extension-converter.ts で pluginName によるプラグイン選択に使われる）。
+// originSource='Claude' を付ける（後続の extensionManager.ts のインストール処理で、pluginName 未指定なら
+// requestChoicePlugin() でどのプラグインを入れるか選ばせるのに使われる）。
 // options.cwd があれば相対ローカルパスをそのディレクトリ基準で解決する。
 // どれにも当てはまらなければ（認証情報を伏せた）エラーを投げる。
 export async function parseInstallSource(

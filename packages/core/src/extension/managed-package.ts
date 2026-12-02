@@ -302,7 +302,8 @@ async function readObject(
 // 3. .claude-plugin/plugin.json または .qoder-plugin/plugin.json（Claude Code / Qoder プラグイン形式。
 //    claude-converter.ts で変換し、commands 等の資源パス指定は元の値を引き継ぐ）
 // 4. plugin.json（agent-plugins.org のスキーマ 1.0.0 を宣言しているものだけ）
-// いずれの形式でも LSP サーバー・チャネル・ワークフロー・executor・outputStyles は非対応として拒否する。
+// 2〜4 の形式では、ここで LSP サーバー・チャネル・ワークフロー・executor・outputStyles を非対応として拒否する
+// （qwen-extension.json の場合は compileManagedExtensionPackage() 側の rejectFields() で同様に拒否される）。
 async function rawConfig(
   root: string,
   files: readonly string[],

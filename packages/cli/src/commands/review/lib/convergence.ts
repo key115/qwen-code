@@ -27,6 +27,36 @@
 // on repositories it knows nothing about. A PR diverging at 40 comments
 // deserves the reading that a threshold of 100 would have delayed, and a large
 // review whose findings are shrinking deserves no interruption at all.
+//
+// 日本語
+// このレビューループは収束しつつあるか。そうでないなら、なぜか。
+//
+// push をトリガーとするレビューと、その指摘に対応するエージェントの組はフィードバックループであり、
+// ループゲインは 1 を超え得る: 受け入れた修正ごとに差分が広がり、次のラウンドはより多くのコードを
+// レビューし、より多くの指摘が返ってくる。このリポジトリで実測すると、数百の未解決スレッドを抱えても
+// 落ち着かない PR があり、1 件は約 500 でマージされずに閉じられた。
+//
+// パイプラインが既に持つダンパー（減衰器）はラウンド適応型の投稿下限（posting floor）だが、特定のループが
+// なぜ落ち着かないのかを人間に伝えるものは無かった。このモジュールはラウンドが既に持つ事実からそれに
+// 答え、それ「だけ」に答える: 何を測定したか、その形が通常何を意味するかを述べ、何も決定しない。修正を
+// 続けるか、再構成するか、分割するか、マージするかは作者とオペレーターが決めること — スキルが持つのは
+// 助言の権限であって決定の権限ではないので、ここには指摘を差し止めたり、判定に上限を掛けたり、ラウンドが
+// 投稿する内容を変えたりするものは何も無い。
+//
+// すべてのトリガーは「この PR 自身のラウンド同士」の比較である。しきい値も「コメントが多すぎる」という
+// 数値も無い: 量の基準は誰かのポリシーであり、ツールが持つポリシーは、ツールが何も知らないリポジトリで
+// 擁護しなければならないポリシーになる。40 コメントで発散している PR には、しきい値 100 なら遅らせて
+// しまった読みがふさわしく、指摘が減りつつある大規模レビューには一切の割り込みが不要である。
+
+// 【補足】このファイルの役割: `/review` の複数ラウンドにわたる「収束診断」を行う純粋関数群。
+// - diagnoseConvergence() / renderConvergenceDiagnosis() / recommendationsFor():
+//   前ラウンドの台帳（ledger）と今ラウンドの下書きコメントを比べ、再発クラスター・後継チェーン・
+//   新規指摘数の非減少を検出して、英中 2 言語の観察文と推奨コードを作る。
+// - renderMechanismHealth(): パイプライン自体の不調（投稿下限が効いていない、増分アンカーの連鎖切れ）を開示する。
+// - convergenceAssessment() / convergenceAdvisory(): 「Critical が残り続けるループ」を検出し、
+//   `land-with-residual-risk`（残余リスクを受け入れてマージ）を助言する（#9410）。
+// 主な呼び出し元は compose-review.ts（レビュー本文の組み立て）で、save-artifact.ts も参照する。
+// いずれも助言のみで、投稿内容を差し止めたりマージを止めたりはしない。
 
 import {
   LEDGER_ID_TOKEN,
@@ -40,10 +70,12 @@ import {
 } from './ledger.js';
 import { mdField } from './md-field.js';
 
-/** The id grammar, anchored so a cross-reference in prose cannot match. */
+/** The id grammar, anchored so a cross-reference in prose cannot match. （ID の文法。文章中の相互参照に一致しないよう先頭に固定する。） */
 const ID_HEAD = new RegExp(`^(${LEDGER_ID_TOKEN})`);
 
-/** The round an id was minted in, or undefined when the id is not one. */
+/** The round an id was minted in, or undefined when the id is not one. （ID が採番されたラウンド。ID でなければ undefined。） */
+// 【補足】台帳 ID は `R<round>-<n>`（例: `R3-2` はラウンド 3 で採番された 2 番目の指摘）。
+// `m[1].slice(1)` で先頭の `R` を落とし、`-` の前をラウンド番号として取り出す。
 function birthRound(id: unknown): number | undefined {
   if (typeof id !== 'string') return undefined;
   const m = ID_HEAD.exec(id.trim());
@@ -52,16 +84,20 @@ function birthRound(id: unknown): number | undefined {
   return Number.isInteger(round) && round > 0 ? round : undefined;
 }
 
-/** A file this round and earlier rounds both produced findings in. */
+/** A file this round and earlier rounds both produced findings in. （今ラウンドと以前のラウンドの両方で指摘が出たファイル（再発クラスター）。） */
 export interface RecurrenceCluster {
   file: string;
   /**
    * Rounds that already reported a finding here, ascending — read off the
    * carried ledger ids (`R<round>-<n>`), which is why they are the rounds the
    * REPORT used rather than a count this module invents.
+   *
+   * 日本語
+   * ここで既に指摘を報告したラウンド（昇順）。引き継がれた台帳 ID（`R<round>-<n>`）から読み取るので、
+   * このモジュールが作り出した数ではなく、レポートが実際に使ったラウンドである。
    */
   priorRounds: number[];
-  /** How many of this round's drafted comments land in this file. */
+  /** How many of this round's drafted comments land in this file. （今ラウンドの下書きコメントのうち、このファイルに付く件数。） */
   thisRound: number;
 }
 
@@ -74,14 +110,26 @@ export interface RecurrenceCluster {
  * `drafts` every round: counted as activity it fires both signals forever —
  * a cluster that gains "1 more now" with no new finding ever appearing, and a
  * flat volume trend — which is the steady state, not divergence.
+ *
+ * 日本語
+ * 今ラウンドの下書きコメントの 1 件（診断に必要な範囲）。
+ *
+ * 引き継がれた ID が、新しい活動と、ラウンドが再投稿する「まだ有効な」指摘とを分ける。Step 6 は未修正の
+ * 台帳上の Critical をすべて「元の」ID で再投稿するので、誰もまだ修正していない Critical 1 件は毎ラウンド
+ * `drafts` に現れる: それを活動として数えると両方のシグナルが永遠に発火する — 新しい指摘が一度も
+ * 現れないのに「今 1 件増えた」クラスターと、横ばいの量の傾向 — が、それは定常状態であって発散ではない。
  */
 export interface DraftedFinding {
-  /** The path this comment anchors to; empty when it has none. */
+  /** The path this comment anchors to; empty when it has none. （このコメントが付くパス。無ければ空文字列。） */
   file: string;
   /**
    * The ledger id the body carries when it re-posts an earlier round's
    * finding, as the shared readback extracted it. Absent on a fresh finding,
    * which has no id until this round's ledger is built.
+   *
+   * 日本語
+   * 以前のラウンドの指摘を再投稿するときに本文が持つ台帳 ID（共通の読み戻し処理が抽出したもの）。
+   * 新規の指摘には無い（今ラウンドの台帳が構築されるまで ID を持たない）。
    */
   carriedId?: string;
   /**
@@ -95,6 +143,16 @@ export interface DraftedFinding {
    * two — the baseline falling on exactly the churning pull requests where
    * new work was not falling at all. Read off the comment body beside the id,
    * so a marking the reader cannot see is one the count does not get either.
+   *
+   * 日本語
+   * 引き継がれた ID が「新しい」欠陥 — その項目への修正が持ち込んだもの — の先頭に付いており、項目自身の
+   * 主張の再主張ではないことを示す。
+   *
+   * 修正起因（fix-induced）の扱いが導入されて以来、引き継がれた ID は 2 つの意味を持ち、再投稿はその片方
+   * だけである。これが無いと傾向は両方を数えるので、6 件の欠陥を新たに特定し、うち 4 件をそれを生んだ修正の
+   * ID で再報告したラウンドは初出数を 2 と記録していた — まさに新しい作業が全く減っていない、かき回されて
+   * いる PR でベースラインが下がっていた。ID の横のコメント本文から読み取るので、読み手に見えない印は
+   * 件数にも反映されない。
    */
   fixInduced?: boolean;
 }
@@ -107,25 +165,37 @@ export interface DraftedFinding {
  * patch-and-regress shape: each fix grew the next Critical in the same
  * mechanism, which is a claim about the MECHANISM, not about any one
  * finding.
+ *
+ * 日本語
+ * Critical が再生し続けるサブシステム 1 つ（#9905）: 前ラウンドと今ラウンドの両方で Critical を閉じた
+ * （前マーカーが採番したクローズ `r === round - 1` と今ラウンドのもの `r === round`）うえで、今そこに新たな
+ * Critical を投稿しているファイル。これは「パッチを当てては退行する」形である: 各修正が同じ仕組みの中に
+ * 次の Critical を育てた。これは個々の指摘ではなく「仕組み（MECHANISM）」についての主張である。
  */
 export interface SuccessorChain {
-  /** The subsystem, named by the file every generation landed on. */
+  /** The subsystem, named by the file every generation landed on. （サブシステム。全世代が着地したファイル名で表す。） */
   file: string;
   /**
    * The closure ids of each of the two rounds, oldest first —
    * `[round N-1's, round N's]`. `newIds` is the chain's final generation
    * but is NOT in this array; the renderer appends it.
+   *
+   * 日本語
+   * 2 ラウンドそれぞれのクローズ ID（古い順）— `[ラウンド N-1 のもの, ラウンド N のもの]`。`newIds` は
+   * チェーンの最終世代だがこの配列には「含まれない」。描画側が末尾に付け足す。
    */
   generations: string[][];
-  /** The fresh Critical ids this round posts on the file. */
+  /** The fresh Critical ids this round posts on the file. （今ラウンドがこのファイルに投稿する新規 Critical の ID。） */
   newIds: string[];
 }
 
-/** What the previous round left behind, and how far it can be trusted. */
+/** What the previous round left behind, and how far it can be trusted. （前ラウンドが残したものと、それをどこまで信頼できるか。） */
+// 【補足】compose-review.ts がレビューマーカー（PR に投稿された前回のレビュー本文内の機械可読データ）から
+// 復元して組み立てる。各フラグは証拠の信頼度を表し、診断文の注記（caveat）に反映される。
 export interface PrevRound {
-  /** Inline comments the previous round posted, when it recorded the number. */
+  /** Inline comments the previous round posted, when it recorded the number. （前ラウンドが投稿したインラインコメント数（記録されていれば）。） */
   posted?: number;
-  /** Its work list, as the side file recovered it. */
+  /** Its work list, as the side file recovered it. （サイドファイルから復元した前ラウンドの作業リスト。） */
   findings: readonly LedgerFinding[];
   /**
    * Its marker shed findings to fit the ledger's byte budget, so the list is

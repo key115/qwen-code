@@ -49,19 +49,45 @@ import { safeLogValue } from './request-helpers.js';
  * the record is deleted and execution after the deletion is confirmed.
  * Every step fails closed: any doubt preserves the checkout and logs a
  * named warning; the session record deletion itself is never blocked.
+ *
+ * 日本語
+ * 削除経路（delete path）向けの、所有権を検証したうえでの worktree クリーンアップ（#11024）。
+ *
+ * `deleteDaemonSessions` は永続化されたレコードとサイドカー（所有権の証拠）の両方を削除するので、
+ * クリーンアップの分類（classification）はレコード削除の前に、実行はその削除が確定した後に行う
+ * 必要がある。すべての段階はフェイルクローズ: 少しでも疑わしければチェックアウトを保全し、
+ * 理由付きの警告をログに出す。セッションレコードの削除そのものは決して妨げない。
  */
+// 【補足】このファイルの役割: セッション削除/アーカイブ/保持期間（retention）掃除の際に、
+// そのセッション専用に作られた git worktree（チェックアウト）を安全に片付ける処理の中核。
+// 全体の流れ（呼び出し側は packages/cli/src/serve/server/session-archive.ts の deleteDaemonSessions()
+// / archiveDaemonSessions() と worktree-retention.ts）:
+// 1. preclassifyWorktreeCleanup(): ロック無しでサイドカーを読み、片付け候補の計画（plan）を作る。
+// 2. acquireWorktreeCleanupLock(): 同じチェックアウトに対するリストア/リセットと直列化する。
+// 3. verifyWorktreeCleanupOwnership(): ロック下で読み直し、マーカー・包含・共有の有無を厳密に検証。
+// 4. （呼び出し元がレコードを削除/移動）
+// 5. executeWorktreeCleanup(): 作業内容があればスナップショット（tar.gz）を取ってから削除し、
+//    状態が変わった・判断できない場合は保全（preserve）する。
+// 用語: サイドカー = `<sessionId>.worktree.json`（セッション側の記録）、マーカー = チェックアウト内の
+// WORKTREE_SESSION_FILE（どのセッションが所有するかをチェックアウト側に記録したもの）。
 
+// 【補足】preclassifyWorktreeCleanup() が返すクリーンアップ計画。以降の検証・実行で共有される。
+// sidecar は verifyWorktreeCleanupOwnership() がロック下で読み直した値に差し替える（可変）。
 export interface WorktreeCleanupPlan {
   sessionId: string;
   sidecar: WorktreeSession;
   sidecarPath: string;
-  /** Canonical worktree path: realpath when resolvable, raw otherwise. */
+  /** Canonical worktree path: realpath when resolvable, raw otherwise. （正規化した worktree パス: 解決できれば realpath、できなければ生のパス） */
   lockKey: string;
-  /** Validated repository-relative worktree root for this workspace. */
+  /** Validated repository-relative worktree root for this workspace. （このワークスペース用に検証済みの、リポジトリ相対の worktree ルート。既定値なら省略） */
   worktreeRoot?: string;
   /**
    * The sidecar dir of the other archive state, when it differs from the
    * one `sidecarPath` lives in.
+   *
+   * 日本語
+   * もう一方のアーカイブ状態（active/archived）のサイドカーディレクトリ。`sidecarPath` が置かれている
+   * ディレクトリと異なる場合のみ設定される。
    */
   otherStateSidecarDir?: string;
 }
@@ -70,6 +96,10 @@ export interface WorktreeCleanupPlan {
  * Also derives the ownership lock key, so it must keep the rule stated in
  * `worktree-ownership-op.ts`, which the restore and the reset route follow
  * too.
+ *
+ * 日本語
+ * 所有権ロックのキーも導出するので、`worktree-ownership-op.ts` に書かれた規則（リストアとリセットの
+ * ルートも従う規則）を守り続けなければならない。
  */
 function canonicalPath(candidate: string): string {
   try {
@@ -79,6 +109,7 @@ function canonicalPath(candidate: string): string {
   }
 }
 
+// 【補足】名前に ForTesting とあるが、worktree-snapshot-pairs.ts など本番コードからも使われている。
 export const canonicalPathForTesting = canonicalPath;
 
 function logWarning(message: string): void {
@@ -88,9 +119,12 @@ function logWarning(message: string): void {
 function logInfo(message: string): void {
   // An explicit level marker so a successful capture is distinguishable from
   // the preserve/failure warnings on the same stderr channel (F4-1).
+  // 明示的なレベル表示を付け、同じ stderr に出る保全/失敗の警告と、成功したキャプチャを区別できるようにする（F4-1）。
   writeStderrLine(`qwen serve: level=info ${message}`);
 }
 
+// 【補足】「チェックアウトを消さずに残した」ことを理由付きで警告ログに出す。safeLogValue は
+// 制御文字のエスケープと長さ制限を行い、ログ注入（log injection）を防ぐ。
 export function logWorktreeCleanupPreserve(
   sessionId: string,
   reason: string,
@@ -111,6 +145,12 @@ export function logWorktreeCleanupSnapshot(
   // The archive path is the only durable pointer until U5 lands, so it must be
   // a usable full path — do NOT run it through safeLogValue's 82-char budget
   // (R4-4). It is daemon-generated; JSON.stringify still escapes control chars.
+  //
+  // 日本語
+  // キャプチャ成功は通常動作であって警告ではない: ログ監視ツールが保全/失敗と誤認しないよう、
+  // 警告チャネルから外す。U5 が実装されるまではアーカイブのパスが唯一の永続的な手がかりなので、
+  // 使えるフルパスでなければならない — safeLogValue の 82 文字制限に通してはならない（R4-4）。
+  // パスはデーモンが生成したものであり、JSON.stringify で制御文字はエスケープされる。
   logInfo(
     `worktree cleanup snapshotted checkout action=delete session=${safeLogValue(
       sessionId,
@@ -139,7 +179,29 @@ export function logWorktreeCleanupSnapshot(
  * the workspace or its repo top-level, the same pair the sibling
  * routes accept. Any doubt preserves the checkout with a named log
  * line; the session record deletion itself is never blocked.
+ *
+ * 日本語
+ * セッションのサイドカーを事前に参考読み（advisory pre-read。ロックは保持しない）する。
+ * クリーンアップ計画を返すのは、デーモンのルートが所有する worktree セッション
+ * （厳密に妥当で `workspaceCwd` を持つサイドカー）の場合だけ。`supersededBy` リンクはリセット後の
+ * 想定どおりの状態（チェックアウトはもう置き換え先のもの）を示すので、黙ってスキップし、
+ * 「保全してログ」の意味を保つ。`supersedes` リンクはこのセッションが現所有者である
+ * （前任者からチェックアウトを引き継いだ）ことを意味するので、片付け対象のままにする。
+ * 代わりに共有チェックでは墓標（`supersededBy` を持つ兄弟サイドカー）を割り引く:
+ * 直接の前任者は常に、より古いものはチェックアウトを指す置き換え済みセッションがもう稼働していない場合に限る。
+ *
+ * サイドカーは信頼できない入力（クラッシュで途中切れ、手で編集）に分類されるため、後で包含の
+ * 許可リストを導出し削除対象を選ぶ 2 つのフィールドは、どちらかを信頼する前にここで検証する:
+ * どちらも絶対パスでなければならず、ランタイム自身のワークスペース cwd が渡された場合は
+ * そのワークスペースに属していなければならない — `workspaceCwd` は realpath でそれと完全に一致し、
+ * `originalCwd` はワークスペースかそのリポジトリのトップレベルでなければならない（兄弟ルートが受け入れる
+ * のと同じ組）。少しでも疑わしければ理由付きのログ行を出してチェックアウトを保全する。
+ * セッションレコードの削除そのものは決して妨げない。
  */
+// 【補足】戻り値 undefined は「片付け対象なし（または保全）」。options:
+// - quiet: 保全ログを出さない（保持期間掃除など、頻繁に走る経路での騒音を避ける）【推測】。
+// - runtimeRoots: 許可する originalCwd の候補を呼び出し元が明示する（未指定なら git でトップレベルを求める）。
+// - worktreeRoot: 設定 worktree.root の値（不正なら保全）。
 export async function preclassifyWorktreeCleanup(
   service: SessionService,
   sessionId: string,
@@ -150,6 +212,7 @@ export async function preclassifyWorktreeCleanup(
     worktreeRoot?: string;
   } = {},
 ): Promise<WorktreeCleanupPlan | undefined> {
+  // 【補足】保全ログを出して undefined を返す小さなヘルパー。`return preserve('...')` の形で早期終了に使う。
   const preserve = (reason: string): undefined => {
     if (!options.quiet) logWorktreeCleanupPreserve(sessionId, reason);
     return undefined;
@@ -164,6 +227,10 @@ export async function preclassifyWorktreeCleanup(
   }
   // The delete path covers active and archived records alike, and the
   // sidecar moves with the record — check the active location first.
+  //
+  // 日本語
+  // 削除経路は active と archived の両方のレコードを対象とし、サイドカーはレコードと一緒に移動する —
+  // まず active の場所を調べる（無ければ archived を調べる）。
   let sidecarPath = service.getWorktreeSessionPath(sessionId);
   let sidecar = await readWorktreeSessionStrict(sidecarPath);
   if (sidecar.state === 'missing') {
@@ -176,11 +243,15 @@ export async function preclassifyWorktreeCleanup(
       sidecar = await readWorktreeSessionStrict(sidecarPath);
     }
   }
+  // 【補足】readWorktreeSessionStrict は state が 'missing' | 'invalid' | 'valid' の判別共用体
+  // （discriminated union）を返す。state を比較すると TypeScript が型を絞り込み、'valid' の場合だけ
+  // `.session` に、'invalid' の場合だけ `.reason` にアクセスできる（Java の sealed interface + パターンマッチに近い）。
   if (sidecar.state === 'missing') return undefined;
   if (sidecar.state === 'invalid') {
     return preserve(`unreadable sidecar (${sidecar.reason})`);
   }
   const session = sidecar.session;
+  // 【補足】workspaceCwd が無い = デーモンのルート以外（CLI の対話セッション等）で作られた worktree なので対象外。
   if (session.workspaceCwd === undefined) return undefined;
   if (session.supersededBy !== undefined) return undefined;
   if (
@@ -208,12 +279,15 @@ export async function preclassifyWorktreeCleanup(
         }
       } catch {
         // Not a git repo — the workspace root alone bounds originalCwd.
+        // git リポジトリではない — ワークスペースのルートだけで originalCwd の範囲を限定する。
       }
     }
     if (!workspaceRoots.includes(canonicalPath(session.originalCwd))) {
       return preserve('sidecar original cwd is outside the accepted roots');
     }
   }
+  // 【補足】自分と反対側のアーカイブ状態のディレクトリを記録しておく（後の共有チェックで両側を走査するため）。
+  // 返り値では条件付きスプレッド `...(cond ? {} : { key })` を使い、値が無いプロパティを付けないようにしている。
   const activeDir = path.dirname(service.getWorktreeSessionPath(sessionId));
   const archivedDir = path.dirname(
     service.getWorktreeSessionPathForArchiveState(sessionId, 'archived'),
@@ -232,19 +306,23 @@ export async function preclassifyWorktreeCleanup(
   };
 }
 
-/** Serialize one session's record mutation + cleanup with restores and resets. */
+/** Serialize one session's record mutation + cleanup with restores and resets. （1 セッションのレコード変更 + クリーンアップを、リストア/リセットと直列化する） */
 export function acquireWorktreeCleanupLock(
   plan: WorktreeCleanupPlan,
 ): Promise<() => void> {
   return acquireWorktreeOwnershipOp(plan.lockKey);
 }
 
+// 【補足】再読込しても直らない「恒久的な破損」と判断する理由文字列。これ以外の invalid（書き込み途中の
+// 一時的な読み取り失敗など）は readSidecarForArchiveLock() で短い待機を挟んで再試行する。
 const PERMANENT_SIDECAR_CORRUPTION_REASONS = new Set([
   'invalid sidecar JSON',
   'invalid sidecar contents',
   'unsafe sidecar size or identity',
 ]);
 
+// 【補足】アーカイブ移動用のロックキーを求めるためにサイドカーを読む。一時的な invalid なら
+// 5ms → 10ms → 20ms と待って最大 3 回読み直す（簡易な指数バックオフ）。
 async function readSidecarForArchiveLock(sidecarPath: string) {
   let sidecar = await readWorktreeSessionStrict(sidecarPath);
   for (const delayMs of [5, 10, 20]) {
@@ -268,6 +346,10 @@ function isWorktreeSidecarAbsent(sidecarPath: string): boolean {
     // Only a genuinely missing entry skips the strict sidecar read. A
     // dangling symlink, unreadable parent or other stat error stays on the
     // fail-closed path below.
+    //
+    // 日本語
+    // 本当に存在しないエントリだけが厳密なサイドカー読み込みを省略できる。リンク先の無い
+    // シンボリックリンク、読めない親ディレクトリ、その他の stat エラーは、後続のフェイルクローズ経路に残す。
     return (error as NodeJS.ErrnoException).code === 'ENOENT';
   }
 }
@@ -277,6 +359,11 @@ function isWorktreeSidecarAbsent(sidecarPath: string): boolean {
  * locations. Returns true only when both paths are genuine ENOENT so callers
  * can stay on their synchronous coordinator prefix without treating dangling
  * symlinks or unreadable parents as absent.
+ *
+ * 日本語
+ * セッションの active と archived 両方のサイドカー位置を同期的に確認する。両方が本当に ENOENT の
+ * 場合だけ true を返すので、呼び出し元はリンク切れのシンボリックリンクや読めない親を「存在しない」と
+ * 誤認することなく、同期的なコーディネータ前半部分（await を挟まない区間）に留まれる。
  */
 export function areWorktreeSidecarsAbsent(
   service: SessionService,
@@ -299,6 +386,9 @@ export function areWorktreeSidecarsAbsent(
   );
 }
 
+// 【補足】セッションのアーカイブ/アーカイブ解除（active ⇔ archived の移動）を、関係する worktree の
+// 所有権ロックの下で実行する。`<T>` はジェネリクスで、move() の戻り値型をそのまま返す。
+// 呼び出し元: packages/cli/src/serve/server/session-archive.ts、session-worktree-restore.ts。
 export async function withWorktreeArchiveMove<T>(
   service: SessionService,
   sessionId: string,
@@ -307,6 +397,10 @@ export async function withWorktreeArchiveMove<T>(
 ): Promise<T> {
   // Keep no-sidecar work on the caller's synchronous prefix so the next batch
   // item cannot acquire its coordinator first.
+  //
+  // 日本語
+  // サイドカーが無い場合の処理は呼び出し元の同期的な前半部分に留め、一括処理の次の項目が
+  // 先にコーディネータを取得できないようにする（await を挟むとイベントループで順序が入れ替わり得るため）。
   if (areWorktreeSidecarsAbsent(service, sessionId)) {
     return move();
   }
@@ -335,6 +429,10 @@ export async function withWorktreeArchiveMove<T>(
   try {
     // Acquire in deterministic order to avoid ABBA deadlocks if a conflict
     // state names two different worktree paths across active/archived.
+    //
+    // 日本語
+    // 競合状態で active/archived が 2 つの異なる worktree パスを指す場合に ABBA デッドロック
+    // （A→B と B→A の順で取り合う）を避けるため、決まった順序（ソート順）で取得する。
     for (const key of [...lockKeys].sort()) {
       releases.push(await acquireWorktreeOwnershipOp(key));
     }
@@ -346,6 +444,9 @@ export async function withWorktreeArchiveMove<T>(
   }
 }
 
+// 【補足】チェックアウトが置かれてよい管理ルート（`<base>/<worktree.root>`）の候補一覧を作る。
+// base は workspaceCwd と originalCwd、およびそれぞれの git トップレベル。包含チェックに失敗した
+// ルート（シンボリックリンクで外を指す等）は含めない。verifyWorktreeCleanupOwnership() から使われる。
 export async function worktreeAllowedRoots(
   workspaceCwd: string,
   originalCwd: string,
@@ -365,12 +466,17 @@ export async function worktreeAllowedRoots(
       roots.add(candidate);
     } catch {
       // Unsafe symlink/junction containment — refuse to admit this root.
+      // シンボリックリンク/ジャンクションの包含が安全でない — このルートは受け入れない。
     }
   };
   for (const base of [workspaceCwd, originalCwd]) {
     // A relative or empty base would resolve against the daemon's own
     // cwd — never let it derive a root. preclassify already rejects
     // such sidecars; this is the defense in depth underneath it.
+    //
+    // 日本語
+    // 相対パスや空の base はデーモン自身の cwd を基準に解決されてしまう — そこからルートを導出させない。
+    // preclassify は既にそのようなサイドカーを拒否しているが、これはその下の多層防御（defense in depth）。
     if (!path.isAbsolute(base)) continue;
     tryAddRoot(base);
     try {
@@ -382,6 +488,7 @@ export async function worktreeAllowedRoots(
       }
     } catch {
       // Not a git repo from this base — its own root still counts.
+      // この base からは git リポジトリではない — base 自身のルートは引き続き有効。
     }
   }
   return [...roots];

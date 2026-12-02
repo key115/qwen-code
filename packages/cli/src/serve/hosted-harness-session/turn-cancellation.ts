@@ -819,6 +819,15 @@ export async function settleProjectablePromptId(
 // The terminal projection an inapplicable takeover needs: exactly what the
 // plain load runs when the bare branch computes settlePromptId. On failure
 // the Session keeps its latch and the refusal/retry cycle does the rest.
+// 日本語
+// 適用不能な引き継ぎが必要とする終端投影：素の分岐が settlePromptId を計算したときに通常のロードが
+// 実行するのとまったく同じもの。失敗した場合、セッションはラッチ（ブロック状態）を保持し、
+// 拒否/再試行のサイクルが残りを引き受ける。
+// 【補足】戻り値は void で、実処理は `void (async () => {...})()` で非同期に起動される（fire-and-forget。
+// 呼び出し側は完了を待たない）。実行中は session.active を立てて他のターンと排他し、finally で必ず外す。
+// 手順: (1) 必要ならモデル出力確定済みの継続を採用 → (2) 消費済み Runtime 継続を決着 →
+// (3) 条件が揃えばワークスペースブローカーを解放 → (4) completed の turn_result を書く →
+// (5) クリーンアップ再試行 → (6) liftRecoveryBlock() でブロック解除。失敗時は blockRecovery() で再ブロック。
 export function runSettleProjection(
   session: HostedSession,
   sessionId: string,
@@ -866,6 +875,9 @@ export function runSettleProjection(
       // A projection whose commit met the store names the block the way
       // the turn routes do; a writer conflict or a harness-shape failure
       // leaves it unnamed (#13800 R2-14).
+      // 日本語
+      // コミットがストア障害に当たった投影は、ターンルートと同じ方法でブロック理由に名前を付ける。
+      // ライター競合やハーネス形状の失敗では名前を付けないままにする（#13800 R2-14）。
       blockRecovery(session, namedStoreFailure(cause));
       writeStderrLineSafe(
         'qwen serve: Hosted Harness final settlement remained blocked: ' +
@@ -878,6 +890,13 @@ export function runSettleProjection(
     });
 }
 
+// 【補足】キャンセル関連の Express ルートを登録する。呼び出し元: packages/cli/src/serve/hosted-harness-session.ts。
+// POST /session/:id/cancel の応答:
+//   - 204: キャンセル受付（または既に決着済み/アイドルで何もすることが無い）
+//   - 400: promptId の形式不正 / 404: セッションなし
+//   - 409: 指定 promptId が受理されていない（identity_mismatch）、または実行中でなく復旧が必要（recovery_required）
+//   - 503: キャンセル要求のコミットに失敗（再試行可）
+// body の promptId は任意。指定すると「そのターンを」キャンセルする意図として検証される。
 export function registerHostedCancellationRoutes(
   app: Application,
   sessions: Map<string, HostedSession>,
@@ -941,6 +960,16 @@ export function registerHostedCancellationRoutes(
     // it streams the terminal record, and a definitive refusal would be
     // retried forever. An idle Session keeps the plain 204, and a
     // genuinely active one stays abortable.
+    //
+    // 日本語
+    // 黙って何もしない 204 ではなく、正直に拒否する（R10-3）：このプロセスに生きたターンが無い場合、ここでは
+    // 何も中断されないが、ジャーナルには未決着の入力が残っている — 復旧済みだが駆動されていないターンの
+    // 駐車中の実行は、コーディネーターの managed-runtime/cancel を通してしか決着せず、持ち主が世代ごと死んだ
+    // requested の承認は、ストリームされたリプレイでしか表に出せない回答を待ち続ける — なので 204 を返すと、
+    // 何も止まっていないのにキャンセルしたとコーディネーターに伝えてしまう。ターンが既に終端レコードを持つ
+    // リカバリーブロック中のセッションは未決着のものを何も名指さないので、通常の 204 を維持する：クライアントの
+    // キャンセルフローは終端レコードをストリームする前に 204 を必須としており、確定的な拒否は永遠に再試行されてしまう。
+    // アイドルのセッションも通常の 204 を維持し、本当に実行中のセッションは中断可能なままである。
     if (session.active === undefined && unsettledInputs(session).size !== 0)
       return error(
         res,
@@ -954,6 +983,9 @@ export function registerHostedCancellationRoutes(
       const promptId = active.promptId;
       const authority = session.managed.authority;
       const commandId = `hosted-cancel:${promptId}`;
+      // 【補足】実行中ターンのキャンセル: 旧来モードでは AbortController で即中断し、cancel.requested イベントを
+      // ジャーナルに追記する（commandId が固定なので再送されても冪等）。公開子エージェント版
+      // （publicChildAgentsVersion === 1）では中断せず、子ソースの停止（stopPublicChildSource）に任せる。
       try {
         const commitCancel = () =>
           authority.appendExecutionEvent(
@@ -992,6 +1024,8 @@ export function registerHostedCancellationRoutes(
     }
     res.sendStatus(204);
   });
+  // 【補足】承認待ち（ツール実行許可など）への回答ルート。実処理は ../hosted-tool-approval.ts の
+  // resolveHostedAction() で、結果の status/code をそのまま HTTP 応答にする。
   app.post('/session/:id/actions/:requestId/resolve', (req, res) => {
     const session = identity(req, sessions);
     if (!session) return error(res, 404, 'hosted_session_not_found');
@@ -1009,6 +1043,7 @@ export function registerHostedCancellationRoutes(
           : error(res, result.status, result.code, result.reason),
       (cause) => {
         // This answer recorded nothing, so a retry is safe.
+        // この応答は何も記録していないので、再試行しても安全。
         writeStderrLineSafe(
           `qwen serve: Hosted Action ${requestId} could not be resolved: ${String(cause)}`,
         );
