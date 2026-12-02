@@ -4,6 +4,11 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: セッション再オープン（リロード）時に、'dispatch_started' のまま取り残された
+// シェル系の child_run レコード（バックグラウンドシェル等）を調べ、「一度も開始しなかった」ことが
+// ワークスペースブローカーへの問い合わせで確実に証明できたものだけを start_failed（not_started_proven）で確定させる。
+// 証明できないもの（曖昧な状態・問い合わせ失敗・ランタイム ID 不明）は一切変更せず、理由を stderr に出すだけ。
+// 主な呼び出し元: hosted-harness-session/session-open.ts（セッションオープン時の reconcileNeverStartedChildRuns()）。
 import {
   parseChildShellRun,
   type ChildRun,
@@ -31,17 +36,30 @@ import {
 // (row present, unknown outcome, Broker unreachable) is ambiguous and
 // the record must stay as-is. Reload-only; ambiguity is never widened
 // into a proven answer.
+//
+// 日本語
+// Issue #13801（#13532 の受け入れ検証における指摘 A3）: 配送が確保（claim）された `child_run` レコードは、
+// 永遠に `dispatch_started` のままになり得る — 確保したデーモンより長生きするターン内の処理は無いため。
+// 「開始しなかった」ことの物理的な証明は決定的である: `:process` の台帳行は実行の受付時、配送開始より
+// 厳密に前に作られるので、それが永続的に存在しないこと（HTTP 404、そしてそれのみ）は、配送が一度も行われず、
+// プロセスも cgroup ユニットも存在し得なかったことを意味する。それ以外（行がある、結果不明、ブローカーに
+// 到達できない）はすべて曖昧であり、レコードはそのままにしておかなければならない。リロード時のみ実行し、
+// 曖昧さを証明済みの答えに広げることは決してしない。
 
+// 【補足】照合結果。scanned は候補数、settled は確定させた shellId、skipped は証明できず残した shellId。
 export interface NeverStartedReconcileResult {
   readonly scanned: number;
   readonly settled: readonly string[];
   readonly skipped: readonly string[];
 }
 
+// 【補足】判別可能なユニオン型（discriminated union）。proven の真偽で形が変わり、
+// false のときだけ cause（証明できなかった理由）を持つ。
 type NeverStartedProbeResult =
   | { readonly proven: true }
   | { readonly proven: false; readonly cause: string };
 
+// 【補足】ルート（tool.intent の引数）から得たランタイムセッション ID、または取得失敗の理由。
 type RouteResolution =
   | { readonly runtimeSessionId: string }
   | { readonly failure: 'no_identity' | 'route_foreign' };
@@ -51,6 +69,12 @@ type RouteResolution =
 // mis-typed logger could leak the bearer token), so it is never interpolated.
 // Only status/code, stable tokens for known contract errors, or an
 // Error/DOMException name describe a rejection.
+//
+// 日本語
+// stderr の診断にはこれらのフィールドだけを載せ、それ以上は載せない: 拒否のメッセージにはリクエスト URL と
+// そのセッション ID が埋め込まれており（型を誤ったロガーが bearer トークンを漏らす可能性もある）、
+// 決して文字列に埋め込まない。拒否を説明するのは status/code、既知の契約エラーに対する安定したトークン、
+// または Error/DOMException の名前だけである。
 function rejectionDetail(cause: unknown): string {
   const bag =
     cause !== null && typeof cause === 'object'
@@ -62,6 +86,8 @@ function rejectionDetail(cause: unknown): string {
   if (parts.length > 0) return parts.join(', ');
   // A fetch timeout's DOMException has Error.prototype, so this arm reports
   // its name; its numeric `code` cannot pass the route-code check above.
+  // 【補足】（上の 2 行の訳）fetch タイムアウトの DOMException は Error.prototype を持つので、この分岐が名前を報告する。
+  // その数値の `code` は上のルートコードの確認（文字列のみ）を通らない。
   if (cause instanceof Error) {
     if (cause.message === 'Runtime execution identity changed.')
       return 'identity_changed';
@@ -72,6 +98,8 @@ function rejectionDetail(cause: unknown): string {
   return 'no status';
 }
 
+// 【補足】ブローカーにバックグラウンドプロセスの状態を問い合わせ、「開始しなかった」証明を試みる。
+// 応答が undefined（404: 台帳行が無い）のときだけ証明成功。行がある・例外が出た場合は理由付きで証明失敗。
 export async function probeNeverStarted(
   broker: Pick<HostedWorkspaceBroker, 'backgroundProcessStatus'>,
   executionCallId: string,
@@ -89,6 +117,7 @@ export async function probeNeverStarted(
   }
 }
 
+// 【補足】イベントのペイロードが永続参照（ManagedSessionDurableRef）の形をしているかを緩く確認する。
 function asDurableRef(value: unknown): ManagedSessionDurableRef | undefined {
   if (value === null || typeof value !== 'object' || Array.isArray(value))
     return undefined;
@@ -102,6 +131,8 @@ function asDurableRef(value: unknown): ManagedSessionDurableRef | undefined {
     : undefined;
 }
 
+// 【補足】tool.intent の引数（'managed-tool-input' リソース）を読み、その実行がどのランタイムセッションの下で
+// 確保されたかを取り出す。別のハーネスセッションのものなら route_foreign、ID が無ければ no_identity。
 async function runtimeSessionIdOfRoute(
   resources: { read(ref: ManagedSessionDurableRef): Promise<Buffer> },
   routeRef: ManagedSessionDurableRef,
@@ -126,6 +157,12 @@ async function runtimeSessionIdOfRoute(
   };
 }
 
+// 【補足】取り残された child_run を照合する本体。処理の流れ:
+// 1. child_run ドメインからシェル種別で、停止要求が無く、dispatch_started のままのレコードを候補にする
+// 2. ジャーナルの tool.intent イベントから executionCallId → 引数リソース参照 の対応表を作る
+// 3. 各候補のランタイムセッション ID を引数リソースから解決し、ID ごとにグループ化する
+// 4. グループごとにブローカーを作り、probeNeverStarted() で証明できたものだけ settleFailed(started: false) する
+// 5. 残したもの・確定したものの一覧を stderr に出力し、結果を返す
 export async function reconcileNeverStartedChildRuns(input: {
   readonly authority: LocalManagedSessionAuthority;
   readonly resources: {
@@ -156,6 +193,8 @@ export async function reconcileNeverStartedChildRuns(input: {
   // Every tool.intent pins the runtime-session identity its execution was
   // claimed under, so a stranded record can rebuild its own Broker probe
   // without trusting an in-memory horror.
+  // 【補足】（上の 3 行の訳）すべての tool.intent は、その実行が確保されたときのランタイムセッション ID を固定しているので、
+  // 取り残されたレコードはメモリ上の状態を信用せずに自分のブローカー問い合わせを再構築できる。
   const intents = new Map<string, ManagedSessionDurableRef>();
   for (const event of input.authority.eventsInSequenceRange(
     1,
@@ -193,6 +232,7 @@ export async function reconcileNeverStartedChildRuns(input: {
     } catch {
       resolution = { failure: 'no_identity' };
     }
+    // 【補足】`'failure' in resolution` は in 演算子による型の絞り込み（ユニオン型のどちらかを判別する）。
     if ('failure' in resolution) {
       skip(record, resolution.failure);
       continue;
@@ -218,6 +258,11 @@ export async function reconcileNeverStartedChildRuns(input: {
     // settling these records), where a mandatory re-acquire would wedge
     // forever on `runtime_session_not_acquirable` instead. No acquire:
     // the proof never needs one.
+    // 【補足】（上の 8 行の訳）セッションの生存状態はこの証明をどちらにも動かさない: ブローカーの永続的な実行の検索
+    // （`requireOwnedExecution`）は、セッションのライフサイクル要件より前に ID で行われるので、`:process` 行が無ければ、
+    // 元のランタイムが RELEASED された後でも 404 を返す（ターンのキャンセルはこれらのレコードを確定させずにターンを確定させ
+    // セッションを解放する）。そこで再取得（re-acquire）を必須にすると `runtime_session_not_acquirable` で永遠に詰まってしまう。
+    // 取得はしない: 証明には不要だからである。
     for (const record of group) {
       const executionCallId = record.run.executionCallId ?? record.shellId;
       const proof = await probeNeverStarted(broker, executionCallId);

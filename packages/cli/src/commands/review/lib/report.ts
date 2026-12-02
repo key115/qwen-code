@@ -10,6 +10,13 @@
 // working tree, or `gh pr diff` in cross-repo lightweight mode.
 // fetch-pr と plan-diff が共通に出力するレビュー計画。
 // PR のワークツリー、ローカルの作業ツリー、別リポジトリの軽量モードでの gh pr diff のどれを入力にしても、ステップ 3B のチャンク担当者、確認範囲の記録、行の位置の検証が同じように動作する。
+//
+// 【補足】このファイルの役割: `qwen review` サブコマンド群が作る「レビュー計画レポート」（JSON）の型と生成処理。
+// - buildPlanReport(): diff-plan.ts の DiffPlan からファイルごとの指標（FileMetric）と予算（budget.ts）を組み立てる。
+//   呼び出し元は fetch-pr.ts（PR モード）、plan-diff.ts、capture-local.ts（ローカル作業ツリー）。
+// - stringifyPlanReport(): LLM エージェントが read_file で行単位に読めるよう、整形しつつ小さく JSON 化する。
+// - IncrementalBlock/IncrementalScope: 前回ラウンド以降の差分だけを見る「増分レビュー」の範囲情報。
+// レポートの読み手は人間ではなく主に LLM のレビュー担当エージェントであり、「1 回の read_file で読める量（約 25,000 バイト）」が設計上の重要な制約になっている。
 
 import { statSync } from 'node:fs';
 import { writeStderrLine } from '../../../utils/stdioHelpers.js';
@@ -262,6 +269,7 @@ export function buildPlanReport(
 ): PlanReport {
   const files = plan.files.map((f): FileMetric => {
     const changedLines = f.addedLines + f.removedLines;
+    // 【補足】postImageLines が null（参照できるツリーがない）またはバイナリなら行数は 0 とし、heavy 判定の対象外になる。
     const fileLines = f.binary || !postImageLines ? 0 : postImageLines(f.path);
     // Derived, not measured. `git show <base>:<path>` would need a second
     // process per file and, worse, would return nothing for a **renamed** file
@@ -283,6 +291,9 @@ export function buildPlanReport(
       binary: f.binary,
       kind: f.kind,
     });
+    // 【補足】`...(条件 ? { key: 値 } : {})` は「条件を満たすときだけプロパティを付ける」TypeScript/JS の定番イディオム。
+    // undefined を値として書くのではなくキー自体を省くため、JSON 出力にも現れない（Java の Builder で setter を呼ばない操作に近い）。
+    // 削除だけのハンク（newCount === 0）は変更後の行を持たないので hunks から除く。
     return {
       path: f.path,
       ...(f.renameFrom !== undefined ? { renameFrom: f.renameFrom } : {}),
@@ -343,6 +354,7 @@ export function buildPlanReport(
 // 全体を取りまとめる側も担当者がチャンクを読むのと同じ方法でレポートを読むため、同じ上限で chunks[] の末尾を見落としうる。
 // 行単位で続きを読めるようインデントを付ける。
 // 1 行の圧縮 JSON ではページ分けできない。
+// 【補足】ファイルが読めない（stat 失敗）場合は黙って何もしない。警告は stderr に出すだけで処理は止めない。
 export function warnOnReportSize(path: string, cap: number): void {
   let size = 0;
   try {
@@ -379,6 +391,9 @@ export function warnOnReportSize(path: string, cap: number): void {
 // PR #6457 は 7 ファイル中 1 件を書き換えただけでインデントによって 25,070 バイトに達し、1 回に読める約 25,000 バイトを超えた。
 // 他の成果物の読み方を伝えるレポート自体が 1 回で読めなくなるため、全体の構造にはインデントを付け、末端の範囲は 1 行ずつにまとめる。
 // JSON の意味は保ったまま 12% 小さくなる。
+// 【補足】処理手順: (1) JSON.stringify で 2 スペースインデント → (2) 正規表現で {start,end}・{startLine,endLine}・
+// {newStart,newEnd}・{path,newStart,newEnd} の 4 種類のオブジェクトだけを 1 行に畳む → (3) 末尾に改行を付ける。
+// 例: 4 行の `{\n "startLine": 812,\n "endLine": 815\n}` → `{ "startLine": 812, "endLine": 815 }`。
 export function stringifyPlanReport(report: unknown): string {
   const indented = JSON.stringify(report, null, 2);
   // Collapse each two-field range onto one line. The patterns require unescaped

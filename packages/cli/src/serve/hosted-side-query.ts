@@ -4,6 +4,22 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: Hosted ハーネス（サーバー常駐のエージェント実行ホスト）に
+// 「サイドクエリ（side query）」用の HTTP ルートを登録する。サイドクエリとは、本線の会話ターンとは
+// 別に、確定済みの会話履歴をもとにモデルへ 1 回だけ問い合わせる処理で、種類は次の 2 つ:
+// - btw: 会話の横道の質問（"by the way"）に答える
+// - recap: これまでの会話の要約を生成する（<recap>...</recap> タグで返させる）
+// 全体の流れ:
+// 1. 管理サーバーが POST /side-queries で依頼（Submission）を投げる → 202 で即応答し、非同期実行
+// 2. 実行側は依頼に含まれる Store（管理サーバー側の保存領域）の URL とトークンを使い、
+//    凍結済み入力（/input）・モデル設定（/model-config）・会話ジャーナル（/transactions）を取得
+// 3. ジャーナルの整合性（リビジョン連番・ダイジェスト）を検証し、モデルへのリクエストを組み立てて
+//    Store に公開（/resources/stage, /input-ready）、/running で実行権を確定させる
+// 4. モデルを呼び出し、ハートビート（/heartbeat）で所有権を確認しながら途中経過を /result に送る
+// 5. 最終結果（完了・失敗・中断）を /result に書き込む
+// 呼び出し元: packages/cli/src/serve/server.ts（Hosted ハーネス有効時に registerHostedSideQueryRoutes）。
+// 関連: packages/core/src/managed-runtime/managed-side-query.ts（リクエスト組み立て）、
+//       managed-side-query-model.ts（モデル呼び出し）。
 import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
 import type { Application } from 'express';
 import type { GenerateContentParameters } from '@google/genai';
@@ -30,12 +46,15 @@ import type { ContentGeneratorConfig } from '@qwen-code/qwen-code-core/core/cont
 import type { HostedHarnessContract } from './hosted-harness-contract.js';
 import { parseHostedModelConfig } from './hosted-model-config.js';
 
+// 【補足】実行権の主張（claim）。どのインスタンス・どの起動（bootId）・どの世代（generation）が
+// このサイドクエリを担当しているかを表し、Store への全リクエストに添付される（フェンシング用）。
 interface Claim {
   instanceId: string;
   bootId: string;
   generation: number;
   token: string;
 }
+// 【補足】POST /side-queries で受け取る依頼内容（検証済み）。store は結果の読み書き先。
 interface Submission {
   queryId: string;
   sessionId: string;
@@ -44,6 +63,12 @@ interface Submission {
   modelConfigDigest: string;
   deadlineAt: number;
 }
+// 【補足】Store の /input から取得する「凍結済み入力」。依頼時点の会話状態（source）を固定し、
+// その時点までのジャーナルだけを使ってクエリを組み立てる。
+// - question: btw の質問（recap では null）
+// - privateHistory: btw の非公開フォローアップ履歴（過去の質問と回答の組）
+// - source.journalRevision / committedSequence / lastCommitDigest: 読むべきジャーナルの範囲と検証値
+// - source.completedTurnSequence: 完了済みターンの上限（これ以降の会話は使わない）
 interface FrozenInput {
   queryId: string;
   sessionId: string;
@@ -62,12 +87,16 @@ interface FrozenInput {
     completedTurnSequence: number;
   };
 }
+// 【補足】1 件のサイドクエリの実行状態。executions マップに queryId をキーとして保持される。
+// state: accepted（受付済み）→ running（モデル呼び出し中）→ settled（終了）。
+// active: 実行中かどうか（終了後 false。古い項目の掃除判定に使う）。
 interface Execution {
   submission: Submission;
   abort: AbortController;
   state: 'accepted' | 'running' | 'settled';
   active: boolean;
 }
+// 【補足】Store の /result に送る結果更新の形。
 interface ResultUpdate {
   status: string;
   outcome: string;
@@ -76,6 +105,11 @@ interface ResultUpdate {
   errorCode?: string;
 }
 
+// 【補足】以下は入力検証用の小さなヘルパー群。不正値は ManagedSideQueryError を投げる。
+// - digest: SHA-256 の 16 進文字列
+// - object: プレーンオブジェクト（配列・null 以外）であることを確認
+// - text: 空でなく max 文字以下、制御文字（\p{Cc}）を含まない文字列
+// - counter: 0 以上の安全な整数（Number.isSafeInteger は 2^53-1 以下の整数か）
 const digest = (bytes: Buffer): string =>
   createHash('sha256').update(bytes).digest('hex');
 const object = (value: unknown): Record<string, unknown> => {
@@ -109,6 +143,8 @@ function parseClaim(value: unknown): Claim {
     token: text(raw['token'], 1024),
   };
 }
+// 【補足】2 つの claim が同一か比較する。トークンは SHA-256 してから timingSafeEqual で比較する
+// （タイミング攻撃対策。長さを揃えるためにハッシュ化している）。
 function sameClaim(first: Claim, second: Claim): boolean {
   return (
     first.instanceId === second.instanceId &&
@@ -120,6 +156,13 @@ function sameClaim(first: Claim, second: Claim): boolean {
     )
   );
 }
+// 【補足】依頼本文を検証して Submission を作る。主な検証:
+// - claim の bootId / instanceId がこのハーネスの契約（contract）と一致すること
+//   （別インスタンス宛ての依頼を誤って処理しないため）
+// - store.baseUrl が http(s) で、認証情報・クエリ・フラグメントを含まず、パスが
+//   /sessions/<sessionId>/side-queries/<queryId> で終わること（任意 URL への送信を防ぐ）
+// - 期限（deadlineAt）が現在から 5 分以内であること
+// - modelConfigDigest が "sha256:<64 桁 16 進>" 形式であること
 function parseSubmission(
   value: unknown,
   contract: HostedHarnessContract,
@@ -166,12 +209,21 @@ function parseSubmission(
   };
 }
 
+// 【補足】1 件のサイドクエリ用の Store クライアント。依頼に含まれる baseUrl とトークンで
+// 管理サーバー側の Store API を呼ぶ。fetchFn はテストで差し替えられるよう注入している。
 class QueryStore {
   constructor(
     private readonly execution: Execution,
     private readonly fetchFn: typeof fetch,
   ) {}
 
+  // 【補足】Store へ POST し、JSON レスポンスを返す共通処理。
+  // - 本文には常に claim を添付（Store 側で所有権を検証させる）
+  // - interruptible=true なら実行の中断シグナル（AbortSignal）とも連動し、false なら 10 秒の
+  //   タイムアウトだけで打ち切る（結果書き込みやハートビートは中断後も送り切りたいため）
+  // - AbortSignal.any は複数のシグナルのどれかが中断されたら中断される合成シグナル
+  // - redirect: 'error' でリダイレクトを拒否（トークンを別ホストへ送らないため）
+  // - 本文はストリームで読み、上限（MANAGED_SIDE_QUERY_MAX_BYTES の 2 倍）を超えたら打ち切る
   async request(
     path: string,
     body: Record<string, unknown> = {},
@@ -214,6 +266,13 @@ class QueryStore {
     return JSON.parse(Buffer.concat(chunks).toString('utf8')) as unknown;
   }
 
+  // 【補足】凍結入力が指すリビジョンまでの会話ジャーナルを 50 件ずつページングで取得し、検証する。
+  // 1. 各トランザクションのリビジョンが 1 ずつ連番で、上限を超えないこと
+  // 2. 記録バイト列のサイズと SHA-256 がトランザクション記述と一致すること
+  // 3. 記録（改行区切り JSON）から記述子を再計算し、保存値と一致すること（requireStoredTransactionMatches）
+  // 4. 全体を scanManagedSessionJournal で走査し、コミット数・最終コミットのダイジェストが凍結入力と
+  //    一致し、未コミットのレコードが無いこと
+  // 戻り値: ジャーナルのイベント列（prepareManagedSideQuery に渡す）。
   async journal(input: FrozenInput) {
     const chunks: Buffer[] = [];
     let revision = 0;
@@ -279,6 +338,10 @@ class QueryStore {
     return scan.events;
   }
 
+  // 【補足】読み取り専用のリソースストアを返す（publish は常に拒否）。read は Store の
+  // /resources/read から base64 のバイト列を受け取り、メタデータとダイジェストが参照（ref）と
+  // 一致することを確認する。読み込み合計サイズにも上限を設ける。
+  // 添付ファイルなど、会話中の大きなデータの参照解決に使われる【推測】。
   resources(): ManagedSessionResourceStore {
     let loadedBytes = 0;
     return {
@@ -314,6 +377,11 @@ class QueryStore {
     };
   }
 
+  // 【補足】組み立てたモデルリクエストを Store に公開する（監査・再現用【推測】）。
+  // - JSON が 64 KiB 以下ならそのまま 1 リソースとしてステージング
+  // - 超える場合は 60 KiB ごとのチャンクに分けてステージングし、チャンク一覧・全体サイズ・
+  //   ダイジェストを持つマニフェストをルートリソースとしてステージング
+  // 最後に /input-ready でルートと全リソース ID を通知する。
   async publish(request: GenerateContentParameters): Promise<void> {
     const bytes = Buffer.from(JSON.stringify(request));
     const refs: ManagedSessionDurableRef[] = [];
@@ -370,6 +438,15 @@ class QueryStore {
   }
 }
 
+// 【補足】サイドクエリ用のルートを Express アプリに登録する。
+// 引数:
+// - contract: Hosted ハーネスの契約情報（bootId / instanceId の照合に使う）
+// - instance: accepting() が false なら新規受付を拒否（停止中など）。beginOperation は実行中の
+//   操作を登録し、戻り値の関数で終了を通知する（グレースフルシャットダウン用【推測】）
+// - options.fetchFn / options.generate: テスト用の差し替え口
+// 登録されるルート:
+// - POST /side-queries: 依頼受付（同一 queryId の再送は冪等に扱う）
+// - POST /side-queries/:id/status, /side-queries/:id/cancel: 状態取得・中断
 export function registerHostedSideQueryRoutes(
   app: Application,
   contract: HostedHarnessContract,
@@ -384,6 +461,7 @@ export function registerHostedSideQueryRoutes(
     ) => Promise<ManagedSideQueryResult>;
   } = {},
 ): void {
+  // 【補足】queryId → 実行状態。active は同時実行数（最大 4）。
   const executions = new Map<string, Execution>();
   let active = 0;
   const snapshot = (entry: Execution) => ({
@@ -391,6 +469,9 @@ export function registerHostedSideQueryRoutes(
     state: entry.state,
     active: entry.active,
   });
+  // 【補足】1 件のサイドクエリを非同期に実行する本体（POST /side-queries から `void execute(entry)`
+  // で起動され、await されない）。期限タイマーとハートビート（1 秒間隔）を並行して動かす。
+  // partialText はモデルのストリーミング途中経過、publishedText は Store に送済みの途中経過。
   const execute = async (entry: Execution): Promise<void> => {
     const finish = instance.beginOperation?.();
     const store = new QueryStore(entry, options.fetchFn ?? globalThis.fetch);
@@ -403,9 +484,14 @@ export function registerHostedSideQueryRoutes(
     let deadlineWork: Promise<unknown> | undefined;
     // `interrupted` is reserved for ownership loss: transient heartbeat noise
     // must not discard a healthy or already-completed generation.
+    // `interrupted` は所有権を失った場合のために取っておく: 一時的なハートビートの不調で、
+    // 正常な、あるいはすでに完了した生成結果を捨ててはならない。
+    // 【補足】abortCause は中断理由: deadline（期限切れ）/ revoked（所有権喪失）/
+    // heartbeat（ハートビート 3 回連続失敗）。
     let abortCause: 'deadline' | 'revoked' | 'heartbeat' | undefined;
     const result = (update: ResultUpdate) =>
       store.request('/result', { update }, false);
+    // 【補足】期限到達時: 中断理由を記録して実行を中断し、途中経過を 'interrupted' として書き込む。
     const deadline = setTimeout(
       () => {
         abortCause = 'deadline';
@@ -419,6 +505,10 @@ export function registerHostedSideQueryRoutes(
       },
       Math.max(0, entry.submission.deadlineAt - Date.now()),
     );
+    // 【補足】1 秒ごとのハートビート。前回が未完了なら送らない。
+    // - Store が active=false を返す、または 404/409 なら所有権喪失として中断
+    // - その他のエラーは 3 回連続で中断
+    // - 所有権が確認でき、途中経過が増えていれば 'running' として途中結果を送る
     const heartbeat = setInterval(() => {
       if (heartbeatPending || entry.abort.signal.aborted) return;
       heartbeatPending = true;
@@ -438,6 +528,7 @@ export function registerHostedSideQueryRoutes(
           ) {
             publishedText = partialText;
             // Ownership was just confirmed; progress publication is best-effort.
+            // 所有権は直前に確認済み。途中経過の公開はベストエフォート（失敗しても無視）。
             await result({
               status: 'running',
               outcome: 'pending',
@@ -466,6 +557,7 @@ export function registerHostedSideQueryRoutes(
         });
     }, 1000);
     try {
+      // 【補足】凍結入力を取得し、依頼内容と一致するか検証する（取り違え・バージョン不一致の防止）。
       const input = (await store.request('/input')) as FrozenInput;
       if (
         input.queryId !== entry.submission.queryId ||
@@ -478,6 +570,7 @@ export function registerHostedSideQueryRoutes(
         !Array.isArray(input.privateHistory)
       )
         throw new ManagedSideQueryError('invalid_frozen_input');
+      // 【補足】モデル設定を取得し、ダイジェストを照合。タイムアウトは期限までの残り時間にする。
       const model = parseHostedModelConfig(
         await store.request('/model-config'),
         entry.submission.modelConfigDigest,
@@ -490,6 +583,7 @@ export function registerHostedSideQueryRoutes(
         store.resources(),
         model,
       );
+      // 【補足】使える会話が無ければ 'insufficient_context' で完了扱いにする。
       if (!request) {
         await result({
           status: 'completed',
@@ -500,11 +594,14 @@ export function registerHostedSideQueryRoutes(
       }
       await store.publish(request);
       entry.abort.signal.throwIfAborted();
+      // 【補足】/running は Store 側での状態遷移（CAS: compare-and-swap）。started が true で
+      // なければ（既に別の実行が開始済み・取り消し済みなど）何もせず終了する。
       const running = object(await store.request('/running'));
       if (running['started'] !== true) return;
       entry.state = 'running';
       entry.abort.signal.throwIfAborted();
       // All resource reads and attachment validation precede the running CAS.
+      // リソース読み込みと添付ファイル検証はすべて running の CAS より前に済ませている。
       startedAt = Date.now();
       const response = await (options.generate ?? generateManagedSideQuery)(
         model,
@@ -517,11 +614,16 @@ export function registerHostedSideQueryRoutes(
       partialText = response.text;
       let answer = response.text;
       let outcome = response.outcome;
+      // 【補足】recap は <recap>...</recap> で囲まれた本文だけを取り出す。囲まれていなければ
+      // 'invalid_recap' として失敗扱い。
       if (input.kind === 'recap' && outcome === 'success') {
         const tagged = /^\s*<recap>([\s\S]+?)<\/recap>\s*$/iu.exec(answer);
         if (tagged?.[1]?.trim()) answer = tagged[1].trim();
         else outcome = 'invalid_recap';
       }
+      // 【補足】ハートビート失敗による中断だけは、生成が完了していれば結果を書き込む
+      // （上の英語コメントの方針）。期限切れ・所有権喪失なら中断扱い。進行中のハートビートの
+      // 完了を待ってから再確認する（その間に revoked になる可能性があるため）。
       if (entry.abort.signal.aborted && abortCause !== 'heartbeat')
         throw new ManagedSideQueryError('interrupted');
       await heartbeatWork;
@@ -540,6 +642,8 @@ export function registerHostedSideQueryRoutes(
         },
       });
     } catch (error) {
+      // 【補足】失敗時のエラーコード決定: 既知のエラーならそのコード、中断済みなら 'interrupted'、
+      // それ以外はモデル側のエラーとみなす。書き込み失敗は無視する。
       const code =
         error instanceof ManagedSideQueryError
           ? error.code
@@ -553,6 +657,7 @@ export function registerHostedSideQueryRoutes(
         errorCode: code,
       }).catch(() => {});
     } finally {
+      // 【補足】タイマーを止め、進行中のハートビート・期限処理の完了を待ってから状態を確定させる。
       clearTimeout(deadline);
       clearInterval(heartbeat);
       await heartbeatWork;
@@ -564,6 +669,12 @@ export function registerHostedSideQueryRoutes(
     }
   };
 
+  // 【補足】依頼受付ルート。
+  // - 同じ queryId の依頼が既にあれば、claim と内容が完全一致する場合のみ現在の状態を返す
+  //   （再送に対する冪等性）。不一致は 409
+  // - 受付停止中または同時実行 4 件以上なら 503
+  // - 項目が 256 件以上なら、終了済み（active=false）の項目から削除して上限を保つ
+  // - 実行は待たずに 202 Accepted を返す
   app.post('/side-queries', (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     try {
@@ -597,6 +708,8 @@ export function registerHostedSideQueryRoutes(
       return res.status(400).json({ code: 'invalid_side_query' });
     }
   });
+  // 【補足】状態取得・中断ルート。claim が一致しない場合は存在を隠すため 404 を返す。
+  // `as const` で配列要素を 'status' | 'cancel' のリテラル型として扱わせる。
   for (const operation of ['status', 'cancel'] as const)
     app.post(`/side-queries/:id/${operation}`, (req, res) => {
       res.setHeader('Cache-Control', 'no-store');

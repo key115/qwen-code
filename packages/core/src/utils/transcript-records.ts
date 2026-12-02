@@ -214,7 +214,7 @@ function isObjectRecord(value: unknown): value is Record<string, unknown> {
 // 【補足】表示テキストの末尾に自動付与された添付ファイル参照トークン（`@attachment:///<id>`）を取り除く。
 // systemPayload.attachmentReferences から期待されるトークン列を組み立て、表示テキストがそれと完全一致なら空文字、
 // 末尾が「空行 + トークン列」ならその部分を除いたテキストを返す。一致しなければ変更しない。
-// 呼び出し元: packages/acp-bridge/src/transcript-replay.ts。
+// 呼び出し元: packages/acp-bridge/src/transcript-replay.ts、packages/core/src/services/session-transcript-reader.ts。
 export function stripGeneratedAttachmentTokens(
   displayText: string,
   systemPayload: unknown,
@@ -247,7 +247,7 @@ export function wrapUserPromptSubmitContext(context: string): string {
 }
 
 // 【補足】テキスト全体がちょうど 1 つのタグ付きコンテキストブロックかを判定する。
-// 本文中にタグが入れ子/重複している場合は偽装の可能性があるため false にする。
+// 本文中にさらに開始/終了タグが含まれる場合は false にする（【推測】ユーザー入力によるタグの偽装を避けるため）。
 export function isUserPromptSubmitContextPartText(text: string): boolean {
   const trimmed = text.trim();
   const prefix = `${USER_PROMPT_SUBMIT_CONTEXT_OPEN}\n`;
@@ -549,8 +549,9 @@ export function isInternalCodeModeToolResult(record: {
 
 // 【補足】ファイルから読んだ 1 レコード（unknown）を検証し、TranscriptRecordInput に正規化する。
 // 致命的な問題（オブジェクトでない、uuid/parentUuid/sessionId が不正、type が未知）なら record を返さずスキップ。
-// 軽微な問題（不正な timestamp、未知の subtype、message の形の不正）は診断情報を付けた上で、
-// 該当フィールドを undefined にしてレコード自体は残す（できるだけ履歴を復元するため）。
+// 軽微な問題は診断情報を付けた上でレコード自体は残す（できるだけ履歴を復元するため）:
+// 不正な timestamp と文字列でない subtype は undefined にし、未知の subtype（文字列）はそのまま残す。
+// message がオブジェクトでなければ undefined、parts が配列でなければ parts を除いた message（role のみ）にする。
 export function validateTranscriptRecord(
   value: unknown,
   recordIndex?: number,
@@ -801,7 +802,7 @@ export function aggregateTranscriptRecordFragments<
 //   4. 会話レコードを uuid ごとに断片としてまとめる（親 uuid が食い違えば診断）
 //   5. leaf から親チェーンを辿り、欠落（history_gap）や循環（parent_cycle）を診断として記録
 //   6. チェーン上の各 uuid の断片を aggregateTranscriptRecordFragments() で 1 レコードに統合して返す
-// 呼び出し元: packages/core/src/services/sessionService.ts、services/chatRecordingService.ts。
+// 主な呼び出し元: packages/core/src/services/sessionService.ts、services/chatRecordingService.ts、utils/message-group-deletion.ts。
 export function prepareTranscriptRecords(
   values: readonly unknown[],
   options: PrepareTranscriptRecordsOptions = {},
@@ -920,7 +921,8 @@ export function prepareTranscriptRecords(
 }
 
 // 【補足】UI テレメトリイベントが、リクエスト/ツール/フックのライフサイクルイベントかを判定する。
-// 呼び出し元: packages/core/src/services/usageHistoryService.ts、services/sessionService.ts（集計対象の選別に使う）。
+// 主な呼び出し元: packages/core/src/services/usageHistoryService.ts、services/sessionService.ts、
+// packages/cli/src/ui/utils/resumeHistoryUtils.ts など（ライフサイクル系イベントの選別に使う）。
 export function isLifecycleUiTelemetryEvent(uiEvent: unknown): boolean {
   if (
     typeof uiEvent !== 'object' ||

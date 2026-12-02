@@ -1,3 +1,13 @@
+// 【補足】このファイルの役割: Web Shell の「右パネル（Right panel）」本体。
+// チャット画面の右側にタブ形式で、ファイル変更レビュー、成果物（artifact）プレビュー、
+// 定期実行タスク（scheduled task）詳細、サブエージェント、サイドタスク、ターミナル、
+// Web プレビュー、トークン/コンテキスト使用量、トラジェクトリ（実行履歴）などを表示する。
+// - 主な呼び出し元: packages/web-shell/client/App.tsx（<ArtifactPanel> を docked/drawer の 2 箇所で描画）。
+// - ArtifactDetail は WorkspaceArtifactLibraryPage.tsx からも再利用される。
+// - タブの状態（tabs / activeTabId）は親（App.tsx）が管理し、このコンポーネントは表示と
+//   操作イベントのコールバック呼び出しに専念する「制御されたコンポーネント（controlled component）」。
+// - ワークスペースのファイル読み書きは useArtifactWorkspaceTarget() が返す actions 経由で
+//   デーモン（daemon）の REST API に委譲する。
 import { useDaemonTargetOptional } from '../../config/daemon-target';
 import { hasReloadSurvivableDaemonToken } from '../../config/daemon';
 import type {
@@ -172,14 +182,22 @@ import {
   ShellTaskDetail,
 } from '../messages/TasksStatusMessage';
 
+// 【補足】ファイルブラウザ系の動的 import（コード分割されたチャンクの読み込み）失敗を、
+// 描画中の通常エラーと区別するための専用エラー型。WorkspaceFilesPane の failure() で
+// instanceof 判定し、「ページ再読み込みが必要」かどうかを決める。
 class FilePaneImportError extends Error {}
 
+// 【補足】戻り値型 never は「必ず例外を投げて正常に戻らない」ことを表す（Java には無い型）。
+// .catch() に渡して、任意の import 失敗を FilePaneImportError に包み直す。
 function fileImportFailed(error: unknown): never {
   throw new FilePaneImportError(
     error instanceof Error ? error.message : String(error),
   );
 }
 
+// 【補足】重いコンポーネントは React.lazy() + 動的 import() で遅延読み込みし、初期バンドルを小さくする。
+// lazy() は default export を要求するため、名前付き export の WorkspaceFileBrowser は
+// { default: ... } に詰め替えている。
 const loadWorkspaceFileBrowser = () =>
   import('./WorkspaceFileBrowser')
     .then((module) => ({ default: module.WorkspaceFileBrowser }))
@@ -191,8 +209,11 @@ const WorkspacePdfRangePreview = lazy(
   () => import('./WorkspacePdfRangePreview'),
 );
 
+// 【補足】レビュー画面でファイル一覧とツリーを横並びにできる最小幅（px）。これ未満なら縦積みにする。
 const MAX_REVIEW_SIDE_BY_SIDE_WIDTH = 700;
+// 【補足】この大きさ（4 MiB）以上の PDF は全体を読み込まず、範囲読み込み（range）プレビューを使う。
 const MIN_PDF_RANGE_PREVIEW_BYTES = 4 * 1024 * 1024;
+// 【補足】定期実行タスク編集フォームで選べる頻度と「n 分ごと」の選択肢。
 const FREQUENCIES: Frequency[] = [
   'daily',
   'weekdays',
@@ -202,6 +223,9 @@ const FREQUENCIES: Frequency[] = [
   'custom',
 ];
 const MINUTE_INTERVALS = [1, 2, 3, 4, 5, 6, 10, 12, 15, 20, 30];
+// 【補足】サイドタスク関連のコールバックが親から渡されなかったときの既定実装。
+// 毎レンダーで新しい関数を作らないようモジュールスコープに置き、参照を安定させている。
+// rejectMissingSideTaskCreate はセッション作成を要求された時点で Promise を reject する。
 const ignoreSideTaskCreated = (_tabId: string, _sessionId: string) => undefined;
 const ignoreSideTaskTitleChange = (
   _tabId: string,
@@ -211,12 +235,25 @@ const ignoreSideTaskTitleChange = (
 const rejectMissingSideTaskCreate = () =>
   Promise.reject(new Error('Side-task session creation is unavailable'));
 
+// 【補足】画像タブのバイト列の出所。現状は添付ファイル（attachment）のみで、
+// リロード後に attachmentId から画像を再取得するために使う。
 export type ImageTabSource = {
   kind: 'attachment';
   attachmentId: string;
   sessionId?: string;
 };
 
+// 【補足】右パネルの 1 タブを表す型。`kind` を判別子とする判別可能ユニオン型
+// （discriminated union）で、Java の sealed interface + record 群に近い。
+// `tab.kind === 'file'` のように比較すると、TypeScript がその分岐内で型を自動的に絞り込む。
+// 主な kind:
+// - files: ワークスペースのファイルブラウザ / review: 直前ターンのファイル変更レビュー
+// - file: 単一ファイルのプレビュー / artifact: セッション成果物のプレビュー
+// - scheduled_task: 定期実行タスク詳細 / subagent: サブエージェントの実行内容
+// - pending: 中身の読み込み待ち（targetKind に最終的な種類を保持）
+// - side_task / session: 別セッションの表示 / terminal・web_preview: 常駐系タブ
+// - trajectory / token_usage / context_usage / artifacts / change_overview / workflow / turn_calls
+// タブ配列は親（App.tsx）が保持・永続化する。Blob や関数など直列化できない値は復元時に失われる。
 export type ArtifactPanelTab =
   | {
       id: string;
@@ -271,6 +308,10 @@ export type ArtifactPanelTab =
       /**
        * Set for attachment-backed previews so the tab can re-fetch its bytes
        * after a reload instead of persisting the Blob.
+       *
+       * 日本語
+       * 添付ファイル由来のプレビューで設定される。Blob 自体を永続化する代わりに、
+       * リロード後にこの ID からバイト列を取り直せるようにする。
        */
       attachmentId?: string;
       loadError?: string;
@@ -303,6 +344,10 @@ export type ArtifactPanelTab =
       /**
        * Where the image bytes come from, so the tab can be rehydrated after a
        * reload without persisting the data URL itself.
+       *
+       * 日本語
+       * 画像バイト列の取得元。data URL そのものを永続化せずに、リロード後に
+       * タブを再構築（rehydrate）できるようにするための情報。
        */
       source?: ImageTabSource;
       loadError?: string;
@@ -366,7 +411,7 @@ export type ArtifactPanelTab =
       initialPrompt?: string;
     }
   | {
-      /** Another session, shown read-only: where a `/send` message runs. */
+      /** Another session, shown read-only: where a `/send` message runs. （別セッションを読み取り専用で表示するタブ。`/send` で送ったメッセージが実行される先） */
       id: string;
       kind: 'session';
       title: string;
@@ -389,6 +434,11 @@ export type ArtifactPanelTab =
        * Fetches transcript pages for `sessionId`. Not serialisable, so a
        * restored tab carries none until the host rewires it — the panel shows
        * its loading state until then.
+       *
+       * 日本語
+       * `sessionId` のトランスクリプト（会話履歴）ページを取得する関数。直列化できないため、
+       * 復元されたタブはホスト（App.tsx）が再設定するまでこれを持たず、その間パネルは
+       * 読み込み中表示になる。
        */
       loadPage?: TrajectoryPageLoader;
       historyGapRevision?: number;
@@ -435,12 +485,14 @@ export type ArtifactPanelTab =
       title: string;
       sessionId?: string;
       promptLabel?: string;
-      /** Id of the turn's leading user message, whose calls this tab lists. */
+      /** Id of the turn's leading user message, whose calls this tab lists. （このタブが一覧表示するツール呼び出しを含むターンの、先頭ユーザーメッセージの ID） */
       turnId: string;
       recordId?: string;
       promptId?: string;
     };
 
+// 【補足】Extract<Union, 条件> はユニオン型から条件に合う型だけを取り出すユーティリティ型。
+// ここでは特定ワークスペース（workspaceCwd/workspaceId）に紐づくタブだけを抜き出している。
 type WorkspaceScopedArtifactPanelTab = Extract<
   ArtifactPanelTab,
   {
@@ -448,6 +500,8 @@ type WorkspaceScopedArtifactPanelTab = Extract<
   }
 >;
 
+// 【補足】戻り値型 `tab is X` は型ガード（type guard）。true を返した分岐では
+// 呼び出し側で tab が X 型に絞り込まれる（Java の instanceof パターンマッチに近い）。
 function isWorkspaceScopedTab(
   tab: ArtifactPanelTab,
 ): tab is WorkspaceScopedArtifactPanelTab {
@@ -460,18 +514,24 @@ function isWorkspaceScopedTab(
   );
 }
 
+// 【補足】読み込み待ち（pending）タブを、最終的に表示される種類（targetKind）として扱うための関数。
+// タブアイコンの選択や「review タブが既にあるか」の判定で、pending 中でも正しい種類を返す。
 function getArtifactPanelTabKind(
   tab: ArtifactPanelTab,
 ): Exclude<ArtifactPanelTab['kind'], 'pending'> {
   return tab.kind === 'pending' ? tab.targetKind : tab.kind;
 }
 
+// 【補足】data URL（例: data:image/svg+xml;...）の MIME サブタイプからダウンロード用ファイル名を作る。
+// "svg+xml" のような場合は "+" より前（svg）を拡張子にし、判別できなければ png とする。
 function imageDownloadName(src: string): string {
   const match = src.match(/^data:image\/([a-z0-9+.+-]+)/i);
   const ext = (match?.[1] ?? 'png').split('+')[0].toLowerCase();
   return `image.${ext}`;
 }
 
+// 【補足】サイドタスク（親セッションから派生した別セッション）一覧の 1 項目。
+// archivable が true のものだけアーカイブ操作を有効にする。
 export interface SideTaskListItem {
   sessionId: string;
   title: string;
@@ -480,12 +540,17 @@ export interface SideTaskListItem {
   archivable?: boolean;
 }
 
+// 【補足】`items` プロップ未指定時に右パネルの「追加」メニュー/空状態で出す項目の既定値。
+// 埋め込み先（customization）で files / webPreview / trajectory などを追加できる。
 const DEFAULT_RIGHT_PANEL_ITEMS: readonly WebShellRightPanelItem[] = [
   'review',
   'sideTask',
   'changeOverview',
 ];
 
+// 【補足】ArtifactPanel のプロップ（props）。React のプロップは Java のコンストラクタ引数のような
+// 外部入力で、`?` 付きは省略可能。大半は App.tsx が持つ状態と、それを更新するコールバック
+// （onXxx）である。タブ集合・選択状態・定期実行タスクのライブ状態などは親が真の値を持つ。
 interface ArtifactPanelProps {
   contextUsageControls?: Readonly<Record<string, ContextUsageControls>>;
   artifacts: readonly DaemonSessionArtifact[];
@@ -493,9 +558,14 @@ interface ArtifactPanelProps {
    * The session's own artifacts, matching the header count badge. The list tab
    * renders these rather than the panel-wide merged collection (which also
    * carries pane/open-time extras used for preview-tab icon lookup).
+   *
+   * 日本語
+   * このセッション自身の成果物一覧（ヘッダーの件数バッジと一致する）。成果物一覧タブは、
+   * パネル全体でマージされたコレクション（プレビュータブのアイコン検索用に、ペインや
+   * タブを開いた時点の追加分も含む）ではなく、こちらを表示する。
    */
   sessionArtifacts?: readonly DaemonSessionArtifact[];
-  /** Open an artifact preview tab from the artifacts list tab. */
+  /** Open an artifact preview tab from the artifacts list tab. （成果物一覧タブから成果物プレビュータブを開く） */
   onOpenArtifact?: (artifactId: string) => void;
   tabs: readonly ArtifactPanelTab[];
   activeTabId: string | null;
@@ -519,7 +589,7 @@ interface ArtifactPanelProps {
     workspaceCwd?: string,
     workspaceId?: string,
   ) => void;
-  /** Open a context-panel memory file in a read-only preview. */
+  /** Open a context-panel memory file in a read-only preview. （コンテキストパネルのメモリファイルを読み取り専用プレビューで開く） */
   onOpenMemoryFile?: (
     file: DaemonContextMemoryDetail,
     workspaceCwd: string,
@@ -530,18 +600,28 @@ interface ArtifactPanelProps {
    * Offer the delivery-unit change overview tab. Gated on an active workspace
    * (a cwd to scope it to), not on git-ness: a non-git workspace still opens
    * the tab, which reports that it is not a git repository.
+   *
+   * 日本語
+   * 配信単位（delivery-unit）の変更概要タブを提供するかどうか。git リポジトリかどうかではなく、
+   * アクティブなワークスペース（範囲を絞る cwd）があるかで判定する。git でないワークスペースでも
+   * タブは開き、タブ内で「git リポジトリではない」と表示する。
    */
   changeOverviewAvailable?: boolean;
   onOpenChangeOverview?: () => void;
-  /** Open an interactive terminal tab in this panel (shown as an empty-state action). */
+  /** Open an interactive terminal tab in this panel (shown as an empty-state action). （このパネルに対話型ターミナルタブを開く。空状態のアクションとして表示） */
   onOpenTerminal?: () => void;
-  /** Open this session's trajectory tab (shown as an empty-state action). */
+  /** Open this session's trajectory tab (shown as an empty-state action). （このセッションのトラジェクトリ（実行履歴）タブを開く。空状態のアクションとして表示） */
   onOpenTrajectory?: () => void;
   /**
    * Id of the tab `onOpenTrajectory` opens. Tabs can belong to other sessions
    * — split view opens one per pane, and a restored tab keeps the session it
    * was opened for — so the entry has to look for this session's tab rather
    * than for any trajectory tab at all.
+   *
+   * 日本語
+   * `onOpenTrajectory` が開くタブの ID。タブは他セッションのものでもあり得る（分割表示では
+   * ペインごとに 1 つ開き、復元タブは開いた時のセッションを保持する）ため、メニュー項目は
+   * 「何らかのトラジェクトリタブ」ではなく「このセッションのタブ」があるかで判定する必要がある。
    */
   trajectoryTabId?: string;
   onOpenFiles?: () => void;
@@ -553,7 +633,7 @@ interface ArtifactPanelProps {
   sideTasks?: readonly SideTaskListItem[];
   archivedSideTasks?: readonly SideTaskListItem[];
   sideTasksLoading?: boolean;
-  /** Disables New side task controls while daemon load admission is paused. */
+  /** Disables New side task controls while daemon load admission is paused. （デーモンが負荷のため受け付けを一時停止している間、「新しいサイドタスク」操作を無効化する） */
   overloadPaused?: boolean;
   onCreateSideTask?: () => void;
   onOpenSideTask?: (sideTask: SideTaskListItem) => void;
@@ -587,10 +667,10 @@ interface ArtifactPanelProps {
     workspaceCwd?: string,
   ) => void;
   agentTasks?: readonly EnvironmentAgentTask[];
-  /** The background task shown in the active tab, when it can be explained. */
+  /** The background task shown in the active tab, when it can be explained. （アクティブタブに表示中のバックグラウンドタスク。説明（explain）可能な場合のみ設定） */
   explainTask?: DaemonSessionTaskWithWorkflowStatus | null;
   onExplainTask?: (task: DaemonSessionTaskWithWorkflowStatus) => void;
-  /** A pending/settled task explanation to mirror in place (taskId-matched). */
+  /** A pending/settled task explanation to mirror in place (taskId-matched). （生成中/完了済みのタスク説明。taskId が一致するときにパネル内へそのまま表示する） */
   taskExplanation?: {
     messageId: string;
     taskId: string;
@@ -610,7 +690,7 @@ interface ArtifactPanelProps {
     todos: readonly TodoItem[];
     tools: readonly ACPToolCall[];
     tasks: readonly DaemonSessionTaskStatus[];
-    /** Shared per-render projection; also feeds the cockpit and its graph. */
+    /** Shared per-render projection; also feeds the cockpit and its graph. （レンダーごとに共有される射影（projection）。コックピット表示とそのグラフにも使われる） */
     projection?: SessionWorkflowProjection;
     artifacts: readonly DaemonSessionArtifact[];
     selectedTodoId?: string;
@@ -625,10 +705,10 @@ interface ArtifactPanelProps {
     string,
     DaemonSessionScheduledTaskStatus
   >;
-  /** Owner of the live snapshot; other sessions must not borrow it. */
+  /** Owner of the live snapshot; other sessions must not borrow it. （ライブスナップショットの所有セッション。他セッションのタスク表示に流用してはならない） */
   liveSessionScheduledTasksOwnerSessionId?: string;
   liveDurableScheduledTasks?: readonly SessionDurableScheduledTask[];
-  /** Workspace covered by `hasLiveDurableScheduledSnapshot` (`null` = primary). */
+  /** Workspace covered by `hasLiveDurableScheduledSnapshot` (`null` = primary). （`hasLiveDurableScheduledSnapshot` が対象とするワークスペース。`null` はプライマリ） */
   liveDurableScheduledTasksWorkspaceId?: string | null;
   confirmedDeletedDurableTaskKeys?: ReadonlySet<string>;
   confirmedCancelledSessionTaskIds?: ReadonlySet<string>;
@@ -656,6 +736,11 @@ interface ArtifactPanelProps {
   onToggleFullscreen?: () => void;
 }
 
+// 【補足】'files' タブの中身。ワークスペースのファイルブラウザ（WorkspaceFileBrowser）を遅延読み込みし、
+// 選択ファイルのプレビューに WorkspaceFilePreview（ソース表示は PierreFilePreview）を使う。
+// タブが記憶する workspaceId と現在解決されたワークスペースが一致しないときは actions を渡さず
+// 「ワークスペースが見つからない」表示にする（別ワークスペースへの誤アクセス防止）。
+// 引数型の `& Pick<ArtifactPanelProps, ...>` は、親プロップ型から一部のキーだけを借りる交差型。
 function WorkspaceFilesPane({
   tab,
   workspaceCwd,
@@ -689,6 +774,12 @@ function WorkspaceFilesPane({
   const failure = (error: Error, reset: () => void) => {
     // Browsers cache rejected module imports too; only a page reload clears
     // that cache. Renderer errors can remount locally without losing the tree.
+    //
+    // 日本語
+    // ブラウザは失敗したモジュール import の結果もキャッシュし、そのキャッシュはページの
+    // 再読み込みでしか消えない。一方、描画エラーならツリーを失わずにその場で再マウントできる。
+    // 【補足】canReload(): デーモン接続トークンがリロード後も残る（保存されている）場合に限り
+    // リロードを許す。残らない場合にリロードすると認証が切れるため、代わりにタブを閉じる案内を出す。
     const reload = error instanceof FilePaneImportError;
     const canReload = () =>
       Boolean(
@@ -767,6 +858,13 @@ function WorkspaceFilesPane({
   );
 }
 
+// 【補足】右パネルのメインコンポーネント。処理の流れ:
+// 1. activeTabId からアクティブタブを決定（見つからなければ先頭タブ）。
+// 2. 「＋（追加）」メニューに出す項目を、items 設定・利用可否・既存タブの有無から計算。
+// 3. アクティブタブがワークスペース依存なら、そのワークスペースの actions を解決する。
+// 4. 描画: ヘッダー（タブ列・操作ボタン）→ 本体。terminal / web_preview / files タブは
+//    状態（シェル接続や iframe）を保つため常にマウントし、hidden 属性や CSS クラスで表示を切り替える。その他のタブは
+//    アクティブなものだけを kind ごとに条件分岐で描画する。
 export function ArtifactPanel({
   contextUsageControls,
   artifacts,
@@ -854,7 +952,12 @@ export function ArtifactPanel({
     workspaceCwd,
   );
   const [sideTaskMenuOpen, setSideTaskMenuOpen] = useState(false);
+  // 【補足】添付ファイル（HTML/Markdown）を「ソース表示」と「レンダリング表示」で切り替える際、
+  // レンダリング表示中のタブ ID を保持する。タブが変わると自動的にソース表示へ戻る。
   const [previewAttachmentId, setPreviewAttachmentId] = useState<string>();
+  // 【補足】サイドタスクのドロップダウンはマウスホバーで開閉する。マウスがトリガーから
+  // メニュー本体へ移動する間に閉じないよう、閉じる処理を 120ms 遅延させるタイマーを持つ。
+  // useRef は再レンダーをまたいで値を保持する入れ物（変更しても再描画は起きない）。
   const sideTaskMenuCloseTimerRef = useRef<ReturnType<
     typeof setTimeout
   > | null>(null);
@@ -874,9 +977,12 @@ export function ArtifactPanel({
       sideTaskMenuCloseTimerRef.current = null;
     }, 120);
   }, []);
+  // 【補足】メニューが開いたら親へ通知（親側でサイドタスク一覧の再取得などに使う）。
   useEffect(() => {
     if (sideTaskMenuOpen) onSideTaskMenuOpen?.();
   }, [onSideTaskMenuOpen, sideTaskMenuOpen]);
+  // 【補足】useEffect の戻り値はクリーンアップ関数。依存配列 [] なのでアンマウント時に 1 度だけ実行され、
+  // 未発火のタイマーを破棄して、アンマウント後の setState を防ぐ。
   useEffect(
     () => () => {
       if (sideTaskMenuCloseTimerRef.current) {
@@ -886,6 +992,8 @@ export function ArtifactPanel({
     [],
   );
   const activeTab = tabs.find((tab) => tab.id === activeTabId) ?? tabs[0];
+  // 【補足】定期実行タスクのライブ状態（liveSessionScheduledTasks 等）は特定セッションのもの。
+  // アクティブタブのタスクが別セッション由来なら、そのライブ状態を使ってはいけないため false になる。
   const liveSnapshotBelongsToActiveTask =
     activeTab?.kind !== 'scheduled_task' ||
     !activeTab.sourceSessionId ||
@@ -898,6 +1006,8 @@ export function ArtifactPanel({
       normalizeArtifactMimeType(
         activeTab.previewMimeType || activeTab.previewData?.type,
       ) === 'text/html');
+  // 【補足】プレビュー専用（previewOnly）の HTML/Markdown 添付で、テキストとして読める場合に限り
+  // 「ソース/プレビュー切替」ボタンを出す。sourceHtmlPreview（ソース表示固定の HTML）は対象外。
   const canPreviewAttachment =
     activeTab?.kind === 'file' &&
     activeTab.previewOnly === true &&
@@ -912,6 +1022,8 @@ export function ArtifactPanel({
         ),
       ));
   const attachmentPreview = previewAttachmentId === activeTab?.id;
+  // 【補足】以下の show*MenuItem は「＋」メニュー（および空状態）に各項目を出すかどうか。
+  // 基本条件は「items 設定に含まれる」「対応するコールバックがある」「同種のタブがまだ無い」。
   const showReviewMenuItem =
     items.includes('review') &&
     !tabs.some((tab) => getArtifactPanelTabKind(tab) === 'review');
@@ -952,6 +1064,11 @@ export function ArtifactPanel({
       showWebPreviewMenuItem ||
       showTrajectoryMenuItem ||
       showChangeOverviewMenuItem);
+  // 【補足】アクティブタブがワークスペース依存の場合、そのタブが記録した cwd/ID から
+  // ワークスペース操作（actions）を解決する。解決した workspaceId がタブの記録と一致する場合のみ
+  // actions を採用する。例外として、workspaceId を持たない定期実行タスクタブはプライマリ
+  // ワークスペースに属するとみなす。一致しなければ undefined となり、本体で
+  // 「ワークスペースが見つからない」表示になる（別ワークスペースへ読み書きしないための安全策）。
   const activeWorkspaceIdentity =
     activeTab && isWorkspaceScopedTab(activeTab)
       ? {
@@ -975,6 +1092,15 @@ export function ArtifactPanel({
       ? artifacts.find((item) => item.id === activeTab.artifactId)
       : undefined;
 
+  // （下の JSX コメント "Another session's tab is named by its title alone." の訳）
+  // 別セッション（session）タブはアイコンを出さず、タイトルだけで名前を表示する。
+  // 【補足】本体の描画は三項演算子の連鎖で、優先順位は次のとおり:
+  // 1. 復元中でタブ無し → スケルトン表示 / 2. terminal・web_preview・files → 上で常駐描画済みなので null
+  // 3. タブ無し → 空状態のアクション一覧 / 4. pending → 読み込み中 or エラー
+  // 5. workflow / 6. ワークスペース依存タブで actions が解決できない → 「見つからない」警告
+  //    （ただし差分を持つ review、previewOnly の file、Web プレビューのスナップショット、
+  //     非永続の定期実行タスクは actions 無しでも表示できるので除外）
+  // 7. 以降 kind ごとの詳細コンポーネント。最後の else は scheduled_task。
   return (
     <aside
       className={`${styles.panel} ${variant === 'drawer' ? styles.panelDrawer : ''} ${fullscreen ? styles.panelFullscreen : ''}`}
@@ -2070,6 +2196,7 @@ export function ArtifactPanel({
   );
 }
 
+// 【補足】以下はタブ/ボタン用のインライン SVG アイコン（lucide-react に無い独自形状のもの）。
 function TabSubagentIcon() {
   return (
     <svg
@@ -2170,6 +2297,8 @@ function TabScheduledTaskIcon() {
   );
 }
 
+// 【補足】'artifact' タブの中身。成果物 ID で一覧から実体を探し、見つかれば ArtifactDetail に委譲する。
+// 見つからない場合は、一覧の読み込み中 → エラー → 「見つからない」の順に表示を切り替える。
 function ArtifactDetailTab({
   artifacts,
   artifactId,
@@ -2207,6 +2336,13 @@ function ArtifactDetailTab({
   return <div className={styles.empty}>Artifact not found.</div>;
 }
 
+// 【補足】デーモンから取得した永続（durable）定期実行タスク candidate が、このタブが指すタスクと
+// 同一スコープかを判定する。
+// - ID が一致し、candidate にワークスペース ID があるならそれも一致すること。
+// - unboundCreation（セッションに紐づけずに作成されたタスク）は、所有セッションが後から
+//   変わり得るため、セッションは問わない。
+// - それ以外は「所有セッションなし（null/undefined）」か「元セッションと一致」のときのみ一致。
+// `== null` は null と undefined の両方に一致する（Java には無い緩い比較の慣用句）。
 function matchesScheduledTaskScope(
   candidate: DaemonScheduledTask,
   id: string,
@@ -2225,6 +2361,9 @@ function matchesScheduledTaskScope(
   return candidate.sessionId == null || candidate.sessionId === sourceSessionId;
 }
 
+// 【補足】タスク一覧から、このタブに対応する永続タスクを 1 件選ぶ。
+// - unboundCreation の場合: 一致が 1 件ならそれを、複数なら所有セッション無しのものを優先。
+// - 通常: まず「元セッションが所有するもの」を探し、無ければスコープ一致の最初のものを返す。
 function findScopedDurableTask(
   tasks: readonly DaemonScheduledTask[],
   id: string,
@@ -2253,6 +2392,9 @@ function findScopedDurableTask(
   );
 }
 
+// 【補足】デーモン API のエラーが「タスクが見つからない」かを判定する。HTTP 404 / エラーコード
+// task_not_found のほか、構造化されていない Error のメッセージ文字列でも判定する。
+// runWithCurrentTaskOwner() で「所有者が変わった可能性があるので再試行する」判断に使う。
 function isTaskNotFoundError(err: unknown): boolean {
   if (err && typeof err === 'object') {
     const candidate = err as { status?: unknown; code?: unknown };
@@ -2267,6 +2409,14 @@ function isTaskNotFoundError(err: unknown): boolean {
   );
 }
 
+// 【補足】'scheduled_task' タブの中身。定期実行タスクには 2 種類ある:
+// - 永続（durable）タスク: デーモンのワークスペースに保存され、一覧取得・編集・有効/無効・削除ができる。
+// - セッションスコープ（!durable）タスク: そのセッション実行中だけ存在し、ここでは「停止」のみ可能。
+// タブ自体は作成時点のスナップショット（task）を持ち、それをライブ状態
+// （liveSessionTask / liveDurableTask）やデーモンから読み直した loadedTask で上書きして表示する。
+// 非同期処理の競合対策として「リクエスト番号（requestRef / loadRequestRef）」パターンを使う:
+// 要求ごとに番号を増やし、応答到着時に「番号とスコープ（actions・taskId 等）が最新のままか」を
+// isCurrentRequest / isCurrentLoad で確認し、古い応答による状態上書きを防ぐ。
 function ScheduledTaskDetail({
   task,
   sourceSessionId,
@@ -2327,6 +2477,8 @@ function ScheduledTaskDetail({
   const [durableDeletionConfirmed, setDurableDeletionConfirmed] =
     useState(false);
   const detailRef = useRef<HTMLDivElement>(null);
+  // 【補足】*Ref.current = 最新値 の形は「非同期コールバック内から最新の props/state を読む」ための定石。
+  // useCallback の依存配列に入れずに済むので、関数の再生成や effect の再実行を避けられる。
   const showFormRef = useRef(showForm);
   showFormRef.current = showForm;
   const liveDurableSnapshotRef = useRef({
@@ -2337,6 +2489,9 @@ function ScheduledTaskDetail({
     hasLiveDurableScheduledSnapshot,
     liveDurableTask,
   };
+  // 【補足】requestRef: 編集・有効切替・削除など変更系リクエストの通し番号。
+  // loadRequestRef: 一覧読み込みの通し番号（変更系の開始時にも加算し、古い読み込み結果を無効化する）。
+  // pendingLoadRequestsRef: 実行中の読み込み番号の集合。空になったときだけ loading を false にする。
   const requestRef = useRef(0);
   const loadRequestRef = useRef(0);
   const pendingLoadRequestsRef = useRef(new Set<number>());
@@ -2390,6 +2545,7 @@ function ScheduledTaskDetail({
     },
     [],
   );
+  // 【補足】アンマウント時に番号を進め、実行中の要求の応答をすべて「古い」扱いにする。
   useEffect(
     () => () => {
       requestRef.current += 1;
@@ -2397,6 +2553,7 @@ function ScheduledTaskDetail({
     },
     [],
   );
+  // 【補足】対象タスク（スコープ）が切り替わったら、実行中表示やエラーをリセットする。
   useEffect(() => {
     pendingLoadRequestsRef.current.clear();
     setLoading(false);
@@ -2409,8 +2566,14 @@ function ScheduledTaskDetail({
     setDurableDeletionConfirmed(false);
   }, [task.id, task.workspaceId, sourceSessionId]);
 
+  // 【補足】タスク ID がまだ確定しておらずツール呼び出し ID で代用されている場合は false。
+  // その場合はデーモン上のタスクを特定できないので読み込み・編集を行わない。
   const hasKnownTaskId = task.id !== task.toolCallId;
   const isUnboundCreation = task.durable && task.unboundCreation === true;
+  // 【補足】永続タスクをデーモンから読み直して loadedTask とフォーム初期値を更新する。
+  // 永続でない・actions が無い・ID 未確定・元セッション不明のときはスナップショット値に戻すだけ。
+  // ライブスナップショットがあり、その中に該当タスクが無い（＝削除済み等）場合は match を null にする。
+  // 編集フォーム表示中（showFormRef）はユーザーの下書きを上書きしない。
   const loadTask = useCallback(async () => {
     const loadRequest = ++loadRequestRef.current;
     const taskId = task.id;
@@ -2500,6 +2663,11 @@ function ScheduledTaskDetail({
     void loadTask();
   }, [loadTask]);
 
+  // 【補足】親から届くライブ状態を反映する effect。優先順位:
+  // 1. 削除確定（confirmedDurableDeletion）→ 表示をクリアし、実行中の読み込みを無効化。
+  // 2. ライブの永続タスク（liveDurableTask）がある → それを loadedTask として採用。
+  // 3. ライブスナップショットはあるが該当なし → unbound 作成タスク、または所有セッションが
+  //    null のタスクなら直前の値を保持し、それ以外は null（現存しない）にする。
   useEffect(() => {
     if (confirmedDurableDeletion) {
       loadRequestRef.current += 1;
@@ -2516,6 +2684,7 @@ function ScheduledTaskDetail({
       setLoading(false);
       setLoadError(null);
       // External updates must not replace a draft the user is still editing.
+      // 外部からの更新で、ユーザーが編集中の下書きを置き換えてはならない。
       if (showFormRef.current) return;
       setName(liveDurableTask.name ?? '');
       setPrompt(liveDurableTask.prompt);
@@ -2527,6 +2696,12 @@ function ScheduledTaskDetail({
       // sourceSessionId; an unbound-created task (whether still null or adopted
       // into its own dedicated task session by keepalive) is legitimately
       // absent from it and keeps its workspace-list hydration.
+      //
+      // 日本語
+      // セッションで絞り込まれたスナップショットには sourceSessionId に紐づくタスクしか載らない。
+      // セッションに紐づけずに作成されたタスク（所有者が null のままのもの、または keepalive により
+      // 専用のタスクセッションへ引き取られたもの）がそこに無いのは正当であり、
+      // ワークスペース一覧から読み込んだ値（hydration）をそのまま保持する。
       setLoadedTask((previous) =>
         previous && (isUnboundCreation || previous.sessionId == null)
           ? previous
@@ -2545,6 +2720,9 @@ function ScheduledTaskDetail({
     if (stopConfirmed) detailRef.current?.focus();
   }, [stopConfirmed]);
 
+  // 【補足】以下は表示状態を決める派生値。セッションスコープのタスクは「実行中/一時停止/停止済み/
+  // スナップショットのみ」、永続タスクは「削除済み/履歴スナップショット（現存不明）/編集可能」を判定する。
+  // 表示値（detailTitle など）は loadedTask → liveSessionTask → タブのスナップショットの順で採用する。
   const isSessionScoped = !task.durable;
   const sessionCancellationConfirmed =
     isSessionScoped && (stopConfirmed || confirmedSessionCancellation);
@@ -2593,6 +2771,14 @@ function ScheduledTaskDetail({
     setBuilder(parseCronToBuilder(loadedTask.cron));
   }, [loadedTask]);
 
+  // 【補足】変更系 API（update/delete）を「現在の所有セッション（expectedOwner）」付きで実行する共通処理。
+  // デーモン側（packages/cli/src/serve/routes/scheduled-tasks.ts の findScheduledTaskIndex）は
+  // ID と期待所有者の両方で照合するため、所有者が古いと task_not_found で失敗する。
+  // unbound 作成タスクは作成後に keepalive で専用セッションへ引き取られ所有者が変わり得るので:
+  // 1. 所有者が null なら事前に一覧を取り直し、所有者が判明していればそれを使う。
+  // 2. それでも「見つからない」で失敗したら、もう一度一覧を取り直して新しい所有者で 1 回だけ再試行する。
+  // 途中でリクエストが古くなったら AbortError を投げて処理を打ち切る。
+  // `<T,>` は .tsx ファイルでジェネリクスを JSX タグと誤認させないための書き方。
   const runWithCurrentTaskOwner = useCallback(
     async <T,>(
       request: number,
@@ -2673,6 +2859,9 @@ function ScheduledTaskDetail({
     ],
   );
 
+  // 【補足】編集フォームの保存。cron 式とプロンプトを検証し、updateScheduledTask で更新する。
+  // 応答が最新リクエストのものであり、かつ同じスコープのタスクであることを確認してから状態に反映する
+  // （別ワークスペース/別所有者のタスクが返ってきた場合はエラー扱い）。
   const handleSave = useCallback(async () => {
     if (!loadedTask || !actions || !sourceSessionId) return;
     const cron = buildCron(builder);
@@ -2762,6 +2951,7 @@ function ScheduledTaskDetail({
     task.workspaceId,
   ]);
 
+  // 【補足】永続タスクの有効/無効を反転する。流れは handleSave と同じ。
   const handleToggle = useCallback(async () => {
     if (!loadedTask || !actions || !sourceSessionId) return;
     const request = ++requestRef.current;
@@ -2833,6 +3023,8 @@ function ScheduledTaskDetail({
     task.workspaceId,
   ]);
 
+  // 【補足】永続タスクを削除する。実際に使った所有者（deletedOwner）を親へ通知し、
+  // 親側のライブ一覧から同じタスクを除去できるようにする。
   const handleDelete = useCallback(async () => {
     if (!loadedTask || !actions || !sourceSessionId) return;
     const request = ++requestRef.current;
@@ -2895,6 +3087,8 @@ function ScheduledTaskDetail({
     task.workspaceId,
   ]);
 
+  // 【補足】セッションスコープのタスク（cron / wakeup）を停止する。実際の停止は親コールバック
+  // （onCancelSessionTask）が行い、false が返れば失敗メッセージを表示する。
   const handleCancelSessionTask = useCallback(async () => {
     if (!onCancelSessionTask || !liveSessionTask) return;
     setBusy(true);
@@ -2927,6 +3121,7 @@ function ScheduledTaskDetail({
     t,
   ]);
 
+  // 【補足】フォームのビルダー状態から cron 式を組み立て、人が読める説明文（例: 毎日 9:00）を作る。
   const previewCron = buildCron(builder);
   const previewLabel = previewCron ? describeCron(previewCron, t) : null;
 
@@ -3295,6 +3490,10 @@ function ScheduledTaskDetail({
   );
 }
 
+// 【補足】'review' タブの中身。直前ターンでエージェントが変更したファイルの一覧を表示し、
+// 行をクリックすると差分（DiffPreview）を展開する。フォルダアイコンでファイルツリーを横に表示でき、
+// 間の区切り線（separator）をドラッグして一覧の幅を変更できる。プレビュー/ダウンロードボタンは
+// 対応する拡張子（isRenderedFilePath / isDownloadableReviewFilePath）の場合のみ出す。
 function ReviewChanges({
   changes,
   selectedPath,
@@ -3329,6 +3528,11 @@ function ReviewChanges({
   useEffect(() => {
     // StrictMode replays setup -> cleanup -> setup without re-running useRef's
     // initializer, so restore the flag or every download looks cancelled.
+    //
+    // 日本語
+    // React の StrictMode（開発モード）は effect を setup → cleanup → setup と再実行するが、
+    // useRef の初期化子は再実行しない。ここでフラグを true に戻さないと、全ダウンロードが
+    // キャンセル扱いになってしまう。
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
@@ -3348,6 +3552,7 @@ function ReviewChanges({
     reviewListWidthRef.current = reviewListWidth;
   }, [reviewListWidth]);
 
+  // 【補足】ResizeObserver でコンテナ幅を監視し、狭いとき（700px 未満）は一覧とツリーを縦積みにする。
   useEffect(() => {
     const container = reviewContentRef.current;
     if (!container) return;
@@ -3362,6 +3567,12 @@ function ReviewChanges({
 
   useEffect(() => () => reviewResizeCleanupRef.current?.(), []);
 
+  // 【補足】区切り線のドラッグによる幅変更。手順:
+  // 1. pointerdown でポインターキャプチャを取り、body のカーソル/テキスト選択を一時変更。
+  // 2. pointermove では幅を 180px〜(コンテナ幅-180px) に制限し、requestAnimationFrame で
+  //    1 フレーム 1 回に間引いて state を更新（再レンダー過多を防ぐ）。
+  // 3. pointerup/pointercancel で確定し、リスナーと body スタイルを元に戻す。
+  // ドラッグ中にアンマウントされた場合は reviewResizeCleanupRef 経由で確定せずに後始末する。
   const handleReviewSplitResizeStart = useCallback(
     (event: ReactPointerEvent<HTMLDivElement>) => {
       const container = reviewContentRef.current;
@@ -3428,6 +3639,8 @@ function ReviewChanges({
   const toggleDiff = (path: string) => {
     setExpandedPath((current) => (current === path ? null : path));
   };
+  // 【補足】ダウンロード中のパスを Set で管理して二重実行を防ぐ。isCancelled としてアンマウント判定を渡し、
+  // アンマウント後はエラー通知しない。Set は不変更新（新しい Set を作る）にして React に変更を検知させる。
   const downloadFile = async (change: TurnOutputFileChange) => {
     if (!onDownloadFile || downloadingPaths.has(change.path)) return;
     setDownloadingPaths((current) => new Set(current).add(change.path));
@@ -3636,6 +3849,8 @@ function ReviewChanges({
   );
 }
 
+// 【補足】1 ファイル分の差分表示。構造化差分（fileDiff）があり全文置換でなければ DiffView を、
+// それ以外（全文の旧/新テキストのみ）は CodeMirror のマージビューで表示する。
 function DiffPreview({ change }: { change: TurnOutputFileChange }) {
   if (change.diffs.length === 0) {
     return <div className={styles.diffEmpty}>No diff available.</div>;
@@ -3658,6 +3873,9 @@ function DiffPreview({ change }: { change: TurnOutputFileChange }) {
   );
 }
 
+// 【補足】同じファイルに複数回の編集がある場合、最後の「全文内容（fullContent）」差分から後ろだけを
+// 表示する。全文差分が無ければすべて表示する。
+// 【推測】全文差分はそれ以前の変更を含んだ内容を持つため、それより前の差分は重複になるので捨てている。
 function getDisplayDiffs(
   diffs: readonly TurnOutputFileDiff[],
 ): readonly TurnOutputFileDiff[] {
@@ -3668,6 +3886,11 @@ function getDisplayDiffs(
   return diffs;
 }
 
+// 【補足】CodeMirror 6 による読み取り専用の差分表示。幅 720px 以上なら左右 2 ペイン（MergeView）、
+// 狭ければ 1 ペインの統合表示（unifiedMergeView）。@codemirror/merge は動的 import で遅延読み込みする。
+// React の管理外で DOM（EditorView）を生成するため、effect のクリーンアップで destroy() し、
+// cancelled フラグで import 完了前のアンマウントにも対応する。
+// diffConfig の scanLimit/timeout は巨大な差分で計算が長引かないための上限。
 function CodeMirrorDiff({
   oldText,
   newText,
@@ -3767,6 +3990,7 @@ function CodeMirrorDiff({
   );
 }
 
+// 【補足】レビュー用ファイルツリーのノード。file があれば葉（ファイル）、無ければフォルダ。
 interface FileTreeNode {
   name: string;
   path: string;
@@ -3774,6 +3998,8 @@ interface FileTreeNode {
   children: FileTreeNode[];
 }
 
+// 【補足】ツリーの 1 ノードを再帰的に描画する。フォルダはボタンで開閉でき、深さ（depth）に応じて
+// インデントと罫線位置（CSS カスタムプロパティ --tree-*-line-left）を計算する。
 function TreeNode({
   node,
   depth,
@@ -3869,6 +4095,8 @@ function TreeNode({
   );
 }
 
+// 【補足】パスを「ディレクトリ部分＋ファイル名」で表示し、幅が足りなければ先頭側を ".../" で省略する。
+// useLayoutEffect は描画（paint）前に同期実行されるため、省略前の長いパスが一瞬見えるのを防げる。
 function PathText({ path, title }: { path: string; title?: string }) {
   const ref = useRef<HTMLSpanElement | null>(null);
   const [display, setDisplay] = useState(() => splitReviewPath(path));
@@ -3901,8 +4129,12 @@ function splitReviewPath(path: string) {
       };
 }
 
+// 【補足】文字幅の計測に使い回す canvas（モジュール単位のシングルトン）。
 let measureCanvas: HTMLCanvasElement | null = null;
 
+// 【補足】コンテナ幅に収まるようパスを短縮する。例: a/b/c/d/file.ts が入らなければ
+// ".../c/d/" のようにファイル名に近いディレクトリから順に、入るだけ残す。
+// ファイル名すら入らなければファイル名のみを返す。
 function compactReviewPath(path: string, container: HTMLElement) {
   const full = splitReviewPath(path);
   const width = container.clientWidth;
@@ -3925,6 +4157,8 @@ function compactReviewPath(path: string, container: HTMLElement) {
   return { prefix, leaf };
 }
 
+// 【補足】要素の計算済みフォントを canvas 2D コンテキストに設定し、文字列の描画幅（px）を返す関数を作る。
+// `??=` は「左辺が null/undefined のときだけ代入」する演算子。canvas が使えない環境では 1 文字 8px で概算する。
 function createTextMeasurer(element: HTMLElement) {
   measureCanvas ??= document.createElement('canvas');
   const context = measureCanvas.getContext('2d');
@@ -4031,6 +4265,8 @@ function TreeChevronIcon() {
   );
 }
 
+// 【補足】変更ファイル一覧（フラットなパス群）から階層ツリーを組み立てる。パスはワークスペース相対に
+// 変換してから "/" で分割し、途中のフォルダノードを必要に応じて作成、末尾ノードに change を結び付ける。
 function buildFileTree(
   changes: readonly TurnOutputFileChange[],
   workspaceCwd?: string,
@@ -4057,6 +4293,7 @@ function buildFileTree(
   return root;
 }
 
+// 【補足】フォルダを先、ファイルを後にし、同種内は名前順に再帰的に並べ替える。
 function sortTree(node: FileTreeNode) {
   node.children.sort((left, right) => {
     if (Boolean(left.file) !== Boolean(right.file)) return left.file ? 1 : -1;
@@ -4070,6 +4307,8 @@ function fileName(value: string) {
   return parts.at(-1) ?? value;
 }
 
+// 【補足】ファイルアイコン位置に出す拡張子ラベル（例: TS, JSON）。未登録の拡張子は先頭 3 文字を大文字化し、
+// 拡張子が無ければ "FILE" とする。
 function fileExtensionLabel(value: string) {
   const name = fileName(value);
   const extension = name.includes('.')
@@ -4089,6 +4328,14 @@ function fileExtensionLabel(value: string) {
   return labels[extension] ?? extension.slice(0, 3).toUpperCase();
 }
 
+// 【補足】成果物（artifact）1 件の詳細表示。WorkspaceArtifactLibraryPage.tsx からも使われる（export）。
+// 成果物の種類に応じて表示を振り分ける（上から順に判定）:
+// 1. Web プレビューのスナップショット → SavedWebPreview
+// 2. コードレビュー成果物 → CodeReviewArtifactDetail（利用不可やワークスペース外ならエラー表示）
+// 3. ワークスペース上のファイル → ダウンロード専用形式、または Office/PDF で現存しないものは
+//    DownloadableWorkspaceArtifact、それ以外は WorkspaceFilePreview（HTML/Markdown/画像/ソース）
+// 4. 上記以外 → メタデータ（種類・保存先・状態・URL など）の一覧表示
+// URL は isSafeHref で安全なスキームか確認したうえでリンク化する（javascript: 等の防止）。
 export function ArtifactDetail({
   artifact,
   sourceSessionId,
@@ -4275,6 +4522,7 @@ function CodeReviewWorkspaceRequired() {
   );
 }
 
+// 【補足】成果物が HTML / Markdown かを、kind・拡張子・MIME タイプのいずれかで判定する。
 function isHtmlArtifact(artifact: DaemonSessionArtifact) {
   const path = artifact.workspacePath?.toLowerCase() ?? '';
   const mimeType = normalizeArtifactMimeType(artifact.mimeType);
@@ -4296,6 +4544,9 @@ function isMarkdownArtifact(artifact: DaemonSessionArtifact) {
   );
 }
 
+// 【補足】プレビューできないファイル用の「ダウンロードのみ」画面。状態が available/changed 以外
+// （削除済み等）ならボタンを無効化する。mountedRef でアンマウント後の setState を避ける。
+// `Pick<T, 'a' | 'b'>` は型 T から指定プロパティだけを抜き出した型。
 function DownloadableWorkspaceArtifact({
   artifact,
   workspaceActions,
@@ -4376,6 +4627,14 @@ function DownloadableWorkspaceArtifact({
   );
 }
 
+// 【補足】'source' タブの中身。セッションが参照した情報源（SessionSource）を表示する。
+// locator.type ごとの表示:
+// - url: タイトル・説明・URL と「元のページを開く」リンク
+// - attachment: セッションの添付ファイルを base64 で取得し Blob にしてプレビュー
+// - workspace_file: ワークスペース上のファイルを WorkspaceFilePreview でプレビュー
+// 安全のため、表示は `valid` が true のときだけ行う。条件は「タブの所有者（owner）が現在も有効」
+// 「接続中セッションがタブの元セッションと同じ」「デーモンが session_sources 機能を持つ」
+// 「ワークスペースが一致」など。セッション切替後に古いタブが別セッションのデータを読むのを防ぐ。
 function SourceDetail({
   tab,
 }: {
@@ -4415,6 +4674,8 @@ function SourceDetail({
     },
     [owner],
   );
+  // 【補足】PDF は範囲読み込みで stat/readFileBytes を何度も呼ぶため、各呼び出しの前後で
+  // 所有者がまだ有効かを確認するラッパーを被せる。無効になっていればエラーにして読み込みを止める。
   const previewWorkspaceActions = useMemo(() => {
     if (!workspaceActions || !isPdf || locator.type !== 'workspace_file')
       return workspaceActions;
@@ -4432,6 +4693,8 @@ function SourceDetail({
       ) => readWithOwner(() => workspaceActions.readFileBytes(...args)),
     };
   }, [workspaceActions, isPdf, locator.type, owner, t]);
+  // 【補足】添付ファイルの読み込み。attempt を依存配列に含めているので「再試行」ボタンで再実行される。
+  // atob() で base64 をバイナリ文字列に戻し、Uint8Array → Blob に変換する。
   useEffect(() => {
     let cancelled = false;
     setData(undefined);
@@ -4581,6 +4844,8 @@ function SourceDetail({
   );
 }
 
+// 【補足】Blob を object URL（blob:...）に変換して画像表示またはダウンロードリンクにする。
+// URL.createObjectURL は明示的に解放しないとメモリリークするため、クリーンアップで revokeObjectURL する。
 function SourceBlobPreview({
   data,
   title,
@@ -4621,6 +4886,11 @@ function SourceBlobPreview({
   ) : null;
 }
 
+// 【補足】ファイルプレビューの振り分け役（このファイル内の各プレビューの入口）。判定順:
+// 1. Word（docx）→ DocxPreview / 2. Excel → SpreadsheetPreview（壊れていればエラー＋ダウンロード）
+// 3. 既に Blob（previewData）がある → AttachmentBlobPreview / 4. PDF → WorkspacePdfPreview
+// 5. previewKind（未指定なら拡張子から推定）に応じて HTML / Markdown / 画像 / ソース（CodeMirror）
+// artifactVersion はファイル内容の版を表すキーで、変わると各プレビューが読み込み直す。
 function WorkspaceFilePreview({
   workspacePath,
   artifactVersion,
@@ -4798,6 +5068,8 @@ function WorkspaceFilePreview({
   );
 }
 
+// 【補足】メモリ上の Blob（添付ファイル等）のプレビュー。MIME タイプのパラメータ（; charset=...）を除いて正規化し、
+// PDF → PdfAttachmentPreview、テキストとして扱えない → 非対応表示、テキスト → TextAttachmentPreview に振り分ける。
 function AttachmentBlobPreview({
   workspacePath,
   workspaceActions,
@@ -4846,6 +5118,8 @@ function AttachmentBlobPreview({
   );
 }
 
+// 【補足】FileReader で Blob をテキストとして非同期に読み、読めたら previewOnly（ワークスペースから
+// 読み直さない）で WorkspaceFilePreview に渡す。アンマウント時に読み込み中なら abort() する。
 function TextAttachmentPreview({
   workspacePath,
   workspaceActions,
@@ -4893,6 +5167,14 @@ function TextAttachmentPreview({
   );
 }
 
+// 【補足】ワークスペース上の PDF のプレビュー。
+// 1. まず stat でサイズを確認。4 MiB 以上かつ上限（MAX_WORKSPACE_FILE_BLOB_BYTES）以下なら
+//    範囲読み込み版（WorkspacePdfRangePreview。PDF.js の PDFDataRangeTransport で必要な
+//    バイト範囲だけを読む）を使う。
+// 2. それ以外、またはユーザーが「全体を開く」を選んだ場合は全体を Blob として読み、
+//    ブラウザ内蔵の PDF ビューア（PdfAttachmentPreview）で表示する。
+// request オブジェクト（パス・actions・版・試行回数）を useMemo で作り、結果に紐づけて保持する。
+// 結果の request が現在の request と同一のときだけ表示に使うことで、古い読み込み結果を無視する。
 function WorkspacePdfPreview({
   workspacePath,
   artifactVersion,
@@ -5014,6 +5296,9 @@ function WorkspacePdfPreview({
   );
 }
 
+// 【補足】PDF Blob を object URL にして iframe で表示する（ブラウザ内蔵ビューア）。
+// MIME タイプが違う Blob は application/pdf で包み直す。navigator.pdfViewerEnabled が false の
+// ブラウザ（内蔵ビューア無効）では「プレビュー非対応」と表示し、ダウンロードのみ提供する。
 function PdfAttachmentPreview({
   data,
   mimeType,
@@ -5061,6 +5346,7 @@ function PdfAttachmentPreview({
   );
 }
 
+// 【補足】プレビューできない形式の表示（アイコン・MIME タイプ・サイズのみ）。
 function UnsupportedAttachmentPreview({
   name,
   mimeType,
@@ -5082,6 +5368,8 @@ function UnsupportedAttachmentPreview({
   );
 }
 
+// 【補足】ワークスペース上の画像を readWorkspaceFileAsBlob（チャンク分割でバイト列を取得）で読み、
+// object URL にして <img> 表示する。artifactVersion が変わると読み直し、古い URL は解放する。
 function ImageArtifactPreview({
   workspacePath,
   artifactVersion,
@@ -5156,6 +5444,14 @@ function ImageArtifactPreview({
   );
 }
 
+// 【補足】テキストファイルの内容を取得するカスタムフック（use で始まる関数は React のフック規約）。
+// 手順:
+// 1. previewContent があればまずそれを表示。previewOnly ならワークスペースから読まずに終了。
+// 2. stat でディレクトリでないこと・サイズ上限（maxPreviewBytes）以内であることを確認。
+// 3. readWorkspaceFile で先頭 256 KiB を読む。
+// 4. 切り詰められていた（truncated）場合は readWorkspaceFileAsBlob で全体を読み直し、
+//    ファイルのエンコーディングで TextDecoder によりデコードする。
+// cancelled フラグで、依存値が変わった後やアンマウント後に届いた結果を捨てる。
 function useWorkspaceFileContent({
   workspacePath,
   artifactVersion,
@@ -5244,6 +5540,8 @@ function useWorkspaceFileContent({
   return { content, error, sizeBytes };
 }
 
+// 【補足】HTML ファイルのプレビュー。内容を取得し、大きい文書なら LargeDocumentPreview 経由で
+// 「ソース表示を既定、必要なら全体をレンダリング」に切り替える。レンダリングは RenderedHtmlPreview。
 function HtmlArtifactPreview({
   workspacePath,
   artifactVersion,
@@ -5294,6 +5592,11 @@ function HtmlArtifactPreview({
   );
 }
 
+// 【補足】HTML を安全に描画する。loadArtifactPreviewDocument（artifactUtils.ts）が CSP 付きの
+// ラッパー文書を生成し、それを iframe の srcDoc に入れる。
+// セキュリティ: sandbox="allow-scripts" のみ許可（allow-same-origin が無いので、iframe 内のスクリプトは
+// 親ページの Cookie/DOM/ストレージにアクセスできない）。referrerPolicy="no-referrer" でリファラも送らない。
+// AbortController で、内容が変わった・アンマウントされた場合に進行中の生成結果を破棄する。
 function RenderedHtmlPreview({
   content,
   workspacePath,
@@ -5338,6 +5641,9 @@ function RenderedHtmlPreview({
   );
 }
 
+// 【補足】ソースコード表示。sourceRenderer（ファイルブラウザから渡される Pierre プレビュー）があれば
+// それで描画し、無ければ CodeMirror の読み取り専用エディタを host 要素に直接生成する。
+// sourceRenderer 使用時は 4 MiB を上限とし、超えるファイルは「大きすぎる」エラーにする。
 function FileArtifactPreview({
   workspacePath,
   artifactVersion,
@@ -5407,6 +5713,9 @@ function FileArtifactPreview({
   );
 }
 
+// 【補足】1 MiB を超える HTML/Markdown は、重いレンダリングを避けるため既定でソース表示にし、
+// ボタンで全体レンダリング（children()）と切り替えられるようにする。小さい文書はそのまま children() を描画。
+// children を「要素」ではなく「要素を返す関数（render prop）」で受け取るのは、必要になるまで生成しないため。
 function LargeDocumentPreview({
   content,
   sizeBytes,
@@ -5458,6 +5767,7 @@ function LargeDocumentPreview({
   );
 }
 
+// 【補足】Markdown ファイルのプレビュー。HtmlArtifactPreview と同じ流れで、描画は Markdown コンポーネント。
 function MarkdownArtifactPreview({
   workspacePath,
   artifactVersion,
@@ -5507,6 +5817,8 @@ function MarkdownArtifactPreview({
   );
 }
 
+// 【補足】ラベルと値の 1 行（グリッドの 2 セル）。値が空なら何も出さない。
+// metadataField は成果物メタデータの任意キーを文字列化して Field で表示する補助関数。
 function Field({ label, value }: { label: string; value?: string }) {
   if (!value) return null;
   return (

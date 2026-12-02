@@ -4,6 +4,11 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: board-tasks.ts（チームエージェント間で作業を分担するタスクボードの
+// 「タスク」レコード: 作成 → claim（担当を引き受け in_progress）→ complete の状態遷移と保存）の単体テスト。
+// タスクは ~/.qwen 配下のボードごとのディレクトリに 1 件 1 JSON ファイルで置かれ、複数プロセスが
+// 同時に操作し得るため、並行性（ID 衝突、同時 claim の排他）とファイルシステムの安全性を重点的に検証する。
+// 本体の利用元: packages/cli/src/commands/board.ts（packages/core/src/board.ts サブパス経由）。
 import * as fs from 'node:fs/promises';
 import * as os from 'node:os';
 import * as path from 'node:path';
@@ -17,6 +22,7 @@ import {
 } from './board-tasks.js';
 import { getCollectionDir } from './board-lock.js';
 
+// 【補足】Storage.getGlobalQwenDir をテスト用一時ディレクトリに差し替える部分モック（asks.test.ts と同じ手法）。
 vi.mock('../../config/storage.js', async (importOriginal) => {
   const original =
     await importOriginal<typeof import('../../config/storage.js')>();
@@ -53,6 +59,8 @@ describe('board tasks', () => {
     await fs.rm(tmpDir, { recursive: true, force: true });
   });
 
+  // 【補足】検証内容: 40 件を Promise.all で同時に作成しても ID が重複せず、すべて
+  // `t-` + UUID 形式であること。Set のサイズで一意性を確認している。
   it('creates collision-resistant ids concurrently', async () => {
     const tasks = await Promise.all(
       Array.from({ length: 40 }, (_, index) =>
@@ -67,6 +75,8 @@ describe('board tasks', () => {
     expect(tasks.every((task) => /^t-[0-9a-f-]{36}$/.test(task.id))).toBe(true);
   });
 
+  // 【補足】検証内容: 未 claim（pending）のタスクは完了できず、claim した担当者が complete すると
+  // status が completed になり、完了メモ (notes) が記録されること。
   it('requires ownership before completion', async () => {
     const task = await createBoardTask({
       board: 'demo',
@@ -87,6 +97,10 @@ describe('board tasks', () => {
     expect(completed.notes).toEqual(['done']);
   });
 
+  // 【補足】検証内容: 8 つの claim を同時に走らせたとき、成功は 1 件だけで残り 7 件は
+  // 「already claimed by」で拒否されること。Promise.allSettled は全 Promise の成否を待って
+  // { status: 'fulfilled' | 'rejected', ... } の配列で返す（1 件の失敗で全体が reject される Promise.all と異なる）。
+  // flatMap で成功分・失敗分をそれぞれ抽出している。
   it('gives a contended task to exactly one concurrent claimant', async () => {
     const task = await createBoardTask({
       board: 'demo',
@@ -124,6 +138,8 @@ describe('board tasks', () => {
     ]);
   });
 
+  // 【補足】検証内容: 一覧取得の分割読み込み（READ_BATCH_SIZE 単位）の境界で、取りこぼしや重複が無いこと。
+  // 1 バッチより多い 70 件を作り、件数と ID 集合が一致することを確認する。
   it('lists every record on a board larger than one read batch', async () => {
     // `listBoardTasks` reads in bounded batches so a large board cannot exhaust
     // the process fd budget; a batch loop that drops or double-counts a slice
@@ -152,6 +168,8 @@ describe('board tasks', () => {
     }
   });
 
+  // 【補足】検証内容: Sprint / sprint / SPRINT が同じボードとして扱われ、ディスク上のディレクトリ名は
+  // 小文字の 'sprint' 1 つだけになること。ファイルシステムによる大文字小文字の扱いの違いを吸収する。
   it('treats board names that differ only by case as one board', async () => {
     // APFS and NTFS fold case, ext4 does not, so the storage layer folds it
     // itself: the same board name has to mean the same board everywhere.
@@ -181,6 +199,9 @@ describe('board tasks', () => {
     await expect(fs.readdir(boardsRoot)).resolves.toEqual(['sprint']);
   });
 
+  // 【補足】検証内容: 壊れた JSON や空オブジェクトのファイルがあっても、一覧は正常なタスクを返すこと。
+  // 壊れたタスクを直接 claim しようとすると JSON エラーになり、元のファイル内容は上書きされずに残ること
+  // （他プロセスのデータを勝手に修復・破壊しない）。
   it('skips a malformed foreign record without hiding healthy work', async () => {
     await createBoardTask({
       board: 'demo',
@@ -215,6 +236,8 @@ describe('board tasks', () => {
     await expect(fs.readFile(malformedPath, 'utf8')).resolves.toBe('{broken');
   });
 
+  // 【補足】検証内容: 空文字の担当者名は「Invalid actor name」で拒否。ファイル名と中身の id が
+  // 食い違うレコードは一覧から除外され、claim は拒否され、ファイルは書き換えられないこと。
   it('rejects empty owners and records whose id does not match the filename', async () => {
     await expect(
       createBoardTask({
@@ -249,6 +272,8 @@ describe('board tasks', () => {
     await expect(fs.readFile(firstPath, 'utf8')).resolves.toContain(second.id);
   });
 
+  // 【補足】検証内容: ボードのディレクトリは 0700、タスクファイルは 0600（所有者のみアクセス可）で作られること。
+  // Windows には POSIX パーミッションが無いため早期 return でスキップする。
   it('creates private directories and files', async () => {
     const task = await createBoardTask({
       board: 'demo',
@@ -263,6 +288,8 @@ describe('board tasks', () => {
     ).toBe(0o600);
   });
 
+  // 【補足】検証内容: パストラバーサル (`../escape`)、Windows の予約デバイス名 (`con`)、
+  // 末尾ドット（Windows で問題になる）といった危険なボード名を「Invalid board name」で拒否すること。
   it('rejects unsafe board directory names', async () => {
     for (const board of ['../escape', 'con', 'trailing.']) {
       await expect(
@@ -271,6 +298,9 @@ describe('board tasks', () => {
     }
   });
 
+  // 【補足】検証内容: 整理 (pruneBoardTasks) は completed のタスクだけを、updatedAt からの経過時間で
+  // 判定して削除すること。pending / in_progress は期限に関係なく残る。
+  // 第 3 引数は「現在時刻」の注入で、時刻を固定してテストを決定的にしている。
   it('prunes only completed tasks, keyed on updatedAt', async () => {
     const done = await createBoardTask({
       board: 'demo',

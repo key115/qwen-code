@@ -4,6 +4,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: src/agents/runtime/subagent-plan-tool-policy.ts の単体テスト。
+// 「プランモード（plan mode: 実装前に計画を立て、承認を得てから変更する動作モード）」の開始・終了ツールを、
+// サブエージェントやチームメイトの中では使わせない方針（policy）と、サブエージェントの設定で
+// Skill ツールが使えるかの判定（toolConfigAllowsSkill）を検証する。
+// 本体の主な利用元: src/tools/exitPlanMode.ts、src/tools/task-update.ts、src/tools/agent/agent.ts、
+// src/subagents/subagent-manager.ts。実行コンテキストは runWithAgentContext / runWithTeammateIdentity で作る。
 import { describe, expect, it, vi } from 'vitest';
 import { ToolNames } from '../../tools/tool-names.js';
 import { runWithTeammateIdentity } from '../team/identity.js';
@@ -20,6 +26,7 @@ import {
 } from './subagent-plan-tool-policy.js';
 
 describe('subagent plan tool policy', () => {
+  // 【補足】最上位（メイン会話）では false、サブエージェントのフレーム内やチームメイトとして実行中は true になることを確認する。
   it('recognizes subagent and teammate execution contexts', async () => {
     expect(isSubagentLikeExecutionContext()).toBe(false);
 
@@ -40,6 +47,8 @@ describe('subagent plan tool policy', () => {
     );
   });
 
+  // 【補足】サブエージェント内で禁止されるのはプランの開始/終了ツールだけで、read_file などの通常ツールは使える。
+  // 最上位では禁止されない。
   it('blocks only plan lifecycle tools inside subagent-like contexts', async () => {
     expect(SUBAGENT_PLAN_LIFECYCLE_TOOLS.has(ToolNames.ENTER_PLAN_MODE)).toBe(
       true,
@@ -64,6 +73,8 @@ describe('subagent plan tool policy', () => {
     });
   });
 
+  // 【補足】planModeRequired（計画の承認を必須とする）チームメイトは、計画を提出するために exit_plan_mode だけは使える。
+  // plan 開始ツールは使えず、「計画のみ」のリマインダーも出さない。
   it('allows only exit_plan_mode for plan-required teammates', () => {
     runWithTeammateIdentity(
       {
@@ -85,6 +96,7 @@ describe('subagent plan tool policy', () => {
     );
   });
 
+  // 【補足】通常のチームメイトやサブエージェントには「計画だけを行う」旨のリマインダーを使う。
   it('keeps plan-only reminders for ordinary teammates and subagents', async () => {
     runWithTeammateIdentity(
       {
@@ -103,6 +115,10 @@ describe('subagent plan tool policy', () => {
     });
   });
 
+  // 【補足】計画承認前の planModeRequired チームメイトが使えるツールの判定。task_update は
+  // 「自分（planner）をオーナーにして in_progress にする」というタスクの引き受け（claim）の形だけ許可し、
+  // 完了・他人への割り当て・内容や依存関係の変更などは拒否する。読み取り系（read_file）は許可、
+  // メッセージ送信（send_message）は拒否される。
   it('allows only claim-shaped task updates before leader approval', () => {
     runWithTeammateIdentity(
       {
@@ -197,6 +213,8 @@ describe('subagent plan tool policy', () => {
     );
   });
 
+  // 【補足】ブロックした際にツールの戻り値（LLM に返す内容・画面表示・エラー）として同じ案内メッセージを返し、
+  // 警告ログを出すことを確認する。
   it('builds a logged blocked result with caller guidance', () => {
     const logger = { warn: vi.fn() };
 
@@ -219,6 +237,8 @@ describe('subagent plan tool policy', () => {
     );
   });
 
+  // 【補足】サブエージェントのツール設定から Skill ツールが利用可能かを判定する関数の検証。
+  // 未指定・ワイルドカード '*'・Skill を明示した一覧では許可し、一覧に無い・disallowedTools で禁止された場合などは拒否する。
   describe('toolConfigAllowsSkill', () => {
     it.each([
       ['no tool config', undefined],
@@ -260,6 +280,8 @@ describe('subagent plan tool policy', () => {
       expect(toolConfigAllowsSkill(toolConfig)).toBe(false);
     });
 
+    // 【補足】CodeModeOnly（ツールを exec 経由のコードからのみ呼ぶモード）の場合に限り、exec を許可していれば
+    // exec 経由で Skill も使えるとみなす。第 2 引数を省略すると false（通常モード）扱いになる。
     it('credits the exec gateway only under CodeModeOnly', () => {
       const execList = { tools: [ToolNames.EXEC, ToolNames.READ_FILE] };
       expect(toolConfigAllowsSkill(execList, true)).toBe(true);

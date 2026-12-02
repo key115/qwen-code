@@ -17,6 +17,26 @@ import { WorkflowDispatchScheduler } from './workflow-dispatch-scheduler.js';
 import { WorkflowUnsupportedSyntaxError } from './workflow-script-validation.js';
 import { expectWithinLatencyBudget } from '../../test-utils/latency-budget.js';
 
+// 【補足】このファイルの役割: workflow-sandbox.ts の単体テスト（約 200 ケース）。
+// LLM が書いたワークフロースクリプト（JavaScript）を Node の vm モジュールで隔離実行するサンドボックスについて、
+// 次の観点を検証する:
+// 1. stripExportMeta / extractAndStripMeta: 先頭の `export const meta = {...}` の除去と、評価せずに解析する抽出
+// 2. createWorkflowSandbox: args・return・getMeta() など基本動作
+// 3. security: vm の別実行領域（realm）からホストの process / require へ抜け出す既知の攻撃経路
+//    （constructor.constructor、Promise・Error 経由のプロトタイプ取得、動的 import など）を全て塞いでいるか
+// 4. primitives: agent() / parallel() / pipeline() / phase() / log() / budget などブリッジ関数の挙動、
+//    同期実行のタイムアウト、未処理の拒否（unhandled rejection）の扱い、中断（abort）時の後始末
+// 5. compileWorkflowScript / describeWorkflowCompileError: 起動前の構文検査とエラーメッセージ
+// 本体の主な呼び出し元は workflow-orchestrator.ts（createWorkflowSandbox でスクリプトを実行）と
+// workflow-sandbox.ts 自身の workflowPreLaunchGate()（起動前検査）。
+// 【補足】用語: realm（実行領域）は、グローバルオブジェクトと組み込みオブジェクト（Object, Function, Promise など）の一式。
+// vm コンテキストはホストとは別の realm を持つため、ホスト realm のオブジェクトをスクリプトに渡すと、
+// その constructor を辿ってホストの Function を取得し、process に到達できてしまう。多くのテストはこの漏れが無いことを確認している。
+
+// 【補足】acorn-walk（AST を走査するライブラリ）を部分的にモックする。walkFailure.fail を true にすると
+// simple() が内部エラーを投げ、構文検査中に走査ライブラリ自体が失敗した場合の扱いを再現できる。
+// vi.mock() のファクトリはファイル先頭へ巻き上げ（hoist）られて import より先に実行されるため、
+// ファクトリから参照する変数は vi.hoisted() で作る必要がある（通常の const だと未初期化で参照エラーになる）。
 const walkFailure = vi.hoisted(() => ({ fail: false }));
 vi.mock('acorn-walk', async (importOriginal) => {
   const actual = await importOriginal<typeof import('acorn-walk')>();
@@ -31,6 +51,9 @@ vi.mock('acorn-walk', async (importOriginal) => {
   };
 });
 
+// 【補足】Partial<T> は T の全プロパティを省略可能にした型。SandboxOptions['dispatch'] はインデックスアクセス型で、
+// インターフェースの特定プロパティの型だけを取り出す（Java には直接の対応物がない TypeScript 固有の型演算）。
+// dispatch は agent() 呼び出しをホスト側でどう実行するかを差し替えるコールバックで、テストではモックに置き換える。
 type Opts = Partial<SandboxOptions>;
 type Dispatch = SandboxOptions['dispatch'];
 
@@ -52,6 +75,8 @@ const rejecting =
 const rejectionOf = async (script: string) =>
   (await runIn(script).catch((e: unknown) => e)) as Error;
 
+// 【補足】以下はテスト間で共有する定数。HANG は永遠に解決しない Promise を返すスクリプト（中断・タイムアウト検証用）。
+// 正規表現の定数は、サンドボックスが投げるエラーメッセージの一部と照合するためのもの。
 const HANG = 'return new Promise(() => {});';
 const OVER_100 = /exceeded 100 ms of active time/;
 const CANCELLED = /aborted \(cancelled\)/;
@@ -87,11 +112,17 @@ const pipelineSeq: SandboxOptions['pipeline'] = async (items, ...stages) => {
   return out;
 };
 
-/** Matches a probe answer that carries host `process` data. */
+/** Matches a probe answer that carries host `process` data. （ホストの `process` の情報を含むプローブ応答に一致します。） */
 const HOST = /object|darwin|linux|win32/i;
 /**
  * Realm-escape probe: after `setup`, asks the Function constructor `ctor`
  * reaches for `typeof process` (`caught` if it throws); asserts no leak.
+ *
+ * 日本語
+ * 実行領域（realm）からの脱出を調べるプローブです。`setup` を実行した後、式 `ctor` で到達した Function コンストラクターに
+ * `typeof process` を評価させます（例外が出た場合は `caught` の式を返します）。ホストの情報が漏れていないことを確認します。
+ * 【補足】ctor には 'this.constructor.constructor' のような「Function コンストラクターに辿り着く式」を文字列で渡す。
+ * それがホスト realm の Function なら "object"（process が存在する）が返り、HOST に一致してテストが失敗する。
  */
 async function probeHost(
   ctor: string,
@@ -106,7 +137,7 @@ async function probeHost(
   expect(result).not.toMatch(HOST);
   return result;
 }
-/** {@link probeHost}, and the probe answered `undefined` or threw in-vm. */
+/** {@link probeHost}, and the probe answered `undefined` or threw in-vm. （{@link probeHost} を実行し、さらにプローブが `undefined` を返したか、VM 内で例外になったことを確認します。） */
 async function expectSealed(ctor: string, opts?: Opts, setup?: string) {
   const result = await probeHost(ctor, opts, setup);
   expect(String(result)).toMatch(/^undefined|^threw/);
@@ -239,6 +270,9 @@ async function abortedJob() {
 const extractFrom = (literal: string) => () =>
   extractAndStripMeta(`export const meta = ${literal}\nreturn 1`);
 
+// 【補足】stripExportMeta() の検証。vm のスクリプトモードは ES モジュール構文（export）を受け付けないため、
+// モデルが先頭に書きがちな `export const meta = {...}` を取り除く。波括弧の対応を文字列・コメント・
+// 正規表現リテラルを考慮しながら手書きの走査で探すので、その誤認識が起きないことを多数のケースで確かめる。
 describe('stripExportMeta', () => {
   it('returns input unchanged when no export meta present', () => {
     const src = `phase("plan")\nreturn 1`;
@@ -270,6 +304,7 @@ return 1`;
     expect(stripExportMeta(src)).toBe(src);
   });
 
+  // 【補足】以下 3 件: 文字列リテラル中の } / { / エスケープされた引用符を波括弧や文字列終端と誤認しないこと。
   it('handles string literals containing closing brace characters', () => {
     const src = `export const meta = { name: 'x', description: 'hello }' }
 phase("plan")
@@ -418,6 +453,7 @@ return x;`;
       'newline before brace',
       `export const meta =\n{ name: 'x', description: 'd' }\nreturn 1;`,
     ],
+    // 【補足】ここでは stripExportMeta ではなく compileWorkflowScript を通し、meta が正しく抽出されるところまで確認している。
   ])('accepts the anchor spelling: %s', (_label, src) => {
     const { meta } = compileWorkflowScript(src);
     expect(meta).toEqual({ name: 'x', description: 'd' });
@@ -433,6 +469,8 @@ describe('extractAndStripMeta', () => {
   // P4。`export const meta = {...}` を型付きのオブジェクトに取り出し、同時に
   // stripExportMeta と同じ波括弧の走査でソースから取り除きます。宣言がなければ `meta: null` となり、
   // 宣言があって形式が正しくなければ例外を送出します。
+  // 【補足】meta の値は vm で評価せず、acorn で構文解析したオブジェクトリテラルから値を組み立てる。
+  // name / description は必須、whenToUse / phases は任意。抽出結果は /workflows 一覧や保存済みワークフローの説明に使われる。
   it('returns meta: null and unchanged source when no meta declaration', () => {
     const src = `phase("plan")\nreturn 1`;
     const { stripped, meta } = extractAndStripMeta(src);
@@ -476,6 +514,7 @@ describe('extractAndStripMeta', () => {
     });
   });
 
+  // 【補足】以下 5 件: 必須項目の欠落・空文字・型違いで、上流（Claude Code）と同じ文言のエラーになることを確認する。
   it('throws upstream-verbatim error when name is missing', () =>
     expect(extractFrom(`{ description: 'no name' }`)).toThrow(NAME_ERROR));
 
@@ -544,6 +583,15 @@ describe('extractAndStripMeta', () => {
   // `outcome.meta.constructor.constructor('return process')()` escapes. A
   // regression returning the vm-eval'd value would pass every structural
   // `toEqual`, so meta, its phases array and each entry are checked here.
+  //
+  // 日本語
+  // P4a の敵対的レビュー（3 つの観点すべてで HIGH）。workflow-sandbox.ts:283-294 は、
+  // T1/T8/T14 型の `outcome.meta.constructor.constructor('return process')()` による脱出を防ぐため、
+  // meta をホストの実行領域（realm）のオブジェクト（フィールドごとのコピー）で返すと約束しています。
+  // VM で評価した値を返す退行があっても構造比較の `toEqual` はすべて通ってしまうため、
+  // ここでは meta、その phases 配列、各要素のプロトタイプを直接確認します。
+  // 【補足】Object.getPrototypeOf(x) がホストの Object.prototype / Array.prototype と同一（toBe）であれば、
+  // x はホスト realm で作られたオブジェクトだと判定できる。
   it('returned meta + phases array + phase entries are all host-realm objects', () => {
     const { meta } = extractAndStripMeta(FULL_META);
     expect(meta).not.toBeNull();
@@ -562,6 +610,14 @@ describe('extractAndStripMeta', () => {
   // neutralising thenables once prevented it). Nothing is evaluated now, so
   // the literal is refused on syntax; both the throw AND no unhandled
   // rejection (what users cared about, now guaranteed structurally) are pinned.
+  //
+  // 日本語
+  // P4a 第 3 回（wenshao）。以前は meta の値が Promise（例: `import('node:fs')`）だとホストがクラッシュしました。
+  // validateMeta が契約外のフィールドを捨ててワークフローが戻った「後で」、宙に浮いた拒否（rejection）が
+  // Node 既定の `--unhandled-rejections=throw` によってプロセスを終了させていたためです
+  // （一時期は thenable を無害化する走査で防いでいました）。現在は何も評価しないので、
+  // このリテラルは構文の段階で拒否されます。例外になることと、未処理の拒否が発生しないこと
+  // （ユーザーが本当に気にしていた点で、今は構造的に保証される）の両方をここで固定します。
   it('rejects a Promise-valued meta field (dynamic import) with no unhandled rejection', async () => {
     const unhandled = await captureUnhandled(async () => {
       expect(
@@ -614,6 +670,8 @@ describe('extractAndStripMeta', () => {
   // cyclic. The message names the rule so authors know what to write.
   //
   // 日本語
+  // 【補足】（前半の訳）P4 第 4 回（wenshao）。スプレッド構文で作った循環参照を持つ meta が走査でスタックを溢れさせていました。
+  // 以下の 2 つのテストデータは、以前は validateMeta がそのフィールドを捨てることで「成功」していました。
   // ここで拒否するのは、受理する形式を意図的に絞ったためです。スプレッド構文には
   // 値を評価してマージする必要がありますが、meta では評価を行いません。リテラルは
   // 循環参照も持てません。何を書けばよいか作者に分かるよう、メッセージに規則を示します。
@@ -647,6 +705,8 @@ describe('extractAndStripMeta', () => {
   });
 });
 
+// 【補足】createWorkflowSandbox() の基本動作の検証: args の受け渡し、トップレベル return、
+// 非決定的な Date.now() / Math.random() の禁止、getMeta() の結果。
 describe('createWorkflowSandbox', () => {
   it('exposes args verbatim', async () => {
     const result = await runIn(`return args.question`, {
@@ -707,10 +767,20 @@ describe('createWorkflowSandbox', () => {
 // 日本語
 // セキュリティの検証では、既知のすべてのケースで隔離を維持し、ホストの process オブジェクトを公開しないことを確認します。
 // 期待される結果は 'undefined' または安全な値です。
+// 【補足】このグループは「サンドボックス脱出（realm escape）」の既知の手口を 1 つずつ再現する回帰テスト集。
+// コメント中の T1 / FIX-D / SEC-C1 などはレビュー指摘の識別子で、各テストがどの指摘の修正を守っているかを示す。
+// 典型的な手口: 任意の値 x から x.constructor.constructor で Function コンストラクターを得て、
+// Function("return process")() を実行する。x がホスト realm 由来ならホストの process に届いてしまう。
+// 対策の柱は (1) グローバルを vm 内の初期化スクリプトで作る、(2) ホストから返す値（Promise・Error・配列）を
+// vm realm のオブジェクトに作り直す、(3) Math / Date / console などのプロトタイプを null にして継承経路を断つ、の 3 つ。
 describe('createWorkflowSandbox security', () => {
   // Round 1 (PR #4732): all globals are built in the vm realm by an init
   // script, so `args.constructor.constructor` is vm-realm Function, which
   // runs where `process` is not defined.
+  //
+  // 日本語
+  // 第 1 回（PR #4732）。すべてのグローバル変数は初期化スクリプトが VM の実行領域内で作るため、
+  // `args.constructor.constructor` は VM 側の Function となり、`process` が定義されていない環境で実行されます。
   it('args.constructor.constructor cannot reach host process', () =>
     expectSealed('args.constructor.constructor', { args: { x: 1 } }));
 
@@ -719,6 +789,12 @@ describe('createWorkflowSandbox security', () => {
   // now rethrows each rejection as an in-context `new Error(msg)`. Since P3
   // (PR #4947+) passes schema/model/agentType/isolation through, the thrown
   // path used is an INVALID isolation value, refused before dispatch.
+  //
+  // 日本語
+  // T1（第 1 回レビューの重大な指摘）。以前は `catch (e) { e.constructor }` で、注入したクロージャーが投げた
+  // ホスト側の Error を経由してホストの Function に到達できました。現在のラッパーは、各拒否を
+  // VM コンテキスト内の `new Error(msg)` として投げ直します。P3（PR #4947 以降）では schema、model、
+  // agentType、isolation をそのまま渡すため、例外を起こす経路として、ディスパッチ前に拒否される不正な isolation 値を使います。
   it('thrown Error from agent() options validation cannot reach host process', async () => {
     const result = await runIn(`try {
         await agent("x", { isolation: "not-a-real-mode" });
@@ -736,6 +812,10 @@ describe('createWorkflowSandbox security', () => {
   // T8 / T14 (Round 1 review Critical): agent() returned a host-realm
   // Promise whose constructor chain reached host Function; the wrapper now
   // builds a vm-realm `new Promise(...)` inside the init script.
+  //
+  // 日本語
+  // T8/T14（第 1 回レビューの重大な指摘）。以前の agent() はホスト側の Promise を返しており、その constructor を
+  // 辿るとホストの Function に到達できました。現在のラッパーは初期化スクリプト内で VM 側の `new Promise(...)` を作ります。
   it('agent() success-path Promise constructor cannot reach host process', () =>
     expectSealed(
       'p.constructor.constructor',
@@ -745,6 +825,9 @@ describe('createWorkflowSandbox security', () => {
 
   // Same vector via the parallel / pipeline / workflow stubs, which all
   // return vm-realm Promises now.
+  //
+  // 日本語
+  // parallel、pipeline、workflow のスタブ経由でも同じ攻撃経路を確認します。現在はいずれも VM 側の Promise を返します。
   it('parallel() Promise constructor cannot reach host process', () =>
     probeHost(
       'p.constructor.constructor',
@@ -821,6 +904,7 @@ describe('createWorkflowSandbox security', () => {
   });
 
   // Sanity: vm-realm phase.constructor exists but cannot reach host.
+  // 念のための確認: VM 側の phase.constructor は存在しますが、ホストには到達できません。
   it('phase global is a vm-realm function (constructor cannot reach host)', () =>
     probeHost('phase.constructor.constructor'));
 
@@ -828,6 +912,8 @@ describe('createWorkflowSandbox security', () => {
   //
   // 日本語
   // SEC-C2。VM のタイムアウトにより、同期的な無限ループが 30 秒以内に終了することを確認します。
+  // 【補足】vm.Script の timeout オプションは同期実行だけを監視する。it の第 3 引数 35_000 はこのテスト自体の
+  // タイムアウト（vitest 既定の 5 秒では 30 秒の vm タイムアウトを待てないため延長）。
   it('synchronous infinite loop is aborted by vm timeout', async () => {
     await rejects(`while(true){}`, /Script execution timed out/i);
   }, 35_000); // wall clock for the test itself（テスト自体の実経過時間の上限です。）
@@ -842,6 +928,8 @@ describe('createWorkflowSandbox security', () => {
   // ディスパッチ側では "agent type not found" や "isolation:'remote' is not
   // available in this build" というエラーを伝え、StructuredOutput の仕様を扱います。
   // ここで引き続き拒否するのは、不正な isolation モードだけです（前述のセキュリティ回帰テスト参照）。
+  // 【補足】dispatch は workflow-orchestrator.ts が実装し、実際のサブエージェントを起動する。
+  // テストでは runRecording で呼び出し内容を記録し、オプションが加工されずに（または正規化されて）届くかを確かめる。
   it('agent({schema}) is passed through to dispatch in P3', async () => {
     const { result, calls } = await runRecording(
       `return await agent("hi", { schema: { type: "object", properties: { ok: { type: "boolean" } } } });`,
@@ -889,6 +977,7 @@ describe('createWorkflowSandbox security', () => {
     ]);
   });
 
+  // 【補足】未知の effort 値（文字列・数値・オブジェクト）はディスパッチ前に拒否され、既知の値の一覧が案内される。
   it.each([['"turbo"'], ['3'], ['{}']])(
     'agent({effort: %s}) is rejected before dispatch',
     (literal) =>
@@ -915,6 +1004,7 @@ describe('createWorkflowSandbox security', () => {
     ]);
   });
 
+  // 【補足】配列でない値・空文字・前後空白付きの名前・数値は disallowedTools として不正なので拒否される。
   it.each([['"run_shell_command"'], ['[""]'], ['[" edit"]'], ['[42]']])(
     'agent({disallowedTools: %s}) is rejected before dispatch',
     (literal) =>
@@ -924,6 +1014,7 @@ describe('createWorkflowSandbox security', () => {
       ),
   );
 
+  // 【補足】未知のオプション名のエラーに、既知オプションの一覧（新しい effort / disallowedTools / tools を含む）が載ることを確認する。
   it('names effort, disallowedTools and tools among the known options', () =>
     rejects(
       `return agent("hi", { efort: "low" });`,
@@ -964,6 +1055,8 @@ describe('createWorkflowSandbox security', () => {
       ),
   );
 
+  // 【補足】許可リスト（tools）は正確なツール名だけを受け付ける。ワイルドカード、MCP サーバー全体の指定、
+  // コードモードの "exec" は、意図より広い権限を与えかねないため、理由付きで拒否される。
   it.each([
     ['"*"', /"\*" is a pattern, and the allowlist takes exact tool names/],
     ['"mcp__warehouse__*"', /is a pattern/],
@@ -1012,6 +1105,10 @@ describe('createWorkflowSandbox security', () => {
 
   // The rejected value is script-controlled, and JSON.stringify leaves DEL and
   // C1 (incl. NEL) in place, so the echo is sanitized before the message.
+  //
+  // 日本語
+  // 拒否した値はスクリプトが指定したものです。JSON.stringify は DEL や C1 制御文字（NEL を含む）を
+  // そのまま残すため、メッセージに表示する前に除去します。
   it('strips control characters from an echoed effort value', async () => {
     const { message } = await rejectionOf(
       `return agent("x", { effort: "turbo\u0085inject\u007f" });`,
@@ -1065,6 +1162,11 @@ describe('createWorkflowSandbox security', () => {
   // FIX-C1 (SEC-2-C1): Round 2 PoC — `Math.constructor.constructor("return
   // process")()` reached the host realm because Math was the host's Math
   // object. The Proxy `get` trap on `constructor` blocks the chain.
+  //
+  // 日本語
+  // FIX-C1（SEC-2-C1）。第 2 回の概念実証（PoC）では、Math がホストの Math オブジェクトだったため、
+  // `Math.constructor.constructor("return process")()` でホストの実行領域に到達できました。
+  // `constructor` に対する Proxy の `get` トラップでこの連鎖を断ちます。
   it('blocks Math.constructor realm escape', async () => {
     const result = await runIn(`const ctor = Math.constructor;
       return ctor === undefined ? 'blocked' : 'leaked:' + typeof ctor;`);
@@ -1074,6 +1176,11 @@ describe('createWorkflowSandbox security', () => {
   // FIX-D (Round 3 SEC C1): Math is now a null-proto vm-realm object; its
   // getOwnPropertyDescriptor is real, but `.value()` still throws the
   // "Math.random unavailable" error, so no real randomness leaks.
+  //
+  // 日本語
+  // FIX-D（第 3 回 SEC C1）。現在の Math はプロトタイプを持たない VM 側のオブジェクトです。
+  // getOwnPropertyDescriptor で記述子は取得できますが、`.value()` を呼んでも
+  // "Math.random unavailable" のエラーになるため、本物の乱数は漏れません。
   it('Math.random descriptor.value() still throws the unavailable error', () =>
     rejects(
       `const d = Object.getOwnPropertyDescriptor(Math, 'random'); return d.value();`,
@@ -1083,12 +1190,20 @@ describe('createWorkflowSandbox security', () => {
   // FIX-D (Round 3 SEC-C1 PoC): the adversarial reviewer confirmed
   // `Math.__proto__.constructor.constructor("return process")()` reached host
   // `process` (returned darwin:pid). A null-proto Math has no __proto__.
+  //
+  // 日本語
+  // FIX-D（第 3 回 SEC-C1 の PoC）。敵対的レビュアーは、`Math.__proto__.constructor.constructor("return process")()` で
+  // ホストの `process` に到達できること（darwin:pid が返った）を確認しました。プロトタイプが null の Math には __proto__ がありません。
   it('Math.__proto__ is undefined (blocks proto-chain escape)', async () =>
     expect([null, undefined]).toContain(await runIn(`return Math.__proto__`)));
 
   // FIX-D (Round 3 SEC-C2): Math.toString reached host
   // Function.prototype.toString, whose .constructor is host Function; a
   // null-proto Math inherits no toString.
+  //
+  // 日本語
+  // FIX-D（第 3 回 SEC-C2）。Math.toString からホストの Function.prototype.toString に到達でき、その .constructor は
+  // ホストの Function でした。プロトタイプが null の Math は toString を継承しません。
   it('Math.toString is undefined (blocks inherited-method escape)', async () =>
     expect(await runIn(`return typeof Math.toString`)).toBe('undefined'));
 
@@ -1097,6 +1212,8 @@ describe('createWorkflowSandbox security', () => {
   // Whether the probe throws or answers 'undefined', no host info leaks.
   //
   // 日本語
+  // FIX-D（第 3 回 TST-C1）。以前は Math.abs.constructor からホストの Function に到達できました。現在の Math.abs は
+  // VM 側の関数なので、その constructor からホストの process は見えません。
   // 確認時に例外となった場合も 'undefined' が返った場合も、ホストの情報が漏れないことを確認します。
   it('Math.abs.constructor cannot reach host process', async () => {
     const result = await probeHost('Math.abs.constructor', {}, '', `'threw'`);
@@ -1105,12 +1222,20 @@ describe('createWorkflowSandbox security', () => {
 
   // FIX-D (Round 3 SEC-C3): Date.constructor reached host Object (then host
   // Function); Date is now a null-prototype vm-realm function.
+  //
+  // 日本語
+  // FIX-D（第 3 回 SEC-C3）。以前は Date.constructor からホストの Object（さらにホストの Function）に到達できました。
+  // 現在の Date はプロトタイプが null の VM 側の関数です。
   it('Date.constructor is undefined (blocks Date-object escape)', async () =>
     expect(await runIn(`return Date.constructor`)).toBeUndefined());
 
   // FIX-D (Round 3 UP-C1): new Date() fell through to host Date and leaked
   // real wall-clock time. The Date stub itself throws, and [[Construct]]
   // invokes [[Call]].
+  //
+  // 日本語
+  // FIX-D（第 3 回 UP-C1）。以前は new Date() がホストの Date にそのまま渡り、実際の現在時刻が漏れていました。
+  // 現在は Date のスタブ自体が例外を投げ、new による呼び出し（[[Construct]]）も通常の呼び出し（[[Call]]）を経由します。
   it('new Date() throws inside sandbox', () =>
     rejects(`return new Date()`, UNAVAILABLE));
 
@@ -1122,12 +1247,20 @@ describe('createWorkflowSandbox security', () => {
 
   // FIX-D: console itself is hardened (null proto, .constructor undefined),
   // blocking `console.constructor.constructor`.
+  //
+  // 日本語
+  // FIX-D。console 自体も強化済み（プロトタイプが null、.constructor が undefined）で、
+  // `console.constructor.constructor` による脱出を防ぎます。
   it('console.constructor is undefined (blocks container-object escape)', async () =>
     expect(await runIn(`return console.constructor`)).toBeUndefined());
 
   // T22 (PR #4732 R2): a host-realm `globalThis` let `.constructor.constructor(
   // "return process")()` return host process (.env/.platform/.pid readable);
   // the fix severs sandboxGlobals's prototype before createContext.
+  //
+  // 日本語
+  // T22（PR #4732 R2）。ホスト側の `globalThis` では `.constructor.constructor("return process")()` で
+  // ホストの process が返り、.env、.platform、.pid を読めました。修正では createContext の前に sandboxGlobals のプロトタイプを切り離します。
   it('blocks globalThis.constructor host-realm escape', async () => {
     const result = await runIn(`try {
         const Obj = globalThis.constructor;
@@ -1144,6 +1277,7 @@ describe('createWorkflowSandbox security', () => {
   });
 
   // T22: same root via implicit `this` (== globalThis at top level).
+  // T22。暗黙の `this`（トップレベルでは globalThis と同じ）経由でも、同じ原因の脱出が起きないことを確認します。
   it('blocks implicit globalThis (this) host-realm escape', async () => {
     const result = await runIn(`try {
         const t = (function(){ return this; })();
@@ -1159,6 +1293,8 @@ describe('createWorkflowSandbox security', () => {
   // wall clock rejects after maxWallClockMs (tiny here for a fast test).
   //
   // 日本語
+  // T23（PR #4732 R2）。VM の `timeout` は同期処理にしか効かず、`return new Promise(() => {})` は最初の `await` で
+  // その監視を外れ、永遠に止まりません。
   // Promise.race による実時間のタイムアウトは maxWallClockMs 後に拒否されます。テストを短時間で終えるため、ここでは小さい値を使います。
   it('rejects an async never-resolving Promise via wall-clock timeout', () =>
     rejects(HANG, OVER_100, { maxWallClockMs: 100 }));
@@ -1168,6 +1304,12 @@ describe('createWorkflowSandbox security', () => {
   // halt it in the vm context, so it outlives the wall-clock rejection and
   // hangs the runner. Acceptable in production (the timeout error returns and
   // the unreferenced context is eventually GC'd); a node:vm limitation.
+  //
+  // 日本語
+  // 注意: スクリプト内の非同期マイクロタスクの無限ループ（`(async () => { while(true) await Promise.resolve(); })()`）は
+  // 意図的にテストしていません。Node は VM コンテキスト内のこのループを停止できないため、実時間タイムアウトの拒否後も動き続け、
+  // テストランナーを止めてしまいます。本番ではタイムアウトのエラーは返り、参照されなくなったコンテキストはいずれ GC で
+  // 回収されるので許容しています。node:vm の制約です。
 
   // T40 (PR #4732 R4): after R2's timer fires, in-flight subagents (on the
   // dispatch signal) run on until max_time_minutes; `abortOnTimeout` lets the
@@ -1222,6 +1364,10 @@ describe('createWorkflowSandbox security', () => {
   // 一時停止を考慮する監視タイマーです。`paused` ではディスパッチが進行中でも新規発行中でもないので、
   // 一時停止中の時間は予算から差し引かず、タイマーによって途中で終了させてもいけません。
   // 終了すれば、UI に「press p to resume」と表示されているのに再開できなくなるためです。
+  // 【補足】以下の一連のテストは、実時間の監視タイマー（watchdog）と WorkflowDispatchScheduler
+  // （workflow-dispatch-scheduler.ts。エージェント起動の同時実行数と一時停止を管理）の連携を検証する。
+  // スケジューラーの状態は running → pausing（実行中のディスパッチの完了待ち）→ paused → running と遷移し、
+  // paused の間だけタイマーを止めて残り時間を保存（bank）し、再開時はその残り時間で再設定する。
   it('suspends the wall-clock watchdog while the scheduler is paused', async () => {
     const scheduler = new WorkflowDispatchScheduler(1);
     const run = runIn(HANG, { maxWallClockMs: 100, scheduler });
@@ -1240,6 +1386,8 @@ describe('createWorkflowSandbox security', () => {
     await expect(run).rejects.toThrow(OVER_100);
   });
 
+  // 【補足】予算 200ms のうち約 120ms を使ってから一時停止し、再開後は残り約 80ms で発火することを
+  // 時間の上限・下限の両方で確かめる（新しい予算 200ms でも、停止時間を差し引いた値でもないこと）。
   it('re-arms with the banked remainder on resume, not a fresh budget', async () => {
     const scheduler = new WorkflowDispatchScheduler(1);
     const { dispatch, calls } = pendingDispatch();
@@ -1346,6 +1494,9 @@ describe('createWorkflowSandbox security', () => {
     // スケジューラーの状態遷移を発行しません。以前は監視タイマーが残り時間で再開するまで
     // 決着せず、キャンセルした実行がその間終了しませんでした。
     // 現在は中止と同時に決着し、タイマーの再設定は予備の保護として残ります。
+    // 【補足】vi.useFakeTimers() で setTimeout などを偽の時計に置き換え、advanceTimersByTimeAsync() で
+    // 時間を手動で進める。実時間に依存しないため、決着が「即時か、残り時間の経過後か」を確実に区別できる。
+    // finally で useRealTimers() に戻さないと後続テストのタイマーが動かなくなる点に注意。
     vi.useFakeTimers();
     const scheduler = new WorkflowDispatchScheduler(1);
     const abortOnTimeout = new AbortController();
@@ -1509,6 +1660,10 @@ describe('createWorkflowSandbox security', () => {
   // FIX-E (Round 4 Critical): `deepNullProto` kept Array.prototype on array
   // args, so `args.constructor.constructor("return process")()` returned
   // host process with .env.HOME readable.
+  //
+  // 日本語
+  // FIX-E（第 4 回の重大な指摘）。以前の `deepNullProto` は配列の args に Array.prototype を残していたため、
+  // `args.constructor.constructor("return process")()` でホストの process が返り、.env.HOME を読めました。
   it('blocks args.constructor escape when args is an array', async () => {
     const result = await probeHost(
       'args.constructor.constructor',
@@ -1520,6 +1675,8 @@ describe('createWorkflowSandbox security', () => {
   });
 
   // FIX-E: Symbol.iterator path via array's prototype.
+  // FIX-E。配列のプロトタイプにある Symbol.iterator を経由する経路も塞がれていることを確認します。
+  // 【補足】イテレーターの next メソッドの constructor から Function に辿り着く手口。
   it('blocks args[Symbol.iterator] realm escape when args is an array', async () => {
     const result = await sb({ args: [1, 2, 3] }).run(`try {
         const it = args[Symbol.iterator] && args[Symbol.iterator]();
@@ -1560,6 +1717,8 @@ describe('createWorkflowSandbox security', () => {
       /workflow\(\) is unavailable here/,
     ));
 
+  // 【補足】workflow() は入れ子ワークフローを起動するブリッジ関数。オーケストレーターが注入した実装に
+  // 名前または { scriptPath } と引数を渡し、戻り値は vm realm のオブジェクトに復元（revive）されて返る。
   it('workflow() resolves through the injected host impl (single result revived)', async () => {
     const result = await runIn(`return await workflow('child', { foo: 1 });`, {
       workflow: async (nameOrRef, wfArgs) => ({
@@ -1581,6 +1740,7 @@ describe('createWorkflowSandbox security', () => {
     expect(received).toEqual({ scriptPath: '/tmp/x.js' });
   });
 
+  // 【補足】budget の実装が注入されていない最小構成では、budget.spent() / remaining() が分かりやすいエラーを投げる。
   it('budget.spent() / .remaining() throw with clear P1-unsupported errors', async () => {
     const sandbox = sb();
     await expect(sandbox.run(`return budget.spent();`)).rejects.toThrow(
@@ -1619,6 +1779,13 @@ describe('createWorkflowSandbox security', () => {
   // vmAsync passes verbatim, so without in-realm JSON revival
   // `out.constructor.constructor('return process')()` leaks host process.
   // The pre-P2 test probed only the (vm-realm) Promise, not the array.
+  //
+  // 日本語
+  // セキュリティ（PR #4732 P2）。ホスト側の実装はホストの実行領域の配列で完了し、vmAsync はそれをそのまま渡します。
+  // そのため VM 内で JSON を使って復元（revive）しなければ、`out.constructor.constructor('return process')()` で
+  // ホストの process が漏れます。P2 以前のテストは VM 側の Promise だけを調べ、配列は調べていませんでした。
+  // 【補足】「JSON で復元」とは、ホストの値を JSON 文字列にしてから vm 内の JSON.parse で作り直すこと。
+  // 作り直したオブジェクトは vm realm の Object / Array を継承するため、constructor を辿ってもホストに届かない。
   it('parallel() RESOLVED array cannot reach host process (revived in-realm)', () =>
     expectSealed(
       'out.constructor.constructor',
@@ -1640,6 +1807,8 @@ describe('createWorkflowSandbox security', () => {
       'const out = await pipeline([1, 2], async (x) => x * 10);',
     ));
 
+  // 【補足】pipeline() のステージ数が上限 WORKFLOW_BATCH_LIMIT（4096）を超えると、ホスト実装に渡す前に拒否する。
+  // その拒否エラーも vm realm の Error なので脱出に使えないこと、ちょうど 4096 件なら通ることも確認している。
   it('pipeline() refuses too many stages before they reach the host', async () => {
     const pipeline = vi.fn(async () => []);
     const sandbox = sb({ pipeline });
@@ -1678,6 +1847,10 @@ describe('createWorkflowSandbox security', () => {
   // T15 (PR #4732 R1): with opts.budget provided, the wrapper functions must
   // also block the budget.spent.constructor host-Function escape; the other
   // constructor-escape tests only cover the default stub.
+  //
+  // 日本語
+  // T15（PR #4732 R1）。opts.budget を渡した場合も、ラッパー関数は budget.spent.constructor から
+  // ホストの Function への脱出を防ぐ必要があります。ほかの constructor 経由の脱出テストは既定のスタブしか扱いません。
   it('opts.budget: spent/remaining constructors stay vm-realm-safe', () =>
     probeHost('budget.spent.constructor.constructor', {
       budget: { total: 100, spent: () => 10, remaining: () => 90 },
@@ -1688,6 +1861,10 @@ describe('createWorkflowSandbox security', () => {
 
   // budget.spent / remaining are built inside the vm init script, so their
   // .constructor is vm-realm Function and never reaches host Function.
+  //
+  // 日本語
+  // budget.spent と remaining は VM の初期化スクリプト内で作るため、その .constructor は VM 側の Function であり、
+  // ホストの Function には到達しません。
   it('budget.spent.constructor cannot reach host process', () =>
     probeHost('budget.spent.constructor.constructor'));
 
@@ -1700,6 +1877,8 @@ describe('createWorkflowSandbox security', () => {
   //
   // 日本語
   // FIX-G（第 4 回テストレビューの重要な指摘）。実装済みの Date.parse に対するテストがまだないため、動作を確認します。
+  // 【補足】（訳の補い）リファクタリングで .parse の置き換えが抜けると、ホストの Date.parse が使われ、
+  // 実時間に基づく計算が漏れてしまうため、その退行を検出する。
   it('Date.parse() throws inside sandbox', () =>
     rejects(`return Date.parse("2026-01-01")`, UNAVAILABLE));
 
@@ -1711,6 +1890,7 @@ describe('createWorkflowSandbox security', () => {
   // T6（第 1 回レビューの提案）。validateArgs は関数、BigInt、循環参照を拒否する必要があります。
   // JSON.stringify に任せると、値が関数のキーは通知もなく取り除かれ、
   // 循環参照に対しては一般的なエラーメッセージしか返らないためです。
+  // 【補足】これらは run() ではなく createWorkflowSandbox() の呼び出し時点（validateArgs）で同期的に例外になる。
   it('rejects args with function-valued properties', () =>
     expect(() => sb({ args: { fn: () => 1 } })).toThrow(
       /JSON-serializable.*functions/i,
@@ -1842,6 +2022,11 @@ describe('createWorkflowSandbox security', () => {
   // SECURITY (P3 widening): a host-realm object from dispatch (the schema
   // mode payload) is revived per call so its constructor chain stays in the
   // vm realm — the T1/T8/T14 vector closed for parallel/pipeline arrays.
+  //
+  // 日本語
+  // セキュリティ（P3 での拡張）。ディスパッチが返すホスト側のオブジェクト（schema モードのペイロード）は、
+  // 呼び出しごとに復元して constructor の連鎖を VM の実行領域内に留めます。
+  // parallel と pipeline の配列で塞いだ T1/T8/T14 の攻撃経路と同じものです。
   it('agent() object return cannot reach host process via constructor chain', () =>
     expectSealed(
       'out.constructor.constructor',
@@ -1890,6 +2075,9 @@ describe('createWorkflowSandbox security', () => {
   });
 });
 
+// 【補足】スクリプトに公開するブリッジ関数（phase / log / agent / parallel / pipeline など）の基本動作と、
+// 非同期処理まわりの細かな契約（逐次実行、未消費の結果・未処理の拒否の扱い、中断時の後始末、
+// 同期評価のタイムアウト、構文検査）を検証するグループ。
 describe('createWorkflowSandbox primitives', () => {
   it('phase() pushes titles in script order', async () => {
     const { phases } = await traceWith()(
@@ -1932,6 +2120,15 @@ describe('createWorkflowSandbox primitives', () => {
     expect(order).toEqual([1, 2]);
   });
 
+  // 【補足】ここから「await されなかった agent() の失敗」をどう扱うかの一連のテスト（ミラー＝実行ログへの転記）。
+  // 背景: LLM が書くスクリプトは agent() を await し忘れることがある。その拒否を放置すると Node の既定動作
+  // （--unhandled-rejections=throw）でホストプロセスごと落ちるか、失敗が誰にも見えなくなる。
+  // そこでサンドボックスは agent() の Promise を監視付き（ObservedPromise）にし、実行の決着時に
+  // 「受け取られなかった拒否」だけを run log に 1 行ずつ書き出す。判定の要点:
+  // - 理由の表記: 何も接続されていない → '(result not consumed)'、成功時ハンドラーだけ接続 → '(rejection not handled)'
+  // - 中止（abort）に伴う終了処理の拒否は書かない（ノイズになるため）
+  // - スクリプトが後から await / catch した拒否は書かない（'handled:' ログと矛盾するため）
+  // - 1 件のディスパッチ失敗は分岐がいくつあっても 1 行にまとめる
   it('logs non-abort rejections of un-awaited dispatches instead of swallowing them', async () => {
     // An un-awaited agent() refused at entry or failing mid-run reaches no
     // other surface, so its rejection is mirrored into the run log — for the
@@ -2025,6 +2222,7 @@ describe('createWorkflowSandbox primitives', () => {
     expect(logs).toEqual(['handled: x-boom']);
   });
 
+  // 【補足】abortedJob() で得た本物の終了処理エラー（AbortError）で拒否させ、ログに何も出ないことを確認する。
   it('does not log teardown abort rejections of un-awaited dispatches', async () => {
     const { teardownError } = await abortedJob();
     const { logs } = await traceWith({
@@ -2161,6 +2359,9 @@ describe('createWorkflowSandbox primitives', () => {
     // static's attach consumes the elements; only the aggregate reports.
     //
     // 日本語
+    // R10-9。ネイティブの静的メソッド（Promise.all）が作る集約結果は監視付きの then を経由しないため、
+    // 静的メソッドのラッパーがなければ、実行ログに転記されずプロセスの unhandledRejection として漏れていました
+    // （Node の既定動作ではヘッドレスのホストが終了します）。ログは 1 行だけです。
     // 個々の要素は集約時に受け取られるので、拒否を報告するのは集約結果だけです。
     const { logs, unhandled } = await captureWith({ dispatch: badAllBoom })(
       `Promise.all([agent('a'), agent('bad')]); return 'done';`,
@@ -2193,6 +2394,10 @@ describe('createWorkflowSandbox primitives', () => {
   // R11-3。await と Promise.resolve は、監視対象の then と受け取り側のネイティブな
   // 解決・拒否関数の組を通して、ObservedPromise の結果を引き継ぎます。
   // この引き継ぎは結果の受領に当たり記録済みの判定を消去しますが、拒否を処理したことにはなりません。
+  // 拒否は監視されていない受け取り側へ移るため、実行単位の脱出フックで、ログ・警告・テレメトリーの
+  // どこにも残らない「忘れられた引き継ぎ」を表に出します。
+  // 【補足】例: async 関数内で await agent() し、その async 関数自体を await しない場合、拒否は
+  // async 関数が返す（監視外の）Promise に移る。それを unhandledRejection イベントで捕まえて実行ログに書く。
   it('mirrors a forgotten dispatch failure inside an async wrapper (adoption escape)', async () => {
     const { logs, unhandled } = await captureWith({
       dispatch: rejecting('kaboom'),
@@ -2201,6 +2406,10 @@ describe('createWorkflowSandbox primitives', () => {
     // The escape event cannot be cancelled from inside the sandbox (the
     // adopting promise is unreachable), so a host listener still sees it;
     // capturing it keeps it out of the test runner.
+    //
+    // 日本語
+    // この脱出イベントはサンドボックス内から取り消せません（引き継いだ Promise に到達できないため）。
+    // そのためホストのリスナーにも届きます。ここで捕捉しておけば、テストランナーには漏れません。
     expect(unhandled.length).toBeGreaterThan(0);
   });
 
@@ -2338,6 +2547,7 @@ describe('createWorkflowSandbox primitives', () => {
     //
     // 日本語
     // R11-21。race と any の集約結果も、all の集約結果と同じように監視します。
+    // そうしないと、失敗したディスパッチを含む放置された race が、プロセスの unhandledRejection として漏れます。
     const { logs, unhandled } = await captureWith({
       dispatch: (prompt: string) =>
         prompt === 'bad'
@@ -2413,6 +2623,8 @@ describe('createWorkflowSandbox primitives', () => {
     //
     // 日本語
     // R11-26。ハンドラーの属性を調べる処理には、読み取り時のエラーに備えた保護が必要です。
+    // 関数を包んだ Proxy が無効化（revoke）されていると属性の読み取りが例外になり、保護がなければ
+    // .then() 自体が同期的に例外を投げていました（ネイティブの then は決してそうなりません）。
     const { result } = await captureWith({ dispatch: rejecting('kaboom') })(`
         const pair = Proxy.revocable(function () {}, {});
         pair.revoke();
@@ -2425,6 +2637,12 @@ describe('createWorkflowSandbox primitives', () => {
     // R10-12: a script handler may throw a value whose property access throws
     // (getter / Proxy trap); an observer dying mid-body would turn the watched
     // rejection into the process-level unhandledRejection it exists to remove.
+    //
+    // 日本語
+    // R10-12。スクリプトのハンドラーは、属性の読み取り自体が例外になる値（getter や Proxy のトラップ）を
+    // 投げる場合があります。監視処理が途中で落ちると、監視していた拒否が、本来なくすべき
+    // プロセスの unhandledRejection に変わってしまいます。
+    // 【補足】その場合はメッセージの代わりに '[unserializable rejection value]' と記録することを確認する。
     const { logs, unhandled } = await captureWith({
       dispatch: async () => 'ok',
     })(`agent('x').then(() => {
@@ -2462,6 +2680,8 @@ describe('createWorkflowSandbox primitives', () => {
     expect(logs).toEqual(['handled: handler-boom']);
   });
 
+  // 【補足】同じサンドボックスで run() を 3 回呼び、未受領の拒否の追跡状態が実行ごとにリセットされることを確認する。
+  // getLogs() は実行をまたいで累積するため、期待値は前回までのログを含む。
   it('gives each run() on a reused sandbox a fresh unconsumed-rejection verdict', async () => {
     // R10-6/R10-7 probe gate: bookkeeping is per-run. Run 1's entry must not
     // re-log on run 2's flush (map reset), and run 3 must still take the
@@ -2527,6 +2747,8 @@ describe('createWorkflowSandbox primitives', () => {
   //
   // 日本語
   // ── コンパイル ──────────────────────────────────────────────────────
+  // 【補足】compileWorkflowScript() は本番の起動前検査（workflowPreLaunchGate）で使われる入口で、
+  // meta の抽出・除去を行ったうえでスクリプト本文を V8 でコンパイルし、構文エラーを実行前に検出する。
   describe('compileWorkflowScript', () => {
     // Issue #12217: model-authored scripts commonly start with a header
     // comment that the user did not strip by hand. The regex must allow
@@ -2657,6 +2879,8 @@ describe('createWorkflowSandbox primitives', () => {
       expect(meta?.name).toBe('n');
     });
 
+    // 【補足】TypeScript の型注釈（`: string`）は JavaScript として不正なので SyntaxError になる。
+    // LLM が TypeScript 風に書いてしまうケースを想定した検証。
     it('throws on a body that does not parse', () =>
       expect(() => compileWorkflowScript("const x: string = 'a';")).toThrow(
         SyntaxError,
@@ -2683,7 +2907,12 @@ describe('createWorkflowSandbox primitives', () => {
       ).resolves.toBe(1));
   });
 
+  // 【補足】動的 import()（`import('node:fs')`）の拒否を検証するグループ。vm 内でも import() は
+  // ホストのモジュールローダーに到達し得るため、サンドボックス脱出の経路になる。そこで実行前に acorn で
+  // AST を走査し（workflow-script-validation.ts）、到達しない分岐や未呼び出しの関数の中も含めて一律に拒否する。
+  // 一方、文字列・コメント・正規表現・メンバー名など「import という語があるだけ」のものは拒否しない（誤検出防止）。
   describe('dynamic import() refusal', () => {
+    // 【補足】テスト用ヘルパー: compileWorkflowScript が WorkflowUnsupportedSyntaxError を投げることを確認し、そのエラーを返す。
     function refusal(source: string): WorkflowUnsupportedSyntaxError {
       try {
         compileWorkflowScript(source);
@@ -2715,6 +2944,8 @@ describe('createWorkflowSandbox primitives', () => {
       );
     });
 
+    // 【補足】拒否は実行前（コンパイル時）に行われるため、import() より前に書かれた agent() も起動されない
+    // （トークンを消費してから失敗する、という事態を防ぐ）。
     it('never dispatches an agent that precedes the import', async () => {
       const dispatch = vi.fn(async () => 'ok');
       await rejects(
@@ -2741,6 +2972,8 @@ describe('createWorkflowSandbox primitives', () => {
       await expect(runIn(source)).resolves.toBeTruthy();
     });
 
+    // 【補足】以下 3 件: エラーの行番号が、meta ブロックの除去や改行コードの違いにかかわらず
+    // 作者が書いた元のソースの行番号になること、複数あれば最初の 1 件を報告することを確認する。
     it('reports the line the author wrote after a multiline meta block', () => {
       const source = `export const meta = {
   name: 'n',
@@ -2785,7 +3018,11 @@ await import('node:fs');`;
     // a parser refusal carries its own cause rather than the syntax hint.
     //
     // 日本語
+    // 新しい V8 は `import.source()` をコンパイルできますが、パーサー（acorn）はこれを知りません。
+    // どちらが拒否する場合でも、スクリプトを未検査のまま実行してはいけません。
     // パーサーが拒否した場合は、構文に関する一般的なヒントの代わりに、パーサー自身の拒否理由を示します。
+    // 【補足】実行環境の Node / V8 のバージョンにより SyntaxError（V8 が拒否）か
+    // WorkflowUnsupportedSyntaxError（パーサーが拒否）のどちらかになるため、両方を許容する書き方になっている。
     it('refuses a body the parser cannot read even when V8 compiles it', () => {
       let caught: unknown;
       try {
@@ -2802,6 +3039,8 @@ await import('node:fs');`;
       }
     });
 
+    // 【補足】ファイル冒頭の acorn-walk モックを有効にし、AST 走査自体が失敗したときも
+    // 「検査できなかった」として安全側（拒否）に倒れることを確認する。finally でフラグを戻し、他テストへの影響を防ぐ。
     it('refuses with its own cause when the walk itself fails', () => {
       walkFailure.fail = true;
       try {
@@ -2822,6 +3061,8 @@ await import('node:fs');`;
       ).toThrow(SyntaxError);
     });
 
+    // 【補足】パーサーが新しい構文（private static フィールド、?. / ??、論理代入、BigInt、正規表現 v フラグ、
+    // for await など）を誤って拒否しないことを確認する。パーサーの ecmaVersion 設定が古いと失敗する。
     it('accepts modern syntax V8 compiles', () => {
       expect(() =>
         compileWorkflowScript(
@@ -2839,7 +3080,12 @@ await import('node:fs');`;
     });
   });
 
+  // 【補足】コンパイルエラーを LLM / ユーザー向けの診断文（行番号・該当行・キャレット ^）に整形する
+  // describeWorkflowCompileError() の検証。スクリプトは async IIFE で包んで V8 に渡すため、
+  // V8 の行番号・エラー位置を作者の元のソースに合わせて補正する必要がある。
   describe('describeWorkflowCompileError', () => {
+    // 【補足】テスト用ヘルパー: コンパイルに失敗させ、その例外を整形した文字列を返す。
+    // 第 2 引数は元ソースの行数（4 種類の行終端文字すべてで分割して数える）。
     function renderFor(source: string): string {
       try {
         compileWorkflowScript(source);
@@ -2900,6 +3146,8 @@ const x: string = 1;`);
       },
     );
 
+    // 【補足】閉じ括弧の不足は V8 からはラッパー末尾の `})()` の位置のエラーに見える。それを作者の
+    // 行番号として案内せず、「括弧が対応していない」という説明に置き換えることを確認する。
     it('does not attribute a closing-wrapper error to the author', () => {
       const rendered = renderFor('await agent(');
       expect(rendered).toContain('unmatched or incomplete syntax');
@@ -2921,6 +3169,7 @@ const x: string = 1;`);
       expect(lines[2].indexOf('^')).toBeLessThanOrEqual(lines[1].length);
     });
 
+    // 【補足】長い行は該当位置の周辺だけを切り出して（…で省略）表示し、キャレットの位置も同じ量だけずらす。
     it('windows a long line while keeping the caret aligned', () => {
       const padding = 'y'.repeat(300);
       const rendered = renderFor(
@@ -2942,6 +3191,7 @@ const x: string = 1;`);
       expect(lines[2].indexOf('^^^')).toBe(lines[1].indexOf('123abc'));
     });
 
+    // 【補足】スタックトレースの「    at ...」行を取り除く処理が、作者のソース行（偶然 at で始まる）を誤って消さないこと。
     it('keeps an author source line that begins with at', () => {
       const rendered = renderFor('    at work();');
       expect(rendered).toContain('line 1');

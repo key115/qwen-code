@@ -9,7 +9,8 @@
 // 1 プロセスで複数セッションを扱うデーモンモード（packages/cli/src/serve/**）で、各セッションが
 // 起動するシェル/サブプロセスへ正しい値を環境変数として渡すために使う。
 // 読み取り側: packages/core/src/services/shellContextEnv.ts（getShellContextEnvVars）。
-// 書き込み側: packages/core/src/config/config.ts、packages/cli/src/serve/managed-runtime-*.ts。
+// 書き込み側: マップ登録は packages/core/src/config/config.ts、sessionIdContext.run() は
+// packages/cli/src/serve/managed-runtime-*.ts や packages/cli/src/acp-integration/acpAgent.ts など。
 
 import { AsyncLocalStorage } from 'node:async_hooks';
 
@@ -80,7 +81,7 @@ export const sessionIdContext = new AsyncLocalStorage<string>();
 const projectDirBySession = new Map<string, string>();
 
 // 【補足】登録。空文字の sessionId / projectDir は無視する。
-// 呼び出し元の例: packages/cli/src/serve/managed-runtime-tool-executor.ts。
+// 呼び出し元: packages/core/src/config/config.ts（Config 初期化時に this.storage.getProjectDir() を登録）。
 export function registerSessionProjectDir(
   sessionId: string,
   projectDir: string,

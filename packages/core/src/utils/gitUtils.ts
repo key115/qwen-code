@@ -285,7 +285,9 @@ export const getGitBranch = (cwd: string): string | undefined => {
  * HEAD を読めない場合（リポジトリでない、またはまだコミットのない unborn HEAD）は undefined を返し、
  * 呼び出し側はそれを失敗ではなく「境界なし」として扱う。セッション作成時に、変更不能な
  * 開始コミットを記録するために使われる。
- * 【補足】呼び出し元の例: packages/cli/src/serve/routes/session.ts、packages/acp-bridge/src/session-control-plane.ts。
+ * 【補足】呼び出し元の例: packages/acp-bridge/src/session-control-plane.ts。
+ * （packages/cli/src/serve/routes/session.ts が使う getHeadCommit は
+ * packages/cli/src/serve/server/git-branch-ops.ts の同名の非同期版で、これとは別物。）
  */
 export const getHeadCommit = (cwd: string): string | undefined => {
   try {

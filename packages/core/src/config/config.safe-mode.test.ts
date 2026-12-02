@@ -4,6 +4,16 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: Config（packages/core/src/config/config.ts）の「セーフモード（safe mode）」の単体テスト。
+// セーフモードは、ローカル環境に置かれた設定（フック、settings.json / .mcp.json の MCP サーバー、
+// QWEN.md 等のコンテキストファイル、自動メモリ、Web 検索など）を読み込まず・実行せずに起動するモードで、
+// 怪しいリポジトリを安全に開く用途や、設定が原因の不具合の切り分けに使う【推測】。
+// 有効化は safeMode パラメータ（CLI の --safe-mode / --no-safe-mode）または環境変数 QWEN_CODE_SAFE_MODE。
+// 呼び出し元が明示的に渡した「上位（top-tier）」の MCP サーバー（ACP の session/new や --mcp-config）はセーフモードでも残す。
+// 後半ではベアモード（bare mode）の同種の回帰も検証する。
+// Config.initialize() を実際に走らせるため、ファイルシステム・ツールレジストリ・フック・拡張・スキル・LLM クライアント・
+// テレメトリなど周辺モジュールを vi.mock で軽量なスタブに差し替えている。
+
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import type { Mock } from 'vitest';
 import type { ConfigParameters } from './config.js';
@@ -13,6 +23,8 @@ import { recordStartupEvent } from '../utils/startupEventSink.js';
 import { ToolNames } from '../tools/tool-names.js';
 import { AuthType } from '../core/contentGenerator.js';
 
+// 【補足】node:fs をモックし、存在確認は常に true、ディレクトリは空、書き込み系は何もしない関数にする。
+// `default: actual` は `import fs from 'node:fs'`（デフォルトインポート）で読む側にも本物を返すための指定。
 vi.mock('node:fs', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:fs')>();
   return {
@@ -33,6 +45,10 @@ vi.mock('node:fs', async (importOriginal) => {
   };
 });
 
+// 【補足】ToolRegistry の偽クラス。registerFactory の呼び出し履歴で「どのツールが登録されたか」を確認でき、
+// getMcpClientManager() はインスタンスごとの __mcpManagerMock を返す。その discoverAllMcpToolsIncremental が
+// 呼ばれたかどうかで「MCP サーバーの探索（接続）を開始したか」を判定する（後半の describe で使用）。
+// `function (this: {...})` は this の型を明示する TypeScript の書き方（アロー関数では this を束縛できないため通常の function を使う）。
 vi.mock('../tools/tool-registry', () => {
   const ToolRegistryMock = vi.fn();
   ToolRegistryMock.prototype.registerTool = vi.fn();
@@ -65,6 +81,9 @@ vi.mock('../tools/tool-registry', () => {
   return { ToolRegistry: ToolRegistryMock };
 });
 
+// 【補足】以下はメモリ探索、フック、拡張、スキル、LLM 生成器、テレメトリ、ripgrep 確認などを
+// 何もしない（または固定値を返す）スタブにして、initialize() を外部依存なしで完走させるためのモック群。
+// recordStartupEvent（起動フェーズの計測イベント）はモックの呼び出し履歴を最後のテストで検証する。
 vi.mock('../memory/memoryDiscovery.js', () => ({
   loadServerHierarchicalMemory: vi.fn().mockResolvedValue({
     memoryContent: '',
@@ -200,6 +219,8 @@ const baseParams: ConfigParameters = {
 describe('Config safe mode', () => {
   const originalEnv = process.env;
 
+  // 【補足】process.env をテストごとにコピーへ差し替え、QWEN_CODE_SAFE_MODE を消してから始める。
+  // afterEach で元のオブジェクトに戻すので、テスト内で環境変数を書き換えても他のテストに漏れない。
   beforeEach(() => {
     vi.clearAllMocks();
     process.env = { ...originalEnv };
@@ -222,6 +243,8 @@ describe('Config safe mode', () => {
     return config;
   }
 
+  // 【補足】有効化の判定の優先順位: safeMode パラメータが true/false なら最優先（--no-safe-mode で環境変数を打ち消せる）、
+  // undefined なら環境変数 QWEN_CODE_SAFE_MODE が 'true' または '1' のときだけ有効。
   describe('isSafeMode()', () => {
     it('returns false by default', () => {
       expect(new Config(baseParams).isSafeMode()).toBe(false);
@@ -259,7 +282,11 @@ describe('Config safe mode', () => {
     });
   });
 
+  // 【補足】セーフモードで無効化されるサブシステムの一覧（Web 検索、全フック、管理型自動メモリ／自動ドリーム、
+  // 自動スキル、HTTP フックの許可 URL、プライベートネットワーク向けフック）。設定で有効にしていても無効になることを確認する。
   describe('safe mode disables subsystems', () => {
+    // 【補足】API キーとモデルプロバイダー設定が揃っていて本来なら Web 検索ツールを登録できる状況でも、
+    // ツールレジストリへの WEB_SEARCH の登録が行われないこと。
     it('does not register web search even when core Config could derive it', async () => {
       process.env['DASHSCOPE_API_KEY'] = 'sk-test';
       const config = await initialized({
@@ -316,6 +343,8 @@ describe('Config safe mode', () => {
     });
   });
 
+  // 【補足】MCP サーバーの扱い: ローカル設定由来（mcpServers）は捨て、呼び出し元が明示した top-tier のみ残す。
+  // ただしセッションの許可リスト（allowedMcpServers）による絞り込みはセーフモードでも適用する。
   describe('safe mode blocks local/ambient MCP servers, preserves caller-supplied top-tier ones', () => {
     it('should return empty MCP servers in safe mode when nothing was supplied as top-tier', () => {
       const config = safeConfig({
@@ -395,6 +424,8 @@ describe('Config safe mode', () => {
     // `getMcpServers()` には残ったものの、発見も接続もされなかった。
     // 実際の ACP セッションで確かめたところ、エージェントはそのツールを
     // 設定済みだが存在しないと報告した。
+    // 【補足】discoverMock は、Config が持つ偽 ToolRegistry の MCP マネージャーから
+    // discoverAllMcpToolsIncremental モックを取り出すヘルパー。これが呼ばれた＝バックグラウンド探索を開始した、と判定する。
     const discoverMock = (config: Config) =>
       (
         config.getToolRegistry() as unknown as {
@@ -402,6 +433,8 @@ describe('Config safe mode', () => {
         }
       ).__mcpManagerMock.discoverAllMcpToolsIncremental;
 
+    // 【補足】以下 3 件はセーフモードの判定表: top-tier あり → 探索する／何も無い → 探索しない（無駄な処理をしない）／
+    // top-tier が許可リストで全部除外 → 探索しない。
     it('still kicks off background MCP discovery in safe mode when a top-tier server is present', async () => {
       const config = await initialized({
         safeMode: true,
@@ -452,6 +485,7 @@ describe('Config safe mode', () => {
     // ローカルの入力元を除くことは CLI の組み立て処理で保証する。
     // このためテストでは、`Config` の前に `loadCliConfig` が作る `mcpServers` を直接設定し、
     // セーフモードの分岐だけが読む `topTierMcpServers` は設定しない。
+    // 【補足】以下 3 件はベアモードで同じ判定表（あり → 探索する／無し → しない／許可リストで全除外 → しない）を確認する。
     it('still kicks off background MCP discovery in bare mode when a top-tier server is present', async () => {
       const config = await initialized({
         bareMode: true,
@@ -475,6 +509,9 @@ describe('Config safe mode', () => {
     });
   });
 
+  // 【補足】コンテキストファイル（QWEN.md 等の階層メモリ）と自動メモリを読まないこと、
+  // および処理を飛ばしても起動計測イベントは全フェーズ分が決まった順序で記録されること
+  // （起動時間の計測ダッシュボード等がフェーズの欠落で壊れないようにするため【推測】）。
   describe('safe mode skips context file loading', () => {
     it('sets empty user memory after refreshHierarchicalMemory', async () => {
       const config = await initialized({ safeMode: true });

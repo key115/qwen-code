@@ -672,7 +672,8 @@ export function realpathNearestExisting(inputPath: string): string {
   }
 
   try {
-    // 【補足】realpathSync.native は OS ネイティブ実装（高速で、Windows の 8.3 短縮名なども正しく展開する）。
+    // 【補足】realpathSync.native は OS ネイティブの realpath を使う実装。存在しない環境では通常版に
+    // フォールバックする（`??` は左辺が null/undefined のときだけ右辺を使う）。
     const realpath = fs.realpathSync.native ?? fs.realpathSync;
     return path.join(realpath(current), ...missingSegments);
   } catch {
@@ -819,7 +820,8 @@ export interface PathValidationOptions {
  * @param options 検証オプション
  * @throws パスがワークスペース境界の外にある、存在しない、または（allowFiles が false のとき）ディレクトリでない場合に Error
  * 【補足】戻り値は無く（void）、問題があれば例外で知らせる（Java の検証メソッドと同じスタイル）。
- * ツール（Glob/Grep/Ls など）の引数検証から呼ばれ、例外メッセージはそのままモデルへのエラー応答になる【推測】。
+ * ツール（glob.ts / grep.ts / ripGrep.ts）の引数検証から resolveAndValidatePath 経由で呼ばれ、
+ * 例外メッセージは getErrorMessage() で文字列化されて検証エラーとして返される。
  */
 export function validatePath(
   config: Config,

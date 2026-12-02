@@ -4,6 +4,19 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: エージェントチームの「メンバー（子セッション）→ リーダー（親セッション）」間の
+// コマンドチャネル（session_command ドメインのレコード）を、ジャーナル上でコミット・状態遷移させる。
+// - メンバー側: runCommand で送信箱（outbound）エントリーを planned でコミット → リレーが handover
+//   （accepting）→ answered（accepted）→ 読み終えたら commitConsumed（consumed）。失敗時は settle で
+//   cancelled / rejected / unknown に終端化する。
+// - リーダー側: execute でボード読み書き・計画提出・メンバー間メッセージを実行し、inbound の受領
+//   （receipt）をコミットして冪等性を保つ。
+// - 主な利用箇所: hosted-harness-session/session-open.ts（インスタンス生成）、
+//   hosted-harness-session/interaction-routes.ts（リレー用 HTTP ルート: handover / execute 等）、
+//   hosted-workspace-tool-turn.ts（ツールターン中の送信と返信待ち）、hosted-runtime-recovery.ts
+//   （中断ターンの回答に sessionCommandEvidenceText を使う）。
+// - 書き込みはすべて HostedChildAgentSession.serialized() の単一書き込みチェーン上で直列化される。
+
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { ManagedSessionConflictError } from '@qwen-code/qwen-code-core/managed-runtime/managed-session-authority.js';
@@ -70,7 +83,17 @@ import {
 // a live chain head of the open team. Every write rides the children
 // funnel's one writes chain. See
 // docs/design/2026-10-11-managed-agent-team-member-commands.md.
+//
+// 日本語
+// #12827 の H4e-b3: メンバーセッションがリーダーへ送るコマンドチャネル。メンバーは送信エントリーをコミットして
+// 駐車する。コントロールプレーンのメッセージリレーが引き渡し時に宛先を確定し（`handover`）、リーダーの
+// `execute` を駆動し、返信をコピーして戻す（`answered`）。リーダーの `execute` もこの合流処理（funnel）上で
+// 動く: 既にコミット済みの受領があればそれが先に回答し、途中まで適用されたボード書き込みは再検証するか残りの
+// 箇所をコミットし、新しいコマンドはメンバーが開いているチームの生きたチェーン先頭であることを条件にする。
+// すべての書き込みは children 合流処理の単一書き込みチェーンに乗る。
+// 詳細は docs/design/2026-10-11-managed-agent-team-member-commands.md を参照。
 
+// 【補足】コマンド引数と返信を保存するリソースの種類名（セッションストアに publish される）。
 const ARGS_RESOURCE_KIND = 'managed-command-args';
 const REPLY_RESOURCE_KIND = 'managed-command-reply';
 
@@ -78,6 +101,12 @@ const REPLY_RESOURCE_KIND = 'managed-command-reply';
  * Decision 4's timeout lock: once one command call of a Turn timed out,
  * every later command call of that Turn refuses at once, so a Turn never
  * holds the mount through a string of waits.
+ *
+ * 日本語
+ * 決定 4 のタイムアウトロック: ターン内のあるコマンド呼び出しが一度タイムアウトしたら、そのターンの以降の
+ * コマンド呼び出しはすべて即座に拒否する。これにより、ターンが一連の待ちの間ずっとマウントを握り続ける
+ * ことがない。
+ * 【補足】hosted-workspace-tool-turn.ts でモデルへの回答文として使われる。
  */
 export const SESSION_COMMAND_LEADER_UNANSWERING_TEXT =
   'The leader is not answering; end your turn.';
@@ -86,6 +115,11 @@ export const SESSION_COMMAND_LEADER_UNANSWERING_TEXT =
  * Decision 14's member-facing answer of a command that ended without a
  * reply — the live wait's arm, the resumed wait and the interrupted-turn
  * settle all say exactly this, word for word.
+ *
+ * 日本語
+ * 決定 14 の、返信無しで終わったコマンドに対するメンバー向けの回答。ライブの待ち分岐、再開された待ち、
+ * 中断ターンの決着のすべてが、一字一句まったく同じ文言を使う。
+ * 【補足】state は配信状態、kind はコマンド種別（member_message かそれ以外で文言が変わる）。
  */
 export function sessionCommandEvidenceText(
   state: 'planned' | 'accepting' | 'rejected' | 'cancelled' | 'unknown',
@@ -113,6 +147,10 @@ export function sessionCommandEvidenceText(
  * The lead cannot accept the command at all — a lineage or evidence
  * mismatch. The route maps it to `session_command_refused`, and the relay
  * walks such an entry into `rejected`, never re-executing it.
+ *
+ * 日本語
+ * リーダーがそのコマンドをまったく受け付けられない（系譜 lineage や証拠の不一致）。ルートはこれを
+ * `session_command_refused` に対応付け、リレーはそのエントリーを `rejected` へ進め、再実行はしない。
  */
 export class SessionCommandRefusalError extends Error {}
 
@@ -121,9 +159,15 @@ export class SessionCommandRefusalError extends Error {}
  * attached. The relay's execute may outrun the control plane's attach
  * commit, so this is a wait, never a rejection — the route maps it to
  * `session_command_blocked` and the relay defers without an attempt.
+ *
+ * 日本語
+ * コマンドはまだ実行できない: 送信者の実行（run）は存在するが、まだ attach していない。リレーの execute が
+ * コントロールプレーンの attach コミットを追い越すことがあるので、これは拒否ではなく待ちである。ルートは
+ * `session_command_blocked` に対応付け、リレーは試行回数を消費せずに後回しにする。
  */
 export class SessionCommandBlockedError extends Error {}
 
+// 【補足】レコードの JSON 表現の SHA-256（16 進）。同じ commandId の再送が同じ証拠かを比べるのに使う。
 function digest(record: unknown): string {
   return createHash('sha256').update(JSON.stringify(record)).digest('hex');
 }
@@ -135,6 +179,12 @@ function digest(record: unknown): string {
  * a lone `\` costs one byte raw and two in JSON, and control characters
  * gain even more. The marker itself joins the budget, and the loop
  * floor (an empty head) always fits.
+ *
+ * 日本語
+ * 返信は「保存された形で」最大 64 KiB。受領は outcome と text の封筒（envelope）を JSON.stringify したものを
+ * コミットするので、切り詰めは生のテキストではなく、エスケープで膨らむシリアライズ後の形で測る: 単独の `\` は
+ * 生では 1 バイトだが JSON では 2 バイトになり、制御文字はさらに増える。切り詰めマーカー自体も予算に含まれ、
+ * ループの下限（空の先頭部分）は必ず収まる。
  */
 function cutCommandReplyText(text: string): string {
   const max = MANAGED_SESSION_COMMAND_LIMITS.maxReplyBytes;
@@ -149,6 +199,11 @@ function cutCommandReplyText(text: string): string {
   // escaping tail can overshoot it, so each pass re-measures the
   // serialized envelope and shrinks until it fits. The estimate lands
   // inside on the first pass for anything but an all-escape tail.
+  // 未試行テキストのエスケープ比率から生バイトの予算を見積もる。エスケープの多い末尾は見積もりを超えることが
+  // あるので、毎回シリアライズ後の封筒を測り直し、収まるまで縮める。末尾がすべてエスケープ文字でない限り、
+  // 最初のパスで見積もりは収まる。
+  // 【補足】UTF-8 の途中でバイト列を切ると不完全な文字が置換文字 U+FFFD になるので、末尾の U+FFFD を
+  // 正規表現で取り除いている。
   let budget = Math.max(
     0,
     Math.floor((Buffer.byteLength(text, 'utf8') * max) / envelopeOf(text)),
@@ -167,16 +222,19 @@ function cutCommandReplyText(text: string): string {
   }
 }
 
+// 【補足】1 つのセッション（メンバーまたはリーダー）のコマンドチャネル操作をまとめたクラス。
+// store はジャーナル（authority）とリソースへのアクセス、key はこのセッションの識別、children は子実行の
+// 合流処理（書き込みの直列化と子への送信）、lineage は子セッションのときだけ親の情報を持つ。
 export class HostedSessionCommandSession {
   constructor(
     private readonly store: HostedChildAgentStore,
     private readonly key: ManagedSessionKey,
     private readonly children: HostedChildAgentSession,
-    /** Present exactly on a child Session, which may command its parent. */
+    /** Present exactly on a child Session, which may command its parent. （子セッションのときだけ存在し、そのセッションは親へコマンドを送れる） */
     readonly lineage: HostedSessionLineage | undefined,
   ) {}
 
-  /** The last committed body of one command chain in this journal. */
+  /** The last committed body of one command chain in this journal. （このジャーナルにおける 1 つのコマンドチェーンの最新コミット本体） */
   command(commandId: string): SessionCommand | undefined {
     const existing = this.store.authority.extensionRecord(
       'session_command',
@@ -185,7 +243,7 @@ export class HostedSessionCommandSession {
     return existing ? parseSessionCommand(existing.record) : undefined;
   }
 
-  /** Every command chain in this journal. */
+  /** Every command chain in this journal. （このジャーナル内のすべてのコマンドチェーン） */
   commands(): readonly SessionCommand[] {
     return this.store.authority
       .extensionRecordsInDomain('session_command')
@@ -198,6 +256,14 @@ export class HostedSessionCommandSession {
    * resumed wait measures what is left, never a fresh bound. The store's
    * narrowed view stops at commits; the anchor is a journal event read,
    * taken through the authority it actually is.
+   *
+   * 日本語
+   * 待ち上限の基準点（決定 4）: このジャーナルがコマンドの送信エントリーをコミットした時刻を、コミット
+   * イベントそのものから読む。これにより再開された待ちは新しい上限ではなく残り時間を測る。store の
+   * 絞り込まれたビューはコミットまでしか見せないので、基準点はジャーナルイベントの読み取りとして、実体である
+   * authority を通して取得する。
+   * 【補足】store.authority の型にはイベント読み取りメソッドが無いため、`as unknown as {...}` で必要な
+   * メソッドだけを持つ型に変換している。操作 ID `${commandId}:1` が最初の（送信）コミット。
    */
   outboundCommittedAt(commandId: string): number | undefined {
     const authority = this.store.authority as unknown as {
@@ -231,13 +297,20 @@ export class HostedSessionCommandSession {
    * before the call begins waiting, so recovery re-enters it even when
    * the Turn crashes right after. A re-driven call names the same
    * `commandId` with the same kind and arguments and replays.
+   *
+   * 日本語
+   * メンバーのボード読み書き: 送信側の `planned` エントリーを、呼び出しが待ち始める前にコミットする。これにより
+   * 直後にターンがクラッシュしても回復処理が再入できる。再駆動された呼び出しは同じ `commandId`・種別・引数を
+   * 指定し、再生（replay）される。
+   * 【補足】チェック順: 子セッションか → 引数サイズ → 既送信なら証拠一致を確認して終了 → closing なら拒否 →
+   * plan_submit の重複提出防止 → 実行（run）あたりの送信数上限 → 引数を publish して送信本体をコミット。
    */
   async runCommand(params: {
     readonly commandId: string;
     readonly kind: SessionCommandKind;
     readonly args: Record<string, unknown>;
     readonly executionCallId: string;
-    /** The member's Session is closing: no more commands. */
+    /** The member's Session is closing: no more commands. （メンバーのセッションが終了処理中: これ以上コマンドを受けない） */
     readonly closing: boolean;
   }): Promise<void> {
     const lineage = this.lineage;
@@ -320,7 +393,8 @@ export class HostedSessionCommandSession {
     });
   }
 
-  /** The relay fixed the target: planned → accepting, once and identically. */
+  /** The relay fixed the target: planned → accepting, once and identically. （リレーが宛先を確定した: planned → accepting。1 回だけ、かつ同一内容で） */
+  // 【補足】既に同じ宛先へ引き渡し済み（cancelled 以外）なら何もしない（冪等）。宛先が親以外なら競合エラー。
   async handover(commandId: string, targetSessionId: string): Promise<void> {
     if (
       this.lineage !== undefined &&
@@ -351,6 +425,11 @@ export class HostedSessionCommandSession {
    * The relay copied the leader's reply back: the outbound moves to
    * `accepted` with the reply pair. Checked one byte at a time so the
    * stored evidence is the leader's reply, never the relay's paraphrase.
+   *
+   * 日本語
+   * リレーがリーダーの返信をコピーして戻した: 送信エントリーは返信の組とともに `accepted` に進む。1 バイト単位で
+   * 照合するので、保存される証拠はリレーの言い換えではなく、リーダーの返信そのものになる。
+   * 【補足】同じダイジェストで既に accepted/consumed なら冪等に終了。accepting / unknown 以外からは競合。
    */
   async answered(commandId: string, reply: SessionCommandReply): Promise<void> {
     const replyBytes = Buffer.from(JSON.stringify(reply), 'utf8');
@@ -401,6 +480,13 @@ export class HostedSessionCommandSession {
    * `cancelled` at the relay's give-up or the tool turn's timeout
    * withdrawal. `cancelled` happens only before the handover; `unknown`
    * and `rejected` only after.
+   *
+   * 日本語
+   * 送信箱エントリーの終端ステップ: リレーの諦めやツールターンのタイムアウトによる取り下げで、`rejected`・
+   * `unknown`・`cancelled` のいずれかにする。`cancelled` は引き渡し前だけ、`unknown` と `rejected` は引き渡し
+   * 後だけ。
+   * 【補足】from は「その終端状態へ遷移してよい元の状態」の表（状態機械の遷移表）。
+   * Record<K, V> は K をキー、V を値とするオブジェクト型（Java の Map<K, V> に近いが通常のオブジェクト）。
    */
   settle(
     commandId: string,
@@ -427,6 +513,10 @@ export class HostedSessionCommandSession {
    * The parked call read the reply: the outbox entry is consumed, ending
    * the command for everyone. Calls that ended by timeout, refusal or
    * give-up never call this.
+   *
+   * 日本語
+   * 駐車中の呼び出しが返信を読んだ: 送信箱エントリーは consumed になり、全員にとってコマンドが終わる。
+   * タイムアウト・拒否・諦めで終わった呼び出しはこれを呼ばない。
    */
   commitConsumed(commandId: string): Promise<void> {
     return this.revise(commandId, (previous) => {
@@ -443,6 +533,10 @@ export class HostedSessionCommandSession {
    * The parked call's view: the reply when `answered` landed, null while
    * the relay owes one or while the wait ended by timeout, refusal or
    * give-up.
+   *
+   * 日本語
+   * 駐車中の呼び出しから見た状態: `answered` が届いていれば返信を、リレーがまだ返信を負っている間や、待ちが
+   * タイムアウト・拒否・諦めで終わった場合は null を返す。
    */
   async readReply(commandId: string): Promise<SessionCommandReply | null> {
     const command = this.command(commandId);
@@ -465,6 +559,11 @@ export class HostedSessionCommandSession {
    * The leader's receipt for an executing command, committed after the
    * run completes. `execute`'s idempotence anchor: a later `execute`
    * finds it and refetches the stored reply rather than recommitting.
+   *
+   * 日本語
+   * 実行中のコマンドに対するリーダーの受領。実行完了後にコミットされる。`execute` の冪等性の基準点:
+   * 後の `execute` はこれを見つけ、再コミットせずに保存済みの返信を取り直す。
+   * 【補足】Exclude<U, X> はユニオン型 U から X を除いた型（board_read は受領をコミットしないため除外）。
    */
   async commitInboundReceipt(params: {
     readonly commandId: string;
@@ -516,6 +615,9 @@ export class HostedSessionCommandSession {
   /**
    * `execute`'s first check: an inbound receipt for `commandId` exists and
    * its stored reply is the answer, again.
+   *
+   * 日本語
+   * `execute` の最初の確認: `commandId` の inbound 受領が存在すれば、その保存済み返信を再び回答とする。
    */
   async existingReply(
     commandId: string,
@@ -551,6 +653,23 @@ export class HostedSessionCommandSession {
    * decision 8's sends through the same three steps, its receipt
    * committed like a write; `plan_submit` (b3d) is refused
    * deterministically.
+   *
+   * 日本語
+   * 決定 3: リーダーによる 1 コマンドの実行。モデルのターンも系譜も無しに、このリーダーセッションの合流処理上で
+   * 動く。回答は次の 3 段階で導かれ、各段階は再生しても安定している:
+   *
+   * 1. コミット済みの inbound 受領があれば、保存されたものをバイト単位でそのまま再回答する。
+   * 2. そうでなければ、コマンド自身がコミットしたボード書き込み（派生 ID）を探し、残りを現在のボードに
+   *    対して再検証する。もう合わない箇所は「Not committed」と示す。
+   * 3. そうでなければ新規受理の条件判定: 送信者は開いているチームのメンバーで、そのチェーンの、実行中かつ
+   *    停止されていない先頭でなければならない。
+   *
+   * ボード読み取りは受領をコミットしない（何も変更せず、再実行はより新しいボードで回答してよい）。ボード書き込みは
+   * 拒否の返信も含め、同じ commandId で受領をコミットする。`member_message` は決定 8 の送信として同じ 3 段階を
+   * 通り、受領は書き込みと同様にコミットされる。`plan_submit`（b3d）は決定的に拒否される。
+   * 【補足】【注意: 実装との差異】実装では plan_submit は team_plan ドメインが有効なら teams.submitPlan で
+   * 実際に処理され、拒否されるのはドメイン未有効などの場合のみ（コメントは b3d 時点の記述と思われる）。
+   * 呼び出し元: hosted-harness-session/interaction-routes.ts（リレーの execute ルート）。
    */
   async execute(
     teams: HostedTeamSession,
@@ -569,6 +688,9 @@ export class HostedSessionCommandSession {
     // else has its own bookkeeping bug, so the command is rejected, never
     // run. A run that attached and since settled still proves its sender —
     // its fresh commands fail the running gate below instead.
+    // H4d-b の inbound 規則: 実行（run）はこのセッション自身の子実行で、送信者に（一度だけ）attach したもので
+    // なければならない。それ以外を指すリレーには自身の帳簿付けのバグがあるので、コマンドは拒否し、実行しない。
+    // attach した後に決着した実行も送信者の証明にはなる（その新しいコマンドは代わりに下の実行中ゲートで失敗する）。
     const runRecord = this.store.authority.extensionRecord(
       'child_run',
       params.childRunId,
@@ -590,6 +712,7 @@ export class HostedSessionCommandSession {
         `Session command ${params.commandId} names no run of this Session attached to ${params.senderSessionId}.`,
       );
     }
+    // 【補足】receipt: 返信を返す前に（board_read 以外は）inbound 受領をコミットするヘルパー。
     const receipt = async (
       reply: SessionCommandReply,
     ): Promise<SessionCommandReply> => {
@@ -605,6 +728,8 @@ export class HostedSessionCommandSession {
       }
       return reply;
     };
+    // 【補足】plan_submit: team_plan ドメインが無効なら拒否（ただし部分コミット済みなら Blocked で待たせる）。
+    // 引数は空でない plan だけを許可し、teams.submitPlan に委ねる。
     if (params.kind === 'plan_submit') {
       try {
         if (teams.plan(params.commandId) === undefined)
@@ -656,6 +781,7 @@ export class HostedSessionCommandSession {
       chains,
       params.childRunId,
     );
+    // 【補足】runsNow: 送信者がチェーンの先頭で、実行中かつ停止処理中でないか。即時実行関数式（IIFE）で計算している。
     const runsNow = (() => {
       if (membership === undefined) return false;
       const view = hostedMemberView(chains, membership.rootChildRunId);
@@ -687,6 +813,10 @@ export class HostedSessionCommandSession {
     // the create. An update writes one revision per `[self, ...blocks]`,
     // each under `${commandId}:${place + 1}` as the funnel does, so the
     // half-applied probe carries exactly that many landings.
+    // board_write: メンバーツールのスキーマにより `taskId` は文字列（"3" や "#3"）で届き、その有無で更新と作成を
+    // 区別する。更新は合流処理と同様に `[self, ...blocks]` ごとに 1 リビジョンを `${commandId}:${place + 1}` で
+    // 書くので、途中適用の調査はちょうどその数の書き込みを確認する。
+    // 【補足】derivedCommitted が true（既に一部書き込み済み）なら、送信者の資格チェックを省いて残りを完了させる。
     const updating =
       typeof params.args['taskId'] === 'string' &&
       params.args['taskId'].trim().length > 0;
@@ -742,6 +872,15 @@ export class HostedSessionCommandSession {
    * sender exactly like the board commands do; with sends already
    * committed the remaining ones go out as decision 8 says, whatever the
    * sender's own chain did since.
+   *
+   * 日本語
+   * 決定 8（b3c）: メンバーのメッセージをリーダーが実行する。再実行はまずコミット済みの受領で回答する（`execute`
+   * 呼び出し側の `existingReply` 分岐）。受領が無ければ、このコマンドの以前の実行が既にコミットしたメッセージ
+   * （名簿の各位置の `msgc_` エントリー）を調べ、中断前に届いた受信者は「届いた」と報告して二重送信しない。
+   * 初回の実行はボードコマンドと同じように送信者を条件判定する。既に送信がコミットされていれば、送信者自身の
+   * チェーンがその後どうなっていても、残りは決定 8 のとおりに送信される。
+   * 【補足】宛先 "*" はチーム全員（自分以外）へのブロードキャスト、それ以外は sanitizeName したメンバー名。
+   * 結果は受信者ごとの sent / not reached の行をまとめた返信になり、1 件も送れなければ refused になる。
    */
   private async executeMemberMessage(
     params: {
@@ -756,10 +895,13 @@ export class HostedSessionCommandSession {
     // Every early refusal is cut as a body would be: `maxArgsBytes` and
     // `maxReplyBytes` are both 64 KiB, so an interpolating refusal must
     // never outgrow what a receipt can hold (R1-1).
+    // 早期の拒否はすべて本文と同じように切り詰める: `maxArgsBytes` と `maxReplyBytes` はどちらも 64 KiB なので、
+    // 値を埋め込んだ拒否文が受領に収まる大きさを超えてはならない（R1-1）。
     const refused = (text: string): Promise<SessionCommandReply> =>
       receipt(refusedCommandReply(cutCommandReplyText(text)));
     const messageIdOf = (position: number): string =>
       memberMessageId({ leadSessionId, commandId: params.commandId, position });
+    // 【補足】committed: 以前の実行で既にメッセージがコミット済みの名簿位置（1 始まり）。
     const committed = new Set<number>();
     for (
       let position = 1;
@@ -863,6 +1005,7 @@ export class HostedSessionCommandSession {
         position: index + 1,
       });
     }
+    // 【補足】sendToRunningMember が届かなかった理由（reason）ごとの説明文。
     const notReachedText: Record<
       | 'finished'
       | 'ended'
@@ -924,6 +1067,8 @@ export class HostedSessionCommandSession {
     );
   }
 
+  // 【補足】既存のコマンドレコードを step 関数で次の状態に変換してコミットする共通処理。変化が無ければ
+  // （isDeepStrictEqual で同一）何もしない＝冪等。リビジョン番号を操作 ID に含める楽観的な更新。
   private revise(
     commandId: string,
     step: (previous: SessionCommand) => SessionCommand,
@@ -950,6 +1095,8 @@ export class HostedSessionCommandSession {
     });
   }
 
+  // 【補足】session_command ドメインに拡張レコードをコミットする。commandId 引数には実際は操作 ID
+  // （`${commandId}:N` など）が渡され、同じ操作の再コミットを authority 側で冪等に扱う【推測】。
   private async commit(
     record: SessionCommand,
     commandId: string,

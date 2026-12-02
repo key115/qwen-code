@@ -228,8 +228,9 @@ export async function openBrowserSecurely(
   } catch (_error) {
     // For Linux, try fallback commands if xdg-open fails
     // Linux では xdg-open が失敗したらフォールバックのコマンドを試す
-    // 【補足】gnome-open / kde-open はすぐ終了するオープナーなので完了を待つ（execFile）。
-    // ブラウザ本体（firefox 等）は終了まで戻らないため、起動できた時点で成功とみなす（launchDetached）。
+    // 【補足】gnome-open / kde-open は終了まで待ち（execFile）、ブラウザ本体（firefox 等）は
+    // 起動できた時点で成功とみなす（launchDetached）。
+    // 【推測】オープナーはすぐ終了するが、ブラウザ本体は閉じられるまで終了しないための使い分け。
     if (
       (platformName === 'linux' ||
         platformName === 'freebsd' ||

@@ -7,9 +7,24 @@
 import type { BridgeEvent } from '@qwen-code/acp-bridge/eventBus';
 import type { ServeSessionSupportedCommandsStatus } from '@qwen-code/acp-bridge/status';
 
+// 【補足】このファイルの役割: ワークスペースが「未信頼（untrusted）」のとき、セッション情報や
+// イベントから workflows 関連の要素（/workflows コマンド、workflow_mode 設定オプション、
+// 保存済みワークフロー一覧）を取り除く（redact）ユーティリティ群。
+// - 呼び出し元: serve/routes/session.ts、serve/routes/sse-events.ts、
+//   serve/routes/standalone-sessions.ts、serve/acp-http/dispatch.ts。
+// - どの関数も入力を変更せず、変更が必要な場合だけ新しいオブジェクトを返す（不変更新）。
+//   変更不要なら元の参照をそのまま返すので、呼び出し側は `===` で変化有無を判定できる。
+
 // The daemon's workspace trust verdict never reaches the ACP child's
 // workflow gate, so the daemon boundary redacts the surfaces itself with the
 // same fail-closed shape the child produces when its own gate denies them.
+//
+// 日本語
+// デーモンが下したワークスペースの信頼判定は ACP 子プロセス側のワークフローゲートには
+// 届かない。そのためデーモンの境界で自ら該当部分を取り除き、子プロセス自身のゲートが
+// 拒否したときと同じ「フェイルクローズ（fail-closed: 迷ったら無効側に倒す）」の形にそろえる。
+// 【補足】この関数はサポート済みコマンド状態から 'workflows' コマンドを除外し、
+// workflowsEnabled=false・savedWorkflows=[] に固定する。
 export function redactWorkflowsFromSupportedCommands(
   status: ServeSessionSupportedCommandsStatus,
 ): ServeSessionSupportedCommandsStatus {
@@ -23,6 +38,9 @@ export function redactWorkflowsFromSupportedCommands(
   };
 }
 
+// 【補足】configOptions から id === 'workflow_mode' の項目を除く。
+// ジェネリクス `<T extends {...}>` は「configOptions を持つ任意の型 T」を受け取り、
+// 同じ型 T を返すことを表す（Java の <T extends X> と同様の上限境界）。
 export function redactWorkflowModeFromConfigOptions<
   T extends { configOptions?: unknown[] | null },
 >(state: T): T {
@@ -35,6 +53,7 @@ export function redactWorkflowModeFromConfigOptions<
     : { ...state, configOptions };
 }
 
+// 【補足】セッションの state.configOptions に上記の除去を適用する薄いラッパー。
 export function redactWorkflowModeFromSessionState<
   T extends { state?: { configOptions?: unknown[] | null } },
 >(session: T): T {
@@ -43,6 +62,13 @@ export function redactWorkflowModeFromSessionState<
   return state === session.state ? session : { ...session, state };
 }
 
+// 【補足】SSE などで配信される 'session_update' イベント 1 件を対象に除去する。
+// イベントの data には 2 つの形がありうる:
+// - ラップ形式: data.update.sessionUpdate（ACP の通知形式そのまま）
+// - フラット形式: data.sessionUpdate
+// sessionUpdate が 'config_option_update' なら workflow_mode を、
+// 'available_commands_update' なら 'workflows' コマンドを取り除く。
+// 何も除去しなかった場合は元の event をそのまま返す（不要なコピーを避ける）。
 export function redactWorkflowsFromAvailableCommandsEvent<
   T extends { type: string; data: unknown },
 >(event: T): T {
@@ -77,6 +103,9 @@ export function redactWorkflowsFromAvailableCommandsEvent<
   return { ...event, data: { ...data, update: nextCandidate } };
 }
 
+// 【補足】セッションの再接続時に再生（replay）されるイベント配列
+// （compactedReplay / liveJournal / lifecycleReplay）すべてに上記イベント単位の除去を適用する。
+// 再生配列が 1 つも無ければ state の除去だけで済ませる。
 export function redactWorkflowsFromReplayArrays<
   T extends {
     state?: { configOptions?: unknown[] | null };
@@ -117,6 +146,8 @@ export function redactWorkflowsFromReplayArrays<
   };
 }
 
+// 【補足】unknown 値が「配列でない通常のオブジェクト」ならレコード型として返す型ガード的ヘルパー。
+// typeof null === 'object' になる JavaScript の仕様のため null を明示的に除外している。
 function asRecord(value: unknown): Record<string, unknown> | undefined {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
     ? (value as Record<string, unknown>)

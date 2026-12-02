@@ -4,6 +4,14 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: src/agents/runtime/agent-context.ts の単体テスト。
+// agent-context.ts は Node.js の AsyncLocalStorage（非同期処理をまたいで値を引き継ぐ仕組み。
+// Java の ThreadLocal に近いが、スレッドではなく async/await の呼び出しチェーン単位で値が見える）を使い、
+// 「今どのエージェントの中で実行中か」（agentId、入れ子の深さ、禁止ツール一覧、使用するモデルのビュー）を保持する。
+// 主な利用元: src/tools/agent/agent.ts（サブエージェント起動時の深さ制限）、src/core/coreToolScheduler.ts、
+// src/agents/runtime/agent-core.ts など。
+// 各 describe は「フレーム（runWith... で開始する実行範囲）の外では未設定、内側では見える、入れ子では内側が優先、
+// 並行実行では互いに混ざらない」という性質を、値の種類ごとに確認している。
 import { describe, expect, it } from 'vitest';
 import {
   canSpawnNestedAgent,
@@ -27,6 +35,7 @@ import {
   type ContentGeneratorConfig,
 } from '../../core/contentGenerator.js';
 
+// 【補足】テスト用のモデルビューを作るヘルパー。同一性（toBe）の比較に使うだけなので中身は最小限。
 function makeView(model: string): RuntimeContentGeneratorView {
   return {
     contentGenerator: { tag: model } as unknown as ContentGenerator,
@@ -37,6 +46,7 @@ function makeView(model: string): RuntimeContentGeneratorView {
   };
 }
 
+// 【補足】エージェントごとの禁止ツール一覧（disallowedTools）の伝播を検証する。
 describe('agent-context (disallowedTools)', () => {
   it('is undefined outside any frame', () => {
     expect(getCurrentAgentDisallowedTools()).toBeUndefined();
@@ -69,6 +79,8 @@ describe('agent-context (disallowedTools)', () => {
   });
 });
 
+// 【補足】現在のエージェント ID の伝播を検証する。await や setTimeout をまたいでも値が保たれること、
+// Promise.all で並行に走る 2 つのフレームが互いの値を見ないこと（AsyncLocalStorage の分離）を確認する。
 describe('agent-context (agentId)', () => {
   it('returns null outside any frame', () => {
     expect(getCurrentAgentId()).toBeNull();
@@ -114,6 +126,7 @@ describe('agent-context (agentId)', () => {
   });
 });
 
+// 【補足】サブエージェントが親と別のモデルを使う場合の ContentGenerator ビューの伝播を検証する。
 describe('agent-context (runtimeView)', () => {
   it('returns undefined outside any frame', () => {
     expect(getRuntimeContentGenerator()).toBeUndefined();
@@ -176,6 +189,8 @@ describe('agent-context (runtimeView)', () => {
   });
 });
 
+// 【補足】agentId と runtimeView は同じフレームに同居する。片方だけを上書きする入れ子のフレームを作っても、
+// もう片方の値は外側から引き継がれることを確認する。
 describe('agent-context (merging)', () => {
   it('runtimeView wrap preserves agentId from outer frame', async () => {
     const view = makeView('inner-model');
@@ -206,6 +221,8 @@ describe('agent-context (merging)', () => {
   });
 });
 
+// 【補足】入れ子の深さ（depth）の検証。最上位のサブエージェントが 0、その子が 1、孫が 2 と自動で増える。
+// runWithAgentContext の第 3 引数 depthOverride で深さを固定できる（再開時に使用）。
 describe('agent-context (depth) — #3731 Phase 3', () => {
   it('returns 0 outside any frame', () => {
     expect(getCurrentAgentDepth()).toBe(0);
@@ -267,6 +284,9 @@ describe('agent-context (depth) — #3731 Phase 3', () => {
   });
 });
 
+// 【補足】深さから「子エージェントを起動してよいか」を判定する関数群の検証。
+// spawnBlockReason は起動不可の理由を返す: 'depth'（深さ上限）→ 'teammate'（チームメイトは起動不可）→
+// 'fork'（フォーク内は起動不可）の順に判定し、問題なければ null。
 describe('agent-context (nesting predicates)', () => {
   it('isTopLevelSession: true outside any frame, false inside one', async () => {
     expect(isTopLevelSession()).toBe(true);

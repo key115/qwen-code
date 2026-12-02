@@ -18,9 +18,10 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 // 【補足】ACP の `_meta` に呼び出しコンテキストを載せる際のキー。
 export const INVOCATION_CONTEXT_META_KEY = 'qwen-code/invocation';
 // 【補足】以下 2 つは、親プロセス（daemon / acp-bridge）が子の ACP エージェントに「信頼された親」であることを
-// 証明するための能力（capability）トークンの受け渡しに使うキーと環境変数名。【推測】環境変数で秘密を渡し、
-// 子は起動時にそれを読み取って process.env から削除する（acpAgent.ts）。秘密を含むため
-// ./sanitize-child-env.ts で孫プロセスへの環境変数から除去される。
+// 証明するための能力（capability）トークンの受け渡しに使うキーと環境変数名。環境変数で秘密を渡し
+// （例: packages/acp-bridge/src/channel-startup.ts）、子は起動時にそれを読み取って process.env から削除する
+// （packages/cli/src/acp-integration/acpAgent.ts）。秘密を含むため ./sanitize-child-env.ts で
+// 孫プロセスへの環境変数から除去される。
 export const PRIVATE_PARENT_CAPABILITY_META_KEY =
   'qwen-code/private-parent-capability';
 export const PRIVATE_ACP_CAPABILITY_ENV = 'QWEN_CODE_PRIVATE_ACP_CAPABILITY';
@@ -36,7 +37,7 @@ export interface InvocationContextV1 {
   readonly workflowModeWriteAllowed?: boolean;
 }
 
-// 【補足】チャンネル（Slack・チャットアプリ等の外部チャット連携）から起動されたワークフローの起点情報。
+// 【補足】チャンネル（packages/channels/* の Telegram・DingTalk・Feishu 等の外部チャット連携）から起動されたワークフローの起点情報。
 // バックグラウンドで動くワークフローの結果をどのチャット／スレッドに返すか（配送先）を表す。
 export interface ChannelWorkflowOrigin {
   readonly channelName: string;

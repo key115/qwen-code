@@ -680,8 +680,8 @@ let parserInitFailed = false;
  *   2. 初期化中なら同じ initPromise を返して完了を待たせる。
  *   3. web-tree-sitter 本体と tree-sitter-bash の 2 つの WASM を読み込み、Parser を生成する。
  *   4. 失敗時は状態を破棄して parserInitFailed = true にし、以後の再試行をしない。
- * packages/core/src/index.ts から initShellAstParser として公開され、起動時の事前ウォームアップ
- * にも使われる【推測】。
+ * packages/core/src/index.ts から initShellAstParser として公開され、
+ * packages/cli/src/ui/opentui/start-opentui-ui.tsx の起動処理で事前ウォームアップに使われる。
  */
 export async function initParser(): Promise<void> {
   if (parserInstance) return;
@@ -799,7 +799,7 @@ const CHILD_STATEMENT =
   /^(?:pipeline|list|subshell|compound_statement|negated_command)$/;
 /**
  * Collect all descendant nodes of given types. （指定した型の子孫ノードをすべて集める。）
- * 【補足】再帰ではなく明示的なスタックで深さ優先探索する（深いネストでのスタックオーバーフロー回避）。
+ * 【補足】再帰ではなく明示的なスタックで深さ優先探索する（【推測】深いネストでのスタックオーバーフロー回避）。
  * outermostOnly=true の場合、一致したノードの内側には潜らない（最も外側のものだけ集める）。
  */
 function collectDescendants(
@@ -906,7 +906,7 @@ function beforeTerminator(args: string[]): string[] {
 }
 
 // 【補足】--help / --version が（オプションとして）指定されているか。指定されていると本来の
-// 動作をせず説明を出すだけの可能性があるが、ツールによっては無視されることもあるため、
+// 動作をせず説明を出すだけの可能性があるが、【推測】ツールによっては無視されることもあるため、
 // 呼び出し側では read-only でも write でもなく 'unknown' に倒す材料として使う。
 // valueOptions に挙げたオプションの直後の値（例: `-o --help`）は除外する。
 function hasHelp(args: string[], valueOptions: string[] = []): boolean {
@@ -947,12 +947,13 @@ function evaluateOutputOption(args: string[], long = true, short = true) {
 }
 
 // 【補足】git コマンドの安全性判定。手順:
-//   1. 引数なし / --version は read-only。先頭がオプション（例: `git -c x=y ...`）は unknown
-//      （-c で任意の設定＝任意コマンド実行を注入できるため）。
+//   1. 引数なし / --version は read-only（`--help` 単独も read-only）。先頭がオプション
+//      （例: `git -c x=y ...`）は unknown（【推測】-c 等で設定を注入すると任意コマンド実行になりうるため）。
 //   2. invokesHelper: 外部ヘルパー起動オプションや、署名検証を伴う %G? 系フォーマット等の有無。
-//   3. 書き込み系サブコマンドは write。ただし --help や --dry-run / -n 付きは unknown。
+//   3. 書き込み系サブコマンドは write。ただし --help や --dry-run 付き（add/clean/mv/push/rm は -n も）は unknown。
 //   4. 読み取り系リストに無いサブコマンドは unknown。
-//   5. diff/log/show の --output、blame の --output は出力ファイルへの書き込み扱い。
+//   5. diff/log/show の --output は出力ファイルへの書き込み扱い（値が欠ければ unknown）。
+//      blame の --output は unknown。
 //   6. remote と branch はアクション／フラグ次第で読み取りにも書き込みにもなるので個別に判定。
 // 呼び出し元: evaluateCommandSafety()。
 function evaluateGitSafety(args: string[]): ShellCommandSafety {
@@ -1176,7 +1177,8 @@ function evaluateSubstitutions(node: SyntaxNode): ShellCommandSafety {
 //      uniq / tee / dd / 対話的ページャ等 / その他）。
 //   2. 引数を検査する系のコマンドで引数に変数展開等があれば、read-only を unknown に格下げ。
 //   3. 書き込み判定でも --help 付きなら unknown（ただし個別関数で既に考慮済みのものは除く）。
-//   4. `FOO=bar cmd` のような環境変数付き実行は unknown（PAGER や GIT_* 等で挙動が変わるため）。
+//   4. `FOO=bar cmd` のような環境変数付き実行は最低でも unknown（write はそのまま）
+//      （【推測】PAGER や GIT_* 等で挙動が変わりうるため）。
 //   5. リダイレクトとコマンド置換の判定を mergeSafety で合成して返す。
 // 呼び出し元: evaluateStatementSafety()。
 function evaluateCommandSafety(commandNode: SyntaxNode): ShellCommandSafety {
@@ -1423,7 +1425,6 @@ export async function classifyShellCommandSafetyInDirectory(
  *   - Redirections (>, >>)
  *   - Command substitution ($(), ``)
  *   - Sub-shells, heredocs, etc.
- *
  *
  * 日本語
  * シェルコマンドが読み取り専用かを AST ベースで判定する。

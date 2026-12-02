@@ -79,6 +79,7 @@ const sessionContext = new AsyncLocalStorage<DebugLogSession | false>();
 
 // 【補足】環境変数 QWEN_DEBUG_LOG_FILE でファイル出力の有効／無効を判定する。
 // 未設定なら無効、"0" "false" "off" "no"（大小文字・前後空白は無視）なら無効、それ以外は有効。
+// デバッグモード時は packages/cli/src/config/config.ts が未設定の場合に '1' を設定する。
 export function isDebugLogFileEnabled(): boolean {
   const value = process.env['QWEN_DEBUG_LOG_FILE'];
   if (!value) return false;

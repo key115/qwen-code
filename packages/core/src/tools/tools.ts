@@ -1026,8 +1026,10 @@ export interface ToolResult {
  * JSON Schema 内の `$ref` による循環を検出する。schema: JSON Schema のルート。
  * 戻り値: 循環が見つかれば `true`、そうでなければ `false`。
  * 【補足】深さ優先探索（DFS）。pathRefs は現在の探索経路上の $ref（ここに再登場したら循環）、
- * visitedRefs は探索済みの $ref（再探索を省く）。MCP ツール等の外部スキーマで、循環参照のため
- * 検証や変換が無限再帰に陥るのを防ぐ目的で使われる【推測】。
+ * visitedRefs は探索済みの $ref（再探索を省く）。
+ * 【補足】呼び出し元: packages/core/src/core/llm-chat.ts の maybeIncludeSchemaDepthContext()。
+ * API がスキーマ深さ/不正引数エラーを返したとき、循環スキーマを持つツールを列挙し、
+ * excludeTools での無効化を勧めるメッセージをエラーに付け加える（診断用途）。
  */
 export function hasCycleInSchema(schema: object): boolean {
   function resolveRef(ref: string): object | null {
@@ -1766,7 +1768,8 @@ export enum ToolConfirmationOutcome {
   Cancel = 'cancel',
 }
 
-// 【補足】ツールの種類。権限判定（例: プランモードで編集系を禁止）、並列実行可否、UI のアイコン表示などに使う。
+// 【補足】ツールの種類。権限判定、副作用の有無（下の MUTATOR_KINDS）、並列実行可否
+// （下の CONCURRENCY_SAFE_KINDS）などの判断に使う。
 export enum Kind {
   Read = 'read',
   Edit = 'edit',
@@ -1797,7 +1800,8 @@ export const MUTATOR_KINDS: Kind[] = [
  * 日本語
  * 並行実行しても安全なツールの種類（純粋な読み取りで、書き込みなし）。Kind.Think は、一部の Think ツールが
  * ディスクに書き込む（例: save_memory、todo_write）ため除外している。
- * 【補足】coreToolScheduler.ts が同一ターン内の複数ツール呼び出しを並列実行してよいかの判断に使う【推測】。
+ * 【補足】packages/core/src/core/coreToolScheduler.ts が、同一バッチ内の複数ツール呼び出しを
+ * 並列実行してよいかの判断に使う（`CONCURRENCY_SAFE_KINDS.has(kind)`）。
  */
 export const CONCURRENCY_SAFE_KINDS: ReadonlySet<Kind> = new Set([
   Kind.Read,

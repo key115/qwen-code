@@ -4,10 +4,23 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: テーマ設定で使われる色文字列（16 進カラーコード、Ink の色名、CSS の色名）を
+// 検証・正規化するユーティリティ群。
+// - resolveColor(): 任意の色文字列を Ink（ターミナル UI ライブラリ）の <Text color> に渡せる形へ変換する。
+//   ui/themes/theme.ts の Theme._resolveColor() や ui/utils/software-cursor.ts から使われる。
+// - isValidColor(): カスタムテーマの検証用（resolveColor と同じ判定規則）。
+// - toHex() / interpolateColor(): 色を #rrggbb に揃え、2 色を RGB 空間で線形補間する。
+//   toHex は ui/opentui/theme.ts や ui/opentui/mod-band.tsx から使われる。
 import { createDebugLogger } from '@qwen-code/qwen-code-core';
 
 // Mapping from common CSS color names (lowercase) to hex codes (lowercase)
 // Excludes names directly supported by Ink
+//
+// 日本語
+// よく使われる CSS 色名（小文字）から 16 進カラーコード（小文字）への対応表。
+// Ink がそのまま扱える色名（red、blue など）は含めない。
+// 【補足】Readonly<Record<string, string>> は「キーも値も string の読み取り専用オブジェクト」の型。
+// Java の Collections.unmodifiableMap(Map<String, String>) に近いが、制約はコンパイル時の型チェックのみ。
 export const CSS_NAME_TO_HEX_MAP: Readonly<Record<string, string>> = {
   aliceblue: '#f0f8ff',
   antiquewhite: '#faebd7',
@@ -180,8 +193,13 @@ export const INK_SUPPORTED_NAMES = new Set([
  * Checks if a color string is valid (hex, Ink-supported color name, or CSS color name).
  * This function uses the same validation logic as the Theme class's _resolveColor method
  * to ensure consistency between validation and resolution.
- * @param color The color string to validate.
- * @returns True if the color is valid.
+ *
+ * 日本語
+ * 色文字列が有効か（16 進表記、Ink が扱える色名、CSS 色名のいずれか）を判定する。
+ * 検証と変換の結果が食い違わないよう、Theme クラスの _resolveColor メソッドと同じ判定規則を使う。
+ * 【補足】resolveColor() と違い、無効でも警告ログは出さない。
+ * @param color The color string to validate.（検証する色文字列）
+ * @returns True if the color is valid.（有効なら true）
  */
 export function isValidColor(color: string): boolean {
   const lowerColor = color.toLowerCase();
@@ -211,13 +229,22 @@ export function isValidColor(color: string): boolean {
   }
 
   // 4. Not a valid color
+  // 4. どれにも当てはまらなければ無効な色とする。
   return false;
 }
 
 /**
  * Resolves a CSS color value (name or hex) into an Ink-compatible color string.
- * @param colorValue The raw color string (e.g., 'blue', '#ff0000', 'darkkhaki').
- * @returns An Ink-compatible color string (hex or name), or undefined if not resolvable.
+ *
+ * 日本語
+ * CSS の色値（色名または 16 進表記）を Ink で使える色文字列に変換する。
+ * 【補足】変換規則の例:
+ *   - '#FF0000' → '#ff0000'（小文字化。3 桁/6 桁以外の 16 進表記は undefined）
+ *   - 'Blue' → 'blue'（Ink の色名はそのまま小文字で返す）
+ *   - 'darkkhaki' → '#bdb76b'（CSS 色名は CSS_NAME_TO_HEX_MAP で 16 進に変換）
+ *   - 解決できない値は警告ログを出して undefined を返す。
+ * @param colorValue The raw color string (e.g., 'blue', '#ff0000', 'darkkhaki').（変換前の色文字列）
+ * @returns An Ink-compatible color string (hex or name), or undefined if not resolvable.（Ink 用の色文字列。解決できなければ undefined）
  */
 export function resolveColor(colorValue: string): string | undefined {
   const lowerColor = colorValue.toLowerCase();
@@ -238,17 +265,18 @@ export function resolveColor(colorValue: string): string | undefined {
   // 日本語
   // 2. 小文字にした色名が Ink で使えるか調べる。
   else if (INK_SUPPORTED_NAMES.has(lowerColor)) {
-    return lowerColor; // Use Ink name directly
+    return lowerColor; // Use Ink name directly（Ink の色名をそのまま使う）
   }
   // 3. Check if it's a known CSS name we can map to hex
   //
   // 日本語
   // 3. 16 進の色に対応付けられる既知の CSS 色名か調べる。
   else if (CSS_NAME_TO_HEX_MAP[lowerColor]) {
-    return CSS_NAME_TO_HEX_MAP[lowerColor]; // Use mapped hex
+    return CSS_NAME_TO_HEX_MAP[lowerColor]; // Use mapped hex（対応表の 16 進値を使う）
   }
 
   // 4. Could not resolve
+  // 4. 解決できなかった。デバッグログに警告を残して undefined を返す。
   debugLogger.warn(
     `[ColorUtils] Could not resolve color "${colorValue}" to an Ink-compatible format.`,
   );
@@ -257,6 +285,11 @@ export function resolveColor(colorValue: string): string | undefined {
 
 // Basic Ink color names that resolveColor passes through as names rather than
 // hex. Needed so interpolateColor can blend them numerically.
+//
+// 日本語
+// resolveColor が 16 進に変換せず色名のまま返す、Ink の基本色名の対応表。
+// interpolateColor が数値として色を混ぜられるようにするために必要。
+// 【補足】実際のターミナルでの色は端末のパレット設定に依存するため、ここの値は代表的な近似値。
 const INK_NAME_TO_HEX: Readonly<Record<string, string>> = {
   black: '#000000',
   red: '#ff0000',
@@ -281,6 +314,11 @@ const INK_NAME_TO_HEX: Readonly<Record<string, string>> = {
 /**
  * Resolves any accepted color string to a 6-digit hex (#rrggbb), or undefined
  * if it cannot be parsed into RGB.
+ *
+ * 日本語
+ * 受け付けられる任意の色文字列を 6 桁の 16 進表記（#rrggbb）に変換する。RGB として解釈できなければ undefined。
+ * 【補足】処理の流れ: resolveColor() で正規化（失敗時は元の文字列のまま）→ 3 桁表記 '#abc' は
+ * 各桁を重ねて '#aabbcc' に展開 → 色名なら INK_NAME_TO_HEX で 16 進に変換する。
  */
 export function toHex(color: string): string | undefined {
   const resolved = (resolveColor(color) ?? color).toLowerCase();
@@ -302,10 +340,15 @@ export function toHex(color: string): string | undefined {
 
 /**
  * Linearly blends two colors in RGB space.
- * @param color1 Returned (unchanged) when factor <= 0.
- * @param color2 Returned (unchanged) when factor >= 1.
- * @param factor Blend amount in [0, 1] from color1 toward color2.
- * @returns A #rrggbb hex string, or '' if either color cannot be parsed.
+ *
+ * 日本語
+ * 2 つの色を RGB 空間で線形補間（混色）する。
+ * 【補足】例: interpolateColor('#000000', '#ffffff', 0.5) → '#808080'。
+ * 各チャンネル（R/G/B）を a + (b - a) * factor で計算し、四捨五入して 0〜255 に収める。
+ * @param color1 Returned (unchanged) when factor <= 0.（factor が 0 以下ならこの値を変換せずそのまま返す）
+ * @param color2 Returned (unchanged) when factor >= 1.（factor が 1 以上ならこの値を変換せずそのまま返す）
+ * @param factor Blend amount in [0, 1] from color1 toward color2.（color1 から color2 へ寄せる割合。0〜1）
+ * @returns A #rrggbb hex string, or '' if either color cannot be parsed.（#rrggbb 形式の文字列。どちらかの色を解釈できなければ空文字列）
  */
 export function interpolateColor(
   color1: string,

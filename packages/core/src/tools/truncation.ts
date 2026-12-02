@@ -834,7 +834,7 @@ function generatePreview(content: string): string {
 
 // 【補足】内容が JSON なら、値の代わりに「構造のサンプル」（各階層の先頭 8 キー / 配列の先頭 2 行、
 // 深さ 3 まで、長い文字列は 120 文字で省略）を作る。巨大な JSON の全体像をモデルに伝えるため。
-// 1MB 超、JSON の形でない、解析失敗、結果が maxChars を超える場合は undefined（通常のプレビューを使う）。
+// 100 万文字超、JSON の形でない、解析失敗、結果が maxChars を超える場合は undefined（通常のプレビューを使う）。
 function structuredPreview(
   content: string,
   maxChars = PREVIEW_SIZE_CHARS,

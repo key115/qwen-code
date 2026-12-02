@@ -31,6 +31,16 @@ import {
 import { fileChangeOwnerSessionId } from './workspace-file-changes';
 import styles from './SubagentDetail.module.css';
 
+// 【補足】このファイルの役割: サブエージェント（親エージェントの Agent ツール呼び出しで起動された子エージェント）
+// の実行内容を右パネルで詳しく表示する。親セッションのツール呼び出し ID（rootToolCallId）から
+// デーモンにサブエージェントのセッションを問い合わせ（resolveSubagentSession）、そのセッションに
+// 別の DaemonSessionProvider で接続してトランスクリプト（会話記録）・状態・トークン数・停止ボタンを表示する。
+// 主な呼び出し元: ./ArtifactPanel.tsx（activeTab.kind === 'subagent'）。
+// 構成: SubagentDetail（解決・ポーリング・接続）→ SubagentDetailContent（表示本体）。
+
+// 【補足】SubagentResolution はデーモンの resolveSubagentSession() の結果（子セッション ID と状態・計測値）。
+// SubagentMetrics は表示用に、ツール出力の実行サマリーと解決結果をまとめた値。
+
 interface SubagentResolution {
   sessionId: string;
   status: string;
@@ -48,6 +58,10 @@ interface SubagentMetrics {
   cachedTokens?: number;
 }
 
+// 【補足】表示用メトリクスを組み立てる。優先順位:
+// 所要時間 = ツール出力 rawOutput.executionSummary.totalDurationMs → ツールの終了-開始時刻 → 解決結果の値。
+// トークン数 = executionSummary の値 → 解決結果の値。
+// rawOutput は型が不明（unknown 相当）なので typeof で 1 段ずつ確認してから読む。
 function getSubagentMetrics(
   rootTool: ACPToolCall,
   resolution: SubagentResolution,
@@ -83,10 +97,13 @@ function getSubagentMetrics(
   };
 }
 
+// 【補足】詳細ビュー用の接続 clientId を毎回ランダムに作る（再試行時は新しい ID で別接続にする）。
 function createDetailClientId(): string {
   return `subagent-detail:${randomUUID()}`;
 }
 
+// 【補足】メッセージ一覧から、指定 callId のツール呼び出し（サブエージェントの起点）を探す。
+// 親セッションの最新状態（ツールの終了時刻・出力など）を反映するために使う。テストからも使われる公開関数。
 export function findSubagentRootTool(
   messages: readonly Message[],
   rootToolCallId: string,
@@ -101,6 +118,8 @@ export function findSubagentRootTool(
   return undefined;
 }
 
+// 【補足】状態文字列を表示ラベルに変換する。'success'/'canceled' のような表記揺れも吸収し、
+// 未知の値は「実行中」扱いにする。`ReturnType<typeof useI18n>['t']` は useI18n() の戻り値の t の型。
 function statusLabel(status: string, t: ReturnType<typeof useI18n>['t']) {
   switch (status) {
     case 'completed':
@@ -119,6 +138,9 @@ function statusLabel(status: string, t: ReturnType<typeof useI18n>['t']) {
   }
 }
 
+// 【補足】サブエージェントのセッションに接続済みの DaemonSessionProvider の内側で描画される表示本体。
+// トランスクリプトのブロックをアニメーションフレーム単位でまとめて取得し（高頻度更新の描画負荷を抑える）、
+// メッセージ一覧に変換して MessageList で表示する。ターンごとの成果物・ファイル変更も集計する。
 function SubagentDetailContent({
   rootTool,
   resolution,
@@ -170,6 +192,7 @@ function SubagentDetailContent({
   const [stopping, setStopping] = useState(false);
   const [stopError, setStopError] = useState('');
 
+  // 【補足】このサブエージェントのセッションの成果物を親（パネル側）へ通知し、アンマウント時は空にする。
   useEffect(() => {
     const sessionId = connection.sessionId;
     if (!sessionId) return;
@@ -179,6 +202,9 @@ function SubagentDetailContent({
     };
   }, [artifacts, connection.sessionId, onArtifactsChange]);
 
+  // 【補足】右パネルでレビュー（差分）を開くとき、フィルター前のターンの全変更（unfilteredChanges）を
+  // 添え、どのセッション由来か（sourceSessionId）も付けて親へ渡す。最新の messages 等は ref 経由で読み、
+  // コールバックを毎回作り直さないようにしている。
   const reviewSourceRef = useRef({ messages, artifactsByTurn });
   reviewSourceRef.current = { messages, artifactsByTurn };
   const handleRightPanelOpen = useCallback(
@@ -209,12 +235,15 @@ function SubagentDetailContent({
     ],
   );
 
+  // 【補足】実行が終わったら「停止中」表示と停止エラーをリセットする。
   useEffect(() => {
     if (isRunning) return;
     setStopping(false);
     setStopError('');
   }, [isRunning]);
 
+  // 【補足】停止ボタン。キャンセルが受け付けられた場合は、実行状態が終了に変わるまで「停止中」のまま待つ
+  // （上の effect が解除する）。受け付けられなければ即座に戻し、例外時はエラーを表示する。
   const handleStop = async () => {
     if (stopping || !onStop) return;
     setStopping(true);
@@ -250,6 +279,9 @@ function SubagentDetailContent({
     />
   );
 
+  // （下の JSX コメントの訳）この詳細ビューは、サブエージェントのセッション用に独自の
+  // DaemonSessionProvider の下で動く。App 側の登録用マウントはメインセッションしか対象にしないため、
+  // このセッションが報告した成果物はここで登録する。
   return (
     <div className={styles.detail}>
       {/* The detail view runs under its own DaemonSessionProvider for the
@@ -300,6 +332,10 @@ function SubagentDetailContent({
   );
 }
 
+// 【補足】公開コンポーネント。props:
+// - sessionId: 親セッション ID、rootToolCallId: サブエージェントを起動したツール呼び出し ID。
+// - initialRootTool: タブを開いた時点のツール呼び出し情報（親のトランスクリプトに見つからない場合の代替）。
+// - onOpenSubagent: さらに入れ子のサブエージェントを開くためのコールバック。
 export function SubagentDetail({
   sessionId,
   rootToolCallId,
@@ -336,10 +372,13 @@ export function SubagentDetail({
     parentBlocks,
     parentBlockChangeSummary,
   );
+  // 【補足】今表示中の親セッションと同じなら、親のトランスクリプトから最新のツール情報を取る。
   const rootTool =
     (parentConnection.sessionId === sessionId
       ? findSubagentRootTool(parentMessages, rootToolCallId)
       : undefined) ?? initialRootTool;
+  // 【補足】instance.key を増やすと解決処理と DaemonSessionProvider が作り直される（再試行用）。
+  // availability はデーモンの利用可否（接続できるか）を購読するためのコントローラー。
   const [instance, setInstance] = useState(() => ({
     key: 0,
     clientId: createDetailClientId(),
@@ -348,6 +387,12 @@ export function SubagentDetail({
   const [resolution, setResolution] = useState<SubagentResolution>();
   const [loadError, setLoadError] = useState(false);
 
+  // 【補足】サブエージェントのセッション解決とポーリングの effect。
+  // - 成功: 結果を保存。まだ実行中（running）なら 3 秒後に再取得し、状態・計測値を更新し続ける。
+  // - 失敗: デーモン停止中なら何もしない（復帰時に再取得）。それ以外は 3 秒間隔で最大 3 回再試行し、
+  //   一度も成功していなければ読み込みエラー表示、成功済みで実行中なら 30 秒間隔で再試行を続ける。
+  // - デーモンが利用可能に戻ったら、未解決か実行中のときに即時再取得する。取得中なら完了後に再実行する
+  //   （refreshOnRecovery）。inFlight は同時に 1 つしか要求しないためのフラグ。
   useEffect(() => {
     let cancelled = false;
     let hasResolved = false;
@@ -452,6 +497,9 @@ export function SubagentDetail({
     return <div className={styles.state}>{t('subagent.detailsLoading')}</div>;
   }
 
+  // 【補足】解決したサブエージェントのセッションに接続する。subagentTranscriptMode="full" で
+  // サブエージェント内部のやり取りも省略せず受け取る。workflowRunId を持つ（ワークフローから起動された）
+  // サブエージェントは個別に停止させないため、停止ボタン（onStop）を渡さない。
   return (
     <DaemonSessionProvider
       key={`${instance.key}:${resolution.sessionId}`}

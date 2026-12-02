@@ -66,8 +66,10 @@
 // 切り替わるとき）で、古いサイドカーを消してから新しいものを書き込むために呼ばれている。
 //
 // 【補足】このファイルの役割: 上記サイドカー（runtime.json）の書き込み・読み取り・削除を行う。
-// 書き込み側: packages/core/src/config/config.ts（セッション開始時・切り替え時）。
-// 読み取り側: packages/core/src/services/sessionService.ts（セッション一覧などで実行中かを判定）。
+// 書き込み側: packages/core/src/config/config.ts（セッション開始時・startNewSession() での切り替え時）、
+// packages/cli/src/ui/opentui/opentui-runtime.ts。
+// 読み取り側: packages/core/src/services/sessionService.ts（セッション一覧などで実行中かを判定）、
+// packages/core/src/services/worktreeSessionService.ts。
 // 生存確認用のトークン（proc_start, pid_ns）は packages/core/src/utils/process-liveness.ts が提供する。
 import * as fs from 'node:fs/promises';
 import * as os from 'node:os';

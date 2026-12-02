@@ -18,9 +18,16 @@
 // 以前スキルのプロンプトに文章で書いていた `gh` コマンドはこれらが引き受ける。
 // 二つ目のプロバイダーである Aone Code を追加するときも、スキルの説明やサブコマンドを変えずに済む。
 // docs/design/2026-08-13-review-platform-provider-abstraction.md 参照。
+//
+// 【補足】このファイルの役割: レビュー対象プラットフォーム（GitHub / Aone）を抽象化する型定義だけを集めたファイル。
+// 実行時のコードは COMMENT_KINDS 定数のみで、他は TypeScript のコンパイル時にだけ存在する型（JS 出力からは消える）。
+// - 実装: github.ts（githubReader）と aone.ts（aoneReader）。選択は registry.ts の getPlatformReader()。
+// - 利用側: fetch-pr.ts / pr-context.ts / issue-context.ts / comment-body.ts など commands/review/ 配下のサブコマンド。
+// 利用側は `import type` で型だけを読み込むことが多い（実行時の依存を作らない ESM/TS の書き方）。
 
 /** A code-review platform. */
 // コードレビュー用プラットフォーム。
+// 【補足】文字列リテラル型のユニオン。Java の enum に近いが、実体はただの文字列で、この 2 値以外は代入できない。
 export type PlatformKind = 'github' | 'aone';
 
 /** Repository coordinates on a host. `host` is lowercased, port allowed. */
@@ -60,6 +67,8 @@ export interface ClosingIssueRef {
   ownerRepo: string;
 }
 
+// 【補足】Issue に付いたコメント 1 件。LinkedIssue.comments の要素で、github.ts / aone.ts の getIssue() が
+// プラットフォーム固有の形式（GitHub の author.login、Aone の author.name など）からこの形に変換する。
 export interface IssueComment {
   author: string;
   body: string;
@@ -80,6 +89,9 @@ export interface LinkedIssue {
 /** Which comment collection an id belongs to (shapes differ per platform). */
 // コメント ID が属するコレクション。
 // 返される形式はプラットフォームによって異なる。
+// 【補足】`as const` で配列を読み取り専用のタプル型 readonly ['review','inline','issue'] にし、
+// `(typeof COMMENT_KINDS)[number]` で要素型のユニオン 'review' | 'inline' | 'issue' を取り出す。
+// 実行時の値（CLI 引数の検証などに使う配列）と型を 1 か所で定義できる定石。comment-body.ts が両方を import している。
 export const COMMENT_KINDS = ['review', 'inline', 'issue'] as const;
 export type CommentKind = (typeof COMMENT_KINDS)[number];
 
@@ -121,6 +133,7 @@ export interface ReviewContextVerdict {
   author: string;
   body: string;
   /** APPROVED | CHANGES_REQUESTED | COMMENTED | DISMISSED | PENDING | … */
+  // 判定の状態（承認、変更要求、コメントのみ、却下、保留中 など）。Aone の台帳用要約は常に 'COMMENTED' として扱う。
   state: string;
   submittedAt: string;
   /** The head commit the verdict was submitted against, when the platform
@@ -203,6 +216,10 @@ export interface FetchMeta {
 // レビュープラットフォームの読み取り側。
 // 投稿や監査などの書き込み操作は、初めて必要になるプロバイダーと一緒に追加する。
 // インターフェースには現在実際に使う操作だけを含める。
+// 【補足】Java のインターフェースと同様の役割だが、TypeScript は構造的型付けなので、implements を書かなくても
+// 同じ形のオブジェクト（githubReader / aoneReader のオブジェクトリテラル）がそのまま適合する。
+// 戻り値 void の ensureAuthenticated() に、文字列を返す aone-client.ts の ensureAoneAuthenticated を割り当てられるのも
+// TypeScript の互換規則（void を返す関数型には任意の戻り値の関数を代入できる）による。
 export interface ReviewPlatformReader {
   readonly kind: PlatformKind;
 

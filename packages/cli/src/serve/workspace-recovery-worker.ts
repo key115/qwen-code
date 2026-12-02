@@ -4,6 +4,19 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: マネージドエージェントサーバー（Java、packages/managed-agent-server）が
+// ワークスペースの「リカバリーバンドル」（ワークスペースのファイル・ファイル履歴・セッションのジャーナル等の
+// 検証済みスナップショット）を作成（capture）または検証（verify）するために起動する子プロセスの本体。
+// - 起動経路: Java 側の adapters/.../workspace/LocalRecoveryWorker.java が
+//   `node <cli> --workspace-recovery-worker` を実行し、packages/cli/src/cli.ts が
+//   runWorkspaceRecoveryWorker() を呼ぶ。
+// - 通信: 標準入出力上の 1 行 1 JSON の RPC（このワーカーが要求を出し、親（Java）が応答する逆向き RPC）。
+//   メソッド例: context / sessions / transaction / resource / asset / assetLookup / assetPage /
+//   sessionComplete / invalidate / finish / failure。
+// - ファイル操作は ./workspace-recovery-bundle.ts（LocalRecoveryBundle）、
+//   セッション単位の整合性検証は ./workspace-recovery-session.ts（verifyRecoverySession）が担う。
+// 失敗時は短いエラーコード（英小文字・数字・_）を親へ通知し、終了コード 1 で終わる。
+
 import { createHash } from 'node:crypto';
 import { realpath } from 'node:fs/promises';
 import { join, isAbsolute } from 'node:path';
@@ -27,6 +40,13 @@ import {
   type RecoverySessionIO,
 } from './workspace-recovery-session.js';
 
+// 【補足】親から `context` RPC で受け取る、今回のリカバリー操作の全体情報。
+// - mode: 'capture'（バンドル作成）か 'verify'（作成済みバンドルの検証）。
+// - request: 操作 ID、テナント/ストレージ ID、元ワークスペース（sourceRoot）、バンドル出力先（bundleRoot）、
+//   ファイル履歴ディレクトリ（fileHistoryRoot）など。
+// - migration: ワークスペース移行時のみ。移行先ルートと、移行先に置かれるマーカーファイルの期待値。
+// - sourceDigest / sessionCount: 親が把握しているセッション集合のダイジェストと件数（最後に突き合わせる）。
+// - capture: verify 時に、検証対象となる封印（seal）済み capture の操作 ID とマニフェストのダイジェスト。
 interface RecoveryContext {
   protocol: 'workspace-recovery/1';
   mode: 'capture' | 'verify';
@@ -49,6 +69,8 @@ interface RecoveryContext {
   sessionCount: number;
   capture: null | { operationId: string; manifestDigest: string };
 }
+// 【補足】`sessions` RPC で得るセッション 1 件分。sourceJson（元の JSON 文字列）とそのダイジェスト、
+// および解析済みの source を持ち、sources() で三者が一致するか検証する。
 interface SourceRow {
   sessionId: string;
   sourceDigest: string;
@@ -56,6 +78,14 @@ interface SourceRow {
   source: RecoverySessionSource;
 }
 
+// 【補足】標準入出力を使った同期的（1 度に 1 要求）な RPC クライアントを作る。
+// 処理の流れ:
+//   1. 連番 id を付けた `{"id","method","params"}` を 1 行の JSON として output に書く。
+//   2. input から改行（バイト値 10 = '\n'）が来るまで読み溜める（24 MiB を超えたら異常として中断）。
+//   3. 応答の id が要求と一致し、余分なデータが残っていないことを確認する。
+//   4. error があればそのコードを例外にし、result が無ければ不正応答として例外にする。
+// busy フラグで同時呼び出しを禁止している（応答に順序以外の対応付けが無いため、並行すると取り違える）。
+// 呼び出し元: runWorkspaceRecoveryWorker()（process.stdin / process.stdout を渡す）。
 export function createRecoveryRpc(
   input: Readable,
   output: Writable,
@@ -107,6 +137,9 @@ export function createRecoveryRpc(
   };
 }
 
+// 【補足】親から受け取った Base64 文字列をデコードし、厳密に検証する。
+// サイズ上限（16 MiB / Base64 で 24 MiB）、正規形の Base64 であること（再エンコードで一致）、
+// 長さと SHA-256 ダイジェストが期待値と一致することを確認する。破損・改ざんデータをバンドルに入れないため。
 function decoded(value: string, digest: string, byteLength: number): Buffer {
   if (
     !Number.isSafeInteger(byteLength) ||
@@ -125,6 +158,10 @@ function decoded(value: string, digest: string, byteLength: number): Buffer {
   return bytes;
 }
 
+// 【補足】セッション一覧をページング（1 ページ最大 32 件）で取得する非同期ジェネレーター（async function*）。
+// `for await (const row of sources(rpc))` で 1 件ずつ取り出せる（Java の Iterator を非同期にしたもの）。
+// セッション ID が昇順で重複しないこと、sourceJson のダイジェストと内容が一致すること、
+// 次ページのカーソルが最後の ID と一致することを検証し、不整合なら例外にする。
 async function* sources(rpc: RecoveryRpc): AsyncGenerator<SourceRow> {
   let afterSessionId: string | null = null;
   let previous = '';
@@ -152,6 +189,13 @@ async function* sources(rpc: RecoveryRpc): AsyncGenerator<SourceRow> {
   } while (afterSessionId !== null);
 }
 
+// 【補足】verifyRecoverySession（workspace-recovery-session.ts）に渡す I/O 実装を、1 セッション分作る。
+// capture モードと verify モードで振る舞いが対になっている:
+//   - capture: 親から RPC でデータ（トランザクション・リソース・公開オブジェクト等）を取得し、
+//     本体を bundle.blob() で authority/objects/<sha256> に保存、メタデータを bundle.asset() で親に記録する。
+//   - verify: bundle.lookup() で記録済みメタデータを引き、bundle.readBlob() でバンドル上の実ファイルを読んで
+//     ダイジェストを検証し、同じメタデータを asset() で再登録（一致確認）する。
+// どちらのモードでも verifyRecoverySession からは同じデータが見えるので、検証ロジックを共通化できる。
 function sessionIO(
   row: SourceRow,
   bundle: LocalRecoveryBundle,
@@ -176,6 +220,8 @@ function sessionIO(
             transaction.byteLength,
           );
           const path = await bundle.blob(bytes);
+          // 【補足】分割代入の残余（...metadata）で、巨大な Base64 本体だけを除いたメタデータを作る。
+          // 本体は blob として別ファイルに保存済みなので、asset には path だけを記録する。
           const { recordBytesBase64: _bytes, ...metadata } = transaction;
           await bundle.asset('transaction', [sessionId, String(revision)], {
             type: 'transaction',
@@ -321,6 +367,18 @@ function sessionIO(
   };
 }
 
+// 【補足】リカバリーワーカーのメイン処理。処理の流れ:
+//   1. `context` を取得して検証し、LocalRecoveryBundle を初期化（ルートの重なり・不正パスを検査）。
+//   2. 移行（migration）時は QWEN_HOME 環境とファイル履歴ディレクトリの位置が一致するか確認。
+//   3. verify ならマニフェストを読み込んで context と突き合わせ、capture ならワークスペース全体を
+//      バンドルの workspace/ と比較・記録（compareTree）。
+//   4. 全セッションについて、ファイル履歴の比較（capture 時）と verifyRecoverySession による検証を行い、
+//      sessions.ndjson を書き出す（verify 時は内容のハッシュ・件数をマニフェストと照合）。
+//   5. セッション集合のダイジェスト・件数が親の期待値と一致するか確認。
+//   6. capture 時は元ファイルを再確認（recheck）し、作業中に変化していないこと（source_drift でないこと）を確かめる。
+//   7. census() でバンドル内の全エントリが記録済み asset と一致するか数え上げ、assets.ndjson を書き出す/照合する。
+//   8. capture 時はマニフェストを書き出し、最後に `finish` を RPC して結果を返す。
+// 元ワークスペースが作業中に変わった（source_drift）等の場合、capture 中なら `invalidate` を通知してから再送出する。
 export async function runRecoveryWorker(rpc: RecoveryRpc): Promise<unknown> {
   let capturing = false;
   try {
@@ -342,6 +400,9 @@ export async function runRecoveryWorker(rpc: RecoveryRpc): Promise<unknown> {
       context.request.sourceRoot,
       context.request.fileHistoryRoot,
     );
+    // 【補足】移行時は、このプロセスの ~/.qwen（QWEN_HOME で明示された絶対パス）が実パスであり、
+    // その配下の file-history が context の fileHistoryRoot と同じ場所であることを要求する。
+    // Windows / macOS はファイルシステムが通常大文字小文字を区別しないため、比較も区別しない。
     if (context.migration) {
       const home = Storage.getGlobalQwenDir()
         .replace(/\/+/g, '/')
@@ -380,6 +441,8 @@ export async function runRecoveryWorker(rpc: RecoveryRpc): Promise<unknown> {
     } else await bundle.compareTree(context.request.sourceRoot, 'workspace');
     const sourceHash = createHash('sha256');
     let sessionCount = 0;
+    // 【補足】セッションを 1 件ずつ検証しながら、sessions.ndjson の 1 行（sourceJson + 改行）を生成するジェネレーター。
+    // capture では publish() がこれを消費してファイルに書き、verify では長さを数えるだけに使う。
     const sessionChunks = async function* () {
       for await (const row of sources(rpc)) {
         if (context.mode === 'capture')
@@ -443,6 +506,8 @@ export async function runRecoveryWorker(rpc: RecoveryRpc): Promise<unknown> {
       }
     }
     const entries = await bundle.census();
+    // 【補足】親に記録された asset を全ページ取得し、assets.ndjson の各行を生成する。
+    // verify 時は各 asset を親へ再送（`asset` RPC）して、検証側の記録にも反映させる。
     const assetChunks = async function* () {
       let afterKey: string | null = null;
       do {
@@ -507,6 +572,7 @@ export async function runRecoveryWorker(rpc: RecoveryRpc): Promise<unknown> {
         )
       ).digest;
     } else manifestDigest = context.capture!.manifestDigest;
+    // 【補足】マニフェスト等の書き込み後に再度 census() し、最終状態のバンドルに未宣言のファイルが無いことを確認する。
     await bundle.census();
     return await rpc('finish', {
       manifestDigest,
@@ -531,6 +597,10 @@ export async function runRecoveryWorker(rpc: RecoveryRpc): Promise<unknown> {
   }
 }
 
+// 【補足】`--workspace-recovery-worker` のエントリポイント（packages/cli/src/cli.ts から呼ばれる）。
+// 失敗時はエラーメッセージがそのままコード形式（/^[a-z0-9_]{1,64}$/）ならそれを、
+// OS エラー（errno コード付き）なら bundle_io_failed、それ以外なら protocol_validation_failed を
+// `failure` RPC で親へ通知し、標準エラーに詳細を出して終了コードを 1 にする。
 export async function runWorkspaceRecoveryWorker(): Promise<void> {
   const rpc = createRecoveryRpc(process.stdin, process.stdout);
   try {

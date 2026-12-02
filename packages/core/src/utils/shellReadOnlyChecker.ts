@@ -121,7 +121,8 @@ const SAFE_SED_OPTION = /^(?:-[nErsuz]|--(?:quiet|silent))$/;
 const ENV_ASSIGNMENT_REGEX = /^[A-Za-z_][A-Za-z0-9_]*=/;
 // 【補足】不正な位置にある制御演算子（`&&`, `||`, `|`, `;`, `&` など）を検出する正規表現。
 // 例: 先頭や `(` 直後の演算子、演算子の連続、末尾のパイプ/&&/||。
-// 構文的におかしいコマンドは splitCommands() の分割結果が信用できないため、最初に拒否する。
+// isShellCommandReadOnly() の冒頭でこれにマッチしたら拒否する（【推測】構文的におかしいコマンドは
+// splitCommands() の分割結果が信用できないため）。
 const MALFORMED_CONTROL_OPERATOR =
   /(?:^|[({])\s*(?:&&|\|\||\|&|[|;&])|(?:&&|\|\||\|&|[|;&])\s+(?:&&|\|\||\|&|[|;&])|(?!(?:&&|\|\||\|&))[|;&]{2}|[|;&]{3,}|(?:\|&?|&&|\|\|)\s*[)}]*\s*$/;
 
@@ -271,7 +272,7 @@ function evaluateGitBranchArgs(args: string[]): boolean {
 //      （`-c key=value` などで設定を差し替えられるのを防ぐ）。while だが 1 周目で必ず return する。
 //   2. サブコマンドが READ_ONLY_GIT_SUBCOMMANDS に含まれるか確認。
 //   3. `--` より前のオプションに外部ヘルパー起動系や `git grep -O`（ページャーで開く）があれば拒否。
-//   4. サブコマンド後の --help / --version も拒否（ヘルプはページャーや man を起動し得るため）。
+//   4. サブコマンド後の --help / --version も拒否（【推測】ヘルプはページャーや man を起動し得るため）。
 //   5. remote / branch は専用関数で、blame/diff/log/show は `--output`（ファイル書き出し）を拒否。
 function evaluateGitCommand(tokens: string[]): boolean {
   let index = 1;
@@ -372,7 +373,7 @@ function evaluateShellSegment(segment: string): boolean {
   if (root !== tokens[0]) return false;
 
   const normalizedRoot = root.toLowerCase();
-  // 【補足】大文字を含むコマンド名（`CAT` 等）は拒否。大文字小文字を区別しない FS では別物を指し得るため。
+  // 【補足】大文字を含むコマンド名（`CAT` 等）は拒否。【推測】大文字小文字を区別しない FS では別物を指し得るため。
   if (root !== normalizedRoot) return false;
   // 【補足】awk/find/git/sed では、空文字引数、変数展開やグロブ（`\0` 目印付き）、
   // ブレース展開（`{a,b}`）を含む引数を拒否する。展開後の値が静的に分からず、

@@ -4,6 +4,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: タスクボードの「項目 (item)」共通処理（board-lock.ts のロック・コレクション
+// ディレクトリ管理）を、ask（asks.ts）を題材に検証する単体テスト。
+// ボードは ~/.qwen 配下に 1 項目 1 JSON ファイルで保存され、複数のプロセス（別ランタイムの CLI や
+// エージェント）が同時に読み書きし得る。そのため、宛先チェック、壊れたレコードのスキップ、
+// ID とファイル名の一致検証、ロック保持中の再確認（TOCTOU 対策）、整理 (prune) 結果の報告を確かめる。
+// 本体の利用元: packages/cli/src/commands/board.ts（packages/core/src/board.ts サブパス経由）。
 import * as fs from 'node:fs/promises';
 import * as os from 'node:os';
 import * as path from 'node:path';
@@ -18,6 +24,7 @@ import {
 } from './asks.js';
 import { getCollectionDir } from './board-lock.js';
 
+// 【補足】asks.test.ts と同じく、Storage.getGlobalQwenDir をテスト用一時ディレクトリへ差し替える部分モック。
 vi.mock('../../config/storage.js', async (importOriginal) => {
   const original =
     await importOriginal<typeof import('../../config/storage.js')>();
@@ -34,6 +41,9 @@ vi.mock('../../config/storage.js', async (importOriginal) => {
   };
 });
 
+// 【補足】lockProbe はモック内とテスト本体で共有する観測用の状態。vi.mock のファクトリは import より前に
+// 巻き上げ実行されるため、通常の const は参照できない。vi.hoisted で同じく巻き上げて共有している
+// （AGENTS.md の「vi.mock が使う値は vi.hoisted() で用意する」というルールに対応）。
 // Observability only: every `lockfile.lock` call still goes to the real
 // implementation. A prune that reaches for the item lock tells the test it has
 // finished scanning, which is what makes "the record is re-read under the lock"
@@ -49,6 +59,10 @@ const lockProbe = vi.hoisted(() => ({
   reached: undefined as (() => void) | undefined,
 }));
 
+// 【補足】proper-lockfile（ファイルベースのプロセス間ロックのライブラリ）の lock を包み、
+// 監視対象パス (lockProbe.path) のロック取得が始まったら lockProbe.reached を呼んで通知する。
+// 実際のロック処理は本物 (actual.lock) にそのまま委譲する。
+// `Parameters<typeof actual.lock>` は関数の引数型をタプルとして取り出すユーティリティ型。
 vi.mock('proper-lockfile', async (importOriginal) => {
   const actual = await importOriginal<typeof import('proper-lockfile')>();
   return {
@@ -85,6 +99,8 @@ describe('board asks', () => {
     await fs.rm(tmpDir, { recursive: true, force: true });
   });
 
+  // 【補足】検証内容: 回答・辞退できるのは宛先 (to) のアクターだけで、送信者 (api) が回答しようとすると
+  // 拒否されること。宛先なら answered / declined に遷移すること。
   it('lets only the addressed actor answer or decline', async () => {
     const ask = await createAsk({
       board: 'demo',
@@ -110,6 +126,8 @@ describe('board asks', () => {
     ).resolves.toMatchObject({ state: 'declined', reason: 'not now' });
   });
 
+  // 【補足】検証内容: 未知のスキーマや空オブジェクトのファイルが混ざっても、一覧は例外にせず
+  // 正常なレコードだけを返すこと。
   it('skips malformed records in list operations', async () => {
     await createAsk({
       board: 'demo',
@@ -137,6 +155,9 @@ describe('board asks', () => {
     ]);
   });
 
+  // 【補足】検証内容: ファイル名の ID と中身の id が食い違うレコード（改ざんや書き損じ）は一覧から除外し、
+  // 更新操作では「does not match its filename」で拒否すること。食い違いを許すと、ある ID への操作が
+  // 別ファイルを書き換えるといった混乱が起きるため。
   it('rejects records whose id does not match the filename', async () => {
     const firstAsk = await createAsk({
       board: 'demo',
@@ -166,6 +187,15 @@ describe('board asks', () => {
     );
   });
 
+  // 【補足】検証内容: 期限切れ項目の整理 (pruneAsks) が、「ロック取得前に読んだ内容」ではなく
+  // 「ロックを保持した状態で読み直した内容」で削除可否を判断すること（TOCTOU: 確認と使用の間の競合対策）。
+  // 手順:
+  // 1. 別ランタイムを装って proper-lockfile で項目ファイルを直接ロックする。
+  // 2. pruneAsks を開始し、それがロック取得を試みた（= 走査を終えて待ちに入った）ことを lockProbe で検知する。
+  // 3. その間に ask の期限を延長して書き戻し（再オープン）、ロックを解放する。
+  // 4. prune は何も削除せず ([])、ask は open のまま残ることを確認する。
+  // Promise.race で「prune がロック待ちに入った」と「prune が先に終わってしまった」のどちらが先かを判定し、
+  // 後者ならロックを待たない実装なのでテストを失敗させる。
   it('re-checks prune eligibility while holding the item lock', async () => {
     const ask = await createAsk({
       board: 'demo',
@@ -236,6 +266,7 @@ describe('board asks', () => {
     await expect(listAsks('demo')).resolves.toMatchObject([{ state: 'open' }]);
   });
 
+  // 【補足】検証内容: 整理で削除した項目を、ファイル名ではなくレコードの ID で報告すること。
   it('reports pruned items by id, not by filename', async () => {
     const ask = await createAsk({
       board: 'demo',

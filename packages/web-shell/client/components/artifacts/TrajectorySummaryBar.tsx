@@ -25,13 +25,25 @@ import {
 import { Popover, PopoverContent, PopoverTrigger } from '../ui/popover';
 import styles from './TrajectorySummaryBar.module.css';
 
-/** Same rounding as the table: 999,950 tokens already reads as `1.0M`. */
+// 【補足】このファイルの役割: 軌跡（trajectory）パネル上部の集計バー。読み込んだレコードの経過時間・
+// アクティブ時間・モデル応答時間・リクエスト数・ツール数・トークン数を 1 行で表示し、右側に
+// 警告チップ（ポップオーバー）、失敗のみ表示の切り替え、追従状態ピル（live / paused など）、
+// 再読み込みボタン、「このビューについて（About）」ポップオーバーを並べる。
+// 主な呼び出し元: ./TrajectoryPanel.tsx（<TrajectorySummaryBar ... />）。集計値は
+// ../../trajectory/summarizeTrajectory.ts、ピル状態と警告は ../../trajectory/trajectory-status.ts が作る。
+
+// 【補足】トークン数を 1.2k / 3.4M のような短い表記にする。toFixed(1) で 999,950 以上は
+// 1000.0k ではなく 1.0M になるよう閾値を合わせている。./TrajectoryDetail.tsx などからも使われる。
+/** Same rounding as the table: 999,950 tokens already reads as `1.0M`. （表と同じ丸め方: 999,950 トークンは既に `1.0M` と表示する） */
 export function compactTokens(value: number): string {
   if (value >= 999_950) return `${(value / 1_000_000).toFixed(1)}M`;
   if (value >= 1_000) return `${(value / 1_000).toFixed(1)}k`;
   return String(value);
 }
 
+// 【補足】About ポップオーバーに出す補足情報。pages: 読み込んだページ数、searchExcluded: 検索対象から
+// 外れた（切り詰められた）件数、executionsOmitted / executionsOutside: 実行一覧で省略された件数 /
+// 読み込み範囲外の件数。TrajectoryPanel.tsx が組み立てて渡す。
 export interface TrajectoryAboutInfo {
   pages: number;
   searchExcluded: number;
@@ -43,6 +55,14 @@ export interface TrajectoryAboutInfo {
  * One line above the strip: what the loaded records add up to, whether the
  * panel is following the session, and anything that needs attention. Every
  * caveat about scope lives behind the About button rather than on screen.
+ *
+ * 日本語
+ * ストリップ（タイムライン）の上の 1 行: 読み込んだレコードの合計、パネルがセッションに追従しているか、
+ * 注意が必要な事項を表示する。範囲に関する注意書きはすべて画面上ではなく About ボタンの奥に置く。
+ *
+ * 【補足】主な props: pill / onPill は追従状態ピルとそのクリック（一時停止・再開）、warnings は
+ * 警告一覧、onRetry / onRefresh / onReturnToLatest は警告内のボタン操作、failuresOn /
+ * onToggleFailures は「失敗だけを表示」フィルターの状態と切り替え。
  */
 export function TrajectorySummaryBar({
   summary,
@@ -66,17 +86,22 @@ export function TrajectorySummaryBar({
   onRefresh: () => void;
   onReturnToLatest: () => void;
   canRefresh: boolean;
-  /** An earlier window is on screen: a refresh would leave it for the latest. */
+  /** An earlier window is on screen: a refresh would leave it for the latest. （過去のウィンドウを表示中。再読み込みすると最新側へ移ってしまう） */
   history: boolean;
   failuresOn: boolean;
   onToggleFailures: () => void;
   about: TrajectoryAboutInfo;
 }) {
   const { t, language } = useI18n();
+  // 【補足】中国語 UI では「ラベル→値」、それ以外では「値→ラベル」の順で並べる（stat() 参照）。
   const labelFirst = language.startsWith('zh');
   const failures = summary ? summary.requestFailures + summary.toolFailures : 0;
   // A read that just failed leaves the records as they were, so the chip alone
   // would go unnoticed; it is also announced.
+  //
+  // 日本語
+  // 読み込みが失敗してもレコードは元のまま残るため、チップだけでは気付かれない。
+  // そのため role="alert" で読み上げも行う。
   const failureAlert = warnings
     .map((warning) =>
       warning.kind === 'refresh-failed' || warning.kind === 'navigation-failed'
@@ -107,6 +132,8 @@ export function TrajectorySummaryBar({
     );
   };
 
+  // 【補足】下の JSX 内の英語コメント（失敗ボタン付近）の訳: 「フィルターが有効な間は表示し続ける。
+  // 失敗が無いウィンドウでも、フィルターを解除するボタンが見えるようにするため」。
   return (
     <div className={styles.bar}>
       <div
@@ -219,6 +246,8 @@ export function TrajectorySummaryBar({
           // A read in progress only marks it busy: `disabled` would drop the
           // focus of a reader who just pressed it. An earlier window has
           // nothing to refresh at all.
+          // （読み込み中は aria-disabled で「使えない」と示すだけにする。`disabled` にすると押した直後の
+          // フォーカスが失われるため。過去のウィンドウ表示中は再読み込みする対象が無いので disabled）
           disabled={history}
           aria-disabled={!canRefresh}
           aria-label={t('common.refresh')}
@@ -247,6 +276,8 @@ export function TrajectorySummaryBar({
   );
 }
 
+// 【補足】追従状態を示すピル型ボタン。state ごとにアイコン（live は点滅、paused は一時停止、
+// history は時計、それ以外は回転するローダー）を変え、クリックで一時停止 / 最新へ戻る操作をする。
 function StatusPill({
   state,
   onClick,
@@ -259,6 +290,9 @@ function StatusPill({
   const label = t(`trajectory.pill.${state}`);
   // While following, connecting or on the way back to the latest records, the
   // pill pauses; otherwise it returns to the latest.
+  //
+  // 日本語
+  // 追従中・接続中・最新レコードへ戻る途中であれば、ピルは一時停止の操作になる。それ以外では最新へ戻る。
   const action =
     state === 'paused' || state === 'history'
       ? t('trajectory.pill.resume')
@@ -291,6 +325,9 @@ function StatusPill({
   );
 }
 
+// 【補足】警告ポップオーバー内の 1 項目。TrajectoryWarning は kind で判別するユニオン型
+// （discriminated union）で、switch の各 case で kind ごとの文言とボタンを返す。
+// 失敗が再試行可能（partial / unreadable）なら「再試行」、そうでなければ「最新へ戻る」。
 function WarningItem({
   warning,
   onRetry,
@@ -359,6 +396,8 @@ function WarningItem({
   }
 }
 
+// 【補足】About ポップオーバーの中身。範囲の説明と各指標の意味、条件付きの注意書き（タイミング不明の
+// 件数、検索対象外の件数、実行一覧の範囲外・省略件数）を並べる。空文字は filter(Boolean) で除外する。
 function AboutContent({
   summary,
   about,

@@ -14,6 +14,11 @@ import {
   TooltipTrigger,
 } from './ui/tooltip';
 
+// 【補足】このファイルの役割: 入力欄（composer）のツールバーに表示する「どのワークスペース宛てか」を示す
+// 小さなチップ。呼び出し元は client/components/ChatEditor.tsx（ツールバーの `workspace` アクション）。
+// 色分けには WorkspaceAccent.module.css のプリセット色クラスを使う。
+
+// 【補足】チップ内に表示するフォルダのインライン SVG アイコン。
 function WorkspaceFolderIcon() {
   return (
     <svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
@@ -40,6 +45,21 @@ function WorkspaceFolderIcon() {
  * sidebar session-group dots) tints the folder icon and the chip background, so
  * the chip stays distinguishable from other panes' chips even in the icon-only
  * compact state — where every workspace would otherwise show the same folder.
+ *
+ * 日本語
+ * 分割ビュー（split view）の各ペインのセッションがどのワークスペースに属するかを示す、
+ * 操作できない小さなチップ。{@link GitBranchIndicator} と対になる表示で、どちらも入力欄の
+ * ツールバーに並ぶ。複数ワークスペースを扱うデーモンでのみ表示され（ペインの入力欄が `workspace`
+ * ツールバーアクションを有効にする）、メッセージがどのワークスペースに送られるかを明確にする。
+ * cwd の完全なパスは（git ブランチのチップと同様に）ホバー時のツールチップに出すので、
+ * 名前が省略表示（…）になったり、狭い入力欄（画面分割・モバイル）でアイコンだけに縮んだりしても確認できる。
+ *
+ * ワークスペースごとに固定の `color`（ペインヘッダーやサイドバーのセッショングループの点と同じパレット）で
+ * フォルダアイコンとチップ背景を色付けする。これにより、アイコンだけのコンパクト表示でも
+ * 他のペインのチップと見分けられる（色が無ければどのワークスペースも同じフォルダに見えてしまう）。
+ *
+ * 【補足】引数: name=表示名、title=ツールチップに出す完全な cwd、ariaLabel=読み上げ用ラベル、
+ * color=アクセント色（任意）、compact=アイコンのみ表示にするか。
  */
 export function WorkspaceIndicator({
   name,
@@ -54,6 +74,7 @@ export function WorkspaceIndicator({
   color?: DaemonSessionGroupPresetColor;
   compact?: boolean;
 }) {
+  // 【補足】条件付きのクラス名を配列に並べ、filter(Boolean) で空文字を除いてから空白で連結する定番パターン。
   const className = [
     styles.workspaceChip,
     compact ? styles.workspaceChipCompact : '',

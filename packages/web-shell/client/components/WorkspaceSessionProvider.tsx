@@ -38,6 +38,23 @@ import {
 } from './managed/managed-session-storage';
 import type { WebShellSessionAdapter } from '../daemon/session/session-adapter.js';
 
+// 【補足】このファイルの役割: App（Web Shell 本体）の外側に置かれ、「どのワークスペース/セッションを
+// 開くか」を確定させてから DaemonSessionProvider ＋ App を描画するゲート（門番）コンポーネント群。
+// - 呼び出し元: client/index.tsx（埋め込み用公開コンポーネント）と client/main.tsx（スタンドアロン起動）。
+// - 構成:
+//   1. WorkspaceSessionProvider: URL ナビゲーションが有効なら WebShellNavigationBoundary で URL から
+//      対象（sessionId/workspaceId/workspaceCwd/sessionContext）を解決してから次へ渡す。
+//   2. ResolvedWorkspaceSessionProvider: コンテキストの矛盾チェックと、standalone（ワークスペースに属さない）
+//      セッション用ゲートを使うかの振り分け。
+//   3. WorkspaceSessionProviderWorkspace: デーモンの capabilities を待ち、ワークスペースの存在確認・
+//      ロック対象ワークスペースの自動登録を行い、DaemonSessionProvider で App を包む。
+//   4. StandaloneSessionGate: standalone セッションをデーモンに問い合わせ（作成中ならバックオフ付きで
+//      再試行）、見つからない/アーカイブ済み/エラーの各状態を画面で案内する。
+// - 失敗時は WorkspaceUnavailableState（./WorkspaceUnavailableState.tsx）で再試行等のボタンを出す。
+// - managedAgentProvider（マネージドエージェント）経由の画面ではデーモンのワークスペースが存在しないため、
+//   デーモン前提の門禁（ゲート）をスキップする（managedProvided の判定）。
+
+// 【補足】テーマ未指定時は Dark、言語は正規化して返す小さなヘルパー。
 function surfaceTheme(theme: WebShellTheme | undefined): WebShellTheme {
   return theme ?? WebShellThemeId.Dark;
 }
@@ -48,6 +65,8 @@ function surfaceLanguage(
   return normalizeLanguage(language);
 }
 
+// 【補足】App 用 props にテーマ/言語が無ければ、外側（chrome＝周辺 UI）のテーマ/言語で補う。
+// props 側の指定が優先（?? は左辺が null/undefined のときだけ右辺を使う）。
 function withChrome(
   props: WebShellProps,
   theme: WebShellTheme | undefined,
@@ -60,6 +79,10 @@ function withChrome(
   };
 }
 
+// 【補足】主な props: sessionId/workspaceId/workspaceCwd/sessionContext=開く対象、
+// lockWorkspaceCwd=このワークスペースに固定する（未登録なら自動登録する）、sessionAdapter=standalone
+// セッションを独自に扱うアダプター、viewHidden=App を描画しない（プロバイダーだけ維持）、
+// webShellProps=App にそのまま渡す props。
 interface WorkspaceSessionProviderProps {
   viewHidden?: boolean;
   urlNavigation?: WebShellUrlNavigationOptions;
@@ -77,6 +100,9 @@ interface WorkspaceSessionProviderProps {
   webShellProps: WebShellProps;
 }
 
+// 【補足】公開エントリ。urlNavigation があれば、URL を正とするナビゲーション境界の子として
+// 解決済みターゲットを受け取り（render props パターン: 子に関数を渡す）、onSessionIdChange も
+// URL 更新を伴う版に差し替える。
 export function WorkspaceSessionProvider(props: WorkspaceSessionProviderProps) {
   if (!props.urlNavigation)
     return <ResolvedWorkspaceSessionProvider {...props} />;
@@ -121,8 +147,12 @@ function ResolvedWorkspaceSessionProvider(
   const webShellProps = withChrome(appProps, chromeTheme, chromeLanguage);
   const onSessionIdChange = appProps.onSessionIdChange;
   const attachedStandaloneSessionIdRef = useRef<string | undefined>(undefined);
+  // 【補足】attachedStandaloneSessionIdRef: App 自身が新規作成して接続済みの standalone セッション ID。
+  // これと一致する場合は、デーモンへの存在確認を省略してよい（作成直後で確実に存在するため）。
   // Keep an initially-needed standalone gate mounted so later context switches
   // preserve the provider and App subtree it resolved.
+  // （一度必要になった standalone ゲートはマウントしたままにし、後でコンテキストが切り替わっても、
+  // ゲートが解決したプロバイダーと App のサブツリーを保持する〔再マウントで状態を失わないため〕。）
   const standaloneGateActiveRef = useRef(sessionContext?.kind === 'standalone');
   const handleSessionIdChange = useCallback<
     NonNullable<WebShellProps['onSessionIdChange']>
@@ -143,6 +173,9 @@ function ResolvedWorkspaceSessionProvider(
     },
     [onSessionIdChange],
   );
+  // 【補足】描画中に ref を更新している（state ではないので再レンダーは起きない）:
+  // - standalone でない、または接続済み ID が現在の sessionId と違えば、接続済み情報を破棄する。
+  // - standalone かつ未接続の sessionId なら、以後 standalone ゲートを有効にする。
   if (
     sessionContext?.kind !== 'standalone' ||
     (attachedStandaloneSessionIdRef.current !== undefined &&
@@ -157,6 +190,8 @@ function ResolvedWorkspaceSessionProvider(
     standaloneGateActiveRef.current = true;
   }
   const t = useTranslator(surfaceLanguage(webShellProps.language));
+  // 【補足】ワークスペース以外のコンテキスト（standalone 等）なのにワークスペース指定もある、という
+  // 矛盾した指定はエラー画面にする。
   const contextConflictsWithWorkspace =
     sessionContext?.kind !== undefined &&
     sessionContext.kind !== 'workspace' &&
@@ -213,6 +248,9 @@ function WorkspaceSessionProviderWorkspace({
   const workspace = useWorkspace();
   const availability = useDaemonAvailabilityController();
   const workspaceActions = useWorkspaceActions();
+  // 【補足】usePrimaryNewSession: 「ワークスペースが見つからない」画面で新規セッションを選んだとき true になり、
+  // 指定を無視して主ワークスペースで新規セッションを開く。対象指定が変われば effect で false に戻す。
+  // registeredWorkspace/registrationErrorCwd/registrationRef: lockWorkspaceCwd の自動登録の結果・失敗・進行中 Promise。
   const [usePrimaryNewSession, setUsePrimaryNewSession] = useState(false);
   const [registeredWorkspace, setRegisteredWorkspace] = useState<{
     requestedCwd: string;
@@ -230,6 +268,9 @@ function WorkspaceSessionProviderWorkspace({
     () => setUsePrimaryNewSession(false),
     [sessionContext, sessionId, lockWorkspaceCwd, workspaceCwd, workspaceId],
   );
+  // 【補足】実際に使う対象の決定。cwd の優先順位は lockWorkspaceCwd → workspaceCwd → sessionContext.cwd。
+  // cwd が決まれば workspaceId は使わない。pathWorkspace は capabilities の一覧（または主ワークスペース）から
+  // cwd で引いたもの、targetWorkspace は最終的に開くワークスペース（見つからなければ undefined）。
   const effectiveSessionId = usePrimaryNewSession ? undefined : sessionId;
   const effectiveWorkspaceCwd = usePrimaryNewSession
     ? undefined
@@ -270,6 +311,9 @@ function WorkspaceSessionProviderWorkspace({
       );
   const t = useTranslator(surfaceLanguage(webShellProps.language));
 
+  // 【補足】lockWorkspaceCwd がデーモンにまだ登録されていなければ addWorkspace(..., { persist: true }) で
+  // 自動登録する。Promise を registrationRef に保存して同じ cwd への二重登録を防ぎ、cancelled フラグで
+  // effect 再実行・アンマウント後の state 更新を防ぐ。永続化されなかった場合は失敗として扱う。
   useEffect(() => {
     if (!lockWorkspaceCwd || !workspace.capabilities || pathWorkspace) return;
     if (registeredWorkspace?.requestedCwd === lockWorkspaceCwd) return;
@@ -302,6 +346,7 @@ function WorkspaceSessionProviderWorkspace({
           await workspace.refreshCapabilities?.();
         } catch {
           // Registration succeeded; a later capabilities refresh can reconcile.
+          // （登録自体は成功している。capabilities の再取得に失敗しても、後の再取得で整合が取れる。）
         }
       })
       .catch(() => {
@@ -327,6 +372,14 @@ function WorkspaceSessionProviderWorkspace({
   // 但这些门禁不能被「宿主注入了 provider」整体关掉——本组件在 App 之上，普通本地会话分支同样经过这里。
   // 因此按 App 的同一份选择规则判定当前渲染的是不是 managed 视图（managed=1，或在默认为 managed home 的
   // 页面且 URL 未写 managed=0）；本地会话目标（chat 页 + 会话 id）永远保留 daemon 门禁。
+  //
+  // 日本語
+  // Managed のワークスペース/セッションは managedAgentProvider がホストの HTTP provider 経由で提供するため、
+  // デーモンの workspace/capabilities は存在しない。しかし、これらの門禁（ゲート）を「ホストが provider を
+  // 注入した」ことだけで丸ごと無効にしてはならない——このコンポーネントは App の上位にあり、通常のローカル
+  // セッションの分岐もここを通るからである。そこで App と同じ選択ルールで、いま描画しているのが managed
+  // ビューかどうかを判定する（managed=1、または既定が managed ホームのページで URL に managed=0 が無い場合）。
+  // ローカルセッションの対象（chat ページ＋セッション ID）では常にデーモンの門禁を維持する。
   const managedProvided =
     appProps.managedAgentProvider !== undefined &&
     managedSelectionFromRoute(
@@ -339,6 +392,13 @@ function WorkspaceSessionProviderWorkspace({
       }),
     ).open;
   // Keep an unscoped session mounted when a later refresh fails.
+  // （ワークスペース指定の無いセッションは、後の再取得が失敗してもマウントしたままにする。）
+  // 【補足】以下は順に評価されるゲート（どれかに該当すれば App の代わりにその画面を返す）:
+  // (1) capabilities の取得エラー → 再試行ボタン付きエラー画面（デーモン不達ならまず疎通確認）
+  // (2) capabilities 未取得 → ローディング表示
+  // (3) lockWorkspaceCwd の登録失敗 → 再試行で登録をやり直す
+  // (4) lockWorkspaceCwd の対象がまだ解決できない → ローディング表示
+  // (5) 指定ワークスペースが存在しない → 「新しいセッション」で主ワークスペースに切り替え
   if (
     !managedProvided &&
     (effectiveWorkspaceCwd ||
@@ -420,6 +480,9 @@ function WorkspaceSessionProviderWorkspace({
   }
   // Managed 的工作区由 managedAgentProvider 经宿主 HTTP provider 提供（session.workspace 已 ready），
   // 不存在 daemon targetWorkspace；沿用此门禁会把可用会话误报成「工作区不存在」。
+  // （日本語訳: Managed のワークスペースは managedAgentProvider がホストの HTTP provider 経由で提供する
+  // 〔session.workspace は ready 済み〕ため、デーモンの targetWorkspace は存在しない。この門禁をそのまま
+  // 適用すると、利用可能なセッションを「ワークスペースが存在しない」と誤って報告してしまう。）
   if (
     !managedProvided &&
     (effectiveWorkspaceCwd || effectiveWorkspaceId) &&
@@ -440,6 +503,9 @@ function WorkspaceSessionProviderWorkspace({
     );
   }
 
+  // 【補足】すべてのゲートを通過したら、DaemonSessionProvider（デーモンとのセッション接続・SSE 購読・
+  // transcript 管理を担う React Context）で App を包んで描画する。key を固定しているので、対象が
+  // 変わってもプロバイダーは再マウントされず内部で切り替わる。standalone の場合のみ sessionAdapter を渡す。
   return (
     <DaemonSessionProvider
       key="main-session"
@@ -494,8 +560,12 @@ function WorkspaceSessionProviderWorkspace({
   );
 }
 
+// 【補足】standalone セッションがデーモン側でまだ作成中（lookup に state がある）のときの再問い合わせ間隔。
+// 指数的に伸ばし、配列を使い切ったら（計約 12 秒）'still-creating' として諦める。
 const STANDALONE_LOOKUP_DELAYS_MS = [250, 500, 1000, 2000, 4000, 4000];
 
+// 【補足】standalone セッション解決の状態を表す判別可能なユニオン型（discriminated union）。
+// status の値で分岐すると、TypeScript がそのケースで使えるプロパティ（lookup や error）を型として絞り込む。
 type StandaloneResolution =
   | { status: 'loading' }
   | { status: 'ready' }
@@ -504,6 +574,10 @@ type StandaloneResolution =
   | { status: 'still-creating' }
   | { status: 'error'; error: Error };
 
+// 【補足】standalone セッション用のゲート。sessionId のセッションがデーモンに存在するかを
+// getStandaloneSession() で確認してから WorkspaceSessionProviderWorkspace に進む。
+// resolutionGenerationRef は「世代番号」で、新しい解決が始まると古い非同期処理の結果を破棄する
+// （古いレスポンスが後から届いて状態を上書きする競合〔race condition〕を防ぐ）。
 function StandaloneSessionGate({
   sessionId,
   sessionContext,
@@ -537,6 +611,9 @@ function StandaloneSessionGate({
   // daemon standalone session, even on a daemon that advertises the
   // capability — otherwise the discarded resolution still issues lookup
   // ladders in the background.
+  // （下の描画処理と同じ選択ルール: managed ビューは、デーモンが standalone 機能を公開していても
+  // デーモンの standalone セッションを解決しない。そうしないと、結果が捨てられる解決処理が
+  // バックグラウンドで段階的な問い合わせ〔lookup ladder〕を発行し続けてしまう。）
   const managedProvided =
     appProps.managedAgentProvider !== undefined &&
     managedSelectionFromRoute(
@@ -549,6 +626,13 @@ function StandaloneSessionGate({
     ).open;
 
   const hasSessionAdapter = sessionAdapter !== undefined;
+  // 【補足】解決処理の流れ:
+  // 1. sessionId 無し（新規作成待ち）、または App が接続済みの ID なら即 'ready'。
+  // 2. getStandaloneSession() で問い合わせ。見つからないエラーなら 'not-found'、他のエラーなら 'error'。
+  // 3. lookup に 'state' が無ければ作成済み → アーカイブ済みなら 'archived'、そうでなければ 'ready'。
+  // 4. 'state' があれば作成中 → STANDALONE_LOOKUP_DELAYS_MS の間隔で待って再試行、尽きたら 'still-creating'。
+  // 各 await の後で世代番号を確認し、古くなっていれば何もせず終了する。
+  // attempt は「再試行」ボタンで増え、依存配列経由でこの effect を再実行させる。
   useEffect(() => {
     if (
       sessionContext?.kind !== 'standalone' ||
@@ -646,6 +730,8 @@ function StandaloneSessionGate({
 
   const capabilities = workspace.capabilities;
   // 与 workspace 分支同口径：只有 managed 视图才豁免 daemon 门禁，本地会话目标始终保留。
+  // （日本語訳: workspace 分岐と同じ基準——managed ビューのときだけデーモンの門禁を免除し、
+  // ローカルセッションの対象では常に門禁を維持する。）
   if (!managedProvided && workspace.status === 'error') {
     return (
       <WorkspaceUnavailableState
@@ -696,6 +782,13 @@ function StandaloneSessionGate({
   // daemon that advertises the capability. Return before the resolution
   // states so the view renders the managed page instead of stranding on
   // "Resolving session…".
+  //
+  // 日本語
+  // standalone コンテキストを持つ managed ビュー（ManagedStandaloneApp をマウントしないホストで
+  // ブックマークされた `?context=standalone&managed=1`、または managed→standalone の遷移中）は、
+  // デーモンの standalone セッションを決して解決しない: 上の解決用 effect も同じ `managedProvided`
+  // ガードを持つため、デーモンが機能を公開していても段階的な問い合わせは走らない。解決状態の判定より
+  // 前に return することで、「セッションを解決中…」で止まらず managed ページを描画させる。
   if (managedProvided) {
     return <WorkspaceSessionProviderWorkspace {...routedProps} />;
   }
@@ -758,6 +851,9 @@ function StandaloneSessionGate({
       />
     );
   }
+  // 【補足】アーカイブ済み: 「アーカイブ解除」ボタンで unarchiveStandaloneSessions() を呼ぶ。
+  // 結果の ID 配列とは小文字化した ID で比較する（【推測】デーモンが正規化した小文字 ID で返すため）。解除済み/既にアクティブなら
+  // 'ready'、見つからなければ 'not-found'、それ以外はエラーメッセージ付きで 'error' にする。
   if (resolution.status === 'archived') {
     return (
       <WorkspaceUnavailableState

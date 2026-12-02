@@ -4,6 +4,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: 子プロセスを起動せずに ACP（Agent Client Protocol）の
+// クライアント側とエージェント側をメモリ上で直結する「双方向パイプ」を作るユーティリティ。
+// - 主な利用先: internal/testUtils.ts のテスト用フィクスチャ、bridge.test.ts、
+//   packages/cli/src/serve/paired-engine-*.test.ts（cli/src/serve/index.ts から再エクスポート）。
+// - 本番の通信経路は spawnChannel.ts が子プロセスの stdio から作る Stream を使う。
+// 【補足】`type Stream` は型だけを import する書き方（verbatimModuleSyntax 下では、型のみの
+// import は実行時に消える。Java の import と違い、値と型の import を区別する）。
 import { ndJsonStream, type Stream } from '@agentclientprotocol/sdk';
 
 /**
@@ -48,12 +55,47 @@ import { ndJsonStream, type Stream } from '@agentclientprotocol/sdk';
  * channel die with the test scope) can ignore `abort`. `abort` is a
  * platform-level primitive (not a test-fixture concern), so exposing
  * it does not pull fixture machinery into this production module.
+ *
+ * 日本語
+ * メモリ上の NDJSON チャネルを 1 組作る。2 つの `TransformStream<Uint8Array, Uint8Array>`
+ * （方向ごとに 1 つ）で、2 つの `Stream` を背中合わせに接続したもの。
+ * `clientStream.writable` に書いたものは `agentStream.readable` に現れ、その逆も同様。
+ * 両側とも（SDK の `ndJsonStream` による）完全な ACP `Stream` なので、呼び出し側は本物の
+ * stdio ペアと同じように `ClientSideConnection` / `AgentSideConnection` に渡せる。
+ *
+ * 現在は Stage 1 のテストで使われている（`httpAcpBridge.test.ts` にあった 10 か所のインライン
+ * の定型コードを置き換えた）。将来的には Stage 1.5b のプロセス内ブリッジ（issue #4156）が
+ * 実装されたときにも、`qwen --acp` 子プロセスを起動せずにプロセス内の `QwenAgent` を包む
+ * ために使われる予定。
+ *
+ * `abort(reason?)` は汎用の後始末（teardown）プリミティブ。下層のバイト単位の両
+ * `TransformStream` に対して `WritableStream.abort()` を呼び、両側の保留中の `read()` /
+ * `write()` を即座に確定（settle）させるので、チャネルを回収できる。シャットダウン、クラッシュの
+ * 模擬、デーモンの後始末でチャネルを終了させるときに使う。
+ *
+ * **確定のされ方**: 内側のバイト単位の層では、保留中の read は渡された reason で reject される。
+ * 外側の SDK でラップされた `Stream` の層（呼び出し側が実際に見る層）では、SDK の `ndJsonStream`
+ * がそのエラーを正常なストリーム終端の合図に変換する — `read()` は reject せず
+ * `{value: undefined, done: true}` で解決される。正確な形はラッパーチェーンのどの深さで消費して
+ * いるかによるが、肝心の不変条件 — **保留中の操作がハングしなくなる** — はどちらでも成り立つ。
+ * 「正常なクローズ」と「中断（abort）」を区別したい利用者は、自分で abort 呼び出しを記録すること。
+ *
+ * `close` ではなく `abort` を公開しているのは、`close()` は保留中の書き込みがフラッシュされて
+ * からでないと反対側の `ReadableStream` に届かず、実際には SDK の `ndJsonStream` の外側ラッパーが
+ * close を確実には伝播しないためである。`abort` は強制的で、仕様上同期的なので、
+ * `ndJsonStream` でラップされたペアのライフサイクル後始末として安全なプリミティブである。
+ *
+ * 後始末が不要な利用者（チャネルをテストのスコープと一緒に破棄させる大半のテスト）は `abort` を
+ * 無視してよい。`abort` はプラットフォーム水準のプリミティブ（テストフィクスチャの関心事ではない）
+ * なので、これを公開しても本番モジュールにフィクスチャの仕組みを持ち込むことにはならない。
  */
 export function createInMemoryChannel(): {
   clientStream: Stream;
   agentStream: Stream;
   abort(reason?: unknown): void;
 } {
+  // 【補足】ab = client → agent 方向、ba = agent → client 方向のバイトパイプ。
+  // ndJsonStream(書き込み先, 読み込み元) で、各側は自分の送信を相手の受信に繋ぐ。
   const ab = new TransformStream<Uint8Array, Uint8Array>();
   const ba = new TransformStream<Uint8Array, Uint8Array>();
   const clientStream = ndJsonStream(ab.writable, ba.readable);
@@ -66,6 +108,12 @@ export function createInMemoryChannel(): {
       // intentionally do not await (callers want the synchronous
       // "tear it down now" semantic) and which may reject if the
       // stream is already in errored state — both are expected.
+      //
+      // 日本語
+      // 投げっぱなし（fire-and-forget）。2 つの `abort()` 呼び出しはどちらも Promise を返すが、
+      // 意図的に await しない（呼び出し側は「今すぐ破棄する」という同期的な意味を求めている）。
+      // また、ストリームが既にエラー状態なら reject されうる — どちらも想定内なので
+      // `.catch(() => {})` で握りつぶし、未処理の Promise reject（unhandled rejection）を防ぐ。
       ab.writable.abort(reason).catch(() => {});
       ba.writable.abort(reason).catch(() => {});
     },

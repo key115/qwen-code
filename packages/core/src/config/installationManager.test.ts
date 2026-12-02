@@ -4,6 +4,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: ./installationManager.ts の InstallationManager（インストールごとの一意 ID を
+// ~/.qwen/installation_id に保存・再利用するクラス）の単体テスト。この ID はテレメトリ
+// （packages/core/src/telemetry/qwen-logger/qwen-logger.ts）や LLM 生成器の初期化
+// （packages/core/src/core/llm-content-generator/index.ts）で利用者のインストール識別に使われる。
+// os.homedir() を一時ディレクトリに向け、実ファイルの読み書きで「初回作成・既存読み込み・再利用・読み込み失敗時の代替 ID」を確認する。
+
 import type { Mock } from 'vitest';
 import { vi, describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { InstallationManager } from './installationManager.js';
@@ -12,6 +18,8 @@ import * as os from 'node:os';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 
+// 【補足】fs は本物の処理を残したまま readFileSync / existsSync だけを「本物を呼ぶモック関数」で包む
+// （後のテストで 1 回だけ例外を投げさせるため）。homedir と randomUUID は戻り値を制御できるモックにする。
 vi.mock('node:fs', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:fs')>();
   return {
@@ -43,6 +51,7 @@ describe('InstallationManager', () => {
   const installationIdFile = () =>
     path.join(tempHomeDir, '.qwen', 'installation_id');
 
+  // 【補足】テストごとに空の一時ホームディレクトリを作り、homedir() がそこを返すようにする（実際の ~/.qwen を汚さない）。
   beforeEach(() => {
     tempHomeDir = fs.mkdtempSync(
       path.join(os.tmpdir(), 'gemini-cli-test-home-'),
@@ -84,6 +93,8 @@ describe('InstallationManager', () => {
       expect(secondId).toBe(firstId);
     });
 
+    // 【補足】ファイル読み込みが例外になった場合も例外を外に出さず、固定の代替 ID '123456789' を返すこと
+    // （ID が取れないことで CLI の起動やテレメトリ送信を失敗させないため）。
     it('should handle read errors and return a fallback ID', () => {
       vi.mocked(fs.existsSync).mockReturnValueOnce(true);
       const readSpy = vi.mocked(fs.readFileSync);

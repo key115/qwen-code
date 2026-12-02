@@ -72,6 +72,13 @@
 // 事前ビルドが時間切れ、失敗、未実行でもレビューは続く。
 // 完全な npm ci でだけ書かれるマーカーで担当者 7 が従来どおりインストールを判断し、結果は取得レポートの dependencies にデータとして記録する。
 // レビューの指摘や例外にはしない。
+//
+// 【補足】このファイルの役割: CI でのレビュー時に、レビュー対象のワークツリーへ依存関係のインストールとビルドを
+// 先に済ませておく「事前ビルド」機能。
+// - 呼び出し元: commands/review/fetch-pr.ts（prebuildRequested() && prebuildCovered() のときだけ prebuildWorktree() を実行）。
+// - 実処理は ../build-test.ts の runBuildTest に委譲する（この部分は「いつ実行するか」だけを決める）。
+// - 「担当者 7（Agent 7）」は /review スキルでビルドとテストを担当するサブエージェント。
+// 定数群（PREBUILD_*）は CI ワークフロー側の期限設定と対応しており、値を変えるとワークフローのテストにも影響する。
 
 import { writeFileSync } from 'node:fs';
 import { isFileSourcedEnvKey } from '../../../config/environment.js';
@@ -232,6 +239,8 @@ export interface WorktreeDependencies {
 // 下の登録情報はプロセスごとで、子に継承した値には出所が付かないためである。
 // さらにこのプロセス自身がユーザー向け設定ファイルから読んだ値はここでも除外する。
 // ディスクの .env の有無に依存せず検証できるよう、判定関数を外部から渡せる。
+// 【補足】`env: NodeJS.ProcessEnv = process.env` はデフォルト引数。テストでは偽の env と判定関数を渡して挙動を固定できる
+// （依存性注入。Java ならコンストラクタ注入やモックで行うところ）。`?.trim()` で未設定なら undefined となり比較は false。
 export function prebuildRequested(
   env: NodeJS.ProcessEnv = process.env,
   fileSourced: (key: string) => boolean = isFileSourcedEnvKey,
@@ -268,6 +277,10 @@ export function prebuildRequested(
 // 管理者設定のみの統合結果（skipWorkspaceSettings）と、シェルが実際に使う、Workspace が User に優先する全体の統合結果を両方調べる。
 // これにより .qwen/settings.json でリポジトリ自身が許可を出すことも、設定済みの時間を短縮して判定と実際のタイマーが食い違うことも防ぐ。
 // 両方に Config と同じ実行時の条件を適用し、範囲内の整数以外は組み込みの既定値を使う。
+// 【補足】判定手順:
+//   1. 管理者スコープのみ（ワークスペース設定を除外）と、全スコープ統合の 2 通りで tools.shell.defaultTimeoutMs を読む。
+//   2. それぞれが「0（無期限）または PREBUILD_COVER_MS 以上の 32bit 範囲の整数」かを確認する。
+//   3. 両方満たすときだけ true。設定の読み込み自体が失敗したら false（事前ビルドを省くだけで、レビューは続行）。
 export function prebuildCovered(): boolean {
   let opOnly: unknown;
   let full: unknown;
@@ -282,6 +295,9 @@ export function prebuildCovered(): boolean {
     // ここでも終了させず、有効な期限を確認できない場合は事前ビルドを省く。
     return false;
   }
+  // 【補足】covers は設定値が「事前ビルドを収められる期限」かを判定するアロー関数。
+  // 2_147_483_647 は 32bit 符号付き整数の最大値。packages/core/src/config/config.ts が shellDefaultTimeoutMs に
+  // 適用する範囲検査と同じ条件で、範囲外の値はシェルツールに届かず組み込みの既定値になるため、ここでも同じ規則で判定する。
   const covers = (raw: unknown): boolean =>
     typeof raw === 'number' &&
     Number.isInteger(raw) &&
@@ -324,6 +340,12 @@ export interface PrebuildArgs {
 // 担当者 7 の build-test を通してワークツリーをインストール・ビルドし、結果を伝える。
 // 事前ビルドを完了できなくても、理由付きで以前と同じ準備状態に戻るだけなので例外を送出しない。
 // 正常にワークツリーを作れた取得処理まで失敗させない。
+// 【補足】処理の流れ:
+//   1. run（既定は runBuildTest）を install + buildOnly で同期実行する。
+//   2. 返ったレポートを JSON ファイルに書く（失敗しても無視）。run が例外を投げたら note に理由を残す。
+//   3. installed はレポートではなく、ワークツリー上の npm 完了マーカーの有無（npmInstallComplete）で判定する。
+//   4. built は「成功・npm ツールチェーン・ビルドを 1 件以上実行・未ビルドなし」をすべて満たすときだけ true。
+// 戻り値は fetch-pr.ts の取得レポートの dependencies フィールドにそのまま入る。
 export function prebuildWorktree(args: PrebuildArgs): WorktreeDependencies {
   const now = args.now ?? Date.now;
   const run = args.run ?? runBuildTest;
@@ -366,6 +388,8 @@ export function prebuildWorktree(args: PrebuildArgs): WorktreeDependencies {
     // いずれも環境または実行基盤の結果として記録し、担当者 7 は従来どおり独自の経路で処理する。
     note = `prebuild did not run: ${(err as Error).message}`;
   }
+  // 【補足】ここまでで run の成否にかかわらず note が確定している（TypeScript の確定代入解析により、
+  // try と catch の両方で代入されていることがコンパイル時に検証される）。
   const installed = npmInstallComplete(args.worktree);
   // The same rule `base-tree` applies to the merge-base tree: `ok: true` is
   // not a compiled closure — an `unsupported` hand-off and an npm scope with

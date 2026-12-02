@@ -35,8 +35,8 @@ export interface ShellResultDisplay {
 // 【補足】型ガード（type guard）: 戻り値型 `value is ShellResultDisplay` により、true を返した分岐では
 // TypeScript が value を ShellResultDisplay として扱える（Java の instanceof 後の自動キャストに近いが、
 // 実行時のクラス情報が無いので各フィールドを手作業で検査する）。
-// 永続化データや外部（SDK 経由）から来た値も受けるため、配列長（notices / outputFiles は 32 件まで）や
-// 合計文字数（directory + outputFiles で 8192 文字まで）にも上限を設け、異常に大きな値を弾く。
+// 配列長（notices / outputFiles は 32 件まで）や合計文字数（directory + outputFiles で 8192 文字まで）にも
+// 上限を設け、異常に大きな値を弾く。【推測】永続化データや外部（SDK 経由）から来た値も受けるための防御。
 export function isShellResultDisplay(
   value: unknown,
 ): value is ShellResultDisplay {

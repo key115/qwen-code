@@ -25,7 +25,6 @@ const CHANNEL_UNAVAILABLE: unique symbol = Symbol('channel unavailable');
 
 // 【補足】チャネルごとに 1 つだけ作る「使用不能シグナル」Promise のキャッシュ。WeakMap なので
 // チャネルオブジェクトが GC されればエントリも自動的に消える（Java の WeakHashMap に相当）。
-
 const unavailableSignals = new WeakMap<
   AcpChannel,
   Promise<typeof CHANNEL_UNAVAILABLE>

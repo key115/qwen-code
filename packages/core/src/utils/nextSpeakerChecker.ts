@@ -7,7 +7,8 @@
 // 【補足】このファイルの役割: モデルの応答ターンが終わった後、「次に話すのはユーザーかモデルか」を判定する。
 // モデルが「次に〜します」と言って止まった場合などに、自動で続きを促すために使う。
 // 呼び出し元: packages/core/src/core/client.ts の sendMessageStream()。結果が 'model' なら
-// 'Please continue.' を送って次のターンを自動的に開始する。
+// 'Please continue.'（保留中のステア入力があればそちら）を送って次のターンを自動的に開始する。
+// 設定で skipNextSpeakerCheck が有効な場合は呼ばれない。
 // 判定手順:
 //   1. 履歴の最後がツール結果（functionResponse）なら LLM に聞かずに 'model'。
 //   2. 最後が中身の無いモデルメッセージなら 'model'。

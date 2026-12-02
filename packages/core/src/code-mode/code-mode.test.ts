@@ -4,6 +4,16 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: 「コードモード（Code Mode）」全体の結合寄りテスト。
+// コードモードでは、モデルは個々のツールを直接呼ぶ代わりに exec ツールへ JavaScript を渡し、
+// その中で tools.xxx(args) としてツールを呼ぶ。テスト対象は大きく 3 つ:
+//   1. 'CodeModeOnly exposure' — packages/core/src/tools/code-mode.ts の公開区分（direct-only / code-mode-callable /
+//      hidden / exec）と、ToolRegistry が組み立てる exec の説明文（description）・関数宣言
+//   2. 'code mode protocol' — ./protocol.ts の親子プロセス間フレーム（長さ付きメッセージ）のサイズ上限
+//   3. 'isolated code mode host' — ./host-client.ts の executeCodeMode() が実際に子プロセス（./host.ts、QuickJS）を
+//      起動してゲストコードを実行する経路（タイムアウト、メモリ制限、タイマー、画像出力、キャンセル伝播など）
+// 3 は本物の子プロセスを起動するため、モックではなく実挙動を確認するテストになっている。
+
 import { describe, expect, it, vi } from 'vitest';
 import type { Tool } from '@google/genai';
 import { AnthropicContentConverter } from '../core/anthropicContentGenerator/converter.js';
@@ -29,6 +39,8 @@ import {
 } from './protocol.js';
 import type { ToolCallRuntimeContext } from './tool-call-runtime.js';
 
+// 【補足】テスト用ヘルパー: 指定した名前のツールを（name と jsName を同じにして）束縛した
+// 最小の CodeModeBindingPlan を作る。...jsNames は可変長引数（Java の String... に相当）。
 function plan(...jsNames: string[]): CodeModeBindingPlan {
   return {
     bindings: jsNames.map((jsName) => ({
@@ -42,13 +54,18 @@ function plan(...jsNames: string[]): CodeModeBindingPlan {
   };
 }
 
+// 【補足】ゲストの tools.xxx() 呼び出しを受けて実ツールを実行する dispatch 関数を、
+// ToolCallRuntimeContext に包む。`ToolCallRuntimeContext['dispatch']` はインデックスアクセス型で、
+// 型の特定プロパティの型だけを取り出す TypeScript の書き方。
 function runtime(
   dispatch: ToolCallRuntimeContext['dispatch'],
 ): ToolCallRuntimeContext {
   return { parentCallId: 'parent', dispatch };
 }
 
-/** Runs `source` against `bindingPlan`, sending nested calls to `dispatch`. */
+/** Runs `source` against `bindingPlan`, sending nested calls to `dispatch`. （`source` を `bindingPlan` の束縛で実行し、入れ子のツール呼び出しを `dispatch` に送る。） */
+// 【補足】`Parameters<typeof executeCodeMode>[4]` は executeCodeMode の 5 番目の引数（timeoutMs や
+// maxOutputChars を含むオプション）の型を、関数の型から取り出すユーティリティ型の使い方。
 function runWith(
   source: string,
   bindingPlan: CodeModeBindingPlan,
@@ -64,7 +81,7 @@ function runWith(
   );
 }
 
-/** Runs `source` with no bound tools; a nested dispatch would throw. */
+/** Runs `source` with no bound tools; a nested dispatch would throw. （ツールを束縛せずに `source` を実行する。入れ子の dispatch が呼ばれたら例外になる。） */
 function run(source: string, options?: Parameters<typeof executeCodeMode>[4]) {
   return runWith(
     source,
@@ -76,11 +93,13 @@ function run(source: string, options?: Parameters<typeof executeCodeMode>[4]) {
   );
 }
 
+// 【補足】成功したツール結果（CodeModeToolResult 相当）を作る。`'success' as const` は
+// string ではなくリテラル型 'success' として扱わせるための指定。
 function success(callId: string, name: string, output: string) {
   return { callId, name, status: 'success' as const, output };
 }
 
-/** A registry (CodeModeOnly unless `config` says otherwise) of MockTools. */
+/** A registry (CodeModeOnly unless `config` says otherwise) of MockTools. （MockTool を登録した ToolRegistry。`config` で指定しない限り CodeModeOnly 設定。） */
 function registryWith(
   names: string[],
   config?: Parameters<typeof makeFakeConfig>[0],
@@ -95,6 +114,10 @@ function registryWith(
   return registry;
 }
 
+// 【補足】CodeModeOnly モードで「どのツールをモデルに直接見せ、どれを exec 内の tools.xxx() からだけ
+// 呼べるようにするか」の振り分けを検証する。directTools は会話制御・ユーザー対話系で直接呼び出し専用、
+// migratedTools は exec 経由に移した管理・コンテキスト系ツール。どちらかのリストと
+// packages/core/src/tools/code-mode.ts の DIRECT_ONLY_TOOLS がずれると、ここで検出される。
 describe('CodeModeOnly exposure', () => {
   const directTools = [
     'tool_search',
@@ -139,12 +162,16 @@ describe('CodeModeOnly exposure', () => {
     'workflow',
   ];
 
+  // 【補足】it.each は配列の各要素で同じテストを繰り返す（JUnit の @ParameterizedTest に相当）。%s に要素が入る。
+  // direct-only ツールは、モデルからの直接呼び出し（'model'）は許可、exec 内（'code_mode'）からは拒否。
   it.each(directTools)('keeps %s directly callable only', (name) => {
     expect(getToolExposure(name)).toBe('direct-only');
     expect(isCodeModeToolCallAllowed(name, 'model')).toBe(true);
     expect(isCodeModeToolCallAllowed(name, 'code_mode')).toBe(false);
   });
 
+  // 【補足】移行済みツールは逆に exec 内からのみ許可。第 3 引数 allowedNames（サブエージェント等で
+  // 使えるツールを絞り込む集合）が空なら拒否、名前を含めば許可されることも確認する。
   it.each(migratedTools)(
     'exposes %s through exec with scoped permissions',
     (name) => {
@@ -160,6 +187,7 @@ describe('CodeModeOnly exposure', () => {
     },
   );
 
+  // 【補足】tool_call はどちらからも呼べない hidden。exec 自体は exec 内から呼べない（入れ子実行の禁止）。
   it('keeps tool_call hidden and exec non-nestable', () => {
     for (const name of ['tool_call']) {
       expect(getToolExposure(name)).toBe('hidden');
@@ -170,6 +198,9 @@ describe('CodeModeOnly exposure', () => {
     expect(isCodeModeToolCallAllowed('exec', 'code_mode')).toBe(false);
   });
 
+  // 【補足】ToolRegistry.getFunctionDeclarations()（モデルへ送るツール宣言）に残るのは direct-only と exec だけで、
+  // 移行済みツールは exec の説明文に `tools.<name>(args: ...)` のシグネチャとして載ることを確認する。
+  // 説明文の定型句（text() で出力する、戻り値は自動出力されない、等）はモデルの使い方を左右するため文言も検証している。
   it('moves management and context tools out of top-level declarations', () => {
     const registry = registryWith([...directTools, ...migratedTools, 'exec']);
     const declarations = registry.getFunctionDeclarations();
@@ -191,6 +222,8 @@ describe('CodeModeOnly exposure', () => {
     expect(description).toContain('terminal update_goal');
   });
 
+  // 【補足】Config.createToolRegistry() が exec ツールを登録するのは codeModeOnly 設定時だけであることを確認する。
+  // skipDiscovery: true で MCP などの外部ツール探索を省き、組み込みツールだけで判定する。
   it('registers exec only when CodeModeOnly is enabled', async () => {
     const direct = makeFakeConfig();
     const directRegistry = await direct.createToolRegistry(undefined, {
@@ -206,6 +239,7 @@ describe('CodeModeOnly exposure', () => {
     expect(codeModeRegistry.getAllToolNames()).toContain('tool_search');
   });
 
+  // 【補足】従来の Direct モードではコードモードの振り分けが一切効かず、全ツールがそのまま（名前順で）宣言されること。
   it('keeps Direct declarations unchanged', () => {
     const registry = new ToolRegistry(makeFakeConfig());
     for (const name of ['read_file', 'tool_search', 'agent']) {
@@ -217,6 +251,8 @@ describe('CodeModeOnly exposure', () => {
     );
   });
 
+  // 【補足】宣言からは read_file が消えるが、レジストリには登録されたまま（exec から呼ぶため）であること。
+  // direct-only の tool_search は exec の説明文に載らない（exec 内から呼べないので）。
   it('exposes exec and direct controls while retaining ordinary and hidden tools', () => {
     const registry = registryWith([
       'read_file',
@@ -241,6 +277,8 @@ describe('CodeModeOnly exposure', () => {
     );
   });
 
+  // 【補足】サブエージェント用にツールを絞り込んだ宣言（getFunctionDeclarationsFiltered）では、
+  // exec の説明文に載るツールも許可リスト（read_file のみ）に絞られることを確認する。権限の取りこぼし防止。
   it('narrows nested tools for filtered subagent declarations', () => {
     const registry = registryWith(['read_file', 'write_file', 'agent', 'exec']);
 
@@ -252,6 +290,9 @@ describe('CodeModeOnly exposure', () => {
     expect(declarations[0]?.description).not.toContain('tools.write_file');
   });
 
+  // 【補足】Gemini 形式の宣言を OpenAI 形式・Anthropic 形式に変換するコンバーター
+  // （packages/core/src/core/openaiContentGenerator/converter.ts、anthropicContentGenerator/converter.ts）を通しても、
+  // exec の名前と説明文（入れ子ツールのシグネチャ）が失われないことを確認する。プロバイダー差異による回帰の防止。
   it('keeps exec structured across Gemini, OpenAI, and Anthropic tool conversion', async () => {
     const registry = registryWith(['read_file', 'agent', 'exec'], undefined, {
       type: 'object',
@@ -270,6 +311,11 @@ describe('CodeModeOnly exposure', () => {
     expect(anthropic[1]?.description).toContain('tools.read_file');
   });
 
+  // 【補足】planCodeModeBindings() の 2 つの性質を検証する:
+  //   1. 入力順に依存しない（逆順でも同じ結果）= 名前順ソートによる決定的な出力
+  //   2. 'z-tool' と 'z_tool' はどちらも jsName 'z_tool' になるため衝突し、ソート順で先の 'z-tool' が残る（first-wins）
+  // さらに buildExecDescription() が JSON Schema から TypeScript 風のシグネチャ（count → number 等）を生成し、
+  // 画像ヘルパーやタイマーの説明を含むことを確認する。
   it('builds stable declarations and resolves normalized-name collisions first-wins', () => {
     const tools = [
       new MockTool({
@@ -320,6 +366,9 @@ describe('CodeModeOnly exposure', () => {
     expect(buildExecDescription(first)).not.toContain('text(result.value)');
   });
 
+  // 【補足】遅延（deferred）ツール（通常は tool_search で後から読み込む MCP ツール等）でも、
+  // ツール検索が使えない構成では引数スキーマを省略せずに説明文へ載せ、"deferred":true の印を付けることを確認する。
+  // 省略された必須でないプロパティは `"depth"?: number` のようにオプショナル表記になる。
   it('keeps deferred tool schemas when search is unavailable', () => {
     const deferredPlan = planCodeModeBindings(
       [
@@ -348,6 +397,10 @@ describe('CodeModeOnly exposure', () => {
     expect(description).toContain('"deferred":true');
   });
 
+  // 【補足】tool_search が登録されている通常構成では、まだ公開されていない遅延ツールの名前や説明
+  // （PRIVATE_DEFERRED_DESCRIPTION）を exec の説明文に漏らさない一方、束縛計画には含めて呼び出し自体は可能にする。
+  // 遅延ツールを追加しても宣言が変わらない（toEqual(before)）ことは、プロンプトキャッシュを壊さないために重要【推測】。
+  // 絞り込み宣言で遅延ツールを明示的に許可した場合は、そのシグネチャだけが載る。
   it('omits deferred metadata while retaining callable bindings and stable declarations', () => {
     const config = makeFakeConfig({ codeModeOnly: true });
     const registry = new ToolRegistry(config);
@@ -386,6 +439,9 @@ describe('CodeModeOnly exposure', () => {
     expect(scoped[0].description).not.toContain('tools.read_file(args:');
   });
 
+  // 【補足】getVisibleTools()（ツール検索で既に公開済みのツール集合）を vi.spyOn で差し替え、
+  // 公開済みの遅延ツールはシグネチャが載り、未公開の 'hidden-tool' / 'hidden_tool'（jsName が衝突する組）は
+  // 衝突情報も含めて名前が説明文に出ないことを確認する。
   it('keeps visible deferred signatures and omits hidden collision names', () => {
     const config = makeFakeConfig({ codeModeOnly: true });
     vi.spyOn(config, 'getVisibleTools').mockReturnValue(
@@ -405,6 +461,8 @@ describe('CodeModeOnly exposure', () => {
     expect(description).not.toContain('hidden_tool');
   });
 
+  // 【補足】JSON Schema の minimum / maximum がシグネチャに `/* min 1, max 600000 */` として残ることを確認する。
+  // モデルが範囲外の値（例: シェルのタイムアウト）を渡さないようにするための情報。
   it('keeps numeric schema limits visible in nested tool declarations', () => {
     const boundedPlan = planCodeModeBindings(
       [
@@ -427,7 +485,12 @@ describe('CodeModeOnly exposure', () => {
   });
 });
 
+// 【補足】親（host-client.ts）と子（host.ts）は stdin/stdout 上でフレーム化したメッセージをやり取りする（protocol.ts）。
+// 画像などのメディアを含む complete / tool_result は大きなフレーム上限（CODE_MODE_MAX_FRAME_BYTES）を使えるが、
+// それ以外の制御メッセージは小さい上限（CODE_MODE_MAX_CONTROL_FRAME_BYTES）に制限されることを検証する。
 describe('code mode protocol', () => {
+  // 【補足】上限ちょうどのデータを持つメディア付きメッセージはエンコード→デコードで往復でき、
+  // 同じサイズのデータを tool_call の引数やテキスト出力に入れると 'frame exceeds the size limit' で拒否される。
   it('allows large completion media without widening control messages', () => {
     const data = 'A'.repeat(CODE_MODE_MAX_CONTROL_FRAME_BYTES);
     const complete: HostMessage = {
@@ -478,7 +541,12 @@ describe('code mode protocol', () => {
   });
 });
 
+// 【補足】ここから下は executeCodeMode() が実際に子プロセスを起動し、QuickJS 上でゲストコード（文字列の JS）を
+// 実行するテスト。ゲスト内の tools.xxx() 呼び出しは子→親の tool_call メッセージになり、テスト側の dispatch が応答する。
 describe('isolated code mode host', () => {
+  // 【補足】Promise.allSettled で片方のツールが失敗しても、もう片方の実行中ツールを中断（abort）せず、
+  // その結果を保持することを確認する。siblingGate は外から resolve できる Promise で、
+  // 「兄弟ツールが実行中」の状態を意図的に作り出すための仕掛け。vi.waitFor は条件が満たされるまで再試行して待つ。
   it('keeps a pending sibling result when allSettled handles a rejection', async () => {
     let releaseSibling!: () => void;
     const siblingGate = new Promise<void>((resolve) => {
@@ -521,6 +589,8 @@ describe('isolated code mode host', () => {
     expect(siblingAborted).not.toHaveBeenCalled();
   });
 
+  // 【補足】基本動作: 並列ツール呼び出し、text() による出力の蓄積（改行区切り）、return 値の受け渡し、
+  // ゲストから見える ALL_TOOLS（束縛ツールのメタ情報。スキーマは含まない）の中身を確認する。
   it('runs async tool calls, Promise.all, helpers, and return values', async () => {
     const dispatch = vi.fn(async (name, args) =>
       success(String(args['value']), name, String(args['value'])),
@@ -553,6 +623,8 @@ describe('isolated code mode host', () => {
     expect(dispatch).toHaveBeenCalledTimes(2);
   });
 
+  // 【補足】timeoutMs はゲストの CPU 時間予算であり、ツールの応答待ち（ここでは 6 秒）は消費しないことを確認する。
+  // 壁時計時間で数えると、遅いツールを呼ぶだけで exec がタイムアウトしてしまうため。
   it('does not charge nested tool wait time against the guest CPU budget', async () => {
     const result = await executeCodeMode(
       'return (await tools.wait({})).output',
@@ -573,6 +645,7 @@ describe('isolated code mode host', () => {
     expect(result.value).toBe('finished');
   });
 
+  // 【補足】逆に、ツール待ちが終わってゲストが無限ループに入れば、予算の計測が再開されて中断されること。
   it('resumes the guest CPU budget after a nested tool settles', async () => {
     await expect(
       runWith(
@@ -593,11 +666,21 @@ describe('isolated code mode host', () => {
     // parent's wall backstop is the only timeout left. It must name the
     // budget that actually applied — the guest budget plus the host startup
     // grace — not the guest budget alone.
+    //
+    // 日本語
+    // 何もしない await で止まっているゲストは CPU を消費しないため、ホスト側の割り込みハンドラーは発火せず、
+    // 応答フレームも届かない。残るタイムアウトは親側の壁時計時間による最終防衛線（backstop）だけになる。
+    // そのエラーは実際に適用された予算、つまりゲスト予算＋ホスト起動猶予を示すべきで、
+    // ゲスト予算だけを示してはならない。
+    // 【補足】偽タイマー（fake timers）で時間を 31 秒進め、期待値 30001ms = ゲスト予算 1ms + 起動猶予 30000ms
+    // （host-client.ts の CODE_MODE_HOST_STARTUP_GRACE_MS）となることを確認する。
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
     try {
       const pending = run('await new Promise(() => {})', { timeoutMs: 1 });
       // Keep the rejection handled while fake time advances; it is asserted
       // after the wall timer fires.
+      // 偽の時間を進めている間も拒否（rejection）を処理済みにしておく。検証は壁時計タイマーの発火後に行う。
+      // 【補足】これがないと、expect で待つ前に「未処理の Promise 拒否（unhandled rejection）」として報告されてしまう。
       void pending.catch(() => {});
       await vi.advanceTimersByTimeAsync(31_000);
       await expect(pending).rejects.toThrow(
@@ -608,6 +691,8 @@ describe('isolated code mode host', () => {
     }
   });
 
+  // 【補足】ゲストは正規化名（mcp_server_read_resource）で呼ぶが、dispatch には元の登録名
+  // （'mcp.server/read-resource'）・引数・AbortSignal が渡ることを確認する。
   it('calls a deferred MCP-style tool through its normalized JavaScript name', async () => {
     const dispatch = vi.fn(async (name: string) =>
       success('mcp-call', name, 'mcp output'),
@@ -639,6 +724,7 @@ describe('isolated code mode host', () => {
     );
   });
 
+  // 【補足】構文エラー、同期の throw、Promise チェーン内（ジョブキュー）の throw がいずれも executeCodeMode の拒否として返ること。
   it('reports invalid JavaScript and thrown errors', async () => {
     await expect(run('if (')).rejects.toThrow();
     await expect(run('throw new Error("guest failure")')).rejects.toThrow(
@@ -653,6 +739,7 @@ describe('isolated code mode host', () => {
     ).rejects.toThrow('job failure');
   });
 
+  // 【補足】CPU を使い続ける無限ループが予算超過で中断されること、text() の出力が maxOutputChars で切り詰められること。
   it('interrupts CPU loops and bounds helper output', async () => {
     await expect(run('while (true) {}', { timeoutMs: 50 })).rejects.toThrow(
       /interrupted|timed out/,
@@ -662,6 +749,9 @@ describe('isolated code mode host', () => {
     expect(result.output).toBe('abc');
   });
 
+  // 【補足】サイズ上限の検証: フレーム上限を超える画像を返したツールの content はゲストに渡らない（undefined）、
+  // 2,000,000 文字のエラーメッセージは 100000 文字（CODE_MODE_MAX_OUTPUT_CHARS）に切られる、
+  // 大きな return 値は '[Code mode value truncated]' 付きで maxOutputChars 以内に収まる。
   it('bounds return values and oversized nested tool content', async () => {
     const result = await runWith(
       `const nested = await tools.large({});
@@ -690,6 +780,8 @@ describe('isolated code mode host', () => {
     expect((result.value as string).length).toBeLessThanOrEqual(100);
   });
 
+  // 【補足】image() で出力した画像は result.content に別枠で入り、テキスト出力の上限（100 文字）に巻き込まれて
+  // 切り捨てられないことを確認する。
   it('preserves media independently of the text output budget', async () => {
     const data = 'QUJD'.repeat(2_000);
     const result = await run(
@@ -705,6 +797,7 @@ describe('isolated code mode host', () => {
     ]);
   });
 
+  // 【補足】image() は data URL 文字列だけでなく、MCP の ImageContent 形式のオブジェクトも受け付ける。
   it('accepts Qwen MCP ImageContent in image()', async () => {
     const result = await run(
       `image({
@@ -719,6 +812,8 @@ describe('isolated code mode host', () => {
     ]);
   });
 
+  // 【補足】generatedImage() は image_gen ツールの結果オブジェクトをそのまま受け取り、
+  // output（保存先メッセージ）をテキスト出力に、画像を content に振り分ける。
   it('accepts the Qwen image_gen result in generatedImage()', async () => {
     const result = await run(
       `generatedImage({
@@ -740,6 +835,8 @@ describe('isolated code mode host', () => {
     });
   });
 
+  // 【補足】約 1.4MB の画像（制御フレーム上限 1MiB 超）でも、tool_result と complete のメディア用大きい上限により
+  // 欠けずに最終結果まで届くことを確認する。
   it('preserves generated images larger than the control frame limit', async () => {
     const data = 'QUJD'.repeat(350_000);
     const result = await runWith(
@@ -764,6 +861,7 @@ describe('isolated code mode host', () => {
     ]);
   });
 
+  // 【補足】image() に画像以外の MIME タイプ、generatedImage() に image_gen 以外のツール結果を渡すとエラーになる。
   it('rejects malformed Qwen media helper inputs', async () => {
     await expect(
       run(
@@ -791,6 +889,8 @@ describe('isolated code mode host', () => {
     ).rejects.toThrow('tools.image_gen()');
   });
 
+  // 【補足】文字列で渡す場合は base64 の画像 data URL のみ許可。外部 URL（取得させない）、音声、
+  // 中身が不正な base64 は拒否される。
   it('rejects image output that is not a base64 data URL', async () => {
     for (const value of [
       'https://example.com/image.png',
@@ -803,6 +903,11 @@ describe('isolated code mode host', () => {
     }
   });
 
+  // 【補足】サンドボックスの防御を検証する:
+  //   1. 128MiB の確保はメモリ上限（host.ts の 64MiB）で 'out of memory'
+  //   2. tools.exec は束縛されておらず再帰実行できない
+  //   3. Object.prototype.hasOwnProperty を書き換えても、プロトタイプ由来の constructor をツールとして呼べない
+  //   4. 一方で '__proto__' という名前のツールを正当に束縛した場合は呼べる（プロトタイプ汚染対策の副作用がないこと）
   it('enforces the memory limit and rejects unavailable or recursive tools', async () => {
     await expect(
       run('return new ArrayBuffer(128 * 1024 * 1024).byteLength', {
@@ -829,11 +934,13 @@ describe('isolated code mode host', () => {
     expect(proto.value).toBe('proto ok');
   });
 
+  // 【補足】exit() はその場でゲストの実行を終え、後続の文を実行しない（それまでの出力は残る）。
   it('supports immediate exit without running later statements', async () => {
     const result = await run('text("before"); exit(); text("after")');
     expect(result.output).toBe('before');
   });
 
+  // 【補足】ホストが注入する setTimeout / clearTimeout（1 回限りのタイマー）が動作し、clearTimeout で取り消せること。
   it('supports cancellable one-shot timers', async () => {
     const result = await run(
       `const cancelled = setTimeout(() => text('cancelled'), 0);
@@ -847,18 +954,22 @@ describe('isolated code mode host', () => {
     expect(result.value).toEqual(['function', 'function']);
   });
 
+  // 【補足】await していない保留中タイマー（60 秒後）があっても、プログラム本体が終われば exec は完了する
+  // （Node.js のイベントループと違い、タイマーだけでは実行を延命しない）。
   it('does not keep exec alive for an unawaited timer', async () => {
     const result = await run(
       `setTimeout(() => text('late'), 60_000);
       text('done');`,
       // Wall-clock budget: generous enough that CI contention cannot
       // interrupt this trivial program during setup.
+      // 壁時計時間の予算。CI の負荷で準備中にこの単純なプログラムが中断されない程度に余裕を持たせる。
       { timeoutMs: 5_000 },
     );
 
     expect(result.output).toBe('done');
   });
 
+  // 【補足】タイマー待ち（100ms）も CPU 予算（50ms）を消費しないこと。
   it('does not charge timer wait time against the guest CPU budget', async () => {
     const result = await run(
       `await new Promise((resolve) => setTimeout(resolve, 100));
@@ -869,6 +980,7 @@ describe('isolated code mode host', () => {
     expect(result.output).toBe('done');
   });
 
+  // 【補足】タイマーのコールバック内の例外が握りつぶされず、exec の失敗として返ること。
   it('surfaces errors thrown by timer callbacks', async () => {
     await expect(
       run(
@@ -879,6 +991,7 @@ describe('isolated code mode host', () => {
     ).rejects.toThrow('timer failure');
   });
 
+  // 【補足】同時に存在できるタイマーは 1024 個まで（資源枯渇の防止）。
   it('bounds the number of live timers', async () => {
     await expect(
       run(
@@ -889,6 +1002,8 @@ describe('isolated code mode host', () => {
     ).rejects.toThrow('at most 1024 live timers');
   });
 
+  // 【補足】サンドボックスの境界: process / require / fetch / console / WebAssembly / SharedArrayBuffer が
+  // ゲストから見えず、動的 import でも node:fs を読み込めないこと。ゲストはツール経由でしか外部に触れられない。
   it('does not expose Node, network, console, or WebAssembly', async () => {
     const result = await run(
       `return [
@@ -901,12 +1016,15 @@ describe('isolated code mode host', () => {
     await expect(run('await import("node:fs")')).rejects.toThrow();
   });
 
+  // 【補足】exec 呼び出しごとにグローバル状態がリセットされ、前回の globalThis への代入が残らないこと。
   it('uses a fresh global context for every call', async () => {
     await run('globalThis.persisted = 42');
     const result = await run('return typeof persisted');
     expect(result.value).toBe('undefined');
   });
 
+  // 【補足】await せずに投げっぱなしのツール呼び出しは、プログラム終了時に AbortSignal で中断される
+  // （裏でツールが走り続けないようにするため）。
   it('cancels unawaited nested calls when the program settles', async () => {
     let aborted = false;
     const result = await runWith(
@@ -928,6 +1046,8 @@ describe('isolated code mode host', () => {
     expect(aborted).toBe(true);
   });
 
+  // 【補足】親の AbortController を中断すると、実行中の入れ子ツールにも中断が伝わり、
+  // executeCodeMode が中断理由（reason）のエラーで拒否されること（ユーザーの Ctrl+C 等に相当）。
   it('propagates parent cancellation', async () => {
     const controller = new AbortController();
     const execution = executeCodeMode(

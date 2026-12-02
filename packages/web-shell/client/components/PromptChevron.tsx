@@ -1,5 +1,9 @@
 import type { CSSProperties } from 'react';
 
+// 【補足】このファイルの役割: プロンプト記号「›」風の山括弧（chevron）を描く小さな SVG アイコン。
+// サイズを em 単位で指定しているので、周囲の文字サイズに合わせて拡縮する。色は currentColor（文字色）に従う。
+// 【推測】基準コミット時点では packages/ 配下に import 箇所が見当たらず、現在は未使用と思われる。
+
 interface PromptChevronProps {
   className?: string;
   style?: CSSProperties;

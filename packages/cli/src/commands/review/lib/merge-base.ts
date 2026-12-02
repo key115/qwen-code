@@ -11,6 +11,11 @@
 // レビュー差分の左側を決定する。
 // 古いベース ref を選んでも表面的に完全なレポートができ、誰も変更していないコードをレビューしてしまう。
 // この問題を検証できるよう、fetch-pr から切り出し、Git の操作を外部から渡す。
+//
+// 【補足】このファイルの役割: PR の head と base ブランチの共通祖先（merge-base）を求め、
+// レビュー差分の「左側」とする SHA を決める。呼び出し元は ../fetch-pr.ts（resolveMergeBase(...) を
+// gitProbe 付きで呼ぶ）。Git 操作は GitProbe インターフェースとして注入（依存性注入、Java の
+// インターフェース + DI と同じ考え方）されるので、merge-base.test.ts では偽の Git で検証できる。
 
 /** The three git operations resolving a merge-base needs. */
 // 共通祖先の特定に必要な 3 つの Git 操作。
@@ -66,6 +71,24 @@ export interface MergeBaseResult {
  * `origin/<baseRefName>` — a pushable, SERVER-CONTROLLED refname a plain
  * clone auto-carries — would shadow the just-fetched tracking ref and
  * silently move the base.
+ *
+ * 日本語
+ * PR の head とその base ブランチの共通祖先（merge-base）を求める。
+ *
+ * CI のチェックアウトにはローカルの base ブランチが無いため、リモート追跡 ref を優先する。
+ * ローカル ref は、それを持っているがオフラインの開発者向けのフォールバック。null はどちらも
+ * 解決できなかったことを意味し、呼び出し側はレビュー全体を失敗させず、差分なしのレポートへ劣化させる。
+ *
+ * 追跡 ref の候補は完全修飾（`refs/remotes/…`）で指定する。Git は修飾なしの `origin/<name>` を
+ * `refs/remotes` より先に `refs/tags` と `refs/heads` で解決するので、`origin/<baseRefName>` という
+ * 名前そのもののタグやブランチ（プッシュ可能で、サーバー側が制御でき、通常の clone で自動的に付いてくる ref 名）
+ * があると、フェッチしたばかりの追跡 ref を覆い隠し、気付かないうちに base がずれてしまう。
+ *
+ * 【補足】処理の流れ:
+ * 1. git.fetch() で base ブランチを更新する（失敗しても続行し、baseFetchFailed=true を返す）。
+ * 2. 候補 `refs/remotes/<remote>/<base>` → `<base>` の順に、存在する ref で merge-base を試す。
+ * 3. 最初に得られた SHA を返す。どれも駄目なら sha=null。
+ * git.mergeBase() が例外を投げた場合はここでは捕まえず、呼び出し元（fetch-pr.ts）が GitUnavailable として扱う。
  */
 export function resolveMergeBase(
   remote: string,

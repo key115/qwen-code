@@ -26,7 +26,7 @@ import {
 // - プロバイダーのリクエスト ID（x-request-id）が分かれば、問い合わせ用に末尾に付ける。
 // - すでに整形済みの文字列は二重に包まない（冪等性: idempotency）。
 // 主な呼び出し元: packages/cli/src/ui/hooks/use-llm-stream.ts、packages/cli/src/ui/opentui/live-session.ts、
-// packages/harness/cli/src/utils/errors.ts。
+// packages/cli/src/utils/errors.ts、packages/core/src/core/llm-chat.ts。
 
 // 【補足】認証方式ごとのレート制限案内文。`as const` で値をリテラル型（readonly）として固定している。
 // 計算プロパティ名 `[AuthType.USE_GEMINI]` は enum の値をキーにするための構文。
@@ -72,7 +72,7 @@ function withRepetitiveToolCallsHint(text: string, message: string): string {
 }
 
 // 【補足】認証方式に応じたレート制限案内文を返す。Qwen サブスクリプションでは
-// 別途クォータ表示（subscription-quota.ts）があるため案内文を付けない（空文字）。
+// 案内文を付けない（空文字）。別途クォータ表示（subscription-quota.ts）があるため【推測】。
 function getRateLimitMessage(authType?: AuthType): string {
   if (authType === AuthType.QWEN_SUBSCRIPTION) return '';
   if (authType === AuthType.USE_GEMINI) {
@@ -342,8 +342,8 @@ export function parseAndFormatApiError(
     // リクエスト ID は意図的に閉じ括弧の「内側」に入れる。下の isAlreadyFormatted() 冪等性ガードは
     // `endsWith(']')` で判定するので、括弧の後ろに付けると 2 回目の通過で行が
     // "[API Error: [API Error: ...]]" に包み直されてしまう。
-    // 【注意: 実装との差異】isAlreadyFormatted() は実際にはこの関数の上（定義も呼び出しも前方）にある。
-    // 「below」は表記上のずれで、動作上の問題はない。
+    // 【補足】isAlreadyFormatted() の定義はこの関数より上にあるが、この関数内では上の構造化エラー経路と
+    // 下の素の文字列経路の両方で呼ばれる（2 回目の通過がどちらの経路でも包み直さないようにするため）。
     const requestId = resolveApiErrorRequestId(error);
     // Skip the suffix when the message already embeds this id in one of the
     // two forms that legitimately carry it: the " (request_id: …)" suffix

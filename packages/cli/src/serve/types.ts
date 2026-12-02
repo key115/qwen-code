@@ -661,51 +661,80 @@ export interface ServeOptions {
    * evicted and the normal write path pays no per-chunk timestamp cost.
    * Direct embeds may pass `0` to disable the reaper; the CLI flag
    * validates positive integers.
+   *
+   * 日本語
+   * SSE 接続ごとの書き込み停滞の許容時間（ms）。書き込みが `drain` 待ちで（消費側が読み取りを止めて）
+   * この時間より長く止まっているストリームは、終端の `client_evicted` フレーム付きで強制的に退去させられる。
+   * 未設定時は既定の 60 秒が適用される — reaper はバックプレッシャーによる停滞でしか発火しないので、
+   * 健全なアイドルストリームは決して退去させられず、通常の書き込み経路でチャンクごとのタイムスタンプ
+   * 記録のコストもかからない。直接埋め込みでは `0` を渡して reaper を無効化できる。CLI フラグは正の整数を検証する。
    */
   writerIdleTimeoutMs?: number;
-  /** ACP child auto-reap delay. Keepalive windows may extend it. */
+  /** ACP child auto-reap delay. Keepalive windows may extend it. （ACP 子プロセスを自動回収するまでの遅延。keepalive の期間によって延長されることがある。） */
   channelIdleTimeoutMs?: number;
-  /** Session reaper scan interval in ms. 0 = disabled. Default: 60000. */
+  /** Session reaper scan interval in ms. 0 = disabled. Default: 60000. （セッション回収処理の走査間隔（ms）。0 で無効。既定は 60000。） */
   sessionReapIntervalMs?: number;
-  /** Session idle timeout in ms. 0 = disabled. Default: 1800000 (30 min). */
+  /** Session idle timeout in ms. 0 = disabled. Default: 1800000 (30 min). （セッションのアイドルタイムアウト（ms）。0 で無効。既定は 1800000（30 分）。） */
   sessionIdleTimeoutMs?: number;
   /**
    * Grace period after a prompt settles before an otherwise-idle session may
    * be auto-closed, in ms. 0 = disabled (original behavior). Set to a value
    * greater than the client's max SSE poll interval to prevent session rebuilds
    * for poll-based clients. Default: 0.
+   *
+   * 日本語
+   * プロンプトが完了してから、他にアイドルなセッションを自動クローズしてよくなるまでの猶予（ms）。
+   * 0 で無効（元の挙動）。クライアントの SSE ポーリング間隔の最大値より大きな値にすると、
+   * ポーリング型クライアントでセッションが作り直されるのを防げる。既定は 0。
    */
   sessionPromptSettledCloseGraceMs?: number;
   /**
    * ACP child request timeout, including the `initialize` handshake,
    * in ms. Must be a positive
    * integer. Default: 10000 (10 s).
+   *
+   * 日本語
+   * ACP 子プロセスへのリクエストのタイムアウト（`initialize` ハンドシェイクを含む、ms）。正の整数で
+   * なければならない。既定は 10000（10 秒）。
    */
   initializeTimeoutMs?: number;
   /**
    * ACP session load/resume timeout in ms. Defaults to 60000 (60 s), raised
    * to an explicitly set initialize timeout when that value is larger. An
    * explicit value here wins outright, including below the default.
+   *
+   * 日本語
+   * ACP セッションの load/resume のタイムアウト（ms）。既定は 60000（60 秒）で、明示的に設定された
+   * initialize タイムアウトの方が大きければその値まで引き上げられる。ここに明示した値は、既定より
+   * 小さい場合も含めて無条件に優先される。
    */
   sessionRestoreTimeoutMs?: number;
   /**
    * Wall-clock timeout in ms for a human permission or `ask_user_question`
    * response in daemon mode. 0 = disabled. Default: 0 (wait until an explicit
    * decision or session lifecycle cancellation).
+   *
+   * 日本語
+   * デーモンモードで、人間による権限確認や `ask_user_question` の応答を待つ実時間タイムアウト（ms）。
+   * 0 で無効。既定は 0（明示的な判断か、セッションのライフサイクルによるキャンセルまで待つ）。
    */
   permissionResponseTimeoutMs?: number;
   /**
    * Enable per-tier HTTP rate limiting. Off by default. When enabled,
    * requests exceeding per-tier limits receive 429 + Retry-After.
+   *
+   * 日本語
+   * 区分（tier）ごとの HTTP レート制限を有効にする。既定はオフ。有効時は、区分ごとの上限を超えた
+   * リクエストに 429 + Retry-After を返す。
    */
   rateLimit?: boolean;
-  /** Max prompt requests per window per key (default 10). Requires --rate-limit. */
+  /** Max prompt requests per window per key (default 10). Requires --rate-limit. （キーごと・時間窓ごとのプロンプト要求の最大数（既定 10）。--rate-limit が必要。） */
   rateLimitPrompt?: number;
-  /** Max mutation requests per window per key (default 30). Requires --rate-limit. */
+  /** Max mutation requests per window per key (default 30). Requires --rate-limit. （キーごと・時間窓ごとの変更系要求の最大数（既定 30）。--rate-limit が必要。） */
   rateLimitMutation?: number;
-  /** Max read requests per window per key (default 120). Requires --rate-limit. */
+  /** Max read requests per window per key (default 120). Requires --rate-limit. （キーごと・時間窓ごとの読み取り要求の最大数（既定 120）。--rate-limit が必要。） */
   rateLimitRead?: number;
-  /** Rate limit window duration in ms (default 60000). Requires --rate-limit. */
+  /** Rate limit window duration in ms (default 60000). Requires --rate-limit. （レート制限の時間窓の長さ（ms、既定 60000）。--rate-limit が必要。） */
   rateLimitWindowMs?: number;
   /**
    * Accept client-hosted MCP servers over the daemon WS (issue #5626,
@@ -714,6 +743,13 @@ export interface ServeOptions {
    * daemon's agent can call tools that execute in the client (e.g. the Chrome
    * extension's browser tools). `runQwenServe` only enables this when a caller
    * or environment variable opts in.
+   *
+   * 日本語
+   * クライアント側でホストされる MCP サーバーを、デーモンの WS 経由で受け付ける（issue #5626、
+   * Phase 2「逆方向ツールチャネル」）。有効時、接続中の WS クライアントは `mcp_register` /
+   * `mcp_message` / `mcp_unregister` フレームを送れるので、デーモンのエージェントはクライアント側で
+   * 実行されるツール（例: Chrome 拡張のブラウザツール）を呼び出せる。`runQwenServe` がこれを有効に
+   * するのは、呼び出し側か環境変数がオプトインした場合だけ。
    */
   clientMcpOverWs?: boolean;
   /**
@@ -722,18 +758,33 @@ export interface ServeOptions {
    * connect to a new `/cdp` WebSocket and drive ONE real tab via the extension's
    * `chrome.debugger`, reusing browser automation tools. `runQwenServe` enables this for
    * Chrome extension origins or explicit env opt-in; callers may pass `false`.
+   *
+   * 日本語
+   * 逆方向の `/acp` WS 上で、生の CDP（Chrome DevTools Protocol）を実際のブラウザタブまでトンネルする
+   * （Plan C「CDP トンネル」、issue #5626）。有効時、ループバックの CDP クライアントは新しい `/cdp`
+   * WebSocket に接続し、拡張の `chrome.debugger` を介して実際のタブ 1 つを操作でき、ブラウザ自動化
+   * ツールを再利用できる。`runQwenServe` は Chrome 拡張のオリジンか、環境変数による明示的なオプトインで
+   * これを有効にする。呼び出し側は `false` を渡せる。
    */
   cdpTunnelOverWs?: boolean;
-  /** Forward the experimental LSP opt-in to spawned ACP children. */
+  /** Forward the experimental LSP opt-in to spawned ACP children. （実験的な LSP のオプトインを、起動する ACP 子プロセスに引き継ぐ。） */
   experimentalLsp?: boolean;
   /**
    * When true, load/resume re-hangs a trailing unanswered ask_user_question.
    * Default false. Forwarded to spawned ACP children.
+   *
+   * 日本語
+   * true の場合、load/resume 時に、末尾に残った未回答の ask_user_question を再度待ち状態にする。
+   * 既定は false。起動する ACP 子プロセスに引き継がれる。
    */
   restoreAskUserQuestion?: boolean;
   /**
    * Experimental: channels to host in a daemon-managed worker process.
    * Omitted means plain daemon mode with no channel worker.
+   *
+   * 日本語
+   * 実験的: デーモン管理のワーカープロセスでホストするチャネル。省略時はチャネルワーカーなしの
+   * 通常のデーモンモード。
    */
   channelSelection?: ServeChannelSelection;
 }
@@ -743,6 +794,17 @@ export interface ServeOptions {
  * `features`, never off `mode` (per protocol-compatibility design).
  *
  * `v` is the wire schema version; bumped only on breaking frame changes.
+ *
+ * 日本語
+ * `GET /capabilities` が返す機能情報の封筒（envelope）。クライアントは UI の出し分けを `features` で
+ * 判断し、`mode` では決して判断しない（プロトコル互換性の設計方針による）。
+ *
+ * `v` は通信スキーマのバージョンで、フレームの互換性を壊す変更でのみ上げる。
+ *
+ * 【注意: 実装との差異】このコメントは直後の HostedHarnessCapabilities ではなく、その次の
+ * CapabilitiesEnvelope の説明になっている（後から間に HostedHarnessCapabilities が挿入されたと
+ * 思われる）【推測】。HostedHarnessCapabilities は Hosted Harness クライアント向けの非公開の
+ * プロセス世代・プロトコル情報。
  */
 export interface HostedHarnessCapabilities {
   readonly instanceId?: string;
@@ -760,19 +822,27 @@ export interface HostedHarnessCapabilities {
 
 export interface CapabilitiesEnvelope {
   v: 1;
-  /** Private process generation and protocol for the Hosted Harness client. */
+  /** Private process generation and protocol for the Hosted Harness client. （Hosted Harness クライアント向けの、非公開のプロセス世代とプロトコル情報。） */
   hostedHarness?: HostedHarnessCapabilities;
   /**
    * Serve protocol versions supported by this daemon. Optional because this is
    * additive to v=1; older v=1 daemons omit it.
+   *
+   * 日本語
+   * このデーモンがサポートする serve プロトコルのバージョン。v=1 への追加項目なので任意で、
+   * 古い v=1 のデーモンは省略する。
    */
   protocolVersions?: ServeProtocolVersions;
   /**
    * Qwen Code CLI/SDK version served by this daemon. Optional because this is
    * additive to v=1; older v=1 daemons omit it.
+   *
+   * 日本語
+   * このデーモンが提供する Qwen Code CLI/SDK のバージョン。v=1 への追加項目なので任意で、
+   * 古い v=1 のデーモンは省略する。
    */
   qwenCodeVersion?: string;
-  /** Process-wide live-state polling interval in milliseconds; older daemons omit it. */
+  /** Process-wide live-state polling interval in milliseconds; older daemons omit it. （プロセス全体で共通のライブ状態ポーリング間隔（ミリ秒）。古いデーモンは省略する。） */
   sessionLiveStatePollIntervalMs?: number;
   mode: ServeMode;
   features: string[];
@@ -783,6 +853,12 @@ export interface CapabilitiesEnvelope {
    * from the registered model adapters so SDK clients can build
    * service-pickers. Until then, SDK consumers should NOT rely on
    * this field being non-empty.
+   *
+   * 日本語
+   * HTTP で公開する、設定済みのモデルサービス。**Stage 1 では常に `[]` を返す** — エージェントは
+   * 単一の既定サービスを使い、それを通信上で列挙しない。Stage 2 では登録済みのモデルアダプターから
+   * 埋めて、SDK クライアントがサービス選択 UI を作れるようにする予定。それまでは、SDK の利用者は
+   * このフィールドが空でないことを前提にしてはならない。
    */
   modelServices: string[];
   /**
@@ -800,9 +876,22 @@ export interface CapabilitiesEnvelope {
    * envelope. Older daemons may omit this field; additive optionality
    * is the correct shape per the protocol's versioning stance. The
    * current server code always populates it.
+   *
+   * 日本語
+   * プライマリワークスペースの絶対パス。クライアントはこれを使って:
+   *   - 単一ワークスペースとの互換性を保つ。
+   *   - `POST /session` で `cwd` を省略する — 本文に `cwd` が無ければルートはこのパスにフォールバックする。
+   *
+   * 新しいデーモンは登録済みのすべてのランタイムを `workspaces[]` に列挙し、`multi_workspace_sessions`
+   * が無い場合はプライマリランタイムも含める。`workspaceCwd` は古いクライアントのためにプライマリの
+   * 項目として残している。
+   *
+   * 型の上では任意（SDK の `DaemonCapabilities` 型と一致させている）。このフィールドは v=1 の封筒への
+   * 追加拡張だからである。古いデーモンは省略することがあり、追加項目を任意にするのがプロトコルの
+   * バージョニング方針に沿った正しい形。現在のサーバーコードは常に値を入れる。
    */
   workspaceCwd?: string;
-  /** Registered workspace runtimes. Older single-workspace daemons may omit it. */
+  /** Registered workspace runtimes. Older single-workspace daemons may omit it. （登録済みのワークスペースランタイム。古い単一ワークスペースのデーモンは省略することがある。） */
   workspaces?: Array<{
     id: string;
     cwd: string;
@@ -810,7 +899,7 @@ export interface CapabilitiesEnvelope {
     ssh?: { host: string; port?: number; directory: string };
     primary: boolean;
     trusted: boolean;
-    /** Whether persistent Agent collaboration is enabled for this workspace. */
+    /** Whether persistent Agent collaboration is enabled for this workspace. （このワークスペースで永続的なエージェント協調（Agent collaboration）が有効かどうか。） */
     agentCollaborationEnabled?: boolean;
     workflowsEnabled?: boolean;
     removable?: boolean;
@@ -822,6 +911,12 @@ export interface CapabilitiesEnvelope {
    * use `negotiateTransport()` to auto-select the best available.
    * Additive — older daemons omit this field; SDK consumers should
    * treat absence as `['rest']`.
+   *
+   * 日本語
+   * このデーモンがサポートするトランスポートの種類。常に `'rest'` を含み、将来のビルドでは
+   * `'acp-http'` や `'acp-ws'` が加わりうる。SDK クライアントは `negotiateTransport()` で利用可能な
+   * 最良のものを自動選択する。追加項目 — 古いデーモンはこのフィールドを省略するので、SDK の利用者は
+   * 欠落を `['rest']` として扱うこと。
    */
   transports?: string[];
   /**
@@ -831,6 +926,12 @@ export interface CapabilitiesEnvelope {
    * `PermissionMediator` strategy); future entries (e.g. `network`,
    * `audit`) extend the namespace without polluting the top-level
    * envelope. Optional / additive — daemons predating F3 omit it.
+   *
+   * 日本語
+   * デーモンのポリシー用の名前空間。機能ごとのフラグに収まらない、横断的なデーモン協調ポリシーの
+   * 現在値。現在は `permission`（有効な `PermissionMediator` の戦略）だけが入る。将来の項目
+   * （例: `network`、`audit`）は、最上位の封筒を汚さずにこの名前空間を拡張する。任意 / 追加項目 —
+   * F3 より前のデーモンは省略する。
    */
   policy?: {
     /**
@@ -838,12 +939,23 @@ export interface CapabilitiesEnvelope {
      * `permission_mediation` capability `modes` list, which
      * advertises the build-supported set; this field tells clients
      * which one is currently in effect.
+     *
+     * 日本語
+     * 有効な権限仲介（permission mediation）ポリシー。ビルドがサポートする集合を公開する
+     * `permission_mediation` 機能の `modes` 一覧とは別物で、このフィールドは現在どれが有効かを
+     * クライアントに伝える。
      */
     permission?: PermissionPolicy;
   };
   /**
    * Active daemon resource limits. Additive to v=1; older daemons may omit it.
    * `null` means the operator explicitly disabled that cap.
+   *
+   * 日本語
+   * 有効なデーモンのリソース上限。v=1 への追加項目で、古いデーモンは省略することがある。
+   * `null` は運用者がその上限を明示的に無効化したことを意味する。
+   * 【補足】`number | null` と「プロパティ自体が無い（undefined）」は意味が異なる点に注意
+   * （null=無効化、undefined=情報なし）。
    */
   limits?: {
     maxRegisteredWorkspaces?: number;
@@ -852,9 +964,9 @@ export interface CapabilitiesEnvelope {
     maxSessionsPerWorkspace?: number | null;
     maxTotalSessions?: number | null;
     sessionRestoreTimeoutMs?: number;
-    /** Present when `workspace_file_upload` is advertised. */
+    /** Present when `workspace_file_upload` is advertised. （`workspace_file_upload` 機能が公開されているときに存在する。） */
     maxWorkspaceFileUploadBytes?: number;
-    /** Only raw Skill archives and zip-file sources; legacy limits are unchanged. */
+    /** Only raw Skill archives and zip-file sources; legacy limits are unchanged. （生の Skill アーカイブと zip-file ソースにだけ適用。従来の上限は変わらない。） */
     maxSkillArchiveBytes?: number;
     maxSkillArchiveExpandedBytes?: number;
     maxSkillArchiveEntries?: number;
@@ -864,10 +976,17 @@ export interface CapabilitiesEnvelope {
    * Language codes accepted by `POST /session/:id/language`.
    * Additive — older daemons omit this field; clients should
    * treat absence as "unknown" rather than "none".
+   *
+   * 日本語
+   * `POST /session/:id/language` が受け付ける言語コード。追加項目 — 古いデーモンはこのフィールドを
+   * 省略するので、クライアントは欠落を「なし」ではなく「不明」として扱うこと。
    */
   supportedLanguages?: string[];
 }
 
+// 【補足】以下は認証プロバイダー（モデル提供元）関連の API 型。Web Shell の「プロバイダー追加」
+// ウィザードがカタログ（ServeAuthProviderCatalog）を取得し、steps の順に入力を集めて
+// インストール要求（ServeAuthProviderInstallRequest）を送り、結果（ServeAuthProviderInstallResult）を受け取る【推測】。
 export interface ServeAuthProviderModel {
   id: string;
   contextWindowSize?: number;
@@ -948,14 +1067,16 @@ export interface ServeAuthProviderInstallResult {
   runtimeSync?: ServeModelProviderRuntimeSyncResult;
 }
 
+// 【補足】設定変更を稼働中のランタイムへ反映した結果: applied=反映済み、deferred=後で反映、failed=失敗。
 export interface ServeModelProviderRuntimeSyncResult {
   status: 'applied' | 'deferred' | 'failed';
 }
 
+// 【補足】`1 as const` は型を number ではなくリテラル型 1 に固定する（Java の定数より厳密に値まで型になる）。
 export const CAPABILITIES_SCHEMA_VERSION = 1 as const;
 
-/** @deprecated Use SERVE_FEATURES from the capability registry. */
+/** @deprecated Use SERVE_FEATURES from the capability registry. （非推奨。capability レジストリの SERVE_FEATURES を使うこと。） */
 export const STAGE1_FEATURES = SERVE_FEATURES;
 
-/** @deprecated Use ServeFeature from the capability registry. */
+/** @deprecated Use ServeFeature from the capability registry. （非推奨。capability レジストリの ServeFeature を使うこと。） */
 export type Stage1Feature = ServeFeature;

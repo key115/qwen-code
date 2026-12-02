@@ -21,6 +21,14 @@ import { Popover, PopoverContent, PopoverTrigger } from '../ui/popover';
 import { RadioGroup, RadioGroupItem } from '../ui/radio-group';
 import styles from './TrajectoryToolbar.module.css';
 
+// 【補足】このファイルの役割: 軌跡（trajectory）パネル上部のツールバー。検索ボックス、種別・状態の
+// 絞り込み（ポップオーバー内のラジオボタン）、選択中の時間範囲チップ、一致件数と前後移動ボタンを 1 行に並べる。
+// このコンポーネントはフィルター値（TrajectoryFilter）を編集して onChange で親へ渡すだけで、
+// 実際の一致判定は ../../trajectory/filterTrajectory.ts が行う。
+// 主な呼び出し元: ./TrajectoryPanel.tsx（<TrajectoryToolbar ... /> を描画し、filter state を保持する）。
+
+// 【補足】種別・状態の選択肢。`as const` でリテラル型の読み取り専用タプルにし、
+// TrajectoryFilter['type'] / ['status'] と同じ文字列だけを扱えるようにしている（Java の enum に近い使い方）。
 const TYPES = ['all', 'request', 'tool', 'user', 'message', 'other'] as const;
 const STATUSES = [
   'all',
@@ -30,11 +38,22 @@ const STATUSES = [
   'running',
   'unknown',
 ] as const;
+// 【補足】検索文字列の最大長。入力時に slice で切り詰め、巨大な文字列で検索処理が重くなるのを防ぐ。
 const QUERY_LIMIT = 256;
 
 /**
  * Search, the type and status facets, and the selected time range, in one
  * row. Matching rules live in `filterTrajectory`; this only edits the filter.
+ *
+ * 日本語
+ * 検索、種別（type）と状態（status）のファセット、選択中の時間範囲を 1 行にまとめる。
+ * 一致判定のルールは `filterTrajectory` にあり、ここはフィルターを編集するだけ。
+ *
+ * 【補足】主な props:
+ * - value / onChange: 現在のフィルターと変更通知。onClear は全条件のクリア。
+ * - onNavigate: 一致行の前後移動（1=次, -1=前）。Enter 直後は state 反映前なので新しい filter も渡す。
+ * - count / position: 一致件数と現在位置（position が 0 なら件数だけ表示）。
+ * - truncatedCount: 検索インデックスで本文が切り詰められた行数（情報アイコンで知らせる）。
  */
 export function TrajectoryToolbar({
   value,
@@ -55,20 +74,26 @@ export function TrajectoryToolbar({
   count: number;
   position: number;
   truncatedCount: number;
-  /** Label of the selected time range, when there is one. */
+  /** Label of the selected time range, when there is one. （時間範囲が選択されているときのそのラベル） */
   range?: string;
   onClearRange: () => void;
-  /** How many records the current filters leave visible; announced only. */
+  /** How many records the current filters leave visible; announced only. （現在のフィルターで表示される件数。スクリーンリーダーへの読み上げ専用） */
   status?: string;
 }) {
   const { t } = useI18n();
+  // 【補足】draft: 入力欄に表示している文字列。IME（日本語入力など）の変換中は確定前の文字列を
+  // フィルターへ流さないため、適用済みの value.query とは別に持つ。composing: IME 変換中かどうか
+  // （再描画を起こす必要がないので state でなく ref に持つ）。
   const [draft, setDraft] = useState(value.query);
   const composing = useRef(false);
 
+  // 【補足】親側で query が変わった（クリアなど）ら入力欄にも反映する。ただし変換中は上書きしない。
   useEffect(() => {
     if (!composing.current) setDraft(value.query);
   }, [value.query]);
 
+  // 【補足】facets: 「すべて」以外が選ばれているファセットの数（バッジ表示用）。
+  // appliedActive: 何らかの絞り込みが有効か（件数表示・前後ボタンの表示条件）。
   const appliedQuery = value.query.trim().length > 0;
   const facets = Number(value.type !== 'all') + Number(value.status !== 'all');
   const appliedActive = appliedQuery || facets > 0;
@@ -76,6 +101,8 @@ export function TrajectoryToolbar({
     truncatedCount > 0
       ? t('trajectory.filter.truncated', { count: truncatedCount })
       : '';
+  // 【補足】ファセット変更時に呼ぶ。変換中でなければ入力途中の draft も一緒に確定させる。
+  // `Partial<T>` は T の全プロパティを省略可能にした型。
   const commit = (next: Partial<TrajectoryFilter>) =>
     onChange({
       ...value,
@@ -83,6 +110,13 @@ export function TrajectoryToolbar({
       ...next,
     });
 
+  // 【補足】下の JSX 内の英語コメントの訳: 「周囲のボックスが枠線とフォーカスリングを描くので、
+  // 入力欄自身のものは外す」。
+  // 【補足】入力欄のイベント処理:
+  // - onChange: 変換中でなければ 1 文字ごとに即時フィルター適用（インクリメンタル検索）。
+  // - onCompositionStart/End: IME 変換の開始・確定。確定時にまとめて適用する。
+  // - onKeyDown: Enter で次の一致へ（Shift+Enter で前へ）。変換確定の Enter（isComposing や
+  //   keyCode 229 は IME 処理中を示す）は移動として扱わない。
   return (
     <div className={styles.toolbar} data-trajectory-filters="">
       <div className={styles.search}>

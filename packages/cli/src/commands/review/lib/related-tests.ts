@@ -57,6 +57,17 @@
 // ⑤ npm exec は npm の pretest と posttest を実行しないので、それらを必要とするスイートや、同じ Vitest を発見できないスイートは全体を実行する。
 // ⑥ ディレクトリ一覧や動的に組み立てたファイル名から読むテストは、この仕組みでも発見できない。
 // その制限をレポートに記す（relatedTestsSentence）。
+//
+// 【補足】このファイルの役割: レビュー時のテスト実行（build-test）で、各ワークスペースのテストスイートを
+// 「全体実行」するか「差分に関連するテストだけ `vitest related <paths>` で実行」するかを決める純粋関数群。
+// - 主な呼び出し元: commands/review/lib/npm-toolchain.ts（relatedTests() で選択を作り、wholeSuiteReason をレポートに残す）。
+// - 公開関数: relatedTests()（入口）、wholeSuiteReason()、vitestRunConfig()、filesNaming()。
+// - 方針は一貫して「確信できないときは全体実行（安全側）」。絞り込みを止めた理由は bailReason として報告される。
+// 処理全体の流れ:
+//   1. 差分全体で全体実行が必要か判定（wholeSuiteReason: ファイル数過多、名前変更、ロックファイル・設定・セットアップ・削除など）。
+//   2. スイート（ワークスペース）ごとに、test スクリプトが単純な vitest 実行か、pretest の有無、vitest の同一性、
+//      設定ファイルの内容（root/projects/ローカル import/setupFiles）を確認。
+//   3. 変更ファイル＋その名前を参照するファイル＋スナップショットの対応テスト＋ビルド出力をパス一覧にまとめる。
 
 import {
   existsSync,
@@ -74,6 +85,8 @@ import { dirname, join, posix } from 'node:path';
  */
 // vitest related で代用できるのは、設定ファイルの指定だけを任意に含む Vitest の単発実行スクリプト。
 // それ以外のランナー、ラッパー、環境変数指定、フィルター、フラグが含まれる場合は、記述されたとおりスイート全体を実行する。
+// 【補足】一致例: `vitest run`、`vitest --run --config vitest.unit.ts`。不一致例: `cross-env X=1 vitest run`、`vitest run src`。
+// 捕捉グループ 1 が --config の値になる（`(?![-/])` で `-` や `/` 始まりの値を除外）。
 const VITEST_RUN_RE =
   /^vitest(?: run| --run)?(?: --config(?:=| )((?![-/])[\w@./-]+))?$/;
 
@@ -93,6 +106,8 @@ const PATH_TOKEN_RE = /^(?![-/])[\w@./-]+$/;
 // インポートされなくてもすべてのテストに影響しうる変更を、名前で識別する。
 // ワークスペースのマニフェストは isManifest で別途確認する。
 // フィクスチャやサンプルの下の package.json はワークスペース自身のものではない。
+// 【補足】String.raw`…` はエスケープを解釈しない生文字列のテンプレートリテラル。正規表現の `\.` をそのまま書けるので、
+// `new RegExp('...')` 用の文字列で `\\.` と二重に書く手間を省ける。各要素を `|` でつないで 1 つの正規表現にしている。
 const WHOLE_SUITE_TRIGGER_RE = new RegExp(
   [
     String.raw`(?:^|/)(?:pnpm-lock\.yaml|package-lock\.json|npm-shrinkwrap\.json|yarn\.lock|bun\.lockb?|pnpm-workspace\.yaml|\.npmrc|\.yarnrc(?:\.yml)?|\.pnpmfile\.[cm]?js)$`,
@@ -191,6 +206,9 @@ const MAX_SCANNED_BYTES = 8 * 1024 * 1024;
  */
 // この差分で全スイートを実行する必要がある理由。
 // 関連テストで代用できる場合は undefined。
+// 【補足】`readonly string[]` は読み取り専用配列型（呼び出し先で push 等ができないことを型で保証する）。
+// ownerOf は「ファイルパス → 所属ワークスペースのディレクトリ（なければ null）」の関数で、呼び出し元から注入される。
+// 戻り値は英語の理由文（例: "it changes pnpm-lock.yaml"）で、そのままレポート文に埋め込まれる。
 export function wholeSuiteReason(
   root: string,
   changed: readonly string[],
@@ -420,6 +438,8 @@ function sameVitest(root: string, dir: string): boolean {
   if (!rootBin) return false;
   const rootTarget = vitestTargetOf(rootBin);
   if (rootTarget === undefined) return false;
+  // 【補足】ワークスペースのディレクトリからルート方向へ 1 階層ずつ親をたどり、途中の .bin/vitest が
+  // ルートと別の vitest を指していないかを確認する（例: packages/cli → packages → '.' で終了）。
   for (let at = dir; at !== '.' && at !== ''; at = posix.dirname(at)) {
     const own = binOf(at);
     if (!own) continue;
@@ -479,6 +499,8 @@ function vitestTargetOf(bin: string): string | undefined {
   }
 }
 
+// 【補足】文字列を正規表現リテラルとして安全に使うためのエスケープ（Java の Pattern.quote に相当）。
+// `$&` は置換文字列内で「一致した部分全体」を表す。
 const escapeRe = (s: string): string =>
   s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
@@ -493,6 +515,11 @@ const escapeRe = (s: string): string =>
 // パスの最後の要素または引用された名前に一致するものだけを扱い、より長い名前に含まれる場合は除く。
 // ツリーが大きすぎて読めない場合は undefined。
 // node_modules、ビルド出力、ドットで始まるディレクトリは飛ばし、PR のコードに含まれない外部リンク先を取り込まないようシンボリックリンクはたどらない。
+// 【補足】処理の流れ:
+//   1. 各ベース名について「そのままの形」と「`.` をエスケープした形」を用意し、境界付きの正規表現を作る。
+//   2. ツリーを再帰的に走査（walk）し、スクリプトファイルだけを読む。上限（MAX_SCANNED_FILES）を超えたら false で中断。
+//   3. 高速な includes で候補を絞ってから正規表現で確認し、一致したファイルを該当ベース名の一覧に追加する。
+// 戻り値の Map は「ベース名 → それを参照するファイルの一覧」。`as const` によりタプル [b, forms, re] の型が保たれる。
 export function filesNaming(
   root: string,
   basenames: readonly string[],
@@ -612,6 +639,10 @@ export interface RelatedTests {
  */
 // 今回の実行に対する関連テストの選択。
 // ツリーと計画だけで結果が決まるので、--resume で作り直しても初回と同じテストが選ばれる。
+// 【補足】戻り値はメソッドを持つオブジェクト（クロージャ）。Java ならクラスのインスタンスを返すところを、
+// 内部の関数が root/changed などを閉じ込めて（closure）共有する形で実装している。
+// filesNaming は重いので named() で初回呼び出し時に一度だけ実行し、結果を naming に保持する（遅延評価＋メモ化）。
+// naming の型 `Map | null | undefined` では null=未計算、undefined=走査上限超過、と意味を分けている。
 export function relatedTests(input: RelatedTestsInput): RelatedTests {
   const { root, changed, ownerOf } = input;
   const reason = wholeSuiteReason(root, changed, input.renamedFrom, ownerOf);
@@ -635,6 +666,8 @@ export function relatedTests(input: RelatedTestsInput): RelatedTests {
   // should name the knob an operator can act on (a cap, a pretest, a config).
   // スイートの絞り込みを止めた各条件を理由として返す。
   // すべてを実行したレポートには、上限、pretest、設定など、利用者が見直せる項目を示す。
+  // 【補足】selectionIn はスイートごとの判定本体。戻り値 { selection } なら関連テスト実行、{ bail } なら理由付きで全体実行、
+  // {}（どちらもなし）なら理由を示さず全体実行（vitest スクリプトがない、または関連ファイルがない）。
   const selectionIn = (
     dir: string,
   ): { selection?: RelatedSelection; bail?: string } => {

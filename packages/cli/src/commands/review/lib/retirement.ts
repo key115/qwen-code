@@ -42,6 +42,41 @@
 // nor proved it hot carries a `diagnostics` line naming the bar each round
 // fell at, so a never-retiring loop is diagnosable from the round's own
 // output instead of from evidence cleanup was about to destroy.
+//
+// 日本語
+// ステップ 5 の逆監査（reverse-audit）ループにおける、チャンク単位の「引退（retirement）」。
+//
+// 3B の計画では、ループは「チャンクごと・ラウンドごと」に監査担当を 1 人起動し、最大 5 ラウンド回す。
+// 実際の実行での計測（6 チャンク × 5 ラウンド = 監査担当 30 人、約 95 分）では、チャンク 3 と 6 は 5 ラウンドすべてで
+// 何も見つからず（dry）、チャンク 1、2、4 はほとんどのラウンドで指摘を出した。ループの収束規則はラウンド全体単位
+// （2 ラウンド連続で何も見つからない）なので、1 つの「熱い」テリトリーがあるとすべての「冷えた」テリトリーが実行全体を通して
+// 監査され続ける。既に 2 度、中身のある「問題なし」を出したコードを監査担当が次々に読み直し、しかもそれが起きるのは、
+// 水増しされたラウンドがループを予算ゲートに押し込む大規模レビューでこそである。
+//
+// そこでラウンド 3 以降はチャンク単位のスケジュールにする。直近 2 回の監査がどちらも中身のある dry の受領文（receipt）だった
+// チャンクは「引退」する: 毎ラウンド監査担当を付ける代わりに、1 ラウンドおきに「冷えた確認（cold check）」を受け、
+// その確認で指摘が出れば、すぐに毎ラウンドのスケジュールに戻る。ラウンド 1 と 2 は常に全チャンクに展開する。
+// それが各チャンクの実績を作るからである。
+//
+// 判断の材料となる履歴は、すべての配送確認が信頼するのと同じ成果物の組である: この CLI 自身が作成時に記録したプロンプト
+// （キーは `reverse-audit--chunk-<n>--round-<k>--<digest>`）と、それを使って起動したエージェントについてハーネス自身が残すトランスクリプト。
+// 取りまとめ役（orchestrator）が書くものではチャンクを引退させられない。確認される側が編集できるスケジュールは、
+// 監査されると都合の悪いチャンクを何でも引退させるスケジュールになってしまう。この対応付けを越えた部分では、起動（launch）は
+// チャンクを監査下に留める情報についてだけ読む（#10136 R25-1）: 起動が指名した、または実行したブロック、そのセッションと戻った時刻、
+// そして何も認証しない起動については、提出した成果（yield）。
+//
+// ここではすべてがチャンクごとに「監査する」側へ倒れる: トランスクリプトがない、対応するトランスクリプトがない、受領文が空振り、
+// 分類できない戻り値。どれも「dry ではない」と読み、自分が冷えていることを証明できないチャンクは熱いまま残る。
+// このファイルにバグがあったときの失敗の仕方は、旧来の動作（すべてのテリトリーを毎ラウンド監査）であり、監査の省略では決してない。
+// #9206 以降は失敗が「黙ったまま」でもない: 直近 2 回の監査で引退も熱い判定もされなかったチャンクには、各ラウンドがどの基準で
+// 落ちたかを示す diagnostics 行が付く。そのため、いつまでも引退しないループを、後片付けで消される証拠ではなく、ラウンド自身の出力から診断できる。
+//
+// 【補足】このファイルの役割: 逆監査ループの各ラウンドで「どのチャンクに監査担当を起動するか」を決めるスケジューラー
+// （主な公開関数は scheduleRound()。結果の型は RoundSchedule）。判定の材料は prompt-record.ts が記録したプロンプトと
+// transcripts.ts が読むエージェントの実行記録で、各監査の戻り値を yielded / dry / unknown に分類する。
+// 用語: チャンク（chunk）＝差分を分割した担当範囲（テリトリー）、受領文（receipt）＝「問題なし — 何をどう見直したか」という
+// 決まった形式の dry 応答、引退（retired）＝毎ラウンドの監査を外し 1 ラウンドおきの確認だけにした状態。
+// 安全設計の要点は「判定できなければ必ず監査を続ける（fail toward auditing）」。
 
 import { readFileSync, statSync } from 'node:fs';
 import { basename, resolve, sep } from 'node:path';
@@ -64,8 +99,9 @@ import {
 } from './prompt-record.js';
 import { stripBudgetGapLines, INLINE_BUDGET_GAP_RE } from './budget.js';
 
-/** What one prior audit of one chunk provably produced. */
+/** What one prior audit of one chunk provably produced. （あるチャンクに対する過去の 1 回の監査が、証明可能な形で何を生んだか。） */
 export type AuditOutcome = 'yielded' | 'dry' | 'unknown';
+// 【補足】yielded ＝指摘を出した、dry ＝中身のある「問題なし」受領文を返した、unknown ＝どちらとも証明できない（監査継続側に倒す）。
 
 /**
  * Why an audit that could have certified a chunk cold did not — the bar it
@@ -75,6 +111,15 @@ export type AuditOutcome = 'yielded' | 'dry' | 'unknown';
  * unread. Failing toward auditing stays right — a chunk that cannot prove
  * itself cold stays hot — but the failure must say its name on the round's
  * own output, where the reader can act on it.
+ *
+ * 日本語
+ * チャンクを冷えていると認証できたはずの監査が、そうならなかった理由（落ちた基準の名前）。
+ * #9206: 冷えたチャンクが一度も引退しないループが、理由を一言も出さずに上限の 5 ラウンドまで回った。
+ * 下の拒否理由がすべて同じ無言の unknown に落ちていたためで、証拠はその後読まれないまま片付けられた。
+ * 監査側へ倒すのは正しいまま（冷えていると証明できないチャンクは熱いまま）だが、失敗は読者が対処できるよう、
+ * ラウンド自身の出力でその名前を告げなければならない。
+ *
+ * 【補足】文字列リテラルのユニオン型で、各値がそのまま診断メッセージとして出力される。
  */
 export type CertificationFailure =
   | 'no matching transcript'
@@ -94,34 +139,39 @@ export type CertificationFailure =
   | 'launch not paired with the record of its block'
   | 'launch named several blocks';
 
-/** One transcript's classified return, with the failed bar when not dry. */
+/** One transcript's classified return, with the failed bar when not dry. （1 つのトランスクリプトの分類結果。dry でなければ落ちた基準を伴う。） */
 interface Classification {
   outcome: AuditOutcome;
-  /** Defined exactly when `outcome` is `unknown`. */
+  /** Defined exactly when `outcome` is `unknown`. （outcome が unknown のときに限り値を持つ。） */
   failure: CertificationFailure | null;
   /**
    * Defined exactly when `outcome` is `yielded`: the first filed finding's
    * file — the entry a later launch's findings list must carry to prove
    * the merge between them ran (#10136 R26-1's partial-merge witness).
+   *
+   * 日本語
+   * outcome が yielded のときに限り値を持つ: 最初に提出された指摘のファイル。
+   * 後の起動の指摘一覧がこの項目を含んでいれば、その間のマージが実行された証拠になる（#10136 R26-1 の部分マージの証人）。
    */
   filedFile?: string;
 }
 
-/** A retired chunk skipped this round, with the receipts that earned it. */
+/** A retired chunk skipped this round, with the receipts that earned it. （このラウンドで省略された引退済みチャンクと、引退の根拠になった受領文。） */
 export interface RetiredChunk {
   chunkId: number;
-  /** The two most recent audit rounds — both substantive dry receipts. */
+  /** The two most recent audit rounds — both substantive dry receipts. （直近 2 回の監査ラウンド。どちらも中身のある dry 受領文。） */
   dryRounds: [number, number];
-  /** The next round whose parity puts the chunk back under audit. */
+  /** The next round whose parity puts the chunk back under audit. （偶奇によってチャンクが再び監査対象になる次のラウンド。） */
   nextColdCheck: number;
 }
 
+// 【補足】scheduleRound() の戻り値。このラウンドで起動すべきチャンク（due）と、省いたチャンク・その理由をまとめる。
 export interface RoundSchedule {
-  /** Chunk ids to build this round, in the order the caller gave them. */
+  /** Chunk ids to build this round, in the order the caller gave them. （このラウンドで作成するチャンク ID。呼び出し側が与えた順序のまま。） */
   due: number[];
-  /** The subset of `due` that is a retired chunk's alternating cold check. */
+  /** The subset of `due` that is a retired chunk's alternating cold check. （due のうち、引退済みチャンクの 1 ラウンドおきの冷えた確認に当たるもの。） */
   coldChecks: number[];
-  /** Retired chunks NOT due this round — the retirement note names these. */
+  /** Retired chunks NOT due this round — the retirement note names these. （このラウンドの対象外の引退済みチャンク。引退の注記はこれらを挙げる。） */
   skipped: RetiredChunk[];
   /**
    * Chunks the fix-audit posture narrowed out of the wave (#10104): not a delta
@@ -149,12 +199,32 @@ export interface RoundSchedule {
    * ordinary retirement rules and every non-delta chunk the previous waves
    * could not certify dry. The note disclosing the narrowing IS this list.
    * Empty whenever the caller passed no narrowing context.
+   *
+   * 日本語
+   * 修正監査（fix-audit）姿勢がウェーブから外したチャンク（#10104）: 差分（delta）のテリトリーではなく、記録上の最新の起動（LAUNCH）が
+   * 証明可能に dry、つまりその起動に含まれる全ラウンドの全メンバーが dry と認証されたもの。起動は通常 1 ラウンドだが、
+   * 収束ペアは例外: ラウンド 1 と 2 は 1 つの指摘一覧に対して同時に作られるので、dry のペアメンバーは相方が提出したものを見ていない
+   * （#10136 R17-1、R20-2）。それ以前の起動の指摘は、最新の起動が作られる前に一覧へ入っている（ループは各ラウンドの作成前にマージする）。
+   * ただし次の場合は除く: 最新の起動が、dry と認証されていないメンバーを含む過去のラウンドとまったく同じ一覧のバイト列で実行された
+   * （マージが実行されなかったことを示す）。または、記録上の dry でない戻り値（何も認証しなかった起動や記録のない起動も含む）が、
+   * 最新の起動のすべての dry 受領文と共通のスタンプ付きセッションを持たない（再開をまたぐと、それを一覧に運べたのは recover-findings だけ）。
+   * または、そのような戻り値が最新の起動の最初の記録の作成後に書かれた（その起動の一覧はそれを含み得ない）。
+   * 起動が指名したが対応付けられなかったブロック（記録が失われた、または配送内容が改変された）も、そのラウンドに数える:
+   * 起動が指す指示書やそれが配送したブロックの残りを通じて、またはエージェントが開いた指示書を通じて指名されたもの。後者は、
+   * 何らかの記録と対応付いた起動については「どの起動とも対応付かなかった記録のブロック」にだけ数え、その起動は何も認証しない（#10136 R25-1）。
+   * 引退済みチャンクと違い、外されたチャンクには 1 ラウンドおきの冷えた確認はない: critical 姿勢のラウンドでは、ウェーブは delta の
+   * テリトリーを通常の引退規則で再起動し、以前のウェーブが dry と認証できなかった delta 以外のチャンクもすべて再起動する。
+   * 外したことを開示する注記はこの一覧そのものである。呼び出し側が絞り込みの文脈を渡さなかった場合は常に空。
    */
   narrowed: Array<{ chunkId: number; dryRound: number }>;
   /**
    * No chunk is due: retired chunks are between cold checks, posture-narrowed
    * chunks have left the wave (#10104 — on a fix-audit round a non-delta
    * chunk converges on its single dry launch), and the audit has converged.
+   *
+   * 日本語
+   * 期限の来たチャンクがない状態: 引退済みチャンクは冷えた確認の合間にあり、姿勢で外されたチャンクはウェーブを離れ
+   * （#10104 — 修正監査ラウンドでは delta 以外のチャンクは 1 回の dry 起動で収束する）、監査は収束している。
    */
   converged: boolean;
   /**
@@ -163,6 +233,12 @@ export interface RoundSchedule {
    * round, that leave it under audit (#9206). Empty when every chunk is
    * retired, yielded, or still establishing its record. The caller prints
    * these on STDERR; stdout is the deliverable the orchestrator pastes.
+   *
+   * 日本語
+   * 直近 2 回の監査が「引退できるほど dry」でも「指摘ありで熱い」でもないチャンクごとに 1 行。
+   * そのチャンクを監査下に留めている認証の失敗を、ラウンドごとに名指しする（#9206）。すべてのチャンクが引退済み、
+   * 指摘あり、または実績を作っている途中なら空。呼び出し側はこれを標準エラー（STDERR）に出す。標準出力は取りまとめ役が
+   * 貼り付ける成果物だからである。
    */
   diagnostics: string[];
 }
@@ -172,6 +248,13 @@ export interface RoundSchedule {
  * and the single-chunk rebuild path both spell it. The digest tail is matched
  * loosely on purpose: its width is the digest function's business, and a key
  * this regex misses is merely history this module cannot see — fail-open.
+ *
+ * 日本語
+ * チャンクごとの逆監査記録キーのうちラウンドの部分。runAllChunks と単一チャンクの再作成経路の両方がこの綴りを使う。
+ * ダイジェストの末尾は意図的に緩く照合する: その桁数はダイジェスト関数の都合であり、この正規表現が拾えないキーは、
+ * このモジュールから見えない履歴にすぎない（fail-open）。
+ *
+ * 【補足】キーの例: `reverse-audit--chunk-3--round-2--9f8e7d6c`。キャプチャ 1 = チャンク番号、2 = ラウンド番号、3 = ダイジェスト。
  */
 const RECORD_KEY_RE = /^reverse-audit--chunk-(\d+)--round-(\d+)--([0-9a-f]+)$/;
 
@@ -182,6 +265,11 @@ const RECORD_KEY_RE = /^reverse-audit--chunk-(\d+)--round-(\d+)--([0-9a-f]+)$/;
  * transcript that could verbatim-match any record must contain it, and so does
  * the call that opened a block's brief, whose path spells it. That makes it a
  * sound cheap cut over the transcripts before the pairing walk.
+ *
+ * 日本語
+ * ビルダーがこのループ用に出す起動はすべて、役割 ID の文字列そのものを含む。身元を示す行と指示書のパスの両方がそれを空白なしで
+ * 綴るので、折り返しで隠れることはない。各記録の行もそれを含むため、どの記録と逐語一致し得るトランスクリプトも必ずそれを含み、
+ * ブロックの指示書を開いた呼び出しもそのパスがそれを綴る。そのため、対応付けの走査の前にトランスクリプトを安価かつ健全に絞り込める。
  */
 const REVERSE_AUDIT_MARKER = 'reverse-audit';
 
@@ -207,6 +295,23 @@ const REVERSE_AUDIT_MARKER = 'reverse-audit';
  * territory: the transcripts side then marks no call a diff read, every
  * transcript classifies `unknown`, and no chunk retires — the territory is
  * never consulted.
+ *
+ * 日本語
+ * 記録のプロンプトがチャンクに向けて指す差分の行範囲（1 始まり、両端を含む）。この CLI が作るチャンクごとの起動にはどれも、
+ * 差分を対象とする `read_file(file_path="…", offset=N, limit=M)` がちょうど 1 つ埋め込まれており、dry の基準はトランスクリプトが
+ * 実際に読んだ範囲をそれと比較する。プロンプトに読み取りが埋め込まれていなければ空で、その場合の基準は「差分を開いたかどうか」に
+ * 後退する（このモジュール自身の記録ではあり得ない形）。
+ *
+ * 走査を差分自身のパスに限定するのは、プロンプトには他の read_file 行（指示書、指摘一覧ファイル）もあり、
+ * 任意の `offset=N, limit=M` を引用する文章（議論中の read_file 呼び出しや、差分中のこのファイル自身）が、さもなければ
+ * その範囲をテリトリーに紛れ込ませるからである。指摘一覧をプロンプトに逐語で埋め込んでいた頃は、まさにそうなっていた:
+ * openedTheTerritory はどの範囲とでも少しでも重なれば合格にするので、紛れ込んだ範囲は基準を「広げる」ことしかできない。
+ * 差分の 1-50 行しか読まなかった監査担当が、テリトリーが 1001-1200 のチャンクを、ある指摘が `offset=0, limit=50` を引用した瞬間に
+ * 引退させてしまう。テリトリー確認が塞ぐための「範囲を見ない」穴が、正直な指摘によって再び開くことになる。
+ * 差分を対象とする読み取りだけがテリトリーである。差分のパスが不明なら、テリトリーなしと読む: トランスクリプト側はどの呼び出しも
+ * 差分の読み取りとみなさず、すべてのトランスクリプトが unknown に分類され、どのチャンクも引退しない（テリトリーは参照されない）。
+ *
+ * 【補足】例: `read_file(file_path="/tmp/x.diff", offset=100, limit=50)` → [101, 150]。offset は 0 始まりなので +1 して 1 始まりに直す。
  */
 export function bakedRanges(
   prompt: string,
@@ -225,7 +330,7 @@ export function bakedRanges(
   return out;
 }
 
-/** A finding's file line — the shape `FINDING_FORMAT` asks every role for. */
+/** A finding's file line — the shape `FINDING_FORMAT` asks every role for. （指摘のファイル行。FINDING_FORMAT がすべての役割に求める形。） */
 const FILE_LINE_RE = /\*\*File:\*\*\s*([^\n]*)/g;
 
 /**
@@ -239,6 +344,13 @@ const FILE_LINE_RE = /\*\*File:\*\*\s*([^\n]*)/g;
  * entry is caught in `classifyReturn`, where the list is on hand. Misreading
  * an echo as `yielded` is cost, not corruption (the chunk just stays hot),
  * but it is exactly the cost this module exists to stop paying.
+ *
+ * 日本語
+ * 提出された指摘のもう半分。`**File:**` 行だけでは、監査担当が何かを「提出した」証拠にならない: 監査担当は累積の指摘一覧
+ * （プロンプトが指す `.findings.md` ファイル）を渡されて起動しており、「既に報告済みなので再報告しない」と説明する際に、
+ * 項目のファイル行を戻り値に引用し得る。実際に提出された指摘はすべて、形式が定める完全なブロック（重大度を含む）を持つので、
+ * この組こそが報告と単なるファイル行の引用を区別する。項目「全体」の引用は、一覧が手元にある classifyReturn で検出する。
+ * 引用を yielded と読み違えても損失は費用だけで破損ではない（チャンクが熱いまま残る）が、それこそこのモジュールが払うのをやめさせるための費用である。
  */
 const SEVERITY_LINE_RE = /\*\*Severity:\*\*/;
 
@@ -277,16 +389,43 @@ const SEVERITY_LINE_RE = /\*\*Severity:\*\*/;
  * writes in. The filler between phrase and separator (`were found`, a
  * parenthesised scope) is capped and word-only apart from parentheses:
  * other markdown in between is a new sentence, not this receipt.
+ *
+ * 日本語
+ * 「問題なし」の受領文。逆監査の指示書が dry の戻り値に求める唯一の「形式」として読む（#9206 に対する #9213）:
+ * 定型句が戻り値の先頭に来て、区切り記号が節を開き、その節（その行の残り）が何を見直したかを述べる。
+ * dry の戻り値はそれ以外を何も含まない: 定型句の前や受領文の行の後の文章は（指示書が定める他の行形式、`Budget gap:` と
+ * `Layer walked:` を先に除いた上で）形式に合わず、unknown と読み、チャンクは監査下に残る。この形式は極性ガード（polarity guard）の
+ * 構造的な半分である: 文章には「最後の言い逃れ」がなく、言い逃れを列挙し尽くすことはできない。受領文とぴったり一致しない戻り値は、
+ * 何を書いていても認証できない。形式の中では、節はさらに下のマーカー検査、走査検査、中身の下限を受ける。
+ *
+ * 単なる "No issues found."（空振りした実際のエージェント 23 件が返した文）は形式には合うが、節の検査で落ちる:
+ * 具体的に聞こえる簡潔さは走査の証拠ではない。監査担当はレビューの出力言語で書く（compose-review 自身が出す言い回しは `未发现问题`）
+ * ので、定型句は英語に加えて中国語の形も受け付ける。
+ *
+ * 区切り記号として認めるのは、em/en ダッシュ（二重の `——` を含む、どこでも）、全角・半角のコロン、単独で立つ ASCII ハイフン
+ * （前に空白があるか二重のもの。`retry-cap` 中のハイフンで語の途中から節が始まらないように）、そして全角・半角の文末記号。
+ * 冷えたチャンクが `No new issues were found. Re-walked …`（ピリオド）や `未发现新问题，重新走查了…`（全角読点）を返した実行では、
+ * その記号が区切りの集合に入っていなかったため一度も引退しなかった（#9206 での拡張）。先頭への固定（アンカー）が、以前の引用ガードの
+ * 仕事を担う: 定型句の引用は決して先頭（LEAD）にならないので、`I cannot write "No new issues were found." …` は節を開かない。
+ * さらに、行単位の判定が見なかった「定型句より前の」言い逃れをすべて塞ぐ: そのような文章は形式ではない。
+ * 先頭に強調記号を置くことはできる（`**No issues found** — …`）。パイプラインが書く `**File:**` と同じ書き方である。
+ * 定型句と区切りの間の埋め草（`were found`、括弧付きの範囲）は長さに上限があり、括弧以外は単語文字だけ:
+ * 間に他の markdown があれば、それはこの受領文ではなく新しい文である。
  */
 const DRY_RECEIPT_EN = '\\bno (?:new )?(?:issues?|findings?|gaps?)';
 const DRY_RECEIPT_ZH =
   '|未发现(?:新的?)?(?:问题|发现)' +
   '|无新的?(?:问题|发现)' +
   '|没有(?:发现)?(?:新的?)?问题';
+// 【補足】DRY_RECEIPT_EN / DRY_RECEIPT_ZH は RegExp の元になる「文字列」。new RegExp() に渡すため `\\b` のようにバックスラッシュを二重にしている。
+// ZH 側は先頭が `|` で、EN 側の直後に連結して選択肢（alternation）になる。
 
 /**
  * The matcher's phrase: the EN alternative carries the filler between
  * phrase and separator (`were found`, `(chunk 13)`); the zh ones do not.
+ *
+ * 日本語
+ * 照合に使う定型句: 英語の選択肢は定型句と区切りの間の埋め草（`were found`、`(chunk 13)`）を含み、中国語の選択肢は含まない。
  */
 const DRY_RECEIPT_PHRASE =
   '(?:' + DRY_RECEIPT_EN + '[ \\w()]{0,32}' + DRY_RECEIPT_ZH + ')';
@@ -298,6 +437,11 @@ const DRY_RECEIPT_PHRASE =
  * clause in from a LATER line — `No issues found —\nre-walked …` matched
  * with the next line as its clause, and the receipt-is-its-line form
  * refused nothing (#9213).
+ *
+ * 日本語
+ * 定型句と区切り（stop）の間に入り得る、閉じの強調記号や引用符。ここでの空白要素はすべて「行内限定」（`[ \t]` で、`\s` は使わない）:
+ * `\s*` は `\n` にも一致するため、照合が行をまたぎ、後の行から節を引き込んでいた。`No issues found —\nre-walked …` が次の行を節として
+ * 一致し、「受領文はその行だけ」という形式が何も拒否できなかった（#9213）。
  */
 const DRY_RECEIPT_TAIL = '[ \\t]*[*_)\\]"”’]*[ \\t]*';
 
@@ -310,6 +454,14 @@ const DRY_RECEIPT_TAIL = '[ \\t]*[*_)\\]"”’]*[ \\t]*';
  * same reason as the tail's: the ASCII hyphen's "stands alone" rule asks
  * for a space, not any `\s`, and a separator left dangling at a line end
  * opens no clause on the next one.
+ *
+ * 日本語
+ * 唯一の受領文照合器: 先頭に固定する（定型句の前の文章は受領文の先頭ではなく形式違反）。すべての区切りを 1 つの文字クラスにまとめ、
+ * 節は「行末まで」を取り込む: 受領文はその行であり、後の行の文章は節が判定するものではなく形式が拒否するものである（#9213）。
+ * 区切り自身の空白も末尾部分と同じ理由で行内限定にする: ASCII ハイフンの「単独で立つ」規則が求めるのは任意の `\s` ではなく空白であり、
+ * 行末に残った区切りは次の行で節を開かない。
+ *
+ * 【補足】構成: 行頭の空白と強調記号 → 定型句 → 閉じ記号 → 区切り記号 → 節（キャプチャグループ 1）。'i' は大文字小文字を区別しないフラグ。
  */
 const DRY_RECEIPT_RE = new RegExp(
   '^[ \\t]*[*_~]*' +
@@ -320,7 +472,7 @@ const DRY_RECEIPT_RE = new RegExp(
   'i',
 );
 
-/** CJK ideographs — a zh clause packs its substance into far fewer chars. */
+/** CJK ideographs — a zh clause packs its substance into far fewer chars. （CJK の漢字。中国語の節は、はるかに少ない文字数に中身を詰め込む。） */
 const CJK_RE = /[一-鿿]/g;
 
 /**
@@ -332,6 +484,14 @@ const CJK_RE = /[一-鿿]/g;
  * lowercase because it continues the model receipt mid-sentence, and a
  * parroting auditor opening it as a NEW sentence capitalizes it — no
  * honest clause contains the model clause verbatim in any casing (#9213).
+ *
+ * 日本語
+ * 指示書自身の受領文の例が、区切りの「後」に残す節。受領文の解析と同じ正規表現で抽出するので、両者がずれることはない。
+ * 例が自分の解析器に一致しなくなった場合は空になり、すべての節を拒否するのではなく、オウム返しの拒否を無効にする。
+ * 小文字版はオウム返しの比較そのものに使う: 例の節は模範の受領文の文中から続くので小文字で始まるが、オウム返しする監査担当が
+ * 新しい文として始めると大文字にする。正直な節が、どんな大文字小文字であれ、模範の節をそのまま含むことはない（#9213）。
+ *
+ * 【補足】`exec(...)?.[1] ?? ''` は「一致しなければ undefined → 空文字列」。モジュール読み込み時に 1 回だけ計算される定数。
  */
 const EXAMPLE_RECEIPT_CLAUSE = (
   DRY_RECEIPT_RE.exec(REVERSE_AUDIT_EXAMPLE_RECEIPT)?.[1] ?? ''
@@ -369,6 +529,23 @@ const EXAMPLE_RECEIPT_CLAUSE_LC = EXAMPLE_RECEIPT_CLAUSE.toLowerCase();
  * clause ALSO names a walk; what closes that class is the form itself —
  * the brief tells an auditor that did not walk its scope to return
  * prose, not the receipt, and prose is not the form.
+ *
+ * 日本語
+ * 極性ガードのマーカー語彙。形式が残した節の検査の 1 つ（#9206 に対する #9213）: 否定、不能、省略のマーカーを「1 つでも」含む節は、
+ * どれだけ長く対象を挙げていても「問題なし」の定型句と矛盾し、unknown と読む（`…found — I was unable to open the generated files`
+ * は、告白そのものの語数だけでどの長さの下限も越える）。マーカーを伴わない逆接の語は何とも矛盾しない:
+ * `…the list already covered them, but I re-verified the readers` は受領文が主張する走査そのものであり、言い逃れではない。
+ * 語彙は、実行した漏れの検証で現れたマーカーの系統を挙げる: 不能（unable）、省略（failed、skipped、unchecked、untested）、
+ * 浅い走査（skimmed）、中国語の単独の「不」（打不开）と「跳过」。「不过」は無害な接続詞として固定的に除外する。
+ *
+ * マーカー一覧は意図的に「例外なし」である（#9272）: 問題の不在を表す例外の分類（`no regressions`、没有回归、`fail-open` という専門用語）を
+ * 試したが、実行で見つかった入り口のために 2 回のレビューラウンドの後で取り除いた。受動態（`no regressions have been verified`）、
+ * 語彙化した複合語（回归测试）、限定の複合語（只不过）などである。自然言語に対する例外一覧には最後の隅がない。極性ガード自身が
+ * #9213 で学んだのと同じ教訓である（列挙できないものは形式が塞ぐ）。明示した残余はその正直な裏返しである: 実際に正直な
+ * 問題の不在の言い回し（`verified no regressions`、`确认没有回归`）は unknown と読み、チャンクは監査下に残る。これはこのモジュールが
+ * 既に失敗の方向として宣言している「引退しない」コストであり、告白を 1 つ認証してしまうよりはましである。
+ * 一覧に最後の語はなく、残余は取り繕わずに明示する: 一覧が見逃したマーカーは、節が「同時に」走査を挙げていれば引退の側に倒れる。
+ * その分類を塞ぐのは形式そのものである: 指示書は、範囲を走査しなかった監査担当に受領文ではなく文章を返すよう伝えており、文章は形式ではない。
  */
 const NEGATION_MARKER_RE =
   /\bnot\b|n['’]t\b|\bnever\b|\bno\b|\bcannot\b|\bunable\b|\bfail(?:ed|ing|s)?\b|\bskip(?:ped|ping|s)?\b|\bskim(?:med|ming|s)?\b|\bun(?:checked|tested|verified|read|opened|examined)\b|未|没|无法|跳过|不(?!过)/i;
@@ -382,6 +559,12 @@ const NEGATION_MARKER_RE =
  * lend it their length (the filler rides along in the strip, greedy with
  * the phrase's own). A novel positive phrasing the strip misses still
  * fails toward audit, like every other refusal here.
+ *
+ * 日本語
+ * 指示書自身の「問題なし」の語彙（DRY_RECEIPT_PHRASE が挙げる形そのもの）は、受領文の行の中で定型句と矛盾するのではなく、
+ * それを言い直しているだけである（`no gaps:`、未发现问题）。中身の下限を測る前に取り除くので、指示書の言葉で語られた走査が
+ * 下限で拒否されることはなく、引用した定型句だけでできた節がその長さを借りることもできない（埋め草も、定型句と同じく貪欲に一緒に除かれる）。
+ * 除去が見逃す新しい肯定表現は、ここでの他のすべての拒否と同じく監査の側に倒れる。
  */
 const SATURATED_CLAUSE_RE = new RegExp(DRY_RECEIPT_PHRASE, 'gi');
 
@@ -395,6 +578,13 @@ const SATURATED_CLAUSE_RE = new RegExp(DRY_RECEIPT_PHRASE, 'gi');
  * fail toward AUDIT — a clause whose walk verb the vocabulary does not
  * name reads `unknown` and the chunk stays hot — the opposite direction
  * of a marker miss, and the only one the module header declares.
+ *
+ * 日本語
+ * 形式の語彙が挙げる走査。指示書は受領文を義務付ける際に同じ系統を書き出している。dry の節はこれらの動詞のいずれかを含むか、
+ * 対象を挙げなければならない: 走査を挙げない節は、長さやどのマーカーを避けたかにかかわらず何も証明しない（#9213 — マーカー一覧では
+ * 塞げない、上限のない言い逃れの分類: `overlooked`、`missed`、`ignored`、`without checking`、忽略、略过、遗漏 …）。
+ * この検査の見逃しは監査の側に倒れる: 語彙にない走査動詞の節は unknown と読み、チャンクは熱いまま。マーカーの見逃しとは逆方向で、
+ * モジュール冒頭が宣言している唯一の方向である。
  */
 const WALK_VERB_SRC =
   '\\bwalk|\\bverif|\\btrace|\\bexamin|走查|核对|复核|核查|复查|重走';
@@ -431,10 +621,30 @@ const WALK_VERB_RE = new RegExp(WALK_VERB_SRC, 'i');
  * brief tells an auditor that did not walk its scope to return prose,
  * not the receipt, and prose is not the form — and a wrongly granted
  * retirement self-corrects at the next even-round cold check.
+ *
+ * 日本語
+ * 列挙ではなく形式で塞いだ極性ガード（#9272、ラウンド 4〜6 — 出荷した 3 つのガードの形は、それぞれ導入されたラウンドの実行で反証された:
+ * 走査動詞の先読み、受動態の主語の先読み、`found` の例外。どれも、走査をしなかったと認める受領文でチャンクを引退させる入り口を残した）。
+ * 基準:
+ *
+ * 1. 先頭部分（区切りより定型句側）から定型句の核を取り除き、残りをマーカー検査する: 埋め草に乗った言い逃れ（`…found but only skimmed.`）は、
+ *    節の中の言い逃れとまったく同様に主張と矛盾する。
+ * 2. 節は受領文の核を「まったく」含んではならない: 「問題なし」を言い直す節（`no issues …`、未发现问题 …）は、その後に何が続いても
+ *    走査を証明しない。正直な `no issues were found verifying X` と告白 `no issues were found because nothing was verified` を
+ *    区別できる正規表現はなく、どちらも `receipt clause restates the all-clear` として拒否する。この 1 つの基準が、実行で見つかった
+ *    入り口の系統全体（受動態、縮約受動、ダッシュやカンマでつないだ文）を、先読みも一覧もなしに塞ぐ。
+ * 3. 言い直しを通過したものは、例外なしでマーカー検査する: 否定、不能、省略のマーカーを 1 つでも含む節は、どれだけ長く対象を挙げていても
+ *    定型句と矛盾する。
+ *
+ * 明示した残余（取り繕わない）: 言い直しもなく、一覧のマーカーもなく、走査動詞を含む告白（`nothing was verified`、`overlooked the files`、
+ * 忽略/略过/遗漏）は依然として dry と読む。その分類を塞ぐのは形式そのものである（指示書は範囲を走査しなかった監査担当に受領文ではなく
+ * 文章を返すよう伝え、文章は形式ではない）。誤って与えた引退は、次の偶数ラウンドの冷えた確認で自己修正される。
  */
 const DRY_RECEIPT_PHRASE_CORE = '(?:' + DRY_RECEIPT_EN + DRY_RECEIPT_ZH + ')';
 const PHRASE_CORE_RE = new RegExp(DRY_RECEIPT_PHRASE_CORE, 'gi');
-/** The restatement bar's own copy — non-global, so `.test` carries no lastIndex state. */
+// 【補足】'g' フラグ付きの RegExp は .test()/.exec() のたびに lastIndex（次の検索開始位置）を更新する状態を持つため、
+// 使い回すと 2 回目以降の結果が変わり得る。replace 用（PHRASE_CORE_RE, 'g'）と test 用（CLAUSE_CORE_RE, 'g' なし）を分けているのはそのため。
+/** The restatement bar's own copy — non-global, so `.test` carries no lastIndex state. （言い直し基準専用のコピー。グローバルフラグなしなので、.test が lastIndex の状態を持ち越さない。） */
 const CLAUSE_CORE_RE = new RegExp(DRY_RECEIPT_PHRASE_CORE, 'i');
 
 /**
@@ -442,6 +652,11 @@ const CLAUSE_CORE_RE = new RegExp(DRY_RECEIPT_PHRASE_CORE, 'i');
  * a stray backtick is prose punctuation, not a quotation, and "N/A" is
  * not a path (one character on the slash's left), neither is the
  * conjunction "and/or": a path has a second slash or a dotted extension.
+ *
+ * 日本語
+ * 「閉じた」コード片（バッククォートで囲まれた部分）や実在しそうなパスは、長さに関係なく「対象を挙げた」とみなす。
+ * 単独のバッククォートは引用ではなく文章の記号であり、"N/A" はパスではない（スラッシュの左が 1 文字）、接続詞 "and/or" も同様:
+ * パスには 2 つ目のスラッシュかドット付きの拡張子がある。
  */
 function namesAnObject(clause: string): boolean {
   return (
@@ -451,6 +666,7 @@ function namesAnObject(clause: string): boolean {
   );
 }
 
+// 【補足】節が走査を挙げているか: 定型句を除いた後に、走査動詞を含むか、対象（コード片・パス）を挙げていれば true。
 function namesTheWalk(clause: string): boolean {
   const stripped = clause.replace(SATURATED_CLAUSE_RE, ' ');
   return WALK_VERB_RE.test(stripped) || namesAnObject(stripped);
@@ -470,6 +686,15 @@ function namesTheWalk(clause: string): boolean {
  * cheapest path: the exact sentence every auditor is handed. Misjudging
  * here fails the way everything in this module fails — the receipt reads
  * `unknown` and the chunk stays under audit.
+ *
+ * 日本語
+ * 受領文の区切りの後の節は何かを挙げているか。対象を挙げていれば長さに関係なく合格。そうでなければ、空白を詰めて約 20 文字、
+ * または数文字の漢字が、テリトリーを挙げられる最低限である。"all good." では無理である。下限は定型句を「除いた」節で測るので、
+ * 引用した定型句が長さを貸すことはできない（#9213）。指示書自身の受領文の例は、大文字小文字に関係なくそのまま拒否する:
+ * 例の節全体を含む節は、まさにオウム返しと読む。実際のオウム返しは部分的（形と 1〜2 の言い回し）で、部分的な引用はこの検査を通る。
+ * それを捕まえるのは dry 基準の残り（テリトリーの読み取り、中身の下限）である。この拒否は最も安上がりな経路、つまりすべての
+ * 監査担当に渡される文そのものを塞ぐ。ここでの誤判定は、このモジュールのすべてと同じ失敗の仕方をする: 受領文は unknown と読み、
+ * チャンクは監査下に残る。
  */
 function substantiveClause(clause: string): boolean {
   const c = clause.replace(/\s+/g, ' ').trim();
@@ -498,6 +723,16 @@ function substantiveClause(clause: string): boolean {
  * quotation counts as a yield, and the chunk stays hot — every failure in
  * this module lands on the audit side. `memo` keys on the pointer so the
  * pairing walk reads each round's list once, not once per record.
+ *
+ * 日本語
+ * 監査担当が起動時に渡された累積の指摘一覧。#8597 以降、一覧はプロンプトが指すダイジェスト名の `.findings.md` ファイルに載っている。
+ * それを読み戻す。ポインターのないプロンプトはファイル形式より前のもの（またはファイルが消えた）で、その場合はプロンプト自体が代替となる
+ * （以前は一覧がそこにあった）。ポインターは CLI 自身の記録のもの（取りまとめ役が貼り付けたコピーではない。wasDeliveredVerbatim は
+ * その前後への追加を許す）で、読む前にこの計画の記録ディレクトリ内に限定する。読めない、または範囲外のファイルはプロンプトに後退する:
+ * そこではどの項目も一致せず、引用は指摘ありと数えられ、チャンクは熱いまま。このモジュールのすべての失敗は監査の側に落ちる。
+ * memo はポインターをキーにするので、対応付けの走査は各ラウンドの一覧を記録ごとではなく 1 回だけ読む。
+ *
+ * 【補足】`target.startsWith(root + sep)` によるチェックはパストラバーサル対策（記録ディレクトリ外のファイルを読ませない）。
  */
 
 function findingsListFor(

@@ -22,6 +22,15 @@
 // そうしたホストを明示したときは GHE として GitHub を選ぶ。
 // 判定は読み取り専用で例外を投げず、origin を読めなければ GitHub に戻る。
 // `--platform` フラグはなく、明示的に切り替えるには `--host` を使う。
+//
+// 【補足】このファイルの役割: レビュー対象が GitHub か Aone かを判定し、対応する ReviewPlatformReader
+// （github.ts の githubReader / aone.ts の aoneReader）を返す入口。
+// - getPlatformReader(): fetch-pr.ts / fetch-diff.ts / meta.ts / pr-context.ts / issue-context.ts / comment-body.ts から呼ばれる。
+// - detectPlatformKind(): 種別だけが必要な cleanup.ts / presubmit.ts / comment-status.ts から呼ばれる。
+// 判定の優先順位（detectPlatformKind 内）:
+//   1. --host が Aone の正規ホスト → aone、2. それ以外の --host → github、
+//   3. リモート URL が正規ホスト → aone、4. それ以外のリモート URL → github、
+//   5. cwd の origin が Aone 系列（*.alibaba-inc.com を含む）→ aone、6. それ以外 → github。
 
 import { gitOpt } from '../git.js';
 import { isAoneCanonicalHost, isAoneHostFamily } from '../remote-match.js';
@@ -87,6 +96,8 @@ function cwdOriginUrl(): string | undefined {
   return gitOpt('remote', 'get-url', 'origin') ?? undefined;
 }
 
+// 【補足】hint は省略可能（`?`）。`hint?.host?.trim()` はオプショナルチェーンで、途中が undefined なら
+// 例外にせず undefined を返す（Java の null チェックの連鎖を 1 式で書ける）。
 export function detectPlatformKind(hint?: PlatformHint): PlatformKind {
   // Trim the hint host: the predicates lowercase and strip a port but do not
   // trim, and padded hosts are a known-good input class (setGhHost trims).
@@ -140,6 +151,8 @@ export function detectPlatformKind(hint?: PlatformHint): PlatformKind {
   return 'github';
 }
 
+// 【補足】判定結果に応じて実装オブジェクトを返すだけの簡単なファクトリ。呼び出し側はプラットフォームの違いを意識せず
+// ReviewPlatformReader のメソッドを呼べる（Strategy パターン相当）。
 export function getPlatformReader(hint?: PlatformHint): ReviewPlatformReader {
   return detectPlatformKind(hint) === 'aone' ? aoneReader : githubReader;
 }

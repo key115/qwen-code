@@ -46,8 +46,16 @@ import {
   totalTokens,
 } from './tokenUsageTotals';
 
+// 【補足】このファイルの役割: 右パネルの「トークン使用量（token usage）」タブ。デーモンのセッション統計
+// （sessionActions.getStats()）を 2 秒ごとにポーリングし、セッション全体の入出力トークン・成功率・
+// 出力速度、モデル別カード（推移グラフ・速度分布・失敗種別・シェア）、エージェント別（メイン/サブエージェント）、
+// ツール別の利用状況を表示する。集計ロジックは ./tokenUsageTotals.ts、グラフは ./TokenUsageTrend.tsx。
+// 主な呼び出し元: ./ArtifactPanel.tsx（activeTab.kind === 'token_usage'）。
+// タブを開く処理は packages/web-shell/client/App.tsx の openTokenUsagePanel()。
+
+// 【補足】ポーリング間隔（ミリ秒）。`2_000` の `_` は数値の桁区切り（Java と同じ書き方）。
 const POLL_INTERVAL_MS = 2_000;
-/** Distinct series colors; later models share a neutral color. */
+/** Distinct series colors; later models share a neutral color. （系列ごとに区別できる色の数。それ以降のモデルは中立色を共有する） */
 const MODEL_COLOR_COUNT = 6;
 
 interface TokenUsagePanelProps {
@@ -59,14 +67,17 @@ interface ModelEntry {
   key: string;
   label: string;
   metrics: DaemonSessionStatsModelMetrics;
-  /** Color slot by first use, so a model keeps its color as ranks change. */
+  /** Color slot by first use, so a model keeps its color as ranks change. （初回利用順で色枠を割り当てるので、順位が変わってもモデルの色は変わらない） */
   color: string;
 }
 
+// 【補足】モデル別統計（Record<モデル名, 指標>）を、リクエストが 1 件以上あるものだけの配列にし、
+// 色を初回利用順で割り当ててから総トークン数の降順に並べ替える。
 function flattenModels(
   models: Record<string, DaemonSessionStatsModelMetrics>,
 ): ModelEntry[] {
   // The daemon serializes models in first-request order.
+  // 日本語: デーモンはモデルを最初にリクエストした順に並べてシリアライズする（なので index が初回利用順になる）。
   return Object.entries(models)
     .filter(([, m]) => m.api.totalRequests > 0)
     .map(([key, metrics], index) => ({
@@ -89,6 +100,8 @@ interface RequestOutcome {
   failed: number;
 }
 
+// 【補足】成功率（%）。リクエスト 0 件なら 100% とみなす。formatRate は 100% 未満を最大 99.9% に丸め、
+// わずかな失敗でも「100.0%」と表示されないようにする。outcomeLevel は 100%=ok、90% 以上=warning、未満=error。
 function successRate({ requests, failed }: RequestOutcome): number {
   return requests > 0 ? ((requests - failed) / requests) * 100 : 100;
 }
@@ -110,6 +123,9 @@ const OUTCOME_ICONS = {
   error: CircleAlertIcon,
 } as const;
 
+// 【補足】パネル本体。状態の取得とポーリングを担当し、表示は TokenUsageBody に任せる。
+// refreshInFlightRef: 同時に 1 リクエストだけにする。pollingPausedRef: 致命的エラー時に自動ポーリングを止め、
+// 「再試行」（manual=true）で再開する。mountedRef: アンマウント後の state 更新を防ぐ。
 export function TokenUsagePanel({
   sessionActions,
   sessionId,
@@ -133,6 +149,8 @@ export function TokenUsagePanel({
         return;
       if (manual) pollingPausedRef.current = false;
       refreshInFlightRef.current = true;
+      // 【補足】別セッションの統計が返ってきた場合は「利用不可」表示にする。一時的な読み取りエラー
+      // （切断・通信断）は黙って無視し次回のポーリングに任せる。それ以外のエラーはポーリングを止めて表示する。
       sessionActions
         .getStats()
         .then((snapshot) => {
@@ -175,6 +193,7 @@ export function TokenUsagePanel({
         mountedRef.current = false;
       };
     }
+    // 【補足】マウント時に即取得し、その後はタブ（ブラウザ）が表示中のときだけ 2 秒ごとに取得する。
     pollingPausedRef.current = false;
     setSessionMismatch(false);
     refresh();
@@ -219,6 +238,11 @@ export function TokenUsagePanel({
   );
 }
 
+// 【補足】統計スナップショットから各セクションを描画する。主な計算:
+// - trendSeries: モデルごとのタイミングサンプルと最近の失敗（推移グラフ用）。
+// - speedScaleMax: 全モデル共通の速度目盛りの最大値。
+// - mainTokens: 全体からサブエージェント分（status.sources）を差し引いた残りをメインエージェントの使用量とする。
+//   各値は 0 未満にならないよう Math.max(0, ...) で丸め、キャッシュ ≦ 入力、思考（thoughts）≦ 出力に抑える。
 function TokenUsageBody({
   status,
   lastUpdated,
@@ -244,6 +268,7 @@ function TokenUsageBody({
     }))
     .filter((s) => s.samples.length > 0 || s.failures.length > 0);
   // One scale for every card's spread so their positions compare directly.
+  // 日本語: すべてのカードの速度分布で同じ目盛りを使い、位置をそのまま比較できるようにする。
   const speedScaleMax = Math.max(
     0,
     ...trendSeries.flatMap((s) =>
@@ -251,6 +276,7 @@ function TokenUsageBody({
     ),
   );
   // Keep legacy daemon responses correctly ordered when total is omitted.
+  // 日本語: 古いデーモンの応答で total が省略されていても正しい順序で並ぶようにする（totalTokens() で再計算して並べ替える）。
   const subagentEntries = [...(status.sources ?? [])].sort(
     (a, b) => totalTokens(b.tokens) - totalTokens(a.tokens),
   );
@@ -273,6 +299,7 @@ function TokenUsageBody({
   const mainTokens = {
     prompt: mainInput,
     // Normalized output keeps the legacy fallback from adding reasoning again.
+    // 日本語: 正規化済みの出力値を使うことで、古い形式向けのフォールバック計算が推論（reasoning）トークンを二重に足さないようにする。
     candidates: mainOutput,
     total: mainRemainder.total,
     cached: Math.min(mainRemainder.cached, mainInput),
@@ -388,6 +415,7 @@ function TokenUsageBody({
   );
 }
 
+// 【補足】モデルが複数あるとき、各モデルの総トークンに占める割合を積み上げ横棒と凡例で表示する。
 function ModelShares({
   entries,
   grandTotal,
@@ -436,7 +464,7 @@ function ModelShares({
   );
 }
 
-/** Success rate, or `detail` in its place, behind a status icon. */
+/** Success rate, or `detail` in its place, behind a status icon. （状態アイコンの後ろに成功率、または代わりに `detail` を表示する） */
 function SuccessRateValue({
   outcome,
   detail,
@@ -466,6 +494,9 @@ function SuccessRateValue({
   );
 }
 
+// 【補足】モデル 1 つ分のカード。最初のトークンまでの時間（TTFT: Time To First Token）、出力速度、
+// 生成時間、リクエスト数、成功率、平均レイテンシ、速度分布、失敗種別、トークン内訳、シェアを表示する。
+// stats 配列は条件付きの要素を `...(条件 ? [要素] : [])` のスプレッドで組み立てている。
 function ModelCard({
   entry,
   grandTotal,
@@ -488,6 +519,10 @@ function ModelCard({
   // Averaged over the same requests as TTFT so the two add up to their
   // latency; Avg latency also counts failed, internal and non-streamed
   // requests. An older daemon only sums the windows of its output speed.
+  // 日本語
+  // TTFT と同じリクエスト群で平均するので、両者を足すとそのレイテンシになる。平均レイテンシのほうは
+  // 失敗・内部・非ストリーミングのリクエストも含む。古いデーモンは出力速度の計測区間の合計しか持たない
+  // （そのため totalTimedGenerationDurationMs が無ければ totalGenerationDurationMs で代用する）。
   const generationTotal =
     generation?.totalTimedGenerationDurationMs ??
     generation?.totalGenerationDurationMs;
@@ -583,6 +618,7 @@ function ModelCard({
   );
 }
 
+// 【補足】失敗の種類別件数を「種類 ×件数 · ...」の 1 行で表示する（件数の降順、同数なら名前順）。
 function FailureKinds({ byKind }: { byKind: Record<string, number> }) {
   const { t } = useI18n();
   const text = t('tokenUsage.failuresByKind', {
@@ -598,6 +634,7 @@ function FailureKinds({ byKind }: { byKind: Record<string, number> }) {
   );
 }
 
+// 【補足】総トークンに占める割合のバー。クリック（タップ）でもツールチップを開けるよう、開閉状態を自前で管理する。
 function ShareBar({ share }: { share: number }) {
   const { t } = useI18n();
   const [shareOpen, setShareOpen] = useState(false);
@@ -632,6 +669,8 @@ function ShareBar({ share }: { share: number }) {
   );
 }
 
+// 【補足】画面上部のセッション全体サマリー（入力とキャッシュ率、出力と思考トークン、成功率、出力速度と TTFT）。
+// `NonNullable<T>` は T から null/undefined を除いた型。
 function TokenSummary({
   input,
   output,
@@ -722,6 +761,7 @@ function TokenSummary({
   );
 }
 
+// 【補足】カード内のトークン内訳（入力・出力）。ツールチップでキャッシュ・思考トークンを含む詳細を見せる。
 function TokenDetails({
   tokens,
 }: {
@@ -786,6 +826,8 @@ function TokenDetails({
   );
 }
 
+// 【補足】エージェント 1 つ分のカード（sourceId が無いものはメインエージェント）。
+// 種類名が表示名と同じ場合は重複表示しない。
 function AgentCard({
   sourceId,
   name,
@@ -826,6 +868,8 @@ function AgentCard({
   );
 }
 
+// 【補足】ツール別の呼び出し回数・成功率・平均所要時間を、呼び出し回数の多い順に表示する。
+// 表示名はローカライズ名で、内部名（wire name）と違う場合は括弧で併記する。
 function ToolList({ status }: { status: DaemonSessionStatsStatus }) {
   const { t } = useI18n();
   const { tools } = status;

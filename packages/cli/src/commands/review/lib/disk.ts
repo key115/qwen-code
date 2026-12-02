@@ -4,6 +4,11 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: /review のツールチェーン事前確認（preflight）で使う空きディスク容量の
+// 下限値と測定関数を提供する。主な呼び出し元は lib/npm-toolchain.ts で、`npm ci` の前に
+// INSTALL_MIN_FREE_BYTES、ビルドの前に BUILD_MIN_FREE_BYTES と freeDiskBytes() の結果を比べ、
+// 不足ならそのコマンドをスキップして理由を報告する（レビュー指摘にはしない）。
+
 import { statfsSync } from 'node:fs';
 
 /**
@@ -41,10 +46,13 @@ export const BUILD_MIN_FREE_BYTES = 1024 ** 3;
 export function freeDiskBytes(dir: string): number | null {
   try {
     const s = statfsSync(dir);
+    // 【補足】bavail は一般ユーザーが使える空きブロック数（root 予約分を除く）、bsize はブロックサイズ。
     return s.bavail * s.bsize;
   } catch {
     return null;
   }
 }
 
+// 【補足】バイト数を GiB 単位の小数 1 桁の文字列にする。npm-toolchain.ts のスキップ理由の
+// メッセージ（例: "2.7G free, need ~3.0G"）で使う。
 export const gib = (bytes: number): string => (bytes / 1024 ** 3).toFixed(1);

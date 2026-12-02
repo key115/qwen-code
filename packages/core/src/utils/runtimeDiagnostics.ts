@@ -7,6 +7,7 @@
 import type { GenerateContentParameters } from '@google/genai';
 import type Anthropic from '@anthropic-ai/sdk';
 import type OpenAI from 'openai';
+
 // 【補足】このファイルの役割: 実行時の診断情報（LLM へ送ったリクエストのサイズ内訳やツール使用量）を
 // メモリ上に集計するコレクター。環境変数 QWEN_CODE_PROFILE_RUNTIME=1 のときだけ有効になり、
 // 無効時は record 系メソッドが即 return するのでオーバーヘッドはほぼ無い。

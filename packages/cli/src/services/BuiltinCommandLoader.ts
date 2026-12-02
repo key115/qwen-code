@@ -4,6 +4,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: `/help` `/model` `/clear` など、CLI に組み込みのスラッシュコマンド
+// （ハードコードされたもの）をまとめて返すローダー（ICommandLoader 実装）。
+// - 主な呼び出し元: packages/cli/src/ui/hooks/slashCommandProcessor.ts（対話 UI）、
+//   packages/cli/src/ui/opentui/slash-dispatch.ts、packages/cli/src/nonInteractiveCliCommands.ts。
+//   いずれも他のローダー（MCP / スキル / ファイル）と一緒に CommandService.create() に渡す。
+// - 設定（Config）に応じて一部コマンドを出し分ける（例: LSP 有効時のみ /lsp、フォルダ信頼有効時のみ /trust）。
+// - 各コマンド定義本体は packages/cli/src/ui/commands/*.ts にある。
 import type { ICommandLoader } from './types.js';
 import type { SlashCommand } from '../ui/commands/types.js';
 import type { Config } from '@qwen-code/qwen-code-core';
@@ -91,7 +98,12 @@ const builtinDebugLogger = createDebugLogger('BUILTIN_COMMAND_LOADER');
 /**
  * Loads the core, hard-coded slash commands that are an integral part
  * of the Qwen Code application.
+ *
+ * 日本語
+ * Qwen Code アプリケーションに不可欠な、ハードコードされたコアのスラッシュコマンドを読み込む。
  */
+// 【補足】`constructor(private config: ...)` は TS のパラメータプロパティ構文。
+// Java でフィールド宣言＋コンストラクタ代入を書くのと同じ効果を 1 行で得る。config は null もあり得る（テスト等）。
 export class BuiltinCommandLoader implements ICommandLoader {
   constructor(private config: Config | null) {}
 
@@ -99,13 +111,21 @@ export class BuiltinCommandLoader implements ICommandLoader {
    * Gathers all raw built-in command definitions, injects dependencies where
    * needed (e.g., config) and filters out any that are not available.
    *
-   * @param _signal An AbortSignal (unused for this synchronous loader).
-   * @returns A promise that resolves to an array of `SlashCommand` objects.
+   * 日本語
+   * 組み込みコマンド定義をすべて集め、必要に応じて依存（config など）を注入し、
+   * 利用できないものを除外する。
+   *
+   * @param _signal An AbortSignal (unused for this synchronous loader).（中断シグナル（AbortSignal）。同期的なこのローダーでは未使用）
+   * @returns A promise that resolves to an array of `SlashCommand` objects.（`SlashCommand` 配列に解決される Promise）
    */
   async loadCommands(_signal: AbortSignal): Promise<SlashCommand[]> {
     // Load ideCommand separately with error handling so that a failure
     // (e.g., platform-specific process detection on Windows) does not
     // prevent ALL built-in commands from loading.
+    //
+    // 日本語
+    // ideCommand はエラー処理付きで個別に読み込む。失敗（例: Windows 固有のプロセス検出）が
+    // 起きても、組み込みコマンド全体の読み込みが止まらないようにするため。
     let resolvedIdeCommand: SlashCommand | null = null;
     try {
       // `/ide` is interactive-only, and building it walks the process tree
@@ -113,6 +133,13 @@ export class BuiltinCommandLoader implements ICommandLoader {
       // after paying for that on the way to their first request. This saves
       // nothing when `ideMode` is on — `connectIdeForStartup` performs the
       // same walk earlier, on the awaited startup path.
+      //
+      // 日本語
+      // `/ide` は対話モード専用で、構築時に祖先プロセスごとに `ps` を 1 回ずつ実行してプロセスツリーを辿る。
+      // ヘッドレス実行や ACP 実行では結局除外されるのに、最初のリクエストまでにそのコストを払うことになる。
+      // `ideMode` が有効な場合は `connectIdeForStartup` が起動時（await される経路）に同じ探索を先に
+      // 行うため、ここでスキップしても節約にはならない。
+      // 【補足】`?.()` はメソッドが存在しない（モック等）場合でも例外にせず undefined にするオプショナル呼び出し。
       if (
         !this.config?.getExecutionEnvironment?.() &&
         !this.config?.getShellExecutionSandbox?.() &&
@@ -127,6 +154,9 @@ export class BuiltinCommandLoader implements ICommandLoader {
       );
     }
 
+    // 【補足】条件付きコマンドは 2 通りの書き方で出し分けている:
+    // - 三項演算子で null を入れる（後段の filter で除去）
+    // - `...(cond ? [cmd] : [])` のスプレッド構文で配列要素ごと出し入れする
     const allDefinitions: Array<SlashCommand | null> = [
       aboutCommand,
       advisorCommand,
@@ -209,6 +239,9 @@ export class BuiltinCommandLoader implements ICommandLoader {
       ...(this.config?.isLspEnabled() ? [lspCommand] : []),
     ];
 
+    // 【補足】`(cmd): cmd is SlashCommand => ...` は型ガード（type predicate）。filter 後の配列型から null を除去する。
+    // さらに出自メタデータを付与する: source/sourceLabel は /help 等の表示や衝突解決（CommandService）で使われ、
+    // modelInvocable=false で組み込みコマンドはモデル（LLM）から呼べない、userInvocable は未指定なら true。
     return allDefinitions
       .filter((cmd): cmd is SlashCommand => cmd !== null)
       .map((cmd) => ({

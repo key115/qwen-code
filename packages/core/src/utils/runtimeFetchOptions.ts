@@ -188,7 +188,8 @@ export type GeminiRuntimeFetchOptions = DispatcherFetchOptions;
  */
 export type SDKType = 'openai' | 'anthropic' | 'gemini';
 
-// 【補足】ここから 3 つの宣言は関数オーバーロード（Java のオーバーロードと違い、実装は最後の 1 つだけ）。
+// 【補足】ここから 3 つはオーバーロードのシグネチャ宣言で、その後の 4 つ目が唯一の実装本体
+// （Java のオーバーロードと違い、実装は 1 つにまとめ、中で sdkType により分岐する）。
 // sdkType の文字列リテラルに応じて戻り値の型が変わるよう、呼び出し側の型推論のために宣言している。
 /**
  * Build runtime-specific fetch options for OpenAI SDK （OpenAI SDK 用のランタイム別 fetch オプションを構築する）
@@ -221,7 +222,7 @@ export function buildRuntimeFetchOptions(
  * Node.js と Bun のタイムアウトの違いに対処するランタイム別の設定を適用し、ユーザーが設定した
  * タイムアウトが期待どおりに働くようにする。
  *
- * @param sdkType - The SDK type ('openai', 'anthropic', or 'gemini') to determine return type （戻り値の型を決める SDK の種類（'openai'・'anthropic'・'gemini' のいずれか）
+ * @param sdkType - The SDK type ('openai', 'anthropic', or 'gemini') to determine return type （戻り値の型を決める SDK の種類。'openai'・'anthropic'・'gemini' のいずれか）
  * @returns Runtime-specific options compatible with the specified SDK （指定 SDK と互換性のあるランタイム別のオプション）
  */
 export function buildRuntimeFetchOptions(

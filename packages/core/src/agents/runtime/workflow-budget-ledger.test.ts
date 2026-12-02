@@ -4,6 +4,11 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: ワークフローのトークン予算（src/agents/runtime/workflow-budget.ts の WorkflowBudgetImpl）が、
+// ユーザーがメッセージに書いた「+500k」のようなターン予算（src/core/turn-budget.ts の TurnBudget）に対して、
+// メインループとサブエージェント両方の出力トークンを正しく数えるかを検証する結合寄りのテスト。
+// トークン数の集計元（台帳 = ledger）は uiTelemetryService で、LoggingContentGenerator が LLM 応答ごとに記録する。
+// WorkflowBudgetImpl の利用元: src/agents/runtime/workflow-runner.ts、src/tools/workflow/workflow.ts。
 import { randomUUID } from 'node:crypto';
 import { GenerateContentResponse } from '@google/genai';
 import { describe, expect, it } from 'vitest';
@@ -31,6 +36,14 @@ import { WorkflowBudgetImpl } from './workflow-budget.js';
 // サブエージェントの呼び出しが両方、+500k のワークフロー予算の基準になる
 // セッション合計に加わるか確認します。テレメトリの経路はモックしません。
 describe('workflow turn budget ledger', () => {
+  // 【補足】手順:
+  //   1. 必要なメソッドだけを持つ偽の Config と、指定した出力トークン数を返す偽の ContentGenerator を用意し、
+  //      本物の LoggingContentGenerator で包む（テレメトリ記録の経路は本物）。
+  //   2. ターン開始前に 1000 トークン使う（このターンには計上されないはず）。
+  //   3. beginTurn で +500k のターン予算を開始し、開始時点の累計出力トークンを記録する。
+  //   4. メインループで 300、サブエージェント（subagentNameContext.run で 'reviewer' として実行）で 700 使う。
+  //   5. spent() = 1000（300 + 700）、remaining() = 499,000、source = 'directive'（ユーザー指定由来）を確認する。
+  // sessionId に randomUUID を含めるのは、グローバルな uiTelemetryService に他テストの集計が混ざらないようにするため。
   it("counts the main loop's and a subagent's output tokens against the turn", async () => {
     const sessionId = `ledger-${randomUUID()}`;
     const turns = new TurnBudget();
@@ -122,7 +135,7 @@ describe('workflow turn budget ledger', () => {
     //
     // 日本語
     // この実行のエージェントは recordSpent から使用量を報告していません。
-    // 1000 トークンの全てがターンの使用量であり、今回の実行の使用量には含まりません。
+    // 1000 トークンの全てがターンの使用量であり、今回の実行の使用量には含まれません。
     expect(budget.runSpent()).toBe(0);
   });
 });

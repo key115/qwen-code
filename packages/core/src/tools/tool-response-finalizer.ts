@@ -36,9 +36,22 @@ import {
 } from './tool-output-recovery.js';
 import { canonicalToolName, ToolNames } from './tool-names.js';
 
+// 【補足】このファイルの役割: 1 ターン分（1 バッチ）のツール応答をモデルへ返す直前に、
+// 合計テキスト量が予算（文字数）を超えていれば各結果を公平に切り詰め、切り詰めた結果の全文を
+// ファイルへ退避（persist）して、その保存先パスを先頭に付けたプレビューに置き換える「最終処理」。
+// - finalizeToolResponses: core/coreToolScheduler.ts、core/agent-loop.ts、core/llm-chat.ts、
+//   agents/runtime/agent-core.ts、followup/speculation.ts から呼ばれる。
+// - enforceFunctionResponseBudget / minimumFunctionResponseContent / isBudgetShrinkablePart:
+//   core/llm-chat.ts の送信直前ガード（コンテキストウィンドウ超過を防ぐ）で使われる。
+// - toolResponseTextLength: coreToolScheduler.ts でテキスト長の差分計算に使われる。
+// 切り詰めの記録は tool-output-size.ts の provenance に、回復情報は tool-output-recovery.ts に書き込む。
+// 境界診断（tool-result-boundary-diagnostics.ts）にも入力／出力を観測させる。
+
 const debugLogger = createDebugLogger('TOOL_RESPONSE_FINALIZER');
 const TOOL_OUTPUT_TRUNCATED_NOTICE = 'Tool output truncated.';
 
+// 【補足】予算処理の対象となる 1 つのツール呼び出しの応答。persistedOutputFiles は全文を退避した
+// ファイルのパス（未定義 = まだ退避していない、[] = 退避を試みたが保存先なし／失敗）。
 export interface ToolResponseBudgetEntry {
   callId: string;
   toolName: string;
@@ -47,8 +60,12 @@ export interface ToolResponseBudgetEntry {
   artifacts?: ToolArtifact[];
 }
 
+// 【補足】すでに finalizer の境界観測を済ませた responseParts 配列を覚えておく集合。
+// 同じ配列が別の経路で再び finalizeToolResponses に渡されたとき、二重に観測しないために使う。
+// WeakSet なので、配列が不要になれば GC で自動的に消える（Java の WeakHashMap のキー集合に近い）。
 const associatedFinalizerResponses = new WeakSet<Part[]>();
 
+// 【補足】entries のうち観測済みとして登録されていたものの添字を返し、同時に登録を解除する（1 回限り）。
 function consumeAssociatedFinalizerEntries(
   entries: ToolResponseBudgetEntry[],
 ): Set<number> {
@@ -72,6 +89,8 @@ function associateFinalizerEntries(
   }
 }
 
+// 【補足】各エントリーの応答を境界診断に記録する（stage は入力側／出力側）。
+// entryIndexes が指定されていれば、その添字のエントリーだけを観測する。
 function observeFinalizerEntries(
   config: Config,
   stage: Extract<
@@ -104,10 +123,14 @@ function observeFinalizerEntries(
       });
     } catch {
       // Diagnostics must not affect response finalization.
+      // 診断処理が応答の最終処理に影響してはならない。
     }
   }
 }
 
+// 【補足】切り詰め対象となる 1 つのテキスト箇所（スロット）。どのエントリーの何番目の Part の
+// どのフィールド（Part.text / functionResponse.response.output / .error）かを指す。
+// protectedPrefix は plan モードのライフサイクル用の接頭辞で、切り詰めから保護される部分。
 type TextSlot = {
   entryIndex: number;
   partIndex: number;
@@ -117,6 +140,7 @@ type TextSlot = {
   recovery?: ToolOutputRecovery;
 };
 
+// 【補足】Part の回復情報に、エントリー側の退避ファイル一覧（あれば優先）を合わせたものを返す。
 function recoveryOf(
   entry: ToolResponseBudgetEntry,
   part: Part,
@@ -129,6 +153,8 @@ function recoveryOf(
   };
 }
 
+// 【補足】プレビュー先頭に置くヘッダー。退避ファイルが 1 件ならそのパス、複数なら箇条書き、
+// 無ければ単に「Tool output truncated.」。
 function recoveryHeader(files: string[] | undefined): string {
   return files?.length
     ? files.length === 1
@@ -137,6 +163,8 @@ function recoveryHeader(files: string[] | undefined): string {
     : TOOL_OUTPUT_TRUNCATED_NOTICE;
 }
 
+// 【補足】回復に必要な最低限の文字数（ヘッダー + 回復テキスト + 区切り + 本文 1 文字分）。
+// これを下回る割り当てでは中身のない通知しか送れないため、呼び出し側は切り詰めを見送る。
 function minimumRecoveryBudget(slot: TextSlot): number {
   const text = slot.recovery?.text;
   return (
@@ -146,6 +174,8 @@ function minimumRecoveryBudget(slot: TextSlot): number {
   );
 }
 
+// 【補足】予算による切り詰めを免除するツールか。search_memory と tool_search の出力は
+// 完全な形で返す必要があるため免除する（tool_search は maxOutputChars も Infinity）。
 function isBudgetExemptOutputName(name: string | undefined): boolean {
   const canonical = canonicalToolName(name ?? '');
   return (
@@ -165,6 +195,20 @@ function isBudgetExemptOutputName(name: string | undefined): boolean {
  * collects with `includeTopLevelText = false` and one entry named
  * `tool-response-batch`, so the entry-level exemption never applies and the
  * skip is decided by each part's own tool name.
+ *
+ * 日本語
+ * `enforceFunctionResponseBudget` がこの Part のテキストを短くするかどうか。`collectTextSlots`
+ * 自体から導出しているので、結果のバッチをトークンの余裕分に対して計上する呼び出し側は、
+ * 予算が短くしないテキストをちょうど差し引ける — 免除された出力、空の出力、plan モードの
+ * ライフサイクル接頭辞で全体が覆われる出力、入れ子のメディア（テキストではない）は、代わりに
+ * 入力として数えられる。これらの規則を手書きで写したものは、黙って規則からずれていく。
+ *
+ * この合成エントリーは送信境界（send boundary）自身のもの: `enforceFunctionResponseBudget` は
+ * `includeTopLevelText = false` と `tool-response-batch` という名前の 1 つのエントリーで収集するので、
+ * エントリー単位の免除は決して適用されず、スキップは各 Part 自身のツール名で決まる。
+ * 【注意: 実装との差異】core/llm-chat.ts の送信境界では、Part ごとに 1 エントリー
+ * （いずれも toolName = 'tool-response-batch'）を作って渡しており、「1 つのエントリー」ではない。
+ * ただしエントリー単位の免除が適用されないという結論は同じ。
  */
 export function isBudgetShrinkablePart(part: Part): boolean {
   return (
@@ -175,6 +219,11 @@ export function isBudgetShrinkablePart(part: Part): boolean {
   );
 }
 
+// 【補足】entries から切り詰め対象のテキストスロットを集める。
+// - includeTopLevelText: Part.text（トップレベルのテキスト）も対象にするか。
+// - excludeBudgetExemptOutput: search_memory / tool_search の output を除外し、plan モードの
+//   接頭辞を保護するか（false はテキスト長を測るだけの用途: toolResponseTextLength）。
+// 副作用: エントリーに persistedOutputFiles があれば、各 Part に回復情報を設定し直す。
 function collectTextSlots(
   entries: ToolResponseBudgetEntry[],
   includeTopLevelText = true,
@@ -250,6 +299,12 @@ function collectTextSlots(
   return slots;
 }
 
+// 【補足】予算を各スロットへ「公平に」配分する（max-min fairness / 水位方式）。
+// 1. 残り予算を未確定スロット数で均等割りした share を求める。
+// 2. 長さが share 以下のスロットは全文を割り当てて確定し、残り予算から引く。
+// 3. 確定するものが無くなったら、残りのスロットに share を配り、端数を先頭から 1 ずつ足す。
+// 例: 長さ [100, 1000, 5000]、予算 3000 → share=1000 で 100 と 1000 を確定 → 残り 1900 を
+// 最後のスロットへ → [100, 1000, 1900]。
 function allocateTextBudget(lengths: number[], budget: number): number[] {
   const allocations = new Array<number>(lengths.length).fill(0);
   let remaining = Math.max(0, Math.floor(budget));
@@ -282,6 +337,9 @@ function allocateTextBudget(lengths: number[], budget: number): number[] {
   return allocations;
 }
 
+// 【補足】先頭から length 文字を切り出す。末尾がサロゲートペア（絵文字などの 2 単位文字）の
+// 前半（0xD800〜0xDBFF）で終わる場合は 1 文字手前で切り、壊れた文字を作らない。
+// JavaScript の文字列は UTF-16 単位で数えるため、Java の String と同様にこの配慮が必要。
 function sliceStartWithoutBrokenSurrogate(
   text: string,
   length: number,
@@ -294,6 +352,8 @@ function sliceStartWithoutBrokenSurrogate(
   return text.slice(0, end);
 }
 
+// 【補足】末尾から length 文字を切り出す。開始位置がサロゲートペアの後半（0xDC00〜0xDFFF）なら
+// 1 つ後ろから始める。
 function sliceEndWithoutBrokenSurrogate(text: string, length: number): string {
   let start = Math.max(0, text.length - Math.max(0, length));
   if (start < text.length) {
@@ -303,6 +363,10 @@ function sliceEndWithoutBrokenSurrogate(text: string, length: number): string {
   return text.slice(start);
 }
 
+// 【補足】text を maxChars 文字以内に収めたプレビューを作る。形式:
+//   <ヘッダー（退避先パス等）>\n\n<回復テキスト>\n\n<本文の先頭 1/5>\n...\n<本文の末尾 4/5>
+// 本文からはヘッダーや回復テキスト、退避ファイルパスなど、このモジュールが付けたデータを先に取り除く。
+// 予算が足りなければ、ヘッダーを短い通知に落とす／本文を省く、と段階的に縮める。
 function fitText(
   text: string,
   maxChars: number,
@@ -317,6 +381,8 @@ function fitText(
   const pointer = recoveryHeader(persistedOutputFiles);
   // A pointer too long to deliver in full is dropped rather than sent as a
   // partial path, so the preview is budgeted against the notice that is sent.
+  // 全体を届けるには長すぎるポインター（保存先パス）は、途中までのパスとして送るのではなく
+  // 落とす。そのためプレビューの予算は、実際に送る通知を基準に計算する。
   const header =
     pointer.length + preservedSize + 3 <= maxChars
       ? pointer
@@ -332,6 +398,8 @@ function fitText(
   const marker = '\n...\n';
   let body = text;
   // Remove only producer-owned data, never recognize handles in tool text.
+  // 生成側が所有するデータだけを取り除き、ツールのテキスト中にあるハンドル（パス等）を
+  // 推測で認識することは決してしない。
   for (const owned of [
     pointer,
     preserved,
@@ -364,6 +432,9 @@ function fitText(
   )}${marker}${sliceEndWithoutBrokenSurrogate(body, tailBudget)}`;
 }
 
+// 【補足】割り当てを超えるスロットだけを fitText の結果で置き換えた、新しい entries を返す。
+// entries と Part はコピーしてから書き換えるので、元の配列・オブジェクトは変更しない
+// （ただし同一参照の Part は「変更なし」の判定に使われる）。置き換えた Part には回復情報を付け直す。
 function replaceTextSlots(
   entries: ToolResponseBudgetEntry[],
   slots: TextSlot[],
@@ -384,6 +455,8 @@ function replaceTextSlots(
     const recovery = { ...slot.recovery, persistedOutputFiles: files };
     // The header path is the entry's persisted artifact — data this module
     // wrote, never a string recovered from model-visible text.
+    // ヘッダーのパスはエントリーの退避済みアーティファクト — このモジュールが書いたデータであり、
+    // モデルに見えるテキストから取り出した文字列では決してない。
     const replacement = fitText(
       slot.text,
       allocations[index],
@@ -414,6 +487,7 @@ function replaceTextSlots(
   return result;
 }
 
+// 【補足】Part 群に含まれるテキスト（text / output / error）の合計文字数。免除ツールも含めて数える。
 export function toolResponseTextLength(parts: Part[]): number {
   return collectTextSlots(
     [{ callId: '', toolName: '', responseParts: parts }],
@@ -422,6 +496,10 @@ export function toolResponseTextLength(parts: Part[]): number {
   ).reduce((total, slot) => total + slot.text.length, 0);
 }
 
+// 【補足】Part 群を「回復に必要な最小限の内容」まで縮めた版と、その際に予算として数えた文字数を返す。
+// 回復情報（退避ファイルや回復テキスト）を持つスロットだけは最低限の文字数を残し、
+// それ以外のスロットは割り当て 0（fitText により空文字列）にする。
+// core/llm-chat.ts で、コンテキストの余裕が極端に少ないときの下限見積もりに使われる。
 export function minimumFunctionResponseContent(parts: Part[]): {
   parts: Part[];
   budgetedChars: number;
@@ -439,6 +517,10 @@ export function minimumFunctionResponseContent(parts: Part[]): {
   };
 }
 
+// 【補足】ファイル退避を行わずに（同期的に）、テキスト合計を budget 以内へ切り詰める。
+// - allowZeroBudget: 予算 0 を「全部削る」と解釈するか（false なら何もしない）。
+// - stampProvenance: 切り詰めた Part の provenance に 'send_guard' として記録するか。
+// 回復情報を持つスロットに最低限の文字数すら割り当てられない場合は、切り詰めずにそのまま返す。
 export function enforceFunctionResponseBudget(
   entries: ToolResponseBudgetEntry[],
   budget: number,
@@ -478,12 +560,30 @@ export function enforceFunctionResponseBudget(
       const part = reduced[index].responseParts[partIndex];
       // Attribute this fallback to the model send policy, including when a
       // Hosted Skill applies it before saving its model-facing result.
+      // このフォールバックはモデル送信ポリシーによるものとして記録する。Hosted Skill が
+      // モデル向けの結果を保存する前にこれを適用する場合も同様。
       if (stampProvenance && part !== entries[index].responseParts[partIndex])
         updateToolOutputBudget([part], budget, 'send_guard');
     }
   return reduced;
 }
 
+// 【補足】ツール応答バッチの最終処理（非同期: ファイル退避を伴うため）。
+// 引数:
+// - promptIds: callId → promptId（テレメトリ・診断用）
+// - observeBoundary / associateBoundary: 境界診断を記録するか／記録済みとして覚えておくか
+// - budgetOverride: 予算の上書き（省略時は config.getToolOutputBatchBudget()）
+// - includeTopLevelText: Part.text も切り詰め対象にするか
+// - budgetSource: provenance に記録する予算の出どころ（既定 'batch'）
+// - logResultSize: サイズ縮小をテレメトリに記録するか
+// - isFinished: 途中で処理が不要になった（ターンが終わった等）かを返すコールバック
+// 処理の流れ:
+// 1. 予算が無効・無限、または合計が予算以下なら、観測だけして元の entries を返す。
+// 2. allocateTextBudget で配分し、回復に必要な最小量を割れるスロットがあれば何もしない
+//    （そこまで余裕が無い状態は圧縮（compaction）に任せる）。
+// 3. 切り詰めが必要なエントリーごとに、全文を persistAndTruncateToolResult でファイルへ退避する。
+//    退避ファイル名に使う callId は正規化し、衝突すれば `-1`, `-2` … の接尾辞を付ける。
+// 4. replaceTextSlots でプレビューに置き換え、provenance とテレメトリを更新して返す。
 export async function finalizeToolResponses(
   config: Config,
   entries: ToolResponseBudgetEntry[],
@@ -565,6 +665,8 @@ export async function finalizeToolResponses(
         // `fitText` spends the allocation on the notice and its separator
         // first, so anything below notice + '\n\n' + one character would
         // persist an artifact and then send a contentless notice.
+        // `fitText` は割り当てをまず通知とその区切りに使うので、通知 + '\n\n' + 1 文字を
+        // 下回ると、アーティファクトを退避したうえで中身のない通知を送ることになってしまう。
         (budgetOverride !== undefined ||
           slot.recovery?.text ||
           slot.recovery?.persistedOutputFiles?.length) &&
@@ -572,6 +674,7 @@ export async function finalizeToolResponses(
     )
   ) {
     // Compaction owns headroom too small for a meaningful tool result.
+    // 意味のあるツール結果を収められないほど小さな余裕分は、圧縮（compaction）の担当とする。
     observeUnchangedEntries();
     if (shouldAssociateBoundary)
       associateFinalizerEntries(entries, new Set(entries.keys()));
@@ -613,6 +716,8 @@ export async function finalizeToolResponses(
   const usedCallIds = new Set<string>();
   for (const entryIndex of entriesToPersist) {
     const entry = withPersistence[entryIndex];
+    // 【補足】すでに退避済み（エントリーまたは Part の回復情報に退避ファイルがある）なら、
+    // 再度ファイルに書かずにそのパスを使い回す。
     const previousFiles =
       entry.persistedOutputFiles ??
       entry.responseParts
@@ -689,6 +794,8 @@ export async function finalizeToolResponses(
     try {
       // Measurement is part of the observation: an estimator throw must not
       // fail the finalizer it only observes.
+      // 計測は観測の一部: 推定関数が例外を投げても、観測しているだけの finalizer を
+      // 失敗させてはならない。
       const before = measureToolOutput(entries[index].responseParts, config);
       const after = measureToolOutput(entry.responseParts, config);
       const provenance = entry.responseParts
@@ -713,7 +820,7 @@ export async function finalizeToolResponses(
         ),
       );
     } catch {
-      /* Telemetry is observational. */
+      /* Telemetry is observational. （テレメトリは観測目的にすぎない。） */
     }
   }
   if (observeBoundary)

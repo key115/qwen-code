@@ -1013,7 +1013,7 @@ export class BunPtyProcess extends EventEmitter {
     }, READ_RETRY_MS);
   }
 
-  // 【補足】汲み上げの正常終了（EIO / EBADF / 0 バイト読み取り、または終了待ちのタイムアウト）時の後始末。
+  // 【補足】汲み上げの終了（EIO / EBADF など EAGAIN 以外の読み取りエラー、0 バイト読み取り、または終了待ちのタイムアウト）時の後始末。
   // タイマー停止 → 保持破棄 → 書き込みキュー破棄 → fd クローズ → 残り出力と保留中の終了イベントの送出。
   private endPump(): void {
     this.pumpActive = false;

@@ -292,7 +292,7 @@ async function readProcSmapsRollup(): Promise<string> {
 }
 
 // 【補足】`ps -axo pid=,ppid=,rss=` で全プロセスの PID・親 PID・RSS を取得し、自プロセスを根として
-// 幅優先探索（BFS）で子孫をたどって RSS を合計する。Windows では ps が無いので例外（→ null）。
+// 幅優先探索（BFS）で子孫をたどって RSS を合計する。win32 では ps を呼ばず明示的に例外を投げる（→ null）。
 // seen 集合は PID 再利用などで循環しても無限ループしないための保険。
 async function collectProcessTreeMemoryUsage(
   platform: NodeJS.Platform,

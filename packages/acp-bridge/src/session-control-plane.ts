@@ -4,6 +4,17 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: HTTP デーモン（qwen serve）と `qwen --acp` 子プロセスの間に立つ
+// 「セッション制御プレーン（session control plane）」の本体。createSessionControlPlane() が
+// AcpSessionBridge 実装（巨大なクロージャ）を返し、セッションの生成/復元（spawnOrAttach・restore）、
+// プロンプトの FIFO キュー、キャンセル、権限（permission）投票、イベントバス（SSE 配信）、
+// チャネル（子プロセス）の隔離（quarantine）・アイドル回収、メタデータ/成果物（artifact）管理などを担う。
+// 主な呼び出し元: packages/acp-bridge/src/bridge.ts の createHttpAcpBridge() が
+// createSessionControlPlane(opts, createChannelHarness) を呼ぶ。HTTP ルートは
+// packages/cli/src/serve/ 配下から AcpSessionBridge インターフェース経由で利用する。
+// 【補足】ファイル構成: 前半（〜2580 行付近）はモジュールレベルの型（ChannelInfo / SessionEntry 等）・
+// 定数・純粋関数のヘルパー、後半は createSessionControlPlane() 内部の状態とメソッド群。
+// Java で言えば「1 クラスに全状態とメソッドを持つ巨大なサービスクラス」を、クロージャ（関数スコープの変数）で表現している。
 import { SessionService } from '@qwen-code/qwen-code-core/services/sessionService.js';
 import { getHeadCommit } from '@qwen-code/qwen-code-core/utils/gitUtils.js';
 import {
@@ -133,6 +144,12 @@ import {
   // sentinel via a `selected` outcome — without this guard, a
   // wire-supplied `optionId === CANCEL_VOTE_SENTINEL` would
   // short-circuit all policy dispatch.
+  // 日本語
+  // Mediator の `vote()` は `optionId in allowedOptionIds` を検証するが、ブリッジ側でも
+  // mediator に渡す前に `InvalidPermissionOptionError` を投げる。対象は、ワイヤ（HTTP）クライアントが
+  // `selected` 結果を使ってキャンセル用の番兵値（sentinel）を注入しようとするケース。
+  // このガードが無いと、ワイヤから渡された `optionId === CANCEL_VOTE_SENTINEL` が
+  // すべてのポリシー判定をすり抜けて（short-circuit して）しまう。
   InvalidPermissionOptionError,
   InvalidSessionMetadataError,
   isNotCurrentlyGeneratingCancelError,
@@ -328,6 +345,9 @@ import {
   type SessionArtifactMutationResult,
 } from './sessionArtifacts.js';
 
+// 【補足】テレメトリ未設定時に使う何もしない（no-op）実装。injectPromptContext だけは、
+// リクエストの _meta に残ったトレース伝播キー（traceparent / tracestate）を取り除いてから返す。
+// 外部から渡された偽のトレース文脈が子プロセスへ流れないようにするため【推測】。
 const NOOP_BRIDGE_TELEMETRY: BridgeTelemetry = {
   captureContext: () => undefined,
   runWithContext(_captured, fn) {
@@ -356,6 +376,8 @@ const NOOP_BRIDGE_TELEMETRY: BridgeTelemetry = {
   },
 };
 
+// 【補足】ACP の session/update 通知として既知の種別。loadReplay（復元時の一括リプレイ）で
+// 受け取った更新がこの集合に含まれるかを isBulkReplayUpdate() で検査する。
 const KNOWN_SESSION_UPDATE_TYPES = new Set([
   'user_message_chunk',
   'agent_message_chunk',
@@ -370,10 +392,15 @@ const KNOWN_SESSION_UPDATE_TYPES = new Set([
   'usage_update',
 ]);
 
+// 【補足】`value is Record<...>` は TypeScript の型ガード（type guard）。true を返した後の分岐では
+// value がオブジェクト型として扱える（Java の instanceof + キャストを 1 つの関数にまとめたもの）。
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+// 【補足】セッション生成元（sourceType/sourceId）を ACP リクエストの _meta に載せるための
+// オブジェクトを作る。sourceType が無ければ空オブジェクトを返し、スプレッド構文（...）で
+// 条件付きにプロパティを足している。
 function sessionSourceRequestMeta(
   sourceType: string | undefined,
   sourceId: string | undefined,
@@ -421,6 +448,12 @@ function standaloneWorkingDirectoryMissingError(): RequestError {
  * user-facing display projection. Every other source echoes its prompt content
  * verbatim. Single source of truth for the echo, pending-entry text, and child
  * metadata so their `''`/undefined semantics cannot drift apart.
+ *
+ * 日本語
+ * ユーザー向けの表示用テキスト（display projection）を設定できるのは、デーモンの認証済み
+ * チャネルワーカー経路だけ。それ以外の送信元はプロンプト内容をそのままエコーする。
+ * エコー・保留エントリのテキスト・子メタデータで `''` と undefined の意味がずれないよう、
+ * ここを唯一の決定箇所（single source of truth）にしている。
  */
 function getChannelPromptDisplayText(
   entry: Pick<SessionEntry, 'sourceType'>,
@@ -446,6 +479,20 @@ function getChannelPromptDisplayText(
  * restored session and re-firing the deferred prompt, and counting the
  * parked prompt there would push a working deferred restore into the
  * fail-closed active-session branch.
+ *
+ * 日本語
+ * セッションに処理中のプロンプト作業があるかどうか。保留（parked）された遅延復元プロンプト
+ * （`deferredRestoreAskUserQuestionPrompts`）もアクティブとして数える。保留プロンプトは
+ * promptActive/goalTurnActive フラグも pendingInteractions のエントリも持たないため、この項が無いと
+ * 遅延復元の質問を抱えたセッションが `getSessionSummary` の利用者（静止状態の前提条件チェック、
+ * Channel のビジー判定）、合流（coalesced）した復元の待機者への応答、デーモン状態スナップショットの
+ * セッション表から「静止している」と見えてしまう。
+ *
+ * 復元レスポンスの `hasActivePrompt`
+ * （`restorePromptAdmitted || promptActive || goalTurnActive` で計算）には意図的に使わない。
+ * 復元ルートはその値を見て「復元したセッションを移設するか」「遅延プロンプトを再発火するか」を
+ * 決めるので、そこで保留プロンプトを数えると、正常に動く遅延復元が fail-closed の
+ * アクティブセッション分岐に押し込まれてしまう。
  */
 function hasInFlightPromptActivity(
   entry: Pick<
@@ -464,6 +511,8 @@ function hasInFlightPromptActivity(
   );
 }
 
+// 【補足】ACP（JSON-RPC）側から明確なエラー応答（code と message を持つ）が返ったかを判定する。
+// タイムアウト等の「結果不明」と区別し、確定的な失敗だけを扱いたい場面で使う。
 function isDefinitiveAcpRequestError(error: unknown): boolean {
   if (error instanceof RequestError) return true;
   if (!isRecord(error)) return false;
@@ -496,6 +545,9 @@ function describeLoadReplayValue(value: unknown): string {
   return typeof value;
 }
 
+// 【補足】復元（session/load）応答の _meta に載ってきた loadReplay ペイロードを検証・抽出する。
+// 1) バージョン・件数上限・各フィールドの型を検査し、不正なら例外を投げる（fail-closed）。
+// 2) _meta から loadReplay キーを除いた「きれいな」state と、リプレイ用 updates を分けて返す。
 function extractLoadReplayResponse(state: BridgeSessionState): {
   state: BridgeSessionState;
   updates: SessionUpdate[];
@@ -588,6 +640,8 @@ function extractLoadReplayResponse(state: BridgeSessionState): {
   };
 }
 
+// 【補足】復元応答の _meta にある「AskUserQuestion を保留中」というヒントを取り出し、
+// そのキーを取り除いた state と一緒に返す。ヒントは復元後に保留中の質問プロンプトを再発火する判断に使われる【推測】。
 function takeRestoreAskUserQuestionHint(state: BridgeSessionState): {
   hint: boolean;
   state: BridgeSessionState;
@@ -634,19 +688,49 @@ function takeRestoreAskUserQuestionHint(state: BridgeSessionState): {
  * Stage 2 replaces the spawn step with an in-process call into core's
  * ACP-equivalent API. The `AcpSessionBridge` interface stays the same so HTTP
  * route handlers don't need to change.
+ *
+ * 日本語
+ * Stage 1 の HTTP→ACP ブリッジのファクトリと補助関数群。
+ *
+ * アーキテクチャ:
+ *   - **1 ブリッジ = 1 ワークスペースランタイム**: 各ブリッジは生成時に 1 つの正規化済み
+ *     ワークスペースパス（`BridgeOptions.boundWorkspace`）に束縛される。`spawnOrAttach` は
+ *     必ずそのワークスペースを対象とし、別ワークスペースへの要求は `WorkspaceMismatchError` を投げる。
+ *     複数ワークスペースを扱うデーモンは、登録済みランタイムごとに 1 ブリッジを持ち、振り分け前にブリッジを選ぶ。
+ *   - ブリッジあたり `qwen --acp` 子プロセスは最大 1 つ。セカンダリのデーモンルーティングは
+ *     信頼済みのランタイム付き作業だけを受け付け、必要時に子を起動する。プライマリは旧互換のため
+ *     事前起動（preheat）されることがある。複数セッションは `connection.newSession()` で 1 つの子に
+ *     多重化され、プロセス / OAuth 状態 / `FileReadCache` / 階層メモリの解析結果を共有する。
+ *   - HTTP リクエスト本文は、子の stdin へ ACP の NDJSON として転送される。
+ *   - 子の stdout からの NDJSON 通知は各セッションの `EventBus` に発行され、HTTP SSE 購読者
+ *     （`GET /session/:id/events`）がそれを読み出す。複数クライアントへの配信（fan-out）と
+ *     `Last-Event-ID` による再接続に対応。
+ *   - 同一セッションへの複数クライアントからの要求は、このブリッジで直列化される（FIFO。ACP の
+ *     「セッションごとにアクティブなプロンプトは 1 つ」という不変条件を守る）。同じチャネル上の
+ *     別セッションは並行してプロンプトできる（ACP 層が sessionId で振り分ける）。
+ *
+ * Stage 2 では起動（spawn）処理を core の ACP 相当 API へのプロセス内呼び出しに置き換える。
+ * `AcpSessionBridge` インターフェースは変わらないので、HTTP ルートハンドラーは変更不要。
  */
 
+// 【補足】ChannelInfo: 1 つのチャネル（= `qwen --acp` 子プロセス 1 個との接続）に関する
+// ブリッジ側の管理情報。どのセッションが乗っているか、進行中の復元/生成、隔離（quarantine）状態などを持つ。
 interface ChannelInfo {
   readonly harness: HarnessChannel;
   readonly id: string;
   readonly channel: AcpChannel;
   readonly connection: ClientSideConnection;
-  /** Shared BridgeClient — its methods route ACP params by sessionId. */
+  /** Shared BridgeClient — its methods route ACP params by sessionId. （共有の BridgeClient。メソッドは sessionId で ACP パラメータを振り分ける。） */
   client: BridgeClient;
   // One bridge owns one workspace runtime, so bridge-scoped `boundWorkspace` is
   // the source of truth and every channel in this bridge inherits it.
   // Per-channel storage would suggest variance the bridge doesn't allow;
   // keeping it out makes the runtime boundary visible at the type level.
+  // 日本語
+  // 1 ブリッジが 1 ワークスペースランタイムを所有するので、ブリッジ単位の `boundWorkspace` が
+  // 唯一の正であり、このブリッジ内のすべてのチャネルがそれを継承する。
+  // チャネルごとに持たせると「チャネルごとに違いうる」と誤解させるため、あえて持たせず、
+  // ランタイムの境界を型レベルで見えるようにしている。
   /**
    * Live session ids multiplexed on this channel. Updated when
    * `doSpawn` registers a new session and when `killSession` /
@@ -657,21 +741,38 @@ interface ChannelInfo {
    * `channel.kill()` is awaited there. `channelInfo` itself is left
    * pointing at the dying channel until `channel.exited` fires (see
    * BkUyD invariant on `HarnessChannel.isDying`).
+   *
+   * 日本語
+   * このチャネルに多重化されている生存中のセッション ID。`doSpawn` が新セッションを登録したときと、
+   * `killSession` / `channel.exited` が除去したときに更新される。`killSession` で空になると
+   * `startIdleTimer` でワークスペースのアイドルポリシーがスケジュールされる。その経路で実際に
+   * `isDying = true` を設定するのは `killChannelWithLog` / `reapPendingEmptyChannel` で、
+   * そこで `channel.kill()` を await する。`channelInfo` 自体は `channel.exited` が発火するまで
+   * 終了中のチャネルを指したまま残る（`HarnessChannel.isDying` の BkUyD 不変条件を参照）。
    */
   sessionIds: Set<string>;
   /**
    * Restore calls currently executing on this channel but not yet registered
    * in `sessionIds`. Used to avoid killing the shared channel when one pending
    * restore fails while another is still healthy.
+   *
+   * 日本語
+   * このチャネル上で実行中だが、まだ `sessionIds` に登録されていない復元呼び出し。
+   * 保留中の復元の 1 つが失敗しても、別の復元が健全なら共有チャネルを殺さないために使う。
    */
   pendingRestoreIds: Set<string>;
   /**
    * `newSession` calls currently executing on this channel but not yet
    * registered in `sessionIds`. This is channel-scoped so one workspace/thread
    * spawn cannot keep another empty failed channel alive.
+   *
+   * 日本語
+   * このチャネル上で実行中だが、まだ `sessionIds` に登録されていない `newSession` 呼び出しの数。
+   * チャネル単位にしているのは、あるワークスペース/スレッドの起動が、別の失敗済みの空チャネルを
+   * 生かし続けないようにするため。
    */
   sessionSpawnsInFlight: number;
-  /** Background MCP discovery started by the workspace initialize control. */
+  /** Background MCP discovery started by the workspace initialize control. （ワークスペース初期化制御が開始したバックグラウンドの MCP 探索。） */
   workspaceMcpDiscoveryInFlight: boolean;
   workspaceMcpDiscoveryTimer?: NodeJS.Timeout;
   workspaceMcpDiscoveryRequested: boolean;
@@ -686,6 +787,13 @@ interface ChannelInfo {
    * a permanently hung request. It clears on real settlement, so a channel
    * whose late restore resolved cleanly returns to the configured idle
    * policy instead of being condemned by a timeout it already recovered from.
+   *
+   * 日本語
+   * 公開期限（public deadline）を過ぎたが、下層の ACP リクエストがまだ決着していない復元の
+   * セッション ID。空でない＝「キャンセルできない隠れた作業をまだ抱えている」ことを意味し、
+   * 見えている作業がはけたら回収（reap）する理由になる。永久にハングしたリクエストを断ち切れる手段は
+   * トランスポートを閉じることだけだから。実際に決着すればクリアされるので、遅れて正常に
+   * 完了した復元のチャネルは、すでに回復したタイムアウトで処刑されず、通常のアイドルポリシーに戻る。
    */
   unsettledAbandonedRestores: Set<string>;
   /**
@@ -693,30 +801,43 @@ interface ChannelInfo {
    * work is refused while this is non-empty so the channel can drain and be
    * recycled; existing sessions keep working on a single-factory Bridge, while
    * a paired Bridge drains and retires the channel.
+   *
+   * 日本語
+   * 決着の猶予期間（settlement grace）を超えても残っている、放棄された復元 ID。これが空でない間は
+   * 新しいセッション作業を拒否し、チャネルを排出（drain）して再利用（recycle）できるようにする。
+   * 単一ファクトリのブリッジでは既存セッションは動き続け、ペア構成のブリッジではチャネルを排出して退役させる。
    */
   overdueAbandonedRestores: Set<string>;
-  /** Grace timers armed at restore abandonment, keyed by session id. */
+  /** Grace timers armed at restore abandonment, keyed by session id. （復元放棄時に設定した猶予タイマー。キーはセッション ID。） */
   restoreSettlementTimers: Map<string, NodeJS.Timeout>;
-  /** Timed-out newSession requests whose underlying ACP call is still live. */
+  /** Timed-out newSession requests whose underlying ACP call is still live. （タイムアウトしたが下層の ACP 呼び出しがまだ生きている newSession 要求。） */
   unsettledAbandonedNewSessions: Set<symbol>;
-  /** Abandoned newSession requests that outlived one further init budget. */
+  /** Abandoned newSession requests that outlived one further init budget. （さらに 1 回分の初期化予算を超えて残った、放棄済み newSession 要求。） */
   overdueAbandonedNewSessions: Set<symbol>;
-  /** Grace timers armed at newSession abandonment. */
+  /** Grace timers armed at newSession abandonment. （newSession 放棄時に設定した猶予タイマー。） */
   newSessionSettlementTimers: Map<symbol, NodeJS.Timeout>;
-  /** A late-created session could not be closed deterministically. */
+  /** A late-created session could not be closed deterministically. （遅れて作成されたセッションを確実に閉じられなかったことを示す。） */
   newSessionCleanupFailed: boolean;
   /**
    * No fresh session work may enter. Existing sessions stay usable on a
    * single-factory Bridge; a paired Bridge drains and retires the channel.
+   *
+   * 日本語
+   * 新しいセッション作業を一切受け入れない状態。単一ファクトリのブリッジでは既存セッションは
+   * 使い続けられ、ペア構成のブリッジではチャネルを排出して退役させる。
    */
   isQuarantined: boolean;
-  /** Paired Bridges only: the quarantine episode this channel is in. */
+  /** Paired Bridges only: the quarantine episode this channel is in. （ペア構成のブリッジのみ: このチャネルが属する隔離エピソード。） */
   quarantine?: ChannelQuarantine;
-  /** Revisions of workspace changes this channel did not acknowledge. */
+  /** Revisions of workspace changes this channel did not acknowledge. （このチャネルが受領確認しなかったワークスペース変更のリビジョン。） */
   workspaceChangesMissing?: Set<number>;
   /**
    * Revision of a missing change that tightened permissions. A session whose
    * restore or creation lands on this channel afterwards is fenced too.
+   *
+   * 日本語
+   * 欠落した変更のうち権限を厳しくしたもののリビジョン。この後にこのチャネルへ復元・生成された
+   * セッションも同様に隔離（fence）される。
    */
   workspaceChangeFence?: number;
   approvalModeReload: { generation: number; inFlight: number };
@@ -724,6 +845,10 @@ interface ChannelInfo {
    * The user-language change last sent to this channel, settled either way,
    * so a session request on a new Managed channel waits for it rather than
    * sending it again.
+   *
+   * 日本語
+   * このチャネルへ最後に送ったユーザー言語の変更（成否にかかわらず決着済み）。新しい Managed チャネル上の
+   * セッション要求は、それを再送せずに完了を待つ。
    */
   userLanguageDelivery?: Promise<void>;
 }
@@ -735,18 +860,28 @@ interface ChannelInfo {
  * and a background notification turn only until its termination starts; its
  * engine admits no fresh session — even after termination starts, because a
  * child that has not exited may still hold work nobody can cancel.
+ *
+ * 日本語
+ * ペア構成チャネルの隔離状態。初めて新規セッションを受け付けなくなった瞬間から、プロセスツリーの
+ * 消滅が確認されるまで続く。その間チャネルは、新しいプロンプト・他セッションからのメッセージ・
+ * サイドリクエストを受け付けず、バックグラウンド通知ターンも終了処理開始までしか受け付けない。
+ * エンジンも新規セッションを受け付けない — 終了処理開始後も同様。終了していない子は誰にも
+ * キャンセルできない作業を抱えている可能性があるため。
  */
 interface ChannelQuarantine {
   readonly startedAt: number;
-  /** The first cause, kept for refusals once the flags no longer say. */
+  /** The first cause, kept for refusals once the flags no longer say. （最初の原因。フラグから原因が読めなくなっても拒否理由として使うため保持する。） */
   readonly reason: BridgeChannelUnavailableReason;
-  /** Armed once at the start; activity never re-arms it. */
+  /** Armed once at the start; activity never re-arms it. （開始時に 1 回だけ設定され、活動があっても再設定されない。） */
   drainTimer?: NodeJS.Timeout;
   exitTimer?: NodeJS.Timeout;
-  /** Not confirmed gone one budget after termination; operators must act. */
+  /** Not confirmed gone one budget after termination; operators must act. （終了処理から 1 予算分経っても消滅が確認できない。運用者の対応が必要。） */
   exitUnverified: boolean;
 }
 
+// 【補足】SessionEntry: ブリッジが管理する 1 セッション分の状態。チャネル、イベントバス、
+// プロンプトキュー、保留中の対話（権限要求など）、成果物ストア、自動クローズ判定用の情報などを持つ。
+// Java で言えばセッションごとの可変 DTO + 状態オブジェクト。セッション ID → SessionEntry の Map で保持される。
 interface SessionEntry {
   mcpAppCalls?: Map<string, { clientId: string; cancel: () => void }>;
   sessionId: string;
@@ -757,15 +892,17 @@ interface SessionEntry {
   /** Id of the session that spawned this one (via `create_sub_session`).
    * Immutable — written once at creation, never on attach. Absent for a
    * top-level session. */
+  // （上の JSDoc の訳）このセッションを（`create_sub_session` で）生成した親セッションの ID。
+  // 不変 — 生成時に 1 度だけ書かれ、アタッチ時には書かれない。トップレベルのセッションでは未設定。
   parentSessionId?: string;
-  /** Immutable creator attribution, persisted in the transcript when present. */
+  /** Immutable creator attribution, persisted in the transcript when present. （不変の作成者情報。存在すればトランスクリプトに永続化される。） */
   sourceType?: string;
   sourceId?: string;
   managedConversationBinding?: {
     expectation: BridgeConversationDirectoryExpectation;
     released: boolean;
   };
-  /** Worktree isolation metadata, when created with worktree param. */
+  /** Worktree isolation metadata, when created with worktree param. （worktree パラメータ付きで作成された場合の worktree 分離メタデータ。） */
   worktree?: {
     slug: string;
     path: string;
@@ -773,17 +910,17 @@ interface SessionEntry {
     baseCommit?: string;
     baseBranch?: string;
   };
-  /** Branch metadata, when created with branch param. */
+  /** Branch metadata, when created with branch param. （branch パラメータ付きで作成された場合のブランチ情報。） */
   branch?: { name: string; baseBranch: string; baseCommit?: string };
-  /** Start commit captured at creation for a plain session (no branch/worktree). */
+  /** Start commit captured at creation for a plain session (no branch/worktree). （通常セッション（branch/worktree なし）の作成時に記録した開始コミット。） */
   baseCommit?: string;
-  /** GitHub PRs bound via updateSessionMetadata, in binding order. */
+  /** GitHub PRs bound via updateSessionMetadata, in binding order. （updateSessionMetadata で紐付けた GitHub PR。紐付け順。） */
   prs?: SessionPrInfo[];
   channel: AcpChannel;
   connection: ClientSideConnection;
-  /** Per-session event bus drives `GET /session/:id/events`. */
+  /** Per-session event bus drives `GET /session/:id/events`. （セッションごとのイベントバス。`GET /session/:id/events` を駆動する。） */
   events: EventBus;
-  /** Per-session structured artifact registry. */
+  /** Per-session structured artifact registry. （セッションごとの構造化成果物（artifact）レジストリ。） */
   artifacts: SessionArtifactStore;
   artifactWorkspaceCwd: string;
   artifactWorkspaceReady: boolean;
@@ -796,16 +933,16 @@ interface SessionEntry {
     replayUpdates: SessionUpdate[];
     warnings: string[];
   };
-  /** Session-owned temporary attachment referenced by prompts and SSE events. */
+  /** Session-owned temporary attachment referenced by prompts and SSE events. （プロンプトや SSE イベントから参照される、セッション所有の一時添付ファイル。） */
   attachments: SessionAttachmentStore;
-  /** Sticky in-memory health state for the session's transcript recorder. */
+  /** Sticky in-memory health state for the session's transcript recorder. （このセッションのトランスクリプト記録器の健全性。一度劣化すると戻らないメモリ上の状態。） */
   recordingDegraded: boolean;
-  /** Set synchronously while agent-owned state and its writer lease close. */
+  /** Set synchronously while agent-owned state and its writer lease close. （エージェント所有の状態と書き込みリースを閉じている間、同期的に立てるフラグ。） */
   closing: boolean;
   deleteCloseUnconfirmed?: boolean;
-  /** Tail of cwd changes that direct shell commands must not overtake. */
+  /** Tail of cwd changes that direct shell commands must not overtake. （直接実行のシェルコマンドが追い越してはならない cwd 変更の末尾 Promise。） */
   cwdChangeQueue: Promise<void>;
-  /** Odd during a physical cd; advances again on settlement. */
+  /** Odd during a physical cd; advances again on settlement. （物理的な cd の最中は奇数。決着時にさらに進む。） */
   cwdChangeEpoch: number;
   /**
    * Tail of the per-session prompt queue. Each new prompt chains off the
@@ -813,6 +950,13 @@ interface SessionEntry {
    * time in arrival order. Always resolves — failures are swallowed at the
    * tail so a prior failure doesn't block subsequent prompts; the original
    * caller still observes the rejection on its own returned promise.
+   *
+   * 日本語
+   * セッションごとのプロンプトキューの末尾（tail）。新しいプロンプトはこの Promise の
+   * 解決（または拒否）後に連結されるので、到着順に 1 つずつ実行される。常に resolve する —
+   * 失敗は末尾で握りつぶし、前の失敗が後続を止めないようにする。元の呼び出し元は自分に返された
+   * Promise で拒否を観測できる。
+   * 【補足】Promise チェーンで実装した非同期ミューテックス/キュー。Java の単一スレッド Executor に相当。
    */
   promptQueue: Promise<void>;
   /**
@@ -821,11 +965,17 @@ interface SessionEntry {
    * rewindable history answered ahead of it would describe turns the
    * bridge has already agreed to drop; such listings wait for this. Always
    * resolves — a failed rewind must not block later listings.
+   *
+   * 日本語
+   * 最後に受理された巻き戻し（rewind）の決着状態。rewind は `promptQueue` で順番を待ち、受理後は
+   * 取り消せない。そのため、それより先に答えた「巻き戻し可能な履歴」一覧は、ブリッジがすでに
+   * 破棄に同意したターンを含んでしまう。そうした一覧取得はこれを待つ。常に resolve する —
+   * 失敗した rewind が後続の一覧取得を止めてはならない。
    */
   rewindTail: Promise<void>;
-  /** Accepted prompts that have not settled yet (queued + active). */
+  /** Accepted prompts that have not settled yet (queued + active). （受理済みでまだ決着していないプロンプト数（キュー待ち + 実行中）。） */
   pendingPromptCount: number;
-  /** Invalidates continuation pre-checks when cancellation starts. */
+  /** Invalidates continuation pre-checks when cancellation starts. （キャンセル開始時に、継続（continuation）の事前チェックを無効化するための世代番号。） */
   cancelGeneration: number;
   deferredRestoreAskUserQuestionPrompts?: Map<string, string>;
   pendingAgentNotificationCount: number;
@@ -833,11 +983,19 @@ interface SessionEntry {
    * Requests other than turns that the child is still answering for this
    * Session: content generation, side questions, recaps, fork launches,
    * workflow actions and goal control. A quarantine drain waits for them.
+   *
+   * 日本語
+   * ターン以外で、子プロセスがこのセッションのためにまだ応答中のリクエスト: コンテンツ生成、
+   * サイド質問（btw）、要約（recap）、フォーク起動、ワークフロー操作、ゴール制御。隔離時の排出はこれらを待つ。
    */
   sideRequestCount: number;
   /**
    * Optional prompt terminal ledger sink (injected via BridgeOptions).
    * Best-effort synchronous appends; absence keeps pre-existing behavior.
+   *
+   * 日本語
+   * 任意のプロンプト終端台帳（ledger）の出力先（BridgeOptions から注入）。
+   * ベストエフォートの同期追記。未設定なら従来どおりの挙動。
    */
   promptLedger?: PromptLedgerSink;
   /**
@@ -848,15 +1006,28 @@ interface SessionEntry {
    * state that makes the daemon go ask, rather than a state it sits in
    * forever. A channel that never negotiated leaves this `null` too; the
    * `HarnessChannel.activeWork` presence check is what separates the two.
+   *
+   * 日本語
+   * 所有する子プロセスがこのセッションについて最後に報告した保持（hold）の集合。チャネルが報告機能を
+   * ネゴシエート済みだがまだ報告が無い間は `null`。
+   *
+   * `null`（不明）は「保持中」と読み、決してアイドル扱いしない — ただしこれは、デーモンが問い合わせに
+   * 行くきっかけとなる状態でもあり、永遠に留まる状態ではない。ネゴシエートしなかったチャネルでも
+   * `null` のままだが、両者は `HarnessChannel.activeWork` の有無で区別する。
    */
   childHolds: Map<string, ActiveWorkHoldCategory> | null;
-  /** `Date.now()` of the snapshot behind `childHolds`; null while unknown. */
+  /** `Date.now()` of the snapshot behind `childHolds`; null while unknown. （`childHolds` の元になったスナップショットの `Date.now()`。不明な間は null。） */
   childHoldsAt: number | null;
   /**
    * A close-if-unheld request is on the wire. Only one may be outstanding: on
    * timeout the daemon cannot tell whether the child already closed, so it
    * neither retries nor assumes — it clears this flag and lets the next
    * snapshot settle the question.
+   *
+   * 日本語
+   * 「保持が無ければ閉じる（close-if-unheld）」要求が送信中。同時に 1 つまで: タイムアウト時に
+   * デーモンは子がすでに閉じたか判断できないので、再試行も推測もせず、このフラグをクリアして
+   * 次のスナップショットに判断を委ねる。
    */
   activeWorkCloseInFlight: boolean;
   /**
@@ -868,6 +1039,13 @@ interface SessionEntry {
    * the next snapshot with no memory of the earlier failures. One that
    * recovers silently produces none of those and is probed again when the
    * rung expires instead; see `activeWorkCloseRetryAt`.
+   *
+   * 日本語
+   * 応答が得られなかった条件付きクローズ問い合わせ（probe）の連続回数。生涯合計ではなく連続回数。
+   * 状況が変わったとデーモンが知った時点でクリアされる — 子がどちらかの結果で応答した、スナップショットが
+   * 保持中の作業を報告した、子がセッションを手放してスナップショットから消えた、など。こうして目に見えて
+   * 回復したセッションは、過去の失敗を忘れて次のスナップショットで再び問い合わせられる。黙って回復した
+   * セッションはどれも起きないので、段階（rung）の期限切れ時に再問い合わせされる。`activeWorkCloseRetryAt` 参照。
    */
   activeWorkCloseFailures: number;
   /**
@@ -876,6 +1054,12 @@ interface SessionEntry {
    * `null` while probing stays immediate. Gated at the candidacy check rather
    * than inside the probe so the reaper's own log line stops firing too —
    * a suppressed probe that still announced itself would read as progress.
+   *
+   * 日本語
+   * この時刻（エポックミリ秒）より前は `entryIsAutoCloseCandidate` が問い合わせを抑止する。
+   * `activeWorkCloseFailures` から `activeWorkCloseRetryDelayMs` で導出され、即時問い合わせの間は `null`。
+   * 問い合わせ内部ではなく候補判定で抑止するのは、回収処理（reaper）自身のログも止めるため —
+   * 抑止された問い合わせがログを出し続けると、進捗しているように見えてしまう。
    */
   activeWorkCloseRetryAt: number | null;
   /**
@@ -885,15 +1069,24 @@ interface SessionEntry {
    * running prompt has `state: 'running'`; waiting prompts have
    * `state: 'queued'`. Entries are removed in the `result.finally()`
    * tail of `sendPrompt`.
+   *
+   * 日本語
+   * FIFO キューに受理されたプロンプトの詳細一覧。各エントリは `promptId`、要約、`abortController` を持ち、
+   * `removePendingPrompt` API で特定の項目をキャンセルできる。実行中のプロンプトは `state: 'running'`、
+   * 待機中は `state: 'queued'`。エントリは `sendPrompt` の `result.finally()` 末尾で取り除かれる。
    */
   pendingPromptList: PendingPromptEntry[];
-  /** Recent formal terminals bridge-published before transcript visibility. */
+  /** Recent formal terminals bridge-published before transcript visibility. （トランスクリプトに見える前にブリッジが発行した、最近の正式な終端状態。） */
   terminalTurnStatuses: Map<string, BridgeTurnStatus>;
   /**
    * promptIds whose overlay terminal was enriched with the child's persisted
    * `turn_result` by `getSessionTurnStatus`. Those entries fully answer a
    * status poll, so they can be served without re-scanning the child
    * transcript.
+   *
+   * 日本語
+   * オーバーレイの終端状態が `getSessionTurnStatus` によって子の永続化済み `turn_result` で補強された
+   * promptId の集合。これらは状態ポーリングに完全に答えられるので、子のトランスクリプトを再走査せずに返せる。
    */
   enrichedTerminalPromptIds: Set<string>;
   /**
@@ -902,9 +1095,14 @@ interface SessionEntry {
    * the child transcript and discards the scanned outcome when the
    * generation moved, so a result rolled back by a concurrent rewind is
    * never cached or served.
+   *
+   * 日本語
+   * 巻き戻しが成功してこのセッションの履歴が切り詰められるたびに増える単調カウンター。
+   * `getSessionTurnStatus` は子のトランスクリプト走査前にこれを記録し、世代が進んでいたら走査結果を
+   * 破棄する。並行した巻き戻しで取り消された結果をキャッシュしたり返したりしないため。
    */
   rewindGeneration: number;
-  /** Bridge prompt that owns the child Guard wait for this FIFO. */
+  /** Bridge prompt that owns the child Guard wait for this FIFO. （この FIFO について、子の Guard 待機を所有するブリッジ側プロンプト。） */
   todoStopGuardAwaitingQueuedPromptOwnerPromptId?: string;
   /**
    * Mid-turn user messages pushed by the browser (`POST
@@ -915,23 +1113,36 @@ interface SessionEntry {
    * and reconciled when the session next goes idle — see the settle handler in
    * `sendPrompt`. Every accepted entry is daemon-owned and promoted into the
    * normal prompt FIFO if it remains undrained at idle.
+   *
+   * 日本語
+   * ターン実行中にブラウザから送られたターン途中のユーザーメッセージ（`POST
+   * /session/:id/mid-turn-message`）。ACP の子は `craft/drainMidTurnQueue` 拡張メソッドで
+   * ツールバッチの合間にこれを取り出し、ターン終了前にモデルへ見せる。キューへの受理はセッションが
+   * ビジー（`pendingPromptCount > 0`）の間のみで、次にアイドルになったときに整合（reconcile）される —
+   * `sendPrompt` の決着ハンドラーを参照。受理された各エントリはデーモン所有で、アイドル時に
+   * 取り出されずに残っていれば通常のプロンプト FIFO へ昇格する。
    */
   midTurnMessageQueue: MidTurnQueueEntry[];
-  /** Drains that took messages and have not answered the child yet. */
+  /** Drains that took messages and have not answered the child yet. （メッセージを取り出したが、まだ子へ応答していない drain の数。） */
   midTurnDrainsAnswering?: number;
-  /** A send-now request held until those drains have answered. */
+  /** A send-now request held until those drains have answered. （それらの drain が応答し終えるまで保留される「今すぐ送信」要求。） */
   sendNowAfterDrains?: () => void;
   /**
    * Bounded ids either handed to the ACP child or explicitly deleted.
+   * （訳）ACP の子へ渡したか、明示的に削除された ID（件数上限付き）。
    */
   settledMidTurnMessageIds: string[];
-  /** Bounded ids promoted into the normal prompt FIFO. */
+  /** Bounded ids promoted into the normal prompt FIFO. （通常のプロンプト FIFO へ昇格した ID（件数上限付き）。） */
   promotedMidTurnMessageIds: string[];
   /**
    * Per-session model/configuration FIFO. Prevents model changes and
    * model-dependent configuration changes from racing into the agent and
    * leaving it in non-deterministic state. Always resolves — failures are
    * swallowed at the tail like `promptQueue`.
+   *
+   * 日本語
+   * セッションごとのモデル/設定変更用 FIFO。モデル変更や、モデルに依存する設定変更が競合して
+   * エージェントへ届き、非決定的な状態になるのを防ぐ。常に resolve する — `promptQueue` と同様、失敗は末尾で握りつぶす。
    */
   modelChangeQueue: Promise<void>;
   /**
@@ -942,22 +1153,29 @@ interface SessionEntry {
    * change — the bridge publishes the authoritative `model_switched` itself,
    * so promoting the notification too would double-publish. In-session
    * `/model` (no bridge roundtrip) sees this false and IS promoted.
+   *
+   * 日本語
+   * ブリッジがこのセッションのモデル変更の往復（`setSessionModel` / `applyModelServiceId`）を
+   * 行っている間 true。`BridgeClient` の `current_model_update` 拡張通知の振り分けはこれを読み、
+   * ブリッジ主導の変更中はエージェントからの通知の昇格を抑止する — ブリッジ自身が正式な
+   * `model_switched` を発行するので、通知も昇格すると二重発行になる。セッション内の `/model`
+   * （ブリッジの往復なし）ではこれが false なので昇格される。
    */
   modelRoundtripInFlight?: boolean;
-  /** A2: true while the bridge drives an approval-mode roundtrip. */
+  /** A2: true while the bridge drives an approval-mode roundtrip. （ブリッジが承認モード（approval mode）の往復を行っている間 true。） */
   approvalModeRoundtripInFlight?: boolean;
-  /** §2.3: cached model id, updated by every `publishModelSwitched` call. */
+  /** §2.3: cached model id, updated by every `publishModelSwitched` call. （キャッシュされたモデル ID。`publishModelSwitched` のたびに更新。） */
   currentModelId?: string;
-  /** §2.3: cached approval mode, updated by every `publishApprovalModeChanged` call. */
+  /** §2.3: cached approval mode, updated by every `publishApprovalModeChanged` call. （キャッシュされた承認モード。`publishApprovalModeChanged` のたびに更新。） */
   currentApprovalMode?: string;
   planExecutionMode?: string;
-  /** §2.3: monotonic counter bumped on every `model_switched` publish. */
+  /** §2.3: monotonic counter bumped on every `model_switched` publish. （`model_switched` 発行ごとに増える単調カウンター。） */
   modelPublishGeneration: number;
-  /** §2.3: monotonic counter bumped on every `approval_mode_changed` publish. */
+  /** §2.3: monotonic counter bumped on every `approval_mode_changed` publish. （`approval_mode_changed` 発行ごとに増える単調カウンター。） */
   approvalModePublishGeneration: number;
-  /** §2.2: true while a model reconciliation read is in flight. */
+  /** §2.2: true while a model reconciliation read is in flight. （モデルの整合（reconciliation）読み取り中は true。） */
   modelReconciliationInFlight?: boolean;
-  /** §2.2: true while an approval-mode reconciliation read is in flight. */
+  /** §2.2: true while an approval-mode reconciliation read is in flight. （承認モードの整合読み取り中は true。） */
   approvalModeReconciliationInFlight?: boolean;
   /**
    * Per-session approval-mode FIFO. Mirrors `modelChangeQueue`:
@@ -967,6 +1185,12 @@ interface SessionEntry {
    * `next` mode disagrees with the mode the ACP child actually settled
    * on. Always resolves — failures swallowed at the tail like
    * `modelChangeQueue`.
+   *
+   * 日本語
+   * セッションごとの承認モード FIFO。`modelChangeQueue` と同じ構造で、並行する
+   * `setSessionApprovalMode` 呼び出しを直列化する。2 つの `POST /session/:id/approval-mode` が
+   * ACP 往復 + 永続化を競合させ、ACP の子が実際に落ち着いたモードと食い違う `next` を持つ
+   * `approval_mode_changed` イベントを発行するのを防ぐ。常に resolve する（`modelChangeQueue` と同様）。
    */
   approvalModeQueue: Promise<void>;
   /**
@@ -975,6 +1199,11 @@ interface SessionEntry {
    * subsequent prompt's race uses the SAME promise so the listener
    * count on `channel.exited` stays at one regardless of how many
    * prompts run on the session over its lifetime.
+   *
+   * 日本語
+   * キャッシュされた「トランスポート切断」Promise。セッション上の最初の `sendPrompt` が
+   * `channel.exited.then(throw)` から遅延生成し、以降のプロンプトの競争（race）はすべて同じ Promise を使う。
+   * こうすることで、セッションの生涯でプロンプトがいくつ走っても `channel.exited` のリスナー数は 1 つに保たれる。
    */
   transportClosedReject?: Promise<never>;
   /**
@@ -982,14 +1211,23 @@ interface SessionEntry {
    * + shutdown can resolve them as `cancelled` per ACP requirement
    * (cancelled prompt MUST resolve outstanding requestPermission with
    * outcome.cancelled).
+   *
+   * 日本語
+   * このセッションに属する権限要求（permission）の requestId。cancelSession とシャットダウン時に
+   * ACP の要件どおり `cancelled` として解決するために保持する（キャンセルされたプロンプトは、
+   * 未解決の requestPermission を outcome.cancelled で解決しなければならない）。
    */
   pendingPermissionIds: Set<string>;
-  /** Stores pending permissions/questions for the pollable runtime summary. */
+  /** Stores pending permissions/questions for the pollable runtime summary. （ポーリング可能なランタイム要約のために、保留中の権限要求/質問を保存する。） */
   pendingInteractions: Map<string, BridgePendingInteraction>;
   /**
    * Daemon-issued client ids currently known for this live session. HTTP
    * clients may echo one through `X-Qwen-Client-Id`; the bridge only treats
    * it as trusted originator metadata if it appears in this set.
+   *
+   * 日本語
+   * このライブセッションで現在知られている、デーモン発行のクライアント ID。HTTP クライアントは
+   * `X-Qwen-Client-Id` でそれをエコーできるが、ブリッジはこの集合に含まれる場合だけ信頼できる発信元情報として扱う。
    */
   clientIds: Map<string, number>;
   suspendedWorkflowApprovalRefs?: Map<string, Set<symbol>>;
@@ -997,23 +1235,38 @@ interface SessionEntry {
    * Admitted id for the prompt currently running on this session. ACP enforces
    * one active prompt per session, and this bridge FIFO-serializes prompts, so
    * turn-scoped events can safely inherit this id.
+   *
+   * 日本語
+   * このセッションで現在実行中のプロンプトの受理済み ID。ACP はセッションごとにアクティブなプロンプトを
+   * 1 つに制限し、このブリッジも FIFO で直列化するので、ターン単位のイベントはこの ID を安全に引き継げる。
    */
   activePromptId?: string;
   /**
    * Originator for the prompt currently running on this session. ACP enforces
    * one active prompt per session, and this bridge FIFO-serializes prompts, so
    * inline session updates / permission requests can safely inherit this id.
+   *
+   * 日本語
+   * このセッションで現在実行中のプロンプトの発信元。上と同じ理由で、インラインのセッション更新や
+   * 権限要求はこの ID を安全に引き継げる。
    */
   activePromptOriginatorClientId?: string;
   /** True while a prompt is executing on the FIFO, regardless of whether
    *  an originator clientId is known. Used by the session reaper to avoid
    *  killing sessions mid-prompt. */
+  // （上の JSDoc の訳）発信元の clientId が分かるかどうかにかかわらず、FIFO 上でプロンプト実行中は true。
+  // セッション回収処理（reaper）がプロンプト途中のセッションを殺さないために使う。
   promptActive: boolean;
   /**
    * True while a child-driven Goal turn is running. Maintained by the
    * `_qwencode/start_turn` / `_qwencode/end_turn` (source `goal`)
    * notifications in `BridgeClient`; OR-ed into `hasActivePrompt`
    * summaries because Goal turns never flip `promptActive`.
+   *
+   * 日本語
+   * 子プロセス主導の Goal ターンが実行中の間 true。`BridgeClient` の `_qwencode/start_turn` /
+   * `_qwencode/end_turn`（source `goal`）通知で維持される。Goal ターンは `promptActive` を立てないので、
+   * 要約の `hasActivePrompt` に OR で合成される。
    */
   goalTurnActive?: boolean;
   goalTurnId?: string;
@@ -1025,6 +1278,9 @@ interface SessionEntry {
   /**
    * Revision of a missing change that tightened permissions: the session's
    * turns are cancelled and its permission requests refused.
+   *
+   * 日本語
+   * 欠落した変更のうち権限を厳しくしたもののリビジョン。このセッションのターンはキャンセルされ、権限要求は拒否される。
    */
   workspaceChangeFence?: number;
   activePromptTerminal?: {
@@ -1032,7 +1288,7 @@ interface SessionEntry {
     promise: Promise<void>;
     resolve: () => void;
   };
-  /** Terminal error from the prior turn, cleared when the next turn starts. */
+  /** Terminal error from the prior turn, cleared when the next turn starts. （前のターンの終端エラー。次のターン開始時にクリア。） */
   turnError?: {
     message: string;
     code?: string;
@@ -1045,12 +1301,18 @@ interface SessionEntry {
    * terminal — or newer turn content about to be folded by a queued
    * terminal boundary — clears it so a stale error is never re-appended
    * after newer content. Not part of the session summary.
+   *
+   * 日本語
+   * `turnError` の元になった、ジャーナル記録済みの `turn_error` イベント（失敗したターンが発行した場合）。
+   * 上限付きリフレッシュがこれを永続化済み履歴の後ろに再生し、ページ更新後も終端が残るようにする。
+   * より新しいターンの終端 — またはキュー済みの終端境界で畳み込まれようとしている新しいターン内容 — が
+   * あればクリアし、古いエラーが新しい内容の後に再追加されないようにする。セッション要約には含まれない。
    */
   turnErrorEvent?: BridgeEvent;
   retryAllowed: boolean;
-  /** Prompt id whose `prompt_cancelled` event has already been broadcast. */
+  /** Prompt id whose `prompt_cancelled` event has already been broadcast. （`prompt_cancelled` イベントをすでにブロードキャストしたプロンプト ID。） */
   cancelBroadcastPromptId?: string;
-  /** Whether an id-less idle cancellation has already been broadcast. */
+  /** Whether an id-less idle cancellation has already been broadcast. （ID なしのアイドル時キャンセルをすでにブロードキャストしたかどうか。） */
   cancelBroadcastWithoutPrompt?: boolean;
   /**
    * Count of times `spawnOrAttach` has returned `attached: true` for
@@ -1062,6 +1324,15 @@ interface SessionEntry {
    * increment + the killSession-skip-check both happen in the
    * synchronous portion of their respective async functions, so the
    * counter is observed atomically across the awaiting boundary.
+   *
+   * 日本語
+   * このエントリに対して `spawnOrAttach` が `attached: true` を返した回数 — つまり
+   * `sessionScope: 'single'` のもとで 2 番目以降のクライアントがこのセッションを取得した回数。
+   * `server.ts` の切断回収処理で使う: 起動ハンドシェイク中に起動元クライアントが切断しても、
+   * 別クライアントがすでにアタッチしていれば、回収処理はセッションを破棄してはならない。
+   * 加算と killSession のスキップ判定はどちらも各 async 関数の同期部分で行われるので、
+   * await 境界をまたいでもカウンターは原子的に観測される。
+   * 【補足】Node.js はシングルスレッドのイベントループなので、await を挟まない区間は他の処理に割り込まれない。
    */
   attachCount: number;
   /**
@@ -1073,6 +1344,12 @@ interface SessionEntry {
    * `attachCount` and are deliberately absent, so a detach with an
    * owner clientId — or a duplicate/unknown/anonymous detach —
    * cannot steal another attacher's count.
+   *
+   * 日本語
+   * clientId ごとのアタッチ参照台帳。登録済み clientId として実体化した `attachCount` への寄与は
+   * すべてここに記録され、`detachClient` はこの台帳の参照を解放することでのみ `attachCount` を減らせる。
+   * 所有者型の登録（起動元、復元の開始者）は `attachCount` に寄与せず意図的に含まれないので、
+   * 所有者の clientId での切り離しや、重複/不明/匿名の切り離しが他のアタッチ者のカウントを奪うことはない。
    */
   attachRefs: Map<string, number>;
   /**
@@ -1086,6 +1363,14 @@ interface SessionEntry {
    * `false` for sessions the spawn owner never tried to kill, so
    * `detachClient` of a transient attach doesn't reap a still-valid
    * session.
+   *
+   * 日本語
+   * BkwQP: 起動元切断経路の墓標（tombstone）。起動元の HTTP 応答が書けず
+   * `killSession({ requireZeroAttaches: true })` を呼んだが、（他のクライアントがすでに
+   * `attachCount` を増やしていたため）中止条件に当たった場合にこのフラグを立て、起動元が回収を
+   * 望んでいたことを覚えておく。後で `detachClient()` が `attachCount` を 0 に戻すと、延期された回収を完了する。
+   * 起動元が殺そうとしなかったセッションでは `false` のままなので、一時的なアタッチの切り離しで
+   * まだ有効なセッションが回収されることはない。
    */
   spawnOwnerWantedKill: boolean;
   /**
@@ -1094,12 +1379,17 @@ interface SessionEntry {
    * waiters) get the same payload the original restore caller did.
    * `undefined` for sessions created via `doSpawn` — those have never
    * had an ACP load/resume response, so attaches return `state: {}`.
+   *
+   * 日本語
+   * `session/load` / `session/resume` 時に取得した ACP 状態。遅れてアタッチした者（既存 ID の
+   * 早期リターンや、合流した復元の待機者）にも、元の復元呼び出し元と同じペイロードを返すため。
+   * `doSpawn` で作成したセッションでは `undefined` — ACP の load/resume 応答が無いので、アタッチは `state: {}` を返す。
    */
   restoreState?: BridgeSessionState;
   generatedUi?: BridgeSession['generatedUi'];
   generatedUiReceiptKnown?: true;
   generatedUiRefreshGeneration?: number;
-  /** Response-mode `session/load` can return a partial replay prefix. */
+  /** Response-mode `session/load` can return a partial replay prefix. （応答モードの `session/load` は部分的なリプレイ接頭辞を返すことがある。） */
   restoreReplayPartial?: true;
   restoreReplayError?: string;
   restoreHistoryHasMore?: true;
@@ -1109,6 +1399,11 @@ interface SessionEntry {
    * epoch ms). Set on every `recordHeartbeat` call regardless of whether
    * the caller identified themselves; consumed by diagnostics and
    * revocation policy. Undefined until the first heartbeat lands.
+   *
+   * 日本語
+   * このセッションの任意のクライアントからの最新ハートビート（Date.now() のエポックミリ秒）。
+   * 呼び出し元が名乗ったかどうかに関係なく `recordHeartbeat` のたびに設定され、診断と失効（revocation）
+   * ポリシーで使われる。最初のハートビートが届くまでは undefined。
    */
   sessionLastSeenAt?: number;
   /**
@@ -1116,6 +1411,11 @@ interface SessionEntry {
    * when the heartbeat carried a trusted `X-Qwen-Client-Id`. Entries are
    * dropped together with the parent session — revocation policy will
    * own per-client eviction.
+   *
+   * 日本語
+   * `clientId` ごとの最新ハートビート（Date.now() のエポックミリ秒）。ハートビートが信頼済みの
+   * `X-Qwen-Client-Id` を持っていた場合だけ記録される。エントリは親セッションと一緒に破棄される —
+   * クライアント単位の追い出しは失効ポリシーが担う予定。
    */
   clientLastSeenAt: Map<string, number>;
   /**
@@ -1129,6 +1429,16 @@ interface SessionEntry {
    * recorder writes turn results through a serialized async queue, so a
    * terminal only proves the daemon observed the running attempt settle.
    * Undefined until the first running turn settles in this bridge.
+   *
+   * 日本語
+   * 厳密に単調増加する活動の水位（Date.now() のエポックミリ秒）。`running` に到達したプロンプトが
+   * 最初の正式な終端を発行したときに 1 回進む。`BridgeSessionSummary.updatedAt` として公開され、
+   * クライアントは各ターン後に永続化カタログを再走査せず、メモリ上のライブ状態ルートからセッションの
+   * 新しさを更新できる。
+   *
+   * ブリッジローカルの値であり、意図的に永続化の確認応答ではない: 記録器は直列化された非同期キューで
+   * ターン結果を書くので、終端が証明するのは「デーモンが実行中の試行の決着を観測した」ことだけ。
+   * このブリッジで最初の実行中ターンが決着するまでは undefined。
    */
   lastTurnEndedAtMs?: number;
   /**
@@ -1137,15 +1447,25 @@ interface SessionEntry {
    * Used by `entryIsAutoCloseCandidate` to hold the session open during the
    * `sessionPromptSettledCloseGraceMs` window so poll-based clients can
    * reconnect without triggering a session-rebuild epoch_reset resync.
+   *
+   * 日本語
+   * DAEMON-005: 購読者（subscriber）が誰もいない状態で最後のプロンプトが決着した時刻（Date.now()）。
+   * 延期されたクローズが無ければ `null`。`entryIsAutoCloseCandidate` が
+   * `sessionPromptSettledCloseGraceMs` の期間セッションを開いたままにするために使い、ポーリング型
+   * クライアントがセッション再構築（epoch_reset の再同期）を起こさずに再接続できるようにする。
    */
   promptSettledAt: number | null;
   /** Timer handle for the deferred `maybeCloseIdleSession` scheduled by
    * `schedulePromptSettledClose`. `undefined` when grace is 0 or no close
    * is pending. Cancelled by `clearPromptSettledClose` when a subscriber
    * reconnects or the session is explicitly closed / killed. */
+  // （上の JSDoc の訳）`schedulePromptSettledClose` がスケジュールした、遅延 `maybeCloseIdleSession` のタイマー。
+  // 猶予が 0 か、保留中のクローズが無ければ `undefined`。購読者の再接続、またはセッションの明示的な
+  // クローズ/kill 時に `clearPromptSettledClose` がキャンセルする。
   promptSettledCloseTimer: ReturnType<typeof setTimeout> | undefined;
 }
 
+// 【補足】環境変数 QWEN_SERVE_DEBUG が '0'/'false'/'off'/'no' 以外の値なら、qwen serve のデバッグ出力を stderr に書く。
 function isServeDebugLoggingEnabled(): boolean {
   const value = process.env['QWEN_SERVE_DEBUG'];
   if (!value) return false;
@@ -1166,9 +1486,17 @@ const MAX_DISPLAY_NAME_LENGTH = 256;
  * fan-outs (each up to the per-bus subscriber cap) and flood the
  * replay ring, evicting real history for every SSE subscriber. 256 is
  * far above any human-authored prompt's block count.
+ *
+ * 日本語
+ * 1 プロンプトあたりにブリッジがエコーするコンテンツブロック数の上限。プログラムで生成された、
+ * 小さなブロックを何千個も含むプロンプトだと、何千回もの同期的な `publish()` 配信
+ * （それぞれバスごとの購読者上限まで）が起き、リプレイ用リングバッファ（ring）が溢れて、
+ * すべての SSE 購読者の本物の履歴が追い出されてしまう。256 は人間が書くプロンプトのブロック数を大きく上回る。
  */
 const MAX_ECHO_CONTENT_BLOCKS = 256;
 
+// 【補足】権限要求への応答（response）から、メタデータとして記録すべきフィールドを抜き出す小さなヘルパー群が以下に続く。
+// parseWorkspaceMemory*Result 系は、ワークスペースメモリ（remember/forget/dream）の ACP 拡張応答を検証して型付きの値に変換する。
 function extractPermissionResponseMetadata(
   response: unknown,
 ): Readonly<Record<string, unknown>> | undefined {
@@ -1342,6 +1670,7 @@ function parseWorkspaceMemoryDreamResult(
   };
 }
 
+// 【補足】プロンプトの _meta から入力注釈（input annotations）だけを取り出し、エコーイベントの _meta に引き継ぐ。
 function pickUserInputEchoMeta(meta: unknown): Record<string, unknown> {
   if (!meta || typeof meta !== 'object' || Array.isArray(meta)) return {};
   const inputAnnotations = (meta as Record<string, unknown>)[
@@ -1377,6 +1706,25 @@ function pickUserInputEchoMeta(meta: unknown): Record<string, unknown> {
  * distinguish bridge-synthesized echoes from agent-emitted content if
  * needed (e.g., for replay-deduplication when the agent later catches
  * up and emits the same chunk through `HistoryReplayer`).
+ *
+ * 日本語
+ * ユーザーのプロンプトをセッションバスへエコーし、複数クライアントの SSE 購読者がエージェントの応答と
+ * 並べて入力も見られるようにする。コンテンツブロックを走査し、ブロックごとに 1 つの `user_message_chunk` を
+ * 発行する。これはエージェント自身が cron 経路（`Session.ts` の cron ハンドラー）や履歴リプレイ経路
+ * （`HistoryReplayer`）で発行する形と同じ。通常の対話的な `Session#executePrompt` は歴史的な例外で、
+ * セッションバスを通さずプロンプトを直接 LLM へ渡していた。
+ *
+ * 発信元の重複排除: `normalizeDaemonEvent` を `suppressOwnUserEcho: true` で使う SDK 利用者は、
+ * 自分が発信元のエコー（エンベロープの `originatorClientId` が自分の clientId と一致）をスキップする。
+ *
+ * 匿名プロンプトの注意点: 安定した `X-Qwen-Client-Id` がその重複排除の前提条件。clientId の無い
+ * プロンプト（curl での疎通確認や登録前のスクリプト）は `originatorClientId` 無しのエンベロープになるので、
+ * `suppressOwnUserEcho` は照合できず、発信元の接続に自分の入力がエコーされる。これはヘッドレス/匿名の
+ * 呼び出し元では許容済みの挙動で、対話的なマルチクライアント UI は常に clientId を持つため影響を受けない。
+ *
+ * 発信元マーカー: `_meta.source: 'bridge-echo'` により、下流のツールは必要に応じてブリッジ合成のエコーと
+ * エージェントが発行した内容を区別できる（例: 後でエージェントが追いつき `HistoryReplayer` 経由で同じ
+ * チャンクを発行した場合のリプレイ重複排除）。
  */
 function echoPromptToSessionBus(
   entry: SessionEntry,
@@ -1393,6 +1741,11 @@ function echoPromptToSessionBus(
   // TS guarantees the shape. The runtime `Array.isArray` guard (D6) is pure
   // defense-in-depth for a malformed HTTP body that slips past the type
   // contract — cheaper than a thrown `TypeError` mid-echo.
+  // 日本語
+  // ACP の型契約では `PromptRequest.prompt` は省略不可の `ContentBlock[]` — 直接読むことで、将来 SDK 更新で
+  // 省略可能になった場合に `unknown` キャストで黙って握りつぶされず、TypeScript のエラーとして表面化する。
+  // 型で形は保証されているので、実行時の `Array.isArray` ガード（D6）は、型契約をすり抜けた不正な HTTP
+  // 本文に対する純粋な多層防御（defense-in-depth）— エコーの途中で `TypeError` を投げるより安上がり。
   const prompt = req.prompt;
   if (!Array.isArray(prompt) || prompt.length === 0) return;
   let displayTextPublished = false;
@@ -1420,6 +1773,8 @@ function echoPromptToSessionBus(
     }
     // Non-text blocks are published verbatim. Channel text uses the display
     // projection so hidden model context never reaches transcript consumers.
+    // 日本語: テキスト以外のブロックはそのまま発行する。チャネルのテキストは表示用の投影（display projection）を使い、
+    // 隠されたモデル用コンテキストがトランスクリプトの利用者に届かないようにする。
     try {
       entry.events.publish({
         type: 'session_update',
@@ -1434,6 +1789,9 @@ function echoPromptToSessionBus(
             // field permitted alongside spec fields, the SDK normalizer
             // reads it from `update._meta`/`data._meta`, and every other
             // agent-emitted session_update carries `_meta` the same way.
+            // 日本語: `_meta` はエンベロープではなく `update` オブジェクトの中に置く。`_meta` は仕様上のフィールドと
+            // 並べて置ける JSON-RPC/MCP 標準の拡張フィールドで、SDK の正規化処理は `update._meta`/`data._meta` から
+            // 読み、他のエージェント発行の session_update もすべて同じ形で `_meta` を持つため。
             _meta: {
               ...pickUserInputEchoMeta(req._meta),
               serverTimestamp,
@@ -1446,6 +1804,7 @@ function echoPromptToSessionBus(
     } catch {
       // bus may be closed (session being torn down); ignore — the
       // prompt forward still proceeds.
+      // 日本語: バスはすでに閉じている（セッション破棄中）かもしれないが無視する — プロンプトの転送は続行する。
     }
   }
 }
@@ -1466,6 +1825,18 @@ function echoPromptToSessionBus(
  * `originatorClientId` identifies the cancelling client. Used by both
  * the explicit `cancelSession` route and the `sendPrompt` abort path
  * (originator SSE disconnect) so neither cancel route is a silent gap.
+ *
+ * 日本語
+ * `prompt_cancelled` イベントをセッションバスへ発行し、他の SSE 購読者が、以降の
+ * `agent_message_chunk` が来ないことから推測するのではなく、キャンセルを第一級のイベントとして観測できるようにする。
+ *
+ * 意味: これは **キャンセルが要求された** ことを示し、**キャンセルが確定した** ことではない —
+ * ACP の `cancel` 通知を転送/待機する前に発行される（エージェントの停止が遅くても、チャネルが死んでいても
+ * 他の購読者がすぐ知れるように）。確定が必要な利用者は、その後の終端の `tool_call_update` /
+ * `agent_message_chunk` の静止を観測すべき。
+ *
+ * `originatorClientId` はキャンセルしたクライアントを表す。明示的な `cancelSession` ルートと
+ * `sendPrompt` の中断経路（発信元の SSE 切断）の両方で使い、どちらのキャンセル経路も無音にならないようにする。
  */
 function broadcastPromptCancelled(
   entry: SessionEntry,
@@ -1482,7 +1853,7 @@ function broadcastPromptCancelled(
       ...(originatorClientId ? { originatorClientId } : {}),
     });
   } catch {
-    /* bus closed */
+    /* bus closed （訳: バスは閉じている） */
   }
 }
 
@@ -1491,6 +1862,11 @@ function broadcastPromptCancelled(
  * most once per active prompt by recording its id, so the
  * `cancelSession` route and the `sendPrompt` abort path can't both emit a
  * `prompt_cancelled` for a single turn (POST /cancel then socket close).
+ *
+ * 日本語
+ * {@link broadcastPromptCancelled} の重複排除ラッパー。アクティブなプロンプトの ID を記録して、
+ * プロンプトごとに最大 1 回だけブロードキャストする。これにより `cancelSession` ルートと `sendPrompt` の
+ * 中断経路が、1 ターンに対して両方とも `prompt_cancelled` を発行する（POST /cancel の後にソケット切断）ことを防ぐ。
  */
 function broadcastPromptCancelledOnce(
   entry: SessionEntry,
@@ -1522,6 +1898,9 @@ function broadcastPromptCancelledOnce(
   );
 }
 
+// 【補足】ターン正常終了（turn_complete）イベントをバスへ発行する。stopReason が end_turn で、
+// _meta に妥当な branchPoint（アシスタント記録の UUID）があれば分岐点情報も載せる。
+// mutateTurnState が true のときだけ、セッションのターン状態（turnErrorEvent 等）を更新する。
 function broadcastTurnComplete(
   entry: SessionEntry,
   sessionId: string,
@@ -1587,10 +1966,14 @@ function broadcastTurnComplete(
     // (deadline expiry, queued removal) publishes the event alone without
     // mutating turn state, so it must not erase the refresh-replay record
     // of the active turn's failure either.
+    // 日本語
+    // より新しいターンの終端は、保留中のリフレッシュ追記用エラーを上書きする — ただし実際に実行された
+    // プロンプトの場合のみ。キュー待ちのプロンプトの終端（期限切れ、キューからの削除）はターン状態を
+    // 変更せずにイベントだけを発行するので、アクティブなターンの失敗のリフレッシュ再生記録を消してもいけない。
     if (mutateTurnState && published !== undefined)
       entry.turnErrorEvent = undefined;
   } catch {
-    /* bus may be closed during session teardown */
+    /* bus may be closed during session teardown （訳: セッション破棄中はバスが閉じている可能性がある） */
   }
 }
 
@@ -1605,6 +1988,15 @@ function broadcastTurnComplete(
  * message is itself a JSON string (e.g. a provider error body surfaced as
  * stream content), the ACP SDK ships `JSON.parse(message)` as `data`, which
  * nests the provider text at `data.error.message` — read that shape too.
+ *
+ * 日本語
+ * 型不明のエラー値から人間が読めるメッセージを取り出す。Error インスタンス、JSON-RPC のエラーオブジェクト
+ * （`{ code, message, data: { details } }`、`{ data: { message } }`、または文字列の `data`）、
+ * `message` プロパティを持つ素のオブジェクトを扱う。
+ * JSON-RPC の内部エラーは `message` に汎用の `"Internal error"` を持ち、実際の詳細は `data.details` や
+ * プロバイダー固有の `data.message` にあることが多い。エージェントが投げたエラーのメッセージ自体が JSON 文字列
+ * （例: ストリーム内容として表面化したプロバイダーのエラー本文）の場合、ACP SDK は `JSON.parse(message)` を
+ * `data` として送るので、プロバイダーのテキストは `data.error.message` に入れ子になる — その形も読む。
  */
 export function extractErrorMessage(err: unknown): string {
   if (err instanceof Error) {
@@ -1699,6 +2091,22 @@ export function extractErrorCode(err: unknown): string | undefined {
  * the refresh pages) and latest-wins state metadata
  * (`available_commands_update`, `current_mode_update`, and
  * `session_info_update`), plus Hook lifecycle diagnostics.
+ *
+ * 日本語
+ * ターン終端の後に、ターン内容を追加せずに発行されうるイベント種別（プロンプトキューの記録、設定変更、
+ * その他アイドル時にも起きうるセッションの記録）。上限付きリフレッシュ追記のガードは、メモリ上の
+ * `turn_error` がまだ最新の意味ある終端かを判断する際にこれらをスキップする。それ以外の種別は追記を阻止する。
+ * `pending_prompt_started` は意図的に含めない: 受理処理が `turnErrorEvent` をクリアする前に発行されるので、
+ * その間に追記を阻止すれば、すでに開始しつつあるターンの後ろに古いエラーが付くのを防げる。
+ *
+ * バスに新しいイベント種別を追加する前に、`broadcastWorkspaceEvent` の全語彙（およびアイドル時に起きうる
+ * 他のセッションバス発行）を監査すること: アイドル時の非ターンイベントはすべてここに入れるべきで、
+ * さもないと普段はアイドルな活動 — モデル切替、拡張機能の更新、MCP サーバーの変更、ユーザーのシェルコマンド —
+ * が追記を無効化し、ループの終端がリフレッシュ後のトランスクリプトから消える。`session_update` イベントは、
+ * `isIdleBookkeepingSessionUpdate` でスキップされるアイドル記録用サブタイプを除きターン内容である:
+ * ユーザーシェルの出力ストリーム（その履歴は永続化トランスクリプトではなくモデルの会話へ行く）、
+ * 最新値優先の状態メタデータ（`available_commands_update`、`current_mode_update`、`session_info_update`）、
+ * および Hook のライフサイクル診断。
  */
 const REFRESH_APPEND_BOOKKEEPING_EVENT_TYPES = new Set([
   'pending_prompt_added',

@@ -4,6 +4,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: Config のワークフロー機能の有効化判定（isWorkflowsEnabled()）と、
+// 保存済みワークフローを祖先ディレクトリから探すときの信頼判定関数（workflowAncestorTrustProvider）の受け渡しを検証する。
+// 優先順位: QWEN_CODE_DISABLE_WORKFLOWS=1（最優先で無効）> QWEN_CODE_ENABLE_WORKFLOWS=1 / 設定 / ConfigParameters.workflowsEnabled > 既定（無効）。
+// ツール登録側の確認は config.workflow-registration.test.ts、祖先探索の本体は
+// packages/core/src/agents/runtime/workflow-ancestors.ts の getTrustedWorkflowAncestors()。
+
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import type { Mock } from 'vitest';
 
@@ -11,6 +17,7 @@ import type { Mock } from 'vitest';
 //
 // 日本語
 // Config のコンストラクターで使う共通モック。
+// 【補足】node:fs と node:fs/promises は自動モック（全関数を空のモック関数に置換）。必要な戻り値は beforeEach や各テストで設定する。
 vi.mock('node:fs');
 vi.mock('node:fs/promises');
 vi.mock('../telemetry/index.js', () => ({
@@ -133,6 +140,7 @@ describe('Config workflows feature gate', () => {
     }
   });
 
+  // 【補足】以下は有効化判定の優先順位の確認（既定は無効、ENABLE=1 で有効、DISABLE=1 は ENABLE と設定の両方に勝つ）。
   it('defaults to disabled', () => {
     delete process.env['QWEN_CODE_ENABLE_WORKFLOWS'];
     delete process.env['QWEN_CODE_DISABLE_WORKFLOWS'];
@@ -162,6 +170,10 @@ describe('Config workflows feature gate', () => {
     expect(cfg.isWorkflowsEnabled()).toBe(false);
   });
 
+  // 【補足】ConfigParameters で渡した信頼判定関数（provider）が getWorkflowAncestorTrustProvider() からそのまま取り出され、
+  // 祖先探索に使われることを確認する。fs.promises.lstat をモックして「親ディレクトリ root に .git がある」状況を作ると、
+  // 祖先は [root] で、provider は ([root], target) で 1 回だけ呼ばれる。
+  // provider を渡さない通常の Config では祖先を一切使わず（空配列）、provider も呼ばれない（安全側の既定）。
   it('forwards actual Config provider state to ancestor decisions for its current target', async () => {
     const target = path.resolve('/tmp', 'dw01-config', 'pkg');
     const root = path.dirname(target);

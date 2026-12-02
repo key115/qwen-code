@@ -8,8 +8,8 @@ import { DEFAULT_QWEN_CUSTOM_IGNORE_FILE_NAMES } from './qwenIgnoreParser.js';
 
 // 【補足】このファイルの役割: ファイル探索・読み込み時に、どの ignore ルール
 // （.gitignore / .qwenignore / 追加のカスタム ignore ファイル）を適用するかの設定型と既定値を定義する。
-// ファイル探索サービス（FileDiscoveryService）やツール（glob, read-many-files など）の
-// フィルタリング設定として使われる【推測】。
+// packages/core/src/config/config.ts（設定の既定値）や packages/core/src/tools/glob-search.ts などで
+// フィルタリング設定として使われる。
 // スプレッド構文 `[...X]` で配列をコピーしているのは、既定値の配列を共有して誤って変更しないため。
 export interface FileFilteringOptions {
   respectGitIgnore: boolean;

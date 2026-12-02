@@ -83,7 +83,8 @@ export async function readFileHandleBytes(
 // 【補足】開済みファイルの内容（stat 時点のサイズ分）の SHA-256 ハッシュを 16 進文字列で返す。
 // 64KiB のバッファを使い回してストリーミング的にハッシュするので、大きなファイルでもメモリを抑えられる。
 // 予定サイズに達する前に EOF になった場合は「ハッシュ中にファイルが変更された」としてエラーにする。
-// ファイル履歴（巻き戻し）で内容が変わったかどうかの判定などに使われる【推測】。
+// 呼び出し元: packages/core/src/services/fileHistoryService.ts（ファイル履歴）、
+// packages/cli/src/serve/managed-runtime-file-history.ts、packages/cli/src/serve/managed-csi-file-backend.ts。
 export async function digestFileReadSource(
   source: DescriptorFileReadSource,
 ): Promise<string> {

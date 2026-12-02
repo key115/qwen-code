@@ -17,7 +17,8 @@ import { createDebugLogger } from './debugLogger.js';
 // 主な利用箇所:
 //   - packages/core/src/config/config.ts（new WorkspaceContext(...) で生成、
 //     relocateWorkingDirectory() で resolveRootDirectories → applyRootDirectories）
-//   - packages/core/src/tools/glob-search.ts、packages/core/src/permissions/autoMode.ts 等（isPathWithinWorkspace）
+//   - packages/core/src/tools/glob.ts、packages/core/src/tools/ls.ts、packages/core/src/permissions/autoMode.ts 等（isPathWithinWorkspace）
+//   - packages/core/src/tools/glob-search.ts（isPathWithinRoot）
 //   - packages/core/src/tools/mcp-client.ts（onDirectoriesChanged で MCP の roots 通知を更新）
 
 const debugLogger = createDebugLogger('WORKSPACE');
@@ -273,7 +274,7 @@ export class WorkspaceContext {
 
   // 【補足】ディレクトリ集合を丸ごと置き換える。1 つでも不正なら例外を投げ、状態は変更されない
   // （新しい Set を作り終えてから代入するため）。集合が実際に変わったときだけ通知する。
-  // 【注意】initialDirectories は更新されず、realpath キャッシュもクリアされない（applyRootDirectories とは異なる）。
+  // 【補足】注意: initialDirectories は更新されず、realpath キャッシュもクリアされない（applyRootDirectories とは異なる）。
   setDirectories(directories: readonly string[]): void {
     const newDirectories = new Set<string>();
     for (const dir of directories) {
@@ -438,7 +439,10 @@ function resolveMissingPath(pathToCheck: string): string {
 }
 
 // 【補足】「祖先をたどって解決すればよい ENOENT」かどうかを判定する。
-// 参照先が存在しないシンボリックリンク（壊れたリンク）の場合は、たどり方を誤らないよう false にする。
+// 参照先が存在しないシンボリックリンク（壊れたリンク）の場合は false にする。その場合 resolveWorkspacePath() は
+// 例外を投げ直し、isPathWithinWorkspace() は false（ワークスペース外扱い）を返す。
+// 【推測】壊れたリンクを「未作成パス」として親基準で解決すると、リンク先（ワークスペース外かもしれない）を
+// 無視して内側と誤判定し得るため、安全側に倒している。
 function isResolvableMissingPathError(error: unknown): boolean {
   return (
     isNodeError(error) &&

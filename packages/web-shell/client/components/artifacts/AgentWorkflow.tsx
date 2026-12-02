@@ -13,6 +13,15 @@ import type { EnvironmentAgentTask } from '../panels/EnvironmentPanel';
 import { Skeleton } from '../ui/skeleton';
 import styles from './AgentWorkflow.module.css';
 
+// 【補足】このファイルの役割: セッション内のサブエージェント（子エージェント）タスクを、
+// メインエージェントを根とする木構造の「ワークフロー図」として描画するコンポーネント。
+// 各タスクはノード（ボタン）として絶対配置され、親子関係は SVG のベジェ曲線で結ばれる。
+// 主な呼び出し元: artifacts/ArtifactPanel.tsx（activeTab.kind === 'workflow' かつ sessionId があるタブ）。
+// タスクの型 EnvironmentAgentTask は panels/EnvironmentPanel.tsx で定義
+// （デーモンの DaemonSessionAgentTaskStatus に color / lineageState を足したもの）。
+
+// 【補足】レイアウト用の定数（単位は px）。ノードの大きさ・ノード間の横/縦の間隔・キャンバスの余白。
+// MAIN_ID はメインエージェント用の擬似ノード ID（実タスクの ID と衝突しないよう __ で囲んでいる）。
 const NODE_WIDTH = 184;
 const NODE_HEIGHT = 68;
 const HORIZONTAL_GAP = 32;
@@ -29,6 +38,15 @@ function positionStyle(position: Position | undefined) {
   return position ? { left: position.x, top: position.y } : undefined;
 }
 
+// 【補足】タスク一覧から各ノードの座標とキャンバス全体の幅・高さを計算する（簡易な木のレイアウト）。
+// 手順:
+//   1. parentAgentId で親子関係のマップ children を作る。親が一覧に無いタスクはメイン（MAIN_ID）の子とする。
+//   2. measure(): 部分木の幅を再帰的に計算しメモ化する（子の幅の合計 + 間隔。最小でもノード 1 個分）。
+//      measuring は再帰中のノードを記録し、親子関係に循環があっても無限再帰しないようにするガード。
+//   3. place(): 深さ優先で座標を決める。ノードは自分の部分木の幅の中央に置き、y は深さで決まる。
+//      visited により同じノードを二度配置しない（循環対策）。
+//   4. メインから辿れなかったタスク（循環の一部など）は、メインの右側に深さ 1 の独立した根として並べる。
+//   5. 全ノードの右端・下端に余白を足した値をキャンバスの大きさとする（最小 360×220）。
 function layoutTasks(tasks: readonly EnvironmentAgentTask[]) {
   const byId = new Map(tasks.map((task) => [task.id, task]));
   const children = new Map<string, EnvironmentAgentTask[]>();
@@ -98,6 +116,9 @@ function layoutTasks(tasks: readonly EnvironmentAgentTask[]) {
   };
 }
 
+// 【補足】ノードに表示するエージェント名を決める。
+// fork 型サブエージェントはラベル先頭の "fork:" を取り除く。名前が空、または汎用的な "agent" の場合は、
+// unnamed コールバック（i18n の「名前なしエージェント N」）で 1 始まりの連番名を付ける。
 function displayName(
   task: EnvironmentAgentTask,
   index: number,
@@ -111,6 +132,9 @@ function displayName(
   return name && name.toLowerCase() !== 'agent' ? name : unnamed(index + 1);
 }
 
+// 【補足】ノードに表示する経過時間（ミリ秒）を計算する。
+//   - 実行中: 開始時刻が分かれば「現在時刻 - 開始時刻」と runtimeMs の大きい方（表示が逆戻りしないように）。
+//   - 終了済み: endTime があれば「終了 - 開始」、その差が 0 なら（|| により）runtimeMs にフォールバックする。
 function taskDuration(task: EnvironmentAgentTask, now: number) {
   if (task.status === 'running') {
     return task.startTime > 0
@@ -122,6 +146,9 @@ function taskDuration(task: EnvironmentAgentTask, now: number) {
     : Math.max(0, task.endTime - task.startTime) || task.runtimeMs;
 }
 
+// 【補足】ワークフロー図コンポーネント本体。
+// props: tasks（表示するサブエージェントタスク）、loading（読み込み中ならスケルトン表示）、
+// error（エラーメッセージ）、onOpenAgent（ノードクリック時に詳細を開くコールバック。無ければノードは無効化）。
 export function AgentWorkflow({
   tasks,
   loading = false,
@@ -136,8 +163,12 @@ export function AgentWorkflow({
   const { t } = useI18n();
   const layout = useMemo(() => layoutTasks(tasks), [tasks]);
   const hasRunningTask = tasks.some((task) => task.status === 'running');
+  // 【補足】useState に関数 Date.now を渡すと「遅延初期化」となり、初回レンダー時だけ呼ばれて現在時刻が初期値になる。
   const [now, setNow] = useState(Date.now);
 
+  // 【補足】実行中タスクがある間だけ 1 秒ごとに now を更新し、経過時間の表示を進める。
+  // useEffect の戻り値（クリーンアップ関数）でタイマーを止めるので、実行中タスクが無くなるか
+  // アンマウントされると setInterval が解除される。1_000 は数値区切り文字（1000 と同じ）。
   useEffect(() => {
     if (!hasRunningTask) return undefined;
     setNow(Date.now());
@@ -164,6 +195,12 @@ export function AgentWorkflow({
     return <div className={styles.empty}>{t('workflow.empty')}</div>;
   }
 
+  // 【補足】描画構造: キャンバス（絶対配置の基準）上に、
+  //   1. 辺を描く SVG（各タスクについて親ノードの下端中央 → 自ノードの上端中央を 3 次ベジェ曲線 "C" で結ぶ。
+  //      親が見つからなければメインノードから引く。実行中タスクの辺は styles.edgeRunning で強調）
+  //   2. メインエージェントのノード（クリック不可の div）
+  //   3. 各タスクのノード（button。状態アイコン・状態ラベル・経過時間を表示）
+  // を重ねる。layout.positions.get(...)! の `!` は「undefined ではない」と型チェッカーに伝える非 null 表明。
   return (
     <div className={styles.viewport} data-testid="agent-workflow">
       <div

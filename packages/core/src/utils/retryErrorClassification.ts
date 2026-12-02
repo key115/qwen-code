@@ -26,6 +26,7 @@ import { ResponsesHttpError } from './responses-http-error.js';
 // - 'transport': ソケット切断・DNS 失敗などの通信レベルの障害
 // - 'abort': ユーザーや呼び出し元による中断
 // - 'provider-business': クォータ枯渇など、プロバイダーの業務上の拒否
+// - 'unknown': どれにも当てはまらない未分類のエラー
 export type RetryErrorKind =
   | 'http'
   | 'sse-provider'
@@ -893,7 +894,8 @@ export function isFallbackEligible(
  * 両方のゲートがここに行き着くので、ステータス無しエラーの方針は 1 か所に書かれる。`retry.ts` ではなく
  * このモジュールに置いているのは、パッケージのバレル（index.ts）がそのファイルを再エクスポートしており、
  * この方針は公開 API ではないため。
- * 【補足】呼び出し元: packages/core/src/utils/retry.ts の defaultShouldRetry()。
+ * 【補足】呼び出し元: packages/core/src/utils/retry.ts の defaultShouldRetry() と、
+ * packages/core/src/core/llm-chat.ts の retryWithBackoff 呼び出し時の shouldRetryOnError。
  */
 export function isRetryableUpstreamError(
   error: unknown,

@@ -15,6 +15,13 @@
 // /review スキルのステップ 1 の説明だけに従う方式では、shao/qwen-code が部分一致で wenshao/qwen-code に対応し、別リポジトリに投稿したり、推測したリモート名のためにコードを読む前にレビューが停止したりした。
 // そこで処理を切り出してテストする。
 // URL のホスト、所有者、リポジトリ名を大文字小文字を区別せず要素ごとに完全一致で比較する。
+//
+// 【補足】このファイルの役割: リモート URL の解析・ホスト名の同一性判定・`git remote -v` との照合を行うユーティリティ。
+// - matchRemotes(): commands/review/match-remote.ts から呼ばれ、PR に対応するリモート名を探す。
+// - parseRemoteUrl(): commands/review/fetch-pr.ts と submit.ts が使う（platform/aone.ts にも同名で別実装の
+//   parseRemoteUrl があり、そちらは認証情報の除去など Aone 向けに厳格。混同に注意）。
+// - isAoneHostFamily() / isAoneCanonicalHost(): platform/registry.ts と platform/aone.ts のプラットフォーム判定、
+//   parse-args.ts の引数検証で共有される。hostsEquivalent() は lib/authorization.ts でも使われる。
 
 export interface RemoteIdentity {
   host: string;
@@ -44,6 +51,7 @@ export function normalizeSegment(value: string): string {
 // `…/codereview/<id>` target (web host) matches its clone's remote (git host).
 // Aone の CR URL とクローンのリモートは、それぞれ Web 用と Git 用のホスト名で同じプラットフォームを指す。
 // 両者を同一と見なし、…/codereview/<id> の Web ホストを対応するクローンの Git ホストと照合できるようにする。
+// 【補足】Set は Java の HashSet 相当。has() で O(1) の存在確認ができる。
 const AONE_HOSTS = new Set(['code.alibaba-inc.com', 'gitlab.alibaba-inc.com']);
 
 /** The ONE host spelling normalization: a port, one trailing dot (FQDN
@@ -127,6 +135,7 @@ export function parseRemoteUrl(raw: string): RemoteIdentity | null {
   const schemeIdx = url.indexOf('://');
   if (schemeIdx !== -1) {
     // https://<host>/<owner>/<repo>(.git), ssh://git@<host>/<owner>/<repo>.git
+    // 上記のようなスキーム付き URL は標準の URL クラス（WHATWG URL）で解析する。不正な URL なら例外になるので null を返す。
     let parsed: URL;
     try {
       parsed = new URL(url);
@@ -153,6 +162,8 @@ export function parseRemoteUrl(raw: string): RemoteIdentity | null {
     pathPart = url.slice(colonIdx + 1);
   }
 
+  // 【補足】ここからは両形式共通。パスを `/` で分割し、空要素（先頭の `/` や連続スラッシュ由来）を除く。
+  // 例: '/group/sub/project.git' → ['group', 'sub', 'project.git']。
   const segments = pathPart
     .split('/')
     .map((s) => s.trim())
@@ -215,6 +226,11 @@ export interface RemoteMatchOutcome {
 // git remote -v の生出力から owner、repo、host を照合する。
 // fetch-pr はリモートのフェッチ URL を使って pull/<n>/head を取得するので、プッシュ用 URL だけが一致しても役に立たない。
 // (fetch) 行に限定すれば、フェッチとプッシュが各 1 行出る場合の重複もなくなる。
+// 【補足】第 2 引数は分割代入（destructuring）とデフォルト値 `host = 'github.com'` を引数リストで直接書いている。
+// Java なら引数オブジェクトの getter を個別に呼ぶ部分。`git remote -v` の入力例:
+//   origin\thttps://github.com/QwenLM/qwen-code.git (fetch)
+//   origin\thttps://github.com/QwenLM/qwen-code.git (push)
+// この場合 owner='QwenLM', repo='qwen-code' を渡すと { matched: ['origin'] } が返る。
 export function matchRemotes(
   remoteVOutput: string,
   { owner, repo, host = 'github.com', groupPath }: RemoteMatchInput,
@@ -238,6 +254,7 @@ export function matchRemotes(
   // ポート付きの GHE レビューが自身のリモートに一致するよう、ホスト名の部分だけを比較する。
   const wantHost = normalizeSegment(host.replace(/:\d+$/, ''));
 
+  // 【補足】ここから `git remote -v` の各行を順に調べ、(fetch) 行のうちホストとリポジトリが一致したリモート名を集める。
   const matched: string[] = [];
 
   for (const line of remoteVOutput.split('\n')) {

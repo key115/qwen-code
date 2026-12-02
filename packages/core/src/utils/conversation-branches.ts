@@ -53,7 +53,7 @@ const NEUTRAL_TAIL_SUBTYPES = new Set([
 // 【補足】枝の分類:
 // - 'ordinary': /rewind と無関係な通常の枝
 // - 'rewind-descendant': 枝の経路上に /rewind レコードを含む（巻き戻した後に続いた枝）
-// - 'rewind-sibling': 経路上には含まないが、同じ木の別の枝に /rewind がある（巻き戻しで捨てられた側の枝など）
+// - 'rewind-sibling': 経路上には含まないが、同じ木の別の枝に /rewind がある（巻き戻しで捨てられた側の枝など【推測】）
 // - 'mixed-rewind': 上の両方に当てはまる
 export type ConversationBranchClassification =
   | 'ordinary'
@@ -568,7 +568,8 @@ function buildChain(
   return chain;
 }
 
-// 【補足】/rewind レコードが、この枝と「兄弟関係」（同じ木に属するが、この枝の祖先ではない）にあるかを判定する。
+// 【補足】/rewind レコードが、この枝と「兄弟関係」（同じ木に属するが、葉の子孫ではない。経路上のものは
+// 呼び出し元の summarizeBranch で事前に除外済み）にあるかを判定する。
 // 森の位置情報があれば区間の包含で判定し、なければ両者の経路を比較する pathsDiverge にフォールバックする。
 function isSiblingPath(
   leafUuid: string,

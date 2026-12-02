@@ -121,7 +121,7 @@ export interface AcpChannel {
    * プログラム的な kill、チャネルファクトリのエラー経路など）は `undefined` で resolve する。
    * ブリッジはこれを `session_died` イベントに載せるので、クラッシュを調査する運用者が
    * stderr から pid を grep する必要がない。
-   * 【補足】reject はしない前提の Promise（「終了の通知」専用）。
+   * 【補足】「終了の通知」用の Promise。channel-transport.ts などは念のため reject されても終了として扱う。
    */
   exited: Promise<AcpChannelExitInfo | undefined>;
 }

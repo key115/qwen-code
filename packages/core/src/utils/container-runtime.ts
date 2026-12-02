@@ -9,7 +9,8 @@
 // ルートレスの場合はコンテナ内の UID/GID がホストと異なる形でマッピングされるため、
 // 呼び出し側（packages/core/src/services/container-execution-environment.ts、
 // packages/cli/src/utils/container-policy.ts、packages/cli/src/commands/review/lib/sandboxed-exec.ts）が
-// --user 指定などのユーザーマッピングを切り替える【推測】。
+// ユーザーマッピングを切り替える。例: container-execution-environment.ts はルートレスでなければ
+// `--user <uid>:<gid>` を付け、ルートレスなら付けない（ユーザー名前空間がマッピングを担うため）。
 // 判定する 3 つの形:
 // 1. Docker: SecurityOptions 配列に 'name=rootless' を含む
 // 2. Podman（大文字キー）: Host.Security.Rootless === true

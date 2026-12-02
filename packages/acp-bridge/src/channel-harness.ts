@@ -581,7 +581,7 @@ export function createChannelHarness(options: ChannelHarnessOptions) {
     },
     // 【補足】子プロセスを介さず、ブリッジ（デーモン）プロセス内で core の ShellExecutionService を
     // 使ってシェルコマンドを実行する。端末サイズは 120x40 固定、stdout はストリーミングで onOutput に流す。
-    // 5 番目の引数 false は【推測】PTY（擬似端末）を使わない指定。
+    // 5 番目の引数 false は shouldUseNodePty（node-pty による擬似端末 PTY を使わない）指定。
     executeShell(
       command: string,
       cwd: string,

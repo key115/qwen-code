@@ -11,7 +11,8 @@
 // 主な利用箇所:
 //   - escapeXml: スキル一覧やタスク通知などのタグ生成（多数）
 //   - escapeSystemReminderTags: packages/core/src/core/client.ts、packages/core/src/core/coreToolScheduler.ts、
-//     packages/core/src/tools/todoWrite.ts（ツール結果等を system-reminder で包む前）
+//     packages/core/src/tools/todoWrite.ts、packages/core/src/core/environmentContext.ts
+//     （ツール結果等を system-reminder で包む前）
 //   - escapeXmlWithinBudget / escapeXmlElementText: packages/core/src/agents/workflow-run-registry.ts 等
 
 /**

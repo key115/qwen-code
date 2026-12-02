@@ -7,6 +7,9 @@
 import type { FrameBoundary, ReadonlyFrame } from 'ink';
 import type { NormalizedSelection } from './selection-state.js';
 
+// 【補足】このファイルの役割: 選択範囲（NormalizedSelection）とフレームのセル・境界情報から、
+// コピーするテキストを組み立てる。詳細は getSelectedText() のコメントを参照。
+
 /**
  * Extracts the visual text of a selection from a composited frame.
  *
@@ -14,6 +17,21 @@ import type { NormalizedSelection } from './selection-state.js';
  * a wide glyph appears once. Non-selectable layout cells are skipped. An
  * unambiguous soft boundary contributes its source joiner instead of a visual
  * newline; hard or ambiguous boundaries retain the newline.
+ *
+ * 日本語
+ * 合成フレームから、選択範囲の見た目どおりのテキストを取り出す。
+ *
+ * 全角文字のスペーサーセルは value が空なので何も足さず、全角文字は 1 回だけ現れる。
+ * 選択不可のレイアウト用セルは読み飛ばす。曖昧さのないソフト境界（折り返しによる改行）は、
+ * 見た目の改行の代わりに元テキストの連結文字（joiner）を足す。ハード境界（本来の改行）や
+ * 曖昧な境界では改行を残す。
+ *
+ * 【補足】このファイルの役割と呼び出し元: コピー時のクリップボード用テキストを作る。
+ * ./use-text-selection.tsx と ../context-menu/ContentMouseController.tsx（右クリックメニューのコピー）から呼ばれる。
+ * 処理の流れ（行 sy〜ey を順に）:
+ *   1. 各行の選択列範囲（先頭行は sx から、最終行は ex まで）のセルを連結する。
+ *   2. 選択不可セル（枠線など）を挟んで内容が再開する場合、単語がくっつかないよう空白を 1 つ補う。
+ *   3. 行の終わりでは boundaryJoiner() で「改行」か「折り返しの連結文字」かを決める。
  */
 export function getSelectedText(
   frame: ReadonlyFrame | null,
@@ -62,6 +80,9 @@ export function getSelectedText(
   return text;
 }
 
+// 【補足】行 y の選択範囲内に含まれる「フロー（flowId）」の集合を返す。flowId はパッチ版 Ink が
+// 付ける、元が同じ 1 つのテキスト要素（折り返し前の 1 段落）であることを示す ID。
+// セルに flowId がない（空白行など）場合は、前後の境界情報（frame.boundaries の y-1 行と y 行）から補う。
 function selectedFlows(
   frame: ReadonlyFrame,
   selection: NormalizedSelection,
@@ -96,6 +117,13 @@ function selectedFlows(
   return flows;
 }
 
+// 【補足】行 y と行 y+1 の間に入れる文字列を決める。次の条件をすべて満たすときだけ
+// ソフト境界の joiner（折り返し前は連続していたテキストの連結文字。多くは '' や ' '）を返し、
+// それ以外は安全側に倒して '\n' を返す:
+//   - 両行の選択部分がそれぞれちょうど 1 つの同じフローに属する
+//   - 行 y の境界情報にそのフローの選択可能な境界がある
+//   - それらの境界の kind / joiner がすべて一致し、kind が 'soft'
+// これにより、画面上で折り返された長い文がコピー時に余計な改行で分断されない。
 function boundaryJoiner(
   frame: ReadonlyFrame,
   selection: NormalizedSelection,

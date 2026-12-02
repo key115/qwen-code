@@ -79,7 +79,7 @@ export const OpenTuiQueuedMessageDisplay = ({
 
   // 【補足】各メッセージは連続空白（改行含む）を 1 個の空白に潰し、端末制御文字を
   // sanitizeTerminalText で無害化してから、表示幅（全角は 2 桁）で rowBudget に切り詰める。
-  // attributes={4} は OpenTUI のテキスト属性ビットで、【推測】斜体（ITALIC）に相当する。
+  // attributes={4} は OpenTUI のテキスト属性ビット（BOLD=1 | DIM=2 | ITALIC=4 | UNDERLINE=8）で、斜体（ITALIC）を指す。
   return (
     <box flexDirection="column" marginTop={1}>
       {messageQueue

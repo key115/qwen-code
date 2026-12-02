@@ -28,7 +28,7 @@ function escapeRegex(value: string): string {
 
 // 【補足】worktree ルートのセグメント列（例: ['.qwen', 'worktrees']）から
 // `^(<base>)[/\\].qwen[/\\]worktrees[/\\]<slug>$` 形式の正規表現を作る。
-// 区切り文字は Windows の `\\` と POSIX の `/` の両方を許容する。
+// 区切り文字は Windows の `\` と POSIX の `/` の両方を許容する。
 // キャプチャグループ 1 が worktree を取り除いたベースディレクトリ（＝リポジトリルート候補）になる。
 // <slug> 部分は区切り文字を含まない 1 セグメントのみ（ネストしたサブディレクトリは対象外）。
 function buildWorktreeDirRegex(segments: readonly string[]): RegExp {
@@ -83,7 +83,7 @@ function isLinkedWorktreeOfBase(
     const baseGitDir = path.join(candidateBaseDir, '.git');
     const worktreesDir = path.join(baseGitDir, 'worktrees');
     // 【補足】`worktreesDir + 区切り文字` で前方一致させ、`worktrees-foo` のような兄弟ディレクトリを誤検出しない。
-    // Windows では gitdir に `/` 区切りが書かれることもあるため両方の区切りを試す。
+    // 【推測】Windows で `/` 区切りが残る場合にも備えて、両方の区切りを試している。
     return (
       resolvedGitdir.startsWith(worktreesDir + path.sep) ||
       resolvedGitdir.startsWith(worktreesDir + '/')
@@ -240,6 +240,6 @@ export function toCanonicalWorkspaceArtifactPath(
   ) {
     return null;
   }
-  // 【補足】Windows の `\\` 区切りを `/` に揃え、OS に依存しない識別子にする。
+  // 【補足】Windows の `\` 区切りを `/` に揃え、OS に依存しない識別子にする。
   return relativePath.split(path.sep).join('/');
 }

@@ -29,16 +29,27 @@ import {
 } from './ui/tooltip';
 import { HostLabel } from './workspaces/HostLabel';
 
+// 【補足】このファイルの役割: 入力欄（composer）などに置く「送信先ワークスペース」選択のドロップダウンメニュー。
+// - 既存ワークスペースの選択（ラジオ項目）、ワークスペース無し（standalone）の選択、
+//   新規ワークスペース作成（ゼロから作る/既存フォルダを使う）のサブメニューを提供する。
+// - 複数デーモン（複数ホスト）にまたがる場合はホストごとに見出しを付けてグループ表示する。
+// - 未信頼（untrusted）のワークスペースは選択不可にし、デーモン側の認可と表示を一致させる。
+// - 呼び出し元: client/components/ChatEditor.tsx、client/App.tsx、
+//   client/components/managed/ManagedSessionsPage.tsx など。
+
+// 【補足】メニューの 1 項目分のデータ。primary はデーモンの主ワークスペースか、trusted は信頼済みか。
 export interface WorkspaceSelectorOption {
   id: string;
   cwd: string;
   label: string;
   primary: boolean;
   trusted: boolean;
-  /** Daemon host this workspace lives on; defaults to the page origin. */
+  /** Daemon host this workspace lives on; defaults to the page origin. （このワークスペースが存在するデーモンのホスト。省略時はページのオリジン） */
   hostOrigin?: string;
 }
 
+// 【補足】open/newWorkspaceOpen は「制御（controlled）/非制御（uncontrolled）」両対応: props で渡されれば
+// その値を使い、無ければ内部 state を使う（React でよくある設計）。*Supported 系は作成機能の可否フラグ。
 interface WorkspaceSelectorProps {
   workspaces: WorkspaceSelectorOption[];
   selectedWorkspaceCwd?: string;
@@ -48,7 +59,7 @@ interface WorkspaceSelectorProps {
   menuItems?: ReactNode;
   scratchSupported: boolean;
   existingFolderSupported: boolean;
-  /** Offer a projectless (standalone) target alongside the workspaces. */
+  /** Offer a projectless (standalone) target alongside the workspaces. （ワークスペースに加えて、プロジェクトに属さない〔standalone〕送信先も選択肢に出す） */
   standaloneSupported?: boolean;
   selectedStandalone?: boolean;
   className?: string;
@@ -57,6 +68,11 @@ interface WorkspaceSelectorProps {
    * Host-aware selection for multi-daemon pages. When provided it fires
    * INSTEAD of `onSelectWorkspace`, with the option's host (page origin when
    * unset); `undefined` cwd keeps marking the host's primary workspace.
+   *
+   * 日本語
+   * 複数デーモンのページ向けの、ホストを考慮した選択コールバック。指定された場合は `onSelectWorkspace` の
+   * 「代わりに」呼ばれ、選択肢のホスト（未設定ならページのオリジン）を受け取る。cwd が `undefined` の場合は
+   * 従来どおりそのホストの主（primary）ワークスペースを意味する。
    */
   onSelectHostedWorkspace?: (
     hostOrigin: string,
@@ -65,7 +81,7 @@ interface WorkspaceSelectorProps {
   onSelectStandalone?: () => void;
   onCreateScratch: () => void;
   onOpenExistingFolder: () => void;
-  /** Touch activation can otherwise release over a newly opened option. */
+  /** Touch activation can otherwise release over a newly opened option. （そうしないと、タッチで開いたとき指を離した位置に新しく開いた項目があり、誤って選択されてしまう） */
   contentSide?: 'top' | 'bottom';
   open?: boolean;
   onOpenChange?: (open: boolean) => void;
@@ -73,12 +89,16 @@ interface WorkspaceSelectorProps {
   onNewWorkspaceOpenChange?: (open: boolean) => void;
 }
 
-/** Radio-group value that stands for the projectless target. */
+/** Radio-group value that stands for the projectless target. （プロジェクトに属さない送信先を表すラジオグループの値） */
 const STANDALONE_OPTION_ID = '__standalone__';
 
 /**
  * Composer workspace menu. Capability-gated creation actions and disabled
  * untrusted entries keep presentation aligned with daemon authorization.
+ *
+ * 日本語
+ * 入力欄用のワークスペースメニュー。作成アクションは機能（capability）の有無で出し分け、
+ * 未信頼の項目は無効化することで、表示をデーモン側の認可と一致させる。
  */
 export function WorkspaceSelector({
   workspaces,
@@ -119,6 +139,9 @@ export function WorkspaceSelector({
   };
   const [tooltipOpen, setTooltipOpen] = useState(false);
   const triggerRef = useRef<HTMLButtonElement | null>(null);
+  // 【補足】マウント直後かどうかを表すフラグ。queueMicrotask で「マウント処理が一段落した後」に true にする。
+  // 後述の DropdownMenuSub.onOpenChange で、マウント/アンマウント時に Radix が発火する偽の close を
+  // 無視するために使う。
   const subMountSettledRef = useRef(false);
   useEffect(() => {
     let active = true;
@@ -133,8 +156,12 @@ export function WorkspaceSelector({
   }, []);
   const menuOpenRef = useRef(menuOpen);
   menuOpenRef.current = menuOpen;
+  // 【補足】suppressTooltipRef: メニュー開閉直後にツールチップが出てしまうのを抑止する。
+  // pointerDismissedRef: メニューがポインタ操作で閉じられたか。その場合はトリガーへのフォーカス復帰を
+  // 行わない（キーボード操作で閉じた場合のみフォーカスを戻す）。
   const suppressTooltipRef = useRef(false);
   const pointerDismissedRef = useRef(false);
+  // 【補足】選択中のワークスペース: cwd 指定があれば一致するもの、無ければ primary のもの。
   const selected = workspaces.find((workspace) =>
     selectedWorkspaceCwd
       ? workspace.cwd === selectedWorkspaceCwd
@@ -144,6 +171,8 @@ export function WorkspaceSelector({
   const standaloneSelectable = Boolean(
     standaloneSupported && onSelectStandalone,
   );
+  // 【補足】選べるものも作れるものも無い（ワークスペース 1 つ以下・作成不可・standalone 不可・追加項目無し）
+  // 場合はメニュー自体を表示しない。
   if (
     !alwaysVisible &&
     !menuItems &&
@@ -155,6 +184,7 @@ export function WorkspaceSelector({
   }
   // Group by host in first-appearance order; a single-host list keeps the
   // historic flat rendering (no group headers).
+  // （ホストごとに初出順でグループ化する。ホストが 1 つだけのリストは従来どおりフラットに描画する〔グループ見出し無し〕。）
   const pageOrigin =
     typeof window === 'undefined' ? '' : window.location.origin;
   const groups: { hostOrigin: string; items: WorkspaceSelectorOption[] }[] = [];
@@ -172,6 +202,10 @@ export function WorkspaceSelector({
     ? t('sidebar.noWorkspace')
     : (selected?.label ?? t('sidebar.workspaceSelectLabel'));
 
+  // 【補足】構成: Tooltip 付きのトリガーボタン → DropdownMenuContent 内に
+  // (1) ワークスペースのラジオグループ（ホスト別見出し・リモートホスト表示・未信頼ロック表示）、
+  // (2) standalone 項目、(3) 「新しいワークスペース」サブメニュー、(4) 呼び出し元が渡す追加項目。
+  // ラジオ選択時は未信頼なら無視し、primary なら cwd を undefined にしてコールバックへ渡す。
   return (
     <TooltipProvider delayDuration={300}>
       <DropdownMenu
@@ -342,6 +376,9 @@ export function WorkspaceSelector({
                   // cleanup on both responsive unmount and StrictMode's
                   // synchronous mount check; ignore teardown while preserving
                   // all interactive closes once mounted.
+                  // （Radix の MenuSub は、レスポンシブ切り替えによるアンマウント時と、StrictMode の同期的な
+                  // マウント確認時の両方で、passive なクリーンアップから onOpenChange(false) を発火する。
+                  // マウント完了後のユーザー操作による close はすべて保ちつつ、この後始末由来の close は無視する。）
                   if (
                     !next &&
                     (!triggerRef.current?.isConnected ||
@@ -362,6 +399,9 @@ export function WorkspaceSelector({
                     // ignore that focus so the open submenu stays open across
                     // responsive tier switches while still closing on other
                     // items or outside interactions.
+                    // （開いているルートメニューが再マウントされるとそのコンテナに自動フォーカスが移る。
+                    // そのフォーカスは無視し、レスポンシブの段階切り替えをまたいでもサブメニューを開いたままにする。
+                    // 他の項目の操作や外側の操作では従来どおり閉じる。）
                     if (
                       event.target instanceof Element &&
                       event.target.getAttribute('data-slot') ===

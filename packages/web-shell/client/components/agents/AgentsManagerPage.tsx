@@ -77,16 +77,32 @@ import {
 import type { EmbeddedManagerPage } from '../plugins/manager-page';
 import styles from './AgentsManagerPage.module.css';
 
+// 【補足】このファイルの役割: サブエージェント定義（.qwen/agents 等の Markdown ファイル）を一覧・閲覧・作成・
+// 編集・削除する管理画面。1 つのコンポーネントが状態に応じて次の画面を切り替えて描画する:
+//   ランタイム（共有スレッド）画面 → 作成画面 → 編集画面 → 詳細画面 → 詳細読み込み中 → 詳細エラー → 一覧画面
+// （上から順に早期 return で判定する。Java のような画面ごとのクラス分割ではなく条件分岐で出し分けている）。
+// 主な呼び出し元: client/App.tsx（単独ページ）、plugins/PluginManagerPage.tsx（プラグイン画面の Agents タブに
+// embedded で埋め込み）。データ取得はデーモン SDK の useAgents() フック（HTTP 経由でデーモンの
+// /workspace/agents ルートを呼ぶ）、判定ロジックは agents-manager-logic.ts、作成/編集フォームは AgentCreatePage.tsx。
+
+// 【補足】props の説明:
+//   - initialAgentView: ランタイム画面（LazyAgentsRoute）を開いたときの初期ビュー
+//   - onClose: 単独表示時の「戻る」ボタン
+//   - embedded: プラグイン画面に埋め込まれている場合のナビゲーション連携（plugins/manager-page.ts）
+//   - initialCreateScope: 指定されていれば作成画面から開始する（'workspace' = プロジェクト、'global' = ユーザー）
+//   - workspaceCwd: 対象ワークスペースのパス（エージェント協調機能の有効判定に使う）
 interface AgentsManagerPageProps {
   initialAgentView?: 'agents' | 'squads' | 'runtime' | 'new-agent';
   onClose: () => void;
   embedded?: EmbeddedManagerPage;
   initialCreateScope?: 'workspace' | 'global' | null;
   workspaceCwd?: string;
-  /** Puts `@name ` into the chat composer, from an agent card. */
+  /** Puts `@name ` into the chat composer, from an agent card. （エージェントカードから、チャット入力欄に `@name ` を差し込む。） */
   onMentionAgent?: (name: string) => void;
 }
 
+// 【補足】エージェントの level を i18n の表示名に変換する。未知の値はそのまま表示する。
+// 引数 t の型 ReturnType<typeof useI18n>['t'] は「useI18n() の戻り値の t プロパティの型」を取り出す型演算。
 function levelLabel(level: string, t: ReturnType<typeof useI18n>['t']): string {
   if (level === 'project') return t('agent.level.project');
   if (level === 'user') return t('agent.level.user');
@@ -95,6 +111,9 @@ function levelLabel(level: string, t: ReturnType<typeof useI18n>['t']): string {
   return level;
 }
 
+// 【補足】承認モード（ツール実行時に確認を求めるかどうかのモード）の表示名を返す。
+// 'inherit'（親から継承）/'bubble'（承認要求を親に伝播させる【推測】）はサブエージェント固有の値なので agent.approval.* の訳を使い、
+// デーモン共通の承認モード（DAEMON_APPROVAL_MODES）なら mode.listLabel.* の訳を使う。未設定は '—'。
 function approvalModeLabel(
   mode: string | undefined,
   t: ReturnType<typeof useI18n>['t'],
@@ -109,6 +128,7 @@ function approvalModeLabel(
   return mode;
 }
 
+// 【補足】詳細画面の「ラベル＋値」1 項目を表示する小さな表示用コンポーネント。
 function DetailField({ label, value }: { label: string; value: string }) {
   return (
     <div className="flex min-w-0 flex-col gap-1">
@@ -118,10 +138,16 @@ function DetailField({ label, value }: { label: string; value: string }) {
   );
 }
 
+// 【補足】mcpServers / hooks などのオブジェクトを 2 スペースインデントの JSON 文字列にする（未設定なら '—'）。
 function jsonText(value: Record<string, unknown> | undefined): string {
   return value ? JSON.stringify(value, null, 2) : '—';
 }
 
+// 【補足】システムプロンプトを読みやすく表示するため、段落内の「単独の改行」を空白に置き換える（ソフトラップの解除）。
+// 1. まず CRLF / CR を LF に正規化する。
+// 2. 前後が改行でない単独の \n のうち、次の行が Markdown の構造（見出し #、箇条書き -*+、番号付きリスト、
+//    コードフェンス ```、引用 >、**太字ラベル**:）で始まらないものだけを ' ' に置き換える。
+//    (?<!...) は否定後読み、(?!...) は否定先読み。空行（段落区切り）や構造的な改行は保持される。
 function unwrapPlainText(value: string): string {
   return value
     .replace(/\r\n?/g, '\n')
@@ -131,6 +157,7 @@ function unwrapPlainText(value: string): string {
     );
 }
 
+// 【補足】管理画面コンポーネント本体。
 export function AgentsManagerPage({
   initialAgentView,
   onClose,
@@ -148,7 +175,13 @@ export function AgentsManagerPage({
     getAgent,
     deleteAgent,
   } = useAgents({ autoLoad: true });
+  // 【補足】useAgents はデーモンのエージェント一覧を自動取得し、再読込・詳細取得・削除の関数を返すフック。
 
+  // 【補足】画面の状態（React の useState）:
+  //   query / levelFilter: 一覧の絞り込み条件、selection: 選択中エージェント（name + level）、
+  //   detail: 選択中エージェントの詳細（システムプロンプト等を含む）、busy: 削除処理中フラグ、
+  //   deleteOpen / createOpen / editOpen: 削除確認ダイアログ・作成画面・編集画面の表示フラグ。
+  //   createOpen は useState に関数を渡す遅延初期化で、initialCreateScope があれば作成画面から開始する。
   const [query, setQuery] = useState('');
   const [levelFilter, setLevelFilter] = useState<AgentLevelFilter>('all');
   const [selection, setSelection] = useState<AgentSelection | null>(null);
@@ -165,6 +198,12 @@ export function AgentsManagerPage({
   // is on for this workspace. Read the capability rather than rendering the
   // entry and letting every call 404. Definition CRUD below is unaffected — it
   // is a different, unconditional feature.
+  //
+  // 日本語
+  // 名簿（roster）とランタイム（チャットで @メンションに応答するエージェント）は、デーモンがそのルートを
+  // マウントしている場合、つまりこのワークスペースで `experimental.agentCollaboration` が有効な場合にのみ存在する。
+  // 入口を表示してすべての呼び出しを 404 にするのではなく、ケイパビリティ（capabilities）を読んで判断する。
+  // 下のエージェント定義の CRUD はこの影響を受けない — 別の、常に有効な機能である。
   const workspace = useWorkspace();
   const collaborationAvailable = isAgentCollaborationEnabledForWorkspace(
     workspace.capabilities,
@@ -172,10 +211,17 @@ export function AgentsManagerPage({
   );
   // Embedded (the Plugins page's Agents tab) it opens on the definitions it
   // manages there; the roster is one click away.
+  //
+  // 日本語
+  // 埋め込み時（プラグイン画面の Agents タブ）は、そこで管理するエージェント定義の画面から開く。
+  // 名簿はワンクリックで開ける。
+  // 【補足】単独表示かつ作成指定なしかつ協調機能が使える場合のみ、最初にランタイム画面（agentsOpen）を開く。
   const [agentsOpen, setAgentsOpen] = useState(
     () => !initialCreateScope && !embedded && collaborationAvailable,
   );
   // The daemon can answer late, or be replaced by one with a different answer.
+  // デーモンの応答が遅れたり、異なる応答を返す別のデーモンに置き換わったりすることがある。
+  // 【補足】そのため、協調機能が後から無効と判明したらランタイム画面を閉じる。
   useEffect(() => {
     if (!collaborationAvailable) setAgentsOpen(false);
   }, [collaborationAvailable]);
@@ -184,6 +230,7 @@ export function AgentsManagerPage({
   const [detailError, setDetailError] = useState<string | null>(null);
   const [listErrorDismissed, setListErrorDismissed] = useState(false);
 
+  // 【補足】一覧の表示対象。useMemo で依存値（agents / query / levelFilter）が変わったときだけ再計算する。
   const filteredAgents = useMemo(
     () => filterAgents(agents, query, levelFilter),
     [agents, query, levelFilter],
@@ -195,16 +242,22 @@ export function AgentsManagerPage({
   );
   const selectedName = selection?.name ?? null;
 
+  // 【補足】一覧が再取得されたら、選択中のエージェントがまだ存在するか確認し、消えていれば選択を解除する。
   useEffect(() => {
     setSelection((current) => preserveAgentSelection(current, agents));
   }, [agents]);
 
+  // 【補足】埋め込み時、親（PluginManagerPage）に「サブページ（詳細・作成・編集・ランタイム）を表示中か」を通知する。
+  // 親はサブページ表示中、自身のタブヘッダーを隠す（PluginManagerPage.tsx の `!detailOpen ?` 分岐）。
   useEffect(() => {
     embedded?.onDetailChange(
       Boolean(selectedName || createOpen || editOpen || agentsOpen),
     );
   }, [createOpen, editOpen, embedded, agentsOpen, selectedName]);
 
+  // 【補足】選択が変わるたびにエージェント詳細をデーモンから取得する。
+  // active フラグはクリーンアップ関数で false になり、選択が素早く切り替わった場合に古いリクエストの結果で
+  // 状態を上書きしない（レースコンディション対策）ためのもの。scopeForLevel で level を API の scope に変換している。
   useEffect(() => {
     if (!selection) {
       setDetail(null);
@@ -230,10 +283,12 @@ export function AgentsManagerPage({
     };
   }, [selection, getAgent]);
 
+  // 【補足】新しい一覧取得エラーが発生したら、閉じていたエラー通知を再表示する。
   useEffect(() => {
     setListErrorDismissed(false);
   }, [agentsError]);
 
+  // 【補足】親から initialCreateScope が後から渡された場合も作成画面に切り替える。
   useEffect(() => {
     if (initialCreateScope) {
       setAgentsOpen(false);
@@ -241,6 +296,8 @@ export function AgentsManagerPage({
     }
   }, [initialCreateScope]);
 
+  // 【補足】すべてのサブページ状態をリセットして一覧画面に戻り、一覧を再取得する。
+  // `void reload()` は Promise を待たずに捨てることを明示する書き方（未処理 Promise の lint 警告回避）。
   function returnToList(): void {
     setAgentsOpen(false);
     setCreateOpen(false);
@@ -251,6 +308,10 @@ export function AgentsManagerPage({
     void reload();
   }
 
+  // 【補足】削除確認ダイアログで「削除」が押されたときの処理。
+  // scope が決まらない（project / user 以外の）エージェントは削除できないので何もしない。
+  // 成功時は選択を解除して成功通知を出し一覧を再取得、失敗時はダイアログを閉じてエラーを表示する。
+  // finally で必ず busy を解除する。
   async function handleDelete(): Promise<void> {
     if (!detail || !selectedAgent) return;
     const scope = scopeForLevel(selectedAgent.level);
@@ -278,10 +339,13 @@ export function AgentsManagerPage({
     { value: 'builtin', label: t('agent.level.builtin') },
     { value: 'extension', label: t('agent.level.extension') },
   ];
+  // 【補足】パンくずリストに表示するサブページ名。編集中 → 「編集」、詳細 → エージェント名、作成中 → 「作成」、
+  // いずれでもなければ null（一覧画面）。
   const subpageTitle = editOpen
     ? t('agent.edit')
     : (selectedName ?? (createOpen ? t('agent.create.button') : null));
 
+  // 【補足】単独表示時のナビゲーション（戻るボタン + パンくず）。サブページ表示中は「エージェント」が一覧へ戻るリンクになる。
   const standaloneNavigation = (
     <Breadcrumb className="sticky -top-4 z-10 -mx-5 -mt-4 border-b bg-background px-5 py-3">
       <BreadcrumbList className="text-base">
@@ -316,6 +380,7 @@ export function AgentsManagerPage({
     </Breadcrumb>
   );
 
+  // 【補足】埋め込み時はサブページ表示中のみパンくずを出す（一覧画面ではプラグイン画面側のタブ UI を使うため null）。
   const navigation = embedded ? (
     subpageTitle ? (
       <Breadcrumb className="sticky -top-4 z-10 -mx-5 -mt-4 border-b bg-background px-5 py-3">
@@ -356,6 +421,9 @@ export function AgentsManagerPage({
     standaloneNavigation
   );
 
+  // 【補足】ランタイム（共有スレッド）画面。遅延読み込みされる LazyAgentsRoute を表示する。
+  // `{...(onMentionAgent ? { onMentionAgent } : {})}` は、値があるときだけ prop を渡すためのスプレッド構文
+  // （exactOptionalPropertyTypes 環境で undefined を明示的に渡さないための書き方【推測】）。
   if (agentsOpen && collaborationAvailable) {
     return (
       <div className="flex w-full flex-col gap-6 pb-8">
@@ -371,6 +439,7 @@ export function AgentsManagerPage({
   }
 
   // ── Create view ──
+  // ── 作成画面 ── 【補足】scope 未指定なら 'global'（ユーザーレベル）で作成フォームを開く。
   if (createOpen) {
     return (
       <div className="flex w-full flex-col gap-6 pb-8">
@@ -388,6 +457,8 @@ export function AgentsManagerPage({
     );
   }
 
+  // 【補足】編集画面。AgentCreatePage に既存の detail を渡すと編集モードになる。
+  // 保存後は選択を解除して一覧に戻り、更新通知を出す。
   if (editOpen && detail) {
     return (
       <div className="flex w-full flex-col gap-6 pb-8">
@@ -408,6 +479,10 @@ export function AgentsManagerPage({
   }
 
   // ── Detail view ──
+  // ── 詳細画面 ──
+  // 【補足】mutable: 編集・削除メニューを出すか。tools が未指定・空・'*' を含む場合は「すべてのツール」と表示する。
+  // 詳細はタブ（概要 / システムプロンプト / ツール / MCP / フック）で表示し、削除は AlertDialog で確認する。
+  // 削除処理中（busy）はダイアログを閉じられないようにしている（onOpenChange 内の早期 return）。
   if (selectedName && detail) {
     const mutable = canModifyAgent(detail);
     const toolsText =
@@ -633,6 +708,7 @@ export function AgentsManagerPage({
   }
 
   // ── Detail loading ──
+  // ── 詳細の読み込み中 ──
   if (selectedName && detailLoading) {
     return (
       <div className="flex w-full flex-col gap-6 pb-8">
@@ -644,6 +720,7 @@ export function AgentsManagerPage({
     );
   }
 
+  // 【補足】詳細取得に失敗した場合はエラー通知を表示し、閉じると一覧に戻る。
   if (selectedName && detailError) {
     return (
       <div className="flex w-full flex-col gap-6 pb-8">
@@ -661,6 +738,11 @@ export function AgentsManagerPage({
   }
 
   // ── List view ──
+  // ── 一覧画面 ──
+  // 【補足】見出し・操作ボタン（共有スレッド / 再読込 / 新規作成）、エラー・成功通知、検索欄、レベル絞り込み
+  // （ToggleGroup。選択解除で空文字が来るので if (value) で無視する）、エージェントカードのグリッドを表示する。
+  // カードは role="button" + tabIndex でキーボード操作（Enter / Space）でも選択できるようにしている。
+  // key は level と name の組（同名エージェントが複数レベルに存在し得るため）。
   return (
     <div className="flex w-full flex-col gap-6 pb-8">
       {navigation}

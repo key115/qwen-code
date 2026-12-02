@@ -4,6 +4,16 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: ACP エージェント子プロセス（チャネル）1 本を起動し、
+// initialize ハンドシェイクを完了させて「接続可能なチャネル」として公開するまでの処理。
+// - createChannelStartup は channel-harness.ts から 1 回呼ばれ、返された start(engine) が
+//   新しいチャネルが必要になるたび（channelLifecycle.startSpawn 経由）に呼ばれる。
+// - start() の大まかな流れ:
+//   1. チャネルファクトリ（spawnChannel.ts 等）で子プロセスを起動（タイムアウト付き）。
+//   2. HarnessChannel を構築し、transportFailed / exited の購読を登録して全チャネル集合に追加。
+//   3. ACP の initialize を送り、能力交渉（channel-handshake.ts）と起動プロファイル記録を行う。
+//   4. 途中で失敗・シャットダウン・早期終了があれば isDying を立てて terminateChannel で片付ける。
+//   5. ランタイムエポックを採番して publish し、合意していれば生存監視（channel-liveness.ts）を開始。
 import { randomBytes, randomUUID } from 'node:crypto';
 import { PRIVATE_ACP_CAPABILITY_ENV } from '@qwen-code/qwen-code-core';
 import type {
@@ -49,14 +59,30 @@ import { writeStderrLine } from './internal/stderrLine.js';
 // Single source for the sample-field guards shared by the kill line and the
 // grace line: an operator comparing both lines from one incident must see
 // one format for the same sample. Field order stays pinned by bridge tests.
+//
+// 日本語
+// kill 時のログ行と猶予延長時のログ行で共有する、サンプルフィールドの整形処理の唯一の定義元:
+// 同じインシデントの 2 つの行を見比べる運用者は、同じサンプルについて同じ書式を見る必要がある。
+// フィールドの並び順はブリッジのテストで固定されている。
+// 【補足】`||` を使うので wchan が空文字（読めなかった）の場合も '?' になる。
 function wchanEvidence(sample: ChannelProcessSample | undefined): string {
   return sample?.wchan || '?';
 }
 
+// 【補足】RSS をバイトから MB（1048576 = 1024*1024）に変換して文字列化する。サンプルが無ければ '?'。
 function rssMbEvidence(sample: ChannelProcessSample | undefined): string {
   return sample ? String(Math.round(sample.rssBytes / 1048576)) : '?';
 }
 
+// 【補足】createChannelStartup の依存一式。チャネルハーネス（channel-harness.ts）が自分の状態や
+// コールバックをここに渡す（コンストラクターインジェクションに相当）。主なもの:
+// - channelFactory / executionEngines: エンジン未指定時と 'legacy' / 'managed' 指定時のファクトリ。
+// - boundWorkspace / childEnvOverrides: 子プロセスの作業ディレクトリと環境変数上書き。
+// - initTimeoutMs: 起動〜initialize 完了までの合計の上限。
+// - runtimeEpochSource: 単調増加するランタイムエポックの採番元。
+// - construct/handle*/killChannelWithLog/sessionCount: ハーネス側の処理へのコールバック。
+// `Pick<NonNullable<...>, 'legacy' | 'managed'>` は「元の型から指定キーだけを抜き出した型」を作る
+// TypeScript のユーティリティ型。
 export interface ChannelStartupOptions {
   channelFactory: ChannelFactory;
   executionEngines?: Pick<
@@ -91,6 +117,8 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+// 【補足】エラーオブジェクトの code を、英数字と `_.-` の 64 文字以内に限ってテレメトリー用に取り出す。
+// 任意の文字列をそのまま記録すると秘密情報やユーザーデータが漏れ得るため、形式で絞り込んでいる。
 function safeTransportFailureCode(error: unknown): string | undefined {
   if (!isRecord(error)) return undefined;
   const code = error['code'];
@@ -99,6 +127,9 @@ function safeTransportFailureCode(error: unknown): string | undefined {
     : undefined;
 }
 
+// 【補足】NDJSON のキュー上限超過エラー（ndJsonStream.ts の NdJsonQueueLimitError）に限り、
+// どの予算が超過したかと各バイト数を `budget:required=..:available=..:cap=..` 形式で要約する。
+// 数値以外は '?' にし、生のエラーメッセージは使わない。
 function safeTransportFailureDetail(error: unknown): string | undefined {
   if (!isRecord(error) || error['code'] !== 'ndjson_queue_limit_exceeded') {
     return undefined;
@@ -124,6 +155,8 @@ function safeTransportFailureDetail(error: unknown): string | undefined {
   return `${budget}:required=${numbers[0]}:available=${numbers[1]}:cap=${numbers[2]}`;
 }
 
+// 【補足】引数で分割代入（destructuring）を使い、オプションオブジェクトの各プロパティを
+// ローカル変数として受け取っている。戻り値は { epoch（getter）, start } のオブジェクト。
 export function createChannelStartup({
   channelFactory,
   executionEngines,
@@ -150,9 +183,12 @@ export function createChannelStartup({
   ): Promise<HarnessChannel> {
     const factory =
       engine === undefined ? channelFactory : executionEngines![engine];
+    // 【補足】子プロセスに「信頼された親（デーモン）」であることを証明するための使い捨ての秘密トークン。
+    // 環境変数 PRIVATE_ACP_CAPABILITY_ENV で子へ渡し、initialize 要求にも同じ値を入れて照合させる。
     const privateParentCapability = randomBytes(32).toString('base64url');
     const acpChannelId = randomUUID();
     const startupStartedAt = Date.now();
+    // 【補足】起動処理全体の中断用。タイムアウト・失敗時に abort し、ファクトリ側の待機を打ち切る。
     const startupAbort = new AbortController();
     const startup: ChannelFactoryStartupContext = {};
     const factoryPromise = telemetry.withSpan(
@@ -173,6 +209,9 @@ export function createChannelStartup({
           startup,
         ),
     );
+    // 【補足】ファクトリの完了を initTimeoutMs まで待つ。タイムアウトしたら、ファクトリが報告する
+    // 具体的な原因（getTimeoutError）を優先して投げる。タイムアウト後に遅れて生成されたチャネルは
+    // 孤児にならないよう、後から terminateChannel で片付ける（void で結果を待たずに登録だけする）。
     let channel: AcpChannel;
     try {
       channel = await withTimeout(
@@ -209,10 +248,13 @@ export function createChannelStartup({
         channel.killSync();
       } catch {
         // The asynchronous teardown below remains authoritative.
+        // 下の非同期の後始末が正式な処理なので、ここでの失敗は無視する。
       }
       try {
         // Raw exit is successful teardown after the forced signal; kill()
         // supplies the bounded failure path when exit is never observed.
+        // 強制シグナル送信後に生の exit が来れば後始末は成功とみなす。exit が観測されない場合は
+        // kill()（terminateChannel）が時間制限付きの失敗経路を提供する。
         await Promise.race([
           channel.exited.then(() => undefined),
           terminateChannel(
@@ -231,6 +273,9 @@ export function createChannelStartup({
     }
 
     const { connection } = info;
+    // 【補足】トランスポート失敗時の状態更新。子プロセスはまだ生きている可能性があるが、もう作業を
+    // 受け付けないよう isDying を立て、生存監視を止め、ハーネスに通知する。既に終了処理中でなければ
+    // 「トランスポートガードが終了の引き金を引いた」と記録する（テレメトリー用）。
     const markTransportFailed = (error: unknown) => {
       if (!info.isDying) {
         info.transportFailureInitiatedTeardown = true;
@@ -257,6 +302,16 @@ export function createChannelStartup({
     // 2 per engine because that's the design ceiling; bumping it requires
     // updating both this guard and the comments around
     // `aliveChannels` declaration.
+    //
+    // 日本語
+    // 念のための（belt-and-suspenders）リーク検出。この集合は、`killSession` の後に
+    // `spawnOrAttach` が来る重なり期間をカバーするため、意図的に複数エントリを許している
+    // （エンジンごとにサイズ 2 は正当: 終了中 1 本 + 新しい接続先 1 本）。それより多いのは、以前の
+    // どこかのチャネルで `channel.exited` ハンドラーが発火しなかったことを意味する — そうでなければ
+    // 何時間もかけて RSS が徐々に増えることでしか気付けない、本物のリークである。
+    // この警告は発生した瞬間にそれを表面化させる。閾値がエンジンごとに 2 なのは、それが設計上の
+    // 上限だからであり、変更するにはこのガードと `aliveChannels` 宣言周辺のコメントの両方を
+    // 更新する必要がある。
     const engineChannelCount = [...channelLifecycle.values()].filter(
       (candidate) => candidate.executionEngine === engine,
     ).length;
@@ -287,6 +342,23 @@ export function createChannelStartup({
     // so `killAllSync` still has a reference to fire SIGKILL during
     // the SIGTERM grace window — even if a concurrent `spawnOrAttach`
     // has already reassigned `channelInfo` to a fresh channel.
+    //
+    // 日本語
+    // 1 回限りの channel.exited 時の片付け。子プロセスが死ぬと、多重化されていたすべての
+    // セッションが道連れになる — `sessionIds` を走査し（走査中の並行 killSession に備えて先に
+    // スナップショットを取る）、各セッションのバスに `session_died` を発行し、byId / defaultEntry /
+    // 保留テーブルから削除する。
+    //
+    // `initialize` を await する「前に」登録するので、初期化失敗・子プロセスのクラッシュ・
+    // 遅延シャットダウンのすべてがここに集約される。ハンドシェイク中は `sessionIds` が空なので
+    // 片付けのループは何もしないが、stderr への出力は行われ、`aliveChannels.delete(info)` が
+    // 通常の終了経路でエントリを消す。
+    //
+    // BkUyD: `aliveChannels` から外すのは、OS プロセスが実際に消えたとき「だけ」。非同期の kill
+    // 経路は `isDying = true` を立てるが、このハンドラーが発火するまでエントリを `aliveChannels` に
+    // 残す。そのため、並行する `spawnOrAttach` が既に `channelInfo` を新しいチャネルに
+    // 差し替えていても、`killAllSync` は SIGTERM 猶予期間中に SIGKILL を送るための参照を持てる。
+    // 【補足】実際の片付けはハーネス側の handleChannelExit（channel-harness.ts）が行う。
     void channel.exited.then((exitInfo) => {
       handleChannelExit(info, exitInfo);
     });
@@ -296,6 +368,14 @@ export function createChannelStartup({
     // registered, so failure paths (init throw, timeout, late
     // shutdown) only need to mark dying + kill — the handler does
     // the alive-set cleanup when the OS reaps the child.
+    //
+    // 日本語
+    // initialize ハンドシェイク。チャネルは既に `aliveChannels` に入っており、上の
+    // `channel.exited` ハンドラーも登録済みなので、失敗経路（初期化の例外、タイムアウト、遅延
+    // シャットダウン）は dying を立てて kill するだけでよい — OS が子プロセスを回収したときに
+    // ハンドラーが生存集合の片付けを行う。
+    // 【補足】タイムアウトはファクトリで使った分を差し引いた残り時間（最低 1ms）。
+    // raceChannelUnavailable により、待機中に子が死ねば BridgeChannelClosedError で即座に失敗する。
     let channelLivenessNegotiated = false;
     try {
       await telemetry.withSpan(
@@ -343,6 +423,7 @@ export function createChannelStartup({
             }
           } catch {
             // Startup profiling must not affect bridge behavior.
+            // 起動プロファイリングがブリッジの動作に影響してはならない（例外は握りつぶす）。
           }
           return response;
         },
@@ -359,6 +440,15 @@ export function createChannelStartup({
       // invariant marker (matches `killSession` / `doSpawn`-
       // newSession-failure / `shutdown`): "any channel in
       // `aliveChannels` with `isDying === true` is mid-teardown."
+      //
+      // 日本語
+      // 初期化が半端なチャネルを終了中/使用不能としてマークしてから kill する。合流した呼び出し元
+      // （`ensureChannel` の `inFlightChannelSpawn` 分岐）はこの Promise で同じ reject を観測し、
+      // 自分の呼び出し元へ伝播する。`inFlightSpawns` の追跡は `spawnOrAttach` の finally で
+      // クリアされるので、後続の呼び出しはきれいに再試行できる。先に登録した `channel.exited`
+      // ハンドラーが、OS が子を回収した時点で `info` を `aliveChannels` から削除する。ここでの
+      // `isDying` は経路をまたぐ不変条件のマーカー（`killSession` / `doSpawn` の newSession 失敗 /
+      // `shutdown` と同じ）: 「`aliveChannels` 内で `isDying === true` のチャネルは後始末の最中」。
       info.isDying = true;
       startupAbort.abort(err);
       await terminateChannel(
@@ -369,6 +459,7 @@ export function createChannelStartup({
       throw err;
     }
 
+    // 【補足】ハンドシェイク中に別経路（トランスポート失敗等）で終了処理が始まっていた場合。
     if (info.isDying) {
       await channel.kill().catch(() => {});
       throw new BridgeChannelClosedError('during initialize');
@@ -378,6 +469,11 @@ export function createChannelStartup({
     // handshake, tear this channel down rather than leak past
     // `process.exit(0)`. Same cleanup pattern as the init-failure
     // path: mark dying + kill, let the exited handler reap.
+    //
+    // 日本語
+    // 遅延シャットダウンの再確認: ハンドシェイク中にシャットダウンに切り替わっていたら、
+    // `process.exit(0)` の後まで漏れ出さないよう、このチャネルを破棄する。初期化失敗経路と同じ
+    // 片付けパターン: dying を立てて kill し、回収は exited ハンドラーに任せる。
     if (isShuttingDown()) {
       info.isDying = true;
       startupAbort.abort(new Error('AcpSessionBridge is shutting down'));
@@ -386,6 +482,7 @@ export function createChannelStartup({
       );
       throw new Error('AcpSessionBridge is shutting down');
     }
+    // 【補足】ハンドシェイク中に子が終了し、exited ハンドラーで既に集合から外されていた場合。
     if (!channelLifecycle.has(info)) {
       info.isDying = true;
       const error = new BridgeChannelClosedError(
@@ -405,6 +502,13 @@ export function createChannelStartup({
     // `ensureChannel`'s fast-path (`if (channelInfo && !.isDying)`)
     // never returns a still-handshaking channel to a concurrent
     // caller.
+    //
+    // 日本語
+    // ハンドシェイク成功 — ここで初めてチャネルを接続可能な枠として公開する。`channelInfo` を
+    // 「最後に」代入するので、`ensureChannel` の高速経路（`if (channelInfo && !.isDying)`）が
+    // ハンドシェイク中のチャネルを並行する呼び出し元に返すことはない。
+    // 【補足】ランタイムエポックは単調増加でなければならない（古いチャネル由来の応答・セッションを
+    // 新しいものと区別するための世代番号【推測】）。採番元が不正な値を返したらチャネルを破棄して失敗させる。
     const previousRuntimeEpoch = runtimeEpochSource.current();
     const nextRuntimeEpoch = runtimeEpochSource.allocate();
     if (
@@ -430,6 +534,10 @@ export function createChannelStartup({
     info.lastUsedAt = Date.now();
     channelLifecycle.publish(info);
     info.handshakeComplete = true;
+    // 【補足】子プロセスが生存監視に対応している場合だけ監視を開始する。失敗時は:
+    // 1. markTransportFailed で使用不能にする。
+    // 2. 証拠（pid/state/wchan/CPU 差分/RSS 等）をテレメトリーイベントと stderr に出す。
+    // 3. transportGuard があれば fail()（後始末はトランスポート側が行う）、無ければ kill する。
     if (channelLivenessNegotiated) {
       const failChannelLiveness = (error: ChannelLivenessFailure) => {
         if (info.isDying || !channelLifecycle.has(info)) return;
@@ -443,6 +551,9 @@ export function createChannelStartup({
           // Per-field guards: the attribute contract admits no undefined
           // values, and numeric zero (a zero-CPU stall's cpu_delta_ticks)
           // is evidence, so guard numerics on !== undefined, not truthiness.
+          // フィールドごとのガード: 属性の契約は undefined の値を許さず、数値のゼロ（CPU ゼロの停止での
+          // cpu_delta_ticks）も証拠なので、数値は真偽値ではなく !== undefined で判定する。
+          // 【補足】`...(条件 ? {...} : {})` は条件付きでプロパティを追加するスプレッド構文の定番パターン。
           ...(evidence
             ? {
                 ...(info.channel.pid !== undefined
@@ -478,6 +589,8 @@ export function createChannelStartup({
         });
         // SIGKILL destroys the scene; the evidence must land in the log
         // before the kill so the next incident is triageable.
+        // SIGKILL で現場が消えてしまうので、次のインシデントを調査できるよう、証拠は kill より前に
+        // ログへ書き出さなければならない。
         const evidenceSuffix = evidence
           ? ` pid=${info.channel.pid ?? '?'} state=${sample?.state ?? '?'} wchan=${wchanEvidence(sample)} cpuDelta=${evidence.lastCpuDeltaTicks ?? '?'} busy=${evidence.busyExtensions} timeouts=${evidence.consecutiveTimeouts} rssMB=${rssMbEvidence(sample)}`
           : '';

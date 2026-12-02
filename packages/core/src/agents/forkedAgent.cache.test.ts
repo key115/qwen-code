@@ -4,6 +4,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: src/agents/forkedAgent.ts のうち「キャッシュを使う経路（cache path）」の単体テスト。
+// forkedAgent は、メイン会話から分岐（fork）した単発の問い合わせ（/btw、入力候補の提案など）を実行する共通処理。
+// メイン会話が最後に送ったリクエストの systemInstruction・ツール定義・履歴を CacheSafeParams として保存しておき
+// （src/core/client.ts から saveCacheSafeParams() が呼ばれる）、分岐した問い合わせでも同じ先頭部分（prefix）を送ることで
+// LLM プロバイダー側のプロンプトキャッシュ（prompt cache）に当たりやすくし、コストと遅延を下げる。
+// 主な利用元: src/agents/btw-session.ts、src/followup/suggestionGenerator.ts、src/followup/speculation.ts。
+// LlmChat と createRuntimeContentGeneratorView をモックし、実際の LLM には通信しない。
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import {
   saveCacheSafeParams,
@@ -34,6 +41,8 @@ import {
   userText,
 } from '../test-utils/model-fixtures.js';
 
+// 【補足】LlmChat クラスだけをモック関数に差し替え（StreamEventType など他の export は本物のまま）、
+// コンストラクター引数や sendMessageStream の呼ばれ方を検証できるようにする。
 vi.mock('../core/llm-chat.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../core/llm-chat.js')>();
   return {
@@ -53,6 +62,7 @@ vi.mock('../models/content-generator-config.js', async (importOriginal) => {
   };
 });
 
+// 【補足】親とは別のモデル／認証方式で問い合わせる際に使う「実行時の ContentGenerator ビュー」の偽物を作るヘルパー。
 function makeRuntimeView(model: string): RuntimeContentGeneratorView {
   return {
     contentGenerator: {} as RuntimeContentGeneratorView['contentGenerator'],
@@ -65,6 +75,8 @@ function makeRuntimeView(model: string): RuntimeContentGeneratorView {
 
 type Decls = Array<{ functionDeclarations: unknown[] }>;
 
+// 【補足】CacheSafeParams はモジュール内のグローバル状態（1 つだけ保持）なので、各テスト前に clearCacheSafeParams() で
+// 初期化して、テスト間で状態が漏れないようにしている。
 describe('CacheSafeParams', () => {
   beforeEach(() => {
     clearCacheSafeParams();
@@ -92,6 +104,8 @@ describe('CacheSafeParams', () => {
       expect(getCacheSafeParams()?.sessionId).toBe('session-a');
     });
 
+    // 【補足】別セッションが保存したパラメーターを誤って使うと、他の会話の履歴が混ざってしまう。
+    // セッション ID を指定した取得では、一致しない場合に null を返すことを確認する。
     it('rejects params owned by another session', () => {
       saveCacheSafeParams({}, [], 'model', 'session-b');
 
@@ -107,6 +121,8 @@ describe('CacheSafeParams', () => {
       expect(getCacheSafeParamsSessionId()).toBeUndefined();
     });
 
+    // 【補足】保存時・取得時ともに深いコピー（deep clone）を行い、呼び出し元が後からオブジェクトを書き換えても
+    // 保存済みの値が変わらないことを確認する（JS のオブジェクトは参照渡しなので、コピーしないと共有されてしまう）。
     it('deep clones generationConfig', () => {
       const config: GenerateContentConfig = {
         systemInstruction: 'test',
@@ -129,6 +145,8 @@ describe('CacheSafeParams', () => {
       expect(savedDecls()).toHaveLength(1);
     });
 
+    // 【補足】履歴（Content の配列）についても、配列・各 Content・各 Part・functionResponse 内の入れ子の parts まで
+    // コピーされることを確認する。parts を持たない Content に勝手に parts キーを追加しないことも確認している。
     it('copies history containers and Part objects', () => {
       const historyPart = { text: 'large history entry' };
       const nestedPart = {
@@ -181,8 +199,10 @@ describe('CacheSafeParams', () => {
     });
   });
 
+  // 【補足】version は「キャッシュの前提（systemInstruction とツール定義）が変わったか」を示す番号。
+  // 履歴だけが変わってもキャッシュの先頭部分は変わらないため、version は増えない。
   describe('version detection', () => {
-    /** Saves `config` and `history` and returns the stored version. （config と history を保存し、保存した値を返します。） */
+    /** Saves `config` and `history` and returns the stored version. （config と history を保存し、保存後のバージョン番号を返します。） */
     const versionAfter = (
       config: GenerateContentConfig,
       history: Content[] = [],
@@ -220,6 +240,8 @@ describe('CacheSafeParams', () => {
   });
 });
 
+// 【補足】分岐用の LlmChat を作る関数の検証。isForkedChat=true を付けることで、分岐側の履歴書き換えが
+// 親のスキル利用状況の追跡に影響しないようにする。
 describe('createForkedChat', () => {
   beforeEach(() => {
     clearCacheSafeParams();
@@ -240,6 +262,7 @@ describe('createForkedChat', () => {
   });
 });
 
+// 【補足】以下は runForkedAgent のテストで共通に使うヘルパーと定数。
 const TOOL_DESCRIPTIONS: Record<string, string> = {
   edit: 'Edit a file',
   shell: 'Run a command',
@@ -283,6 +306,11 @@ const runFork = (opts: Partial<CachePathParams> = {}) =>
     ...opts,
   });
 
+// 【補足】cacheSafeParams を渡して runForkedAgent を実行する経路のテスト群。主に次を検証する。
+//   1. ツール定義の扱い（既定では tools: [] で関数呼び出しを禁止、preserveTools でキャッシュ用に保持など）
+//   2. モデルの選択（'fast' 指定、エンドポイント付きセレクター、親モデルへのフォールバック）
+//   3. ストリーミング中のテキスト通知（onText）、中断（AbortSignal）、リトライ時の扱い
+//   4. 構造化出力（jsonSchema）
 describe('runForkedAgent (cache path)', () => {
   beforeEach(() => {
     clearCacheSafeParams();
@@ -290,6 +318,9 @@ describe('runForkedAgent (cache path)', () => {
     vi.mocked(createRuntimeContentGeneratorView).mockReset();
   });
 
+  // 【補足】`openai:shared\0<endpoint>` のように NUL 文字（\0）区切りでエンドポイントを付けたモデル指定子を、
+  // モデル ID 'shared' と接続先 URL（registryBaseUrl）に分解して扱うことを確認する。末尾をモデル ID に含めてしまうと
+  // プロバイダーが知らないモデル名を受け取ってしまう。
   it.each(['https://second.example/v1', ''])(
     'resolves an endpoint-qualified selector without passing its suffix as the model ID: %s',
     async (endpoint) => {
@@ -362,8 +393,8 @@ describe('runForkedAgent (cache path)', () => {
     // 日本語
     // chatRecordingService と telemetryService を渡さないので、
     // メインセッションの記録に混ざりません。
-    expect(ctorArgs[3]).toBeUndefined(); // chatRecordingService
-    expect(ctorArgs[4]).toBeUndefined(); // telemetryService
+    expect(ctorArgs[3]).toBeUndefined(); // chatRecordingService （会話記録サービス）
+    expect(ctorArgs[4]).toBeUndefined(); // telemetryService （テレメトリーサービス）
     expect(enableManualPlanExitNotices).not.toHaveBeenCalled();
 
     expect(send.mock.calls[0][1]).not.toBeNull();
@@ -390,6 +421,8 @@ describe('runForkedAgent (cache path)', () => {
     expect(result.usage.outputTokens).toBe(5);
   });
 
+  // 【補足】disableModelFallbacks を指定すると、sendMessageStream の追加オプションとして渡され、
+  // 別モデルへの自動切り替えが行われないことを確認する。
   it('disables model fallbacks without changing the requested route', async () => {
     saveCacheSafeParams({}, [], 'test-model');
     const send = mockForkStream([modelChunk([{ text: 'review' }])]);
@@ -409,6 +442,8 @@ describe('runForkedAgent (cache path)', () => {
     expect(result.model).toBe('test-model');
   });
 
+  // 【補足】onText には回答テキストだけが通知され、思考（thought）や関数呼び出しは通知されない。
+  // 最終結果の text は前後の空白を除いて連結される。
   it('streams only answer text while preserving the accumulated result', async () => {
     saveCacheSafeParams({}, [], 'test-model');
     mockForkStream([
@@ -426,6 +461,8 @@ describe('runForkedAgent (cache path)', () => {
     expect(result.usage).toMatchObject({ inputTokens: 10, outputTokens: 5 });
   });
 
+  // 【補足】onText が Promise を返した場合、それが解決するまで次のチャンクを処理しない（背圧 = backpressure）ことを確認する。
+  // release() を呼ぶまで 2 つ目のチャンクが通知されないことで検証している。
   it('awaits answer delivery before consuming the next chunk', async () => {
     saveCacheSafeParams({}, [], 'test-model');
     mockForkStream([
@@ -447,6 +484,8 @@ describe('runForkedAgent (cache path)', () => {
     expect(onText.mock.calls).toEqual([['first'], ['second']]);
   });
 
+  // 【補足】onText の中で中断（AbortController.abort）された場合、AbortError で失敗し、以降の onText は呼ばれない。
+  // 中断シグナル（AbortSignal）がリクエスト設定にも渡されていることを確認する。
   it('propagates cancellation during answer delivery without later callbacks', async () => {
     saveCacheSafeParams({}, [], 'test-model');
     const send = mockForkStream([
@@ -466,6 +505,8 @@ describe('runForkedAgent (cache path)', () => {
     expect(onText.mock.calls).toEqual([['first']]);
   });
 
+  // 【補足】jsonSchema 指定時（ツールを保持しない場合）は、respond_in_schema という合成ツールを 1 つだけ定義し、
+  // mode: 'ANY' でその呼び出しを強制して構造化出力を得る。プロバイダーが 2 回呼び出しても最初の結果を採用する。
   it('keeps the first structured response when the provider emits another schema call', async () => {
     saveCacheSafeParams(
       { tools: [{ functionDeclarations: [{ name: 'edit' }] }] },
@@ -563,6 +604,8 @@ describe('runForkedAgent (cache path)', () => {
     );
   }
 
+  // 【補足】'fast'（設定された高速モデル）を指定した場合、親と認証方式が異なっても、同じでもモデルが異なれば、
+  // 専用の ContentGenerator ビューを作ってそのモデルで問い合わせることを確認する（共通処理は expectFastModelRoute）。
   it('routes a cross-auth fast model through a runtime content-generator view', () =>
     expectFastModelRoute('claude-main', AuthType.USE_ANTHROPIC, []));
 
@@ -601,6 +644,8 @@ describe('runForkedAgent (cache path)', () => {
     expect(createRuntimeContentGeneratorView).not.toHaveBeenCalled();
   });
 
+  // 【補足】preserveTools: true ではリクエストごとの tools を上書きしない（undefined のまま）ので、
+  // LlmChat が保持する親のツール定義がそのまま送られ、キャッシュの先頭部分が一致する。
   it('does not strip tools when preserveTools is true', async () => {
     saveCacheSafeParams(
       {
@@ -619,6 +664,8 @@ describe('runForkedAgent (cache path)', () => {
     expect(sentConfig(send).tools).toBeUndefined();
   });
 
+  // 【補足】disableFunctionCalls 指定時、関数呼び出しモード NONE に対応していないプロバイダー（ここでは Anthropic）では
+  // ツールを除去（tools: []）する。対応するプロバイダー（Gemini）ではツールを残して mode: 'NONE' を使う（次のテスト）。
   it('strips tools when the provider cannot disable function calls', async () => {
     saveCacheSafeParams(
       {
@@ -687,6 +734,7 @@ describe('runForkedAgent (cache path)', () => {
   });
 
   it.each([undefined, 'container'] as const)(
+    // 【補足】ツールを保持した場合にモデルが関数呼び出しを返しても、実行はせず、テキスト部分だけを結果にする。
     'filters out functionCall parts with preserveTools and operator backend %s',
     async (backend) => {
       saveCacheSafeParams(
@@ -729,6 +777,8 @@ describe('runForkedAgent (cache path)', () => {
     expect(result.text).toBeNull();
   });
 
+  // 【補足】preserveTools と jsonSchema を併用する場合は、合成ツールを使わず responseMimeType / responseJsonSchema
+  // （JSON モード）で構造化出力を求め、親のツール定義（キャッシュの先頭部分）を崩さない。
   it('preserves the parent tool prefix for structured suggestions', async () => {
     saveCacheSafeParams(
       {
@@ -785,6 +835,8 @@ describe('runForkedAgent (cache path)', () => {
     });
   });
 
+  // 【補足】最初からやり直すリトライ（restart）の場合、それ以前の試行のテキスト（'partial'）は結果から捨てる。
+  // onText には届いた順にすべて通知され、onRetry に restart: true が渡される。
   it('drops text from an attempt that a restarting retry replaced', async () => {
     saveCacheSafeParams({}, [userText('hello')], 'test-model');
     vi.mocked(LlmChat).mockImplementation(
@@ -831,6 +883,7 @@ describe('runForkedAgent (cache path)', () => {
     );
   });
 
+  // 【補足】続きから再開するリトライ（isContinuation）の場合は、前の試行のテキストも結果に残す。
   it('keeps text across a continuation retry', async () => {
     saveCacheSafeParams({}, [userText('hello')], 'test-model');
     vi.mocked(LlmChat).mockImplementation(
@@ -862,6 +915,7 @@ describe('runForkedAgent (cache path)', () => {
     });
   });
 
+  // 【補足】テキストを返さず関数呼び出しだけを返した場合、呼ぼうとしたツール名を toolCallName で呼び出し元に伝える。
   it('reports the tool a preserved-tools fork tried to call', async () => {
     saveCacheSafeParams(
       { tools: parentTools('shell') },
@@ -876,6 +930,8 @@ describe('runForkedAgent (cache path)', () => {
     expect(result.toolCallName).toBe('shell');
   });
 
+  // 【補足】通常、分岐に渡す履歴は直近 40 件に切り詰められる（createForkedChat 内の maxHistoryEntries）。
+  // fullHistory: true の場合は 50 件すべてが渡されることを確認する。
   it('keeps the whole parent history when fullHistory is set', async () => {
     const history = Array.from({ length: 50 }, (_, index) =>
       index % 2 === 0 ? userText(`q${index}`) : modelText(`a${index}`),

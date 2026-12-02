@@ -488,7 +488,7 @@ export async function countFileLines(filePath: string): Promise<number> {
 }
 
 // 【補足】テキストファイルを行範囲指定で読む。
-// - line（開始行、0 始まり）/ 有限の limit / maxOutputBytes のいずれかが指定されていれば、
+// - line（開始行、0 始まり）が 1 以上、limit が有限、maxOutputBytes が指定済み、のいずれかに当てはまれば、
 //   read-text-range.ts の readTextRange() に任せる（大きなファイルでも必要範囲だけ読むストリーム処理）。
 // - いずれも無い（全体読み込み）場合は、ファイル全体をデコードしてから行を切り出す。
 // 戻り値の originalLineCount は元ファイルの総行数、lineEnding は改行コード（LF/CRLF）の検出結果。
@@ -687,7 +687,7 @@ export function isWithinRoot(
  * BOM を考慮するようになった: Unicode BOM が検出されればテキストとして扱う。
  * BOM の無いファイルには、従来どおり NUL バイトと非印字文字の割合によるチェックを行う。
  * 【補足】source（既に開いたファイルディスクリプタ）があればそれから読み、無ければパスを開いて先頭 4KB を読む。
- * 読み込みエラー時は false（テキスト扱い）を返す。
+ * パスから読む場合、読み込みエラー時は false（テキスト扱い）を返す（source 経由の読み込みエラーはそのまま送出される）。
  */
 export async function isBinaryFile(
   filePath: string,
@@ -1156,6 +1156,7 @@ async function classifyImageContent(
 }
 
 // 【補足】画像拡張子のファイル先頭バイトから最終種別を決める。
+// - 0 バイト（空）なら拡張子どおり 'image'。
 // - マジックバイトが一致: 判定された拡張子が MIME の拡張子と同じか、正規画像（jpg/png/webp）なら 'image'、
 //   それ以外（例: .png なのに中身は GIF）なら 'binary'。
 // - マジックバイトが不一致: 3 バイト未満、または BOM もテキストらしさも無ければ 'binary'、テキストらしければ 'text'
@@ -3047,7 +3048,8 @@ export function getRangeReadByteLimit(config: Config): number {
   // Leave enough byte headroom for UTF-8 text so the character budget remains
   // the primary truncation control for normal source/log content.
   // UTF-8 テキスト用に十分なバイト数の余裕を残し、通常のソース/ログの内容では文字数予算が
-  // 主な切り詰めの制御であり続けるようにする（UTF-8 は 1 文字最大 4 バイトのため × 4）。
+  // 主な切り詰めの制御であり続けるようにする。
+  // 【補足】× 4 は UTF-8 で 1 文字が最大 4 バイトになりうることに対応した係数と思われる【推測】。
   return Math.max(DEFAULT_RANGE_READ_BYTES, Math.floor(charLimit) * 4);
 }
 

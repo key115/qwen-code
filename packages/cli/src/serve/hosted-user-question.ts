@@ -10,10 +10,24 @@ import type { ManagedSession } from '@qwen-code/qwen-code-core/managed-runtime/m
 import type { ManagedSessionAction } from '@qwen-code/qwen-code-core/managed-runtime/managed-session-authority.js';
 import type { HostedActionOptions } from './hosted-tool-approval.js';
 
+// 【補足】このファイルの役割: Hosted ハーネスの ask_user_question ツール（モデルがユーザーに
+// 質問して選択肢や自由記述で回答してもらうツール）の定義・入力検証・回答検証・回答の耐久形式を扱う。
+// 流れ:
+//   1. hosted-workspace-tool-turn.ts がツール一覧に HOSTED_USER_QUESTION_TOOL を広告し、
+//      モデルの呼び出しを hostedQuestions() で検証・正規化して「アクション（Action）」として停靠させる。
+//   2. クライアントの回答は hosted-tool-approval.ts で normalizeHostedQuestionAnswers() により検証され、
+//      hostedQuestionDecisionBytes() の正規形バイト列として保存される。
+//   3. Turn 再開時に readHostedQuestionDecision() で保存済み回答を読み、改ざん・不整合が無いか確認する
+//      （hosted-harness-session/turn.ts、hosted-approval-continuation.ts から）。
+// 入力はモデルや外部クライアント由来なので、フィールドの過不足・長さ・Unicode 妥当性を厳格に検査する。
+
+// 【補足】回答の保存形式に紐づくポリシー版数。形式を変えたら上げ、古い形式との混同を防ぐ。
 export const HOSTED_QUESTION_POLICY = 'hosted-user-question/1';
 export const HOSTED_QUESTION_INPUT_BYTES = 16 * 1024;
 export const HOSTED_QUESTION_ANSWER_BYTES = 32 * 1024;
 
+// 【補足】正規化済みの質問 1 件（保存・クライアント表示用）。id は 'q1'〜'q4'、選択肢 id は 'q1o1' 形式。
+// `required: true` のようにリテラル型 true を指定すると、その値以外は型エラーになる（Java に無い表現）。
 export interface HostedActionQuestion {
   readonly id: string;
   readonly prompt: string;
@@ -27,12 +41,15 @@ export interface HostedActionQuestion {
   }>;
 }
 
+// 【補足】質問 1 件への回答。選択肢 ID の配列と自由記述テキストのどちらか（または両方）を持つ。
 export interface HostedQuestionAnswer {
   readonly questionId: string;
   readonly optionIds?: readonly string[];
   readonly text?: string;
 }
 
+// 【補足】モデルに提示するツール宣言（Function Calling 用の JSON Schema）。
+// 質問は 1〜4 件、各質問の選択肢は 2〜4 件。description の文言はプロンプトの一部なので変更しないこと。
 export const HOSTED_USER_QUESTION_TOOL: FunctionDeclaration = {
   name: 'ask_user_question',
   description:
@@ -84,8 +101,12 @@ export const HOSTED_USER_QUESTION_TOOL: FunctionDeclaration = {
   },
 };
 
+// 【補足】質問・回答の入力が不正なときのエラー。呼び出し側は instanceof で判別し、
+// モデルへのツールエラーやクライアントへの 400 系応答に変換する。
 export class HostedQuestionInputError extends Error {}
 
+// 【補足】value が「必須キーをすべて持ち、許可されたキー以外を持たない」プレーンオブジェクトか検証する。
+// 未知のフィールドを拒否する（JSON Schema の additionalProperties: false 相当）。
 function object(
   value: unknown,
   required: readonly string[],
@@ -104,6 +125,9 @@ function object(
   return value as Record<string, unknown>;
 }
 
+// 【補足】文字列検証: 型・空白のみでないこと（nonblank 時）・最大長・単独サロゲートを含まないこと。
+// u フラグ付き正規表現では正しいサロゲートペアは 1 文字として扱われるため、
+// /[\uD800-\uDFFF]/u に一致するのはペアになっていない（壊れた）サロゲートだけになる。
 function text(value: unknown, max: number, nonblank = true): string {
   if (
     typeof value !== 'string' ||
@@ -117,6 +141,10 @@ function text(value: unknown, max: number, nonblank = true): string {
   return value;
 }
 
+// 【補足】モデルのツール引数を検証し、保存用の HostedActionQuestion[] に正規化する。
+// 入力全体は 16 KiB 以内。header と metadata.source は検証のみで保存形式には含めない。
+// ID は位置から機械的に採番する（q1, q1o1 ...）ので、モデルが ID を偽装することはできない。
+// 呼び出し元: hosted-workspace-tool-turn.ts（ツール呼び出し時）、hosted-approval-continuation.ts（照合）。
 export function hostedQuestions(input: unknown): HostedActionQuestion[] {
   const args = object(input, ['questions'], ['metadata']);
   if (Buffer.byteLength(JSON.stringify(args)) > HOSTED_QUESTION_INPUT_BYTES)
@@ -164,6 +192,10 @@ export function hostedQuestions(input: unknown): HostedActionQuestion[] {
   });
 }
 
+// 【補足】保存済みの質問（アクションのオプションから読んだ unknown 値）が正しい形か検証する。
+// 戻り値型 `asserts value is HostedActionQuestion[]` はアサーション関数で、正常に戻れば
+// 呼び出し側でその値が HostedActionQuestion[] 型として扱われる（例外なら型は絞られない）。
+// 呼び出し元: hosted-tool-approval.ts のアクションオプション検証。
 export function assertHostedQuestions(
   value: unknown,
 ): asserts value is HostedActionQuestion[] {
@@ -200,6 +232,14 @@ export function assertHostedQuestions(
   }
 }
 
+// 【補足】クライアントから届いた回答を検証し、質問順に並べた正規形にする。
+// 検証内容:
+//   1. 全質問にちょうど 1 回ずつ回答していること（未知・重複の questionId は拒否）
+//   2. optionIds は空でなく、重複が無く、その質問の選択肢だけであること
+//   3. 単一選択の質問は「選択肢 1 つ」か「テキストのみ」のどちらか 1 つ
+//   4. 複数選択の質問は選択肢かテキストの少なくとも一方があること
+//   5. 正規化後の全体が 32 KiB 以内
+// optionIds は質問側の選択肢順に並べ直すので、同じ回答なら常に同じバイト列になる（正規形）。
 export function normalizeHostedQuestionAnswers(
   questions: readonly HostedActionQuestion[],
   value: unknown,
@@ -265,6 +305,8 @@ export function normalizeHostedQuestionAnswers(
   return normalized;
 }
 
+// 【補足】回答の決定（decision）を保存する正規形バイト列を作る。v=2 は保存形式の版数。
+// 読み戻し時に同じ関数で再生成して一致を確認するため、キー順を固定した JSON にしている。
 export function hostedQuestionDecisionBytes(
   answers: readonly HostedQuestionAnswer[],
   inputRevision: number,
@@ -275,6 +317,10 @@ export function hostedQuestionDecisionBytes(
   );
 }
 
+// 【補足】決定済みアクションの回答を耐久ストアから読み、元のアクションと整合しているか確認して返す。
+// 確認内容: 版数 v=2、入力リビジョン・ポリシー版数の一致、保存バイト列が正規形と完全一致、
+// その SHA-256 がアクションに記録された decisionRef.digest と一致。どれかが違えば例外。
+// `Extract<HostedActionOptions, { v: 4 }>` はユニオン型から v が 4 の要素型だけを取り出す型演算。
 export async function readHostedQuestionDecision(
   session: ManagedSession,
   action: ManagedSessionAction,

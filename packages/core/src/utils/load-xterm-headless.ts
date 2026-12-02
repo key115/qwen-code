@@ -8,7 +8,7 @@
 // 遅延（動的 import）で読み込み、モジュールの形を検証して返すローダー。
 // 主な呼び出し元: packages/core/src/services/shellExecutionService.ts（PTY 出力を仮想端末に流して
 // 画面内容を復元する）、packages/core/src/services/web-terminal-registry.ts。
-// 起動時に毎回 xterm を読み込まないよう、必要になった時点で一度だけ読み込む設計。
+// 起動時に毎回 xterm を読み込まないよう、必要になった時点で一度だけ読み込む設計【推測】。
 
 // 【補足】`import type` は型情報だけを取り込み、コンパイル後の JS には残らない（実行時ロードを伴わない）。
 // 実体は下の loadXtermHeadless() 内の動的 import で取得する。

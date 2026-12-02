@@ -132,7 +132,7 @@ export const CONNECTION_LEVEL_ERROR_CODES: ReadonlySet<string> = new Set([
 ]);
 
 // 【補足】エラーが接続レベルの失敗（https→http フォールバックの対象）かどうか。
-// packages/core/src/tools/web-fetch.ts で使われる【推測】。
+// packages/core/src/tools/web-fetch.ts で使われる。
 export function isConnectionLevelError(error: unknown): boolean {
   return (
     error instanceof FetchError &&

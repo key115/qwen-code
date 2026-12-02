@@ -47,8 +47,8 @@ const SHELL_TOOL_NAMES = ['run_shell_command', 'ShellTool'];
  * 【補足】引数付きパターンは run_shell_command の command 引数に対してのみ評価され、
  * 「完全一致」または「パターン + 空白 で始まる」場合に一致する（`git status` は
  * `git statusx` には一致しない）。
- * 【推測】現在 core/cli のソースからの呼び出しは見当たらず、旧来の tools.allowed/excluded
- * 設定向けの互換 API と思われる。
+ * 呼び出し元: このファイル内の checkCommandPermissions()（セッション許可リストや、
+ * PermissionManager が無い場合の旧来の許可／拒否リストとの照合）。
  *
  * @param toolOrToolName The tool object or the name of the tool being invoked. （呼び出されるツールのオブジェクト、またはツール名）
  * @param invocation The invocation object for the tool. （ツールの呼び出しオブジェクト）
@@ -232,7 +232,6 @@ function findGitBashPath(): string {
  * This ensures we can execute command strings predictably and securely across platforms
  * using the `spawn(executable, [...argsPrefix, commandString], { shell: false })` pattern.
  *
- *
  * 日本語
  * 現在のプラットフォームに適したシェル設定を決定する。
  *
@@ -359,7 +358,6 @@ export function getShellDisplayName({
 /**
  * Escapes a string so that it can be safely used as a single argument
  * in a shell command, preventing command injection.
- *
  *
  * 日本語
  * 文字列をシェルコマンド内の 1 つの引数として安全に使えるようエスケープし、
@@ -946,8 +944,8 @@ export function hasByteValuedAnsiCEscape(text: string): boolean {
  * 日本語
  * 数値のコードポイントを UTF-8 に符号化する。サロゲート範囲や、bash が依然として 4 バイト形式で
  * 書き出す 0x110000–0x1FFFFF の範囲も含む。
- * 【補足】JS 標準の Buffer.from / TextEncoder はサロゲートを U+FFFD に置き換えてしまうため、
- * bash と同じバイト列を得るよう手書きしている。0x1FFFFF を超えると null を返す。
+ * 【補足】【推測】JS 標準の Buffer.from / TextEncoder は単独のサロゲートを U+FFFD に置き換えて
+ * しまうため、bash と同じバイト列を得るよう手書きしている。0x1FFFFF を超えると null を返す。
  */
 function encodeUtf8CodePoint(code: number): number[] | null {
   if (code <= 0x7f) return [code];
@@ -1410,8 +1408,8 @@ export function stripShellWrapper(command: string): string {
  * その「次の」語が bash の実行しうるスクリプトになる。その語の引用符除去後のテキストを返す。
  * ペイロードが読み取れる場合、次の語が無い場合、ラッパーが cmd 系の場合（R7-9）は null。
  * stripShellWrapper の基本の読み方は変えない。
- * 【補足】呼び出し元: detectSelfKillCommand()。両方の読み方を検査することで、展開による
- * 自プロセス kill の隠蔽を防ぐ。
+ * 【補足】呼び出し元: detectSelfKillCommand() と normalizeMonitorCommand()。両方の読み方を
+ * 検査することで、展開による自プロセス kill や危険なスクリプトの隠蔽を防ぐ。
  */
 function unresolvedWrapperAlternatePayload(command: string): string | null {
   const trimmed = trimBashEdgeSeparators(command);
@@ -2859,8 +2857,8 @@ function stripShellComments(command: string): string {
  *   3. バックスラッシュエスケープを処理（`$\<改行>(` のような行継続による `$(` 合成も検出）。
  *   4. 引用符／バッククォートの状態を更新し、`<<` を見つけたらヒアドキュメントとして登録する。
  *   5. 単一引用符の外で `$(`、`${var@P}`、`<(`、`>(`、バッククォートがあれば true。
- * 呼び出し元: permissions/permission-manager.ts、utils/shellReadOnlyChecker.ts、
- * および下の hasShellSubstitution()。
+ * 呼び出し元: utils/shellReadOnlyChecker.ts、およびこのファイル内の hasShellSubstitution()、
+ * buildShellExecWarnings()、checkCommandPermissions()。
  *
  * @param command The shell command string to check （検査するシェルコマンド文字列）
  * @returns true if command substitution would be executed by bash （bash がコマンド置換を実行することになる場合 true）
@@ -3446,7 +3444,6 @@ export function buildOutsideWorkspaceWarning(directory: string): string {
  *     direct tool invocations by the model. Commands with a 'deny' decision
  *     are hard-blocked; 'ask' requires confirmation; all others are allowed.
  *
- *
  * 日本語
  * シェルコマンドを、セキュリティポリシーと権限ルールに照らして検査する。
  *
@@ -3722,7 +3719,6 @@ export async function checkCommandPermissions(
  * directly without invoking a shell, making it safer than `exec`.
  * It's suitable for short-running commands with limited output.
  *
- *
  * 日本語
  * シェルを使わずに、指定した引数でコマンドを実行する。
  *
@@ -3878,7 +3874,7 @@ export async function isCommandAllowed(
 }
 
 // 【補足】正規表現ベースの読み取り専用判定（shellReadOnlyChecker.ts）で、コマンドの実行に
-// 権限確認が必要かを返す。AST ベースの判定（shellAstParser.ts）より前の旧来の API。
+// 権限確認が必要かを返す。【推測】AST ベースの判定（shellAstParser.ts）より前の旧来の API。
 export function isCommandNeedsPermission(command: string): {
   requiresPermission: boolean;
   reason?: string;
@@ -3902,7 +3898,6 @@ export function isCommandNeedsPermission(command: string): {
  *
  * Note: This does NOT remove outer quotes - it validates the raw input.
  * Use escapeShellArg() for safe shell argument escaping.
- *
  *
  * 日本語
  * ユーザー引数に、危険になりうるシェル文字が含まれていないか調べる。

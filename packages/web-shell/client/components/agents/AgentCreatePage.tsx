@@ -51,6 +51,22 @@ import {
   type AgentProgramView,
 } from '../workspace-agents/agents-view-logic';
 
+// 【補足】このファイルの役割: エージェントの作成・編集フォーム画面。2 つのモードを持つ:
+//   1. サブエージェント定義モード（既定）: .qwen/agents（workspace）または ~/.qwen/agents（global）に保存される
+//      サブエージェント定義を作成/編集する。説明・システムプロンプト・ツール許可/禁止・MCP サーバー・フック・
+//      承認モード・最大ターン数・色を設定し、useAgents() の createAgent / updateAgent でデーモンに保存する。
+//   2. ワークスペースエージェントモード（onSaveWorkspaceAgent が渡された場合）: エージェント協調機能で
+//      チャットに参加する常駐エージェントを作成する。実行場所（このコンピューター / 外部ランタイム）と
+//      実行プログラム（Qwen Code / Claude Code / Codex）を選び、保存は呼び出し元のコールバックに委ねる。
+// また「モデルで生成」ダイアログで、LLM にストリーミングで説明文・システムプロンプトを生成させられる。
+// 主な呼び出し元: agents/AgentsManagerPage.tsx（作成・編集、モード 1）、
+// workspace-agents/agents-route.tsx（ワークスペースエージェント作成、モード 2）。
+
+// 【補足】props の説明（主なもの）:
+//   - initialScope: 新規作成時の保存先（'workspace' = プロジェクト、'global' = ユーザー）
+//   - agent: 渡されると編集モード（名前と保存先は変更不可）
+//   - onCancel / onCreated: キャンセル時・保存成功時のコールバック（onCreated には保存したエージェント名）
+//   - executionHosts: ワークスペースエージェントを実行できる外部ランタイム（ホスト）の一覧
 interface AgentCreatePageProps {
   workspaceCwd?: string;
   initialScope?: 'workspace' | 'global';
@@ -62,17 +78,23 @@ interface AgentCreatePageProps {
     label: string;
     status: 'online' | 'offline';
     provider?: string;
-    /** Program ids the runtime reported it can run. */
+    /** Program ids the runtime reported it can run. （そのランタイムが実行可能と報告したプログラム ID。） */
     programs?: readonly string[];
     workspaceCwd?: string;
   }[];
-  /** Preselects the runtime, e.g. right after it joined. */
+  /** Preselects the runtime, e.g. right after it joined. （ランタイムを事前選択する。例: ランタイムが参加した直後。） */
   initialHostId?: string;
   /**
    * Program ids this computer's daemon reported it can run. Absent (an older
    * daemon) means Qwen Code only.
+   *
+   * 日本語
+   * このコンピューターのデーモンが実行可能と報告したプログラム ID。
+   * 未指定（古いデーモン）の場合は Qwen Code のみを意味する。
    */
   localPrograms?: readonly string[];
+  // 【補足】これが渡されるとワークスペースエージェントモードになる。execution は判別共用体（discriminated union）で、
+  // mode が 'local' なら provider のみ、'managed-host' なら hostIds も持つ。mode の値で型が絞り込まれる。
   onSaveWorkspaceAgent?: (input: {
     name: string;
     description?: string;
@@ -90,9 +112,12 @@ interface AgentCreatePageProps {
   }) => Promise<void>;
 }
 
+// 【補足】i18n の翻訳関数 t の型、および LLM 生成対象のフィールド（説明文 / システムプロンプト）。
 type Translate = ReturnType<typeof useI18n>['t'];
 type GenerationField = 'description' | 'systemPrompt';
 
+// 【補足】テキストエリアに入力された JSON（フック設定）をパースする。空なら undefined、
+// オブジェクト以外（配列・数値など）なら例外を投げる。JSON 構文エラーは JSON.parse が例外を投げ、handleSave の catch で表示される。
 function parseRecord(
   value: string,
   label: string,
@@ -103,15 +128,21 @@ function parseRecord(
   return parsed;
 }
 
+// 【補足】型ガード（戻り値型 `value is ...`）。true を返した分岐では value が Record 型として扱われる。
+// null と配列も typeof が 'object' になるため明示的に除外している。
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+// 【補足】フォームに表示するエラーメッセージを作る。SDK のエラーは "POST /workspace/agents: ..." のように
+// HTTP メソッドとパスが先頭に付くため、正規表現でその接頭辞を取り除く。
 function formErrorMessage(error: unknown): string {
   const message = error instanceof Error ? error.message : String(error);
   return message.replace(/^[A-Z]+ \/\S+:\s*/, '');
 }
 
+// 【補足】Set を直接変更せずコピーしてから追加/削除する（React の状態は不変（immutable）に扱う必要があり、
+// 同じ参照のままだと再レンダーされないため）。
 function toggleSelection(
   current: Set<string>,
   name: string,
@@ -123,6 +154,11 @@ function toggleSelection(
   return next;
 }
 
+// 【補足】定数:
+//   - approvalModes: 選択可能な承認モード（'inherit' = 親セッションの設定を継承 + デーモン共通のモード）
+//   - NO_ROLE: Select は空文字の値を扱えないため「ロールなし」を表す番兵値【推測】
+//   - MCP_DISCOVERY_POLL_MS / MAX_ATTEMPTS: MCP サーバーのツール探索完了を待つポーリング間隔（1.5 秒）と
+//     最大回数（40 回 = 約 60 秒）
 const approvalModes = ['inherit', ...DAEMON_APPROVAL_MODES];
 const NO_ROLE = '__none__';
 const MCP_DISCOVERY_POLL_MS = 1_500;
@@ -140,6 +176,7 @@ export function AgentCreatePage({
   onSaveWorkspaceAgent,
 }: AgentCreatePageProps) {
   const { t } = useI18n();
+  // 【補足】コールバックの有無でモードを判定する（上記ファイル冒頭の補足を参照）。
   const workspaceAgentMode = onSaveWorkspaceAgent !== undefined;
   const {
     createAgent,
@@ -148,8 +185,13 @@ export function AgentCreatePage({
     agents: roles,
   } = useAgents({
     // The role list is only offered when creating a workspace Agent.
+    // ロール（既存のサブエージェント定義）一覧は、ワークスペースエージェントの作成時にのみ提示される。
     autoLoad: workspaceAgentMode,
   });
+  // 【補足】ツール・MCP は下の useEffect（initializeCatalogs）で順序立てて読み込むため autoLoad: false。
+  // 設定（settings）はサブエージェント定義モードでのみ必要（MCP サーバー設定の参照に使う）。
+  // 以下で各リソースの関数をローカル変数に取り出しているのは、useEffect の依存配列に安定した関数参照を
+  // 並べるため【推測】（オブジェクト全体を依存にすると毎回再実行される恐れがある）。
   const toolsResource = useTools({ autoLoad: false });
   const mcpResource = useMcp({ autoLoad: false });
   const settingsResource = useSettings({
@@ -161,6 +203,8 @@ export function AgentCreatePage({
   const reloadMcp = mcpResource.reload;
   const preheatAcp = toolsResource.preheat;
   const reloadTools = toolsResource.reload;
+  // 【補足】フォームの状態。編集モードでは既存エージェント（agent）の値で初期化する。
+  // ツール選択の初期値: tools に '*'（全ツール許可）が含まれる場合は「個別選択なし」として空集合にする。
   const existingScope = agent?.level === 'user' ? 'global' : 'workspace';
   const [scope, setScope] = useState<'workspace' | 'global'>(
     agent ? existingScope : initialScope,
@@ -178,14 +222,22 @@ export function AgentCreatePage({
   const [approvalMode, setApprovalMode] = useState(
     agent?.approvalMode ?? 'inherit',
   );
+  // 【補足】'bubble' は通常の選択肢に含めないが、既存エージェントが 'bubble' の場合だけ表示用に追加する
+  // （下の SelectItem では disabled にして新たに選べないようにしている）。
   const selectableApprovalModes =
     approvalMode === 'bubble' ? [...approvalModes, 'bubble'] : approvalModes;
   const [maxTurns, setMaxTurns] = useState(agent?.maxTurns?.toString() ?? '');
   const [maxConcurrentRuns, setMaxConcurrentRuns] = useState('1');
   // What this computer can run; Qwen Code when the daemon reported nothing.
+  // このコンピューターで実行できるもの。デーモンが何も報告しなかった場合は Qwen Code。
   const localRuntimePrograms = runtimePrograms({ programs: localPrograms });
   // Undefined when the chosen runtime offers no program at all: nothing is
   // selected and Save stays disabled, rather than asserting Qwen Code.
+  //
+  // 日本語
+  // 選択したランタイムがプログラムを 1 つも提供しない場合は undefined。Qwen Code を勝手に仮定するのではなく、
+  // 何も選択されていない状態にして「保存」を無効のままにする。
+  // 【補足】初期値は initialHostId のホストが提供する先頭のプログラム（ホスト指定が無ければローカルの先頭）。
   const [executionProvider, setExecutionProvider] = useState<
     AgentProgramView | undefined
   >(() => {
@@ -208,6 +260,7 @@ export function AgentCreatePage({
   const [hooks, setHooks] = useState(
     agent?.hooks ? JSON.stringify(agent.hooks, null, 2) : '',
   );
+  // 【補足】LLM 生成ダイアログ関連の状態と、ツールカタログ（組み込み/MCP ツール一覧）の読み込み状態。
   const [generationOpen, setGenerationOpen] = useState(false);
   const [generationPrompt, setGenerationPrompt] = useState('');
   const [generatedDescription, setGeneratedDescription] = useState('');
@@ -225,6 +278,11 @@ export function AgentCreatePage({
   );
   const [error, setError] = useState<string | null>(null);
   const [generationError, setGenerationError] = useState<string | null>(null);
+  // 【補足】useRef は再レンダーを起こさずに値を保持する入れ物（.current で読み書き）。
+  //   - generationRunRef: フィールドごとの「生成実行 ID」。キャンセルや再実行のたびに増やし、
+  //     古い（もう不要な）ストリームの結果を画面に反映しないための世代番号として使う。
+  //   - abortRef: 実行中の生成リクエストを中断する AbortController（フィールドごと）。
+  //     Partial<Record<...>> は全キーが省略可能な型（実行中のフィールドだけ値を持つ）。
   const generationRunRef = useRef<Record<GenerationField, number>>({
     description: 0,
     systemPrompt: 0,
@@ -237,6 +295,15 @@ export function AgentCreatePage({
     () => selectBuiltInTools(toolsResource.tools, mcpTools),
     [mcpTools, toolsResource.tools],
   );
+  // 【補足】MCP サーバー関連の派生値:
+  //   - mcpServers: デーモンが報告する MCP サーバーの状態一覧
+  //   - effectiveMcpServers: 設定の mcpServers。global 保存なら user 設定のみ、workspace 保存なら
+  //     有効値（effective = user + プロジェクト設定をマージした値）を使う。global なエージェントが
+  //     プロジェクト固有の MCP サーバーを参照しないようにするため【推測】。
+  //   - selectableMcpServers: 設定に存在する、既存エージェントが既に持っている、または workspace 保存で
+  //     状態にサーバー設定がある、のいずれかを満たすサーバーだけを選択肢にする
+  //   - activeMcpServerKey: サーバー名を NUL 文字で連結した文字列。配列は毎回新しい参照になるため、
+  //     内容が変わったときだけ useEffect を再実行させるキーとして使う。
   const mcpServers = useMemo(
     () => mcpResource.status?.servers ?? [],
     [mcpResource.status?.servers],
@@ -264,13 +331,18 @@ export function AgentCreatePage({
   const activeMcpServerKey = activeMcpServerNames.join('\0');
 
   // A workspace Agent needs only a name: a role or the defaults cover the rest.
+  // ワークスペースエージェントに必要なのは名前だけ。残りはロールか既定値でまかなわれる。
+  // 【補足】サブエージェント定義モードでは名前・説明・システムプロンプトの 3 つが必須。
   const canSave = Boolean(
     name.trim() &&
       (workspaceAgentMode || (description.trim() && systemPrompt.trim())) &&
       // A runtime that offers no program cannot run the agent.
+      // プログラムを 1 つも提供しないランタイムではエージェントを実行できない。
       (!workspaceAgentMode || executionProvider !== undefined),
   );
 
+  // 【補足】アンマウント時（空の依存配列 [] の useEffect のクリーンアップ）に、実行中の LLM 生成をすべて中断する。
+  // `() => () => {...}` は「クリーンアップ関数を返す関数」。
   useEffect(
     () => () => {
       for (const controller of Object.values(abortRef.current)) {
@@ -280,6 +352,14 @@ export function AgentCreatePage({
     [],
   );
 
+  // 【補足】ツールカタログの初期化（サブエージェント定義モードのみ）。手順:
+  //   1. preheatAcp(5 秒): デーモンの ACP（Agent Client Protocol）子プロセスを事前起動する。ツール一覧は
+  //      実際のエージェントランタイムから取得するため、起動していないと取得できない【推測】。
+  //   2. reloadTools(): 組み込みツール一覧を取得。エラーがあれば例外にして表示する。
+  //   3. initializeMcp(): MCP の初期化を要求。受理されなかった（既に初期化済み等）場合は設定を再読込する。
+  //   4. 1.5 秒間隔で最大 40 回 reloadMcp() をポーリングし、MCP サーバーのツール探索（discovery）が
+  //      完了するか、「初期化済みでサーバーが 0 件」になるまで待つ。終わらなければタイムアウトエラー。
+  // active フラグで、アンマウント後に状態を更新しないようにしている（各 await の後で確認）。
   useEffect(() => {
     if (workspaceAgentMode) {
       setCatalogLoading(false);
@@ -362,6 +442,9 @@ export function AgentCreatePage({
     workspaceAgentMode,
   ]);
 
+  // 【補足】カタログ初期化完了後、選択可能な接続済み MCP サーバーごとのツール一覧を並列取得する。
+  // Promise.all で全サーバー分を同時に読み込み、有効（isValid）なツールだけを mcpTools（サーバー名 → ツール一覧）に格納する。
+  // サーバーごとのエラーは集めて改行区切りで表示する（1 つ失敗しても他のサーバーのツールは表示される）。
   useEffect(() => {
     if (workspaceAgentMode) return;
     if (catalogLoading) return;
@@ -417,6 +500,8 @@ export function AgentCreatePage({
     workspaceAgentMode,
   ]);
 
+  // 【補足】生成ダイアログの開閉。閉じるときは両フィールドの生成を中断し、世代番号を進めて
+  // 遅れて届くストリームの結果を無視させる。
   function setGenerationDialogOpen(open: boolean): void {
     if (!open) {
       for (const field of ['description', 'systemPrompt'] as const) {
@@ -429,6 +514,7 @@ export function AgentCreatePage({
     setGenerationOpen(open);
   }
 
+  // 【補足】ダイアログを開くとき、現在のフォームの値を生成結果欄の初期値としてコピーする。
   function openGenerationDialog(): void {
     setGeneratedDescription(description);
     setGeneratedSystemPrompt(systemPrompt);
@@ -436,6 +522,7 @@ export function AgentCreatePage({
     setGenerationOpen(true);
   }
 
+  // 【補足】特定フィールドの生成だけを中断する（世代番号を進め、AbortController で HTTP ストリームも止める）。
   function cancelGeneration(field: GenerationField): void {
     generationRunRef.current[field] += 1;
     abortRef.current[field]?.abort();
@@ -447,6 +534,17 @@ export function AgentCreatePage({
     });
   }
 
+  // 【補足】LLM による説明文 / システムプロンプトの生成。処理の流れ:
+  //   1. 要件テキストが空、または同じフィールドが生成中なら何もしない。
+  //   2. 世代番号 runId を発行し、AbortController を登録して「生成中」状態にする。
+  //   3. ユーザーの要件の後ろに、出力形式を指示する英語の接尾辞（suffix）を付けたプロンプトを作る
+  //      （説明文なら「1 文の説明のみ」、プロンプトなら「システムプロンプト本文のみ」を返すよう指示）。
+  //   4. generateContent() は非同期ジェネレーター（AsyncGenerator）で、デーモンからのストリーミング応答を
+  //      `for await` で 1 イベントずつ受け取る。'delta' は追記して逐次表示、'error' は例外にする。
+  //      ループ中に世代番号が変わった（キャンセル・再実行された）ら即座に抜ける。
+  //   5. 完了したら前後の空白を除いた結果を確定する。中断やキャンセルによる例外はエラー表示しない。
+  //   6. finally: 自分が最新の実行である場合のみ「生成中」状態と AbortController を片付ける。
+  // 呼び出し先: client/daemon/workspace/actions.ts の generateContent → SDK の generateWorkspaceContent。
   async function handleGenerate(field: GenerationField) {
     const request = generationPrompt.trim();
     if (!request || abortRef.current[field]) return;
@@ -506,12 +604,17 @@ export function AgentCreatePage({
     }
   }
 
+  // 【補足】生成結果をフォームの説明・システムプロンプトに反映してダイアログを閉じる。
+  // 名前が use で始まるが React フックではない（通常のイベントハンドラー）点に注意。
   function useGeneratedDraft(): void {
     setDescription(generatedDescription.trim());
     setSystemPrompt(generatedSystemPrompt.trim());
     setGenerationDialogOpen(false);
   }
 
+  // 【補足】エージェント定義に埋め込む MCP サーバー設定を決める。優先順位:
+  //   1. 既存エージェントが持っている設定 → 2. 設定ファイルの値（effectiveMcpServers）→
+  //   3. workspace 保存の場合のみ、デーモンの状態に含まれる設定。どれも無ければ undefined（保存対象外）。
   function mcpServerConfig(
     serverName: string,
   ): Record<string, unknown> | undefined {
@@ -526,6 +629,17 @@ export function AgentCreatePage({
     return isRecord(statusConfig) ? statusConfig : undefined;
   }
 
+  // 【補足】保存処理。
+  // ■ ワークスペースエージェントモード: 同時実行数（1〜8 の整数）を検証し、値のある項目だけを
+  //   スプレッド構文 `...(cond ? {...} : {})` で入力オブジェクトに含めて onSaveWorkspaceAgent を呼ぶ。
+  //   実行場所: 外部ホストが選択されていれば 'managed-host'、このコンピューターで Qwen Code 以外
+  //   （Claude Code / Codex）なら 'local'、ローカルの Qwen Code なら execution 自体を省略する。
+  //   `'managed-host' as const` はリテラル型として扱わせるための指定（string に広がるのを防ぐ）。
+  // ■ サブエージェント定義モード: 最大ターン数（正の安全な整数）とフック JSON を検証し、選択された
+  //   MCP サーバーの設定を集める。編集時は空でも空配列/空オブジェクト/null を送って既存値を「消去」し、
+  //   新規作成時は空なら undefined にして項目自体を省略する（作成と更新で「未指定」の意味が異なるため）。
+  //   'inherit' の承認モード・色は「設定しない」を意味するので null / undefined に変換する。
+  // エラーは formErrorMessage で整形してフォーム上部に表示する。
   async function handleSave() {
     if (!canSave) {
       setError(t('agent.create.required'));
@@ -562,6 +676,7 @@ export function AgentCreatePage({
             : executionProvider && executionProvider !== 'qwen'
               ? {
                   // Claude Code or Codex on this computer.
+                  // このコンピューター上の Claude Code または Codex。
                   execution: {
                     mode: 'local' as const,
                     provider: executionProvider,
@@ -635,6 +750,16 @@ export function AgentCreatePage({
     }
   }
 
+  // 【補足】画面構成:
+  //   - 見出しと「モデルで生成」ボタン、エラー通知
+  //   - タブ（overview / prompt / tools / mcp / hooks）。ワークスペースエージェントモードではタブ一覧を出さず overview のみ表示。
+  //     overview: 保存先・名前（編集時は変更不可）・ロール・指示・説明・モデル、さらにモードに応じて
+  //       同時実行数・実行場所・実行プログラム（即時実行関数 `(() => {...})()` で計算してから描画）、
+  //       または承認モード・最大ターン数・色
+  //     tools: 許可ツール / 禁止ツールをそれぞれ ToolPicker で選択
+  //     mcp: McpServerPicker で MCP サーバーを選択、hooks: フック設定を JSON で入力
+  //   - キャンセル / 保存ボタン、LLM 生成ダイアログ
+  // 外部ホストを選択するとロールとモデルはリセット・無効化される（ホスト側のペルソナを使うため【推測】）。
   return (
     <div className="flex w-full max-w-5xl flex-col gap-6">
       <div className="flex items-start justify-between gap-4">
@@ -856,6 +981,9 @@ export function AgentCreatePage({
                             // The first program this runtime runs; a runtime
                             // that offers only Claude Code or Codex has no
                             // Qwen Code to fall back to.
+                            // このランタイムが実行する先頭のプログラム。
+                            // Claude Code か Codex しか提供しないランタイムには
+                            // フォールバック先の Qwen Code がない。
                             setExecutionProvider(runtimePrograms(host)[0]);
                             setRole('');
                             setModel('');
@@ -886,11 +1014,15 @@ export function AgentCreatePage({
                 {(() => {
                   // Only what the chosen runtime reported it can run is
                   // selectable; the rest say why not.
+                  // 選択したランタイムが実行可能と報告したものだけを選択でき、
+                  // それ以外には選べない理由を表示する。
                   const host = executionHosts.find((entry) =>
                     executionHostIds.has(entry.id),
                   );
                   // This computer offers what its daemon's probe found; an
                   // older daemon that reports nothing runs Qwen Code only.
+                  // このコンピューターはデーモンの調査で見つかったものを提供する。
+                  // 何も報告しない古いデーモンは Qwen Code のみを実行する。
                   const offered = host
                     ? runtimePrograms(host)
                     : localRuntimePrograms;
@@ -1227,6 +1359,8 @@ export function AgentCreatePage({
   );
 }
 
+// 【補足】生成ダイアログ内の各フィールドのラベル行。生成中はスピナーと「キャンセル」ボタン、
+// それ以外は「生成」ボタンを表示する。
 function GenerationFieldLabel({
   htmlFor,
   label,
@@ -1280,6 +1414,12 @@ function GenerationFieldLabel({
   );
 }
 
+// 【補足】ツール選択 UI（許可ツール・禁止ツールの両方で再利用）。
+//   - 種類（組み込み / MCP）を選び、MCP の場合はさらにサーバーを選ぶと、そのツール一覧がチェックボックスで表示される。
+//   - 接続済みでなく、取得済みツールも無い MCP サーバーは選択不可。
+//   - 下部に選択済みツールをチップ表示し、× で解除できる。selectedLabels はツール名 → 表示名
+//     （組み込みは displayName、MCP は「サーバー名 / サーバー上のツール名」）の対応表。
+// 選択状態は親が持ち（selection / onSelectionChange）、このコンポーネントは表示用の種類・サーバーだけを内部状態に持つ。
 function ToolPicker({
   idPrefix,
   selection,
@@ -1390,6 +1530,8 @@ function ToolPicker({
           <TooltipProvider delayDuration={300}>
             <div className="divide-y">
               {availableTools.map((tool) => {
+                // 【補足】availableTools は組み込みと MCP のツール型のユニオンなので、`as` で型アサーションして
+                // それぞれの表示名プロパティを読む。
                 const displayName =
                   kind === 'builtin'
                     ? (tool as { displayName?: string }).displayName ||
@@ -1476,6 +1618,7 @@ function ToolPicker({
   );
 }
 
+// 【補足】エージェントに持たせる MCP サーバーをチェックボックスで選択する UI。接続状態をバッジで表示する。
 function McpServerPicker({
   selection,
   onSelectionChange,
@@ -1535,6 +1678,8 @@ function McpServerPicker({
   );
 }
 
+// 【補足】承認モードの表示名と説明文。'inherit' / 'bubble' はサブエージェント固有なので agent.approval.* の訳、
+// それ以外はセッションの承認モード共通の訳（mode.*）を使う。
 function approvalModeLabel(value: string, t: Translate): string {
   if (value === 'inherit' || value === 'bubble') {
     return t(`agent.approval.${value}`);
@@ -1549,6 +1694,7 @@ function approvalModeDescription(value: string, t: Translate): string {
   return t(`mode.desc.${value}`);
 }
 
+// 【補足】スピナー付きの読み込み中表示と、エラーメッセージ表示の小さな部品。
 function LoadingRow({ label }: { label: string }) {
   return (
     <div className="flex items-center gap-2 text-sm text-muted-foreground">

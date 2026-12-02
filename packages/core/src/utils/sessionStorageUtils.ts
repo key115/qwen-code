@@ -49,7 +49,9 @@ export const LITE_READ_BUF_SIZE = 64 * 1024;
 
 // 【補足】ファイルが previousSize より大きくなっていれば（別プロセス/別処理が追記した場合）、
 // 最新の末尾 64KB を読み直して { text, size } を返す。大きくなっていなければ undefined。
-// stat と read の間に書き込みが割り込む競合に対して、1 回だけの上限付き再読み込みを行うための部品。
+// 用途: readLastMatchingLineFieldSync() の最初の末尾読み取り（previousSize=0 で呼ぶ）と、同関数および
+// readLastJsonStringField(s)Sync() で、stat と read の間に書き込みが割り込む競合に備えた 1 回だけの
+// 上限付き再読み込み。
 // fd はファイルディスクリプター（OS が開いたファイルに割り当てる整数）。
 function readLatestTailIfGrown(
   fd: number,
@@ -1168,8 +1170,8 @@ function isManagedHeaderRecord(record: unknown): boolean {
  * パースできる場合、先頭部分にある最初の Managed ヘッダーレコード。行は所有者の読み取り処理と同じ方法で
  * パースする —— `\u` で綴られたマーカーは数えるが、パースできない行や連結された行の中の生のマーカー文字列は
  * 数えない。
- * 【補足】JSON では `"s"` を `"s"` のようにも書けるため、`\u` を含む行はマーカーが見えなくても
- * パースして確認する。
+ * 【補足】JSON では文字 `s` を `\u0073` のように Unicode エスケープでも書けるため、`\u` を含む行は
+ * マーカー文字列が見つからなくてもパースして確認する。
  */
 function findManagedHeaderRecord(
   head: string,

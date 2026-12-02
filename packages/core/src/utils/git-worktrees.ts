@@ -714,7 +714,7 @@ function pathHoldsRepository(at: string): NestedRepositoryAnswer {
  * 走査は登録ごとに 1 回の読み取りを要するが、この答えはリポジトリが告知なしに削除されるかどうかを
  * 決めるので、答えるのはバックポインタである。
  * 【補足】呼び出し元: packages/cli/src/serve/routes/workspace-git-worktrees.ts の削除前チェック。
- * doubt（読めないポインタで modules を持つエントリがあった）場合は、gitfile が読めたエントリを指して
+ * doubt（ポインタが読めないエントリで modules が存在する、または判別できなかった）場合は、gitfile が読めたエントリを指して
  * いれば答えを確定、そうでなければ 'unknown' を混ぜて安全側に倒す。
  */
 export async function worktreeAdminHoldsModules(

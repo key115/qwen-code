@@ -980,9 +980,11 @@ class WorkflowToolInvocation extends BaseToolInvocation<
       // バナーが黙って出なくなる。トレードオフ: 最初のワークフローが例外を投げた新規ユーザーは、後で成功するまで
       // バナーを見られない。緩和策: WorkflowTool の失敗メッセージは既にエラーを示しており、バナーは個々の実行の
       // 案内ではなく、別の環境変数ノブに関するメタな説明にすぎない。
-      // 【注意: 実装との差異】「coreToolScheduler.ts:801」という行番号は古い。基準コミット時点で createErrorResponse は
-      // packages/core/src/core/coreToolScheduler.ts の 1314 行目付近にあり、resultDisplay 引数も受け取れるようになっているが、
-      // returnDisplay が文字列の場合は従来どおり error.message が使われるので、ここで述べている挙動自体は変わらない。
+      // 【注意: 実装との差異】「coreToolScheduler.ts:801」という行番号は古い。さらに基準コミット時点では、ツールが
+      // `error` 付きで返した結果は createErrorResponse（同ファイル 1314 行目付近）ではなく、実行後の失敗処理
+      // （同ファイル 8030 行目付近の `let resultDisplay = toolResult.returnDisplay`）で組み立てられ、returnDisplay は
+      // 空文字列のときだけエラーメッセージに置き換えられる。つまり「returnDisplay が常に error.message で上書きされる」
+      // という前提は現在の実装とは一致しないように見える（このコメントは古い挙動を前提にしている）。
       const display = `${cancelled ? 'Workflow cancelled.' : `Workflow failed: ${message}`}\n\n${safeStringifyDisplayPayload(
         {
           runId: handle.runId,
@@ -1374,6 +1376,9 @@ function buildLivePhaseTreeDisplay(entry: WorkflowTask): string {
  * 【注意: 実装との差異】「成功経路からのみ呼ばれる」とあるが、実際には getConfirmationDetails()（承認ダイアログ）と
  * execute() のバックグラウンド開始経路からも呼ばれる（失敗経路から呼ばれない点は正しい）。getConfirmationDetails()
  * 内のコメントにある通り、承認時に先に表示してラッチを消費する設計になっている。
+ * また「createErrorResponse が常に resultDisplay = error.message にする」という前提も、基準コミット時点の
+ * coreToolScheduler.ts（失敗時は toolResult.returnDisplay を空文字列のときだけ置き換える）とは一致しないように見える
+ * （execute() の失敗経路の注記を参照）。
  */
 function resolveUsageBanner(
   config: Config,

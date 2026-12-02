@@ -10,8 +10,8 @@ import ignore from 'ignore';
 import { createDebugLogger } from './debugLogger.js';
 import { isPathWithinRoot } from './workspaceContext.js';
 
-// 【補足】このファイルの役割: プロジェクトルートの `.qwenignore`（および設定 customIgnoreFiles で指定する
-// `.agentignore` / `.aiignore` 等）を gitignore 構文で読み込み、エージェントに読ませない・検索させない
+// 【補足】このファイルの役割: プロジェクトルートの `.qwenignore`（および追加の ignore ファイル。既定は
+// `.agentignore` / `.aiignore` で、設定 customIgnoreFiles で変更できる）を gitignore 構文で読み込み、エージェントに読ませない・検索させない
 // ファイルを判定する。`.gitignore` とは独立した、AI 向けの除外リスト。
 // 主な呼び出し元: packages/core/src/services/fileDiscoveryService.ts（ファイル探索時のフィルタ）、
 // tools/ripGrep.ts（grep 検索の除外）、utils/filesearch/ignore.ts、services/ssh-workspace.ts。

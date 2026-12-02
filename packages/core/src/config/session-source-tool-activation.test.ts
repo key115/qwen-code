@@ -4,6 +4,17 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: セッションの途中で「参照ソース記録ツール」（ToolNames.RECORD_SOURCE = 'record_source'。
+// packages/core/src/services/session-sources.ts の SessionSourceService が管理する、セッションに紐づく
+// 参照ソース（ワークスペース内ファイル・添付・URL）を記録するツール）を遅れて有効化したとき
+// （Config.registerSessionSourceTool()、packages/core/src/config/config.ts）の挙動を検証する。
+// 権限設定によるツールの登録状態（registered / deferred / disabled）と、visibleTools での公開指定の組み合わせごとに、
+//   - レジストリに登録されるか、遅延ツール一覧（getDeferredToolSummary）に載るか
+//   - モデルへの関数宣言に現れるか
+//   - 起動時コンテキスト（startup context: 会話履歴の先頭に置く環境情報）の再生成で遅延ツールとして案内されるか
+//   - 既存の会話履歴（2 件目以降）が壊れないか
+// を確認する。
+
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -22,6 +33,8 @@ import { ToolNames } from '../tools/tool-names.js';
 import { SessionSourceService } from '../services/session-sources.js';
 import { PermissionManager } from '../permissions/permission-manager.js';
 
+// 【補足】テストで作った一時ワークスペースを集め、afterEach でまとめて削除する。
+// splice(0) は配列を空にしつつ中身を取り出す書き方（次のテストに古いパスを残さない）。
 const workspaces: string[] = [];
 afterEach(async () => {
   vi.restoreAllMocks();
@@ -33,6 +46,12 @@ afterEach(async () => {
 });
 
 describe('late session source activation', () => {
+  // 【補足】期待値の表:
+  //   status      visible | レジストリ | 遅延一覧 | 関数宣言 | 起動コンテキストで案内
+  //   registered  false   | あり       | あり     | なし     | あり
+  //   registered  true    | あり       | なし     | あり     | なし
+  //   deferred    false   | あり       | あり     | なし     | あり
+  //   disabled    false   | なし       | なし     | なし     | なし
   it.each([
     { status: 'registered', visible: false },
     { status: 'registered', visible: true },
@@ -59,6 +78,8 @@ describe('late session source activation', () => {
       vi.spyOn(config, 'getToolRegistry').mockReturnValue(registry);
       registry.registerTool(new ToolCallTool(registry));
       registry.registerTool(new ToolSearchTool(config));
+      // 【補足】準備: 起動時コンテキスト（1 件）＋既存の会話 2 件を持つチャットを LlmClient に直接差し込む。
+      // client['chat'] はブラケット記法で private フィールドに代入するテスト用の書き方（型チェックを通る）。
       const client = new LlmClient(config);
       const [startupHistory] = await getInitialChatHistory(config);
       const conversation = [
@@ -85,6 +106,8 @@ describe('late session source activation', () => {
             persist: async () => undefined,
           }),
       );
+      // 【補足】権限マネージャーの getToolRegistrationStatus をモックして登録状態を決め、出典記録ツールを遅れて登録する。
+      // registerSessionSourceTool() 直後はまだレジストリに現れず、次の setTools() で反映されることを確認する。
       await config.registerSessionSourceTool(registry);
       expect(
         registry
@@ -122,6 +145,9 @@ describe('late session source activation', () => {
       expect(registry.isDeferredToolRevealed(ToolNames.RECORD_SOURCE)).toBe(
         false,
       );
+      // 【補足】起動時コンテキストの再生成（refreshStartupContextReminder）前は履歴にツール名が無く、
+      // 再生成後は遅延ツールとして案内される場合だけ現れる。先頭の起動コンテキストは 1 件のまま置き換わり、
+      // 以降の会話はそのまま残る。
       const beforeContextRefresh = JSON.stringify(client.getHistory());
       expect(beforeContextRefresh).not.toContain(ToolNames.RECORD_SOURCE);
       await client.refreshStartupContextReminder();

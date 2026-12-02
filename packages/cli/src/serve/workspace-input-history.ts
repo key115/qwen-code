@@ -4,6 +4,16 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: `qwen serve` デーモンで、ワークスペースごとの入力履歴
+// （プロンプト履歴 'prompt' とシェルコマンド履歴 'shell'）をディスクに永続化・読み出しする。
+// - 読み出し/追記の HTTP API: packages/cli/src/serve/routes/workspace-input-history.ts
+// - プロンプト送信やシェル実行時の自動追記: packages/cli/src/serve/routes/session.ts
+//   （extractPromptHistoryText で本文を取り出し、appendWorkspaceInputHistory で追記）
+// - 保存先: prompt は ~/.qwen 配下のプロジェクト一時ディレクトリの input_history.json（JSON 配列）、
+//   shell は Storage.getHistoryFilePath()（../utils/shell-history-file.ts の形式）。
+// - revision は履歴内容の SHA-256 の先頭 16 桁で、クライアントが変更検知（楽観的な差分確認）に使う。
+// 同じファイルへの同時書き込みは serializeByPath() でパス単位に直列化する。
+
 import * as crypto from 'node:crypto';
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
@@ -18,6 +28,7 @@ import {
   readShellHistoryFile,
 } from '../utils/shell-history-file.js';
 
+// 【補足】文字列リテラルのユニオン型。Java の enum に近いが、実体はただの文字列 'prompt' か 'shell'。
 export type WorkspaceInputHistoryKind = 'prompt' | 'shell';
 
 export const MAX_WORKSPACE_INPUT_HISTORY_ENTRIES = MAX_INPUT_HISTORY_ENTRIES;
@@ -32,8 +43,12 @@ export interface WorkspaceInputHistorySnapshot {
   revision: string;
 }
 
+// 【補足】ファイルパス → そのファイルへの最後の書き込みタスクの Promise。
+// モジュールスコープ（プロセス内で 1 つ）の書き込みキューで、serializeByPath() が使う。
 const writeQueueByPath = new Map<string, Promise<unknown>>();
 
+// 【補足】型ガード（戻り値型 `value is X`）。true を返した分岐では value が WorkspaceInputHistoryKind 型に絞り込まれる。
+// HTTP リクエストの `kind` パラメータ検証に使う（routes/workspace-input-history.ts）。
 export function isWorkspaceInputHistoryKind(
   value: unknown,
 ): value is WorkspaceInputHistoryKind {
@@ -51,6 +66,8 @@ export function getWorkspaceInputHistoryFilePath(
   return path.join(storage.getProjectTempDir(), PROMPT_HISTORY_FILENAME);
 }
 
+// 【補足】履歴配列の内容から短いハッシュ（revision）を作る。内容が同じなら同じ値になるので、
+// クライアントは revision を比べるだけで履歴が変わったか判定できる。
 function computeRevision(entries: readonly string[]): string {
   return crypto
     .createHash('sha256')
@@ -62,6 +79,12 @@ function computeRevision(entries: readonly string[]): string {
 /**
  * Normalizes entries into oldest-to-newest order, deduplicating while keeping
  * each entry at its newest position, and bounding to `maxEntries`.
+ *
+ * 日本語
+ * エントリを古い順に正規化する。重複は除去し、各エントリは最も新しい位置に残す。件数は `maxEntries` までに制限する。
+ * 【補足】末尾（最新）から走査して Set で重複を除き、最後に reverse() で古い順へ戻す。
+ * 文字列以外・空文字・長すぎるエントリは捨てる。
+ * 例: ['a', 'b', 'a'] → ['b', 'a']
  */
 function normalizeOldestFirst(
   rawEntries: readonly unknown[],
@@ -88,6 +111,9 @@ function normalizeOldestFirst(
   return newestFirst;
 }
 
+// 【補足】履歴ファイルを読み、古い順の配列で返す。ファイルが無い（ENOENT）場合は空配列＋fileExists:false。
+// shell 履歴は専用フォーマットのため readShellHistoryFile に任せ、prompt 履歴は JSON 配列として検証する。
+// JSON が不正な場合は例外を投げる（呼び出し元のルートがエラー応答にする）。
 async function readRawEntriesOldestFirst(
   filePath: string,
   kind: WorkspaceInputHistoryKind,
@@ -96,6 +122,7 @@ async function readRawEntriesOldestFirst(
   try {
     content = await fs.readFile(filePath, 'utf8');
   } catch (error) {
+    // 【補足】catch の error は unknown 型なので、'code' in error などで段階的に型を絞り込んでから参照する。
     if (
       error &&
       typeof error === 'object' &&
@@ -124,6 +151,8 @@ async function readRawEntriesOldestFirst(
   };
 }
 
+// 【補足】JSON をアトミックに書き込む（一時ファイルに書いてからリネーム。書き込み途中のクラッシュで壊れない）。
+// ディレクトリは 0o700、ファイルは 0o600（所有者のみ読み書き可）で作成し、履歴の盗み見を防ぐ。
 async function writeAtomicJson(
   filePath: string,
   payload: readonly string[],
@@ -135,6 +164,11 @@ async function writeAtomicJson(
   });
 }
 
+// 【補足】同じファイルパスへのタスクを Promise チェーンで直列化する（Java でいうファイル単位のロックに相当）。
+// 1. 前回タスクの Promise を取得（無ければ解決済み Promise）。
+// 2. 前回の失敗は無視（catch）してから今回の task を連結する。
+// 3. 完了後、自分が最後のタスクのままなら Map から削除してメモリを解放する。
+// 読み出し→追記→書き込みの間に別リクエストが割り込んで更新が失われる（lost update）のを防ぐ。
 function serializeByPath<T>(
   filePath: string,
   task: () => Promise<T>,
@@ -157,6 +191,9 @@ function serializeByPath<T>(
   return next;
 }
 
+// 【補足】履歴を読み出して直近 limit 件（1〜最大件数に丸める）を返す。
+// waitForPendingWrite が true なら、実行中の書き込みを待ってから読む（追記直後の読み出しで古い内容を返さないため）。
+// 呼び出し元: routes/workspace-input-history.ts の GET ルート。
 export async function readWorkspaceInputHistory(
   workspaceCwd: string,
   kind: WorkspaceInputHistoryKind,
@@ -184,6 +221,12 @@ export async function readWorkspaceInputHistory(
   };
 }
 
+// 【補足】履歴に 1 件追記し、追記後のスナップショットを返す。空・長すぎる入力は何もせず null。
+// 処理の流れ（パス単位で直列化される）:
+//   - shell: appendShellHistoryFile に委譲。
+//   - prompt: 直前と同じ入力なら書き込まずにそのまま返す。そうでなければ既存の同一エントリを除いて末尾に追加し、
+//     最大件数を超えた古いものを切り捨ててアトミックに保存する。
+// 呼び出し元: routes/session.ts（プロンプト送信・シェル実行時）と routes/workspace-input-history.ts（POST）。
 export async function appendWorkspaceInputHistory(
   workspaceCwd: string,
   kind: WorkspaceInputHistoryKind,
@@ -231,6 +274,11 @@ export async function appendWorkspaceInputHistory(
   });
 }
 
+// 【補足】履歴に保存するプロンプト本文を決める。
+// submittedPrompt（ユーザーが実際に入力した文字列）があればそれを優先し、
+// 無ければ ACP のプロンプトブロック配列から type === 'text' のブロックだけを改行で連結する
+// （画像やリソース参照などのブロックは履歴に入れない）。何も無ければ undefined。
+// 呼び出し元: routes/session.ts のプロンプト送信処理。
 export function extractPromptHistoryText(
   prompt: readonly unknown[],
   submittedPrompt?: string,

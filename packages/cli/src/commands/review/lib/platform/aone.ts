@@ -13,6 +13,16 @@
 // プラットフォームへの呼び出しはすべて aone-client.ts 経由で `a1` を使い、差分などローカルの Git 操作には lib/git.ts を再利用する。
 // Aone 固有の API の形式はここで扱うため、サブコマンドやスキルの説明にエンドポイントを書く必要はない。
 // docs/design/2026-08-15-review-aone-provider.md 参照。
+//
+// 【補足】このファイルの役割: `qwen review` のプラットフォーム抽象（types.ts の ReviewPlatformReader）の
+// Aone Code 実装。大きく 3 つの部分からなる。
+//   1. aoneReader: 読み取りインターフェースの実装（MR 情報、差分、コメント、作業項目など）。
+//      registry.ts の getPlatformReader() が Aone と判定したときに返す。
+//   2. コメント・ステータス取得（listMrComments, getMrAuthorAndHead, getMrStatusChecks など）:
+//      commands/review/presubmit.ts と comment-status.ts から直接呼ばれる。
+//   3. 書き込み（submitAoneReview, AonePartialPostError）: commands/review/submit.ts から呼ばれる。
+// 外部プロセス実行は aone-client.ts（a1 CLI）と ../git.ts（git）に委譲し、このファイルは応答形式の解釈と安全性検査を担う。
+// GitHub 側の対応実装は github.ts。
 
 import { git, gitRaw } from '../git.js';
 import { isOwnerRepo } from '../gh.js';
@@ -39,6 +49,7 @@ import type {
   ReviewPlatformReader,
 } from './types.js';
 
+// 【補足】`group/project` 形式であることを入口で検査する共通ガード。a1 の `--repo` 引数に不正な値を渡さないため。
 function checkOwnerRepo(ownerRepo: string): void {
   if (!isOwnerRepo(ownerRepo)) {
     throw new TypeError(
@@ -49,6 +60,8 @@ function checkOwnerRepo(ownerRepo: string): void {
 
 /** Shape of `a1 repo mr view <id>` (the fields we read). */
 // `a1 repo mr view <id>` の応答のうち読み取るフィールド。
+// 【補足】a1 の JSON 応答は形式が保証されないため、各フィールドを `?`（省略可能）として宣言し、読み取り側で既定値を補う。
+// `author?: unknown` は「型が分からない値」を表す。any と違い、型を絞り込む（typeof 検査など）までは使えないので安全。
 interface AoneMrView {
   mergeRequest?: {
     sourceBranch?: string;
@@ -174,6 +187,23 @@ export function parseRemoteUrl(url: string): RepoIdentity | null {
   // otherwise become part of the repo coordinate; `[\s\S]*` eats newlines.
   // Finally trailing slashes before `.git`, so `…/p.git//` cannot defeat
   // the suffix strip. Git accepts all of these shapes.
+  //
+  // 日本語
+  // 形式ごとに次のように整える。
+  //  - URL 形式: `//` から最初の `/` までがオーソリティ（authority）。ユーザー情報はその中の最後の `@` までを
+  //    まとめて取り除く。こうすると `user:S1@S2@host` のような複数 `@` や、秘密情報内の `?`/`#`
+  //    （`https://user:pa?ss@host/…`）も正しく扱える。先にクエリを削ると認証情報の途中で切れてしまう。
+  //    クエリ／フラグメントの除去はパス部分にだけ適用する。クエリやフラグメント内の `@` は認証情報そのものの文字であり、
+  //    それを基準に除去するとクエリ末尾から偽のリポジトリ座標を作ってしまう。秘密情報に `/` が含まれると `@` はパス側に入る
+  //    （オーソリティは最初の `/` で終わる）ので、何も除去されず、残った `@` は `take` で拒否される。偽のホストには決してしない。
+  //  - scp 形式: Git 自身の文法で解析する。ホスト部分は最初の `:` で終わり、ユーザー情報は `:` も `/` も含まない `user@` のみ
+  //    （GIT_TRACE で確認: `git ls-remote 'ci-user:/tok@host:g/p.git'` はホスト `ci-user` に接続する）。
+  //    したがってトークン付きの origin（`oauth2:SECRET@host:…`）は Git でもホスト `oauth2` となり、パーサーもそれに合わせ、
+  //    残った `@` は `take` で拒否する。以前の「最後の `@` まで取り除く」方式は Git と食い違い、同一リポジトリ検査を通過したのに
+  //    Git は解析結果と別のサーバーから取得する、という状態を招いた。ここではユーザー情報を整えず、解析用の正規表現に任せる。
+  // その後、両形式ともクエリ文字列とフラグメントを除去する。CI でよく使われる `?private_token=…` のような認証情報が
+  // リポジトリ座標に混ざらないようにするため。`[\s\S]*` は改行も含めて一致させる。
+  // 最後に `.git` の前の末尾スラッシュを除き、`…/p.git//` でも `.git` の除去が効くようにする。Git はこれらすべての形を受け付ける。
   let cleaned: string;
   if (schemeForm) {
     const parts = /^([a-z+]+:\/\/)([^/]*)([\s\S]*)$/i.exec(trimmed);
@@ -222,6 +252,11 @@ export function parseRemoteUrl(url: string): RepoIdentity | null {
   // the scp grammar — `https://user:pa/ss` (no `@`, no port) is malformed
   // and fails closed instead of parsing host `user` from the userinfo
   // position.
+  // URL 形式: scheme://[user@]host[:port]/group[/subgroup]/project。
+  // ポートは明示的に一致させて捨てる。`(?::\d+)?` がないとホストの捕捉がポートのコロンで止まり、ポート番号がパス要素に
+  // 入ってしまう（`https://h:8443/solo` が owner `8443` と解析される）。
+  // パスは必ず `/` で始まる必要がある。スキーム付きの入力が scp 文法に落ちることはなく、`https://user:pa/ss`
+  // （`@` もポートもない）は不正として拒否し、ユーザー情報の位置から `user` をホストとして読むことはない。
   if (schemeForm) {
     const m = /^[a-z+]+:\/\/(?:[^@/]+@)?([^:/]+)(?::\d+)?\/(.+)$/i.exec(
       cleaned,
@@ -234,6 +269,10 @@ export function parseRemoteUrl(url: string): RepoIdentity | null {
   // parse host = the span before that first colon, exactly as git connects
   // (GIT_TRACE-probed); their `@` residue lands in the path and fails
   // closed in `take` instead of fabricating coordinates.
+  // scp 形式（Git の文法）: `[user@]host:path`。ホスト部分は最初の `:` で終わり、ユーザー情報は `:` と `/` を含まない `user@`。
+  // トークン付きの形（`oauth2:SECRET@host:…`、`ci-user:/tok@host:…`）は Git の接続先と同じく最初のコロンより前をホストとして解析する
+  // （GIT_TRACE で確認）。残った `@` はパスに入り、`take` で拒否されるので偽の座標を作らない。
+  // 【補足】`(?!\/\/)` は否定先読み（negative lookahead）で、`host://` のようなスキーム風の入力を scp 形式として扱わないための条件。
   const m = /^(?:([^:@/]+)@)?([^:/]+):(?!\/\/)(.+)$/.exec(cleaned);
   return m ? take(m[2], m[3]) : null;
 }
@@ -249,6 +288,13 @@ export function parseRemoteUrl(url: string): RepoIdentity | null {
  *  slicing each missed the next shape — the class is closed, not patched.
  *  A userinfo-less origin carrying `@` only in the path is likewise a
  *  constant. */
+// メッセージに含める前に URL を伏せ字にする。生の秘密情報を標準エラー、ログ、実行記録に出さないため。
+// 構造上、安全側に倒れる（fail closed）ように作ってある。最後の `@` で分割してそれより前をすべて伏せるが、
+// それはその `@` がオーソリティ部分にある場合に限る。クエリやフラグメントの値の中の `@` は認証情報自体の文字であり
+// （`?private_token=prefix@SECRET` は上の整形処理のコメントが「実際の CI のパターン」と呼ぶ形）、その後に安全に残せる部分はないため、
+// 前後を切り出さず固定文字列を表示する。形ごとに切り出し方を直す修正を 6 回重ねても毎回次の形を見落としたので、
+// 個別対応ではなく問題の種類ごと閉じた。ユーザー情報がなくパスにだけ `@` を含む origin も固定文字列にする。
+// 【補足】例: `https://u:tok@host/g/p` → `<redacted>@host/g/p`、`https://host/g/p?t=a@b` → `<redacted remote>`。
 function redactUrl(url: string): string {
   const at = url.lastIndexOf('@');
   if (at === -1) return url.replace(/[?#][\s\S]*$/, '');
@@ -258,6 +304,9 @@ function redactUrl(url: string): string {
   return `<redacted>@${tail}`;
 }
 
+// 【補足】`a1 repo mr view` を呼び、mergeRequest 部分だけを返す。存在しなければ例外。
+// 戻り値型 `NonNullable<AoneMrView['mergeRequest']>` は、インデックスアクセス型でプロパティの型を取り出し、
+// NonNullable で undefined/null を除いたもの（Java にはない型レベルの演算）。
 function mrView(
   prNumber: number,
   ownerRepo: string,
@@ -326,9 +375,22 @@ function aoneHeadSha(view: NonNullable<AoneMrView['mergeRequest']>): string {
  * misdescribing warning. fetch-pr's baseRefName guard carries the twin of
  * this check.
  */
+// サーバーが制御するブランチ名を git の引数に渡すための許可リスト（allowlist）方式の形式検査。
+// 単純なブランチ名だけを認め、それ以外は認めない。オプション表記、refspec の形（`+`, `:`）、rev-parse のメタ構文
+// （`^`, `~`, `@{`）、範囲指定（`..`）は不可。予約語 `HEAD` も不可（fetch は黙って成功し、merge-base はクローン時の古いシンボリック参照で解決する）。
+// 疑似参照も不可。`FETCH_HEAD` は直前に取得した MR の先端に解決され（範囲全体のメタデータと並んで空の差分になる）、
+// `ORIG_HEAD` は任意の祖先に解決される。どちらも形式上は正当だが、黙って誤った結果になる。
+// 照合は大文字小文字を区別しない。大文字小文字を区別しないファイルシステム（macOS/Windows の既定）では、
+// `.git/fetch_head` が直前の fetch が書いた `.git/FETCH_HEAD` と同じファイルになり、小文字の表記でも同じ疑似参照に届くため。
+// 安全側に倒し、珍しいが正当な名前は、git 実行の中で推測するのではなくメタデータ段階で明確なエラーとして拒否する。
+// `refs/` で始まる名前も同様に拒否する。ブランチ名としては正当だが（`git check-ref-format --branch` は `refs/heads/x` を受け付ける）、
+// fetch や merge-base の引数としてはサーバーが制御する完全修飾参照に解決される（`refs/remotes/origin/HEAD` はクローンの既定ブランチを指すシンボリック参照）。
+// その結果、誤ったベースが、実態を誤って説明する警告だけを伴って使われてしまう。fetch-pr の baseRefName ガードにも同じ検査がある。
 const GIT_PSEUDO_REFS =
   /^(FETCH|ORIG|MERGE|CHERRY_PICK|REVERT|REBASE|BISECT)_HEAD$/i;
 
+// 【補足】上の説明どおりの許可リスト検査。条件をすべて満たすときだけ true（fetchDiff の対象ブランチ検査で使用）。
+// 例: `master`, `release/1.2` は true、`-x`, `+main`, `a:b`, `HEAD`, `fetch_head`, `refs/heads/x`, `a..b` は false。
 function isPlainBranchName(name: string): boolean {
   return (
     name.toUpperCase() !== 'HEAD' &&
@@ -432,6 +494,9 @@ function aoneAllComments(prNumber: number, ownerRepo: string): AoneComment[] {
   return [...byId.values()];
 }
 
+// 【補足】ReviewPlatformReader インターフェースを満たすオブジェクトリテラル。Java ならクラスで implements するところを、
+// TypeScript では「型注釈付きの定数オブジェクト」で実装できる（構造的型付け: 必要なメソッドが揃っていれば適合）。
+// registry.ts の getPlatformReader() 経由で fetch-pr.ts / fetch-diff.ts / meta.ts / pr-context.ts などから使われる。
 export const aoneReader: ReviewPlatformReader = {
   kind: 'aone',
 
@@ -602,6 +667,13 @@ export const aoneReader: ReviewPlatformReader = {
     // a throwaway ref, merge-base it against the target branch, and diff.
     // Aone には `gh pr diff` がないため、Git をローカルで使う。
     // MR の先端を一時参照に取得し、対象ブランチとのマージベースを求めて差分を取る。
+    // 【補足】fetchDiff 全体の手順:
+    //   1. origin が対象リポジトリと同じか確認（上の sameRepo）。
+    //   2. 対象ブランチ名を許可リストで検査。
+    //   3. MR 先端を PID 付きの一時ブランチへ強制フェッチ。
+    //   4. 対象ブランチをフェッチ（失敗は警告のみ）し、merge-base を求める（失敗時は先端の第一親で代用）。
+    //   5. `base..head` の差分を latin1 文字列として返す。
+    //   6. finally で一時ブランチを必ず削除する。
     const target = view.targetBranch ?? 'master';
     // The target branch is SERVER-controlled metadata reaching git's argv.
     // Validate ALLOWLIST-style — accept only a plain branch name — because
@@ -625,6 +697,20 @@ export const aoneReader: ReviewPlatformReader = {
     // The character class is git's branch-name shape (no `..`, no leading
     // dot); `HEAD` is reserved. The `--` below also ends option parsing
     // for whatever reaches the fetch.
+    // 日本語
+    // 対象ブランチ名はサーバーが制御するメタデータであり、それが git の引数に渡る。
+    // 危険な表記を列挙する拒否リスト（denylist）ではすべての経路を網羅できず、しかも認めてしまった経路ごとに別の誤動作が起きるので、
+    // 単純なブランチ名だけを受け付ける許可リスト方式で検証する。
+    //  - `-` で始まる名前はオプションと解釈される: `git fetch origin --upload-pack=<payload>` はレビュー担当者の認証情報で
+    //    リモートホスト上の攻撃者指定プログラムを実行する（完全な参照名でプッシュすれば作成できる）。
+    //  - 先頭の `+` は `--` の後でも強制（force）refspec と解釈される: `+master` は黙って誤った先端を取得する（古い根拠、警告なし）。
+    //  - コロンは `src:dst` の refspec と解釈される: 取得したばかりの一時参照やレビュー担当者のローカルブランチを強制移動させる。
+    //  - `HEAD` は `git fetch origin -- HEAD` を黙って終了コード 0 で終わらせ、merge-base はクローン時の古いシンボリック参照で解決される
+    //    （誤ったベースの差分で、何も知らされない）。
+    //  - rev-parse のメタ構文（`master^`, `~1`, `@{…}`）は誤ったベースに解決され、状態を誤って説明する警告が出る。
+    //  - 空文字列は、このメタデータ段階での明確な拒否ではなく、崩れた差分なしの代替処理に実行を劣化させる。
+    // 文字クラスは git のブランチ名の形（`..` なし、先頭ドットなし）で、`HEAD` は予約語。
+    // 下の `--` も、fetch に届く値のオプション解析をそこで終わらせる。
     if (!isPlainBranchName(target)) {
       throw new Error(
         `refusing target branch ${JSON.stringify(target)} from the MR ` +
@@ -684,6 +770,10 @@ export const aoneReader: ReviewPlatformReader = {
         // PUSHABLE refname any user with push access (e.g. the MR author)
         // can create, and a fresh clone auto-carries — would shadow the
         // just-fetched tracking ref and silently move the merge base.
+        // 追跡参照は完全修飾名で指定する。git は修飾なしの `origin/<target>` を refs/remotes より先に
+        // refs/tags と refs/heads で解決する。そのため `origin/<targetBranch>` という名前のタグやブランチ
+        // （プッシュ権限を持つ誰でも、たとえば MR 作成者でも作れ、新しいクローンにも自動で含まれる）が
+        // 取得したばかりの追跡参照を覆い隠し、マージベースを黙って動かしてしまう。
         base = git(
           'merge-base',
           `refs/remotes/origin/${target}`,
@@ -881,6 +971,8 @@ export const aoneReader: ReviewPlatformReader = {
     };
   },
 
+  // 【補足】getCurrentUser は recoverLedger（台帳の復元）などで「自分の投稿か」を判定するために使われる【推測】。
+  // 例外を投げずに必ず文字列を返すのがこのインターフェースの約束。
   getCurrentUser(): string {
     // The seam contract: '' on the empty-output shapes, never an untagged
     // throw or a non-string leak. A literal `null` payload PARSES (the
@@ -1121,6 +1213,8 @@ export function aoneWhoami(): string {
 // オブジェクトでない項目は除外し、文字列をレコードとして読んだために各ゲートを保留中と誤判定しないようにする。
 // 読み取れるチェック配列が見つからないか、見つけた配列の全項目がフィルターで除かれたら null。
 // 一方、実際に空配列があった場合は「ゲートがない」ことを示すので区別する。
+// 【補足】下の `(e): e is Record<string, unknown> => …` は型ガード（type predicate）。filter の結果の要素型を
+// unknown から Record<string, unknown> に絞り込む。Java の instanceof 後のキャストに近いが、コンパイル時の型だけを変える。
 function extractStatusChecks(
   out: unknown,
 ): Array<Record<string, unknown>> | null {
@@ -1298,6 +1392,9 @@ export interface AoneSubmitResult {
 // `headMovedDuringPost` は、成功時と同じ投稿後の先端の再確認結果。
 // 数分かかる逐次実行の途中で AGit-Flow の amend がプッシュされると、投稿済みの位置が古いコードを指す。
 // 再確認自体に失敗した場合は undefined とし、「確認不能」と「変化なし」を区別しつつ投稿失敗そのものを隠さない。
+// 【補足】constructor の引数に `readonly` を付けると、同名の読み取り専用フィールドが自動で宣言・代入される
+// （TypeScript のパラメータプロパティ。Java ならフィールド宣言と this.x = x を書く部分）。
+// submit.ts は `instanceof AonePartialPostError` でこのエラーを判別し、部分投稿の報告と「再実行しないで」の案内を出す。
 export class AonePartialPostError extends Error {
   constructor(
     message: string,
@@ -1333,6 +1430,9 @@ function createdCommentId(out: unknown): number | undefined {
   return undefined;
 }
 
+// 【補足】コメントを 1 件作成し、作成されたコメント ID（取れなければ undefined）を返す。
+// inline を渡すとファイル・行に紐付くインラインコメント、省略すると MR 全体へのコメント（要約用）になる。
+// `...(inline ? [...] : [])` はスプレッド構文で、条件付きで引数を追加する定石。
 function createMrComment(
   prNumber: number,
   ownerRepo: string,
@@ -1466,6 +1566,14 @@ function headMovedSinceCompose(
 // GitHub API がサーバー側で確認する commit_id に対応する。
 // バッチの途中で書き込みに失敗したら AonePartialPostError。
 // 標準の承認操作だけが失敗した場合はレビュー自体はすべて投稿済みなので、例外にせず結果で伝える。
+// 【補足】処理の流れ（commands/review/submit.ts から呼ばれる）:
+//   1. 入力検査と a1 の認証確認。
+//   2. MR を取得し、先端 SHA がレビュー作成時（req.commitId）と同じか確認（違えば書き込み前に拒否）。
+//   3. 全メッセージのバイト数を検査（OS の引数長上限を超えるなら何も書かずに拒否）。
+//   4. インラインコメントを順に投稿 → 要約を最後に投稿（途中失敗は AonePartialPostError）。
+//   5. APPROVE なら `a1 repo mr approve`（失敗しても例外にせず approveError に記録）。
+//   6. 先端を再確認し、投稿中に動いたかを結果に含めて返す。
+// すべて同期処理（execFileSync）で、並列化はしていない。投稿順序を保証し、失敗時点を正確に数えるため【推測】。
 export function submitAoneReview(req: AoneSubmitRequest): AoneSubmitResult {
   checkOwnerRepo(req.ownerRepo);
   ensureAoneAuthenticated();

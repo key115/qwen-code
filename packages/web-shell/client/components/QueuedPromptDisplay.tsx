@@ -30,8 +30,22 @@ import { FileTypeIcon } from './FileTypeIcon';
 import { isSafeImageSrc } from './messages/Markdown';
 import styles from '../App.module.css';
 
+// 【補足】このファイルの役割: エージェントが応答中（ターン実行中）にユーザーが送ったプロンプトの
+// 「送信待ちキュー」を入力欄の上に一覧表示する。各行にはテキストのプレビュー（240 文字まで）、
+// 添付画像・ファイル、状態ラベル（送信中 / サーバー側キュー済み / ターン途中挿入待ち等）と、
+// 操作ボタン（挿入 / 今すぐ送信 / 削除 / 編集）を表示する。
+// キューの状態管理と各操作の実処理は hooks/useQueuedPrompts.ts（insertQueuedPrompt() など）が担い、
+// このコンポーネントは表示とボタンの有効/無効判定のみを行う。
+// 主な呼び出し元: components/ComposerStatusStack.tsx（`<QueuedPromptDisplay {...queued} />`）。
+
+// 【補足】プレビュー表示の最大文字数（タグは表示テキストの長さで数える）。
 const MAX_QUEUED_PROMPT_PREVIEW_CHARS = 240;
 
+// 【補足】プレビューを構成する部品。type フィールドで区別する判別可能なユニオン型
+// （discriminated union）で、`part.type === 'text'` と比較すると TypeScript が自動的に型を絞り込む
+// （Java の sealed interface + instanceof パターンに近い）。
+// - text: プレーンテキスト
+// - tag: 入力欄のタグ（@ファイル参照などのチップ）。preserveCustomKindLabel は独自種別ラベルを保持するか
 type QueuedPromptPreviewPart =
   | { type: 'text'; text: string }
   | {
@@ -40,10 +54,16 @@ type QueuedPromptPreviewPart =
       preserveCustomKindLabel: boolean;
     };
 
+// 【補足】タグの表示テキスト。value → label → id の順に、空でない最初のものを使う
+// （`||` は空文字も偽として扱うので、空白のみの値は次の候補へフォールバックする）。
 function getTagDisplayText(tag: WebShellComposerTag): string {
   return tag.value?.trim() || tag.label?.trim() || tag.id;
 }
 
+// 【補足】キュー済みプロンプトのテキストをプレビュー部品に分解する。
+// 1. inputAnnotations（タグの位置情報）があれば、それに従ってテキストとタグに分割する
+// 2. 無ければカスタマイズ用パーサー（ホスト提供の parseUserMessageContent）で解析する
+// 3. 解析に失敗したらテキスト全体を 1 つのテキスト部品として返す
 function getQueuedPromptParts(
   prompt: QueuedPrompt,
   parser: UserMessageContentParser | undefined,
@@ -77,6 +97,11 @@ function getQueuedPromptParts(
   );
 }
 
+// 【補足】プレビュー部品を最大文字数に収まるよう切り詰める。
+// - テキストは連続空白を 1 つにまとめ、先頭部品なら前方空白を除去。残り文字数を超えたら途中で切る
+// - タグは分割できないので、丸ごと収まらなければそこで打ち切る
+// - 最後のテキスト部品の末尾空白を除去し、空になれば取り除く
+// 戻り値の truncated が true なら、呼び出し側で末尾に "..." を付ける。
 function truncateQueuedPromptParts(parts: readonly QueuedPromptPreviewPart[]): {
   parts: QueuedPromptPreviewPart[];
   truncated: boolean;
@@ -123,6 +148,14 @@ function truncateQueuedPromptParts(parts: readonly QueuedPromptPreviewPart[]): {
   return { parts: preview, truncated };
 }
 
+// 【補足】キュー内の 1 プロンプト。hooks/useQueuedPrompts.ts で生成・更新される。主なフィールド:
+// - id: クライアント内の連番 ID。serverPromptId: デーモン側に受理されたときの ID
+// - serverState: デーモン側の状態（submitting=送信中、queued=サーバーのキューで待機、running=実行中）
+// - midTurnState / midTurnMessageId: 実行中のターンに「途中挿入」したメッセージの状態と ID
+// - midTurnFailedAction: 途中挿入メッセージの削除/編集が失敗したときの操作種別
+// - isInserting / isEditing / isRemoving: 各操作の処理中フラグ（スピナー表示とボタン無効化に使う）
+// - payloadCompleteness: 'summary-only' は本文の要約しか手元に無い（画像等が復元できていない）状態で、編集不可
+// - onComplete / onAdmitted: 完了時・デーモン受理時のコールバック
 export interface QueuedPrompt {
   submittedPrompt?: string;
   id: number;
@@ -142,6 +175,13 @@ export interface QueuedPrompt {
    * before the daemon admitted the prompt, so its snapshot can omit the row
    * without the row having been removed: the sync's retention filter keeps a
    * row bound at or after that flight's dispatch.
+   *
+   * 日本語
+   * 送信リクエストの本体がこの行を `serverPromptId` に紐づけた時点での、保留プロンプト一覧の
+   * リフレッシュ通番。同期処理が自ら紐づけた場合は未設定のままとなる。その紐づけより前に
+   * 送り出された取得リクエスト（flight）は、デーモンがプロンプトを受理する前に処理された可能性があるため、
+   * その取得結果（スナップショット）には、行が削除されていなくてもその行が含まれないことがある。
+   * そこで同期処理の保持フィルタは、その取得リクエストの送出時点以降に紐づけられた行を残す。
    */
   boundAtSeq?: number;
   /**
@@ -150,6 +190,13 @@ export interface QueuedPrompt {
    * snapshot when it is eventually submitted — immediately, or later when a
    * hold lifts and the drain releases it — instead of being echoed on the
    * activity mirror's say-so, which another client's queued prompt can lag.
+   *
+   * 日本語
+   * 状態ではなく「由来」を表す: このメッセージはデーモンから一度 `session_idle` で拒否されたことがある。
+   * このフラグを持つ行は、最終的に送信されたとき（即座に、あるいは保留が解除されてキューの
+   * 排出処理（drain）が放出したときに）、保留プロンプトのスナップショットと照合して確認される。
+   * アクティビティのミラー（状態の写し）の申告だけを根拠にエコー表示するのではない。
+   * ミラーは他クライアントのキュー済みプロンプトによって遅れることがあるため。
    */
   resubmittedAfterIdleRejection?: boolean;
   midTurnState?: 'submitting' | 'queued';
@@ -161,6 +208,14 @@ export interface QueuedPrompt {
   payloadCompleteness?: 'complete' | 'summary-only';
 }
 
+// 【補足】キュー一覧コンポーネント本体。Props:
+// - prompts: 表示するキュー（readonly 配列。このコンポーネントは変更しない）
+// - t: 翻訳関数（ReturnType<typeof getTranslator> で関数の戻り値型を流用）
+// - canMutateMidTurn: ターン途中のメッセージを操作（挿入・削除・編集）できるか
+// - canInsertMidTurn: 「挿入」（実行中のターンへ割り込ませる）を許可するか
+// - canSendMidTurnNow: デーモンが途中挿入待ちメッセージの即時配送に対応しているか
+// - onDelete / onInsert / onSendNow / onEdit: 各ボタン押下時に行 ID を渡して呼ぶ
+// - onImagePreview / onAttachmentPreview: 添付のプレビューを開く（未指定ならクリック不可）
 export function QueuedPromptDisplay({
   prompts,
   t,
@@ -178,7 +233,7 @@ export function QueuedPromptDisplay({
   t: ReturnType<typeof getTranslator>;
   canMutateMidTurn?: boolean;
   canInsertMidTurn?: boolean;
-  /** The daemon can deliver queued mid-turn messages on request. */
+  /** The daemon can deliver queued mid-turn messages on request. （デーモンが、待機中のターン途中メッセージを要求に応じて配送できる） */
   canSendMidTurnNow?: boolean;
   onDelete: (id: number) => void;
   onInsert: (id: number) => void;
@@ -195,6 +250,8 @@ export function QueuedPromptDisplay({
     onComposerTagClick,
   } = useWebShellCustomization();
   if (prompts.length === 0) return null;
+  // 【補足】最新（末尾）のプロンプトが「ローカルでのみ待機中」で、どの操作も処理中でなく、
+  // 本文が完全に揃っているときだけ、キュー操作のショートカット案内（queue.footer）をフッターに出す。
   const latestPrompt = prompts[prompts.length - 1];
   const showQueueShortcuts =
     latestPrompt !== undefined &&
@@ -206,6 +263,16 @@ export function QueuedPromptDisplay({
     !latestPrompt.isInserting &&
     latestPrompt.payloadCompleteness !== 'summary-only';
 
+  // 【補足】各行について、描画前に次を計算する:
+  // 1. テキストのプレビュー（分解 → 切り詰め）
+  // 2. 安全な画像のみを data URL 化（isSafeImageSrc で検査。flatMap で「不正なら空配列」として除外）
+  // 3. 添付件数のラベル（例:「画像 2 件, ファイル 1 件」）
+  // 4. 状態フラグ: isBusy=何らかの処理中で操作不可、isMidTurnLocked=途中挿入の送信中または
+  //    ID 未確定で操作不可、canInsert=ローカル待機中かつ添付・タグ無しのときのみ「挿入」可能、
+  //    canSendNow=途中挿入待ちで ID 確定済みかつデーモン対応時のみ「今すぐ送信」可能
+  // 5. 編集・削除ボタンの無効化理由に応じたツールチップ文言
+  // 状態ラベルは 削除中 → 編集中 → 挿入中 → 途中挿入待ち → サーバー側キュー済み → 送信中 の優先順で選ぶ。
+  // 「挿入」は、スラッシュコマンド（isCommandPrompt）の場合は無効化される。
   return (
     <div className={styles.queuedPrompts} data-web-shell-queued-prompts="">
       {prompts.map((prompt) => {

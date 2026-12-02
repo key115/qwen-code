@@ -21,8 +21,20 @@ import {
   type ExcelPreviewSheet,
 } from './excel-preview-types';
 
+// 【補足】このファイルの役割: Excel ブック（.xlsx 等）を右パネルでプレビュー表示する。
+// 重い解析処理は Web Worker（./excel-preview.worker.ts。メインスレッドと別スレッドで動く JS）に任せ、
+// UI がフリーズしないようにしている。`?worker&inline` は Vite のインポート指定で、Worker を
+// バンドルにインライン埋め込みしたコンストラクタとして読み込む。
+// メッセージのやり取り: 'load'（ブック全体を渡す → 'loaded' でシート名一覧が返る）、
+// 'sheet'（シート番号を指定 → そのシートのセル内容が返る）、失敗時は 'error'。
+// 主な呼び出し元: ./ArtifactPanel.tsx の WorkspaceFilePreview（React.lazy で遅延読み込み）。
+
+// 【補足】シートタブは一度に最大 50 個まで表示し、それ以上は左右ボタンで 50 個単位に切り替える。
+
 const MAX_VISIBLE_SHEET_TABS = 50;
 
+// 【補足】props は DocxPreview と同じ形: data（添付 Blob）があればそれを、無ければ workspaceActions で
+// workspacePath を読む。artifactVersion の変化や「再試行」（attempt）で再読込する。
 export default function SpreadsheetPreview({
   workspacePath,
   workspaceActions,
@@ -46,6 +58,9 @@ export default function SpreadsheetPreview({
   const [downloadError, setDownloadError] = useState<string>();
   const [attempt, setAttempt] = useState(0);
   const [sheetIndex, setSheetIndex] = useState(0);
+  // 【補足】workerRef: 現在の Worker。requestedSheetRef: 最後に要求したシート番号（古い応答を捨てる判定に使う）。
+  // sheetTimeoutRef: シート読み込みのタイムアウト。ownerRef: 読み込み世代（ダウンロード結果の破棄判定用）。
+  // focusSheetTabRef: キーボード操作でシートを切り替えたとき、新しいタブへフォーカスを移すかどうか。
   const workerRef = useRef<Worker | undefined>(undefined);
   const requestedSheetRef = useRef<number | undefined>(undefined);
   const sheetTimeoutRef = useRef<ReturnType<typeof setTimeout> | undefined>(
@@ -54,6 +69,8 @@ export default function SpreadsheetPreview({
   const ownerRef = useRef<object | undefined>(undefined);
   const sheetTabsRef = useRef<HTMLDivElement>(null);
   const focusSheetTabRef = useRef(false);
+  // 【補足】選択シートが変わったら、アクティブなタブを見える位置までスクロールし、
+  // キーボード操作による切り替えならフォーカスも移す。
   useEffect(() => {
     const active = sheetTabsRef.current?.querySelector<HTMLButtonElement>(
       '[data-state="active"]',
@@ -64,6 +81,13 @@ export default function SpreadsheetPreview({
       active?.focus();
     }
   }, [sheetIndex]);
+  // 【補足】ブック本体の読み込み effect。処理の流れ:
+  // 1. 状態をすべてリセット。
+  // 2. Blob を取得（上限サイズを stat で事前確認）し、ダウンロード用 blob: URL を作る。
+  // 3. Worker を生成して ArrayBuffer を「転送（transfer）」で渡す（postMessage の第 2 引数。
+  //    コピーせず所有権を移すので大きなデータでも速い）。30 秒でタイムアウト。
+  // 4. 'loaded' でブック情報を保存、シート応答は要求中のシート番号と一致するときだけ採用する。
+  // クリーンアップで Worker を terminate し、blob: URL を解放する。
   useEffect(() => {
     const owner = {};
     ownerRef.current = owner;
@@ -144,6 +168,8 @@ export default function SpreadsheetPreview({
     };
   }, [data, workspacePath, workspaceActions, artifactVersion, attempt, t]);
 
+  // 【補足】ブック読み込み後またはシート切り替え時に、選択シートの内容を Worker に要求する。
+  // 30 秒応答が無ければ Worker を止めてタイムアウトエラーにする。
   useEffect(() => {
     const worker = workerRef.current;
     if (!workbook?.sheetNames.length || !worker || error) return;
@@ -162,6 +188,7 @@ export default function SpreadsheetPreview({
   const sheet =
     selectedSheet?.index === sheetIndex ? selectedSheet.sheet : undefined;
 
+  // 【補足】表示中のシートタブ範囲（50 個単位のページ）。例: sheetIndex=73 なら 50〜99 番を表示。
   const sheetTabStart =
     Math.floor(sheetIndex / MAX_VISIBLE_SHEET_TABS) * MAX_VISIBLE_SHEET_TABS;
   const sheetTabEnd = Math.min(
@@ -336,6 +363,10 @@ export default function SpreadsheetPreview({
   );
 }
 
+// 【補足】1 シート分の表。@tanstack/react-virtual の useVirtualizer で行を仮想化し、スクロール位置付近の
+// 行（前後 overscan 5 行）だけを描画する。上下の空行（aria-hidden の tr）の高さで、描画していない行の分の
+// スクロール量を確保する。行の高さは 29px と見積もり、実測（measureElement）で補正する。
+// gutterWidth は行番号列の幅（行数の桁数に合わせる）。
 function SpreadsheetTable({ sheet }: { sheet: ExcelPreviewSheet }) {
   const { t } = useI18n();
   const gutterWidth = `max(56px, calc(${String(sheet.rows.length).length}ch + 0.5rem + 1px))`;
@@ -356,6 +387,10 @@ function SpreadsheetTable({ sheet }: { sheet: ExcelPreviewSheet }) {
       { rowSpan: number; colSpan: number; cell: ExcelPreviewCell | null } | null
     >();
     // Keep merged content visible when its original master is outside the mounted rows.
+    // 日本語: 結合セルの本来の左上セル（master）が描画中の行範囲外にあっても、結合内容が見えるようにする。
+    // 【補足】キー `行:列` → null は「結合に含まれるので描画しない」、オブジェクトは「この位置に
+    // rowSpan/colSpan 付きで描画する」を意味する。結合範囲を描画中の行範囲 [start, end) に切り詰め、
+    // 範囲内の最上行に元の左上セルの内容を表示する。
     for (const merge of sheet.merges) {
       const top = Math.max(start, merge.top);
       const bottom = Math.min(end - 1, merge.bottom);
@@ -450,6 +485,7 @@ function SpreadsheetTable({ sheet }: { sheet: ExcelPreviewSheet }) {
                       style={{
                         ...cell?.style,
                         // Workbook colors need a white canvas, independent of the shell theme.
+                        // 日本語: ブックの色指定は白い背景が前提なので、シェルのテーマ（ダーク等）に関係なく白地・黒字を既定にする。
                         color: cell?.style.color ?? '#000000',
                         backgroundColor:
                           cell?.style.backgroundColor ?? '#ffffff',

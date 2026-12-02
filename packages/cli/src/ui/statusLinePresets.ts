@@ -8,6 +8,17 @@ import nodePath from 'node:path';
 import type { ReasoningEffort } from '@qwen-code/qwen-code-core';
 import { StreamingState } from './types.js';
 
+// 【補足】このファイルの役割: 画面下部のステータスライン（status line）を「プリセット形式」
+// （外部コマンドを実行せず、組み込み項目を選んで並べる方式）で描画するための定義とロジック。
+// - 選択可能な項目 ID と説明（STATUS_LINE_PRESET_ITEMS）
+// - 設定値の正規化（normalizeStatusLinePresetConfig）
+// - 描画用データの組み立て（buildStatusLinePresetData）と 1 行テキスト化（buildStatusLinePresetLines）
+// 主な利用元: hooks/useStatusLine.ts（本番表示）、./status-line-model.ts（/statusline ダイアログ）、
+// components/StatusLineDialog.tsx、opentui/dialogs-statusline.tsx、AppContainer.tsx。
+
+// 【補足】項目 ID の一覧。この配列の並び順が、ステータスライン上の表示順（正規順）になる
+// （orderStatusLinePresetItems 参照）。`as const` で各要素をリテラル型として固定し、
+// 下の StatusLinePresetItemId 型を配列から自動導出できるようにしている。
 export const STATUS_LINE_PRESET_ITEM_IDS = [
   'project-name',
   'git-branch',
@@ -27,6 +38,8 @@ export const STATUS_LINE_PRESET_ITEM_IDS = [
   'session-id',
 ] as const;
 
+// 【補足】`(typeof 配列)[number]` で「配列要素の型」= 'project-name' | 'git-branch' | ... のユニオン型を得る。
+// ID を追加するときは配列に足すだけで型も自動で広がる（Java の enum 定義と値の一覧を一元化するイメージ）。
 export type StatusLinePresetItemId =
   (typeof STATUS_LINE_PRESET_ITEM_IDS)[number];
 
@@ -37,6 +50,10 @@ export interface StatusLinePresetItem {
   defaultSelected?: boolean;
 }
 
+// 【補足】settings.json の ui.statusLine に保存されるプリセット設定の形。
+// type: 'preset' で、コマンド実行型のステータスライン設定と区別する。
+// hideContextIndicator は【推測】プリセット側でコンテキスト使用率を出す場合に、
+// 既存のコンテキスト残量インジケーターを隠すかどうかのフラグ。
 export interface StatusLinePresetConfig {
   type: 'preset';
   items: StatusLinePresetItemId[];
@@ -44,6 +61,8 @@ export interface StatusLinePresetConfig {
   hideContextIndicator?: boolean;
 }
 
+// 【補足】推論（reasoning / thinking）設定の表現。false は明示的にオフ、オブジェクトなら effort（推論強度）を持つ、
+// undefined は未設定。表示上「reasoning off」「<effort>」「何も付けない」を区別するために 3 状態にしている。
 export type StatusLinePresetReasoning =
   | false
   | {
@@ -51,6 +70,8 @@ export type StatusLinePresetReasoning =
     }
   | undefined;
 
+// 【補足】各項目の描画に必要な値をまとめた中間データ。buildStatusLinePresetData() で作り、
+// formatPresetItem() が項目ごとに文字列化する。
 export interface StatusLinePresetData {
   sessionId: string;
   version: string;
@@ -71,6 +92,9 @@ export interface StatusLinePresetData {
   streamingState: StreamingState;
 }
 
+// 【補足】セッション内で使われた全モデルのトークン数を合算する。
+// prompt = 入力トークン、candidates = 出力（生成）トークン（Gemini API 由来の命名）。
+// サブエージェントや fast model など複数モデルを使った場合も合計値として表示するため。
 export function aggregateModelTokens(metrics: {
   models: Record<string, { tokens: { prompt: number; candidates: number } }>;
 }): { totalInputTokens: number; totalOutputTokens: number } {
@@ -83,6 +107,8 @@ export function aggregateModelTokens(metrics: {
   return { totalInputTokens, totalOutputTokens };
 }
 
+// 【補足】ダイアログに表示する各項目のラベル・説明。defaultSelected: true の項目が既定プリセットに含まれる。
+// 'model' だけは ID と表示ラベル（'model-only'）が異なる点に注意。
 export const STATUS_LINE_PRESET_ITEMS: readonly StatusLinePresetItem[] = [
   {
     id: 'project-name',
@@ -174,6 +200,10 @@ const STATUS_LINE_PRESET_ITEM_ID_SET = new Set<string>(
   STATUS_LINE_PRESET_ITEM_IDS,
 );
 
+// 【補足】任意の配列（設定ファイル由来で型が信用できない値も想定し unknown[] で受ける）から、
+// 既知の項目 ID だけを抜き出し、重複を除いて STATUS_LINE_PRESET_ITEM_IDS の順に並べ直す。
+// `(item): item is StatusLinePresetItemId => ...` は型ガード（type predicate）で、
+// filter の結果の型を StatusLinePresetItemId に絞り込める。
 export function orderStatusLinePresetItems(
   items: readonly unknown[],
 ): StatusLinePresetItemId[] {
@@ -187,6 +217,7 @@ export function orderStatusLinePresetItems(
   return STATUS_LINE_PRESET_ITEM_IDS.filter((item) => selectedItems.has(item));
 }
 
+// 【補足】既定のプリセット設定。テーマ色を使い、defaultSelected の項目を正規順で並べる。
 export const DEFAULT_STATUS_LINE_PRESET_CONFIG: StatusLinePresetConfig = {
   type: 'preset',
   useThemeColors: true,
@@ -197,6 +228,12 @@ export const DEFAULT_STATUS_LINE_PRESET_CONFIG: StatusLinePresetConfig = {
   ),
 };
 
+// 【補足】settings から読んだ生の値（unknown）を検証し、正しいプリセット設定に正規化する。
+// - オブジェクトでない、または type !== 'preset' → undefined（プリセット形式ではない）
+// - items が配列なら既知 ID だけに絞って正規順に。配列でなければ既定項目を使う
+//   （items: [] と明示された場合は「何も表示しない」として空配列を尊重する）
+// - useThemeColors は boolean 以外なら既定の true
+// ユーザーが手で編集した設定ファイルの不正値で落ちないための防御的な処理。
 export function normalizeStatusLinePresetConfig(
   raw: unknown,
 ): StatusLinePresetConfig | undefined {
@@ -228,6 +265,7 @@ export function normalizeStatusLinePresetConfig(
   };
 }
 
+// 【補足】小数第 1 位で丸めたパーセント表記。整数なら "42%"、そうでなければ "42.5%"。
 function formatPercent(value: number): string {
   if (!Number.isFinite(value)) {
     return '0%';
@@ -236,6 +274,7 @@ function formatPercent(value: number): string {
   return `${Number.isInteger(rounded) ? rounded.toFixed(0) : rounded}%`;
 }
 
+// 【補足】トークン数を短く表記する（例: 1500 → "1.5k"、2000000 → "2.0m"）。0 以下や非数は "0"。
 export function formatTokenCount(value: number): string {
   if (!Number.isFinite(value) || value <= 0) {
     return '0';
@@ -249,6 +288,8 @@ export function formatTokenCount(value: number): string {
   return String(Math.round(value));
 }
 
+// 【補足】ストリーミング状態を短い実行状態ラベルへ変換する。
+// Idle → Ready、Responding（応答生成中）→ Working、WaitingForConfirmation（ツール実行の承認待ち）→ Confirm。
 export function getRunStateLabel(state: StreamingState): string {
   switch (state) {
     case StreamingState.Idle:
@@ -262,6 +303,7 @@ export function getRunStateLabel(state: StreamingState): string {
   }
 }
 
+// 【補足】モデル表示名の先頭に付く "[プロバイダー名] " を取り除く（例: "[OpenAI] gpt-4o" → "gpt-4o"）。
 function stripProviderPrefix(name: string): string {
   return name.replace(/^\[[^\]]*\]\s*/, '');
 }
@@ -280,6 +322,9 @@ export function formatModelWithReasoning(
   return cleanName;
 }
 
+// 【補足】ブランチ名から PR 番号を推測する（GitHub API などは呼ばない）。
+// 例: "pr-123"、"feature/pull/45"、"pull-request#7-fix" などにマッチし、数字部分を返す。
+// 区切り（先頭・末尾・/ _ -）で囲まれていることを要求し、"sprint123" のような誤検出を避けている。
 export function inferPullRequestNumber(
   branch: string | undefined,
 ): string | undefined {
@@ -292,6 +337,10 @@ export function inferPullRequestNumber(
   return match?.[1];
 }
 
+// 【補足】生の値から描画用データ（StatusLinePresetData）を作る。
+// usedPercentage = 現在のプロンプトトークン数 / コンテキストウィンドウサイズ を小数第 1 位で丸め、
+// 0〜100 の範囲にクランプする（サイズ不明なら 0）。projectName はカレントディレクトリ名。
+// 呼び出し元: hooks/useStatusLine.ts と ./status-line-model.ts の getPreviewData()。
 export function buildStatusLinePresetData(params: {
   sessionId: string;
   version: string | undefined;
@@ -342,6 +391,8 @@ export function buildStatusLinePresetData(params: {
   };
 }
 
+// 【補足】項目 1 つを表示文字列に変換する。表示する意味がない場合（値が 0・未取得など）は
+// undefined を返し、呼び出し側でその項目ごと省略される。
 function formatPresetItem(
   item: StatusLinePresetItemId,
   data: StatusLinePresetData,
@@ -407,12 +458,15 @@ function formatPresetItem(
     case 'session-id':
       return data.sessionId || undefined;
     default: {
+      // 【補足】網羅性チェック。全 ID の case があれば item は never 型になり、
+      // ID を追加して case を書き忘れると `satisfies never` がコンパイルエラーになる。
       item satisfies never;
       return undefined;
     }
   }
 }
 
+// 【補足】設定された項目を正規順に文字列化し、空でないものだけを配列で返す。
 export function buildStatusLinePresetParts(
   config: StatusLinePresetConfig,
   data: StatusLinePresetData,
@@ -433,6 +487,10 @@ export function buildStatusLinePresetLines(
 ): string[] {
   // Dynamic path fields may contain line breaks, but valid horizontal
   // whitespace must survive unchanged.
+  // 動的なパス系フィールド（ディレクトリ名・ブランチ名など）は改行を含みうるが、
+  // 正当な水平方向の空白はそのまま残さなければならない。
+  // 【補足】各部分を " · " で連結し、改行類（\n \r 垂直タブ 改ページ NEL 行区切り 段落区切り）だけを
+  // 空白に置換して必ず 1 行にする。ステータスラインのレイアウト崩れを防ぐため。
   const line = buildStatusLinePresetParts(config, data)
     .join(' \u00b7 ')
     .replace(/[\n\r\v\f\u0085\u2028\u2029]+/g, ' ');

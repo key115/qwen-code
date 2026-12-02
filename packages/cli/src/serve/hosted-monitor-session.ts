@@ -4,6 +4,16 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: セッションの monitor_run レコード（Monitor ツール 1 件分の永続状態）を
+// 状態遷移ごとにジャーナルへコミットする HostedMonitorSession を実装する。
+// 状態遷移の流れ（run.execution）:
+//   admit: intent → dispatchStarted: dispatch_started → attach: running_attached
+//   → observe（観測の追加、何度でも）→ settleQuiet/settleFailed/settleStopRequested: settled
+//   （開始前の失敗は not_started_proven、ランタイム喪失時は blockedRuntimeLost: outcome_unknown →
+//    rebuildFromRuntimeLost で running_attached に戻せる）
+// 書き込みは writes の Promise チェーンで直列化し、commandId（monitorId と revision）で冪等にしている。
+// 主な利用元: hosted-harness-session/session-open.ts（new HostedMonitorSession(...)）、
+// hosted-monitor-loop.ts（HostedMonitorLoop が各遷移を呼ぶ）、hosted-shell-publisher.ts（advanceOutput()）。
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { parseMonitorRun } from '@qwen-code/qwen-code-core/managed-runtime/managed-extension-record.js';
@@ -36,8 +46,17 @@ import {
 // proven end. Writes are serialized and replay-safe by command id, exactly
 // like the Shell orchestrator. See
 // docs/design/2026-10-03-managed-shell-monitor-runtime.md.
+//
+// 日本語
+// #12827 の H3: セッションの monitor_run レコードの hosted オーケストレーター。HostedChildRunSession の鏡像。
+// managed-runtime ワーカーが監視ループを持ち、二重経路（dual path）ではすべての成果物レコードを hosted の
+// authority に置くので、この経路（funnel）は監視の事実が届くたびにレコードの行をコミットする:
+// 開始呼び出しの意図はあらゆる副作用より前に、配送と一度だけ設定される開始受領証は監視の開始後に、
+// 観測は紐付け（attach）中だけ・後戻りしない水位（watermark）付きで、確定は実行の終了が証明されたときだけ。
+// 書き込みは直列化され、Shell オーケストレーターとまったく同じく command id によってリプレイ安全である。
+// docs/design/2026-10-03-managed-shell-monitor-runtime.md を参照。
 
-/** The narrow authority/resource pair a HostedMonitorSession commits through. */
+/** The narrow authority/resource pair a HostedMonitorSession commits through. （HostedMonitorSession がコミットに使う、最小限の authority とリソースの組） */
 export interface HostedMonitorStore {
   readonly authority: {
     extensionRecord(
@@ -56,14 +75,18 @@ export interface HostedMonitorStore {
   };
 }
 
+// 【補足】監視を実行するランタイムの束縛（どのランタイムの何世代目か）。
 export interface MonitorRuntimeBinding {
   readonly runtimeBindingId: string;
-  /** Decimal text, so a 64-bit value never passes through Number. */
+  /** Decimal text, so a 64-bit value never passes through Number. （10 進文字列。64 ビット値が Number（倍精度浮動小数点）を経由して精度を失わないようにする） */
   readonly generation: string;
 }
 
+// 【補足】コミットの主体（actor）。サーバー内部の信頼された入口からの書き込みであることを示す。
 const TRUSTED: ManagedSessionActor = { class: 'trusted_entry' };
 
+// 【補足】レコード内容の SHA-256。commitExtensionRecord の contentDigest に使い、同じ commandId で
+// 異なる内容がコミットされるのをジャーナル側で検出できるようにする。
 function digest(record: unknown): string {
   return createHash('sha256').update(JSON.stringify(record)).digest('hex');
 }
@@ -72,6 +95,12 @@ function digest(record: unknown): string {
 // be restarted after a Runtime loss — anything else keeps its blocked
 // holds, so the answer the session gives stays accurate rather than
 // invented. See docs/design/2026-10-03-managed-shell-monitor-runtime.md.
+//
+// 日本語
+// H3 の再構築方針: ランタイム喪失後に再起動してよいのは、コマンドが読み取り専用と分かっている
+// Monitor だけである — それ以外はブロック状態の保持を続けるので、セッションが返す答えは
+// でっち上げではなく正確なままになる。docs/design/2026-10-03-managed-shell-monitor-runtime.md を参照。
+// 【補足】読み取り専用かどうかはシェルの AST（構文木）解析で判定する（isShellCommandReadOnlyASTInDirectory）。
 export async function monitorRebuildAllowed(
   command: string,
   cwd: string,
@@ -80,6 +109,8 @@ export async function monitorRebuildAllowed(
   return isShellCommandReadOnlyASTInDirectory(command, cwd);
 }
 
+// 【補足】writes は直前の書き込みの完了を表す Promise。commit() は必ずこの後ろに繋げるので、
+// 同じセッション内の monitor_run の書き込みは発行順に 1 つずつ実行される（非同期処理の直列化）。
 export class HostedMonitorSession {
   private writes: Promise<void> = Promise.resolve();
 
@@ -88,7 +119,7 @@ export class HostedMonitorSession {
     private readonly key: ManagedSessionKey,
   ) {}
 
-  /** The last committed body of one Monitor, parsed. */
+  /** The last committed body of one Monitor, parsed. （1 つの Monitor の最後にコミットされた本体をパースしたもの） */
   record(monitorId: string): MonitorRun | undefined {
     const existing = this.store.authority.extensionRecord(
       'monitor_run',
@@ -97,12 +128,12 @@ export class HostedMonitorSession {
     return existing ? parseMonitorRun(existing.record) : undefined;
   }
 
-  /** The Session resource store notification bodies publish through. */
+  /** The Session resource store notification bodies publish through. （通知本文の公開に使うセッションのリソースストア） */
   get resourceStore(): HostedMonitorStore['resources'] {
     return this.store.resources;
   }
 
-  /** Revision 1: the watch call's intent, before any physical side effect. */
+  /** Revision 1: the watch call's intent, before any physical side effect. （リビジョン 1: 監視呼び出しの意図。物理的な副作用より前に記録する） */
   async admit(params: {
     readonly monitorId: string;
     readonly ownerScopeId: string;
@@ -112,6 +143,8 @@ export class HostedMonitorSession {
     readonly idleTimeoutMs: number;
     readonly debounceMs: number;
   }): Promise<ManagedSessionDurableRef> {
+    // 【補足】コマンド引数を先にリソースとして公開し、その参照（commandRef）をレコードに入れる。
+    // レコード本体には大きな引数を直接埋め込まない。
     const commandRef = await this.store.resources.publish(
       'managed-tool-args',
       Buffer.from(JSON.stringify(params.args), 'utf8'),
@@ -145,7 +178,7 @@ export class HostedMonitorSession {
     return commandRef;
   }
 
-  /** The watch call was dispatched onto a Runtime binding. */
+  /** The watch call was dispatched onto a Runtime binding. （監視呼び出しがランタイム束縛へ配送された） */
   dispatchStarted(
     monitorId: string,
     runtime: MonitorRuntimeBinding,
@@ -156,7 +189,7 @@ export class HostedMonitorSession {
     }));
   }
 
-  /** The watch is running under its binding; the start receipt sets once. */
+  /** The watch is running under its binding; the start receipt sets once. （監視が束縛の下で動いている。開始受領証は一度だけ設定される） */
   attach(
     monitorId: string,
     runtime: MonitorRuntimeBinding,
@@ -180,12 +213,14 @@ export class HostedMonitorSession {
     });
   }
 
-  /** An accepted observation, only while attached, sequence moving forward. */
+  /** An accepted observation, only while attached, sequence moving forward. （受理された観測。紐付け中だけ受け付け、観測番号は前進のみ） */
   observe(
     monitorId: string,
     observation: Record<string, unknown>,
     notification?: { readonly input: ManagedSessionInputRequest },
   ): Promise<void> {
+    // 【補足】observationSequence を 1 進め、通知入力がある場合は notifiedThrough も同じ番号まで進める。
+    // 通知入力（notification.input）はレコードと同じトランザクションでコミットされる。
     return this.commit(
       monitorId,
       async (previous) => {
@@ -207,7 +242,7 @@ export class HostedMonitorSession {
     );
   }
 
-  /** The output manifest advanced; only ever along this capture's lineage. */
+  /** The output manifest advanced; only ever along this capture's lineage. （出力マニフェストが進んだ。常にこのキャプチャの系譜（lineage）に沿ってのみ進む） */
   advanceOutput(
     monitorId: string,
     outputRef: ManagedSessionDurableRef,
@@ -218,6 +253,10 @@ export class HostedMonitorSession {
       // higher revision from another capture would chain the record's
       // output to bytes that do not exist there, and a skipped revision
       // loses pages — both are funnel wiring faults, not delivery noise.
+      // 【補足】（上の 5 行の訳）まったく同じ参照のリプレイは、既に deep-equal によるスキップが扱う no-op である。
+      // それ以外はこのキャプチャの続きでなければならない。別のキャプチャのより高いリビジョンは、レコードの出力を
+      // そこに存在しないバイト列に繋げてしまい、リビジョンの飛ばしはページを失う — どちらも配送の揺らぎではなく
+      // 経路（funnel）の配線ミスである。
       if (
         previous.outputRef !== null &&
         isDeepStrictEqual(previous.outputRef, outputRef)
@@ -243,9 +282,10 @@ export class HostedMonitorSession {
     });
   }
 
-  /** A started watch ended on its own terms. */
+  /** A started watch ended on its own terms. （開始した監視が自身の条件で終了した） */
   settleQuiet(
     monitorId: string,
+    // 【補足】`Extract<U, T>` はユニオン型 U から T に当てはまるメンバーだけを取り出す組み込みのユーティリティ型。
     stopReason: Extract<
       MonitorStopReason,
       'exited' | 'max_events' | 'idle_timeout'
@@ -257,6 +297,8 @@ export class HostedMonitorSession {
       // A terminal state carries no recovery reason: the record the contract
       // admits for `settled` names none, and a park or a rebuild leaves one
       // behind that this settlement is exactly the evidence for (#13856).
+      // 【補足】（上の 3 行の訳）終端状態は復旧理由を持たない: 契約が `settled` に許すレコードは理由を持たず、
+      // 保留や再構築が残した理由は、まさにこの確定がその証跡になっている（#13856）。
       run: {
         ...previous.run,
         state: 'settled',
@@ -266,7 +308,7 @@ export class HostedMonitorSession {
     }));
   }
 
-  /** A proven failure; a never-started failure lands on not_started_proven. */
+  /** A proven failure; a never-started failure lands on not_started_proven. （証明済みの失敗。開始しなかった失敗は not_started_proven になる） */
   settleFailed(
     monitorId: string,
     params: {
@@ -294,6 +336,11 @@ export class HostedMonitorSession {
    * blocks accurately with runtime_lost until a read-only rebuild (or
    * a close drain) decides what happens next. The project view reads
    * degraded meanwhile; the Runtime binding stays named as lost.
+   *
+   * 日本語
+   * 監視のランタイムが失われ、その終了を証明するものが何も無い: 実行は runtime_lost で正確にブロックされ、
+   * 読み取り専用の再構築（またはクローズ時の排出）が次に何が起きるかを決めるまでその状態のままになる。
+   * その間プロジェクトビューは劣化（degraded）として読まれ、ランタイム束縛は失われたものとして名前が残る。
    */
   blockedRuntimeLost(monitorId: string): Promise<void> {
     return this.revise(monitorId, (previous) => ({
@@ -313,6 +360,11 @@ export class HostedMonitorSession {
    * the observation watermark never replays what it already covered.
    * Every other state refuses because the H0b rule says a rebuild
    * starts from outcome_unknown and from no other line.
+   *
+   * 日本語
+   * runtime_lost からの再構築に限り、かつそのときだけ: 新しいランタイム世代が新たな監視を開始し、
+   * 自身の開始受領証を作り、観測の水位は既にカバーしたものを再生しない。
+   * それ以外の状態はすべて拒否する。H0b の規則が「再構築は outcome_unknown から始まり、他の行からは始まらない」と定めているため。
    */
   async rebuildFromRuntimeLost(
     monitorId: string,
@@ -346,7 +398,7 @@ export class HostedMonitorSession {
     }));
   }
 
-  /** The stop call was honored; `notifiedThrough` may still advance after. */
+  /** The stop call was honored; `notifiedThrough` may still advance after. （停止呼び出しが受け入れられた。この後も `notifiedThrough` は進むことがある） */
   settleStopRequested(monitorId: string): Promise<void> {
     return this.revise(monitorId, (previous) => ({
       ...previous,
@@ -360,6 +412,7 @@ export class HostedMonitorSession {
     }));
   }
 
+  // 【補足】revise/reviseAsync は「既存レコードがある前提で、前の状態から次の状態を作る」ための薄いラッパー。
   private revise(
     monitorId: string,
     step: (previous: MonitorRun) => MonitorRun,
@@ -378,6 +431,13 @@ export class HostedMonitorSession {
     });
   }
 
+  // 【補足】すべての書き込みの共通処理。
+  // 1. 直前の書き込みの完了を待つ（this.writes.then）
+  // 2. 最新のレコードを読み、record（値または「前の状態→次の状態」の関数）から次の状態を作る
+  // 3. 前と完全に同じで通知入力も無ければ書き込まない（リプレイ時の no-op）
+  // 4. commandId は新規なら monitorId、更新なら `${monitorId}:${次のリビジョン}` とし、冪等にコミットする
+  // this.writes には失敗を握りつぶした Promise を入れ、1 回の失敗で以後の書き込みが全部止まらないようにする
+  // （呼び出し元には失敗する可能性のある write 自体を返す）。
   private commit(
     monitorId: string,
     record:

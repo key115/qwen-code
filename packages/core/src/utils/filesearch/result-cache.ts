@@ -10,7 +10,7 @@ import picomatch from 'picomatch';
 // 同じクエリの再検索を即座に返すだけでなく、「foo」→「foobar」のように入力が伸びていく
 // インクリメンタル検索で、前回の絞り込み結果を検索母集団として再利用できるようにする。
 // 呼び出し元: packages/core/src/utils/filesearch/fileSearch.ts（buildResultCache() で生成し、
-// search() で get()/set() を呼ぶ）。キャッシュはクロールし直すたびに作り直される（無効化 API は無い）。
+// search() で get()/set() を呼ぶ）。キャッシュは initialize()（クロール）のたびに新しく作られる（個別の無効化 API は無い）。
 
 /**
  * Implements an in-memory cache for file search results.
@@ -104,7 +104,7 @@ export class ResultCache {
    *
    * 日本語
    * 検索結果をキャッシュに保存する。
-   * 【補足】件数上限や有効期限（TTL）は無い。キャッシュインスタンス自体が再クロール時に作り直される。
+   * 【補足】件数上限や有効期限（TTL）は無い。インスタンス自体が fileSearch.ts の initialize()（クロール）時に作り直される。
    * @param query The search query pattern. （検索クエリのパターン）
    * @param results The matching file paths to cache. （キャッシュするマッチしたファイルパス）
    */

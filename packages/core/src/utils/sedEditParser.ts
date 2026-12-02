@@ -367,7 +367,9 @@ function hasLeadingBracketLiteral(pattern: string): boolean {
 // プロパティ/コードポイントのエスケープになる。そのためシミュレーションは、本物の sed なら拒否するか
 // 変更しないファイルを書き換えてしまう。`\0` は逆のケースで、ES 正規表現では NUL、sed ではリテラルの `0`。
 // 拒否すれば本物の sed にフォールバックする。これは意味が食い違う構文に対するこのモジュールの方針である。
-// 【補足】正規表現には \< \>（単語境界）や \d \w \s 等も含まれる。これらも GNU sed と JS で解釈が異なる。
+// 【補足】正規表現は \< \> \d \D \w \W \s \S も拒否する。これらは sed の実装（GNU / BSD）によって
+// 意味が異なるか JS と一致しない（例: GNU sed の \< \> は単語境界で JS の u フラグ付き正規表現では構文エラー、
+// GNU sed の \d は 10 進の文字コード指定 `\dNNN` で JS の数字クラスとは別物）。
 function hasSedJavascriptDivergentEscape(pattern: string): boolean {
   return /\\[0<>dDwWsSpPu]/u.test(pattern);
 }

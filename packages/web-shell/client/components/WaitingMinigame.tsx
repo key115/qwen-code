@@ -52,6 +52,17 @@ import {
 } from '../utils/waitingSnake';
 import styles from './WaitingMinigame.module.css';
 
+// 【補足】このファイルの役割: エージェントの応答待ち中に表示できる小さなカード UI。
+// - 「アクティビティ」ビュー: GitHub の草（contribution graph）風のヒートマップで日ごとのメッセージ数を表示し、
+//   セルをクリックすると該当メッセージへジャンプする。
+// - 「トークン」ビュー: 入力/出力/キャッシュのトークン使用量とコンテキストウィンドウ使用率を表示する。
+// - gamesEnabled のとき、一定時間後にヒートマップ上へゲーム開始ボタンが現れ、テトリス風ゲームか
+//   スネークゲームをランダムに起動する（ゲームのロジック本体は ../utils/waitingMinigame.ts と
+//   ../utils/waitingSnake.ts の純粋関数。このファイルはタイマー駆動・キー入力・描画を担当）。
+// - 呼び出し元: client/App.tsx（WaitingMinigame と開閉ボタン WaitingMinigameButton）。
+// - タッチ主体の端末（coarse pointer）では何も表示しない。
+
+// 【補足】localStorage に保存するキー（ベストスコアとサウンド ON/OFF）と、ライン消去通知の表示時間。
 const BEST_SCORE_KEY = 'qwen-code-web-shell-waiting-minigame-best';
 const SNAKE_BEST_SCORE_KEY = 'qwen-code-web-shell-waiting-minigame-snake-best';
 const SOUND_KEY = 'qwen-code-web-shell-waiting-minigame-sound';
@@ -60,13 +71,18 @@ const CELLS = Array.from(
   { length: WAITING_MINIGAME_ROWS * WAITING_MINIGAME_COLS },
   (_, index) => index,
 );
+// 【補足】ゲーム開始ボタンをヒートマップ上に置く既定のセル位置（中央）。実際は後述の effect で
+// 最も活動の少ない日のセルにランダムで移動する。
 const QWEN_CELL_INDEX = Math.floor(WAITING_ACTIVITY_CELLS / 2);
 // 文字出现后整体飞向右侧堆，落定后再切到游戏面板
+// （日本語訳: 文字が表示された後、全体が右側の積み上げ〔ブロックの山〕へ飛んでいき、着地してからゲーム画面に切り替える）
 const INTRO_FLIGHT_MS = 750;
 const INTRO_LAND_MS = 1_270;
 const INTRO_MS = 1_700;
 // 贪吃蛇没有右侧堆，文字停留后直接进入游戏
+// （日本語訳: スネークゲームには右側の積み上げが無いので、文字をしばらく表示した後そのままゲームに入る）
 const INTRO_SNAKE_MS = 1_250;
+// 【補足】イントロで「QWEN CODE」を描くための 4×5 ドットフォント。'1' が点灯セル。
 const INTRO_FONT: Record<string, readonly string[]> = {
   Q: ['1111', '1001', '1001', '1011', '1111'],
   W: ['1001', '1001', '1001', '1011', '1111'],
@@ -77,6 +93,8 @@ const INTRO_FONT: Record<string, readonly string[]> = {
   D: ['1110', '1001', '1001', '1001', '1110'],
 };
 
+// 【補足】INTRO_FONT から「QWEN CODE」の点灯セルのインデックス集合（行×列数＋列）を作る。
+// 左から 2 列目、上から 1 行下げて描き、文字間は 1 列、空白は 2 列空ける。
 function buildIntroCells(): ReadonlySet<number> {
   const cells = new Set<number>();
   let col = 2;
@@ -104,6 +122,11 @@ const INTRO_CELLS = buildIntroCells();
 /**
  * 每个字符方块飞向右侧堆里高度最接近的格子，保持大致水平移动，
  * 同高候选中按源列轮换，避免所有方块叠到同一格。
+ *
+ * 日本語
+ * 各文字ブロックを、右側の積み上げの中で高さ（行）が最も近いセルへ飛ばし、おおむね水平に移動させる。
+ * 同じ高さの候補が複数ある場合は元のセル番号に応じて順に割り振り、全ブロックが同じセルに重ならないようにする。
+ * 【補足】戻り値は「元セル → 着地先セル」の Map。描画時に CSS 変数 --intro-dx/--intro-dy として使われる。
  */
 function buildIntroFlight(
   targets: readonly number[],
@@ -131,9 +154,13 @@ function buildIntroFlight(
   return flight;
 }
 
+// 【補足】カードに表示中の画面。heatmap/tokens は情報表示、intro はゲーム開始前のアニメーション、
+// tetris/snake はゲーム本体。
 type CardView = 'heatmap' | 'tokens' | 'intro' | 'tetris' | 'snake';
 type GameKind = 'tetris' | 'snake';
 
+// 【補足】localStorage の読み書きは、プライベートブラウズや埋め込み環境で例外になり得るため、
+// すべて try/catch で包み、失敗時は既定値（スコア 0、サウンド ON）に倒す。
 function readBestScore(key: string): number {
   try {
     const raw = window.localStorage.getItem(key);
@@ -149,6 +176,7 @@ function writeBestScore(key: string, value: number): void {
     window.localStorage.setItem(key, String(value));
   } catch {
     // localStorage can be unavailable in private or embedded contexts.
+    // （localStorage はプライベートモードや埋め込みコンテキストでは使えないことがある。）
   }
 }
 
@@ -166,9 +194,12 @@ function writeSoundEnabled(value: boolean): void {
     window.localStorage.setItem(SOUND_KEY, value ? '1' : '0');
   } catch {
     // localStorage can be unavailable in private or embedded contexts.
+    // （localStorage はプライベートモードや埋め込みコンテキストでは使えないことがある。）
   }
 }
 
+// 【補足】`new () => AudioContext` は「引数なしで new できるコンストラクタ」を表す型。
+// 古い Safari はプレフィックス付きの webkitAudioContext しか持たないため、両方を探す。
 type AudioContextConstructor = new () => AudioContext;
 
 function audioContextConstructor(): AudioContextConstructor | undefined {
@@ -179,6 +210,8 @@ function audioContextConstructor(): AudioContextConstructor | undefined {
   return scope.AudioContext ?? scope.webkitAudioContext;
 }
 
+// 【補足】キー入力の対象が入力欄・エディタ（CodeMirror の .cm-content、Lexical、ProseMirror など）か判定する。
+// 入力中の矢印キーやスペースをゲーム操作として奪わないためのガード。
 function isEditableTarget(target: EventTarget | null): boolean {
   if (!(target instanceof Element)) return false;
   if (target instanceof HTMLElement && target.isContentEditable) return true;
@@ -195,12 +228,15 @@ function isVisibilityHidden(): boolean {
   );
 }
 
+// 【補足】ヒートマップのセルの濃さ（0〜4）を、その日の件数と最大件数の比から求める。
+// 件数 0 は 0（空）、それ以外は最低 1 にして「少しでも活動があった日」を見分けられるようにする。
 function activityLevel(day: WaitingActivityDay, maxCount: number): number {
   if (day.count <= 0) return 0;
   if (maxCount <= 0) return 1;
   return Math.min(4, Math.max(1, Math.ceil((day.count / maxCount) * 4)));
 }
 
+// 【補足】スネークの操作キー（矢印キーまたは WASD）を進行方向に変換する。該当しなければ undefined。
 function snakeDirectionForKey(key: string): WaitingSnakeDirection | undefined {
   switch (key) {
     case 'ArrowUp':
@@ -229,14 +265,16 @@ export interface WaitingMinigameProps {
   onClose: () => void;
   activity?: readonly WaitingActivityDay[];
   tokenUsage?: WaitingTokenUsage;
-  /** Jump to the message that represents the clicked activity bucket. */
+  /** Jump to the message that represents the clicked activity bucket. （クリックされたアクティビティの区間〔日〕を代表するメッセージへジャンプする） */
   onSelectActivity?: (messageId: string) => void;
-  /** Game entry is opt-in; the activity and token views are always available. */
+  /** Game entry is opt-in; the activity and token views are always available. （ゲームの入口はオプトイン。アクティビティとトークンのビューは常に利用できる） */
   gamesEnabled?: boolean;
-  /** Delay before the game entry appears; the product default is 5s. */
+  /** Delay before the game entry appears; the product default is 5s. （ゲームの入口が現れるまでの遅延。製品の既定値は 5 秒） */
   entryDelayMs?: number;
 }
 
+// 【補足】カード本体のコンポーネント。open=表示するか、onClose=閉じる要求、activity=日別の活動データ、
+// tokenUsage=トークン使用量。状態は「表示中ビュー」「2 つのゲーム状態」「イントロ演出」「タイマー類」から成る。
 export function WaitingMinigame({
   open,
   onClose,
@@ -251,6 +289,9 @@ export function WaitingMinigame({
   const [game, setGame] = useState<WaitingMinigameState>(() =>
     createWaitingMinigame(),
   );
+  // 【補足】ゲーム状態は useState（描画用）と useRef（最新値の参照用）の二重管理。setInterval や
+  // keydown ハンドラのクロージャは古い state を掴んだままになる（stale closure）ため、
+  // 常に ref から最新状態を読み、apply()/applySnake() で両方を同時に更新する。
   const gameRef = useRef(game);
   const [snake, setSnake] = useState<WaitingSnakeState>(() =>
     createWaitingSnake(),
@@ -282,6 +323,8 @@ export function WaitingMinigame({
   const audioContext = useRef<AudioContext | undefined>(undefined);
   const rootRef = useRef<HTMLDivElement | null>(null);
   const soundRef = useRef(sound);
+  // 【補足】previous* は直前の値を覚えておき、「ライン数が増えた」「ゲームオーバーになった瞬間」などの
+  // 変化を検出して効果音や通知を出すために使う。
   const previousCleared = useRef(game.cleared);
   const previousOver = useRef(game.over);
   const previousSnakeScore = useRef(snake.score);
@@ -310,6 +353,8 @@ export function WaitingMinigame({
     soundRef.current = sound;
   }, [sound]);
 
+  // 【補足】Web Audio API でサイン波の短い音を鳴らす（音源ファイル不要）。kind ごとに音階の並びが異なり、
+  // 各音は 0.08 秒ずつずらして開始し、ゲインを指数的に立ち上げ・減衰させて「ピッ」という音にする。
   const playSound = useCallback((kind: 'clear' | 'over' | 'toggle') => {
     if (!soundRef.current) return;
     const context = audioContext.current;
@@ -334,9 +379,12 @@ export function WaitingMinigame({
       });
     } catch {
       // Audio is decorative; a blocked context must not break the game.
+      // （音は装飾にすぎないので、AudioContext がブロックされてもゲームを壊してはならない。）
     }
   }, []);
 
+  // 【補足】ブラウザの自動再生ポリシーにより、AudioContext はユーザー操作（クリック等）の中で
+  // 作成/resume する必要がある。そのためゲーム開始やサウンド切替のタイミングで呼ぶ。
   const ensureAudio = useCallback(() => {
     if (audioContext.current) {
       void audioContext.current.resume?.();
@@ -365,6 +413,7 @@ export function WaitingMinigame({
     setSnake(next);
   }, []);
 
+  // 【補足】イントロ演出用の 3 つのタイマーをすべて解除し、演出状態を初期化する。
   const cancelIntro = useCallback(() => {
     if (introTimer.current !== undefined) {
       window.clearTimeout(introTimer.current);
@@ -383,6 +432,8 @@ export function WaitingMinigame({
     setIntroLanded(false);
   }, []);
 
+  // 【補足】open が切り替わった時だけ動く。開いたらヒートマップから表示し、閉じたら進行中の
+  // ゲームを一時停止する（閉じている間にゲームが進まないように）。
   useEffect(() => {
     if (previousOpen.current === open) return;
     previousOpen.current = open;
@@ -404,6 +455,9 @@ export function WaitingMinigame({
     if (view !== 'heatmap') setHoveredCell(null);
   }, [view]);
 
+  // 【補足】ゲームループ: 表示中・タブが可視・非停止の間だけ setInterval で tick を進める。
+  // 間隔は消去ライン数（スネークはスコア）に応じて短くなり、難易度が上がる。依存値が変わると
+  // クリーンアップで古いインターバルを止めて張り直す。
   useEffect(() => {
     if (!open || !documentVisible || view !== 'tetris') return;
     if (game.paused || game.over) return;
@@ -438,6 +492,7 @@ export function WaitingMinigame({
     applySnake,
   ]);
 
+  // 【補足】ブラウザのタブが非表示になったら（visibilitychange）、進行中のゲームを自動で一時停止する。
   useEffect(() => {
     if (!open) return;
     const onVisibility = () => {
@@ -461,6 +516,7 @@ export function WaitingMinigame({
     return () => document.removeEventListener('visibilitychange', onVisibility);
   }, [open, view, apply, applySnake]);
 
+  // 【補足】カードを開いてから entryDelayMs 経過後にゲーム開始ボタンを出す（すぐには遊べない演出）。
   useEffect(() => {
     if (!open || !gamesEnabled) return;
     setQwenEntryReady(false);
@@ -491,6 +547,7 @@ export function WaitingMinigame({
     setQwenEntryReady(false);
   }, [gamesEnabled, cancelIntro]);
 
+  // 【補足】ゲーム開始ボタンの位置を、未来でない日のうち件数が最小の日（同数ならランダム）のセルに決める。
   useEffect(() => {
     if (!qwenEntryReady) return;
     const days = activityRef.current;
@@ -511,6 +568,7 @@ export function WaitingMinigame({
     if (index !== undefined) setQwenCellIndex(index);
   }, [qwenEntryReady]);
 
+  // 【補足】ベストスコアの更新と localStorage への保存。
   useEffect(() => {
     if (game.score > best) {
       setBest(game.score);
@@ -525,6 +583,7 @@ export function WaitingMinigame({
     }
   }, [snake.score, snakeBest]);
 
+  // 【補足】ライン消去を検出したら「n ライン消去 +スコア」の通知を NOTICE_MS だけ表示し効果音を鳴らす。
   useEffect(() => {
     if (game.cleared > previousCleared.current) {
       const count = game.cleared - previousCleared.current;
@@ -547,6 +606,7 @@ export function WaitingMinigame({
     previousSnakeOver.current = snake.over;
   }, [snake.score, snake.over, playSound]);
 
+  // 【補足】アンマウント時の後始末: 残っているタイマーを全解除し、AudioContext を閉じる。
   useEffect(() => {
     return () => {
       if (noticeTimer.current !== undefined) {
@@ -565,6 +625,7 @@ export function WaitingMinigame({
         void audioContext.current?.close?.();
       } catch {
         // Ignore teardown errors from an already-closed context.
+        // （既に閉じられたコンテキストの後始末で出るエラーは無視する。）
       }
     };
   }, []);
@@ -597,6 +658,10 @@ export function WaitingMinigame({
     else if (view === 'tetris') restartTetris();
   }, [restartSnake, restartTetris, view]);
 
+  // 【補足】イントロ演出からゲームを始める。
+  // - スネーク: 文字を INTRO_SNAKE_MS 表示した後にゲーム開始。
+  // - テトリス: (1) 初期ブロックの山（cluster）を生成 → (2) INTRO_FLIGHT_MS で文字が山へ飛び始める
+  //   （settling）→ (3) INTRO_LAND_MS で着地表示（landed）→ (4) INTRO_MS で山を初期盤面としてゲーム開始。
   const beginIntroGame = useCallback(
     (kind: GameKind) => {
       cancelIntro();
@@ -644,6 +709,13 @@ export function WaitingMinigame({
     }
   }, [ensureAudio, playSound, sound]);
 
+  // 【補足】キーボード操作（window 全体の keydown を購読）:
+  // - Escape: カードを閉じる。ただしダイアログ内で押された場合はダイアログ側に任せる。
+  // - 修飾キー付き・入力欄内・カード内のボタン上での Space/Enter はゲーム操作にしない。
+  // - Space: 一時停止/再開、Enter: ゲームオーバー時に再開始。
+  // - テトリス: ↑↓で移動、→でハードドロップ、←で回転。重力が右（列の増える方向）へ働く「横向きテトリス」
+  //   （../utils/waitingMinigame.ts 参照）なので、通常のテトリスとキー配置が 90 度回っている。
+  // - スネーク: 矢印/WASD で方向転換。
   useEffect(() => {
     if (!open || coarsePointer) return;
     const onKeyDown = (event: KeyboardEvent) => {
@@ -741,6 +813,7 @@ export function WaitingMinigame({
     restartActiveGame,
   ]);
 
+  // 【補足】UI 言語から日付表示用のロケールを決め、Intl.DateTimeFormat を useMemo でキャッシュする。
   const locale =
     language === 'zh-CN'
       ? 'zh-CN'
@@ -776,6 +849,8 @@ export function WaitingMinigame({
       time: formatDay(day.startAt),
       count: day.count,
     });
+  // 【補足】ヒートマップ下部の月ラベル。各週（列）について、前週から月が変わった、または週の途中で
+  // 月が変わった場合にその月名を出す。最初の週は 1 週間後も同じ月なら月名を出す。
   const monthOf = (index: number) =>
     days[index] ? new Date(days[index]!.startAt).getMonth() : undefined;
   const monthLabels = Array.from(
@@ -806,6 +881,7 @@ export function WaitingMinigame({
     hoveredCell !== null ? Math.floor(hoveredCell / WAITING_ACTIVITY_DAYS) : 0;
   const totalTokens = tokenUsage.input + tokenUsage.output;
   const hasTokenUsage = totalTokens > 0 || tokenUsage.cached > 0;
+  // 【補足】コンテキストウィンドウの使用率（%）。上限値が無いときは 0 にしてバーを表示しない。
   const contextPercent =
     tokenUsage.contextLimit && tokenUsage.contextLimit > 0
       ? Math.min(
@@ -814,6 +890,9 @@ export function WaitingMinigame({
         )
       : 0;
 
+  // 【補足】描画構成: ヘッダー（戻る/閉じるボタン・タイトル・サウンド切替）→ タブ（ヒートマップ/トークン）
+  // → 本体（view に応じて intro/heatmap/tokens/tetris/snake のいずれか）→ フッター（月ラベルやスコア）。
+  // ゲーム盤面は CSS グリッドの各セルに data-state を付け、見た目は CSS 側で決める。
   return (
     <div
       ref={rootRef}
@@ -1287,6 +1366,7 @@ export interface WaitingMinigameButtonProps {
   onToggle: () => void;
 }
 
+// 【補足】カードの開閉ボタン（ヒートマップ風アイコン）。タッチ主体の端末では表示しない。
 export function WaitingMinigameButton({
   open,
   onToggle,
@@ -1308,6 +1388,7 @@ export function WaitingMinigameButton({
   );
 }
 
+// 【補足】以下はインライン SVG のアイコン。SoundIcon は muted に応じて × 印か音波を描く。
 function HeatmapIcon() {
   return (
     <svg viewBox="0 0 20 20" width="15" height="15" aria-hidden>

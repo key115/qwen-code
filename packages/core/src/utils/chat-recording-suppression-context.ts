@@ -6,13 +6,14 @@
 
 import { AsyncLocalStorage } from 'node:async_hooks';
 
-// 【補足】このファイルの役割: 「この非同期処理の範囲ではチャット記録（セッション記録・テレメトリの
-// ログ出力）を抑止する」というフラグを AsyncLocalStorage で伝搬させる。
+// 【補足】このファイルの役割: 「この非同期処理の範囲ではチャット記録（セッションの永続ログへの書き込み。
+// 例: UI テレメトリイベントの記録）を抑止する」というフラグを AsyncLocalStorage で伝搬させる。
 // AsyncLocalStorage は Java の ThreadLocal に相当するが、await 等の非同期チェーン単位で値が引き継がれる。
 // 主な利用箇所:
-// - packages/core/src/agents/forkedAgent.ts: フォークしたエージェントの実行を
-//   runWithChatRecordingSuppressed() で包み、本体セッションの記録に混ざらないようにする。
-// - packages/core/src/telemetry/loggers.ts など: isChatRecordingSuppressed() が true なら記録をスキップ。
+// - packages/core/src/agents/forkedAgent.ts: params.suppressChatRecording 指定時に、フォークしたエージェントの
+//   実行を runWithChatRecordingSuppressed() で包み、本体セッションの記録に混ざらないようにする。
+// - packages/core/src/telemetry/loggers.ts（recordUiTelemetryEventToChat）、tool-lifecycle.ts など:
+//   isChatRecordingSuppressed() が true ならチャット記録への書き込みをスキップ。
 const chatRecordingSuppressionContext = new AsyncLocalStorage<boolean>();
 
 // 【補足】現在の非同期コンテキストで記録抑止が有効か。run() の外では getStore() が undefined なので false。

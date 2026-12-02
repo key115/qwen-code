@@ -22,6 +22,30 @@
  *  - modal confirmations (shell-command / generic yes-no), which need to
  *    render and await a dialog — reached through `confirmations`.
  * Everything else the host answers from its own fields.
+ *
+ * 日本語
+ * OpenTUI バックエンド向けの {@link OpenTuiCommandHost} + {@link SessionSwitchHost} の具象実装。
+ * スラッシュコマンドのディスパッチャーや `/resume`・`/branch` の処理が操作対象とする状態を持つ。
+ *
+ * React の state ではなく素のクラスにしている理由: {@link OpenTuiSlashDispatcher} は 1 回だけ
+ * 構築されてホストへの参照を 1 つ保持し続けるので、ホストは「アクセサが常に最新値を読む」
+ * 安定したオブジェクトでなければならない。描画側（app-shell）は {@link subscribe}/{@link getVersion}
+ * で購読し、getter で値を読み直す。したがってこのクラスはコマンドコンテキストが期待する
+ * フィールドだけをちょうど所有し、React 側に重複したストアを持たない。
+ *
+ * 次の 2 つはコマンド履歴ではないため、シェル側に残している:
+ *  - ライブのトランスクリプト（`OpenTuiStreamEvent` を畳み込んで作る、種類ベースの別系統の
+ *    ストリーミングモデル）— 注入された `transcript` 経由で扱う
+ *  - モーダル確認（シェルコマンド実行確認 / 汎用の Yes/No）。ダイアログを描画して結果を
+ *    待つ必要がある — `confirmations` 経由で扱う
+ * それ以外はすべてホスト自身のフィールドから応答する。
+ *
+ * 【補足】このファイルの役割: OpenTuiAppHost クラスを提供する。
+ * packages/cli/src/ui/opentui/opentui-app-shell.tsx で `new OpenTuiAppHost({...})` として
+ * 1 回生成され、commands-dispatch.ts の createOpenTuiSlashDispatcher() に渡される。
+ * ink 版では React フック useHistoryManager（../hooks/useHistoryManager.ts）が担う履歴管理を、
+ * ここではクラスのフィールド + 変更通知（notify → useSyncExternalStore）で再現している。
+ * Java でいえば「Observable なモデルオブジェクト」に近い。
  */
 
 import type { ReactNode } from 'react';
@@ -62,20 +86,24 @@ import type { OpenTuiStreamEvent } from './event-adapter.js';
 
 const debugLogger = createDebugLogger('OPEN_TUI_HOST');
 
-/** Live-transcript seam the shell owns (folds events into streaming rows). */
+/** Live-transcript seam the shell owns (folds events into streaming rows). （シェルが所有するライブトランスクリプトとの接合点。イベントをストリーミング表示の行へ畳み込む） */
 export interface OpenTuiTranscriptController {
-  /** Replaces the visible transcript from a replay batch (single commit). */
+  /** Replaces the visible transcript from a replay batch (single commit). （リプレイ用のイベント一括から、表示中のトランスクリプトを丸ごと置き換える。1 回のコミットで行う） */
   reset(events: OpenTuiStreamEvent[]): void;
   /**
    * Empties the visible transcript (/clear — the contract half of
    * SessionSwitchHost.clearItems that says "AND the visible transcript").
+   *
+   * 日本語
+   * 表示中のトランスクリプトを空にする（/clear 用。SessionSwitchHost.clearItems の契約のうち
+   * 「さらに表示中のトランスクリプトも」と定めている半分を担う）。
    */
   clear(): void;
-  /** Appends one projected host-history item (U-28 project-on-write). */
+  /** Appends one projected host-history item (U-28 project-on-write). （ホスト履歴のアイテム 1 件を投影したイベントを追記する。U-28: 書き込み時に投影する方式） */
   append(event: OpenTuiStreamEvent): void;
 }
 
-/** Modal-confirmation seam the shell owns (renders + awaits a dialog). */
+/** Modal-confirmation seam the shell owns (renders + awaits a dialog). （シェルが所有するモーダル確認との接合点。ダイアログを描画し、その結果を待つ） */
 export interface OpenTuiConfirmationBridge {
   presentShell(
     commands: readonly string[],
@@ -96,18 +124,23 @@ export interface OpenTuiAppHostDeps {
   startupHistory?: HistoryItem[];
   transcript: OpenTuiTranscriptController;
   confirmations: OpenTuiConfirmationBridge;
-  /** Signals the shell to re-read (drives `useSyncExternalStore`). */
+  /** Signals the shell to re-read (drives `useSyncExternalStore`). （シェルに再読込を促す合図。`useSyncExternalStore` を駆動する） */
   onChange(): void;
   toggleVimEnabled(): Promise<boolean>;
   reloadCommands(): void | Promise<void>;
-  /** UI-side session rotation (new chat id + SessionStats refresh). */
+  /** UI-side session rotation (new chat id + SessionStats refresh). （UI 側でのセッション切り替え。新しいチャット ID の採番 + SessionStats の更新） */
   startNewSession(sessionId: string): void;
-  /** Reads the current session-stats snapshot (owned by SessionStatsProvider). */
+  /** Reads the current session-stats snapshot (owned by SessionStatsProvider). （現在のセッション統計のスナップショットを読む。所有者は SessionStatsProvider） */
   getSessionStats(): SessionStatsState;
   /**
    * Applies an extension-update action to the shared status map in place. The
    * shell wires the real `extensionsReducer`; absent, updates are dropped
    * (the map reference the command context captured stays valid regardless).
+   *
+   * 日本語
+   * 拡張機能（extension）の更新アクションを、共有のステータス Map にその場で適用する。
+   * シェルは本物の `extensionsReducer` を配線する。未指定なら更新は捨てられる
+   * （いずれにせよ、コマンドコンテキストが捕捉した Map の参照は有効なまま）。
    */
   reduceExtensionState?(
     map: Map<string, ExtensionUpdateStatus>,
@@ -123,6 +156,15 @@ type HistoryItemUpdater = (
  * Stable command-context host. Instances are created once by the app-shell and
  * handed to `createOpenTuiSlashDispatcher`; the dispatcher and every command
  * read/write through these methods.
+ *
+ * 日本語
+ * 安定したコマンドコンテキストのホスト。インスタンスは app-shell が 1 回だけ生成し、
+ * `createOpenTuiSlashDispatcher` に渡される。ディスパッチャーと各コマンドは、
+ * これらのメソッドを通じて読み書きする。
+ *
+ * 【補足】TypeScript の `implements` は 2 つのインターフェースを同時に満たすことを
+ * コンパイル時に検査するだけで、実行時には何も残らない（Java と同様だが、構造的型付けのため
+ * implements が無くても形が合えば代入できる）。
  */
 export class OpenTuiAppHost implements OpenTuiCommandHost, SessionSwitchHost {
   readonly config: Config;
@@ -151,9 +193,18 @@ export class OpenTuiAppHost implements OpenTuiCommandHost, SessionSwitchHost {
   readonly sessionShellAllowlist = new Set<string>();
   readonly extensionsUpdateState = new Map<string, ExtensionUpdateStatus>();
 
+  // 【補足】btwAbortControllerRef は React の useRef と同じ `{ current }` 形のオブジェクト。
+  // /btw（会話の合間の脇質問）の実行を中断するための AbortController を保持する。
+  // sessionShellAllowlist は「このセッション中は確認なしで実行してよい」と承認された
+  // シェルコマンドの集合。
+
+  // 【補足】version は状態が変わるたびに増える粗い変更カウンタ。useSyncExternalStore の
+  // getSnapshot として使われ、値が変われば React が再描画する。
   private version = 0;
   private readonly listeners = new Set<() => void>();
 
+  // 【補足】起動時の履歴（startupHistory）があれば引き継ぎ、その最大 ID を lastMessageId に
+  // 記録しておく（後続の addItem で ID が重複・逆行しないようにするため）。
   constructor(deps: OpenTuiAppHostDeps) {
     this.deps = deps;
     this.config = deps.config;
@@ -165,12 +216,14 @@ export class OpenTuiAppHost implements OpenTuiCommandHost, SessionSwitchHost {
   }
 
   // --- external-store plumbing (app-shell re-render) ----------------------
+  // --- 外部ストアの配管（app-shell の再描画用） ---
 
-  /** Coarse change counter — bumped on every state mutation. */
+  /** Coarse change counter — bumped on every state mutation. （粗い変更カウンタ。状態が変わるたびに 1 増える） */
   getVersion(): number {
     return this.version;
   }
 
+  // 【補足】購読解除用の関数を返す（useSyncExternalStore の subscribe の規約どおり）。
   subscribe(listener: () => void): () => void {
     this.listeners.add(listener);
     return () => {
@@ -190,6 +243,13 @@ export class OpenTuiAppHost implements OpenTuiCommandHost, SessionSwitchHost {
    * caller-owned callback leaves the swap uncommitted: core rolls back to the
    * old session, and `/branch` deletes the fork it just created. Isolate the
    * steps so a broken subscriber cannot undo a session the user is already on.
+   *
+   * 日本語
+   * `/resume` と `/branch` は、コア側のキーを付け替えた後に UI の表示手順を実行し、最後の手順が
+   * 戻ってきて初めてコミットフラグを立てる。そのため呼び出し側が所有するコールバックが 1 回でも
+   * throw すると切り替えは未コミットのままとなり、コアは旧セッションへロールバックし、
+   * `/branch` は作ったばかりのフォークを削除してしまう。各手順を隔離し、壊れた購読者が、
+   * ユーザーが既に移っているセッションを取り消せないようにする。
    */
   private runIsolated(step: () => void): void {
     try {
@@ -200,11 +260,24 @@ export class OpenTuiAppHost implements OpenTuiCommandHost, SessionSwitchHost {
   }
 
   // --- history (faithful `useHistory` parity) -----------------------------
+  // --- 履歴（`useHistory` と忠実に同じ挙動） ---
 
   getHistory(): readonly HistoryItem[] {
     return this.history;
   }
 
+  // 【補足】addItem は履歴に 1 件追加し、その ID を返す。型 UseHistoryManagerReturn['addItem']
+  // はインデックスアクセス型で、ink 版フックの addItem と同じシグネチャを流用している。
+  // アロー関数のクラスフィールドにしているのは、`host.addItem` を切り離して渡しても
+  // this が束縛されたままになるため（Java のメソッド参照に近い使い勝手）。
+  // 処理手順:
+  //   1. ID = max(baseTimestamp + 連番, 直前 ID + 1) で単調増加を保証
+  //   2. 直前が「未送信の同一テキストの user 行」なら重複とみなして追加しない
+  //   3. findings（指摘一覧）表示を含む tool_group なら、過去の行も含めて結合（coalesce）
+  //   4. 結合で変化した過去の行は canonical-history-replace イベントで描画側を差し替え
+  //   5. 新しい行を OpenTuiStreamEvent に投影してトランスクリプトへ追記
+  //      （投影できない種類は canonical-history として生のまま渡す）
+  //   6. notify() で購読者に変更を通知
   addItem: UseHistoryManagerReturn['addItem'] = (itemData, baseTimestamp) => {
     const id = Math.max(
       baseTimestamp + ++this.messageIdCounter,
@@ -231,6 +304,8 @@ export class OpenTuiAppHost implements OpenTuiCommandHost, SessionSwitchHost {
           ? coalesceFindingsHistoryItems(next)
           : next;
       // Coalescing changes earlier canonical tool groups as well as this row.
+      // 結合（coalescing）はこの行だけでなく、それより前の正規のツールグループも変更する。
+      // 【補足】参照が変わった（!==）行だけを差し替え対象にしている（イミュータブル更新が前提）。
       for (let index = 0; index < prev.length; index++) {
         if (this.history[index] !== prev[index])
           this.replaceCanonicalProjection(this.history[index]);
@@ -261,6 +336,9 @@ export class OpenTuiAppHost implements OpenTuiCommandHost, SessionSwitchHost {
     return id;
   };
 
+  // 【補足】履歴アイテム 1 件を投影し直し、描画側の既存行を差し替えるイベントを送る。
+  // projectHistoryToStreamEvents が末尾に付ける 'done'（ターン終了）イベントは、
+  // 差し替えでは不要なので除外している。
   private replaceCanonicalProjection(item: HistoryItem): void {
     this.transcript.append({
       type: 'canonical-history-replace',
@@ -274,6 +352,9 @@ export class OpenTuiAppHost implements OpenTuiCommandHost, SessionSwitchHost {
     });
   }
 
+  // 【補足】updates はオブジェクト（部分更新）か、直前のアイテムを受け取って部分更新を返す
+  // 関数のどちらでもよい（React の setState と同じ流儀）。配列を作り直すのは参照を変えて
+  // 変更検知させるため。
   updateItem: UseHistoryManagerReturn['updateItem'] = (id, updates) => {
     const index = this.history.findIndex((item) => item.id === id);
     if (index === -1) return;
@@ -294,10 +375,14 @@ export class OpenTuiAppHost implements OpenTuiCommandHost, SessionSwitchHost {
     this.lastMessageId = 0;
     // Contract completion (U-29): SessionSwitchHost documents clearItems as
     // clearing the command history AND the visible transcript.
+    // 契約の完成（U-29）: SessionSwitchHost は clearItems を「コマンド履歴を消去し、さらに
+    // 表示中のトランスクリプトも消去する」ものとして文書化している。
     this.transcript.clear();
     this.notify();
   };
 
+  // 【補足】履歴を一括で入れ替える。mode が 'expand'（折りたたまれた過去履歴の展開）の場合は、
+  // 描画側に history-expanded イベントを送って再投影を促す。
   loadHistory: OpenTuiCommandHost['loadHistory'] = (newHistory, mode) => {
     this.history = newHistory;
     for (const item of newHistory)
@@ -306,12 +391,14 @@ export class OpenTuiAppHost implements OpenTuiCommandHost, SessionSwitchHost {
     this.notify();
   };
 
-  /** Renderer repaint hint — the cell-diff painter re-renders on `notify`. */
+  /** Renderer repaint hint — the cell-diff painter re-renders on `notify`. （描画エンジンへの再描画ヒント。セル差分で描画するペインタは `notify` で再描画する） */
   refreshStatic(): void {
     this.notify();
   }
 
   // --- pending / btw / debug / session ------------------------------------
+  // --- 保留中アイテム / btw / デバッグ / セッション ---
+  // 【補足】以下は「フィールドの getter + 更新して notify() する setter」の単純な組が続く。
 
   get pendingItem(): HistoryItemWithoutId | null {
     return this.pendingItemState;
@@ -336,6 +423,7 @@ export class OpenTuiAppHost implements OpenTuiCommandHost, SessionSwitchHost {
     this.notify();
   };
 
+  // 【補足】実行中の /btw 問い合わせを AbortController で中断し、表示も消す。
   cancelBtw(): void {
     this.btwAbortControllerRef.current?.abort();
     this.btwAbortControllerRef.current = null;
@@ -371,6 +459,7 @@ export class OpenTuiAppHost implements OpenTuiCommandHost, SessionSwitchHost {
   }
 
   // --- command-context actions forwarded to the shell ---------------------
+  // --- シェルへ転送するコマンドコンテキストの操作 ---
 
   toggleVimEnabled(): Promise<boolean> {
     return this.deps.toggleVimEnabled();
@@ -404,6 +493,16 @@ export class OpenTuiAppHost implements OpenTuiCommandHost, SessionSwitchHost {
    * nothing else, so a request left pending here would wedge the slash
    * gateway for the rest of the session — hence a rejected bridge settles as
    * a denial too.
+   *
+   * 日本語
+   * このバッチでは拡張機能の同意（consent）を描画する UI が無いので、シェルが自動的に拒否する
+   * のと同じブリッジを通す。呼び出し側は `onConfirm` だけを待つため、ここで要求が保留のまま
+   * 残るとセッションの残り時間ずっとスラッシュコマンドの入口が詰まってしまう。そこで、
+   * ブリッジが reject した場合も「拒否」として確定させる。
+   *
+   * 【補足】`void pending.catch(() => false).then(...)` は、Promise を await せずに
+   * 投げっぱなしにする（fire-and-forget）書き方。`void` は「戻り値の Promise を意図的に
+   * 無視する」ことを lint に示す。catch で false に変換するので onConfirm は必ず 1 回呼ばれる。
    */
   addConfirmUpdateExtensionRequest(value: ConfirmationRequest): void {
     const pending =
@@ -419,8 +518,10 @@ export class OpenTuiAppHost implements OpenTuiCommandHost, SessionSwitchHost {
   }
 
   // --- idle / processing --------------------------------------------------
+  // --- アイドル / 処理中 ---
+  // 【補足】processing はスラッシュコマンド処理中、streaming はモデル応答のストリーミング中を表す。
 
-  /** No command dispatch or model turn in flight; sampled before dispatch. */
+  /** No command dispatch or model turn in flight; sampled before dispatch. （コマンドのディスパッチもモデルのターンも実行中でない状態。ディスパッチ前に判定される） */
   isIdle(): boolean {
     return !this.processing && !this.streaming;
   }
@@ -434,13 +535,16 @@ export class OpenTuiAppHost implements OpenTuiCommandHost, SessionSwitchHost {
     this.notify();
   }
 
-  /** Driven by the app-shell around `livePromptEvents` — not part of the host iface. */
+  /** Driven by the app-shell around `livePromptEvents` — not part of the host iface. （app-shell が `livePromptEvents` の前後で切り替える。ホストのインターフェースには含まれない） */
   setStreaming(streaming: boolean): void {
     this.streaming = streaming;
     this.notify();
   }
 
   // --- confirmation dialogs (delegated to the shell) ----------------------
+  // --- 確認ダイアログ（シェルへ委譲） ---
+  // 【補足】options の有無で呼び分け、options が無いときは第 2 引数自体を渡さない
+  // （undefined を明示的に渡す呼び出しにはしない）。
 
   presentShellConfirmation(
     commands: readonly string[],
@@ -461,6 +565,10 @@ export class OpenTuiAppHost implements OpenTuiCommandHost, SessionSwitchHost {
   }
 
   // --- session switch (implements SessionSwitchHost for session-switch.ts) -
+  // --- セッション切り替え（session-switch.ts 向けに SessionSwitchHost を実装） ---
+  // 【補足】handleResume / handleBranch は session-switch.ts の関数に this（ホスト自身）を
+  // 渡して委譲する。切り替え後のトランスクリプト再構築は resetTranscript で行い、
+  // runIsolated で例外を握りつぶしてコミットが取り消されないようにしている。
 
   resetTranscript(events: OpenTuiStreamEvent[]): void {
     this.runIsolated(() => this.transcript.reset(events));

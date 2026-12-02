@@ -100,7 +100,7 @@ function buildAnsiOutputCompactionMarker(
 // 【補足】文字列を limit 文字以内に縮める中核関数。
 // 手順: 1) 上限以内ならそのまま返す 2) 目印が上限以上の長さなら先頭だけを単純に切る
 // 3) それ以外は「目印を除いた予算」の 60% を先頭、40% を末尾に割り当て、先頭 + 目印 + 末尾 にする
-// （エラーメッセージ等は末尾に出ることが多いので末尾も残す）。
+// （【推測】エラーメッセージ等は末尾に出ることが多いので末尾も残す）。
 function compactString(
   value: string,
   purpose: CompactionPurpose,
@@ -307,7 +307,7 @@ function compactAnsiLine(line: AnsiLine, purpose: CompactionPurpose): AnsiLine {
 }
 
 // 【補足】端末出力（行の配列）の縮小。200 行以内なら各行だけ縮小。超える場合は
-// 先頭に「N 行省略」の目印行を置き、末尾の 199 行（目印と合わせて 200 行）を残す（端末出力は最新が重要なため）。
+// 先頭に「N 行省略」の目印行を置き、末尾の 199 行（目印と合わせて 200 行）を残す（【推測】端末出力は最新が重要なため）。
 function compactAnsiOutput(
   output: AnsiOutput,
   purpose: CompactionPurpose,
@@ -361,7 +361,7 @@ function isAgentResultDisplay(
 
 // 【補足】サブエージェント実行結果（type: 'task_execution'）の縮小。説明・プロンプト・終了理由・結果を縮め、
 // 内部のツール呼び出し一覧からは args / responseParts / result を捨てる（`_args` のように _ 付きで受けて未使用にする
-// 分割代入のイディオム）。表示に必要な description / error / resultDisplay だけを縮小して残す。
+// 分割代入のイディオム）。description / error / resultDisplay は縮小し、それ以外のフィールド（`...rest`）はそのまま残す。
 function compactAgentResultDisplay(
   display: AgentResultDisplay,
   purpose: CompactionPurpose,

@@ -53,7 +53,7 @@ import { getErrorMessage } from '../utils/errors.js';
 // - 取得した本文とユーザーの prompt を「サイドクエリ」（runSideQuery、高速モデルでの別 LLM 呼び出し）
 //   に渡して要約・抽出した結果を返す。厳選ドキュメントサイトの markdown は要約せずそのまま返す
 //   （packages/core/src/tools/web-fetch-preapproved.ts）。
-// - 結果は Storage 単位の LRU キャッシュに 15 分保持する。
+// - 結果は Storage 単位の LRU キャッシュに 15 分保持する（local モードのみ。managed モードはキャッシュしない）。
 // - 権限は常に 'ask'（外部への送信＝情報流出経路になりうるため）。
 // - 'local' モードは packages/core/src/config/config.ts のツール登録で、'managed' モード（マネージド
 //   セッション向け: https のみ・公開ネットワークのみ・テキストのみ・結果サイズ制限）は

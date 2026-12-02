@@ -4,8 +4,16 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: 仮想端末（@xterm/headless の Terminal）の画面バッファを、UI で描画できる
+// データに変換するシリアライザー。シェルコマンドを擬似端末（PTY）で実行したときの出力表示に使う。
+//   - serializeTerminalToText(): バッファ全体をプレーンテキストに変換（LLM に返す最終出力など）
+//   - serializeTerminalToObject(): 表示中の画面を「書式付きトークンの行配列（AnsiOutput）」に変換（TUI のライブ表示用）
+// 主な呼び出し元: packages/core/src/services/shellExecutionService.ts。
+// AnsiOutput 型は tools/shell.ts、packages/cli/src/ui/components/messages/ToolMessage.tsx などでも参照される。
+
 import type { IBufferCell, Terminal } from '@xterm/headless';
 
+// 【補足】同じ書式が連続する文字列のまとまり（1 トークン）。fg/bg は '#rrggbb' 形式、既定色は空文字。
 export interface AnsiToken {
   text: string;
   bold: boolean;
@@ -17,13 +25,16 @@ export interface AnsiToken {
   bg: string;
 }
 
+// 【補足】AnsiLine = 1 行分のトークン配列、AnsiOutput = 画面全体（行の配列）。
 export type AnsiLine = AnsiToken[];
 export type AnsiOutput = AnsiLine[];
 
+// 【補足】unwrapWrappedLines: true のとき、端末幅で折り返された行（isWrapped）を直前の行に連結して 1 行に戻す。
 export interface SerializeTerminalToObjectOptions {
   unwrapWrappedLines?: boolean;
 }
 
+// 【補足】2 つのトークンの書式（太字・色など）が完全に同じか。同じなら 1 トークンに結合できる。
 const canMergeAnsiTokens = (left: AnsiToken, right: AnsiToken): boolean =>
   left.bold === right.bold &&
   left.italic === right.italic &&
@@ -33,6 +44,7 @@ const canMergeAnsiTokens = (left: AnsiToken, right: AnsiToken): boolean =>
   left.fg === right.fg &&
   left.bg === right.bg;
 
+// 【補足】折り返し行を前の行に連結する際、境界で書式が同じトークンは結合し、異なれば複製して追加する。
 const appendAnsiLineTokens = (target: AnsiLine, source: AnsiLine) => {
   for (const token of source) {
     const previous = target[target.length - 1];
@@ -44,6 +56,8 @@ const appendAnsiLineTokens = (target: AnsiLine, source: AnsiLine) => {
   }
 };
 
+// 【補足】スクロールバックを含むバッファ全体をテキスト化する。translateToString(true) で行末の空白を削り、
+// 折り返し行は前の行に連結し、最後に末尾の空白・空行を trimEnd() で除く。
 export function serializeTerminalToText(terminal: Terminal): string {
   const buffer = terminal.buffer.active;
   const lines: string[] = [];
@@ -63,6 +77,8 @@ export function serializeTerminalToText(terminal: Terminal): string {
   return lines.join('\n').trimEnd();
 }
 
+// 【補足】文字属性のビットフラグ（Cell 内で attributes に加算し、`&` で判定する）。
+// `const enum` はコンパイル時に数値へインライン展開され、実行時のオブジェクトを生成しない enum。
 const enum Attribute {
   inverse = 1,
   bold = 2,
@@ -71,6 +87,7 @@ const enum Attribute {
   dim = 16,
 }
 
+// 【補足】色の指定方式: DEFAULT = 端末の既定色、PALETTE = 256 色パレットの番号、RGB = 24 ビット色。
 export const enum ColorMode {
   DEFAULT = 0,
   PALETTE = 1,

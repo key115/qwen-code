@@ -57,7 +57,6 @@ export class GitIgnoreParser implements GitIgnoreFilter {
 
     // 【補足】.git/info/exclude はルートの .gitignore と同じ扱い（基準ディレクトリ '.'）。
     // それ以外は「その .gitignore があるディレクトリ」のルートからの相対パスが基準になる。
-
     const relativeBaseDir = isExcludeFile
       ? '.'
       : path.dirname(path.relative(this.projectRoot, patternsFilePath));

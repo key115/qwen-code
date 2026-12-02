@@ -4,6 +4,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: ユーザー（~/.qwen/skills）・プロジェクト（.qwen/skills）・拡張機能の
+// スキルを `/<スキル名>` のスラッシュコマンドとして公開するローダー（同梱スキルは BundledSkillLoader.ts）。
+// - スキル一覧は core の SkillManager.listSkills({ level }) から取得し、設定 skills.disabled 等で絞り込む。
+// - 実行時はスキル本文を LLM 向けに組み立て、`submit_prompt` を返して送信させる（BundledSkillLoader と同じ流れ）。
+// - 呼び出し元: packages/cli/src/ui/hooks/slashCommandProcessor.ts / ui/opentui/slash-dispatch.ts /
+//   nonInteractiveCliCommands.ts。recordAutoSkillCommandUsage() は同じ呼び出し元がコマンド実行後に呼ぶ。
 import type { Config } from '@qwen-code/qwen-code-core';
 import {
   getTurnSkillSnapshot,
@@ -34,6 +40,11 @@ import { extensionOwnerLabel } from './commandMetadata.js';
 
 const debugLogger = createDebugLogger('SKILL_COMMAND_LOADER');
 
+// 【補足】ユーザーがスラッシュコマンドでプロジェクトスキルを実行したことを記録する。
+// core の recordAutoSkillUsage()（packages/core/src/skills/skill-curator.ts）に委譲し、
+// 自動生成・管理されるスキルの「最終利用」状態を更新する（使われないスキルの整理判断に使われる）。
+// project レベル以外、ファイルパスなし、実行サンドボックス有効時は何もしない。失敗は警告ログのみで握りつぶす
+// （呼び出し側も `void` で投げっぱなしにしており、コマンド実行を妨げないため）。
 export async function recordAutoSkillCommandUsage(
   config: Config | null,
   command: SlashCommand,
@@ -69,6 +80,15 @@ export async function recordAutoSkillCommandUsage(
  * - Extension skills: model-invocable only when description or whenToUse is
  *   present (same rule as plugin commands), unless disable-model-invocation
  *   is set.
+ *
+ * 日本語
+ * ユーザーレベル・プロジェクトレベル・拡張機能レベルのスキルをスラッシュコマンドとして読み込み、
+ * /<skill-name> で直接呼び出せるようにする。
+ *
+ * - ユーザー／プロジェクトのスキル: disable-model-invocation が設定されていない限り、常にモデルから
+ *   呼び出し可能（同梱スキルと同じ）。
+ * - 拡張機能のスキル: description か whenToUse があるときだけモデルから呼び出し可能（プラグインコマンドと
+ *   同じ規則）。ただし disable-model-invocation が設定されていれば不可。
  */
 export class SkillCommandLoader implements ICommandLoader {
   constructor(private readonly config: Config | null) {}
@@ -86,6 +106,7 @@ export class SkillCommandLoader implements ICommandLoader {
     }
 
     try {
+      // 【補足】3 レベルを並列取得し、配列の分割代入（destructuring）で受け取る。順序 user → project → extension。
       const [userSkills, projectSkills, extensionSkills] = await Promise.all([
         skillManager.listSkills({ level: 'user' }),
         skillManager.listSkills({ level: 'project' }),
@@ -96,6 +117,8 @@ export class SkillCommandLoader implements ICommandLoader {
 
       // Filter by source here; a global denylist would also hide unrelated
       // commands or skills with the same name.
+      // ソース単位でここで絞り込む。グローバルな拒否リストにすると、同名の無関係なコマンドや
+      // スキルまで隠してしまうため。
       const visibleSkills = allSkills.filter(
         (skill) => this.config?.isSkillEnabled(skill) ?? true,
       );
@@ -113,6 +136,8 @@ export class SkillCommandLoader implements ICommandLoader {
         // Extension skills need explicit description or whenToUse to be
         // model-invocable (same rule as plugin commands).
         // User/project skills are always model-invocable.
+        // 拡張機能のスキルは、モデルから呼び出し可能にするには明示的な description か whenToUse が必要
+        // （プラグインコマンドと同じ規則）。ユーザー／プロジェクトのスキルは常にモデルから呼び出し可能。
         const modelInvocable = skill.disableModelInvocation
           ? false
           : isExtension
@@ -146,6 +171,8 @@ export class SkillCommandLoader implements ICommandLoader {
           modelInvocable,
           argumentHint: skill.argumentHint,
           whenToUse: skill.whenToUse,
+          // 【補足】拡張機能スキルの場合のみ extensionName / authoredName（作者が付けた元の名前）を追加する。
+          // authoredName は commandUtils.ts の commandRestrictionNames() で無効化リストとの照合に使われる。
           skillDetail: {
             name: skill.name,
             description: skill.description,
@@ -159,6 +186,8 @@ export class SkillCommandLoader implements ICommandLoader {
                 }
               : {}),
           },
+          // 【補足】実行時処理。ターン固定のスキルスナップショットがあれば、名前・レベル・拡張機能名が
+          // 一致するスキルを探す。BundledSkillLoader と異なり、見つからなければ（そのターンに存在しない）エラーにする。
           action: async (context, _args): Promise<SlashCommandActionReturn> => {
             const snapshot = getTurnSkillSnapshot();
             const selected = snapshot
@@ -200,6 +229,12 @@ export class SkillCommandLoader implements ICommandLoader {
             // Skill tool does when the model invokes it. Registering only the
             // allowedTools here let a skill's PreToolUse gate silently fail
             // open on this path (#11067).
+            //
+            // 日本語
+            // 本文を送信する前に、スキルが宣言した副作用（allowedTools と frontmatter のフック）を、
+            // モデルがスキルを呼び出したときの Skill ツールとまったく同じように適用する。以前はここで
+            // allowedTools だけを登録していたため、この経路ではスキルの PreToolUse ゲートが黙って
+            // 素通り（fail open）になっていた（#11067）。
             await applySkillSideEffects(this.config, selected);
 
             const body = buildSkillLlmContent(
@@ -210,6 +245,10 @@ export class SkillCommandLoader implements ICommandLoader {
             // See BundledSkillLoader: the arguments are written down for the
             // skill to read, rather than transcribed by the model, and a bare
             // invocation erases any prior record so its authority is not reused.
+            //
+            // 日本語
+            // BundledSkillLoader を参照: 引数はモデルに書き写させるのではなく、スキルが読めるようにファイルへ
+            // 書き出す。引数なしの呼び出しは以前の記録を消し、その権限が再利用されないようにする。
             const rawArgs = context.invocation?.args ?? '';
             let content;
             if (rawArgs) {
@@ -223,6 +262,8 @@ export class SkillCommandLoader implements ICommandLoader {
             } else {
               // See BundledSkillLoader: a failed revocation leaves the earlier
               // run's posting authority on disk, and the skill must be told.
+              // BundledSkillLoader を参照: 取り消し（削除）に失敗すると以前の実行の投稿権限がディスクに
+              // 残るため、スキルにそれを伝えなければならない。
               content = [{ text: body }];
               if (!clearSkillArgs(skill.name)) {
                 content = appendToLastTextPart(content, staleArgsWarning());

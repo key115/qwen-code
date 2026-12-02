@@ -19,7 +19,9 @@ import * as path from 'node:path';
 // 【補足】セキュリティ上の意図: 設定値が絶対パス・`..`・`.git`・シンボリックリンク経由などで
 // リポジトリ外や .git 内を指すと、意図しない場所にファイルが作られたり削除されたりし得るため、厳格に拒否する。
 // 【補足】`import * as fsSync` は同期 API、`node:fs/promises` は Promise ベースの非同期 API。
-// 同じ検査に sync/async の 2 版があるのは、呼び出し元（設定読込や CLI 起動など）が同期を必要とする場合があるため。
+// 同じ検査に sync/async の 2 版がある。同期版 assertWorktreeRootContainmentSync() は
+// packages/cli/src/serve/server/worktree-root.ts や packages/core/src/services/worktreeSessionService.ts などの
+// 同期コードパスから使われる（同期版が必要な理由は【推測】で、呼び出し側が同期関数であるため）。
 
 // 【補足】既定の worktree ルート。文字列版とセグメント配列版の両方を公開している。
 export const DEFAULT_WORKTREE_ROOT = '.qwen/worktrees';
@@ -250,7 +252,7 @@ function extractSegments(raw: string): string[] | { error: string } {
     return { error: 'worktree.root must not contain a .git segment' };
   }
   // 【補足】`.qwen` 直下を worktree ルートにすると、設定・セッションデータなど他の .qwen 内容と
-  // 衝突するため禁止する。`!` は非 null アサーション（TypeScript に「undefined ではない」と伝える）。
+  // 衝突するため禁止する【推測】。`!` は非 null アサーション（TypeScript に「undefined ではない」と伝える）。
   if (segments.length === 1 && segments[0]!.toLowerCase() === '.qwen') {
     return {
       error:
@@ -329,8 +331,9 @@ export function resolveWorktreeRootPath(
  * 日本語
  * `baseDir` から解決済みの worktree ルートまでの、累積的なディレクトリ接頭辞をそれぞれ返す
  * （例: `['<base>/.qwen', '<base>/.qwen/worktrees']`）。
- * 【補足】assertWorktreeRootContainment() が、途中の各ディレクトリがシンボリックリンクでないかを
- * 1 段ずつ検査するために使う。
+ * 【補足】assertWorktreeRootContainment() / assertWorktreeRootContainmentSync() が、途中の各ディレクトリが
+ * シンボリックリンクでないかを 1 段ずつ検査するために使う。packages/cli/src/serve/branch-worktree-preparation.ts
+ * からも使われる。
  */
 export function getWorktreeRootPrefixes(
   baseDir: string,

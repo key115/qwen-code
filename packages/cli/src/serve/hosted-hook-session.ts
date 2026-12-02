@@ -536,6 +536,17 @@ export function parseHostedHookPin(value: unknown): ManagedHookCatalogPin {
   };
 }
 
+// 【補足】1 セッション分の Hook 実行を管理するクラス。主なフィールド:
+// - broker / ownsBroker: ランタイムへの窓口と、それを自分が所有しているか（MCP に委譲すると false）
+// - acquired / acquiring: オーナー（マウント）取得済みか / 取得処理中の共有 Promise
+// - catalog / registration: 現在有効な Hook カタログとその登録レコード
+// - pending: 実行中の個々の Hook（結果 Promise・非同期受付 Promise・中断用 AbortController）
+// - recoveredBrokers / releasedOwners / fencedOwners: 以前のオーナー（前回起動分など）用ブローカー、
+//   解放済み、解放がフェンスで保留されたオーナーの集合
+// - occurrences / occurrenceQueue: 実行中の発生と、それらを 1 件ずつ直列実行するためのキュー
+// - writes: ジャーナルへのコミットを直列化するチェーン
+// - stopPlans / children: Stop 計画と子実行のグルーピングのキャッシュ
+// - messagesProvider: function Hook に渡す会話履歴の供給関数
 export class HostedHookSession {
   readonly broker: HostedWorkspaceBroker;
   private ownsBroker: boolean;
@@ -580,6 +591,13 @@ export class HostedHookSession {
    * Construct only on a load activation. Release finds earlier owners by
    * load activations alone, so an owner named after a Hook operation's
    * activation or its restore would never be released by a successor.
+   *
+   * 日本語
+   * ロード時のアクティベーション（activation）でのみ生成すること。解放処理はロード時の
+   * アクティベーションだけから以前のオーナーを探すため、Hook 操作のアクティベーションやその復元の
+   * 名前を付けたオーナーは、後継のインスタンスによって決して解放されなくなる。
+   * 【補足】lifecycleV2 が有効なら最後の hook_execution レコードのオーナー ID を引き継ぎ、そうでなければ
+   * 'hooks-activation-' + ハッシュ(activationId, epoch) をオーナー ID にする（runtimeSessionId 指定時はそれを使う）。
    */
   constructor(
     private readonly options: HostedWorkspaceBrokerOptions,
@@ -609,6 +627,8 @@ export class HostedHookSession {
     return this.session.authority.sessionHeader.sessionKey;
   }
 
+  // 【補足】Hook カタログを読み込む。既に登録レコードがあれば確定させてからカタログを読み、
+  // 無ければ初期ピンで configure() してカタログを取得・登録する。
   async ensureReady(signal?: AbortSignal): Promise<void> {
     if (this.catalog) return;
     const registrations =
@@ -636,6 +656,7 @@ export class HostedHookSession {
     );
   }
 
+  // 【補足】現在選択されているカタログのピン（確定済みの最新登録、無ければ初期ピン）。
   get selectedPin(): ManagedHookCatalogPin {
     const latest = this.session.authority
       .extensionRecordsInDomain('hook_registration')
@@ -650,15 +671,24 @@ export class HostedHookSession {
     };
   }
 
+  // 【補足】ブローカー上でこのセッションの Hook オーナーを取得する。
+  // - 取得済みなら、フェンスで保留中の以前のオーナーの解放だけ再試行する。
+  // - 並行する Hook は 1 つの取得処理（acquiring）を共有する。
+  // - lifecycleV2 でなければ、先に以前のオーナーを解放してから warm → acquire する。
+  // - lifecycleV2 なら、実行レコードに記録されたランタイムがすべて同一であることを確認し、
+  //   そのランタイムを指定して取得する。
   async acquire(): Promise<void> {
     if (this.acquired) {
       // A release absorbed on an earlier turn is retried here, so a fenced
       // owner does not stay attached for the rest of this instance's life.
+      // 日本語: 以前のターンで吸収された解放をここで再試行し、フェンスされたオーナーがこの
+      // インスタンスの存続期間中ずっと接続されたままにならないようにする。
       await this.retryFencedOwners();
       return;
     }
     // Parallel Hooks share one acquisition, so each earlier owner is
     // released once.
+    // 日本語: 並行する Hook は 1 つの取得処理を共有するので、以前の各オーナーの解放は 1 回だけ行われる。
     this.acquiring ??= (async () => {
       try {
         if (!this.lifecycleV2()) await this.releaseEarlierOwners(false);
@@ -705,6 +735,12 @@ export class HostedHookSession {
    * `drain` belongs to the close alone: an acquire hands an earlier owner
    * back while the Session lives, so it must never stop a background run
    * that still provably holds that owner's Runtime (#13856).
+   *
+   * 日本語
+   * `drain` は close 専用: 取得（acquire）はセッションが生きている間に以前のオーナーを返却するので、
+   * そのオーナーのランタイムをまだ確実に保持しているバックグラウンド実行を止めてはならない（#13856）。
+   * 【補足】以前のオーナー ID は (1) ジャーナルの activation.changed イベント（Hook 操作由来と復元を除く）
+   * と (2) 実行レコードの runtimeSessionId から集め、確定済みのものだけを releaseOwner() する。
    */
   private async releaseEarlierOwners(drain: boolean): Promise<void> {
     if (!this.ownsBroker) return;
@@ -712,6 +748,7 @@ export class HostedHookSession {
     const { authority } = this.session;
     const restores = new Set<string>();
     // Activation is durable before even the first catalog request acquires.
+    // 日本語: アクティベーションは、最初のカタログ要求が取得を行うより前に永続化されている。
     for (const event of authority.eventsInSequenceRange(
       1,
       authority.committedSequence,
@@ -719,6 +756,8 @@ export class HostedHookSession {
       if (event.kind !== 'activation.changed') continue;
       // Only a load constructs a Hook owner. A Hook operation's activation,
       // and the one it restores on finishing, never acquire.
+      // 日本語: Hook オーナーを生成するのはロードだけ。Hook 操作のアクティベーションや、
+      // その終了時に復元されるアクティベーションは取得を行わない。
       const activationId = event.payload['activationId'] as string;
       restores.add(managedHookRestoreActivationId(activationId));
       if (
@@ -753,6 +792,14 @@ export class HostedHookSession {
    * retries it: booking it released here would strand the Runtime owner for
    * the worker's lifetime, which is what blocks tools in the whole Workspace.
    * `drain` belongs to the close alone, as in `releaseEarlierOwners`.
+   *
+   * 日本語
+   * 以前のオーナーを 1 つ解放し、失敗ではない 2 種類の拒否を吸収する。保持でフェンスされたオーナーは
+   * `fencedOwners` に残して後のターンで再試行させる: ここで解放済みと記録すると、ワーカーの存続期間中
+   * ランタイムのオーナーが取り残され、それがワークスペース全体のツールをブロックするからである。
+   * `drain` は `releaseEarlierOwners` と同様に close 専用。
+   * 【補足】吸収する拒否: (a) 404 runtime_session_not_found（既に存在しない → 解放済み扱い）、
+   * (b) holdFencedRelease()（未完了作業で保持中 → fencedOwners に入れて後で再試行）。
    */
   private async releaseOwner(id: string, drain: boolean): Promise<void> {
     if (this.releasedOwners.has(id)) return;
@@ -779,6 +826,10 @@ export class HostedHookSession {
         // hold code is absorbed as a fence. It keeps the Runtime owner
         // attached — the one outcome worth a line on the daemon's default
         // channel, where a debug logger is silent without --debug.
+        // 日本語: クラスの既定値は ID 不一致や想定外のプロバイダーエラーも返す包括的なものなので、
+        // フェンスとして吸収するのは専用の保持コードだけ。これはランタイムのオーナーを接続したままに
+        // する —— デーモンの既定出力（stderr）に 1 行出す価値がある唯一の結果である（デバッグロガーは
+        // --debug 無しでは何も出さない）。
         writeStderrLineSafe(
           `qwen serve: earlier Hook owner release refused (left attached, retried on a later turn): ${id} ${refusal}`,
         );
@@ -788,6 +839,8 @@ export class HostedHookSession {
       // An absent owner is the routine, self-healing outcome — every
       // reconstructed Session re-walks its whole activation history — so it
       // stays off the daemon's default channel.
+      // 日本語: オーナーが存在しないのは日常的で自己回復する結果（再構築されたセッションはすべて
+      // アクティベーション履歴全体を走査し直す）なので、デーモンの既定出力には出さない。
       debugLogger.debug(
         `qwen serve: earlier Hook owner release refused (owner absent, booked released): ${id} ${refusal}`,
       );
@@ -797,6 +850,7 @@ export class HostedHookSession {
     this.releasedOwners.add(id);
   }
 
+  // 【補足】fencedOwners に残っているオーナーの解放を再試行する（失敗は吸収して stderr に出す）。
   private async retryFencedOwners(): Promise<void> {
     if (this.fencedOwners.size === 0) return;
     // Parallel Hooks share one retry pass, and releasedOwners still guards
@@ -804,6 +858,10 @@ export class HostedHookSession {
     // runs on an already-acquired Session, so failing the turn would let a
     // stale earlier owner break a healthy live one. Absorb, report, and leave
     // the owner fenced for the next turn.
+    // 日本語: 並行する Hook は 1 回の再試行処理を共有し、releasedOwners が二重解放を防ぐ。ここでの拒否は
+    // 外に漏らしてはならない: これは既に取得済みのセッション上で実行されるので、ターンを失敗させると
+    // 古い以前のオーナーが健全な現行オーナーを壊すことになる。吸収して報告し、オーナーは次のターンの
+    // ためにフェンスされたまま残す。
     this.retrying ??= (async () => {
       try {
         for (const id of [...this.fencedOwners]) {
@@ -826,6 +884,11 @@ export class HostedHookSession {
    * Whether this Session's Hook owner currently holds the Workspace
    * mount — the tool turn must not mistake that hold for its own
    * acquisition-free state when a foreground child would need the mount.
+   *
+   * 日本語
+   * このセッションの Hook オーナーが現在ワークスペースのマウントを保持しているか。フォアグラウンドの
+   * 子プロセスがマウントを必要とするとき、ツールターン側がこの保持を「自分は何も取得していない状態」
+   * と取り違えてはならないため公開している。
    */
   get mountHeld(): boolean {
     return this.acquired || this.broker.acquired;
@@ -837,11 +900,19 @@ export class HostedHookSession {
    * per-load `hooks-activation-*` owner, the same id is recomputed on every
    * load of the same configRevision, so a terminal release would tombstone
    * the id a later load must re-acquire (R13-1).
+   *
+   * 日本語
+   * アクティブな拡張機能バンドルが生成時に指名する構成スコープのオーナー
+   * （`extensions-components-<hash(sessionKey, configRevision)>`）か。ロードごとの
+   * `hooks-activation-*` オーナーと違い、同じ configRevision のロードのたびに同じ ID が再計算される
+   * ため、終端的な解放をすると後のロードが再取得しなければならない ID を墓標化してしまう（R13-1）。
    */
   private get deterministicOwner(): boolean {
     return isHostedConfigScopedOwner(this.broker.runtimeSessionId);
   }
 
+  // 【補足】ブローカーの所有権を MCP セッションに委譲する（以後このクラスは解放しない）。
+  // 未確定の Hook 作業があれば委譲できずリカバリー要。呼び出し元: configuration-routes.ts。
   delegateBrokerToMcp(): void {
     if (this.mountWorkUnproven()) throw new HostedHookRecoveryRequiredError();
     this.ownsBroker = false;
@@ -853,6 +924,13 @@ export class HostedHookSession {
    * work proven settled or never dispatched lets it go — the Broker cannot
    * see a Hook run — and the next acquire claims the mount again. The
    * owner's lease stays booked, so close() still runs the full release.
+   *
+   * 日本語
+   * リカバリーでブロックされたターンが、このセッションスコープのマウントを返却するための関数を返す
+   * （#13800）。現在マウントを保持している取得のクレームの下で行う。確定済み、または一度も送信されて
+   * いないと証明された Hook 作業だけが返却を許す —— ブローカーは Hook の実行を見られないため ——
+   * そして次の取得で再びマウントを要求する。オーナーのリースは記録されたままなので、close() では
+   * 完全な解放処理が実行される。
    */
   mountHandback(): (() => Promise<void>) | undefined {
     const claim = this.broker.mountClaim();
@@ -866,7 +944,7 @@ export class HostedHookSession {
     };
   }
 
-  /** Whether a Hook run on this owner's mount may still be running. */
+  /** Whether a Hook run on this owner's mount may still be running. （このオーナーのマウント上で Hook の実行がまだ動いている可能性があるか） */
   mountWorkUnproven(): boolean {
     return (
       this.acquiring !== undefined ||
@@ -899,11 +977,29 @@ export class HostedHookSession {
    *
    * The `null` agent id matches this path's `hooks.fire(...)` payloads, which
    * never carry `agent_id`, so an agent-scoped Hook never counts here.
+   *
+   * 日本語
+   * このセッションの Hook カタログに、ツール結果イベント上の対象となる非 prompt 型 Hook があるか。
+   * そのような Hook は結果の完了時に（子エージェントの受け入れ後である可能性もある）セッション所有の
+   * マウントを取得するので、それが存在する間は子エージェントを受け入れてはならない。command・http・
+   * function の Hook はすべてブローカー（`executionBroker`）経由で送信されるため 3 種ともマウントを
+   * 保持する。プロセス内で動く prompt Hook だけはマウントを取らない。
+   *
+   * 送信時に適用される `matcher` 条件を使わずにカタログを走査しており、その広さは意図的である。
+   * フォアグラウンドの子は非エージェントツールとバッチを共有できないので、そのターンに親が発火する
+   * PostToolUse は `tool_name: 'agent'` を持つものだけで、より狭い matcher では決して一致しない。
+   * しかしバックグラウンドの子はターンより長く生き、後のツールがそれに一致しうる。
+   *
+   * エージェント ID に `null` を使うのは、この経路の `hooks.fire(...)` のペイロードが `agent_id` を
+   * 持たないことに合わせたもので、エージェントスコープの Hook はここでは数えられない。
    */
   get hasMountableToolResultHooks(): boolean {
     // Only settled executions are spent: an unsettled once-Hook is what
     // executeHook re-drives on a restored Session, and re-driving it takes
     // the Session-owned mount. dispatch keeps its own broader set.
+    // 日本語: 使用済みとみなすのは確定済みの実行だけ。未確定の once Hook は、復元されたセッションで
+    // executeHook が再実行するものであり、再実行はセッション所有のマウントを取る。送信側（dispatch）は
+    // 独自のより広い集合を持つ。
     const usedOnce = new Set(
       this.executions()
         .filter(
@@ -926,6 +1022,8 @@ export class HostedHookSession {
     );
   }
 
+  // 【補足】Hook が実行対象になりうるか: 有効、信頼済みソース、オーナーがこのセッション、
+  // エージェントスコープなら同じエージェント、once Hook なら未使用。
   private isHookEligible(
     hook: ManagedHookDescriptor,
     usedOnce: ReadonlySet<string | null>,
@@ -941,10 +1039,13 @@ export class HostedHookSession {
     );
   }
 
+  // 【補足】未確定の Hook 実行レコードがあるか（あれば新しい発生の送信前にリカバリーが必要）。
   get hasPendingOperations(): boolean {
     return this.pendingRecords().length > 0;
   }
 
+  // 【補足】保留中とみなすレコード: recovery_blocked、または結果が無く未開始証明もないもので、
+  // 計画マーカー自体か、マーカーの結果がまだ無い発生の子。
   private pendingRecords(): HookExecution[] {
     return this.executions().filter((record) => {
       if (record.run.state === 'recovery_blocked') return true;
@@ -967,6 +1068,13 @@ export class HostedHookSession {
    * own occurrence marker is pending is reached through the marker's fan-out
    * rather than polled again here. Poll only: a fenced occurrence is never
    * re-dispatched.
+   *
+   * 日本語
+   * 保留ゲートが数えるレコードちょうどに対して、キャンセルを伴わない状態ポーリングを 1 回ずつ行う ——
+   * より広い未確定集合は対象にしない。失敗した照会はコミットを伴い、マーカーが既に結果を持つ受理済みの
+   * 非同期 Hook が、無関係なフェンスの照合によって墓標化されてはならないから。自身の発生マーカーが
+   * 保留中の子は、ここで再度ポーリングせず、マーカーからの展開（fan-out）で到達する。
+   * ポーリングのみ: フェンスされた発生を再送信することは決してない。
    */
   async reconcileUnsettled(signal?: AbortSignal): Promise<void> {
     const pending = this.pendingRecords();
@@ -982,6 +1090,7 @@ export class HostedHookSession {
     }
   }
 
+  // 【補足】結果が無く未開始証明もない実行レコードがあるか（pendingRecords より広い判定）。
   get hasUnsettledExecutions(): boolean {
     return this.executions().some(
       (record) =>
@@ -989,6 +1098,7 @@ export class HostedHookSession {
     );
   }
 
+  // 【補足】指定した発生が完了済み（結果あり、または未開始が証明済み）か。
   hasCompletedOccurrence(event: HookEventName, occurrenceId: string): boolean {
     const saved = this.session.authority.extensionRecord(
       'hook_execution',
@@ -1001,6 +1111,9 @@ export class HostedHookSession {
     );
   }
 
+  // 【補足】指定したプロンプト（ターン）で、Stop Hook が「会話を続けよ」という継続理由を返した
+  // 発生 ID の集合を返す。latestGuidanceId が指定された場合は、そのガイダンスより前に開かれた
+  // 発生は除外する。呼び出し元: hosted-harness-model.ts（Stop Hook による継続判定）。
   async getStopContinuationOccurrences(
     promptId: string,
     latestGuidanceId?: string,
@@ -1019,6 +1132,7 @@ export class HostedHookSession {
         continue;
       // A plan never changes, so each one is read once rather than on
       // every turn of a long Session.
+      // 日本語: 計画は変わらないので、長いセッションのターンごとに読むのではなく 1 回だけ読む。
       const planId = record.planRef.resourceId;
       let cached = this.stopPlans.get(planId);
       if (!cached) {
@@ -1055,6 +1169,8 @@ export class HostedHookSession {
     return occurrences;
   }
 
+  // 【補足】この発生の実行に prompt 型 Hook（LLM ランナー）が必要か。呼び出し側はこれを見て
+  // ランナーの用意要否を判断する（lifecycle-routes.ts）。
   async needsPromptRunner(
     event: HookEventName,
     occurrenceId: string,
@@ -1076,6 +1192,7 @@ export class HostedHookSession {
     return hooks.some((hook) => hook.config.type === HookType.Prompt);
   }
 
+  // 【補足】カタログのディープコピー（structuredClone）を返し、呼び出し側による書き換えを防ぐ。
   getCatalog(): ManagedHookCatalog | undefined {
     return this.catalog && structuredClone(this.catalog);
   }
@@ -1084,6 +1201,12 @@ export class HostedHookSession {
     this.messagesProvider = provider;
   }
 
+  // 【補足】Hook カタログを登録する。
+  // 1. 同じ operationId の既存登録があれば、定義が一致することを確認して確定させ、最新カタログを読む（冪等）。
+  // 2. 新規なら登録数が expectedRevision と一致し、同じカタログのリビジョンが前進していることを確認。
+  // 3. オーナーを取得し 'hook-catalog' をランタイムへ送ってカタログを取得、ピンとの一致と
+  //    「非同期の prompt Hook が無いこと」を検証。
+  // 4. カタログをリソース保存し、登録レコードをコミットして確定させる。
   async configure(
     operationId: string,
     pin: ManagedHookCatalogPin,
@@ -1166,6 +1289,7 @@ export class HostedHookSession {
     this.catalog = catalog;
   }
 
+  // 【補足】登録レコードを admitted → running → settled へ進める（途中で中断されても再開可能）。
   private async settleRegistration(
     registration: HookRegistration,
   ): Promise<void> {
@@ -1192,6 +1316,15 @@ export class HostedHookSession {
    * occurrence. A saved plan made for them is resumed as saved; a new
    * occurrence is always planned for `fields`. `toolInputOrder` is saved
    * on a new plan, and a saved or running occurrence must carry the same.
+   *
+   * 日本語
+   * `earlier` は、同じ発生に対して以前のリリースが組み立てたフィールドを保持する。それ用に作られた
+   * 保存済み計画は保存どおりに再開され、新しい発生は常に `fields` で計画される。`toolInputOrder` は
+   * 新しい計画に保存され、保存済みまたは実行中の発生は同じ値を持っていなければならない。
+   * 【補足】Hook イベントを発火する公開エントリーポイント。同じ発生が実行中なら、入力が同一であることを
+   * 確認してその結果 Promise を共有する（入力が違えば HostedHookInputConflictError）。新しい発生は
+   * occurrenceQueue で 1 件ずつ直列に fireOccurrence() を実行する。
+   * 戻り値は集約された Hook 出力（Hook が無ければ undefined の場合あり）。
    */
   async fire(
     event: HookEventName,
@@ -1236,6 +1369,14 @@ export class HostedHookSession {
     }
   }
 
+  // 【補足】1 回の発生を処理する本体。
+  // 1. 既存マーカーがあれば保存済み計画を読み、入力と順序タグが一致するか確認。完了済みなら結果を返す。
+  // 2. 新規なら、保留中の作業があれば照合を試み、それでも残ればリカバリー要。
+  //    次にマッチャー（ツール名など）・対象条件・plannerKey/onceKey の重複除去で Hook を選び、計画を作る。
+  //    function Hook があれば会話履歴を（必要なら分割して）保存する。サイズ超過なら入力を保存せず
+  //    ダイジェストだけの空計画にする。計画マーカー（hookId='__plan__'）を intent でコミットする。
+  // 3. マーカーを dispatch_started に進め、各 Hook を順次または並列（Promise.allSettled）で実行する。
+  // 4. キャンセル・サイズ超過・シェル入力不正を考慮して出力を集約し、結果を保存してマーカーを確定する。
   private async fireOccurrence(
     event: HookEventName,
     occurrenceId: string,
@@ -1276,6 +1417,10 @@ export class HostedHookSession {
         // so give every pending record one status poll before refusing.
         // Otherwise a live Session would reject every later turn until a
         // DELETE-path drain reconciled it.
+        // 日本語: リカバリーのフェンスは終端ではない。放棄されたモジュール評価が最終的に終われば
+        // ランタイムは受領結果を再公開するので、拒否する前に保留中の各レコードを 1 回ずつポーリングする。
+        // そうしないと、DELETE 経路のドレインが照合するまで、生きているセッションが以後のターンを
+        // すべて拒否してしまう。
         try {
           await this.reconcileUnsettled(signal);
         } catch (cause) {
@@ -1283,6 +1428,8 @@ export class HostedHookSession {
           // A failed poll is not a definite turn error: the re-check below
           // is the fence, and only its typed refusal may reach the caller
           // while a record's outcome is still unknown.
+          // 日本語: ポーリングの失敗はターンの確定的なエラーではない。下の再確認こそがフェンスであり、
+          // レコードの結果がまだ不明な間に呼び出し元へ届いてよいのは、その型付きの拒否だけである。
           writeStderrLineSafe(
             `qwen serve: Hook reconcile before dispatch failed: ${String(cause)}`,
           );
@@ -1290,6 +1437,7 @@ export class HostedHookSession {
         if (this.hasPendingOperations)
           throw new HostedHookRecoveryRequiredError();
       }
+      // 【補足】分割代入: fields から messages を suppliedMessages として取り出し、残りを eventFields に集める。
       const { messages: suppliedMessages, ...eventFields } = fields;
       const input: HookInput = {
         ...eventFields,
@@ -1299,6 +1447,8 @@ export class HostedHookSession {
         hook_event_name: event,
         timestamp: new Date().toISOString(),
       };
+      // 【補足】イベント種別ごとにマッチ対象（ツール名・コマンド名・トリガーなど）を決め、
+      // 各 Hook の matcher パターンと照合する。ツール名にはエイリアスも考慮する。
       const target = getHookMatcherTarget(event, {
         toolName: fields['tool_name'] as string | undefined,
         commandName: fields['command_name'] as string | undefined,
@@ -1372,6 +1522,7 @@ export class HostedHookSession {
           );
         const bytes = Buffer.from(JSON.stringify(messages));
         // Reserve space for the plan, input, chunk manifest and record closure.
+        // 日本語: 計画・入力・チャンク一覧・レコードの閉じ部分のための領域（256 KiB）を確保しておく。
         messagesLimitExceeded =
           bytes.length > MANAGED_HOOK_MAX_REQUEST_BYTES - 256 * 1024;
         if (!messagesLimitExceeded)
@@ -1418,6 +1569,7 @@ export class HostedHookSession {
       };
       await this.commit('hook_execution', occurrenceId, marker);
     }
+    // 【補足】送信前にライフサイクル上の実行権限を確認し、マーカーを dispatch_started に進める。
     if (marker.run.execution === 'intent') {
       await this.broker.authorizeLifecycle();
       marker = {
@@ -1445,6 +1597,9 @@ export class HostedHookSession {
       );
       return hookExecutionResult(result, hook, event);
     };
+    // 【補足】順次実行: 前の Hook の出力で入力を更新しながら 1 つずつ実行する（入力がサイズ超過、
+    // またはシェル入力が不正になったら打ち切り）。並列実行: 全 Hook を同時に実行し、1 つでも
+    // 例外なら再スローする。
     if (plan.sequential) {
       for (const [index, hook] of plan.hooks.entries()) {
         if (exceedsHookResourceLimit(effectiveInput)) {
@@ -1490,6 +1645,15 @@ export class HostedHookSession {
     return output;
   }
 
+  // 【補足】計画内の 1 つの Hook を実行する。子レコード ID は 'hook-' + ハッシュ(発生 ID, 序数)。
+  // 1. 子レコードが無ければ intent でコミット。結果があればそれを返す（再開時の冪等性）。
+  // 2. 同じ ID が実行中なら、その結果（非同期 Hook なら受付）を共有する。
+  // 3. perform(): キャンセルを何度も確認しながら、ブローカー取得 → dispatch_started コミット →
+  //    prompt Hook はプロセス内ランナーで、その他は 'hook-execute' 制御メッセージ（8 MiB 制限あり）で実行。
+  //    実行中は 100ms 間隔で最長 660 秒 lookup() をポーリングし、中断されたら 1 回 'hook-cancel' を送る。
+  //    実行不能・結果不明ならリカバリー要、確定したら settleExecution() で記録する。
+  // 4. 非同期 Hook は「受付（running になった）」か完了の早い方で戻る（asyncAdmission）。
+  // 同期 Hook はターンの中断シグナルと連動し、非同期 Hook は独自の AbortController だけで止まる。
   private async executeHook(
     marker: HookExecution,
     hook: ManagedHookDescriptor,
@@ -1544,6 +1708,7 @@ export class HostedHookSession {
       ]);
       return completed ?? asyncAdmission();
     }
+    // 【補足】AbortSignal.any() は複数のシグナルのどれかが中断されたら中断されるシグナルを作る。
     const abort = new AbortController();
     const executionSignal = hook.async
       ? abort.signal
@@ -1743,6 +1908,8 @@ export class HostedHookSession {
       }
       return this.settleExecution(record, response.result);
     };
+    // 【補足】perform() を起動して pending に登録し、完了（成否問わず）で削除する。
+    // `void` は Promise を意図的に待たないことを示す（未処理 Promise の lint 警告を避ける）。
     const result = perform();
     this.pending.set(id, { result, admitted, abort });
     void result.catch(() => undefined).finally(() => this.pending.delete(id));
@@ -1751,6 +1918,7 @@ export class HostedHookSession {
     return completed ?? asyncAdmission();
   }
 
+  // 【補足】永続レコード上でキャンセルが要求されているか。
   private cancelRequested(id: string): boolean {
     const record = this.session.authority.extensionRecord('hook_execution', id);
     return (
@@ -1758,6 +1926,9 @@ export class HostedHookSession {
     );
   }
 
+  // 【補足】実行レコードのオーナーに対応するブローカーを返す（現オーナーなら自分のもの、以前のオーナーなら
+  // recoveredBrokers から取得・作成）。取得後、記録済みランタイムと実ランタイムが一致しなければリカバリー要。
+  // reacquire=true は lookup() でランタイムセッションが見つからなかったときの再取得用。
   private async executionBroker(
     record: HookExecution,
     reacquire = false,
@@ -1801,6 +1972,9 @@ export class HostedHookSession {
     return broker;
   }
 
+  // 【補足】Hook の生の結果を確定して保存する。結果がサイズ超過ならエラー結果に置き換え、
+  // failClosed な Hook が成功/ブロック以外で終わったら block（PermissionRequest では deny + interrupt）に
+  // する（フェイルクローズ）。並行して別経路が先に確定していれば、そちらの結果を返す。
   private async settleExecution(
     record: HookExecution,
     raw: ManagedHookResult,
@@ -1871,6 +2045,9 @@ export class HostedHookSession {
     return this.read<ManagedHookResult>(committed.resultRef!);
   }
 
+  // 【補足】ランタイムに 'hook-status'（cancel=true なら 'hook-cancel'）を送って実行状態を問い合わせる。
+  // ランタイムが未記録（prompt Hook 等）なら outcome_unknown。ランタイムセッションが見つからなければ
+  // 再取得して 1 回だけ再試行し、それでも失敗したら outcome_unknown を返す（例外にしない）。
   private async lookup(
     record: HookExecution,
     cancel = false,
@@ -1912,6 +2089,7 @@ export class HostedHookSession {
     }
   }
 
+  // 【補足】ジャーナル上の全 hook_execution レコード（WeakMap キャッシュ経由でパース）。
   private executions(): HookExecution[] {
     return this.session.authority
       .extensionRecordsInDomain('hook_execution')
@@ -1922,6 +2100,10 @@ export class HostedHookSession {
    * The child executions of an occurrence. Records change only by commit,
    * so the grouping is rebuilt only after one, not for every occurrence a
    * drain inspects.
+   *
+   * 日本語
+   * 発生の子実行一覧。レコードはコミットによってのみ変わるので、グルーピングはコミット後にだけ再構築し、
+   * ドレインが調べる発生ごとに作り直すことはしない（committedSequence が変わったかで判定）。
    */
   private childrenOf(occurrenceId: string): HookExecution[] {
     const sequence = this.session.authority.committedSequence;
@@ -1938,6 +2120,7 @@ export class HostedHookSession {
     return this.children.byOccurrence.get(occurrenceId) ?? [];
   }
 
+  // 【補足】発生を照合し、マーカーに結果が無い、または未確定の子があればリカバリー要とする。
   async settleOccurrence(occurrenceId: string): Promise<void> {
     const marker = await this.status(occurrenceId);
     if (
@@ -1951,6 +2134,13 @@ export class HostedHookSession {
       throw new HostedHookRecoveryRequiredError();
   }
 
+  // 【補足】実行レコード（ID 直指定、または発生 ID からマーカーを検索）の状態を照合し、最新レコードを返す。
+  // cancel=true ならキャンセル要求も行う。
+  // - 計画マーカー: 子を再帰的に照合し、キャンセル時は全子が終わればマーカーを cancelled で確定、
+  //   通常時は settleSavedMarker() で保存済みの子結果から集約出力を再構築して確定する。
+  // - 未開始証明済み / intent の子: キャンセル要求があれば cancelled で確定する。
+  // - 送信済みの子: lookup() で問い合わせ、確定なら settleExecution()、実行中以外なら recovery_blocked を記録。
+  // ローカルで実行中（pending / occurrences にある）のものは、実行側が確定させるので触らない。
   async status(id: string, cancel = false): Promise<HookExecution> {
     const direct = this.session.authority.extensionRecord('hook_execution', id);
     const matches = direct
@@ -2084,6 +2274,8 @@ export class HostedHookSession {
     );
   }
 
+  // 【補足】プロセス再起動などで集約されずに残った計画マーカーを、保存済みの子結果から再集約して確定する。
+  // 子の結果が揃っていなければ何もせずに返す。fireOccurrence() の後半と同じ集約ロジックを再現する。
   private async settleSavedMarker(
     record: HookExecution,
   ): Promise<HookExecution> {
@@ -2168,6 +2360,7 @@ export class HostedHookSession {
     );
   }
 
+  // 【補足】core の HookAggregator で複数 Hook の結果をイベント種別のルールに従って 1 つの出力に集約する。
   private aggregateOutput(
     results: HookExecutionResult[],
     event: HookEventName,
@@ -2178,6 +2371,8 @@ export class HostedHookSession {
       : output;
   }
 
+  // 【補足】発生の保存済み出力を読み、Stop の旧形式（continue=false だけで decision 無し）の場合は
+  // 同期 command の子結果を確認して decision='deny' を補う。
   private async readOccurrenceOutput(
     occurrenceId: string,
     resultRef: ManagedSessionDurableRef,
@@ -2194,6 +2389,8 @@ export class HostedHookSession {
 
     // Older aggregate results lack the decision for a command's exit 2.
     // A detached command can settle after the Stop decision was committed.
+    // 日本語: 古い集約結果には、コマンドの終了コード 2 に対する decision が欠けている。
+    // また、切り離された（detached）コマンドは Stop の判定がコミットされた後に確定しうる。
     for (const child of this.childrenOf(occurrenceId)) {
       if (!child.resultRef || !commandOrdinals.includes(child.ordinal))
         continue;
@@ -2204,6 +2401,8 @@ export class HostedHookSession {
     return output;
   }
 
+  // 【補足】全ての Hook 実行をキャンセル付きで照合し、ローカルで実行中のものの終了を待ち、
+  // それでも未確定のものが残ればリカバリー要とする（close の前段）。excludedOccurrences は対象外にする発生。
   async drain(
     excludedOccurrences: ReadonlySet<string> = new Set(),
   ): Promise<void> {
@@ -2233,6 +2432,12 @@ export class HostedHookSession {
     // A detach keeps the deterministic owner re-acquirable (R13-1).
     // Public close/delete opt into terminal release after lifecycle effects;
     // applying it to a detach would fence every later same-revision load.
+    // 日本語: デタッチは決定的なオーナーを再取得可能なまま残す（R13-1）。公開の close/delete は
+    // ライフサイクル上の副作用の後に終端解放を選択する。それをデタッチに適用すると、以後の同じ
+    // リビジョンのロードがすべて遮断されてしまう。
+    // 【補足】close の手順: drain → 以前のオーナーを drain 付きで解放 → 回復用ブローカーを解放 →
+    // フェンス済みオーナーを再試行（残ればリカバリー要）→ 自分のオーナーを解放
+    // （非終端かつ決定的オーナーならマウント返却のみ）。
     const terminal = opts.terminal ?? false;
     await this.drain();
     // The close is the drain arm. A Hook-configured Shell turn shares this
@@ -2240,11 +2445,18 @@ export class HostedHookSession {
     // outlives the turn holds this Runtime, and a routine release here
     // would refuse `runtime_session_held` and fail the Session's close
     // before its own drain ever runs (#13856).
+    // 日本語: close はドレインを行う側である。Hook が構成された Shell ターンはこのブローカーを共有し、
+    // その `finish()` は解放をスキップするので、ターンより長く生きるバックグラウンド実行がこの
+    // ランタイムを保持する。ここで通常の解放を行うと `runtime_session_held` で拒否され、セッション
+    // 自身のドレインが実行される前に close が失敗してしまう（#13856）。
     await this.releaseEarlierOwners(true);
     // A recovered earlier owner goes through the same absorbing release as
     // any other: its hold fence is recorded, not thrown, so one refused
     // release neither escapes close() as a raw Broker refusal nor strands
     // every owner behind it in the map.
+    // 日本語: 回復された以前のオーナーも他と同じく吸収型の解放を通す: その保持フェンスは例外ではなく
+    // 記録されるので、1 つの拒否された解放が生のブローカー拒否として close() から漏れることも、
+    // マップ内でその後ろにあるオーナーすべてを取り残すこともない。
     for (const id of [...this.recoveredBrokers.keys()])
       await this.releaseOwner(id, true);
     this.recoveredBrokers.clear();
@@ -2254,6 +2466,10 @@ export class HostedHookSession {
     // still-fenced owner again without attempting any release. The retry
     // absorbs every per-id refusal, so a fence it cannot clear is still
     // named by the check below.
+    // 日本語: 上の clear は DELETE の再試行が解放に使う状態を空にするので、記録されたフェンスは
+    // 名指しする前に再試行しておく: このパスが無いと、次の close は回復用ブローカーを見つけられず、
+    // まだフェンスされたオーナーについて解放を一切試みずに再び例外を投げてしまう。再試行は ID ごとの
+    // 拒否をすべて吸収するので、解消できなかったフェンスは下のチェックで引き続き名指しされる。
     await this.retryFencedOwners();
     // An earlier owner still fenced keeps its Runtime owner attached, so a
     // DELETE that answered 204 here would drop the only state that could ever
@@ -2261,6 +2477,11 @@ export class HostedHookSession {
     // fence recorded by either must still be named. Report recovery required
     // before releasing the Session's own owner: the Session stays attached
     // with it, so a later turn can still run and retry the fenced release.
+    // 日本語: まだフェンスされている以前のオーナーはランタイムのオーナーを接続したままにするので、
+    // ここで 204 を返した DELETE は、その解放を再試行できる唯一の状態を捨ててしまう。このチェックは
+    // ループと再試行の後に置く: どちらで記録されたフェンスも名指ししなければならない。セッション自身の
+    // オーナーを解放する前にリカバリー要を報告する: セッションはそれと共に接続されたままなので、
+    // 後のターンが実行されフェンスされた解放を再試行できる。
     if (this.fencedOwners.size > 0) throw new HostedHookRecoveryRequiredError();
     // A DELETE must terminally release the deterministic owner even when this
     // instance never acquired it (R15-4): a reload builds a fresh instance whose
@@ -2268,6 +2489,11 @@ export class HostedHookSession {
     // arm off the transient mount hold alone would orphan the owner on every
     // load -> detach -> reload -> delete cycle. broker.release() resolves stored
     // rows and needs no prior acquisition.
+    // 日本語: DELETE は、このインスタンスが一度も取得していなくても決定的なオーナーを終端解放しなければ
+    // ならない（R15-4）。再読み込みは新しいインスタンスを作り、その mountHeld は Hook ターンが取得する
+    // まで false のままなので、終端分岐を一時的なマウント保持だけで判定すると、ロード→デタッチ→
+    // 再読み込み→削除のサイクルのたびにオーナーが孤立する。broker.release() は保存済みの行を解決するので、
+    // 事前の取得は不要。
     if (
       this.ownsBroker &&
       (this.mountHeld || (terminal && this.deterministicOwner))
@@ -2280,6 +2506,11 @@ export class HostedHookSession {
         // non-ACQUIRING row, so every Hook after the reload would fail. The
         // mount is the scarce shared resource; releasing it lets other
         // Sessions acquire while this owner's row stays re-acquirable.
+        // 日本語: R13-1 —— デタッチはマウントを返却するが、決定的な構成スコープのオーナーは再取得可能な
+        // まま残す。ここで終端解放すると、次のロードが (sessionKey, configRevision) から再計算する ID の
+        // 下に RELEASED の墓標が永続化され、acquireNewSession は ACQUIRING 以外の行を拒否するので、
+        // 再読み込み後の Hook はすべて失敗する。マウントは希少な共有資源なので、それを解放して他の
+        // セッションが取得できるようにしつつ、このオーナーの行は再取得可能なままにする。
         const claim = this.broker.mountClaim();
         if (claim !== undefined) {
           try {
@@ -2289,6 +2520,9 @@ export class HostedHookSession {
             // it (R14-2). Name that condition the way the terminal arm names
             // its hold fence: the Session stays attached and retryable rather
             // than letting a bare Broker rejection escape as a close failure.
+            // 日本語: 返却処理は何も掃除しないので、実行中または未証明の作業があると拒否される（R14-2）。
+            // 終端分岐が保持フェンスを名指しするのと同じようにこの状態を名指しする: 生のブローカー拒否を
+            // close の失敗として漏らすのではなく、セッションを接続したまま再試行可能にする。
             if (!fencedMountHandback(cause)) throw cause;
             writeStderrLineSafe(
               `qwen serve: Hook owner mount handback held by unfinished work: ${
@@ -2316,6 +2550,12 @@ export class HostedHookSession {
         // keeps the strict behavior — a missing row there is not routine. The
         // release itself still runs, so a stored ACQUIRING row of a reloaded
         // instance is terminally released as before (R15-4).
+        // 日本語: 一度も取得されていない決定的オーナーの DELETE は、404（保存行が無い）や、ブローカー
+        // 再起動後なら 503 reconciliation-required を返しうる。どちらも未取得のオーナーにとっては無害なので、
+        // releaseOwner と全く同じように解放済みとして記録し、拒否が close() から漏れてセッションが削除不能に
+        // なるのを防ぐ（R17-1）。取得済みのマウントでは厳格な挙動を保つ —— そこで行が無いのは日常的では
+        // ない。解放処理自体は実行されるので、再読み込みされたインスタンスの保存済み ACQUIRING 行は
+        // 従来どおり終端解放される（R15-4）。
         const rejection =
           cause instanceof HostedWorkspaceBrokerRejection ? cause : undefined;
         if (
@@ -2336,6 +2576,9 @@ export class HostedHookSession {
         // lets drain() pass while the evaluation still runs, so this release
         // can be hold-fenced. Name that condition instead of letting a bare
         // Broker refusal reach the route.
+        // 日本語: 放棄されたモジュール評価を cancelled として確定したランタイムは、評価がまだ動いている間に
+        // drain() を通してしまうので、この解放は保持フェンスされうる。生のブローカー拒否をルートに届かせる
+        // のではなく、その状態を名指しする。
         if (!holdFencedRelease(cause)) throw cause;
         writeStderrLineSafe(
           `qwen serve: Hook owner release held by unfinished work: ${
@@ -2352,6 +2595,8 @@ export class HostedHookSession {
     }
   }
 
+  // 【補足】以下は内部ヘルパー: definition()/run() はレコードの初期値、publish()/read() は
+  // 永続リソースの JSON 保存・読み出し。
   private definition(pin: ManagedHookCatalogPin) {
     return {
       definitionId: pin.catalogId,
@@ -2379,6 +2624,8 @@ export class HostedHookSession {
       Buffer.from(JSON.stringify(value)),
     );
   }
+  // 【補足】会話履歴を保存する。60 KiB 以下ならそのまま、超えるなら 60 KiB ごとのパートに分割して
+  // 保存し、パート一覧（chunks）を保存する（1 リソース 60 KiB 制限のため）。readMessages() で再結合する。
   private async publishMessages(
     bytes: Buffer,
   ): Promise<ManagedSessionDurableRef> {
@@ -2409,6 +2656,10 @@ export class HostedHookSession {
       (await this.session.resources.read(ref)).toString('utf8'),
     ) as T;
   }
+  // 【補足】レコードをジャーナルへコミットする（writes チェーンで直列化）。
+  // - record に関数を渡すと、直前の最新レコードを元に次の値を計算する（読み取り→更新の競合回避）。
+  // - 一度キャンセル要求された実行レコードは cancelRequested=true を維持する（後退させない）。
+  // - 内容が同じなら書き込まない。commandId '<ID>:<次のリビジョン>' で重複コミットを防ぐ。
   private commit(
     domain: 'hook_registration' | 'hook_execution',
     id: string,

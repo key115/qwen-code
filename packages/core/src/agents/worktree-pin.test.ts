@@ -4,11 +4,24 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: packages/core/src/agents/worktree-pin.ts の
+// resolveExternalWorktreeDir()（呼び出し元が所有する既存の Git worktree にサブエージェントの
+// 作業ディレクトリを固定する前の検証処理）の単体テスト。
+// 本体は packages/core/src/tools/agent/agent.ts（AgentTool の working_dir 引数）と
+// packages/core/src/agents/runtime/workflow-orchestrator.ts（ワークフローの agent({workingDir})）から呼ばれる。
+// 検証の主眼は「Git の worktree 登録簿だけを許可条件にする」「ブランチ名は表示用ラベルで許可条件にしない」
+// 「パスは 1 回だけ正規化（realpath）して検証と結果に同じ値を使う」の 3 点。
+// GitWorktreeService はモックで差し替え、git コマンドを実際には実行しない（最後の 2 テストのみ実ファイルシステムを使う）。
+
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import * as fs from 'node:fs/promises';
 import * as os from 'node:os';
 import * as path from 'node:path';
 
+// 【補足】vi.hoisted() は vi.mock() のファクトリより先に評価される値を作る仕組み。
+// vi.mock() はファイル先頭へ巻き上げ（hoist）られるため、通常の const はファクトリ内から参照できない。
+// make() はテストごとに新しいスタブ一式（既定は「git あり・リポジトリあり・登録済み worktree・ブランチ pr-7」の正常系）を作り、
+// current に入れたものを GitWorktreeService のコンストラクタが返す。
 const stubs = vi.hoisted(() => ({
   make: () => ({
     checkGitAvailable: vi.fn(async () => ({
@@ -24,6 +37,9 @@ const stubs = vi.hoisted(() => ({
   current: null as ReturnType<() => Record<string, unknown>> | null,
 }));
 
+// 【補足】モジュールの他のエクスポートは本物を残し（importOriginal + スプレッド）、
+// GitWorktreeService クラスだけを「new すると stubs.current を返す」モックに差し替える。
+// Java でいえば、コンストラクタ呼び出しをファクトリ経由のテストダブルに置き換えるイメージ。
 vi.mock('../services/gitWorktreeService.js', async (importOriginal) => {
   const actual =
     await importOriginal<typeof import('../services/gitWorktreeService.js')>();
@@ -38,16 +54,21 @@ vi.mock('../services/gitWorktreeService.js', async (importOriginal) => {
 import { resolveExternalWorktreeDir } from './worktree-pin.js';
 import type { Config } from '../config/config.js';
 
+// 【補足】resolveExternalWorktreeDir が使うのは getTargetDir() だけなので、
+// Config 全体を作らずに最小限のオブジェクトを `as unknown as Config` で型だけ合わせて渡す。
 const config = { getTargetDir: () => '/repo' } as unknown as Config;
 
 describe('resolveExternalWorktreeDir', () => {
   let svc: ReturnType<typeof stubs.make>;
 
+  // 【補足】各テストの前にスタブを作り直し、前のテストで mockResolvedValue した上書きが残らないようにする。
   beforeEach(() => {
     svc = stubs.make();
     stubs.current = svc as unknown as Record<string, unknown>;
   });
 
+  // 【補足】正常系: 相対パスが親の作業ディレクトリ基準で絶対パスに解決され、
+  // branch（登録簿のブランチ名）・slug（ディレクトリ名）・repoRoot（メイン作業ツリー）が返ることを確認する。
   it('resolves a registered worktree inside the repository', async () => {
     const result = await resolveExternalWorktreeDir(
       config,
@@ -117,6 +138,8 @@ describe('resolveExternalWorktreeDir', () => {
     });
   });
 
+  // 【補足】git コマンド自体が無い場合、ディレクトリの問題ではなく
+  // checkGitAvailable() のエラー文言（git not found）をそのまま伝えることを検証する。
   it('names the missing git tooling rather than the directory', async () => {
     svc.checkGitAvailable.mockResolvedValue({
       available: false,
@@ -174,6 +197,13 @@ describe('resolveExternalWorktreeDir', () => {
   // An ABSENT pin target under a symlinked root must reach the registration
   // gate, whose message names the absence — realpath fails for the target and
   // the single-resolution threading falls back to the lexical spelling.
+  //
+  // 日本語
+  // シンボリックリンク経由のルート配下で、固定先が「存在しない」場合でも登録判定まで到達し、
+  // その判定のメッセージ（存在しないことを示す）で報告されなければならない。
+  // 対象の realpath は失敗するため、1 回だけ行う解決処理は字句上のパス表記にフォールバックする。
+  // 【補足】fs.realpath() の失敗を catch して元のパスを使う実装（worktree-pin.ts）を、
+  // 一時ディレクトリに実際のシンボリックリンクを作って検証している。finally で一時ディレクトリを必ず削除する。
   it('reports an absent target via the registration gate under a symlinked root', async () => {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), 'wt-pin-'));
     try {
@@ -200,6 +230,15 @@ describe('resolveExternalWorktreeDir', () => {
   // Resolve once and thread the single resolution: the gate must see — and
   // the result must bind — the exact directory object that was validated,
   // not a lexical spelling a re-pointed symlink could swap out afterwards.
+  //
+  // 日本語
+  // 解決は 1 回だけ行い、その結果を引き回す。判定が見るディレクトリと、結果として子に結び付ける
+  // ディレクトリは、検証したまさにそのディレクトリでなければならない。後からリンク先を
+  // 付け替えられるシンボリックリンクの字句上のパス表記であってはならない。
+  // 【補足】'link' → 'wt-in' のシンボリックリンクを作り、返る path と、モックの
+  // isRegisteredLinkedWorktree / getRegisteredWorktreeBranch に渡された引数が
+  // どちらも realpath 済みの正規パス（canonical）であることを確認する。
+  // これは検証後にリンクを差し替える TOCTOU（チェックと使用の時間差）攻撃への対策の回帰テスト。
   it('threads the canonical resolution through the gates and the result', async () => {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), 'wt-pin-'));
     try {

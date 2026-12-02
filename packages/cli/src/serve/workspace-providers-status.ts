@@ -4,6 +4,17 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: `qwen serve` デーモンがワークスペースの「モデルプロバイダー状態」を組み立てる。
+// 設定ファイル（settings.json）・環境変数・CLI 引数から、利用可能なモデル一覧（認証方式 authType ごとにグループ化）、
+// 現在選択中のモデル、承認モード（approvalMode）、推論（reasoning / thinking）の設定候補を計算する。
+// - createWorkspaceProvidersStatusProvider: server.ts と run-qwen-serve.ts で生成され、
+//   ワークスペースの状態 API（providers ステータス）の取得に使われる。
+// - listWorkspacePreferenceModels: packages/cli/src/serve/routes/workspace-model-preferences.ts が
+//   モデル設定画面向けのカタログ（選択肢）を作るのに使う。
+// どちらも同じ buildWorkspaceProvidersStatus() を通し、後者はコールバック collectPreferenceModel で
+// モデルごとの情報を収集する（同じ解決ロジックを二重実装しないため）。
+// 秘密情報対策: エラーメッセージや baseUrl 内の URL から認証情報（user:pass@）を取り除いてから返す。
+
 import {
   ApprovalMode,
   APPROVAL_MODES,
@@ -61,17 +72,24 @@ import { getModelConfigurationKey } from './model-configuration.js';
 
 const debugLogger = createDebugLogger('WORKSPACE_PROVIDERS_STATUS');
 
+// 【補足】関数型の型エイリアス。「ワークスペースパスと ACP チャネルの生存有無を受け取り、状態を非同期で返す関数」。
+// acpChannelLive は ACP 子プロセス（エージェント本体）との接続が生きているかを示し、結果にそのまま載せる。
 export type WorkspaceProvidersStatusProvider = (
   workspaceCwd: string,
   acpChannelLive: boolean,
 ) => Promise<ServeWorkspaceProvidersStatus>;
 
+// 【補足】argv: デーモン起動時の CLI 引数（--model、--openai-api-key 等）。`Partial<T>` は全プロパティを省略可能にする型。
+// env: 環境変数のスナップショット（指定時は .env の読み込みを省略する）。
+// workspaceTrusted: false ならワークスペース設定（.qwen/settings.json）や .env を読み込まない（信頼されていないフォルダ対策）。
 export interface WorkspaceProvidersStatusProviderOptions {
   argv?: Partial<CliGenerationConfigInputs['argv']>;
   env?: Record<string, string | undefined>;
   workspaceTrusted?: boolean;
 }
 
+// 【補足】オプションをクロージャに閉じ込めたプロバイダー関数を返すファクトリ。
+// 中身は同期処理だが、型に合わせて async 関数として Promise を返す。
 export function createWorkspaceProvidersStatusProvider(
   options: WorkspaceProvidersStatusProviderOptions = {},
 ): WorkspaceProvidersStatusProvider {
@@ -79,6 +97,11 @@ export function createWorkspaceProvidersStatusProvider(
     buildWorkspaceProvidersStatus(workspaceCwd, acpChannelLive, options);
 }
 
+// 【補足】モデル設定画面のカタログ 1 行分。
+// key: authType + model + baseUrl から作る一意キー（getModelPreferenceKey）。
+// contextLimit: コンテキストウィンドウ（入力トークン上限）。
+// reasoning: 推論（thinking）の有効化/無効化可否と選べる effort（推論の強さ）の候補。
+// resolveReasoning: ユーザーの好み（preference）を、このモデルで実際に適用される推論設定へ解決する関数。
 export interface WorkspacePreferenceModel {
   key: string;
   modelId: string;
@@ -99,6 +122,14 @@ export interface WorkspacePreferenceModel {
   ) => ModelPreference['reasoning'];
 }
 
+// 【補足】モデル設定画面向けのモデル一覧（カタログ）を作る。
+// 呼び出し元: packages/cli/src/serve/routes/workspace-model-preferences.ts。
+// 処理の流れ:
+//   1. buildWorkspaceProvidersStatus にコールバックを渡し、モデルごとの生成設定（ContentGeneratorConfig）を受け取る。
+//   2. 管理者が強制する認証方式（enforcedType）と違うモデルは除外。同じ key は現在選択中のものを優先。
+//   3. 推論ルートのプレビュー（buildModelReasoningRoutePreview）から、選べる effort や有効/無効の可否を算出。
+//   4. 状態の初期化に失敗していれば例外を投げる。
+//   5. 表示名＋プロバイダーが重複する行は、区別できるよう key の末尾 6 文字をプロバイダー表示に付け足す。
 export function listWorkspacePreferenceModels(
   workspaceCwd: string,
   loaded: LoadedSettings,
@@ -140,6 +171,8 @@ export function listWorkspacePreferenceModels(
         { ...generation, reasoning: undefined },
         capabilities,
       );
+      // 【補足】pinnedTier: effort が設定（extra_body / samplingParams の reasoning_effort）で固定されている、
+      // または GPT 系の上書き設定が段階変更を禁止している場合は true。その場合 efforts の候補は空にする。
       const pinnedTier =
         override?.blocksTierChange ||
         !isReasoningEffortPlaceholder(
@@ -153,6 +186,8 @@ export function listWorkspacePreferenceModels(
             defaultEffort?: ReasoningEffort;
           }
         | undefined;
+      // 【補足】選択肢はフラットな { value } とグループ（{ options: [...] }）が混在するので、flatMap で値だけの配列に平坦化する。
+      // `'value' in choice` は in 演算子による型の絞り込み（どちらの形かを判定）。
       const choices =
         option?.options.flatMap((choice) =>
           'value' in choice
@@ -233,6 +268,16 @@ export function listWorkspacePreferenceModels(
   return rows;
 }
 
+// 【補足】プロバイダー状態を組み立てる中核関数。2 つのモードがある:
+//   - 通常モード（collectPreferenceModel 無し）: authType ごとのモデル一覧と現在モデルを含む状態を返す。
+//   - 収集モード（collectPreferenceModel あり）: 各モデルの生成設定をコールバックへ渡すだけで、providers 一覧は作らない。
+// 主な手順:
+//   1. 設定を読み込む（loadedSettings が渡されなければ loadSettings。信頼されないワークスペースは設定・.env を省く）。
+//   2. 選択中の認証方式（設定 → 環境変数の順）と CLI 引数から生成設定を解決（resolveCliGenerationConfig）。
+//   3. ModelsConfig（モデルレジストリ）を構築し、現在モデルが解決できなければ認証方式に合わせてフォールバックする。
+//   4. 現在の baseUrl / registryBaseUrl を、フォールバック有無や設定由来かどうかで決める。
+//   5. 表示対象のモデルを走査し、authType ごとにグループ化して ServeWorkspaceProviderModel を作る。
+//   6. 例外が出たら initialized: false とエラー（URL の認証情報を除去済み）を返す（例外は外へ投げない）。
 function buildWorkspaceProvidersStatus(
   workspaceCwd: string,
   acpChannelLive: boolean,
@@ -305,6 +350,9 @@ function buildWorkspaceProvidersStatus(
       modelsConfig.syncAfterAuthRefresh(currentAuth, currentModelId);
       currentModelId = (modelsConfig.getModel() || '').trim();
     }
+    // 【補足】usedFallback: 要求されたモデルがレジストリに無く、別モデルへ切り替わったか。
+    // modelCameFromSettings: 現在モデルが CLI 引数でなく settings.model.name から来たか。
+    // これらで「どこの baseUrl を現在値として報告するか」を切り替える（下の入れ子の三項演算子）。
     const usedFallback = currentModelId !== requestedModelId;
     const hasCurrentModel = currentModelId.length > 0;
     const modelCameFromSettings =
@@ -380,7 +428,10 @@ function buildWorkspaceProvidersStatus(
         reasoningSnapshot,
         reasoningRouteBaseUrl: model.registryBaseUrl ?? null,
       };
+      // 【補足】opaqueRoute: ACP のモデル ID が「ルート ID」形式（中身を直接表さない不透明な ID）かどうか。
       const opaqueRoute = modelId.startsWith(ACP_ROUTE_ID_PREFIX);
+      // 【補足】収集モードでは、画像専用（visionOnly）モデルを除き、baseUrl を補完して
+      // コールバックへ渡し、通常の一覧作成はスキップする（continue）。
       if (collectPreferenceModel) {
         if (!model.visionOnly) {
           const baseUrl =
@@ -423,6 +474,7 @@ function buildWorkspaceProvidersStatus(
           : {}),
         // A non-positive contextWindowSize is meaningless (the SDK rejects it
         // on the wire); treat it as unset and fall back to the estimate.
+        // （0 以下の contextWindowSize は無意味（SDK が通信時に拒否する）ので、未設定として扱い推定値にフォールバックする）
         contextLimit:
           model.contextWindowSize !== undefined && model.contextWindowSize > 0
             ? model.contextWindowSize
@@ -442,6 +494,8 @@ function buildWorkspaceProvidersStatus(
       if (isCurrent) provider.current = true;
     }
 
+    // 【補足】収集モードで、現在モデルがレジストリのどのエントリにも対応しない（registryBaseUrl が不明な）場合、
+    // 現在モデルも 1 行として収集し、カタログから現在の選択が欠けないようにする。
     if (
       collectPreferenceModel &&
       currentAuth &&
@@ -508,6 +562,8 @@ function buildWorkspaceProvidersStatus(
   }
 }
 
+// 【補足】settings.tools.approvalMode（ツール実行の承認モード）を正規化する。
+// 大文字小文字・'_' と '-' の違い・旧表記 'autoedit' を吸収し、未知の値はデバッグログを出して AUTO にフォールバックする。
 function resolveApprovalMode(settings: Settings): ApprovalMode {
   const value = settings.tools?.approvalMode;
   if (typeof value !== 'string') return ApprovalMode.AUTO;
@@ -526,9 +582,14 @@ function resolveApprovalMode(settings: Settings): ApprovalMode {
   return ApprovalMode.AUTO;
 }
 
+// 【補足】URL らしき文字列（scheme://...）と、URL の開始部分（scheme://）を探す正規表現。
+// g フラグ付きの正規表現は lastIndex という内部状態を持つため、findNextUrlStart で毎回 lastIndex を設定してから exec する。
 const URL_LIKE_PATTERN = /\b[A-Za-z][A-Za-z\d+.-]*:\/\/[^\s'"`<>]+/g;
 const URL_START_PATTERN = /\b[A-Za-z][A-Za-z\d+.-]*:\/\//g;
 
+// 【補足】警告・エラーメッセージ中の URL から認証情報を取り除く（API キー等をクライアントに漏らさないため）。
+// メッセージを「URL の開始位置」で区切り、各区間（次の URL・改行まで）を sanitizeProviderWarningSegment で無害化して連結する。
+// 例: "failed https://user:secret@host/v1" → "failed https://host/v1"
 function sanitizeProviderWarning(warning: string): string {
   let result = '';
   let index = 0;
@@ -574,6 +635,9 @@ function findUrlSegmentEnd(
   return Math.min(lineEnd, nextUrl?.index ?? value.length);
 }
 
+// 【補足】1 区間の無害化。`scheme://user:pass@host` の形（@ の前に ':' を含むユーザー情報があり、@ の後がホスト名らしい）
+// なら scheme:// と @ 以降だけを残す。
+// それ以外は URL ごとに sanitizeProviderBaseUrl（acpModelUtils.ts）で無害化する。
 function sanitizeProviderWarningSegment(
   segment: string,
   markerLength: number,
@@ -604,6 +668,7 @@ function hasCredentialPrefix(
   return !/[/?#\s'"`<>]/.test(username);
 }
 
+// 【補足】「現在の選択」（認証方式・モデル・baseUrl・高速モデル・画像モデル）を作る。全部未設定なら undefined。
 function buildCurrent(
   authType: AuthType | undefined,
   modelId: string | undefined,
@@ -619,6 +684,8 @@ function buildCurrent(
     ...(baseUrl ? { baseUrl: sanitizeProviderBaseUrl(baseUrl) } : {}),
     // The aux selectors persist as `authType:id\0baseUrl`; publish the
     // credential-stripped form like the neighbouring baseUrl field.
+    // （補助モデルのセレクタは `authType:id\0baseUrl` 形式で保存されている。隣の baseUrl フィールドと同様に、
+    // 認証情報を取り除いた形で公開する）
     ...(fastModelId
       ? { fastModelId: publicAuxModelSelectorValue(fastModelId) }
       : {}),

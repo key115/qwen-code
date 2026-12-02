@@ -4,6 +4,18 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: マネージド（ホスト型）セッション 1 件について、永続化されたジャーナル
+// （トランザクション列）と、そこから参照される全リソースを辿り、「リカバリー可能な一貫した状態か」を検証する。
+// - 呼び出し元: ./workspace-recovery-worker.ts の runRecoveryWorker() が、セッションごとに
+//   verifyRecoverySession(source, sessionIO(...), purpose) を呼ぶ。
+// - I/O は RecoverySessionIO インターフェース経由で抽象化されており、capture（親から取得してバンドルに保存）と
+//   verify（バンドルから読み戻す）の両方で同じ検証ロジックを使う。
+// - 検証の観点: ジャーナルのリビジョン・シーケンス・コミットダイジェストの連鎖、各リソースのサイズとダイジェスト、
+//   セッション定義（ツールプロファイル等）が復旧対象としてサポートされているか、ドメイン記録（タイトル・TODO・
+//   ファイル履歴など）の前後関係、Shell ツールの出力キャプチャの完全性、ターン・チェックポイントが
+//   「途中で止まった作業」を残していないか、参照の閉包（closure）に未検証のリソースが残っていないか。
+// 不整合は requireValue() で 'Workspace recovery: <理由>.' という Error として投げる。
+
 import path from 'node:path';
 import {
   MANAGED_TOOL_MEASUREMENTS_KIND,
@@ -85,6 +97,13 @@ import {
   isHostedWorkspaceShellProfile,
 } from './hosted-workspace-profiles.js';
 
+// 【補足】親（マネージドエージェントサーバー）から渡されるセッションの「元情報」。
+// - binding: セッションが属するテナント等の文脈バインディング。
+// - publicSession: 公開側のセッション状態（DELETED かどうか等）。
+// - retirement: 削除（退役）済みセッションの情報。null なら未退役。
+// - head: 非公開ジャーナルの先頭（最新）状態。ジャーナルを最後まで辿った結果がこれと一致する必要がある。
+// - retiredHead: 退役後に回収された head（head が null のときのみ存在し得る）。
+// `readonly` は再代入不可のプロパティ（Java の final フィールドに近いが、型チェック時のみの制約）。
 export interface RecoverySessionSource {
   readonly sessionId: string;
   readonly binding: ManagedContextBinding;
@@ -135,6 +154,8 @@ export interface RecoverySessionSource {
   } | null;
 }
 
+// 【補足】Shell ツール実行結果の「公開（publication）受領証」。元の Shell 出力キャプチャがどの公開 ID で
+// 配信され、どのストリーム（stdout/stderr）がいくつのセグメント・何バイトで封印（seal）されたかを示す。
 export interface RecoveryPublicationReceipt {
   readonly publicationId: string;
   readonly binding: unknown;
@@ -151,6 +172,13 @@ export interface RecoveryPublicationReceipt {
   }>;
 }
 
+// 【補足】検証に必要な I/O の抽象（実装は workspace-recovery-worker.ts の sessionIO()）。
+// - transactions: ジャーナルのトランザクションをリビジョン順に返す。
+// - read: 永続リソース参照（DurableRef）の本体バイト列を取得。
+// - enqueue / nextReference / completeReference: 参照グラフを辿るための作業キュー（親側で重複排除・管理される）。
+//   検証中に見つけた参照を enqueue し、最後に nextReference で未処理のものを取り出して検証し、completeReference で完了にする。
+// - publicationReceipt / publicationObject: Shell 出力の公開受領証と公開オブジェクト（セグメント本体）の取得。
+// - verifyBackup: ファイル履歴のバックアップファイルがバンドル内に存在するかの確認。
 export interface RecoverySessionIO {
   transactions(): AsyncIterable<StoredTransaction>;
   read(ref: ManagedSessionDurableRef): Promise<Buffer>;
@@ -185,6 +213,8 @@ export interface RecoverySessionIO {
   }): Promise<void>;
 }
 
+// 【補足】ジャーナルで `domain.committed` として記録されるドメイン（セッションの付随状態）の種類。
+// リソース種別は `managed-<domain>`（例: managed-todo_state）になる。
 const DOMAINS = [
   'session_metadata',
   'file_history',
@@ -192,6 +222,8 @@ const DOMAINS = [
   'todo_state',
   'session_source',
 ];
+// 【補足】リカバリーで扱えるリソース種別の許可リスト。これ以外の kind の参照があれば read() が
+// 'unsupported resource protocol' で拒否する（未知のデータ形式を検証せずに通さないため）。
 const RESOURCE_KINDS = new Set([
   EXECUTION_DIAGNOSTICS_KIND,
   MANAGED_TOOL_MEASUREMENTS_KIND,
@@ -226,6 +258,8 @@ const RESOURCE_KINDS = new Set([
   ...MANAGED_MODEL_STATISTICS_RESOURCE_KINDS,
 ]);
 
+// 【補足】検証用アサーション。戻り値型 `asserts value` はアサーション関数の宣言で、
+// この呼び出し以降、TypeScript は value を truthy（null/undefined でない等）とみなして型を絞り込む。
 function requireValue(value: unknown, message: string): asserts value {
   if (!value) throw new Error(`Workspace recovery: ${message}.`);
 }
@@ -248,6 +282,7 @@ function decodeBase64(value: string): Buffer {
   return bytes;
 }
 
+// 【補足】バイト列を厳密な UTF-8 としてデコードし、マネージドセッション記録用の制限付き JSON パーサーで解析する。
 function json(bytes: Buffer): ManagedSessionJsonValue {
   return parseManagedSessionRecordJson(
     new TextDecoder('utf-8', { fatal: true }).decode(bytes),
@@ -262,6 +297,9 @@ function durableRef(value: unknown): ManagedSessionDurableRef {
   );
 }
 
+// 【補足】任意の値（JSON 構造）を再帰的に走査し、resourceId / kind / schemaVersion / byteLength / digest を
+// すべて持つオブジェクトを永続リソース参照（DurableRef）とみなして作業キューに追加する。
+// これにより、検証済みデータから参照されるリソースの閉包（closure）をもれなく辿れる。
 async function enqueueRefs(
   value: unknown,
   io: RecoverySessionIO,
@@ -282,6 +320,8 @@ async function enqueueRefs(
   }
 }
 
+// 【補足】読み手（UI・トランスクリプト）向けの記録として妥当か検証する: 診断エラー無し、セッション ID 一致、
+// cwd / version / timestamp が文字列であること。
 function readerRecord(
   value: unknown,
   sessionId: string,
@@ -300,6 +340,10 @@ function readerRecord(
   return record;
 }
 
+// 【補足】チェックポイントが「完全に落ち着いた」状態か判定する。モデル呼び出し前かターン完了の段階で、
+// 保留中のイベント・出力途中のモデル試行・未消費のツール結果・送信中のランタイム呼び出し・承認待ち・
+// フォローアップ（入力・キャンセル・ゴール・cron・通知・子実行）がひとつも無いこと。
+// これが偽なら、復旧すると途中の作業が失われる・二重実行されるおそれがある。
 function settledCheckpoint(checkpoint: HarnessCheckpointV1): boolean {
   return (
     ['before_model', 'turn_settled'].includes(checkpoint.continuation.phase) &&
@@ -325,6 +369,11 @@ function settledCheckpoint(checkpoint: HarnessCheckpointV1): boolean {
  * Whether the definition's Session Skills reference passes the same parse the
  * resident load applies. A malformed reference rejects through the gate's own
  * vocabulary instead of escaping with the parser's message.
+ *
+ * 日本語
+ * 定義に含まれる Session Skills 参照が、常駐側の読み込み処理と同じ解析を通るかどうか。
+ * 不正な参照は、パーサーのメッセージのまま例外として漏れるのではなく、このゲート自身の用語
+ * （'unsupported Hosted profile'）で拒否される。
  */
 function admitsSessionSkillsRef(ref: unknown): boolean {
   if (ref === undefined) return true;
@@ -336,6 +385,17 @@ function admitsSessionSkillsRef(ref: unknown): boolean {
   }
 }
 
+// 【補足】セッション 1 件の検証本体。purpose が 'migration'（ワークスペース移行）の場合は追加制約がかかる。
+// 戻り値の fileHistory は、ファイル履歴を 1 つでも検証したか（captured）どうか。ワーカーが sessionComplete で親に報告する。
+// 処理の流れ:
+//   1. binding・退役情報（retirement / retiredHead）・head の形式と整合性を検証。
+//   2. ジャーナルのトランザクションを順に読み、バイト列・ダイジェスト・リビジョン連番を検証。
+//      - リビジョン 1 は session.create（genesis）。セッション定義がサポート対象のプロファイルか確認。
+//      - 以降はイベント列を読み、シーケンス連番・コミット連鎖・各イベント種別ごとの整合性を確認。
+//   3. 最終状態が head と一致し、未完了のターン・クリーンアップ・ファイル履歴操作・作業が残っていないか確認。
+//   4. 作業キューに溜まった参照を全て取り出し、種類ごとに内容を検証する（閉包の検証）。
+// 内部関数（read / backups / domainBody / manifest / toolReceipt）は、外側の変数（revision 等）を
+// クロージャで共有するため、この関数の中に定義されている。
 export async function verifyRecoverySession(
   source: RecoverySessionSource,
   io: RecoverySessionIO,
@@ -397,6 +457,11 @@ export async function verifyRecoverySession(
   if (purpose === 'migration') {
     requireValue(Boolean(head || retirement), 'uninitialized migration member');
   }
+  // 【補足】ジャーナルを辿りながら更新する状態変数群:
+  // revision / sequence / commitDigest / activationEpoch … 連番とコミット連鎖の現在値
+  // latestCheckpoint … 最新のチェックポイント、cleanupDebt … 未確認のクリーンアップ
+  // activeTurn … 入力受付済みで未完了のターン、hasContinuation / lastWorkSequence … 最後の「作業」イベント位置
+  // domains … ドメインごとの最新リビジョンと参照、latestHistoryPending … ファイル履歴に保留操作があるか
   let revision = 0;
   let sequence = 0;
   let commitDigest: string | null = null;
@@ -433,6 +498,8 @@ export async function verifyRecoverySession(
     'unsupported private journal head',
   );
 
+  // 【補足】リソースを読む共通処理: 種別が許可リストにあるか確認し、作業キューにも登録（後で completeReference される）、
+  // 取得したバイト列の長さとダイジェストが参照の宣言と一致するか検証する。
   async function read(ref: ManagedSessionDurableRef): Promise<Buffer> {
     const validated = durableRef(ref);
     requireValue(
@@ -449,6 +516,8 @@ export async function verifyRecoverySession(
     return bytes;
   }
 
+  // 【補足】ファイル履歴のスナップショット群を検証し、各バックアップファイルの存在を io.verifyBackup で確認する。
+  // 移行時は、追跡ファイルのパスがワークスペース相対の正規化済みパスであること（外部パスでないこと）も要求する。
   async function backups(value: unknown): Promise<void> {
     const state = parseManagedToolFileHistoryState({
       ownerSessionId: source.sessionId,
@@ -481,6 +550,11 @@ export async function verifyRecoverySession(
     }
   }
 
+  // 【補足】ドメイン記録 1 件を読み、検証して返す。
+  //   - revision が正の整数で、前の記録（previousRecordRef）があればそのリビジョンが 1 小さいこと、無ければ revision 1。
+  //   - session_metadata: タイトルが空でない文字列。todo_state: TODO リストとして妥当。
+  //   - それ以外: 読み手向け system 記録で subtype が一致。file_history ならバックアップも検証する。
+  //   - 最後に本文中の参照を作業キューへ追加する。
   async function domainBody(
     ref: ManagedSessionDurableRef,
   ): Promise<Record<string, unknown>> {
@@ -545,6 +619,11 @@ export async function verifyRecoverySession(
     return body;
   }
 
+  // 【補足】Shell ツール出力キャプチャのマニフェストを検証する。キャプチャが完全（complete・切り詰め無し・
+  // stdout と stderr の 2 ストリーム・封印済み）であることを確認し、各ストリームの全バイトを読んで
+  // ストリーム全体のダイジェストと照合する。
+  //   - receipt あり（元の公開経路）: セグメント本体は publicationObject から取得し、受領証の seal 情報と一致を確認。
+  //   - receipt なし（ローカル経路）: セグメント本体と seal 記録は、captureId 等から決定的に導いた resourceId で読む。
   async function manifest(
     ref: ManagedSessionDurableRef,
     receipt?: RecoveryPublicationReceipt,
@@ -678,6 +757,10 @@ export async function verifyRecoverySession(
     return parsed;
   }
 
+  // 【補足】`tool.receipt` イベント（ツール実行結果の受領）を検証する。結果（outcome）が「確定済み」の
+  // いずれかの形（未開始・完全なキャプチャ付きでコミット・切り離し（detached）・プロデューサー喪失によるキャンセル）であることを確認する。
+  //   - outcome.version === 1: ローカル Shell。識別情報とマニフェストの一致を確認。
+  //   - それ以外: 元の（公開経路の）Shell。公開受領証・終端（terminal）結果・マニフェストの識別情報を突き合わせる。
   async function toolReceipt(event: ManagedSessionEvent): Promise<void> {
     const outcomeRef = durableRef(event.payload['toolOutcomeRef']);
     requireValue(
@@ -767,6 +850,10 @@ export async function verifyRecoverySession(
       // A detached start handle owns no publication delivery: the durable
       // proof of its process is the child_run record, not a publication
       // receipt, so replay stops at the family check for it.
+      //
+      // 日本語
+      // 切り離された（detached）開始ハンドルは公開配信を持たない: そのプロセスの永続的な証拠は
+      // 公開受領証ではなく child_run の記録なので、再生（replay）はその種別の確認で打ち切る。
       if (envelope.capture?.captureStatus === 'detached') return;
       const receipt = await io.publicationReceipt({
         sessionId: source.sessionId,
@@ -813,6 +900,8 @@ export async function verifyRecoverySession(
     }
   }
 
+  // 【補足】ジャーナル本体のループ。各トランザクションは JSONL（1 行 1 JSON、末尾改行必須）で、
+  // 最終行がコミットマーカー、それ以前の行がイベント（genesis ではヘッダー記録）になっている【推測】。
   for await (const raw of io.transactions()) {
     requireValue(head && key, 'journal exists without private head');
     const tx = parseStoredTransaction({ ...raw, recordEncoding: 'identity' });
@@ -864,6 +953,12 @@ export async function verifyRecoverySession(
       // The W1b bundle includes Hosted file-search and Shell profiles in
       // its capture closure, so a search-capable Session must not abort
       // recovery of the whole shared storage.
+      //
+      // 日本語
+      // W1b バンドルは Hosted のファイル検索と Shell のプロファイルをキャプチャ閉包に含むので、
+      // 検索可能なセッションがあっても共有ストレージ全体のリカバリーを中断してはならない。
+      // 【補足】MCP サーバーを使う定義、除外オプション付きの外部プロファイル、壊れた Skills 参照、
+      // 未知のプロファイルはサポート外として拒否する。
       requireValue(
         definition['engine'] === 'managed' &&
           definition['sessionId'] === source.sessionId &&
@@ -879,6 +974,10 @@ export async function verifyRecoverySession(
           // Deliberately every hosted profile, not just external: a definition
           // that reaches recovery carrying a broken reference must be refused
           // whatever lane wrote it.
+          // （外部レーンは Session のスキルカタログを受け入れるので、以前は除外リストが弾いていた不正な参照に
+          // 専用のチェックが必要になる: 常駐側の読み込みは同じフィールドを解析し、毎ターン失敗してしまう。
+          // 外部だけでなく意図的にすべての hosted プロファイルが対象: 壊れた参照を持ったままリカバリーに
+          // 到達した定義は、どのレーンが書いたものであれ拒否しなければならない）
           admitsSessionSkillsRef(definition['sessionSkillsRef']) &&
           (definition['toolProfile'] === undefined ||
             isHostedWorkspaceProfile(definition['toolProfile'])),
@@ -931,6 +1030,12 @@ export async function verifyRecoverySession(
         descriptor.lastSequence === sequence + events.length,
       'commit marker content conflicts',
     );
+    // 【補足】イベント種別ごとの追跡:
+    //   hosted.cleanup → クリーンアップ状態を記録（最終的に全て confirmed である必要）
+    //   input.accepted / turn.settled → ターンの開始と完了（入れ子・未完了は不可）
+    //   model.attempt / tool.intent / tool.receipt / 承認要求 / assistant・tool_result メッセージ → 「作業」として位置を記録
+    //   domain.committed → ドメイン記録の連鎖を検証、checkpoint.committed → チェックポイントを検証して最新として保持
+    //   message.committed / turn.settled / context.compacted → 参照先の読み手向け記録を検証
     for (const event of events) {
       requireValue(
         event.sequence === sequence + 1,
@@ -1076,6 +1181,9 @@ export async function verifyRecoverySession(
             head.latestCheckpointResourceId)),
     'journal does not match pinned private head',
   );
+  // 【補足】「切り取り位置（cut）」に未完了の Harness 作業が無いことを確認する。
+  // チェックポイントがあれば、それがターン完了境界（または作業の無いターン外の状態）で、最後の作業より後にあり、
+  // かつ完全に落ち着いていること。チェックポイントが無ければ、作業イベント自体が無いこと。
   requireValue(
     activeTurn === null &&
       ![...cleanupDebt.values()].some((state) => state !== 'confirmed') &&
@@ -1089,6 +1197,9 @@ export async function verifyRecoverySession(
         : !hasContinuation),
     'cut has unfinished Harness work',
   );
+  // 【補足】参照閉包の検証ループ。作業キューが空になる（nextReference が null）まで、未完了の参照を 1 つずつ取り出し、
+  // 種別ごとに内容を検証して、さらに含まれる参照をキューに追加していく（幅優先的なグラフ探索）。
+  // ジャーナル上の受領証を経由せずに現れた Shell マニフェストは、検証の根拠が無いのでエラーにする。
   for (;;) {
     const ref = await io.nextReference();
     if (ref === null) break;
@@ -1143,6 +1254,7 @@ export async function verifyRecoverySession(
     } else if (
       // A message part is a raw byte slice of its document, not JSON, and
       // references nothing.
+      // （メッセージパートは JSON ではなく文書の生のバイト断片で、何も参照しない）
       ref.kind !== MANAGED_TOOL_RESULT_KINDS.content &&
       ref.kind !== MANAGED_MESSAGE_PART_KIND
     )

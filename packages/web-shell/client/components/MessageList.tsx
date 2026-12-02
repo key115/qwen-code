@@ -4333,6 +4333,9 @@ export const MessageList = memo(
     // Pending split-turn detection snapshots keyed by load generation: a load
     // can resolve SDK-side before its page commits to the transcript, letting
     // a next load enqueue its own snapshot before the earlier page lands.
+    // 保留中の分割ターン検出スナップショット（読み込み世代番号がキー）。読み込みは SDK 側で
+    // 完了してからページがトランスクリプトに反映されるまで間があるため、先のページが届く前に
+    // 次の読み込みが自分のスナップショットを積むことがある。
     const pendingPaginationTurnCompares = useRef(
       new Map<number, { ids: Set<string>; resolved: boolean }>(),
     );
@@ -4341,6 +4344,12 @@ export const MessageList = memo(
     const turnLayoutRowTops = useRef(new Map<string, number>());
     const turnLayoutAnimationTimer = useRef<number | undefined>(undefined);
     const turnLayoutAnimations = useRef<Animation[]>([]);
+    // 【補足】ここから先はスクロール制御用の可変状態。useRef は再描画を起こさずに値を保持する
+    // 「インスタンス変数」のようなもの（Java のフィールドに近い）。主なもの:
+    // - shouldFollow: 最下部追従モード中か（新しい出力に合わせて自動スクロールする）
+    // - followPausedByUserRef / userScrollIntentUntil: ユーザーが手動スクロールしたことの記録
+    // - olderHistory*: 上端到達時の過去履歴読み込みと、読み込み後のスクロール位置復元
+    // - reloadTranscript*: 一定時間後にトランスクリプトを再取得する仕組み（AbortController で中断可能）
     const shouldFollow = useRef(true);
     if (frozenViewport) shouldFollow.current = false;
     const followPausedByUserRef = useRef(false);
@@ -4428,6 +4437,8 @@ export const MessageList = memo(
     // Shared subset of the per-session reset performed by the render-phase
     // session switch below and the /clear effect; each caller keeps its
     // remaining resets at the call site.
+    // 下の描画フェーズでのセッション切り替えと /clear 用 effect が行うセッション単位リセットの
+    // 共通部分。残りのリセットはそれぞれの呼び出し箇所で行う。
     const resetSessionScopedViewState = useCallback(() => {
       if (pendingFollowRecheckFrame.current !== undefined) {
         window.cancelAnimationFrame(pendingFollowRecheckFrame.current);
@@ -4459,6 +4470,13 @@ export const MessageList = memo(
     // per-session ordinals, so stale keep-open and snapshot entries would
     // collide with the new session's reused ids, and an old anchor would
     // restore the previous session's scroll metrics into the new transcript.
+    // 出荷済みのルートは、セッション変更時にこのリストを再マウントするか、managed ルートでは
+    // まず空のトランスクリプトを描画して下の /clear 分岐でもリセットされる。他の 2 つの描画箇所は
+    // `sessionKey` を渡さない。下のリセットは、`sessionKey` が変わっても 1 つのインスタンスを
+    // マウントし続ける利用者向けのコンポーネント契約: ブロック ID はセッションごとの連番なので、
+    // 古い展開維持やスナップショットのエントリが新セッションで再利用された ID と衝突し、
+    // 古いアンカーが前セッションのスクロール値を新しいトランスクリプトに復元してしまうため。
+    // 【補足】描画中に setState する「前回の props と比較して state を調整する」React の公式パターン。
     const [trackedSessionKey, setTrackedSessionKey] = useState(sessionKey);
     if (trackedSessionKey !== sessionKey) {
       setTrackedSessionKey(sessionKey);
@@ -4762,6 +4780,30 @@ export const MessageList = memo(
     //   - `prevLastUserMsgId` — tracks when a new user message appears
     //   - `prevCatchingUp`    — tracks the catchingUp → ready transition
     // ─────────────────────────────────────────────────────────────────────
+    //
+    // 日本語
+    // ── スクロール追従の状態 ──
+    // スクロールの挙動は次の 6 つのルールに従う:
+    //   1. 既定は最下部追従 — ユーザーが最下部を見ている間は、新しい内容（ストリーミングの
+    //      トークン、ツールカードの展開、承認カードの出現、あらゆる高さ変化）があっても
+    //      表示位置を最新出力に固定し続ける。
+    //   2. 上スクロールで追従を一時停止 — ユーザーが上へスクロールしたら、履歴を読みたいと
+    //      みなして自動スクロールを止める。モデルがストリーミング中でも表示位置は動かさない。
+    //   3. 最下部へ戻ると再開 — ユーザーが最下部付近（FOLLOW_BOTTOM_THRESHOLD_PX 以内）まで
+    //      スクロールして戻ると追従モードが再び有効になり、新しい内容に張り付くようになる。
+    //   4. 新規メッセージで追従をリセット — ユーザーがメッセージを送信した後は追従モードを
+    //      強制的にオンにし、モデルの返答が自然にスクロールインするようにする。
+    //   5. セッション復元/再接続 — 履歴リプレイ中（`catchingUp === true`）は、高速に再生される
+    //      トランスクリプトとせめぎ合わないよう自動スクロールをすべて抑止する。リプレイ完了
+    //      （`catchingUp` が偽になる）後は、ユーザーが以前の内容を読むために追従を止めていない
+    //      限り最下部へスクロールする。
+    //   6. 短い内容 — 内容がコンテナからあふれない（スクロールバーが無い）場合、
+    //      scrollToBottom は何もしない。モデルが短い最初のチャンクで返答し始めたときの
+    //      画面のちらつきを避けるため。
+    //   - `shouldFollow`      — 自動スクロールが有効かどうか
+    //   - `lastScrollTop`     — スクロール方向判定のための前回の scrollTop
+    //   - `prevLastUserMsgId` — 新しいユーザーメッセージの出現を追跡する
+    //   - `prevCatchingUp`    — catchingUp → 準備完了 への遷移を追跡する
 
     const hasTailContent = tailContent !== undefined && tailContent !== null;
     const showLoadingSkeleton = Boolean(loadingTranscript);
@@ -4942,10 +4984,14 @@ export const MessageList = memo(
         // Expanding/collapsing a turn is an explicit reading action. Pause
         // follow so streaming output does not yank the viewport back to the
         // tail while the user is inspecting history.
+        // ターンの展開/折りたたみは明示的な「読む」操作。ユーザーが履歴を見ている間に
+        // ストリーミング出力が表示位置を末尾へ引き戻さないよう、追従を一時停止する。
         const el = containerRef.current;
         // If there is no scrollbar yet, there is no meaningful "not at
         // bottom" state to report. The toggle may create overflow though, so
         // re-check after the expanded/collapsed rows have been laid out.
+        // まだスクロールバーが無ければ「最下部にいない」という状態に意味は無い。ただし
+        // トグルによってあふれが生じうるので、展開/折りたたみ後の行のレイアウト後に再確認する。
         if (!el || el.scrollHeight > el.clientHeight + 1) {
           followPausedByUserRef.current = true;
           setShouldFollow(false);
@@ -4971,6 +5017,10 @@ export const MessageList = memo(
           // An explicit toggle is the user's own decision: it wins over the
           // pagination keep-open and returns the turn to normal collapse
           // semantics.
+          // 明示的なトグルはユーザー自身の判断なので、ページングによる展開維持より優先し、
+          // そのターンを通常の折りたたみルールに戻す。
+          // 【補足】startTurnLayoutTransition（useTransition）で囲むと、この state 更新は
+          // 低優先度として扱われ、重い再描画中も UI の応答性が保たれる。
           setPaginatedExpandedTurns((prev) => {
             if (!prev.has(turnId)) return prev;
             const next = new Set(prev);
@@ -5132,6 +5182,7 @@ export const MessageList = memo(
     );
 
     // Rule 6: skip if content doesn't overflow (no scrollbar).
+    // ルール 6: 内容があふれていない（スクロールバーが無い）なら何もしない。
     const scrollToBottom = useCallback(
       (behavior: ScrollBehavior = 'auto') => {
         if (frozenViewportRef.current) return;
@@ -5198,6 +5249,9 @@ export const MessageList = memo(
         }
         // When following the tail, let the observer measure newly mounted
         // rows after layout instead of reading each height during commit.
+        // 末尾追従中は、コミット中に各行の高さを読む（強制レイアウトが発生する）代わりに、
+        // 新しくマウントされた行の計測をレイアウト後の ResizeObserver に任せる。
+        // ここではキャッシュ済みサイズか見積もり値を返す。
         const index = instance.indexFromElement(element);
         return (
           instance.itemSizeCache.get(getItemKey(index)) ??
@@ -5243,6 +5297,9 @@ export const MessageList = memo(
         // The anchor row can vanish because its turn collapsed while the page
         // was loading (a turn completed by pagination). Re-expand that turn so
         // the anchor can be restored instead of dropping the reader's position.
+        // ページ読み込み中にそのターンが折りたたまれる（ページングでターンが完成した）と、
+        // アンカー行が消えることがある。読者の位置を失う代わりに、そのターンを再展開して
+        // アンカーを復元できるようにする。
         const anchorTurnId = turnIdOfMessageRow(
           rawMessagesRef.current,
           olderHistoryAnchor.rowKey,
@@ -5257,6 +5314,10 @@ export const MessageList = memo(
           // Fall through and drop the anchor in those cases, or pagination
           // state stays pinned in-flight forever (every later load bails at
           // the in-flight guard).
+          // 再展開が役立つのは実際に効果がある場合だけ: ユーザーの明示的な折りたたみ上書きは
+          // 展開維持より優先され、既に展開維持の印があるのに隠れているターンは救えない。
+          // その場合はフォールスルーしてアンカーを破棄する。さもないとページング状態が
+          // 「読み込み中」に固定されたままになる（以降の読み込みはすべて読み込み中ガードで中断される）。
           if (
             collapseOverrides.get(anchorTurnId) !== false &&
             !paginatedExpandedTurns.has(anchorTurnId)
@@ -5268,6 +5329,9 @@ export const MessageList = memo(
             // row, so anchor on the turn's user row instead: the re-expanded
             // turn always renders it, and the restore path then adjusts the
             // scroll position rather than dropping the anchor.
+            // ターンの集約 run を延長するページは、記録した行のキーを変えてしまうので、代わりに
+            // ターンのユーザー行をアンカーにする: 再展開されたターンは必ずそれを描画し、
+            // 復元処理はアンカーを破棄せずスクロール位置を調整できる。
             setOlderHistoryAnchor((anchor) =>
               anchor ? { ...anchor, rowKey: `msg:${anchorTurnId}` } : anchor,
             );
@@ -5300,6 +5364,8 @@ export const MessageList = memo(
         // The loader can resolve before the parent commits prepended messages.
         // Keep the anchor through a bounded frame grace instead of clearing it
         // after one busy frame.
+        // ローダーは、親が先頭に追加されたメッセージをコミットする前に完了することがある。
+        // 忙しい 1 フレームでアンカーを消すのではなく、上限付きのフレーム数だけ保持して待つ。
         let remainingFrames = OLDER_HISTORY_ANCHOR_WAIT_FRAMES;
         const waitForPrepend = () => {
           olderHistoryAnchorFrame.current = undefined;
@@ -5493,6 +5559,8 @@ export const MessageList = memo(
 
     // Imperative scroll-to-message (e.g. the floating TodoPanel's "show in
     // transcript" button) with a brief highlight on the target message.
+    // 命令的なメッセージ位置へのスクロール（例: フローティングの TodoPanel の「トランスクリプトで
+    // 表示」ボタン）と、対象メッセージの短時間のハイライト（1.6 秒で消える）。
     const [flashTarget, setFlashTarget] = useState<LocateFlashTarget | null>(
       null,
     );
@@ -5503,6 +5571,7 @@ export const MessageList = memo(
     }, [flashTarget]);
 
     // Scroll a visible row to center and flash the target message inside it.
+    // 表示中の行を中央へスクロールし、その中の対象メッセージをハイライトする。
     const performScrollToRow = useCallback(
       (rowIndex: number, target: LocateFlashTarget) => {
         // Explicit navigation away from the tail — pause follow so the
@@ -5513,6 +5582,14 @@ export const MessageList = memo(
         // target sits near the bottom, and the next streaming height change
         // would pull the viewport back to the tail. An instant (non-smooth)
         // scroll keeps that cooldown window short and deterministic.
+        // 末尾から離れる明示的なナビゲーション — 自動スクロール処理が表示位置をすぐ下へ
+        // 引き戻さないよう追従を一時停止し、scrollToBottom と同じクールダウンを有効にして、
+        // これが起こすスクロールイベントで handleScroll が早期リターンするようにする。これが無いと、
+        // 対象が最下部付近にあるときルール 3（最下部付近 → 追従再開）が追従を再び有効にし、
+        // 次のストリーミングによる高さ変化で表示位置が末尾へ引き戻される。即時（smooth でない）
+        // スクロールにすることで、クールダウン期間を短く決定的に保つ。
+        // 【補足】scrollCooldownCount は世代番号。古いタイマーが新しいクールダウンを解除しないよう、
+        // 解除時に世代が一致するか確認する。
         followPausedByUserRef.current = true;
         setShouldFollow(false);
         scrollCooldownCount.current += 1;
@@ -5522,6 +5599,8 @@ export const MessageList = memo(
           if (frozenViewportRef.current) {
             // The viewport restores its own pixel anchor; index reconciliation
             // would keep recentering it after a later user scroll.
+            // 固定ビューポートは自前でピクセル位置のアンカーを復元する。インデックスによる
+            // 位置合わせ（scrollToIndex）だと、後でユーザーがスクロールしても中央へ戻し続けてしまう。
             const offset = virtualizer.getOffsetForIndex(rowIndex, 'center');
             if (offset && containerRef.current)
               containerRef.current.scrollTop = offset[0];
@@ -5535,6 +5614,8 @@ export const MessageList = memo(
         }
         // Release once the scroll has settled (the virtualizer may re-scroll
         // a frame or two later after measuring the target row).
+        // スクロールが落ち着いたらクールダウンを解除する（仮想リストは対象行を計測した後、
+        // 1〜2 フレーム遅れて再スクロールすることがある）。
         if (locateScrollTimer.current !== null) {
           clearTimeout(locateScrollTimer.current);
         }
@@ -5579,6 +5660,8 @@ export const MessageList = memo(
 
     // A scroll target that currently sits inside a collapsed turn: expand the
     // turn, then finish the scroll once its rows materialize in `visibleItems`.
+    // 現在折りたたまれたターンの中にあるスクロール対象: まずターンを展開し、その行が
+    // `visibleItems` に現れてからスクロールを完了する。
     const pendingScrollRef = useRef<LocateFlashTarget | null>(null);
 
     const scrollToMessage = useCallback(
@@ -5600,6 +5683,8 @@ export const MessageList = memo(
         }
         // Not on screen — it may be folded inside a collapsed turn. Locate it
         // in the full list, expand that turn, and defer the scroll.
+        // 画面に無い — 折りたたまれたターンの中かもしれない。完全なリストで探し、そのターンを
+        // 展開して、スクロールは後回しにする（下の useEffect で実行）。
         const fullIndex = findDisplayItemIndex(displayItems, messageId, callId);
         if (fullIndex < 0) return false;
         const turnId = findTurnIdForIndex(displayItems, fullIndex);
@@ -5616,6 +5701,9 @@ export const MessageList = memo(
       [],
     );
 
+    // 【補足】親が ref.current.scrollToMessage(...) のように呼べるよう公開する。
+    // 省略可能な scrollToSearchHit はここでは公開せず、DaemonTranscriptViewport.tsx が
+    // 自身の ref ハンドルで追加している。
     useImperativeHandle(
       ref,
       () => ({ scrollToMessage, scrollToBottom: resumeBottomFollow }),
@@ -5623,6 +5711,7 @@ export const MessageList = memo(
     );
 
     // Flush a deferred scroll once the expanded turn's rows are visible.
+    // 展開したターンの行が見えるようになったら、後回しにしたスクロールを実行する。
     useEffect(() => {
       const pending = pendingScrollRef.current;
       if (!pending) return;
@@ -5744,6 +5833,9 @@ export const MessageList = memo(
           // Remember which messages were on screen before the page arrives so
           // a turn the daemon split across pages (tail shown first, head
           // completing later) can be detected and kept expanded.
+          // ページが届く前に画面上にあったメッセージを記録しておく。これで daemon がページを
+          // またいで分割したターン（末尾が先に表示され、先頭が後から補完される）を検出し、
+          // 展開したまま保てる。
           pendingPaginationTurnCompares.current.set(generation, {
             ids: new Set(rawMessagesRef.current.map((message) => message.id)),
             resolved: false,
@@ -5753,6 +5845,9 @@ export const MessageList = memo(
           // superseding anchor drop bumps the generation mid-flight and would
           // otherwise orphan the entry unresolved at the FIFO head, wedging
           // every later split-turn detection.
+          // スナップショットはアンカーの状態にかかわらずこの読み込みのもの: 後続のアンカー破棄が
+          // 途中で世代番号を進めると、さもなくばエントリが未解決のまま FIFO の先頭に取り残され、
+          // 以降の分割ターン検出がすべて詰まってしまう。
           const compare = pendingPaginationTurnCompares.current.get(generation);
           if (compare) compare.resolved = true;
           if (generation === olderHistoryLoadGeneration.current) {
@@ -5765,6 +5860,8 @@ export const MessageList = memo(
         } catch {
           // A failed load commits no page, so its snapshot is always safe to
           // drop, including when the load was superseded mid-flight.
+          // 失敗した読み込みはページをコミットしないので、そのスナップショットは常に安全に
+          // 破棄できる（読み込みが途中で別の読み込みに置き換えられた場合も含む）。
           pendingPaginationTurnCompares.current.delete(generation);
           if (generation === olderHistoryLoadGeneration.current) {
             olderHistoryRetryBlocked.current = true;
@@ -5797,6 +5894,9 @@ export const MessageList = memo(
     // arrived while their tail was already on screen (the daemon split the
     // turn across pages). `applyTurnCollapse` keeps those expanded so the
     // content the user is reading never silently collapses.
+    // ページングのページがコミットされた後、末尾が既に画面にある状態でユーザープロンプトが
+    // 今届いたターン（daemon がターンをページ間で分割した）に印を付ける。`applyTurnCollapse` は
+    // それらを展開したまま保ち、ユーザーが読んでいる内容が黙って折りたたまれないようにする。
     useLayoutEffect(() => {
       const pending = pendingPaginationTurnCompares.current;
       if (pending.size === 0) return;
@@ -5804,6 +5904,9 @@ export const MessageList = memo(
       // them at index 0 on every render and pagination cannot move them, so
       // they never reflect a page landing and would pin the head-change check
       // forever, wedging split-turn detection for the rest of the session.
+      // ローカルで挿入されたメッセージ（recap の ID `local-*`）は除外する: /recap は描画のたびに
+      // それらを先頭（index 0）に固定し直し、ページングでは動かせないため、ページの到着を反映せず、
+      // 先頭変化の判定を永遠に止めてしまい、セッションの残りで分割ターン検出が詰まってしまう。
       const first = messages.find(
         (message) => !message?.id.startsWith('local-'),
       );
@@ -5818,6 +5921,11 @@ export const MessageList = memo(
       // Compare raw message ids, not the compact-mode aggregate ids: a page
       // that extends an aggregated run re-keys the synthetic summary id, but
       // the run members keep their daemon ids.
+      // ページは古いメッセージを先頭に追加し、取得中に届いたライブメッセージは末尾に追加される。
+      // 先頭が変わるまで待つことで、取得途中のライブ更新がページのコミット前にスナップショットを
+      // 消費してしまう（分割ターン検出が黙って飛ばされる）のを防ぐ。比較はコンパクトモードの
+      // 集約 ID ではなく生のメッセージ ID で行う: run を延長するページは合成要約 ID を変えるが、
+      // run のメンバーは daemon 由来の ID を保つため。
       if (compare.ids.has(first.id)) return;
       const newTurnIds: string[] = [];
       for (let i = 0; i < messages.length; i++) {
@@ -5849,6 +5957,12 @@ export const MessageList = memo(
         // discarding the snapshot there would let the page commit that
         // follows silently skip detection — the split turn collapses again,
         // the bug this code exists to fix.
+        // 読み込みが完了済みの状態で先頭が変わったならそれはページの到着なので、分割ターンを
+        // 1 つも補完しなかった場合でもスナップショットを消費する（さもないと以降の
+        // トランスクリプト更新のたびにセッション終了まで再走査が続く）。読み込みがまだ途中の
+        // 間の先頭変化はページではない（トランスクリプト再読み込みやセッション/ブランチ切り替え）。
+        // そこでスナップショットを捨てると、その後のページコミットで検出が黙って飛ばされ、
+        // 分割ターンが再び折りたたまれる — まさにこのコードが修正するためにあるバグ。
         if (!compare.resolved) return;
       } else {
         setPaginatedExpandedTurns((prev) => {
@@ -5866,6 +5980,8 @@ export const MessageList = memo(
       // The page that just committed is visible now: fold its ids into any
       // newer pending snapshot so that load's detection still recognizes the
       // tail a mid-turn page boundary showed.
+      // 今コミットされたページは既に見えている: その ID を新しい保留中スナップショットにも
+      // 取り込み、その読み込みの検出でも、ターン途中のページ境界で表示された末尾を認識できるようにする。
       for (const remaining of pending.values()) {
         for (const message of messages) {
           if (message) remaining.ids.add(message.id);
@@ -5905,6 +6021,9 @@ export const MessageList = memo(
     // Rules 2 & 3: detect scroll direction to toggle follow mode.
     // Runs synchronously in the scroll handler — no rAF needed since
     // the browser already coalesces scroll events.
+    // ルール 2 と 3: スクロール方向を検出して追従モードを切り替える。ブラウザが既にスクロール
+    // イベントをまとめて発火するので、requestAnimationFrame を使わずスクロールハンドラ内で同期実行する。
+    // 【補足】上端付近（LOAD_OLDER_HISTORY_THRESHOLD_PX 以内）に来たら過去履歴の読み込みも起動する。
     const handleScroll = useCallback(() => {
       const el = getScrollElement();
       if (!el) return;
@@ -5924,9 +6043,12 @@ export const MessageList = memo(
       scheduleScrollOverflowReport();
 
       // Rule 2: scrolling up → pause follow
+      // ルール 2: 上方向のスクロール → 追従を一時停止
       if (curr < prev - 1) {
         // Container resizes can clamp scrollTop downward while the viewport is
         // still at the tail. Treat that as follow mode, not a manual scroll-up.
+        // コンテナのサイズ変更で、表示位置が末尾のまま scrollTop が小さい値に補正されることがある。
+        // それは手動の上スクロールではなく追従モードとして扱う。
         const isNearBottom = distanceFromBottom < FOLLOW_BOTTOM_THRESHOLD_PX;
         if (hasUserScrollIntent) {
           cancelTranscriptReload();
@@ -5944,6 +6066,8 @@ export const MessageList = memo(
       // Rule 3: near bottom → resume follow
       // Run only after non-upward scrolls. Otherwise a tiny wheel-up near the
       // tail would pause follow and immediately re-enable it in the same event.
+      // ルール 3: 最下部付近 → 追従を再開。上方向でないスクロールの後にだけ実行する。さもないと
+      // 末尾付近でのわずかなホイール上回転が、同じイベント内で追従を止めてすぐ再開してしまう。
       if (distanceFromBottom < FOLLOW_BOTTOM_THRESHOLD_PX) {
         followPausedByUserRef.current = false;
         setShouldFollow(true);
@@ -6149,12 +6273,18 @@ export const MessageList = memo(
     // Clear screen (e.g. /clear) → reset to follow mode, drop stale per-turn
     // collapse overrides, and disarm any deferred scroll so it can't fire
     // against the next session.
+    // 画面クリア（例: /clear）→ 追従モードに戻し、古いターン単位の折りたたみ上書きを捨て、
+    // 後回しのスクロールが次のセッションに対して発火しないよう解除する。
     useEffect(() => {
       if (messages.length === 0) {
         // Without this a stale pre-clear snapshot survives into the next
         // session and can mislabel a complete turn as keep-open (block ids
         // are per-session ordinals), and an old follow recheck or turn-layout
         // timer reads the next transcript's geometry as a user reading pause.
+        // これが無いと、クリア前の古いスナップショットが次のセッションまで残り、完了したターンを
+        // 誤って展開維持と判定しうる（ブロック ID はセッションごとの連番）。また古い追従再確認や
+        // ターンレイアウトのタイマーが、次のトランスクリプトの寸法を「ユーザーの読書中停止」と
+        // 誤読してしまう。
         resetSessionScopedViewState();
         pendingBottomFollowAfterCooldown.current = false;
         setShouldFollow(true);
@@ -6166,6 +6296,8 @@ export const MessageList = memo(
 
     // Rule 4: new user message → force follow on so the model's reply
     // scrolls into view as it streams in.
+    // ルール 4: 新しいユーザーメッセージ → 追従を強制的にオンにし、モデルの返答が
+    // ストリーミングされるにつれて表示されるようにする。履歴読み込み中/リプレイ中は対象外。
     useLayoutEffect(() => {
       const lastId = getLastUserMessageId(messages);
       if (catchingUp || loadingTranscript || prevLoadingTranscript.current) {
@@ -6191,6 +6323,7 @@ export const MessageList = memo(
         followPausedByUserRef.current = false;
         setShouldFollow(true);
         // A new prompt supersedes any pending "Show in transcript" scroll.
+        // 新しいプロンプトは、保留中の「トランスクリプトで表示」スクロールより優先する。
         pendingScrollRef.current = null;
         pendingNewUserSmoothScroll.current = true;
       } else {
@@ -6201,6 +6334,8 @@ export const MessageList = memo(
 
     // Rule 5: session restore — when catchingUp flips from true → falsy,
     // replay just finished. Preserve a reading pause across reconnects.
+    // ルール 5: セッション復元 — catchingUp が true → 偽 に変わったらリプレイが終わったところ。
+    // 再接続をまたいでも、ユーザーの読書中の一時停止は維持する。
     useLayoutEffect(() => {
       if (
         prevCatchingUp.current &&
@@ -6280,6 +6415,10 @@ export const MessageList = memo(
     // Instead of observing every row resize (too noisy while streaming), scroll
     // once when a new execution row starts, and only while the user is already
     // following the bottom.
+    // ツール要約や並列エージェントの枠は最初の描画後に大きくなることがあり、以前は行が
+    // 固定配置の入力欄（composer）の裏に切れて隠れていた。全行のサイズ変化を監視する
+    // （ストリーミング中はうるさすぎる）代わりに、新しい実行行が始まったときに一度だけ、
+    // しかもユーザーが既に最下部を追従している間だけスクロールする。
     useLayoutEffect(() => {
       if (catchingUp) return;
       if (!runningExecutionKey) {
@@ -6303,6 +6442,13 @@ export const MessageList = memo(
     // up it would open below the fold and the action would look like a no-op.
     // Only opt-in callers (autoScrollTailIntoView) force-follow it into view, so
     // unrelated tail panels keep the reader's scroll position.
+    // ルール 6（末尾コンテンツ版）: インラインのピッカー/ダイアログ（tailContent）が今現れた。
+    // これは仮想リストの最下部に描画されるので、ユーザーが上へスクロールしていると画面外に開き、
+    // 操作が何も起きなかったように見えてしまう。オプトインした呼び出し側
+    // （autoScrollTailIntoView）だけが強制追従で表示させ、無関係な末尾パネルでは
+    // 読者のスクロール位置を保つ。
+    // 【注意: 実装との差異】「Rule 6」は上方のルール一覧では「短い内容なら何もしない」を指しており、
+    // ここでの番号付けとは一致しない。
     useEffect(() => {
       if (
         autoScrollTailIntoView &&
@@ -6313,6 +6459,8 @@ export const MessageList = memo(
         setShouldFollow(true);
         // Re-check follow inside the frame: if the user scrolls up in the gap
         // before it fires (Rule 2 clears the flag), don't fight them.
+        // フレーム内で追従状態を再確認する: 発火までの間にユーザーが上へスクロールした
+        // （ルール 2 がフラグを下ろした）なら、それに逆らわない。
         requestAnimationFrame(() => {
           if (!followPausedByUserRef.current) scrollToBottom();
         });
@@ -6325,6 +6473,10 @@ export const MessageList = memo(
       setShouldFollow,
     ]);
 
+    // 【補足】仮想リストの index 番目の行を描画する関数。DisplayItem の種類ごとに
+    // ParallelAgentsGroup / TurnOutputs / TurnCollapseRow / MessageItem を返す。
+    // メッセージ行では、最終回答フッター（コピー/フィードバック/ブランチ）や
+    // ユーザーメッセージ編集の可否もここで決める。
     const renderVirtualItem = useCallback(
       (index: number) => {
         const renderDisplayItem = (displayItem: DisplayItem): ReactNode => {
@@ -6355,6 +6507,10 @@ export const MessageList = memo(
                       // A group whose agents are all terminal otherwise
                       // collapses — and returns to its chronological
                       // position — even while the main agent keeps working.
+                      // グループ最後のエージェント通知の後に、完了の説明文がまだ届く見込みの
+                      // 間だけ自動折りたたみを遅らせる。それ以外では、全エージェントが終了した
+                      // グループは、メインエージェントが作業を続けていても折りたたまれ、
+                      // 時系列上の本来の位置に戻る。
                       backgroundSummaryAgentContext.key === displayItem.key &&
                       latestTurnAwaitsAgentSummary
                     }
@@ -6431,10 +6587,14 @@ export const MessageList = memo(
             : undefined;
           // A live turn stamps the answer's own block while a replayed turn
           // only stamps the prompt's; both carry the same value.
+          // 実行中のターンは回答自身のブロックにプロンプト ID を付与し、リプレイされたターンは
+          // プロンプト側にしか付与しない。どちらも同じ値を持つ。
           const feedbackPromptId =
             displayItem.message.promptId ?? feedbackHead?.promptId;
           // An agent's reply gets a copy button only: no feedback marks (they
           // rate the session's own answer) and no branching from it.
+          // エージェントの返信にはコピーボタンだけを付ける: フィードバック評価（セッション自身の
+          // 回答を評価するもの）も、そこからのブランチも付けない。
           const agentReply =
             displayItem.message.role === 'assistant' &&
             displayItem.message.agentMessage?.kind === 'agent_message';
@@ -6448,6 +6608,9 @@ export const MessageList = memo(
               : undefined;
           // Only the newest user turn can be edited, and only while the
           // transcript still holds the turn the rewind would target.
+          // 編集できるのは最新のユーザーターンだけで、しかも巻き戻し対象のターンがまだ
+          // トランスクリプト内に保持されている間だけ（応答中・未読込の過去履歴あり・
+          // 履歴容量上限到達時は不可）。
           const userMessageEditTarget =
             editableUserContent !== undefined &&
             displayItem.message.id === editableUserTurn.lastId &&
@@ -6667,6 +6830,9 @@ export const MessageList = memo(
 
     // Passive updates follow the resize notification after layout. Keep
     // the initial position and explicit new-prompt scroll before paint.
+    // 受動的な更新（ストリーミング等）はレイアウト後のリサイズ通知（ResizeObserver）に従って
+    // スクロールする。初期位置と、新しいプロンプト送信時の明示的なスクロールは、描画（paint）前に
+    // ここで行う。
     useLayoutEffect(() => {
       if (catchingUp) return;
       const isNewUserMessage = pendingNewUserSmoothScroll.current;
@@ -6688,6 +6854,8 @@ export const MessageList = memo(
       }
       // Preserve the new-prompt scroll even if a previous disclosure resize is
       // still settling; it targets the latest virtualizer size from this render.
+      // 直前の展開/折りたたみによるリサイズがまだ落ち着いていなくても、新規プロンプトの
+      // スクロールは維持する。こちらはこの描画時点の最新の仮想リストサイズを対象にするため。
       if (pendingFollowRecheck.current && !isNewUserMessage) return;
       if (
         shouldFollow.current ||

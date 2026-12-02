@@ -13,7 +13,8 @@ import { createDebugLogger } from './debugLogger.js';
 // 【補足】このファイルの役割: シェルコマンドの出力バイト列をどの文字エンコーディングでデコードすべきかを判定する。
 // 日本語 Windows（CP932 = Shift_JIS）などで、コマンド出力が UTF-8 でない場合の文字化けを防ぐのが目的。
 // 主な呼び出し元: packages/core/src/services/shellExecutionService.ts（コマンド出力のデコード時に
-// getCachedEncodingForBuffer() を呼ぶ）。判定結果は TextDecoder に渡されるラベル文字列（'utf-8', 'shift_jis' 等）。
+// getCachedEncodingForBuffer() を呼ぶ）、packages/core/src/services/fileSystemService.ts（getSystemEncoding() を
+// 自前でキャッシュして呼ぶ）。判定結果は TextDecoder に渡されるラベル文字列（'utf-8', 'shift_jis' 等）。
 
 const debugLogger = createDebugLogger('ENCODING');
 

@@ -83,6 +83,19 @@ import {
   type TrajectoryFilter,
 } from '../../trajectory/filterTrajectory';
 
+// 【補足】このファイルの役割: 右側のアーティファクトパネルに開く「軌跡（trajectory）」タブ本体。
+// セッションのトランスクリプト（会話履歴）をページ単位で読み込み、LLM リクエスト・ツール呼び出し・
+// ユーザー発言・メッセージなどを 1 行 1 レコードの表（ウォーターフォール付き）として表示する。
+// 構成（上から）: 集計バー（TrajectorySummaryBar）→ 概観ストリップ（TrajectoryOverview）→
+// ツールバー（TrajectoryToolbar）→ 実行ストリップ（TrajectoryExecutions）→ 仮想スクロールの表 →
+// 詳細ビュー（TrajectoryDetail。幅が広ければ横、狭ければ表を覆う）。
+// 主な状態: 読み込みウィンドウ（useTrajectoryWindow）、追従（following）/ 一時停止、検索フィルター、
+// 時間範囲選択、ターンやサブエージェントの折りたたみ、選択行と詳細表示、スクロール位置の保持。
+// 主な呼び出し元: ./ArtifactPanel.tsx（<TrajectoryPanel ... />）。タブは packages/web-shell/client/App.tsx の
+// openTrajectoryPanel() で開かれる。データ変換は ../../trajectory/ 配下（buildTimeline, buildTrajectoryLayout,
+// filterTrajectory, summarizeTrajectory など）。
+
+// 【補足】フィルター無しの初期値。filtering() は何らかの絞り込みが有効かを判定する。
 const EMPTY_FILTER: TrajectoryFilter = {
   query: '',
   type: 'all',
@@ -95,6 +108,8 @@ function filtering(filter: TrajectoryFilter) {
     filter.status !== 'all'
   );
 }
+// 【補足】フィルター・時間範囲・モードを 1 つの文字列にまとめたもの。これが変わったら、検索中に一時的に
+// 開いた折りたたみ（temporaryFolds）を無効にする判定に使う。
 function filterSignature(
   filter: TrajectoryFilter,
   range: TimelineRange | undefined,
@@ -110,21 +125,28 @@ function filterSignature(
   ]);
 }
 
-/** Every row is one line and every row is this tall, turn headers included. */
+/** Every row is one line and every row is this tall, turn headers included. （どの行も 1 行で、ターン見出しを含めすべてこの高さ（px）） */
 const ROW_HEIGHT = 34;
 
-/** From this panel width details sit beside the list instead of over it. */
+/** From this panel width details sit beside the list instead of over it. （パネル幅がこれ以上なら、詳細ビューを一覧の上ではなく横に置く） */
 const SIDE_DETAIL_MIN_WIDTH = 960;
 
 export interface TrajectoryPanelProps {
   /**
    * Fetches transcript pages for this tab's session. Absent while a restored
    * tab is waiting to be rewired, which renders as the loading state.
+   *
+   * 日本語
+   * このタブのセッションのトランスクリプトのページを取得する関数。復元されたタブが接続し直されるのを
+   * 待っている間は無く、その間は読み込み中として描画する。
+   * 【補足】historyGapRevision: 履歴に欠落（gap）が生じるたびに親が増やす番号。読み込み済みの
+   * 番号より大きければ「履歴に欠落あり」の警告を出す。
    */
   loadPage?: TrajectoryPageLoader;
   historyGapRevision?: number;
 }
 
+// 【補足】トークン使用量を「入力 → 出力」の短い表記にする（表の右側の指標列用）。
 function usageSummary(usage: DaemonTurnUsage): string {
   return `${compactTokens(usage.inputTokens)} → ${compactTokens(usage.outputTokens)}`;
 }
@@ -132,6 +154,10 @@ function usageSummary(usage: DaemonTurnUsage): string {
 /**
  * Tool call ids the model layer mints, used only to recognise the trailing
  * segment of a subagent id when the spawning call is outside the window.
+ *
+ * 日本語
+ * モデル層が発行するツール呼び出し ID の形式。サブエージェントを起動した呼び出しが読み込み範囲外の
+ * ときに、サブエージェント ID の末尾部分を見分けるためだけに使う。
  */
 const TOOL_CALL_ID_SUFFIX = /-call_[A-Za-z0-9]+$/;
 
@@ -144,6 +170,14 @@ const TOOL_CALL_ID_SUFFIX = /-call_[A-Za-z0-9]+$/;
  * a trailing `-call_…` segment is still recognisably an id rather than part of
  * a name, and dropping it beats showing forty characters of hex. Anything else
  * is shown whole.
+ *
+ * 日本語
+ * サブエージェント ID は `<エージェント種別>-<親の呼び出し ID>` の形で、種別名自体にもハイフンが含まれ得るため、
+ * ID だけでは区切り位置を推測できない。
+ *
+ * 起動した呼び出しが分かっていれば、その前の部分が種別名。分からない場合（呼び出しが読み込み範囲外、
+ * またはトップレベルのツール呼び出しではなかった）でも、末尾の `-call_…` は名前の一部ではなく ID だと
+ * 判別できるので、16 進数 40 文字を表示するより落としたほうがよい。それ以外はそのまま表示する。
  */
 function subagentLabel(row: TrajectoryRequestRow): string | undefined {
   const { subagentId, parentToolCallId } = row;
@@ -157,13 +191,14 @@ function subagentLabel(row: TrajectoryRequestRow): string | undefined {
   return subagentId.replace(TOOL_CALL_ID_SUFFIX, '');
 }
 
+// 【補足】前後の空白を除いた最初の 1 行を返す（表の 1 行表示用）。
 function firstLine(text: string): string {
   const trimmed = text.trim();
   const end = trimmed.indexOf('\n');
   return end === -1 ? trimmed : trimmed.slice(0, end);
 }
 
-/** Right-hand metrics for one row; an empty list renders as an em dash. */
+/** Right-hand metrics for one row; an empty list renders as an em dash. （1 行分の右側の指標。空配列ならダッシュ（—）を表示する） */
 function metricsOf(
   row: TrajectoryRow,
   t: (key: string, vars?: Record<string, string | number>) => string,
@@ -182,6 +217,8 @@ function metricsOf(
     const parts: string[] = [];
     // Only the duration: where a call started is what the overview above
     // the table shows, and a clock time per row would crowd the column.
+    // （所要時間だけを出す: 呼び出しの開始位置は表の上の概観ストリップが示しており、行ごとに時刻を
+    // 出すと列が詰まってしまうため）
     if (row.timing) parts.push(formatDuration(row.timing.durationMs));
     if (row.subagentSummary) {
       const { requests, tools, requestMs } = row.subagentSummary;
@@ -198,6 +235,7 @@ function metricsOf(
   return [];
 }
 
+// 【補足】ツールの状態からバッジの色（CSS クラス）を決める。失敗は赤、キャンセルは淡色、それ以外は無し。
 function toolStatusTone(row: TrajectoryToolRow): string | undefined {
   const status = row.toolStatus ?? row.block.status;
   if (status === 'error' || status === 'failed') return styles.toneError;
@@ -205,15 +243,18 @@ function toolStatusTone(row: TrajectoryToolRow): string | undefined {
   return undefined;
 }
 
+// 【補足】表の 1 行の左側ラベル（種別バッジと本文）。
 interface RowLabel {
-  /** Short type marker in the left gutter. */
+  /** Short type marker in the left gutter. （左端の短い種別マーカー） */
   badge: string;
   badgeTone?: string;
   text: string;
-  /** Rendered in the de-emphasised style used for thoughts. */
+  /** Rendered in the de-emphasised style used for thoughts. （思考（thought）用の控えめなスタイルで描画する） */
   faint?: boolean;
 }
 
+// 【補足】行の種類ごとにバッジと本文を作る。request はメインなら `#N`（リクエスト番号）、サブエージェント
+// なら専用バッジとエージェント名・モデル名。tool はツール名とタイトル、失敗時は「失敗」を本文にも付ける。
 function labelOf(
   row: TrajectoryRow,
   t: (key: string, vars?: Record<string, string | number>) => string,
@@ -241,6 +282,9 @@ function labelOf(
         // almost always names its model, so putting the failure *instead of*
         // the name meant the sentence never rendered and the red `#N` was the
         // whole signal — which a reader who cannot see it never receives.
+        // （バッジの色だけでなく言葉でも伝える。失敗したリクエストはほぼ必ずモデル名を持つので、名前の
+        // *代わりに* 失敗を書く方式では失敗の文が表示されず、赤い `#N` だけが手がかりになっていた。
+        // それでは色が見えない読み手には伝わらない）
         text: failed ? `${name} · ${t('trajectory.requestFailed')}` : name,
       };
     }
@@ -269,6 +313,11 @@ function labelOf(
  * text worth reading, and showing the block's discriminator instead would put
  * a lowercase English enum in front of the reader with an empty label beside
  * it.
+ *
+ * 日本語
+ * 集約処理（fold）が `other` に振り分ける行: シェル出力、ユーザーが実行したシェルコマンド、権限確認、
+ * 状態行やエラー行、キャンセルされたターン。どれも読む価値のある文を持っており、代わりにブロックの
+ * 判別子（kind）を出すと、小文字の英語の列挙値と空のラベルを読み手に見せることになってしまう。
  */
 function otherLabel(
   block: DaemonTranscriptBlock,
@@ -317,6 +366,12 @@ function otherLabel(
  * table of em dashes. The notice states only that: a session older than timing
  * frames and one whose first round is still in flight look the same from here,
  * so it does not name a cause.
+ *
+ * 日本語
+ * 集約処理が計時情報を 1 つでも見つけたか。リクエスト行もツールの所要時間も無いウィンドウは、
+ * ダッシュだらけの表を見せるよりはっきり知らせたほうがよい。通知はその事実だけを述べる: 計時フレームが
+ * 導入される前の古いセッションと、最初の往復がまだ処理中のセッションはここからは区別できないため、
+ * 原因は示さない。
  */
 function hasAnyTiming(trajectory: Trajectory): boolean {
   return trajectory.rows.some(
@@ -326,6 +381,9 @@ function hasAnyTiming(trajectory: Trajectory): boolean {
   );
 }
 
+// 【補足】軌跡パネル本体。状態が非常に多いので、主な状態の多くは `{ loader, ... }` や `{ of: trajectory, ... }` の
+// 形で「どのセッション（loadPage）/ どの読み込み結果（trajectory）に対する値か」を一緒に持ち、
+// それが現在と食い違えば古い値として無視・破棄する作り（タブの切り替えや再読み込みに追従するため）。
 export function TrajectoryPanel({
   loadPage,
   historyGapRevision = 0,
@@ -334,6 +392,8 @@ export function TrajectoryPanel({
   const panelRef = useRef<HTMLDivElement>(null);
   // The same tier the container queries pick, for the code that has to choose
   // between covering the list and sitting beside it.
+  // （CSS のコンテナークエリが選ぶのと同じ幅の区分。詳細ビューを一覧の上に重ねるか横に置くかを
+  // コードで選ぶために使う。ResizeObserver でパネル幅を監視する）
   const [wide, setWide] = useState(false);
   useLayoutEffect(() => {
     const element = panelRef.current;
@@ -345,6 +405,7 @@ export function TrajectoryPanel({
     observer.observe(element);
     return () => observer.disconnect();
   }, []);
+  // 【補足】コミット済みの loadPage。focusRecentExecutions が古いセッション向けに呼ばれた場合は何もしない。
   const committedLoaderRef = useRef(loadPage);
   useLayoutEffect(() => {
     committedLoaderRef.current = loadPage;
@@ -356,6 +417,7 @@ export function TrajectoryPanel({
     );
     // The strip is empty once its executions are gone; the records are the
     // nearest place left to land.
+    // （実行が無くなるとストリップは空になるので、残っている最も近い着地先はレコードの表である）
     (
       section?.querySelector<HTMLElement>('[role="grid"]') ??
       section?.querySelector<HTMLButtonElement>('button') ??
@@ -384,6 +446,12 @@ export function TrajectoryPanel({
     canNewer,
     historyReleased,
   } = useTrajectoryWindow(loadPage);
+  // 【補足】useTrajectoryWindow はトランスクリプトのページ読み込みを管理するフック。trajectory: 集約済みの
+  // 行とターン、lifecycle: ライブ実行の状態、windowMode: 'latest'（最新）/ 'history'（過去を表示中）、
+  // older / newer: 前後のウィンドウへの移動、canRefresh など: 各操作の可否。
+  // 【補足】followState: 最新レコードへの自動追従を一時停止しているか。pending は「最新へ戻る」操作の
+  // 読み込み待ち。loader が変わったら（別セッション）レンダー中に直接リセットする（React で許される
+  // 「前回の props から state を調整する」パターン）。
   const [followState, setFollowState] = useState<{
     loader: typeof loadPage;
     paused: boolean;
@@ -398,6 +466,7 @@ export function TrajectoryPanel({
         : { loader: loadPage, paused: true },
     );
   }, [loadPage]);
+  // 【補足】ライブ配信が 'live' から外れた（切断・遅延など）ら追従を一時停止する。
   const previousLive = useRef({ loader: loadPage, status: lifecycle.status });
   useLayoutEffect(() => {
     const previous = previousLive.current;
@@ -414,6 +483,9 @@ export function TrajectoryPanel({
     !followState.paused &&
     windowMode === 'latest';
   const returning = followState.loader === loadPage && !!followState.pending;
+  // 【補足】履歴の欠落（gap）の警告処理: 再読み込みを始めた時点の historyGapRevision を pendingGapRefresh に
+  // 覚え、読み込みが成功して trajectory が新しくなったらその番号を refreshedGap に確定する。
+  // historyStale は「まだ再読み込みで解消していない欠落がある」ことを示す。
   const [refreshedGap, setRefreshedGap] = useState({
     loader: loadPage,
     revision: 0,
@@ -425,6 +497,7 @@ export function TrajectoryPanel({
     pendingGapRefresh.current = { revision: historyGapRevision, trajectory };
     refreshWindow();
   }, [historyGapRevision, trajectory, refreshWindow]);
+  // 【補足】最新へ戻る: 一旦 paused のまま pending を付けて再読み込みし、新しい trajectory が届いたら追従を再開する。
   const returnToLatest = useCallback(() => {
     if (!canRefresh) return;
     setFollowState({
@@ -453,6 +526,8 @@ export function TrajectoryPanel({
   const historyStale =
     historyGapRevision >
     (refreshedGap.loader === loadPage ? refreshedGap.revision : 0);
+  // 【補足】pendingWindowScrollRef: ウィンドウ移動後にスクロール位置を合わせる必要があるか。
+  // windowScope: ウィンドウ移動（navigationVersion）ごとの範囲と、移動で選択行が消えたか。
   const pendingWindowScrollRef = useRef(false);
   const [windowScope, setWindowScope] = useState({
     loader: loadPage,
@@ -463,8 +538,12 @@ export function TrajectoryPanel({
   // Jump to latest floats over the rows, so it only appears once the reader
   // has moved away from the tail: shown at the tail, it would land under the
   // very click that paused following.
+  // （「最新へ移動」ボタンは行の上に浮かんで表示されるので、読み手が末尾から離れてから出す。末尾で
+  // 表示すると、追従を止めたまさにそのクリックの位置にボタンが現れてしまうため）
   const [awayFromTail, setAwayFromTail] = useState(false);
 
+  // 【補足】検索フィルターの状態。セッションが変わったらレンダー中にリセットし、scope を増やす
+  // （scope はツールバーと実行ストリップの key に使い、セッション切り替え時にそれらを作り直させる）。
   const [filterState, setFilterState] = useState({
     loader: loadPage,
     value: EMPTY_FILTER,
@@ -498,6 +577,8 @@ export function TrajectoryPanel({
     [changeFilter],
   );
   const filterActive = filtering(filter);
+  // 【補足】検索インデックスは trajectory が変わったときだけ作り直し、フィルター変更時は
+  // filterTrajectory で一致する行キーの配列（matches）だけを再計算する。
   const searchIndex = useMemo(
     () => (trajectory ? buildTrajectorySearchIndex(trajectory) : undefined),
     [trajectory],
@@ -508,6 +589,9 @@ export function TrajectoryPanel({
   );
   const matchKeys = useMemo(() => new Set(matches), [matches]);
 
+  // 【補足】selectedKey: 表で選択中の行。inspectorSelection: 詳細ビューに出す対象（of はその選択時の
+  // trajectory。再読み込みで別物になったら of を undefined にして「古い」とわかるようにする）。
+  // executionSelection: 実行ストリップで選択した実行。inspectorOpen: 詳細ビューを開いているか。
   const [selectedKey, setSelectedKey] = useState<string | undefined>(undefined);
   const [inspectorSelection, setInspectorSelection] = useState<
     | { of: Trajectory | undefined; loader: TrajectoryPageLoader; key: string }
@@ -549,7 +633,7 @@ export function TrajectoryPanel({
   }, [inspectorSelection, trajectory]);
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const settledOnceRef = useRef(false);
-  /** Last offset this panel knows the reader at; see the resize effect. */
+  /** Last offset this panel knows the reader at; see the resize effect. （このパネルが把握している読み手の最後のスクロール位置。リサイズ時の effect を参照） */
   const scrollTopRef = useRef(0);
   const gridId = useId();
   const rowDomId = useCallback(
@@ -561,6 +645,10 @@ export function TrajectoryPanel({
    * Set the offset and remember it in the same breath. Every write goes
    * through here because the scroll event that would otherwise update the ref
    * arrives a frame later, and a resize can land in between.
+   *
+   * 日本語
+   * スクロール位置を設定し、同時にそれを記録する。ref を更新するはずの scroll イベントは 1 フレーム遅れて
+   * 届き、その間にリサイズが割り込み得るため、すべての書き込みはここを通す。
    */
   const scrollTo = useCallback((element: HTMLElement, top: number) => {
     element.scrollTop = top;
@@ -570,6 +658,8 @@ export function TrajectoryPanel({
   const pendingAnchorRef = useRef<{ key: string; offset: number } | undefined>(
     undefined,
   );
+  // 【補足】pendingAnchorRef: 再描画後に「この行をこのオフセットに保つ」ためのスクロール錨。
+  // mode: 時間軸のモード（'active' = アイドル時間を詰めた稼働時間 / 'clock' = 実時刻）。
   const [mode, setMode] = useState<TimelineMode>('active');
   const timeline = useMemo(
     () => (trajectory ? buildTimeline(trajectory, { mode }) : undefined),
@@ -590,6 +680,13 @@ export function TrajectoryPanel({
   // table is filtered by the old one. Keyed on the window and the mode — the
   // axis's inputs — rather than on the memoized axis itself, whose identity
   // React keeps as an optimisation, not a promise.
+  //
+  // 日本語
+  // 範囲選択は、それを描いた時間軸に属する。再読み込み、別セッション、稼働時間と実時刻の切り替えは軸を
+  // 配置し直すため、同じ数値が実行の別の区間を指してしまう。軸の元になったものを範囲と一緒に持っておけば、
+  // 軸が変わったのと同じレンダーで範囲を失効させられ、新しい表が古い範囲で絞り込まれるフレームが生じない。
+  // キーはメモ化された軸そのもの（その同一性は React の最適化であって保証ではない）ではなく、軸の入力で
+  // あるウィンドウ（trajectory）とモードにする。
   const [rangeState, setRangeState] = useState<
     { range: TimelineRange; of: Trajectory; mode: TimelineMode } | undefined
   >(undefined);
@@ -619,12 +716,14 @@ export function TrajectoryPanel({
       setRangeState(undefined);
   }, [rangeState, trajectory, mode]);
 
-  /** Rows running in the selected time, or undefined when nothing is selected. */
+  /** Rows running in the selected time, or undefined when nothing is selected. （選択した時間内に動いていた行。選択が無ければ undefined） */
   const inRange = useMemo(
     () => (range && timeline ? rowKeysInRange(timeline, range) : undefined),
     [range, timeline],
   );
 
+  // 【補足】layout: ターン見出しやサブエージェントのグループ構造を含む表の行配置
+  // （../../trajectory/buildTrajectoryLayout.ts）。turnsByKey: ターン見出し行のキー → ターン情報。
   const layout = useMemo(
     () => (trajectory ? buildTrajectoryLayout(trajectory) : undefined),
     [trajectory],
@@ -638,6 +737,8 @@ export function TrajectoryPanel({
       ),
     [layout],
   );
+  // 【補足】折りたたみ状態。再読み込みで layout が変わっても、groupIdentities（グループの同一性）が
+  // 一致するグループだけ折りたたみを引き継ぐ。
   const [collapseState, setCollapseState] = useState<{
     of: TrajectoryLayout;
     loader: TrajectoryPageLoader | undefined;
@@ -668,6 +769,7 @@ export function TrajectoryPanel({
           : undefined,
       );
   }, [collapseState, layout, loadPage, baseCollapsed]);
+  // 【補足】resultKeys: フィルター一致かつ時間範囲内の行キー（前後移動の対象）。hits: 強調表示する行の集合。
   const resultKeys = useMemo(
     () => matches.filter((key) => !inRange || inRange.has(key)),
     [matches, inRange],
@@ -677,6 +779,8 @@ export function TrajectoryPanel({
     [filterActive, resultKeys, inRange],
   );
   const signature = filterSignature(filter, range, mode);
+  // 【補足】temporaryFolds: 検索結果へ移動するために一時的に開閉したグループの上書き（キー → 折りたたむか）。
+  // フィルター・範囲・モード（signature）や trajectory が変わったら破棄する。
   const [temporaryFolds, setTemporaryFolds] = useState<{
     of: Trajectory;
     loader: TrajectoryPageLoader | undefined;

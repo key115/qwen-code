@@ -38,6 +38,17 @@ import {
 } from './tool-call-content';
 import styles from './TrajectoryDetail.module.css';
 
+// 【補足】このファイルの役割: 軌跡（trajectory）パネルの詳細ビュー（インスペクター）。選択された
+// 1 レコード（LLM リクエスト、ツール呼び出し、ユーザー発言、メッセージ、その他のブロック）、
+// ターン、またはライブ実行（execution）について、見出し・状態ピル・計測値（facts）・内容セクション
+// （入力 / 出力 / 差分 / 識別子 / ライフサイクル）を表示する。各セクションはコピー可能。
+// - rowContent() / turnFacts() / executionContent() が表示内容（facts と sections）を組み立てる。
+// - TrajectoryDetail コンポーネントがそれを描画する。表示形態はドッキング時の 'drill-in'（一覧を覆う）と
+//   全画面時の 'side'（一覧の横）の 2 種類。
+// 主な呼び出し元: ./TrajectoryPanel.tsx（<TrajectoryDetail ... /> を 2 箇所で描画）。
+
+// 【補足】「さらに表示」を押した後にセクション本文を表示する最大文字数。既定は MAX_DETAIL_LENGTH
+// （./tool-call-content.ts。ツールのペイロード上限と同じ）。
 const EXPANDED_LENGTH = 40_000;
 
 type Translate = (
@@ -45,28 +56,33 @@ type Translate = (
   vars?: Record<string, string | number>,
 ) => string;
 
-/** One fact; `undefined` is a measurement that was not recorded. */
+/** One fact; `undefined` is a measurement that was not recorded. （1 つの計測値。`undefined` は記録されなかった計測を表す） */
 interface Fact {
   label: string;
   value: ReactNode | undefined;
-  /** Copyable plain text of the value, when it differs from its node. */
+  /** Copyable plain text of the value, when it differs from its node. （表示ノードと異なる場合の、コピー用プレーンテキスト） */
   text?: string;
   mono?: boolean;
 }
 
+// 【補足】詳細ビューの 1 セクション。text（プレーンテキスト / JSON）、diff（差分表示）、
+// fields（ラベルと値の組。識別子一覧など）のいずれかを本文として持つ。
 interface Section {
   key: string;
   label: string;
-  /** Plain text, rendered as JSON when it parses and copied as shown. */
+  /** Plain text, rendered as JSON when it parses and copied as shown. （プレーンテキスト。JSON として解析できれば JSON として描画し、表示どおりにコピーする） */
   text?: string;
   diff?: string;
-  /** Collapsed until opened: identifiers and lifecycle. */
+  /** Collapsed until opened: identifiers and lifecycle. （開くまで折りたたむ: 識別子とライフサイクル） */
   collapsed?: boolean;
   fields?: Array<[label: string, value: string]>;
 }
 
+// 【補足】見出し横の状態ピルに出す状態。成功時はピルを出さないので含まれない。
 type Status = 'failed' | 'cancelled' | 'running';
 
+// 【補足】ツール呼び出しの状態文字列（表記ゆれ: error/failed, cancelled/canceled など）を Status にまとめる。
+// `Extract<TrajectoryRow, { kind: 'tool' }>` はユニオン型から kind が 'tool' のメンバーだけを取り出す型。
 function toolStatus(row: Extract<TrajectoryRow, { kind: 'tool' }>) {
   const status = row.toolStatus ?? row.block.status;
   if (status === 'error' || status === 'failed') return 'failed';
@@ -76,6 +92,8 @@ function toolStatus(row: Extract<TrajectoryRow, { kind: 'tool' }>) {
   return undefined;
 }
 
+// 【補足】[キー, 値] の組から、値があるものだけを [翻訳済みラベル, 値] に変換する（識別子セクション用）。
+// flatMap で空配列を返すと要素が消えるので、filter と map を一度に行える。
 function idFields(
   t: Translate,
   ids: Array<[key: string, value: string | undefined]>,
@@ -87,7 +105,7 @@ function idFields(
   );
 }
 
-/** A recorded value as written: strings unchanged, anything else as JSON. */
+/** A recorded value as written: strings unchanged, anything else as JSON. （記録された値をそのまま表す: 文字列は変更せず、それ以外は JSON にする） */
 function formatRaw(value: unknown, t: Translate): string | undefined {
   if (value === undefined) return undefined;
   if (typeof value === 'string') return value;
@@ -98,11 +116,12 @@ function formatRaw(value: unknown, t: Translate): string | undefined {
   }
 }
 
+// 【補足】エポックミリ秒を UI の言語に合わせた日時文字列にする。
 function clock(epochMs: number, language: string): string {
   return new Date(epochMs).toLocaleString(language);
 }
 
-/** A time of day to the millisecond, for spans shorter than a second. */
+/** A time of day to the millisecond, for spans shorter than a second. （1 秒未満の区間のための、ミリ秒単位の時刻） */
 function preciseTime(epochMs: number, language: string): string {
   return new Date(epochMs).toLocaleTimeString(language, {
     hour: '2-digit',
@@ -113,6 +132,14 @@ function preciseTime(epochMs: number, language: string): string {
   });
 }
 
+// 【補足】1 レコード（TrajectoryRow）の表示内容を組み立てる。row.kind で分岐する:
+// 1. 'request'（LLM リクエスト）: 所要時間、最初のトークンまでの時間（TTFT, time to first token）と
+//    生成時間の内訳バー、トークン数、開始時刻、モデル名。識別子とライフサイクルは折りたたみ。
+// 2. 'tool'（ツール呼び出し）: 所要時間、開始→終了時刻、ツール名、サブエージェント種別。
+//    入力・出力（差分があれば差分表示）・その他・識別子のセクション。
+// 3. 'user' / 'message': 添付画像・ファイル、本文、リソースリンク。
+// 4. それ以外（権限確認、ユーザーのシェル、キャンセル、状態・エラー等）: block.kind ごとに分岐。
+// `...(条件 ? [x] : [])` は条件付きで配列に要素を加える書き方（スプレッド構文）。
 function rowContent(
   row: TrajectoryRow,
   lifecycle: TrajectoryLifecycleEntry | undefined,
@@ -121,6 +148,8 @@ function rowContent(
 ): { status?: Status; facts: Fact[]; sections: Section[] } {
   if (row.kind === 'request') {
     const { durationMs, startedAt, ttftMs } = row.timing;
+    // 【補足】TTFT が 0〜所要時間の範囲内のときだけ有効とみなす。範囲外なら「不正な値」と表示する。
+    // offsetMs は最初に画面に見えた出力までのオフセット（無ければ TTFT）で、生成時間の計算に使う。
     const firstToken =
       ttftMs !== undefined && ttftMs >= 0 && ttftMs <= durationMs
         ? {
@@ -214,6 +243,10 @@ function rowContent(
     // A shell call reads as its command and output, as in Tool Calls; any
     // other value as recorded, so whitespace, an explicit null or an empty
     // result are not lost.
+    //
+    // 日本語
+    // シェル呼び出しは「ツール呼び出し」表示と同様にコマンドと出力として見せる。それ以外の値は記録された
+    // とおりに見せ、空白や明示的な null、空の結果が失われないようにする。
     const recordedOutput = formatRaw(
       block.rawOutput === undefined ? block.content : block.rawOutput,
       t,
@@ -361,6 +394,7 @@ function rowContent(
       ],
     };
   }
+  // 【補足】ここに来るのは kind が 'other' の行。block.kind（permission / user_shell / ...）で表示を分ける。
   const block = row.block;
   const body = (text: string | undefined): Section[] =>
     text ? [{ key: 'text', label: t('trajectory.detail.text'), text }] : [];
@@ -421,6 +455,8 @@ function rowContent(
   }
 }
 
+// 【補足】ターン（ユーザーの 1 回のプロンプトから始まる一連の処理）の計測値: ステップ（リクエスト）数、
+// ツール数、モデル時間。ターン選択時は先頭のプロンプト行の facts の前に付け足される。
 function turnFacts(turn: TrajectoryTurn, t: Translate): Fact[] {
   return [
     { label: t('trajectory.detail.steps'), value: String(turn.requestCount) },
@@ -432,6 +468,8 @@ function turnFacts(turn: TrajectoryTurn, t: Translate): Fact[] {
   ];
 }
 
+// 【補足】ライブ実行（lifecycle イベントから投影した実行行）の表示内容。状態は conflict もエラー扱い、
+// interrupted もキャンセル扱いにまとめる。イベント全体はライフサイクルセクションに JSON で出す。
 function executionContent(
   execution: TrajectoryExecutionRow,
   t: Translate,
@@ -520,6 +558,15 @@ function executionContent(
  * Everything recorded about one record, turn or live execution: a header that
  * names it and steps through the list, the measured facts, then its content.
  * Docked it covers the list (`drill-in`); fullscreen it sits beside it.
+ *
+ * 日本語
+ * 1 つのレコード、ターン、またはライブ実行について記録されたすべてを表示する: 名前を示し一覧を前後に
+ * たどれるヘッダー、計測値、そして内容。ドッキング時は一覧を覆い（`drill-in`）、全画面時は一覧の横に並ぶ。
+ *
+ * 【補足】主な props: row / turn / lifecycle / execution のいずれかで表示対象を決める（execution が最優先）。
+ * hiddenByRange / hiddenByCollapse / hiddenByFilter は「選択中だが一覧では時間範囲・折りたたみ・
+ * フィルターで隠れている」ことを示し、解除ボタン付きの注意書きを出す。stale は対象が読み込み範囲から
+ * 消えたことを示す。onFocusedUnmount は、フォーカスを持ったまま詳細ビューが消えたときの通知。
  */
 export function TrajectoryDetail({
   row,
@@ -540,7 +587,7 @@ export function TrajectoryDetail({
   onStep,
   onFocusedUnmount,
 }: {
-  /** For a turn, its prompt; absent when the window cut the turn's head off. */
+  /** For a turn, its prompt; absent when the window cut the turn's head off. （ターンの場合はそのプロンプト。読み込みウィンドウがターンの先頭を切り落としたときは無い） */
   row?: TrajectoryRow;
   turn?: TrajectoryTurn;
   lifecycle?: TrajectoryLifecycleEntry;
@@ -556,7 +603,7 @@ export function TrajectoryDetail({
   onReveal?: () => void;
   onClearRange?: () => void;
   onClose: () => void;
-  /** Steps to the previous or next record in the list; absent for executions. */
+  /** Steps to the previous or next record in the list; absent for executions. （一覧の前後のレコードへ移動する。実行（execution）では無い） */
   onStep?: (direction: 1 | -1) => void;
   onFocusedUnmount?: () => void;
 }) {
@@ -569,9 +616,12 @@ export function TrajectoryDetail({
   useLayoutEffect(() => {
     onFocusedUnmountRef.current = onFocusedUnmount;
   }, [onFocusedUnmount]);
+  // 【補足】alive: マウント中か（非同期のコピー完了後にアンマウント済みなら state を更新しない）。
+  // copyVersion: 表示対象が変わるたびに増やす世代番号。古いコピー結果で新しい表示の状態を上書きしないため。
   const alive = useRef(true);
   const copyVersion = useRef(0);
 
+  // 【補足】マウント時に見出しへフォーカスを移す（スクリーンリーダー・キーボード利用者向け）。
   useEffect(() => {
     alive.current = true;
     headingRef.current?.focus();
@@ -580,10 +630,14 @@ export function TrajectoryDetail({
     };
   }, []);
 
+  // 【補足】セクション要素の callback ref。内部にフォーカスがあるまま要素が外れたら、コミット完了後に
+  // まだ誰もフォーカスを取っていなければ onFocusedUnmount で親にフォーカスの移し先を任せる。
   const setSectionElement = useCallback((node: HTMLElement | null) => {
     const previous = sectionRef.current;
     if (!node && previous?.contains(getShadowAwareActiveElement(previous))) {
       // Wait for the commit; simulated cleanup leaves the node connected.
+      // （コミットを待つ。StrictMode などの擬似的なクリーンアップではノードは接続されたままなので、
+      // isConnected で本当に外れたかを確認する）
       const root = previous.getRootNode();
       queueMicrotask(() => {
         if (!previous.isConnected && isFocusUnclaimed(root)) {
@@ -594,6 +648,7 @@ export function TrajectoryDetail({
     sectionRef.current = node;
   }, []);
 
+  // 【補足】表示対象の識別子。変わったら「さらに表示」とコピー状態をリセットする。
   const identity = execution?.key ?? (turn ? `turn:${turn.index}` : row?.key);
   useEffect(() => {
     copyVersion.current++;
@@ -601,6 +656,8 @@ export function TrajectoryDetail({
     setCopyStatus(undefined);
   }, [identity]);
 
+  // 【補足】表示内容を組み立てる（依存値が変わらない限り再計算しない）。ターンの場合はターンの計測値を
+  // 先に並べ、その後にプロンプト行の計測値とセクションを続ける。
   const content = useMemo(() => {
     if (execution) return executionContent(execution, t, language);
     const recorded = row ? rowContent(row, lifecycle, t, language) : undefined;
@@ -617,6 +674,8 @@ export function TrajectoryDetail({
       (section.diff?.length ?? 0) > MAX_DETAIL_LENGTH,
   );
 
+  // 【補足】クリップボードへコピーし、結果を role="status" で読み上げる。await の間に表示対象が
+  // 変わった（version 不一致）・アンマウントされた場合は結果を反映しない。
   const copy = async (text: string) => {
     const version = copyVersion.current;
     try {
@@ -630,6 +689,8 @@ export function TrajectoryDetail({
   };
 
   const notRecorded = t('trajectory.detail.notRecorded');
+  // 【補足】セクション本文の描画。fields があれば項目ごとにコピーボタン付きの定義リスト、
+  // diff があれば DiffView、それ以外はテキスト（JSON なら整形）として ToolCallDetail で表示する。
   const sectionBody = (section: Section) => {
     if (section.fields)
       return section.fields.length > 0 ? (
@@ -659,6 +720,7 @@ export function TrajectoryDetail({
     if (full === undefined)
       return <p className={styles.empty}>{notRecorded}</p>;
     // Cut here rather than in the renderer, so Copy takes exactly what shows.
+    // （描画側ではなくここで切り詰めることで、コピーされる内容と表示内容を完全に一致させる）
     const shown = full.slice(0, limit);
     return (
       <>
@@ -673,11 +735,13 @@ export function TrajectoryDetail({
       </>
     );
   };
+  // 【補足】セクションのコピー用テキスト（表示と同じく limit で切り詰める）。
   const sectionText = (section: Section) =>
     section.fields
       ? section.fields.map(([label, value]) => `${label}: ${value}`).join('\n')
       : (section.diff ?? section.text ?? '').slice(0, limit);
 
+  // 【補足】Escape キーで詳細を閉じる。stopPropagation で親（パネル全体の Escape 処理）へ伝わらないようにする。
   return (
     <section
       ref={setSectionElement}

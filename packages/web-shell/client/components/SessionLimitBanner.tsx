@@ -1,6 +1,11 @@
 import { useI18n } from '../i18n';
 import { Button } from './ui/button';
 
+// 【補足】このファイルの役割: アクティブなセッション数がデーモンの上限に達したときに入力欄付近へ出すバナー。
+// 「アイドル状態のセッションを解放するか、実行中の作業が終わるのを待てば続行できる」旨を表示し、
+// 解放ボタン（onRelease）と閉じるボタン（onDismiss）を提供する。
+// 呼び出し元: client/App.tsx（sessionLimitReached かつワークスペース文脈が有効なとき。
+// onRelease で解放ダイアログを開き、onDismiss でフラグを下ろす）。
 export function SessionLimitBanner({
   onRelease,
   onDismiss,

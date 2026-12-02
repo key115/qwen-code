@@ -32,21 +32,66 @@
 // A path rule earns its place by naming a defect the dimensions cannot see — and it
 // pays a cost: the checklist rides in the brief of every matching agent, so a rule
 // that does not earn its tokens on the median matching diff is not a rule.
+//
+// 日本語
+// 「観点（dimension）」ではなく「パス」に結び付くチェックリスト群。
+//
+// レビューの観点はあえてドメインに依存しない作りになっている——「セキュリティバグを探せ」は
+// レンズであってシラバスではない——が、それはファイルを読んでも故障モードが推測できない場合に
+// 破綻する。このリポジトリで最も分かりやすい例が GitHub Actions のワークフローだ。YAML なので
+// 設定ファイルに見えるが、設定として読むレビュアーはその攻撃クラスをすべて見落とす。
+// 9 つの観点エージェントのどれも「`pull_request_target` ジョブが PR の head をチェックアウト
+// していないか」を問うことを知らず、その答えこそが「ただの CI ファイル」と
+// 「リポジトリの書き込みトークンを使ったリモートコード実行（RCE）」の分かれ目になる。
+//
+// このリポジトリは PR に投稿する `qwen-autofix.yml` を動かしている。スキルは PR ブランチの
+// CI 設定が信頼できないことは既に知っている——Agent 7 にはベースブランチから読めと指示している——
+// が、ワークフローの「変更」をその攻撃クラスの観点でレビューするものは何もなかった。
+//
+// そこで: パス → チェックリストの小さな表を用意し、担当範囲（テリトリー）に一致するファイルを
+// 実際に含むすべてのエージェントのブリーフ（指示文）に追記する。これはプロジェクト独自のルール
+// （`.qwen/review-rules.md` など）への追加であって置き換えではない: ワークフローについて何も
+// 言っていないプロジェクトでもこれらが付き、何か言っているプロジェクトでは両方が付く。
+//
+// 意図的にここに「入れない」もの: スタイルルール。この形の手本にしたオープンソースの
+// チェックリストは `var`・`==`・ネストした三項演算子についての好みを含むが、それは
+// フォーマッターで直せる細かい指摘を除外する本スキルの除外基準（Exclusion Criteria）と真っ向から
+// 衝突し、リンターが既に担当していることにレビュアーの注意を使わせてしまう。パスルールが存在に
+// 値するのは、観点からは見えない欠陥を名指しする場合だけだ——しかもコストがかかる: チェックリストは
+// 一致するすべてのエージェントのブリーフに載るため、典型的な一致 diff でトークンに見合う働きを
+// しないルールはルールではない。
+//
+// 【補足】このファイルの役割: `/review` コマンドのサブエージェント向けプロンプトに、レビュー対象
+// ファイルのパスに応じた専門チェックリスト（GitHub Actions / シェル・CI スクリプト / Java 性能 /
+// 利用者向け契約ドキュメント）を差し込むためのルール表と生成関数 pathRulesFor() を定義する。
+// 主な呼び出し元: packages/cli/src/commands/review/agent-prompt.ts の
+// buildChunkAgentPrompt()（チャンク担当エージェント）と buildRoleBrief()（ロール別エージェント）。
+// チェックリスト本文（テンプレートリテラル）は LLM にそのまま渡るプロンプト文字列なので英語のまま。
+// パス判定は pathTool()（../script-lint.ts、パス → 使うべきリンター名の判定）を再利用している。
 
 import { pathTool } from '../script-lint.js';
 
+// 【補足】1 つのパスルールを表すインターフェース。TypeScript の interface は構造的型付け
+// （structural typing）なので、Java のように implements を宣言しなくても、同じ形のオブジェクト
+// リテラル（下の GITHUB_ACTIONS など）がそのまま PathRule として扱える。
+// `outOfScope?(...)` の `?` は「省略可能なメソッド」を表す（未定義のこともある）。
 export interface PathRule {
-  /** Named in the brief, so an agent can say which rule it applied. */
+  /** Named in the brief, so an agent can say which rule it applied. （ブリーフ内で名前を示し、エージェントがどのルールを適用したか言えるようにする。） */
   title: string;
-  /** Does this rule govern `path`? */
+  /** Does this rule govern `path`? （このルールは `path` に適用されるか？） */
   matches(path: string): boolean;
   /**
    * Paths the rule's own checklist scopes out. `describePaths` lists them
    * after the rest so a capped heading spends its names on the paths the
    * checklist is written for; a rule without one keeps diff order.
+   *
+   * 日本語
+   * ルール自身のチェックリストが対象外とするパス。`describePaths` はそれらを他のパスの後ろに並べ、
+   * 件数上限付きの見出しがチェックリストの本来の対象パスに枠を使うようにする。
+   * これを持たないルールは diff の順序のまま並べる。
    */
   outOfScope?(path: string): boolean;
-  /** The checklist, agent-facing. */
+  /** The checklist, agent-facing. （エージェント向けのチェックリスト本文。） */
   checklist: string;
 }
 
@@ -59,6 +104,19 @@ const GITHUB_ACTIONS: PathRule = {
   // class is content-defined (this repository's own workflows call root
   // `scripts/*.js`), and a path matcher that cannot see `run:` lines must
   // not approximate it further than the conventions.
+  //
+  // 日本語
+  // ワークフロー補助スクリプトの 2 つの慣例的な置き場所——`.github/scripts/**` と
+  // `.github/actions/*/**`——にあるスクリプトも対象に含める。両方に同じスクリプト拡張子の集合を
+  // 使うので、そこにある README やデータファイルは対象外になる。これは「ワークフローが呼ぶ
+  // スクリプト」より意図的に狭い: 完全な集合は中身で決まる（このリポジトリ自身のワークフローは
+  // ルートの `scripts/*.js` を呼ぶ）ので、`run:` 行を見られないパス判定器は慣例以上に
+  // それを近似してはならない。
+  //
+  // 【補足】正規表現の 3 つの分岐: (1) `.github/workflows/**.yml|yaml`、
+  // (2) `.github/actions/**/action.yml|yaml`（複合アクション定義）、
+  // (3) `.github/actions/<dir>/**` または `.github/scripts/**` 配下のスクリプト拡張子のファイル。
+  // 末尾の `i` フラグで大文字小文字を区別しない。
   matches: (p) =>
     /^\.github\/(workflows\/.+\.ya?ml|actions\/.+\/action\.ya?ml|(?:actions\/(?:[^/]+\/)+|scripts\/(?:[^/]+\/)*)[^/]+\.(?:[cm]?[jt]sx?|py|sh|bash|zsh|ksh|dash|ps1|bat|cmd|rb|pl))$/i.test(
       p,
@@ -104,6 +162,29 @@ const SHELL_LANES: PathRule = {
   // directory check, not one leading-anchored regex: PR paths are
   // attacker-controlled, and a `(?:^|\/)scripts\/` anchor followed by a
   // backtracking `.+` suffix is quadratic on `scripts/scripts/…` paths.
+  //
+  // 日本語
+  // pathTool の実行可能スクリプト判定と GITHUB_ACTIONS.matches を書き直さずに組み合わせている:
+  // ワークフローの diff には両方のチェックリストが重ねて付かなければならず、組み合わせにすることで
+  // その不変条件を「手で同一に保つリテラル」ではなく構造で保証できる。前提条件: GITHUB_ACTIONS が
+  // 対象とするパス種別はすべて CI レーン上で実行され、レーン向けシラバスも必要とする——そういう種別
+  // だけをあちらに追加すること。zsh/PowerShell 拡張子は意図的に pathTool の上位集合のままにする:
+  // shellcheck は zsh を扱えないが、このシラバスが存在するのはそれらのファイルを実行するレーンの
+  // ためだ。hadolint 分岐では、pathTool がベース名の接頭辞で過剰一致してしまうドキュメントや
+  // ゴミファイル（`dockerfile.rst`, `Dockerfile.swp`, `Dockerfile.lock`）を落とす:
+  // Dockerfile についての文章にはレーンが無い。
+  // scripts 分岐は、先頭アンカー付きの 1 つの正規表現ではなく、末尾アンカーの接尾辞チェックと
+  // ディレクトリチェックの組み合わせで書いている: PR のパスは攻撃者が制御でき、
+  // `(?:^|\/)scripts\/` アンカーの後にバックトラックする `.+` 接尾辞が続く形は
+  // `scripts/scripts/…` のようなパスで二乗時間（quadratic）になる（ReDoS 対策）。
+  //
+  // 【補足】判定の内訳（どれか 1 つでも真なら対象）:
+  //   1. pathTool が shellcheck 対象と判定（拡張子 .sh/.bash/.ksh/.dash。パスのみで判定）
+  //   2. hadolint 対象（Dockerfile 系）で、ドキュメント・ロック等の拡張子ではないもの
+  //   3. .zsh / .ps1 / .bat / .cmd
+  //   4. GITHUB_ACTIONS ルールに一致するもの（ワークフローには両チェックリストが重なる）
+  //   5. scripts/tests/vitest.config.*（スクリプト用テストランナーの設定）
+  //   6. scripts/ 配下の *.test.* / *.spec.*（スクリプトのテスト）
   matches: (p) => {
     const tool = pathTool(p);
     return (
@@ -133,6 +214,9 @@ const SHELL_LANES: PathRule = {
 **A finding here needs the lane and the mechanism.** "This may not work on macOS" is a worry; "\`test_macos\` is \`merge_group\`-only and runs \`npm run test:ci\` → \`test:scripts\`, Darwin's \`realpath(1)\` exits 1 on \`-m\`, so the \`|| printf\` fallback keeps the path raw and the assertion at line 2902 fails" is a finding. If you cannot name the lane, you do not have one. **Favour precision over recall here** — a portability guess is the easiest kind for an author to dismiss, and one dismissal teaches them to skip the rest of the review.`,
 };
 
+// 【補足】Java ソース（*.java）向けの JVM 性能・並行性チェックリスト。テストや生成コード等は
+// isOutOfScope()（下に定義）で「対象外」として見出しの後ろに回される（除外はされない）。
+// isOutOfScope は function 宣言なので巻き上げ（hoisting）により、定義より前のここで参照できる。
 const JAVA: PathRule = {
   title: 'Java / JVM performance',
   matches: (p) => /\.java$/i.test(p),
@@ -199,6 +283,19 @@ A finding that a method "can no longer be inlined" needs the **dynamic** tier �
  * not a contract. This repository ships one (`packages/sdk-java/qwencode/RELEASE.md`)
  * inside a governed location, so the member has a live trigger, not a
  * hypothetical one.
+ *
+ * 日本語
+ * 契約（contract）ではなく、意図や履歴を記述する文書ジャンル。ディレクトリ形式（`docs/rfcs/x.md`）と
+ * ファイル名形式（`docs/api/rfc-0001.md`）の両方に同じ 1 つのリストを使い、2 つがずれないようにする
+ * ——過去のレビューで、proposals はディレクトリ形式だけ、changelogs はファイル名形式だけ除外され、
+ * 残り 2 つはどちらの形式でも除外されていなかったため、changelog ディレクトリやフラット配置の RFC が
+ * 素通りしていたことが見つかった。
+ *
+ * `releases?` が入っている理由は `changelogs?` と同じ: バージョンごとの履歴であって契約ではない。
+ * このリポジトリには対象ディレクトリ内にそれが 1 つある（`packages/sdk-java/qwencode/RELEASE.md`）
+ * ので、この要素は仮定ではなく実際に効く。
+ *
+ * 【補足】`s?` で単数・複数の両方に一致させている。この文字列を下の 2 つの RegExp に埋め込む。
  */
 const NON_CONTRACT_GENRE =
   'designs?|plans?|rfcs?|proposals?|adrs?|changelogs?|releases?';
@@ -208,6 +305,11 @@ const NON_CONTRACT_DIR = new RegExp(`(?:^|/)(?:${NON_CONTRACT_GENRE})/`, 'i');
  * wherever it sits, so `0003-adr` and `2026-changelog` are the genre their name
  * says they are, while `designer-notes` and `planning-board` — where the genre
  * letters merely begin a longer word — are not.
+ *
+ * 日本語
+ * 先頭アンカーではなく区切り文字アンカー: ジャンル名はどこにあっても独立したトークンなら一致する。
+ * したがって `0003-adr` や `2026-changelog` は名前どおりのジャンルとみなすが、`designer-notes` や
+ * `planning-board` のようにジャンルの文字列が長い単語の頭にあるだけのものは一致しない。
  */
 const NON_CONTRACT_STEM = new RegExp(
   `(?:^|[-_. ])(?:${NON_CONTRACT_GENRE})(?:[-_. ]|$)`,
@@ -218,6 +320,12 @@ const NON_CONTRACT_STEM = new RegExp(
  * this is a CLOSED set of conventional filenames — the reason it can be
  * enumerated at all, and the reason it is exact-match: `qwen` excludes an
  * agent-context file without touching `qwen-serve-protocol`.
+ *
+ * 日本語
+ * リポジトリのメタ文書やエージェント用コンテキスト文書（QWEN.md, AGENTS.md, CLAUDE.md 等）で、
+ * ファイル名（拡張子除く）全体で一致させる。ジャンルと違い、これは慣例的なファイル名の「閉じた」集合
+ * ——だからこそ列挙でき、完全一致にできる: `qwen` はエージェント用コンテキストファイルを除外するが、
+ * `qwen-serve-protocol` には影響しない。
  */
 const NON_CONTRACT_FILE =
   /^(?:contributing|roadmap|code[-_]of[-_]conduct|license|licence|authors|governance|support|qwen|agents|claude)$/i;
@@ -227,6 +335,11 @@ const NON_CONTRACT_FILE =
  * branches would govern it — findings against third-party prose are noise the
  * author cannot act on. Another closed, conventional set, for the same reason
  * the meta filenames above are one.
+ *
+ * 日本語
+ * diff の作者が文章を所有していないツリー。ベンダリングされたライブラリや文書形式のテスト用フィクスチャは
+ * リファレンス章を丸ごと含むことがあり、場所ベースの分岐がそれを対象にしてしまう——第三者の文章への
+ * 指摘は作者が対処できないノイズだ。上のメタファイル名と同じ理由で、これも慣例的な閉じた集合である。
  */
 const NOT_OURS =
   /(?:^|\/)(?:vendor|vendors|third[-_]?party|node_modules|fixtures|__fixtures__)\//i;
@@ -260,12 +373,47 @@ const CONTRACT_DOCS: PathRule = {
   // keyword branch out. An agent handed a contributing guide finds nothing —
   // the checklist is diff-scoped and its exclusions are explicit — so the
   // residue is tokens, not false findings.
+  //
+  // 日本語
+  // 対象かどうかは文書が「どこにあるか」で決め、名前のキーワードでは決めない。キーワード分岐は一度
+  // 試して撤回した: ファイル名の `protocol` はツリーのどこでも発火し、ユーザーガイド・changelog の
+  // 項目・フラット配置の RFC までブロッカーが Critical 扱いのチェックリストの対象にしてしまった。
+  // 除外をいくら足しても塞がらず、監査のたびに別の形が見つかった——入口の空間が列挙しきれない
+  // という兆候だ。しかも二乗時間のバックトラックもあった: `[^/]*(keyword)[^/]*\.mdx?$` は
+  // キーワード出現ごとに失敗する末尾走査を払い、git が受け付ける 96 kB のパスで 403 ms かかった。
+  // それがエージェントのブリーフ構築のたびに同期的に走る——同じファイル内の JAVA チェックリストが
+  // サービス拒否（DoS）の穴と評価する形そのものだ。
+  //
+  // 場所のみで判定するコストは現実のもので、意図的に受け入れている: ワイヤ仕様のリファレンスを
+  // ドキュメントや SDK のツリーの外に置くリポジトリ（ルートの `PROTOCOL.md`、`spec/wire.md`）は
+  // 対象にならない。これはこのファイルが他のすべての箇所で取っている「精度（precision）」側の
+  // トレードオフであり、それでもチェックリストが欲しいプロジェクトには `.qwen/review-rules.md` がある。
+  //
+  // 逆方向のコスト——対象セクション内にある契約でない文章——には、閉じた集合で答えられる場合
+  // （上のジャンルとメタファイル名）だけ答える。それ以上は列挙せず受け入れる: このリポジトリで
+  // 測ったところ、`docs/developers/` 配下で追跡されている 55 文書のうち 44 は統合者（integrator）
+  // 向けリファレンス（デーモンやツールのリファレンス、SDK ガイド、ワイヤプロトコル）であり、
+  // リファレンスツリーの中で文書の「種類」を判定するのは、キーワード分岐を撤回させたのと同じ
+  // 収束しない形だ。コントリビューションガイドを渡されたエージェントは何も見つけない——
+  // チェックリストは diff 範囲限定で除外も明示的——ので、残るのはトークンの浪費であって誤検知ではない。
+  //
+  // 【補足】判定手順:
+  //   1. Markdown 系拡張子（.md/.mdx/.markdown/.mdown）でなければ対象外
+  //   2. vendor / node_modules / fixtures など他者のツリー（NOT_OURS）なら対象外
+  //   3. designs/ plans/ rfcs/ 等のディレクトリ配下（NON_CONTRACT_DIR）なら対象外
+  //   4. 拡張子を除いたファイル名がメタ文書名（NON_CONTRACT_FILE）かジャンル名トークンを含む
+  //      （NON_CONTRACT_STEM）なら対象外
+  //   5. 残ったもののうち docs/{developer(s),api(s),reference(s),protocol(s)}/ 配下、
+  //      またはリポジトリ直下・packages/ 直下・lib(s)/ 直下の sdk* ディレクトリ配下なら対象
   matches: (p) => {
     if (!/\.(?:mdx?|markdown|mdown)$/i.test(p)) return false;
     if (NOT_OURS.test(p)) return false;
     if (NON_CONTRACT_DIR.test(p)) return false;
     // Extension-stripped: `NON_CONTRACT_FILE` matches a whole stem, so the
     // strip is what decides `docs/api/CONTRIBUTING.md`.
+    // 日本語
+    // 拡張子を取り除く: `NON_CONTRACT_FILE` は語幹（stem）全体と一致させるので、この除去によって
+    // `docs/api/CONTRIBUTING.md` が対象外と判定される。
     const stem = p.slice(p.lastIndexOf('/') + 1).replace(/\.[a-z]+$/i, '');
     if (NON_CONTRACT_FILE.test(stem)) return false;
     if (NON_CONTRACT_STEM.test(stem)) return false;
@@ -275,10 +423,19 @@ const CONTRACT_DOCS: PathRule = {
       // admits and should not — a vendored or fixture tree carrying its own
       // docs section — is answered by `NOT_OURS` above rather than by anchoring
       // this branch, which would drop the package-local case with it.
+      // 日本語
+      // 意図的に任意の深さで一致させる: パッケージ内のリファレンス章（`packages/foo/docs/api/`）は
+      // モノレポではよくある形だ。それで入ってしまう不要なもの——独自の docs 章を持つベンダリング
+      // ツリーやフィクスチャツリー——は、この分岐をアンカー固定するのではなく上の `NOT_OURS` で
+      // 弾く（アンカー固定するとパッケージ内のケースまで落ちてしまう）。
       /(?:^|\/)docs\/(?:developers?|apis?|references?|protocols?)\//i.test(p) ||
       // Anchored to a package root: an `sdk*` segment at any depth also matched
       // `docs/users/sdk/quickstart.md` and `examples/sdk/README.md`, which is
       // the tree-wide entrance the keyword branch was withdrawn for.
+      // 日本語
+      // パッケージのルートにアンカー固定する: 任意の深さの `sdk*` セグメントだと
+      // `docs/users/sdk/quickstart.md` や `examples/sdk/README.md` にも一致してしまい、
+      // それはキーワード分岐を撤回する原因となったツリー全体への入口と同じだ。
       /^(?:packages\/|libs?\/)?sdks?(?:-[a-z0-9]+)*\//i.test(p)
     );
   },
@@ -314,7 +471,7 @@ That prose is also the only place in the PR where the contract appears in falsif
 **Favour precision over recall here.** A documentation finding is the cheapest kind for an author to dismiss, and the second dismissal teaches them to skim the rest of the review. Every finding names the exact sentence, the exact code path or observation that contradicts it, and what the sentence should say instead — a finding that reports a mismatch without saying which side is wrong is not actionable, and on this rule the answer is often that the **code** is right and the sentence is what has to change.`,
 };
 
-/** Every rule, in the order their checklists are appended. */
+/** Every rule, in the order their checklists are appended. （全ルール。チェックリストが追記される順序で並ぶ。） */
 export const PATH_RULES: PathRule[] = [
   GITHUB_ACTIONS,
   SHELL_LANES,
@@ -322,6 +479,9 @@ export const PATH_RULES: PathRule[] = [
   CONTRACT_DOCS,
 ];
 
+// 【補足】JAVA ルールの outOfScope。テストソース（src/test 等）、package-info / module-info、
+// ビルド生成ソース（target/ や build/ 配下の generated*）を「ホットパスにならないもの」と判定する。
+// 判定結果は describePaths() での並び順（後ろへ回す）にのみ使われ、ルールの適用自体は外さない。
 function isOutOfScope(p: string): boolean {
   return (
     /src\/(test|integrationTest|integTest|androidTest|testFixtures)\//i.test(
@@ -341,6 +501,16 @@ function isOutOfScope(p: string): boolean {
  * ~11 KB of a list the agent already has from its file table. Name the first
  * few and a count; the checklist, not the path list, is what the heading is
  * for.
+ *
+ * 日本語
+ * ルールの見出しに載せる、発火のきっかけになったパス——上限付き。ワークフロールールは 1〜2 ファイルに
+ * しか一致しないが、Java ルールは大きな PR ではすべてのソースファイルに一致し、全エージェントの
+ * ブリーフの見出しに数百のパスを並べると、エージェントがファイル表で既に持っているリストに
+ * 約 11 KB を費やすことになる。最初の数件と残り件数だけを示す——見出しの目的はチェックリストで
+ * あってパス一覧ではない。
+ *
+ * 【補足】例: 12 件一致した場合の出力は `a, b, …（10 件）, …and 2 more`。
+ * `readonly string[]` は呼び出し側の配列を変更しないことを型で保証する（Java の不変ビューに近い）。
  */
 function describePaths(rule: PathRule, which: readonly string[]): string {
   const CAP = 10;
@@ -349,6 +519,13 @@ function describePaths(rule: PathRule, which: readonly string[]): string {
   // a PR that is mostly such files must not fill the capped heading with them.
   // A rule without such a scoping keeps diff order — the lane rule's test
   // scripts are its primary subject, not noise to demote.
+  // 日本語
+  // ルール自身のチェックリストが対象外とするパス（JAVA ルールのテスト・生成・info のみのソース）は、
+  // チェックリストの本来の対象パスの後ろに回す。そうしないと、そうしたファイルが大半を占める PR で
+  // 上限付きの見出しがそれらで埋まってしまう。そうしたスコープ指定を持たないルールは diff 順のまま
+  // ——レーンルールにとってテストスクリプトは主対象であり、後ろに回すべきノイズではない。
+  // 【補足】`rule.outOfScope ?? (() => false)` は「未定義なら常に false を返す関数を使う」の意。
+  // `??`（Null 合体演算子）は左辺が null/undefined のときだけ右辺を採用する。
   const demoted = rule.outOfScope ?? (() => false);
   const prod = which.filter((p) => !demoted(p));
   const rest = which.filter((p) => demoted(p));
@@ -365,6 +542,21 @@ function describePaths(rule: PathRule, which: readonly string[]): string {
  * Scoped to what the agent can actually see. An agent whose territory holds no
  * workflow is not handed the workflow checklist: a rule that fires on every review
  * is a rule that gets skimmed, and this one has to be read.
+ *
+ * 日本語
+ * `paths` に適用されるチェックリストを、ブリーフの 1 セクションとして返す——どれも該当しなければ `''`。
+ *
+ * エージェントが実際に見られる範囲に限定する。テリトリーにワークフローを含まないエージェントには
+ * ワークフローのチェックリストを渡さない: 毎回のレビューで発火するルールは読み飛ばされるが、
+ * このルールは読まれなければならない。
+ *
+ * 【補足】処理の流れ:
+ *   1. PATH_RULES のうち、paths のどれか 1 つにでも一致するルールを抽出（順序は PATH_RULES のまま）
+ *   2. 見出し `## Rules for the files in front of you` を置く
+ *   3. ルールごとに `### <title> — <一致パス（上限付き）>` とチェックリスト本文を追加
+ *   4. 改行で連結し末尾の空白を除いて返す
+ * 呼び出し元: agent-prompt.ts の buildChunkAgentPrompt() と buildRoleBrief()。戻り値が空でなければ
+ * プロンプトの parts に追加される。
  */
 export function pathRulesFor(paths: readonly string[]): string {
   const hit = PATH_RULES.filter((r) => paths.some((p) => r.matches(p)));

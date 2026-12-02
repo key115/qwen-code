@@ -42,7 +42,8 @@ export interface BackgroundNotificationTurn {
 
 // 【補足】通知ターン実行中は backgroundTurnContext.run({...}, fn) で値を設定し、fn 内から呼ばれる
 // 任意の非同期処理が getStore() で取り出せる。exit(fn) を使うと fn の中では値が見えなくなる
-// （turn-interruption.ts のコメント参照）。active は当該ターンがまだ有効かを示すフラグ【推測】。
+// （turn-interruption.ts のコメント参照）。active は当該ターンがまだ実行中かを示すフラグで、
+// Session.ts が run() の前に true で作り、ターン終了時の finally で false にする。
 export const backgroundTurnContext = new AsyncLocalStorage<{
   sessionId: string;
   turn: BackgroundNotificationTurn;

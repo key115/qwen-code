@@ -10,10 +10,10 @@
 // packages/core/src/utils/pdf.ts、packages/core/src/memory/import-budget.ts。
 // TextTokenizer クラスは packages/core/src/index.ts から公開されている。
 // 【補足】packages/node-repl/src/tokenizer.ts にも同じ推定ロジックの複製がある。
-const NON_ASCII_RE = /[\u0080-\uffff]/;
 // 【補足】非 ASCII 文字（U+0080 以上）が 1 文字でも含まれるかを判定する正規表現。
-export const TOKEN_ESTIMATE_UNITS_PER_TOKEN = 20;
+const NON_ASCII_RE = /[\u0080-\uffff]/;
 // 【補足】推定値を 1 トークン = 20 単位の整数で表すための係数（estimateTextTokenUnits 用）。
+export const TOKEN_ESTIMATE_UNITS_PER_TOKEN = 20;
 
 /**
  * Text tokenizer for calculating text tokens using character-based estimation.

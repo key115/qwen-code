@@ -30,8 +30,22 @@ import type {
 } from './workspace-registry.js';
 import { isInternalWorkspaceRuntime } from './workspace-runtime-visibility.js';
 
+// 【補足】このファイルの役割: serve デーモンの HTTP ルートが、リクエスト中のワークスペース指定
+// （`/workspaces/:workspace/...` の :workspace＝ワークスペース ID または絶対パス）や `?cwd=` クエリから、
+// 対象の WorkspaceRuntime と安全な作業ディレクトリを解決するための共通ヘルパー群。
+// - resolve*FromParam: パスパラメータ → ランタイム（見つからなければ 400/503 応答を送って null）。
+// - send*: 定型のエラー応答（workspace_mismatch / workspace_runtime_unavailable / untrusted_workspace 等）。
+// - resolveContainedCwd*: `?cwd=` をワークスペース内に閉じ込める（パストラバーサル防止）。
+// - resolveSessionManagedGitCwd*: git 操作ルート用に、ワークスペース直下またはセッション管理 worktree 内の
+//   cwd だけを許可する厳格な検証。
+// 主な利用箇所: serve/server.ts、serve/routes/workspace-git*.ts、serve/routes/session.ts、
+// serve/routes/goals.ts、serve/workspace-memory.ts など多数のルート。
+
+// 【補足】promisify で、コールバック形式の execFile を Promise を返す関数に変換する（await で使えるようにする）。
 const execFileAsync = promisify(execFile);
 
+// 【補足】git コマンド実行の失敗が「デーモン側のインフラ障害」（タイムアウトで kill された、git が見つからない・
+// 実行権限がない、リソース不足など）かどうかを判定する。そうでなければ「git が非 0 で終了した＝通常の否定結果」とみなす。
 function isGitProbeInfrastructureError(error: unknown): boolean {
   const failure = error as { code?: unknown; killed?: unknown };
   return (
@@ -50,6 +64,13 @@ function isGitProbeInfrastructureError(error: unknown): boolean {
  * failure). Only the former is rethrown; when the probe cwd itself fails an
  * access check the probe reports its ordinary negative result so the route
  * answers 400 instead of 500.
+ *
+ * 日本語
+ * spawn の ENOENT/EACCES は「デーモンが git を実行できない」（バイナリが無い・実行不可 — インフラ障害）か、
+ * 「この cwd で git を起動できない」（クライアントが指定した検索不可のディレクトリ — 入力検証の失敗）の
+ * どちらかを意味する。前者のみ再スローする。プローブの cwd 自体がアクセスチェックに失敗した場合は
+ * 通常の否定結果を返し、ルートが 500 ではなく 400 を返すようにする。
+ * 【補足】判定方法: cwd に実行（検索）権限 X_OK があれば cwd は問題なく、git 側の問題＝インフラ障害と判断する。
  */
 async function isGitInfrastructureFault(
   error: unknown,
@@ -66,11 +87,16 @@ async function isGitInfrastructureFault(
   }
 }
 
+// 【補足】リクエストに付与される「どのワークスペースのルートとして処理中か」の情報。
+// set/getWorkspaceRouteContext で Express の req オブジェクトに載せて、後続ハンドラへ受け渡す。
 export interface WorkspaceRouteContext {
   readonly runtime: WorkspaceRuntime;
   readonly routePrefix: string;
 }
 
+// 【補足】パスパラメータ（既定 :workspace）からワークスペースエントリを解決する。
+// 見つからない場合、絶対パス形式でなければ 400（形式エラー）、絶対パスなら 400 workspace_mismatch を送って null を返す。
+// 戻り値 null は「エラー応答済み」の合図で、呼び出し側は即 return する（このファイル全体で共通の規約）。
 export function resolveWorkspaceEntryFromParam(
   registry: WorkspaceRegistry,
   req: Request,
@@ -92,6 +118,11 @@ export function resolveWorkspaceEntryFromParam(
   return null;
 }
 
+// 【補足】セレクター（ID またはパス）からエントリを探す。照合の優先順:
+// 1. ワークスペース ID の完全一致
+// 2. cwd の完全一致
+// 3. シンボリックリンク等を解決した正規化パス（canonicalizeWorkspace）での一致（UNC パスはネットワークアクセスを避けて省略）
+// 4. 字句的な正規化（Windows 形式なら小文字化、POSIX なら path.resolve）での一致
 export function resolveWorkspaceEntryBySelector(
   registry: WorkspaceRegistry,
   selector: string,
@@ -116,6 +147,7 @@ export function resolveWorkspaceEntryBySelector(
       }
     } catch {
       // Fall through to lexical matching for unavailable paths.
+      // 存在しない（解決できない）パスの場合は、字句的な照合へ進む。
     }
   }
   const normalizedSelector = normalizePortableAbsolutePath(selector);
@@ -128,6 +160,9 @@ export function resolveWorkspaceEntryBySelector(
     );
 }
 
+// 【補足】OS に依存せず「絶対パスらしい」か判定する。現在の OS の絶対パスに加え、
+// Windows のドライブ形式（C:\ や C:/）と UNC 形式（\\server\share）も受け付ける。
+// （デーモンと異なる OS のクライアントからのパスでも形式として受理するため【推測】）
 export function isPortableAbsolutePath(value: string): boolean {
   return (
     path.isAbsolute(value) ||
@@ -147,6 +182,8 @@ function normalizePortableAbsolutePath(value: string): string {
   return path.resolve(value);
 }
 
+// 【補足】パスから「公開・active な」ランタイムを解決する（照合順は resolveWorkspaceEntryBySelector と同様）。
+// serve/server.ts や serve/create-sub-session.ts から使われる。
 export function resolveRegisteredWorkspaceRuntimeByPathSelector(
   registry: WorkspaceRegistry,
   selector: string,
@@ -167,6 +204,10 @@ export function resolveRegisteredWorkspaceRuntimeByPathSelector(
     } catch {
       // Fall through to lexical matching; unresolved selectors still return
       // workspace_mismatch without probing UNC/network paths.
+      //
+      // 日本語
+      // 字句的な照合へ進む。解決できないセレクターでも、UNC/ネットワークパスを探索せずに
+      // workspace_mismatch を返す。
     }
   }
 
@@ -180,6 +221,7 @@ export function resolveRegisteredWorkspaceRuntimeByPathSelector(
     );
 }
 
+// 【補足】管理向け版: active 以外（ドレイン中など）のランタイムも対象にするが、内部ランタイムは除外する。
 export function resolveManagedWorkspaceRuntimeByPathSelector(
   registry: WorkspaceRegistry,
   selector: string,
@@ -203,6 +245,7 @@ export function resolveManagedWorkspaceRuntimeByPathSelector(
       }
     } catch {
       // Fall through to lexical matching for unavailable paths.
+      // 存在しない（解決できない）パスの場合は、字句的な照合へ進む。
     }
   }
 
@@ -217,6 +260,8 @@ export function resolveManagedWorkspaceRuntimeByPathSelector(
     );
 }
 
+// 【補足】パスパラメータからエントリを解決し、active ならそのランタイムを返す。
+// エントリはあるが active でない（差し替え中・ドレイン中・blocked）場合は 503 + Retry-After を返す。
 export function resolveWorkspaceRuntimeFromParam(
   registry: WorkspaceRegistry,
   req: Request,
@@ -233,6 +278,7 @@ export function resolveWorkspaceRuntimeFromParam(
   return runtime;
 }
 
+// 【補足】resolveWorkspaceRuntimeFromParam に加えて、信頼済みワークスペースであることを要求する（未信頼なら 403）。
 export function resolveTrustedRuntime(
   registry: WorkspaceRegistry,
   req: Request,
@@ -249,6 +295,10 @@ export function resolveTrustedRuntime(
   return requireTrustedWorkspaceRuntime(runtime, res) ? runtime : null;
 }
 
+// 【補足】内部ランタイム（live-conversation）にもアクセスできる版。routes/goals.ts や routes/scheduled-tasks.ts で使用。
+// 1. レジストリが管理向けメソッドを持たない（テスト用の簡易実装など）なら通常の解決にフォールバック。
+// 2. 指定が内部エントリでなければ通常の解決。
+// 3. 内部エントリなら active なランタイムを返し、そうでなければ conversation_runtime_unavailable（503）を返す。
 export function resolveWorkspaceRuntimeWithLiveCompatibilityFromParam(
   registry: WorkspaceRegistry,
   req: Request,
@@ -277,6 +327,7 @@ export function resolveWorkspaceRuntimeWithLiveCompatibilityFromParam(
   return runtime;
 }
 
+// 【補足】会話用内部ランタイムが一時的に使えないことを示す 503 応答（retryable: true）。
 export function sendConversationRuntimeUnavailable(res: Response): void {
   res.set('Retry-After', '1');
   res.status(503).json({
@@ -289,7 +340,12 @@ export function sendConversationRuntimeUnavailable(res: Response): void {
 /** Maps a ConversationRuntimeActivityGate rejection to the declared 503.
  * Shared by every surface that runs work inside the gate so the draining
  * response stays byte-identical across them. Returns false for any other
- * error, leaving the caller's own handling in charge. */
+ * error, leaving the caller's own handling in charge.
+ *
+ * 日本語
+ * ConversationRuntimeActivityGate による拒否を、宣言済みの 503 に変換する。
+ * ゲート内で処理を行うすべての経路で共有し、ドレイン中の応答をバイト単位で同一に保つ。
+ * それ以外のエラーなら false を返し、呼び出し側のエラー処理に任せる。 */
 export function sendDaemonDrainingError(
   res: Response,
   error: unknown,
@@ -308,6 +364,7 @@ export function sendDaemonDrainingError(
   return true;
 }
 
+// 【補足】ワークスペースランタイムが active でないことを示す 503 応答。Retry-After: 1 で再試行を促す。
 export function sendWorkspaceRuntimeUnavailable(
   res: Response,
   entry?: Pick<WorkspaceEntry, 'workspaceCwd' | 'workspaceId'>,
@@ -324,10 +381,13 @@ export function sendWorkspaceRuntimeUnavailable(
 
 // Shared bounds of the plural batch routes (`POST /sessions/catalog`,
 // `POST /sessions/live-state`).
+// 複数形のバッチルート（`POST /sessions/catalog`、`POST /sessions/live-state`）で共有する上限値。
+// 【補足】1 リクエストで指定できるワークスペース数、セレクター文字列長、1 メンバー分の応答バイト数の上限。
 export const MAX_BATCH_WORKSPACES = 20;
 export const MAX_SELECTOR_CHARS = 4096;
 export const MAX_MEMBER_BYTES = 512 * 1024;
 
+// 【補足】バッチルートでワークスペース 1 件分が失敗したときの結果要素（全体は 200 で返し、メンバーごとにエラーを持つ）。
 export interface BatchMemberFailure {
   workspace: string;
   workspaceId?: string;
@@ -357,6 +417,14 @@ export function failedBatchMember(
  * the active state, or the generation was replaced or closed — each unknown,
  * draining, removed, or replaced state must follow the member error semantics
  * rather than serve a snapshot from a stale runtime.
+ *
+ * 日本語
+ * エントリの現在の世代を捕捉し、レジストリがもはやこのエントリそのものを保持していない、エントリが
+ * active 状態を離れた、または世代が置き換えられた・閉じられた場合に、バッチメンバーの読み取りを
+ * 安全側に失敗させる。不明・ドレイン中・削除済み・置き換え済みのいずれの状態でも、古いランタイムの
+ * スナップショットを返すのではなくメンバーエラーの規則に従わなければならない。
+ * 【補足】使い方: 非同期処理の前に capture し、処理後に isCurrent() が false なら結果を捨ててエラーにする
+ * （routes/session-catalog.ts、routes/session.ts で使用）。
  */
 export function captureWorkspaceEntryCurrency(
   registry: WorkspaceRegistry,
@@ -377,6 +445,8 @@ export function captureWorkspaceEntryCurrency(
   };
 }
 
+// 【補足】WorkspaceGenerationClosedError（workspace-registry.ts）かどうかを code で判定する（instanceof ではなく
+// ダックタイピングにしているのは、別モジュール経由のエラーでも判定できるようにするため【推測】）。
 export function isGenerationClosedError(error: unknown): boolean {
   return Boolean(
     error &&
@@ -395,6 +465,8 @@ export function sendGenerationClosedError(
   return true;
 }
 
+// 【補足】管理向けにパスパラメータからランタイムを解決する（active 以外も対象、内部ランタイムは除外）。
+// routes/workspace-voice.ts で使用。
 export function resolveManagedWorkspaceRuntimeFromParam(
   registry: WorkspaceRegistry,
   req: Request,
@@ -448,6 +520,7 @@ export function sendUntrustedWorkspaceResponse(
   });
 }
 
+// 【補足】Express の Request 型に無い独自プロパティを、型アサーション（as）で読み書きしている。
 export function getWorkspaceRouteContext(
   req: Request,
 ): WorkspaceRouteContext | undefined {
@@ -480,6 +553,12 @@ export function sendWorkspaceMismatch(
  * Resolve an optional `?cwd=` query parameter to a path contained within the
  * workspace root. Returns the workspace root itself when the parameter is
  * absent, unresolvable, or escapes the workspace boundary.
+ *
+ * 日本語
+ * 省略可能な `?cwd=` クエリパラメータを、ワークスペースルート内に収まるパスに解決する。
+ * パラメータが無い、解決できない、またはワークスペースの境界外に出る場合は、ワークスペースルート自体を返す。
+ * 【補足】realpathSync でシンボリックリンクを解決してから包含判定するので、リンク経由の脱出も防げる。
+ * 読み取り系ルート向け。
  */
 export function resolveContainedCwd(
   req: Request,
@@ -497,6 +576,7 @@ export function resolveContainedCwd(
     }
   } catch {
     // Path doesn't exist or can't be resolved — fall back to workspace root.
+    // パスが存在しない、または解決できない — ワークスペースルートにフォールバックする。
   }
   return workspaceCwd;
 }
@@ -506,6 +586,11 @@ export function resolveContainedCwd(
  * `null` when a supplied `?cwd=` is invalid, inaccessible, or escapes the
  * workspace boundary, so the caller can reject the request instead of
  * silently operating on the workspace root.
+ *
+ * 日本語
+ * 変更系ルート向けの {@link resolveContainedCwd} の厳格版。指定された `?cwd=` が不正・アクセス不可・
+ * ワークスペース境界外の場合は `null` を返し、呼び出し側がワークスペースルートで黙って処理するのではなく
+ * リクエストを拒否できるようにする。
  */
 export function resolveContainedCwdOrFail(
   req: Request,
@@ -516,6 +601,11 @@ export function resolveContainedCwdOrFail(
   // absent. A supplied-but-malformed value — an array (a duplicated
   // ?cwd= param), an object, or an empty string — must fail closed so a
   // mutation never silently runs in the registered root.
+  //
+  // 日本語
+  // パラメータが本当に存在しない場合に限り、ワークスペースルートを既定値とする。
+  // 指定されたが不正な値 — 配列（?cwd= の重複指定）、オブジェクト、空文字列 — は安全側に失敗させ、
+  // 変更操作が登録済みルートで黙って実行されることがないようにする。
   if (rawCwd === undefined) {
     return workspaceCwd;
   }
@@ -530,10 +620,13 @@ export function resolveContainedCwdOrFail(
     }
   } catch {
     // Path doesn't exist or can't be resolved.
+    // パスが存在しない、または解決できない。
   }
   return null;
 }
 
+// 【補足】`git rev-parse --git-common-dir` でリポジトリ共通の .git ディレクトリ（worktree 間で共有）を実パスで返す。
+// git でない・失敗時は null、インフラ障害なら例外。gitEnv() は git 実行用に整えた環境変数。
 async function resolveGitCommonDir(cwd: string): Promise<string | null> {
   let stdout: string;
   try {
@@ -556,6 +649,8 @@ async function resolveGitCommonDir(cwd: string): Promise<string | null> {
     .catch(() => null);
 }
 
+// 【補足】`git rev-parse --absolute-git-dir` で、その作業ツリー固有の git ディレクトリ
+// （linked worktree なら .git/worktrees/<name>）を実パスで返す。
 async function resolveAbsoluteGitDir(cwd: string): Promise<string | null> {
   let stdout: string;
   try {
@@ -576,6 +671,11 @@ async function resolveAbsoluteGitDir(cwd: string): Promise<string | null> {
   return fsPromises.realpath(stdout.trim()).catch(() => null);
 }
 
+// 【補足】サイズ上限付きで通常ファイルを安全に読む。読めない・条件を満たさなければ null。
+// 1. lstat で通常ファイル・ハードリンク数 1（既定）・サイズ上限を確認。
+// 2. O_NOFOLLOW で開き（リンクを辿らない）、fstat で lstat と同じファイル（dev/ino 一致）かを確認。
+// 3. 上限 + 1 バイトまでループで読み、超えたら null。
+// 4. 最後にもう一度 lstat して、読み込み中に差し替えられていないことを確認する（TOCTOU 対策）。
 async function readBoundedRegularFile(
   filePath: string,
   maxBytes: number,
@@ -587,6 +687,12 @@ async function readBoundedRegularFile(
   // sidecar at nlink 2 (matching core's readWorktreeSession, which
   // deliberately omits the nlink check). The marker and gitdir readers keep
   // the nlink === 1 gate.
+  //
+  // 日本語
+  // `allowHardLinks` はセッションのサイドカーファイル専用: createWorktreeSession は、準備した兄弟ファイルを
+  // サイドカーのパスにハードリンクしてから兄弟ファイルを unlink する方式で公開するため、途中でクラッシュすると
+  // 完全かつ fsync 済みのサイドカーが nlink 2 で残る（core の readWorktreeSession も意図的に nlink チェックを
+  // 省いているのと同じ）。マーカーと gitdir の読み取りでは nlink === 1 の条件を維持する。
   const pathStat = await fsPromises.lstat(filePath);
   if (
     !pathStat.isFile() ||
@@ -612,6 +718,9 @@ async function readBoundedRegularFile(
     }
     // Looped bounded read: POSIX permits short reads on regular files
     // (FUSE/NFS), and a truncated document must not be misread as complete.
+    // 日本語
+    // ループによる上限付き読み込み: POSIX は通常ファイルでも短い読み込み（short read）を許容する
+    // （FUSE/NFS）ため、途中で切れた内容を完全なものとして誤読してはならない。
     const buffer = Buffer.alloc(maxBytes + 1);
     let bytesRead = 0;
     while (bytesRead < buffer.length) {
@@ -640,6 +749,7 @@ async function readBoundedRegularFile(
   }
 }
 
+// 【補足】worktree 内のマーカーファイル（WORKTREE_SESSION_FILE）の中身が指定セッション ID と一致するかを確認する。
 async function markerIsOwnedBy(
   markerPath: string,
   sessionId: string,
@@ -653,6 +763,9 @@ async function markerIsOwnedBy(
   }
 }
 
+// 【補足】cwd が linked worktree（`git worktree add` で作った別作業ツリー）か、判定不能なら true を返す。
+// common-dir と git-dir が一致すれば通常のチェックアウト（false）。git リポジトリでないと明示された場合も false。
+// 判定できないときは true（＝安全側に「許可しない」方向へ倒す）。
 async function isLinkedWorktreeOrUnknown(cwd: string): Promise<boolean> {
   let stdout: string;
   try {
@@ -681,6 +794,19 @@ async function isLinkedWorktreeOrUnknown(cwd: string): Promise<boolean> {
   }
 }
 
+// 【補足】git 操作ルート用に `?cwd=` を検証し、許可できる実パスを返す（不可なら null）。
+// 許可されるのは次のいずれか:
+// A. `?cwd=` 省略 → ワークスペースルート。
+// B. ワークスペースが git 管理外: ワークスペース内かつ linked worktree でないパス。
+// C. ワークスペース内で、セッション管理用 worktree ルート（設定 worktree.root、既定は repo 内の所定ディレクトリ）の外:
+//    linked worktree でないパス、またはワークスペース自身と同じ git-dir を持つパス。
+// D. 管理 worktree ルート内: 次をすべて満たすセッション所有の worktree のみ。
+//    - 同じリポジトリ（common-dir 一致）
+//    - セッション ID（`?sessionId=` または worktree 内のマーカーファイル）が有効で、ブリッジ上の実行中セッションが
+//      このワークスペースに属し、その worktree が要求パスを含む
+//    - サイドカーファイル（SessionService 管理）の worktreePath、マーカーファイル、
+//      .git/worktrees/<name>/gitdir の逆参照がすべて一致する
+// ファイル系の典型エラー（ENOENT 等）は null、それ以外は例外として呼び出し側（…ForRoute）でエラー応答にする。
 export async function resolveSessionManagedGitCwd(
   req: Request,
   runtime: WorkspaceRuntime,
@@ -749,6 +875,11 @@ export async function resolveSessionManagedGitCwd(
     // path as one; a path resolving to the workspace's own git dir is the
     // same checkout and keeps the plain-subdirectory allowance. A nested
     // worktree of another repo resolves elsewhere and stays rejected.
+    //
+    // 日本語
+    // ワークスペース自体が linked worktree の場合、配下のすべてのパスが linked worktree と判定される。
+    // ワークスペース自身の git dir に解決されるパスは同じチェックアウトなので、通常のサブディレクトリとして許可する。
+    // 別リポジトリの入れ子 worktree は別の場所に解決されるため、引き続き拒否される。
     const [workspaceGitDir, requestedGitDir] = await Promise.all([
       resolveAbsoluteGitDir(workspace),
       resolveAbsoluteGitDir(requested),
@@ -870,6 +1001,9 @@ export async function resolveSessionManagedGitCwd(
   }
 }
 
+// 【補足】resolveSessionManagedGitCwd のルート用ラッパー。解決後にランタイム世代がまだ有効かも確認する。
+// 例外は sendBridgeError で HTTP エラーに変換し、null（不正な cwd）は 400 invalid_cwd を返す。
+// 戻り値 undefined は「エラー応答済み」。routes/workspace-git*.ts から呼ばれる。
 export async function resolveSessionManagedGitCwdForRoute(
   req: Request,
   res: Response,

@@ -4,6 +4,16 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: src/agents/agent-transcript.ts（サブエージェントの会話記録 = transcript の
+// 保存・読み出し）の単体テスト。検証対象は主に次のとおり。
+//   1. 保存先パスの組み立てとパストラバーサル（path traversal）対策
+//   2. 補助ファイル（sidecar）`*.meta.json` の読み書き
+//   3. attachJsonlTranscriptWriter: エージェントのイベント（AgentEventEmitter）を購読し、
+//      JSONL（1 行 1 JSON）形式の会話記録として書き出す処理
+//   4. 再開時の深さ（depth）の正規化と、エージェントの親子関係（lineage）の読み出し
+// 本体の主な呼び出し元: src/tools/agent/agent.ts、src/agents/background-agent-resume.ts、
+// src/agents/runtime/workflow-orchestrator.ts、packages/cli/src/acp-integration/acpAgent.ts。
+// 実ファイルは os.tmpdir() 配下の一時ディレクトリに書き、各テスト後に削除する。
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
@@ -52,6 +62,8 @@ const { getCachedGitBranchMock } = vi.hoisted(() => ({
   getCachedGitBranchMock: vi.fn(() => 'test-branch'),
 }));
 
+// 【補足】vi.mock はモジュールの import 自体を差し替える（Java で言えば DI コンテナの Bean 差し替えに近い）。
+// importOriginal で本物を読み込み、getCachedGitBranch だけをモックに置き換えている（部分モック）。
 vi.mock('../utils/gitUtils.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../utils/gitUtils.js')>();
   return {
@@ -61,6 +73,8 @@ vi.mock('../utils/gitUtils.js', async (importOriginal) => {
 });
 
 describe('agent-transcript', () => {
+  // 【補足】保存先パスの組み立て関数の検証。<projectDir>/subagents/<sessionId>/agent-<agentId>.jsonl という
+  // 配置規則と、ID に `..` などが含まれても subagents 配下から外へ出ない（サニタイズされる）ことを確認する。
   describe('path helpers', () => {
     it('places the session dir under projectDir/subagents/<sessionId>', () => {
       expect(getSubagentSessionDir('/proj', 'sess-1')).toBe(
@@ -108,6 +122,9 @@ describe('agent-transcript', () => {
     });
   });
 
+  // 【補足】記録処理を取り付ける際に共通で使う「保存先パス + 起動時メタデータ」を Config から組み立てる関数の検証。
+  // Config は必要なメソッドだけを持つ偽オブジェクトを `as unknown as Config` で型変換して渡している
+  // （TypeScript の構造的型付けでは、テスト用に部分的なオブジェクトを渡すためによく使う書き方）。
   describe('buildAgentTranscriptAttach', () => {
     beforeEach(() => {
       getCachedGitBranchMock.mockClear();
@@ -149,11 +166,14 @@ describe('agent-transcript', () => {
       expect(getCachedGitBranchMock).toHaveBeenCalledWith('/proj/root');
     });
 
+    // 【補足】CLI のバージョンが空文字なら 'unknown' に置き換わることを確認する。
     it('falls back to an unknown version when the CLI reports none', () => {
       const { options } = buildAgentTranscriptAttach(makeConfig(''), 'agent-1');
       expect(options.version).toBe('unknown');
     });
 
+    // 【補足】再開（resume）時は、現在のセッション ID ではなく起動時のセッション ID の配下に書き続ける必要がある。
+    // 上書き指定した sessionId がパスとオプションの両方に反映されることを確認する。
     it('routes the path through an overridden sessionId for resume', () => {
       const { jsonlPath, options } = buildAgentTranscriptAttach(
         makeConfig('1.2.3'),
@@ -168,6 +188,7 @@ describe('agent-transcript', () => {
     });
   });
 
+  // 【補足】エージェントのメタデータを保存する補助ファイル（*.meta.json）の書き込み・読み戻しの検証。
   describe('writeAgentMeta', () => {
     let tempDir: string;
     let metaPath: string;
@@ -233,6 +254,8 @@ describe('agent-transcript', () => {
       });
     });
 
+    // 【補足】終了時に保存する「最近のアクティビティ」は最新 10 件に切り詰められる（12 件渡すと tool-2〜tool-11 が残る）。
+    // 補助ファイルが際限なく大きくならないための上限。
     it('caps the persisted terminal activity summary', () => {
       const activities = Array.from({ length: 12 }, (_, index) => ({
         name: `tool-${index}`,
@@ -256,6 +279,10 @@ describe('agent-transcript', () => {
     });
   });
 
+  // 【補足】このファイルの中心となるテスト群。AgentEventEmitter にイベントを流し、JSONL ファイルに
+  // どのような ChatRecord が書かれるかを検証する。以下の roundText / toolCall / finalized などは
+  // 「emitter を受け取ってイベントを 1 つ発行する関数（Emit）」を作るヘルパーで、高階関数
+  // （関数を返す関数）として書かれている。
   describe('attachJsonlTranscriptWriter (canonical)', () => {
     let tempDir: string;
     let jsonlPath: string;
@@ -395,6 +422,9 @@ describe('agent-transcript', () => {
       return exists() ? readJsonl() : [];
     }
 
+    // 【補足】ツール実行のライフサイクル（started → ended）は ui_telemetry の system レコードとして記録される。
+    // 同じ started を 2 回送っても 1 回だけ記録され（重複排除）、TOOL_RESULT と TOOL_OUTPUT_UPDATE の両方から
+    // ended が届いても 1 回だけになることを確認する。モデルへのメッセージ（message）は持たない。
     it('persists lifecycle transitions once without adding model messages', () => {
       const base = {
         v: 1 as const,
@@ -461,6 +491,11 @@ describe('agent-transcript', () => {
       });
     });
 
+    // 【補足】cleanup() 後に遅れて届く ended イベントの扱いを検証する（it.each で 2 パターン実行）。
+    // - expire=false: cleanup 後もライフサイクル用のリスナーを 1 つ残し、遅れて届いた ended を書き込む（計 2 件）。
+    // - expire=true: 待ち時間（TOOL_LIFECYCLE_DRAIN_MS）を過ぎるとリスナーを解放し、遅れた ended は書かない（1 件）。
+    // どちらの場合も最終的にリスナーが残らない（メモリリークしない）ことを確認する。
+    // vi.useFakeTimers() で setTimeout の時間を仮想的に進めている。
     it.each([false, true])(
       'drains late lifecycle after cleanup or releases at deadline (%s)',
       (expire) => {
@@ -520,6 +555,8 @@ describe('agent-transcript', () => {
       },
     );
 
+    // 【補足】すべてのレコードに agentId・セッション ID・cwd などの共通フィールドが付き、
+    // isSidechain=true（メイン会話ではなく脇道の会話であることを示す）になることを確認する。
     it('stamps base fields on every subagent record', () => {
       const records = write([roundText('Hello')]);
       expect(records).toHaveLength(1);
@@ -535,6 +572,8 @@ describe('agent-transcript', () => {
       expect(r.parentUuid).toBeNull();
     });
 
+    // 【補足】フォーク（fork: 親の会話履歴を引き継いで起動する方式）で引き継いだ履歴と起動プロンプトが、
+    // 実行時のイベントより前に system レコードとして書かれる順序を検証する。
     it('records fork bootstrap and launch prompt as system records before runtime events', () => {
       const records = write([roundText('started')], {
         bootstrapHistory: [
@@ -577,6 +616,8 @@ describe('agent-transcript', () => {
       );
     });
 
+    // 【補足】再試行（retry）で既存の記録に追記する場合、境目に agent_retry マーカーを挟み、
+    // parentUuid の連鎖（どのレコードの次か）が途切れないことを確認する。
     it('seeds an agent_retry system marker at the retry seam', () => {
       write([roundText('attempt one')], { initialUserPrompt: 'task' });
       const records = write(
@@ -607,6 +648,8 @@ describe('agent-transcript', () => {
       });
     });
 
+    // 【補足】モデルの思考（thought）テキストは確定レコードの parts に thought:true として入る。
+    // ストリーミング中の断片は別ファイル `<jsonl>.stream` に書かれ、cleanup() で削除される。
     it('persists thought content and live stream chunks separately', () => {
       const { cleanup } = start([
         streamText('thinking now', true, 1),
@@ -629,6 +672,8 @@ describe('agent-transcript', () => {
       expect(exists('.stream')).toBe(false);
     });
 
+    // 【補足】ストリーム断片はメモリ上にためておき、合計 64 KiB（MAX_PENDING_STREAM_BYTES）に達した時点で
+    // .stream ファイルへ書き出す（32 KiB 時点ではまだファイルが無い）ことを確認する。
     it('flushes live stream chunks when the pending buffer reaches 64 KiB', () => {
       const { emitter, cleanup } = start([
         streamText('x'.repeat(32 * 1024), false, 1),
@@ -648,6 +693,7 @@ describe('agent-transcript', () => {
       expect(exists('.stream')).toBe(false);
     });
 
+    // 【補足】前回の異常終了などで残った古い .stream ファイルは、記録開始時に削除される。
     it('replaces a stale stream sidecar when a writer starts', () => {
       fs.mkdirSync(path.dirname(jsonlPath), { recursive: true });
       fs.writeFileSync(`${jsonlPath}.stream`, 'stale\n');
@@ -658,6 +704,7 @@ describe('agent-transcript', () => {
       cleanup();
     });
 
+    // 【補足】テキストが空でもトークン使用量（usageMetadata）があれば、集計・エクスポート用に空の model メッセージとして記録する。
     it('writes usage-only ROUND_TEXT with a model message for exporters', () => {
       const records = write([
         roundText('', { runId: 'run-1', usageMetadata: usage() }),
@@ -689,6 +736,9 @@ describe('agent-transcript', () => {
       });
     });
 
+    // 【補足】ツール呼び出しが別名経由（例: tool_call という汎用ツールで MCP ツールを呼ぶ形）で行われた場合、
+    // モデルが実際に見た名前・引数（modelFacingName / modelFacingArgs）で記録されることを確認する。
+    // 再開時にモデルへ同じ履歴を見せるために必要。
     it('persists the model-facing identity for bridged tool calls', () => {
       const bridged = {
         name: 'mcp__docs__read',
@@ -707,6 +757,8 @@ describe('agent-transcript', () => {
       });
     });
 
+    // 【補足】入れ子のサブエージェントのセッション準備状態（subagentSessionReady）は、値が変わったときだけ
+    // 記録される（true を 2 回送っても 1 件）。cleanup() 後の更新は記録されない。
     it('persists only nested session readiness transitions and removes the listener', () => {
       const { emitter, cleanup } = start([
         toolCall('nested', 'agent', {}, 'nested'),
@@ -766,6 +818,7 @@ describe('agent-transcript', () => {
       });
     });
 
+    // 【補足】TOOL_RESULT の responseParts は暫定値。確定版は TOOL_RESPONSES_FINALIZED で届くため、ここでは書かない。
     it('does not persist provisional TOOL_RESULT response parts', () => {
       write([
         (e) =>
@@ -816,6 +869,7 @@ describe('agent-transcript', () => {
       expect(records[2].parentUuid).toBe(records[1].uuid);
     });
 
+    // 【補足】起動時のプロンプトは、会話の起点となる user レコード（parentUuid=null）として最初に書かれる。
     it('seeds the JSONL with the launching prompt as a user-role record', () => {
       const records = write([], {
         initialUserPrompt: 'Find all TODO comments',
@@ -832,6 +886,8 @@ describe('agent-transcript', () => {
       expect(exists()).toBe(false);
     });
 
+    // 【補足】親エージェントなど外部から後で送られたメッセージ（EXTERNAL_MESSAGE）も user レコードとして記録され、
+    // 種類（message / notification）が externalInputKind に保存される。
     it('writes EXTERNAL_MESSAGE events as user records chained after the seed', () => {
       const records = write([external('follow-up from parent', 'message')], {
         initialUserPrompt: 'initial prompt',
@@ -871,6 +927,8 @@ describe('agent-transcript', () => {
       expect(exists()).toBe(false);
     });
 
+    // 【補足】再開時は既存ファイルに追記し、最後のレコードの uuid から parentUuid の連鎖を続ける。
+    // readLastTranscriptRecordUuidSync は最後のレコードの uuid を同期的に読み出す関数。
     it('appends onto an existing transcript when appendToExisting is enabled', () => {
       write([], { initialUserPrompt: 'initial prompt' });
       const records = write(
@@ -884,6 +942,8 @@ describe('agent-transcript', () => {
     });
   });
 
+  // 【補足】再開時に補助ファイルから読み戻した深さ（depth）の正規化の検証。0〜100 の整数以外は
+  // 上限（MAX_SUBAGENT_DEPTH_LIMIT = 100）に固定し、子エージェントを起動できない安全側（fail closed）に倒す。
   describe('normalizeResumedAgentDepth', () => {
     it('passes through valid persisted depths and absent values', () => {
       expect(normalizeResumedAgentDepth(undefined)).toBeUndefined();
@@ -903,6 +963,7 @@ describe('agent-transcript', () => {
       // 無効な値には深さの上限を適用します。
       expect(normalizeResumedAgentDepth(-50)).toBe(100);
       // JSON `-1e309` parses to -Infinity.
+      // JSON の `-1e309` は -Infinity として解析される。
       expect(normalizeResumedAgentDepth(-Infinity)).toBe(100);
       expect(normalizeResumedAgentDepth(Infinity)).toBe(100);
       expect(normalizeResumedAgentDepth(NaN)).toBe(100);
@@ -914,6 +975,8 @@ describe('agent-transcript', () => {
     });
   });
 
+  // 【補足】補助ファイル群からエージェントの親子関係（トレース）を組み立てる処理の検証。
+  // ルート指定時はその子孫だけを返し、親が見つからないものは orphaned、循環参照は cycle として印が付く。
   describe('readAgentTrace', () => {
     let projectDir: string;
 

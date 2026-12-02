@@ -151,7 +151,7 @@ export function createTotalSessionAdmissionController({
       };
     },
     // 【補足】排出の開始/取り消し/完了。開始すると、そのワークスペースへの新規受け入れを拒否する。
-    // 取り消しと完了はどちらも拒否を解除する（完了後は同じパスのワークスペースを再登録できる）。
+    // 取り消しと完了はどちらも拒否を解除する（完了後は同じパスのワークスペースを再登録できる【推測】）。
     beginWorkspaceDrain(workspaceCwd) {
       drainingWorkspaces.add(workspaceCwd);
     },

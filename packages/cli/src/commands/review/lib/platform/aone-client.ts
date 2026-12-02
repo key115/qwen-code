@@ -14,9 +14,20 @@
 // lib/gh.ts が `gh` を扱うのと同じく、シェルを介さず `a1` CLI を実行し、べき等な読み取りの一時的な失敗を再試行し、認証の問題には対処方法を示す。
 // gh.ts は GH_HOST でホストを一括して選ぶが、Aone は毎回 `--repo <group>/<project>` を渡すため、ここではホストの状態を持たない。
 // docs/design/2026-08-15-review-aone-provider.md 参照。
+//
+// 【補足】このファイルの役割: Aone Code（Alibaba 社内のコードホスティング）の `a1` CLI を
+// 子プロセスとして同期実行する最下層のトランスポート層。
+// - 読み取り用 a1()/a1Json()（一時エラー時のみ再試行）と、書き込み用 a1Once()/a1JsonOnce()（再試行なし）を分けて提供する。
+// - 主な呼び出し元: 同じディレクトリの aone.ts（Aone 用プラットフォーム実装）、
+//   commands/review/cleanup.ts（a1Json, aoneWhoamiAccount）、
+//   commands/review/presubmit.ts と comment-status.ts（ensureAoneAuthenticated）。
+// - GitHub 側の対になるファイルは commands/review/lib/gh.ts。
 
 import { execFileSync } from 'node:child_process';
 
+// 【補足】定数の意味: A1_BINARY は PATH 上で探す実行ファイル名、MAX_RETRIES は初回を除く再試行回数（最大計3回実行）、
+// BASE_DELAY_MS は再試行待機の基準値（1回目 3秒、2回目 6秒と線形に増える）、A1_TIMEOUT_MS は1回の実行期限（120秒）。
+// `120_000` の `_` は数値区切り（Java の 120_000 と同じ）。
 const A1_BINARY = 'a1';
 const MAX_RETRIES = 2;
 const BASE_DELAY_MS = 3000;
@@ -33,11 +44,21 @@ const A1_TIMEOUT_MS = 120_000;
 const TRANSIENT_RE =
   /(HTTP\s?5\d\d|temporarily unavailable|connection (reset|timed? ?out)|ECONNRESET|network is unreachable)/i;
 
+// 【補足】同期的なスリープ。Atomics.wait は共有メモリの値が変わるまで（ここでは誰も変えないので ms 経過まで）
+// 現在のスレッドをブロックする。Node.js には Java の Thread.sleep に相当する同期 API がないための定石。
+// execFileSync ベースの同期処理の中で待つ必要があるため、Promise ベースの setTimeout ではなくこれを使う。
 function sleepSync(ms: number): void {
   const sab = new SharedArrayBuffer(4);
   Atomics.wait(new Int32Array(sab), 0, 0, ms);
 }
 
+// 【補足】`a1` 実行の共通部。retry=true のときだけ一時エラー（TRANSIENT_RE に一致）で再試行する。
+// 手順:
+//   1. execFileSync でシェルを介さず a1 を実行（引数がシェル解釈されないのでインジェクション対策にもなる）。
+//   2. 成功したら CRLF を LF に正規化して trim した標準出力を返す。
+//   3. 失敗したら message/stdout/stderr を連結した Error を作り、一時エラー判定に使う。
+//   4. 再試行しない場合は「元の」err をそのまま投げる（code や signal を呼び出し側で判定できるように）。
+// `for (let attempt = 0; ; attempt++)` は終了条件なしのループで、return か throw でのみ抜ける。
 function execA1(args: string[], retry: boolean): string {
   for (let attempt = 0; ; attempt++) {
     try {
@@ -123,6 +144,7 @@ export function a1Json<T>(...args: string[]): T {
 // 実行自体の失敗は書き込み失敗として伝播するが、実行に成功した後の解析失敗は投稿受理後のプラットフォームの異常なので、undefined（「反映済みだが結果を読めない」）を返す。
 // ここで例外を投げると、呼び出し元が未投稿と数えて二重投稿しかねない。
 export function a1JsonOnce<T>(...args: string[]): T | undefined {
+  // 【補足】a1Once は例外を投げうる（実行失敗＝書き込み失敗）。JSON.parse だけを try で囲む点が要点。
   const raw = a1Once(...args, '--format', 'json');
   try {
     return JSON.parse(raw) as T;
@@ -157,6 +179,8 @@ export const A1_MIN_VERSION = '0.1.90';
 // `a1 version 0.2.51 (2026-08-20)` などの `a1 --version` の出力から `major.minor.patch` の三要素を読む。
 // ドット区切りのビルド日付が先に出ても誤って採用しないよう、まず `version` の直後を探す。
 // その語がない形式に限り、三つの数字を直接探す。
+// 【補足】戻り値型 `[number, number, number] | undefined` はタプル型とのユニオン型。
+// `??` は左辺が null/undefined のときだけ右辺を評価する（RegExp.exec は不一致で null を返す）。
 export function parseA1Version(
   out: string,
 ): [number, number, number] | undefined {
@@ -173,6 +197,7 @@ export function a1VersionAtLeast(
   version: [number, number, number],
   floor: [number, number, number],
 ): boolean {
+  // 【補足】上位の要素から順に比べ、最初に異なる要素で大小が決まる。全要素が等しければ下限ちょうどなので true。
   for (let i = 0; i < 3; i++) {
     if (version[i] !== floor[i]) return version[i] > floor[i];
   }
@@ -196,6 +221,8 @@ export function a1VersionAtLeast(
 // 定型行のないメッセージは自身が原因である。
 // mrView の mergeRequest 不在や a1Json の JSON.parse による SyntaxError など、プロバイダー自身の例外は一行なので、一律に slice(1) すると警告で伝えるべき診断行を失う。
 // a1 と git のどちらの実行エラーも同じ形式を使う。
+// 【補足】例: "Command failed: a1 repo mr view 12\n\nError: not found" → "Error: not found"。
+// "Unexpected token < in JSON" のように定型行がなければ先頭行がそのまま原因になる。
 export function execErrorCause(err: unknown): string {
   const message = err instanceof Error ? err.message : String(err);
   const lines = message.split('\n').map((l) => l.trim());
@@ -273,6 +300,10 @@ export function aoneWhoamiAccount(): string {
 // 以前の二度目の whoami は同じ一時障害で再び待機し、報告のための穏当な処理を選んだ後で未捕捉の例外になることがあった。
 // コマンドが成功すれば認証は確認できているので、解析できないかアカウント名がなければ空文字列を返す。
 // GitHub の空ログインと同様、presubmit は自分の MR の比較だけを緩めて続行する。
+// 【補足】呼び出し元: commands/review/presubmit.ts と comment-status.ts（Aone プラットフォームの場合）。
+// 処理の流れ: (1) `a1 --version` で存在とバージョン下限を確認 → (2) `a1 auth whoami --format json` で認証確認
+// → (3) 返ってきた JSON から account を取り出して返す。
+// 例外を投げるのは「対処方法が明確な失敗」だけで、判定不能な状況は警告（stderr）を出して続行する（fail-open）。
 export function ensureAoneAuthenticated(): string {
   // `a1 --version` is a local op — no auth, no network — so it can precede
   // the login check.

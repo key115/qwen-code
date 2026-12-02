@@ -22,9 +22,22 @@ import {
   type WorkflowSizeCaps,
 } from './workflow-size.js';
 
+// 【補足】このファイルの役割: workflow-size.ts（ワークフロー規模の目安と警告）の単体テスト。
+// 検証対象は次の 3 系統:
+// 1. 設定値（small / medium / large / unrestricted）の解決と、LLM に渡す目安文・変更通知の文面
+//    （packages/core/src/tools/workflow/workflow.ts のツール説明に埋め込まれる）。
+// 2. 警告閾値の決定（resolveWorkflowSizeCaps。環境変数 > 目安 > 既定値の優先順）。
+// 3. 実行中の規模判定（evaluateWorkflowSize。workflow-runner.ts の maybeWarnSize() から呼ばれる）と、
+//    その警告のログ文字列化・型ガード（ジャーナル等から読み戻した値の検証）。
+// 文面テストは LLM・ユーザーに見える文字列を固定するためのもので、意図しない文言変更を検出する。
+
+// 【補足】設定未指定時の解決結果（medium・isDefault=true）。複数のテストで「既定の目安」として使い回す。
 const DEFAULT = resolveWorkflowSizeGuidelineSetting(undefined);
 
+// 【補足】settings の値を { size, isDefault } に解決する処理の検証。
+// isDefault は「ユーザーが明示的に選んだか」を表し、目安文に /settings の案内を付けるかの判断に使われる。
 describe('resolveWorkflowSizeGuidelineSetting', () => {
+  // 【補足】未設定・未知の値はどちらも既定の medium に落ち、isDefault=true になることを確認する。
   it('treats an unset or unrecognised value as the default medium guideline', () => {
     expect(resolveWorkflowSizeGuidelineSetting(undefined)).toEqual({
       size: 'medium',
@@ -40,6 +53,7 @@ describe('resolveWorkflowSizeGuidelineSetting', () => {
     });
   });
 
+  // 【補足】明示指定は既定値と同じ medium であっても isDefault=false として区別されることを確認する。
   it('keeps an explicit value, an explicit medium included', () => {
     expect(resolveWorkflowSizeGuidelineSetting('small')).toEqual({
       size: 'small',
@@ -52,6 +66,8 @@ describe('resolveWorkflowSizeGuidelineSetting', () => {
   });
 });
 
+// 【補足】LLM 向けツール説明に入る「規模の目安」段落の文面を検証する。
+// 既定値のときだけ「/settings で変更できる」案内を付け、unrestricted なら段落自体を出さない（null）。
 describe('buildWorkflowSizeGuidelineParagraph', () => {
   it('states the default and where the user can change it', () => {
     expect(buildWorkflowSizeGuidelineParagraph(DEFAULT)).toBe(
@@ -80,6 +96,7 @@ describe('buildWorkflowSizeGuidelineParagraph', () => {
   });
 });
 
+// 【補足】セッション途中で設定が変わったときに LLM へ送る通知文（リマインダー）の検証。
 describe('buildWorkflowSizeGuidelineChangeNotice', () => {
   // The description was built at startup and still carries the old value, so
   // the reminder has to say which one wins.
@@ -110,6 +127,9 @@ describe('buildWorkflowSizeGuidelineChangeNotice', () => {
   });
 });
 
+// 【補足】警告閾値（agentCap / tokenCap）の決定ロジックの検証。
+// 第 2 引数は process.env の代わりに渡すオブジェクトで、テストでは環境変数を汚さずに差し替えている。
+// capFromGuideline は「エージェント閾値が目安由来か」を示し、警告ログの文言に影響する。
 describe('resolveWorkflowSizeCaps', () => {
   it('takes the agent threshold from the guideline', () => {
     expect(resolveWorkflowSizeCaps(DEFAULT, {})).toEqual({
@@ -138,6 +158,8 @@ describe('resolveWorkflowSizeCaps', () => {
     ).toEqual({ agentCap: 100, tokenCap: 5_000_000, capFromGuideline: false });
   });
 
+  // 【補足】it.each は値ごとに同じテストを繰り返す（%j は値の JSON 表記でテスト名に埋め込まれる）。
+  // 正の整数でない環境変数は無視され、目安・既定値に戻ることを確認する。
   it.each(['abc', '0', '-3', '1.5', ''])(
     'ignores a malformed env value %j',
     (raw) => {
@@ -155,6 +177,8 @@ describe('resolveWorkflowSizeCaps', () => {
   );
 });
 
+// 【補足】実行中の標本（予定数・終了数・消費トークン）から警告を出すかの判定を検証する。
+// 閾値はエージェント 25・トークン 150 万に固定し、境界値・予測の切り替え・軸の選択を確認する。
 describe('evaluateWorkflowSize', () => {
   const caps: WorkflowSizeCaps = {
     agentCap: 25,
@@ -207,6 +231,8 @@ describe('evaluateWorkflowSize', () => {
     );
   });
 
+  // 【補足】終了済みが 2 件・計 2 万トークンなら平均 1 万 × 22 = 22 万で閾値未満となり、
+  // 仮定値（7 万/件）ではなく実測平均に切り替わっていることを null で確かめる。
   it("projects with the run's own average once agents have settled", () => {
     expect(
       evaluateWorkflowSize(
@@ -226,6 +252,7 @@ describe('evaluateWorkflowSize', () => {
   });
 });
 
+// 【補足】警告を実行ログ 1 行に整形する処理の検証（軸ごとの文面と、閾値の出所の表記）。
 describe('formatWorkflowSizeWarningLog', () => {
   it('names the agent count and where the threshold came from', () => {
     expect(
@@ -262,6 +289,8 @@ describe('formatWorkflowSizeWarningLog', () => {
   });
 });
 
+// 【補足】unknown を WorkflowSizeWarning と見なせるかの型ガード（`value is T` を返す関数）の検証。
+// 永続化された値など外部由来のデータを安全に扱うため、形が崩れた値を確実に弾くことを確認する。
 describe('isWorkflowSizeWarning', () => {
   const valid = {
     axis: 'agents',

@@ -21,11 +21,26 @@ import type {
 } from './tools.js';
 import { canonicalToolName } from './tool-names.js';
 
+// 【補足】このファイルの役割: ツール結果が各処理段階（境界: boundary）を通過するときに、
+// 「内容そのものは記録せず」サイズと HMAC（鍵付きハッシュ）だけをデバッグログへ出す診断機能。
+// 段階ごとの HMAC を比べることで、どこで結果が変化・肥大化したかを追跡できる。
+// - 観測点: tools/tool-response-finalizer.ts（finalizer_input/output）、core/coreToolScheduler.ts、
+//   services/chatRecordingService.ts（recorder_*）、cli 側の ACP Session / tool-call-emitter
+//   （acp_*）など。
+// - 有効条件: 環境変数 QWEN_DEBUG_LOG_FILE によるデバッグログファイル出力が有効で、
+//   かつ TOOL_RESULT_BOUNDARY ロガーが有効なときだけ（utils/debugLogger.ts）。
+// - プライバシー: セッション ID・ツール名・内容はすべてプロセスごとのランダム鍵で HMAC 化するので、
+//   ログから元の値は復元できない（同一プロセス内でだけ一致比較が可能）。
+
+// 【補足】ログのイベント名と、記録条件・レート制限の既定値:
+// 未変更の値は JSON 化して 64KiB を超えるときだけ記録し、1 分間あたり最大 50 件まで出す。
 export const TOOL_RESULT_BOUNDARY_EVENT_NAME = 'qwen-code.tool_result.boundary';
 export const TOOL_RESULT_BOUNDARY_JSON_BYTE_THRESHOLD = 65_536;
 export const TOOL_RESULT_BOUNDARY_LOG_LIMIT = 50;
 export const TOOL_RESULT_BOUNDARY_LOG_WINDOW_MS = 60_000;
 
+// 【補足】観測する段階（どの処理の入力側／出力側か）。producer はツール自身、finalizer は
+// tool-response-finalizer.ts、recorder は会話記録、acp_* / headless_* は外部への出力経路。
 export type ToolResultBoundaryStage =
   | 'producer'
   | 'producer_input'
@@ -41,6 +56,7 @@ export type ToolResultBoundaryStage =
   | 'headless_projection_output'
   | 'headless_wire';
 
+// 【補足】観測した値がどの表現形式か（モデル向けテキスト、UI 表示、ACP の内容など）。
 export type ToolResultRepresentation =
   | 'model_text'
   | 'display'
@@ -55,6 +71,8 @@ export interface ToolResultBoundaryValue {
   value: string;
 }
 
+// 【補足】1 回の観測で渡す情報。values と mutated は関数でも渡せ、診断が無効なときは
+// 呼ばれない（遅延評価）ので、無効時の計算コストを避けられる。
 export interface ToolResultBoundaryObservation {
   stage: ToolResultBoundaryStage;
   values:
@@ -70,6 +88,8 @@ export interface ToolResultBoundaryObservation {
   wireUtf8Bytes?: number;
 }
 
+// 【補足】ログに書く値ごとの要約。slot は同じ表現形式の中での通し番号、codeUnits は UTF-16 の
+// 長さ、rawUtf8Bytes は UTF-8 のバイト数、jsonUtf8Bytes は JSON 文字列化したときのバイト数。
 interface ToolResultBoundaryValueSummary {
   representation: ToolResultRepresentation;
   slot: number;
@@ -79,6 +99,8 @@ interface ToolResultBoundaryValueSummary {
   hmacSha256: string;
 }
 
+// 【補足】`Omit<T, K>` は T から K のプロパティを除いた型を作るユーティリティ型。
+// ここでは「HMAC 計算前の、値そのものを持つ計測結果」を表す。
 type MeasuredToolResultBoundaryValue = Omit<
   ToolResultBoundaryValueSummary,
   'hmacSha256'
@@ -99,6 +121,7 @@ interface ToolResultBoundaryEvent {
   suppressedCount?: number;
 }
 
+// 【補足】観測関数の生成オプション。主にテストで鍵・ロガー・時計・閾値を差し替えるために使う。
 export interface ToolResultBoundaryObserverOptions {
   enabled?: () => boolean;
   hmacKey?: Uint8Array;
@@ -110,6 +133,9 @@ export interface ToolResultBoundaryObserverOptions {
 }
 
 const boundaryLogger = createDebugLogger('TOOL_RESULT_BOUNDARY');
+// 【補足】`satisfies Record<ToolArtifactKind, true>` は、値の型を変えずに「ToolArtifactKind の
+// 全種類をキーとして網羅しているか」をコンパイル時に検査する TypeScript 4.9+ の構文。
+// 種類が追加されたのにここを更新し忘れるとコンパイルエラーになる。
 const artifactKindRecord = {
   file: true,
   link: true,
@@ -126,6 +152,7 @@ const artifactKinds = new Set<ToolArtifactKind>(
   Object.keys(artifactKindRecord) as ToolArtifactKind[],
 );
 
+// 【補足】境界診断が有効か。判定中の例外は無効扱いにする（診断が本処理を壊さないため）。
 export function isToolResultBoundaryDiagnosticsEnabled(): boolean {
   try {
     return isDebugLogFileEnabled() && boundaryLogger.isEnabled();
@@ -134,6 +161,8 @@ export function isToolResultBoundaryDiagnosticsEnabled(): boolean {
   }
 }
 
+// 【補足】退避ファイルの状態: undefined → 'undecided'（未決定）、空配列 → 'none'、
+// 1 件以上 → 'reusable'（再利用可能なファイルあり）。
 export function toolResultArtifactState(
   persistedOutputFiles: readonly string[] | undefined,
 ): ToolResultArtifactState {
@@ -141,6 +170,8 @@ export function toolResultArtifactState(
   return persistedOutputFiles.length === 0 ? 'none' : 'reusable';
 }
 
+// 【補足】退避ファイルとツールのアーティファクト一覧から、ログ用の { state, kinds } を作る。
+// 未知の種類は 'unknown' にまとめ、任意の文字列がログに入らないようにする。
 export function toolResultBoundaryArtifact(
   persistedOutputFiles: readonly string[] | undefined,
   artifacts: ReadonlyArray<{ kind?: unknown }> | undefined,
@@ -167,6 +198,8 @@ export function toolResultBoundaryArtifact(
   }
 }
 
+// 【補足】Part 群からモデル向けテキスト（text / functionResponse の output・error）を取り出し、
+// 観測用の値一覧にする。
 export function toolResultPartDiagnosticValues(
   value: PartListUnion | null | undefined,
 ): ToolResultBoundaryValue[] {
@@ -194,6 +227,15 @@ export function toolResultPartDiagnosticValues(
   return values;
 }
 
+// 【補足】観測関数を生成する（状態をクロージャー内に持つファクトリー）。戻り値の関数は
+// 「ログを出した（または抑制した）なら true」を返す。処理の流れ:
+// 1. 診断が無効なら何もしない。
+// 2. 時間窓（既定 60 秒）が過ぎていれば出力カウンターをリセット。
+// 3. 内容が変化した（mutated）観測は常に記録対象。未変化なら JSON 化サイズが閾値を
+//    超えるものだけ記録対象。
+// 4. 窓内の出力数が上限なら抑制件数を数えるだけにし、次に出すイベントに suppressedCount を載せる。
+// 5. 値ごとにサイズを測り HMAC を計算、識別子も HMAC 化して 1 行の JSON としてデバッグログへ出す。
+// HMAC 鍵は初回の記録時に遅延生成（`??=`: 未設定のときだけ代入する演算子）する。
 export function createToolResultBoundaryObserver(
   options: ToolResultBoundaryObserverOptions = {},
 ): (observation: ToolResultBoundaryObservation) => boolean {
@@ -333,8 +375,12 @@ export function createToolResultBoundaryObserver(
   };
 }
 
+// 【補足】プロセス全体で共有する既定の観測関数（モジュール読み込み時に 1 つだけ作る）。
 const observeBoundary = createToolResultBoundaryObserver();
 
+// 【補足】外部から呼ぶ観測の入口。sessionId / promptId が省略されていれば、
+// AsyncLocalStorage（非同期処理をまたいで値を引き継ぐ Node.js の仕組み。Java の ThreadLocal に近い）
+// に入っている現在のセッション／プロンプトの ID で補う。
 export function observeToolResultBoundary(
   observation: ToolResultBoundaryObservation,
 ): boolean {
@@ -345,6 +391,7 @@ export function observeToolResultBoundary(
   });
 }
 
+// 【補足】各値のサイズを測る。同じ文字列は計測結果をキャッシュして再利用する。
 function measureValues(
   values: readonly ToolResultBoundaryValue[],
 ): MeasuredToolResultBoundaryValue[] {
@@ -374,6 +421,10 @@ function measureValues(
   });
 }
 
+// 【補足】値があれば { [key]: HMAC } を、無ければ空オブジェクトを返す。
+// 呼び出し側でスプレッド（`...`）して、値があるときだけイベントにキーを足すために使う。
+// `K extends keyof ToolResultBoundaryEvent` はジェネリクスの型パラメーター制約（Java の
+// `<K extends ...>` と同様）で、key がイベントのプロパティ名であることを保証する。
 function hmacIdentifier<K extends keyof ToolResultBoundaryEvent>(
   key: K,
   value: string | undefined,
@@ -387,6 +438,8 @@ function hmacIdentifier<K extends keyof ToolResultBoundaryEvent>(
       >);
 }
 
+// 【補足】文字列の HMAC-SHA256 を 16 進で返す。UTF-16LE のバイト列の前に 8 バイトの長さを
+// 付けてからハッシュする（長さ接頭辞で入力の区切りを曖昧にしないため）。
 function hmacString(value: string, hmacKey: Uint8Array): string {
   const byteLength = value.length * 2;
   const prefix = Buffer.alloc(8);
@@ -397,6 +450,12 @@ function hmacString(value: string, hmacKey: Uint8Array): string {
     .digest('hex');
 }
 
+// 【補足】文字列を JSON 文字列リテラルにしたときの UTF-8 バイト数を、実際に JSON.stringify せずに
+// 1 文字ずつ数えて求める（前後の引用符 2 バイトから開始）。
+// - `"` と `\` はエスケープで 2 バイト、制御文字は \n 等で 2 バイトか \uXXXX で 6 バイト。
+// - それ以外は UTF-8 の長さ（1〜3 バイト）、正しいサロゲートペアは 4 バイト、
+//   孤立したサロゲートは \uXXXX で 6 バイト。
+// stopAfterBytes を超えた時点で数えるのを打ち切る（閾値判定を高速にするため）。
 function jsonStringByteLength(
   value: string,
   stopAfterBytes = Number.POSITIVE_INFINITY,
@@ -440,6 +499,7 @@ function jsonStringByteLength(
   return bytes;
 }
 
+// 【補足】JSON 化したバイト数が閾値を超えるか（途中で打ち切って判定する）。
 function jsonStringExceedsByteLength(
   value: string,
   threshold: number,

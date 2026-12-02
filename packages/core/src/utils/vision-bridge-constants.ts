@@ -7,7 +7,7 @@
 // 【補足】このファイルの役割: ビジョンブリッジ（vision bridge。テキスト専用のメインモデルに代わって、画像を
 // 画像対応モデルで説明文に変換する仕組み）で使う上限値の定数。
 // 利用箇所: packages/core/src/services/visionBridge/image-capability.ts、image-part-utils.ts、
-// vision-bridge-service.ts。
+// vision-bridge-service.ts、および packages/core/src/utils/fileUtils.ts（PDF をページ画像化する際の 1 回あたりのページ数上限）。
 
 // 【補足】1 ターンでビジョンブリッジに渡す画像の最大枚数。これを超える分は切り捨てられる。
 export const VISION_BRIDGE_MAX_IMAGES = 4;

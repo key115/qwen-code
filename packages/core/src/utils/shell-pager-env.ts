@@ -10,8 +10,8 @@
 // 呼び出し元: packages/core/src/services/shellExecutionService.ts（子プロセスの env 構築時）、
 // packages/core/src/sandbox/runtime-shell.ts、packages/core/src/tools/monitor.ts。
 
-// 【補足】プラットフォーム別の既定ページャー。Windows では `cat` が無いため undefined
-// （→ PAGER を空文字にしてページャーを無効化）を返す。引数の既定値は実行中の OS。
+// 【補足】プラットフォーム別の既定ページャー。Windows では undefined（→ PAGER を空文字にして
+// ページャーを無効化）を返す（【推測】Windows には標準で `cat` が無いため）。引数の既定値は実行中の OS。
 export function getDefaultShellPager(
   platform: NodeJS.Platform = process.platform,
 ): string | undefined {

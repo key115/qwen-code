@@ -8,7 +8,8 @@
 // - SUPPORTED_IMAGE_MIME_TYPES: 添付・サムネイル経路で「受け付ける」形式（広い集合）
 // - PIPELINE_IMAGE_MIME_TYPES: 実際にモデルの API へ転送してよい形式（狭い集合）
 // 主な利用元: packages/core/src/utils/fileUtils.ts（読み取り時の転送可否ゲート）、
-// packages/vscode-ide-companion/src/utils/imageSupport.ts、packages/core/src/index.ts から再エクスポート。
+// packages/cli/src/ui/hooks/use-llm-stream.ts（isSupportedImageMimeType / 警告文）。packages/core/src/index.ts から再エクスポート。
+// packages/vscode-ide-companion/src/utils/imageSupport.ts は import せず、同じ一覧を手動で揃えて保持している。
 // ディレクトリ名は request-tokenizer だが、トークン推定ロジック自体はここには無い（下記コメント参照）。
 /**
  * Image MIME types accepted for vision input (attachment/thumbnail paths).

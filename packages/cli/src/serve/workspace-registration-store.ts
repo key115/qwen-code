@@ -21,6 +21,24 @@ import {
   resolveMaxRegisteredWorkspaces,
 } from './workspace-inputs.js';
 
+// 【補足】このファイルの役割: serve デーモン（`qwen serve`）に「追加登録された（セカンダリ）ワークスペース」の
+// 一覧を、ディスク上の JSON ファイル（~/.qwen/daemon/workspaces/<プライマリパスの sha256>.json）に永続化する。
+// プライマリワークスペース（デーモン起動時の作業ディレクトリ）ごとに別ファイルとなり、表示名・並び順も保存する。
+// 主な利用箇所: serve/run-qwen-serve.ts（起動時に生成し復元に使う）、serve/routes/workspace-management.ts
+// （ワークスペース追加・削除・改名・並べ替えの HTTP ルート）、serve/server.ts（依存として受け渡し）。
+// 安全性の工夫:
+// 1. 書き込みはプロセス内の直列化（withInProcessLock）＋ファイルロック（proper-lockfile）の二重ロック。
+// 2. 読み込みはシンボリックリンクを辿らない（openNoFollow）＆サイズ上限付きで、改ざん・巨大ファイルに備える。
+// 3. 書き込みは atomicWriteFile（一時ファイル→rename）でパーミッション 0600 に固定する。
+// 4. 読み込んだ JSON は厳格に検証し、不正なら例外にする（黙って修復しない＝fail closed）。
+
+// 【補足】主要な定数:
+// - SCHEMA_VERSION: 保存形式のバージョン。一致しないファイルは読まずにエラーにする。
+// - MAX_SECONDARY_WORKSPACES: 登録上限（プライマリ 1 件を含めた上限 - 1）。
+// - MAX_STORE_BYTES: ストアファイルの最大サイズ（8MiB）。
+// - LOCK_OPTIONS: proper-lockfile の設定。stale=10 秒更新が止まったロックは放棄扱い、update=2 秒ごとに
+//   ロックの mtime を更新、retries はロック取得の再試行（最大 120 回、10〜100ms、ジッター付き）。
+//   realpath:false はロック対象ファイルがまだ存在しなくてもロックできるようにするため。
 const SCHEMA_VERSION = 1;
 const MAX_SECONDARY_WORKSPACES = MAX_CONFIGURED_REGISTERED_WORKSPACES - 1;
 const MAX_STORE_BYTES = 8 * 1024 * 1024;
@@ -38,6 +56,11 @@ const LOCK_OPTIONS: lockfile.LockOptions = {
   },
 };
 
+// 【補足】ストアファイルの中身（＝読み込み結果）の型。
+// - workspaces: セカンダリワークスペースの絶対パス一覧（プライマリは含まない）。
+// - displayNames: 登録 ID（workspaceRegistrationId() のハッシュ）→ 表示名。省略可能。
+// - workspaceOrder: UI 上の並び順（プライマリを含む全ワークスペースの cwd）。省略可能。
+// `schemaVersion: 1` はリテラル型で、値 1 以外を型レベルで禁止する（Java には無い TypeScript の機能）。
 export interface WorkspaceRegistrationSnapshot {
   schemaVersion: 1;
   primaryWorkspace: string;
@@ -46,6 +69,7 @@ export interface WorkspaceRegistrationSnapshot {
   workspaceOrder?: string[];
 }
 
+// 【補足】表示名の入力値が不正なときの例外。HTTP ルート側で 400 系の応答に変換する用途を想定【推測】。
 export class WorkspaceDisplayNameValidationError extends Error {
   constructor(message: string) {
     super(message);
@@ -53,6 +77,8 @@ export class WorkspaceDisplayNameValidationError extends Error {
   }
 }
 
+// 【補足】C0 制御文字（0x00〜0x1F）と DEL（0x7F）が含まれるかを判定する。
+// for...of は文字列をコードポイント単位で走査する（サロゲートペアも 1 文字扱い）。
 function containsDisplayNameControlCharacter(value: string): boolean {
   for (const character of value) {
     const codePoint = character.codePointAt(0)!;
@@ -61,6 +87,10 @@ function containsDisplayNameControlCharacter(value: string): boolean {
   return false;
 }
 
+// 【補足】表示名を検証・正規化する。前後の空白を除去し、空になったら undefined（＝表示名なし）を返す。
+// 文字列以外・長すぎる・制御文字を含む場合は WorkspaceDisplayNameValidationError を投げる。
+// 引数を unknown 型にしているのは、HTTP リクエストの JSON から来た未検証の値を受けるため
+// （unknown は any と違い、型を確かめるまで操作できない安全な型）。
 export function normalizeWorkspaceDisplayName(
   value: unknown,
 ): string | undefined {
@@ -83,6 +113,10 @@ export function normalizeWorkspaceDisplayName(
   return trimmed.length === 0 ? undefined : trimmed;
 }
 
+// 【補足】ストア操作の例外階層。以下のサブクラスで原因を区別できる:
+// - LimitError: 登録上限に達した / TooLargeError: ファイルサイズ超過 /
+// - CommittedError: 書き込みは成功したがロック解放に失敗した（＝変更は反映済み）/
+// - WorkspaceOrderValidationError: 並び順の入力が不正。
 export class WorkspaceRegistrationStoreError extends Error {
   constructor(message: string) {
     super(message);
@@ -98,6 +132,8 @@ export class WorkspaceRegistrationStoreCommittedError extends WorkspaceRegistrat
 
 export class WorkspaceOrderValidationError extends WorkspaceRegistrationStoreError {}
 
+// 【補足】並び順（cwd の配列）を検証する。配列であること・件数上限・各要素が絶対パスであること・
+// 重複がないこと（Windows では大文字小文字を無視）を確認し、問題があれば WorkspaceOrderValidationError を投げる。
 export function normalizeWorkspaceOrder(value: unknown): string[] {
   if (
     !Array.isArray(value) ||
@@ -126,12 +162,14 @@ export function normalizeWorkspaceOrder(value: unknown): string[] {
   });
 }
 
+// 【補足】パス比較用のキーを作る。Windows はファイルシステムが大文字小文字を区別しないため小文字化する。
 function normalizedScopePath(primaryWorkspace: string): string {
   return os.platform() === 'win32'
     ? primaryWorkspace.toLowerCase()
     : primaryWorkspace;
 }
 
+// 【補足】プライマリワークスペースのパスから、ストアファイル名に使う sha256 ハッシュ（16 進）を作る。
 export function workspaceRegistrationScopeHash(
   primaryWorkspace: string,
 ): string {
@@ -140,10 +178,14 @@ export function workspaceRegistrationScopeHash(
     .digest('hex');
 }
 
+// 【補足】セカンダリワークスペースの登録 ID（パスの sha256 先頭 16 桁）。HTTP API で削除・改名対象を
+// 指定するときや displayNames のキーとして使う。こちらは大文字小文字の正規化をしない点に注意。
 export function workspaceRegistrationId(workspace: string): string {
   return createHash('sha256').update(workspace).digest('hex').slice(0, 16);
 }
 
+// 【補足】ストアファイルのパスを返す。qwenHome の既定値は ~/.qwen（getGlobalQwenDirLite）。
+// テストでは qwenHome を一時ディレクトリに差し替える。
 export function getWorkspaceRegistrationStorePath(
   primaryWorkspace: string,
   qwenHome = getGlobalQwenDirLite(),
@@ -166,6 +208,8 @@ function emptySnapshot(
   };
 }
 
+// 【補足】絶対パスかつ NUL 文字を含まず、長さ上限内であることを確認する。ファイルから読んだ値にも
+// API 入力にも共通で使う（label はエラーメッセージ内でどのフィールドかを示す）。
 function validateWorkspacePath(value: unknown, label: string): string {
   if (typeof value !== 'string' || !path.isAbsolute(value)) {
     throw new WorkspaceRegistrationStoreError(
@@ -178,6 +222,7 @@ function validateWorkspacePath(value: unknown, label: string): string {
   return value;
 }
 
+// 【補足】ファイルに保存済みの表示名を検証する。保存時には空文字を保存しないので、空なら破損とみなしエラーにする。
 function validateStoredDisplayName(value: unknown, label: string): string {
   let displayName: string | undefined;
   try {
@@ -193,6 +238,9 @@ function validateStoredDisplayName(value: unknown, label: string): string {
   return displayName;
 }
 
+// 【補足】スナップショットの表示名を設定・削除する。変更があれば true を返す（書き込み要否の判定に使う）。
+// displayName が undefined なら削除し、表示名が 1 件も無くなれば displayNames プロパティごと消す。
+// `??=` は「左辺が null/undefined のときだけ代入する」演算子。
 function setSnapshotDisplayName(
   snapshot: WorkspaceRegistrationSnapshot,
   registrationId: string,
@@ -217,6 +265,11 @@ function setSnapshotDisplayName(
   return true;
 }
 
+// 【補足】ストアファイルの JSON 文字列をパースし、厳格に検証してスナップショットを返す。
+// 検証内容: JSON 形式 / ルートがオブジェクト / schemaVersion 一致 / 保存されたプライマリが現在のデーモンと一致 /
+// workspaces が配列・件数上限内・各要素が妥当なパスでプライマリと重複しない・重複なし /
+// displayNames のキーが既知の登録 ID で値が空でない / workspaceOrder が妥当。
+// どれか 1 つでも不正なら例外を投げ、部分的な読み込みはしない。
 function parseSnapshot(
   raw: string,
   primaryWorkspace: string,
@@ -315,8 +368,16 @@ function parseSnapshot(
   };
 }
 
+// 【補足】同一プロセス内での更新の直列化用。ファイルパスごとに「最後に積まれた処理の Promise」を保持する。
+// ファイルロック（proper-lockfile）はプロセス間の排他だが、同じプロセス内で同時に lock を取ろうとすると
+// 互いに再試行で待ち合うことになるため、先にプロセス内で順番待ちさせている。
 const updateChains = new Map<string, Promise<unknown>>();
 
+// 【補足】Promise チェーンによる簡易ミューテックス。
+// 1. 直前の処理（previous）の完了を待ち、成功・失敗どちらでも work を実行する（then(work, work)）。
+// 2. 例外を握りつぶした settled をチェーンの末尾として登録し、後続が前の失敗に巻き込まれないようにする。
+// 3. 自分が末尾のまま完了したら Map から削除してメモリリークを防ぐ。
+// 呼び出し元には work の結果（失敗なら例外）そのものを返す。
 async function withInProcessLock<T>(
   filePath: string,
   work: () => Promise<T>,
@@ -332,6 +393,8 @@ async function withInProcessLock<T>(
   return next;
 }
 
+// 【補足】取得したファイルロックのハンドル。assertOwned() はロックが奪われて（compromised）いないかを確認し、
+// 奪われていれば例外を投げる。release() はロックを解放する。
 interface AcquiredFileLock {
   assertOwned(): void;
   release(): Promise<void>;
@@ -343,6 +406,10 @@ function compromisedLockError(): WorkspaceRegistrationStoreError {
   );
 }
 
+// 【補足】ストアファイルに対するプロセス間ロックを取得する。親ディレクトリを 0700 で作成してから lock する。
+// onCompromised は、ロックの更新に失敗した・他プロセスに stale と判定されて奪われた等の場合に呼ばれる。
+// 既定ではそこで例外が投げられプロセスが落ちるため、フラグを立てるだけにして、書き込み直前の assertOwned() と
+// release() で検出してエラーにする。
 async function acquireFileLock(filePath: string): Promise<AcquiredFileLock> {
   await fs.mkdir(path.dirname(filePath), { recursive: true, mode: 0o700 });
   let compromised = false;
@@ -367,6 +434,11 @@ async function acquireFileLock(filePath: string): Promise<AcquiredFileLock> {
   };
 }
 
+// 【補足】セカンダリワークスペース登録ストア本体。プライマリワークスペースごとに 1 インスタンス。
+// run-qwen-serve.ts で `new WorkspaceRegistrationStore(boundWorkspace)` として生成される。
+// 読み取りは read()（ロックなし）、変更系（add / removeByIds / setDisplayNameByIds / setWorkspaceOrder）は
+// すべて private な update() を通り、ロック下で「再読み込み→変更→アトミック書き込み」を行う。
+// constructor の `readonly primaryWorkspace` はパラメータプロパティ（引数宣言だけでフィールドも定義される TS 構文）。
 export class WorkspaceRegistrationStore {
   readonly filePath: string;
 
@@ -381,8 +453,13 @@ export class WorkspaceRegistrationStore {
     );
   }
 
-  /** Returns an unlocked point-in-time snapshot; mutations re-read under lock. */
+  /** Returns an unlocked point-in-time snapshot; mutations re-read under lock. （ロックを取らずにその時点のスナップショットを返す。変更操作はロック下で読み直す） */
   async read(): Promise<WorkspaceRegistrationSnapshot> {
+    // 【補足】処理の流れ:
+    // 1. lstat でシンボリックリンクでない通常ファイルかを確認（無ければ空スナップショットを返す）。
+    // 2. openNoFollow でリンクを辿らずに開く（lstat と open の間の差し替え攻撃＝TOCTOU 対策）。
+    // 3. fstat で通常ファイル・サイズ上限を再確認し、上限 + 1 バイトまで読み込んで超過を検出する。
+    // 4. parseSnapshot で検証して返す。
     try {
       const entry = await fs.lstat(this.filePath);
       if (entry.isSymbolicLink() || !entry.isFile()) {
@@ -401,6 +478,10 @@ export class WorkspaceRegistrationStore {
       // Where O_NOFOLLOW does not exist (Windows) the helper compensates
       // with an lstat/open/fstat identity check instead of collapsing to a
       // plain open that follows symlinks (#8227).
+      //
+      // 日本語
+      // O_NOFOLLOW が存在しない環境（Windows）では、シンボリックリンクを辿る通常の open に
+      // 退化させる代わりに、ヘルパーが lstat/open/fstat による同一性チェックで補う（#8227）。
       file = await openNoFollow(this.filePath);
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
@@ -411,6 +492,11 @@ export class WorkspaceRegistrationStore {
         // file the pre-open check saw. Fail closed, but do not claim it
         // "must be a regular file" — the lstat gate above already proved
         // it is one (#8227 follow-up).
+        //
+        // 日本語
+        // inode が 0 になるボリューム: 事前チェックで見たファイルとストアが同一であることを証明できなかった。
+        // 安全側に倒して失敗させるが、「通常ファイルでなければならない」とは主張しない
+        // — 上の lstat チェックで既に通常ファイルであることは確認済みのため（#8227 の追加対応）。
         throw new WorkspaceRegistrationStoreError(
           'Workspace registration store identity could not be verified',
         );
@@ -434,6 +520,9 @@ export class WorkspaceRegistrationStore {
           `Workspace registration store exceeds ${MAX_STORE_BYTES} bytes`,
         );
       }
+      // 【補足】stat.size は読み込み中に変わり得る（他プロセスの書き込み）ため信用しきらず、
+      // バッファが満杯になったら倍々で拡張しつつ EOF（bytesRead === 0）まで読む。
+      // 上限 + 1 バイトまで読めた時点で打ち切り、サイズ超過として扱う。
       let buffer = Buffer.alloc(
         Math.max(1, Math.min(stat.size + 1, MAX_STORE_BYTES + 1)),
       );
@@ -473,6 +562,9 @@ export class WorkspaceRegistrationStore {
     }
   }
 
+  // 【補足】セカンダリワークスペースを追加する。追加したら true、既に登録済みなら false を返す。
+  // maxRegisteredWorkspaces はプライマリを含む上限（設定値）で、セカンダリ上限はそこから 1 を引いた値。
+  // プライマリ自身の登録や上限超過は例外。入力検証はロック取得前に済ませ、重複・上限判定はロック下の最新値で行う。
   async add(
     workspace: string,
     displayName?: string,
@@ -517,10 +609,14 @@ export class WorkspaceRegistrationStore {
     });
   }
 
+  // 【補足】登録 ID 1 件を削除する（removeByIds の単数版）。削除できたら true。
   async removeById(id: string): Promise<boolean> {
     return (await this.removeByIds([id])) > 0;
   }
 
+  // 【補足】指定した登録 ID 群の表示名を設定する（displayName 省略時は表示名を削除）。
+  // 戻り値は「ID が一致したワークスペース数」で、値が変わらなくても一致すればカウントされる。
+  // 実際に変更があったときだけファイルに書き込む（mutate が changed を返す）。
   async setDisplayNameByIds(
     ids: readonly string[],
     displayName?: string,
@@ -550,6 +646,8 @@ export class WorkspaceRegistrationStore {
     return matched;
   }
 
+  // 【補足】指定した登録 ID 群を削除し、削除件数を返す。対応する表示名も一緒に消す。
+  // splice で配列を中身ごと置き換えているのは、snapshot.workspaces の参照を保ったまま要素を入れ替えるため。
   async removeByIds(ids: readonly string[]): Promise<number> {
     const requested = new Set(ids);
     if (requested.size === 0) return 0;
@@ -573,6 +671,7 @@ export class WorkspaceRegistrationStore {
     return removed;
   }
 
+  // 【補足】UI の並び順を保存する。JSON 文字列比較で前回と同じなら書き込まない。
   async setWorkspaceOrder(cwds: readonly string[]): Promise<void> {
     const order = normalizeWorkspaceOrder(cwds);
     await this.update((snapshot) => {
@@ -583,6 +682,13 @@ export class WorkspaceRegistrationStore {
     });
   }
 
+  // 【補足】すべての変更操作の共通処理（読み込み→変更→書き込みのトランザクション）。
+  // 1. atomicWriteFile を動的 import（core 全体の読み込みを必要な時まで遅らせ、起動を軽くするため【推測】）。
+  // 2. プロセス内ロック → ファイルロックの順に取得。
+  // 3. ロック下で最新のスナップショットを読み直し、mutate を適用。変更があればサイズを確認して
+  //    書き込み直前にロック所有を再確認し、0600・シンボリックリンク非追従でアトミックに書き込む。
+  // 4. 成否にかかわらずロックを解放。書き込み済みなのに解放失敗なら CommittedError（＝変更は反映済み）。
+  // 5. 本処理のエラーを優先して投げ、解放エラーは cause に添付する。本処理が成功なら解放エラーを投げる。
   private async update(
     mutate: (snapshot: WorkspaceRegistrationSnapshot) => boolean,
   ): Promise<boolean> {

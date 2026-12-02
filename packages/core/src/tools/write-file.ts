@@ -1058,7 +1058,7 @@ The user has the ability to modify \`content\`. If modified, this will be stated
     if (!path.isAbsolute(filePath)) {
       return `File path must be absolute: ${filePath}`;
     }
-    // 【補足】プロジェクトメモリのインデックスファイルへの直接書き込みなど、許可されない書き込みを拒否する。
+    // 【補足】プロジェクトメモリのインデックスファイル（MEMORY.md）への直接書き込みを拒否する（packages/core/src/memory/project-write.ts）。
     const indexError = projectMemoryIndexWriteError(
       getAutoMemoryRoot(
         this.config.getProjectRoot(),

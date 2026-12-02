@@ -135,7 +135,8 @@ export class SubscriptionWebSearchBackend implements WebSearchBackend {
             };
             let response = await send(token);
             // 【補足】401 は「このトークンが拒否された」ことを意味するので、本文を破棄してから
-            // getAccessToken(signal, rejectedToken) で強制更新したトークンを使い 1 回だけ再送する。
+            // getAccessToken(signal, rejectedToken) で新しいトークンを得て 1 回だけ再送する（保存済み
+            // トークンが拒否されたものと同じなら更新し、別プロセスが更新済みならそれをそのまま使う）。
             if (response.status === 401) {
               await response.body?.cancel();
               response = await send(

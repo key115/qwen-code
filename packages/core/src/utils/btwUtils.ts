@@ -13,7 +13,8 @@ import { createDebugLogger } from './debugLogger.js';
 // メインエージェントの作業を止めずに、同じ会話コンテキストを共有した軽量なフォーク（forked agent）へ
 // ツールなしで 1 回だけ質問に答えさせる。ここではそのプロンプト生成と、フォークへ渡す
 // キャッシュ安全パラメータ（CacheSafeParams）の組み立てを行う。
-// 主な呼び出し元: packages/core/src/agents/btw-session.ts、packages/cli/src/ui/commands/advisor-command.ts。
+// 主な呼び出し元: packages/core/src/agents/btw-session.ts、packages/cli/src/ui/commands/advisor-command.ts、
+// packages/cli/src/ui/commands/btwCommand.ts（BTW_MAX_INPUT_LENGTH による入力長チェック）。
 
 const logger = createDebugLogger('btw');
 
@@ -22,7 +23,7 @@ export const BTW_MAX_INPUT_LENGTH = 4096;
 
 // 【補足】ユーザーの質問の前に <system-reminder> を付けて、モデルに「別インスタンスとしてツールなしで
 // 1 回だけ即答すること」を指示するプロンプト文字列を作る。これがなければ、フォークがメインの作業の
-// 続きであるかのように振る舞ったり、ツールを使おうとして空振りしたりする。
+// 続きであるかのように振る舞ったり、ツールを使おうとして空振りしたりする【推測】。
 export function buildBtwPrompt(question: string): string {
   return `<system-reminder>This is a side question from the user. You must answer this question directly in a single response.
 

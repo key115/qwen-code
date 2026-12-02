@@ -4,6 +4,22 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: ホスト型（hosted）ハーネスセッションで、所有者（デーモン/プロセス）が
+// 落ちたり中断されたりして「駐車（park）」されたままのターンを、ジャーナル（コミット済みイベント列と
+// チェックポイント）とワークスペースランタイムの Runtime Broker から得られる証拠だけで回復・決着させる。
+// 主な公開関数と呼び出し元:
+// - recoverHostedRuntimeTurn: 引き継ぎ（takeover）時に駐車中ターンを回復可能か判定し報告を作る
+//   （hosted-harness-session/takeover-routes.ts, session-open.ts から）。
+// - settleParkedTurnCancelled / stopParkedRuntimeExecutions: 取り消されたターンのランタイム実行を止めて
+//   cancelled 結果をジャーナルに書く（takeover-routes.ts / wake-recovery.ts 等）。
+// - settleInterruptedTurnRuntime: 中断ターンのランタイム側の後始末（wake-scheduler.ts / wake-recovery.ts）。
+// - answerCommittedTurnCalls / answerResumedTurnCalls: 未回答の functionCall に functionResponse を補う
+//   （hosted-harness-session/turn-cancellation.ts など）。
+// - isDurableBlockedVerdict: blocked 判定が永続的か（./hosted-recovery-status.ts からも利用）。
+// 基本方針は「ジャーナルに永続化された事実だけを根拠にし、証明できないことは unknown/拒否として安全側に倒す」。
+// LLM プロバイダーは assistant の functionCall に対応する functionResponse が無い履歴を不正として拒否する
+// ため、未回答の呼び出しを必ず埋めることが重要な目的の 1 つになっている。
+
 import { randomUUID } from 'node:crypto';
 import { recordManagedToolMeasurements } from '@qwen-code/qwen-code-core/managed-runtime/managed-tool-measurements.js';
 import { parseManagedConfigInstallRecord } from '@qwen-code/qwen-code-core/managed-runtime/managed-config-install.js';
@@ -133,13 +149,13 @@ import {
   type HostedWorkspaceBrokerOptions,
 } from './hosted-workspace-broker.js';
 
-/** The parked turn is not one this recovery can drive; the caller 409s. */
+/** The parked turn is not one this recovery can drive; the caller 409s. （駐車中のターンがこの回復処理では駆動できない。呼び出し側は 409 を返す） */
 export class RecoveryDeclined extends Error {}
 
-/** A temporary pool wait, distinct from a deterministic takeover decline. */
+/** A temporary pool wait, distinct from a deterministic takeover decline. （一時的なプール待ち。決定的な引き継ぎ拒否とは区別される） */
 export class HostedRecoveryQuiescingError extends Error {}
 
-/** The A6 evidence block whose pre-aborted cancel is still a terminal escape. */
+/** The A6 evidence block whose pre-aborted cancel is still a terminal escape. （A6 の証拠ブロック。事前中断済みの cancel は依然として終端への脱出路となる） */
 export class HostedChildLedgerRecoveryRequiredError extends HostedToolRecoveryRequiredError {}
 
 /** The states a recovery report may advertise: exactly the vocabulary the
@@ -147,7 +163,13 @@ export class HostedChildLedgerRecoveryRequiredError extends HostedToolRecoveryRe
  * RUNTIME_EXECUTION_STATES). The broker's wider union folds into it at the
  * report boundary — a still-reconcilable `unknown` becomes outcome
  * `unknown` with no status, so the compiler rejects any new broker state
- * that nobody folded deliberately. */
+ * that nobody folded deliberately.
+ *
+ * 日本語
+ * 回復レポートが公開してよい状態。ホスト側クライアントのバリデーターが受け付ける語彙
+ * （HostedHarnessClient の RUNTIME_EXECUTION_STATES）とちょうど一致する。Broker のより広いユニオン型は
+ * レポートの境界でここに畳み込まれる。まだ照合可能な `unknown` は status 無しの outcome `unknown` になる。
+ * そのため、誰も意図的に畳み込んでいない Broker の新状態はコンパイラーが拒否する。 */
 export type HostedRuntimeRecoveryExecutionState =
   | 'prepared'
   | 'executing'
@@ -155,6 +177,8 @@ export type HostedRuntimeRecoveryExecutionState =
   | 'settled'
   | 'abandoned';
 
+// 【補足】回復レポートの 1 実行分。functionCallId はモデルが出した呼び出し ID、executionCallId は
+// ランタイム上の実行 ID。outcome が 'known' のときだけ status（実行状態）が付く。
 export interface HostedRuntimeRecoveryExecution {
   functionCallId: string;
   toolName: string;
@@ -164,6 +188,8 @@ export interface HostedRuntimeRecoveryExecution {
   status?: { state: HostedRuntimeRecoveryExecutionState };
 }
 
+// 【補足】回復レポート。phase はチェックポイントの待ち段階（ランタイム待ち/子エージェント待ち/
+// コマンド待ち/結果揃い済み）。
 export interface HostedRuntimeRecoveryReport {
   phase: 'await_runtime' | 'await_agent' | 'await_command' | 'results_ready';
   checkpointId: string;
@@ -177,12 +203,21 @@ export type HostedRecoveryTurn = {
   /** Whether the coordinator can still drive this report: every execution
    * reads known, and a drive report reached results_ready. The takeover
    * arms the undriven marker only in that case, since the coordinator fails
-   * an undrivable one without ever calling continue/cancel. */
+   * an undrivable one without ever calling continue/cancel.
+   *
+   * 日本語
+   * コーディネーターがまだこのレポートを駆動できるか。すべての実行が known であり、駆動用レポートが
+   * results_ready に達していること。引き継ぎ側はこの場合にだけ「未駆動マーカー」を設定する。駆動できない
+   * レポートは、コーディネーターが continue/cancel を一度も呼ばずに失敗させるため。 */
   drivable: boolean;
 } &
   // Whether the recovery acquired the Runtime Session, which a later
   // continue/cancel must release; an acquired lease carries the Broker
   // identity its handback needs.
+  // 回復処理がランタイムセッションを取得したかどうか。取得した場合は後の continue/cancel が解放する
+  // 必要があり、取得済みリースはその返却に必要な Broker 識別（runtimeSessionId）を持つ。
+  // 【補足】`&` は交差型（intersection type）、`|` はユニオン型。acquiredRuntime の真偽で
+  // runtimeSessionId の有無が決まる「判別可能なユニオン（discriminated union）」になっている。
   (| { acquiredRuntime: false }
     | { acquiredRuntime: true; runtimeSessionId: string }
   );
@@ -192,26 +227,37 @@ export type HostedRecoveryTurn = {
  * deterministic function of the durable journal: retrying the load will
  * never change it, so the caller answers a typed terminal refusal instead
  * of the retriable `hosted_turn_recovery_required`.
+ *
+ * 日本語
+ * 引き継ぎ読み込みが駐車中ターンを継続できない理由。どの理由も永続ジャーナルから決定的に導かれ、
+ * 読み込みを再試行しても変わらない。そのため呼び出し側は、再試行可能な `hosted_turn_recovery_required`
+ * ではなく、型付きの終端拒否を返す。
+ * 【補足】呼び出し元の HTTP 応答型として hosted-harness-session/session-http.ts でも参照される。
  */
 export type HostedRecoveryDeclineReason =
-  /** The parked Turn waits on an approval that died with the owner. */
+  /** The parked Turn waits on an approval that died with the owner. （駐車中ターンが、所有者とともに失われた承認を待っている） */
   | 'await_action'
-  /** Parked at a model start phase (first model round or a no-tool Turn). */
+  /** Parked at a model start phase (first model round or a no-tool Turn). （モデル開始フェーズ＝最初のモデル呼び出しかツール無しターンで駐車している） */
   | 'model_start'
-  /** A Shell execution was in flight; its drives cannot be rebuilt. */
+  /** A Shell execution was in flight; its drives cannot be rebuilt. （Shell 実行が進行中で、その駆動を再構築できない） */
   | 'shell_in_flight'
-  /** A batch was prepared but its arguments never became durable. */
+  /** A batch was prepared but its arguments never became durable. （バッチは準備されたが、その引数が永続化されなかった） */
   | 'batch_not_durable'
-  /** Settled in the journal, terminal record unprojected (Step 3 row). */
+  /** Settled in the journal, terminal record unprojected (Step 3 row). （ジャーナル上は決着済みだが、終端レコードがまだ投影されていない＝Step 3 の行） */
   | 'turn_settled'
-  /** The checkpoint's durable bytes fail the parse/identity verdict. */
+  /** The checkpoint's durable bytes fail the parse/identity verdict. （チェックポイントの永続バイト列が解析/識別の検証に失敗した） */
   | 'checkpoint_blocked'
-  /** The recovered state still does not authorize this Turn. */
+  /** The recovered state still does not authorize this Turn. （決着処理後の状態でもこのターンの実行が許可されない） */
   | 'unresolved_after_settle'
   /** #17260: the Turn's saved public-child recovery profile belongs to a
    * topology this Harness cannot open at all (a shell-era child profile
    * after the move off the shell topology). No retry re-opens it, so the
-   * coordinator abandons the recovery on the first drive. */
+   * coordinator abandons the recovery on the first drive.
+   *
+   * 日本語
+   * #17260: ターンに保存された公開子エージェントの回復プロファイルが、このハーネスでは一切開けない
+   * トポロジーに属している（shell トポロジーから移行した後の、shell 時代の子プロファイルなど）。
+   * どの再試行でも再オープンできないため、コーディネーターは最初の駆動で回復を放棄する。 */
   | 'public_child_recovery_unsupported';
 
 export type HostedRuntimeRecoveryOutcome =
@@ -220,9 +266,15 @@ export type HostedRuntimeRecoveryOutcome =
   /** No Runtime work a takeover owes this payload: a wait someone else
    * owns (a user approval, a model round), or a cancellation-only load
    * whose Turn needs no Runtime bookkeeping. The route answers the plain
-   * attach — exactly the pre-G3 behavior for these shapes. */
+   * attach — exactly the pre-G3 behavior for these shapes.
+   *
+   * 日本語
+   * 引き継ぎがこのペイロードに対して負うランタイム作業が無い。別の誰かが所有する待ち（ユーザー承認や
+   * モデル呼び出し）か、ランタイムの帳簿付けが不要な取り消し専用の読み込み。ルートは通常の attach を
+   * 返す（これらの形に対しては G3 以前とまったく同じ振る舞い）。 */
   | { readonly kind: 'inapplicable' };
 
+// 【補足】以下 3 つは HostedRuntimeRecoveryOutcome（kind で判別するユニオン型）を作る小さなファクトリー。
 function declined(
   reason: HostedRecoveryDeclineReason,
 ): HostedRuntimeRecoveryOutcome {
@@ -245,7 +297,18 @@ function inapplicable(): HostedRuntimeRecoveryOutcome {
  * read of the staged bytes was caught as `ManagedSessionRecordError` — the
  * authority records that error's message, so the message field is the
  * discriminator. Anything not in the durable set is not proven durable and
- * must NOT end a Turn: the caller throws and keeps its retriable refusal. */
+ * must NOT end a Turn: the caller throws and keeps its retriable refusal.
+ *
+ * 日本語
+ * `blocked` の実行許可は、永続的な解析/識別の判定と、消える（一時的な）ストア呼び出し失敗に分かれる。
+ * `missing_checkpoint` は常に永続的（チェックポイント無しの継続、またはチェックポイント未コミット）。
+ * `missing_state` は分岐する: ステージ済みバイト列が本当に無い場合（authority が理由だけを返す）は永続的、
+ * ステージ済みバイト列の読み込みが 429/500/503/タイムアウトで `ManagedSessionRecordError` として捕捉された
+ * 場合は一時的。authority はそのエラーメッセージを記録するので、message フィールドが判別子になる。
+ * 永続集合に入らないものは永続と証明されておらず、ターンを終わらせてはならない。呼び出し側は throw して
+ * 再試行可能な拒否のままにする。
+ * 【補足】Extract<U, X> はユニオン型 U から X に代入可能なメンバーだけを取り出す型（ここでは blocked のみ）。
+ * hosted-recovery-status.ts の inspectHostedRecovery でも operator_required 判定に使われる。 */
 export function isDurableBlockedVerdict(
   authorization: Extract<HarnessRunAuthorization, { status: 'blocked' }>,
 ): boolean {
@@ -259,6 +322,8 @@ export function isDurableBlockedVerdict(
   );
 }
 
+// 【補足】isDurableBlockedVerdict の対になる判定: message 付きの missing_state＝ストア読み込みの
+// 一時失敗（再試行すれば解消しうる）。
 function isTransientStoreBlock(
   authorization: Extract<HarnessRunAuthorization, { status: 'blocked' }>,
 ): boolean {
@@ -271,7 +336,12 @@ function isTransientStoreBlock(
 /** Broker answers that prove nothing about whether the command committed:
  * the takeover reports the execution as unknown and re-checks it on its next
  * pass. A transport or protocol fault is not one of these, so it still fails
- * the load retriably instead of being read as an unknown outcome. */
+ * the load retriably instead of being read as an unknown outcome.
+ *
+ * 日本語
+ * コマンドがコミットされたかどうかについて何も証明しない Broker の応答。引き継ぎはその実行を unknown と
+ * 報告し、次のパスで再確認する。通信やプロトコルの障害はこれに含まれないので、unknown の結果として
+ * 読まれるのではなく、読み込みを再試行可能な形で失敗させる。 */
 function isUnprovableExecutionAnswer(cause: unknown): boolean {
   if (!(cause instanceof HostedWorkspaceBrokerRejection)) return false;
   if (cause.status === 404 && cause.code === 'runtime_execution_not_found')
@@ -293,7 +363,13 @@ function isUnprovableExecutionAnswer(cause: unknown): boolean {
  * are not proven stopped (#17542): it provisions no replacement under the
  * original identity, yet the generation's executions remain readable from the
  * durable ledger. A passive load may still settle a park whose every execution
- * is terminally abandoned; anything else keeps this refusal. */
+ * is terminally abandoned; anything else keeps this refusal.
+ *
+ * 日本語
+ * 書き込み側の停止が証明されていない、終端的に失われた世代（generation）の引き取りを Broker が拒否した
+ * もの（#17542）。元の識別のもとで代替ランタイムは用意されないが、その世代の実行は永続台帳から引き続き
+ * 読める。受動的な読み込みは、全実行が終端的に abandoned である駐車なら決着させてよい。それ以外は
+ * この拒否を維持する。 */
 function isRuntimeLostRefusal(cause: unknown): boolean {
   return (
     cause instanceof HostedWorkspaceBrokerRejection &&
@@ -302,6 +378,14 @@ function isRuntimeLostRefusal(cause: unknown): boolean {
   );
 }
 
+// 【補足】駐車中ターンのランタイム実行（outcomeSource === 'runtime'）が属する「元の」ランタイム
+// セッションを特定し、それを指す HostedWorkspaceBroker を作る。
+// - tool.intent イベントから executionCallId → 引数参照（argsRef）の対応表を作る。
+// - run_shell_command の managed-tool-args なら、定義にフック/MCP が無いことを確認し、promptId から
+//   導出したランタイムセッション ID を使う。
+// - それ以外は managed-tool-input に記録されたルート（harnessSessionId / runtimeSessionId）を読む。
+// - 所有者がちょうど 1 つに定まらなければ RecoveryDeclined（回復不能）。
+// 呼び出し元: stopParkedRuntimeExecutions、recoverHostedRuntimeTurn など。
 export async function originalRuntimeBroker(
   session: ManagedSession,
   promptId: string,
@@ -366,6 +450,9 @@ export async function originalRuntimeBroker(
   );
 }
 
+// 【補足】ランタイムが返したツール結果（ManagedToolResultPayload）を、モデル履歴に入れる
+// functionResponse の Part 配列（ちょうど 1 要素）に変換する。text / inlineData / fileData 以外の
+// パーツは拒否し、response に executionStatus と runtimeError を付け足す。
 function toolResultParts(
   item: HarnessToolItem,
   result: ManagedToolResultPayload,
@@ -402,12 +489,20 @@ function toolResultParts(
   return converted;
 }
 
+// 【補足】ツール結果を managed-tool-outcome リソースとして永続化するための JSON バイト列。
 function outcomeBytes(item: HarnessToolItem, parts: Part[]): Buffer {
   return Buffer.from(
     JSON.stringify({ executionCallId: item.executionCallId, ...parts[0] }),
   );
 }
 
+// 【補足】取り消された Shell 実行について、ランタイム側の受領記録（receipt）を回復する。
+// 1. tool.intent の argsRef が managed-tool-args でなければ対象外（undefined）。
+// 2. チェックポイントがこのターンを指し、該当バインディングが dispatch 状態であることを確認。
+// 3. 既存の tool.receipt があればその保存済み世代（bindingGeneration）を使い、無ければ Broker から
+//    決着済み Shell 結果を読み、「cancelled かつ配信ブロック、かつ出力キャプチャがある/producer_lost」
+//    の場合だけ候補として採用する。
+// 4. ManagedShellResultSession.acceptRecoveredCancelled で受領を永続化し、その outcomeRef を返す。
 async function recoveredShellCancellationReceipt(input: {
   session: ManagedSession;
   promptId: string;
@@ -521,6 +616,16 @@ async function recoveredShellCancellationReceipt(input: {
  * `not-runnable` could not even verify the park (the authorization read
  * came back blocked), so nothing was journaled and the caller must treat
  * the settle as a retry-inviting failure, never as a completed one.
+ *
+ * 日本語
+ * 取り消されたターンの、駐車中のランタイム実行すべてを cancelled の結果で決着させる。これにより
+ * チェックポイントが `await_runtime` を抜け、続く終端レコードがセッションをモデル開始フェーズへ進められる。
+ *
+ * レポートは、呼び出し側が混同してはならない 3 つの出口を区別する:
+ * `settled` は駐車中の実行をジャーナルに記録した。`noop` は正当な冪等リトライで、チェックポイントが
+ * もうこのターンを指していないか、駐車中のものが残っていない（いずれにせよ決着作業は既に完了済み）。
+ * `not-runnable` は駐車の確認すらできなかった（実行許可の読み込みが blocked だった）ので何も記録して
+ * おらず、呼び出し側はこれを完了ではなく再試行を促す失敗として扱わねばならない。
  */
 export async function settleParkedTurnCancelled(input: {
   session: ManagedSession;
@@ -529,7 +634,11 @@ export async function settleParkedTurnCancelled(input: {
   promptId: string;
   /** Executions the stop step accepted on the Broker's terminal fence alone
    * — no stop was ever observed for them, so they journal an honest
-   * unobservable outcome instead of a cancellation nobody witnessed. */
+   * unobservable outcome instead of a cancellation nobody witnessed.
+   *
+   * 日本語
+   * 停止ステップが Broker の終端フェンス（fence）だけを根拠に受け入れた実行。これらは停止が一度も
+   * 観測されていないため、誰も目撃していない取り消しではなく、正直な「観測不能」の結果を記録する。 */
   unobserved?: ReadonlySet<string>;
   broker?: HostedWorkspaceBroker;
   shell?: HostedShellTurnOptions;
@@ -550,6 +659,13 @@ export async function settleParkedTurnCancelled(input: {
   // so recomputing from this attempt's Broker reads would flip an honestly
   // unobserved outcome into a witnessed cancellation that contradicts the
   // journal the checkpoint points at.
+  //
+  // 日本語
+  // 書き込み後・解決前にクラッシュする隙間があっても、cancel の再試行で tool_result を二重に記録しては
+  // ならない。そのため既に永続化されたものを集める。永続化済みパーツは、補償的な再試行が公開する結果も
+  // 固定する。試行の合間に回収されたレコードは新しい停止からは「既に停止済み」と読めるので、今回の試行の
+  // Broker 読み取りから再計算すると、正直な「観測不能」の結果が目撃済みの取り消しへ反転し、
+  // チェックポイントが指すジャーナルと矛盾してしまう。
   const journaled = new Map<string, Part[]>();
   for (const entry of await input.session.sink.project()) {
     if (entry.daemonPromptId !== input.promptId || entry.type !== 'tool_result')
@@ -608,6 +724,8 @@ export async function settleParkedTurnCancelled(input: {
     input.broker?.releaseToolMeasurements(item.executionCallId);
     // The assistant's functionCall must meet its functionResponse in the next
     // turn's history, or providers reject the request as malformed.
+    // assistant の functionCall は次のターンの履歴で対応する functionResponse と揃っていなければならない。
+    // さもないとプロバイダーがリクエストを不正として拒否する。
     if (!journaled.has(item.functionCallId)) {
       await writeRecoveryRecord(input.session, {
         uuid: randomUUID(),
@@ -621,6 +739,7 @@ export async function settleParkedTurnCancelled(input: {
         message: { role: 'user', parts },
       });
     }
+    // 【補足】ランタイム待ちのチェックポイント項目を、この結果参照で解決する（記録→解決の順）。
     await harness.resolveAwaitRuntime(item.executionCallId, outcomeRef);
   }
   return 'settled';
@@ -637,6 +756,15 @@ export async function settleParkedTurnCancelled(input: {
  * could ever observe more. A still-reconcilable unknown may cancel its original
  * execution; only a post-cancel settled observation witnesses its stop, and a
  * persistent unknown still fails closed.
+ *
+ * 日本語
+ * 回復した取り消しの、駐車中実行に対するベストエフォートの停止。取り消しは実行が終端状態に達して
+ * 初めて永続的な証拠になる。cancel を発行しただけでは証明にならない（Broker は何も止めていなくても
+ * cancel を受け付ける）ため。Broker が一度も知らなかった実行（確定的な not-found）は既に停止済み。
+ * 終端的に abandoned のレコードは停止の証明無しで受け入れる。Broker が喪失の証拠に基づいて恒久的に
+ * フェンスしたので、cancel も終端ポーリングもそれ以上を観測できないため。まだ照合可能な unknown は元の
+ * 実行を cancel してよいが、その停止を目撃するのは cancel 後の settled 観測だけで、unknown が続けば
+ * 閉じる側（fail closed）に失敗する。
  */
 export async function stopParkedRuntimeExecutions(input: {
   session: ManagedSession;
@@ -645,13 +773,22 @@ export async function stopParkedRuntimeExecutions(input: {
   /** Caller-owned accumulator the counted ids land in as they are counted,
    * so an attempt that throws mid-stop still carries them — a retried stop
    * reads a reclaimed record as already-stopped, and without the carry the
-   * retry would certify the stop nobody observed. */
+   * retry would certify the stop nobody observed.
+   *
+   * 日本語
+   * 呼び出し側が所有する蓄積先。数えた ID は数えた時点でここに入るので、停止の途中で throw した試行でも
+   * それらを持ち越せる。再試行された停止は回収済みレコードを「既に停止済み」と読むため、持ち越しが無いと
+   * 再試行が誰も観測していない停止を認定してしまう。 */
   carryUnobservedInto?: Set<string>;
 }): Promise<{
   broker: HostedWorkspaceBroker;
   /** Executions accepted as complete only because the Broker fenced the
    * record terminally: no stop was observed for these, so the caller must
-   * not journal them as cancelled. */
+   * not journal them as cancelled.
+   *
+   * 日本語
+   * Broker がレコードを終端的にフェンスしたという理由だけで完了扱いにした実行。停止は観測されて
+   * いないので、呼び出し側はこれらを cancelled として記録してはならない。 */
   unobserved: Set<string>;
 }> {
   const authorization = await input.session.authority.harnessRunAuthorization();
@@ -674,6 +811,13 @@ export async function stopParkedRuntimeExecutions(input: {
   // record that vanishes after the cancel was issued is one the Broker
   // provably knew one read earlier, so it joins the fenced executions in
   // the unobserved set instead of being certified as a witnessed stop.
+  //
+  // 日本語
+  // cancel 前のスキップにおける終端判定: Broker が一度も知らなかった実行（確定的な not-found）は既に停止済みで、
+  // settled の結果は永続的。恒久的にフェンスされたレコードも待ちを終わらせるが、その停止は観測されて
+  // いないので認定せず別途報告する。cancel 後のポーリングは `settled` の半分だけを共有する。cancel 発行後に
+  // 消えたレコードは、Broker が 1 回前の読み取りで確実に知っていたものなので、目撃済みの停止として
+  // 認定せず、フェンスされた実行と同じく unobserved 集合に入れる。
   const stopComplete = (state: { state: string } | undefined): boolean =>
     state === undefined || state.state === 'settled';
   const unobserved = input.carryUnobservedInto ?? new Set<string>();
@@ -683,6 +827,8 @@ export async function stopParkedRuntimeExecutions(input: {
     // A faulting read observed nothing, so the id rides the carry across
     // the throw — the retry would otherwise read the reclaimed record as
     // already-stopped and certify the stop nobody observed.
+    // 読み取りが失敗した場合は何も観測していないので、ID は throw をまたいで持ち越される。そうしないと
+    // 再試行が回収済みレコードを「既に停止済み」と読み、誰も観測していない停止を認定してしまう。
     let before: { state: string } | undefined;
     try {
       before = await broker.status(item.executionCallId);
@@ -698,9 +844,13 @@ export async function stopParkedRuntimeExecutions(input: {
     if (stopComplete(before)) {
       // A positive witness drops an id a transient fault counted on an
       // earlier attempt; a not-found read is no witness (see above).
+      // 肯定的な目撃（settled）は、以前の試行で一時的な障害により数えられた ID を取り除く。
+      // not-found の読み取りは目撃ではない（上記参照）。
       if (before?.state === 'settled') unobserved.delete(item.executionCallId);
       continue;
     }
+    // 【補足】cancel を発行し（失敗は無視）、最大 30 秒間 250ms 間隔で status をポーリングして終端状態を待つ。
+    // settled なら目撃済み停止、not-found/abandoned なら unobserved、unknown や期限切れはエラー。
     await broker.cancel(item.executionCallId).catch(() => undefined);
     const deadline = Date.now() + 30_000;
     for (;;) {
@@ -735,15 +885,20 @@ export async function stopParkedRuntimeExecutions(input: {
   return { broker, unobserved };
 }
 
-/** The Runtime-facing verdict for an interrupted Turn. */
+/** The Runtime-facing verdict for an interrupted Turn. （中断されたターンに対するランタイム側の判定） */
 export type HostedInterruptedTurnRuntime =
-  /** Nothing left to stop or settle; the caller's terminal record may land. */
+  /** Nothing left to stop or settle; the caller's terminal record may land. （止めるもの・決着させるものは残っていない。呼び出し側の終端レコードを書いてよい） */
   | { readonly kind: 'ready'; readonly broker?: HostedWorkspaceBroker }
   /**
    * A durable approval owns the wait. It outlives its owner only as long
    * as its own resolve route stays usable, so the caller must neither
    * settle the Turn over it nor block the Session — the parked approval
    * decides it.
+   *
+   * 日本語
+   * 永続的な承認がこの待ちを所有している。承認は自身の解決ルートが使える限りにおいてのみ所有者より
+   * 長生きするので、呼び出し側はターンをその上から決着させても、セッションをブロックしてもならない。
+   * 駐車中の承認がそれを決める。
    */
   | { readonly kind: 'held' };
 
@@ -757,6 +912,16 @@ export type HostedInterruptedTurnRuntime =
  * committed nothing is answered as never run (`uncommitted: 'all'`), only
  * when it is a team or agent call no Runtime settlement answers
  * (`'hosted'`), or left as it was (`'none'`).
+ *
+ * 日本語
+ * 死んだターンがまだ負っているすべての functionCall に、取り消しの functionResponse で回答する。その
+ * assistant メッセージは永続化済みであり、宙ぶらりんの呼び出しを含む再開スレッドはプロバイダーが拒否する
+ * 不正なリクエストになるため。再試行安全: 回答済み集合は試行ごとにジャーナルから導き直す（上の駐車中
+ * ランタイム版とまったく同じ）。何かをコミットした呼び出しは、コミットした内容で回答する。何もコミット
+ * していない呼び出しは、「一度も実行されなかった」として回答するか（`uncommitted: 'all'`）、ランタイムの
+ * 決着が回答しないチーム/エージェント呼び出しの場合だけそうするか（`'hosted'`）、そのまま残す（`'none'`）。
+ * 【補足】戻り値は今回新たに回答した呼び出しの数。answerCommittedTurnCalls / answerResumedTurnCalls /
+ * settleInterruptedTurnRuntime などから uncommitted を変えて呼ばれる。
  */
 async function answerAbandonedTurnCalls(input: {
   session: ManagedSession;
@@ -770,14 +935,23 @@ async function answerAbandonedTurnCalls(input: {
   messages?: HostedSessionMessageSession;
   /** Calls whose Runtime stop was never observed answer with the honest
    * unobservable outcome the parked-Runtime settle journals for them —
-   * never a cancellation nobody witnessed. */
+   * never a cancellation nobody witnessed.
+   *
+   * 日本語
+   * ランタイムの停止が観測されなかった呼び出しは、駐車中ランタイムの決着処理が記録するのと同じ正直な
+   * 「観測不能」の結果で回答する。誰も目撃していない取り消しとしては決して回答しない。 */
   unobserved?: ReadonlySet<string>;
   commands?: HostedSessionCommandSession;
   skills?: HostedSkillCatalog;
   hooks?: HostedHookSession;
   /** A journal projection the caller already holds: one snapshot serves
    * the caller's classification and this answering pass instead of two
-   * full walks of the committed events (the settle's projection walk). */
+   * full walks of the committed events (the settle's projection walk).
+   *
+   * 日本語
+   * 呼び出し側が既に持っているジャーナルの投影。1 つのスナップショットで呼び出し側の分類とこの回答パスの
+   * 両方をまかない、コミット済みイベントを 2 回全走査する（決着処理の投影走査）のを避ける。
+   * 【補足】Awaited<ReturnType<...>> は「project() の戻り値 Promise を解決した後の型」を表す型演算。 */
   projected?: Awaited<ReturnType<ManagedSession['sink']['project']>>;
 }): Promise<number> {
   const uncommitted = input.uncommitted ?? 'all';
@@ -786,11 +960,15 @@ async function answerAbandonedTurnCalls(input: {
   ).filter((entry) => entry.daemonPromptId === input.promptId);
   // One authority for the exactly-once predicate: the same helper every
   // replayed fold rides, fed the projection already in hand.
+  // exactly-once（ちょうど 1 回）判定の権威は 1 つだけ: 再生されるすべての畳み込みが使うのと同じヘルパーに、
+  // 既に手元にある投影を渡す。
   const answered = await journaledToolResultIds(
     input.session,
     input.promptId,
     records,
   );
+  // 【補足】owed: 未回答の functionCall ID → {ツール名, それを出した assistant メッセージの uuid}。
+  // assistant レコードを走査して集める。'hosted' モードでは skill 呼び出しの回答をバッチで先に計算する。
   const owed = new Map<string, { name: string; messageId: string }>();
   const skillResponses = new Map<string, Part[]>();
   for (const record of records.filter((entry) => entry.type === 'assistant')) {
@@ -829,6 +1007,8 @@ async function answerAbandonedTurnCalls(input: {
     // A background launch and a team tool write only to the journal, before
     // their answers: what committed is answered as committed, never as a
     // call that never ran.
+    // バックグラウンド起動とチーム系ツールは、回答より前にジャーナルだけへ書き込む。コミットされた
+    // ものはコミット済みとして回答し、決して「一度も実行されなかった呼び出し」としては回答しない。
     const launched = CHILD_LEDGER_TOOL_NAMES.has(call.name)
       ? input.children?.record(callKey)
       : undefined;
@@ -844,6 +1024,9 @@ async function answerAbandonedTurnCalls(input: {
     // outbound committed (H4e-b3) it is a command: answered by its own
     // journal, never as a call that never ran — that would leave the
     // entry live for the relay to deliver after the Turn gave it up.
+    // メンバーのボード呼び出しはチーム系ツールと同じ名前を使うが、送信がコミットされた後（H4e-b3）は
+    // コマンドである。自身のジャーナルで回答し、「一度も実行されなかった」とは決して回答しない。そうすると
+    // ターンが手放した後もエントリーが生きたままになり、リレーが配信してしまうため。
     const commandId =
       input.commands === undefined
         ? undefined
@@ -853,6 +1036,9 @@ async function answerAbandonedTurnCalls(input: {
             promptKey: hostedPromptKey(input.promptId),
             callId: functionCallId,
           });
+    // 【補足】回答パーツの決め方（上から優先）: メモリーツール → skill バッチ回答 → チーム計画承認の決定 →
+    // セッションコマンドのジャーナル → send_message の送信結果 → バックグラウンド起動済み →
+    // それ以外（コミット状況に応じて取り消し/未実行/unknown のエラー応答、または回答せずスキップ）。
     let parts: Part[];
     if (isHostedMemoryTool(call.name)) {
       if (uncommitted === 'none') continue;
@@ -917,6 +1103,10 @@ async function answerAbandonedTurnCalls(input: {
       // maps the family to a retriable recovery block — while the
       // terminating settlements ('all') keep folding, but with the
       // unknown-outcome answer that claims nothing.
+      // A6: 「一度も開始されていない」ことを証明するのは、台帳が存在していてその中にレコードが無い場合だけ
+      // （admitLaunch はディスパッチ前にコミットするため）。continue ルートの hosted モードはこの系統の
+      // 呼び出しを即座に拒否し（ルートの catch がこの系統を再試行可能な回復ブロックに対応付ける）、
+      // 終了させる決着処理（'all'）は畳み込みを続けるが、何も主張しない unknown 結果の回答を使う。
       const ledgerUnknown =
         CHILD_LEDGER_TOOL_NAMES.has(call.name) && input.children === undefined;
       if (ledgerUnknown && uncommitted === 'hosted')
@@ -925,6 +1115,8 @@ async function answerAbandonedTurnCalls(input: {
         );
       // A call whose Runtime stop was never observed answers with the
       // honest unobservable outcome, never a cancellation nobody witnessed.
+      // ランタイム停止が観測されなかった呼び出しは正直な「観測不能」の結果で回答し、誰も目撃していない
+      // 取り消しとしては回答しない。
       const observed = !input.unobserved?.has(functionCallId);
       parts = convertToFunctionErrorResponse(
         call.name,
@@ -977,6 +1169,13 @@ async function answerAbandonedTurnCalls(input: {
  * or undefined when it committed nothing. H4e-b2 names a member and tells
  * a run that proved it never started since, and answers a broadcast by
  * the recipients it committed (decision 9).
+ *
+ * 日本語
+ * H4d-b: send_message 呼び出しがコミットした時点で得るべき回答。その送信箱（outbox）エントリー、または
+ * 完了済みの子に対して起動した継続（continuation）。何もコミットしていなければ undefined。H4e-b2 では
+ * メンバー名を示し、その後に開始されなかったことが証明された実行を伝え、ブロードキャストにはコミットした
+ * 受信者で回答する（決定 9）。
+ * 【補足】戻り値の文字列はモデルへの functionResponse のテキストとしてそのまま使われる。
  */
 function sentMessageText(
   input: {
@@ -1021,6 +1220,8 @@ function sentMessageText(
   // H4e-b2 decision 9: a broadcast commits each recipient under its own
   // position's ids. Every position is probed whatever the journaled
   // arguments say, since a hook may have rewritten the input that ran.
+  // H4e-b2 決定 9: ブロードキャストは受信者ごとに、その位置（position）の ID でコミットする。フックが実際に
+  // 実行された入力を書き換えている可能性があるため、ジャーナル上の引数が何であれ全位置を調べる。
   if (input.children === undefined) return undefined;
   const reached = hostedBroadcastCommitted({
     authority: input.session.authority,
@@ -1045,6 +1246,8 @@ function sentMessageText(
   // The batch rule keeps the roster the broadcast read; a team deleted or
   // replaced since leaves no roster to tell the rest by, as a live replay
   // finds (decision 9).
+  // バッチ規則はブロードキャストが読んだ名簿を保持する。その後チームが削除・置換されていれば、残りの
+  // メンバーを伝える名簿が無い（ライブの再生でもそうなる。決定 9）。
   if (
     team === undefined ||
     reached.some(
@@ -1059,6 +1262,10 @@ function sentMessageText(
   // A member the call never committed a send to, or whose send reached a
   // run that never started, did not get it; one that has ended since
   // cannot take it by name either.
+  // 呼び出しが送信をコミットしなかったメンバー、または送信先の実行が開始されなかったメンバーは受け取って
+  // いない。その後終了したメンバーも名前指定では受け取れない。
+  // 【補足】各メンバーを missed / ended / settling / stopping / unconfirmed に分類し、モデル向けの案内文に
+  // まとめる。
   const missed: string[] = [];
   const ended: string[] = [];
   const settling: string[] = [];
@@ -1097,9 +1304,11 @@ function sentMessageText(
   );
 }
 
-/** The interruption every settle or resume route below names. */
+/** The interruption every settle or resume route below names. （以下の決着/再開ルートすべてが示す中断理由の文言） */
 const INTERRUPTED_HARNESS = 'the Harness that asked was interrupted';
 
+// 【補足】個人メモリーツールの結果が永続化される前に中断された場合の回答。結果不明として、自動再試行
+// しないようモデルに伝える（読み取り系は status=unavailable、それ以外は unknown）。
 function unconfirmedMemoryResponse(name: string, callId: string): Part[] {
   const parts = convertToFunctionErrorResponse(
     name,
@@ -1116,9 +1325,15 @@ function unconfirmedMemoryResponse(name: string, callId: string): Part[] {
   return parts;
 }
 
+// 【補足】回復処理で作った「成功」パーツと、パーツごとの診断情報（observation）の対応。
+// WeakSet/WeakMap はキーのオブジェクトが他から参照されなくなれば GC で自動的に消える（Java の
+// WeakHashMap に近い）。writeRecoveryRecord が診断（diagnostics）を記録する際に参照する。
 const recoveredSuccessfulParts = new WeakSet<object>();
 const recoveredFacts = new WeakMap<object, ManagedInvocationObservation>();
 
+// 【補足】core の convertToFunctionResponse / fitChildResultInline のラッパー。結果パーツを
+// recoveredSuccessfulParts に登録し、診断上 execution='success' として扱えるようにする。
+// Parameters<typeof f> は関数 f の引数タプル型（引数をそのまま転送するための型）。
 function convertToFunctionResponse(
   ...args: Parameters<typeof baseFunctionResponse>
 ): Part[] {
@@ -1135,6 +1350,9 @@ function fitChildResultInline(
   return parts;
 }
 
+// 【補足】回復処理で生成したチャットレコード（tool_result など）をセッションのシンクに書き込む。
+// tool_result の場合は、各パーツに対応する実行診断（observation）を複製して taskId や成功フラグ・
+// レスポンス内容を反映し、レコードと一緒に記録する。
 async function writeRecoveryRecord(
   managed: ManagedSession,
   record: ChatRecord,
@@ -1160,6 +1378,8 @@ async function writeRecoveryRecord(
   await managed.sink.write(record, facts);
 }
 
+// 【補足】skill 呼び出しの成功結果について、診断情報（許可済み・成功・skill の詳細）を記録し、
+// パーツとの対応を recoveredFacts に残す。rememberSkillRefusal は拒否（denied/invalid、未開始）版。
 function rememberSkillResult(
   session: ManagedSession,
   catalog: HostedSkillCatalog,
@@ -1200,6 +1420,12 @@ function rememberSkillRefusal(
   return parts;
 }
 
+// 【補足】1 つの assistant メッセージ内の skill 呼び出しバッチに対する回答をまとめて作る。
+// - skill 以外の呼び出しが混ざっていればバッチ全体を拒否（HOSTED_SKILL_BATCH_REFUSAL）。
+// - 既に保存済みの tool_result があればそれを使う。どれかの引数が不正なら全体を拒否。
+// - それ以外は hostedSkillResponse で個別に回答を作る。
+// - 最後に enforceFunctionResponseBudget でツール出力予算内に収め、切り詰められたかどうか
+//   （complete / partial）を診断情報に反映する。
 async function hostedSkillBatchResponses(
   session: ManagedSession,
   catalog: HostedSkillCatalog,
@@ -1285,6 +1511,13 @@ async function hostedSkillBatchResponses(
   );
 }
 
+// 【補足】中断ターンの skill 呼び出し 1 件に対する回答を、ジャーナルに残った証拠から再構成する。
+// 1. 引数を検証。フックがある場合は PreToolUse フックの実行記録（hook_execution）を読み、
+//    未記録・未開始・入力不一致などなら拒否または HostedHookRecoveryRequiredError（回復に人手が必要）。
+// 2. フックの保存結果が deny/block/ask なら拒否回答、updatedInput があれば引数を差し替える。
+// 3. 拡張コマンド型の skill なら、有効な config_install の版で expandHostedExtensionCommand を
+//    再実行して展開テキストを得る（新たな判断やフックが必要になったら回復不能として throw）。
+// 4. それ以外はカタログの静的な応答テキストを返す。
 async function hostedSkillResponse(
   session: ManagedSession,
   catalog: HostedSkillCatalog,
@@ -1335,6 +1568,8 @@ async function hostedSkillResponse(
     };
     // A Skill's PreToolUse runs on the model's input in either order, but a
     // plan from an unknown order is no evidence of what it decided.
+    // Skill の PreToolUse はどちらの順序でもモデルの入力に対して実行されるが、未知の順序で作られた計画は
+    // それが何を決めたかの証拠にならない。
     if (
       plan.toolInputOrder !== undefined &&
       plan.toolInputOrder !== HOSTED_TOOL_INPUT_ORDER
@@ -1419,6 +1654,8 @@ async function hostedSkillResponse(
     try {
       const text = await expandHostedExtensionCommand({
         session,
+        // 【補足】回復時はランタイムを使わないため空オブジェクトを型アサーション（as）で渡している。
+        // definitionDigest / decide が呼ばれたら回復不能として throw する。
         broker: {} as HostedWorkspaceBroker,
         promptId,
         callId,
@@ -1492,6 +1729,15 @@ async function hostedSkillResponse(
  * orphan repair would otherwise tell the next Turn's model to retry such
  * a call, and the retry redoes it under a new key (a second task, a
  * second member's child). Idempotent; returns how many calls it answered.
+ *
+ * 日本語
+ * 中断されたターンがコミットはしたが回答していない呼び出し（チーム呼び出しの書き込み、バックグラウンド
+ * 起動の受理など）に、コミットした内容で回答し、それ以外の未回答呼び出しはそのまま残す。中断ターンを
+ * 「決着させるだけ」のすべてのルートは、ターンの終端より前にこれを実行する。さもないと core の孤立呼び出し
+ * 修復（orphan repair）が次のターンのモデルにその呼び出しの再試行を促し、再試行は新しいキーでやり直して
+ * しまう（2 つ目のタスク、2 人目のメンバーの子など）。冪等で、回答した呼び出しの数を返す。
+ * 【補足】uncommitted: 'none' で answerAbandonedTurnCalls を呼ぶ薄いラッパー。
+ * 呼び出し元: hosted-harness-session/turn-cancellation.ts など。
  */
 export function answerCommittedTurnCalls(input: {
   session: ManagedSession;
@@ -1518,6 +1764,14 @@ export function answerCommittedTurnCalls(input: {
  * history's check refuses a round with a call unanswered, on every
  * attempt. Runtime calls stay with the checkpoint, and an admitted child
  * is never told it did not start. Idempotent; returns how many it answered.
+ *
+ * 日本語
+ * 中断ターンを「再開する」ルートが、再開するラウンドを読む前に回答するもの: コミット済みの呼び出しは
+ * コミットした内容で、何もコミットしていないチーム/エージェント呼び出しは「一度も実行されなかった」として
+ * 回答する。ランタイムの決着がそれらに回答することはなく、再開にはラウンド全体が揃っている必要がある
+ * （保留中のファイル履歴チェックは、未回答の呼び出しを含むラウンドを毎回拒否する）。ランタイム呼び出しは
+ * チェックポイントに任せ、受理済みの子には「開始されなかった」とは決して伝えない。冪等で、回答した数を返す。
+ * 【補足】uncommitted: 'hosted' で answerAbandonedTurnCalls を呼ぶ薄いラッパー。
  */
 export function answerResumedTurnCalls(input: {
   session: ManagedSession;
@@ -1545,6 +1799,13 @@ export function answerResumedTurnCalls(input: {
  * The journaled set keeps a replayed cancel silent; the abandoned child
  * is never revoked. Shared by the cancel route and the interrupted-turn
  * funnel: both call the same code the wedge suite pins.
+ *
+ * 日本語
+ * エージェント待ちの取り消し決着（#13708）: 未完了の各待ち実行について、ライブ側と同じ「放棄された」回答を
+ * 畳み込み（記録し）、resolve でチェックポイントを待ちの先へ進め、終端レコードを書けるようにする。
+ * ジャーナル済み集合により、再生された取り消しは何も書かない。放棄された子エージェントが取り消される
+ * （revoke される）ことはない。cancel ルートと中断ターンの合流処理（funnel）で共有され、どちらも wedge
+ * テストスイートが固定している同じコードを呼ぶ。
  */
 export async function settleCancelledAgentWaitRuns(input: {
   managed: ManagedSession;
@@ -1594,6 +1855,18 @@ export async function settleCancelledAgentWaitRuns(input: {
  * run record fills the live admission's own never-admitted answer.
  * Shared by the continue route, the cancel route, and the
  * interrupted-turn funnel.
+ *
+ * 日本語
+ * 駐車中のエージェント待ちラウンドの隙間埋め（#13708）: フォアグラウンドのバッチは、最後の assistant
+ * ラウンドの後半の呼び出しの一部に、死んだループが到達しないまま駐車することがある。永続的な待ちは受理済みの
+ * 呼び出しだけを示すので、残りの各 function call も再開時の履歴で functionResponse と揃っていなければ
+ * ならず、さもないとモデルリクエストが不正になる。それぞれをライブの受理処理と同じ「受理されなかった」回答で
+ * 埋め、そのラウンドの assistant レコードを親にする。ジャーナル済み集合により再生された埋め込みは何も書かず、
+ * 台帳（ledger）が正直さを保つ: 最後の畳み込みと自身の待ちコミットの間の隙間で子が受理された呼び出しは
+ * 「受理されなかった」ではない。ライブの待ちが行うのと同じポーリングで自身の終端まで駆動し、その回答を
+ * 正直に畳み込む（生きている子に対して取り消しを捏造してはならない）。実行レコードの無い呼び出しは、ライブの
+ * 受理処理と同じ「受理されなかった」回答で埋める。continue ルート、cancel ルート、中断ターンの合流処理で共有。
+ * 【補足】戻り値は書き込んだ回答の数。
  */
 export async function fillParkedRoundAgentGaps(input: {
   managed: ManagedSession;
@@ -1602,11 +1875,19 @@ export async function fillParkedRoundAgentGaps(input: {
   cwd: string;
   /** The never-admitted answer's wording: the cancel route and the
    * recovery family (continue + funnel) name different causes, and the
-   * durable journal must not assert one that never happened. */
+   * durable journal must not assert one that never happened.
+   *
+   * 日本語
+   * 「受理されなかった」回答の文言。cancel ルートと回復系（continue + 合流処理）では原因の名前が異なり、
+   * 永続ジャーナルは起きていないことを主張してはならないため、呼び出し側が指定する。 */
   gapText: string;
   children?: HostedChildAgentSession;
   /** H4d-b: the message funnel, so a committed send_message keeps the
-   * answer it earned instead of the never-admitted one. */
+   * answer it earned instead of the never-admitted one.
+   *
+   * 日本語
+   * H4d-b: メッセージの合流処理。コミット済みの send_message が「受理されなかった」ではなく、
+   * 本来得た回答を保てるようにする。 */
   messages?: HostedSessionMessageSession;
   skills?: HostedSkillCatalog;
   hooks?: HostedHookSession;
@@ -1625,11 +1906,16 @@ export async function fillParkedRoundAgentGaps(input: {
   // (a plain tool call whose Runtime wait was never committed), and
   // filling THAT round writes a fabricated answer for a call with no
   // agent story at all.
+  // 駐車中のラウンドは待ちが示すラウンドであり、その後に来た任意の assistant ではない。最後の畳み込みの後で
+  // クラッシュすると別のラウンド（ランタイム待ちがコミットされなかった普通のツール呼び出し）がジャーナルに
+  // 残ることがあり、そのラウンドを埋めると、エージェントとは無関係な呼び出しに捏造した回答を書くことになる。
   const namedRounds = new Set(waitRuns.map((run) => run.modelMessageId));
   // The wait's own calls are never gaps either: their folds and their
   // replay-safe marks belong to the wait-arm channel (settle / resume),
   // and an admitted-but-unsettled wait run polled here would hang the
   // fill forever.
+  // 待ち自身の呼び出しも隙間ではない。その畳み込みと再生安全マークは待ち側のチャネル（settle / resume）に
+  // 属し、受理済みだが未決着の待ち実行をここでポーリングすると埋め込みが永遠に止まってしまう。
   const waitedCalls = new Set(waitRuns.map((run) => run.functionCallId));
   const projected = await input.managed.sink.project();
   const assistant = projected
@@ -1645,11 +1931,14 @@ export async function fillParkedRoundAgentGaps(input: {
   // Reuse the projection already in hand: a second project() walks every
   // committed event again, and nothing can change the journal between
   // the two reads (the route holds the turn for the whole recovery).
+  // 手元の投影を再利用する。2 回目の project() はコミット済みイベントをすべて走査し直すうえ、2 回の読み取りの
+  // 間にジャーナルが変わることはない（ルートが回復処理の間ずっとターンを保持しているため）。
   const journaled = await journaledToolResultIds(
     input.managed,
     input.promptId,
     projected,
   );
+  // 【補足】recoveredTasks: callId → 子タスク ID。writeFold が診断の taskId 付与に使う。
   const recoveredTasks = new Map<string, string>();
   const writeFold = async (parts: Part[]): Promise<void> => {
     await writeRecoveryRecord(
@@ -1679,6 +1968,10 @@ export async function fillParkedRoundAgentGaps(input: {
   // 36 chars; the assistant parent is always 36; the timestamp is one ISO
   // string) — never an estimate, or the inline bound would slip. The same
   // template, never a caller lambda: the exact shape is the predicate.
+  // 収まるかの判定（fit predicate）はまさにこのレコード形を測る（uuid は常に 36 文字、assistant の親も常に
+  // 36 文字、timestamp は 1 つの ISO 文字列）。見積もりではない。見積もりにするとインライン上限がずれるため。
+  // 呼び出し側のラムダではなく同じテンプレートを使う: 正確な形そのものが判定基準である。
+  // 【補足】fits はセッションストアのインラインリソース上限（maxInlineResourceBytes）以下かを判定する。
   const templateRecord = (parts: Part[]): Buffer =>
     Buffer.from(
       JSON.stringify({
@@ -1717,6 +2010,8 @@ export async function fillParkedRoundAgentGaps(input: {
     if (waitedCalls.has(callId)) continue;
     // The journaled set gates only the fold, never the replay-safe marks —
     // both sibling arms in this diff document and follow the same rule.
+    // ジャーナル済み集合が制御するのは畳み込み（記録）だけで、再生安全マークは制御しない。この差分の兄弟の
+    // 分岐も同じ規則を文書化し従っている。
     const foldOwed = !journaled.has(callId);
     if (isHostedMemoryTool(name)) {
       if (foldOwed) {
@@ -1765,6 +2060,15 @@ export async function fillParkedRoundAgentGaps(input: {
     // never "never ran".
     // Only the live-signal continue route blocks — its catch maps the
     // family to a retriable recovery block.
+    //
+    // 日本語
+    // A6: 子実行台帳が利用できないのは「不明」という証拠であり、存在する台帳にレコードが無いことで得られる
+    // 「開始されていない」証明ではない（admitLaunch はディスパッチ前にコミットする）。ブロックし、
+    // 「実行されなかった」とは決して畳み込まない。既にジャーナル済みの隙間は何も負わない（再生された埋め込みは
+    // 何も書かない）。cancel ルートと中断ターンの決着合流処理はこの埋め込みを事前に中断（pre-abort）して
+    // 即座に終わらせる。台帳の無いこの系統の呼び出しについては、免除された畳み込みが何も主張しない
+    // unknown 結果の回答を書き、「実行されなかった」とは書かない。ブロックするのはライブのシグナルを持つ
+    // continue ルートだけで、その catch がこの系統を再試行可能な回復ブロックに対応付ける。
     if (
       foldOwed &&
       children === undefined &&
@@ -1810,6 +2114,8 @@ export async function fillParkedRoundAgentGaps(input: {
       // A background delegation answered with the live arm's started
       // receipt: no wait row exists for it, so its consumption belongs to
       // the wake pump — never to this fill.
+      // バックグラウンド委任は、ライブ側の「開始した」受領で回答される。待ち行が存在しないので、その消費は
+      // ウェイクポンプ（wake pump）の役目であり、この埋め込みの役目ではない。
       if (foldOwed) {
         const taskId = managedChildTaskId(
           input.managed.authority.sessionHeader.sessionKey.sessionId,
@@ -1830,6 +2136,10 @@ export async function fillParkedRoundAgentGaps(input: {
       // Mirrors the live wait's own loop (sans the wait resolve — the
       // orphan carries no wait row): poll the ledger to a terminal and
       // fold what really happened, nothing fabricated.
+      // ライブの待ち自身のループを模倣する（待ちの resolve は除く。孤立した呼び出しには待ち行が無い）:
+      // 台帳を終端までポーリングし、実際に起きたことを畳み込む。何も捏造しない。
+      // 【補足】中断シグナル → 放棄回答、failed/cancelled/recovery_blocked → 終了回答、
+      // acceptance（結果受理）あり → 結果本文、のいずれかになるまで 250ms 間隔でポーリングする。
       for (;;) {
         if (input.signal?.aborted === true) {
           if (foldOwed) {
@@ -1848,6 +2158,8 @@ export async function fillParkedRoundAgentGaps(input: {
         const record = children.record(runId);
         // #14387: a recovery-blocked child is an ending too — its outcome
         // is unwitnessed, but the orphan fill must not poll forever.
+        // #14387: 回復ブロックされた子も終了の一種。その結果は目撃されていないが、孤立呼び出しの埋め込みが
+        // 永遠にポーリングし続けてはならない。
         if (
           record !== undefined &&
           (record.run.state === 'failed' ||
@@ -1877,6 +2189,9 @@ export async function fillParkedRoundAgentGaps(input: {
           // of erroring the recovered Turn — the full bytes stay on the
           // acceptance record, and the exact template measures the fold.
           // A worktree child's merge outcome follows, as on the live arm.
+          // ライブ側と同じ収め方（R3-2）: 回答は必ず書かれねばならず、回復したターンをエラーにする代わりに
+          // マーカー付きでインライン上限まで切り詰めて畳み込む。全バイトは acceptance レコードに残り、
+          // 正確なテンプレートが畳み込みを測る。worktree 子のマージ結果がライブ側と同様に後に続く。
           const fitted = fitChildResultInline(
             name,
             callId,
@@ -1893,6 +2208,7 @@ export async function fillParkedRoundAgentGaps(input: {
             filled += 1;
           }
           // The replay-safe marks still run when the fold already landed.
+          // 畳み込みが既に書かれていても、再生安全マークは実行する。
           await children.markAccepted(runId);
           input.consume?.(runId);
           break;
@@ -1913,6 +2229,15 @@ export async function fillParkedRoundAgentGaps(input: {
  * and unknown said so. The settle's conflict is the relay race's own
  * evidence: once it loses, the journal is re-read and answered as it
  * committed. It never consumes the entry — no waiting call reads it.
+ *
+ * 日本語
+ * メンバーのコマンド呼び出しに対する、ジャーナルがコミットした内容による回答（H4e-b3 決定 14）:
+ * accepted のエントリーは返信、planned のエントリーは取り消して「未送信」と伝え、引き渡し済みのものは
+ * 「リーダーに届いたが返信がまだ無く、書き込みが反映された可能性がある」と伝え、rejected / cancelled /
+ * unknown はそのとおりに伝える。決着処理での競合（conflict）はリレーとの競争の証拠そのもの: 負けたら
+ * ジャーナルを読み直し、コミットされたとおりに回答する。エントリーを消費（consume）することはない
+ * （待っている呼び出しはそれを読まないため）。
+ * 【補足】競合で負けた場合などは最大 4 回まで読み直す。それでも決まらなければエラー。
  */
 async function sessionCommandJournalAnswer(
   commands: HostedSessionCommandSession,
@@ -1955,6 +2280,7 @@ async function sessionCommandJournalAnswer(
       sessionCommandEvidenceText(
         // The accepted/consumed arm above answered already; what remains
         // of the delivery vocabulary is exactly the settle-relevant five.
+        // accepted/consumed の分岐は上で既に回答済み。配信状態の語彙の残りは、決着に関係するちょうど 5 つ。
         state as 'planned' | 'accepting' | 'rejected' | 'cancelled' | 'unknown',
         record?.kind,
       ),
@@ -1974,6 +2300,14 @@ async function sessionCommandJournalAnswer(
  * own evidence: once it loses, the journal is re-read and answered as it
  * committed. The journaled set keeps a replayed cancel silent. Shared by
  * the cancel/close path and the interrupted-turn settle.
+ *
+ * 日本語
+ * コマンド待ちの取り消し決着（H4e-b3 決定 14）: 未完了の各待ち実行に、それ自身のジャーナルがコミットした
+ * 内容で回答する（accepted は返信、planned は取り消して未送信と伝え、引き渡し済みはリーダーに届いたが
+ * 返信が無く書き込みが反映された可能性を伝え、rejected / cancelled / unknown はそのとおりに伝える）。
+ * あるいは、ターンを立ち往生させる終端レコード無しにチェックポイントを待ちの先へ進める。決着での競合は
+ * リレー競争の証拠であり、負けたらジャーナルを読み直してコミットどおりに回答する。ジャーナル済み集合に
+ * より再生された取り消しは何も書かない。cancel/close 経路と中断ターンの決着で共有。
  */
 export async function settleCancelledCommandWaitRuns(input: {
   managed: ManagedSession;
@@ -2013,19 +2347,31 @@ export async function settleCancelledCommandWaitRuns(input: {
  * gap: its fold and its replay-safe marks belong to the wait-arm channel
  * (settle / resume). Shared by the cancel/close path and the
  * interrupted-turn settle.
+ *
+ * 日本語
+ * 駐車中のコマンドラウンドの隙間埋め（H4e-b3 決定 4）: コマンドバッチは、最後の assistant ラウンドの
+ * 呼び出しの一部に死んだループが到達しないまま駐車することがある。チェックポイントは受理済みのコマンド
+ * 呼び出しをすべて示すので、隙間になりうるのはジャーナルのみの兄弟（`"parent"` 宛ての `send_message`）
+ * （コミットされた内容で埋める）と、検証で拒否された呼び出し（一度も実行されていない）だけ。チェック
+ * ポイントが示す呼び出しは決して隙間ではない（その畳み込みと再生安全マークは待ち側チャネル settle / resume
+ * に属する）。cancel/close 経路と中断ターンの決着で共有。
  */
 export async function fillParkedRoundCommandGaps(input: {
   managed: ManagedSession;
   sessionId: string;
   promptId: string;
   cwd: string;
-  /** The never-admitted sibling's answer wording, caller-named. */
+  /** The never-admitted sibling's answer wording, caller-named. （受理されなかった兄弟呼び出しへの回答文言。呼び出し側が指定する） */
   gapText: string;
   commands: HostedSessionCommandSession;
   children?: HostedChildAgentSession;
   messages?: HostedSessionMessageSession;
   /** The continue route passes its live signal; the pre-aborted cancel
-   * and settle callers terminate at once on the exempted fold. */
+   * and settle callers terminate at once on the exempted fold.
+   *
+   * 日本語
+   * continue ルートはライブのシグナルを渡す。事前中断済みの cancel / settle の呼び出し側は、免除された
+   * 畳み込みで即座に終了する。 */
   signal?: AbortSignal;
 }): Promise<number> {
   const authorization = await input.managed.authority
@@ -2070,6 +2416,9 @@ export async function fillParkedRoundCommandGaps(input: {
       // route) refuses — its catch maps the family to a retriable block;
       // a pre-aborted caller (cancel, settle) keeps terminating, on the
       // unknown-outcome answer that claims nothing.
+      // A6: この埋め込みは台帳を読まないので、台帳無しには兄弟呼び出しが開始されなかったことを証明できない。
+      // ライブのシグナル（continue ルート）は拒否する（その catch がこの系統を再試行可能なブロックに対応付ける）。
+      // 事前中断済みの呼び出し側（cancel、settle）は、何も主張しない unknown 結果の回答で終了を続ける。
       if (input.signal?.aborted !== true)
         throw new HostedChildLedgerRecoveryRequiredError(
           'Child run ledger is unavailable; the gap cannot be proven never-started.',
@@ -2110,6 +2459,8 @@ export async function fillParkedRoundCommandGaps(input: {
             hostedChildRunIdFor(input.promptId, callId),
           )
         : undefined;
+    // 【補足】タスク系ツールと exit_plan_mode は「planned（未送信）」のコマンド証拠文言で、
+    // それ以外は呼び出し側指定の gapText で回答する。
     let parts: Part[] | undefined;
     if (isHostedMemoryTool(name)) {
       parts = unconfirmedMemoryResponse(name, callId);
@@ -2153,6 +2504,12 @@ export async function fillParkedRoundCommandGaps(input: {
  * records before its answers, so a crash between the two leaves the
  * evidence the answer family above reads. Any other name keeps its
  * decline — an owed Runtime call cannot be proven stopped or never run.
+ *
+ * 日本語
+ * 引き継ぎがジャーナルだけから回答してよいツール名（#13847）。子のオーケストレーションとチーム系の語彙は、
+ * 回答より前に自身の永続レコードをコミットするので、その間でクラッシュしても上の回答処理群が読む証拠が
+ * 残る。それ以外の名前は拒否のまま: 未回答のランタイム呼び出しは、停止したことも実行されなかったことも
+ * 証明できないため。
  */
 const JOURNAL_ONLY_ANSWERABLE_TOOLS: ReadonlySet<string> = new Set([
   'agent',
@@ -2185,6 +2542,22 @@ const JOURNAL_ONLY_ANSWERABLE_TOOLS: ReadonlySet<string> = new Set([
  * never a minted answer. Idempotent: a retry after a partial settle
  * re-derives the owed set from the journal, and a retry after the
  * terminal lands answers `inapplicable` on the settled input.
+ *
+ * 日本語
+ * ジャーナルのみの中断ターン決着（#13847）: バッチがジャーナルへの書き込み（バックグラウンド起動、チーム
+ * 呼び出し）しかコミットしていないターンは、モデル開始フェーズ（またはそれを束縛しなかったチェック
+ * ポイント）で駐車する。以前はその駐車に対する型付き拒否がセッションを永久に動けなくしていた: コーディネーター
+ * はターンを終端的に失敗とするが、ジャーナルは入力を未決着のまま保つので、以降のすべての読み込みが拒否され、
+ * 子の結果リレーは attach と結果を記録できなくなる。永続ジャーナルが、ターンの未回答呼び出しがすべて回答可能な
+ * 系統であると証明できる場合、引き継ぎは代わりに決着させる: 未回答の各呼び出しに functionResponse を揃え
+ * （コミット済みのものはその呼び出し単位の証拠で、残りは「実行されなかった」として。宙ぶらりんの呼び出しは
+ * 再開スレッドを不正なリクエストにするため）、死んだターンの保留中ファイル履歴義務を中断ターンの合流処理と
+ * まったく同じように取り下げ、終端レコードでターンを決着させてリードが再び読み込めるようにする。回答は
+ * G3 以前の `inapplicable`: 決着済みのターンは引き継ぎに何も負わず、この状態の再駆動はすべて通常の attach に
+ * 収束する。証拠がカバーしないターン（受理済み入力が無い、系統外の未回答呼び出しがある、その証拠の合流処理を
+ * この読み込みが持っていない）は undefined を返して型付き拒否を保ち、回答を捏造しない。冪等: 部分的な決着の
+ * 後の再試行はジャーナルから未回答集合を導き直し、終端が書かれた後の再試行は決着済み入力に対して
+ * `inapplicable` を返す。
  */
 async function settleJournalOnlyInterruptedTurn(input: {
   session: ManagedSession;
@@ -2235,6 +2608,9 @@ async function settleJournalOnlyInterruptedTurn(input: {
       // its own funnel; without that funnel the honest answer does not
       // exist, and a minted never-ran would be a false terminal for work
       // the journal may actually carry.
+      // 各回答が依拠する証拠は、それぞれの合流処理（funnel）内の呼び出し単位の永続状態。その合流処理が
+      // 無ければ正直な回答は存在せず、捏造した「実行されなかった」は、ジャーナルが実際には保持している
+      // かもしれない作業に対する偽の終端になる。
       if (
         CHILD_LEDGER_TOOL_NAMES.has(call.name) &&
         input.children === undefined
@@ -2249,6 +2625,9 @@ async function settleJournalOnlyInterruptedTurn(input: {
       // `teams.committedBy` for a lead's own team writes, and the H4e-b3
       // command journal once a member board call's outbound commits —
       // so BOTH must be held, exactly like the send_message guard above.
+      // チーム呼び出しのコミット済み証拠は 2 つの独立した合流処理にまたがる（リード自身のチーム書き込みは
+      // `teams.committedBy`、メンバーのボード呼び出しは送信コミット後の H4e-b3 コマンドジャーナル）。
+      // そのため上の send_message のガードとまったく同様に、両方を持っていなければならない。
       if (
         HOSTED_TEAM_TOOL_NAMES.includes(call.name) &&
         (input.teams === undefined || input.commands === undefined)
@@ -2258,6 +2637,8 @@ async function settleJournalOnlyInterruptedTurn(input: {
       // teams funnel alone records (teams.planDecisionEvidence) — the
       // standalone HOSTED_TEAM_PLAN_TOOL never lands in the team-tools
       // name list, so it keeps its own one-funnel guard.
+      // 計画承認のコミット済み証拠は、teams の合流処理だけが記録する計画決定（teams.planDecisionEvidence）。
+      // 単独の HOSTED_TEAM_PLAN_TOOL はチーム系ツール名リストに入らないので、独自の単一合流ガードを保つ。
       if (call.name === 'team_plan_approval' && input.teams === undefined)
         return undefined;
     }
@@ -2278,6 +2659,8 @@ async function settleJournalOnlyInterruptedTurn(input: {
   // The dead Turn's pending file-history obligation dies with it, the
   // same shape the interrupted-Turn funnel commits: kept snapshots,
   // dropped marker, or every later load stays refused on the marker.
+  // 死んだターンの保留中ファイル履歴義務はターンとともに消える。中断ターンの合流処理がコミットするのと
+  // 同じ形（スナップショットは保持、マーカーは削除）。そうしないと以降の読み込みがマーカーで拒否され続ける。
   const savedHistory = await readHostedFileHistory(input.session);
   if (savedHistory?.pendingTurn === input.promptId) {
     await commitHostedFileHistory(input.session, {
@@ -2291,6 +2674,10 @@ async function settleJournalOnlyInterruptedTurn(input: {
   // channel wake settle stamps (F5), so the input settles and — with
   // the park at a model-start phase — the checkpoint hands the Session
   // over to its next Turn in the same commit.
+  // 中断ターンの終端: チャネルのウェイク決着（F5）が刻むのと同じ cancelled の結果。これで入力が決着し、
+  // モデル開始フェーズでの駐車と合わせて、チェックポイントが同じコミットでセッションを次のターンへ引き渡す。
+  // 【補足】ChatRecord 型に subtype/systemPayload が無いため `as unknown as ChatRecord` で二段階の型
+  // アサーションをしている（TypeScript で互換性の無い型へ強制変換する定型句）。
   await writeRecoveryRecord(input.session, {
     uuid: randomUUID(),
     parentUuid: null,
@@ -2340,6 +2727,29 @@ async function settleJournalOnlyInterruptedTurn(input: {
  * erases into `missing_state`) refuses the same way rather than being
  * mistaken for "no Runtime wait to settle" — and the settle's own
  * re-read after the stop refuses identically, having journaled nothing.
+ *
+ * 日本語
+ * H5/F5 の続き: 中断されたターンの、終端レコードより前に行うランタイム側の決着。ツール呼び出しの最中に
+ * 死んだターンはチェックポイントを `await_runtime` で駐車させており、終端レコードはモデル開始フェーズからしか
+ * チェックポイントを進められない。レコードだけを決着させると、次の `requireModelStart` でセッションが
+ * 動けなくなる。引き継ぎの取り消しを模倣する: 駐車中の実行が停止したことを証明し、cancelled として決着させ
+ * （その functionCall は次のモデルラウンドの前に functionResponse と揃わねばならない）、到達可能なすべての
+ * チェックポイント上で死んだターンの保留中ファイル履歴義務を取り下げる（最初の試行が既に待ちを抜けている
+ * 再試行も含む）。さもないと終端レコードがマーカーを `before_model` に置き去りにし、どの読み込みもそれを
+ * 消せなくなる。`await_action` で駐車したターンは、承認が `requested` のままで期限が生きている間は保留される。
+ * 中断された所有者の期限タイマーはそれとともに死んだので、期限を過ぎた未回答の問いはここで expired にしてから
+ * 同じ終わり方をする。エージェント待ち（#13708）で駐車したターンは引き継ぎの取り消しと同じように決着する:
+ * 未完了の待ちはライブ側の放棄回答を畳み込み、resolve でチェックポイントを待ちの先へ進め、ラウンドの未到達
+ * 呼び出しを対にする。永続的な Action が確定したら、待ちを進め、放棄された呼び出しに回答し、ターンの
+ * ワークスペース取得（promptId を名前に持つランタイムセッション）を判定とともに返却する。そうしないと
+ * ワークスペース内の以降のツール呼び出しがすべて死んだ保持者の後ろで待たされる（F9）。返す Broker は、呼び出し
+ * 側の終端レコードが永続化された後に解放され、その前には解放されない。停止を証明できなければ何も決着させずに
+ * throw し、ターンは回復フリートに任される。実行許可が検証できなかったチェックポイント（Store 読み込みの失敗が
+ * `missing_state` に消えたもの）も同様に拒否し、「決着させるランタイム待ちが無い」と誤解しない。停止後の
+ * 決着自身の読み直しも、何も記録せずに同様に拒否する。
+ * 【補足】戻り値: { kind: 'ready', broker? }（呼び出し側が終端レコードを書いてよい。broker があれば
+ * その後に解放する）または { kind: 'held' }（承認がまだ待ちを所有している）。
+ * 呼び出し元: hosted-harness-session/wake-scheduler.ts / wake-recovery.ts など。
  */
 export async function settleInterruptedTurnRuntime(input: {
   session: ManagedSession;
@@ -2353,18 +2763,27 @@ export async function settleInterruptedTurnRuntime(input: {
    * stop attempt that throws mid-poll must carry the ids it already
    * counted into the caller's retry — a reclaimed record then reads as
    * already-stopped, and without the carry the retry would certify the
-   * stop nobody observed. */
+   * stop nobody observed.
+   *
+   * 日本語
+   * 呼び出し側が所有する蓄積先（引き継ぎの cancel 駆動とまったく同じ）: ポーリング途中で throw した停止試行は、
+   * 既に数えた ID を呼び出し側の再試行へ持ち越さなければならない。回収済みレコードは「既に停止済み」と読める
+   * ため、持ち越しが無いと再試行が誰も観測していない停止を認定してしまう。 */
   carryUnobservedInto?: Set<string>;
   /** The child ledger the agent-wait arm's gap fill polls — the same one
    * the live arm drives, so an admitted orphan never meets a fabricated
-   * answer even here. */
+   * answer even here.
+   *
+   * 日本語
+   * エージェント待ち分岐の隙間埋めがポーリングする子実行台帳。ライブ側が駆動するのと同じものなので、
+   * ここでも受理済みの孤立呼び出しが捏造された回答を受けることはない。 */
   children?: HostedChildAgentSession;
   consume?: (childRunId: string) => void;
-  /** H4e-b1: the team funnel that tells which team calls committed. */
+  /** H4e-b1: the team funnel that tells which team calls committed. （どのチーム呼び出しがコミットされたかを示すチームの合流処理） */
   teams?: HostedTeamSession;
-  /** H4d-b: the message funnel that tells which send_message committed. */
+  /** H4d-b: the message funnel that tells which send_message committed. （どの send_message がコミットされたかを示すメッセージの合流処理） */
   messages?: HostedSessionMessageSession;
-  /** H4e-b3: the command funnel that tells a command's committed evidence. */
+  /** H4e-b3: the command funnel that tells a command's committed evidence. （コマンドのコミット済み証拠を示すコマンドの合流処理） */
   commands?: HostedSessionCommandSession;
 }): Promise<HostedInterruptedTurnRuntime> {
   const authorization = await input.session.authority.harnessRunAuthorization();
@@ -2374,6 +2793,10 @@ export async function settleInterruptedTurnRuntime(input: {
   // a transient one (a faulting Store read erased into missing_state)
   // refuses this attempt the same, but as an ordinary fault so the caller
   // can retry — it is never evidence of no wait either way (R4/R6 P1).
+  // 中断ターンが何を駐車したままにしたかを証明できるのは、コミット済みで読めるチェックポイント（または
+  // その永続的な不在）だけ。永続的な blocked 判定は恒久的な損傷を示すので回復フリートに任せる。一時的な
+  // もの（Store 読み込みの失敗が missing_state に消えたもの）も今回の試行を同様に拒否するが、呼び出し側が
+  // 再試行できるよう通常の障害として扱う。どちらの場合も「待ちが無い」証拠にはならない（R4/R6 P1）。
   if (authorization.status === 'blocked') {
     if (!isDurableBlockedVerdict(authorization))
       throw new Error(
@@ -2386,6 +2809,9 @@ export async function settleInterruptedTurnRuntime(input: {
   // fence alone, translated for the abandoned-call tail: their stop was
   // never observed, so the tail owes them the honest unobservable outcome
   // rather than a cancellation nobody witnessed.
+  // 停止処理が Broker の終端フェンスだけを根拠に数えた実行を、放棄呼び出しの後処理向けに呼び出し ID へ
+  // 変換したもの。停止は観測されていないので、後処理はそれらに誰も目撃していない取り消しではなく、
+  // 正直な「観測不能」の結果を負う。
   let unobservedCalls: ReadonlySet<string> | undefined;
   if (
     authorization.status === 'runnable' &&
@@ -2404,6 +2830,8 @@ export async function settleInterruptedTurnRuntime(input: {
         // The interrupted owner's expiry timer died with it, so an
         // unanswered ask must expire here — the pump's slow re-derive is
         // then the owner that observes it. A still-live deadline holds.
+        // 中断された所有者の期限タイマーはそれとともに死んだので、未回答の問いはここで期限切れにしなければ
+        // ならない（その後はポンプの遅い再導出がそれを観測する所有者になる）。期限がまだ生きていれば保留。
         const options = await readHostedActionOptions(input.session, action);
         if (Date.now() < options.expiresAt) return { kind: 'held' };
         await endHostedAction(
@@ -2420,12 +2848,19 @@ export async function settleInterruptedTurnRuntime(input: {
       // wait the way the close path does, and let the common tail answer
       // its abandoned calls — a dangling functionCall makes the resumed
       // thread a malformed request the provider rejects.
+      // 確定した Action は、問いかけたまま死んだ所有者より長生きする。close 経路と同じように待ちを進め、
+      // 共通の後処理に放棄された呼び出しへ回答させる（宙ぶらりんの functionCall は再開スレッドを
+      // プロバイダーが拒否する不正なリクエストにするため）。
       await createManagedHarnessHandle(input.session).resolveDurableWait();
     }
     if (phase === 'await_runtime') {
       // Symmetric with the continue/cancel routes: without the tool
       // profile or the Broker there is no way to prove the parked
       // executions stopped.
+      // continue/cancel ルートと対称: ツールプロファイルか Broker が無ければ、駐車中の実行が停止したことを
+      // 証明する手段が無い。
+      // 【補足】手順は (1) stopParkedRuntimeExecutions で停止を確認 → (2) settleParkedTurnCancelled で
+      // cancelled/unknown の結果を記録 → (3) 観測できなかった実行の functionCallId を unobservedCalls に変換。
       if (!input.toolProfile || input.brokerOptions === undefined)
         throw new RecoveryDeclined();
       const stopped = await stopParkedRuntimeExecutions({
@@ -2447,6 +2882,8 @@ export async function settleInterruptedTurnRuntime(input: {
       // A settle that could not verify the park journaled nothing: its
       // contract names that a retry-inviting failure, never a completed
       // settle the tail and the caller's terminal record may build on.
+      // 駐車を確認できなかった決着は何も記録していない。その契約はこれを再試行を促す失敗と定めており、
+      // 後処理や呼び出し側の終端レコードが前提にしてよい完了済みの決着ではない。
       if (settleOutcome === 'not-runnable')
         throw new Error(
           'Interrupted turn settle cannot verify the park (authorization not runnable).',
@@ -2463,6 +2900,9 @@ export async function settleInterruptedTurnRuntime(input: {
       // stop — each outstanding run folds the live arm's abandoned answer,
       // the resolve moves the checkpoint past the wait, and the round's
       // never-reached calls pair off before the terminal record lands.
+      // エージェント待ち自身の対応版（R1-3）: 止めるべきランタイム実行は存在しない。未完了の各実行はライブ側の
+      // 放棄回答を畳み込み、resolve でチェックポイントを待ちの先へ進め、終端レコードが書かれる前にラウンドの
+      // 未到達呼び出しを対にする。
       const outstanding = (
         authorization.checkpoint.agentWait?.runs ?? []
       ).filter((run) => !run.consumed);
@@ -2479,6 +2919,10 @@ export async function settleInterruptedTurnRuntime(input: {
       // must never outlive its own settlement: an admitted orphan folds
       // the abandoned answer at once, never a deadline-less poll that
       // would hang the attach/redrive path it runs on (R3-1).
+      // この合流処理は引き継ぎの取り消しと同じように決着するので、自身の決着より長生きしてはならない:
+      // 受理済みの孤立呼び出しは即座に放棄回答を畳み込み、期限の無いポーリングで、これが走る attach/再駆動の
+      // 経路を止めてしまうことは決してない（R3-1）。
+      // 【補足】そのため作成直後に abort() した AbortController を signal として渡している（事前中断）。
       const settleFillAbort = new AbortController();
       settleFillAbort.abort();
       await fillParkedRoundAgentGaps({
@@ -2498,6 +2942,9 @@ export async function settleInterruptedTurnRuntime(input: {
       // each outstanding command run answers by what its own journal
       // committed, the resolve moves the checkpoint past the wait, and
       // the round's never-reached calls pair off from the same journal.
+      // H4e-b3 決定 14: こちらも止めるべきランタイム実行は無い。未完了の各コマンド実行は自身のジャーナルが
+      // コミットした内容で回答し、resolve でチェックポイントを待ちの先へ進め、ラウンドの未到達呼び出しは同じ
+      // ジャーナルから対にする。
       if (input.commands === undefined)
         throw new Error('Command wait checkpoint has no command funnel.');
       const outstanding = (
@@ -2530,6 +2977,8 @@ export async function settleInterruptedTurnRuntime(input: {
   }
   // The dead Turn's pending file-history obligation dies with it: keep
   // the snapshots, drop the marker, or every later load stays refused.
+  // 死んだターンの保留中ファイル履歴義務はターンとともに消える: スナップショットは保持し、マーカーを
+  // 削除する。そうしないと以降の読み込みがすべて拒否され続ける。
   const savedHistory = await readHostedFileHistory(input.session);
   if (savedHistory?.pendingTurn === input.promptId) {
     await commitHostedFileHistory(input.session, {
@@ -2548,6 +2997,9 @@ export async function settleInterruptedTurnRuntime(input: {
     // its wait advanced, its answer write faulted — leaves the retry at a
     // model-start phase with no wait left to detect, and a dangling
     // functionCall would make the resumed thread malformed (R8 P1).
+    // 死んだターンがまだ負う呼び出しには、毎回のパスで同じように冪等に回答する。試行をまたいで分割された決着
+    // （待ちは進んだが回答の書き込みが失敗した）は、検出すべき待ちが残っていないモデル開始フェーズに再試行を
+    // 残し、宙ぶらりんの functionCall は再開スレッドを不正にしてしまうため（R8 P1）。
     const approval = authorization.checkpoint.approval;
     const action =
       approval?.requestId === undefined
@@ -2572,6 +3024,8 @@ export async function settleInterruptedTurnRuntime(input: {
     // A Turn whose checkpoint never bound it — a batch of team calls and
     // background launches parks nothing — still owes its committed calls
     // their answers; core's orphan repair keeps answering the rest.
+    // チェックポイントに一度も束縛されなかったターン（チーム呼び出しとバックグラウンド起動のバッチは何も
+    // 駐車しない）も、コミット済みの呼び出しには回答を負う。残りは core の孤立呼び出し修復が回答し続ける。
     await answerCommittedTurnCalls({
       session: input.session,
       sessionId: input.sessionId,
@@ -2594,6 +3048,17 @@ export async function settleInterruptedTurnRuntime(input: {
   // release already tolerates. Every ready verdict whose trace still
   // names the interrupted Turn therefore hands that session back with
   // it, not only the wait arm's first pass (F13's acquire-first window).
+  //
+  // 日本語
+  // 取得したワークスペースに対して負う返却は、試行をまたいで分割された決着でも生き残る: チェックポイントを
+  // 進めてから回答前に死んだ最初の試行や、その後の決着失敗は、検出すべき待ちが残っていないモデル開始
+  // フェーズに再試行を残すが、死んだターンのランタイムセッションは何かが解放するまでリースを保持し続ける。
+  // また、どのチェックポイントもその識別を束縛する前にワークスペースを取得したターンでも生き残る（存在しない
+  // ランタイムセッションへの解放は 404 を返し、呼び出し側の解放は既にそれを許容している）。したがって、
+  // 痕跡がまだ中断ターンを指している ready 判定はすべて、待ち分岐の最初のパスだけでなく、そのセッションを
+  // 一緒に返却する（F13 の「先に取得する」隙間）。
+  // 【補足】Broker の runtimeSessionId として promptId を使う（ターン単位でランタイムセッションを取得する
+  // 方式のため）。
   if (
     broker === undefined &&
     input.brokerOptions !== undefined &&
@@ -2633,6 +3098,24 @@ export async function settleInterruptedTurnRuntime(input: {
  * retriable refusal, because a plain attach there stands a Session no
  * settlement route can pay (R10-2/R10-1 re-checks). Thrown errors are
  * transient: the caller keeps its plain retriable refusal for them.
+ *
+ * 日本語
+ * 代替ハーネス上で、駐車中のランタイムターンを照合（reconcile）する。継続用の読み込み（`passive: false`）は、
+ * 進行中の各実行を元の `executionCallId` で再ディスパッチし（Broker の永続レコードがそれを exactly-once に
+ * 保つ）、ツール結果をコミットし、呼び出し側が応答する前にチェックポイントを `results_ready` に到達させる。
+ * 受動的な読み込みは元のランタイムセッションを引き取り、取り消し経路のために実行状態を読む。ディスパッチは
+ * しない。失敗しうる読み取りより前にその引き取りを報告するので、回復レポートが返らなくても呼び出し側は
+ * リースを保持し続ける。
+ *
+ * 引き継ぎ可能な駐車状態は `recovered` を返し、決定的に回復不能なものは型付きの理由とともに `declined` を
+ * 返す。`inapplicable` は、通常の attach で済む 2 つの状態に絞られる: 要求中の承認（どちらの形でも。ユーザーが
+ * 永続的に解決できる）と、`turn_settled`（読み込みルートが欠けている終端レコードを自分で書いて決着させる
+ * （R11-2）か、投影が対応できなければ再試行可能に拒否する）。それ以外の駐車状態（`initial`、永続的に blocked
+ * なチェックポイント、モデル開始フェーズや未知のフェーズ、別のターンを指すチェックポイント）は、取り消し側で
+ * throw して呼び出し側の再試行可能な拒否になる。そこで通常の attach をすると、どの決着ルートも対応できない
+ * セッションが残ってしまうため（R10-2/R10-1 の再確認）。throw されたエラーは一時的なもので、呼び出し側はそれに
+ * 対して通常の再試行可能な拒否を返す。
+ * 【補足】呼び出し元: hosted-harness-session/takeover-routes.ts、session-open.ts（引き継ぎ時の読み込み）。
  */
 export async function recoverHostedRuntimeTurn(input: {
   session: ManagedSession;
@@ -2646,7 +3129,12 @@ export async function recoverHostedRuntimeTurn(input: {
    * model-start park whose open round holds only journal-only calls
    * answers them by what committed through these — the same shapes the
    * interrupted-Turn funnel settles. A call whose funnel this load does
-   * not hold keeps its typed decline instead of minting a false answer. */
+   * not hold keeps its typed decline instead of minting a false answer.
+   *
+   * 日本語
+   * 中断ターン決着の証拠合流処理（#13847）: 開いているラウンドがジャーナルのみの呼び出しだけを持つモデル開始
+   * フェーズの駐車は、これらを通じてコミット済みの内容で回答する（中断ターンの合流処理が決着させるのと同じ形）。
+   * この読み込みが合流処理を持っていない呼び出しは、偽の回答を捏造せず型付き拒否のままにする。 */
   children?: HostedChildAgentSession;
   teams?: HostedTeamSession;
   messages?: HostedSessionMessageSession;
@@ -2657,7 +3145,13 @@ export async function recoverHostedRuntimeTurn(input: {
    * first reply was lost): a failed re-acquire then says nothing about
    * the held lease, so the failure exits below must not release it — a
    * release persists RELEASED and wedges every later redrive on
-   * runtime_session_not_acquirable. */
+   * runtime_session_not_acquirable.
+   *
+   * 日本語
+   * 呼び出し元のセッションが、同じ駐車ターンの以前の回復で既にランタイムのリースを保持している場合に
+   * 設定する（最初の応答が失われて再応答された読み込み）。このとき再取得の失敗は保持中のリースについて
+   * 何も示さないので、以下の失敗時の出口はそれを解放してはならない。解放は RELEASED を永続化し、以降の
+   * 再駆動をすべて runtime_session_not_acquirable で行き詰まらせてしまう。 */
   leaseAlreadyHeld?: boolean;
 }): Promise<HostedRuntimeRecoveryOutcome> {
   const { session, promptId, passive } = input;
@@ -2665,6 +3159,9 @@ export async function recoverHostedRuntimeTurn(input: {
   // below whose park the durable journal can disprove hands the same
   // funnel-honest call — named once so a later argument or precondition
   // can never drift the arms apart.
+  // ジャーナルのみの決着（#13847）への唯一の入口: 永続ジャーナルが駐車を反証できる以下の拒否分岐はすべて、
+  // 同じ合流処理に忠実な呼び出しを渡す。一度だけ名前を付けておくことで、後から引数や前提条件が変わっても
+  // 分岐間で食い違わないようにしている。
   const tryJournalOnlySettle = () =>
     settleJournalOnlyInterruptedTurn({
       session,
@@ -2683,6 +3180,11 @@ export async function recoverHostedRuntimeTurn(input: {
   // caller's retriable refusal instead of answering inapplicable (R11):
   // a plain attach on these shapes stands a Session no settlement route
   // can pay — no live waiter, no projection, only a durable-looking 200.
+  // チェックポイントがまだ無い送信済みプロンプトは最初のモデルラウンドで駐車しており、チェックポイントが
+  // もう解析できないものも駆動できない。以下の取り消し側の応答は、inapplicable を返す代わりに意図的に
+  // throw して呼び出し側の再試行可能な拒否にする（R11）: これらの形で通常の attach をすると、どの決着ルートも
+  // 対応できないセッションが残る（生きた待機者も投影も無く、永続的に見える 200 だけがある）。
+  // 【補足】ここから先は「実行許可の状態 → チェックポイントの対象ターン → フェーズ」の順に分類していく。
   if (authorization.status === 'initial') {
     if (passive) throw new Error('Parked in the first model round');
     const journalSettled = await tryJournalOnlySettle();
@@ -2700,6 +3202,8 @@ export async function recoverHostedRuntimeTurn(input: {
     }
     // A store glitch while reading the staged state erased into the same
     // status as a durable verdict: transient, so the caller retries.
+    // ステージ済み状態の読み込み中のストアの不調が、永続判定と同じ状態に消えたもの。一時的なので呼び出し側が
+    // 再試行する。
     if (isTransientStoreBlock(authorization))
       throw new Error(
         authorization.message ??
@@ -2708,6 +3212,8 @@ export async function recoverHostedRuntimeTurn(input: {
     // A reason this file does not know is not proven durable, and only a
     // durable verdict may end a Turn: stay retriable so a reason core adds
     // later cannot silently become a terminal failure.
+    // このファイルが知らない理由は永続的と証明されておらず、ターンを終わらせてよいのは永続判定だけ。
+    // 再試行可能なままにして、core が後で追加する理由が黙って終端失敗にならないようにする。
     throw new Error(
       authorization.message ??
         `Checkpoint read was blocked (${authorization.reason})`,
@@ -2722,6 +3228,8 @@ export async function recoverHostedRuntimeTurn(input: {
     // A checkpoint that never bound the Turn is the yolo journal-only
     // shape (#13847): no wait checkpointed the interrupted Turn, so its
     // crash left a runnable checkpoint that names nothing.
+    // ターンを一度も束縛しなかったチェックポイントは、yolo のジャーナルのみの形（#13847）: どの待ちも中断ターンを
+    // チェックポイントに記録していないので、そのクラッシュは何も指さない実行可能なチェックポイントを残した。
     if (checkpoint.identity.turnId === null) {
       const journalSettled = await tryJournalOnlySettle();
       if (journalSettled !== undefined) return journalSettled;
@@ -2742,6 +3250,14 @@ export async function recoverHostedRuntimeTurn(input: {
     // and a drive takeover for a DECIDED wait resolves it through the
     // wait's own gate so the continuation below runs on facts, not on
     // the copy the dead owner left behind (P1-2).
+    //
+    // 日本語
+    // 古いチェックポイントのコピーは承認待ちについての権威ではない。所有者が死んだときは永続的な Action
+    // レコードが権威である。まだ requested のレコードはユーザーが所有する待ちであり判定ではないので、
+    // inapplicable を返して解決が永続的に書き込まれるのに任せる（D3）。それ以外は待ちが既に終わったことを意味する:
+    // 引き継ぎのシグナルが無ければ死んだ待ちは一時的にしか収束できず（ルートの拒否）、CANCELLING ではその決着は
+    // この呼び出しより前に書かれている。そして決定済み（DECIDED）の待ちに対する駆動引き継ぎは、待ち自身の
+    // ゲートを通してそれを解決するので、以下の継続は死んだ所有者が残したコピーではなく事実に基づいて動く（P1-2）。
     if (
       checkpoint.approval !== null &&
       checkpoint.approval.state === 'requested'
@@ -2755,11 +3271,17 @@ export async function recoverHostedRuntimeTurn(input: {
       // its own gate when the boundary exists (the continuation below
       // runs on the fresh check); an undecided one is transient (its
       // terminal honest answer is the route's refusal, not my mint).
+      // ユーザーが所有する待ちは終わった: 決定済みの待ちは、境界が存在すれば自身のゲートを通して進む（以下の
+      // 継続は新しい確認に基づいて動く）。未決定のものは一時的（その正直な終端回答はルートの拒否であり、
+      // ここで捏造するものではない）。
       if (actionState === 'decided') {
         // A drive takeover advances the wait through its own gate (it's
         // the only rider who may add a checkpoint here: a cancellation
         // never crosses it — an earlier version leaked one passively and
         // the journal's verify path had to eat a foreign wait).
+        // 駆動引き継ぎは自身のゲートを通して待ちを進める（ここでチェックポイントを追加してよい唯一の主体。
+        // 取り消しは決してそれを越えない。以前の版は受動的に 1 つ漏らしてしまい、ジャーナルの検証経路が
+        // 他者の待ちを飲み込まねばならなかった）。
         if (!passive) {
           const resolved = await createManagedHarnessHandle(session)
             .resolveDurableWait()
@@ -2793,6 +3315,16 @@ export async function recoverHostedRuntimeTurn(input: {
     // past its last fold (every run consumed, a model round owed) — a
     // crash there must never fall back to model_start, or the settled
     // work would be read as a false terminal.
+    //
+    // 日本語
+    // エージェント待ち（#13708）: 畳み込みは continue/cancel ルートの再開分岐に属する（そちらがターンのコミット
+    // チャネル、インラインの収まり判定、消費集合を所有する）ので、回復処理は分類するだけ。レポートは待ち実行を
+    // そのまま映す: 消費済みの実行は settled、未完了の実行は executing として読む。それらの結果は常に known:
+    // リレー台帳が待機中の子を観測可能に保ち、コーディネーターの unknown 結果ゲートはこのフェーズで決して
+    // 発火してはならない。ランタイムのリースは負わない（待ちは Broker のバインディングを持たない）。
+    // model_output_committed で持ち越されたグループは、最後の畳み込みのわずか後の同じ待ち（全実行消費済み、
+    // モデルラウンドが未実施）であり、そこでのクラッシュが model_start に戻ってはならない。さもないと決着済みの
+    // 作業が偽の終端として読まれてしまう。
     if (harnessCheckpointIsAgentWait(checkpoint)) {
       return recovered({
         promptId,
@@ -2813,6 +3345,8 @@ export async function recoverHostedRuntimeTurn(input: {
         // Always drivable: every run reads known by construction, and the
         // fold belongs to the continue/cancel route's resume arm in every
         // case — unlike a driven await_runtime report still in flight.
+        // 常に駆動可能: 構造上すべての実行が known と読め、畳み込みはどの場合も continue/cancel ルートの
+        // 再開分岐に属する（まだ実行中の駆動 await_runtime レポートとは異なる）。
         drivable: true,
       });
     }
@@ -2822,6 +3356,10 @@ export async function recoverHostedRuntimeTurn(input: {
     // known. No Runtime lease is owed on this load either: the wait owns
     // no Broker binding; the mount the checkpoint names a Turn took in an
     // earlier batch returns with its resume, not with the report.
+    // H4e-b3: コマンド待ちはエージェント待ちとまったく同じように分類する。畳み込み済みの実行は settled、
+    // 未完了の実行は executing として読み、その返信はリレーの永続的な証拠なので、すべての結果が known。
+    // この読み込みでもランタイムのリースは負わない（待ちは Broker のバインディングを持たない）。チェック
+    // ポイントが示す、以前のバッチでターンが取得したマウントは、レポートではなく再開とともに返却される。
     if (harnessCheckpointIsCommandWait(checkpoint)) {
       return recovered({
         promptId,
@@ -2842,6 +3380,8 @@ export async function recoverHostedRuntimeTurn(input: {
         // Always drivable, exactly like the agent wait above: every run
         // reads known by construction and the fold belongs to the
         // continue/cancel route's resume arm.
+        // 上のエージェント待ちとまったく同じく常に駆動可能: 構造上すべての実行が known と読め、畳み込みは
+        // continue/cancel ルートの再開分岐に属する。
         drivable: true,
       });
     }
@@ -2851,6 +3391,10 @@ export async function recoverHostedRuntimeTurn(input: {
     // directly (it writes the missing terminal record itself now, or
     // refuses retriably when the projection cannot pay — R11-2). Never a
     // decline the coordinator would stamp as a false terminal (R8-2).
+    // チェックポイント上は決着済みだが、ジャーナルには決着が書かれなかった: 完了しているので失敗として記録しては
+    // ならない。inapplicable を返すことで、読み込みルートが直接投影する唯一のケースを渡す（ルートは欠けている
+    // 終端レコードを自分で書くか、投影が対応できなければ再試行可能に拒否する。R11-2）。コーディネーターが偽の
+    // 終端として刻むような拒否には決してしない（R8-2）。
     if (checkpoint.continuation.phase === 'turn_settled') return inapplicable();
     if (HARNESS_MODEL_START_PHASES.has(checkpoint.continuation.phase)) {
       if (passive)
@@ -2861,18 +3405,24 @@ export async function recoverHostedRuntimeTurn(input: {
       // background launches or team calls committed no wait a takeover
       // can drive, so the crash left the Turn here — answerable from
       // the journal, never a terminal decline.
+      // 束縛されたターン自身のジャーナルのみの駐車（#13847）: バックグラウンド起動やチーム呼び出しのバッチは
+      // 引き継ぎが駆動できる待ちを何もコミットしなかったので、クラッシュがターンをここに残した。ジャーナル
+      // から回答可能であり、終端の拒否にはしない。
       const journalSettled = await tryJournalOnlySettle();
       if (journalSettled !== undefined) return journalSettled;
       return declined('model_start');
     }
     // A phase outside the model-start vocabulary is not one a takeover
     // may drive: classify by the durable verdict rather than by name.
+    // モデル開始の語彙に含まれないフェーズは引き継ぎが駆動してよいものではない: 名前ではなく永続判定で分類する。
     if (passive)
       throw new Error(
         `Parked at an unknown phase (${checkpoint.continuation.phase})`,
       );
     return declined('checkpoint_blocked');
   }
+  // 【補足】ここに来るのは await_runtime / results_ready フェーズ。チェックポイントのランタイム実行項目を
+  // 対象に、元のランタイムの Broker を組み立てて照合する。
   const items = (checkpoint.tools?.items ?? []).filter(
     (item) => item.outcomeSource === 'runtime',
   );
@@ -2890,10 +3440,14 @@ export async function recoverHostedRuntimeTurn(input: {
     // a deterministic function of the journal, never a retry-later. A
     // cancellation-only load needs no rebuild at all: it settles the Turn
     // through the cancel route's own fences.
+    // チェックポイントの実行を永続的に再構築できない（引数が無い、所有者間で引数の種類が食い違う、所有権が
+    // 分かれている）。これはジャーナルから決定的に導かれ、後で再試行すれば済むものではない。取り消し専用の
+    // 読み込みは再構築をまったく必要としない: cancel ルート自身のフェンスを通してターンを決着させる。
     if (cause instanceof RecoveryDeclined)
       return passive ? inapplicable() : declined('batch_not_durable');
     throw cause;
   }
+  // 【補足】states: executionCallId → 判明した実行状態（undefined は unknown）。最後にレポートへ変換する。
   const pending = items.filter((item) => item.state === 'in_progress');
   const states = new Map<
     string,
@@ -2916,6 +3470,17 @@ export async function recoverHostedRuntimeTurn(input: {
     // The continuation takeover keeps its #13083 handback discipline for
     // now — whether the same wedge reasoning applies there is a recorded
     // follow-up, not settled by this change.
+    //
+    // 日本語
+    // 代替の Broker は、自分が引き取ったランタイムセッションについてしか status・cancel・release に応答しない
+    // ので、取り消し経路はまず死んだ所有者のセッションに再接続する。取得（acquire）は何もディスパッチしない。
+    //
+    // 受動的な経路は補償的な解放を決して行わない: 解放はレコードを RELEASED として永続化し、同じ識別での
+    // 再試行された acquire はすべて 409 runtime_session_not_acquirable で競合し、登録前に throw した読み込みは
+    // ルートが返却できる所有者を残さない。代わりに引き取りは再試行される引き継ぎに対する義務として残り、
+    // 引き継ぎはサーバー側で冪等に同じ識別の READY セッションを再取得する。正常にレポートした読み込みは、
+    // リースを cancel ルートへ引き渡す。継続用の引き継ぎは当面 #13083 の返却規律を保つ。同じ行き詰まりの
+    // 理屈がそちらにも当てはまるかは記録済みの追跡課題であり、この変更では決着していない。
     try {
       await broker.acquire();
       acquiredRuntime = true;
@@ -2928,12 +3493,18 @@ export async function recoverHostedRuntimeTurn(input: {
       // terminally abandoned, and the status route answers those from the
       // durable ledger without a live Session. Defer to the per-execution read
       // below: only an all-abandoned park may settle over this refusal.
+      // #17542: 帯域外の終了により、世代は喪失の証拠付きで LOST になったが書き込み側の停止証明が無いので、
+      // Broker は代替を用意せず引き取りを拒否する。その実行は終端的に abandoned かもしれず、status ルートは
+      // 生きたセッション無しに永続台帳からそれらに応答する。以下の実行単位の読み取りに委ねる: この拒否を
+      // 越えて決着してよいのは、全実行が abandoned の駐車だけ。
       runtimeLostRefusal = cause;
     }
   }
   // The lost tolerance exists only to read an all-abandoned pending park. With
   // no in-progress execution there is no abandoned fence to prove, so the
   // refusal stands and the load parks exactly as it did before the tolerance.
+  // 喪失の許容は、全実行 abandoned の保留中駐車を読むためだけに存在する。進行中の実行が無ければ証明すべき
+  // abandoned フェンスも無いので、拒否はそのまま残り、読み込みは許容導入前とまったく同じく駐車する。
   if (runtimeLostRefusal !== undefined && pending.length === 0) {
     throw runtimeLostRefusal;
   }
@@ -2946,6 +3517,9 @@ export async function recoverHostedRuntimeTurn(input: {
           // proves the execution stopped without a witness; any other state
           // (or a read that cannot answer) keeps the lost refusal so the load
           // parks rather than settling over a writer that may still be live.
+          // 生きたセッションを引き取れない: 死んだランタイムに問い合わせず、永続レコードだけを読む。実行が
+          // 目撃者無しに停止したことを証明するのは終端の abandoned フェンスだけ。それ以外の状態（または応答
+          // できない読み取り）は喪失拒否を保ち、まだ生きているかもしれない書き込み側の上で決着せずに駐車する。
           const status = await broker
             .status(item.executionCallId)
             .catch(() => undefined);
@@ -2958,6 +3532,9 @@ export async function recoverHostedRuntimeTurn(input: {
         // nobody refreshes. A settled answer becomes observable, a terminal
         // fence keeps its abandoned distinction, and an answer the Runtime
         // still cannot prove stays unknown.
+        // レコードが UNKNOWN なのは、死んだ所有者が報告しなかっただけかもしれない: 誰も更新しない状態を
+        // 読む代わりに、元のランタイムに一度問い合わせる（reconcile: true）。settled の応答は観測可能になり、
+        // 終端フェンスは abandoned の区別を保ち、ランタイムがまだ証明できない応答は unknown のまま。
         const status = await broker
           .status(item.executionCallId, { reconcile: true })
           .catch((cause) => {
@@ -2967,6 +3544,8 @@ export async function recoverHostedRuntimeTurn(input: {
         // Only a still-reconcilable unknown reports as failing to account
         // for the execution; a terminally fenced abandoned record keeps its
         // distinction so the coordinator can cancel over it.
+        // 実行を説明できないと報告するのは、まだ照合可能な unknown だけ。終端的にフェンスされた abandoned
+        // レコードは区別を保ち、コーディネーターがその上で取り消せるようにする。
         states.set(
           item.executionCallId,
           status === undefined || status.state === 'unknown'
@@ -2977,6 +3556,10 @@ export async function recoverHostedRuntimeTurn(input: {
     } else {
       // The Shell profile's drives need the original publisher, which a
       // replacement cannot rebuild; refuse rather than risk a replay.
+      // Shell プロファイルの駆動には元の発行者（publisher）が必要で、代替はそれを再構築できない。
+      // 再実行の危険を冒すより拒否する。
+      // 【補足】以下は継続用（passive: false）の経路: ランタイムを取得し、保存済み引数で各実行を元の
+      // executionCallId のまま再ディスパッチし（Broker 側で exactly-once）、結果を記録して解決する。
       if (pending.some((item) => item.toolName === 'run_shell_command')) {
         return declined('shell_in_flight');
       }
@@ -2986,6 +3569,8 @@ export async function recoverHostedRuntimeTurn(input: {
         const harness = createManagedHarnessHandle(session);
         // A write-then-resolve crash window must not journal a tool_result
         // twice when the recovery retries: collect what is already durable.
+        // 書き込み後・解決前にクラッシュする隙間があっても、回復の再試行で tool_result を二重に記録しては
+        // ならない: 既に永続化されたものを集める。
         const journaled = await journaledToolResultIds(session, promptId);
         const intents = new Map(
           session.authority
@@ -3018,12 +3603,16 @@ export async function recoverHostedRuntimeTurn(input: {
               // A record the dead owner left UNKNOWN is reconciled once:
               // its settled answer is journaled below, and anything still
               // unproved is reported unknown instead of re-dispatched.
+              // 死んだ所有者が UNKNOWN のまま残したレコードは一度だけ照合する: settled の応答は下で
+              // ジャーナルに記録し、まだ証明されないものは再ディスパッチせず unknown と報告する。
               true,
             )
             .catch((cause) => {
               if (isTerminalUnknownRejection(cause)) {
                 // Fenced permanently: the outcome can never be observed, so
                 // the report keeps it for the cancel route to settle.
+                // 恒久的にフェンスされた: 結果は決して観測できないので、レポートに残して cancel ルートに
+                // 決着させる。
                 states.set(item.executionCallId, { state: 'abandoned' });
                 return undefined;
               }
@@ -3057,6 +3646,8 @@ export async function recoverHostedRuntimeTurn(input: {
                 message: { role: 'user', parts: candidate },
               }),
             ) <= HTTP_MANAGED_SESSION_STORE_CONTRACT.maxInlineResourceBytes;
+          // 【補足】fits: 結果がセッションストアのインライン上限に収まるか。glob は切り詰めを試み、
+          // それでも収まらなければ本文を省略したエラー応答（outputOmitted: true）に差し替える。
           if (item.toolName === 'glob' && !fits(parts)) {
             const truncated = truncateHostedGlobResponse(parts, fits);
             if (truncated) {
@@ -3068,6 +3659,8 @@ export async function recoverHostedRuntimeTurn(input: {
           if (!fits(parts)) {
             // Mirror the live turn's durable ceiling: keep the settled outcome
             // but omit an oversized body rather than replaying the execution.
+            // ライブのターンの永続上限を模倣する: 決着した結果は保ちつつ、実行を再実行するのではなく大きすぎる
+            // 本文を省略する。
             const omitted = convertToFunctionErrorResponse(
               item.toolName,
               item.functionCallId,
@@ -3117,6 +3710,9 @@ export async function recoverHostedRuntimeTurn(input: {
         // The caller only learns about the lease from a returned report, so
         // every failure exit here must give it back first — unless the
         // Session already held it before this call (see leaseAlreadyHeld).
+        // 呼び出し側は返されたレポートからしかリースを知らないので、ここでのすべての失敗出口は先にリースを
+        // 返却しなければならない。ただしこの呼び出し以前からセッションがリースを保持していた場合は除く
+        // （leaseAlreadyHeld 参照）。
         if (!input.leaseAlreadyHeld) {
           await broker.release().catch((releaseCause) => {
             writeStderrLineSafe(
@@ -3134,6 +3730,8 @@ export async function recoverHostedRuntimeTurn(input: {
     // Nothing is left to drive, but the dead owner still holds the Runtime
     // Session it prepared these executions in. Re-attach to it so the
     // terminal route can release the Workspace for other Sessions.
+    // 駆動すべきものは何も残っていないが、死んだ所有者はこれらの実行を準備したランタイムセッションをまだ
+    // 保持している。それに再接続し、終端ルートが他のセッションのためにワークスペースを解放できるようにする。
     try {
       await broker.acquire();
       acquiredRuntime = true;
@@ -3142,6 +3740,9 @@ export async function recoverHostedRuntimeTurn(input: {
       // may exist rather than stranding it — unless the Session already holds
       // the lease (leaseAlreadyHeld), where nothing is uncertain and the
       // release would only persist RELEASED against every later redrive.
+      // acquire の応答が失われるとリースは不確かになる: 置き去りにせず、存在するかもしれないものを返却する。
+      // ただしセッションが既にリースを保持している場合（leaseAlreadyHeld）は不確かなものは何も無く、解放は
+      // 以降のすべての再駆動に対して RELEASED を永続化するだけになる。
       if (!input.leaseAlreadyHeld)
         await broker.release().catch((releaseCause) => {
           writeStderrLineSafe(
@@ -3151,6 +3752,7 @@ export async function recoverHostedRuntimeTurn(input: {
       throw cause;
     }
   }
+  // 【補足】決着処理の後に実行許可を読み直し、最終的なチェックポイントからレポートを作る。
   let finalAuthorization;
   try {
     finalAuthorization = await session.authority.harnessRunAuthorization();
@@ -3160,6 +3762,9 @@ export async function recoverHostedRuntimeTurn(input: {
     // the READY identity idempotently, while a release would wedge it. A
     // lease the Session already held before this call stays held for the
     // same reason (leaseAlreadyHeld).
+    // 失敗した継続はリースを返却する。ただし受動的な読み込みは返却してはならない（上の引き取りのコメント参照）:
+    // その再試行される引き継ぎは READY の識別を冪等に再取得するが、解放はそれを行き詰まらせる。この呼び出し
+    // 以前からセッションが保持していたリースも同じ理由で保持したままにする（leaseAlreadyHeld）。
     if (acquiredRuntime && !passive && !input.leaseAlreadyHeld) {
       await broker.release().catch((releaseCause) => {
         writeStderrLineSafe(
@@ -3173,6 +3778,7 @@ export async function recoverHostedRuntimeTurn(input: {
   if (finalAuthorization.status !== 'runnable') {
     // Same split as the catch above: only the continuation path hands its
     // lease back here; a passive load leaves the adoption owed.
+    // 上の catch と同じ分け方: ここでリースを返却するのは継続経路だけ。受動的な読み込みは引き取りを義務として残す。
     if (acquiredRuntime && !passive && !input.leaseAlreadyHeld) {
       await broker.release().catch((releaseCause) => {
         writeStderrLineSafe(
@@ -3192,6 +3798,8 @@ export async function recoverHostedRuntimeTurn(input: {
     // A durable verdict re-read after settling is the same fact as the
     // pre-settle one, so it carries the same reason instead of blaming the
     // settlement for a checkpoint that no longer parses.
+    // 決着後に読み直した永続判定は決着前のものと同じ事実なので、もう解析できないチェックポイントを決着処理の
+    // せいにせず、同じ理由（checkpoint_blocked）を返す。
     if (
       finalAuthorization.status === 'blocked' &&
       isDurableBlockedVerdict(finalAuthorization)
@@ -3203,6 +3811,8 @@ export async function recoverHostedRuntimeTurn(input: {
     // is not proven durable, and only a durable verdict may end the Turn
     // — stay retriable rather than terminalizing on
     // 'unresolved_after_settle'.
+    // 決着前の読み取りと同じ規則: このファイルが知らない理由は永続的と証明されておらず、ターンを終わらせて
+    // よいのは永続判定だけ。'unresolved_after_settle' で終端化せず、再試行可能なままにする。
     throw new Error(
       finalAuthorization.status === 'blocked'
         ? (finalAuthorization.message ??
@@ -3210,6 +3820,7 @@ export async function recoverHostedRuntimeTurn(input: {
         : 'Checkpoint became unavailable before the re-read settled',
     );
   }
+  // 【補足】各実行を known/unknown に変換する。チェックポイント上 settled か、states に状態があれば known。
   const finalCheckpoint = finalAuthorization.checkpoint;
   const executions: HostedRuntimeRecoveryExecution[] = items.map((item) => {
     const state = states.get(item.executionCallId);
@@ -3247,6 +3858,9 @@ export async function recoverHostedRuntimeTurn(input: {
     report,
     // The marker arms only for a report the coordinator can drive:
     // everything answered known, and a drive report reached results_ready.
+    // マーカーはコーディネーターが駆動できるレポートに対してだけ設定される: すべてが known で回答され、
+    // 駆動用レポートは results_ready に達していること。
+    // 【補足】`true as const` はリテラル型 true として扱わせる指定（判別可能ユニオンの acquiredRuntime 用）。
     drivable:
       executions.every((execution) => execution.outcome === 'known') &&
       (passive || report.phase === 'results_ready'),

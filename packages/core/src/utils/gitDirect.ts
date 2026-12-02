@@ -47,7 +47,7 @@ import { createDebugLogger } from './debugLogger.js';
  */
 
 const SHORT_SHA_LENGTH = 7;
-// 【補足】detached HEAD のときに表示する短縮 SHA の桁数（`git log --oneline` と同じ 7 桁）。
+// 【補足】detached HEAD のときに表示する短縮 SHA の桁数（git の短縮 SHA の既定の最小桁数と同じ 7 桁）。
 
 // Failure returns are intentionally silent for the common cases (not a repo, no
 // HEAD): a status-line display must not log-spam. Only the unexpected paths
@@ -105,6 +105,7 @@ const INVALID_REF_CHARS = /[\x00-\x20\x7f-\x9f\u200b-\u200d\u2028\u2029\u202a-\u
  * `..`（パストラバーサル）、`@{`、`.lock` 接尾辞、そして git 自身が禁止する
  * 制御文字・空白・特殊文字を拒否する。
  * 【補足】readGitHead() から呼ばれ、HEAD 内の `ref: refs/heads/<branch>` の <branch> 部分を検証する。
+ * ほかに ./git-branches.ts、./git-remotes.ts、packages/cli/src/serve/routes/workspace-git-branches.ts でも使われる。
  */
 export function isValidRefName(name: string): boolean {
   // 'HEAD' is ambiguous with a detached HEAD and git rejects it as a branch name.

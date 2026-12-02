@@ -4,6 +4,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: Config.initialize() が、セッションの「実行エンジン（execution engine: 'legacy' / 'managed'）」の
+// 所有者情報を、副作用（フック・MCP・ツールの起動）より前に記録・検証することを確かめるテスト。
+// 新規セッションでは transcript（JSONL）の先頭に session_execution_engine システムレコードを書き、
+// 復元（resume）時は packages/core/src/services/session-execution-engine.ts の判定結果を使って、
+// 別エンジンのセッションや所有者を証明できないセッションの実行を拒否する。
+// 実ファイルシステム上の一時ディレクトリに transcript を書き出して確認する。
+
 import { mkdir, mkdtemp, readFile, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -24,6 +31,8 @@ const SESSION_ID = '3f2504e0-4f89-41d3-9a0c-0305e82c3301';
 let root: string;
 let projectDir: string;
 
+// 【補足】テストごとに一時ディレクトリを作り、Storage のランタイム保存先（transcript の書き込み先）をそこへ向ける。
+// afterEach で既定（null）に戻して削除し、他テストへの影響を防ぐ。
 beforeEach(async () => {
   root = await mkdtemp(path.join(os.tmpdir(), 'qwen-config-engine-'));
   projectDir = path.join(root, 'project');
@@ -57,6 +66,9 @@ function createConfig(params: Partial<ConfigParameters>): Config {
 // 日本語
 // フック、MCP、ツールの初期化が始まる直前で停止し、
 // その時点のトランスクリプトの内容を返す。
+// 【補足】private メソッド initializeInternal() を spy で差し替え、本当の初期化（副作用）の代わりに
+// 「到達したか」と「その時点の transcript ファイルの内容（無ければ undefined）」を記録する。
+// これにより「所有者の記録が副作用より前に行われたか」を観測できる。
 async function initializeUntilSideEffects(
   config: Config,
 ): Promise<{ reached: boolean; transcript?: string }> {
@@ -77,6 +89,8 @@ async function initializeUntilSideEffects(
   return observed;
 }
 
+// 【補足】復元用の投影（SessionRestoreProjection: 既存 transcript から読み出した再開用データ）を最小構成で作る。
+// executionEngine を渡したときだけ、その所有者判定結果をプロパティとして含める（条件付きスプレッド）。
 function restoreProjection(
   executionEngine: SessionExecutionEngineState | undefined,
 ): SessionRestoreProjection {
@@ -106,6 +120,9 @@ const snapshot = {
 };
 
 describe('Config session execution engine', () => {
+  // 【補足】新規セッションでは、書き込みリース（sessionWriterLease: 同じ transcript への同時書き込みを防ぐ排他）の
+  // 有無にかかわらず、副作用の前に transcript の 1 行目として所有者レコード（engine: 'legacy'）が書かれ、
+  // それを読み直すと 'verified'（所有者確認済み）と判定されることを確認する。
   it.each([
     ['without', {}],
     [
@@ -155,6 +172,8 @@ describe('Config session execution engine', () => {
     },
   );
 
+  // 【補足】会話の記録が無効なら transcript 自体を作らない。また、ペアのホスト（ACP 等）が
+  // sessionExecutionEngine を指定していない Config でも所有者を記録しない。
   it('writes no owner when chat recording is off', async () => {
     const config = createConfig({
       chatRecording: false,
@@ -176,6 +195,8 @@ describe('Config session execution engine', () => {
     });
   });
 
+  // 【補足】復元時、transcript 自身の内容で選択中のエンジン（legacy）の所有と確認できれば初期化を続行し、
+  // 新たな所有者レコードは書かない（transcript は undefined のまま）。
   it('restores a transcript whose own snapshot proves the selected owner', async () => {
     const projection = restoreProjection({
       sessionId: SESSION_ID,
@@ -220,6 +241,8 @@ describe('Config session execution engine', () => {
     ],
     ['no owner proof', undefined, 'ownership was not verified'],
   ])(
+    // 【補足】復元を拒否する 3 パターン: 別エンジン（managed）の所有、所有者が矛盾していて証明不能、所有者の証明なし。
+    // いずれも SessionExecutionEngineError で失敗し、initializeInternal（副作用）に到達せず、transcript も作られない（ENOENT）。
     'refuses a restore owned by %s before side effects',
     async (_name, executionEngine, reason) => {
       const projection = restoreProjection(executionEngine);

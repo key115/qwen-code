@@ -85,6 +85,7 @@ function equalsRepoRelativeCaseAware(a: string, b: string): boolean {
 
 // 【補足】git ルート相対のパス nf が、ディレクトリ rg（git ルートからクロールディレクトリへの相対パス）
 // 配下にあれば、その接頭辞 `rg/` を除いた残りを返す。配下でなければ（または残りが空なら）null。
+// Windows/macOS では、完全一致しなければ大文字小文字を無視した比較も試す。
 // 例: nf='packages/core/a.ts', rg='packages/core' → 'a.ts'
 // 【補足】変数名 rg は ripgrep ではなく「relative git（root）」の意と思われる【推測】。
 function sliceAfterGitPathspecPrefix(nf: string, rg: string): string | null {

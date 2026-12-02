@@ -13,7 +13,18 @@
  * confirm (off) → restoring — with the same scroll window, turn rows,
  * option details, '─' separators, and footer hints. The pure helpers and
  * the state machine are exported for unit testing.
+ *
+ * 日本語
+ * ink の RewindSelector（ui/components/RewindSelector.tsx）と同等の OpenTUI 版。複数段階の巻き戻しフロー
+ * 「選択リスト → 復元オプション（ファイルチェックポイント有効時）または従来の Y/N 確認（無効時）→ 復元中」を、
+ * 同じスクロール窓・ターン行・オプション詳細・'─' 区切り線・フッターのヒントで再現する。
+ * 純粋なヘルパーと状態機械は単体テスト用に export している。
  */
+
+// 【補足】このファイルの役割: /rewind ダイアログの描画とキー操作を担う React コンポーネント
+// OpentuiRewindSelector を提供する。状態遷移ロジックは session-rewind-model.ts に分離されており、
+// ここでは useReducer でそれを使う。opentui-dialog-mount.tsx からマウントされ、ユーザーが
+// 復元方法を決めると onRewind(turn, option) コールバックで実際の巻き戻し処理を呼び出し側に委ねる。
 
 import { useEffect, useReducer, useRef, useState } from 'react';
 import { useKeyboard, useTerminalDimensions } from '@opentui/react';
@@ -28,7 +39,10 @@ import { DialogFrame, dialogContentWidth } from './dialogs-shared.js';
 import { chromeRows, scrollDialogLayout, wrappedRows } from './dialogs-core.js';
 import { REWIND_MAX_VISIBLE_ITEMS } from './session-rewind-model.js';
 
+// 【補足】onRewind に渡される復元方法。'cancel' は型上は含むが、実際は onRewind には渡されない（キャンセルは back 扱い）。
 export type RestoreOption = 'both' | 'conversation' | 'code' | 'cancel';
+
+// 【補足】session-rewind-model.ts の型・関数をこのモジュールからも再 export し、既存の import 先を保つ。
 
 export { REWIND_MAX_VISIBLE_ITEMS };
 export {
@@ -58,6 +72,9 @@ import {
   stepRestoreOption,
 } from './session-rewind-model.js';
 
+// 【補足】props: turns=履歴中のユーザーターン、availableTerminalHeight=ダイアログに使える行数、
+// fileCheckpointingEnabled=ファイルの復元が可能か、getDiffStats=ターン以降のファイル差分統計を非同期取得する関数、
+// onRewind=復元実行（Promise を返してよい。reject されたら選択に戻る）、onCancel=ダイアログを閉じる。
 export interface OpentuiRewindSelectorProps {
   turns: readonly RewindTurn[];
   availableTerminalHeight?: number;
@@ -75,6 +92,8 @@ export function OpentuiRewindSelector(props: OpentuiRewindSelectorProps) {
   const contentWidth = dialogContentWidth(width);
   const regionHeight = clampDialogHeight(props.availableTerminalHeight);
 
+  // 【補足】useReducer の第 3 引数は初期化関数。createRewindState(userTurns.length) で初期状態を作る
+  // （初回レンダー時のみ評価される）。
   const [state, dispatch] = useReducer(
     rewindReducer,
     userTurns.length,
@@ -116,6 +135,9 @@ export function OpentuiRewindSelector(props: OpentuiRewindSelectorProps) {
           'File restore is unavailable for this turn (no captured file changes, or this turn predates the current session).',
         );
   const optionPhase = !picking && !legacyConfirm;
+  // 【補足】ダイアログのレイアウト計算。タイトル・フッター・プレビュー・警告文が占める行数（chrome）と、
+  // 本文（ターン一覧は 1 項目 2 行＝項目+空行、確認時は警告文の折り返し行数、オプション時はオプション数）から、
+  // 端末の高さに収まる本文行数と、収まらないときのコンパクト表示（compact）を決める。
   const layout = scrollDialogLayout(
     regionHeight,
     chromeRows({
@@ -163,6 +185,8 @@ export function OpentuiRewindSelector(props: OpentuiRewindSelectorProps) {
       </text>
     </>
   );
+  // 【補足】ラベルが実際に意味のある形で描画されたか（幅不足で「…」だけになっていないか）を判定する。
+  // 見えていない項目を Enter で決定してしまう事故を防ぐため、決定キーの前に必ずチェックする。
   const hasPaintedLabel = (label: string, source: string) =>
     label.trim().length > 0 &&
     (label === source.split(/\r?\n/, 1)[0] ||
@@ -199,11 +223,21 @@ export function OpentuiRewindSelector(props: OpentuiRewindSelectorProps) {
   // arrow auto-repeat followed by Enter would restore the wrong thing. The
   // handler advances this itself and the render below keeps it in step with
   // the resets the reducer performs.
+  //
+  // 日本語
+  // レンダラーは 1 回のキー連打（バースト）に含まれるすべてのキーを、最後のレンダーで登録された
+  // ハンドラーに渡す。そのため Enter で reducer の「連打前」のインデックスを読んではならない。
+  // 矢印キーのオートリピートの直後に Enter が来ると、違うものを復元してしまうからだ。
+  // ハンドラーはこの ref を自分で進め、下のレンダー処理が reducer の行うリセットと同期させる。
+  // 【補足】useRef は再レンダーをまたいで値を保持する可変の箱（.current）で、更新しても再レンダーは起きない。
   const pickIndexRef = useRef(state.selectedIndex);
   pickIndexRef.current = state.selectedIndex;
   const restoreOptionRef = useRef(state.restoreOptionIndex);
   restoreOptionRef.current = state.restoreOptionIndex;
 
+  // 【補足】復元オプション段階に入ったら、選択ターン以降のファイル差分統計を非同期で取得する。
+  // cancelled フラグは、取得完了前に段階が変わった/アンマウントされた場合に古い結果で
+  // state を上書きしないための定石（クリーンアップ関数で true にする）。
   useEffect(() => {
     if (state.phase !== 'restore-options' || !selectedTurn) return;
     if (!fileCheckpointingEnabled) return;
@@ -233,6 +267,9 @@ export function OpentuiRewindSelector(props: OpentuiRewindSelectorProps) {
     };
   }, [state.phase, selectedTurn, fileCheckpointingEnabled, getDiffStats]);
 
+  // 【補足】復元処理の開始。restoringRef で二重実行を防ぎ、onRewind の Promise が reject されたら
+  // restore-error で選択段階に戻す。Promise.resolve() で包むのは、onRewind が同期関数（void）でも
+  // 非同期関数（Promise）でも同じように扱うため。
   const restoringRef = useRef(false);
   const startRestore = (turn: RewindTurn, option: RestoreOption) => {
     if (restoringRef.current) return;
@@ -249,6 +286,11 @@ export function OpentuiRewindSelector(props: OpentuiRewindSelectorProps) {
       });
   };
 
+  // 【補足】キー入力処理。OpenTUI のキーイベントを ink 形式（toOriginalKey）に変換し、
+  // ink と共通のキーバインド定義（keyMatchers）で判定する。段階ごとの操作:
+  //   pick: Esc/Ctrl+C=閉じる、Enter=決定、↑↓=移動
+  //   restore-options: Esc=戻る、Enter=決定（cancel オプションなら戻る）、↑↓/k j=移動
+  //   confirm: Esc/N=戻る、Enter/Y=会話のみ復元
   useKeyboard((key) => {
     const original = toOriginalKey(key);
     const isCancelKey =
@@ -361,6 +403,7 @@ export function OpentuiRewindSelector(props: OpentuiRewindSelectorProps) {
     }
   });
 
+  // 【補足】巻き戻せるターンが 1 つも無ければ、その旨だけを表示する。
   const separator = '─'.repeat(contentWidth);
   if (userTurns.length === 0) {
     return (
@@ -372,6 +415,9 @@ export function OpentuiRewindSelector(props: OpentuiRewindSelectorProps) {
     );
   }
 
+  // 【補足】描画: compact でなければタイトル・区切り線・（選択段階以外は）プレビューを表示し、
+  // 本文に段階ごとの内容（ターン一覧 / 警告文 / 計算中・復元中 / 復元オプション）を出し、最後に警告とフッター。
+  // 選択中の行の id（screen-reader-selected-*）はスクリーンリーダー向け表示が選択行を見つける目印。
   return (
     <DialogFrame bodyLayout={layout}>
       {!layout.compact && (

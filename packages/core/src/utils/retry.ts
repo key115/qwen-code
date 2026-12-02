@@ -7,7 +7,7 @@
 // 【補足】このファイルの役割: 非同期処理を指数バックオフ（exponential backoff）＋ジッター（jitter）で
 // 再試行する汎用ユーティリティ retryWithBackoff() と、その既定のリトライ判定・待機処理を提供する。
 // LLM API 呼び出しの再試行の中核で、主な呼び出し元は packages/core/src/core/llm-chat.ts
-// （ストリーミング API 呼び出し）、packages/core/src/core/baseLlmClient.ts、
+// （ストリーミング API 呼び出し）、packages/core/src/core/baseLlmClient.ts、packages/core/src/core/client.ts、
 // packages/core/src/tools/mcp-client.ts（MCP の OAuth 設定取得など）。
 // 関連ファイル: retryPolicy.ts（待ち時間計算・Retry-After 解析）、retryErrorClassification.ts（エラー分類）、
 // retryContext.ts（試行回数などを非同期コンテキストで伝える）、retry-wait.ts（待機の開始/終了通知）。
@@ -448,6 +448,8 @@ export async function retryWithBackoff<T>(
     const requestSetupMs = Date.now() - requestEntryTime;
     // 【補足】requestSetupMs: 最初の呼び出しからこの試行開始までの経過時間（テレメトリー用）。
     try {
+      // 【補足】下の `...(singleAttempt && { singleAttempt })` は、singleAttempt が true のときだけ
+      // プロパティを追加する書き方（false のスプレッドは何も追加しない）。
       const result = await retryContext.run(
         {
           attempt: iterationCount,
@@ -458,8 +460,7 @@ export async function retryWithBackoff<T>(
         () => fn(),
       );
 
-      // 【補足】`...(singleAttempt && { singleAttempt })` は、singleAttempt が true のときだけ
-      // プロパティを追加する書き方（false のスプレッドは何も追加しない）。
+      // 【補足】成功応答でも shouldRetryOnContent が true を返したら（内容が不十分）、待機して再試行する。
       if (
         !singleAttempt &&
         shouldRetryOnContent &&

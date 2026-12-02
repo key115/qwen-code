@@ -4,6 +4,20 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: サブエージェント（親セッションの agent ツールから起動される子エージェント）の
+// 実行記録を、あたかも独立した「セッション」のようにクライアントへ見せる「仮想サブエージェントセッション」。
+// - サブエージェントは ACP 上の本物のセッションではなく、
+//   `<projectDir>/subagents/<親セッションID>/agent-<id>.jsonl`（正式な ChatRecord ログ）、
+//   `agent-<id>.jsonl.stream`（実行中のみ存在する一時的なストリーミングテキスト）、
+//   `agent-<id>.meta.json`（メタ情報）に書かれる（packages/core/src/agents/agent-transcript.ts）。
+// - このモジュールはそれらのファイルをポーリングで読み、ACP の session_update イベントに変換して
+//   EventBus で配信する。Web Shell はサブエージェントの詳細画面をこれで表示する。
+// - 仮想セッション ID は `subagent.<base64url(親ID)>.<base64url(agentId)>` 形式。
+// 呼び出し元: server.ts で VirtualSubagentSessions を 1 つ生成し、routes/session.ts が
+// resolve()（ツール呼び出し ID → 仮想セッション）、load()（スナップショット取得）、
+// subscribe()（SSE 購読）を呼ぶ。parseVirtualSubagentSessionId は通常セッション API で
+// 仮想 ID を判別・拒否するのにも使われる。
+
 import * as fs from 'node:fs/promises';
 import { hostname } from 'node:os';
 import { createReadStream } from 'node:fs';
@@ -29,6 +43,8 @@ import { SessionNotFoundError } from '@qwen-code/acp-bridge/bridgeErrors';
 import { replayTranscriptRecordPage } from '../acp-integration/session/history-replay-page.js';
 import type { WorkspaceRuntime } from './workspace-registry.js';
 
+// 【補足】定数: ID の接頭辞、ID 各部・全体の最大長、実行中のファイルポーリング間隔（250ms）、
+// 購読者がいなくなってからターゲット（キャッシュ）を破棄するまでの保持時間（60 秒）。
 const PREFIX = 'subagent.';
 export const MAX_VIRTUAL_SESSION_ID_PART_LENGTH = 500;
 const MAX_VIRTUAL_SESSION_ID_LENGTH = 2_000;
@@ -49,6 +65,7 @@ interface VirtualSubagentSubscribeOptions {
   ) => boolean;
 }
 
+// 【補足】解決済みのサブエージェントタスク情報。outputFile は agent-<id>.jsonl のパス。
 interface ResolvedAgentTask {
   id: string;
   title: string;
@@ -62,6 +79,8 @@ interface ResolvedAgentTask {
   cachedTokens?: number;
 }
 
+// 【補足】`.stream` ファイルの 1 行分。runId と round（エージェントの実行 ID とラウンド番号）が
+// あれば、正式ログ側の同じラウンドとの重複除去に使う。古い形式では無いこともある。
 interface AgentStreamRecord {
   v: 1;
   runId?: string;
@@ -71,11 +90,13 @@ interface AgentStreamRecord {
   timestamp: number;
 }
 
+// 【補足】スナップショット作成時に読む上限位置（バイトオフセット）。正式ログと stream ファイルの両方。
 interface TranscriptReadBounds {
   transcript: number;
   stream: number;
 }
 
+// 【補足】resolve() の戻り値。HTTP 応答としてクライアントに返される（仮想セッション ID、状態、トークン数など）。
 export interface ResolvedVirtualSubagentSession {
   sessionId: string;
   taskId: string;
@@ -97,6 +118,9 @@ interface ToolCallMetrics {
   cachedTokens?: number;
 }
 
+// 【補足】JSONL ファイルを 1 行ずつ読み、最初の user レコードのテキスト（＝サブエージェントへの
+// 起動プロンプト）を返す。readline + `for await` でファイル全体を読み込まずにストリーム処理する。
+// ファイルが無ければ undefined。旧形式の紐付け（findLegacyTaskByToolCall）で使う。
 async function readFirstUserText(
   filePath: string,
 ): Promise<string | undefined> {
@@ -138,6 +162,7 @@ function finiteNonNegative(value: unknown): number | undefined {
     : undefined;
 }
 
+// 【補足】ツール結果の状態表記をタスク状態の表記にそろえる（success→completed 等）。
 function normalizeTaskStatus(status: unknown): string | undefined {
   if (typeof status !== 'string') return undefined;
   if (status === 'success') return 'completed';
@@ -155,6 +180,8 @@ function isTerminalTaskStatus(status: string | undefined): boolean {
   );
 }
 
+// 【補足】2 つの状態のうち、終了状態（completed/failed/cancelled）を優先して返す。
+// 親トランスクリプトの結果がまだ実行中でも、メタ情報側が終了済みならそちらを採用する。
 export function preferTerminalTaskStatus(
   metricsStatus: string | undefined,
   selectedStatus: string,
@@ -174,6 +201,8 @@ function durationBetween(start: string, end?: string): number | undefined {
     : undefined;
 }
 
+// 【補足】親セッションのレコードから、指定ツール呼び出しの結果（toolCallResult）を探し、
+// 状態・所要時間・トークン数を取り出す。resultDisplay.executionSummary はサブエージェント実行の集計。
 function findToolCallMetrics(
   records: readonly ChatRecord[],
   toolCallId: string,
@@ -197,6 +226,8 @@ function findToolCallMetrics(
   };
 }
 
+// 【補足】ID の各部を base64url（URL やパスに安全な Base64）で符号化/復号する。
+// 区切り文字 `.` を含む ID でも安全に連結できる。
 function encodePart(value: string): string {
   return Buffer.from(value, 'utf8').toString('base64url');
 }
@@ -211,6 +242,9 @@ function decodePart(value: string): string | undefined {
 
 // Parent ids reach filesystem paths, so they keep the strict charset;
 // agent ids are comparison-only and may use the round-trippable space.
+// 親 ID はファイルシステムのパスに使われるので厳格な文字集合を保つ。エージェント ID は比較にしか
+// 使わないので、往復変換（符号化→復号）で元に戻る範囲なら何でもよい。
+// 【補足】パスに使う値を厳しく制限するのは、`../` などによるパストラバーサルを防ぐため。
 function isValidVirtualParentSessionId(value: string): boolean {
   return (
     value.length > 0 &&
@@ -225,10 +259,13 @@ function isValidVirtualAgentId(value: string): boolean {
     value.length <= MAX_VIRTUAL_SESSION_ID_PART_LENGTH &&
     // Round-trip rejects lone surrogates: UTF-8 maps them to U+FFFD, so two
     // distinct agent ids would otherwise encode to the same session id.
+    // 往復変換で孤立サロゲート（対になっていない UTF-16 サロゲート）を弾く: UTF-8 ではそれらが
+    // U+FFFD に置き換わるため、そうしないと別々のエージェント ID が同じセッション ID に符号化されてしまう。
     decodePart(encodePart(value)) === value
   );
 }
 
+// 【補足】親セッション ID とエージェント ID から仮想セッション ID を作る。不正な部品や長すぎる ID は例外。
 export function createVirtualSubagentSessionId(
   parentSessionId: string,
   agentId: string,
@@ -248,6 +285,8 @@ export function createVirtualSubagentSessionId(
   return sessionId;
 }
 
+// 【補足】仮想セッション ID を分解する。仮想 ID でなければ undefined。復号した値を再符号化して
+// 元の文字列と一致するか確かめ、同じ ID に複数の表記が存在しないようにしている（正規形の強制）。
 export function parseVirtualSubagentSessionId(
   sessionId: string,
 ): VirtualSubagentSessionKey | undefined {
@@ -276,6 +315,8 @@ export function parseVirtualSubagentSessionId(
   return { parentSessionId, agentId };
 }
 
+// 【補足】リプレイ処理（replayTranscriptRecordPage）が要求するカーソル状態を形式的に作る。
+// 仮想セッションでは実ファイルの識別情報は使わないので dev/ino は 0。
 function replayCursorState(
   sessionId: string,
   position: number,
@@ -295,6 +336,16 @@ function replayCursorState(
   };
 }
 
+// 【補足】1 つの仮想サブエージェントセッションの実体。ファイルを差分読み込みしてイベントバスに流す。
+// 主な状態:
+// - bus: 購読者へ配信するイベントバス（再送用リング 1024 件、購読者上限 8）。
+// - events: 最初のスナップショットを渡すまでに溜めたイベント。snapshotDelivered で 1 度きり。
+// - offset / streamOffset: 正式ログと stream ファイルの読み込み済みバイト位置。
+// - transcriptIdentity / streamIdentity: `dev:ino`。ファイルが置き換わったら最初から読み直す。
+// - canonicalThroughTimestamp / completedStreamRounds / streamedRounds / streamRunIds /
+//   legacyStreamedSinceCanonical: stream（速報）と正式ログ（確定）の重複表示を防ぐための記録。
+// - refreshPromise / snapshotPromise: 非同期処理を直列化するための Promise チェーン（簡易ミューテックス）。
+// - pollTimer: 実行中に購読者がいる間だけ動くポーリング。retentionTimer: 購読者ゼロ後の破棄タイマー。
 class VirtualSubagentTarget {
   private readonly bus = new EventBus(1_024, 8);
   private readonly events: BridgeEvent[] = [];
@@ -325,6 +376,8 @@ class VirtualSubagentTarget {
     private readonly onExpired: () => void,
   ) {}
 
+  // 【補足】タスク状態を更新する。実行中でなくなったらポーリングを止め、最後に 1 回読み込んで
+  // 終了直前の記録を取りこぼさないようにする（`void` は Promise を待たないことの明示）。
   updateStatus(status: string): void {
     const wasRunning = this.task.status === 'running';
     this.task.status = status;
@@ -359,6 +412,10 @@ class VirtualSubagentTarget {
     this.legacyStreamedSinceCanonical = false;
   }
 
+  // 【補足】正式ログ（.jsonl）の未読部分を読み、ChatRecord の配列で返す。
+  // - ファイルが置き換わった（inode 変化）か縮んだ場合は状態をリセットして先頭から読み直す。
+  // - 最後の改行までだけを処理し、書きかけの行は次回に回す（追記中のファイルを安全に読むため）。
+  // - endOffset が指定されれば、その位置までしか読まない（スナップショットの時点固定）。
   private async readNewRecords(endOffset?: number): Promise<ChatRecord[]> {
     let handle: fs.FileHandle | undefined;
     try {
@@ -410,6 +467,12 @@ class VirtualSubagentTarget {
     }
   }
 
+  // 【補足】`.stream`（実行中の速報テキスト）の未読部分を読み、アシスタントメッセージのイベントとして
+  // 直接バスに publish する。重複除去のルール:
+  // - runId:round があり、そのラウンドが正式ログで既に確定済み（completedStreamRounds）なら捨てる。
+  // - 旧形式（round なし）は正式ログの最終時刻以前のものを捨てる。初回読み込み時は旧形式を再送しない。
+  // 配信したラウンドは streamedRounds に記録し、後で正式ログ側の同じラウンドを捨てるのに使う。
+  // stream ファイルが消えた（ENOENT、エージェント終了で削除）ら関連状態をクリアする。
   private async readStreamUpdates(endOffset?: number): Promise<void> {
     const replayingExisting = !this.streamReady;
     this.streamReady = true;
@@ -504,6 +567,14 @@ class VirtualSubagentTarget {
     }
   }
 
+  // 【補足】正式ログの新しいレコードを読み、イベント化して配信する 1 回分の処理。
+  // 1. 確定したアシスタントのラウンドを completedStreamRounds と canonicalThroughTimestamp に記録する。
+  // 2. 既に stream 経由で配信済みのラウンドのレコードは除外する（同じ本文を 2 回表示しないため）。
+  //    ただしツール呼び出し（functionCall）を含むレコードは残す。
+  // 3. 残りを 1 ページとして replayTranscriptRecordPage に通し、session_update に変換する。
+  //    リプレイの内部状態（replayState）はカーソル経由で受け取り、次回に引き継ぐ。
+  // 4. 初回はバスに「リプレイ用の初期イベント」として seed し、2 回目以降は通常の publish で配信する。
+  // アロー関数のプロパティにしているのは、this を束縛したまま他から渡せるようにするため【推測】。
   private refreshOnce = async (endOffset?: number): Promise<void> => {
     let records = await this.readNewRecords(endOffset);
     if (records.length === 0) {
@@ -600,6 +671,7 @@ class VirtualSubagentTarget {
     this.initialized = true;
   };
 
+  // 【補足】正式ログ → （実行中なら）stream ファイルの順に読む。
   private refreshAt(bounds?: TranscriptReadBounds): Promise<void> {
     return this.refreshOnce(bounds?.transcript).then(async () => {
       if (this.task.status === 'running') {
@@ -608,6 +680,9 @@ class VirtualSubagentTarget {
     });
   }
 
+  // 【補足】読み込み処理を直列化する。前の処理の成否に関係なく（catch で握りつぶして）次の work を
+  // 繋げ、refreshPromise は常に成功で終わる Promise にしておく。ポーリングと購読開始などが同時に
+  // ファイルを読んでオフセットが壊れるのを防ぐ。
   private enqueueRefresh<T>(work: () => Promise<T>): Promise<T> {
     const result = this.refreshPromise.catch(() => undefined).then(work);
     this.refreshPromise = result.then(
@@ -621,6 +696,7 @@ class VirtualSubagentTarget {
     return this.enqueueRefresh(() => this.refreshAt());
   }
 
+  // 【補足】現時点の両ファイルのサイズを取得する（存在しなければ 0）。
   private async captureReadBounds(): Promise<TranscriptReadBounds> {
     const size = async (filePath: string): Promise<number> => {
       try {
@@ -637,6 +713,11 @@ class VirtualSubagentTarget {
     return { transcript, stream };
   }
 
+  // 【補足】ロード応答用のスナップショットを作る。
+  // - 初回: 読み込んで溜めた events をそのまま返す（以後は溜めない）。
+  // - 2 回目以降: 溜めたイベントはもう無いので、使い捨ての別ターゲットを作って、同じ時点
+  //   （captureReadBounds）までを最初から読み直したイベント列を返す。自身も同じ時点まで進め、
+  //   lastEventId（以降の購読の起点）を揃える。
   private async createSnapshotOnce(): Promise<{
     events: BridgeEvent[];
     lastEventId: number;
@@ -666,6 +747,7 @@ class VirtualSubagentTarget {
     });
   }
 
+  // 【補足】スナップショット作成も Promise チェーンで直列化する。
   private createSnapshot(): Promise<{
     events: BridgeEvent[];
     lastEventId: number;
@@ -678,6 +760,8 @@ class VirtualSubagentTarget {
     return snapshot;
   }
 
+  // 【補足】`POST /session/:id/load` 相当の応答を作る。通常セッションのロード応答と同じ形に合わせ、
+  // compactedReplay にスナップショットのイベントを入れる。購読者がいなければ破棄タイマーを開始する。
   async load(clientId?: string) {
     const snapshot = await this.createSnapshot();
     if (this.subscribers === 0) this.scheduleRetention();
@@ -696,6 +780,13 @@ class VirtualSubagentTarget {
     };
   }
 
+  // 【補足】購読の本体。`async *` は非同期ジェネレーター（for await で 1 件ずつ取り出せる関数）。
+  // 1. 破棄タイマーを止め、購読者数を増やす。
+  // 2. 最新まで読み込み、未配信のスナップショット用イベントは破棄する（購読で受け取るため）。
+  // 3. 実行中ならポーリングタイマーを開始（unref でプロセス終了を妨げない）。
+  // 4. `yield*` でイベントバスの購読をそのまま委譲する。
+  // 5. 購読終了時（finally、クライアント切断や中断シグナルを含む）に購読者数を減らし、
+  //    ゼロならポーリングを止めて破棄タイマーを開始する。
   private async *iterate(
     opts: VirtualSubagentSubscribeOptions,
   ): AsyncIterableIterator<BridgeEvent> {
@@ -727,12 +818,15 @@ class VirtualSubagentTarget {
     }
   }
 
+  // 【補足】`[Symbol.asyncIterator]` を持つオブジェクトは for await で反復できる（Java の Iterable 相当）。
+  // 反復を始めるたびに新しい iterate() が呼ばれる。
   subscribe(opts: VirtualSubagentSubscribeOptions): AsyncIterable<BridgeEvent> {
     return {
       [Symbol.asyncIterator]: () => this.iterate(opts),
     };
   }
 
+  // 【補足】TARGET_RETENTION_MS 後に onExpired（キャッシュからの削除）を呼ぶ。
   private scheduleRetention(): void {
     if (this.retentionTimer) clearTimeout(this.retentionTimer);
     this.retentionTimer = setTimeout(this.onExpired, TARGET_RETENTION_MS);
@@ -740,8 +834,18 @@ class VirtualSubagentTarget {
   }
 }
 
+// 【補足】仮想サブエージェントセッションの管理者（公開 API）。`workspaceId:sessionId` をキーに
+// VirtualSubagentTarget をキャッシュする。server.ts で 1 つだけ生成される。
 export class VirtualSubagentSessions {
   private readonly targets = new Map<string, VirtualSubagentTarget>();
+
+  // 【補足】親セッションのサブエージェントタスクを探す。
+  // 1. まず稼働中のブリッジに親セッションのタスク一覧を問い合わせる（ライブ情報）。
+  //    親セッションが稼働していなければ（session_not_found）次へ。
+  // 2. 見つからなければディスク上の `subagents/<親ID>/*.meta.json` を走査する。
+  //    メタ情報が running でも、同じホスト上の所有プロセスが既に死んでいれば failed とみなす
+  //    （フォアグラウンドのサブエージェントが異常終了したケース）。
+  // predicate で ID やツール呼び出し ID による一致条件を呼び出し側が指定する。
 
   private async findTask(
     runtime: WorkspaceRuntime,
@@ -839,6 +943,12 @@ export class VirtualSubagentSessions {
   ): Promise<ResolvedAgentTask | undefined> {
     // Pre-toolUseId transcripts cannot be linked exactly. This score is only a
     // best-effort compatibility path and identical parallel launches may tie.
+    // toolUseId が記録される前のトランスクリプトは正確には紐付けられない。このスコアは
+    // ベストエフォートの互換経路にすぎず、同一内容の並列起動では同点になりうる。
+    // 【補足】手順: 親トランスクリプトから該当ツール呼び出し（agent ツール）の引数を取り出し、
+    // 各サブエージェントのメタ情報と照合して点数を付ける（プロンプト一致 8 点、説明一致 4 点、
+    // 種類一致 2 点、起動時刻が 60 秒以内なら 1 点）。最高点（同点なら時刻差が小さい方）を選び、
+    // 親トランスクリプト側の結果からメトリクスを補う。
     const projectDir = Storage.runWithResolvedRuntimeBaseDir(
       runtime.sessionRuntimeBaseDir,
       () => new Storage(runtime.workspaceCwd).getProjectDir(),
@@ -929,6 +1039,7 @@ export class VirtualSubagentSessions {
     };
   }
 
+  // 【補足】親セッションのトランスクリプト全体を読み、指定ツール呼び出しのメトリクスを得る。
   private async readParentToolCallMetrics(
     runtime: WorkspaceRuntime,
     parentSessionId: string,
@@ -944,6 +1055,10 @@ export class VirtualSubagentSessions {
     return findToolCallMetrics(records, toolCallId);
   }
 
+  // 【補足】親セッション ID とツール呼び出し ID（Web Shell 上のサブエージェントカード）から、
+  // 仮想セッション情報を解決する。完了済みなら親トランスクリプトのメトリクスを優先し、
+  // 新形式で見つからなければ旧形式の推定紐付けを試す。キャッシュ済みターゲットの状態も更新する。
+  // `task ??= x` は task が null/undefined のときだけ代入する（Null 合体代入）。
   async resolve(
     runtime: WorkspaceRuntime,
     parentSessionId: string,
@@ -955,6 +1070,8 @@ export class VirtualSubagentSessions {
       (candidate) =>
         // /fork has no parent transcript tool call, so its task ID is the
         // stable reference used by Web Shell.
+        // /fork には親トランスクリプト上のツール呼び出しが無いので、タスク ID が Web Shell の使う
+        // 安定した参照になる。
         candidate.id === toolCallId ||
         candidate.toolUseId === toolCallId ||
         candidate.id.endsWith(`-${toolCallId}`),
@@ -991,6 +1108,8 @@ export class VirtualSubagentSessions {
     };
   }
 
+  // 【補足】仮想セッション ID に対応するターゲットを取得または作成する。await の後に再度
+  // キャッシュを確認しているのは、同時リクエストで重複作成しないため（await 中に他方が登録しうる）。
   private async getTarget(
     runtime: WorkspaceRuntime,
     sessionId: string,

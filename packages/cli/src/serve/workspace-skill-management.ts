@@ -1,3 +1,19 @@
+// 【補足】このファイルの役割: qwen serve デーモンがワークスペース（`<workspace>/.qwen/skills`）
+// またはグローバル（`~/.qwen/skills`）にスキル（SKILL.md を含むディレクトリ）を
+// インストール/削除する処理の本体。インストール元は GitHub URL・ローカルフォルダ・
+// base64 の ZIP・事前にディスクへ保存された ZIP（prepared-zip）の 4 種類。
+// 処理の基本方針:
+// 1. 一時的なステージング（staging）ディレクトリに展開し、パス・サイズ・ファイル数・
+//    シンボリックリンク等を厳しく検査する（ZIP Slip やパストラバーサル対策）。
+// 2. SKILL.md を解析し、要求されたスキル名と一致するか確認する。
+// 3. 既存スキルをバックアップへ rename → ステージングを本番位置へ rename（原子的な差し替え）。
+//    失敗したらバックアップから復元し、復元にも失敗したら WorkspaceSkillRecoveryError を投げる。
+// 主な呼び出し元: packages/cli/src/serve/workspace-service/index.ts の installWorkspaceSkill、
+// packages/cli/src/serve/server.ts、packages/cli/src/serve/routes/workspace-skills.ts、
+// packages/cli/src/serve/routes/skill-archive-install.ts（prepared-zip）。
+// 引数 assertGenerationOpen は、処理中にワークスペースランタイムの世代が閉じられた
+// （ワークスペース削除・再読み込みなど）場合に WorkspaceGenerationClosedError を投げる関数で、
+// 各ファイル操作の直前に呼んで古い世代のまま書き込みを続けないようにしている。
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { createWriteStream, promises as fs } from 'node:fs';
@@ -18,8 +34,13 @@ import {
   type ZipFile,
 } from 'yauzl';
 
+// 【補足】インストール先のスコープ。'workspace' は <workspace>/.qwen/skills、'global' は ~/.qwen/skills。
+// 文字列リテラルのユニオン型で、Java の enum に相当する使い方。
 export type WorkspaceSkillScope = 'workspace' | 'global';
 
+// 【補足】インストール元。`type` フィールドで種類を判別する「判別可能なユニオン型」
+// （discriminated union）。`if (source.type === 'github')` の分岐内では TypeScript が
+// 自動的に `{ type: 'github'; url: string }` に型を絞り込む（Java のパターンマッチ付き sealed interface に近い）。
 export type WorkspaceSkillInstallSource =
   | { type: 'github'; url: string }
   | { type: 'folder'; path: string }
@@ -39,6 +60,11 @@ export interface WorkspaceSkillMutationResult {
   deleted?: boolean;
 }
 
+// 【補足】インストールのオプション。
+// - signal: 中断シグナル（AbortSignal）。クライアント切断などで処理を打ち切る
+// - beforePublish: 検証完了後、本番ディレクトリへの差し替え直前に呼ばれるフック
+//   （例外を投げれば公開を中止できる）
+// - onCommitted: 差し替え完了直後（バックアップ削除の前）に呼ばれる通知
 export interface WorkspaceSkillInstallOptions {
   signal?: AbortSignal;
   beforePublish?: () => void;
@@ -47,6 +73,12 @@ export interface WorkspaceSkillInstallOptions {
 
 // Largest raw ZIP that fits in the 10 MiB JSON body:
 // 3 * floor((10 * 1024 * 1024 - 330) / 4).
+// 10 MiB の JSON リクエストボディに収まる最大の生 ZIP サイズ:
+// 3 * floor((10 * 1024 * 1024 - 330) / 4)。
+// 【補足】base64 は 3 バイトを 4 文字に変換するので 3/4 を掛けている。330 は JSON の
+// 他のフィールド分の余裕。以下の定数群は ZIP 爆弾（zip bomb）や巨大パッケージ対策の上限値。
+// MAX_FILE_BYTES 等は従来経路（GitHub/フォルダ/base64 ZIP）、MAX_SKILL_ARCHIVE_* は
+// prepared-zip（アーカイブアップロード経路）向け。
 export const MAX_ZIP_ARCHIVE_BYTES = 7_864_071;
 export const MAX_FILE_BYTES = 32 * 1024 * 1024;
 export const MAX_PACKAGE_BYTES = 64 * 1024 * 1024;
@@ -69,23 +101,39 @@ const MAX_PATH_LENGTH = 512;
 const MAX_PATH_DEPTH = 16;
 // GitHub returns at most 1000 entries per Contents API listing and silently
 // truncates larger directories, so a page-sized listing is re-read via git.
+// GitHub の Contents API は 1 回の一覧で最大 1000 件しか返さず、それより大きい
+// ディレクトリは黙って切り詰める。そのため 1 ページ分ちょうどの一覧は git で読み直す。
 const GITHUB_CONTENTS_PAGE_LIMIT = 1000;
 const PACKAGE_TOO_MANY = 'Skill package has too many files (max 2000)';
 const ZIP_TOO_MANY = 'Skill ZIP contains too many files (max 2000)';
 export const MAX_WORKSPACE_SKILL_NAME_LENGTH = 256;
+// 【補足】コールバック形式の execFile を Promise 版に変換したもの（await できるようにする）。
 const execFileAsync = promisify(execFile);
 
 // Live staging and backup directories owned by in-flight installs. The orphan
 // sweep in removeInstallArtifacts must reclaim crashed runs without deleting a
 // concurrent install that has not committed yet.
+//
+// 日本語
+// 実行中のインストールが所有しているステージング/バックアップディレクトリ。
+// removeInstallArtifacts の孤児（orphan）掃除は、クラッシュした実行の残骸は回収しつつ、
+// まだコミットしていない並行インストールのものは削除してはならない。
+// 【補足】このプロセス内のインストールはこの Set で、別プロセス（別デーモン）のものは
+// ディレクトリ名に埋め込んだ pid の生存確認（artifactOwnerIsLive）で保護する。
 const liveInstallArtifacts = new Set<string>();
 
+// 【補足】ステージング/バックアップのディレクトリ名に付ける一意なサフィックス「<pid>-<8 桁の乱数>」。
 function artifactToken(): string {
   return `${process.pid}-${randomUUID().replaceAll('-', '').slice(0, 8)}`;
 }
 
 // Artifact names embed the owning pid so a second daemon can reclaim a crashed
 // run without deleting a live peer's staging directory.
+// 成果物の名前には所有者の pid を埋め込んでいるので、2 つ目のデーモンは、生きている
+// 相手のステージングディレクトリを消さずに、クラッシュした実行の残骸を回収できる。
+// 【補足】`process.kill(pid, 0)` はシグナルを送らずにプロセスの存在だけを確かめる Unix の慣用句。
+// ESRCH（該当プロセスなし）なら死んでいると判断し、EPERM 等それ以外のエラーは「生きている」側に倒す。
+// 自プロセスの pid は false を返す（自プロセス分は liveInstallArtifacts で管理しているため）。
 function artifactOwnerIsLive(suffix: string): boolean {
   const match = /^(\d+)-/.exec(suffix);
   if (!match) return false;
@@ -99,17 +147,24 @@ function artifactOwnerIsLive(suffix: string): boolean {
   }
 }
 
+// 【補足】ステージング中のパッケージの集計（ファイル数・合計バイト数・正規化済み相対パス集合）。
+// 上限チェックと重複/衝突パスの検出に使う。
 interface PackageState {
   count: number;
   totalBytes: number;
   paths: Set<string>;
 }
 
+// 【補足】書き込み予定のファイル。normalized は '/' 区切りの相対パス、target はステージング内の絶対パス。
 interface StagedFile {
   normalized: string;
   target: string;
 }
 
+// 【補足】スキル管理の業務エラー。code はクライアントに返す機械可読なエラーコード、
+// statusCode は HTTP ステータス（既定 400）。ルート層でそのまま HTTP 応答に変換される。
+// コンストラクタ引数の `readonly code` は「パラメータプロパティ」で、宣言と代入を同時に行う
+// TypeScript 独自の省略記法（Java ならフィールド宣言 + this.code = code に相当）。
 export class WorkspaceSkillManagementError extends Error {
   constructor(
     readonly code: string,
@@ -121,6 +176,8 @@ export class WorkspaceSkillManagementError extends Error {
   }
 }
 
+// 【補足】インストール失敗後の巻き戻し（旧スキルの復元）にも失敗した場合のエラー。
+// retainedPaths に手動復旧用に残したパス（本番位置・バックアップ・ステージング）を持つ。
 export class WorkspaceSkillRecoveryError extends WorkspaceSkillManagementError {
   constructor(
     readonly retainedPaths: string[],
@@ -135,10 +192,14 @@ export class WorkspaceSkillRecoveryError extends WorkspaceSkillManagementError {
   }
 }
 
+// 【補足】戻り値型 `never` は「決して正常に戻らない（必ず例外を投げる）」ことを表す。
+// これにより呼び出し後のコードで TypeScript が型の絞り込み（例: 値が undefined でない）を行える。
 function skillError(code: string, message: string, statusCode = 400): never {
   throw new WorkspaceSkillManagementError(code, message, statusCode);
 }
 
+// 【補足】スキル名の検証。前後空白を除き、英数字と `._-` のみ・256 文字以内・`.`/`..` 以外を許す。
+// ディレクトリ名としてそのまま使うため、パストラバーサルを防ぐ目的がある。
 export function validateWorkspaceSkillName(name: string): string {
   const normalized = name.trim();
   if (
@@ -153,6 +214,8 @@ export function validateWorkspaceSkillName(name: string): string {
   return normalized;
 }
 
+// 【補足】一時ディレクトリ（`.xxx.installing-...` / `.backup-...`）と紛らわしい名前を拒否する。
+// こうした名前を許すと、孤児掃除（removeInstallArtifacts）が本物のスキルを消しかねないため。
 function rejectInstallArtifactSkillName(name: string): void {
   if (
     /^\..*\.(backup|installing)-[A-Za-z0-9-]+$/.test(name) ||
@@ -165,6 +228,8 @@ function rejectInstallArtifactSkillName(name: string): void {
   }
 }
 
+// 【補足】base64 文字列の形式だけを安価に検査する（Buffer.from は不正文字を黙って無視するため）。
+// decodeBase64 は形式検査 → デコード → サイズ上限（413 Payload Too Large）チェックを行う。
 function assertBase64Shape(value: string): void {
   if (!value || !/^[A-Za-z0-9+/]*={0,2}$/.test(value)) {
     skillError('invalid_skill_source', 'Invalid base64 skill content');
@@ -184,6 +249,8 @@ function decodeBase64(value: string): Buffer {
   return content;
 }
 
+// 【補足】ステージング書き込み時に「サーバー側のディスク/権限の問題」とみなす errno の集合。
+// これらは利用者の入力の誤りではないので、400 ではなく 500（skill_staging_failed）に変換する。
 const STAGING_DISK_ERRNOS = new Set([
   'ENOSPC',
   'EDQUOT',
@@ -198,13 +265,18 @@ const STAGING_DISK_ERRNOS = new Set([
 
 // Errnos a read cannot produce, so a copyFile failure carrying one of these
 // is the destination write.
+// 読み取りでは発生しえない errno。copyFile の失敗がこれらを持つなら、原因はコピー先への書き込み。
 const COPY_STAGING_ERRNOS = new Set(['ENOSPC', 'EDQUOT', 'EROFS']);
 
 // Node reports both `path` (source) and `dest` (target) for every copyFile
 // failure, so a permission error is the staging write only while the source
 // is still readable.
+// Node は copyFile の失敗時に常に `path`（コピー元）と `dest`（コピー先）の両方を報告するため、
+// 権限エラーがステージングへの書き込みによるものと判断できるのは、コピー元がまだ読める場合だけ。
 const COPY_AMBIGUOUS_ERRNOS = new Set(['EACCES', 'EPERM']);
 
+// 【補足】ディスク系 errno を持つ通常の Error を、500 の WorkspaceSkillManagementError に変換する。
+// 既に業務エラーのもの・世代クローズのもの・対象外の errno は undefined（変換しない）を返す。
 function stagingWriteError(
   error: unknown,
 ): WorkspaceSkillManagementError | undefined {
@@ -220,6 +292,7 @@ function stagingWriteError(
   );
 }
 
+// 【補足】ステージングへの書き込み処理を包み、ディスク系エラーを 500 エラーに変換するジェネリック関数。
 async function stageWrite<T>(write: () => Promise<T>): Promise<T> {
   try {
     return await write();
@@ -228,6 +301,8 @@ async function stageWrite<T>(write: () => Promise<T>): Promise<T> {
   }
 }
 
+// 【補足】フォルダ経由インストールで 1 ファイルをステージングへコピーする。失敗原因が
+// 「コピー先（サーバー側）」か「コピー元（利用者の指定したフォルダ）」かを区別し、前者だけを 500 にする。
 async function copyIntoStaging(source: string, target: string): Promise<void> {
   try {
     await fs.copyFile(source, target);
@@ -248,6 +323,9 @@ async function copyIntoStaging(source: string, target: string): Promise<void> {
   }
 }
 
+// 【補足】パッケージ内の相対パスを正規化・検証する。`\` を `/` に統一し、先頭の `./` を除去。
+// 空・長すぎる（512 文字超）・絶対パス・深すぎる（16 階層超）・空セグメント/`.`/`..` を含むものは拒否。
+// ZIP Slip（`../../etc/passwd` のようなエントリでステージング外へ書き込む攻撃）を防ぐ要の関数。
 function normalizeRelativePath(value: string): string {
   const normalized = value.replaceAll('\\', '/').replace(/^\.\//, '');
   const segments = normalized.split('/');
@@ -263,6 +341,8 @@ function normalizeRelativePath(value: string): string {
   return segments.join('/');
 }
 
+// 【補足】macOS が ZIP/フォルダに混入させるメタデータ（__MACOSX、.DS_Store、._ で始まる AppleDouble）
+// か判定する。これらは黙ってスキップする。
 function isPlatformMetadataPath(value: string): boolean {
   return value
     .replaceAll('\\', '/')
@@ -275,6 +355,8 @@ function isPlatformMetadataPath(value: string): boolean {
     );
 }
 
+// 【補足】ファイルとディレクトリの衝突を検出する。例: 既に `a` がファイルとして登録済みなのに
+// `a/b` を書こうとする、または `a/b` 登録済みで `a` をファイルとして書こうとする場合に true。
 function pathIsTakenAsFileOrDirectory(
   normalized: string,
   paths: Set<string>,
@@ -286,6 +368,10 @@ function pathIsTakenAsFileOrDirectory(
   return [...paths].some((existing) => existing.startsWith(`${normalized}/`));
 }
 
+// 【補足】1 ファイルの書き込みを始める前の検証。メタデータなら undefined（スキップ）、
+// 重複・衝突・ファイル数上限超過なら例外、問題なければ書き込み先を返す。
+// 集計への加算は書き込み成功後に commitStagedFile で行う（2 段階にしているのは、
+// 実際に書けたバイト数で合計を更新するため）。
 function beginStagedFile(
   staging: string,
   relativePath: string,
@@ -326,6 +412,7 @@ function commitStagedFile(
   state.totalBytes += bytes;
 }
 
+// 【補足】書き込み先の親ディレクトリを作成する。前後で世代が閉じていないことを確認する。
 async function prepareTarget(
   target: string,
   assertGenerationOpen?: () => void,
@@ -335,6 +422,8 @@ async function prepareTarget(
   assertGenerationOpen?.();
 }
 
+// 【補足】GitHub の HTTP ステータスを利用者向けメッセージ付きのエラーに変換する。
+// 404 はそのまま 404、それ以外は上流障害として 502（Bad Gateway）にする。
 function githubRequestError(
   code: 'github_api_failed' | 'github_skill_download_failed',
   status: number,
@@ -357,6 +446,7 @@ function githubRequestError(
   );
 }
 
+// 【補足】GitHub API 用ヘッダー。トークン（GH_TOKEN/GITHUB_TOKEN 由来）があれば Bearer 認証を付ける。
 function githubHeaders(githubToken?: string): Record<string, string> {
   return {
     Accept: 'application/vnd.github+json',
@@ -365,6 +455,12 @@ function githubHeaders(githubToken?: string): Record<string, string> {
   };
 }
 
+// 【補足】GitHub から 1 ファイルをダウンロードしてステージングに書き込む。
+// 1. Content-Length が上限を超えると宣言されていれば本文を読まずに中止（body.cancel()）。
+// 2. 本文はストリーム（ReadableStream）でチャンクごとに読み、累計サイズを都度チェックする
+//    （Content-Length は偽れる/無い場合があるため、実際のバイト数でも検査する）。
+// 3. handle.write は一部しか書けないことがあるので、bytesWritten を見てループで書き切る。
+// 4. finally でリーダーの解放とファイルハンドルのクローズを必ず行う。
 async function writeGitHubFile(
   url: string,
   staged: StagedFile,
@@ -402,6 +498,8 @@ async function writeGitHubFile(
     commitStagedFile(staged.normalized, 0, state);
     return;
   }
+  // 【補足】`Awaited<ReturnType<typeof fs.open>>` は「fs.open の戻り値（Promise）を await した型」
+  // = FileHandle を、型名を import せずに導出する書き方。
   let handle: Awaited<ReturnType<typeof fs.open>>;
   try {
     await prepareTarget(staged.target, assertGenerationOpen);
@@ -449,6 +547,11 @@ async function writeGitHubFile(
   commitStagedFile(staged.normalized, size, state);
 }
 
+// 【補足】GitHub Contents API でディレクトリを再帰的にたどり、各ファイルをダウンロードする。
+// - 一覧が 1000 件以上なら切り詰めの恐れがあるため github_api_failed を投げ、
+//   呼び出し元（downloadGitHubSkill）に git clone 経路へ切り替えさせる。
+// - download_url が https://raw.githubusercontent.com 以外を指していたら拒否する
+//   （API 応答を信用しすぎず、任意ホストへのリクエスト（SSRF 的な挙動）を防ぐ）。
 async function downloadGitHubDirectory(
   owner: string,
   repo: string,
@@ -542,6 +645,13 @@ async function downloadGitHubDirectory(
   }
 }
 
+// 【補足】API で取得できなかった場合のフォールバック。git の部分クローン
+// （--depth 1 --filter=blob:none --sparse）で必要なディレクトリだけを一時ディレクトリへ取得し、
+// copyFolder でステージングにコピーする。
+// - sanitizeChildEnv() で子プロセスに渡す環境変数から機密情報等を除き、
+//   GIT_TERMINAL_PROMPT=0 で認証プロンプトによる待ちを防ぐ。タイムアウトも設定する。
+// - ref は resolveGitHubSkill で `-` 始まりを拒否済み（git のオプションとして解釈される引数注入対策）。
+// - finally で一時クローンを必ず削除する。
 async function downloadGitHubDirectoryWithGit(
   owner: string,
   repo: string,
@@ -619,6 +729,8 @@ async function downloadGitHubDirectoryWithGit(
   }
 }
 
+// 【補足】GitHub URL の解析結果。'raw' は SKILL.md 単体を直接ダウンロード、
+// 'tree' は SKILL.md を含むディレクトリ全体を取得する。
 type GitHubSkillPlan =
   | { kind: 'raw'; url: string }
   | {
@@ -629,6 +741,12 @@ type GitHubSkillPlan =
       directory: string;
     };
 
+// 【補足】GitHub の SKILL.md の URL を検証・解析する。受け付ける形式:
+// - https://raw.githubusercontent.com/.../SKILL.md → 'raw'
+// - https://github.com/<owner>/<repo>/blob/<ref>/<dir...>/SKILL.md → 'tree'
+//   （例: https://github.com/acme/skills/blob/main/review/SKILL.md なら directory='review'）
+// owner/repo/ref/ディレクトリは許可文字・長さ・深さを厳しく検査する。
+// installWorkspaceSkill の冒頭でも呼ばれ、ステージング作成前に不正 URL を弾く。
 function resolveGitHubSkill(sourceUrl: string): GitHubSkillPlan {
   let url: URL;
   try {
@@ -663,6 +781,7 @@ function resolveGitHubSkill(sourceUrl: string): GitHubSkillPlan {
       'GitHub URL must point to a repository SKILL.md file',
     );
   }
+  // 【補足】配列の分割代入。3 番目（'blob'）は空欄で読み飛ばし、残りを filePath に集める（残余要素）。
   const [owner, repo, , ref, ...filePath] = segments;
   if (
     !owner ||
@@ -692,6 +811,9 @@ function resolveGitHubSkill(sourceUrl: string): GitHubSkillPlan {
   return { kind: 'tree', owner, repo, ref, directory };
 }
 
+// 【補足】GitHub からのスキル取得の入口。'raw' なら SKILL.md 1 ファイルだけ取得。
+// 'tree' なら Contents API で取得し、API 失敗（404 以外の github_api_failed: レート制限・
+// 1000 件上限など）のときはステージングと集計をリセットしてから git clone 経路で取り直す。
 async function downloadGitHubSkill(
   sourceUrl: string,
   staging: string,
@@ -760,6 +882,10 @@ async function downloadGitHubSkill(
   }
 }
 
+// 【補足】yauzl（ZIP 読み取りライブラリ）のコールバック API を Promise に包む。
+// 文字列ならファイルパス（prepared-zip）、Buffer ならメモリ上の ZIP（base64 デコード済み）として開く。
+// lazyEntries: true は「readEntry() を呼ぶまで次のエントリを読まない」モードで、
+// 1 エントリずつ順番に処理（バックプレッシャー制御）するために使う。
 function openZip(content: Buffer | string): Promise<ZipFile> {
   return new Promise((resolve, reject) => {
     const callback = (error: Error | null, zipFile: ZipFile) => {
@@ -783,6 +909,10 @@ function openZipStream(zipFile: ZipFile, entry: Entry): Promise<Readable> {
   });
 }
 
+// 【補足】ZIP の 1 エントリを展開してファイルに書き込み、実際に書いたバイト数を返す。
+// ZIP ヘッダーの uncompressedSize は偽装できるため、Transform ストリーム（guard）で
+// 実際に流れたバイト数を数え、ファイル単体/パッケージ全体の上限を超えた時点でエラーにする
+// （ZIP 爆弾対策）。exclusive=true のときは 'wx' フラグで既存ファイルの上書きを禁止する。
 async function writeZipEntry(
   zipFile: ZipFile,
   entry: Entry,
@@ -794,6 +924,8 @@ async function writeZipEntry(
 ): Promise<number> {
   const stream = await openZipStream(zipFile, entry);
   // An owned bridge keeps cancellation independent of yauzl's stream teardown.
+  // 自前の中継ストリーム（PassThrough）を挟むことで、中断（キャンセル）処理を
+  // yauzl 側のストリーム破棄処理から独立させる。
   const source = new PassThrough();
   stream.on('error', (error) => source.destroy(error));
   stream.pipe(source);
@@ -840,6 +972,13 @@ async function writeZipEntry(
   return size;
 }
 
+// 【補足】ZIP 全体をステージングに展開する。yauzl のイベント（'entry' / 'end' / 'error'）を
+// Promise に変換し、1 エントリずつ「書き込み完了 → readEntry() で次へ」と直列に処理する。
+// prepared-zip（nativeArchive）の場合は追加の検査を行う:
+// - エントリ数上限（4096）、Unix のファイル種別（mode の上位ビット）が通常ファイル/ディレクトリ以外
+//   （シンボリックリンク・デバイス等）なら拒否、ディレクトリエントリも含めたパス衝突検出。
+// 共通の検査: シンボリックリンク（0xa000）・暗号化エントリの拒否、宣言サイズの上限チェック。
+// finish() は一度だけ実行され、書き込み中のエントリがあればその完了を待ってから resolve/reject する。
 async function filesFromZip(
   content: Buffer | string,
   staging: string,
@@ -862,6 +1001,10 @@ async function filesFromZip(
       signal?.removeEventListener('abort', onAbort);
       zipFile.close();
       // Closing the reader must not release the lock while a file write is live.
+      // ファイル書き込みが進行中の間は、リーダーを閉じたからといってロックを解放してはならない。
+      // 【補足】ここでの「ロック」は呼び出し元が保持するインストール処理の排他【推測】。
+      // 書き込み中の Promise（writing）が終わるまで resolve/reject を遅らせ、
+      // 呼び出し元がステージングを削除している最中にまだ書き込みが走る事態を防ぐ。
       void (writing ?? Promise.resolve())
         .catch(() => undefined)
         .then(() => {
@@ -873,6 +1016,9 @@ async function filesFromZip(
     const writeEntry = async (entry: Entry) => {
       signal?.throwIfAborted();
       assertGenerationOpen?.();
+      // 【補足】Unix で作られた ZIP は externalFileAttributes の上位 16 ビットに st_mode を持つ。
+      // fileType: 0x8000=通常ファイル、0x4000=ディレクトリ、0xa000=シンボリックリンク、0=情報なし。
+      // `>>>` は符号なし右シフト（Java と同じ）。
       const mode = (entry.externalFileAttributes >>> 16) & 0xffff;
       const fileType = mode & 0xf000;
       if (nativeArchive) {
@@ -967,6 +1113,8 @@ async function filesFromZip(
   });
 }
 
+// 【補足】フォルダ経由インストールの入力パスを検証し、実パス（realpath）を返す。
+// 絶対パスであること・それ自体がシンボリックリンクでないこと・ディレクトリであることを要求する。
 async function validatedFolderRoot(folderPath: string): Promise<string> {
   if (!path.isAbsolute(folderPath)) {
     skillError('invalid_skill_folder', 'Skill folder path must be absolute');
@@ -987,6 +1135,11 @@ async function validatedFolderRoot(folderPath: string): Promise<string> {
   return root;
 }
 
+// 【補足】ローカルフォルダを再帰的にステージングへコピーする（git フォールバックでも使用）。
+// - 最上位の .git は除外。ステージング自身がフォルダ内にある場合はそれも除外（自己コピー防止）。
+// - シンボリックリンクや特殊ファイル（FIFO 等）を含むと拒否（フォルダ外のファイル流出防止）。
+// - サイズ上限を事前（lstat）にチェックし、コピー後のサイズが変わっていたら
+//   「読み取り中に変更された」として拒否する（TOCTOU: 検査と使用の間の競合への対策）。
 async function copyFolder(
   folderPath: string,
   staging: string,
@@ -1059,6 +1212,8 @@ async function copyFolder(
   await visit(root);
 }
 
+// 【補足】集計上のファイルがすべてステージングに通常ファイルとして存在するか確認する。
+// 展開中に外部からステージングが改ざんされていないことの最終確認。
 async function assertStagedFilesPresent(
   staging: string,
   state: PackageState,
@@ -1077,6 +1232,13 @@ async function assertStagedFilesPresent(
   }
 }
 
+// 【補足】ステージングの仕上げ。ルート直下に SKILL.md があればそのまま完了。
+// 無い場合、全ファイルが単一のトップディレクトリ配下（例: ZIP が `my-skill/SKILL.md` 形式）なら
+// その 1 階層を剥がしてルートに持ち上げる:
+// 1. トップディレクトリを衝突しない一時名（.qwen-skill-strip[-x...]）に rename
+// 2. その子要素をステージング直下へ 1 つずつ rename
+// 3. 空になった一時ディレクトリを削除し、集計のパスも付け替える
+// それでもルートに SKILL.md が無ければ skill_manifest_missing。
 async function finalizeStagedPackage(
   staging: string,
   state: PackageState,
@@ -1139,6 +1301,9 @@ async function finalizeStagedPackage(
   }
 }
 
+// 【補足】インストール元の種類に応じてステージングへ展開し、finalizeStagedPackage で仕上げる。
+// 予期しない例外はインストール元ごとのエラーコード（github は 502、それ以外は 400）に包み直す。
+// 中断（abort）されていた場合は signal.throwIfAborted() で中断理由をそのまま投げる。
 async function stageSkillSource(
   source: WorkspaceSkillInstallSource,
   staging: string,
@@ -1193,6 +1358,7 @@ async function stageSkillSource(
   }
 }
 
+// 【補足】スコープからスキルの親ディレクトリを決める（workspace: <ws>/.qwen/skills、global: ~/.qwen/skills）。
 export function workspaceSkillBaseDir(
   workspace: string,
   scope: WorkspaceSkillScope,
@@ -1202,6 +1368,12 @@ export function workspaceSkillBaseDir(
     : path.join(Storage.getGlobalQwenDir(), 'skills');
 }
 
+// 【補足】過去にクラッシュしたインストールの残骸（ステージングディレクトリ）を掃除する。
+// 対象: baseDir 内の `.<skill>.installing-*` と、その親ディレクトリ内の
+// `.skills-<skill>.installing-*`。ただし、このプロセスで実行中のもの（liveInstallArtifacts）と、
+// 名前の pid がまだ生きている別プロセスのものは削除しない。
+// 【補足】バックアップ（`.skills-<skill>.backup-*`）は掃除対象のプレフィックスに含まれていない
+// （クラッシュ時に旧スキルを手動復旧できるよう残す意図か【推測】）。
 async function removeInstallArtifacts(
   baseDir: string,
   skillName: string,
@@ -1246,6 +1418,9 @@ async function removeInstallArtifacts(
   }
 }
 
+// 【補足】ディレクトリを（mkdir -p のように）作成するが、既存の祖先にシンボリックリンクや
+// ディレクトリ以外があれば拒否する。存在する最も近い祖先まで遡り、欠けている階層を上から順に作る。
+// シンボリックリンク経由でスキルが想定外の場所に書き込まれるのを防ぐため。
 async function ensureDirectoryWithoutSymlinks(
   directory: string,
   assertGenerationOpen?: () => void,
@@ -1273,6 +1448,23 @@ async function ensureDirectoryWithoutSymlinks(
   }
 }
 
+/**
+ * 【補足】スキルをインストール（既存なら置き換え）する公開関数。
+ * @param githubToken GitHub API/ダウンロード用トークン（任意）
+ * @param assertGenerationOpen ワークスペース世代が閉じていたら例外を投げる関数（任意）
+ * 手順:
+ * 1. 中断・世代・スキル名・インストール元の形式を、ディスクに触れる前に検証する。
+ * 2. 親ディレクトリをシンボリックリンクなしで確保し、過去の残骸を掃除する。
+ *    既存のインストール先がシンボリックリンクやファイルなら拒否する。
+ * 3. 親ディレクトリの 1 つ上に、パーミッション 0o700 のステージングディレクトリを作る。
+ * 4. stageSkillSource で展開し、SKILL.md を解析してスキル名の一致を確認する
+ *    （prepared-zip では SKILL.md 自体のサイズ上限 32MiB も確認）。
+ * 5. beforePublish を呼び、既存スキルをバックアップへ rename、ステージングを本番位置へ rename。
+ * 6. 失敗時は本番位置/ステージングを削除し、バックアップを元に戻す。戻せなければ
+ *    WorkspaceSkillRecoveryError（AggregateError で元のエラーと復旧エラーをまとめる）。
+ * 7. 成功時は onCommitted を呼び、バックアップを削除して結果を返す。
+ * 同一ファイルシステム内の rename は原子的なので、利用者から見て中途半端な状態が見えにくい。
+ */
 export async function installWorkspaceSkill(
   workspace: string,
   request: WorkspaceSkillInstallRequest,
@@ -1341,6 +1533,8 @@ export async function installWorkspaceSkill(
         413,
       );
     }
+    // 【補足】parseSkillContent は Config を使わないため、空オブジェクトを `as Config` で渡して
+    // SKILL.md のフロントマター（name 等）だけを解析している。
     let parsed: ReturnType<SkillManager['parseSkillContent']>;
     try {
       parsed = new SkillManager({} as Config).parseSkillContent(
@@ -1374,6 +1568,8 @@ export async function installWorkspaceSkill(
     committedStaging = true;
     assertGenerationOpen?.();
   } catch (error) {
+    // 【補足】巻き戻し処理。差し替え済みなら新しい本番ディレクトリを、未完了ならステージングを削除し、
+    // 旧スキルを退避していればバックアップから復元する。復元に成功すれば削除失敗は問題にしない。
     let recoveryError: unknown;
     try {
       await fs.rm(committedStaging ? destination : staging, {
@@ -1416,6 +1612,16 @@ export async function installWorkspaceSkill(
   return result;
 }
 
+/**
+ * 【補足】インストール済みスキルを削除する公開関数。
+ * @param installedPath 削除対象の SKILL.md のパス（クライアントがスキル一覧から得た値）
+ * 安全のため次をすべて満たす場合のみ削除する:
+ * - installedPath が `<skillDir>/SKILL.md` の形で、skillDir の親が SkillManager の
+ *   管理ディレクトリ（スコープに応じた project/user のスキルディレクトリ）の 1 つであり、
+ *   ディレクトリ名がスキル名と一致する（不一致は 409 skill_not_managed）
+ * - skillDir と SKILL.md がシンボリックリンクではなく、実パスでも親ディレクトリ直下にある
+ * - SKILL.md のフロントマターの name がスキル名と一致する
+ */
 export async function deleteWorkspaceSkill(
   workspace: string,
   scope: WorkspaceSkillScope,

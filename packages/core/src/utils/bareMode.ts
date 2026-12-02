@@ -7,7 +7,8 @@
 // 【補足】このファイルの役割: 「ベアモード（bare mode / simple モード）」が有効かを判定する小さなユーティリティ。
 // CLI フラグ、または環境変数 QWEN_CODE_SIMPLE のどちらかで有効化される。
 // 主な呼び出し元: packages/cli/src/config/config.ts、packages/cli/src/llm.tsx、
-// packages/cli/src/commands/sandbox.ts。ベアモードでは追加機能の読み込みを省いた最小構成で動く【推測】。
+// packages/cli/src/commands/sandbox.ts。ベアモードは最小構成モードで、起動時の暗黙の自動検出を省き、
+// 明示的に渡された CLI 入力だけを使う（packages/cli/src/config/top-level-options.ts の --bare の説明より）。
 
 // 【補足】ベアモードを有効化する環境変数名。
 export const QWEN_CODE_SIMPLE_ENV_VAR = 'QWEN_CODE_SIMPLE';

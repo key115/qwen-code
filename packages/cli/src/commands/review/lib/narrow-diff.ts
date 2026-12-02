@@ -54,6 +54,14 @@
 // 広めに含めれば GitHub が表示する行を再確認するだけだが、取りこぼすと台帳が未確認の変更を確認済みにしてしまう。
 // 両方とも同じ head コミットで終わるので、新しい側の行番号は比較できる。
 // 取得結果をまたいで必要なのは、この確かな事実だけである。
+//
+// 【補足】このファイルの役割: 増分レビュー（前回レビューした地点＝anchor 以降の変更だけを見るラウンド）で、
+// PR 全体の差分（base..head）を「anchor 以降に触られたファイルの節」だけに絞り込む。
+// - 呼び出し元: ../fetch-pr.ts が selectNarrowing() → (incremental-scope.ts の widenScope で 1 ホップ拡張) →
+//   assembleSections() の順に呼ぶ。narrowToDelta() はその 2 段を 1 回で行う簡易版。
+// - 出力は常に base..head 側のテキストから切り出すため、GitHub の PR 差分に存在しない行が
+//   レビュー対象に混ざらない（存在しない行へのコメントは 422 で Create Review 全体が失敗する）。
+// - 判断に迷う場合は null（＝絞り込まず全範囲をレビュー）か「節を丸ごと出す」側に倒す（fail closed）。
 
 import { parseDiff } from './diff-plan.js';
 
@@ -158,6 +166,8 @@ export function selectNarrowing(
       return null;
     }
   };
+  // 【補足】TextDecoder の fatal: true は不正な UTF-8 で例外を投げる設定（既定では U+FFFD に置換して黙って続行する）。
+  // ignoreBOM: true は先頭の BOM を取り除かずに残す設定で、元のバイト列を忠実に再現するため。
   const fullText = decode(fullBytes);
   const deltaText = decode(deltaBytes);
   if (fullText === null || deltaText === null) return null;
@@ -204,6 +214,8 @@ export function selectNarrowing(
   // 二つ目は、完全な差分で同じリネームとして記録されていない場合。
   // 増分のキーである新パスは完全な差分にも単なる追加として登場するため、パスの有無では検出できない。
   // リネームの削除側に対応する旧パスは完全な差分だけがキーとして持つ。
+  // 【補足】fullRenames: 新パス → 旧パス の対応表。増分側のリネーム（新パス, 旧パス）が完全な差分の
+  // 対応と一致しなければ、リネーム判定がずれたとみなして絞り込みを諦める（null）。
   const fullRenames = new Map<string, string>();
   for (const f of full.files) {
     if (f.renameFrom !== undefined) fullRenames.set(f.path, f.renameFrom);
@@ -286,6 +298,8 @@ export function assembleSections(
   // 一つの節が引数の上限（約12万5千行）を超え得る。
   // この経路はまさにそうした節を持つ長期の大型PRのためにある。
   // 各行は上で正しくデコードできたテキスト由来なのでエンコードできる。
+  // 【補足】diffStart/diffEnd は parseDiff が返す節の 1 始まり・両端含む行範囲。
+  // Array.prototype.slice(from - 1, to) は 0 始まり・終端を含まないので、この変換で同じ範囲になる。
   const parts = selected.map(([from, to]) =>
     lines.slice(from - 1, to).join('\n'),
   );

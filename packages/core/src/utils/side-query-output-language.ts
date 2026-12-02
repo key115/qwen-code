@@ -7,7 +7,8 @@
 // 【補足】このファイルの役割: ユーザーの出力言語設定ファイル（output-language.md）を読み込み、
 // サイドクエリ（メイン会話とは別に裏で行う小さな LLM 呼び出し。セッションタイトル生成や要約など）の
 // システム指示に追記する文言を組み立てる。
-// 主な呼び出し元: packages/core/src/utils/sideQuery.ts の runSideQuery()。
+// 主な呼び出し元: packages/core/src/utils/sideQuery.ts の runSideQuery()、
+// packages/core/src/services/sessionTitle.ts（タイトル生成で独自にシステム指示へ追記）。
 // ファイルパスは Config.getOutputLanguageFilePath()（packages/core/src/config/config.ts）から得る。
 
 import { readFile } from 'node:fs/promises';

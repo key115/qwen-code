@@ -21,6 +21,8 @@ import { isUnverifiableIdentityError, openNoFollow } from './no-follow-open.js';
 // 【補足】このファイルの役割: git の差分（作業ツリー vs HEAD）、作業ツリーの状態（ブランチ・ahead/behind・
 // 変更数）、コミットログ/コミット詳細を取得・解析するユーティリティ群。
 // - 主な呼び出し元: packages/cli/src/ui/hooks/useDiffData.ts（TUI の /diff 表示）、
+//   packages/cli/src/serve/routes/workspace-git-diff.ts（fetchGitDiff / fetchGitDiffHunksForFile）、
+//   packages/cli/src/serve/routes/workspace-git-log.ts（fetchGitLog / fetchGitCommitDetail）、
 //   packages/cli/src/serve/routes/workspace-git-worktrees.ts（getGitWorkingTreeStatus）、
 //   packages/cli/src/serve/routes/ssh-workspace.ts（解析関数を共有）、
 //   packages/core/src/services/fileHistoryService.ts（MAX_DIFF_SIZE_BYTES）。
@@ -180,7 +182,7 @@ async function openUntrackedForDiffRead(
  * 2. shortstat（軽い）と未追跡ファイル一覧を並行取得し、合計 > MAX_FILES_FOR_DETAILS なら集計だけ返す（高速経路）。
  * 3. numstat と name-status を並行取得し、ファイルごとの集計と削除フラグを作る。
  * 4. 未追跡ファイルは自分で行数を数え（並行数 MAX_FILES）、合計に加算し、空き枠の分だけ行として追加する。
- * 呼び出し元: packages/cli/src/ui/hooks/useDiffData.ts。
+ * 呼び出し元: packages/cli/src/ui/hooks/useDiffData.ts、packages/cli/src/serve/routes/workspace-git-diff.ts。
  */
 export async function fetchGitDiff(cwd: string): Promise<GitDiffResult | null> {
   // Walk ancestors once to find the worktree root; reuse the result for the
@@ -938,8 +940,7 @@ export function parseGitDiff(
  *
  * 8 進エスケープは生のバイト値としてデコードしてから、まとめて UTF-8 デコードするので、自分では
  * quotepath=true を設定しなくても `\346\226\207`（文）のようなマルチバイト列が正しく往復する。
- * 【補足】呼び出し元: extractFilePath()（このファイル内）、packages/cli/src/commands/review/revert-hunk.ts、
- * packages/cli/src/commands/review/lib/diff-plan.ts。
+ * 【補足】呼び出し元: extractFilePath()（このファイル内）、packages/cli/src/commands/review/lib/diff-plan.ts。
  */
 export function unquoteCStylePath(s: string): string {
   if (!s.startsWith('"') || !s.endsWith('"') || s.length < 2) return s;
@@ -2293,7 +2294,7 @@ export async function fetchGitCommitDetail(
           // emits is handled by the pending-rename state machine below.
           // （日本語）リネームを検出し、`git mv` を（新しいパスで）1 ファイルとして数える。メインの
           // `git diff` 経路と揃えるため — diff-tree は plumbing コマンドで diff.renames に従わないので、
-          // -M が無いとリネームが削除 + 追加の組に分かれてしまう。その場合に出力される 3 トークンの `-z`
+          // -M が無いとリネームが削除 + 追加の組に分かれてしまう。-M 付きで出力される 3 トークンの `-z`
           // リネーム列は、下の保留リネームの状態機械（forEachNumstatEntry）が処理する。
           '-M',
           '-r',
@@ -2313,7 +2314,7 @@ export async function fetchGitCommitDetail(
           // emits is handled by the pending-rename state machine below.
           // （日本語）リネームを検出し、`git mv` を（新しいパスで）1 ファイルとして数える。メインの
           // `git diff` 経路と揃えるため — diff-tree は plumbing コマンドで diff.renames に従わないので、
-          // -M が無いとリネームが削除 + 追加の組に分かれてしまう。その場合に出力される 3 トークンの `-z`
+          // -M が無いとリネームが削除 + 追加の組に分かれてしまう。-M 付きで出力される 3 トークンの `-z`
           // リネーム列は、下の保留リネームの状態機械（forEachNumstatEntry）が処理する。
           '-M',
           '-r',

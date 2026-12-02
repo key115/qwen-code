@@ -4,6 +4,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: squad-store.ts（スクワッド＝リーダー 1 名とメンバーからなるエージェントの
+// チーム定義を、agents.json の隣の squads.json に永続化するストア）の単体テスト。
+// 作成・更新・引退 (retire) の各操作のバリデーション（名前の衝突、リーダー／メンバーの有効性）、
+// エージェント名簿との整合（消えたメンバーの除去、リーダーの問題の表示）、ロック共有、壊れたファイルの拒否を検証する。
+// 本体の主な利用者: packages/cli/src/serve/routes/session-agent-squads.ts（作成・更新・引退の API）、
+// packages/cli/src/serve/session-agents/orchestrator.ts（readSquads）。
 import * as fs from 'node:fs/promises';
 import * as os from 'node:os';
 import * as path from 'node:path';
@@ -30,9 +36,11 @@ import {
 } from './squad-store.js';
 import type { SessionSquad } from './contract.js';
 
+// 【補足】テスト用の WorkspaceAgent を作るヘルパー（型アサーション `as` で必須項目の一部を省略）。
 const agent = (id: string, name: string, extra: Partial<WorkspaceAgent> = {}) =>
   ({ id, name, createdAt: 1, ...extra }) as WorkspaceAgent;
 
+// 【補足】名簿: lead（リーダー候補）、alice/bob（メンバー）、paused（無効化中）、gone（引退済み）。
 const roster = [
   agent('ag_lead', 'lead'),
   agent('ag_a', 'alice'),
@@ -45,6 +53,8 @@ describe('squad store', () => {
   let runtimeDir: string;
   let projectRoot: string;
 
+  // 【補足】一時ディレクトリをランタイム基準ディレクトリにし、エージェント名簿 (agents.json) を
+  // 事前に書き込んでおく。スクワッドの検証は名簿を参照するため。
   beforeEach(async () => {
     runtimeDir = await fs.mkdtemp(path.join(os.tmpdir(), 'squads-'));
     projectRoot = path.join(runtimeDir, 'project');
@@ -57,6 +67,8 @@ describe('squad store', () => {
     await fs.rm(runtimeDir, { recursive: true, force: true });
   });
 
+  // 【補足】既定の入力 (name: review、リーダー lead、メンバー alice/bob) でスクワッドを作るヘルパー。
+  // extra で項目を差し替えて不正入力のケースを作る。`Record<string, unknown>` は任意キーのオブジェクト型。
   const create = (extra: Record<string, unknown> = {}) =>
     createSquad(projectRoot, {
       name: 'review',
@@ -65,6 +77,9 @@ describe('squad store', () => {
       ...extra,
     });
 
+  // 【補足】Promise が SquadStoreError で reject されることを確認し、そのエラーを返すヘルパー。
+  // `promise.then(成功時, 失敗時)` で成功を undefined に、失敗をエラー値に変換して検査している。
+  // 戻り値の code（invalid_name 等）や status（HTTP ステータス 409/404）を各テストで検証する。
   async function refusal(promise: Promise<unknown>) {
     const error = await promise.then(
       () => undefined,
@@ -74,6 +89,9 @@ describe('squad store', () => {
     return error as SquadStoreError;
   }
 
+  // 【補足】検証内容: 作成結果にリーダー名・メンバー名が名簿から解決されて付くこと、description の前後空白が
+  // 除かれ空の instructions は保存されないこと、ID が sq_ で始まること、ファイル名が squads.json で
+  // 権限が 0600 であること。
   it('creates a squad next to agents.json, 0600, with names resolved', async () => {
     const squad = await create({ description: ' Reviews ', instructions: '' });
     expect(squad).toMatchObject({
@@ -97,6 +115,9 @@ describe('squad store', () => {
     expect(await readSquads(projectRoot)).toHaveLength(1);
   });
 
+  // 【補足】検証内容: @ や . を含む名前は invalid_name（@メンション解決と衝突するため）。
+  // エージェント名・既存スクワッド名と（大文字小文字を無視して）重なる名前は name_taken / 409 で拒否すること。
+  // メンションの宛先が曖昧にならないよう、エージェントとスクワッドは同じ名前空間を共有している。
   it('refuses names with @ or ., and names taken by an agent or a squad', async () => {
     expect((await refusal(create({ name: 'a.b' }))).code).toBe('invalid_name');
     expect((await refusal(create({ name: '@x' }))).code).toBe('invalid_name');
@@ -110,6 +131,7 @@ describe('squad store', () => {
     expect((await refusal(create({ name: 'REVIEW' }))).code).toBe('name_taken');
   });
 
+  // 【補足】検証内容: リーダーが無効化・引退済み・存在しない・未指定のいずれでも invalid_leader で拒否すること。
   it('requires an enabled, unretired leader', async () => {
     for (const leaderAgentId of ['ag_off', 'ag_gone', 'ag_nobody', undefined]) {
       expect((await refusal(create({ leaderAgentId }))).code).toBe(
@@ -118,6 +140,8 @@ describe('squad store', () => {
     }
   });
 
+  // 【補足】検証内容: メンバーの重複・引退済みメンバーは invalid_members。メンバー 0 人は許可。
+  // 無効化中のエージェントやリーダー自身をメンバーに含めることは許可され、指定順が保たれること。
   it('requires distinct, existing, unretired members; the leader is optional', async () => {
     expect(
       (
@@ -145,6 +169,9 @@ describe('squad store', () => {
     ]);
   });
 
+  // 【補足】検証内容: updateSquad で各項目を更新でき、null を渡すとその項目を削除すること。
+  // 改名時もエージェント名との衝突は拒否、自分自身の名前（大文字小文字違い）への改名は許可、
+  // 存在しない ID は 404 になること。
   it('updates fields, clears text with null, and keeps the name rule on rename', async () => {
     const squad = await create({ description: 'd', instructions: 'i' });
     const updated = await updateSquad(projectRoot, squad.id, {
@@ -174,6 +201,9 @@ describe('squad store', () => {
     ).toBe(404);
   });
 
+  // 【補足】検証内容: 引退 (retire) は冪等（2 回目は最初の retiredAt を保持）で、引退後の編集は
+  // squad_retired で拒否、引退したスクワッドの名前も引き続き使用済み扱いになること
+  // （過去の会話中の @メンションが別のスクワッドを指してしまうのを防ぐ）。
   it('retires idempotently and refuses edits after', async () => {
     const squad = await create();
     const retired = await retireSquad(projectRoot, squad.id, 42);
@@ -189,6 +219,9 @@ describe('squad store', () => {
     expect((await refusal(create())).code).toBe('name_taken');
   });
 
+  // 【補足】検証内容: 名簿から消えたメンバー (bob) は表示時に除外され、引退したリーダーは
+  // leaderIssue: 'retired' として示されること。スクワッド自体は削除されず、新しいリーダーを設定すると
+  // 問題が解消し、その書き込みでファイル上からも消えたメンバーが取り除かれること。
   it('drops members that disappear and flags a leader that cannot lead', async () => {
     const squad = await create();
     await updateWorkspaceAgents(projectRoot, (agents) =>
@@ -222,6 +255,10 @@ describe('squad store', () => {
     ]);
   });
 
+  // 【補足】検証内容: updateWorkspaceAgentsWithSquads が、エージェント名簿の更新コールバックに
+  // 同じワークスペースロック下で読んだスクワッド一覧を渡すこと。これによりエージェント追加時に
+  // スクワッド名との衝突を競合なく検査できる。squads.json が無い場合は空配列として渡ること。
+  // `.at(-1)` は配列の末尾要素を取る（負のインデックスは末尾から数える）。
   it('hands an agent roster write the squads read under the same lock', async () => {
     await create();
     const next = await updateWorkspaceAgentsWithSquads(
@@ -248,6 +285,8 @@ describe('squad store', () => {
     );
   });
 
+  // 【補足】検証内容: 未知のスキーマバージョンや JSON として壊れたファイルは、空扱いせずエラーにすること。
+  // 空扱いで上書きすると既存のスクワッド定義が全部失われるため。
   it('refuses a malformed file instead of reading it as empty', async () => {
     await create();
     await fs.writeFile(getSquadsFilePath(projectRoot), '{"schemaVersion":2}');
@@ -257,6 +296,7 @@ describe('squad store', () => {
   });
 });
 
+// 【補足】ファイル I/O を伴わない純粋なヘルパー関数のテスト。
 describe('squad helpers', () => {
   const squad: SessionSquad = {
     id: 'sq_1',
@@ -267,6 +307,8 @@ describe('squad helpers', () => {
     updatedAt: 1,
   };
 
+  // 【補足】検証内容: squadLeaderIssue がリーダーの問題を disabled / retired / missing で返し、
+  // 問題が無ければ undefined を返すこと。
   it('names why a leader cannot lead', () => {
     expect(squadLeaderIssue(squad, roster)).toBeUndefined();
     expect(squadLeaderIssue({ leaderAgentId: 'ag_off' }, roster)).toBe(
@@ -278,6 +320,7 @@ describe('squad helpers', () => {
     expect(squadLeaderIssue({ leaderAgentId: 'ag_x' }, roster)).toBe('missing');
   });
 
+  // 【補足】検証内容: pruneSquadMembers が引退済み・名簿に無いメンバーだけを除去すること。
   it('prunes retired and missing members only', () => {
     expect(pruneSquadMembers(squad, roster).members).toEqual([
       { agentId: 'ag_a' },

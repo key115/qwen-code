@@ -4,6 +4,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: 2 つのパスが「同じファイル」を指すかを判定する isSameFile() を提供する。
+// 文字列比較ではハードリンク・大小文字違い・シンボリックリンク経由の別名を見抜けないため、
+// 可能な限りファイルシステムの識別子（dev/ino）で比較し、使えない場合は realpath で正規化した表記で比較する。
+// 主な利用元: packages/cli/src/commands/review/save-artifact.ts（出力先パスが入力ファイルと同一でないかの確認）、
+// review/repo-context.ts、review/findings.ts、packages/cli/src/utils/conversation-directory-identity.ts。
+// 依存は Node の組み込みモジュールのみ（core パッケージに依存しない末端モジュール）。
+
 import { realpathSync, statSync } from 'node:fs';
 import type { BigIntStats } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
@@ -52,6 +59,8 @@ function tryStat(path: string): BigIntStats | undefined {
 // まだ存在しないパスには inode がない。
 // すでに存在する最も深い親の正規の表記に、未作成の部分をつなぎ直して識別する。
 // ディレクトリ部分にあるシンボリックリンクはファイル作成前にも正規化される。
+// 【補足】手順: 1) 未作成部分の末尾名を missing に積む 2) 親ディレクトリを realpath で解決できるまで遡る
+// 3) 解決できたら missing を逆順に join して返す。ルートまで遡っても解決できなければ入力をそのまま返す。
 function identityOfAbsent(path: string): string {
   const missing: string[] = [basename(path)];
   let current = dirname(path);
@@ -97,6 +106,7 @@ export function isSameFile(left: string, right: string): boolean {
   if (left === right) return true;
   const leftStat = tryStat(left);
   const rightStat = tryStat(right);
+  // 【補足】`0n` は BigInt リテラル（Java の BigInteger に近い任意精度整数）。bigint 版 Stats の ino と比較するため。
   if (leftStat !== undefined && rightStat !== undefined) {
     if (leftStat.ino !== 0n && rightStat.ino !== 0n) {
       return leftStat.dev === rightStat.dev && leftStat.ino === rightStat.ino;
@@ -110,6 +120,8 @@ export function isSameFile(left: string, right: string): boolean {
     // JavaScript による探索は入力の表記を返すため、ino 0 を返すボリュームが大小文字を区別しないこの分岐では適さない。
     return realpathSync.native(left) === realpathSync.native(right);
   }
+  // 【補足】ここに来るのは少なくとも片方が存在しない場合。存在する側は realpath、存在しない側は
+  // identityOfAbsent() で正規化した表記同士を比較する。
   const leftIdentity =
     leftStat !== undefined ? realpathSync(left) : identityOfAbsent(left);
   const rightIdentity =

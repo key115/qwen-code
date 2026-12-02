@@ -98,7 +98,7 @@ function parseInteger(value: string): number {
 
 // 【補足】エラーメッセージからトークン数を抽出する。プロバイダー別の形式を上から順に試し、
 // 最初に一致したものを返す（どれにも一致しなければ空オブジェクト）。
-// 順序が重要で、より汎用的な "N tokens > M" を先に、個別形式を後に評価している。
+// 評価順は汎用的な "N tokens > M" が最初で、個別形式はその後（汎用形式に一致した場合は個別形式は試されない）。
 // 正規表現の `!`（例: match[1]!）は非 null アサーションで、キャプチャグループが必ず存在することをコンパイラへ伝える。
 function parseTokenCounts(text: string): {
   actualTokens?: number;
@@ -303,7 +303,7 @@ function enumerableValues(value: object): unknown[] {
 // - 文字列: そのまま追加し、埋め込み JSON があればその中身も再帰的に探索する。
 // - 数値・真偽値: 文字列化して追加。
 // - Error: name / message / cause（原因となった元エラー）を追加。
-// - その他のオブジェクト: 列挙可能なプロパティ値を再帰探索。
+// - オブジェクト（Error も含む）: 列挙可能なプロパティ値を再帰探索。
 // seen（訪問済み集合）で循環参照による無限ループを防ぎ、depth で探索深さを制限する。
 function collectStrings(
   value: unknown,

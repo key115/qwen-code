@@ -655,7 +655,8 @@ export interface GitHubPullRequestView {
    * {@link GITHUB_PR_VIEW_FAILING_CHECKS_MAX} 件。名前の無いエントリは載らないので、
    * `checks` が `failing` でもこれが空になり得る。名前は PR のワークフローファイルや、head に
    * チェック／ステータスを投稿する何者かに由来するので、呼び出し側は信頼できないテキストとして扱う。
-   * 【補足】LLM のプロンプトに入る可能性があるため、プロンプトインジェクションの観点でも「信頼できない」扱いが重要。
+   * 【補足】packages/cli/src/serve/server/pr-watch-observation.ts で ci_failure 遷移の summary に埋め込まれる。
+   * 【推測】その summary がエージェント（LLM）に渡る可能性もあるため、プロンプトインジェクションの観点でも「信頼できない」扱いが重要。
    */
   failingChecks: string[];
 }

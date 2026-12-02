@@ -4,6 +4,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: `qwen serve`（HTTP/SSE でエージェントを提供するデーモン）機能の公開窓口
+// （バレル: barrel ファイル）。server.ts / run-qwen-serve.ts / capabilities.ts / auth.ts などの主要 API と、
+// acp-bridge パッケージ側の型・定数をまとめて再エクスポートする。外部の組み込み利用者やテストは
+// 個々の内部ファイルを深く import せず、ここから取り込める。
+// `export { ... } from '...'` は Java にはない ESM の再エクスポート構文で、`type X` 付きの項目は
+// 型のみ（実行時には消える）の再エクスポートを意味する。
 export { createServeApp, type ServeAppDeps } from './server.js';
 export {
   getServeAppLifecycle,
@@ -124,6 +130,12 @@ export {
   // they already match `WorkspaceInitConflictError` /
   // `SessionNotFoundError`) need them on the public barrel; without
   // this they have to deep-import `./acp-session-bridge.js`.
+  //
+  // 日本語
+  // #4297 の取り込み 1（16:32:44 ラウンドの S2）: `sendBridgeError` が `instanceof` で照合する
+  // 型付きエラークラスをすべてエクスポートする。これらのエラーを識別したい外部の組み込み利用者
+  // （既に `WorkspaceInitConflictError` / `SessionNotFoundError` を照合しているのと同様に）には
+  // 公開バレル上にこれらが必要で、無いと `./acp-session-bridge.js` を直接深く import しなければならない。
   McpServerNotFoundError,
   McpServerRestartFailedError,
   SessionNotFoundError,

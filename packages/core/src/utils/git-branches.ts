@@ -380,7 +380,7 @@ export function streamGitRecords(
  *
  * `git worktree prune -v` がその一例である: 削除予定として報告する内容はすべて stderr に出るので、
  * stdout だけを読む呼び出し側には何も伝わらない。
- * 【補足】第 1 引数が push / pull / fetch のときだけ gitRemoteEnv()（認証用変数あり）を使い、それ以外は gitEnv()。
+ * 【補足】args の先頭要素（サブコマンド）が push / pull / fetch のときだけ gitRemoteEnv()（認証用変数あり）を使い、それ以外は gitEnv()。
  * タイムアウトは 30 秒固定、maxBuffer の既定は 10MB。git が非 0 で終了すると execFile の Promise は reject される
  * （エラーオブジェクトに stdout / stderr / code が付く）。
  */
@@ -1013,7 +1013,7 @@ export interface GitPushResult {
  * push 先リモートを Git の優先順位（branch.<name>.pushRemote、remote.pushDefault、branch.<name>.remote、
  * 唯一のリモート、最後に origin）で解決する。
  * 【補足】force 指定時は `--force` ではなく `--force-with-lease` を使い、リモートが想定外に更新されていたら
- * 上書きしない安全な強制 push にしている。runGit の第 1 引数が 'push' なので gitRemoteEnv()（認証用変数あり）で実行される。
+ * 上書きしない安全な強制 push にしている。runGit に渡す args の先頭が 'push' なので gitRemoteEnv()（認証用変数あり）で実行される。
  */
 export async function gitPush(
   cwd: string,
@@ -1244,9 +1244,9 @@ function pullExitCode(err: unknown): number | undefined {
   return undefined;
 }
 
-/** Absolute paths of the given `--git-path` names, in order. （指定した `--git-path` 名の絶対パスを、指定順に返す） */
 // 【補足】`git rev-parse --git-path X` は、リンクされたワークツリーでも正しい .git 内の実パスを返す
 // （.git がファイルで別ディレクトリを指す場合も考慮される）。
+/** Absolute paths of the given `--git-path` names, in order. （指定した `--git-path` 名の絶対パスを、指定順に返す） */
 async function gitPaths(
   cwd: string,
   names: readonly string[],

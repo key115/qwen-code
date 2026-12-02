@@ -8,7 +8,7 @@
 // - formatMemoryUsage(): バイト数を "12.3 MB" のような人が読める表記にする。CLI の /doctor コマンド
 //   （packages/cli/src/ui/commands/doctorCommand.ts）、システム情報表示（packages/cli/src/ui/systemInfo.ts）、
 //   シェル出力のバイナリ受信表示などから使われる。
-// - escapeJsonTagCharacters(): JSON 文字列中の < > & を < 等にエスケープする。LLM に渡す擬似 XML タグ
+// - escapeJsonTagCharacters(): JSON 文字列中の < > & を \u003c 等の Unicode エスケープにする。LLM に渡す擬似 XML タグ
 //   内へ JSON を埋め込む箇所（packages/core/src/tools/tool-search.ts、packages/core/src/goals/goal-continuation-prompt.ts、
 //   packages/core/src/agents/team/TeamManager.ts）や、HTML テンプレート（insight の TemplateRenderer.ts）で使われる。
 
@@ -76,9 +76,9 @@ const JSON_TAG_CHARACTER_ESCAPES: Record<string, string> = {
  * 文字列化したデータを擬似 XML・HTML・script のエンベロープ（外枠のタグ）に埋め込む前に、
  * JSON 中のタグ境界文字をエスケープする。エスケープ後の JSON をパースすると元と同じ値に戻るが、
  * 信頼できない文字列が周囲のタグを閉じてしまうことは防げる。
- * 【補足】例: ツール説明に "</function>" が含まれていても "</function>" になるため、
+ * 【補足】例: ツール説明に "</function>" が含まれていても "\u003c/function\u003e" になるため、
  * LLM へのプロンプト上でタグ構造が壊れたり、プロンプトインジェクションに悪用されたりしない。
- * `<` は JSON の文字列リテラル内でのみ有効な表記なので、入力は JSON 文字列（またはその一部）を想定する。
+ * `\u003c` は JSON の文字列リテラル内でのみ有効な表記なので、入力は JSON 文字列（またはその一部）を想定する。
  */
 export const escapeJsonTagCharacters = (json: string): string =>
   json.replace(/[<>&]/g, (character) => JSON_TAG_CHARACTER_ESCAPES[character]);

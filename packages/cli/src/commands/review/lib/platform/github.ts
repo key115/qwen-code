@@ -11,6 +11,13 @@
 // レビュープラットフォームの読み取りインターフェースを実装する GitHub 用プロバイダー。
 // すべての問い合わせは lib/gh.ts を介した `gh` 呼び出しで、再試行、ページ取得、GH_HOST によるルーティングを共用する。
 // GitHub API 固有のデータ形式はこのモジュールで扱うので、サブコマンドやスキルの説明がエンドポイントを指定する必要はない。
+//
+// 【補足】このファイルの役割: types.ts の ReviewPlatformReader インターフェースの GitHub 実装（githubReader）。
+// - registry.ts の getPlatformReader() が Aone 以外（既定）と判定したときに返され、fetch-pr.ts / fetch-diff.ts /
+//   meta.ts / pr-context.ts / issue-context.ts / comment-body.ts などのサブコマンドから使われる。
+// - submit.ts も composeUrl() のために githubReader を直接 import している。
+// - 実際の `gh` CLI 実行（再試行・ページング・ホスト切替）は ../gh.ts が担い、ここは応答 JSON を共通型へ変換する層。
+// - Aone 側の対応実装は aone.ts。
 
 import {
   currentUser,
@@ -46,6 +53,8 @@ function checkOwnerRepo(ownerRepo: string): void {
   }
 }
 
+// 【補足】`gh` を実行して標準出力を JSON として解析する小さなヘルパー。`<T>` はジェネリクスで、
+// 呼び出し側が期待する型を指定する（`as T` は実行時検査のない型アサーションなので、形式は保証されない点に注意）。
 function ghJson<T>(...args: string[]): T {
   return JSON.parse(gh(...args)) as T;
 }
@@ -135,6 +144,8 @@ function hostOfRepoUrl(url: string): string {
     .toLowerCase();
 }
 
+// 【補足】ReviewPlatformReader を満たすオブジェクトリテラル（Java のクラス実装に相当）。
+// `ensureAuthenticated,` はプロパティ名と変数名が同じ場合の省略記法（`ensureAuthenticated: ensureAuthenticated`）。
 export const githubReader: ReviewPlatformReader = {
   kind: 'github',
 
@@ -160,6 +171,7 @@ export const githubReader: ReviewPlatformReader = {
       '--json',
       'owner,name,url,parent',
     );
+    // 【補足】`??` により、parent（フォーク元）があればそちらを、なければ解決したリポジトリ自身を対象にする。
     const target = view.parent ?? view;
     return {
       // A fork and its parent share one host, and `parent` carries no `url` —
@@ -273,6 +285,8 @@ export const githubReader: ReviewPlatformReader = {
     prNumber?: number,
   ): string {
     checkOwnerRepo(ownerRepo);
+    // 【補足】コメントの種類（CommentKind）ごとに REST API のパスが異なる。
+    // review = PR レビュー本体、inline = 差分行へのコメント、それ以外（issue）= PR の会話欄のコメント。
     let path: string;
     if (kind === 'review') {
       if (prNumber === undefined) {
@@ -376,6 +390,8 @@ export const githubReader: ReviewPlatformReader = {
     const reviews = ghApiAll(
       `repos/${owner}/${repo}/pulls/${prNumber}/reviews`,
     ) as GhReview[];
+    // 【補足】インラインと会話欄のコメントを一つの配列にまとめ、共通形式に変換する。
+    // `...(cond ? { path } : {})` は条件付きでプロパティを追加する定石（値がないときはキー自体を作らない）。
     const comments: ReviewContextComment[] = [...inline, ...issue].map((c) => ({
       id: c.id,
       author: c.user?.login ?? '',

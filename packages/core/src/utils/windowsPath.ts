@@ -3,7 +3,8 @@
 // スプレッドでコピーした通常オブジェクトは区別するため、子プロセスに `Path` と `PATH` が両方渡ると
 // どちらが使われるか不定になり、コマンドが見つからない問題が起こり得る。
 // 呼び出し元: packages/core/src/services/shellExecutionService.ts（シェル実行時の環境変数）、
-// packages/core/src/tools/tool-registry.ts（ツール探索コマンドの実行環境）。
+// packages/core/src/tools/tool-registry.ts（ツール探索コマンドの実行環境）、tools/mcp-client.ts（stdio MCP サーバーの起動環境）、
+// tools/autofix-pr.ts。packages/node-repl/src/win-path.ts には同等の独立コピーがある。
 // 【補足】このファイルにはライセンスヘッダーが無い（元のソースのまま）。
 
 const WINDOWS_PATH_DELIMITER = ';';

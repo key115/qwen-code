@@ -16,7 +16,21 @@ import type {
 import { FinishReason } from '@google/genai';
 import type Anthropic from '@anthropic-ai/sdk';
 
+// 【補足】このファイルの役割: ./converter.ts の AnthropicContentConverter の単体テスト。
+// Gemini 形式（Content / Part）の会話履歴・ツール定義を Anthropic Messages API の
+// messages / system / tools に変換する処理と、その逆（Anthropic 応答 → Gemini 形式）を検証する。
+// 主な検証観点:
+//   - system プロンプトとメッセージへのプロンプトキャッシュ（cache_control）の付与位置・scope・TTL
+//   - thinking（思考）ブロックと署名（signature）の補完・削除・並べ替え（プロバイダーごとの差異への対応）
+//   - tool_use と tool_result の対応付け（ID のサニタイズ、重複・孤立の除去）、連続同一ロールの結合
+//   - 画像・PDF などメディアの変換、応答の finish reason や usage の変換
+// 本番では ./anthropicContentGenerator.ts がリクエスト組み立て・応答処理でこの変換器を使う。
+// Anthropic API は形式に厳格で、崩れた履歴は HTTP 400 になるため、テストが非常に細かい。
+// 前半はテスト用の小さなビルダー関数群（Gemini 側の入力、Anthropic 側の期待値）を定義している。
+
 // Mock schema conversion so we can force edge-cases (e.g. missing `type`).
+// スキーマ変換をモック化し、境界ケース（例: `type` の欠落）を強制的に作れるようにする。
+// 【補足】既定では受け取ったスキーマをそのまま返す（恒等関数）。個別テストで mockReturnValue により差し替える。
 vi.mock('../../utils/schemaConverter.js', () => ({
   convertSchema: vi.fn((schema: unknown) => schema),
 }));
@@ -37,28 +51,29 @@ import {
 } from '../../test-utils/model-fixtures.js';
 
 // Gemini-side input builders.
-/** A thought part; `thoughtSignature` only when `sig` is given ('' included). */
+// Gemini 側の入力を作るビルダー群。
+/** A thought part; `thoughtSignature` only when `sig` is given ('' included). （思考パート。`sig` を渡したとき（'' を含む）だけ `thoughtSignature` を付ける） */
 const thought = (text: string, sig?: string): Part => ({
   text,
   thought: true,
   ...(sig !== undefined ? { thoughtSignature: sig } : {}),
 });
-/** A no-arg functionCall part. */
+/** A no-arg functionCall part. （引数なしの functionCall パート） */
 const call = (id: string, name = 'tool') => fnCall(name, {}, id);
-/** A functionResponse part carrying `{ output }`. */
+/** A functionResponse part carrying `{ output }`. （`{ output }` を持つ functionResponse パート） */
 const reply = (id: string, output = 'ok', name = 'tool') =>
   fnResponse(name, { output }, id);
-/** A user turn holding one `reply`. */
+/** A user turn holding one `reply`. （`reply` を 1 つ持つユーザーターン） */
 const answer = (id: string, output?: string, name?: string) =>
   content('user', reply(id, output, name));
 const inline = (mimeType: string, data: string): Part => ({
   inlineData: { mimeType, data },
 });
-/** A `Read` functionResponse carrying one media part. */
+/** A `Read` functionResponse carrying one media part. （メディアパートを 1 つ持つ `Read` ツールの functionResponse） */
 const readResponse = (id: string, output: string, media: Part): Part => ({
   functionResponse: { id, name: 'Read', response: { output }, parts: [media] },
 });
-/** One Tool holding the given function declarations. */
+/** One Tool holding the given function declarations. （指定の関数宣言を持つ Tool 1 つ） */
 const toolsOf = (...functionDeclarations: object[]) =>
   [{ functionDeclarations }] as Tool[];
 const weatherSchema = () => ({
@@ -73,6 +88,11 @@ const weather = (parametersJsonSchema?: object) => ({
 });
 
 // Anthropic-side expected shapes.
+// Anthropic 側の期待値の形を作るビルダー群。
+// 【補足】EPH / GLOBAL / HOUR は cache_control の 3 形態:
+//   EPH: 通常のエフェメラルキャッシュ（既定 TTL 5 分、セッション単位）
+//   GLOBAL: scope: 'global'（セッションをまたいで共有するキャッシュ。beta 機能）
+//   HOUR: ttl: '1h'（1 時間保持するキャッシュ）
 const EPH = { type: 'ephemeral' };
 const GLOBAL = { type: 'ephemeral', scope: 'global' };
 const HOUR = { type: 'ephemeral', ttl: '1h' };
@@ -112,6 +132,8 @@ const assistant = (...blocks: object[]) => ({
   content: blocks,
 });
 
+// 【補足】以下は応答メッセージのブロックを緩く型付けして検査するための補助型・関数。
+// `<M extends Msg>` はジェネリクス（Java の <M extends Msg> と同じ意味の上限境界付き型引数）。
 type Block = {
   type: string;
   id?: string;
@@ -130,12 +152,14 @@ const assistants = <M extends Msg>(messages: M[]) =>
 describe('AnthropicContentConverter', () => {
   let converter: AnthropicContentConverter;
 
+  // 【補足】テストごとに新しい変換器を作る。変換器はツール ID の対応表（toolIdMap）など
+  // 内部状態を持つため、テスト間で状態が漏れないようにしている。
   beforeEach(() => {
     vi.clearAllMocks();
     converter = new AnthropicContentConverter('test-model', 'auto');
   });
 
-  /** Convert `contents` for the test model; `sys` becomes the systemInstruction. */
+  /** Convert `contents` for the test model; `sys` becomes the systemInstruction. （テスト用モデル向けに `contents` を変換する。`sys` は systemInstruction になる） */
   const convert = (
     contents: ContentListUnion,
     opts?: Opts,
@@ -150,13 +174,17 @@ describe('AnthropicContentConverter', () => {
       },
       opts,
     );
-  /** The `system` of a 'hi' request carrying `sys`. */
+  /** The `system` of a 'hi' request carrying `sys`. （`sys` を持つ 'hi' リクエストの `system` 部分） */
   const systemOf = (sys: ContentUnion, opts?: Opts, c = converter) =>
     convert('hi', opts, sys, c).system;
+  // 【補足】第 3 引数 false でプロンプトキャッシュ（cache_control の付与）を無効にした変換器。
   const noCacheConverter = () =>
     new AnthropicContentConverter('test-model', 'auto', false);
 
+  // 【補足】Gemini 形式のリクエスト → Anthropic 形式（system / messages）への変換を検証する中心の describe。
   describe('convertLlmRequestToAnthropic', () => {
+    // 【補足】文字列・パート配列いずれの systemInstruction もテキスト 1 ブロックになり、
+    // キャッシュ有効時は cache_control（EPH）が付くことを確認。
     it('extracts systemInstruction text from string', () => {
       expect(systemOf('sys')).toEqual([txt('sys', EPH)]);
     });
@@ -171,11 +199,17 @@ describe('AnthropicContentConverter', () => {
       // generator passes `useGlobalCacheScope: true`, and the system prefix
       // joins cross-session caching under the scope beta. Without the opt-in
       // every backend gets the per-session shape above.
+      // キャッシュ有効かつ明示的な `forceGlobalCacheScope` のオプトインがあると、ジェネレーターは
+      // `useGlobalCacheScope: true` を渡し、system の先頭部分は scope beta の下でセッション横断の
+      // キャッシュに加わる。オプトインがなければ、どのバックエンドでも上のセッション単位の形になる。
       expect(systemOf('sys', { useGlobalCacheScope: true })).toEqual([
         txt('sys', GLOBAL),
       ]);
     });
 
+    // 【補足】system プロンプトを「全セッション共通の静的な先頭部分（コアプロンプト＋メモリ）」と
+    // 「毎回変わる末尾（git status など）」に分割し、先頭だけを global キャッシュにする処理の検証。
+    // 末尾まで global にすると内容が毎回違うためキャッシュが無駄に作り直される。
     describe('staticSystemPrefix split', () => {
       const staticPrefix = 'core prompt + memory';
       const volatileSuffix = '\n\n# Git Status\nbranch: main';
@@ -191,16 +225,20 @@ describe('AnthropicContentConverter', () => {
           // The volatile tail (git status, session-start context) always
           // carries the per-session shape — it differs across sessions,
           // so a global entry here would churn cache for zero hits.
+          // 変動する末尾（git status、セッション開始時のコンテキスト）は常にセッション単位の形にする。
+          // セッションごとに内容が異なるため、ここを global にしてもヒットせずキャッシュを無駄に入れ替えるだけになる。
           txt(volatileSuffix, EPH),
         ]);
       });
 
+      // 【補足】global スコープが無効でも分割自体は行い、両ブロックとも EPH になる。
       it('splits without scope when useGlobalCacheScope is off', () => {
         expect(
           systemOf(fullSystem, { staticSystemPrefix: staticPrefix }),
         ).toEqual([txt(staticPrefix, EPH), txt(volatileSuffix, EPH)]);
       });
 
+      // 【補足】サブエージェントのように system が静的先頭部分で始まらない場合は分割しない。
       it('falls back to a single block when the prefix does not match (subagent prompt)', () => {
         expect(systemOf('a different subagent prompt', split)).toEqual([
           txt('a different subagent prompt', GLOBAL),
@@ -210,12 +248,16 @@ describe('AnthropicContentConverter', () => {
       it('falls back to a single block when there is no suffix beyond the prefix', () => {
         // Not a git repo → the system prompt IS the static prefix. A split
         // would leave an empty second block, which Anthropic rejects.
+        // git リポジトリでない → system プロンプトが静的先頭部分そのものになる。分割すると
+        // 空の 2 番目のブロックが残り、Anthropic はそれを拒否する。
         expect(systemOf(staticPrefix, split)).toEqual([
           txt(staticPrefix, GLOBAL),
         ]);
       });
     });
 
+    // 【補足】メッセージのキャッシュブレークポイントは最後のユーザーメッセージの最終ブロックに置かれる
+    // （以降のテストで EPH が最後のブロックにだけ付いているのはそのため）。
     it('converts a plain string content into a user message', () => {
       expect(convert('Hello').messages).toEqual([user(txt('Hello', EPH))]);
     });
@@ -227,6 +269,7 @@ describe('AnthropicContentConverter', () => {
       expect(messages).toEqual([user(txt('Hello'), txt('World', EPH))]);
     });
 
+    // 【補足】起動時の <system-reminder> を複数パートで持つユーザー内容も、順序を保ったまま変換されることを確認。
     it('preserves ordered multi-part startup reminder user content', () => {
       const [a, b] = [
         '<system-reminder>\ndeferred tools',
@@ -236,6 +279,7 @@ describe('AnthropicContentConverter', () => {
       expect(messages).toEqual([user(txt(a), txt(b, EPH))]);
     });
 
+    // 【補足】Gemini の thought: true パートは Anthropic の thinking ブロック（thoughtSignature → signature）になる。
     it('converts assistant thought parts into Anthropic thinking blocks', () => {
       const { messages } = convert([
         content('model', thought('internal', 'sig'), { text: 'visible' }),
@@ -252,6 +296,10 @@ describe('AnthropicContentConverter', () => {
       // backends (SGLang, llama.cpp, vLLM) reject with HTTP 400. With the
       // option on, it must replay as an empty signature instead.
       // https://github.com/QwenLM/qwen-code/issues/11772
+      // 上流のジェネレーターが署名なしで `thought: true` を設定したプロバイダー横断の履歴は、
+      // 以前は `signature` フィールドが全くない `thinking` ブロックとして再送されていた。
+      // 厳格な Anthropic 互換バックエンド（SGLang、llama.cpp、vLLM）はこれを HTTP 400 で拒否する。
+      // オプションが有効なら、代わりに空の署名で再送しなければならない。
       const { messages } = convert(
         [content('model', thought('internal'), { text: 'visible' })],
         { fillUnsignedThinkingSignature: true },
@@ -264,12 +312,15 @@ describe('AnthropicContentConverter', () => {
     it('leaves a thought part without thoughtSignature unsigned when fillUnsignedThinkingSignature is off', () => {
       // The fill is opt-in per provider quadrant; without the option the
       // block keeps its original (unsigned) shape.
+      // この補完はプロバイダー区分ごとのオプトイン。オプションがなければ
+      // ブロックは元の（署名なしの）形のまま。
       const { messages } = convert([
         content('model', thought('internal'), { text: 'visible' }),
       ]);
       expect(messages).toEqual([assistant(think('internal'), txt('visible'))]);
     });
 
+    // 【補足】モデルの functionCall パートは assistant の tool_use ブロック（id / name / input）になる。
     it('converts functionCall parts from model role into tool_use blocks', () => {
       const { messages } = convert([
         content(
@@ -284,6 +335,8 @@ describe('AnthropicContentConverter', () => {
       );
     });
 
+    // 【補足】旧形式のドットを含む MCP ツール名（mcp__server__a.b）は Anthropic のツール名規則
+    // （英字始まり・英数字と _ - のみ）に合わない。履歴送信前に正規化されることを確認。
     it('normalizes legacy dotted MCP names before sending history', () => {
       const name = 'mcp__zybio__database.query_uniprot';
       const { messages } = convert([
@@ -302,6 +355,8 @@ describe('AnthropicContentConverter', () => {
       }
     });
 
+    // 【補足】functionResponse → user の tool_result ブロックへの変換（output / error / 空応答）。
+    // error フィールドがあれば is_error: true が付く。
     it.each([
       [
         'converts functionResponse parts into user tool_result messages',
@@ -317,6 +372,8 @@ describe('AnthropicContentConverter', () => {
       ],
       // An empty response still yields a tool_result (empty string content):
       // Anthropic expects every tool use to have a corresponding result.
+      // 空の応答でも tool_result を生成する（内容は空文字列）:
+      // Anthropic はすべての tool_use に対応する結果があることを要求するため。
       [
         'creates tool result with empty content for empty function responses',
         'read_file',
@@ -331,7 +388,7 @@ describe('AnthropicContentConverter', () => {
       expect(messages[1]).toEqual(user(expected));
     });
 
-    /** Convert a Read call answered with `output` plus one media part. */
+    /** Convert a Read call answered with `output` plus one media part. （`output` とメディアパート 1 つで応答された Read 呼び出しを変換する） */
     const readWithMedia = (output: string, media: Part) =>
       convert([
         content('model', fnCall('Read', {}, 'call-1')),
@@ -342,6 +399,8 @@ describe('AnthropicContentConverter', () => {
     const pdfUrl =
       'https://assets.anthropic.com/m/1cd9d098ac3e6467/original/Claude-3-Model-Card-October-Addendum.pdf';
 
+    // 【補足】ツール結果に含まれるメディアの変換: inlineData（base64）の画像・PDF は image / document の
+    // base64 ソースに、fileData（URL）は url ソースのブロックになり、tool_result の content 配列に入る。
     it.each([
       [
         'converts function response with inlineData image parts into tool_result with images',
@@ -378,6 +437,8 @@ describe('AnthropicContentConverter', () => {
       content: Array<{ type: string; text?: string }>;
     };
 
+    // 【補足】Anthropic が受け付けないメディア（音声、BMP 画像など）は、リクエストを壊さないよう
+    // MIME タイプを含む説明テキストに置き換えられることを確認。
     it.each(['audio/mpeg', 'image/bmp'])(
       'renders unsupported %s inlineData as a text block',
       (mimeType) => {
@@ -399,6 +460,7 @@ describe('AnthropicContentConverter', () => {
       },
     );
 
+    // 【補足】非対応の fileData も同様に、MIME タイプと表示名を含むテキストに置き換えられる。
     it('renders unsupported fileData as a text block', () => {
       const messages = readWithMedia('File content', {
         fileData: {
@@ -417,6 +479,7 @@ describe('AnthropicContentConverter', () => {
       expect(tr.content[1]?.text).toContain('archive.zip');
     });
 
+    // 【補足】複数のツール結果がそれぞれ画像を持つとき、画像が正しい tool_result に紐づくことを確認。
     it('associates each image with its preceding functionResponse', () => {
       const { messages } = convert([
         content(
@@ -427,12 +490,14 @@ describe('AnthropicContentConverter', () => {
         content(
           'user',
           // Tool 1 with image 1, tool 2 with image 2.
+          // ツール 1 には画像 1、ツール 2 には画像 2。
           readResponse('call-1', 'File 1', inline('image/png', 'image1data')),
           readResponse('call-2', 'File 2', inline('image/jpeg', 'image2data')),
         ),
       ]);
 
       // Multiple tool_result blocks are emitted in order
+      // 複数の tool_result ブロックが順番どおりに出力される
       expect(messages).toHaveLength(2);
       expect(messages[1]).toEqual(
         user(
@@ -449,6 +514,7 @@ describe('AnthropicContentConverter', () => {
       );
     });
 
+    // 【補足】Anthropic は user / assistant の交互を要求するため、連続するモデルターンは 1 つの assistant に結合される。
     it('merges consecutive assistant messages into one', () => {
       const { messages } = convert([
         userText('Hi'),
@@ -470,6 +536,10 @@ describe('AnthropicContentConverter', () => {
       // ahead of both messages' other content is wrong: it would move "text
       // A" after "thought B", which it chronologically precedes. Straight
       // concatenation of each side's ordered blocks keeps true order.
+      // `thinking` が設定されているときは常に interleaved-thinking-2025-05-14 が有効
+      // （buildPerRequestHeaders 参照）なので、すべての thinking ブロックを両メッセージの他の内容より前へ
+      // 持ち上げるのは誤り: 時系列で "thought B" より前の "text A" を後ろへ動かしてしまう。
+      // 各メッセージの順序付きブロックを単純に連結すれば本当の順序が保たれる。
       const { messages } = convert([
         userText('Hi'),
         content('model', thought('thought A', 'sigA'), { text: 'text A' }),
@@ -485,7 +555,7 @@ describe('AnthropicContentConverter', () => {
       expect(blocks[3]?.type).toBe('tool_use');
     });
 
-    /** User 'Hi', a text-only turn, then a thinking + tool_use turn and its result. */
+    /** User 'Hi', a text-only turn, then a thinking + tool_use turn and its result. （ユーザーの 'Hi'、テキストだけのターン、thinking＋tool_use のターンとその結果） */
     const textThenThinkingTool = () => [
       userText('Hi'),
       modelText('no thinking here'),
@@ -497,17 +567,21 @@ describe('AnthropicContentConverter', () => {
       // Adaptive-thinking models don't require the final assistant turn to
       // begin with thinking, so straight chronological concatenation is
       // correct and sufficient: no reordering should occur.
+      // adaptive thinking のモデルは最後の assistant ターンが thinking で始まることを要求しないので、
+      // 時系列どおりの単純な連結で正しく、それで十分: 並べ替えは起きてはならない。
       const blocks = blocksOf(convert(textThenThinkingTool()).messages[1]);
       expect(blocks[0]?.type).toBe('text');
       expect(blocks[1]?.type).toBe('thinking');
       expect(blocks[2]?.type).toBe('tool_use');
     });
 
+    // 【補足】以降は ensureLeadingAssistantThinking（manual モードの extended thinking 用に、tool_use を含む
+    // assistant メッセージを thinking で始まるようにする修復）の詳細な検証。ELT はそのオプション。
     const ELT = { ensureLeadingAssistantThinking: true };
-    /** Blocks of messages[1] under ensureLeadingAssistantThinking. */
+    /** Blocks of messages[1] under ensureLeadingAssistantThinking. （ensureLeadingAssistantThinking 有効時の messages[1] のブロック） */
     const leading = (...contents: Content[]) =>
       blocksOf(convert(contents, ELT).messages[1]);
-    /** Blocks of the first assistant message under ensureLeadingAssistantThinking. */
+    /** Blocks of the first assistant message under ensureLeadingAssistantThinking. （同オプション有効時の最初の assistant メッセージのブロック） */
     const firstAssistant = (...contents: Content[]) =>
       blocksOf(assistants(convert(contents, ELT).messages)[0]);
 
@@ -517,11 +591,15 @@ describe('AnthropicContentConverter', () => {
       // thinking block. This is the minimal reorder that satisfies it
       // without reintroducing the hoist-every-thinking-block behavior this
       // generator moved away from.
+      // Anthropic の manual モードの extended thinking では、thinking 有効のリクエストの最後の
+      // assistant ターンが thinking ブロックで始まる必要がある。これはその条件を満たす最小限の並べ替えで、
+      // このジェネレーターがやめた「すべての thinking ブロックを持ち上げる」挙動を再導入しない。
       const blocks = leading(...textThenThinkingTool());
       expect(blocks[0]?.type).toBe('thinking');
       expect(blocks[1]?.type).toBe('text');
       expect(blocks[2]?.type).toBe('tool_use');
       // The relocated block itself is untouched -- same text/signature.
+      // 移動したブロック自体は変更されない — テキストも署名も同じ。
       expect(blocks[0]?.thinking).toBe('thought B');
       expect(blocks[0]?.signature).toBe('sigB');
     });
@@ -531,6 +609,9 @@ describe('AnthropicContentConverter', () => {
       // every thinking block (`blocks.filter(isThinking)`, the exact
       // corruption this option was added to avoid) gives the same result as
       // the single-run test above and would pass without this multi-run case.
+      // 「最初の thinking の並びだけが動く」ことを守る: すべての thinking ブロックを持ち上げる変異
+      // （`blocks.filter(isThinking)`。このオプションが避けるために追加されたまさにその破損）は、
+      // 上の単一の並びのテストと同じ結果になるため、この複数の並びのケースがないと通ってしまう。
       const blocks = leading(
         userText('Hi'),
         modelText('text A'),
@@ -548,6 +629,7 @@ describe('AnthropicContentConverter', () => {
       expect(blocks[1]?.text).toBe('text A');
       expect(blocks[2]?.id).toBe('t1');
       // The second thinking run stays exactly where it was chronologically.
+      // 2 番目の thinking の並びは時系列上の元の位置にそのまま留まる。
       expect(blocks[3]?.thinking).toBe('thinking 2');
       expect(blocks[4]?.id).toBe('t2');
     });
@@ -561,6 +643,11 @@ describe('AnthropicContentConverter', () => {
       // a turn's serialization depend on its position in history, breaking
       // the prompt-cache prefix every request (see the position-independence
       // test below).
+      // 他のケースはすべてのモデルターンを 1 つの assistant メッセージにまとめてしまうので、
+      // 「どのメッセージが正規化されるか」はそこでは検証されない: 最初（または最後）の assistant
+      // メッセージで止まる変異は、兄弟ターンをテキスト始まりのまま残しても全部通ってしまう。
+      // それは「以前の」assistant ターンに対して報告された #3786 の拒否であり、ターンのシリアライズ結果を
+      // 履歴内の位置に依存させ、毎リクエストでプロンプトキャッシュの先頭部分を壊す（下の位置非依存テスト参照）。
       const { messages } = convert(
         [
           userText('Hi'),
@@ -597,6 +684,12 @@ describe('AnthropicContentConverter', () => {
       // relocates; pinning that stops a future "skip when runStart is after
       // the first tool_use" refinement from silently shipping the
       // text-leading tool_use shape #3786 rejects.
+      // 他のフィクスチャはすべて最初の thinking の並びを最初の tool_use より前に置いているので、
+      // tool_use の後から始まる並びはどちらの方向にも固定されていない。この形は本パスの文書化された
+      // 発生源から到達可能: functionCall で終わる切り詰められたターンと、thought＋functionCall で始まる
+      // 復旧の続き。走査は tool_use の位置条件のない素の findIndex(isThinking) なので移動が起きる。
+      // これを固定しておけば、将来「runStart が最初の tool_use より後なら飛ばす」という改良が
+      // #3786 が拒否するテキスト始まりの tool_use の形を黙って出荷するのを防げる。
       const blocks = firstAssistant(
         userText('Hi'),
         content('model', { text: 'text A' }, call('t1')),
@@ -618,6 +711,10 @@ describe('AnthropicContentConverter', () => {
       // Dropping the tool_use gate would reorder plain-text replay turns for
       // no protocol reason, moving blocks the previous latest-only
       // implementation also never touched once a later turn existed.
+      // 通信上で先頭の thinking が強制されるのは tool_use ターンだけ（このオプションの文書化された範囲であり、
+      // injectEmptyThinkingOnToolUseTurns が実環境で検証された境界）。tool_use の条件を外すと、
+      // プロトコル上の理由もなく通常テキストの再送ターンを並べ替え、以前の「最新のみ」の実装でも
+      // 後続ターンが存在すれば決して触らなかったブロックを動かしてしまう。
       const blocks = firstAssistant(
         userText('Hi'),
         content(
@@ -639,6 +736,11 @@ describe('AnthropicContentConverter', () => {
       // request after. cache_control's breakpoint sits on the last user
       // message, so that rewrites the cached prefix and forces a full
       // re-read every turn. Pin byte-identical output in both positions.
+      // 最新の assistant メッセージだけを正規化すると、ターンの通信上の形が位置に依存した:
+      // 現在のターンだったリクエストでは [thinking, text, tool_use]、以降のリクエストでは
+      // [text, thinking, tool_use]。cache_control のブレークポイントは最後のユーザーメッセージにあるので、
+      // それはキャッシュ済みの先頭部分を書き換え、毎ターン全体の再読み込みを強いる。
+      // 両方の位置でバイト単位で同一の出力になることを固定する。
       const firstTurn = [
         userText('Hi'),
         content(
@@ -666,6 +768,10 @@ describe('AnthropicContentConverter', () => {
       // as a unit") is untested there: a mutation that stops extending after
       // one block (e.g. `runEnd = runStart + 1`) would pass them all while
       // splitting a multi-block first run apart.
+      // 他のケースは最初の thinking の並びが 1 ブロックだけなので、並びを伸ばすループの契約
+      // （「最初の thinking の並びだけが、ひとまとまりで動く」）はそこでは検証されない:
+      // 1 ブロックで伸ばすのをやめる変異（例: `runEnd = runStart + 1`）は、複数ブロックの最初の並びを
+      // 分断しても全部通ってしまう。
       const blocks = leading(
         userText('Hi'),
         modelText('text A'),
@@ -679,6 +785,7 @@ describe('AnthropicContentConverter', () => {
         'tool_use',
       ]);
       // The run moves as a unit, preserving its own internal order.
+      // 並びはひとまとまりで移動し、並びの内部の順序も保たれる。
       expect(blocks[0]?.thinking).toBe('thinking X');
       expect(blocks[1]?.thinking).toBe('thinking Y');
       expect(blocks[2]?.text).toBe('text A');
@@ -693,12 +800,18 @@ describe('AnthropicContentConverter', () => {
       // model may return a tool round with no thinking. Deleting the guard
       // runs the run-extension loop from -1 and reads blocks[-1].type ->
       // TypeError.
+      // 他のケースは少なくとも 1 つ thinking ブロックを持つので、`runStart === -1` のガード
+      // （メッセージに thinking ブロックがなければ何も作らない）はそれ以外では固定されていない。
+      // 本番で到達可能: dropUnsignedThinkingFromAssistantMessages は完了済みの履歴途中の tool_use ターンから
+      // 署名なしの thinking ブロックをすべて取り除くし、モデルが thinking なしでツール呼び出しを返すこともある。
+      // ガードを消すと並びを伸ばすループが -1 から走り、blocks[-1].type を読んで TypeError になる。
       const blocks = leading(
         userText('Hi'),
         content('model', { text: 'no thinking here' }, call('t1')),
         answer('t1'),
       );
       // Nothing fabricated, nothing reordered: chronological order stands.
+      // 何も作られず、何も並べ替えられない: 時系列の順序がそのまま保たれる。
       expect(types(blocks)).toEqual(['text', 'tool_use']);
     });
 
@@ -711,6 +824,11 @@ describe('AnthropicContentConverter', () => {
       // merges into [text..., functionCall, signed episode]. Deleting the
       // bound extends runEnd past the array and reads
       // blocks[blocks.length].type -> TypeError.
+      // 他のケースはすべて最初の thinking の並びが content 配列の末尾より前で終わるので、並びを伸ばす
+      // ループの `runEnd < blocks.length` という境界はそれ以外では固定されていない。この PR は末尾で終わる
+      // 並びの形を生み出す: 1 回の STOP ストリーム [text, functionCall, 署名付きエピソード] がストリーム順の
+      // まま保存されるようになり、復旧時の結合処理の保持経路が [text..., functionCall, 署名付きエピソード] に
+      // マージする。境界を消すと runEnd が配列の外まで伸び、blocks[blocks.length].type を読んで TypeError になる。
       const blocks = firstAssistant(
         userText('Hi'),
         content('model', { text: 'text A' }, call('t1')),
@@ -718,6 +836,7 @@ describe('AnthropicContentConverter', () => {
         answer('t1'),
       );
       // The trailing thinking run is relocated to the front as a unit.
+      // 末尾の thinking の並びが、ひとまとまりで先頭へ移動される。
       expect(types(blocks)).toEqual(['thinking', 'text', 'tool_use']);
     });
 
@@ -725,6 +844,9 @@ describe('AnthropicContentConverter', () => {
       // A genuine orphan needs a subsequent message that was scanned and
       // found lacking a matching tool_result -- not merely no subsequent
       // message at all (see the "trailing tool_use" test below).
+      // 本当の孤立（orphan）と言えるには、後続のメッセージが走査されて対応する tool_result が
+      // 無いと分かる必要がある — 単に後続のメッセージが無いだけでは不十分（下の「末尾の tool_use」テスト参照）。
+      // 【補足】結果が返らなかった tool_use を送ると Anthropic は 400 を返すため、変換時に除去する。
       const { messages } = convert([
         userText('Hi'),
         content('model', { text: 'Let me help' }, call('orphan')),
@@ -744,6 +866,9 @@ describe('AnthropicContentConverter', () => {
       // completed turn (token counting, a resumed/replayed session snapshot,
       // ...). Regression test for this shape having its tool_use silently
       // deleted.
+      // 保留中の tool_use で終わる履歴は孤立の証拠にならない: ツールがまだ実行中かもしれないし、
+      // この変換が完了済みのターンを送るものでないかもしれない（トークン数の計算、再開・再生された
+      // セッションのスナップショット、…）。この形で tool_use が黙って削除されていた不具合の回帰テスト。
       const { messages } = convert([
         userText('What is the weather in Paris?'),
         content(
@@ -766,6 +891,9 @@ describe('AnthropicContentConverter', () => {
       // sibling tool_use is stripped as an orphan the signature no longer
       // matches and replay 400s ("thinking blocks in the latest assistant
       // message cannot be modified"), so the thinking block must go too.
+      // thinking の署名はそのターンの兄弟要素の内容全体を対象にしている。兄弟の tool_use が孤立として
+      // 除去されると署名が一致しなくなり、再送が 400 になる（"thinking blocks in the latest assistant
+      // message cannot be modified"）。そのため thinking ブロックも連鎖的に（cascade）除去しなければならない。
       const { messages } = convert([
         userText('Hi'),
         content(
@@ -788,6 +916,9 @@ describe('AnthropicContentConverter', () => {
       // must stay: manual mode still needs "final turn begins with thinking
       // when a tool_use is present", and cascading would trade one 400 for
       // another.
+      // 部分的な孤立: ターン = [thinking, tool_use A, tool_use B] で A の結果だけが返るので、B は除去されるが
+      // A は残る。thinking は残さなければならない: manual モードでは依然として「tool_use があれば最後の
+      // ターンは thinking で始まる」ことが必要で、連鎖除去すると 400 を別の 400 に置き換えるだけになる。
       const { messages } = convert([
         userText('Hi'),
         content('model', thought('reasoning', 'sig'), call('a'), call('b')),
@@ -809,6 +940,10 @@ describe('AnthropicContentConverter', () => {
       // and an orphaned tool_use; the cascade strips both, so the whole
       // assistant message must be dropped and the surrounding user messages
       // merged.
+      // ボットのレビューで指摘された検証漏れ: もう一方の連鎖除去テストは `text` ブロックを残すので、
+      // `finalBlocks` が空にならず、cleanOrphanedToolCalls の `else` の削除分岐が実行されない。
+      // ここではターンが署名付き thinking パートと孤立した tool_use だけで、連鎖除去で両方が消えるため、
+      // assistant メッセージ全体を削除し、前後のユーザーメッセージを結合しなければならない。
       const { messages } = convert([
         userText('before'),
         content('model', thought('reasoning', 'sig'), call('orphan')),
@@ -821,6 +956,7 @@ describe('AnthropicContentConverter', () => {
       expect(messages[0]!.content).toEqual([txt('before'), txt('after', EPH)]);
     });
 
+    // 【補足】逆方向の孤立: 対応する tool_use が無い tool_result も除去されることを確認。
     it('cleans orphaned tool_result blocks without matching tool_use', () => {
       const { messages } = convert([
         userText('Hi'),
@@ -839,6 +975,9 @@ describe('AnthropicContentConverter', () => {
       // Anthropic rejects two tool_result blocks for one tool_use_id ("each
       // `tool_use` block must have a single result" -- HTTP 400), which
       // happens when a tool call's result is recorded twice in history.
+      // Anthropic は 1 つの tool_use_id に対する 2 つの tool_result ブロックを拒否する（"each
+      // `tool_use` block must have a single result" — HTTP 400）。これはツール呼び出しの結果が
+      // 履歴に二重に記録されたときに起きる。【補足】最初の結果だけを残す。
       const { messages } = convert([
         userText('Hi'),
         content('model', call('dup')),
@@ -856,6 +995,7 @@ describe('AnthropicContentConverter', () => {
       });
     });
 
+    // 【補足】重複除去は ID 単位であり、別の ID の結果は残ることを確認。
     it('drops a duplicate tool_result for one id while keeping a different id in the same message', () => {
       const { messages } = convert([
         userText('Hi'),
@@ -885,6 +1025,10 @@ describe('AnthropicContentConverter', () => {
       // Verified live: an id with characters outside that set, or an empty
       // tool_use_id, both 400 with "String should match pattern
       // '^[a-zA-Z0-9_-]+$'".
+      // Anthropic はサーバー側で tool_use.id / tool_result.tool_use_id を ^[a-zA-Z0-9_-]+$ で検証する
+      // （そうでなければ HTTP 400）。Gemini の functionCall.id / functionResponse.id にはそのような制約がない。
+      // 実環境で確認済み: その文字集合外の文字を含む ID も、空の tool_use_id も、どちらも
+      // "String should match pattern '^[a-zA-Z0-9_-]+$'" で 400 になる。
       const findBlock = (m: Msg | undefined, type: string) =>
         blocksOf(m).find((b) => b.type === type);
 
@@ -901,9 +1045,11 @@ describe('AnthropicContentConverter', () => {
         expect(use?.id).toMatch(/^[a-zA-Z0-9_-]+$/);
         expect(use?.id).not.toBe(rawId);
         // The sanitized id links the pair back up.
+        // サニタイズ後の ID でも呼び出しと結果の組が再び結び付けられる。
         expect(result?.tool_use_id).toBe(use?.id);
       });
 
+      // 【補足】functionCall.id が無い場合は空文字列でなく、規則に合う代替 ID が生成されることを確認。
       it('generates a non-empty fallback id when functionCall.id is missing (not an empty string)', () => {
         const { messages } = convert([
           userText('Hi'),
@@ -921,7 +1067,12 @@ describe('AnthropicContentConverter', () => {
       // tool_result.tool_use_id uses the same
       // resolveToolUseId/nextGeneratedToolId path as the tool_use tests above,
       // so the never-empty-string guarantee is already covered.
+      // 「functionResponse.id が無い」単独のテストは置かない: ID のない tool_result はどの tool_use にも
+      // 結び付けられないので、この修正に関係なく常に cleanOrphanedToolCalls が除去する本当の孤立になる。
+      // tool_result.tool_use_id は上の tool_use のテストと同じ resolveToolUseId/nextGeneratedToolId の経路を
+      // 使うので、「決して空文字列にならない」保証は既に検証されている。
 
+      // 【補足】同じリクエスト内で ID 欠落の呼び出しが 2 つあっても、生成された ID が衝突しないことを確認。
       it('does not collide fallback ids generated for two different missing-id tool calls in the same request', () => {
         const { messages } = convert([
           userText('Hi'),
@@ -935,6 +1086,7 @@ describe('AnthropicContentConverter', () => {
         expect(new Set(ids).size).toBe(2);
       });
 
+      // 【補足】変換器内の対応表（toolIdMap）により、同じ元 ID は別メッセージでも同じサニタイズ後 ID になる。
       it('resolves the same source id to the same sanitized id across tool_use and tool_result in different messages', () => {
         const rawId = 'weird/id:1';
         const { messages } = convert([
@@ -950,6 +1102,7 @@ describe('AnthropicContentConverter', () => {
       });
     });
 
+    // 【補足】結果が別々のユーザーメッセージに分かれていても、結合されて 1 つの user にまとまることを確認。
     it('keeps tool results split across consecutive user messages', () => {
       const { messages } = convert([
         userText('Hi'),
@@ -973,6 +1126,11 @@ describe('AnthropicContentConverter', () => {
       // tool_result for the same tool_use_id. Without a second dedup at the
       // merge site, the merged message resurfaces the "two tool_result
       // blocks for one tool_use_id" shape Anthropic rejects.
+      // cleanOrphanedToolCalls は 1 つのメッセージ内でしか tool_result ブロックの重複を除去しない。
+      // その後に走る mergeConsecutiveUserMessages は、同じ tool_use_id に対する（個々には有効な）
+      // tool_result をそれぞれ持つ 2 つのユーザーメッセージを結合しうる。結合箇所で 2 度目の重複除去を
+      // しなければ、結合後のメッセージに Anthropic が拒否する「1 つの tool_use_id に 2 つの tool_result」の
+      // 形が再び現れてしまう。
       const { messages } = convert([
         userText('Hi'),
         content('model', call('dup')),
@@ -983,6 +1141,8 @@ describe('AnthropicContentConverter', () => {
       // Full merged content, not just the filtered tool_result blocks --
       // confirms the non-tool_result sibling from the second message
       // survives the merge and still sorts after the (deduped) results.
+      // フィルタした tool_result ブロックだけでなく、結合後の内容全体を検証する — 2 番目のメッセージの
+      // tool_result 以外の兄弟要素が結合後も残り、（重複除去済みの）結果の後ろに並ぶことを確認するため。
       expect(messages).toHaveLength(3);
       expect(messages[2]).toEqual(
         user(toolResult('dup', 'first'), txt('a follow-up note', EPH)),
@@ -994,6 +1154,9 @@ describe('AnthropicContentConverter', () => {
       // `combined` array on every iteration, not just pairwise between the
       // two most recently merged messages: of three separate user turns each
       // answering the same tool_use_id, only the first survives.
+      // 結合箇所の重複除去が、直近に結合した 2 つのメッセージ間だけでなく、各反復で `combined` 配列全体に
+      // わたって蓄積されることを固定する: 同じ tool_use_id に答える 3 つの別々のユーザーターンのうち、
+      // 最初のものだけが残る。
       const { messages } = convert([
         userText('Hi'),
         content('model', call('dup3')),
@@ -1006,6 +1169,7 @@ describe('AnthropicContentConverter', () => {
       expect(messages[2]).toEqual(user(toolResult('dup3', 'first', EPH)));
     });
 
+    // 【補足】孤立した tool_use だけの assistant ターンを削除すると user が連続するので、それらが結合される。
     it('merges users when dropping an orphan-only assistant turn', () => {
       const { messages } = convert([
         userText('before'),
@@ -1016,6 +1180,7 @@ describe('AnthropicContentConverter', () => {
       expect(messages).toEqual([user(txt('before'), txt('after', EPH))]);
     });
 
+    // 【補足】ユーザーメッセージ結合時、tool_result はテキストより前に置かれる（Anthropic の要求）。
     it('keeps tool results before text when merging consecutive users', () => {
       const { messages } = convert([
         userText('Hi'),
@@ -1036,6 +1201,11 @@ describe('AnthropicContentConverter', () => {
       // gate as if the tool_result never showed up, silently discarding both
       // it AND its paired tool_use instead of fixing the order. Blocks are
       // now reordered before that gate runs, so the pair survives.
+      // Anthropic は、tool_use に答えるユーザーメッセージでは tool_result が先頭にあることを要求する。
+      // 同じ Gemini Content 内で functionResponse より前にテキストパートがあると、以前は
+      // cleanOrphanedToolCalls 自身の "seenNonToolResult" 判定に引っかかり、tool_result が現れなかったものと
+      // 扱われて、順序を直す代わりに tool_result とその対の tool_use を両方とも黙って捨てていた。
+      // 現在はその判定の前にブロックを並べ替えるので、組は残る。
       const { messages } = convert([
         userText('Hi'),
         content('model', call('t1')),
@@ -1049,6 +1219,7 @@ describe('AnthropicContentConverter', () => {
       ]);
     });
 
+    // 【補足】並べ替え時も、複数の tool_result 同士の相対順序は保たれる（安定な並べ替え）。
     it('preserves relative order among multiple tool_result blocks when reordering ahead of text', () => {
       const { messages } = convert([
         userText('Hi'),
@@ -1069,6 +1240,7 @@ describe('AnthropicContentConverter', () => {
       ]);
     });
 
+    // 【補足】連続する assistant を結合する際、同じ ID の tool_use が重複すれば 1 つにまとめる。
     it('deduplicates tool_use blocks by id during merge', () => {
       const { messages } = convert([
         userText('Hi'),
@@ -1084,6 +1256,10 @@ describe('AnthropicContentConverter', () => {
     });
   });
 
+  // 【補足】dropUnsignedAssistantThinking（Anthropic 本家向け）: 署名が無い・空の thinking ブロックの扱い。
+  // 完了済みのターンからは安全に削除できるが、実行中のツールループ（最後まで tool_use/tool_result が
+  // 途切れず続く区間）では Claude が thinking を無改変で返すことを要求するため、削除せずローカルで
+  // 例外（'thinking signature is missing'）を投げて、サーバーで 400 になる前に気付けるようにする。
   describe('unsigned assistant thinking history', () => {
     const dropUnsigned = { dropUnsignedAssistantThinking: true };
     const dropUnsignedNoCache = { ...dropUnsigned, enableCacheControl: false };
@@ -1092,6 +1268,7 @@ describe('AnthropicContentConverter', () => {
         'thinking signature is missing',
       );
 
+    // 【補足】署名なし・空署名の thinking は削除され、署名付き thinking と可視テキストは残る。
     it('drops unsigned thinking while preserving visible content and signed blocks', () => {
       const { messages } = convert(
         [
@@ -1113,6 +1290,7 @@ describe('AnthropicContentConverter', () => {
       );
     });
 
+    // 【補足】削除の結果ターンが空になれば、ターンごと消して前後の user を結合する。
     it('drops a thinking-only turn and merges the surrounding user turns', () => {
       const { messages } = convert(
         [
@@ -1126,6 +1304,7 @@ describe('AnthropicContentConverter', () => {
       expect(messages).toEqual([user(txt('First'), txt('Second'))]);
     });
 
+    // 【補足】実行中のツールループのターンに署名なし thinking があれば例外になる。
     it('fails locally when an unsigned thinking block belongs to a tool-use turn', () => {
       expectUnsignedThrow(
         userText('Run tool'),
@@ -1147,6 +1326,18 @@ describe('AnthropicContentConverter', () => {
       // ordering, so a one-step fixture can't tell the orderings apart.
       // Step 1's empty-text thinking must be on a NON-latest turn still in
       // the unbroken tool_use/tool_result chain reaching the end of history.
+      //
+      // 日本語
+      // パイプラインの順序に対するガード: dropEmptyTextThinkingBlocks はこのチェックの「後」に
+      // 走らなければならない。署名のない空テキストの thinking ブロックは、この実行中ループのチェックの
+      // 定義では署名なしにあたる。もし空テキストのガードが先に走れば、ブロックを見られないまま削除し、
+      // この例外が表面化させるべきプロキシの不具合をまさに握りつぶしてしまう（削除された PATCH-B
+      // ヒューリスティックで見つかったのと同じ、パスの順序の危険）。
+      //
+      // 2 ステップのループが必要: 単一の assistant ターンは常に「最新」であり、dropEmptyTextThinkingBlocks は
+      // 順序に関係なくそれを対象外にするので、1 ステップのフィクスチャでは順序の違いを区別できない。
+      // ステップ 1 の空テキストの thinking は、履歴の末尾まで途切れずに続く tool_use/tool_result の連鎖の中の、
+      // 「最新でない」ターンになければならない。
       expectUnsignedThrow(
         userText('Run tool'),
         content('model', thought(''), call('t1')),
@@ -1156,6 +1347,8 @@ describe('AnthropicContentConverter', () => {
       );
     });
 
+    // 【補足】ループが完了済み（その後にテキスト応答と新しいユーザー入力がある）なら、
+    // tool_use ターンでも署名なし thinking は例外にせず削除される。
     it('drops unsigned thinking from a completed tool-use turn', () => {
       const { messages } = convert(
         [
@@ -1171,6 +1364,7 @@ describe('AnthropicContentConverter', () => {
       expect(messages[1]).toEqual(assistant(toolUse('t1')));
     });
 
+    // 【補足】実行中ループの最新でない（前の）ステップに署名なし thinking があっても例外になる。
     it('fails when an earlier step in the active tool loop has unsigned thinking', () => {
       expectUnsignedThrow(
         userText('Run tools'),
@@ -1186,6 +1380,7 @@ describe('AnthropicContentConverter', () => {
     });
   });
 
+  // 【補足】空テキストの thinking ブロック（最新ターン以外）を除去する防御的なパスの検証。
   describe('dropEmptyTextThinkingBlocks', () => {
     it('leaves a signed, non-empty thinking block on a non-latest turn untouched', () => {
       // A broader cross-turn heuristic (detect "this turn's tool_use went
@@ -1195,6 +1390,11 @@ describe('AnthropicContentConverter', () => {
       // turns that were never invalid. Only an empty-text thinking block is
       // unconditionally invalid regardless of tool_use presence; a
       // populated, signed thinking block is left exactly as-is.
+      // より広いターン横断のヒューリスティック（「このターンの tool_use は以前の切り詰めで古くなった」と
+      // 検出して thinking をテキストに格下げする）はレビュー後に削除された: その状態と「このターンは
+      // 元から thinking だけだった」を区別できず、実環境での検証で一度も不正でなかったターンを書き換えていた。
+      // tool_use の有無にかかわらず無条件に不正なのは空テキストの thinking ブロックだけで、
+      // 中身のある署名付き thinking ブロックはそのまま残す。
       const { messages } = convert([
         userText('Hi'),
         content('model', thought('stale reasoning', 'sig')),
@@ -1214,6 +1414,10 @@ describe('AnthropicContentConverter', () => {
       // through processContent it becomes an empty-text `thinking` block,
       // which this defensive guard drops, taking the whole message with it
       // since nothing else survives.
+      // convertAnthropicResponseToLlm は redacted_thinking を `{ text: '', thought: true }` として表す
+      // （その不透明な `data` は Gemini Part との往復変換で失われる — そのメソッドの doc 参照）。
+      // processContent を通して戻すと空テキストの `thinking` ブロックになり、この防御的なガードが除去する。
+      // 他に何も残らないので、メッセージ全体も一緒に消える。
       const { messages } = convert([
         userText('Hi'),
         content('model', thought('')),
@@ -1231,6 +1435,9 @@ describe('AnthropicContentConverter', () => {
       // filter runs, so this must hold regardless of content. The block is
       // actually empty-text (matching the title) so this fails if the
       // exemption is ever narrowed to "non-empty-text latest turns only".
+      // latestAssistantIdx による早期終了は空テキストのフィルタより前に働くので、内容に関係なく
+      // これが成り立たなければならない。ブロックは（タイトルどおり）実際に空テキストなので、
+      // 例外が「空テキストでない最新ターンのみ」に狭められたらこのテストは失敗する。
       const { messages } = convert([
         userText('Hi'),
         content('model', thought('', 'sig')),
@@ -1248,15 +1455,23 @@ describe('AnthropicContentConverter', () => {
   // assistant turns without thinking are accepted unchanged, so the converter
   // injects an empty thinking block only on tool-use turns when the caller
   // opts in.
+  //
+  // 日本語
+  // https://github.com/QwenLM/qwen-code/issues/3786 — DeepSeek の Anthropic 互換 API は、thinking モードで
+  // `tool_use` を持つ過去の assistant ターンに thinking ブロックが無いとリクエストを拒否する。
+  // thinking のない通常テキストの assistant ターンはそのまま受け付けられるので、変換器は呼び出し側が
+  // オプトインしたときだけ、ツール使用ターンにのみ空の thinking ブロックを注入する。
   describe('DeepSeek thinking-mode normalization, injection, and stripping', () => {
     // The two options paired together replicate the DeepSeek "thinking on"
     // behavior wired in AnthropicContentGenerator.buildRequest.
+    // 2 つのオプションを組み合わせると、AnthropicContentGenerator.buildRequest で結線された
+    // DeepSeek の「thinking オン」時の挙動を再現できる。
     const enableThinking = {
       normalizeAssistantThinkingSignature: true,
       injectThinkingOnToolUseTurns: true,
     };
     const strip = { stripAssistantThinking: true };
-    /** messages[1] (the assistant turn) of `contents` converted under `opts`. */
+    /** messages[1] (the assistant turn) of `contents` converted under `opts`. （`opts` で変換した `contents` の messages[1]（assistant ターン）） */
     const secondOf = (opts: Opts | undefined, ...contents: Content[]) =>
       convert(contents, opts).messages[1];
 
@@ -1264,11 +1479,14 @@ describe('AnthropicContentConverter', () => {
       // Verified against api.deepseek.com/anthropic: plain-text assistant
       // turns without thinking are accepted. Avoid bloating replay history
       // with synthetic blocks the API does not require.
+      // api.deepseek.com/anthropic で確認済み: thinking のない通常テキストの assistant ターンは受け付けられる。
+      // API が要求しない合成ブロックで再送履歴を膨らませないようにする。
       expect(
         secondOf(enableThinking, userText('Hi'), modelText('Hello!')),
       ).toEqual(assistant(txt('Hello!')));
     });
 
+    // 【補足】thinking の無いツール呼び出しターンには、空の thinking（署名も空）が先頭に注入される。
     it('injects an empty thinking block on tool-calling assistant turns missing one', () => {
       expect(
         secondOf(
@@ -1285,6 +1503,7 @@ describe('AnthropicContentConverter', () => {
       );
     });
 
+    // 【補足】既に thinking があるターンには注入しない（重複させない）。
     it('preserves existing thinking blocks on tool-use assistant turns', () => {
       expect(
         secondOf(
@@ -1296,6 +1515,7 @@ describe('AnthropicContentConverter', () => {
       ).toEqual(assistant(think('Let me think', 'sig'), toolUse('t1')));
     });
 
+    // 【補足】user メッセージには影響しない。オプション無効（既定）なら何もしない。
     it('does not modify user messages', () => {
       const { messages } = convert([userText('Hi')], enableThinking);
       expect(messages).toEqual([user(txt('Hi', EPH))]);
@@ -1307,6 +1527,7 @@ describe('AnthropicContentConverter', () => {
       );
     });
 
+    // 【補足】最新ターンだけでなく、履歴中のすべてのツール使用ターンに注入される。
     it('injects thinking blocks on every tool-using assistant turn in a multi-turn history', () => {
       const { messages } = convert(
         [
@@ -1331,6 +1552,10 @@ describe('AnthropicContentConverter', () => {
       // `content: []`, which the Anthropic API rejects, and dropping the
       // message would break user/assistant alternation, so the original
       // blocks stay — DeepSeek empirically tolerates the residual mismatch.
+      // thinking/redacted_thinking だけのターンは、前のラウンドがテキストや tool_use の前に max_tokens に
+      // 達したときに生じる。除去すると `content: []` が残り Anthropic API はそれを拒否する。メッセージごと
+      // 削除すると user/assistant の交互が崩れるので、元のブロックを残す — DeepSeek は経験的に、
+      // 残った不整合を許容する。
       expect(
         secondOf(
           strip,
@@ -1347,6 +1572,10 @@ describe('AnthropicContentConverter', () => {
       // drop those blocks to match the absent top-level `thinking` config.
       // Both assistant turns lose their thinking blocks, and the two
       // consecutive model turns merge into one assistant message.
+      // suggestionGenerator / forkedAgent の経路: 履歴には本物の thought パートがあるが、副問い合わせは
+      // thinking を無効にしているので、トップレベルの `thinking` 設定が無いことに合わせて変換器が
+      // それらのブロックを除去しなければならない。両方の assistant ターンが thinking ブロックを失い、
+      // 連続する 2 つのモデルターンは 1 つの assistant メッセージに結合される。
       expect(
         secondOf(
           strip,
@@ -1358,6 +1587,7 @@ describe('AnthropicContentConverter', () => {
       ).toEqual(assistant(txt('Hello!'), toolUse('t1')));
     });
 
+    // 【補足】除去は結合「後」に行われるので、結合前は thinking だけだったターンも結合後に正しく除去される。
     it('strips thinking after consecutive assistant turns are merged', () => {
       expect(
         secondOf(
@@ -1374,6 +1604,9 @@ describe('AnthropicContentConverter', () => {
       // The strip path must cover both `thinking` and `redacted_thinking`.
       // processContent doesn't synthesize redacted_thinking from Gemini parts,
       // so reach into the private helper directly with a constructed message.
+      // 除去の経路は `thinking` と `redacted_thinking` の両方を対象にしなければならない。
+      // processContent は Gemini パートから redacted_thinking を生成しないので、組み立てたメッセージで
+      // private のヘルパーを直接呼ぶ。
       const messages = [
         assistant(
           { type: 'redacted_thinking', data: 'opaque' },
@@ -1393,6 +1626,10 @@ describe('AnthropicContentConverter', () => {
       // its required signature, so the injector must leave redacted turns
       // alone. processContent doesn't synthesize redacted_thinking from
       // Gemini parts, so reach into the private helper directly.
+      // redacted_thinking には仕様上 `signature` フィールドが無い — その `data` が不透明なトークンである —
+      // 点が、必須の署名を欠いた非準拠の `thinking` ブロックとは異なる。そのため注入処理は redacted のターンに
+      // 手を出してはならない。processContent は Gemini パートから redacted_thinking を生成しないので、
+      // private のヘルパーを直接呼ぶ。
       const redacted = { type: 'redacted_thinking', data: 'opaque' };
       const messages = [assistant(redacted, toolUse('t1'))];
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -1410,6 +1647,10 @@ describe('AnthropicContentConverter', () => {
       // converts to a thinking block with no `signature` field. The cleanup
       // adds an empty signature in place; the normalized block then
       // satisfies the requirement, so Step 2 prepends no synthetic.
+      // パート `{ text: '', thought: true }`（例: Gemini Part の往復変換で `data` を失った
+      // `redacted_thinking` 応答）は、`signature` フィールドの無い thinking ブロックに変換される。
+      // クリーンアップがその場で空の署名を補い、正規化されたブロックは要件を満たすので、
+      // ステップ 2 は合成ブロックを先頭に追加しない。
       expect(
         secondOf(
           enableThinking,
@@ -1423,6 +1664,8 @@ describe('AnthropicContentConverter', () => {
     it('preserves an existing compliant thinking block on a tool-use turn', () => {
       // A thinking block with a real `signature` field is fully compliant —
       // the injector must not duplicate it.
+      // 本物の `signature` フィールドを持つ thinking ブロックは完全に準拠している —
+      // 注入処理はそれを重複させてはならない。
       expect(
         secondOf(
           enableThinking,
@@ -1441,6 +1684,11 @@ describe('AnthropicContentConverter', () => {
       // cleanup adds an empty signature in place for spec compliance,
       // keeping the thinking text. No synthetic on a plain-text (no
       // tool_use) turn.
+      // パート `{ thought: true, text: '...' }`（ユーザーがセッション途中でプロバイダーを切り替えたときの
+      // OpenAI/Gemini/agent-runtime からの通常の形、または Gemini Part を往復した `redacted_thinking`）は、
+      // 署名なしの `{ type: 'thinking', thinking: '...' }` に変換される。クリーンアップは仕様準拠のために
+      // その場で空の署名を補い、思考テキストは保持する。通常テキスト（tool_use なし）のターンには
+      // 合成ブロックを入れない。
       expect(
         secondOf(
           enableThinking,
@@ -1455,6 +1703,8 @@ describe('AnthropicContentConverter', () => {
     it('injects on mixed text+tool_use assistant turns missing thinking', () => {
       // Common shape: model says something, then calls a tool. With no
       // thinking, this is still a tool-use turn that needs the synthetic.
+      // よくある形: モデルが何か言ってからツールを呼ぶ。thinking が無ければ、
+      // これも合成ブロックが必要なツール使用ターンである。
       expect(
         secondOf(
           enableThinking,
@@ -1472,6 +1722,8 @@ describe('AnthropicContentConverter', () => {
     });
   });
 
+  // 【補足】stripTrailingAssistantPrefill: Claude 4.6+ は「最後のメッセージが assistant」（プリフィル）を
+  // 拒否するため、末尾の assistant メッセージを、空なら削除・中身があれば合成の user ターン（'Continue.'）を追加する。
   describe('assistant-turn prefill stripping', () => {
     const prefill = {
       stripTrailingAssistantPrefill: true,
@@ -1483,11 +1735,15 @@ describe('AnthropicContentConverter', () => {
       // for truthy part.text, so an empty string never reaches this pass
       // (a vacuous fixture). isEmptyAssistantMessage's `.trim()` check is
       // what this test exercises.
+      // 空ではなく空白のみ: processContent は part.text が truthy のときだけテキストブロックを出すので、
+      // 空文字列はこのパスに届かない（意味のないフィクスチャになる）。このテストが検証するのは
+      // isEmptyAssistantMessage の `.trim()` によるチェックである。
       const { messages } = convert([userText('Hi'), modelText('   ')], prefill);
 
       expect(messages).toEqual([user(txt('Hi'))]);
     });
 
+    // 【補足】中身のある末尾 assistant は残し、モデルの発言を捨てずに user 'Continue.' を後ろに足す。
     it('appends a synthetic user turn when a trailing assistant message has real content', () => {
       const { messages } = convert(
         [userText('Hi'), modelText('Sure, here you go.')],
@@ -1501,6 +1757,7 @@ describe('AnthropicContentConverter', () => {
       ]);
     });
 
+    // 【補足】末尾が user なら何もしない。オプション未設定なら末尾 assistant をそのまま送る（旧モデル向け）。
     it('leaves a trailing user message untouched when stripTrailingAssistantPrefill is set', () => {
       const { messages } = convert(
         [userText('Hi'), modelText('Hello!'), userText('How are you?')],
@@ -1531,6 +1788,9 @@ describe('AnthropicContentConverter', () => {
       // kept rather than dropped as an "empty prefill" — unlike an unanswered
       // tool_use, the earlier merge/clean passes never treat thinking blocks
       // as orphans.
+      // thinking ブロックは（テキストや空白のみではない）本物の内容なので、「空のプリフィル」として削除されず
+      // 残される — 未回答の tool_use と違い、それ以前の結合・クリーンアップのパスは thinking ブロックを
+      // 孤立として扱わない。
       const { messages } = convert(
         [
           userText('Hi'),
@@ -1556,6 +1816,13 @@ describe('AnthropicContentConverter', () => {
       // under the stale "non-latest" premise, violating manual mode's
       // leading-thinking requirement. stripTrailingAssistantPrefill must run
       // first so dropEmptyTextThinkingBlocks sees the array's final shape.
+      // パイプラインの順序に関する回帰テスト: dropEmptyTextThinkingBlocks は「最新の assistant メッセージ」を
+      // 1 度だけ計算し、そのインデックスだけを空テキスト除去の対象外にする。もし stripTrailingAssistantPrefill が
+      // その「後」に空の末尾 assistant ターン（プリフィルの残骸）を取り除くと、「新たな最新」に繰り上がった
+      // ターン — 自身の空テキストの「署名付き」thinking ブロックと tool_use を持つ — は、古くなった
+      // 「最新でない」という前提のもとで既にそのブロックを失っており、manual モードの「先頭 thinking」要件に
+      // 違反してしまう。dropEmptyTextThinkingBlocks が配列の最終形を見られるよう、
+      // stripTrailingAssistantPrefill が先に走らなければならない。
       const { messages } = convert(
         [
           userText('Hi'),
@@ -1563,6 +1830,7 @@ describe('AnthropicContentConverter', () => {
           answer('t1'),
           // Whitespace-only trailing turn -- a leftover prefill artifact
           // that stripTrailingAssistantPrefill should pop entirely.
+          // 空白だけの末尾ターン — stripTrailingAssistantPrefill が丸ごと取り除くべきプリフィルの残骸。
           modelText('   '),
         ],
         prefill,
@@ -1577,7 +1845,10 @@ describe('AnthropicContentConverter', () => {
     });
   });
 
+  // 【補足】Gemini の Tool（functionDeclarations）→ Anthropic の tools（name / description / input_schema）変換。
+  // ツール一覧は最も大きく変化の遅いプロンプト先頭部分なので、最後のツールに cache_control が付く。
   describe('convertLlmToolsToAnthropic', () => {
+    // 【補足】parametersJsonSchema が input_schema になり、スキーマ変換（convertSchema）が 1 回呼ばれる。
     it('converts Tool.functionDeclarations to Anthropic tools and runs schema conversion', async () => {
       const result = await converter.convertLlmToolsToAnthropic(
         toolsOf(weather(weatherSchema())),
@@ -1598,6 +1869,9 @@ describe('AnthropicContentConverter', () => {
       // tools (the largest, slowest-changing prefix) only fires under an
       // explicit `forceGlobalCacheScope` opt-in. The generator latches the
       // predicate once per request and forwards the same value here.
+      // system ブロックの scope テストの対になるもの: ツール（最も大きく、最も変化の遅い先頭部分）の
+      // セッション横断キャッシュは、明示的な `forceGlobalCacheScope` のオプトインがあるときだけ働く。
+      // ジェネレーターはリクエストごとに 1 度その判定を確定させ、同じ値をここへ渡す。
       const result = await converter.convertLlmToolsToAnthropic(
         toolsOf(weather()),
         { useGlobalCacheScope: true },
@@ -1606,6 +1880,7 @@ describe('AnthropicContentConverter', () => {
       expect(result[0].cache_control).toEqual(GLOBAL);
     });
 
+    // 【補足】MCP などの CallableTool は tool() を非同期に呼んで宣言を取り出してから変換する。
     it('resolves CallableTool.tool() and converts its functionDeclarations', async () => {
       const callable = [
         {
@@ -1628,6 +1903,7 @@ describe('AnthropicContentConverter', () => {
       expect(result[0].name).toBe('dynamic_tool');
     });
 
+    // 【補足】パラメータ定義が無いツールは空のオブジェクトスキーマを持つ（Anthropic は input_schema 必須）。
     it('defaults missing parameters to an empty object schema', async () => {
       const result = await converter.convertLlmToolsToAnthropic(
         toolsOf({ name: 'no_params', description: 'no params' }),
@@ -1642,6 +1918,8 @@ describe('AnthropicContentConverter', () => {
       });
     });
 
+    // 【補足】スキーマ変換の結果に type が無くても、input_schema.type は 'object' に強制される。
+    // mockImplementationOnce でファイル先頭のモックを 1 回だけ差し替えている。
     it('forces input_schema.type to "object" when schema conversion yields no type', async () => {
       vi.mocked(convertSchema).mockImplementationOnce(() => ({
         properties: {},
@@ -1656,6 +1934,7 @@ describe('AnthropicContentConverter', () => {
       expect(result[0]?.input_schema?.type).toBe('object');
     });
 
+    // 【補足】name または description が欠落・空のツールは送信対象から除外される。
     it('skips functions without name or description', async () => {
       const result = await converter.convertLlmToolsToAnthropic(
         toolsOf(
@@ -1663,6 +1942,7 @@ describe('AnthropicContentConverter', () => {
           { name: 'missing_description' },
           { description: 'Missing name' },
           // neither name nor description
+          // name も description も無い
           { parametersJsonSchema: { type: 'object' } },
         ),
       );
@@ -1685,6 +1965,8 @@ describe('AnthropicContentConverter', () => {
     });
   });
 
+  // 【補足】逆方向: Anthropic の非ストリーミング応答（Message）→ Gemini 形式の GenerateContentResponse。
+  // respond() は最小限の Message を組み立てて変換するヘルパー。
   describe('convertAnthropicResponseToLlm', () => {
     const respond = (fields: object) =>
       converter.convertAnthropicResponseToLlm({
@@ -1694,6 +1976,9 @@ describe('AnthropicContentConverter', () => {
         ...fields,
       } as unknown as Anthropic.Message);
 
+    // 【補足】各ブロックが Gemini パートに対応付けられる: thinking → thought パート（署名付き）、
+    // text → text、tool_use → functionCall、redacted_thinking → 空テキストの thought パート。
+    // end_turn は STOP に、usage は usageMetadata に変換される。
     it('converts text, tool_use, thinking, and redacted_thinking blocks', () => {
       const response = respond({
         content: [
@@ -1728,6 +2013,7 @@ describe('AnthropicContentConverter', () => {
       ]);
     });
 
+    // 【補足】一部の互換バックエンドは tool_use.input を JSON 文字列で返すので、パースしてオブジェクトにする。
     it('handles tool_use input that is a JSON string', () => {
       const response = respond({
         stop_reason: null,
@@ -1740,6 +2026,8 @@ describe('AnthropicContentConverter', () => {
       expect(parts).toEqual([fnCall('tool', { x: 1 }, 't1')]);
     });
 
+    // 【補足】stop_reason: 'refusal' は SAFETY に変換され、拒否カテゴリに応じた定型メッセージが finishMessage に入る。
+    // プロバイダーが書いた説明文（explanation）はそのまま表示しない。
     it('surfaces a refusal stop-details category', () => {
       const response = respond({
         stop_reason: 'refusal',
@@ -1769,6 +2057,9 @@ describe('AnthropicContentConverter', () => {
       ['general_harms', 'Response refused due to a general safety policy.'],
       // Provider text can be any string, including prototype keys: those must
       // land on the generic notice instead of leaking `[object Object]`.
+      // プロバイダーのテキストは任意の文字列になり得て、プロトタイプのキーも含まれる: その場合は
+      // `[object Object]` を漏らさず、汎用の通知に落ちなければならない。
+      // 【補足】'__proto__' をただのオブジェクトの添字に使うと Object.prototype が返ってしまうため。
       ['__proto__', 'Response refused due to safety reasons.'],
       ['unmapped_category', 'Response refused due to safety reasons.'],
     ])(
@@ -1783,6 +2074,7 @@ describe('AnthropicContentConverter', () => {
       },
     );
 
+    // 【補足】拒否以外の stop_details は無視する。
     it('ignores stop_details that is not a refusal', () => {
       const response = respond({
         stop_reason: 'end_turn',
@@ -1799,6 +2091,10 @@ describe('AnthropicContentConverter', () => {
       // `cache_creation_input_tokens` (new region being written). Both cache
       // fields must reach the normalizer to be summed; dropping either
       // undercounts the Footer reading by that bucket's size.
+      // 本物の Anthropic の会話途中の応答は 3 つのプロンプト区分を同時に持つ: `input_tokens`（キャッシュされない
+      // 末尾）、`cache_read_input_tokens`（キャッシュから提供された温まった先頭部分）、
+      // `cache_creation_input_tokens`（新たに書き込まれている領域）。両方のキャッシュフィールドが正規化処理に
+      // 届いて合算されなければならない。どちらかを落とすと、フッターの表示がその区分の分だけ少なくなる。
       const response = respond({
         content: [{ type: 'text', text: 'ok' }],
         usage: {
@@ -1821,6 +2117,8 @@ describe('AnthropicContentConverter', () => {
       });
     });
 
+    // 【補足】応答に model が無い（空）場合、リクエスト時のモデル名で埋めずに undefined のままにする
+    // （実際に応答したモデルを偽らないため）。
     it('does not substitute the request model when the provider omits its model', () => {
       const response = respond({
         id: 'msg-no-model',
@@ -1833,6 +2131,8 @@ describe('AnthropicContentConverter', () => {
     });
   });
 
+  // 【補足】Anthropic の stop_reason → Gemini の FinishReason の対応付け。
+  // ストリーミング終了時に ./anthropicContentGenerator.ts からも使われる。
   describe('mapAnthropicFinishReasonToLlm', () => {
     const map = (reason: string | null) =>
       converter.mapAnthropicFinishReasonToLlm(reason);
@@ -1849,16 +2149,25 @@ describe('AnthropicContentConverter', () => {
       // fatal; falling through to FINISH_REASON_UNSPECIFIED would let an
       // armed attempt accept the refusal as a quiet "(empty content)"
       // completion.
+      // refusal の stop_reason はプロバイダーによる安全上の判断である。SAFETY に対応付けなければならない。
+      // そうすれば llmChat の「ツール結果後の静かな受け入れ判定」がそれを致命的なものとして扱い続ける。
+      // FINISH_REASON_UNSPECIFIED に落ちてしまうと、受け入れ待ちの試行が拒否を静かな
+      // 「(empty content)」の完了として受け入れてしまう。
       expect(map('refusal')).toBe(FinishReason.SAFETY);
     });
 
+    // 【補足】ストリーミング途中など stop_reason が null/空のときは undefined（まだ終了していない）。
     it('returns undefined for null/empty', () => {
       expect(map(null)).toBeUndefined();
       expect(map('')).toBeUndefined();
     });
   });
 
+  // 【補足】プロンプトキャッシュ（cache_control）の有効/無効と付与位置の検証。
+  // キャッシュのブレークポイント（breakpoint）は tools の最後・system・最後の user メッセージの最後のブロックの 3 箇所。
+  // Anthropic はブレークポイントまでの先頭部分（prefix）をキャッシュし、次回以降の同一 prefix を安く速く読み出せる。
   describe('enableCacheControl', () => {
+    // 【補足】無効時は system が文字列のまま（ブロック配列にしない）、メッセージにも付かない。
     it('does not add cache_control to system when disabled', () => {
       expect(systemOf('sys', undefined, noCacheConverter())).toBe('sys');
     });
@@ -1879,6 +2188,10 @@ describe('AnthropicContentConverter', () => {
       // which silently dropped the per-turn cache breakpoint from turn 2 on
       // and collapsed the cacheable region back to system+tools. Anthropic
       // docs list tool_result as a cacheable block type in messages.content.
+      // 回帰テスト: エージェントのループでは、最後のユーザーメッセージは通常テキストではなく tool_result である。
+      // 以前のガードは最後のブロックがテキストであることを要求していたため、2 ターン目以降のターン単位の
+      // キャッシュブレークポイントが黙って失われ、キャッシュ可能な領域が system+tools にまで縮んでいた。
+      // Anthropic のドキュメントは tool_result を messages.content 内のキャッシュ可能なブロック種別に挙げている。
       const { messages } = convert([
         userText('do the thing'),
         content('model', call('c1', 't')),
@@ -1903,6 +2216,12 @@ describe('AnthropicContentConverter', () => {
       // an entry no later request can read back and history caching collapses
       // to system+tools for the whole session. The marker it carries must move
       // the breakpoint onto the persisted question instead.
+      // appendAutoMemoryContext はカタログ（自動メモリの一覧）を最後のユーザーメッセージの最後のブロックとして
+      // 追加する — まさにこのパスがブレークポイントを刻む場所である。保存される履歴はそのブロックを決して
+      // 再現しないので、そこを基点にすると以降のどのリクエストも読み戻せないキャッシュエントリを書き込み、
+      // セッション全体で履歴のキャッシュが system+tools にまで縮んでしまう。カタログが持つ目印（marker）により、
+      // ブレークポイントを代わりに保存される質問の方へ移さなければならない。
+      // 【補足】カタログはリクエスト時だけ付加される（memory/request-context.ts）。
       const contents = appendAutoMemoryContext(
         [{ role: 'user', parts: [{ text: 'q' }] }],
         'current memory catalog',
@@ -1916,6 +2235,7 @@ describe('AnthropicContentConverter', () => {
       expect(blocks[1]).not.toHaveProperty('cache_control');
     });
 
+    // 【補足】最後の user がカタログだけなら、その前の user メッセージにブレークポイントを置く。
     it('anchors an earlier user message when the final user contains only the catalog', () => {
       const contents = appendAutoMemoryContext(
         [userText('q'), modelText('a')],
@@ -1929,6 +2249,7 @@ describe('AnthropicContentConverter', () => {
       ]);
     });
 
+    // 【補足】カタログしか無ければ、メッセージ側のブレークポイントは付けない。
     it('omits the message breakpoint when there is only the catalog', () => {
       const { messages } = convert(
         appendAutoMemoryContext([], 'current memory catalog'),
@@ -1936,6 +2257,7 @@ describe('AnthropicContentConverter', () => {
       expect(messages).toEqual([user(txt('current memory catalog'))]);
     });
 
+    // 【補足】無効時はツール定義にも cache_control を付けない。
     it('does not add cache_control to tools when disabled', async () => {
       const result = await noCacheConverter().convertLlmToolsToAnthropic(
         toolsOf(weather(weatherSchema())),
@@ -1954,6 +2276,9 @@ describe('AnthropicContentConverter', () => {
       // per request and forwards the live value to the converter, so a
       // `Config.setModel()` flip is reflected without rebuilding the
       // converter. These tests pin the override at the converter level too.
+      // ジェネレーターは `contentGeneratorConfig.enableCacheControl` をリクエストごとに確定させ、その時点の値を
+      // 変換器に渡すので、`Config.setModel()` による切り替えは変換器を作り直さずに反映される。
+      // これらのテストは変換器のレベルでもその上書きを固定する。
       const tools = toolsOf(weather());
 
       it('overrides constructor false → true for system + messages + tools', async () => {
@@ -1963,6 +2288,7 @@ describe('AnthropicContentConverter', () => {
 
         expect(system).toEqual([txt('sys', GLOBAL)]);
         // Last user-text block gets per-session cache_control (no scope).
+        // 最後のユーザーテキストブロックにはセッション単位の cache_control（scope なし）が付く。
         expect(messages).toEqual([user(txt('Hello', EPH))]);
 
         const result = await c.convertLlmToolsToAnthropic(tools, opts);
@@ -1973,6 +2299,8 @@ describe('AnthropicContentConverter', () => {
         // Default ctor: enableCacheControl true. Per-call override flips to
         // false, mirroring a runtime `setModel()` that switches into a
         // cache-disabled provider config.
+        // 既定のコンストラクタ: enableCacheControl は true。呼び出しごとの上書きで false に切り替え、
+        // キャッシュ無効のプロバイダー設定へ切り替える実行時の `setModel()` を再現する。
         const c = new AnthropicContentConverter('test-model', 'auto', true);
         const opts = { enableCacheControl: false };
         const { system, messages } = convert('Hello', opts, 'sys', c);
@@ -1988,10 +2316,12 @@ describe('AnthropicContentConverter', () => {
         // Cache on (per-call), scope off (per-call default): the emitted
         // shape is per-session even though cache_control IS attached — the
         // default on every baseURL.
+        // キャッシュはオン（呼び出しごと）、scope はオフ（呼び出しごとの既定値）: cache_control は付くが、
+        // 出力される形はセッション単位になる — これがすべての baseURL での既定である。
         const { system } = convert(
           'Hello',
           {
-            enableCacheControl: true /* useGlobalCacheScope omitted → false */,
+            enableCacheControl: true /* useGlobalCacheScope omitted → false （省略時は false） */,
           },
           'sys',
         );
@@ -2007,8 +2337,12 @@ describe('AnthropicContentConverter', () => {
     describe('cacheRetention', () => {
       // The unset (ephemeral, no ttl) system shape is pinned by 'extracts
       // systemInstruction text from string' above.
+      // 未設定時（ephemeral、ttl なし）の system の形は、上の 'extracts systemInstruction text from string' で
+      // 固定されている。
+      // 【補足】cacheRetention はキャッシュ保持期間（既定 5 分 / '1h'）。cacheRetentionByBlock で
+      // アンカー（tool / system / user.last）ごとに上書きできる。
 
-      /** Convert a 'hi'/'sys' request and one tool under the same options. */
+      /** Convert a 'hi'/'sys' request and one tool under the same options. （同じオプションで 'hi'/'sys' のリクエストとツール 1 つを変換する） */
       const convertBoth = async (opts: Opts) => {
         const { system, messages } = convert('hi', opts, 'sys');
         const last = messages[messages.length - 1].content;
@@ -2023,6 +2357,7 @@ describe('AnthropicContentConverter', () => {
         };
       };
 
+      // 【補足】'1h' 指定なら 3 つのアンカーすべてに ttl: '1h' が付く。
       it("sets ttl:'1h' on system, last tool, and trailing user message when cacheRetention is '1h'", async () => {
         const { system, lastBlock, tool } = await convertBoth({
           cacheRetention: '1h',
@@ -2032,6 +2367,7 @@ describe('AnthropicContentConverter', () => {
         expect(tool?.cache_control).toEqual(HOUR);
       });
 
+      // 【補足】ttl と scope: 'global' は同じ cache_control の中で併用できる。
       it('composes ttl with scope:"global" on the same cache_control entry', () => {
         expect(
           systemOf('sys', { cacheRetention: '1h', useGlobalCacheScope: true }),
@@ -2044,6 +2380,10 @@ describe('AnthropicContentConverter', () => {
         // would leave a 5m-default tool anchor ahead of a 1h system anchor.
         // resolveCacheRetention promotes every anchor before a '1h' one, so
         // the tool anchor here also resolves to '1h'.
+        // Anthropic は通信上で、TTL の長いキャッシュエントリが短いものより前にあることを要求する
+        // （tools → system → messages）。そのため { system: '1h' } だけだと、既定 5 分のツールのアンカーが
+        // 1 時間の system のアンカーより前に残ってしまう。resolveCacheRetention は '1h' のアンカーより前の
+        // すべてのアンカーを昇格させるので、ここではツールのアンカーも '1h' に解決される。
         const { system, tool } = await convertBoth({
           cacheRetention: 'ephemeral',
           cacheRetentionByBlock: { system: '1h' },
@@ -2056,6 +2396,8 @@ describe('AnthropicContentConverter', () => {
         // tool -> system -> user.last is already longest-to-shortest, so
         // nothing needs promoting; this override shape was always legal,
         // even before the ordering fix.
+        // tool → system → user.last は既に長い順から短い順なので、昇格の必要はない。
+        // この上書きの形は、順序の修正前から常に正しかった。
         const { system, lastBlock, tool } = await convertBoth({
           cacheRetention: 'ephemeral',
           cacheRetentionByBlock: { tool: '1h' },
@@ -2070,6 +2412,8 @@ describe('AnthropicContentConverter', () => {
         // anchors at the 5m default ahead of a 1h trailing user message --
         // also an ordering violation, and one the reviewer's case analysis
         // called out explicitly (case E).
+        // { 'user.last': '1h' } だけだと、ツールと system の両アンカーが既定の 5 分のまま、1 時間の末尾ユーザー
+        // メッセージより前に残る — これも順序違反であり、レビュアーのケース分析で明示的に指摘されたもの（ケース E）。
         const { system, lastBlock, tool } = await convertBoth({
           cacheRetention: 'ephemeral',
           cacheRetentionByBlock: { 'user.last': '1h' },
@@ -2079,6 +2423,7 @@ describe('AnthropicContentConverter', () => {
         expect(tool?.cache_control).toEqual(HOUR);
       });
 
+      // 【補足】静的先頭部分で分割された system の両方のブロックに ttl が付く。
       it('carries ttl on both halves of a split system prompt (staticSystemPrefix)', () => {
         expect(
           systemOf('stable prefixvolatile suffix', {
@@ -2098,6 +2443,13 @@ describe('AnthropicContentConverter', () => {
   // only meaningful to the Responses API; after a provider switch it must not
   // reach the Anthropic wire as a native `thinking.signature`, while the
   // visible reasoning summary is kept.
+  //
+  // 日本語
+  // OpenAI Responses のジェネレーターは、不透明な推論再送用のペイロードを共有の `Part.thoughtSignature`
+  // フィールドに格納する（responses-converter.ts:
+  // `encodeReasoningSignature({ id, encrypted_content })`）。そのペイロードは Responses API にとってのみ
+  // 意味を持つ。プロバイダー切り替え後に、それをネイティブの `thinking.signature` として Anthropic の通信へ
+  // 流してはならない。一方で、表示用の推論サマリーは保持する。
   describe('cross-provider reasoning replay metadata', () => {
     const responsesReplaySignature = JSON.stringify({
       id: 'rs_68c6c0c9ff5c8191a29b2e78c1a40c83',
@@ -2105,6 +2457,8 @@ describe('AnthropicContentConverter', () => {
     });
     // A native Anthropic signature is an opaque token: it never starts with
     // '{' and never parses as the Responses replay payload shape.
+    // ネイティブの Anthropic 署名は不透明なトークンである: 決して '{' で始まらず、
+    // Responses の再送ペイロードの形としてパースされることもない。
     const anthropicNativeSignature =
       'EqQBCgIYAhIkAc6dE9c2eN8aBf1c5d7e9f0a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6E=';
     const noCache = { enableCacheControl: false };
@@ -2112,9 +2466,9 @@ describe('AnthropicContentConverter', () => {
       dropUnsignedAssistantThinking: true,
       demoteForeignThoughtToText: true,
     };
-    /** A summary thought signed with `sig`. */
+    /** A summary thought signed with `sig`. （`sig` で署名されたサマリーの思考パート） */
     const summary = (sig: string) => thought('Reasoning summary', sig);
-    /** First / summary + answer / Second, converted under `opts`. */
+    /** First / summary + answer / Second, converted under `opts`. （First / サマリー＋回答 / Second を `opts` で変換する） */
     const replay = (sig: string, opts: Opts) =>
       convert(
         [
@@ -2125,6 +2479,7 @@ describe('AnthropicContentConverter', () => {
         opts,
       ).messages;
 
+    // 【補足】本物の Anthropic 署名はそのまま signature として送られる（対照実験）。
     it('forwards a native Anthropic thinking signature unchanged', () => {
       expect(replay(anthropicNativeSignature, noCache)[1]).toEqual(
         assistant(
@@ -2139,6 +2494,9 @@ describe('AnthropicContentConverter', () => {
       // `signature`: the thinking block is emitted unsigned (no `signature`
       // key), leaving the summary text intact for the downstream
       // strip/normalize passes to decide its fate.
+      // 他プロバイダーの再送ペイロードをネイティブの `signature` として付けてはならない: thinking ブロックは
+      // 署名なし（`signature` キーなし）で出力され、サマリーのテキストはそのまま残して、その扱いは後段の
+      // 除去・正規化のパスに委ねる。
       expect(replay(responsesReplaySignature, noCache)[1]).toEqual(
         assistant(think('Reasoning summary'), txt('Visible answer')),
       );
@@ -2148,6 +2506,8 @@ describe('AnthropicContentConverter', () => {
       // The hidden reasoning must not leak as visible assistant prose: under
       // stripAssistantThinking the unsigned thinking block is removed, and no
       // demoted `'Reasoning summary'` text block is emitted.
+      // 隠された推論を可視の assistant の文章として漏らしてはならない: stripAssistantThinking では署名なしの
+      // thinking ブロックは除去され、格下げされた `'Reasoning summary'` のテキストブロックも出力されない。
       expect(
         replay(responsesReplaySignature, {
           stripAssistantThinking: true,
@@ -2156,6 +2516,7 @@ describe('AnthropicContentConverter', () => {
       ).toEqual(assistant(txt('Visible answer')));
     });
 
+    // 【補足】demoteForeignThoughtToText（テキストへの格下げ）が無効なら、サマリーを表に出さずに削除する。
     it('drops foreign thinking without exposing its summary when demotion is disabled', () => {
       expect(
         replay(responsesReplaySignature, {
@@ -2165,6 +2526,8 @@ describe('AnthropicContentConverter', () => {
       ).toEqual(assistant(txt('Visible answer')));
     });
 
+    // 【補足】格下げは他プロバイダー由来の thinking だけが対象で、普通の署名なし thinking の
+    // 掃除（drop）とは独立していることを確認（ここでは 'unsigned' の thinking はそのまま残る）。
     it('does not couple demotion to unsigned-thinking cleanup', () => {
       const { messages } = convert(
         [
@@ -2203,6 +2566,10 @@ describe('AnthropicContentConverter', () => {
       // so dropUnsignedThinkingFromAssistantMessages never sees one on this
       // active tool-use turn. The demoted summary survives as plain text and
       // the tool_use block is untouched.
+      // "thinking signature is missing" を投げてはならない: 再送ペイロードは署名なしの thinking ブロックとして
+      // 出力されるのではなく削除されるので、dropUnsignedThinkingFromAssistantMessages はこの実行中の
+      // tool_use ターンでそれを見ることがない。格下げされたサマリーはプレーンテキストとして残り、
+      // tool_use ブロックは手付かずのまま。
       const first = messages.find((m) => m.role === 'assistant');
       expect(first?.content).toEqual([
         txt('Reasoning summary'),
@@ -2214,6 +2581,8 @@ describe('AnthropicContentConverter', () => {
       // flushThoughtEpisode always sets `text` ('' for a signature-only
       // episode), so the shape reaching this converter is an empty-text
       // thought part, not a part with no `text` key.
+      // flushThoughtEpisode は常に `text` を設定する（署名だけのエピソードなら ''）ので、この変換器に届く形は
+      // `text` キーの無いパートではなく、空テキストの思考パートである。
       const assistantOf = (isLatestTurn: boolean, opts: Opts) =>
         convert(
           [
@@ -2235,17 +2604,30 @@ describe('AnthropicContentConverter', () => {
       // dropUnsigned: the payload is dropped and no thinking block emitted.
       // With empty (signature-only) text there is nothing to demote, so the
       // exact content is just the visible answer (no empty-text block leaks).
+      //
+      // 日本語
+      // 最新と最新でない位置の両方について、本番のプロキシ用オプション（dropUnsignedAssistantThinking）と
+      // オプションなしの両方で検証する。再送ペイロードはどの場合もネイティブの署名として表に出てはならない。
+      //
+      // dropUnsigned: ペイロードは削除され、thinking ブロックは出力されない。テキストが空（署名だけ）なので
+      // 格下げするものも無く、内容は可視の回答だけになる（空テキストのブロックは漏れない）。
       expect(assistantOf(false, dropUnsigned)).toEqual([txt('Visible answer')]);
       expect(assistantOf(true, dropUnsigned)).toEqual([txt('Visible answer')]);
       // Bare, NON-latest turn: dropEmptyTextThinkingBlocks deletes the
       // empty-text thinking block, leaving only the visible answer. Only a
       // genuine second (later) model turn reaches this; with a single model
       // turn the block would survive.
+      // オプションなし・最新でないターン: dropEmptyTextThinkingBlocks が空テキストの thinking ブロックを削除し、
+      // 可視の回答だけが残る。本当に 2 つ目の（後の）モデルターンがあるときだけここに到達する。
+      // モデルターンが 1 つだけならブロックは残る。
       expect(assistantOf(false, noCache)).toEqual([txt('Visible answer')]);
       // Bare, LATEST turn: the empty-text block is kept (latest-turn
       // signatures must replay byte-exact, so dropEmptyTextThinkingBlocks
       // leaves it) but unsigned (no `signature` key), so the foreign payload
       // still never reaches the wire.
+      // オプションなし・最新のターン: 空テキストのブロックは残る（最新ターンの署名はバイト単位で正確に
+      // 再送しなければならないので、dropEmptyTextThinkingBlocks は手を付けない）が、署名なし（`signature` キー
+      // なし）なので、他プロバイダーのペイロードはやはり通信に乗らない。
       expect(assistantOf(true, noCache)).toEqual([
         think(''),
         txt('Visible answer'),
@@ -2258,6 +2640,10 @@ describe('AnthropicContentConverter', () => {
       // nothing to preserve. A non-empty summary pins the demote path: under
       // dropUnsignedAssistantThinking the thinking block is dropped AND the
       // visible summary survives as a plain-text block.
+      // 上の「空テキスト・署名のみ」のケースでは、「テキストに格下げされた」と「丸ごと削除された」を区別できない。
+      // テキストが無ければ残すものも無いからである。中身のあるサマリーで格下げの経路を固定する:
+      // dropUnsignedAssistantThinking のもとで thinking ブロックは削除され、かつ可視のサマリーは
+      // プレーンテキストのブロックとして残る。
       const { messages } = convert(
         [
           userText('First'),

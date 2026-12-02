@@ -4,6 +4,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: src/agents/runtime/workflow-runner.ts の hostSupportsBackgroundWorkflows() の単体テスト。
+// ACP（Agent Client Protocol: Zed などのエディターが Qwen Code を子プロセスとして操作するプロトコル）モードで、
+// ワークフローをバックグラウンド実行してよいかを判定する関数を、モックではなく本物の Config で検証する。
+// 本体の利用元: src/tools/workflow/workflow.ts（バックグラウンド実行要求の可否判定）、workflow-runner.ts 内。
+// 判定条件（ACP 時）: Session Agent でない・ワークフロー機能が有効・bare モードでない・フォルダーが信頼済み。
+// ACP 以外（通常の CLI）では常に true。
 import { realpathSync } from 'node:fs';
 import * as path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -35,6 +41,8 @@ function acpConfig(params: Partial<ConfigParameters> = {}): Config {
   });
 }
 
+// 【補足】ideContextStore はモジュール全体で共有される IDE 情報のストア（グローバル状態）なので、各テスト後に clear() する。
+// 最初の it.each: フォルダー信頼機能が無効なら許可、有効なら信頼済みのときだけ許可、bare モード（最小構成での起動）では不許可。
 describe('hostSupportsBackgroundWorkflows on a real ACP Config', () => {
   afterEach(() => ideContextStore.clear());
 
@@ -51,6 +59,8 @@ describe('hostSupportsBackgroundWorkflows on a real ACP Config', () => {
     ['refuses', false, false],
     ['allows', true, true],
   ] as const)(
+    // 【補足】IDE のルートより下の階層に信頼ルール（信頼設定ファイル上の判定）がある場合、IDE が報告する信頼状態
+    // （ここでは意図的に逆の値 !fileTrust を設定）ではなく、そのルールの判定が優先されることを確認する。
     '%s a workspace a trust rule below the IDE root decides as trusted=%s',
     (_label, fileTrust, expected) => {
       const ideRoot = path.dirname(realpathSync('/tmp'));
@@ -68,6 +78,8 @@ describe('hostSupportsBackgroundWorkflows on a real ACP Config', () => {
     },
   );
 
+  // 【補足】判定は呼び出しのたびに最新の設定を見るため、セッション途中で設定再読み込みによりワークフローが
+  // 無効化されたら、以後は不許可になる（起動時の値をキャッシュしていないことの確認）。
   it('refuses once a settings reload turns workflows off mid-session', () => {
     const config = acpConfig();
     expect(hostSupportsBackgroundWorkflows(config)).toBe(true);
@@ -75,6 +87,8 @@ describe('hostSupportsBackgroundWorkflows on a real ACP Config', () => {
     expect(hostSupportsBackgroundWorkflows(config)).toBe(false);
   });
 
+  // 【補足】Session Agent として動くセッションでは、ワークフローはフォアグラウンド実行のみ許可される。
+  // WorkflowTool.build() の時点で run_in_background: true の要求がエラーになることを確認する。
   it('requires a foreground run in a Qwen Session Agent', () => {
     const config = acpConfig();
     config.setSessionSource('agent');

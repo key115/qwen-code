@@ -3,6 +3,18 @@
  * Copyright 2026 Qwen Team
  * SPDX-License-Identifier: Apache-2.0
  */
+// 【補足】このファイルの役割: Hosted Turn が使った Runtime セッション（外部の Runtime Broker が
+// 管理するツール実行用ワークスペース/サンドボックスの割り当て）の「後片付け（cleanup）負債」を
+// ジャーナルに記録し、後で確実に解放（release）するための仕組み。
+// - 'owed'（未解放）と 'confirmed'（解放確認済み）の 2 状態を `hosted.cleanup` イベントで記録する。
+// - 解放内容は「記述子（descriptor）」リソースとして耐久ストアに公開し、イベントからは参照で指す。
+// 主な呼び出し元:
+//   - oweHostedTurnCleanup: hosted-harness-session/turn.ts（質問待ち Turn の Runtime 再取得前）
+//   - confirmReplacedHostedTurnOwner: hosted-workspace-tool-turn.ts（Runtime 所有者の置き換え時）
+//   - reconcileHostedTurnCleanup / hasHostedCleanupDebt 等:
+//     hosted-harness-session/runtime-ownership.ts、lifecycle-routes.ts、session-suspension.ts、
+//     session-open.ts、wake-scheduler.ts、turn-cancellation.ts
+// クラッシュしても負債がジャーナルに残るため、再起動後に解放をやり直せる（リソースリーク防止）。
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import type { ManagedSession } from '@qwen-code/qwen-code-core/managed-runtime/managed-session-assembly.js';
@@ -25,6 +37,9 @@ import {
 } from './hosted-workspace-broker.js';
 import { readHostedFileHistory } from './hosted-file-history.js';
 
+// 【補足】解放すべき Runtime の記述子（耐久リソース 'hosted-turn-cleanup' の本文）。
+// bindingId + generation で Broker 上の特定の割り当て世代を指し、別世代を誤って解放しないようにする。
+// フィールド数（8 個）は readDescriptor() の検証と一致させる必要がある。
 interface CleanupDescriptor {
   v: 1;
   sessionKey: ManagedSession['authority']['sessionHeader']['sessionKey'];
@@ -36,17 +51,23 @@ interface CleanupDescriptor {
   fileHistoryTurnId: string;
 }
 
+// 【補足】「ホールド（hold）」: Broker が「バックグラウンド実行（シェル等）がまだ使用中」として
+// 解放を拒否（409 runtime_session_held）した負債。正当なバックグラウンド保持の証拠がある場合に限り、
+// 負債を残したまま一時的に許容する。runtime-ownership.ts が session.cleanupHolds として保持する。
 export interface HostedCleanupHold {
   cleanupId: string;
   descriptorRef: ManagedSessionDurableRef;
   runtimeSessionId: string;
 }
 
+// 【補足】reconcileHostedTurnCleanup の結果。states は promptId → 状態、held は promptId → ホールド。
 export interface HostedCleanupResult {
   states: Map<string, 'owed' | 'confirmed'>;
   held: Map<string, HostedCleanupHold>;
 }
 
+// 【補足】負債の ID を作る。':confirmed' を付けたイベント ID が上限バイト数を超える場合は
+// SHA-256 で短縮した ID を使う。旧形式（originalId）との両方で既存イベントを探せるよう両方返す。
 function cleanupIdentity(promptId: string, runtimeSessionId: string) {
   const originalId = `hosted-cleanup:${promptId}:${runtimeSessionId}`;
   const cleanupId =
@@ -57,6 +78,9 @@ function cleanupIdentity(promptId: string, runtimeSessionId: string) {
   return { originalId, cleanupId };
 }
 
+// 【補足】`hosted.cleanup` イベント（状態 owed / confirmed）をジャーナルに追記する。
+// eventId を commandId にも使うので、同じ状態の再記録は冪等になる。
+// subject に現在のアクティベーションを入れ、どの実行世代が記録したかを残す。
 async function commitCleanup(
   session: ManagedSession,
   cleanupId: string,
@@ -97,6 +121,11 @@ async function commitCleanup(
   );
 }
 
+// 【補足】Turn（promptId）が使う Runtime の解放負債を 'owed' として記録する。
+//   - broker が Runtime を持っていなければ何もしない。
+//   - 既に負債イベントがある場合: 'owed' 以外（既に解放済み）なら例外、
+//     記述子の Runtime 世代が現在の broker と違えば例外、同じなら何もしない（冪等）。
+//   - 無い場合: 記述子を公開し、'owed' イベントを追記する。
 export async function oweHostedTurnCleanup(
   session: ManagedSession,
   promptId: string,
@@ -150,6 +179,10 @@ export async function oweHostedTurnCleanup(
   await commitCleanup(session, cleanupId, ref, 'owed');
 }
 
+// 【補足】Runtime の所有者（binding/generation）が置き換わった場合に、記述子が指す古い所有者を
+// Broker から解放する。解放したら true、対象外・同一所有者なら false を返す。
+// ワークスペース世代（workspaceGeneration）が変わっていたら、安全に判断できないので例外にする。
+// 注意: ここでは 'confirmed' の記録は行わない（後の reconcileHostedTurnCleanup が担当）。
 export async function confirmReplacedHostedTurnOwner(
   session: ManagedSession,
   promptId: string,
@@ -197,6 +230,10 @@ export async function confirmReplacedHostedTurnOwner(
   return true;
 }
 
+// 【補足】記述子リソースを読み、厳格に検証する: 種別と版数、キー数がちょうど 8、
+// runtimeSessionId が promptId から導出される値と一致、bindingId が安定 ID、
+// generation / workspaceGeneration が 1〜2^63-1 の 10 進文字列（BigInt で上限確認）。
+// `2n ** 63n` の n は BigInt リテラル（Java の BigInteger に相当、通常の number では精度不足）。
 async function readDescriptor(
   session: ManagedSession,
   value: unknown,
@@ -229,6 +266,8 @@ async function readDescriptor(
   return body as unknown as CleanupDescriptor;
 }
 
+// 【補足】未解放（最新状態が 'owed'）の負債が 1 つでもあるかを同期的に判定する。
+// cleanupId ごとに最後のイベントで状態を上書きしていくので、最新状態だけが残る。
 export function hasHostedCleanupDebt(session: ManagedSession): boolean {
   const states = new Map<string, unknown>();
   for (const event of session.authority.eventsInSequenceRange(
@@ -240,6 +279,8 @@ export function hasHostedCleanupDebt(session: ManagedSession): boolean {
   return [...states.values()].some((state) => state === 'owed');
 }
 
+// 【補足】指定 promptId 以外の Turn に未解放負債があるか。session-suspension.ts がセッション停止
+// （suspension）時に、停止対象 Turn 自身の負債を除外して判定するために使う。
 export async function hasHostedCleanupDebtExcluding(
   session: ManagedSession,
   promptId: string,
@@ -262,9 +303,17 @@ export async function hasHostedCleanupDebtExcluding(
   }
   // Debt committed while descriptors were read is absent from the snapshot;
   // report debt conservatively rather than admit an unsafe suspension.
+  // 記述子を読んでいる間（await 中）にコミットされた負債はスナップショットに含まれない。
+  // 安全でない停止を許すより、保守的に「負債あり」と報告する。
   return authority.committedSequence !== snapshotSequence;
 }
 
+// 【補足】記述子の Runtime が「正当なバックグラウンド保持」中である証拠があるかを確かめる。
+// child_run / monitor_run ドメインの未確定のシェル実行をすべて調べ、
+//   - ツール入力（tool.intent の argsRef）から、このハーネスセッションの実行であることを確認
+//   - 同じ runtimeSessionId なら、Runtime の binding/generation が記述子と一致し、開始受領があり、
+//     running/waiting かつ running_attached であることを確認
+// 1 件でも不整合があれば false。少なくとも 1 件の保持があり、確認中にジャーナルが進んでいなければ true。
 async function hasBackgroundHoldEvidence(
   session: ManagedSession,
   descriptor: CleanupDescriptor,
@@ -329,6 +378,17 @@ async function hasBackgroundHoldEvidence(
  * its seal: a child_agent or workflow run, a lost or old-generation runtime,
  * a missing start receipt, or a binding whose worker never took over the
  * capture all keep the Session resident.
+ *
+ * 日本語
+ * このコミット済み接頭部分（committed prefix）にある未確定の実行と未解放の後片付けが、すべて
+ * 「検証済みのバックグラウンド保持（ワーカーが観測のプル（observation pull）を所有しているもの）」
+ * であるかどうか（§4.8）。その場合に限り、停止（suspension）はバックグラウンド条件を免除し、
+ * 封印（seal）時にそれらを証明できる。child_agent や workflow の実行、失われた/古い世代の Runtime、
+ * 開始受領（start receipt）の欠落、ワーカーがキャプチャを引き継がなかったバインディングは、
+ * いずれもセッションを常駐（resident）のままにする。
+ *
+ * 【補足】observationBindings は「bindingId@generation」形式の集合で、観測を引き継いだワーカーの
+ * バインディング一覧。呼び出し元: hosted-harness-session/session-suspension.ts。
  */
 export async function backgroundSuspensionCertificate(
   session: ManagedSession,
@@ -383,6 +443,9 @@ export async function backgroundSuspensionCertificate(
   return authority.committedSequence === sequence;
 }
 
+// 【補足】ホールドで説明できない（＝処理を妨げる）未解放負債があるかを判定する。
+// 各 'owed' 負債について、holds に一致するホールドがあり、かつバックグラウンド保持の証拠が
+// 今も成り立つ場合だけ「妨げない」とみなす。判定中にジャーナルが進んだら保守的に true。
 export async function hasBlockingHostedCleanupDebt(
   session: ManagedSession,
   holds?: ReadonlyMap<string, HostedCleanupHold>,
@@ -413,6 +476,16 @@ export async function hasBlockingHostedCleanupDebt(
   return session.authority.committedSequence !== sequence;
 }
 
+// 【補足】未解放負債を実際に解放し、'confirmed' を記録する（突き合わせ = reconcile）。
+// 引数: promptId 指定時はその Turn だけ、drain=true なら Broker に排出（drain）付きで解放、
+// excludedPromptId はその Turn を対象外にする。
+// 手順（負債ごと）:
+//   1. 最新状態が 'owed' で、その Turn が既に settle 済みであるものだけ対象にする
+//      （実行中の Turn の Runtime は解放しない）。
+//   2. ファイル履歴（file history）の記録がまだ残っていれば例外（先に履歴を確定させる必要がある）。
+//   3. Broker に release を依頼する。409 runtime_session_held で、かつバックグラウンド保持の証拠が
+//      あればホールドとして held に入れて続行。それ以外の失敗は再スロー。
+//   4. 解放できたら 'confirmed' を追記する。
 export async function reconcileHostedTurnCleanup(
   session: ManagedSession,
   options: HostedWorkspaceBrokerOptions,

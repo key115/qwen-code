@@ -429,7 +429,8 @@ export function getErrorStatus(error: unknown): number | undefined {
  *
  * ネットワークエラーでは、取得できれば cause のコード（例: "ECONNREFUSED"）を末尾に付ける
  * （例: "APIConnectionError:ECONNREFUSED"）。
- * 【補足】テレメトリーやログでのエラー分類に使われる（packages/cli/src/nonInteractiveCli.ts など）。
+ * 【補足】テレメトリーやログでのエラー分類に使われる（packages/core/src/core/loggingContentGenerator/
+ * loggingContentGenerator.ts、packages/core/src/telemetry/session-tracing.ts、packages/cli/src/nonInteractiveCli.ts など）。
  */
 export function getErrorType(error: unknown): string {
   if (typeof error !== 'object' || error === null) {

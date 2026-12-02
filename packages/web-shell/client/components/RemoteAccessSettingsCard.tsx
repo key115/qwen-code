@@ -17,6 +17,22 @@ import {
   SelectValue,
 } from './ui/select';
 
+// 【補足】このファイルの役割: デーモン状態ダイアログ（components/dialogs/DaemonStatusDialog.tsx）内の
+// 「リモートアクセス」設定カード。LAN 上の別端末からデーモンへ接続するための入口（リモート用リスナー）を
+// オン/オフし、接続 URL・Bearer トークン（表示/コピー/再発行）、待ち受けアドレスとポート、
+// 許可オリジン（CORS の Origin）を管理する。
+// 通信先はデーモンの REST ルート packages/cli/src/serve/routes/remote-access.ts:
+//   GET /remote-access（状態取得）、POST /remote-access/{enable,disable,reveal,reset-token,origins}
+// 管理操作はサーバー側で「同じマシンからのローカル操作」に限定されており（canManage）、
+// 外部の設定で公開されている場合（externallyConfigured）は表示のみとなる。
+// 状態は 5 秒ごとのポーリングとウィンドウのフォーカス時に再取得する。
+
+// 【補足】GET/POST /remote-access が返す状態。主なフィールド:
+// - active: リモート用リスナーが開いているか / canManage: この画面から管理操作できるか
+// - externallyConfigured: 起動オプション等で外部から公開設定されている（UI からは変更不可）
+// - interfaces: 待ち受け候補のネットワークインターフェース / url・address・port: 現在の待ち受け先
+// - generation: リスナーの世代 ID（開き直すと変わる。トークンや下書きのリセット判定に使う）
+// - encrypted: TLS で暗号化されているか / origins: 許可オリジン / token: reveal 時のみ含まれる接続トークン
 interface RemoteAccessStatus {
   active: boolean;
   canManage: boolean;
@@ -45,6 +61,13 @@ export function RemoteAccessSettingsCard() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
+  // 【補足】非同期処理の競合制御に使う ref 群:
+  // - current: 直前に受け入れた状態（accept() で前回値と比較するため。state と違い即座に読める）
+  // - pending: 操作（perform）実行中フラグ。実行中はポーリング結果を捨てる
+  // - epoch: デーモン接続先や effect の世代。変わったら古い非同期処理の結果を反映しない
+  // - revision: 操作のたびに増やす版数。操作前に始まったポーリングの結果で上書きしないため
+  // - controller: 実行中リクエストの AbortController（新しいリクエストを出す前に前のものを中断）
+  // - unavailable: 「利用不可」メッセージの最新訳（request 内から言語変更後の文言を参照するため）
   const current = useRef<RemoteAccessStatus | undefined>(undefined);
   const pending = useRef(false);
   const epoch = useRef(0);
@@ -53,10 +76,20 @@ export function RemoteAccessSettingsCard() {
   const unavailable = useRef(t('remoteAccess.unavailable'));
   unavailable.current = t('remoteAccess.unavailable');
 
+  // 【補足】サーバーから得た新しい状態を画面の state に反映する:
+  // 1. エラー表示を消す
+  // 2. リスナーの世代が変わった／無効化された場合は、表示中のトークンを消して隠す
+  // 3. 許可オリジンの入力欄: 世代が変わったらサーバー値で上書き。同じ世代でサーバー値だけ変わった場合は、
+  //    ユーザーが編集していなければ（下書き＝旧サーバー値なら）新しい値に置き換え、編集中なら下書きを保持する
+  // 4. token が含まれていれば保持する
+  // 5. 待ち受けアドレスの選択: 有効中はサーバーのアドレス、それ以外は現在の選択が候補にあれば維持、
+  //    候補が 1 つだけならそれを自動選択、そうでなければ未選択
   const accept = (next: RemoteAccessStatus) => {
     const previous = current.current;
     // A successful status refresh clears any stale poll/action error so the
     // alert banner does not outlive the failure that produced it.
+    // 状態の取得に成功したら、古いポーリング/操作のエラーを消す。
+    // そうしないと、原因となった失敗が解消した後もエラーバナーが残り続けてしまう。
     setError('');
     if (previous?.generation !== next.generation || !next.active) {
       setSecret('');
@@ -84,6 +117,10 @@ export function RemoteAccessSettingsCard() {
     setStatus(next);
   };
 
+  // 【補足】REST リクエストを 1 回送る。action 無しなら GET /remote-access、あれば
+  // POST /remote-access/<action>。直前のリクエストは中断し、10 秒でタイムアウト（abort）させる。
+  // 404 はルートの無い古いデーモンとみなして「利用不可」エラーにし、active / canManage が
+  // boolean でない応答も想定外として同様に扱う。
   const request = async (action?: string, body?: object) => {
     controller.current?.abort();
     const abort = new AbortController();
@@ -117,6 +154,8 @@ export function RemoteAccessSettingsCard() {
       window.clearTimeout(timer);
     }
   };
+  // 【補足】ポーリング用 effect から常に最新の request / accept を呼ぶため ref に入れておく
+  // （effect の依存配列に関数を入れると毎回の再描画で effect が再実行されてしまうため）。
   const requestRef = useRef(request);
   requestRef.current = request;
   const acceptRef = useRef(accept);
@@ -125,6 +164,10 @@ export function RemoteAccessSettingsCard() {
   // Reset the operator draft and fetched state only when the daemon identity
   // changes. A transient availability blip must not re-run this reset, or it
   // wipes typed origins/port and the revealed token mid-edit (R1-9).
+  // 運用者が入力中の下書きと取得済みの状態は、デーモンの識別情報（接続先）が変わったときだけリセットする。
+  // 一時的な可用性の揺らぎでこのリセットが再実行されてはならない。そうなると編集中に
+  // 入力したオリジン/ポートや表示中のトークンが消えてしまう（R1-9）。
+  // 【補足】そのため依存配列に available を含めていない。
   useEffect(() => {
     ++epoch.current;
     current.current = undefined;
@@ -139,6 +182,11 @@ export function RemoteAccessSettingsCard() {
     pending.current = false;
   }, [baseUrl, token, client]);
 
+  // 【補足】状態のポーリング。デーモンが利用可能な間だけ、即時 1 回 + 5 秒ごと + ウィンドウフォーカス時に
+  // 状態を取得する。前回の取得中・操作実行中・タブ非表示（document.hidden）のときはスキップする。
+  // 結果は「epoch が同じ（接続先・effect が変わっていない）」「操作中でない」「取得開始後に操作が
+  // 走っていない（revision が同じ）」場合のみ反映する。クリーンアップで epoch を進めて
+  // 実行中の結果を無効化し、リクエスト中断・タイマー解除・リスナー解除を行う。
   useEffect(() => {
     if (!available) return;
     const generation = ++epoch.current;
@@ -182,6 +230,10 @@ export function RemoteAccessSettingsCard() {
     };
   }, [available, baseUrl, token, client]);
 
+  // 【補足】管理操作（enable / disable / reveal / reset-token / origins）を実行する。
+  // 同時に 1 つだけ実行し（pending）、revision を進めて実行前に始まったポーリング結果を無効化する。
+  // 成功時は返った状態を反映して返す。失敗時は、応答が失われただけでサーバー側では操作が
+  // 成立している可能性があるため、GET で状態を取り直してからエラーを表示し undefined を返す。
   const perform = async (action: string, body?: object) => {
     if (pending.current || !available) return undefined;
     const generation = epoch.current;
@@ -200,11 +252,12 @@ export function RemoteAccessSettingsCard() {
       const message =
         failure instanceof Error ? failure.message : String(failure);
       // A lost response does not mean the server rolled the operation back.
+      // 応答が失われても、サーバーが操作を取り消したとは限らない。
       try {
         const next = await request();
         if (epoch.current === generation) accept(next);
       } catch {
-        /* The next status refresh can reconcile the server state. */
+        /* The next status refresh can reconcile the server state. （次回の状態取得でサーバー状態と整合させられる） */
       }
       if (epoch.current === generation) setError(message);
       return undefined;
@@ -224,14 +277,26 @@ export function RemoteAccessSettingsCard() {
       setError(t('remoteAccess.copyFailed'));
     }
   };
+  // 【補足】許可オリジンのテキストエリア（1 行 1 オリジン）を配列に変換する。空行は除く。
   const configuredOrigins = () =>
     origins
       .split(/\r?\n/)
       .map((value) => value.trim())
       .filter(Boolean);
+  // 【補足】この画面から管理操作できるのは、デーモン利用可能・サーバーが管理を許可・外部設定でない場合のみ。
   const canManage =
     available && status?.canManage && !status.externallyConfigured;
 
+  // 【補足】描画内容:
+  // - タイトルとオン/オフスイッチ（待ち受けアドレス未選択のままでは有効化できない）。
+  //   有効化時は address / port（空なら既定ポート）/ origins を送る
+  // - 状態ラベル（利用不可 / 読み込み中 / 外部設定 / オン / オフ）、ローカル以外からは管理不可の注記
+  // - 無効時: インターフェースが複数あれば選択肢、無ければ「ネットワーク無し」表示
+  // - 有効時: 接続 URL（コピー可）とトークン（既定はマスク表示。表示/コピー時にトークン未取得なら
+  //   reveal を呼んで取得する。無効化やトークン再発行ではリモートクライアントが切断されるが、
+  //   サーバー上で実行中のタスクは継続する）、暗号化の有無
+  // - 詳細設定（<details>）: 無効時のポート指定、許可オリジンの編集（有効中は「適用」で origins を送る）
+  // - 通知（コピー完了等）とエラー表示
   return (
     <section
       className="flex flex-col gap-3 rounded-lg border border-border p-4"

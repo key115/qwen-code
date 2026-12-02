@@ -411,7 +411,8 @@ function splitsEscapeSequence(text: string, offset: number): boolean {
 // 2. ファイル内の全一致を調べ、エスケープの途中で切れる一致、表記が異なる複数の一致、リテラル検索と
 //    位置がずれる一致があれば安全側に倒して null（回復しない）。
 // 3. 一致した表記（canonical）がエスケープを含まなければ new_string もデコードして返す。含むなら
-//    new_string の非 ASCII 文字をファイルと同じエスケープ表記（大文字／小文字の 16 進もファイルの多数派に合わせる）に変換して返す。
+//    new_string の非 ASCII 文字をファイルと同じエスケープ表記（一致部分に同じ文字があればその表記、
+//    なければ一致部分のエスケープで多数派の大文字／小文字の 16 進）に変換して返す。
 function findUnicodeEscapeMatch(
   fileContent: string,
   oldString: string,
@@ -609,7 +610,8 @@ export function maybeAugmentOldStringForDeletion(
  *
  * 日本語
  * {@link source} 内の {@link substr} の重ならない出現回数を数える。部分文字列が空なら 0 を返す。
- * 【補足】Edit ツールが「old_string がちょうど expected_replacements 回出現するか」を確認するのに使う。
+ * 【補足】Edit ツール（packages/core/src/tools/edit.ts）が old_string の出現件数を数え、0 件や
+ * （replace_all でないのに）複数件の場合をエラーにする判定に使う。
  */
 export function countOccurrences(source: string, substr: string): number {
   if (substr === '') {
@@ -691,7 +693,8 @@ const SNIPPET_MAX_LINES = 1000;
  *
  * 【補足】例: 先頭から一致する行を飛ばし、末尾からも一致する行を飛ばすと、残った範囲が変更箇所になる。
  * その前後 4 行を付けて返す。変更範囲が 1000 行を超える場合は null。
- * Edit ツールが LLM に「編集後のファイルの該当部分」を返すために使う【推測】。
+ * packages/core/src/tools/edit.ts で、ユーザーが new_string を修正した場合や古い Read から回復した場合に、
+ * 編集後のファイルの該当部分を LLM への結果メッセージに含めるために使われる。
  */
 export function extractEditSnippet(
   oldContent: string | null,

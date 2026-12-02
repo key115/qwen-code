@@ -4,9 +4,18 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: 「リポジトリコンテキスト」（リポジトリ固有のレビュー補助情報）の型・上限値・検証器。
+// リポジトリ側のマニフェスト（manifest-repository-context.ts）などの「提供側（provider）」が作った情報を、
+// repo-context.ts が計画に書き込み、roster.ts（担当者選定）、agent-prompt.ts（担当者への指示）、
+// compose-review.ts（投稿本文）、layer-audit-gate.ts が repositoryContextOf() 経由で読む。
+// 読み手はこの値をプロンプトや GitHub 投稿にそのまま埋め込むため、ここでの検証は
+// 「信頼できない入力（リポジトリ内のファイル）からの注入・表示偽装」を防ぐセキュリティ境界でもある。
+
 import type { RepositoryContextRoleId } from './agent-briefs.js';
 import { isRepositoryContextRoleId } from './agent-briefs.js';
 
+// 【補足】`as const` を付けると型が number ではなくリテラル型 1 になる。
+// 下の RepositoryContext.version は `typeof REPOSITORY_CONTEXT_VERSION`（= 1 型）なので、1 以外を代入するとコンパイルエラーになる。
 export const REPOSITORY_CONTEXT_VERSION = 1 as const;
 
 // Shared bounds for the context contract and every provider that produces one:
@@ -42,6 +51,9 @@ export const MAX_NOTE_LENGTH = 512;
 // 1 MB は通常のマニフェストより十分大きく、プッシュ上限に近いファイルで実際にヒープに影響が出る大きさより十分小さい。
 export const MAX_IDENTITY_BYTES = 1024 * 1024;
 
+// 【補足】検証済みのリポジトリコンテキスト。配列はすべてソート済み・重複なし（validateRepositoryContext が保証）。
+// domains: 関係する領域名、relatedPaths: 併せて読むべきファイル、recommendedTests: 推奨テスト、
+// requiredAgents: 必ず起動するレビュー担当の役割 ID、unverifiedDimensions/verificationNotes: 未検証の観点と検証メモ。
 export interface RepositoryContext {
   version: typeof REPOSITORY_CONTEXT_VERSION;
   provider: string;
@@ -78,10 +90,12 @@ export interface RepositoryContextProviderInput {
   readIdentityFile(relativePath: string): string | null;
 }
 
+// 【補足】提供側のインターフェース。該当リポジトリでなければ null を返す（Java の Strategy パターンに近い）。
 export interface RepositoryContextProvider {
   provide(input: RepositoryContextProviderInput): RepositoryContext | null;
 }
 
+// 【補足】許可するキーの一覧（ソート済み）。未知のキー・欠けたキーがあれば検証で拒否する（厳密なスキーマ）。
 const CONTEXT_KEYS = [
   'version',
   'provider',
@@ -119,6 +133,8 @@ const SPOOFING_FORMAT_CODE_UNITS = (code: number): boolean =>
   (code >= 0x2066 && code <= 0x2069) ||
   code === 0xfeff;
 
+// 【補足】C0/C1 制御文字、行区切り U+2028/U+2029、上記の表示偽装文字を 1 つでも含めば false。
+// charCodeAt は UTF-16 のコード単位を返すので、サロゲートペア（絵文字など）は個別の単位として調べられるが、いずれも禁止範囲外なので許可される。
 export function isControlFree(value: string): boolean {
   for (let index = 0; index < value.length; index++) {
     const code = value.charCodeAt(index);
@@ -135,6 +151,7 @@ export function isControlFree(value: string): boolean {
   return true;
 }
 
+// 【補足】localeCompare ではなく UTF-16 コード単位順で比較する。実行環境のロケールに依存せず、どこで実行しても同じ並び順になる。
 export function compareText(left: string, right: string): number {
   return left < right ? -1 : left > right ? 1 : 0;
 }
@@ -145,6 +162,8 @@ function isSortedUnique(values: readonly string[]): boolean {
   );
 }
 
+// 【補足】リポジトリ外を指しうるパスを拒否する（パストラバーサル対策）。
+// 絶対パス、Windows のドライブ指定（C: など）、バックスラッシュ、空セグメント・`.`・`..` を含むものは不可。
 export function isSafeRepositoryRelativePath(path: string): boolean {
   const segments = path.split('/');
   return (
@@ -169,6 +188,8 @@ export function isSafeRepositoryRelativePath(path: string): boolean {
 // 所定の長さ内で、空でなく、制御文字のない文字列を検証する。
 // prefix はエラーで示す項目の所属で、転送形式なら repositoryContext.、マニフェストの解析ならその形式の言い回しを使う。
 // 同じ検証器で両者の上限をそろえる。
+// 【補足】戻り値型 `asserts value is string` は TypeScript の「アサーション関数」。
+// 例外を投げずに戻れば、呼び出し側では value が string 型に絞り込まれる（Java にはない、型ガードの一種）。
 export function validateBoundedString(
   value: unknown,
   field: string,
@@ -219,6 +240,9 @@ export function validateRepositoryContext(value: unknown): RepositoryContext {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) {
     throw new Error('repositoryContext must be an object');
   }
+  // 【補足】検証手順: (1) プレーンなオブジェクトか → (2) キー集合が CONTEXT_KEYS と完全一致か → (3) version →
+  // (4) 各フィールドの長さ・文字種・ソート/一意性 → (5) relatedPaths の安全性 → (6) requiredAgents の役割 ID。
+  // どれかに違反すれば例外を投げる（fail-closed）。
   const context = value as Record<string, unknown>;
   const keys = Object.keys(context).sort();
   if (
@@ -297,6 +321,8 @@ export function validateRepositoryContext(value: unknown): RepositoryContext {
   return context as unknown as RepositoryContext;
 }
 
+// 【補足】計画にコンテキストがなければ null、あれば読むたびに検証し直してから返す。
+// 計画ファイルはディスク上で書き換えられうるため、読み手側でも信頼せずに検証する設計。
 export function repositoryContextOf(
   plan: RepositoryContextPlan,
 ): RepositoryContext | null {

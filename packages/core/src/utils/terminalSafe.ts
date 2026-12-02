@@ -94,7 +94,7 @@ export function stripTerminalControlSequences(s: string): string {
  *
  * 日本語
  * UTF-16 のコード単位が Unicode の双方向（bidi）オーバーライド/アイソレート文字かどうか:
- * `‪-‮`（LRE / RLE / PDF / LRO / RLO）または `⁦-⁩`（LRI / RLI / FSI / PDI）。
+ * `\u202a-\u202e`（LRE / RLE / PDF / LRO / RLO）または `\u2066-\u2069`（LRI / RLI / FSI / PDI）。
  * これらはバイトを変えずに隣接テキストの表示順序を入れ替えてしまう（"Trojan Source" 型の攻撃、CVE-2021-42574）。
  * すべての表示用サニタイザーが同じ場所の定義を使って除去できるよう、範囲の集合をここに置いている。
  */
@@ -144,8 +144,8 @@ export function isBidiControlChar(code: number): boolean {
  * - `\u0000-\u001f` の C0 制御文字（`\u0009` TAB を除く。NUL、BEL、BS、ESC、`\n`、`\r` など）。
  * - `\u007f` DEL は *残す*（ここでは制御文字として扱わない）。
  * - `\u0080-\u009f` の C1 制御文字（1 バイト CSI `0x9B`、DCS `0x90`、ST `0x9C`、NEL `0x85` など）。
- * - `‪-‮` LRE / RLE / PDF / LRO / RLO（埋め込みとオーバーライド）。
- * - `⁦-⁩` LRI / RLI / FSI / PDI（アイソレート）。
+ * - `\u202a-\u202e` LRE / RLE / PDF / LRO / RLO（埋め込みとオーバーライド）。
+ * - `\u2066-\u2069` LRI / RLI / FSI / PDI（アイソレート）。
  *
  * bidi 文字の除去は "Trojan Source" 型の攻撃（CVE-2021-42574）への防御である。bidi 制御を含むシェルや
  * モニターの出力は、それを解釈する描画系では、C0/C1 のエスケープコードを除去した後でも隣接テキストの

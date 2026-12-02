@@ -62,6 +62,12 @@
 // 反対に作成時も計画の予測結果を floorResolvesCritical の fix-audit 分岐で参照する。
 // 途中で補助ファイルが書き換わるなど根拠を再現できなくても、実際に実行した体制に投稿下限を合わせられる。
 // 作成時の suggestion の明示指定は引き続き優先する。
+//
+// 【補足】このファイルの役割: レビューの「ラウンド（同じ PR への繰り返しレビュー回）」ごとに、
+// Critical（重大）な指摘だけに絞って投稿する体制にするかを、計画段階（fetch-pr 実行時）に予測する。
+// - resolveCriticalPosture() は commands/review/fetch-pr.ts から呼ばれ、結果は計画（plan）に記録される。
+// - CRITICAL_FLOOR_ROUND / FLAT_STREAK_TO_ENGAGE は commands/review/compose-review.ts（投稿内容の作成時の確定判定）でも共有される。
+// 用語: 「下限（floor）」= 投稿する指摘の最低重大度、「台帳（ledger）」= PR に埋め込まれた機械可読な前回までの記録。
 
 import { streakOf } from './ledger.js';
 
@@ -113,12 +119,21 @@ export type CriticalPostureCause = 'explicit' | 'round' | 'flat-trend';
 // recordedFloor は recordedSeverityFloor が CLI の引数記録から復元した起動時の下限で、記録がなければ undefined（既定の auto）。
 // sideLedger は pr-context が書いた qwen-review-pr-<n>-prev-ledger.json の解析結果で、欠落または読み取り不能なら null。
 // 作成側と同じ未検証の形式なので、ラウンド数と連続回数にも同じ制限を適用する。
+// 【補足】判定の順序（戻り値は理由、null は通常の全範囲レビュー）:
+//   1. 起動時の下限が 'suggestion' → null（体制を無効化）。'critical' → 'explicit'。
+//   2. 補助ファイル（前回の台帳）がオブジェクトでなければ null。
+//   3. 番号の出所が自分でない（foreign / 匿名の引き継ぎ）なら null。
+//   4. 今回のラウンド（前回 round + 1）が CRITICAL_FLOOR_ROUND 以上 → 'round'。
+//   5. 横ばいの連続回数（上限で丸めた値）が FLAT_STREAK_TO_ENGAGE 以上 → 'flat-trend'、それ以外 → null。
+// 引数 `input: { ... }` は名前付き引数風に使うためのインラインのオブジェクト型（Java なら引数用クラスを作るところ）。
+// sideLedger は unknown 型で受け取り、typeof 検査とアサーションで安全に読み出している（ファイル由来の未検証データのため）。
 export function resolveCriticalPosture(input: {
   recordedFloor?: string;
   sideLedger: unknown;
 }): CriticalPostureCause | null {
   if (input.recordedFloor === 'suggestion') return null;
   if (input.recordedFloor === 'critical') return 'explicit';
+  // 【補足】ここから先は補助ファイル（前回の台帳）に基づく予測。外部ファイル由来なので形式を一つずつ検査する。
   const prev = input.sideLedger;
   if (typeof prev !== 'object' || prev === null) return null;
   const rec = prev as {
@@ -166,6 +181,8 @@ export function resolveCriticalPosture(input: {
   ) {
     return null;
   }
+  // 【補足】round は正の整数のときだけ採用し、それ以外は 0（＝不明）として扱う。
+  // 判定は「今回のラウンド = 前回の round + 1」で行うため、下の比較は `round + 1` になっている。
   const round =
     typeof rec.round === 'number' &&
     Number.isInteger(rec.round) &&
@@ -181,6 +198,7 @@ export function resolveCriticalPosture(input: {
   // 作成側と同じく、実際に成立しうる最大値に制限する。
   // 連続回数を増やす条件を評価するのは第 3 ラウンド以降なので、第 N ラウンドで正規の値は N − 2 を超えない。
   // それ以上を受け入れると、計測していないラウンドで方針を切り替えてしまう。
+  // 【補足】streakOf（ledger.ts）は非負整数なら上限付きで返し、それ以外は undefined。`?? 0` で 0 にそろえる。
   const flat = Math.min(streakOf(rec.flatRounds) ?? 0, Math.max(round - 2, 0));
   return flat >= FLAT_STREAK_TO_ENGAGE ? 'flat-trend' : null;
 }

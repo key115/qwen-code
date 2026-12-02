@@ -4,6 +4,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: `qwen review` が参照する settings.json の `review.*` 設定を、
+// 運用者（レビューを実行する人）が管理するスコープだけから読み、型を再検査して返す。
+// 呼び出し元: fetch-pr.ts / plan-diff.ts / capture-local.ts（計画取得時）、submit.ts（投稿時）、
+// lib/sandboxed-exec.ts（サンドボックス方針）。設定の実体は packages/cli/src/config/settings.ts の loadSettings()。
+// セキュリティ上の要点は「レビュー対象リポジトリ自身の .qwen/settings.json を読まない」こと。
+
 import { loadSettings } from '../../../config/settings.js';
 import { writeStderrLineSafe } from '../../../utils/stdioHelpers.js';
 
@@ -18,6 +24,8 @@ const SAFE_DEFAULTS: OperatorReviewSettings = {
   sandbox: undefined,
 };
 
+// 【補足】`effort?: string` の `?` は省略可能プロパティ（値は string | undefined）。
+// ここでは生の値を返すだけで、'low' | 'medium' などへの正規化は呼び出し側が行う。
 export interface OperatorReviewSettings {
   attribution: boolean;
   comment: boolean;
@@ -112,6 +120,8 @@ export function operatorReviewSettings(): OperatorReviewSettings {
   // 大半はモデル名の表示あり、自動投稿なし、回数上限なしといった保守的な値で、作業は多めになり公開先には書き込まない。
   // 例外は `effort`。
   // 運用者の `high` が失われると組み込み規則に戻り、ローカルの対象では medium になって作業量が減り得るため、黙って続けず標準エラーに知らせる。
+  // 【補足】`let review;` は型注釈なしの宣言。TypeScript は代入から型を推論する（制御フロー解析）。
+  // skipWorkspaceSettings: true がワークスペース（リポジトリ）スコープを除外する要のオプション。
   let review;
   try {
     review = loadSettings(undefined, { skipWorkspaceSettings: true }).merged
@@ -130,6 +140,7 @@ export function operatorReviewSettings(): OperatorReviewSettings {
       }); this review uses the defaults — attribution on, no auto-posting, no ` +
         `effort or round-cap override. Fix the settings file to restore them.`,
     );
+    // 【補足】スプレッドでコピーを返し、呼び出し側が書き換えても共有の SAFE_DEFAULTS が汚れないようにする。
     return { ...SAFE_DEFAULTS };
   }
   // Settings loading performs no per-value type validation — the inferred
@@ -140,6 +151,8 @@ export function operatorReviewSettings(): OperatorReviewSettings {
   // 設定の読み込みではフィールドごとの型を検証しない。
   // 手編集したファイルでは推論上の `boolean` と実際の値が違う場合があり、引用符付きの `"false"` は典型例なので、各値をここで再検査する。
   // `attribution` が真偽値でなければスキーマの既定値（有効）を使い、`comment` が真偽値でなければ自動投稿を有効にしない。
+  // 【補足】`review?.x` はオプショナルチェーン。review が null/undefined なら例外にせず undefined を返す
+  // （Java の Optional.map に近い）。下の各フィールドは typeof で実際の型を確かめてから採用する。
   const rounds = review?.reverseAuditRounds;
   const approach = review?.approachRounds;
   return {

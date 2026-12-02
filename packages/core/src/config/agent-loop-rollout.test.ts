@@ -4,6 +4,14 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: ./agent-loop-rollout.ts（エージェントループの段階導入（rollout）スイッチ）の単体テスト。
+// 各「入口（surface）」— headless / acp / ink / opentui / agent-core など — ごとに、従来ループ（legacy）・
+// 共有エージェントループ（shared）・イベントバスカーネル（kernel）のどれを使うかを、
+// 環境変数（QWEN_CODE_ENABLE_UNIFIED_AGENT_LOOP / QWEN_CODE_ENABLE_EVENT_BUS_AGENT_LOOP）→ 明示設定 → 入口別の既定値
+// の優先順位で決める。本体は packages/core/src/config/config.ts のゲッターや
+// packages/cli/src/nonInteractiveCli.ts などの各ループ入口から使われる。
+// テスト対象: 環境変数の構文解析、優先順位、不正トークン警告の重複排除、選択された経路のデバッグログ出力。
+
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   AGENT_LOOP_SURFACES,
@@ -14,6 +22,8 @@ import {
   type AgentLoopSurface,
 } from './agent-loop-rollout.js';
 
+// 【補足】デバッグロガーをモックし、warn（不正トークンの警告）と debug（経路のログ）の呼び出しを観測できるようにする。
+// vi.mock はファイル先頭へ巻き上げられるので、ファクトリから参照するモック関数は vi.hoisted で先に作る。
 const { warnMock, debugMock } = vi.hoisted(() => ({
   warnMock: vi.fn(),
   debugMock: vi.fn(),
@@ -27,10 +37,15 @@ vi.mock('../utils/debugLogger.js', () => ({
   }),
 }));
 
+// 【補足】V = 共有ループ用スイッチ、VE = イベントバスカーネル用スイッチの環境変数名。
+// 判定関数は警告メッセージにどちらの変数かを書くため、変数名を引数で受け取る。
 const V = 'QWEN_CODE_ENABLE_UNIFIED_AGENT_LOOP';
 const VE = 'QWEN_CODE_ENABLE_EVENT_BUS_AGENT_LOOP';
 
+// 【補足】環境変数の値の解析。戻り値は true（強制オン）/ false（強制オフ）/ undefined（この入口については指定なし →
+// 設定や既定値に委ねる）の 3 値。値の書式は「1 / 0 単独（全入口）」か「<surface>[=0|=1] のカンマ区切り」。
 describe('resolveAgentLoopEnvOverride', () => {
+  // 【補足】未設定・空・空白のみは「指定なし」。
   it('returns undefined when the variable is unset or blank', () => {
     for (const value of [undefined, '', '   ']) {
       expect(resolveAgentLoopEnvOverride(value, 'headless', V)).toBeUndefined();
@@ -68,6 +83,8 @@ describe('resolveAgentLoopEnvOverride', () => {
     expect(resolveAgentLoopEnvOverride(value, 'ink', V)).toBeUndefined();
   });
 
+  // 【補足】未知の入口名や不正な値（=2, =yes）は無視する。新しい CLI 向けに書いた一覧が古い CLI を壊さないための前方互換性。
+  // 同じ入口が複数回現れたら最初の正しいトークンを採用する。
   it('ignores unknown surface names', () => {
     expect(resolveAgentLoopEnvOverride('bogus,headless', 'headless', V)).toBe(
       true,
@@ -115,6 +132,7 @@ describe('resolveAgentLoopEnvOverride', () => {
     ).toBeUndefined();
   });
 
+  // 【補足】ハイフンを含む入口名 agent-core も、名前だけ・=0 付きのどちらでも正しく解析されること。
   it('handles the hyphenated agent-core surface', () => {
     expect(resolveAgentLoopEnvOverride('agent-core', 'agent-core', V)).toBe(
       true,
@@ -128,6 +146,8 @@ describe('resolveAgentLoopEnvOverride', () => {
   });
 });
 
+// 【補足】1 つの入口・1 つのスイッチの最終値を決める優先順位の検証:
+// 環境変数（その入口を指定している場合）> 明示設定（setting）> 入口別の既定値（surfaceDefault）。
 describe('resolveAgentLoopSwitch', () => {
   const surface: AgentLoopSurface = 'headless';
 
@@ -143,6 +163,7 @@ describe('resolveAgentLoopSwitch', () => {
     ).toBe(false);
   });
 
+  // 【補足】env: 'acp' のように別の入口だけを指定した環境変数は、headless には影響せず設定値が使われる。
   it('uses the explicit setting when the env does not address the surface', () => {
     expect(
       resolveAgentLoopSwitch({
@@ -242,6 +263,9 @@ describe('resolveAgentLoopSwitch', () => {
   });
 });
 
+// 【補足】判定はモデルのラウンドやツールのバッチごとに何度も呼ばれるため、同じ誤記の警告がログに
+// 大量に出ないよう「(変数名, トークン) ごとに 1 回だけ」警告する仕組みの検証。
+// 警告済みの記録はモジュール内の状態なので、beforeEach で resetAgentLoopEnvWarnings() を呼んでテスト間を独立させる。
 describe('resolveAgentLoopEnvOverride warning dedup', () => {
   beforeEach(() => {
     resetAgentLoopEnvWarnings();
@@ -295,6 +319,8 @@ describe('resolveAgentLoopEnvOverride warning dedup', () => {
   });
 });
 
+// 【補足】ループ入口で「どの入口がどの経路（legacy / shared / kernel）を選んだか」をデバッグログに 1 行出す関数の検証。
+// config は getAgentLoopPath を持つ最小オブジェクトで渡す（持たない場合は何も出力しない）。
 describe('logAgentLoopEntry', () => {
   beforeEach(() => debugMock.mockClear());
 

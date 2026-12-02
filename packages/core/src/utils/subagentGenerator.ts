@@ -172,8 +172,11 @@ export async function subagentGenerator(
           : null,
     });
   } catch (error) {
-    // 【補足】runSideQuery のスキーマ検証失敗メッセージ、または応答が JSON オブジェクトでなかった場合の
-    // 検証器のメッセージ（'Value of params must be an object'。schemaValidator.ts の SchemaValidator.validate() 由来）を統一エラーに変換する。
+    // 【補足】runSideQuery のスキーマ検証失敗（'Invalid side query response: ...'）と、検証器のメッセージ
+    // 'Value of params must be an object'（schemaValidator.ts の SchemaValidator.validate() 由来）を統一エラーに変換する。
+    // 現在の runSideQuery は検証器のメッセージに 'Invalid side query response: ' を前置して投げるため、
+    // 2 つ目の完全一致の条件は【推測】旧実装との互換のために残っているものと思われる。
+    // validate コールバックが返す 'Invalid response from LLM: ...' はそのまま再送出される。
     if (
       error instanceof Error &&
       (error.message.startsWith('Invalid side query response:') ||

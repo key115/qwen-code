@@ -18,7 +18,7 @@
  * 設定値を決定し、その値がどこから来たか（ソース）を追跡するための再利用可能な道具を提供する。
  *
  * 【補足】このファイルの役割: 「最初に値が見つかった層が勝つ」というレイヤー方式で設定値を決め、
- * 同時に出所（ConfigSource）を記録する。出所はデバッグや UI（/model の表示など）で
+ * 同時に出所（ConfigSource）を記録する。出所はデバッグや UI 表示で
  * 「この値は --model 由来」「OPENAI_MODEL 環境変数由来」と説明するのに使われる。
  * 主な呼び出し元: packages/core/src/models/modelConfigResolver.ts（モデル・API キー・baseUrl などの解決）、
  * packages/core/src/core/contentGenerator.ts、packages/core/src/models/types.ts（型の利用）。
@@ -31,7 +31,7 @@
  * 日本語
  * 設定値の既知のソース種別。ドメイン固有の必要に応じて拡張できる。
  * 【補足】文字列リテラルのユニオン型。'computed' は他の値から算出された値、'programmatic' は
- * SDK などコードから直接渡された値を表す【推測】。
+ * 実行時にコードから設定された値（例: packages/core/src/models/modelsConfig.ts の setModel() によるモデル切り替え）を表す。
  */
 export type ConfigSourceKind =
   | 'cli'

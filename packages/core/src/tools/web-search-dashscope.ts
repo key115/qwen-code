@@ -538,7 +538,8 @@ export class DashScopeWebSearchBackend implements WebSearchBackend {
         const error = streamError as { message?: string; status?: number };
         const status = error.status;
         // 【補足】OpenAI SDK の APIError は HTTP ステータスを持つ。ステータスがあるエラー（HTTP エラー
-        // 応答）はストリームが始まっていないので救出せずに即失敗とし、429 はレート制限に分類する。
+        // 応答）は救出を試みずに即失敗とし、429 はレート制限に分類する（通常はストリーム開始前の
+        // 応答エラーで、救出できる部分結果が無いためと思われる【推測】）。
         // ステータスが無い場合は通信エラー（接続断・中断など）として共通の後処理に回す。
         if (typeof status === 'number') {
           const message = `Web search backend returned HTTP ${status}: ${error.message || 'unknown error'}`;

@@ -27,6 +27,16 @@ import {
   validateRepositoryContext,
 } from './repository-context.js';
 
+// 【補足】このファイルの役割: レビュー対象リポジトリに置かれたマニフェスト `.qwen/review-context.json`
+// を読み、変更されたパスに一致する規則（rules）から「リポジトリ文脈（RepositoryContext）」を組み立てる
+// プロバイダー（manifestRepositoryContextProvider）。文脈には関連ファイル（relatedPaths を glob 展開した結果）、
+// 推奨テスト、必須エージェント役割などが含まれ、レビューエージェントへの指示（brief）に使われる。
+// - 呼び出し元: ../repo-context.ts がプロバイダー一覧に登録し、provide(input) を呼ぶ。
+// - マニフェストは PR 側（信頼できないリポジトリ）が書けるため、厳格な検証、glob 照合の計算量上限
+//   （MAX_GLOB_CANDIDATES / MAX_MATCH_WORK）、シンボリックリンクやワークツリー外への脱出の拒否を行い、
+//   異常時は例外で「失敗側に倒す（fail closed）」設計になっている。
+// - 転送形式（wire format）の最終検証は ./repository-context.ts の validateRepositoryContext() が行う。
+
 const MANIFEST_PATH = '.qwen/review-context.json';
 /**
  * Visited-entry ceiling for one `relatedPaths` expansion, counted across all
@@ -120,6 +130,8 @@ interface Manifest {
   rules: ManifestRule[];
 }
 
+// 【補足】オブジェクトのキー集合が expected（ソート済み）と完全に一致するかを調べる。
+// 未知のキーや欠けたキーを持つマニフェストを拒否するための厳密チェック。
 function hasExactKeys(
   value: Record<string, unknown>,
   expected: string[],
@@ -131,6 +143,8 @@ function hasExactKeys(
   );
 }
 
+// 【補足】戻り値型 `asserts value is string` は TypeScript の「アサーション関数」。例外を投げずに
+// 戻ったら、呼び出し後のコードで value が string 型に絞り込まれる（Java には無い、型推論への宣言）。
 function validateManifestString(
   value: unknown,
   field: string,
@@ -159,6 +173,9 @@ function validateManifestStringArray(
   }
 }
 
+// 【補足】glob パターンの安全性検査。絶対パス、Windows ドライブ指定、否定 `!`、バックスラッシュ、
+// 波括弧・角括弧・丸括弧（拡張 glob）、空要素、`.`/`..`、`**` 以外の形で `**` を含む要素を拒否する。
+// サポートするのは `*`・`?`・要素全体の `**` だけで、照合器（segmentMatches/globMatches）を単純に保つ。
 function validateGlob(pattern: string, field: string): void {
   const segments = pattern.split('/');
   if (
@@ -229,6 +246,9 @@ function optionalStringArray(
   return value;
 }
 
+// 【補足】マニフェスト JSON を解析・検証して Manifest 型に変換する。サイズ上限、JSON 構文、
+// トップレベルのキー（label/rules/version の完全一致）、version === 1、規則数の上限、各規則のキーと値を順に検査し、
+// どれかに違反すれば例外（呼び出し側でレビューの該当ステップを失敗させる）。
 function parseManifest(content: string): Manifest {
   if (content.length > MAX_IDENTITY_BYTES) {
     throw new Error('repository context manifest exceeds the size limit');
@@ -343,6 +363,16 @@ function parseManifest(content: string): Manifest {
 // replaced went exponential on a segment with several `*` — a legal manifest
 // pattern plus a legal long filename hangs one `test()` call effectively
 // forever, and in an untrusted repository both halves are attacker-committed.
+// 1 つのパス要素に対する多項式時間のワイルドカード照合。
+// 以前のバックトラッキング正規表現は `*` を複数含む要素で指数時間になり、正当なマニフェストのパターンと
+// 正当な長いファイル名の組み合わせだけで 1 回の `test()` が事実上永久に止まった。
+// 信頼できないリポジトリでは、パターンとファイル名の両方を攻撃者がコミットできる。
+// 【補足】アルゴリズム（貪欲法 + 直近の `*` への巻き戻し）:
+// - `?` か同じ文字なら両方進める。
+// - `*` に出会ったら位置を記録し（starIndex/markIndex）、まず 0 文字に一致したとしてパターンだけ進める。
+// - 不一致なら、直前の `*` が 1 文字多く飲み込んだことにして再試行する（markIndex++）。
+// - 値を読み切った後、パターンの残りが `*` だけなら一致。
+// 巻き戻し先は最後の `*` だけなので、最悪でも O(パターン長 × 値の長さ)。
 function segmentMatches(pattern: string, value: string): boolean {
   let patternIndex = 0;
   let valueIndex = 0;
@@ -369,6 +399,9 @@ function segmentMatches(pattern: string, value: string): boolean {
   return patternIndex === pattern.length;
 }
 
+// 【補足】`/` 区切りのパス全体に対する glob 照合。`**` は 0 個以上の要素に一致する。
+// (パターン位置, パス位置) をキーにメモ化した再帰（動的計画法）なので、`**` が複数あっても
+// 状態数は 要素数 × 要素数 に抑えられる。各要素の照合は segmentMatches に任せる。
 function globMatches(pattern: string, path: string): boolean {
   const patternSegments = pattern.split('/');
   const pathSegments = path.split('/');
@@ -401,6 +434,9 @@ function globMatches(pattern: string, path: string): boolean {
   return matches(0, 0);
 }
 
+// 【補足】path がワークツリー内に実在する通常ファイルかを判定する。realpathSync でシンボリックリンクを
+// 解決した後の実体がワークツリーの外（相対パスが `..` で始まる、または絶対パス）なら false。
+// リポジトリ内のリンクを使ってホスト上の任意ファイルを関連ファイルとして指させないための防御。
 function isContainedFile(worktree: string, path: string): boolean {
   try {
     const resolved = realpathSync(resolve(worktree, path));
@@ -417,6 +453,8 @@ function isContainedFile(worktree: string, path: string): boolean {
   }
 }
 
+// 【補足】パターン先頭の、ワイルドカード（`*`/`?`）を含まない要素だけを連結して返す。
+// 例: `packages/cli/src/**/*.ts` → `packages/cli/src`。走査を開始するディレクトリになる。
 function staticDirectoryPrefix(pattern: string): string {
   const prefix: string[] = [];
   for (const segment of pattern.split('/')) {
@@ -426,6 +464,8 @@ function staticDirectoryPrefix(pattern: string): string {
   return prefix.join('/');
 }
 
+// 【補足】各パターンの走査ルートを求め、他のルートの配下にあるルートを除いた最小集合を返す。
+// 例: [`packages/cli`, `packages/cli/src`] → [`packages/cli`]。同じサブツリーを 2 回走査しないため。
 function minimalScanRoots(patterns: readonly string[]): string[] {
   const roots = sortedUnique(patterns.map(staticDirectoryPrefix));
   return roots.filter(
@@ -437,6 +477,13 @@ function minimalScanRoots(patterns: readonly string[]): string[] {
   );
 }
 
+// 【補足】relatedPaths の glob をワークツリー上で展開し、一致するファイルパス（ソート済み）を返す。
+// 処理の流れ:
+// 1. minimalScanRoots() で決めた各ルートから visit() で再帰的に走査する。
+// 2. シンボリックリンクと SKIPPED_DIRECTORIES 配下には入らない。
+// 3. 変更済みパス（changedPaths）は除外する（関連ファイルは「変更されていないが見るべきファイル」のため）。
+// 4. 訪問数（MAX_GLOB_CANDIDATES）、照合作業量（MAX_MATCH_WORK）、結果数（MAX_ARRAY_ITEMS）の
+//    いずれかを超えたら例外を投げて失敗側に倒す。
 function expandRelatedPaths(
   worktree: string,
   patterns: readonly string[],
@@ -460,6 +507,8 @@ function expandRelatedPaths(
     return false;
   };
 
+  // 【補足】ルートがファイルを直接指す場合（固定パスのパターン）は、そのファイル 1 件を候補として扱う。
+  // ディレクトリなら中身を名前順にソートして走査し、結果を決定的（実行ごとに同じ順序）にする。
   const visit = (directory: string): void => {
     let entries;
     try {
@@ -501,6 +550,8 @@ function expandRelatedPaths(
       }
       entries.sort((left, right) => compareText(left.name, right.name));
     } catch (error) {
+      // 【補足】自分で投げた上限超過エラー（メッセージが 'repository context manifest' で始まる）は
+      // そのまま再送出する。それ以外は ファイルシステムのエラーとして下で扱う。
       if (
         error instanceof Error &&
         error.message.startsWith('repository context manifest')
@@ -588,6 +639,13 @@ function cappedSortedUnique(values: string[], subject: string): string[] {
   return merged;
 }
 
+// 【補足】RepositoryContextProvider の実装（./repository-context.ts で定義されたインターフェースを
+// オブジェクトリテラルで満たしている。Java の匿名クラスに近い）。provide() の流れ:
+// 1. input.readIdentityFile() でマニフェストを読む。無ければ null（このプロバイダーは文脈を出さない）。
+// 2. parseManifest() で検証する。
+// 3. 変更パスのどれかが rule.paths に一致する規則だけを選ぶ。一致する規則が無ければ null。
+// 4. 選んだ規則の各項目を統合・重複除去・ソートし、relatedPaths は glob 展開する。
+// 5. validateRepositoryContext() で転送形式としての最終検証をして返す。
 export const manifestRepositoryContextProvider: RepositoryContextProvider = {
   provide(input) {
     const content = input.readIdentityFile(MANIFEST_PATH);

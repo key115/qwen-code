@@ -4,6 +4,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: `/review` の計画（plan）に「どの差分テキストを、どの区画（chunk）に分けたか」
+// の識別情報（SelectionIdentity: 2 つの SHA-256 ダイジェスト）を記録・照合する。
+// - 書き込み: lib/report.ts の buildPlanReport() が buildSelectionIdentity() で plan の `selection` に記録する。
+// - 照合: lib/coverage.ts（check-coverage の確認範囲検査）が selectionDrift() で、現在の差分ファイルと比較する。
+// 不一致は例外ではなく説明文字列として返し、呼び出し側がレポートに開示する（後述の設計意図を参照）。
+
 // The identity of a review's selected scope — the denominator, bound to the
 // bytes it was computed from.
 //
@@ -60,6 +66,8 @@ import type { DiffChunk } from './diff-plan.js';
  * planner's type, and the digest reads nothing else.
  */
 // 選択した区画を表す三つのフィールド。
+// 【補足】`Pick<T, K>` は型 T からプロパティ K だけを抜き出した新しい型を作るユーティリティ型
+// （Java には直接の対応がなく、DTO を手で別定義するのに近い）。
 // 確認範囲を読む側が扱うのは計画作成側の型ではなく解析済みの JSON で、ダイジェストにも他の値は不要なので、意図的に `DiffChunk` より狭く定義する。
 export type SelectionChunk = Pick<DiffChunk, 'id' | 'startLine' | 'endLine'>;
 
@@ -68,6 +76,8 @@ export type SelectionChunk = Pick<DiffChunk, 'id' | 'startLine' | 'endLine'>;
 export const SELECTION_SCHEMA_VERSION = 'qwen.review-selection/v1';
 
 export interface SelectionIdentity {
+  // 【補足】`typeof 定数` は値ではなく型の位置で使うと、その定数のリテラル型（ここでは文字列
+  // 'qwen.review-selection/v1' そのもの）になる。他のバージョン文字列は型エラーになる。
   schemaVersion: typeof SELECTION_SCHEMA_VERSION;
   /** sha256 of the diff text the chunk line-ranges index into. */
   // 区画の行範囲が指す差分テキストの SHA-256。
@@ -93,6 +103,8 @@ export interface SelectionIdentity {
 /** What `sha256` below writes: 64 lower-case hex digits, and nothing else. */
 // 以下の `sha256` が出力する形式。
 // 小文字の16進数64桁のみ。
+// 【補足】戻り値型 `v is string` は型ガード（type guard）。true を返した後の分岐では、
+// コンパイラが v を string 型として扱う（Java の instanceof パターンマッチに近い）。
 const isSha256 = (v: unknown): v is string =>
   typeof v === 'string' && /^[0-9a-f]{64}$/.test(v);
 
@@ -136,6 +148,8 @@ export function selectionDigest(chunks: readonly SelectionChunk[]): string {
   return sha256(canonical);
 }
 
+// 【補足】差分テキストと区画一覧から SelectionIdentity を作る。
+// 呼び出し元: lib/report.ts の buildPlanReport()（plan JSON の `selection` フィールドになる）。
 export function buildSelectionIdentity(
   diffText: string,
   chunks: readonly SelectionChunk[],
@@ -190,6 +204,10 @@ export function selectionDrift(
   actualDiffText: string,
   actualChunks: readonly SelectionChunk[],
 ): SelectionDrift {
+  // 【補足】判定の順序: 1) 識別情報なし→問題なし 2) オブジェクトでない 3) スキーマ不明
+  // 4) ダイジェストの形式不正 5) 区画境界が数値でない 6) 差分テキストの変化 7) 区画境界の変化。
+  // 「読めない」系（2〜5）を先に判定し、差分変化（6）と誤報告しないようにしている。
+  // 呼び出し元: lib/coverage.ts（差分ファイルを読み直した後に呼ぶ）。
   if (identity === undefined || identity === null) return null;
   if (typeof identity !== 'object' || Array.isArray(identity)) {
     return (
@@ -197,6 +215,8 @@ export function selectionDrift(
       'build cannot read it — re-plan'
     );
   }
+  // 【補足】`as` は型アサーション（実行時の検査なしでコンパイラに型を伝えるだけ。Java のキャストと違い
+  // ClassCastException は起きない）。`Partial<T>` は全プロパティを省略可能にした型で、以下で各値を検査する。
   const id = identity as Partial<SelectionIdentity>;
   if (id.schemaVersion !== SELECTION_SCHEMA_VERSION) {
     // The value found is not echoed: it is plan JSON — a file anything can

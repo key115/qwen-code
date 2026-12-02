@@ -4,8 +4,20 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: `/review` の build-test（Agent 7 のビルド・テスト実行）が使う
+// 「ツールチェーンアダプター」の共通インターフェースと、その選択ロジックを定義する。
+// アダプターは「このリポジトリに適用できるか（applies）」と「ビルド・テストを実行してレポートを返す（run）」
+// の 2 メソッドを持つ。現在の実装は lib/npm-toolchain.ts の npmToolchainAdapter のみで、
+// packages/cli/src/commands/review/build-test.ts の toolchainAdapters 配列に登録され、
+// selectToolchainAdapter() で 1 つに絞られる。
+// 【補足】`import type` は型情報だけを取り込み、コンパイル後の JS には import が残らない（Java の import と違い、
+// 実行時の依存を作らない）。循環参照の回避にも役立つ。
+
 import type { BuildTestReport, CommandResult } from '../build-test.js';
 import type { CommandKind } from './sandboxed-exec.js';
+
+// 【補足】ToolchainRunArgs: アダプターの run() に渡す引数一式。root はレビュー対象のワークツリー、
+// changedFiles は diff で変更されたファイル、timeout は 1 コマンドあたりの期限（秒。npm-toolchain.ts で * 1000 してミリ秒に換算される）。
 
 export interface ToolchainRunArgs {
   root: string;
@@ -29,6 +41,7 @@ export interface ToolchainRunArgs {
   // アダプターが依存関係を取得する工程を実行できるかを決める。
   // 現在は npm ci、または pnpm のロックファイルがあれば pnpm を使う。
   install: boolean;
+  // 【補足】buildOnly: true ならテストを実行せずビルドまでで止める（説明コメントなし）。
   buildOnly?: boolean;
   /**
    * Whole-call wall-clock budget in seconds, measured from the top of the
@@ -76,7 +89,14 @@ export interface ToolchainRunArgs {
     timeoutMs: number,
     kind?: CommandKind,
   ) => CommandResult;
+  // 【補足】exec は同期関数（Promise を返さない）。build-test 側でサンドボックス付き実行
+  // （lib/sandboxed-exec.ts）や microVM ブリッジ（lib/guest-exec-bridge.ts）を差し込めるよう、
+  // コマンド実行を関数として注入する（依存性注入。テストではスタブに差し替えられる）。
 }
+
+// 【補足】ReviewToolchainAdapter: ツールチェーンごとのプラグイン的な実装が満たすインターフェース
+// （Java の interface に相当。TypeScript は構造的型付けなので implements 宣言なしで
+// オブジェクトリテラルが満たしてもよい。npm-toolchain.ts の npmToolchainAdapter がその例）。
 
 export interface ReviewToolchainAdapter {
   applies(root: string): boolean;
@@ -100,6 +120,9 @@ export function selectToolchainAdapter(
   root: string,
   adapters: readonly ReviewToolchainAdapter[],
 ): ToolchainSelection {
+  // 【補足】適用できるアダプターがちょうど 1 つの場合だけ採用する。0 個や複数（曖昧）の場合は
+  // adapter を null にし、どれを使うか推測しない（誤ったツールチェーンで実行しないための安全側の設計）。
+  // 呼び出し元: packages/cli/src/commands/review/build-test.ts。
   const applicable = adapters.filter((adapter) => adapter.applies(root));
   return {
     adapter: applicable.length === 1 ? applicable[0] : null,

@@ -351,7 +351,8 @@ function parseSimple(yamlString: string): Record<string, unknown> {
  * `lineWidth: 0` は自動折り返しを無効にし、複数行文字列をそのまま保持する。これはテストスイートが
  * 前提とする安定した出力方針に合わせたもの。
  * 【補足】packages/core/src/subagents/subagent-manager.ts（サブエージェント定義の保存）と
- * packages/core/src/extension/claude-converter.ts（Claude Code 拡張の変換）から呼ばれる。
+ * packages/core/src/extension/claude-converter.ts（Claude Code 拡張の変換）、
+ * packages/core/src/utils/toml-to-markdown-converter.ts（TOML コマンドの Markdown 化）から呼ばれる。
  */
 export function stringify(
   obj: Record<string, unknown>,

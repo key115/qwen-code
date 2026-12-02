@@ -18,7 +18,19 @@ import { formatDuration } from '../messages/StatsMessage';
 import { isLegacySpeed, tokensPerSecond } from './tokenUsageTotals';
 import styles from './TokenUsageTrend.module.css';
 
+// 【補足】このファイルの役割: トークン使用量パネル（./TokenUsagePanel.tsx）内のグラフ部品。
+// - TokenUsageTrend: モデルごとの「出力速度（tok/s）」または「最初のトークンまでの時間（TTFT）」の推移を
+//   SVG の折れ線（移動中央値）と点で描き、下部の帯に失敗リクエストを × で示す。ポインタ位置に最も近い点の
+//   ツールチップを表示する。
+// - SpeedSpread: モデルカード内の出力速度の分布（全サンプルの点 + p10〜p90 の範囲 + 中央値）。
+// グラフライブラリは使わず、座標計算を自前で行って SVG を直接描画している。
+
+// 【補足】./tokenUsageTotals.ts の関数をこのモジュールからも再エクスポートする。現時点でこのモジュール経由で
+// import している箇所は見当たらない（以前の公開 API との互換維持のためと【推測】）。
 export { isLegacySpeed, tokensPerSecond };
+
+// 【補足】デーモンの統計型から、配列要素の型を取り出す型エイリアス。
+// `NonNullable<X>[number]` は「undefined を除いた配列型 X の要素型」を意味する。
 
 type TimingSample = NonNullable<
   DaemonSessionStatsModelMetrics['timingSamples']
@@ -30,28 +42,34 @@ type FailureSample = NonNullable<
 export interface TrendSeries {
   key: string;
   label: string;
-  /** Color slot shared with the model card. */
+  /** Color slot shared with the model card. （モデルカードと共通の色枠） */
   color: string;
   samples: TimingSample[];
-  /** Samples from a daemon without full-request speed; see `isLegacySpeed`. */
+  /** Samples from a daemon without full-request speed; see `isLegacySpeed`. （リクエスト全体の速度を持たない旧デーモンからのサンプルか。`isLegacySpeed` を参照） */
   legacySpeed?: boolean;
   failures: FailureSample[];
 }
 
 export type TrendMetric = 'speed' | 'ttft';
 
+// 【補足】描画定数: グラフ高さ（px）、失敗表示帯の高さ、上下左右の余白、ポインタの当たり判定半径、
+// 折れ線を平滑化する移動中央値の窓幅（前後 2 点 + 自身 = 5 点）。
 const CHART_HEIGHT = 168;
 const FAILURE_STRIP = 18;
 const PAD = { left: 48, right: 8, top: 16, bottom: 22 } as const;
 const HIT_RADIUS = 28;
 const MEDIAN_WINDOW = 5;
 
-/** Shortest generation window that measures a legacy output rate. */
+/** Shortest generation window that measures a legacy output rate. （旧形式の出力速度を測れる最短の生成時間。これ未満は速度を算出しない） */
 const LEGACY_MIN_RATE_WINDOW_MS = 100;
 
 /**
  * The time a sample's speed divides by: from sending the request to its last
  * visible output, or the generation window alone from an older daemon.
+ *
+ * 日本語
+ * サンプルの速度を求めるときに割る時間。リクエスト送信から最後の可視出力までの時間、
+ * 旧デーモンからのサンプルなら生成時間（generation window）のみ。
  */
 function sampleDurationMs(sample: TimingSample, legacy: boolean): number {
   return legacy ? sample.generationMs : sample.ttftMs + sample.generationMs;
@@ -61,6 +79,10 @@ function sampleDurationMs(sample: TimingSample, legacy: boolean): number {
  * Output tokens per second over the time from sending the request to its last
  * visible output, TTFT included. From an older daemon, over the generation
  * window when it is long enough to measure a rate.
+ *
+ * 日本語
+ * リクエスト送信から最後の可視出力までの時間（TTFT を含む）あたりの出力トークン数（毎秒）。
+ * 旧デーモンからのサンプルでは、速度を測れるだけ十分長い場合に限り生成時間あたりで求める。
  */
 export function sampleSpeed(
   sample: TimingSample,
@@ -72,6 +94,7 @@ export function sampleSpeed(
   return tokensPerSecond(sample.outputTokens, sampleDurationMs(sample, legacy));
 }
 
+// 【補足】選択中の指標の値を返す。'speed' は tok/s（算出不可なら undefined）、'ttft' は秒。
 function metricValue(
   sample: TimingSample,
   metric: TrendMetric,
@@ -82,7 +105,8 @@ function metricValue(
     : sample.ttftMs / 1000;
 }
 
-/** Linear-interpolated quantile of an unsorted list; undefined when empty. */
+/** Linear-interpolated quantile of an unsorted list; undefined when empty. （未ソートの配列の分位数を線形補間で求める。空なら undefined） */
+// 【補足】例: [1, 2, 3, 4] の中央値（q=0.5）は index=1.5 なので 2 と 3 の間を補間して 2.5。
 export function quantile(values: number[], q: number): number | undefined {
   if (values.length === 0) return undefined;
   const sorted = [...values].sort((a, b) => a - b);
@@ -92,7 +116,9 @@ export function quantile(values: number[], q: number): number | undefined {
   return sorted[low]! + (sorted[high]! - sorted[low]!) * (index - low);
 }
 
-/** Smallest 1/2/5 × 10^n step whose 4 ticks cover `max`. */
+/** Smallest 1/2/5 × 10^n step whose 4 ticks cover `max`. （4 目盛りで `max` を覆える最小の 1/2/5 × 10^n の刻み幅） */
+// 【補足】戻り値は刻み幅 × 4（Y 軸の上限）。例: max=37 → raw=9.25, power=1 → 刻み 10 → 上限 40。
+// 【注意: 実装との差異】コメントは 1/2/5 だが、実装の候補は [1, 2, 2.5, 5, 10] で 2.5 も含む。
 function niceMax(max: number): number {
   if (!(max > 0)) return 1;
   const raw = max / 4;
@@ -101,6 +127,7 @@ function niceMax(max: number): number {
   return step * 4;
 }
 
+// 【補足】横軸の時刻ラベル（24 時間表記の時:分）。formatAxisValue は縦軸ラベル（速度は整数、TTFT は秒）。
 function formatClock(at: number): string {
   return new Date(at).toLocaleTimeString([], {
     hour: '2-digit',
@@ -114,6 +141,7 @@ function formatAxisValue(value: number, metric: TrendMetric): string {
   return `${Number.isInteger(value) ? value : value.toFixed(1)}s`;
 }
 
+// 【補足】描画済みの 1 点。sample（通常の計測点）か failure（失敗）のどちらかを持つ。x, y は SVG 座標。
 interface PlotPoint {
   series: TrendSeries;
   x: number;
@@ -122,6 +150,8 @@ interface PlotPoint {
   failure?: FailureSample;
 }
 
+// 【補足】要素の幅を測るカスタムフック。ResizeObserver（要素サイズ変化の監視 API）で幅の変化に追従し、
+// SVG をコンテナ幅に合わせる。`as const` でタプル型 [ref, width] として返す。
 function useWidth(fallback: number) {
   const ref = useRef<HTMLDivElement>(null);
   const [width, setWidth] = useState(fallback);
@@ -140,6 +170,8 @@ function useWidth(fallback: number) {
   return [ref, width] as const;
 }
 
+// 【補足】推移グラフ本体。状態: metric（表示指標）、hidden（凡例で非表示にした系列のキー集合）、
+// active（ツールチップ表示中の点）。
 export function TokenUsageTrend({ series }: { series: TrendSeries[] }) {
   const { t } = useI18n();
   const [metric, setMetric] = useState<TrendMetric>('speed');
@@ -152,6 +184,9 @@ export function TokenUsageTrend({ series }: { series: TrendSeries[] }) {
   const height = CHART_HEIGHT + (hasFailures ? FAILURE_STRIP : 0);
   const plotBottom = CHART_HEIGHT - PAD.bottom;
 
+  // 【補足】座標変換の計算。横軸は全系列（非表示含む）のサンプル・失敗の時刻範囲。時刻が 1 点だけなら
+  // 前後 30 秒ずつ広げる。縦軸は表示中の系列の値の最大を niceMax で切りの良い値に丸める。
+  // x(), y() は値 → SVG 座標の変換関数（SVG の y は下向きなので 1 - value/yMax で反転）。
   const geometry = useMemo(() => {
     const times = series.flatMap((s) => [
       ...s.samples.map((p) => p.at),
@@ -176,6 +211,9 @@ export function TokenUsageTrend({ series }: { series: TrendSeries[] }) {
     return { tMin, tMax, yMax, x, y };
   }, [series, visible, metric, width, plotBottom]);
 
+  // 【補足】描画データの生成。系列ごとに値のあるサンプルを時刻順に並べ、各点の前後 2 点を含む
+  // 移動中央値で折れ線の SVG パス（"M x,y L x,y ..."）を作る（外れ値で線が暴れないようにするため）。
+  // 点そのものは実測値の位置に置き、失敗はグラフ下の帯の高さに置く。
   const plotted = useMemo(() => {
     const points: PlotPoint[] = [];
     const lines: Array<{ series: TrendSeries; d: string }> = [];
@@ -220,6 +258,8 @@ export function TokenUsageTrend({ series }: { series: TrendSeries[] }) {
     return { points, lines };
   }, [visible, metric, geometry]);
 
+  // 【補足】ポインタ位置から最も近い点（当たり判定半径内）を探してアクティブにする。
+  // 縦方向の距離は 0.6 倍に縮めて評価し、横方向（時刻）の近さを優先する。
   const onPointerMove = useCallback(
     (event: ReactPointerEvent<SVGSVGElement>) => {
       const rect = event.currentTarget.getBoundingClientRect();
@@ -239,6 +279,7 @@ export function TokenUsageTrend({ series }: { series: TrendSeries[] }) {
     [plotted.points],
   );
 
+  // 【補足】指標や表示系列が変わったら、古い座標の点を指すツールチップを消す。
   useEffect(() => setActive(null), [metric, hidden]);
 
   const toggleSeries = (key: string) =>
@@ -247,9 +288,12 @@ export function TokenUsageTrend({ series }: { series: TrendSeries[] }) {
       if (next.has(key)) next.delete(key);
       else next.add(key);
       // Hiding every series would leave an empty chart; show all instead.
+      // 日本語: すべての系列を隠すとグラフが空になるので、その場合は代わりに全系列を表示する。
       return next.size === series.length ? new Set() : next;
     });
 
+  // 【補足】縦軸 5 目盛り、横軸 3 目盛り（開始・中央・終了）。summary は SVG の aria-label 用に、
+  // 各モデルの中央値を文章化したもの（スクリーンリーダー向け）。
   const ticks = [0, 1, 2, 3, 4].map((i) => (geometry.yMax * i) / 4);
   const timeTicks = [0, 1, 2].map(
     (i) => geometry.tMin + ((geometry.tMax - geometry.tMin) * i) / 2,
@@ -306,6 +350,7 @@ export function TokenUsageTrend({ series }: { series: TrendSeries[] }) {
           onPointerLeave={(event) => {
             // A touch ends with pointerleave; keep the tapped point until the
             // next tap lands elsewhere.
+            // 日本語: タッチ操作は pointerleave で終わるので、次のタップが別の場所に来るまでタップした点を表示したままにする。
             if (event.pointerType !== 'touch') setActive(null);
           }}
         >
@@ -430,6 +475,8 @@ export function TokenUsageTrend({ series }: { series: TrendSeries[] }) {
   );
 }
 
+// 【補足】アクティブな点のツールチップ。描画後に自身のサイズを測り、点の上に中央寄せしつつ
+// グラフの左右端からはみ出さない位置に置く。失敗点なら失敗種別、計測点なら速度・TTFT・出力トークン数を表示する。
 function TrendTooltip({
   point,
   chartWidth,
@@ -498,7 +545,9 @@ function TrendTooltip({
   );
 }
 
-/** Per-model output-speed spread: every sample as a dot on a shared scale. */
+/** Per-model output-speed spread: every sample as a dot on a shared scale. （モデルごとの出力速度の分布。全サンプルを共通の目盛り上の点として描く） */
+// 【補足】サンプルが 2 件未満または目盛り上限が 0 なら表示しない。p10〜p90 の範囲を帯で、中央値（p50）を
+// 縦線で示す。scaleMax は TokenUsagePanel が全モデル共通で計算した最大速度。
 export function SpeedSpread({
   samples,
   legacy,

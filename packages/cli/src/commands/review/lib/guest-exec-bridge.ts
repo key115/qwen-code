@@ -4,6 +4,21 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: レビュー対象 PR のビルド/テストを、ホストから隔離されたローカル微小 VM（microVM:
+// firecracker / vfkit）の中で実行するための `guest-exec-v1` プロトコルのクライアント実装。
+// 設計書: docs/design/2026-11-24-review-tiered-sandbox.md（Phase 2-B「本地 microVM guest-exec-v1 実時ブリッジ」）。
+// - 呼び出し元: lib/sandboxed-exec.ts（executeViaGuestBridge / executeViaGuestBridgeSync / closeGuestSessionSync / reapVmWorker）、
+//   lib/sandbox-backends.ts（validateBridgeSocketEndpoint でブリッジの UDS を検査）。
+// - 通信路: Unix ドメインソケット（UDS）。各フレームは「1 バイトの ASCII 種別 + 4 バイトのビッグエンディアン長 + ペイロード」。
+// - フレーム種別:
+//     H = ハンドシェイク（クライアント→ゲスト、プロトコル名）  A = ハンドシェイク応答（ゲスト→クライアント）
+//     F = ファイルのメタ情報（パス・サイズ・SHA-256）  D = ファイル内容の断片  V = ファイルの SHA-256（検証）
+//     X = コマンド実行要求  C = セッション終了（後片付け）要求
+//     O = 標準出力の断片  E = 標準エラーの断片  Z = 終了フレーム（終了コード・出力の SHA-256）  R = 拒否
+// - 安全設計: ホストの作業ツリーを読み書き可能でマウントせず、通常ファイルの「内容だけ」を送る（D5）。
+//   応答は Z フレームの欠落・途中切れ・上限超過・SHA-256 不一致をすべて失敗（fail closed）として扱い、誤って成功（exit 0）と報告しない。
+// - 後片付け: closeGuestSessionSync でゲスト側のセッションを閉じ、reapVmWorker で VMM プロセスを実行ファイル名の照合付きで終了させる。
+
 import { createHash, randomBytes } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import {
@@ -24,6 +39,7 @@ import type { ReviewTeardownStatus } from './sandbox-trust.js';
 
 export const GUEST_EXEC_PROTOCOL = 'guest-exec-v1';
 /** Versioned cleanup handshake; command execution stays on `GUEST_EXEC_PROTOCOL`. */
+// 後片付け用のバージョン付きハンドシェイク。コマンド実行は引き続き GUEST_EXEC_PROTOCOL を使う。
 export const GUEST_EXEC_CLOSE_PROTOCOL = 'guest-exec-close-v2';
 export const FRAME_HEADER_BYTES = 5;
 export const DEFAULT_MAX_FRAME_BYTES = 256 * 1024;
@@ -32,6 +48,9 @@ export const DEFAULT_MAX_WORKSPACE_FILES = 4096;
 export const DEFAULT_MAX_WORKSPACE_FILE_BYTES = 4 * 1024 * 1024;
 export const DEFAULT_MAX_WORKSPACE_TOTAL_BYTES = 32 * 1024 * 1024;
 
+// 【補足】上の定数: フレームヘッダーは 5 バイト、1 フレームの上限 256 KiB、出力全体の上限 8 MiB、
+// 送るワークスペースはファイル数 4096・1 ファイル 4 MiB・合計 32 MiB まで。
+// 下の 2 つは UDS のパス長の上限（sockaddr_un.sun_path の大きさから終端 NUL を引いたもの）。Linux は 108、macOS は 104 バイトの配列。
 export const LINUX_MAX_UDS_BYTES = 107;
 export const DARWIN_MAX_UDS_BYTES = 103;
 
@@ -48,6 +67,7 @@ export type GuestExecFrameKind =
   | 'Z'
   | 'R';
 
+// 【補足】文字列リテラル型のユニオン。Java の enum に近いが、実体はただの文字列で、型検査はコンパイル時だけ。
 export type GuestWorkspaceMode = 'replace' | 'sync' | 'overlay' | 'reuse';
 
 const VALID_WORKSPACE_MODES: ReadonlySet<string> = new Set([
@@ -79,6 +99,8 @@ const DEFAULT_SKIP_DIRS: ReadonlySet<string> = new Set([
   'node_modules',
 ]);
 
+// 【補足】ゲスト側のセッション ID は英数字と `._-` の 1〜64 文字に限り、`.` と `..` は除外する
+// （ゲスト側でディレクトリ名に使われるため、パストラバーサルを防ぐ）。
 export function validateWorkspaceSessionId(id: string): boolean {
   return WORKSPACE_SESSION_ID_RE.test(id) && id !== '.' && id !== '..';
 }
@@ -120,12 +142,15 @@ export interface GuestExecRequest {
   timeoutMs: number;
   env: Record<string, string>;
   /** Optional host worktree directory packed by content (never RW-mounted). */
+  // 内容をパックして送るホスト側ワークツリーのディレクトリ（省略可）。読み書き可能でマウントすることはない。
   workspaceDir?: string;
   /**
    * Optional guest-side session identifier so `install` -> `build` -> `test`
    * (or mutation probe overlays) share the same guest-resident workspace
    * without ever mounting or writing back to the host worktree.
    */
+  // ゲスト側のセッション識別子（省略可）。`install` → `build` → `test`（あるいはミューテーション検査の上書き）が、
+  // ホストのワークツリーをマウントしたり書き戻したりせずに、ゲスト内に常駐する同じワークスペースを共有できるようにする。
   workspaceSessionId?: string;
   /**
    * How the guest updates `workspaceSessionId`:
@@ -134,6 +159,11 @@ export interface GuestExecRequest {
    * - `overlay`: write uploaded files on top of existing session dir without deleting existing files.
    * - `reuse`: upload no files; execute in the already-populated session dir.
    */
+  // ゲストが workspaceSessionId のディレクトリをどう更新するか:
+  // - `replace`（アップロード時の既定）: セッションディレクトリを作成または初期化し、アップロードしたファイルを置く。
+  // - `sync`: `node_modules` 以外のすべての項目を削除してからアップロードしたファイルを書く（ゲストの node_modules を保ちつつ削除も反映する）。
+  // - `overlay`: 既存ファイルを削除せず、既存のセッションディレクトリの上にアップロードしたファイルを書く。
+  // - `reuse`: ファイルはアップロードせず、すでに中身のあるセッションディレクトリで実行する。
   workspaceMode?: GuestWorkspaceMode;
   packOptions?: PackWorkspaceOptions;
   maxFrameBytes?: number;
@@ -170,6 +200,8 @@ export function sha256Hex(data: Buffer | string): string {
   return createHash('sha256').update(data).digest('hex');
 }
 
+// 【補足】UDS のパスが空・NUL を含む・OS の上限バイト数を超える場合を拒否する。
+// 長すぎるパスは connect 時に分かりにくいエラーになるため、事前に理由付きで弾く。
 export function validateUdsPathLength(
   socketPath: string,
   platform: NodeJS.Platform = process.platform,
@@ -196,6 +228,9 @@ export function validateUdsPathLength(
  * Verifies a bridge UDS endpoint without following symlinks so a repository or
  * compromised directory cannot redirect the client to an unrelated host socket.
  */
+// ブリッジの UDS エンドポイントを、シンボリックリンクをたどらずに検証する。
+// リポジトリや改ざんされたディレクトリが、クライアントを無関係なホスト側ソケットへ向け直せないようにするためである。
+// 【補足】検査順: パス長 → 絶対パスか → lstat（存在するか）→ シンボリックリンクでないか → ソケットか。
 export function validateBridgeSocketEndpoint(
   socketPath: string,
   platform: NodeJS.Platform = process.platform,
@@ -232,6 +267,9 @@ export function validateBridgeSocketEndpoint(
   return { ok: true };
 }
 
+// 【補足】フレームを 1 つバイト列に符号化する。例: encodeFrame('H', 'guest-exec-v1') →
+// [0x48 ('H'), 0x00, 0x00, 0x00, 0x0d (長さ 13), ...'guest-exec-v1' の UTF-8 バイト]。
+// ペイロードが maxFrameBytes を超えると例外を投げる（呼び出し側で捕捉して失敗結果に変える）。
 export function encodeFrame(
   kind: GuestExecFrameKind,
   payload: Buffer | string = Buffer.alloc(0),
@@ -251,6 +289,10 @@ export function encodeFrame(
   return Buffer.concat([header, body]);
 }
 
+// 【補足】受信したバイト列を少しずつ push() してフレームに分解するストリーム用デコーダー。
+// ソケットのデータは任意の位置で分割されて届くので、ヘッダー 5 バイト＋ペイロードがそろうまで buf に貯める。
+// 不正な種別バイト、1 フレームの上限超過、累計の上限超過はエラー文字列で返す（例外は投げない）。
+// コンストラクタ引数の `private readonly` は、引数宣言と同時にフィールドを定義する TypeScript のパラメータプロパティ構文。
 export class GuestExecFrameDecoder {
   private buf: Buffer = Buffer.alloc(0);
   private totalBytes = 0;
@@ -308,6 +350,7 @@ export class GuestExecFrameDecoder {
   }
 }
 
+// 【補足】ゲストへ送る相対パスの検証: 空・NUL・バックスラッシュ・先頭/末尾の `/`・空セグメント・`.`・`..` を拒否する。
 export function validateWorkspaceRelativePath(relPath: string): boolean {
   if (!relPath || relPath.includes('\0') || relPath.includes('\\')) {
     return false;
@@ -327,6 +370,14 @@ export function validateWorkspaceRelativePath(relPath: string): boolean {
  *   device nodes so a PR cannot point the packer outside the worktree.
  * - Enforces file count, per-file size, and aggregate byte budgets.
  */
+// 隔離されたゲストへアップロードするため、ワークスペースの通常ファイルを内容としてパックする。
+// セキュリティ上の不変条件（D5）:
+// - すべての項目に lstatSync を使い、シンボリックリンク、FIFO、ソケット、デバイスノードを拒否して、PR がパック処理をワークツリーの外へ向けられないようにする。
+// - ファイル数、1 ファイルあたりのサイズ、合計バイト数の上限を強制する。
+// 【補足】手順: (1) 上限値を検証 → (2) ルートが実ディレクトリかを lstat と realpath で確認 → (3) 再帰的に走査し、
+// 各ディレクトリが realpath でルート内に収まるか確認 → (4) 各ファイルを O_NOFOLLOW で開き、fstat で再確認してから読む
+// （lstat と open の間に差し替えられる TOCTOU 対策）→ (5) 読んだ後も上限を再確認。最初の違反で理由文字列を返す。
+// `.git` と `node_modules` は既定で読み飛ばす（ゲスト側で install するため）。
 export function packWorkspaceFiles(
   workspaceDir: string,
   opts: PackWorkspaceOptions = {},
@@ -453,6 +504,10 @@ export function packWorkspaceFiles(
   return { ok: true, files, totalBytes };
 }
 
+// 【補足】クライアントからゲストへ送るバイト列全体を組み立てる。
+// 構成: H（ハンドシェイク）→ [ファイルごとに F（メタ情報）→ D×n（最大 maxFrameBytes ずつの内容）→ V（SHA-256）] → X（実行要求 JSON）。
+// X の JSON には network（install のときだけ 'restricted'、それ以外は 'none'）や workspaceMode も入る。
+// runId は省略時 `rev-` + ランダムな 12 桁の 16 進数。
 export function buildOutgoingWireBuffer(
   request: GuestExecRequest,
 ): { ok: true; wire: Buffer; runId: string } | { ok: false; reason: string } {
@@ -555,6 +610,8 @@ interface GuestEndPayload {
   stderrSha256: string;
 }
 
+// 【補足】Z フレームの JSON を厳密に検証する。exitCode は null か 0〜255 の整数、signal は null か `SIG...`、
+// exitCode と signal の両方が非 null という起こり得ない組み合わせは拒否、SHA-256 は 64 桁の 16 進数。1 つでも外れれば null。
 function parseEndPayload(payload: Buffer): GuestEndPayload | null {
   try {
     const parsed = JSON.parse(payload.toString('utf8')) as Record<
@@ -617,6 +674,11 @@ function parseEndPayload(payload: Buffer): GuestEndPayload | null {
  * over the bridge socket. Rejects missing handshake ack, truncated streams (no
  * `Z` frame), trailing partial bytes, output overruns, and SHA-256 mismatches.
  */
+// ブリッジソケット経由でゲストから返されたフレームの並び全体を検証し、解釈する。
+// ハンドシェイク応答の欠落、途中で切れたストリーム（Z フレームなし）、末尾の不完全なバイト、出力の上限超過、SHA-256 の不一致を拒否する。
+// 【補足】期待する並び: A（プロトコル名が一致）→ O/E を任意個 → Z。途中に R があれば拒否、Z の後にフレームがあればエラー。
+// 最後に O/E を連結した実際の出力の SHA-256 を、Z に書かれた値と照合する（改ざんや欠落の検出）。
+// ok が true になるのは、タイムアウトせず、シグナルなしで、終了コード 0 の場合だけ。
 export function evaluateGuestResponseWire(
   wire: Buffer,
   opts: { maxFrameBytes?: number; maxOutputBytes?: number } = {},
@@ -796,6 +858,12 @@ export function evaluateGuestResponseWire(
 /**
  * Asynchronous guest-exec client over a per-round Unix domain socket.
  */
+// ラウンドごとの Unix ドメインソケット上で動く非同期の guest-exec クライアント。
+// 【補足】Node.js のイベント駆動 API（net.createConnection）を Promise で包んでいる。
+// - 'connect' で送信用バイト列を一括送信、'data' で受信を貯め、'end'（相手が送信を終えた）で evaluateGuestResponseWire により判定。
+// - 'error' / 'close'（EOF 前の切断）/ タイマーによる期限切れは失敗として finish する。
+// - finish は settled フラグで 1 回だけ resolve されるようにし、タイマー解除とソケット破棄も行う（二重解決やリソースリークの防止）。
+// Java でいえば CompletableFuture を手動で complete する形に近い。
 export async function executeViaGuestBridge(
   socketPath: string,
   request: GuestExecRequest,
@@ -920,6 +988,13 @@ export async function executeViaGuestBridge(
 // Minimal raw byte pump for synchronous CLI callers (`build-test`,
 // `test-efficacy`, `test-delta`). Contains zero protocol semantics — all frame
 // decoding, digest verification, and truncation checks run in the parent.
+// 同期的な CLI の呼び出し元（build-test、test-efficacy、test-delta）のための最小限の生バイト中継スクリプト。
+// プロトコルの意味は一切持たず、フレームの復号、ダイジェスト検証、途中切れの確認はすべて親プロセスで行う。
+// 【補足】このスクリプトは子プロセス（`node --input-type=module -e <script> <socketPath> <maxWire>`）として起動される。
+// 標準入力で受け取ったバイト列を UDS へ送り、UDS から受け取ったバイト列を標準出力へそのまま流す。
+// 受信が maxWire を超えたら終了コード 2、ソケットエラーは 3。stdout.write が false を返したら（バッファが満杯）
+// ソケットを pause し、'drain' で resume するバックプレッシャー制御をしている。
+// 文字列（テンプレートリテラル）なので、中にコメントを書くとスクリプトの内容が変わる点に注意。
 const RAW_UDS_PUMP_SCRIPT = `
 import { createConnection } from 'node:net';
 const [socketPath, maxWireRaw] = process.argv.slice(1);
@@ -960,6 +1035,10 @@ s.on('end', () => {
  * `spawnSync` timeout semantics apply cleanly without duplicating protocol
  * verification logic.
  */
+// build-test、test-efficacy、test-delta 向けの同期版 guest-exec アダプター。
+// 生の UDS バイト中継を上限付きの子プロセスで動かすので、プロトコル検証ロジックを重複させずに spawnSync のタイムアウトの意味をそのまま適用できる。
+// 【補足】Node.js にはソケットを同期的に読み書きする API がないため、子プロセス＋spawnSync で「同期呼び出し」を実現している。
+// タイムアウトは SIGKILL で子を殺し、ETIMEDOUT または（status null かつ SIGKILL）を timedOut として扱う。
 export function executeViaGuestBridgeSync(
   socketPath: string,
   request: GuestExecRequest,
@@ -1105,12 +1184,16 @@ interface ProcessIdentity {
   alive: boolean;
   state: string;
   /** Basenames of the executable itself (`comm`, `argv[0]`, and Linux `/proc/<pid>/exe`) — never `argv[1..]`. */
+  // 実行ファイル自体のベース名（comm、argv[0]、Linux の /proc/<pid>/exe）。argv[1..] は決して含めない。
   executableNames: string[];
 }
 
 function normalizeExeBasename(raw: string): string | null {
   // Linux `/proc/<pid>/exe` appends this suffix after a binary is unlinked or
   // replaced. It describes the inode's deleted name, not a different program.
+  // Linux の /proc/<pid>/exe は、バイナリが削除または置き換えられた後にこの接尾辞（" (deleted)"）を付ける。
+  // それは inode の削除された名前を表すもので、別のプログラムではない。
+  // 【補足】先頭の `-` も除去する（ログインシェルなどは argv[0] が `-bash` のようになるため）。小文字化して比較しやすくする。
   const trimmed = raw
     .trim()
     .replace(/\s+\(deleted\)$/, '')
@@ -1120,6 +1203,9 @@ function normalizeExeBasename(raw: string): string | null {
   return base || null;
 }
 
+// 【補足】ps コマンドで PID の状態と実行ファイル名を調べる。戻り値: null = ps 自体が使えない、
+// alive=false = 存在しない（またはゾンビ）、alive=true = 実行中（executableNames に候補名）。
+// psSpawn を引数で受け取るのはテストでモックに差し替えるため。
 function inspectProcessIdentity(
   pid: number,
   psSpawn: typeof spawnSync,
@@ -1140,6 +1226,7 @@ function inspectProcessIdentity(
   const state = match?.[1] ?? '';
   const commRaw = match?.[2] ?? '';
   // Zombie ('Z') and dead ('X') processes are no longer executing.
+  // ゾンビ（'Z'）と終了済み（'X'）のプロセスはもう実行されていない。
   const firstState = state[0]?.toUpperCase() ?? '';
   if (firstState === 'Z' || firstState === 'X') {
     return { alive: false, state, executableNames: [] };
@@ -1150,6 +1237,7 @@ function inspectProcessIdentity(
   if (commBase) names.add(commBase);
 
   // Also inspect argv[0] only (first whitespace-delimited token, never argv[1..]).
+  // argv[0] だけも調べる（空白区切りの最初のトークン。argv[1..] は決して見ない）。
   const argsProbe = psSpawn('ps', ['-p', String(pid), '-o', 'args='], {
     encoding: 'utf8',
     timeout: 5_000,
@@ -1164,12 +1252,14 @@ function inspectProcessIdentity(
   }
 
   // On Linux, also read the kernel's `/proc/<pid>/exe` target when readable.
+  // Linux では、読めればカーネルの /proc/<pid>/exe のリンク先も読む。
   if (process.platform === 'linux') {
     try {
       const exeBase = normalizeExeBasename(readlinkSync(`/proc/${pid}/exe`));
       if (exeBase) names.add(exeBase);
     } catch {
       // Unreadable or non-procfs environment; fall back to `comm` + `argv[0]`.
+      // 読めない、または procfs のない環境。comm と argv[0] だけで判定する。
     }
   }
 
@@ -1186,6 +1276,7 @@ function executableIdentityMatches(
     for (const exe of executableNames) {
       if (exe === token) return true;
       // Linux TASK_COMM_LEN truncates `comm` to 15 bytes.
+      // Linux の TASK_COMM_LEN により comm は 15 バイトに切り詰められる。
       if (token.length > 15 && exe === token.slice(0, 15)) return true;
     }
   }
@@ -1195,6 +1286,7 @@ function executableIdentityMatches(
 export interface GuestSessionCloseResult {
   ok: boolean;
   /** Why cleanup could not be verified; surfaced in `executionBoundary.note`. */
+  // 後片付けを確認できなかった理由。executionBoundary.note に表示される。
   reason?: string;
 }
 
@@ -1206,6 +1298,13 @@ export interface GuestSessionCloseResult {
  * skew reason, instead of silently degrading every teardown claim. Command
  * execution keeps `guest-exec-v1`; only cleanup is versioned here.
  */
+// ゲストのワークスペースセッションを閉じる。セッションに結び付いた完全な ACK を必須とする。
+// 終了用ハンドシェイクは独自のプロトコルトークンを持つので、以前の「セッション ID だけ」の取り決めを話す相手は、
+// すべての後片付けの報告を黙って格下げする代わりに、ハンドシェイクの時点で明示的なバージョン差異の理由とともに失敗する。
+// コマンド実行は guest-exec-v1 のままで、ここでバージョン付けしているのは後片付けだけである。
+// 【補足】成功条件: 応答が [A（同じプロトコル名）, Z] のちょうど 2 フレームで、Z の JSON の runId・workspaceSessionId・
+// sessionSha256 が今回の要求と一致し、exitCode 0・signal null・timedOut false であること。
+// 相手が R（拒否）を返したときだけ、旧トークン guest-exec-v1 で 1 回だけ再試行する。
 export function closeGuestSessionSync(
   socketPath: string,
   workspaceSessionId: string,
@@ -1314,6 +1413,8 @@ export function closeGuestSessionSync(
   // A collector updated to the JSON `C` contract may still validate `H` against
   // the base token. Retry once there so upgrading the CLI does not strand every
   // session on an otherwise-compatible peer.
+  // JSON 形式の C の取り決めに更新済みの収集側（collector）でも、H は基本トークンで検証している場合がある。
+  // そこで基本トークンで 1 回だけ再試行し、CLI を更新しただけで、それ以外は互換性のある相手上の全セッションが取り残されることがないようにする。
   const second = attempt(GUEST_EXEC_PROTOCOL);
   if (second.ok) return second;
   return fail(
@@ -1327,6 +1428,12 @@ export function closeGuestSessionSync(
  * Matches ONLY executable names (`comm`, `argv[0]`, Linux `/proc/<pid>/exe`),
  * never arbitrary command-line arguments.
  */
+// VMM / ブリッジのワーカー PID の実行ファイルを確認し、きれいに終了させる
+// （SIGTERM → 上限付きの待機 → SIGKILL → 不在の確認）。
+// 照合するのは実行ファイル名（comm、argv[0]、Linux の /proc/<pid>/exe）だけで、任意のコマンドライン引数は決して見ない。
+// 【補足】PID の再利用で無関係なプロセスを殺さないよう、expectedExeTokens（例: firecracker）と実行ファイル名が一致しなければ
+// シグナルを送らずに 'failed' を返す。自プロセスの PID、1 以下の PID、トークンが空の場合も拒否する。
+// 戻り値 status: 'clean' = 終了を確認、'failed' = 確認できない（detail に理由）。
 export function reapVmWorker(opts: VmWorkerReapOptions): VmWorkerReapResult {
   const psSpawn = opts.psSpawn ?? spawnSync;
   const signalProcess =

@@ -106,20 +106,42 @@ import {
 } from './ui/alert-dialog';
 import styles from './SessionOverviewPanel.module.css';
 
+// 【補足】このファイルの役割: 「セッション一覧（Sessions overview）」パネル。デーモン上の全セッション
+// （主ワークスペース・他ワークスペース・スタンドアロン）を表形式（@tanstack/react-table + ui/data-table）で
+// 一覧し、状態（承認待ち・質問待ち・実行中・待機中）で並べ替え・絞り込みして「管制塔」のように見渡せる。
+// 呼び出し元: App.tsx のサイドパネル（activePanel が sessions overview のとき）の <SessionOverviewPanel>。
+// 主な機能:
+// - セッション状態の定期更新（ライブ状態チャネル、無ければ一覧のポーリング）と /status の定期取得。
+// - 行の操作: 開く、分割ビューで開く（新しいタブ）、名前変更、PR の紐付け、HTML エクスポート、
+//   アーカイブ、削除（一括操作を含む）。
+// - スタンドアロンセッション（ワークスペースに属さない会話）は専用の API 経路で扱う。
+// ファイル末尾の SessionOverviewPanel が ErrorBoundary で包んだ公開コンポーネントで、
+// 本体は SessionOverviewPanelInner。
+
 // The daemon's live-state channel (2s, coordinated through the shared session
 // catalog) is the primary refresh path when advertised; the full-list catalog
 // poll is only the fallback for daemons without the feature. Full status fans
 // out expensive diagnostics, so poll it less often, pause while hidden, and
 // never overlap requests.
+//
+// 日本語
+// デーモンのライブ状態チャネル（2 秒間隔、共有のセッションカタログ経由で調整される）が、デーモンが
+// 対応を公開している場合の主な更新経路であり、全件一覧のカタログポーリングはその機能が無いデーモン向けの
+// 代替手段にすぎない。完全なステータス取得は高コストな診断処理を多方面に実行するので、より低頻度で
+// ポーリングし、タブが非表示の間は止め、リクエストを重複させない。
 const LIST_POLL_MS = 3000;
 const STATUS_POLL_MS = 10000;
 const PAGE_SIZE = 50;
 // The standalone route accepts up to 100 entries per page; 50 matches the
 // sidebar's standalone walk so both views fetch the same page shape.
+// （スタンドアロン用ルートは 1 ページ最大 100 件を受け付ける。50 はサイドバーのスタンドアロン一覧の
+// 走査と揃えた値で、両方のビューが同じ形のページを取得する。）
 const STANDALONE_SESSIONS_PAGE_SIZE = 50;
 const PAGE_SIZES = [10, 50, 100] as const;
 const PAGE_SIZE_STORAGE_KEY = 'qwen-web-shell-session-overview-page-size';
 
+// 【補足】表の 1 ページあたり件数を localStorage から読み書きする。許可値（10/50/100）以外や、
+// SSR（window が無い）・ストレージ利用不可（プライベートモード等）の場合は既定値を使う。
 function readPageSize(): number {
   if (typeof window === 'undefined') return PAGE_SIZE;
   try {
@@ -137,15 +159,18 @@ function writePageSize(pageSize: number): void {
     window.localStorage.setItem(PAGE_SIZE_STORAGE_KEY, String(pageSize));
   } catch {
     // localStorage can be unavailable in private or embedded contexts.
+    // （プライベートブラウズや埋め込み環境では localStorage が使えないことがある。）
   }
 }
 
+// 【補足】一覧の 1 行（カード）の状態。ユニオン型（列挙した文字列のどれか）で、Java の enum に相当する。
 export type SessionCardStatus =
   | 'needsApproval'
   | 'askUserQuestion'
   | 'running'
   | 'idle';
 
+// 【補足】一覧表示用に整形したセッション 1 件分のデータ（deriveSessionCards() が生成）。
 export interface SessionCard {
   sessionId: string;
   label: string;
@@ -153,12 +178,12 @@ export interface SessionCard {
   updatedAt?: string;
   color?: DaemonSessionGroupPresetColor | null;
   isCurrent: boolean;
-  /** GitHub PRs bound to the session, in binding order (last = latest). */
+  /** GitHub PRs bound to the session, in binding order (last = latest). （セッションに紐付いた GitHub PR。紐付けた順で、末尾が最新。） */
   prs?: DaemonSessionPrInfo[];
   gitBranch?: string;
-  /** The workspace the session lives in. */
+  /** The workspace the session lives in. （セッションが属するワークスペース。） */
   workspaceCwd: string;
-  /** Catalog the session came from; 'standalone' has no workspace of its own. */
+  /** Catalog the session came from; 'standalone' has no workspace of its own. （セッションの取得元カタログ。'standalone' は自身のワークスペースを持たない。） */
   sourceType?: string;
   worktree?: DaemonSessionSummary['worktree'];
 }
@@ -172,6 +197,7 @@ const STATUS_FILTERS: SessionStatusFilter[] = [
   'idle',
 ];
 
+// 【補足】状態フィルター。'attention' は「利用者の対応が必要」（承認待ちまたは質問待ち）の両方に一致する。
 function matchesStatus(
   card: SessionCard,
   filter: SessionStatusFilter,
@@ -184,6 +210,9 @@ function matchesStatus(
   );
 }
 
+// 【補足】Pick<T, K> は型 T からプロパティ K だけを抜き出した型を作るユーティリティ型。
+// セッションの一意キーは「ワークスペース + セッション ID」。同じ ID が別ワークスペースに存在し得るため、
+// ID だけでは区別できない。区切りの \0（NUL 文字）はパスや ID に現れない文字として使っている。
 type SessionIdentity = Pick<SessionCard, 'sessionId' | 'workspaceCwd'>;
 
 function getSessionIdentity(session: SessionIdentity): string {
@@ -197,6 +226,12 @@ function getSessionIdentity(session: SessionIdentity): string {
  * discriminator decides, never the cwd — an empty cwd means the primary
  * workspace everywhere else in this panel, and a standalone row's cwd is the
  * daemon's internal Conversations root.
+ *
+ * 日本語
+ * スタンドアロンの会話はどのワークスペースのカタログにも属さないので、ワークスペース用のルートで開くと
+ * 失敗する。そのため、スタンドアロンカタログ由来の行は、開く処理へスタンドアロンのコンテキストを渡す。
+ * 判定はカタログの区別子（sourceType）で行い、cwd では決して判断しない。このパネルの他の箇所では空の cwd は
+ * 主ワークスペースを意味し、スタンドアロン行の cwd はデーモン内部の Conversations ルートだからである。
  */
 function openSessionContext(
   card: Pick<SessionCard, 'sourceType'>,
@@ -215,12 +250,16 @@ function isCurrentSession(
   // comparison can never match its internal-root card; key on the context
   // kind plus the catalog discriminator instead (the sidebar matches on the
   // id alone).
+  // （開いているスタンドアロンセッションは製品上のワークスペース cwd を持たないので、cwd の比較が
+  // 内部ルートを持つそのカードと一致することはない。代わりにコンテキストの種類とカタログの区別子で
+  // 判定する（サイドバーは ID だけで一致判定している）。）
   if (currentContextKind === 'standalone') {
     return session.sourceType === 'standalone';
   }
   return !currentWorkspaceCwd || session.workspaceCwd === currentWorkspaceCwd;
 }
 
+// 【補足】並べ替えの優先度（小さいほど上）。対応が必要なセッションほど上に来る。
 const STATUS_PRIORITY: Record<SessionCardStatus, number> = {
   needsApproval: 0,
   askUserQuestion: 1,
@@ -238,6 +277,16 @@ const STATUS_PRIORITY: Record<SessionCardStatus, number> = {
  * precedence over `running`. Sorted needs-approval → question → running →
  * idle, then most-recent first, so sessions that want attention float to the
  * top of a 10+ session grid.
+ *
+ * 日本語
+ * セッション一覧から、順位付けしたカードの集合を導出する。変化しやすいライブ状態
+ * （`hasActivePrompt`、`isWaitingForPermission`、`isWaitingForUserQuestion`）は概要データ自体に
+ * 載ってくる。デーモンが対応していれば共有セッションカタログのライブ状態チャネルがマージし、そうでなければ
+ * 通常の一覧応答に含まれる。`needsApproval` と `askUserQuestion` は対応が必要な状態（セッションが利用者を
+ * 待ってブロックしている）で、`running` より優先する。並び順は 承認待ち → 質問 → 実行中 → 待機中 で、
+ * 同順位内は新しい順。これにより、10 件以上のセッションの中でも注意が必要なものが上に浮かぶ。
+ * 【補足】statusSessions は /status（useStatusReport）の結果で、保留中の権限要求数などを補う。
+ * 呼び出し元: このファイルの SessionOverviewPanelInner 内（useMemo）。テストからも直接呼ばれる。
  */
 export function deriveSessionCards(
   sessions: DaemonSessionSummary[],
@@ -289,15 +338,18 @@ export function deriveSessionCards(
     const byStatus = STATUS_PRIORITY[a.status] - STATUS_PRIORITY[b.status];
     if (byStatus !== 0) return byStatus;
     // ISO timestamps sort lexicographically; newest first.
+    // （ISO 形式の時刻は文字列の辞書順で正しく並ぶ。新しい順にする。）
     return (b.updatedAt ?? '').localeCompare(a.updatedAt ?? '');
   });
   return cards;
 }
 
+// 【補足】CSS クラス名を条件付きで連結する小さなヘルパー（false/undefined は除外）。
 function cx(...classes: Array<string | false | undefined>): string {
   return classes.filter(Boolean).join(' ');
 }
 
+// 【補足】セッションのラベル色（プリセット色名）を、色ドット用の CSS Modules クラスに変換する。
 function colorDotClass(
   color: DaemonSessionGroupPresetColor,
 ): string | undefined {
@@ -319,6 +371,13 @@ function colorDotClass(
   }
 }
 
+// 【補足】パネル本体。props:
+// - onOpenSession: 行を開く（App.tsx でセッション切替）。sessionContext はスタンドアロン用、
+//   restoredSession は worktree 復元後のセッション【推測】。
+// - onOpenSplit: 選択した複数セッションを分割ビューで開く（無い場合は新しいタブで開く）。
+// - onCurrentSessionRemoved: 開いているセッションをアーカイブ/削除したときの後処理（別セッションへの移動等）。
+// - includeOtherWorkspaces / workspaceCwd: 一覧の対象範囲（ホストが 1 ワークスペースに固定する場合あり）。
+// - manageLiveState: このパネル自身がライブ状態チャネルを運用するか。
 function SessionOverviewPanelInner({
   onOpenSession,
   onOpenSplit,
@@ -346,6 +405,8 @@ function SessionOverviewPanelInner({
   const { t } = useI18n();
   const generatedUiOwner = useContext(McpAppGeneratedUiOwnerContext);
   const connection = useConnection();
+  // 【補足】非同期処理の完了時に最新の接続状態を参照するための ref と、アンマウント後に state を
+  // 更新しないための「マウント中」フラグ。
   const connectionRef = useRef(connection);
   connectionRef.current = connection;
   const mountedRef = useRef(true);
@@ -365,7 +426,12 @@ function SessionOverviewPanelInner({
   // for legacy opens. A standalone context carries no product workspace cwd,
   // so a standalone current session must match its rows by the context
   // kind, not a cwd.
+  // （開いているセッションの製品コンテキスト（workspace/standalone/live）。旧方式で開いた場合は無い。
+  // スタンドアロンのコンテキストは製品上のワークスペース cwd を持たないので、スタンドアロンの現在
+  // セッションは cwd ではなくコンテキストの種類で行と照合しなければならない。）
   const currentContextKind = connection.sessionContext?.kind;
+  // 【補足】以下はデーモンが公開する機能フラグ（capabilities.features）の確認。古いデーモンでも
+  // 壊れないよう、対応している機能だけ UI に出す（機能検出による段階的対応）。
   const organizationEnabled =
     connection.capabilities?.features?.includes(SESSION_ORGANIZATION_FEATURE) ??
     false;
@@ -394,6 +460,8 @@ function SessionOverviewPanelInner({
     workspace.capabilities?.workspaces !== undefined;
   // Prefer the explicitly registered primary. `workspaceCwd` is the legacy
   // single-workspace fallback when the daemon does not advertise a catalog.
+  // （明示的に登録された主ワークスペースを優先する。`workspaceCwd` は、デーモンがカタログを公開しない場合の
+  // 旧来の単一ワークスペース向けの代替値。）
   const primaryCwd =
     registeredWorkspaces?.find((entry) => entry.primary)?.cwd ??
     workspace.capabilities?.workspaceCwd ??
@@ -407,6 +475,15 @@ function SessionOverviewPanelInner({
   // isWaitingForUserQuestion and coordinates full-catalog reconciles only when
   // something actually changed. Adopt it only when trusted live-state routes
   // cover every visible workspace; otherwise fall back to catalog polling.
+  //
+  // 日本語
+  // ライブ状態（live-state）はサイドバーの更新経路である。カタログストアのセッションに hasActivePrompt /
+  // isWaitingForPermission / isWaitingForUserQuestion を部分的に反映し、実際に何かが変わったときだけ
+  // カタログ全体の再照合を調整する。信頼済みのライブ状態ルートが表示中のすべてのワークスペースを
+  // カバーする場合にのみ採用し、そうでなければカタログのポーリングに戻す。
+  // 【補足】visibleWorkspaces: ホストが固定したワークスペース、または主/信頼済みワークスペース。
+  // liveStateWorkspaceCwds: 全部が信頼済みかつ kind !== 'live' のときだけその cwd 一覧、
+  // 1 つでも外れれば空（＝このパネルではライブ状態を使わない「全部か無しか」の判定）。
   const visibleWorkspaces = useMemo(() => {
     if (!workspaceCatalogAdvertised) return undefined;
     return workspaceCwd
@@ -430,6 +507,8 @@ function SessionOverviewPanelInner({
   // The app-level sidebarless poller covers workspaces per entry, so report
   // the pollable subset of the displayed set even when the panel's own
   // all-or-nothing adoption above falls back to catalog polling (#16355).
+  // （アプリ全体のサイドバー無し用ポーリング処理はワークスペースごとに対象にするので、上の全部か無しかの
+  // 採用判定がカタログポーリングに戻った場合でも、表示中の集合のうちポーリング可能な部分集合を報告する（#16355）。）
   const reportableLiveStateWorkspaceCwds = useMemo(() => {
     if (!visibleWorkspaces) return liveStateWorkspaceCwds;
     return visibleWorkspaces
@@ -453,6 +532,9 @@ function SessionOverviewPanelInner({
   // Live state only replaces catalog/status polling when this panel runs the
   // channel itself. When another view owns it, keep the fallback because that
   // view may cover a narrower workspace set.
+  // （ライブ状態がカタログ/ステータスのポーリングを置き換えるのは、このパネル自身がチャネルを運用する
+  // 場合だけ。別のビューが運用している場合は代替のポーリングを残す。そのビューがより狭いワークスペース
+  // 集合しかカバーしていないかもしれないため。）
   const liveStateActive = manageLiveState && liveStateEnabled;
   useWorkspaceSessionLiveState(workspace.client, {
     enabled: liveStateActive,
@@ -461,6 +543,8 @@ function SessionOverviewPanelInner({
     groupWorkspaceCwds: [],
   });
 
+  // 【補足】主ワークスペース（または固定ワークスペース）のアクティブなセッション一覧。
+  // ライブ状態が有効なら定期ポーリングは止め（pollIntervalMs: undefined）、無効なら 3 秒ごとに取得する。
   const { sessions, loading, error, reload } = useScopedSessions(workspaceCwd, {
     autoLoad: true,
     pollIntervalMs: liveStateActive ? undefined : LIST_POLL_MS,
@@ -473,6 +557,8 @@ function SessionOverviewPanelInner({
   // Fold in the live sessions of the daemon's other workspaces (empty on a
   // single-workspace daemon), so the overview is mission control for every
   // workspace, not just the primary one.
+  // （デーモンの他のワークスペースのライブセッションも取り込み（単一ワークスペースのデーモンでは空）、
+  // この一覧を主ワークスペースだけでなく全ワークスペースの「管制塔」にする。）
   const { sessions: otherSessions, reload: reloadOther } =
     useOtherWorkspaceSessions(
       includeOtherWorkspaces && !workspaceCwd,
@@ -485,6 +571,13 @@ function SessionOverviewPanelInner({
   // is confined to that workspace, so the process-global standalone catalog
   // stays hidden there too — the same !workspaceCwd scope the
   // other-workspace fold above honours.
+  //
+  // 日本語
+  // スタンドアロン（ワークスペース無し）のセッションはどのワークスペースのカタログにも現れないので、
+  // これが無いと、利用者がワークスペース外で行ったすべての会話が一覧から漏れる。機能フラグで制御し、
+  // ルートを持たないデーモンには一切リクエストを送らない。ホストがワークスペースを固定したシェル
+  // （workspaceCwd 指定あり）はそのワークスペースに限定されるので、プロセス全体で共通のスタンドアロン
+  // カタログもそこでは隠す。上の他ワークスペース取り込みと同じ !workspaceCwd の範囲に従う。
   const standaloneFeatures = connection.capabilities?.features;
   const standaloneSessionsSupported =
     !workspaceCwd &&
@@ -494,12 +587,22 @@ function SessionOverviewPanelInner({
   >([]);
   // A re-run or unmount supersedes an in-flight walk: its pages must not
   // land after the effect they belonged to is gone.
+  // （エフェクトの再実行やアンマウントは実行中の走査を無効にする。属していたエフェクトが無くなった後に
+  // そのページが反映されてはならない。）
+  // 【補足】generation（世代番号）方式: 開始時の世代を覚え、完了時に現在の世代と違えば結果を捨てる。
+  // AbortController を使わずに「古い非同期結果を無視する」ための定番パターン。
   const standalonePollGenerationRef = useRef(0);
   const standaloneWalkInFlightRef = useRef(false);
   // One full paginated walk, shared by the poll interval and post-mutation
   // refreshes. A partial walk would hide the tail of the list for a whole
   // poll interval, and an in-flight walk is never overlapped, so a stale page
   // set cannot overwrite a newer one.
+  //
+  // 日本語
+  // ページ送りによる 1 回の全件走査で、定期ポーリングと変更操作後の更新で共有する。部分的な走査だと、
+  // 一覧の末尾がポーリング間隔の間ずっと隠れてしまう。また実行中の走査は決して重複させないので、
+  // 古いページ集合が新しいものを上書きすることはない。
+  // 【補足】do { … } while (cursor) で nextCursor が無くなるまで listStandaloneSessionsPage を繰り返し呼ぶ。
   const reloadStandalone = useCallback(async () => {
     if (!standaloneSessionsSupported) {
       setStandaloneSessions((prev) => (prev.length === 0 ? prev : []));
@@ -546,6 +649,9 @@ function SessionOverviewPanelInner({
     // the live-state channel does not cover standalone sessions, so this is
     // their only refresh path — it pauses only while the tab is hidden,
     // like the status poll below.
+    // （上のワークスペースカタログのポーリングと同じ間隔。ただしそのポーリングと違い、ライブ状態チャネルは
+    // スタンドアロンセッションをカバーしないので、これが唯一の更新経路になる。下のステータスポーリングと
+    // 同様、タブが非表示の間だけ停止する。）
     const timer = window.setInterval(() => {
       if (document.hidden) return;
       void reloadStandalone();
@@ -559,6 +665,8 @@ function SessionOverviewPanelInner({
     // Deduplicate on the row identity (workspaceCwd + sessionId): a session
     // can surface in more than one of the lists, and duplicate row ids would
     // break the table.
+    // （行の識別子（workspaceCwd + sessionId）で重複を除く。セッションは複数の一覧に現れることがあり、
+    // 行 ID が重複すると表が壊れる。）
     const seen = new Set<string>();
     const merged: DaemonSessionSummary[] = [];
     for (const session of [
@@ -584,6 +692,9 @@ function SessionOverviewPanelInner({
     !workspaceCwd &&
     includeOtherWorkspaces &&
     (registeredWorkspaces?.length ?? 0) > 1;
+  // 【補足】/status の完全レポート（保留中の権限要求数などを含む）。ライブ状態を使う場合は不要なので
+  // 自動読み込みしない。使わない場合は下のエフェクトで 10 秒ごとに再取得する（非表示タブ中・
+  // 前回のリクエスト実行中・デーモン利用不可の間はスキップ）。
   const status = useStatusReport({
     autoLoad: !liveStateActive,
     detail: 'full',
@@ -631,16 +742,23 @@ function SessionOverviewPanelInner({
     Set<string>
   >(() => new Set());
   const [workspaceFilterOpen, setWorkspaceFilterOpen] = useState(false);
+  // 【補足】セッション詳細ツールチップの開閉状態（どの行か、クリックで固定表示中か）。
   const [detailsOpen, setDetailsOpen] = useState<{
     identity: string;
     click: boolean;
   } | null>(null);
   // One replacement owner for every details entry point of this panel, so
   // the focus rescue only fires within the overview.
+  // （このパネル内の詳細表示の入口すべてで共有する置き換え用オーナー ID。これにより、フォーカスの
+  // 退避処理（focus rescue）はこの一覧の中だけで動作する。）
   const sessionDetailsOwner = useId();
   // Stable column renderers keep the hover anchor mounted as details change.
+  // （列の描画関数を安定させ、詳細の状態が変わってもホバーの基準要素がマウントされたままになるようにする。
+  // そのため列定義からは state ではなく ref 経由で読む。）
   const detailsOpenRef = useRef(detailsOpen);
   detailsOpenRef.current = detailsOpen;
+  // 【補足】busyIds: 操作（アーカイブ等）実行中の行。restoringIds: worktree 復元中の行。
+  // archiveTarget / deleteTarget: 確認ダイアログの対象（null なら閉じている）。
   const [busyIds, setBusyIds] = useState<Set<string>>(() => new Set());
   const [restoringIds, setRestoringIds] = useState<Set<string>>(
     () => new Set(),
@@ -656,12 +774,15 @@ function SessionOverviewPanelInner({
   const [footerSticky, setFooterSticky] = useState(false);
   const panelRef = useRef<HTMLDivElement>(null);
   // Inline rename state — mirrors the sidebar's double-click/rename flow.
+  // （行内での名前変更の状態。サイドバーのダブルクリック/名前変更の流れと同じ動作にしている。）
   const [editingCard, setEditingCard] = useState<SessionCard | null>(null);
   const [editingName, setEditingName] = useState('');
   const focusSortAfterRenameRef = useRef(false);
   const editingIdentity = editingCard
     ? getSessionIdentity(editingCard)
     : undefined;
+  // 【補足】カードが現在開いているセッションか。レンダー時点ではなく呼び出し時点の最新接続状態
+  // （connectionRef）で判定する。
   const isCurrentCard = useCallback(
     (card: SessionCard) => {
       const current = connectionRef.current;
@@ -677,6 +798,8 @@ function SessionOverviewPanelInner({
 
   // Workspace filter options (the primary plus trusted secondaries); hidden
   // when the panel is locked to a single workspace or the daemon has only one.
+  // （ワークスペース絞り込みの選択肢（主ワークスペースと信頼済みの副ワークスペース）。パネルが単一の
+  // ワークスペースに固定されている場合や、デーモンにワークスペースが 1 つしか無い場合は表示しない。）
   const workspaceOptions = useMemo(() => {
     if (workspaceCwd || !multiWorkspace) return [];
     const workspaces = registeredWorkspaces ?? [];
@@ -684,6 +807,8 @@ function SessionOverviewPanelInner({
     // The live entry is the daemon's internal Conversations runtime that
     // standalone rows carry as their cwd; it is not a project, so its facet
     // reads the same "No workspace" the rows do.
+    // （live エントリは、スタンドアロン行が cwd として持つデーモン内部の Conversations ランタイムで、
+    // プロジェクトではない。そのため絞り込み項目も行と同じく「ワークスペースなし」と表示する。）
     return listed.map((entry) => ({
       cwd: entry.cwd,
       label:
@@ -697,10 +822,17 @@ function SessionOverviewPanelInner({
   // option set shrinks — most sharply when the host locks the panel to one
   // workspace and the popover disappears — drop any exclusion the user can
   // no longer see or change, so a stale one can't hide every remaining row.
+  //
+  // 日本語
+  // 除外設定は絞り込みのポップオーバーからしか管理できない。選択肢の集合が縮んだとき（最も極端なのは、
+  // ホストがパネルを 1 つのワークスペースに固定してポップオーバーが消える場合）、利用者がもう見ることも
+  // 変えることもできない除外を取り除き、古い除外設定が残りの行すべてを隠してしまわないようにする。
   useEffect(() => {
     if (excludedWorkspaceCwds.size === 0) return;
     // The funnel popover only renders with two or more options; with one or
     // none left, any exclusion is one the user can no longer see or change.
+    // （漏斗アイコンのポップオーバーは選択肢が 2 つ以上のときだけ描画される。1 つ以下なら、どの除外も
+    // 利用者がもう見ることも変えることもできないものである。）
     if (workspaceOptions.length <= 1) {
       setExcludedWorkspaceCwds((prev) =>
         prev.size === 0 ? prev : new Set<string>(),
@@ -714,6 +846,9 @@ function SessionOverviewPanelInner({
     });
   }, [excludedWorkspaceCwds, workspaceOptions]);
 
+  // 【補足】絞り込みの段階: ① ワークスペース除外 → ② 検索語（表示名・ID・ブランチ・PR 番号に部分一致、
+  // 大文字小文字無視）→ ③ 状態フィルター（filteredCards）。状態フィルター前の searchedCards は、
+  // 状態フィルターのボタンごとの件数表示にも使う。
   const searchedCards = useMemo(() => {
     let list = cards;
     if (excludedWorkspaceCwds.size > 0) {
@@ -737,6 +872,9 @@ function SessionOverviewPanelInner({
     () => searchedCards.filter((card) => matchesStatus(card, statusFilter)),
     [searchedCards, statusFilter],
   );
+  // 【補足】セッション詳細ツールチップ（sidebar/SessionDetailsTooltip.tsx）に渡す props を組み立てる。
+  // click=true はクリックで固定表示する版、false はホバー版。カードの状態からライブ状態フラグを再構成し、
+  // スタンドアロン行や信頼されていないワークスペースの行は読み取り専用にする。
   const sessionDetailsProps = useCallback(
     (card: SessionCard, click = false) => {
       const identity = getSessionIdentity(card);
@@ -765,6 +903,8 @@ function SessionOverviewPanelInner({
         // A standalone row's cwd is the daemon's internal Conversations root,
         // a routing detail that must not be shown as a project — the sidebar
         // labels the same session "No workspace".
+        // （スタンドアロン行の cwd はデーモン内部の Conversations ルートで、プロジェクトとして見せてはならない
+        // ルーティング上の詳細。サイドバーも同じセッションを「ワークスペースなし」と表示する。）
         workspaceLabel: openSessionContext(card)
           ? t('sidebar.noWorkspace')
           : undefined,
@@ -783,6 +923,13 @@ function SessionOverviewPanelInner({
     [registeredWorkspaces, sessionByIdentity, sessionDetailsOwner, t],
   );
 
+  // 【補足】以下は行ごとの操作可否の判定群:
+  // - isPrimaryCard: 主ワークスペースの行か（カタログ非公開の旧デーモンでは cwd 一致で判定）。
+  // - isRegisteredTrustedCard: 登録済みかつ信頼済みのワークスペースの行か。
+  // - canUseSessionMutation: 変更系操作が可能か（主ワークスペース、またはワークスペース指定 REST に
+  //   対応したデーモンでの信頼済みワークスペース）。信頼されていないワークスペースは操作不可（セキュリティ境界）。
+  // - canArchiveCard / canDeleteCard: 待機中（idle）かつ実行中の作業が無いときだけ可能。qwen-live は対象外。
+  // - canRenameCard / canExportCard: 名前変更・エクスポートが可能か。
   const isPrimaryCard = useCallback(
     (card: SessionCard) => {
       const workspaceEntry = registeredWorkspaces?.find(
@@ -821,6 +968,12 @@ function SessionOverviewPanelInner({
   // is; the two destructive actions read the shared predicate as well, because
   // a background-only session grades idle here and closing it kills that work.
   // An unresolved session falls back to the grade alone rather than blocking.
+  //
+  // 日本語
+  // カードの判定（grade）は並び順と表示上の状態を決めるので、そのままにしておく。破壊的な 2 つの操作
+  // （アーカイブと削除）は共有の判定関数も読む。バックグラウンド作業だけがあるセッションはここでは idle と
+  // 判定されるが、閉じるとその作業を止めてしまうため。対応するセッションが見つからない場合は、操作を
+  // ブロックせずに判定（grade）だけに従う。
   const cardHasLiveWork = useCallback(
     (card: SessionCard) => {
       const session = sessionByIdentity.get(getSessionIdentity(card));
@@ -881,10 +1034,17 @@ function SessionOverviewPanelInner({
   // Open the selected sessions as a split view in a NEW browser tab: one tab
   // showing all of them side by side (not one tab per session). Passing no
   // window features makes browsers open a tab rather than a popup window.
+  //
+  // 日本語
+  // 選択したセッションを、新しいブラウザタブの分割ビューで開く。1 つのタブに全部を横並びで表示する
+  // （セッションごとに 1 タブではない）。window.open にウィンドウの features を渡さないことで、ブラウザは
+  // ポップアップウィンドウではなくタブで開く。
   const openInNewTab = useCallback((sessionIds: string[]) => {
     if (sessionIds.length === 0) return;
     // Carry the (already-stripped-from-the-URL) daemon token so the new tab
     // can authenticate on token-auth deployments.
+    // （（すでに URL からは取り除かれている）デーモントークンを引き継ぎ、トークン認証の環境でも新しいタブが
+    // 認証できるようにする。）
     const url = buildSplitUrl(
       sessionIds,
       window.location.href,
@@ -896,12 +1056,18 @@ function SessionOverviewPanelInner({
       // opener link so it can't script the shell that spawned it during an
       // authenticated session (reverse tabnabbing). Mirrors the bug-report
       // path.
+      // （分割タブは URL フラグメントにデーモントークンを持つので、opener の参照を切り、認証済みセッション中に
+      // 開いた元のシェルをスクリプトで操作できないようにする（リバースタブナビング対策）。バグ報告の経路と同じ。）
+      // 【補足】window.open が null を返したらポップアップブロックと判断し、案内を表示する。
       win.opener = null;
       win.focus();
     }
     setPopupBlocked(!win);
   }, []);
 
+  // 【補足】全データ（主一覧・他ワークスペース・ステータス・スタンドアロン）をまとめて再読み込みする。
+  // failOnError が無ければ個々の失敗は握りつぶす。`<T,>` の末尾カンマは .tsx で JSX タグと誤解されない
+  // ようにするためのジェネリクス記法。
   const reloadData = useCallback(
     (options?: { failOnError?: boolean }) => {
       const settle = <T,>(request: Promise<T>) =>
@@ -927,6 +1093,14 @@ function SessionOverviewPanelInner({
   // sessions (their workspaceCwd is the daemon's internal Conversations
   // root, so a workspace-qualified call would land but skip the standalone
   // lifecycle — working dir, deletion journal, live-runtime guard).
+  //
+  // 日本語
+  // 各バッチを、そのセッションを所有するクライアント経由で処理する: 副ワークスペースごとにワークスペース
+  // 指定のルート、ワークスペース無しのセッションにはスタンドアロン用クライアントのルート（その
+  // workspaceCwd はデーモン内部の Conversations ルートなので、ワークスペース指定で呼ぶと処理自体は届くが、
+  // スタンドアロンのライフサイクル処理（作業ディレクトリ、削除ジャーナル、ライブランタイムの保護）を飛ばしてしまう）。
+  // 【補足】mutateCards の流れ: 権限確認 → スタンドアロンとワークスペース別（主は ''）に振り分け →
+  // 各グループを上限件数ごとのバッチでアーカイブ/削除 → 成功した行の識別子を集め、最初のエラーを記録する。
   const mutateCards = useCallback(
     async (cards: SessionCard[], mutation: 'archive' | 'delete') => {
       const canMutate = mutation === 'archive' ? canArchiveCard : canDeleteCard;
@@ -986,6 +1160,8 @@ function SessionOverviewPanelInner({
               offset < ids.length;
               offset += SESSION_ARCHIVE_BATCH_SIZE
             ) {
+              // 【補足】MCP App が生成した UI のうち、削除したセッションに属するものを無効化するための
+              // 準備（mcpAppHostContext の captureSessionDeletion）。削除完了後に対象 ID を渡して実行する。
               const invalidateDeleted =
                 generatedUiOwner?.captureSessionDeletion(ownerCwd);
               const result = await client.deleteSessionsData(
@@ -1008,6 +1184,7 @@ function SessionOverviewPanelInner({
             firstError ??= requestError;
           }
         } finally {
+          // 【補足】成否にかかわらず、そのワークスペースの共有セッションカタログ（サイドバーと共用）を更新する。
           if (ownerCwd) {
             sessionCatalogController.refreshWorkspace(ownerCwd);
           }
@@ -1015,6 +1192,8 @@ function SessionOverviewPanelInner({
       }
       // The standalone batch routes reject more than 100 ids per request,
       // the same cap the workspace archive batches above honour.
+      // （スタンドアロンの一括処理ルートは 1 リクエストあたり 100 件を超える ID を拒否する。上のワークスペースの
+      // アーカイブ一括処理と同じ上限に従う。）
       for (
         let offset = 0;
         offset < standaloneCards.length;
@@ -1030,6 +1209,8 @@ function SessionOverviewPanelInner({
             const selectedSessionId = connectionRef.current.sessionId;
             const selectedClientId = connectionRef.current.clientId;
             // Standalone archives require no active prompt or attached client.
+            // （スタンドアロンのアーカイブには、実行中のプロンプトも接続中のクライアントも無いことが必要。
+            // そのため、開いているセッションが対象に含まれていれば先に自分のクライアントを切り離す。）
             if (
               selectedSessionId &&
               selectedClientId &&
@@ -1059,6 +1240,7 @@ function SessionOverviewPanelInner({
               const card = batch.find((entry) => entry.sessionId === id);
               if (card) succeededIdentities.add(getSessionIdentity(card));
             }
+            // 【補足】ファイルの後片付けが保留になったセッションは、削除自体は成功扱いで警告ログだけ出す。
             for (const id of result.fileCleanupPending) {
               console.warn(
                 '[web-shell] standalone session file cleanup pending:',
@@ -1077,6 +1259,8 @@ function SessionOverviewPanelInner({
           }
         }
       }
+      // 【補足】削除は失敗メッセージをすべて連結、アーカイブは最初のエラーだけを返す。
+      // 呼び出し側は succeededIdentities で成功した行だけを一覧・選択から除く。
       return {
         succeededIdentities,
         error: deleteFailures.length
@@ -1095,6 +1279,7 @@ function SessionOverviewPanelInner({
     ],
   );
 
+  // 【補足】1 行分の非同期操作を「実行中」表示（busyIds）で包む。finally で必ず解除する。
   const runBusy = useCallback(
     async (card: SessionCard, operation: () => Promise<void>) => {
       const identity = getSessionIdentity(card);
@@ -1112,6 +1297,11 @@ function SessionOverviewPanelInner({
     [],
   );
 
+  // 【補足】削除済みの git worktree を持つセッションを開く際の worktree 復元処理。流れ:
+  // 1. 機能非対応・復元不可・実行中なら何もしない。
+  // 2. actions.restoreWorktreeSession() でデーモンに復元させ、復元後のセッションクライアントを受け取る。
+  // 3. 一覧を再読み込みし、onOpenSession に復元済みセッションを渡して開く（所有権の引き渡し: handedOff）。
+  // 4. 途中で失敗・アンマウントした場合は、受け取ったセッションを detach して接続を残さない。
   const restoreWorktree = useCallback(
     (card: SessionCard) => {
       if (
@@ -1184,6 +1374,7 @@ function SessionOverviewPanelInner({
     ],
   );
 
+  // 【補足】行を開く。worktree が削除されていなければそのまま開き、削除されていれば復元を試みる。
   const openSession = useCallback(
     (card: SessionCard) => {
       if (card.worktree?.worktreeRemoved === undefined) {
@@ -1215,6 +1406,8 @@ function SessionOverviewPanelInner({
     setEditingName('');
   }, []);
 
+  // 【補足】名前変更の確定。空・変更なし・権限なしなら編集を終えるだけ。経路はセッションの種類で分ける
+  // （下の英語コメント参照）。成功後は共有カタログに新しい名前を反映し、一覧を再読み込みする。
   const saveRename = useCallback(() => {
     const card = editingCard;
     const nextName = editingName.trim();
@@ -1238,6 +1431,8 @@ function SessionOverviewPanelInner({
       // Standalone rows live in the daemon's internal Conversations runtime;
       // the workspace-qualified metadata routes cannot see them, so they take
       // the standalone client route the sidebar uses.
+      // （スタンドアロン行はデーモン内部の Conversations ランタイムにあり、ワークスペース指定のメタデータ
+      // ルートからは見えないので、サイドバーと同じスタンドアロン用クライアントのルートを使う。）
       const standalone = openSessionContext(card) !== undefined;
       try {
         // Standalone rows rename through the standalone route even when they
@@ -1246,6 +1441,12 @@ function SessionOverviewPanelInner({
         // its own session actions (the daemon only allows it there); other
         // sessions update metadata on the owning workspace client — mirroring
         // the sidebar.
+        //
+        // 日本語
+        // スタンドアロン行は、開いているセッションであってもスタンドアロン用ルートで名前を変える。App の
+        // /rename がスタンドアロンのコンテキストで使うのと同じルートである。現在のワークスペースセッションは
+        // 自身のセッションアクションで名前を変え（デーモンがそこでしか許可しない）、他のセッションは所有する
+        // ワークスペースのクライアントでメタデータを更新する。サイドバーと同じ動作。
         let result: SessionMetadataResult | undefined = undefined;
         if (standalone) {
           await workspace.client.renameStandaloneSession(
@@ -1314,6 +1515,14 @@ function SessionOverviewPanelInner({
   // cards are excluded by the button gate (openSessionContext), not by
   // canRenameCard — which is true for them — since their metadata route only
   // accepts displayName.
+  //
+  // 日本語
+  // 補助的な PR の紐付け登録。saveRename のワークスペース振り分けと同じ（現在のセッション → 自身の
+  // セッションアクション、他のセッション → 所有するワークスペースのメタデータルート、cwd の無いカード →
+  // グローバルルート）。スタンドアロンのカードは、canRenameCard（それらに対しては true になる）ではなく、
+  // ボタン表示の条件（openSessionContext）で除外している。スタンドアロンのメタデータルートは
+  // displayName しか受け付けないため。
+  // 【補足】bindPrTargetRef は、非同期処理の完了時点で「まだ同じカードのダイアログが開いているか」を確認するためのもの。
   const bindPrTargetRef = useRef(bindPrTarget);
   bindPrTargetRef.current = bindPrTarget;
   const submitBindPr = useCallback(
@@ -1337,6 +1546,7 @@ function SessionOverviewPanelInner({
           }
           // A late completion must not close a dialog the user has since
           // opened for another card.
+          // （遅れて完了した処理が、利用者がその後に別のカード用に開いたダイアログを閉じてはならない。）
           if (bindPrTargetRef.current === card) {
             setBindPrTarget(null);
           }
@@ -1354,6 +1564,7 @@ function SessionOverviewPanelInner({
               : t('sessionsOverview.bindPrFailed');
           // Surface the failure on the still-open dialog, or on the panel's
           // error row if the user already dismissed it.
+          // （失敗は、まだ開いているダイアログに表示する。利用者がすでに閉じていればパネルのエラー行に表示する。）
           if (bindPrTargetRef.current === card) {
             setBindPrError(message);
           } else {
@@ -1376,6 +1587,7 @@ function SessionOverviewPanelInner({
     ],
   );
 
+  // 【補足】列定義（useMemo で固定）の中から最新の編集中の名前・保存関数を呼べるよう ref に入れておく。
   const editingNameRef = useRef(editingName);
   const saveRenameRef = useRef(saveRename);
   editingNameRef.current = editingName;
@@ -1383,6 +1595,11 @@ function SessionOverviewPanelInner({
 
   // Export the conversation as a downloadable HTML file, mirroring the
   // sidebar's export flow (blob + anchor download).
+  // （会話をダウンロード可能な HTML ファイルとしてエクスポートする。サイドバーのエクスポート処理
+  // （Blob + <a> 要素によるダウンロード）と同じ。）
+  // 【補足】手順: エクスポート API（スタンドアロン / 主ワークスペース / 他ワークスペースで経路が異なる）で
+  // 本文を取得 → Blob を作って一時 URL（createObjectURL）を発行 → 非表示の <a download> をクリック →
+  // finally で一時 URL を解放（メモリリーク防止）。
   const handleExport = useCallback(
     (card: SessionCard) => {
       if (batchBusy) return;
@@ -1436,6 +1653,9 @@ function SessionOverviewPanelInner({
     ],
   );
 
+  // 【補足】一括アーカイブ（確認ダイアログの確定後に呼ばれる）。開いているセッションがアーカイブされたら
+  // onCurrentSessionRemoved（App.tsx 側）で別セッションへ移す。false が返ったら新規セッション作成に失敗した
+  // 旨を表示する。最後に必ず一覧を再読み込みし、一括処理中フラグを戻す。confirmDelete も同じ構造。
   const handleBatchArchive = useCallback(
     (cards: SessionCard[]) => {
       if (cards.length === 0 || batchBusy) return;
@@ -1530,6 +1750,9 @@ function SessionOverviewPanelInner({
   ]);
 
   // ── Data table state ──────────────────────────────────────────────────
+  // （── データテーブルの状態 ──）
+  // 【補足】@tanstack/react-table の状態: 並べ替え（sorting）、ページ送り（pagination）、
+  // 行選択（rowSelection: 行 ID → 選択済みかのオブジェクト）。
   const [sorting, setSorting] = useState<SortingState>([]);
   const [pagination, setPagination] = useState<PaginationState>(() => ({
     pageIndex: 0,
@@ -1539,6 +1762,10 @@ function SessionOverviewPanelInner({
 
   // User-driven filters reset the view; live status/catalog updates keep the
   // current page and any selections whose session ids still exist.
+  // （利用者が操作した絞り込みは表示をリセットする（1 ページ目へ、選択解除）。ライブ状態やカタログの更新では
+  // 現在のページと、セッション ID がまだ存在する選択を保つ。）
+  // 【補足】下の 2 つ目のエフェクトは一覧から消えた行の選択を外し、3 つ目は件数が減ってページが範囲外に
+  // なった場合に最終ページへ丸める（変化が無ければ同じオブジェクトを返して再レンダーを避ける）。
   useEffect(() => {
     setPagination((prev) =>
       prev.pageIndex === 0 ? prev : { ...prev, pageIndex: 0 },
@@ -1569,6 +1796,9 @@ function SessionOverviewPanelInner({
     });
   }, [filteredCards.length]);
 
+  // 【補足】表の列定義（選択チェックボックス / タイトル / 状態 / 更新時刻 / 操作ボタン）。
+  // meta（DataTableColumnMeta）は ui/data-table 独自の拡張で、左右への固定（fixed）、幅、伸縮比率、
+  // 行クリックの伝播停止（stopRowClick）などを指定する。`satisfies` で型を検査している。
   const columns = useMemo<ColumnDef<SessionCard>[]>(
     () => [
       {
@@ -1820,6 +2050,7 @@ function SessionOverviewPanelInner({
           <Button
             ref={(button) => {
               // Ending rename recreates the header; focus its new button.
+              // （名前変更を終えるとヘッダーが作り直されるので、新しいボタンにフォーカスする。）
               if (button && focusSortAfterRenameRef.current) {
                 focusSortAfterRenameRef.current = false;
                 button.focus();
@@ -2006,6 +2237,9 @@ function SessionOverviewPanelInner({
     ],
   );
 
+  // 【補足】@tanstack/react-table のテーブルインスタンス。表示（DOM）は持たない「ヘッドレス UI」で、
+  // 状態は自前の state で管理（制御）し、行 ID には getSessionIdentity（cwd + ID）を使う。
+  // autoResetPageIndex: false で、データ更新のたびに 1 ページ目へ戻るのを防ぐ。
   const table = useReactTable({
     data: filteredCards,
     columns,
@@ -2024,6 +2258,8 @@ function SessionOverviewPanelInner({
     pagination.pageIndex > Math.max(0, table.getPageCount() - 1);
   useEffect(() => {
     // A shrinking catalog can leave the page empty until the clamp commits.
+    // （カタログが縮むと、ページ番号の丸めが反映されるまでページが空になることがある。その間は判定しない。）
+    // 【補足】表示中の行から外れた編集中の行は名前変更を取り消し、詳細ツールチップも閉じる。
     if (clampPending) return;
     if (
       editingIdentity &&
@@ -2042,6 +2278,8 @@ function SessionOverviewPanelInner({
     .rows.filter((row) => row.getIsSelected())
     .map((row) => row.original);
   const selectedCount = selectedCards.length;
+  // 【補足】選択行をまとめて開けるのは、1〜MAX_SPLIT_PANES 件で、同じセッション ID が複数ワークスペースに
+  // またがっておらず（分割 URL は ID だけで指定するため【推測】）、スタンドアロン行を含まない場合。
   const canOpenSelection =
     selectedCount > 0 &&
     selectedCount <= MAX_SPLIT_PANES &&
@@ -2054,12 +2292,16 @@ function SessionOverviewPanelInner({
     ) &&
     // Standalone rows open through the standalone route only: the split/tab
     // paths sanitize them away, so an enabled button would no-op silently.
+    // （スタンドアロン行はスタンドアロン用ルートでしか開けない。分割/タブの経路はそれらを取り除いてしまうので、
+    // ボタンを有効にすると黙って何もしないことになる。）
     selectedCards.every((selected) => !openSessionContext(selected));
   const canArchiveSelection =
     selectedCount > 0 && selectedCards.every(canArchiveCard);
   const canDeleteSelection =
     selectedCount > 0 && selectedCards.every(canDeleteCard);
   const splitIds = selectedCards.map((card) => card.sessionId);
+  // 【補足】フッター（一括操作バーとページ送り）を画面下に固定（sticky）するかの判定。表全体の本来の高さが
+  // 表示領域を超えるかを ResizeObserver（要素サイズの変化を監視するブラウザ API）で監視して切り替える。
   useEffect(() => {
     const panel = panelRef.current;
     const viewport = panel?.parentElement;
@@ -2087,6 +2329,8 @@ function SessionOverviewPanelInner({
       // Sticky decorations add 13px to the measured height
       // (pt-3 +12, border-t +1). Keep a small hysteresis around the
       // normalized threshold to avoid oscillation.
+      // （固定表示時の装飾で測定上の高さが 13px 増える（pt-3 で +12、border-t で +1）。固定/非固定が
+      // 行ったり来たりしないよう、正規化したしきい値の周りに小さなヒステリシス（履歴依存の余裕）を設ける。）
       setFooterSticky(
         (prev) => naturalHeight > viewportContentHeight + (prev ? 12 : 1),
       );
@@ -2101,6 +2345,7 @@ function SessionOverviewPanelInner({
     return () => observer.disconnect();
   }, [filteredCards.length, pagination.pageSize]);
 
+  // 【補足】ワークスペース絞り込みボタンの表示文言（「すべて」または「n / 全 m 件」）。
   const workspaceFilterLabel =
     excludedWorkspaceCwds.size === 0
       ? t('sessionsOverview.workspaceAll')
@@ -2111,6 +2356,8 @@ function SessionOverviewPanelInner({
           total: workspaceOptions.length,
         });
 
+  // 【補足】ツールバー（検索欄・ワークスペース絞り込みポップオーバー・手動更新ボタン）。
+  // JSX は値なので、変数に入れて後で {toolbar} として埋め込める。
   const toolbar = (
     <div className="flex flex-wrap items-center gap-2">
       <div className="relative w-full max-w-[300px]">
@@ -2227,6 +2474,11 @@ function SessionOverviewPanelInner({
     </div>
   );
 
+  // 【補足】以下の JSX 内にある既存コメントの訳: 「検索、ワークスペース絞り込み、手動更新。」（{toolbar} の説明）
+  // 【補足】onMouseDownCapture: 名前変更中に表の行を左クリックしたとき、mousedown の既定動作（フォーカス移動）を
+  // 止める。【推測】入力欄の blur → cancelRename が先に走って編集状態が失われるのを防ぐため。
+  // パネル全体の構成: ツールバー → 状態フィルター → エラー/案内表示 → 表 → 一括操作バーとページ送り
+  // → 確認ダイアログ（アーカイブ/削除）と PR 紐付けダイアログ。
   return (
     <div
       ref={panelRef}
@@ -2500,6 +2752,12 @@ function SessionOverviewPanelInner({
 /**
  * A malformed daemon payload must not white-screen the shell; contain any
  * render throw to the panel, mirroring DaemonStatusDialog.
+ *
+ * 日本語
+ * デーモンからの不正なペイロードでシェル全体が真っ白になってはならない。描画時の例外はこのパネル内に
+ * 閉じ込める（DaemonStatusDialog と同じ方式）。
+ * 【補足】公開コンポーネント。App.tsx から使われ、既定値（includeOtherWorkspaces = true、
+ * manageLiveState = true）を補って本体 SessionOverviewPanelInner を ErrorBoundary で包む。
  */
 export function SessionOverviewPanel({
   onOpenSession,

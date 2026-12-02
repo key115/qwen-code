@@ -4,6 +4,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: src/agents/runtime/workflow-agent-tools.ts の単体テスト。
+// ワークフロースクリプト（JavaScript で複数のサブエージェントを組み合わせて実行する仕組み）の中で
+// `agent({ tools: [...] })` のようにサブエージェントに渡すツールを絞り込む（narrowing）処理を検証する。
+// 本体の利用元: src/agents/runtime/workflow-orchestrator.ts、src/agents/runtime/workflow-sandbox.ts。
+// 重要な性質: 許可リスト（allowlist）は正確なツール名でのみ指定でき、ワイルドカードは受け付けない。
+// また、ワークフロー全体で禁止される最低限のツール群（floor）や deny 指定は、許可リストで指定しても復活しない。
 import { describe, expect, it } from 'vitest';
 import {
   canonicalAgentToolName,
@@ -12,6 +18,7 @@ import {
   narrowAgentTools,
 } from './workflow-agent-tools.js';
 
+// 【補足】表示名（'Shell'）を内部のツール名（'run_shell_command'）に正規化し、それ以外の名前はそのまま返すことを確認する。
 describe('canonicalAgentToolName', () => {
   it('maps a built-in display name to its tool name and keeps any other name', () => {
     expect(canonicalAgentToolName('Shell')).toBe('run_shell_command');
@@ -40,6 +47,7 @@ describe('describeAgentToolAllowEntryProblem', () => {
     );
   });
 
+  // 【補足】'mcp__<サーバー名>' だけの指定（サーバー丸ごと）は、個別のツール名ではないので拒否する。
   it('refuses a whole MCP server', () => {
     expect(describeAgentToolAllowEntryProblem('mcp__warehouse')).toMatch(
       /names a whole MCP server/,
@@ -66,6 +74,7 @@ describe('describeAgentToolAllowEntryProblem', () => {
   });
 });
 
+// 【補足】エラーメッセージ用にツール名を引用符付きで列挙し、10 件を超えたら「and N more」に省略することを確認する。
 describe('listAgentToolNames', () => {
   it('quotes names and caps a long list', () => {
     expect(listAgentToolNames(['a', 'b'])).toBe('"a", "b"');
@@ -77,6 +86,11 @@ describe('listAgentToolNames', () => {
   });
 });
 
+// 【補足】要求されたツール一覧（requested: 書かれたままの名前、requestedNames: 解決済みの名前）を、
+// エージェント種別の許可リスト（agentTypeTools）と禁止リスト（denies）で絞り込む関数の検証。
+// floor は、ワークフロー内のサブエージェントには常に禁止されるツール（入れ子のエージェント起動、
+// ユーザーへの質問、メッセージ送信）を表すテスト用の値。
+// エラーメッセージには、ユーザーが書いたままの名前（'Shell' など）を使うことも確認している。
 describe('narrowAgentTools', () => {
   const floor = ['agent', 'ask_user_question', 'send_message'];
 
@@ -118,6 +132,7 @@ describe('narrowAgentTools', () => {
     ).toEqual(['read_file', 'mcp__warehouse__query']);
   });
 
+  // 【補足】エージェント種別が許可するツールとの共通部分だけが残る（Shell は種別側に無いので除外）。
   it('bounds the list by the agent type allowlist', () => {
     expect(
       narrowAgentTools({
@@ -150,6 +165,7 @@ describe('narrowAgentTools', () => {
     ).toThrow(/none of "mcp__github__create_issue" is among the tools/);
   });
 
+  // 【補足】共通部分が空なら、黙って空のツール一覧にせず、両方のリストを示すエラーにする。
   it('names both lists as written when they share no tool', () => {
     expect(() =>
       narrowAgentTools({
@@ -176,6 +192,8 @@ describe('narrowAgentTools', () => {
     ).toThrow(/every tool in "Shell", "agent" is denied for this agent/);
   });
 
+  // 【補足】スキーマ（構造化出力）付きのエージェントには結果を返すための structured_output ツールを自動で追加する。
+  // すでに含まれている場合は重複させない。
   it('adds structured_output once for a schema agent', () => {
     expect(
       narrowAgentTools({
@@ -197,6 +215,7 @@ describe('narrowAgentTools', () => {
     ).toEqual(['structured_output', 'read_file']);
   });
 
+  // 【補足】別表記（表示名と内部名）で同じツールを 2 回指定しても、1 つにまとめる。
   it('collapses two spellings that resolve to one tool', () => {
     expect(
       narrowAgentTools({

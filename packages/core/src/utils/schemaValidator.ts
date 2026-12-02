@@ -678,7 +678,8 @@ const BROKEN_JSON_HINT_PREFIX = '\nMalformed JSON argument guidance:\n';
 
 // 【補足】検証エラーメッセージから「壊れた JSON の説明」部分を取り除いた本体だけを返す。
 // 呼び出し元: packages/core/src/core/coreToolScheduler.ts（検証エラーの再試行ループ検出）。
-// 説明部分には位置情報など毎回変わり得る内容が含まれるため、本体だけを「同じ誤りか」の判定キーにする。
+// 本体だけを「同じ誤りか」の判定キーにする（ツール名とこの本体の組ごとに再試行回数を数える）。
+// 【推測】説明部分には失敗位置など試行ごとに変わり得る内容が含まれ、同じ誤りでも別カウントになるのを避けるため。
 export function getSchemaValidationRetryMessage(message: string): string {
   const hintStart = message.indexOf(BROKEN_JSON_HINT_PREFIX);
   return hintStart === -1 ? message : message.slice(0, hintStart);
@@ -736,7 +737,7 @@ function describeBrokenJsonStrings(
         parseError instanceof Error ? parseError.message : String(parseError);
       // V8 can quote input containing "position N" in errors with no offset.
       // V8 は、オフセットの無いエラーでも "position N" を含む入力をそのまま引用することがある。
-      // （そのため末尾の厳密な形式 " at position N (line L column C)" にだけ一致させる。）
+      // 【補足】そのため末尾の厳密な形式 " at position N (line L column C)" にだけ一致させる。
       const position = Number(
         / at position (\d+) \(line \d+ column \d+\)$/.exec(reason)?.[1],
       );
@@ -1581,7 +1582,9 @@ function fixStringifiedJsonValues(
  * 1. 値が、きれいな数値に見える文字列である（`-?\d+(\.\d+)?`）
  * 2. スキーマが integer/number を受け入れ、string は受け入れない
  * 【補足】他の fix* 関数と異なり rootSchema を受け取らず、`properties` と `items` だけをたどる
- * （$ref・合成キーワード・additionalProperties の先は、getAcceptedTypes が型を返せる範囲でのみ扱われる）。
+ * （additionalProperties や合成キーワード内の properties の先へは降りない。また getAcceptedTypes に
+ * rootSchema を渡さないため $ref は解決されず、$ref だけの子スキーマでは矯正しない。
+ * 葉のスキーマの type / anyOf / oneOf / allOf は getAcceptedTypes で考慮される）。
  * data が配列のときは items のスキーマを、オブジェクトのときは properties[key] を子スキーマとして使う。
  */
 function fixNumericValues(

@@ -4,6 +4,18 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: ワークスペースリカバリーの「ローカルバンドル」（ディスク上のディレクトリ）を
+// 安全に作成・検証するためのファイル操作層。./workspace-recovery-worker.ts の runRecoveryWorker() から使われる。
+// バンドルのディレクトリ構成:
+//   workspace/            … 元ワークスペースのコピー（コピー自体は外部で行われ、ここでは元と比較・記録する）【推測】
+//   file-history/<id>/    … セッションごとのファイル履歴（バックアップ）
+//   authority/objects/    … SHA-256 名で保存する内容アドレス型（content-addressed）の blob
+//   .w1-recovery/         … sessions.ndjson / assets.ndjson / manifest.json（メタデータ）
+// 各ファイル・ディレクトリ・シンボリックリンクは BundleEntry（種類・パーミッション・サイズ・ダイジェスト）として
+// 親プロセス（Java 側）の「asset」ストアに記録され、検証時は記録と実物を突き合わせる。
+// セキュリティ上の要点: O_NOFOLLOW でシンボリックリンクを辿らない、ハードリンク（nlink !== 1）を拒否、
+// ツリー外を指すシンボリックリンクや絶対パスのリンクを拒否、読み込み中の変更を検出する。
+
 import { createHash } from 'node:crypto';
 import { constants } from 'node:fs';
 import {
@@ -25,7 +37,10 @@ import {
   resolve,
 } from 'node:path';
 
+// 【補足】親プロセスへの RPC 呼び出し関数の型（実装は workspace-recovery-worker.ts の createRecoveryRpc）。
 export type RecoveryRpc = (method: string, params: unknown) => Promise<unknown>;
+// 【補足】バンドル内（または元ツリー内）の 1 エントリの記述。path はバンドルルートからの相対パス。
+// file なら byteLength と digest（SHA-256）、symlink なら target（リンク先の相対パス）を持つ。
 export interface BundleEntry {
   type: 'entry';
   path: string;
@@ -35,6 +50,7 @@ export interface BundleEntry {
   digest?: string;
   target?: string;
 }
+// 【補足】publish() で書き出したファイル（ndjson 等）の索引: パス・チャンク（行）数・バイト数・ダイジェスト。
 export interface BundleIndex {
   path: string;
   count: number;
@@ -42,10 +58,15 @@ export interface BundleIndex {
   digest: string;
 }
 
+// 【補足】SHA-256 の 16 進文字列を返す。
 export function recoveryDigest(bytes: Buffer | string): string {
   return createHash('sha256').update(bytes).digest('hex');
 }
 
+// 【補足】正規化 JSON（canonical JSON）を作る: オブジェクトのキーを再帰的にソートして直列化する。
+// JSON.stringify はキーの挿入順に依存するため、そのまま比較すると同じ内容でも不一致になり得る。
+// 記録済みメタデータと実測値の比較（recoveryJson(a) !== recoveryJson(b)）に多用される。
+// undefined や関数など JSON にできない値は invalid_metadata 例外にする。
 export function recoveryJson(value: unknown): string {
   if (Array.isArray(value)) return `[${value.map(recoveryJson).join(',')}]`;
   if (value !== null && typeof value === 'object') {
@@ -60,12 +81,15 @@ export function recoveryJson(value: unknown): string {
   return result;
 }
 
+// 【補足】asset（親に記録するメタデータ）のキーを、種類と識別子列から決定的に作る（バージョン文字列入りのハッシュ）。
+// 例: recoveryAssetKey('entry', 'workspace/a.txt')。`...identity` は可変長引数（Java の String... に相当）。
 export function recoveryAssetKey(type: string, ...identity: string[]): string {
   return recoveryDigest(
     JSON.stringify(['qwen-workspace-recovery-asset-v1', type, ...identity]),
   );
 }
 
+// 【補足】path が root 自身またはその配下にあるか（相対パスが '..' で始まらないか）を判定する。
 function inside(root: string, path: string): boolean {
   const name = relative(root, path);
   return (
@@ -74,6 +98,8 @@ function inside(root: string, path: string): boolean {
   );
 }
 
+// 【補足】バンドル内の相対パスとして安全か検証する（パストラバーサル対策）。
+// 空・NUL 文字・絶対パス・空セグメント（'a//b'）・'.' や '..' を含むものは invalid_bundle_path。
 function safeRelative(name: string): void {
   if (
     !name ||
@@ -85,6 +111,9 @@ function safeRelative(name: string): void {
   }
 }
 
+// 【補足】ファイルを 1 MiB ずつ読みながら SHA-256 とバイト数を計算する。
+// O_NOFOLLOW でシンボリックリンクを開かず、通常ファイルかつハードリンク数 1 のもののみ対象。
+// 読み込み前後で size / mtime / ctime が変わっていたら file_changed_during_read（読み込み中に書き換えられた）。
 async function fileDigest(
   path: string,
 ): Promise<{ byteLength: number; digest: string }> {
@@ -117,6 +146,8 @@ async function fileDigest(
   }
 }
 
+// 【補足】内部用: 扱えないエントリ（特殊ファイル、ハードリンク、外部を指すシンボリックリンク等）を表す例外。
+// constructor 引数の `readonly entryPath` はパラメータプロパティ（宣言とフィールド代入を兼ねる TS 構文）。
 class UnsupportedEntryError extends Error {
   constructor(
     code: string,
@@ -126,6 +157,8 @@ class UnsupportedEntryError extends Error {
   }
 }
 
+// 【補足】公開用: 元ワークスペースに、まだ記録（pin）されていない扱えないエントリがあったことを表す。
+// ワーカーはこれを受けて capture を invalidate し、理由とパスを標準エラーに出す。
 export class UnsupportedSourceEntryError extends Error {
   constructor(
     readonly entryPath: string,
@@ -135,6 +168,12 @@ export class UnsupportedSourceEntryError extends Error {
   }
 }
 
+// 【補足】root/name の 1 エントリを lstat（リンク自体の情報）で調べ、BundleEntry を作る。
+// - ディレクトリ: 種類とパーミッションのみ。
+// - 通常ファイル: fileDigest でサイズとダイジェストを付ける。
+// - シンボリックリンク: 相対パスのリンクで、解決先が boundary（比較対象ツリーのルート）内にある場合のみ許可。
+//   リンク切れ・ループ（ENOENT / ENOTDIR / ELOOP）も unsupported_symlink とする。
+// - それ以外（デバイス・FIFO 等）: unsupported_file_type。
 async function entry(
   root: string,
   name: string,
@@ -182,6 +221,8 @@ async function entry(
   throw new UnsupportedEntryError('unsupported_file_type', name);
 }
 
+// 【補足】root/name 以下を深さ優先で再帰的に走査し、BundleEntry を順に返す非同期ジェネレーター。
+// `yield*` は別のジェネレーターの出力をそのまま委譲する構文。boundary は既定でツリーのルート（シンボリックリンクの許容範囲）。
 async function* tree(
   root: string,
   name: string,
@@ -206,6 +247,9 @@ async function exists(path: string): Promise<boolean> {
   }
 }
 
+// 【補足】元ツリーの読み込みで出たエラーが「作業中に元が変化した（drift）」ことを示す種類かを判定する。
+// ファイル消失・パス構造の変化・リンクループ、および読み込み中の変更や扱えないエントリの出現などが該当。
+// 呼び出し側はこれを 'source_drift' エラーに変換し、capture を無効化する判断材料にする。
 function sourceReadDrift(error: unknown): boolean {
   return (
     ['ENOENT', 'ENOTDIR', 'ELOOP'].includes(
@@ -222,6 +266,9 @@ function sourceReadDrift(error: unknown): boolean {
   );
 }
 
+// 【補足】元ツリー（ワークスペースやファイル履歴）を走査する tree() のラッパー。
+// 扱えないエントリが、まだ記録（pin）されていないパスなら UnsupportedSourceEntryError に変換する
+// （＝元からサポート外のファイルがあった）。それ以外の drift 系エラーは 'source_drift' に変換する。
 async function* sourceTree(
   root: string,
   unpinned?: (entryPath: string) => Promise<boolean>,
@@ -248,6 +295,10 @@ async function sourceExists(path: string): Promise<boolean> {
   }
 }
 
+// 【補足】ローカルディスク上のリカバリーバンドル 1 つを表すクラス。
+// root: バンドルのルート（実パスであること）、operationId: 一時ファイル名に使う操作 ID、
+// mode: capture（作成）/ verify（検証）、rpc: 親プロセスへの RPC（asset の記録・参照に使う）。
+// メタデータの正（source of truth）は親側の asset ストアにあり、このクラスはディスク上の実物と突き合わせる役割。
 export class LocalRecoveryBundle {
   constructor(
     readonly root: string,
@@ -256,6 +307,14 @@ export class LocalRecoveryBundle {
     private readonly rpc: RecoveryRpc,
   ) {}
 
+  // 【補足】バンドルの前提条件を検証し、capture 時は必要なディレクトリを準備する。
+  //   1. バンドルルートが実パスのディレクトリであること。
+  //   2. sourceRoot / historyRoot が正規化済み絶対パスで、バンドルと互いに入れ子でないこと（overlapping_roots）。
+  //   3. capture 時は元ルートが実パスのディレクトリであることを確認。失敗した場合、既に記録済みの asset が
+  //      あれば（以前の試行で見えていた元が消えた）source_drift とする。
+  //   4. capture 時は file-history / authority / authority/objects / .w1-recovery を 0o700 で作成し、
+  //      ディレクトリの entry を記録、前回の同じ操作 ID の一時ファイル（.partial-<id>）を削除する。
+  //   5. verify 時は必要なディレクトリが全て揃っていることだけを確認する。
   async initialize(sourceRoot: string, historyRoot: string): Promise<void> {
     if ((await realpath(this.root)) !== this.root)
       throw new Error('invalid_bundle_root');
@@ -358,6 +417,8 @@ export class LocalRecoveryBundle {
     }
   }
 
+  // 【補足】asset（メタデータ）を親に記録する。親は既存の値があればそれを返すので、
+  // 返ってきた値が渡した値と（正規化 JSON で）一致しなければ asset_conflict。同じキーに異なる内容を書かせない。
   async asset(
     type: string,
     identity: string[],
@@ -369,6 +430,7 @@ export class LocalRecoveryBundle {
       throw new Error('asset_conflict');
   }
 
+  // 【補足】記録済み asset を取得する。無ければ（またはオブジェクトでなければ）missing_bundle_asset。
   async lookup(
     type: string,
     ...identity: string[]
@@ -385,6 +447,13 @@ export class LocalRecoveryBundle {
     await this.asset('entry', [value.path], value);
   }
 
+  // 【補足】元ツリー sourceRoot と、バンドル内のコピー candidate（例: 'workspace'）を比較し、各エントリを記録する。
+  //   1. 既に tree asset があれば（再試行時）recheckTree で元が変わっていないか確認。
+  //      tree は無いが entry が一部記録済みなら、記録済みの各 entry が元と一致するか確認。
+  //   2. 元ツリーを走査し、各エントリについて「記録済みなら一致すること」「コピー側に同じものがあること」を確認して記録。
+  //   3. 逆方向に、コピー側にしか無いエントリが無いことを確認（元に無ければ snapshot_source_mismatch か source_drift）。
+  //   4. 最後に件数入りの tree asset を記録する。
+  // エラーの使い分け: source_drift = 元が作業中に変わった、snapshot_source_mismatch = コピーが元と一致しない。
   async compareTree(sourceRoot: string, candidate: string): Promise<void> {
     const candidateRoot = join(this.root, candidate);
     if (!(await lstat(candidateRoot)).isDirectory())
@@ -440,6 +509,7 @@ export class LocalRecoveryBundle {
         ),
       })) === null;
     // Symlink resolution is relative to the complete tree, not to each parent.
+    // （シンボリックリンクの解決範囲は、各親ディレクトリではなくツリー全体を基準とする）
     for await (const original of sourceTree(sourceRoot, unpinned)) {
       const suffix = original.path.slice(basename(sourceRoot).length);
       const name = `${candidate}${suffix}`;
@@ -469,6 +539,7 @@ export class LocalRecoveryBundle {
       count++;
     }
     // Each candidate-only path must already have an original entry.
+    // （コピー側にしか無いように見えるパスは、すべて元側にも対応するエントリを持っていなければならない）
     for await (const copy of tree(this.root, candidate)) {
       const suffix = copy.path.slice(candidate.length);
       let original: BundleEntry;
@@ -499,6 +570,8 @@ export class LocalRecoveryBundle {
     });
   }
 
+  // 【補足】セッション 1 件分のファイル履歴（historyRoot/<sessionId>）を、バンドルの file-history/<sessionId> と比較・記録する。
+  // 元が無い場合: 以前は記録されていた → source_drift、コピーだけ存在する → snapshot_source_mismatch。
   async history(sessionId: string, historyRoot: string): Promise<void> {
     safeRelative(sessionId);
     if (sessionId.includes('/')) throw new Error('invalid_session_id');
@@ -515,6 +588,8 @@ export class LocalRecoveryBundle {
       throw new Error('snapshot_source_mismatch');
   }
 
+  // 【補足】元ツリーを再走査し、すべてのエントリが記録済み entry と一致し、件数も tree asset と一致するか確認する。
+  // capture の最後に呼ばれ、比較後に元が変更されていないこと（source_drift でないこと）を保証する。
   async recheckTree(sourceRoot: string, candidate: string): Promise<void> {
     let count = 0;
     for await (const original of sourceTree(sourceRoot)) {
@@ -534,6 +609,7 @@ export class LocalRecoveryBundle {
     if (count !== expected['count']) throw new Error('source_drift');
   }
 
+  // 【補足】ファイル履歴版の再確認。元が存在すれば recheckTree、存在しないのに記録があれば source_drift。
   async recheckHistory(sessionId: string, historyRoot: string): Promise<void> {
     safeRelative(sessionId);
     if (sessionId.includes('/')) throw new Error('invalid_session_id');
@@ -546,6 +622,10 @@ export class LocalRecoveryBundle {
     else if (saved !== null) throw new Error('source_drift');
   }
 
+  // 【補足】ワークスペース移行時、root（移行元または移行先）が記録済みの candidate ツリーと一致するか検証する。
+  // marker 指定時（移行先）は、workspace/.qwen-managed-storage.json だけは移行で書き換わる想定なので、
+  // 元と異なる場合は marker の digest / byteLength で上書きした期待値と比較する。
+  // 不一致は移行先なら migration_tree_mismatch、移行元なら source_drift。
   async verifyMigrationTree(
     root: string,
     candidate: string,
@@ -577,6 +657,8 @@ export class LocalRecoveryBundle {
     }
   }
 
+  // 【補足】セッション検証中に参照されたファイル履歴のバックアップファイルが、バンドル内に記録どおり存在するか確認する。
+  // 呼び出し元: workspace-recovery-worker.ts の sessionIO().verifyBackup。
   async backup(ownerSessionId: string, backupFileName: string): Promise<void> {
     safeRelative(ownerSessionId);
     safeRelative(backupFileName);
@@ -591,6 +673,8 @@ export class LocalRecoveryBundle {
     await this.recordEntry(actual);
   }
 
+  // 【補足】バイト列を内容アドレス（authority/objects/<sha256>）で保存し、そのパスを返す。
+  // capture 時のみ書き込み（同名が既にあれば内容一致を確認して再利用）、その後どちらのモードでも実物を検証・記録する。
   async blob(bytes: Buffer): Promise<string> {
     const name = `authority/objects/${recoveryDigest(bytes)}`;
     if (this.mode === 'capture')
@@ -611,6 +695,8 @@ export class LocalRecoveryBundle {
     return name;
   }
 
+  // 【補足】記録済みパスの blob を読み込み、パスがダイジェスト名と一致すること、サイズ上限（16 MiB）、
+  // 通常ファイル・ハードリンク数 1・サイズ・ダイジェストを検証してから返す。verify モードで使われる。
   async readBlob(
     name: unknown,
     digest: string,
@@ -641,6 +727,13 @@ export class LocalRecoveryBundle {
     }
   }
 
+  // 【補足】非同期イテラブルなチャンク列をファイルに書き出し、索引（BundleIndex）を返す。クラッシュ安全な手順:
+  //   1. 残っている同名の一時ファイル（<name>.partial-<operationId>）を削除。
+  //   2. O_CREAT | O_EXCL | O_NOFOLLOW（新規作成のみ・リンク不可）、0o600 で一時ファイルを開く。
+  //   3. チャンクを書きつつハッシュとサイズを計算し、fsync（handle.sync）で永続化。
+  //   4. 本ファイルが既にあれば内容一致を確認（不一致は bundle_object_conflict）、無ければ rename で原子的に配置。
+  //   5. 親ディレクトリも fsync して rename 自体を永続化する。
+  //   6. finally で一時ファイルを必ず片付ける。
   async publish(
     name: string,
     chunks: AsyncIterable<Buffer>,
@@ -699,6 +792,9 @@ export class LocalRecoveryBundle {
     }
   }
 
+  // 【補足】バンドル全体の棚卸し。トップレベルは workspace / file-history / authority / .w1-recovery 以外を許さず、
+  // .w1-recovery 内も宣言済みの 3 ファイルのみ許可（undeclared_bundle_entry）。各エントリが記録済み entry と一致するかを確認し、
+  // 実物の件数が親に記録された entry の総数と一致しなければ missing_bundle_entry。エントリ数を返す。
   async census(): Promise<number> {
     let count = 0;
     const directory = await opendir(this.root);
@@ -743,6 +839,7 @@ export class LocalRecoveryBundle {
     return count;
   }
 
+  // 【補足】索引どおりのファイル（ダイジェストとサイズ）がバンドル内に存在するか確認する（verify 用）。
   async checkIndex(expected: BundleIndex): Promise<void> {
     safeRelative(expected.path);
     const actual = await fileDigest(join(this.root, expected.path));
@@ -753,6 +850,7 @@ export class LocalRecoveryBundle {
       throw new Error('bundle_index_mismatch');
   }
 
+  // 【補足】.w1-recovery/manifest.json を読み、ダイジェストが期待値（親が保持する封印時の値）と一致すれば JSON として返す。
   async readManifest(digest: string): Promise<Record<string, unknown>> {
     const path = join(this.root, '.w1-recovery/manifest.json');
     const handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW);

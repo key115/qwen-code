@@ -30,9 +30,20 @@ import {
 } from './ui/popover';
 import styles from './UnavailableModelTooltip.module.css';
 
+// 【補足】このファイルの役割: モデル選択メニューで「利用できないモデル」の行にホバー/フォーカスしたとき、
+// 理由などを説明するポップオーバー（ツールチップ風カード）を表示する。
+// - 表示内容は 2 通り: (a) ホストアプリが渡す mount 関数で任意の DOM を描画（埋め込み側のカスタム UI）、
+//   (b) mount が無い/失敗した場合は model.tooltip の平文をフォールバック表示。
+// - 型と mount の契約は client/unavailableModels.ts。呼び出し元は client/components/ChatEditor.tsx。
+// - Radix UI の Popover（./ui/popover）を利用し、ホバー開閉の遅延・フォーカス管理を自前で制御する。
+
+// 【補足】ホバーしてから開くまで/離れてから閉じるまでの遅延（ミリ秒）。カーソルが一瞬横切っただけで
+// ちらつかないように、またカードへ移動する間に閉じないようにするため。
 const OPEN_DELAY_MS = 300;
 const CLOSE_DELAY_MS = 150;
 
+// 【補足】引数: model=対象の利用不可モデル、mount=カスタム描画関数（任意）、enabled=表示の可否、
+// side=ポップオーバーを出す方向、children=アンカーとなる要素（メニュー行）。
 export function UnavailableModelTooltip({
   model,
   mount,
@@ -46,6 +57,7 @@ export function UnavailableModelTooltip({
   side?: ComponentProps<typeof PopoverContent>['side'];
   children: ReactElement;
 }) {
+  // 【補足】表示できる内容（mount か tooltip 文字列）が無ければ開かない。
   const canOpen = enabled && Boolean(mount || model.tooltip);
   const [open, setOpen] = useState(false);
   const isOpen = open && canOpen;
@@ -60,6 +72,8 @@ export function UnavailableModelTooltip({
   const closeTimer = useRef<ReturnType<typeof setTimeout> | undefined>(
     undefined,
   );
+  // 【補足】現在マウント中のカスタム描画（どの mount 関数で作ったか＋その handle）を保持する。
+  // 同じ mount なら handle.update() で更新し、違えば dispose() して作り直すための判定に使う。
   const active = useRef<
     | {
         mount: WebShellUnavailableModelTooltipMount;
@@ -71,6 +85,8 @@ export function UnavailableModelTooltip({
     model.tooltip ?? null,
   );
 
+  // 【補足】依存配列が空の effect が「関数を返す関数」を返しているので、アンマウント時にだけ
+  // 開閉タイマーを解除する。
   useEffect(
     () => () => {
       clearTimeout(openTimer.current);
@@ -89,6 +105,8 @@ export function UnavailableModelTooltip({
     cancelClose();
     setOpen(false);
   }, []);
+  // 【補足】フォーカス先がアンカーかカード内にあるかを判定する。フォーカスがどちらかに残っている間は閉じない。
+  // getActiveElement() は shadow DOM 内のフォーカスまで降りて実際のフォーカス要素を返す。
   const containsFocus = (target: EventTarget | null) =>
     target instanceof Node &&
     (anchorRef.current?.contains(target) ||
@@ -108,6 +126,8 @@ export function UnavailableModelTooltip({
     }, CLOSE_DELAY_MS);
   };
 
+  // 【補足】カスタム描画の後始末。handle.dispose() が例外を投げても finally でホスト要素の
+  // 子ノードを必ず空にし、古い DOM が残らないようにする。
   const disposeHost = useCallback(() => {
     const previous = active.current;
     active.current = undefined;
@@ -119,6 +139,13 @@ export function UnavailableModelTooltip({
     }
   }, []);
 
+  // 【補足】カスタム描画のライフサイクル管理（描画前に同期実行される useLayoutEffect で、ちらつきを防ぐ）:
+  // 1. 閉じている → 破棄。 2. ホスト要素がまだ無い → 何もしない。
+  // 3. mount 無し → 破棄して tooltip 文字列を表示。
+  // 4. 同じ mount で既に描画済み → handle.update() で内容だけ更新。
+  // 5. それ以外 → 破棄してから mount() を呼び、null/undefined ならフォールバック、
+  //    update/dispose を持たない不正な handle なら例外にしてフォールバック。
+  // mount が例外を投げた場合も catch で平文フォールバックに戻す（ホスト側の不具合で UI を壊さない）。
   useLayoutEffect(() => {
     if (!isOpen) {
       disposeHost();
@@ -161,10 +188,17 @@ export function UnavailableModelTooltip({
     }
   }, [disposeHost, hostEl, mount, model, isOpen]);
 
+  // 【補足】アンマウント時にカスタム描画を破棄する（disposeHost をクリーンアップ関数として返す）。
   useLayoutEffect(() => disposeHost, [disposeHost]);
 
   const showFallback = fallbackText != null && fallbackText !== '';
 
+  // 【補足】開閉の操作:
+  // - マウスのホバー（pointermove）: OPEN_DELAY_MS 後に開く。タッチ操作やボタン押下中は無視。
+  // - クリック/フォーカス: 即座に開く（キーボード操作・タッチ端末向け）。
+  // - ポインタ離脱/ブラー: CLOSE_DELAY_MS 後、フォーカスがアンカー/カード内に無ければ閉じる。
+  // カード側は自動フォーカスを抑止し、click/pointerdown の伝播を止めて、背後のメニュー行の
+  // 選択処理が誤って走らないようにしている。
   return (
     <Popover
       open={isOpen}
@@ -221,6 +255,8 @@ export function UnavailableModelTooltip({
         onFocusOutside={(event) => {
           // A PopoverAnchor has no trigger for Radix to exempt, so WebKit
           // re-focusing the tapped row would dismiss the hint as focus-outside.
+          // （PopoverAnchor には Radix が除外対象とするトリガーが無いため、WebKit がタップされた行に
+          // フォーカスを戻すと、それが「外側へのフォーカス」と判定されてヒントが閉じてしまう。）
           if (containsFocus(event.target)) event.preventDefault();
         }}
         onPointerEnter={cancelClose}

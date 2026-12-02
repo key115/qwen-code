@@ -17,6 +17,14 @@ import {
 } from './web-shell-preauth.js';
 export { resolveWebShellDir } from './web-shell-resolver.js';
 
+// 【補足】このファイルの役割: qwen serve（デーモン）が Web Shell（ブラウザ UI）の HTML と
+// 静的アセットを配信するための express ルート登録と、セキュリティヘッダー（CSP、
+// Permissions-Policy、X-Frame-Options 等）の組み立てを行う。
+// - 主な呼び出し元: serve/server.ts（mountWebShellAssets / mountWebShellSpaFallback）、
+//   serve/managed-web-serve.ts（mountWebShellAssets）。
+// - 認証前に応答してよいかの判定は ./web-shell-preauth.ts、アセット置き場の探索は
+//   ./web-shell-resolver.ts に分離されている（ここから再エクスポート）。
+
 /**
  * Content-Security-Policy for the Web Shell HTML shell.
  *
@@ -30,10 +38,28 @@ export { resolveWebShellDir } from './web-shell-resolver.js';
  * still block clickjacking. Tightening `script-src` (drop `'unsafe-inline'`
  * via a hash, externalise the inline patch) is a follow-up, not a blocker for
  * a loopback-default local tool.
+ *
+ * 日本語
+ * Web Shell の HTML シェル用 Content-Security-Policy（CSP）。
+ *
+ * `default-src 'none'` の静的ページより意図的に緩くしてある。実際の UI は、同一オリジンの
+ * モジュールスクリプトに加えて `index.html` に埋め込まれたインラインの performance.measure
+ * パッチを読み込み、shiki/mermaid（eval + wasm + blob ワーカー）を実行し、katex の
+ * フォント/画像を `data:` で取得し、SSE をストリーム受信する（`connect-src 'self'` に加え、
+ * `remoteDaemonConnectOrigins` で検証済みの `?daemon=` オリジン。クライアントは未使用の
+ * オリジンへ接続する前にユーザーに確認する）。`frame-ancestors 'none'` +
+ * `X-Frame-Options: DENY` で引き続きクリックジャッキングは防ぐ。`script-src` の強化
+ * （ハッシュで `'unsafe-inline'` を外す、インラインパッチを外部化する）は今後の課題であり、
+ * 既定でループバック（127.0.0.1）にバインドするローカルツールにとっては阻害要因ではない。
+ *
+ * 【補足】ここには connect-src / frame-src / frame-ancestors を含めず、
+ * buildWebShellCsp() がリクエストごとに追加する。
  */
 const WEB_SHELL_CSP_DIRECTIVES = [
   "default-src 'self'",
   // Export previews embed SRI-verified assets as data URLs; child frames stay offline.
+  // エクスポートのプレビューは SRI（Subresource Integrity）検証済みのアセットを data URL として
+  // 埋め込む。子フレームはオフラインのまま（外部通信しない）。
   "script-src 'self' 'unsafe-inline' 'unsafe-eval' 'wasm-unsafe-eval' data:",
   "style-src 'self' 'unsafe-inline' data:",
   "font-src 'self' data:",
@@ -43,9 +69,14 @@ const WEB_SHELL_CSP_DIRECTIVES = [
   // base-uri does NOT fall back to default-src; lock it so an injected <base>
   // (the SPA renders AI-generated markdown) cannot repoint relative URLs to an
   // attacker origin.
+  // base-uri は default-src にフォールバックしない。そのため明示的に固定し、注入された <base>
+  // （SPA は AI が生成した markdown を描画する）が相対 URL を攻撃者のオリジンへ向け直せないようにする。
   "base-uri 'none'",
 ];
 
+// 【補足】Permissions-Policy ヘッダーの値。ブラウザ機能の利用可否を宣言する。
+// `()` は全面禁止、`(self)` は同一オリジンのみ許可。マイクは音声入力（voice-ws.ts 経由の
+// 文字起こし）のため同一オリジンに許可している。
 export function buildWebShellPermissionsPolicy(): string {
   return [
     'camera=()',
@@ -63,6 +94,17 @@ export function buildWebShellPermissionsPolicy(): string {
  * origins are allowed to frame the shell so the extension can host the UI in a
  * Chrome side panel (issue #5626); X-Frame-Options is dropped in that case
  * since it can't express an allowlist.
+ *
+ * 日本語
+ * Web Shell の CSP を組み立てる。`frame-ancestors` の既定は `'none'`（呼び出し側も
+ * `X-Frame-Options: DENY` を設定）で、クリックジャッキングを防ぐ。デーモンが
+ * `--allow-origin chrome-extension://<id>` 付きで起動された場合は、その拡張機能の
+ * オリジンにシェルの埋め込み（iframe 化）を許可し、拡張機能が Chrome のサイドパネルで
+ * UI をホストできるようにする（issue #5626）。その場合 X-Frame-Options は許可リストを
+ * 表現できないので送らない。
+ *
+ * 【補足】connectOrigins は connect-src（fetch/SSE/WebSocket の接続先）に追加するオリジン。
+ * `https://unpkg.com/@qwen-code/` は常に許可されている（パッケージ配布物の取得用【推測】）。
  */
 export function buildWebShellCsp(
   frameAncestors: readonly string[] = [],
@@ -72,6 +114,7 @@ export function buildWebShellCsp(
     ? `frame-ancestors ${frameAncestors.join(' ')}`
     : "frame-ancestors 'none'";
   // PDF attachments use blob URLs; live previews pin their own child source.
+  // PDF 添付は blob URL を使う。ライブプレビューは自身の子フレームの読み込み元を固定する。
   const frameSrc = 'frame-src http: https: blob:';
   const connectSrc = [
     "connect-src 'self'",
@@ -97,6 +140,24 @@ export function buildWebShellCsp(
  * real sockets: 18 divergences under `extended`, 0 under `simple`, 0 after this
  * change under either. Reading the raw query with the client's own parser drops
  * the dependency on that setting altogether.
+ *
+ * 日本語
+ * `?daemon=` の値を、`req.query` ではなくクライアントと同じパーサーで読み取る。
+ *
+ * これは設定への依存に対する堅牢化であり、現存する不具合の修正ではない。
+ * Express 5 は `query parser` の既定が `'simple'`（Node の `querystring`）で、本リポジトリは
+ * これを一切設定していないので、`req.query['daemon']` が `qs` の角括弧折り畳みを目にする
+ * ことはなく、以前の読み方でもブラウザが送りうるあらゆる形でクライアントと一致していた。
+ * しかし `'extended'` では一致しなかった: `qs` は `?daemon[]=x` を `{ daemon: ['x'] }` に
+ * 折り畳むが、クライアントの `URLSearchParams.get('daemon')` はこのキーを返さないため、
+ * `raw[0]` を採用するとクライアントが解析していないオリジンに `connect-src` を許可して
+ * しまう — さらに `?daemon[]=A&daemon=B` では A を許可しつつクライアントは B に接続し、
+ * クライアント自身の接続先が CSP でブロックされる。実ソケットに対し 38 種のクエリ文字列で
+ * 測定した結果: `extended` で 18 件の食い違い、`simple` で 0 件、この変更後はどちらでも 0 件。
+ * クライアント自身のパーサーで生のクエリを読むことで、この設定への依存を完全に取り除く。
+ *
+ * 【補足】`?daemon=` は Web Shell が別ホストのデーモンに接続するためのパラメーター。
+ * 値の検証は remoteDaemonConnectOrigins() が行う。
  */
 export function requestedDaemonParam(originalUrl: string): string | null {
   const queryStart = originalUrl.indexOf('?');
@@ -111,6 +172,13 @@ export function requestedDaemonParam(originalUrl: string): string | null {
  * parser for the same reasons as `requestedDaemonParam`; `getAll` keeps every
  * repeated value, and each value is validated individually by
  * `remoteDaemonConnectOrigins`.
+ *
+ * 日本語
+ * ページが同時に接続する追加デーモンを指定する、繰り返し可能な `?fanout=` の値
+ * （マルチデーモン表示、#13727）。`requestedDaemonParam` と同じ理由でクライアント自身の
+ * パーサーで読む。`getAll` で繰り返された値をすべて保持し、各値は
+ * `remoteDaemonConnectOrigins` で個別に検証される。
+ * 【補足】`[...new Set(values)]` は重複除去のイディオム（順序は最初の出現順で保たれる）。
  */
 export function requestedFanoutParams(originalUrl: string): string[] {
   const queryStart = originalUrl.indexOf('?');
@@ -120,6 +188,13 @@ export function requestedFanoutParams(originalUrl: string): string[] {
   return [...new Set(values)];
 }
 
+// 【補足】クエリで指定されたリモートデーモン URL を検証し、CSP の connect-src に追加する
+// オリジン（http(s) と、対応する ws(s)）を返す。次のいずれかに当たれば空配列（許可しない）:
+// - http/https 以外、ユーザー名/パスワード付き、パスが `/` 以外、クエリ/フラグメント付き
+// - ホスト名に CSP ヘッダーを壊しうる文字（空白や `;` 等）が含まれる
+// - 角括弧付き IPv6 ホスト（下記コメント参照）
+// - URL として解析できない（new URL が例外を投げる）
+// CSP ヘッダー注入（任意のディレクティブを差し込まれること）を防ぐための厳格な検証。
 export function remoteDaemonConnectOrigins(value: string | null): string[] {
   if (!value) return [];
   try {
@@ -141,6 +216,10 @@ export function remoteDaemonConnectOrigins(value: string | null): string[] {
     // connection. The client gate rejects a remote bracketed target for the
     // same reason; when the page itself is served from that origin, 'self'
     // already covers the connection.
+    // 角括弧付きの IPv6 ホストは CSP の host-source として有効でない（CSP3 の host-part は
+    // '['、']'、':' を含まない）。無効なソース式は無視され、connect-src の残りは有効なままなので、
+    // これで接続が許可されることはない。クライアント側のゲートも同じ理由でリモートの角括弧付き
+    // 接続先を拒否する。ページ自体がそのオリジンから配信されている場合は 'self' がすでに接続を許可している。
     if (url.hostname.startsWith('[')) return [];
     const websocket = new URL(url.origin);
     websocket.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
@@ -150,7 +229,7 @@ export function remoteDaemonConnectOrigins(value: string | null): string[] {
   }
 }
 
-/** Default (no-framing) Web Shell CSP. */
+/** Default (no-framing) Web Shell CSP. （既定の（iframe 埋め込み不可の）Web Shell CSP） */
 export const WEB_SHELL_CSP = buildWebShellCsp();
 
 // The pre-auth discriminators live in the dependency-light
@@ -158,6 +237,12 @@ export const WEB_SHELL_CSP = buildWebShellCsp();
 // (`server/self-origin.ts`) can use them without eagerly loading this
 // module's express-static/CSP machinery. Re-exported here because this
 // module remains their canonical import for the runtime app.
+//
+// 日本語
+// 認証前判定関数は依存の少ない `web-shell-preauth.ts` に置いてあり、serve の高速パス用
+// 静的クロージャ（`server/self-origin.ts`）が本モジュールの express-static/CSP の仕組みを
+// 先行ロードせずに使えるようにしている。実行時アプリにとっての正式な import 元は
+// 引き続き本モジュールなので、ここで再エクスポートする。
 export {
   isDocumentNavigation,
   isPreAuthWebShellRequest,
@@ -168,6 +253,18 @@ export {
  * headers + a no-cache policy (a redeploy changes the hashed asset names
  * index.html references, so a stale shell would point at missing chunks; the
  * asset files themselves are immutable).
+ *
+ * 日本語
+ * Web Shell ディレクトリ用の `index.html` 応答関数を作る。セキュリティヘッダーと
+ * no-cache ポリシーを設定する（再デプロイで index.html が参照するハッシュ付きアセット名が
+ * 変わるため、古いシェルがキャッシュされると存在しないチャンクを指してしまう。
+ * アセットファイル自体は不変）。
+ *
+ * 【補足】引数:
+ * - frameAncestors: iframe 埋め込みを許可するオリジン（Chrome 拡張機能など）
+ * - desktopRelayEnabled: true ならデスクトップ中継（127.0.0.1:47821）への接続を CSP で許可
+ * - managedApp: true なら管理アプリモード。リモートデーモン接続を許可せず、HTML に
+ *   `<meta name="qwen-managed-app">` を差し込んで返す（クライアントにモードを伝えるため）
  */
 function createSendIndex(
   webShellDir: string,
@@ -202,6 +299,11 @@ function createSendIndex(
         // the MCP App inner iframe is opaque-origin, so those grants cannot
         // work there, and this header also blocks delegating them to the
         // cross-origin sandbox.
+        // `microphone=(self)` により、同一オリジンの Web Shell 文書が音声入力のためにマイクを
+        // 要求できる（`microphone=()` の空の許可リストだとプロンプトすら表示されない）。
+        // カメラ/位置情報は無効のまま: MCP App の内側 iframe は不透明オリジン（opaque origin）
+        // なのでそこでは許可が機能せず、このヘッダーはクロスオリジンのサンドボックスへの
+        // 委譲もブロックする。
         'Permissions-Policy',
         buildWebShellPermissionsPolicy(),
       )
@@ -209,9 +311,13 @@ function createSendIndex(
     // X-Frame-Options can't express an allowlist, so only send the hard DENY
     // when no extension is permitted to frame the shell; otherwise CSP
     // frame-ancestors (set above) governs framing.
+    // X-Frame-Options は許可リストを表現できないので、シェルの埋め込みを許可された拡張機能が
+    // 無いときだけ厳格な DENY を送る。それ以外は（上で設定した）CSP の frame-ancestors が埋め込みを制御する。
     if (frameAncestors.length === 0) {
       res.set('X-Frame-Options', 'DENY');
     }
+    // 【補足】管理アプリモードでは HTML を読み込み、</head> の直前に meta タグを挿入して返す。
+    // `void` は Promise を意図的に待たない（fire-and-forget）ことを示す。
     if (managedApp) {
       void readFile(indexPath, 'utf8')
         .then((html) => {
@@ -238,6 +344,10 @@ function createSendIndex(
     // The `send` library defaults to 'ignore' which returns a 404 for any
     // path containing a segment starting with '.', breaking users who
     // installed qwen via nvm.
+    // `dotfiles: 'allow'` が必要なのは、解決済みパスがドットで始まるディレクトリを通る場合が
+    // あるため（例: ~/.nvm/.../web-shell/index.html）。`send` ライブラリの既定は 'ignore' で、
+    // '.' で始まるセグメントを含むパスには 404 を返すため、nvm で qwen をインストールした
+    // ユーザーで動かなくなってしまう。
     res.sendFile(
       indexPath,
       { cacheControl: false, dotfiles: 'allow' },
@@ -246,6 +356,9 @@ function createSendIndex(
         // Log filesystem failures so an operator can see why the shell stopped
         // loading (EACCES/ESTALE on a network mount, a permissions change, or
         // a partial deploy).
+        // ファイルシステムの失敗をログに出し、シェルが読み込めなくなった理由を運用者が
+        // 確認できるようにする（ネットワークマウント上の EACCES/ESTALE、権限変更、
+        // 不完全なデプロイなど）。
         writeStderrLine(
           `qwen serve: Web Shell index send failed: ${err instanceof Error ? err.message : String(err)}`,
         );
@@ -255,6 +368,8 @@ function createSendIndex(
           // Failed mid-stream (truncated/corrupt index.html): end the
           // half-written response instead of leaving the client on a 200 with a
           // partial body.
+          // ストリーム途中で失敗した（index.html が途中で切れた/壊れた）場合は、書きかけの
+          // レスポンスを終了させ、クライアントが 200 と不完全な本文のまま待たされないようにする。
           res.end();
         }
       },
@@ -284,6 +399,31 @@ function createSendIndex(
  * deferred-runtime gate; keep the two in sync.
  *
  * Caller must have already verified `webShellDir` exists.
+ *
+ * 日本語
+ * Web Shell の静的アセットを `bearerAuth` より前にマウントする。シェルは秘密情報を含まず、
+ * ブラウザは `<script src>` のサブリソースやアドレスバー遷移に `Authorization` ヘッダーを
+ * 付けられないため、これらに認証をかけても UI が壊れるだけである。フロントエンド自身の
+ * API 呼び出しは引き続き `getDaemonAuthHeaders()` で bearer を付ける。
+ *
+ *  - `GET /assets/*` — ハッシュ付きの不変なビルドチャンク（長期キャッシュ）。
+ *  - `GET /` — 常に HTML シェル（`curl /` でも UI が表示される）。
+ *  - `GET /session/:id` と `WEB_SHELL_PAGE_PATHS` の完全一致ページパスへの
+ *    文書ナビゲーション — HTML シェル。フロントエンドが bearer ヘッダーを付ける前の
+ *    ブラウザのリロードでも読み込めるようにする。
+ *  - `GET /manifest.webmanifest` と `GET /sw.js` — 公開 PWA メタデータとオリジン単位の
+ *    サービスワーカー。毎回再検証される。
+ *
+ * `GET /mcp-app-sandbox` は `mountMcpAppSandbox` がマウントする別の認証前ルート
+ * （シェル HTML ではなく iframe プロキシ）。
+ *
+ * `isPreAuthWebShellRequest` は遅延ランタイムゲート向けにこれと同じ範囲を表現している。
+ * 両者を同期させること。
+ *
+ * 呼び出し側は `webShellDir` の存在を確認済みであること。
+ *
+ * 【補足】express ではミドルウェア/ルートは登録順に評価されるため、「bearerAuth より前に
+ * 登録する」ことがそのまま「認証なしで応答する」ことを意味する（server.ts 側の登録順に依存）。
  */
 export function mountWebShellAssets(
   app: Application,
@@ -308,6 +448,11 @@ export function mountWebShellAssets(
         // Vite content hashes are the only safe basis for immutable caching.
         // Future unhashed assets therefore revalidate by default instead of
         // silently inheriting a one-year lifetime.
+        // 不変キャッシュの安全な根拠になるのは Vite のコンテンツハッシュだけ。そのため将来
+        // ハッシュの無いアセットが追加されても、黙って 1 年のキャッシュ期間を引き継ぐのではなく
+        // 既定で再検証させる。
+        // 【補足】正規表現は「-（8 文字以上の英数字等）.拡張子」で終わるファイル名
+        // （例: index-AbC123xy.js）をハッシュ付きとみなす。
         const contentAddressed = /-[a-zA-Z0-9_-]{8,}\.[^.]+$/u.test(fileName);
         res.setHeader(
           'Cache-Control',
@@ -322,9 +467,16 @@ export function mountWebShellAssets(
   // with a 200 index.html. (express.static's own `fallthrough: false` can't be
   // used: it forwards a 404 error to the catch-all error handler, which turns
   // it into a 500.)
+  // ここに来てもまだ /assets 配下のリクエストは、存在しないチャンク（例: 再デプロイ後の古い
+  // ハッシュ名）である。SPA フォールバックに到達させず、きれいな 404 を返す（フォールバックは
+  // ブラウザの /assets/<任意> への遷移に 200 の index.html を返してしまう）。
+  // （express.static 自身の `fallthrough: false` は使えない: 404 エラーを末尾の共通
+  // エラーハンドラーへ渡し、そこで 500 に変わってしまうため。）
   app.use('/assets', (req: Request, res: Response) => {
     // Quiet by default (a redeploy can briefly 404 many stale chunks); surface
     // it under serve debug mode so a white-screen shell has a diagnostic trail.
+    // 既定では静かにする（再デプロイ直後は古いチャンクが一時的に大量に 404 になりうる）。
+    // serve のデバッグモードでは出力し、画面が真っ白になったシェルの診断手がかりを残す。
     if (isServeDebugMode()) {
       writeStderrLine(
         `qwen serve: Web Shell asset not found: ${req.originalUrl}`,
@@ -341,6 +493,9 @@ export function mountWebShellAssets(
     },
   );
   // Process-global public PWA files carry no daemon credentials or workspace data.
+  // プロセス全体で共通の公開 PWA ファイルで、デーモンの認証情報もワークスペースのデータも含まない。
+  // 【補足】for...of と分割代入で各アセット定義（route, contentType, serviceWorkerAllowed）を取り出し、
+  // それぞれにルートを登録する。sendFile の失敗は 404（ファイル無し）と 500（その他）に分けて応答する。
   for (const {
     route,
     contentType,
@@ -399,6 +554,25 @@ export function mountWebShellAssets(
  * Only GET/HEAD document navigations are claimed; API fetches send
  * `Accept: application/json`, fail `isDocumentNavigation`, and fall through to
  * the standard JSON 404.
+ *
+ * 日本語
+ * 上で明示的にマウントしていないルート向けに、SPA のディープリンク用フォールバックを
+ * マウントする。すべての API ルートの後 — エラーハンドラーの直前 — に登録するので、
+ * 実在するルートは（その `bearerAuth` による 401 も含めて）常に優先され、本当に 404 となる
+ * リクエストだけがシェルに落ちてくる。
+ *
+ * これがトークン保護されたデーモンを健全に保つ仕組みである: 攻撃者が制御する
+ * `Accept: text/html` 付きで認証必須ルート（例: 非ループバックにバインドした場合の
+ * `/capabilities`、`/health`）へ遷移しても、このシェルではなくそのルートの本来の応答 / 401 に
+ * 当たる。実ルートが先に実行されるので、パスごとの拒否リストは不要。例外は完全一致ページと
+ * `/session/:id` への文書ナビゲーションで、これらはブラウザのリロードでシェルを読めるよう
+ * `mountWebShellAssets` が認証より前に引き受ける。それでも安全なのは、ルートが完全一致の
+ * ページか単一のセッションパスセグメントにしか一致せず、文書ナビゲーションにしか応答せず、
+ * JSON API の fetch（`/goals` を含む）を決して引き受けないためである。`/session/:id/status`
+ * のような API サブパスは引き続き `bearerAuth` に当たる。
+ *
+ * 引き受けるのは GET/HEAD の文書ナビゲーションだけ。API の fetch は
+ * `Accept: application/json` を送るので `isDocumentNavigation` を通らず、標準の JSON 404 に落ちる。
  */
 export function mountWebShellSpaFallback(
   app: Application,
@@ -418,6 +592,8 @@ export function mountWebShellSpaFallback(
     if (!isDocumentNavigation(req)) return next();
     // Debug-only: lets an operator see deep-link navigations falling through to
     // the shell vs. hitting real routes (routing-misconfig / proxy diagnosis).
+    // デバッグ時のみ: ディープリンク遷移がシェルに落ちたのか実ルートに当たったのかを運用者が
+    // 確認できるようにする（ルーティング設定ミスやプロキシの診断用）。
     if (isServeDebugMode()) {
       writeStderrLine(
         `qwen serve: Web Shell SPA fallback served for ${req.method} ${req.originalUrl}`,

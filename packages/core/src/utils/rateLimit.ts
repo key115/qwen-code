@@ -13,7 +13,7 @@ import { getRetryDelayMs } from './retryPolicy.js';
 // HTTP エラーだけでなく、ストリーミング（SSE）途中で届くエラーフレームや、JSON 文字列を埋め込んだメッセージ
 // など、プロバイダーごとにばらばらな形状を吸収するのが主な仕事。
 // 主な呼び出し元: packages/core/src/core/llm-chat.ts（ストリーム側のレート制限リトライ）、
-// utils/retry.ts と utils/retryErrorClassification.ts（リトライ可否の判定）、
+// utils/retryErrorClassification.ts（リトライ可否の判定）、utils/errorParsing.ts（エラー表示の整形）、
 // core/openaiContentGenerator/errorHandler.ts・pipeline.ts（エラー詳細のログ出力）。
 
 // Known rate-limit error codes across providers.

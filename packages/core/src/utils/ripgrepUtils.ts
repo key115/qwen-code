@@ -10,7 +10,8 @@
 // 3. 子プロセスとして rg を実行し、タイムアウト・出力上限・中断・スレッド生成失敗（EAGAIN）を分類する
 //    EAGAIN の場合だけ、スレッド数 1 で 1 回だけ再試行する
 // 主な呼び出し元: packages/core/src/tools/ripGrep.ts（GrepTool の runRipgrep）、
-// packages/core/src/config/config.ts と packages/cli/src/ui/commands/doctorChecks.ts（canUseRipgrep）。
+// packages/core/src/config/config.ts、packages/cli/src/ui/commands/doctorChecks.ts、
+// packages/cli/src/utils/userStartupWarnings.ts（canUseRipgrep）。
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { execFile } from 'node:child_process';
@@ -743,7 +744,8 @@ function shouldDropLastLine(
 }
 
 // 【補足】復旧情報オブジェクトを組み立てる。undefined の項目はプロパティ自体を付けない
-// （exactOptionalPropertyTypes 対策のため、と思われる【推測】）。
+// （【推測】テストの toEqual 比較やテレメトリー出力で余計なキーを出さないため。
+// packages/core の tsconfig では exactOptionalPropertyTypes は有効になっていない）。
 function createRecoveryMetadata(
   selection: RipgrepSelection,
   options: {

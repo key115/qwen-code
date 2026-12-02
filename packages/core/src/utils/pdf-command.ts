@@ -24,7 +24,8 @@ export function pdfDescriptorPath(): string {
 
 // 【補足】command を spawn し、fileHandle を fd 3 として渡して実行する。child_process.execFile に似た
 // 結果（stdout/stderr/終了コード）を返すが、次の点が独自:
-// - 例外で reject せず、失敗・中断・タイムアウト・出力超過はすべて code=1 として resolve する。
+// - 実行開始後は reject せず、失敗・中断・タイムアウト・出力超過はすべて code=1 として resolve する
+//   （ただし未対応プラットフォームや開始前から中断済みの場合は、冒頭で例外を投げて reject になる）。
 // - maxBuffer（既定 1MiB）を超えた出力は切り捨て、maxBufferExceeded=true にしてプロセスを停止する。
 // - 停止は SIGTERM → 100ms 後に SIGKILL の 2 段階。
 export async function execPDFCommandFromHandle(

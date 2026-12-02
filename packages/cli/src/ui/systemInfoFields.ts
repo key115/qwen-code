@@ -11,19 +11,28 @@ import {
   resolveMetadataKey,
 } from '@qwen-code/qwen-code-core';
 
+// 【補足】このファイルの役割: ./systemInfo.ts が収集したシステム情報（ExtendedSystemInfo）を、
+// 画面表示用の「ラベル + 値」の配列に整形する。値が空の項目は表示しない。
+// 主な呼び出し元: components/AboutBox.tsx（/about の表示）、opentui/dialogs-settings.tsx、
+// commands/bugCommand.ts（/bug の報告本文）。redactProxy は opentui/item-projection.ts からも使われる。
+
 /**
  * Field configuration for system information display
+ * （システム情報表示用のフィールド設定）
  */
 export interface SystemInfoField {
   label: string;
   key: keyof ExtendedSystemInfo;
 }
 
+// 【補足】実際に表示する 1 行分（翻訳済みラベルと整形済みの値）。
 export interface SystemInfoDisplayField {
   label: string;
   value: string;
 }
 
+// 【補足】表示順に各フィールドを組み立てる。t() は i18n の翻訳関数（ラベルを表示言語に変換）。
+// 'LSP' は固有名なので翻訳しない。Fast Model が未設定ならメインモデルを表示する。
 export function getSystemInfoFields(
   info: ExtendedSystemInfo,
 ): SystemInfoDisplayField[] {
@@ -47,6 +56,7 @@ export function getSystemInfoFields(
   return fields;
 }
 
+// 【補足】値が空文字のときは追加しない（未取得の情報を空欄で表示しないため）。
 function addField(
   fields: SystemInfoDisplayField[],
   label: string,
@@ -90,6 +100,12 @@ function formatOsRelease(release: string): string {
   return `(${release})`;
 }
 
+// 【補足】認証方式の表示名を決める。判定順は
+// 1. 'qwen-subscription' → "Qwen Subscription"
+// 2. Base URL と API キーの環境変数名から既知のプロバイダー（コア側の管理プロバイダー定義）に一致すれば
+//    そのプロバイダー名
+// 3. 'oauth' で始まる、または 'qwen-oauth' → "Qwen OAuth"
+// 4. それ以外 → "API Key - <認証種別>"
 function formatAuth(info: ExtendedSystemInfo): string {
   if (!info.selectedAuthType) {
     return '';
@@ -117,6 +133,7 @@ function formatAuth(info: ExtendedSystemInfo): string {
   return `API Key - ${info.selectedAuthType}`;
 }
 
+// 【補足】OAuth 認証では Base URL はユーザーが指定したものではないため表示しない。
 function formatBaseUrl(info: ExtendedSystemInfo): string {
   if (!info.selectedAuthType || !info.baseUrl) {
     return '';
@@ -139,6 +156,9 @@ function formatProxy(proxy?: string): string {
   return redactProxy(proxy);
 }
 
+// 【補足】プロキシ URL に含まれる認証情報（http://user:pass@host のユーザー名・パスワード）を
+// "***" に置き換える。/bug の報告などに秘密情報が漏れないようにするためのセキュリティ対策。
+// URL として解析できない文字列の場合は、正規表現で "//...@" 部分をまとめて伏せ字にするフォールバックを行う。
 export function redactProxy(proxy: string): string {
   try {
     const url = new URL(proxy);

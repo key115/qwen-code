@@ -4,6 +4,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: ワークフロー機能のツール（WorkflowTool）の登録条件と、
+// サブエージェントに渡さないツール一覧（EXCLUDED_TOOLS_FOR_SUBAGENTS、
+// packages/core/src/agents/runtime/agent-core.ts）の回帰テスト。
+// Config.createToolRegistry() は isWorkflowsEnabled() が true のときだけ WORKFLOW ツールを登録する。
+// 有効化は環境変数 QWEN_CODE_ENABLE_WORKFLOWS / 設定（setWorkflowsEnabled）で、QWEN_CODE_DISABLE_WORKFLOWS=1 が最優先で無効化する。
+// 同じモック構成で Config の判定そのものを確認するのは config.workflows.test.ts。
+
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import type { Mock } from 'vitest';
 
@@ -11,6 +18,9 @@ import type { Mock } from 'vitest';
 //
 // 日本語
 // Config のコンストラクターで使う共通モック。
+// 【補足】引数なしの vi.mock('node:fs') は自動モック（全エクスポートを空のモック関数に置換）。
+// 戻り値は下の beforeEach で必要な分だけ設定する。テレメトリ・LLM 生成器・スキル・サブエージェント・IDE 連携なども
+// 外部に触れないスタブに差し替え、Config の生成とツールレジストリ作成だけを動かす。
 vi.mock('node:fs');
 vi.mock('node:fs/promises');
 vi.mock('../telemetry/index.js', () => ({
@@ -100,6 +110,8 @@ const baseParams: ConfigParameters = {
 describe('WorkflowTool registration', () => {
   const originalEnv = { ...process.env };
 
+  // 【補足】自動モックされた fs の各関数に、ディレクトリが存在し中身は空、書き込みは何もしない、という振る舞いを設定する。
+  // afterEach ではテストで触った 2 つの環境変数だけを元の値（未設定なら削除）に戻す。
   beforeEach(() => {
     (fs.existsSync as Mock).mockReturnValue(true);
     (fs.readdirSync as Mock).mockReturnValue([]);
@@ -128,6 +140,8 @@ describe('WorkflowTool registration', () => {
     }
   });
 
+  // 【補足】既定（環境変数なし）では登録されない／ENABLE=1 で登録される／DISABLE=1 は設定で有効にしても登録させない、の 3 通り。
+  // skipDiscovery: true で MCP 等の外部ツール探索を省く。
   it('is NOT registered when isWorkflowsEnabled() is false', async () => {
     delete process.env['QWEN_CODE_ENABLE_WORKFLOWS'];
     delete process.env['QWEN_CODE_DISABLE_WORKFLOWS'];
@@ -172,6 +186,9 @@ describe('WorkflowTool registration', () => {
 // Workflow ツールを再び呼べてはならない。無制限に O(k^n) で展開するため。
 // この検証がなければ、`ToolNames.WORKFLOW` の改名や除外項目の誤削除で
 // 再帰が知らないうちに可能になる。
+// 【補足】下の各テストは agent-core.js を動的 import（await import(...)）して、除外集合に特定のツールが含まれることを確認する。
+// Workflow 以外にも、成果物（artifact）ツール、TodoWrite（親セッションの TODO を子が書き換えないため【推測】）、
+// メモリの検索・管理ツールがサブエージェントから除外されていることを固定している。
 describe('Workflow anti-recursion guard', () => {
   it('ToolNames.WORKFLOW is in EXCLUDED_TOOLS_FOR_SUBAGENTS', async () => {
     const { EXCLUDED_TOOLS_FOR_SUBAGENTS } = await import(

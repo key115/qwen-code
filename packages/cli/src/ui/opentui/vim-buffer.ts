@@ -6,7 +6,16 @@
 
 import type { VimBuffer } from '../hooks/vim.js';
 
-/** Keep the entry's parser state while composers mount and unmount. */
+// 【補足】このファイルの役割: Vim モード（../hooks/vim.ts の useVim）に渡す VimBuffer の
+// 「転送用プロキシ」を作る。全プロパティ・メソッドを、呼ばれた時点で getBuffer() が返す
+// 実バッファへ委譲する。
+// 呼び出し元: ./start-opentui-ui.tsx（アプリ全体で 1 つの Vim 状態を持つ）、
+// ./input-prompt.tsx（入力欄ごとのバッファ。handleInput 等を上書きして使う）。
+// 【補足】入力欄（composer）がマウント/アンマウントで作り直されても、useVim 側が保持する
+// オブジェクトは同じこのプロキシなので、Vim のパーサー状態（入力途中のコマンドなど）が失われない。
+// `get text() {...}` はゲッター（getter）構文で、プロパティ参照のたびに最新の実バッファの値を返す。
+
+/** Keep the entry's parser state while composers mount and unmount. （入力欄（composer）がマウント・アンマウントされても、入口側のパーサー状態を保持する） */
 export function createVimBuffer(getBuffer: () => VimBuffer): VimBuffer {
   return {
     get text() {

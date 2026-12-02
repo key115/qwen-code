@@ -494,7 +494,8 @@ export type PDFTextResult =
  *
  * @param filePath PDF ファイルのパス（実際の引数名は source で、FileHandle も受け付ける）
  * @param options 任意のページ範囲（1 始まり、両端を含む）と中断シグナル
- * 【補足】失敗は例外ではなく `{ success: false, error }` で返す（中断のみ例外）。error 文字列はそのままモデルに渡る。
+ * 【補足】失敗は例外ではなく `{ success: false, error }` で返す（中断のみ例外）。error 文字列は fileUtils.ts で
+ * `[Cannot extract text from PDF: ...]` 形式の llmContent に埋め込まれてモデルに渡る。
  */
 export async function extractPDFText(
   source: string | FileHandle,

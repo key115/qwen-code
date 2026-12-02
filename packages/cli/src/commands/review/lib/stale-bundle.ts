@@ -4,6 +4,15 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: `/review` が実行するビルド済みバンドル（dist/cli.js）が、
+// 現在のワークツリーにあるレビュー用ソースからビルドされたものかを、内容の SHA-256 で検査する。
+// - ビルド側: scripts/copy_bundle_assets.js の reviewSourceDigestForBuild() が同じ規則でダイジェストを計算し、
+//   stampReviewSourceDigest() が dist/review-sources.sha256 に書く（両者の規則が同じことは
+//   scripts/tests/review-source-digest.test.ts で検査されている）。
+// - 実行側: review/parse-args.ts（レビュー開始時、詳細な文面）、review/drive.ts と review/ab-drive.ts
+//   （brief=true の 1 行形式）が bundleStalenessNotices(process.argv[1]) を呼び、古ければ警告を表示する。
+// 検査は決してレビューを止めない（例外はすべて握りつぶして undefined を返す）設計。
+
 // Is the bundle this review is about to drive built from the review source
 // beside it?
 //
@@ -95,6 +104,7 @@ export const DIGEST_FILE = 'review-sources.sha256';
 // バンドルに含まれず、変更しても古さに影響し得ないファイル。
 // esbuild は CLI エントリーポイントから import をたどるので、到達できないテストを含めれば誤警告になる。
 // 以前の時刻ベースの検査で排除したのと同じ問題。
+// 【補足】例: `foo.test.ts`、`bar.spec.tsx`、`baz.test.d.ts`、`x.test.mjs` に一致する。
 export const NOT_BUNDLED_RE = /\.(?:test|spec)\.(?:d\.)?[cm]?[jt]sx?$/;
 
 /**
@@ -143,6 +153,7 @@ export const NOT_BUNDLED_SKILL_FILE = new Set(['DESIGN.md']);
 // 各ルートを、ビルドのどの処理がバンドルに取り込むか。
 export type ReviewSourceKind = 'code' | 'skill';
 
+// 【補足】ダイジェスト対象のルート（ディレクトリまたは単一ファイル）と、その種類（コード/スキル）。
 export interface ReviewSourceRoot {
   path: string;
   kind: ReviewSourceKind;
@@ -164,6 +175,8 @@ export interface ReviewSourceRoot {
 // 同じ理由で4回補った拒否リストを許可リストに替えて追加修正を不要にする。
 // コードは esbuild の import、スキルはコピー処理が出荷する Markdown が対象。
 // スキルで新しい形式を同梱するときに許可リストを広げる。
+// 【補足】`Record<K, V>` はキー型 K から値型 V への対応を表す型（Java の Map<K, V> に近いが、
+// ここではキーが 'code' | 'skill' の 2 つに固定され、両方の定義が必須になる）。
 export const DIGESTED_EXTENSIONS: Record<
   ReviewSourceKind,
   ReadonlySet<string>
@@ -264,6 +277,8 @@ function measureReviewSources(
   repoRoot: string,
   roots: readonly ReviewSourceRoot[],
 ): SourceMeasurement {
+  // 【補足】state は再帰探索（sourceFilesUnder）の間で共有する可変の集計値。
+  // incomplete: 読めなかったものがある、absentRoots: ENOENT で存在しなかったルートの数。
   const state = { incomplete: false, absentRoots: 0 };
   const files: string[] = [];
   for (const root of roots) files.push(...sourceFilesUnder(root, state, false));
@@ -278,6 +293,8 @@ function measureReviewSources(
     return { digest: undefined, incomplete: state.incomplete, partial };
   }
 
+  // 【補足】ハッシュの入力形式: 各ファイルについて「repoRoot からの相対パス（区切りは '/'）\0 内容 \0」を
+  // パスの昇順で連結する。scripts/copy_bundle_assets.js 側と完全に同じ形式でないと常に不一致になる。
   const hash = createHash('sha256');
   for (const file of files.sort()) {
     let content: Buffer;
@@ -346,6 +363,8 @@ export function bundleStaleness(
 // 外部のファイルをソースに混ぜず、ディレクトリの循環でレビューの検査が止まらないようにする。
 // listed が true なら親は直前にディレクトリとして確認済みなので、今読めなければ探索中に変化して測定は不完全。
 // 最初からないルートならインストール済みパッケージなどと同じで測定対象がない。
+// 【補足】`function*` はジェネレーター関数。`yield` で値を 1 つずつ返し、`yield*` で再帰呼び出しの
+// 結果をそのまま流す（Java の Iterator を手書きする代わりの構文）。呼び出し側は `...` 展開で配列にしている。
 function* sourceFilesUnder(
   root: ReviewSourceRoot,
   state: { incomplete: boolean; absentRoots: number },
@@ -421,6 +440,9 @@ function* sourceFilesUnder(
  */
 // repoRoot のチェックアウトにあるレビュー用ソース。
 // インストール済みパッケージはバンドルの隣に packages/ がないため何も見つからず、比較するソースを持たない利用者には測定不能が正しい結果になる。
+// 【補足】対象ルートの一覧（scripts/copy_bundle_assets.js 側のルート一覧と一致させる必要がある）:
+// commands/review/ 配下、commands/review.ts、services/review-worktree-lease.ts、utils/shell-args.ts、
+// utils/paths.ts、core の skills/bundled/review/（Markdown のみ）。
 export function reviewSourceRoots(repoRoot: string): ReviewSourceRoot[] {
   const cli = join(repoRoot, 'packages', 'cli', 'src', 'commands');
   return [
@@ -513,6 +535,10 @@ export function bundleStalenessNotices(
   // sites.
   // 各呼び出し元ではなくここで例外を捕捉する。
   // この確認のためにレビューを止めないという契約を、2つの呼び出し元の try に委ねずモジュール自身が保証する。
+  // 【補足】処理の流れ:
+  // 1) エントリーパス（process.argv[1]）を realpath で解決し、`<root>/dist/cli.js` の配置か確認
+  // 2) dist/review-sources.sha256 からスタンプを読む（64 桁の 16 進数でなければ無いものとする）
+  // 3) 現在のソースを測定し、部分チェックアウト / 古い / 測定不能 / スタンプなし のどれかを判定して文面を返す
   try {
     if (!entryPath) return undefined;
     // `realpath` before deriving anything: node hands a symlinked entry over
@@ -592,6 +618,7 @@ export function bundleStalenessNotices(
           : ' (a sparse or partial checkout). The stamp covers the whole tree; materialize the missing sources to compare again.')
       );
     }
+    // 【補足】ここで両方のダイジェストが揃っていれば比較し、異なれば警告文を返す。
     const staleness = bundleStaleness(stamped, current);
 
     const warning = staleBundleWarning(staleness, brief);
@@ -648,6 +675,7 @@ export function bundleStalenessNotices(
 // 古いバンドルを検出したときの警告。
 // 伝える内容がなければ undefined。
 // 「再ビルド」だけでは何が影響を受けるか読者に分からないので、バンドルから動く処理と、現在のコードに対する結果を得るための対処を示す。
+// 【補足】文面はユーザー / オーケストレーター（LLM）向けの出力なので英語のまま。brief は 1 行形式。
 export function staleBundleWarning(
   s: BundleStaleness,
   brief?: boolean,

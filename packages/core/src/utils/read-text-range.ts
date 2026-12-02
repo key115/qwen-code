@@ -21,7 +21,7 @@ import {
 
 // 【補足】このファイルの役割: テキストファイルの一部（行範囲 or バイト位置から）を、出力サイズとスキャン量に
 // 上限を設けて読み取る。巨大なログファイルなどを全体読み込みせずにページ単位で読めるようにするのが目的。
-// 読み取り方は 3 系統:
+// 読み取り方は 2 系統:
 // 1. 行番号指定（offset/limit）: readTextRange（パス）/ readTextRangeFromHandle / readTextContentRangeFromHandle（ハンドル）。
 //    小さいファイルは全体を読んで文字コード判定・分割する「高速経路」、大きいファイルは UTF-8 前提でストリーム処理。
 // 2. バイトオフセット（カーソル）指定: readTextCursorWindowFromHandle。次ページの開始位置（nextOffset）を返し、
@@ -301,7 +301,8 @@ export async function readTextRangeFromHandle(
 
 // 【補足】readTextRangeFromHandle と同じだが、小さいファイルなら全体を読んで文字コード自動判定する高速経路を持つ版
 // （非 UTF-8 の小さなファイルも読める）。スキャン上限を超えない場合に限り全体読み込みを許す。
-// 呼び出し元: utils/fileUtils.ts（固定済みディスクリプタからの read_file 読み取り）。
+// 呼び出し元: utils/fileUtils.ts（固定済みディスクリプタからの read_file 読み取り）、
+// packages/cli/src/serve/managed-csi-file-backend.ts。
 export async function readTextContentRangeFromHandle(
   fileHandle: FileHandle,
   request: ReadTextRangeFromHandleRequest,
@@ -713,7 +714,8 @@ function sliceDecodedContent(
 // 【補足】大きいファイル（またはハンドル指定）用のストリーム行範囲読み取り。UTF-8 互換のみ対応。
 // 先頭から最大 maxScanBytes まで 512KiB 単位のチャンクで読み、改行を数えながら [offset, offset+limit) 行の
 // 部分だけを output に追加する。終了行に達するか出力上限に達したら早期終了（stoppedEarly）し、
-// その場合は総行数が不正確（originalLineCountExact=false）になる代わりに、続きのバイト位置（nextByteOffset）を返す。
+// その場合は総行数が不正確（originalLineCountExact=false）になる代わりに、続きのバイト位置（nextByteOffset）を返す
+// （ただし出力上限で切り詰めた場合と、ファイル末尾に達していた場合は nextByteOffset を返さない）。
 async function readLargeUtf8Range(
   source: string | FileHandle,
   request: { offset?: number; limit?: number; signal?: AbortSignal },

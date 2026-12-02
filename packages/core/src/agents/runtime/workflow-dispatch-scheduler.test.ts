@@ -4,11 +4,18 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: src/agents/runtime/workflow-dispatch-scheduler.ts の WorkflowDispatchScheduler の単体テスト。
+// ワークフロー内でのサブエージェント起動（dispatch）を、同時実行数の上限付きのキューで順に実行するスケジューラー。
+// 一時停止（pause）/再開（resume）と、中断シグナル（AbortSignal）による取り消しにも対応する。
+// 状態遷移: running →（pause）→ pausing（実行中の処理の完了待ち）→ paused →（resume）→ running。
+// 本体の利用元: src/agents/runtime/workflow-orchestrator.ts、workflow-runner.ts、workflow-sandbox.ts。
+// コンストラクター引数は (同時実行数の上限, 中断シグナル?, 状態変化のコールバック?)。
 import { describe, expect, it, vi } from 'vitest';
 import { WorkflowDispatchScheduler } from './workflow-dispatch-scheduler.js';
 
 describe('WorkflowDispatchScheduler', () => {
   it.each([0, -1, 1.5, NaN])(
+    // 【補足】同時実行数の上限に 0・負数・小数・NaN を渡すとコンストラクターで例外になる。
     'rejects a non-positive-integer limit (%s)',
     (limit) => {
       expect(() => new WorkflowDispatchScheduler(limit)).toThrow(
@@ -17,6 +24,8 @@ describe('WorkflowDispatchScheduler', () => {
     },
   );
 
+  // 【補足】12 個の処理を投入しても、同時に動く数（peak）が上限の 3 を超えないことを確認する。
+  // setTimeout(0) を await して処理を次のイベントループまで引き延ばし、重なりを発生させている。
   it('enforces the concurrency window across multiple slots', async () => {
     const scheduler = new WorkflowDispatchScheduler(3);
     let active = 0;
@@ -33,6 +42,8 @@ describe('WorkflowDispatchScheduler', () => {
     expect(peak).toBe(3);
   });
 
+  // 【補足】実行中の処理が無ければ pause() は即座に paused まで進む（pausing → paused が通知される）。
+  // resume() は paused のときだけ成功し、2 回目は false を返す。
   it('settles an idle pause immediately and only resumes from paused', () => {
     const states: string[] = [];
     const scheduler = new WorkflowDispatchScheduler(1, undefined, (snapshot) =>
@@ -50,6 +61,10 @@ describe('WorkflowDispatchScheduler', () => {
     expect(scheduler.resume()).toBe(false);
   });
 
+  // 【補足】実行中に pause() すると、キュー内の 2 つ目は開始されず、1 つ目の完了を待って paused になる。
+  // pausing 中の resume() は false。waitUntilRunning()（結果の受け渡しを再開まで止める「ゲート」）は
+  // paused の間は解決せず、resume() 後に解決して、待っていた 2 つ目も実行される。
+  // 一時停止中にワークフロースクリプトが先へ進まないようにする仕組みの確認。
   it('stops dequeuing and holds a completed result gate until resume', async () => {
     const states: string[] = [];
     const scheduler = new WorkflowDispatchScheduler(1, undefined, (snapshot) =>
@@ -104,6 +119,7 @@ describe('WorkflowDispatchScheduler', () => {
     expect(states).toEqual(['pausing', 'paused', 'running']);
   });
 
+  // 【補足】一時停止中に中断（abort）すると、キュー待ちの処理と、ゲートで待っている結果がすべて AbortError で失敗する。
   it('aborts queued dispatches and both fulfilled and rejected result gates', async () => {
     const controller = new AbortController();
     const scheduler = new WorkflowDispatchScheduler(1, controller.signal);
@@ -138,6 +154,8 @@ describe('WorkflowDispatchScheduler', () => {
     });
   });
 
+  // 【補足】実行中の処理（thunk: 引数なしで実行を遅延させる関数）が永遠に終わらなくても、
+  // 中断時にキュー待ちの処理は即座に失敗し、キューが空になる（ハングしない）ことを確認する。
   it('aborts queued dispatches while an in-flight thunk never settles', async () => {
     const controller = new AbortController();
     const scheduler = new WorkflowDispatchScheduler(1, controller.signal);
@@ -152,6 +170,7 @@ describe('WorkflowDispatchScheduler', () => {
     expect(scheduler.snapshot().queued).toBe(0);
   });
 
+  // 【補足】onStateChange で登録した購読者に状態変化が通知され、戻り値の関数で購読解除できることを確認する。
   it('notifies onStateChange subscribers and honors unsubscribe', () => {
     const states: string[] = [];
     const scheduler = new WorkflowDispatchScheduler(1);
@@ -167,6 +186,7 @@ describe('WorkflowDispatchScheduler', () => {
     expect(states).toEqual(['pausing', 'paused']);
   });
 
+  // 【補足】中断後に投入された処理は実行されず、すぐに AbortError で失敗する。
   it('rejects run() immediately after pause + abort', async () => {
     const controller = new AbortController();
     const scheduler = new WorkflowDispatchScheduler(1, controller.signal);

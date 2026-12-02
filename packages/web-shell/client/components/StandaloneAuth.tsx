@@ -44,16 +44,42 @@ import { Label } from './ui/label';
 import { Spinner } from './ui/spinner';
 import { DaemonConnectionHelp } from './DaemonConnectionHelp';
 
+// 【補足】このファイルの役割: スタンドアロン版 Web Shell（ブラウザで開くページ）の起動時に、
+// 本体アプリより先に表示される「認証ゲート（auth gate）」画面。接続先デーモン（qwen serve）の
+// GET /capabilities にベアラートークン（Bearer token）付きで疎通確認（probe）を行い、
+// 成功したら children(token) を呼んで本体アプリ（StandaloneApp）を描画する。
+// 呼び出し元: client/main.tsx の main()。トークンの初期値は QR ペアリング・URL の #token=・
+// sessionStorage 等から main.tsx が決める。
+// 主な状態遷移:
+// - 200 OK → トークンを保存（config/daemon.ts の persistDaemonToken）して本体へ。
+// - 401 → トークン入力を促す / 403 → アクセスポリシー拒否の案内。
+// - 503・429 などの一時的な失敗やネットワークエラー → 自動で再試行（Retry-After を尊重）。
+// - body.code が daemon_runtime_failed → 起動失敗として再試行を止める。
+// また、未確認の接続先（初めて見るオリジン）には利用者が「接続」を押すまで何も送らない
+// （トークン漏えい防止のためのセキュリティ上の配慮）。
+
 // A probe must give up well before the SDK's own 30s fetch timeout
 // (DaemonClient DEFAULT_FETCH_TIMEOUT_MS) so the gate keeps retrying while the
 // daemon cold-starts a runtime instead of hanging on one request.
+//
+// 日本語
+// 1 回の疎通確認（probe）は SDK 自身の 30 秒の fetch タイムアウト
+// （DaemonClient の DEFAULT_FETCH_TIMEOUT_MS）より十分早く諦める必要がある。そうすることで、
+// デーモンがランタイムをコールドスタートしている間も 1 つのリクエストで固まらず、ゲートが再試行を続けられる。
 const PROBE_TIMEOUT_MS = 10_000;
+// 【補足】一時的な失敗後、次の疎通確認までの既定の待ち時間（2 秒）。
 const RETRY_DELAY_MS = 2_000;
 // Ceiling for a server-supplied Retry-After: a front proxy or rate limiter
 // may ask for minutes, which would park the gate screen far past operator
 // patience; re-probing at the ceiling is cheap and self-correcting.
+//
+// 日本語
+// サーバーが指定する Retry-After の上限。前段のプロキシやレート制限機構は数分の待機を求めることがあり、
+// そのままではゲート画面が利用者の我慢の限界をはるかに超えて止まってしまう。上限時間で再確認するのは
+// 安価で、状況が変われば自然に回復する（self-correcting）。
 const MAX_RETRY_DELAY_MS = 30_000;
 
+// 【補足】ゲート画面に表示する文言のキー一覧。各言語の訳は下の COPY テーブルに置く。
 interface AuthCopy {
   heading: string;
   connecting: string;
@@ -84,6 +110,10 @@ interface AuthCopy {
 
 // This gate renders before the app (and therefore before its I18nProvider), so
 // it carries its own copy table instead of calling useI18n.
+//
+// 日本語
+// このゲートは本体アプリより前に（つまりアプリの I18nProvider より前に）描画されるため、
+// useI18n を呼ぶ代わりに独自の文言テーブルを持っている。
 const EN_COPY: AuthCopy = {
   pairingFailed:
     'Pairing failed or the QR code expired. Scan a fresh QR code, or enter the daemon token.',
@@ -122,6 +152,10 @@ const EN_COPY: AuthCopy = {
   hint: 'This token grants full access to the daemon. Only enter it on a page you opened from the daemon terminal or its QR code.',
 };
 
+// 【補足】言語コード → 文言の対応。Record<WebShellLanguage, AuthCopy> なので、
+// WebShellLanguage に言語が追加されるとここにも訳を足さない限りコンパイルエラーになる。
+// （WebShellLanguage は i18n-language.ts の 'en' | 'zh-CN' | 'zh-TW' | 'ru' で、日本語は未対応。
+// 型外の値が実行時に来た場合に備え、使用側では `?? COPY.en` で英語にフォールバックしている。）
 const COPY: Record<WebShellLanguage, AuthCopy> = {
   en: EN_COPY,
   'zh-TW': {
@@ -230,7 +264,9 @@ const COPY: Record<WebShellLanguage, AuthCopy> = {
   },
 };
 
-/** `Retry-After` in milliseconds (delta-seconds or HTTP-date), or undefined. */
+/** `Retry-After` in milliseconds (delta-seconds or HTTP-date), or undefined. （`Retry-After` ヘッダーをミリ秒に変換した値（秒数形式または HTTP 日付形式に対応）。無ければ undefined。） */
+// 【補足】例: `Retry-After: 5` → 5000ms、`Retry-After: Wed, 21 Oct 2026 07:28:00 GMT` → その時刻までの差。
+// どちらも最小 1 秒・最大 MAX_RETRY_DELAY_MS（30 秒）に丸める。
 function retryAfterMs(response: Response): number | undefined {
   const raw = response.headers.get('Retry-After');
   if (!raw) return undefined;
@@ -257,13 +293,18 @@ export function StandaloneAuth({
   baseUrl: string;
   initialToken?: string;
   initialAddress?: string;
-  /** Selects the gate copy. Defaults to English when omitted. */
+  /** Selects the gate copy. Defaults to English when omitted. （ゲートの文言の言語を選ぶ。省略時は英語。） */
   language?: WebShellLanguage;
-  /** Selects the theme palette the app root will apply after mount. */
+  /** Selects the theme palette the app root will apply after mount. （マウント後にアプリのルートが適用するのと同じテーマ配色を選ぶ。） */
   theme?: WebShellTheme;
+  // 【補足】invalidTarget: URL で指定された接続先アドレスが不正（http(s) オリジンでない等）。
   invalidTarget?: boolean;
-  /** The daemon came from a link to an origin this browser has not used. */
+  /** The daemon came from a link to an origin this browser has not used. （このブラウザでまだ使ったことのないオリジンへのリンクから来た接続先である。） */
   unconfirmedTarget?: boolean;
+  // 【補足】pairingFailed: QR コードによるペアリング（一時コードとトークンの交換）に失敗した。
+  // onChangeTarget: 別の接続先へ切り替える処理（既定は config/daemon.ts の navigateToDaemon で、
+  // ページ遷移を伴う）。false を返したら切替不可（ブラウザストレージが使えない等）。
+  // children: 認証成功後に呼ばれる描画関数（render props パターン）。受け入れられたトークンを受け取る。
   pairingFailed?: boolean;
   onChangeTarget?: (
     daemonOrigin: string,
@@ -274,14 +315,19 @@ export function StandaloneAuth({
   ) => boolean | void;
   children: (token: string | undefined) => ReactNode;
 }) {
+  // 【補足】リモートワークスペース追加・リモート接続追加のフロー中かどうか（URL のクエリ等で判定）。
+  // フロー中は成功時・キャンセル時の遷移先が通常と異なる。
   const copy = COPY[language] ?? COPY.en;
   const remoteWorkspaceAddActive = isRemoteWorkspaceAddActive();
   const remoteConnectionAddActive = isRemoteConnectionAddActive();
   const hosts = useWorkspaceHosts();
   const [address, setAddress] = useState(initialAddress);
   const [token, setToken] = useState(initialToken ?? '');
+  // 【補足】accepted が設定されたら認証成功。トークン無し（認証不要のローカルデーモン）でも
+  // 成功を表せるよう、トークンそのものではなくオブジェクトで包んでいる。
   const [accepted, setAccepted] = useState<{ token?: string }>();
   // Nothing is sent to an unconfirmed target until the user presses Connect.
+  // （未確認の接続先には、利用者が「接続」を押すまで何も送信しない。）
   const [confirming, setConfirming] = useState(
     unconfirmedTarget && !invalidTarget,
   );
@@ -290,7 +336,16 @@ export function StandaloneAuth({
   // boot probe still runs, and the rescan copy surfaces if the daemon rejects
   // it. Session storage outlives a daemon restart, so "a credential exists"
   // is not "a credential worked".
+  //
+  // 日本語
+  // ペアリングの交換に失敗した場合、ゲートを「再スキャンしてください」の文言で止めるのは、
+  // 試せる資格情報が残っていないときだけ。資格情報（保存済みのデバイストークン）があれば起動時の
+  // 疎通確認は実行し、デーモンがそれを拒否したときに再スキャンの文言を出す。
+  // sessionStorage はデーモンの再起動後も残るので、「資格情報がある」ことは「資格情報が有効だった」
+  // ことを意味しない。
   const awaitingPairing = pairingFailed && !initialToken;
+  // 【補足】status は画面中央に出す状況メッセージ（role="status" のライブリージョンで読み上げ対象）。
+  // busy は疎通確認中で、ボタンを無効化するのに使う。
   const [status, setStatus] = useState(
     invalidTarget
       ? copy.invalidAddress
@@ -306,26 +361,55 @@ export function StandaloneAuth({
   // Focus the token field only when entering a token is the pending step: an
   // invalid or unconfirmed target asks for the address (or a trust decision)
   // first, and the token input's later autoFocus would otherwise win focus.
+  //
+  // 日本語
+  // トークンの入力が次に必要な手順であるときだけ、トークン欄にフォーカスする。接続先が不正・未確認の
+  // 場合はまずアドレス（または信頼するかの判断）を求めるため。そうしないと、後から描画される
+  // トークン欄の autoFocus がフォーカスを奪ってしまう。
   const [needsToken, setNeedsToken] = useState(
     awaitingPairing && !invalidTarget && !confirming,
   );
   // Every probe — the first one, a manual retry, and each auto-retry — is one
   // bump of this counter, so exactly one effect run owns the in-flight request
   // and aborts its predecessor on cleanup.
+  //
+  // 日本語
+  // 初回・手動再試行・各自動再試行のすべての疎通確認は、このカウンターを 1 増やすことで行う。
+  // これにより、実行中のリクエストを所有するエフェクト実行はちょうど 1 つになり、
+  // クリーンアップ時に前回のリクエストを中断（abort）できる。
   const [attempt, setAttempt] = useState(0);
+  // 【補足】次の疎通確認で送るトークン候補。state ではなく ref なのは、値の変更だけで再確認を
+  // 起こさず、attempt の増加をきっかけに読み取らせるため。
+
   const candidateRef = useRef(initialToken ?? '');
   // Distinguish an operator-initiated probe from an automatic retry: only
   // the operator's probe may reset the button and the live region. Every
   // cold-start cycle otherwise flips a possibly-focused control and
   // re-announces two strings once per retry for the whole window.
+  //
+  // 日本語
+  // 利用者（オペレーター）が起こした疎通確認と自動再試行を区別する。ボタンとライブリージョンを
+  // リセットしてよいのは利用者による確認だけ。そうしないと、コールドスタート中の再試行のたびに、
+  // フォーカスされているかもしれないボタンの状態が切り替わり、2 つの文言が待ち時間中ずっと
+  // 再試行ごとに読み上げ直されてしまう。
   const operatorProbeRef = useRef(true);
   // Remember the credential the gate started with so a 401 against it can be
   // told apart from a 401 against something the operator just typed.
+  //
+  // 日本語
+  // ゲート開始時の資格情報を覚えておき、それに対する 401 と、利用者がいま入力したものに対する 401 を
+  // 区別できるようにする。
   const initialCandidateRef = useRef(initialToken ?? '');
+  // 【補足】controllerRef: 実行中の疎通確認の中断用コントローラー。現在の所有者判定にも使う
+  // （`controllerRef.current !== controller` なら、その応答は古いので捨てる）。
+  // timerRef: 自動再試行の予約タイマー。
   const controllerRef = useRef<AbortController | null>(null);
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   // Read through a ref so a language change re-labels the gate without
   // re-probing the daemon.
+  // （ref 経由で読むことで、言語を切り替えてもデーモンへの再確認なしにゲートの文言だけを変えられる。）
+  // 【補足】connect の useCallback 依存配列に copy を入れると、言語変更で connect が作り直され、
+  // それを依存に持つエフェクトが再実行（＝再確認）されてしまうため。
   const copyRef = useRef(copy);
   copyRef.current = copy;
 
@@ -333,6 +417,11 @@ export function StandaloneAuth({
   // enough: `retryIn`'s ownership check runs only when a response lands, so an
   // already-armed timer would still bump `attempt` and relaunch the probe
   // through the effect.
+  //
+  // 日本語
+  // 疎通確認のループを同期的に停止する。コントローラーを消すだけでは不十分。`retryIn` の所有者確認は
+  // 応答が届いたときにしか走らないので、すでにセットされたタイマーが `attempt` を増やし、
+  // エフェクト経由で疎通確認を再開してしまうため。
   const retireProbe = useCallback(() => {
     controllerRef.current?.abort();
     controllerRef.current = null;
@@ -340,6 +429,12 @@ export function StandaloneAuth({
     timerRef.current = null;
   }, []);
 
+  // 【補足】1 回分の疎通確認。流れ:
+  // 1. HTTPS ページから HTTP デーモンへの接続（混在コンテンツ: mixed content）はブラウザが拒否するので、
+  //    送信せずに案内を出して終了。
+  // 2. AbortController を作って「現在の所有者」として登録し、10 秒のタイムアウトを仕掛ける。
+  // 3. GET /capabilities を送り、応答ステータスごとに分岐（下記）。
+  // 4. 例外（ネットワークエラー・タイムアウト）は自動再試行に回す。
   const connect = useCallback(
     async (candidate: string) => {
       if (isDaemonMixedContent(baseUrl)) {
@@ -359,11 +454,23 @@ export function StandaloneAuth({
         // the submit landed. retryIn overwrites this once the outcome is
         // known. The automatic retry leaves both alone, so the transient
         // copy and an enabled button survive the whole cold start.
+        //
+        // 日本語
+        // ライブリージョンもリセットする。前回の結果（例: 「トークンが無効か期限切れです…」）を
+        // 確認中ずっと表示したままだと、スクリーンリーダー利用者には送信が受け付けられたという
+        // 読み上げが一切届かない。結果が分かった時点で retryIn がこれを上書きする。
+        // 自動再試行では両方とも触らないので、一時的な文言と有効なボタンがコールドスタート中ずっと保たれる。
         setStatus(copyRef.current.connecting);
       }
       const timeout = setTimeout(() => controller.abort(), PROBE_TIMEOUT_MS);
       // Transient failures re-probe on their own and leave the button enabled,
       // so a manual retry can always jump the queue.
+      //
+      // 日本語
+      // 一時的な失敗は自動で再確認し、ボタンは有効なままにしておく。これにより手動の再試行で
+      // いつでも待ち行列に割り込める。
+      // 【補足】retryIn は「自分がまだ現在の所有者なら」メッセージを表示し、delayMs 後に attempt を
+      // 増やして次の疎通確認をエフェクト経由で起動する。
       const retryIn = (delayMs: number, message: string): void => {
         if (controllerRef.current !== controller) return;
         setBusy(false);
@@ -372,6 +479,8 @@ export function StandaloneAuth({
         timerRef.current = setTimeout(() => setAttempt((n) => n + 1), delayMs);
       };
       try {
+        // 【補足】createDaemonRestRequest（daemon/rest-request.ts）の第 4 引数 true は
+        // bypassAvailability。【推測】デーモンの可用性チェックを経由せず直接 REST を送るため。
         const response = await createDaemonRestRequest(
           baseUrl,
           candidate,
@@ -381,7 +490,10 @@ export function StandaloneAuth({
           headers: candidate ? { Authorization: `Bearer ${candidate}` } : {},
           signal: controller.signal,
         });
+        // 【補足】await の間に別の疎通確認が始まった（または停止された）なら、この応答は捨てる。
         if (controllerRef.current !== controller) return;
+        // 【補足】成功: トークンを sessionStorage に保存し、接続先を「確認済み」として記録する。
+        // リモート接続追加フロー中なら、そのフローを完了させて（ページ遷移するので）ここで終える。
         if (response.ok) {
           persistDaemonToken(candidate, baseUrl);
           confirmDaemonTarget(baseUrl);
@@ -400,6 +512,12 @@ export function StandaloneAuth({
           // Only that credential is dropped. The field stays editable while an
           // automatic retry is outstanding, so a value typed during that window
           // is not what this 401 rejected and must survive it.
+          //
+          // 日本語
+          // 拒否された保存済み／URL フラグメント由来の資格情報を、マスクされた入力欄に入れたままにしては
+          // いけない。回復操作では値を「追記」ではなく「置き換え」させたいため。消すのはその資格情報だけ。
+          // 自動再試行が控えている間も入力欄は編集可能なので、その間に入力された値はこの 401 が拒否した
+          // ものではなく、消してはならない。
           if (candidate && candidate === initialCandidateRef.current)
             setToken((current) => (current === candidate ? '' : current));
           // A boot credential rejected after a failed pairing exchange points
@@ -408,6 +526,13 @@ export function StandaloneAuth({
           // An empty submit on the rescan screen keeps the rescan copy too:
           // "enter the daemon token" would drop the one instruction the phone
           // user can act on, and no later state change would restore it.
+          //
+          // 日本語
+          // ペアリング交換に失敗した後に起動時の資格情報が拒否された場合は、スマートフォン利用者が
+          // 対処できない「ターミナルのトークンを入力」の文言ではなく、再スキャンでの回復を案内する。
+          // 手入力したトークンが拒否された場合はトークン用の文言のまま。
+          // 再スキャン画面で空のまま送信した場合も再スキャンの文言を保つ。「デーモンのトークンを入力」に
+          // すると、スマートフォン利用者が実行できる唯一の指示が消え、後の状態変化でも戻らないため。
           setStatus(
             candidate
               ? pairingFailed && candidate === initialCandidateRef.current
@@ -418,6 +543,8 @@ export function StandaloneAuth({
                 : copyRef.current.enterToken,
           );
         } else if (response.status === 403) {
+          // 【補足】403 はトークンではなく、サーバー/プロキシのアクセス規則・Host ポリシー・許可オリジン
+          // による拒否。再試行しても変わらないので停止し、設定の見直しを案内する。
           setBusy(false);
           setNeedsToken(false);
           setStatus(copyRef.current.policyBlocked);
@@ -425,6 +552,12 @@ export function StandaloneAuth({
           // The daemon discriminates permanent startup failure by body.code,
           // not by the absence of Retry-After: front proxies and the rate
           // limiter also emit bare 503/429, which are transient here.
+          //
+          // 日本語
+          // デーモンは恒久的な起動失敗を、Retry-After の有無ではなく body.code で区別する。
+          // 前段のプロキシやレート制限機構も素の 503/429 を返すが、ここではそれらは一時的なものとして扱う。
+          // 【補足】`.catch(() => undefined)` で JSON でない本文（プロキシの HTML エラーページ等）も
+          // 例外にせず undefined として扱う。`unknown` 型は使う前に型の確認が必須な安全な「何でも型」。
           const body: unknown = await response.json().catch(() => undefined);
           if (controllerRef.current !== controller) return;
           const code =
@@ -455,6 +588,12 @@ export function StandaloneAuth({
       } catch {
         // Network error, or our own timeout abort. An abort from a manual
         // retry or from unmount is caught by retryIn's ownership check.
+        //
+        // 日本語
+        // ネットワークエラー、または自前のタイムアウトによる中断。手動再試行やアンマウントによる中断は
+        // retryIn の所有者確認で除外される。
+        // 【補足】同一オリジン以外（リモート）の場合は、ネットワーク・証明書・CORS のどれが原因か
+        // ブラウザから区別できない旨と、下部の接続設定ヘルプを案内する文言にする。
         retryIn(
           RETRY_DELAY_MS,
           baseUrl === window.location.origin
@@ -468,6 +607,9 @@ export function StandaloneAuth({
     [baseUrl, pairingFailed, remoteConnectionAddActive],
   );
 
+  // 【補足】疎通確認を起動するエフェクト。attempt が増えるたびに再実行され、クリーンアップで
+  // 前回の確認（中断＋タイマー解除）を必ず止める。不正な接続先・確認待ち・ペアリング失敗直後
+  // （利用者がまだ何もしていない attempt === 0）の場合は送信しない。
   useEffect(() => {
     if (invalidTarget || confirming || (awaitingPairing && attempt === 0))
       return undefined;
@@ -487,6 +629,11 @@ export function StandaloneAuth({
   // or a per-tab stored token) almost always authenticates on the first
   // probe. Painting the credential form during that round trip flashes a login
   // screen at startup, so hold it back until the probe asks for input.
+  //
+  // 日本語
+  // 起動時に渡された資格情報（デスクトップ版の `#token=` URL、`serve --open`、タブごとの保存済み
+  // トークン）は、ほぼ必ず最初の疎通確認で認証に成功する。その往復の間に資格情報フォームを描くと
+  // 起動時にログイン画面が一瞬ちらつくので、確認が入力を求めるまでは表示を控える。
   const verifyingBootCredential =
     busy &&
     attempt === 0 &&
@@ -516,13 +663,31 @@ export function StandaloneAuth({
       </div>
     );
   }
+  // 【補足】入力されたアドレスを許可された形式のオリジン（例: https://host:4170）に正規化する。
+  // 不正なら空文字。現在の接続先と違えば「接続先の変更」として扱い、送信時はページ遷移する。
   const normalizedAddress = getAllowedDaemonOrigin(address.trim());
   const changingTarget = invalidTarget || normalizedAddress !== baseUrl;
+  // 【補足】以下の JSX 内にある既存の英語コメント 2 つの訳:
+  // (1) アドレス欄について: アドレス欄は `type="url"` なので、ブラウザ標準の制約検証
+  //     （constraint validation）がそのままだと、最もありがちな不正入力である素の `IP:port` で
+  //     送信自体を止めてしまい、この onSubmit ハンドラーが出すローカライズ済みの「アドレス不正」文言も
+  //     表示されない。そのため form に noValidate を付けている。下のアプリ側の検査のほうが厳格で、
+  //     http(s) 以外のスキーム、認証情報、パス、クエリ、ハッシュも拒否する。
+  // (2) トークン欄について: placeholder は付けない。上のラベルと重複するうえ、マスク表示用の
+  //     広い文字間隔（tracking）が適用されてしまうため。
+  // 【補足】フォーム送信（Connect/Retry ボタン）の処理:
+  // 1. アドレスが不正 → エラー文言を表示。混在コンテンツ → 確認を止めて案内を表示。
+  // 2. 接続先を変える場合 → onChangeTarget で別オリジンのページへ遷移（トークンも引き継ぐ）。
+  //    ワークスペース追加・接続追加のフロー中なら continueFlow でその続きを指定する。
+  // 3. 同じ接続先 → 確認待ちを解除し、利用者起点の確認として attempt を増やして再確認する。
   return (
     <div
       // The generated Tailwind utilities and shadcn tokens are scoped to the
       // Web Shell root; the gate renders before App mounts, so it opts into
       // the same scope and theme palette the app root uses (App.tsx).
+      // （生成された Tailwind のユーティリティと shadcn のトークンは Web Shell ルートにスコープされている。
+      // ゲートは App のマウント前に描画されるので、アプリのルート（App.tsx）と同じスコープとテーマ配色を
+      // 自ら指定する。）
       data-web-shell-root
       data-web-shell-shadcn
       data-web-shell-gate
@@ -588,6 +753,7 @@ export function StandaloneAuth({
                 return;
               }
               // Confirming an unfamiliar target starts its first probe.
+              // （見慣れない接続先を確認（承認）すると、その最初の疎通確認が始まる。）
               if (confirming) setConfirming(false);
               operatorProbeRef.current = true;
               candidateRef.current = token.trim();
@@ -668,6 +834,12 @@ export function StandaloneAuth({
                 // enough, on a cold-starting local daemon, for a queued retry to
                 // re-probe the daemon being left with its stored bearer token
                 // and mount the app on it.
+                //
+                // 日本語
+                // 接続先を離れる前に、まずその疎通確認ループを止めなければならない。新しい URL を代入しても
+                // JS のイベントループは止まらず、遷移が確定するまでドキュメントは生きている。コールドスタート中の
+                // ローカルデーモンでは、その間に予約済みの再試行が、離れようとしているデーモンへ保存済みの
+                // ベアラートークンで再確認し、そこにアプリをマウントしてしまうことがある。
                 retireProbe();
                 setConfirming(true);
                 if (remoteWorkspaceAddActive && leaveRemoteWorkspaceAdd()) {
@@ -699,6 +871,7 @@ export function StandaloneAuth({
                 onClick={() => {
                   // See the local-return button: leaving a target must retire
                   // its probe loop before navigation is committed.
+                  // （ローカルへ戻るボタンと同様に、接続先を離れる際は遷移の確定前に疎通確認ループを止める必要がある。）
                   retireProbe();
                   openHostedWorkspace(host.origin);
                 }}

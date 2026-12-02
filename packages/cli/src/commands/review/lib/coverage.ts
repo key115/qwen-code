@@ -1087,12 +1087,21 @@ export function coverageFromTranscripts(
         // and (c) silenced a prior attempt's `Budget gap:` disclosure as a
         // "genuine repair" — three symptoms of the one missing requirement
         // `certifies()` and `liveRecords()` already impose.
+        // 置き換える記録は*返答済み*でなければならない。finalText が空の現在セッションの記録は
+        // idle 検査のために `records` に残っており、これがないと、差分を 1 回読んで途中で死んだ
+        // 完全一致の再起動が (a) 正直な `Uncoverable:` 宣言を抑止し、指示された範囲の推定で
+        // チャンクを獲得し、(b) 同じチャンクに対する 2 つの正直な宣言を打ち消し合わせて
+        // `missingChunks` に入れ、(c) 以前の試行の `Budget gap:` 開示を「本物の修復」として
+        // 黙らせていた — `certifies()` と `liveRecords()` がすでに課している 1 つの要件が欠けた
+        // ことによる 3 つの症状である。
         r.returned &&
         assignedChunk(r) === c &&
         wasDeliveredVerbatim(r.launchPrompt, b) &&
         r.diffToolCalls > 0,
     );
   };
+  // 【補足】チャンク以外（観点エージェント等）の記録について、同じ作成済みプロンプトが
+  // そのまま届いた別の返答済みエージェントがブリーフを開いていれば「置き換え済み」とみなす。
   const keySatisfied = (
     rec: AgentRecord,
     only: (r: AgentRecord) => boolean = () => true,
@@ -1107,6 +1116,7 @@ export function coverageFromTranscripts(
             r !== rec &&
             only(r) &&
             // Same return requirement as the chunk branch above.
+            // 上のチャンク分岐と同じ「返答済み」の要件。
             r.returned &&
             wasDeliveredVerbatim(r.launchPrompt, b) &&
             openedBrief(r, planPath, key),
@@ -1129,6 +1139,16 @@ export function coverageFromTranscripts(
    * credits their chunk. The continuity note would then under-report work the
    * same report simultaneously counts as reviewed, which on a single-chunk
    * plan means the recovered work appears nowhere at all.
+   *
+   * 日本語
+   * 以前のセッションのこの記録が負っていた責務は、*この*セッションでやり直されたか。
+   *
+   * 回復件数は「この実行が何の作業を再利用したか」に答えるので、置き換えられるのは現在の
+   * セッションでの再起動だけである。そうしないと、基準を満たす以前の記録 2 つ — 中断した
+   * 試行の中での空振り後の再起動など — が*互いに*置き換え合って両方とも件数から消え、
+   * 一方で網羅はそのチャンクを認め続ける。そうなると継続性の注記は、同じレポートがレビュー
+   * 済みと数えている作業を過少報告し、チャンクが 1 つの計画では回復した作業がどこにも
+   * 現れなくなる。
    */
   const supersededByCurrent = (
     rec: AgentRecord,
@@ -1142,6 +1162,8 @@ export function coverageFromTranscripts(
 
   // Parsed once per record: the gap scan also feeds the supersession check
   // below, and the parse is not free on a long return.
+  // 記録ごとに 1 回だけ解析する（メモ化）: 欠落の走査は下の置き換え判定にも使われ、長い返答
+  // では解析のコストも無視できない。
   const gapsMemo = new Map<AgentRecord, string[]>();
   const gapsOf = (rec: AgentRecord): string[] => {
     let g = gapsMemo.get(rec);
@@ -1154,6 +1176,8 @@ export function coverageFromTranscripts(
   // A record's gaps are silenced only by a GAP-FREE superseding record — a
   // genuine repair. Two relaunches that both hit the ceiling and both
   // disclose would otherwise supersede each other and drop every gap.
+  // 記録の欠落開示を黙らせるのは、*欠落のない*置き換え記録 — 本物の修復 — だけ。そうしないと、
+  // どちらも上限に達してどちらも開示した 2 つの再起動が互いを置き換え、すべての欠落が消える。
   const gapsSuperseded = (rec: AgentRecord, chunk: number | null): boolean => {
     if (chunk !== null) {
       const b = builtOf(`chunk-${chunk}`);
@@ -1164,6 +1188,8 @@ export function coverageFromTranscripts(
           // Returned, like every superseding record: an empty return has no
           // gaps BECAUSE it has nothing at all, and reading that as a
           // gap-free repair silences the disclosure it never addressed.
+          // 他の置き換え記録と同じく返答済みであること: 空の返答は何も持たない*から*欠落も
+          // ない。それを欠落のない修復と読むと、対処していない開示を黙らせてしまう。
           r.returned &&
           assignedChunk(r) === chunk &&
           wasDeliveredVerbatim(r.launchPrompt, b) &&
@@ -1173,6 +1199,7 @@ export function coverageFromTranscripts(
     }
     // A whole-diff record: same shape as `keySatisfied`, plus the gap-free
     // requirement on the record that would do the superseding.
+    // 差分全体の記録: `keySatisfied` と同じ形に、置き換える側の記録に欠落がないという要件を加える。
     for (const key of built.keys()) {
       const b = builtOf(key);
       if (b === undefined) continue;
@@ -1203,6 +1230,14 @@ export function coverageFromTranscripts(
   // Approve) stays with the orchestrator, like whiffs. Not part of `ok`: a
   // disclosed gap is the budget working, and failing the gate on it would
   // teach agents not to disclose.
+  // 予算欠落の開示（`Budget gap: <検査>` 行。ツール予算のブリーフが義務付け、
+  // `budgetGapDisclosures` が解析する形式）。下の走査の中で集めるので、`Uncoverable:` の主張が
+  // 受けるすべてのガードが同じ理由でここにも適用される: ブリーフは各エージェントに定型文を
+  // そのまま渡すので、ツール呼び出し 0 回や差分を渡されていないエージェントがそれを写して
+  // 返しても、開示された欠落として認めてはならない — それは仮装した空振りである。検出は
+  // ここで決定的に行い、*判定*（どの欠落が Approve に上限をかけるか）は空振りと同様に
+  // オーケストレーターに任せる。`ok` には含めない: 欠落の開示は予算が機能している証拠で、
+  // それでゲートを失敗させるとエージェントに開示しないことを教えてしまう。
   const budgetGaps: Array<{ agent: string; gaps: string[] }> = [];
 
   for (const rec of records) {
@@ -1213,10 +1248,13 @@ export function coverageFromTranscripts(
     // record of what was asked of it. 23 of 23 real chunk agents were launched
     // without one, and every one of them then said the sentence its prompt had
     // handed it.
+    // このエージェントはそもそも差分を読めたか。プロンプトは、エージェントに何を頼んだかの
+    // ハーネスの記録である。実際のチャンクエージェント 23 体中 23 体が差分なしで起動され、
+    // 全員がプロンプトに渡された文をそのまま述べた。
     const given = wasGivenTheDiff(rec, plan.diffPathAbsolute);
     if (chunk !== null && !given) {
       if (!superseded(rec, chunk)) blindAgents.push(name);
-      continue; // Its silence proves nothing about the diff; the prompt failed.
+      continue; // Its silence proves nothing about the diff; the prompt failed. （沈黙は差分について何も証明しない。失敗したのはプロンプト）
     }
 
     // Did it work? Zero successful tool calls means it read nothing — whatever
@@ -1225,6 +1263,11 @@ export function coverageFromTranscripts(
     // agent, and an honest one requires having read the chunk to discover the line
     // is too long. A zero-tool-call agent that merely copied the template must not
     // be credited with a disclosed gap — that is the whiff wearing a costume.
+    // 作業したか。成功したツール呼び出しが 0 回なら、文章で何と言おうと何も読んでいない。
+    // これを下の Uncoverable の主張より*前*に検査し、その順序が重要である: `Uncoverable: chunk N`
+    // はプロンプトがエージェントに渡す行で、正直な宣言には、チャンクを読んで行が長すぎると
+    // 気づくことが必要である。定型文を写しただけのツール呼び出し 0 回のエージェントを、開示
+    // された欠落として認めてはならない — それは仮装した空振りである。
     if (rec.successfulToolCalls === 0) {
       if (!superseded(rec, chunk)) idleAgents.push(name);
       continue;
@@ -1235,11 +1278,19 @@ export function coverageFromTranscripts(
     // issue — and the session's transcript directory also holds agents this review
     // did not launch, including ones its own agents spawned. None of them owes the
     // diff anything; none of them may be credited with having read it either.
+    // 差分を読む役ではなく、読む必要もない。正当に差分を開かないレビューエージェントが 2 つ
+    // ある — Build & Test はビルドを実行し、Issue Fidelity は issue を読む — また、セッションの
+    // トランスクリプトディレクトリには、このレビューが起動していないエージェント（このレビューの
+    // エージェント自身が生成したものを含む）もある。どれも差分に対する義務はなく、読んだと
+    // 認められることもない。
     if (!given) continue;
 
     // The prompt the CLI built for this chunk, against the prompt the harness
     // recorded the agent being launched with. Nothing else in the run can see the
     // difference: a paraphrase keeps the diff path, so every other check passes.
+    // CLI がこのチャンクのために作ったプロンプトと、ハーネスが記録した実際の起動プロンプトを
+    // 比べる。この実行の他の何もその違いを見られない: 言い換えでも差分のパスは残るので、
+    // 他の検査はすべて通ってしまう。
     let rewrittenThisRecord = false;
     if (chunk !== null) {
       const b = builtOf(`chunk-${chunk}`);
@@ -1249,6 +1300,10 @@ export function coverageFromTranscripts(
         // rebuild command rides the rewritten-launches remediation line, on stderr.
         // Suppressed when nothing was built at all — the collapsed roster line
         // already says so once, for the whole run.
+        // このラベルには内部コマンドを含めない: `compose-review` はこれをそのまま投稿本文に入れ、
+        // PR の作者は `agent-prompt` を実行できないからである。再ビルドのコマンドは stderr の
+        // 「書き換えられた起動」の修復行に載せる。何も作られていない場合は抑止する — まとめた
+        // ロスターの行が実行全体について 1 回それを述べている。
         rewrittenThisRecord = true;
         if (!nothingBuiltAtAll && !superseded(rec, chunk)) {
           rewrittenPrompts.push(
@@ -1270,6 +1325,10 @@ export function coverageFromTranscripts(
         // the launch prompt only points at it — so this is a NOTE, not a
         // relaunch. Not pushed through `disclose()`: the posted body caps on
         // disclosures, and a delivery that demonstrably arrived caps nothing.
+        // ずれた起動だが内容の到達は証明済み: エージェントはこのチャンクのブリーフを開き、差分も
+        // 開いた。手法と規則はブリーフにあり、起動プロンプトはそれを指すだけなので、これは
+        // 再起動ではなく NOTE。`disclose()` は通さない: 投稿本文は開示を理由に上限をかけるが、
+        // 届いたことが示せる配達は何にも上限をかけない。
         if (openedBriefOf(rec, `chunk-${chunk}`) && rec.diffToolCalls > 0) {
           if (!superseded(rec, chunk)) {
             driftedLaunches.push(
@@ -1299,6 +1358,10 @@ export function coverageFromTranscripts(
     // already flagged rewritten: the repairs contradict (rebuild the prompt vs.
     // relaunch the same one), the rebuild subsumes the relaunch, and an operator
     // handed both for one agent follows whichever came last.
+    // 行を指し示されたのに、その行があるファイルを一度も開かなかった。作業はしたので idle では
+    // ない。ただ*この*作業をしなかっただけである。すでに「書き換え」と判定したエージェントには
+    // 報告しない: 修復内容が矛盾し（プロンプトの作り直し vs. 同じものの再起動）、作り直しは
+    // 再起動を包含し、1 体について両方を渡された運用者は後に来た方に従ってしまう。
     if (told.length > 0 && rec.diffToolCalls === 0) {
       if (!rewrittenThisRecord && !superseded(rec, chunk)) {
         unopenedAgents.push(name);
@@ -1325,6 +1388,20 @@ export function coverageFromTranscripts(
     // gaps only if it has none itself — a relaunch that hits the same
     // ceiling and discloses again must not let two compliant records
     // mutually supersede every disclosure into silence.
+    // この記録はすべての認定ガードを通過した: 差分を渡され、作業し、行を指し示されたなら
+    // その行のあるファイルを開いた。ここで初めて、予算欠落の行を開示として数える。
+    //
+    // 開示しても網羅の認定は*一切*減らない（意図的）。以前の草案は開示したエージェントの認定を
+    // 範囲指定の読み取りに絞ったが、それはまさに正直なエージェントを罰した: `rangeOf` は正の
+    // `limit` を持つ読み取りしか記録しないので、規則どおりの offset によるページ送りやファイル
+    // 全体の読み取りでは開示者の認定が 0 になってゲートが失敗し、一方で開示*せずに*止まった
+    // エージェントは指示された範囲の認定をすべて保っていた。開示者だけが損をする非対称は、
+    // エージェントに開示しないことを教える。指示された範囲の推定はどのエージェントにも同じで、
+    // 開示された欠落が変えるのは計算ではなく*判定*（Step 3D）である。
+    //
+    // 抑止は欠落を考慮する: 置き換える記録がこの記録の欠落を黙らせるのは、それ自身に欠落が
+    // ない場合だけ — 同じ上限に達して再び開示した再起動が、規則に沿った 2 つの記録で互いの
+    // 開示をすべて黙らせてはならない。
     const gaps = gapsOf(rec);
     if (gaps.length > 0 && !gapsSuperseded(rec, chunk)) {
       budgetGaps.push({ agent: name, gaps });
@@ -1334,6 +1411,9 @@ export function coverageFromTranscripts(
     // term is what lets an agent handed the bare diff path with no
     // territory — a reverse-audit pass, a verifier — be credited for
     // exactly the lines it opened and for no others.
+    // 読むよう指示された範囲と、実際に読んだことが示せる範囲。後者があるので、担当範囲なしで
+    // 差分のパスだけを渡されたエージェント — 逆監査や検証役 — は、開いた行についてだけ、
+    // ちょうどその分を認められる。
     const ranges = merge([...told, ...rec.diffReads]);
     if (ranges.length === 0) continue;
 
@@ -1359,6 +1439,23 @@ export function coverageFromTranscripts(
       // that does not exist as not reviewed: `uncoverableChunks: [9]` beside
       // `plannedChunks` 1 and 2. Same guard, other list — see
       // `unplannedDeclarations` for why it still fails the gate.
+      // 兄弟のフラグと同じ置き換えガード。これがないと古い宣言 — 再開した実行での以前の試行の
+      // エージェントや、再起動したエージェントの初回 — が下で現在の網羅を永久に消してしまい
+      // （`for (const id of uncoverable) covered.delete(id)` はループ後に実行され順序に依存しない）、
+      // 規則に沿った再起動でも消せず、この実行が実際に読んだ行を理由に判定に上限がかかる。
+      //
+      // 対象は、*自身も*このチャンクを宣言している記録以外に絞る: 返答済みの宣言者は
+      // `chunkSatisfied` の基準（完全一致の起動、差分の読み取り）を満たすので、そうしないと
+      // 2 つの正直な宣言が互いを打ち消す — チャンクは `missingChunks` に入り、その修復は再び
+      // 宣言するエージェントを再起動し、それが永遠に続く。下の `gapsSuperseded` が同じ形の
+      // 記録を除外しているのもまさにこの理由である。
+      //
+      // さらに*チャンクとして*扱うのは、この計画がそれを持つ場合だけ。`chunk` は起動プロンプトの
+      // 文面から読むので、この差分の別のチャンク分割に対して書かれた記録 — 今は 2 チャンクの
+      // 計画に対する `chunk 9 of 12` — は、ここで何も計画していない ID を宣言しており、それを
+      // 認めると存在しないチャンクを未レビューと報告していた（`plannedChunks` 1 と 2 の横に
+      // `uncoverableChunks: [9]`）。同じガードで別のリストへ — それでもゲートを失敗させる理由は
+      // `unplannedDeclarations` を参照。
       if (
         !chunkSatisfied(chunk, rec, (r) => !declaresOwnUncoverable(r, chunk))
       ) {
@@ -1368,6 +1465,7 @@ export function coverageFromTranscripts(
       continue;
     }
 
+    // 【補足】まとめた範囲のどれかがチャンク全体（startLine〜endLine）を含めば、そのチャンクを網羅済みとする。
     for (const c of plan.chunks) {
       if (ranges.some(([s, e]) => s <= c.startLine && e >= c.endLine)) {
         covered.add(c.id);
@@ -1379,6 +1477,9 @@ export function coverageFromTranscripts(
   // though a whole-diff agent's range formally spans it. Listing it as both would
   // be the report contradicting itself, which is the failure this whole file is a
   // response to.
+  // 誰かが到達不能と宣言したチャンクは、差分全体のエージェントの範囲が形式上それにまたがって
+  // いても、網羅ではなく開示された欠落である。両方に載せればレポートが自己矛盾し、それこそ
+  // このファイル全体が対処しようとしている失敗である。
   for (const id of uncoverable) covered.delete(id);
 
   // Who *should* have been here. Every other check in this file asks a question of
@@ -1389,10 +1490,19 @@ export function coverageFromTranscripts(
   // nothing in the run could tell. The roster is derived from the plan, which the
   // caller does not write, and matched against the prompts the CLI recorded itself
   // emitting.
+  // ここに*いるべき*だったのは誰か。このファイルの他の検査はすべて実行されたエージェントに
+  // 問いを投げる。実行されなかったエージェントは問うべきトランスクリプトを残さないので、
+  // 欠落はまさに欠落であるがゆえに見えない。実運用で、ある実際の PR レビューは Agent 0 —
+  // issue fidelity。そのレビューの仕事には PR が主張する問題を本当に修正しているかを問うことも
+  // 含まれる — を単に起動せず、実行中の何もそれに気づけなかった。ロスターは呼び出し側が書かない
+  // 計画から導出し、CLI が自ら出力したと記録したプロンプトと照合する。
   const missingRoles: string[] = [];
   // The exact rebuild selector for each missing brief, for stderr: a label like
   // `Test coverage matrix (whole-diff)` does not tell the operator to pass
   // `--role test-matrix`, and guessing wrong means a full-roster rerun.
+  // 欠けた各ブリーフを作り直すセレクターそのもの（stderr 用）: `Test coverage matrix (whole-diff)`
+  // のようなラベルでは運用者に `--role test-matrix` を渡せとは伝わらず、推測を誤るとロスター
+  // 全体の再実行になる。
   const missingRoleSelectors: string[] = [];
   const unreadBriefs: string[] = [];
   const roster = rosterForRun;
@@ -1405,6 +1515,13 @@ export function coverageFromTranscripts(
   // review that posted two Criticals with line numbers. Both readings are bad; they
   // are not the same bad, and they are not fixed the same way, so the text may not
   // pick the one it cannot prove.
+  // プロンプトの記録がない役割が言えることは 1 つだけ: ブリーフがエージェントに届かなかった。
+  // 誰もその観点をレビューしなかったとは*言えない* — 自分で起動文を書くオーケストレーターでも、
+  // 実行されて差分を読み本物の指摘を報告するエージェントは得られる。ただし、そのエージェントは
+  // ブリーフが持つ重大度の基準も指摘の形式も見ていない。#7012 での実運用では、行番号付きの
+  // Critical を 2 件投稿したレビューに対し、このゲートは 12 の役割すべてを「実行されなかった」と
+  // 報告した。どちらの読み方も悪いが、同じ悪さではなく、直し方も違うので、文面は証明できない
+  // 方を選んではならない。
   const briefless = roster.filter((r) => !builtOf(r.key));
 
   // Every role briefless is one failure — the run did not use the prompt builder —
@@ -1412,11 +1529,17 @@ export function coverageFromTranscripts(
   // explaining all of them, and those N lines are what a PR author reads as the
   // review: on #7012 the whole CHANGES_REQUESTED body was twelve of them, while the
   // findings that needed acting on sat inline, below the fold.
+  // すべての役割にブリーフがないのは N 件ではなく 1 件の失敗 — 実行がプロンプトビルダーを使わな
+  // かった — である。観点ごとに述べると、すべてを説明する 1 つの事実を埋もれさせる N 行になり、
+  // PR の作者はその N 行をレビューとして読む: #7012 では CHANGES_REQUESTED の本文全体がその
+  // 12 行で、対処が必要な指摘はインラインで、画面の下に隠れていた。
   const nobodyBuiltAnything =
     roster.length > 1 && briefless.length === roster.length;
   if (nobodyBuiltAnything) {
     // Phrased to read under the `Not reviewed: ` prefix `compose-review` renders it
     // with, which is where a PR author meets it.
+    // `compose-review` が付ける `Not reviewed: ` 接頭辞の後に読める文面にしている。PR の作者が
+    // これを目にするのはそこである。
     missingRoles.push(
       disclose(
         'every dimension',
@@ -1447,6 +1570,17 @@ export function coverageFromTranscripts(
   // capped by transcript order. Kuhn's augmenting paths, seeded on the edges
   // where the transcript also opened the requirement's brief, then extended over
   // all verbatim edges.
+  // 単射（injective）: 1 つのトランスクリプトが満たせるロスターの要件は*1 つ*。これがないと、
+  // ロスターの出力全体を 1 体のエージェントに貼り付けると、すべてのブロックをそのまま含む
+  // トランスクリプトが 1 つでき、すべての要件に独立に一致して、1 人の読み手で N 体のファン
+  // アウトを認定してしまう。さらに貪欲な取得順ではなく*最大*マッチングで単射にする: T1 が
+  // ブロック A+B を含み T2 が A だけを含む場合、貪欲法は T1 を A に割り当てて B を欠落と報告するが、
+  // 有効な割り当て（T2→A、T1→B）が存在する — 規則に沿った修復が、トランスクリプトの順序のせいで
+  // 永久に上限をかけられてしまう。Kuhn の増加路（augmenting path）法を使い、まずトランスクリプトが
+  // 要件のブリーフも開いた辺で初期化し、その後すべての完全一致の辺へ広げる。
+  // 【補足】二部グラフ（要件 × トランスクリプト）の最大マッチング。augment(i) は要件 i に
+  // 割り当てられるトランスクリプトを探し、既に別の要件 j に使われていれば j を別の候補へ
+  // 付け替えられるか再帰的に試す。
   const buildable = roster.filter((r) => builtOf(r.key) !== undefined);
   const candidatesOf = buildable.map((req) => {
     const b = builtOf(req.key) as string;
@@ -1486,8 +1620,14 @@ export function coverageFromTranscripts(
   // Transcripts claimed by the drift rescue below — one role per transcript,
   // exactly like the verbatim matching, or a single curious agent that opened
   // every brief in the record dir would certify the whole roster.
+  // 下のずれの救済が取得したトランスクリプト — 完全一致のマッチングと同じくトランスクリプト
+  // 1 つにつき役割 1 つ。そうしないと、記録ディレクトリのすべてのブリーフを開いた好奇心旺盛な
+  // エージェント 1 体がロスター全体を認定してしまう。
   const rescued = new Set<AgentRecord>();
   let buildableIdx = -1;
+  // 【補足】ロスターの各要件について順に判定する: (1) プロンプトが作られていない → missingRoles、
+  // (2) マッチングで割り当てがない → ずれの救済を試み、だめなら missingRoles、
+  // (3) 割り当てられたトランスクリプトがブリーフを開いていない → unreadBriefs。
   for (const req of roster) {
     const b = builtOf(req.key);
     if (b === undefined) {
@@ -1515,6 +1655,8 @@ export function coverageFromTranscripts(
     if (pick === undefined) {
       // Not assignable even under a MAXIMUM matching — so this is provably a
       // shortage of transcripts, not an artifact of claim order.
+      // *最大*マッチングでも割り当てられない — したがって取得順の副作用ではなく、
+      // トランスクリプトが足りないことが証明できる。
       const anyMatch = candidatesOf[buildableIdx].length > 0;
       // The drift rescue: no launch contains this block verbatim, but some
       // agent opened THIS role's brief and did real work. The brief-open is a
@@ -1526,12 +1668,23 @@ export function coverageFromTranscripts(
       // one. Only for `anyMatch === false`: when a verbatim launch exists but
       // was spent elsewhere, the one-agent-many-blocks diagnosis below is the
       // truer one.
+      // ずれの救済: このブロックをそのまま含む起動はないが、あるエージェントが*この*役割の
+      // ブリーフを開いて実際に作業した。ブリーフを開いたことはハーネスが記録したツール呼び出し
+      // であり — 散文ではなく、言い換えるオーケストレーターが捏造できるものでもない — ブリーフには
+      // 観点・重大度の基準・プロジェクトの規則がある。上のマッチングと同じく単射: すでに完全一致の
+      // ブロックで認められたトランスクリプトや、別の役割で救済済みのトランスクリプトは、2 つ目を
+      // 認定できない。`anyMatch === false` の場合だけ: 完全一致の起動が存在するが他で使われた
+      // 場合は、下の「1 体に多数のブロック」という診断のほうがより正しい。
       if (!anyMatch) {
         // A role whose brief says it reads the diff must also show a diff
         // read — a drifted launch that dropped the read list is not rescued
         // on brief-open alone. Roles that legitimately never open the diff
         // (Build & Test, Issue Fidelity) are exempt by their own brief's
         // `readsDiff`; an unknown role fails safe and requires the read.
+        // ブリーフが差分を読むとしている役割は、差分の読み取りも示さなければならない —
+        // 読み取りリストを落としたずれた起動は、ブリーフを開いただけでは救済しない。正当に
+        // 差分を開かない役割（Build & Test、Issue Fidelity）は自身のブリーフの `readsDiff` で
+        // 免除される。不明な役割は安全側に倒し、読み取りを要求する。
         const needsDiff = req.role === 'chunk' || BRIEFS[req.role].readsDiff;
         const rescue = records.find(
           (r) =>
@@ -1545,6 +1698,8 @@ export function coverageFromTranscripts(
           rescued.add(rescue);
           // A chunk requirement rescued here was already noted by the chunk
           // loop above, which flags the same record — one NOTE per agent.
+          // ここで救済したチャンクの要件は、同じ記録に印を付ける上のチャンクのループですでに
+          // 注記済み — エージェント 1 体につき NOTE は 1 つ。
           if (req.role !== 'chunk') {
             driftedLaunches.push(
               `${roleLabel(req)} — no launch matched its block verbatim, ` +
@@ -1587,6 +1742,14 @@ export function coverageFromTranscripts(
     //
     // Every role, territory agents included. Their brief is where the severity
     // definitions, the paging rule, the uncoverable rule and the project rules live.
+    // 起動プロンプトはブリーフを含むのではなく指し示す。4 652 文字のプロンプトはオーケストレーターが
+    // 12 回も貼り付けるものではなく — 計測では 2 893 文字を届けて残りを切った — 実際の PR の
+    // Step 3B レビューには 17 体のチャンクエージェントがいて、ブリーフはそれぞれ 5 KB に及ぶ。
+    // 1 回の応答で 87 KB である。つまり指示は、エージェントがファイルを開いたときにだけ届く。
+    // それは希望ではない: ツール呼び出しであり、ハーネスが記録している。
+    //
+    // 担当範囲エージェントを含むすべての役割が対象。重大度の定義、ページ送りの規則、到達不能の
+    // 規則、プロジェクトの規則はそのブリーフにある。
     const brief = briefPath(planPath, req.key);
     // The ASSIGNED transcript must have opened this requirement's brief. The
     // matching SEEDS on brief-opening edges, but maximizing satisfied
@@ -1594,10 +1757,18 @@ export function coverageFromTranscripts(
     // unread flag here describes this assignment, not an impossibility. That is
     // the right trade: missing-role claims stay provable, and an unread brief
     // still caps.
+    // *割り当てられた*トランスクリプトが、この要件のブリーフを開いていなければならない。
+    // マッチングはブリーフを開いた辺で*初期化*するが、満たされる要件を最大化すると、開いた
+    // 一致が開いていない辺へ押し出されることがある — だからここでの未読フラグは不可能性では
+    // なくこの割り当てを表す。それが正しいトレードオフである: 欠落した役割の主張は証明可能な
+    // ままで、未読のブリーフは引き続き上限をかける。
     if (!openedBrief(pick, planPath, req.key)) {
       // The brief PATH is the operator's — it names the file to make the agent
       // open. The author's copy drops it: a filesystem path in a posted PR
       // body is the same register leak as a chunk id.
+      // ブリーフの*パス*は運用者向け — エージェントに開かせるファイルを示す。作者向けの文面
+      // からは落とす: 投稿される PR 本文のファイルシステムのパスは、チャンク ID と同じ種類の
+      // 内部情報の漏れである。
       unreadBriefs.push(
         disclose(
           roleLabel(req),
@@ -1622,6 +1793,8 @@ export function coverageFromTranscripts(
   );
   // `check-coverage` prints its denominator from the plan, and the three
   // sets below are what it counts against it — this is what proves they agree.
+  // `check-coverage` は分母を計画から出力し、下の 3 集合をそれに対して数える — これが両者の
+  // 一致を証明する。
   assertChunkPartition(planned, {
     covered: [...covered],
     missing: missingChunks,
@@ -1634,10 +1807,17 @@ export function coverageFromTranscripts(
   // entry can point the reader at a directory, but only a harness transcript
   // whose launch verbatim-contains a CLI-built prompt and shows the brief or
   // the diff actually opened earns a count here.
+  // 現在の起動と*同じ*認定基準を満たす以前の試行の記録 — 再開した実行が回復した作業。基準は
+  // 意図的に上の対応付けの述語であり、「ファイルが存在した」ではない: 捏造した台帳エントリでも
+  // 読み手をあるディレクトリに向けることはできるが、ここで数えられるのは、起動プロンプトが CLI の
+  // 作ったプロンプトをそのまま含み、ブリーフか差分を実際に開いたことを示すハーネスのトランスクリプト
+  // だけである。
   const certifies = (r: AgentRecord): boolean => {
     // Same bar as the coverage walk: a prior agent that never returned did
     // not finish, so it is not recovered work either — and "returned" means
     // terminal text, not progress narrated between tool calls.
+    // 網羅の走査と同じ基準: 返答しなかった以前のエージェントは完了しておらず、回復した作業でも
+    // ない — 「返答した」とは最終的な文面のことで、ツール呼び出しの合間の進捗報告ではない。
     if (!r.returned) return false;
     // A record whose own return declares ITS OWN chunk unreachable did not
     // review it; counting it as recovered would have the body announce work
@@ -1645,6 +1825,10 @@ export function coverageFromTranscripts(
     // veto is chunk-scoped like the walk's: a recovered whole-diff auditor
     // legitimately quotes the declarations it audited, and a quotation is
     // not a declaration.
+    // 自身の返答で*自分の*チャンクを到達不能と宣言した記録はそれをレビューしていない。回復した
+    // ものと数えると、本文は同じ記録が開示した欠落の横で「レビュー済みとして数えた」作業を
+    // 告げてしまう。この拒否は走査と同じくチャンク単位: 回復した差分全体の監査役は監査した宣言を
+    // 正当に引用し、引用は宣言ではない。
     const c = assignedChunk(r);
     if (declaresOwnUncoverable(r, c)) return false;
     if (c !== null) {
@@ -1672,6 +1856,12 @@ export function coverageFromTranscripts(
   // compose-review reads the count off this report and renders its own
   // non-capping continuity note, beside the other disclosed-but-not-capping
   // blocks (deferred lint, test-plan notes).
+  // `disclose()` は*通さない*: その経路は上限をかける（compose-review はすべての開示を未レビュー
+  // 観点の上限と "Not reviewed:" の表示にまとめる）が、回復した作業は欠落の*逆*である — ここで
+  // 上限をかけるエントリを作ると、以前の記録は台帳から消えないので、きれいに再開したすべての
+  // 実行が永久に COMMENT に格下げされる。compose-review はこのレポートから件数を読み、他の
+  // 「開示するが上限をかけない」ブロック（保留した lint、テスト計画の注記）の横に、上限を
+  // かけない独自の継続性の注記を表示する。
   const recoveredAgents = records.filter(
     (r) =>
       r.fromPriorSession &&
@@ -1679,6 +1869,8 @@ export function coverageFromTranscripts(
       // Not if a CURRENT record already satisfied the same obligation: the
       // count is what the continuity note reports, and announcing recovery
       // for superseded work would misdescribe what this run reused.
+      // *現在の*記録がすでに同じ責務を満たしているなら数えない: この件数は継続性の注記が報告する
+      // もので、置き換えられた作業について回復を告げると、この実行が何を再利用したかを誤って伝える。
       !supersededByCurrent(r, assignedChunk(r)),
   ).length;
 
@@ -1693,6 +1885,9 @@ export function coverageFromTranscripts(
       // An uncoverable chunk is a disclosed gap, not coverage: a diff with a line
       // no read can reach was not reviewed, and the verdict may not be Approve on
       // its strength. `compose-review` already caps on it; the report must agree.
+      // 到達不能なチャンクは網羅ではなく開示された欠落: どの読み取りも届かない行を持つ差分は
+      // レビューされておらず、それを根拠に Approve にはできない。`compose-review` はすでにそれで
+      // 上限をかけており、レポートも一致しなければならない。
       uncoverable.size === 0 &&
       unplannedDeclared.size === 0 &&
       missingChunks.length === 0,
@@ -1742,6 +1937,28 @@ export function coverageFromTranscripts(
  *   receipt does not cover it — an instruction-skipping agent could open the brief,
  *   skip the one instructed findings read, and rule on a list it never saw. The read
  *   is a tool call like the brief's, so it is checked the same way.
+ *
+ * 日本語
+ * Step 4/5 の段階のエージェントがどうプロンプトを受け取ったか — 5 つの形と、それぞれ異なる修復。
+ *
+ * `ok` — CLI が作ったプロンプトでエージェントが起動され、ブリーフを開き、作ったプロンプトが
+ *   指摘ファイルを指していればそれも読んだ。
+ * `not-built` — `agent-prompt --role <r>` が一度も実行されなかった。トランスクリプトを見る前に
+ *   決まる（開いたかを探すべきブリーフがない）ので、ビルダーが飛ばされたことは証明するが、
+ *   エージェントが実行されなかったことは証明*しない*: ディスクにブリーフのない手書きの起動は
+ *   この検査から見えず、下の文面が「if at all（実行されたとしても）」と言うのはそのためである。
+ * `not-launched` — プロンプトは作られたが、それで起動されたものがない。
+ * `rewritten` — エージェントが実行されてブリーフを開いたが、作ったプロンプトをそのまま受け
+ *   取ったエージェントがいない: オーケストレーターが起動文を自分で書いた。
+ * `brief-unread` — エージェントは作ったプロンプトを受け取ったが、それが名指しするブリーフを
+ *   一度も開かなかった。
+ * `findings-unread` — エージェントは作ったプロンプトを受け取りブリーフも開いたが、プロンプトが
+ *   指す指摘ファイルを一度も読まなかった。#8597 以降、検証/逆監査のリストはそのファイルで渡され
+ *   （ブロックはポインタだけを持つ）、ブリーフの読み取りの受領はそれを覆わない — 指示を飛ばす
+ *   エージェントはブリーフを開き、指示された唯一の指摘の読み取りを飛ばし、見てもいないリストに
+ *   判定を下せてしまう。その読み取りもブリーフと同じくツール呼び出しなので、同じ方法で検査する。
+ * 【補足】文字列リテラルのユニオン型で、Java の enum のように網羅的な分岐に使う。
+ * なお「five shapes」とあるが、'ok' を除く失敗の形は 5 つ（not-built 〜 findings-unread）である。
  */
 type Delivery =
   | 'ok'
@@ -1756,6 +1973,11 @@ type Delivery =
  * launch the round gate or the compose floor rules on. The other shapes'
  * FIX relaunches a prompt already printed, which no gate sees; a wall that
  * has closed cannot refuse it, so it is never waived.
+ *
+ * 日本語
+ * FIX が*ビルド*（`agent-prompt --role …`）であり、したがってラウンドゲートや compose 床が判定
+ * する起動になる形。他の形の FIX はすでに出力されたプロンプトの再起動で、どのゲートにも見えない。
+ * 閉じた壁時計でもそれは拒否できないので、決して免除しない。
  */
 const GATED_FIX: ReadonlySet<Delivery> = new Set<Delivery>([
   'not-built',
@@ -1773,15 +1995,27 @@ const GATED_FIX: ReadonlySet<Delivery> = new Set<Delivery>([
  * the per-shape remediation, printed to stderr where the orchestrator reads — the
  * shapes exist because the fixes differ, and that precision belongs to
  * the reader who relaunches agents, not the one who reads the verdict.
+ *
+ * 日本語
+ * 失敗した形ごとに 2 つの文を、異なる読み手のために持つ。
+ *
+ * `gap` は投稿されるレビュー本文の `Not reviewed:` の下に入る — PR の作者が読むので、レビューが
+ * 何を保証できないかを述べ、内部コマンドは名指ししない（`agent-prompt --findings …` は作者が
+ * 実行できるものではなく、#7012 ではまさにその種類の 14 行が公開レビューそのものだった）。`fix` は
+ * 形ごとの修復で、オーケストレーターが読む stderr に出力する — 形が分かれているのは修復が違う
+ * からで、その精度はエージェントを再起動する読み手のためのものであり、判定を読む読み手のため
+ * ではない。
  */
 interface GapEntry {
-  /** Author-facing: what this review cannot certify, and why. */
+  /** Author-facing: what this review cannot certify, and why. （作者向け: このレビューが何を保証できないか、その理由。） */
   gap: string;
-  /** `gap`, for the Chinese half of a bilingual posted body. */
+  /** `gap`, for the Chinese half of a bilingual posted body. （2 言語の投稿本文の中国語部分向けの `gap`。） */
   gapZh: string;
-  /** Orchestrator-facing: the exact fix, printed to stderr. */
+  /** Orchestrator-facing: the exact fix, printed to stderr. （オーケストレーター向け: 修復手順そのもの。stderr に出力する。） */
   fix: string;
 }
+// 【補足】`Exclude<Delivery, 'ok'>` は Delivery から 'ok' を除いたユニオン型。`Record<K, V>` と
+// 組み合わせ、'ok' 以外のすべての形に文面を定義することを型で強制している（漏れはコンパイルエラー）。
 type GapText = Record<Exclude<Delivery, 'ok'>, GapEntry>;
 
 /**
@@ -1792,6 +2026,13 @@ type GapText = Record<Exclude<Delivery, 'ok'>, GapEntry>;
  * `--rules` rides along in both: `agent-prompt` rewrites the brief on every
  * build, so a rebuild without the rules file silently ships a rules-free brief
  * that every delivery check still passes.
+ *
+ * 日本語
+ * 唯一の再ビルドコマンドを 1 か所で組み立てる。役割が本当に異なるところでは役割に応じて変える:
+ * 空の指摘ファイルは逆監査の初期ラウンドでは正当だが、検証では無意味である — 指摘を見なかった
+ * 検証役は何も検証せずに配達の最低条件を満たしてしまうので、検証向けの助言はそれを誘っては
+ * ならない。また `--rules` は両方に付ける: `agent-prompt` はビルドのたびにブリーフを書き直すので、
+ * 規則ファイルなしの再ビルドは、配達の検査をすべて通過する規則なしのブリーフを黙って出荷する。
  */
 const rebuildFix = (role: 'verify' | 'reverse-audit', noun: string): string =>
   `build the prompt with \`"\${QWEN_CODE_CLI:-qwen}" review agent-prompt ` +
@@ -1802,6 +2043,10 @@ const rebuildFix = (role: 'verify' | 'reverse-audit', noun: string): string =>
   // an orchestrator honouring the bracket convention would have its first
   // repair attempt rejected. Verify genuinely takes it or not (only a repeat
   // verification round passes one), so its brackets stay.
+  // 逆監査のビルドでは --round は*必須*（`agent-prompt` はラウンドなしの呼び出しを拒否する —
+  // ラベルが記録と予算ゲートの集計のキーになる）ので、貼り付けて実行する修復でそれを省略可能の
+  // 角括弧で囲んではならない: 角括弧の慣例に従うオーケストレーターの最初の修復が拒否されて
+  // しまう。検証では本当に任意（繰り返しの検証ラウンドだけが渡す）なので角括弧のまま。
   (role === 'reverse-audit' ? `--round <k>\` ` : `[--round <k>]\` `) +
   (role === 'reverse-audit'
     ? `(an early round with nothing confirmed passes an empty file; `
@@ -1813,6 +2058,9 @@ const rebuildFix = (role: 'verify' | 'reverse-audit', noun: string): string =>
   // --round bakes in a ROUND number. Verify's noun is "shard", and a
   // parenthetical claiming --round bakes it in would send the reader to the
   // wrong flag — shards are already told apart by their findings digest.
+  // --round が埋め込むのは*ラウンド*番号。検証の名詞は "shard" で、--round がそれを埋め込むと
+  // いう括弧書きは読み手を誤ったフラグに向かわせる — シャードは指摘ダイジェストですでに区別
+  // されている。
   (role === 'reverse-audit' ? ` (--round bakes it in)` : ``) +
   `, no summary of your own, no rewording`;
 
@@ -1822,6 +2070,10 @@ const REVERSE_AUDIT_GAP: GapText = {
   // transcripts are ever consulted — the check cannot see that auditor, and it
   // may not claim to. Same honest construction as the roster texts: what is
   // provable ("no brief was built"), then what that costs ("if at all").
+  // 「監査役が実行されなかった」ではない: ビルダーを飛ばして起動文を手書きした実行は開くべき
+  // ブリーフファイルを残さないので、この形はトランスクリプトを見る前に決まる — 検査はその
+  // 監査役を見られず、見られないものを主張してはならない。ロスターの文面と同じ正直な構成:
+  // 証明できること（「ブリーフが作られなかった」）、次にその代償（「実行されたとしても」）。
   'not-built': {
     gap:
       'no auditor was launched with a prompt this skill builds — the pass ' +
@@ -1835,6 +2087,9 @@ const REVERSE_AUDIT_GAP: GapText = {
   // Same reach limit as `not-built`: a hand-written auditor that never opened
   // the brief lands here too (`rewritten` requires the brief-open), so this text
   // may not claim the pass did not run — only that it cannot be certified.
+  // `not-built` と同じ到達の限界: ブリーフを一度も開かなかった手書きの監査役もここに来る
+  // （`rewritten` にはブリーフを開いたことが必要）ので、この文面は工程が実行されなかったとは
+  // 主張できない — 認定できないとだけ言える。
   'not-launched': {
     gap:
       'its prompt was built, but no agent was launched with it — the pass ' +
@@ -1849,6 +2104,9 @@ const REVERSE_AUDIT_GAP: GapText = {
   // this text may not claim the method never arrived; the brief carries it, and
   // it demonstrably did. What is missing is the launch the CLI built: the folded
   // findings, the exact ranges, the guarantee the skill certifies against.
+  // `rewritten` に来るのは成功した呼び出しがブリーフを*開いた*後だけ — だからこの文面は手法が
+  // 届かなかったとは主張できない。手法はブリーフにあり、届いたことが示せる。欠けているのは CLI が
+  // 作った起動である: まとめた指摘、正確な範囲、スキルが認定の基準とする保証。
   rewritten: {
     gap:
       'an auditor ran and opened its brief, but no agent was launched with the ' +
@@ -1890,6 +2148,8 @@ const REVERSE_AUDIT_GAP: GapText = {
 const VERIFY_GAP: GapText = {
   // Same reach limit as the reverse-audit text above: `not-built` is decided
   // before the transcripts are consulted, so it may not assert nobody ran.
+  // 上の逆監査の文面と同じ到達の限界: `not-built` はトランスクリプトを見る前に決まるので、
+  // 誰も実行しなかったとは断言できない。
   'not-built': {
     gap:
       'the review posts findings, but no verifier was launched with a prompt ' +
@@ -1955,6 +2215,15 @@ const VERIFY_GAP: GapText = {
  * limits of its per-role twins: `not-built`/`not-launched` may not claim
  * nobody ran, `rewritten` may not claim the brief never arrived. The
  * remediation stays per-role — the two rebuild commands differ.
+ *
+ * 日本語
+ * 両方の段階が同じ形で失敗しているなら、それは 2 段落ではなく、主語が 2 つある 1 つの失敗である。
+ * #7268 の投稿本文は、検証と逆監査の `rewritten` の文を、末尾以外ほぼ同一のまま続けて載せていた
+ * — チャンクのグループ化がなくそうとしている繰り返しが、1 段上の層で起きていた。まとめるのは形が
+ * *完全に*一致する場合だけ: 異なる形は仕組みも修復も異なり、両方を覆えるほど曖昧な文はどちらかを
+ * 誤って名指しする。各文面は、役割ごとの対の文面が持つ両段階の結果と両方の正直さの限界を保つ:
+ * `not-built`/`not-launched` は誰も実行しなかったと主張できず、`rewritten` はブリーフが届かな
+ * かったと主張できない。修復は役割ごとのまま — 2 つの再ビルドコマンドは異なる。
  */
 const COMBINED_STEP45_GAP: Record<
   Exclude<Delivery, 'ok'>,
@@ -2013,8 +2282,9 @@ const COMBINED_STEP45_GAP: Record<
   },
 };
 
+// 【補足】verificationGaps() の結果。compose-review.ts が判定の上限と本文の開示に使う。
 export interface VerificationReport {
-  /** True when every required Step 4/5 agent ran and read its brief. */
+  /** True when every required Step 4/5 agent ran and read its brief. （Step 4/5 の必須エージェントがすべて実行され、ブリーフを読んだ場合に true。） */
   ok: boolean;
   /**
    * The Step 4/5 gaps, structural — subject and reason apart, in both body
@@ -2022,6 +2292,12 @@ export interface VerificationReport {
    * prose (reparsing was the bug the disclosure entries already fixed).
    * These reach the POSTED review body: author-facing register, no internal
    * commands.
+   *
+   * 日本語
+   * Step 4/5 の欠落を構造化したもの — subject と reason を分け、本文の両言語で持つ。
+   * `compose-review` が表示済みの散文から境界を復元しないようにするため（再解析は、開示エントリが
+   * すでに直した不具合だった）。これらは*投稿*されるレビュー本文に届く: 作者向けの言い回しで、
+   * 内部コマンドは含めない。
    */
   gaps: Array<{
     subject: string;
@@ -2032,6 +2308,10 @@ export interface VerificationReport {
   /**
    * The per-shape fix for each gap, in the same order — for stderr, where the
    * orchestrator reads. Never rendered into the body.
+   *
+   * 日本語
+   * 各欠落に対する形ごとの修復（同じ順序）— オーケストレーターが読む stderr 用。本文には決して
+   * 表示しない。
    */
   remediation: string[];
   /**
@@ -2039,6 +2319,11 @@ export interface VerificationReport {
    * name, one sentence each with the gate's own arithmetic — for stderr as
    * `NOTE:` lines beside the FIX lines, so a gap that posts without a FIX
    * is explained rather than silent. Never rendered into the body.
+   *
+   * 日本語
+   * 計画の壁時計がその FIX の示すビルドを拒否するために保留した FIX。それぞれゲート自身の計算を
+   * 添えた 1 文 — stderr で FIX 行の横に `NOTE:` 行として出し、FIX なしで投稿される欠落を黙らせず
+   * 説明する。本文には決して表示しない。
    */
   waived: string[];
   /**
@@ -2048,6 +2333,12 @@ export interface VerificationReport {
    * Critical", and this is the bit that says the confirmation never happened;
    * parsing the gap text for it would put the verdict at the mercy of a
    * wording change.
+   *
+   * 日本語
+   * このレビューが指摘を投稿し、かつどの検証役の配達もきれいに戻ってこなかった場合に true —
+   * `verification — …` の欠落行を判定計算のために構造化したもの。Request changes は「確認済みの
+   * Critical によって得られる」もので、これはその確認が行われなかったことを示すビットである。
+   * そのために欠落の文面を解析すると、判定が文言の変更に左右されてしまう。
    */
   unverifiedFindings: boolean;
 }
@@ -2073,6 +2364,23 @@ export interface VerificationReport {
  * and retired chunks through both readers. Their filters are pinned in
  * their own suites; this note exists so the next reader does not
  * reintroduce the exemption on the old premise.
+ *
+ * 日本語
+ * *以前の*試行のエージェントのうち、返答しなかったものを除く。
+ *
+ * 途中で死んだセッションは、指摘が存在しなかった記録を残す: エージェントはブリーフを開き、
+ * 何も言わず、プロセスは消えた。そのような記録も記録済みプロンプトと開いたブリーフを持ち、
+ * それは Step 4/5 の配達の最低条件のすべてである — だから残すと、誰も行っていない検証を認定
+ * してしまう。*現在の*セッションでの空の返答はまったく別物で、まだ実行中のエージェントであり、
+ * idle の検査が扱う。
+ *
+ * *認定する*ゲート — 網羅と Step 4/5 の最低条件 — はすべてここを通る。実行単位の 2 つの読み手は
+ * このヘルパーを呼ばないが、それぞれの場所で同じ `returned` 要件を課している: layer-audit の
+ * 裏付けフィルターと、退役スケジューラーの分類パイプラインである。以前それらを免除していた前提
+ * —「空の返答はすでに何も寄与しない」— は*空の*返答にしか成り立たなかった: `returned === false`
+ * はツール通信が後に続く空でない語りも含み、途中で死んだ監査役の受領証のような語りが、両方の
+ * 読み手を通じて層を裏付け、チャンクを退役させていた。両者のフィルターはそれぞれのテストスイートで
+ * 固定されている。この注記は、次の読み手が古い前提で免除を再導入しないためにある。
  */
 function liveRecords(all: AgentRecord[]): AgentRecord[] {
   // `returned`, not merely non-empty: `finalText` keeps the last non-empty
@@ -2080,6 +2388,10 @@ function liveRecords(all: AgentRecord[]): AgentRecord[] {
   // agent that opened its inputs, said "reading the diff now…" and died
   // carries plausible text that certifies nothing. A record with tool
   // traffic after its text never returned.
+  // 単に空でないことではなく `returned` を見る: `finalText` は最後の空でないアシスタントの文面を
+  // 保持し、それにはツール呼び出しの合間の進捗の語りも含まれる — 入力を開き「今から差分を読みます…」
+  // と言って死んだエージェントは、何も認定しないもっともらしい文面を持っている。文面の後に
+  // ツール通信がある記録は返答していない。
   return all.filter((r) => !(r.fromPriorSession && !r.returned));
 }
 
@@ -2108,6 +2420,29 @@ function liveRecords(all: AgentRecord[]): AgentRecord[] {
  * proof is the intersection of two artifacts with different authors: the prompt the
  * CLI recorded building (`reverse-audit` / `reverse-audit--chunk-N` / `verify`) and
  * the harness's transcript of an agent launched with it that opened its brief.
+ *
+ * 日本語
+ * Step 4（検証）と Step 5（逆監査）は実際に実行され、ブリーフを読んだか。
+ *
+ * `check-coverage` は Step 3 が行われたことを証明する — しかしそれは Step 3D、つまりこの 2 つの
+ * *前*に実行されるので、そのロスター（`requiredAgents`）はこれらに届かない。しかもその数は計画に
+ * ない: 検証は指摘数に応じてシャード化し（`ceil(N/8)`）、逆監査は何も出なくなるまでループする。
+ * だからこれは厳密なロスターではなく最低条件であり、尋ねるのは high と medium の努力度で実行される
+ * `compose-review` だけである。high は両方の段階を要求する。medium は検証を実行するが逆監査は設計上
+ * 飛ばす（下の `balancedMedium` を参照）ので、medium では逆監査の最低条件は修復可能な欠落ではなく
+ * Comment への上限になる。low は判定を出さず、`compose-review` を呼ばず、ここに到達しない。
+ *
+ * 最低条件は意図的に段階ごとに 1 体。捕まえるべき失敗のためである: 段階が**丸ごと**飛ばされた、
+ * あるいはブリーフを一度も開かなかったエージェントで実行された — このファイルの他の部分が対処
+ * している黙った欠落と同じもの。Step 3B の逆監査のチャンク単位の完全性はオーケストレーターの
+ * Step 5 ループの約束事で、範囲が残された場合は `unreviewedDimensions` で開示される。ここでは
+ * それを蒸し返さない。
+ *
+ * ここの他のすべてと同様、呼び出し側が供給するのは計画のパスだけである。証明は、作者の異なる
+ * 2 つの成果物の共通部分である: CLI が作成したと記録したプロンプト（`reverse-audit` /
+ * `reverse-audit--chunk-N` / `verify`）と、それで起動されブリーフを開いたエージェントのハーネスの
+ * トランスクリプト。
+ * 【補足】呼び出し元: packages/cli/src/commands/review/compose-review.ts。
  */
 export function verificationGaps(
   planPath: string,
@@ -2117,6 +2452,8 @@ export function verificationGaps(
   const { plan, mtimeMs } = readPlan(planPath);
   // Run-scoped for the same reason as `coverageFromTranscripts`: a resumed
   // run's Step 4/5 evidence may sit in the interrupted attempt's session dir.
+  // `coverageFromTranscripts` と同じ理由で実行単位にする: 再開した実行の Step 4/5 の証拠は、
+  // 中断した試行のセッションディレクトリにあるかもしれない。
   const records = liveRecords(
     readRunTranscripts(planPath, mtimeMs, env, plan.diffPathAbsolute, {
       currentDirOptional: true,
@@ -2133,6 +2470,12 @@ export function verificationGaps(
   // the orchestrator to run it, made the one mandated repair round rebuild the
   // full high pipeline and escalate every medium review back to high. Verify
   // (Step 4) still runs at medium, so its floor below is untouched.
+  // バランス型（medium）の段階は Step 5（逆監査）を意図的に飛ばす。努力度は計画から読み、この
+  // 読み手とロスターを一致させる。medium での逆監査の不在は設計上の省略で、判定を Comment に
+  // 上限付けする — 修復すべき欠落*ではない*: それを欠落と印を付け、実行せよという FIX 行を
+  // オーケストレーターに出していたせいで、義務付けられた 1 回の修復ラウンドが high のパイプライン
+  // 全体を作り直し、すべての medium レビューを high に格上げしていた。検証（Step 4）は medium でも
+  // 実行するので、下のその最低条件は変わらない。
   const balancedMedium = (plan as { effort?: unknown }).effort === 'medium';
   const focusedNavigation = plan.reviewProfile === DOCS_NAV_PROFILE;
 
@@ -2146,6 +2489,15 @@ export function verificationGaps(
   // read it, called it "a transcript visibility issue", and reported an **Approve**
   // over the capped verdict. It was wrong about the mechanism and right that the
   // message did not describe what happened. So the message describes what happened.
+  // 段階のエージェントが実際にどうプロンプトを受け取ったか。最低条件には真偽値 1 つではなく、
+  // 区別された形が必要である。修復がそれぞれ異なり、誤った形を名指しする拒否は反論されるからだ。
+  //
+  // 実運用で、まさにそれが起きた: 監査役は実行*されて*おり、ブリーフも開いて*いた*。オーケスト
+  // レーターが起動プロンプトを書き換えただけだった。欠落は「ブリーフを開いたエージェントで、それで
+  // 起動されたものはない」と述べた — 書かれたとおりなら誤りである。オーケストレーターはそれを
+  // 読んで「トランスクリプトの可視性の問題」と呼び、上限付きの判定を無視して **Approve** を報告
+  // した。仕組みについては誤っていたが、メッセージが起きたことを説明していないという点では正し
+  // かった。だからメッセージは起きたことを説明する。
   const deliveryOf = (key: string): Delivery => {
     const b = built.get(key);
     if (b === undefined || b.trim() === '') return 'not-built';
@@ -2168,6 +2520,21 @@ export function verificationGaps(
     // prompt; the pointer proves delivery of the pointer line, not receipt of
     // the whole list. Accepted: the brief now orders the full read, and a
     // verifier that under-reads surfaces in the verdicts it gets wrong.
+    // ブリーフは引用符を含めた JSON 文字列値全体として照合する — `parseTranscript` が差分のパスで
+    // 学んだのと同じ教訓: 素の部分一致では `…/x.brief.md` に対して `…/x.brief.md.bak` を認めて
+    // しまう。`successfulCallArgs` はすでに `JSON.stringify(args)` なので、ブリーフを本当に読めば
+    // 引用符付きのパスが残る。指摘ファイル — #8597 以降、指摘を扱う役割のブロックが指すリスト —
+    // も同じ方法で照合する: ポインタは記録済みプロンプト自体から取る（チャンク単位のキーとその
+    // ラウンドの指摘ファイルはキーの付け方が異なるので、キーからパスは導けない）。ポインタのない
+    // プロンプト（空の初期ラウンド、#8597 以前のインラインのリスト、指摘ファイルの書き込みに失敗して
+    // インラインにフォールバックしたラウンド）には指摘を読む義務はない。置き換え前のインライン形式と
+    // 比べて意図的に弱めている: 最低条件が証明するのは指摘ファイルが*開かれた*こと（そのパスに
+    // 対する成功した read_file 1 回 — 他のツールの引数は数えない）であり、最後までページ送りした
+    // ことではない — `read_file` は切り詰めるので、1 ページ目だけの読み取りでも一致するシリアライズ
+    // 済みのポインタ（`readFindingsPointer` の中で作る検索文字列）が残る。以前の `wasDeliveredVerbatim`
+    // は届いたプロンプトにリスト全体を要求したが、ポインタが証明するのはポインタ行の配達であって、
+    // リスト全体の受領ではない。これは許容する: ブリーフは今や全文の読み取りを命じており、読み
+    // 足りない検証役は誤った判定として表に出る。
     const opened = (r: AgentRecord) => openedBrief(r, planPath, key);
     const findingsPointer = findingsPointerOf(b);
     const readTheFindings = (r: AgentRecord) =>
@@ -2183,6 +2550,9 @@ export function verificationGaps(
     // Nothing was launched with the built prompt. Did anything open this key's brief
     // anyway? Then an agent DID run — on a launch the orchestrator wrote itself. A
     // different failure, with a different fix, and the one the message used to deny.
+    // 作ったプロンプトで起動されたものはない。それでもこのキーのブリーフを開いたものはあるか。
+    // あればエージェントは*実行された* — オーケストレーターが自分で書いた起動で。別の失敗で、
+    // 修復も別であり、以前のメッセージが否定していたものである。
     if (records.some(opened)) return 'rewritten';
     return 'not-launched';
   };
@@ -2204,6 +2574,21 @@ export function verificationGaps(
    * on disk stay in: they cannot be dated, and they also cannot reach `ok` —
    * `deliveryOf` requires the findings read — so they can only make the
    * verdict stricter.
+   *
+   * 日本語
+   * 段階のキーを*現在の*指摘ダイジェストのものに絞る。
+   *
+   * `verify--<digest>` はダイジェストごと・シャードごとに 1 つのキーで、記録は蓄積する: 新しい
+   * Critical を見つけた実行は、古いキーの横に新しいダイジェストのキーを書く。それら*すべて*の
+   * 中で最良の配達を採ると、*以前の*指摘リストに対して成功した検証役が、開いてもいないリストの
+   * 最低条件を満たしてしまっていた — そして記録の範囲を以前のセッションに広げたことで、それが
+   * 実際に起こり得るようになった。
+   *
+   * ダイジェスト自身の指摘ファイルがその日時を示す。一緒に書かれたキー（1 つのダイジェストの
+   * シャード）は同じ瞬間に書かれるので、最新のファイルと小さな窓が現在の集合になる。それより
+   * 古いものは以前のリストの検証で、このリストを保証しない。ディスクに指摘ファイルがないキーは
+   * 残す: 日時が分からないが、`ok` にも到達できない — `deliveryOf` は指摘の読み取りを要求する
+   * — ので、判定をより厳しくすることしかできない。
    */
   const currentDigestKeys = (planPath: string, keys: string[]): string[] => {
     // A key with no findings file is dated by its PROMPT RECORD instead —
@@ -2216,6 +2601,13 @@ export function verificationGaps(
     // verification that never happened. The record file dates every built
     // key, so the current generation stays in the window and a genuinely
     // stale pointerless generation still falls out of it.
+    // 指摘ファイルのないキーは、代わりに*プロンプト記録* — ビルダーが必ず書く `<key>.txt` — で
+    // 日時を決める。日時のあるキーが 1 つでもあれば日時の分からないキーを捨てる方式は、逆方向で
+    // 失敗した: *現在の*ダイジェストの指摘ファイルの書き込みが失敗した（文書化された
+    // `writeFindingsFile` → インラインへのフォールバック）とき、日時が分からないのは現在のキーの
+    // ほうで、窓には*前の*ラウンドの日時付きのまとまりが残り、最低条件は以前のリストの検証役で
+    // `ok` を通し — 行われていない検証を認定していた。記録ファイルは作られたすべてのキーの日時を
+    // 示すので、現在の世代は窓に残り、本当に古いポインタなしの世代は窓から外れる。
     const dated: Array<{ key: string; mtimeMs: number }> = [];
     const undatable: string[] = [];
     for (const key of keys) {
@@ -2242,7 +2634,7 @@ export function verificationGaps(
       .map((d) => d.key);
   };
 
-  /** The best shape across a step's keys — the floor is one agent, not all of them. */
+  /** The best shape across a step's keys — the floor is one agent, not all of them. （段階のキー全体での最良の形。最低条件は全員ではなく 1 体。） */
   const bestDelivery = (keys: string[]): Delivery => {
     if (keys.length === 0) return 'not-built';
     const rank: Record<Delivery, number> = {
@@ -2266,6 +2658,12 @@ export function verificationGaps(
   // ran and read its brief. Matched on the role name and the universal `--` key
   // separator rather than the exact `--chunk-<n>` shape, so a change to how the
   // chunk suffix is spelled does not silently drop every per-chunk key here.
+  // Step 5: 逆監査。high の努力度のレビューでは*毎回*必須 — Step 3 が見逃したものを探す工程で、
+  // それを実行しなかった判定は差分を完全と認定できず、きれいな判定ならなおさらである（指摘ゼロの
+  // レビューこそ、2 度目の目が最も重要な場面）。3A は `reverse-audit` で、3B はチャンクごとに
+  // `reverse-audit--chunk-N` で記録する。最低条件は 1: 少なくとも 1 体の監査役が実行されブリーフを
+  // 読んだこと。`--chunk-<n>` の厳密な形ではなく、役割名と共通の `--` キー区切りで照合するので、
+  // チャンク接尾辞の綴りが変わってもここでチャンク単位のキーが黙って全部落ちることはない。
   const reverseKeys = [...built.keys()].filter(
     (k) => k === 'reverse-audit' || k.startsWith('reverse-audit--'),
   );
@@ -2275,6 +2673,10 @@ export function verificationGaps(
   // after the findings list changed and the current round's audit was never
   // delivered — with the prior-session widening making that stale auditor
   // reachable across attempts too.
+  // 下の検証の最低条件とまったく同じく現在のダイジェストに絞る: 逆監査のキーも同じように
+  // ラウンド/ダイジェストごとに蓄積し、全部を対象にすると、指摘リストが変わり現在のラウンドの
+  // 監査が届いていないのに、ラウンド 1 の監査役の配達済みの受領で最低条件を満たしてしまった —
+  // しかも以前のセッションへの拡大で、その古い監査役が試行をまたいで到達可能になっていた。
   const reverse = bestDelivery(currentDigestKeys(planPath, reverseKeys));
   // A TIME-budget stop marker means the round builder refused the reverse
   // audit on the run's time budget. Exactly ONE gap shape is then by design:
@@ -2315,6 +2717,35 @@ export function verificationGaps(
   // further afterwards. Only a FIX that IS such a build is waived: the
   // relaunch shapes (`brief-unread`, `findings-unread`) re-run an already
   // printed prompt, which no gate rules on, so those stay owed.
+  // *時間予算*による停止マーカーは、ラウンドのビルダーが実行の時間予算を理由に逆監査を拒否した
+  // ことを意味する。そのとき設計上生じる欠落の形はちょうど*1 つ*: `not-built` — 拒否は記録を
+  // 書かないので、記録のない監査はゲートが止めた監査であり、その欠落の FIX（ラウンドの再ビルド）は
+  // まさにそれを止めたゲートに拒否される — 終了コード 4、決定的に、時間は進むだけだから。
+  // compose-review は代わりにマーカー自身の開示を合成する: 停止を正直に名指しし、判定に上限を
+  // かける。*それ以外*の形はすべて拒否より前のラウンドを表す — 作ったが誰も起動しなかった
+  // ラウンド、オーケストレーターが書き換えた起動、一度も開かれなかったブリーフ — そしてそれらの
+  // 開示は依然として必要である: 手書きのラウンド 1 の起動は、後でラウンド 3 が予算に達しても
+  // 同じく未配達であり、それを抑止すると「ラウンド 3 の前に停止」が、実行されたラウンドは忠実
+  // だったかのように匂わせてしまう。
+  //
+  // この免除を受けるのは時間予算の原因だけ。*ラウンド上限*の停止は受け*ない*: 上限ゲートが拒否
+  // するのは `round > cap` だけなので、not-built の欠落の FIX（`--round 1` の再ビルド）は受け入れ
+  // られ、壁時計がまだ残る実行 — 健全なローカル実行すべて — にもそれを拒否するものはない: 単調な
+  // 拒否という前提が二重に崩れる。だからラウンド上限のマーカーでは、not-built の欠落とその再ビルドの
+  // 修復は、マーカーがない場合とまったく同じく必要なままである。
+  //
+  // 壁時計は別の問いで、別に尋ね、答えるのは*修復*についてだけである: ゲートが拒否するビルドの
+  // FIX は不要だが、それが修復したはずの開示はなお必要である — 監査役を作らずに壁時計を使い
+  // 切った実行はそう言わなければならず、ラウンド上限の開示（`roundCapStopDisclosure`）はその逆を
+  // 主張する。だから壁時計が免除するのは再ビルドの FIX であって欠落ではなく、逆監査のどの形でも
+  // （FIX は同じビルド）、マーカーの有無にかかわらずそうである。検証の FIX も同様で、compose 床が
+  // 検証役のビルドを拒否するときに免除する。値付けはゲートが名指しのビルドを値付けするのと同じ —
+  // 監査役 1 体、同じスタンプに対するゲート自身の見積もり — で、一定の定数ではない（それは別の
+  // ラウンドについての答えになる）。（3B の計画ではオーケストレーターは `--all-chunks` で再ビルドし、
+  // チャンクごとに監査役 1 体で値付けされる — 広くなるのは実行中の窓の中だけなので、これは FIX を
+  // 残す側に倒れる。）尋ねるのは compose 時で、壁時計はその後さらに閉じるだけである。免除するのは
+  // そのようなビルド*である* FIX だけ: 再起動の形（`brief-unread`、`findings-unread`）はすでに出力
+  // されたプロンプトを再実行するもので、どのゲートも判定しないので、必要なままである。
   const stop = readBudgetStop(planPath);
   const budgetStopped = stop !== null && stop.cause !== 'round-cap';
   const reverseByDesign = budgetStopped && reverse === 'not-built';
@@ -2326,6 +2757,10 @@ export function verificationGaps(
         // so price every round the stamps could make it and take the least
         // — the waiver then fires only when the gate would refuse the
         // rebuild whichever round it names.
+        // FIX は `--round <k>` と書き、k はオーケストレーターが埋める。見積もりは k に左右される
+        // （ラウンド k 自身のスタンプは除外される）ので、スタンプがあり得るすべてのラウンドを
+        // 値付けして最小を採る — そうすれば免除は、どのラウンドを名指ししてもゲートが再ビルドを
+        // 拒否する場合にだけ発動する。
         cheapestRebuildAdmissionSeconds(planPath, 1, env),
         Date.now(),
         planPath,
@@ -2338,6 +2773,10 @@ export function verificationGaps(
   // Minutes, like the BUDGET / VERIFY BUDGET lines and the resume note on
   // the same channel — never bare seconds beside them (`wallLeftText`).
   // A repairable reverse-audit gap only at high: medium is complete without it.
+  // 同じ経路の BUDGET / VERIFY BUDGET 行や再開の注記と同様に分単位で表す — その横に秒をそのまま
+  // 並べない（`wallLeftText`）。
+  // 修復可能な逆監査の欠落は high のときだけ: medium はそれなしで完結している。
+  // 【補足】上の「分単位」の注記は、下の waived メッセージで使う wallLeftText()/minutesText() に関するもの。
   const reverseGap =
     !balancedMedium &&
     !focusedNavigation &&
@@ -2347,6 +2786,9 @@ export function verificationGaps(
     // The fix template carries `--plan <plan>`; a literal `<plan>` pasted into a
     // POSIX shell parses as input redirection, so the one repair round Step 6
     // prescribes could never run. This function is handed the real path.
+    // 修復のテンプレートは `--plan <plan>` を含む。文字どおりの `<plan>` を POSIX シェルに貼り
+    // 付けると入力リダイレクトとして解釈され、Step 6 が指示する唯一の修復ラウンドが決して実行
+    // できない。この関数には本物のパスが渡されるので置き換える。
     remediation.push(
       `reverse audit: ${REVERSE_AUDIT_GAP[reverse].fix.replace(
         '--plan <plan>',
@@ -2357,6 +2799,8 @@ export function verificationGaps(
     // Withheld, and said so: a gap with no FIX beside it would otherwise
     // read as an oversight, and an orchestrator might build the round by
     // hand — the exact build the gate would refuse (exit 4).
+    // 保留し、そう伝える: 横に FIX のない欠落は見落としのように読まれ、オーケストレーターが
+    // ラウンドを手でビルドしかねない — まさにゲートが拒否する（終了コード 4）ビルドである。
     waived.push(
       `reverse audit: the rebuild FIX is withheld — the plan's wall can no ` +
         `longer admit that build (${wallLeftText(rebuildRuling.remainingSeconds)}, ` +
@@ -2375,6 +2819,11 @@ export function verificationGaps(
   // non-deterministic body Criticals, and excludes deterministic `[build]`/`[test]`
   // findings, which are pre-confirmed and skip verification by design. A review that
   // confirmed nothing has nothing to verify.
+  // Step 4: 検証。レビューが検証役の判定する指摘を投稿する場合に必須 — 未検証の指摘を公開の
+  // ブロッカーにしてはならない（「この PR はトークンを漏らすようになった」という誤った Critical が
+  // まさにその害である）。投稿するかどうかは呼び出し側が決める `opts.postsFindings`: `compose-review`
+  // はアンカー付きの指摘と非決定的な本文の Critical を数え、決定的な `[build]`/`[test]` の指摘
+  // （確認済みで、設計上検証を飛ばす）は除外する。何も確認しなかったレビューには検証するものがない。
   let unverifiedFindings = false;
   let verify: Delivery | null = null;
   if (opts.postsFindings) {
@@ -2382,6 +2831,9 @@ export function verificationGaps(
     // the findings-file pointer, and `deliveryOf` now also requires the agent
     // to have read that file, so a launch that dropped the read matches
     // nothing), plus the bare legacy key. Floor of one, as documented.
+    // キーの系列全体: シャードごとの `verify--<digest>`（記録は指摘ファイルのポインタを持ち、
+    // `deliveryOf` は今やエージェントがそのファイルを読んだことも要求するので、読み取りを落とした
+    // 起動は何にも一致しない）と、旧来の素のキー。文書どおり最低条件は 1。
     const verifyKeys = [...built.keys()].filter(
       (k) => k === 'verify' || k.startsWith('verify--'),
     );
@@ -2402,6 +2854,8 @@ export function verificationGaps(
             '--plan <plan>',
             // A function replacer: a plain string gives `$&`/`$\`` special
             // meaning, and a path is not a place for replacement patterns.
+            // 関数による置換にする: 文字列を渡すと `$&` や `$\`` が特別な意味を持ち、パスは置換
+            // パターンを書く場所ではないから。
             () => `--plan ${shellQuotePath(planPath)}`,
           )}`,
         );
@@ -2414,6 +2868,9 @@ export function verificationGaps(
   // keeps its own precise text. The remediation above stays per-role either
   // way — the two rebuild commands differ, and the combined sentence lands in
   // the posted body while the fixes land on stderr.
+  // 欠落は両方の形が分かった後で作る: 両段階が*同じ*形で失敗していれば主語が 2 つの 1 文
+  // （COMBINED_STEP45_GAP を参照）、それ以外はそれぞれの正確な文面を保つ。上の修復はどちらでも
+  // 役割ごとのまま — 2 つの再ビルドコマンドは異なり、まとめた文は投稿本文に、修復は stderr に出る。
   if (reverseGap && verify !== null && verify === reverse) {
     gaps.push({
       subject: 'verification and reverse audit',
@@ -2444,6 +2901,10 @@ export function verificationGaps(
   // that caps a clean medium verdict at Comment, which is exactly what the tier
   // promises. A medium review is complete without the second look; it simply does
   // not certify the diff the way a high review does.
+  // medium は逆監査を設計上の省略として開示する — FIX 行はなし（上）、ここでは正直な文面 — そして
+  // それを、きれいな medium の判定を Comment に上限付けする唯一の網羅エントリとして残す。それこそ
+  // この段階が約束することである。medium のレビューは 2 度目の目なしで完結しており、high の
+  // レビューのように差分を認定しないだけである。
   if (balancedMedium) {
     gaps.push({
       subject: 'reverse audit',
@@ -2460,6 +2921,10 @@ export function verificationGaps(
     // Name what did NOT run: the renderer prefixes "Not reviewed: " to the
     // subject, so naming the profile here would publish the inverted claim
     // "Not reviewed: focused navigation review" — the review that ran.
+    // 実行*されなかった*ものを名指しする: 表示側は subject に "Not reviewed: " を前置するので、ここで
+    // プロファイル名を書くと "Not reviewed: focused navigation review"（実際に実行されたレビュー）
+    // という逆の主張を公開してしまう。
+    // 【補足】focusedNavigation は lib/docs-nav-profile.ts の DOCS_NAV_PROFILE が適用された計画。
     gaps.push({
       subject: 'the full review and reverse audit',
       reason:
@@ -2478,4 +2943,6 @@ export function verificationGaps(
   };
 }
 
+// 【補足】transcripts.ts のエラークラスを再エクスポートし、呼び出し側（check-coverage.ts 等）が
+// このモジュールだけを import すれば「トランスクリプトが読めない」失敗を判別できるようにする。
 export { TranscriptsUnavailableError };

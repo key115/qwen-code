@@ -4,17 +4,33 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: ACP（JSON-RPC 2.0 over NDJSON = 1 行 1 JSON メッセージ）の
+// 通信路を、バイト列のストリームとメッセージのストリームの間で変換する `ndJsonStream()` 実装。
+// ACP SDK（@agentclientprotocol/sdk）の同名関数の代替で、`limits` を渡すと次の防御が働く
+// 「有界（bounded）」モードになる:
+// - フレーム（1 行）の最大バイト数、デコード済みキューの件数・バイト数の上限と背圧（backpressure）
+// - JSON の深さ・ノード数・配列長の上限（巨大/深いネストによる DoS の防止）
+// - 未応答リクエストの台帳（送信側/受信側）による件数・バイト数の制限と、要求していない応答の拒否
+// - 不正メッセージのログはペイロードを出さず、サイズと SHA-256 だけ記録する
+// `limits` が無ければ SDK と同等の「レガシー」モード（パース失敗は console.error して読み飛ばす）。
+// 主な呼び出し元:
+// - spawnChannel.ts の createSpawnChannelFactory()（デーモン → ACP 子プロセスの stdio、有界モード）
+// - packages/cli/src/acp-integration/acpAgent.ts（ACP 子プロセス側の stdin/stdout）
+// - packages/cli/src/external-agents/acp-subagent-executor.ts（外部 ACP エージェントの起動）
+// 注意: inMemoryChannel.ts は同名だが SDK 側の ndJsonStream を使っている。
 import { createHash } from 'node:crypto';
 import { performance } from 'node:perf_hooks';
 import { inspect } from 'node:util';
 import type { AnyMessage, Stream } from '@agentclientprotocol/sdk';
 
+// 【補足】onMessageObserved フックに渡される観測情報（送受信の方向・バイト数・メッセージ）。
 export interface NdJsonMessageObservation {
   direction: 'sent' | 'received';
   bytes: number;
   message: AnyMessage;
 }
 
+// 【補足】デコード済みキューが飽和したときに onQueueSaturated フックへ渡す情報。
 export interface NdJsonQueueSaturationInfo {
   requiredBytes: number;
   availableBytes: number;
@@ -23,6 +39,8 @@ export interface NdJsonQueueSaturationInfo {
   graceMs: number;
 }
 
+// 【補足】計測・ライフサイクル用のフック群（すべて任意）。フック内の例外は callHook() で握りつぶし、
+// 通信路を壊さない。
 export interface NdJsonStreamHooks {
   onMessageReceived?: (bytes: number) => void;
   onMessageSent?: (bytes: number) => void;
@@ -34,6 +52,12 @@ export interface NdJsonStreamHooks {
    * borderline consumer produces one warning per episode, not one per frame.
    * Warns that the decoded queue is full BEFORE the fail-closed guard can
    * fire (issue #10162).
+   *
+   * 日本語
+   * 飽和エピソードごとに 1 回、有界の背圧待ちが始まる前に発火する。エピソードはキューが完全に
+   * 空になったときに終わるので、慢性的に境界ぎりぎりの利用者でも、フレームごとではなくエピソード
+   * ごとに 1 回の警告になる。fail-closed のガード（失敗したら閉じる防御）が発火する「前に」、
+   * デコード済みキューが満杯であることを警告する（issue #10162）。
    */
   onQueueSaturated?: (info: NdJsonQueueSaturationInfo) => void;
 }
@@ -52,9 +76,23 @@ export interface NdJsonStreamHooks {
  * inside `CHANNEL_LIVENESS_INTERVAL_MS * 2` would tear the channel down as a
  * liveness timeout — the outage this backpressure exists to prevent, with a
  * misleading cause. `ndJsonStream.test.ts` pins the relation.
+ *
+ * 日本語
+ * 有界リーダーが、fail-closed の `NdJsonQueueLimitError` にフォールバックする前に、利用者が
+ * デコード済みキューを消化するのを待つ時間。一時的に遅い利用者（再接続中のチャネルクライアント、
+ * 詰まった送信側 SSE）はこの猶予内に回復してチャネルを生かし続けられる。本当に停止した利用者は
+ * その後やはり通信路を解体するので、メモリの上限は有効なままである。
+ *
+ * `CHANNEL_LIVENESS_PROBE_TIMEOUT_MS` より小さくなければならない: 生存確認（liveness probe）の応答は
+ * この同じストリームを通るので、停止したポンプはそれに答えられない。同じ値だと猶予期間のたびに
+ * プローブが 1 回失敗し、`CHANNEL_LIVENESS_INTERVAL_MS * 2` の間に 2 回のエピソードがあると、
+ * 生存確認のタイムアウトとしてチャネルが解体されてしまう — それはまさにこの背圧が防ごうとしている
+ * 障害であり、しかも原因が誤解を招くものになる。`ndJsonStream.test.ts` がこの関係を固定している。
  */
 export const NDJSON_QUEUE_SATURATION_GRACE_MS = 5_000;
 
+// 【補足】有界モードの上限値。maxFrameBytes = 1 行の最大バイト数、maxQueuedMessages /
+// maxQueuedBytes = キューや台帳の件数・バイト上限、queueSaturationGraceMs = 背圧待ちの猶予。
 export interface NdJsonStreamLimits {
   maxFrameBytes: number;
   maxQueuedMessages: number;
@@ -66,6 +104,12 @@ export interface NdJsonStreamLimits {
  * The daemon's ACP channel limits. Kept in this dependency-free module so a
  * Managed Runtime worker can size media responses without loading the whole
  * spawn channel; `spawnChannel` re-exports it.
+ *
+ * 日本語
+ * デーモンの ACP チャネルの上限値。Managed Runtime のワーカーが spawn チャネル全体を読み込まずに
+ * メディア応答のサイズを決められるよう、依存の無いこのモジュールに置いている。`spawnChannel` が
+ * これを再エクスポートする。
+ * 【補足】1 フレーム 64 MiB、キュー 256 件 / 64 MiB。`Object.freeze` で実行時にも変更不可にしている。
  */
 export const DAEMON_ACP_NDJSON_LIMITS: Readonly<NdJsonStreamLimits> =
   Object.freeze({
@@ -74,8 +118,16 @@ export const DAEMON_ACP_NDJSON_LIMITS: Readonly<NdJsonStreamLimits> =
     maxQueuedBytes: 64 * 1024 * 1024,
   });
 
+// 【補足】受信メッセージの追加検証関数（false なら不正として通信路を閉じる）。spawnChannel.ts の
+// validateDaemonInboundMessage（ACP クライアントメソッドの params を zod で検証）が渡される。
 export type NdJsonInboundMessageValidator = (message: AnyMessage) => boolean;
 
+// 【補足】以下は通信路の失敗理由を表す型付きエラー群。`code` で機械的に判別できる。
+// - NdJsonFrameTooLargeError: 1 行が maxFrameBytes を超えた（送信/受信）
+// - NdJsonQueueLimitError: キューや台帳の上限を超えた（budget でどの上限かを示す）
+// - NdJsonIncompleteFrameError: 改行で終わらない途中の行のまま入力が終わった
+// - NdJsonUnexpectedEofError: 有界モードで EOF を致命扱いにしている場合に入力が終わった
+// - NdJsonInvalidMessageError: JSON として不正、または JSON-RPC として不正
 export class NdJsonFrameTooLargeError extends Error {
   readonly code = 'ndjson_frame_too_large';
 
@@ -92,6 +144,9 @@ export class NdJsonFrameTooLargeError extends Error {
   }
 }
 
+// 【補足】どの予算（上限）を超えたか: decoded = デコード済み受信キュー、inbound_request = 相手から
+// 受けた未応答リクエスト、outbound_request = こちらが送った未応答リクエスト、prepared_response /
+// outbound_operation = spawnChannel.ts 側で管理する送信待ちの応答・操作。
 export type NdJsonQueueBudget =
   | 'decoded'
   | 'inbound_request'
@@ -145,10 +200,14 @@ export class NdJsonInvalidMessageError extends Error {
   }
 }
 
+// 【補足】TextDecoder のうち decode() だけを要求する最小のインターフェース（構造的型付け:
+// TypeScript では implements を書かなくても形が合えば代入できる。Java の名前的型付けとの違い）。
 interface TextDecoderLike {
   decode(input?: Uint8Array): string;
 }
 
+// 【補足】受信 JSON の構造上限。メソッド名・id・エラーメッセージの長さ、ネストの深さ、
+// 総ノード数、配列長を制限し、巨大または深くネストした JSON による資源枯渇を防ぐ。
 const MAX_JSON_RPC_METHOD_BYTES = 1024;
 const MAX_JSON_RPC_ID_BYTES = 256;
 const MAX_JSON_RPC_ERROR_MESSAGE_BYTES = 1024;
@@ -156,6 +215,14 @@ const MAX_JSON_DEPTH = 64;
 const MAX_JSON_NODES = 10_000;
 const MAX_JSON_ARRAY_LENGTH = 4096;
 
+// 【補足】ACP の `Stream`（readable = 受信メッセージ、writable = 送信メッセージ）を作る。
+// 引数: output = 相手へ書き込むバイトストリーム、input = 相手から読むバイトストリーム、
+// hooks = 計測フック、limits = 有界モードの上限（省略でレガシーモード）、
+// validateInboundMessage = 受信メッセージの追加検証、fatalCleanEof = true なら正常な EOF でも
+// 通信路の異常終了として扱う（spawnChannel.ts は有界モードのとき true を渡す。デーモンから見ると
+// 子プロセスの stdout が閉じること自体が異常だからと思われる【推測】）。
+// 送信（write）の流れ: JSON.stringify → UTF-8 化 → サイズ確認 → 末尾に改行（0x0a）を付ける →
+// リクエストなら送信台帳に登録 → 書き込み → 自分が応答した受信リクエストを台帳から解放 → フック。
 export function ndJsonStream(
   output: WritableStream<Uint8Array>,
   input: ReadableStream<Uint8Array>,
@@ -233,6 +300,7 @@ export function ndJsonStream(
   return { readable, writable };
 }
 
+// 【補足】レガシーモードの受信側。上限なしでチャンクを改行で区切り、行ごとに JSON.parse する。
 function createLegacyReadable(
   input: ReadableStream<Uint8Array>,
   textDecoder: TextDecoderLike,
@@ -257,6 +325,12 @@ function createLegacyReadable(
   });
 }
 
+// 【補足】有界モードの受信側。ReadableStream の組み込みキュー（highWaterMark = maxQueuedBytes、
+// size = 各メッセージの課金バイト数）を「デコード済みキュー」として使い、満杯なら入力の読み取りを
+// 一時停止して子プロセスの stdout パイプに背圧をかける。
+// - minimumQueueCharge: 小さいメッセージでも最低これだけ課金し、件数上限を間接的に効かせる
+//   （maxQueuedBytes / maxQueuedMessages。例: 64 MiB / 256 = 256 KiB）。
+// - nextQueueCharge: 次に enqueue するメッセージの課金額。`size` コールバックが読む。
 function createBoundedReadable(
   input: ReadableStream<Uint8Array>,
   textDecoder: TextDecoderLike,
@@ -278,8 +352,12 @@ function createBoundedReadable(
   let canceled = false;
   // One onQueueSaturated warning per uninterrupted saturation episode; reset
   // once the queue fully drains.
+  // 日本語訳: 途切れない飽和エピソードごとに onQueueSaturated の警告は 1 回。キューが完全に
+  // 空になったらリセットする。
   let saturationWarned = false;
   // Single waiter: only the pump loop ever waits for queue space.
+  // 日本語訳: 待ち手は 1 つだけ: キューの空きを待つのはポンプのループだけである。
+  // 【補足】waitForQueueSpace は「タイムアウト」か「pull()/cancel() による起床」の早い方で解決する。
   let wakeQueueWaiter: (() => void) | undefined;
   const waitForQueueSpace = (timeoutMs: number): Promise<void> =>
     new Promise<void>((resolve) => {
@@ -287,6 +365,8 @@ function createBoundedReadable(
         finish,
         // Node clamps delays above 2^31-1 ms to 1 ms (and warns), which would
         // spin the wait loop; cap so a long grace waits instead.
+        // 日本語訳: Node は 2^31-1 ms を超える遅延を 1 ms に切り詰める（警告も出す）ため、待機ループが
+        // 空回りしてしまう。長い猶予でも実際に待つよう上限を設ける。
         Math.min(Math.max(0, timeoutMs), 2_147_483_647),
       );
       function finish() {
@@ -303,6 +383,14 @@ function createBoundedReadable(
    * consumer is slow; pausing the producer backpressures the agent's stdout
    * pipe and keeps the memory bound intact. Only if the consumer stays slow
    * for the whole grace window does the original fail-closed guard fire.
+   *
+   * 日本語
+   * 通信路を即座に失敗させる代わりに、デコード済みキューに空きができるのを（上限付きで）待つ
+   * （issue #10162）。キューが飽和しているのは利用者が遅いということであり、生産者（ポンプ）を
+   * 一時停止すればエージェントの stdout パイプに背圧がかかり、メモリの上限も守られる。利用者が
+   * 猶予期間の間ずっと遅いままだった場合にだけ、元の fail-closed ガードが発火する。
+   * 【補足】`controller.desiredSize` は「highWaterMark − キュー内の合計サイズ」で、空きバイト数に
+   * 相当する（null はストリームがエラー状態）。
    */
   const ensureQueueSpace = async (
     controller: ReadableStreamDefaultController<AnyMessage>,
@@ -320,10 +408,12 @@ function createBoundedReadable(
     if (availableBytes === null) throw queueLimitError(0);
     // The queue fully drained: the previous saturation episode is over and a
     // new one may warn again.
+    // 日本語訳: キューが完全に空になった: 直前の飽和エピソードは終わり、新しいエピソードで再び警告できる。
     if (availableBytes === limits.maxQueuedBytes) saturationWarned = false;
     if (queueCharge <= availableBytes) return;
     // A frame that would not fit even in a fully drained queue can never be
     // rescued by waiting.
+    // 日本語訳: 完全に空のキューにすら収まらないフレームは、待っても救えない。
     if (queueCharge > limits.maxQueuedBytes) {
       throw queueLimitError(availableBytes);
     }
@@ -340,6 +430,8 @@ function createBoundedReadable(
     }
 
     // Monotonic: wall-clock steps must not extend or shorten the grace window.
+    // 日本語訳: 単調時計を使う: 壁時計（システム時刻）の変更で猶予期間が伸び縮みしてはならない。
+    // 【補足】performance.now() は単調増加する時計（Java の System.nanoTime() に相当）。
     const deadline = performance.now() + graceMs;
     while (queueCharge > availableBytes) {
       if (canceled) return;
@@ -379,6 +471,8 @@ function createBoundedReadable(
       pull() {
         // The consumer drained enough to want more: wake a pump that is
         // backpressured on a saturated decoded queue.
+        // 日本語訳: 利用者がもっと欲しくなる程度まで消化した: 飽和したデコード済みキューで背圧待ちを
+        // しているポンプを起こす。
         wakeQueueWaiter?.();
       },
       async cancel(reason) {
@@ -395,6 +489,10 @@ function createBoundedReadable(
   );
 }
 
+// 【補足】有界モードのポンプ（読み取りループ）。入力のバイトチャンクを読み続け、readBoundedChunk() で
+// 行に分解して enqueue する。EOF では途中の行が残っていればエラー、fatalCleanEof ならエラー、
+// それ以外は正常に close する。例外時は onTransportError フックで通知し、入力をキャンセルして閉じる。
+// start() から `void` で起動される（Promise を待たない投げっぱなしの非同期ループ）。
 async function pumpBoundedInput(
   reader: ReadableStreamDefaultReader<Uint8Array>,
   pending: BoundedFrameBuffer,
@@ -452,6 +550,9 @@ async function pumpBoundedInput(
     // ACP SDK's receive loop closes in `finally` but does not catch a rejected
     // `reader.read()`. Report the typed cause through the lifecycle hook and
     // close here so a transport guard cannot become an unhandled rejection.
+    // 日本語訳: ACP SDK の受信ループは `finally` で閉じるが、reject された `reader.read()` を catch
+    // しない。型付きの原因はライフサイクルのフックで報告し、ここで close することで、通信路のガードが
+    // 未処理の Promise reject（unhandled rejection）にならないようにする。
     if (!isCanceled()) controller.close();
   } finally {
     pending.clear();
@@ -461,6 +562,8 @@ async function pumpBoundedInput(
   }
 }
 
+// 【補足】レガシーモード: チャンク内の改行ごとに 1 行を切り出す。行が複数チャンクにまたがる場合は
+// `pending` に断片を溜め、次の改行で連結する。
 function readLegacyChunk(
   chunk: Uint8Array,
   pending: Uint8Array[],
@@ -484,6 +587,9 @@ function readLegacyChunk(
   }
 }
 
+// 【補足】有界モード: チャンクを改行で区切り、行ごとに (1) フレームサイズ確認、(2) 空白だけの行は
+// 捨てる、(3) キューの空きを待つ（背圧）、(4) 課金額を設定して handleBoundedLine() で検証・enqueue。
+// 改行の無い末尾は BoundedFrameBuffer に溜める（溜める段階でもサイズ上限を確認）。
 async function readBoundedChunk(
   chunk: Uint8Array,
   pending: BoundedFrameBuffer,
@@ -533,6 +639,7 @@ async function readBoundedChunk(
   if (start < chunk.length) pending.append(chunk.subarray(start));
 }
 
+// 【補足】溜めていた断片と現在の断片を 1 つのバイト配列に連結して返す。
 function takeLegacyLineBytes(
   pending: Uint8Array[],
   current: Uint8Array,
@@ -553,6 +660,7 @@ function takeLegacyLineBytes(
   return line;
 }
 
+// 【補足】レガシーモードの 1 行処理: 空行は無視、パース失敗はログを出して読み飛ばす（通信路は維持）。
 function handleLegacyLine(
   lineBytes: Uint8Array,
   controller: ReadableStreamDefaultController<AnyMessage>,
@@ -573,6 +681,13 @@ function handleLegacyLine(
   }
 }
 
+// 【補足】有界モードの 1 行処理（不正なら例外 → ポンプが通信路を閉じる = fail-closed）。
+// 1. JSON.parse（失敗 → ndjson_parse_error）
+// 2. JSON-RPC 2.0 の形か検証（isJsonRpcMessage）
+// 3. 応答以外は構造上限（深さ・ノード数・配列長）を確認。超過した最新値勝ちの通知だけは捨てて継続
+// 4. 追加の検証関数（validateInboundMessage）
+// 5. 応答なら、こちらが送ったリクエストに対応するか送信台帳で確認（要求していない応答は拒否）
+// 6. 受信リクエストを受信台帳に登録し、ログ出力時にペイロードを隠す設定をして enqueue
 function handleBoundedLine(
   lineBytes: Uint8Array,
   controller: ReadableStreamDefaultController<AnyMessage>,
@@ -610,6 +725,20 @@ function handleBoundedLine(
   // `session_info_update`): log bounded metadata and keep the channel up.
   // Other oversized notifications stay fail-closed via throw. Malformed
   // JSON and invalid envelopes still tear down.
+  //
+  // 日本語
+  // 応答は受信時のノード数/深さ/配列長の上限から除外する: ローカル側は対応するリクエストを既に
+  // 受け入れているので、大きな結果は想定内である（session/load の再送など）。リクエストは
+  // fail-closed のまま。
+  //
+  // 通知は投げっぱなし（応答不要）である。セッション開始時の `available_commands_update` は、
+  // スキルライブラリが大きいと 64MiB のバイト予算を大きく下回っていても MAX_JSON_NODES を超えうる。
+  // 以前はここで NdJsonInvalidMessageError を投げており、それが ACP 子プロセスを SIGKILL させ、
+  // その後のリクエストがすべて "No session with id" で 404 になっていた（issue #11908）。
+  // 破棄の対象は最新値勝ちのスナップショット（`available_commands_update`、`current_mode_update`、
+  // `session_info_update`）に限定する: 上限内のメタデータだけをログに出してチャネルを維持する。
+  // その他の過大な通知は例外を投げて fail-closed のまま。不正な JSON や不正なエンベロープも
+  // 通信路を解体する。
   if (!isResponse && !hasBoundedJsonStructure(parsed)) {
     if (isLatestWinsSnapshotNotification(parsed)) {
       logDroppedOversizedNotification(parsed.method, lineBytes);
@@ -633,6 +762,9 @@ function handleBoundedLine(
   reportReceivedMessage(lineBytes, message, hooks);
 }
 
+// 【補足】メッセージに `util.inspect.custom` を定義し、console.log や util.inspect で出力されても
+// 中身（プロンプトやファイル内容など）を表示せず、種別だけの要約にする（ログへの情報漏えい防止）。
+// enumerable: false なので JSON.stringify の結果には影響しない。
 function installBoundedLogRedaction(message: AnyMessage): AnyMessage {
   Object.defineProperty(message, inspect.custom, {
     configurable: false,
@@ -656,6 +788,10 @@ function inspectBoundedJsonRpcMessage(this: AnyMessage): object {
   };
 }
 
+// 【補足】JSON-RPC 2.0 のメッセージとして妥当か検証する型ガード。
+// - method あり: リクエスト（id あり）または通知（id なし）。method 名の長さと id の形を確認。
+// - method なし: 応答。id が必須で、result と error のどちらか一方だけを持つ。error は code（有限数）と
+//   message（長さ上限内の文字列）を持つこと。
 function isJsonRpcMessage(value: unknown): value is AnyMessage {
   if (!isRecord(value) || value['jsonrpc'] !== '2.0') return false;
 
@@ -688,6 +824,9 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+// 【補足】JSON 値の構造が上限内か（深さ ≤ 64、総ノード数 ≤ 10 000、各配列長 ≤ 4096）を、再帰を
+// 使わず明示的なスタックで走査して判定する（深いネストでコールスタックが溢れるのを防ぐため）。
+// スタックに積む前に「処理済み + 未処理」の数で打ち切るので、巨大なオブジェクトでも早期に終わる。
 export function hasBoundedJsonStructure(value: unknown): boolean {
   const stack: Array<{ value: unknown; depth: number }> = [{ value, depth: 1 }];
   let nodes = 0;
@@ -728,6 +867,7 @@ export function hasBoundedJsonStructure(value: unknown): boolean {
   return true;
 }
 
+// 【補足】JSON-RPC の id として妥当か: null、長さ上限内の文字列、有限の数値のいずれか。
 function isJsonRpcId(value: unknown): boolean {
   return (
     value === null ||
@@ -754,6 +894,8 @@ function isJsonRpcNotificationMessage(
   return 'method' in value && !('id' in value);
 }
 
+// 【補足】「最新値勝ち」のスナップショット通知か（session/update のうち、後続の通知で丸ごと
+// 置き換わる種類）。こうした通知は 1 つ捨てても次の更新で回復できるため、過大なら破棄を許す。
 function isLatestWinsSnapshotNotification(
   value: AnyMessage,
 ): value is AnyMessage & { method: string } {
@@ -764,6 +906,7 @@ function isLatestWinsSnapshotNotification(
     return false;
   }
   // Params are unvalidated here: read only the latest-wins discriminator.
+  // 日本語訳: ここでは params は未検証: 最新値勝ちかどうかの判別子だけを読む。
   const sessionUpdate = (
     value as { params?: { update?: { sessionUpdate?: unknown } } }
   ).params?.update?.sessionUpdate;
@@ -780,6 +923,9 @@ function isJsonRpcResponseMessage(
   return !('method' in value) && 'id' in value;
 }
 
+// 【補足】受信リクエスト台帳: 相手から受け取り、まだこちらが応答していないリクエストを id ごとに
+// 記録する。件数・合計バイト数が上限を超える、または同じ id が重複したら NdJsonQueueLimitError。
+// こちらが応答を送ると（ndJsonStream の write 内で）release() で解放される。
 class BoundedInboundRequestLedger {
   private readonly requests = new Map<string | number | null, number>();
   private retainedBytes = 0;
@@ -823,6 +969,9 @@ class BoundedInboundRequestLedger {
   }
 }
 
+// 【補足】送信リクエスト台帳: こちらが送って応答待ちのリクエストを記録する。受信した応答は
+// consumeResponse() で照合し、記録に無い id の応答（要求していない応答）は不正として拒否する。
+// 送信に失敗したリクエストは discard() で取り消す。
 class BoundedOutstandingRequestLedger {
   private readonly requests = new Map<string | number | null, number>();
   private retainedBytes = 0;
@@ -869,6 +1018,8 @@ class BoundedOutstandingRequestLedger {
   }
 }
 
+// 【補足】不正メッセージを、本文を出さずに（種別・バイト数・SHA-256 ダイジェストのみ）ログに出し、
+// 投げるためのエラーを返す。ダイジェストがあれば同一ペイロードの再発を突き合わせられる。
 function logBoundedInvalidMessage(
   errorKind: 'ndjson_parse_error' | 'ndjson_invalid_message',
   lineBytes: Uint8Array,
@@ -887,6 +1038,7 @@ function logBoundedInvalidMessage(
   return new NdJsonInvalidMessageError(errorKind, bytes);
 }
 
+// 【補足】過大な最新値勝ち通知を捨てたことを、本文を出さずにログに残す。
 function logDroppedOversizedNotification(
   method: string,
   lineBytes: Uint8Array,
@@ -905,6 +1057,7 @@ function logDroppedOversizedNotification(
   });
 }
 
+// 【補足】受信したメッセージを計測フック（onMessageReceived / onMessageObserved）に報告する。
 function reportReceivedMessage(
   lineBytes: Uint8Array,
   message: AnyMessage,
@@ -919,12 +1072,15 @@ function reportReceivedMessage(
   });
 }
 
+// 【補足】行末が CR（0x0d。Windows の CRLF 改行）なら除いたバイト数を返す。
 function jsonPayloadByteLength(lineBytes: Uint8Array): number {
   return lineBytes[lineBytes.byteLength - 1] === 0x0d
     ? lineBytes.byteLength - 1
     : lineBytes.byteLength;
 }
 
+// 【補足】上限値がすべて正の安全整数か検証し、不正なら RangeError。`as const` で配列を
+// 読み取り専用タプル型にし、[name, value] の分割代入で型が保たれるようにしている。
 export function validateNdJsonStreamLimits(limits: NdJsonStreamLimits): void {
   const values = [
     ['maxFrameBytes', limits.maxFrameBytes],
@@ -959,6 +1115,7 @@ async function cancelReader(
     await reader.cancel(reason);
   } catch {
     /* preserve the transport error that caused cancellation */
+    // 日本語訳: キャンセルの原因となった通信路のエラーを保つ（cancel 自体の失敗は無視する）
   }
 }
 
@@ -967,9 +1124,13 @@ function callHook<T>(hook: ((value: T) => void) | undefined, value: T): void {
     hook?.(value);
   } catch {
     /* metrics and lifecycle hooks must not break the transport */
+    // 日本語訳: 計測やライフサイクルのフックが通信路を壊してはならない
   }
 }
 
+// 【補足】改行がまだ来ていない行の断片を溜めるバッファ。容量が足りなければ倍々（最低 1024 バイト、
+// 最大 maxFrameBytes）に拡張し、溜める時点でフレームサイズ上限を確認する（巨大な 1 行で
+// メモリを食い尽くされるのを防ぐ）。
 class BoundedFrameBuffer {
   private buffer: Uint8Array | undefined;
   private length = 0;
@@ -1026,6 +1187,7 @@ class BoundedFrameBuffer {
   }
 }
 
+// 【補足】JSON の空白文字（スペース・タブ・CR）か。改行（0x0a）は行区切りとして別扱い。
 function isJsonWhitespaceByte(byte: number): boolean {
   return byte === 0x20 || byte === 0x09 || byte === 0x0d;
 }

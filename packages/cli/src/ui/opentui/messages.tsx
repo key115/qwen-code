@@ -555,6 +555,13 @@ export interface ThinkingMeta {
  * thought collapses to `∴ Thought for … (… to expand)` unless expanded. The
  * collapsed hint follows ink's `clickable` branch — `ui.mouseTracking` off
  * hands the pointer back to the terminal, so only the key hint is offered.
+ *
+ * 日本語
+ * ThinkMessage の仕様: 思考中は `∵ Thinking…` を表示し、確定した思考は展開されていなければ
+ * `∴ Thought for …（… to expand）` に折りたたむ。折りたたみ時のヒントは Ink の `clickable` 分岐に従う —
+ * `ui.mouseTracking` がオフの場合はポインタ操作をターミナルに返すので、キー操作のヒントだけを出す。
+ * 【補足】状態は 3 通り: 1) 思考中（done=false） 2) 完了・折りたたみ 3) 完了・展開。
+ * durationMs が 1 秒未満なら「Thought briefly」、それ以外は「Thought for 3s」「Thought for 1m 5s」のような表記になる。
  */
 export function thinkingMeta(
   done: boolean,
@@ -570,6 +577,7 @@ export function thinkingMeta(
         : `Thought for ${formatDuration(durationMs)}`;
   if (!done) {
     // ink appends the live elapsed time to the pending label.
+    // Ink は思考中のラベルに経過時間を付け足す。
     const pendingLabel =
       durationMs === undefined
         ? 'Thinking…'
@@ -603,7 +611,7 @@ export function thinkingMeta(
 export interface ToolStatusMeta {
   glyph: string;
   color: string;
-  /** Ink renders the tool name struck through when canceled. */
+  /** Ink renders the tool name struck through when canceled. （キャンセル時、Ink はツール名を取り消し線付きで描画する） */
   strikethrough: boolean;
 }
 
@@ -611,6 +619,12 @@ export interface ToolStatusMeta {
  * ToolStatusIndicator + ToolInfo semantics for one live tool item: pending
  * `o` (green), executing `⊷`, success `✓` (green), confirming `?`, canceled
  * `-`, error `x` (red).
+ *
+ * 日本語
+ * ライブのツール項目 1 件に対する ToolStatusIndicator + ToolInfo の仕様: 待機中 `o`（緑）、
+ * 実行中 `⊷`、成功 `✓`（緑）、確認待ち `?`、キャンセル `-`、エラー `x`（赤）。
+ * 【補足】判定順: 1) 確認待ちかつ未完了 → `?`（黄） 2) 未完了 → キュー待ちなら `o`、そうでなければ `⊷`
+ * 3) 成功 → `✓` 4) 要約がキャンセル系 → `-`（取り消し線） 5) それ以外 → `x`。
  */
 export function toolStatusMeta(item: LiveToolItem): ToolStatusMeta {
   if (item.confirm === 'pending' && !item.done) {
@@ -640,6 +654,9 @@ export function toolStatusMeta(item: LiveToolItem): ToolStatusMeta {
   // Both spellings appear in producers: the event adapter and the client
   // tool-run emit 'cancelled' (two Ls); 'canceled' is kept for any other
   // source. 'interrupted' is the ESC-abort summary.
+  // 生成元によって両方の綴りが現れる: イベントアダプターとクライアントのツール実行は 'cancelled'
+  // （L が 2 つ）を出し、'canceled' はそれ以外の生成元のために残している。'interrupted' は
+  // ESC による中断時の要約。
   const canceled =
     item.summary === 'interrupted' ||
     item.summary === 'canceled' ||
@@ -654,6 +671,11 @@ export function toolStatusMeta(item: LiveToolItem): ToolStatusMeta {
  * ink TodoDisplay parity: status-icon column (width 3) + content column.
  * Completed rows render Foreground struck through, in_progress AccentGreen,
  * pending Foreground — the same color for icon and text.
+ *
+ * 日本語
+ * Ink の TodoDisplay と同等: 状態アイコンの列（幅 3）+ 内容の列。完了行は前景色で取り消し線、
+ * 進行中（in_progress）は AccentGreen、待機中（pending）は前景色で描画し、アイコンとテキストは同じ色。
+ * 【補足】TODO リスト（todo_write ツール等の結果）をツールカード内に表示するために transcript-view.tsx から使われる。
  */
 export function TodoRows({ todos }: { todos: readonly TodoItem[] }) {
   if (todos.length === 0) {
@@ -693,13 +715,19 @@ function TodoItemRow({ todo }: { todo: TodoItem }) {
   );
 }
 
-/** ink AnsiOutput DEFAULT_HEIGHT (components/AnsiOutput.tsx). */
+/** ink AnsiOutput DEFAULT_HEIGHT (components/AnsiOutput.tsx). （Ink の AnsiOutput の DEFAULT_HEIGHT と同値） */
 const ANSI_DEFAULT_HEIGHT = 24;
 
 /**
  * Line-level truncate (ink Text wrap="truncate" parity — a hard cut, no
  * ellipsis): walks tokens left-to-right keeping whole code points until the
  * visual width budget is spent.
+ *
+ * 日本語
+ * 行単位の切り詰め（Ink の Text wrap="truncate" と同等 — 省略記号なしでばっさり切る）: トークンを
+ * 左から右へ走査し、表示幅の予算を使い切るまでコードポイント単位で残す。
+ * 【補足】AnsiToken は ANSI 色・装飾付きシェル出力を解析した「同じスタイルの文字列片」。
+ * 予算をはみ出したトークンは途中までの部分文字列にして、スタイルを保ったまま追加する。
  */
 export function truncateTokenLine(
   line: readonly AnsiToken[],
@@ -728,7 +756,8 @@ export function truncateTokenLine(
   return kept;
 }
 
-/** ink AnsiToken → opentui text props (BOLD=1 | DIM=2 | ITALIC=4 | UNDERLINE=8). */
+/** ink AnsiToken → opentui text props (BOLD=1 | DIM=2 | ITALIC=4 | UNDERLINE=8). （Ink の AnsiToken を OpenTUI の text の props に変換する。属性はビットフラグ） */
+// 【補足】inverse（反転）指定のトークンは前景色と背景色を入れ替えて表現する。
 function ansiTokenProps(token: AnsiToken): {
   fg: string | undefined;
   bg: string | undefined;
@@ -751,6 +780,13 @@ function ansiTokenProps(token: AnsiToken): {
  * ink AnsiOutputText + ShellStatsBar parity: keeps the trailing 24 lines of
  * the token grid, truncates each line to `maxWidth`, and appends the
  * "+N lines / KB" stats bar when the shell output exceeded the window.
+ *
+ * 日本語
+ * Ink の AnsiOutputText + ShellStatsBar と同等: トークンのグリッド（行 × トークン）の末尾 24 行を残し、
+ * 各行を `maxWidth` に切り詰め、シェル出力がウィンドウを超えた場合は「+N lines / KB」の統計バーを
+ * 付け加える。
+ * 【補足】実際には tailWindow が 1 行を「first N lines hidden」表示に使うので、超過時に見える内容は 23 行。
+ * 呼び出し元は transcript-view.tsx（シェルツールのカード）。
  */
 export function AnsiRows({
   grid,

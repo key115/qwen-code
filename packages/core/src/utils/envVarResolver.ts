@@ -9,7 +9,7 @@ import { isInternalSecretEnvVar } from './sanitize-child-env.js';
 // 【補足】このファイルの役割: 設定ファイル（settings.json）や拡張機能（extension）の設定に書かれた
 // `$VAR` / `${VAR}` 形式のプレースホルダーを環境変数の値で展開する。
 // 主な呼び出し元: packages/core/src/extension/extensionManager.ts（拡張の MCP 設定など）、
-// packages/cli/src/config/hook-approvals.ts（フックコマンド）、packages/harness/cli/src/config/settings.ts。
+// packages/cli/src/config/hook-approvals.ts（フックコマンド）、packages/cli/src/config/settings.ts（設定ファイル）。
 // セキュリティ上、Qwen 内部の秘密情報の環境変数は展開しない（リポジトリ由来の設定に漏れるのを防ぐ）。
 
 // 【補足】展開時のオプション。`readonly` は代入不可のプロパティ（Java の final フィールドに近い）。

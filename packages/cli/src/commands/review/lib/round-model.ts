@@ -15,6 +15,11 @@
 // レビューラウンドで使うモデルの識別子を、ランタイムが公開した環境変数から一か所で取り出す。
 // これを読むのは、ラウンドに記録する `fetch-pr`、投稿するマーカーに付ける `submit` と `compose-review` のハンドラー、復元した確認済み範囲の採否を決める `pr-context` の四か所。
 // 同一モデルとする条件がすべて同じ文字列を指すことが重要であり、四か所が別々に `??` をつなげると判断のずれを招く。
+//
+// 【補足】このファイルの役割: 「同じモデルが前回ラウンドでレビュー済みの範囲は再レビューを省略できる」という
+// 増分レビューの前提を支える、モデル識別子の取得（roundModelIdFrom）と一致判定（certifierMatchesRound）。
+// 呼び出し元: fetch-pr.ts、capture-local.ts、submit.ts、compose-review.ts、pr-context.ts、lib/resume.ts。
+// 環境変数 QWEN_CODE_MODEL_IDENTITY / QWEN_CODE_MODEL はレビューを起動したランタイム側が子プロセスに渡す。
 
 /**
  * The identity this round runs under.
@@ -54,6 +59,8 @@ export function roundModelIdFrom(env: NodeJS.ProcessEnv): string {
   // セッションに公開できる値がなければ、子の起動時の `{...process.env, ...}` で親の古い値を渡さないよう、識別子の環境変数に意図的に `''` を書く。
   // その空文字列を `??` で扱うと「修飾情報がないので単体 ID を使う」状態が「識別情報が一切ない」状態になり、どの範囲も確認済みと認められず毎回全面レビューになる。
   // 空のときに失うのはプロバイダーの修飾情報だけで、モデル ID 自体は残す。
+  // 【補足】`a ?? b` は a が null/undefined のときだけ b を使う演算子（空文字列 '' はそのまま通る）。
+  // そのため `?? ''` で未設定を空にそろえた上で、空かどうかを `!== ''` で明示的に判定している。
   const identity = (env['QWEN_CODE_MODEL_IDENTITY'] ?? '').trim();
   if (identity !== '') return identity;
   return (env['QWEN_CODE_MODEL'] ?? '').trim();
@@ -81,6 +88,7 @@ export function certifierMatchesRound(
   certifier: string | undefined,
   running: string,
 ): boolean {
+  // 【補足】どちらかが空なら必ず false（安全側＝全面レビュー）。両方空でも一致とはしない。
   const c = certifier?.trim() ?? '';
   return c !== '' && running !== '' && c === running;
 }

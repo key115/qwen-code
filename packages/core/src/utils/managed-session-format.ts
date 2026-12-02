@@ -4,10 +4,11 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-// 【補足】このファイルの役割: マネージドセッション（managed runtime がサーバー側ストレージに
-// 永続化するセッション記録）の書式上の上限値と、不正レコード用のエラー型を定義する。
-// 主な利用元: packages/core/src/managed-runtime/managed-session-records.ts、
-// managed-session-storage.ts、http-managed-session-store.ts など（レコードの検証・読み書き時に参照）。
+// 【補足】このファイルの役割: マネージドセッション（managed runtime が永続化するセッション記録。
+// 保存先はローカルの JSONL ジャーナルや HTTP ストア等）の書式上の上限値と、不正レコード用のエラー型を定義する。
+// 主な利用元: packages/core/src/managed-runtime/managed-session-records.ts（ここから再エクスポートされ、
+// managed-session-storage.ts、http-managed-session-store.ts などが参照）、
+// utils/local-managed-journal-snapshot.ts、utils/sessionStorageUtils.ts。
 
 // 【補足】各種サイズ・件数の上限。`as const` により各値がリテラル型・readonly になり、
 // Java の static final 定数群のように書き換え不可として扱われる。

@@ -4,6 +4,21 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: セッションのイベントバス（eventBus.ts の EventBus）に流れる
+// イベントを、クライアント再接続時の「リプレイ（replay）」用に圧縮・保持するエンジン。
+// - session-control-plane.ts の createSessionEventBus() が、セッションごとに
+//   `new EventBus(..., new TurnBoundaryCompactionEngine({...}))` として生成する。
+// - EventBus が publish のたびに ingest() を呼び、SSE 再接続時に snapshot() /
+//   liveJournalSnapshot() でリプレイ用イベントを取り出す。永続化済みトランスクリプトからの
+//   復元時は seedReplayEvents() で初期化される。
+// 保持するデータは 2 層:
+// 1. compactedTurns（リプレイウィンドウ）: 完了したターンを「ターン境界」（turn_complete /
+//    turn_error）で畳み込んだもの。テキストのチャンク列は 1 イベントに連結し、ツール呼び出しは
+//    最終状態だけ残す。maxReplayBytes を超えたら古いセグメントから捨て、history_truncated を付ける。
+// 2. liveJournal（ライブジャーナル）: 実行中ターンの生イベント。full（全量）と summary
+//    （replay-summary.ts で要約した射影）の 2 系統を持つ。上限超過時は適応的成長
+//    （onJournalGrowth）に相談し、断られたら古いエントリから捨てる。
+// 【補足】ストリーミングのトークン数ではなく会話ターン数に比例したサイズにするのが目的。
 import {
   isSummaryReplayEvent,
   summarizeReplayEvent,
@@ -25,6 +40,8 @@ import {
   normalizeMaxJournalEvents,
 } from './replayWindowLimits.js';
 
+// 【補足】上限値の定数・正規化関数は replayWindowLimits.ts に定義されており、既存の import 元を
+// 壊さないようにここから再エクスポートしている（`export ... from` は Java には無い再公開の構文）。
 export type { CompactionEngine, SessionReplaySnapshot };
 export {
   DEFAULT_COMPACTED_REPLAY_MAX_BYTES,
@@ -39,6 +56,8 @@ export {
 } from './replayWindowLimits.js';
 export type { JournalGrowthSessionLimit } from './replayWindowLimits.js';
 
+// 【補足】`session_update` イベントの data 部分の想定形。ACP の session/update 通知の中身で、
+// `[key: string]: unknown` はインデックスシグネチャ（任意のキーを許す。Java の Map<String,Object> に近い）。
 interface SessionUpdateData {
   update?: {
     sessionUpdate?: string;
@@ -51,7 +70,9 @@ interface SessionUpdateData {
   [key: string]: unknown;
 }
 
+// 【補足】ターン境界とみなすイベント型。これを受け取ると現在のターンを畳み込む。
 const TURN_BOUNDARY_TYPES = new Set(['turn_complete', 'turn_error']);
+// 【補足】一時的な通知で、リプレイに残す意味がないため ingest 時に捨てるイベント型。
 const TRANSIENT_TYPES = new Set([
   'history_truncated',
   'slow_client_warning',
@@ -59,15 +80,25 @@ const TRANSIENT_TYPES = new Set([
   'replay_complete',
   'stream_error',
   // The surviving prefix is already seeded; never nest it in later snapshots.
+  // 残った先頭部分は既に seed 済みなので、後のスナップショットに入れ子で含めてはならない。
   'session_rewound',
 ]);
+// 【補足】最新の 1 件だけに意味がある更新種別（利用可能コマンド一覧、現在のモード）。ターン内で
+// 何度来ても 1 スロットを上書きする。
 const LATEST_WINS_UPDATES = new Set([
   'available_commands_update',
   'current_mode_update',
 ]);
+// 【補足】捨てたセグメントが配列先頭にこの数だけ溜まったら splice で物理的に詰める閾値
+// （毎回 shift すると O(n) なので、開始インデックスをずらして遅延的に詰める）。
 const REPLAY_SEGMENT_COMPACT_THRESHOLD = 64;
+// 【補足】ライブジャーナルで 1 エントリにまとめるテキストチャンクの最大数。
 const LIVE_JOURNAL_TEXT_CHUNKS_PER_EVENT = 256;
 
+// 【補足】実行中ターンを畳み込むための作業用スロット（判別共用体）。
+// - text / thought: 連続するテキスト/思考チャンクを chunks に貯めて、境界で 1 イベントに連結する。
+// - tool: toolCallId ごとに tool_call / tool_call_update をマージした最新状態。
+// - misc: そのまま残すイベント。latestWins: 同じ key の最新 1 件だけ残すイベント。
 type CompactedSlot =
   | {
       kind: 'text' | 'thought';
@@ -81,21 +112,31 @@ type CompactedSlot =
        * Top-level prompt/originator attribution of the most recent chunk.
        * Preserved onto the merged event so resync consumers can still do
        * prompt correlation and originator filtering after compaction.
+       *
+       * 日本語
+       * 最新のチャンクのトップレベルの prompt/originator 帰属情報。マージ後のイベントに
+       * 引き継ぐことで、再同期する消費者が圧縮後もプロンプトの対応付けや発信元での
+       * フィルタリングを行えるようにする。
        */
       lastTurn?: Pick<BridgeEvent, 'promptId' | 'originatorClientId'>;
-      /** `data.sessionId` of the most recent chunk, same rationale. */
+      /** `data.sessionId` of the most recent chunk, same rationale. （最新チャンクの `data.sessionId`。理由は同上） */
       lastSessionId?: string;
     }
   | { kind: 'tool'; toolCallId: string; event: BridgeEvent }
   | { kind: 'misc'; event: BridgeEvent }
   | { kind: 'latestWins'; key: string; event: BridgeEvent };
 
+// 【補足】リプレイウィンドウの 1 単位。完了ターン 1 つ（turnCount=1）か、seed で投入した
+// 1 レコード分のイベント群（turnCount=0）。bytes はシリアライズ後のサイズ合計。
 interface ReplaySegment {
   events: BridgeEvent[];
   bytes: number;
   turnCount: number;
 }
 
+// 【補足】ライブジャーナルで、連続する互換テキストチャンクを 1 エントリにまとめたもの。
+// スナップショット時に firstEvent と lastEvent をマージし、chunks を連結して 1 イベントに戻す。
+// マージ可否の判定に使う属性（親ツール、バックグラウンドターン、prompt 等）を保持する。
 interface LiveJournalTextSegment {
   sessionUpdate: 'agent_message_chunk' | 'agent_thought_chunk';
   chunks: string[];
@@ -109,6 +150,9 @@ interface LiveJournalTextSegment {
   lastEvent: BridgeEvent;
 }
 
+// 【補足】ライブジャーナル 1 系統（full または summary）の状態。entries と entryBytes /
+// entryEvents は同じ長さの並行配列で、各エントリのバイト数と元イベント数を持つ。
+// truncatedEvents は上限超過で捨てたイベント数、textSegment は現在まとめ中のテキストセグメント。
 interface LiveJournalState {
   entries: Array<BridgeEvent | LiveJournalTextSegment>;
   entryBytes: number[];
@@ -130,6 +174,8 @@ function createLiveJournalState(): LiveJournalState {
   };
 }
 
+// 【補足】session_update の `update._meta['qwen.session.recordId']`（永続トランスクリプト上の
+// レコード ID）を取り出す。トランスクリプトのページング（beforeRecordId）の目印に使う。
 function replayRecordId(event: BridgeEvent): string | undefined {
   if (event.type !== 'session_update') return undefined;
   const data = event.data;
@@ -147,6 +193,7 @@ function replayRecordId(event: BridgeEvent): string | undefined {
   return typeof recordId === 'string' ? recordId : undefined;
 }
 
+// 【補足】イベント列を末尾から走査し、最後に現れるレコード ID を返す。
 function lastRecordIdIn(events: BridgeEvent[]): string | undefined {
   for (let i = events.length - 1; i >= 0; i--) {
     const id = replayRecordId(events[i]!);
@@ -155,6 +202,7 @@ function lastRecordIdIn(events: BridgeEvent[]): string | undefined {
   return undefined;
 }
 
+// 【補足】summary 射影に残るイベントに限定して、最後のレコード ID を返す。
 function lastSummaryRecordIdIn(events: BridgeEvent[]): string | undefined {
   for (let i = events.length - 1; i >= 0; i--) {
     if (!isSummaryReplayEvent(events[i]!)) continue;
@@ -164,6 +212,7 @@ function lastSummaryRecordIdIn(events: BridgeEvent[]): string | undefined {
   return undefined;
 }
 
+// 【補足】リプレイウィンドウから古いセグメントを捨てたときの診断情報（onReplayWindowEviction に渡す）。
 export interface ReplayWindowEviction {
   droppedBytes: number;
   droppedEvents: number;
@@ -174,7 +223,7 @@ export interface ReplayWindowEviction {
   retainedEvents: number;
 }
 
-/** Current journal caps of a growth request/acknowledgement. */
+/** Current journal caps of a growth request/acknowledgement. （成長の要求/承認における、ジャーナルの現在の上限） */
 export interface JournalLimits {
   maxEvents: number;
   maxBytes: number;
@@ -186,11 +235,21 @@ export interface JournalLimits {
  * returning `undefined` — or throwing — falls through to eviction. The
  * engine may ask several times per breach while walking toward a grant
  * that retains more; a refusal throttles later asks.
+ *
+ * 日本語
+ * ジャーナルが上限を超えたエントリを捨てる前に問い合わせるコールバック。より大きな上限を返すと
+ * その場で上限が引き上げられる（新しい上限内なら捨てる必要はない）。`undefined` を返すか
+ * 例外を投げると、通常の削除（eviction）に進む。エンジンは 1 回の超過につき、より多くを
+ * 保持できる承認に到達するまで複数回問い合わせることがある。拒否されると、以降の問い合わせは
+ * 間引かれる（throttle）。
+ * 【補足】実装は session-control-plane.ts で journalGrowthPolicy.ts のポリシーに接続される。
  */
 export type JournalGrowthAdvisor = (
   current: JournalLimits,
 ) => JournalLimits | undefined;
 
+// 【補足】エンジンの設定。maxReplayBytes は畳み込み済みリプレイウィンドウのバイト上限、
+// onReplayWindowEviction は古いセグメントを捨てたときの診断通知（デバッグログ用）。
 export interface TurnBoundaryCompactionEngineOptions {
   maxReplayBytes?: number;
   onReplayWindowEviction?: (eviction: ReplayWindowEviction) => void;
@@ -206,18 +265,38 @@ export interface TurnBoundaryCompactionEngineOptions {
    * the journal. The caps are shared by the session's `full` and
    * `summary` journals, so one in-flight turn can retain up to twice the
    * cap across both journals (see JOURNAL_GROWTH_HARD_CAP_BYTES).
+   *
+   * 日本語
+   * 実行中のライブジャーナルの上限（DAEMON-009）。互換性のある連続したテキスト/思考チャンクは
+   * 上限付きのリプレイイベントにまとめられ、その他のイベントは元の区切りのまま保持される。
+   * どちらかの上限に達すると、最も古いジャーナルエントリが丸ごと（マージ済みセグメントも含めて）
+   * 捨てられるので、保持される末尾はバイト上限よりずっと小さくなり得る。そして `snapshot()` は
+   * 先頭に `history_truncated` マーカー（`reason: 'replay_window_exceeded'`、
+   * `scope: 'live_journal'`）を付ける。ターンの畳み込みには影響しない: 畳み込みはジャーナルでは
+   * なく `slots` という作業集合から行う。上限はセッションの `full` と `summary` の両ジャーナルで
+   * 共有されるので、実行中の 1 ターンは両ジャーナル合わせて上限の最大 2 倍を保持し得る
+   * （JOURNAL_GROWTH_HARD_CAP_BYTES を参照）。
    */
   maxJournalEvents?: number;
   maxJournalBytes?: number;
   /**
    * Adaptive growth hook: consulted before evicting when a turn outgrows
    * the caps above. Absent → behavior is exactly the fixed-cap eviction.
+   *
+   * 日本語
+   * 適応的成長のフック: ターンが上記の上限を超えたとき、削除の前に相談される。
+   * 無い場合 → 動作は固定上限での削除とまったく同じになる。
    */
   onJournalGrowth?: JournalGrowthAdvisor;
   /**
    * Test seam for the growth-refusal throttle. Must be a monotonic
    * millisecond clock; defaults to `performance.now()`, so a backward
    * wall-clock correction cannot stretch a throttle window.
+   *
+   * 日本語
+   * 成長拒否の間引き（throttle）のためのテスト用差し込み口。単調増加するミリ秒の時計で
+   * なければならない。既定は `performance.now()` なので、壁時計（wall-clock）が過去に
+   * 補正されても間引き期間が伸びることはない。
    */
   now?: () => number;
 }
@@ -227,6 +306,11 @@ export interface TurnBoundaryCompactionEngineOptions {
  * that keeps overflowing would otherwise call the advisor on every append.
  * A grant resets the throttle (doubling means at most ~log2(hard cap /
  * baseline) asks per session).
+ *
+ * 日本語
+ * 成長を拒否された後は、この時間が経つまで再度問い合わせない — そうしないと、あふれ続ける
+ * ターンが追記のたびにアドバイザーを呼んでしまう。承認されると間引きはリセットされる
+ * （倍々に増やすので、問い合わせはセッションあたり最大でも約 log2(ハード上限 / 基準値) 回）。
  */
 const JOURNAL_GROWTH_REASK_INTERVAL_MS = 10_000;
 
@@ -235,6 +319,11 @@ const JOURNAL_GROWTH_REASK_INTERVAL_MS = 10_000;
  * policy doubles toward the hard cap (~log2 steps) and refuses once the
  * pool is empty; the budget only guards a misbehaving advisor granting
  * unbounded non-improving increments.
+ *
+ * 日本語
+ * 1 回の超過で到達可能な承認をたどる際のステップ予算。行儀の良いポリシーはハード上限に向けて
+ * 倍々に増やし（約 log2 ステップ）、プールが空になれば拒否する。この予算は、改善にならない
+ * 増分を際限なく承認し続ける行儀の悪いアドバイザーに対する防御にすぎない。
  */
 const JOURNAL_GROWTH_MAX_GRANTS_PER_BREACH = 64;
 
@@ -248,19 +337,37 @@ const JOURNAL_GROWTH_MAX_GRANTS_PER_BREACH = 64;
  *
  * The result is a replay log whose size is O(conversation_turns), not
  * O(streaming_tokens). Typical compression: 25-30x for chatty sessions.
+ *
+ * 日本語
+ * ターン境界でイベントをマージする圧縮エンジン。
+ *
+ * `turn_complete` / `turn_error` を受け取るたびに、そのターンで蓄積したすべてのイベントを
+ * 畳み込む: 連続するテキスト/思考チャンクは 1 つのイベントにマージし、ツール呼び出しの一連の
+ * 更新は最終状態に畳み、一時的なシグナルは捨てる。異なる種類のイベント同士の相対的な順序は保たれる。
+ *
+ * 結果として、サイズが O(ストリーミングのトークン数) ではなく O(会話のターン数) に比例する
+ * リプレイログになる。典型的な圧縮率: やり取りの多いセッションで 25〜30 倍。
+ * 【補足】`implements CompactionEngine` は Java と同じくインターフェースの実装宣言
+ * （TypeScript は構造的型付けなので、宣言しなくても形が合えば代入できる点が Java と異なる）。
  */
 export class TurnBoundaryCompactionEngine implements CompactionEngine {
   private readonly maxReplayBytes: number;
   // Mutable: adaptive growth (see `maybeGrowJournalLimits`) raises these
   // in place when the advisor grants headroom.
+  // 可変: アドバイザーが余裕を承認すると、適応的成長（`maybeGrowJournalLimits` 参照）が
+  // これらをその場で引き上げる。
   private maxJournalEvents: number;
   private maxJournalBytes: number;
   private readonly onJournalGrowth: JournalGrowthAdvisor | undefined;
   private readonly now: () => number;
+  // 【補足】最後に成長を拒否された時刻（間引き判定用）。undefined なら拒否されていない。
   private journalGrowthDeniedAt: number | undefined;
   private readonly onReplayWindowEviction:
     | ((eviction: ReplayWindowEviction) => void)
     | undefined;
+  // 【補足】リプレイウィンドウの状態。replaySegmentStart より前の要素は論理的に削除済み。
+  // fullJournal / summaryJournal は実行中ターンのライブジャーナル 2 系統。
+  // truncatedEvents / truncatedTurns はリプレイウィンドウから捨てたイベント数・ターン数の累計。
   private replaySegments: ReplaySegment[] = [];
   private replaySegmentStart = 0;
   private replayBytes = 0;
@@ -277,6 +384,14 @@ export class TurnBoundaryCompactionEngine implements CompactionEngine {
   // in-flight turn) still have an anchor for `beforeRecordId` transcript
   // pagination. Undefined until at least one recordId has been observed;
   // omitted from the marker in that case.
+  //
+  // 日本語
+  // 取り込んだ、または seed された `session_update` で観測した最新の `qwen.session.recordId`。
+  // `snapshot()` が出す `history_truncated` マーカーに載せるので、保持ウィンドウからターン境界の
+  // イベントをすべて失ったクライアント（例: 1 つの長い実行中ターンの間にライブジャーナルが
+  // 切り詰められた場合）でも、`beforeRecordId` によるトランスクリプトのページングの目印を持てる。
+  // recordId を 1 つも観測するまでは undefined で、その場合マーカーからは省略される。
+  // 【補足】summaryRecordId は同じことを summary 射影に残るイベントに限って追跡したもの。
   private activeRecordId: string | undefined;
   private summaryRecordId: string | undefined;
   // Pagination anchor for the replay-path `history_truncated` marker,
@@ -288,8 +403,20 @@ export class TurnBoundaryCompactionEngine implements CompactionEngine {
   // by `ingest()` on every turn boundary and, when a retained segment
   // carries the last seed recordId, would place the anchor inside the
   // retained window and re-fetch records the client already displays.
+  //
+  // 日本語
+  // リプレイ経路の `history_truncated` マーカー用のページングの目印で、最初にリプレイウィンドウから
+  // 削除が起きた時点で固定される。保持された最初の recordId（削除の境界なので、`beforeRecordId` が
+  // 捨てられたレコードだけを重複なく取得できる）を優先し、保持ウィンドウに recordId が 1 つも無い
+  // 場合は捨てられた最後の recordId にフォールバックする。意図的に `activeRecordId` は使わない —
+  // あちらはターン境界ごとに `ingest()` で進められ、保持されたセグメントが seed の最後の recordId を
+  // 含む場合に目印を保持ウィンドウの内側に置いてしまい、クライアントが既に表示しているレコードを
+  // 再取得させてしまう。
   private replayAnchorRecordId: string | undefined;
 
+  // 【補足】実行中ターンの作業用スロット列と、そのインデックス。toolSlotIndex は
+  // toolCallId → スロット位置、textSlotIndex はサブエージェント（parentToolCallId）ごとの
+  // テキスト/思考スロット位置（sourceRecordIds が同じものを同じスロットにまとめる）。
   private slots: CompactedSlot[] = [];
   private toolSlotIndex: Map<string, number> = new Map();
   private textSlotIndex: Record<
@@ -309,11 +436,17 @@ export class TurnBoundaryCompactionEngine implements CompactionEngine {
     this.onReplayWindowEviction = opts.onReplayWindowEviction;
   }
 
-  /** Current journal caps — may have grown past the configured baseline. */
+  /** Current journal caps — may have grown past the configured baseline. （現在のジャーナル上限 — 設定された基準値を超えて成長していることがある） */
   journalLimits(): JournalLimits {
     return { maxEvents: this.maxJournalEvents, maxBytes: this.maxJournalBytes };
   }
 
+  // 【補足】イベントを 1 件取り込む（EventBus の publish から呼ばれる）。手順:
+  // 1. lastEventId を更新。一時的なイベントはここで捨てる。
+  // 2. recordId を追跡し、full ジャーナルと（要約対象なら）summary ジャーナルに追記する。
+  // 3. ターン境界なら現在のターンを畳み込んでリプレイウィンドウに追加する。
+  // 4. session_update なら種別に応じてスロットに振り分け、それ以外は misc スロットへ。
+  // byteLength はバス側で計算済みのシリアライズサイズ（再計算を避けるため）。
   ingest(event: BridgeEvent, byteLength?: number): void {
     if (this.closed) return;
     if (event.id !== undefined) {
@@ -328,6 +461,13 @@ export class TurnBoundaryCompactionEngine implements CompactionEngine {
     // are sparse (only stamped on session_updates at turn boundaries),
     // so `replayRecordId` returning undefined is the common case and
     // intentionally leaves `activeRecordId` untouched.
+    //
+    // 日本語
+    // 後の `snapshot()` がページングの目印として `history_truncated` マーカーに載せられるよう、
+    // どの session_update で見た recordId でも最新のものを追跡する。一時的でないすべての
+    // イベントで実行される — recordId はまばら（ターン境界の session_update にだけ付与される）
+    // なので、`replayRecordId` が undefined を返すのが普通であり、その場合は意図的に
+    // `activeRecordId` を変更しない。
     const summaryEvent = summarizeReplayEvent(event);
     const seenRecordId = replayRecordId(event);
     if (seenRecordId !== undefined) {
@@ -357,6 +497,9 @@ export class TurnBoundaryCompactionEngine implements CompactionEngine {
     this.slots.push({ kind: 'misc', event });
   }
 
+  // 【補足】リプレイ用のスナップショットを返す。compactedTurns（畳み込み済みのターン列。削除が
+  // あれば先頭に history_truncated を付ける）、liveJournal（実行中ターン）、lastEventId を含む。
+  // liveReplayMode='summary' ならライブジャーナルは要約射影の系統を使う。
   snapshot(liveReplayMode: LiveReplayMode = 'full'): SessionReplaySnapshot {
     const compactedTurns = this.flattenReplaySegments();
     if (this.truncatedEvents > 0) {
@@ -376,6 +519,12 @@ export class TurnBoundaryCompactionEngine implements CompactionEngine {
    * since the last turn boundary (a boundary folds its turn into the
    * replay window and resets the journal). Cheaper than `snapshot()`:
    * no replay-window flatten.
+   *
+   * 日本語
+   * 実行中のライブジャーナルだけのスナップショット — 最後のターン境界以降に取り込んだイベント
+   * （境界はそのターンをリプレイウィンドウに畳み込み、ジャーナルをリセットする）。
+   * `snapshot()` より安価: リプレイウィンドウの平坦化を行わない。
+   * 【補足】テキストセグメントはここで 1 イベントに復元される。
    */
   liveJournalSnapshot(liveReplayMode: LiveReplayMode = 'full'): BridgeEvent[] {
     const journal =
@@ -398,6 +547,13 @@ export class TurnBoundaryCompactionEngine implements CompactionEngine {
       // frame to an unknown/debug event), so the journal marker reuses it
       // and carries `scope: 'live_journal'` as the discriminator — extra
       // fields pass both validators untouched.
+      //
+      // 日本語
+      // 畳み込みウィンドウのマーカーとワイヤー上の形は同じ: SDK のノーマライザーと型ガードは
+      // どちらも `reason === 'replay_window_exceeded'` を「必須」としており（それ以外だと
+      // フレームが不明/デバッグイベントに格下げされる）、ジャーナルのマーカーもそれを再利用し、
+      // 判別子として `scope: 'live_journal'` を持たせる — 追加フィールドは両方のバリデーターを
+      // そのまま通過する。
       liveJournal.unshift({
         v: EVENT_SCHEMA_VERSION,
         type: 'history_truncated',
@@ -409,6 +565,7 @@ export class TurnBoundaryCompactionEngine implements CompactionEngine {
           maxBytes: this.maxJournalBytes,
           maxEvents: this.maxJournalEvents,
           // Pagination anchor — see makeHistoryTruncatedEvent.
+          // ページングの目印 — makeHistoryTruncatedEvent を参照。
           ...(journalRecordId !== undefined
             ? { recordId: journalRecordId }
             : {}),
@@ -419,6 +576,10 @@ export class TurnBoundaryCompactionEngine implements CompactionEngine {
     return liveJournal;
   }
 
+  // 【補足】既存のスナップショット（畳み込み済みターン列）でリプレイウィンドウを初期化し直す。
+  // 各イベントを 1 セグメント（turnCount=0）として投入し、ジャーナルと作業スロットは空にする。
+  // 【補足】現状 acp-bridge / cli の本番コードからは呼ばれず（テストのみ）、本番の復元経路は下の
+  // seedReplayEvents を使う。
   seed(snapshot: { compactedTurns: BridgeEvent[]; lastEventId: number }): void {
     if (this.closed) return;
     this.resetReplayWindow();
@@ -427,10 +588,15 @@ export class TurnBoundaryCompactionEngine implements CompactionEngine {
     // turns are a fresh replay basis and the prior anchor refers to a
     // now-stale position. `activeRecordId` will be rebuilt from any
     // `session_update` recordIds encountered on subsequent `ingest()` calls.
+    // 以前に観測した recordId の目印は捨てる: seed された畳み込み済みターンは新しいリプレイの
+    // 基盤であり、以前の目印は既に古くなった位置を指している。`activeRecordId` は、以降の
+    // `ingest()` 呼び出しで出会う `session_update` の recordId から再構築される。
     this.activeRecordId = undefined;
     this.summaryRecordId = undefined;
     // Pre-scan seeded compactedTurns for the last recordId (mirrors
     // seedReplayEvents) so eviction by addReplaySegment doesn't lose it.
+    // seed された compactedTurns を事前に走査して最後の recordId を得ておく（seedReplayEvents と
+    // 同じ）。こうすれば addReplaySegment による削除でそれが失われない。
     this.activeRecordId = lastRecordIdIn(snapshot.compactedTurns);
     this.summaryRecordId = lastSummaryRecordIdIn(snapshot.compactedTurns);
     for (const event of snapshot.compactedTurns) {
@@ -443,6 +609,10 @@ export class TurnBoundaryCompactionEngine implements CompactionEngine {
     this.clearTextSlotIndex();
   }
 
+  // 【補足】永続化されたトランスクリプト等から復元したイベント列でリプレイウィンドウを初期化する
+  // （EventBus から呼ばれる）。同じ recordId を持つ連続イベントを 1 セグメントにまとめて投入し、
+  // recordId を持たないイベントは 1 件ずつのセグメントにする。レコード単位でまとめることで、
+  // 削除時に 1 レコードの途中で切れないようにしている。
   seedReplayEvents(events: BridgeEvent[]): void {
     if (this.closed) return;
     this.resetReplayWindow();
@@ -454,6 +624,13 @@ export class TurnBoundaryCompactionEngine implements CompactionEngine {
     // this, a seed whose head is evicted by the replay-byte cap would
     // lose its only recordId-bearing events and the marker would ship
     // with no anchor, breaking transcript pagination on reconnect.
+    //
+    // 日本語
+    // セグメントを追加する（そして削除される可能性がある）「前に」最後の recordId を事前走査して
+    // おき、後の `snapshot()` がそれをページングの目印として `history_truncated` マーカーに
+    // 付けられるようにする。これが無いと、先頭がリプレイのバイト上限で削除された seed では、
+    // recordId を持つ唯一のイベント群が失われ、マーカーが目印なしで送られてしまい、再接続時の
+    // トランスクリプトのページングが壊れる。
     this.activeRecordId = lastRecordIdIn(events);
     this.summaryRecordId = lastSummaryRecordIdIn(events);
     let recordEvents: BridgeEvent[] = [];
@@ -485,6 +662,7 @@ export class TurnBoundaryCompactionEngine implements CompactionEngine {
     this.clearTextSlotIndex();
   }
 
+  // 【補足】エンジンを閉じて全状態を破棄する（以降の ingest/seed は無視される）。
   close(): void {
     if (this.closed) return;
     this.closed = true;
@@ -497,6 +675,12 @@ export class TurnBoundaryCompactionEngine implements CompactionEngine {
     this.clearTextSlotIndex();
   }
 
+  // 【補足】ライブジャーナル 1 系統にイベントを追記する。手順:
+  // 1. テキストチャンクで、直前のエントリがまとめ中のセグメントと全属性が一致し、チャンク数・
+  //    バイト数の上限内なら、そのセグメントに連結する。
+  // 2. そうでなければ新しいエントリ（テキストなら新しいセグメント）として追加する。
+  // 3. 上限超過なら適応的成長を相談し（maybeGrowJournalLimits）、それでも超過していれば
+  //    先頭（最も古いエントリ）から丸ごと捨て、捨てたイベント数を truncatedEvents に加算する。
   private appendLiveJournal(
     journal: LiveJournalState,
     event: BridgeEvent,
@@ -560,6 +744,12 @@ export class TurnBoundaryCompactionEngine implements CompactionEngine {
     // shared pool while buying zero eviction. Skip boundary appends for
     // the same reason: compactCurrentTurn() discards the journal right
     // after this call, so a grant would be charged for nothing.
+    //
+    // 日本語
+    // 削除条件を正確に写す: エントリが 1 つだけのとき、下のバイト数ループは最後のエントリを
+    // 残すので、そこで承認を得ると削除を 1 つも防げないのに共有プールが消費されてしまう。
+    // ターン境界での追記も同じ理由でスキップする: compactCurrentTurn() はこの呼び出しの直後に
+    // ジャーナルを破棄するので、承認は何の役にも立たずに課金されてしまう。
     if (
       !TURN_BOUNDARY_TYPES.has(event.type) &&
       (journal.entries.length > this.maxJournalEvents ||
@@ -596,6 +786,16 @@ export class TurnBoundaryCompactionEngine implements CompactionEngine {
    * and counts as a refusal, so the pool is never charged for growth that
    * preserves no replay. Never throws: a misbehaving advisor degrades to
    * plain eviction, matching the engine's best-effort contract.
+   *
+   * 日本語
+   * ジャーナルが上限を超えたときに成長アドバイザーに相談し、承認をその場で適用する。これにより、
+   * 下の削除ループは（引き上げられたかもしれない）上限をまだ超えている分だけを捨てる。まだ追加の
+   * エントリを保持できない途中段階の承認も仮に適用する — 適用した上限が次の問い合わせで報告され、
+   * 課金の対象になる — そして、承認が超過前の上限より厳密に多くを保持できるようになるか、
+   * アドバイザーが拒否するか、ステップ予算が尽きるまで続ける。保持数が一度も改善しなかった場合は
+   * 元の上限に戻して拒否として扱うので、リプレイを何も守らない成長でプールが消費されることはない。
+   * 決して例外を投げない: 行儀の悪いアドバイザーは単なる削除に格下げされ、エンジンの
+   * ベストエフォートの契約と一致する。
    */
   private maybeGrowJournalLimits(journal: LiveJournalState): void {
     const advisor = this.onJournalGrowth;
@@ -606,6 +806,8 @@ export class TurnBoundaryCompactionEngine implements CompactionEngine {
       // A negative reading means the injected clock jumped backward; treat
       // the window as elapsed rather than refusing asks until the old
       // wall-clock time is reached again.
+      // 負の値は注入された時計が過去に飛んだことを意味する。古い壁時計の時刻に再び達するまで
+      // 問い合わせを拒否し続けるのではなく、間引き期間は経過したものとして扱う。
       if (
         sinceDenialMs >= 0 &&
         sinceDenialMs < JOURNAL_GROWTH_REASK_INTERVAL_MS
@@ -620,6 +822,8 @@ export class TurnBoundaryCompactionEngine implements CompactionEngine {
       originalEvents,
       originalBytes,
     );
+    // 【補足】承認が不正（非整数、バイト上限が増えていない、イベント上限が減っている）なら打ち切る。
+    // 正当な承認は適用し、保持できるエントリ数が元より増えた時点で成功として終了する。
     for (let step = 0; step < JOURNAL_GROWTH_MAX_GRANTS_PER_BREACH; step++) {
       let grant: JournalLimits | undefined;
       try {
@@ -654,7 +858,7 @@ export class TurnBoundaryCompactionEngine implements CompactionEngine {
     this.journalGrowthDeniedAt = now;
   }
 
-  /** Entries of the newest-first tail the eviction loop would retain. */
+  /** Entries of the newest-first tail the eviction loop would retain. （指定の上限で削除ループを回した場合に、新しい方から何エントリが残るか） */
   private retainedTailCount(
     journal: LiveJournalState,
     maxEvents: number,
@@ -667,6 +871,7 @@ export class TurnBoundaryCompactionEngine implements CompactionEngine {
       if (count + 1 > maxEvents) break;
       // Mirror the eviction loop: a single entry is always kept, even one
       // that alone exceeds the byte cap.
+      // 削除ループを写す: 単独でバイト上限を超えるエントリであっても、1 エントリは常に残す。
       if (count >= 1 && bytes + entryBytes > maxBytes) break;
       count += 1;
       bytes += entryBytes;
@@ -674,6 +879,13 @@ export class TurnBoundaryCompactionEngine implements CompactionEngine {
     return count;
   }
 
+  // 【補足】session_update を種別ごとに作業スロットへ振り分ける:
+  // - agent_message_chunk / agent_thought_chunk: テキスト/思考スロットにマージ。ただし個別メッセージ
+  //   （qwenDiscreteMessage）や実行/フックのライフサイクル通知はマージせず misc として残す。
+  // - tool_call / tool_call_update: toolCallId ごとのスロットにマージ（status/content を持たない
+  //   ライフサイクル通知は misc）。新しいツールが始まったら、その親のテキスト索引を消して区切る。
+  // - available_commands_update / current_mode_update: latestWins で最新だけ残す。
+  // - その他: misc。
   private classifySessionUpdate(event: BridgeEvent): void {
     const data = event.data as SessionUpdateData | undefined;
     const updateType = data?.update?.sessionUpdate;
@@ -740,6 +952,9 @@ export class TurnBoundaryCompactionEngine implements CompactionEngine {
           // Evict text/thought index entries for this tool's parent so
           // subsequent chunks from the same subagent create new slots,
           // preserving text segmentation around tool-call boundaries.
+          // このツールの親に対応するテキスト/思考の索引エントリを削除し、同じサブエージェントからの
+          // 後続チャンクが新しいスロットを作るようにする。これでツール呼び出しの境界の前後で
+          // テキストの区切りが保たれる。
           const toolParent = extractParentToolCallIdFromMeta(
             data?.update?._meta,
           );
@@ -773,6 +988,8 @@ export class TurnBoundaryCompactionEngine implements CompactionEngine {
     }
   }
 
+  // 【補足】テキスト/思考チャンクをスロットにマージする。サブエージェント経由（parentToolCallId あり）と
+  // トップレベルで扱いを分ける。マージ時は chunks に追記し、最新の id・メタ情報・帰属情報で更新する。
   private mergeTextSlot(
     kind: 'text' | 'thought',
     event: BridgeEvent,
@@ -787,6 +1004,9 @@ export class TurnBoundaryCompactionEngine implements CompactionEngine {
       // Subagent path: merge by (kind, parentToolCallId) regardless of
       // position. Parallel subagents interleave chunks; the index lets
       // us reassemble each subagent's stream without garbling.
+      // サブエージェント経路: 位置に関係なく (kind, parentToolCallId) でマージする。並列の
+      // サブエージェントはチャンクが交互に混ざるので、索引を使って各サブエージェントのストリームを
+      // 混線させずに組み立て直す。
       const entries = this.textSlotIndex[kind].get(parentToolCallId) ?? [];
       const existingIdx = entries.find((entry) =>
         stringArraysEqual(entry.sourceRecordIds, sourceRecordIds),
@@ -821,6 +1041,9 @@ export class TurnBoundaryCompactionEngine implements CompactionEngine {
       // Top-level path: merge only consecutive same-kind chunks that
       // also have no parentToolCallId. Preserves text segmentation
       // around tool calls and between slash-command output and model replies.
+      // トップレベル経路: 同じ種類で parentToolCallId も無い「連続した」チャンクだけをマージする。
+      // これでツール呼び出しの前後や、スラッシュコマンドの出力とモデルの返答の間で、テキストの
+      // 区切りが保たれる。
       const lastSlot = this.slots[this.slots.length - 1];
       if (
         lastSlot &&
@@ -854,6 +1077,9 @@ export class TurnBoundaryCompactionEngine implements CompactionEngine {
     }
   }
 
+  // 【補足】現在のターンを畳み込む: スロット順にイベントを生成し（テキスト/思考は連結した 1 イベント、
+  // それ以外は保持していたイベント）、最後に境界イベントを付けて 1 セグメント（1 ターン）として
+  // リプレイウィンドウに追加する。その後ジャーナルと作業スロットをリセットする。
   private compactCurrentTurn(boundaryEvent: BridgeEvent): void {
     const compacted: BridgeEvent[] = [];
 
@@ -905,9 +1131,13 @@ export class TurnBoundaryCompactionEngine implements CompactionEngine {
     // Grown caps intentionally persist across turn boundaries — they are
     // session ceilings, not per-turn state. A refusal, however, belonged
     // to the finished turn's pressure; a new turn gets a fresh ask.
+    // 成長した上限は意図的にターン境界をまたいで維持する — それはターンごとの状態ではなく
+    // セッションの上限だからである。一方、拒否は終わったターンの圧力に属するものなので、新しい
+    // ターンでは改めて問い合わせる。
     this.journalGrowthDeniedAt = undefined;
   }
 
+  // 【補足】イベント群を 1 セグメントとしてリプレイウィンドウに追加し、バイト上限を適用する。
   private addReplaySegment(events: BridgeEvent[], turnCount: number): void {
     if (events.length === 0) return;
     const bytes = events.reduce(
@@ -915,6 +1145,9 @@ export class TurnBoundaryCompactionEngine implements CompactionEngine {
       // seed paths (persisted transcripts) bypass it — log a diagnostic
       // and count 0 so a single unserializable record can't wedge the
       // replay-window accounting.
+      // ライブのイベントは publish 時のシリアライズ可能性チェックを通過しているが、seed 経路
+      // （永続化されたトランスクリプト）はそれを迂回する — 診断ログを出して 0 として数え、
+      // シリアライズできないレコード 1 件でリプレイウィンドウの集計が詰まらないようにする。
       (sum, event) => {
         const size = serializedBridgeEventByteLength(event);
         if (size === undefined) {
@@ -930,6 +1163,11 @@ export class TurnBoundaryCompactionEngine implements CompactionEngine {
     this.enforceReplayWindow();
   }
 
+  // 【補足】リプレイウィンドウをバイト上限内に収める。手順:
+  // 1. 最新セグメントより前の MCP App の HTML を軽量なフォールバックに置き換えて縮める。
+  // 2. それでも超過なら、最新の 1 セグメントを残して古いセグメントから捨てる（統計を加算）。
+  // 3. 最新セグメントの HTML も必要なら縮める。
+  // 4. 何か捨てたら、ページングの目印を固定し、配列を必要に応じて詰め、診断を通知する。
   private enforceReplayWindow(): void {
     this.degradeReplayAppHtml(this.replaySegments.length - 1);
     let droppedSegmentCount = 0;
@@ -973,6 +1211,18 @@ export class TurnBoundaryCompactionEngine implements CompactionEngine {
       // the anchor sat inside the retained window and `beforeRecordId`
       // re-fetched records the client already displays, duplicating
       // transcript blocks (prepend has no dedup).
+      //
+      // 日本語
+      // ページングの目印を最初の削除時点で固定し、後の取り込みで動かないようにする。保持された
+      // 「最初の」recordId — 削除の境界そのもの — を優先し、`beforeRecordId` が捨てられたレコードだけを
+      // 保持ウィンドウと重複なく取得できるようにする。保持ウィンドウに recordId がまったく無い場合
+      // （この目印が存在する理由である、ライブジャーナルあふれのフォールバック）に限り、捨てられた
+      // 最後の recordId にフォールバックする。それでも recordId の無い保持ウィンドウに触れずに
+      // 古い履歴に到達できる。ここで事前走査した `activeRecordId`（seed の全イベントを通じた最後の
+      // recordId）を使うのは誤りだった: 保持セグメントがそれを含む場合、目印が保持ウィンドウの
+      // 内側に置かれ、`beforeRecordId` がクライアントが既に表示しているレコードを再取得し、
+      // トランスクリプトのブロックが重複していた（先頭への追加は重複排除しない）。
+      // 【補足】`??=` は左辺が null/undefined のときだけ代入する演算子（初回の値を固定する）。
       this.replayAnchorRecordId ??=
         this.firstRetainedReplayRecordId() ?? lastDroppedRecordId;
       this.compactReplaySegmentQueueIfNeeded();
@@ -988,6 +1238,7 @@ export class TurnBoundaryCompactionEngine implements CompactionEngine {
     }
   }
 
+  // 【補足】保持中のセグメントを古い順に見て、最初に recordId を持つセグメントの（その中で最後の）recordId を返す。
   private firstRetainedReplayRecordId(): string | undefined {
     for (let i = this.replaySegmentStart; i < this.replaySegments.length; i++) {
       const recordId = lastRecordIdIn(this.replaySegments[i]!.events);
@@ -996,6 +1247,7 @@ export class TurnBoundaryCompactionEngine implements CompactionEngine {
     return undefined;
   }
 
+  // 【補足】保持中のセグメントのイベントを 1 本の配列に平坦化する。
   private flattenReplaySegments(): BridgeEvent[] {
     return this.replaySegments
       .slice(this.replaySegmentStart)
@@ -1014,6 +1266,17 @@ export class TurnBoundaryCompactionEngine implements CompactionEngine {
    * only if eviction of older segments cannot make it fit. Segment events are
    * replaced with copies: the live ring keeps the original frame for
    * `Last-Event-ID` resume.
+   *
+   * 日本語
+   * ウィンドウが予算超過の間、セグメントを丸ごと捨てる前に、保持している MCP App の `html` を
+   * 古い順に空にする。上限サイズの App ドキュメント 1 つだけで既定のウィンドウをあふれさせる
+   * （JSON エスケープで html は最大約 6 倍に膨らむ）ので、この格下げが無いと、巨大なセグメントが
+   * それより古いすべてのターンを押し出し、次のターンで自分自身も捨てられる — 再接続した
+   * クライアントは App をまったくリプレイできなくなる。レンダラーは `fallbackText` に
+   * フォールバックし、完全なドキュメントは永続化されたトランスクリプトに残る。最新のセグメントは、
+   * 古いセグメントを捨てても収まらない場合にのみ格下げされる。セグメントのイベントはコピーで
+   * 置き換える: ライブのリングバッファは `Last-Event-ID` での再開のために元のフレームを保持する。
+   * 【補足】end は処理対象セグメントの終端（この位置は含まない）。
    */
   private degradeReplayAppHtml(end: number): void {
     for (
@@ -1045,6 +1308,7 @@ export class TurnBoundaryCompactionEngine implements CompactionEngine {
     return this.replaySegments.length - this.replaySegmentStart;
   }
 
+  // 【補足】論理削除済みの先頭要素が閾値以上溜まったら、配列から物理的に取り除く。
   private compactReplaySegmentQueueIfNeeded(): void {
     if (this.replaySegmentStart < REPLAY_SEGMENT_COMPACT_THRESHOLD) return;
     this.replaySegments.splice(0, this.replaySegmentStart);
@@ -1056,9 +1320,12 @@ export class TurnBoundaryCompactionEngine implements CompactionEngine {
       this.onReplayWindowEviction?.(eviction);
     } catch {
       // Best-effort diagnostic; eviction accounting must not break replay.
+      // ベストエフォートの診断。削除の集計がリプレイを壊してはならない。
     }
   }
 
+  // 【補足】リプレイウィンドウの一部を捨てたことをクライアントに知らせる合成イベントを作る。
+  // id を持たない（合成イベント）。fullTranscriptAvailable: true は「完全な履歴は別途取得できる」の意。
   private makeHistoryTruncatedEvent(retainedEvents: number): BridgeEvent {
     return {
       v: EVENT_SCHEMA_VERSION,
@@ -1079,6 +1346,13 @@ export class TurnBoundaryCompactionEngine implements CompactionEngine {
         // was observed before the first eviction — the field is
         // intentionally omitted in that case so old clients continue to
         // validate the marker shape.
+        //
+        // 日本語
+        // 保持ウィンドウからターン境界のイベントをすべて失ったクライアント（例: 1 つの長い実行中
+        // ターンの間のライブジャーナルの切り詰め）向けのページングの目印。`activeRecordId` ではなく
+        // 削除時点で固定した目印を使うので、seed 後の `ingest()` がクライアントの表示済みレコードより
+        // 先へ目印を押し出すことはない。最初の削除より前に recordId を観測していなければ undefined —
+        // その場合、古いクライアントが引き続きマーカーの形を検証できるよう、フィールドを意図的に省く。
         ...(this.replayAnchorRecordId !== undefined
           ? { recordId: this.replayAnchorRecordId }
           : {}),
@@ -1102,12 +1376,15 @@ export class TurnBoundaryCompactionEngine implements CompactionEngine {
   }
 }
 
+// 【補足】ジャーナルのエントリがテキストセグメントかどうかの型ガード（firstEvent の有無で判定）。
 function isLiveJournalTextSegment(
   entry: BridgeEvent | LiveJournalTextSegment,
 ): entry is LiveJournalTextSegment {
   return 'firstEvent' in entry;
 }
 
+// 【補足】イベントがライブジャーナルでまとめてよいテキスト/思考チャンクなら、マージ判定に必要な
+// 属性を取り出して返す。想定外のキーや未知のメタ情報を持つ場合は undefined（＝まとめずに生のまま残す）。
 function liveJournalTextChunk(event: BridgeEvent):
   | {
       sessionUpdate: 'agent_message_chunk' | 'agent_thought_chunk';
@@ -1156,6 +1433,13 @@ function liveJournalTextChunk(event: BridgeEvent):
 // extra data/update keys would leak into the merged aggregate, and extra
 // content keys (ACP TextContent `annotations` / `_meta`) would be dropped
 // by the `{ type, text }` content rebuild, so such chunks stay raw entries.
+//
+// 日本語
+// `mergeLiveJournalTextEvent` はセグメントの最初と最後の元イベントをスプレッドでマージして
+// エントリを再構築するので、data・update・content が想定したキーだけを持つチャンクしか
+// セグメントに参加できない — data/update に余分なキーがあればマージ結果に漏れ出し、content に
+// 余分なキー（ACP の TextContent の `annotations` / `_meta`）があれば `{ type, text }` での
+// content 再構築で落ちてしまうため、そうしたチャンクは生のエントリのまま残す。
 function hasOnlyModeledChunkKeys(data: SessionUpdateData | undefined): boolean {
   if (!data || !data.update) return false;
   const content: unknown = data.update.content;
@@ -1171,6 +1455,8 @@ function hasOnlyModeledChunkKeys(data: SessionUpdateData | undefined): boolean {
   );
 }
 
+// 【補足】テキストセグメントを 1 イベントに戻す。最初と最後のイベントをスプレッド構文
+// （`...obj`、後のものが優先）で浅くマージし、content だけ連結したテキストに差し替える。
 function mergeLiveJournalTextEvent(
   existing: BridgeEvent,
   incoming: BridgeEvent,
@@ -1193,6 +1479,8 @@ function mergeLiveJournalTextEvent(
   };
 }
 
+// 【補足】畳み込み時に、テキスト/思考スロットから連結済みの session_update イベントを生成する。
+// eventId が 0（不明）なら id は付けない。
 function makeMergedSessionUpdateEvent(
   sessionUpdate: string,
   text: string,
@@ -1210,6 +1498,9 @@ function makeMergedSessionUpdateEvent(
     // chunks — clients rebuilding state from a compacted snapshot need
     // them for prompt correlation and originator filtering. Present only
     // when the source events carried them ("present only if set" style).
+    // 元のチャンクから取得した prompt/originator の帰属情報を付け直す — 圧縮済みスナップショットから
+    // 状態を再構築するクライアントは、プロンプトの対応付けと発信元でのフィルタリングにそれを必要と
+    // する。元のイベントが持っていた場合だけ付ける（「設定されている場合のみ存在」スタイル）。
     ...(turn?.promptId !== undefined ? { promptId: turn.promptId } : {}),
     ...(turn?.originatorClientId !== undefined
       ? { originatorClientId: turn.originatorClientId }
@@ -1231,6 +1522,13 @@ function makeMergedSessionUpdateEvent(
  * event with an earlier capture. Each field falls back independently so a
  * chunk carrying only one field does not silently drop the other from the
  * previous capture (mirrors the tool_call path's per-field `??` merge).
+ *
+ * 日本語
+ * 新しいイベントの `promptId`/`originatorClientId` を、以前に取得した値とフィールド単位で
+ * マージする。各フィールドが独立にフォールバックするので、片方のフィールドしか持たない
+ * チャンクが、以前に取得したもう片方を黙って落とすことはない（tool_call 経路の、フィールド
+ * ごとの `??` マージと同じ）。
+ * 【補足】`??` は左辺が null/undefined のときだけ右辺を使う（`||` と違い 0 や '' は保持する）。
  */
 function captureTurnFields(
   event: BridgeEvent,
@@ -1248,13 +1546,15 @@ function captureTurnFields(
   };
 }
 
-/** `data.sessionId` of an event when present and a string. */
+/** `data.sessionId` of an event when present and a string. （イベントの `data.sessionId` が存在し文字列ならそれを返す） */
 function captureSessionId(event: BridgeEvent): string | undefined {
   const sessionId = (event.data as { sessionId?: unknown } | undefined)
     ?.sessionId;
   return typeof sessionId === 'string' ? sessionId : undefined;
 }
 
+// 【補足】ツールスロットの最初のイベントが tool_call_update だった場合、種別を tool_call に
+// 揃えた新しいイベントを返す（クライアントがリプレイ時に「ツール開始」として扱えるようにするため）。
 function normalizeToolCallType(event: BridgeEvent): BridgeEvent {
   const data = event.data as SessionUpdateData | undefined;
   if (data?.update?.sessionUpdate === 'tool_call_update') {
@@ -1269,6 +1569,7 @@ function normalizeToolCallType(event: BridgeEvent): BridgeEvent {
   return event;
 }
 
+// 【補足】_meta.parentToolCallId（サブエージェントの出力なら親ツール呼び出しの ID）を取り出す。空文字は無視。
 function extractParentToolCallIdFromMeta(meta: unknown): string | undefined {
   if (typeof meta === 'object' && meta !== null) {
     const val = (meta as Record<string, unknown>)['parentToolCallId'];
@@ -1277,6 +1578,8 @@ function extractParentToolCallIdFromMeta(meta: unknown): string | undefined {
   return undefined;
 }
 
+// 【補足】_meta.backgroundTurn（バックグラウンド通知ターンの識別情報）を検証し、比較用に
+// JSON 文字列化して返す（オブジェクト同士の等価比較を文字列比較で済ませるため）。
 function extractBackgroundTurnIdentityFromMeta(
   meta: unknown,
 ): string | undefined {
@@ -1287,6 +1590,8 @@ function extractBackgroundTurnIdentityFromMeta(
   return backgroundTurn ? JSON.stringify(backgroundTurn) : undefined;
 }
 
+// 【補足】_meta.qwenTranscript.sourceRecordIds（このチャンクの元になったトランスクリプトの
+// レコード ID 群）を、文字列だけに絞り重複を除いて返す。空なら undefined。
 function extractSourceRecordIdsFromMeta(
   meta: unknown,
 ): readonly string[] | undefined {
@@ -1301,6 +1606,7 @@ function extractSourceRecordIdsFromMeta(
   return normalized.length > 0 ? normalized : undefined;
 }
 
+// 【補足】2 つの文字列配列（undefined 可）が要素ごとに等しいかを判定する。
 function stringArraysEqual(
   left: readonly string[] | undefined,
   right: readonly string[] | undefined,
@@ -1310,6 +1616,7 @@ function stringArraysEqual(
   return left.every((value, index) => value === right[index]);
 }
 
+// 【補足】_meta.qwenDiscreteMessage === true（他とマージしてはいけない独立メッセージ）かを判定する。
 function hasDiscreteMessageMeta(meta: unknown): boolean {
   return (
     typeof meta === 'object' &&
@@ -1318,6 +1625,7 @@ function hasDiscreteMessageMeta(meta: unknown): boolean {
   );
 }
 
+// 【補足】スラッシュコマンドの出力（_meta.source === 'slash_command'）かを判定する。
 function hasSlashCommandSource(meta: unknown): boolean {
   return (
     typeof meta === 'object' &&
@@ -1326,6 +1634,8 @@ function hasSlashCommandSource(meta: unknown): boolean {
   );
 }
 
+// 【補足】イベントの封筒（envelope）側の _meta がタイムスタンプ類だけ（または無し）かを判定する。
+// それ以外の情報があるチャンクは、マージすると情報が失われるのでまとめない。
 function hasOnlyTimestampEnvelopeMeta(meta: unknown): boolean {
   if (meta === undefined) return true;
   if (typeof meta !== 'object' || meta === null) return false;
@@ -1334,6 +1644,9 @@ function hasOnlyTimestampEnvelopeMeta(meta: unknown): boolean {
   );
 }
 
+// 【補足】update._meta に「マージ処理が想定していないキー/値」が含まれるかを判定する（true なら
+// ライブジャーナルでまとめない）。許可リスト方式: timestamp 類、parentToolCallId、subagentType、
+// agent、backgroundTurn、qwenTranscript（sourceRecordIds / planToolCallId のみ）以外は未知扱い。
 function hasUnmodeledTextMeta(meta: unknown): boolean {
   if (meta === undefined) return false;
   if (typeof meta !== 'object' || meta === null) return true;
@@ -1345,6 +1658,8 @@ function hasUnmodeledTextMeta(meta: unknown): boolean {
     if (key === 'parentToolCallId') {
       // Empty strings model "no parent": extractParentToolCallIdFromMeta
       // ignores them, so both replay surfaces agree the chunk is top-level.
+      // 空文字列は「親なし」を表す: extractParentToolCallIdFromMeta はそれを無視するので、
+      // 両方のリプレイ面（畳み込みとライブジャーナル）でそのチャンクがトップレベルだと一致する。
       if (typeof value !== 'string') return true;
       continue;
     }
@@ -1353,6 +1668,9 @@ function hasUnmodeledTextMeta(meta: unknown): boolean {
       // completed-turn path merges by parentToolCallId alone and lets the
       // latest meta carry the label, so the live view must match instead
       // of splitting on it.
+      // SubAgentTracker が parentToolCallId と組にする表示用ラベル。完了ターンの経路は
+      // parentToolCallId だけでマージし、最新のメタ情報にラベルを持たせるので、ライブ表示も
+      // これで分割せずに合わせなければならない。
       if (typeof value !== 'string') return true;
       continue;
     }
@@ -1360,6 +1678,9 @@ function hasUnmodeledTextMeta(meta: unknown): boolean {
       // Identity stamp SubAgentTracker pairs with the same two keys. Merging
       // never reads it, so an unenrolled key would split every streamed
       // subagent delta in the live view only.
+      // SubAgentTracker が同じ 2 つのキーと組にする識別スタンプ。マージ処理はこれを読まないので、
+      // 許可リストに登録しないと、ライブ表示でだけストリーミングされたサブエージェントの差分が
+      // すべて分割されてしまう。
       if (typeof value !== 'object' || value === null) return true;
       continue;
     }
@@ -1400,6 +1721,9 @@ function hasUnmodeledTextMeta(meta: unknown): boolean {
   return false;
 }
 
+// 【補足】同じ toolCallId の既存イベントに新しい更新をマージする。update のフィールドは
+// null/undefined 以外の新しい値で上書きし（部分更新を想定）、_meta の sourceRecordIds は和集合にする。
+// id・帰属情報は新しい方を優先し、種別は常に tool_call にする。
 function mergeToolCallEvent(
   existing: BridgeEvent,
   incoming: BridgeEvent,
@@ -1421,6 +1745,7 @@ function mergeToolCallEvent(
   );
   if (updateMeta !== undefined) merged['_meta'] = updateMeta;
   // Always use 'tool_call' as the compacted type
+  // 圧縮後の種別は常に 'tool_call' にする
   merged['sessionUpdate'] = 'tool_call';
   const mergedMeta =
     existing._meta || incoming._meta
@@ -1429,6 +1754,9 @@ function mergeToolCallEvent(
   // Latest-wins attribution, mirroring `id`: the folded tool_call keeps
   // the most recent prompt/originator stamp so resync consumers can still
   // correlate it to its turn ("present only if set" style).
+  // `id` と同じく最新優先の帰属情報: 畳み込んだ tool_call は最新の prompt/originator のスタンプを
+  // 保持するので、再同期する消費者も引き続きそれをターンに対応付けられる（「設定されている場合
+  // のみ存在」スタイル）。
   const promptId = incoming.promptId ?? existing.promptId;
   const originatorClientId =
     incoming.originatorClientId ?? existing.originatorClientId;
@@ -1448,6 +1776,8 @@ function mergeToolCallEvent(
   };
 }
 
+// 【補足】update._meta 同士をマージする。基本は新しい方で上書きするが、qwenTranscript は中身を
+// マージし、sourceRecordIds は両方の和集合（重複除去）にする（どのレコード由来かを失わないため）。
 function mergeTranscriptUpdateMeta(
   existing: unknown,
   incoming: unknown,
@@ -1484,6 +1814,7 @@ function mergeTranscriptUpdateMeta(
   };
 }
 
+// 【補足】_meta.qwenTranscript がオブジェクトならそれを返す。
 function extractTranscriptMeta(
   meta: Record<string, unknown> | undefined,
 ): Record<string, unknown> | undefined {
