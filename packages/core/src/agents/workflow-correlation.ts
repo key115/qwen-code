@@ -10,8 +10,8 @@
 //   - packages/core/src/agents/runtime/workflow-runner.ts（readWorkflowSourceRef で sourceRef を検証）
 //   - packages/core/src/agents/runtime/workflow-orchestrator.ts / workflow-sandbox.ts（readWorkflowStepId）
 //   - packages/core/src/agents/runtime/workflow-journal.ts（ジャーナル復元時の再検証）
-// 外部から渡される値（unknown）を信頼せず、ここで形と長さと制御文字を厳密にチェックしてから
-// 永続化・ログ出力に使うことで、不正なデータがチェックポイントやジャーナルに混入するのを防ぐ。
+// 外部から渡される値（unknown）を信頼せず、ここで形と長さと制御文字を厳密にチェックする。
+// 【推測】不正なデータがチェックポイントやジャーナルに混入するのを防ぐため。
 
 // 【補足】ワークフロー定義の出所（どの定義のどのリビジョンか）を示す参照。
 // id と revision の 2 フィールドのみを許可する（isWorkflowSourceRef で余分なキーを拒否）。
@@ -34,13 +34,15 @@ export interface WorkflowCallTrace {
 }
 
 // 【補足】記録するワークフロー呼び出し追跡（WorkflowCallTrace）の上限件数。
-// workflow-orchestrator.ts で、これを超えた呼び出しは記録せず 1 度だけ警告する（メモリ肥大化防止）。
+// workflow-orchestrator.ts で、これを超えた呼び出しは記録せず、超えた最初の 1 回だけ
+// workflowCallsTruncated イベントを通知する。workflow-snapshot.ts / workflow-run-registry.ts でも上限として使う。
+// 【推測】記録データの肥大化を防ぐための上限。
 export const MAX_WORKFLOW_CALL_TRACES = 1_000;
 
 // 【補足】相関 ID として妥当な文字列かを判定する型ガード（戻り値型 `value is string`）。
 // true を返すと、呼び出し側では value が string 型に絞り込まれる（Java の instanceof 後のキャストを
 // コンパイラが自動で行うイメージ）。条件: 空でない / maxLength 以下 / 前後に空白がない /
-// C0・C1 制御文字（\u0000-\u001f, \u007f-\u009f）を含まない。ログ偽装や改行注入を防ぐ目的。
+// C0・C1 制御文字（\u0000-\u001f, \u007f-\u009f）を含まない。【推測】ログ偽装や改行注入を防ぐ目的。
 function isCorrelationId(value: unknown, maxLength: number): value is string {
   return (
     typeof value === 'string' &&
@@ -71,7 +73,7 @@ export function isWorkflowSourceRef(
 
 // 【補足】任意入力から sourceRef を読み取る。undefined なら「指定なし」として undefined を返し、
 // 不正な形なら例外を投げる。成功時は余分な参照を持たない新しいオブジェクトを Object.freeze で
-// 不変化して返す（呼び出し元が後から書き換えても記録済みデータが変わらないようにするため）。
+// 不変化して返す（【推測】呼び出し元が後から書き換えても記録済みデータが変わらないようにするため）。
 export function readWorkflowSourceRef(
   value: unknown,
 ): WorkflowSourceRef | undefined {

@@ -56,7 +56,7 @@ export function findLatestAutoMemorySnapshot(
 // undefined になる条件:
 //   - catalog が空文字（自動メモリ無効）
 //   - 過去にスナップショットが一度も無く、カタログが「空」（送る意味がない）
-//   - 直近スナップショットと全く同じテキスト（重複送信の回避 → プロンプトキャッシュも効きやすい）
+//   - 直近スナップショットと全く同じテキスト（重複送信の回避。【推測】プロンプトキャッシュを無駄に崩さない効果もある）
 // 先頭の英文（"full snapshot; supersedes ..."）で、これまでのカタログを置き換える全量版であることを
 // モデルに伝えている。
 export function getAutoMemorySnapshot(

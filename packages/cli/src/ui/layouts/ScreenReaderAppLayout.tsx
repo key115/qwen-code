@@ -20,6 +20,13 @@ import { StreamingState } from '../types.js';
 import { getStickyTodoMaxVisibleItemsForMode } from '../utils/todoSnapshot.js';
 import { getDialogMaxHeight } from '../utils/layoutUtils.js';
 
+// 【補足】このファイルの役割: スクリーンリーダー（読み上げソフト）利用時の簡素な TUI レイアウト。
+// packages/cli/src/ui/App.tsx がスクリーンリーダーモードのときに DefaultAppLayout の代わりに描画する。
+// DefaultAppLayout との違い:
+//   - Footer と Notifications を上部に置き、読み上げ順で状態が先に伝わるようにしている【推測】
+//   - エージェントタブ、LiveAgentPanel、コンテキストメニュー、スクロール制御を持たない
+//   - 幅 90%・高さ 100% の固定レイアウトで、会話履歴は flexGrow で残り領域を使う
+
 export const ScreenReaderAppLayout: React.FC = () => {
   const uiState = useUIState();
   const stickyTodoWidth = Math.min(uiState.mainAreaWidth, 64);
@@ -35,7 +42,10 @@ export const ScreenReaderAppLayout: React.FC = () => {
     uiState.constrainHeight &&
     !uiState.auth.isAuthDialogOpen &&
     !uiState.auth.authError;
+  // 【補足】認証ダイアログ表示中・認証エラー時はダイアログの高さを制限しない（DefaultAppLayout と同じ判定）。
   const dialogHeight = constrainDialogHeight ? dialogMaxHeight : undefined;
+  // 【補足】TODO リストを画面に固定表示する条件: TODO があり、ダイアログが閉じていて、
+  // モデルが応答中（Responding）のときだけ。
   const shouldShowStickyTodos =
     uiState.stickyTodos !== null &&
     !uiState.dialogsVisible &&

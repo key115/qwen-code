@@ -4,6 +4,14 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: ローカルのマネージドセッションのライター（書き込み権）を扱う。
+// - acquireLocalManagedSessionWriter(): 既存トランスクリプトのヘッダーから形式を判定し、
+//   証明付き引き継ぎ（certified takeover）方式で SessionWriterLease を取得する。
+// - prepareLocalManagedSessionWriter(): 引き継いだ形式 2 のジャーナルを「スナップショット形式」に
+//   書き換える。コミット済みの内容をページ（最大 16 MiB）に分けてリソースストアへ公開し、
+//   トランスクリプトは「ヘッダー + スナップショットベース行」だけに置き換える（ファイルの肥大化対策）。
+// 主な呼び出し元: local-jsonl-managed-session-journal-store.ts、config/config.ts、
+// managed-session-authority.ts。読み取り側は local-managed-journal-snapshot.ts。
 import { randomUUID } from 'node:crypto';
 import {
   SessionWriterLease,
@@ -36,6 +44,8 @@ import {
   type LocalManagedJournalManifest,
 } from './local-managed-journal-snapshot.js';
 
+// 【補足】トランスクリプトの各行を JSON として調べ、最初のマネージドセッションヘッダー
+// （subtype 'managed_session_header_v1'）を解析して返す。見つからなければ undefined。
 function sourceHeader(bytes: Buffer) {
   for (const line of bytes.toString('utf8').split('\n')) {
     if (!line) continue;
@@ -47,7 +57,9 @@ function sourceHeader(bytes: Buffer) {
   return undefined;
 }
 
-/** Acquire writer capability; preparation waits for restore admission. */
+/** Acquire writer capability; preparation waits for restore admission. （ライター権を取得する。準備処理は復元の受け入れを待ってから行う） */
+// 【補足】ヘッダーの minimumReader が 'managed-session/2' なら形式 2、それ以外（ヘッダー無しを含む）は形式 1
+// としてロックを取る。resumeFormatVersion は再開時に使う形式。ファイルが無い（ENOENT）場合は新規扱い。
 export async function acquireLocalManagedSessionWriter(
   options: AcquireSessionWriterLeaseOptions,
 ): Promise<SessionWriterLease> {
@@ -72,6 +84,17 @@ export async function acquireLocalManagedSessionWriter(
   return lease;
 }
 
+// 【補足】戻り値: スナップショット化を実行したら true、不要・対象外なら false。処理の流れ:
+//   1. 引き継ぎ証明が無い、または形式 2 でなければ何もしない（false）。
+//   2. トランスクリプトのヘッダーを確認（別セッションなら例外）。既にスナップショット形式なら false。
+//   3. スキャン結果が封印時のコミット証明と一致するか確認（不一致なら ManagedSessionConflictError）。
+//      未コミット末尾がある・コミットが 0 件なら false。
+//   4. ヘッダーとイベントが参照するリソースを入れ子まで辿って一覧化する（矛盾があれば例外）。
+//   5. コミットマーカー行の境界でトランザクション単位にページ分割し、各ページを公開する。
+//   6. マニフェストを公開し、トランスクリプトを「物理プレフィックス + ベース行」に置き換える。
+//      置き換え後に読み直して論理的なコミット証明が変わっていないことをコールバックで検証する。
+// 失敗時は catch でリースを封印し直し（形式バリアを保持）、例外を再送出する。
+// 呼び出し元: LocalJsonlManagedSessionJournalHandle.read()、config/config.ts。
 export async function prepareLocalManagedSessionWriter(
   lease: SessionWriterLease,
   expectedSessionKey: ManagedSessionKey,
@@ -106,6 +129,8 @@ export async function prepareLocalManagedSessionWriter(
       scan.committed !== proof.last_commit_sequence ||
       (scan.lastMarkerDigest ?? '0'.repeat(64)) !== proof.committed_prefix_hash
     ) {
+      // 【補足】動的 import（await import(...)）で必要なときだけ読み込む。
+      // 【推測】managed-session-authority.ts がこのファイルを import しているため、循環 import を避ける目的。
       const { ManagedSessionConflictError } = await import(
         './managed-session-authority.js'
       );
@@ -146,6 +171,9 @@ export async function prepareLocalManagedSessionWriter(
         ...managedSessionNestedResourceRefs(ref, await resources.read(ref)),
       );
     }
+    // 【補足】ページ分割: 1 行ずつ走査し、コミットマーカー行（トランザクションの終わり）ごとに境界候補を更新する。
+    // 現ページにこのトランザクションを足すと上限を超えるなら、直前のトランザクション境界までを 1 ページとして公開する。
+    // 1 トランザクション単体で上限を超える場合はページに収められないため例外にする。
     const pages: ManagedSessionDurableRef[] = [];
     let pageStart = 0;
     let transactionEnd = 0;
@@ -187,6 +215,8 @@ export async function prepareLocalManagedSessionWriter(
         bytes.subarray(pageStart),
       ),
     );
+    // 【補足】指定ドメインの最新の domain.committed イベントが持つレコード参照（タイトル・ソース情報）を探す。
+    // findLast は配列を末尾から検索する（ES2023）。
     const latestRef = (domain: string) =>
       scan.events.findLast(
         (event) =>
@@ -250,6 +280,7 @@ export async function prepareLocalManagedSessionWriter(
     return true;
   } catch (error) {
     // This preserves the barrier; an uncertain physical replacement refuses seal.
+    // これにより形式バリアが保たれる。物理的な置き換えが成功したか不確かな場合は、封印が拒否される。
     await lease.sealForHandoff(proof).catch(() => undefined);
     throw error;
   }

@@ -5,12 +5,6 @@
  */
 
 /**
- *
- * 日本語
- * 保存済みワークフローを解決します。プロジェクトの .qwen/workflows/<name>.js とユーザーの ~/.qwen/workflows/<name>.js は、どちらも CLI の SavedWorkflowLoader がスラッシュコマンドとして公開します。実行中のワークフローからは、コアの WorkflowOrchestrator が提供するグローバル関数 workflow('<name>') で名前を指定して読み込めます。このモジュールが、両方で使うディレクトリ構成、ファイル名の規則、読み取りと一覧取得を定義します。
- * 同じ <name>.js が両方にあれば、FileCommandLoader のカスタムコマンドと同じく、プロジェクト側がユーザー側より優先されます。
- * 三つ目の供給元は有効な拡張機能が同梱する .js ファイルです。workflow-extension.ts が拡張機能の読み込み時に検出します。常に <extension name>:<meta.name> で指定し、プロジェクトやユーザーの名前はこの形式を使えないため、拡張機能の名前と衝突しません。ファイルを読めるのは正確なパスを指定した場合だけで、拡張機能のディレクトリ全体はスクリプトの読み取りルートに含めません。getWorkflowScriptRoots を参照してください。
- * 生成用のルート <projectDir>/workflows/generated（Storage.getGeneratedWorkflowsDir）は {scriptPath} による読み込み専用です。ツールが一回の実行用に生成したスクリプトをここに置きます。スラッシュコマンドには表示せず、名前でも解決しないため、完了済みの実行用のコマンドをユーザーへ渡すことはありません。
  * @fileoverview Saved-workflow resolution. Workflow scripts persisted at
  * `.qwen/workflows/<name>.js` (project) or `~/.qwen/workflows/<name>.js`
  * (user) are both surfaced as slash commands (CLI: `SavedWorkflowLoader`)
@@ -35,6 +29,12 @@
  * only. Scripts a tool generates for a single run go there: they are neither
  * listed as slash commands nor resolvable by name, so emitting one never
  * hands the user a command for a run that is already over.
+ *
+ * 日本語
+ * 保存済みワークフローを解決します。プロジェクトの .qwen/workflows/<name>.js とユーザーの ~/.qwen/workflows/<name>.js は、どちらも CLI の SavedWorkflowLoader がスラッシュコマンドとして公開します。実行中のワークフローからは、コアの WorkflowOrchestrator が提供するグローバル関数 workflow('<name>') で名前を指定して読み込めます。このモジュールが、両方で使うディレクトリ構成、ファイル名の規則、読み取りと一覧取得を定義します。
+ * 同じ <name>.js が両方にあれば、FileCommandLoader のカスタムコマンドと同じく、プロジェクト側がユーザー側より優先されます。
+ * 三つ目の供給元は有効な拡張機能が同梱する .js ファイルです。workflow-extension.ts が拡張機能の読み込み時に検出します。常に <extension name>:<meta.name> で指定し、プロジェクトやユーザーの名前はこの形式を使えないため、拡張機能の名前と衝突しません。ファイルを読めるのは正確なパスを指定した場合だけで、拡張機能のディレクトリ全体は意図的にスクリプトの読み取りルートに含めません。getWorkflowScriptRoots を参照してください。
+ * 生成用のルート <projectDir>/workflows/generated（Storage.getGeneratedWorkflowsDir）は {scriptPath} による読み込み専用です。ツールが一回の実行用に生成したスクリプトをここに置きます。スラッシュコマンドには表示せず、名前でも解決しないため、完了済みの実行用のコマンドをユーザーへ渡すことはありません。
  */
 
 import { createHash } from 'node:crypto';
@@ -421,7 +421,7 @@ const checkedRoot = (root: WorkflowRoot) => (root.checked ??= checkRoot(root));
 
 // 【補足】root 内の `<name>.js` が正規の保存済みワークフローならそのパスを返す。
 // 名前が規則に合わない・ルートが使えない・ファイルが無い・通常ファイルでない（リンク含む）・
-// 実パスのファイル名が一致しない（大文字小文字を区別しない FS での別名など）場合は undefined。
+// 実パスのファイル名が一致しない（【推測】大文字小文字を区別しない FS での別名など）場合は undefined。
 async function savedCandidate(
   root: WorkflowRoot,
   name: string,
@@ -605,7 +605,7 @@ async function readWorkflowFile(
         // Preserve workflow-directory links while resolving aliases of their owner.
         //
         // 日本語
-        // 所有元となるディレクトリの別名を解決する際も、ワークフローディレクトリがリンクかどうかを保持します。
+        // 所有元ディレクトリ（.qwen の親）の別名は解決しつつ、ワークフローディレクトリ側のリンクは解決せずそのまま残します。
         const owner = lexical.slice(0, index + 1);
         spelling = path.join(
           await fs.realpath(owner),
@@ -1030,8 +1030,8 @@ export async function persistInlineWorkflowScript(
     // trusted root, and the loader would refuse to read back what we wrote.
     //
     // 日本語
-    // ローダーと同じ条件で、生成ルートまたはその内側の保存先がシンボリックリンクなら拒否します。
-    // 読み込み側も拒否する場所への書き込みを防ぎます。
+    // ローダーと同じ拒否です。生成ルート（またはその中の `inline/`）がシンボリックリンクだと、
+    // 書き込みが信頼ルートの外へ向かってしまい、書いた内容をローダーが読み戻すことも拒否されます。
     if (
       (await isSymlinkedRoot(storage.getGeneratedWorkflowsDir())) ||
       (await isSymlinkedRoot(dir))

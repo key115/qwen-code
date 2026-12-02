@@ -43,6 +43,19 @@ import { isPrintableKeyInput } from './input-prompt-key.js';
 import { C, SYNTAX } from './theme.js';
 import { regionListWindow, wrappedRows } from './dialogs-core.js';
 
+// 【補足】このファイルの役割: OpenTUI 版の拡張機能ダイアログで、拡張機能（またはマーケットプレイスの
+// プラグイン）を対話的にインストールする処理と、その途中で必要になるユーザー入力 UI を提供する。
+//   - useExtensionAcquisition(): インストール処理本体のフック。core の ExtensionManager に
+//     「同意確認」「設定値入力」のコールバックを渡し、要求が来たら permission 状態を立てて UI を出す。
+//   - OpenTuiExtensionPermission: permission の種類（consent / setting / choice）に応じた UI を描画する。
+// 呼び出し元: packages/cli/src/ui/opentui/dialogs-extensions.tsx（useExtensionAcquisition(catalog) と
+// <OpenTuiExtensionPermission>）。インストール開始は同ファイルの acquisition.install(source, scope, true)。
+// 先頭の /** @jsxImportSource @opentui/react */ は JSX を React DOM ではなく OpenTUI の要素
+// （<box>, <text>, <scrollbox> 等）に変換させるプラグマ。
+
+// 【補足】インストール対象の情報と、ダイアログ側への通知コールバックの組。
+// isCurrent はこのダイアログ（カタログ）がまだ有効かを返し、古い操作の結果を捨てるのに使われる。
+
 export interface ExtensionCatalogContext {
   manager: ExtensionManager;
   cwd: string;
@@ -52,6 +65,11 @@ export interface ExtensionCatalogContext {
   onStatus: (status: ExtensionsStatusMessage | null) => void;
 }
 
+// 【補足】インストール中にユーザーへ求める入力の種類（kind で判別する共用体）。
+//   - consent: 拡張機能の内容（MCP サーバー等）を示して続行可否を尋ねる
+//   - setting: 拡張機能が要求する設定値（API キー等。sensitive なら伏せ字）を入力させる
+//   - choice : マーケットプレイスに複数プラグインがある場合にどれを入れるか選ばせる
+// id は表示ごとに増える連番で、React の key に使い、別の要求に切り替わったとき UI 状態をリセットする。
 type Permission =
   | {
       kind: 'consent';
@@ -76,7 +94,13 @@ type Permission =
 
 const cancelled = () => new Error(t('Extension installation cancelled.'));
 
+// 【補足】拡張機能インストールのフック。戻り値:
+//   install(source, scope, rememberScope) — インストールを実行し、結果メッセージを返す（Promise）
+//   permission — 現在ユーザーに表示すべき入力要求（無ければ null）
+//   pending — インストール実行中か
+// 同時に実行できるインストールは 1 つだけ（operation ref で排他）。
 export function useExtensionAcquisition(context?: ExtensionCatalogContext) {
+  // 【補足】latest は常に最新の context を指す ref。非同期処理の途中でも最新値を参照できる。
   const latest = useRef(context);
   latest.current = context;
   const mounted = useRef(false);
@@ -87,6 +111,8 @@ export function useExtensionAcquisition(context?: ExtensionCatalogContext) {
   const sequence = useRef(0);
   const [permission, setPermission] = useState<Permission | null>(null);
   const [pending, setPending] = useState(false);
+  // 【補足】context（manager / cwd / isCurrent）が変わるかアンマウントされたら、実行中のインストールを
+  // AbortController で中断し、表示中の入力要求も消す。
   useLayoutEffect(() => {
     mounted.current = true;
     setPermission(null);
@@ -103,10 +129,13 @@ export function useExtensionAcquisition(context?: ExtensionCatalogContext) {
     scope: 'user' | 'project',
     rememberScope: boolean,
   ): Promise<ExtensionsStatusMessage> => {
+    // 【補足】開始時点の context を捕捉する。既に別の操作が実行中なら即座にキャンセル扱い。
     const captured = latest.current;
     if (!captured || !captured.isCurrent() || operation.current)
       throw cancelled();
     const controller = new AbortController();
+    // 【補足】owner.current() は「この操作がまだ有効か」を判定する: マウント中・自分が現在の操作・
+    // 中断されていない・カタログがまだ有効・context の isCurrent 関数が差し替わっていない、のすべて。
     const owner = {
       controller,
       current: () =>
@@ -118,9 +147,15 @@ export function useExtensionAcquisition(context?: ExtensionCatalogContext) {
     };
     operation.current = owner;
     setPending(true);
+    // 【補足】各 await の後で check() を呼び、無効になっていたら例外で処理を打ち切る。
     const check = () => {
       if (!owner.current()) throw cancelled();
     };
+    // 【補足】ask は「UI に入力要求を出し、ユーザーの回答を Promise で待つ」汎用関数。
+    // 1. create() で Permission を作り setPermission で表示する
+    // 2. ユーザーの回答（resolve）・キャンセル（reject）・中断シグナル（abort）のいずれかで finish が 1 回だけ実行される
+    // 3. finish は表示中の要求が自分なら消し、有効な回答なら値で resolve、それ以外はエラーで reject する
+    // <T,> の末尾カンマは .tsx で JSX タグと誤認されないための書き方。
     const ask = <T,>(
       create: (
         id: number,
@@ -157,6 +192,8 @@ export function useExtensionAcquisition(context?: ExtensionCatalogContext) {
         captured.cwd,
       );
       check();
+      // 【補足】マーケットプレイスが指定されプラグイン名が無い場合は、ユーザーに選ばせる。
+      // 選択後、同名プラグインがちょうど 1 つであることを確認する（曖昧な選択を防ぐ）。
       if (metadata.marketplaceConfig && !metadata.pluginName) {
         const marketplace = metadata.marketplaceConfig;
         if (!marketplace.plugins.length)
@@ -181,6 +218,9 @@ export function useExtensionAcquisition(context?: ExtensionCatalogContext) {
       }
       let name: string;
       const warnings: string[] = [];
+      // 【補足】installExtension には同意確認コールバック（requestConsentOrFail で包み、拒否なら例外）と
+      // 設定値入力コールバックを渡す。インストール先は user スコープかワークスペース（cwd）スコープ。
+      // 中断シグナルも渡すので、ダイアログを閉じるとダウンロード等も中断される。
       try {
         const extension = await captured.manager.installExtension(
           metadata,
@@ -215,11 +255,13 @@ export function useExtensionAcquisition(context?: ExtensionCatalogContext) {
         );
         name = extension.name;
       } catch (error) {
+        // 【補足】インストール自体は確定したが警告付き、という特別なエラーは成功扱いにして警告を集める。
         if (!isExtensionCommittedWithWarningsError(error)) throw error;
         name = error.identity.name;
         warnings.push(getErrorMessage(error));
       }
       check();
+      // 【補足】後処理（スコープ記録・再読み込み）の失敗はインストール失敗にせず、警告として結果に含める。
       if (rememberScope) {
         try {
           captured.manager.setExtensionScope(name, scope);
@@ -233,6 +275,7 @@ export function useExtensionAcquisition(context?: ExtensionCatalogContext) {
         warnings.push(getErrorMessage(error));
       }
       check();
+      // 【補足】警告文には URL の認証情報（user:pass@ など）が含まれうるので redactUrlCredentials で伏せる。
       return {
         type: warnings.length ? 'warning' : 'success',
         text: warnings.length
@@ -240,6 +283,7 @@ export function useExtensionAcquisition(context?: ExtensionCatalogContext) {
           : t('Installed extension "{{name}}".', { name }),
       };
     } finally {
+      // 【補足】自分がまだ現在の操作なら後片付けする。abort() で未回答の ask を確実に reject させる。
       if (operation.current === owner) {
         operation.current = null;
         controller.abort();
@@ -253,6 +297,9 @@ export function useExtensionAcquisition(context?: ExtensionCatalogContext) {
   return { install, permission, pending };
 }
 
+// 【補足】入力要求の説明文を、指定行数の高さのスクロール領域に表示する。PageUp/PageDown でスクロール。
+// markdown=true なら Markdown として描画する。sanitizeTerminalText で制御文字を除去し、
+// 拡張機能由来の文字列が端末エスケープシーケンスを注入するのを防ぐ。
 function PermissionText({
   text,
   width,
@@ -287,6 +334,12 @@ function PermissionText({
   );
 }
 
+// 【補足】拡張機能の設定値を 1 行入力させる UI。
+// - 行編集状態は ref に保持し、repaint で強制再描画する（キー入力ごとの state 更新の非同期性を避けるため【推測】）
+// - sensitive な設定は伏せ字（*）表示し、貼り付け・入力は印字可能な ASCII（' '〜'~'）だけに制限する
+// - settled ref で resolve/cancel の二重呼び出しを防ぐ
+// - Enter は画面サイズが十分（高さ 10 以上・幅 8 以上）で空でないときだけ確定する
+//   （内容が見えない状態で確定させないため【推測】）
 export function ExtensionSettingInput({
   permission,
   width,
@@ -340,6 +393,8 @@ export function ExtensionSettingInput({
     event.preventDefault();
     insert(decodePasteBytes(event.bytes));
   });
+  // 【補足】id の 'screen-reader-protected-input' は screen-reader-presentation.ts で機密入力として扱われ、
+  // 読み上げ時は内容の代わりに「Protected input」と伝える目印になる。
   const visible = permission.setting.sensitive
     ? {
         text: '*'.repeat([...state.current.text].length),
@@ -385,6 +440,9 @@ export function ExtensionSettingInput({
   );
 }
 
+// 【補足】マーケットプレイス内のプラグインを一覧から選ばせる UI。
+// regionListWindow で画面高さから表示可能な行数を計算し、0 行なら選択を受け付けない。
+// 数字キー 1〜9 で直接選択もできる。
 export function ExtensionPluginChoice({
   permission,
   width,
@@ -471,6 +529,9 @@ export function ExtensionPluginChoice({
   );
 }
 
+// 【補足】permission.kind に応じて入力 UI を切り替える振り分けコンポーネント。
+// consent の場合は「はい/いいえ」の確認 UI を出し、「はい」は画面が十分大きい（高さ 12 以上・幅 8 以上）
+// ときだけ受け付ける。説明文が読めない状態での同意を防ぐため【推測】。
 export function OpenTuiExtensionPermission({
   permission,
   width,

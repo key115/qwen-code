@@ -312,7 +312,7 @@ export class SleepInhibitor {
    * 消えてコマンドを解決できず、Linux で systemd-inhibit が D-Bus 経由でユーザーの systemd に
    * 接続するのに必要な DBUS_SESSION_BUS_ADDRESS / XDG_RUNTIME_DIR も失われる。
    * Windows では PowerShell に SYSTEMROOT / WINDIR が必要。
-   * 【補足】許可リスト方式にしているのは、API キー等の秘密情報を含む環境変数を子プロセスへ渡さないため。
+   * 【補足】【推測】許可リスト方式にしているのは、API キー等の秘密情報を含む環境変数を子プロセスへ渡さないため。
    */
   private getSpawnEnv(): NodeJS.ProcessEnv {
     const allowList = [
@@ -430,7 +430,8 @@ export class SleepInhibitor {
 
 // 【補足】Windows 用の PowerShell スクリプト。kernel32.dll の SetThreadExecutionState を
 // ES_CONTINUOUS | ES_SYSTEM_REQUIRED（0x80000001）で呼んでスリープを防ぎ、無限ループで常駐する。
-// プロセスが終了すると抑止は OS 側で解除される（finally は正常終了時の後始末）。
+// プロセスが終了すると抑止は OS 側で解除される（finally では ES_CONTINUOUS（0x80000000）のみを
+// 設定し直して抑止を解除する）。
 // const はホイスティングされないが、getCommand() は実行時に参照するのでクラスより後の定義で問題ない。
 const WINDOWS_INHIBIT_SCRIPT = `
 Add-Type -Namespace QwenCode -Name SleepUtil -MemberDefinition '[DllImport("kernel32.dll")] public static extern uint SetThreadExecutionState(uint esFlags);';

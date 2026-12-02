@@ -5,11 +5,6 @@
  */
 
 /**
- *
- * 日本語
- * 動的ワークフローの規模の目安と、実行中に大規模と判定する条件を定義します。
- * モデルとユーザーの両方で使うため、すべての数値をそろえます。モデルには Workflow ツールの説明として目安を一段落で渡し、ユーザーがセッション中に変更すると通知も渡します。これにより、ユーザーから指摘される前に、並列処理を書く段階で規模を調整できます。ユーザーには、予定したエージェント数や出力トークン数の推定値が目安を超えた場合、一回の実行につき一度だけ「Large workflow」の警告を表示します。
- * この目安自体に実行を止める効果はありません。エージェント数、実時間、トークン予算の強制的な上限はランタイムが管理し、ユーザーが網羅的な調査を求めた場合は続けられます。
  * @fileoverview How big a dynamic workflow should be, and when a running one is
  * big enough to flag.
  *
@@ -24,6 +19,11 @@
  * The guideline is advisory by design. Nothing here stops a run: the hard caps
  * (agent count, wall clock, token budget) live with the runtime, and a user
  * who asked for an exhaustive sweep should get one.
+ *
+ * 日本語
+ * 動的ワークフローの規模の目安と、実行中に大規模と判定する条件を定義します。
+ * モデルとユーザーの両方で使うため、すべての数値をそろえます。モデルには Workflow ツールの説明として目安を一段落で渡し、ユーザーがセッション中に変更すると通知も渡します。これにより、ユーザーから指摘される前に、並列処理を書く段階で規模を調整できます。ユーザーには、予定したエージェント数や出力トークン数の推定値が目安を超えた場合、一回の実行につき一度だけ「Large workflow」の警告を表示します。
+ * この目安は設計上、助言にとどまり、実行を止める効果はありません。エージェント数、実時間、トークン予算の強制的な上限はランタイムが管理し、ユーザーが網羅的な調査を求めた場合は続けられます。
  */
 
 import { parsePositiveIntegerEnv } from '../../utils/env.js';
@@ -225,8 +225,9 @@ export interface WorkflowSizeWarning {
   readonly at: number;
 }
 
-// 【補足】ある時点での実行状況の標本。workflow-runner.ts がエージェントの起動・終了のたびに作り、
-// evaluateWorkflowSize() に渡す。
+// 【補足】ある時点での実行状況の標本。workflow-runner.ts の maybeWarnSize() が、エージェントの
+// 起動要求がキューに入ったとき（dispatchQueued）とトークン消費が更新されたとき（budgetUpdated）に
+// レジストリの dispatches から集計して作り、evaluateWorkflowSize() に渡す（cached＝ジャーナル再生分は数えない）。
 export interface WorkflowSizeSample {
   /** Dispatches issued so far, excluding journal replays. （これまでに発行した実行要求の件数です。ジャーナルの再生は含みません。） */
   readonly scheduledAgents: number;

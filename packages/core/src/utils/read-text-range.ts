@@ -666,6 +666,8 @@ async function snapToLineStart(
   throw new CursorNotAtLineBoundaryError(startOffset, maxSnapBytes);
 }
 
+// 【補足】出力上限の正規化: Infinity はそのまま、NaN などの非有限値は既定値（DEFAULT_RANGE_READ_BYTES）、
+// それ以外は 0 以上の整数に丸める。
 function normalizeMaxBytes(maxOutputBytes: number): number {
   if (maxOutputBytes === Number.POSITIVE_INFINITY) {
     return Number.POSITIVE_INFINITY;
@@ -676,6 +678,8 @@ function normalizeMaxBytes(maxOutputBytes: number): number {
   return Math.max(0, Math.floor(maxOutputBytes));
 }
 
+// 【補足】デコード済みの全文から offset〜offset+limit 行を切り出し、maxOutputBytes で切り詰める（高速経路用）。
+// 戻り値型 `Pick<T, 'a' | 'b'>` は T から指定したプロパティだけを抜き出した型（呼び出し側で残りを補う）。
 function sliceDecodedContent(
   content: string,
   offset: number | undefined,
@@ -706,6 +710,10 @@ function sliceDecodedContent(
   };
 }
 
+// 【補足】大きいファイル（またはハンドル指定）用のストリーム行範囲読み取り。UTF-8 互換のみ対応。
+// 先頭から最大 maxScanBytes まで 512KiB 単位のチャンクで読み、改行を数えながら [offset, offset+limit) 行の
+// 部分だけを output に追加する。終了行に達するか出力上限に達したら早期終了（stoppedEarly）し、
+// その場合は総行数が不正確（originalLineCountExact=false）になる代わりに、続きのバイト位置（nextByteOffset）を返す。
 async function readLargeUtf8Range(
   source: string | FileHandle,
   request: { offset?: number; limit?: number; signal?: AbortSignal },
@@ -716,6 +724,8 @@ async function readLargeUtf8Range(
   const encoding = await detectFileEncoding(source);
   // Detection is one bounded 8 KiB read, but check here anyway so an abort
   // that lands during it is still observed before the streaming loop starts.
+  // 判定は上限 8KiB の読み取り 1 回だが、それでもここで確認し、その間に起きた中断を
+  // ストリーミングループ開始前に検知できるようにする。
   request.signal?.throwIfAborted();
   if (!isUtf8CompatibleEncoding(encoding)) {
     throw new LargeNonUtf8TextError(encoding);
@@ -740,12 +750,18 @@ async function readLargeUtf8Range(
   // string index back into its raw chunk is wrong because streaming decode can
   // hold an incomplete trailing sequence. Re-encoding each decoded fragment is
   // exact here because this path has already refused non-UTF-8.
+  // デコーダが通過したファイルのバイト数。`scannedBytes` はチャンク単位なので行境界を特定できず、一方で
+  // デコード済み文字列の添字を生のチャンクに対応付けるのは、ストリーミングデコードが末尾の不完全なバイト列を
+  // 保持し得るため誤りになる。この経路は既に非 UTF-8 を拒否しているので、デコード済みの断片を
+  // 再エンコードしてバイト数を数えるのは正確である。
   let consumedBytes = 0;
   const decoder = new TextDecoder('utf-8', {
     fatal: true,
     ignoreBOM: true,
   });
 
+  // 【補足】入力元に応じてチャンク列を用意する: パスなら fs.createReadStream（end で読み取り範囲を制限）、
+  // ハンドルなら chunksFromHandle（位置指定読み取り）。どちらも AsyncIterable<Buffer> として同じように回せる。
   let pathStream: ReturnType<typeof createReadStream> | undefined;
   let chunks: AsyncIterable<Buffer>;
   const sourceEnd = Math.min(
@@ -768,6 +784,7 @@ async function readLargeUtf8Range(
     chunks = chunksFromHandle(source, 0, sourceEnd, request.signal);
   }
 
+  // 【補足】選択範囲内のテキスト断片を出力上限内で追加する。上限に達したら truncatedByBytes を立てる。
   function appendSelected(fragment: string): void {
     if (fragment.length === 0 || truncatedByBytes) {
       return;
@@ -802,6 +819,8 @@ async function readLargeUtf8Range(
     }
   }
 
+  // 【補足】メインループ。チャンクごとに: デコード → 先頭なら BOM 除去 → チャンク境界をまたぐ CRLF の検出 →
+  // チャンク内の各 '\n' で行を確定させ、選択範囲内の行なら出力に追加 → 終了条件を満たしたら break。
   try {
     for await (const rawChunk of chunks) {
       request.signal?.throwIfAborted();
@@ -862,11 +881,13 @@ async function readLargeUtf8Range(
       }
     }
   } finally {
+    // 【補足】早期 break した場合もストリームを確実に破棄し、ファイル記述子をリークさせない。
     if (pathStream !== undefined && !pathStream.destroyed) {
       pathStream.destroy();
     }
   }
 
+  // 【補足】目的の行に到達する前にスキャン上限を使い切った（ファイルはまだ続く）場合はエラーにする。
   const budgetExhausted =
     !stoppedEarly &&
     sourceSize !== undefined &&
@@ -901,6 +922,14 @@ async function readLargeUtf8Range(
  *
  * Reads use explicit positions, so the caller's file position is untouched and
  * two readers can share one handle.
+ *
+ * 日本語
+ * 借用したディスクリプタから `[from, toExclusive)` の範囲を順にチャンクとして取り出す。
+ *
+ * 読み取りは明示的な位置指定で行うので、呼び出し元のファイル位置は変わらず、2 つのリーダーが 1 つの
+ * ハンドルを共有できる。
+ * 【補足】`async function*` は非同期ジェネレータ（AsyncGenerator）。`yield` で値を 1 つずつ返し、
+ * 呼び出し側は `for await` で受け取る（Java の Iterator を非同期化したもの）。
  */
 async function* chunksFromHandle(
   fileHandle: FileHandle,
@@ -926,10 +955,13 @@ async function* chunksFromHandle(
     // `buffer` is reused across iterations, so each yielded view is valid
     // only until the next read; consumers must decode or copy it before
     // advancing the generator.
+    // `buffer` は反復間で再利用されるので、yield した各ビューは次の読み取りまでしか有効でない。
+    // 利用側はジェネレータを進める前にデコードするかコピーしなければならない。
     yield buffer.subarray(0, bytesRead);
   }
 }
 
+// 【補足】文字列を UTF-8 で maxBytes バイト以内に切り詰める。マルチバイト文字の途中で切らないよう調整する。
 function truncateUtf8(
   content: string,
   maxBytes: number,
@@ -947,6 +979,8 @@ function truncateUtf8(
   // `end` is the first excluded byte. If it lands inside a multi-byte UTF-8
   // sequence, the byte at `end` is a continuation byte, so back up until the
   // prefix ends before the incomplete character.
+  // `end` は除外される最初のバイト。それがマルチバイト UTF-8 列の内部に当たると、`end` のバイトは継続バイト
+  // （上位 2 ビットが 10 = `& 0xc0 === 0x80`）なので、接頭辞が不完全な文字の手前で終わるまで後退する。
   while (end > 0 && (buffer[end] & 0xc0) === 0x80) {
     end--;
   }
@@ -956,6 +990,7 @@ function truncateUtf8(
   };
 }
 
+// 【補足】テキスト中に '\r\n' が 1 つでもあれば CRLF、無ければ LF と判定する（高速経路用の簡易判定）。
 export function detectLineEndingFromContent(content: string): 'crlf' | 'lf' {
   return content.includes('\r\n') ? 'crlf' : 'lf';
 }

@@ -390,7 +390,7 @@ function parseUsageScenarios(value: unknown, description: string): string[] {
 //   - YAML 構文エラーやマップでない場合も 'frontmatter-malformed'
 //   - name / description 必須、type / category は既知の語彙、keywords は 2〜6 件で全件有効、
 //     usage_scenarios は 1〜3 件で全件有効
-// 呼び出し元: ./dream-operations.ts 等（エージェントが書いたメモリの品質チェック）。
+// 呼び出し元: ./metadata-migration.ts、./dream.ts、./dream-operations.ts、./import-model.ts。
 export function validateStructuredAutoMemoryDocument(
   content: string,
 ): StructuredAutoMemoryValidation {
@@ -719,7 +719,8 @@ async function scanAutoMemoryDocumentsFromRootWithStatus(
 }
 
 // 【補足】プロジェクトのトピックファイルが読めず走査が不完全なときのエラー型。
-// remember.ts 等は instanceof でこれを判別し、「保存は成功したが索引が不完全」として警告に格下げする。
+// remember.ts / extract.ts は instanceof でこれを判別し、致命的エラーとは区別して扱う
+// （remember.ts では「保存は成功したが索引が不完全」として警告に格下げする）。
 export class UnreadableProjectMemoryTopicError extends Error {}
 
 // 【補足】WithStatus 版の結果を「例外」に変換する厳格版。ルート読み取り失敗・サブディレクトリ読み取り失敗は
@@ -869,7 +870,8 @@ async function scanProjectAutoMemoryWithStatus(
 //   - user   : 常に走査
 //   - team   : チームメモリ無効なら 'disabled'、信頼されていないプロジェクトなら 'untrusted'
 // 走査は Promise.all で並行実行し、失敗は例外ではなく incompleteScopes として報告する（寛容版）。
-// 呼び出し元: ./recall.ts、./search-memory.ts など。
+// 呼び出し元: ./recall.ts、./search-memory.ts、./metadata-migration.ts、
+// packages/cli/src/memory-import/service.ts など。
 export async function scanAutoMemorySnapshot(
   projectRoot: string,
   options: {
@@ -958,7 +960,7 @@ export async function scanAutoMemorySnapshot(
 }
 
 // 【補足】設定上のプロジェクトメモリルート 1 つだけを走査する（上限 200 件・厳格版）。
-// status.ts / remember.ts / relevanceSelector の呼び出し元などで使われる。
+// status.ts / remember.ts / extractionAgentPlanner.ts / dreamAgentPlanner.ts などで使われる。
 export async function scanAutoMemoryTopicDocuments(
   projectRoot: string,
   owner?: ProjectMemoryOwner,
@@ -972,7 +974,8 @@ export async function scanAutoMemoryTopicDocuments(
   );
 }
 
-// 【補足】プロジェクトスコープの全ルートを上限なしで走査する（forget の候補列挙や旧来の想起経路で使用）。
+// 【補足】プロジェクトスコープの全ルートを上限なしで走査する（forget.ts の候補列挙と、recall.ts の
+// legacy 想起モードで使用）。
 // bestEffort=true なら読めないルートを無視して残りを返し、false なら 1 つでも失敗すれば例外。
 export async function scanAllAutoMemoryTopicDocuments(
   projectRoot: string,

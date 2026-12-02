@@ -9,7 +9,8 @@ import type { ReasoningEffort } from './reasoning-effort.js';
 // 【補足】このファイルの役割: Claude（Anthropic）モデルの ID 文字列からファミリーとバージョンを解析し、
 // そのモデルが受け付ける推論努力度（reasoning effort）の段階を判定する。
 // 呼び出し元: packages/core/src/core/anthropicContentGenerator/anthropicContentGenerator.ts
-// （effort の段階制限、adaptive thinking 対応判定などのリクエスト組み立て時）。
+// （effort の段階制限、adaptive thinking 対応判定などのリクエスト組み立て時）と、
+// packages/core/src/core/reasoning-overrides.ts（モデルごとの推論能力の解決時）。
 // 未対応のパラメータを送ると API がエラー（HTTP 400）を返すため、モデルごとの能力判定が必要になる。
 
 // Single source of truth for the Claude family list. Both the `ClaudeModelFamily`

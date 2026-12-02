@@ -28,6 +28,25 @@ import {
   type AutoMemoryTreeLeaf,
 } from './tree.js';
 
+// 【補足】このファイルの役割: モデルが呼ぶ search_memory ツール（自動メモリ検索）の中核ロジック。
+// 3 つのモードを持つ:
+//   - fetch  : ref（`<scope>:<相対パス>` 形式のメモリ識別子）を指定して本文を読む（カーソルで続きを読める）
+//   - search : キーワードでメモリを採点・選択し、ヒット箇所周辺の本文ウィンドウを返す
+//   - explore: カテゴリ別の木構造（./tree.ts の buildAutoMemoryTree）を辿って一覧する
+// 呼び出し元: packages/core/src/tools/search-memory.ts の SearchMemoryTool（executeSearchMemory と
+// isRangeCovered を使う）。走査は ./structured-scan.ts の scanAutoMemorySnapshot。
+// 本文の読み取りには「1 回の呼び出し」「1 ターン内の ref ごと」の文字数予算があり、既に会話履歴に入っている
+// 本文は再送しない（bodyPresentVersions / bodyCoverage）ことでコンテキストウィンドウの浪費を防ぐ。
+
+// 【補足】各種上限値（文字数はすべて JS 文字列の length 単位）:
+//   - SEARCH_BODY_*      : search 結果 1 件あたりの本文ウィンドウ長と、ヒット位置の手前に含める文脈長
+//   - SEARCH_DIVERSITY_* : 選択済みの結果がまだカバーしていないキーワードにヒットした候補へのボーナス（多様性確保）
+//   - FETCH_BODY_WINDOW_CHARS : fetch 1 回で 1 ref から返す最大文字数
+//   - FETCH_TOTAL_BODY_CHARS  : 1 ref について読める本文の先頭からの上限（これより後ろは読めない）兼、
+//                               fetch 1 回の全 ref 合計の予算
+//   - SEARCH_TOTAL_BODY_CHARS : search 1 回で返す本文の合計予算
+// CURSOR_HMAC_KEY はプロセス起動ごとにランダム生成される鍵で、カーソルの改ざん検出に使う
+// （再起動すると以前のカーソルは無効になる）。SEARCH_MATCH_WEIGHT は一致箇所ごとの得点。
 const SEARCH_BODY_WINDOW_CHARS = 1_200;
 const SEARCH_BODY_CONTEXT_BEFORE_CHARS = 300;
 const SEARCH_DIVERSITY_BONUS_PER_KEYWORD = 2;
@@ -58,6 +77,11 @@ const CATEGORY_KEYS = new Set<string>([
 ]);
 const SCOPE_KEYS = new Set<string>(AUTO_MEMORY_SCOPES);
 
+// 【補足】ページング用カーソルの中身。memory はある ref の本文の読み取り位置（offset）、
+// branch は explore で 1 カテゴリの葉一覧を何件目まで返したか。mtimeMs を含めることで、
+// カーソル発行後にファイルが変更されたら検出できる（parseMemoryCursor 参照）。
+// `|` はユニオン型、`&` は交差型（両方のプロパティを持つ型）。kind プロパティで種類を判別する
+// 「判別可能なユニオン（discriminated union）」で、Java の sealed interface + instanceof に近い。
 type MemoryCursor = {
   kind: 'memory';
   ref: string;
@@ -78,6 +102,7 @@ type SignedSearchMemoryCursor = SearchMemoryCursor & {
   mac: string;
 };
 
+// 【補足】ツール引数の型。mode の値で他のプロパティの形が決まる（判別可能なユニオン）。
 export type SearchMemoryToolParams =
   | { mode: 'fetch'; refs: string[]; cursor?: string }
   | {
@@ -97,6 +122,9 @@ export type SearchMemoryToolParams =
       limitPerBranch?: number;
     };
 
+// 【補足】本文 1 件分の返却値。version は読み取り時の mtime。alreadyAvailable は「この版の該当範囲は
+// 既に会話履歴にあるので本文を省略した」ことを示す。range は返した本文の [start, end) と全長、
+// continuation は続きを読むためにそのまま使える fetch 引数。readLimit* は ref ごとの読み取り予算切れの通知。
 interface MemoryBodyResult {
   ref: string;
   version: number;
@@ -161,6 +189,13 @@ export type SearchMemoryToolResult =
       }>;
     };
 
+// 【補足】executeSearchMemory の実行オプション。
+//   - bodyPresentVersions: ref → 会話履歴に「全文」が入っている版（mtime）。該当すれば本文を再送しない
+//   - bodyCoverage       : ref → 履歴に入っている本文範囲。部分的に読んだ範囲の再送を避ける
+//   - exhaustedBodyRefs  : このターンで読み取り予算を使い切った ref
+//   これら 3 つは関数内で直接更新される（呼び出し元の SearchMemoryTool は複製を渡し、後で差分を反映する）。
+//   - snapshot  : 走査済みスナップショット（指定時はディスク走査を省略）
+//   - onComplete: 計測用コールバック（SearchMemoryTool はテレメトリ MemorySearchEvent の記録に使う）
 export interface ExecuteSearchMemoryOptions {
   projectRoot: string;
   projectMemoryOwner?: ProjectMemoryOwner;
@@ -179,16 +214,22 @@ export interface ExecuteSearchMemoryOptions {
   }) => void;
 }
 
+// 【補足】ある ref の、ある版（version = mtime）について会話履歴に入っている本文範囲の集合。
 export interface MemoryBodyCoverage {
   version: number;
   total: number;
   ranges: Array<{ start: number; end: number }>;
 }
 
+// 【補足】検索用の正規化: キーワード用 sanitize（NFKC・制御文字除去・空白畳み込み）＋ 英語ロケールで小文字化。
 function normalizeSearchText(value: string): string {
   return normalizeAutoMemoryKeyword(value).toLocaleLowerCase('en-US');
 }
 
+// 【補足】正規化後の文字列での位置（offset）を、正規化前の元文字列の位置に変換する。
+// 正規化で文字数が変わる（空白の畳み込み、NFKC など）ため単純対応しない。
+// 「元文字列の先頭 i 文字を正規化した長さ」が i について単調増加することを利用し、二分探索で
+// 正規化後の長さが normalizedOffset 以上になる最小の i を求める。
 function normalizedOffsetToSourceOffset(
   source: string,
   normalizedOffset: number,
@@ -213,16 +254,25 @@ function normalizedOffsetToSourceOffset(
   // `target + 1`. A single source character can only add normalized
   // characters at its own position, so one step back always lands on the
   // character that produced the target normalized offset.
+  //
+  // 日本語
+  // 正規化が目標値を飛ばす場合（例: 単語境界で、trim によって |norm(prefix)| が `target - 1` から
+  // いきなり `target + 1` に跳ぶ場合）、下限は目標の文字を元文字列で 1 つ行き過ぎる。元文字列の 1 文字は
+  // 自分の位置にしか正規化後の文字を追加できないので、1 つ戻せば必ず目標の正規化後オフセットを
+  // 生んだ文字に着地する。
   if (normalizeSearchText(source.slice(0, low)).length > normalizedOffset) {
     low = Math.max(0, low - 1);
   }
   return low;
 }
 
+// 【補足】文書の ref（`<scope>:<URL エンコードした相対パス>`）。./tree.ts の toAutoMemoryRef に委譲。
 function memoryRef(doc: ScannedAutoMemoryDocument): string {
   return toAutoMemoryRef(doc);
 }
 
+// 【補足】カーソルを「JSON + HMAC 署名」にして base64url 文字列化する。モデルはこの文字列を
+// 次の呼び出しにそのまま渡すだけで、中身を書き換えると decodeCursor で拒否される。
 function encodeCursor(cursor: SearchMemoryCursor): string {
   return Buffer.from(
     JSON.stringify({
@@ -233,6 +283,11 @@ function encodeCursor(cursor: SearchMemoryCursor): string {
   ).toString('base64url');
 }
 
+// 【補足】カーソル文字列を検証付きで復元する。
+//   1. base64url → JSON を解析し、mac を分離（`mac: _mac` は分割代入で取り除くための別名。`_` は未使用の慣例）
+//   2. 署名が一致しなければ拒否（改ざん・別プロセスで発行されたカーソル）
+//   3. kind ごとに各フィールドの型・値域を検査
+// どの失敗も同じ 'Invalid cursor.' エラーにまとめる（失敗理由を外部に漏らさない）。
 function decodeCursor(cursor: string): SearchMemoryCursor {
   try {
     const signed = JSON.parse(
@@ -263,10 +318,14 @@ function decodeCursor(cursor: string): SearchMemoryCursor {
     }
   } catch {
     // Fall through to the shared validation error below.
+    // （下の共通の検証エラーへそのまま進む。）
   }
   throw new Error('Invalid cursor.');
 }
 
+// 【補足】HMAC-SHA256 で署名する。hasValidCursorMac は timingSafeEqual（比較時間が一致位置に依存しない
+// 定数時間比較）で照合し、タイミング攻撃による署名の推測を防ぐ。長さが違う場合は先に false を返す
+// （timingSafeEqual は長さが異なると例外を投げるため）。
 function signCursor(cursor: SearchMemoryCursor): string {
   return createHmac('sha256', CURSOR_HMAC_KEY)
     .update(JSON.stringify(cursor))
@@ -279,6 +338,8 @@ function hasValidCursorMac(cursor: SearchMemoryCursor, mac: string): boolean {
   return expected.length === actual.length && timingSafeEqual(expected, actual);
 }
 
+// 【補足】fetch 用カーソルを解釈する。別の ref 用のカーソルや、発行後にファイルが変更された
+// （mtime が違う）カーソルはエラーにする。カーソル無しなら先頭（offset 0）から。
 function parseMemoryCursor(
   cursor: string | undefined,
   ref: string,
@@ -295,6 +356,8 @@ function parseMemoryCursor(
   return { offset: parsed.offset };
 }
 
+// 【補足】explore 用カーソルを解釈する。カテゴリと検索スコープの組（'\0' 区切りで比較）が
+// 発行時と一致しなければエラー。戻り値は葉一覧の開始位置。
 function parseBranchCursor(
   cursor: string | undefined,
   category: AutoMemoryTreeCategoryKey,
@@ -332,6 +395,13 @@ function makeBranchCursor(
     : encodeCursor({ kind: 'branch', category, scopes: [...scopes], offset });
 }
 
+// 【補足】本文から返す範囲（ウィンドウ）を切り出す。
+//   - 読める範囲は先頭 maxTotalChars 文字まで（readableTotal）。それより後ろは返さない
+//   - 開始位置はカーソルがあればその offset、無ければ preferredOffset（search ではヒット位置）
+//   - 終了位置は開始 + maxChars（readableTotal で頭打ち）
+//   - 続きがあれば nextCursor と、そのまま再呼び出しに使える continuation を付ける
+//   - truncated は「本文全体（total）の末尾まで返していない」ことを示す
+// 戻り値の型 Omit<T, K> は T から K のプロパティを除いた型（ref 等は呼び出し側で付ける）。
 function bodyWindow(
   body: string,
   ref: string,
@@ -372,6 +442,8 @@ function bodyWindow(
   };
 }
 
+// 【補足】`asserts scope is X` はアサーション関数の型注釈。正常に戻れば、以降 TypeScript は
+// その変数を X 型として扱う（不正なら throw）。Java にはない、検査と型の絞り込みを兼ねる仕組み。
 function validateScope(scope: string): asserts scope is AutoMemoryScope {
   if (!SCOPE_KEYS.has(scope)) {
     throw new Error(`Invalid memory scope: ${scope}`);
@@ -386,6 +458,9 @@ function validateCategory(
   }
 }
 
+// 【補足】検索キーワードとして有効かを判定し、正規化後の文字列を返す（無効なら null）。
+// 短すぎる語は大量にヒットしてノイズになるため、「CJK（漢字・ひらがな・カタカナ・ハングル）が 2 文字以上」
+// または「文字・数字が 3 文字以上」を要求する（日本語の 2 文字語は許し、英語の 2 文字語は弾く）。
 function normalizeValidSearchKeyword(keyword: string): string | null {
   const normalized = normalizeSearchText(keyword);
   const cjkCount = [...normalized].filter((char) =>
@@ -400,6 +475,8 @@ function normalizeValidSearchKeyword(keyword: string): string | null {
   return normalized;
 }
 
+// 【補足】キーワード群を正規化・重複排除し、最大 5 件に絞る。無効・超過分は warnings でモデルに伝える。
+// 有効なキーワードが 1 つも無ければエラー。
 function normalizeSearchKeywords(keywords: readonly string[]): {
   keywords: string[];
   warnings: string[];
@@ -434,6 +511,10 @@ function normalizeSearchKeywords(keywords: readonly string[]): {
   };
 }
 
+// 【補足】検索対象のメモリ文書スナップショットを得る。
+//   - options.snapshot があれば再走査せず、要求スコープで絞り込んだ部分を返す（sourceStatus も絞り込む）
+//   - 無ければ scanAutoMemorySnapshot で走査する。スコープ未指定時は、チームメモリ有効かつ
+//     信頼済みプロジェクトなら全スコープ（project / user / team）、それ以外は既定（project と user）
 async function getSnapshot(
   options: ExecuteSearchMemoryOptions,
   scopes?: readonly AutoMemoryScope[],
@@ -475,15 +556,22 @@ async function getSnapshot(
     // tree or search result must resolve here. The file cap slices results
     // after the full read, so dropping it adds no I/O — it only stops
     // excluding the oldest memories from fetch/search/explore.
+    // （想起（recall）はコーパス全体を件数上限なしで走査するので、モデルが木構造や検索結果で見られる
+    // ref はすべてここで解決できなければならない。件数上限は全件を読んだ後で結果を切り詰めるだけなので、
+    // 外しても I/O は増えない。fetch/search/explore から最も古いメモリが除外されなくなるだけである。）
     uncapped: true,
   });
 }
 
+// 【補足】スコープの並び順（project → user → team）。同点の検索結果の並べ替えに使う。
 function scopeIndex(scope: AutoMemoryScope): number {
   const index = SCOPE_ORDER.indexOf(scope);
   return index === -1 ? SCOPE_ORDER.length : index;
 }
 
+// 【補足】文字列 a が文字列 b の中に「単語として」現れるか（前後が文字・数字でない）を判定する。
+// a は正規表現の特殊文字をエスケープしてから埋め込む。`u` フラグで \p{L}（文字）/\p{N}（数字）の
+// Unicode プロパティを使えるようにしている。scoreSearchDoc では保存済みキーワードが検索語に含まれるかに使う。
 function exactOrContains(a: string, b: string): boolean {
   const escaped = a.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   return new RegExp(
@@ -492,6 +580,8 @@ function exactOrContains(a: string, b: string): boolean {
   ).test(b);
 }
 
+// 【補足】文書 1 件の採点結果。total が主スコア、coverage* は検索キーワードのうち何件・何割にヒットしたか、
+// titleExact〜body は一致箇所の種類ごとのヒット数（同点時の比較に使う）。
 interface SearchScore {
   total: number;
   coverageCount: number;
@@ -511,6 +601,8 @@ function metadataMatchCount(score: SearchScore): number {
   return score.matches.filter((match) => match.source !== 'body').length;
 }
 
+// 【補足】本文以外（メタデータ）で十分にヒットしたか。タイトル/キーワードの完全一致が 1 つでもあれば合格、
+// そうでなければメタデータでのヒットが min(2, キーワード数) 件以上必要。
 function isQualifiedMetadataMatch(
   score: SearchScore,
   keywordCount: number,
@@ -519,6 +611,11 @@ function isQualifiedMetadataMatch(
   return metadataMatchCount(score) >= Math.min(2, keywordCount);
 }
 
+// 【補足】文書 1 件を検索キーワード群で採点する。ヒットが無ければ null。
+// キーワードごとに、タイトル完全一致 > キーワード完全一致 > タイトル部分一致 > キーワード部分一致 >
+// 説明/利用シナリオ部分一致 > 本文部分一致 のうち「最も重い 1 つ」だけを得点に加える（二重加点しない）。
+// さらに、空白を含む語（フレーズ）と識別子らしい語（isExactIdentifier）には +2 する。
+// 本文は先頭 FETCH_TOTAL_BODY_CHARS 文字だけを見る（fetch で読めない部分にヒットしても意味がないため）。
 function scoreSearchDoc(
   doc: ScannedAutoMemoryDocument,
   keywords: readonly string[],
@@ -598,10 +695,14 @@ function scoreSearchDoc(
   return score;
 }
 
+// 【補足】識別子らしい語か（記号 . _ : / # ( ) [ ] { } - または数字を含み、空白を含まない）。
+// 例: `foo.bar`、`issue-123`。こうした語の一致は偶然ではない可能性が高いので加点する。
 function isExactIdentifier(keyword: string): boolean {
   return /[._:/#()[\]{}-]|\d/.test(keyword) && !keyword.includes(' ');
 }
 
+// 【補足】希少性ボーナス（IDF に近い考え方）。各キーワードがヒットした文書数を数え、2 文書以下にしか
+// ヒットしない「珍しい」キーワードの数をボーナスとして total に加える（最大 +2）。破壊的に score を更新する。
 function applyRarityBonus(
   candidates: Array<{ doc: ScannedAutoMemoryDocument; score: SearchScore }>,
 ): void {
@@ -619,6 +720,8 @@ function applyRarityBonus(
   }
 }
 
+// 【補足】検索結果の並べ替え用比較関数。total → カバー率 → カバー数 → 一致種別ごとのヒット数 →
+// スコープ順 → 相対パス の順で比較する（`||` で前の比較が 0 のときだけ次を使う）。
 function compareSearchResult(
   a: { doc: ScannedAutoMemoryDocument; score: SearchScore },
   b: { doc: ScannedAutoMemoryDocument; score: SearchScore },
@@ -638,6 +741,9 @@ function compareSearchResult(
   );
 }
 
+// 【補足】貪欲法（greedy）で上位 limit 件を選ぶ。毎回「total + まだ選ばれた文書がカバーしていない
+// キーワード数に応じた多様性ボーナス」が最大の候補を取り出す。同じキーワードばかりにヒットする文書が
+// 上位を占めるのを防ぎ、検索語全体をなるべく網羅する結果にする。
 function selectSearchResults(
   candidates: Array<{ doc: ScannedAutoMemoryDocument; score: SearchScore }>,
   limit: number,
@@ -679,6 +785,12 @@ function selectSearchResults(
   return selected;
 }
 
+// 【補足】search 結果で返す本文ウィンドウ（長さ SEARCH_BODY_WINDOW_CHARS）の開始位置を選ぶ。
+//   1. 正規化した本文で各キーワードの出現位置をすべて集め、各出現の 300 文字手前をウィンドウ開始候補にする
+//   2. 各候補について、ウィンドウ内に見えるキーワードを二分探索で判定し、
+//      「識別子らしい語の数 → 見えるキーワード数 → 最長キーワード長 → 一致文字数合計」の辞書式順序で最良を選ぶ
+//   3. 正規化後の位置を元文字列の位置に戻して返す（normalizedOffsetToSourceOffset）
+// ヒットが無ければ先頭から。
 function selectBodyWindowOffset(
   body: string,
   keywords: readonly string[],
@@ -762,6 +874,13 @@ function selectBodyWindowOffset(
   return { offset, maxChars: end - offset };
 }
 
+// 【補足】文書 1 件の本文結果を作る（fetch / search 共通）。
+//   1. rereadAutoMemoryDocument でディスクから読み直す（消えた・変更中なら null）
+//   2. この版の全文が既に履歴にあれば本文を省略（alreadyAvailable）
+//   3. 返すウィンドウの範囲が、既に履歴にある範囲（bodyCoverage）で完全に覆われていれば本文を省略
+//   4. そうでなければ本文を返し、bodyCoverage に範囲を追加。本文が読み取り上限より長く、かつ
+//      読んだ区間の和集合の長さが上限に達したら exhaustedBodyRefs に登録し、先頭から全文がつながって覆われたら bodyPresentVersions に登録
+// 引数の Map/Set はここで直接更新される（副作用あり）。
 async function readContentResult(
   doc: ScannedAutoMemoryDocument,
   owner: ProjectMemoryOwner | undefined,
@@ -869,6 +988,8 @@ async function readContentResult(
   };
 }
 
+// 【補足】target 範囲が ranges（start 昇順にソート済み前提）の和集合で隙間なく覆われているかを判定する。
+// SearchMemoryTool（tools/search-memory.ts）からも、履歴との突き合わせに使われる。
 export function isRangeCovered(
   ranges: ReadonlyArray<{ start: number; end: number }>,
   target: { start: number; end: number },
@@ -883,6 +1004,8 @@ export function isRangeCovered(
   return false;
 }
 
+// 【補足】存在しない ref が指定されたとき、末尾が一致する ref がちょうど 1 つあればそれを候補として提案する
+// （例: モデルがスコープ接頭辞を省いた場合）。
 function suggestMemoryRef(
   missingRef: string,
   availableRefs: readonly string[],
@@ -895,6 +1018,7 @@ function suggestMemoryRef(
   return matches.length === 1 ? matches[0] : undefined;
 }
 
+// 【補足】ref 群の接頭辞（`project:` など）から、走査すべきスコープの一覧（重複なし）を取り出す。
 function scopesFromRefs(refs: readonly string[]): AutoMemoryScope[] {
   const scopes: AutoMemoryScope[] = [];
   const seen = new Set<AutoMemoryScope>();
@@ -909,6 +1033,21 @@ function scopesFromRefs(refs: readonly string[]): AutoMemoryScope[] {
   return scopes;
 }
 
+/**
+ * 【補足】search_memory ツールのエントリポイント。params.mode に応じて fetch / search / explore を実行する。
+ * 共通: 各段階で abortSignal.throwIfAborted() により中断（ユーザーのキャンセル等）を確認し、
+ * 終了時に complete() 経由で onComplete（計測）を呼んでから結果を返す。
+ *   - fetch  : 1〜5 個の ref の本文を読む。未知の ref は missingRefs と警告（候補の提案付き）。
+ *              全 ref 合計で FETCH_TOTAL_BODY_CHARS 文字の予算を超えたら残りはスキップ
+ *   - search : キーワードを正規化 → 全文書を採点 → 希少性ボーナス → メタデータで十分ヒットした候補を優先
+ *              （無ければ本文で min(2, キーワード数) 件以上ヒットしたもの）→ 多様性を考慮して選択 →
+ *              各結果のヒット箇所周辺の本文を合計 SEARCH_TOTAL_BODY_CHARS 文字まで返す。
+ *              このターンで読み取り予算を使い切った ref は検索対象から外す
+ *   - explore: branches 未指定ならカテゴリ一覧（router: 件数と代表キーワード）だけを返し、
+ *              指定時は最大 3 カテゴリの葉（メモリ一覧）をカーソル付きで最大 20 件ずつ返す
+ * `<T extends SearchMemoryToolResult>` はジェネリクスの型制約（Java の `<T extends X>` と同じ）で、
+ * complete() が受け取った結果の具体的な型をそのまま返すためのもの。
+ */
 export async function executeSearchMemory(
   params: SearchMemoryToolParams,
   options: ExecuteSearchMemoryOptions,

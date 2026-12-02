@@ -4,6 +4,14 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: 非同期処理を指数バックオフ（exponential backoff）＋ジッター（jitter）で
+// 再試行する汎用ユーティリティ retryWithBackoff() と、その既定のリトライ判定・待機処理を提供する。
+// LLM API 呼び出しの再試行の中核で、主な呼び出し元は packages/core/src/core/llm-chat.ts
+// （ストリーミング API 呼び出し）、packages/core/src/core/baseLlmClient.ts、
+// packages/core/src/tools/mcp-client.ts（MCP の OAuth 設定取得など）。
+// 関連ファイル: retryPolicy.ts（待ち時間計算・Retry-After 解析）、retryErrorClassification.ts（エラー分類）、
+// retryContext.ts（試行回数などを非同期コンテキストで伝える）、retry-wait.ts（待機の開始/終了通知）。
+// 「永続リトライモード（persistent mode）」は無人実行（CI など）向けで、429/529 を上限なく待ち続ける。
 import type { GenerateContentResponse } from '@google/genai';
 import { AuthType } from './auth-type.js';
 import {
@@ -25,14 +33,19 @@ import { ResponsesHttpError } from './responses-http-error.js';
 const debugLogger = createDebugLogger('RETRY');
 
 // Persistent retry mode constants
-const PERSISTENT_MAX_BACKOFF_MS = 5 * 60 * 1000; // 5 minutes — single retry backoff cap
-const PERSISTENT_CAP_MS = 6 * 60 * 60 * 1000; // 6 hours — absolute single wait cap
-const HEARTBEAT_INTERVAL_MS = 30_000; // 30 seconds
+// 永続リトライモード用の定数
+const PERSISTENT_MAX_BACKOFF_MS = 5 * 60 * 1000; // 5 minutes — single retry backoff cap （5 分 — 1 回あたりのバックオフ上限）
+const PERSISTENT_CAP_MS = 6 * 60 * 60 * 1000; // 6 hours — absolute single wait cap （6 時間 — 1 回の待機の絶対上限）
+const HEARTBEAT_INTERVAL_MS = 30_000; // 30 seconds （30 秒。待機中にハートビートを送る間隔）
 
+// 【補足】HTTP ステータスを持ち得るエラーの型。TypeScript のインターフェースは構造的型付けなので、
+// status プロパティを持つ Error なら明示的に implements しなくてもこの型として扱える（Java と異なる点）。
 export interface HttpError extends Error {
   status?: number;
 }
 
+// 【補足】永続リトライの長い待機中に heartbeatFn へ渡す情報（試行回数・残り待機時間・原因エラー）。
+// 呼び出し側は CI のログ出力などに使い、ジョブが無出力タイムアウトで殺されるのを防ぐ。
 export interface HeartbeatInfo {
   attempt: number;
   remainingMs: number;
@@ -43,18 +56,33 @@ export interface HeartbeatInfo {
  * Information passed to `RetryOptions.onRetry` after each failed attempt.
  * Lets callers (LLM call sites) emit `ApiRetryEvent` telemetry without
  * coupling `retry.ts` to telemetry concerns.
+ *
+ * 日本語
+ * 試行が失敗するたびに `RetryOptions.onRetry` へ渡される情報。
+ * 呼び出し元（LLM 呼び出し箇所）が `ApiRetryEvent` テレメトリーを送れるようにしつつ、
+ * `retry.ts` 自体はテレメトリーの関心事に依存しないようにするためのもの。
  */
 export interface RetryAttemptInfo {
   /**
    * 1-based monotonic iteration counter — same value as ALS context's `attempt`.
+   *
+   * 日本語
+   * 1 始まりで単調増加する反復カウンター。非同期コンテキスト（ALS）の `attempt` と同じ値。
    */
   attempt: number;
   error: unknown;
   errorStatus?: number;
-  /** Computed backoff delay that follows this failed attempt (ms). */
+  /** Computed backoff delay that follows this failed attempt (ms). （この失敗した試行の後に行うバックオフ待機時間（ミリ秒）の計算値） */
   delayMs: number;
 }
 
+// 【補足】retryWithBackoff の設定。主な項目:
+// - maxAttempts: 最大試行回数（初回を含む）。singleAttempt=true なら 1 回だけ試行する
+// - initialDelayMs / maxDelayMs: バックオフ待機の初期値と上限
+// - shouldRetryOnError: エラー時に再試行するかの判定関数
+// - shouldRetryOnContent: 正常応答でも内容が不十分なら再試行させる判定関数（任意）
+// - extraRetryErrorCodes: 追加でリトライ対象にする HTTP ステータス
+// - signal: 中断シグナル（AbortSignal）。中断されたら待機を打ち切る
 export interface RetryOptions {
   maxAttempts: number;
   singleAttempt?: boolean;
@@ -65,6 +93,7 @@ export interface RetryOptions {
   authType?: string;
   extraRetryErrorCodes?: readonly number[];
   // Persistent retry mode options
+  // 永続リトライモードのオプション
   persistentMode?: boolean;
   persistentMaxBackoffMs?: number;
   persistentCapMs?: number;
@@ -88,6 +117,21 @@ export interface RetryOptions {
    *   `onRetry` on that path too.
    * - Callback errors are swallowed and logged via `debugLogger.warn`; they
    *   never affect retry behavior (best-effort telemetry).
+   *
+   * 日本語
+   * 任意。試行が失敗するたびに 1 回、バックオフ待機時間を計算した後・待機（sleep）の前に呼ばれる。
+   * リトライのテレメトリーイベント（例: LLM 呼び出し箇所での `ApiRetryEvent`）の送信に使う。
+   * LLM 以外の呼び出し元は undefined のままにして、LLM 専用のテレメトリーチャネルに何も流さないこと。
+   *
+   * 契約:
+   * - `retryWithBackoff` の catch ブロックで `await fn()` が reject した後にのみ呼ばれる
+   *   （`retryContext.run()` の ALS フレームの外側）。`fn` が同期的に throw した場合も非同期の場合も同様。
+   *   リトライコンテキストの情報はすべて `RetryAttemptInfo` 引数で渡されるので、
+   *   `onRetry` コールバック内で `retryContext.getStore()` を読んではならない。
+   * - `shouldRetryOnContent` による内容起因の再試行では `onRetry` は呼ばれない。
+   *   将来の呼び出し元が内容起因の再試行を使う場合は、その経路でも `onRetry` を呼ぶよう `retry.ts` を拡張すること。
+   * - コールバック内の例外は握りつぶされ `debugLogger.warn` で記録されるだけで、
+   *   リトライ動作には一切影響しない（ベストエフォートのテレメトリー）。
    */
   onRetry?: (info: RetryAttemptInfo) => void;
 }
@@ -96,11 +140,17 @@ export interface RetryOptions {
  * Default ladder for the normal HTTP retry path. Exported so callers that
  * must outlast it — the workflow stall watchdog sizes `DEFAULT_STALL_MS`
  * against it — can derive the ladder rather than hand-copy it.
+ *
+ * 日本語
+ * 通常の HTTP リトライ経路で使う既定の待機段階（ladder）。これより長く待つ必要がある呼び出し元
+ * （ワークフローの停滞監視が `DEFAULT_STALL_MS` をこの値に合わせて決めている）が、手で値を写さずに
+ * ここから導出できるようエクスポートしている。
+ * 【補足】初回 1.5 秒から倍々で増え、30 秒で頭打ち。最大 7 回試行する。
  */
 export const DEFAULT_RETRY_OPTIONS: RetryOptions = {
   maxAttempts: 7,
   initialDelayMs: 1500,
-  maxDelayMs: 30000, // 30 seconds
+  maxDelayMs: 30000, // 30 seconds （30 秒。通常経路の待機上限）
   shouldRetryOnError: defaultShouldRetry,
 };
 
@@ -109,8 +159,13 @@ export const DEFAULT_RETRY_OPTIONS: RetryOptions = {
  * Retries on 5xx server errors, on provider rate-limit codes, and on anything
  * else the classifier calls retryable — transport failures and status-less
  * upstream error bodies, which no HTTP status can decide.
- * @param error The error object.
- * @returns True if the error is a transient error, false otherwise.
+ *
+ * 日本語
+ * 再試行すべきかを判定する既定の関数。
+ * 5xx サーバーエラー、プロバイダーのレート制限コード、そして分類器が「再試行可能」と判断した
+ * その他のエラー（通信障害や、HTTP ステータスでは判断できないステータス無しの上流エラー本文）で再試行する。
+ * @param error The error object. （エラーオブジェクト）
+ * @returns True if the error is a transient error, false otherwise. （一時的なエラーなら true、そうでなければ false）
  */
 function defaultShouldRetry(
   error: Error | unknown,
@@ -129,6 +184,13 @@ function defaultShouldRetry(
   // classified the error fail-fast, and its doc names that case. Sharing the
   // verdict with LlmChat's inline stream predicate is what keeps a change to
   // the status-less policy from landing on one path and not the other.
+  //
+  // 日本語
+  // HTTP 429/503 とプロバイダーのレート制限コードは共通の判定（verdict）経由でリトライに到達する。
+  // その分類はこれらに対してすでに 'retryable' を返す。判定に含まれる別枠のレート制限条件が効くのは、
+  // より上位の分岐がエラーを fail-fast（即失敗）と分類した場合だけで、そのケースは判定側のドキュメントに記載がある。
+  // この判定を LlmChat のストリーム内の判定関数と共有しているからこそ、ステータス無しエラーの
+  // 方針変更が片方の経路にだけ反映される、という事態を防げている。
   return isRetryableUpstreamError(error, extraRetryErrorCodes);
 }
 
@@ -137,6 +199,11 @@ function defaultShouldRetry(
  * Many Requests) and 503 (Service Unavailable) both commonly include it per
  * RFC 7231, and the stream-side path already honors both — the HTTP path stays
  * consistent by parsing Retry-After for the same set.
+ *
+ * 日本語
+ * プロバイダー指定の `Retry-After` ヘッダーを伴い得るステータス。429（Too Many Requests）と
+ * 503（Service Unavailable）はどちらも RFC 7231 上よくこのヘッダーを含み、ストリーム側の経路は
+ * すでに両方を尊重している。HTTP 経路も同じ集合について Retry-After を解析して一貫性を保つ。
  */
 function hasRetryAfterStatus(status?: number): boolean {
   return status === 429 || status === 503;
@@ -146,6 +213,11 @@ function hasRetryAfterStatus(status?: number): boolean {
  * Determines if an error is a transient capacity error eligible for persistent retry.
  * Only 429 (Rate Limit) and 529 (Overloaded) qualify — HTTP 500 is excluded
  * because it may indicate a permanent server bug.
+ *
+ * 日本語
+ * エラーが永続リトライの対象となる「一時的な容量不足エラー」かを判定する。
+ * 対象は 429（レート制限）と 529（過負荷）のみ。HTTP 500 は恒久的なサーバーのバグを
+ * 示している可能性があるため除外する。
  */
 export function isTransientCapacityError(error: unknown): boolean {
   const status = getErrorStatus(error);
@@ -157,6 +229,14 @@ export function isTransientCapacityError(error: unknown): boolean {
  * Requires the user to opt in via QWEN_CODE_UNATTENDED_RETRY — we intentionally
  * do NOT auto-activate on CI=true, because silently turning a fast-fail CI job
  * into an infinite-wait job would be surprising and dangerous.
+ *
+ * 日本語
+ * 永続リトライモードが明示的に有効化されているかを検出する。
+ * ユーザーが QWEN_CODE_UNATTENDED_RETRY で明示的にオプトインする必要がある。CI=true では
+ * あえて自動有効化しない。すぐ失敗するはずの CI ジョブが黙って無限待機のジョブに変わるのは、
+ * 予想外で危険だからである。
+ * 【補足】呼び出し元: packages/core/src/core/llm-chat.ts、packages/core/src/core/baseLlmClient.ts
+ * （persistentMode オプションにこの値を渡す）。
  */
 export function isUnattendedMode(): boolean {
   const val = process.env['QWEN_CODE_UNATTENDED_RETRY'];
@@ -165,9 +245,13 @@ export function isUnattendedMode(): boolean {
 
 /**
  * Delays execution for a specified number of milliseconds.
- * @param ms The number of milliseconds to delay.
- * @param signal Optional signal used to abort the delay.
- * @returns A promise that resolves after the delay.
+ *
+ * 日本語
+ * 指定ミリ秒だけ実行を遅延させる。
+ * 【補足】signal が中断されると、タイマーを解除して 'Retry aborted by signal' で reject する。
+ * @param ms The number of milliseconds to delay. （遅延させるミリ秒数）
+ * @param signal Optional signal used to abort the delay. （遅延を中断するための任意のシグナル）
+ * @returns A promise that resolves after the delay. （遅延後に resolve される Promise）
  */
 export function delay(ms: number, signal?: AbortSignal): Promise<void> {
   return new Promise((resolve, reject) => {
@@ -189,6 +273,9 @@ export function delay(ms: number, signal?: AbortSignal): Promise<void> {
     }, ms);
     signal?.addEventListener('abort', onAbort, { once: true });
     // Re-check after listener registration to close the TOCTOU race window.
+    // リスナー登録後に再確認し、TOCTOU（確認と使用の間の時間差）競合の隙間を塞ぐ。
+    // 【補足】最初の aborted チェックからリスナー登録までの間に中断された場合、abort イベントは
+    // 既に発火済みで onAbort が呼ばれないため、ここで拾う必要がある。
     if (signal?.aborted) {
       clearTimeout(timeout);
       cleanup();
@@ -200,6 +287,11 @@ export function delay(ms: number, signal?: AbortSignal): Promise<void> {
 /**
  * Sleeps in chunks, emitting heartbeat callbacks at regular intervals.
  * Supports AbortSignal for graceful cancellation.
+ *
+ * 日本語
+ * 待機を細切れに分けて眠り、一定間隔でハートビートのコールバックを呼ぶ。
+ * AbortSignal による穏当なキャンセルに対応する。
+ * 【補足】永続リトライの長い待機（最大 6 時間）でも、heartbeatInterval ごとに残り時間を通知する。
  */
 async function sleepWithHeartbeat(
   totalMs: number,
@@ -235,6 +327,11 @@ async function sleepWithHeartbeat(
 /**
  * Runs one retry-owned backoff sleep as a single announced retry wait, so the
  * request's owner can tell a scheduled backoff from a hung request.
+ *
+ * 日本語
+ * リトライ処理が行う 1 回のバックオフ待機を、通知付きの 1 つの「リトライ待機」として実行する。
+ * これによりリクエストの所有者は、予定されたバックオフ待機とハングしたリクエストを区別できる。
+ * 【補足】finally で必ず endWait() を呼ぶので、待機が中断・失敗しても終了イベントが送られる。
  */
 async function observedDelay(
   delayMs: number,
@@ -252,10 +349,23 @@ async function observedDelay(
  * Retries a function with exponential backoff and jitter.
  * Supports persistent retry mode for unattended/CI environments where transient
  * capacity errors (429/529) should be retried indefinitely rather than failing.
- * @param fn The asynchronous function to retry.
- * @param options Optional retry configuration.
- * @returns A promise that resolves with the result of the function if successful.
- * @throws The last error encountered if all attempts fail.
+ *
+ * 日本語
+ * 関数を指数バックオフとジッターで再試行する。
+ * 無人実行/CI 環境向けの永続リトライモードに対応しており、一時的な容量不足エラー（429/529）は
+ * 失敗扱いにせず無期限に再試行する。
+ *
+ * 【補足】処理の流れ（1 回のループ = 1 回の試行）:
+ * 1. retryContext.run() で試行回数などを非同期コンテキストに載せて fn() を実行
+ * 2. 成功しても shouldRetryOnContent が true なら、待機して再試行（内容起因の再試行）
+ * 3. 失敗したらエラーを分類し、中断（abort）なら即再送出、Qwen OAuth の無料枠終了やクォータ枯渇なら
+ *    案内メッセージ付きで即失敗
+ * 4. 永続リトライ対象なら Retry-After または指数バックオフで待ち、試行回数を上限で止めて無限ループ
+ * 5. 通常経路では試行回数が上限に達するか再試行不可なら元のエラーを投げ、そうでなければ待って再試行
+ * @param fn The asynchronous function to retry. （再試行する非同期関数）
+ * @param options Optional retry configuration. （任意のリトライ設定）
+ * @returns A promise that resolves with the result of the function if successful. （成功すれば関数の結果で resolve される Promise）
+ * @throws The last error encountered if all attempts fail. （すべての試行が失敗した場合は最後に発生したエラーを投げる）
  */
 export async function retryWithBackoff<T>(
   fn: () => Promise<T>,
@@ -265,6 +375,8 @@ export async function retryWithBackoff<T>(
     throw new Error('maxAttempts must be a positive number.');
   }
 
+  // 【補足】null/undefined の値を取り除いてから既定値にマージする。こうしないと
+  // { maxAttempts: undefined } のような指定が既定値を undefined で上書きしてしまう。
   const cleanOptions = options
     ? Object.fromEntries(Object.entries(options).filter(([_, v]) => v != null))
     : {};
@@ -289,9 +401,13 @@ export async function retryWithBackoff<T>(
     ...DEFAULT_RETRY_OPTIONS,
     ...cleanOptions,
   };
+  // 【補足】呼び出し元が独自の shouldRetryOnError を渡したかどうか。渡していなければ、
+  // extraRetryErrorCodes を考慮できる defaultShouldRetry を直接使う（下の callerAllowsRetry 参照）。
   const hasCustomShouldRetryOnError =
     typeof options?.shouldRetryOnError === 'function';
 
+  // 【補足】singleAttempt のときは試行 1 回・永続モード無効。`??` は null/undefined のときだけ右辺を使う演算子
+  // （`||` と違い 0 や false は既定値に置き換えない）。
   const maxAttempts = singleAttempt ? 1 : configuredMaxAttempts;
   const persistent = !singleAttempt && (persistentMode ?? false);
   const maxBackoff = persistentMaxBackoffMs ?? PERSISTENT_MAX_BACKOFF_MS;
@@ -307,6 +423,11 @@ export async function retryWithBackoff<T>(
   // regardless of normal vs persistent retry mode. Decoupled from the
   // `attempt` variable above which is clamped at `maxAttempts - 1` in
   // persistent mode to keep the while-loop alive.
+  //
+  // 日本語
+  // Phase 4b — リトライのテレメトリー用コンテキスト。`iterationCount` は、通常モードか永続モードかに
+  // 関係なく常に「fn を何回目に呼んだか」を表す単調増加カウンター。永続モードではループを
+  // 続けるために `maxAttempts - 1` で頭打ちにされる上の `attempt` 変数とは切り離してある。
   const requestEntryTime = Date.now();
   let iterationCount = 0;
   let retryTotalDelayMs = 0;
@@ -314,6 +435,10 @@ export async function retryWithBackoff<T>(
   // Tracks the most recent response that failed `shouldRetryOnContent`, so that
   // when content retries exhaust the attempt budget we can return that
   // best-effort result (with its real content) instead of a context-free error.
+  //
+  // 日本語
+  // `shouldRetryOnContent` で不合格になった直近の応答を保持しておく。内容起因の再試行が試行回数を
+  // 使い切ったとき、文脈の無いエラーではなく、その（実際の内容を持つ）ベストエフォートの結果を返せるようにするため。
   let lastContentResult: T | undefined;
   let hadContentRetry = false;
 
@@ -321,6 +446,7 @@ export async function retryWithBackoff<T>(
     attempt++;
     iterationCount++;
     const requestSetupMs = Date.now() - requestEntryTime;
+    // 【補足】requestSetupMs: 最初の呼び出しからこの試行開始までの経過時間（テレメトリー用）。
     try {
       const result = await retryContext.run(
         {
@@ -332,6 +458,8 @@ export async function retryWithBackoff<T>(
         () => fn(),
       );
 
+      // 【補足】`...(singleAttempt && { singleAttempt })` は、singleAttempt が true のときだけ
+      // プロパティを追加する書き方（false のスプレッドは何も追加しない）。
       if (
         !singleAttempt &&
         shouldRetryOnContent &&
@@ -342,6 +470,8 @@ export async function retryWithBackoff<T>(
         const delayMs = getRetryDelayMs({
           // attempt: 1 — currentDelay already tracks exponential growth;
           // getRetryDelayMs is called here only for jitter calculation.
+          // attempt: 1 — 指数的な増加は currentDelay ですでに管理しているので、
+          // getRetryDelayMs はジッター計算のためだけにここで呼んでいる。
           attempt: 1,
           initialDelayMs: currentDelay,
           maxDelayMs,
@@ -357,6 +487,12 @@ export async function retryWithBackoff<T>(
         // channel (onRetry only fires from the catch-block error path). The LLM
         // span's retry_total_delay_ms attribute includes ALL delays (content +
         // error), which is the accurate "total time the user waited in backoff."
+        //
+        // 日本語
+        // 注: これにより retryTotalDelayMs は onRetry/ApiRetryEvent が報告する値より大きくなる。
+        // 内容起因の再試行の待機は api_retry テレメトリーチャネルには現れない（onRetry は catch ブロックの
+        // エラー経路からしか呼ばれない）。LLM スパンの retry_total_delay_ms 属性はすべての待機
+        // （内容起因 + エラー起因）を含み、「ユーザーがバックオフで待った合計時間」として正確な値になる。
         retryTotalDelayMs += delayMs;
         currentDelay = Math.min(maxDelayMs, currentDelay * 2);
         continue;
@@ -375,6 +511,14 @@ export async function retryWithBackoff<T>(
       // Qwen quota fast-fail so the original error (status, request id,
       // provider body) is always classified and logged, even when we replace it
       // with a guidance message.
+      //
+      // 日本語
+      // 分類結果はログ出力に加え、この関数内の 3 つの制御判断に使われる: 'abort' 種別は下ですぐ再送出する。
+      // 'fail-fast' 判定は恒久的なエラーが上限なしの永続ループに入るのを防ぐ（下の shouldPersist 参照）。
+      // 'retryable' 判定は、defaultShouldRetry が実際の shouldRetryOnError として使われる場合
+      // （呼び出し元が独自のものを渡していない場合）にリトライ自体を決める。
+      // Qwen のクォータ即失敗の判定より前に計算しているので、たとえ案内メッセージに置き換える場合でも、
+      // 元のエラー（ステータス、リクエスト ID、プロバイダーの本文）が必ず分類・記録される。
       const fullClassification = classifyRetryError(error, {
         authType,
         extraRetryErrorCodes,
@@ -383,11 +527,17 @@ export async function retryWithBackoff<T>(
       // Cancellation is authoritative: once the caller aborts (or the call
       // throws an abort/cancel error), never schedule another attempt,
       // regardless of a permissive shouldRetryOnError predicate.
+      //
+      // 日本語
+      // キャンセルは最優先: 呼び出し元が中断した（あるいは呼び出しが abort/cancel エラーを投げた）なら、
+      // shouldRetryOnError が寛容に true を返す場合でも、次の試行は決して予定しない。
       if (fullClassification.kind === 'abort') {
         throw error;
       }
 
       // Check for Qwen OAuth quota exceeded error - throw immediately without retry
+      // Qwen OAuth のクォータ超過エラーか確認する — 再試行せずに即座に投げる
+      // 【補足】Qwen OAuth の無料枠は 2026-04-15 で終了したため、代替プロバイダーへの移行案内を出す。
       if (authType === AuthType.QWEN_OAUTH && isQwenQuotaExceededError(error)) {
         debugLogger.error(
           'Qwen OAuth quota exceeded, fast-failing',
@@ -411,6 +561,13 @@ export async function retryWithBackoff<T>(
       // friendly message so the session does not hang through the full retry
       // budget with no output. Applies to any auth type since a reset time is
       // the universal signal of a permanently exhausted quota.
+      //
+      // 日本語
+      // 恒久的なクォータ枯渇（例: Bailian のトークンプランの「1 週間分のクォータを使い切りました。…にリセットされます」）。
+      // 一時的な 429 のスロットリングと違い、リセット時刻まではいくら再試行しても成功しない。
+      // 即失敗させて分かりやすいメッセージを出し、出力の無いままリトライ予算を使い切るまで
+      // セッションが固まらないようにする。リセット時刻の提示はクォータが恒久的に枯渇したことを示す
+      // 共通のシグナルなので、認証方式に関係なく適用する。
       if (isQuotaExhaustedError(error)) {
         debugLogger.error(
           'Quota exhausted, fast-failing',
@@ -425,12 +582,24 @@ export async function retryWithBackoff<T>(
         // provider-scoped and temporary, so the user should retry after the
         // reset time rather than burning fallback provider quota. `cause`
         // preserves the original error for diagnostics.
+        //
+        // 日本語
+        // あえて `.status` を持たない素の Error を投げる: 429 ステータスがあると isRateLimitError() が true を返し、
+        // llm-chat.ts のストリーム側レート制限リトライループ（1〜5 分間隔で最大 10 回）が再び起動して、
+        // この即失敗で解消したはずの無言のハングが再発してしまう。これによりモデルのフォールバックも
+        // スキップされる — クォータ枯渇はプロバイダー単位かつ一時的なので、フォールバック先のクォータを
+        // 消費するより、リセット後にユーザーが再試行すべきである。`cause` には診断用に元のエラーを保持する。
         throw new Error(formatQuotaExhaustedMessage(error), { cause: error });
       }
 
       // Determine if this error qualifies for persistent retry.
       // Persistent mode still respects shouldRetryOnError — callers can force
       // fast-fail even for transient errors if they explicitly return false.
+      //
+      // 日本語
+      // このエラーが永続リトライの対象かを判定する。
+      // 永続モードでも shouldRetryOnError は尊重する — 呼び出し元が明示的に false を返せば、
+      // 一時的なエラーでも即失敗させられる。
       const isTransient = isTransientCapacityError(error);
       const callerAllowsRetry = hasCustomShouldRetryOnError
         ? shouldRetryOnError(error as Error)
@@ -442,11 +611,19 @@ export async function retryWithBackoff<T>(
       // Excluding them here falls back to the normal, maxAttempts-bounded retry
       // path so the request still gets a few attempts but is guaranteed to
       // terminate.
+      //
+      // 日本語
+      // 恒久的な業務エラーが一時的に見えるステータスで返ってくることがある
+      // （例: DashScope の `Throttling.AllocationQuota` は HTTP 429 で届く）。こうしたエラーは 'fail-fast' に
+      // 分類され、上限なしの永続ループに入ってはならない（入ると何時間も再試行し続けて回復しない）。
+      // ここで除外すると、通常の maxAttempts で上限のあるリトライ経路にフォールバックするので、
+      // 数回は試行しつつも必ず終了する。
       const isFailFast = fullClassification.diagnosis === 'fail-fast';
       const shouldPersist =
         persistent && isTransient && callerAllowsRetry && !isFailFast;
 
       // Check if we've exhausted retries or shouldn't retry
+      // 再試行回数を使い切ったか、再試行すべきでないかを確認する
       if (!shouldPersist) {
         if (attempt >= maxAttempts || !callerAllowsRetry) {
           throw error;
@@ -454,6 +631,7 @@ export async function retryWithBackoff<T>(
       }
 
       // === Calculate delay ===
+      // === 待機時間を計算する ===
       let delayMs: number;
 
       if (shouldPersist) {
@@ -468,9 +646,12 @@ export async function retryWithBackoff<T>(
         if (retryAfterMs !== null && retryAfterMs > 0) {
           // Retry-After is a server-specified wait — respect it, only cap at
           // the absolute limit (capMs/6h), NOT at maxBackoff (5min).
+          // Retry-After はサーバーが指定した待ち時間なので尊重し、絶対上限（capMs/6 時間）でのみ
+          // 頭打ちにする。maxBackoff（5 分）では切らない。
           delayMs = Math.min(retryAfterMs, capMs);
         } else {
           // Exponential backoff — cap at maxBackoff (5min) then absolute cap
+          // 指数バックオフ — maxBackoff（5 分）で頭打ちにし、さらに絶対上限で制限する
           delayMs = getRetryDelayMs({
             attempt: persistentAttempt,
             initialDelayMs,
@@ -493,6 +674,13 @@ export async function retryWithBackoff<T>(
         // actually proceed (signal fires during the previous sleep or between
         // catch and this point). Wrap in try/catch: a logging failure must
         // NEVER break the retry loop.
+        //
+        // 日本語
+        // Phase 4b — 待機の前に onRetry テレメトリーコールバックを呼び、運用者がリトライイベントを
+        // リアルタイムに見られるようにする。signal?.aborted で保護し、実際には進まない試行
+        // （前回の待機中や、catch からここまでの間にシグナルが発火した場合）について
+        // 幻のリトライイベントを出さないようにする。try/catch で包む: ログ出力の失敗が
+        // リトライループを壊すことは決してあってはならない。
         if (!signal?.aborted) {
           try {
             onRetry?.({
@@ -509,6 +697,7 @@ export async function retryWithBackoff<T>(
         }
 
         // Heartbeat sleep — chunked to keep CI alive
+        // ハートビート付きの待機 — CI を生かし続けるため細切れにする
         await observedDelay(delayMs, () =>
           sleepWithHeartbeat(delayMs, {
             attempt: reportedAttempt,
@@ -521,11 +710,14 @@ export async function retryWithBackoff<T>(
         retryTotalDelayMs += delayMs;
 
         // Clamp attempt so the while-loop never exits
+        // attempt を頭打ちにして while ループが決して終了しないようにする
+        // 【補足】永続モードでは成功するか、中断されるか、永続対象外のエラーになるまでループし続ける。
         if (attempt >= maxAttempts) {
           attempt = maxAttempts - 1;
         }
       } else {
         // Normal retry path.
+        // 通常のリトライ経路。
         const retryAfterMs =
           hasRetryAfterStatus(errorStatus) ||
           error instanceof ResponsesHttpError
@@ -538,6 +730,12 @@ export async function retryWithBackoff<T>(
           // Retry-After waits instead of clamping to the exponential
           // maxDelayMs. The wait remains abort-aware so cancelled requests do
           // not stay parked for the full provider delay.
+          //
+          // 日本語
+          // 通常の HTTP リトライでは、プロバイダー指定の Retry-After の待ち時間を指数バックオフの
+          // maxDelayMs で切り詰めずに意図的にそのまま使う。待機は中断に対応しているので、
+          // キャンセルされたリクエストがプロバイダー指定の待ち時間いっぱい止まり続けることはない。
+          // 【補足】Retry-After に従った後は、次回の指数バックオフを初期値からやり直す（currentDelay をリセット）。
           actualDelayMs = retryAfterMs;
           currentDelay = initialDelayMs;
           logRetryAtStatusLevel(
@@ -550,6 +748,8 @@ export async function retryWithBackoff<T>(
           actualDelayMs = getRetryDelayMs({
             // attempt: 1 — currentDelay already tracks exponential growth;
             // getRetryDelayMs is called here only for jitter calculation.
+            // attempt: 1 — 指数的な増加は currentDelay ですでに管理しているので、
+            // getRetryDelayMs はジッター計算のためだけにここで呼んでいる。
             attempt: 1,
             initialDelayMs: currentDelay,
             maxDelayMs,
@@ -569,6 +769,11 @@ export async function retryWithBackoff<T>(
         // with signal?.aborted to avoid phantom events when abort fires
         // between catch and here. Wrapped in try/catch so a logging failure
         // cannot break the retry loop.
+        //
+        // 日本語
+        // Phase 4b — 待機の前に onRetry テレメトリーコールバックを呼ぶ。catch からここまでの間に
+        // 中断が発火した場合の幻のイベントを避けるため signal?.aborted で保護する。
+        // try/catch で包み、ログ出力の失敗がリトライループを壊さないようにする。
         if (!signal?.aborted) {
           try {
             onRetry?.({
@@ -586,6 +791,10 @@ export async function retryWithBackoff<T>(
 
         // Abort-aware: a cancelled request must not stay parked for the full
         // delay (including a provider-directed Retry-After wait).
+        //
+        // 日本語
+        // 中断対応: キャンセルされたリクエストが待機時間いっぱい（プロバイダー指定の Retry-After の
+        // 待機を含む）止まり続けてはならない。
         await observedDelay(actualDelayMs, () => delay(actualDelayMs, signal));
         retryTotalDelayMs += actualDelayMs;
       }
@@ -596,18 +805,28 @@ export async function retryWithBackoff<T>(
   // catch, and persistent mode clamps `attempt` so it never exits normally.
   // Return the last response we received (best-effort) so the caller keeps the
   // actual content and its context rather than a context-free error.
+  //
+  // 日本語
+  // ループをここまで抜けてくるのは、`shouldRetryOnContent` による再試行が試行回数を使い切った
+  // ときだけである — エラー経路は必ず catch 内で投げ、永続モードは `attempt` を頭打ちにするので
+  // 通常は抜けない。呼び出し元が文脈の無いエラーではなく実際の内容とその文脈を受け取れるよう、
+  // 最後に受け取った応答（ベストエフォート）を返す。
   if (hadContentRetry) {
     return lastContentResult as T;
   }
   // Defensive fallback for type safety; not expected to be reached.
+  // 型安全のための防御的なフォールバック。到達することは想定していない。
   throw new Error('Retry attempts exhausted');
 }
 
 /**
  * Logs a message for a retry attempt when using exponential backoff.
- * @param attempt The current attempt number.
- * @param error The error that caused the retry.
- * @param errorStatus The HTTP status code of the error, if available.
+ *
+ * 日本語
+ * 指数バックオフ使用時の再試行について、ログメッセージを出力する。
+ * @param attempt The current attempt number. （現在の試行回数）
+ * @param error The error that caused the retry. （再試行の原因となったエラー）
+ * @param errorStatus The HTTP status code of the error, if available. （エラーの HTTP ステータスコード（取得できれば））
  */
 function logRetryAttempt(
   attempt: number,
@@ -631,6 +850,11 @@ function logRetryAttempt(
  * Logs a retry message at a severity that matches the HTTP status: 5xx server
  * errors log at `error` (so error-level alerting fires), everything else
  * (including 429/503 throttling) at `warn`.
+ *
+ * 日本語
+ * HTTP ステータスに応じた重要度でリトライのメッセージを記録する: 5xx サーバーエラーは
+ * `error` レベル（エラーレベルのアラートが発火するように）、それ以外（429/503 の
+ * スロットリングを含む）は `warn` レベルで記録する。
  */
 function logRetryAtStatusLevel(
   message: string,

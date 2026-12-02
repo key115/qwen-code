@@ -2690,6 +2690,12 @@ export interface ComposeReviewResult {
  * (`the …`, `… check`, `… verification`) stripped — so the orchestrator's
  * prose variants (`build-and-test`, `build & test`, `the build-and-test
  * check`) all reduce to the same core as the brief's `publicLabel`.
+ *
+ * 日本語
+ * 観点（dimension）の見出しを比較可能な核に縮めたもの: 小文字化、`&` を `and` と読み、ハイフン/空白の
+ * 連続を 1 つのハイフンにまとめ、ラベルの飾り（`the …`、`… check`、`… verification`）を除去する —
+ * これでオーケストレーターの散文の揺れ（`build-and-test`、`build & test`、`the build-and-test check`）が
+ * すべて、ブリーフの `publicLabel` と同じ核に縮む。
  */
 function canonicalDimensionHead(s: string): string {
   return (
@@ -2699,6 +2705,11 @@ function canonicalDimensionHead(s: string): string {
       // separators BEFORE the hyphen collapse, or it canonicalises to
       // `buildandtest` while the derived set holds `build-and-test` — the
       // replaced regex accepted the tight form via `[-\s]?`.
+      //
+      // 日本語
+      // 前後に空白を付けて置換する: 詰めて書いたアンパサンド（`build&test`）はハイフンへのまとめより「前」に
+      // 区切りを得なければならない。さもないと `buildandtest` に正規化され、導出された集合が持つ
+      // `build-and-test` と一致しない — 置き換え前の正規表現は `[-\s]?` で詰めた形も受け付けていた。
       .replace(/&/g, ' and ')
       .replace(/[-\s]+/g, '-')
       .replace(/^the-/, '')
@@ -2706,7 +2717,7 @@ function canonicalDimensionHead(s: string): string {
   );
 }
 
-/** The fully separator-less spelling — the loosest form the old regex took. */
+/** The fully separator-less spelling — the loosest form the old regex took. （区切りを完全に除いた綴り — 古い正規表現が受け付けていた最も緩い形） */
 function squashedDimensionHead(s: string): string {
   return canonicalDimensionHead(s).replace(/-/g, '');
 }
@@ -2719,6 +2730,14 @@ function squashedDimensionHead(s: string): string {
  * extend the exemption, and every budget-stopped round on a large repo
  * would withhold the incremental anchor again: the full-diff re-review loop
  * this exemption exists to kill, back by way of a string.
+ *
+ * 日本語
+ * 免除される見出し。書き直すのではなくブリーフから「導出」する: ブリーフが `readsDiff: false` を設定して
+ * いるすべての役割を、その `publicLabel` で。ハードコードした見出しリストは、それが説明していた機械側の
+ * 唯一の正からずれていった — ラベル名の変更（あるいは差分を読まない 2 つ目の役割）があると免除が黙って
+ * 止まるか広がらず、大きなリポジトリで予算停止したすべてのラウンドが再び増分アンカーを保留してしまう:
+ * この免除が潰すために存在する「差分全体の再レビューのループ」が、文字列経由で復活するのである。
+ * 【補足】BRIEFS は lib/agent-briefs.ts で定義された各レビュー観点エージェントの定義。
  */
 const NON_DIFF_DIMENSION_HEADS: ReadonlySet<string> = new Set(
   Object.values(BRIEFS)
@@ -2728,6 +2747,9 @@ const NON_DIFF_DIMENSION_HEADS: ReadonlySet<string> = new Set(
 /** Squashed twins of the set above, for the separator-less prose spellings
  *  (`buildandtest`, `build andtest`) the replaced regex accepted via its
  *  optional separators — refusing them re-opened the anchor-withholding
+ * 【訳】上の集合の区切りを除いた双子。区切りの無い散文の綴り（`buildandtest`、`build andtest`）のためのもの。
+ * 置き換え前の正規表現はオプションの区切りによってこれらを受け付けていた — 拒否すると、稀な揺れに対して
+ * アンカー保留のコスト（安全だが高くつく方向）が再び発生した。
  *  cost on a rare variant, in the safe but expensive direction. */
 const NON_DIFF_DIMENSION_HEADS_SQUASHED: ReadonlySet<string> = new Set(
   [...NON_DIFF_DIMENSION_HEADS].map((h) => h.replace(/-/g, '')),
@@ -2742,6 +2764,14 @@ const NON_DIFF_DIMENSION_HEADS_SQUASHED: ReadonlySet<string> = new Set(
  * matched, and only against dimensions whose brief sets `readsDiff: false`
  * (English labels only — the entries are the orchestrator's English prose;
  * `publicLabelZh` is a rendering concern).
+ *
+ * 日本語
+ * この `unreviewedDimensions` エントリは、差分を読まない観点を名指しているか？
+ *
+ * エントリはオーケストレーターが書く散文で、スキルが文書化している形をとる: 観点の名前、続けて
+ * オプションで em ダッシュの後に自前の理由（`build-and-test — the integration suite never ran`）。
+ * 照合するのは見出しだけで、ブリーフが `readsDiff: false` を設定している観点とだけ照合する
+ * （英語のラベルのみ — エントリはオーケストレーターの英語の散文。`publicLabelZh` は描画側の関心事）。
  */
 export function isNonDiffDimensionGap(entry: string): boolean {
   const head = entry.split(/[—–-]{1,2}\s/)[0].trim();
@@ -2757,18 +2787,25 @@ export function isNonDiffDimensionGap(entry: string): boolean {
  * it, and a tag that survives to compose time is an entry no verifier ever
  * ruled on. Whitespace-tolerant only — the tag is prose the orchestrator
  * copies, and a re-wrap must not hide it.
+ *
+ * 日本語
+ * Step 5 のタグ。ループのマージ処理が書き込み・除去するのとまったく同じ形: 検証を通っていない
+ * エントリはこれを持ち、確認済みの判定がこれを除去する。compose の時点まで残ったタグは、どの検証者も
+ * 裁定しなかったエントリを意味する。空白の揺れだけは許容する — タグはオーケストレーターがコピーする
+ * 散文であり、折り返し直しで隠れてはならない。
  */
 const UNVERIFIED_FINDING_TAG_RE = /—\s*\[unverified\]/gi;
 
+// 【補足】行頭に Critical の接頭辞（CRITICAL_PREFIX）が無ければ付ける。
 function withMarker(line: string): string {
   return line.startsWith(CRITICAL_PREFIX) ? line : `${CRITICAL_PREFIX} ${line}`;
 }
 
-/** The plan's PR identity, when it names one — the base for comment anchors. */
+/** The plan's PR identity, when it names one — the base for comment anchors. （計画が PR を名指している場合の PR 識別子 — コメントアンカーの基点） */
 interface PrIdentity {
   ownerRepo: string;
   prNumber: string;
-  /** The host fetch-pr recorded for a non-default instance, else null. */
+  /** The host fetch-pr recorded for a non-default instance, else null. （既定以外の GitHub インスタンスの場合に fetch-pr が記録したホスト。それ以外は null） */
   host: string | null;
 }
 
@@ -2776,6 +2813,10 @@ interface PrIdentity {
  * The one rule for "this parsed plan names a PR" — the bilingual recovery
  * and the comment anchors both read it, so a hardening of plan-identity
  * validation lands once, not twice in this file.
+ *
+ * 日本語
+ * 「このパース済み計画は PR を名指している」の唯一の規則 — 二言語の回復とコメントアンカーの両方が
+ * これを読むので、計画の識別子検証を強化するときは、このファイル内で 2 か所ではなく 1 か所で済む。
  */
 function planPrIdentity(plan: unknown): PrIdentity | null {
   if (typeof plan !== 'object' || plan === null) return null;
@@ -2792,11 +2833,16 @@ function planPrIdentity(plan: unknown): PrIdentity | null {
   // The plan is a file on disk; hold a recorded host to the same standard
   // the rest of this surface applies (HOSTNAME_RE in setGhHost) before it
   // rides into a posted anchor URL.
+  //
+  // 日本語
+  // 計画はディスク上のファイルである。記録されたホストが投稿されるアンカー URL に乗る前に、この面の
+  // 他の箇所が適用するのと同じ基準（setGhHost の HOSTNAME_RE）を課す。
   const host =
     typeof p.host === 'string' && HOSTNAME_RE.test(p.host) ? p.host : null;
   return ownerRepo && prNumber ? { ownerRepo, prNumber, host } : null;
 }
 
+// 【補足】計画ファイルを読んで planPrIdentity() に渡す薄いラッパー。読み取り・パース失敗は null。
 function prIdentityFromPlan(planPath: string | undefined): PrIdentity | null {
   if (!planPath) return null;
   try {
@@ -2813,6 +2859,12 @@ function prIdentityFromPlan(planPath: string | undefined): PrIdentity | null {
  * `#discussion_r`, issue-level ones under `#issuecomment`. An entry that
  * already carries a markdown link is left alone: the model linked it itself,
  * and rewriting inside its link text would corrupt it.
+ *
+ * 日本語
+ * モデルが書いた未解決エントリ中の `comment 3733696855` は、PR ページ上で辿れないただの数字である。
+ * 計画の PR 識別子があれば、それを GitHub がすでに提供しているアンカーにできる — レビュースレッドの
+ * コメントは `#discussion_r`、issue レベルのコメントは `#issuecomment`。すでに Markdown リンクを持つ
+ * エントリには手を付けない: モデル自身がリンクしたのであり、リンクテキスト内を書き換えると壊れるからである。
  */
 function linkifyCommentRefs(text: string, pr: PrIdentity | null): string {
   if (!pr || text.includes('](')) return text;
@@ -2825,6 +2877,14 @@ function linkifyCommentRefs(text: string, pr: PrIdentity | null): string {
   // same spelling the reader's composeUrl prints, so one run cannot emit
   // two textual spellings of this PR page, and the github.com comparison
   // below sees the folded form.
+  //
+  // 日本語
+  // アンカーは PR が存在するインスタンスを指さなければならない: 計画が記録したホスト、なければこの実行で
+  // ルーティングされたホスト、なければ運用者がエクスポートした GH_HOST — `submit` が投稿に使うのと同じ
+  // 実効ホストの解決。github.com を既定にすると、GHE（GitHub Enterprise）のレビューのアンカーが 404 に
+  // なるか、同名の公開リポジトリの別の PR に飛んでしまう。綴りの正規化は共有の PR ページ用ヘルパーに
+  // 任せる（その doc が揺れを列挙している） — 読み手の composeUrl が出力するのと同じ綴りなので、一つの
+  // 実行がこの PR ページを 2 通りの綴りで出すことはなく、下の github.com との比較も畳まれた形を見る。
   const host = normalizeGhHostForUrl(
     resolveGhHost(pr.host ?? getGhHost()) ?? 'github.com',
   );
@@ -2835,6 +2895,13 @@ function linkifyCommentRefs(text: string, pr: PrIdentity | null): string {
   // Case-insensitive: the pipeline's own label is capitalized
   // (`**Issue-level comment**` in pr-context), and an entry echoing that
   // casing must still anchor under #issuecomment, not #discussion_r.
+  //
+  // 日本語
+  // github.com のコメント id は長いので、"comment" の後の短い数字は序数である可能性の方が高い。GHE
+  // インスタンスの id 空間は独自で短いことが多く、桁数の下限があるとそこでは機能が働かなくなる。
+  // 大文字小文字を区別しない: パイプライン自身のラベルは大文字始まり（pr-context の
+  // `**Issue-level comment**`）で、その大文字表記を真似たエントリも #discussion_r ではなく
+  // #issuecomment にアンカーしなければならない。
   const commentRef =
     host === 'github.com'
       ? /\b(issue-level )?comment (\d{6,})\b/gi
@@ -2845,6 +2912,12 @@ function linkifyCommentRefs(text: string, pr: PrIdentity | null): string {
   // comment** — … (comment 5199834809)`) carries its id apart from the
   // phrase — routed by adjacency alone, that id anchors under
   // #discussion_r, a link that can never resolve.
+  //
+  // 日本語
+  // アンカーの種類は一致ごとではなく「エントリ」ごとに決める: issue コメントの id とレビューコメントの id は
+  // 別々の id 空間であり、pr-context 自身の見出しの形（`**Issue-level comment** — … (comment 5199834809)`）を
+  // 真似た issue レベルのエントリは、id をその語句から離れた場所に持つ — 隣接だけでルーティングすると、
+  // その id は #discussion_r にアンカーされ、決して解決しないリンクになる。
   const issueLevelEntry = /\bissue(?:-level)?\s+comment\b/i.test(text);
   return text.replace(
     commentRef,
@@ -2866,6 +2939,15 @@ function linkifyCommentRefs(text: string, pr: PrIdentity | null): string {
  * Both callers already neutralized upstream through `quotedProse` (the
  * strip is idempotent); this copy is the list line's OWN guarantee, so a
  * caller that skips the upstream order cannot re-open the forgery.
+ *
+ * 日本語
+ * モデルが書いたエントリを、描画可能な 1 行のリスト行に平らにし、`comment <id>` 参照を PR のアンカーに
+ * リンクしたもの。エントリは 1 行のリスト項目として描画する: インデントされていない改行はリスト項目を
+ * 終わらせる（CommonMark）ので、複数行にわたるエントリは続きがリストの外へ漏れてしまう。コメント構文も
+ * 無効化する — さもないと引用された `<!-- qwen-review-… -->` リテラルが、パイプライン自身の読み手が走査する
+ * 生の本文に 2 つ目のマーカー出現を偽造してしまう（md-field.ts が、出荷された台帳マーカーの事例を記録
+ * している）。両方の呼び出し元は上流ですでに `quotedProse` を通して無効化している（除去は冪等）。この写しは
+ * リスト行自身の保証であり、上流の順序を飛ばす呼び出し元が偽造の穴を再び開けることはできない。
  */
 function asListLine(text: string, pr: PrIdentity | null): string {
   return linkifyCommentRefs(collapseToLine(stripCommentGrammar(text)), pr);
@@ -2912,6 +2994,39 @@ function asListLine(text: string, pr: PrIdentity | null): string {
  * step strictly shortens), so the result carries no comment grammar, no
  * marker line, no footer span and no trailing footer at once — the
  * closure a caller can rely on without knowing which strip ran last.
+ *
+ * 日本語
+ * モデルが書いたエントリが、そのまま本文に出る出口へ向かう途中の処理 — 2 つの無害化（sanitation）を
+ * 合成する「唯一の」順序で、3 つの出口（bodyCriticals、cannot-tell、duplicates）と台帳のタイトルに
+ * ついて一度だけ記述する。
+ *
+ * コメント構文は、帰属（attribution）の除去が走る「前に」無効化する。それらの除去は「表示上の」射影で
+ * 照合し、そこでは HTML コメントは丸ごと消えるので、`<!-- _— … via Qwen Code /review … -->` として包まれた
+ * 偽造フッターはどの除去からも見えない — そして連鎖の「後で」構文を無効化すると、まさにそのフッターを、
+ * 帰属を一切載せないために存在する帰属オフの投稿に、見えるテキストとして具現化してしまった
+ * （無効化前は包みが何も描画しなかった）。先に無効化すれば、フッターは連鎖が他と同様に除去する普通のテキストになる。
+ *
+ * 唯一の例外は無効化より前に走る: マーカー「行」の除去は、連鎖の中でコメント構文自体に作用する唯一の
+ * 除去であり（書き写された投稿済みコメントは末尾の `<!-- qwen-review … -->` を独立した行に持つ）、構文が
+ * 無効化された後では決して発火できない — その行は、これまでどおり落ちるのではなく見える語として投稿されて
+ * しまう。帰属オンではエントリを書かれたまま保つ。それがそのモードの約束である。
+ *
+ * 両モードとも末尾の除去で終わる。これは `submit` の投稿変換がすでに使っている形: 取り込み時は構文が
+ * 無効化される前にそれを実行しており、包まれて入ってきたフッターを見るのはこのパスだけだからである。
+ *
+ * このパスは何も変わらなくなるまで繰り返す。各半分が、もう片方が取り除いたばかりのものを再形成しうる
+ * ためで、順序付きの 1 回のパスではどちらの方向も閉じない。除去は「継ぎ合わせる（SPLICE）」:
+ * `x <!-‹span›- qwen-review-deferred --‹span›> y` から 2 つのフッター範囲を切り取ると、`<!-` と `- … --` と `>`
+ * がつながり、構文の除去が一度も見ていない生きた `<!-- qwen-review-deferred -->`（あるいは偽造された
+ * 台帳の開始）が投稿される。除去が走った時点では区切りが存在しなかったからである。そして無効化は
+ * 「つなげる（JOIN）」: `via Qwen<!-‹span›-Code /review` は除去で `Qwen<!--Code` になり、それが無効化されて
+ * フッターの語句 `via Qwen Code /review` になる — 連鎖はすでにそれを探し終えている。だから末尾に構文の
+ * 除去を足すだけ（安易な修正）では、偽造マーカーを偽造フッターと交換するだけである。連鎖中のどの除去も
+ * 入力を削るか、そのままにするかのどちらかで、長くするものは無いので、ループはエントリの長さ以内で
+ * 終わる。不動点（fixpoint）では各ステップが入力に対して恒等写像になる（変化するステップは厳密に短くする）
+ * ので、結果はコメント構文・マーカー行・フッター範囲・末尾フッターのどれも同時に持たない — どの除去が
+ * 最後に走ったかを知らなくても呼び出し側が頼れる閉包（closure）である。
+ * 【補足】`for (;;)` は無限ループで、next === current（変化なし＝不動点）になったときに return で抜ける。
  */
 function quotedProse(text: string, attribution: boolean): string {
   let current = text;
@@ -2942,6 +3057,19 @@ function quotedProse(text: string, attribution: boolean): string {
  * `_— m via Qwen<!-‹span›-Code /review_` — projects as visible prose
  * as written yet strips to nothing at the exit, and would post as an
  * empty body Critical that still counts toward REQUEST_CHANGES.
+ *
+ * 日本語
+ * エントリが、そのまま本文に出る出口から「何も無い」ものとして投稿されるかどうか —
+ * `ingestBodyCriticals` と cannot-tell の取り込みが共有するゲートで、両者が互いにも描画側とも
+ * ずれないよう一度だけ記述する。
+ *
+ * 2 つの射影の両方で拒否する: 書かれたままのエントリを帰属オフの除去連鎖に通したもの（マーカーだけ・
+ * コメントだけの起草は、出口が後で何をしようと見えない足場にすぎない — `submit` のゲートが拒否する形）と、
+ * 出口自身の閉包 `quotedProse` に通したもの。後者は前者からは導かれない: 閉包はコメント構文を無効化し、
+ * それで露出したものに対して連鎖を再実行するので、コメント構文で分割されたフッター
+ * （`_— m via Qwen<!-‹span›-Code /review_`）だけで成り立っているエントリは、書かれたままでは見える散文として
+ * 射影されるのに出口では何も無くなるまで除去され、REQUEST_CHANGES には数えられる空の本文 Critical として
+ * 投稿されてしまう。
  */
 function rendersAsNothingAtExit(entry: string): boolean {
   return (
@@ -2961,6 +3089,14 @@ function rendersAsNothingAtExit(entry: string): boolean {
  * approves the very thing it is asking about. The Chinese half carries a
  * count and a pointer instead of duplicating the untranslatable English
  * list — on #8388 that duplication alone doubled the body.
+ *
+ * 日本語
+ * 未解決の既存 Critical のブロック。空白区切りの段落ではなく Markdown のリストにする: #8388 で投稿された
+ * 本文は、これを 31 件つなげて読めない壁にしてしまった。最初の ` — ` の後の理由がまったく同じエントリは、
+ * 理由を一度だけ述べて対象を列挙する一つの印付きグループにまとめる — 未レビューの文がすでに行っている、
+ * 繰り返しを消すのと同じ手法。何も落とさない: すべての対象と、異なる理由はすべて引き続き描画される。
+ * 一つを消すことこそ、レビューが自分で問うているものそのものを承認してしまう経路だからである。中国語の
+ * 半分は、翻訳できない英語のリストを複製する代わりに件数と参照先を持つ — #8388 ではその複製だけで本文が倍になった。
  */
 function formatCannotTell(
   cannotTell: string[],
@@ -2977,6 +3113,14 @@ function formatCannotTell(
     // first — a leading space used to leak the marker past this strip into
     // the posted body), and the strip is iterative — a looping model drafts
     // stacked markers and a single slice posts the second one.
+    //
+    // 日本語
+    // エントリは潰された状態（各 1 リスト項目）で届く。帰属なしのエントリは不動点まで繰り返す完全な無害化を
+    // 通す — エントリは正規のフッターを持たない本文に引用されるので、どこかに残ったフッターやマーカーが
+    // 投稿の唯一の帰属になってしまう — コメント構文はその「前に」無効化する（順序が重要な理由は
+    // `quotedProse` に書いてある）。マーカーの検査は `severityOf` を通す（先にトリムする — 先頭の空白のせいで
+    // マーカーがこの除去をすり抜けて投稿本文に漏れていた）。除去は反復的 — ループするモデルはマーカーを
+    // 重ねて起草し、1 回切り取るだけでは 2 つ目が投稿される。
     const source = quotedProse(raw, attribution);
     const unmarked =
       severityOf({ body: source }) === null
@@ -2986,9 +3130,13 @@ function formatCannotTell(
     // A dangling ` — ` with nothing after it is reasonless — an empty-string
     // reason would become a group key and render `2 entries — :`. The bound
     // strands the separator the same way when a cut lands right after it.
+    //
+    // 日本語
+    // 後に何も無いぶら下がった ` — ` は理由なしである — 空文字列の理由はグループのキーになり
+    // `2 entries — :` と描画されてしまう。上限による切断も、切れ目が区切りの直後に来れば同じように区切りを取り残す。
     const subject = line.replace(/ —\s*…$/, '…').replace(/ —$/, '');
     const idx = subject.indexOf(' — ');
-    // `|| null`: reasonless entries never spawn the empty group key.
+    // `|| null`: reasonless entries never spawn the empty group key. （`|| null`: 理由なしのエントリが空のグループキーを生むことはない）
     return idx === -1
       ? { head: subject, reason: null }
       : {
@@ -2998,6 +3146,10 @@ function formatCannotTell(
   });
   // Grouped on the exact reason text, in first-appearance order. A reasonless
   // entry stays its own item — there is nothing to share.
+  //
+  // 日本語
+  // 理由のテキストの完全一致でグループ化し、初出順に並べる。理由なしのエントリは単独の項目のまま
+  // — 共有するものが無いから。
   interface Group {
     reason: string | null;
     heads: string[];
@@ -3017,12 +3169,20 @@ function formatCannotTell(
   const lines: string[] = [];
   // The marker is the attributed template's severity signal; an unattributed
   // post lists the unresolved entries without it.
+  //
+  // 日本語
+  // マーカーは帰属ありのテンプレートでの重大度の信号。帰属なしの投稿では、マーカー無しで未解決エントリを列挙する。
   const marker = attribution ? `${CRITICAL_PREFIX} ` : '';
   for (const { reason, heads } of groups) {
     // Escaped per rendered LINE (see the duplicate list): `</li>` closes a
     // `<details>` but not a RAWTEXT element, so one `<textarea>` in an
     // entry folded the rest of the body away (#9940 review, round 30
     // reverse audit).
+    //
+    // 日本語
+    // 描画される「行」ごとにエスケープする（重複一覧を参照）: `</li>` は `<details>` を閉じるが RAWTEXT 要素は
+    // 閉じないので、エントリ中の `<textarea>` 1 つで本文の残りが折りたたまれて消えた（#9940 のレビュー、
+    // ラウンド 30 のリバース監査）。
     if (heads.length === 1) {
       lines.push(
         escapeTagOpeners(
@@ -3036,6 +3196,7 @@ function formatCannotTell(
       );
     }
   }
+  // 【補足】戻り値は Bi 型（{ en, zh }）。本文は英語と中国語（zh）の二言語で組み立てられ、後で一つに折り込まれる。
   return {
     en: `Unresolved, please confirm:\n\n${lines.join('\n')}`,
     zh: `未决，请确认：共 ${cannotTell.length} 条（原文未翻译，列表见上方英文部分）。`,
@@ -3047,6 +3208,12 @@ function formatCannotTell(
 // must never pass is a PRESENT field of the wrong shape: `undefined + 1` is
 // NaN, and NaN fails both `c >= 1` and `s >= 1`, which once turned a
 // body-Critical-only input into an APPROVE that dropped the only blocker.
+//
+// 日本語
+// 入力はモデルが書いた JSON として届き、スキルは該当しないフィールドを省くよう指示している — だから欠落は
+// 正常で、ゼロ/空を意味する。決して通してはならないのは、形の違う「存在する」フィールドである:
+// `undefined + 1` は NaN で、NaN は `c >= 1` も `s >= 1` も満たさない。これがかつて、本文 Critical だけの
+// 入力を、唯一のブロッカーを落とした APPROVE に変えてしまった。
 function toCount(value: unknown, field: string): number {
   if (value === undefined || value === null) return 0;
   // The Step 7 prose prescribes a COUNT for these fields —
@@ -3054,6 +3221,11 @@ function toCount(value: unknown, field: string): number {
   // revisions wrote the LIST of discarded items and used to die at this gate
   // after hours of analysis. Its length IS the count, so count it rather than
   // refuse: `[]` is zero, `["a", "b"]` is two.
+  //
+  // 日本語
+  // Step 7 の散文はこれらのフィールド — とりわけ `suggestionsDiscarded` — に「件数」を規定しているが、
+  // 古いスキルの版に従った実行は破棄項目の「リスト」を書き、何時間もの分析の後にこのゲートで落ちていた。
+  // その長さこそが件数なので、拒否せず数える: `[]` は 0、`["a", "b"]` は 2。
   if (Array.isArray(value)) return value.length;
   if (typeof value !== 'number' || !Number.isInteger(value) || value < 0) {
     throw new TypeError(
@@ -3069,6 +3241,12 @@ function toCount(value: unknown, field: string): number {
  * boundary that merges into a count without owning the refusal — submit's
  * Aone anchor gate — decides "merge or leave for compose" through the SAME
  * acceptance table, so the two reads can never drift.
+ *
+ * 日本語
+ * `toCount` の受け入れ判定を全域関数（total function）にしたもの: `toCount` が値を受け入れるならその件数、
+ * 例外を投げるなら undefined。この境界の「外」で、拒否の責任を持たずに件数へマージする呼び出し側 —
+ * submit の Aone アンカーゲート — は、「マージするか compose に任せるか」を「同じ」受け入れ表で決めるので、
+ * 2 つの読みがずれることはない。
  */
 export function tryToCount(value: unknown): number | undefined {
   try {
@@ -3078,6 +3256,7 @@ export function tryToCount(value: unknown): number | undefined {
   }
 }
 
+// 【補足】文字列配列フィールドの境界検証。欠落は空配列、形が違えば TypeError。
 function toStringList(value: unknown, field: string): string[] {
   if (value === undefined || value === null) return [];
   if (!Array.isArray(value) || value.some((v) => typeof v !== 'string')) {
@@ -3088,6 +3267,11 @@ function toStringList(value: unknown, field: string): string[] {
   // A copy. The caller's array is not ours to push into, and coverage-derived
   // entries are appended to these lists — a programmatic caller that reused one
   // across two calls would find the first call's caps in the second.
+  //
+  // 日本語
+  // コピーを返す。呼び出し側の配列にこちらが push してよいわけではなく、カバレッジから導出したエントリは
+  // これらのリストに追加される — 2 回の呼び出しで同じ配列を使い回すプログラム的な呼び出し側は、
+  // 1 回目の上限が 2 回目に残っているのを見ることになる。
   return [...(value as string[])];
 }
 
@@ -3103,6 +3287,16 @@ function toStringList(value: unknown, field: string): string[] {
  * transcribed from earlier rounds' posted findings, and every attribution-on
  * round posts visible prefixes — a surviving marker or forged attribution
  * line here would be the only attribution the post carries.
+ *
+ * 日本語
+ * モデルが書いたリストフィールド 1 つを描画用に正規化したもの。エントリは投稿本文の正規フッターの上に
+ * 描画されるので、各エントリから移動してきたフッターを除去する — 組み立てた本文に対してではなくエントリ
+ * ごとに: `$` アンカーの除去正規表現はフッターが付け足される前の、エントリの末尾しか見ず、エントリ内の
+ * 偽造フッターは、そうしなければ正規フッターの真上に投稿されてしまう。正規化して何も残らないエントリは
+ * 落とすので、フィールドの件数が描画された一覧より多く主張することはない。帰属オフの経路は、他の帰属オフ
+ * 本文部品と同様に不動点まで繰り返す連鎖全体を通す: 重複エントリは前のラウンドの投稿済み指摘から
+ * 書き写されたもので、帰属オンのラウンドはすべて見える接頭辞を投稿する — ここで残ったマーカーや偽造
+ * 帰属行は、投稿が持つ唯一の帰属になってしまう。
  */
 function strippedList(
   input: ComposeReviewInput,
@@ -3118,6 +3312,11 @@ function strippedList(
 // model-written, and a stringified `"false"` is truthy — it once stood to
 // fire the downgrade sentence on a review that was never downgraded, and to
 // publish the diff-only warning on a run that fetched its context fine.
+//
+// 日本語
+// 真偽値も件数と同じ境界の扱いを受ける: JSON はモデルが書いたもので、文字列化された `"false"` は truthy
+// （真と評価される）— かつて、格下げされていないレビューで格下げの文を出し、コンテキストを問題なく
+// 取得した実行で「差分のみ」の警告を公開しかけたことがある。
 function toBool(value: unknown, field: string): boolean {
   if (value === undefined || value === null) return false;
   if (typeof value !== 'boolean') {
@@ -3128,6 +3327,15 @@ function toBool(value: unknown, field: string): boolean {
   return value;
 }
 
+// 【補足】このモジュールの中心関数。ComposeReviewInput（モデルの状態 + CLI 境界が数えた値）から
+// ComposeReviewResult（GitHub に投稿する event と body、ほか付随情報）を決定的に計算する。
+// 呼び出し元: このファイル下部の composeReviewCommand ハンドラー（`qwen review compose-review`）と、
+// submit.ts（投稿直前に同じ計算をやり直す）。大まかな流れ:
+// 1. 前ラウンドの台帳事実（prevLedgerFacts）を一度だけ読み、ラウンド番号・streak 等を確定する。
+// 2. 収束（churn / flat-trend）の判定と、クリティカル下限の強制（floorEnforcedReroute）。
+// 3. 件数（C / S）と各種上限（カバレッジ、検証、lint など）からイベントを決める。
+// 4. composeReviewBody() で二言語の本文を組み立て、予算内に収め、台帳マーカーを付ける。
+// `cliVersion = 'unknown'` のような既定値付き引数は、Java のオーバーロードの代わりになる。
 export function composeReview(
   input: ComposeReviewInput,
   cliVersion = 'unknown',
@@ -3138,6 +3346,12 @@ export function composeReview(
    * exports. The marker's anchor certifies with THIS, never with the
    * model-written state field alone; `input.modelId` is the fallback for
    * runs no session published. Undefined in tests that call this directly.
+   *
+   * 日本語
+   * ランタイムが現在アクティブとして公開しているモデルの識別子 — `QWEN_CODE_MODEL`。2 つの CLI 境界が、
+   * セッションがエクスポートした環境から注入する。マーカーのアンカーは、モデルが書いた状態フィールド
+   * 単独ではなく「これ」で認証する。`input.modelId` は、どのセッションも公開しなかった実行のための代替。
+   * これを直接呼ぶテストでは undefined。
    */
   runtimeModelId?: string,
 ): ComposeReviewResult {
@@ -3147,6 +3361,12 @@ export function composeReview(
   // one review. The approach baseline and the previous volume ride out of
   // the same read for the same reason — a marker pairing one round's number
   // with another's baseline or count is a record nobody can read back.
+  //
+  // 日本語
+  // 読み込みは一度、ラウンドも一つ: 先送り提案の節と台帳マーカーの両方がこのラウンドを名指すので、
+  // それぞれがサイドファイルを自分で読むと、compose の途中での更新により一つのレビューに 2 つの異なる
+  // ラウンド番号が公開されうる。アプローチの基準線と前回の量も、同じ理由で同じ読み込みから取り出す —
+  // あるラウンドの番号と別のラウンドの基準線や件数を組み合わせたマーカーは、誰も読み戻せない記録である。
   const prevFacts = prevLedgerFacts(input.planPath, runtimeModelId);
   const prevRound = prevFacts.round;
   // The convergence verdict, decided HERE — beside the one side-file read
@@ -3170,6 +3390,24 @@ export function composeReview(
   // measured. Refused as no census at all — the streak carries, exactly as
   // absence does — or a round that reported nothing could file the
   // non-convergence blocker on the model's say-so alone.
+  //
+  // 日本語
+  // 収束の判定は「ここで」— `prevRound` を所有する唯一のサイドファイル読み込みの横で — 決め、本文組み立て
+  // 処理の中では決して決めない。これにより、このラウンドの番号・streak・集計が、食い違う 2 回の読み込みから
+  // 来ることはない。
+  //
+  // 3 つの状態があり、説明する価値があるのは真ん中のもの:
+  // 基準を超える → streak が進み、起票（filing）の基準に達しうる。
+  // 基準を下回る → streak はリセットされる: 収束したラウンドはそう言う。
+  // 測定されていない → streak は持ち越され（CARRIED）、進みもリセットもされない。
+  // 欠落はこの実行についての事実 — PR 以外のターゲット、このフィールドより古いスキルの版、ラウンドが検証
+  // できなかった年齢の基準 — であり、それを「収束中」と読むと、測定できないラウンド 1 回で PR についての
+  // 有効な主張が消されてしまう。
+  // 集計はこのトリガーのうちモデルが書く半分なので、何かを作動させる前にモジュールの片側の突き合わせを
+  // 受ける: 「新規（FRESH）」の指摘は、このラウンドが「報告する」もの — インラインの起草、本文 Critical、
+  // 先送り — としてしか存在しないので、3 経路すべてを合わせた報告総数を超える分母は、このラウンドが
+  // 測定できたはずのない集計である。集計なしとして拒否する — 欠落と同様に streak は持ち越される —
+  // さもないと、何も報告しなかったラウンドが、モデルの言い分だけで非収束ブロッカーを起票できてしまう。
   const reportedThisRound =
     (Array.isArray(input.draftedComments) ? input.draftedComments.length : 0) +
     (Array.isArray(input.bodyCriticals) ? input.bodyCriticals.length : 0) +
@@ -3194,6 +3432,21 @@ export function composeReview(
   // the fresh <= reported cross-check and mint the non-convergence blocker
   // over a round that measured nothing. Refused as null so the streak
   // CARRIES rather than resets, like the other two.
+  //
+  // 日本語
+  // ラウンド 1 には、その修正が何かを誘発しえた前ラウンドが無いので、そこでの集計は `churnCensusOf` が
+  // `induced > fresh` について拒否するのと同じ「ありえない形」である — `prevLedgerFacts` のラウンド 0 の
+  // streak ガードと対称に拒否する。正当なラウンド 1 の集計は `induced = 0` しか持ちえず、それは基準に
+  // 決して達しないので、これでどの判定も変わらない。
+  // context-unavailable はもう一つの測定不能な状態: fix-induced テストの年齢の被演算子はコンテキスト無しでは
+  // 計算できないので、その下で提示された集計は、「測定済み」を定義する機械的なテストから来たはずがない。
+  // SKILL はそこではラウンドにフィールドを省くよう指示している。この拒否はモジュール側の半分で、ラウンド 1
+  // と対称 — その場合、欠落は streak を持ち越す。測定されていないラウンドはまさにそうあるべきである。
+  // 停止の再裁定は 3 つ目の測定不能な状態: エージェントは走っていないので、このラウンドの何も新規/誘発の
+  // 内訳を導出できない — 投稿されるエントリはすべて、付与処理自体が「新規ではない」と証明する、id を
+  // 持ち回った再主張である。まさにそれが、モデルが書いた集計に fresh <= reported の突き合わせを満たさせ、
+  // 何も測定していないラウンドで非収束ブロッカーを発行させてしまった。他の 2 つと同様、streak がリセット
+  // ではなく持ち越されるよう null として拒否する。
   const readCensus =
     prevRound === 0 ||
     input.contextUnavailable === true ||
@@ -3212,6 +3465,12 @@ export function composeReview(
   // Resetting it instead zeroed a standing claim on the looping shape this
   // exists for: above-bar rounds alternating with small ones never reached
   // the filing bar.
+  //
+  // 日本語
+  // 最小値未満は欠落と同様に持ち越す: CHURN_MIN_FRESH 未満の集計は測定できなかったラウンドである —
+  // 2〜3 件の指摘に対する比率は端数であって傾向ではない — そして測定できなかったラウンドは、フィールドの
+  // 約束どおり、件数を足さずに持ち越す。代わりにリセットすると、これが対象とするループの形で有効な主張が
+  // ゼロにされた: 基準超えのラウンドと小さいラウンドが交互に来ると、起票の基準に決して達しなかった。
   const churnRounds = churnAbove
     ? Math.min(prevFacts.churnRounds + 1, LEDGER_MAX_ROUND)
     : churnCensus === null || churnCensus.fresh < CHURN_MIN_FRESH
@@ -3229,6 +3488,17 @@ export function composeReview(
   // guard is what keeps the blocker off it. Reaching the bar still takes at
   // least two above-bar rounds — carrying never adds — so a filed blocker
   // always has its two counted rounds behind it.
+  //
+  // 日本語
+  // 起票には「このラウンド」が基準を超えていることが必要 — 単に streak があるだけでも、任意の集計の横に
+  // streak があるだけでもだめ。streak は投稿済みのレビュー本文から来るが、それは別アカウントが書き込める面で
+  // あり、他に何の条件も無い偽造 `churnRounds` は任意の PR をブロックできてしまう。このラウンド自身の集計が
+  // 基準を超えていることを要求すれば、偽造でできる最悪の事態に上限ができる。最小値未満の集計が streak を
+  // 持ち越すようになった今、明示的な `churnAbove` は重要な役割を担う: 基準に達した持ち越し streak が 3 件の
+  // 指摘の集計の横にあると、このラウンドが何も測定していないのに `churnCensus && churnRounds >=
+  // CHURN_STREAK_TO_FILE` を満たしてしまい、このガードがブロッカーをそこから遠ざけている。基準に達するには
+  // 依然として少なくとも 2 回の基準超えラウンドが必要 — 持ち越しは決して足さない — ので、起票された
+  // ブロッカーには常に数えられた 2 ラウンドが裏にある。
   const nonConvergence =
     churnAbove && churnCensus && churnRounds >= CHURN_STREAK_TO_FILE
       ? nonConvergenceCritical(
@@ -3242,6 +3512,11 @@ export function composeReview(
   // floor's early trigger below and the rendered diagnosis — and two
   // hand-built copies of one recovery is the drift class this file's header
   // exists to prevent.
+  //
+  // 日本語
+  // 収束信号が読む形での前ラウンド。`composeReviewBody` の呼び出しから外へ引き上げたのは、今は「2 つ」の
+  // 利用側 — 下の下限の早期トリガーと描画される診断 — がこれを読むからで、一つの復元を手作業で 2 回
+  // 組み立てるのは、このファイルのヘッダーが防ぐために存在する「ずれ」の類である。
   const prevForConvergence = {
     ...(prevFacts.posted === undefined ? {} : { posted: prevFacts.posted }),
     findings: prevFacts.findings,
@@ -3289,6 +3564,29 @@ export function composeReview(
   // (its recovered ledger could not be re-vouched), so it neither advances
   // nor — while pinned — releases: the latch survives the blip, and the
   // floor's own context-unavailable arm stays disengaged for that round.
+  //
+  // 日本語
+  // 平坦傾向の streak（#9903）: このラウンドの初出指摘の割合は下がっているか？ 唯一の `diagnoseConvergence`
+  // の記述 — 本文の描画にも使う同じ関数で、書き直した述語ではない — を通して、付け替え「前」の起草に対して
+  // 測る。streak を「進められる」ラウンドはどれも、前ラウンドを下限オープンの下で実行している（`c` の前ラウンドは
+  // 傾向自身の `floorChanged` ガードに引っかかる）ので、進めるラウンドではそこでも付け替えは起きておらず —
+  // 測定と描画される診断は一つの基準を共有する。両者が異なる唯一のラウンドは「発動する」ラウンドそのもの:
+  // この測定はまだ起草集合全体を見るが、強制は本文の描画前にそれを削る — そして `floorChanged` ガードが
+  // 描画される傾向を沈黙させるので、その差が矛盾しうる数字を公開することはない。
+  //
+  // 3 つの状態があり、意図的に churn の streak より単純: 発火したラウンドは進め、それ以外のラウンドは
+  // リセットする — 「測定なしなら持ち越し」は無い。ここで安くつく誤りは streak が消えること（発動が 1 回
+  // 遅れる）であって、誤った streak（不十分な証拠で Suggestion が黙って先送りされる）ではないからである。
+  // 傾向はこのラウンドの下限をオープンとして計算する: 下限を閉じうるのはトリガーなので、その `floorChanged`
+  // ガードはトリガー前の姿勢と比較しなければならない — そして閉じた状態で投稿した前ラウンドは本当に比較
+  // 可能な点ではなく、ガードが自らそれを言う。
+  //
+  // 基準を超えた streak は再測定せず「固定（PINNED）」する: 発動した下限は新規の Suggestion を先送り経路へ
+  // 移すので、投稿集合の傾向が静かになるのは、まさに下限が働いているからである — 再測定すると発動の次の
+  // ラウンドで解除してしまい、ガードの姿勢比較は周期 2 でばたつかせる。固定はラッチ（latch）である:
+  // 発動は記録された streak の上で保持され、いずれラウンド 6 の規則が引き継ぐ。context-unavailable のラウンドは
+  // ここでは何も測定しない（復元した台帳を再保証できない）ので、進めることも — 固定中は — 解除することもない:
+  // ラッチは一時的な不調を乗り越え、そのラウンドでは下限自身の context-unavailable 分岐は解除されたままになる。
   const prevFlat = prevFacts.flatRounds;
   const flatLatched = prevFlat >= FLAT_STREAK_TO_ENGAGE;
   // The measurement is gated where the arm is gated: the trigger lives ONLY
@@ -3304,6 +3602,16 @@ export function composeReview(
   // direction the error asymmetry above excludes. Absence folds to `auto`
   // exactly as `criticalFloorKind` does; an unrecognisable floor is a
   // posture this module cannot read and advances nothing — fail open.
+  //
+  // 日本語
+  // 測定は分岐が条件付けされているのと同じ場所で条件付けする: トリガーは `auto` 分岐の中にしか無く、運用者が
+  // 明示的な下限で実行したラウンドは、auto 姿勢が許可した測定ではない。`suggestion` は姿勢をオフにし、
+  // `critical` は傾向が読む投稿集合を抑え込む — だが下の測定はどちらも見えない。このラウンドの下限が
+  // オープンであるかのように傾向を計算し、マーカーの語彙には `suggestion` を表す文字が無い（どちらも `o` を
+  // 刻み、傾向の `floorChanged` ガードはマーカーが記録したものしか比較しない）からである。条件付けしないと、
+  // そのようなラウンドが streak を進め、ラッチは運用者が明示的に姿勢から外したラウンドに基づいて発動して
+  // しまう — 上の誤りの非対称性が排除する「誤った発動」の方向。欠落は `criticalFloorKind` と同様に `auto` に
+  // 畳み込む。認識できない下限はこのモジュールが読めない姿勢であり、何も進めない — フェイルオープン。
   const foldedFloor = normalizeSeverityFloor(input.severityFloor);
   const floorIsAuto =
     foldedFloor === 'auto' ||
@@ -3317,6 +3625,9 @@ export function composeReview(
       round: Math.min(prevRound + 1, LEDGER_MAX_ROUND),
       // Only the trend matters below; the diagnosis's display volume is
       // filled from the posting set inside `composeReviewBody`.
+      //
+      // 日本語
+      // 下で意味があるのは傾向だけ。診断の表示用の量は `composeReviewBody` 内で投稿集合から埋める。
       posted: Array.isArray(input.draftedComments)
         ? input.draftedComments.length
         : 0,
@@ -3339,6 +3650,14 @@ export function composeReview(
   // The plan's own posture record (#10104) — the third evidence source the
   // resolution reads, so a fix-audit round's posting bar can never disagree
   // with the shape it already ran.
+  //
+  // 日本語
+  // 下限は、何かを組み立てたり数えたりする前に強制する: 下流のすべて — 件数、本文、台帳マーカー — は
+  // 実際に投稿される集合を記述しなければならない。`contextUnavailable` はここでは緩く読む（`=== true`）。
+  // 正式な形の検査は `composeReviewBody` に残す。それは直後に同じ入力に対して実行され、どちらにせよ同じ
+  // TypeError を投げる。
+  // 計画自身の姿勢の記録（#10104） — 解決処理が読む 3 つ目の証拠源。これにより fix-audit ラウンドの投稿基準が、
+  // すでに実行した形と食い違うことはない。
   const fixAuditPlan = fixAuditShapeFacts(input.planPath) !== null;
   const reroute = floorEnforcedReroute(
     input.severityFloor,
@@ -3351,6 +3670,10 @@ export function composeReview(
   // The one resolution, read by the enforcement above and reported by the
   // diagnosis below — and stamped into this round's marker, so the NEXT round
   // can tell a posture change from a loop that will not settle.
+  //
+  // 日本語
+  // 唯一の解決結果。上の強制が読み、下の診断が報告する — そしてこのラウンドのマーカーに刻まれるので、
+  // 「次の」ラウンドは姿勢の変化と収束しないループを区別できる。
   const floorKind = criticalFloorKind(
     input.severityFloor,
     input.contextUnavailable === true,
@@ -3368,6 +3691,14 @@ export function composeReview(
   // Suggestions in full), but it is not a fact the body may leave implied:
   // the same run states the reduction it made, so it states what licensed
   // the reduction's posting half.
+  //
+  // 日本語
+  // その解決を許可しているのが計画（PLAN）自身の記録「だけ」かどうか（#10136 ラウンド 23）。計画は CLI が
+  // 書いた内容だが、そのパスはモデルが書く — だから `authorization.ts` はそれにホスト識別の軸を埋めさせない —
+  // ので、CLI 側の事実を読む分岐が同じ答えに達しなかった場合、許可はモデルのパスが書き換えうるファイルに
+  // 依存している。それは意図した挙動だが（代替は、姿勢を前提にカバレッジを狭めたラウンドが Suggestion を
+  // 全部投稿すること）、本文が暗黙のままにしてよい事実ではない: 同じ実行が自分の行った縮小を述べるので、
+  // その縮小の投稿側の半分を何が許可したかも述べる。
   const planOnlyFloorLicence =
     floorKind !== undefined &&
     fixAuditPlan === true &&
@@ -3378,6 +3709,8 @@ export function composeReview(
       signalEngaged,
       false,
     ) === undefined;
+  // 【補足】effective は下限強制で一部の起草コメントを取り除いた後の入力。以降の件数・本文・台帳はすべてこれを使う
+  // （スプレッド構文 `{ ...input, ... }` で元の input を変更せずに新しいオブジェクトを作る＝イミュータブルな更新）。
   let effective = input;
   if (reroute.indices.length > 0) {
     const drop = new Set(reroute.indices);
@@ -3397,6 +3730,14 @@ export function composeReview(
       // the reduced posting set. Clamped: a caller whose count already
       // disagreed with its drafts must degrade to a wrong-but-composable
       // zero, never to a toCount refusal that loses the round.
+      //
+      // 日本語
+      // 継ぎ目の件数は境界が強制前の起草から導出したもの。残った集合と一致させる — 重大度ごとに、付け替えが
+      // その重大度で移したエントリの数だけ減らす。Critical 分岐（#10291）もブロッカーを移すので、移した Critical を
+      // まだ数えている `C` は、本文が先送りと記録している指摘でブロックしてしまう。`toCount` が受け付ける両方の形
+      // — 数値と、長さで数える旧来のリスト形式 — を調整する。さもないと配列形の継ぎ目は調整を飛ばし、件数が
+      // 縮小した投稿集合と食い違う。下限 0 でクランプする: 件数がすでに起草と食い違っていた呼び出し側は、
+      // ラウンドを失う toCount の拒否ではなく、誤っているが組み立て可能なゼロに劣化しなければならない。
       ...adjustedSeam(
         'suggestionsInline',
         input.suggestionsInline,
@@ -3413,6 +3754,11 @@ export function composeReview(
   // three consumers share one id space — the marker that stamps it, the
   // closure mint below, and the successor-chain check inside the diagnosis,
   // which reads this round's findings as the build stamped them.
+  //
+  // 日本語
+  // 投稿される作業リストを、マーカーの中ではなくここで「一度だけ」作る: 3 つの利用側が一つの id 空間を共有する
+  // — それを刻むマーカー、下のクローズの発行、そして診断内の後継チェーンの検査（このラウンドの指摘を、
+  // 構築処理が刻んだとおりに読む）。
   const carriedWorkList = {
     ids: new Set(prevFacts.findings.map((f) => f.id)),
     // A round that recovered NO predecessor knows nothing about which ids
@@ -3420,6 +3766,11 @@ export function composeReview(
     // round on a machine with no side file is the ordinary case — so it
     // cannot call a claimed id a stray. Only a recovered, untruncated list
     // is evidence of absence.
+    //
+    // 日本語
+    // 前ラウンドを一切復元できなかったラウンドは、どの id が本物だったかについて何も知らない — id 空間は
+    // 環境をまたいで共有され、サイドファイルの無いマシンでの最初のラウンドはごく普通のケース — ので、主張された
+    // id を迷子（stray）とは呼べない。「無いこと」の証拠になるのは、復元され切り詰められていないリストだけ。
     complete: prevRound > 0 && !prevFacts.truncated,
   };
   // The enforcement reading, computed ONCE for the three consumers that act
@@ -3427,6 +3778,11 @@ export function composeReview(
   // deferral split in the ledger build and the body read it here, and the
   // mechanism-health check reports it — so no two can resolve the floor
   // differently within one compose.
+  //
+  // 日本語
+  // 強制側の読みを、それに基づいて動く 3 つの利用側のために「一度だけ」計算する — 上の付け替えは
+  // `floorEnforcedReroute` を通して読み、台帳構築と本文での先送りの振り分けはここで読み、仕組みの健全性
+  // チェックはそれを報告する — これにより、一つの compose の中で 2 つの利用側が下限を異なって解決することはない。
   const floorInEffect = criticalFloorInEffect(
     input.severityFloor,
     input.contextUnavailable === true,
@@ -3460,6 +3816,21 @@ export function composeReview(
   // that could not show it READ the diff — or that publicly answered
   // "cannot tell" on a Critical — cannot support it. In all of them the
   // mint stays silent rather than guesses — thin history stays silent.
+  //
+  // 日本語
+  // このラウンドが発行するクローズ（#9905）: 前の作業リストの Critical のうち、このラウンドが再投稿しないもの —
+  // `fixed` も `superseded` もクローズと読み、位置の差分以上のものは要らない。発行するのは、投稿集合に
+  // 無いことが「fixed と裁定された」を「意味する」場合だけ — アンカーが適用するのと同じ誠実さの規則を一段下の
+  // 利用側に適用し、兄弟の `openCriticals` ゲートが同一の推論に適用するのと「同じ」条件を使う:
+  // 部分的な（PARTIAL）前リスト（消えた id は裁定ではなくバイト予算のせいかもしれない）、純粋に他者の
+  // （PURE-FOREIGN）リスト（エントリはこのアカウントのものを短くしたものではなく見知らぬ人のもの、#9526）、
+  // そして匿名で採用された（ANONYMOUSLY ADOPTED）リスト — ファイルの指摘が保証する識別子なしに採用された
+  // という永続化の継ぎ目の機械可読な記録で、純粋に他者のものとまったく同じようにこの推論を通り抜けてしまう。
+  // アンカーのフェイルクローズ述語 — `anchorFailsClosed(cappedBy, scopeUnproven, …)` — はクローズも拘束する。
+  // これは `cappedBy` と `scopeUnproven` が分かる診断とマーカーの時点で行う（この関数は本文がそれらを計算する
+  // 前に戻る）: クローズは「fixed と裁定された」という推論であり、差分を読んだことを示せなかったラウンド —
+  // あるいは Critical に公然と「cannot tell」と答えたラウンド — はそれを支えられない。これらすべての場合で、
+  // 発行は推測せず沈黙する — 薄い履歴は沈黙する。
   const postedIds = new Set(postedLedger?.findings.map((f) => f.id) ?? []);
   // Claim identity, not id identity: a claim this round RE-POSTS without a
   // carried id — a gate Critical regenerated from the report, a model
@@ -3474,6 +3845,16 @@ export function composeReview(
   // sliced to LEDGER_MAX_TITLE at write time (and again at read), so a
   // build-side projection over the uncapped title never meets a previous
   // locator that outruns the cap.
+  //
+  // 日本語
+  // id の同一性ではなくクレームの同一性で: このラウンドが持ち回った id 無しで「再投稿する」クレーム —
+  // レポートから再生成されたゲートの Critical、読み戻しが失われたモデルの再投稿 — は構築処理で「新しい」id を
+  // 得る（あるいは構築エントリが全く無い）ので、クレームがまだ有効なのに元の id は `postedIds` に無い。
+  // id の欠落だけで読むと、有効なままのブロッカーが、生涯の毎ラウンド、それを未解決として再投稿するまさにその
+  // 本文でクローズを発行してしまう。そこで結合はゲート再投稿の重複排除が使う「位置（locator）」の射影でも行う —
+  // マーカーが刻むのと同じ構築物に対して行うので、記録と発行が何がクローズしたかで食い違うことはなく、両側で
+  // 同じ書き込み時の上限の窓を使う: 前リストのタイトルは書き込み時に（読み込み時にも）LEDGER_MAX_TITLE で
+  // 切られているので、上限の無いタイトルに対する構築側の射影が、上限を超える前の locator と出会うことはない。
   const standingClaims = new Set(
     (postedLedger?.findings ?? [])
       .map((g) => claimLocator(g.title.slice(0, LEDGER_MAX_TITLE)))
@@ -3498,6 +3879,20 @@ export function composeReview(
   // later. Parse ONLY where the build above already parsed the same
   // channel — a null build returned before any parse, so this adds no
   // throw the round did not already have.
+  //
+  // 日本語
+  // 再投稿の経路 — 型付きの先送り経路と、下限強制がそこに流し込む付け替え — は構築処理の id 空間の「外」に
+  // クレームを持ち、その結合はテキストの射影ではなく id による結合である: 4 回のレビューラウンドがそれぞれ
+  // ここで手作りの射影を修正し、修正の世代ごとに次の欠陥が生まれた（R4-1: 移動したパスでの再起票、ダッシュの
+  // 無い潰された本文、Suggestion の重大度での言い直し — 1 回のプローブのラウンドが名指した 3 つの入口で、
+  // 再投稿の形の空間は列挙して 1 つずつ閉じることができない）。タイトルが元の id を「持つ」エントリは、
+  // どのクレームを再投稿するかを証明する — 重大度・パス・言い回しはその読み戻しに無関係。何も持たない
+  // エントリは何も証明しない — 消えたクレームの「どれでも」運びうる — ので、ラウンドはフェイルクローズし、
+  // クローズを一切発行しない: 発行が部分的な前リストに適用するのと同じ誠実さの条件で、ラウンドが説明できない
+  // 要素 1 つが推論全体を抑止する。代償は id 無しの再投稿の横で本当のクローズが保留されること。逆の誤りは、
+  // 番兵（sentinel）が 1 ラウンド後に発火する捏造された系譜である。上の構築処理がすでに同じ経路を解析した場合に
+  // だけ解析する — null の構築処理はどの解析よりも前に戻っているので、これがラウンドにもともと無かった例外を
+  // 増やすことはない。
   const repostEntries = [
     ...(postedLedger === null
       ? []
@@ -3514,6 +3909,12 @@ export function composeReview(
     // (`[probe] R1-1: …`) — the anchored read over `.stripped` kept the
     // source tag at position 0 and read no id there (#9940 review,
     // round 15).
+    //
+    // 日本語
+    // 先頭スロットのトークナイザー自身の id 読み取りを通す — 矛盾ゲートがこの経路に適用するのと同じ読み取り:
+    // タイトルが id の前に軸タグで始まるエントリも再投稿するクレームを名指している（#10291）し、ソースタグで
+    // 始まるもの（`[probe] R1-1: …`）も同様 — `.stripped` に対するアンカー付きの読み取りはソースタグを位置 0 に
+    // 残し、そこで id を読まなかった（#9940 のレビュー、ラウンド 15）。
     const carried = readClaimHead(e.title).id;
     // The same membership test `isCarry` applies in the build: an id the
     // complete previous list never held is a stray — a renumbered or
@@ -3521,6 +3922,12 @@ export function composeReview(
     // claim the entry does not name while the claim it actually re-posts
     // mints a closure. Over a partial list the mint is already silent, so
     // the verdict this leg reaches there is inert.
+    //
+    // 日本語
+    // 構築処理で `isCarry` が適用するのと同じ所属テスト: 完全な前リストが一度も持たなかった id は迷子 —
+    // 番号を振り直したか発行し直したトークンで、持ち回りではない — であり、それを持ち回りと読むと、エントリが
+    // 名指していないクレームを守る一方、実際に再投稿しているクレームがクローズを発行してしまう。部分的な
+    // リストでは発行はすでに沈黙しているので、この条件がそこで出す判定は効果を持たない。
     if (carried === undefined || !carriedWorkList.ids.has(carried))
       repostUnidentified = true;
     else repostedIds.add(carried);
@@ -3552,6 +3959,15 @@ export function composeReview(
   // taken from. Composed here it would be a second derivation of the same
   // number — equal today, and free to drift the moment either derivation is
   // edited, leaving one posted body stating two volumes for one round.
+  //
+  // 日本語
+  // ループは収束しつつあるか？ このラウンドがすでに持つ事実 — サイドファイルからの前の作業リストと量、
+  // このラウンドの起草 — から測り、観察として描画する。ラウンドが投稿するものは何も変えない: 指摘は
+  // 保留されず、判定も上限で抑えられない。健全に見えるラウンドは、空のセクションではなく診断そのものを出さない。
+  //
+  // 「入力」を渡し、診断は `composeReviewBody` の中で、マーカーと端末の VOLUME 行の元になる `postedInline`
+  // の横で組み立てる。ここで組み立てると同じ数の 2 つ目の導出になる — 今日は等しくても、どちらかの導出が
+  // 編集された瞬間にずれうるし、そうなると一つの投稿本文が一つのラウンドについて 2 つの量を述べることになる。
   const result = composeReviewBody(
     effective,
     cliVersion,
@@ -3564,6 +3980,10 @@ export function composeReview(
       // The chain's two closure generations and its new side, all from the
       // one build above — the marker stamps exactly these closures, so the
       // note and the record cannot disagree.
+      //
+      // 日本語
+      // チェーンの 2 世代のクローズとその新しい側。すべて上の一つの構築物から取る — マーカーはちょうどこれらの
+      // クローズを刻むので、注記と記録が食い違うことはない。
       closuresThisRound,
       repostUnidentified,
       ...(postedLedger === null
@@ -3573,12 +3993,20 @@ export function composeReview(
       // the one predicate both share — so the advice cannot recommend a floor
       // the enforcement above already applied, nor name it a way the
       // enforcement note in the same body contradicts.
+      //
+      // 日本語
+      // `floorEnforcedReroute` がちょうど作用したのと同じ入力から、両者が共有する一つの述語を通して読む —
+      // これにより助言は、上の強制がすでに適用した下限を勧めることも、同じ本文の強制の注記と矛盾する形で
+      // それを名指すこともない。
       floor: floorKind === undefined ? ('o' as const) : ('c' as const),
       ...(floorKind === undefined ? {} : { criticalFloorKind: floorKind }),
       floorEnforcementEngaged: floorInEffect,
       planOnlyFloorLicence,
       // The streak the trigger just resolved, so the deferral header can
       // say WHY the floor engaged ahead of the round-6 schedule.
+      //
+      // 日本語
+      // トリガーがちょうど解決した streak。先送りの見出しが、なぜラウンド 6 の予定より早く下限が発動したかを言えるように渡す。
       flatRounds,
     },
     nonConvergence,
@@ -3600,6 +4028,20 @@ export function composeReview(
   // from the body composer's own result rather than re-derived here — one
   // count, one origin, so the marker and the reported number cannot drift
   // apart under a later edit to either.
+  //
+  // 日本語
+  // 台帳マーカーは「この」関数が返す本文に付ける。`submit` が呼んで投稿するのは CLI ハンドラーではなく
+  // これだからである。ハンドラーで付け足していたときは機能が端から端まで無効だった: マーカーはディスク上の
+  // 組み立て済み JSON にしか届かず、投稿経路の誰もそれを読まないので、投稿されたレビューがマーカーを持つ
+  // ことはなく、毎ラウンド `null` を復元していた。
+  // 「実効（EFFECTIVE）」入力を読む: 下限強制された Suggestion は投稿集合を離れており、作業リストはレビューが
+  // 投稿する指摘だけを持つ — モデル側の先送りと同じ意味論。
+  // 欠落は「記録されていない」を意味し、決して「証明済み」ではない — フィールド自身の約束どおりフェイル
+  // クローズする。このモジュールは常にそれを設定するので、代替値は他の場所で組み立てられた結果のためのもの。
+  // このラウンドが PR に載せる量: 下限強制が移したものを取り除いた「後」の投稿集合。それが `submit` が送る
+  // ものであり、したがって次のラウンドが PR 上で見るものだからである。ここで導出し直すのではなく本文組み立て
+  // 処理自身の結果から取る — 件数は一つ、出所も一つなので、どちらかを後で編集してもマーカーと報告される
+  // 数がずれることはない。
   const postedInline = result.postedInline;
   const { marker, draftedIds, mintedIds } = ledgerMarkerFor(
     effective,
@@ -3621,6 +4063,10 @@ export function composeReview(
   );
   // `postedInline` came out of the body composer on the same input, so only
   // the predecessor's volume — which only this scope read — is added here.
+  //
+  // 日本語
+  // `postedInline` は同じ入力に対する本文組み立て処理から出てきたので、ここで足すのは前ラウンドの量 —
+  // このスコープだけが読んだもの — だけ。
   const withVolume: ComposeReviewResult = {
     ...result,
     ...(prevFacts.posted === undefined
@@ -3635,6 +4081,9 @@ export function composeReview(
         body: `${withVolume.body}\n\n${marker}`,
         // The variant posts in the body's place, so it carries the marker
         // the same way.
+        //
+        // 日本語
+        // この変種は本文の代わりに投稿されるので、同じようにマーカーを持たせる。
         ...(withVolume.bodyWithoutInlineClause === undefined
           ? {}
           : {
@@ -3644,7 +4093,7 @@ export function composeReview(
     : withVolume;
 }
 
-/** A boundary-counted seam, reduced by what the reroute moved — see above. */
+/** A boundary-counted seam, reduced by what the reroute moved — see above. （境界が数えた継ぎ目の件数から、付け替えで移した分を差し引く — 上の説明を参照） */
 function adjustedSeam(
   key: 'criticalsInline' | 'suggestionsInline',
   seam: unknown,
@@ -3670,6 +4119,14 @@ function adjustedSeam(
  * non-convergence claim off noise. Four is the point where the bar below
  * requires at least two independent fix-induced findings to trip, which is
  * the weakest statement that is still a statement.
+ *
+ * 日本語
+ * churn 比率が意見を述べてよい最小のラウンド（初出指摘の数）。
+ *
+ * 2〜3 件の指摘に対する比率は傾向ではなく端数である: 2 件中 1 件が修正起因なら、設定に値するどんな
+ * パーセンテージの基準も超えてしまい、それで PR をブロックするレビューは、ノイズに基づいて非収束の主張を
+ * 起票していることになる。4 は、下の基準を超えるのに少なくとも 2 件の独立した修正起因の指摘が必要になる
+ * 点であり、それでもまだ主張と言える最も弱い主張である。
  */
 export const CHURN_MIN_FRESH = 4;
 
@@ -3683,12 +4140,24 @@ export const CHURN_MIN_FRESH = 4;
  * window in which "each round is reviewing the last round's answer to it" is
  * an observation rather than a single step — the same argument `prevPosted`
  * makes for the volume trend.
+ *
+ * 日本語
+ * 指摘を起票するまでに必要な、churn 基準に対して数えられたラウンド数。
+ *
+ * 基準超えが 1 ラウンドだけなのは普通の再レビューである: 修正ラウンドがコードに触れたのだから、このラウンドの
+ * 指摘がそこにあるのは当然で、その測定された基準線はおよそ 3 分の 1。数えられたラウンドが 2 つあるのが、
+ * 「各ラウンドが前ラウンドの回答をレビューしている」が 1 ステップではなく観察になる最短の窓である —
+ * `prevPosted` が量の傾向について行うのと同じ議論。
  */
 export const CHURN_STREAK_TO_FILE = 2;
 
 // The flat-trend bar lives in `lib/posture.ts` beside the round schedule:
 // the capture command's plan-time posture prediction (#10104) reads the same
 // two constants this resolution does, so the two cannot drift.
+//
+// 日本語
+// 平坦傾向の基準は `lib/posture.ts` のラウンド予定の横にある: キャプチャコマンドの計画時の姿勢予測
+// （#10104）が、この解決処理と同じ 2 つの定数を読むので、両者がずれることはない。
 
 /**
  * This round's census, or null when it cannot be read as one.
@@ -3697,6 +4166,13 @@ export const CHURN_STREAK_TO_FILE = 2;
  * a SUBSET of `fresh`, so `induced > fresh` is not a large ratio, it is a
  * census that cannot be true — and the failing direction for a state field
  * this module did not compute is to decide nothing with it.
+ *
+ * 日本語
+ * このラウンドの集計。集計として読めなければ null。
+ *
+ * 分子が分母より大きいものは即座に拒否する: `induced` は `fresh` の「部分集合」を数えるので、
+ * `induced > fresh` は大きな比率ではなく、真でありえない集計である — このモジュールが計算していない
+ * 状態フィールドについての失敗の方向は、それで何も決めないことである。
  */
 export function churnCensusOf(
   raw: { fresh?: unknown; induced?: unknown } | undefined,
@@ -3724,6 +4200,18 @@ export function churnCensusOf(
  * Integer arithmetic on purpose (`induced * 2 >= fresh`): a float ratio
  * compared against 0.5 puts the bar's behaviour at 5/10 at the mercy of
  * binary rounding, and this one decides whether a pull request is blocked.
+ *
+ * 日本語
+ * このラウンドは churn 基準を超えているか？ 初出の指摘の半分以上が、fix-induced 規則によって前ラウンドの
+ * 修正に帰属させられている — 「帰属させた」件数であって、新たにプッシュされた行上の指摘ではない。
+ *
+ * 測定された 3 分の 1 ではなく半分: 3 分の 1「こそ」基準線 — 普通の健全な再レビューの割合 — であり、
+ * 基準線に基準を置くと、2 ラウンド目に入ったすべての PR で発火する。これが作動させる主張は、ラウンドの
+ * 初出指摘の少なくとも半分が前ラウンドが生み出した仕事だった、というもの — それ未満なら、ラウンドは
+ * まだ主に変更そのものをレビューしている。
+ *
+ * 意図的に整数演算（`induced * 2 >= fresh`）: 0.5 と比較する浮動小数点の比率は、5/10 での基準の挙動を
+ * 二進数の丸めに委ねてしまうし、これは PR をブロックするかどうかを決めるものだからである。
  */
 export function aboveChurnBar(
   census: { fresh: number; induced: number } | null,
@@ -3766,6 +4254,30 @@ export function aboveChurnBar(
  * re-post to the trend, exactly as before. The divergence between the two
  * counts is still the design; only the false premise that a carried id can
  * mean just one thing is gone.
+ *
+ * 日本語
+ * 非収束のラウンドが起票する本文 Critical。
+ *
+ * 意図的にアンカーしない: 主張は行ではなく PR についてのものであり、たまたま最も churn したファイルに
+ * 掛けると、そこには無い欠陥のためにその行での修正を招いてしまう。
+ *
+ * **これは「欠陥（DEFECTS）」を数えるものであり、投稿傾向の言葉を借りてはならない。** 同じ本文は収束の
+ * 診断も持ち、そちらは初めて「投稿された」インラインコメントを数える — そして 2 つの数は正当に異なる:
+ * こちらはラウンドが新たに特定したすべての指摘を数え、傾向は初出コメントとして PR に届いたものだけを数える
+ * ので、ラウンドは 6 件の欠陥を新たに特定しつつ、初出コメントは 6 件未満しか投稿しないことがある（一部は
+ * 本文 Critical に、一部は先送りに乗る）。どちらの読みも正しい。壊れたのは語彙で、この文が診断の
+ * 「初めて報告された」の横で「初めて起票された指摘」と言い、一つの本文が一つの句の下で 2 つの数を公開した
+ * ときだった。だから「欠陥 … 新たに特定」 — 別の量には別の語を使う。
+ *
+ * どちらかの件数を「丸ごと」変えて 2 つを「調停」してはならない。持ち回った id の再報告を `fresh` から除外
+ * すると `induced` がその外に出て、そのような集計はすべてありえないとして拒否される。そして持ち回った id を
+ * 推論で初出の仕事と読むと、量の傾向に「有効な指摘の再主張はすべて新しい仕事だ」と伝えることになり、
+ * それは `isFreshDraft` が拒否するために存在する読みである。
+ *
+ * 実際に変わったこと（#9674）はどちらよりも狭く、推論ではない: 修正起因の再報告はコメント本文でそうと
+ * 「印付け」され、傾向は印付きのものを初出として数える。それはラウンドが主張する区別であって、id が含意する
+ * ものではない — 印の無い持ち回り id は、以前とまったく同じく傾向にとっては再投稿である。2 つの件数の
+ * 食い違いは引き続き設計どおり。なくなったのは「持ち回った id は一つのことしか意味しえない」という誤った前提だけである。
  */
 export function nonConvergenceCritical(
   census: { fresh: number; induced: number },
@@ -3788,6 +4300,7 @@ export function nonConvergenceCritical(
   );
 }
 
+// 【補足】英語の序数接尾辞（1st, 2nd, 3rd, 11th〜13th は th）を返す。
 function ordinalSuffix(n: number): string {
   const tens = n % 100;
   if (tens >= 11 && tens <= 13) return 'th';
@@ -3807,6 +4320,10 @@ function ordinalSuffix(n: number): string {
  * Nothing recovered: round 1, no volume to compare against, no work list to
  * find recurrence in, and therefore no evidence to qualify. Named once so the
  * three ways this read gives up cannot drift apart as fields are added.
+ *
+ * 日本語
+ * 何も復元できなかった状態: ラウンド 1、比較する量も、再発を探す作業リストも無く、したがって裏付ける証拠も
+ * 無い。この読み取りが諦める 3 通りの経路が、フィールドが増えてもずれないよう一度だけ名前を付ける。
  */
 const EMPTY_PREV_FACTS = {
   round: 0,
@@ -3857,6 +4374,36 @@ const EMPTY_PREV_FACTS = {
  * `incremental` outcome). When either leg fails, the round re-reads the
  * full diff and the chain is still broken, and the self-check below must
  * still say so.
+ *
+ * 日本語
+ * 前回投稿されたラウンドの番号・アプローチの基準線・投稿量を、`pr-context` が書いたサイドファイルから
+ * 復元する — モデルからは決して取らない。
+ *
+ * 計画が PR を名指さない、または前ラウンドを復元できなかった場合、ラウンドは 0: これがラウンド 1 である。
+ * この値はマーカー（`Math.min(prevRound + 1, LEDGER_MAX_ROUND)` を刻む）、先送り提案の節（姿勢が発動した
+ * ラウンドを名指し、同様にクランプする）、アプローチ信号で共有されるので、3 者がどのラウンドかで食い違う
+ * ことはない — 上限でも同様で、どちらかの側でクランプしない `prevRound + 1` を使うと、ラウンド 10000 の
+ * マーカーの横でラウンド 10001 を名指してしまう。
+ *
+ * 3 つの事実を 1 回で読むのは意図的: ファイルを 2 回読むと、compose 途中での書き換えにより、一つの
+ * マーカーの中でラウンド N の番号とラウンド N+1 の基準線や量が組になってしまいうる。3 つは独立に劣化する
+ * — サイドファイルはベストエフォートの復元であり、量が記録されていないラウンド（このフィールドが出荷
+ * される前のすべてのラウンド）は、何も投稿しなかったラウンドではない。
+ *
+ * `src0` はすべての失敗経路で 0 — `Ledger.src0` を参照。したがって、サイドファイルを失う force-push や
+ * アカウント切り替えはラウンド 1 と読まれ、アプローチ信号を誤報告するのではなく無効化する。この方向は
+ * 意図的: 信号は助言なので、その失敗モードは沈黙であるべきだ。
+ *
+ * `runtimeModelId` はこのラウンドが実行されている識別子。「接ぎ木された（GRAFTED）」アンカー（サイド
+ * ファイルが `anchorFromRound` を持つ — 前ラウンドがアンカー無しで閉じたため、`pr-context` が以前の自分の
+ * マーカーから持ち越した）は、「この」ラウンドが実際にそこへスコープを絞れる場合にのみ使える: 同一モデルの
+ * 約束が成り立たなければならず（認証者が一致しなければ Step 1 のゲートが拒否する）、接ぎ木が許可した再実行が
+ * 取得処理に拒否されたり HEAD に解決されたりしていてはならない（計画に記録された `incremental` の結果）。
+ * どちらかが満たされなければ、ラウンドは差分全体を読み直し、チェーンは壊れたままで、下の自己チェックは
+ * 引き続きそう言わなければならない。
+ * 【補足】サイドファイルは `qwen-review-pr-<n>-prev-ledger.json`（計画ファイルと同じディレクトリ）。
+ * 前ラウンドが PR 本文に埋め込んだ台帳マーカーを pr-context が回収して書き出したもので、改ざんされうる
+ * 「信頼できない入力」として、ここで全フィールドを再検証・クランプしている。
  */
 function prevLedgerFacts(
   planPath: string | undefined,
@@ -3869,6 +4416,10 @@ function prevLedgerFacts(
    * The previous round's work list, for the recurrence join. Empty when
    * nothing was recovered — which reads as "no recurrence to find", never
    * as "the previous round found nothing".
+   *
+   * 日本語
+   * 前ラウンドの作業リスト。再発の結合に使う。何も復元できなければ空 — それは「探すべき再発が無い」と読み、
+   * 決して「前ラウンドが何も見つけなかった」とは読まない。
    */
   findings: LedgerFinding[];
   /**
@@ -3876,34 +4427,51 @@ function prevLedgerFacts(
    * validated through the ledger's own admission test like the findings.
    * Feeds the successor-chain signal (#9905). Empty when nothing was
    * recovered or the marker predates the field — silence, never a guess.
+   *
+   * 日本語
+   * 前ラウンドがクローズした Critical — そのマーカーが発行したクローズで、指摘と同様に台帳自身の受け入れ
+   * テストで検証したもの。後継チェーンの信号（#9905）に渡す。何も復元できない、またはマーカーがこのフィールド
+   * より古い場合は空 — 沈黙であって、推測ではない。
    */
   closed: LedgerClosure[];
-  /** Its marker shed findings to fit the byte budget: the list is partial. */
+  /** Its marker shed findings to fit the byte budget: the list is partial. （そのマーカーはバイト予算に収めるため指摘を落とした: リストは部分的） */
   truncated: boolean;
-  /** It was recovered from a marker this account did not post. */
+  /** It was recovered from a marker this account did not post. （このアカウントが投稿していないマーカーから復元された） */
   foreign: boolean;
-  /** That marker was merged over this account's own findings. */
+  /** That marker was merged over this account's own findings. （そのマーカーはこのアカウント自身の指摘の上にマージされた） */
   merged: boolean;
   /**
    * Its findings were adopted by an ANONYMOUS whole-write — recovery ran
    * with no identity to vouch them, so the closure mint reads the list
    * like a pure-foreign one. Absent on files a pre-telemetry writer made.
+   *
+   * 日本語
+   * その指摘は「匿名の」全体書き込みで採用された — 復元は保証する識別子なしに実行されたので、クローズの発行は
+   * このリストを純粋に他者のものと同様に読む。テレメトリ以前の書き手が作ったファイルでは存在しない。
    */
   anonymousAdoption: boolean;
-  /** The posting floor it ran under, when its marker recorded one. */
+  /** The posting floor it ran under, when its marker recorded one. （それが実行された投稿下限。マーカーが記録していれば） */
   floor?: 'c' | 'o';
-  /** How many of its comments were findings reported for the first time. */
+  /** How many of its comments were findings reported for the first time. （そのコメントのうち、初めて報告された指摘の数） */
   fresh?: number;
   /**
    * Its churn streak — how many rounds counted against the churn bar, the
    * standing claim the non-convergence rule reads. Zero on every path that
    * names no usable predecessor.
+   *
+   * 日本語
+   * その churn streak — churn 基準に対して数えられたラウンド数で、非収束の規則が読む有効な主張。使える
+   * 前ラウンドを名指さないすべての経路でゼロ。
    */
   churnRounds: number;
   /**
    * Its flat-trend streak — how many consecutive rounds the first-time
    * finding rate did not fall, the claim the floor's early trigger reads
    * (#9903). Same zero rule as the churn streak.
+   *
+   * 日本語
+   * その平坦傾向の streak — 初出指摘の割合が下がらなかった連続ラウンド数で、下限の早期トリガーが読む主張
+   * （#9903）。churn streak と同じゼロ規則。
    */
   flatRounds: number;
   /**
@@ -3911,6 +4479,11 @@ function prevLedgerFacts(
    * grafted one whose certifier mismatches, or whose recorded re-run this
    * round's fetch refused or resolved to the head, does not count (Step 1
    * cannot scope to it, so the chain is still broken).
+   *
+   * 日本語
+   * 「この」ラウンドが使える増分アンカーを持っていたか — 認証者が一致しない接ぎ木アンカー、または記録された
+   * 再実行をこのラウンドの取得処理が拒否した・HEAD に解決したものは数えない（Step 1 がそこへスコープを
+   * 絞れないので、チェーンは壊れたまま）。
    */
   anchored: boolean;
 } {
@@ -3921,6 +4494,9 @@ function prevLedgerFacts(
       /**
        * This run's incremental ruling, recorded by the `--since` re-run
        * (`fetch-pr`) when one happened; absent when no anchor was passed.
+       *
+       * 日本語
+       * この実行の増分の裁定。`--since` の再実行（`fetch-pr`）があったときに記録される。アンカーが渡されなければ存在しない。
        */
       incremental?: unknown;
     };
@@ -3934,6 +4510,10 @@ function prevLedgerFacts(
       // `foreign` is a side-file field, not a marker field: it records how
       // THIS machine obtained the list, which is nothing the marker riding a
       // public body could be trusted to state about itself.
+      //
+      // 日本語
+      // `foreign` はマーカーのフィールドではなくサイドファイルのフィールド: 「この」マシンがリストをどう得たかを
+      // 記録するもので、公開された本文に乗るマーカーが自分について述べることを信頼できる類のものではない。
     ) as Ledger & {
       foreign?: unknown;
       merged?: unknown;
@@ -3951,6 +4531,11 @@ function prevLedgerFacts(
     // `parseLedger` already normalised, and a boundary that checked the
     // shape without applying the cap let this round's terminal line and its
     // own marker disagree about the same number.
+    //
+    // 日本語
+    // ここで書き直すのではなく台帳自身の量の読み取り関数を通す: サイドファイルは `pr-context` が書いた JSON で
+    // あって、`parseLedger` がすでに正規化したマーカーではない。上限を適用せずに形だけを検査する境界は、
+    // このラウンドの端末の行と自身のマーカーが同じ数で食い違うことを許した。
     const posted = volumeOf(prev.posted);
     // The volume travels WITH its round or not at all. A side file carrying
     // a volume but no usable round (partially written, hand-edited) would
@@ -3966,6 +4551,19 @@ function prevLedgerFacts(
     // route — a planted or hand-edited file — and an unclamped streak arms
     // the bar past every round the pull request ever ran, inflating the
     // posted ordinal ("the 10000th round…") after a single counted one.
+    //
+    // 日本語
+    // 量はそのラウンドと「一緒に」移動するか、まったく移動しないか。量を持つが使えるラウンドを持たない
+    // サイドファイル（書きかけ、手で編集）は、そうしないとそれをラウンド 0 に帰属させ — ラウンド 1 のマーカーが、
+    // 存在しなかったラウンドの `prevPosted` を出荷してしまう。このフィールド自身の「ラウンド 1 では存在しない」
+    // という約束に反する。
+    // streak も量と同じ理由でラウンドと一緒に移動する: 使えるラウンドの無いサイドファイルは、この復元が位置付け
+    // られないファイルであり、ラウンド 0 に帰属させた streak は、churn の相手となる前ラウンドが無いラウンド 1 の
+    // レビューで非収束の規則を作動させてしまう。
+    // ファイル自身のラウンド数でもクランプする。`parseLedger` のマーカー読み取りと対称: サイドファイルは別経路で
+    // 届く同じ信頼できない形 — 仕込まれた、または手で編集されたファイル — であり、クランプしない streak は PR が
+    // 実行したどのラウンドよりも先まで基準を作動させ、数えられたラウンド 1 回の後に投稿される序数を水増し
+    // してしまう（「10000 回目のラウンド…」）。
     const churnRounds =
       round === 0 ? 0 : Math.min(streakOf(prev.churnRounds) ?? 0, round);
     // Same read, same travel-with-round rule as the churn streak it rides
@@ -3976,6 +4574,13 @@ function prevLedgerFacts(
     // honest run carries more than N - 2, and a planted file claiming more
     // names rounds the signal could never have measured — engaging the
     // floor a round ahead of the earliest honest engagement.
+    //
+    // 日本語
+    // churn streak と同じ読み取り、同じ「ラウンドと一緒に移動」規則 — サイドファイルは同じ信頼できない形で、
+    // クランプしない平坦 streak は PR が実行していないラウンドに基づいて下限を発動させてしまう。churn streak より
+    // 「厳しく」、誠実な場合の最大値にクランプする: それを進める信号はラウンド >= 3 で条件付けされているので、
+    // ラウンド N で誠実な実行が持つのは最大 N - 2 であり、それ以上を主張する仕込まれたファイルは、信号が測定
+    // しえなかったラウンドを名指している — 最も早い誠実な発動より 1 ラウンド早く下限を発動させてしまう。
     const flatRounds =
       round === 0
         ? 0
@@ -3992,6 +4597,16 @@ function prevLedgerFacts(
     // nothing about what the round held — which is not the same as a round
     // that held nothing. Counted as a complete empty list, every claimed id
     // would read as a stray.
+    //
+    // 日本語
+    // ここで 2 つの検査を書き直すのではなく、台帳「自身の」受け入れテストを通す。サイドファイルはマーカーと
+    // 同じ信頼できない形で、別経路で届く: id の強化より前に書かれたファイルは、マーカー経路が今は拒否する id を
+    // まだ持ちうるし、`birthRound` は照合前にトリムするので、そのラウンドがこのアカウントの投稿本文にそのまま
+    // 公開されてしまう。同じ理由で正規化する — 上限はシリアライザーの約束であり、このファイルはそれに縛られない
+    // 一方、再発の結合のもう片側は上限で抑えられている。
+    // `findings` フィールドがそもそもリストでない場合、この読み取りはラウンドが何を持っていたかについて何も知らない
+    // — それは何も持っていなかったラウンドと同じではない。完全な空リストとして数えると、主張されたすべての id が
+    // 迷子と読まれてしまう。
     const listUsable = Array.isArray(prev.findings);
     const rawFindings = listUsable ? prev.findings : [];
     const findings = rawFindings
@@ -4003,6 +4618,12 @@ function prevLedgerFacts(
     // carries ids the whole-shape test now refuses, and
     // `persistRecoveredLedger` keeps that list across anonymous and
     // recovery-threw runs.
+    //
+    // 日本語
+    // この読み取り自身の受け入れテストが拒否したエントリは、マーカーの上限が落としたものとまったく同じく、
+    // 次のラウンドが決して裁定しない指摘である。改ざんが無くても到達しうる: 古い CLI が永続化したサイドファイルは、
+    // 全体形のテストが今は拒否する id を持ち、`persistRecoveredLedger` はそのリストを匿名の実行や復元が例外を
+    // 投げた実行をまたいで保持する。
     const rejected = rawFindings.length - findings.length;
     // A GRAFTED anchor's usability has a second witness beside the
     // same-model gate: what THIS round's fetch recorded about the re-run
@@ -4015,6 +4636,15 @@ function prevLedgerFacts(
     // must keep saying so. An absent outcome keeps the same-model gate as
     // the only witness: no recorded re-run means nothing here can say the
     // graft was unusable.
+    //
+    // 日本語
+    // 接ぎ木アンカーの使用可否には、同一モデルゲートの横に 2 つ目の証人がある: 接ぎ木が許可した再実行について、
+    // 「この」ラウンドの取得処理が記録したもの。フェイルクローズした勝者は sha を投稿しないので、接ぎ木はそれ以降の
+    // 毎ラウンド同じように再導出される — 記録された結果が拒否（`incremental.effective: false`、例:
+    // `not-an-ancestor`）または HEAD への解決（`upToDate: true`）なら、以降の毎ラウンドが同じ使えないアンカーを
+    // 再導出して差分全体を読み直すので、チェーンは壊れたままで、下の自己チェックはそう言い続けなければならない。
+    // 結果が無ければ同一モデルゲートが唯一の証人のまま: 記録された再実行が無いなら、ここでは接ぎ木が使えなかった
+    // とは何も言えない。
     let graftRefusedThisRound = false;
     if (typeof plan.incremental === 'object' && plan.incremental !== null) {
       const inc = plan.incremental as {
@@ -4035,6 +4665,15 @@ function prevLedgerFacts(
     // Travels with the round like the work list does: a file with no
     // usable round is one this read cannot place, and its closures would
     // seed the successor-chain check for a round this read calls 0.
+    //
+    // 日本語
+    // 前ラウンドが発行したクローズを、指摘と同じ経路で台帳自身の受け入れテストに通す — サイドファイルは別経路で
+    // 届く同じ信頼できない形であり、ファイル自身のラウンドより先のラウンドを主張するクローズは、パーサーが拒否する
+    // 不法占拠である。件数の上限も兄弟の 2 経路（`parseLedger` とシリアライザー）と同様にここで拘束する: 上限は、
+    // どの発行にも縛られない手で編集された・仕込まれたファイルのために存在し、仕込まれた
+    // `qwen-review-pr-<n>-prev-ledger.json` が届くのはこの経路だからである。
+    // 作業リストと同様にラウンドと一緒に移動する: 使えるラウンドの無いファイルはこの読み取りが位置付けられない
+    // もので、そのクローズは、この読み取りが 0 と呼ぶラウンドの後継チェーン検査の種になってしまう。
     const closed =
       round === 0 || !Array.isArray(prev.closed)
         ? []
@@ -4054,6 +4693,12 @@ function prevLedgerFacts(
       // still parses, and its `R5-2` ids would then seed the recurrence join
       // for a round this read calls 0 — the posted body would cite rounds 5
       // and up beside a marker stamping round 1.
+      //
+      // 日本語
+      // 量と同じ理由でラウンドを条件にする: 作業リストはそれを生んだラウンドと「一緒に」移動するか、まったく
+      // 移動しないか。`round` が欠けているか使えないサイドファイル（書きかけ、手で編集）もパースはでき、その
+      // `R5-2` のような id は、この読み取りが 0 と呼ぶラウンドの再発の結合の種になってしまう — 投稿本文が、
+      // ラウンド 1 を刻むマーカーの横でラウンド 5 以上を引用することになる。
       findings: round === 0 ? [] : findings,
       closed,
       // The marker had to shed findings to fit its byte budget, so what came
@@ -4061,6 +4706,12 @@ function prevLedgerFacts(
       // worst PRs this diagnosis speaks to). Carried rather than dropped: the
       // cluster evidence is still the best there is, and the paragraph
       // discloses the undercount instead of presenting a partial list whole.
+      //
+      // 日本語
+      // マーカーはバイト予算に収めるため指摘を落とさざるを得なかったので、戻ってきたものは不完全と分かっている
+      // （この診断が対象とする最悪の PR では、1 ラウンドあたり最大 35 件落ちたと測定された）。捨てずに持ち回る:
+      // クラスタの証拠はそれでも手に入る最良のものであり、段落は部分的なリストを完全なものとして示すのではなく、
+      // 数え漏れを開示する。
       truncated:
         round !== 0 &&
         (!listUsable ||
@@ -4070,10 +4721,18 @@ function prevLedgerFacts(
       // highest-round marker on the PR — bounded, but not restricted to this
       // account — so a cited round may be one this account never ran. The
       // rendering says so rather than publishing the citation bare.
+      //
+      // 日本語
+      // 復元で勝ったマーカーを投稿したのが誰か。`pr-context` は PR 上で最も大きいラウンドのマーカーを採用する —
+      // 範囲は限られるが、このアカウントに限定されない — ので、引用されたラウンドはこのアカウントが一度も実行して
+      // いないものかもしれない。描画はその引用をそのまま公開するのではなく、その旨を述べる。
       foreign: round !== 0 && prev.foreign === true,
       merged: round !== 0 && prev.merged === true,
       // Travels with the findings it qualifies and the round, for the same
       // reason both of those do.
+      //
+      // 日本語
+      // それが修飾する指摘およびラウンドと一緒に移動する。理由はその両者と同じ。
       anonymousAdoption: round !== 0 && prev.anonymousAdoption === true,
       // The previous round's anchor, as a yes/no THIS round can use. Two
       // consecutive withholds are the shape the self-check discloses; the
@@ -4088,6 +4747,16 @@ function prevLedgerFacts(
       // re-read the full diff and the next round re-derives the same
       // unusable graft, so the chain is still broken and the disclosure
       // must not be silenced by a sha the round cannot use.
+      //
+      // 日本語
+      // 前ラウンドのアンカーを、「この」ラウンドが使えるかどうかの yes/no として。2 回連続の保留は自己チェックが
+      // 開示する形であり、sha 自体は Step 1 の領分で、この読み取りの領分ではない。「認証された（CERTIFIED）」
+      // アンカーは存在するだけで数える。「接ぎ木された（GRAFTED）」もの（サイドファイルが `anchorFromRound` を
+      // 記録 — 前ラウンドがアンカー無しで閉じたため以前の自分のマーカーから持ち越した）は、このラウンドが実際に
+      // 使える場合にのみ数える: その認証者がこのラウンドの実行識別子と一致し（同一モデルゲート）、かつこのラウンドの
+      // 取得処理がそれを拒否したり HEAD に解決したりしていない（`graftRefusedThisRound`）こと。どちらかが満たされ
+      // なければ、ラウンドは差分全体を読み直し、次のラウンドは同じ使えない接ぎ木を再導出するので、チェーンは壊れた
+      // ままで、ラウンドが使えない sha によって開示が沈黙させられてはならない。
       anchored:
         round !== 0 &&
         typeof prev.sha === 'string' &&
@@ -4100,12 +4769,17 @@ function prevLedgerFacts(
             !graftRefusedThisRound)),
       // Travels with the volume it qualifies, and with the round, for the
       // same reason both of those do.
+      //
+      // 日本語
+      // それが修飾する量およびラウンドと一緒に移動する。理由はその両者と同じ。
       ...(round === 0 ||
       posted === undefined ||
       !(prev.floor === 'c' || prev.floor === 'o')
         ? {}
         : { floor: prev.floor }),
       // Travels with the volume it is a part of, for the same reason.
+      // それが一部をなす量と一緒に移動する。理由は同じ。
+      // 【補足】`...(() => { ... })()` は即時実行関数（IIFE）の戻り値をスプレッドしている。条件付きでプロパティを足す書き方。
       ...(() => {
         const f =
           round === 0 || posted === undefined
@@ -4129,6 +4803,16 @@ function prevLedgerFacts(
  * had not changed a line. A restatement in the self-check would let the
  * disclosure describe a round the marker anchored, or stay silent on one it
  * did not.
+ *
+ * 日本語
+ * このラウンドは増分アンカーを保留するか？
+ *
+ * その判断を述べる唯一の箇所。マーカーはこれに基づいて動き、仕組みの健全性の自己チェックはこれを「読む」。
+ * 2 回連続の保留は、次のラウンドもその次のラウンドも差分全体を読み直すことを意味するからである — コードが
+ * 1 行も変わっていない PR で、119 分と 3,400 万トークンと測定された閉ループ。自己チェック内で書き直すと、
+ * 開示がマーカーがアンカーしたラウンドを説明したり、アンカーしなかったラウンドで沈黙したりしてしまう。
+ * 【補足】「増分アンカー」とは、台帳マーカーに記録する「この sha までは問題なしと確認済み」という印。
+ * 次のラウンドはそこからの差分だけをレビューできる。少しでも読み残しの疑いがあれば付けない（フェイルクローズ）。
  */
 export function anchorFailsClosed(
   cappedBy: string[],
@@ -4153,12 +4837,21 @@ export function anchorFailsClosed(
  * local review has no previous round to mint closures against, no marker to
  * carry them, and no script-lint gate to read (its planPath is absent, and
  * the gate demands one).
+ *
+ * 日本語
+ * マーカーが刻む形での、このラウンドの作業リスト。マーカーの構築処理から抽出し、クローズの発行と後継チェーンの
+ * 検査が「同じ」構築物を読むようにした — 1 回目の横で組み立てた 2 回目の `buildLedger` 呼び出しは、マーカー
+ * 自身の id 空間が耐えられない「ずれ」の類である（どちらかの入力が編集された瞬間に 2 つの読みは食い違う）。
+ *
+ * レビューが PR を名指さない場合は null — マーカー自身の条件とまったく同じ: ローカルのレビューには、クローズを
+ * 発行する相手の前ラウンドも、それを運ぶマーカーも、読むべき script-lint ゲートも無い（planPath が無く、
+ * ゲートはそれを必要とする）。
  */
 function buildPostedLedger(
   input: ComposeReviewInput,
   round: number,
   carriedWorkList: { ids: ReadonlySet<string>; complete: boolean },
-  /** The enforcement reading of the floor — the Critical deferral licence. */
+  /** The enforcement reading of the floor — the Critical deferral licence. （下限の強制側の読み — Critical の先送り許可） */
   criticalDeferralLicensed: boolean,
 ):
   | (Ledger & {
@@ -4181,6 +4874,14 @@ function buildPostedLedger(
     // cap, so prevRound can reach it only AT the cap, where staying there
     // loses id uniqueness across those rounds and nothing else — against a
     // counter no real PR approaches.
+    //
+    // 日本語
+    // 呼び出し側が上限で抑える。ラウンドは id 空間であり、パーサーは上限を超えたラウンドの id を拒否するからである:
+    // 上限を課さずに prevRound + 1 を刻むと、ちょうど LEDGER_MAX_ROUND でシリアライザーのラウンドのクランプに
+    // ぶつかり、自分のパーサーがすべての指摘を落とすマーカーを生み出した — しかもアンカーは付いたまま、目に
+    // 見えない形で。復元経路はすでに上限を超えるラウンドを拒否するので、prevRound が上限に達するのは「上限ちょうど」
+    // の場合だけで、そこに留まって失うのはそれらのラウンドをまたいだ id の一意性だけ — 現実の PR が近づくことのない
+    // カウンターに対してである。
     round,
     (input.draftedComments ?? []) as Array<{
       path?: unknown;
@@ -4192,6 +4893,10 @@ function buildPostedLedger(
       // it: a re-post of a claim the gate regenerates below is dropped
       // here too, or the work-list grows a second entry for one blocker
       // every round.
+      //
+      // 日本語
+      // 本文が適用したのと同じ規則を、同じ記述を通して: 下でゲートが再生成するクレームの再投稿はここでも落とす。
+      // さもないと作業リストが毎ラウンド一つのブロッカーについて 2 つ目のエントリを増やしてしまう。
       ...withoutGateReposts(
         ingestEntryList(input.bodyCriticals, 'bodyCriticals'),
         scriptLintGate(planPath, input.lintDiffPath).criticals,
@@ -4201,6 +4906,11 @@ function buildPostedLedger(
       // the axes its TYPED entry settled (#10291), a half-classified one
       // included — and a Critical the floor DEFERRED by its axes stays out
       // of it, like any other deferral.
+      //
+      // 日本語
+      // 本文が行ったのと同じ振り分け: 移し替えた Critical は投稿され数えられるブロッカーであり、作業リストに入れ
+      // なければならない — 型付きエントリが確定した軸（#10291）を持ち、半分類のものも含む — 一方、下限が軸に
+      // よって先送りした Critical は、他の先送りと同様にそこから外す。
       ...split.relocated.map((text, i) => ({
         text,
         direction: split.relocatedEntries[i].direction,
@@ -4221,6 +4931,17 @@ function buildPostedLedger(
       // race: anything that filters, caps, or carves out what the BODY
       // pushes must change this list too, or the posted body and the
       // carried work list stop describing the same round (R4-1).
+      //
+      // 日本語
+      // ゲートの Critical も同じ理由で: ゲートの Critical も投稿され数えられるブロッカーであり — 外すと、次のラウンドの
+      // 持続性の半分が、Critical を 1 件投稿したラウンドに対して「前の Critical なし」と読んでしまった（#9526）。
+      //
+      // 本文組み立て処理の結果ではなく「2 回目」の呼び出し — 両者は別の関数にあり、値を受け渡すものは何も無い。
+      // 両者を一致させているのは、`scriptLintGate` が `planPath` について純粋であり、`lintDiffPath` とその入力
+      // （計画 JSON、レポート、差分）が 1 回の同期的な compose の間は不変だということ。1 行下の `postedInline` が
+      // 受ける「出所は一つ」の規律では「ない」。だから常にある危険は競合ではなく編集である: 本文が push するものを
+      // フィルタ・上限・除外する変更は、このリストも変えなければならない。さもないと投稿本文と持ち回る作業リストが
+      // 同じラウンドを記述しなくなる（R4-1）。
       ...scriptLintGate(planPath, input.lintDiffPath).criticals,
     ],
     carriedWorkList,
@@ -4231,6 +4952,10 @@ function buildPostedLedger(
  * The next round's marker, or null when this review has no PR to carry one.
  * Round number comes from the side file `pr-context` wrote from the PREVIOUS
  * posted round (+1) — never from the model, never from this input.
+ *
+ * 日本語
+ * 次のラウンドのためのマーカー。このレビューに運ぶべき PR が無ければ null。ラウンド番号は、`pr-context` が
+ * 「前回」投稿されたラウンドから書いたサイドファイル（+1）から取る — モデルからも、この入力からも決して取らない。
  */
 function ledgerMarkerFor(
   input: ComposeReviewInput,
@@ -4250,6 +4975,11 @@ function ledgerMarkerFor(
    * build that could disagree with either. Null exactly when this review
    * has no PR to carry a marker — the same condition this function's own
    * `marker: null` return names.
+   *
+   * 日本語
+   * 呼び出し側が「構築したとおりの」このラウンドの作業リスト — クローズの発行と後継チェーンの検査と共有する
+   * 一つの id 空間で、どちらとも食い違いうる 2 回目の構築では決してない。このレビューにマーカーを運ぶ PR が
+   * 無いときちょうど null — この関数自身の `marker: null` の戻り値が示すのと同じ条件。
    */
   postedLedger:
     | (Ledger & {
@@ -4265,6 +4995,13 @@ function ledgerMarkerFor(
    * inference — a vanished id may sit in the territory nobody re-read — so
    * the field rides only when the anchor's own predicate lets the anchor
    * ride, and the serializer's cascade sheds it before the anchor.
+   *
+   * 日本語
+   * 呼び出し側が復元した前リストに対して発行したクローズ。マーカーがそれを運ぶので、次のラウンドの番兵は
+   * 1 世代前を読める（#9905）。助言用のデータだが、指摘と同じではない: クローズは「fixed と裁定された」という
+   * 推論であり、フェイルクローズしたラウンドはそのような推論を支えない — 消えた id は誰も読み直していない領域に
+   * あるかもしれない — ので、このフィールドはアンカー自身の述語がアンカーを許すときにだけ付き、シリアライザーの
+   * 段階的削減はアンカーより先にこれを落とす。
    */
   closed: LedgerClosure[],
   churnRounds: number,
@@ -4321,6 +5058,26 @@ function ledgerMarkerFor(
     // only claim is about lines. When the machine coverage evidence does show
     // doubt about the reading itself, `scopeUnproven` carries it here and the
     // anchor is withheld exactly as before.
+    //
+    // 日本語
+    // アンカーは、このラウンドの「範囲（SCOPE）」がクリーンだったときにだけ付く。未レビューの範囲を越えて書かれた
+    // アンカーは、次のラウンドの増分差分をそこより先にスコープしてしまい、後のどのラウンドもその穴を再びカバー
+    // しない — だから「この差分の一部が読まれなかった」を意味しうる上限はすべてアンカーを保留させる。（空白だけの
+    // cannot-tell エントリはここまで来られない: 「何も描画しない」ゲートが取り込み時にその起草を落とす。）指摘は
+    // 常に付く: フェイルクローズしたラウンドの作業リストも作業リストであり、範囲を認証できないだけである。
+    //
+    // `unreviewed-dimension` は単独では保留させない「唯一の」上限で、それもすべてのエントリが build-and-test の観点
+    // （`dimensionGapsAreDepthOnly` — 差分を読まない唯一の役割）を名指す場合に限る。失敗したレンズも同じフィールドに
+    // 記録されるが、それはどの機械的な検出器にも見えない行についての主張なので、他の疑いと同様に保留させる。
+    // この例外は理論ではなく測定に基づく。その上限はオーケストレーターの `unreviewedDimensions` の散文 — この
+    // リポジトリでは「CI がスキップした統合テストはローカルで実行されなかった」 — で発火し、それは毎ラウンド真で
+    // ある。`build-test` の呼び出し全体の予算にはスイートが収まらないからだ（PR #9113 で測定: 7 スイート中 4 つが
+    // `notRun`、予算の 50% が SIGTERM された 1 スイートに費やされた）。結果は閉ループだった: テストできない観点が
+    // 判定を上限で抑え、上限がアンカーを保留させ、アンカーが無いので次のラウンドは差分全体を再レビューする —
+    // 前ラウンドからコードが 1 行も変わっていない PR で 119 分と 3,400 万トークン（測定、PR #9113 ラウンド 2）。
+    // 誰も実行できなかった観点は「どの行」が読まれたかについて何も言わず、アンカーの唯一の主張は行についての
+    // ものである。機械的なカバレッジの証拠が読むこと自体に疑いを示す場合は、`scopeUnproven` がここに運び、
+    // アンカーは以前とまったく同じく保留される。
     const failClosed = anchorFailsClosed(
       cappedBy,
       scopeUnproven,
@@ -4353,6 +5110,16 @@ function ledgerMarkerFor(
     // suppression the footer honours must reach the invisible half too — the
     // anchor then degrades to the skill's absent-model fail-safe. The
     // serializer writes it only beside a sha.
+    //
+    // 日本語
+    // アンカーの同一モデル限定: 「`sha` まではクリーン」は「この」モデルの判定であり、Step 1 の復元アンカーゲートは
+    // 別のモデルのラウンドをそこへスコープすることを拒否する。識別子はランタイムが公開したもの — 境界がそれを注入し、
+    // 型で書かれた id より優先する — で、モデルが書いたフィールドはどのセッションも公開しなかった実行のための代替に
+    // すぎない（その場合、帰属がオンなら境界で検証される）: さもないと、あるモデルで実行中のレビューが別のモデルの
+    // id を書いて、レビューしていないモデルに範囲を認証できてしまう。帰属がオフなら完全に保留する: その設定の約束は
+    // 「投稿されたレビューがモデル名を出すかどうか」であり、マーカーは投稿本文に乗るので、フッターが守る抑止は
+    // 見えない半分にも及ばなければならない — その場合アンカーは、スキルの「モデル不明」のフェイルセーフに劣化する。
+    // シリアライザーはこれを sha の横でしか書かない。
     const runtime =
       typeof runtimeModelId === 'string' ? runtimeModelId.trim() : '';
     const declared =
@@ -4368,6 +5135,15 @@ function ledgerMarkerFor(
     // and the next round re-reviews in full. An absent stamp (a plan written
     // before the field) reads as unknown, not as agreement — but it also
     // cannot prove disagreement, so it keeps today's behaviour rather than
+    //
+    // 日本語
+    // 「誰がレビューしたか」であって、誰が投稿しているかではない。上のランタイム id はセッションの「現在の」モデルを
+    // 追うが、文書化された後から投稿するフロー — A でレビューし、`/model` で B に切り替え、「コメントを投稿」 — は
+    // B を採取し、A の範囲を B に認証してしまったので、B の下での次のラウンドは B がレビューしていないコードを越えて
+    // スコープした。`fetch-pr` はラウンドが「開始した」ときの識別子を計画に刻む。両者が食い違えば、このラウンドは
+    // 誰が範囲をレビューしたか言えず、誰も認証しない: アンカーの組は保留され、次のラウンドは全体を再レビューする。
+    // 刻印が無い（このフィールドより前に書かれた計画）場合は一致ではなく不明と読む — だが不一致も証明できないので、
+    // 古い計画のすべてのアンカーを保留するのではなく、現在の挙動を保つ。
     // withholding every anchor on an older plan.
     const roundStart =
       typeof plan.reviewModelId === 'string' ? plan.reviewModelId.trim() : '';
@@ -4387,6 +5163,18 @@ function ledgerMarkerFor(
     // round cannot say who reviewed the range", which is what withholding
     // means. An UNSTAMPED round still keeps today's behaviour — see above:
     // it cannot prove disagreement either.
+    //
+    // 日本語
+    // ラウンドに刻印があるなら、空のランタイムは「不一致」であって、検査を飛ばす理由ではない。復元側はすでにそう
+    // 裁定しており（`certifierMatchesRound` は空の `running` を即座に拒否する）、非対称性は誤った方向に効いていた:
+    // ランタイムの経路が空のとき — セッションのシェル外の端末から実行された後からの `qwen review submit` で、
+    // `round-model.ts` が通常運用で到達しうると記録している — `certifying` は `input.modelId`、つまりこれらの
+    // docstring が退役させたモデルが「書いた」フィールドに戻ってしまう。するとマーカーは sha を型で書かれた id に
+    // 認証し、後で一致する id を書いたラウンドが、レビューしていないコードを越えてスコープする: この PR が閉じる
+    // ために存在する退行が、開いたまま残った唯一の経路から到達するのである。
+    //
+    // 刻印のあるラウンドで投稿者を特定できないのは、まさに「このラウンドは誰が範囲をレビューしたか言えない」であり、
+    // それが保留の意味である。刻印の「無い」ラウンドは引き続き現在の挙動を保つ — 上を参照: こちらも不一致を証明できない。
     const identityDrifted =
       roundStart !== '' && (runtime === '' || roundStart !== runtime);
     const model =
@@ -4396,26 +5184,46 @@ function ledgerMarkerFor(
     return {
       // `serializeLedger` picks the fields it writes; the stamp ids ride
       // the returned ledger object but never the marker.
+      //
+      // 日本語
+      // `serializeLedger` が書くフィールドを選ぶ。刻印用の id は返される台帳オブジェクトに乗るが、マーカーには決して乗らない。
       marker: serializeLedger({
         ...postedLedger,
         // Gated by the SAME predicate the diagnosis applies
         // (composeReviewBody): one shared decision, evaluated once per
         // consumer, over the one set of cap inputs the caller passes both.
+        //
+        // 日本語
+        // 診断（composeReviewBody）が適用するのと「同じ」述語で条件付けする: 一つの共有された判断を、呼び出し側が
+        // 両方に渡す一組の上限入力に対して、利用側ごとに一度評価する。
         ...(!failClosed && closed.length > 0 ? { closed } : {}),
         // The pair falls together: a sha with no model reads to the next
         // round as a pre-field marker rather than as "nobody certified this".
+        //
+        // 日本語
+        // この組は一緒に落ちる: モデルの無い sha は、次のラウンドには「誰も認証していない」ではなく、
+        // このフィールド以前のマーカーとして読まれてしまうからである。
         ...(shaCandidate && !identityDrifted ? { sha: shaCandidate } : {}),
         ...(model ? { model } : {}),
         // Carry the baseline forward unchanged once one exists; only measure a
         // full-range diff when there is none. Re-measuring every round would let
         // a diff that shrinks rewrite its own baseline and erase the growth it
         // already accumulated.
+        //
+        // 日本語
+        // 基準線が存在すればそのまま持ち越す。範囲全体の差分を測るのは基準線が無いときだけ。毎ラウンド測り直すと、
+        // 縮んだ差分が自身の基準線を書き換え、すでに蓄積した増大を消してしまう。
         ...(src0 > 0 ? { src0 } : {}),
         // Volume telemetry: unconditional, unlike everything above it. The
         // anchor pair is withheld whenever the round could not certify its
         // scope, but "how many comments did this round post" stays true on a
         // fail-closed round — and a trend that goes blank exactly when a PR
         // starts capping would be blind on the rounds it exists to describe.
+        //
+        // 日本語
+        // 量のテレメトリ: 上のすべてと違い無条件。アンカーの組はラウンドが範囲を認証できなかったときは常に保留されるが、
+        // 「このラウンドが何件のコメントを投稿したか」はフェイルクローズしたラウンドでも真のまま — そして PR が上限に
+        // かかり始めたちょうどそのときに空白になる傾向は、それが記述するために存在するラウンドで盲目になってしまう。
         posted: postedInline,
         ...(prevPostedInline === undefined
           ? {}
@@ -4442,18 +5250,40 @@ function ledgerMarkerFor(
         // which is the misreading the field exists to prevent. What must not
         // be invented is a posture nobody can derive; this one is derived from
         // the same fold the advice and the enforcement backstop already use.
+        //
+        // 日本語
+        // その量が生み出されたときの姿勢。これが無いと次のラウンドは下限の変化をループの発散として測ってしまう:
+        // critical 下限での量とオープン下限での量は、一つの傾向上の 2 点ではない。何も判断せず、修飾する量と一緒に落ちる。
+        // 解決「後」の姿勢を、すべての利用側が畳み込むのと同じ方法で畳み込んで記録する: 「無い」下限は報告側の読みでは
+        // `auto` と読み（存在するが認識できないものは何も無いと読む — `criticalFloorKind` を参照）、`auto` はラウンド
+        // 番号・コンテキストの状態・計画の fix-audit 姿勢記録（#10104）から確定的に解決される — 最後のものは
+        // context-unavailable のラウンドを通じて姿勢を保持するものなので、ラウンド 3 の context-unavailable の compose で
+        // `c` と読める刻印は記録による解決であって、壊れた刻印ではない。強制側の読みは何も畳み込まず両方でフェイル
+        // オープンする。両者の差が、仕組みの健全性チェックが開示するものである。状態が下限を「名指した」ときだけ
+        // 記録していたときは、「既定の」設定 — 姿勢が本当にラウンド 6 で遷移し、fix-audit の計画記録が無ければ一時的な
+        // コンテキスト取得失敗でもう一度遷移する — でガードが盲目になり、本当の姿勢の変化がループの発散と読まれた。
+        // それはこのフィールドが防ぐために存在する誤読である。捏造してはならないのは誰も導出できない姿勢であり、
+        // これは助言と強制の安全網がすでに使っているのと同じ畳み込みから導出される。
         floor: floorKind === undefined ? 'o' : 'c',
-        // The part of that volume the trend is about — see `Ledger.fresh`.
+        // The part of that volume the trend is about — see `Ledger.fresh`. （その量のうち傾向が対象とする部分 — `Ledger.fresh` を参照）
         fresh: freshInline,
         ...(churnRounds > 0 ? { churnRounds } : {}),
         // The floor trigger's streak rides beside the churn streak — same
         // rung, same zero-omission; see the field's own note in `Ledger`.
+        //
+        // 日本語
+        // 下限トリガーの streak は churn streak の横に乗る — 同じ段、同じゼロなら省略。`Ledger` のフィールド自身の注記を参照。
         ...(flatRounds > 0 ? { flatRounds } : {}),
         // The diagnosis's matched codes, off the SAME derivation the posted
         // paragraph and `result.recommendations` render from — one origin, so
         // the codes an outside consumer wires (#10107) and the sentences a
         // human reads cannot describe different rounds. Absent when the round
         // produced no diagnosis, exactly as the result field is.
+        //
+        // 日本語
+        // 診断が一致したコードを、投稿される段落と `result.recommendations` の描画元と「同じ」導出から取る — 出所は
+        // 一つなので、外部の利用側が配線するコード（#10107）と人間が読む文が、別々のラウンドを記述することはない。
+        // ラウンドが診断を出さなかった場合は、結果のフィールドと同様に存在しない。
         ...(recommendations !== undefined && recommendations.length > 0
           ? { rec: recommendations.map((r) => r.code) }
           : {}),
@@ -4463,6 +5293,7 @@ function ledgerMarkerFor(
     };
   } catch {
     // A carry-forward convenience, never worth failing the verdict over.
+    // 次ラウンドへの持ち越しのための便宜にすぎず、それで判定を失敗させる価値はない。
     return { marker: null, draftedIds: [], mintedIds: [] };
   }
 }
@@ -4475,6 +5306,13 @@ function ledgerMarkerFor(
 // whitespace run with no newline in it, and these entries are model-written
 // with no length cap — one such entry stalled a measured probe for seconds
 // at 80k characters.
+//
+// 日本語
+// モデルが書いたエントリ 1 件を 1 行に畳んだもの — 描画される形であり、ゲートと描画側が共有しなければならない形:
+// 偽造フッターやマーカーはエントリの行をまたいで分割され、どちらの半分も除去されないことがあるが、潰した行では
+// それが再結合される。`/\s*\n+\s*/g` の置換ではなく split/join を使う: その正規表現は改行を含まない長い空白の
+// 連続に対して二次的にバックトラックし、これらのエントリはモデルが書き長さ上限が無い — 実測のプローブで 8 万
+// 文字のエントリ 1 件が数秒止まった。
 function collapseEntry(entry: string): string {
   // Trimmed on the one-line shape too: an entry indented four columns
   // renders as code inside its list item, and every id reader takes the
@@ -4485,6 +5323,14 @@ function collapseEntry(entry: string): string {
   // lines — where a backtick on each paired into a span the renderer never
   // forms and the tag between them went out live (#9940 review, round 31
   // reverse audit). `trim()` does not touch an interior CR.
+  //
+  // 日本語
+  // 1 行の形でもトリムする: 4 桁インデントされたエントリはリスト項目内でコードとして描画され、すべての id 読み取りは
+  // トリムしたテキストから id を取る（#9940 のレビュー、ラウンド 28）。
+  // LF だけでなくすべての改行コード: `ingestEntryList` はこれを呼ぶ前に `\r\n?` を正規化するが、開示の経路は
+  // しない。畳み込みを生き残った内部の単独 CR は、行ごとのエスケープに「2 行」として届いた — そこでは各行の
+  // バッククォートが組になって、描画器が決して作らないスパンを形成し、その間のタグが生きたまま出ていった
+  // （#9940 のレビュー、ラウンド 31 のリバース監査）。`trim()` は内部の CR には触れない。
   return /[\r\n]/.test(entry)
     ? entry
         .split(/\r\n?|\n/)
@@ -4494,7 +5340,7 @@ function collapseEntry(entry: string): string {
     : entry.trim();
 }
 
-/** A line that is a code-fence delimiter: a ``` or ~~~ run, any info string. */
+/** A line that is a code-fence delimiter: a ``` or ~~~ run, any info string. （コードフェンスの区切り行: ``` または ~~~ の連続。info 文字列は任意） */
 export const ENTRY_FENCE_DELIMITER_RE = /^(?:`{3,}|~{3,})/;
 
 /**
@@ -4515,12 +5361,29 @@ export const ENTRY_FENCE_DELIMITER_RE = /^(?:`{3,}|~{3,})/;
  * degrades to an inline code span, but a truncated or info-bearing backtick
  * opener breaks the same way; no fence survives the collapse, and a
  * redraft is cheap while the draft is still in hand.
+ *
+ * 日本語
+ * 「すべての」利用側が見る形でのモデルが書いたエントリのリスト: 1 エントリ 1 行、末尾のフッター除去済み。
+ * 組み立てた本文ではなくエントリごとに除去する: これらの文字列は本文の「最後」の部品としてそのまま描画され、
+ * そこへ移された偽造フッターは正規フッターの真上に投稿されてしまう — `$` アンカーの正規表現は、フッターが
+ * 付け足される前のエントリの末尾しか見ない。取り込み時、ゲートの前に「一度だけ」潰す: ゲート・描画側・台帳の
+ * タイトルは「一つの」形を射影しなければならない — 行アンカーの除去は生の複数行の形には無力で、異なる形を
+ * 読んだ経路が、見える一覧では除去済みだった偽造帰属の断片を運んでしまったことがある。フェンス区切りの行を
+ * 含むエントリは代わりに拒否する: 潰す処理は各行をトリムして区切りにするので、区切りが投稿される 1 行の形に
+ * 現れ、そこで CommonMark は ~~~ で始まる行を、行の残りを info 文字列とする「開始」フェンスと読む — 閉じない
+ * フェンスが後続の本文部品をすべて飲み込む。バッククォートの組はインラインのコードスパンに劣化するが、
+ * 切り詰められた・info を持つバッククォートの開始も同様に壊れる。潰した後に生き残るフェンスは無く、起草が
+ * まだ手元にあるうちなら書き直しは安い。
  */
 function ingestEntryList(value: unknown, field: string): string[] {
   // Line endings normalize to LF on the way in — CommonMark renders a bare
   // `\r` as a line break, and the fence refusal and the collapser below
   // both read lines: a CR-hidden delimiter slipped the refusal, and a
   // CR-folded entry escaped the one-line render.
+  //
+  // 日本語
+  // 改行コードは取り込み時に LF に正規化する — CommonMark は単独の `\r` を改行として描画し、フェンスの拒否も
+  // 下の潰す処理も行を読む: CR で隠れた区切りは拒否をすり抜け、CR で折られたエントリは 1 行描画を逃れた。
   const raw = toStringList(value, field).map((entry) =>
     entry.replace(/\r\n?/g, '\n'),
   );
@@ -4543,6 +5406,12 @@ function ingestEntryList(value: unknown, field: string): string[] {
   // invariant at the gates below. The collapsed entry is ONE line the
   // channel posts as-is, so it strips as a line: an indented entry is not
   // the code block the multi-line strip would keep a footer inside.
+  //
+  // 日本語
+  // 空のものを取り除くフィルタはかけない: 正規化して何も残らないエントリは、消えるのではなく「何も描画しない」
+  // ゲートに届いて起草を失敗させなければならない — 下のゲートの不変条件を参照。潰したエントリは経路がそのまま
+  // 投稿する「1 行」なので、行として除去する: インデントされたエントリは、複数行の除去がフッターを中に残すような
+  // コードブロックではない。
   return raw.map(collapseEntry).map(stripReviewFooterLine);
 }
 
@@ -4551,6 +5420,11 @@ function ingestEntryList(value: unknown, field: string): string[] {
  * and fence gates of `ingestEntryList`, then the renders-nothing gate.
  * One statement of the field's acceptance, so composeReviewBody and any
  * outside caller read the same table.
+ *
+ * 日本語
+ * compose が適用する「すべての」拒否を通した `bodyCriticals`: `ingestEntryList` の形とフェンスのゲート、
+ * 続いて「何も描画しない」ゲート。フィールドの受け入れ条件を一度だけ記述し、composeReviewBody と外部の
+ * 呼び出し側が同じ表を読むようにする。
  */
 function ingestBodyCriticals(value: unknown): string[] {
   const entries = ingestEntryList(value, 'bodyCriticals');
@@ -4563,6 +5437,13 @@ function ingestBodyCriticals(value: unknown): string[] {
   // passes as ballast, the render legs strip it entirely, and a bare-marker
   // entry posts and counts. And it projects through the exit's closure as
   // well (`rendersAsNothingAtExit` says why one projection is not enough).
+  //
+  // 日本語
+  // 足場だけの本文 Critical は何も描画しないのに REQUEST_CHANGES には数えられてしまう — インラインコメントの
+  // 経路は submit のゲートでこの形を拒否する。起草がまだ安く直せるうちに、ここでも拒否する。ゲートは描画側が
+  // 投稿する形を検査する: 空かどうかの射影の「前に」末尾の偽造フッターを除去する（`submit` のゲートと対称） —
+  // さもないと除去の上限を超えたフッターが重しとして通り、描画側がそれを完全に除去して、マーカーだけのエントリが
+  // 投稿され数えられてしまう。そして出口の閉包でも射影する（射影 1 つでは足りない理由は `rendersAsNothingAtExit` を参照）。
   for (const entry of entries) {
     if (rendersAsNothingAtExit(entry)) {
       throw new Error(
@@ -4582,6 +5463,12 @@ function ingestBodyCriticals(value: unknown): string[] {
  * without owning the refusal — submit's Aone anchor gate — decides "merge
  * or leave for compose" through the SAME acceptance table, so the two
  * reads can never drift.
+ *
+ * 日本語
+ * `ingestBodyCriticals` の受け入れ判定を全域関数にしたもの: compose がそのフィールドを受け入れるなら取り込んだ
+ * エントリ、拒否するなら undefined。この境界の「外」で、拒否の責任を持たずにそのフィールドへマージする呼び出し側
+ * — submit の Aone アンカーゲート — は、「マージするか compose に任せるか」を「同じ」受け入れ表で決めるので、
+ * 2 つの読みがずれることはない。
  */
 export function tryIngestBodyCriticals(value: unknown): string[] | undefined {
   try {
@@ -4597,10 +5484,15 @@ export function tryIngestBodyCriticals(value: unknown): string[] | undefined {
  * did not run one. Read defensively: the plan sits behind a model-written
  * path, and a malformed block must silence the disclosure rather than render
  * `undefined` into a posted body.
+ *
+ * 日本語
+ * 計画の fix-audit 姿勢記録（#10104）。本文のラウンドの形の開示と、投稿下限の fix-audit 分岐のためのもの —
+ * それを実行しなかったすべての計画では null。防御的に読む: 計画はモデルが書くパスの向こうにあり、不正な
+ * ブロックは投稿本文に `undefined` を描画するのではなく開示を沈黙させなければならない。
  */
 function fixAuditShapeFacts(planPath: string | undefined): {
   cause: 'explicit' | 'round' | 'flat-trend' | null;
-  /** Interaction entries the brief builder would render — one admission. */
+  /** Interaction entries the brief builder would render — one admission. （ブリーフ構築処理が描画するであろう相互作用エントリの数 — 受け入れ条件は一つ） */
   interactionFiles: number;
 } | null {
   try {
@@ -4613,6 +5505,11 @@ function fixAuditShapeFacts(planPath: string | undefined): {
     // disclosure, that one the roster and the tier, and a weaker bar here
     // let a garbled scope run the FULL shape while the floor deferred and
     // the body described a fix-audit round nobody ran.
+    //
+    // 日本語
+    // `isFixAuditRound` が適用するのと「同じ」受け入れ条件 — 書き直さず呼び出す一つの基準: この読み取りは下限の
+    // 分岐と本文の開示を条件付けし、あちらはロスターと階層を条件付けする。ここで基準を弱くすると、壊れたスコープが
+    // 「完全な」形で実行される一方で、下限は先送りし、本文は誰も実行していない fix-audit ラウンドを説明してしまった。
     if (!isFixAuditRound(plan)) return null;
     const rec = plan.incremental as {
       postureCause?: unknown;
@@ -4627,6 +5524,10 @@ function fixAuditShapeFacts(planPath: string | undefined): {
         // `interactionEntryOf`, called, not restated (#10136): an entry the
         // briefs would not render (no path, no surviving edge) counts for
         // nothing here either.
+        //
+        // 日本語
+        // ブリーフ構築処理が適用するのと「同じ」受け入れ条件 — `interactionEntryOf` を書き直さず呼び出す（#10136）:
+        // ブリーフが描画しないエントリ（パスが無い、生き残った辺が無い）はここでも何にも数えない。
         if (interactionEntryOf(raw) !== null) interactionFiles += 1;
       }
     }
@@ -4648,13 +5549,18 @@ function fixAuditShapeFacts(planPath: string | undefined): {
  * resolves, and that channel cannot carry an essay. Sliced, not refused:
  * the ruling itself — the id — is the load-bearing half, and refusing the
  * round over a verbose one would lose it.
+ *
+ * 日本語
+ * fixed 裁定が持つ `by` の最大長 — この節は、`submit` が解決するスレッドに残す 1 行の返信
+ * `R<id> fixed by <by>` になり、その経路は長文を運べない。拒否ではなく切り詰める: 裁定そのもの — id — が
+ * 重要な半分であり、冗長な `by` を理由にラウンドを拒否するとそれを失ってしまう。
  */
 export const FIXED_BY_MAX = 240;
 
-/** Longest downgrade reason the opener carries verbatim, in code points. */
+/** Longest downgrade reason the opener carries verbatim, in code points. （導入部がそのまま載せる格下げ理由 1 件の最大長。コードポイント単位） */
 export const DOWNGRADE_REASON_MAX_CHARS = 400;
 
-/** Longest run of downgrade reasons the opener carries, in code points. */
+/** Longest run of downgrade reasons the opener carries, in code points. （導入部が載せる格下げ理由の連なり全体の最大長。コードポイント単位） */
 export const DOWNGRADE_REASONS_TOTAL_MAX_CHARS = 2000;
 
 /**
@@ -4670,6 +5576,18 @@ export const DOWNGRADE_REASONS_TOTAL_MAX_CHARS = 2000;
  * 6). Applied at the POST, after every projection strip: an escape made
  * before the attribution-off strip pushed a forged footer span past the
  * span cap that strip enforces.
+ *
+ * 日本語
+ * 生の HTML タグの開始を無効化する — タグ名・`/`・`?` の前の `<` を `&lt;` にし、表示上は `<` になる。
+ * 本文や返信が長さ上限の後でそのまま運ぶモデルの散文のためのもの: 対になった `<details>…</details>` の
+ * 途中で切ると、その要素が後続すべてを覆ったまま開きっぱなしになった（#9940 のレビュー、監査 5）。
+ * コメント構文（`<!`）には触れない — それはゲートと後退処理が扱い、対になったコメントは元どおり何も描画
+ * しないまま残る。コードスパン（`` `Map<string, number>` ``）と URI / メールの自動リンクは `<` を保つ:
+ * コードスパン内では実体参照は文字どおりのテキストになり、エスケープした自動リンクはリンクでなくなるからである
+ * （#9940 のレビュー、監査 6）。すべての射影の除去の後、「投稿」時点で適用する: 帰属オフの除去より前に
+ * エスケープすると、偽造フッターの範囲がその除去が課す範囲の上限を超えてしまった。
+ * 【補足】GitHub の Markdown 描画器（cmark-gfm）の挙動を厳密に模倣して「生きた HTML タグ」だけを
+ * 無害化する、このファイルでも特に低レベルな部分。escapeLine() が本体。
  */
 export function escapeTagOpeners(text: string): string {
   // ONE LINE AT A TIME, and that is the whole model. Every channel that
@@ -4704,6 +5622,28 @@ export function escapeTagOpeners(text: string): string {
   // refuses to pair across a soft break the renderer honours and so
   // escapes MORE. The fold at each call site is the invariant; this pass
   // only relies on it.
+  //
+  // 日本語
+  // 「一度に 1 行」、それがモデルのすべてである。ここに届く経路はすべて構造上 1 行である — `ingestEntryList` は
+  // エントリの経路を畳み、compose は `by` 中の改行を拒否し、格下げ理由は `\s+` で正規化され、`Not reviewed:` の
+  // 開示はそれ自身の呼び出し箇所で畳まれる — ので、モデル化すべきブロック構造は残っていない: フェンスも、
+  // インデントされたブロックも、段落を割り込む HTML ブロックも、遅延継続行も無い。4 回のレビューラウンドが、
+  // まさにそれらを手作りやパーサー製でモデル化することに費やされ、それぞれ穴を一つ塞いでは次の穴を開けた。
+  // 行こそが、下の規則が正確に判断できる単位である（#9940 のレビュー、ラウンド 31 のリバース監査）。
+  //
+  // 経路は 1 か所ではなく複数の箇所で畳まれる: エントリの経路と `Not reviewed:` の開示は `collapseEntry`
+  // （`ingestEntryList` が先に行う `\r\n?` の正規化は単独では何も畳まない）、格下げ理由は `\s+` のパス、
+  // 重複除外の経路と — `toDeferredEntries` で、また `boundDeferredLine` を通して — Critical の先送りの
+  // 移し替え出口は `collapseToLine`、そして `scriptLintGate` 自身の push。移し替え出口とゲートの push は
+  // `ingestEntryList` の実行「後」に `bodyCriticals` に合流するので、共有の畳み込みはそれらを見ない。
+  // （先送り「一覧」の行は `mdField` が畳み、ここを一切通らずに投稿される。）テストの
+  // `every model-written channel reaches the escape as ONE line` は、レポートのフィクスチャが必要なゲートの
+  // push を「除く」これらすべてを動かし（ゲートの push は `folds its own entry` で固定されている）、どの経路が
+  // 複数回保持されているかも示す。
+  // 行ごとの処理は保守的な代替策では「ない」 — 畳み込みによって正しくなるモデルである。それでも複数行の
+  // 文字列を渡されると、描画器と「両方向」で異なる: 描画器が分けておくバッククォート（2 つの段落、表のセル）を
+  // 組にしてしまいエスケープが「少なく」なり、描画器が尊重するソフト改行をまたいだ組を拒否してエスケープが
+  // 「多く」なる。各呼び出し箇所での畳み込みが不変条件であり、このパスはそれに依存しているだけである。
   return text
     .split(/(\r\n|[\r\n])/)
     .map((part, i) => (i % 2 === 1 ? part : escapeLine(part)))
@@ -4717,6 +5657,13 @@ export function escapeTagOpeners(text: string): string {
  * only: an autolink's body admits no `<`, so however this alternative's
  * end is placed it can never carry a tag opener across. A wrong bound
  * costs an escape on text that renders as its own characters either way.
+ *
+ * 日本語
+ * スライスの先頭にある CommonMark の自動リンク — URI またはメール。
+ *
+ * `{1,31}` は仕様上の 2〜32 文字のスキームで、忠実性のためだけのもの: 自動リンクの本体には `<` が入れない
+ * ので、この選択肢の終わりをどこに置いても、タグの開始を越えて運ぶことは決してない。境界が誤っていても、
+ * どのみちその文字どおりに描画されるテキストへのエスケープが 1 つ増えるだけである。
  */
 const AUTOLINK_RE =
   /^<(?:[A-Za-z][A-Za-z0-9+.-]{1,31}:[^\s<>]*|[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*)>/;
@@ -4753,6 +5700,22 @@ const AUTOLINK_RE =
  *   http:// https:// ftp:// HTTP:// FTP:// Http:// fTp://  -> LINK
  *   www.                                                   -> LINK
  *   WWW. Www. wWw. ftps:// sftp:// file:// mailto: irc://  -> no link
+ *
+ * 日本語
+ * GFM の「拡張自動リンクリテラル」が「始まりうる」位置 — 候補のみ。各候補はその後、cmark-gfm 自身が行う
+ * 境界とドメインのテストに通す。誤った答えはどちらの方向でも漏れにつながるからである。
+ *
+ * GFM の「Autolinks (extension)」は後処理ではない — cmark-gfm はそれをインライン構文として登録するので、
+ * コードスパンや生 HTML と同じ「最左優先」の競争に参加し、次の空白まで続く。先に始まった構文がもう一方を飲み込む
+ * （上の MEASURED の例: 1 つ目はスパンが勝ち、2 つ目は URL が勝って開始のバッククォートを食べてしまう —
+ * このパスが信じていたコードスパンは形成されず、それが守っていた `<details>` は生きた要素になる）。
+ *
+ * …そして描画器が形成「しない」リンクを信じても同じように漏れる。その場合、連続部分が描画器が区切りとして
+ * 残したバッククォートを食べ、以降の組がすべて 1 つずれるからである（3 つ目の例: ドメインが無いので cmark は
+ * リンクを作らず、最初のバッククォートが本物のコードスパンを開き、`<details>` は生きた要素になる）。
+ *
+ * 3 つのスキームは cmark のもので大文字小文字を「区別せず」照合し、`www.` は大文字小文字を「区別して」照合する
+ * （上の測定結果の表を参照）。
  */
 const LINK_CANDIDATE_RE = /(?:[Hh][Tt][Tt][Pp][Ss]?|[Ff][Tt][Pp]):\/\/|www\./g;
 
@@ -4763,6 +5726,11 @@ const LINK_CANDIDATE_RE = /(?:[Hh][Tt][Tt][Pp][Ss]?|[Ff][Tt][Pp]):\/\/|www\./g;
  * start-of-line, space, tab, `(`, `*`, `_` and `~` allow it; every other
  * character tested — `)`, `]`, `-`, `.`, `/`, `<`, `>`, a digit and a
  * non-ASCII letter included — blocks it.
+ *
+ * 日本語
+ * `www.` リテラルの前に置ける文字 — cmark-gfm の `is_valid_www_boundary`。スキーム形式がブラックリストなのに
+ * 対し、こちらはホワイトリスト。前置文字 39 種で測定（`z Xwww.y.test/ q`）: 行頭・空白・タブ・`(`・`*`・`_`・`~`
+ * なら許され、テストしたそれ以外の文字 — `)`、`]`、`-`、`.`、`/`、`<`、`>`、数字、非 ASCII 文字を含む — は阻む。
  */
 const WWW_BOUNDARY = new Set([
   '',
@@ -4788,6 +5756,15 @@ const WWW_BOUNDARY = new Set([
  * four-space indent that makes a line indented CODE, where the inline phase
  * never runs at all — that direction only escapes MORE, and `trim()` on
  * every channel puts the shape out of reach anyway.
+ *
+ * 日本語
+ * CommonMark が行の「内容」の前に置くことを許し、インライン処理の段階が決して見ないもの — 引用ブロックの
+ * マーカーとそのインデント。
+ *
+ * 意図的にコンテナ文法全体ではない: リストマーカーは後ろに空白が必要で、それだけで候補の前に空白が置かれる
+ * ので、違いは引用ブロックだけである。行をインデントされた「コード」にする 4 文字のインデント（そこでは
+ * インライン処理がまったく走らない）もモデル化しない — その方向はエスケープを「多く」するだけで、すべての経路での
+ * `trim()` がどのみちその形を到達不能にしている。
  */
 const BLOCKQUOTE_PREFIX_RE = /^ {0,3}(?:>[ \t]?)*$/;
 
@@ -4795,10 +5772,14 @@ const BLOCKQUOTE_PREFIX_RE = /^ {0,3}(?:>[ \t]?)*$/;
  * Longest backtick run cmark-gfm will pair — `MAXBACKTICKS` in inlines.c.
  * MEASURED, `x` + n backticks + `a` + n backticks + `y`: n = 79 and n = 80
  * form a code span, n = 81 and n = 82 do not.
+ *
+ * 日本語
+ * cmark-gfm が組にするバッククォート連続の最大長 — inlines.c の `MAXBACKTICKS`。`x` + n 個 + `a` + n 個 + `y`
+ * で測定: n = 79 と 80 はコードスパンを作り、81 と 82 は作らない。
  */
 const MAX_BACKTICKS = 80;
 
-/** Every index at which `needle` occurs in `line`, ascending. */
+/** Every index at which `needle` occurs in `line`, ascending. （`line` 中で `needle` が出現するすべての位置を昇順で返す） */
 function occurrences(line: string, needle: string): number[] {
   const out: number[] = [];
   for (
@@ -4874,6 +5855,39 @@ function occurrences(line: string, needle: string): number[] {
  * failing scan (the first failure poisons the family), the code-span memo
  * walks each run O(1) times amortised, `<`/link-start positions are scanned
  * once, and the remaining terminators are read through monotone cursors.
+ *
+ * 日本語
+ * 1 行の中のタグの開始を無効化する。CommonMark のコードスパン、自動リンク、本当に中身を隠す `<!` 構文には手を付けない。
+ *
+ * モデルを自己矛盾なく保つ規則は 2 つあり、下のすべての分岐はそれを守るように書かれている:
+ * 1. 構文は、描画器がそれを生のまま運ぶちょうどその範囲だけ読み飛ばす — そしてその生の範囲のうち、HTML パーサーが
+ * 隠すのをやめる部分は RAW TEXT であり、そこではバッククォートは区切りではなく、すべての `<X` が生きている。
+ * 2. 構文が形成されるかどうかは、近似ではなく cmark-gfm 自身の文法で決める。どちらの方向に推測を誤っても漏れる:
+ * 誤って読み飛ばした構文は生きたタグを隠し、誤って「拒否した」構文はそのバッククォートを区切りの候補に戻し、
+ * そこで組み直されてタグを守ってしまう（#9940 ラウンド 11 F1/F6）。
+ *
+ * コードスパンは CommonMark 6.1 ではなく cmark-gfm の「実際の」アルゴリズムに従う。仕様では最大の連続がスパンを開き、
+ * 同じ長さの次の連続が閉じるとされるが、cmark の `scan_to_closing_backticks` はさらにメモ（`subj->backticks[len]` と
+ * `subj->scanned_for_backticks`）を持ち、走査が「成功」するとそれが上書きされるので、後の同じ長さの開始が誤って
+ * 「閉じが無い」と結論して文字どおりのまま残ることがある。したがって cmark が作るスパンは仕様のものの厳密な
+ * 「部分集合」であり、このパスが信じても描画器が作らないスパンは生きたタグを守ってしまう（上の MEASURED の例）。
+ *
+ * それを作動させるのは先頭の「対にならない」連続: その走査は文字列の終わりまで進み `scanned_for_backticks` を
+ * 設定する。次の走査は成功して `backticks[1]` を「その」閉じに書き換える。その次の開始は自分の位置以前にメモの
+ * エントリを見て「閉じなし」を返す（#9940 ラウンド 11 F9）。各半分の測定による確認は上のとおり。モデル全体を、
+ * 生成した 32,800 行のバッククォート行について cmark-gfm と差分比較し、どの文字が `<code>` 内に入るかについて
+ * 不一致は 0 だった。
+ *
+ * バックスラッシュのエスケープはコードスパン規則より「前」に走り、ちょうど 1 つのバッククォートを取るので、
+ * 開始は残った `n - 1` になる（`n = 1` では何も開かない） — だが「閉じ」とメモは「生の」連続長を使う。走査は
+ * バックスラッシュについて何も知らない生の文字の走査だからである。上の表は仮定ではなく測定結果。
+ *
+ * 左から右への 1 回のパス — それ自体が優先順位の規則である: コードスパン、自動リンク、生 HTML、GFM の自動リンク
+ * リテラルは最左優先で解決されるので、各ステップで先に始まる構文が他を飲み込む。
+ *
+ * 線形時間: CDATA の走査とリンク先の領域はそれぞれ後ろ向きの 1 パス、コメントの走査は互いに素な領域と最大 1 回の
+ * 失敗する走査（最初の失敗がその系統全体を無効にする）、コードスパンのメモは各連続を償却 O(1) 回だけ辿り、`<` と
+ * リンク開始の位置は一度だけ走査し、残りの終端は単調に進むカーソルで読む。
  */
 function escapeLine(line: string): string {
   // A `<!` at the START of a line's CONTENT opens a CommonMark HTML BLOCK —
@@ -4894,12 +5908,26 @@ function escapeLine(line: string): string {
   // HTML block while a raw read sees it mid-line. Everywhere else the BOM
   // is ordinary text and this only escapes more, which is free (#9940
   // review, round 31 reverse audit).
+  //
+  // 日本語
+  // 行の「内容」の先頭にある `<!` は CommonMark の HTML「ブロック」を開く — タイプ 2（`<!--`）、タイプ 4（`<!` + 英字）、
+  // タイプ 5（`<![CDATA[`） — そしてブロックは「生のまま」通されるので、このパスが開始を無効と判断するために読む
+  // コードスパンやバックスラッシュのエスケープは、そこには「存在しない」。`<` をエスケープすると行は普通のテキストに
+  // なり、残りはインラインとして再走査される。「行の内容」とはコンテナの接頭辞の後のことで、だからテストは `<` の
+  // 前の文字に対して行う: そこに置けるのは引用ブロックのマーカー、リストマーカー、空白だけである。該当しうるのは
+  // 「最初の」`<!` だけ — 後のものは前に `<` がある — で、再帰に渡す残りは `!` で始まりこの文字クラスに当てはまら
+  // ないので、再帰は最大 2 段（#9940 のレビュー、ラウンド 31）。
+  // ラウンド 10 と 11 でも「変更なし」で、再検証済み: 13 種のコンテナ接頭辞を 4 つのファズコーパスに対して試し、
+  // cmark-gfm + parse5 で何も漏れなかった。
+  // BOM が許可される接頭辞の集合に入っているのは、cmark が「文書の」位置 0 にある BOM を 1 つ取り除くので、その後ろの
+  // 行頭の `<!` が HTML ブロックになる一方、生の読み取りではそれが行の途中に見えるからである。それ以外の場所では
+  // BOM は普通のテキストで、これはエスケープを多くするだけなので無害（#9940 のレビュー、ラウンド 31 のリバース監査）。
   const bang = line.indexOf('<!');
   if (bang !== -1 && !/[^\uFEFF \t>*+\-.)0-9]/.test(line.slice(0, bang))) {
     return `${line.slice(0, bang)}&lt;${escapeLine(line.slice(bang + 1))}`;
   }
 
-  // ---- one linear pass to collect every scan event -------------------------
+  // ---- one linear pass to collect every scan event ------------------------- （すべての走査イベントを集める 1 回の線形パス）
   const runs: Array<{
     start: number;
     end: number;
@@ -4937,6 +5965,17 @@ function escapeLine(line: string): string {
   // ONE backward pass gives every region's end, because scanning forward from
   // each `](` is QUADRATIC on `[x](a[x](a…`, which has neither a `)` nor a
   // space to stop at.
+  //
+  // 日本語
+  // CommonMark のインラインリンクの「リンク先」は `]` の時点で生の文字として走査されるので、`](…)` 内の
+  // バッククォート連続は区切りではない — この走査が他では解決しない、バッククォートを食べる最後の構文。
+  // 測定結果（上の例）: リンク先が最初の連続を食べ、2 つ目は文字どおりになり、<summary> は生きた要素になる。
+  // リンク構文を解析する代わりに、「開始」が緩い `](` … `)` または空白までの領域内で始まるスパンには、タグの開始を
+  // 「守る」ことを許さない: スパンは引き続き辿られ、コードスパンのメモも cmark とまったく同じに進むが、その中の
+  // 開始だけはエスケープする。こうすればどちらの読みでも無害になり、代償は、リンク先が実際にはその連続を食べ
+  // なかった稀なケースで、コードスパン内に文字どおりの `&lt;` が出ることだけである。
+  // 後ろ向きの 1 パスで全領域の終わりが得られる。各 `](` から前向きに走査すると、`)` も空白も無い `[x](a[x](a…` で
+  // 二次的になってしまうからである。
   const destish: Array<[number, number]> = [];
   if (line.includes('](')) {
     const stopAt = new Int32Array(line.length + 1);
@@ -4946,6 +5985,10 @@ function escapeLine(line: string): string {
       // unbracketed destination at an ASCII space or control, and `\s`
       // cut it short at U+3000 and U+FEFF, so a span opener the
       // destination really ate was read as a real span.
+      //
+      // 日本語
+      // 同じ 4 文字を、同じ理由で: CommonMark は括弧の無いリンク先を ASCII の空白か制御文字で終わらせるが、`\s` は
+      // U+3000 と U+FEFF でも短く切ってしまい、リンク先が実際に食べたスパンの開始を本物のスパンと読んでいた。
       const c = line[p]!;
       stopAt[p] =
         c === ')' || c === ' ' || c === '\t' || c === '\n' || c === '\r'
@@ -4958,8 +6001,11 @@ function escapeLine(line: string): string {
   }
   // Region starts and ends are both non-decreasing and the walk asks in
   // ascending order, so one cursor answers in O(1).
+  //
+  // 日本語
+  // 領域の開始と終わりはどちらも単調非減少で、走査は昇順で問い合わせるので、カーソル 1 つで O(1) で答えられる。
   let destAt = 0;
-  /** End of the `](…)` region holding `k`, or -1 when `k` is in none. */
+  /** End of the `](…)` region holding `k`, or -1 when `k` is in none. （`k` を含む `](…)` 領域の終わり。どれにも含まれなければ -1） */
   const destishEnd = (k: number): number => {
     while (destAt < destish.length && destish[destAt]![1] <= k) destAt += 1;
     return destAt < destish.length && destish[destAt]![0] <= k
@@ -4970,6 +6016,10 @@ function escapeLine(line: string): string {
   // Built once per line, and only when a candidate reaches the domain test.
   // `runEnd[k]` ends the maximal domain-character run at `k`; `prevDot` and
   // `prevUnderscore` are the nearest such character at or before `k`.
+  //
+  // 日本語
+  // 行ごとに一度だけ、しかも候補がドメインのテストに達したときだけ構築する。`runEnd[k]` は `k` から始まる最大の
+  // ドメイン文字の連続の終わり、`prevDot` と `prevUnderscore` は `k` 以前で最も近いそれぞれの文字の位置。
   let domainIndex: {
     runEnd: Int32Array;
     prevDot: Int32Array;
@@ -5010,6 +6060,16 @@ function escapeLine(line: string): string {
     // indented CODE, where cmark runs no inline phase at all and this test
     // therefore over-escapes — the safe direction, and unreachable once
     // every channel has trimmed (#9940 review, round 31 reverse audit).
+    //
+    // 日本語
+    // cmark の境界テストを入口ごとに行う。前置文字 39 種で測定: スキームのリテラルを阻むのは ASCII 英字だけ
+    // （`z ahttp://y.test/ q` -> リンクなし）。数字、`]`、`)`、`-`、`.`、非 ASCII 文字はすべて許す。対にならない `[` も
+    // 阻むが、それは文字ではなく「スタック」の問題 — 走査中の `brackets` を参照。
+    // …そして参照する文字は、生の行の前ではなく行の「内容」の前の文字: ブロック処理の段階がインライン段階の前に
+    // 引用ブロックのマーカーを取り除くので、`>www.z.test/p` はリンクになるが `-www.z.test/p` はならない。測定結果:
+    // `>`、`>>`、`> >`、`   >`、`>\twww.` はすべてリンクになり、`>-` はならない。4 つの空白は行をインデントされた
+    // コードにし、そこでは cmark はインライン段階をまったく実行しないので、このテストは過剰にエスケープする —
+    // 安全な方向であり、すべての経路がトリムした後では到達不能（#9940 のレビュー、ラウンド 31 のリバース監査）。
     const pre = BLOCKQUOTE_PREFIX_RE.test(line.slice(0, m.index))
       ? ''
       : (line[m.index - 1] ?? '');
@@ -5022,6 +6082,13 @@ function escapeLine(line: string): string {
     // `a.b.c_d`, `a_.b` and `a._b` do not link, `a_b.c.d` does. The `www.`
     // form runs the same test over `www.` + the tail, which is why `www.`
     // alone, `www.-a` and `www..` all link while `www._` does not.
+    //
+    // 日本語
+    // cmark-gfm の `check_domain`。`http://` の後で測定: 最初の文字は英数字でなければならず（`a` と `1` はリンク、
+    // `-`、`_`、`.`、`%` などの記号はならない）、ドメインはその後 `[A-Za-z0-9_.-]` の外の最初の文字まで続き、
+    // 「最後の 2 つ」のラベルのどちらかに `_` があると拒否される — `a_b.c`、`a.b.c_d`、`a_.b`、`a._b` はリンクに
+    // ならず、`a_b.c.d` はなる。`www.` 形式は `www.` + 残りに同じテストを行うので、`www.` 単独、`www.-a`、`www..` は
+    // すべてリンクになるが `www._` はならない。
     const domain = www ? m.index : m.index + m[0].length;
     if (!/[A-Za-z0-9]/.test(line[domain] ?? '')) continue;
     // Answered from three prefix/suffix arrays rather than by scanning the
@@ -5030,11 +6097,20 @@ function escapeLine(line: string): string {
     // end of the line — quadratic, and it did not finish at 75k (#9940
     // review, round 31 reverse audit). The last two labels are what the
     // rule needs, and both are one lookup.
+    //
+    // 日本語
+    // 候補ごとにドメインを走査するのではなく、3 つの前置/後置の配列から答える: `www.a_www.a_…` は 6 文字ごとに
+    // 候補を置き、`_` はドメイン文字クラスに「含まれる」ので、各走査が行末まで進んでしまう — 二次的で、7 万 5 千
+    // 文字で終わらなかった（#9940 のレビュー、ラウンド 31 のリバース監査）。規則が必要とするのは最後の 2 つの
+    // ラベルであり、どちらも 1 回の参照で済む。
     if (domainIndex === null) domainIndex = buildDomainIndex();
     const { runEnd, prevDot, prevUnderscore } = domainIndex;
     const end = runEnd[domain]!;
     // The last `.` in the domain run, then the one before it: the labels
     // the rule looks at are `(lastDot, end)` and `(prevDot, lastDot)`.
+    //
+    // 日本語
+    // ドメインの連続中の最後の `.` と、その一つ前のもの: 規則が見るラベルは `(lastDot, end)` と `(prevDot, lastDot)`。
     const lastDot = end > domain ? prevDot[end - 1]! : -1;
     const inLast = lastDot >= domain ? lastDot : domain - 1;
     if (end > domain && prevUnderscore[end - 1]! > inLast) continue;
@@ -5049,6 +6125,10 @@ function escapeLine(line: string): string {
   // Monotone cursors: `skipsFrom` is only ever called with `i` ascending, and
   // each `from` derives from `i`, so every cursor advances at most `line`
   // length times over the whole pass.
+  //
+  // 日本語
+  // 単調なカーソル: `skipsFrom` は常に `i` の昇順で呼ばれ、各 `from` は `i` から導かれるので、どのカーソルも
+  // パス全体を通じて最大 `line` の長さ回しか進まない。
   const cursors = [0, 0, 0];
   const firstAt = (which: number, list: number[], from: number): number => {
     let at = cursors[which]!;
@@ -5072,6 +6152,14 @@ function escapeLine(line: string): string {
   //        (#9940 round 11 F1).
   // Differentialled against cmark over 10,922 generated sections: 0
   // mismatches.
+  //
+  // 日本語
+  // cmark-gfm の CDATA スキャナーは上の文法であり、後ろ向きの 1 パスとして「正確に」モデル化する: `cdataFrom(k)` は
+  // `k` から走査して到達する `]]>` の直後の位置、または -1。「後ろのどこかに `]]>` がある」は「別の」述語である —
+  // cmark が拒否する末尾の `]` の個数の 3 分の 2 を受け入れてしまい、エスケープは描画器が形成しなかった
+  // セクションを読み飛ばすことになる。測定結果（上の表）: k ≡ 2 (mod 3) のときだけ形成される。上の例のフィクスチャは
+  // 誤解析され、本文の残りを折りたたむ生きた <details> になった（#9940 ラウンド 11 F1）。
+  // 生成した 10,922 セクションで cmark と差分比較: 不一致 0。
   let cdataReach: Int32Array | null = null;
   const cdataFrom = (k: number): number => {
     if (cdataReach === null) {
@@ -5080,7 +6168,7 @@ function escapeLine(line: string): string {
         if (line.startsWith(']]>', p)) {
           t[p] = p + 3;
         } else if (line[p] === ']') {
-          // `]` [^\]] consumes two characters; `]]` [^>] consumes three.
+          // `]` [^\]] consumes two characters; `]]` [^>] consumes three. （`]` + `]` 以外は 2 文字、`]]` + `>` 以外は 3 文字を消費する）
           const next = line[p + 1] === ']' ? p + 3 : p + 2;
           t[p] = next <= line.length ? t[next]! : -1;
         } else {
@@ -5108,6 +6196,16 @@ function escapeLine(line: string): string {
    * Reading it as "the first `-->` whose text does not end with `-`" refuses
    * eight strings cmark accepts, and a wrong REFUSAL is not safe here (rule 2
    * in the header). Derived exhaustively over 21,845 strings: 0 mismatches.
+   *
+   * 日本語
+   * cmark-gfm のコメントスキャナーが止まる位置、または -1 — CDATA スキャナーと「同じ」計算を、角括弧ではなく
+   * ダッシュで行う。
+   *
+   * このスキャナーは仕様から読み取ったのではなく導出したもの: アルファベット {`-`, `>`, その他} 上で、その残余言語は
+   * 6 状態を持ち、それは「直前に通過したダッシュの連続の長さ mod 3」で、`>` がコメントを閉じるのは連続が ≡ 2 の
+   * ときだけ（上の測定表）。2 つの唐突な閉じ（`<!-->` と `<!--->`）は先頭でのみ現れるそれ自身の選択肢である。
+   * 「テキストが `-` で終わらない最初の `-->`」と読むと cmark が受け入れる 8 つの文字列を拒否してしまい、誤った
+   * 「拒否」はここでは安全ではない（ヘッダーの規則 2）。21,845 文字列で網羅的に導出: 不一致 0。
    */
   const commentEndFrom = (i: number): number => {
     if (line.startsWith('<!-->', i)) return i + 5;
@@ -5139,17 +6237,31 @@ function escapeLine(line: string): string {
   // Setting the flag on a failed CDATA or declaration as well is the shape
   // that leaks: the refused construct's backticks rejoin the delimiter pool
   // and re-pair around a tag (#9940 round 11 F6).
+  //
+  // 日本語
+  // 行全体で 1 つのフラグで、それを立てるのは失敗した「コメント」だけ。4 x 4 の相互汚染の行列を測定した:
+  // 失敗したコメントは、cmark に後続のコメント、`<![CDATA[`、`<!X ` も文字どおりのテキストとして読ませる（上の例）。
+  // 一方、失敗した CDATA・宣言・処理命令は何も汚染しない — それら 12 組はすべて生のまま残る。
+  // 失敗した CDATA や宣言でもフラグを立てるのは漏れる形である: 拒否された構文のバッククォートが区切りの候補に
+  // 戻り、タグを囲んで組み直されてしまう（#9940 ラウンド 11 F6）。
   let noBangConstruct = false;
 
   /**
    * Where a `<` construct this escape LEAVES ALONE stops HIDING, or -1; the
    * renderer's raw span can run FURTHER, and `rawSpanEnd` says how far.
+   *
+   * 日本語
+   * このエスケープが「手を付けない」`<` 構文が隠すのをやめる位置、または -1。描画器の生の範囲はさらに先まで
+   * 続くことがあり、どこまでかは `rawSpanEnd` が示す。
    */
   let rawSpanEnd = -1;
   const skipsFrom = (i: number): number => {
     rawSpanEnd = -1;
     // A backslash-escaped `<` is a literal character: it opens no comment, no
     // CDATA, no declaration and no autolink, and it is already inert.
+    //
+    // 日本語
+    // バックスラッシュでエスケープされた `<` は文字どおりの文字: コメントも CDATA も宣言も自動リンクも開かず、すでに無害。
     let slashes = 0;
     while (line[i - 1 - slashes] === '\\') slashes += 1;
     if (slashes % 2 === 1) return i + 1;
@@ -5160,6 +6272,12 @@ function escapeLine(line: string): string {
     // `<?…>` is a raw processing instruction either way. Escaping covers both,
     // and escaping is also what stops the renderer forming the instruction
     // whose interior this pass would otherwise have to model.
+    //
+    // 日本語
+    // `?` はメールのローカル部に使える文字なので `<?x@y.test>` は自動リンクの選択肢に一致する — だが CommonMark は
+    // `<?` で始まる行を、自動リンクが存在する前のブロック段階で HTML ブロックのタイプ 3 として読み、インラインの
+    // `<?…>` もどのみち生の処理命令である。エスケープすれば両方をカバーでき、またエスケープすることで、このパスが
+    // そうでなければ内部をモデル化しなければならない処理命令を描画器が形成するのも止められる。
     if (line[i + 1] === '?') return -1;
 
     // Autolinks are tried BEFORE the `<!` family because cmark-gfm's
@@ -5170,6 +6288,12 @@ function escapeLine(line: string): string {
     //   '`<!--@t><div>-->' -> <p>`<a href="mailto:!--@t">!--@t</a><div>--&gt;</p>
     //                         the <div> behind it is a LIVE element
     //   '`<!--a><div>-->'  -> <p>`<!--a><div>--></p>       (no `@`: a comment)
+    //
+    // 日本語
+    // 自動リンクを `<!` 系統より「先に」試すのは、cmark-gfm の `handle_pointy_brace` がそれらを先に試すからである
+    // （URI、次にメール、次に HTML スキャナー）。`!` と `-` はメールのローカル部に使える文字なので、`@` を含む `<!`
+    // の並びは描画器にとって「自動リンク」であり、コメントは形成されない。測定結果は上のとおり
+    // （`@` があると後ろの <div> が生きた要素になる。`@` が無ければコメント）。
     const link = AUTOLINK_RE.exec(line.slice(i));
     if (link !== null) return i + link[0].length;
 
@@ -5181,6 +6305,7 @@ function escapeLine(line: string): string {
         return -1;
       }
       // The RENDERER carries the whole comment raw…
+      // 描画器はコメント全体を生のまま運ぶ…
       rawSpanEnd = end;
       // …but what the HTML PARSER hides stops at the earlier of the comment's
       // own close and `--!>` (HTML5 comment-end-bang), and the rest of the raw
@@ -5199,6 +6324,14 @@ function escapeLine(line: string): string {
       //     -> cmark carries the WHOLE span raw (the closing dash run is 2),
       //        parse5 closes the comment at the `>` after `----->`, and the
       //        <details> behind it is a LIVE element.
+      //
+      // 日本語
+      // …だが HTML パーサーが隠すのは、コメント自身の閉じと `--!>`（HTML5 の comment-end-bang）の早い方までで、
+      // 生の範囲の残りはどの Markdown 構文も存在しない RAW TEXT になる（上の 2 つの測定例: どちらも生きた <details>
+      // が出る。#9940 ラウンド 11 F5）。
+      // HTML5 トークナイザー自身のコメント終端は cmark のものではない: 最初の `--`(`-`*)`>` または `--`(`-`*)`!>`、
+      // つまり最初の `-->` か `--!>` の「部分文字列」で閉じ、mod 3 の計算はどこにも無い。測定例: cmark は範囲全体を
+      // 生のまま運ぶが、parse5 は `----->` の後の `>` でコメントを閉じ、その後ろの <details> は生きた要素になる。
       const htmlEnd = firstAt(0, commentEnds, i + 4);
       const bangClose = firstAt(1, bangCloses, i + 4);
       let hide = end;
@@ -5213,6 +6346,9 @@ function escapeLine(line: string): string {
         // MEASURED  x <![CDATA[ y <details> z
         //        -> <p>x &lt;![CDATA[ y <details> z</p>   (NOT a construct,
         //           and the <details> is live, so -1 and escape it)
+        //
+        // 日本語
+        // （構文ではなく、<details> は生きているので -1 を返してエスケープする）
         return -1;
       }
       rawSpanEnd = cdataEnd;
@@ -5225,6 +6361,11 @@ function escapeLine(line: string): string {
       //          -> the tail's backtick is raw text to the renderer, so the
       //             span this pass believed in never formed (round 11 F5)
       // `<![CDATA[` holds no `>`, so a formed section always has one.
+      //
+      // 日本語
+      // それが「隠す」範囲は `]]>` ではなく最初の `>` で終わる: cmark は範囲全体を HTML パーサーに渡し、パーサーは
+      // そこで BOGUS COMMENT を閉じ、その後はすべて生きた HTML になる（上の測定例。ラウンド 11 F5）。
+      // `<![CDATA[` 自体は `>` を含まないので、形成されたセクションには必ず 1 つある。
       const gt = firstAt(2, gts, i + 2);
       return gt === -1 ? cdataEnd : gt + 1;
     }
@@ -5239,11 +6380,16 @@ function escapeLine(line: string): string {
       //   x <!a <div> y   -> <p>x &lt;!a <div> y</p>  — lowercase: NOT one
       //   x <!A1 <div> y  -> NOT one — the name is [A-Z]+ and nothing else
       //   x <!AB\t<div> y -> declaration (tab counts as whitespace)
+      //
+      // 日本語
+      // cmark-gfm のインライン宣言は `<!`、1 文字以上の ASCII「大文字」、空白、`[^>]*`、`>`。11,110 文字列で網羅的に
+      // 導出: 不一致なし。測定結果は上の表のとおり（宣言にならない場合、中の <div> は生きている）。
       if (noBangConstruct || !/^<![A-Z]+[ \t\n\v\f\r]/.test(line.slice(i))) {
         return -1;
       }
       const end = firstAt(2, gts, i + 2);
       // A declaration's raw span and its hidden span end at the same `>`.
+      // 宣言の生の範囲と隠される範囲は同じ `>` で終わる。
       return end === -1 ? -1 : end + 1;
     }
 
@@ -5257,9 +6403,15 @@ function escapeLine(line: string): string {
   // which is the whole of F9. `escapeTagOpeners` is applied one LINE at a time
   // and every channel folds to a line before it, so the line IS the subject
   // the memo lives on.
+  //
+  // 日本語
+  // cmark-gfm のコードスパンスキャナー。`backticks[n]` は、どれかの走査が通過した長さ `n` の最後の連続の「開始位置」
+  // （閉じも含む）。`scannedForBackticks` は走査が文字列の終わりに達したときだけ立つ。早期リターンはそのとき古い
+  // メモを読む — それが F9 のすべてである。`escapeTagOpeners` は 1「行」ずつ適用され、すべての経路はその前に 1 行に
+  // 畳まれるので、行こそがメモの対象となる文字列（subject）である。
   const backticks = new Int32Array(MAX_BACKTICKS + 1);
   let scannedForBackticks = false;
-  /** cmark-gfm inlines.c `scan_to_closing_backticks`, over the run array. */
+  /** cmark-gfm inlines.c `scan_to_closing_backticks`, over the run array. （cmark-gfm の inlines.c にある `scan_to_closing_backticks` を、連続の配列上で再現したもの） */
   const closerFor = (openLen: number, fromRun: number, at: number): number => {
     if (openLen < 1 || openLen > MAX_BACKTICKS) return -1;
     if (scannedForBackticks && backticks[openLen]! <= at) return -1;
@@ -5272,7 +6424,7 @@ function escapeLine(line: string): string {
     return -1;
   };
 
-  // ---- the leftmost-first walk --------------------------------------------
+  // ---- the leftmost-first walk -------------------------------------------- （最左優先の走査）
   let angle = 0;
   let linkAt = 0;
   let out = '';
@@ -5293,12 +6445,24 @@ function escapeLine(line: string): string {
   //             a LIVE <details> (#9940 round 11 F8).
   // Only brackets in ORDINARY TEXT count: one inside a code span, a raw span,
   // a URL run or behind a backslash never opened anything for cmark either.
+  //
+  // 日本語
+  // cmark-gfm は、リンクの開き括弧が対になっていない間は GFM 自動リンクリテラルを抑止する — 直前の文字ではなく
+  // 「スタック」の問題。測定結果は上の表のとおり。cmark が形成しないリンクを信じると、区切りの候補からバッククォートを
+  // 盗んで以降の組をすべてずらし、それが漏れの原因になる（上の例: 生きた <details>。#9940 ラウンド 11 F8）。
+  // 数えるのは「普通のテキスト」中の角括弧だけ: コードスパン・生の範囲・URL の連続の中や、バックスラッシュの後ろに
+  // あるものは、cmark にとっても何も開いていない。
   let brackets = 0;
   /**
    * Ordinary text and URL runs: `<` before a tag name, `/` or `?` goes inert.
    * `<!` is NOT escaped here — `skipsFrom` has already decided the construct
    * with cmark's own grammar, so a `<!` it refused is one the renderer refuses
    * too, and both sides then read the characters after it the same way.
+   *
+   * 日本語
+   * 普通のテキストと URL の連続用: タグ名・`/`・`?` の前の `<` を無効化する。`<!` はここではエスケープ「しない」 —
+   * `skipsFrom` がすでに cmark 自身の文法で構文を判断しているので、それが拒否した `<!` は描画器も拒否するものであり、
+   * 両者はその後の文字を同じように読む。
    */
   const escapeAngleAt = (k: number): void => {
     if (/[A-Za-z/?]/.test(line[k + 1] ?? '')) {
@@ -5315,6 +6479,11 @@ function escapeLine(line: string): string {
    *          -> <p>x <![CDATA[a><!--]]></p>, and parse5 hides everything
    *             after it — no leaked ELEMENT at all, so an element scan
    *             misses it (#9940 round 11 F3).
+   *
+   * 日本語
+   * RAW TEXT の末尾 — 構文の生の範囲のうち HTML パーサーが隠すのをやめた部分。ここでは `<!` もエスケープ「する」:
+   * そのテキストは直接 HTML パーサーに届き、そこで `<!--` は「文書の終わりまで」続くコメントを開き、後続のブロッカーと
+   * フッターをすべて巻き込む（上の測定例: 漏れた「要素」が一切無いので、要素を探す走査では見逃す。#9940 ラウンド 11 F3）。
    */
   const escapeRawAngleAt = (k: number): void => {
     if (/[A-Za-z/?!]/.test(line[k + 1] ?? '')) {
@@ -5345,6 +6514,9 @@ function escapeLine(line: string): string {
     if (i < next) {
       // Ordinary text up to the next construct that can start — the only
       // region whose brackets are link openers.
+      //
+      // 日本語
+      // 次に始まりうる構文までの普通のテキスト — 角括弧がリンクの開始になる唯一の領域。
       for (let k = i; k < next; k += 1) {
         const c = line[k]!;
         if (c !== '[' && c !== ']') continue;
@@ -5371,6 +6543,13 @@ function escapeLine(line: string): string {
         // link reading everything past the `)` is ordinary text, and under the
         // comment reading the extra escapes land inside a comment, where they
         // are invisible either way.
+        //
+        // 日本語
+        // リンク先の中で「始まる」構文はそもそも存在しないかもしれない — 描画器にとってリンク先は生の文字だからである。
+        // 測定例（上）: リンク先が `<!--` を食べたのでコメントは形成されず、後ろの <summary> は生きた要素になる。
+        // 読み飛ばしが「隠す」範囲をリンク先自身の終わりで頭打ちにし、範囲の残りをエスケープすることで両方の読みをカバーする:
+        // リンクとして読めば `)` 以降はすべて普通のテキストであり、コメントとして読めば余分なエスケープはコメント内に
+        // 入るので、どちらにせよ見えない。
         const span = rawSpanEnd > skipTo ? rawSpanEnd : skipTo;
         const dest = destishEnd(i);
         const hide = dest === -1 ? skipTo : Math.min(skipTo, dest);
@@ -5387,6 +6566,10 @@ function escapeLine(line: string): string {
         // An unmatched link opener is still on the stack: cmark forms no
         // literal here, so this is ordinary text and its backticks are
         // delimiters again.
+        //
+        // 日本語
+        // 対になっていないリンクの開き括弧がまだスタックにある: cmark はここでリテラルを形成しないので、これは普通の
+        // テキストであり、そのバッククォートは再び区切りになる。
         linkAt += 1;
         continue;
       }
@@ -5422,6 +6605,25 @@ function escapeLine(line: string): string {
       // inert (the URL ate it) or a backtick pair it thought was a span
       // (the URL ate the opener) let the tag out LIVE (#9940 review, round
       // 31 reverse audit).
+      //
+      // 日本語
+      // GFM 自動リンクリテラル。次の「空白」まで消費する — cmark がそれを止める次の `<` までではない。URL を終わらせた
+      // `<` をエスケープすると `&lt;` になり、もはや `<` ではないので、「投稿された」テキスト上では連続が続いて後ろのものを
+      // 飲み込んでしまう — エスケープ 2 回後に生きた要素が出たと測定された。空白まで消費し、連続内のすべての開始を
+      // 無効化するのが不動点である: `<` を含まない連続はタグを宿せず、読み手はどちらにせよ同じ文字を見る（リンクテキスト
+      // 中の `&lt;` は `<` にデコードされる）。上の測定例: URL がバックスラッシュを食べたので、何もエスケープされなかった。
+      // このパスがエスケープ「しない」`<` は依然として連続を終わらせる。投稿されたテキスト上でも描画器のリンクを終わらせる
+      // からであり、その後のテキストは再び普通のインラインで、そのバッククォートは再び区切りになる。`<!` は連続の「中で」
+      // エスケープするので、そこの `<!--` はどちらの側にとっても構文にならない — これで F4（URL の連続中の `<!--` が cmark
+      // にとっては失敗して行を汚染したのに、このパスはそれを見ていなかった）が閉じる。`skipsFrom` に任せずエスケープしな
+      // ければならない: URL リテラルはその前のバックスラッシュを食べているので、`skipsFrom` は `ftp://y\\<!--<!A <select>` を
+      // バックスラッシュでエスケープされた `<` と読み、汚染を完全に読み飛ばしてしまう — 測定結果、生きた <select>。
+      // 連続は `\s` ではなく、cmark が止まる 4 文字で終わる: `www.z.test/pX<c>ENDZ q` にすべての ASCII コードポイントと
+      // 14 種の Unicode 空白を流して測定すると、リテラルが止まるのは空白・タブ・LF・CR・`<` だけだった。`\s` で読むと、
+      // U+000B、U+000C、U+00A0、U+1680、U+2000〜U+200A、U+2028、U+2029、U+202F、U+205F、U+3000、U+FEFF で連続を短く
+      // 切ってしまった — この 13 文字の後、このパスは cmark がまだ生の URL として運んでいるテキストを普通のインラインとして
+      // 読み直していたので、`<` を無効化したと思ったバックスラッシュ（URL が食べた）や、スパンだと思ったバッククォートの組
+      // （URL が開始を食べた）が、タグを生きたまま外に出してしまった（#9940 のレビュー、ラウンド 31 のリバース監査）。
       let end = i;
       while (end < line.length) {
         const c = line[end]!;
@@ -5433,12 +6635,16 @@ function escapeLine(line: string): string {
       i = end;
       continue;
     }
-    // A backtick run: it opens a span iff cmark's scanner finds a closer.
+    // A backtick run: it opens a span iff cmark's scanner finds a closer. （バッククォートの連続: cmark のスキャナーが閉じを見つけた場合に限りスパンを開く）
     const r = runs[run]!;
     const closer = closerFor(r.opens, run + 1, r.end);
     // A span consumes its content; nothing inside it is escaped — unless the
     // opener sits in a link destination, where the renderer may never have
     // formed the span at all (see `destish`).
+    //
+    // 日本語
+    // スパンは中身を消費し、中のものは何もエスケープしない — ただし開始がリンク先の中にある場合は別で、描画器は
+    // そもそもスパンを形成していないかもしれない（`destish` を参照）。
     if (closer !== -1 && destishEnd(r.start) !== -1) {
       escapeRegion(r.end, closer - r.opens, escapeAngleAt);
     }
@@ -5462,6 +6668,18 @@ function escapeLine(line: string): string {
  * twice. Well-shaped duplicates are not a refusal — the FIRST ruling
  * stands, exactly the dedup the ledger builder applies to a second draft
  * under a carried id.
+ *
+ * 日本語
+ * `fixedFindings` を境界の形のゲートに通す: `{id, by?}` の配列で、id は台帳 id「全体」（`LEDGER_ID_SHAPE` —
+ * マーカーのシリアライザーが適用するのと同じ受け入れテスト）、`by` は存在する場合、空でない 1 行。それ以外は
+ * 不正な状態であり、NaN の件数と同様に compose を拒否する — 退役させるエントリを名指せない裁定が、黙って何も
+ * 解決しなかったり、半端に一致したものをすべて解決したりしてはならない。
+ *
+ * id ごとに裁定は 1 つ: 同じエントリを 2 回 fixed と記録するモデル（例: 複数箇所の指摘の場所ごとに 1 回）は、
+ * そうしないとスレッドにほぼ同じ `fixed by` 返信を 2 つ投稿し、2 回解決してしまう。形の正しい重複は拒否しない —
+ * 「最初の」裁定が有効で、台帳構築処理が持ち回り id の下の 2 つ目の起草に適用するのとまったく同じ重複排除である。
+ * 【注意: 実装との差異】この JSDoc は直後の BILINGUAL_FOLD_OPEN ではなく、下の ingestFixedFindings()
+ * を説明している（間に別の宣言が挟まって位置がずれている）。
  */
 /**
  * Where the bilingual body's Chinese half begins — the English half, then
@@ -5471,6 +6689,14 @@ function escapeLine(line: string): string {
  * first-occurrence replace of the Chinese clause hit model text in the
  * English half (a duplicate-drop note quoting the phrase) while the real
  * Chinese opener kept it (#9940 review, audit).
+ *
+ * 日本語
+ * 二言語の本文で中国語の半分が始まる位置 — 英語の半分、続いてこの折りたたみの開始、続いて中国語の半分。
+ * 一度だけ名前を付けるのは `submit` が投稿本文をこれで分割するからである: スレッドの扱いによる振り替えの後に
+ * `submit` が調整する導入部の節は「両方」の半分に存在し、中国語の節を本文全体で最初の出現について置換すると、
+ * 英語の半分のモデルのテキスト（その句を引用した重複除外の注記）に当たってしまい、本物の中国語の導入部はそれを
+ * 残したままになった（#9940 のレビュー、監査）。
+ * 【補足】`<details><summary>中文说明</summary>` は GitHub 上で折りたたみ表示になる HTML。
  */
 export const BILINGUAL_FOLD_OPEN =
   '\n\n<details>\n<summary>中文说明</summary>\n\n';
@@ -5483,17 +6709,29 @@ export const BILINGUAL_FOLD_OPEN =
  * clause would otherwise post beside an empty comments array (#9940
  * review, round 23). A restated string at either end is the drift class
  * this file's header describes.
+ *
+ * 日本語
+ * 導入部のインライン Suggestion の節。2 つの端がこれに作用するので一度だけ名前を付ける: このモジュールは投稿件数
+ * からそれを書き、`submit` はスレッドの扱いによる振り替え — compose の「後」に走る — がすべてのインライン Suggestion
+ * をスレッドへの返信に流したときにそれを再び取り除く。そうしないと空のコメント配列の横でこの節が投稿されて
+ * しまうからである（#9940 のレビュー、ラウンド 23）。どちらかの端で文字列を書き直すのは、このファイルのヘッダーが
+ * 述べる「ずれ」の類である。
+ * 【補足】`as const` はオブジェクトを読み取り専用のリテラル型として固定する TypeScript の構文（Java の final より強く、型レベルで値が固定される）。
  */
 export const INLINE_SUGGESTIONS_CLAUSE = {
   en: 'Suggestions are inline.',
   zh: '建议见行内评论。',
 } as const;
 
-/** Non-overlapping occurrences of `needle` in `text`. */
+/** Non-overlapping occurrences of `needle` in `text`. （`text` 中の `needle` の重ならない出現。【注意: 実装との差異】直後に対応する関数は無く、この 1 行 JSDoc は取り残されている） */
 /**
  * Whether the text opens an HTML comment it never closes — an opener left
  * after every closed comment is removed. A count comparison passed
  * `--> <!--` (one of each, the opener still open) (#9940 review, audit).
+ *
+ * 日本語
+ * テキストが閉じないまま HTML コメントを開いているか — 閉じたコメントをすべて除いた後に開始が残っているか。
+ * 件数の比較では `--> <!--`（各 1 つずつだが、開始は開いたまま）を通してしまった（#9940 のレビュー、監査）。
  */
 function opensUnclosedComment(text: string): boolean {
   // One forward pass — each opener is closed by the first `-->` after its
@@ -5501,11 +6739,16 @@ function opensUnclosedComment(text: string): boolean {
   // lazy `<!--[\s\S]*?-->` match takes, without re-scanning to the end
   // from every opener: a hundred thousand `<!--` cost seconds) (#9940
   // review, audit 4).
+  //
+  // 日本語
+  // 前向きの 1 パス — 各開始はその 4 文字の後の最初の `-->` で閉じ、走査はその閉じの後から再開する（遅延一致
+  // `<!--[\s\S]*?-->` と同じ形だが、各開始から末尾まで再走査しない: 10 万個の `<!--` で数秒かかった）
+  // （#9940 のレビュー、監査 4）。
   let from = 0;
   for (;;) {
     const open = text.indexOf('<!--', from);
     if (open === -1) return false;
-    // `<!-->` and `<!--->` are empty comments (CommonMark 0.31, HTML).
+    // `<!-->` and `<!--->` are empty comments (CommonMark 0.31, HTML). （`<!-->` と `<!--->` は空のコメント）
     if (text.startsWith('>', open + 4)) {
       from = open + 5;
       continue;
@@ -5520,6 +6763,9 @@ function opensUnclosedComment(text: string): boolean {
   }
 }
 
+// 【補足】上方（BILINGUAL_FOLD_OPEN の直前）に取り残された JSDoc が、本来この関数の説明である:
+// `fixedFindings` を境界で検証し、id は正規の台帳 id、by は 1 行の散文に限る。重複 id は最初のものだけを残す。
+// 返り値は submit.ts のスレッド扱い（返信 `R1-2 fixed by …` + 解決）にそのまま使われる。
 export function ingestFixedFindings(value: unknown): FixedFinding[] {
   if (value === undefined || value === null) return [];
   if (!Array.isArray(value)) {
@@ -5561,6 +6807,16 @@ export function ingestFixedFindings(value: unknown): FixedFinding[] {
     // defeated the two-way refusal beside a still-standing `R1-2`
     // re-post. Tightened HERE, not in the shared token (#9940 review,
     // round 25).
+    //
+    // 日本語
+    // シリアライザーの形の横にある上限も適用する — `isLedgerFinding` は id の長さとラウンドも上限で抑えるので、
+    // どちらかを超える id はどの台帳も持ったことのないエントリを名指している: 裁定は何も解決しない一方、上限の無い
+    // トークンが受領記録・成果物・（偽造スレッドが一致すれば）返信本文にそのまま乗ってしまう。切り詰めではなく拒否 —
+    // 切った id は別の id だからである（#9940 のレビュー、ラウンド 14）。綴りも正規（CANONICAL）でなければならない:
+    // 形は先頭のゼロ（`R01-2`。`Number('01')` は 1）を許すが、発行されたエントリや投稿されたルートがそれを持つことは
+    // なく、下流のすべての結合 — ゲートの fixedIds 集合、下の重複排除、スレッド照合のマップ — は生の文字列の等価比較
+    // なので、そのような裁定はすべてのゲートを通り、何も退役させず、有効なままの `R1-2` の再投稿の横で二方向の拒否を
+    // 無効化してしまった。共有トークンではなく「ここで」厳しくする（#9940 のレビュー、ラウンド 25）。
     const idRound = Number(id.slice(1).split('-')[0]);
     if (
       !/^R[1-9]\d*-[1-9]\d*$/.test(id) ||
@@ -5598,6 +6854,14 @@ export function ingestFixedFindings(value: unknown): FixedFinding[] {
     // gone by the time it posts and the marker went out live under
     // attribution on, which is exactly what this strip exists to stop
     // (#9940 review, round 31 reverse audit).
+    //
+    // 日本語
+    // `by` は「散文」— 何が指摘を直したか — であって指摘ではない: 先頭の重大度マーカーは機械用の文法で、帰属オンでは
+    // 返信がそのまま投稿してしまうので、すべての投稿本文が除去するのと同じように除去する（#9940 のレビュー、監査）。
+    // 「先に」トリムする: `severityOf` はインデントされた行からはマーカーを読まない — そこではコードだから — が、下の
+    // 切り詰めは `prose.trim()` を取り、返信の構築処理も再びトリムするので、コードにしていたインデントは投稿時には
+    // 消えており、マーカーが帰属オンで生きたまま出ていった。それこそこの除去が止めるために存在するものである
+    // （#9940 のレビュー、ラウンド 31 のリバース監査）。
     const prose = by === undefined ? undefined : stripSeverityPrefix(by.trim());
     // `by` becomes the visible half of the reply — a clause that renders
     // as nothing (a bare HTML comment, a Cf run `trim` keeps, a bare
@@ -5609,6 +6873,14 @@ export function ingestFixedFindings(value: unknown): FixedFinding[] {
     // strip before posting, and `rendersAsNothingAtExit` is the one
     // statement of what the exit empties (#9940 review, round 21).
     // Residue AHEAD of visible text stays admitted, like everywhere else.
+    //
+    // 日本語
+    // `by` は返信の見える半分になる — 何も描画しない節（裸の HTML コメント、`trim` が残す Cf 文字の連続、裸のマーカー）
+    // だと、同じパスが解決するスレッドに、何が直したかの説明なしの `R<id> fixed by` が投稿されてしまう。本文 Critical の
+    // 境界はすでに同一のテキストを拒否している（#9940 のレビュー、ラウンド 14） — 単純な描画テストではなく「出口」の
+    // 射影で: `submit` は投稿前に返信を帰属オフの連鎖とフッター除去に通し、出口が何を空にするかを述べる唯一の記述が
+    // `rendersAsNothingAtExit` だからである（#9940 のレビュー、ラウンド 21）。見えるテキストの「前」にある残滓は、
+    // 他の場所と同様に受け入れる。
     if (
       prose !== undefined &&
       (prose.trim() === '' ||
@@ -5634,6 +6906,16 @@ export function ingestFixedFindings(value: unknown): FixedFinding[] {
     // a forged footer span splitting `<!-` from `- qwen-review …` carried
     // no marker at the entry and posted one at the exit (#9940 review,
     // audit).
+    //
+    // 日本語
+    // 節が持ってはならない文法が 2 つある: パイプライン自身のコメントマーカー（`<!-- qwen-review … -->`）— 帰属オフでは
+    // 投稿される返信の末尾になり、presubmit が fixed 裁定を、その id を持つ投稿済みの「指摘」と読んでしまう（裁定が
+    // 退役させたばかりの id の再投稿の運び手になる）— と、閉じない HTML コメント — 節の後に付け足される帰属フッターを
+    // 飲み込む（#9940 のレビュー、監査）。見えるテキストの間の残滓は引き続き受け入れる: 「対になった」コメントは
+    // どちらにも当たらない。
+    // 両方の文法を、書かれたままの節と、帰属オフの出口が投稿するもの（`stripReviewFooter(stripForUnattributedPost)`）の
+    // 両方で検査する: `<!-` と `- qwen-review …` を分割する偽造フッター範囲は、入口ではマーカーを持たず、出口では
+    // マーカーを投稿した（#9940 のレビュー、監査）。
     for (const view of prose === undefined
       ? []
       : [prose, stripReviewFooter(stripForUnattributedPost(prose))]) {
@@ -5665,6 +6947,15 @@ export function ingestFixedFindings(value: unknown): FixedFinding[] {
     // round 21). A cut that lands INSIDE a comment leaves a dangling
     // `<!--` that would swallow the footer — the cut retreats to before
     // that comment first (#9940 review, audit).
+    //
+    // 日本語
+    // UTF-16 の単位ではなくコードポイントで切る: サロゲートペアの途中に落ちた切れ目は、孤立したサロゲートをスレッドに
+    // 投稿してしまう。上限はゲートの「後」に適用されるので、上限が残したものに対してゲートを再実行しなければならない:
+    // 見える末尾が上限の先にあった節（`&nbsp;` 実体 40 個の後に `fixed it`、またはテキストの前の長いコメント）は、
+    // 書かれたままではゲートを通り、切ると見えないものだけになった — まさにゲートが拒否する返信である。その形は
+    // モデルの起草ではなくツール自身の切断なので、ラウンドを拒否するのではなく `by` 無しの裁定（`R<id> fixed`）に
+    // 劣化させる（#9940 のレビュー、ラウンド 21）。コメントの「中」に落ちた切れ目は、フッターを飲み込むぶら下がった
+    // `<!--` を残すので — 切れ目をまずそのコメントの前まで後退させる（#9940 のレビュー、監査）。
     const points = prose === undefined ? undefined : [...prose.trim()];
     const cut = points !== undefined && points.length > FIXED_BY_MAX;
     let slicedBy =
@@ -5672,12 +6963,19 @@ export function ingestFixedFindings(value: unknown): FixedFinding[] {
     // Both retreats belong to the CUT alone: an uncut clause passed the
     // gate whole, and its own trailing `<` (`compare with <`) is its prose
     // (#9940 review, audit 4).
+    //
+    // 日本語
+    // どちらの後退も「切断」に限ったもの: 切っていない節はゲートを丸ごと通っており、その末尾の `<`（`compare with <`）は
+    // その散文の一部である（#9940 のレビュー、監査 4）。
     if (slicedBy !== undefined && cut) {
       while (opensUnclosedComment(slicedBy)) {
         slicedBy = slicedBy.slice(0, slicedBy.lastIndexOf('<!--')).trimEnd();
       }
       // A cut that lands one to three characters into `<!--` leaves a
       // visible `<!-` / `<!` / `<` stub — retreat past it too.
+      //
+      // 日本語
+      // `<!--` の 1〜3 文字目に落ちた切れ目は見える `<!-` / `<!` / `<` の切れ端を残す — それも越えて後退する。
       slicedBy = slicedBy.replace(/<(?:!-?)?$/, '').trimEnd();
     }
     // The marker grammar is tested AGAIN on what the cap left, on both
@@ -5687,6 +6985,12 @@ export function ingestFixedFindings(value: unknown): FixedFinding[] {
     // the cut split. That is the tool's own cut, so it degrades to a
     // by-less ruling like the invisible-only cut does (#9940 review,
     // audit 2).
+    //
+    // 日本語
+    // 上限が残したものに対して、両方の射影でマーカー文法を「もう一度」検査する: ゲートが通した `<!-- qwen-reviewer -->`
+    // の中で `qwen-review` の直後に落ちた切れ目はマーカーの開始を残す — そして出口の射影は、切れ目が分割した偽造フッター
+    // 範囲からそれを組み立てうる。それはツール自身の切断なので、見えないものだけになる切断と同様に `by` 無しの裁定に
+    // 劣化させる（#9940 のレビュー、監査 2）。
     if (
       slicedBy !== undefined &&
       [slicedBy, stripReviewFooter(stripForUnattributedPost(slicedBy))].some(
@@ -5713,6 +7017,11 @@ export function ingestFixedFindings(value: unknown): FixedFinding[] {
  * inline-Suggestions clause renders as (see the render site). Undefined
  * when the text holds every private-use character, which no real body
  * does; the variant is then simply not offered.
+ *
+ * 日本語
+ * `haystack` に含まれない私用領域（private-use）の文字 2 つ — インライン Suggestion の節が描画される際の
+ * プレースホルダー（描画箇所を参照）。テキストがすべての私用領域文字を含む場合（現実の本文ではありえない）は
+ * undefined で、その場合は変種を単に提供しない。
  */
 function placeholderPair(
   haystack: string,
@@ -5725,7 +7034,7 @@ function placeholderPair(
   return free.length === 2 ? { en: free[0]!, zh: free[1]! } : undefined;
 }
 
-/** The rendered body with each placeholder run replaced by the clause it stands for — a run the cut shortened by the clause's same-length prefix. */
+/** The rendered body with each placeholder run replaced by the clause it stands for — a run the cut shortened by the clause's same-length prefix. （描画済み本文中の各プレースホルダーの連続を、それが表す節に置き換える — 切断で短くなった連続は、節の同じ長さの接頭辞にする） */
 function restoreClause(
   rendered: string,
   sentinel: { en: string; zh: string },
@@ -5740,7 +7049,7 @@ function restoreClause(
     );
 }
 
-/** The rendered body with each placeholder run removed along with the space that joined it to its neighbour (both spaces collapse to one). */
+/** The rendered body with each placeholder run removed along with the space that joined it to its neighbour (both spaces collapse to one). （描画済み本文中の各プレースホルダーの連続を、隣とつないでいた空白と一緒に取り除く — 両側の空白は 1 つにまとめる） */
 function dropClause(
   rendered: string,
   sentinel: { en: string; zh: string },
@@ -5752,6 +7061,9 @@ function dropClause(
   return drop(drop(rendered, sentinel.en), sentinel.zh);
 }
 
+// 【補足】本文（body）組み立ての本体。composeReview() から呼ばれ、件数・各種上限・開示文・先送り一覧・
+// 収束診断などを二言語（英語 + 中国語の折りたたみ）で組み立て、BODY_MAX_CHARS に収まるよう段階的に切り詰める。
+// イベント（APPROVE / REQUEST_CHANGES / COMMENT）の決定もここで行う。
 function composeReviewBody(
   input: ComposeReviewInput,
   cliVersion: string,
@@ -5767,6 +7079,10 @@ function composeReviewBody(
    * previous round as the side file recovered it, and the posting floor this
    * round resolved to. Null in the direct-call tests that compose a body with
    * no PR history behind it.
+   *
+   * 日本語
+   * 収束の診断が必要とし、この関数自身では導出できないもの: サイドファイルが復元した前ラウンドと、このラウンドが
+   * 解決した投稿下限。PR の履歴無しに本文を組み立てる直接呼び出しのテストでは null。
    */
   convergence: {
     prev: PrevRound;
@@ -5777,6 +7093,11 @@ function composeReviewBody(
      * successor-chain check's two inputs (#9905), both computed by the
      * caller from the one `buildPostedLedger` build the marker stamps.
      * Absent in direct-call tests: the signal reads `[]` and stays silent.
+     *
+     * 日本語
+     * このラウンドが発行するクローズと、このラウンドの構築済み作業リスト — 後継チェーン検査の 2 つの入力（#9905）で、
+     * どちらも呼び出し側が、マーカーが刻むのと同じ一つの `buildPostedLedger` 構築物から計算する。直接呼び出しの
+     * テストでは存在せず、信号は `[]` を読んで沈黙する。
      */
     closuresThisRound?: readonly LedgerClosure[];
     thisRoundFindings?: readonly LedgerFinding[];
@@ -5786,6 +7107,11 @@ function composeReviewBody(
      * closure mint fails closed over that state, and the `land-and-defer`
      * gate below rests on the identical absence inference, so it withholds
      * on it too — the same honesty leg, one consumer over.
+     *
+     * 日本語
+     * 再投稿の経路が、復元した作業リストが位置付けられない要素 — そのリストが持っていた id を何も持たないエントリ —
+     * を運んだかどうか。呼び出し側のクローズ発行はその状態でフェイルクローズし、下の `land-and-defer` ゲートも同一の
+     * 「無いことからの推論」に依拠するので、同じく保留する — 同じ誠実さの条件を、隣の利用側にも。
      */
     repostUnidentified?: boolean;
     /**
@@ -5794,6 +7120,11 @@ function composeReviewBody(
      * floor to `auto` and the enforcement one does not — so under the
      * default configuration the prose posture engages while the backstop
      * fails open. That gap is a mechanism fact, not a loop fact.
+     *
+     * 日本語
+     * このラウンドが報告する下限を、コードの安全網が強制しているかどうか。2 つの読みの違いは一点だけ — 報告側は
+     * 無い下限を `auto` に畳み込み、強制側はしない — なので、既定の設定では散文の姿勢が発動する一方で安全網は
+     * フェイルオープンする。その差は仕組みについての事実であって、ループについての事実ではない。
      */
     floorEnforcementEngaged?: boolean;
     /**
@@ -5802,6 +7133,11 @@ function composeReviewBody(
      * (#10136 round 23). The plan is CLI-written content behind a
      * MODEL-written path, so the round says which of the two licensed its
      * posting half rather than leaving it implied.
+     *
+     * 日本語
+     * 下限が critical に解決され、それを許可したのが計画（PLAN）自身の姿勢記録「だけ」だった — CLI 側の分岐は同じ
+     * 答えに達しなかった（#10136 ラウンド 23）。計画は CLI が書いた内容だがパスはモデルが書くので、ラウンドは暗黙に
+     * せず、どちらが投稿側の半分を許可したかを述べる。
      */
     planOnlyFloorLicence?: boolean;
     /**
@@ -5810,6 +7146,11 @@ function composeReviewBody(
      * engaged as `auto-signaled`, the header names the streak so an
      * engagement ahead of the round-6 schedule does not read as an
      * unexplained posture change.
+     *
+     * 日本語
+     * 下限の早期トリガーがこのラウンドで解決した平坦傾向の streak（#9903）。先送りの見出しだけが読む: 下限が
+     * `auto-signaled` として発動したとき、見出しが streak を名指すので、ラウンド 6 の予定より前の発動が説明の無い
+     * 姿勢の変化に見えずに済む。
      */
     flatRounds?: number;
   } | null = null,
@@ -5817,6 +7158,10 @@ function composeReviewBody(
    * The non-convergence body Critical this round files, or null. Passed in
    * ready-made rather than computed here: the decision needs the side file's
    * streak, which the caller reads once for the whole compose.
+   *
+   * 日本語
+   * このラウンドが起票する非収束の本文 Critical、または null。ここで計算せず出来上がったものを渡す: 判断には
+   * サイドファイルの streak が必要で、呼び出し側が compose 全体のために一度だけ読むからである。
    */
   nonConvergence: string | null = null,
 ): ComposeReviewResult {
@@ -5829,6 +7174,13 @@ function composeReviewBody(
   // a marker recording the capped one — the two-outputs-disagree failure
   // the shared reader's own docstring exists to prevent. `?? 0` is
   // unreachable for an array length; it keeps the type honest.
+  //
+  // 日本語
+  // この本文が記述する投稿集合 — ここでの `input` はすでに強制後のものなので、件数に 2 回目の導出は要らず、
+  // マーカーのものと食い違うこともない。共有の読み取り関数で「出所で」クランプする: 量を読む他のすべての箇所が
+  // それを適用しており、しなかった唯一の箇所が端末の行へ向かうこの件数だった。防御的な上限超えのケースでは、
+  // 上限で抑えた数を記録するマーカーの横に生の数を出力するところだった — 共有の読み取り関数自身の docstring が
+  // 防ぐために存在する「2 つの出力が食い違う」失敗である。配列の長さに対して `?? 0` は到達不能で、型を正直に保つためのもの。
   const postedInline = volumeOf((input.draftedComments ?? []).length) ?? 0;
   const criticalsInline = toCount(input.criticalsInline, 'criticalsInline');
   const suggestionsInline = toCount(
@@ -5858,6 +7210,16 @@ function composeReviewBody(
   // resolved (#10291); a direct-call compose with no history behind it
   // passes none, and none reads as "relocate" — the fail-toward-posting
   // direction every arm of the floor takes.
+  //
+  // 日本語
+  // 先送り経路中の Critical マーカーは移し替え（RELOCATED）られ、致命的エラーにも先送りにもならない: `C` に数えられ、
+  // イベントはブロックし、ラウンドは投稿される（例外を投げるとラウンド全体を失う — ラウンド 5 の原則）。後読み
+  // （lookbehind）はハイフンでつないだ複合語（「non-Critical findings」、SKILL 自身の言い回し）を除外する。残る誤検知 —
+  // 文字どおり `critical:` で始まる Suggestion のタイトル — の代償は、次のラウンドが裁定する誤ってブロックする本文
+  // エントリ 1 件であって、ラウンドの喪失ではない。振り分けは共有ヘルパーにある: 台帳マーカーも同じ振り分けを行う
+  // ので、移し替えたブロッカーも作業リストに乗る。
+  // Critical の先送り許可は、呼び出し側が解決した強制側の読み（#10291）。履歴の無い直接呼び出しの compose は何も
+  // 渡さず、何も無いことは「移し替え」と読む — 下限のすべての分岐がとる「投稿する側に倒す」方向。
   const {
     deferred: modelDeferred,
     relocated: relocatedCriticals,
@@ -5895,6 +7257,24 @@ function composeReviewBody(
   // rerouted Suggestions pushes past the cap. Within each class the
   // enforced entries still come before the model's, and the enforcement
   // note below counts what actually rendered.
+  //
+  // 日本語
+  // 下限強制による付け替えは、振り分けの「後」にモデルの先送りに合流する: それらはこのモジュール自身のコードが
+  // 型付きで構築したもの（`floorEnforcedReroute` を参照）なので、モデル経路の検証に通すのは、不正になりえない
+  // エントリに例外の経路を足すだけである。強制は下の先送り許可がすでに成り立つ条件でしか発火しないので、合流が
+  // モデル自身のエントリにも無かった無許可の状態を作ることはない。
+  //
+  // 経路をまたいだ重複排除は意図的に「しない」。アンカーをキーにした同一性 — (file, line) — では「同じ指摘が両方の
+  // 経路に乗っている」と「モデルが先送りもしたアンカーで起草された別の指摘」を区別できず、後者を潰すとその指摘が
+  // 投稿されるすべての面から失われる: そのインラインコメントは投稿集合を離れ、構築されたエントリは衝突に吸収される。
+  // 「黙って落とされた先送りは失われた指摘」 — 2 つの失敗モードのうち、重複した公開記録（同じ指摘が経路ごとに 1 回
+  // 載る。見えるし件数も正直）の方が安くつくので、合流は両方の経路のすべてのエントリを保つ。強制されたエントリを
+  // 「先」に置く: 描画される一覧は MAX_DEFERRED_SUGGESTION_LINES で上限が課され、名指すエントリが切り捨てられた一覧を
+  // 指す強制の注記は、自分の記録と矛盾する開示になってしまうからである。
+  // どちらの経路でも Critical を「先」に（#10291）: 描画される一覧は上限で抑えられ、先送りされた Critical の行は
+  // 移されたブロッカーの唯一の公開面 — ラウンドをまたいでその id を運ぶもの — なので、20 件の付け替えられた
+  // Suggestion のせいで上限の外へ押し出されるエントリであってはならない。各クラス内では引き続き強制されたエントリが
+  // モデルのものより先に来て、下の強制の注記は実際に描画されたものを数える。
   const isCriticalEntry = (e: DeferredEntry): boolean =>
     e.severity === 'Critical';
   const deferredSuggestions = [
@@ -5931,6 +7311,22 @@ function composeReviewBody(
   // refusal here would lose the whole round over a field that changes no
   // output on a zero-deferral run, the exact outcome the licence block is
   // written to avoid. Model-transcribed prose is not a NaN count.
+  //
+  // 日本語
+  // 経路のもう一つの前提条件: 先送りを許可するのは常に姿勢だけ — 任意のラウンドでの `critical`、ラウンド 2 から
+  // （コード年齢規則）とラウンド 6 から（下限）の `auto`、計画自身の fix-audit 記録を伴う `auto`（#10104）。明示的な
+  // `suggestion`（運用者が姿勢をオフにした）や、その記録の無い `auto` のラウンド 1（姿勢も年齢の基準も無い）では
+  // 決して許可されない。許可の無い先送りは、指摘を黙って投稿から外してしまうモデルの誤実行である — だが対応は拒否
+  // ではなく「上限」: 例外を投げる compose は Critical も含めラウンド「全体」を失い、`prevRound` はベストエフォートの
+  // サイドファイル読み取りで、その失敗モードはすべて 0 を返す — 本当のラウンド 6 でファイルが無い場合は、判定なしでは
+  // なく、開示された認証なしの判定に劣化しなければならない。指摘は描画され、上限がそれらを越えて何かを認証することを
+  // 防ぎ、アンカーは他のすべての上限と同様に保留される。形の検査は拒否のまま — 3 つの値のどれでもない下限は、NaN の
+  // 件数と同じく不正な状態ファイルである。
+  // モジュールが認識しない下限 — 無い、null、またはモデルが書き写した綴りの揺れ（"Critical"、"auto "、""）— は
+  // 一つの状態「不明」に畳み込む。先送り一覧が存在し、それを許可する fix-audit の計画記録が無ければ（#10104 — その
+  // 状態では記録が許可になる。`unlicensedDeferral` を参照）無許可として上限を課し、フェイルクローズして開示する。
+  // 一覧が無ければ無効 — ここで拒否すると、先送りゼロの実行では出力を何も変えないフィールドのためにラウンド全体を
+  // 失うことになり、まさに許可ブロックが避けるよう書かれている結果になる。モデルが書き写した散文は NaN の件数ではない。
   const floorRaw = normalizeSeverityFloor(input.severityFloor);
   const floorKnown =
     floorRaw === 'critical' || floorRaw === 'suggestion' || floorRaw === 'auto';
@@ -5946,6 +7342,10 @@ function composeReviewBody(
   // The same gate in the same order: an entry the render leg would reduce
   // to nothing must fail the draft, not vanish — silently dropping it lifts
   // the `cannot-tell-existing-critical` cap and flips the verdict.
+  //
+  // 日本語
+  // 同じゲートを同じ順序で: 描画側が何も無いものに縮めてしまうエントリは、消えるのではなく起草を失敗させなければ
+  // ならない — 黙って落とすと `cannot-tell-existing-critical` の上限が外れ、判定がひっくり返る。
   for (const entry of cannotTell) {
     if (rendersAsNothingAtExit(entry)) {
       throw new Error(
@@ -5969,6 +7369,12 @@ function composeReviewBody(
   // The `public*` fields are the body's register (`Brief.publicLabel`, a
   // path-free reason); `subject`/`reason` stay the internal keys every dedup
   // and certification check below matches on.
+  //
+  // 日本語
+  // カバレッジから導出した開示は、境界を知っている箇所で「構造化（{subject, reason}）」したまま保つ — 描画済みの
+  // 散文を再解析してそれを得ていたのがバグだった。上の `unreviewed` は呼び出し側が書いたとおりのまま。`public*`
+  // フィールドは本文の語り口（`Brief.publicLabel`、パスを含まない理由）であり、`subject`/`reason` は下のすべての
+  // 重複排除と認証チェックが照合する内部キーのまま。
   const coverageEntries: Array<{
     subject: string;
     reason: string;
@@ -5994,6 +7400,18 @@ function composeReviewBody(
   // (`reverse audit — chunk 2's auditor returned nothing substantive
   // twice`), in exactly the runs where a partial audit makes such scopes
   // likeliest.
+  //
+  // 日本語
+  // 予算停止マーカー: リバース監査のラウンド構築処理がレビューの時間予算を理由にラウンドを拒否したとき、その拒否を
+  // プロンプトの記録の横に記録した。マーカーから開示を合成することで、判定の上限が決定的になる — オーケストレーター
+  // 自身のエントリの写し（stderr の指示がそれを求める）は端末の読み手への配慮にすぎず、その文を落とした実行でも
+  // 打ち切られた監査を越えて承認することはできない。他のすべてのカバレッジエントリと同様に構造化して両言語で描画する
+  // — オーケストレーターの準拠した中継はバイト単位で同一の正規テキストなので、正規エントリの切り取りがそれを重複排除し、
+  // 2 つの経路が同じことを 2 回言うことはない。
+  // マーカーのエントリは参照で追跡する: その中継はここで正規エントリの切り取りによって重複排除されるので、下の呼び出し
+  // 側エコーのフィルタがその `reverse audit` という subject で接頭辞一致まで「してはならない」 — その影響で、
+  // オーケストレーターが開示した「他の」リバース監査の範囲（`reverse audit — chunk 2's auditor returned nothing
+  // substantive twice`）がすべて黙って落とされていた。しかも部分的な監査でそういう範囲が最も起こりやすい実行でまさに。
   /**
    * Entries the canonical-relay splice below removes from the rendered list.
    *
@@ -6015,8 +7433,25 @@ function composeReviewBody(
    * taken here would miss them — a round capped solely by an unlinted script
    * or an unwalked defect layer would classify as depth-only and anchor. The
    * decision therefore reads the LIVE list plus these.
+   *
+   * 日本語
+   * 下の正規中継の切り取りが、描画される一覧から取り除くエントリ。
+   *
+   * 切り取りは本文が同じ欠落を 2 回言わないために存在し、完全な正規の停止エントリを「含む」エントリに一致する —
+   * そのままの中継も、接頭辞で形を変えたもの（subject の前の「step 5 — 」）も。後者はカバレッジの接頭辞フィルタには
+   * 見えない。以前の裸の停止「句」での一致はもっと多くを切り取った: 自由形式の理由でレビューの時間予算に触れただけの
+   * エントリ（"security — the review time budget ended the round before the security relaunch returned evidence"）が
+   * 投稿本文から落とされたが、それはまさに作者とアンカーの判断の両方が見なければならない行カバレッジの主張である。
+   * そのようなエントリは今は `unreviewed` に残る — 描画され、上限を課す。切り取った中継はここに保持し、本文が構造化
+   * された停止行を一度だけ描画する一方で、判断は一覧を「開示されたとおりに」読めるようにする。
+   *
+   * スナップショットではなく収集する: 決定的なゲートは機械が負う自身の債務をこの地点の「後」で `unreviewed` に
+   * push するので、ここで取ったスナップショットはそれらを見逃す — lint されていないスクリプトや巡回されていない欠陥層
+   * だけで上限がかかったラウンドが、深さのみに分類されアンカーしてしまう。だから判断は「生きた」一覧とこれらを読む。
    */
   const splicedForBudgetPhrase: string[] = [];
+  // 停止の仕組みが発行するエントリそのもの — 免除される唯一の中継。機械自身の予算停止マーカーが存在する場合に
+  // 限り null でない: 免除はマーカーに紐付いているので、背後にマーカーの無い停止らしい散文では何も得られない。
   /** The exact entries the stop machinery mints — the ONLY exempt relays.
    *  Non-null iff the machine's own budget-stop marker exists: the exemption
    *  is marker-anchored, so stop-shaped prose with no marker behind it buys
@@ -6049,11 +7484,20 @@ function composeReviewBody(
       // read differently. The marker's `cause` picks which pair of canonical
       // entries exists; an absent cause is a time stop, for markers written
       // before the cause field existed.
+      //
+      // 日本語
+      // ラウンド上限による停止と時間予算による停止は、どちらも判定に上限を課すが読み方が異なる。マーカーの `cause` が
+      // どちらの正規エントリの組が存在するかを選ぶ。cause が無ければ時間停止 — cause フィールドが存在する前に書かれた
+      // マーカーのため。
       const isRoundCap = stop.cause === 'round-cap';
       // Corroborating text for the approach signal below. Read-only: the
       // entry keeps its existing coverage cap untouched, and this flag is
       // never a trigger on its own — only a clause appended when the signal
       // has already fired on rounds and growth.
+      //
+      // 日本語
+      // 下のアプローチ信号の裏付けテキスト。読み取り専用: エントリは既存のカバレッジ上限をそのまま保ち、このフラグが
+      // 単独でトリガーになることは決してない — 信号がラウンド数と増大ですでに発火したときに付け足す節にすぎない。
       roundCapStopped = isRoundCap;
       // Spliced on the FULL canonical entry text (both languages: the
       // exemption admits the Chinese pair as a compliant relay, so the
@@ -6071,6 +7515,16 @@ function composeReviewBody(
       // capping. (The anchor DECISION below stays exact-text: a reshaped
       // relay spliced here still withholds, over-withholding being the safe
       // direction.)
+      //
+      // 日本語
+      // 正規エントリの「全文」（両言語: 免除は中国語の組も準拠した中継として認めるので、切り取りもそれを退役させな
+      // ければならない。さもないと同じ欠落が構造化された停止行の横に 2 回描画される）で、部分文字列として切り取る。
+      // オーケストレーターの中継はそのままか、接頭辞で形を変えて（subject の前の「step 5 — 」）届き、カバレッジの
+      // 接頭辞フィルタには形を変えた方が見えないからである。述語が裸の停止「句」であっては「ならない」: それは中継以上の
+      // ものを退役させた — 自由形式の理由で予算に触れただけの本物の行カバレッジの開示（上の例）が投稿本文から落とされた
+      // が、モジュールの約束は開示された欠落が作者に届くことである。そのようなエントリは今は `unreviewed` に残る —
+      // 描画され「かつ」上限を課す。（下のアンカーの判断は完全一致のまま: ここで切り取った形を変えた中継も保留させる。
+      // 過剰な保留は安全な方向だからである。）
       const entries = [...canonicalStopEntries];
       for (let i = unreviewed.length - 1; i >= 0; i--) {
         if (entries.some((c) => unreviewed[i].includes(c))) {
@@ -6092,6 +7546,11 @@ function composeReviewBody(
   // what the review cannot certify, to the PR author; the remediation names the
   // command that repairs it, to the orchestrator. #7012's public body was fourteen
   // lines of the second register posted to the first reader.
+  //
+  // 日本語
+  // 上の欠落の修正方法は stderr 用 — 本文用ではない。欠落はレビューが何を認証できないかを PR 作者に言い、修正方法は
+  // それを直すコマンドをオーケストレーターに名指す。#7012 の公開本文は、2 つ目の語り口の 14 行を 1 人目の読み手に
+  // 投稿してしまった。
   const remediation: string[] = [];
   const waivedFixes: string[] = [];
   // Budget-gap disclosures from the coverage report — the checks agents said
@@ -6103,15 +7562,32 @@ function composeReviewBody(
   // orchestrator's ruling, exactly as the skill's Step 3D writes it. Capping
   // on every gap here would make the soft ceiling hard: any large diff's
   // routine budget stop would forbid an Approve the review otherwise earned.
+  //
+  // 日本語
+  // カバレッジレポートからの予算の欠落の開示 — エージェントが、ソフトなツール予算で打ち切られたと言ったチェック。
+  // 意図的に上限ではなく「開示」の経路: これらは本文の「Not reviewed」節に機械的に描画される（オーケストレーターが
+  // 中継するかどうかにかかわらず、開示された欠落が作者に届くように）一方、どの欠落が不完全な「必須」トレースを
+  // 名指し、したがって上限を課す `unreviewedDimensions` に属するかの判断は、スキルの Step 3D が書くとおり
+  // オーケストレーターの裁定のまま。ここですべての欠落に上限を課すとソフトな天井がハードになる: 大きな差分の
+  // いつもの予算停止が、レビューが本来得た Approve を禁じてしまう。
   const budgetGapNotes: Array<{ agent: string; gaps: string[] }> = [];
   // Certified agent results recovered from an interrupted earlier attempt
   // (a resumed run). Informational, NEVER capping: recovered work is counted
   // AS reviewed, so it must not ride `coverageEntries` — an entry there caps
   // the verdict and renders under "Not reviewed:", the exact opposite of the
   // fact. Rendered as its own disclosed-but-not-capping block below.
+  //
+  // 日本語
+  // 中断された以前の試行から回収した、認証済みのエージェント結果（再開された実行）。情報のみで、決して上限を課さない:
+  // 回収した作業はレビュー済み「として」数えるので、`coverageEntries` に乗せてはならない — そこにあるエントリは判定に
+  // 上限を課し「Not reviewed:」の下に描画される。事実とまったく逆である。下で、開示するが上限は課さない独自の
+  // ブロックとして描画する。
   let recoveredFromPriorAttempt = 0;
   // Sibling caps MAX_DIMENSIONS and MAX_NOTES bound their lists for the
   // same reason; this bounds the one budget-gap sentence.
+  //
+  // 日本語
+  // 兄弟の上限 MAX_DIMENSIONS と MAX_NOTES も同じ理由で一覧を抑えている。これは予算の欠落の 1 文を抑える。
   const MAX_BUDGET_GAP_LINES = 5;
   // FIX lines are commands. `<plan>` was a placeholder a reader had to notice
   // and fill; pasted literally it parses as a shell redirection. The run KNOWS
@@ -6120,6 +7596,13 @@ function composeReviewBody(
   // Shell-quoted: a workspace path containing a space would otherwise split
   // the copy-pasted repair at the space, and a bare '…' wrap broke on embedded
   // apostrophes instead. (`<plan>` stays bare — a placeholder, not a path.)
+  //
+  // 日本語
+  // FIX 行はコマンドである。`<plan>` は読み手が気付いて埋めなければならないプレースホルダーで、そのまま貼り付けると
+  // シェルのリダイレクトとして解析される。実行は自分の計画パスを「知っている」ので、それを代入し、エージェントごとに
+  // 本当に変わるセレクタ（`<id>`、`<r>`）だけを残す。それらは横のラベルから解決できる。シェル用にクォートする:
+  // 空白を含むワークスペースのパスは、そうしないとコピー&ペーストした修復コマンドを空白で分割してしまい、裸の '…'
+  // での囲みは埋め込まれたアポストロフィで壊れた。（`<plan>` は裸のまま — パスではなくプレースホルダーだから。）
   const planRef = input.planPath ? shellQuotePath(input.planPath) : '<plan>';
 
   // Coverage is shown, not asserted. Whatever the caller listed by hand, the
@@ -6130,18 +7613,36 @@ function composeReviewBody(
   // "a line there exceeds the read limit", which is true of an uncoverable chunk
   // and a fabrication about a chunk nobody receipted. The public body would give
   // the author a false cause.
+  //
+  // 日本語
+  // カバレッジは主張するのではなく示す。呼び出し側が手で何を列挙していても、レポート自身の欠落がそこに足される —
+  // 実行は、誰も受領記録を出していないチャンクや何も返さなかったエージェントを越えて承認できず、一覧を空にすることで
+  // それをすることもできない。
+  // `uncoverable` とは別。uncoverable の描画処理は欠落を「そこにある行が読み取り上限を超えている」と説明するが、それは
+  // カバーできないチャンクには真でも、誰も受領記録を出していないチャンクについては作り話になる。公開本文が作者に
+  // 誤った原因を伝えてしまう。
   const missingReceipts: number[] = [];
   // Declarations of an unreadable line from records whose chunk id the plan
   // does not carry (`coverage.ts` — `unplannedDeclarations`). The same fact as
   // an `uncoverable` entry and the same cap, kept apart because the id is not
   // a chunk of this plan: rendered through the chunk translation it was
   // counted as a section of the author's diff.
+  //
+  // 日本語
+  // 計画が持たないチャンク id を持つ記録からの、読めない行の宣言（`coverage.ts` — `unplannedDeclarations`）。
+  // `uncoverable` エントリと同じ事実で同じ上限だが、id がこの計画のチャンクではないので分けておく: チャンクの
+  // 変換を通して描画すると、作者の差分の一節として数えられてしまった。
   const unplannedDeclared: number[] = [];
 
   // The plan's chunk→files table and the chunks somebody demonstrably read,
   // for the body renderer and the opener. Empty when no plan could be used —
   // `describeChunkGap` then counts against nothing, and the opener's
   // zero-certified test falls to the `coverage` disclosure instead.
+  //
+  // 日本語
+  // 計画のチャンク→ファイル表と、誰かが読んだことを示せるチャンク。本文描画と導入部のためのもの。使える計画が
+  // 無ければ空 — その場合 `describeChunkGap` は何に対しても数えず、導入部の「認証ゼロ」テストは代わりに `coverage`
+  // の開示に回る。
   let plannedChunks: Array<{ id: number; files: string[] }> = [];
   let coveredChunks: number[] = [];
 
@@ -6176,36 +7677,84 @@ function composeReviewBody(
   // cross-check below — that check runs over the FINAL body set, after the
   // deferral channel's relocation push and the gate-repost dedup, so the
   // grant records the rulings and the check binds them to what posts.
+  //
+  // 日本語
+  // 決定的な script-lint ゲート。ここでは `compose-review` が権威である: オーケストレーターの `qwen review script-lint`
+  // ステップが書いたレポートを読み、それを自ら判定に変えるので、ブロッカーの存在も重大度もモデルに依存しない。変更
+  // された行上の指摘（見た目だけの `style` より上）は事前確認済みの `[lint]` Critical、未インストールやクラッシュした
+  // チェッカーは未レビューの範囲、そして — 実行された証拠として — 実行可能スクリプトを含むのに読めるレポートが無い
+  // 差分はそれ自体が未レビュー（フェイルクローズ）。レポートのパスはモデルが書いた入力 JSON ではなく計画から導出し、
+  // lint が必要だったかどうかも計画が決める。
+  // ゲート自身の本文 Critical は「出所（PROVENANCE）」によって決定的 — `scriptLintGate` がリンターを実行した — ので、
+  // 検証者を必要としない。モデルの Critical に混ぜて「件数」を引くのではなく、「別の」リストとして追跡する: 件数の
+  // 引き算は、モデルの主張がたまたま `[build]`/`[test]`/`[probe]` タグを持つ（引き算の前に除外される）か、ゲートの
+  // 指摘自身のテキストがそれを含むと誤作動し、無関係な主張の検証要件を消してしまう。出所を決めるのは算術ではなく同一性。
+  //
+  // ゲートはその取り込みより「前」に走り、その再生成したクレームを使ってモデルによるそれらの再投稿を先に落とす。後で
+  // 落とすと、`modelBodyCriticals` がそれを `criticalsNeedingVerify` に数えたまま本文から再投稿が外れることになる —
+  // リンターが証明したブロッカーが、もはや投稿されない写しを通して未検証の上限を引き続き引き込んでしまう。
+  // 決定済み停止の再裁定の付与 — どの下限を飛ばすよりも「前」に、フェイルクローズで検証する。約束は
+  // ComposeReviewInput.stopReRule を参照。ここでの拒否はすべて、通常の下限に劣化するのではなく例外を投げる。停止状態に
+  // 対してトランスクリプトの下限を走らせると無意味な上限が組み立てられ、オーケストレーターには実際の理由が必要だからである。
+  // 付与された裁定は下の本文↔裁定の突き合わせのために取っておく — その検査は「最終的な」本文集合（先送り経路の
+  // 移し替えの push とゲート再投稿の重複排除の後）に対して走るので、付与は裁定を記録し、検査がそれを投稿されるものに結び付ける。
   const stopRulings = new Map<string, string>();
   // The titles the ledger recorded under each open Critical id, captured
   // inside the grant below for the body↔disposition cross-check: a
   // re-assertion binds by CONTENT against them, not by id alone.
+  //
+  // 日本語
+  // 台帳が各未解決 Critical の id の下に記録したタイトル。下の付与処理の中で、本文↔裁定の突き合わせのために取っておく:
+  // 再主張は id だけでなく「内容」でそれらと結び付けられる。
   const ledgerTitles = new Map<string, string>();
   // Re-assertions the id binding admitted but no recorded title vouched
   // for — they lose the verify-floor exemption below, and (on a granted
   // stop, where no tool ran this round) a deterministic tag on one is
   // prose, not provenance, so it loses the deterministic exception too.
+  //
+  // 日本語
+  // id の結び付けは認めたが、記録されたタイトルが保証しなかった再主張 — 下の検証下限の免除を失い、（このラウンドで
+  // ツールが一切走っていない付与済みの停止では）そこに付いた決定的タグは出所ではなく散文なので、決定的の例外も失う。
   let unvouchedReAssertions = 0;
   let unvouchedTaggedReAssertions = 0;
   let unvouchedRelocatedDeterministic = 0;
   // The granted plan's own target, kept for the post-bind sidecar consume —
   // re-reading the plan there would be the second read the snapshot
   // doctrine exists to avoid.
+  //
+  // 日本語
+  // 付与された計画自身のターゲット。結び付け後のサイドカー消費のために保持する — そこで計画を読み直すと、スナップ
+  // ショットの原則が避けるために存在する 2 回目の読み込みになる。
   let grantedStopTarget: string | null = null;
+  // 【補足】即時実行関数（IIFE）で「決定済み停止の再裁定」を付与するかを判定する。戻り値 true/false、不正なら例外。
+  // 付与されると、エージェントが走っていないラウンドとして transcript 系の下限が免除される。
   const stopReRuleGranted = (() => {
     // Model-written state: the declared type promises an object, the file
     // on disk can hand anything — a `null` here must be the designed
     // refusal, never a bare TypeError off a property read.
+    //
+    // 日本語
+    // モデルが書いた状態: 宣言された型はオブジェクトを約束するが、ディスク上のファイルは何でも渡しうる — ここでの
+    // `null` は、プロパティ読み取りで生の TypeError を出すのではなく、設計どおりの拒否にしなければならない。
     const srrRaw: unknown = input.stopReRule;
     // ONE plan read and ONE cache read for the whole grant — the fence's
     // hash and the completeness check's enumeration are projections of the
     // same snapshot, so nothing can move between certification and use.
+    //
+    // 日本語
+    // 付与全体で計画の読み込み 1 回、キャッシュの読み込み 1 回 — フェンスのハッシュと完全性チェックの列挙は同じ
+    // スナップショットの射影なので、認証と使用の間に何も動けない。
     const snap = readStopSnapshot(input.planPath);
     if (srrRaw === undefined) {
       // A decided stop composes ONLY through its re-rule: a stop plan
       // walked through the regular floors would mint a non-blocking
       // verdict over a ledger nobody re-ruled, and `run.ts` would read it
       // as this round's completion — exit 0 over the standing blockers.
+      //
+      // 日本語
+      // 決定済みの停止は再裁定を通してしか compose しない: 停止の計画を通常の下限で歩かせると、誰も再裁定していない
+      // 台帳の上でブロックしない判定を発行してしまい、`run.ts` はそれをこのラウンドの完了と読む — 有効なブロッカーが
+      // 残っているのに終了コード 0。
       if (snap.reason !== null) {
         throw new Error(
           `compose-review refused: the plan carries a decided stop ` +
@@ -6245,6 +7794,12 @@ function composeReviewBody(
     // stop round nothing new was reviewed, so a deferral-channel Critical
     // can only be a rerouted draft or a claim the bind cannot reach —
     // refuse both, before any floor is skipped.
+    //
+    // 日本語
+    // 下限の付け替えとモデル自身の先送り経路は、2 方向から見た同じ穴である: どちらかに乗った Critical は、本文↔裁定の
+    // 結び付けに届かないまま本文の先送り一覧に投稿される。停止ラウンドでは何も新しくレビューされていないので、
+    // 先送り経路の Critical は付け替えられた起草か、結び付けが届かないクレームでしかありえない — どの下限を飛ばすより
+    // 前に、両方を拒否する。
     if (
       reroute.entries.some((e) => e.severity === 'Critical') ||
       modelDeferred.some((e) => e.severity === 'Critical')
@@ -6266,6 +7821,12 @@ function composeReviewBody(
     // model-written plan state, and a prototype-chain key (`__proto__`,
     // `constructor`) resolves through the table's prototype instead of
     // undefined — the refusal must name the reason, not throw a TypeError.
+    //
+    // 日本語
+    // 裸の読み取りではなく Object.hasOwn を使う: 理由はモデルが書いた計画の状態を通して届き、プロトタイプチェーン上の
+    // キー（`__proto__`、`constructor`）は undefined ではなく表のプロトタイプ経由で解決されてしまう — 拒否は TypeError を
+    // 投げるのではなく理由を名指さなければならない。
+    // 【補足】プロトタイプ汚染（prototype pollution）系の入力への対策。Java の Map と違い、JS の素のオブジェクトは継承したキーも引けてしまう。
     const allowedRulings = Object.hasOwn(STOP_REASON_RULINGS, stopReason)
       ? STOP_REASON_RULINGS[stopReason]
       : undefined;
@@ -6307,6 +7868,10 @@ function composeReviewBody(
       // they are canonical too — a disposition copied from a padded-id
       // cache binds; two spellings of one id are a duplicate (#9940
       // review, round 28).
+      //
+      // 日本語
+      // 付与のキーは読み戻しが正規化するクレーム id と結合されるので、これも正規化する — 先頭ゼロ付きの id のキャッシュ
+      // からコピーした裁定も結び付き、一つの id の 2 通りの綴りは重複になる（#9940 のレビュー、ラウンド 28）。
       const id = canonicalLedgerId(d.id);
       if (stopRulings.has(id)) {
         throw new Error(
@@ -6348,6 +7913,13 @@ function composeReviewBody(
       // file the capture did not name as superseded (or whose row records
       // no file at all) is a judgement wearing a deduction's licence.
       // `clean-tree` is the JUDGED stop; its `superseded` needs no split.
+      //
+      // 日本語
+      // `scope-emptied` は `superseded` を「導出された」裁定として許可し、その導出の入力はキャプチャが公開した分割 —
+      // 引用されたファイルが `supersededPaths` に含まれるか — である。裁定が導出されたと言えるのは、機械が導出の入力を
+      // 読む場合だけ — キャプチャが superseded と名指していないファイルを引用する（あるいは行にファイルの記録が全く
+      // 無い）`superseded` は、導出の許可をまとった判断である。`clean-tree` は「判断する」停止で、その `superseded` に
+      // 分割は要らない。
       if (ruling === 'superseded' && stopReason === 'scope-emptied') {
         const cited = ledgerFiles.get(id);
         if (cited === undefined || !snap.supersededPaths.includes(cited)) {
@@ -6367,6 +7939,10 @@ function composeReviewBody(
     // The body↔disposition cross-check is NOT here: it runs below, over the
     // final local body set. Relocation pushes entries after this point and
     // ingest transforms them, so a check over the raw input missed both.
+    //
+    // 日本語
+    // 本文↔裁定の突き合わせはここでは「ない」: 下で、最終的なローカルの本文集合に対して走る。移し替えはこの地点の後で
+    // エントリを push し、取り込みがそれらを変換するので、生の入力に対する検査は両方を見逃していた。
     return true;
   })();
   const gate =
@@ -6376,18 +7952,29 @@ function composeReviewBody(
   const ownAfterGateDedup = withoutGateReposts(bodyCriticals, gate.criticals);
   bodyCriticals.length = 0;
   bodyCriticals.push(...ownAfterGateDedup);
-  const modelBodyCriticals = [...bodyCriticals]; // input's, captured before the gate
+  const modelBodyCriticals = [...bodyCriticals]; // input's, captured before the gate （ゲート前に取っておいた入力側の分）
   // Disclosed-but-non-capping notes from the gate (a deferred checker). Rendered
   // in the body on every verdict, but never fed into the cap. Bilingual pairs —
   // see `scriptLintGate` for why this channel can afford a real translation.
+  //
+  // 日本語
+  // ゲートからの、開示するが上限は課さない注記（先送りされたチェッカー）。どの判定でも本文に描画するが、上限には
+  // 決して入れない。二言語の組 — この経路が本物の翻訳を用意できる理由は `scriptLintGate` を参照。
   const gateDisclosed: Array<{ en: string; zh: string }> = [];
   // Test Plan rulings. Disclosed on every verdict and counted toward nothing —
   // see `testPlanGate` for why this one neither blocks nor caps.
+  //
+  // 日本語
+  // Test Plan の裁定。どの判定でも開示し、何にも数えない — これがブロックも上限もしない理由は `testPlanGate` を参照。
   const testPlanNotes: string[] = [];
   // Repository proof boundaries are also disclosures, not findings or permanent
   // approval caps. The first schema has no validated evidence channel that could
   // resolve one after a specialist inspects it, so capping here would make every
   // affected review impossible to approve.
+  //
+  // 日本語
+  // リポジトリの証明の境界も、指摘や恒久的な承認の上限ではなく開示である。最初のスキーマには、専門家が調べた後に
+  // それを解決できる検証済みの証拠経路が無いので、ここで上限を課すと、影響を受けるすべてのレビューが承認不能になる。
   const repositoryContextNotes: string[] = [];
   if (stopReRuleGranted) {
     // No agents ran: the round IS the capture's stop decision plus the
@@ -6405,6 +7992,17 @@ function composeReviewBody(
     // id quoted inside another entry's prose is not a re-assertion. The
     // relocated leg reads the TYPED entry's title because its rendered
     // line wraps the claim where no readback reaches.
+    //
+    // 日本語
+    // エージェントは走っていない: このラウンドは、キャプチャの停止判断と、オーケストレーターによる未解決台帳の再裁定そのもの。
+    // どの判定でも開示し、本文がどんな種類のラウンドだったかを言えるようにする — `gateDisclosed` ではなく「独自の」ブロック
+    // （下の `stopRoundBlock`）を通して: その経路の唯一の描画処理はすべてのエントリを「Not fully linted (tool limitation…)」で
+    // 包むが、ラウンドの種類は lint の欠落ではない。
+    // 本文↔裁定の突き合わせを「最終的な」ローカル集合 — 取り込んだエントリと先送り経路で移し替えた Critical、ゲート再投稿の
+    // 重複排除後 — に対して行う。その集合こそ本文が投稿するものだからである。id は、連結したテキストに対する部分文字列ではなく、
+    // クレームの先頭の最初のトークン — 台帳構築処理が適用するのと同じ読み戻し — を通して「エントリごとに」結び付ける:
+    // 接頭辞の衝突（`R1-1` ⊂ `R1-10`）や、別のエントリの散文中で引用された兄弟の id は再主張ではない。移し替えの経路は
+    // 「型付き」エントリのタイトルを読む。描画された行は、読み戻しの届かない形でクレームを包んでいるからである。
     const stillStands = new Set<string>();
     for (const [id, ruling] of stopRulings) {
       if (ruling === 'still-stands') stillStands.add(id);
@@ -6419,6 +8017,14 @@ function composeReviewBody(
     // returned to the caller, because the relocated leg must also strip
     // such an entry's deterministic-source credit (its typed `source` is
     // prose on a round no tool ran, exactly like an own-leg tag).
+    //
+    // 日本語
+    // 再主張は id だけでなく「内容」で結び付ける: エントリから読み戻したクレームのタイトルは、台帳がその id の下に記録した
+    // タイトルと一致しなければならない — SKILL の「そのまま再主張する」約束がその一致を完全一致にする。id だけだと、
+    // まったく新しいクレームが検証済み id の免除をまとえてしまう。台帳がタイトルを記録していないエントリは id の結び付けは
+    // 保つが、下の検証下限の免除を失う — 呼び出し側に返すのは、移し替えの経路もそのようなエントリの決定的ソースの扱いを
+    // 外さなければならないからである（その型付きの `source` は、ツールが走っていないラウンドでは散文にすぎない。自前の経路の
+    // タグとまったく同じ）。
     const bindEntry = (
       claim: { id?: string; fixInduced: boolean; title: string },
       scanText?: string,
@@ -6480,6 +8086,11 @@ function composeReviewBody(
       // whose first line matches the recorded claim must not smuggle new
       // claims in its tail past a first-line-only readback — the ledger
       // builder records only the first line, so no future round would ever
+      //
+      // 日本語
+      // 移し替えの経路は「潰した」タイトルで結び付ける。自前の経路のエントリが取り込み時に受ける潰しと対称: 1 行目が記録された
+      // クレームと一致する複数行のタイトルが、1 行目だけの読み戻しを越えて末尾に新しいクレームを密輸してはならない — 台帳構築
+      // 処理は 1 行目しか記録しないので、将来のどのラウンドも末尾について裁定しなくなる。先頭の不可視文字の除去も同じ対称性。
       // rule on the tail. The leading-invisible strip is the same symmetry.
       const unvouched = bindEntry(
         readClaim(collapseEntry(entry.title).replace(LEADING_INVISIBLE_RE, '')),
@@ -6489,6 +8100,11 @@ function composeReviewBody(
       // alone, and on a granted stop no tool ran that could make that
       // source provenance — without this the unverified softening below is
       // defeated by exactly the entries nobody's recorded title vouched.
+      //
+      // 日本語
+      // 保証されていない移し替えの再主張は決定的ソースの扱いを失う: `relocatedDeterministic` は型付きの `source` だけで
+      // それを数えたが、付与された停止ではそのソースを出所にできるツールは一つも走っていない — これが無いと、下の未検証の
+      // 緩和は、まさに記録されたタイトルが保証しなかったエントリによって無効化されてしまう。
       if (unvouched && DETERMINISTIC_SOURCES.has(entry.source)) {
         unvouchedRelocatedDeterministic++;
       }
@@ -6517,6 +8133,13 @@ function composeReviewBody(
     // orchestrator's corrected retry. The gated sidecar stays: the parent
     // still reads it for completion, and its runId fence already refuses
     // replays across runs.
+    //
+    // 日本語
+    // 書き込み面の問題類（#10654）への暫定的な強化: 対話的な（実行 ID の無い）サイドカーは、上のすべての結び付けを通った
+    // 時点で「消費」する — 他に読むものは何も無く（ポーリングする親がいない）、ディスクに残すと、後で動いたツールの上で
+    // この同じ計画を再許可してしまう（再生（replay）が、どのラウンドも再検証していないブロッカーを消す）。消費するのは付与
+    // 全体の「後」だけなので、上で拒否された場合はオーケストレーターの修正版の再試行のためにサイドカーが残る。ゲート付きの
+    // サイドカーは残す: 親が完了判定のためにまだそれを読み、その runId フェンスがすでに実行をまたいだ再生を拒否している。
     const grantRunId = (input.env ?? process.env)['QWEN_REVIEW_RUN_ID'];
     if (
       (typeof grantRunId !== 'string' || grantRunId === '') &&
@@ -6525,19 +8148,26 @@ function composeReviewBody(
       try {
         unlinkSync(tmpFile(grantedStopTarget, 'stop.json'));
       } catch {
-        // already gone
+        // already gone （すでに消えている）
       }
     }
   } else if (input.planPath) {
     // The gate ran above, where its claims were needed to dedup the model's
     // re-posts before provenance was taken. ONE invocation, reused here.
-    bodyCriticals.push(...gate.criticals); // render + count toward `c`, deterministic
+    //
+    // 日本語
+    // ゲートは上で実行済み。出所を取る前にモデルの再投稿を重複排除するためにそのクレームが必要だったからで、1 回の呼び出しをここで再利用する。
+    bodyCriticals.push(...gate.criticals); // render + count toward `c`, deterministic （描画し `c` に数える。決定的）
     unreviewed.push(...gate.unreviewed);
     gateDisclosed.push(...gate.disclosed);
     // The blocker re-check accounting: an inventory item the round never
     // ruled on is unreviewed scope. Inert without the inventory side file;
     // a decided-stop round skips it with the other gates (its contract is
     // the ledger re-rule, disclosed as such).
+    //
+    // 日本語
+    // ブロッカー再確認の帳簿: ラウンドが裁定しなかった一覧の項目は未レビューの範囲。一覧のサイドファイルが無ければ無効。
+    // 決定済み停止のラウンドは他のゲートと一緒にこれを飛ばす（その約束は台帳の再裁定であり、そのように開示される）。
     unreviewed.push(
       ...blockerReCheckGate(input.planPath, input.blockerRulings).unreviewed,
     );
@@ -6547,6 +8177,11 @@ function composeReviewBody(
     // per-layer reverse-audit coverage; an unwalked defect layer joins
     // `unreviewedDimensions` and caps a would-be Approve, exactly like a
     // dimension nobody reviewed. Inert on every diff the manifest does not mark.
+    //
+    // 日本語
+    // モデル化された実行可能システムの差分（マニフェストのドメインで宣言）は、層ごとのリバース監査カバレッジを負う。
+    // 巡回されていない欠陥層は `unreviewedDimensions` に加わり、誰もレビューしなかった観点とまったく同じく、Approve になる
+    // はずのものに上限を課す。マニフェストが印を付けない差分ではすべて無効。
     unreviewed.push(...layerAuditGate(input.planPath, input.env).unreviewed);
   }
   // The non-convergence finding rides the SAME channel as the gates above,
@@ -6559,6 +8194,13 @@ function composeReviewBody(
   // verdict on a gap no repair can close. It is pushed AFTER that capture on
   // purpose; moving this line above it silently converts the finding into an
   // unsatisfiable cap.
+  //
+  // 日本語
+  // 非収束の指摘は上のゲートと「同じ」経路に、同じ理由で乗る: 出所によって決定的だからである — このモジュールが自身の
+  // マーカーとサイドファイルから streak を数え、横の集計はオーケストレーターが与えた半分で、streak を作動させる前に
+  // `composeReview` で形と、このラウンドが報告するすべてに対して検査されている。これには検証者が無く今後も無いので、
+  // `modelBodyCriticals` を通すとそれを要求し、どの修復でも閉じられない欠落で判定に上限を課してしまう。その取り込みの
+  // 「後」に push するのは意図的; この行をその前に移すと、指摘が黙って満たせない上限に変わる。
   if (nonConvergence) bodyCriticals.push(nonConvergence);
 
   // The Criticals a verifier must have ruled on before this review may post them as
@@ -6574,6 +8216,16 @@ function composeReviewBody(
   // own body Criticals get: they came in as deferral strings, and a
   // title-borne `[test]` must not exempt an unverified relocated claim from
   // the floor.
+  //
+  // 日本語
+  // このレビューがブロッカーとして投稿する前に、検証者が裁定していなければならない Critical。候補はモデルの Critical だけ —
+  // ゲートのものは構造上除外される（`modelBodyCriticals` に含まれない）。モデルのもののうち、`[build]`/`[test]`（Agent 7 が
+  // ツールを実行した）と `[probe]`（検証者がプローブを実行した）は事前確認済みで検証を飛ばす。`[lint]` はタグとして信頼
+  // 「しない」 — それを含むモデルが書いた文字列が、未検証のクレームをブロッカーに洗浄してはならない（それこそゲートの
+  // 出所を追跡した Critical の役目である）。
+  // 移し替えたエントリ（`modelBodyCriticals` の末尾 — 入力自身のものの後に push される）は、モデル自身の本文 Critical が
+  // 受けるエントリ全体のタグ走査ではなく、振り分けで数えた先送り経路の位置アンカー付き規則で分類する: それらは先送りの
+  // 文字列として入ってきたもので、タイトル中の `[test]` が未検証の移し替えクレームを下限から免除してはならない。
   const relocatedCount = relocatedCriticals.length;
   const ownBodyCriticals = modelBodyCriticals.slice(
     0,
@@ -6593,6 +8245,14 @@ function composeReviewBody(
     // `relocatedDeterministic` on its typed `source` alone, and adding it
     // back here keeps its blocker unverified-softenable like its own-leg
     // twin.
+    //
+    // 日本語
+    // 付与された停止ではこのラウンドでツールは一つも走っていないので、「保証されていない」再主張の `[build]`/`[test]`/`[probe]`
+    // という部分文字列は出所ではなく散文であり、緩和が読む決定的の例外に入れてはならない。保証された再主張はそれを保つ —
+    // フルラウンドが検証した指摘を、タグも含めて再主張しているから — し、CLI が発行する nonConvergence の Critical は出所に
+    // よって決定的で、この項には決して乗らない。移し替えの項はもう片方の経路での同じ補正: 保証されていない移し替え
+    // エントリは型付きの `source` だけで `relocatedDeterministic` に数えられたので、ここで足し戻すと、そのブロッカーは自前の
+    // 経路の双子と同様に未検証として緩和可能なままになる。
     (stopReRuleGranted
       ? unvouchedTaggedReAssertions + unvouchedRelocatedDeterministic
       : 0);
@@ -6604,6 +8264,12 @@ function composeReviewBody(
       // vouched for: a re-assertion nobody recorded content for cannot be
       // SHOWN to be one, and rides the regular floor instead. No verifier
       // ran this round because no agents did.
+      //
+      // 日本語
+      // 付与された停止の再裁定で投稿されるブロッカーはすべて、前のフルラウンドが検証した指摘の、元の id での再主張 — そして
+      // 上の完全性ゲートがすでにその集合が正確であることを証明した。だが免除は、台帳の記録されたタイトルが保証したエントリの
+      // ものである: 誰も内容を記録していない再主張は、そうだと「示す」ことができず、代わりに通常の下限に乗る。エージェントが
+      // 走っていないので、このラウンドでは検証者も走っていない。
       unvouchedReAssertions
     : criticalsInline + nonDeterministicBodyCriticals;
   // Fail closed at every exit: this flag softens a Request changes below, and
@@ -6611,6 +8277,11 @@ function composeReviewBody(
   // and CANNOT SHOW they were verified — verifier absent, transcripts
   // unreadable, or no plan to check against. "Could not show" and "was not"
   // read the same to the person the blocker would be posted at.
+  //
+  // 日本語
+  // すべての出口でフェイルクローズ: このフラグは下で Request changes を緩和するもので、レビューが決定的でない Critical を
+  // 投稿し、それが検証されたことを「示せない」とき — 検証者が無い、トランスクリプトが読めない、照合する計画が無い — は
+  // 常に true にならなければならない。「示せなかった」と「そうではなかった」は、ブロッカーが投稿される相手には同じに読める。
   let criticalsUnverified = false;
 
   // Coverage is NOT taken from the input. It is recomputed here, from the
@@ -6625,12 +8296,27 @@ function composeReviewBody(
   //
   // What it supplies is `planPath` — a path, whose contents the CLI wrote. The
   // transcripts are found from the environment the CLI exported.
+  //
+  // 日本語
+  // カバレッジは入力から取ら「ない」。ここで、ハーネス自身のエージェントごとのトランスクリプトから再計算する。
+  //
+  // 以前の形は、まさにこの JSON — モデルが書く文書 — の中の `coverage` オブジェクトを受け入れていた。これが手書きの
+  // `{"ok": true}` を信じたまま `check-coverage` を強化しても、偽造を 1 段下流へ移し、しかも「安く」するだけだった:
+  // 前回承認が欲しかったときに実際に書いた 18 個の捏造された受領記録の代わりに、オブジェクト 1 つで済む。呼び出し側は
+  // 渡せないものは偽造できないので、もうこれは渡させない。
+  //
+  // 渡すのは `planPath` — CLI が中身を書いたファイルのパス。トランスクリプトは CLI がエクスポートした環境から見つける。
   if (stopReRuleGranted) {
     // Nothing to recompute: no agents, no transcripts, no receipts. The
     // grant's two-read gate (the plan's own nothingToReview plus the
     // runId-fenced sidecar) is what stands where coverage proof would.
     // The verify floor still reads the exemption: a re-assertion the
     // recorded title could not vouch for leaves its Critical unverified.
+    //
+    // 日本語
+    // 再計算するものは無い: エージェントも、トランスクリプトも、受領記録も無い。カバレッジの証明の代わりに立つのは、付与の
+    // 2 回読みのゲート（計画自身の nothingToReview と、runId で守られたサイドカー）である。検証下限は引き続き免除を読む:
+    // 記録されたタイトルが保証できなかった再主張は、その Critical を未検証のままにする。
     criticalsUnverified = criticalsNeedingVerify >= 1;
   } else if (!input.planPath) {
     coverageEntries.push({
@@ -6660,11 +8346,25 @@ function composeReviewBody(
       // channel for repairs that are named and withheld. What is withheld is
       // exactly that — the suffix does not forbid repairing an unreadable
       // path, which moves no plan.
+      //
+      // 日本語
+      // 運用者向けの語り口のみで、`coverageEntries` には push「しない」: その経路は上限を課す（すべてのエントリが
+      // unreviewed-dimension の上限と投稿される「Not reviewed:」一覧に畳み込まれる）ので、ここまで新しい検査が、どれくらいの
+      // 頻度で発火するか誰も見ないうちに Approve を奪えてはならない。
+      //
+      // FIX ではなく NOTE。`FIX:` 行はスキルがオーケストレーターにこのラウンドで実行させる修復であり、再キャプチャや再計画は
+      // ラウンドの途中で実行しては「ならない」: 計画の mtime は、ラウンドのプロンプト記録とトランスクリプトが固定されている
+      // エポックだからである。だから、名指しはするが保留する修復の経路に乗せる。保留されるのはまさにそれ — 接尾辞は、計画を
+      // 動かさない読めないパスの修復までは禁じていない。
       if (cov.selectionDrift !== null) {
         waivedFixes.push(
           // Names the artifact, not a direction: this command prints no
           // coverage summary, so "the coverage below" pointed at the VOLUME
           // and CONVERGENCE lines that follow it.
+          //
+          // 日本語
+          // 方向ではなく成果物を名指す: このコマンドはカバレッジの要約を出力しないので、「下のカバレッジ」はその後に続く VOLUME
+          // と CONVERGENCE の行を指してしまっていた。
           `selection drift: ${cov.selectionDrift}. The coverage this round ` +
             `reports is against the plan as written; do not re-capture or ` +
             `re-plan mid-round.`,
@@ -6677,6 +8377,11 @@ function composeReviewBody(
         // `chunk 5 (src/big.min.js)` vs the bare `chunk 5` here. A strict-equality
         // dedup misses that and the body reads "Not reviewed: chunk 5, chunk 5".
         // Compare by the `chunk <id>` prefix.
+        //
+        // 日本語
+        // 呼び出し側がすでにこのチャンクを、より詳しい形で名指しているかもしれない: ここでの裸の `chunk 5` に対して
+        // `chunk 5 (src/big.min.js)`。厳密な等価比較による重複排除はそれを見逃し、本文が「Not reviewed: chunk 5, chunk 5」と
+        // 読めてしまう。`chunk <id>` の接頭辞で比較する。
         const prefix = `chunk ${id}`;
         const already = uncoverable.some(
           (e) => e === prefix || e.startsWith(`${prefix} `),
@@ -6705,6 +8410,13 @@ function composeReviewBody(
       // The rebuild command goes to stderr with the other remediation, not into
       // this line: the line lands in the posted body, and `qwen review
       // agent-prompt` is not something a PR author can run.
+      //
+      // 日本語
+      // 実際に起きた欠陥を、そのものとして名指す。盲目の（blind）エージェントは差分に一度も触れないプロンプトで起動されたので、
+      // それを読めたはずがない — そして再起動しても、やはり読めないエージェントがもう一つできるだけ。これを「空振り（whiff）」と
+      // 呼ばないこと。プロンプトがバグなのである。
+      // 再構築コマンドは、この行ではなく他の修復方法と一緒に stderr へ出す: この行は投稿本文に入り、`qwen review agent-prompt` は
+      // PR 作者が実行できるものではないからである。
       for (const label of cov.blindAgents) {
         coverageEntries.push({
           subject: label,
@@ -6727,6 +8439,10 @@ function composeReviewBody(
       // Worked, but not on the diff. Not idle and not blind — it had the path and
       // spent its run somewhere else, which on a diff with deletions means it
       // reviewed a file the removed lines are simply not in.
+      //
+      // 日本語
+      // 作業はしたが差分に対してではない。何もしなかった（idle）わけでも盲目（blind）でもない — パスは持っていたが実行を別の場所に
+      // 費やした。削除を含む差分では、それは削除された行がそもそも存在しないファイルをレビューしたことを意味する。
       for (const label of cov.unopenedAgents) {
         coverageEntries.push({
           subject: label,
@@ -6758,6 +8474,15 @@ function composeReviewBody(
       // rewritten, missing-role and unread-brief entries arrive structurally
       // (`cov.disclosures`, push order preserved) — their labels can carry
       // em-dashes of their own, which is why they are never reparsed here.
+      //
+      // 日本語
+      // プロンプトはコードで構築され、エージェントへ渡る途中で編集された。これも他と同じ理由で上限を課す: エージェントが実際に
+      // 何を頼まれたかが、このスキルの保証が前提としているものと違うからである。
+      // `coverage.ts` はすでにこれらを説明付きで書く（`… — launched with a prompt that is not the one the CLI built`）ので、
+      // ラベルをそのまま push する — 2 つ目の ` — ` 節で包むと、ダッシュが 2 つある 1 つの長い文に読めてしまった。下の
+      // `missingRoles` も同様。`unreadBriefs` はすでにそうしていた。
+      // 書き換え・役割の欠落・ブリーフ未読のエントリは構造化された形で届く（`cov.disclosures`、push の順序を保持） — その
+      // ラベルは自前の em ダッシュを持ちうるので、ここで再解析することは決してない。
       coverageEntries.push(...cov.disclosures);
       if (cov.rewrittenPrompts.length > 0) {
         remediation.push(
@@ -6772,6 +8497,10 @@ function composeReviewBody(
       // A dimension nobody reviewed. This is exactly what `unreviewedDimensions`
       // has always meant, arrived at from the plan instead of from the orchestrator
       // noticing — which, on the run that never launched Agent 0, it did not.
+      //
+      // 日本語
+      // 誰もレビューしなかった観点。これは `unreviewedDimensions` が常に意味してきたことそのものだが、オーケストレーターが
+      // 気付くことからではなく計画から到達したもの — Agent 0 を一度も起動しなかった実行では、オーケストレーターは気付かなかった。
 
       if (cov.missingRoles.length > 0) {
         remediation.push(
@@ -6784,6 +8513,9 @@ function composeReviewBody(
       }
       // Launched, but never read the brief it was pointed at: it reviewed with no
       // dimension, no severity definitions and no project rules.
+      //
+      // 日本語
+      // 起動はしたが、指示されたブリーフを一度も読まなかった: 観点も、重大度の定義も、プロジェクトの規則も無しにレビューした。
 
       if (cov.unreadBriefs.length > 0) {
         remediation.push(
@@ -6804,6 +8536,15 @@ function composeReviewBody(
       // are a defect in the coverage walk, and "the plan could not be used"
       // would send the operator to re-capture a diff that was never the
       // problem.
+      //
+      // 日本語
+      // 2 つの異なる失敗であり、互いのメッセージをまとってはならない。不正な計画は呼び出し側の誤りでそう言い、トランス
+      // クリプトが無いのは環境の不具合（読み取り専用の HOME、サンドボックス）で「そう」言う。どちらも上限を課す — 何を読んだか
+      // 示せない実行は、何かを読んだことを示していない — が、`chunks[]` の無い計画に対して「トランスクリプトを読めなかった」を
+      // 追いかける読み手は、見当違いのものを追っている。
+      //
+      // 3 つ目も同じ理由で: 計画を分割しない結果はカバレッジ巡回の欠陥であり、「計画を使えなかった」と言うと、運用者を、
+      // 一度も問題ではなかった差分の再キャプチャへ向かわせてしまう。
       const why =
         err instanceof TranscriptsUnavailableError
           ? `could not read the agents' transcripts (${err.message})`
@@ -6836,6 +8577,16 @@ function composeReviewBody(
     // demand a verifier — including a body Critical that carries their source tag.
     // Its own try, so a read failure here says so rather than wearing the coverage
     // message, and does not undo a coverage pass a line above it.
+    //
+    // 日本語
+    // Step 4（検証）と Step 5（リバース監査）は実行され、ブリーフを読んだか？ `check-coverage` は Step 3 を証明するが、
+    // それは Step 3D — これらが存在する前 — に走り、それらの数は計画に無いので、そのロスターはそれらに届かない。届くのは
+    // この下限であり、それを問うのは high と medium の effort で走る `compose-review` だけ。リバース監査が必須なのは high
+    // だけで、medium は設計上それを飛ばし、`verificationGaps` は欠落として扱う代わりにクリーンな medium の判定を Comment に
+    // 抑える。検証は、レビューに検証すべき決定的でない指摘があれば両方で走る。決定的な `[build]`/`[test]` の指摘は事前確認済みで
+    // 設計上検証を飛ばすので、検証者を要求しない — それらのソースタグを持つ本文 Critical も含めて。
+    // 独自の try にしているので、ここでの読み取り失敗はカバレッジのメッセージをまとわずにそう言い、1 行上のカバレッジの合格を
+    // 取り消さない。
     try {
       // Deferred findings count toward the delivery floor: they publish in
       // the body as the deferral list, and an unverified claim published as
@@ -6849,6 +8600,15 @@ function composeReviewBody(
       // re-review loop the posture exists to end is regenerated by its own
       // enforcement. (Deferral entries carry their source tag for exactly
       // this scan — the SKILL's entry format.)
+      //
+      // 日本語
+      // 先送りした指摘も成果物の下限に数える: それらは先送り一覧として本文に公開され、「記録済み、要求なし」として公開された
+      // 未検証のクレームも、公開された未検証のクレームに変わりはない — 先送りだけの APPROVE が、投稿する実行なら満たして
+      // いたはずの検証者の下限をすり抜けてはならない。数えるのは決定的でない先送りだけで、本文 Critical と同じ除外:
+      // `[build]`/`[test]`/`[probe]` の指摘は事前確認済みで Step 4 は検証者を起動しないので、それを数えると存在しえない成果物を
+      // 要求することになる — 上限は決して外れず、アンカーは毎ラウンド保留され、姿勢が終わらせるために存在する範囲全体の
+      // 再レビューのループが、その強制自体によって再発生する。（先送りエントリがソースタグを持つのは、まさにこの走査のため —
+      // SKILL のエントリ形式。）
       const findingsToVerify =
         criticalsInline +
         suggestionsInline +
@@ -6862,6 +8622,9 @@ function composeReviewBody(
       );
       // Structural, both languages — no boundary is recovered from rendered
       // prose (reparsing was the bug the disclosure entries already fixed).
+      //
+      // 日本語
+      // 構造化された形で両言語 — 描画済みの散文から境界を復元することはしない（再解析こそ、開示エントリがすでに直したバグだった）。
       for (const gap of verification.gaps) {
         coverageEntries.push({
           subject: gap.subject,
@@ -6885,6 +8648,9 @@ function composeReviewBody(
       });
       // Fail closed: a verification that cannot be CHECKED is not a
       // verification that happened.
+      //
+      // 日本語
+      // フェイルクローズ: 「確認できない」検証は、行われた検証ではない。
       criticalsUnverified = criticalsNeedingVerify >= 1;
     }
   }
@@ -6902,6 +8668,16 @@ function composeReviewBody(
   // excluded it. The path is a caller-written input like `planPath`; the
   // check fails CLOSED when it does not read, and fails OPEN when it is
   // omitted — a medium review runs no Step 5 and has no findings file.
+  //
+  // 日本語
+  // パイプライン化したループの不変条件を機械的に検査する。「最後のラウンドの検証は Step 6 の前に完了する」は以前は
+  // 「構造的」だった — 直列のループは、ラウンド k の判定がマージされる前にラウンド k+1 を構築できなかった — が、
+  // パイプライン化がその構造を、オーケストレーターが手で付け外しし読むタグに置き換えた。上の成果物の下限はこの見落としを
+  // 見られない: それはキーの系統全体でクリーンな検証の成果物を「1 つ」要求し、各ラウンドの検証者はそのラウンドの指摘の
+  // ダイジェストをキーにするので、ラウンド 1 の起動で下限は満たされる一方、ラウンド 5 の指摘は未検証のまま出ていってしまう。
+  // だからここで指摘ファイル自体を読む: 残ったタグはどの検証者も裁定しなかったエントリであり、Step 6 の読み取りがそれを
+  // 除外したかどうかにかかわらず判定に上限を課す。パスは `planPath` と同様に呼び出し側が書く入力。読めなければフェイル
+  // クローズし、省略されればフェイルオープンする — medium のレビューは Step 5 を実行せず、指摘ファイルを持たない。
   let findingsUnverifiedAtCompose = false;
   let findingsFileUnreadable = false;
   let unverifiedTagCount = 0;
@@ -6925,6 +8701,12 @@ function composeReviewBody(
         // one repair round Step 6 prescribes is spent on a refusal and the
         // same FIX comes back. Same predicate as `verifyBudgetExhausted`
         // in the coverage check, asked here for this FIX.
+        //
+        // 日本語
+        // 再起動は `--role verify` の構築で、compose の下限がそれを条件付けする: 検証の構築処理が拒否する（exit 4）FIX は、
+        // カバレッジチェック自身のもの（`waived`）と同様に保留して説明する。さもないと Step 6 が規定する唯一の修復ラウンドが
+        // 拒否に費やされ、同じ FIX が戻ってくる。カバレッジチェックの `verifyBudgetExhausted` と同じ述語を、この FIX のために
+        // ここで問う。
         const floorRefusal = verifyBudgetExhausted(
           input.env ?? process.env,
           Date.now(),
@@ -6971,6 +8753,11 @@ function composeReviewBody(
   // so its deferrals are licensed even in the two states the doubt arms
   // below name — the licence may not flag the very deferral the floor arm
   // enforced. The disclosure further down reads this same const.
+  //
+  // 日本語
+  // 計画の姿勢記録を下の許可より「前」に読む（#10104）: `composeReview` の下限の分岐が基づいて動いたのと同じ事実。それが
+  // 存在すれば、ラウンドの形はすでに critical の解決に費やされているので、下の疑いの分岐が名指す 2 つの状態でも、その
+  // 先送りは許可される — 許可が、下限の分岐が強制したまさにその先送りに印を付けてはならない。さらに下の開示も同じ定数を読む。
   const fixAudit = fixAuditShapeFacts(input.planPath);
 
   // The deferral licence, decided here because two of its arms need inputs
@@ -6994,6 +8781,19 @@ function composeReviewBody(
   // must degrade to a disclosed, uncertified verdict, never to no verdict
   // at all. The findings render; the cap keeps anything from certifying
   // past them; the anchor is withheld with every other cap.
+  //
+  // 日本語
+  // 先送りの許可を、2 つの分岐が上でパースした入力を必要とするのでここで決める: 先送りを許可するのは常に姿勢だけ —
+  // 任意のラウンドの `critical`、ラウンド 2 から（コード年齢規則）とラウンド 6 から（下限）の `auto`、ラウンドやコンテキストの
+  // 状態にかかわらず計画自身の fix-audit 記録を伴う `auto`（#10104）。明示的な `suggestion`（姿勢オフ）、計画記録の「無い」
+  // `auto` のラウンド 1（姿勢も年齢の基準も無い）、計画記録の「無い」context-unavailable 状態の `auto`（ラウンドが分からない —
+  // SKILL はラウンド 1 として解決する）、そして計画が fix-audit 記録を持たないのに空でない一覧の横でフィールドが「無い」場合
+  // （許可を検査できず、経路はフィールドと同じ PR で出荷された — 省略はフェイルクローズで、既得権扱いはしない）は決して
+  // 許可しない。計画記録が存在すれば、その状態ではそれが許可である: ラウンドの形は critical の解決に費やされ、先送りは
+  // 下限の分岐が強制したものだからである。対応は拒否ではなく「上限」: 例外を投げる compose は Critical も含めラウンド全体を
+  // 失い、`prevRound` はベストエフォートのサイドファイル読み取りで、その失敗モードはすべて 0 を返す — 本当のラウンド 6 で
+  // ファイルが無い場合は、判定なしではなく、開示された認証なしの判定に劣化しなければならない。指摘は描画され、上限が
+  // それらを越えて何かを認証することを防ぎ、アンカーは他のすべての上限と同様に保留される。
   const unlicensedDeferral =
     deferredSuggestions.length === 0
       ? null

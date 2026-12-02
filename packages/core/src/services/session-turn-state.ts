@@ -31,7 +31,7 @@ export interface SessionTurnState {
 // 記録本体を保持せずにヒントだけ蓄積できるので、巨大なトランスクリプトを逐次読みする
 // session-transcript-reader.ts でもメモリを節約できる。`?:` はオプショナル（省略可能）プロパティ。
 // - promptTurn: プロンプト ID `${sessionId}########N` から読み取ったターン番号 N の最大値
-// - countsAsUserPrompt: 実際にユーザーが入力したプロンプト（空でないテキスト）か
+// - countsAsUserPrompt: このセッション自身の記録で、実際にユーザーが入力したプロンプト（空でないテキスト）か
 // - turnParentUuid: ターン開始記録の親 UUID（undefined なら「ターン開始ではない」、null なら「先頭」）
 // - hookTurn: フック（hook）のライフサイクル遠隔測定から得た、ターン開始時点の親 UUID
 export interface SessionTurnRecordHint {

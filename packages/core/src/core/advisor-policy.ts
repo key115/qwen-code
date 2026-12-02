@@ -6,8 +6,11 @@
 
 // 【補足】このファイルの役割: 「アドバイザー（advisor）」ツール（別モデルに独立した助言を求めるツール）を
 // いつ・どう使うべきかをモデルに伝える <system-reminder> プロンプト文字列を生成する。
-// 呼び出し元: packages/core/src/agents/runtime/agent-core.ts（サブエージェントの最初のターンで、
-// アドバイザー用モデルが設定されている場合にユーザーメッセージの先頭へ差し込む）。
+// 呼び出し元:
+//   - packages/core/src/agents/runtime/agent-core.ts（サブエージェントの最初のターンで、
+//     アドバイザー用モデルが設定されている場合にユーザーメッセージの先頭へ差し込む）
+//   - packages/core/src/core/client.ts（メインセッションのユーザー入力・Cron 送信時に、
+//     アドバイザー用モデルが設定されていればシステムリマインダーとして追加する）
 
 import { ToolNames } from '../tools/tool-names.js';
 

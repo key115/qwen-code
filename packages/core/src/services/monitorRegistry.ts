@@ -385,8 +385,9 @@ export class MonitorRegistry {
 
   // No-op if not 'running' — guards against race with concurrent cancellation.
   // 'running' でなければ何もしない ― 同時に行われるキャンセルとの競合を防ぐ。
-  // 【補足】プロセスが終了したときに monitor.ts から呼ばれる。exitCode が null（シグナル終了など）の
-  // こともある。
+  // 【補足】プロセスが正常終了したときに monitor.ts の settleFromExit() から呼ばれる。
+  // 0 以外の終了コードやシグナルによる終了は monitor.ts 側で fail() に振り分けられるので、
+  // ここに来る exitCode は 0 か null（終了コード不明）。
   complete(monitorId: string, exitCode: number | null): void {
     const entry = this.monitors.get(monitorId);
     if (!entry || entry.status !== 'running') return;
@@ -578,7 +579,8 @@ export class MonitorRegistry {
     }
   }
 
-  // 【補足】レジストリを完全に初期化する（例: /clear コマンド。packages/cli/src/ui/commands/clearCommand.ts）。
+  // 【補足】レジストリを完全に初期化する。/clear・セッション再開・ブランチ切り替えなどのセッション切り替え時に
+  // packages/cli/src/ui/utils/backgroundWorkUtils.ts の resetBackgroundStateForSessionSwitch() から呼ばれる。
   // 実行中のプロセスは abort するが、終了通知は送らない。
   reset(): void {
     this.agentNotificationCallbacks.clear();

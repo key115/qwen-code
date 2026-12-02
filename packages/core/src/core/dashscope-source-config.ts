@@ -9,7 +9,8 @@
 // `X-DashScope-Source-Config` を付ける／取り除くユーティリティ。
 // 主な呼び出し元: openaiContentGenerator/provider/dashscope.ts、
 // openaiResponsesContentGenerator/responses-pipeline.ts、tools/web-search-dashscope.ts。
-// QWENCLOUD_MAAS_HOSTS は reasoning-overrides.ts の DashScope 系ホスト判定にも使われる。
+// QWENCLOUD_MAAS_HOSTS は reasoning-overrides.ts、openaiContentGenerator/provider/dashscope-detection.ts、
+// telemetry/gen-ai-provider.ts、tools/web-search.ts のホスト判定にも使われる。
 
 // 【補足】付与するヘッダー名。HTTP ヘッダー名は大文字小文字を区別しないため、比較時は小文字化して扱う。
 const DASHSCOPE_SOURCE_CONFIG_HEADER = 'X-DashScope-Source-Config';
@@ -97,7 +98,8 @@ export function buildDashScopeSourceConfig(
  * 置き換えるので、ユーザー指定ヘッダーがそれを上書きすることも、2 つ目の値として送信されることもない。
  *
  * 【補足】ジェネリクス `<T extends string | undefined>` により、入力ヘッダーの値型を保ったまま返す
- * （Java の `<T extends ...>` と同様の上限境界）。入力オブジェクトは変更せず新しいオブジェクトを作る。
+ * （Java の `<T extends ...>` と同様の上限境界）。ヘッダーを付ける場合は入力オブジェクトを変更せず新しいオブジェクトを作る
+ * （対象外のエンドポイントなら入力の headers をそのまま返す）。
  */
 export function withDashScopeSourceConfig<T extends string | undefined>(
   headers: Record<string, T>,

@@ -7,7 +7,18 @@
 import type { GenerateContentParameters } from '@google/genai';
 import type Anthropic from '@anthropic-ai/sdk';
 import type OpenAI from 'openai';
+// 【補足】このファイルの役割: 実行時の診断情報（LLM へ送ったリクエストのサイズ内訳やツール使用量）を
+// メモリ上に集計するコレクター。環境変数 QWEN_CODE_PROFILE_RUNTIME=1 のときだけ有効になり、
+// 無効時は record 系メソッドが即 return するのでオーバーヘッドはほぼ無い。
+// 記録する側: packages/core/src/core/loggingContentGenerator/loggingContentGenerator.ts（Gemini 形式のリクエスト）、
+// packages/core/src/core/openaiContentGenerator/pipeline.ts（OpenAI の送信形式＝wire リクエスト）、
+// packages/core/src/core/anthropicContentGenerator/anthropicContentGenerator.ts（Anthropic の送信形式）。
+// packages/core/src/index.ts から再エクスポートされ、snapshot() で集計結果を取り出せる
+// （ベンチマーク・性能調査用途【推測】: docs/e2e-tests/2026-05-19-qwen-runtime-diagnostics-benchmark-report.md 参照）。
+// `import type` は型だけを取り込む構文で、実行時には消える（SDK 本体を読み込まない）。
 
+// 【補足】snapshot() が返す集計結果全体の型。requests は Gemini 形式（内部共通形式）、
+// openaiWireRequests / anthropicWireRequests は各プロバイダーへ実際に送る直前の形式の記録。
 export interface RuntimeDiagnosticsSnapshot {
   enabled: boolean;
   startedAt: string;
@@ -17,6 +28,7 @@ export interface RuntimeDiagnosticsSnapshot {
   tools: RuntimeToolDiagnostics;
 }
 
+// 【補足】1 回の generateContent / generateContentStream 呼び出しの記録。各 *Bytes は UTF-8 のバイト数。
 export interface GenerateContentRequestDiagnostics {
   index: number;
   timestamp: string;
@@ -30,6 +42,8 @@ export interface GenerateContentRequestDiagnostics {
   tools: RuntimeToolSchemaDiagnostics;
 }
 
+// 【補足】会話履歴（contents）の内訳: ロール別件数、テキスト・関数呼び出し引数・関数応答・インラインデータ
+// （画像など）のバイト数。どの要素がコンテキストを圧迫しているかを把握するためのもの。
 export interface RuntimeContentDiagnostics {
   count: number;
   roleCounts: Record<string, number>;
@@ -50,6 +64,7 @@ export interface RuntimeToolSchemaDiagnostics {
   schemaBytes: number;
 }
 
+// 【補足】OpenAI 互換 API へ送る本文（wire 形式）の要約。topLevelKeys は本文のトップレベルのキー一覧。
 export interface OpenAIWireRequestDiagnostics {
   index?: number;
   timestamp?: string;
@@ -77,6 +92,7 @@ export interface AnthropicWireRequestDiagnostics {
   topLevelKeys: string[];
 }
 
+// 【補足】ツール使用の集計（全体の合計・最大値と、ツール名ごとの内訳 byName）。
 export interface RuntimeToolDiagnostics {
   toolUseCount: number;
   toolResultCount: number;
@@ -110,14 +126,18 @@ export interface RuntimeDiagnosticsCollectorOptions {
   now?: () => string;
 }
 
+// 【補足】有効化に使う環境変数名。値が '1' のときだけ有効。
 const RUNTIME_PROFILE_ENV = 'QWEN_CODE_PROFILE_RUNTIME';
 
+// 【補足】env を引数で受け取れるようにしているのはテストで差し替えるため（既定値は process.env）。
 export function isRuntimeDiagnosticsEnabled(
   env: NodeJS.ProcessEnv = process.env,
 ): boolean {
   return env[RUNTIME_PROFILE_ENV] === '1';
 }
 
+// 【補足】診断情報のコレクター本体。プロセスで 1 つのインスタンス（下の runtimeDiagnostics）を共有して使う。
+// now はタイムスタンプ生成関数で、テストで固定時刻を差し込めるようにしている。
 export class RuntimeDiagnosticsCollector {
   private enabled: boolean;
   private readonly now: () => string;
@@ -136,6 +156,7 @@ export class RuntimeDiagnosticsCollector {
     this.startedAt = this.now();
   }
 
+  // 【補足】集計を全て破棄して初期状態に戻す（有効/無効も再評価する）。
   reset(options: { enabled?: boolean } = {}): void {
     this.enabled = options.enabled ?? isRuntimeDiagnosticsEnabled();
     this.startedAt = this.now();
@@ -152,6 +173,8 @@ export class RuntimeDiagnosticsCollector {
     return this.enabled;
   }
 
+  // 【補足】Gemini 形式のリクエストを要約して記録する。serializedBytes は abortSignal を除いた
+  // model/contents/config を JSON 化したときのバイト数。
   recordGenerateContentRequest(
     request: GenerateContentParameters,
     options: {
@@ -180,6 +203,7 @@ export class RuntimeDiagnosticsCollector {
     });
   }
 
+  // 【補足】OpenAI Chat Completions API に送る直前のリクエストを要約して記録する。
   recordOpenAIWireRequest(
     request: OpenAI.Chat.ChatCompletionCreateParams,
   ): void {
@@ -195,6 +219,7 @@ export class RuntimeDiagnosticsCollector {
     });
   }
 
+  // 【補足】Anthropic Messages API に送る直前のリクエスト（非ストリーミング/ストリーミングのユニオン型）を記録する。
   recordAnthropicWireRequest(
     request:
       | Anthropic.MessageCreateParamsNonStreaming
@@ -212,6 +237,7 @@ export class RuntimeDiagnosticsCollector {
     });
   }
 
+  // 【補足】ツール呼び出し（引数のバイト数）を全体とツール名別に集計する。
   recordToolUse(name: string, args: unknown): void {
     if (!this.enabled) {
       return;
@@ -230,6 +256,7 @@ export class RuntimeDiagnosticsCollector {
     );
   }
 
+  // 【補足】ツール実行結果（結果のバイト数とエラーかどうか）を全体とツール名別に集計する。
   recordToolResult(record: RuntimeToolResultRecord): void {
     if (!this.enabled) {
       return;
@@ -251,6 +278,8 @@ export class RuntimeDiagnosticsCollector {
     );
   }
 
+  // 【補足】現時点の集計結果のコピーを返す。入れ子のオブジェクト・配列もスプレッド構文でコピーし、
+  // 呼び出し側が返り値を書き換えても内部状態に影響しないようにしている（防御的コピー）。
   snapshot(): RuntimeDiagnosticsSnapshot {
     return {
       enabled: this.enabled,
@@ -285,6 +314,7 @@ export class RuntimeDiagnosticsCollector {
     };
   }
 
+  // 【補足】ツール名ごとの集計オブジェクトを取得する（無ければ作成して登録する）。
   private getToolNameDiagnostics(name: string): RuntimeToolNameDiagnostics {
     const existing = this.tools.byName[name];
     if (existing) {
@@ -296,8 +326,11 @@ export class RuntimeDiagnosticsCollector {
   }
 }
 
+// 【補足】プロセス全体で共有するシングルトンのインスタンス。モジュール読み込み時に環境変数を見て有効/無効が決まる。
 export const runtimeDiagnostics = new RuntimeDiagnosticsCollector();
 
+// 【補足】OpenAI の送信リクエストから、メッセージ数・ロール別の content バイト数・ツール数などを抽出する。
+// 型を信用せず asRecord で unknown として安全に辿っている（不正な形でも例外を出さない）。
 export function summarizeOpenAIWireRequest(
   request: OpenAI.Chat.ChatCompletionCreateParams,
 ): OpenAIWireRequestDiagnostics {
@@ -334,6 +367,8 @@ export function summarizeOpenAIWireRequest(
   };
 }
 
+// 【補足】Anthropic の送信リクエストの要約。OpenAI 版とほぼ同じだが、system プロンプトが
+// トップレベルの system フィールドにあるのでそのバイト数も記録する。
 export function summarizeAnthropicWireRequest(
   request:
     | Anthropic.MessageCreateParamsNonStreaming
@@ -373,6 +408,8 @@ export function summarizeAnthropicWireRequest(
   };
 }
 
+// 【補足】byName を Object.create(null)（プロトタイプを持たないオブジェクト）で作るのは、
+// ツール名が "constructor" や "__proto__" のような場合でも Object.prototype と衝突しないようにするため。
 function createInitialToolDiagnostics(): RuntimeToolDiagnostics {
   return {
     toolUseCount: 0,
@@ -398,6 +435,8 @@ function createInitialToolNameDiagnostics(): RuntimeToolNameDiagnostics {
   };
 }
 
+// 【補足】contents（配列・単一要素・文字列のいずれもあり得る）を走査して内訳を集計する。
+// 文字列の要素は user ロールのテキスト 1 パートとして数える。
 function summarizeContents(contents: unknown): RuntimeContentDiagnostics {
   const summary: RuntimeContentDiagnostics = {
     count: 0,
@@ -442,11 +481,13 @@ function summarizeContents(contents: unknown): RuntimeContentDiagnostics {
   return summary;
 }
 
+// 【補足】systemInstruction などのテキストのバイト数だけを求める。
 function summarizeContentTextBytes(content: unknown): number {
   const summary = summarizeContents(content);
   return summary.textBytes;
 }
 
+// 【補足】Part の種類（text / functionCall / functionResponse / inlineData / fileData）ごとに件数とバイト数を加算する。
 function summarizeParts(
   parts: unknown[],
   summary: RuntimeContentDiagnostics,
@@ -484,6 +525,7 @@ function summarizeParts(
   }
 }
 
+// 【補足】ツール定義（関数宣言のスキーマ）の数とバイト数を集計する。
 function summarizeToolSchemas(tools: unknown): RuntimeToolSchemaDiagnostics {
   const toolList = Array.isArray(tools) ? tools : [];
   let functionDeclarationCount = 0;
@@ -501,6 +543,7 @@ function summarizeToolSchemas(tools: unknown): RuntimeToolSchemaDiagnostics {
   };
 }
 
+// 【補足】JSON 化できない abortSignal を config から除外したリクエストを作る（バイト数計測用）。
 function toJsonSafeRequest(request: GenerateContentParameters): unknown {
   return {
     model: request.model,
@@ -526,6 +569,7 @@ function toJsonSafeConfig(
   return safeConfig;
 }
 
+// 【補足】値の UTF-8 バイト数。文字列はそのまま、それ以外は JSON 化して計測する。
 function utf8Bytes(value: unknown): number {
   if (value === undefined || value === null) {
     return 0;
@@ -536,6 +580,7 @@ function utf8Bytes(value: unknown): number {
   return Buffer.byteLength(safeStringify(value), 'utf8');
 }
 
+// 【補足】循環参照などで JSON.stringify が失敗しても例外を出さず、代替文字列を返す。
 function safeStringify(value: unknown): string {
   try {
     return JSON.stringify(value) ?? '';
@@ -544,6 +589,7 @@ function safeStringify(value: unknown): string {
   }
 }
 
+// 【補足】unknown をオブジェクトとして扱うためのヘルパー。オブジェクトでなければ空オブジェクト（asOptionalRecord は null）。
 function asRecord(value: unknown): Record<string, unknown> {
   return typeof value === 'object' && value !== null
     ? (value as Record<string, unknown>)

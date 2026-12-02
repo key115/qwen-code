@@ -67,9 +67,9 @@ export const PIPELINE_IMAGE_MIME_TYPES = [
 
 /**
  * Type for supported image MIME types （サポート対象の画像 MIME タイプの型）
+ * 【補足】`(typeof X)[number]` は「配列 X の要素型」を取り出す TypeScript の型演算。
+ * SUPPORTED_IMAGE_MIME_TYPES が as const なので、結果は 'image/bmp' | 'image/gif' | ... のユニオン型になる。
  */
-// 【補足】`(typeof X)[number]` は「配列 X の要素型」を取り出す TypeScript の型演算。
-// SUPPORTED_IMAGE_MIME_TYPES が as const なので、結果は 'image/bmp' | 'image/gif' | ... のユニオン型になる。
 export type SupportedImageMimeType =
   (typeof SUPPORTED_IMAGE_MIME_TYPES)[number];
 

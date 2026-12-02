@@ -50,6 +50,19 @@ import { toOriginalKey, Command } from './key-map.js';
 import { keyMatchers } from '../keyMatchers.js';
 import { C } from './theme.js';
 
+// 【補足】このファイルの役割: OpenTUI 版 /memory ダイアログ。
+//   - 上 4 行: メモリ関連設定（自動メモリ・自動 dream・自動スキル・スキル保存前確認）のオン/オフ切替
+//     （ワークスペーススコープの settings に書き込む）
+//   - 下 2 行: ユーザーメモリ / プロジェクトメモリを開く。管理型メモリ（managed auto-memory）が有効なら
+//     ディレクトリを OS のファイラーで開き、そうでなければ QWEN.md 等のファイルを外部エディターで開く。
+// 呼び出し元: packages/cli/src/ui/opentui/dialogs-memory-status.tsx 経由で
+// packages/cli/src/ui/opentui/opentui-dialog-mount.tsx が <OpenTuiMemoryDialog> を描画する。
+// Ink 版の同等機能は packages/cli/src/ui/components/MemoryDialog.tsx。
+// 「owner（設定・セッション・作業ディレクトリ等の組）」が表示中に変わったら操作を無効化する設計で、
+// 古い設定オブジェクトへの誤書き込みを防いでいる。
+
+// 【補足】keys と labels は同じ添字で対応する（keys[i] の設定値を labels[i] の文言で表示する）。
+// as const によりリテラル型のタプルになり、(typeof keys)[number] でキー名のユニオン型を作れる。
 const keys = [
   'enableManagedAutoMemory',
   'enableManagedAutoDream',
@@ -71,6 +84,8 @@ interface Props {
   availableTerminalHeight?: number;
 }
 
+// 【補足】設定値を表示用の真偽値に変換する。bare モード・セーフモードでは常に off とし、
+// 未設定（undefined/null）は既定で on とみなす。
 export function readMemoryToggle(
   value: unknown,
   modes: { bareMode: boolean; safeMode: boolean },
@@ -78,6 +93,8 @@ export function readMemoryToggle(
   return !modes.bareMode && !modes.safeMode && Boolean(value ?? true);
 }
 
+// 【補足】dir 内で既に存在するメモリファイル（QWEN.md 等、候補名の優先順）を返す。
+// どれも無ければ先頭の候補名（無ければ QWEN.md）のパスを返す（新規作成先になる）。
 export function resolvePreferredMemoryFile(dir: string): string {
   const names = getAllMemoryFilenames();
   return (
@@ -87,6 +104,9 @@ export function resolvePreferredMemoryFile(dir: string): string {
   );
 }
 
+// 【補足】ダイアログの「所有者」スナップショットを作る。host の config/settings が props と一致しない場合
+// （セッション切替途中など）は null を返し、操作不可の表示にする。
+// 各フィールドは操作の前提となる値で、sameOwner() で 1 つでも変わったら無効と判断する。
 function readOwner({ config, settings, host }: Props) {
   if (!config || !host || host.config !== config || host.settings !== settings)
     return null;
@@ -107,6 +127,7 @@ function readOwner({ config, settings, host }: Props) {
     managedProject: config.getProjectAutoMemoryRoot(),
   };
 }
+// 【補足】NonNullable<...> は型から null/undefined を取り除くユーティリティ型。
 type Owner = NonNullable<ReturnType<typeof readOwner>>;
 function sameOwner(
   a: ReturnType<typeof readOwner>,
@@ -121,6 +142,10 @@ function sameOwner(
   );
 }
 
+// 【補足】外側のコンポーネント: owner の有効性を管理し、有効なら MemoryView を描画する。
+// token は「現在の owner 世代」で、config/settings/host の参照が変わると id を増やした新しい token になる
+// （key が変わるので MemoryView は作り直される）。参照は同じでも中身（cwd やセッション等）が変わったら
+// revoked=true にし、「所有者が変わったので開き直してください」という表示に切り替える。
 export function OpenTuiMemoryDialog(props: Props) {
   const latest = useRef(props);
   latest.current = props;
@@ -149,6 +174,8 @@ export function OpenTuiMemoryDialog(props: Props) {
   const captured = token.current;
   const [, invalidate] = useState(0);
   const dimensions = useTerminalDimensions();
+  // 【補足】active() は操作直前に呼ぶ有効性チェック。最新の props から owner を読み直して比較し、
+  // 変わっていれば revoked にして再描画を促す。
   const active = useCallback(() => {
     if (!mounted.current || token.current !== captured || captured.revoked)
       return false;
@@ -159,6 +186,7 @@ export function OpenTuiMemoryDialog(props: Props) {
     }
     return true;
   }, [captured]);
+  // 【補足】無効状態の表示中でも Esc で閉じられるようにするキー処理。
   useKeyboard((key) => {
     if (
       mounted.current &&
@@ -219,6 +247,8 @@ export function OpenTuiMemoryDialog(props: Props) {
   );
 }
 
+// 【補足】内側のコンポーネント: 実際の設定切替とメモリファイルを開く UI。
+// focus は 0〜3 が設定トグル、4 がユーザーメモリ、5 がプロジェクトメモリ（初期値 4）。
 function MemoryView({
   owner,
   active,
@@ -258,6 +288,8 @@ function MemoryView({
   const project = managed
     ? owner.managedProject
     : resolvePreferredMemoryFile(owner.cwd);
+  // 【補足】最後に dream（メモリの整理・統合処理）を実行した日時を、プロジェクトの自動メモリ
+  // ディレクトリの隣にある meta.json から非同期に読む。読めなければ「never」表示のまま。
   useEffect(() => {
     let cancelled = false;
     void fs
@@ -282,6 +314,7 @@ function MemoryView({
     if (!active())
       throw new Error('Memory owner changed. Close and reopen this dialog.');
   };
+  // 【補足】ホームディレクトリ配下のパスは ~ で短く表示する。
   const display = (file: string) =>
     file.startsWith(os.homedir() + path.sep)
       ? '~' + file.slice(os.homedir().length)
@@ -311,6 +344,8 @@ function MemoryView({
       wrappedRows(sanitizeTerminalText(row), Math.max(1, contentWidth - 1)),
     0,
   );
+  // 【補足】reveal は次の描画後にスクロールして見せるべき要素の id。フォーカス移動やエラー発生時に設定し、
+  // scrollbox の renderAfter で scrollChildIntoView する（描画後でないと位置が確定しないため）。
   const layout = scrollDialogLayout(regionHeight, 6, bodyCap);
   const bodyRows = Math.max(0, layout.bodyRows);
   const scroll = useRef<ScrollBoxRenderable | null>(null);
@@ -327,6 +362,11 @@ function MemoryView({
   }, [error]);
   const canAct = bodyRows > 0 && contentWidth >= 4;
 
+  // 【補足】外部エディターでファイルを開き、終了まで同期的に待つ。
+  // エディターの決定順: 設定の preferredEditor → macOS は open -t / Windows は notepad →
+  // それ以外は $VISUAL → $EDITOR → vi。
+  // エディターが端末を使えるよう、起動前に renderer.suspend() で TUI 描画を止め、終了後に resume() で戻す
+  // （例外時も finally で必ず復帰する）。spawnSync なのでエディター終了までイベントループはブロックされる。
   const launchEditor = (file: string) => {
     const preferred = settings.merged.general?.preferredEditor as
       | EditorType
@@ -367,6 +407,7 @@ function MemoryView({
       }
     }
   };
+  // 【補足】ファイル（と親ディレクトリ）が無ければ空ファイルを作る。各 await の前後で owner の有効性を確認する。
   const ensureFile = async (file: string) => {
     assertOwner();
     await fs.mkdir(path.dirname(file), { recursive: true });
@@ -379,6 +420,11 @@ function MemoryView({
     }
     assertOwner();
   };
+  // 【補足】メモリを開く処理（index 4=ユーザー / 5=プロジェクト）。
+  // 管理型メモリの場合: GUI 環境（macOS / Windows / DISPLAY 等がある Linux）ならディレクトリを
+  // OS のファイラーで非同期に開く（detached + unref で CLI と切り離す）。GUI が無ければ
+  // インデックスファイル（AUTO_MEMORY_INDEX_FILENAME）をエディターで開く。
+  // 非管理型の場合: QWEN.md 等のファイルを用意してエディターで開く。成功したらダイアログを閉じる。
   const select = async (index: number) => {
     if (pending.current || !canAct || !active()) return;
     pending.current = true;
@@ -428,6 +474,10 @@ function MemoryView({
       pending.current = false;
     }
   };
+  // 【補足】キー操作: ↑↓ でフォーカス移動、Enter で設定トグル（0〜3）またはメモリを開く（4・5）、
+  // 1/2 キーでメモリを直接開く、Esc で閉じる。
+  // 設定トグルは settings.setValue でワークスペーススコープに書き込み、enableAutoSkill は
+  // 実行中の config にも即時反映する。書き込み失敗時は throwOnWriteFailure により例外となりエラー表示する。
   useKeyboard((event) => {
     if (event.eventType === 'release' || !active() || pending.current) return;
     const key = toOriginalKey(event);

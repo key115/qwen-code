@@ -4,6 +4,16 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: 入力欄（プロンプト入力のテキストバッファ）に Vim 風のキー操作
+// （NORMAL / INSERT モード、hjkl 移動、dw・cc・yy などのオペレーター、カウント、ドット「.」リピート、
+// f/t 文字検索、ヤンク/ペースト、システムクリップボード連携）を提供するフック useVim() を定義する。
+// 呼び出し元: ui/AppContainer.tsx の useVim(buffer, handleFinalSubmit, ...)（Ink 版）と
+// ui/opentui/start-opentui-ui.tsx（OpenTUI 版）。返す handleInput(key) がキー入力ごとに呼ばれ、
+// true を返すと「Vim が処理した」ことになり通常の入力処理は行われない。
+// 実際のテキスト編集は ui/components/shared/text-buffer.ts の vim* メソッド
+// （実装は ui/components/shared/vim-buffer-actions.ts）に委譲し、このファイルは
+// キーの解釈・状態管理（useReducer 風の vimReducer）とクリップボード入出力を担う。
+// Vim 有効/無効と現在モードは ui/contexts/VimModeContext.tsx で共有される（/vim コマンドで切替）。
 import { useCallback, useState, useEffect, useRef } from 'react';
 import { createDebugLogger } from '@qwen-code/qwen-code-core/utils/debugLogger.js';
 import type { Key } from './useKeypress.js';
@@ -19,6 +29,8 @@ import { writeOsc52 } from '../utils/clipboardUtils.js';
 export type VimMode = 'NORMAL' | 'INSERT';
 
 // Constants
+// 定数
+// 【補足】カウント（例: `3dw` の 3）の計算用。MAX_COUNT で上限を設け、巨大な繰り返しによるフリーズを防ぐ。
 const DIGIT_MULTIPLIER = 10;
 const DEFAULT_COUNT = 1;
 const MAX_COUNT = 9999;
@@ -27,6 +39,10 @@ const DIGIT_1_TO_9 = /^[1-9]$/;
 const debugLogger = createDebugLogger('VIM_MODE');
 
 // Command types (for dot-repeat)
+// コマンド種別（ドットリピート用）
+// 【補足】直前に実行した編集コマンドを lastCommand に記録し、`.` キーで executeCommand() から再実行する。
+// `as const` を付けると値がリテラル型（'dw' など）として固定され、readonly にもなる
+// （Java の enum に近い使い方だが、実体は普通のオブジェクト）。
 const CMD_TYPES = {
   DELETE_WORD_FORWARD: 'dw',
   DELETE_WORD_BACKWARD: 'db',
@@ -68,11 +84,17 @@ const CMD_TYPES = {
   },
 } as const;
 
+// 【補足】PendingOperator: `d` や `g` を押した後、次のキー（モーション）を待っている状態。
+// PendingCharRead: `r`（置換）や `f/F/t/T`（行内検索）の後、対象の 1 文字を待っている状態。
+// FindInfo: 直前の f/F/t/T 検索（`;` と `,` で繰り返すため保存）。
 type PendingOperator = 'g' | 'd' | 'c' | 'y' | '>' | '<' | null;
 type PendingCharRead = 'r' | 'f' | 'F' | 't' | 'T' | null;
 type FindInfo = { type: 'f' | 'F' | 't' | 'T'; char: string } | null;
 
 // ── State ──
+// ── 状態 ──
+// 【補足】yankRegister はヤンク（コピー）した内容の内部レジスタ、yankLinewise は行単位ヤンク
+// （yy など）かどうか。行単位なら p/P で行の上下に貼り付ける。
 
 type VimState = {
   mode: VimMode;
@@ -85,6 +107,8 @@ type VimState = {
   yankLinewise: boolean;
 };
 
+// 【補足】リデューサーに渡すアクションのユニオン型。`type` で判別する判別可能ユニオンなので、
+// switch (action.type) の各 case 内では action のプロパティ型が自動で絞り込まれる。
 type VimAction =
   | { type: 'SET_MODE'; mode: VimMode }
   | { type: 'SET_COUNT'; count: number }
@@ -119,6 +143,9 @@ const initialVimState: VimState = {
 };
 
 // ── Reducer ──
+// ── リデューサー（現在の状態とアクションから新しい状態を返す純粋関数） ──
+// 【補足】Redux / React useReducer と同じ考え方。状態を直接書き換えず、スプレッド構文で
+// コピーした新オブジェクトを返す（イミュータブル更新）。
 
 const vimReducer = (state: VimState, action: VimAction): VimState => {
   switch (action.type) {
@@ -160,15 +187,23 @@ const vimReducer = (state: VimState, action: VimAction): VimState => {
 };
 
 // ── Helpers ──
+// ── ヘルパー関数 ──
 
 // Cached Linux clipboard tool to avoid repeated probe on every call.
+// Linux のクリップボードツールをキャッシュし、呼び出しのたびに探索し直さないようにする。
+// 【補足】undefined = 未探索、null = 探索したが見つからない、配列 = 見つかったコマンドと引数。
 let linuxReadCmd: string[] | null | undefined;
 let linuxWriteCmd: string[] | null | undefined;
 // Set after a failed win32 read so a wedged clipboard degrades to "no
 // system clipboard" instead of freezing the TUI on every paste.
+// win32 での読み取りに一度失敗したら立てるフラグ。クリップボードが固まっている場合に、
+// 貼り付けのたびに TUI がフリーズするのではなく「システムクリップボード無し」として縮退動作させる。
 let win32ClipboardUnavailable = false;
 
-/** Read system clipboard */
+/** Read system clipboard （システムクリップボードを読み取る） */
+// 【補足】p/P での貼り付け時に呼ばれる。execFileSync（同期実行）なのでタイムアウトを短くして
+// UI のブロック時間を抑えている。macOS は pbpaste、Windows は PowerShell の Get-Clipboard、
+// Linux は xclip / xsel / wl-paste の順に探す。失敗時は空文字を返し、呼び出し側で内部レジスタを使う。
 function readClipboard(): string {
   try {
     const platform = process.platform;
@@ -187,6 +222,10 @@ function readClipboard(): string {
       // a trailing CRLF that breaks linewise detection and leaves stray \r in
       // the pasted text. Windows PowerShell also renders redirected stdout in
       // the console code page, so the script pins UTF-8 output encoding.
+      // PowerShell の起動は 200ms を超えることがあり、またコンソール出力の末尾に CRLF が付くため、
+      // 行単位の判定が壊れたり貼り付け文字列に余計な \r が残ったりする。さらに Windows PowerShell は
+      // リダイレクトされた stdout をコンソールのコードページで出力するので、スクリプトで出力エンコーディングを
+      // UTF-8 に固定している。
       return execFileSync(
         'powershell',
         [
@@ -205,6 +244,7 @@ function readClipboard(): string {
         .replace(/\n$/, '');
     }
     // Linux: probe once, then use cached tool
+    // Linux: 一度だけ探索し、以降はキャッシュしたツールを使う。
     if (linuxReadCmd === undefined) {
       const candidates: Array<[string, string[]]> = [
         ['xclip', ['-selection', 'clipboard', '-o']],
@@ -222,6 +262,7 @@ function readClipboard(): string {
           linuxReadCmd = [bin, ...args];
           break;
         } catch {
+          // 【補足】下の既存コメント「try next」= 次の候補を試す。
           /* try next */
         }
       }
@@ -244,11 +285,15 @@ function readClipboard(): string {
   }
 }
 
-/** Write to system clipboard (fire-and-forget, non-blocking) */
+/** Write to system clipboard (fire-and-forget, non-blocking) （システムクリップボードへ書き込む。投げっぱなし・非ブロッキング） */
+// 【補足】ヤンク・削除のたびに呼ばれる。execFile（非同期）で起動して stdin に書き、unref() で
+// 子プロセスが Node のイベントループの終了を妨げないようにする。ツールが無い環境（SSH 等）では
+// OSC 52 エスケープシーケンス（端末経由でローカルのクリップボードに書く仕組み）にフォールバックする。
 function writeClipboard(text: string): void {
   try {
     const platform = process.platform;
     const cb = () => {
+      // 【補足】下の既存コメント: エラーは無視する — クリップボードはベストエフォート。
       /* ignore errors — clipboard is best-effort */
     };
     if (platform === 'darwin') {
@@ -264,6 +309,8 @@ function writeClipboard(text: string): void {
       return;
     }
     // Linux: probe once, then use cached tool
+    // Linux: 一度だけ探索し、以降はキャッシュしたツールを使う。
+    // 【補足】探索時は実際にテキストを書き込んで成功を確かめるので、成功したらそのまま return する。
     if (linuxWriteCmd === undefined) {
       const candidates: Array<[string, string[]]> = [
         ['xclip', ['-selection', 'clipboard']],
@@ -281,6 +328,7 @@ function writeClipboard(text: string): void {
           linuxWriteCmd = [bin, ...args];
           return;
         } catch {
+          // 【補足】下の既存コメント「try next」= 次の候補を試す。
           /* try next */
         }
       }
@@ -298,6 +346,7 @@ function writeClipboard(text: string): void {
       child.unref();
     } else {
       // No clipboard tool available (e.g., SSH without X11/Wayland) — try OSC 52
+      // クリップボードツールが無い（例: X11/Wayland の無い SSH 接続）— OSC 52 を試す。
       if (!writeOsc52(text)) {
         debugLogger.warn('OSC 52 clipboard write failed - no TTY available');
       }
@@ -307,13 +356,15 @@ function writeClipboard(text: string): void {
   }
 }
 
-/** Prepare paste text: normalize linewise newlines and apply repeat count */
+/** Prepare paste text: normalize linewise newlines and apply repeat count （貼り付け文字列を準備する: 行単位の改行を正規化し、繰り返し回数を適用する） */
 function preparePasteText(text: string, count: number): string {
   const normalized = text.endsWith('\n') ? text : text + '\n';
   return normalized.repeat(count);
 }
 
-/** Find char in line, starting from col (exclusive). Returns col or -1. */
+/** Find char in line, starting from col (exclusive). Returns col or -1. （行内で col の次から文字を前方検索する。見つかった列、無ければ -1。） */
+// 【補足】`[...line]` でコードポイント単位の配列にする。JS の文字列インデックスは UTF-16 単位なので、
+// 絵文字などサロゲートペアの文字を 1 文字として扱うために必要（cpLen / cpSlice も同じ目的）。
 function findCharInLine(line: string, char: string, fromCol: number): number {
   const cps = [...line];
   for (let i = fromCol + 1; i < cps.length; i++) {
@@ -322,7 +373,7 @@ function findCharInLine(line: string, char: string, fromCol: number): number {
   return -1;
 }
 
-/** Find char backwards in line, starting from col (exclusive). Returns col or -1. */
+/** Find char backwards in line, starting from col (exclusive). Returns col or -1. （行内で col の手前から文字を後方検索する。見つかった列、無ければ -1。） */
 function findCharInLineReverse(
   line: string,
   char: string,
@@ -336,6 +387,10 @@ function findCharInLineReverse(
 }
 
 // ── Hook ──
+// ── フック ──
+// 【補足】VimBuffer: TextBuffer のうち useVim が使うメンバーだけを取り出した型。
+// Extract<keyof TextBuffer, `vim${string}`> はテンプレートリテラル型で、名前が "vim" で始まる
+// メソッド名をすべて取り出す（vimDeleteWordForward など）。テストでモックを作りやすくする狙い【推測】。
 
 export type VimBuffer = Pick<
   TextBuffer,
@@ -348,6 +403,10 @@ export type VimBuffer = Pick<
   | Extract<keyof TextBuffer, `vim${string}`>
 >;
 
+// 【補足】useVim の引数: buffer = 入力欄のテキストバッファ、onSubmit = NORMAL モードで Enter を押したときの
+// 送信処理、onPaste = 貼り付け後の通知【推測】。
+// stateRef と state の二重管理: state は再レンダー用、stateRef は同一レンダー中に連続して届くキーでも
+// 最新状態を同期的に読むための入れ物（下の dispatch のコメント参照）。
 export function useVim(
   buffer: VimBuffer,
   onSubmit?: (value: string) => void,
@@ -363,10 +422,13 @@ export function useVim(
 
   const dispatch = useCallback((action: VimAction) => {
     // A terminal read can dispatch several keys before React renders again.
+    // 端末からの 1 回の読み取りで、React が再レンダーする前に複数のキーが dispatch されることがある。
+    // 【補足】そのため React の state 更新を待たず、ref 上で即座にリデューサーを適用している。
     stateRef.current = vimReducer(stateRef.current, action);
     setState(stateRef.current);
   }, []);
 
+  // 【補足】コンテキスト側（/vim コマンド等）でモードが変わったら、ローカル状態にも反映する。
   useEffect(() => {
     dispatch({ type: 'SET_MODE', mode: vimMode });
   }, [vimMode, dispatch]);
@@ -385,6 +447,9 @@ export function useVim(
   );
 
   // ── Yank helper ──
+  // ── ヤンク（コピー）用ヘルパー ──
+  // 【補足】(startRow, startCol) から (endRow, endCol) の手前までの文字列を内部レジスタと
+  // システムクリップボードの両方に書き込む。列はコードポイント単位。
 
   const yankRange = useCallback(
     (
@@ -413,6 +478,10 @@ export function useVim(
   );
 
   // ── Execute command (for dot-repeat) ──
+  // ── コマンドの実行（ドットリピート用） ──
+  // 【補足】cmdType（CMD_TYPES の値）と回数を受け取り、対応する編集を実行する。
+  // 通常のキー処理からも、`.` による再実行からも呼ばれる。削除系は Vim と同様に、
+  // 削除したテキストをヤンクレジスタとクリップボードにも入れる。c 系（change）は削除後 INSERT モードへ移る。
 
   const executeCommand = useCallback(
     (cmdType: string, count: number) => {
@@ -667,6 +736,8 @@ export function useVim(
             buffer.lines.length - 1,
           );
           // Compute full indented block and issue single replaceRange
+          // インデント後のブロック全体を計算し、replaceRange を 1 回だけ発行する。
+          // 【補足】1 回の置換にまとめることで、undo 1 回で元に戻せる【推測】。インデント幅はスペース 2 個。
           const lines = buffer.lines;
           let indentedBlock = '';
           for (let r = startRow; r <= endRow; r++) {
@@ -689,6 +760,7 @@ export function useVim(
             buffer.lines.length - 1,
           );
           // Compute full outdented block and issue single replaceRange
+          // アウトデント後のブロック全体を計算し、replaceRange を 1 回だけ発行する。
           const lines = buffer.lines;
           let outdentedBlock = '';
           for (let r = startRow; r <= endRow; r++) {
@@ -712,6 +784,7 @@ export function useVim(
           break;
         }
         default:
+          // 【補足】未知のコマンド種別なら false（何もしなかった）を返す。
           return false;
       }
       return true;
@@ -720,6 +793,11 @@ export function useVim(
   );
 
   // ── Word boundary helpers (for yank) ──
+  // ── 単語境界のヘルパー（ヤンク用） ──
+  // 【補足】yw / yb / ye で範囲を求めるため、カーソル位置から count 個先（前）の単語位置を [行, 列] で返す。
+  // 削除系（dw 等）は TextBuffer 側に実装があるが、ヤンクはバッファを変更しないためここで独自に計算している。
+  // 単語の定義は正規表現 \w（英数字とアンダースコア）。到達できなければ null。
+  // これらはフック本体内の関数宣言なので巻き上げ（hoisting）され、上の executeCommand からも参照できる。
 
   function findNextWordCol(
     lines: string[],
@@ -733,15 +811,19 @@ export function useVim(
       const line = lines[r] ?? '';
       const cps = [...line];
       // Skip current word chars
+      // 現在の単語の文字を読み飛ばす。
       while (c < cps.length && /\w/.test(cps[c])) c++;
       // Skip whitespace
+      // 空白を読み飛ばす。
       while (c < cps.length && /\s/.test(cps[c])) c++;
       if (c >= cps.length) {
         // Move to next line
+        // 次の行へ移る。
         r++;
         c = 0;
         if (r >= lines.length) return null;
         // Skip blank lines
+        // 空行を読み飛ばす。
         while (r < lines.length && [...(lines[r] ?? '')].length === 0) {
           r++;
           c = 0;
@@ -766,10 +848,13 @@ export function useVim(
         const line = lines[r] ?? '';
         const cps = [...line];
         // Skip whitespace
+        // 空白を読み飛ばす（後方へ）。
         while (c > 0 && /\s/.test(cps[c])) c--;
         // Skip word chars
+        // 単語の文字を読み飛ばし、単語の先頭まで戻る。
         while (c > 0 && /\w/.test(cps[c - 1])) c--;
       } else if (r > 0) {
+        // 【補足】行頭にいる場合は前の行の末尾から同様に後方探索する。
         r--;
         const line = lines[r] ?? '';
         const cps = [...line];
@@ -809,14 +894,19 @@ export function useVim(
       }
       const cps2 = [...line];
       // Skip whitespace
+      // 空白を読み飛ばす。
       while (c < cps2.length && /\s/.test(cps2[c])) c++;
       // Move to end of word
+      // 単語の末尾（最後の文字）まで進む。
       while (c < cps2.length - 1 && /\w/.test(cps2[c + 1])) c++;
     }
     return [r, c];
   }
 
   // ── Shared movement text extraction ──
+  // ── 移動（h/j/k/l）で対象となるテキストの抽出（共通処理） ──
+  // 【補足】dh/dl/dj/dk や yh 等で、削除・ヤンクされる文字列を求めてレジスタに入れるために使う。
+  // j/k は行単位（linewise）、h/l は文字単位。
 
   function extractMovementText(
     lines: string[],
@@ -854,6 +944,9 @@ export function useVim(
   }
 
   // ── Character find helper ──
+  // ── 行内文字検索のヘルパー ──
+  // 【補足】f{c}: 右方向の c へ移動、F{c}: 左方向の c へ、t{c}: 右方向の c の直前へ、T{c}: 左方向の c の直後へ。
+  // count 回繰り返し、見つからなければその時点で止まる。移動は「行頭へ戻ってから右へ n 列」で実現している。
 
   const executeFind = useCallback(
     (findType: 'f' | 'F' | 't' | 'T', char: string, count = 1) => {
@@ -895,6 +988,9 @@ export function useVim(
   );
 
   // ── Handle char-read (for r, f, F, t, T) ──
+  // ── 1 文字読み取りの処理（r, f, F, t, T 用） ──
+  // 【補足】直前に r / f 等が押され pendingCharRead が立っているとき、次に入力された 1 文字をここで処理する。
+  // 待ち状態でなければ false を返し、呼び出し側は通常のキー処理を続ける。
 
   const handleCharRead = useCallback(
     (char: string) => {
@@ -908,6 +1004,7 @@ export function useVim(
           const [row, col] = buffer.cursor;
           const line = buffer.lines[row] ?? '';
           const count = stateRef.current.count || 1;
+          // 【補足】行末を越える置換は Vim 同様に何もしない（カウントと保留状態だけ解除）。
           if (col + count > cpLen(line)) {
             dispatch({ type: 'CLEAR_COUNT' });
             dispatch({ type: 'SET_PENDING_OPERATOR', operator: null });
@@ -943,6 +1040,15 @@ export function useVim(
   );
 
   // ── Handle INSERT mode ──
+  // ── INSERT モードの処理 ──
+  // 【補足】戻り値 false は「Vim では処理しない」の意味で、呼び出し側（入力欄コンポーネント）の通常処理に任せる。
+  //   - Escape: NORMAL モードへ戻る。
+  //   - Tab / Enter（Ctrl なし）/ 上下キー / Ctrl+R: 補完・履歴・逆方向検索などのため通常処理に渡す。
+  //   - Ctrl/Meta+V: 貼り付け処理（画像貼り付け等）のため通常処理に渡す。
+  //   - 空の入力欄での '!': シェルモード切り替えのため通常処理に渡す。
+  //   - それ以外の文字はバッファへ直接入力する。
+  // 【補足】Ctrl なしの Enter は 2 番目の条件で先に false を返すため、その後の Enter 送信ブロック
+  // （onSubmit 呼び出し）には到達しない。実際の送信は呼び出し側の通常処理で行われる【推測】。
 
   const handleInsertModeInput = useCallback(
     (normalizedKey: Key): boolean => {
@@ -993,6 +1099,8 @@ export function useVim(
     [buffer, dispatch, updateMode, onSubmit],
   );
 
+  // 【補足】Key の各プロパティが undefined の場合に既定値（'' / false）を埋めた Key を作る。
+  // 以降の比較を単純にするため。
   const normalizeKey = useCallback(
     (key: Key): Key => ({
       name: key.name || '',
@@ -1005,6 +1113,7 @@ export function useVim(
     [],
   );
 
+  // 【補足】ch / cj / ck / cl（移動範囲を削除して INSERT へ）を実行し、ドットリピート用に記録する。
   const handleChangeMovement = useCallback(
     (movement: 'h' | 'j' | 'k' | 'l'): boolean => {
       const count = getCurrentCount();
@@ -1029,6 +1138,7 @@ export function useVim(
     [getCurrentCount, dispatch, buffer, updateMode],
   );
 
+  // 【補足】dh / dj / dk / dl: 対象テキストをヤンクレジスタとクリップボードに入れてから削除し、ドットリピート用に記録する。
   const handleDeleteMovement = useCallback(
     (movement: 'h' | 'j' | 'k' | 'l'): boolean => {
       const count = getCurrentCount();
@@ -1069,6 +1179,7 @@ export function useVim(
     [getCurrentCount, dispatch, buffer],
   );
 
+  // 【補足】yh / yj / yk / yl: バッファは変更せず、対象テキストをヤンクするだけ。
   const handleYankMovement = useCallback(
     (movement: 'h' | 'j' | 'k' | 'l'): boolean => {
       const count = getCurrentCount();
@@ -1108,6 +1219,8 @@ export function useVim(
     [getCurrentCount, dispatch],
   );
 
+  // 【補足】オペレーター（d / c / y）と単語モーション（w / b / e）の組み合わせ（dw, cb, ye など）を
+  // CMD_TYPES のコマンドに対応づけて executeCommand で実行し、ドットリピート用に記録する。
   const handleOperatorMotion = useCallback(
     (operator: 'd' | 'c' | 'y', motion: 'w' | 'b' | 'e'): boolean => {
       const count = getCurrentCount();
@@ -1145,6 +1258,11 @@ export function useVim(
     [getCurrentCount, executeCommand, dispatch],
   );
 
+  // 【補足】この Escape キーを Vim が「所有」しているか（＝消費済み・消費すべきか）を返す。
+  // ui/AppContainer.tsx のグローバル Escape 処理（ストリーミングのキャンセル、二度押し Esc での入力クリア等）が
+  // vimOwnsEscape(key) で問い合わせ、true なら自分の処理を行わない。INSERT→NORMAL 復帰や保留中オペレーターの
+  // 解除に使った Esc で、応答のキャンセルまで起きてしまうのを防ぐため。
+  // lastHandledEscapeKeyRef は、同じキーイベントを handleInput がすでに処理したかを参照の一致で判定する。
   const ownsEscape = useCallback(
     (key: Key): boolean => {
       if (!vimEnabled || key.name !== 'escape') {
@@ -1162,6 +1280,11 @@ export function useVim(
   );
 
   // ── Main key handler ──
+  // ── メインのキー処理 ──
+  // 【補足】キー入力ごとに呼ばれる入口。戻り値 true = Vim が処理した（呼び出し側は何もしない）、
+  // false = Vim では処理しない（呼び出し側の通常の入力処理に任せる）。
+  // 判定順序: ① Vim 無効なら false → ② INSERT モード → ③ 1 文字待ち（r/f/t 等）→ ④ NORMAL モード。
+  // NORMAL モードでは数字でカウントを蓄積し、続くキーを switch でコマンドに振り分ける。
 
   const handleInput = useCallback(
     (key: Key): boolean => {
@@ -1181,6 +1304,7 @@ export function useVim(
       const s = stateRef.current;
 
       // ── INSERT mode ──
+      // ── INSERT モード ──
       if (s.mode === 'INSERT') {
         const handled = handleInsertModeInput(normalizedKey);
         if (handled && normalizedKey.name === 'escape') {
@@ -1190,6 +1314,9 @@ export function useVim(
       }
 
       // ── Pending char read (r, f, F, t, T) ──
+      // ── 1 文字待ち（r, f, F, t, T） ──
+      // 【補足】Escape なら待ちを解除。印字可能な 1 文字（制御文字でない、コード 32 以上）なら処理し、
+      // それ以外のキー（矢印等）は無視して待ちを続ける（true を返して飲み込む）。
       if (s.pendingCharRead && s.mode === 'NORMAL') {
         if (normalizedKey.name === 'escape') {
           lastHandledEscapeKeyRef.current = key;
@@ -1207,6 +1334,10 @@ export function useVim(
       }
 
       // ── NORMAL mode ──
+      // ── NORMAL モード ──
+      // 【補足】空の入力欄での '?' はヘルプ表示などのため通常処理に渡す【推測】。
+      // Escape は保留中オペレーターがあれば解除して消費し、無ければ通常処理（応答キャンセル等）に渡す。
+      // '0' はカウント入力中なら桁として扱い、そうでなければ行頭移動コマンドとして扱う（Vim と同じ）。
       if (s.mode === 'NORMAL') {
         if (
           normalizedKey.sequence === '?' &&
@@ -1241,6 +1372,7 @@ export function useVim(
 
         switch (normalizedKey.sequence) {
           // ── Movement ──
+          // ── 移動（h/j/k/l）。オペレーター保留中なら c/d/y + 移動として処理する ──
           case 'h': {
             if (s.pendingOperator === 'c') return handleChangeMovement('h');
             if (s.pendingOperator === 'd') return handleDeleteMovement('h');
@@ -1287,6 +1419,7 @@ export function useVim(
           }
 
           // ── Word movement (small word) ──
+          // ── 単語移動（小単語 word: 英数字・記号の区切りで区切る） ──
           case 'w': {
             if (s.pendingOperator === 'd')
               return handleOperatorMotion('d', 'w');
@@ -1331,6 +1464,11 @@ export function useVim(
           }
 
           // ── Word movement (big WORD) ──
+          // ── 単語移動（大単語 WORD: 空白だけで区切る） ──
+          // 【補足】W/B/E はバッファ側に専用メソッドが無いため、ここで目的の [行, 列] を計算し、
+          // 「行頭へ移動 → 右へ c 列」「上下移動」の組み合わせでカーソルを動かしている。
+          // 【補足】ここでは line[c] のように UTF-16 単位で列を数えており、cpLen を使う他の箇所と異なる。
+          // 絵文字等を含む行では列がずれる可能性がある【推測】。
           case 'W': {
             if (
               s.pendingOperator === 'd' ||
@@ -1338,9 +1476,11 @@ export function useVim(
               s.pendingOperator === 'y'
             ) {
               // For now, treat W same as w for operators
+              // 現時点では、オペレーターと組み合わせた W は w と同じに扱う。
               return handleOperatorMotion(s.pendingOperator, 'w');
             }
             // Big WORD forward: move to next non-blank after whitespace
+            // 大単語の前方移動: 空白の後にある次の非空白文字へ移動する。
             {
               const [row, col] = buffer.cursor;
               const lines = buffer.lines;
@@ -1349,8 +1489,10 @@ export function useVim(
               for (let i = 0; i < repeatCount; i++) {
                 const line = lines[r] ?? '';
                 // Skip non-whitespace
+                // 非空白文字を読み飛ばす。
                 while (c < line.length && !/\s/.test(line[c])) c++;
                 // Skip whitespace
+                // 空白を読み飛ばす。
                 while (c < line.length && /\s/.test(line[c])) c++;
                 if (c >= line.length) {
                   r++;
@@ -1361,6 +1503,7 @@ export function useVim(
                     break;
                   }
                   // Skip blank lines
+                  // 空行を読み飛ばす。
                   while (r < lines.length && (lines[r] ?? '').length === 0) {
                     r++;
                     c = 0;
@@ -1375,9 +1518,11 @@ export function useVim(
               buffer.vimMoveToLineStart();
               buffer.vimMoveRight(c);
               // Handle cross-line movement
+              // 行をまたぐ移動に対応する。
               const currentRow = buffer.cursor[0];
               if (r !== currentRow) {
                 // Need to move vertically too — use vimMoveDown/Up
+                // 縦方向にも移動する必要がある — vimMoveDown/Up を使う。
                 if (r > currentRow) buffer.vimMoveDown(r - currentRow);
                 else buffer.vimMoveUp(currentRow - r);
                 buffer.vimMoveToLineStart();
@@ -1476,6 +1621,7 @@ export function useVim(
           }
 
           // ── Character find ──
+          // ── 行内文字検索（f/F/t/T）: ここでは 1 文字待ち状態にするだけで、実際の検索は handleCharRead で行う ──
           case 'f':
           case 'F':
           case 't':
@@ -1484,6 +1630,10 @@ export function useVim(
             // Currently clears operator to prevent stale state; operator+find
             // should capture the operator, execute the find, then apply the
             // operator over the range from original cursor to found char.
+            // TODO: オペレーター + 検索（例: dfa = 'a' まで削除）に対応する。
+            // 現状は古い状態が残らないようオペレーターを解除している。本来のオペレーター + 検索は、
+            // オペレーターを保持したまま検索を実行し、元のカーソル位置から見つかった文字までの範囲に
+            // オペレーターを適用すべきである。
             if (s.pendingOperator) {
               dispatch({ type: 'SET_PENDING_OPERATOR', operator: null });
             }
@@ -1493,6 +1643,7 @@ export function useVim(
             });
             return true;
 
+          // 【補足】';' は直前の f/F/t/T 検索を同じ方向に、',' は逆方向に繰り返す。
           case ';': {
             if (s.lastFind) {
               executeFind(s.lastFind.type, s.lastFind.char, repeatCount);
@@ -1504,6 +1655,7 @@ export function useVim(
           case ',': {
             if (s.lastFind) {
               // Reverse the find direction
+              // 検索方向を反転する。
               const reverseMap: Record<string, 'f' | 'F' | 't' | 'T'> = {
                 f: 'F',
                 F: 'f',
@@ -1522,6 +1674,8 @@ export function useVim(
           }
 
           // ── Edit commands ──
+          // ── 編集コマンド ──
+          // 【補足】各コマンドは executeCommand で実行し、SET_LAST_COMMAND で記録して '.' で繰り返せるようにする。
           case 'x': {
             executeCommand(CMD_TYPES.DELETE_CHAR, repeatCount);
             dispatch({
@@ -1533,6 +1687,8 @@ export function useVim(
             return true;
           }
 
+          // 【補足】r: 次の 1 文字で置換するため 1 文字待ち状態にする。~: カーソル位置から count 文字の大文字/小文字を反転。
+          // u: count 回 undo する。
           case 'r':
             dispatch({ type: 'SET_PENDING_OPERATOR', operator: null });
             dispatch({ type: 'SET_PENDING_CHAR_READ', value: 'r' });
@@ -1573,6 +1729,7 @@ export function useVim(
           }
 
           // ── Mode switching ──
+          // ── モード切り替え（i: カーソル位置、a: カーソルの後、o/O: 下/上に新しい行、I/A: 行頭/行末で INSERT へ） ──
           case 'i': {
             buffer.vimInsertAtCursor();
             updateMode('INSERT');
@@ -1611,6 +1768,8 @@ export function useVim(
           }
 
           // ── Line navigation ──
+          // ── 行内・行間の移動（0: 行頭、$: 行末、^: 最初の非空白、gg: 先頭行、G: 最終行 / nG: n 行目） ──
+          // 【補足】'g' は 1 回目でオペレーター 'g' を保留にし、2 回目（gg）で先頭行へ移動する。
           case '0': {
             if (s.pendingOperator) {
               dispatch({ type: 'SET_PENDING_OPERATOR', operator: null });
@@ -1659,6 +1818,10 @@ export function useVim(
           }
 
           // ── Delete / Change / Yank operators ──
+          // ── 削除 / 変更 / ヤンクのオペレーター ──
+          // 【補足】d / c / y は 1 回目でオペレーターを保留にし、同じキーの 2 回目（dd / cc / yy）で行単位の操作を行う。
+          // 別のモーション（w, h など）が続いた場合は上の各 case で「オペレーター + モーション」として処理される。
+          // D / C は行末まで削除 / 変更、Y は yy と同じ。
           case 'd': {
             if (s.pendingOperator === 'd') {
               const c = getCurrentCount();
@@ -1692,6 +1855,7 @@ export function useVim(
           case 'y': {
             if (s.pendingOperator === 'y') {
               // yy — yank line
+              // yy — 行をヤンクする。
               const c = getCurrentCount();
               executeCommand(CMD_TYPES.YANK_LINE, c);
               dispatch({
@@ -1727,6 +1891,7 @@ export function useVim(
           }
           case 'Y': {
             // Y = yy (yank entire line)
+            // Y は yy と同じ（行全体をヤンク）。
             const c = getCurrentCount();
             executeCommand(CMD_TYPES.YANK_LINE, c);
             dispatch({
@@ -1739,6 +1904,7 @@ export function useVim(
           }
 
           // ── Join / Indent ──
+          // ── 行の連結（J）/ インデント（>>）/ アウトデント（<<） ──
           case 'J': {
             executeCommand(CMD_TYPES.JOIN_LINES, repeatCount);
             dispatch({
@@ -1762,6 +1928,7 @@ export function useVim(
             } else {
               dispatch({ type: 'SET_PENDING_OPERATOR', operator: '>' });
               // Don't clear count — preserve for the second >
+              // カウントはクリアしない — 2 回目の > のために保持する。
             }
             return true;
           }
@@ -1778,11 +1945,16 @@ export function useVim(
             } else {
               dispatch({ type: 'SET_PENDING_OPERATOR', operator: '<' });
               // Don't clear count — preserve for the second <
+              // カウントはクリアしない — 2 回目の < のために保持する。
             }
             return true;
           }
 
           // ── Paste ──
+          // ── 貼り付け（p: カーソルの後 / 次の行、P: カーソルの前 / 前の行） ──
+          // 【補足】内部のヤンクレジスタを優先し、空ならシステムクリップボードを読む。クリップボードから
+          // 読んだ場合は改行を含むかどうかで行単位（linewise）かを推定する。
+          // 行単位なら行の下（p）/ 上（P）に挿入し、文字単位ならカーソルの後（p）/ 前（P）に挿入する。
           case 'p': {
             let text = s.yankRegister;
             let isLinewise = s.yankLinewise;
@@ -1807,16 +1979,21 @@ export function useVim(
                     '\n' + repeated.replace(/\n$/, ''),
                   );
                   // Cursor on first line of pasted text (0-based row+1)
+                  // カーソルを貼り付けたテキストの 1 行目へ（0 始まりで row+1）。
+                  // 【補足】最終行の後ろへ貼る場合は「行末に改行 + テキスト」を追加する形にしている。
                   buffer.vimMoveToLine(row + 2);
                   buffer.vimMoveToLineStart();
                 } else {
                   buffer.replaceRange(row + 1, 0, row + 1, 0, repeated);
                   // Cursor on first line of pasted text (line row+2, i.e. 0-based row+1)
+                  // カーソルを貼り付けたテキストの 1 行目へ（1 始まりで row+2 行目、つまり 0 始まりで row+1）。
+                  // 【補足】vimMoveToLine の引数は 1 始まりの行番号。
                   buffer.vimMoveToLine(row + 2);
                   buffer.vimMoveToLineStart();
                 }
               } else {
                 // Paste after cursor
+                // カーソルの後ろに貼り付ける。
                 const insertCol = Math.min(col + 1, line.length);
                 buffer.replaceRange(
                   row,
@@ -1849,6 +2026,7 @@ export function useVim(
                 buffer.vimMoveToLineStart();
               } else {
                 // Paste before cursor
+                // カーソルの前に貼り付ける。
                 buffer.replaceRange(
                   row,
                   col,
@@ -1857,6 +2035,7 @@ export function useVim(
                   text.repeat(repeatCount),
                 );
                 // Cursor on first pasted character
+                // カーソルを貼り付けた最初の文字へ移動する。
                 buffer.vimMoveLeft(cpLen(text) * repeatCount);
               }
             }
@@ -1866,6 +2045,7 @@ export function useVim(
           }
 
           // ── Dot repeat ──
+          // ── ドットリピート（直前の編集コマンドを同じ回数で再実行する） ──
           case '.': {
             if (s.lastCommand) {
               executeCommand(s.lastCommand.type, s.lastCommand.count);
@@ -1877,6 +2057,7 @@ export function useVim(
 
           default: {
             // ── Enter to submit ──
+            // ── Enter で送信する（NORMAL モードでも入力内容を送信できる） ──
             if (
               normalizedKey.name === 'return' &&
               !normalizedKey.ctrl &&
@@ -1891,6 +2072,7 @@ export function useVim(
             }
 
             // ── Arrow keys ──
+            // ── 矢印キー（h/j/k/l と同じ移動。c オペレーター保留中のみ変更として扱う） ──
             if (normalizedKey.name === 'left') {
               if (s.pendingOperator === 'c') return handleChangeMovement('h');
               if (s.pendingOperator) {
@@ -1928,6 +2110,7 @@ export function useVim(
               return true;
             }
 
+            // 【補足】未知のキーは保留状態をすべて解除したうえで消費する（NORMAL モードで文字が入力されないように）。
             dispatch({ type: 'CLEAR_PENDING_STATES' });
             return true;
           }
@@ -1956,6 +2139,7 @@ export function useVim(
     ],
   );
 
+  // 【補足】戻り値: 現在のモード（表示用）、Vim 有効フラグ、キー処理関数、Escape 所有判定関数。
   return {
     mode: state.mode,
     vimModeEnabled: vimEnabled,

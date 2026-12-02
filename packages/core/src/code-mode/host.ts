@@ -7,8 +7,8 @@
 // 【補足】このファイルの役割: コードモードの「子プロセス側ホスト」。host-client.ts から別プロセスとして
 // 起動され（配布物では esbuild で codeModeHost.js にバンドル）、stdin で execute メッセージを受け取ると
 // QuickJS（WebAssembly 版の軽量 JavaScript エンジン）上でゲストコードを実行する。
-// Node.js の機能（process / require / fetch など）はゲストから一切見えず、ゲストが使えるのは
-// ここで注入した tools / ALL_TOOLS / text / image / audio / generatedImage / setTimeout /
+// Node.js の機能（process / require / fetch など）はゲストから見えず、JS 標準の組み込み（JSON、Promise など）以外で
+// ゲストが使えるのは、ここで注入した tools / ALL_TOOLS / text / image / audio / generatedImage / setTimeout /
 // clearTimeout / exit だけ、というサンドボックス構成になっている。
 // 主な制約: メモリ 64MiB、スタック 1MiB、CPU 時間予算 timeoutMs、タイマー 1024 個まで、出力・メディア上限。
 // 【補足】QuickJS の値は「ハンドル（QuickJSHandle）」として扱い、使い終わったら dispose() で明示的に
@@ -75,8 +75,8 @@ function errorMessage(value: unknown): string {
 }
 
 // 【補足】ホスト（Node 側）の値を QuickJS 内の値へ変換する。JSON 文字列を二重に stringify して
-// `JSON.parse("...")` というソースを作り、VM 内で評価することで安全に値を複製する
-// （ホストのオブジェクト参照をゲストへ直接渡さないため）。
+// `JSON.parse("...")` というソースを作り、VM 内で評価することで値を複製する
+// （【推測】JSON で表せる値だけをゲストへ渡すため）。
 function jsonHandle(vm: QuickJSContext, value: unknown): QuickJSHandle {
   const source = `JSON.parse(${JSON.stringify(JSON.stringify(value))})`;
   const parsed = vm.evalCode(source, 'host-value.js');

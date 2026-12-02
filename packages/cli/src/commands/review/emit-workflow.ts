@@ -8,6 +8,16 @@
 // dispatched by one fixed workflow while preserving the recorded prompts.
 // qwen review emit-workflow はレビューの全担当者、または選択したグループを 1 つの定型ワークフローで起動し、記録済みのプロンプトをそのまま渡す。
 
+// 【補足】このファイルの役割: `/review` スキルの並列レビュー（fan-out）段階で、レビュー担当エージェント群を
+// 「LLM が手で 1 体ずつ起動する」代わりに「生成済みワークフロースクリプトを 1 回呼ぶ」形にするサブコマンド。
+// 1. plan-diff が書いた計画（plan report JSON）を読む。
+// 2. lib/roster.ts の requiredAgents() で必要な担当者一覧を決め、agent-prompt.ts の buildLaunch() で
+//    各担当者のプロンプト（指示書）を作る。--batch 指定時は agent-prompt --batch のマニフェストを読む。
+// 3. workflow-script.ts の buildReviewWorkflowScript() でスクリプト文字列にし、一時ファイル経由で保存する。
+// 4. 標準出力にはスクリプトのパスと人数だけを出す。オーケストレーター LLM はそれを Workflow ツールに渡す。
+// 登録元: packages/cli/src/commands/review.ts（emitWorkflowCommand）。手順の記述は
+// packages/core/src/skills/bundled/review/SKILL.md。配布確認は check-coverage.ts がプロンプト記録と照合する。
+
 import type { CommandModule } from 'yargs';
 import { readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
@@ -29,6 +39,8 @@ import {
   type WorkflowAgentSpec,
 } from './workflow-script.js';
 
+// 【補足】yargs が解析したコマンドライン引数。plan は計画 JSON のパス、rules はプロジェクトルールのパス、
+// batch は agent-prompt --batch が出力したマニフェストのパス（複数可）。`?` は省略可能なプロパティ。
 interface EmitWorkflowArgs {
   plan: string;
   rules?: string;
@@ -37,6 +49,9 @@ interface EmitWorkflowArgs {
 
 /** Unknown size cannot safely select the initial roster's topology. */
 // サイズが不明な状態では、最初の担当者構成を確実に選べない。
+// 【補足】戻り値は「拒否理由の文字列」か「問題なしを表す null」。例外を投げずに理由を返すので、
+// 呼び出し側（refuseBlockedFanOut やテスト）が扱い方を選べる。TypeScript の `string | null` はユニオン型で、
+// Java の Optional<String> に近い意図を型で表す。
 export function fanOutBlocker(plan: RosterPlan): string | null {
   if (!usableLineCount(plan.srcDiffLines) || !usableLineCount(plan.diffLines)) {
     return 'this plan carries no usable diff size fields, so its topology is unknown.';
@@ -81,6 +96,8 @@ export function buildFanOutRoster(
   planPath: string,
   rules?: string,
 ): WorkflowAgentSpec[] {
+  // 【補足】`as RosterPlan` は型アサーション（キャスト）。実行時の検査は行われないため、
+  // 必要なフィールドの有無は fanOutBlocker() などで個別に確認している。
   const plan = report as RosterPlan;
 
   refuseBlockedFanOut(plan);
@@ -126,6 +143,9 @@ export function buildFanOutRoster(
     );
   }
 
+  // 【補足】必要な担当者ごとに buildLaunch() でプロンプトを生成する。担当は 2 種類あり、
+  // 差分の一部（chunk）を読む担当と、役割（role、必要ならファイル指定付き）で決まる担当がある。
+  // 戻り値の配列は workflow-script.ts の buildReviewWorkflowScript() にそのまま渡される。
   return requiredAgents(plan).map((req): WorkflowAgentSpec => {
     const { key, prompt } = buildLaunch(
       report,
@@ -161,6 +181,9 @@ export function buildFanOutRoster(
   });
 }
 
+// 【補足】コマンド本体。例外はそのまま yargs まで伝わり、CLI のエラーとして表示される。
+// 処理順は「引数の組み合わせ検査 → 計画読込 → ルール読込 → 初期構成の検査 → 出力先検査 →
+// 担当者とプロンプト記録の生成 → スクリプト保存 → パス出力」。副作用（記録の書き込み）の前に検査を済ませる。
 function runEmitWorkflow(args: EmitWorkflowArgs): void {
   if (args.batch !== undefined && args.rules !== undefined) {
     throw new Error(
@@ -206,12 +229,16 @@ function runEmitWorkflow(args: EmitWorkflowArgs): void {
   // Validate the output directory before building any delivery evidence.
   // 配布を示す記録を作る前に、出力先ディレクトリを検証する。
   ensureWritableReviewWorkflowsDir();
+  // 【補足】`??`（Null 合体演算子）は左辺が null/undefined のときだけ右辺を評価する。
+  // バッチ指定がなければここで初めて担当者一覧を作り、プロンプト記録も書き込まれる。
   const agents = batchAgents ?? buildFanOutRoster(report, args.plan, rules);
   const planWorktree = (report as RosterPlan).worktreePath;
   const script = buildReviewWorkflowScript(
     agents,
     typeof planWorktree === 'string' ? planWorktree : undefined,
   );
+  // 【補足】保存先パスは計画のパスとスクリプト内容から決まる（lib/paths.ts）。
+  // 一時ファイル名には randomUUID() を付け、同時実行でも衝突しないようにしている。
   const scriptPath = reviewWorkflowScriptPath(args.plan, script);
 
   const temporaryPath = `${scriptPath}.${randomUUID()}.tmp`;

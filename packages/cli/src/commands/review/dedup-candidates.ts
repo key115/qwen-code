@@ -55,6 +55,15 @@
 // 補助ファイルの元は他アカウントも変更できる投稿本文で、書き加えた項目が候補を検証から外す可能性はあるが、その項目自体は他の指摘同様 Step 6 でコードと照合するため、確認の厳密さが変わっても主張は消えない。
 // Suggestion の項目で Critical を落とすこともない。
 
+// 【補足】このファイルの役割: `qwen review dedup-candidates` サブコマンドの実装。
+// - 登録元: packages/cli/src/commands/review.ts（dedupCandidatesCommand）。オーケストレーター LLM が
+//   再レビューの Step 4 直前に、発見担当（finder）の候補 JSON と計画 JSON を渡して実行する。
+// - 入力: 計画（plan）と同じディレクトリの `qwen-review-pr-<n>-prev-ledger.json`（前回台帳の補助ファイル）と、
+//   `.qwen/reviews/` に保存された前回の指摘成果物（findings artifact、保留 D 項目のみ使用）。
+// - 出力: `qwen-review-pr-<n>-ledger-dedup.json`（LedgerDedupReport）。kept は検証の分担に、
+//   dropped は compose-review.ts の ledgerDedupFacts() 経由で投稿本文の「検証前に除外した件数」表示に使う。
+// - 台帳の型や検査関数は lib/ledger.ts、差分ハッシュは script-lint.ts の diffHashOf()（SHA-256）を使う。
+
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import type { CommandModule } from 'yargs';
@@ -97,6 +106,7 @@ export const DEDUP_LINELESS_SIMILARITY = 0.75;
 // 割合にかかわらず、単語1個だけの重なりは偶然の一致として扱う。
 export const DEDUP_MIN_SHARED_TOKENS = 2;
 
+// 【補足】候補として受け付ける重要度（severity）の一覧。validateCandidates() でこれ以外を拒否する。
 const CANDIDATE_SEVERITIES = ['Critical', 'Suggestion', 'Nice to have'];
 
 /**
@@ -113,6 +123,8 @@ export interface DedupCandidate {
   title: string;
   severity: string;
   line?: number;
+  // 【補足】インデックスシグネチャ。上の 4 項目以外の任意のキーも許し、値は unknown として保持する。
+  // Java の Map<String, Object> を兼ねたクラスのようなもので、追加情報をそのまま kept に引き継ぐために使う。
   [key: string]: unknown;
 }
 
@@ -128,9 +140,12 @@ interface CarriedEntry {
   // 類似度を測るテキスト。
   // 台帳ではタイトル、成果物では summary と shortSummary を使い、最も高い値を採る。
   texts: string[];
+  // 【補足】文字列リテラル型のユニオン。'posted'（投稿済み指摘由来）か 'deferred'（保留由来）のどちらかだけを取る。
+  // Java の enum に近いが、実体は単なる文字列なので JSON にそのまま書ける。
   via: 'posted' | 'deferred';
 }
 
+// 【補足】検証前に除外した候補 1 件の記録。matchedId は一致した台帳/保留の ID（R… または D…）。
 export interface DroppedCandidate {
   file: string;
   line?: number;
@@ -141,6 +156,7 @@ export interface DroppedCandidate {
   via: 'posted' | 'deferred';
 }
 
+// 【補足】このコマンドが書き出すレポート全体の形。`v: 1` はリテラル型で、値 1 だけを許すスキーマ版番号。
 export interface LedgerDedupReport {
   v: 1;
   /**
@@ -266,6 +282,8 @@ export function titleTokens(text: string): Set<string> {
   return new Set(text.toLowerCase().match(/[a-z0-9_$.]{3,}/g) ?? []);
 }
 
+// 【補足】Jaccard 係数 = 共通要素数 / 和集合の要素数。例: {a,b,c} と {b,c,d} なら 2/4 = 0.5。
+// shared（共通トークン数）も返し、DEDUP_MIN_SHARED_TOKENS による「1 語だけの一致」の除外に使う。
 function jaccard(
   a: Set<string>,
   b: Set<string>,
@@ -301,6 +319,8 @@ export function candidateMatches(
     const s = jaccard(candTokens, titleTokens(text));
     if (s.sim > best.sim) best = s;
   }
+  // 【補足】判定手順: (1) 重要度ガード → (2) 同一ファイル → (3) 共通トークン 2 個以上 →
+  // (4) 双方に行番号があれば ±5 行以内かつ類似度 0.6 以上、片方でも無ければ類似度 0.75 以上。
   if (best.shared < DEDUP_MIN_SHARED_TOKENS) return false;
   if (candidate.line !== undefined && entry.line !== undefined) {
     if (Math.abs(candidate.line - entry.line) > DEDUP_LINE_TOLERANCE) {
@@ -341,6 +361,7 @@ function postedEntries(
   const round =
     Number.isInteger(prev?.round) && prev.round > 0 ? prev.round : 0;
   if (round === 0 || !Array.isArray(prev.findings)) return null;
+  // 【補足】`(f): f is LedgerFinding => …` は型ガード付きの述語。filter の結果の型が LedgerFinding[] に絞り込まれる。
   const entries = prev.findings
     .filter((f): f is LedgerFinding => isLedgerFinding(f, round))
     .map(normalizeLedgerFinding)
@@ -399,6 +420,8 @@ function deferredEntries(
   planDir: string,
   pr: unknown,
 ): { entries: CarriedEntry[]; name: string; round: number | undefined } | null {
+  // 【補足】計画は `.qwen/tmp/` にあるため、その兄弟ディレクトリ `.qwen/reviews/` を探す【推測】。
+  // ファイル名は日付時刻順に並ぶので、sort() の末尾（at(-1)）が最新の成果物になる。
   const reviewsDir = resolve(planDir, '..', 'reviews');
   const pattern = new RegExp(`^\\d{4}-\\d{2}-\\d{2}-\\d{6}-pr-${pr}\\.json$`);
   let newest: string | undefined;
@@ -489,6 +512,13 @@ function deferredEntries(
   return { entries, name: newest, round };
 }
 
+// 【補足】コマンド本体。処理の流れ:
+// 1. 計画 JSON と候補 JSON を読み、候補を validateCandidates() で検証する。
+// 2. PR 番号があれば、投稿済み一覧（postedEntries）と保留一覧（deferredEntries）を読み込む。
+// 3. 保留一覧は補助ファイルと同じラウンドの場合だけ使う（ラウンド境界）。
+// 4. 差分ハッシュが取れれば各候補を candidateMatches() で照合し、kept / dropped に振り分ける。
+// 5. 同じ差分の既存レポートがあれば dropped を累積・重複除去して書き出し、レポートを返す。
+// 照合元が読めない場合はいずれも「除外しない」方向（fail open）に倒している。
 export function runDedupCandidates(args: DedupArgs): LedgerDedupReport {
   let plan: { prNumber?: unknown; diffPathAbsolute?: unknown };
   try {
@@ -642,6 +672,7 @@ export function runDedupCandidates(args: DedupArgs): LedgerDedupReport {
     return true;
   });
 
+  // 【補足】note は人間（とオーケストレーター）向けの 1 行要約。ハンドラーが標準エラー出力に出す。
   const parts = [
     `Carried-ledger dedup: ${candidates.length} candidate(s), ` +
       `${dropped.length} set aside before verification` +
@@ -704,6 +735,8 @@ export function ledgerDedupFacts(planPath: string): {
   // 一致したIDを最初に登場した順に、形式を検証し、件数を付けて返す。
   ids: Array<{ id: string; n: number }>;
 } {
+  // 【補足】compose-review.ts の投稿本文組み立て処理から呼ばれる。どんな失敗でも例外を投げず none を返し、
+  // 表示を省くだけにする（重複除去は任意の最適化なので、投稿処理を止めない）。
   const none = { droppedCount: 0, ids: [] };
   try {
     const plan = JSON.parse(readFileSync(planPath, 'utf8')) as {
@@ -743,6 +776,7 @@ export function ledgerDedupFacts(planPath: string): {
   }
 }
 
+// 【補足】yargs のコマンド定義。エラー時は終了コード 1 にしてメッセージを標準エラー出力に出す。
 export const dedupCandidatesCommand: CommandModule = {
   command: 'dedup-candidates',
   describe:

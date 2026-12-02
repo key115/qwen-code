@@ -4,6 +4,15 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: `qwen serve`（デーモン / HTTP サーバー）の Express アプリを組み立てる
+// 中心ファイル。createServeApp() が認証（bearerAuth）・CORS・ホスト許可リスト・レート制限・
+// JSON ボディパーサー・各種 REST ルート（routes/*.ts）・ACP over HTTP/WebSocket（acp-http/）・
+// Web Shell 静的配信・SSE イベントなどを「ミドルウェア順」に登録する。
+// - 主な呼び出し元: packages/cli/src/serve/run-qwen-serve.ts（runtime.createServeApp(...)、listen とシグナル処理は向こう側）
+//   と packages/cli/src/serve/index.ts（再エクスポート）、および多数の *.test.ts。
+// - ルートの実装本体は routes/ や server/ 配下に分割されており、このファイルは「配線（依存注入と登録順）」を担う。
+// - Java でいえば Spring の @Configuration クラスで Bean を組み立て、FilterChain の順序を決めている場所に近い。
+
 import { mountMemoryImportRoutes } from './memory-import.js';
 
 import express from 'express';
@@ -507,14 +516,28 @@ export type {
   WorkspaceSessionInfoResult,
 } from './server/session-list.js';
 export { getActiveSseCount } from './routes/sse-events.js';
+// 【補足】上の export 群は、分割前にこのファイルが公開していたシンボルを互換のため再エクスポートしている
+// （既存の import 先 `./server.js` を壊さないため）。【推測】
 
 /**
  * Module-scoped once-per-process guard for the `createServeApp`
  * default-trust stderr warning. Without this, tests calling
  * `createServeApp` repeatedly would flood stderr with identical lines.
+ *
+ * 日本語
+ * `createServeApp` の「デフォルト信頼（default-trust）」に関する stderr 警告を、
+ * プロセスにつき 1 回だけ出すためのモジュールスコープのガード。これが無いと、
+ * `createServeApp` を何度も呼ぶテストで同じ行が stderr に大量に出てしまう。
  */
 let warnedDefaultTrust = false;
 
+// 【補足】チャネル（Slack/DingTalk 等の外部メッセージ連携）ごとの webhook 設定を、複数の
+// ワークスペース設定ソースから読み込んで { チャネル名: { webhooks } } に集約する。
+// 1. ソースごとに loadChannelsConfig(workspaceCwd) で settings 内の channels 設定を読む（失敗したらそのソースをスキップ）。
+// 2. source.channelNames が指定されていれば、その名前のチャネルだけに絞る。
+// 3. parseChannelWebhookConfigLenient で寛容（lenient）に解析し、壊れた個別ソースは警告してスキップ、
+//    チャネル全体が壊れていてもデーモン起動は止めない（stderr に記録して continue）。
+// 後でワークスペースの channel webhook ルート（registerChannelWebhookRoutes）が使う。
 function loadServeChannelWebhookConfigs(
   sources: readonly ChannelWebhookConfigSource[],
 ): Record<string, { webhooks?: ReturnType<typeof parseChannelWebhookConfig> }> {
@@ -578,6 +601,8 @@ function loadServeChannelWebhookConfigs(
   return parsed;
 }
 
+// 【補足】ワークスペースレジストリの「プライマリ（primary: デーモン起動時に結び付いた既定ワークスペース）」を
+// エラーメッセージ用の文字列に整形する。注入された bridge/registry の不整合を報告する際に使う。
 function describeRegistryPrimaryForConflict(
   registry: WorkspaceRegistry,
 ): string {
@@ -587,6 +612,11 @@ function describeRegistryPrimaryForConflict(
   );
 }
 
+// 【補足】ワークスペースランタイムの「実効環境変数（effectiveEnv）」を取り出す。
+// - metadata が無い、または mode が 'parent-process'（親プロセスの環境をそのまま使う）なら、
+//   effectiveEnv をそのまま返す（undefined もあり得る = 呼び出し側で process.env にフォールバック）。
+// - それ以外（独立した環境を持つランタイム）は、未設定でも空オブジェクトを返し、
+//   デーモン自身の環境変数が漏れて使われないようにする。【推測】
 function getRuntimeEffectiveEnv(
   metadata: WorkspaceRuntimeEnvMetadata | undefined,
 ): Readonly<Record<string, string | undefined>> | undefined {
@@ -596,14 +626,23 @@ function getRuntimeEffectiveEnv(
   return metadata.effectiveEnv ?? {};
 }
 
+// 【補足】createServeApp() の第 3 引数で渡す「依存（dependencies）」の束。
+// 本番では run-qwen-serve.ts の runQwenServe() が実体を注入し、テストでは必要な部分だけ
+// フェイクを渡す（いわゆるコンストラクタインジェクションを 1 つのオブジェクトにまとめた形）。
+// ほぼ全フィールドが省略可能（`?:`）で、省略時は createServeApp 内でデフォルト実装を作るか、
+// 該当機能（ルート/ケイパビリティ）を無効化する。
 export interface ServeAppDeps {
   managedLocalWeb?: ManagedLocalWebOptions;
   restartForUpdate?: (launcher: string) => Promise<void>;
-  /** Bridge instance; tests inject a fake. Defaults to a fresh real one. */
+  /** Bridge instance; tests inject a fake. Defaults to a fresh real one. （ブリッジのインスタンス。テストはフェイクを注入する。省略時は新しい実物を作る） */
   bridge?: AcpSessionBridge;
   /**
    * Load-monitor factory; tests inject a stub so constructing an app does
    * not leak a real host sampler (histogram + interval) per test app.
+   *
+   * 日本語
+   * 負荷モニターのファクトリ。テストはスタブを注入し、テスト用アプリを作るたびに
+   * 本物のホストサンプラー（ヒストグラム + インターバルタイマー）がリークしないようにする。
    */
   createLoadAdmissionMonitor?: () => LoadAdmissionMonitor;
   /**
@@ -613,10 +652,20 @@ export interface ServeAppDeps {
    * long-running daemon (`runQwenServe`) sets it. Tests and direct embeds
    * leave it off so `createServeApp` neither spawns sessions on boot nor holds
    * a heartbeat timer.
+   *
+   * 日本語
+   * スケジュールタスク（定期実行タスク）が所有するセッションを常駐管理する機能を有効化する:
+   * 定期的なキープアライブ（スケジューラーがアイドル回収（idle-reap）されないように）と、
+   * 起動時の再水和（rehydration: 再起動後にタスクを再設定する）。オプトイン方式で、
+   * 実際に長時間動く本番デーモン（`runQwenServe`）だけが設定する。テストや直接埋め込みでは
+   * オフのままにし、`createServeApp` が起動時にセッションを生成したりハートビートタイマーを
+   * 保持したりしないようにする。
    */
   manageScheduledTaskSessions?: boolean;
   /** Advertise current-session task binding only when every managed daemon
-   * runtime installs the private cron-tool callback. */
+   * runtime installs the private cron-tool callback.
+   * （管理下のすべてのデーモンランタイムが非公開の cron ツール用コールバックを導入している場合に限り、
+   * 「現在のセッションへのタスク紐付け」機能を公開（advertise）する） */
   currentSessionSchedulingAvailable?: boolean;
   /**
    * Directory of the built Web Shell SPA (`index.html` + `assets/`). When
@@ -626,11 +675,23 @@ export interface ServeAppDeps {
    * embeds / tests opt in by passing a fixture dir, so the default
    * `createServeApp` (no injection) stays API-only and existing route tests
    * are unaffected.
+   *
+   * 日本語
+   * ビルド済み Web Shell SPA（`index.html` + `assets/`）のディレクトリ。設定されていて
+   * （かつ `opts.serveWebShell !== false` なら）、`createServeApp` は `bearerAuth` より前に
+   * デーモンのルートパスへ UI をマウントする。本番の `runQwenServe` は `resolveWebShellDir()` で
+   * 解決してここに注入する。直接埋め込み / テストはフィクスチャのディレクトリを渡すことで
+   * オプトインするため、注入なしのデフォルト `createServeApp` は API 専用のままで、
+   * 既存のルートテストに影響しない。
    */
   webShellDir?: string;
   /**
    * Qwen Code version advertised to web/SDK clients. Production passes the
    * resolved CLI package version; tests/direct embeds may omit it.
+   *
+   * 日本語
+   * Web/SDK クライアントに公開する Qwen Code のバージョン。本番は解決済みの CLI パッケージの
+   * バージョンを渡す。テスト / 直接埋め込みでは省略してよい。
    */
   qwenCodeVersion?: string;
   /**
@@ -644,6 +705,14 @@ export interface ServeAppDeps {
    * canonicalized yet (tests, direct embeds) omit this and
    * `createServeApp` falls back to canonicalizing `opts.workspace ??
    * process.cwd()` itself.
+   *
+   * 日本語
+   * 正規化（canonicalize）済みのワークスペースパス。渡された場合 `createServeApp` は自前の
+   * `canonicalizeWorkspace` 呼び出しを省略する（冗長な `realpathSync.native` システムコール —
+   * 冪等だが起動時に避けられる stat — を省くため）。`runQwenServe` は起動時に自分で正規化した後に
+   * これを渡すので、`/capabilities`・`POST /session` の cwd フォールバック・ブリッジが使う値が
+   * すべて「同じ」正規形になる。まだ正規化していない呼び出し元（テスト、直接埋め込み）は省略し、
+   * `createServeApp` が `opts.workspace ?? process.cwd()` を自分で正規化する。
    */
   boundWorkspace?: string;
   /**
@@ -653,6 +722,13 @@ export interface ServeAppDeps {
    * warn-once no-op `emit`) so an upstream refactor that forgets to
    * inject `fsFactory` never silently allows writes against an
    * untrusted workspace.
+   *
+   * 日本語
+   * ワークスペースのファイルシステム境界（boundary）を作るファクトリ。渡されればファイル系ルートは
+   * リクエストごとに `WorkspaceFileSystem` をここから取得する。省略時は `createServeApp` が厳格な
+   * デフォルト（`trusted: false`、1 回だけ警告する何もしない `emit`）を作る。これにより、上流の
+   * リファクタリングで `fsFactory` の注入を忘れても、信頼されていないワークスペースへの書き込みが
+   * 黙って許可されることはない（安全側に倒す設計）。
    */
   fsFactory?: WorkspaceFileSystemFactory;
   /**
@@ -660,6 +736,11 @@ export interface ServeAppDeps {
    * omit this and `createServeApp` constructs a default wired to the
    * shipped Qwen provider, the bridge's `publishWorkspaceEvent`,
    * and a stderr audit sink.
+   *
+   * 日本語
+   * デバイスフロー認証（OAuth Device Authorization Grant）のレジストリ。テストはフェイクを注入する。
+   * 本番の呼び出し元は省略し、`createServeApp` が同梱の Qwen プロバイダー・ブリッジの
+   * `publishWorkspaceEvent`・stderr 監査出力先（audit sink）に接続したデフォルトを構築する。
    */
   deviceFlowRegistry?: DeviceFlowRegistry;
   maxExtensionOperationHistory?: number;
@@ -667,6 +748,10 @@ export interface ServeAppDeps {
    * Extra device-flow providers for tests / future extensions.
    * Production builds register only `QwenOAuthDeviceFlowProvider`;
    * passing extra entries here registers them in addition.
+   *
+   * 日本語
+   * テスト / 将来の拡張向けの追加デバイスフロープロバイダー。本番ビルドは
+   * `QwenOAuthDeviceFlowProvider` だけを登録する。ここに追加すると、それに加えて登録される。
    */
   deviceFlowProviders?: DeviceFlowProvider[];
   /**
@@ -674,6 +759,11 @@ export interface ServeAppDeps {
    * used by interactive `/auth`. Production `runQwenServe` injects a
    * settings-backed implementation; tests/direct embeds may omit it, in which
    * case the route reports `not_implemented`.
+   *
+   * 日本語
+   * 対話モードの `/auth` と同じ「プロバイダー導入計画（install plan）」を適用して、
+   * LLM 認証プロバイダーを導入する。本番の `runQwenServe` は settings に保存する実装を注入する。
+   * テスト / 直接埋め込みでは省略してよく、その場合ルートは `not_implemented` を返す。
    */
   installAuthProvider?: (
     req: ServeAuthProviderInstallRequest,
@@ -684,10 +774,15 @@ export interface ServeAppDeps {
    * each 5xx error through `daemonLog.error(...)` (which tees to stderr +
    * the daemon log file). When omitted, falls back to existing
    * stderr-only behavior.
+   *
+   * 日本語
+   * 任意のデーモンロガー。渡されると `sendBridgeError` は各 5xx エラーを
+   * `daemonLog.error(...)`（stderr とデーモンのログファイルの両方に出力（tee）する）経由で記録する。
+   * 省略時は従来どおり stderr のみに出力する。
    */
   daemonLog?: DaemonLogger;
   startup?: DaemonStartupSnapshot;
-  /** Advertise only when the injected channel controller enforces this limit. */
+  /** Advertise only when the injected channel controller enforces this limit. （注入されたチャネルコントローラーがこの上限を実際に強制する場合だけ公開する） */
   maxChannelControlWorkspaces?: number;
   getChannelWorkerSnapshot?: () => ChannelWorkerSnapshot;
   getChannelWorkerSnapshots?: () => ChannelWorkerGroupSnapshot[];
@@ -713,6 +808,11 @@ export interface ServeAppDeps {
    * Stop and relaunch the daemon-managed channel worker so it re-reads
    * settings.json. Its presence mounts the compatibility reload route;
    * `channel_reload` is advertised only while the control state is enabled.
+   *
+   * 日本語
+   * デーモン管理下のチャネルワーカーを停止・再起動し、settings.json を読み直させる。
+   * これが渡されていると互換用のリロードルートがマウントされる。`channel_reload` ケイパビリティは
+   * 制御状態が有効な間だけ公開される。
    */
   reloadChannelWorker?: () => Promise<ChannelWorkerSnapshot>;
   channelManagementService?: (
@@ -722,7 +822,7 @@ export interface ServeAppDeps {
     | undefined
     | Promise<ChannelManagementService | undefined>;
   getPerfSnapshot?: () => DaemonPerfSnapshot;
-  /** Rolling metrics series for the Daemon Status charts (oldest→newest). */
+  /** Rolling metrics series for the Daemon Status charts (oldest→newest). （Daemon Status 画面のグラフ用の、ローリングなメトリクス系列（古い→新しい順）） */
   getMetricsSeries?: () => DaemonMetricsBucket[];
   getTotalSessionAdmissionSnapshot?: () => TotalSessionAdmissionSnapshot;
   getLoadAdmissionSnapshot?: () => LoadAdmissionSnapshot;
@@ -736,11 +836,20 @@ export interface ServeAppDeps {
    * Managed engine for the default Bridge when `experimentalPairedEngines`
    * pairs it. Without one, paired sessions run on Legacy and Managed owners
    * are refused on restore.
+   *
+   * 日本語
+   * `experimentalPairedEngines` がデフォルトのブリッジとペアにする場合の Managed 実行エンジン。
+   * これが無いと、ペア対象のセッションは Legacy エンジンで動き、Managed が所有者のセッションは
+   * 復元（restore）時に拒否される。
    */
   managedExecutionEngine?: ManagedExecutionEngine;
   /**
    * Sink fed one (durationMs, statusCode) per matched daemon HTTP request, so
    * the metrics ring can bucket request rate and latency for the charts.
+   *
+   * 日本語
+   * ルートにマッチしたデーモンの HTTP リクエストごとに (処理時間ms, ステータスコード) を 1 件受け取る
+   * 出力先（sink）。メトリクスのリングバッファがグラフ用にリクエスト数とレイテンシを集計できるようにする。
    */
   recordDaemonRequest?: (durationMs: number, statusCode: number) => void;
   workspace?: DaemonWorkspaceService;
@@ -780,18 +889,31 @@ export interface ServeAppDeps {
    * Test/embed override for the native directory picker probe. Production
    * evaluates `isNativeDirectoryPickerAvailable()`; tests pin this so the
    * capability wiring is assertable on headless hosts too.
+   *
+   * 日本語
+   * ネイティブのディレクトリ選択ダイアログが使えるかの判定（probe）をテスト/埋め込み用に上書きする値。
+   * 本番は `isNativeDirectoryPickerAvailable()` を評価する。テストはこれを固定し、
+   * GUI の無いホストでもケイパビリティの配線を検証できるようにする。
    */
   nativeDirectoryPickerAvailable?: boolean;
   /**
    * Test/embed override for the local path open probe. Production evaluates
    * `isLocalPathOpenAvailable()`; tests pin this so the capability wiring is
    * assertable on headless hosts too.
+   *
+   * 日本語
+   * 「ローカルパスを開く」機能の判定をテスト/埋め込み用に上書きする値。本番は
+   * `isLocalPathOpenAvailable()` を評価する。テストは固定値にしてヘッドレス環境でも検証可能にする。
    */
   localPathOpenAvailable?: boolean;
   /**
    * Test/embed override for the local terminal open probe. Production
    * evaluates `isLocalTerminalAvailable()`; tests pin this so the capability
    * wiring is assertable on headless hosts too.
+   *
+   * 日本語
+   * 「ローカルターミナルを開く」機能の判定をテスト/埋め込み用に上書きする値。本番は
+   * `isLocalTerminalAvailable()` を評価する。テストは固定値にしてヘッドレス環境でも検証可能にする。
    */
   localTerminalOpenAvailable?: boolean;
   /**
@@ -803,12 +925,27 @@ export interface ServeAppDeps {
    * and the WS provider that registers senders agree. When omitted (the
    * standalone `createServeApp` path with no injected bridge), `createServeApp`
    * builds its own registry and wires it into the bridge it creates.
+   *
+   * 日本語
+   * 逆方向ツールチャネル（issue #5626, Phase 2）。デーモンの WebSocket（接続ごとの
+   * `ClientMcpRegistrar`）と、ACP 子プロセスの `client_mcp/message` 拡張メソッドを橋渡しする
+   * 共有の送信者レジストリ。`runQwenServe` はこれを 1 つだけ作り、「同じ」インスタンスをここと
+   * `createAcpSessionBridge` 呼び出し（`clientMcpSender: registry.lookup` として）の両方に渡す。
+   * これで子プロセスに応答するブリッジと、送信者を登録する WS プロバイダーの認識が一致する。
+   * 省略時（ブリッジ注入なしの単体 `createServeApp` 経路）は、`createServeApp` が自前の
+   * レジストリを作り、自分が生成するブリッジに配線する。
+   * 【補足】「クライアント側 MCP」= ブラウザ等のクライアントが提供する MCP ツールを、
+   * エージェント（子プロセス）から呼べるようにする仕組み。
    */
   clientMcpSenderRegistry?: ClientMcpSenderRegistry;
   workspaceRegistry?: WorkspaceRegistry;
   /**
    * Returns every bridge generation that is still alive, including draining
    * generations no longer exposed by the workspace registry.
+   *
+   * 日本語
+   * まだ生きているすべてのブリッジ世代（generation）を返す。ワークスペースレジストリからは
+   * もう見えないが排出中（draining）の世代も含む。
    */
   getSessionBridges?: () => readonly AcpSessionBridge[];
   workspaceTrustHotReloadAvailable?: boolean;
@@ -876,13 +1013,43 @@ export interface ServeAppDeps {
  * extracted) — otherwise a non-existent `--workspace` would boot
  * a "healthy"-looking daemon whose every spawn fails with cryptic
  * child-process ENOENT.
+ *
+ * 日本語
+ * `qwen serve` 用の Express アプリを構築する。純粋関数 — ネットワークやプロセスへの副作用は無く、
+ * listen やシグナル処理は `runQwenServe` が行う。
+ *
+ * `getPort` はホスト許可リスト（host-allowlist）ミドルウェアから遅延評価で呼ばれるので、
+ * ポート 0（エフェメラルポート）で bind する呼び出し元は `listen()` 完了後に実際のポートを
+ * 返せる。デフォルトは `opts.port`（テストなど、最初からポートを固定する呼び出し元向け）。
+ *
+ * ルートモジュールは以下でミドルウェアの順序どおりに登録される。このファイルを組み立て地点として
+ * 維持し、認証/レート制限/ボディパーサー/REST/ACP/Web Shell の順序を 1 か所でレビューできるようにする。
+ *
+ * **ワークスペース検証の契約。** `createServeApp` 自体は `opts.workspace` が存在するか、
+ * ディレクトリかを検証「しない」— `canonicalizeWorkspace` で正規化するが、これは ENOENT 時に
+ * `path.resolve` にフォールバックするので、存在しないパスでもアプリは起動する。本番のエントリポイント
+ * `runQwenServe` は、この関数を呼ぶ前に `fs.statSync` + `isDirectory()` による起動時の明示的な
+ * チェックを「行う」。テストは意図的に架空のパス（`/work/bound` など）を注入する: 実ディレクトリ無しで
+ * ルート層の正規化と `workspace_mismatch` への変換を検証したいため。将来、別のエントリポイントが
+ * ユーザー入力を直接 `createServeApp` に渡すなら、`runQwenServe` の検証を必ず複製すること
+ * （または共通ヘルパーが切り出されていればそれを呼ぶこと）— さもないと、存在しない `--workspace` で
+ * 一見「正常」に見えるデーモンが起動し、子プロセス起動のたびに不可解な ENOENT で失敗する。
+ * 【補足】この JSDoc は位置的には直下の定数に付いているように見えるが、内容は下方の
+ * createServeApp() の説明である（コメントの配置が関数宣言と離れている点に注意）。
  */
 // Mirrors the bridge's session-idle reaper default (30 min). Used only to
 // size the scheduled-task keepalive interval when no explicit timeout is set.
+// 日本語
+// ブリッジのセッションアイドル回収（idle reaper）のデフォルト（30 分）に合わせた値。
+// 明示的なタイムアウト指定が無いとき、スケジュールタスクのキープアライブ間隔を決めるためだけに使う。
 const DEFAULT_SESSION_IDLE_TIMEOUT_MS = 30 * 60_000;
+// 【補足】スケジュールタスク用セッション復元時のタイムアウトに上乗せする余裕時間（10 秒）。【推測】
 const SCHEDULED_TASK_RESTORE_HEADROOM_MS = 10_000;
 // Bounds for the keepalive interval: ≥30s (avoid busy-looping on a tiny custom
 // timeout) and ≤10min (stay well inside the 30-min default reaper window).
+// 日本語
+// キープアライブ間隔の上下限: 30 秒以上（小さすぎるカスタムタイムアウトでビジーループしないため）、
+// 10 分以下（デフォルトの 30 分の回収ウィンドウに十分余裕をもって収まるため）。
 const KEEPALIVE_MIN_INTERVAL_MS = 30_000;
 const KEEPALIVE_MAX_INTERVAL_MS = 10 * 60_000;
 
@@ -895,6 +1062,15 @@ const KEEPALIVE_MAX_INTERVAL_MS = 10 * 60_000;
  * disabled (idle timeout ≤ 0) sessions are never reaped, so heartbeats aren't
  * needed — the loop still runs (to revive re-enabled bound sessions) but at the
  * relaxed max cadence.
+ *
+ * 日本語
+ * 常駐タスクセッションがアイドル回収で閉じられる「前に」ハートビートが届くよう、
+ * キープアライブ間隔を決める。回収ウィンドウの 1/3 を目標にするが、決してその「半分」を超えない —
+ * そうすれば小さなカスタムタイムアウトでも少なくとも 1 回は間に合う（30 秒の下限だけだと、
+ * ウィンドウ全体を超えてしまい最初の拍動前に回収されかねない）。回収が無効（idle timeout ≤ 0）なら
+ * セッションは回収されないのでハートビートは不要だが、ループ自体は（再有効化された紐付き
+ * セッションを復活させるため）緩い最大間隔で回り続ける。
+ * 【補足】例: idleTimeoutMs=30 分 → 10 分。idleTimeoutMs=40 秒 → min(30 秒, 20 秒)=20 秒。
  */
 export function computeKeepaliveIntervalMs(idleTimeoutMs: number): number {
   if (idleTimeoutMs <= 0) return KEEPALIVE_MAX_INTERVAL_MS;
@@ -905,6 +1081,10 @@ export function computeKeepaliveIntervalMs(idleTimeoutMs: number): number {
   return Math.max(1, Math.min(target, Math.floor(idleTimeoutMs / 2)));
 }
 
+// 【補足】getTarget() が返す「その時点の」オブジェクトにすべての操作を委譲する Proxy を作る。
+// 参照を保持した側から見ると固定オブジェクトだが、実体は呼ぶたびに最新のターゲットに解決される
+// （ワークスペースランタイムが差し替わっても古い参照が残らないようにする）。
+// メソッドは bind(target) して this を実体に固定する。Java の動的プロキシ（java.lang.reflect.Proxy）に近い。
 function createLiveWorkspaceDelegate<T extends object>(getTarget: () => T): T {
   return new Proxy({} as T, {
     get(_target, property) {
@@ -939,6 +1119,10 @@ export function createServeApp(
   getPort: () => number = () => opts.port,
   deps: ServeAppDeps = {},
 ): Application {
+  // 【補足】ここから先は起動前の整合性チェック。矛盾した設定（hosted-harness プロファイルと
+  // スケジュールタスク管理の併用、子プロセスのヒープ制御モードと実際の配線の不一致など）は、
+  // 誤動作するデーモンを起動するより早期に例外で落とす（fail fast）。
+  // hosted-harness プロファイルでは認証を強制する（requireAuth: true）。
   validateHostedHarnessProfile(opts);
   if (opts.profile === 'hosted-harness' && deps.manageScheduledTaskSessions) {
     throw new Error(
@@ -971,6 +1155,10 @@ export function createServeApp(
   // Resolved once per daemon from the frozen launch env; both transcript
   // export surfaces (workspace sessions and standalone conversations) share
   // it so a co-resident daemon cannot relabel either.
+  // 日本語
+  // 凍結した起動時環境変数からデーモンごとに 1 回だけ解決する。トランスクリプト出力の 2 つの経路
+  // （ワークスペースのセッションと単独会話）で共有し、同居する別デーモンがどちらのラベルも
+  // 書き換えられないようにする。
   const exportChannel = resolveDaemonExportChannel(
     opts.profile,
     daemonEnvAtBoot,
@@ -1004,7 +1192,12 @@ export function createServeApp(
   // Unified admission caps for every long-lived stream surface
   // (issue #17554): one aggregate budget plus per-listener clamps, resolved
   // once and threaded through each surface's route deps.
+  // 日本語
+  // 長時間つながり続けるすべてのストリーム経路（SSE / WebSocket 等）に共通の受け入れ上限
+  // （issue #17554）: 全体で 1 つの予算と、リスナーごとの上限。1 回だけ解決し、各経路のルート依存に渡す。
   const sseAdmissionCaps = resolveSseAdmissionCaps(opts);
+  // 【補足】以下はアプリ全体で共有する可変状態（クロージャ変数）。Java のフィールドに相当し、
+  // 後方で登録されるルートや停止処理から参照・更新される。
   let runtimeStopReady = false;
   let runtimeStopsClosing = false;
   const scheduledActivity = new WeakMap<WorkspaceRuntime, () => boolean>();
@@ -1014,6 +1207,9 @@ export function createServeApp(
   const sessionRestoreTimeoutMs = resolveSessionRestoreTimeoutMs(opts);
   // The scheduled-task helpers retain an outer watchdog for injected bridges.
   // A value above the timer ceiling is their explicit no-watchdog sentinel.
+  // 日本語
+  // スケジュールタスク用ヘルパーは、注入されたブリッジに対して外側のウォッチドッグ（監視タイマー）を持つ。
+  // タイマー上限を超える値（上限 + 1）は「ウォッチドッグなし」を明示する番兵値（sentinel）。
   const scheduledTaskRestoreTimeoutMs =
     sessionRestoreTimeoutMs + SCHEDULED_TASK_RESTORE_HEADROOM_MS >
     MAX_SESSION_RESTORE_TIMEOUT_MS
@@ -1049,6 +1245,16 @@ export function createServeApp(
   // the SAME canonical form.
   // `deps.boundWorkspace` is the pre-canonicalized fast-path from
   // `runQwenServe`; when omitted we canonicalize ourselves.
+  //
+  // 日本語
+  // `maxSessions` をデフォルト構築のブリッジに渡し、`createServeApp` を直接呼ぶ側（テスト、埋め込み）も
+  // `ServeOptions` で設定したのと同じ上限が効くようにする。以前はデフォルトのブリッジが黙って
+  // `DEFAULT_MAX_SESSIONS`（32）にフォールバックし、`runQwenServe` 経路だけがオプションを渡していた。
+  //
+  // `/capabilities` で公開し、`POST /session` の cwd フォールバックに使い、さらにプライマリブリッジに
+  // 渡すプライマリワークスペースの値は、すべて「同じ」正規形でなければならない。
+  // `deps.boundWorkspace` は `runQwenServe` からの正規化済み高速経路で、省略時はここで正規化する。
+  // 【補足】優先順位: 注入レジストリのプライマリ cwd → deps.boundWorkspace → opts.workspace / process.cwd() の正規化。
   const injectedWorkspaceRegistry = deps.workspaceRegistry;
   const boundWorkspace =
     injectedWorkspaceRegistry?.primary.workspaceCwd ??
@@ -1062,6 +1268,9 @@ export function createServeApp(
       'Start qwen serve in a local workspace, then add the SSH workspace in the workspace picker.',
     );
   }
+  // 【補足】ワークスペースレジストリが注入された場合、個別に注入された依存（boundWorkspace / bridge /
+  // workspace / fsFactory / clientMcpSenderRegistry）がレジストリのプライマリと「同一オブジェクト」かを確認する。
+  // 食い違うと、ルートごとに別の実体を見る「スプリットブレイン」状態になるため、起動時に例外にする。
   if (injectedWorkspaceRegistry) {
     const primary = injectedWorkspaceRegistry.primary;
     const registryConflictCandidates = [
@@ -1116,6 +1325,11 @@ export function createServeApp(
   // Default trust is `false` (test-safe). Embeds without `deps.fsFactory`
   // or `deps.bridge` will see agent writes rejected with
   // `untrusted_workspace` — warn once so the asymmetry is visible.
+  // 日本語
+  // ブリッジより「前に」`fsFactory` を構築し、ブリッジが ACP 側の writeTextFile/readTextFile 用に
+  // `BridgeFileSystem` 経由で配線できるようにする。デフォルトの信頼は `false`（テストで安全）。
+  // `deps.fsFactory` も `deps.bridge` も渡さない埋め込みでは、エージェントの書き込みが
+  // `untrusted_workspace` で拒否される — この非対称性が見えるよう 1 回だけ警告する。
   if (
     !injectedWorkspaceRegistry &&
     !deps.fsFactory &&
@@ -1154,6 +1368,18 @@ export function createServeApp(
   // is active — that's the only path that processes `mcp_*` frames, so without
   // it the registry is inert and a mismatch can't manifest (and the vast
   // majority of tests inject a fake bridge without ever touching client-MCP).
+  // 日本語
+  // 逆方向ツールチャネル（issue #5626, Phase 2）。デーモンの WS（接続ごとの `ClientMcpRegistrar`）と
+  // ACP 子プロセスの `client_mcp/message` 拡張メソッドを橋渡しする、プロセス単位のレジストリ。
+  // `runQwenServe` が注入済みブリッジに配線したレジストリ（`deps.clientMcpSenderRegistry`）を優先し、
+  // 子プロセスに応答するブリッジと WS プロバイダーが「1 つの」マップを共有するようにする。
+  // 単体の `createServeApp`（ブリッジ注入なし）は自前のものを作り、下で生成するブリッジに配線する。
+  // WS クライアントが `mcp_register` を送るまでは何もしない（`clientMcpOverWs` で有効化が制御される）。
+  // スプリットブレインの防止: 注入された `deps.bridge` は既に自分の送信者に配線済みなので、ここで新しい
+  // レジストリを作るとブリッジとこのレジストリが別々のマップを指してしまう。ブリッジを注入する呼び出し元は
+  // 対応するレジストリも注入しなければならない。この検査は `clientMcpOverWs` 有効時のみ行う — `mcp_*`
+  // フレームを処理するのはその経路だけなので、無効ならレジストリは何もせず不一致も表面化しない
+  // （大多数のテストは client-MCP に触れずにフェイクブリッジを注入している）。
   if (
     opts.clientMcpOverWs === true &&
     deps.bridge &&
@@ -1182,6 +1408,9 @@ export function createServeApp(
     includeUntrustedSkills: true,
     autoDiscover: true,
   });
+  // 【補足】スキル設定ステータスは「信頼済み」「未信頼」の 2 系統のプロバイダーでキャッシュする。
+  // 問い合わせ時に、現在の信頼状態ではない側（obsolete）のキャッシュを無効化してから正しい側を使う
+  // ことで、信頼状態が切り替わった直後に古い結果を返さないようにしている。
   const getSkillsConfigStatus = (workspaceCwd: string, trusted: boolean) => {
     const obsolete = trusted
       ? untrustedSkillsConfigStatus
@@ -1197,6 +1426,9 @@ export function createServeApp(
     untrustedSkillsConfigStatus.invalidate?.(workspaceCwd);
   };
   app.locals['invalidateSkillsConfigStatus'] = invalidateSkillsConfigStatus;
+  // 【補足】app.locals は Express アプリに紐づく任意の共有領域。ここに関数を置くことで、
+  // このファイルの外（run-qwen-serve.ts の停止処理や各ルート）からも呼べるようにしている。
+  // 以下は Web ターミナル（ブラウザ上の端末）のレジストリと、その破棄・ワークスペース単位の解放関数。
   const webTerminalRegistry = new WebTerminalRegistry();
   const webTerminalLocals = app.locals as {
     stopWebTerminalRegistry?: () => void;
@@ -1217,6 +1449,10 @@ export function createServeApp(
   // Live Voice needs a Web Shell to control it. The audio endpoint is the Web
   // Shell page itself (`/live/web`) on every platform; the native macOS Host
   // (`/live/host`) is opt-in through QWEN_SERVE_LIVE_NATIVE_HOST=1.
+  // 日本語
+  // Live Voice（リアルタイム音声）を操作するには Web Shell が必要。音声エンドポイントはどの
+  // プラットフォームでも Web Shell のページ自体（`/live/web`）。macOS のネイティブ Host
+  // （`/live/host`）は QWEN_SERVE_LIVE_NATIVE_HOST=1 でオプトインする。
   const liveVoiceSurfaceAvailable =
     opts.serveWebShell !== false &&
     typeof deps.webShellDir === 'string' &&
@@ -1229,6 +1465,10 @@ export function createServeApp(
     deps.workspaceTrustHotReloadAvailable === true ||
     deps.primaryWorkspaceTrusted !== undefined ||
     injectedWorkspaceRegistry !== undefined;
+  // 【補足】プライマリワークスペースが「信頼済み（trusted）」かを判定する。
+  // - 信頼情報の権威（ホットリロード対応 / 明示値 / 注入レジストリ）が無い旧来構成では常に true。
+  // - レジストリがあれば、プライマリエントリが active かつ現在のランタイムが trusted のときだけ true。
+  // - それ以外は deps.primaryWorkspaceTrusted（未指定なら false = 安全側）。
   let primaryTrustRegistry = injectedWorkspaceRegistry;
   const isPrimaryWorkspaceTrusted = (): boolean => {
     if (!primaryRuntimeTrustAuthoritative) return true;
@@ -1240,6 +1480,9 @@ export function createServeApp(
     }
     return deps.primaryWorkspaceTrusted ?? false;
   };
+  // 【補足】「今のプライマリ世代（generation）がまだ開いているか」を後で検査する関数を取得する。
+  // 設定の永続化など非同期処理の途中でランタイムが差し替わった（世代が閉じた）場合に、
+  // 古い世代への書き込みを WorkspaceGenerationClosedError で止めるためのガード。
   const capturePrimaryGenerationAssertion = (): (() => void) | undefined => {
     const registry = primaryTrustRegistry;
     if (!registry) return undefined;
@@ -1256,7 +1499,15 @@ export function createServeApp(
   // when no registered workspace has it on, the routes and recovery are never
   // registered, so enabling it for the first time still needs a
   // daemon restart — the setting keeps `requiresRestart: true` for that case.
+  // 日本語
+  // 協調（collaboration）フラグはリクエスト時にワークスペースごとに解決される（下の
+  // `isAgentCollaborationEnabledFor` を参照）。起動時の判断が 1 つだけ残る: 登録済みワークスペースの
+  // どれも有効でなければ、ルートと復旧処理は登録されない。そのため初めて有効化する場合は
+  // デーモンの再起動が必要で、この設定はそのケースのために `requiresRestart: true` のままにしている。
   let standaloneSessionsAvailable = false;
+  // 【補足】createServeFeatures() は `/capabilities` で公開する「機能フラグ一覧」を組み立てる。
+  // 多くの値が関数（() => boolean）になっているのは、ワークスペースの追加・削除や信頼状態の変化に
+  // 応じてリクエスト時に再評価するため（起動時に 1 回だけ決まる値は boolean のまま渡している）。
   const { languageCodes, currentServeFeatures, invalidateServeFeaturesCache } =
     createServeFeatures({
       opts,
@@ -1330,6 +1581,9 @@ export function createServeApp(
       },
       // Registry injection supplies the primary workspace service through the
       // runtime, so it has the same reload surface as legacy deps.workspace.
+      // 日本語
+      // レジストリ注入時はプライマリのワークスペースサービスがランタイム経由で供給されるので、
+      // 旧来の deps.workspace と同じリロード機能を持つ。
       reloadAvailable:
         deps.workspace !== undefined || injectedWorkspaceRegistry !== undefined,
       channelControlAvailable:
@@ -1358,6 +1612,9 @@ export function createServeApp(
         workspaceRegistry.listEntries().length > 1,
       // Present only while the routes are: a workspace opted in after boot
       // does not mount them until the daemon restarts.
+      // 日本語
+      // ルートが存在する間だけ公開する: 起動後にオプトインしたワークスペースは、デーモン再起動まで
+      // ルートをマウントしない。
       agentCollaborationEnabled: () =>
         agentCollaborationRoutesMounted && anyAgentCollaborationEnabled(),
       dynamicWorkspaceRegistrationAvailable:
@@ -1366,6 +1623,9 @@ export function createServeApp(
         deps.workspaceRegistrationStore !== undefined,
       // Scratch creation is advertised only while every managed runtime still
       // respects the root boundary and a complete disposal owner is present.
+      // 日本語
+      // スクラッチ（使い捨て）ワークスペースの作成は、管理下のすべてのランタイムが依然としてルート境界を
+      // 守っており、かつ破棄を完全に担う所有者（workspaceRuntimeRemoval）がいる間だけ公開する。
       scratchWorkspaceRegistrationAvailable: () =>
         deps.createWorkspaceRuntime !== undefined &&
         deps.managedScratchRoot !== undefined &&
@@ -1383,6 +1643,9 @@ export function createServeApp(
         deps.createWorkspaceRuntime !== undefined && isGitAvailable(),
       // `realtime_voice` keeps meaning "a native Host can attach": shipped
       // clients answer it with a macOS install prompt.
+      // 日本語
+      // `realtime_voice` は引き続き「ネイティブ Host が接続できる」を意味する: 出荷済みクライアントは
+      // これを見て macOS 用のインストール案内を出す。
       realtimeVoiceEnabled: () =>
         liveNativeHostAvailable &&
         (app.locals as { liveVoiceEnabled?: boolean }).liveVoiceEnabled ===
@@ -1447,6 +1710,13 @@ export function createServeApp(
   let defaultBridgeForAdmission: AcpSessionBridge | undefined;
   // Embedded callers have no earlier CLI validation. Reject unsafe origins
   // before creating the monitor or bridge so failed apps own no resources.
+  // 日本語
+  // 埋め込み呼び出し元には事前の CLI 検証が無い。モニターやブリッジを作る「前に」危険なオリジン設定を
+  // 拒否し、失敗したアプリがリソースを抱えたままにならないようにする。
+  // 【補足】セキュリティ上の要点: CORS の許可オリジン（--allow-origin）を広げる設定
+  // （'*'、ループバックのポートワイルドカード、非ループバックの HTTP(S) オリジン）は、ブラウザ上の
+  // 任意ページからデーモン API（= デーモンユーザー権限でのコード実行）を操作できてしまうため、
+  // bearer トークンが無い場合は起動自体を拒否する。
   const parsedAllowOrigins = parseAllowOriginPatterns(opts.allowOrigins ?? []);
   if (parsedAllowOrigins.allowAny && !opts.token) {
     throw new Error(
@@ -1494,6 +1764,10 @@ export function createServeApp(
   const managedLocalJava = deps.managedLocalWeb
     ? parseManagedLocalJavaUrl(deps.managedLocalWeb.javaUrl)
     : undefined;
+  // 【補足】受け入れ制御（admission control）: ブリッジもレジストリも注入されていない
+  // （= このファイルがデフォルトブリッジを自作する）場合に限り、ホスト負荷モニターと
+  // 「全セッション数の上限」コントローラーを作り、新規セッション作成時の可否判定に使う。
+  // 注入された場合は注入側（run-qwen-serve.ts）が同等の制御を持つ。【推測】
   const loadAdmissionMonitor =
     !deps.bridge && !injectedWorkspaceRegistry && opts.loadAdmission !== false
       ? (deps.createLoadAdmissionMonitor ?? createLoadAdmissionMonitor)()
@@ -1517,6 +1791,12 @@ export function createServeApp(
     boundWorkspace,
     Storage.getRuntimeBaseDir(),
   );
+  // 【補足】デフォルトブリッジが ACP 子プロセス（エージェント本体の qwen プロセス）を起動するための
+  // 「チャネル」設定を作る。
+  // - 追加引数や子プロセス管理（ヒープ上限・アイドル回収）があれば専用の spawn ファクトリを作る。
+  // - experimentalPairedEngines が無効ならそのファクトリ（または何も指定しない）を返す。
+  // - 有効なら Legacy と Managed の 2 つの実行エンジンをペアで返す（worktree のルートは
+  //   プライマリランタイムの設定、無ければワークスペース設定から解決）。
   const defaultBridgeChannels = () => {
     const channelFactory =
       acpChildArgs || deps.managedChildProcesses
@@ -1558,12 +1838,18 @@ export function createServeApp(
       }),
     };
   };
+  // 【補足】ACP セッションブリッジ（HTTP/WS の世界と ACP 子プロセスの世界をつなぐ中核オブジェクト）を決める。
+  // 優先順位: 注入レジストリのプライマリブリッジ → deps.bridge → ここで createAcpSessionBridge() を新規作成。
+  // 作成に失敗した場合は、先に作った負荷モニターを dispose() してから再 throw し、リソースリークを防ぐ。
   let bridge: AcpSessionBridge;
   try {
     bridge =
       injectedWorkspaceRegistry?.primary.bridge ??
       deps.bridge ??
       createAcpSessionBridge({
+        // 【補足】ワークフローモードの設定書き込みを許可するのは、セッションの所有ランタイムが
+        // 信頼済みで、このデフォルトブリッジに属し、かつ現在アクティブで世代が閉じていない
+        // プライマリランタイムである場合だけ（それ以外は false = 安全側）。
         isWorkflowModeWriteAllowed: (sessionId): boolean => {
           const registry = primaryTrustRegistry;
           if (!registry) return false;
@@ -1589,6 +1875,7 @@ export function createServeApp(
             environment: daemonEnv,
             workspaceTrusted: isPrimaryWorkspaceTrusted(),
           });
+          // 【補足】先頭が '\0' の値は「解決できなかった」ことを示す内部マーカーとみなし undefined にする。【推測】
           return raw.startsWith('\0') ? undefined : raw;
         },
         sessionAttachmentsRoot: attachmentsRoots.root,
@@ -1620,16 +1907,26 @@ export function createServeApp(
         sessionShellCommandEnabled,
         // Wire the production status provider so direct embeds / tests
         // that don't inject `deps.bridge` get daemon env + preflight cells.
+        // 日本語
+        // 本番のステータスプロバイダーを配線し、`deps.bridge` を注入しない直接埋め込み / テストでも
+        // デーモンの環境情報と事前チェック（preflight）の項目が得られるようにする。
         statusProvider,
         delegateReadTextFileToClient: false,
         // Final ACP text writes remain delegated. Workspace writes use WFS;
         // marked same-host tool writes may use the factory's host writer.
         // Unexpected delegated reads still fail closed at the WFS boundary.
+        // 日本語
+        // ACP の最終的なテキスト書き込みは引き続き委譲される。ワークスペースへの書き込みは
+        // WFS（WorkspaceFileSystem）を使い、印の付いた同一ホスト上のツール書き込みはファクトリの
+        // ホストライターを使ってよい。想定外の委譲読み取りは WFS 境界で「閉じる側」（拒否）に失敗する。
         fileSystem: createBridgeFileSystemAdapter(fsFactory, {
           allowSameHostToolWritesOutsideWorkspace: deps.fsFactory === undefined,
         }),
         // Reverse tool channel: answer the child's `client_mcp/message`
         // ext-method by reaching the WS connection that hosts the named server.
+        // 日本語
+        // 逆方向ツールチャネル: 子プロセスの `client_mcp/message` 拡張メソッドに対し、
+        // 指定されたサーバーをホストしている WS 接続へ到達して応答する。
         clientMcpSender: clientMcpSenderRegistry.lookup,
       });
   } catch (error) {
@@ -1658,6 +1955,8 @@ export function createServeApp(
     ).conversationRuntimeActivity = conversationRuntimeActivity;
   }
 
+  // 【補足】セッション終了後の後片付け: そのセッションがどこからも参照されていない（孤児 orphan）なら、
+  // ランタイム固有のストレージ文脈（runWithWorkspaceRuntimeStorage）の中でデーモン側の記録を削除する。
   const cleanupSession = (runtime: WorkspaceRuntime, sessionId: string) =>
     runWithWorkspaceRuntimeStorage(runtime, () =>
       deleteDaemonSessionIfOrphan({
@@ -1668,15 +1967,25 @@ export function createServeApp(
       }),
     );
 
+  // 【補足】ここから Express ミドルウェアの登録が始まる（登録順 = 実行順）。
+  // 最初に、自分自身のオリジン（ループバックのみ）からのリクエストの Origin ヘッダーを取り除くミドルウェアを置く。
+  // ブラウザは同一オリジンの POST/fetch にも Origin を付けるため、そのままだと後段の
+  // ブラウザオリジン防壁に拒否されてしまう（server/self-origin.ts 参照）。
   installSelfOriginStripMiddleware(app, getPort, opts.hostname);
 
   // Park the factory on `app.locals` so route handlers can pick it up
   // via `req.app.locals.fsFactory` without re-threading the value
   // through every handler signature.
+  // 日本語
+  // ファクトリを `app.locals` に置いておき、ルートハンドラーが `req.app.locals.fsFactory` で
+  // 取得できるようにする（すべてのハンドラーのシグネチャに値を通し直さずに済む）。
   (app.locals as { fsFactory?: WorkspaceFileSystemFactory }).fsFactory =
     fsFactory;
   // Surface the bound workspace on `app.locals` so file routes can
   // compute workspace-relative response paths without re-resolving.
+  // 日本語
+  // 結び付いたワークスペースを `app.locals` に公開し、ファイル系ルートが再解決せずに
+  // ワークスペース相対のレスポンスパスを計算できるようにする。
   (app.locals as { boundWorkspace?: string }).boundWorkspace = boundWorkspace;
 
   const { deviceFlowRegistry, getSupportedDeviceFlowProviders } =
@@ -1690,6 +1999,11 @@ export function createServeApp(
       // their own flow's events. Resolved lazily: the registry is created
       // before the workspace registry exists, but by the time a flow emits,
       // `app.locals` holds the populated registry.
+      // 日本語
+      // Phase 4: デバイスフローのイベントを、プライマリと信頼済みのすべてのセカンダリランタイムの
+      // ブリッジへ配信（fan-out）し、ワークスペース指定の ACP クライアントが自分のフローのイベントを
+      // 受け取れるようにする。遅延解決する: このレジストリはワークスペースレジストリより前に作られるが、
+      // フローがイベントを出す時点では `app.locals` に構築済みのレジストリが入っている。
       resolveEventBridges: () => {
         const reg = (app.locals as { workspaceRegistry?: WorkspaceRegistry })
           .workspaceRegistry;
@@ -1711,6 +2025,11 @@ export function createServeApp(
     ctx: { route: string; sessionId?: string },
   ) => sendPermissionVoteErrorResponse(res, err, ctx, daemonLog);
 
+  // 【補足】プライマリワークスペースの「ワークスペースサービス」（ツール/スキルの有効化、設定の永続化、
+  // ステータス照会、ワークスペースコマンド実行などをまとめたファサード）を決める。
+  // 注入が無ければ createDaemonWorkspaceService() で作り、永続化関数が未注入の操作は
+  // 呼ばれた時点で明示的なエラーを投げる（黙って無視しない）。
+  // 設定変更イベント（settings_changed / settings_reloaded）では機能フラグのキャッシュも無効化する。
   const workspace: DaemonWorkspaceService =
     injectedWorkspaceRegistry?.primary.workspaceService ??
     deps.workspace ??
@@ -1774,6 +2093,8 @@ export function createServeApp(
         bridge.publishWorkspaceEvent(event);
       },
     });
+  // 【補足】ワークスペースレジストリ（登録済みワークスペースとそのランタイムの一覧）。注入されなければ、
+  // プライマリ 1 件だけを持つ単一ワークスペースのレジストリを作る（旧来の単一ワークスペースモード）。
   const workspaceRegistry =
     injectedWorkspaceRegistry ??
     createSingleWorkspaceRegistry(
@@ -1805,6 +2126,9 @@ export function createServeApp(
   const getSessionBridges =
     deps.getSessionBridges ??
     (() => workspaceRegistry.listManaged().map((runtime) => runtime.bridge));
+  // 【補足】クライアントがセッション ID を指定して新規作成する場合の受け入れ判定。
+  // 生きている全ブリッジ（排出中の世代も含む）・アーカイブ処理中のもの・ディスク上の永続化データを
+  // 調べ、既存 ID との衝突を防ぐ。
   const requestedSessionIdAdmission = createRequestedSessionIdAdmission({
     archiveCoordinator,
     getBridges: getSessionBridges,
@@ -1819,6 +2143,9 @@ export function createServeApp(
         .find((entry) => entry.current?.runtime.bridge === bridge)?.workspaceId,
   });
   primaryTrustRegistry = workspaceRegistry;
+  // 【補足】以下の primary* 系は「常に現在のプライマリ」を指す Proxy（createLiveWorkspaceDelegate）。
+  // 信頼状態のホットリロード等でプライマリランタイムが差し替わっても、ルート側が保持した参照は
+  // 自動的に新しい実体へ委譲される。
   const primaryRuntime = createLiveWorkspaceDelegate(
     () => workspaceRegistry.primary,
   );
@@ -1827,6 +2154,8 @@ export function createServeApp(
   );
   const voiceCoordinator =
     deps.voiceCoordinator ?? new WorkspaceVoiceCoordinator();
+  // 【補足】プライマリワークスペースで音声機能を使う権利（リース lease）を取得する。
+  // プライマリが active でなければ（排出中など）'draining' として拒否する。
   const acquirePrimaryVoiceLease = () => {
     const entry = workspaceRegistry.primaryEntry;
     const runtime =
@@ -1845,6 +2174,8 @@ export function createServeApp(
   const primaryRouteFileSystemFactory = createLiveWorkspaceDelegate(
     () => workspaceRegistry.primary.routeFileSystemFactory,
   );
+  // 【補足】Live Voice 用の設定読み込み。ワークスペース設定は読まず（skipWorkspaceSettings）、
+  // ユーザー/システム設定のみを使う（ワークスペース側の設定でプロバイダー資格情報を差し替えられないようにする意図と思われる【推測】）。
   const loadLiveSettings = () =>
     loadSettings(primaryBoundWorkspace, {
       skipLoadEnvironment: true,
@@ -1873,6 +2204,18 @@ export function createServeApp(
   // to `{}`, which this predicate could not tell from a real opt-out, and the
   // rewrite would make the opt-out permanent. User and system scopes already
   // throw on a parse error.
+  // 日本語
+  // 協調（collaboration）機能のオプトインは、機能自体と同様にワークスペース単位: どの経路も、ホストされた
+  // セッションが見るのと同じワークスペースごとのマージ結果（ワークスペーススコープが優先）から解決し、
+  // 環境変数はオペレーターによるプロセス全体の上書きとして残る。判定はリクエスト時に参照されるので、
+  // 起動後に登録・再設定されたワークスペースもデーモン再起動なしで反映される。別のコーディネーターに
+  // Agent Host として参加したデーモンでも、自分のワークスペースがオプトインしていればそのワークスペースを
+  // 調整してよい（計画上の決定 5: ランタイムであることはフラグと独立）。
+  // 編集途中（JSON が書きかけ）の設定ファイルを読んだ場合は、そのワークスペースで最後に読めた値を保つ:
+  // 「オフ」とみなすと、そこで動いている全実行が 1 回の復旧ティックで取り残されてしまうため。
+  // 読み込みでは、壊れたワークスペースファイルを復旧させず報告するようローダーに依頼する — 復旧は
+  // ファイルを `{}` に書き換えるが、この判定はそれを本物のオプトアウトと区別できず、しかも書き換えで
+  // オプトアウトが恒久化してしまう。ユーザー/システムスコープは元々パースエラーで例外を投げる。
   const lastAgentCollaborationSetting = new Map<string, boolean>();
   const isAgentCollaborationEnabledFor = (workspaceCwd: string): boolean => {
     if (process.env['QWEN_CODE_ENABLE_AGENT_COLLABORATION'] === '1')
@@ -1881,6 +2224,10 @@ export function createServeApp(
       // A daemon-level probe, evaluated at boot and per request: its settings
       // diagnostics belong to no session, and writing them into whichever one
       // is ambient breaks untrusted-read log isolation.
+      // 日本語
+      // これはデーモンレベルの判定で、起動時とリクエストごとに評価される。その設定診断ログはどの
+      // セッションにも属さず、たまたま現在の文脈にあるセッションのログに書くと、未信頼読み取りの
+      // ログ分離が壊れる。そのため runWithoutDebugLogSession で包む。
       const settings = runWithoutDebugLogSession(() =>
         loadSettings(workspaceCwd, {
           preserveInvalidWorkspaceSettings: true,
@@ -1895,6 +2242,9 @@ export function createServeApp(
   };
   // `experimental.agentChainLimit` for session agents, read per use like the
   // opt-in above. Unreadable settings fall back to the default (unlimited).
+  // 日本語
+  // セッションエージェント用の `experimental.agentChainLimit`（エージェント同士の連鎖呼び出し上限）。
+  // 上のオプトインと同様に使うたびに読む。読めない設定はデフォルト（無制限）にフォールバックする。
   const agentChainLimitFor = (workspaceCwd: string): number => {
     try {
       const settings = runWithoutDebugLogSession(() =>
@@ -1911,6 +2261,9 @@ export function createServeApp(
   };
   // `experimental.agentTokenBudget`: tokens agents may spend in a chat
   // session between two human messages before they stop waking each other.
+  // 日本語
+  // `experimental.agentTokenBudget`: チャットセッションで、人間のメッセージ 2 つの間にエージェントが
+  // 消費してよいトークン数。これを超えるとエージェント同士が互いを起こすのをやめる（暴走防止）。
   const agentTokenBudgetFor = (workspaceCwd: string): number => {
     try {
       const settings = runWithoutDebugLogSession(() =>
@@ -1927,10 +2280,15 @@ export function createServeApp(
   };
   // Whether the routes and recovery exist at all. Evaluated at call time over
   // the registry rather than snapshotted at boot.
+  // 日本語
+  // ルートと復旧処理がそもそも存在するか。起動時のスナップショットではなく、呼び出し時にレジストリを見て評価する。
   let agentCollaborationRoutesMounted = false;
   // Only trusted workspaces count: an untrusted one cannot use collaboration,
   // and reading its settings is itself something untrusted access must not do
   // (the loader writes debug logs).
+  // 日本語
+  // 数えるのは信頼済みワークスペースだけ: 未信頼のものは協調機能を使えないし、その設定を読むこと自体が
+  // 未信頼アクセスでしてはならない操作である（ローダーがデバッグログを書くため）。
   const anyAgentCollaborationEnabled = () =>
     workspaceRegistry
       .listAll()
@@ -1940,6 +2298,10 @@ export function createServeApp(
           isAgentCollaborationEnabledFor(runtime.workspaceCwd),
       );
 
+  // 【補足】ここから Live Voice（リアルタイム音声会話）関連の初期化。
+  // 起動時の設定から有効/無効とショートカットを読み、app.locals に公開する。
+  // LiveHostCoordinator はネイティブ Host / Web ページとの接続を調整し、プロバイダー資格情報が
+  // 揃っているか（readiness）を問い合わせ時に判定する。
   const liveConfigAtBoot = liveSettingsAtBoot
     ? readLiveVoiceConfiguration(liveSettingsAtBoot)
     : undefined;
@@ -2004,6 +2366,9 @@ export function createServeApp(
         },
   );
   let standaloneSessionService: StandaloneSessionService | undefined;
+  // 【補足】「会話（Conversations）ランタイム」= Live Voice や単独セッション用に、通常のワークスペースとは
+  // 別に確保される専用ワークスペースのランタイム。ConversationRuntimeManager がその生成（publishRuntime）と、
+  // ルートが侵害された疑いがある場合の隔離（quarantineRuntime: Live を封印して停止）を担う。
   const conversationRuntimeManager = deps.liveConversationWorkspace
     ? new ConversationRuntimeManager({
         checkLegacyOwner:
@@ -2063,6 +2428,8 @@ export function createServeApp(
   let liveRuntimeBootWarned = false;
   let liveAppshotChannelPromise: Promise<void> | undefined;
   let liveCoordinatorSealed = false;
+  // 【補足】会話ランタイムのブリッジに設定した Live 用ハンドラー（画面コンテキスト取得・タスクツール・
+  // ユーザーへの発話）を外す。個別の解除に失敗しても残りは必ず解除する（continue）。
   const clearLiveRuntimeHandlers = (runtime: WorkspaceRuntime): void => {
     const handlers: Array<((handler: undefined) => void) | undefined> = [
       runtime.bridge.setLiveScreenContextCaptureHandler,
@@ -2077,6 +2444,9 @@ export function createServeApp(
       }
     }
   };
+  // 【補足】会話ランタイムのブリッジに Live 用の 3 つのハンドラーを設定する。エージェント（子プロセス）が
+  // Appshot（画面キャプチャ）・タスクツール・発話を要求すると、ここで登録した関数が LiveHostCoordinator /
+  // LiveTaskService / LiveSessionCoordinator に処理を回す。途中で失敗したら設定済みのものを解除して再 throw。
   const bindLiveRuntimeHandlers = (runtime: WorkspaceRuntime): void => {
     if (liveCoordinatorSealed) {
       throw new Error('Live Voice is shutting down.');
@@ -2109,6 +2479,9 @@ export function createServeApp(
       throw error;
     }
   };
+  // 【補足】会話ランタイムを確保してハンドラーを紐付ける（シングルフライト: 実行中の Promise があれば
+  // それを共有し、同時呼び出しで二重生成しない）。完了・失敗後に finally で Promise をクリアするので、
+  // 失敗した場合は次の呼び出しで再試行される。起動受け入れ（awaitBootAdmission）を待ってから開始する。
   const ensureLiveConversationRuntime = (): Promise<WorkspaceRuntime> => {
     if (liveCoordinatorSealed) {
       return Promise.reject(new Error('Live Voice is shutting down.'));
@@ -2144,6 +2517,9 @@ export function createServeApp(
   const describeConversationBootError = (error: unknown): string => {
     // Boot errors wrap the real failure in generic ownership messages; walk
     // the cause chain so the log names the innermost root cause.
+    // 日本語
+    // 起動エラーは本当の失敗を一般的な「所有権」メッセージで包んでいる。cause（原因）チェーンを辿り、
+    // ログに最も内側の根本原因が出るようにする（循環参照対策の seen と、最大 8 段の上限付き）。
     const messages: string[] = [];
     const seen = new Set<unknown>();
     let current: unknown = error;
@@ -2168,10 +2544,16 @@ export function createServeApp(
       .catch((error) => {
         // Boot failures surface to clients only as a generic 503; log the
         // root cause once per failure episode so stalls are diagnosable.
+        // 日本語
+        // 起動失敗はクライアントには一般的な 503 としてしか見えない。失敗エピソードごとに 1 回だけ
+        // 根本原因をログに出し、停滞を診断できるようにする（成功すると liveRuntimeBootWarned はリセット）。
         if (!liveRuntimeBootWarned) {
           liveRuntimeBootWarned = true;
           // writeStderrLineSafe must not throw even on a dead stderr; the
           // latch stays set so a lost line cannot spin per retry either.
+          // 日本語
+          // writeStderrLineSafe は stderr が死んでいても例外を投げてはならない。ラッチ（フラグ）は
+          // 立ったままなので、出力に失敗しても再試行のたびにループすることもない。
           writeStderrLineSafe(
             `qwen serve: Conversations runtime boot failed: ${describeConversationBootError(error)}`,
           );
@@ -2186,6 +2568,9 @@ export function createServeApp(
     liveRuntimeBootPromise = pending;
     return pending;
   };
+  // 【補足】Live Voice が有効なら、アプリのライフサイクル（serve-app-lifecycle.ts）に起動処理として
+  // 会話ランタイムのブートを登録する。また、会話ワークスペースにスケジュールタスクが紐付いた
+  // セッションがあれば、タスクを再開できるよう起動直後にランタイムを立ち上げる（失敗は stderr に記録のみ）。
   if (liveVoiceEnabled) {
     serveAppLifecycle.setBootStarter(startConversationRuntimeBoot);
   }
@@ -2215,6 +2600,10 @@ export function createServeApp(
     }
     return liveRuntimeBootResult;
   };
+  // 【補足】単独セッション（standalone session: 特定ワークスペースに属さない会話）のサービスを構築する。
+  // 会話ランタイム上でセッションを作成・削除し、削除ジャーナル（途中で落ちても削除を完了できるようにする記録）を持つ。
+  // hasForeignSessionOwner は、同じセッション ID を他のブリッジや他ワークスペースの永続化データが
+  // 既に所有していないかを確認する（ID 衝突・他者セッションの誤操作を防ぐ）。
   if (
     conversationRuntimeManager &&
     conversationRuntimeActivity &&
@@ -2280,6 +2669,8 @@ export function createServeApp(
       }
     ).standaloneSessionService = standaloneSessionService;
   }
+  // 【補足】Live 専用の Appshot（画面キャプチャ）チャネルが使えるかを確認し、結果を LiveHostCoordinator の
+  // readiness に反映する（シングルフライト。封印（sealed）後は状態を更新しない）。
   const verifyLiveAppshotChannel = (): Promise<void> => {
     if (liveAppshotChannelPromise) return liveAppshotChannelPromise;
     const pending = ensureConversationRuntimeWithLifecycle()
@@ -2342,6 +2733,9 @@ export function createServeApp(
       interruptTaskWaits: (callerSessionId) =>
         liveTaskService.interruptWait(callerSessionId),
     });
+  // 【補足】LiveHostCoordinator が受け取るイベント（開始前・Host 準備完了・開始/停止・音声入力・画面フィード）を
+  // LiveSessionCoordinator 等の処理に結び付ける。開始前には会話ランタイムの確保、discovery 情報の公開、
+  // 自プロセスが discovery の正当な発行者であることの確認を行う。
   liveCoordinator.setHandlers({
     beforeStart: async () => {
       await ensureConversationRuntimeWithLifecycle();
@@ -2375,6 +2769,10 @@ export function createServeApp(
       );
     });
   };
+  // 【補足】Live Voice の有効/無効を実行時に切り替える（設定ルートから app.locals 経由で呼ばれる）。
+  // 有効化: 会話ランタイムを確保 → フラグ更新 → 機能キャッシュ無効化 → discovery 公開 → Appshot 確認。
+  // 無効化: 先にフラグを下げ、coordinator の停止（deactivate）に失敗したらフラグを元に戻して再 throw する
+  // （状態とフラグの不整合を残さないためのロールバック）。
   const setLiveVoiceEnabled = async (enabled: boolean): Promise<void> => {
     if (enabled && !liveVoiceSurfaceAvailable) {
       throw new Error('Live Voice is available only in WebShell on macOS.');
@@ -2432,6 +2830,8 @@ export function createServeApp(
     }
   ).liveSessionCoordinator = liveSessionCoordinator;
   let liveCoordinatorStopped = false;
+  // 【補足】Live 関連の停止処理（冪等: 2 回目以降は何もしない）。封印フラグを立て、ハンドラーを外し、
+  // コーディネーターを破棄する。sealAndWaitLiveCoordinator はさらに進行中の Promise の完了を待つ版。
   const stopLiveCoordinator = () => {
     liveCoordinatorSealed = true;
     if (liveCoordinatorStopped) return;
@@ -2491,6 +2891,26 @@ export function createServeApp(
   // gain the LAN origin while Local Control is on and lose it again on
   // disable. Re-registering middleware at that point is not an option:
   // Express fixes middleware order when the app is built.
+  //
+  // 日本語
+  // 順序が重要: 拒否ガード（CORS / Host 許可リスト / bearer 認証）は JSON ボディパーサーより「前に」走る。
+  // そうしないと、未認証の POST でも 401 を返す前に最大 10MB の `JSON.parse` が行われ、
+  // 間違ったトークンのクライアントから簡単に CPU/メモリ負荷を増幅されてしまう。
+  //
+  // 許可リストミドルウェアはポリシーの両面を担う（一致 → CORS ヘッダーを付けて通過、または 204 の
+  // プリフライト応答。不一致 → 403）。現在は無条件に導入される: 許可リストが空なら、Origin 付きの
+  // リクエストはすべて従来の `denyBrowserOriginCors` 防壁と同じ 403 エンベロープを受け取るので、
+  // `--allow-origin` なしの挙動は変わらず、しかも交換可能な 2 つのミドルウェアではなく 1 つだけを
+  // 考えればよい。パターン解析とトークン無し埋め込み呼び出し元への制限はブリッジ構築前に行われ、
+  // 不正なオリジンはモニターを確保する前に拒否される。
+  // 両方のデプロイ形態に対して 1 つの CORS ミドルウェアを、変更可能な集合の上で使う。
+  // `--allow-origin` なしの挙動は、置き換え前の `denyBrowserOriginCors` 防壁とバイト単位で同一
+  // （Origin 付きリクエストはすべて同じ `Vary: Origin` + 403 本文を受け取る）だが、背後の集合は
+  // Local Control がオンの間だけ LAN のオリジンを加え、無効化時に再び取り除ける。その時点で
+  // ミドルウェアを登録し直すことはできない: Express はアプリ構築時にミドルウェア順序が固定されるため。
+  // 【補足】CredentialStore はリスナー（primary / Local Control の LAN リスナー）ごとの資格情報集合。
+  // bearerAuth(credentials) が認証ミドルウェア本体、installRateLimiter は mount: false で生成だけ行い、
+  // 実際の app.use は認証の後に行う（下方）。
   const originAllowlist = new MutableOriginAllowlist(parsedAllowOrigins);
   const credentials = new CredentialStore(opts.token);
   const authenticate = bearerAuth(credentials);
@@ -2511,6 +2931,16 @@ export function createServeApp(
   // layers short-circuit (401/429/400) before the telemetry middleware ever
   // runs, and the access log still needs the captured id to join their log
   // lines (and 404s) with the caller's trace.
+  // 日本語
+  // アクセスログとトレース ID の取得は、オリジン防壁と同一オリジン資格情報チェックより前に置き、
+  // それらの 403/401 の短絡応答も他の拒否と同様に記録されるようにする（変更前のチェーンでは
+  // bearerAuth がアクセスログより下にあったので記録されていた）。アクセスログは終了時ロガーを付ける前に
+  // GET /health と POST */heartbeat という正確なパスを除外するので、これらの死活監視プローブは
+  // どのマウント位置でも記録されない（HEAD /health や GET /health/ は通常どおり記録される）。
+  // 除外パスに対する防壁の拒否も同様に記録されない。呼び出し元のトレース ID は authenticate /
+  // レート制限 / ボディパーサーより「前に」取得する: これらの層はテレメトリミドルウェアが動く前に
+  // 短絡（401/429/400）するが、アクセスログはそのログ行（と 404）を呼び出し元のトレースと結び付ける
+  // ために取得済みの ID を必要とする。
   installAccessLogMiddleware(app, daemonLog);
   app.use(daemonInboundTraceIdCaptureMiddleware);
 
@@ -2519,14 +2949,23 @@ export function createServeApp(
   // PRIMARY gate is a pass-through (the bearer gate authenticates there);
   // the Local Control listener keeps its own Host gate whatever the primary
   // bind is.
+  // 日本語
+  // ループバックの Host 許可リストは認証前の health ルートより前に置き、DNS リバインディング
+  // （DNS rebinding）防御がそれらも守るようにする。非ループバックの bind では「プライマリ」のゲートだけが
+  // 素通し（そこでは bearer ゲートが認証する）になり、Local Control のリスナーはプライマリの bind に
+  // 関係なく独自の Host ゲートを保つ。
   app.use(hostAllowlist(opts.hostname, getPort));
 
+  // 【補足】リモート（非ループバック）からの同一オリジンリクエストの扱い（server/self-origin.ts）と、
+  // CORS 許可リストの判定ミドルウェアを登録する。
   installRemoteSelfOriginMiddleware(
     app,
     opts.hostname,
     opts.token ? credentials : undefined,
   );
   app.use(allowOriginCors(originAllowlist));
+  // 【補足】hosted-harness プロファイルでは公開するパスを最小限（health / capabilities / session /
+  // side-queries / パッケージ準備 / プール用内部 API）に絞り、それ以外は 404 にする（攻撃面の縮小）。
   if (opts.profile === 'hosted-harness') {
     const poolEnabled =
       process.env['QWEN_HOSTED_HARNESS_INSTANCE_ID'] !== undefined;
@@ -2549,6 +2988,11 @@ export function createServeApp(
   // Pre-auth health sits below the origin wall so matched cross-origin health
   // probes carry CORS headers. It stays unlogged (path-exempt above), so the
   // position costs nothing in log volume.
+  // 日本語
+  // 認証前の health はオリジン防壁の下に置き、一致したクロスオリジンの health プローブに CORS ヘッダーが
+  // 付くようにする。（上記のパス除外により）記録されないので、この位置でもログ量は増えない。
+  // 【補足】exposeHealthPreAuth が true（ループバックで認証必須でない等）の場合だけここで登録し、
+  // プライマリ以外のリスナー（Local Control の LAN 側）からの /health には認証を要求する。
   const healthRoutes = createHealthRoutes({
     opts,
     workspaceRegistry,
@@ -2579,12 +3023,27 @@ export function createServeApp(
   // before the shell loads. The assets dir is resolved by the caller
   // (runQwenServe) and injected via deps.webShellDir; `--no-web` sets
   // opts.serveWebShell=false to opt out.
+  // 日本語
+  // Web Shell の静的アセット（/ と /assets）は bearerAuth より「前に」配信する。静的なシェルは秘密情報を
+  // 含まず、ブラウザは `<script src>` のサブリソースやアドレスバーからの遷移に Authorization ヘッダーを
+  // 付けられないので、ゲートすると UI が壊れるだけ。フロントエンドは設定済みの bearer を
+  // getDaemonAuthHeaders で付与し、トークン無しの信頼済みループバック呼び出しはリスナーの権限を使う。
+  // SPA のディープリンク用フォールバックは「後で」（全 API ルートの後、mountWebShellSpaFallback 参照）
+  // 登録し、API ルートがシェルより優先されるようにする。正確な `/session/:id` へのドキュメント遷移も
+  // ここでマウントする: ブラウザの再読み込みではシェルが読み込まれる前に bearer ヘッダーを付けられないため。
+  // アセットのディレクトリは呼び出し元（runQwenServe）が解決して deps.webShellDir で注入する。
+  // `--no-web` は opts.serveWebShell=false にしてオプトアウトする。
   const webShellDir =
     opts.serveWebShell !== false ? deps.webShellDir : undefined;
   // Extension origins (chrome-extension://…) explicitly allowed via
   // --allow-origin may frame the Web Shell so the extension can host the UI in
   // a Chrome side panel (issue #5626). All other origins still get
   // frame-ancestors 'none' + X-Frame-Options: DENY.
+  // 日本語
+  // --allow-origin で明示的に許可された拡張機能のオリジン（chrome-extension://…）は Web Shell を
+  // iframe に埋め込める（拡張機能が Chrome のサイドパネルで UI をホストできるように。issue #5626）。
+  // それ以外のオリジンには引き続き frame-ancestors 'none' + X-Frame-Options: DENY を返す
+  // （クリックジャッキング対策）。
   const webShellFrameAncestors =
     opts.allowOrigins && opts.allowOrigins.length > 0
       ? [...parseAllowOriginPatterns(opts.allowOrigins).origins].filter(
@@ -2611,10 +3070,15 @@ export function createServeApp(
             ? 'https'
             : 'http';
         // Match the existing self-origin rule; forwarded headers are not authority.
+        // 日本語
+        // 既存の自己オリジン規則に合わせる。X-Forwarded-* などの転送ヘッダーは根拠として扱わない。
         return origin === new URL(`${scheme}://${req.headers.host}`).origin;
       });
   }
 
+  // 【補足】チャネル webhook ルート（外部サービスからのコールバック受信）。bearer 認証より前に登録する
+  // （外部サービスはデーモンのトークンを持たないため、webhook 側の署名/シークレットで検証する【推測】）。
+  // 設定はバージョン番号でキャッシュし、バージョンが変わったときだけ再読み込みする。
   if (deps.enqueueChannelWebhookTask) {
     let channelWebhookConfigVersion = -1;
     let channelWebhookConfigs: Record<
@@ -2627,6 +3091,10 @@ export function createServeApp(
         // A mutable manager must provide committed routing explicitly;
         // falling back to every primary-workspace webhook would keep old
         // secrets active after DELETE or a failed replacement.
+        // 日本語
+        // 可変なマネージャー（チャネル制御あり）はコミット済みのルーティングを明示的に提供しなければならない。
+        // プライマリワークスペースの全 webhook にフォールバックすると、DELETE や置き換え失敗の後も
+        // 古いシークレットが有効なまま残ってしまう（そのため制御ありの場合は空配列にする）。
         const sources =
           deps.getChannelWebhookConfigSources?.() ??
           (deps.getChannelWorkerControl
@@ -2666,6 +3134,10 @@ export function createServeApp(
   // the bearer gate: the MCP child holds only a per-run token, and the route
   // answers loopback peers only. Mounted whatever the collaboration flag
   // says, like the rest of being a runtime.
+  // 日本語
+  // このデーモンが Host として実行するエージェントターンのための `session_send` リレー。bearer ゲートより
+  // 前に置く: MCP 子プロセスは実行ごとのトークンしか持たず、ルートはループバックのピアにしか応答しない。
+  // ランタイムであることの他の部分と同様に、協調フラグの値に関係なくマウントする。
   registerAgentHostRelayRoutes(app, {
     hostname: opts.hostname,
     getPort,
@@ -2674,6 +3146,9 @@ export function createServeApp(
   // The URL this daemon's own loopback-only routes are reached on, for the
   // `session_send` MCP child of an agent this daemon runs (read lazily: the
   // port is 0 until `listen()` resolves).
+  // 日本語
+  // このデーモン自身のループバック専用ルートに到達する URL。このデーモンが動かすエージェントの
+  // `session_send` MCP 子プロセス向け（遅延評価: `listen()` が完了するまでポートは 0 のため）。
   const daemonLoopbackBaseUrl = () =>
     relayBaseUrl({
       hostname: opts.hostname,
@@ -2681,6 +3156,8 @@ export function createServeApp(
       tls: Boolean(opts.tlsCert && opts.tlsKey),
     });
 
+  // 【補足】エージェント協調機能がどこかの信頼済みワークスペースで有効な場合だけ、A2A（Agent-to-Agent）
+  // トランスポート・Agent Host 用ルート・セッションエージェントの session_send ルートを登録する。
   if (anyAgentCollaborationEnabled()) {
     registerA2ATransportRoutes(
       app,
@@ -2691,6 +3168,9 @@ export function createServeApp(
     // Host traffic (events every 250 ms per turn, heartbeats, polls) gets
     // its own budget per authenticated Host instead of the general `read`
     // tier; same opt-in as the general limiter.
+    // 日本語
+    // Host のトラフィック（ターンごとに 250ms 間隔のイベント、ハートビート、ポーリング）には、一般の
+    // `read` 区分ではなく、認証済み Host ごとの専用予算を与える。一般のレート制限と同じくオプトイン。
     agentHostRateLimiter = rateLimiter
       ? createRateLimiter({
           tiers: {
@@ -2710,6 +3190,9 @@ export function createServeApp(
     );
     // `session_send` from a local session agent's MCP child: per-binding
     // token, loopback peers only, so it sits before the daemon bearer gate.
+    // 日本語
+    // ローカルのセッションエージェントの MCP 子プロセスからの `session_send`: 紐付けごとのトークンを使い、
+    // ループバックのピアのみ受け付けるので、デーモンの bearer ゲートより前に置く。
     registerSessionAgentSendRoute(app, {
       workspaceRegistry,
       isAgentCollaborationEnabledFor,
@@ -2721,6 +3204,12 @@ export function createServeApp(
   // is on, the LAN listener accepts a revocable pairing token and rejects the
   // runtime token, and the primary listener does the reverse. With no Local
   // Control session this behaves exactly as `bearerAuth(opts.token)` did.
+  // 日本語
+  // 資格情報は 1 つのトークンではなく、リスナー単位の集合: Local Control がオンの間、LAN のリスナーは
+  // 失効可能なペアリングトークンを受け入れてランタイムトークンを拒否し、プライマリのリスナーはその逆を行う。
+  // Local Control のセッションが無ければ、以前の `bearerAuth(opts.token)` と全く同じ挙動になる。
+  // 【補足】ここ（app.use(authenticate)）が認証の境界線。これより上に登録されたルートは認証不要、
+  // 下に登録されたルートはすべて bearer 認証を通過したリクエストだけが到達する。
   if (webShellDir) {
     registerWebShellPairingRoutes(app, credentials, opts.hostname, rateLimiter);
   }
@@ -2728,6 +3217,9 @@ export function createServeApp(
 
   // Rate limiter: after auth (only count authenticated requests), except
   // webhook and pairing routes which mount their limiter before returning.
+  // 日本語
+  // レート制限: 認証の後に置く（認証済みリクエストだけを数える）。ただし webhook とペアリングのルートは
+  // 自分で応答する前に独自にリミッターを適用する。
   if (rateLimiter) {
     app.use(rateLimiter.middleware);
   }
@@ -2737,9 +3229,14 @@ export function createServeApp(
     // `/health` AFTER `bearerAuth` so probes must carry the token.
     // Otherwise unauthenticated callers can ping any reachable
     // address:port to confirm a daemon exists.
+    // 日本語
+    // 非ループバック、または `--require-auth` 付きのループバック: `/health` を `bearerAuth` の「後に」
+    // 登録し、プローブにもトークンを要求する。さもないと未認証の呼び出し元が到達可能な任意の
+    // アドレス:ポートに ping してデーモンの存在を確認できてしまう。
     healthRoutes.register(app);
   }
 
+  // 【補足】Managed Local Web（Java 側のローカル Web 管理機能との連携）用のルートはプライマリリスナー限定。
   if (deps.managedLocalWeb) {
     app.use(['/managed/boot', '/api/agent', '/v1/agents'], (req, res, next) => {
       if (listenerIdentityOf(req).kind !== 'primary') {
@@ -2751,6 +3248,7 @@ export function createServeApp(
     mountManagedLocalWeb(app, deps.managedLocalWeb);
   }
 
+  // 【補足】ここで初めて JSON ボディパーサーを入れる（認証・レート制限の後）。
   installJsonBodyParser(app);
 
   // Gzip JSON API responses for clients that negotiate it (#6181). Mounted
@@ -2759,8 +3257,18 @@ export function createServeApp(
   // a compression tax. Web Shell session loads stream multi-megabyte
   // transcript JSON — the wrapper compresses those while leaving SSE, static
   // assets, and attachment downloads untouched (see gzip-response.ts).
+  // 日本語
+  // 対応を交渉（Accept-Encoding）したクライアントには JSON API レスポンスを gzip 圧縮する（#6181）。
+  // 意図的に authenticate + レート制限の後に置く: 認証/レート制限による拒否は（未認証かもしれない）
+  // 呼び出し元への小さな本文であり、圧縮コストを払うべきではない。Web Shell のセッション読み込みは
+  // 数 MB のトランスクリプト JSON を送るので、ラッパーはそれを圧縮し、SSE・静的アセット・添付ファイルの
+  // ダウンロードはそのままにする（gzip-response.ts 参照）。
   app.use(gzipJsonResponses());
 
+  // 【補足】hosted-harness プロファイル（外部のホスティング基盤から管理される実行形態）の場合、
+  // 専用のセッションルート・パッケージ準備・サイドクエリを登録し、作業キューのポーリング
+  // （startHostedHarnessWorkPoll）を開始する。最後の app.use で /capabilities と /health 以外は 404 にし、
+  // 以降に登録される通常ルートへ到達させない。
   const hostedHarness =
     opts.profile === 'hosted-harness'
       ? createHostedHarnessContract(opts.hostedHarnessCapabilityDigest!)
@@ -2804,6 +3312,8 @@ export function createServeApp(
       });
       stopHostedWorkPoll = stop;
       // A runtime app disposed without its app drain stops here.
+      // 日本語
+      // アプリのドレイン（排出）処理を経ずに破棄されたランタイムアプリは、ここで停止される。
       (app.locals as { stopHostedWorkPoll?: () => void }).stopHostedWorkPoll =
         () => void stop();
     }
@@ -2813,6 +3323,10 @@ export function createServeApp(
     });
   }
 
+  // 【補足】POST /desktop-relay/credential: デスクトップ側リレーが ACP WebSocket（/acp または
+  // /workspaces/:id/acp）に接続するための、セッション限定の一時資格情報を発行する。
+  // プライマリリスナー限定。入力（sessionId、workspace セレクター）の型と長さ（最大 4096）を検証し、
+  // 発行数の上限に達していれば 429。資格情報なので Cache-Control: no-store を付ける。
   if (opts.clientMcpOverWs === true) {
     app.post('/desktop-relay/credential', (req, res) => {
       if (listenerIdentityOf(req).kind !== 'primary') {
@@ -2872,12 +3386,20 @@ export function createServeApp(
 
   // Mutation-route gate factory. Trusted primary loopback requests have
   // operator authority; strict routes otherwise require verified credentials.
+  // 日本語
+  // 変更系（mutation）ルート用のゲートを作るファクトリ。信頼済みのプライマリ・ループバックからの
+  // リクエストはオペレーター権限を持つ。それ以外では、厳格なルートは検証済みの資格情報を要求する。
+  // 【補足】以降の register*Routes に `mutate` として渡され、状態を変える POST/PUT/DELETE に適用される。
   const mutate = createMutationGate({
     tokenConfigured,
     requireAuth: opts.requireAuth === true,
     trustedLoopbackMode,
   });
 
+  // 【補足】テレメトリ（トレース/メトリクス）ミドルウェア。リクエストパスから対象ワークスペースを推定する:
+  // `/workspaces/:selector/...` または `/workspace/:selector/sessions|session-info` なら、セレクター
+  // （ワークスペース ID または絶対パス）を登録済みランタイムに解決して cwd を返す。解決できなければ
+  // undefined（属性なし）、ワークスペース指定の無いパスはプライマリとみなす。
   app.use(
     daemonTelemetryMiddleware((req) => {
       const pluralMatch = req.path.match(/^\/workspaces\/([^/]+)/);
@@ -2908,6 +3430,11 @@ export function createServeApp(
 
   const buildWorkspaceCtx = createBuildWorkspaceCtx(primaryBoundWorkspace);
   registerSshWorkspaceBoundary(app, workspaceRegistry);
+  // 【補足】モデルプロバイダー設定が変わった後、実行中のランタイムへ反映（reload）する。
+  // 1. 書き込み先スコープ（指定が無ければ設定の所有スコープ、無ければ User）を決める。
+  // 2. User スコープならプライマリ以外の全ランタイムにも反映する（ユーザー設定は全ワークスペース共通のため）。
+  // 3. Promise.allSettled で並行実行し、1 つでも失敗なら 'failed'、1 つでも適用なら 'applied'、
+  //    それ以外（次回セッションから反映など）は 'deferred' を返す。プライマリが例外ならそのまま再 throw。
   const syncModelProvidersRuntime = async (
     route: string,
     writeScope?: SettingScope,
@@ -2957,6 +3484,8 @@ export function createServeApp(
     return { status: 'deferred' };
   };
 
+  // 【補足】acpHandleRef は後方で mountAcpHttp() が返すハンドルを入れる「参照箱」（React の useRef 風）。
+  // ルート登録時点ではまだ存在しないため、関数で遅延参照する（getAcpHandle: () => acpHandleRef.current）。
   const acpHandleRef: { current?: AcpHttpHandle } = {};
   const workspaceRememberLane = new WorkspaceRememberTaskLane(
     primaryBridge,
@@ -2966,9 +3495,17 @@ export function createServeApp(
   // Plan C CDP tunnel (issue #5626): process-scoped registry pairing the
   // extension `/acp` connection with the `/cdp` puppeteer endpoint. Inert until
   // both ends connect (gated by `cdpTunnelOverWs`).
+  // 日本語
+  // Plan C の CDP トンネル（issue #5626）: ブラウザ拡張機能の `/acp` 接続と、puppeteer 用の `/cdp`
+  // エンドポイントを対にするプロセス単位のレジストリ。両端が接続するまでは何もしない
+  // （`cdpTunnelOverWs` で有効化を制御）。CDP = Chrome DevTools Protocol。
   const cdpTunnelRegistry =
     opts.cdpTunnelOverWs === true ? new CdpTunnelRegistry() : undefined;
 
+  // 【補足】ここから認証済みの REST ルート群を登録する。多くのルートは 2 種類ある:
+  // - register*Routes: プライマリワークスペース向けの旧来ルート（`/workspace/...` 等）
+  // - registerWorkspaceQualified*Routes: `/workspaces/:id/...` のようにワークスペースを指定するルート
+  //   （マルチワークスペース対応。workspaceRegistry からランタイムを解決する）
   registerDaemonUpdateRoutes(app, {
     currentVersion: deps.qwenCodeVersion,
     runtimeToken: opts.token,
@@ -3016,6 +3553,8 @@ export function createServeApp(
       deps.managedChildProcesses?.policy.snapshot().mode === 'enforce',
   });
 
+  // 【補足】会話ランタイムの起動中は /capabilities の応答を起動完了（成否問わず）まで遅らせ、
+  // 起動途中の不完全な機能フラグをクライアントに返さないようにする。
   if (conversationRuntimeManager) {
     app.use('/capabilities', (_req, _res, next) => {
       const boot = serveAppLifecycle.getBootPromise();
@@ -3133,6 +3672,9 @@ export function createServeApp(
     mutate,
     sendBridgeError,
   });
+  // 【補足】ワークスペースランタイム（ACP 子プロセス）の停止ルート。停止してよいかの判断材料として、
+  // ブリッジの所有関係・子プロセスの容量・アクティビティ・スケジュールタスクの稼働状況を渡し、
+  // 停止/再開時にはスケジュールタスクのキープアライブを止める/再開する（関数は app.locals 経由で後から設定される）。
   registerWorkspaceRuntimeStopRoutes(app, {
     workspaceRegistry,
     mutate,
@@ -3248,6 +3790,9 @@ export function createServeApp(
   });
   // The /autofix-pr watches of a registered workspace's clone (the Web
   // Shell's "PR watches" page and scheduled-task cards). Read-only.
+  // 日本語
+  // 登録済みワークスペースのクローンに対する /autofix-pr の監視一覧（Web Shell の「PR watches」ページと
+  // スケジュールタスクのカード用）。読み取り専用。
   registerWorkspaceQualifiedAutofixPrWatchesRoutes(app, { workspaceRegistry });
   registerWorkspaceQualifiedGitWorktreeRoutes(app, {
     workspaceRegistry,
@@ -3262,6 +3807,9 @@ export function createServeApp(
   });
   // Read-only reverse lookup (PR bindings → sessions) for channel workers
   // that deliver GitHub events into the session following a PR.
+  // 日本語
+  // 読み取り専用の逆引き（PR の紐付け → セッション）。PR を追跡しているセッションへ GitHub イベントを
+  // 届けるチャネルワーカー向け。
   registerSessionPrBindingsRoutes(app, {
     workspaceRegistry,
     sendBridgeError,
@@ -3269,12 +3817,17 @@ export function createServeApp(
   // Read-only authorship lookup (which comments a session posted) for the
   // bound PR comment watch, so a bound session receives every other author's
   // comments but not its own.
+  // 日本語
+  // 読み取り専用の投稿者照会（あるセッションがどのコメントを投稿したか）。紐付けられた PR コメント監視が、
+  // 紐付きセッションに他の投稿者のコメントはすべて届け、自分自身のコメントは届けないようにするため。
   registerSessionPostedCommentsRoutes(app, {
     workspaceRegistry,
     sendBridgeError,
   });
 
   // Workspace memory + agents CRUD routes.
+  // 日本語
+  // ワークスペースのメモリ（QWEN.md 等の記憶）とエージェント定義の CRUD ルート。
   mountMemoryImportRoutes(app, { workspaceRegistry, mutate });
   mountWorkspaceMemoryRoutes(app, {
     bridge: primaryBridge,
@@ -3314,6 +3867,11 @@ export function createServeApp(
       // uses), so the qualified route stays available for the primary even when
       // ACP HTTP is disabled. Secondary lanes live inside the ACP handle; reads
       // use a non-creating lookup so a status poll never allocates a mount.
+      // 日本語
+      // プライマリのレーン（lane: remember タスクを直列に処理する実行列）はローカルが所有する（ACP ハンドルが
+      // 使うのと同じインスタンス）ので、ACP HTTP が無効でもプライマリ向けのワークスペース指定ルートは
+      // 使える。セカンダリのレーンは ACP ハンドル内にあり、読み取りは「作成しない」検索を使うので、
+      // ステータスのポーリングでマウントが確保されることはない。
       const handle = acpHandleRef.current;
       const lane = runtime.primary
         ? workspaceRememberLane
@@ -3324,6 +3882,9 @@ export function createServeApp(
         if (!handle) {
           // ACP HTTP disabled: no secondary lane can ever exist, so report a
           // permanent failure instead of a retryable 503 + Retry-After.
+          // 日本語
+          // ACP HTTP が無効: セカンダリのレーンは決して存在し得ないので、再試行可能な 503 + Retry-After
+          // ではなく恒久的な失敗（501）を返す。
           res.status(501).json({
             error: 'Workspace-qualified memory is not enabled on this daemon.',
             code: 'workspace_memory_unavailable',
@@ -3332,6 +3893,8 @@ export function createServeApp(
           });
         } else if (!creating) {
           // No mount means no tasks: answer like the per-kind GET handler.
+          // 日本語
+          // マウントが無い = タスクも無い: 種類別の GET ハンドラーと同じ形（404）で応答する。
           res.status(404).json({
             error: `Workspace memory ${kind} task not found`,
             code: `${kind}_task_not_found`,
@@ -3339,6 +3902,8 @@ export function createServeApp(
         } else {
           // Handle present but the lane is unavailable (disposed/draining):
           // a retry may succeed.
+          // 日本語
+          // ハンドルはあるがレーンが使えない（破棄済み/排出中）: 再試行すれば成功する可能性がある（503）。
           sendWorkspaceRuntimeUnavailable(res, runtime);
         }
         return null;
@@ -3400,6 +3965,10 @@ export function createServeApp(
     // The primary runtime's own resolved env, so extension telemetry consent
     // and proxy resolve per workspace instead of off the daemon's shared
     // `process.env` (same carrier `registerWorkspaceSetupGithubRoutes` uses).
+    // 日本語
+    // プライマリランタイム自身の解決済み環境変数を渡す。拡張機能のテレメトリ同意やプロキシ設定が、
+    // デーモン共有の `process.env` ではなくワークスペースごとに解決されるようにするため
+    // （`registerWorkspaceSetupGithubRoutes` と同じ渡し方）。
     env: primaryRuntimeEffectiveEnv,
     mutate,
     safeBody,
@@ -3416,6 +3985,8 @@ export function createServeApp(
   });
 
   // Workspace file routes (read-only + mutation).
+  // 日本語
+  // ワークスペースのファイル系ルート（読み取り専用 + 変更系）。
   registerWorkspaceFileReadRoutes(app, {
     parseClientId: parseClientIdHeader,
   });
@@ -3438,6 +4009,9 @@ export function createServeApp(
   });
   // One shared four-slot gate bounds upload-body buffering across both the
   // legacy and workspace-qualified upload routes.
+  // 日本語
+  // 4 スロットの共有ゲート 1 つで、旧来ルートとワークスペース指定ルートの両方のアップロード本文の
+  // バッファリング（同時実行数 = メモリ使用量）に上限をかける。
   const uploadGate = createUploadConcurrencyGate();
   registerWorkspaceFileUploadRoutes(app, {
     bridge: primaryBridge,
@@ -3499,6 +4073,11 @@ export function createServeApp(
   });
 
   // Dynamic workspace registration.
+  // 日本語
+  // ワークスペースの動的登録（実行中のデーモンにワークスペースを追加・削除する）。
+  // 【補足】registerWorkspaceManagementRoutes はハンドル（workspaceManagementHandle）を返し、
+  // 上の ConversationRuntimeManager がこれを使って会話ランタイムを公開・隔離する（const だがクロージャ内で
+  // 遅延参照されるので、宣言より前のコードから使っても実行時には初期化済み）。
   const workspaceGitCloner =
     deps.createWorkspaceRuntime !== undefined && isGitAvailable()
       ? createWorkspaceGitCloner()
@@ -3531,6 +4110,9 @@ export function createServeApp(
     }
   ).workspaceRuntimeRemoval = deps.workspaceRuntimeRemoval;
 
+  // 【補足】設定変更を接続中のクライアントへ通知する（settings_changed イベント）。
+  // プライマリには変更元クライアント ID（originatorClientId: 自分の変更のエコーを無視するため）付きで送り、
+  // ユーザースコープの変更ならプライマリ以外の全ワークスペースにも配信する。配信失敗は stderr に記録するのみ。
   const broadcastSettingsChanged = (
     key: string,
     value: unknown,
@@ -3569,6 +4151,8 @@ export function createServeApp(
     }
   };
 
+  // 【補足】設定を永続化する手段（persistSetting）が注入されている場合だけ、設定系ルート
+  // （ワークスペース設定・ディレクトリ・ユーザー言語・MCP 設定）を登録する。
   if (deps.persistSetting) {
     const persistSetting = deps.persistSetting;
     registerWorkspaceSettingsRoutes(app, {
@@ -3595,6 +4179,10 @@ export function createServeApp(
             // workspace-scope file can shadow the user write differently per
             // workspace, so the primary's value is not generally correct for
             // them.
+            // 日本語
+            // 各兄弟ワークスペースは書き込み後の「自分自身の」実効値を導き直す: ワークスペーススコープの
+            // ファイルがユーザーの書き込みをワークスペースごとに異なる形で上書き（shadow）し得るので、
+            // プライマリの値が一般には正しくないため。
             await withSessionWorkflowWriteLock(runtime.workspaceCwd, () =>
               runtime.bridge.invokeWorkspaceCommand(
                 SERVE_CONTROL_EXT_METHODS.workspaceSessionWorkflow,
@@ -3610,6 +4198,10 @@ export function createServeApp(
             // A draining or dead sibling must not fail the write; its
             // sessions converge on daemon restart (no production caller
             // re-triggers workspaceReload on sibling runtimes).
+            // 日本語
+            // 排出中や停止済みの兄弟ランタイムがあっても書き込み自体は失敗させない。そのセッションは
+            // デーモン再起動時に収束する（本番の呼び出し元で兄弟ランタイムの workspaceReload を
+            // 再実行するものは無い）。
             writeStderrLine(
               `qwen serve: Session Workflow push to sibling workspace ${runtime.workspaceCwd} failed: ${
                 err instanceof Error ? err.message : String(err)
@@ -3624,6 +4216,10 @@ export function createServeApp(
       // Listed wherever Live Voice exists. The bundled Web Shell trims its
       // setup card to what applies (`/live/setup` reports `nativeHost`), so
       // off macOS it never offers to install the native Host.
+      // 日本語
+      // Live Voice が存在する環境ならどこでも一覧に含める。同梱の Web Shell はセットアップカードを
+      // 該当するものだけに絞る（`/live/setup` が `nativeHost` を報告する）ので、macOS 以外では
+      // ネイティブ Host のインストールを勧めることはない。
       includeLiveVoice: liveVoiceSurfaceAvailable,
     });
     registerWorkspaceQualifiedSettingsRoutes(app, {
@@ -3639,6 +4235,9 @@ export function createServeApp(
     // Experimental paired engines put managed sessions on a second ACP child
     // this workspace-scoped mutation cannot reach; omit the route (and the
     // capability below) rather than apply it to one engine only.
+    // 日本語
+    // 実験的なペアエンジンでは Managed セッションが 2 つ目の ACP 子プロセス上で動き、このワークスペース単位の
+    // 変更はそこへ届かない。片方のエンジンだけに適用するより、ルート（と下のケイパビリティ）を省く。
     if (!opts.experimentalPairedEngines) {
       registerWorkspaceDirectoriesRoutes(app, {
         workspaceRegistry,
@@ -3650,6 +4249,9 @@ export function createServeApp(
     // under the same `persistSetting` availability gate as the workspace
     // settings routes and advertised as the conditional
     // `user_language_sync` capability.
+    // 日本語
+    // プロセス全体のユーザーレベル言語設定の同期（issue #10234）。ワークスペース設定ルートと同じ
+    // `persistSetting` の有無で登録を制御し、条件付きケイパビリティ `user_language_sync` として公開する。
     registerUserLanguageRoutes(app, {
       boundWorkspace: primaryBoundWorkspace,
       mutate,
@@ -3764,6 +4366,9 @@ export function createServeApp(
   // A2UI action inbound (the upstream half of A2UI-over-MCP): user
   // interactions from web clients are proxied to the UI MCP server's
   // standard `action` tool.
+  // 日本語
+  // A2UI アクションの受信（A2UI-over-MCP の上り方向）: Web クライアントでのユーザー操作を、
+  // UI 用 MCP サーバーの標準 `action` ツールへ中継する。
   registerA2uiActionRoutes(app, {
     boundWorkspace: primaryBoundWorkspace,
     mutate,
@@ -3773,6 +4378,8 @@ export function createServeApp(
     captureGenerationAssertion: capturePrimaryGenerationAssertion,
     // UI-server discovery uses the daemon's workspace MCP status, which
     // includes servers registered at runtime.
+    // 日本語
+    // UI サーバーの検出にはデーモンのワークスペース MCP ステータスを使う（実行時に登録されたサーバーも含むため）。
     getMcpServers: async () => {
       const ctx = buildWorkspaceCtx('POST /session/:id/a2ui-action');
       const status = await primaryWorkspace.getWorkspaceMcpStatus(ctx);
@@ -3792,6 +4399,9 @@ export function createServeApp(
     syncModelProvidersRuntime,
     sendBridgeError,
   });
+  // 【補足】サブスクリプション認証ルート。サインアウト（revoke）時のコールバックでは、世代が開いている
+  // 全ランタイムのモデルプロバイダーを再読み込みし、1 つでも適用できなければエラーにする。
+  // 戻り値の停止関数は app.locals に置き、デーモン終了時に呼ばれる。
   const stopSubscriptionAuth = registerSubscriptionAuthRoutes(
     app,
     mutate,
@@ -3838,6 +4448,9 @@ export function createServeApp(
   const liveConversationWorkspaceForRoutes = deps.liveConversationWorkspace;
 
   registerSessionCatalogRoutes(app, workspaceRegistry);
+  // 【補足】セッション系ルート（POST /session、/session/:id/prompt、SSE イベント購読など、エージェントとの
+  // 対話の中核）を登録する。戻り値の resolveSubagentSessionRuntime は、サブエージェントの仮想セッションが
+  // どのランタイムに属するかを解決する関数で、後段の ACP HTTP マウントで使われる。【推測】
   const { resolveSubagentSessionRuntime } = registerSessionRoutes(app, {
     sessionArtifactsPersistenceAvailable:
       deps.sessionArtifactsPersistenceAvailable !== false,
@@ -3849,6 +4462,9 @@ export function createServeApp(
     exportChannel,
     // Late-bound: the refresh timer is started before this app exists, so the
     // serve root installs the hook on locals and it is read per restore.
+    // 日本語
+    // 遅延バインド: 更新タイマーはこのアプリより前に開始されるので、serve のルート（run-qwen-serve.ts）が
+    // フックを locals に設定し、復元のたびにそれを読む。
     onSessionRestored: ({ workspaceCwd, sessionId }) => {
       (
         app.locals as {
@@ -3886,6 +4502,9 @@ export function createServeApp(
   });
   // The PR watch's in-process wake shares this instance with the routes: a
   // second tracker would not see these reservations and could restore over one.
+  // 日本語
+  // PR 監視によるプロセス内の起床（wake）処理はこのインスタンスをルートと共有する: 別のトラッカーを
+  // 作ると、ここでの予約（reservation）が見えず、予約済みのセッションに重ねて復元してしまう恐れがある。
   (
     app.locals as {
       requestedSessionIdAdmission?: RequestedSessionIdAdmission;
@@ -3893,6 +4512,9 @@ export function createServeApp(
   ).requestedSessionIdAdmission = requestedSessionIdAdmission;
   // Same reason: a live-conversation restore throws without this, so the wake
   // would report every session in such a workspace unavailable.
+  // 日本語
+  // 同じ理由: これが無いと会話（live-conversation）セッションの復元が例外を投げ、起床処理は
+  // そのワークスペースの全セッションを利用不可と報告してしまう。
   if (liveConversationWorkspaceForRoutes) {
     (
       app.locals as {
@@ -3940,6 +4562,9 @@ export function createServeApp(
     safeBody,
     sendBridgeError,
   });
+  // 【補足】チャネルワーカーの制御状態を取得する関数。新しい API（getChannelWorkerControl）が無ければ、
+  // 旧来のスナップショット API から互換の制御状態（selection: null、transition: 'idle'）を合成する。
+  // 制御手段（reload または set+stop）がある場合だけチャネル制御ルートを登録する。
   const channelWorkerControl =
     deps.getChannelWorkerControl ??
     (deps.getChannelWorkerSnapshot

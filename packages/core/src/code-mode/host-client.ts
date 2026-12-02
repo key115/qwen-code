@@ -94,7 +94,7 @@ function hostCommand(): { command: string; args: string[] } {
 }
 
 // 【補足】子プロセスに渡す環境変数を最小限（PATH と一時ディレクトリ関連、Windows のシステム変数）に絞る。
-// API キーなどの秘密情報を含む親の環境変数をサンドボックスへ漏らさないためのセキュリティ対策。
+// 【推測】API キーなどの秘密情報を含む親の環境変数をサンドボックスへ漏らさないためのセキュリティ対策。
 function childEnvironment(): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {};
   for (const name of [

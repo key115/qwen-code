@@ -4,6 +4,14 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: `qwen serve` のワークスペース・ファイルシステム境界（serve/fs/）で使う
+// 型付きエラー FsError と、その種類（FsErrorKind）→ HTTP ステータスの対応表、および任意の例外を
+// FsError に変換する wrapAsFsError() を定義する。
+// - 主な利用元: serve/fs/workspace-file-system.ts（各操作の catch で wrapAsFsError → 監査 fs.denied）、
+//   serve/routes/workspace-file-read.ts・workspace-file-write.ts（kind/status/hint を HTTP 応答に変換）、
+//   serve/bridge-file-system-adapter.ts。
+// - Java でいえば「エラーコード enum を持つ独自の RuntimeException」とその変換ユーティリティに相当する。
+
 /**
  * Discriminator for filesystem-boundary errors raised by the
  * `WorkspaceFileSystem` layer (#4175 PR 18).
@@ -13,6 +21,16 @@
  * envelope `{ kind, status, error, errorKind, hint }`. Keeping the
  * union closed and stable lets SDK consumers exhaustively switch
  * over the kinds without falling through to a generic 5xx path.
+ *
+ * 日本語
+ * `WorkspaceFileSystem` 層（#4175 PR 18）が送出するファイルシステム境界エラーの判別子。
+ *
+ * これらの値は PR 19/20 のルートハンドラーによって、計画中の PR 13 の封筒形式
+ * `{ kind, status, error, errorKind, hint }` の `errorKind` フィールドとしてそのまま通信路に
+ * 直列化される。ユニオンを閉じた安定したものに保つことで、SDK の利用者は汎用の 5xx 経路に
+ * 落ちることなく、すべての種類を網羅的に switch できる。
+ * 【補足】文字列リテラルのユニオン型は Java の enum に相当する。値はただの文字列なので JSON に
+ * そのまま載せられる。
  */
 export type FsErrorKind =
   | 'path_outside_workspace'
@@ -37,6 +55,16 @@ export type FsErrorKind =
    * "disk full" pages the security oncall when the real action is
    * `df -h`. The 503 status communicates "service-level transient
    * failure" to PR 19/20 route handlers and SDK consumers.
+   *
+   * 日本語
+   * 権限の判断では *ない* 環境起因の I/O 失敗 — ディスクフル（`ENOSPC`）、一般的な I/O エラー
+   * （`EIO`）、ファイルシステムが使用中（`EBUSY`/`ETXTBSY`）、パスが長すぎる（`ENAMETOOLONG`）、
+   * ファイルディスクリプタの枯渇（`EMFILE`/`ENFILE`）。
+   *
+   * `permission_denied` と分けているのは、監視パイプラインが `errorKind` をキーにアラートを出す
+   * ためである。「ACL による拒否」と「ディスクフル」を混同すると、本当に必要な対応は `df -h` なのに
+   * セキュリティ当番を呼び出してしまう。503 ステータスは PR 19/20 のルートハンドラーと SDK 利用者に
+   * 「サービスレベルの一時的な障害」であることを伝える。
    */
   | 'io_error'
   /**
@@ -48,6 +76,13 @@ export type FsErrorKind =
    * denied" pages security oncall for what should be a
    * developer ticket. The 500 status communicates "daemon
    * internal fault" to PR 19/20 route handlers.
+   *
+   * 日本語
+   * 境界まで到達した errno 以外のエラー（`TypeError`、プログラミングミスによる throw、ネイティブ
+   * モジュールの例外など）の受け皿。`permission_denied` と区別しているのは、監視パイプラインが
+   * セキュリティのアラートに `errorKind` を使うためである。「コードのバグ」と「ACL による拒否」を
+   * 混同すると、開発者向けチケットで済むものにセキュリティ当番を呼び出してしまう。500 ステータスは
+   * PR 19/20 のルートハンドラーに「デーモン内部の障害」であることを伝える。
    */
   | 'internal_error'
   | 'parse_error';
@@ -59,6 +94,14 @@ export type FsErrorKind =
  * intentionally narrow: anything outside this map indicates the
  * boundary is being asked to model a transport-level concern that
  * doesn't belong here (5xx, 401/403 from auth, etc.).
+ *
+ * 日本語
+ * 境界が対応付ける HTTP ステータスコード。ステータスはルートハンドラーが導出するのではなく
+ * エラー自体が持つので、直列化は「ヘルパー 1 行」で済む（PR 19/20 の計画を参照）。この集合は
+ * 意図的に狭くしてある。この対応表の外の値が必要になるのは、境界が本来ここに属さない
+ * トランスポート層の関心事（5xx、認証による 401/403 など）をモデル化させられている兆候である。
+ * 【注意: 実装との差異】「5xx はここに属さない」とあるが、現在の型には io_error 用の 503 と
+ * internal_error 用の 500 が含まれている（後から追加されたと思われる）。
  */
 export type FsErrorStatus = 400 | 403 | 404 | 409 | 413 | 422 | 500 | 503;
 
@@ -69,6 +112,14 @@ export type FsErrorStatus = 400 | 403 | 404 | 409 | 413 | 422 | 500 | 503;
  * for the rare case where a kind is reused under a different status
  * (e.g. `parse_error` may be 400 from a request body but 422 from a
  * service-level invariant breach).
+ *
+ * 日本語
+ * 既定の HTTP ステータス対応。ここに集約しておくことで、呼び出し側はステータスを導出し直さずに
+ * `new FsError('path_not_found', 'message')` と送出できる。ある種類を別のステータスで使い回す
+ * まれなケース（例: `parse_error` はリクエストボディ由来なら 400、サービスレベルの不変条件違反なら
+ * 422 になりうる）のために、コンストラクタは明示的なステータスの上書きも受け付ける。
+ * 【補足】`Record<FsErrorKind, FsErrorStatus>` にしているため、FsErrorKind に種類を追加して
+ * ここに追記し忘れるとコンパイルエラーになる（網羅性の保証）。
  */
 const DEFAULT_STATUS_BY_KIND: Record<FsErrorKind, FsErrorStatus> = {
   path_outside_workspace: 400,
@@ -97,6 +148,17 @@ const DEFAULT_STATUS_BY_KIND: Record<FsErrorKind, FsErrorStatus> = {
  * boundary errors into `fs.denied` audit events without also
  * eating unrelated runtime errors (`TypeError`, `ENOENT` from a
  * lower-level `fs.promises` call that escaped categorization, etc.).
+ *
+ * 日本語
+ * 型付きの境界エラー。PR 18 ではクラスだけを提供し、まだどのルートもこれを直列化しない。
+ * PR 19/20 で `kind`/`status`/`hint` を封筒形式に対応付ける `sendFsError(res, err)` ヘルパーを追加する。
+ *
+ * 素のオブジェクトではなくクラスにしている理由: `instanceof FsError` により、オーケストレーターは
+ * 1 つの catch 節で、送出された境界エラーを `fs.denied` 監査イベントに変換できる。しかも無関係な
+ * 実行時エラー（`TypeError`、分類をすり抜けた下位の `fs.promises` 呼び出しからの `ENOENT` など）を
+ * 一緒に握りつぶさずに済む。
+ * 【補足】super() の第 2 引数 `{ cause }` は ES2022 の Error cause（Java の
+ * `new Exception(msg, cause)` 相当）。元の例外を保持して原因を追跡できるようにしている。
  */
 export class FsError extends Error {
   readonly kind: FsErrorKind;
@@ -122,6 +184,9 @@ export class FsError extends Error {
 /**
  * Type guard for catch sites that need to distinguish boundary
  * errors from generic `Error` instances.
+ *
+ * 日本語
+ * 境界エラーを一般的な `Error` インスタンスと区別する必要がある catch 箇所のための型ガード。
  */
 export function isFsError(err: unknown): err is FsError {
   return err instanceof FsError;
@@ -137,6 +202,19 @@ export function isFsError(err: unknown): err is FsError {
  *
  * Already-typed `FsError`s pass through unchanged so callers can
  * safely chain this on every catch.
+ *
+ * 日本語
+ * 任意の送出値を `FsError` に変換する。オーケストレーターの catch ブロックで使われ、本体レベルの
+ * すべての失敗が型付きエラーとして表に出て、かつ `fs.denied` 監査イベントを発行するようにする。
+ * これが無いと、生の `fs.promises` の errno（`EACCES`、`ENOENT`、`ELOOP` など）が分類されないまま
+ * 伝播し、監査ログが拒否を把握できなくなり、PR 19/20 のルートは中身の分からない 5xx 応答に
+ * 劣化してしまう。
+ *
+ * すでに型付きの `FsError` はそのまま通すので、呼び出し側はすべての catch で安心してこれを使える。
+ * 【補足】errno（Node.js のエラーの `code` プロパティ）ごとの対応:
+ * ENOENT → path_not_found、EACCES/EPERM → permission_denied、ELOOP → symlink_escape、
+ * EISDIR/ENOTDIR → parse_error、ENOSPC/EIO/EBUSY/ETXTBSY/ENAMETOOLONG/EMFILE/ENFILE → io_error、
+ * それ以外 → fallbackKind（既定 internal_error）。
  */
 export function wrapAsFsError(
   err: unknown,

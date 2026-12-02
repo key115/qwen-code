@@ -5,15 +5,15 @@
  */
 
 /**
- *
- * 日本語
- * エージェントのチームシステムの型定義です。
- * 永続化するチーム設定（TeamFile、TeamMember）、分散タスクのモデル（SwarmTask）、実行時のコンテキスト（TeamContext）、チームメンバーの識別情報（TeammateIdentity）を定義します。
  * @fileoverview Type definitions for the agent team system.
  *
  * Defines the persisted team configuration (TeamFile, TeamMember),
  * the distributed task model (SwarmTask), runtime context (TeamContext),
  * and teammate identity (TeammateIdentity).
+ *
+ * 日本語
+ * エージェントのチームシステムの型定義です。
+ * 永続化するチーム設定（TeamFile、TeamMember）、分散タスクのモデル（SwarmTask）、実行時のコンテキスト（TeamContext）、チームメンバーの識別情報（TeammateIdentity）を定義します。
  */
 
 import type { DisplayMode } from '../backends/types.js';
@@ -266,4 +266,5 @@ export const TEAMMATE_COLORS = [
   '#B0E0E6', // powder blue（パウダーブルー、淡い青）
 ] as const;
 // 【補足】`as const` で配列を読み取り専用のタプル型（各要素がリテラル型）にする。実際の割り当ては
-// ./teamHelpers.ts で行い、「先頭から未使用の色を選び、全部使用中なら先頭に戻る」方式。
+// ./teamHelpers.ts の assignTeammateColor() で行い、「先頭から未使用の色を選び、全部使用中なら
+// メンバー数 % 色数 の位置の色を使う（循環）」方式。

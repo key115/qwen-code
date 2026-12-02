@@ -5,14 +5,14 @@
  */
 
 /**
- *
- * 日本語
- * tmux CLI のコマンドを型安全に呼ぶ非同期ラッパーです。
- * すべての関数は shell-utils の `execCommand('tmux', [...args])` を使います。execFile に引数を配列で渡し、シェルインジェクションを防ぎます。
  * @fileoverview Type-safe async wrappers for tmux CLI commands.
  *
  * All functions use `execCommand('tmux', [...args])` from shell-utils,
  * avoiding shell injection by passing arguments as arrays (execFile).
+ *
+ * 日本語
+ * tmux CLI のコマンドを型安全に呼ぶ非同期ラッパーです。
+ * すべての関数は shell-utils の `execCommand('tmux', [...args])` を使います。execFile に引数を配列で渡し、シェルインジェクションを防ぎます。
  */
 
 // 【補足】このファイルの役割: tmux（端末多重化ツール）の各サブコマンドを 1 関数ずつ包んだユーティリティ。
@@ -271,7 +271,7 @@ export async function tmuxNewSession(
   serverName?: string,
 ): Promise<void> {
   // 【補足】-d はデタッチ（画面に接続しない）で作成。cols/rows は仮想端末サイズ（-x/-y）で、
-  // デタッチ状態でもペイン分割の割合計算が意図どおりになるよう指定できる。
+  // 【推測】デタッチ状態でもペイン分割の割合計算が意図どおりになるよう指定できるようにしている。
   const args = ['new-session', '-d', '-s', name];
   if (opts?.windowName) args.push('-n', opts.windowName);
   if (opts?.cols) args.push('-x', String(opts.cols));

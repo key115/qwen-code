@@ -17,7 +17,7 @@ import {
 
 // 【補足】このファイルの役割: 1 ターン（ユーザーの 1 プロンプトに対するエージェントの一連の応答）で
 // モデルが要求したツール呼び出し数を数え、設定 `model.maxToolCallsPerTurn` を超えたら停止を指示する。
-// - 利用元: packages/core/src/core/client.ts（GeminiClient のストリーム処理で check() を呼ぶ）、
+// - 利用元: packages/core/src/core/client.ts（LlmClient のストリーム処理で check() を呼ぶ）、
 //   packages/core/src/agents/runtime/agent-core.ts（サブエージェントの実行ループ）。
 // - 上限値は Config.getMaxToolCallsPerTurn()（未設定/0 以下なら Infinity = 無制限）。
 // - 上限超過時はテレメトリに LoopDetectedEvent（LoopType.TURN_TOOL_CALL_CAP）を記録する。
@@ -93,7 +93,7 @@ export class TurnToolCallCap {
   }
 
   /** The stop, once `check` returned true. （`check` が true を返した後の停止情報。） */
-  // 【補足】client.ts では停止イベントの詳細（loopReason・件数・上限）として UI 側へ渡される。
+  // 【補足】client.ts では LoopDetected ストリームイベントの値（loopReason・件数・上限）としてストリーム消費側へ渡される。
   getStop(): LoopStopDetail | undefined {
     return this.stop;
   }

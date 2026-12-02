@@ -5,12 +5,6 @@
  */
 
 /**
- *
- * 日本語
- * 構造化された制御メッセージを扱う、ファイルベースのメールボックスです。
- * 各エージェントの受信箱は ~/.qwen/teams/{teamName}/inboxes/{agentName}.json にあります。
- * 同時実行は二段階で制御します。受信箱ごとのプロセス内 Mutex が同じプロセスの書き込みを直列化し、proper-lockfile のファイルロックが別のエージェントプロセスからの書き込みを調整します。ファイルロックは 10 回再試行し、5～100 ms の無作為化した指数バックオフを使います。プロセス内のミューテックスがファイルロックへの集中を防ぎます。これがなければ、Windows の遅いファイルシステム呼び出しでは、同時書き込みで再試行回数を使い切って ELOCKED になる場合があります。
- * フェーズ 1 は、終了、計画の承認、タスクの割り当てなどの構造化メッセージにだけ使います。プレーンテキストのメッセージは AgentInteractive.enqueueMessage() を通します。
  * @fileoverview File-based mailbox for structured control messages.
  *
  * Each agent has an inbox file at
@@ -28,6 +22,12 @@
  * Phase 1 uses this for structured messages only (shutdown,
  * plan approval, task assignment). Plain text messages go through
  * `AgentInteractive.enqueueMessage()`.
+ *
+ * 日本語
+ * 構造化された制御メッセージを扱う、ファイルベースのメールボックスです。
+ * 各エージェントの受信箱は ~/.qwen/teams/{teamName}/inboxes/{agentName}.json にあります。
+ * 同時実行は二段階で制御します。受信箱ごとのプロセス内 Mutex が同じプロセスの書き込みを直列化し、proper-lockfile のファイルロックが別のエージェントプロセスからの書き込みを調整します。ファイルロックは 10 回再試行し、5～100 ms の無作為化した指数バックオフを使います。プロセス内のミューテックスがファイルロックへの集中を防ぎます。これがなければ、Windows の遅いファイルシステム呼び出しでは、同時書き込みで再試行回数を使い切って ELOCKED になる場合があります。
+ * フェーズ 1 は、終了、計画の承認、タスクの割り当てなどの構造化メッセージにだけ使います。プレーンテキストのメッセージは AgentInteractive.enqueueMessage() を通します。
  */
 
 import * as fs from 'node:fs/promises';

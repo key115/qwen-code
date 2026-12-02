@@ -156,14 +156,26 @@ export interface ReadMeta {
  * path returns; with none of them the read is refused rather than silently
  * handing back a truncated "whole file". Which one is set does not affect
  * cost — that is bounded by `MAX_TEXT_SCAN_BYTES`.
+ *
+ * 日本語
+ * ファイルが `MAX_READ_BYTES` を超える場合、以下のいずれか 1 つ以上を指定しなければならない。
+ * どれを指定しても「部分的な内容で構わない」という呼び出し側の意思表示になり、ストリーム
+ * 経路はまさに部分内容しか返さない。どれも指定しなければ、切り詰めた内容を黙って
+ * 「ファイル全体」として返すのではなく読み取りを拒否する。どれを指定したかはコストに
+ * 影響しない — コストは `MAX_TEXT_SCAN_BYTES` で上限が決まる。
  */
 export interface ReadTextOptions {
-  /** Returned-byte cap in [1, MAX_READ_BYTES]; defaults to MAX_READ_BYTES. */
+  /** Returned-byte cap in [1, MAX_READ_BYTES]; defaults to MAX_READ_BYTES. （返すバイト数の上限。範囲は [1, MAX_READ_BYTES]、既定値は MAX_READ_BYTES） */
   maxBytes?: number;
   /**
    * Opaque resume token from a previous read's `meta.nextCursor`. Mutually
    * exclusive with `line` — both name a starting point. Reaches any offset in
    * O(1), where `line` must scan from byte 0.
+   *
+   * 日本語
+   * 前回の読み取りの `meta.nextCursor` で得た不透明な再開トークン。`line` とは排他 —
+   * どちらも開始位置を指定するものだから。`line` は 0 バイト目から走査が必要なのに対し、
+   * カーソルは任意のオフセットに O(1) で到達できる。
    */
   cursor?: string;
   /**
@@ -172,41 +184,52 @@ export interface ReadTextOptions {
    * index `readFileWithLineAndLimit` expects internally; SDK
    * consumers don't need to adjust. Undefined starts from the
    * beginning; non-positive or non-integral values are rejected.
+   *
+   * 日本語
+   * 部分読み取りの開始行（1 始まり）。`1` はファイルの先頭行から返す。境界層の内部で
+   * `readFileWithLineAndLimit` が期待する 0 始まりのスライス位置に変換するので、SDK 利用者が
+   * 調整する必要はない。未指定なら先頭から。0 以下や整数でない値は拒否される。
    */
   line?: number;
-  /** Maximum number of lines to return. */
+  /** Maximum number of lines to return. （返す最大行数） */
   limit?: number;
 }
 
+// 【補足】list() のオプション。includeIgnored が false（既定）なら ignore 対象は結果から除外される。
 export interface ListOptions {
-  /** When true, ignored entries are returned with `ignored: true` rather than dropped. */
+  /** When true, ignored entries are returned with `ignored: true` rather than dropped. （true の場合、ignore 対象のエントリを捨てずに `ignored: true` 付きで返す） */
   includeIgnored?: boolean;
-  /** Stop after this many returned entries have been collected. */
+  /** Stop after this many returned entries have been collected. （返すエントリがこの数に達したら打ち切る） */
   maxEntries?: number;
 }
 
+// 【補足】glob() のオプション。cwd は解決済みパス（ResolvedPath）でなければならず、
+// 未指定ならプライマリワークスペースが基点になる。
 export interface GlobOptions {
   cwd?: ResolvedPath;
   includeIgnored?: boolean;
   maxResults?: number;
 }
 
+// 【補足】テンプレートリテラル型。`'sha256:'` で始まる任意の文字列だけを許す型で、
+// 例えば `'sha256:abc...'` は OK、`'md5:...'` はコンパイルエラーになる（Java にはない仕組み）。
 export type ContentHash = `sha256:${string}`;
 
 export interface ReadBytesOptions {
-  /** Zero-based byte offset. */
+  /** Zero-based byte offset. （0 始まりのバイトオフセット） */
   offset?: number;
-  /** Maximum bytes to return; defaults to MAX_READ_BYTES. */
+  /** Maximum bytes to return; defaults to MAX_READ_BYTES. （返す最大バイト数。既定値は MAX_READ_BYTES） */
   maxBytes?: number;
 }
 
+// 【補足】readBytesWindow() の結果。sizeBytes はファイル全体のサイズ、returnedBytes は今回返した量。
 export interface ReadBytesOutcome {
   buffer: Buffer;
   sizeBytes: number;
   returnedBytes: number;
   offset: number;
   truncated: boolean;
-  /** Present only when the returned window covers the whole file. */
+  /** Present only when the returned window covers the whole file. （返した範囲がファイル全体を覆う場合にのみ設定される） */
   hash?: ContentHash;
 }
 
@@ -223,6 +246,19 @@ export interface ReadBytesOutcome {
  *                     atomic tmp+rename + mode-preservation path so a
  *                     `0o600` secret edit does NOT downgrade to umask-default
  *                     and a SIGKILL mid-write does NOT truncate the target.
+ *
+ * 日本語
+ * アトミック書き込みのモード。
+ *
+ *   - `'create'`    — 対象が既に存在すれば `file_already_exists` で失敗する。
+ *   - `'replace'`   — `expectedHash` が必須。ディスク上のハッシュが一致しなければ
+ *                     `hash_mismatch` で失敗する（楽観的並行性制御）。
+ *   - `'overwrite'` — ハッシュ確認なしの無条件な作成または上書き。クライアント側ハッシュを
+ *                     持たないプロトコルの呼び出し元が使う（例: ACP の `WriteTextFileRequest` は
+ *                     `{path, content, sessionId}` しか持たない）。それでも tmp+rename による
+ *                     アトミック書き込みとモード保持の経路を通るので、`0o600` の秘密ファイルを
+ *                     編集しても umask 既定のモードに格下げされず、書き込み途中に SIGKILL されても
+ *                     対象ファイルが途中で切り詰められることはない。
  */
 export type WriteMode = 'create' | 'replace' | 'overwrite';
 
@@ -237,6 +273,16 @@ export type WriteMode = 'create' | 'replace' | 'overwrite';
  * `parse_error` from `validateWriteTextAtomicOptions` — TypeScript
  * catches it at compile time and points at the right alternative
  * (`writeTextOverwrite`).
+ *
+ * 日本語
+ * `writeTextAtomic` が受け付ける `WriteMode` の部分集合。`'overwrite'` は意図的に除外している。
+ * 下層のヘルパー（`atomicWriteTextResolvedFile`）は `writeTextOverwrite` メソッドのために
+ * それをサポートしているが、`writeTextAtomic` の `existingMeta` 検出と `created` 導出の
+ * 分岐は 'create' | 'replace' の形を前提としている。ここで型を絞ることで、呼び出し側が
+ * `writeTextAtomic(p, c, {mode: 'overwrite'})` と書いて `validateWriteTextAtomicOptions` の
+ * 実行時 `parse_error` に当たるのを防ぐ — TypeScript がコンパイル時に検出し、正しい代替
+ * （`writeTextOverwrite`）を示してくれる。
+ * 【補足】`Exclude<T, U>` はユニオン型 T から U を取り除く組み込みのユーティリティ型。
  */
 export type AtomicWriteMode = Exclude<WriteMode, 'overwrite'>;
 
@@ -260,10 +306,26 @@ export type AtomicWriteMode = Exclude<WriteMode, 'overwrite'>;
  * editing a `0600` secret keeps it `0600`, an executable keeps `+x`.
  * Binary uploads (`writeBytesAtomic`) always create at `0o600`
  * regardless of this policy.
+ *
+ * 日本語
+ * テキスト書き込み（`writeTextAtomic` / `writeTextOverwrite` / `edit` / `editAtomic`、
+ * および同一ホストの組み込みツール書き込み経路）で「新規作成される」ファイルのモード方針。
+ *
+ *   - `'owner'`（既定）— デーモンの umask に関係なく所有者のみの `0o600`。従来からの
+ *     フェイルクローズ（fail-closed）な姿勢で、プロセスの umask がどれだけ緩くても、
+ *     エージェントが新規作成したファイルが誤って他ユーザー/グループから読めることはない。
+ *   - `'system'` — 標準的な POSIX の `0o666 & ~umask` 処理。エージェントが作るファイルも
+ *     マシン上の他プロセスと同様にデーモンの umask に従う（例: `umask 0002` なら `0664`）。
+ *     `UMask=` を設定するスーパーバイザー（systemd のドロップイン、コンテナ）配下で動かす
+ *     運用者は `QWEN_SERVE_NEW_FILE_MODE=system` でオプトインできる。
+ *
+ * 既存ファイルのモード保持はどちらの方針でも影響を受けない — `0600` の秘密ファイルを
+ * 編集しても `0600` のまま、実行可能ファイルは `+x` のまま。バイナリアップロード
+ * （`writeBytesAtomic`）はこの方針に関係なく常に `0o600` で作成される。
  */
 export type NewFileModePolicy = 'owner' | 'system';
 
-/** Owner-only mode bits applied to new files under the default policy. */
+/** Owner-only mode bits applied to new files under the default policy. （既定方針で新規ファイルに適用される、所有者のみのモードビット） */
 export const OWNER_ONLY_NEW_FILE_MODE = 0o600;
 
 /**
@@ -271,6 +333,12 @@ export const OWNER_ONLY_NEW_FILE_MODE = 0o600;
  * `umask` is read lazily only when the `system` policy consumes it; the
  * default `owner` policy never touches the process umask. Tests pass an
  * explicit value to stay deterministic without mutating process state.
+ *
+ * 日本語
+ * 指定された方針の下で、新規ファイルのモードビットを決定する。`umask` は `system` 方針が
+ * 必要とするときだけ遅延して読まれ、既定の `owner` 方針ではプロセスの umask に一切触れない。
+ * テストは明示的な値を渡すことで、プロセス状態を変更せずに決定的な結果を得る。
+ * 【補足】例: umask=0o022 なら 0o666 & ~0o022 = 0o644。
  */
 export function resolveNewFileModeBits(
   policy: NewFileModePolicy,
@@ -281,12 +349,16 @@ export function resolveNewFileModeBits(
     : OWNER_ONLY_NEW_FILE_MODE;
 }
 
+// 【補足】writeTextAtomic() のオプション。WriteTextFileOptions（core 側。bom/encoding など）を継承し、
+// 書き込みモードと楽観的ロック用の expectedHash、改行コード指定を追加する。
 export interface WriteTextAtomicOptions extends WriteTextFileOptions {
   mode: AtomicWriteMode;
   expectedHash?: ContentHash;
   lineEnding?: 'crlf' | 'lf';
 }
 
+// 【補足】書き込み結果。created は新規作成か既存置き換えか、hash/meta は書き込み後の状態で、
+// クライアントは次回の replace 書き込みでこの hash を expectedHash として使える。
 export interface WriteTextAtomicOutcome {
   created: boolean;
   sizeBytes: number;
@@ -300,12 +372,15 @@ export interface WriteOutcome {
   meta?: ReadMeta;
 }
 
+// 【補足】リクエスト単位のコンテキスト。AuditContext（route・クライアント ID など）を継承し、
+// 監査イベントに「誰が・どのルートから」操作したかを記録するために使う。
 export interface RequestContext extends AuditContext {
-  /** Mostly redundant with `originatorClientId`; kept for forward-compat with future ACP fields. */
+  /** Mostly redundant with `originatorClientId`; kept for forward-compat with future ACP fields. （`originatorClientId` とほぼ重複するが、将来の ACP フィールドとの前方互換のために残している） */
   ownerSessionId?: string;
 }
 
-/** Host-only write input after the bridge adapter validates tool provenance. */
+/** Host-only write input after the bridge adapter validates tool provenance. （ブリッジアダプターがツールの出所を検証した後の、同一ホスト専用の書き込み入力） */
+// 【補足】bridge-file-system-adapter.ts から writeSameHostToolText() に渡される。path は未解決の生パス。
 export interface SameHostToolTextWriteRequest {
   path: string;
   content: string;
@@ -320,9 +395,17 @@ export interface SameHostToolTextWriteRequest {
  * Public boundary type. Routes consume this via the
  * factory's `forRequest(ctx)` so audit context is automatically
  * threaded through every operation.
+ *
+ * 日本語
+ * 公開境界の型。ルートはファクトリの `forRequest(ctx)` 経由でこれを使うので、監査コンテキストは
+ * すべての操作に自動的に引き渡される。
+ * 【補足】使い方の基本は「resolve() で生パスを ResolvedPath に変換 → その ResolvedPath を
+ * stat/readText/writeTextAtomic などに渡す」。ResolvedPath はブランド型（paths.ts）で、
+ * resolve() を通さない文字列はコンパイル時に渡せない。末尾が `?` のメソッドは
+ * オプショナルで、SSH 版など一部の実装には存在しない。
  */
 export interface WorkspaceFileSystem {
-  /** Permanent regular-file deletion; absent on SSH/custom factories. */
+  /** Permanent regular-file deletion; absent on SSH/custom factories. （通常ファイルの完全削除。SSH/カスタムのファクトリには存在しない） */
   deleteFile?(input: string): Promise<ResolvedPath>;
   resolve(input: string, intent: Intent): Promise<ResolvedPath>;
   stat(p: ResolvedPath): Promise<FsStat>;
@@ -357,6 +440,18 @@ export interface WorkspaceFileSystem {
    *
    * Symlinks at the target are rejected (`symlink_escape`) consistent
    * with `writeTextAtomic` and HTTP `POST /file`.
+   *
+   * 日本語
+   * 無条件の作成または上書き（`expectedHash` によるゲートなし）。対象のモードを保持する
+   * tmp+rename のアトミック書き込みで、`0o600` の秘密ファイルは編集後も `0o600` のまま。
+   * 新規ファイルはファクトリの `NewFileModePolicy` に従って作成される — 既定は `0o600`、
+   * `'system'` なら umask 由来の `0o666 & ~umask`。ワイヤ形式にクライアント側ハッシュを
+   * 持たないプロトコルが使う — 例えば ACP の `WriteTextFileRequest` は
+   * `{path, content, sessionId}` だけなので、CAS（比較して交換）でゲートされた
+   * `writeTextAtomic` は合わない。
+   *
+   * 対象位置のシンボリックリンクは、`writeTextAtomic` や HTTP `POST /file` と同様に
+   * 拒否される（`symlink_escape`）。
    */
   writeTextOverwrite(
     p: ResolvedPath,
@@ -392,6 +487,16 @@ export interface WorkspaceFileSystem {
    * `MAX_WRITE_BYTES` text default. Trust and generation guards are enforced
    * at entry, inside the path lock, and at the final publish checkpoint.
    * New files are created at `0o600`.
+   *
+   * 日本語
+   * 単一目的の「上書きしない（no-clobber）」バイナリ作成。`data` を `p` にアトミックに
+   * （tmp + 公開）書き込む。既存ファイルの内容を変更・置換することはできない。対象が既に
+   * 存在すれば（末尾要素のシンボリックリンクも含む）`file_already_exists`（シンボリックリンクなら
+   * `symlink_escape`）を投げる。空き名の選択は呼び出し側の責任で、連番候補の方針はアップロード
+   * ルートが持つ。そこでは衝突は想定された制御フローなので `fs.denied` 監査イベントは出さない。
+   * `data` のサイズはここで `MAX_UPLOAD_BYTES`（バイナリ流入の方針。テキストの既定値
+   * `MAX_WRITE_BYTES` ではない）に対して検査される。信頼とジェネレーションのガードは、入口、
+   * パスロック内、最終公開のチェックポイントの 3 か所で強制される。新規ファイルは `0o600` で作られる。
    */
   writeBytesAtomic(
     p: ResolvedPath,
@@ -406,49 +511,73 @@ export interface WorkspaceFileSystem {
    * followed. An existing directory is left untouched; an existing
    * non-directory or symlink at `p` is rejected. Directories are created
    * at `0o755` (modulo the process umask).
+   *
+   * 日本語
+   * `p`（ワークスペース内に解決済み）にディレクトリを作成する。`recursive: true` なら不足する
+   * 中間要素も作成する。作成した各要素は `mkdir` 直後に `lstat` で再検査し、次の `mkdir` の前に
+   * 各親も再検査するので、作成途中に差し替えられたシンボリックリンクは辿らずに拒否する
+   * （`symlink_escape`）。既存のディレクトリはそのまま残し、`p` に既存の非ディレクトリや
+   * シンボリックリンクがあれば拒否する。ディレクトリは `0o755`（プロセスの umask 適用後）で作られる。
    */
   mkdir(p: ResolvedPath, opts?: { recursive?: boolean }): Promise<void>;
-  /** Create one new directory under an existing parent; local factories only. */
+  /** Create one new directory under an existing parent; local factories only. （既存の親の下に新しいディレクトリを 1 つ作成する。ローカルのファクトリのみ） */
   createDirectory?(input: string): Promise<ResolvedPath>;
-  /** Permanently remove a local directory and its contents. */
+  /** Permanently remove a local directory and its contents. （ローカルのディレクトリとその中身を完全に削除する） */
   deleteDirectory?(input: string): Promise<ResolvedPath>;
 }
 
 /**
  * Per-process factory. Build once at `createServeApp` boot, call
  * `forRequest` per HTTP route invocation.
+ *
+ * 日本語
+ * プロセス単位のファクトリ。`createServeApp` の起動時に 1 度だけ構築し、HTTP ルートの
+ * 呼び出しごとに `forRequest` を呼ぶ。
  */
 export interface WorkspaceFileSystemFactory {
+  // 【補足】`import('...').SshWorkspace` はインライン型 import。ファイル先頭に import 文を
+  // 書かずに型だけ参照する構文。SSH 版ファクトリ（ssh-workspace-file-system.ts）のみが設定する。
   readonly sshWorkspace?: import('@qwen-code/qwen-code-core/services/ssh-workspace.js').SshWorkspace;
   forRequest(ctx: RequestContext): WorkspaceFileSystem;
+  // 【補足】書き込み可能か（ジェネレーションが開いていて、かつ信頼済みフォルダか）を事前確認する。
   assertCanWrite(): void;
-  /** Optional so existing custom factories remain workspace-only by default. */
+  /** Optional so existing custom factories remain workspace-only by default. （既存のカスタムファクトリが既定でワークスペース限定のままでいられるようオプショナルにしている） */
+  // 【補足】エージェントの組み込みツール（write_file など）が、同一ホスト上でワークスペース外の
+  // 絶対パスにも書けるようにする経路。bridge-file-system-adapter.ts から呼ばれる。
   writeSameHostToolText?(
     ctx: RequestContext,
     request: SameHostToolTextWriteRequest,
   ): Promise<void>;
 }
 
+// 【補足】ファクトリ生成時の依存関係（DI 用のパラメータオブジェクト）。
+// 本番では packages/cli/src/serve/server/fs-factory.ts が組み立てる。
 export interface CreateWorkspaceFileSystemFactoryDeps {
-  /** Canonical workspace roots; index 0 is the primary cwd. */
+  /** Canonical workspace roots; index 0 is the primary cwd. （正規化済みのワークスペースルート。インデックス 0 がプライマリの cwd） */
   boundWorkspaces: readonly string[];
-  /** Snapshot of `Config.isTrustedFolder()` at boot. */
+  /** Snapshot of `Config.isTrustedFolder()` at boot. （起動時点の `Config.isTrustedFolder()` のスナップショット） */
   trusted: boolean;
-  /** Bridge-bound publisher into `EventBus.publish`. */
+  /** Bridge-bound publisher into `EventBus.publish`. （ブリッジに束縛された `EventBus.publish` への発行関数） */
   emit: (event: BridgeEvent) => void;
   /**
    * Override the default ignore loader. Tests pass a fixed `Ignore`
    * to avoid filesystem coupling; production lets the factory build
    * one per workspace via `loadIgnoreRules`.
+   *
+   * 日本語
+   * 既定の ignore ローダーを上書きする。テストはファイルシステムへの依存を避けるため固定の
+   * `Ignore` を渡し、本番ではファクトリが `loadIgnoreRules` でワークスペースごとに構築する。
    */
   ignore?: Ignore;
-  /** Override audit raw-path mode. Defaults to env `QWEN_AUDIT_RAW_PATHS=1`. */
+  /** Override audit raw-path mode. Defaults to env `QWEN_AUDIT_RAW_PATHS=1`. （監査の生パス記録モードを上書きする。既定は環境変数 `QWEN_AUDIT_RAW_PATHS=1`） */
   includeRawPaths?: boolean;
-  /** Custom AI ignore files from context.fileFiltering.customIgnoreFiles. */
+  /** Custom AI ignore files from context.fileFiltering.customIgnoreFiles. （context.fileFiltering.customIgnoreFiles で指定された独自の AI 用 ignore ファイル） */
   customIgnoreFiles?: string[];
-  /** Optional shared write-lock registry for multiple daemon entrypoints. */
+  /** Optional shared write-lock registry for multiple daemon entrypoints. （複数のデーモン入口で共有する書き込みロックのレジストリ。任意） */
   pathLocks?: PathMutexRegistry;
-  /** Runtime-generation guard checked at mutation commit points. */
+  /** Runtime-generation guard checked at mutation commit points. （変更操作のコミット地点で確認されるランタイム・ジェネレーションのガード） */
+  // 【補足】ワークスペースのランタイムが閉じられた（ドレイン・削除された）後に古いリクエストが
+  // 書き込むのを防ぐ。`Pick<T, 'assertOpen'>` は T から assertOpen だけを取り出した型。
   generationGuard?: Pick<WorkspaceGenerationGuard, 'assertOpen'>;
   /**
    * Mode policy for NEW files created by text writes. Defaults to
@@ -456,6 +585,11 @@ export interface CreateWorkspaceFileSystemFactoryDeps {
    * daemon process's umask (`0o666 & ~umask`). Production wiring
    * derives this from `QWEN_SERVE_NEW_FILE_MODE`; see
    * `NewFileModePolicy`.
+   *
+   * 日本語
+   * テキスト書き込みで新規作成するファイルのモード方針。既定は `'owner'`（`0o600`、umask 非依存）。
+   * `'system'` はデーモンプロセスの umask（`0o666 & ~umask`）に従う。本番の配線では
+   * `QWEN_SERVE_NEW_FILE_MODE` から導出する。`NewFileModePolicy` を参照。
    */
   newFileMode?: NewFileModePolicy;
 }
@@ -464,6 +598,17 @@ export interface CreateWorkspaceFileSystemFactoryDeps {
  * Build a `WorkspaceFileSystemFactory`. The factory itself is
  * stateless across requests; per-request state (the audit context)
  * lives on the bound `WorkspaceFileSystem` returned from `forRequest`.
+ *
+ * 日本語
+ * `WorkspaceFileSystemFactory` を構築する。ファクトリ自体はリクエスト間で状態を持たず、
+ * リクエスト単位の状態（監査コンテキスト）は `forRequest` が返す束縛済みの
+ * `WorkspaceFileSystem` 側に置かれる。
+ * 【補足】処理の流れ:
+ *   1. ワークスペースルートを正規化し、空・入れ子を拒否する
+ *   2. ルートごとに ignore ルール（.gitignore / .qwenignore）を読み込み freeze する
+ *   3. 監査パブリッシャー・低レベル FS サービス・パスロックを 1 つずつ作り、全リクエストで共有する
+ *   4. forRequest() はリクエストごとに WorkspaceFileSystemImpl を新規生成して返す
+ * 呼び出し元: packages/cli/src/serve/server/fs-factory.ts。
  */
 export function createWorkspaceFileSystemFactory(
   deps: CreateWorkspaceFileSystemFactoryDeps,
@@ -493,6 +638,13 @@ export function createWorkspaceFileSystemFactory(
     // same instances, so a future "ignore this pattern for this
     // session" feature calling `.add()` would silently corrupt
     // concurrent requests for that root.
+    //
+    // 日本語
+    // ルートごとの `Ignore` インスタンスを freeze し、ファクトリ構築後に変更できないようにする。
+    // `Ignore` クラスは状態をその場で変更する公開メソッド `add(patterns): this` を持つ。
+    // `forRequest()` が返す `WorkspaceFileSystemImpl` はすべて同じインスタンスを共有するため、
+    // 将来「このセッションだけこのパターンを無視する」ような機能が `.add()` を呼ぶと、
+    // そのルートへの並行リクエストを黙って壊してしまう。
     Object.freeze(ignore);
     return { path: workspace, ignore };
   });
@@ -524,6 +676,13 @@ export function createWorkspaceFileSystemFactory(
       assertTrustedForIntent(deps.trusted, 'write');
     },
     forRequest,
+    // 【補足】同一ホストのツール書き込み。手順:
+    //   1. ジェネレーションが開いているか確認（閉じていれば denied を監査して投げる）
+    //   2. まずワークスペース内として解決を試みる
+    //   3. 失敗理由が「ワークスペース外（path_outside_workspace）」のときだけ、
+    //      ワークスペース外への書き込み経路（writeSameHostToolTextOutsideWorkspace）に切り替える。
+    //      それ以外の失敗（シンボリックリンク脱出など）はそのまま拒否する
+    //   4. ワークスペース内なら通常の writeTextOverwrite() で書き込む
     async writeSameHostToolText(ctx, request) {
       try {
         deps.generationGuard?.assertOpen();
@@ -569,6 +728,8 @@ export function createWorkspaceFileSystemFactory(
       try {
         await forRequest(ctx).writeTextOverwrite(resolved, request.content);
       } catch (err) {
+        // 【補足】writeTextOverwrite 内部の失敗は内部で既に監査済み。ただしジェネレーション
+        // 終了エラーはツール書き込みの拒否として明示的に記録しておく。
         if (isWorkspaceGenerationClosedError(err)) {
           recordSameHostToolWriteDenied(audit, ctx, request.path, err);
         }
@@ -585,10 +746,14 @@ interface SameHostToolTextWriteDeps {
   ctx: RequestContext;
   pathLocks: PathMutexRegistry;
   generationGuard?: Pick<WorkspaceGenerationGuard, 'assertOpen'>;
-  /** New-file mode policy for the external host-writer route. */
+  /** New-file mode policy for the external host-writer route. （ワークスペース外ホスト書き込み経路での新規ファイルのモード方針） */
   newFileMode: NewFileModePolicy;
 }
 
+// 【補足】ワークスペース外の絶対パスへの、組み込みツールによる上書き書き込み。
+// 信頼チェック・サイズ上限・パスロック・アトミック書き込み・監査は通常経路と同じだが、
+// ワークスペース境界チェックの代わりに resolveSameHostToolWriteTarget の検査を使う。
+// ignore ルールやワークスペースの正規化は適用されない。
 async function writeSameHostToolTextOutsideWorkspace(
   deps: SameHostToolTextWriteDeps,
 ): Promise<void> {
@@ -600,6 +765,7 @@ async function writeSameHostToolTextOutsideWorkspace(
   await deps.pathLocks.runExclusive(target, async () => {
     deps.generationGuard?.assertOpen();
     const meta = mergeWriteMeta(undefined, deps.request.meta ?? {});
+    // 【補足】BOM 付きで書く指定なのに内容の先頭が既に U+FEFF なら、二重 BOM にならないよう取り除く。
     const content =
       meta.bom && deps.request.content.charCodeAt(0) === 0xfeff
         ? deps.request.content.slice(1)
@@ -621,6 +787,11 @@ async function writeSameHostToolTextOutsideWorkspace(
   });
 }
 
+// 【補足】ワークスペース外書き込みの対象パスを検証・正規化する。
+//   - 絶対パスで、怪しいパターン（paths.ts の hasSuspiciousPathPattern）を含まないこと
+//   - 対象が存在しない（ENOENT）なら、親を realpath で正規化し、親がディレクトリであることを確認
+//   - 存在するなら、シンボリックリンクでなく通常ファイルであり、realpath 後も同一ファイル
+//     （dev/ino 一致）であることを確認して正規パスを返す
 async function resolveSameHostToolWriteTarget(input: string): Promise<string> {
   if (!path.isAbsolute(input)) {
     throw new FsError(
@@ -675,6 +846,8 @@ async function resolveSameHostToolWriteTarget(input: string): Promise<string> {
   return canonical;
 }
 
+// 【補足】generationGuard.assertOpen() が投げる「ワークスペースのジェネレーションが閉じた」エラーの判定。
+// このエラーは FsError に包まず、元の型のまま呼び出し元に伝える必要がある。
 function isWorkspaceGenerationClosedError(error: unknown): boolean {
   return (
     error instanceof Error &&
@@ -683,6 +856,8 @@ function isWorkspaceGenerationClosedError(error: unknown): boolean {
   );
 }
 
+// 【補足】ツール書き込みの拒否を fs.denied として監査し、投げるべきエラーを返す
+// （ジェネレーション終了エラーはそのまま、それ以外は FsError に変換したもの）。
 function recordSameHostToolWriteDenied(
   audit: AuditPublisher,
   ctx: RequestContext,
@@ -702,11 +877,13 @@ function recordSameHostToolWriteDenied(
     : fsError;
 }
 
+// 【補足】ワークスペースルート 1 つ分（正規化済みパスと、そのルート用の ignore ルール）。
 interface WorkspaceRoot {
   path: string;
   ignore: Ignore;
 }
 
+// 【補足】WorkspaceFileSystemImpl のコンストラクタ引数。ctx 以外はファクトリ内で全リクエスト共有。
 interface ImplDeps {
   primaryWorkspace: string;
   workspaces: readonly WorkspaceRoot[];
@@ -716,10 +893,12 @@ interface ImplDeps {
   lowFs: StandardFileSystemService;
   pathLocks: PathMutexRegistry;
   generationGuard?: Pick<WorkspaceGenerationGuard, 'assertOpen'>;
-  /** Mode policy for NEW files created by text writes. */
+  /** Mode policy for NEW files created by text writes. （テキスト書き込みで新規作成するファイルのモード方針） */
   newFileMode: NewFileModePolicy;
 }
 
+// 【補足】ワークスペースルート同士が入れ子（片方がもう片方の配下）になっていないことを確認する。
+// 入れ子を許すと、どのルートの ignore ルールを適用するかが曖昧になるため起動時に拒否する。
 function assertNoNestedWorkspaces(workspaces: readonly string[]): void {
   for (let i = 0; i < workspaces.length; i++) {
     const a = workspaces[i];
@@ -738,9 +917,16 @@ function assertNoNestedWorkspaces(workspaces: readonly string[]): void {
   }
 }
 
+// 【補足】WorkspaceFileSystem のローカル実装。forRequest() ごとに生成される軽量オブジェクト。
+// 各公開メソッドは概ね次の共通パターンを持つ:
+//   generationGuard.assertOpen() → assertTrustedForIntent()（信頼チェック）→ 実処理
+//   → 再度 assertOpen() → audit.recordAccess()、失敗時は recordAndWrap() で denied を監査して FsError を投げる。
+// 【補足】`constructor(private readonly deps: ImplDeps)` は TypeScript のパラメータプロパティ構文で、
+// 引数宣言と同時に `this.deps` フィールドを定義・代入する（Java ならフィールド宣言＋代入に相当）。
 class WorkspaceFileSystemImpl implements WorkspaceFileSystem {
   constructor(private readonly deps: ImplDeps) {}
 
+  // 【補足】パスを含むワークスペースルートを探す。入れ子は禁止されているが、念のため最長一致を採る。
   private workspaceForPath(p: string): WorkspaceRoot | undefined {
     let match: WorkspaceRoot | undefined;
     for (const workspace of this.deps.workspaces) {
@@ -754,6 +940,8 @@ class WorkspaceFileSystemImpl implements WorkspaceFileSystem {
     return match;
   }
 
+  // 【補足】パスが ignore ルールに該当するかの判定。該当しても読み取り自体は拒否せず、
+  // メタデータ（matchedIgnore）や一覧の ignored フラグとして呼び出し側に知らせるのに使う。
   private ignoreVerdict(
     p: ResolvedPath,
     kind: 'file' | 'directory' = 'file',
@@ -763,6 +951,8 @@ class WorkspaceFileSystemImpl implements WorkspaceFileSystem {
     return shouldIgnore(p, workspace.path, workspace.ignore, kind);
   }
 
+  // 【補足】生の入力パスを、ワークスペース内に収まる正規化済み ResolvedPath に変換する。
+  // intent（read/write/stat など）によって、存在しないパスを許すかなどの検査が変わる（paths.ts）。
   async resolve(input: string, intent: Intent): Promise<ResolvedPath> {
     try {
       this.deps.generationGuard?.assertOpen();
@@ -783,6 +973,7 @@ class WorkspaceFileSystemImpl implements WorkspaceFileSystem {
     try {
       this.deps.generationGuard?.assertOpen();
       assertTrustedForIntent(this.deps.trusted, 'stat');
+      // 【補足】stat ではなく lstat を使い、シンボリックリンク自体の情報を返す（リンク先を辿らない）。
       const st = await fsp.lstat(p as string);
       this.deps.generationGuard?.assertOpen();
       const out: FsStat = {
@@ -802,6 +993,9 @@ class WorkspaceFileSystemImpl implements WorkspaceFileSystem {
     }
   }
 
+  // 【補足】テキスト読み取り。手順: 引数検証 → readTextFromResolvedFile（エンコーディング判定・
+  // 行/カーソル/バイト上限での部分読み取り）→ ignore 判定をメタに付与 → 監査。
+  // HTTP の GET /file 系や ACP の readTextFile から使われる。
   async readText(
     p: ResolvedPath,
     opts: ReadTextOptions = {},
@@ -818,6 +1012,12 @@ class WorkspaceFileSystemImpl implements WorkspaceFileSystem {
       // truncation behavior. `NaN` and `0` happen to work via the
       // falsy fallback but that's accidental — prefer an explicit
       // error.
+      //
+      // 日本語
+      // docstring が禁じている `opts.line` の値（正の整数が必須）を拒否する。このガードがないと
+      // `Infinity`（`Infinity > 1` は true、`Infinity - 1` も `Infinity`）や小数（`2.5 - 1 = 1.5`）が
+      // `readFileWithLineAndLimit` まで流れ、奇妙な切り詰め動作へ黙って劣化する。`NaN` と `0` は
+      // falsy のフォールバックでたまたま動くが偶然にすぎない — 明示的なエラーの方が望ましい。
       if (
         opts.line !== undefined &&
         (!Number.isSafeInteger(opts.line) || opts.line < 1)
@@ -838,6 +1038,7 @@ class WorkspaceFileSystemImpl implements WorkspaceFileSystem {
       }
       // Both name a starting point; honouring one and ignoring the other
       // would silently return the wrong window.
+      // 日本語: どちらも開始位置を指定するので、片方を採用して他方を無視すると、誤った範囲を黙って返してしまう。
       if (opts.cursor !== undefined && opts.line !== undefined) {
         throw new FsError(
           'parse_error',
@@ -874,6 +1075,7 @@ class WorkspaceFileSystemImpl implements WorkspaceFileSystem {
     }
   }
 
+  // 【補足】readBytesWindow() の簡易版。バッファだけを返す。
   async readBytes(
     p: ResolvedPath,
     opts: ReadBytesOptions = {},
@@ -882,6 +1084,11 @@ class WorkspaceFileSystemImpl implements WorkspaceFileSystem {
     return out.buffer;
   }
 
+  // 【補足】バイナリの範囲読み取り。TOCTOU 対策として
+  //   1. lstat（open 前）で通常ファイルか確認
+  //   2. open した fd に対して fstat し、1 と同一ファイル（assertSameFile）か確認
+  //   3. 読み取り後にもう一度 fstat し、内容が変わっていない（ino+size+mtime 一致）か確認
+  // の 3 段階で検査する。範囲がファイル全体を覆うときだけ sha256 ハッシュを付ける。
   async readBytesWindow(
     p: ResolvedPath,
     opts: ReadBytesOptions = {},
@@ -935,6 +1142,14 @@ class WorkspaceFileSystemImpl implements WorkspaceFileSystem {
         // emitting the response — clients use the full-window hash
         // as an optimistic-concurrency token, so a stale snapshot
         // must surface as a retryable `hash_mismatch`.
+        //
+        // 日本語
+        // 返すバイト列を、ディスク上の安定したスナップショットに結び付ける。事前 stat と読み取りの
+        // 間にその場での書き換え（サイズは同じで内容が変化）や追記/切り詰めがあると、ファイルと
+        // 一致しないバッファを持つことになる。`readStableRegularFileBuffer` にならい、応答を返す前に
+        // 同じ fd 上で ino+size+mtime が変わっていないことを要求する — クライアントは全範囲の
+        // ハッシュを楽観的並行性制御のトークンとして使うので、古いスナップショットは再試行可能な
+        // `hash_mismatch` として表面化させなければならない。
         const afterRead = await fh.stat();
         assertSameFile(st, afterRead, p as string, 'read');
         if (afterRead.size !== st.size || afterRead.mtimeMs !== st.mtimeMs) {
@@ -945,6 +1160,7 @@ class WorkspaceFileSystemImpl implements WorkspaceFileSystem {
       } finally {
         await fh.close();
       }
+      // 【補足】fd を閉じた後、パス名が今も同じ inode を指しているか（rename で差し替えられていないか）を確認する。
       await assertInodeStableAfterRead(p as string, st.ino);
       this.deps.generationGuard?.assertOpen();
       const fullWindow = offset === 0 && buf.length === st.size;
@@ -954,6 +1170,7 @@ class WorkspaceFileSystemImpl implements WorkspaceFileSystem {
         returnedBytes: buf.length,
         offset,
         truncated: !fullWindow,
+        // 【補足】条件付きスプレッド。fullWindow のときだけ hash プロパティを追加する（undefined を入れないための書き方）。
         ...(fullWindow ? { hash: hashBuffer(buf) } : {}),
       };
       this.deps.audit.recordAccess(this.deps.ctx, {
@@ -969,6 +1186,8 @@ class WorkspaceFileSystemImpl implements WorkspaceFileSystem {
     }
   }
 
+  // 【補足】ディレクトリ一覧。opendir で非同期イテレートし（`for await`）、各エントリに
+  // ignore 判定を付ける。シンボリックリンクは辿らず kind: 'symlink' として返す。
   async list(p: ResolvedPath, opts: ListOptions = {}): Promise<FsEntry[]> {
     const start = performance.now();
     try {
@@ -977,6 +1196,8 @@ class WorkspaceFileSystemImpl implements WorkspaceFileSystem {
       // Reject malformed caps the same way readText() guards `limit`/`line`:
       // an unvalidated Infinity/NaN/float/0/negative makes the
       // `entries.length >= opts.maxEntries` break check silently wrong.
+      // 日本語: readText() が `limit`/`line` を守るのと同じ方法で不正な上限値を拒否する。
+      // 検証しない Infinity/NaN/小数/0/負数は、`entries.length >= opts.maxEntries` による打ち切り判定を黙って狂わせる。
       if (
         opts.maxEntries !== undefined &&
         (!Number.isSafeInteger(opts.maxEntries) || opts.maxEntries < 1)
@@ -996,6 +1217,12 @@ class WorkspaceFileSystemImpl implements WorkspaceFileSystem {
         // callers that want the target's containment can call
         // `resolve()` separately. Treating each child as
         // implicitly-resolved here would be a brand-cast bypass.
+        //
+        // 日本語
+        // `path.join(p, d.name)` は既に正規化済みのワークスペースパスを 1 段延ばしただけのもの。
+        // シンボリックリンクのエントリは自動で辿らず `kind: 'symlink'` として印を付ける —
+        // リンク先がワークスペース内に収まるかを知りたい呼び出し側は別途 `resolve()` を呼べる。
+        // ここで各子要素を暗黙に「解決済み」と扱うと、ブランド型キャストによる検査回避になってしまう。
         const childAbs = path.join(p as string, d.name);
         const kind = kindFromStatLike(d);
         const verdict = this.ignoreVerdict(
@@ -1026,6 +1253,12 @@ class WorkspaceFileSystemImpl implements WorkspaceFileSystem {
     }
   }
 
+  // 【補足】ワークスペース相対の glob 検索。手順:
+  //   1. パターンの事前検証（`..` や絶対パスを拒否）
+  //   2. 検索ルートの決定（cwd 未指定なら全ワークスペース、指定時は realpath で境界確認）
+  //   3. ルートごとに glob ライブラリで列挙（node_modules/.git は走査時に枝刈り）
+  //   4. 各ヒットを realpath してワークスペース内か確認し、重複と ignore 対象を除外
+  //   5. 除外件数を理由別（シンボリックリンク脱出・権限・一時的 I/O）に denied として監査
   async glob(pattern: string, opts: GlobOptions = {}): Promise<ResolvedPath[]> {
     const start = performance.now();
     try {
@@ -1043,6 +1276,17 @@ class WorkspaceFileSystemImpl implements WorkspaceFileSystem {
       //      platform. `path.isAbsolute` covers POSIX `/`; the
       //      drive-letter / UNC checks cover Win32 even when the
       //      daemon runs on POSIX (clients may send Win32 paths).
+      //
+      // 日本語
+      // `glob` に委ねる前に、パターンを事前に拒否する — 下のヒットごとのフィルタは走査後に
+      // 脱出を捕まえるが、明らかにワークスペース外のパターンを `globAsync` に到達させると、
+      // 結果を捨てる前にワークスペース *外* で I/O を浪費してしまう。拒否するのは 3 種類:
+      //   1. `..` セグメント — `cwd` から字句的に抜け出せてしまう。
+      //   2. POSIX の絶対パス（`/etc/**`）— cwd の外を起点にした `glob` になる。
+      //   3. Windows 形式の絶対パス / デバイス接頭辞（`C:\…`, `\\?\…`, `\\server\share`）—
+      //      もう一方のプラットフォームでの同じ危険。`path.isAbsolute` は POSIX の `/` を
+      //      カバーし、ドライブレター / UNC の検査は、デーモンが POSIX 上で動いていても
+      //      Win32 をカバーする（クライアントが Win32 パスを送ってくる可能性があるため）。
       if (pattern.split(/[\\/]/).some((seg) => seg === '..')) {
         throw new FsError(
           'parse_error',
@@ -1077,6 +1321,11 @@ class WorkspaceFileSystemImpl implements WorkspaceFileSystem {
           // calling code can produce a path that's never been verified.
           // Realpath before walking so `<ws>/link -> /etc` is rejected
           // before `globAsync` can enumerate outside the workspace.
+          //
+          // 日本語
+          // `opts.cwd` の型は `ResolvedPath` だが、呼び出し側でのブランド型キャストにより、
+          // 一度も検証されていないパスが来る可能性がある。走査前に realpath することで、
+          // `<ws>/link -> /etc` のようなものを `globAsync` がワークスペース外を列挙する前に拒否する。
           try {
             cwdReal = await fsp.realpath(path.resolve(cwd));
           } catch (err) {
@@ -1111,6 +1360,15 @@ class WorkspaceFileSystemImpl implements WorkspaceFileSystem {
       // walk-time optimization that aligns with the
       // `loadIgnoreRules` defaults (which already include `.git`
       // as a default ignore dir).
+      //
+      // 日本語
+      // glob ライブラリに `ignore` オプションを渡し、よくある巨大ディレクトリを走査時点で
+      // 枝刈りさせる。これがないと、典型的なワークスペースでの `glob('**/*')` は
+      // `node_modules/` や `.git/` 配下の全ファイル（しばしば数十万パス）を歩いた後で、
+      // ヒットごとの `realpath` + `lstat` フィルタがそれらを捨てることになる。`shouldIgnore` による
+      // 後段フィルタが依然として正式な判定であり、これは純粋に走査時の最適化 — `loadIgnoreRules` の
+      // 既定値（既定の ignore ディレクトリとして `.git` を含む）とも整合している。
+      // 【補足】下の各カウンタは、除外理由ごとの件数を最後にまとめて監査するためのもの。
       const out: ResolvedPath[] = [];
       const seenCanonicals = new Set<string>();
       const max = opts.maxResults ?? Number.POSITIVE_INFINITY;
@@ -1141,6 +1399,7 @@ class WorkspaceFileSystemImpl implements WorkspaceFileSystem {
             ignore: ['**/node_modules/**', '**/.git/**'],
           });
         } catch (err) {
+          // 【補足】あるルートでの失敗は記録して次のルートへ進む。全ルートが失敗した場合だけ後で投げる。
           globErrors.push(err);
           this.deps.audit.recordDenied(this.deps.ctx, {
             intent: 'glob',
@@ -1162,6 +1421,12 @@ class WorkspaceFileSystemImpl implements WorkspaceFileSystem {
           // sits there), but the realpath isn't — so we resolve
           // each hit's symlink chain and compare the canonical to
           // the canonical workspace root.
+          //
+          // 日本語
+          // ヒットごとの境界チェックは、リンク先がワークスペース外に抜けるシンボリックリンクに
+          // glob が一致した場合への防御。字句上のパスはワークスペース内（リンク自体はそこにある）
+          // だが realpath はそうではない — そこで各ヒットのリンクの連鎖を解決し、正規パスを
+          // 正規化済みのワークスペースルートと比較する。
           let canonical: string;
           try {
             canonical = await fsp.realpath(absolute);
@@ -1195,6 +1460,16 @@ class WorkspaceFileSystemImpl implements WorkspaceFileSystem {
           // cheap; on `lstat` failure (raced unlink) we conservatively
           // treat the hit as a file so the file-pattern check still
           // runs.
+          //
+          // 日本語
+          // エントリの種別を確認して、ディレクトリ用の ignore ルール（`dist/`, `.git/`,
+          // `node_modules/`）が実際に一致するようにする — `shouldIgnore` はディレクトリ用
+          // フィルタとして `<rel>/` を照会し、下層の `ignore` ライブラリは末尾スラッシュの
+          // パターンにそれを必要とする。すべてのヒットを `file` として照会する（以前の挙動）と、
+          // `includeIgnored` が false でも `glob('**/*')` から ignore 対象のディレクトリが黙って
+          // 漏れる。ヒットは既に realpath 済みなので、ここでの追加の `lstat` は安価。`lstat` が
+          // 失敗した場合（競合による unlink）は、ファイル用パターンの検査が走るよう保守的に
+          // ファイルとして扱う。
           let dirent: { isDirectory(): boolean } | null = null;
           try {
             dirent = await fsp.lstat(canonical);
@@ -1208,6 +1483,7 @@ class WorkspaceFileSystemImpl implements WorkspaceFileSystem {
           out.push(canonical as ResolvedPath);
         }
       }
+      // 【補足】全ルートで glob が失敗した場合のみエラーにする（1 件ならそのまま、複数なら AggregateError）。
       if (globErrors.length > 0 && successfulGlobRoots === 0) {
         if (globErrors.length === 1) throw globErrors[0];
         throw new AggregateError(
@@ -1248,6 +1524,12 @@ class WorkspaceFileSystemImpl implements WorkspaceFileSystem {
       // The literal `pattern` field is the per-call signal;
       // `pathHash` is the workspace marker operators correlate
       // across audit rows.
+      //
+      // 日本語
+      // （`cwd` ではなく）`absolute: primaryWorkspace` とすることで、glob のすべての監査行の
+      // `pathHash` をワークスペース自体に結び付ける。呼び出しごとの信号は字句どおりの
+      // `pattern` フィールドで、`pathHash` は運用者が監査行どうしを突き合わせるための
+      // ワークスペースの目印になる。
       this.deps.audit.recordAccess(this.deps.ctx, {
         intent: 'glob',
         absolute: this.deps.primaryWorkspace,
@@ -1261,6 +1543,14 @@ class WorkspaceFileSystemImpl implements WorkspaceFileSystem {
     }
   }
 
+  // 【補足】CAS（ハッシュ照合）付きのアトミックなテキスト書き込み。手順:
+  //   1. 信頼チェック・オプション検証・サイズ上限
+  //   2. パス単位の排他ロック（PathMutexRegistry.runExclusive）を取る
+  //   3. replace なら既存ファイルのメタ（エンコーディング等）を読み expectedHash を照合、
+  //      create なら対象が存在しないことを確認
+  //   4. 既存メタと指定オプションを合成し、atomicWriteTextResolvedFile で tmp+rename 書き込み
+  //   5. 結果のハッシュとメタを返し、監査する
+  // HTTP の POST /file（dispatch.ts）などから呼ばれる。
   async writeTextAtomic(
     p: ResolvedPath,
     content: string,
@@ -1319,6 +1609,8 @@ class WorkspaceFileSystemImpl implements WorkspaceFileSystem {
     }
   }
 
+  // 【補足】ハッシュ照合なしの上書き書き込み（ACP の writeTextFile や組み込みツール向け）。
+  // 既存ファイルのメタ読み取りはベストエフォートで、失敗しても書き込みは止めない点が writeTextAtomic と異なる。
   async writeTextOverwrite(
     p: ResolvedPath,
     content: string,
@@ -1338,6 +1630,12 @@ class WorkspaceFileSystemImpl implements WorkspaceFileSystem {
           // on existing files (file_too_large, binary_file); those still
           // count as "the target existed", so `created: false`.
           // ENOENT here means "no entry at the target" → `created: true`.
+          //
+          // 日本語
+          // `created` はメタの読み取りが成功したかどうかでは *なく*、stat から判定する。メタ読み取りは
+          // ベストエフォートで、既存ファイルでも失敗し得る（file_too_large, binary_file）。それでも
+          // 「対象は存在した」ので `created: false`。ここでの ENOENT は「対象にエントリがない」
+          // → `created: true` を意味する。
           let targetExisted = false;
           try {
             await fsp.lstat(p as string);
@@ -1353,6 +1651,13 @@ class WorkspaceFileSystemImpl implements WorkspaceFileSystem {
           // meta is sourced the same way. ENOENT (new file) leaves
           // `existingMeta` undefined and `mergeWriteMeta` falls back to
           // its UTF-8 / no-BOM / lf defaults.
+          //
+          // 日本語
+          // 既存ファイルのメタをベストエフォートで読み、上書きをまたいで検出済みのエンコーディング /
+          // BOM / 改行コードを保持する — 既存メタを同じ方法で取得する
+          // `writeTextAtomic({mode:'replace'})` と同じ姿勢。ENOENT（新規ファイル）なら
+          // `existingMeta` は undefined のままで、`mergeWriteMeta` は UTF-8 / BOM なし / lf の既定値に
+          // フォールバックする。
           let existingMeta: ReadMeta | undefined;
           try {
             existingMeta = await readExistingTextMeta(p);
@@ -1376,6 +1681,22 @@ class WorkspaceFileSystemImpl implements WorkspaceFileSystem {
             // unreadable secret could always be overwritten by an agent
             // (subject only to the parent dir's write permission).
             // Bubbling any of these here would silently regress that.
+            //
+            // 日本語
+            // メタ読み取りはベストエフォート — 必要なのは上書きをまたいでエンコーディング / BOM /
+            // 改行コードのヒントを保つことだけ。上書き自体は既存内容を必要としないので、それが
+            // 読めなくても書き込みを止めては *ならない*:
+            //   - ENOENT          → 新規ファイル。保持すべきメタはない（UTF-8/LF の既定値）
+            //   - EACCES / EPERM  → デーモンが読めない（例: 0o000 や他ユーザー所有）。親ディレクトリに
+            //                       書き込み権限があれば実際の書き込みは成功し得る。ここでエラーを
+            //                       伝播させると、PR 以前の挙動の退行になるうえ、上書き時の EACCES を
+            //                       観察することでエージェントがファイルの読み取り可否を探れてしまう。
+            //   - file_too_large  → 既存が 256 KiB 超。既定値にフォールバック
+            //   - binary_file     → 既存がバイナリ。テキストのメタは無意味
+            // PR 以前、ACP の `BridgeClient.writeTextFile` は既存ファイルを一切読まなかったので、
+            // 1 MiB のログ、バイナリの設定ファイル、読めない秘密ファイルも常にエージェントが
+            // 上書きできた（親ディレクトリの書き込み権限にのみ依存）。ここでこれらのいずれかを
+            // 伝播させると、その挙動を黙って退行させてしまう。
             const code = (err as NodeJS.ErrnoException)?.code;
             const kind = (err as { kind?: string })?.kind;
             if (
@@ -1423,6 +1744,8 @@ class WorkspaceFileSystemImpl implements WorkspaceFileSystem {
     }
   }
 
+  // 【補足】ロックやハッシュ照合を伴わない単純なテキスト書き込み。core の
+  // StandardFileSystemService.writeTextFile に委譲する（そちらが内部でアトミック書き込みを行う）。
   async writeText(
     p: ResolvedPath,
     content: string,
@@ -1437,6 +1760,11 @@ class WorkspaceFileSystemImpl implements WorkspaceFileSystem {
       // 'utf-8')` materialized the entire payload (up to
       // `MAX_WRITE_BYTES = 5 MiB`) just to read its `.length`,
       // wasting heap on every write.
+      //
+      // 日本語
+      // `Buffer.byteLength` は Buffer を確保せずに UTF-8 のバイト数を返す。以前の
+      // `Buffer.from(content, 'utf-8')` は `.length` を読むためだけにペイロード全体
+      // （最大 `MAX_WRITE_BYTES = 5 MiB`）を実体化しており、書き込みのたびにヒープを浪費していた。
       const sizeBytes = Buffer.byteLength(content, 'utf-8');
       enforceWriteSize(sizeBytes);
       // Pre-write TOCTOU guard — `atomicWriteFile`'s
@@ -1445,6 +1773,12 @@ class WorkspaceFileSystemImpl implements WorkspaceFileSystem {
       // would land the write outside the workspace. ENOENT is
       // fine (ahead-of-create flow); an actual symlink is
       // rejected.
+      //
+      // 日本語
+      // 書き込み前の TOCTOU ガード — `atomicWriteFile` の `resolveSymlinkChain` は書き込み時点で
+      // シンボリックリンクを辿るので、境界の `resolve()` とこの呼び出しの間に差し替えがあると、
+      // 書き込みがワークスペース外に着地してしまう。ENOENT は問題ない（作成前のフロー）が、
+      // 実際のシンボリックリンクは拒否する。
       await assertNotSymlinkBeforeWrite(p as string);
       this.deps.generationGuard?.assertOpen();
       await this.deps.lowFs.writeTextFile({
@@ -1465,6 +1799,12 @@ class WorkspaceFileSystemImpl implements WorkspaceFileSystem {
     }
   }
 
+  // 【補足】ハッシュ照合付きの文字列置換編集。手順:
+  //   1. expectedHash の形式と oldText/newText を検証
+  //   2. パスロック内でファイルのスナップショットを読み、ハッシュが一致するか確認（不一致は hash_mismatch）
+  //   3. oldText がちょうど 1 回だけ現れることを確認（0 回 → text_not_found、複数 → ambiguous_text_match）
+  //   4. 置換後の内容を replace モードでアトミック書き込み
+  // エージェントの edit ツールと同じ「一意な文字列を置換する」意味論を、競合検出付きで提供する。
   async editAtomic(
     p: ResolvedPath,
     oldText: string,
@@ -1520,6 +1860,8 @@ class WorkspaceFileSystemImpl implements WorkspaceFileSystem {
             );
           }
           const idx = current.indexOf(oldText);
+          // 【補足】String.replace ではなく slice で連結している。replace は newText 中の `$&` などを
+          // 特殊パターンとして解釈してしまうため、文字どおりの置換にはこの方法が安全。
           const next =
             current.slice(0, idx) +
             newText +
@@ -1560,6 +1902,8 @@ class WorkspaceFileSystemImpl implements WorkspaceFileSystem {
     }
   }
 
+  // 【補足】ハッシュ照合なしの編集。expectedHash があれば editAtomic に委譲する。
+  // ない場合は最初の出現箇所を置換し（一意性は検査しない）、overwrite モードで書き込む。
   async edit(
     p: ResolvedPath,
     oldText: string,
@@ -1623,6 +1967,8 @@ class WorkspaceFileSystemImpl implements WorkspaceFileSystem {
     }
   }
 
+  // 【補足】バイナリアップロード用の no-clobber 作成。サイズ上限はテキスト用ではなく MAX_UPLOAD_BYTES。
+  // 実際の書き込みは atomicPublishResolvedFile（tmp に書いてから link で公開）が行う。
   async writeBytesAtomic(
     p: ResolvedPath,
     data: Buffer,
@@ -1659,12 +2005,18 @@ class WorkspaceFileSystemImpl implements WorkspaceFileSystem {
       // A no-clobber collision is the upload route's expected candidate-loop
       // outcome (it numbers on), not a boundary policy denial; auditing it
       // would emit one `fs.denied` per skipped occupied name.
+      // 日本語: no-clobber の衝突はアップロードルートの候補ループで想定される結果（次の番号へ進む）であり、
+      // 境界のポリシー拒否ではない。これを監査すると、使用済みでスキップした名前ごとに `fs.denied` が 1 件出てしまう。
       throw this.recordAndWrap(err, 'write', p as string, {
         audit: !(isFsError(err) && err.kind === 'file_already_exists'),
       });
     }
   }
 
+  // 【補足】通常ファイルの削除。生の入力パスを受け取り、親ディレクトリだけをワークスペース内に解決する
+  // （末尾要素まで解決するとシンボリックリンクを辿ってリンク先を消してしまうため）。
+  // ロック内で「親の realpath が変わっていない」ことを unlink の前後で再確認し、
+  // ワークスペースルート自体やシンボリックリンク・ディレクトリは削除を拒否する。
   async deleteFile(input: string): Promise<ResolvedPath> {
     const start = performance.now();
     try {
@@ -1686,6 +2038,7 @@ class WorkspaceFileSystemImpl implements WorkspaceFileSystem {
         );
       }
       // Resolve only the parent: resolving the leaf would follow symlinks.
+      // 日本語: 親だけを解決する。末尾要素まで解決するとシンボリックリンクを辿ってしまう。
       const parent = await resolveWithinWorkspace(
         path.dirname(input),
         this.deps.workspaces.map((workspace) => workspace.path),
@@ -1735,6 +2088,9 @@ class WorkspaceFileSystemImpl implements WorkspaceFileSystem {
     }
   }
 
+  // 【補足】ディレクトリとその中身の再帰削除。deleteFile と同様に親だけを解決し、ロック内で
+  // 親と対象の realpath が変わっていないこと（シンボリックリンクへの差し替えがないこと）を確認してから
+  // fs.rm(recursive) を実行する。削除中に中身が増えた場合（ENOTEMPTY）は再試行可能な io_error にする。
   async deleteDirectory(input: string): Promise<ResolvedPath> {
     const start = performance.now();
     try {
@@ -1820,6 +2176,8 @@ class WorkspaceFileSystemImpl implements WorkspaceFileSystem {
     }
   }
 
+  // 【補足】既存の親の下にディレクトリを 1 つだけ新規作成する（再帰作成はしない）。
+  // 対象が既に存在すれば file_already_exists、シンボリックリンクなら symlink_escape。
   async createDirectory(input: string): Promise<ResolvedPath> {
     const start = performance.now();
     try {
@@ -1876,6 +2234,7 @@ class WorkspaceFileSystemImpl implements WorkspaceFileSystem {
           }
           throw error;
         }
+        // 【補足】mkdir 直後に、作ったものが本当にディレクトリのままか（差し替えられていないか）を再確認する。
         if (!(await fsp.lstat(target)).isDirectory()) {
           throw new FsError('symlink_escape', 'created directory changed');
         }
@@ -1895,6 +2254,7 @@ class WorkspaceFileSystemImpl implements WorkspaceFileSystem {
     }
   }
 
+  // 【補足】解決済みパスへのディレクトリ作成。実処理は ensureResolvedDirectory（シンボリックリンク検査付き）。
   async mkdir(p: ResolvedPath, opts?: { recursive?: boolean }): Promise<void> {
     const start = performance.now();
     try {
@@ -1938,6 +2298,16 @@ class WorkspaceFileSystemImpl implements WorkspaceFileSystem {
    *     event), and
    *   - routes can still rely on `instanceof FsError`
    *     for their `sendFsError` serializer.
+   *
+   * 日本語
+   * 任意の throw された値を `FsError` に変換し、対応する `fs.denied` 監査イベントを発行して、
+   * 呼び出し側が再 throw するための型付きエラーを返す。各メソッド本体は `catch` でこれを呼ぶので:
+   *   - 生の fs の errno（`EACCES`, `ENOTDIR`, …）が分類され、不透明な 5xx として漏れない
+   *   - 監査ログがすべての失敗を記録する（以前のヘルパーは `FsError` 以外で早期 return して
+   *     イベントを黙って失っていた）
+   *   - ルートは引き続き `sendFsError` シリアライザで `instanceof FsError` に頼れる
+   * 【補足】例外: ジェネレーション終了エラーは変換も監査もせずそのまま返す。
+   * `opts.audit === false` なら変換だけ行い監査しない（writeBytesAtomic の衝突時）。
    */
   private recordAndWrap(
     err: unknown,
@@ -1965,6 +2335,8 @@ class WorkspaceFileSystemImpl implements WorkspaceFileSystem {
       // consumers debugging a production incident can see the
       // actual cause (errno text, byte counts, glob pattern,
       // etc.) rather than just `errorKind` + `hint`.
+      // 日本語: 下層の OS / FsError のメッセージを引用し、本番障害を調査する監査ログ利用者が
+      // `errorKind` + `hint` だけでなく実際の原因（errno の文言、バイト数、glob パターンなど）を見られるようにする。
       message: fs.message,
       // For glob denials (parse_error pattern rejection,
       // catastrophic walk failures) the input IS the pattern
@@ -1972,6 +2344,9 @@ class WorkspaceFileSystemImpl implements WorkspaceFileSystem {
       // keeps the schema parallel with successful `recordAccess`
       // glob rows so consumers can `data.pattern` without
       // branching on intent.
+      // 日本語: glob の拒否（parse_error によるパターン拒否や、走査全体の失敗）では input が既にパターンそのもの。
+      // それを専用の `pattern` フィールドにも出すことで、成功時の `recordAccess` の glob 行とスキーマが揃い、
+      // 利用者は intent で分岐せずに `data.pattern` を読める。
       pattern: intent === 'glob' ? input : undefined,
     });
     return fs;
@@ -1980,10 +2355,14 @@ class WorkspaceFileSystemImpl implements WorkspaceFileSystem {
 
 const CONTENT_HASH_RE = /^sha256:[0-9a-f]{64}$/;
 
+// 【補足】型ガード関数。戻り値型 `value is ContentHash` により、true を返した分岐では
+// TypeScript が value を ContentHash 型として扱う（Java の instanceof による型の絞り込みに近い）。
 export function isContentHash(value: unknown): value is ContentHash {
   return typeof value === 'string' && CONTENT_HASH_RE.test(value);
 }
 
+// 【補足】atomicWriteTextResolvedFile の入力。meta はエンコーディング・BOM・改行コードの指定で、
+// content をこの形式にエンコードしてから書き込む。
 interface AtomicWriteTextInput {
   target: string;
   content: string;
@@ -1995,6 +2374,11 @@ interface AtomicWriteTextInput {
    * on-disk mode). Undefined falls back to the owner-only `0o600`
    * default; callers wired with a `NewFileModePolicy` pass
    * `resolveNewFileModeBits(policy)` here.
+   *
+   * 日本語
+   * 新規作成する対象のモードビット（既存の対象は常にディスク上のモードを保持する）。
+   * undefined なら所有者のみの `0o600` 既定値にフォールバックする。`NewFileModePolicy` を
+   * 受け取っている呼び出し側は、ここに `resolveNewFileModeBits(policy)` を渡す。
    */
   newFileModeBits?: number;
   assertGenerationOpen?: () => void;
@@ -2017,6 +2401,15 @@ function validateWriteTextAtomicOptions(opts: WriteTextAtomicOptions): void {
   // report `created: false` for new files. The dedicated
   // `writeTextOverwrite()` method handles those correctly and is the
   // only supported entry point for unconditional-overwrite semantics.
+  //
+  // 日本語
+  // `WriteMode` のユニオンは `'overwrite'` を含むが、ここでは意図的に拒否する。`'overwrite'` は
+  // expectedHash による CAS ゲートを飛ばすうえ、既存テキストのメタ検出（エンコーディング/BOM/
+  // 改行コードの保持）と `created` 結果フラグの扱いを呼び出し側に要求するが、`writeTextAtomic` の
+  // 既存の分岐はそのどれも行わない。`writeTextAtomic({mode: 'overwrite'})` を直接呼ぶと、
+  // Windows のファイルの CRLF が黙って失われ、新規ファイルでも `created: false` と報告される。
+  // 専用の `writeTextOverwrite()` メソッドはそれらを正しく扱い、無条件上書きの意味論に対する
+  // 唯一のサポートされた入口となっている。
   if (opts.mode !== 'create' && opts.mode !== 'replace') {
     throw new FsError(
       'parse_error',
@@ -2044,6 +2437,8 @@ function validateWriteTextAtomicOptions(opts: WriteTextAtomicOptions): void {
   }
 }
 
+// 【補足】`ReadMeta & { sizeBytes: number }` は交差型（intersection type）で、
+// ReadMeta のうち sizeBytes を必須にした型を表す。TextSnapshot はさらに hash も必須（ファイル全体を読んだ場合）。
 interface TextReadOutcome {
   content: string;
   meta: ReadMeta & { sizeBytes: number };
@@ -2053,6 +2448,10 @@ interface TextSnapshot extends TextReadOutcome {
   meta: ReadMeta & { hash: ContentHash; sizeBytes: number };
 }
 
+// 【補足】テキスト読み取りの振り分け。
+//   - cursor 指定あり → readTextCursorWindowFromResolvedFile（バイトオフセットから O(1) で再開）
+//   - MAX_READ_BYTES 超かつ窓指定（line/limit/maxBytes）あり → readLargeTextWindowFromResolvedFile（ストリーム読み取り）
+//   - それ以外 → readTextSnapshotFromResolvedFile（全体を読み込んでデコード。上限超過なら file_too_large）
 async function readTextFromResolvedFile(
   p: ResolvedPath,
   opts: ReadTextOptions,
@@ -2086,6 +2485,23 @@ async function readTextFromResolvedFile(
   // *under* MAX_READ_BYTES would still land on the snapshot path, which knows
   // only `line`/`limit` and would silently ignore the cursor and return from
   // line 0 — a wrong answer, worse than the refusal the large case would give.
+  //
+  // 日本語
+  // 明示的な窓（window）引数はどれも、呼び出し側が部分的な内容を受け入れるという意思表示であり、
+  // 大きなファイルの経路が返すのはまさにそれ。`limit` だけでゲートしていたのは両方向に誤っていた:
+  // `{ line: 900_000_000, limit: 20 }` は全体走査のコストがかかるのに許可され、
+  // `{ maxBytes: 4096 }` — 先頭 4 KiB で満たせる — は拒否されていた。コストを抑えるのは
+  // MAX_TEXT_SCAN_BYTES であり、どのつまみが設定されたかではない。
+  //
+  // 窓引数がまったくない読み取りは引き続き失敗させる: ファイル全体を持っていると思い込んだ
+  // エージェントは、切り詰められた内容を書き戻すかもしれない。`editText`/`writeTextAtomic` では
+  // `hash` が省略されていることがそれを阻むが、`writeTextOverwrite` はハッシュを取らないので
+  // その経路では `truncated: true` が唯一の信号になる — 上限なしの読み取りを拒否することで、
+  // 呼び出し側がうっかりその状況に陥ることを防ぐ。
+  // カーソル読み取りは `wantsWindow` を広げるのではなく、サイズ検査の前で分岐する。
+  // そこに `cursor` を加えても直るのは大きなファイルだけ: MAX_READ_BYTES *未満* のファイルの
+  // カーソル読み取りはスナップショット経路に落ち、その経路は `line`/`limit` しか知らないので
+  // カーソルを黙って無視して 0 行目から返す — 大きいファイルの場合の拒否よりも悪い、誤った答えになる。
   if (opts.cursor !== undefined) {
     return readTextCursorWindowFromResolvedFile(p, pre, opts, lowFs);
   }
@@ -2100,6 +2516,11 @@ async function readTextFromResolvedFile(
   return readTextSnapshotFromResolvedFile(p, opts, pre);
 }
 
+// 【補足】ファイル全体を読み込んでデコードし、行・バイト数で切り出すスナップショット読み取り。
+// ハッシュはファイル全体の生バイトから計算するので、edit/editAtomic の CAS 照合にも使われる。
+// 手順: lstat 検査 → サイズ上限 → 安定読み取り（readStableRegularFileBuffer）→ バイナリ判定
+// → エンコーディング判定してデコード → 行範囲の切り出し → バイト上限での切り詰め → 次ページのカーソル生成。
+// 【補足】`Awaited<ReturnType<typeof fsp.lstat>>` は「fsp.lstat の戻り値の Promise を解いた型」（= Stats）。
 async function readTextSnapshotFromResolvedFile(
   p: ResolvedPath,
   opts: ReadTextOptions = {},
@@ -2117,6 +2538,8 @@ async function readTextSnapshotFromResolvedFile(
   // Hard size gate before reading the full raw snapshot. Files above
   // this cap need a finite text line limit or an explicit
   // `readBytesWindow()` byte window instead of a full decoded snapshot.
+  // 日本語: 生のスナップショット全体を読む前の厳格なサイズゲート。この上限を超えるファイルは、
+  // デコード済みの全体スナップショットではなく、有限の行数制限か `readBytesWindow()` による明示的なバイト窓が必要。
   if (pre.size > MAX_READ_BYTES) {
     throw new FsError(
       'file_too_large',
@@ -2153,6 +2576,9 @@ async function readTextSnapshotFromResolvedFile(
     // consumed as its terminator, so testing the slice reports 'lf' — and one
     // page of a cursor sequence would then disagree with the next about the
     // same file.
+    // 日本語: 返す部分ではなく、デコード済みのファイル全体から判定する。CRLF の行を 1 行だけ含む部分は、
+    // '\n' が行終端として消費され '\r' で終わるテキストとして届くため、部分で判定すると 'lf' と報告されてしまう —
+    // するとカーソルによる連続読み取りのあるページと次のページで、同じファイルについて判定が食い違う。
     lineEnding: detectLineEnding(decoded.content),
     sizeBytes: raw.length,
     originalLineCount: sliced.originalLineCount,
@@ -2177,6 +2603,8 @@ async function readTextSnapshotFromResolvedFile(
     meta.truncated = true;
   }
 
+  // 【補足】末尾が改行で終わるファイルは split すると最後に空行が 1 つ増えるので、その分を差し引いて
+  // 「実際にページングできる行数」とする。
   const pageableLineCount =
     sliced.originalLineCount - (decoded.content.endsWith('\n') ? 1 : 0);
   meta.hasMore = byteTruncated || sliced.endLine < pageableLineCount;
@@ -2189,6 +2617,15 @@ async function readTextSnapshotFromResolvedFile(
   // from; `hasMore` still says content remains. Every cursor this boundary
   // mints points at a line start, so a client following cursors never skips
   // the tail of a line it was only shown part of.
+  //
+  // 日本語
+  // ファイル内のバイトオフセットが導出できるのは、デコード後のテキストとファイルがバイト単位で
+  // 一致する場合だけ。GBK、Shift_JIS、UTF-16 では、デコード後の文字列は UTF-8 で再エンコードされた
+  // ものでファイルとは長さが無関係なので、そこから作ったカーソルは誤ったバイトを指してしまう。
+  // そのような読み取りでも `hasMore` は正直に報告する — 続きはあるが、ページングできないだけ。
+  // バイト数で切り詰めた部分は行の途中で終わるので、再開すべき行頭が存在しない。`hasMore` は
+  // それでも内容が残っていると伝える。この境界が発行するカーソルはすべて行頭を指すので、
+  // カーソルを辿るクライアントが、一部しか見せられなかった行の残りを読み飛ばすことはない。
   const bomBytes = decoded.bom ? 3 : 0;
   const decodedBytesMatchSource =
     isUtf8CompatibleEncoding(decoded.encoding) &&
@@ -2197,10 +2634,14 @@ async function readTextSnapshotFromResolvedFile(
     // `decodeBufferWithEncodingInfoAsync` strips the BOM, so decoded offsets
     // run short by its length. A BOM on a byte-compatible encoding is UTF-8,
     // whose marker is three bytes.
+    // 日本語: `decodeBufferWithEncodingInfoAsync` は BOM を取り除くので、デコード後のオフセットは BOM の長さ分短くなる。
+    // バイト互換なエンコーディングでの BOM は UTF-8 のものであり、その印は 3 バイト。
     const startByte = bomBytes + sliced.startByteOffset;
     const contentBytes = Buffer.byteLength(content, 'utf-8');
     // Whole lines consumed their terminator; a byte-truncated slice stopped
     // mid-line and resumes at exactly what was returned.
+    // 日本語: 行全体を返した場合はその行終端も消費済み。バイト数で切り詰めた部分は行の途中で止まり、返した位置からちょうど再開する。
+    // 【補足】ここに来るのは !byteTruncated の場合だけなので、+1 は返した最終行の '\n' 1 バイト分。
     const nextOffset = startByte + contentBytes + 1;
     if (nextOffset < raw.length) {
       meta.nextCursor = encodeTextCursor({
@@ -2234,6 +2675,22 @@ async function readTextSnapshotFromResolvedFile(
  * original size inside one read window while keeping the same inode. Metadata
  * cannot distinguish that from a pure append; hashing the prefix would make
  * every page O(n), defeating the cursor.
+ *
+ * 日本語
+ * ストリームで読む *先頭部分* の窓に対する安定性チェック。
+ *
+ * 全体スナップショットの経路はファイル全体を返すので、バイト単位の安定性（`size` と `mtimeMs` が
+ * 不変）を要求できる: どんな変化も結果を無効にする。行の窓はファイル全体を返さないので、
+ * ファイル全体の安定性を要求すると、返したバイトが完全に有効なままの読み取りまで拒否してしまう —
+ * しかも拒否されるのは、まさにこの機能が存在する理由となるケース。ログへの追記は 1〜20 行目を
+ * 変えないが、等価チェックの下では稼働中のログの読み取りが毎回運任せになる。
+ *
+ * そこでストリーム経路は増加は受け入れ、縮小と同サイズでのバージョン変化は拒否する。後者により、
+ * 追記専用のログを許しつつ、その場での上書きに対する安定読み取りの保護を維持する。
+ *
+ * 残るすき間は、同じ inode のまま、1 回の読み取り窓の間に既存バイトを書き換え、かつ元のサイズを
+ * 超えて伸ばす書き手。メタデータでは純粋な追記と区別できず、先頭部分をハッシュすると毎ページが
+ * O(n) になりカーソルの意味がなくなる。
  */
 function assertStreamWindowStable(
   before: {
@@ -2272,6 +2729,22 @@ function assertStreamWindowStable(
  * `readBytesWindow`, which sits next door and looks like the closer model but
  * still demands `size`/`mtimeMs` equality after the read — the check `e784e6d`
  * relaxed precisely because it fails every page of an actively-written log.
+ *
+ * 日本語
+ * バイトカーソルによるページ。任意のオフセットに O(1) で到達できるので、`MAX_TEXT_SCAN_BYTES` は
+ * ここでは適用されない — その予算は、行オフセットを走査で求めなければならないから存在するだけ。
+ *
+ * fd に結び付けた TOCTOU 対策の規律は `readLargeTextWindowFromResolvedFile` からそのまま流用している。
+ * すぐ隣にあってより近い手本に見える `readBytesWindow` からは意図的にコピー *していない* —
+ * あちらは読み取り後に `size`/`mtimeMs` の一致をいまだに要求しており、そのチェックは、活発に
+ * 書き込まれているログのすべてのページで失敗するという理由で `e784e6d` がまさに緩めたものだから。
+ * 【補足】手順:
+ *   1. カーソルをデコードし、open → fstat で lstat 時と同一ファイルか、カーソルが同じファイル
+ *      （dev/ino/サイズ）向けかを確認
+ *   2. 先頭 BINARY_PROBE_BYTES を読んでバイナリ判定
+ *   3. core の readTextCursorFromHandle でオフセットから読み取り（エラーは一旦保留）
+ *   4. 読み取り後の fstat と、close 後の lstat で差し替え・縮小がないか確認
+ *   5. 保留したエラーを FsError に変換して投げる。成功なら次カーソルを生成して返す
  */
 async function readTextCursorWindowFromResolvedFile(
   p: ResolvedPath,
@@ -2314,6 +2787,8 @@ async function readTextCursorWindowFromResolvedFile(
         ...(opts.limit !== undefined ? { limit: opts.limit } : {}),
       });
     } catch (err) {
+      // 【補足】読み取り中のエラーはすぐに投げず保留する。先に下の安定性チェックを行い、
+      // 「ファイルが途中で変わった」ことが原因なら、そちら（hash_mismatch 等）を優先して報告するため。
       hasPrimaryError = true;
       primaryError = err;
     }
@@ -2348,6 +2823,7 @@ async function readTextCursorWindowFromResolvedFile(
     }
     // The offset is malformed, not the file oversized — a cursor this daemon
     // issued always lands on a line start.
+    // 日本語: 問題はファイルが大きすぎることではなくオフセットの不正 — このデーモンが発行したカーソルは必ず行頭を指す。
     if (primaryError instanceof CursorNotAtLineBoundaryError) {
       throw new FsError('parse_error', primaryError.message, {
         cause: primaryError,
@@ -2383,6 +2859,10 @@ async function readTextCursorWindowFromResolvedFile(
   return { content: window.content, meta };
 }
 
+// 【補足】MAX_READ_BYTES を超える大きなファイルの行/バイト窓をストリームで読む。
+// 構造は readTextCursorWindowFromResolvedFile と同じ（fd 束縛の TOCTOU 検査・エラー保留）だが、
+// 開始位置は行番号で指定され、core の readTextFileFromHandle が 0 バイト目から走査して求める。
+// 走査量は MAX_TEXT_SCAN_BYTES で打ち切られ、超えると file_too_large（カーソル利用を促す）。
 async function readLargeTextWindowFromResolvedFile(
   p: ResolvedPath,
   pre: Awaited<ReturnType<typeof fsp.lstat>>,
@@ -2451,6 +2931,8 @@ async function readLargeTextWindowFromResolvedFile(
     // An encoding the text route can't represent is the same class of refusal
     // as sniffed-binary content, and `binary_file` already tells clients to
     // fall back to `readBytes`.
+    // 日本語: テキストのルートで表現できないエンコーディングは、バイナリと判定された内容と同じ種類の拒否であり、
+    // `binary_file` は既にクライアントに `readBytes` へのフォールバックを促している。
     if (primaryError instanceof LargeNonUtf8TextError) {
       throw new FsError('binary_file', primaryError.message, {
         cause: primaryError,
@@ -2481,6 +2963,8 @@ async function readLargeTextWindowFromResolvedFile(
     // Size as of `open`, not as of now: it describes the snapshot the
     // returned window was cut from. A file that grew during the read
     // reports the smaller, consistent number.
+    // 日本語: 現在ではなく `open` 時点のサイズ。返した窓の切り出し元となったスナップショットを表す。
+    // 読み取り中に伸びたファイルは、小さい方の一貫した値を報告する。
     sizeBytes: opened.size,
     truncated: true,
     hasMore:
@@ -2504,6 +2988,10 @@ async function readLargeTextWindowFromResolvedFile(
   return { content, meta };
 }
 
+// 【補足】ファイル全体を「安定した 1 つのスナップショット」として読む。
+// open 後の fstat、読み取り後の fstat、close 前の lstat の 3 点で、同一ファイルかつ
+// size/mtime が不変であることを要求する（スナップショット読み取りは全体を返すため厳格な等価チェック）。
+// 変化を検出したら再試行可能な hash_mismatch を投げる。
 async function readStableRegularFileBuffer(
   p: string,
   pre: Awaited<ReturnType<typeof fsp.lstat>>,
@@ -2524,6 +3012,7 @@ async function readStableRegularFileBuffer(
     }
     const out = Buffer.alloc(opened.size);
     let offset = 0;
+    // 【補足】fh.read は要求量より少なく返すことがある（short read）ので、埋まるまでループする。
     while (offset < opened.size) {
       const read = await fh.read(out, offset, opened.size - offset, offset);
       if (read.bytesRead === 0) break;
@@ -2552,6 +3041,8 @@ async function readStableRegularFileBuffer(
   }
 }
 
+// 【補足】デコード済みテキストを '\n' で分割し、[startLine, startLine+limit) の行を切り出す。
+// 次ページのカーソル計算用に、開始行の UTF-8 バイトオフセットも求める（各行のバイト長 + 改行 1 バイト）。
 function sliceDecodedText(
   content: string,
   startLine: number,
@@ -2559,9 +3050,9 @@ function sliceDecodedText(
 ): {
   content: string;
   originalLineCount: number;
-  /** Byte offset of `startLine` within the decoded text (BOM excluded). */
+  /** Byte offset of `startLine` within the decoded text (BOM excluded). （デコード済みテキスト内での `startLine` のバイトオフセット。BOM は含まない） */
   startByteOffset: number;
-  /** Index just past the last returned line. */
+  /** Index just past the last returned line. （返した最後の行の直後のインデックス） */
   endLine: number;
 } {
   const lines = content.split('\n');
@@ -2580,6 +3071,11 @@ function sliceDecodedText(
   };
 }
 
+// 【補足】バイナリ判定のヒューリスティック。
+//   1. Unicode の BOM（UTF-32 LE/BE, UTF-8, UTF-16 LE/BE）で始まればテキスト扱い
+//      （UTF-16 は NUL バイトを多く含むため、BOM を先に見ないと誤判定する）
+//   2. 先頭 4096 バイトに NUL があればバイナリ
+//   3. 制御文字（タブ・改行など 9〜13 を除く 32 未満）の割合が 30% を超えればバイナリ
 function looksBinary(buf: Buffer): boolean {
   if (buf.length === 0) return false;
   const bomProbe = buf.subarray(0, Math.min(4, buf.length));
@@ -2613,6 +3109,8 @@ function looksBinary(buf: Buffer): boolean {
   return nonPrintableCount / sampleLength > 0.3;
 }
 
+// 【補足】既存ファイルのメタ（エンコーディング・BOM・改行・ハッシュ）を読み、expectedHash があれば照合する。
+// writeTextAtomic(replace) と writeTextOverwrite から、書き戻し時の形式保持のために呼ばれる。
 async function readExistingTextMeta(
   p: ResolvedPath,
   expectedHash?: ContentHash,
@@ -2628,6 +3126,9 @@ async function readExistingTextMeta(
   return snapshot.meta;
 }
 
+// 【補足】書き込み時の形式を決める。優先順位は「呼び出し側の明示指定 → 既存ファイルの形式 → 既定値
+// （utf-8 / BOM なし / lf）」。`??` は左辺が null/undefined のときだけ右辺を使う演算子
+// （`||` と違い false や空文字は採用される）。`Partial<T>` は T の全プロパティを省略可能にした型。
 function mergeWriteMeta(
   existing: Partial<ReadMeta> | undefined,
   opts: Partial<WriteTextAtomicOptions>,
@@ -2639,6 +3140,8 @@ function mergeWriteMeta(
   };
 }
 
+// 【補足】テキストを指定のエンコーディング/BOM/改行コードでバイト列にエンコードし、
+// 共通のアトミック公開処理（atomicPublishResolvedFile）に渡す。
 async function atomicWriteTextResolvedFile(
   input: AtomicWriteTextInput,
 ): Promise<AtomicWriteTextOutcome> {
@@ -2650,6 +3153,9 @@ async function atomicWriteTextResolvedFile(
   // Text writes keep the `MAX_WRITE_BYTES` policy. The byte upload path
   // validates its own buffer against `MAX_UPLOAD_BYTES` before calling the
   // shared publisher, so the two policies stay distinct.
+  // 日本語: テキスト書き込みは `MAX_WRITE_BYTES` の方針を維持する。バイトのアップロード経路は共有の公開処理を
+  // 呼ぶ前に自前のバッファを `MAX_UPLOAD_BYTES` で検証するので、2 つの方針は区別されたままになる。
+  // 【補足】エンコード後（例: UTF-16 や CRLF 変換で増える）のサイズで再検査している点に注意。
   enforceWriteSize(buf.length);
   return atomicPublishResolvedFile({
     target: input.target,
@@ -2669,6 +3175,13 @@ async function atomicWriteTextResolvedFile(
  * `mkdir` — so a symlink swapped in mid-creation is rejected instead of
  * followed. `target` must already be resolved within the workspace; the
  * caller holds the path lock.
+ *
+ * 日本語
+ * `target` が実在のディレクトリ（決してシンボリックリンクではない）として存在することを保証する。
+ * `recursive` の場合は、存在する最も深い祖先まで遡り、欠けている要素を 1 つずつ作成する。
+ * 各 `mkdir` の直後に `lstat` で検証し、次の `mkdir` の前に各要素の親も確認するので、作成途中に
+ * 差し替えられたシンボリックリンクは辿らずに拒否する。`target` はワークスペース内に解決済みで
+ * なければならず、呼び出し側がパスロックを保持している。
  */
 async function ensureResolvedDirectory(
   target: string,
@@ -2695,6 +3208,8 @@ async function ensureResolvedDirectory(
   // re-check above cannot see a symlink swapped into an intermediate
   // ancestor mid-creation; reject one before the next `mkdir` would
   // create through it.
+  // 日本語: `lstat` は *最後の* 要素を辿らないだけなので、上の要素ごとの再検査では、作成途中に中間の祖先へ
+  // 差し替えられたシンボリックリンクは見えない。次の `mkdir` がそれを経由して作成してしまう前に拒否する。
   const assertParentNotSymlink = async (p: string): Promise<void> => {
     const parent = path.dirname(p);
     const st = await fsp.lstat(parent);
@@ -2706,6 +3221,7 @@ async function ensureResolvedDirectory(
       );
     }
   };
+  // 【補足】既にディレクトリとして存在すれば何もしない。ENOENT 以外の失敗はそのまま投げる。
   try {
     await assertRealDirectory(target);
     return;
@@ -2720,11 +3236,14 @@ async function ensureResolvedDirectory(
       await fsp.mkdir(target, { mode: 0o755 });
     } catch (err) {
       // Lost a create race; the winner may be a directory we can reuse.
+      // 日本語: 作成競争に負けた。勝者が作ったものは再利用できるディレクトリかもしれない（直後の検査で確認する）。
       if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
     }
     await assertRealDirectory(target);
     return;
   }
+  // 【補足】再帰作成: 対象から親へ遡りながら存在しない要素を集め（深い順）、
+  // reverse() で浅い順に並べ替えてから 1 つずつ mkdir する。
   const missing: string[] = [];
   let current = target;
   while (true) {
@@ -2758,6 +3277,21 @@ async function ensureResolvedDirectory(
  * `MAX_UPLOAD_BYTES` for binary uploads). This function does not re-check
  * size; it only handles the filesystem mechanics: parent validation, temp
  * reservation, precondition checks, generation gating, and publication.
+ *
+ * 日本語
+ * 共有のアトミックな「tmp + 公開」の中核。`buf` は呼び出し側が自身の方針（テキストなら
+ * `MAX_WRITE_BYTES`、バイナリアップロードなら `MAX_UPLOAD_BYTES`）で既にサイズ検証済みで
+ * なければならない。この関数はサイズを再検査せず、ファイルシステム上の手順だけを扱う:
+ * 親の検証、tmp ファイルの確保、事前条件の検査、ジェネレーションのゲート、公開。
+ * 【補足】手順:
+ *   1. 親ディレクトリが実ディレクトリ（シンボリックリンクでない）か確認
+ *   2. 同じディレクトリに `.<basename>.<pid>.<乱数>.tmp` を排他作成（'wx'）して内容を書き fsync
+ *   3. 対象の事前条件を確認（create: 不在 / replace: ハッシュ一致 / overwrite: 通常ファイルか不在）
+ *   4. tmp のモードを既存ファイルのモード（新規なら方針のモード）に合わせる
+ *   5. tmp が差し替えられていないか確認 → ジェネレーション確認
+ *   6. create は link による no-clobber 公開、それ以外は rename で置き換え
+ *   7. 親ディレクトリを fsync（rename の永続化）。失敗時は tmp を削除して元のエラーを投げる
+ * 同じディレクトリに tmp を作るのは、rename が同一ファイルシステム内でのみアトミックなため。
  */
 async function atomicPublishResolvedFile(input: {
   target: string;
@@ -2768,6 +3302,10 @@ async function atomicPublishResolvedFile(input: {
    * Mode bits for a NEW target. Existing targets preserve their on-disk
    * mode regardless. Undefined falls back to the owner-only `0o600`
    * default (`OWNER_ONLY_NEW_FILE_MODE`).
+   *
+   * 日本語
+   * 新規作成する対象のモードビット。既存の対象はこれに関係なくディスク上のモードを保持する。
+   * undefined なら所有者のみの `0o600` 既定値（`OWNER_ONLY_NEW_FILE_MODE`）にフォールバックする。
    */
   newFileModeBits?: number;
   assertGenerationOpen?: () => void;
@@ -2779,6 +3317,9 @@ async function atomicPublishResolvedFile(input: {
   // parent-fd / `openat`-style publish, which Node stdlib does not expose.
   // This guard at least surfaces an obviously-swapped parent before we open
   // the temp file or rename through it.
+  // 日本語: 親のシンボリックリンク差し替えに対する多層防御。完全な対策には親ディレクトリの fd を使った
+  // `openat` 方式の公開が必要だが、Node の標準ライブラリはそれを公開していない。このガードは少なくとも、
+  // tmp ファイルを開いたりそれ経由で rename したりする前に、明らかに差し替えられた親を検出する。
   if (parentStat.isSymbolicLink()) {
     throw new FsError('symlink_escape', `parent path is a symlink: ${parent}`, {
       hint: 're-resolve the target after detecting parent-symlink swaps',
@@ -2795,6 +3336,9 @@ async function atomicPublishResolvedFile(input: {
   // near the filesystem NAME_MAX (255 bytes) — a 255-byte upload, say — the
   // untruncated temp name would exceed it and `open()` would fail ENAMETOOLONG
   // before the atomic publish could run. Cap the basename portion (UTF-8-safe).
+  // 日本語: tmp の名前は `.<basename><suffix>`。対象の basename 自体がファイルシステムの NAME_MAX（255 バイト）に
+  // 近い場合 — 例えば 255 バイト名のアップロード — 切り詰めない tmp 名はそれを超え、アトミック公開が走る前に
+  // `open()` が ENAMETOOLONG で失敗する。basename 部分を（UTF-8 として安全に）上限内に切り詰める。
   const tmpNameMaxBytes = 255;
   const tmpBaseMaxBytes =
     tmpNameMaxBytes - 1 - Buffer.byteLength(tmpSuffix, 'utf-8');
@@ -2826,6 +3370,8 @@ async function atomicPublishResolvedFile(input: {
     // Existing targets preserve their on-disk mode; NEW targets get the
     // caller's policy bits (umask-following `0o666 & ~umask` under the
     // `system` policy) or the owner-only `0o600` default.
+    // 日本語: 既存の対象はディスク上のモードを保持し、新規の対象は呼び出し側の方針のビット（`system` 方針なら
+    // umask に従う `0o666 & ~umask`）か、所有者のみの `0o600` 既定値を得る。
     await chmodHandleBestEffort(
       tempHandle,
       targetState.mode ?? input.newFileModeBits ?? OWNER_ONLY_NEW_FILE_MODE,
@@ -2850,12 +3396,15 @@ async function atomicPublishResolvedFile(input: {
         await fsp.unlink(tmpPath);
       } catch {
         // Best-effort cleanup; preserve the original failure.
+        // 日本語: ベストエフォートの後始末。元の失敗を保持する（ここでの失敗で上書きしない）。
       }
     }
     throw err;
   }
 }
 
+// 【補足】tmp ファイルを 'wx'（存在すれば失敗する排他作成）・0o600 で開く。
+// 既存ファイルやシンボリックリンクを開いてしまうことを防ぐ。
 async function reserveTempFile(
   tmpPath: string,
 ): Promise<Awaited<ReturnType<typeof fsp.open>>> {
@@ -2866,6 +3415,11 @@ async function reserveTempFile(
  * Write an already-validated buffer to the reserved temp handle and verify
  * the handle still names the same regular file. Shared by the text and
  * binary publishers; size policy is enforced by the caller, not here.
+ *
+ * 日本語
+ * 検証済みのバッファを確保済みの tmp ハンドルに書き込み、そのハンドルが今も同じ通常ファイルを
+ * 指していることを確認する。テキストとバイナリの公開処理で共有され、サイズ方針はここではなく
+ * 呼び出し側が強制する。
  */
 async function writeBufferToTemp(input: {
   tmpPath: string;
@@ -2893,6 +3447,8 @@ async function writeBufferToTemp(input: {
   return { sizeBytes: input.buf.length, hash: hashBuffer(input.buf), stat: st };
 }
 
+// 【補足】create モードの事前条件: 対象が存在しない（ENOENT）ことを確認する。
+// 存在すれば file_already_exists、シンボリックリンクなら symlink_escape。
 async function assertCreateTargetAbsent(target: string): Promise<void> {
   try {
     const st = await fsp.lstat(target);
@@ -2911,6 +3467,8 @@ async function assertCreateTargetAbsent(target: string): Promise<void> {
   }
 }
 
+// 【補足】公開直前の対象の事前条件チェック。戻り値の mode は既存ファイルのパーミッションビットで、
+// tmp ファイルに同じモードを付けるために使う（新規なら undefined）。
 async function assertAtomicTargetPrecondition(input: {
   target: string;
   mode: WriteMode;
@@ -2925,6 +3483,9 @@ async function assertAtomicTargetPrecondition(input: {
     // non-regular files (parity with 'replace'). When the target
     // exists, return its mode so the caller can preserve it on the
     // temp file before rename.
+    // 日本語: 対象が存在しないこと（新規ファイルのパス）は許容し、シンボリックリンクと通常ファイル以外は
+    // 拒否する（'replace' と同等）。対象が存在する場合はそのモードを返し、呼び出し側が rename 前に
+    // tmp ファイルへ同じモードを設定できるようにする。
     let pre: Awaited<ReturnType<typeof fsp.lstat>>;
     try {
       pre = await fsp.lstat(input.target);
@@ -2949,8 +3510,11 @@ async function assertAtomicTargetPrecondition(input: {
         `path is not a regular file: ${input.target}`,
       );
     }
+    // 【補足】`& 0o7777` でファイル種別ビットを除き、パーミッション（setuid/setgid/sticky 含む）だけを取り出す。
     return { mode: pre.mode & 0o7777 };
   }
+  // 【補足】ここから replace モード: 公開直前にディスク上のハッシュを再計算し、expectedHash と照合する。
+  // writeTextAtomic でもロック取得後に照合済みだが、ロック外の外部プロセスによる変更をここで最終確認する。
   if (!isContentHash(input.expectedHash)) {
     throw new FsError(
       'parse_error',
@@ -2982,6 +3546,8 @@ async function assertAtomicTargetPrecondition(input: {
   return { mode: pre.mode & 0o7777 };
 }
 
+// 【補足】ファイル全体を 64 KiB ずつ読みながら sha256 を計算する（全体をメモリに載せない）。
+// 前後で同一ファイルかつ size/mtime 不変であることを確認し、変化があれば hash_mismatch。
 async function hashRegularFileAtPath(
   p: string,
   pre: Awaited<ReturnType<typeof fsp.lstat>>,
@@ -3025,6 +3591,10 @@ function hashBuffer(buf: Buffer): ContentHash {
   return `sha256:${createHash('sha256').update(buf).digest('hex')}`;
 }
 
+// 【補足】2 つの stat 結果が同じファイル（デバイス番号 dev と inode 番号 ino が一致）を指すかを確認する。
+// パス名が途中で別ファイルに差し替えられた TOCTOU 攻撃を検出する中心的なヘルパー。
+// dev/ino が 0 の場合（Windows の一部ファイルシステム等で取得できない）は比較を諦めて通す。
+// 【補足】`0n` は bigint リテラル。bigint: true で lstat した値と number の値を toBigInt で揃えて比較している。
 function assertSameFile(
   pre: { dev: number | bigint; ino: number | bigint },
   post: { dev: number | bigint; ino: number | bigint },
@@ -3059,9 +3629,12 @@ async function syncHandleBestEffort(
     await fh.sync();
   } catch {
     // Some platforms/filesystems reject fsync on temporary files.
+    // 日本語: 一部のプラットフォーム/ファイルシステムは tmp ファイルへの fsync を拒否する。
   }
 }
 
+// 【補足】親ディレクトリを fsync し、rename/link によるディレクトリエントリの変更をディスクに永続化する
+// （電源断の後に新しい名前が消えるのを防ぐ）。
 async function fsyncParentDirBestEffort(parent: string): Promise<void> {
   let fh: Awaited<ReturnType<typeof fsp.open>> | undefined;
   try {
@@ -3069,6 +3642,7 @@ async function fsyncParentDirBestEffort(parent: string): Promise<void> {
     await fh.sync();
   } catch {
     // Windows and some filesystems do not support directory fsync.
+    // 日本語: Windows や一部のファイルシステムはディレクトリの fsync をサポートしない。
   } finally {
     await fh?.close().catch(() => undefined);
   }
@@ -3082,9 +3656,12 @@ async function chmodHandleBestEffort(
     await fh.chmod(mode);
   } catch {
     // Not all filesystems support POSIX permission bits.
+    // 日本語: すべてのファイルシステムが POSIX のパーミッションビットをサポートするわけではない。
   }
 }
 
+// 【補足】tmp ファイルのパス名が、書き込み時に確認したのと同じ通常ファイルを今も指しているかを確認する
+// （rename/link で公開する直前に、tmp が別物に差し替えられていないことを保証する）。
 async function assertTempPathMatchesStat(
   tmpPath: string,
   expected: Awaited<ReturnType<typeof fsp.lstat>>,
@@ -3117,6 +3694,14 @@ async function assertTempPathMatchesStat(
 // stays in place to give friendlier `symlink_escape` /
 // `file_already_exists` errors on the non-racing path; this is the
 // hard guarantee that closes the race window.
+//
+// 日本語
+// POSIX の `rename(src, dest)` は既存の通常ファイルを上書きするので、存在確認と公開の間に外部
+// プロセスが割り込むと、公開契約である `mode: 'create'` を黙って破ってしまう。`link()` は移植性のある
+// 上書きしない公開手段で、`dest` が既に存在すれば POSIX ファイルシステムでも NTFS でもアトミックに
+// `EEXIST` を返す。先行する `assertCreateTargetAbsent` は、競合のない経路でより分かりやすい
+// `symlink_escape` / `file_already_exists` エラーを出すために残してあり、こちらが競合の窓を閉じる
+// 確実な保証になる。
 async function publishCreateNoClobber(
   tmpPath: string,
   target: string,
@@ -3137,9 +3722,14 @@ async function publishCreateNoClobber(
   // tmp name best-effort — if unlink fails the publish has still
   // succeeded, so we must not bubble the error and confuse the
   // caller into thinking the create failed.
+  // 日本語: link() の後、tmp と target は同じ inode を指す。tmp の名前はベストエフォートで削除する —
+  // unlink が失敗しても公開自体は成功しているので、エラーを伝播させて作成に失敗したと呼び出し側を混乱させてはならない。
   await fsp.unlink(tmpPath).catch(() => undefined);
 }
 
+// 【補足】rename を指数バックオフ（exponential backoff）で再試行する。EPERM/EACCES は主に Windows で、
+// ウイルス対策ソフトやインデクサーが一時的にファイルを掴んでいるときに発生するため再試行対象とする。
+// 例: retries=3, delayMs=50 なら 50ms → 100ms → 200ms 待って計 4 回試行。
 async function renameWithRetryLocal(
   src: string,
   dest: string,
@@ -3161,6 +3751,7 @@ async function renameWithRetryLocal(
   }
 }
 
+// 【補足】重ならない出現回数を数える（editAtomic の一意性チェック用）。
 function countOccurrences(haystack: string, needle: string): number {
   let count = 0;
   let index = 0;
@@ -3190,6 +3781,22 @@ function countOccurrences(haystack: string, needle: string): number {
  *    a leading byte. If it's a leading byte, check whether the full
  *    multi-byte sequence fits within `maxBytes`. If not, drop the
  *    leading byte too — the sequence is incomplete.
+ *
+ * 日本語
+ * UTF-8 のバッファを、マルチバイトのコードポイントを分断 *せずに* 最大 `maxBytes` バイトへ
+ * 切り詰める。`Buffer.subarray(0, n).toString('utf-8')` は、`n` が 2〜4 バイトの並び（CJK、絵文字）の
+ * 途中に来ると黙って U+FFFD 置換文字を出してしまい、切り詰めた内容を JSON やソースコードとして
+ * 解析する下流の利用者は末尾の壊れたバイトを目にする。`n` を直前の有効なコードポイント境界まで
+ * 戻すので、切り詰めた文字列は常に元の文字列のきれいな先頭部分になる。
+ *
+ * アルゴリズム:
+ * 1. バッファが収まるならそのまま返す。
+ * 2. `maxBytes` から、直前のバイトが UTF-8 の継続バイト（`0b10xxxxxx`）である間は後退する。
+ * 3. 新しい境界のバイトは ASCII（`<0x80`）か先頭バイトのいずれか。先頭バイトなら、マルチバイトの
+ *    並び全体が `maxBytes` に収まるかを確認し、収まらなければ先頭バイトも落とす — 並びが不完全だから。
+ * 【補足】【注意: 実装との差異】手順 2・3 の記述は旧実装のもの。現在の実装は「`buf[end]`（切断位置の
+ * バイト）が継続バイトである間 end を減らす」だけで、手順 3 の長さ確認は行わない（関数内コメントの
+ * とおり、subarray(0, end) が先頭バイトを既に除外するため不要になった）。結果は同じ。
  */
 function safeUtf8Truncate(buf: Buffer, maxBytes: number): Buffer {
   if (buf.length <= maxBytes) return buf;
@@ -3207,6 +3814,18 @@ function safeUtf8Truncate(buf: Buffer, maxBytes: number): Buffer {
   // The earlier "seqLen check" was dead code — `subarray(0,
   // end)` already excludes the leading byte at index `end`,
   // so no further adjustment is ever needed.
+  //
+  // 日本語
+  // 切断位置にある UTF-8 の継続バイト（`0b10xxxxxx`）を辿って `end` を後退させる。ループの後は:
+  //   - `end == 0`、または
+  //   - `buf[end]` が先頭バイト（上位ビットが `0xxxxxxx`, `110xxxxx`, `1110xxxx`, `11110xxx`）。
+  // いずれにせよ `subarray(0, end)` は、長さ `maxBytes` 以下でコードポイント境界に揃った最長の
+  // 先頭部分そのもの: `buf[end]` が不完全な並びの先頭バイトならそれを除外し、`buf[end]` が ASCII
+  // （つまり元の `maxBytes` がたまたまコードポイント境界に当たった）なら後退は何もせず `maxBytes` で切る。
+  // 以前の「seqLen チェック」は死んだコードだった — `subarray(0, end)` はインデックス `end` の
+  // 先頭バイトを既に除外しているので、それ以上の調整はまったく必要ない。
+  // 【補足】例: 「あ」（E3 81 82）の途中 maxBytes=2 で切る場合、buf[2]=0x82 は継続バイト → end=1、
+  // buf[1]=0x81 も継続 → end=0、buf[0]=0xE3 は先頭バイトで停止。結果は空バッファ。
   let end = maxBytes;
   while (end > 0 && (buf[end] & 0xc0) === 0x80) end--;
   return buf.subarray(0, end);
@@ -3219,6 +3838,12 @@ function safeUtf8Truncate(buf: Buffer, maxBytes: number): Buffer {
  * is emitted. A swap after this final check remains outside the module's
  * point-in-time guarantee, but cannot change the bytes already read from the
  * original handle.
+ *
+ * 日本語
+ * ハンドルに結び付いたバイト読み取りのための、読み取り後のパス名ガード。読んだ内容は既に open した
+ * inode に結び付いている。再度の `lstat` で、応答を返す前に要求されたパスが今もその inode を指し、
+ * シンボリックリンクに差し替えられていないことを確認する。この最終チェックより後の差し替えは
+ * このモジュールの「ある時点での保証」の範囲外だが、元のハンドルから既に読んだバイトを変えることはできない。
  */
 async function assertInodeStableAfterRead(
   p: string,
@@ -3267,6 +3892,27 @@ async function assertInodeStableAfterRead(
  * Used by `writeText` and `edit()` immediately before
  * `lowFs.writeTextFile`. ENOENT is fine (ahead-of-create flow);
  * only an actual symlink is rejected.
+ *
+ * 日本語
+ * 書き込み前の TOCTOU ガード。読み取り後の inode チェックと対になるもので、実際の書き込みの *前* に
+ * 走る。以前は `resolve()` → `writeTextFile()` の間に、攻撃者が `p` をワークスペース外を指す
+ * シンボリックリンクに差し替えられた。`atomicWriteFile` の下層の `resolveSymlinkChain` はリンクを
+ * 辿るので、書き込みがワークスペース外に着地してしまう。
+ *
+ * 検出するもの:
+ * - パスが今シンボリックリンクである（`isSymbolicLink()`）— リンク先に関係なく `symlink_escape` で
+ *   拒否する。呼び出し側は差し替え後に盲目的に書き込むのではなく、再度 `resolve` すべき。
+ *
+ * 検出しないもの:
+ * - このガードの *後*、`lowFs.writeTextFile` が完了する *前* の差し戻し — 残る競合の窓。
+ *   正しい修正は fd ベースのアトミック書き込み（`fsp.open(O_NOFOLLOW)` + tmp + 親ディレクトリに
+ *   結び付いた rename）。このガードは広い窓を閉じる多層防御の層である。
+ *
+ * `writeText` と `edit()` が `lowFs.writeTextFile` の直前に使う。ENOENT は問題ない（作成前の
+ * フロー）。実際のシンボリックリンクだけを拒否する。
+ * 【補足】【注意: 実装との差異】現在このガードを呼ぶのは writeText() のみ。edit() は
+ * atomicWriteTextResolvedFile（tmp+rename、事前条件で lstat 検査あり）を使っており、
+ * lowFs.writeTextFile もこのガードも呼ばない。
  */
 async function assertNotSymlinkBeforeWrite(p: string): Promise<void> {
   let pre: Awaited<ReturnType<typeof fsp.lstat>>;
@@ -3274,7 +3920,7 @@ async function assertNotSymlinkBeforeWrite(p: string): Promise<void> {
     pre = await fsp.lstat(p);
   } catch (err) {
     const code = (err as NodeJS.ErrnoException)?.code;
-    if (code === 'ENOENT') return; // ahead-of-create flow
+    if (code === 'ENOENT') return; // ahead-of-create flow （作成前のフロー）
     throw err;
   }
   if (pre.isSymbolicLink()) {
@@ -3294,6 +3940,13 @@ async function assertNotSymlinkBeforeWrite(p: string): Promise<void> {
  * narrow `kind` union. `FsStat['kind']` and `FsEntry['kind']` are
  * the same 4-value union, so a single helper keeps the
  * classification rule in one place.
+ *
+ * 日本語
+ * `Stats` または `Dirent`（どちらも同じ `isFile` / `isDirectory` / `isSymbolicLink` メソッドを持つ）を、
+ * 境界の狭い `kind` ユニオンに対応付ける。`FsStat['kind']` と `FsEntry['kind']` は同じ 4 値の
+ * ユニオンなので、1 つのヘルパーで分類規則を 1 か所にまとめておく。
+ * 【補足】引数型はメソッドだけを持つ構造的な型（structural typing）。Java のように共通インターフェースを
+ * implements していなくても、同じ形を持つオブジェクトなら渡せる。
  */
 function kindFromStatLike(s: {
   isFile(): boolean;
@@ -3310,6 +3963,8 @@ function errorCode(err: unknown): string | undefined {
   return (err as NodeJS.ErrnoException)?.code;
 }
 
+// 【補足】glob のルート失敗などで、errno を監査用の FsErrorKind に対応付ける。
+// ENOENT/ELOOP は「リンク切れ・循環リンク」とみなし symlink_escape に分類している。
 function errorKindForRealpathFailure(err: unknown): FsErrorKind {
   const code = errorCode(err);
   if (code === 'EACCES' || code === 'EPERM') return 'permission_denied';
@@ -3317,6 +3972,8 @@ function errorKindForRealpathFailure(err: unknown): FsErrorKind {
   return 'io_error';
 }
 
+// 【補足】core の書き込み API（writeTextFile / encodeTextFileContentAsync）に渡す `_meta` オブジェクトを作る。
+// 指定されたキーだけを詰め、何もなければ undefined を返す。
 function buildWriteMeta(
   opts: WriteTextFileOptions & { lineEnding?: 'crlf' | 'lf' },
 ): Record<string, unknown> | undefined {
@@ -3329,4 +3986,5 @@ function buildWriteMeta(
 
 // Re-export so routes can access the orchestrator surface from a
 // single `serve/fs/index.js` import.
+// 日本語: ルートが単一の `serve/fs/index.js` の import からオーケストレーターの機能にアクセスできるよう再エクスポートする。
 export { MAX_READ_BYTES };

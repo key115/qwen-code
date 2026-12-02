@@ -160,10 +160,13 @@ export function getTurnResultCancellation(
 //      見つからなければ、最新の所有者/結果の記録だけで判定する（owned = false）
 //   3. 所有者以降の turn_result 記録（プロンプト ID か daemonPromptId が一致するもの）を集め、
 //      最後のキャンセル結果を採る
-//   4. 結果が 1 件だけで所有者も一意なら「所有確定」として理由 'user' を信頼する
+//   4. 結果が 1 件だけで、かつ結果のプロンプト ID が一致するか所有者が一意なら「所有確定」として
+//      理由 'user' を信頼する
 //   5. 理由不明だが所有確定・一意などの厳しい条件をすべて満たすなら、確認用 ID（confirmationId =
 //      結果記録の uuid）を付けて返す（呼び出し側が後で理由を確認できるように【推測】）
-// セッション再開時に「前回のターンはユーザーが中断した」ことを UI に伝える用途で使われる。
+// 中断されたターンの継続（continue）要求時に、最後のターンがキャンセル済みかを判定するのに使われる
+// （packages/cli/src/nonInteractiveCli.ts、packages/cli/src/acp-integration/session/Session.ts の
+// #getTurnCancellation() など）。
 export function getLastApiPromptCancellation(
   history: readonly Content[],
   records: readonly ChatRecord[],
@@ -692,7 +695,7 @@ export class SessionApiHistoryAccumulator {
    * 件数はエントリと一緒にここで導出するので、`stripThoughtsFromHistory` がエントリを落としても
    * 正しく保たれる: フラグは対象の履歴と歩調を合わせてフィルタされる。
    *
-   * 【注意: 実装との差異】【推測】compressionCandidate が配列以外の truthy 値の場合、下の分岐は
+   * 【補足】【推測】compressionCandidate が配列以外の truthy 値の場合、下の分岐は
    * それを Content[] として .map() を呼ぶが、配列でなければ実行時に TypeError になると思われる。
    */
   finishSession(options: BuildApiHistoryOptions = {}): {

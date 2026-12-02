@@ -13,6 +13,14 @@
 // 以前の軽量モードの説明にあった `gh pr diff <n> --repo <o/r> > file` を引き受け、ホストのルーティング（`--host`）をコード側で処理する。
 // ページ分割の判断に必要なサイズも返すので、呼び出し元がファイルを読み直さずに済む。
 
+// 【補足】このファイルの役割: `/review` スキルの軽量モード（クロスリポジトリ PR など fetch-pr で
+// ワークツリーを作らない経路）で、PR の差分だけをファイルに保存するサブコマンド。
+// - packages/cli/src/commands/review.ts で `qwen review` 配下に登録される（fetchDiffCommand）。
+// - 呼び出し側は packages/core/src/skills/bundled/review/SKILL.md や references/posting.md の手順
+//   （再アンカー用の差分取得など）で、LLM エージェントがシェル経由で実行する。
+// - 実際の取得は lib/platform/registry.ts の getPlatformReader() が返す GitHub(gh) / Aone(a1) の
+//   リーダーに委譲する。結果は {diffPath, lines, chars} の JSON 1 行として標準出力に出す。
+
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import type { CommandModule } from 'yargs';
@@ -43,12 +51,17 @@ interface FetchDiffArgs {
   host?: string;
 }
 
+// 【補足】標準出力に JSON で返す結果。lines/chars はスキル側がページ分割して読むかどうかの判断に使う。
 export interface FetchDiffResult {
   diffPath: string;
   lines: number;
   chars: number;
 }
 
+// 【補足】処理の流れ: (1) 引数検証 → (2) 出力先検証 → (3) `.qwen/tmp` の安全確認 → (4) 認証確認
+// → (5) 差分取得 → (6) ファイル書き込み → (7) サイズを返す。安価な検査を先に済ませ、
+// 失敗が確定している呼び出しでネットワーク処理のコストを払わない順序になっている。
+// 引数エラーは TypeError として投げ、ハンドラー側で終了コード 2 に変換される。
 export function runFetchDiff(args: FetchDiffArgs): FetchDiffResult {
   // Usage errors (a malformed --repo) precede the auth gate — `gh auth
   // login` can never fix the invocation, and exit 2 is the caller's
@@ -101,6 +114,9 @@ export function runFetchDiff(args: FetchDiffArgs): FetchDiffResult {
   };
 }
 
+// 【補足】yargs のコマンド定義。CommandModule は yargs の型で、command（書式）/ describe（説明）/
+// builder（引数定義）/ handler（実行本体）を持つオブジェクト。Java でいえば picocli の @Command クラスに近い。
+// 終了コードの規約: 2 = 呼び出し方の誤り（修正して再実行すべき）、1 = 実行時エラー（認証・通信など）。
 export const fetchDiffCommand: CommandModule = {
   command: 'fetch-diff <pr_number>',
   describe: "Write a PR's full unified diff to a file",
@@ -140,6 +156,7 @@ export const fetchDiffCommand: CommandModule = {
       return;
     }
     const host = (argv as { host?: string }).host;
+    // 【補足】setGhHost() で gh CLI の接続先ホスト（GitHub Enterprise など）をプロセス全体に設定してから取得する。
     try {
       setGhHost(host);
       const result = runFetchDiff({

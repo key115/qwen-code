@@ -14,7 +14,8 @@
 // - hard/critical では memoryDiagnosticsDumper.ts で診断 JSON を書き出す。
 // - コンテナ環境を考慮し、cgroup v2/v1 のメモリ上限を読んで実効上限を決める。
 // - 掃除の連続失敗・連続無効を EventEmitter のイベントで通知する
-//   （packages/cli/src/ui/startInteractiveUI.tsx などが購読）。
+//   （現時点で本番コードの購読者は見当たらず、memoryPressureMonitor.test.ts が購読して検証している）。
+// - packages/cli/src/ui/startInteractiveUI.tsx は setInterval で定期的に performCheck() を呼ぶ。
 
 import * as os from 'node:os';
 import { readFileSync } from 'node:fs';
@@ -925,7 +926,9 @@ export class MemoryPressureMonitor extends EventEmitter {
           //   そうでなければ 0 にする。しきい値 0 分・経過 1ms なので
           //   microcompact.ts の evaluateTimeBasedTrigger() が必ず発火し、'idle' 経路で
           //   古いツール結果とメディアが消去される（メモリ逼迫時の強制圧縮）。
-          //   ユーザーが無効化している場合は idle 経路が動かず、サイズ基準の経路のみになる。
+          //   ユーザーが無効化している場合は idle 経路が動かず、サイズ基準の経路だけが評価される
+          //   （ただしその場合サイズ経路も toolResultsTotalCharsThreshold を明示設定していなければ
+          //   無効なので、実質何も消去されない）。
           // - preserveReadFileResult: 管理対象のメモリファイル（QWEN.md 等）を読んだ
           //   read_file 結果は消さずに残す。
           const result = microcompactHistory(

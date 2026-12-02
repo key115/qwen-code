@@ -24,6 +24,28 @@
 //      from every agent at once. See `lib/diff-plan.ts`.
 //   6. Emit a single JSON report describing the resulting state, which the
 //      LLM reads to drive the rest of Step 1.
+//
+// 日本語
+// `qwen review fetch-pr`: PR レビューの作業状態を、決定的な（同じ入力なら同じ結果になる）1 回の処理で準備する。
+//   1. 以前に中断された実行が残した古いワークツリー/ブランチを片付け、新しい実行をまっさらな状態から始める。
+//   2. `git fetch <remote> pull/<n>/head:qwen-review/pr-<n>` で PR の HEAD を一意なローカル ref に取り込む
+//      （`gh pr checkout` と違い、利用者の作業ツリーを変更しない）。
+//   3. `gh pr view ...` でメタデータ（head/base のブランチ名、head SHA、差分統計、別リポジトリからの PR か）を取得する。
+//   4. `git worktree add` で `.qwen/tmp/review-pr-<n>` に一時的なワークツリーを作り、後続ステップを隔離して実行できるようにする。
+//   5. レビュー対象の差分を `.qwen/tmp/qwen-review-pr-<n>-diff.txt` に保存し、チャンクに分割する。
+//      レビューエージェントは自分で `git diff` を実行せず、チャンクの行範囲を `read_file` で読む。
+//      Shell ツールは 30 000 文字で永続化（ファイル退避）に切り替えるが、モデルに返すのは先頭と末尾の
+//      約 4 000 文字のプレビューだけなので、大きな差分の大半がすべてのエージェントから見えなくなるためである。
+//      `lib/diff-plan.ts` を参照。
+//   6. 結果の状態を表す JSON レポートを 1 つ出力する。LLM はそれを読んで Step 1 の残りを進める。
+//
+// 【補足】このファイルの役割: `qwen review` スキル（/review）の Step 1 で LLM が実行する
+// サブコマンド `fetch-pr` の実装。PR を取得してワークツリーを作り、差分と分割計画（plan）を
+// JSON レポートとして書き出す。--since による増分レビュー、--resume による中断再開、
+// --deadline による時間予算、prebuild（CI での依存インストール）もここで処理する。
+// サブコマンドは packages/cli/src/commands/review.ts で `.command(fetchPrCommand)` として yargs に登録される。
+// 関連: ./lib/diff-plan.ts（チャンク分割）、./lib/report.ts（レポート生成）、
+// ./lib/incremental-scope.ts（増分スコープ）、../../services/review-worktree-lease.ts（ワークツリーのリース管理）。
 
 import type { CommandModule } from 'yargs';
 import { atomicWriteFileSync } from '@qwen-code/qwen-code-core/utils/atomicFileWrite.js';
@@ -138,6 +160,7 @@ import {
 import { recordedSeverityFloor } from './lib/authorization.js';
 import { parseRemoteUrl } from './lib/remote-match.js';
 
+// 【補足】`gh pr view --json ...` の結果のうち、このコマンドが使うフィールド（PR のメタデータ）。
 interface PrMetadata {
   headRefName: string;
   headRefOid: string;
@@ -147,25 +170,32 @@ interface PrMetadata {
   changedFiles: number;
   isCrossRepository: boolean;
   authorAssociation?: string;
-  /** The PR description, fetched only to detect the author's language. */
+  /** The PR description, fetched only to detect the author's language. （PR の説明文。作者の言語を判定するためだけに取得する） */
   body?: string;
 }
 
+// 【補足】yargs が解析した `fetch-pr` のコマンドライン引数。位置引数は snake_case、
+// オプションは yargs が camelCase に変換した名前で入る。
 interface FetchPrArgs {
   pr_number: string;
   owner_repo: string;
   remote: string;
   out: string;
   host?: string;
-  /** yargs camelCases `--max-chunk-lines`; the snake_case form does not exist. */
+  /** yargs camelCases `--max-chunk-lines`; the snake_case form does not exist. （yargs は `--max-chunk-lines` を camelCase にするので、snake_case 形は存在しない） */
   maxChunkLines: number;
   effort?: ReviewEffort;
-  /** `--deadline`: minutes, or `none`; omitted for the tier's default wall. */
+  /** `--deadline`: minutes, or `none`; omitted for the tier's default wall. （`--deadline`: 分数または `none`。省略時はティアの既定の制限時間） */
   deadline?: string;
   /**
    * The incremental anchor — the head the last clean round reviewed. Typed
    * as possibly-repeated because yargs collapses a repeated flag into an
    * array and the recovery flow can produce one; `runFetchPr` normalizes.
+   *
+   * 日本語
+   * 増分レビューの起点（アンカー）。前回の問題なしラウンドがレビューした head。
+   * yargs は繰り返し指定されたフラグを配列にまとめ、復旧フローがそれを生む可能性があるため、
+   * 複数指定ありうる型にしている。正規化は `runFetchPr` が行う。
    */
   since?: string | string[];
   /**
@@ -175,6 +205,13 @@ interface FetchPrArgs {
    * the run epoch every fence keys on — and re-announce the existing report.
    * When the state does not match, fall through to a fresh fetch; the flag
    * never fails a run that could start over.
+   *
+   * 日本語
+   * 状態がまだ一致する（ワークツリーが `fetchedSha` にあり、差分のバイトが変わっておらず、
+   * リモートの head も動いていない）なら、このプラン（plan）パスで中断した実行を続行する。
+   * ワークツリーは保持し、プランは書き直さない（プランの mtime は各種フェンスが基準にする
+   * 実行開始時刻（run epoch）であるため）。そして既存レポートを再度通知する。
+   * 状態が一致しなければ新規取得にフォールバックする。最初からやり直せる実行をこのフラグが失敗させることはない。
    */
   resume?: boolean;
   /**
@@ -189,12 +226,26 @@ interface FetchPrArgs {
    *
    * Omitted for an anchor nobody certified — a cache written before the
    * field. That is a mismatch, not a pass.
+   *
+   * 日本語
+   * `--since` のアンカーを「誰が」認証したか。キャッシュ内でアンカーの隣にある `lastModelId`、
+   * またはマーカーの `sha` の隣にある `model`。値はそのまま受け渡す。
+   * オーケストレーター（LLM 側）はこれを何とも比較しない。プロンプト文で指示した比較は
+   * 飛ばされうるし、そもそも両者は同じ種類の文字列ですらない（`{{model}}` は素の
+   * `config.getModel()`、CLI が書くのはプロバイダー修飾付きの名前）からである。
+   * 判定はここ（`certifierMatchesRound`）で行い、これはマーカー復旧の判定と同じ関数である。
+   *
+   * 誰も認証していないアンカー（このフィールド追加前に書かれたキャッシュ）では省略される。
+   * それは「一致」ではなく「不一致」として扱う。
    */
   sinceModel?: string | string[];
 }
 
+// 【補足】`fetch-pr` が書き出す JSON レポートの型。PlanReport（差分プランの共通部分）に
+// PR 固有のフィールドを交差型（`&`、Java の継承に近いが型の合成）で追加している。
+// 後続のサブコマンド（compose-review, cleanup, agent-prompt など）がこのファイルを読む。
 type FetchPrResult = PlanReport & {
-  /** The review's effort, recorded so the roster reads one value everywhere. */
+  /** The review's effort, recorded so the roster reads one value everywhere. （レビューの effort。ロスター（担当表）がどこでも同じ値を読めるよう記録する） */
   effort?: ReviewEffort;
   prNumber: string;
   ownerRepo: string;
@@ -205,16 +256,28 @@ type FetchPrResult = PlanReport & {
    * When this review window opened (ISO-8601). `cleanup` audits the PR for
    * writes by the current user inside [fetchedAt, cleanup) that did not go
    * through `qwen review submit` — the submit-only contract's tripwire.
+   *
+   * 日本語
+   * このレビュー期間が始まった時刻（ISO-8601）。`cleanup` は [fetchedAt, cleanup) の間に
+   * 現在のユーザーが `qwen review submit` を経由せずに PR へ書き込んでいないかを監査する。
+   * 「投稿は submit 経由のみ」という契約の検知装置（tripwire）である。
    */
   fetchedAt: string;
   /**
    * Earliest `fetchedAt` across drift restarts of the SAME PR (the head-drift
    * rule reruns fetch-pr, overwriting this report). Cleanup audits from here,
    * so a write made during an abandoned attempt stays inside the window.
+   *
+   * 日本語
+   * 同じ PR の head ずれ（drift）による再起動をまたいだ最も早い `fetchedAt`
+   * （head ずれのルールは fetch-pr を再実行し、このレポートを上書きする）。
+   * cleanup はここから監査するので、放棄した試行中の書き込みも監査範囲に残る。
    */
   auditSince: string;
   /** GitHub host this PR lives on (Enterprise), null for github.com — so the
-   * cleanup audit queries the same host the review did. */
+   * cleanup audit queries the same host the review did.
+   * （この PR がある GitHub ホスト（Enterprise）。github.com なら null。
+   * cleanup の監査がレビューと同じホストに問い合わせるため） */
   host: string | null;
   worktreePath: string;
   baseRefName: string;
@@ -227,6 +290,11 @@ type FetchPrResult = PlanReport & {
    * base — the work already landed (a merge resolved everything away, or the
    * PR was superseded). Reviewing it would review nothing; the skill stops and
    * says so instead of fanning out agents over zero hunks.
+   *
+   * 日本語
+   * merge-base との差分が「空」であること。ブランチのツリーがベースとバイト単位で同一で、
+   * 作業はすでに取り込まれている（マージで全部解消された、または PR が置き換えられた）。
+   * レビューしても何も対象がないので、スキルはハンク 0 個に対してエージェントを展開せず、停止してその旨を伝える。
    */
   emptyDiff?: boolean;
   /**
@@ -245,6 +313,22 @@ type FetchPrResult = PlanReport & {
    * exactly as it did before the prebuild existed. Absent entirely when no
    * prebuild was asked for or its session-shell cover is absent (every local
    * run) and on an empty diff, where the skill stops before any agent runs.
+   *
+   * 日本語
+   * この実行が prebuild を要求したとき（CI のレビューワークフローが設定する
+   * `QWEN_REVIEW_PREBUILD`、issue #10108）、prebuild がワークツリーに何をしたか。
+   * これは Agent 7 自身の `build-test --install --build-only` を、どのエージェントも開始する前に、
+   * どのエージェントの予算にも含めずにここで実行するものである。
+   * `installed: true` はツリーに完全な `node_modules`（npm 自身のマーカーで、Agent 7 が読むゲート）が
+   * あること、`built: true` はスコープ内のビルド閉包もコンパイル済みであることを示す。
+   * そのためプローブは Agent 7 の完了前にテストを実行できる。ただし Agent 7 自身のビルド実行中に、
+   * その閉包内のワークスペースに対して実行してはならない。パッケージごとのビルドスクリプトは
+   * 再コンパイル前に `dist` を消すので、その間に再ビルド中の兄弟パッケージを import すると、
+   * 存在しないか不完全な `dist` を参照してしまう。このようなツリーでは Agent 7 のインストールは
+   * 何もしない（ビルドは再コンパイルする）。それ以外の結果は `note` を持ち、レビューは
+   * prebuild が存在しなかった頃とまったく同じ動きをする。
+   * prebuild が要求されていない、またはセッションシェルのカバーがない場合（すべてのローカル実行）、
+   * およびエージェント起動前にスキルが停止する空差分の場合は、このフィールド自体がない。
    */
   dependencies?: WorktreeDependencies;
   /**
@@ -253,15 +337,21 @@ type FetchPrResult = PlanReport & {
    * collapsed this one to a residual, and the description likely narrates work
    * that is already on the base branch. The review scope is the RECOMPUTED
    * diff; the body's claims about the rest are description-of-history.
+   *
+   * 日本語
+   * 再計算した merge-base 差分が、GitHub が表示する PR の統計よりはるかに小さい。
+   * 作者の最後のリベース以降に重複する PR がマージされ、この PR は残りかすに縮んでいて、
+   * 説明文はすでにベースブランチにある作業を語っている可能性が高い。
+   * レビュー範囲は「再計算した」差分であり、残りについての本文の記述は履歴の説明にすぎない。
    */
   collapsedFromUpstream?: boolean;
-  /** Merge-base of the PR head and its base branch — the diff's left side. */
+  /** Merge-base of the PR head and its base branch — the diff's left side. （PR の head とベースブランチの merge-base。差分の左側） */
   mergeBaseSha: string | null;
-  /** True when the base branch could not be fetched; `mergeBaseSha` may be stale. */
+  /** True when the base branch could not be fetched; `mergeBaseSha` may be stale. （ベースブランチを取得できなかったとき true。`mergeBaseSha` が古い可能性がある） */
   baseFetchFailed: boolean;
-  /** Project-relative path to the captured diff (null if capture or planning failed). */
+  /** Project-relative path to the captured diff (null if capture or planning failed). （保存した差分のプロジェクト相対パス。取得かプラン作成に失敗したら null） */
   diffPath: string | null;
-  /** Absolute path — `read_file` rejects relative paths. Agents use this. */
+  /** Absolute path — `read_file` rejects relative paths. Agents use this. （絶対パス。`read_file` は相対パスを拒否するので、エージェントはこちらを使う） */
   diffPathAbsolute: string | null;
   /**
    * SHA-256 of the captured diff's raw bytes — the identity of WHAT this run
@@ -272,6 +362,14 @@ type FetchPrResult = PlanReport & {
    * input re-runs; the checkpoint key is content, never a path or a
    * timestamp. No reader exists at THIS commit. Null when no diff was
    * captured.
+   *
+   * 日本語
+   * 保存した差分の生バイトの SHA-256。この実行が「何を」レビューするかの識別子で、
+   * 差分ファイルを書き出したのと同じバッファからハッシュする（`diffHashOf` の方針:
+   * 読み込みは 1 回だけで、TOCTOU（確認と使用の間の競合）の隙がない）。
+   * スタックの次の PR で入る `--resume` の下準備で、その判定はこれをディスク上の差分ファイルと比較する。
+   * 不一致は入力が変わったことを意味し、入力が変われば再実行する。チェックポイントのキーは内容であって、
+   * パスやタイムスタンプではない。このコミット時点では読み手は存在しない。差分を取得していなければ null。
    */
   diffSha256: string | null;
   /**
@@ -280,9 +378,15 @@ type FetchPrResult = PlanReport & {
    * renders the posted body bilingually, English first with the full Chinese
    * version collapsed; the skill mirrors the format on inline comments. A
    * local review's plan has no such field: nothing is posted there.
+   *
+   * 日本語
+   * PR の説明文に漢字（Han 文字）が含まれるとき true（作者が中国語で書いている）。
+   * `compose-review` はこのレポート（`planPath`）からこれを読み、投稿本文を二言語で描画する
+   * （英語を先に、中国語の全文は折りたたみ）。スキルはインラインコメントでも同じ形式にする。
+   * ローカルレビューのプランにはこのフィールドはない（何も投稿しないため）。
    */
   prDescriptionHasHan: boolean;
-  /** Source diff lines in the full merge-base range, including on an incremental round. */
+  /** Source diff lines in the full merge-base range, including on an incremental round. （merge-base 範囲全体のソース差分行数。増分ラウンドでも全体の値） */
   fullSrcDiffLines?: number;
   /**
    * The model this ROUND started under — the runtime identity at capture
@@ -303,6 +407,22 @@ type FetchPrResult = PlanReport & {
    * the CLI was upgraded between the two — and on a runtime that publishes no
    * model id at all, the runtime side of the comparison is empty too, so the
    * pair is certified by the same declared fallback as before this field.
+   *
+   * 日本語
+   * この「ラウンド」が開始したときのモデル（取得時点の実行時の識別子）。フローの他の場所では
+   * 誰も覚えていないので、ここに刻印しておく。
+   *
+   * `compose-review` は投稿するアンカーを、そのレビューを行ったモデルで認証する。他の情報源は
+   * compose/submit 時に読む `QWEN_CODE_MODEL` だけだが、この環境変数はセッションの「現在の」モデルを追う。
+   * ドキュメントにある後から投稿するフロー（A でレビュー → `/model` で B に切替 → 「コメントを投稿」）では、
+   * A がレビューした範囲を B として認証してしまい、B での次のラウンドは B がレビューしていない
+   * コードを越えて `sha..HEAD` に範囲を絞っていた。差分取得時に刻んだ値だけが、それが表す作業から
+   * ずれることのない唯一の値である。
+   *
+   * このフィールド追加前に書かれたレポートにはない。その場合 compose はすべてのアンカーを
+   * 保留するのではなく以前の動作を保つ。レポートはラウンドの開始時に書かれ終了時に読まれるので、
+   * 刻印がないのは CLI がその間にアップグレードされたことを意味する。また、モデル ID を
+   * 公開しないランタイムでは比較の実行時側も空なので、このフィールド以前と同じ既定のフォールバックで認証される。
    */
   reviewModelId?: string;
   /**
@@ -321,6 +441,20 @@ type FetchPrResult = PlanReport & {
    * the record exists and is sound (mode-aware, `.gitattributes`-aware,
    * refusing an added-file pair) when the consumer lands on the `--since`
    * path. Until then this field is groundwork, not rebase survival.
+   *
+   * 日本語
+   * このラウンドの内容判定（content-verdict）候補を書き出した場所。プランが対象とする全ファイルの
+   * ファイルごとの `(base, head)` blob ペアとコミットアンカーを含む。Step 8 で high effort の
+   * 問題なし終了時に（`cache-commit` 経由で）レビューキャッシュへ昇格させる。
+   * 記述すべき差分がない、blob 一覧の取得に失敗した、書き込みが拒否された場合は存在せず、
+   * いずれも stderr に理由が出る。
+   *
+   * このコミット時点では「生成側のみ」であり、以前のドキュメントは機能が出荷済みのように読めたので
+   * この区別は重要である。`fileVerdicts` を読み戻すものはまだない。受け渡し先は `rescope --cache` の
+   * 予定だったが `rescope` は削除され、そのスコープ処理は `fetch-pr --since` に移った。
+   * したがって現在もリベースはフルレビューに劣化する。ペアが提供するのは、消費側が `--since` 経路に
+   * 入ったときに記録が存在し健全である（モード対応、`.gitattributes` 対応、追加ファイルのペアは拒否）ことであり、
+   * それまではリベース耐性ではなく下準備である。
    */
   cacheCandidatePath?: string;
   /**
@@ -368,10 +502,47 @@ type FetchPrResult = PlanReport & {
    * reader keys the degraded flow on that, never on the reason — a single
    * field meaning both is what renamed deterministic refusals into the
    * class the skill retries.
+   *
+   * 日本語
+   * `--since <sha>` が渡されたときに存在する、増分レビューのスコープ判定結果。オーケストレーターが
+   * アンカーに対して手作業で git を実行しないよう、ここで検証する。
+   * `upToDate` なしの `effective: true` は、このレポートの差分とプランが merge-base 範囲全体ではなく、
+   * アンカー以降に変わった部分に絞り込まれていることを意味する。
+   * `upToDate: true` はアンカー以降に何も入っていない（アンカーが head である、またはその後のコミットが
+   * バイトを変えない）ことを意味し、ベースを参照せずに証明できるアンカーについての事実である。
+   * このとき差分とプランは範囲「全体」を対象にする。最新のアンカーを越えて続くフロー
+   * （モデル変更、`--comment`）はフルレビューを行うからである。その範囲を取得できなかった場合
+   * `diffPath` は null で、それらのフローは通常の劣化状態として読み、ラウンドを止めるフローはプランを必要としない。
+   * `effective: false` はアンカーを拒否した理由を持ち、どの理由も「原因」を表す:
+   *   - リベースや force-push（`not-an-ancestor`）
+   *   - この履歴が知らない sha（`unknown-commit`）
+   *   - merge base より古く、PR の差分より「広い」範囲になってしまうアンカー（`behind-merge-base`）
+   *   - 範囲の切り詰め判定に使うには古すぎる merge base（`base-untrusted`）
+   *   - 例外を投げた取得、またはベース側の失敗（ベース取得や merge-base 解決）（`capture-failed`）
+   *   - 分割を拒否した分割器（`partition-failed`）
+   *   - 公開できるものが何も見つからなかった絞り込み（`nothing-to-narrow`）
+   * 最後のものが存在するのは、スコープを PR 自身の差分と照合するのではなく、PR の差分「から」組み立てるからで、
+   * 組み立てが拒否しうるすべての形を意図的に同じ扱いにしている。例: 「指摘に従って元に戻した」ラウンドで
+   * 行をベースと同じに戻したため、PR が戻したファイルをもう表示しない場合（PR がまだ持つファイルは
+   * 拒否せずセクション全体を公開する）、どちらかの側の取得バイトが UTF-8 として正しくない場合、
+   * パーサーが読めない差分の場合、そしてフェイルクローズ（安全側に倒す）の拒否、すなわち 2 つの取得が
+   * 同じ変更を異なるキーで表す（パスやリネームを Git が 2 つの範囲で異なって解決する）ため、
+   * 絞り込むと PR の差分が表示する変更を落としてしまう場合。いずれも範囲全体を保つ（広くはなるが、誤りにはならない）。
+   * Aone ではアンカーの祖先関係に基づく 2 つの理由（`not-an-ancestor`, `behind-merge-base`）は発生しない。
+   * AGit-Flow の更新は head をその場で amend してキャッシュした sha を孤立させるので、アンカーは
+   * 祖先関係なしで判定され（設計 D7）、2 つの head の差分を更新の差分として読む。
+   *
+   * プランが存在するかどうかは別の事実で、それは `diffPath` で表す。null はこのラウンドに
+   * レビューすべき差分がないことを意味し、アンカーを拒否した理由は問わない。読み手は劣化フローの判断を
+   * 理由ではなくこちらで行う。1 つのフィールドに両方の意味を持たせたことが、決定的な拒否を
+   * スキルが再試行する種類のものに取り違えさせた原因だった。
    */
   incremental?: IncrementalDecision;
 };
 
+// 【補足】増分レビュー（--since）の判定結果。FetchPrResult.incremental に入り、
+// レポート JSON の一部として後続ステップ（budget.ts の isFixAuditRound など）が読む。
+// reason はリテラル型のユニオン（Java の enum に近いが、実体はただの文字列）。
 export interface IncrementalDecision {
   since: string;
   effective: boolean;
@@ -395,6 +566,14 @@ export interface IncrementalDecision {
    * covers every one of them and never a byte the PR's diff does not
    * display, while the anchor range can carry hunks an undo round netted
    * out of the PR's diff.
+   *
+   * 日本語
+   * 公開したスコープを組み立てた範囲の左側（完全な sha）。レポートの差分が絞り込み済みスコープである
+   * とき（`effective` かつ `upToDate` でない）にだけ存在する。独自に範囲を再計算する下流の消費者が読む
+   * （Agent 7 のテスト有効性プローブは `--base` をその指示に埋め込む）。これはアンカーではなく常に merge base である。
+   * 公開されるハンクは `mergeBase..head` のハンクとバイト単位で同一なので、その範囲はすべてのハンクを含み、
+   * PR の差分が表示しないバイトは含まない。一方アンカーからの範囲は、元に戻したラウンドが PR の差分から
+   * 相殺したハンクを含みうる。
    */
   diffBase?: string;
   /**
@@ -403,6 +582,12 @@ export interface IncrementalDecision {
    * `interaction[]` are still-clean files the one-hop widening pulled back
    * in, each with the edges that did it, so a chunk brief can point its agent
    * at the seam rather than order a from-scratch re-review.
+   *
+   * 日本語
+   * 公開したスコープにどのファイルが含まれ、その理由は何か。スコープが絞り込み版のときだけ存在する。
+   * `deltaFiles` はこのラウンドが変更したファイル、`interaction[]` は 1 ホップの拡張で引き戻した
+   * 変更なしのファイル（それぞれ引き戻した依存エッジ付き）。これによりチャンクの指示は、
+   * 一から再レビューさせるのではなく、エージェントに境目（seam）を示すことができる。
    */
   scope?: IncrementalScope;
   /**
@@ -411,28 +596,43 @@ export interface IncrementalDecision {
    * is what flips the round to the fix-audit shape: the territory fan-out
    * regardless of the narrowed delta's size (`isFixAuditRound` in
    * budget.ts) and the posture-narrowed reverse-audit schedule.
+   *
+   * 日本語
+   * 取得時に Critical のみ（#10104）と判定されたときの、このラウンドの投稿姿勢（posture）。
+   * 有効なスコープと一緒の場合にだけ存在する。これがラウンドを修正監査（fix-audit）の形に切り替える:
+   * 絞り込んだ差分の大きさにかかわらず担当領域ごとに展開し（budget.ts の `isFixAuditRound`）、
+   * 姿勢で絞った逆方向監査のスケジュールを使う。
    */
   posture?: 'critical';
   /** Which arm resolved it: the operator's recorded floor, the round
-   *  schedule, or the latched flat-trend streak. */
+   *  schedule, or the latched flat-trend streak.
+   *  （どの条件で決まったか: 操作者が記録した下限、ラウンドのスケジュール、
+   *  またはラッチされた横ばい傾向の連続） */
   postureCause?: CriticalPostureCause;
 }
 
-/** Thrown when a probe could not answer — the git surface, not a verdict. */
+/** Thrown when a probe could not answer — the git surface, not a verdict. （プローブが答えられなかったときに投げる。判定結果ではなく、git 側が使えないことを表す） */
 class GitUnavailable extends Error {}
 
-/** The git questions the anchor ruling asks, injectable for tests. */
+/** The git questions the anchor ruling asks, injectable for tests. （アンカー判定が git に尋ねる問い。テスト用に差し替え可能） */
+// 【補足】依存性注入（DI）用のインターフェース。本番では runFetchPr 内で git を呼ぶ実装を渡し、
+// テストではフェイク実装を渡して resolveIncrementalAnchor を純粋関数として検証する。
 export interface AnchorProbe {
   /**
    * `git cat-file -e <sha>` — does this history hold that object? Bare, with
    * no `^{commit}` peel: peeling makes git answer 128 for a well-formed but
    * unknown sha, which is indistinguishable from the surface failing.
    * Commit-ness is `resolveCommit`'s job.
+   *
+   * 日本語
+   * `git cat-file -e <sha>`: この履歴がそのオブジェクトを持っているか。`^{commit}` で剥がさず素のまま問う。
+   * 剥がすと、形式は正しいが未知の sha に対して git は 128 を返し、git 自体の失敗と区別できなくなる。
+   * コミットかどうかの判定は `resolveCommit` の役目。
    */
   commitExists(sha: string): boolean;
-  /** `git merge-base --is-ancestor <a> <b>` — is it behind the fetched head? */
+  /** `git merge-base --is-ancestor <a> <b>` — is it behind the fetched head? （取得した head より後ろ（祖先）にあるか） */
   isAncestor(a: string, b: string): boolean;
-  /** `git rev-parse <sha>^{commit}` — the full sha, for the head comparison. */
+  /** `git rev-parse <sha>^{commit}` — the full sha, for the head comparison. （head との比較用に完全な sha を得る） */
   resolveCommit(sha: string): string | null;
 }
 
@@ -481,6 +681,48 @@ export interface AnchorProbe {
  * it guards a capture against a stale base, not a lineage. The existence
  * checks also stay: an anchor the object store does not hold (a fresh
  * clone) cannot be diffed against.
+ *
+ * 日本語
+ * 増分レビューのアンカーを、取得した履歴に照らして判定する。git 操作はプローブ側にあり、この関数自体は
+ * 純粋である。以前はスキル（SKILL）がオーケストレーターにまさにこれらの確認を手作業で行わせていたが、
+ * 手作業の確認は実行時に飛ばされうるためである。16 進の許可リスト確認を最初に行うので、マーカーや
+ * キャッシュから復元したアンカーがフラグのような形で git に渡されることはない。
+ *
+ * `diffBase` は差分の範囲を始める完全な sha。差分を全範囲のままにすべきとき（アンカー拒否、
+ * またはすでに head にある）は null。
+ *
+ * `mergeBase` の `sha` が解決されていれば、それが切り詰め（clamp）の基準になる。head の祖先だが
+ * merge base より「古い」アンカーは、PR 自身の差分より厳密に「広い」範囲（`anchor..head` = PR +
+ * ベース履歴の一部）になってしまう。すでに取り込まれたハンクを再レビューし、そのコメントは GitHub の
+ * PR 差分のどのハンクにも入らず、1 件でもあると Create Review 呼び出し全体が 422 になる。
+ * これは悪意がなくても起こる（ラウンドの間に PR ブランチのコミットがベースに入ると、merge base が
+ * キャッシュしたアンカーを越えて進む）。`sha` が null なら切り詰めは省略する（取得経路のベース非依存の設計と一貫）。
+ * ただし `fetchFailed` でも sha を解決できたベースはアンカーを拒否する。その場合、切り詰めは古い可能性のある
+ * ローカル ref から解決したベースで判定することになり、ここにある兄弟のガード（`isEmptyDiff`,
+ * `isCollapsedFromUpstream`）はいずれもその状態で判定せず辞退しているからである。
+ * `{fetchFailed: true, sha: null}` はその状態ではない（判定すべき切り詰めがそもそもなく、差分範囲にベースは不要）。
+ *
+ * `noAncestry` は AGit-Flow のルール（Aone、設計 D7）。AGit-Flow では CR の更新は 1 つのコミットを
+ * その場で「amend」する。amend 後の H2 の親は H1 の親であって H1 自身ではないので、古い head は孤立し、
+ * 「アンカーが head の後ろにある」テストは「すべての」更新で失敗する。（更新が新しい master への
+ * リベースも伴うと merge base がキャッシュした head を越えるので、切り詰めも失敗する。純粋な amend なら通る。）
+ * どちらも問わない。取得後は両方の head がローカルにあるので、`anchor..head` がそのまま更新の差分になる
+ * （純粋な amend なら amend した行そのもの。作者が新しい master にもリベースしていれば、範囲にリベースの
+ * ずれも含まれる。絞り込みの結合処理はそれを変更ファイルの判定にしか使わず、ずれのバイトを公開スコープに
+ * 入れない。ずれが CR の差分外のファイルに及べば `nothing-to-narrow` で全範囲にフォールバックする）。
+ * 公開スコープは依然として絞り込みステップが PR 自身の差分から組み立てるので、プラットフォームが
+ * 表示しないハンクは含まない。`base-untrusted` の拒否も残る（これは系譜ではなく、古いベースに対する取得を守る）。
+ * 存在確認も残る: オブジェクトストアにないアンカー（新しいクローン）とは差分を取れない。
+ *
+ * 【補足】判定の流れ（上から順に早期 return）:
+ *   1. 形式不正または存在しない → unknown-commit
+ *   2. コミットに解決できない → unknown-commit
+ *   3. head と同じ → upToDate（範囲は全体のまま）
+ *   4. head の祖先でない（noAncestry 時は省略）→ not-an-ancestor
+ *   5. ベース取得失敗だが sha あり → base-untrusted
+ *   6. merge base より古い（noAncestry 時は省略）→ behind-merge-base
+ *   7. それ以外 → effective（diffBase = 解決済み sha）
+ * 呼び出し元はこのファイルの runFetchPr()（--since 処理部）。
  */
 export function resolveIncrementalAnchor(
   rawSince: string,
@@ -495,10 +737,18 @@ export function resolveIncrementalAnchor(
   // cased value was echoed back, so a recovery flow re-deriving the anchor
   // from the report was refused again every round. Normalise once, here, so
   // the CLI path and the marker path still share one predicate.
+  //
+  // 日本語
+  // git は 16 進を大文字小文字を区別せずに解決する。大文字の sha を貼り付けた操作者（そう表示する UI もある）は、
+  // 以前はプローブ実行前に「履歴に存在しない」という理由で拒否され、しかも大文字のまま値がレポートに返されたので、
+  // レポートからアンカーを導き直す復旧フローは毎ラウンド再び拒否されていた。
+  // ここで一度だけ正規化し、CLI 経路とマーカー経路が同じ判定条件を共有し続けるようにする。
   const since = rawSince.toLowerCase();
   // The SAME shape predicate the ledger marker applies, imported rather than
   // restated: an anchor the marker will not carry must not be one the fetch
   // accepts, or the cache path and the marker path drift apart.
+  // 日本語: 台帳（ledger）のマーカーが使うのと「同じ」形式判定を、書き直さずに import して使う。
+  // マーカーが保持しないアンカーを fetch が受け入れてはならず、そうでないとキャッシュ経路とマーカー経路が食い違う。
   if (!SHA_RE.test(since) || !probe.commitExists(since)) {
     return {
       incremental: { since, effective: false, reason: 'unknown-commit' },
@@ -511,6 +761,13 @@ export function resolveIncrementalAnchor(
   // probe reports as an unavailable git surface, so the anchor was called
   // transient and retried forever. Resolving first turns that whole class
   // into what it is: an anchor this history holds no commit for.
+  //
+  // 日本語
+  // 祖先関係より「先に」コミットかどうかを確認する。コミット以外の既存オブジェクト（キャッシュやマーカーに
+  // 入った blob の sha）は `cat-file -e` を通過し、それについて `merge-base --is-ancestor` を問うと
+  // 「いいえ」ではなく「エラー」になる。祖先プローブはそれを git が使えない状態として報告するので、
+  // アンカーは一時的な失敗とみなされ永遠に再試行されていた。先に解決することで、この種類全体を本来の姿、
+  // すなわち「この履歴にコミットが存在しないアンカー」として扱える。
   const resolved = probe.resolveCommit(since);
   if (resolved === null) {
     return {
@@ -529,6 +786,12 @@ export function resolveIncrementalAnchor(
   // at all under `noAncestry` — see the docstring's AGit-Flow paragraph:
   // an amend orphans the cached head, so the test would fail for every
   // update, and the two heads' diff is the update's delta anyway.
+  //
+  // 日本語
+  // 祖先関係は「解決済みの」コミットについて問うので、コミット以外がここに届くことはもうなく、
+  // ここでのエラーは本当に git 側の問題である。`noAncestry` のときはまったく問わない（docstring の
+  // AGit-Flow の段落を参照）。amend はキャッシュした head を孤立させるので、テストはすべての更新で失敗し、
+  // しかも 2 つの head の差分はどのみち更新の差分そのものだからである。
   if (!options.noAncestry && !probe.isAncestor(resolved, fetchedSha)) {
     return {
       incremental: { since, effective: false, reason: 'not-an-ancestor' },
@@ -543,6 +806,16 @@ export function resolveIncrementalAnchor(
   // below assembles the published scope from the base-derived full capture,
   // and a base the run flagged possibly-stale is one every sibling guard
   // declines to rule on.
+  //
+  // 日本語
+  // ベースが実際に解決されたときだけ判定する。`sha: null` なら古かろうがなかろうが判定すべき切り詰めはなく、
+  // docstring の「null の `sha` は切り詰めを省略する」が成り立つ。差分範囲にベースはまったく不要なので、
+  // ベースブランチが削除・改名されても有効なアンカーのスコープを失わせてはならない。
+  // これは祖先テストでは「ない」ので `noAncestry` 下でも発火する。下の絞り込みは公開スコープを
+  // ベースから導いた全体取得から組み立てるが、実行が「古いかもしれない」と印を付けたベースは、
+  // 兄弟のガードがどれも判定を辞退するものだからである。
+  // 【補足】`?.` はオプショナルチェーン（mergeBase が null/undefined なら全体が undefined になり例外にならない）。
+  // `!= null` は null と undefined の両方を弾く（Java の null チェックより範囲が広い）。
   if (mergeBase?.fetchFailed && mergeBase.sha != null) {
     return {
       incremental: { since, effective: false, reason: 'base-untrusted' },
@@ -556,6 +829,13 @@ export function resolveIncrementalAnchor(
   // CR's files and the narrowing join could still scope (it reads the
   // delta for its file list only, so no drift byte is published; drift
   // beyond the CR's files falls back to the full range there anyway).
+  //
+  // 日本語
+  // 切り詰め（clamp）。`noAncestry` 下では兄弟の祖先テストと一緒に省略する。新しい master への
+  // リベースでは merge base がキャッシュした head を「越えて」進むので、amend とリベースを伴う
+  // すべての更新で切り詰めが発火してしまう。そこでアンカーを退役させると、ずれが CR のファイル内に収まり
+  // 絞り込みの結合処理がまだスコープを作れる場合でも全範囲を払うことになる（結合処理は差分をファイル一覧にしか
+  // 使わないのでずれのバイトは公開されず、CR のファイル外に及ぶずれはそこで結局全範囲にフォールバックする）。
   if (
     !options.noAncestry &&
     mergeBase?.sha != null &&
@@ -569,7 +849,10 @@ export function resolveIncrementalAnchor(
   return { incremental: { since, effective: true }, diffBase: resolved };
 }
 
-/** Count lines of `<ref>:<path>`, or 0 if it does not exist there. */
+/** Count lines of `<ref>:<path>`, or 0 if it does not exist there. （`<ref>:<path>` の行数を数える。その ref に存在しなければ 0） */
+// 【補足】ファイル内容をバイト列（Buffer）で取得し、改行バイト 0x0a を数える。
+// 文字列にデコードしないので、UTF-8 として不正なバイナリでも数えられる。
+// 呼び出し元はこのファイル下部のプラン作成処理（buildDiffPlan に渡すコールバック）。
 function fileLineCount(ref: string, path: string): number {
   try {
     const buf = gitRaw('show', `${ref}:${path}`);
@@ -577,9 +860,10 @@ function fileLineCount(ref: string, path: string): number {
     let n = 0;
     for (const b of buf) if (b === 0x0a) n++;
     // A final line without a trailing newline still counts.
+    // 日本語: 末尾に改行のない最終行も 1 行として数える。
     return buf[buf.length - 1] === 0x0a ? n : n + 1;
   } catch {
-    return 0; // absent at this ref: created by the PR, or deleted by it
+    return 0; // absent at this ref: created by the PR, or deleted by it （この ref には存在しない: PR が作成したか、削除したファイル）
   }
 }
 

@@ -4,6 +4,15 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: フッターに表示する「ステータスライン」の内容を計算するフック本体。
+// 設定 ui.statusLine には 2 種類ある:
+//   1. type: 'command' — ユーザー指定のシェルコマンドを実行し、その標準出力（最大 2 行）を表示する。
+//      コマンドには stdin 経由でセッション情報の JSON（StatusLineCommandInput）を渡す。
+//   2. type: 'preset' — 組み込み項目（モデル名、コンテキスト使用率、ブランチ、PR 番号など）を
+//      ui/statusLinePresets.ts で組み立てて表示する。未設定時の既定はこちら。
+// 呼び出し元: ui/hooks/use-ink-status-line.ts の useStatusLine()（Ink 版、ui/components/Footer.tsx から）と、
+// ui/opentui/opentui-footer.tsx（OpenTUI 版）が useStatusLineState() を使う。
+// 更新はポーリングではなく、状態変化（モデル切替・トークン数・vim モード等）をデバウンスして行う。
 import { useState, useEffect, useRef, useCallback } from 'react';
 import { exec, type ChildProcess } from 'child_process';
 import wrapAnsi from 'wrap-ansi';
@@ -27,6 +36,13 @@ import {
  * Structured JSON input passed to the status line command via stdin.
  * This allows status line commands to display context-aware information
  * (model, token usage, session, etc.) without running extra queries.
+ *
+ * 日本語
+ * ステータスラインのコマンドへ stdin 経由で渡す構造化 JSON 入力。
+ * これによりステータスラインのコマンドは、追加の問い合わせを行わずに状況に応じた情報
+ * （モデル、トークン使用量、セッションなど）を表示できる。
+ * 【補足】フィールド名が snake_case なのは外部スクリプト向けの公開フォーマットだから（下の worktree の
+ * コメントの通り claude-code の形式と揃えている）。
  */
 export interface StatusLineCommandInput {
   session_id: string;
@@ -52,6 +68,11 @@ export interface StatusLineCommandInput {
    * Present when the session is inside an active worktree (created by
    * `enter_worktree`). Field names mirror claude-code's StatusLine payload
    * so users can share statusline scripts across both CLIs.
+   *
+   * 日本語
+   * セッションがアクティブな worktree（`enter_worktree` で作成）内にあるときだけ存在する。
+   * フィールド名は claude-code の StatusLine ペイロードに合わせてあり、
+   * 利用者が両方の CLI でステータスライン用スクリプトを共有できる。
    */
   worktree?: {
     name: string;
@@ -94,17 +115,26 @@ interface StatusLineCommandConfig {
   // Re-run the command every N seconds so external data (git branch, quota,
   // clock) stays fresh even when no Agent state changes. Values < 1 are
   // rejected in getStatusLineConfig to avoid flooding the CLI with execs.
+  // N 秒ごとにコマンドを再実行し、エージェントの状態に変化が無くても外部データ（git ブランチ、
+  // クォータ、時計）を最新に保つ。1 未満の値は、CLI がコマンド実行で溢れないよう
+  // getStatusLineConfig で拒否する。
   refreshInterval?: number;
   // When true, ANSI color codes in the command output are preserved as-is.
   // The renderer will not apply dimColor or theme color overrides.
+  // true のとき、コマンド出力の ANSI カラーコードをそのまま保持する。
+  // 描画側は dimColor やテーマ色による上書きを行わない。
   respectUserColors?: boolean;
   // When true, the built-in context usage indicator in the footer right
   // section is hidden. Useful when the statusline already shows context info.
+  // true のとき、フッター右側にある組み込みのコンテキスト使用率インジケーターを隠す。
+  // ステータスラインがすでにコンテキスト情報を表示している場合に便利。
   hideContextIndicator?: boolean;
 }
 
 // Preset items that already render context usage. When one of them is active
 // the footer indicator would show the same information twice (issue #8695).
+// すでにコンテキスト使用量を表示するプリセット項目。これらのいずれかが有効なとき、
+// フッターのインジケーターが同じ情報を二重に表示してしまう（issue #8695）。
 const CONTEXT_PRESET_ITEM_IDS = new Set<StatusLinePresetItemId>([
   'context-used',
   'context-remaining',
@@ -118,6 +148,16 @@ const CONTEXT_PRESET_ITEM_IDS = new Set<StatusLinePresetItemId>([
  * - callers can keep the automatic indicator when their layout may clip it;
  * - when unset for a `command` status line, the indicator stays visible — the
  *   command output is opaque, so we never guess what it contains.
+ *
+ * 日本語
+ * 3 状態（true / false / 未設定）の `hideContextIndicator` 設定を解決する:
+ * - 明示的な `true`/`false` は常に優先する（利用者がどちらの挙動も強制できるように）。
+ * - 未設定の場合、すでにコンテキスト使用量を表示しているプリセットのステータスラインなら、
+ *   重複を避けるためフッターのインジケーターを隠す。
+ * - 呼び出し側は、レイアウト上ステータスラインが切れる可能性がある場合に自動インジケーターを残せる。
+ * - `command` 型で未設定の場合、インジケーターは表示したまま — コマンド出力は中身が不明なので、
+ *   何が含まれているかを推測しない。
+ * 【補足】isContextOverLimit（コンテキストウィンドウ超過）時も、警告のためインジケーターを残す。
  */
 export function resolveHideContextIndicator(
   config: StatusLineConfig | undefined,
@@ -136,12 +176,17 @@ export function resolveHideContextIndicator(
   return false;
 }
 
+// 【補足】ユニオン型。`type` プロパティ（'command' | 'preset'）で判別できる「判別可能ユニオン
+// （discriminated union）」で、`config.type === 'command'` と書くと TypeScript が型を自動で絞り込む。
 type StatusLineConfig = StatusLineCommandConfig | StatusLinePresetConfig;
 
 const debugLog = createDebugLogger('STATUS_LINE');
 // Footer's bottom row (hint/mode indicator) occupies 1 line, so the status
 // line gets at most 2 to keep the total footer height at 3 rows max.
+// フッター最下段（ヒント/モード表示）が 1 行を使うので、フッター全体の高さを最大 3 行に保つため
+// ステータスラインは最大 2 行とする。
 export const MAX_STATUS_LINES = 2;
+// 【補足】プリセットの 'pull-request-number' 項目用に、GitHub CLI（gh）で現在ブランチの PR 番号を取得するコマンド。
 const PULL_REQUEST_LOOKUP_COMMAND = 'gh pr view --json number --jq .number';
 
 function parsePullRequestNumber(stdout: string): string | undefined {
@@ -149,6 +194,9 @@ function parsePullRequestNumber(stdout: string): string | undefined {
   return /^\d+$/.test(prNumber) ? prNumber : undefined;
 }
 
+// 【補足】設定 ui.statusLine の生値を検証して StatusLineConfig に正規化する。
+// 戻り値 undefined はステータスライン無効。command 型は空コマンドや不正な refreshInterval を除外し、
+// それ以外はプリセットとして normalizeStatusLinePresetConfig() に任せる。
 function getStatusLineConfig(
   settings: LoadedSettings,
 ): StatusLineConfig | undefined {
@@ -156,6 +204,8 @@ function getStatusLineConfig(
   // `null` explicitly disables the status line; `undefined` (unset) falls
   // through to the built-in default preset below so new users get useful
   // context out-of-the-box (issue #5789).
+  // `null` はステータスラインを明示的に無効化する。`undefined`（未設定）は下の組み込み既定プリセットに
+  // フォールスルーし、新規利用者が最初から有用な情報を得られるようにする（issue #5789）。
   if (raw === null) {
     return undefined;
   }
@@ -192,6 +242,7 @@ function getStatusLineConfig(
   return normalizeStatusLinePresetConfig(raw);
 }
 
+// 【補足】UI 内部のセッション統計（camelCase）を、コマンドへ渡す JSON の metrics 部分（snake_case）へ変換する。
 function buildMetricsPayload(
   m: SessionMetrics,
 ): StatusLineCommandInput['metrics'] {
@@ -231,6 +282,17 @@ function buildMetricsPayload(
  * sets `refreshInterval` (seconds, >= 1), the command is additionally re-run
  * on a timer so external data (git branch, quota, clock) stays fresh even
  * when no Agent state has changed.
+ *
+ * 日本語
+ * ユーザーが設定したシェルコマンドを実行し、その出力をステータスラインに表示するために返すフック。
+ * コマンドは構造化 JSON のコンテキストを stdin で受け取る。
+ *
+ * 更新はデバウンス（300ms）され、無差別なポーリングではなく状態変化（モデル切り替え、新しいメッセージ、
+ * vim モードの切り替え）をきっかけに行われる。設定で `refreshInterval`（秒、1 以上）を指定すると、
+ * エージェントの状態が変わっていなくても外部データ（git ブランチ、クォータ、時計）を最新に保つため、
+ * タイマーでもコマンドを再実行する。
+ * 【注意: 実装との差異】このコメントはフックの説明だが、直後にあるのは型 StatusLineState の宣言で、
+ * フック本体は下の useStatusLineState()。また実装はコマンド型だけでなくプリセット型も扱う。
  */
 export type StatusLineState = Pick<
   UIState,
@@ -243,6 +305,11 @@ export type StatusLineState = Pick<
   | 'statusLineSettingsVersion'
 >;
 
+// 【補足】ステータスライン状態の計算本体。
+// 引数: settings（設定）、config（core の Config）、state（UIState の一部）、terminalWidth、vimMode。
+// keepAutomaticContextIndicator / availableWidth は、ステータスラインが折り返しで切れる場合に
+// コンテキストインジケーターを残すかどうかの判定に使う。
+// 戻り値: 表示行 lines と、色の扱い（useThemeColors / respectUserColors）、インジケーター非表示フラグ。
 export function useStatusLineState(
   {
     settings,
@@ -264,10 +331,12 @@ export function useStatusLineState(
   useThemeColors: boolean;
   respectUserColors: boolean;
   hideContextIndicator: boolean;
-  /** Command output is opaque and may refresh on a timer, unlike a preset. */
+  /** Command output is opaque and may refresh on a timer, unlike a preset. （コマンド出力は中身が不明で、プリセットと違いタイマーで更新され得る。） */
   commandSourced?: boolean;
 } {
   const settingsStatusLineConfig = getStatusLineConfig(settings);
+  // 【補足】UI 上の一時的な上書き設定（例: 設定ダイアログでのプレビュー【推測】）があり、型が同じなら優先する。
+  // サンドボックス有効時はコマンドを実行しない（任意シェル実行を避けるため）。
   const statusLineConfigOverride = uiState.statusLineConfigOverride;
   const statusLineConfig =
     statusLineConfigOverride &&
@@ -285,6 +354,7 @@ export function useStatusLineState(
   const hasStatusLinePreset = statusLinePreset !== undefined;
   const statusLinePresetUseThemeColors =
     statusLinePreset?.useThemeColors ?? false;
+  // 【補足】配列は参照比較になるため、useEffect の依存に使えるよう NUL 区切りの文字列キーに変換する。
   const statusLinePresetItemsKey = statusLinePreset?.items.join('\0') ?? '';
   const refreshInterval =
     statusLineConfig?.type === 'command'
@@ -298,6 +368,8 @@ export function useStatusLineState(
 
   // Keep latest values in refs so the stable doUpdate callback can read them
   // without being recreated on every render.
+  // 最新値を ref に保持し、安定した（再生成されない）doUpdate コールバックから、
+  // 毎レンダーで作り直すことなく読めるようにする。
   const uiStateRef = useRef(uiState);
   uiStateRef.current = uiState;
   const configRef = useRef(config);
@@ -318,11 +390,15 @@ export function useStatusLineState(
   // Track previous trigger values to detect actual changes.
   // Initialized with current values so the state-change effect
   // does not fire redundantly on mount.
+  // 実際の変化を検出するため、きっかけとなる値の前回値を追跡する。
+  // 現在値で初期化しておくことで、マウント時に状態変化 effect が無駄に発火しないようにする。
   const { sessionId, lastPromptTokenCount } = uiState.sessionStats;
   const { currentModel, branchName, activeWorktree, streamingState } = uiState;
   // Track only the slug — equality on the whole object would re-fire on
   // every render because `activeWorktree` is rebuilt by AppContainer's
   // useMemo each time the sidecar reloads.
+  // slug だけを追跡する。オブジェクト全体で等価判定すると、サイドカーが再読み込みされるたびに
+  // AppContainer の useMemo で `activeWorktree` が作り直されるため、毎レンダーで再発火してしまう。
   const worktreeSlug = activeWorktree?.slug;
   const totalToolCalls = uiState.sessionStats.metrics.tools.totalCalls;
   const totalLinesAdded = uiState.sessionStats.metrics.files.totalLinesAdded;
@@ -332,6 +408,9 @@ export function useStatusLineState(
   // Reasoning effort lives on the content-generator config, not uiState, so it
   // isn't a natural render trigger. Track it as a string key so the status line
   // recomputes immediately when `/effort` changes it mid-session.
+  // 推論努力度（reasoning effort）は uiState ではなくコンテンツ生成器の設定にあるので、
+  // 自然にはレンダーのきっかけにならない。文字列キーとして追跡し、セッション途中に `/effort` で
+  // 変更されたらステータスラインをすぐに再計算するようにする。
   const generationConfig = config.getContentGeneratorConfig();
   const reasoningConfig =
     generationConfig && getReasoningForDisplay(config, generationConfig);
@@ -365,9 +444,14 @@ export function useStatusLineState(
 
   // Guard: when true, the mount effect has already called doUpdate so the
   // command-change effect should skip its first run to avoid a double exec.
+  // ガード: true のときマウント effect がすでに doUpdate を呼んでいるので、
+  // コマンド変更 effect は二重実行を避けるため初回をスキップする。
   const hasMountedRef = useRef(false);
 
   // Track the active child process so we can kill it on new updates / unmount.
+  // 実行中の子プロセスを追跡し、新しい更新時やアンマウント時に kill できるようにする。
+  // 【補足】generationRef は世代番号。新しい実行のたびに増やし、古い実行のコールバックは
+  // 世代不一致で無視する（遅れて返ってきた古い出力で表示を上書きしないため）。PR 番号取得も同じ仕組み。
   const activeChildRef = useRef<ChildProcess | undefined>(undefined);
   const generationRef = useRef(0);
   const pullRequestLookupChildRef = useRef<ChildProcess | undefined>(undefined);
@@ -393,6 +477,9 @@ export function useStatusLineState(
     updatePullRequestNumber(undefined);
   }, [updatePullRequestNumber]);
 
+  // 【補足】プリセットに 'pull-request-number' がある場合、`gh pr view` を非同期に実行して PR 番号を取得する。
+  // 同じ（ディレクトリ, ブランチ）の組では再実行しない（lookupKey でキャッシュ）。
+  // 結果が届くと pullRequestNumber state が変わり、下の effect が表示を再計算する。
   const ensurePullRequestNumber = useCallback(
     (
       preset: StatusLinePresetConfig,
@@ -453,6 +540,10 @@ export function useStatusLineState(
     [clearPullRequestLookup, updatePullRequestNumber],
   );
 
+  // 【補足】ステータスラインを 1 回更新する中心処理。
+  //   - プリセット型: 実行中のコマンドがあれば kill し、データを組み立てて同期的に行を生成する。
+  //   - コマンド型: JSON 入力を組み立て、exec() で子プロセスを起動し、stdout を受けて行を更新する。
+  // 依存が少なく安定した関数にするため、最新値はすべて ref 経由で読む。
   const doUpdate = useCallback(() => {
     const preset = statusLinePresetRef.current;
     const cmd = statusLineCommandRef.current;
@@ -558,12 +649,14 @@ export function useStatusLineState(
     };
 
     // Kill the previous child process if still running.
+    // 前回の子プロセスがまだ実行中なら kill する。
     if (activeChildRef.current) {
       activeChildRef.current.kill();
       activeChildRef.current = undefined;
     }
 
     // Bump generation so earlier in-flight callbacks are ignored.
+    // 世代番号を進め、それ以前に実行中だったコールバックが無視されるようにする。
     const gen = ++generationRef.current;
 
     // exec() can throw synchronously: libuv reports a handful of spawn
@@ -571,13 +664,18 @@ export function useStatusLineState(
     // else — including EBADF, reported on macOS Node 22 in issue #3264 — is
     // thrown from ChildProcess.spawn. Without this guard the throw escapes
     // the setTimeout callback and crashes the CLI as uncaughtException.
+    // exec() は同期的に例外を投げることがある。libuv は一部の spawn エラー（EACCES、ENOENT など）を
+    // 非同期の 'error' イベントで通知するが、それ以外 — issue #3264 で macOS の Node 22 で報告された
+    // EBADF を含む — は ChildProcess.spawn から throw される。このガードが無いと例外が setTimeout の
+    // コールバックから漏れ、uncaughtException として CLI がクラッシュする。
+    // 【補足】timeout: 5000 で 5 秒を超えたコマンドは打ち切り、maxBuffer で出力は 10KB までに制限する。
     let child: ChildProcess;
     try {
       child = exec(
         cmd!,
         { cwd: cfg.getTargetDir(), timeout: 5000, maxBuffer: 1024 * 10 },
         (error, stdout) => {
-          if (gen !== generationRef.current) return; // stale
+          if (gen !== generationRef.current) return; // stale （古い実行の結果なので捨てる）
           activeChildRef.current = undefined;
           const nextLines =
             !error && stdout
@@ -591,6 +689,10 @@ export function useStatusLineState(
           // Footer re-render each periodic tick, which cuts wasted work
           // and reduces the window for Ink to miscount rows in narrow
           // terminals when `refreshInterval` runs at 1s (see #3383).
+          // 出力が変わっていなければ state 更新をスキップする — 定期実行のたびに Footer が再レンダー
+          // されるのを避けて無駄な処理を減らし、`refreshInterval` が 1 秒で動くとき狭い端末で Ink が
+          // 行数を数え間違える余地を小さくする（#3383 参照）。
+          // 【補足】setState に関数を渡し、同じ参照（prev）を返すと React は再レンダーを省略する。
           setOutput((prev) => {
             if (
               prev.length === nextLines.length &&
@@ -612,6 +714,8 @@ export function useStatusLineState(
 
     // Pass structured JSON context via stdin.
     // Guard against EPIPE if the child exits before we finish writing.
+    // 構造化 JSON コンテキストを stdin で渡す。
+    // 書き込み完了前に子プロセスが終了した場合の EPIPE（パイプ切断）エラーに備える。
     if (child.stdin) {
       child.stdin.on('error', (err) => {
         if ((err as NodeJS.ErrnoException).code !== 'EPIPE') {
@@ -623,6 +727,8 @@ export function useStatusLineState(
     }
   }, [clearPullRequestLookup, ensurePullRequestNumber]);
 
+  // 【補足】デバウンス（debounce）: 300ms 以内に連続して呼ばれた場合は最後の 1 回だけ doUpdate を実行する。
+  // ストリーミング中のトークン数更新などで頻繁に変化しても、コマンドを連打しないため。
   const scheduleUpdate = useCallback(() => {
     if (debounceTimerRef.current !== undefined) {
       clearTimeout(debounceTimerRef.current);
@@ -634,9 +740,11 @@ export function useStatusLineState(
   }, [doUpdate]);
 
   // Trigger update when meaningful state changes
+  // 意味のある状態変化があったときに更新をトリガーする。
   useEffect(() => {
     if (!statusLineCommand && !hasStatusLinePreset) {
       // Command removed — kill any in-flight process and discard callbacks.
+      // コマンドが削除された — 実行中のプロセスを kill し、コールバックを破棄する。
       activeChildRef.current?.kill();
       activeChildRef.current = undefined;
       generationRef.current++;
@@ -653,6 +761,8 @@ export function useStatusLineState(
       return;
     }
 
+    // 【補足】依存配列には設定系の値も含まれるが、実際に更新を予約するのは下のいずれかの値が変わった時だけ。
+    // 設定系の変化は下のコマンド変更 effect が担当する。
     const prev = prevStateRef.current;
     if (
       sessionId !== prev.sessionId ||
@@ -703,6 +813,9 @@ export function useStatusLineState(
 
   // File edits made during a turn bypass in-memory settings; reload the user
   // scope on idle, then re-render only if ui.statusLine changed.
+  // ターン中にエージェントがファイル編集で設定を変えても、メモリ上の設定には反映されない。
+  // そこでアイドルになった時点でユーザースコープの設定をディスクから再読み込みし、
+  // ui.statusLine が変わっていた場合にだけ再レンダーする。
   const [settingsReloadKey, setSettingsReloadKey] = useState(0);
   const prevStreamingForReloadRef = useRef(streamingState);
   useEffect(() => {
@@ -720,10 +833,13 @@ export function useStatusLineState(
 
   // Re-execute immediately when the command itself changes (hot reload).
   // Skip the first run — the mount effect below already handles it.
+  // コマンド自体が変わったら即座に再実行する（ホットリロード）。
+  // 初回はスキップする — 下のマウント effect がすでに処理している。
   useEffect(() => {
     if (!hasMountedRef.current) return;
     if (statusLineCommand || hasStatusLinePreset) {
       // Clear any pending debounce so we don't get a redundant second run.
+      // 保留中のデバウンスを消し、余計な 2 回目の実行が起きないようにする。
       if (debounceTimerRef.current !== undefined) {
         clearTimeout(debounceTimerRef.current);
         debounceTimerRef.current = undefined;
@@ -731,6 +847,7 @@ export function useStatusLineState(
       doUpdate();
     }
     // Cleanup when command is removed is handled by the state-change effect.
+    // コマンドが削除されたときの後始末は状態変化 effect が担当する。
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
     statusLineCommand,
@@ -742,6 +859,7 @@ export function useStatusLineState(
   ]);
 
   // Re-render preset output once the async GitHub PR lookup returns.
+  // 非同期の GitHub PR 番号取得が返ってきたら、プリセットの出力を再描画する。
   useEffect(() => {
     if (!hasMountedRef.current || !hasStatusLinePreset) return;
     scheduleUpdate();
@@ -761,6 +879,12 @@ export function useStatusLineState(
   // child would starve commands that run longer than `refreshInterval` and
   // the statusline would never update. The 5s exec timeout still caps the
   // wait, and state-change triggers still go through `doUpdate` directly.
+  // 定期更新 — `refreshInterval` 秒ごとにコマンドを再実行する。
+  // 前回の実行がまだ動いていれば、その回の tick は譲る（何もしない）。状態変化によるトリガー
+  // （古いデータを正当に置き換える必要がある）と違い、定期 tick は外部データを新しく保つためだけに
+  // あるので、実行中の子プロセスを kill すると `refreshInterval` より長く動くコマンドが永遠に完了できず、
+  // ステータスラインが一度も更新されなくなる。待ち時間は 5 秒の exec タイムアウトで上限があり、
+  // 状態変化トリガーは引き続き `doUpdate` を直接通る。
   useEffect(() => {
     if (!statusLineCommand || !refreshInterval) return;
     const timer = setInterval(() => {
@@ -773,6 +897,9 @@ export function useStatusLineState(
   }, [statusLineCommand, refreshInterval, doUpdate]);
 
   // Initial execution + cleanup
+  // 初回実行 + 後始末（アンマウント時）。
+  // 【補足】クリーンアップ内で ref の .current を直接参照すると lint 警告になるため、
+  // 先にローカル変数へ ref オブジェクト自体を退避している。
   useEffect(() => {
     hasMountedRef.current = true;
     const genRef = generationRef;
@@ -783,6 +910,7 @@ export function useStatusLineState(
     doUpdate();
     return () => {
       // Kill active child process and invalidate callbacks
+      // 実行中の子プロセスを kill し、コールバックを無効化する。
       childRef.current?.kill();
       childRef.current = undefined;
       genRef.current++;
@@ -804,6 +932,8 @@ export function useStatusLineState(
     respectUserColors:
       statusLineConfig?.type === 'command' &&
       statusLineConfig.respectUserColors === true,
+    // 【補足】第 2 引数: 直近のプロンプトトークン数がコンテキストウィンドウを超えているか。
+    // 第 3 引数: いずれかの出力行が利用可能幅で折り返すと MAX_STATUS_LINES を超える（＝表示が切れる）か。
     hideContextIndicator: resolveHideContextIndicator(
       statusLineConfig,
       uiState.sessionStats.lastPromptTokenCount >

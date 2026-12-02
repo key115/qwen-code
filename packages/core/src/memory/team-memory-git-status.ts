@@ -12,7 +12,8 @@ import { getTeamAutoMemoryIndexPath, getTeamAutoMemoryRoot } from './paths.js';
 
 // 【補足】このファイルの役割: チームメモリ（リポジトリ内の .qwen/team-memory/ にコミットして共同作業者と
 // 共有するメモリ）が「実際に git で共有されるか」を診断し、共有されない場合の警告文を返す。
-// 呼び出し元: packages/core/src/config/config.ts（チームメモリ有効時のセッション開始処理）。
+// 呼び出し元: packages/core/src/config/config.ts の Config.refreshHierarchicalMemory()
+// （チームメモリ有効時、プロジェクトルートごとに 1 回だけ。警告は config の warnings に積まれる）。
 // 関連: ./team-memory-sync.ts（実際の git 同期）、../utils/git-ignore.ts（git check-ignore の実行）。
 
 const debugLogger = createDebugLogger('TEAM_MEMORY_GIT_STATUS');

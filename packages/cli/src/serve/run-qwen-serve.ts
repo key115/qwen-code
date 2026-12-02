@@ -4,6 +4,18 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: `qwen serve`（HTTP/WebSocket デーモン）の起動処理本体。
+// - エントリーポイントは runQwenServe()。packages/cli/src/commands/serve.ts（serve/index.ts 経由）と
+//   packages/cli/src/serve/fast-path.ts（起動高速化パス）から呼ばれ、RunHandle（URL・close() など）を返す。
+// - 実装の大半は runQwenServeImpl() にあり、(1) 引数・環境変数・settings の検証、(2) ワークスペース
+//   ランタイム（ACP ブリッジ = エージェント子プロセスとの橋渡し）の構築、(3) Express アプリと HTTP(S)
+//   サーバーの listen、(4) チャネルワーカー（Slack 等の外部チャネル連携プロセス）の起動、
+//   (5) シグナル受信時のグレースフルシャットダウン、を順に行う。
+// - 起動直後は /health 等だけ応答する「ブートストラップ用アプリ」で listen し、重いランタイムは
+//   遅延 import（dynamic import）で後から読み込む（起動を速く見せるための設計）。
+// - 前半にはチャネルワーカー用 URL の生成、TLS 証明書チェーンの自前検証（DER パース）など、
+//   起動時の安全確認用ヘルパー関数が並ぶ。
+
 import {
   assertExecutionSandboxSupported,
   readOperatorSandboxSettings,
@@ -101,6 +113,10 @@ import type {
 import type { SessionService } from '@qwen-code/qwen-code-core/services/sessionService.js';
 // Named subpath: the core barrel pulls shell/glob/chokidar into the serve
 // pre-listen static closure.
+//
+// 日本語
+// 名前付きサブパス（subpath export）から import している: core のバレル（index.ts で全 export を
+// まとめたもの）を使うと shell/glob/chokidar まで serve の listen 前の静的依存に含まれてしまうため。
 import {
   PRIVATE_CONVERSATIONS_RUNTIME_ENABLE,
   PRIVATE_CONVERSATIONS_RUNTIME_ENV,
@@ -110,6 +126,13 @@ import { createBridgeFileSystemAdapter } from './bridge-file-system-adapter.js';
 // Dynamic-imported below (not at module scope) so the serve fast-path bundle
 // closure check doesn't trace create-sub-session's transitive deps through
 // the run-qwen-serve chunk. The launcher is only needed after listen().
+//
+// 日本語
+// 下で動的 import（モジュールスコープではなく）にしているのは、serve の fast-path バンドルの
+// 依存閉包チェックが run-qwen-serve チャンク経由で create-sub-session の推移的依存を辿らないようにするため。
+// ランチャーは listen() 後にしか必要ない。
+// 【注意: 実装との差異】このコメントの直下は PathMutexRegistry の静的 import であり、
+// 説明対象の create-sub-session は別の場所で動的 import されている（コメント位置がずれている）。
 import { PathMutexRegistry } from './fs/path-mutex-registry.js';
 import { isDeepHealthQuery } from './health-query.js';
 import {
@@ -319,8 +342,10 @@ import {
 } from './daemon-discovery.js';
 
 // Reverse MCP channel; enabled only by explicit option or env opt-in.
+// 逆方向 MCP チャネル（クライアント側の MCP サーバーを WebSocket 経由で使う）。明示オプションか環境変数で有効化した場合のみ。
 const QWEN_SERVE_CLIENT_MCP_OVER_WS_ENV = 'QWEN_SERVE_CLIENT_MCP_OVER_WS';
 // CDP tunnel; default-on for Chrome-extension origins or explicit env opt-in.
+// CDP（Chrome DevTools Protocol）トンネル。Chrome 拡張オリジンがあるとデフォルト有効、または環境変数で明示的に有効化。
 const QWEN_SERVE_CDP_TUNNEL_OVER_WS_ENV = 'QWEN_SERVE_CDP_TUNNEL_OVER_WS';
 const QWEN_SERVE_PROMPT_DEADLINE_MS_ENV = 'QWEN_SERVE_PROMPT_DEADLINE_MS';
 const QWEN_SERVE_WRITER_IDLE_TIMEOUT_MS_ENV =
@@ -330,8 +355,14 @@ const DAEMON_LOG_FORCED_FLUSH_BUDGET_MS = 250;
 const DEFAULT_LIVE_DISCOVERY_RETRY_MS = 5_000;
 // Must match workspace-runtime-coordinator ENSURE_KEEP_ALIVE_MS. Defined
 // here so the serve pre-listen graph does not statically import that module.
+//
+// 日本語
+// workspace-runtime-coordinator の ENSURE_KEEP_ALIVE_MS と一致させること。ここで別定義しているのは、
+// serve の listen 前の依存グラフがそのモジュールを静的 import しないようにするため。
 const ENSURE_KEEP_ALIVE_MS = 10 * 60_000;
 
+// 【補足】Error の cause チェーン（`new Error(msg, { cause })` で連結された原因）を最も深い所まで辿り、
+// 根本原因のメッセージを返す。
 function deepestErrorMessage(err: unknown): string {
   if (!(err instanceof Error)) return String(err);
   let deepest: Error = err;
@@ -341,6 +372,8 @@ function deepestErrorMessage(err: unknown): string {
   return deepest.message;
 }
 
+// 【補足】チャネル配信エラーコードを、外部（API 応答）に返してよい定型メッセージへ変換する。
+// 内部の詳細（宛先 ID など）を漏らさないため、メッセージは固定文言にしている。
 function channelDeliveryPublicError(
   code: Extract<ChannelDeliveryHostResult, { status: 'failed' }>['code'],
 ): string {
@@ -362,6 +395,11 @@ function channelDeliveryPublicError(
   }
 }
 
+// 【補足】ワークスペースに束縛（bound）されたチャネル配信ハンドラーを作る。セッション側から
+// 「このメッセージを Slack 等のチャネルへ送って」という要求が来たときに呼ばれる関数を返す。
+// 処理順: (1) 認可ストア（authorizations）で 1 回限りの配信許可を消費、(2) 空文字はスキップ、
+// (3) チャネルワーカーマネージャー未起動なら失敗、(4) manager.deliverChannelMessage() で送信。
+// 失敗時は failed() で診断情報をサニタイズ（宛先 ID を <redacted> に置換）してデーモンログへ警告を残す。
 export function createBoundChannelDeliveryHandler(
   boundWorkspace: string,
   getManager: () => ChannelWorkerManager | undefined,
@@ -442,6 +480,9 @@ export function createBoundChannelDeliveryHandler(
   };
 }
 
+// 【補足】デーモンログの flush を「最大 budgetMs ミリ秒まで」待つ。Promise.race でタイマーと競争させ、
+// ログ出力が詰まってもシャットダウンが止まらないようにする。timer.unref() はこのタイマーだけで
+// Node プロセスを生かし続けないための指定（Java のデーモンスレッドに近い感覚）。
 async function flushDaemonLogBounded(
   daemonLog: DaemonLogger,
   budgetMs: number,
@@ -465,9 +506,13 @@ function writeDaemonLifecycleBestEffort(write: () => void): void {
     write();
   } catch {
     // Best-effort lifecycle diagnostics must not make shutdown throw.
+    // ベストエフォートのライフサイクル診断が原因でシャットダウンが例外を投げてはならない。
   }
 }
 
+// 【補足】NDJSON ストリームの方向（sent/received）をログ用の outbound/inbound に変換する。
+// default 節の `const exhaustive: never = direction` は網羅性チェックの定石: ユニオン型に新しい値が
+// 追加されると never に代入できずコンパイルエラーになる（Java の switch 式の網羅性チェックに相当）。
 function daemonPipeDirection(
   direction: NdJsonMessageObservation['direction'],
 ): 'inbound' | 'outbound' {
@@ -486,6 +531,11 @@ function daemonPipeDirection(
 // Daemon Status metrics ring: seal one bucket every SAMPLE_MS and retain
 // CAPACITY of them (5s × 180 ≈ 15 min of history), matching the dashboard's
 // own 5s poll so each poll surfaces roughly one fresh bucket.
+//
+// 日本語
+// Daemon Status 用メトリクスのリングバッファ: SAMPLE_MS ごとに 1 バケットを確定し、CAPACITY 個保持する
+// （5 秒 × 180 ≈ 15 分の履歴）。ダッシュボード自身の 5 秒ポーリングと合わせ、各ポーリングで
+// 新しいバケットがおよそ 1 つ見えるようにしている。
 const DAEMON_METRICS_SAMPLE_MS = 5_000;
 const DAEMON_METRICS_CAPACITY = 180;
 
@@ -493,6 +543,11 @@ const DAEMON_METRICS_CAPACITY = 180;
 // syscall; return null so the sampler can skip the delta (and leave its
 // baseline untouched) rather than treating a failed read as zero usage —
 // which would turn the next successful read's since-start total into a spike.
+//
+// 日本語
+// `process.cpuUsage()` はそのシステムコールがない制限付きコンテナでは例外を投げうる。その場合は null を返し、
+// サンプラーが差分計算をスキップ（基準値もそのまま）できるようにする。読み取り失敗を使用量 0 と
+// 扱うと、次に成功した読み取りの「起動からの累計」が急増（スパイク）に見えてしまうため。
 function safeCpuUsage(): NodeJS.CpuUsage | null {
   try {
     return process.cpuUsage();
@@ -502,16 +557,27 @@ function safeCpuUsage(): NodeJS.CpuUsage | null {
 }
 const DEFAULT_RUNTIME_STARTUP_TIMEOUT_MS = 120_000;
 // Let the first /health response flush before evaluating the runtime graph.
+// 最初の /health 応答が送出されるのを待ってから、ランタイムの依存グラフの評価（読み込み）を始める。
 const FAST_PATH_RUNTIME_START_AFTER_HEALTH_MS = 50;
 // Keep manual/non-probed starts moving; health probes cancel this fallback.
+// 手動起動やヘルスプローブのない起動でも進むようにするフォールバック。ヘルスプローブが来ればこれは取り消される。
 const FAST_PATH_RUNTIME_START_FALLBACK_MS = 1_000;
 // Cap parked pre-transport upgrades: the park is pre-auth, so without a cap
 // an unauthenticated peer could hold one connection slot per upgrade for the
 // whole boot window.
+//
+// 日本語
+// トランスポート準備前に保留（park）する WebSocket アップグレード要求の上限。保留は認証前に行われるため、
+// 上限がないと未認証の相手が起動期間中ずっと、アップグレード 1 回につき接続枠を 1 つ占有できてしまう。
 const PRE_TRANSPORT_UPGRADE_HOLD_MAX = 32;
 // Cap the bytes accumulated from a parked upgrade socket into its replay
 // head. A pipelined first frame must survive the park, but a peer flooding
 // the held socket is dropped instead of buffered without bound.
+//
+// 日本語
+// 保留中のアップグレードソケットから蓄積して再生用ヘッドに溜めるバイト数の上限。パイプライン化された
+// 最初のフレームは保留を越えて保持する必要があるが、保留中ソケットに大量送信する相手は
+// 無制限にバッファせず切断する。
 const PRE_TRANSPORT_UPGRADE_HEAD_MAX = 64 * 1024;
 const RUNTIME_STARTUP_TIMEOUT_ENV = 'QWEN_SERVE_RUNTIME_STARTUP_TIMEOUT_MS';
 const MAX_EVENT_RING_SIZE = 1_000_000;
@@ -522,6 +588,9 @@ const DEFAULT_SESSION_PROMPT_SETTLED_CLOSE_GRACE_MS = 0;
 const WORKSPACE_SETTING_SCOPE =
   'Workspace' as import('../config/settings.js').SettingScope;
 
+// 【補足】runQwenServe の引数型。`Omit<A, K> & {...}` は「ServeOptions から token/workspace を除き、
+// 型を変えて再定義する」TypeScript の型合成（Java の継承ではなく構造的な型の組み立て）。
+// workspace は単一パスまたは複数パスの配列を受け付ける。
 type RunQwenServeOptions = Omit<ServeOptions, 'token' | 'workspace'> & {
   token?: string;
   workspace?: string | string[];
@@ -551,12 +620,15 @@ function isNonNegativeIntegerOrInfinity(value: number): boolean {
   );
 }
 
+// 【補足】デーモン全体のセッション総数上限の既定値を導出する。複数ワークスペース時は
+// 「ワークスペースあたり上限 × ワークスペース数」、上限なし（0/Infinity）や単一ワークスペースなら undefined（総数制限なし）。
 function deriveDefaultMaxTotalSessions(
   maxSessionsPerWorkspace: number | undefined,
   workspaceCount: number,
   maxRegisteredWorkspaces: number,
 ): number | undefined {
   // Keep the legacy session-policy threshold independent of registration defaults.
+  // 従来のセッションポリシーのしきい値を、登録数の既定値とは独立に保つ。
   if (maxRegisteredWorkspaces > 25) return 800;
   if (workspaceCount <= 1) return undefined;
   const perWorkspace = maxSessionsPerWorkspace ?? DEFAULT_MAX_SESSIONS;
@@ -570,8 +642,10 @@ function isNonNegativeIntegerMs(value: number): boolean {
   return Number.isFinite(value) && Number.isInteger(value) && value >= 0;
 }
 
+// 【補足】setTimeout が受け付ける最大遅延（2^31-1 ms ≈ 24.8 日）。これを超えると Node は黙って 1ms に丸める。
 const MAX_TIMEOUT_MS = 2_147_483_647;
 
+// 【補足】ポートが使用中のとき、次のポートを試す最大回数【推測】。
 const MAX_PORT_ATTEMPTS = 10;
 
 function assertTimerDelayInRange(name: string, value: number): void {
@@ -590,6 +664,12 @@ function assertTimerDelayInRange(name: string, value: number): void {
  * CLI option / `ServeOptions` field), throws when the var is present
  * but malformed so a typo fails the boot loudly instead of silently
  * disabling the deadline.
+ *
+ * 日本語
+ * 環境変数から正の整数のミリ秒値を解決する。
+ * 変数が無ければ `undefined` を返し（呼び出し側は CLI オプション / `ServeOptions` の値にフォールバック）、
+ * 変数があるのに不正な形式なら例外を投げる。タイプミスでデッドラインが黙って無効化されるのではなく、
+ * 起動時に明確に失敗させるため。
  */
 function parseDeadlineEnv(
   envName: string,
@@ -601,6 +681,11 @@ function parseDeadlineEnv(
   // below rejects with the standard error message. Silently treating
   // `QWEN_SERVE_PROMPT_DEADLINE_MS=" "` as "not set" would let a
   // shell-substitution typo slip past.
+  //
+  // 日本語
+  // 空文字や空白のみでも早期 return しない: `Number('')` も `Number(' ')` も `0` になり、
+  // 下の正の整数チェックが標準のエラーメッセージで拒否する。
+  // `QWEN_SERVE_PROMPT_DEADLINE_MS=" "` を「未設定」と黙って扱うと、シェル置換のタイプミスを見逃してしまう。
   const trimmed = raw.trim();
   const parsed = Number(trimmed);
   if (!isPositiveIntegerMs(parsed)) {
@@ -611,6 +696,7 @@ function parseDeadlineEnv(
   return parsed;
 }
 
+// 【補足】環境変数フラグが明示的に無効（"0" または "false"、大小文字・前後空白は無視）かを判定する。
 function envFlagDisabled(raw: string | undefined): boolean {
   if (raw === undefined) return false;
   const normalized = raw.trim().toLowerCase();
@@ -625,6 +711,9 @@ function hasChromeExtensionOrigin(origins: readonly string[] | undefined) {
   );
 }
 
+// 【補足】settings の telemetry 設定から、core のテレメトリ初期化が要求するゲッター群
+// （TelemetryRuntimeConfig）を組み立てる。デーモンは非対話（isInteractive: false）で、
+// service.instance.id にデーモンのセッション ID を入れて OpenTelemetry 上で区別できるようにする。
 function createDaemonTelemetryRuntimeConfig(
   telemetry: TelemetrySettings,
   cliVersion: string,
@@ -666,6 +755,11 @@ function createDaemonTelemetryRuntimeConfig(
  * matches with `instanceof InvalidPolicyConfigError` to distinguish
  * operator-misconfiguration (rethrow → fail boot loudly) from
  * settings-read failures (fall back to defaults).
+ *
+ * 日本語
+ * 起動時のポリシー検証エラー。`runQwenServe` の catch 節は `instanceof InvalidPolicyConfigError` で判定し、
+ * 運用者の設定ミス（再スロー → 起動を明確に失敗させる）と、
+ * settings 読み込み失敗（デフォルト値にフォールバック）を区別する。
  */
 export class InvalidPolicyConfigError extends Error {
   override readonly name = 'InvalidPolicyConfigError';
@@ -693,6 +787,23 @@ export class InvalidPolicyConfigError extends Error {
  * The runtime valid-policy set is derived from
  * `SERVE_CAPABILITY_REGISTRY.permission_mediation.modes` (single
  * source of truth) instead of repeating the four literals.
+ *
+ * 日本語
+ * マージ済みデーモン settings の `policy.*` セクションを解析・検証する。
+ * `BridgeOptions` 用に解決済みの `permissionPolicy` / `permissionConsensusQuorum` を返すか、
+ * 運用者の設定ミスなら `InvalidPolicyConfigError` を投げる。
+ *
+ * - `permissionStrategy` が指定されていれば、4 つの `PermissionPolicy` リテラルのいずれかでなければならない。
+ * - `consensusQuorum` が指定されていれば、正の整数でなければならない。
+ * - `consensusQuorum` が指定されているのに `permissionStrategy` が `'consensus'` でない場合、
+ *   その上書きは無視される。運用者が気付けるよう stderr に警告を出す。
+ *
+ * 不一致の警告は `onWarning` を通すので、テストで捕捉できる。本番では `writeStderrLine` を渡す。
+ *
+ * 実行時の有効ポリシー集合は、4 つのリテラルを繰り返し書く代わりに
+ * `SERVE_CAPABILITY_REGISTRY.permission_mediation.modes`（唯一の情報源）から導出する。
+ * 【補足】permissionStrategy は複数クライアント接続時のツール実行許可（パーミッション）の決め方。
+ * consensus は複数クライアントの合意（quorum 数の承認）で許可するモード。
  */
 export function validatePolicyConfig(
   policyConfig: {
@@ -714,6 +825,15 @@ export function validatePolicyConfig(
   // `permissionMediation.test.ts` capability-suite asserts the
   // modes list is exhaustive over `PermissionPolicy`, providing
   // the runtime guarantee.
+  //
+  // 日本語
+  // ケーパビリティレジストリから導出することで、実行時の集合、settings スキーマの enum、
+  // `PermissionPolicy` ユニオン型、ケーパビリティ広告（capabilities 応答）を 1 か所の編集で揃えられる。
+  // キャストは `modes` の各要素が `PermissionPolicy` であることを表明するもの。レジストリに付けた
+  // `satisfies Record<string, ServeCapabilityDescriptor>` では `modes` がユニオン型まで絞り込まれない
+  // ため、ここでの型表明が必要。`permissionMediation.test.ts` のケーパビリティテストが modes の一覧が
+  // `PermissionPolicy` を網羅していることを検証しており、実行時の保証になっている。
+  // 【注意: 実装との差異】実際のコードには `as` キャストは無く、`Set<string>` として扱っている。
   const validSet: ReadonlySet<string> = new Set<string>(
     SERVE_CAPABILITY_REGISTRY.permission_mediation.modes,
   );
@@ -745,6 +865,10 @@ export function validatePolicyConfig(
   // use it, drop the value so the public contract matches the
   // warning. Operators reading the warning at boot now see
   // consistent behavior all the way down.
+  //
+  // 日本語
+  // consensusQuorum が指定されていても有効な戦略がそれを使わない場合は、その値を捨てる。
+  // こうして公開される挙動が警告内容と一致し、起動時に警告を読んだ運用者が見る挙動が末端まで一貫する。
   const consensusQuorumActive =
     consensusQuorum !== undefined && permissionStrategy === 'consensus';
   if (consensusQuorum !== undefined && permissionStrategy !== 'consensus') {
@@ -773,6 +897,15 @@ export function validatePolicyConfig(
  * copy-paste-valid. We do that on raw IPv6 only — already-bracketed
  * input is the operator's responsibility (don't double-encode if they
  * pre-formed the URL part themselves).
+ *
+ * 日本語
+ * 生の IPv6 リテラルを角括弧で囲み、表示する URL を RFC 3986 の正しい authority 形式にする。
+ * ホストに `:` を含むと `host:port` が曖昧になるため、IPv6 の URL 形式では `[host]:port` が必須。
+ * IPv4 と DNS 名はそのまま通す。既に角括弧付きの入力も変更しない。
+ *
+ * RFC 6874 では IPv6 のゾーン識別子（例: `fe80::1%lo0`）中の `%` を `%25` にパーセントエンコードする
+ * 必要もあり、表示 URL をそのままコピー&ペーストで使えるようにする。これは生の IPv6 のみに行う。
+ * 既に角括弧付きの入力は運用者の責任とする（運用者が自分で URL 部分を組み立てた場合に二重エンコードしない）。
  */
 function formatHostForUrl(host: string): string {
   if (host.startsWith('[')) return host;
@@ -783,6 +916,8 @@ function formatHostForUrl(host: string): string {
   return host;
 }
 
+// 【補足】ワークスペースランタイムが実際に使う環境変数を返す。runtime-overlay モードでは
+// ランタイム独自の環境のみ（デーモン環境は継承しない）、それ以外は未設定ならデーモン環境にフォールバック。
 function workspaceRuntimeEffectiveEnv(
   runtime: WorkspaceRuntime,
   daemonEnv: Readonly<NodeJS.ProcessEnv>,
@@ -793,6 +928,8 @@ function workspaceRuntimeEffectiveEnv(
   return runtime.env.effectiveEnv ?? daemonEnv;
 }
 
+// 【補足】ホスト文字列が IP リテラルなら WHATWG URL で正規化した形（例: IPv6 の短縮表記）を返し、
+// DNS 名など IP でなければ undefined を返す。
 function canonicalIpLiteral(host: string): string | undefined {
   const inner =
     host.startsWith('[') && host.endsWith(']') ? host.slice(1, -1) : host;
@@ -810,6 +947,8 @@ function canonicalIpLiteral(host: string): string | undefined {
   }
 }
 
+// 【補足】チャネルワーカー（子プロセス）がデーモンへ接続し直すための URL を作る。
+// ワイルドカード bind（0.0.0.0 / ::）はそのままでは接続先にならないため、ループバックアドレスに読み替える。
 export function formatChannelWorkerDaemonUrl(
   host: string,
   port: number,
@@ -833,6 +972,19 @@ export function formatChannelWorkerDaemonUrl(
   // them. An EMPTY --hostname never reaches here: runQwenServe refuses it as
   // operator error before any listener exists, so there is no empty-host
   // branch to keep in sync with the socket family.
+  //
+  // 日本語
+  // R7-7: IPv6 ワイルドカード bind に対して折り返し接続するループバックは、bind の書き方ではなく、
+  // ホストが実際に「割り当てている」ものに従う。Node はこの種のソケットをデュアルスタックに保つ
+  // （`ipv6Only` を要求しない限り libuv が `IPV6_V6ONLY=0` を固定するので、`net.ipv6.bindv6only` は
+  // このリスナーに影響しない）。そのため通常は両方のループバックで到達できるが、IPv4 のないホストには
+  // `::1` しかなく、`::` に bind しつつループバックに `::1` が無いホスト（例:
+  // `net.ipv6.conf.lo.disable_ipv6=1`）には `127.0.0.1` しかない。旧来の書き方ベースの規則は後者に
+  // `[::1]` を渡してしまい、最初のワーカーの `fetch failed` でデーモンが終了していた。明示的な
+  // `::`/`[::]` と `0.0.0.0` は書き方ベースのアドレスファミリー対応を維持する: それらの bind は
+  // ファミリーが使えないと明確に失敗するので、書き方が実態と食い違うことはない。空の --hostname は
+  // ここには来ない: runQwenServe がリスナー作成前に運用者のミスとして拒否するため、ソケットの
+  // ファミリーと同期させるべき空ホストの分岐は存在しない。
   const v6Loopback = ipv6LoopbackAssigned
     ? `${scheme}://[::1]:${port}`
     : `${scheme}://127.0.0.1:${port}`;
@@ -848,6 +1000,15 @@ export function formatChannelWorkerDaemonUrl(
   // and an operator who copied the address from `ss`/`netstat` (which render
   // v4 connections on dual-stack sockets as `::ffff:...`) gets channels
   // that start instead of a boot refusal.
+  //
+  // 日本語
+  // v4 ワイルドカードの IPv4 射影表記 `::ffff:0.0.0.0` は `::ffff:0:0` に正規化される（WHATWG URL は
+  // 射影形式をドット区切り 4 つ組を落としてシリアライズする）ため、上のどちらのワイルドカードにも一致しない。
+  // Node はこれを「機能する」ワイルドカードとして bind する（R14-2）: この Node で実測すると、ソケットは
+  // ファミリー IPv6 を報告するが v4 ループバックで応答する（`dial 127.0.0.1` -> ok、`dial ::1` -> ECONNREFUSED）。
+  // よって `[::1]` ではなく v4 ループバックに対応付ける。`ss`/`netstat`（デュアルスタックソケット上の
+  // v4 接続を `::ffff:...` と表示する）からアドレスをコピーした運用者でも、起動拒否ではなく
+  // チャネルが起動するようになる。
   if (canonicalIp === '0.0.0.0' || canonicalIp === '::ffff:0:0') {
     return `${scheme}://127.0.0.1:${port}`;
   }
@@ -864,6 +1025,16 @@ export function formatChannelWorkerDaemonUrl(
  * interface — passes every other boot check and then throws inside each
  * worker: the first one's failure exits the daemon, and channels added later
  * restart-loop while `/health` stays green. Name it once, at boot.
+ *
+ * 日本語
+ * このホストが応答できないワーカー URL でのチャネル起動を拒否する。
+ *
+ * ワーカーはデーモンと同じマシン上で動き、デーモンが実際に bind したアドレスへ接続する。
+ * ループバックはフォールバックにならない: `--hostname 192.168.1.100` はそのソケット「のみ」を bind するので、
+ * `127.0.0.1` に向けられたワーカーは `ECONNREFUSED` になる。このホストが自分のものと確認できない bind
+ * （DNS 名や、どのローカルインターフェースにも無いリテラル）は他の起動チェックをすべて通過し、その後
+ * 各ワーカー内で例外になる: 最初のワーカーの失敗でデーモンが終了し、後から追加したチャネルは
+ * `/health` が正常のまま再起動ループに陥る。だから起動時に一度だけ明示的に指摘する。
  */
 export function assertChannelWorkerDaemonUrlIsLocal(
   workerDaemonUrl: string,
@@ -877,6 +1048,11 @@ export function assertChannelWorkerDaemonUrlIsLocal(
     // URL rejects zone IDs outright, so the worker pipeline cannot carry it
     // even though this host answers on the address — refuse with the named
     // boot diagnostic instead of a raw ERR_INVALID_URL.
+    //
+    // 日本語
+    // ゾーン指定付きの bind（`fe80::1%eth0`）はパーセントエンコードされて届き、WHATWG URL はゾーン ID を
+    // そもそも拒否する。このホストがそのアドレスで応答するとしても、ワーカーのパイプラインでは運べない。
+    // 生の ERR_INVALID_URL ではなく、名前付きの起動診断メッセージで拒否する。
     throw new Error(
       `Channels cannot start: --hostname "${hostname}" cannot be carried in ` +
         `a worker URL (a zone-scoped address has no spelling the URL parser ` +
@@ -895,11 +1071,16 @@ export function assertChannelWorkerDaemonUrlIsLocal(
   );
 }
 
+// 【補足】ワーカー側 TLS 検証プローブの失敗結果（エラーコードとメッセージ）。
 export interface WorkerTlsTrustFailure {
   code: string;
   message: string;
 }
 
+// 【補足】別プロセス（node --eval）で実行する TLS 接続テスト用スクリプト（文字列）。
+// ワーカーと同じ条件（NODE_EXTRA_CA_CERTS 指定、rejectUnauthorized: true）でデーモンへ TLS 接続し、
+// 結果を JSON で標準出力へ書く。NODE_EXTRA_CA_CERTS はプロセス起動時にしか読まれないため、
+// 子プロセスとして実行する必要がある。
 const WORKER_TLS_TRUST_PROBE = `
 import { isIP } from 'node:net';
 import * as tls from 'node:tls';
@@ -940,6 +1121,9 @@ try {
 }
 `;
 
+// 【補足】WORKER_TLS_TRUST_PROBE を子プロセス（execFile）で実行し、チャネルワーカーが
+// デーモンの TLS 証明書を信頼できるかを実際の接続で確かめる。成功なら undefined、
+// 失敗なら WorkerTlsTrustFailure を返す（Promise は reject せず、常に resolve する設計）。
 export async function verifyWorkerTlsTrust(opts: {
   daemonUrl: string;
   caCertPath: string;
@@ -992,21 +1176,35 @@ export async function verifyWorkerTlsTrust(opts: {
  * loopback host workers dial (`ERR_TLS_CERT_ALTNAME_INVALID`). In both cases
  * the daemon listens, browsers connect and `/health` stays green while every
  * worker restart-loops, so name them at boot the way the expiry guard does.
+ *
+ * 日本語
+ * TLS の設定ミスのうち 2 種類は、起動は正常に見えてチャネルワーカーだけを壊す:
+ * 自分自身が信頼アンカーになっていないサーバー証明書（ワーカーは `UNABLE_TO_VERIFY_LEAF_SIGNATURE` で失敗）と、
+ * SAN（Subject Alternative Name）がワーカーの接続先ループバックホストを含まない証明書
+ * （`ERR_TLS_CERT_ALTNAME_INVALID`）。どちらもデーモンは listen し、ブラウザーは接続でき、`/health` は
+ * 正常のままなのに全ワーカーが再起動ループする。だから期限切れチェックと同様に起動時に明示する。
+ * 【補足】戻り値は「ギャップ（問題点）」の説明文字列の配列。証明書チェーンを自前で辿り
+ * （walkWorkerAnchorPath）、ワーカーの CA ストアで信頼アンカーまで到達できるかを判定する。
  */
 export function describeWorkerTlsTrustGaps(opts: {
   cert: Buffer;
   certPath: string;
-  /** Existing source file for loader inspection; omit for in-memory callers. */
+  /** Existing source file for loader inspection; omit for in-memory callers. （ローダー検査用の既存ソースファイル。メモリ上の証明書を渡す呼び出し元では省略） */
   certSourcePath?: string;
   daemonUrl: string;
   operatorCaCertPath?: string;
-  /** Existing operator source file for loader inspection. */
+  /** Existing operator source file for loader inspection. （ローダー検査用の、運用者が指定した既存ソースファイル） */
   operatorCaCertSourcePath?: string;
   /**
    * Contents of `operatorCaCertPath`, when it was readable. A path alone says
    * nothing — a typo'd, unrelated or unloadable NODE_EXTRA_CA_CERTS anchors
    * exactly as little as no CA at all, and treating "the variable is set" as
    * coverage is what silenced the warning in the cases it was written for.
+   *
+   * 日本語
+   * 読み取れた場合の `operatorCaCertPath` の内容。パスだけでは何も分からない: タイプミスや無関係、
+   * あるいは読み込めない NODE_EXTRA_CA_CERTS は、CA が無いのと同じく何もアンカーしない。
+   * 「変数が設定されている」ことをカバー済みとみなしたことが、本来警告すべきケースで警告を黙らせていた。
    */
   operatorCaCert?: Buffer;
   /**
@@ -1016,6 +1214,12 @@ export function describeWorkerTlsTrustGaps(opts: {
    * certificate that anchors it") and prescribe an action the operator had
    * already taken, when the file holds exactly the issuing CA and only its
    * permissions are wrong.
+   *
+   * 日本語
+   * `operatorCaCertPath` の読み取りに失敗した場合のエラーコード。
+   * 内容を検査したかのようにパスだけを渡していたことで、下のギャップ判定が知り得ない内容上の事実
+   * （「アンカーとなる証明書を含まない」）を断言し、運用者がすでに行った対処を勧めてしまっていた。
+   * 実際にはファイルには発行元 CA がちょうど含まれていて、パーミッションが誤っているだけだった。
    */
   operatorCaCertReadError?: string;
 }): string[] {
@@ -1023,6 +1227,11 @@ export function describeWorkerTlsTrustGaps(opts: {
   // and the supervisor injects the whole file as the workers'
   // NODE_EXTRA_CA_CERTS — so the trust question is about the file, not about
   // its first block alone.
+  //
+  // 日本語
+  // サーバー証明書ファイルはふつう fullchain（リーフ + 発行元 CA を 1 つの PEM にしたもの）であり、
+  // スーパーバイザーはファイル全体をワーカーの NODE_EXTRA_CA_CERTS として注入する。
+  // よって信頼の判定は先頭ブロック単体ではなく、ファイル全体についての問題になる。
   const chain = parseCertChain(opts.cert);
   // The leaf is whatever BOOT parsed, not whatever the loose split matched
   // first. `parseCertChain`'s regex is unanchored, so an indented leading
@@ -1031,9 +1240,18 @@ export function describeWorkerTlsTrustGaps(opts: {
   // check below (SAN gap, expiry skip, issuer message) then judged a
   // certificate the daemon never serves: measured `gaps: []` at boot against
   // ERR_TLS_CERT_ALTNAME_INVALID on every worker handshake.
+  //
+  // 日本語
+  // リーフ証明書は、緩い分割で最初に一致したものではなく、起動時（BOOT）にパースしたもの。
+  // `parseCertChain` の正規表現は行頭に固定されていないため、インデントされた先頭ブロック
+  // （列 0 から読むパーサー、つまりここでの `new X509Certificate` やワーカーのローダーにとっては単なる文章）
+  // にも一致してしまい、下のリーフ依存のチェック（SAN ギャップ、期限切れスキップ、発行者メッセージ）が
+  // デーモンが実際には提供しない証明書を判定していた: 起動時は `gaps: []` なのに、ワーカーの
+  // ハンドシェイクは毎回 ERR_TLS_CERT_ALTNAME_INVALID になると実測された。
   const x509 = bootParsedLeaf(opts.cert);
   if (!x509) {
     // Boot validation already rejected unparseable certs with a better message.
+    // パースできない証明書は、起動時の検証がより分かりやすいメッセージで既に拒否している。
     return [];
   }
   const gaps: string[] = [];
@@ -1047,6 +1265,17 @@ export function describeWorkerTlsTrustGaps(opts: {
   // DER, a format NODE_EXTRA_CA_CERTS never reads) is how a fused or DER
   // operator bundle got counted as an anchor at boot: the daemon log stayed
   // clean while every worker handshake failed UNABLE_TO_VERIFY_LEAF_SIGNATURE.
+  //
+  // 日本語
+  // ワーカーが受け取るものそのもの: サーバー証明書ファイルと運用者の CA ファイルをマージしたもの
+  // （channel-worker-supervisor.ts の resolveWorkerCaCertPath を参照）。
+  //
+  // マージは全部か無しか（all-or-nothing）で、両ファイルをローダー自身の規則で判定する。
+  // そのため Node が読み込めない運用者ファイルはワーカーの信頼に何も寄与せず、マージ結果は
+  // デーモン証明書だけをワーカーに渡すことになる。ここで緩い `parseCertChain`（NODE_EXTRA_CA_CERTS が
+  // 決して読まない DER 形式へのフォールバックもする）で判定していたことが、連結された・あるいは DER の
+  // 運用者バンドルを起動時にアンカーとして数えてしまう原因だった: デーモンログは綺麗なまま、
+  // ワーカーのハンドシェイクはすべて UNABLE_TO_VERIFY_LEAF_SIGNATURE で失敗していた。
   const operatorChain = opts.operatorCaCert
     ? loadableCertificates(
         opts.operatorCaCert.toString('utf8'),
@@ -1061,6 +1290,14 @@ export function describeWorkerTlsTrustGaps(opts: {
   // `createSecureContext` accepts shapes the loader's framing rejects, so the
   // "it would have thrown at boot" premise this fallback used to carry was
   // false.)
+  //
+  // 日本語
+  // サーバー証明書ファイルにも同じ規則を適用する。そして失敗した場合、マージはマージ「しない」。
+  // `resolveWorkerCaCertPath` は `daemonBlocks === undefined` を検出すると運用者 CA を捨て、
+  // サーバー証明書ファイルだけをワーカーに渡す。ここでマージ済みストアを想定すると、ギャップなしと
+  // 報告しつつ全ワーカーのハンドシェイクが失敗することになる。（抽出に失敗するサーバー証明書ファイルでも
+  // サーバーとしては使える: `createSecureContext` はローダーの枠組みが拒否する形も受け入れるので、
+  // このフォールバックが以前前提にしていた「それなら起動時に例外が出ていたはず」は誤りだった。）
   const servingBlocks = loadableCertificates(
     opts.cert.toString('utf8'),
     opts.certSourcePath,
@@ -1070,11 +1307,22 @@ export function describeWorkerTlsTrustGaps(opts: {
   // or not an operator CA was set. Gating this on `operatorChain` reported
   // zero gaps on the no-operator path while every worker restart-looped —
   // the same hole that was closed, and tested, only for the with-operator case.
+  //
+  // 日本語
+  // 読み取れないサーバー証明書ファイルは、それ自体がギャップになる: ワーカーはそれを CA バンドル全体として
+  // 受け取り、運用者 CA の有無にかかわらず、ローダーはそこから何も取り込まない。これを `operatorChain` で
+  // 条件付けていたため、運用者 CA なしの経路ではギャップ 0 と報告しつつ全ワーカーが再起動ループしていた。
+  // 運用者 CA ありの場合についてだけ塞がれて（テストされて）いたのと同じ穴である。
   const operatorDiscarded = !servingBlocks && operatorChain !== undefined;
   // The fallback keeps a leaf to reason about rather than reporting phantom
   // gaps, but it must not pretend the operator CA reached the workers — and it
   // must reason from the SAME leaf boot parsed, so the loose split only ever
   // supplies the rest of the chain.
+  //
+  // 日本語
+  // フォールバックは架空のギャップを報告しないよう判定用のリーフを保持するが、運用者 CA がワーカーに
+  // 届いたふりをしてはならない。また起動時にパースしたのと「同じ」リーフから判定しなければならず、
+  // 緩い分割はチェーンの残り部分を供給するためだけに使う。
   const servingChain =
     servingBlocks === undefined
       ? [
@@ -1098,6 +1346,19 @@ export function describeWorkerTlsTrustGaps(opts: {
         // So anchor the walk at the certificate boot parsed, the way the
         // `servingBlocks === undefined` fallback above already does; the
         // remaining blocks supply the rest of the chain.
+        //
+        // 日本語
+        // ローダーがファイルからブロックを読めても、デーモンが「提供する」ブロックは読めないことがある。
+        // `openssl x509 -trustout` で出力したリーフは `TRUSTED CERTIFICATE` ラベルを持ち、ローダーは
+        // このラベルから証明書を取り込まない。そのため「trusted リーフ + 通常のルート」のファイルでは
+        // `servingBlocks = [root]` となる。そのルートから探索を始めると深さ 0 に置かれ、下のリーフ深さの
+        // 免除により CA 能力チェックが省かれ、ギャップ 0 でアンカー到達と判定していた: CA:FALSE のルート
+        // （ハンドシェイクは INVALID_PURPOSE）や keyCertSign の無い CA:TRUE ルート（ハンドシェイクは
+        // UNSPECIFIED）で起動時に `gaps: []` と実測された。一方 `createSecureContext` はファイルを受け入れ、
+        // デーモンは正常に、何の警告もなく起動してしまう。
+        //
+        // そこで上の `servingBlocks === undefined` フォールバックと同様に、起動時にパースした証明書を
+        // 探索の起点にする。残りのブロックはチェーンの残りを供給する。
         servingBlocks.some(
             (block) => block.fingerprint256 === x509.fingerprint256,
           )
@@ -1107,6 +1368,11 @@ export function describeWorkerTlsTrustGaps(opts: {
   // gives them. It is not when the block the daemon serves is a block the
   // loader skips and the leaf had to be prepended above — a distinction that
   // only bites a SELF-SIGNED leaf, which anchors nothing it is absent from.
+  //
+  // 日本語
+  // 探索の起点となるリーフが、ワーカーのローダーが実際に渡すものかどうか。デーモンが提供するブロックを
+  // ローダーが読み飛ばし、上でリーフを先頭に追加した場合はそうならない。この区別が問題になるのは
+  // 自己署名（SELF-SIGNED）リーフの場合のみ: 自己署名リーフは、それが含まれないストアでは何もアンカーしない。
   const leafHeldByWorkers =
     servingBlocks !== undefined &&
     servingBlocks.some((block) => block.fingerprint256 === x509.fingerprint256);
@@ -1122,6 +1388,14 @@ export function describeWorkerTlsTrustGaps(opts: {
   // One clock for the whole report: the walk's issuer preference and the
   // per-member validity flags below must judge the same sampled instant, or
   // the walk can anchor through a certificate the report then contradicts.
+  //
+  // 日本語
+  // NODE_EXTRA_CA_CERTS 内のリーフが使える信頼アンカーになるのは、それが自己署名の場合だけ:
+  // ここでのチェーン検証には PARTIAL_CHAIN フラグが無いため、CA 発行のリーフ（このプロジェクトが
+  // ドキュメントで案内する `mkcert` の手順で作られるもの）ではチェーンが終端しない。
+  // ただしワーカーのバンドル内の別の何かが、終端となる発行者を持っている場合は別。
+  // レポート全体で時計は 1 つにする: 探索の発行者優先順位と下のメンバーごとの有効性フラグが同じ瞬間を
+  // 判定しないと、探索がアンカーに到達した証明書をレポートが否定するという矛盾が起こりうる。
   const now = Date.now();
   const anchorPath = walkWorkerAnchorPath(
     x509,
@@ -1130,6 +1404,10 @@ export function describeWorkerTlsTrustGaps(opts: {
     // The `servingBlocks === undefined` fallback prepends the leaf too, but
     // that file already reports its own gap below and the workers receive it
     // verbatim; only the partial-read case needs the distinction.
+    //
+    // 日本語
+    // `servingBlocks === undefined` のフォールバックもリーフを先頭に追加するが、そのファイルは下で
+    // 自身のギャップを報告し、ワーカーもそれをそのまま受け取る。この区別が必要なのは部分読み取りの場合だけ。
     servingBlocks === undefined || leafHeldByWorkers,
   );
   // R7-2: this gap is pushed only after the anchor walk, because the read
@@ -1139,11 +1417,23 @@ export function describeWorkerTlsTrustGaps(opts: {
   // walk above returns `anchored: true` for exactly that shape while this
   // message used to announce a certain UNABLE_TO_VERIFY_LEAF_SIGNATURE outage
   // that never happens.
+  //
+  // 日本語
+  // R7-2: このギャップはアンカー探索の後でのみ追加する。読み取りエラーだけでは結果が決まらないため。
+  // `resolveWorkerCaCertPath` の catch はサーバー証明書ファイルをワーカーの追加 CA ストアとして渡し、
+  // fullchain（certbot/mkcert の通常の形）はそれ自身を通してアンカーに到達する。上の探索はまさにその形で
+  // `anchored: true` を返すのに、このメッセージは以前、実際には起きない UNABLE_TO_VERIFY_LEAF_SIGNATURE の
+  // 障害を確実に起きるかのように告知していた。
   if (opts.operatorCaCertReadError !== undefined) {
     // The reassurance is only true when the fallback the workers get is
     // loadable: with `servingBlocks === undefined` the merge hands them the
     // serving file itself, their loader takes nothing from it, and
     // `anchored: true` above judged a certificate they never receive.
+    //
+    // 日本語
+    // この「安心してよい」というメッセージが正しいのは、ワーカーが受け取るフォールバックが読み込み可能な場合だけ:
+    // `servingBlocks === undefined` ではマージはサーバー証明書ファイル自体を渡し、ローダーはそこから何も取り込まず、
+    // 上の `anchored: true` はワーカーが決して受け取らない証明書を判定したことになる。
     const servingFallbackAnchors =
       anchorPath.anchored && servingBlocks !== undefined;
     gaps.push(
@@ -1210,6 +1500,13 @@ export function describeWorkerTlsTrustGaps(opts: {
     // that handshakes fail INVALID_PURPOSE (measured: "key usage does not
     // include certificate signing"), and to reissue with CA:TRUE — which it
     // already is. Same split the sibling `incapableIssuer` branch makes.
+    //
+    // 日本語
+    // `cannotIssueCertificates` は終端証明書を 3 つの独立した理由で拒否する。basicConstraints の理由だけを
+    // 挙げていたため、keyUsage に keyCertSign が無い CA:TRUE ルートの運用者は再発行・再起動のループに陥った:
+    // そのルートが「basicConstraints CA:FALSE を持つ」（誤り）、ハンドシェイクが INVALID_PURPOSE で失敗する
+    // （実測は "key usage does not include certificate signing"）、CA:TRUE で再発行せよ（既にそうなっている）
+    // と伝えられていた。兄弟の `incapableIssuer` 分岐と同じ切り分けをここでも行う。
     const terminatorSubject = anchorPath.nonCaTerminator.subject.replace(
       /\r?\n/g,
       ', ',
@@ -1317,6 +1614,11 @@ export function describeWorkerTlsTrustGaps(opts: {
   // `X509Certificate.verify` checks signatures only and never consults dates,
   // so an expired root or intermediate anchors "fine" here while every worker
   // handshake fails CERT_HAS_EXPIRED. Boot validation covers the leaf alone.
+  //
+  // 日本語
+  // `X509Certificate.verify` は署名だけを検査し日付は一切見ないため、期限切れのルートや中間証明書もここでは
+  // 「問題なく」アンカーになるが、ワーカーのハンドシェイクはすべて CERT_HAS_EXPIRED で失敗する。
+  // 起動時の検証はリーフしか対象にしていない。
   for (const member of anchorPath.path) {
     if (member.fingerprint256 === x509.fingerprint256) continue;
     const subject = member.subject.replace(/\r?\n/g, ', ');
@@ -1327,6 +1629,13 @@ export function describeWorkerTlsTrustGaps(opts: {
     // here while every worker handshake fails INVALID_PURPOSE. `keyUsage`
     // is undefined when the certificate carries no extendedKeyUsage at all,
     // which OpenSSL accepts in a CA.
+    //
+    // 日本語
+    // OpenSSL はサーバー用途チェック（`check_purpose_ssl_server`）をリーフだけでなくチェーンの「全」メンバーに
+    // 適用し、チェーン内では `anyExtendedKeyUsage` ではその条件を満たさない。Node v22.23.2 での実測:
+    // clientAuth しか持たない CA:TRUE・keyCertSign の中間証明書は、ここではアンカー到達と判定されるのに
+    // ワーカーのハンドシェイクはすべて INVALID_PURPOSE で失敗する。extendedKeyUsage を全く持たない証明書では
+    // `keyUsage` が undefined になり、OpenSSL は CA としてそれを受け入れる。
     if (member.keyUsage && !member.keyUsage.includes(TLS_SERVER_AUTH_OID)) {
       gaps.push(
         `--tls-cert "${opts.certPath}" chains through "${subject}", whose ` +
@@ -1367,24 +1676,26 @@ export function describeWorkerTlsTrustGaps(opts: {
   return gaps;
 }
 
-/** basicConstraints, 2.5.29.19, as the contents of its OBJECT IDENTIFIER. */
+// 【補足】ここから下は X.509 証明書の DER（ASN.1 のバイナリ符号化）を自前で読む低レベル処理。
+// Node の X509Certificate API では basicConstraints や keyUsage の詳細（pathLen など）を取得できないため。
+/** basicConstraints, 2.5.29.19, as the contents of its OBJECT IDENTIFIER. （basicConstraints 拡張（OID 2.5.29.19）を、OBJECT IDENTIFIER の内容バイト列として表したもの） */
 const BASIC_CONSTRAINTS_OID = Buffer.from([0x55, 0x1d, 0x13]);
-/** keyUsage, 2.5.29.15, likewise. */
+/** keyUsage, 2.5.29.15, likewise. （keyUsage 拡張（OID 2.5.29.15）。同様に内容バイト列） */
 const KEY_USAGE_OID = Buffer.from([0x55, 0x1d, 0x0f]);
-/** `keyCertSign` is bit 5 of the keyUsage BIT STRING, counted from the MSB. */
+/** `keyCertSign` is bit 5 of the keyUsage BIT STRING, counted from the MSB. （`keyCertSign` は keyUsage の BIT STRING の MSB から数えて第 5 ビット） */
 const KEY_CERT_SIGN_MASK = 0x04;
-/** TLS server key usages: digitalSignature, keyEncipherment, keyAgreement. */
+/** TLS server key usages: digitalSignature, keyEncipherment, keyAgreement. （TLS サーバー向けの鍵用途: digitalSignature・keyEncipherment・keyAgreement） */
 const TLS_SERVER_KEY_USAGE_MASK = 0xa8;
 const TLS_SERVER_AUTH_OID = '1.3.6.1.5.5.7.3.1';
-/** `[0] EXPLICIT Version DEFAULT v1` — the first TBSCertificate member. */
+/** `[0] EXPLICIT Version DEFAULT v1` — the first TBSCertificate member. （`[0] EXPLICIT Version DEFAULT v1` — TBSCertificate の最初のメンバー） */
 const VERSION_TAG = 0xa0;
-/** `[3] EXPLICIT Extensions OPTIONAL` — the last one. */
+/** `[3] EXPLICIT Extensions OPTIONAL` — the last one. （`[3] EXPLICIT Extensions OPTIONAL` — 最後のメンバー） */
 const EXTENSIONS_TAG = 0xa3;
 const SEQUENCE_TAG = 0x30;
 const BOOLEAN_TAG = 0x01;
 const INTEGER_TAG = 0x02;
 
-/** The tag of the DER element at `at`, and the `[start, end)` of its contents. */
+/** The tag of the DER element at `at`, and the `[start, end)` of its contents. （位置 `at` にある DER 要素のタグと、その内容の `[start, end)` 範囲を返す） */
 function derElementAt(
   der: Buffer,
   at: number,
@@ -1397,6 +1708,10 @@ function derElementAt(
   if ((header & 0x80) !== 0) {
     // Long form: the low bits count the length's own bytes. Certificates use
     // neither the indefinite form (zero bytes) nor more than four.
+    //
+    // 日本語
+    // 長形式: 下位ビットは長さフィールド自体のバイト数を表す。証明書は不定長形式（0 バイト）も、
+    // 4 バイトを超える長さも使わない。
     if (length === 0 || length > 4) return undefined;
     let value = 0;
     for (let index = 0; index < length; index += 1) {
@@ -1411,7 +1726,7 @@ function derElementAt(
   return end <= der.length ? { tag, start, end } : undefined;
 }
 
-/** The TBSCertificate of `cert`: the first member of the outer SEQUENCE. */
+/** The TBSCertificate of `cert`: the first member of the outer SEQUENCE. （`cert` の TBSCertificate、つまり外側 SEQUENCE の最初のメンバー） */
 function tbsCertificateOf(
   cert: X509Certificate,
 ): { tag: number; start: number; end: number } | undefined {
@@ -1425,6 +1740,11 @@ function tbsCertificateOf(
  * The value bytes of `cert`'s `oid` extension, or `undefined` when it carries
  * none. Searching `cert.raw` for the OID bytes instead — what this file did
  * for basicConstraints — also matches them inside a signature or a key.
+ *
+ * 日本語
+ * `cert` の `oid` 拡張の値バイト列。その拡張が無ければ `undefined`。代わりに `cert.raw` から OID の
+ * バイト列を検索する方法（以前このファイルが basicConstraints に対してしていたこと）は、署名や公開鍵の
+ * 中の同じバイト列にも一致してしまう。
  */
 function certificateExtension(
   cert: X509Certificate,
@@ -1447,6 +1767,9 @@ function certificateExtension(
     while (entry < list.end) {
       // Extension ::= SEQUENCE { extnID OID, critical BOOLEAN DEFAULT FALSE,
       // extnValue OCTET STRING }.
+      //
+      // 日本語
+      // Extension ::= SEQUENCE { extnID OID, critical BOOLEAN DEFAULT FALSE, extnValue OCTET STRING }（ASN.1 での拡張の定義）。
       const extension = derElementAt(der, entry);
       if (extension?.tag !== SEQUENCE_TAG) return undefined;
       const id = derElementAt(der, extension.start);
@@ -1470,6 +1793,10 @@ function certificateExtension(
  * Whether a keyUsage extension whose value is `der` allows `keyCertSign`.
  * The value wraps `BIT STRING { unusedBits, bits… }`; a certificate that
  * encodes no bit at all cannot allow it.
+ *
+ * 日本語
+ * 値が `der` である keyUsage 拡張が `keyCertSign` を許可しているか。値は
+ * `BIT STRING { unusedBits, bits… }` を包んでおり、ビットを 1 つも符号化していない証明書は許可しえない。
  */
 function keyUsageAllowsCertSign(der: Buffer): boolean {
   const bits = derElementAt(der, 0);
@@ -1478,6 +1805,8 @@ function keyUsageAllowsCertSign(der: Buffer): boolean {
   return first !== undefined && (first & KEY_CERT_SIGN_MASK) !== 0;
 }
 
+// 【補足】証明書が TLS サーバー証明書として使えない理由（keyUsage / extendedKeyUsage の不足）を
+// 文字列で返す。問題なければ undefined。
 function tlsServerPurposeDefect(cert: X509Certificate): string | undefined {
   const keyUsage = certificateExtension(cert, KEY_USAGE_OID);
   if (keyUsage !== undefined) {
@@ -1497,6 +1826,10 @@ function tlsServerPurposeDefect(cert: X509Certificate): string | undefined {
  * Whether `cert` is an X.509 v1 certificate. `version` is `[0] EXPLICIT …
  * DEFAULT v1`, and DER omits a member at its default, so a v1 certificate's
  * TBSCertificate opens straight on the serial number.
+ *
+ * 日本語
+ * `cert` が X.509 v1 証明書かどうか。`version` は `[0] EXPLICIT … DEFAULT v1` であり、DER は既定値の
+ * メンバーを省略するので、v1 証明書の TBSCertificate はいきなりシリアル番号から始まる。
  */
 function isV1Certificate(cert: X509Certificate): boolean {
   const tbs = tbsCertificateOf(cert);
@@ -1525,11 +1858,34 @@ function isV1Certificate(cert: X509Certificate): boolean {
  * - v1, no extensions ……………………………………… authorized (accepted)
  * - v3, CA:TRUE but keyUsage WITHOUT keyCertSign … refused (keyUsage first)
  * - v3, CA:FALSE but keyUsage WITH keyCertSign …… INVALID_PURPOSE (refused)
+ *
+ * 日本語
+ * 自己署名（SELF-SIGNED）の `cert` が、その下の証明書を発行することを OpenSSL が拒否するかどうか
+ * （`v3_purp.c` の `check_ca()` と同じ順序で判定する）。
+ *
+ * `X509Certificate.ca` だけではその答えにならない: 明示的な `basicConstraints CA:FALSE` でも、OpenSSL が
+ * 受け入れる X.509 v1 / 拡張なしのルート（古い社内 PKI、`openssl x509 -req -signkey`）でも、同じく
+ * OpenSSL が受け入れる `keyUsage keyCertSign` だけを持つ v3 ルートでも `false` になる。
+ * basicConstraints の有無だけを見るのも不十分: 他の拡張はあるが basicConstraints も keyCertSign も無い
+ * v3 ルートは OpenSSL が拒否するのに、この診断はアンカー到達と報告していた。
+ *
+ * 各分岐は Node v22.23.0 / OpenSSL 3.0.13 で、ルートが署名したリーフを持つサーバーに対し、fullchain を
+ * 信頼ストアにした実際の `tls.connect` で実測した（チャネルワーカーが受け取る形そのもの）:
+ *
+ * - v3、subjectKeyIdentifier のみ …………………… INVALID_PURPOSE（拒否）
+ * - v3、keyUsage keyCertSign、basicConstraints なし … 認可（受理）
+ * - v3、basicConstraints CA:TRUE + keyCertSign …… 認可（受理）
+ * - v1、拡張なし ……………………………………… 認可（受理）
+ * - v3、CA:TRUE だが keyUsage に keyCertSign なし … 拒否（keyUsage が先に判定される）
+ * - v3、CA:FALSE だが keyUsage に keyCertSign あり …… INVALID_PURPOSE（拒否）
  */
 function cannotIssueCertificates(cert: X509Certificate): boolean {
   const keyUsage = certificateExtension(cert, KEY_USAGE_OID);
   // keyUsage, where present, must allow certificate signing whatever
   // basicConstraints goes on to say.
+  //
+  // 日本語
+  // keyUsage がある場合は、basicConstraints が何と言おうと証明書署名を許可していなければならない。
   if (keyUsage !== undefined && !keyUsageAllowsCertSign(keyUsage)) return true;
   if (certificateExtension(cert, BASIC_CONSTRAINTS_OID) !== undefined) {
     return !cert.ca;
@@ -1537,10 +1893,14 @@ function cannotIssueCertificates(cert: X509Certificate): boolean {
   // No basicConstraints: a self-signed v1 root is still a CA (`X509_check_ca`
   // returns 3), and so is a certificate whose keyUsage allows certificate
   // signing (4). Nothing else is.
+  //
+  // 日本語
+  // basicConstraints なし: 自己署名の v1 ルートはそれでも CA であり（`X509_check_ca` が 3 を返す）、
+  // keyUsage が証明書署名を許可する証明書も CA である（4）。それ以外は CA ではない。
   return !isV1Certificate(cert) && keyUsage === undefined;
 }
 
-/** Whether `cert`'s validity window contains `now`. */
+/** Whether `cert`'s validity window contains `now`. （`cert` の有効期間が `now` を含むかどうか） */
 function certValidAt(cert: X509Certificate, now: number): boolean {
   return (
     new Date(cert.validFrom).getTime() <= now &&
@@ -1548,18 +1908,24 @@ function certValidAt(cert: X509Certificate, now: number): boolean {
   );
 }
 
+// 【補足】subject と issuer が同じで、かつ自分の公開鍵で署名検証できれば自己署名とみなす。
 function isSelfSignedCert(x509: X509Certificate): boolean {
   if (x509.subject !== x509.issuer) return false;
   try {
     return x509.verify(x509.publicKey);
   } catch {
     // Unsupported key type: assume self-signed rather than warn on a guess.
+    // 未対応の鍵種別: 推測で警告するより、自己署名とみなす。
     return true;
   }
 }
 
 // Base64 never contains `-`, so the body match cannot run past its own
 // end marker and cannot backtrack.
+//
+// 日本語
+// Base64 には `-` が含まれないので、本体部分のマッチが自分の終了マーカーを越えて進むことも、
+// バックトラックすることもない（正規表現の性能・安全性の説明）。
 const PEM_CERTIFICATE_BLOCK =
   /-----BEGIN CERTIFICATE-----[^-]*-----END CERTIFICATE-----/g;
 
@@ -1568,6 +1934,11 @@ const PEM_CERTIFICATE_BLOCK =
  * only the first block of a bundle, so a fullchain file has to be split before
  * any of it past the leaf can be reasoned about. A non-PEM (DER) buffer has no
  * blocks to split and is handed over whole.
+ *
+ * 日本語
+ * PEM 形式のサーバー証明書ファイル内のすべての証明書（リーフが先頭）。`X509Certificate` はバンドルの
+ * 最初のブロックしか読まないため、fullchain ファイルはリーフ以降を判定する前に分割する必要がある。
+ * PEM でない（DER）バッファには分割するブロックが無いので、丸ごと渡す。
  */
 function parseCertChain(cert: Buffer): X509Certificate[] {
   const blocks = cert.toString('utf8').match(PEM_CERTIFICATE_BLOCK);
@@ -1584,6 +1955,7 @@ function parseCertChain(cert: Buffer): X509Certificate[] {
       chain.push(new X509Certificate(block));
     } catch {
       // One malformed block does not make the rest of the file unusable.
+      // 1 つの壊れたブロックがあっても、ファイルの残りが使えなくなるわけではない。
     }
   }
   return chain;
@@ -1594,6 +1966,12 @@ function parseCertChain(cert: Buffer): X509Certificate[] {
  * file: `X509Certificate` takes the FIRST column-0 block and nothing else.
  * `parseCertChain` deliberately reads more loosely so the rest of the chain can
  * be reasoned about; only this is the certificate the daemon actually serves.
+ *
+ * 日本語
+ * 起動時の検証とワーカーのローダーの両方がサーバー証明書ファイルから読み取るリーフ:
+ * `X509Certificate` は「列 0 から始まる最初の」ブロックだけを取り、他は読まない。
+ * `parseCertChain` はチェーンの残りを判定できるよう意図的に緩く読む。デーモンが実際に提供する証明書は
+ * この関数が返すものだけ。
  */
 function bootParsedLeaf(cert: Buffer): X509Certificate | undefined {
   try {
@@ -1615,6 +1993,17 @@ function bootParsedLeaf(cert: Buffer): X509Certificate | undefined {
  * issuing chain IS in the bundle, the handshake fails `key usage does not
  * include certificate signing`, and no NODE_EXTRA_CA_CERTS change can fix it).
  * Splitting the questions lets `cannotIssueAsIntermediate` name it instead.
+ *
+ * 日本語
+ * `issuer` が `cert` に署名したかどうか — 名前の一致と署名検証。OpenSSL が「その発行者に発行が
+ * 許されているか」を問う前に問う 2 つの質問。
+ *
+ * `X509Certificate.checkIssued` は 3 つ目の質問まで含めてしまう: 発行者の keyUsage を強制し、keyUsage に
+ * `keyCertSign` の無い発行者に対して false を返す。それを探索の判定に使うと、そのような発行者は決して
+ * 「見つからず」、探索は汎用の「アンカーなし」ギャップに落ちていた。その原因・予測エラーコード・対処法は
+ * どれもその形には誤り（発行チェーンはバンドル内に「ある」し、ハンドシェイクは `key usage does not include
+ * certificate signing` で失敗し、NODE_EXTRA_CA_CERTS をどう変えても直らない）。
+ * 質問を分けることで、代わりに `cannotIssueAsIntermediate` がそれを名指しできる。
  */
 function certIssuedBy(cert: X509Certificate, issuer: X509Certificate): boolean {
   try {
@@ -1633,6 +2022,14 @@ function certIssuedBy(cert: X509Certificate, issuer: X509Certificate): boolean {
  * a CA:TRUE intermediate whose keyUsage omits `keyCertSign` reports
  * `ca === false` and fails `invalid CA certificate` — reissuing it "with
  * CA:TRUE", what this message used to advise, changes nothing.
+ *
+ * 日本語
+ * OpenSSL が `cert` にその下の証明書の発行を拒否する理由 — `X509Certificate.ca === false` がひとまとめに
+ * してしまう 2 つの原因。対処法が異なるため、ギャップのメッセージでは区別する必要がある。
+ *
+ * Node v22.23.0 / OpenSSL 3.0.13 で実際のワーカー形式のハンドシェイクで実測: keyUsage に `keyCertSign` の
+ * 無い CA:TRUE 中間証明書は `ca === false` を報告し `invalid CA certificate` で失敗する。
+ * このメッセージが以前勧めていた「CA:TRUE で」再発行しても何も変わらない。
  */
 function issuerRefusedForKeyUsage(cert: X509Certificate): boolean {
   const keyUsage = certificateExtension(cert, KEY_USAGE_OID);
@@ -1644,6 +2041,11 @@ function issuerRefusedForKeyUsage(cert: X509Certificate): boolean {
  * carries none. `BasicConstraints ::= SEQUENCE { cA BOOLEAN DEFAULT FALSE,
  * pathLenConstraint INTEGER (0..MAX) OPTIONAL }`, and DER omits `cA` at its
  * default — so the INTEGER is either the first member or the second.
+ *
+ * 日本語
+ * `cert` の basicConstraints の `pathLenConstraint`。無ければ `undefined`。
+ * `BasicConstraints ::= SEQUENCE { cA BOOLEAN DEFAULT FALSE, pathLenConstraint INTEGER (0..MAX) OPTIONAL }`
+ * であり、DER は既定値の `cA` を省略するので、INTEGER は 1 番目か 2 番目のメンバーになる。
  */
 function pathLengthConstraint(cert: X509Certificate): number | undefined {
   const value = certificateExtension(cert, BASIC_CONSTRAINTS_OID);
@@ -1672,6 +2074,16 @@ function pathLengthConstraint(cert: X509Certificate): number | undefined {
  * store, so a fullchain that walks up to a self-signed root anchors fine even
  * though the leaf never could alone — and every member the walk leaned on is
  * a member whose own validity window the handshake will enforce.
+ *
+ * 日本語
+ * ワーカーが実際に持つ証明書を使ってリーフから上へ辿り、自己署名のアンカーで終端したかどうかと、
+ * 頼った証明書の一覧の両方を報告する。ワーカーはバンドル全体を信頼ストアとして受け取るので、
+ * 自己署名ルートまで辿れる fullchain は、リーフ単体では決してアンカーになれなくても問題なくアンカーになる。
+ * そして探索が頼ったメンバーはすべて、ハンドシェイクが自身の有効期間を検査するメンバーでもある。
+ * 【補足】処理の流れ: (1) 現在の証明書を path に積む、(2) pathLenConstraint 違反を記録、
+ * (3) 自己署名なら終端（CA 能力・ワーカー保持の有無を確認して結果を返す）、(4) そうでなければ chain から
+ * 発行者を探し（現在有効なものを優先）、発行能力が無ければ incapableIssuer で打ち切る、(5) 発行者が
+ * 見つからなければ anchored: false で終了。
  */
 function walkWorkerAnchorPath(
   leaf: X509Certificate,
@@ -1680,26 +2092,38 @@ function walkWorkerAnchorPath(
    * The instant the report samples trust at. The issuer preference must judge
    * the same clock the caller's per-member validity flags do, or the walk can
    * anchor through a certificate the report then contradicts.
+   *
+   * 日本語
+   * レポートが信頼を判定する時点。発行者の優先順位は、呼び出し元のメンバーごとの有効性フラグと同じ時計で
+   * 判定しなければならない。さもないと、探索がアンカー到達に使った証明書をレポートが否定しかねない。
    */
   now: number,
   /**
    * Whether `leaf` is a certificate the workers' loader actually hands them.
    * It is not when the caller had to PREPEND the boot-parsed leaf because the
    * serving file's own block is not one the loader takes.
+   *
+   * 日本語
+   * `leaf` が、ワーカーのローダーが実際に渡す証明書かどうか。サーバー証明書ファイル自身のブロックを
+   * ローダーが取り込まないため、呼び出し元が起動時にパースしたリーフを先頭に追加（PREPEND）した場合は false。
    */
   leafHeldByWorkers = true,
 ): {
   anchored: boolean;
   path: readonly X509Certificate[];
-  /** Set when the walk terminated on a self-signed cert that is not a CA. */
+  /** Set when the walk terminated on a self-signed cert that is not a CA. （自己署名だが CA ではない証明書で探索が終端した場合に設定される） */
   nonCaTerminator?: X509Certificate;
-  /** Set when the walk reached an issuer OpenSSL will not let issue. */
+  /** Set when the walk reached an issuer OpenSSL will not let issue. （OpenSSL が発行を許さない発行者に探索が到達した場合に設定される） */
   incapableIssuer?: X509Certificate;
-  /** Set when a CA's basicConstraints pathLenConstraint is exceeded. */
+  /** Set when a CA's basicConstraints pathLenConstraint is exceeded. （CA の basicConstraints の pathLenConstraint を超えた場合に設定される） */
   pathLengthViolation?: { cert: X509Certificate; constraint: number };
   /**
    * Set when the walk would have terminated on a self-signed LEAF the workers
    * do not hold — an anchor that exists only in this model.
+   *
+   * 日本語
+   * ワーカーが保持していない自己署名リーフで探索が終端していたはずの場合に設定される
+   * — このモデルの中にしか存在しないアンカー。
    */
   unheldSelfSignedLeaf?: X509Certificate;
 } {
@@ -1717,6 +2141,12 @@ function walkWorkerAnchorPath(
     // already read, and went unread: a `pathlen:0` root over one intermediate
     // walked to `anchored: true` with zero gaps while every worker handshake
     // failed PATH_LENGTH_EXCEEDED (measured, exact worker shape).
+    //
+    // 日本語
+    // `pathLenConstraint` は、この CA の「下」に置ける中間証明書の数を制限する。能力チェックが既に読んでいる
+    // basicConstraints の値の中に含まれているのに読まれていなかった: 中間証明書 1 つを従える `pathlen:0` の
+    // ルートが、ギャップ 0 で `anchored: true` と判定される一方、ワーカーのハンドシェイクはすべて
+    // PATH_LENGTH_EXCEEDED で失敗していた（ワーカーと全く同じ形で実測）。
     if (path.length > 1 && pathLengthViolation === undefined) {
       const constraint = pathLengthConstraint(current);
       const intermediatesBelow = path.length - 2;
@@ -1730,6 +2160,11 @@ function walkWorkerAnchorPath(
       // on Node 22: a CA:FALSE self-signed leaf in its own trust store
       // handshakes fine, while the same shape used as an issuer fails
       // INVALID_PURPOSE — so the constraint binds only past the leaf.
+      //
+      // 日本語
+      // OpenSSL の CA テストは「他の」証明書に署名する証明書に適用され、深さ 0 で信頼される自己署名リーフには
+      // 適用されない。Node 22 での実測: 自身を信頼ストアに入れた CA:FALSE の自己署名リーフはハンドシェイクに
+      // 成功するが、同じ形を発行者として使うと INVALID_PURPOSE で失敗する。よってこの制約はリーフより上でのみ効く。
       if (path.length > 1 && cannotIssueCertificates(current)) {
         return { anchored: false, path, nonCaTerminator: current };
       }
@@ -1744,6 +2179,16 @@ function walkWorkerAnchorPath(
       // root is served green while every worker handshake fails
       // DEPTH_ZERO_SELF_SIGNED_CERT with an EMPTY stderr — the silent-green
       // outage this diagnostic exists to catch.
+      //
+      // 日本語
+      // R8-1: 自己署名証明書は、それ「自身」が信頼ストアにあるときだけ検証に通る。よってワーカーが受け取らない
+      // リーフは、この探索をどれほど完全に終端させても、ワーカーの探索は終端させられない。上流の
+      // フィンガープリントチェックは先頭に追加するかどうかを決めるだけで、追加されるとパス長 1 で自己アンカーし、
+      // 起動時はギャップ 0 と報告していた。Node v22.23.0 での実測: `openssl x509 -trustout` で出力した
+      // 自己署名ループバックリーフ（`TRUSTED CERTIFICATE` ブロック。`createSecureContext` は受け入れ、ローダーは
+      // 読み飛ばす）に無関係なルートを加えたものは正常に提供されるが、ワーカーのハンドシェイクはすべて
+      // stderr が「空」のまま DEPTH_ZERO_SELF_SIGNED_CERT で失敗する — この診断が捕まえるために存在する、
+      // 表面上は正常に見える無音の障害である。
       if (path.length === 1 && !leafHeldByWorkers) {
         return { anchored: false, path, unheldSelfSignedLeaf: current };
       }
@@ -1763,6 +2208,12 @@ function walkWorkerAnchorPath(
     // told the operator to renew a CA they had already renewed, while the
     // merged bundle authorizes through the renewed copy. OpenSSL may use
     // either, so prefer the copy that is usable now.
+    //
+    // 日本語
+    // 更新（renew）された CA は、subject も鍵も同じ証明書 2 つをバンドルに残すので、どちらも自分が発行したものを
+    // 検証できる。先に出てきた方を採ると、期限切れの方をハンドシェイクが依存するパスとして報告し、既に更新済みの
+    // CA を更新するよう運用者に告げてしまう（マージ済みバンドルは更新後の方で認可されるのに）。
+    // OpenSSL はどちらを使う可能性もあるので、現在使える方を優先する。
     const issuer: X509Certificate | undefined =
       issuers.find((candidate) => certValidAt(candidate, now)) ?? issuers[0];
     // `certIssuedBy` asks only "did this sign that": name match plus signature.
@@ -1773,6 +2224,13 @@ function walkWorkerAnchorPath(
     // an explicit CA:FALSE intermediate and a v3 intermediate with no
     // basicConstraints both fail INVALID_PURPOSE, and a keyCertSign-only v3
     // intermediate fails INVALID_CA.
+    //
+    // 日本語
+    // `certIssuedBy` は「これがあれに署名したか」（名前一致と署名）しか問わない。OpenSSL は発行者「として」使う
+    // すべての証明書に 2 つ目の質問をする。1 つ目しか答えなかったせいで、発行能力の無い中間証明書を「経由」する
+    // チェーンがアンカー到達と報告され、ワーカーのハンドシェイクはすべて失敗していた。Node 22 / OpenSSL 3 で
+    // 実際のハンドシェイクで実測: 明示的な CA:FALSE の中間証明書と basicConstraints の無い v3 中間証明書は
+    // どちらも INVALID_PURPOSE で、keyCertSign のみの v3 中間証明書は INVALID_CA で失敗する。
     if (issuer && !isSelfSignedCert(issuer) && !issuer.ca) {
       return { anchored: false, path, incapableIssuer: issuer };
     }
@@ -1788,6 +2246,11 @@ function walkWorkerAnchorPath(
  * `isIP` does not recognise the bracketed form — so an unstripped host falls
  * through to the DNS-name branch of the SAN check, where it can never match
  * the iPAddress SAN such a certificate actually carries.
+ *
+ * 日本語
+ * WHATWG の `URL.hostname` は IPv6 リテラルの角括弧を残し（`[::1]`）、`isIP` は角括弧付きの形を認識しない。
+ * そのため角括弧を外さないホストは SAN チェックの DNS 名の分岐に落ち、そのような証明書が実際に持つ
+ * iPAddress SAN とは決して一致しなくなる。
  */
 function workerDialHost(daemonUrl: string): string | undefined {
   try {
@@ -1801,10 +2264,17 @@ function workerDialHost(daemonUrl: string): string | undefined {
   }
 }
 
+// 【補足】証明書の SAN（Subject Alternative Name）が、ワーカーの接続先ホストをカバーしているか判定する。
+// IP なら x509.checkIP()、ホスト名なら x509.checkHost() を使う。判定自体が例外になった場合は
+// 誤警告を避けるため「カバーしている」（true）とみなす。
 function certCoversHost(x509: X509Certificate, host: string): boolean {
   try {
     // IP literals need an iPAddress SAN — checkServerIdentity has no CN
     // fallback for them — while names go through the normal host match.
+    //
+    // 日本語
+    // IP リテラルには iPAddress SAN が必要（checkServerIdentity は IP に対して CN へのフォールバックをしない）。
+    // ホスト名は通常のホスト照合を通す。
     return isIP(host)
       ? Boolean(x509.checkIP(host))
       : Boolean(x509.checkHost(host));
@@ -1827,6 +2297,19 @@ function certCoversHost(x509: X509Certificate, host: string): boolean {
  * chain — the primary workspace's configured `context.fileName` snapshot
  * (`contextFilenameForInit`), then the hard-coded `QWEN.md` — so a malformed
  * value keeps the daemon alive rather than producing a garbage filename.
+ *
+ * 日本語
+ * マージ済み settings から `context.fileName`（コンテキストファイル名。既定は QWEN.md）のスナップショットを
+ * 取り出して型付きの文字列にする。値が無い・不正な場合は `undefined` にフォールバックする。
+ *
+ * 検証の約束:
+ *   - trim 後に空でない文字列 → trim した値を返す
+ *   - 配列 → trim 後に空でない最初の文字列要素、無ければ undefined
+ *   - それ以外（オブジェクト、数値、真偽値、undefined）→ undefined
+ *
+ * `undefined` を返すと、そのワークスペースはデーモンの初期化時の既定チェーン（プライマリワークスペースで
+ * 設定された `context.fileName` のスナップショット（`contextFilenameForInit`）、次にハードコードの `QWEN.md`）
+ * に従う。不正な値でもゴミのファイル名を作らず、デーモンを動かし続けるため。
  */
 export function extractContextFilename(value: unknown): string | undefined {
   if (typeof value === 'string') {
@@ -1845,6 +2328,7 @@ export function extractContextFilename(value: unknown): string | undefined {
   return undefined;
 }
 
+// 【補足】セッション成果物（session artifacts）を永続化できるか: general.chatRecording が明示的に false でなければ true。
 function sessionArtifactsPersistenceAvailableFromSettings(
   settings: { general?: { chatRecording?: unknown } } | undefined,
 ): boolean {
@@ -1860,6 +2344,14 @@ function sessionArtifactsPersistenceAvailableFromSettings(
  * running on the default. Caps are a daemon-resource control, so an untrusted
  * workspace's settings (skipped at load time) must not raise them — the
  * caller passes the already trust-filtered merged settings.
+ *
+ * 日本語
+ * 任意設定の `serve.maxConcurrentSubSessions*`（サブセッションの同時実行数上限）の上書きを読む。正の整数だけを
+ * 採用し、それ以外はランチャー組み込みの既定値にフォールバックする。値があるが不正な場合は（このファイル内の
+ * 他の settings 読み込みフォールバック箇所と同様に）`onWarning` で報告し、上限をタイプミスした運用者が
+ * 黙って既定値で動くのではなくフォールバックに気付けるようにする。上限はデーモンのリソース制御なので、
+ * 信頼されていないワークスペースの settings（読み込み時にスキップされる）で引き上げられてはならない。
+ * 呼び出し元は信頼フィルター済みのマージ済み settings を渡す。
  */
 export function subSessionConcurrencyCapsFromSettings(
   serve: {
@@ -1902,6 +2394,12 @@ export function subSessionConcurrencyCapsFromSettings(
  * cap falls back to the built-in default instead of failing boot or silently
  * disabling backpressure. Workspace settings never reach here: the key is
  * workspace-restricted, and the serve fast path skips it structurally.
+ *
+ * 日本語
+ * 任意設定の `serve.maxSessions` の上書きを読む。非負整数か `Infinity` を採用し、それ以外は報告して無視する。
+ * タイプミスした上限で起動が失敗したりバックプレッシャー（負荷制御）が黙って無効になったりせず、
+ * 組み込みの既定値にフォールバックするように。ワークスペース settings はここに届かない: このキーは
+ * ワークスペースでの設定が制限されており、serve の fast path は構造的にそれを読み飛ばす。
  */
 export function maxSessionsFromSettings(
   serve: { maxSessions?: unknown } | undefined,
@@ -1936,6 +2434,21 @@ export function maxSessionsFromSettings(
  * deployment shape. Errors propagate to the caller; the chain advances
  * to the next waiter regardless via the `.then(fn, fn)` pattern, so a
  * single failed write doesn't permanently stall persistence.
+ *
+ * 日本語
+ * settings の読み取り→変更→書き込み（read-modify-write）のサイクルを、このプロセス内でワークスペースごとに
+ * 直列化する Promise チェーン。
+ *
+ * `persistApprovalMode` と `persistDisabledTools` はどちらも、マージ結果を書き戻す前に `tools.disabled`
+ * （または `tools.approvalMode`）をディスクから再読込する。同じワークスペースに 2 つの HTTP リクエストが
+ * 同時に来ると、典型的な「更新の消失（lost update）」が起こりうる。各呼び出しをこのロックに通すことで、
+ * その時間窓をなくす。
+ *
+ * 範囲はプロセス「内」: ワークスペースごとに 1 デーモンがサポートされる配置形態。エラーは呼び出し元へ伝播する。
+ * `.then(fn, fn)` パターンにより、前の処理が成功しても失敗してもチェーンは次の待機者へ進むので、
+ * 1 回の書き込み失敗で永続化が永久に止まることはない。
+ * 【補足】Java の synchronized / ReentrantLock の代わりに、「直前の Promise の後に繋ぐ」ことで
+ * 非同期処理を順番待ちさせる JavaScript の定番手法（シングルスレッドのイベントループ上での排他）。
  */
 const settingsWriteLocks = new Map<string, Promise<unknown>>();
 function withSettingsLock<T>(
@@ -1954,6 +2467,12 @@ function withSettingsLock<T>(
  * lock; without this chain a later toggle could enqueue first and then be
  * overwritten by the earlier one. It is separate from `withSettingsLock` so
  * the identity read never blocks unrelated settings writes.
+ *
+ * 日本語
+ * スキルの有効/無効切り替え（toggle）要求を到着順に保つ、ワークスペースごとの Promise チェーン。
+ * 切り替えは settings ロックを取る前にカタログ上の識別子を解決するので、このチェーンが無いと後の切り替えが
+ * 先にキューに入り、前の切り替えに上書きされうる。`withSettingsLock` と分けているのは、識別子の読み取りが
+ * 無関係な settings 書き込みをブロックしないようにするため。
  */
 const skillToggleChains = new Map<string, Promise<unknown>>();
 function withSkillToggleOrder<T>(
@@ -1966,6 +2485,8 @@ function withSkillToggleOrder<T>(
   return next;
 }
 
+// 【補足】runQwenServe() の戻り値。呼び出し元（commands/serve.ts、fast-path.ts、組み込み利用者）が
+// サーバー・URL・ブリッジへアクセスしたり、close() で停止したりするためのハンドル。
 export interface RunHandle {
   server: Server;
   url: string;
@@ -1974,6 +2495,10 @@ export interface RunHandle {
    * Whether the Web Shell UI was actually mounted (assets resolved and
    * `serveWebShell !== false`). The `--open` launcher checks this so it never
    * points a browser at an API-only daemon.
+   *
+   * 日本語
+   * Web Shell UI が実際にマウントされたか（アセットが解決でき、かつ `serveWebShell !== false`）。
+   * `--open` ランチャーはこれを確認し、API 専用デーモンをブラウザーで開かないようにする。
    */
   webShellMounted: boolean;
   /**
@@ -1981,11 +2506,16 @@ export interface RunHandle {
    * trimmed), or undefined when none is configured. `--open` reads this so the
    * URL it hands the browser always matches the server's value instead of
    * re-deriving it from argv/env.
+   *
+   * 日本語
+   * デーモンが実際に認証に使うベアラートークン（trim 済み）。未設定なら undefined。
+   * `--open` はこれを読むので、ブラウザーに渡す URL は argv/env から再導出するのではなく、
+   * 常にサーバーの値と一致する。
    */
   resolvedToken?: string;
-  /** Resolves when the full REST/Web/ACP runtime has been mounted. */
+  /** Resolves when the full REST/Web/ACP runtime has been mounted. （REST/Web/ACP のランタイム全体がマウントされたら解決される Promise） */
   runtimeReady: Promise<void>;
-  /** Current primary runtime for callers that must inherit its trust lifetime. */
+  /** Current primary runtime for callers that must inherit its trust lifetime. （そのトラストの有効期間を引き継ぐ必要がある呼び出し元向けの、現在のプライマリランタイム） */
   getPrimaryWorkspaceRuntime(): WorkspaceRuntime | undefined;
   /**
    * The Local Control service, once the runtime app exists.
@@ -1994,12 +2524,21 @@ export interface RunHandle {
    * listener is up: at the moment this handle is constructed there is nothing
    * to hand back. Callers await `runtimeReady` first — before that it is
    * undefined, which is also what an API-only daemon returns forever.
+   *
+   * 日本語
+   * ランタイムアプリが存在するようになった後の Local Control サービス。
+   *
+   * フィールドではなくゲッターなのは、ランタイムアプリがリスナー起動後にマウントされるため: このハンドルを
+   * 構築する時点では返すものが無い。呼び出し元は先に `runtimeReady` を await する — それ以前は undefined で、
+   * API 専用デーモンでは永遠に undefined を返す。
    */
   getLocalControl(): LocalControlService | undefined;
-  /** Resolves when the listener has fully closed and the bridge is drained. */
+  /** Resolves when the listener has fully closed and the bridge is drained. （リスナーが完全に閉じ、ブリッジのドレイン（後始末）が終わったら解決される） */
   close(): Promise<void>;
 }
 
+// 【補足】「再試行可能な」チャネルワーカー停止エラーを識別するための目印集合。WeakSet なので
+// エラーオブジェクトが不要になれば GC で自動的に消える（メモリリークしない）。
 const retryableChannelWorkerShutdownErrors = new WeakSet<Error>();
 
 function hasRetryableChannelWorkerShutdownError(error: unknown): boolean {
@@ -2011,6 +2550,8 @@ function hasRetryableChannelWorkerShutdownError(error: unknown): boolean {
   );
 }
 
+// 【補足】`typeof import('./x.js')` は「そのモジュールの型」だけを取り出す型クエリ。実行時には import せず、
+// 遅延読み込み（dynamic import）するモジュールの型を事前に宣言するために使う。
 type CoreRuntime = typeof import('./core-runtime.js');
 type LiveDiscoveryRuntime = typeof import('./live/discovery.js');
 type ProviderConfig = NonNullable<ReturnType<CoreRuntime['findProviderById']>>;
@@ -2052,6 +2593,8 @@ type ChannelWorkerRuntime = {
 };
 
 let channelWorkerRuntimePromise: Promise<ChannelWorkerRuntime> | undefined;
+// 【補足】チャネルワーカー関連モジュールをまとめて遅延 import する。`??=` は「未設定なら代入」で、
+// 2 回目以降は同じ Promise を再利用する（シングルトン的なキャッシュ）。失敗時は undefined に戻して再試行可能にする。
 async function loadChannelWorkerRuntime(): Promise<ChannelWorkerRuntime> {
   channelWorkerRuntimePromise ??= Promise.all([
     import('./channel-worker-supervisor.js'),
@@ -2086,6 +2629,8 @@ async function loadChannelWorkerRuntime(): Promise<ChannelWorkerRuntime> {
   return channelWorkerRuntimePromise;
 }
 
+// 【補足】チャネル機能を使わない場合のダミー（Null Object パターン）のスーパーバイザー。
+// 何もしない start/stop を持ち、Webhook の受付だけは「ワーカー未起動」エラーにする。
 export function createDisabledChannelWorkerSupervisor(): ChannelWorkerSupervisor {
   const snapshot = {
     enabled: false,
@@ -2137,6 +2682,11 @@ function channelServiceStartingConflictError(): Error {
     // `starting` distinguishes the transient exclusive-create race (no holder
     // record was ever read) from a real holder conflict, so the boot decline
     // gate does not latch on it — the runtime lease re-check handles the race.
+    //
+    // 日本語
+    // `starting` は、排他的作成の一時的な競合（保持者のレコードを一度も読めていない）と本物の保持者との
+    // 競合を区別する。これにより起動時の辞退ゲートがこの状態にラッチ（固定）されない — 競合は
+    // ランタイムのリース再確認が処理する。
     { code: 'channel_service_conflict', starting: true },
   );
 }
@@ -2156,6 +2706,8 @@ function normalizeInstallModelIds(
   return [...new Set(modelIds)];
 }
 
+// 【補足】Web UI からの「プロバイダー（LLM の API 提供元）をインストール」要求を、core の
+// ProviderSetupInputs（baseUrl・apiKey・モデル ID 一覧など）に変換する。
 function buildProviderSetupInputs(
   req: ServeAuthProviderInstallRequest,
   provider: ProviderConfig,
@@ -2180,17 +2732,19 @@ function buildProviderSetupInputs(
   };
 }
 
+// 【補足】runQwenServe の依存注入（DI）用オプション。ほぼすべてがテストや組み込み利用者向けの上書きで、
+// 省略すると本番用の実装が使われる（Java の DI コンテナではなく、引数オブジェクトで差し替える方式）。
 export interface RunQwenServeDeps {
-  /** The application launcher owns signals when it supervises other services. */
+  /** The application launcher owns signals when it supervises other services. （他のサービスも監督するアプリケーションランチャーの場合は、ランチャーがシグナル処理を担う） */
   installSignalHandlers?: boolean;
   managedLocalWeb?: ManagedLocalWebOptions;
-  /** Only CLI entrypoints opt into replacing their own daemon process. */
+  /** Only CLI entrypoints opt into replacing their own daemon process. （自身のデーモンプロセスの置き換え（更新後の再起動）に参加するのは CLI のエントリーポイントだけ） */
   updateRestartArgv?: readonly string[];
-  /** Bridge instance; tests inject a fake. Defaults to a fresh real one. */
+  /** Bridge instance; tests inject a fake. Defaults to a fresh real one. （ブリッジのインスタンス。テストは偽物を注入する。既定は新しい本物） */
   bridge?: AcpSessionBridge;
-  /** Test/embed override for the plain HTTP server constructor. */
+  /** Test/embed override for the plain HTTP server constructor. （素の HTTP サーバーのコンストラクターをテスト/組み込み用に上書きする） */
   httpServerFactory?: (app: Application) => Server;
-  /** Test override for resolving `localhost` before authority is derived. */
+  /** Test override for resolving `localhost` before authority is derived. （authority を導出する前に `localhost` を名前解決する処理のテスト用上書き） */
   bindHostnameLookup?: (
     hostname: string,
   ) => Promise<{ address: string; family: number }>;
@@ -2198,6 +2752,10 @@ export interface RunQwenServeDeps {
    * Whether to start the real ACP child eagerly after listen. The ordinary
    * CLI keeps this on; the Managed application starts Local ACP on demand.
    * Tests can disable it to avoid waiting on a real child bridge.
+   *
+   * 日本語
+   * listen 後に本物の ACP 子プロセスを先行起動（eager）するかどうか。通常の CLI はこれを有効にし、
+   * Managed アプリケーションは Local ACP を必要時に起動する。テストは本物の子ブリッジを待たないよう無効化できる。
    */
   preheatBridge?: boolean;
   /**
@@ -2205,6 +2763,11 @@ export interface RunQwenServeDeps {
    * constructs one using `boundWorkspace`, `trustedWorkspace`, and a
    * default warning-emit hook. Tests inject a real factory + custom
    * emit to capture audit events.
+   *
+   * 日本語
+   * ワークスペースのファイルシステムのファクトリー。省略時は `runQwenServe` が `boundWorkspace`、
+   * `trustedWorkspace`、既定の警告出力フックを使って構築する。テストは本物のファクトリーと独自の emit を
+   * 注入して監査イベントを捕捉する。
    */
   fsFactory?: WorkspaceFileSystemFactory;
   /**
@@ -2218,29 +2781,57 @@ export interface RunQwenServeDeps {
    * When omitted, the daemon evaluates the current trust policy and
    * hot-reloads runtime generations as that policy changes. Tests can pin
    * this value to disable hot reload and assert a fixed trust state.
+   *
+   * 日本語
+   * 起動時の対象ワークスペースのトラスト（信頼）スナップショット。`WorkspaceFileSystem` の
+   * `assertTrustedForIntent` ゲートを制御する — 読み取り意図は常に通り、変更を伴う意図（`write`、`edit`）は
+   * これが false だと `untrusted_workspace` を投げる。既定は true: デーモンは起動時に運用者が明示的に
+   * 選んだワークスペースに束縛され、対話型 CLI で書き込み権限を解放するトラストダイアログの流れは
+   * デーモンでは使われない。
+   * 省略時、デーモンは現在のトラストポリシーを評価し、ポリシーの変化に応じてランタイムの世代（generation）を
+   * ホットリロードする。テストはこの値を固定してホットリロードを無効化し、一定のトラスト状態を検証できる。
+   * 【注意: 実装との差異】前半の「既定は true」と後半の「省略時はトラストポリシーを評価」が一見矛盾する。
+   * 実装上は省略時にポリシー評価＋ホットリロードの経路を通る。
    */
   trustedWorkspace?: boolean;
   /**
    * Audit-emit hook for `fs.access` / `fs.denied`. Defaults to a
    * stderr warning every 100 events so a regression that drops
    * audit emission stays visible in the operator log.
+   *
+   * 日本語
+   * `fs.access` / `fs.denied` 監査イベントの出力フック。既定では 100 イベントごとに stderr へ警告を出し、
+   * 監査出力が抜け落ちる退行（regression）が運用ログで目に見えるようにする。
    */
   fsAuditEmit?: (event: BridgeEvent) => void;
   /**
    * Lightweight settings summary already loaded by the serve fast path.
    * Reusing it avoids a second pre-listen settings/env scan.
+   *
+   * 日本語
+   * serve の fast path が既に読み込んだ軽量な settings の要約。
+   * 再利用することで、listen 前に settings/env をもう一度走査せずに済む。
    */
   bootSettings?: ServeFastPathSettings;
   /**
    * Pre-resolved daemon debug directory. The full CLI/exported API can pass
    * Storage.getGlobalDebugDir(); the serve fast path intentionally avoids
    * importing core before listen and instead derives this from bootSettings.
+   *
+   * 日本語
+   * 事前に解決済みのデーモンのデバッグディレクトリ。通常の CLI やエクスポートされた API は
+   * Storage.getGlobalDebugDir() を渡せる。serve の fast path は listen 前に core を import するのを意図的に避け、
+   * 代わりに bootSettings からこれを導出する。
    */
   daemonLogBaseDir?: string;
   /**
    * Internal CLI fast-path mode: resolve once the TCP listener is ready.
    * The default preserves the embedded API contract by resolving only after
    * the runtime bridge and routes are mounted.
+   *
+   * 日本語
+   * CLI 内部の fast-path モード: TCP リスナーの準備ができた時点で解決（resolve）する。
+   * 既定では、ランタイムのブリッジとルートがマウントされた後にのみ解決し、組み込み API の契約を保つ。
    */
   resolveOnListen?: boolean;
   /**
@@ -2253,11 +2844,25 @@ export interface RunQwenServeDeps {
    * non-zero instead of leaving a listener that never serves. A launcher that
    * waits on the child (`qwen daemon start`) relies on that to fail loud
    * rather than reporting a daemon that is gone.
+   *
+   * 日本語
+   * serve 内部の fast-path モード: 重いランタイムの依存グラフを起動する前に、ブートストラップの /health を
+   * 応答可能に保つ。ヘルスプローブが来なくても、フォールバックタイマーがランタイムを起動する。
+   * resolveOnListen と併用した場合のみ有効。
+   *
+   * これは失敗の現れ方も変える: ランタイム構築前にディスカバリーレコード（起動中デーモンの情報ファイル）が
+   * 存在するので、この時点以降のランタイム起動失敗は、永遠に応答しないリスナーを残すのではなく
+   * 非ゼロ終了になる。子プロセスを待つランチャー（`qwen daemon start`）は、もう存在しないデーモンを
+   * 報告するのではなく明確に失敗するために、この挙動に依存している。
    */
   deferRuntimeUntilFirstHealth?: boolean;
   /**
    * Bounds background runtime mounting after the listener is ready. Defaults to
    * QWEN_SERVE_RUNTIME_STARTUP_TIMEOUT_MS, then 120s. Use 0 to disable.
+   *
+   * 日本語
+   * リスナー準備後のバックグラウンドでのランタイムマウントにかける時間の上限。既定は
+   * QWEN_SERVE_RUNTIME_STARTUP_TIMEOUT_MS、無ければ 120 秒。0 で無効化。
    */
   runtimeStartupTimeoutMs?: number;
   channelWorkerSupervisorFactory?: (
@@ -2270,20 +2875,27 @@ export interface RunQwenServeDeps {
    * host cannot answer through `assertChannelWorkerDaemonUrlIsLocal`; tests
    * inject a recorder to pin that boot runs the certification before
    * starting workers.
+   *
+   * 日本語
+   * チャネルワーカーのデーモン URL がこのホストのローカルであることを起動時に確認する処理の、テスト/組み込み用上書き。
+   * 本番では `assertChannelWorkerDaemonUrlIsLocal` により、このホストが応答できない bind を拒否する。
+   * テストは記録用の関数を注入し、ワーカー起動前に起動処理がこの確認を行うことを固定（pin）する。
    */
   channelWorkerUrlCertifier?: typeof assertChannelWorkerDaemonUrlIsLocal;
   channelServicePidfile?: ChannelServicePidfile;
   workspaceRegistrationStore?: WorkspaceRegistrationStore;
-  /** Test/embed override; production uses the private user Conversations root. */
+  /** Test/embed override; production uses the private user Conversations root. （テスト/組み込み用上書き。本番ではユーザー専用の Conversations ルートを使う） */
   liveConversationWorkspace?: ConversationWorkspace;
-  /** Test/embed override; production uses ~/.qwen for the Live Host locator. */
+  /** Test/embed override; production uses ~/.qwen for the Live Host locator. （テスト/組み込み用上書き。本番では Live Host のロケーターに ~/.qwen を使う） */
   liveDiscoveryStableBaseDir?: string;
-  /** Test/embed override for stable Live locator ownership handoff. */
+  /** Test/embed override for stable Live locator ownership handoff. （安定した Live ロケーターの所有権引き継ぎ（handoff）用のテスト/組み込み上書き） */
   liveDiscoveryRetryDelayMs?: number;
-  /** Test/embed override; production uses process.platform. */
+  /** Test/embed override; production uses process.platform. （テスト/組み込み用上書き。本番では process.platform を使う） */
   runtimePlatform?: NodeJS.Platform;
 }
 
+// 【補足】listen 後に ACP ブリッジ（エージェント子プロセス）を先行起動するか。明示指定が無ければ、
+// vitest 実行中（VITEST_WORKER_ID あり）以外は true。
 function shouldPreheatBridge(deps: RunQwenServeDeps): boolean {
   if (deps.preheatBridge !== undefined) return deps.preheatBridge;
   return process.env['VITEST_WORKER_ID'] === undefined;
@@ -2301,6 +2913,8 @@ function loadLiveDiscoveryRuntime(): Promise<LiveDiscoveryRuntime> {
   return liveDiscoveryRuntimePromise;
 }
 
+// 【補足】デーモンログの出力先ディレクトリを決める。優先順位: deps の明示指定 → runtimeOutputDir 設定 →
+// core の Storage.getGlobalDebugDir()。fast path（bootSettings あり）では core を import しないよう分岐している。
 async function resolveDaemonLogBaseDirForRun(input: {
   deps: RunQwenServeDeps;
   bootSettings: ServeFastPathSettings | undefined;
@@ -2375,6 +2989,8 @@ function loadChannelWebhookConfigRuntime(): Promise<ChannelWebhookConfigRuntime>
   return channelWebhookConfigRuntimePromise;
 }
 
+// 【補足】listen 後に必要になる重いモジュール群（server.js = Express ルート定義、acp-bridge など）を
+// Promise.all で並列に動的 import し、使う関数だけを取り出して返す。起動を速くするための遅延読み込み。
 async function loadServeRuntimeModules() {
   const [
     serverModule,
@@ -2450,6 +3066,7 @@ async function loadServeRuntimeModules() {
   };
 }
 
+// 【補足】capabilities で広告するセッション上限。未指定なら既定値、0/Infinity は「無制限」を表す null。
 function advertisedMaxSessions(value: number | undefined): number | null {
   if (value === undefined) return DEFAULT_MAX_SESSIONS;
   if (value === 0 || value === Number.POSITIVE_INFINITY) return null;
@@ -2464,6 +3081,7 @@ function advertisedMaxPendingPromptsPerSession(
   return value;
 }
 
+// 【補足】タイムアウト値の正規化。正の有限値なら setTimeout の上限で丸め、それ以外は 0（無効）。
 function channelIdleTimeoutMs(value: number | undefined): number {
   return value !== undefined && Number.isFinite(value) && value > 0
     ? Math.min(value, MAX_TIMEOUT_MS)
@@ -2482,6 +3100,8 @@ function sessionPromptSettledCloseGraceMs(value: number | undefined): number {
     : DEFAULT_SESSION_PROMPT_SETTLED_CLOSE_GRACE_MS;
 }
 
+// 【補足】クライアントに広告する機能フラグ（features）一覧を作る。/capabilities 応答で使われ、
+// Web UI などはこれを見て使える機能を判断する。
 function currentServeFeaturesForRunQwenServe(
   opts: ServeOptions,
   sessionShellCommandEnabled: boolean,
@@ -2526,6 +3146,10 @@ function currentServeFeaturesForRunQwenServe(
     // Advertise the same host-conditional and WS feature flags as the runtime
     // path (serve-features.ts) so the bootstrap `/capabilities` window doesn't
     // briefly under-report them.
+    //
+    // 日本語
+    // ランタイム側の経路（serve-features.ts）と同じホスト依存・WS 関連の機能フラグを広告し、
+    // ブートストラップ中の `/capabilities` が一時的に過少報告しないようにする。
     nativeDirectoryPickerAvailable,
     workspaceRuntimeAvailable,
     localPathOpenAvailable,
@@ -2533,6 +3157,10 @@ function currentServeFeaturesForRunQwenServe(
     // The production wiring below always registers these, so the bootstrap
     // envelope must not under-report them either — the runtime envelope
     // serves all five once the app is up.
+    //
+    // 日本語
+    // 下の本番配線では常にこれらを登録するので、ブートストラップの応答もそれらを過少報告してはならない
+    // — アプリが起動すればランタイム側の応答は 5 つすべてを提供する。
     dynamicWorkspaceRegistrationAvailable: true,
     scratchWorkspaceRegistrationAvailable: true,
     gitWorkspaceCloneAvailable: isGitAvailable(),
@@ -2547,6 +3175,8 @@ function currentServeFeaturesForRunQwenServe(
   });
 }
 
+// 【補足】ランタイム準備前（ブートストラップ中）に /capabilities で返す応答（CapabilitiesEnvelope）を作る。
+// プロトコルバージョン、機能フラグ、パーミッションポリシー、各種上限値などを含む。
 function createBootstrapCapabilities(input: {
   opts: ServeOptions;
   boundWorkspace: string;
@@ -2602,6 +3232,8 @@ function createBootstrapCapabilities(input: {
   };
 }
 
+// 【補足】--rate-limit 有効時に、各レート上限（prompt/mutation/read）が正の整数か、ウィンドウ幅が
+// 1000ms 以上の整数かを起動時に検証する。不正なら TypeError で起動を失敗させる。
 function validateRateLimitOptions(opts: ServeOptions): void {
   if (opts.rateLimit !== true) return;
   for (const [name, value] of [
@@ -2630,6 +3262,10 @@ function validateRateLimitOptions(opts: ServeOptions): void {
   }
 }
 
+// 【補足】ブリッジ本体がまだ無い（起動中）段階でも参照を渡せるよう、Proxy（JavaScript の動的プロキシ。
+// Java の java.lang.reflect.Proxy に近い）で包んだ AcpSessionBridge を返す。プロパティアクセスのたびに
+// getBridge() で本物を取り出し、まだ無ければ「起動中」または起動失敗のエラーを投げる。
+// メソッドは bind(bridge) して this が本物を指すようにしている。
 export function createLazyBridgeProxy(
   getBridge: () => AcpSessionBridge | undefined,
   getStartupError: () => string | undefined = () => undefined,
@@ -2655,6 +3291,8 @@ export function createLazyBridgeProxy(
   ) as AcpSessionBridge;
 }
 
+// 【補足】ランタイム起動タイムアウトの解決。優先順位: 引数の上書き → 環境変数
+// QWEN_SERVE_RUNTIME_STARTUP_TIMEOUT_MS → 既定 120 秒。"0" は無効化、不正値は既定値に戻す。
 export function resolveRuntimeStartupTimeoutMs(
   override: number | undefined,
 ): number {
@@ -2673,6 +3311,8 @@ export function resolveRuntimeStartupTimeoutMs(
     : DEFAULT_RUNTIME_STARTUP_TIMEOUT_MS;
 }
 
+// 【補足】シャットダウン時に、進行中のランタイム起動（runtimeStarting）の完了を最大 timeoutMs まで待つ。
+// 時間切れなら警告を出して先へ進み、リスナーのクローズが永久に止まらないようにする。
 export async function waitForRuntimeStartingForShutdown(
   runtimeStarting: Promise<void> | undefined,
   daemonLog: Pick<DaemonLogger, 'warn'>,
@@ -2697,6 +3337,8 @@ export async function waitForRuntimeStartingForShutdown(
   });
 }
 
+// 【補足】ブートストラップ（ランタイム準備前）の段階でも応答するパス。それ以外のパスは
+// ランタイム準備完了まで 503（起動中）を返すか、ランタイム起動を待つ。
 const BOOTSTRAP_HEALTH_PATH = '/health';
 const BOOTSTRAP_CAPABILITIES_PATH = '/capabilities';
 const BOOTSTRAP_DAEMON_STATUS_PATH = '/daemon/status';
@@ -2721,6 +3363,10 @@ function runtimeStartupEnvelope(runtimeError: string | undefined) {
     : RUNTIME_STARTUP_STARTING_ENVELOPE;
 }
 
+// 【補足】ランタイム準備前に使う最小限の Express アプリを作る。/health・/capabilities・/daemon/status
+// だけを応答し、それ以外は 503（起動中/起動失敗）を返す。ミドルウェアの順序（Host 許可リスト →
+// 同一オリジン確認 → CORS → ベアラー認証）は本番アプリ（server.ts の createServeApp）と揃えている。
+// ループバック bind かつ認証必須でない場合のみ、/health を認証前に公開する。
 function createBootstrapServeApp(input: {
   opts: ServeOptions;
   getPort: () => number;
@@ -2766,6 +3412,11 @@ function createBootstrapServeApp(input: {
   // (Linux), and both bootstrap endpoints below rebuild their envelope per
   // request, so evaluate it once here — the runtime path likewise probes once,
   // at `createApp` time (server.ts).
+  //
+  // 日本語
+  // このプローブは `/dev/console` を stat（macOS）するか、`PATH` から `zenity` を探す（Linux）。下の 2 つの
+  // ブートストラップ用エンドポイントはリクエストごとに応答を作り直すので、ここで一度だけ評価する —
+  // ランタイム側の経路も同様に、`createApp` 時（server.ts）に一度だけプローブする。
   const nativeDirectoryPickerAvailable = isNativeDirectoryPickerAvailable();
   const localPathOpenAvailable = isLocalPathOpenAvailable();
   const localTerminalOpenAvailable = isLocalTerminalAvailable();
@@ -2774,6 +3425,10 @@ function createBootstrapServeApp(input: {
   // Same admission order as the runtime app (createServeApp): Host gate, then
   // the remote same-origin check, then the CORS wall — so a request gets the
   // same reject body in every boot phase.
+  //
+  // 日本語
+  // ランタイムアプリ（createServeApp）と同じ受け入れ順序: Host ゲート、次にリモートの同一オリジン確認、
+  // 次に CORS の壁 — これにより、どの起動段階でもリクエストは同じ拒否レスポンスを受け取る。
   app.use(hostAllowlist(opts.hostname, getPort));
   installRemoteSelfOriginMiddleware(app, opts.hostname, opts.token);
   if (opts.allowOrigins && opts.allowOrigins.length > 0) {
@@ -2865,6 +3520,11 @@ function createBootstrapServeApp(input: {
     // Same gate the runtime applies (see runQwenServeImpl): pinned journal
     // flags or a budget with no usable pool disable growth, so the
     // bootstrap response matches what the runtime will wire.
+    //
+    // 日本語
+    // ランタイムが適用するのと同じゲート（runQwenServeImpl を参照）: ジャーナルのフラグが固定されているか、
+    // 使えるプールの無い予算の場合は伸長（growth）を無効にする。これでブートストラップの応答がランタイムの
+    // 配線と一致する。
     const bootstrapJournalGrowthPoolMb =
       opts.daemonMemoryBudget !== undefined
         ? serveJournalGrowthPoolMb({
@@ -2892,6 +3552,10 @@ function createBootstrapServeApp(input: {
     // Boot restore records are written before the runtime app exists, and
     // this route never waits for it, so this is the only response that can
     // carry them during the cold window.
+    //
+    // 日本語
+    // 起動時の復元レコードはランタイムアプリができる前に書かれ、このルートはランタイムを待たないので、
+    // コールドスタート中にそれらを運べるのはこの応答だけ。
     pushChannelRestoreIssues(issues, getChannelRestoreFailures());
     if (daemonLogStatus.health === 'degraded') {
       issues.push({
@@ -2984,6 +3648,10 @@ function createBootstrapServeApp(input: {
         // No child-heap policy during bootstrap: it is built with the
         // runtime, so `enforced` is correctly false and `childHeap` null in
         // this window even when the flag says `enforce`.
+        //
+        // 日本語
+        // ブートストラップ中は子プロセスのヒープポリシーが無い: それはランタイムと一緒に作られるので、
+        // フラグが `enforce` でも、この期間は `enforced` が正しく false、`childHeap` は null になる。
         memory: toDaemonStatusMemoryLimits(
           opts.daemonMemoryBudget,
           undefined,
@@ -3090,6 +3758,11 @@ function createBootstrapServeApp(input: {
   return app;
 }
 
+// 【補足】外側の Express アプリ。各リクエストを「ランタイムアプリがあればそちら、無ければブートストラップアプリ」
+// へ振り分ける。waitForDeferredRuntimeRoutes 有効時は、ブートストラップ外のルートへのリクエストで
+// ランタイム起動を開始（startRuntime）し、runtimeReady を待ってからランタイムアプリへ渡す。
+// 待つ前に認証ゲート（通常はベアラー、Webhook は Webhook 用シークレット）を通し、未認証の相手が
+// 重いランタイム起動を引き起こせないようにしている。
 function createDelegatingServeApp(
   bootstrapApp: Application,
   getRuntimeApp: () => Application | undefined,
@@ -3126,6 +3799,10 @@ function createDelegatingServeApp(
           : options.authenticateDeferredRuntimeRequest;
         // A rejecting predicate must not 500 every deferred request —
         // fail closed to the bearer gate instead.
+        //
+        // 日本語
+        // 判定関数が reject しても、遅延中のリクエストすべてを 500 にしてはならない —
+        // 代わりにベアラー認証ゲートへ安全側（fail closed）で倒す。
         const preAuthExempted =
           authGate !== undefined &&
           (await Promise.resolve(options.isPreAuthRequest?.(req)).catch(
@@ -3147,10 +3824,15 @@ function createDelegatingServeApp(
             // The bootstrap app serves the failure envelope only behind its
             // bearer gate, which a pre-auth navigation cannot pass — answer
             // here so the browser sees the startup failure, not a 401.
+            //
+            // 日本語
+            // ブートストラップアプリは失敗の応答をベアラー認証ゲートの後ろでしか返さず、認証前のナビゲーションは
+            // そのゲートを通れない — ここで応答し、ブラウザーに 401 ではなく起動失敗を見せる。
             res.status(503).json(RUNTIME_STARTUP_FAILED_ENVELOPE);
             return;
           }
           // Fall through to the bootstrap app so it can report the startup error.
+          // ブートストラップアプリにフォールスルーし、そちらで起動エラーを報告させる。
         } finally {
           timing.waitMs =
             Math.round((performance.now() - waitStartedAt) * 100) / 100;
@@ -3184,6 +3866,8 @@ function isChannelWebhookRequest(req: Request): boolean {
   );
 }
 
+// 【補足】ランタイム準備前に届いたチャネル Webhook（POST /channels/:name/webhooks/:source）を認証する
+// ミドルウェア。チャネル設定から Webhook シークレットを読み、`x-qwen-webhook-secret` ヘッダーと照合する。
 function createDeferredChannelWebhookAuth(
   resolveSource: (channelName: string) => ChannelWebhookConfigSource,
   runtime: ChannelWebhookConfigRuntime,
@@ -3262,6 +3946,8 @@ function readDeferredWebhookSecret(
   }
 }
 
+// 【補足】Webhook シークレットの比較。両方を SHA-256 にしてから timingSafeEqual で比較することで、
+// 長さの違いでも例外にならず、比較時間から秘密を推測するタイミング攻撃も防ぐ。
 function matchesWebhookSecret(
   candidate: string | undefined,
   expected: string | undefined,
@@ -3290,6 +3976,8 @@ function isCorsPreflightRequest(req: Request): boolean {
   );
 }
 
+// 【補足】Express のミドルウェアを同期的に実行し、next() が呼ばれた（＝通過した）かを返す。
+// 認証ミドルウェアが同期的に応答（401 など）または next() することを前提にした小道具。
 function runSynchronousRequestGate(
   handler: RequestHandler,
   req: Request,
@@ -3322,7 +4010,24 @@ function runSynchronousRequestGate(
  * that is a hard rule, not a warning, per the threat model in the design
  * issue. A non-loopback bind with no source at all generates instead of
  * refusing.
+ *
+ * 日本語
+ * オプションを検証してリスナーを起動する。サーバーが接続を受け付けられるようになったら解決する。
+ *
+ * トークンの解決順序:
+ *   1. 明示的な `opts.token`
+ *   2. 環境変数 `QWEN_SERVER_TOKEN`
+ *   3. どちらも無く、bind がループバック以外の場合は、一時的なベアラートークンを生成する（起動時に 1 回表示。
+ *      ループバック bind では生成せず、信頼されたトークンなしモードのまま）
+ *
+ * 指定されたトークンの供給元が明示的に空の場合は起動を拒否する。設計 issue の脅威モデルに従い、
+ * これは警告ではなく厳格な規則。供給元が全く無いループバック以外の bind は、拒否する代わりにトークンを生成する。
+ * 【注意: 実装との差異】この JSDoc は runQwenServe の説明だが、直後にあるのは
+ * DaemonLoggerLifecycleCallbacks インターフェース（位置がずれている）。
  */
+// 【補足】runQwenServeImpl から runQwenServe へ、起動の進捗を知らせるコールバック群。
+// 起動失敗時に runQwenServe の catch が「ログを閉じる」「環境変数を元に戻す」などの後始末を
+// 正しく行えるよう、どこまで進んだかを外側に伝える。
 interface DaemonLoggerLifecycleCallbacks {
   initialized(logger: DaemonLogger): void;
   published(): void;
@@ -3331,10 +4036,19 @@ interface DaemonLoggerLifecycleCallbacks {
   // the restore close() would run. runQwenServe's catch invokes it when
   // startup fails after the scrub — the close() path is unreachable then,
   // and an embedded caller must not keep a permanently scrubbed env.
+  //
+  // 日本語
+  // 起動時のスクラブ（ローダー関連環境変数の除去）がホストの process.env を変更した時点で、close() が実行する
+  // はずの復元処理を引数にして呼ばれる。スクラブ後に起動が失敗すると runQwenServe の catch がこれを呼ぶ —
+  // そのときは close() の経路に到達しないので、組み込み利用者の環境が恒久的にスクラブされたままにならないように。
   scrubApplied(restoreScrubbedLoaderEnv: () => void): void;
   // Called with the loader-key rejection reporter this run installed, so the
   // startup-failure catch can clear it only when it is still the active one —
   // a co-resident daemon that installed after us must keep its own reporter.
+  //
+  // 日本語
+  // この実行がインストールしたローダーキー拒否レポーターを引数に呼ばれる。起動失敗時の catch は、それがまだ
+  // 有効なものである場合にだけ解除できる — 後からインストールした同居デーモンは自分のレポーターを保たねばならない。
   reporterInstalled(reporter: LoaderKeyRejectionReporter): void;
 }
 
@@ -3343,6 +4057,11 @@ interface DaemonLoggerLifecycleCallbacks {
  * module scope (from the runQwenServe closure) so the #7139 sandbox path
  * translation ahead of the absolute-path guard is testable — this is the
  * primary reproduction path of that issue.
+ *
+ * 日本語
+ * `--workspace` 起動引数を検証して正規化する。モジュールスコープに（runQwenServe のクロージャから）
+ * 切り出したのは、絶対パスチェックより前に行う #7139 のサンドボックス用パス変換をテスト可能にするため —
+ * これがその issue の主な再現経路。
  */
 export function validateAndCanonicalizeWorkspaceInput(
   rawWorkspace: string,
@@ -3351,6 +4070,11 @@ export function validateAndCanonicalizeWorkspaceInput(
   // `--workspace C:\…` in host shape; translate to the bind-mount
   // location BEFORE the absolute-path guard, which would otherwise
   // reject it (`path.isAbsolute('C:\…')` is false on POSIX).
+  //
+  // 日本語
+  // #7139: Linux コンテナのサンドボックス内では、Windows ホストが `--workspace C:\…` をホスト側の形で渡してくる。
+  // 絶対パスチェックの「前に」bind マウント先の場所へ変換する。そうしないと
+  // （POSIX では `path.isAbsolute('C:\…')` が false なので）拒否されてしまう。
   const workspace = translateAndCheckAbsoluteWorkspacePath(rawWorkspace);
   if (workspace === null) {
     throw new Error(
@@ -3379,6 +4103,12 @@ export function validateAndCanonicalizeWorkspaceInput(
       // facing breadcrumb that this came from `--workspace`. Wrap
       // both codes so the boot failure points at the flag the
       // operator actually set.
+      //
+      // 日本語
+      // EACCES / EPERM: パスは存在するが現在のユーザーが stat できない（macOS の SIP 保護パスや、デーモンの
+      // ユーザーが辿れない root 所有ディレクトリなどが典型）。Node の生の SystemError にはパスとシステムコールが
+      // 含まれるが、それが `--workspace` 由来だという運用者向けの手がかりが無い。両方のコードを包み、起動失敗が
+      // 運用者が実際に設定したフラグを指し示すようにする。
       if (code === 'EACCES' || code === 'EPERM') {
         throw new Error(
           `Invalid --workspace "${workspace}": permission denied ` +
@@ -3392,6 +4122,10 @@ export function validateAndCanonicalizeWorkspaceInput(
   return canonicalizeWorkspace(workspace);
 }
 
+// 【補足】`qwen serve` 起動の公開エントリーポイント。実処理は runQwenServeImpl に委譲し、ここでは
+// 起動失敗時の後始末（ローダーキー拒否レポーターの解除、デーモンログへの失敗記録とクローズ、
+// スクラブした環境変数の復元）だけを担う。owner は「起動失敗のログを誰が書くか」を表し、
+// ハンドル公開後やシグナル処理後は二重に書かないようにしている。
 export async function runQwenServe(
   optsIn: RunQwenServeOptions,
   deps: RunQwenServeDeps = {},
@@ -3422,6 +4156,10 @@ export async function runQwenServe(
     // Startup failed after the scrub and (when the logger was up) the
     // reporter install; the close() path that reverts both is unreachable.
     // Clear only our own reporter so a co-resident daemon keeps its own.
+    //
+    // 日本語
+    // スクラブの後、（ロガーが起動済みなら）レポーターのインストールの後に起動が失敗した。両方を元に戻す
+    // close() の経路には到達しない。同居デーモンが自分のものを保てるよう、自分のレポーターだけを解除する。
     if (installedLoaderRejectionReporter) {
       clearLoaderKeyRejectionReporterIfCurrent(
         installedLoaderRejectionReporter,
@@ -3442,6 +4180,8 @@ export async function runQwenServe(
   }
 }
 
+// 【補足】指定ワークツリー配下を実効 cwd にしているライブセッションが存在するか。スナップショット取得で
+// 例外が出た場合は安全側に倒して「存在する」（true）とみなす（ワークツリー削除の誤実行を防ぐため【推測】）。
 function bridgeHasLiveSessionWithin(
   bridge: AcpSessionBridge,
   workspaceCwd: string,
@@ -3511,6 +4251,13 @@ let brokenPipeGuardInstalled = false;
  * together with its sessions and channel workers. The daemon's job is
  * serving; a vanished log reader is not a reason to stop it. Non-EPIPE
  * stream errors are re-thrown so real faults still surface.
+ *
+ * 日本語
+ * stdout/stderr は、読み手が去ってしまうパイプかもしれない（`qwen serve | head -n 1` や、自分の側を閉じた
+ * ログ転送プロセス）。Node は EPIPE を非同期の 'error' イベントとして報告し、write() を囲む try/catch では
+ * 捕まえられない。リスナーが無いと未捕捉例外となり、既に listen 中のデーモンをセッションやチャネルワーカー
+ * ごと落としてしまう。デーモンの仕事は応答することであり、ログの読み手が消えたことは停止の理由にならない。
+ * EPIPE 以外のストリームエラーは再スローし、本物の障害は表面化させる。
  */
 function installServeBrokenPipeGuard(): void {
   if (brokenPipeGuardInstalled) return;
@@ -3524,9 +4271,20 @@ function installServeBrokenPipeGuard(): void {
 
 // Refcount of co-resident hosted-harness daemons in this process; the shared
 // process.env marker is restored to the ambient value only at last release.
+//
+// 日本語
+// このプロセス内に同居する hosted-harness デーモンの参照カウント。共有される process.env のマーカーは、
+// 最後の解放時にだけ元の（周囲の）値へ戻す。
 let managedMarkerDepth = 0;
 let managedMarkerAmbient: string | undefined;
 
+// 【補足】`qwen serve` 起動処理の本体（約 8,700 行の巨大関数）。大まかな流れ:
+// (1) 環境変数のスクラブ・プロファイル（hosted-harness 等）の確定・--hostname/トークン/各種上限の検証、
+// (2) settings 読み込み・ポリシー検証・デーモンログ初期化、
+// (3) ブートストラップアプリで HTTP(S) サーバーを listen（ポート競合時は次のポートを試す）し、ディスカバリー情報を書き出す、
+// (4) 重いランタイム（ACP ブリッジ、ワークスペースレジストリ、Express ルート群）をバックグラウンドで構築して
+//     createDelegatingServeApp の振り分け先を差し替える、
+// (5) チャネルワーカーの起動、(6) SIGINT/SIGTERM でのグレースフルシャットダウンと RunHandle の返却。
 async function runQwenServeImpl(
   optsIn: RunQwenServeOptions,
   deps: RunQwenServeDeps,
@@ -3536,6 +4294,10 @@ async function runQwenServeImpl(
   const runStartedAt = performance.now();
   // Embedded callers pass the credential through `optsIn`. Remove any ambient
   // copy before freezing runtime environments or starting auxiliary workers.
+  //
+  // 日本語
+  // 組み込み利用者は資格情報を `optsIn` 経由で渡す。ランタイム環境を凍結（freeze）したり補助ワーカーを
+  // 起動したりする前に、周囲の環境に残るコピーを削除する。
   delete process.env[EXTERNAL_TOOL_GUARD_TOKEN_ENV];
   const channelDeliveryAuthorizations = new ChannelDeliveryAuthorizationStore();
   let shouldPreheat =
@@ -3556,6 +4318,10 @@ async function runQwenServeImpl(
   };
   // Validate before freezing the value into the immutable daemon base env so a
   // bad scope can never be baked into a runtime, even transiently.
+  //
+  // 日本語
+  // 不変のデーモン基本環境（base env）へ値を凍結する前に検証し、不正なスコープが一時的にでも
+  // ランタイムに焼き込まれないようにする。
   if (
     optsIn.memoryProjectScope !== undefined &&
     !(MEMORY_PROJECT_SCOPES as readonly string[]).includes(
@@ -3610,6 +4376,19 @@ async function runQwenServeImpl(
   // this one for the startup-failure catch; the shutdown handler calls this
   // restore explicitly next to the loader restore, so a successful close
   // releases the refcount exactly once.
+  //
+  // 日本語
+  // Hosted Harness は Managed Agent のセッションホスト。基本環境の凍結前に帰属マーカー（attribution marker）を
+  // 付けることで、プロセス内で動く Hosted のターン（loadCliConfig の ACP フォールバックが process.env を読む）と、
+  // 起動されるすべての子プロセスがそれを継承する。このマーカーは参照カウントされる: 同居する組み込みデーモンは
+  // process.env を共有するため、元の値に戻すのは最後の hosted harness が閉じたときだけ。他のプロファイルは
+  // 共有スロットに一切触れない。継承したマーカーを自分の基本環境のコピーからだけ取り除くので、独立した
+  // デーモンの子プロセスは同居する harness の（あるいはランチャーの）マーカーを継承せず、harness は
+  // 自分の帰属を保つ（`qwen daemon start` の START_ENV_DROP と同じ規則をデーモンごとに適用）。
+  // ローダーのスクラブ前に起動が失敗しても組み込み利用者の環境が復元されるよう、すぐにライフサイクルへ登録する。
+  // scrubApplied は 1 枠だけのセッターなので、起動失敗時の catch 用には後でまとめて登録したものがこれを置き換える。
+  // シャットダウン処理はローダーの復元と並べてこの復元を明示的に呼ぶので、正常終了時に参照カウントは
+  // ちょうど 1 回だけ解放される。
   const previousManagedRuntimeMarker =
     process.env[QWEN_CODE_MANAGED_RUNTIME_ENV];
   if (optsIn.profile === 'hosted-harness') {
@@ -3622,6 +4401,10 @@ async function runQwenServeImpl(
   // One-shot per boot: the shutdown block and the startup-failure catch are
   // independent callers (a runtimeReady rejection closes the handle and then
   // rejects into the catch), so a second call must not decrement again.
+  //
+  // 日本語
+  // 起動 1 回につき 1 度だけ: シャットダウン処理と起動失敗時の catch は独立した呼び出し元であり
+  // （runtimeReady の reject はハンドルを閉じた後に catch へ reject を伝える）、2 回目の呼び出しで再びデクリメントしてはならない。
   let managedMarkerReleased = false;
   const restoreManagedRuntimeMarker = (): void => {
     if (optsIn.profile !== 'hosted-harness') return;
@@ -3658,6 +4441,16 @@ async function runQwenServeImpl(
   // child, channel daemon workers) spawn with, and a loader var that
   // reaches them runs during Node bootstrap — before the child's own
   // post-boot scrub could ever remove it.
+  //
+  // 日本語
+  // 開発用ハーネス（scripts/dev.js）は、tsx ローダーの NODE_OPTIONS を持つのと同じ環境に DEV=true を付ける。
+  // そのときだけ基本環境はローダー変数を保持する — 開発モードの ACP 子プロセスやチャネルワーカーは .ts の
+  // エントリーを起動するのにローダーが必要なため。DEV はプロジェクトの .env/settings.env から固定的に除外される
+  // （shared-env-keys.ts）ので、ここで参照するのは起動時の環境だけ。それ以外の起動では、凍結前にここで
+  // ローダー変数をスクラブする: 基本環境はセッションをホストする子プロセス（ACP 子プロセス、チャネルデーモンの
+  // ワーカー）の起動環境であり、そこに届いたローダー変数は Node のブートストラップ中に実行される —
+  // 子プロセス自身の起動後スクラブが取り除くよりも前に。
+  // 【補足】ローダー変数 = NODE_OPTIONS の --import/--require など、プロセス起動時に任意コードを読み込ませる変数。
   if (process.env['DEV'] !== 'true') {
     scrubInheritedLoaderEnv(baseEnv);
   }
@@ -3670,6 +4463,13 @@ async function runQwenServeImpl(
   // process do not restore each other's loader vars mid-flight, and reverted
   // on close() so an embedded caller reusing the host process gets its launch
   // environment back.
+  //
+  // 日本語
+  // いずれにせよデーモンプロセス自身はもうローダー変数を必要としない: セッションシェルのサブプロセスは
+  // cwd が別のワークスペースでも、ここで process.env を使って実行される。スクラブは参照カウント方式
+  // （acquireInheritedLoaderEnvScrub を参照）なので、同じプロセス内で重なって動く組み込みデーモン同士が
+  // 処理の途中で互いのローダー変数を復元してしまうことはない。また close() で元に戻されるので、ホストプロセスを
+  // 再利用する組み込み利用者は起動時の環境を取り戻せる。
   const loaderEnvScrub = acquireInheritedLoaderEnvScrub(
     process.env,
     'qwen serve',
@@ -3688,6 +4488,11 @@ async function runQwenServeImpl(
   // Node bind every interface; treat it as operator error rather than an
   // intentional wildcard, so a config mistake can never silently produce a
   // remote-listening daemon.
+  //
+  // 日本語
+  // 空の --hostname（alias や compose ファイル内の未設定変数）では Node がすべてのインターフェースに bind する。
+  // これを意図的なワイルドカードではなく運用者のミスとして扱い、設定ミスが黙ってリモートから接続可能な
+  // デーモンを作り出すことが決してないようにする。
   if (!optsIn.hostname.trim()) {
     throw new Error(
       'Invalid --hostname: empty value binds every interface. Pass an ' +
@@ -3708,6 +4513,11 @@ async function runQwenServeImpl(
   // resolved once). The fail-closed backstop for a spelling that resolves
   // off-loopback is the resolved-address refusal further below — it must not
   // be folded into this operand, which by construction never sees it.
+  //
+  // 日本語
+  // トークン生成の判定は運用者の書き方（リテラルの `localhost` は一度だけ名前解決済み）に基づく。
+  // ループバック外に解決される書き方に対する安全側の最終防衛線は、さらに下の「解決済みアドレスによる拒否」であり、
+  // 構造上それを見ることのないこの判定に混ぜてはならない。
   const trustedLoopbackMode = isTrustedLoopbackMode({
     loopbackBind: isLoopbackAddress(bindHostname),
     tokenConfigured: token !== undefined,
@@ -3735,6 +4545,11 @@ async function runQwenServeImpl(
   // beats the env beats unset (= unlimited). `parseDeadlineEnv` throws
   // on malformed values so an `export QWEN_SERVE_PROMPT_DEADLINE_MS=abc`
   // typo fails boot loudly instead of silently disabling the cap.
+  //
+  // 日本語
+  // デッドライン系オプションの環境変数フォールバック。明示オプション > 環境変数 > 未設定（= 無制限）の順。
+  // `parseDeadlineEnv` は不正な値で例外を投げるので、`export QWEN_SERVE_PROMPT_DEADLINE_MS=abc` のような
+  // タイプミスは上限を黙って無効にするのではなく、起動を明確に失敗させる。
   const promptDeadlineMs =
     optsIn.promptDeadlineMs ??
     parseDeadlineEnv(
@@ -3756,6 +4571,10 @@ async function runQwenServeImpl(
   const rawWorkspace = rawWorkspaces[0]!;
   // daemonMemoryBudget is assigned after construction, once the budget is
   // resolved below.
+  //
+  // 日本語
+  // daemonMemoryBudget は構築後、下で予算が解決された時点で代入される。
+  // 【補足】ここで作る opts が以降の処理全体で使う「正規化済みオプション」。
   const opts: ServeOptions = {
     ...optsIn,
     eventRingMaxBytes,
@@ -3796,6 +4615,8 @@ async function runQwenServeImpl(
     return channelRuntime;
   };
   let channelPidfileReserved = false;
+  // 【補足】チャネルサービスの pidfile（同時に 1 つのプロセスだけがチャネルを運用するための排他用ファイル）
+  // から、自分（このデーモン）の予約レコードだけを削除する。他プロセスのレコードは消さない。
   const removeCurrentServePidfile = (): void => {
     if (!channelServicePidfile) return;
     if (!channelPidfileReserved) return;
@@ -3831,6 +4652,8 @@ async function runQwenServeImpl(
       channelPidfileReserved = false;
     }
   };
+  // 【補足】チャネル運用のために pidfile を予約する。既存の保持者がいれば競合エラー。排他的作成（EEXIST）で
+  // 競合した場合は、保持者を特定できれば「競合」、特定できなければ「起動中の一時的競合」として区別する。
   const reserveChannelServicePidfile = (
     selection: ServeChannelSelection,
   ): void => {
@@ -3873,6 +4696,12 @@ async function runQwenServeImpl(
               // latches on a real holder; only an unidentifiable owner is the
               // transient starting race. Re-read as a fallback in case the
               // carrier was lost in transit.
+              //
+              // 日本語
+              // ロック付きの排他的作成チェックは、最後の読み取りの後にリースを取得した生きている保持者に対して
+              // EEXIST を再スローし、そのレコードを外へ運ぶ。保持者の身元を復元して、起動ゲートが本物の保持者に
+              // ラッチするようにする。身元を特定できない所有者だけが一時的な起動中の競合。運搬中にレコードが
+              // 失われた場合に備えて、フォールバックとして再読込する。
               const holder =
                 (retryErr as { channelServiceHolder?: ServiceInfo })
                   .channelServiceHolder ??
@@ -3898,6 +4727,13 @@ async function runQwenServeImpl(
   // with exactly one `:` is the unambiguous host:port shape — raw
   // IPv6 literals always have two-or-more `:` (the shortest is `::`),
   // and bracketed IPv6 is handled by its own form check below.
+  //
+  // 日本語
+  // `--hostname localhost:4170` / `127.0.0.1:4170` のタイプミスを、ループバック/トークンのチェックより「前に」
+  // 捕まえる。運用者は "Refusing to bind localhost:4170:0 without a bearer token" ではなく、役に立つ
+  // 「--port のことでは？」というメッセージを見られる。角括弧なしで `:` がちょうど 1 つの入力は曖昧さのない
+  // host:port の形 — 生の IPv6 リテラルは必ず `:` を 2 つ以上含み（最短は `::`）、角括弧付き IPv6 は下の
+  // 専用の形式チェックで扱う。
   if (!opts.hostname.startsWith('[') && opts.hostname.split(':').length === 2) {
     const [host, port] = opts.hostname.split(':');
     throw new Error(
@@ -3912,6 +4748,11 @@ async function runQwenServeImpl(
   // falling back to plain HTTP — the operator asked for TLS and a silent
   // downgrade would serve the web shell over an insecure transport they
   // believe is encrypted.
+  //
+  // 日本語
+  // TLS は両方指定か両方なしか: 鍵のない証明書（またはその逆）では HTTPS リスナーを起動できないので、
+  // 黙って平文 HTTP にフォールバックせず、起動時に明確に失敗させる — 運用者は TLS を求めたのであり、
+  // 黙ったダウングレードは、暗号化されていると信じている安全でない通信路で Web シェルを提供してしまう。
   let tlsOptions: { cert: Buffer; key: Buffer } | undefined;
   let tlsCertPath: string | undefined;
   if ((opts.tlsCert && !opts.tlsKey) || (!opts.tlsCert && opts.tlsKey)) {
@@ -3944,6 +4785,12 @@ async function runQwenServeImpl(
     // handshake is rejected client-side (NET::ERR_CERT_DATE_INVALID) while
     // /health stays green — a silent outage that's hard to diagnose. Surface
     // it here with an actionable message instead.
+    //
+    // 日本語
+    // 期限切れ（またはパースできない）証明書なら起動時に明確に失敗させる。Node の https.createServer は
+    // 期限切れ証明書でも平然と起動し、その後すべての TLS ハンドシェイクがクライアント側で拒否される
+    // （NET::ERR_CERT_DATE_INVALID）一方、/health は正常のまま — 診断しにくい無音の障害になる。
+    // 代わりにここで対処可能なメッセージとして表面化させる。
     let x509: X509Certificate;
     try {
       x509 = new X509Certificate(cert);
@@ -3964,6 +4811,11 @@ async function runQwenServeImpl(
     // started yet (notBefore > now, e.g. clock skew or a freshly minted
     // cert) also boots cleanly but fails every handshake client-side with
     // NET::ERR_CERT_DATE_INVALID. Fail loud here too.
+    //
+    // 日本語
+    // 期限切れチェックと対になるもの: 有効期間がまだ始まっていない証明書（notBefore > now。時計のずれや
+    // 発行直後の証明書など）も起動は正常に見えるが、すべてのハンドシェイクがクライアント側で
+    // NET::ERR_CERT_DATE_INVALID で失敗する。ここでも明確に失敗させる。
     if (new Date(x509.validFrom).getTime() > now) {
       throw new Error(
         `--tls-cert "${opts.tlsCert}" is not yet valid (validFrom: ` +
@@ -3975,6 +4827,10 @@ async function runQwenServeImpl(
     // Workers are forked with `cwd: opts.workspace`, so a relative --tls-cert
     // would resolve against the worker's cwd instead of the daemon's and load
     // nothing. Resolve once here, against the cwd the daemon just read it with.
+    //
+    // 日本語
+    // ワーカーは `cwd: opts.workspace` で fork されるため、相対パスの --tls-cert はデーモンではなくワーカーの
+    // cwd を基準に解決されて何も読み込めない。デーモンが読み込んだときの cwd を基準に、ここで一度だけ解決する。
     tlsCertPath = path.resolve(opts.tlsCert);
   }
 
@@ -3993,6 +4849,12 @@ async function runQwenServeImpl(
   // would leave the operator believing the deployment is hardened
   // when it isn't. Mention both the env var and the flag so log
   // readers don't have to read the source to learn the fix.
+  //
+  // 日本語
+  // `--require-auth` は「トークン必須」の規則をループバックにも拡張する。上のループバック外のチェックと同様に
+  // 起動時に明確に失敗させる: トークン未設定時にこのフラグを黙って捨てると、実際は堅牢化されていないのに
+  // 運用者はされていると思い込んでしまう。ログの読者がソースを読まずに対処法が分かるよう、
+  // 環境変数とフラグの両方に言及する。
   if (opts.requireAuth && !token) {
     throw new Error(
       `Refusing to start with --require-auth set but no bearer token ` +
@@ -4010,12 +4872,26 @@ async function runQwenServeImpl(
   // `createServeApp` to avoid threading an extra option shape through;
   // re-parsing is O(n) over operator-listed patterns and only happens
   // once at boot.
+  //
+  // 日本語
+  // `--allow-origin` のパターンを起動時に検証し、デーモンがクライアントに `allow_origin` を広告する前に
+  // 運用者がタイプミスに気付けるようにする。各要素は `*` か、`new URL(...).origin` で往復変換できる値で
+  // なければならない — 意図的に厳格にしている理由は `parseAllowOriginPatterns` の JSDoc を参照。
+  // パース結果の `ParsedAllowOriginPatterns` は、追加のオプション形を引き回さずに済むよう `createServeApp` で
+  // 再導出する。再パースは運用者が列挙したパターンに対して O(n) で、起動時に一度だけ行われる。
   if (opts.allowOrigins && opts.allowOrigins.length > 0) {
     // `InvalidAllowOriginPatternError` already names the bad pattern
     // and the canonical form; surface it verbatim.
+    //
+    // 日本語
+    // `InvalidAllowOriginPatternError` は不正なパターンと正規形を既に示しているので、そのまま表面化させる。
     const parsed = parseAllowOriginPatterns(opts.allowOrigins);
     // A token (any source: --token, env, --require-auth) makes the bearer the
     // security boundary for wildcard and remotely hosted browser origins.
+    //
+    // 日本語
+    // トークン（--token、環境変数、--require-auth のいずれの供給元でも）があると、ワイルドカードや
+    // リモートでホストされたブラウザーオリジンに対しては、ベアラー認証がセキュリティ境界になる。
     if (parsed.allowAny && !token) {
       throw new Error(
         `Refusing to start with --allow-origin '*' but no bearer token ` +
@@ -4082,6 +4958,10 @@ async function runQwenServeImpl(
   // Resolve the bound workspace list. The first explicit workspace remains the
   // primary workspace for legacy APIs; later workspaces are isolated secondary
   // runtimes.
+  //
+  // 日本語
+  // 束縛するワークスペースの一覧を解決する。最初に明示されたワークスペースは従来 API 用のプライマリ
+  // ワークスペースのままで、以降のワークスペースは分離されたセカンダリのランタイムになる。
   const isReservedConversationWorkspace = (candidate: string): boolean => {
     const resolvedCandidate = path.resolve(candidate);
     const resolvedRoot = path.resolve(liveConversationWorkspace.rootPath);
@@ -4090,6 +4970,7 @@ async function runQwenServeImpl(
       canonicalRoot = fs.realpathSync.native(resolvedRoot);
     } catch {
       // The reserved root is intentionally not materialized during startup.
+      // 予約されたルートは、起動中には意図的に実体化しない。
     }
     return (
       resolvedCandidate === resolvedRoot ||
@@ -4119,6 +5000,10 @@ async function runQwenServeImpl(
 
   // Keep duplicate/nested rejection after realpath canonicalization so symlink
   // aliases cannot create two runtimes for one physical workspace.
+  //
+  // 日本語
+  // 重複・入れ子の拒否は realpath による正規化の後に行い、シンボリックリンクの別名で
+  // 1 つの物理ワークスペースに 2 つのランタイムを作れないようにする。
   const seenCanonicalWorkspaces = new Set<string>();
   for (const workspace of workspaceInputs) {
     if (seenCanonicalWorkspaces.has(workspace.cwd)) {
@@ -4164,6 +5049,7 @@ async function runQwenServeImpl(
     );
   }
   // Resolve one budget for journal growth and the fixed child partition.
+  // ジャーナルの伸長と固定の子プロセス用区画の両方に使う、1 つのメモリ予算を解決する。
   opts.daemonMemoryBudget = resolveDaemonMemoryBudget({
     budgetMb: opts.memoryBudgetMb,
   });
@@ -4195,6 +5081,14 @@ async function runQwenServeImpl(
   // out many concurrent subagents). An operator-pinned journal flag
   // disables growth — explicit config wins — as does a budget with no
   // usable pool (insufficient host, no headroom after the root reserve).
+  //
+  // 日本語
+  // 適応的なライブジャーナルの伸長: 進行中のターンがジャーナル上限を超えたセッションは、ライブ再生ウィンドウを
+  // 黙って切り詰める代わりに、デーモン全体のプール（メモリ予算から一度だけ導出し、全ブリッジで共有）へ伸長できる
+  // （典型例: 1 ターンで多数のサブエージェントを並行に展開する場合）。運用者がジャーナルフラグを固定すると
+  // 伸長は無効になる（明示的な設定が優先）。使えるプールの無い予算（ホストの性能不足、ルート用予約の後に
+  // 余裕が無い）の場合も同様。
+  // 【補足】ジャーナル = セッションのイベント履歴。クライアント再接続時の再生（replay）に使われる。
   const journalGrowthPoolMbValue =
     opts.daemonMemoryBudget !== undefined
       ? serveJournalGrowthPoolMb({
@@ -4211,6 +5105,11 @@ async function runQwenServeImpl(
   // live-session cap enumerator here and receives the aggregator, so each
   // bridge's growth advisor accounts every sharing session — across all
   // workspaces — against the same pool instead of holding its own copy.
+  //
+  // 日本語
+  // デーモン全体で「1 つ」の集約プール: 各ブリッジはライブセッションの上限を列挙する関数をここに登録して
+  // 集約器を受け取る。これにより各ブリッジの伸長アドバイザーは、自分専用のコピーを持つのではなく、
+  // 全ワークスペースにわたって共有しているすべてのセッションを同じプールに対して計上する。
   const journalGrowthSessionLimitProviders = new Set<
     () => readonly JournalGrowthSessionLimit[]
   >();
@@ -4244,6 +5143,10 @@ async function runQwenServeImpl(
   // Snapshot before the restore loop below pushes persisted records into
   // `workspaceInputs`, so the overflow diagnostic can tell the operator which
   // component they can actually shrink.
+  //
+  // 日本語
+  // 下の復元ループが永続化済みレコードを `workspaceInputs` に追加する前にスナップショットを取る。
+  // これにより上限超過時の診断で、運用者が実際に減らせる要素がどれかを伝えられる。
   const explicitWorkspaceCount = workspaceInputs.length;
   if (
     workspaceRegistrationStore === undefined &&
@@ -4346,9 +5249,22 @@ async function runQwenServeImpl(
   // filesystems the bridge's `realpathSync.native` form diverges from
   // server.ts's raw `opts.workspace` and clients see one path on
   // `/capabilities` but another on `POST /session` responses.
+  //
+  // 日本語
+  // ここで「一度だけ」正規化することで、`/capabilities` と POST /session のフォールバック（どちらも server.ts 経由）、
+  // そしてブリッジが同じパスで一致する。これが無いと server.ts とブリッジがそれぞれ独自に `boundWorkspace` を
+  // 計算し、シンボリックリンクや大文字小文字を区別しないファイルシステムでは、ブリッジの `realpathSync.native` 形式が
+  // server.ts の生の `opts.workspace` と食い違い、クライアントは `/capabilities` と `POST /session` の応答で
+  // 異なるパスを見ることになる。
+  // 【注意: 実装との差異】このコメントの直後に正規化処理は無い。実際の正規化は上の workspaceInputs 構築時
+  // （validateAndCanonicalizeWorkspaceInput など）に行われ、boundWorkspace は 4118 行付近で確定している。
 
   // Read a lightweight settings summary once at boot for startup-time fields
   // used before the full runtime settings loader is allowed onto the hot path.
+  //
+  // 日本語
+  // 起動時に軽量な settings の要約を一度だけ読み込む。完全なランタイム用 settings ローダーをホットパスに
+  // 載せてよくなる前に使う、起動時のフィールド用。
   let contextFilenameForInit: string | undefined;
   let permissionPolicy: PermissionPolicy | undefined;
   let permissionConsensusQuorum: number | undefined;
@@ -4377,6 +5293,10 @@ async function runQwenServeImpl(
   } catch (err) {
     // Invalid policy values must fail startup loudly. Discriminate by
     // error class rather than substring-matching the message.
+    //
+    // 日本語
+    // 不正なポリシー値は起動を明確に失敗させなければならない。メッセージの部分文字列一致ではなく、
+    // エラーのクラスで判別する。
     if (
       err instanceof InvalidPolicyConfigError ||
       err instanceof InvalidExecutionSandboxConfigError
@@ -4385,6 +5305,10 @@ async function runQwenServeImpl(
     }
     // All other settings-read failures (corrupted JSON, transient
     // disk IO) fall back to defaults so the daemon stays bootable.
+    //
+    // 日本語
+    // それ以外の settings 読み込み失敗（壊れた JSON、一時的なディスク IO エラー）はデフォルト値に
+    // フォールバックし、デーモンを起動可能に保つ。
     writeStderrLine(
       `qwen serve: could not read settings for context.fileName / ` +
         `policy.* / serve.channels / serve.tokenQr / serve.maxSessions ` +
@@ -4409,6 +5333,12 @@ async function runQwenServeImpl(
   // silently disabled delivery would be worse than a loud failure. The
   // module is imported dynamically to stay out of the fast path's pre-listen
   // closure, like every other runtime server module.
+  //
+  // 日本語
+  // settings の try/catch の外でここで解決するので、不正なアクションテンプレートは不正なポリシーと同様に
+  // 起動を拒否する: 配信を黙って無効化するタイプミスは、明確な失敗より悪い。このモジュールは他のすべての
+  // ランタイム用サーバーモジュールと同様、fast path の listen 前の依存閉包に入らないよう動的 import する。
+  // 【補足】PR watch = セッションに紐づく GitHub PR の状態（open → merged 等）を監視して通知する機能。
   const prWatchConfigMod = await import('./server/pr-watch-config.js');
   const sessionPrWatchConfig = prWatchConfigMod.resolveSessionPrWatchConfig(
     bootSettings?.serve?.sessionPrWatch,
@@ -4418,11 +5348,19 @@ async function runQwenServeImpl(
   // One locale for both PR-watch seams, read once at boot like the channel
   // worker reads it at startup. The resolver is import-free so it stays out of
   // the channel runtime's dependency chain.
+  //
+  // 日本語
+  // 両方の PR-watch の接点で使うロケールを 1 つ、チャネルワーカーが起動時に読むのと同じく起動時に一度だけ読む。
+  // リゾルバーは import を持たないので、チャネルランタイムの依存チェーンに入らない。
   const sessionPrWatchLanguage = resolveChannelLocale(
     bootSettings?.general?.language,
   );
   // Init daemon logger early so all subsequent lifecycle events
   // (bridge spawn diagnostics, shutdown errors) are captured to file.
+  //
+  // 日本語
+  // デーモンロガーを早めに初期化し、以降のライフサイクルイベント（ブリッジ起動時の診断、
+  // シャットダウン時のエラー）をすべてファイルに記録する。
   const daemonLogBaseDir = await resolveDaemonLogBaseDirForRun({
     deps,
     bootSettings,
@@ -4437,6 +5375,10 @@ async function runQwenServeImpl(
   // An explicit `--channel` selection bounds what this daemon hosts, at boot
   // and afterwards, so it has to be remembered before the settings restore
   // below can overwrite `opts.channelSelection` with its own.
+  //
+  // 日本語
+  // 明示的な `--channel` 指定は、このデーモンがホストするもの（起動時もその後も）の範囲を決めるので、
+  // 下の settings 復元が `opts.channelSelection` を自分の値で上書きする前に記憶しておく必要がある。
   const channelSelectionFromFlag = opts.channelSelection !== undefined;
   // Which workspace a channel name belongs to when ownership is otherwise
   // ambiguous. Two layers: the boot hints record the workspace that listed the
@@ -4447,21 +5389,43 @@ async function runQwenServeImpl(
   // turning ambiguous until the next restart. A boot hint naming a workspace
   // that is no longer registered is inert: `resolveChannelWorkspaceGroups` only
   // takes a hint that matches one of the live owners.
+  //
+  // 日本語
+  // 所有者が曖昧な場合に、あるチャネル名がどのワークスペースに属するか。2 層構造: 起動時ヒントは、自身の
+  // `serve.channels` にその名前を列挙したワークスペースを記録し、決して変わらない。確定済みグループはその上に
+  // 重なり、後のランタイム変更が稼働中のグループと同じように解決されるようにする。確定は自分が持つ名前だけを
+  // 上書きするので、いったんオフにして再びオンにしたチャネルも、次の再起動まで曖昧になるのではなく、起動時と
+  // 同じように解決される。もう登録されていないワークスペースを指す起動時ヒントは効力を持たない:
+  // `resolveChannelWorkspaceGroups` は、生きている所有者のいずれかと一致するヒントだけを採用する。
   const bootChannelOwnerHints = new Map<string, string>();
   let channelOwnerHints: ReadonlyMap<string, string> = new Map();
   // Names a non-primary workspace contributed, which may be dropped instead of
   // stranding the other workspaces. Empty for an explicit `--channel`
   // selection and for every runtime change, both of which stay fail-fast.
+  //
+  // 日本語
+  // プライマリ以外のワークスペースが提供した名前。他のワークスペースを巻き添えにする代わりに、これらは
+  // 捨ててもよい。明示的な `--channel` 指定とすべてのランタイム変更では空で、どちらも即時失敗（fail-fast）のまま。
   let channelStartupTolerantNames: ReadonlySet<string> = new Set();
   // Workspaces whose own `serve.channels` this daemon has already restored
   // after boot. A workspace is restored once per daemon: activation fires
   // again when a workspace is removed and registered again, or when its trust
   // is re-materialized, and repeating the restore there would undo an operator
   // who stopped one of those channels in between.
+  //
+  // 日本語
+  // このデーモンが起動後に自身の `serve.channels` を既に復元したワークスペース。復元はデーモンにつき
+  // ワークスペースごとに 1 回: ワークスペースが削除されて再登録されたときや、トラストが再実体化されたときにも
+  // アクティベーションは再び発火するが、そこで復元を繰り返すと、その間にそのチャネルの一部を停止した
+  // 運用者の操作を取り消してしまう。
   const lateRestoredWorkspaces = new Set<string>();
   // Every workspace that listed each boot name in its own `serve.channels`, so
   // a name the boot restore drops is reported against the workspaces that
   // asked for it.
+  //
+  // 日本語
+  // 各起動時チャネル名を自身の `serve.channels` に列挙したすべてのワークスペース。起動時の復元で落とされた
+  // 名前を、それを求めたワークスペースに対して報告できるようにする。
   let bootChannelClaimants: ReadonlyMap<string, readonly string[]> = new Map();
   // `serve.channels` names this daemon did not bring up, for the workspace
   // channel list and daemon status: a name that failed to restore never joins
@@ -4473,6 +5437,15 @@ async function runQwenServeImpl(
   // restore is still queued on the channel-control lane, so there is no one
   // event to hook. An unavailable registry means the daemon is still coming
   // up, which is not evidence that a workspace has gone.
+  //
+  // 日本語
+  // このデーモンが起動できなかった `serve.channels` の名前（ワークスペースのチャネル一覧とデーモン状態用）:
+  // 復元に失敗した名前は確定済みの選択に加わらないので、そうしないとどちらからも見えない。
+  //
+  // 記録はイベントではなく、それが表す状態がもう真でなくなった時点で自然に消える: その名前は後で別の
+  // ワークスペースの復元によって確定されうるし、ワークスペースは自身の復元がまだチャネル制御レーンで
+  // 待機中のうちに破棄されうるので、フックすべき単一のイベントが無い。レジストリが利用不可というのは
+  // デーモンがまだ起動途中ということであり、ワークスペースが消えた証拠ではない。
   const channelRestoreFailures = createChannelRestoreFailures({
     isStale: (failure) => {
       if (
@@ -4495,6 +5468,12 @@ async function runQwenServeImpl(
   // late restore failed. So the stop is recorded where it happens, only when
   // it actually stopped something, and cleared only by a selection that
   // commits.
+  //
+  // 日本語
+  // 運用者が `DELETE /workspace/channel` でチャネルのホストを停止したかどうか。マネージャー自身はそれを判別できない:
+  // 読み取り（チャネル一覧の取得で生成される）で作られたものも、ホストを停止したものも、自身の遅延復元に
+  // 失敗したものも、すべて `enabled: false, selection: null` を報告する。そこで停止は発生した場所で、
+  // 実際に何かを停止した場合だけ記録し、確定した選択によってのみ解除する。
   let channelHostingStoppedByOperator = false;
   // A boot restore declined because another instance held the channel-service
   // lease must bind late restores for the whole run: the runtime lease re-check
@@ -4502,10 +5481,21 @@ async function runQwenServeImpl(
   // (holder exit, stale sweep) a registering workspace would otherwise re-admit
   // the very channels boot refused (#17479). Cleared only by a selection that
   // commits, like the operator stop above.
+  //
+  // 日本語
+  // 別インスタンスがチャネルサービスのリースを保持していたために起動時の復元を辞退した場合、その実行の間は
+  // 遅延復元もずっと拘束しなければならない: ランタイムのリース再確認は pidfile の現在の状態しか見ないので、
+  // 保持者のレコードが消えると（保持者の終了、古いレコードの掃除）、登録中のワークスペースが起動時に拒否した
+  // チャネルを再び受け入れてしまう（#17479）。上の運用者による停止と同様、確定した選択によってのみ解除する。
   let channelHostingDeclinedByConflict = false;
   // The boot warn naming the conflicting holder rotates out on a long-running
   // daemon; keep the sanitized reason so every later skip restates it instead
   // of leaving the operator unable to tell a recorded decision from a bug.
+  //
+  // 日本語
+  // 競合した保持者を名指しする起動時の警告は、長時間動くデーモンではログのローテーションで消えてしまう。
+  // サニタイズ済みの理由を保持し、以後のスキップのたびにそれを再掲する。そうしないと運用者は記録済みの
+  // 判断とバグを区別できない。
   let channelDeclineReason: string | undefined;
   const reportConfiguredChannelStartupFailure = (error: unknown): void => {
     const message = sanitizeLogText(
@@ -4533,6 +5523,10 @@ async function runQwenServeImpl(
     if (diagnostic.code === 'invalid_entry') {
       // Matches the pre-multi-workspace behavior: a single unusable entry is
       // an operator typo, not something worth a boot banner.
+      //
+      // 日本語
+      // マルチワークスペース以前の挙動に合わせる: 使えないエントリが 1 つあるのは運用者のタイプミスであり、
+      // 起動時のバナーに出すほどのことではない。
       daemonLog.warn(detail, { workspaceCwd: diagnostic.workspaceCwd });
       return;
     }
@@ -4542,6 +5536,11 @@ async function runQwenServeImpl(
       // so the channel usually starts exactly as configured. Only a resolution
       // that actually fails costs the operator a channel, and that reports
       // itself; this one stays out of the boot banner.
+      //
+      // 日本語
+      // 2 つのワークスペースが同じ名前を列挙するのはワークスペースごとの切り替えで生じることで、所有者は
+      // チャネル設定だけから解決できるので、チャネルはたいてい設定どおりに起動する。運用者がチャネルを失うのは
+      // 解決が実際に失敗した場合だけで、それは自ら報告される。このケースは起動時のバナーには出さない。
       daemonLog.warn(detail, {
         code: diagnostic.code,
         workspaceCwd: diagnostic.workspaceCwd,
@@ -4577,6 +5576,11 @@ async function runQwenServeImpl(
    * activation also fires for the primary workspace when its trust is
    * re-materialized, and a primary `all` must not be reported as a workspace
    * that "was not restored".
+   *
+   * 日本語
+   * 起動後にランタイムがアクティベートされたワークスペースについて、そのワークスペース自身の起動時チャネル。
+   * `primary` は決め打ちせず引き渡す: アクティベーションはトラストが再実体化されたときにプライマリ
+   * ワークスペースでも発火し、プライマリの `all` を「復元されなかった」ワークスペースとして報告してはならない。
    */
   const startupChannelsForWorkspace = (workspaceCwd: string): string[] => {
     if (opts.profile === 'hosted-harness') return [];
@@ -4584,6 +5588,10 @@ async function runQwenServeImpl(
       // Never the primary workspace, and read from disk rather than from the
       // boot snapshot: this runs long after boot, and the file may have been
       // edited since — through the management API among other things.
+      //
+      // 日本語
+      // 決してプライマリワークスペースではなく、起動時のスナップショットではなくディスクから読む:
+      // これは起動よりずっと後に実行され、ファイルはその間に（管理 API 経由なども含め）編集されているかもしれない。
       workspaces: [{ workspaceCwd, primary: false }],
       loadStartupChannels: (cwd) =>
         loadServeFastPathSettings(cwd)?.serve?.channels,
@@ -4606,6 +5614,10 @@ async function runQwenServeImpl(
         // registered workspace is read here, through the same loader, so a
         // secondary workspace contributes exactly what it would contribute if
         // it were the one the daemon bound to.
+        //
+        // 日本語
+        // fast path が既にプライマリワークスペースを読んでいる。他のすべての登録済みワークスペースはここで同じ
+        // ローダーを通して読むので、セカンダリワークスペースは、それがデーモンの束縛先だった場合と全く同じものを提供する。
         loadStartupChannels: loadStartupChannelsFor,
       });
       for (const diagnostic of restored.diagnostics) {
@@ -4628,6 +5640,10 @@ async function runQwenServeImpl(
             ? {
                 // The daemon log renders each field with String(), so an
                 // object here would print as "[object Object]".
+                //
+                // 日本語
+                // デーモンログは各フィールドを String() で描画するので、ここにオブジェクトを置くと
+                // "[object Object]" と表示されてしまう。
                 requestedByWorkspace: [...restored.ownerHints]
                   .map(([name, owner]) => `${name}@${owner}`)
                   .join(','),
@@ -4644,6 +5660,11 @@ async function runQwenServeImpl(
   // capability checks, settings reloads); boot stderr is long gone by then,
   // so fresh loader-key rejections must land in the durable daemon log or
   // they vanish without a diagnostic.
+  //
+  // 日本語
+  // ワークスペースごとの .env 読み込みは起動後も続く（スキル状態、音声機能のチェック、settings の再読込）。
+  // その頃には起動時の stderr はとうに失われているので、新たなローダーキーの拒否は永続的なデーモンログに
+  // 残さないと、診断情報なしに消えてしまう。
   const loaderRejectionReporter: LoaderKeyRejectionReporter = (
     source,
     freshKeys,
@@ -4660,6 +5681,10 @@ async function runQwenServeImpl(
   loggerLifecycle.reporterInstalled(loaderRejectionReporter);
   // Boot stderr rarely survives desktop/systemd daemon launches, so persist
   // the scrub decision in the durable daemon log as well.
+  //
+  // 日本語
+  // デスクトップ/systemd 経由のデーモン起動では起動時の stderr はめったに残らないので、
+  // スクラブの判断も永続的なデーモンログに記録する。
   if (scrubbedLoaderEnvKeys.length > 0) {
     daemonLog.info(
       'scrubbed inherited loader env vars from the daemon process; ' +
@@ -4669,6 +5694,10 @@ async function runQwenServeImpl(
   }
   // The serve fast path rejects loader keys before this logger exists, and
   // its stderr warnings rarely survive desktop/systemd launches either.
+  //
+  // 日本語
+  // serve の fast path はこのロガーができる前にローダーキーを拒否しており、その stderr 警告も
+  // デスクトップ/systemd 起動ではめったに残らない。
   const fastPathRejectedLoaderKeys = consumeServeFastPathRejectedLoaderKeys();
   if (fastPathRejectedLoaderKeys.length > 0) {
     daemonLog.info(
@@ -4689,6 +5718,12 @@ async function runQwenServeImpl(
   // them up. Use per-handle env overrides via
   // `BridgeOptions.childEnvOverrides` instead of mutating global
   // `process.env`, so concurrent embedded daemons don't race.
+  //
+  // 日本語
+  // MCP クライアントのガードレールはデーモンではなく ACP 子プロセス（`McpClientManager` がいる場所）で強制される。
+  // 予算設定を環境変数で転送し、子プロセスの `readBudgetFromEnv()` が拾えるようにする。グローバルな
+  // `process.env` を変更する代わりに `BridgeOptions.childEnvOverrides` によるハンドルごとの環境上書きを使い、
+  // 同時に動く組み込みデーモン同士が競合しないようにする。
   if (opts.mcpClientBudget !== undefined) {
     if (
       !Number.isFinite(opts.mcpClientBudget) ||
@@ -4711,6 +5746,11 @@ async function runQwenServeImpl(
   // loud so an embedded caller passing `{ promptDeadlineMs: -5 }`
   // doesn't end up with a daemon that silently fails to enforce the
   // cap, leaving the operator believing the timeout is active.
+  //
+  // 日本語
+  // 明示オプションの経路でデッドライン系オプションを検証する。環境変数の経路は `parseDeadlineEnv` 内で既に検証済み。
+  // 起動時に明確に失敗させるので、`{ promptDeadlineMs: -5 }` を渡した組み込み利用者が、上限を黙って
+  // 強制しないデーモンを得て、運用者がタイムアウトが有効だと思い込むことはない。
   if (opts.promptDeadlineMs !== undefined) {
     if (!isPositiveIntegerMs(opts.promptDeadlineMs)) {
       throw new TypeError(
@@ -4817,6 +5857,11 @@ async function runQwenServeImpl(
   // bridge treats a non-finite / negative value as the "disabled"
   // sentinel, which would silently drop the permission deadline. Mirrors
   // `channelIdleTimeoutMs`; out-of-range values are clamped by the bridge.
+  //
+  // 日本語
+  // ここで（yargs のハンドラーだけでなく）検証するので、`runQwenServe({ permissionResponseTimeoutMs })` を呼ぶ
+  // 組み込み利用者も明確に失敗する: ブリッジは非有限値・負の値を「無効」の番兵値として扱うため、パーミッションの
+  // 期限が黙って外れてしまう。`channelIdleTimeoutMs` と同様。範囲外の値はブリッジが丸める。
   if (opts.permissionResponseTimeoutMs !== undefined) {
     if (
       !Number.isFinite(opts.permissionResponseTimeoutMs) ||
@@ -4856,6 +5901,15 @@ async function runQwenServeImpl(
   // (`QWEN_SERVE_NO_MCP_POOL=1`) in its own env, infer
   // `mcpPoolActive: false` so the capabilities envelope drops the
   // `mcp_workspace_pool` + `mcp_pool_restart` tags.
+  //
+  // 日本語
+  // ハンドルごとの環境上書き: 値が `undefined` は「子プロセスの環境からこの変数を消す」を意味する — 同じプロセス内の
+  // 別のデーモンが以前にその変数をグローバルに設定していた場合に重要。両方のキーを常に明示的に（値か `undefined` に）
+  // 設定し、各子プロセスの MCP 予算の環境が、process.env の現在の状態から継承されることなく、このハンドルの
+  // オプションだけで完全に決まるようにする。
+  //
+  // デーモンの親プロセス自身の環境にプールの停止スイッチ（`QWEN_SERVE_NO_MCP_POOL=1`）があれば、
+  // `mcpPoolActive: false` と推論し、capabilities の応答から `mcp_workspace_pool` と `mcp_pool_restart` のタグを落とす。
   const inheritedNoPool = process.env['QWEN_SERVE_NO_MCP_POOL'] === '1';
   if (opts.mcpPoolActive === undefined && inheritedNoPool) {
     opts.mcpPoolActive = false;
@@ -4884,6 +5938,7 @@ async function runQwenServeImpl(
     );
   }
   // Keep the guard's core helper imports out of the serve fast-path bundle.
+  // ガードのコア側ヘルパーの import を serve の fast-path バンドルに含めない。
   const { createDaemonToolGuard } = await import(
     './daemon-git-worktree-guard.js'
   );
@@ -4900,6 +5955,10 @@ async function runQwenServeImpl(
     // The Conversations marker is enable-only and scoped to the
     // live-conversation bridge below; every other runtime's child must not
     // inherit it from the daemon's own environment.
+    //
+    // 日本語
+    // Conversations マーカーは有効化専用で、下のライブ会話用ブリッジに限定される。他のすべてのランタイムの
+    // 子プロセスは、デーモン自身の環境からそれを継承してはならない。
     [PRIVATE_CONVERSATIONS_RUNTIME_ENV]: undefined,
     [PRIVATE_EXTERNAL_TOOL_GUARD_ENV]: EXTERNAL_TOOL_GUARD_REQUIRED_VALUE,
     [PRIVATE_EXTERNAL_TOOL_GUARD_PROVIDER_ENV]: externalToolGuardHandler
@@ -4923,6 +5982,7 @@ async function runQwenServeImpl(
       removeDaemonToken(actualPort, process.pid);
     } catch {
       // Best-effort: a stale record is pruned by `qwen daemon status`.
+      // ベストエフォート: 古いレコードは `qwen daemon status` が掃除する。
     }
   };
 
@@ -4930,6 +5990,11 @@ async function runQwenServeImpl(
   // daemon root. --no-web (serveWebShell=false) skips it. Absent assets (e.g.
   // a --cli-only build that omits packages/web-shell) degrade to API-only
   // with a breadcrumb rather than failing the boot.
+  //
+  // 日本語
+  // ビルド済みの Web Shell SPA を解決し、createServeApp がデーモンのルートに UI をマウントできるようにする。
+  // --no-web（serveWebShell=false）ならスキップ。アセットが無い場合（例: packages/web-shell を含まない
+  // --cli-only ビルド）は起動を失敗させず、目印のメッセージを残して API 専用に縮退する。
   const webShellDir =
     opts.serveWebShell === false ? undefined : resolveWebShellDir();
   if (optsIn.requireWebShell && !webShellDir) {
@@ -4944,6 +6009,9 @@ async function runQwenServeImpl(
     } else {
       // Positive happy-path breadcrumb so operators can confirm the UI is live
       // (the only other lines are negative-path warnings).
+      //
+      // 日本語
+      // 正常系の目印メッセージ。運用者が UI が有効なことを確認できるように（他の出力は異常系の警告だけ）。
       writeStderrLine(`qwen serve: Web Shell UI served from ${webShellDir}`);
       if (!isLoopbackBind(opts.hostname)) {
         writeStderrLine(
@@ -4959,6 +6027,13 @@ async function runQwenServeImpl(
         // cannot match — name them so the operator is not left with a
         // silently read-only shell. Port translation alone forwards Host
         // verbatim and needs nothing.
+        //
+        // 日本語
+        // リモートの同一オリジン例外は、ブラウザーの Origin を、デーモン自身のソケットが見るスキームと Host に
+        // 照合するので、直接の HTTP と WebSocket のリクエストはカバーされる。TLS を終端したり Host ヘッダーを
+        // 書き換えたりする中継（nginx のデフォルトの proxy_set_header、k8s Ingress）はすべて、このデーモンが
+        // 照合できない Origin を提示する — 運用者が黙って読み取り専用になったシェルに取り残されないよう、
+        // それらを名指しする。ポート変換だけなら Host はそのまま転送されるので何も必要ない。
         if (!opts.allowOrigins || opts.allowOrigins.length === 0) {
           writeStderrLine(
             'qwen serve: same-origin Web Shell HTTP and WebSocket requests work ' +
@@ -4975,6 +6050,10 @@ async function runQwenServeImpl(
   }
   // webShellDir is already undefined whenever serveWebShell === false, so this
   // collapses to "did we resolve real assets".
+  //
+  // 日本語
+  // serveWebShell === false のときは webShellDir が既に undefined なので、これは「実際のアセットを
+  // 解決できたか」に帰着する。
   const webShellMounted = !!webShellDir;
   const serveAppLifecycle = new ServeAppLifecycleController();
   const restartForUpdate = deps.updateRestartArgv
@@ -5027,6 +6106,10 @@ async function runQwenServeImpl(
     | undefined;
   // Held for daemon status: `observe` mode's whole product is the would-be
   // refusal count, which is useless unless it can be read back out.
+  //
+  // 日本語
+  // デーモン状態の表示用に保持する: `observe` モードの成果物は「拒否していたはずの回数」そのものであり、
+  // それを読み出せなければ役に立たない。
   let managedChildHeapPolicy: ChildHeapPolicy | undefined;
   const internalRuntimeBridgesForCleanup: AcpSessionBridge[] = [];
   let daemonEventLoopMonitor:
@@ -5035,15 +6118,29 @@ async function runQwenServeImpl(
   // Daemon Status metrics-ring sampler: a fixed-cadence timer that seals a
   // bucket plus the window-scoped event-loop histogram it resets each seal.
   // Torn down together with the event-loop monitor on runtime restart/stop.
+  //
+  // 日本語
+  // デーモン状態のメトリクスリング用サンプラー: 一定間隔のタイマーで、バケットと、確定のたびにリセットする
+  // ウィンドウ単位のイベントループ遅延ヒストグラムを確定する。ランタイムの再起動/停止時にイベントループ
+  // モニターと一緒に破棄される。
   let daemonMetricsSampler: { dispose(): void } | undefined;
   // Load-based fresh-session admission monitor: same teardown group as the
   // metrics sampler, recreated per buildRuntime next to the admission
   // controller it feeds.
+  //
+  // 日本語
+  // 負荷に基づく新規セッションの受け入れ（admission）モニター: メトリクスサンプラーと同じ破棄グループで、
+  // buildRuntime のたびに、値を供給する受け入れコントローラーの隣で作り直される。
   let loadAdmissionMonitor: LoadAdmissionMonitor | undefined;
   // Low-frequency sweep refreshing bound-PR state snapshots (open → merged).
   // The refresh module loads via dynamic import (see start site) because it
   // pulls the SessionService chain, which must stay out of the pre-listen
   // static closure; the generation guards dispose-vs-async-start races.
+  //
+  // 日本語
+  // 束縛された PR の状態スナップショット（open → merged）を更新する低頻度の掃引。更新モジュールは
+  // SessionService の依存チェーンを引き込み、それは listen 前の静的依存閉包の外に置く必要があるため、
+  // 動的 import で読み込む（起動箇所を参照）。世代ガードが破棄と非同期起動の競合を防ぐ。
   let sessionPrRefreshTimer:
     | {
         dispose(): void;
@@ -5055,6 +6152,10 @@ async function runQwenServeImpl(
   // Deferred until the timer handle exists AND the hosted channels committed:
   // the timer is created before listen and the alias needs the channel groups,
   // so checking either earlier reports the wrong thing. One-shot.
+  //
+  // 日本語
+  // タイマーのハンドルが存在し、かつホストするチャネルが確定するまで遅延させる: タイマーは listen 前に作られ、
+  // 別名（alias）はチャネルグループを必要とするので、どちらかより早く確認すると誤った報告になる。1 回限り。
   let warnPrWatchWithoutTimer: (() => void) | undefined;
   // Kept separately from the timer handle: the event-loop-monitor cleanup
   // disposes and clears that handle before the lifecycle close runs its drains,
@@ -5067,6 +6168,17 @@ async function runQwenServeImpl(
   // is safe, not a hole in the ordering: the claim returns `retained` for a
   // record whose pid is this process and whose process token verifies, so the
   // restarted timer re-adopts it and no second process can overlap.
+  //
+  // 日本語
+  // タイマーのハンドルとは別に保持する: イベントループモニターの後始末は、ライフサイクルのクローズが
+  // ドレイン処理を実行する前にそのハンドルを破棄・クリアしてしまうが、watch は順序どおり（タイマー、
+  // 実行中の処理、所有者レコード）に停止する必要がある。破棄済みハンドルのクロージャは有効なままで、
+  // 二重の破棄は何もしないので、ドレイン処理は後からそれを呼べる。
+  //
+  // buildRuntime の再入時は別の経路をとる — モニターの後始末が順序立った停止なしにタイマーを破棄するので、
+  // 所有者レコードが残る。これは順序の穴ではなく安全: pid がこのプロセスでプロセストークンが検証できる
+  // レコードに対しては、取得処理が `retained` を返すので、再起動したタイマーがそれを引き取り、
+  // 2 つ目のプロセスが重なることはない。
   let stopPrWatchOnShutdown: (() => Promise<void>) | undefined;
   serveAppLifecycle.addAppDrain(async () => {
     await stopPrWatchOnShutdown?.();
@@ -5189,6 +6301,8 @@ async function runQwenServeImpl(
     Object.assign(new Error('Daemon is shutting down.'), {
       code: 'daemon_draining',
     });
+  // 【補足】チャネルの選択（どのチャネルをホストするか）を丸ごと置き換える。REST のチャネル管理 API から
+  // 呼ばれる。シャットダウン中（channelControlDraining）なら daemon_draining エラーで拒否する。
   const setChannelWorkerSelection = async (
     selection: ServeChannelSelection,
   ): Promise<ChannelWorkerSetResult> => {
@@ -5202,10 +6316,16 @@ async function runQwenServeImpl(
     const result = await manager.setSelection(selection);
     // Cleared after the commit, not before: a selection that fails leaves
     // hosting exactly as stopped as it was.
+    //
+    // 日本語
+    // 確定の前ではなく後で解除する: 選択が失敗した場合、ホストの状態は停止されたときのまま残る。
     channelHostingStoppedByOperator = false;
     channelHostingDeclinedByConflict = false;
     // The operator chose the whole selection; what the restores did before it
     // is no longer the state anyone needs to act on.
+    //
+    // 日本語
+    // 運用者が選択全体を選んだので、それ以前に復元処理がしたことは、もはや誰かが対処すべき状態ではない。
     channelRestoreFailures.clearAll();
     return result;
   };
@@ -5216,6 +6336,15 @@ async function runQwenServeImpl(
   // The adapter's own error for each channel a failed startup reported, by
   // channel name. Read structurally: the manager module is loaded lazily, and
   // these run for errors raised before it exists too.
+  //
+  // 日本語
+  // 失敗した遅延復元がホストされないまま残したもの。ワーカー自身が報告した名前にはそれ自身のエラーが付き、
+  // 他の要求された名前はすべて一緒にロールバックされた（または起動されなかった）ので、復元のエラーを持つ。
+  // いずれにせよ確定された名前（この復元の前からホストされていたもの）は失敗していない。
+  // 失敗した起動が報告した各チャネルについて、アダプター自身のエラーをチャネル名をキーにして返す。
+  // 構造的に（型に依存せず）読む: マネージャーモジュールは遅延読み込みされ、これらはそれが存在する前に
+  // 発生したエラーに対しても実行されるため。
+  // 【注意: 実装との差異】前半の 4 行は直下の channelStartupMessages ではなく、その下の lateRestoreFailures の説明。
   const channelStartupMessages = (err: unknown): Map<string, string> => {
     const startupFailures = (err as { startupFailures?: unknown } | null)
       ?.startupFailures;
@@ -5224,6 +6353,12 @@ async function runQwenServeImpl(
     // channel — which is not the workspace that listed it when a workspace
     // lists a name another one configures, so matching on that would throw
     // away exactly the adapter error this record exists to carry.
+    //
+    // 日本語
+    // チャネル名だけをキーにする。失敗は 1 回の起動試行に属し、スーパーバイザーは各失敗に、そのチャネルを定義する
+    // settings を持つワークスペースを刻印する — あるワークスペースが別のワークスペースで設定された名前を列挙した
+    // 場合、それは列挙したワークスペースとは異なるので、ワークスペースで照合すると、まさにこの記録が運ぶべき
+    // アダプターのエラーを捨ててしまう。
     return new Map(
       (Array.isArray(startupFailures)
         ? (startupFailures as ChannelStartupAttemptFailure[])
@@ -5252,6 +6387,11 @@ async function runQwenServeImpl(
   // manager computes the delta inside its lane, and an operator's recorded stop
   // is honored there. The gate is deliberately NOT in `setChannelWorkerSelection`:
   // an explicit selection commit is the escape hatch that clears it.
+  //
+  // 日本語
+  // `setChannelWorkerSelection` と同じ入口チェックに起動時競合ゲートを加えたもので、選択を置き換えるのではなく
+  // 名前を追加する変更用: マネージャーは自身のレーン内で差分を計算し、運用者の記録済みの停止もそこで尊重される。
+  // ゲートは意図的に `setChannelWorkerSelection` には「入れない」: 明示的な選択の確定が、それを解除する逃げ道だから。
   const addChannelsToSelection = async (
     names: readonly string[],
   ): Promise<void> => {
@@ -5261,6 +6401,12 @@ async function runQwenServeImpl(
     // this branch is unreachable today. It is kept intentionally so a future
     // second caller cannot re-admit what boot refused; the hook's skip — not
     // this throw — is the enforcement point the tests pin.
+    //
+    // 日本語
+    // 最終防衛線で、現時点では冗長: 唯一の呼び出し元（登録フック）は、辞退が有効な間は 1 回限りの印を付ける前に
+    // 既にスキップするので、この分岐は今は到達不能。将来 2 つ目の呼び出し元ができても起動時に拒否したものを
+    // 再受け入れできないよう、意図的に残している。テストが固定している強制ポイントはフックのスキップであって、
+    // この throw ではない。
     if (channelHostingDeclinedByConflict) {
       throw Object.assign(
         new Error(
@@ -5298,6 +6444,11 @@ async function runQwenServeImpl(
     // Both lines read the same result: a stop that stopped nothing is not an
     // operator decision to remember, and not one that supersedes what the
     // restores reported either.
+    //
+    // 日本語
+    // 何かを停止した停止だけが記憶すべき判断。もともと有効でなかったホストに対する冪等な `DELETE` はそうではない。
+    // 2 行とも同じ結果を読む: 何も停止しなかった停止は、記憶すべき運用者の判断ではなく、復元処理が報告した内容を
+    // 置き換えるものでもない。
     if (result.changed) {
       channelHostingStoppedByOperator = true;
       channelRestoreFailures.clearAll();
@@ -5324,6 +6475,10 @@ async function runQwenServeImpl(
   // Rewrite the full worker list from the current group snapshots on every
   // ready/exit. A synchronous full rewrite (rather than a read-modify-write of
   // a single entry) keeps concurrent per-worker updates from losing each other.
+  //
+  // 日本語
+  // ready/exit のたびに、現在のグループのスナップショットからワーカー一覧全体を書き直す。1 エントリの
+  // 読み取り→変更→書き込みではなく、同期的に全体を書き直すことで、ワーカーごとの並行更新が互いを失わせない。
   const isLiveWorker = (snapshot: ChannelWorkerGroupSnapshot): boolean =>
     snapshot.state === 'running' || snapshot.state === 'starting';
   let channelWorkerPidfileUsesWorkers = workspaceInputs.length > 1;
@@ -5337,6 +6492,10 @@ async function runQwenServeImpl(
       channels: snapshot.channels,
       // Drop a stale pid (worker exited/failed/stopped) so readers never signal
       // a dead process — mirrors the pre-4b clear-on-exit behavior.
+      //
+      // 日本語
+      // 古い pid（終了/失敗/停止したワーカー）は落とし、読み手が死んだプロセスにシグナルを送らないようにする
+      // — 4b 以前の「終了時にクリア」する挙動と同じ。
       ...(isLiveWorker(snapshot) && snapshot.pid !== undefined
         ? { workerPid: snapshot.pid }
         : {}),
@@ -5347,6 +6506,10 @@ async function runQwenServeImpl(
     const primary = snapshots.find((snapshot) => snapshot.primary);
     // Only surface the per-workspace worker list in multi-workspace mode; a
     // single-workspace daemon keeps the byte-identical channels/workerPid shape.
+    //
+    // 日本語
+    // ワークスペースごとのワーカー一覧はマルチワークスペースモードでのみ表に出す。単一ワークスペースのデーモンは
+    // バイト単位で同一の channels/workerPid の形を保つ（後方互換）。
     if (workers.length > 1 || snapshots.some((snapshot) => !snapshot.primary)) {
       channelWorkerPidfileUsesWorkers = true;
     }
@@ -5381,6 +6544,9 @@ async function runQwenServeImpl(
   const stoppedRuntimeAppProducers = new WeakSet<Application>();
   const stoppedExtensionReconcilers = new WeakSet<Application>();
   const stoppedTrustPolicyMonitors = new WeakSet<Application>();
+  // 【補足】ここから下の stop*/dispose* 関数群は、ランタイムアプリ（Express アプリ）が app.locals に保持する
+  // バックグラウンド処理（タイマー、監視、WebSocket など）を停止する。WeakSet で「停止済み」を記録し、
+  // 同じアプリに対して二重に停止しないようにしている（冪等性の確保）。
   const stopTrustPolicyMonitor = (app: Application | undefined): void => {
     if (!app || stoppedTrustPolicyMonitors.has(app)) return;
     stoppedTrustPolicyMonitors.add(app);
@@ -5463,6 +6629,10 @@ async function runQwenServeImpl(
 
     // Cancel IdP polling before disposing transports that may share its HTTP
     // agents.
+    //
+    // 日本語
+    // HTTP エージェントを共有している可能性のあるトランスポートを破棄する前に、IdP（認証プロバイダー）への
+    // ポーリングを取り消す。
     const deviceFlowRegistry = getDeviceFlowRegistry(app);
     if (deviceFlowRegistry) {
       try {
@@ -5486,6 +6656,15 @@ async function runQwenServeImpl(
     // promptly even over a non-answering paired peer; awaiting it here would
     // let a future wedged dispose hang the whole drain, while process exit
     // remains the final backstop for any socket that outlives it.
+    //
+    // 日本語
+    // ACP ハンドルを破棄する前に Local Control の後始末をキューに入れる。直列化された無効化処理は次の
+    // マイクロタスクで実行され、それ以降の IO より先に完了する。下の ACP 破棄は、デーモンのマウントを
+    // 取り外している間にアップグレード（WebSocket）リスナーも取り除く。
+    // 約束: ペアリングの後始末は、ドレイン処理から見て撃ちっぱなし（fire-and-forget）。両サービスの close() は
+    // 追跡中の生き残り（closeAllConnections() が届かないアップグレード済みソケットを含む）を破棄するので、
+    // 応答しないペア相手がいても破棄はすぐに完了する。ここで await すると、将来破棄が詰まったときにドレイン全体が
+    // 止まりうる。破棄後も生き残るソケットに対しては、プロセスの終了が最後の安全策になる。
     const remoteAccessService = app.locals?.['remoteAccessService'] as
       | RemoteAccessService
       | undefined;
@@ -5551,6 +6730,13 @@ async function runQwenServeImpl(
     return [...new Set(bridges)];
   };
 
+  // 【補足】重いランタイムを構築する中核関数（数千行）。主な処理:
+  // (1) server.js・acp-bridge・core・settings 等のモジュールを並列に動的 import、
+  // (2) トラストポリシー・テレメトリ・メトリクスリングの初期化、
+  // (3) ワークスペースごとに ACP セッションブリッジ（エージェント子プロセスとの通信路）を作り
+  //     ワークスペースレジストリに登録（プライマリ + セカンダリ + 動的追加分）、
+  // (4) settings 永続化関数やチャネル管理などのサービスを束ねて createServeApp() で Express アプリを作る。
+  // 戻り値の app がデリゲーティングアプリの振り分け先（runtimeApp）になる。
   const buildRuntime = async (): Promise<{
     app: Application;
     bridge: AcpSessionBridge | undefined;
@@ -5595,6 +6781,7 @@ async function runQwenServeImpl(
         () => publishedWorkflowTrustPolicy,
       );
       // Preserve the read's publication when reconciliation retries a build.
+      // ビルドの再試行（リコンシリエーション）時にも、読み取りのパブリケーション番号を保つ。
       workflowTrustAdmissions.set(admission.snapshot, admission);
       return admission;
     };
@@ -5617,6 +6804,10 @@ async function runQwenServeImpl(
     try {
       // Root acceptance is fail-closed and happens only after every startup
       // workspace (including restored registrations) has been resolved.
+      //
+      // 日本語
+      // ルートの受け入れは安全側（fail-closed）で、すべての起動時ワークスペース（復元された登録を含む）が
+      // 解決された後にのみ行う。
       managedScratchRoot = prepareManagedScratchRoot(
         path.join(core.Storage.getGlobalQwenDir(), 'scratch-workspaces'),
         workspaceInputs.map((workspace) => workspace.cwd),
@@ -5818,6 +7009,11 @@ async function runQwenServeImpl(
     // Must settle before initializeDaemonMetrics(): metrics.getMeter() caches
     // a noop meter permanently if called before the SDK registers the global
     // MeterProvider. This runs in the deferred runtime load, off the fast path.
+    //
+    // 日本語
+    // initializeDaemonMetrics() より前に完了していなければならない: SDK がグローバルな MeterProvider を
+    // 登録する前に metrics.getMeter() を呼ぶと、何もしない（noop）メーターを恒久的にキャッシュしてしまう。
+    // これは fast path から外れた、遅延ランタイム読み込みの中で実行される。
     await core.initializeTelemetry(
       createDaemonTelemetryRuntimeConfig(
         daemonTelemetrySettings,
@@ -5848,6 +7044,14 @@ async function runQwenServeImpl(
     // (IPC bytes), and the sampler's gauge reads (CPU / memory / connections /
     // pending prompts / event-loop lag). Declared before `recordPipeMessage` so
     // that recorder can fold pipe bytes straight in.
+    //
+    // 日本語
+    // デーモン状態のメトリクスリング（時系列チャート用）。上限付きなので、約 15 分間の区間ごとの履歴が
+    // ダイアログを閉じたりページを再読み込みしたりしても残る — ブラウザーで蓄積するのではなくデーモンで行う理由。
+    // 供給元: テレメトリミドルウェア（リクエストレート/レイテンシ）、ブリッジのテレメトリフック（キュー待ち/所要時間、
+    // トークン消費、LLM 往復時間）、パイプレコーダー（IPC バイト数）、サンプラーのゲージ読み取り（CPU / メモリ /
+    // 接続数 / 保留中プロンプト / イベントループ遅延）。`recordPipeMessage` がパイプのバイト数を直接取り込めるよう、
+    // それより前に宣言している。
     const metricsRing = new DaemonMetricsRing({
       capacity: DAEMON_METRICS_CAPACITY,
     });
@@ -5882,6 +7086,12 @@ async function runQwenServeImpl(
     // `channel exited` breadcrumb.
     // `callHook` in ndJsonStream already isolates hook throws from the
     // transport, so this needs no guard of its own.
+    //
+    // 日本語
+    // 飽和（saturation）時は、すぐにチャネルを切断する代わりに、上限付きの猶予期間だけエージェントのパイプに
+    // バックプレッシャーをかけるようになった（#10162）。現場での診断が `channel exited` の目印から始まらないよう、
+    // 飽和エピソードの開始時に警告する。ndJsonStream の `callHook` は既にフックの例外をトランスポートから
+    // 隔離しているので、ここに独自のガードは要らない。
     const warnAcpQueueSaturated = (info: NdJsonQueueSaturationInfo): void => {
       daemonLog.warn('ACP NDJSON decoded queue saturated', {
         requiredBytes: info.requiredBytes,
@@ -5951,6 +7161,13 @@ async function runQwenServeImpl(
         // for the LLM-latency percentiles. `apiErrors` / `apiRetries` ride the
         // same frame (per-round increments, 0 when none) and window into the
         // model-API-health chart.
+        //
+        // 日本語
+        // ラウンドごとのモデルのトークン使用量と LLM 往復時間を、ブリッジの単一の session/update 集約点で
+        // `agent_message_chunk._meta`（`usage` + `durationMs`）から読み取る。累計ではなく増分なので、リングは
+        // ウィンドウごとにトークンを合計し（トークン消費チャート）、往復時間をまとめて LLM レイテンシの
+        // パーセンタイルに使う。`apiErrors` / `apiRetries` も同じフレームに乗り（ラウンドごとの増分、無ければ 0）、
+        // モデル API の健全性チャートにウィンドウ集計される。
         tokenUsage(
           inputTokens,
           outputTokens,
@@ -5971,6 +7188,10 @@ async function runQwenServeImpl(
     // Allocate the audit ring + publisher in the daemon host (here)
     // rather than inside the bridge factory, because the ring is the
     // seam for exposing `GET /workspace/permission/audit` in the future.
+    //
+    // 日本語
+    // 監査リングとパブリッシャーはブリッジのファクトリー内ではなく、デーモンホスト（ここ）で確保する。
+    // このリングが将来 `GET /workspace/permission/audit` を公開するための接点だから。
     const permissionAuditRing = new PermissionAuditRing();
     const permissionAuditPublisher = createPermissionAuditPublisher({
       ring: permissionAuditRing,
@@ -6019,6 +7240,13 @@ async function runQwenServeImpl(
     // and never goes through the factory this policy rides on, so a policy
     // here would size nothing while `limits.memory.enforced` claimed
     // otherwise — a status field asserting enforcement that is not happening.
+    //
+    // 日本語
+    // デーモン全体で 1 つのポリシーを、それが読む 1 つのレジストリの隣に置く。両方とも共有でなければならない:
+    // ファクトリーごとのレジストリだと、起動のたびに同時実行数を 1 と報告し、各子プロセスにプール全体を渡してしまう。
+    // 注入されたブリッジ用には作らない: `deps.bridge` は独自のチャネルを持ち、このポリシーが乗るファクトリーを
+    // 決して通らないので、ここでポリシーを作っても何も制限しないのに `limits.memory.enforced` は強制していると
+    // 主張することになる — 実際には行われていない強制を表明する状態フィールドになってしまう。
     const childHeapPolicy: ChildHeapPolicy | undefined =
       opts.daemonMemoryBudget && !deps.bridge
         ? (admissionPolicy ??
@@ -6031,6 +7259,10 @@ async function runQwenServeImpl(
     const fsFactory = runtime.resolveBridgeFsFactory({
       // Secondary roots share a write-capable factory only after their own
       // folder trust check passes; untrusted secondary roots stay outside.
+      //
+      // 日本語
+      // セカンダリのルートは、自身のフォルダートラストチェックに合格した後でのみ書き込み可能なファクトリーを共有する。
+      // 信頼されていないセカンダリのルートは外に置かれる。
       boundWorkspaces,
       injected: deps.fsFactory,
       trusted: trustedWorkspace,
@@ -6042,6 +7274,10 @@ async function runQwenServeImpl(
     const routeFsFactory = runtime.resolveBridgeFsFactory({
       // REST routes still return primary-relative paths, so keep their
       // filesystem boundary primary-only until responses carry root IDs.
+      //
+      // 日本語
+      // REST ルートは依然としてプライマリ基準の相対パスを返すので、応答がルート ID を持つようになるまで、
+      // そのファイルシステム境界はプライマリのみに保つ。
       boundWorkspaces: [boundWorkspace],
       trusted: trustedWorkspace,
       emit: deps.fsAuditEmit,
@@ -6095,12 +7331,22 @@ async function runQwenServeImpl(
     // ext-method via `clientMcpSender`) and the WS provider in `createServeApp`
     // (which registers a per-connection `ClientMcpRegistrar`'s sender on
     // `mcp_register`). Inert unless `opts.clientMcpOverWs` is on.
+    //
+    // 日本語
+    // 逆方向ツールチャネル（issue #5626, Phase 2）。ブリッジ（ACP 子プロセスの `client_mcp/message` 拡張メソッドに
+    // `clientMcpSender` 経由で応答する）と、`createServeApp` 内の WS プロバイダー（`mcp_register` 時に接続ごとの
+    // `ClientMcpRegistrar` の送信者を登録する）が共有する「1 つの」送信者レジストリ。`opts.clientMcpOverWs` が
+    // 有効でなければ何もしない。
     const clientMcpSenderRegistry = new ClientMcpSenderRegistry();
     const runtimeBridges: AcpSessionBridge[] = [];
     // Epoch sources are deliberately never evicted: a removed workspace
     // that is re-registered under the same cwd must continue from its
     // last epoch, otherwise clients holding the old epoch would observe
     // a regression.
+    //
+    // 日本語
+    // エポック（世代番号）の供給元は意図的に決して削除しない: 削除されたワークスペースが同じ cwd で再登録された場合、
+    // 最後のエポックから続けなければならない。そうしないと古いエポックを持つクライアントが逆行を観測してしまう。
     const runtimeEpochSources = new Map<
       string,
       { current(): number; allocate(): number }
@@ -6131,9 +7377,17 @@ async function runQwenServeImpl(
     // Retire any prior monitor before building a new one so a runtime
     // rebuild (buildRuntime re-entry) can't leak the old interval +
     // histogram — symmetric with the metrics sampler below.
+    //
+    // 日本語
+    // 新しいモニターを作る前に以前のものを退役させ、ランタイムの再構築（buildRuntime の再入）で古いインターバルと
+    // ヒストグラムがリークしないようにする — 下のメトリクスサンプラーと対称。
     loadAdmissionMonitor?.dispose();
     // An injected bridge never receives freshSessionAdmission, so a monitor
     // there would report enabled:true for a gate that never runs.
+    //
+    // 日本語
+    // 注入されたブリッジは freshSessionAdmission を受け取らないので、そこでモニターを作ると、決して実行されない
+    // ゲートについて enabled:true と報告してしまう。
     loadAdmissionMonitor =
       opts.loadAdmission !== false && deps.bridge === undefined
         ? runtime.createLoadAdmissionMonitor()
@@ -6236,6 +7490,7 @@ async function runQwenServeImpl(
         if (status?.initialized) skills = status.skills;
       } catch {
         // Preserve the legacy name heuristic when the catalog is unavailable.
+        // カタログが利用できない場合は、従来の名前ベースの推定を維持する。
       }
       const skillsByName = new Map(
         skills?.map((skill) => [skill.name.trim().toLowerCase(), skill]),
@@ -6295,6 +7550,10 @@ async function runQwenServeImpl(
         // Resolving a catalog identity can block on ACP. Do it before taking
         // the settings write lock so an enable does not serialize every other
         // settings write for this workspace behind a cold read.
+        //
+        // 日本語
+        // カタログ上の識別子の解決は ACP 上でブロックしうる。有効化がこのワークスペースの他のすべての settings 書き込みを
+        // コールドな読み取りの後ろに直列化してしまわないよう、settings の書き込みロックを取る前に行う。
         const [skillIdentity] = enabled
           ? await resolveSkillToggleIdentities(workspace, [skillName])
           : [{ name: skillName }];
@@ -6319,6 +7578,10 @@ async function runQwenServeImpl(
           // A grant a standing entry still forbids is not a write: the picker
           // locks such rows, and a route that persists anyway reports an
           // enable the merged config still denies.
+          //
+          // 日本語
+          // 常設のエントリがまだ禁止している許可は書き込みではない: ピッカーはそのような行をロックしており、
+          // それでも永続化するルートは、マージ後の設定がなお拒否する有効化を報告することになる。
           if (enabled) {
             const block = skillToggleBlockForName(fresh, skillIdentity);
             if (block) {
@@ -6379,6 +7642,9 @@ async function runQwenServeImpl(
       withSkillToggleOrder(workspace, async () => {
         // Resolve catalog identities before the lock for the same reason as
         // the single toggle above.
+        //
+        // 日本語
+        // 上の単一の切り替えと同じ理由で、ロックの前にカタログ上の識別子を解決する。
         const skillIdentities = enabled
           ? await resolveSkillToggleIdentities(workspace, skillNames)
           : skillNames.map((name) => ({ name }));
@@ -6608,6 +7874,12 @@ async function runQwenServeImpl(
     // from a child's agent turn and (for 'first-turn') return its result.
     // Dynamic-imported (not at module scope) so the serve fast-path bundle
     // closure check doesn't trace create-sub-session's transitive deps.
+    //
+    // 日本語
+    // `create_sub_session` ツール: 子プロセスのエージェントのターンからの要求に応じて新しいトップレベルの
+    // サブセッションを起動し、（'first-turn' の場合は）その結果を返す。
+    // （モジュールスコープではなく）動的 import にしているのは、serve の fast-path バンドルの依存閉包チェックが
+    // create-sub-session の推移的依存を辿らないようにするため。
     const [
       { createSubSessionLauncher, createSubSessionWorkspaceIndex },
       scheduledTaskRoutes,
@@ -6616,6 +7888,7 @@ async function runQwenServeImpl(
       import('./routes/scheduled-tasks.js'),
     ]);
     // Lets a session's sub-session run in another registered workspace.
+    // セッションのサブセッションを、別の登録済みワークスペースで実行できるようにする。
     const subSessionWorkspaces = createSubSessionWorkspaceIndex(
       () => workspaceRegistryForPersistence.current,
     );
@@ -6677,6 +7950,10 @@ async function runQwenServeImpl(
     // Late-binds the bridge (constructed just below) via `() => bridgeRef`. Only
     // wired on the daemon-created bridge — an injected `deps.bridge` (embed/test)
     // brings its own options.
+    //
+    // 日本語
+    // ブリッジ（すぐ下で構築される）を `() => bridgeRef` で遅延束縛する。デーモンが作成したブリッジにのみ配線する —
+    // 注入された `deps.bridge`（組み込み/テスト用）は自前のオプションを持ち込む。
     const subSessionLauncher = createSubSessionLauncher({
       getBridge: () => bridgeRef,
       getArchiveCoordinator: getSubSessionArchiveCoordinator,
@@ -6724,6 +8001,10 @@ async function runQwenServeImpl(
         sessionAttachmentsFallbackRoot: attachmentsRoots.fallback,
         // Reverse tool channel: let `BridgeClient.extMethod` reach the WS
         // connection that hosts a named client MCP server (#5626).
+        //
+        // 日本語
+        // 逆方向ツールチャネル: `BridgeClient.extMethod` が、指定された名前のクライアント MCP サーバーを
+        // ホストしている WS 接続に到達できるようにする（#5626）。
         clientMcpSender: clientMcpSenderRegistry.lookup,
         onCreateSubSession: subSessionLauncher.launch,
         onResolveSubSessionWorkspace: subSessionLauncher.resolveDestination,
@@ -6802,6 +8083,10 @@ async function runQwenServeImpl(
         acquireMcpAuthentication,
         // Prompt terminal ledger: persisted beside the transcript so a
         // restarted daemon can reconcile dangling prompts on cold load.
+        //
+        // 日本語
+        // プロンプト終端台帳（ledger）: トランスクリプトの隣に永続化し、再起動したデーモンがコールドロード時に
+        // 宙に浮いたプロンプトを整合（reconcile）できるようにする。
         promptLedger: runtime.createPromptLedgerSink(
           boundWorkspace,
           primarySessionRuntimeBaseDir,
@@ -7235,6 +8520,10 @@ async function runQwenServeImpl(
     // Collects stop() callbacks from every per-workspace sub-session launcher
     // (primary + secondaries). Called during shutdown so no new sub-sessions
     // are admitted while bridges are being torn down.
+    //
+    // 日本語
+    // ワークスペースごとのサブセッションランチャー（プライマリ + セカンダリ）すべての stop() コールバックを集める。
+    // シャットダウン中に呼ばれ、ブリッジの破棄中に新しいサブセッションが受け入れられないようにする。
     const subSessionStoppers: Array<() => void> = [];
     const runtimeCleanupPromises = new WeakMap<
       WorkspaceRuntime,
@@ -7346,6 +8635,13 @@ async function runQwenServeImpl(
       // Wire sub-session support for the secondary workspace too — without
       // this, create_sub_session calls from sessions bound to a secondary
       // workspace hit methodNotFound.
+      //
+      // 日本語
+      // セカンダリワークスペースにもサブセッションのサポートを配線する — これが無いと、セカンダリワークスペースに
+      // 束縛されたセッションからの create_sub_session 呼び出しは methodNotFound になる。
+      // 【補足】直下の eslint-disable は「let を const にせよ」という規則の抑制。ランチャーのクロージャが代入前に
+      // この変数を捕捉するため let が必要（Java のラムダは実質的 final な変数しか捕捉できないが、
+      // JS のクロージャは後から代入される let 変数も参照でき、呼び出し時点の値を読む）。
       // eslint-disable-next-line prefer-const -- assigned once after bridge creation; `let` required because the launcher closure captures it before the assignment.
       let secondaryBridgeRef:
         | ReturnType<typeof runtime.createAcpSessionBridge>
@@ -7742,6 +9038,15 @@ async function runQwenServeImpl(
     // Retire any prior sampler before building a new one so a runtime rebuild
     // (buildRuntime re-entry) can't leak the old interval + histogram —
     // symmetric with the `daemonEventLoopMonitor?.dispose()` above.
+    //
+    // 日本語
+    // `bridge` が存在するようになったので、メトリクスリングのサンプラーを開始する: DAEMON_METRICS_SAMPLE_MS ごとに
+    // バケットを確定し、メモリ / アクティブなセッション・プロンプト数と、ウィンドウ単位のイベントループ遅延 p99 を読む
+    // （独自のヒストグラムを持ち、確定ごとにリセットするので、チャートの遅延は共有モニターが報告する起動時からの
+    // 平均ではなく区間ごとの値になる）。`unref()` によりサンプリングがプロセスを生かし続けることはなく、
+    // `disposeDaemonEventLoopMonitor` で破棄される。
+    // 新しいサンプラーを作る前に以前のものを退役させ、ランタイムの再構築（buildRuntime の再入）で古いインターバルと
+    // ヒストグラムがリークしないようにする — 上の `daemonEventLoopMonitor?.dispose()` と対称。
     daemonMetricsSampler?.dispose();
     const metricsLoopDelay = monitorEventLoopDelay({ resolution: 20 });
     metricsLoopDelay.enable();
@@ -7749,24 +9054,41 @@ async function runQwenServeImpl(
     // wall-ms, normalized by core count (same formula as memoryPressureMonitor);
     // clamped to [0,100] to absorb non-monotonic cpuUsage on some VMs and
     // CPU-bursting. Rate-limit rejects are diffed against the prior total.
+    //
+    // 日本語
+    // 累積カウンター用の差分状態。CPU% = CPU マイクロ秒の差分 ÷ 実時間ミリ秒の差分を、コア数で正規化したもの
+    // （memoryPressureMonitor と同じ式）。一部の VM での cpuUsage の非単調性や CPU バーストを吸収するため
+    // [0,100] に丸める。レート制限による拒否数は前回の合計との差分をとる。
     const cpuCoreCount = os.availableParallelism?.() ?? os.cpus().length ?? 1;
     let prevCpu = safeCpuUsage();
     let prevCpuAt = Date.now();
     // undefined until the first tick sets the baseline, so the first sealed
     // window reports 0 rejects instead of the entire since-start backlog as a
     // y-axis-flattening spike.
+    //
+    // 日本語
+    // 最初のティックが基準値を設定するまでは undefined。最初に確定するウィンドウが、起動時からの蓄積全体を
+    // y 軸を平坦にしてしまうスパイクとして報告するのではなく、拒否数 0 を報告するように。
     let prevRateRejected: number | undefined;
     const metricsSamplerTimer = setInterval(() => {
       const nowMs = Date.now();
       // Read the window lag BEFORE the try: a tick that throws is exactly when
       // the daemon is overloaded and lag is most diagnostic, so the catch path
       // must chart the real accumulated lag, not a misleading 0.
+      //
+      // 日本語
+      // ウィンドウの遅延は try の「前」に読む: 例外を投げるティックはまさにデーモンが過負荷のときで、遅延が
+      // 最も診断に役立つので、catch の経路でも誤解を招く 0 ではなく、実際に蓄積した遅延をチャートに出す必要がある。
       const eventLoopLagP99Ms = metricsLoopDelay.percentile(99) / 1_000_000;
       try {
         const mem = process.memoryUsage();
         // CPU%: computeCpuPercent returns 0 (and we leave the baseline
         // untouched) when cpuUsage() throws, so a transient failure can't turn
         // the next successful read's since-start total into one giant spike.
+        //
+        // 日本語
+        // CPU%: cpuUsage() が例外を投げると computeCpuPercent は 0 を返し（基準値はそのまま）、一時的な失敗が
+        // 次に成功した読み取りの起動時からの累計を 1 つの巨大なスパイクに変えることはない。
         const cpu = safeCpuUsage();
         const cpuPercent = computeCpuPercent(
           prevCpu,
@@ -7782,6 +9104,11 @@ async function runQwenServeImpl(
         // just below); read lazily — the first tick is ≥5s out, so the forward
         // reference is assigned by call time. Guard with `?.` (ACP HTTP and the
         // limiter are both toggleable).
+        //
+        // 日本語
+        // 接続数とレートリミッターは `app`（すぐ下の createServeApp の const）にある。遅延して読む — 最初のティックは
+        // 5 秒以上先なので、前方参照は呼び出し時までに代入されている。`?.` でガードする（ACP HTTP もリミッターも
+        // 有効/無効を切り替えられる）。
         const acp = (
           app.locals?.['acpHandle'] as AcpHttpHandle | undefined
         )?.getSnapshot();
@@ -7798,6 +9125,11 @@ async function runQwenServeImpl(
         // and kick an async refresh for the next tick, keeping the sampler
         // sync. Optional-chained: an injected bridge (RunQwenServeDeps.bridge)
         // built against the older contract may not implement these hooks.
+        //
+        // 日本語
+        // ACP 子プロセスのリソース: このティックのキャッシュ済みスナップショットを同期的に読み、次のティック用に
+        // 非同期の更新を起動して、サンプラーを同期のまま保つ。オプショナルチェーンにしているのは、古い契約に
+        // 基づいて作られた注入ブリッジ（RunQwenServeDeps.bridge）がこれらのフックを実装していない可能性があるため。
         const primaryEntry = workspaceRegistry.primaryEntry;
         const primaryRuntimeBridge =
           primaryEntry.state === 'active'
@@ -7808,17 +9140,32 @@ async function runQwenServeImpl(
         // a paired Bridge is the sum of its engines' children. The aggregate
         // across every workspace is reported separately, under
         // `runtime.memory.children` in daemon status.
+        //
+        // 日本語
+        // リングの `childRssBytes` ゲージは「プライマリ」ワークスペースの値のままにする — その公表された意味は
+        // 「ACP 子プロセスの RSS」であり、ペアになったブリッジではそのエンジンの子プロセスの合計になる。
+        // 全ワークスペースにわたる合計は、デーモン状態の `runtime.memory.children` に別途報告される。
         const child = primaryRuntimeBridge?.getChildResourceSnapshot?.();
         // Only poll the child's resources when someone is watching: the
         // staleness guard already drops the reading to 0 when idle, so gating
         // avoids a 5s RPC round-trip (pipe + child CPU) for a chart nobody has
         // open.
+        //
+        // 日本語
+        // 誰かが見ているときだけ子プロセスのリソースをポーリングする: アイドル時は鮮度ガードが既に値を 0 にするので、
+        // ゲートすることで、誰も開いていないチャートのための 5 秒ごとの RPC 往復（パイプ + 子プロセスの CPU）を避ける。
         if (runtime.getActiveSseCount() > 0 || (acp?.wsStreams ?? 0) > 0) {
           // Refresh EVERY managed workspace, not just the primary: the caches
           // this warms are what `runtime.memory.children` sums, and a child
           // nobody refreshed reads as unmeasured there. No `isChannelLive`
           // filter is needed — `refreshChildResource` already no-ops without a
           // live channel and is single-flight per child.
+          //
+          // 日本語
+          // プライマリだけでなく、管理下の「すべての」ワークスペースを更新する: ここで温めるキャッシュは
+          // `runtime.memory.children` が合計するもので、誰も更新しなかった子プロセスはそこで未計測として読まれる。
+          // `isChannelLive` のフィルターは不要 — `refreshChildResource` は生きたチャネルが無ければ既に何もせず、
+          // 子プロセスごとに同時に 1 つしか実行されない（single-flight）。
           for (const managed of workspaceRegistry.listManaged()) {
             // The shipped bridge's `refreshChildResource` never rejects: it
             // catches the RPC failure itself, keeps the last good cache, and
@@ -7833,6 +9180,16 @@ async function runQwenServeImpl(
             // Carrying the workspace matters for exactly that case: an
             // unattributable warning repeated across a 25-workspace fan-out is
             // the shape that is impossible to act on.
+            //
+            // 日本語
+            // 同梱のブリッジの `refreshChildResource` は決して reject しない: RPC の失敗を自分で捕捉し、最後の正常な
+            // キャッシュを保持し、理由を serve のデバッグログに書き出す — だからこのハンドラーは一度も発火したことがなく、
+            // 一斉実行（fan-out）がティックごとに 25 件の警告に化けることもない。それでも削除せず最後の安全策として
+            // 残しているのは、このメソッドが省略可能なインターフェースメンバーかつ `async` なので、他の実装が自身の
+            // try ブロックより前で例外を投げると、ここで未処理の reject として表面化しデーモンを落としうるため。
+            //
+            // まさにそのケースでワークスペースを付けておくことが重要: 25 ワークスペースへの一斉実行で、どこのものか
+            // 分からない警告が繰り返されても、対処しようがない。
             void managed.bridge.refreshChildResource?.().catch((err) => {
               daemonLog.warn('ACP child resource refresh failed', {
                 workspaceId: managed.workspaceId,
@@ -7873,6 +9230,11 @@ async function runQwenServeImpl(
         // container, or a bridge getter mid-teardown). Never let it surface as
         // an uncaughtException that takes down the daemon; seal a zeroed bucket
         // so the timeline stays contiguous rather than silently gapping.
+        //
+        // 日本語
+        // ゲージのゲッターが例外を投げた（例: 制限付きコンテナでの process.memoryUsage()、あるいは破棄途中のブリッジの
+        // ゲッター）。デーモンを落とす uncaughtException として表面化させてはならない。タイムラインが黙って欠けるのではなく
+        // 連続するよう、値を 0 にしたバケットを確定する。
         daemonLog.warn(
           `metrics sampler tick failed: ${
             err instanceof Error ? err.message : String(err)
@@ -7897,12 +9259,20 @@ async function runQwenServeImpl(
         } catch {
           // The ring is pure data; a throw here is unexpected, but never let
           // the fallback path crash the timer either.
+          //
+          // 日本語
+          // リングは純粋なデータ構造なのでここでの例外は想定外だが、フォールバック経路でもタイマーを落とさせない。
         }
       } finally {
         // Reset the window histogram AFTER sampling (or after a failed tick) so
         // a thrown tick can't permanently discard event-loop lag — which would
         // otherwise leave the chart reading a healthy 0ms while the daemon was
         // actually stalling.
+        //
+        // 日本語
+        // ウィンドウのヒストグラムはサンプリングの「後」（または失敗したティックの後）にリセットする。例外を投げた
+        // ティックでイベントループ遅延が恒久的に捨てられないように — さもないと、デーモンが実際には詰まっていたのに
+        // チャートは健全な 0ms を示し続けてしまう。
         metricsLoopDelay.reset();
       }
     }, DAEMON_METRICS_SAMPLE_MS);
@@ -7919,6 +9289,12 @@ async function runQwenServeImpl(
     // Dynamic import on purpose: session-pr-refresh statically pulls the
     // SessionService chain (glob et al.), which the serve fast-path bundle
     // closure check forbids in this pre-listen root's static closure.
+    //
+    // 日本語
+    // 上のメトリクスサンプラーと同じライフサイクル: 新しいタイマーを開始する前に以前のものを退役させる
+    // （buildRuntime の再入）。unref は内部で行う。
+    // 動的 import は意図的: session-pr-refresh は SessionService の依存チェーン（glob など）を静的に引き込み、
+    // serve の fast-path バンドルの依存閉包チェックは、この listen 前のルートの静的閉包にそれを含めることを禁じている。
     sessionPrRefreshTimer?.dispose();
     const refreshGeneration = ++sessionPrRefreshGeneration;
     if (opts.profile !== 'hosted-harness') {
@@ -7930,6 +9306,11 @@ async function runQwenServeImpl(
           // Building them only once would freeze the allowed set before the
           // channels commit at listen — this load usually wins that race — and
           // would never pick up a channel added later.
+          //
+          // 日本語
+          // モジュールとチャネル設定ローダーは非同期で一度だけ読み込む。依存（deps）はホストするチャネルが変わるたびに
+          // 作り直す。一度しか作らないと、listen 時にチャネルが確定する前に許可集合が固定されてしまい（この読み込みは
+          // たいていその競争に勝つ）、後から追加されたチャネルを決して拾わなくなる。
           let prWatchDeps:
             | import('./server/pr-watch-deps.js').PrWatchDeps
             | undefined;
@@ -7970,11 +9351,21 @@ async function runQwenServeImpl(
             // PR Watch Events, its Bound Session Actions or its bound-delivery
             // switch while the daemon runs must rebuild the subscription, or
             // the read would be frozen at startup.
+            //
+            // 日本語
+            // ホストだけでなく別名（alias）の入力全体: デーモン稼働中にチャネルの PR Watch Events、Bound Session
+            // Actions、あるいは束縛配信のスイッチを編集したらサブスクリプションを作り直さなければならない。
+            // さもないと読み取りが起動時の状態で固定されてしまう。
             const signature = prWatchChannelsSignature(channels);
             // One build shared by both getters: two builds would hand the
             // observation and the drain different lock registries. A cached
             // build with no events is a result too, so an unchanged channel
             // list is not parsed again every tick.
+            //
+            // 日本語
+            // 両方のゲッターで 1 つのビルドを共有する: 2 回ビルドすると、観測とドレインに別々のロックレジストリを
+            // 渡してしまう。イベントの無いキャッシュ済みビルドも 1 つの結果なので、変化の無いチャネル一覧を
+            // ティックのたびに再パースすることはない。
             if (prWatchBuildResolved && signature === prWatchHostsSignature) {
               return prWatchDeps;
             }
@@ -7984,6 +9375,11 @@ async function runQwenServeImpl(
             // no event; deps presence is the single gate both the tick and
             // the on-demand drain read, so an operator who configures nothing
             // gets no view, no watch file and no ownership claim.
+            //
+            // 日本語
+            // createPrWatchDeps はサブスクリプションにイベントが無いと undefined を返す。deps の有無が、ティックと
+            // オンデマンドのドレインの両方が読む唯一のゲートなので、何も設定しない運用者には、ビューも watch
+            // ファイルも所有権の主張も生じない。
             const subscription = resolvePrWatchSubscription(
               sessionPrWatchConfig,
               channels,
@@ -7996,6 +9392,10 @@ async function runQwenServeImpl(
               // Keep the registry across rebuilds: a channel committing
               // between the observation's and the drain's read must not hand
               // them different locks for the same files.
+              //
+              // 日本語
+              // 再ビルドをまたいでレジストリを保持する: 観測の読み取りとドレインの読み取りの間にチャネルが確定しても、
+              // 同じファイルに対して別々のロックを渡してはならない。
               ...(prWatchDeps ? { locks: prWatchDeps.watch.locks } : {}),
             });
             return prWatchDeps;
@@ -8070,6 +9470,10 @@ async function runQwenServeImpl(
                 log: (message) => daemonLog.warn(message),
                 // The same operator cap the routes pass to their admissions, so
                 // a relayed prompt cannot outlive a route-admitted one.
+                //
+                // 日本語
+                // ルートが自身の受け入れ（admission）に渡すのと同じ運用者設定の上限。中継されたプロンプトが
+                // ルート経由で受け入れられたプロンプトより長生きしないように。
                 ...(opts.promptDeadlineMs !== undefined
                   ? { promptDeadlineMs: opts.promptDeadlineMs }
                   : {}),
@@ -8077,6 +9481,10 @@ async function runQwenServeImpl(
               // Only the groups the channel grouping already attributed to a
               // trusted workspace, so an untrusted workspace's settings never
               // widen the allowed set or contribute to the alias.
+              //
+              // 日本語
+              // チャネルのグループ化が既に信頼済みワークスペースに帰属させたグループだけ。信頼されていない
+              // ワークスペースの settings が許可集合を広げたり、別名に寄与したりすることは決してない。
               readHostedGithubChannels = () => {
                 const channels: Array<
                   import('./server/pr-watch-config.js').HostedGithubChannel
@@ -8097,6 +9505,12 @@ async function runQwenServeImpl(
                     // widen the watch's allowed hosts. Load settings the way
                     // the channel grouping does: no env injection, and no
                     // workspace settings for an untrusted workspace.
+                    //
+                    // 日本語
+                    // loadChannelsConfig の第 2 引数の既定値は loadSettings(cwd) で、これはそのワークスペースの .env を
+                    // process.env に読み込む — デーモン全体に影響する。そこに GH_CONFIG_DIR があると、このデーモンが行う
+                    // すべての gh の読み取りがリダイレクトされ、watch の許可ホストが広がってしまう。チャネルのグループ化と
+                    // 同じ方法で settings を読む: 環境変数の注入はせず、信頼されていないワークスペースの settings は読まない。
                     const settings = settingsRuntime.settings.loadSettings(
                       group.workspaceCwd,
                       {
@@ -8108,6 +9522,11 @@ async function runQwenServeImpl(
                         // settings.json takes the corruption-recovery path and
                         // is moved aside. Every other read-only load in the
                         // daemon passes it too.
+                        //
+                        // 日本語
+                        // これはバックグラウンドのタイマーで実行されるので、ユーザーのファイルを決して書き換えてはならない:
+                        // これが無いと、不正な settings.json は破損回復の経路に入り、脇へ移動されてしまう。
+                        // デーモン内の他の読み取り専用の読み込みもすべてこれを渡している。
                         preserveInvalidWorkspaceSettings: true,
                       },
                     );
@@ -8123,6 +9542,11 @@ async function runQwenServeImpl(
                   // names are the same keys; without this every github entry
                   // in the workspace would widen the allowed set, including
                   // channels this daemon was never asked to host.
+                  //
+                  // 日本語
+                  // このグループが実際にホストするチャネルだけ。グループ化はマージ済み設定をチャネル名をキーにしているので、
+                  // 選択されている名前が同じキーになる。これが無いと、ワークスペース内のすべての github エントリが、
+                  // このデーモンがホストを依頼されていないチャネルも含めて許可集合を広げてしまう。
                   const selected =
                     group.selection.mode === 'all'
                       ? undefined
@@ -8150,9 +9574,15 @@ async function runQwenServeImpl(
               // run at this point: the timer handle is assigned after this
               // block, and the hosted channels commit even later, so the check
               // is deferred to the listen path below.
+              //
+              // 日本語
+              // サブスクリプションを温め、別名をログに出すため、ここで一度解決する。「設定されているが観測できない」
+              // 警告はこの時点では実行できない: タイマーのハンドルはこのブロックの後で代入され、ホストするチャネルは
+              // さらに後で確定するので、そのチェックは下の listen の経路まで遅らせる。
               warnPrWatchWithoutTimer = () => {
                 if (sessionPrRefreshTimer) {
                   // The timer observes; there is nothing to warn about.
+                  // タイマーが観測しているので、警告すべきことは何も無い。
                   warnPrWatchWithoutTimer = undefined;
                   return;
                 }
@@ -8172,6 +9602,10 @@ async function runQwenServeImpl(
                   // No subscription yet. The alias needs the worker's
                   // committed groups, which land after listen; keep the check
                   // armed for that callback instead of consuming it here.
+                  //
+                  // 日本語
+                  // まだサブスクリプションが無い。別名にはワーカーの確定済みグループが必要で、それは listen 後に届く。
+                  // ここで消費せず、そのコールバックのためにチェックを有効なまま残す。
                   if ((channelWorkspaceGroups?.length ?? 0) > 0) {
                     warnPrWatchWithoutTimer = undefined;
                   }
@@ -8186,6 +9620,10 @@ async function runQwenServeImpl(
               // have committed before this import finished; run the one-shot
               // check for that ordering instead of waiting for a callback that
               // has already fired.
+              //
+              // 日本語
+              // この時点でタイマーのハンドルは存在し、この import が終わる前にチャネルが既に確定しているかもしれない。
+              // 既に発火したコールバックを待つのではなく、その順序のために 1 回限りのチェックをここで実行する。
               warnPrWatchWithoutTimer();
             } catch (error) {
               daemonLog.warn(
@@ -8200,6 +9638,10 @@ async function runQwenServeImpl(
             // The coordinator lives on the serve app (createServeApp below),
             // which is built after this timer starts; read it per tick like
             // the metrics sampler reads `acpHandle`.
+            //
+            // 日本語
+            // コーディネーターは serve アプリ（下の createServeApp）上にあり、それはこのタイマーの開始後に作られる。
+            // メトリクスサンプラーが `acpHandle` を読むのと同様、ティックごとに読む。
             getArchiveCoordinator: () =>
               (
                 app.locals as {
@@ -8215,6 +9657,11 @@ async function runQwenServeImpl(
           // transitions now instead of at the next tick. Read the timer at call
           // time so a re-entry that replaced it is honoured, and never await —
           // the watch's per-PR lock is not re-entrant.
+          //
+          // 日本語
+          // 設計書 §2: ユーザーが再開（resume）したら、次のティックを待たずにセッションの保留中の遷移を今すぐ届ける。
+          // 再入で置き換えられたタイマーが尊重されるよう呼び出し時にタイマーを読み、決して await しない —
+          // watch の PR ごとのロックは再入可能ではない。
           (
             app.locals as {
               prWatchDrainNow?: (cwd: string, sessionId?: string) => void;
@@ -8238,6 +9685,12 @@ async function runQwenServeImpl(
           // for one is to exit — a failed chunk load (e.g. an in-place
           // upgrade replacing dist/ under the running daemon) would take
           // down every runtime, session, and connection the daemon serves.
+          //
+          // 日本語
+          // 未処理の reject を漏らすのではなく「PR 状態の掃引なし」に縮退する: serve の fast path は、これが実行される
+          // 前にプロセスレベルの unhandledRejection ハンドラーを登録しておらず、Node の既定の挙動は終了である —
+          // チャンクの読み込み失敗（例: 稼働中のデーモンの下で dist/ を置き換えるインプレースアップグレード）が、
+          // デーモンが提供するすべてのランタイム・セッション・接続を落としてしまう。
           daemonLog.warn(
             `session-pr-refresh load failed: ${
               error instanceof Error ? error.message : String(error)
@@ -8247,6 +9700,8 @@ async function runQwenServeImpl(
     }
 
     // Factory for dynamically creating workspace runtimes (POST /workspaces).
+    // ワークスペースランタイムを動的に作成するためのファクトリー（POST /workspaces）。
+    // 【補足】interface を関数内で宣言している（TypeScript では型宣言をブロックスコープに置ける）。
     interface WorkspaceRuntimeBuildOptions {
       readonly provenance?: WorkspaceRuntimeProvenance;
       readonly trusted?: boolean;
@@ -8261,6 +9716,9 @@ async function runQwenServeImpl(
       readonly trustMaterialization?: string;
       readonly validationAttempt?: number;
     }
+    // 【補足】POST /workspaces（動的なワークスペース登録）などから、新しいワークスペース用のランタイム
+    // （ACP ブリッジ・ワークスペースサービス・設定スナップショット）を構築する。provenance は
+    // そのワークスペースの由来（既存ディレクトリ / 管理スクラッチ / git クローン / ライブ会話など）を表す。
     const createDynamicWorkspaceRuntime = async (
       cwd: string,
       buildOptions?: WorkspaceRuntimeBuildOptions,
@@ -8268,6 +9726,10 @@ async function runQwenServeImpl(
       const provenance = buildOptions?.provenance ?? 'existing';
       // HTTP clients cannot choose provenance. This second boundary prevents a
       // future caller from granting managed trust to an arbitrary directory.
+      //
+      // 日本語
+      // HTTP クライアントは provenance（由来）を選べない。この 2 つ目の境界は、将来の呼び出し元が任意の
+      // ディレクトリに管理下（managed）のトラストを与えてしまうのを防ぐ。
       if (
         provenance === 'managed-scratch' &&
         (!managedScratchRoot ||
@@ -8310,6 +9772,10 @@ async function runQwenServeImpl(
         if (err instanceof InvalidExecutionSandboxConfigError) throw err;
         // Match the startup secondary-workspace path: surface why full settings
         // couldn't be read instead of silently falling back to defaults.
+        //
+        // 日本語
+        // 起動時のセカンダリワークスペースの経路に合わせる: 黙ってデフォルトにフォールバックするのではなく、
+        // 完全な settings を読めなかった理由を表に出す。
         writeStderrLine(
           `qwen serve: could not read full settings for dynamic workspace ` +
             `${cwd} (${err instanceof Error ? err.message : String(err)}); ` +
@@ -8520,6 +9986,10 @@ async function runQwenServeImpl(
           acquireMcpAuthentication,
           // Live-conversation workspaces keep transcripts outside the
           // runtime storage layout, so no ledger sink is wired there.
+          //
+          // 日本語
+          // ライブ会話のワークスペースはトランスクリプトをランタイムのストレージ配置の外に保持するので、
+          // そこには台帳（ledger）のシンクを配線しない。
           ...(provenance === 'live-conversation'
             ? {}
             : {
@@ -8532,6 +10002,10 @@ async function runQwenServeImpl(
           // Only the Conversations runtime's children carry the private
           // provenance marker; every other workspace keeps the shared
           // overrides' explicit removal.
+          //
+          // 日本語
+          // プライベートな由来マーカーを持つのは Conversations ランタイムの子プロセスだけ。他のすべての
+          // ワークスペースは、共有の上書きによる明示的な削除を保つ。
           childEnvOverrides:
             provenance === 'live-conversation'
               ? {
@@ -8543,6 +10017,10 @@ async function runQwenServeImpl(
           // The Conversations runtime hosts only daemon-owned standalone
           // conversations and the sessions they start, which stay on Legacy,
           // so it keeps a single factory.
+          //
+          // 日本語
+          // Conversations ランタイムはデーモン所有の独立した会話と、それらが開始するセッション（Legacy のまま）しか
+          // ホストしないので、単一のファクトリーのままにする。
           ...(opts.experimentalPairedEngines &&
           provenance !== 'live-conversation'
             ? {
@@ -8656,6 +10134,10 @@ async function runQwenServeImpl(
               // Mirror the startup secondary-workspace path: rebuild the runtime
               // env snapshot and update the metadata so `.env` changes actually
               // propagate to child processes spawned by this workspace's bridge.
+              //
+              // 日本語
+              // 起動時のセカンダリワークスペースの経路と同じ: ランタイムの環境スナップショットを作り直してメタデータを
+              // 更新し、`.env` の変更がこのワークスペースのブリッジが起動する子プロセスに実際に伝わるようにする。
               let runtimeEnvironmentApplied = false;
               let refreshedRuntimeEnv: ReturnType<
                 EnvironmentRuntime['buildRuntimeEnvironment']
@@ -8777,6 +10259,7 @@ async function runQwenServeImpl(
             wsBridge.killAllSync();
           } catch {
             // Preserve the workspace-service construction error.
+            // ワークスペースサービス構築時のエラーを保持する。
           }
         });
         throw err;
@@ -8784,6 +10267,10 @@ async function runQwenServeImpl(
       // Register shared-array cleanup only after the runtime is fully built, so
       // a throw during createDaemonWorkspaceService (or any later step) can't
       // leave an orphaned bridge/channel in the shutdown arrays.
+      //
+      // 日本語
+      // 共有配列への後始末の登録は、ランタイムが完全に構築された後でのみ行う。createDaemonWorkspaceService
+      // （あるいはその後のどのステップ）で例外が出ても、孤立したブリッジ/チャネルがシャットダウン用配列に残らないように。
       runtimeBridges.push(wsBridge);
       internalRuntimeBridgesForCleanup.push(wsBridge);
       subSessionStoppers.push(wsSubSessionLauncher.stop);
@@ -8828,6 +10315,7 @@ async function runQwenServeImpl(
                 wsBridge.killAllSync();
               } catch {
                 // Continue removing the stale unpublished runtime.
+                // 古い未公開のランタイムの削除を続ける。
               }
             });
           removeArrayValue(subSessionStoppers, wsSubSessionLauncher.stop);
@@ -8877,6 +10365,9 @@ async function runQwenServeImpl(
     const serveAppForRuntimeLifecycle: {
       current: Application | undefined;
     } = { current: undefined };
+    // 【補足】ワークスペースランタイムの追加/削除時に呼ばれるフック群（ワークスペースレジストリから呼ばれる）。
+    // runtimeAdded ではスケジュールタスクの keepalive 開始、Webhook 設定の更新、そのワークスペースの
+    // serve.channels の遅延復元などを行う。
     const workspaceRuntimeRemoval = {
       async runtimeAdded(runtimeAdded: WorkspaceRuntime): Promise<void> {
         const app =
@@ -8901,6 +10392,12 @@ async function runQwenServeImpl(
         // there would hold every registration and trust reconcile behind it,
         // including workspaces that configure no channels at all. The lane
         // keeps these operations in order on its own.
+        //
+        // 日本語
+        // 以下ではチャネル制御レーンを待たない。このフックはデーモン全体のランタイムトポロジーのゲートの下で実行され、
+        // レーンは、決して準備完了にならないワーカー（この登録から見れば別のワークスペースのものかもしれない）によって
+        // チャネル起動の予算時間いっぱいまで占有されうる。そこで待つと、チャネルを全く設定していないワークスペースも
+        // 含めて、すべての登録とトラストの整合処理がその後ろで止まってしまう。レーンはこれらの操作の順序を自分で保つ。
         if (channelWorkerManager) {
           const manager = channelWorkerManager;
           const activatedCwd = runtimeAdded.workspaceCwd;
@@ -8929,6 +10426,13 @@ async function runQwenServeImpl(
         // do. An explicit `--channel` selection bounds what this daemon hosts
         // at boot, so it bounds this too, and the primary workspace is boot's
         // business rather than this path's.
+        //
+        // 日本語
+        // 起動後に登録されたワークスペースは、自身の `serve.channels` を 1 回だけ起動する。ワークスペースが削除されて
+        // 再登録されたときや、トラストが再実体化されたときにもアクティベーションは再び発火し、そこで復元すると、その間に
+        // 運用者がそのチャネルの一部を停止した操作を取り消してしまう — それこそ #11452 がしないよう求めていること。
+        // 明示的な `--channel` 指定はこのデーモンが起動時にホストするものの範囲を決めるので、これの範囲も決める。
+        // そしてプライマリワークスペースはこの経路ではなく起動処理の担当である。
         const workspaceCwd = runtimeAdded.workspaceCwd;
         if (
           !runtimeAdded.trusted ||
@@ -8937,6 +10441,9 @@ async function runQwenServeImpl(
           lateRestoredWorkspaces.has(workspaceCwd) ||
           // A remote workspace's `serve.channels` is not this daemon's to
           // host, the same exclusion boot applies.
+          //
+          // 日本語
+          // リモートワークスペースの `serve.channels` は、このデーモンがホストするものではない（起動時と同じ除外）。
           readSshWorkspace(workspaceCwd)
         ) {
           return;
@@ -8945,6 +10452,10 @@ async function runQwenServeImpl(
           // Registering a workspace is not an instruction to turn hosting back
           // on after an operator stopped it; that waits for a
           // `PUT /workspace/channel`, or the next boot reading the settings.
+          //
+          // 日本語
+          // ワークスペースの登録は、運用者が停止したホストを再び有効にする指示ではない。それは
+          // `PUT /workspace/channel` か、settings を読む次回の起動を待つ。
           daemonLog.info(
             'skipping serve.channels for a workspace registered after boot: channel hosting was stopped',
             { workspaceCwd },
@@ -8956,6 +10467,10 @@ async function runQwenServeImpl(
           // stop: a workspace refused while the boot decline stands must get
           // its restore back when an explicit commit clears the gate and it
           // registers again (#17479).
+          //
+          // 日本語
+          // 運用者の停止と同様、下の「実行につき 1 回」の印を付ける前にスキップする: 起動時の辞退が有効な間に拒否された
+          // ワークスペースは、明示的な確定がゲートを解除して再登録されたときに、復元の機会を取り戻せなければならない（#17479）。
           daemonLog.info(
             'skipping serve.channels for a workspace registered after boot: channel hosting was declined at boot',
             { workspaceCwd, reason: channelDeclineReason },
@@ -8965,6 +10480,10 @@ async function runQwenServeImpl(
         if (channelWorkerManager?.state().selection?.mode === 'all') {
           // One flat selection cannot say "everything the primary workspace
           // has, plus these two"; `all` stays what it is.
+          //
+          // 日本語
+          // 1 つのフラットな選択では「プライマリワークスペースが持つものすべてに加えてこの 2 つ」とは表現できない。
+          // `all` はそのままにする。
           return;
         }
         const requested = startupChannelsForWorkspace(workspaceCwd);
@@ -8972,6 +10491,10 @@ async function runQwenServeImpl(
         // Recorded before the hosted names are filtered out: a workspace whose
         // every name was already hosted has had its restore, and coming back
         // later must not bring up a name an operator stopped in between.
+        //
+        // 日本語
+        // ホスト済みの名前を除外する前に記録する: すべての名前が既にホストされていたワークスペースも復元を
+        // 済ませたことになり、後で戻ってきても、その間に運用者が停止した名前を起動してはならない。
         lateRestoredWorkspaces.add(workspaceCwd);
         // The names join the committed selection inside the channel-control
         // lane, which is what orders this restore behind every change queued
@@ -8979,6 +10502,12 @@ async function runQwenServeImpl(
         // an earlier restore may still be starting its workers and each commit
         // replaces the whole selection. The recorded stop is checked there too,
         // so a `DELETE` queued ahead of this restore binds it.
+        //
+        // 日本語
+        // 名前はチャネル制御レーンの中で確定済みの選択に加わる。それによって、この復元はそれより前にキューに
+        // 入ったすべての変更の後ろに並ぶ: 確定済みの選択はここではなくそこで読む。以前の復元がまだワーカーを起動中かも
+        // しれず、各確定は選択全体を置き換えるからだ。記録された停止もそこで確認されるので、この復元より前に
+        // キューに入った `DELETE` がこれを拘束する。
         daemonLog.info(
           'restoring serve.channels for a workspace registered after boot',
           { workspaceCwd, channels: requested },
@@ -8987,6 +10516,10 @@ async function runQwenServeImpl(
           .catch((err: unknown) => {
             // Redacted the way the boot restore's failures are: this message
             // can carry an adapter's own error text, and adapters hold tokens.
+            //
+            // 日本語
+            // 起動時の復元の失敗と同様に秘匿化（redact）する: このメッセージはアダプター自身のエラーテキストを含みうり、
+            // アダプターはトークンを保持している。
             daemonLog.error(
               `serve.channels for a workspace registered after boot were not restored: ${sanitizeLogText(
                 redactLogCredentials(
@@ -8998,6 +10531,7 @@ async function runQwenServeImpl(
               { workspaceCwd },
             );
             // Shutting down is not a restore failure to report.
+            // シャットダウン中であることは、報告すべき復元失敗ではない。
             if (channelControlDraining) return;
             channelRestoreFailures.record(
               lateRestoreFailures(workspaceCwd, requested, err),
@@ -9136,6 +10670,7 @@ async function runQwenServeImpl(
             );
           } catch {
             // Continue to bridge teardown.
+            // ブリッジの後始末へ続ける。
           }
           if (
             reason !== 'daemon_shutdown' &&
@@ -9333,6 +10868,8 @@ async function runQwenServeImpl(
       return pending;
     };
 
+    // 【補足】動的に作ったワークスペースランタイムを公開する前に、最新のトラストポリシーと照合する。
+    // 構築中にトラスト判定が変わっていたら、そのランタイムを破棄して作り直す（最大 3 回試行し、収束しなければ例外）。
     const validateWorkspaceRuntimeForPublication = async (
       runtimeForPublication: WorkspaceRuntime,
     ): Promise<WorkspaceRuntime> => {
@@ -9405,6 +10942,10 @@ async function runQwenServeImpl(
       // The real long-running daemon keeps scheduled-task sessions resident
       // (keepalive) and reloads them on boot (rehydration). Off by default so
       // direct createServeApp embeds/tests don't spawn sessions.
+      //
+      // 日本語
+      // 実際に長時間動くデーモンは、スケジュールタスクのセッションを常駐させ（keepalive）、起動時に再読込する
+      // （rehydration）。createServeApp を直接組み込む利用やテストがセッションを起動しないよう、既定では無効。
       manageScheduledTaskSessions: opts.profile !== 'hosted-harness',
       currentSessionSchedulingAvailable: deps.bridge === undefined,
       fsFactory: routeFsFactory,
@@ -9489,6 +11030,10 @@ async function runQwenServeImpl(
       workspace: workspaceService,
       // Reverse tool channel (#5626): the SAME registry wired into `bridge` above,
       // so the WS provider and the child-answering bridge share one sender map.
+      //
+      // 日本語
+      // 逆方向ツールチャネル（#5626）: 上で `bridge` に配線したのと「同じ」レジストリなので、WS プロバイダーと
+      // 子プロセスに応答するブリッジが 1 つの送信者マップを共有する。
       clientMcpSenderRegistry,
       persistDisabledTools: persistDisabledToolsFn,
       persistDisabledSkills: persistDisabledSkillsFn,
@@ -9597,11 +11142,19 @@ async function runQwenServeImpl(
     // can flip it off before tearing down the bridge it spawns into (symmetric
     // with stopScheduledTaskKeepalive). Defensive: a launch during drain would
     // otherwise just fail its spawnOrAttach against the shutting-down bridge.
+    //
+    // 日本語
+    // サブセッションランチャーの停止関数を app.locals に置き、close ハンドラーが、ランチャーの起動先となる
+    // ブリッジを取り外す前にそれを無効化できるようにする（stopScheduledTaskKeepalive と対称）。防御的な措置:
+    // そうしなくても、ドレイン中の起動はシャットダウン中のブリッジに対する spawnOrAttach で失敗するだけ。
     (
       app.locals as { subSessionStoppers?: Array<() => void> }
     ).subSessionStoppers = subSessionStoppers;
     // `POST /session/:id/sub-sessions` runs a person's send on the launcher of
     // the caller's workspace.
+    //
+    // 日本語
+    // `POST /session/:id/sub-sessions` は、人による送信を呼び出し元のワークスペースのランチャーで実行する。
     (
       app.locals as {
         subSessionLauncherFor?: typeof subSessionWorkspaces.getLauncher;
@@ -9870,6 +11423,8 @@ async function runQwenServeImpl(
         daemonLog,
       )
     : undefined;
+  // 【補足】HTTP サーバーに渡す最上位アプリ。ランタイムが既に構築済みならそれを直接使い、まだなら
+  // createDelegatingServeApp でブートストラップアプリとランタイムアプリを振り分ける。
   const app =
     runtimeApp ??
     createDelegatingServeApp(bootstrapApp, () => runtimeApp, {
@@ -9887,6 +11442,15 @@ async function runQwenServeImpl(
       // credential on the mounted route; during a coordinator restart the
       // bearer gate would answer a 401 the Host could misread as revocation,
       // so those requests instead wait for the runtime like the warm path.
+      //
+      // 日本語
+      // ランタイムアプリはこれらを bearerAuth より前に提供する。ブラウザーのナビゲーションはベアラーヘッダーを
+      // 付けられないので、コールド状態のゲートもウォーム状態のアプリと全く同じようにそれらを通す（そしてランタイムを
+      // 起動する）必要がある。動的 import により web-shell-static を serve の fast-path の静的閉包の外に置く
+      // （fast-path.test.ts の import 境界ガードを参照）。
+      // Agent Host のトランスポートルートは、マウント済みルート上で自身のスコープ付き資格情報で認証する。コーディネーターの
+      // 再起動中にベアラーゲートが 401 を返すと Host がそれを失効と誤解しかねないので、それらのリクエストは
+      // ウォーム経路と同様にランタイムを待つ。
       isPreAuthRequest: async (req) => {
         if (req.path.startsWith('/agent-hosts/')) {
           return true;
@@ -9910,6 +11474,16 @@ async function runQwenServeImpl(
   // suffix. `[2001:db8::1]:8080` is operator-error (port goes through
   // `--port`, not the hostname) — fail loudly with a useful error
   // instead of silently stripping to a malformed `2001:db8::1]:8080`.
+  //
+  // 日本語
+  // Node の `app.listen()` は角括弧なしの IPv6 リテラル（`::1`）を求めるが、運用者は慣習的に `[::1]` と入力する
+  // （あるいはポートとの区別に角括弧が必要な URL からコピー&ペーストする）。bind 時には角括弧を外し、表示用 URL では
+  // 残す — この補正が無いと、`qwen serve --hostname [::1]` はループバック/トークンのチェックを通過した後、
+  // ENOTFOUND で起動に失敗してしまう。
+  //
+  // 「純粋な」角括弧形式だけを受け付ける: 後ろに `:port` の無い `[…]`。`[2001:db8::1]:8080` は運用者のミス
+  // （ポートは hostname ではなく `--port` で指定する）— 黙って不正な `2001:db8::1]:8080` に剥がすのではなく、
+  // 役に立つエラーで明確に失敗させる。
   let listenHostname = opts.hostname;
   if (opts.hostname.startsWith('[')) {
     const inner = opts.hostname.slice(1, -1);
@@ -9928,6 +11502,10 @@ async function runQwenServeImpl(
     // Empty brackets `[]` would have stripped to `''`, which Node treats
     // as "bind to all interfaces" — the operator's intent was specific,
     // not wildcard. The check above (`inner.length === 0`) rejects.
+    //
+    // 日本語
+    // 空の角括弧 `[]` を剥がすと `''` になり、Node はそれを「全インターフェースに bind」と扱う — 運用者の意図は
+    // ワイルドカードではなく特定のアドレスだった。上のチェック（`inner.length === 0`）がこれを拒否する。
     listenHostname = inner;
   }
 
@@ -9937,6 +11515,11 @@ async function runQwenServeImpl(
   // outer promise has already resolved). Silent fail-OPEN on NaN /
   // negative would weaken the DoS/FD-exhaustion guard the cap exists
   // for.
+  //
+  // 日本語
+  // maxConnections は bind の「前」に検証する。タイプミスが、listen コールバック（外側の Promise が既に解決した後に
+  // `listening` イベントから発火する）内の未捕捉例外として漏れるのではなく、Promise を reject させるように。
+  // NaN や負の値で黙って制限なし（fail-OPEN）になると、この上限が存在する目的である DoS/FD 枯渇対策が弱まる。
   if (
     opts.maxConnections !== undefined &&
     (Number.isNaN(opts.maxConnections) || opts.maxConnections < 0)
@@ -9948,6 +11531,10 @@ async function runQwenServeImpl(
   }
   // Same fail-loud contract as maxConnections: a typo must reject the
   // boot promise, not silently disable the SSE admission cap.
+  //
+  // 日本語
+  // maxConnections と同じく明確に失敗させる約束: タイプミスは起動の Promise を reject させるべきで、
+  // SSE の受け入れ上限を黙って無効にしてはならない。
   if (
     opts.maxSseConnections !== undefined &&
     (Number.isNaN(opts.maxSseConnections) || opts.maxSseConnections < 0)
@@ -10092,6 +11679,10 @@ async function runQwenServeImpl(
     // A selection that owns more workspaces than channel control supports
     // still fails loudly through assertChannelControlWorkspaceCapacity; the
     // restore is dropped whole rather than silently hosting a subset.
+    //
+    // 日本語
+    // チャネル制御がサポートする数より多くのワークスペースを所有する選択は、assertChannelControlWorkspaceCapacity で
+    // 依然として明確に失敗する。一部だけを黙ってホストするのではなく、復元全体を落とす。
     return { groups: grouping.groups, skipped: grouping.skipped ?? [] };
   };
 
@@ -10135,16 +11726,27 @@ async function runQwenServeImpl(
     }
   }
 
+  // 【補足】ここから listen 処理。Promise を返し、listen 成功（またはランタイム準備完了）で RunHandle を resolve、
+  // ポート競合が上限回数を超えた場合などは reject する。Promise コンストラクター内で
+  // コールバック形式の server.listen() を Promise に橋渡ししている。
   return await new Promise<RunHandle>((resolve, reject) => {
     // When TLS is configured, wrap the Express app in an HTTPS listener
     // (`https.Server extends http.Server`, so everything downstream —
     // `server.maxConnections`, `server.address()`, `attachServer(server)`,
     // graceful close — is unchanged). Plain HTTP uses the same explicitly
     // lifecycle-bound server shape.
+    //
+    // 日本語
+    // TLS が設定されていれば、Express アプリを HTTPS リスナーで包む（`https.Server extends http.Server` なので、
+    // 下流のすべて — `server.maxConnections`、`server.address()`、`attachServer(server)`、グレースフルクローズ —
+    // は変わらない）。平文 HTTP も、ライフサイクルに明示的に束縛された同じ形のサーバーを使う。
     let closeHost: (() => Promise<void>) | undefined;
     const onListening = (error?: Error) => {
       // Error handling (retry/reject) is owned by tryListen's
       // server.once('error') handler.
+      //
+      // 日本語
+      // エラー処理（再試行/reject）は tryListen の server.once('error') ハンドラーが担う。
       if (error) return;
 
       startup.listenerReadyAt = new Date().toISOString();
@@ -10174,11 +11776,23 @@ async function runQwenServeImpl(
       // path actually disables instead of silently bricking the
       // daemon. NaN / negative are rejected upstream so
       // they never reach here.
+      //
+      // 日本語
+      // リスナーレベルの接続数上限。Node が内部の `Server` を開いた後、listen コールバックの中で設定する。各セッションの
+      // `EventBus` は既に `DEFAULT_MAX_SUBSCRIBERS`（64）を超える購読者を受け入れないが、攻撃者はヘッダーを最後まで
+      // 送らず、バスに到達せず、ソケットのファイルディスクリプター（FD）を消費して居座るだけの「接続」を開けてしまう。
+      // 既定値 256 は、多数のセッション × 多数の正当なクライアントに余裕を残しつつ FD 数を有界に保つ。
+      // 高い同時接続数が必要な運用者は `--max-connections` で引き上げる。
+      //
+      // `0` と `Infinity` は運用者向けの「上限を無効化」の番兵値 — だが Node 22 では `server.maxConnections = 0` に
+      // するとリスナーが「すべての」接続を拒否する（v22.15.0 で確認: すべての fetch が `SocketError: other side closed`
+      // で失敗）。0 / Infinity は「プロパティを設定しない」と扱い、ドキュメント化された無効化の手順が、デーモンを黙って
+      // 使用不能にするのではなく実際に無効化するようにする。NaN / 負の値は上流で拒否されるので、ここには来ない。
       const cap = opts.maxConnections ?? 256;
       if (cap > 0 && Number.isFinite(cap)) {
         server.maxConnections = cap;
       }
-      // else: leave unset (Node's default = unlimited at this layer).
+      // else: leave unset (Node's default = unlimited at this layer). （そうでなければ未設定のまま: この層での Node の既定は無制限）
       const addr = server.address();
       actualPort = typeof addr === 'object' && addr ? addr.port : opts.port;
       daemonLog.setPort(actualPort);
@@ -10694,6 +12308,11 @@ async function runQwenServeImpl(
           // already resolved it; without the hint a name that only boot could
           // disambiguate would start failing every PUT as ambiguous. Runtime
           // changes stay fail-fast, so no name is tolerated here.
+          //
+          // 日本語
+          // ランタイムの変更は、このデーモンが既に解決したのと同じ方法で所有者を解決しなければならない。ヒントが無いと、
+          // 起動時にしか曖昧さを解消できなかった名前で、すべての PUT が曖昧として失敗し始める。ランタイムの変更は
+          // 即時失敗のままなので、ここでは許容される名前は無い。
           preferredOwners: channelOwnerHints,
         });
         if (!grouping.ok) {
@@ -10723,6 +12342,10 @@ async function runQwenServeImpl(
           const workerRuntime = await ensureChannelRuntime();
           // TLS needs the operator spelling for SNI/SAN matching; plain HTTP
           // keeps the DNS-pinned bind address so workers do not resolve again.
+          //
+          // 日本語
+          // TLS では SNI/SAN 照合のために運用者の書き方が必要。平文 HTTP では、ワーカーが再び名前解決しないよう、
+          // DNS 解決済みの bind アドレスを使う。
           const workerHostname = tlsOptions ? optsIn.hostname : opts.hostname;
           const workerDaemonUrl = formatChannelWorkerDaemonUrl(
             workerHostname,
@@ -10744,6 +12367,11 @@ async function runQwenServeImpl(
             // verification, so under ='0' it would fail while every worker
             // connects fine: a certain-outage log for an outage that never
             // happens.
+            //
+            // 日本語
+            // ワーカーはこの変数（NODE_TLS_REJECT_UNAUTHORIZED）をスクラブされずに継承し、それを尊重する
+            // fetch で接続する — だがハンドシェイクのプローブは厳格な検証を固定しているので、='0' の下ではプローブが失敗する
+            // 一方で全ワーカーは問題なく接続する: 起きない障害について「確実に障害になる」とログに出すことになる。
             daemonLog.warn(
               `NODE_TLS_REJECT_UNAUTHORIZED=0 disables certificate ` +
                 `verification for channel workers; skipping the worker TLS ` +
@@ -10762,6 +12390,11 @@ async function runQwenServeImpl(
                 // sent the operator after a file that already holds exactly
                 // the issuing CA and is only unreadable (root-owned, mode
                 // 600), with a remedy they had already applied.
+                //
+                // 日本語
+                // 読めないファイルは何もアンカーしない — だが「なぜ」何もアンカーしないかは内容からは分からない。
+                // エラーを握りつぶしていたため、運用者は、発行元 CA をちょうど含み読めないだけ（root 所有、mode 600）の
+                // ファイルを追いかけさせられ、既に実施済みの対処を勧められていた。
                 operatorCaCertReadError =
                   (error as NodeJS.ErrnoException)?.code ?? 'read failed';
               }
@@ -10787,6 +12420,10 @@ async function runQwenServeImpl(
               // A verdict the inspection cannot reach must not become a boot
               // failure: the live handshake probe below and the supervisor's
               // warned fallback still run; only the static prediction is lost.
+              //
+              // 日本語
+              // 検査で結論を出せなかった判定を起動失敗にしてはならない: 下の実際のハンドシェイクプローブと、
+              // スーパーバイザーの警告付きフォールバックは依然として実行される。失われるのは静的な予測だけ。
               daemonLog.warn(
                 `Channel worker TLS trust-gap inspection could not run: ` +
                   `${error.message} Continuing with the live handshake ` +
@@ -10890,6 +12527,10 @@ async function runQwenServeImpl(
               channelWorkspaceGroups = groups;
               // The hosted channels are readable only after this commit, so
               // the alias-without-timer check has its first real chance here.
+              //
+              // 日本語
+              // ホストするチャネルはこの確定の後でしか読めないので、「タイマーなしの別名」チェックが最初に本当に
+              // 実行できる機会はここ。
               warnPrWatchWithoutTimer?.();
               channelOwnerHints = new Map([
                 ...bootChannelOwnerHints,
@@ -10952,6 +12593,11 @@ async function runQwenServeImpl(
             // daemon fails in, so leaving it to the log alone is the gap this
             // record exists to close. An `all` selection carries no names to
             // attribute and stays log-only.
+            //
+            // 日本語
+            // 次の行で名前が捨てられる前に記録する。この分岐では、デーモンはホストするよう設定されたチャネル無しで
+            // 応答を続ける。これは単一ワークスペースのデーモンなら失敗していた形なので、ログだけに任せることこそ、
+            // この記録が埋めるために存在する穴である。`all` 選択には帰属させる名前が無いので、ログのみのまま。
             if (opts.channelSelection?.mode === 'names') {
               const reported = channelStartupMessages(error);
               const message =
@@ -11134,6 +12780,10 @@ async function runQwenServeImpl(
 
       // Forward declaration so handle.close can detach the listener after
       // drain completes. The handler is registered just before `resolve()`.
+      //
+      // 日本語
+      // 前方宣言: handle.close がドレイン完了後にリスナーを外せるようにする。ハンドラーは `resolve()` の直前に登録される。
+      // 【補足】SIGINT/SIGTERM 受信時の処理。1 回目はグレースフルなドレイン（close()）、ドレイン中の 2 回目は強制終了。
       const onSignal = async (signal: NodeJS.Signals) => {
         if (shuttingDown) {
           // Second signal forces exit. During drain (up to
@@ -11147,6 +12797,15 @@ async function runQwenServeImpl(
           // vanishes but its child processes keep running with
           // dangling stdin/stdout pipes — visible as orphan
           // `qwen` processes in the operator's `ps` output.
+          //
+          // 日本語
+          // 2 回目のシグナルで強制終了する。ドレイン中（詰まった子プロセスに最大約 15 秒 + 5 秒の強制クローズタイマー）は、
+          // 運用者が反射的に押す `^C^C` が無視されてしまうので。標準的なデーモンの挙動（nginx、redis など）に合わせる:
+          // 1 回目のシグナル = グレースフルなドレイン、2 回目 = 強制終了。
+          //
+          // `process.exit(1)` の「前に」、生きているすべての `qwen --acp` 子プロセスに同期的に SIGKILL を送る。
+          // そうしないとデーモンは消えるのに、子プロセスは宙ぶらりんの stdin/stdout パイプを抱えたまま動き続け、
+          // 運用者の `ps` 出力に孤児の `qwen` プロセスとして現れる。
           daemonLog.warn(`received ${signal} during drain — forcing exit`);
           removeDiscoveryRecord();
           try {
@@ -11224,6 +12883,11 @@ async function runQwenServeImpl(
           // simultaneously) all observe the same drain cycle. Without this
           // each caller would arm its own force-close timer + invoke
           // bridge.shutdown / server.close redundantly.
+          //
+          // 日本語
+          // 冪等性: 実行中（または完了済み）の close の Promise をキャッシュし、重なった呼び出し（例: テストハーネスと
+          // シグナルハンドラーが同時に発火）がすべて同じドレインのサイクルを観測するようにする。これが無いと、
+          // 呼び出し元ごとに強制クローズタイマーを仕掛け、bridge.shutdown / server.close を重複して呼んでしまう。
           if (closePromise) return closePromise;
           closePromise = new Promise<void>((res, rej) => {
             shuttingDown = true;
@@ -11258,6 +12922,10 @@ async function runQwenServeImpl(
             // Calling an async function runs through its first await
             // synchronously. Seal an already-mounted runtime before close()
             // yields so no management request can enter the shutdown window.
+            //
+            // 日本語
+            // async 関数の呼び出しは、最初の await までは同期的に実行される。close() が制御を手放す前に、既にマウント済みの
+            // ランタイムを封印し、管理系リクエストがシャットダウンの時間窓に入り込めないようにする。
             const initialManagementWait =
               initiallyMountedManagement?.sealAndWait?.();
             const initiallyMountedLive = initiallyMountedApp?.locals as
@@ -11289,10 +12957,19 @@ async function runQwenServeImpl(
             // above. Detaching them up front would leave Node's default signal
             // behavior in charge and could orphan agent children. We detach
             // AFTER drain completes (`finish` below).
+            //
+            // 日本語
+            // 注意: シャットダウン用のシグナルハンドラーはドレイン中も付けたままにし、2 回目のシグナルで上の明示的な
+            // 強制終了経路をとれるようにする。最初に外してしまうと Node の既定のシグナル挙動に任されることになり、
+            // エージェントの子プロセスを孤児にしかねない。外すのはドレイン完了「後」（下の `finish`）。
 
             // The shared lifecycle closes the listener in parallel with this
             // host drain, then releases Conversations ownership only after both
             // the listener callback and every child/bridge drain are proven.
+            //
+            // 日本語
+            // 共有のライフサイクルは、このホストのドレインと並行してリスナーを閉じ、リスナーのコールバックと、すべての
+            // 子プロセス/ブリッジのドレインの両方が完了したと確認できてから、Conversations の所有権を解放する。
             let settled = false;
             // Track bridge.shutdown failures so close()
             // doesn't silently report success when the bridge
@@ -11300,6 +12977,11 @@ async function runQwenServeImpl(
             // when the listener has fully closed and the bridge is
             // drained" — propagating the failure lets `onSignal`
             // exit 1 instead of 0, and lets embedders react.
+            //
+            // 日本語
+            // bridge.shutdown の失敗を追跡し、ブリッジの後始末自体が失敗したのに close() が黙って成功を報告しないようにする。
+            // 契約は「リスナーが完全に閉じ、ブリッジがドレインされたら解決する」— 失敗を伝播させることで、`onSignal` は
+            // 0 ではなく 1 で終了でき、組み込み利用者も対応できる。
             let bridgeShutdownError: Error | undefined;
             let channelWorkerShutdownError: Error | undefined;
             const finish = (err?: Error | null) => {
@@ -11341,6 +13023,10 @@ async function runQwenServeImpl(
                   // Server.close error takes precedence (operator-visible
                   // listener problem); fall back to the bridge error
                   // captured during shutdown if any.
+                  //
+                  // 日本語
+                  // Server.close のエラーを優先する（運用者から見えるリスナーの問題）。無ければシャットダウン中に
+                  // 捕捉したブリッジのエラーにフォールバックする。
                   let finalErr =
                     err ?? bridgeShutdownError ?? channelWorkerShutdownError;
                   const retryableChannelClose =
@@ -11470,6 +13156,9 @@ async function runQwenServeImpl(
                 disposeDaemonEventLoopMonitor();
                 // Writer terminals are already in flight. Stop the worker
                 // before tearing down the bridge state it is attached to.
+                //
+                // 日本語
+                // ライター側の終端処理は既に進行中。ワーカーが接続しているブリッジの状態を取り壊す前に、ワーカーを停止する。
                 if (channelWorkerManager) {
                   await channelWorkerManager.shutdown().catch((err) => {
                     daemonLog.error(
@@ -11509,6 +13198,7 @@ async function runQwenServeImpl(
                             workspaceRuntime.bridge.killAllSync();
                           } catch {
                             // Continue shutting down the remaining runtimes.
+                            // 残りのランタイムのシャットダウンを続ける。
                           }
                         }),
                     ),
@@ -11560,6 +13250,10 @@ async function runQwenServeImpl(
         // Deferred-runtime listens commit the groups before this point; the
         // worker path commits later and re-runs the same one-shot check from
         // its callback.
+        //
+        // 日本語
+        // 遅延ランタイムの listen では、この時点より前にグループが確定する。ワーカーの経路は後で確定し、
+        // 自身のコールバックから同じ 1 回限りのチェックを再実行する。
         warnPrWatchWithoutTimer?.();
         if (resolved) {
           for (const skip of resolved.skipped) {
@@ -11589,6 +13283,11 @@ async function runQwenServeImpl(
             // host: the worker manager, the service lease and
             // `/workspace/channel` all read it back, and a name nothing hosts
             // would report itself as enabled forever.
+            //
+            // 日本語
+            // 確定済みの選択は、グループがホストするものをちょうど列挙していなければならない: ワーカーマネージャー、
+            // サービスのリース、`/workspace/channel` はすべてそれを読み返すので、何もホストしていない名前は
+            // 永遠に有効と報告され続けてしまう。
             const hosted = new Set(
               resolved.groups.flatMap((group) =>
                 group.selection.mode === 'names' ? group.selection.names : [],
@@ -11686,6 +13385,11 @@ async function runQwenServeImpl(
       // addresses and QR would be undialable from anywhere else, while a
       // generated bearer is still printed because it is the operator's only
       // way in.
+      //
+      // 日本語
+      // クイックスタート表示（接続方法の案内）は、ソケットが実際に bind したアドレスに基づく: ループバックに解決される
+      // DNS 名はループバックにしか bind しないので、そのアドレスや QR コードは他のどこからも接続できない。一方、
+      // 生成されたベアラートークンは運用者にとって唯一の入り口なので、それでも表示する。
       const boundAddress =
         typeof addr === 'object' && addr ? addr.address : opts.hostname;
       // The settings source is resolved here rather than in the yargs
@@ -11693,6 +13397,11 @@ async function runQwenServeImpl(
       // handler) honors serve.tokenQr identically. An explicit flag
       // (either polarity) wins over the setting; the setting applies
       // only when the flag was omitted.
+      //
+      // 日本語
+      // settings の参照元は yargs のコマンド層ではなくここで解決するので、serve の fast path（そのハンドラーを
+      // 決して実行しない）も serve.tokenQr を同じように尊重する。明示的なフラグ（どちらの極性でも）が設定より優先し、
+      // 設定はフラグが省略された場合にのみ適用される。
       const settingTokenQr = bootSettings?.serve?.tokenQr;
       if (
         opts.tokenQr === undefined &&
@@ -11708,6 +13417,13 @@ async function runQwenServeImpl(
         // outside INTERNAL_SECRET_ENV_VARS is substituted before it reaches
         // here — echoing either would re-publish a live bearer into
         // captured stderr on every boot.
+        //
+        // 日本語
+        // 共有の settings リーダーではなくここで検証する: そこで例外を投げると、表示用の設定項目 1 つのために要約全体
+        // — policy.* や serve.channels も一緒に — が捨てられ、パーミッションの仲裁が黙って既定値に格下げされてしまう。
+        // フィールド名と型は示すが、値は決して示さない: 不正な値は設定に貼り付けられたトークンそのものかもしれず、
+        // INTERNAL_SECRET_ENV_VARS 以外の `${VAR}` プレースホルダーはここに届く前に置換される — どちらを出力しても、
+        // 起動のたびに有効なベアラートークンを捕捉される stderr に再公開することになる。
         writeStderrLine(
           `qwen serve: serve.tokenQr must be a boolean; ignoring a ${typeof settingTokenQr} value.`,
         );
@@ -11716,6 +13432,11 @@ async function runQwenServeImpl(
       // operator-owned scopes may set it. The interactive CLI warns about
       // the drop via getSettingsWarnings; the serve fast path has no
       // LoadedSettings, so the one path that reads the key names it itself.
+      //
+      // 日本語
+      // ワークスペースの settings ファイルが serve.tokenQr を含むことはあるが、それを設定できるのは運用者所有の
+      // スコープだけ。対話型 CLI は getSettingsWarnings でその破棄を警告する。serve の fast path には LoadedSettings が
+      // 無いので、このキーを読む唯一の経路が自らそれを名指しする。
       for (const ignoredKey of bootSettings?.ignoredWorkspaceKeys ?? []) {
         writeStderrLine(
           `qwen serve: ${ignoredKey} in workspace settings ` +
@@ -11728,6 +13449,10 @@ async function runQwenServeImpl(
       // falses mean opposite things: the veto is derived from the flag
       // alone, so a settings-level `false` only declines the opt-in and
       // leaves the default policy suppression in charge.
+      //
+      // 日本語
+      // 要求/拒否の真偽値ペア（2 つの false が逆の意味を持つ）ではなく、解決済みの方針を 1 つにする: 拒否はフラグだけから
+      // 導出されるので、settings レベルの `false` はオプトインを断るだけで、既定の抑制方針がそのまま有効になる。
       const tokenQrMode =
         opts.tokenQr === false
           ? ('veto' as const)
@@ -11739,6 +13464,11 @@ async function runQwenServeImpl(
       // remove. Outside the `if (token)` block on purpose: a loopback bind
       // with no bearer is the commonest inert case, and it must be reported
       // too.
+      //
+      // 日本語
+      // 要求された QR を表示できない理由を、要求を黙って捨てるのではなく名指しする — 黙って何もしない形こそ、
+      // このフラグがなくすために存在するもの。意図的に `if (token)` ブロックの外にある: ベアラーの無いループバック bind が
+      // 最もよくある無効なケースで、それも報告しなければならない。
       const tokenQrNoEffect = tokenQrNoEffectReason({
         requested: tokenQrMode === 'force',
         webShellMounted,
@@ -11770,6 +13500,14 @@ async function runQwenServeImpl(
       // against control-char log injection if `boundWorkspace`
       // somehow contained one — operator-controlled today, but
       // cheap defense-in-depth).
+      //
+      // 日本語
+      // 運用ログを stderr にも出す（systemd/docker/k8s は既定でサービス診断用に stderr しか捕捉せず、workspace= の
+      // 目印は、移行時の問題を切り分ける運用者が最も必要とする 1 つの情報 —「デーモンは正しいワークスペースに
+      // bind したか？」）。上の stdout の行はそのまま残し、stdout から listen 中の URL をパースする統合テストや
+      // スクリプトが動き続けるようにする。`JSON.stringify(boundWorkspace)` は workspace_mismatch のログと対称に値を
+      // 引用符で囲む（`boundWorkspace` に万一制御文字が含まれていた場合のログインジェクション対策 —
+      // 現状は運用者が制御する値だが、安価な多層防御）。
       writeStderrLine(
         `qwen serve: bound to workspace ${JSON.stringify(boundWorkspace)}`,
       );
@@ -11797,6 +13535,11 @@ async function runQwenServeImpl(
         // operators confirm the hardening is active without parsing
         // `/capabilities` (and is a useful breadcrumb when triaging
         // "why is loopback returning 401" tickets).
+        //
+        // 日本語
+        // 上の起動時チェックにより、`--require-auth` が有効なら必ず `token` が設定されているので、この分岐は認証が
+        // 正しく機能するデーモンでのみ実行される。このログ行により、運用者は `/capabilities` をパースせずに
+        // 堅牢化が有効なことを確認でき、「なぜループバックが 401 を返すのか」という問い合わせの切り分けにも役立つ。
         writeStderrLine(
           'qwen serve: --require-auth enabled (bearer token mandatory ' +
             'on every route, including loopback /health).',
@@ -11817,6 +13560,10 @@ async function runQwenServeImpl(
 
       // The per-attempt boot-error listener was removed by handleListening.
       // Keep the lifecycle listener and add persistent runtime diagnostics.
+      //
+      // 日本語
+      // 試行ごとの起動エラー用リスナーは handleListening が取り除いた。ライフサイクル用のリスナーは残し、
+      // 永続的なランタイム診断を追加する。
       server.on('error', (err) => {
         daemonLog.error('server error', err instanceof Error ? err : null);
       });
@@ -11824,6 +13571,11 @@ async function runQwenServeImpl(
       // the child (the deferred fast path, `qwen daemon start`) learns it from
       // this marker; without one it would only see the published listener and
       // report a daemon that is already past the point of serving.
+      //
+      // 日本語
+      // ランタイムの起動失敗はどちらにせよ終端的。子プロセスを待つランチャー（遅延 fast path、`qwen daemon start`）は
+      // このマーカーでそれを知る。マーカーが無いと、公開済みのリスナーだけを見て、もう応答できる段階を過ぎた
+      // デーモンを報告してしまう。
       process.on('exit', () => {
         if (runtimeStartupError !== undefined && !process.exitCode) {
           process.exitCode = 1;
@@ -11904,6 +13656,10 @@ async function runQwenServeImpl(
     // Late-assigned where the pre-transport upgrade park is set up below
     // (close() is defined on the handle first): close() drains the park so an
     // upgrade-detached socket cannot hold the listener open.
+    //
+    // 日本語
+    // 下でトランスポート前のアップグレード保留を設定する箇所で後から代入される（close() はハンドル上に先に定義される）。
+    // close() は保留を排出し、アップグレードで切り離されたソケットがリスナーを開いたままにしないようにする。
     let drainPreTransportUpgrades: (() => void) | undefined = undefined;
     let server: Server;
     if (tlsOptions) {
@@ -11914,6 +13670,11 @@ async function runQwenServeImpl(
         // "error:0B080074:...key values mismatch") when cert/key don't pair.
         // Wrap it so the operator gets the same actionable framing as the
         // --tls-cert/--tls-key read errors above.
+        //
+        // 日本語
+        // 証明書と鍵が対応しないと、createSecureContext は生の OpenSSL の文字列（例:
+        // "error:0B080074:...key values mismatch"）を投げる。それを包み、上の --tls-cert/--tls-key の読み取りエラーと
+        // 同じ対処可能な形のメッセージを運用者に示す。
         reject(
           new Error(
             `--tls-cert "${opts.tlsCert}" and --tls-key "${opts.tlsKey}" ` +
@@ -11929,6 +13690,10 @@ async function runQwenServeImpl(
     // TCP keepalive on every accepted socket; the LAN listeners register
     // the same helper. Boundary with the SSE writer-stall reaper: see
     // socket-keepalive.ts.
+    //
+    // 日本語
+    // 受け付けたすべてのソケットで TCP keepalive を有効にする。LAN 用リスナーも同じヘルパーを登録する。
+    // SSE ライターの停滞回収（stall reaper）との境界については socket-keepalive.ts を参照。
     enableSocketKeepalive(server);
     serveAppLifecycle.bindServer(server, {
       startupReady: serveAppStartupReady,
@@ -11958,6 +13723,18 @@ async function runQwenServeImpl(
     // fails without a transport the answer is a terminal 503, and a runtime
     // that settles without a transport (handle-less app) restores the
     // Express fall-through for later upgrades.
+    //
+    // 日本語
+    // 遅延起動（deferRuntimeUntilFirstHealth）では、ランタイムアプリ — とその ACP WebSocket トランスポート — が存在する
+    // 前に listen する。'upgrade' リスナーがまだ登録されていないと、Node はアップグレード要求を通常の GET として
+    // Express に回し、デリゲーティングアプリはランタイムの準備ができるまでそれを保持してから SSE の GET ハンドラーへ
+    // 転送する: クライアントはソケットではなく誤解を招く 406 を受け取ることになる。早すぎるアップグレードはここで保留し、
+    // トランスポートが付いた状態でランタイムが落ち着いたら再生する — デリゲーティングアプリの REST 保留が待つのと
+    // 同じ確定境界。REST 保留と違い、これは認証前に保留する（再生されたハンドシェイクは acp-http リスナーで再認証される）
+    // ので、キューには上限があり、相手がいなくなったソケットは追い出される。トランスポートなしで起動が確定または失敗
+    // したら応答は終端的な 503 で、トランスポートなしで落ち着いたランタイム（ハンドルを持たないアプリ）は、以後の
+    // アップグレードのために Express へのフォールスルーを元に戻す。
+    // 【補足】WebSocket は HTTP の Upgrade ヘッダーで開始するため、Node では 'upgrade' イベントで扱う。
     const preTransportUpgrades: Array<{
       req: IncomingMessage;
       socket: Duplex;
@@ -11985,6 +13762,14 @@ async function runQwenServeImpl(
       // uncaught ECONNRESET (a TLS socket's write flushes asynchronously, so
       // the window is real there even though a plain-HTTP same-tick
       // write+destroy does not reproduce it).
+      //
+      // 日本語
+      // Retry-After は、デーモンがまだ起動を完了しうる間（キューのあふれ）だけ付ける。確定/失敗時の一斉応答は終端的 —
+      // このプロセスはランタイムの起動を決して再試行しない。
+      // ゲートが閉じた後やあふれ時の応答は、保留に一度も入らなかったソケットに届くので、エラーの受け口を持たない。
+      // 書き込む前にそれを付け、応答を読まずにリセットする相手が未捕捉の ECONNRESET を発生させないようにする
+      // （TLS ソケットの書き込みは非同期に送出されるので、平文 HTTP の同一ティックでの write+destroy では再現しなくても、
+      // そこでは時間窓が実在する）。
       socket.once('error', () => {});
       socket.write(
         retryable
@@ -12004,6 +13789,11 @@ async function runQwenServeImpl(
           // first and returns immediately once the transport is attached,
           // so the acp-http listener performs the real upgrade (auth, path
           // routing, handshake) exactly as for a direct arrival.
+          //
+          // 日本語
+          // 'upgrade' リスナーは登録順に実行される: このガードが最初で、トランスポートが付いた後はすぐに return するので、
+          // 直接届いた場合と全く同じように acp-http リスナーが本当のアップグレード（認証、パスのルーティング、
+          // ハンドシェイク）を行う。
           server.emit('upgrade', req, socket, head);
         } else {
           rejected += 1;
@@ -12027,6 +13817,11 @@ async function runQwenServeImpl(
       // channel-worker startup in completeRuntimeStartup, and the REST hold
       // ends only when runtimeReady settles. The runtimeReady handlers below
       // release the queue, keeping WS clients on the same settle boundary.
+      //
+      // 日本語
+      // 保留中のアップグレードは意図的にここでは解放しない: completeRuntimeStartup ではトランスポートの接続が
+      // チャネルワーカーの起動より先に行われ、REST の保留は runtimeReady が確定したときにのみ終わる。下の runtimeReady の
+      // ハンドラーがキューを解放し、WS クライアントを同じ確定境界に保つ。
     };
     const preTransportUpgradeGuard = (
       req: IncomingMessage,
@@ -12045,6 +13840,10 @@ async function runQwenServeImpl(
       // Node detaches its own error handling before emitting 'upgrade', so
       // without these sinks a peer that resets or abandons a parked socket
       // would surface as an uncaught ECONNRESET and take the daemon down.
+      //
+      // 日本語
+      // Node は 'upgrade' を発行する前に自身のエラー処理を外すので、これらの受け口が無いと、保留中のソケットを
+      // リセットまたは放棄した相手が未捕捉の ECONNRESET として表面化し、デーモンを落としてしまう。
       const dropAndDestroy = (): void => {
         dropPreTransportUpgrade(socket);
         socket.destroy();
@@ -12056,6 +13855,11 @@ async function runQwenServeImpl(
       // never fire. Keep reading while parked: bytes accumulate into the
       // entry's head (they are a pipelined first frame, replayed in order),
       // and a peer that floods past the cap is dropped.
+      //
+      // 日本語
+      // アップグレードの経路ではソケットは流れて（flowing）も一時停止（paused）してもいない状態になるので、読まれない
+      // バイトがあると FIN/RST の配送が止まり、上の追い出しが発火しなくなる。保留中も読み続ける: バイトはエントリの
+      // head に蓄積され（パイプライン化された最初のフレームとして順に再生される）、上限を超えて大量送信する相手は落とす。
       const accumulate = (chunk: Buffer): void => {
         if (
           entry.head.byteLength + chunk.byteLength <=
@@ -12087,6 +13891,10 @@ async function runQwenServeImpl(
       );
       // A socket opened before any REST request must still force the
       // deferred runtime up, same as the delegating app's start-on-request.
+      //
+      // 日本語
+      // REST リクエストより前に開かれたソケットでも、デリゲーティングアプリの「リクエスト時に起動」と同様に、
+      // 遅延ランタイムの起動を促さなければならない。
       if (!runtimeStartupSettled) startRuntimeForRequest?.();
     };
     server.on('upgrade', preTransportUpgradeGuard);
@@ -12106,6 +13914,12 @@ async function runQwenServeImpl(
         // Express fall-through its routes already expose (hidden 404, SSE
         // 406), so the guard steps aside for later upgrades. Upgrades that
         // raced the startup window still get the gate's terminal 503.
+        //
+        // 日本語
+        // トランスポートなしで落ち着いたランタイム（ハンドルを持たないアプリ: hosted-harness プロファイル、
+        // QWEN_SERVE_ACP_HTTP=0）は、そのルートが既に公開している Express へのフォールスルー（隠しの 404、SSE の 406）を
+        // 保たねばならないので、以後のアップグレードではガードは脇に退く。起動の時間窓と競合したアップグレードには、
+        // 引き続きゲートの終端的な 503 を返す。
         const acpHandle = (runtimeApp ?? runtimeAppForCleanup)?.locals?.[
           'acpHandle'
         ] as AcpHttpHandle | undefined;
@@ -12127,6 +13941,12 @@ async function runQwenServeImpl(
         // listener — so the release below answers parked upgrades instead of
         // emitting them into a void, and the guard's attached-check stops
         // swallowing later upgrades.
+        //
+        // 日本語
+        // failRuntimeStartup は既にランタイムアプリを破棄しており、それはラッチ（acpWsTransportAttached）が保証する
+        // トランスポートのリスナーを取り除く。実際のリスナー数からラッチを導き直す — このサーバーはガードもホストして
+        // いるので、トランスポートが付いていれば 'upgrade' リスナーは 2 つ以上ある — これにより下の解放は、保留中の
+        // アップグレードを虚空に発行するのではなく応答し、ガードの接続チェックが以後のアップグレードを飲み込むのをやめる。
         if (acpWsTransportAttached && server.listenerCount('upgrade') < 2) {
           acpWsTransportAttached = false;
         }
@@ -12136,6 +13956,12 @@ async function runQwenServeImpl(
         // lifetime. The app-local handle cannot decide here — a failed
         // buildRuntime leaves both runtimeApp and runtimeAppForCleanup
         // undefined — so mirror the boot-time mount condition instead.
+        //
+        // 日本語
+        // 失敗した起動は決して再試行されない（runtimeStarting は決してリセットされない）ので、ハンドルを持たない構成が
+        // 生のゲートを保ち続けてはならない: プロセスの残りの寿命の間、すべてのアップグレードに認証前に応答してしまう。
+        // アプリ固有のハンドルではここで判断できない — 失敗した buildRuntime は runtimeApp と runtimeAppForCleanup の
+        // 両方を undefined のままにする — ので、代わりに起動時のマウント条件を再現する。
         if (
           opts.profile === 'hosted-harness' ||
           !resolveAcpHttpEnabled(daemonRuntimeBaseEnv)
@@ -12151,6 +13977,9 @@ async function runQwenServeImpl(
       },
     );
 
+    // 【補足】指定ポートで listen を試みる。EADDRINUSE（ポート使用中）なら次のポート（+1）で再試行し、
+    // MAX_PORT_ATTEMPTS を超えたら reject。ただし --port 0（OS に任せる）や hosted-harness プロファイルでは
+    // ポートを移動しない。信頼ループバックモードで実際の bind 先がループバック外なら起動を拒否する。
     const tryListen = (attemptPort: number, attempt: number): void => {
       const handleListening = (): void => {
         server.removeListener('error', handleError);
@@ -12191,6 +14020,10 @@ async function runQwenServeImpl(
         const nextPort = attemptPort + 1;
         // The control plane names the Hosted Harness by its exact port, so a
         // moved Harness would start while no Session could reach it.
+        //
+        // 日本語
+        // コントロールプレーンは Hosted Harness を正確なポート番号で指定するので、ポートが移動した Harness は
+        // 起動しても、どのセッションからも到達できなくなる。
         if (err.code === 'EADDRINUSE' && opts.profile === 'hosted-harness') {
           writeStderrLine(
             `qwen serve: port ${attemptPort} is in use; --profile hosted-harness does not move to another port`,
@@ -12231,6 +14064,9 @@ async function runQwenServeImpl(
       } catch (err) {
         // Synchronous listen failure (e.g. invalid address) — not
         // recoverable via port bump.
+        //
+        // 日本語
+        // 同期的な listen の失敗（例: 不正なアドレス）— ポート番号を上げても回復できない。
         removeCurrentServePidfile();
         server.removeListener('listening', handleListening);
         server.removeListener('error', handleError);

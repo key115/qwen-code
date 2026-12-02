@@ -4,6 +4,19 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: Hosted ハーネスの「承認継続（approval continuation）」計画
+// （`hosted-approval-continuation/1`）を耐久ストアから読み戻し、元の Turn と矛盾しないかを徹底的に
+// 検証する。承認待ちや ask_user_question 待ちで止まった Turn を、プロセス停止・停靠（park）の後に
+// 別のハーネスが冷恢復（cold recovery）で「同じツールバッチを 1 回だけ」実行し直すための土台。
+// 保存側（計画の作成）は ./hosted-workspace-tool-turn.ts などで、ここは読み取り・検証専用。
+// 主な呼び出し元:
+//   - ./hosted-harness-session/session-open.ts（takeover ロード時の恢復分岐）
+//   - ./hosted-harness-session/session-suspension.ts（停靠可否の判定）
+//   - ./hosted-harness-session/wake-scheduler.ts、./hosted-plan-mode.ts
+// 設計: docs/design/2026-10-09-hosted-g3-step3-recovery.md、2026-11-21-managed-action-parking.md。
+// 検証が厳格（キー数の完全一致、ダイジェスト照合、ID 重複の禁止など）なのは、改ざん・取り違えた計画で
+// 副作用のあるツールを二重実行・誤実行しないため。
+
 import {
   parsePublicChildModelRoute,
   type PublicChildModelRoute,
@@ -48,6 +61,14 @@ import { isHostedWorkspacePublicShellProfile } from './hosted-workspace-profiles
  * a durable property of the journal, not a transient fault: the load
  * route answers the typed terminal decline instead of the retriable
  * refusal, so the coordinator abandons the stale recovery once.
+ *
+ * 日本語
+ * #17260: 保存された継続は、このセッションがもう採用していない公開子エージェント（public-child）構成の下で
+ * 捕捉されたものである（shell 構成から移行した後の `hosted-workspace-shell/*` の子プロファイル）。
+ * この不一致は一時的な障害ではなくジャーナルの恒久的な性質なので、ロードルートは再試行可能な拒否ではなく
+ * 型付きの終端的な辞退（terminal decline）を返し、コーディネーターは古い恢復を 1 回で諦める。
+ *
+ * 【補足】session-open.ts は instanceof でこのエラーを判別し、再試行させない応答に変換する。
  */
 export class HostedPublicChildRecoveryProfileChanged extends Error {
   constructor() {
@@ -56,10 +77,13 @@ export class HostedPublicChildRecoveryProfileChanged extends Error {
 }
 
 // An MCP tool's model name, built by HostedMcpSession from its catalog.
+// MCP ツールのモデル向け名前。HostedMcpSession がカタログから生成する（`mcp_` + 32 桁の 16 進）。
 function isHostedMcpModelToolName(name: unknown): boolean {
   return typeof name === 'string' && /^mcp_[0-9a-f]{32}$/u.test(name);
 }
 
+// 【補足】継続計画に含めてよい組み込み（ネイティブ）ツール名。これ以外は memory ツール、MCP ツール、
+// コマンドステップの skill、plan 終了、公開子の agent、run_shell_command などの個別条件でのみ許可される。
 const NATIVE_TOOLS = new Set([
   'read_file',
   'write_file',
@@ -70,6 +94,15 @@ const NATIVE_TOOLS = new Set([
   'ask_user_question',
 ]);
 
+// 【補足】ネイティブバッチ内の 1 ツール呼び出しの保存形。主なフィールド:
+//   - call: モデルが出した関数呼び出し（callId・name・args・prompt_id など）。
+//   - runtimeCallId / prepareKey / prepareReference: Runtime 側での呼び出し ID と、準備（prepare）操作の
+//     冪等キー（`<runtimeSessionId>:<runtimeCallId>`）。二重実行防止に使われる。
+//   - inputRef / definitionRef: 保存済みのツール入力・ツール定義への耐久参照。
+//   - requestDigest / argsDigest: リクエスト JSON と引数の `sha256:` ダイジェスト（改ざん検出）。
+//   - partIndex: アシスタントメッセージの parts 配列内の位置（functionCall と対応付ける）。
+//   - refusal / actionId: 実行拒否の理由、承認 Action の ID（いずれも無ければ null）。
+//   - publicationId: run_shell_command だけが持つ出力公開用 ID。
 export interface HostedNativePlannedCall {
   readonly call: ToolCallRequestInfo;
   readonly runtimeCallId: string;
@@ -88,18 +121,32 @@ export interface HostedNativePlannedCall {
   readonly refusal: string | null;
   readonly actionId: string | null;
   readonly publicationId?: string | null;
-  /** Set on every call of a Hooks Session's plan, and only there. */
+  /** Set on every call of a Hooks Session's plan, and only there. （Hooks を持つセッションの計画では全呼び出しに設定され、それ以外では設定されない。） */
   readonly hookResults?: readonly HostedSavedHookResult[];
 }
 
-/** A tool Hook occurrence the call completed before the wait. */
+/** A tool Hook occurrence the call completed before the wait. （待機より前にその呼び出しで完了したツール Hook の発生記録。） */
 export interface HostedSavedHookResult {
   readonly event: (typeof HOOK_RESULT_EVENTS)[number];
   readonly resultDigest: string;
 }
 
+// 【補足】`as const` で readonly タプル型 ['PreToolUse', 'PermissionRequest'] になり、
+// `(typeof HOOK_RESULT_EVENTS)[number]` でその要素のユニオン型 'PreToolUse' | 'PermissionRequest' を得られる。
+// 配列内の順序が「Hook が実行される順序」を表す（validHookResults で順序検証に使う）。
 const HOOK_RESULT_EVENTS = ['PreToolUse', 'PermissionRequest'] as const;
 
+// 【補足】承認継続計画（v1）の全体。保存時点の Turn を完全に再現できるだけの情報を持つ:
+//   - sessionKey / promptId / definitionRef / rootSnapshotRef: どのセッション・Turn・定義で捕捉したか。
+//   - sourceActivation: 捕捉したハーネスのアクティベーション（ID と epoch）。
+//   - runtime: ツールを実行する Runtime セッションの束縛情報（null は memory ツールだけのバッチ）。
+//     provisionerKind 'local-process' は単独の ask_user_question 待ちでだけ現れる。
+//   - batchId / assistantRef: 元のアシスタントメッセージ（ツール呼び出しを含む）の ID と本文参照。
+//   - stage: 'approval'（承認待ち中）か 'final'（全承認が決着済み、実行段階）。
+//   - approvalOrdinal / actionId: calls のうち現在承認待ちの呼び出しの位置と、その Action ID。
+//   - commandStep: 拡張機能 skill のコマンドステップ承認の場合のみ。
+//   - publicChildModel: 公開子エージェント構成で捕捉した場合のみ（モデルとルート）。
+// 必須キーは 15 個で、任意キー 2 つ（publicChildModel / commandStep）を合わせて厳密に数えて検証する。
 export interface HostedApprovalContinuation {
   readonly v: 1;
   readonly publicChildModel?: {
@@ -137,6 +184,8 @@ export interface HostedApprovalContinuation {
   readonly calls: readonly HostedNativePlannedCall[];
 }
 
+// 【補足】検証済みの継続の読み出し結果。plan（計画）、parts（元のアシスタントメッセージの parts）、
+// inputs（各呼び出しの保存済み入力のバイト列・JSON 文字列・パース済み input）。
 export interface RestoredHostedApprovalContinuation {
   readonly plan: HostedApprovalContinuation;
   readonly parts: Part[];
@@ -148,6 +197,9 @@ export interface RestoredHostedApprovalContinuation {
 }
 
 // Each event at most once, in the order the producer reads them.
+// 各イベントは高々 1 回ずつ、生成側が読む順序どおりに並んでいなければならない。
+// 【補足】next は「次に許される最小インデックス」。indexOf が -1（未知のイベント）でも index < next で弾かれる。
+// 各要素はキーが event と resultDigest のちょうど 2 つで、resultDigest は 64 桁の 16 進であること。
 function validHookResults(value: unknown): boolean {
   if (!Array.isArray(value)) return false;
   let next = 0;
@@ -168,6 +220,21 @@ function validHookResults(value: unknown): boolean {
   return true;
 }
 
+// 【補足】継続計画を読み込み、元の Turn・ジャーナル・保存済みリソースとの整合性を全面的に検証する。
+// どこかで矛盾すれば Error（または HostedPublicChildRecoveryProfileChanged）を投げ、恢復を中止させる。
+// 主な検証の流れ:
+//   1. 参照の kind/schemaVersion と、リソース自体のセッションキー（parseHostedRecoveryResource）を確認。
+//   2. 計画のトップレベル: キー数、promptId、stage、定義/ルートスナップショット参照、round、calls、
+//      approvalOrdinal の範囲、sourceActivation の形。
+//   3. runtime: null なら memory ツールだけのバッチに限る。非 null ならキー集合、provisionerKind の制約、
+//      実行主体（Runtime セッション ID）の種類、generation 系が 1〜2^63-1 の 10 進文字列であることを確認
+//      （BigInt を使うのは 2^53 を超える整数を正確に比べるため。`2n` は BigInt リテラル）。
+//   4. commandStep / Hooks / 各種 ID の安定 ID 形式を確認。
+//   5. ジャーナル上の元のアシスタントメッセージ（message.committed）と本文を照合し、functionCall の数が一致すること。
+//   6. 公開子モデル・shell 計画なら、セッション定義のプロファイルが現在も一致すること。
+//   7. 各呼び出し: 許可ツールか、ID の重複が無いか、parts との対応、prepare キー、ダイジェスト、保存入力・定義、
+//      そして承認 Action の options と状態（決定済み/拒否/期限切れなど）が stage と矛盾しないか。
+//   8. stage が 'approval' なら、approvalOrdinal 位置の呼び出しが plan.actionId を持つこと。
 export async function readHostedApprovalContinuation(
   session: ManagedSession,
   ref: ManagedSessionDurableRef,
@@ -179,6 +246,7 @@ export async function readHostedApprovalContinuation(
     await session.resources.read(ref),
     session.authority.sessionHeader.sessionKey,
   );
+  // 【補足】`as unknown as T` は二段階の型アサーション（実行時チェックは無い）。以降で手動検証する前提。
   const plan = raw as unknown as HostedApprovalContinuation;
   const header = session.authority.sessionHeader;
   const conflict =
@@ -205,6 +273,7 @@ export async function readHostedApprovalContinuation(
     plan.sourceActivation.epoch < 1
   )
     throw new Error(conflict);
+  // 【補足】どれか 1 つでも hookResults を持てば Hooks セッションの計画とみなす。
   const hooksPlan = plan.calls.some((item) =>
     Object.hasOwn(item ?? {}, 'hookResults'),
   );
@@ -231,6 +300,8 @@ export async function readHostedApprovalContinuation(
           plan.calls[0]?.call?.name !== 'ask_user_question')) ||
       // A Hooks or MCP Session's batch runs on the durable MCP owner or a
       // config-scoped one; any other batch on its Turn's Runtime session.
+      // Hooks または MCP を持つセッションのバッチは、永続 MCP 所有者か設定スコープの所有者の上で実行される。
+      // それ以外のバッチは、その Turn 自身の Runtime セッション上で実行される。
       (!plan.commandStep &&
         !(
           isHostedDurableMcpOwner(runtimeSessionId) ||
@@ -271,6 +342,8 @@ export async function readHostedApprovalContinuation(
     plan.model,
   ])
     assertManagedSessionStableId(id, 'Hosted continuation identity');
+  // 【補足】ジャーナルのコミット済みイベントから、batchId と同じ ID のアシスタントメッセージを探し、
+  // その本文参照が計画の assistantRef と一致することを確認する（別メッセージへのすり替え防止）。
   const assistant = session.authority
     .eventsInSequenceRange(1, session.authority.committedSequence)
     .find(
@@ -304,6 +377,8 @@ export async function readHostedApprovalContinuation(
   );
   // The pinned definition records the profile and Shell lane the plan was
   // captured under, and a load cannot change either.
+  // ピン留めされた定義には、計画を捕捉したときのプロファイルと Shell レーンが記録されており、
+  // ロードによってどちらも変えることはできない。
   const definition =
     publicChildren || shellPlan
       ? (JSON.parse(
@@ -335,11 +410,15 @@ export async function readHostedApprovalContinuation(
     !isHostedWorkspacePublicShellProfile(definition!.toolProfile)
   )
     throw new Error(conflict);
+  // 【補足】定義に captureBytes がある＝シェル出力の公開レーンが有効。この場合 run_shell_command の
+  // publicationId は UUID 文字列、無効なら null でなければならない（下のループで検証）。
   const publicationLane = definition?.captureBytes !== undefined;
   const ids = new Set<string>();
   const runtimeIds = new Set<string>();
   const partIndexes = new Set<number>();
   const inputs = [];
+  // 【補足】publicPlanExit: 単独の exit_plan_mode 呼び出しで、Turn が plan モードの承認選択を持つ場合。
+  // questionBatch: 単独の ask_user_question 呼び出し（質問は他のツールとバッチを共有できない）。
   const publicPlanExit =
     plan.calls.length === 1 &&
     plan.calls[0].call?.name === 'exit_plan_mode' &&
@@ -352,6 +431,8 @@ export async function readHostedApprovalContinuation(
     plan.calls.some((item) => item.call?.name === 'ask_user_question')
   )
     throw new Error('Saved question cannot share a tool batch.');
+  // 【補足】各呼び出しの検証。ordinal は calls 内の位置（approvalOrdinal との比較に使う）。
+  // キー数は基本 11、publicationId があれば +1、Hooks 計画なら hookResults で +1。
   for (const [ordinal, item] of plan.calls.entries()) {
     if (
       Object.keys(item).length !==
@@ -415,6 +496,9 @@ export async function readHostedApprovalContinuation(
       if (checked.kind !== kind || checked.schemaVersion !== 1)
         throw new Error('Invalid Hosted batch resource kind.');
     }
+    // 【補足】保存済み入力を読み、ハーネス/Runtime セッション ID が一致し、payloadJson の SHA-256 が
+    // requestDigest と一致することを確認する。さらにツール名と input の形、argsDigest を照合する
+    // （MCP ツールは Runtime 上では MANAGED_MCP_TOOL という単一ツール名で、operationId が runtimeCallId）。
     const bytes = await session.resources.read(item.inputRef);
     const saved = JSON.parse(bytes.toString('utf8')) as {
       harnessSessionId?: string;
@@ -465,6 +549,10 @@ export async function readHostedApprovalContinuation(
     ) as { name?: string };
     if (definition.name !== item.call.name)
       throw new Error('Saved tool definition conflicts.');
+    // 【補足】承認 Action を持つ呼び出しは、Action の options（v3: 承認、v4: 質問）と状態が計画と整合するか確認する。
+    // 例: stage 'approval' で approvalOrdinal より前の呼び出しは決定済みでなければならない、
+    // stage 'final' では requested のまま残る Action があってはならない、
+    // 拒否・期限切れ・取消の Action には refusal が記録されていなければならない、など。
     if (item.actionId) {
       const action = session.authority.action(item.actionId);
       if (!action) throw new Error('Original approval is missing.');
@@ -529,6 +617,17 @@ export async function readHostedApprovalContinuation(
   return { plan, parts, inputs };
 }
 
+// 【補足】Turn（promptId）の現在のジャーナル状態から、恢復に使うべき継続計画を探して読み込む。
+// 恢復対象でなければ undefined を返す。手順:
+//   1. ハーネス実行の認可が runnable で、チェックポイントのフェーズが before_model / await_action /
+//      model_output_committed のいずれかであること。
+//   2. 投影（project）したトランスクリプトから、この Turn の最新アシスタントメッセージを取り、
+//      functionCall を含み、かつ未回答（tool_result が無い）の呼び出しが残っていること。
+//   3. そのメッセージのコミット位置より後で、hosted.batch.planned イベント（バッチ計画）があればその planRef を使う。
+//   4. 無ければ、後ろから action.changed（tool_call, requested）を走査し、この Turn の呼び出しに対する
+//      承認 Action の continuationRef を使う（1 つでも continuationRef の無い承認があれば恢復不可）。
+//      `??=` は「未設定なら代入」なので、後ろから見て最初に見つかった（＝最新の）参照が採用される。
+//   5. 見つかった参照を readHostedApprovalContinuation() で厳密に検証して返す。
 export async function findHostedApprovalContinuation(
   session: ManagedSession,
   promptId: string,

@@ -36,7 +36,7 @@ type CoreToolName = (typeof ToolNames)[keyof typeof ToolNames];
  * §8-1). Exhaustive over core tool names so a new tool must be classified.
  *
  * 日本語
- * 読み取り専用の上限です。現在これを適用するのは、永続化した Agent Host セッション（`sourceType: '`agent`-host'`）と、session-agents に紐付いていない `agent` セッションだけです。session-agents のセッションには適用しません（計画 §8-1）。コアのツール名すべてを分類するため、新しいツールを追加した際にも分類が必要です。
+ * 読み取り専用の上限です。現在これを適用するのは、永続化した Agent Host セッション（`sourceType: 'agent-host'`）と、session-agents に紐付いていない `agent` セッションだけです。session-agents のセッションには適用しません（計画 §8-1）。コアのツール名すべてを分類するため、新しいツールを追加した際にも分類が必要です。
  */
 export const AGENT_TOOL_CLASSIFICATION = {
   [ToolNames.EDIT]: 'deny',

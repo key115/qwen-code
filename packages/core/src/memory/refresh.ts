@@ -41,7 +41,7 @@ export interface RefreshMemoryAfterWriteOptions {
   logContext?: string;
 }
 
-// 【補足】メモリ書き込みとみなすツール名の集合。ファイルを変更するツールは write_file と edit のみ。
+// 【補足】メモリ書き込みとみなすツール名の集合（write_file と edit の 2 つ）。
 const WRITE_TOOL_NAMES = new Set<string>([
   ToolNames.WRITE_FILE,
   ToolNames.EDIT,
@@ -122,8 +122,9 @@ export function didWriteManagedMemory(
 }
 
 // 【補足】プロジェクトルート直下のコンテキストファイル（QWEN.md など getAllMemoryFilenames() が返す名前）
-// への成功した書き込みがあったかを判定する。CLI 側ではこれが true のとき、管理メモリの
-// リフレッシュが走らなかった場合でもシステム指示（system instruction）の再読込を行う。
+// への成功した書き込みがあったかを判定する。CLI 側（use-llm-stream.ts）では、コンテキストファイル
+// 書き込み時のリフレッシュ設定（refreshContextFilesOnWriteRef）が有効でこれが true のとき、
+// refreshMemoryInstruction() でシステム指示（system instruction）を再読込する。
 export function didWriteProjectContextFile(
   candidates: readonly MemoryWriteCandidate[],
   projectRoot: string,
@@ -215,8 +216,8 @@ export async function refreshMemoryInstruction(
 
 // 【補足】本ファイルの主要エントリポイント。ツール実行結果の候補群を受け取り、
 // 管理メモリへの書き込みがあれば「索引再構築 → システム指示リフレッシュ」を行う。
-// 戻り値 true は「リフレッシュを実施した」ことを表し、呼び出し元はこれを見て
-// 二重リフレッシュ（didWriteProjectContextFile 経由）を避ける。全体を try/catch で包み、
+// 戻り値 true は「リフレッシュを実施した」ことを表す。use-llm-stream.ts ではこれが true なら
+// 旧来の save_memory 用リフレッシュを省略し、二重のリフレッシュを避けている。全体を try/catch で包み、
 // どんな失敗でも false を返すだけにして呼び出し元へ例外を伝播させない。
 export async function refreshMemoryAfterManagedWrite(
   config: Config,
@@ -224,7 +225,7 @@ export async function refreshMemoryAfterManagedWrite(
   options: RefreshMemoryAfterWriteOptions = {},
 ): Promise<boolean> {
   try {
-    // 【補足】typeof チェックはテスト用モック Config 等でメソッドが無い場合への防御。
+    // 【補足】【推測】typeof チェックは、メソッドを持たない Config（テスト用モック等）への防御。
     if (typeof config.isManagedMemoryAvailable !== 'function') {
       return false;
     }

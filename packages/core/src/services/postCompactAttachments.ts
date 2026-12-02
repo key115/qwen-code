@@ -512,8 +512,9 @@ export async function readFileSizeAdaptive(
  *
  * 埋め込む文字数の合計は POST_COMPACT_TOKEN_BUDGET × CHARS_PER_TOKEN が上限。
  * 予算を超えてしまうファイルは参照に格下げされる。
- * 【補足】ファイルは 1 つずつ順番に await して読む（並列にしない）。予算判定が読み込み順に
- * 依存するためと、中断シグナルを各ファイルの間で確認するため。
+ * 【補足】ファイルは 1 つずつ順番に await して読む（並列にしない）。各ファイルの前に中断シグナルを
+ * 確認し、予算は渡された順（新しい順）に消費される。並列にしないのは、予算判定を読み込み順に
+ * 依存させるためと考えられる【推測】。
  */
 export async function buildFileRestorationBlocks(
   filePaths: string[],

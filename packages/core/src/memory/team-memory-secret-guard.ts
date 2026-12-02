@@ -46,10 +46,10 @@ export function checkTeamMemorySecrets(
   return checkTeamMemoryContent(content);
 }
 
-/** Only for a no-follow backend that admits paths inside this workspace. （このワークスペース内のパスを受け付ける no-follow バックエンド専用。） */
 // 【補足】ファイルシステムサービスが textFileIo（ワークスペース限定・シンボリックリンク非追従の
 // バックエンド）を持つ場合に、checkTeamMemorySecrets の代わりに使われる（write-file.ts / edit.ts 参照）。
 // パス判定を「<workspaceRoot>/.qwen/team-memory 配下か」という単純な包含判定で行う。
+/** Only for a no-follow backend that admits paths inside this workspace. （このワークスペース内のパスを受け付ける no-follow バックエンド専用。） */
 export function checkWorkspaceTeamMemorySecrets(
   filePath: string,
   content: string,

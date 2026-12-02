@@ -38,6 +38,19 @@ import {
 } from './dialogs-shared.js';
 import type { ExtensionsStatusMessage } from './dialogs-extensions.js';
 
+// 【補足】このファイルの役割: OpenTUI 版 /extensions ダイアログの「Discover（発見）」タブ。
+// 登録済みマーケットプレイス（ソース）から入手可能なプラグイン一覧を取得し、検索・複数選択・詳細表示・
+// スコープ（user / project）選択を経てインストールする。
+// 呼び出し元: packages/cli/src/ui/opentui/dialogs-extensions.tsx の <OpenTuiExtensionDiscoverTab>。
+// 実際のインストールは props.install（= ExtensionAcquisition.tsx の useExtensionAcquisition().install）に委譲する。
+// 画面は 3 つのビューを持つ: list（一覧+検索）→ detail（1 件の詳細）/ scope-select（一括インストール先の選択）。
+// 非同期処理（取得・インストール・ブラウザ起動）の結果は、owner/sequence による「まだ有効か」の判定で
+// 古い結果を捨てる設計になっている。
+
+// 【補足】props の主な意味:
+//   isActive — このタブがキー入力を受け取るか / isCurrent — ダイアログ自体がまだ有効か
+//   reloadSignal — 値が変わると一覧を再取得する / marketplaceFilter — 特定マーケットプレイスへの絞り込み
+//   onLockChange — タブ切替などを禁止すべき状態（詳細表示中・インストール中）を親へ通知する
 export interface OpenTuiExtensionDiscoverTabProps {
   manager: ExtensionManager;
   cwd: string;
@@ -59,10 +72,14 @@ export interface OpenTuiExtensionDiscoverTabProps {
 type View = 'list' | 'detail' | 'scope-select';
 type Action = 'user' | 'project' | 'homepage' | 'back';
 type ActionItem = DialogListItem<Action> & { label: string };
+// 【補足】プラグインの一意キー。マーケットプレイス名とプラグイン名の組を JSON 文字列化して作る
+// （単純な連結だと区切り文字を含む名前で衝突しうるため）。
 const keyOf = (plugin: DiscoveredPlugin) =>
   JSON.stringify([plugin.marketplaceName, plugin.name]);
+// 【補足】外部由来の文字列を表示前に無害化する: URL 内の認証情報を伏せ、端末制御文字を除去する。
 const safe = (value: string) =>
   sanitizeTerminalLine(redactUrlCredentials(value));
+// 【補足】インストール数を 1.2K / 3M のような短縮表記にする（末尾の .0 は削る）。
 function formatInstalls(count?: number): string | null {
   if (typeof count !== 'number' || !Number.isFinite(count)) return null;
   if (count >= 1_000_000)
@@ -79,6 +96,8 @@ export function OpenTuiExtensionDiscoverTab(
   const latest = useRef(props);
   latest.current = props;
   const mounted = useRef(true);
+  // 【補足】owner は manager / cwd / isCurrent の組。いずれかが変わったら新しいオブジェクトに差し替え、
+  // 非同期処理は開始時に捕捉した owner と現在の owner を alive() で比較して、古い処理の反映を防ぐ。
   const owner = useRef({
     manager: props.manager,
     cwd: props.cwd,
@@ -125,6 +144,8 @@ export function OpenTuiExtensionDiscoverTab(
   const line = useLineEdit(query, setQuery);
   const { width, height } = useTerminalDimensions();
   const contentWidth = Math.max(1, dialogContentWidth(width));
+  // 【補足】検索語（名前・マーケットプレイス名・説明の部分一致、大文字小文字無視）と
+  // マーケットプレイスの絞り込みを適用した表示用一覧。
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
     return plugins.filter(
@@ -152,6 +173,9 @@ export function OpenTuiExtensionDiscoverTab(
     setCursor(index);
   }, []);
 
+  // 【補足】プラグイン一覧を取得する。refresh=true ならキャッシュを使わず再取得し、成功を通知する。
+  // fetchSequence で最新の呼び出しだけを反映する（古いリクエストの結果は破棄）。
+  // 戻り値は失敗時のエラーメッセージ（reportFailure=false のとき呼び出し側が自分で扱うため）。
   const load = useCallback(
     async (refresh = false, reportFailure = true) => {
       const captured = owner.current;
@@ -191,6 +215,7 @@ export function OpenTuiExtensionDiscoverTab(
     [alive],
   );
 
+  // 【補足】アンマウント時は fetchSequence を進めて、進行中の取得結果を無効化する。
   useEffect(() => {
     mounted.current = true;
     return () => {
@@ -199,6 +224,7 @@ export function OpenTuiExtensionDiscoverTab(
       fetchSequence.current++;
     };
   }, []);
+  // 【補足】owner（manager/cwd/isCurrent）が変わったら全状態を初期化し、一覧を再取得する。
   const loadedOwner = useRef(owner.current);
   useEffect(() => {
     if (loadedOwner.current !== owner.current) {
@@ -217,6 +243,8 @@ export function OpenTuiExtensionDiscoverTab(
       changeView('list');
     }
     // Install owns its own final refresh; a permission body may temporarily hide this tab.
+    // インストール処理は最後に自分で再取得する。インストール中は権限確認の表示がこのタブを
+    // 一時的に隠すことがある（そのため再マウント時に重複取得しない）。
     if (!mutating.current) void load();
   }, [
     props.manager,
@@ -254,6 +282,8 @@ export function OpenTuiExtensionDiscoverTab(
     return () => onFooter(null);
   }, [footer, onFooter]);
 
+  // 【補足】一括インストールの開始: チェック済みかつ未インストールのものを対象とし、
+  // 無ければカーソル位置の 1 件を対象にする。その後スコープ選択ビューへ移る。
   const beginBatch = () => {
     const targets = plugins.filter(
       (plugin) => checkedRef.current.has(keyOf(plugin)) && !plugin.installed,
@@ -272,6 +302,12 @@ export function OpenTuiExtensionDiscoverTab(
     changeView('scope-select');
   };
 
+  // 【補足】対象プラグインを 1 件ずつ順番にインストールする（並列ではない。権限確認 UI が 1 つずつしか出せないため【推測】）。
+  // 1. 進行中の取得を無効化し、ロック状態にする
+  // 2. 各プラグインの結果を成功 / 警告 / 失敗に分類して集計する
+  // 3. 成功分を installed: true にし、チェックを解除する
+  // 4. 一覧を再取得し、集計結果をステータスとして通知する
+  // 途中で alive() が false になったら（ダイアログが閉じられた等）以降の反映をやめる。
   const runInstall = async (
     targets: DiscoveredPlugin[],
     scope: 'user' | 'project',
@@ -356,6 +392,7 @@ export function OpenTuiExtensionDiscoverTab(
       changeView(errors.length && origin === 'detail' ? 'detail' : 'list');
     } finally {
       // A stale owner cannot unlock or repaint its successor.
+      // 古くなった owner は、後継の状態をロック解除したり再描画したりしてはならない。
       if (alive(captured)) {
         mutating.current = false;
         setInstalling(false);
@@ -363,6 +400,9 @@ export function OpenTuiExtensionDiscoverTab(
     }
   };
 
+  // 【補足】ホームページをブラウザで開く。http/https 以外のスキーム（file: や任意のアプリ起動 URL）は
+  // OS のハンドラーに渡さず拒否する（拡張機能の作者が任意の URL を指定できるため、セキュリティ上の制限）。
+  // テスト環境では実際には開かず、開く予定の URL を通知するだけにする。
   const openHomepage = async () => {
     const captured = owner.current;
     if (!detail?.homepage || !alive(captured) || openingRef.current) return;
@@ -371,7 +411,7 @@ export function OpenTuiExtensionDiscoverTab(
     try {
       protocol = new URL(homepage).protocol;
     } catch {
-      /* Invalid URLs never reach an OS handler. */
+      /* Invalid URLs never reach an OS handler. （不正な URL は OS のハンドラーに決して渡さない。） */
     }
     if (protocol !== 'http:' && protocol !== 'https:') {
       latest.current.onStatus({
@@ -405,6 +445,8 @@ export function OpenTuiExtensionDiscoverTab(
     }
   };
 
+  // 【補足】detail / scope-select ビューで表示する操作の選択肢。
+  // 未インストールなら user / project へのインストール、ホームページがあれば「開く」、最後に「戻る」。
   const actions: ActionItem[] = useMemo(() => {
     const action = (value: Action, label: string): ActionItem => ({
       key: value,
@@ -442,6 +484,8 @@ export function OpenTuiExtensionDiscoverTab(
     props.availableTerminalHeight ?? height,
   );
   // Parent subtracts its actual status margin/wrapped text before passing this region.
+  // 親コンポーネントは、この領域の高さを渡す前に実際のステータス表示の余白・折り返し行数を差し引いている。
+  // 【補足】一覧の各項目は 3 行（名前行・説明行・余白）を使うので、行数を 3 で割って表示件数を求める。
   const listChrome = {
     fixed: 8,
     runs: [
@@ -462,6 +506,7 @@ export function OpenTuiExtensionDiscoverTab(
     { label: t('Agents'), names: detail?.components?.agents },
     { label: t('MCP servers'), names: detail?.components?.mcpServers },
   ].filter((item) => item.names?.length);
+  // 【補足】インストール前に必ず表示する信頼性の警告（拡張機能は MCP サーバー等の任意コードを含みうる）。
   const warning = t(
     '⚠ Make sure you trust an extension before installing, updating, or using it. We cannot verify what MCP servers, files, or other software an extension includes, or that it works as intended. See the extension homepage for more information.',
   );
@@ -502,6 +547,7 @@ export function OpenTuiExtensionDiscoverTab(
   const scopeHeading = t('Install {{count}} extension(s) to which scope?', {
     count: String(scopeTargets.length),
   });
+  // 【補足】詳細本文に割り当てる行数 = 本文の必要行数と「領域の高さ − 操作リスト等の固定部分」の小さい方。
   const detailBodyRows = Math.min(
     chromeRows({
       fixed: Math.max(0, detailGroups.length - 1),
@@ -530,6 +576,7 @@ export function OpenTuiExtensionDiscoverTab(
     actions.length,
     actions.length,
   );
+  // 【補足】カーソルが常に表示範囲に収まるようスクロール位置を調整する。
   useEffect(() => {
     setScrollOffset((previous) => {
       const top = Math.min(
@@ -555,6 +602,8 @@ export function OpenTuiExtensionDiscoverTab(
     resyncKey: `${view}:${detailKey}`,
     maxItemsToShow: actionWindow.maxItemsToShow,
     onSelect: (action) => {
+      // 【補足】非アクティブ・無効・処理中・ビュー不一致、または詳細本文が 2 行未満（警告が読めない）
+      // のときは操作を受け付けない。
       if (
         !latest.current.isActive ||
         !alive(owner.current) ||
@@ -580,6 +629,9 @@ export function OpenTuiExtensionDiscoverTab(
     },
   });
 
+  // 【補足】一覧ビューのキー操作: ↑↓/Ctrl+P/N で移動（循環）、Enter で詳細表示（チェックがあれば一括インストール）、
+  // Space でチェック切替、Ctrl+R で再取得、その他の印字可能キーは検索欄へ入力。
+  // 詳細ビューでは PageUp/PageDown で本文スクロール、Esc で一覧へ戻る。
   useFocusedKeyboard(props.isActive, (event) => {
     if (
       !latest.current.isActive ||
@@ -657,6 +709,7 @@ export function OpenTuiExtensionDiscoverTab(
     () => filtered.map((plugin) => ({ key: keyOf(plugin), value: plugin })),
     [filtered],
   );
+  // 【補足】検索欄の表示: キャレットが常に見えるよう、幅を超える分はキャレットより前を先頭から削る。
   const spans = caretSpans({ ...endOfLine(query), cursor: line.caret });
   const queryWidth = Math.max(0, contentWidth - 6);
   let beforeCaret = sanitizeTerminalLine(spans.before);
@@ -686,6 +739,7 @@ export function OpenTuiExtensionDiscoverTab(
     />
   );
 
+  // 【補足】以下、状態に応じた描画の分岐: 読み込み中 → スコープ選択 → 詳細 → 空 → 一覧。
   if (loading) return <text fg={C.dim}>{t('Discovering extensions...')}</text>;
   if (view === 'scope-select')
     return (

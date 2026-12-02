@@ -15,7 +15,8 @@ import type { WorkflowAncestorTrustProvider } from '../../config/config.js';
 // - packages/core/src/agents/runtime/workflow-saved.ts（config.getWorkflowAncestorTrustProvider?.() を渡して呼ぶ）
 // - packages/cli/src/serve/workflow-ancestor-trust.ts
 // provider（信頼判定関数）の実装: packages/cli/src/config/trustedFolders.ts の
-// createLocalWorkflowAncestorTrustProvider()、ACP 経由なら packages/cli/src/acp-integration/workflow-ancestor-trust.ts。
+// createLocalWorkflowAncestorTrustProvider()、ACP 経由なら packages/cli/src/acp-integration/workflow-ancestor-trust.ts の
+// createParentWorkflowAncestorTrustProvider()。
 
 // 【補足】処理手順:
 // 1. provider が無ければ祖先は一切使わない（空配列）。

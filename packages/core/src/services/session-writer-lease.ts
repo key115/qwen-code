@@ -26,9 +26,11 @@ import {
 //   外部（別プロセス・手作業）による改変を検出したら SessionTranscriptChangedError で書き込みを拒否する。
 // - 正常終了時はロックを「sealed（封印）」状態にし、最終的なトランスクリプトのハッシュを証明として残す。
 //   次の取得者はその証明と実ファイルが一致すれば安全に引き継げる。
-// - スキーマ 1/2 は通常 CLI 用、スキーマ 3 は Managed（daemon が管理するコミット列ログ）用。
+// - スキーマ 1/2 は通常（baseline）の書き込み側用、スキーマ 3 は Managed（コミット連番とコミット証明を持つログ）用。
 // 主な利用者: packages/core/src/services/chatRecordingService.ts（記録の追記）、
-// daemon / ACP 側のセッション起動処理。テストは session-writer-lease.test.ts（子プロセスで競合を再現）。
+// packages/core/src/services/sessionService.ts、packages/core/src/config/config.ts、
+// packages/core/src/managed-runtime/local-managed-session-writer.ts（Managed 用の取得）。
+// テストは session-writer-lease.test.ts（子プロセスで競合を再現）。
 
 // 【補足】ロックファイルのスキーマ番号と、リトライ・バッファ関連の定数。
 // O_NOFOLLOW: シンボリックリンクを辿らずに開く（リンク差し替え攻撃の防止）。
@@ -677,7 +679,8 @@ function parseLinuxProcessStartBootId(
 // 判定は安全側（迷ったら live）に倒す。live と判定されたロックは奪えないため、誤って
 // 生きている別プロセスのトランスクリプトに同時書き込みする事故を防ぐ。
 // 手順: 1) 別ホストなら live  2) Linux では同じブート・同じ PID 名前空間でなければ live
-//       3) PID が存在しなければ stale  4) 起動時刻 ID が記録と違えば PID 再利用とみなし stale
+//       3) PID が存在しなければ stale  4) 起動時刻 ID が記録に無い・現在値を取得できなければ live、
+//       記録と違えば PID 再利用とみなし stale
 async function lockStateForRecord(
   record: ActiveLockRecord,
   raw: string,
@@ -2788,8 +2791,8 @@ export class SessionWriterLease {
   }
 
   // 【補足】ロックファイルを O_NOFOLLOW で開いて fstat し、パス側の lstat と同一実体であることを
-  // 内容読み取りの前後で確認したうえで dev/ino を返す（同期 API 版。プロセス終了時の後始末など
-  // await できない場面からも呼べるようにするため【推測】）。
+  // 内容読み取りの前後で確認したうえで dev/ino を返す（同期 API 版）。
+  // 同期メソッドの assertCleanupOwned() と finishAcquisition() から呼ばれる。
   private readVerifiedLockIdentity(): { dev: bigint; ino: bigint } {
     let descriptor: number;
     try {

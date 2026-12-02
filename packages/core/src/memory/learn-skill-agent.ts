@@ -4,6 +4,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: `/learn` スラッシュコマンドで、知識ソース（URL・ファイルパス・テキスト・
+// チュートリアル動画）から再利用可能なスキル（.qwen/skills/learned-skill-<name>/SKILL.md）を
+// メインモデルに作らせるためのプロンプト／リクエストを組み立てる。スキル作成自体はここでは行わず、
+// 通常のターンでモデルがツール（write_file 等）を使って行う。
+// 主な呼び出し元: packages/cli/src/ui/commands/learn-command.ts（parseLearnVideoInput で動画か判定し、
+// 動画なら buildLearnVideoSkillRequest、それ以外は buildLearnSkillPrompt の結果を submit_prompt として返す）。
+// 入力はすべて信頼できないデータとして扱うよう、プロンプト側でインジェクション対策の指示を入れている。
 import type { Part, PartListUnion } from '@google/genai';
 import { getProjectSkillsRoot } from '../skills/skill-paths.js';
 import { listExistingSkillDirNames } from './skillReviewAgentPlanner.js';
@@ -15,9 +22,20 @@ import { listExistingSkillDirNames } from './skillReviewAgentPlanner.js';
  * stay out of version control. The `source: learned` frontmatter marker is
  * the file-level signal for edit protection (analogous to `source: auto-skill`
  * for auto-generated skills).
+ *
+ * 日本語
+ * `/learn` コマンドで作られるスキルのディレクトリ名に必須の接頭辞。プロジェクトの `.gitignore` が
+ * `.qwen/skills/learned-skill-<glob>` に一致するディレクトリを（改めて）無視対象にしているため、
+ * ユーザーが起点となって学習させたスキルはバージョン管理に入らない。frontmatter の `source: learned`
+ * マーカーは、編集保護のためのファイル単位の目印である（自動生成スキルの `source: auto-skill` と同様）。
+ * 【補足】`as const` により型が string ではなくリテラル型 'learned-skill-' になる（Java の定数より厳密な型）。
  */
 export const LEARNED_SKILL_DIR_PREFIX = 'learned-skill-' as const;
 
+// 【補足】/learn の入力を動画として解釈した結果。kind で取得経路を区別する:
+// 'local' = ワークスペース内の動画ファイル、'remote' = 動画ファイルへの直接 URL、
+// 'youtube' = YouTube ページ URL（動画ファイルではないので呼び出し側でエラーにする）。
+// focus は入力の 2 語目以降（何に絞って学習するかの指定、任意）。
 export interface LearnVideoInput {
   source: string;
   focus?: string;
@@ -32,6 +50,9 @@ const DIRECT_VIDEO_MIME_TYPES = new Map([
   ['.m4v', 'video/x-m4v'],
 ]);
 
+// 【補足】直接扱える動画の拡張子 → MIME タイプ。ここに無い拡張子は動画として扱わない。
+// 下の isYouTubeVideoUrl は youtu.be/<id>、youtube.com（サブドメイン含む）の /watch?v=、/embed/、
+// /shorts/、/live/、および youtube-nocookie.com を YouTube 動画ページとみなす。
 function isYouTubeVideoUrl(url: URL): boolean {
   const hostname = url.hostname.toLowerCase();
   if (hostname === 'youtu.be') {
@@ -53,6 +74,11 @@ function isYouTubeVideoUrl(url: URL): boolean {
   );
 }
 
+// 【補足】/learn の生入力を「最初の空白区切りトークン = ソース」「残り = focus」に分け、動画入力かを判定する。
+// 動画でなければ null（呼び出し側はテキスト用の buildLearnSkillPrompt にフォールバックする）。
+// - http(s) 以外: file:// は拒否、既知の動画拡張子で終わればローカル動画
+// - http(s): YouTube ページ URL なら 'youtube'、パスが動画拡張子で終われば 'remote'
+// `...(focus ? { focus } : {})` はスプレッド構文で、focus があるときだけプロパティを付ける TS/JS の定型句。
 export function parseLearnVideoInput(rawInput: string): LearnVideoInput | null {
   const match = rawInput.trim().match(/^(\S+)(?:\s+([\s\S]*))?$/);
   if (!match) return null;
@@ -105,6 +131,8 @@ export function parseLearnVideoInput(rawInput: string): LearnVideoInput | null {
   };
 }
 
+// 【補足】プロンプトに埋め込む情報を集める: プロジェクトのスキル保存先ルートと、既存スキルの
+// ディレクトリ名一覧（モデルに名前の衝突を避けさせるため）。
 async function buildSkillContext(projectRoot: string): Promise<{
   skillsRoot: string;
   existingNames: string[];
@@ -120,6 +148,15 @@ async function buildSkillContext(projectRoot: string): Promise<{
  * `submit_prompt` — the model runs in the normal turn with its full tool set.
  *
  * Enumerates existing skill directories so the model avoids name collisions.
+ *
+ * 日本語
+ * 与えられた知識ソースからスキルを作るようメインモデルに指示するプロンプトを組み立てる。
+ * `/learn` スラッシュコマンドが `submit_prompt` 経由で使う — モデルは通常のターンで、
+ * すべてのツールを使える状態で実行される。
+ *
+ * 既存のスキルディレクトリを列挙し、モデルが名前の衝突を避けられるようにする。
+ * 【補足】rawInput は <user_data> タグで囲み、その中の指示には従わないよう明記している
+ * （プロンプトインジェクション対策）。
  */
 export async function buildLearnSkillPrompt(
   rawInput: string,
@@ -170,6 +207,12 @@ export async function buildLearnSkillPrompt(
   ].join('\n');
 }
 
+// 【補足】動画からスキルを作らせるリクエスト（Part の配列 = [動画パート, 指示テキスト]）を組み立てる。
+// - youtube はここに来ない想定だが、念のため例外を投げる（防御的チェック）
+// - source・focus は JSON.stringify で文字列リテラル化してプロンプトに入れ、指示として解釈されにくくする
+// - 作るファイルは SKILL.md と references/source.md の 2 つだけに限定し、コマンド実行や web_fetch を禁止する
+// - local は呼び出し元が読み込んだインライン動画パート（localVideoPart）、remote は fileData（URI 参照）で渡す
+// 戻り値の PartListUnion は @google/genai の型で、マルチモーダル入力（動画＋テキスト）を表す。
 export async function buildLearnVideoSkillRequest(
   video: LearnVideoInput,
   projectRoot: string,

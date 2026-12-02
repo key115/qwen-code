@@ -4,6 +4,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: 自動メモリ抽出の実処理を行うサブエージェント（forked agent）を起動する。
+// メインの会話履歴（cache-safe params に保存された直近の履歴）を引き継いだ「分岐した」エージェントに、
+// プロジェクト/ユーザーのメモリディレクトリへの読み書きだけを許可して、残すべき事実をメモリファイルに書かせる。
+// 実行後は書き込まれたファイルパスから、更新されたメモリ種別（topic）とスコープを逆算する。
+// 主な呼び出し元: packages/core/src/memory/extract.ts の runAutoMemoryExtract()。
+
 import { realpathSync } from 'node:fs';
 import type { Config } from '../config/config.js';
 import { createDebugLogger } from '../utils/debugLogger.js';
@@ -42,10 +48,14 @@ import {
   stripSystemReminderBlocks,
 } from '../core/environmentContext.js';
 
+// 【補足】既存メモリの一覧をタスクプロンプトに載せる際、各本文を切り詰める最大文字数。
 const MAX_TOPIC_SUMMARY_CHARS = 280;
 
 const debugLogger = createDebugLogger('AUTO_MEMORY_EXTRACTION_AGENT');
 
+// 【補足】抽出エージェントのシステムプロンプト。「ユーザーが述べた永続的な事実だけを抽出」「明示的な規則は原文どおり」
+// 「1 ファイル 1 事実」「一時的・推測的な内容は保存しない」「リポジトリのコードは調べない」などの規則を定め、
+// 末尾にメモリ種別・保存しないもの・カテゴリ・ファイル形式の例を prompt.ts から差し込む。
 const EXTRACTION_AGENT_SYSTEM_PROMPT = [
   'You are now acting as the managed memory extraction subagent for an AI coding assistant.',
   '',
@@ -84,11 +94,13 @@ const EXTRACTION_AGENT_SYSTEM_PROMPT = [
   ...MEMORY_FRONTMATTER_EXAMPLE,
 ].join('\n');
 
+// 【補足】抽出エージェント実行の結果。extract.ts がインデックス再構築・カーソル更新の判断に使う。
+// failure.reconcileAll=true は「どこまで書かれたか不明なので、両スコープのインデックスをディスクから作り直す必要がある」ことを示す。
 export interface AutoMemoryExtractionExecutionResult {
   touchedTopics: AutoMemoryType[];
-  /** True when at least one file inside the project-level memory root was written/edited. */
+  /** True when at least one file inside the project-level memory root was written/edited. （プロジェクトレベルのメモリルート内のファイルが 1 つ以上書き込み・編集されたとき true。） */
   touchedProjectScope: boolean;
-  /** True when at least one file inside the user-level memory root was written/edited. */
+  /** True when at least one file inside the user-level memory root was written/edited. （ユーザーレベルのメモリルート内のファイルが 1 つ以上書き込み・編集されたとき true。） */
   touchedUserScope: boolean;
   systemMessage?: string;
   hasToolActivity: boolean;
@@ -100,6 +112,14 @@ export interface AutoMemoryExtractionExecutionResult {
  * Drop runtime reminders and hidden reasoning while preserving tool traffic,
  * which tells the extractor when the turn only read existing memory.
  * The resulting history must end with a model text message.
+ *
+ * 日本語
+ * 実行時のリマインダー（system-reminder）と隠れた推論（thought）を取り除き、ツールのやり取りは残します。
+ * ツールのやり取りがあると、そのターンが既存メモリを読んだだけかどうかを抽出器が判断できます。
+ * 結果の履歴は、モデルのテキストメッセージで終わらなければなりません。
+ * 【補足】LLM API はユーザー/モデルの発言が交互であることや、functionCall に対応する functionResponse があることを
+ * 要求するため、末尾がモデルの未応答のツール呼び出しなら擬似的な応答（'Background extraction started.'）と
+ * 'Acknowledged.' を補い、末尾がユーザーなら 'Acknowledged.' を補う。この後にタスクプロンプトがユーザー発言として続く。
  */
 function buildAgentHistory(history: Content[]): Content[] {
   const sanitized = history.flatMap((message) => {
@@ -134,12 +154,19 @@ function buildAgentHistory(history: Content[]): Content[] {
   // the most recent content and can also leave an earlier `functionCall`
   // dangling at the tail. Appending the model ack satisfies the same
   // user/model alternation the task prompt needs without discarding anything.
+  //
+  // 日本語
+  // 末尾は `user` のターン（未回答のプロンプト、またはツールの応答）です。上のサニタイズでメッセージ全体が
+  // 消えることがあるので、このターンが抽出のきっかけになったターンである可能性があります。これを取り除くと、
+  // 抽出器は気付かないまま最新の内容を失い、さらに以前の `functionCall` が末尾で宙に浮くこともあります。
+  // モデルの了解応答を追加すれば、何も捨てずに、タスクプロンプトが必要とするユーザー/モデルの交互の並びを満たせます。
   return [
     ...sanitized,
     { role: 'model' as const, parts: [{ text: 'Acknowledged.' }] },
   ];
 }
 
+// 【補足】空白を正規化したうえで maxChars 文字に切り詰め、切った場合は末尾に「…」を付ける。
 function truncate(text: string, maxChars: number): string {
   const normalized = text.replace(/\s+/g, ' ').trim();
   if (normalized.length <= maxChars) {
@@ -148,6 +175,8 @@ function truncate(text: string, maxChars: number): string {
   return `${normalized.slice(0, maxChars).trimEnd()}…`;
 }
 
+// 【補足】既存メモリの要約一覧（タイトル・説明・スコープ・種別・パス・本文の冒頭）と、キーワード語彙のスナップショットを作り、
+// タスクプロンプトに埋め込む。エージェントが重複したメモリを作らないための参考情報。
 async function buildExistingMemoryContext(
   projectRoot: string,
   owner?: ProjectMemoryOwner,
@@ -162,6 +191,15 @@ async function buildExistingMemoryContext(
   // User-level scan is best-effort: a read failure on `~/.qwen/memories/`
   // must not deny the extraction agent its view of existing project-level
   // memories (which it uses to avoid creating duplicates).
+  //
+  // 日本語
+  // recall（recall.ts）や forget（forget.ts）と違い、意図的に上限を設けています。すべての文書は下で抽出エージェントの
+  // タスクプロンプトに書き出されるので、上限のないスキャンではプロンプトが際限なく大きくなります。上限を超えた分にも
+  // エージェントは到達できます（read_file/grep/glob/ls を持っているため）。
+  // ユーザーレベルのスキャンはベストエフォートです。`~/.qwen/memories/` の読み取りに失敗しても、抽出エージェントから
+  // 既存のプロジェクトレベルのメモリ（重複作成を避けるために使う）の一覧を奪ってはいけません。
+  // 【補足】件数の上限は呼び出し先にある: scanAutoMemoryTopicDocuments / scanUserAutoMemoryTopicDocuments
+  // （structured-scan.ts）は uncapped 指定なしで走査するため、MAX_SCANNED_MEMORY_FILES（200 件）で打ち切られる。
   const [projectDocs, userDocs] = await Promise.all([
     scanAutoMemoryTopicDocuments(projectRoot, owner),
     scanUserAutoMemoryTopicDocuments().catch((error: unknown) => {
@@ -200,6 +238,9 @@ async function buildExistingMemoryContext(
   };
 }
 
+// 【補足】抽出エージェントへのタスクプロンプト（ユーザー発言として渡される）を組み立てる。
+// 2 つの書き込み先（ユーザーメモリ / プロジェクトメモリ）、今日の日付、使えるツールと効率的な使い方
+// （読み取りをまとめて並列に → 書き込みをまとめて並列に）、pinned/ の保護、既存メモリ一覧を含む。
 function buildTaskPrompt(
   projectMemoryRoot: string,
   userMemoryRoot: string,
@@ -218,6 +259,11 @@ function buildTaskPrompt(
     // and the per-turn refresh). Passing extraHistory also suppresses the
     // fork's own env bootstrap, so the date has to be stated here or the
     // "convert relative dates to absolute ones" instruction is unanswerable.
+    //
+    // 日本語
+    // 引き継いだ履歴からは上で `<system-reminder>` ブロックが取り除かれており、モデルに日付が届くのはそこだけです
+    // （起動時の前置きとターンごとの更新）。また extraHistory を渡すと、フォーク自身の環境情報の初期投入も抑止されます。
+    // そのため、ここで日付を明示しないと「相対的な日付を絶対的な日付に変換する」という指示に答えられません。
     `Today's date is ${formatDateForContext()} — use it to turn any relative date in the history into an absolute one before saving.`,
     '',
     'Available tools in this run: `read_file`, `grep_search`, `glob`, and `write_file`/`edit` for paths inside EITHER managed memory directory above.',
@@ -248,6 +294,12 @@ function buildTaskPrompt(
  * Derive which memory topics + scopes were touched from the list of file
  * paths written during the agent run. Avoids requiring JSON output from
  * the agent.
+ *
+ * 日本語
+ * エージェントの実行中に書き込まれたファイルパスの一覧から、どのメモリ種別（topic）とスコープが
+ * 更新されたかを導きます。エージェントに JSON 出力を要求せずに済みます。
+ * 【補足】writesOnly=true のときは MEMORY.md と .md 以外のファイルを無視する。パスの先頭ディレクトリ名
+ * （user/feedback/project/reference）がメモリ種別になる。
  */
 function touchedTopicsFromFilePaths(
   filePaths: string[],
@@ -260,6 +312,11 @@ function touchedTopicsFromFilePaths(
 } {
   // Receipts contain the tool argument. Resolve aliases to the actual store,
   // then normalize both separator styles for Windows tool calls.
+  //
+  // 日本語
+  // 記録（receipt）にはツールの引数がそのまま入っています。別名（シンボリックリンク等）を実際の保存先に解決し、
+  // Windows のツール呼び出しに備えて両方の区切り文字の形式を正規化します。
+  // 【補足】実パスでルートを判定できなければ、リテラルのパスでも判定する（存在しないファイルでも数えられるように）。
   const canon = (value: string): string => value.replace(/\\/g, '/');
   const realPath = (value: string): string => {
     try {
@@ -328,6 +385,24 @@ function touchedTopicsFromFilePaths(
  *
  * When neither proof holds (curation dropped an invalid model turn inside the
  * slice), the slice passes through whole — a duplicate, never a loss.
+ *
+ * 日本語
+ * #13004: 保留されたスキップ済みの部分（slice）と、取得した末尾部分（tail）は同じ現在の履歴から来ており、
+ * 通常は tail がまだ slice を含んでいます。スキップの範囲（tail の半分以下）のため、これは例外ではなく一般的なケースです。
+ * 両者をそのまま連結すると、それらのターンを二重にフォークへ渡してしまいます。slice は生（raw）で、tail は整形・
+ * 軽量化（slimming）済みなので、生のオフセットやエントリ全体の一致では「含まれているか」を判定できません。
+ * 呼び出し元は slice を取得時と全く同じ方法で軽量化し、両側のパート（part）を平坦化した列の上で包含関係を
+ * 証明します。整形は隣接するユーザーエントリを結合しますが、それらのパートを書き換えることはありません:
+ *
+ * - tail が slice より前から始まる場合（終了時フラッシュの形で、tail が短い履歴全体のとき）: slice 全体が
+ *   tail の中に連続して現れるので、slice を丸ごと捨てます。
+ * - tail が slice の途中から始まる場合: slice のいずれかのエントリから始まる接尾部分が tail の接頭部分になります。
+ *   重なり全体が一致しなければならないので、たまたま同じ値が 1 つ繰り返されただけで、tail が持っていない
+ *   ターンを切り落とすことはありません。
+ *
+ * どちらの証明も成り立たないとき（整形が slice 内の無効なモデルのターンを落とした場合）は、slice をそのまま
+ * 通します。重複はしても、決して失いません。
+ * 【補足】戻り値は「tail に含まれていない slice の先頭部分」。runAutoMemoryExtractionByAgent() で tail の前に連結される。
  */
 function uncoveredParkedPrefix(
   skippedHistory: Content[],
@@ -342,6 +417,12 @@ function uncoveredParkedPrefix(
   // proof it falls in, failing safe toward a duplicate. Arguments keep the
   // key injective: two `read_file` calls on different paths are not the same
   // turn.
+  //
+  // 日本語
+  // テキスト、ツール名、ツール引数、メディアのデータは、取得時の浅いコピー（shallow copy）でも変化せずに残ります。
+  // そのどれも持たないパートには安定したキーが無く、そのパートを含む証明はすべて不成立になり、
+  // 安全側（重複する側）に倒れます。引数をキーに含めることでキーの単射性を保ちます。異なるパスに対する
+  // 2 回の `read_file` 呼び出しは同じターンではありません。
   const partKey = (part: NonNullable<Content['parts']>[number]): string => {
     if (typeof part.text === 'string') return `text:${part.text}`;
     if (part.functionCall) {
@@ -398,6 +479,13 @@ function uncoveredParkedPrefix(
   return skippedHistory;
 }
 
+// 【補足】抽出エージェントの実行本体。手順:
+// 1. メインのターン完了時に保存された cache-safe params（直近の履歴等）を取得。無ければ例外
+// 2. スキップされた保留分を軽量化し、tail に含まれない部分だけを前に連結してエージェントに渡す履歴を作る
+// 3. 既存メモリの一覧を作り、メモリディレクトリに読み書きを限定した設定（scopedConfig）を作る
+// 4. runForkedAgent() で実行（既定 5 ターン・2 分）。例外は catch して status 'rejected' に変換する
+// 5. 書き込まれたパスから更新された種別・スコープを、読み書きしたパスからエージェントの関与（extractorEngaged）を求める
+// `...(cond && {...})` は「条件が真のときだけプロパティを追加する」スプレッド構文の慣用句。
 export async function runAutoMemoryExtractionByAgent(
   config: Config,
   projectRoot: string,
@@ -416,6 +504,10 @@ export async function runAutoMemoryExtractionByAgent(
   // Render the parked slice as the capture rendered the tail: the same
   // placeholders keep stripped media from shipping again, and let media
   // entries prove coverage.
+  //
+  // 日本語
+  // 保留された部分を、取得時に tail を描画したのと同じ方法で描画します。同じプレースホルダーを使うことで、
+  // 取り除いたメディアを再び送らずに済み、メディアのエントリでも包含関係を証明できます。
   const parked = slimCompactionInput(
     skippedHistory,
     config.getEffectiveInputModalities(),
@@ -442,6 +534,13 @@ export async function runAutoMemoryExtractionByAgent(
       // history and read_file/grep_search over the whole filesystem. Reads inside
       // both managed memory roots stay allowed, and `buildExistingMemoryContext`
       // above runs in the parent, so this does not narrow the parent's own scan.
+      //
+      // 日本語
+      // この読み取り専用メモリの仕事で、兄弟の 2 つのメモリエージェント（remember.ts、user-dream-agent-planner.ts）が
+      // 渡しているのと同じ読み取りの制限です。タスクプロンプトはすでにリポジトリのコードを調べることを禁じていますが、
+      // これが無いと、引き継いだ（信頼できない）履歴とファイルシステム全体に対する read_file/grep_search の間に
+      // 立ちはだかるのはプロンプトだけになってしまいます。両方の管理メモリルート内の読み取りは許可されたままです。
+      // また上の `buildExistingMemoryContext` は親で実行されるので、親自身のスキャンを狭めることはありません。
       restrictReadsToMemoryPaths: true,
     },
     owner,
@@ -473,6 +572,10 @@ export async function runAutoMemoryExtractionByAgent(
   if (result.status === 'rejected') {
     // A thrown fork does not return receipts, including when it rejects after
     // a write. The caller can still reconcile both stores from disk.
+    //
+    // 日本語
+    // 例外を投げたフォークは記録（どのファイルを読み書きしたか）を返しません。書き込みの後で reject した場合も同様です。
+    // 呼び出し元は、それでもディスクから両方の保存先を整合させ直せます（reconcileAll）。
     return {
       touchedTopics: [],
       touchedProjectScope: false,

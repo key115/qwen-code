@@ -332,7 +332,8 @@ function createActiveToolUsageFilter(
 }
 
 // 【補足】クエリトークンごとに、文書のどこに含まれるかで加点する語彙スコア:
-//   タイトル +4、説明 +3、キーワード +4、利用シナリオ +3、本文 +1（構造化モードでは CJK バイグラムは
+//   タイトル +4、説明 +3、キーワード +4・利用シナリオ +3（この 2 つは useStructuredMetadata=true のときのみ）、
+//   本文 +1（構造化モードでは CJK バイグラムは
 //   本文で数えない。偶然の一致が多すぎるため【推測】）。
 // 1 点以上なら、種別の手がかり語による加点（最大 +2）を足す。0 点なら 0 を返す（無関係）。
 // タイトルと同じキーワード、説明と同じ利用シナリオは二重加点を避けるため除外する。
@@ -997,8 +998,8 @@ export async function resolveRelevantAutoMemoryPromptForQuery(
         // including CJK-adjacent short keywords in the recent reserve.
         // （順位付け用と厳格版の一致を、最近の予約枠にある CJK に隣接した短いキーワードも含めて、
         // selector の候補全体で数える。）
-        // 【補足】再読込（reread）後にもう一度 bodyPresentVersions と中断を確認するのは、await の間に
-        // 状態が変わりうるため。
+        // 【補足】この条件の後半では、ディスクから再読込（reread）して mtime が変わっていないことを確かめ、
+        // その後にもう一度 bodyPresentVersions と中断を確認する。await の間に状態が変わりうるため。
         candidates.modelCandidates.filter(
           (doc) =>
             matchesTitleOrKeyword(query, doc) ||

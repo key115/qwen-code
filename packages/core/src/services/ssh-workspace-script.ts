@@ -51,7 +51,9 @@ import { getQwenIgnoreFileNames } from '../utils/qwenIgnoreParser.js';
 //         正常終了しなかった場合は finally でプロセスグループに SIGTERM、2 秒後に SIGKILL を送る。
 //         Python 側のコメント "Do not reap the leader before killing children that ignored TERM." の訳:
 //         「TERM を無視した子プロセスを kill する前にリーダープロセスを回収（wait）しない」
-//         （先に wait するとプロセスグループ ID が再利用されうるため、SIGKILL を送ってから wait する）。
+//         （SIGTERM 後に 2 秒待ってプロセスグループへ SIGKILL を送り、その後で process.wait() で回収する。
+//         【推測】先にリーダーを回収するとその PID / プロセスグループ ID が再利用され、誤ったグループへ
+//         シグナルを送る恐れがあるため）。
 //       * write: 楽観的排他（expectedHash と現在内容の sha256 が一致しなければ hash_mismatch）。
 //         ルートの fd に flock で排他ロックを掛け、一時ファイル（.qwen-write-<uuid>）に書いて fsync し、
 //         create は link（既存があれば失敗）、overwrite/replace は rename でアトミックに置き換える。

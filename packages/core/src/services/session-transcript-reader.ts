@@ -1333,6 +1333,9 @@ function getCursorHmacKeyPath(workspaceCwd: string): string {
   // This key binds cursors to one workspace and prevents remote cursor
   // tampering or cross-workspace replay. It is not intended to protect against
   // a local user who can already read the project directory and transcripts.
+  // この鍵はカーソルを 1 つのワークスペースに結び付け、リモートからのカーソル改ざんやワークスペース
+  // 間での再利用（replay）を防ぐ。プロジェクトディレクトリやトランスクリプトを既に読めるローカル
+  // ユーザーに対する防御は意図していない。
   return path.join(
     new Storage(workspaceCwd).getProjectDir(),
     CURSOR_HMAC_KEY_FILENAME,
@@ -1567,6 +1570,10 @@ function decodeSnapshotState(
   }
 }
 
+// 【補足】外部から渡された HMAC 鍵でカーソル/スナップショット文字列を署名・検証するコーデック。
+// 指定しない場合 SessionTranscriptReader は encode/decodeSessionTranscriptCursor() 等を通じて
+// ワークスペースの鍵ファイル（getCursorHmacKey()）を使う。
+// packages/cli/src/serve/routes/session.ts で派生鍵から生成されている。
 export class SessionTranscriptCursorCodec {
   private readonly key: Buffer;
 
@@ -1819,6 +1826,8 @@ function selectPageUuids(
     const bytes = recordSegmentBytes(index, uuid);
     // A single aggregate record may itself exceed the budget; it cannot be
     // split, so always take at least one record or pagination dead-ends.
+    // 集約済みの単一レコード自体が予算を超えることがあるが、分割はできないので、必ず 1 レコードは
+    // 取る。そうしないとページングが行き詰まる。
     if (selected.length > 0 && selectedBytes + bytes > maxBytes) break;
     selected.push(uuid);
     selectedBytes += bytes;
@@ -1880,12 +1889,20 @@ function selectAnchoredPageUuids(
 // them. realtime_message is deliberately absent: a realtime user record is
 // a genuine user turn start even though it is not a page start (see
 // isReplayPageStart).
+// ターンループがターンの途中で永続化する user ロールのレコード。再生ではこれらをターン境界ではなく
+// インラインのメッセージとして描画する（transcript-replay の projectUserRecord を参照）ので、
+// ターン境界合わせやページ開始の判定ではこれらを読み飛ばす必要がある。realtime_message は意図的に
+// 含めていない: リアルタイムの user レコードは、ページ開始ではないものの本物のユーザーターンの開始で
+// ある（isReplayPageStart を参照）。
+// 【補足】`satisfies` は値の型を変えずに「この型に適合するか」だけをコンパイル時に検査する TS 構文。
+// ここでは各文字列が ChatRecord['subtype'] の有効な値であることを保証している（Java には無い仕組み）。
 const REPLAY_MID_TURN_USER_SUBTYPES: ReadonlySet<string> = new Set([
   'goal_runtime',
   'notification',
   'cron',
   'mid_turn_user_message',
   // Session multi-agent records render inline and never open a turn.
+  // セッションのマルチエージェント関連レコードはインライン表示され、ターンを開始しない。
   'agent_mention',
   'agent_message',
 ] satisfies ReadonlyArray<NonNullable<ChatRecord['subtype']>>);
@@ -1913,6 +1930,11 @@ function isReplayTurnStart(index: TranscriptIndex, uuid: string): boolean {
 // Realtime conversation records are the exception: they interleave at
 // wall-clock time and own no tool results, so the walk must pass through
 // them instead of splitting the pair.
+// 後方ページを安全に開始できるのは、再生上のターン開始か、後続のツール結果を所有する assistant
+// レコードである。ターンループはモデル応答 1 回につき assistant レコードを 1 つ永続化し、各ツール実行の
+// 結果を次の assistant レコードの前に 1 つの連続したバッチとして記録するので、tool_result の列の
+// 下にある最も近い該当 assistant がそれを所有している。リアルタイム会話のレコードは例外: 実時間に
+// 沿って割り込み、ツール結果を所有しないので、ペアを分断しないよう辿る処理はそれらを通り過ぎる必要がある。
 function isReplayPageStart(index: TranscriptIndex, uuid: string): boolean {
   const entry = index.byUuid.get(uuid);
   return (
@@ -1928,6 +1950,11 @@ function isReplayPageStart(index: TranscriptIndex, uuid: string): boolean {
 // the result. Shared by the uuid-indexed reader and the record-array
 // selectors (ACP bulk replay) so the walk/floor/accept policy lives in one
 // place.
+// `from` から `isBoundary` に一致する最も近い要素に向かって後ろへ辿る。`floor` より下には行かない。
+// 返されるインデックスは、範囲内に境界が存在する場合にだけ境界であり、そうでなければ `floor` そのもの
+// なので、呼び出し元は結果を再チェックしなければならない。uuid 索引ベースのリーダーとレコード配列の
+// セレクター（ACP の一括再生）で共有し、辿り方・下限・採用の方針を 1 箇所にまとめている。
+// 【補足】<T> はジェネリクス（Java と同様）。ArrayLike<T> は length と数値インデックスを持つ配列風の型。
 export function findBoundaryAtOrBefore<T>(
   items: ArrayLike<T>,
   from: number,
@@ -1970,6 +1997,9 @@ function backwardPageBytesFit(
 // below `start`, i.e. the selection begins mid-pair. Only the first result
 // needs checking: later results belong to calls at or after it, all inside
 // the page once the first pair is whole.
+// [start, end) 内の最初の tool_result が、それを所有する呼び出しを `start` より下に失っている
+// （つまり選択がペアの途中から始まっている）ときに true。チェックが必要なのは最初の結果だけ:
+// 後続の結果はそれ以降の呼び出しに属し、最初のペアが揃っていればすべてページ内にある。
 function selectionOrphansToolResult(
   index: TranscriptIndex,
   start: number,
@@ -1993,6 +2023,16 @@ function selectionOrphansToolResult(
 // a bounded multiple of the soft `maxBytes` budget, clamped to the hard
 // page ceiling — so chained pages stay bounded relative to the caller's
 // budget instead of jumping straight to the ceiling.
+// 後方ページを 1 つ選択する。最悪の場合ページは 3 * limit 件のレコードを持つ: 要求ウィンドウ、
+// ターン境界合わせ用のウィンドウ 1 つ、ペア拡張用のウィンドウ 1 つ。各拡張はさらに追加のバイト予算
+// 1 つ分に制限される — 緩い `maxBytes` 予算の一定倍で、ページのハード上限で頭打ちにしたもの —
+// これにより連続するページは、いきなり上限まで飛ぶのではなく呼び出し元の予算に比例した範囲に収まる。
+// 【補足】処理の流れ:
+//   1. position から limit 件さかのぼった範囲を基本ウィンドウとし、ターン開始に揃える。
+//   2. maxBytes を超えない範囲で新しい側から古い側へレコードを選ぶ（最低 1 件）。
+//   3. 選択開始をターン境界に揃える拡張（バイト予算内に限る）。
+//   4. ツール呼び出し/結果のペアが分断されていれば所有 assistant まで拡張。
+//   戻り値の nextPosition が次の後方ページの開始位置になる。
 function selectBackwardPageUuids(
   index: TranscriptIndex,
   sessionId: string,
@@ -2005,6 +2045,10 @@ function selectBackwardPageUuids(
   // over-budget turn or absorb a result batch whole, but bounded relative
   // to the caller's soft budget so chained pages cannot balloon to the
   // absolute ceiling.
+  // 拡張 1 回ごとに追加のバイト予算を 1 つ与える: 予算を少し超えるターンを受け入れたり、結果バッチを
+  // まるごと取り込んだりするには十分だが、呼び出し元の緩い予算に比例した範囲に制限されるので、
+  // 連続するページが絶対上限まで膨らむことはない。
+  // 【補足】maxBytes 指定時は min(2 * maxBytes, 拡張ページ上限)、未指定時は拡張ページ上限そのもの。
   const expansionByteBudget =
     maxBytes === undefined
       ? getExpandedPageBytes()
@@ -2025,6 +2069,12 @@ function selectBackwardPageUuids(
   // most one extra window (`limit` records) of expansion, and only when it
   // reaches a real boundary: otherwise keep the requested window so pages
   // inside a long turn stay `limit` records, not `2 * limit`.
+  // ターン境界合わせにより要求ウィンドウを超えてページが広がることはあるが、無制限ではない:
+  // 1 つの長いターンが大半を占めるトランスクリプト（例: 数千レコードを持つ進行中の 1 プロンプト）では、
+  // そうしないと「すべての」後方ページがトランスクリプト全体になり、`limit` を無視したうえ、
+  // アンカーベースのページングがファイル先頭で行き詰まる。拡張は最大で 1 ウィンドウ（`limit` 件）分
+  // までとし、それも実際の境界に到達する場合に限る: そうでなければ要求ウィンドウのままにして、
+  // 長いターン内のページを `2 * limit` 件ではなく `limit` 件に保つ。
   const expansionFloor = Math.max(0, position - 2 * limit);
   const expandedStart = findReplayBoundaryAtOrBefore(
     index,
@@ -2043,6 +2093,7 @@ function selectBackwardPageUuids(
     const bytes = recordSegmentBytes(index, uuid);
     // Always take at least one record so backward pagination cannot
     // dead-end.
+    // 後方ページングが行き詰まらないよう、必ず 1 レコードは取る。
     if (
       selectedStart < position &&
       maxBytes !== undefined &&
@@ -2058,6 +2109,9 @@ function selectBackwardPageUuids(
   // the soft `maxBytes` budget, but never past the expansion byte budget:
   // a page the workspace route cannot serialize would fail at its response
   // cap and dead-end backward pagination at this anchor on every retry.
+  // ターン境界合わせの拡張は、緩い `maxBytes` 予算を超えてもターン全体を取り込むが、拡張用の
+  // バイト予算を超えることはない: workspace ルートがシリアライズできないページはレスポンス上限で
+  // 失敗し、何度再試行してもこのアンカーで後方ページングが行き詰まってしまうため。
   const logTurnExpansionSkipped = (reason: string): void => {
     debugLogger.debug(
       `backward turn expansion skipped session=${sessionId} ` +
@@ -2085,6 +2139,9 @@ function selectBackwardPageUuids(
       // record and byte budgets as every other expansion, so a long
       // synthetic prefix cannot balloon the page past the 3 * limit worst
       // case.
+      // それより前にターン開始がどこにも無い: 下にある境界はファイル先頭だけ。先頭部分を取り込むのは、
+      // 他のすべての拡張と同じレコード数・バイト予算の範囲内に収まる場合だけとし、長い合成
+      // プレフィックスによってページが最悪ケースの 3 * limit を超えて膨らまないようにする。
       if (
         expansionFloor === 0 &&
         backwardPageBytesFit(index, 0, position, expansionByteBudget)
@@ -2099,6 +2156,8 @@ function selectBackwardPageUuids(
   } else if (!alignedToReplayBoundary) {
     // Expansion only pays off when it reaches a turn boundary; otherwise
     // keep the limit/maxBytes-respecting selection.
+    // 拡張が意味を持つのはターン境界に到達する場合だけ。そうでなければ limit/maxBytes を守った
+    // 選択のままにする。
     const candidate = findReplayBoundaryAtOrBefore(
       index,
       selectedStart,
@@ -2139,6 +2198,23 @@ function selectBackwardPageUuids(
   // budget keeps the bounded selection, accepting a mid-pair boundary in
   // that edge. The skip is logged so such a report stays diagnosable
   // without re-deriving the budget arithmetic.
+  //
+  // 日本語
+  // 後方への再生は各ページを独立に確定させるので、ツール呼び出しと永続化されたその結果の間に
+  // ページ境界があると、古いページでは完了済みの呼び出しが失敗（"result missing"）として、新しい
+  // ページでは結果が孤立したブロックとして描画されてしまう。選択がペアの途中から始まる場合は、
+  // ペアが 1 ページに収まるよう、所有する assistant レコード（またはターン境界）までページを下へ
+  // 広げる。この拡張は、選択内の tool_result が実際に呼び出しを失った場合にだけ行う: system レコードや
+  // ターン途中の user レコードもページ開始ではないが、まとめるべきペアが無ければさらに下へ辿っても
+  // 得るものはない。辿る範囲は選択の下 1 ウィンドウ分に制限する: 1 つの assistant レコードが任意に長い
+  // 連続した tool_result の列（永続化された並列バッチ）を所有し得るので、無制限に辿るとページが
+  // `limit` をはるかに超えて膨らみ、この関数が抑えるために存在する無制限な増大を再び招く。予算が
+  // 対象とするのは、拡張で所有者以外に追加されるレコードだけ — 上の選択は既に `maxBytes` を守っており、
+  // 所有者自身は選択ループが強制的に取る最初のレコードを免除するのと同様に免除される。そのため 1 つの
+  // 大きすぎる所有者（次のページでどうせ強制的に取られる）が構造上チェックに失敗してペアを分断する
+  // ことはない。所有者と選択の間のレコード（結果バッチ）は引き続き予算に計上される。予算を超えて
+  // 取り込むことになる拡張は、制限された選択のままとし、その端のケースではペア途中の境界を許容する。
+  // スキップはログに残すので、そうした報告があっても予算計算を再導出せずに診断できる。
   if (
     selectedStart > 0 &&
     selectionOrphansToolResult(index, selectedStart, position)
@@ -2199,6 +2275,20 @@ function fileIdentityFromStats(stats: fs.Stats): SessionTranscriptFileIdentity {
 //
 // Comparing the raw values still catches a zero/non-zero transition, which
 // does mean the file changed.
+//
+// 日本語
+// `ino: 0`（FAT/exFAT や一部の SMB マウント）は 2 つの stat が同じファイルを表す証拠にはならないが、
+// ここでは `FileReadCache` や writer lease のように「検証不能」とは扱わない。あの 2 つが比較するのは
+// *異なる* ファイルに属し得る同一性 — グローバルな `dev:ino` のキャッシュキーと、開いたハンドルと
+// それを開いたパス — なので、そこでの inode 0 同士の一致は実害のある偽陽性になる。
+//
+// このリーダーが比較するのは、常に同じセッションのトランスクリプトパスの時間的な前後だけであり、
+// カーソルは内容由来の証拠（`leafUuid` + `snapshotSize` + `lastUpdated`。いずれも後で再チェック
+// される）を持っていて、inode 比較で検出できる置き換えは既にそれで検出できる。ここで 0 を拒否しても
+// 得るものはなく、ページングを完全に壊していた: `readPage` は現在の同一性から作ったカーソルを返すので、
+// そうしたファイルシステムでは、リーダー自身が発行した直後のカーソルを続きの要求がすべて拒否していた。
+//
+// 生の値の比較は 0 ⇔ 非 0 の遷移を引き続き検出し、それは実際にファイルが変わったことを意味する。
 function sameFileIdentity(
   a: SessionTranscriptFileIdentity,
   b: SessionTranscriptFileIdentity,
@@ -2216,6 +2306,9 @@ function makeCacheKey(
   // preserves the inode AND byte length (e.g. `rsync --inplace`, a redaction
   // pass) still invalidates the cached index instead of serving a stale one
   // whose byte offsets now point at different records.
+  // `lastUpdated`（ファイルの mtime）をキーに含めることで、inode とバイト長の両方を保ったままの
+  // その場書き換え（例: `rsync --inplace`、秘匿情報の削除処理）でもキャッシュ済み索引が無効になる。
+  // そうしないと、バイトオフセットが別のレコードを指すようになった古い索引を返してしまう。
   return `${filePath}:${fileIdentity.dev}:${fileIdentity.ino}:${snapshotSize}:${lastUpdated}`;
 }
 
@@ -2355,6 +2448,9 @@ function getIndexCacheBytes(): number {
 
 // An entry's class follows the current shared budget, not the budget it was
 // admitted under, so lowering the budget reclassifies and prunes consistently.
+// エントリのクラスは受け入れ時の予算ではなく現在の共有予算に従う。そのため予算を下げると、
+// 再分類と prune が一貫して行われる。
+// 【補足】byteSize が共有予算を超えるエントリを oversized、それ以外を shared として合計する。
 function getIndexCacheBytesByClass(): { shared: number; oversized: number } {
   const sharedBudget = getIndexCacheMaxBytes();
   let shared = 0;
@@ -2384,6 +2480,19 @@ function getIndexCacheBytesByClass(): { shared: number; oversized: number } {
 // retained) rather than reclaiming blind. The entry being grown
 // is excluded from the reclaim scan — under a frozen snapshot it can itself
 // be shorter than the live file.
+//
+// 日本語
+// キャッシュ済みエントリを extraBytes だけ増やしたとき、追加「後」にエントリが属する予算クラスに
+// 収まるかを判定する — getIndexCacheBytesByClass と pruneCacheByteBudget が現役エントリに適用する
+// のと同じクラス規則。投影やフック集約によって共有予算を超えた共有エントリは、もはや属さない予算に
+// 対して拒否されるのではなく、oversized クラスへ移る。同じファイルの置き換え済みスナップショット
+// （保持された投影がそれを支えている古いプレフィックス）が対象クラスを塞いでいる場合は、回収後に
+// 追加分が収まるときに限り回収する — 受け入れ経路と同じ「収まるか判定してから追い出す」判断。
+// current は回収が信頼してよいファイル状態を表す: 検証済みの経路（offer）は検証直後のスナップショット
+// 長を渡し、固定プレフィックスの伸長（フック集約や、固定カーソルの下でデコードした投影）は現在の
+// ファイルの新しい stat を渡し、stat 失敗時は undefined を渡して状況不明のまま回収するのではなく
+// 回収を省略する（回収なしで既に収まる追加だけが保持される）。伸長対象のエントリ自身は回収の走査から
+// 除外する — 固定スナップショットの下では、それ自体が現在のファイルより短いことがあるため。
 function cacheAdditionFitsClassBudget(
   entry: CacheEntry,
   extraBytes: number,
@@ -2400,6 +2509,8 @@ function cacheAdditionFitsClassBudget(
   const classTotal = oversized ? classBytes.oversized : classBytes.shared;
   // The entry's current bytes already count toward its current class; when
   // the addition crosses the class boundary they move with it.
+  // エントリの現在のバイト数は既に現在のクラスに計上されている。追加でクラスの境界をまたぐ場合は、
+  // その分も一緒に移動する（新クラスでは合計バイト数を加算する）。
   const staysInClass = currentBytes > sharedBudget === oversized;
   const added = staysInClass ? extraBytes : totalBytes;
   if (classTotal + added <= classBudget) return true;
@@ -2440,6 +2551,10 @@ function pruneCache(now = Date.now()): void {
     // finishes (the stale-completion path returns it uncached). The count
     // cap stays authoritative over completed entries: skip placeholders
     // while their build is still awaited.
+    // 構築中のプレースホルダーはバイトを持たず、自身の TTL で上限が決まっている。それを追い出すと、
+    // 構築完了時に完成した索引が捨てられる（古い完了の経路がキャッシュせずに返す）。件数上限は
+    // 完成済みエントリに対して強制力を保つ: 構築を待っている間はプレースホルダーをスキップする。
+    // 【補足】Map の反復は挿入順なので、最初に見つかった value ありのエントリが最も古い（LRU）。
     let oldestValue: string | undefined;
     for (const [key, entry] of indexCache) {
       if (entry.value) {
@@ -2459,6 +2574,10 @@ function pruneCache(now = Date.now()): void {
 // own budget. The classes never evict each other by byte budget: an oversized
 // index must not push warm small-session indexes out of the shared budget
 // (#17889). The 32-entry count cap in pruneCache remains global.
+// 1 つのクラスについて、そのクラスが自分の予算に収まるまで最も長く使われていない（LRU）エントリを
+// 追い出す。バイト予算によってクラス同士が互いを追い出すことはない: 大きすぎる索引が、温まった
+// 小さなセッションの索引を共有予算から押し出してはならない（#17889）。pruneCache の 32 件の
+// エントリ数上限は全体共通のまま。
 function pruneCacheByteBudget(oversizedClass: boolean): void {
   const sharedBudget = getIndexCacheMaxBytes();
   const budget = oversizedClass
@@ -2489,6 +2608,11 @@ function pruneCacheByteBudget(oversizedClass: boolean): void {
 // offer assertion), so the unreachable clauses apply; a frozen-prefix
 // growth caller only knows a fresh stat of the live file (verified false),
 // and a failed stat leaves the context undefined.
+// 回収（reclaim）の判断が信頼してよいファイル状態。verified は、受け入れようとしている
+// スナップショットがファイルに対して検証された直後であること（受け入れ時の再検証、offer 時の
+// アサーション）を意味し、その場合は到達不能の条件が適用される。固定プレフィックスの伸長を行う
+// 呼び出し元は現在のファイルの新しい stat しか知らず（verified は false）、stat に失敗した場合は
+// コンテキストが undefined になる。
 type ReclaimContext = { size: number; verified: boolean };
 
 // A snapshot of the same file that the incoming one supersedes, or that
@@ -2511,6 +2635,23 @@ type ReclaimContext = { size: number; verified: boolean };
 // entry is the live index, not a historical prefix — only entries
 // strictly shorter than the live file are reclaimable. Without a current
 // state (failed stat) nothing is reclaimed and retention is refused.
+//
+// 日本語
+// 受け入れようとしているスナップショットが置き換える（supersede）、または現在のファイル状態に
+// よって到達不能になった、同じファイルのスナップショットかどうかを判定する。到達不能の条件には
+// 検証済みの現在のファイル状態が必要: 同一性の変化（バックアップの復元で古い mtime に戻っても、
+// 同一性ガードがそのカーソルを拒否する）、現在のファイルより長い長さ（同一ミリ秒内の切り詰めで
+// mtime が保たれても、サイズガードが拒否する）、同じサイズで異なる mtime（mtime ガードが拒否する）。
+// 置き換え関係そのものは mtime の順序ではなく常に長さで決める: その場での同期処理は追記してから
+// 古いソースのタイムスタンプを復元することがあるので、mtime が新しいからといって短いプレフィックスが
+// 現役になるわけではなく、mtime が古いからといって長い索引が無効になるわけでもない。追記専用の
+// 読み取りモデルでは、同一性が同じで厳密に短いプレフィックスは受け入れ対象のスナップショットに
+// 含まれており、「収まるか判定してから追い出す」方式で回収できる。同一性が同じでより長い索引は
+// 固定オフセットをまだ提供しているので保護される。固定プレフィックスの伸長では、固定スナップショット
+// ではなく「現在の」ファイル長と比較する: 固定読み取り中にその場で切り詰めが起きると、同じ同一性の
+// まま現在の完全な索引が固定スナップショットより短くなることがあり、そのエントリは過去の
+// プレフィックスではなく現在の索引である — 回収できるのは現在のファイルより厳密に短いエントリだけ。
+// 現在の状態が無い（stat 失敗）場合は何も回収せず、保持を拒否する。
 function isSupersededSnapshot(
   value: TranscriptIndex,
   filePath: string,
@@ -2539,6 +2680,9 @@ function isSupersededSnapshot(
     // shorter entries are historical prefixes (or unreachable orphans of
     // a replaced file) regardless of identity; entries at or beyond the
     // current length may be the live index and are protected.
+    // 現在使われている索引は常に現在のファイル長と等しいので、それより厳密に短いエントリは、
+    // 同一性に関係なく過去のプレフィックス（または置き換えられたファイルの到達不能な孤児）である。
+    // 現在の長さ以上のエントリは現在の索引である可能性があるので保護する。
     return value.snapshotSize < current.size;
   }
   return false;
@@ -2546,6 +2690,8 @@ function isSupersededSnapshot(
 
 // The bytes evictSupersededSnapshots would free, so admission can check the
 // new snapshot fits after the reclaim before evicting anything.
+// evictSupersededSnapshots が解放するはずのバイト数を返す。これにより受け入れ処理は、何かを
+// 追い出す前に、回収後に新しいスナップショットが収まるかを確認できる。
 function supersededSnapshotBytes(
   filePath: string,
   snapshotSize: number,
@@ -2589,6 +2735,18 @@ function supersededSnapshotBytes(
 // Compatibility and limits section). Cross-class eviction is deliberately absent: freeing
 // shared bytes does not admit an oversized index, and the class-full refusal
 // keeps resident indexes instead of thrashing between them.
+//
+// 日本語
+// 新しいスナップショットを受け入れられないとき、同じトランスクリプトの置き換え済みスナップショットを
+// 追い出す: そうしないと置き換え済みの固定プレフィックスがクラス予算を占有し、現在のスナップショットの
+// 全ページが JSONL 全体を再解析することになる。追い出されたプレフィックスへの固定カーソルは必要時に
+// 再構築される。ページ本体は索引がキャッシュされているかどうかに関係なく固定オフセットで現在の
+// ファイルから読まれるので、追い出し自体のコストはレイテンシだけである。この読み取りモデルは
+// 追記専用（append-only）の書き込みを前提とする: その場書き換えの後に追記されると、書き換えられた
+// プレフィックスのバイトが固定カーソルの下で返される（設計ドキュメントの Compatibility and limits
+// 節を参照）。クラスをまたぐ追い出しは意図的に行わない: shared のバイトを空けても oversized の
+// 索引は受け入れられず、クラス満杯時の拒否は索引同士の入れ替わり（thrashing）ではなく常駐中の
+// 索引を守る。
 function evictSupersededSnapshots(
   filePath: string,
   snapshotSize: number,
@@ -2701,6 +2859,8 @@ function resolveAdmissionSizeAndIncrementalState(index: TranscriptIndex): {
     // Keep incremental continuation state inside the atomic admission size
     // unless adding it alone would cross the shared->oversized boundary or
     // exceed the entry's own class cap.
+    // 増分構築の継続用状態は、それを加えただけで shared→oversized の境界をまたぐ場合や、エントリ
+    // 自身のクラス上限を超える場合を除き、不可分な受け入れサイズに含めて保持する。
     if (baseOversized === withOversized && withIncremental <= combinedBudget) {
       return {
         byteSize: withIncremental,
@@ -3062,6 +3222,9 @@ async function readSegmentRecords(
     // the inode and byte length): the recorded offset no longer parses to the
     // expected record. Surface it as snapshot-unavailable (→ 409) rather than
     // silently dropping the record and returning a short/empty transcript.
+    // 固定スナップショットが読み取り中に変わった（例: inode とバイト長を保ったままのその場書き換え）:
+    // 記録されたオフセットを解析しても期待したレコードにならない。レコードを黙って落として短い/空の
+    // トランスクリプトを返すのではなく、snapshot-unavailable（→ 409）として表に出す。
     throw new SessionTranscriptSnapshotUnavailableError(anomalySessionId);
   }
   if (record.uuid !== uuid) {
@@ -3202,6 +3365,13 @@ function lastUserPromptFromIndex(index: TranscriptIndex): string | undefined {
  * questions exactly the way the physical scanner does; two copies of this field
  * list would drift and give a Managed session a different history than a legacy
  * one.
+ *
+ * 日本語
+ * 1 レコードの最初のフラグメントに対応する索引エントリ。
+ *
+ * 共通化しているので、投影ベースの索引もナビゲーション・goal・ターンに関する問いに物理スキャナと
+ * 全く同じように答えられる。このフィールド一覧を 2 箇所に持つと食い違いが生じ、Managed セッションが
+ * Legacy セッションと異なる履歴を返すことになる。
  */
 function newIndexEntry(
   record: ChatRecord,
@@ -3243,6 +3413,12 @@ function newIndexEntry(
   };
 }
 
+// 【補足】JSONL を snapshotSize バイトまで走査して TranscriptIndex を構築する中核処理。
+// 各行を解析して uuid → バイト位置（セグメント）の対応、再生/ランタイム用の uuid 列、
+// ナビゲーションターン、goal の位置、分岐点などを集める。base があれば前回の索引をコピーし、
+// その続き（追記分）だけを走査する増分構築になる。同時実行数は transcriptBuildSemaphore で制限し、
+// 見積もりバイト数やヒープ増加量が上限を超えたら SessionTranscriptTooLargeError で中断する。
+// 呼び出し元は getCachedIndex() と、キャッシュを通さず新規構築する readRestoreProjection()。
 async function buildIndex(params: {
   filePath: string;
   fileIdentity: SessionTranscriptFileIdentity;
@@ -3312,6 +3488,9 @@ async function buildIndex(params: {
       : new Map<string, UuidIndexEntry>();
     // Retain only the fields required by the shared branch resolver while the
     // frozen snapshot is parsed, so page reads never reopen the full active chain.
+    // 固定スナップショットを解析する間、共有の分岐（branch）リゾルバーが必要とするフィールドだけを
+    // 保持する。これによりページ読み取りで有効チェーン全体を開き直さずに済む。
+    // 【補足】usedBase があれば（増分構築）、前回の索引の Map をコピーして続きから走査する。
     const branchPointRecords = usedBase
       ? new Map(usedBase.state.branchPointRecords)
       : new Map<string, BranchPointRecord>();
@@ -3342,6 +3521,12 @@ async function buildIndex(params: {
     // 96 MiB keeps 256+ MiB heaps below Mark-Compact OOM while giving ~512+ MiB
     // heaps 5/8 headroom above GC noise; smaller heaps on such platforms remain
     // subject to V8's pre-existing OOM limitation, matching base.
+    // V8 の heap_size_limit は --max-old-space-size をプラットフォーム依存の幅だけ上回る
+    // （x86_64 の Node 26 で約 96 MiB。aarch64/Node 24 ではもっと大きく、192 MiB の old space が
+    // heap_size_limit ではその約 2 倍と報告されることがある）。96 MiB を差し引くことで、256 MiB 以上の
+    // ヒープを Mark-Compact による OOM より下に保ちつつ、約 512 MiB 以上のヒープには GC のノイズを
+    // 上回る 5/8 の余裕を与える。そうしたプラットフォームでのより小さなヒープは、base と同様に
+    // V8 の既存の OOM 制約の影響を受けたままとなる。
     const estimatedOldSpaceAvailableBytes = Math.max(
       0,
       availableHeapBytes - 96 * 1024 * 1024,
@@ -3363,6 +3548,9 @@ async function buildIndex(params: {
     // occupancy is elevated (or a test injects a constrained headroom). An idle
     // process with a small fixed --max-old-space-size will reject the same file
     // on every retry.
+    // ヒープ上限による見積もり拒否を「再試行可能（retryable）」とするのは、生きているヒープの
+    // 使用量が高い場合（またはテストが余裕を絞って注入した場合）だけ。--max-old-space-size を小さく
+    // 固定したアイドル状態のプロセスでは、何度再試行しても同じファイルが拒否されるため。
     const transientHeapPressure =
       availableHeapBudgetForTest !== undefined
         ? remainingHeapBudget < maxIndexEstimateBytes
@@ -3494,6 +3682,12 @@ async function buildIndex(params: {
             // on some runtimes, and estimation alone must not free a 1 GiB heap.
             // Always sample the first record so a depleted process cannot admit
             // a build even if there are fewer than 1024 records.
+            // キャッシュ用の見積もりは意図的にそのまま変えない。構築のハード上限については、
+            // 実際のヒープ増加量も定期的にサンプリングする — 短いレコードの保持は環境によって
+            // 見積もりより大幅に多くメモリを使うことがあり、見積もりだけで 1 GiB のヒープを
+            // 使い切らせてはならない。最初のレコードは必ずサンプリングし、レコード数が 1024 未満でも
+            // メモリが枯渇したプロセスが構築を受け入れないようにする。
+            // 【補足】(++deltaRecords & 1023) === 1 は 1 件目・1025 件目…と 1024 件ごとに真になる。
             if ((++deltaRecords & 1023) === 1) {
               const heapGrowth =
                 process.memoryUsage().heapUsed - buildHeapUsedStart;
@@ -3734,6 +3928,12 @@ async function buildIndex(params: {
   return builtIndex;
 }
 
+// 【補足】索引取得の入口。キャッシュキー（パス・dev/ino・サイズ・mtime）で indexCache を引き、
+//   - hit: 有効期限内の完成済み索引を LRU の末尾へ移して返す。
+//   - pending: 同じキーで構築中のタスクがあれば attach() して結果を共有する。
+//   - miss: findExtendableBaseIndex() で増分構築の土台を探し、createSharedAbortableTask() で
+//     buildIndex() を実行。完了後にスナップショットを再検証し、予算が許せばキャッシュへ登録する。
+// onCacheState はどの経路を通ったかを呼び出し元（計測用）に通知するコールバック。
 async function getCachedIndex(params: {
   filePath: string;
   fileIdentity: SessionTranscriptFileIdentity;
@@ -3776,6 +3976,8 @@ async function getCachedIndex(params: {
   // Waiters share the verified completion, not the raw build: a snapshot
   // rewritten under the build must fail every sharer closed, not only the
   // initiator's cache admission.
+  // 待機者が共有するのは生の構築処理ではなく「検証済みの完了」: 構築中にスナップショットが
+  // 書き換えられたら、開始者のキャッシュ受け入れだけでなく共有者全員を安全側に失敗させる必要がある。
   const owner: { task?: SharedAbortableTask<TranscriptIndex> } = {};
   const clearIfOwned = () => {
     if (owner.task && indexCache.get(key)?.task === owner.task) {
@@ -3796,6 +3998,12 @@ async function getCachedIndex(params: {
       // built index is safe to serve, so every sharer of the build fails
       // closed together. allowAppend keeps a prefix frozen across a concurrent
       // append valid.
+      // 構築は、その最中にファイルが書き換え・置き換えられた後で完了することがある（同サイズでの
+      // mtime 変化、同一性の変化、切り詰め）。早期 return や受け入れの「どれよりも前に」固定
+      // スナップショットを再検証する: キャッシュエントリの所有権が左右するのはキャッシュの書き込みと
+      // 削除だけで、構築した索引を返して安全かどうかではない。だから構築を共有する全員が一緒に
+      // 安全側に失敗する。allowAppend（第 5 引数 true）により、並行して追記されても固定した
+      // プレフィックスは有効なまま扱われる。
       let verifiedSize: number | undefined;
       try {
         verifiedSize = await verifiedSnapshotSize(
@@ -3809,6 +4017,9 @@ async function getCachedIndex(params: {
         // A transient stat error (EMFILE/EIO/EACCES) leaves the file state
         // unknown: serve the built snapshot uncached rather than fail a page
         // that was ready. ENOENT maps to undefined inside verifiedSnapshotSize.
+        // 一時的な stat エラー（EMFILE/EIO/EACCES）ではファイル状態が不明になる: 準備できたページを
+        // 失敗させるのではなく、構築したスナップショットをキャッシュせずに返す。ENOENT は
+        // verifiedSnapshotSize 内部で undefined に対応付けられる。
         clearIfOwned();
         debugLogger.debug(
           `index cache skipped verify after stat error ${key}: ${
@@ -3831,6 +4042,11 @@ async function getCachedIndex(params: {
       // class budget math and the reclaim all see one consistent cache state,
       // and the reclaim uses the length the signature was verified against
       // instead of a second stat that could fail or observe a newer file.
+      // シグネチャ検証の await で処理が譲られたので、保留中のエントリが置き換えられている可能性が
+      // ある（TTL 切れや 32 件の LRU による）。検証済みの値は返しても安全だが、この完了処理はもう
+      // キャッシュ枠の所有者ではない。ここからキャッシュ書き込みまではすべて同期処理: 所有権チェック、
+      // クラス予算の計算、回収がすべて一貫したキャッシュ状態を見る。回収には、失敗したり新しい
+      // ファイルを見たりし得る 2 回目の stat ではなく、シグネチャ検証に使った長さを使う。
       if (indexCache.get(key)?.task !== owner.task) {
         debugLogger.debug(`index cache skipped stale completion ${key}`);
         return value;
@@ -3856,6 +4072,10 @@ async function getCachedIndex(params: {
         // The verified current file length decides whether a longer cached
         // prefix is unreachable (a same-millisecond truncation keeps the
         // mtime).
+        // 置き換え済みの古いプレフィックスを追い出すのは、回収後に新しいスナップショットが収まる
+        // 場合だけ。そうでないと、どうせ拒否される受け入れのために、まだ読める固定カーソルに
+        // 再構築を強いることになる。より長いキャッシュ済みプレフィックスが到達不能かどうかは、
+        // 検証済みの現在のファイル長で判断する（同一ミリ秒内の切り詰めは mtime を変えないため）。
         const reclaimable = supersededSnapshotBytes(
           params.filePath,
           params.snapshotSize,
@@ -3889,6 +4109,10 @@ async function getCachedIndex(params: {
       // its insertion position through the build while the count-cap prune
       // skipped it. Delete first so the completion lands at the MRU tail
       // instead of being the prune's first eviction candidate.
+      // Map.set は既存キーをその場で更新する（挿入順は変わらない）。プレースホルダーは構築中も
+      // 挿入位置を保持しており、件数上限による prune はそれをスキップしていた。先に delete することで、
+      // 完了したエントリが prune の最初の追い出し候補になるのではなく、MRU（最近使用）側の末尾に入る。
+      // 【補足】JS の Map は挿入順を保持するので、Java の LinkedHashMap のように LRU に使える。
       indexCache.delete(key);
       const cacheEntry: CacheEntry = {
         value,
@@ -4024,6 +4248,12 @@ async function assertIndexSnapshotUnchanged(
 // ownership check, budget math and cache writes synchronous with the
 // verification — no second syscall can fail uncaught or observe a file
 // state newer than the one the signature was verified against.
+// 検証済みの現在のファイル長を返す。ファイルがスナップショットのシグネチャと一致しなくなっていれば
+// undefined。ENOENT は undefined に対応させ、一時的な stat エラーは throw して呼び出し元に
+// 劣化動作の選び方を任せる。キャッシュ受け入れ処理は再度 stat せずにこの戻り値の長さを再利用し、
+// 所有権チェック・予算計算・キャッシュ書き込みを検証と同期的に（間に await を挟まず）行う —
+// 2 回目のシステムコールが捕捉されずに失敗したり、シグネチャ検証時より新しいファイル状態を
+// 見たりすることがない。
 async function verifiedSnapshotSize(
   filePath: string,
   fileIdentity: SessionTranscriptFileIdentity,
@@ -4065,6 +4295,11 @@ async function hasSnapshotSignature(
   );
 }
 
+// 【補足】索引もキャッシュも使わず、JSONL ファイルを stat 時点のサイズまで 1 回通読して
+// レコード配列・最初のレコード・実行エンジン状態を返す。ファイルが無ければ undefined。
+// 読み終えた後に hasSnapshotSignature() でファイルが読み取り中に変わっていないことを確認し、
+// 変わっていれば SessionTranscriptSnapshotUnavailableError を投げる。
+// packages/cli/src/serve/session-execution-engine-selector.ts から呼ばれる。
 export async function readSessionTranscriptSnapshot(
   filePath: string,
   sessionId: string,
@@ -4075,7 +4310,7 @@ export async function readSessionTranscriptSnapshot(
       firstRecord?: ChatRecord;
       executionEngine: SessionExecutionEngineState;
       stats: fs.Stats;
-      /** False when any line did not parse whole. */
+      /** False when any line did not parse whole. （いずれかの行が完全に解析できなかった場合は false） */
       sourceReadComplete: boolean;
     }
   | undefined
@@ -4133,6 +4368,10 @@ function offerFreshIndexToCache(index: TranscriptIndex): void {
   // estimate ignores `projectedRecords`. Caching one would both inflate the
   // cache's byte budget and serve wrapper-free pages from the physical-index
   // cache.
+  // 投影された索引はページ要求のためだけに作られ、そのバイト見積もりは `projectedRecords` を
+  // 無視している。それをキャッシュすると、キャッシュのバイト予算を膨らませるうえ、物理索引の
+  // キャッシュからラッパーを含まないページを返してしまう。
+  // 【補足】この関数は、読み取りの過程で作った新しい索引を（入る余地があれば）キャッシュへ登録する。
   if (index.projectedRecords !== undefined) return;
   pruneCache();
   const key = makeCacheKey(
@@ -4165,6 +4404,12 @@ function offerFreshIndexToCache(index: TranscriptIndex): void {
     // class frees a slot too.
     // Every offer caller verifies the snapshot unchanged immediately
     // before offering, so the snapshot length is the current file length.
+    // getCachedIndex と同じ「追い出す前に収まるか判定する」判断を、32 件のエントリ数上限にも
+    // 拡張したもの: 拒否された提供（offer）が、置き換えられもしない古いプレフィックスを追い出しては
+    // ならない。バイト側はクラス単位のままだが、件数の枠はクラスに依存しない — 別クラスにある
+    // 同一ファイルの置き換え済みエントリも枠を空ける。
+    // offer の呼び出し元はいずれも提供直前にスナップショットが変わっていないことを検証するので、
+    // スナップショット長が現在のファイル長になる。
     const current: ReclaimContext = {
       size: index.snapshotSize,
       verified: true,
@@ -4238,6 +4483,10 @@ function offerFreshIndexToCache(index: TranscriptIndex): void {
 // its snapshot guards, and a truncation or replacement under the read is
 // exactly what the reclaim must see. Any stat failure leaves the context
 // undefined: reclaim is skipped rather than reclaiming blind.
+// 固定プレフィックスの伸長に伴う回収（reclaim）のために、現在のファイル長を新たに読み取る。
+// ここでは固定スナップショットを再検証しない — ページは既にスナップショットのガードを通過しており、
+// 読み取り中の切り詰めや置き換えこそが回収処理が見なければならないものだから。stat が何らかの理由で
+// 失敗したらコンテキストは undefined のまま: 状況が分からないまま回収するのではなく回収を省略する。
 async function frozenReclaimContext(
   filePath: string,
 ): Promise<ReclaimContext | undefined> {
@@ -4274,6 +4523,8 @@ function selectArtifactUuids(index: TranscriptIndex): string[] {
 
 // Null prototype: record uuids are untrusted, and '__proto__' would silently
 // drop the entry on a plain object.
+// プロトタイプなし（Object.create(null)）のオブジェクトを使う: レコードの uuid は信頼できない
+// 入力であり、通常のオブジェクトだと '__proto__' というキーのエントリが黙って失われるため。
 function branchPointsForRecords(
   index: TranscriptIndex,
   records: readonly ChatRecord[],
@@ -4337,6 +4588,14 @@ function assertManagedAllReplayBudget(
  * committed history in order, so the selection is a suffix of it. Inherited
  * history has nothing to hide either -- forking a Managed session is refused, so
  * no record in the log belongs to another session.
+ *
+ * 日本語
+ * 投影されたレコードに対する再生（replay）ページを組み立てる。
+ *
+ * ここでは uuid で選ぶものは何もない: 投影は既にコミット済み履歴を順に並べたものなので、
+ * 選択はその末尾部分（suffix）になる。継承された履歴を隠す必要もない -- Managed セッションの
+ * フォークは拒否されるので、ログ内のどのレコードも別セッションのものではない。
+ * 【補足】selection.kind が 'none' なら undefined、'recent' なら末尾 limit 件、それ以外は全件。
  */
 function managedReplayPage(
   records: ChatRecord[],
@@ -4362,6 +4621,14 @@ function managedReplayPage(
  * with history as having no turns at all. The rules mirror the index builder's:
  * the projection is the replay, so a record's position in it is its replay
  * position.
+ *
+ * 日本語
+ * 投影されたレコードからナビゲーション用のターンを導出する。
+ *
+ * Managed セッションの物理ログはラッパーレコードしか持たず、それらはナビゲーション種別を持たないので、
+ * 索引からターンを導出すると、履歴のあるセッションをターンが 1 つもないと報告してしまう。
+ * 規則は索引ビルダーのものを踏襲する: 投影がそのまま再生（replay）なので、投影内のレコード位置が
+ * 再生位置になる。
  */
 function managedNavigationTurns(
   records: readonly ChatRecord[],
@@ -4413,6 +4680,12 @@ function managedNavigationTurns(
  *
  * Weakly keyed so it inherits that cache's invalidation exactly: a new file
  * identity or snapshot size builds a new index, which misses here.
+ *
+ * 日本語
+ * 索引キャッシュがまだ保持しているスナップショットの投影。
+ *
+ * 弱参照キー（WeakMap）なので、キャッシュの無効化をそのまま引き継ぐ: ファイル同一性や
+ * スナップショットサイズが変わると新しい索引が作られ、ここではヒットしなくなる。
  */
 const managedProjections = new WeakMap<
   TranscriptIndex,
@@ -4426,6 +4699,10 @@ const managedProjections = new WeakMap<
 // decoded bodies does not drop customTitle/titleSource from the restore
 // payload (while still deleting the bodies from managedProjections so a
 // follow-up read re-decodes instead of seeing an empty record list).
+// セッションタイトルのメタデータは数バイトで、予算クラスのバイト数が想定している対象ではない。
+// 別の WeakMap に分けておくことで、デコード済み本体の保持を拒否しても復元ペイロードから
+// customTitle/titleSource が落ちないようにする（本体は managedProjections から削除するので、
+// 後続の読み取りは空のレコード一覧を見るのではなく再デコードする）。
 const managedProjectionTitles = new WeakMap<
   TranscriptIndex,
   { title?: string; source?: 'auto' | 'manual' }
@@ -4440,6 +4717,9 @@ function estimateManagedProjectionBytes(projection: {
   // the event loop for a large managed session. Same UTF-16 caliber as the
   // index and hook estimates; the omitted array brackets/commas are
   // negligible against the bodies.
+  // 履歴全体を一度に文字列化せず、レコードごとに積算する: 大きな managed セッションでは
+  // 巨大な JSON 文字列 1 個がイベントループ上で一時的に数百 MiB を確保してしまうため。
+  // 索引やフックの見積もりと同じ UTF-16 基準。省略した配列の括弧やカンマは本体に比べて無視できる。
   let bytes =
     INDEX_CONTAINER_BASE_BYTES +
     estimateStringBytes(JSON.stringify(projection.titleInfo));
@@ -4456,6 +4736,13 @@ function estimateManagedProjectionBytes(projection: {
 // just-verified snapshot length, a frozen-prefix decode passes a fresh
 // stat of the live file (or undefined when the stat failed) so retention
 // never reclaims the live index.
+//
+// 日本語
+// 復元用の投影は、索引がまだキャッシュされていない間にデコードされ、その後キャッシュに
+// 提供（offer）されることがある。受け入れ時に保持される本体を計上するか、エントリの予算クラスに
+// 収まらなければ破棄する。current は cacheAdditionFitsClassBudget に従う: offer 経路は検証した
+// 直後のスナップショット長を渡し、固定プレフィックスのデコードは現在のファイルの新しい stat
+// （stat 失敗時は undefined）を渡すので、保持処理が現在使われている索引を回収することはない。
 function accountManagedProjection(
   index: TranscriptIndex,
   entry: CacheEntry,
@@ -4479,6 +4766,14 @@ function accountManagedProjection(
  * lets paging work on a Managed log without a second copy of those rules. The
  * snapshot identity stays the physical one: the turn reader issues snapshots
  * from it, and a client anchors a page with them.
+ *
+ * 日本語
+ * 投影されたレコードに対する索引で、物理索引と同じ形をしている。
+ *
+ * 選択、ナビゲーションのアンカー、goal の位置、分岐点はいずれもファイルではなく索引を読むので、
+ * 投影に同じ形を与えることで、それらの規則を二重に持たずに Managed ログでもページングが機能する。
+ * スナップショットの同一性は物理側のものを保つ: ターンリーダーはそこからスナップショットを発行し、
+ * クライアントはそれでページをアンカーする。
  */
 function managedPageIndex(
   index: TranscriptIndex,
@@ -4502,6 +4797,8 @@ function managedPageIndex(
     }
     // The projection is already the whole record, so the segment carries no
     // offset to read from; its length is what the page byte budget measures.
+    // 投影は既にレコード全体なので、セグメントは読み取り元のオフセットを持たない（0 固定）。
+    // その長さはページのバイト予算の計測に使われる。
     const entry = newIndexEntry(record, sessionId, [
       {
         offset: 0,
@@ -4533,6 +4830,8 @@ function managedPageIndex(
     goalStatePositions,
     // The committed prefix is contiguous by construction, so a projected page
     // never reports a hole the way a broken physical chain does.
+    // コミット済みプレフィックスは構造上連続しているので、投影されたページが、壊れた物理チェーンの
+    // ように欠落（hole）を報告することはない。
     gaps: [],
     byUuid,
     branchPointsByAssistantUuid: new Map(
@@ -4667,6 +4966,9 @@ function promptTimeFromProjectedRecords(
   // projectManagedSessionRecords already validates every record via
   // validateTranscriptRecord; verify session ownership and scan backwards with
   // last-wins UUID semantics without allocating an index-sized Map.
+  // projectManagedSessionRecords が既に validateTranscriptRecord で全レコードを検証している。
+  // ここではセッションの所有を確認し、索引サイズの Map を確保せずに、UUID の「最後が勝つ
+  // （last-wins）」意味論で後ろから走査する。
   for (const [position, record] of records.entries()) {
     if (record.sessionId !== sessionId) {
       debugLogger.warn(
@@ -4711,6 +5013,11 @@ function resolveSidecarLeaf(
     : { leafUuid: baseLeafUuid };
 }
 
+// 【補足】ワークスペース（workspaceCwd）単位でセッショントランスクリプトを読む公開クラス。
+// 実体の多くはモジュールレベルの関数とキャッシュ（indexCache など）にあり、このクラスはパス解決・
+// カーソル署名・各読み取り API（readPage / readTurnIndexPage / readRestoreProjection /
+// getLastUserPromptAt など）の入口を提供する。インスタンスは軽量で、routes/session.ts などでは
+// リクエストごとに new される。sessionService.ts は 1 つを保持して使う。
 export class SessionTranscriptReader {
   private readonly storage: Storage;
 
@@ -4811,6 +5118,10 @@ export class SessionTranscriptReader {
     // Require both a prefix UUID Bloom filter (zero false negatives against
     // duplicate UUIDs) and a full-prefix SHA-256 digest (rejects any in-place
     // prefix edit before appending).
+    // プレフィックス UUID の Bloom フィルタ（重複 UUID に対して偽陰性ゼロ）と、プレフィックス全体の
+    // SHA-256 ダイジェスト（追記前のプレフィックスのその場編集をすべて拒否する）の両方を必須とする。
+    // 【補足】どちらかがサイドカーに無ければ undefined を返し、呼び出し側
+    // （resolvePromptTimeCold()）は scanLastUserPromptAt() による走査にフォールバックする。
     const bloom = sidecar.prefixUuidBloom
       ? decodePromptUuidBloom(sidecar.prefixUuidBloom)
       : undefined;
@@ -4823,6 +5134,9 @@ export class SessionTranscriptReader {
     // Accept both legacy-chained metadata records (next record chains off the
     // title/source UUID) and sibling re-anchors (next record chains off the
     // preceding conversation tail) as linear continuations.
+    // 従来型の連鎖したメタデータレコード（次のレコードが title/source の UUID から連鎖する）と、
+    // 兄弟として再アンカーされたもの（次のレコードが直前の会話末尾から連鎖する）の両方を
+    // 線形な続きとして受け入れる。
     let baseLeafUuid = sidecar.leafUuid;
     let anchorLeafUuid = sidecar.anchorLeafUuid;
     let allowedParents = new Set<string>(
@@ -4932,6 +5246,9 @@ export class SessionTranscriptReader {
       // Verify the entire prefix digest only after the tail passed linear and
       // Bloom checks, so early-invalidating rewinds never spend I/O hashing
       // the prefix.
+      // 末尾部分が線形性チェックと Bloom フィルタのチェックを通過した後でのみ、プレフィックス全体の
+      // ダイジェストを検証する。こうすると早期に無効と分かる巻き戻し（rewind）でプレフィックスの
+      // ハッシュ計算に I/O を費やさずに済む。
       const prefixHash = await verifyPrefixSha256(
         filePath,
         sidecar.snapshotSize,
@@ -5277,6 +5594,7 @@ export class SessionTranscriptReader {
     signal.throwIfAborted();
 
     // Reuse an already warm exact-match dense index before touching disk.
+    // ディスクに触れる前に、キーが完全一致する温まった（キャッシュ済みの）密な索引があれば再利用する。
     const indexKey = makeCacheKey(
       filePath,
       fileIdentity,
@@ -5472,6 +5790,11 @@ export class SessionTranscriptReader {
     }
   }
 
+  // 【補足】セッションの「最後のユーザー入力時刻」を返す（セッション一覧の情報付加などに使う）。
+  // 安い手段から順に試す: プロセス内キャッシュ（promptTimeScope）→ resolvePromptTimeCold() で
+  // 温まった索引キャッシュ → サイドカーファイルの完全一致 → サイドカー以降の追記分だけ検証する
+  // tryTailExtendPromptTime() → scanLastUserPromptAt() による走査。
+  // sessionService.ts 経由で cli/src/serve/server/session-list.ts などから呼ばれる。
   async getLastUserPromptAt(
     sessionId: string,
     archiveState: 'active' | 'archived' = 'active',
@@ -5561,6 +5884,9 @@ export class SessionTranscriptReader {
     // Preserve the base O(1) behavior of session-list enrichment on very
     // large transcripts. Restore/paging reads use the expanded limit below;
     // prompt timestamps are optional metadata, not worth an entire index scan.
+    // 非常に大きなトランスクリプトでも、セッション一覧の情報付加（enrichment）が base と同じ
+    // O(1) の挙動を保つようにする。復元/ページングの読み取りは下の拡張された上限を使う。
+    // プロンプト時刻は任意のメタデータであり、索引全体を走査する価値はない。
     if (stats.size > SESSION_TRANSCRIPT_MAX_PROMPT_TIME_BYTES) return undefined;
 
     const owner: { entry?: LastUserPromptCacheEntry } = {};
@@ -5590,6 +5916,8 @@ export class SessionTranscriptReader {
             ) {
               // Memory available to this process may change. Do not retain a
               // missing prompt timestamp until the session file is rewritten.
+              // このプロセスで使えるメモリ量は変わり得る。セッションファイルが書き換わるまで
+              // 「プロンプト時刻なし」という結果を保持し続けてはならない（再試行可能なため）。
               throw error;
             }
             if (
@@ -5799,6 +6127,10 @@ export class SessionTranscriptReader {
     return { index, snapshotState };
   }
 
+  // 【補足】ナビゲーション用のターン一覧（ユーザー入力ごとの見出し）をページ単位で返す。結果には
+  // 署名付きスナップショット文字列が付き、後続の readPage({ snapshot, atRecordId }) で同じ時点の
+  // ファイル内容に固定したまま該当ターンへジャンプできる。routes/session.ts、session-tool-calls.ts、
+  // acpAgent.ts から呼ばれる。
   async readTurnIndexPage(
     sessionId: string,
     options: SessionTranscriptReadTurnIndexOptions = {},
@@ -5916,6 +6248,8 @@ export class SessionTranscriptReader {
     };
   }
 
+  // 【補足】指定ターン（promptId）のフック実行記録をページ単位で返す。集約結果は条件が合えば
+  // キャッシュエントリの hookTurns に保持される。packages/cli/src/serve/routes/session.ts から呼ばれる。
   async readTurnHooksPage(
     sessionId: string,
     promptId: string,
@@ -6036,9 +6370,16 @@ export class SessionTranscriptReader {
         // frozen: reclaim compares candidates against a fresh stat of the
         // live file, so an in-place truncation under the read cannot make
         // the current full index look like a historical prefix.
+        // エントリの「追加後の」予算クラスで計上する: 別の場所でキャッシュされた大きすぎる索引が
+        // 共有エントリでのフック保持を妨げてはならず、また集約によって共有エントリが共有予算を
+        // 超えた場合はそのエントリを大きすぎる（oversized）クラスへ移す。スナップショットは固定
+        // されている: 回収（reclaim）は候補を現在のファイルの新しい stat と比較するので、読み取り中に
+        // その場で切り詰めが起きても、現在の完全な索引が過去のプレフィックスに見えることはない。
         const current = await frozenReclaimContext(index.filePath);
         // The stat yielded; re-check slot ownership and concurrent
         // retention before the synchronous fit/reclaim/write tail.
+        // stat の await で処理が譲られたので、同期的な「収まるか判定/回収/書き込み」の
+        // 後半処理に入る前に、枠の所有権と並行保持を再確認する。
         if (
           indexCache.get(cacheKey) === cached &&
           cached.value === index &&
@@ -6065,6 +6406,10 @@ export class SessionTranscriptReader {
     };
   }
 
+  // 【補足】セッション再開（resume）用に、トランスクリプトから API 履歴・トークン数・ターン状態・
+  // ファイル履歴・goal などのランタイム状態（SessionRestoreProjection）と再生ページを復元する。
+  // Managed ログなら readManagedRestoreProjection() に委譲する。sessionService.ts の
+  // readRestoreProjection() や acp-integration/acpAgent.ts から呼ばれる。
   async readRestoreProjection(
     sessionId: string,
     options: SelectiveSessionRestoreOptions,
@@ -6210,6 +6555,10 @@ export class SessionTranscriptReader {
     // land in the replay/model read sets, so on a resume whose tail is a
     // chat_compression candidate the record is excluded and the fallback
     // silently never fires.
+    // レガシーモデルのフォールバックは最後の assistant レコードの `model` を読む。
+    // 明示的に選択しないと、そのレコードがたまたま replay/model の読み取り集合に入ったときにしか
+    // 処理されないため、末尾が chat_compression 候補であるセッションの再開ではそのレコードが
+    // 除外され、フォールバックが黙って一度も発火しない。
     const lastAssistantUuid = lastUuidMatching(
       index,
       (entry) => entry.type === 'assistant',
@@ -6602,6 +6951,17 @@ export class SessionTranscriptReader {
    * Record shapes the sink does not admit, such as artifacts, the parent
    * session and the session model, cannot appear in a Managed log at all, so
    * they are absent here by construction.
+   *
+   * 日本語
+   * Managed セッションをコミット済みイベントから復元する。
+   *
+   * 索引は物理レコードをバイトオフセットで特定するが、Managed ログは会話を索引から見えない
+   * リソース本体に保持しているため、索引から uuid を選ぶとラッパーレコードを復元してしまう。
+   * 投影されたレコードが履歴全体なので、各 Accumulator をそれに直接適用する。
+   *
+   * シンクが受け入れないレコード形（アーティファクト、親セッション、セッションモデルなど）は
+   * そもそも Managed ログに現れないので、ここでは構造上存在しない。
+   * 【補足】実際の組み立ては buildManagedSessionRestoreProjection() が行う。
    */
   private async readManagedRestoreProjection(
     sessionId: string,
@@ -6626,6 +6986,10 @@ export class SessionTranscriptReader {
     // older one. Read from managedProjectionTitles first so a budget refusal
     // that deleted the decoded bodies from managedProjections still preserves
     // customTitle/titleSource.
+    // ログ全体から読む: セッション一覧の窓（window）ではもうタイトルが見つからないセッションが、
+    // 古いタイトルを復元して再アンカーしてはならない。managedProjectionTitles から先に読むことで、
+    // 予算超過による拒否で managedProjections からデコード済み本体が削除されていても
+    // customTitle/titleSource を保てる。
     const persistedTitle =
       managedProjectionTitles.get(index) ??
       managedProjections.get(index)?.titleInfo ??
@@ -6651,7 +7015,7 @@ export class SessionTranscriptReader {
     return projection;
   }
 
-  /** The live counterpart, which carries the replay page only. */
+  /** The live counterpart, which carries the replay page only. （ライブ版の対応メソッド。再生ページだけを運ぶ） */
   private async readManagedLiveRestoreProjection(
     sessionId: string,
     index: TranscriptIndex,
@@ -6690,11 +7054,17 @@ export class SessionTranscriptReader {
     // Timed as the same stage the index-based path uses for its record reads:
     // for a Managed log the projection is that read, and leaving it untimed
     // would blank out the daemon's restore timings for these sessions.
+    // 索引ベースの経路がレコード読み取りに使うのと同じステージとして計測する: Managed ログでは
+    // 投影がその読み取りに当たり、計測しないとこれらのセッションの daemon の復元タイミングが
+    // 空になってしまう。
+    // 【補足】finally の recordRestoreStage('selected_record_read', ...) で計測値を記録する。
     const startedAt = performance.now();
     try {
       readOptions.signal?.throwIfAborted();
       // The first physical record proves which project the session belongs to.
       // Projecting without that gate would restore another project's session.
+      // 最初の物理レコードが、セッションがどのプロジェクトに属するかを証明する。
+      // このゲートなしに投影すると、別プロジェクトのセッションを復元してしまう。
       let firstRecordSeen = false;
       await forEachAggregatedRecord(
         index,
@@ -6718,6 +7088,9 @@ export class SessionTranscriptReader {
       // identity and snapshot size: paging a session would otherwise reproject
       // the whole log on every request. The gate above stays outside the cache
       // because it authorises this caller, not the projection.
+      // 索引をキーにする（キャッシュは既にファイル同一性とスナップショットサイズで索引を
+      // 無効化している）: そうしないとセッションをページングするたびにログ全体を再投影してしまう。
+      // 上のゲートは投影ではなくこの呼び出し元を認可するものなので、キャッシュの外に置いたまま。
       let projection = managedProjections.get(index);
       if (projection !== undefined) {
         assertManagedProjectedBodyBudget(
@@ -6737,6 +7110,8 @@ export class SessionTranscriptReader {
             ),
             // The index froze a byte length, so the projection answers from
             // the same prefix rather than from records appended since.
+            // 索引はバイト長を固定しているので、投影もその後に追記されたレコードではなく
+            // 同じプレフィックス（先頭部分）から応答する。
             maxBytes: index.snapshotSize,
             ...(maxBodyBytes !== undefined ? { maxBodyBytes } : {}),
             ...(readOptions.signal !== undefined
@@ -6759,6 +7134,8 @@ export class SessionTranscriptReader {
           // A missing or corrupt body is the same class of failure as a
           // snapshot that can no longer be served: the page contract maps
           // that to 409, not an untyped 500 from JSON.parse(null).
+          // 本体の欠落や破損は、もう提供できないスナップショットと同じ種類の失敗である:
+          // ページの契約ではそれを 409 に対応させる。JSON.parse(null) 由来の型なし 500 にはしない。
           if (error instanceof ManagedSessionRecordError) {
             throw new SessionTranscriptSnapshotUnavailableError(sessionId);
           }
@@ -6771,6 +7148,13 @@ export class SessionTranscriptReader {
         // the bodies would outlive the request off-budget. A non-resident
         // index dies with the request, so retaining against it is
         // request-scoped and safe.
+        // 投影はデコード済みのメッセージ本体をすべて持つが、キャッシュが計上するのは物理的な
+        // ヒント情報だけである。そこで、索引がキャッシュに常駐しており、かつ本体がそのエントリの
+        // 予算クラスに収まる間だけ保持する。そうしないと本体が予算外でリクエストより長生きする。
+        // 常駐していない索引はリクエストと共に破棄されるので、それに紐づけた保持は
+        // リクエスト限りで安全。
+        // 【補足】managedProjections は索引をキーにした WeakMap なので、索引が GC されれば
+        // 投影も一緒に解放される。
         const projectionCacheKey = makeCacheKey(
           index.filePath,
           index.fileIdentity,
@@ -6787,6 +7171,11 @@ export class SessionTranscriptReader {
           // compares candidates against a fresh stat of the live file, so
           // an in-place truncation under the decode cannot make the
           // current full index look like a historical prefix.
+          // この読み取りがデコードしている間に、並行するページが投影をデコード・保持している
+          // 可能性がある。その場合は既に計上済み。索引は変更されたファイルの固定プレフィックスで
+          // あり得る: 回収（reclaim）は候補を現在のファイルの新しい stat と比較するので、デコード中に
+          // その場で切り詰め（truncation）が起きても、現在の完全な索引が過去のプレフィックスに
+          // 見えてしまうことはない。
           const current = await frozenReclaimContext(index.filePath);
           // The stat yielded; re-check slot ownership and concurrent
           // retention before accounting. Set first, then let the shared
@@ -6794,6 +7183,10 @@ export class SessionTranscriptReader {
           // when the bodies do not fit); the has() re-check keeps the
           // helper's unconditional byte add from double-counting an
           // already-accounted projection.
+          // stat の await で処理が譲られた（yield）ので、計上の前に枠の所有権と並行保持を
+          // 再確認する。先に set し、その後で共有の受け入れヘルパーに計上するか破棄するかを
+          // 任せる（本体が収まらなければヘルパーが WeakMap から削除する）。has() の再確認により、
+          // ヘルパーが無条件に行うバイト加算で、計上済みの投影を二重計上しないようにする。
           if (!managedProjections.has(index)) {
             if (
               indexCache.get(projectionCacheKey) === cachedEntry &&
@@ -6804,6 +7197,8 @@ export class SessionTranscriptReader {
             } else {
               // The slot was re-owned under the stat: keep the projection
               // request-scoped, off the cache budget.
+              // stat 待ちの間に枠の所有者が変わった: 投影はキャッシュ予算外の
+              // リクエスト限りのものとして保持する。
               managedProjections.set(index, projection);
             }
           }
@@ -6815,6 +7210,9 @@ export class SessionTranscriptReader {
     }
   }
 
+  // 【補足】readRestoreProjection() の軽量版で、稼働中（ライブ）のセッションに対して再生ページと
+  // 開始/更新時刻だけを返す（ランタイム状態は復元しない）。sessionService.ts の
+  // readLiveRestoreProjection() 経由で acp-integration/acpAgent.ts から呼ばれる。
   async readLiveRestoreProjection(
     sessionId: string,
     options: SelectiveSessionRestoreOptions,
@@ -7011,6 +7409,11 @@ export class SessionTranscriptReader {
     };
   }
 
+  // 【補足】トランスクリプトを 1 ページ分読み出す主要 API。cursor（続き）、atRecordId/snapshot
+  // （ナビゲーションからのジャンプ）、beforeRecordId/direction:'backward'（新しい→古い順）などの
+  // 開始方法がある。索引で選んだ uuid のレコード本体を固定オフセットで読み、次ページ用の署名付き
+  // カーソルを付けて返す。packages/cli/src/serve/routes/session.ts、session-tool-calls.ts、
+  // acp-integration/acpAgent.ts から呼ばれる。
   async readPage(
     sessionId: string,
     options: SessionTranscriptReadPageOptions = {},
@@ -7093,6 +7496,18 @@ export class SessionTranscriptReader {
     // offsets, so rewritten prefix bytes are served under the frozen cursor
     // even with a warm index (frozen-prefix digest validation is deferred;
     // see the design doc's Compatibility and limits section).
+    //
+    // 日本語
+    // キャッシュ済み索引は固定（frozen）された mtime をキーにしているため、同サイズのまま
+    // その場で書き換えられると、古いスナップショットのまま新しいバイトを返してしまう。
+    // セグメントの uuid チェックが検出できるのは選択されたレコードの書き換えだけである。
+    // readTurnIndexSnapshot や hasSnapshotSignature（allowAppend）と同じ不変条件だが、
+    // 既に取得済みの stat を再利用し、段階的な warn ログを残し、ファイル欠如時は書き換えエラーに
+    // まとめず ENOENT をそのまま伝播させる（hasSnapshotSignature は ENOENT で false を返す）ため、
+    // ここにインラインで書いている。純粋な追記（サイズ増加）は引き続き読める。追記より前の
+    // 書き換えは検出されない: ページ本体は固定オフセットで現在のファイルから読むので、書き換えられた
+    // 先頭部分のバイトは、索引が温まっていても固定カーソルの下で返される（固定プレフィックスの
+    // ダイジェスト検証は先送り。設計ドキュメントの Compatibility and limits 節を参照）。
     const frozenLastUpdated = cursor?.lastUpdated ?? snapshot?.lastUpdated;
     if (
       frozenLastUpdated !== undefined &&
@@ -7122,6 +7537,9 @@ export class SessionTranscriptReader {
     // so paging that index would hand a client those envelopes as if they were
     // the conversation. Page the projection instead, the way the restore and
     // turn readers already read it.
+    // Managed ログの物理行は authority のラッパーレコードなので、その索引をページングすると
+    // そのエンベロープを会話であるかのようにクライアントへ渡してしまう。代わりに、復元（restore）
+    // やターンのリーダーが既にそうしているように、投影（projection）をページングする。
     const index = indexHasManagedHeader(physicalIndex)
       ? managedPageIndex(
           physicalIndex,

@@ -10,7 +10,7 @@
 // 軽量な縮小処理。LLM 呼び出しを伴わないため高速で、コンテキストウィンドウとメモリを節約する。
 // 発火条件（トリガー）は 3 種類:
 //   - force: `/compress-fast` などで強制実行
-//   - idle : 最後の API 応答から一定時間（既定 60 分）経過した（プロンプトキャッシュが切れている想定）
+//   - idle : 最後の API 応答から一定時間（既定 60 分）経過した（プロンプトキャッシュが切れている想定【推測】）
 //   - size : ツール結果の合計文字数がしきい値を超えた
 // 主な呼び出し元: packages/core/src/core/client.ts、packages/core/src/core/llm-chat.ts、
 // packages/core/src/services/memoryPressureMonitor.ts（メモリ逼迫時の compact_history 手順）。

@@ -23,16 +23,47 @@
  *    so the OpenTUI dispatcher covers every built-in command the ink TUI
  *    does. `commands-registry.test.ts` cross-checks names, aliases, and
  *    gates against the real command objects.
+ *
+ * 日本語
+ * OpenTUI レンダラー向けの、ink 版と完全に同等（full-parity）なスラッシュコマンド登録表（PR1 スライス 5）。
+ *
+ * 登録は 2 種類あり、どちらも「オリジナルのソース」と照合されている:
+ *
+ * 1. ダイアログのルーティング — `routeDialogToOpenTui` は、オリジナルのコマンドが返しうる
+ *    すべてのダイアログ種別（`OpenDialogActionReturn['dialog']`、ui/commands/types.ts）を
+ *    OpenTUI のダイアログ群に対応付ける。ui/hooks/slashCommandProcessor.ts の
+ *    `actions.open*` の switch を写したもの。モデル系ダイアログはすべて
+ *    OpenTuiModelDialog（dialogs-model.tsx）に、ink の ModelDialog が受け取るのと同じ
+ *    mode 付きで着地する。`/resume <id>` と `/branch` はホスト側アクション
+ *    （handleResume / handleBranch）であり、ダイアログにはならない。
+ *
+ * 2. コマンドのルート — services/BuiltinCommandLoader.ts が登録する組み込みコマンド
+ *    モジュールごとに 1 エントリ。各エントリはそのコマンドが生み出しうる
+ *    アクション結果の種別と、開くダイアログを列挙する。これにより OpenTUI の
+ *    ディスパッチャーが ink TUI と同じ組み込みコマンドをすべてカバーできる。
+ *    `commands-registry.test.ts` が名前・別名・ゲートを実際のコマンドオブジェクトと突き合わせる。
  */
 
+// 【補足】このファイルの役割:
+// OpenTUI 版のスラッシュコマンド処理で「コマンドが返したダイアログ要求を、どの OpenTUI
+// ダイアログで開くか」を決める変換表と、組み込みコマンドの一覧（仕様表）を持つ。
+// - routeDialogToOpenTui は commands-dispatch.ts（`case 'dialog'` 処理）から呼ばれ、
+//   戻り値 OpenTuiDialogRequest は opentui-dialog-mount.tsx が実際のダイアログ部品に割り当てる。
+// - OPEN_TUI_COMMAND_ROUTES / commandRouteFor は実行時には使われず、
+//   主に commands-registry.test.ts のパリティ検証で参照される（【推測】ドキュメント兼テスト用の仕様表）。
 import type { SessionListItem } from '@qwen-code/qwen-code-core';
 import type { OpenDialogActionReturn } from '../commands/types.js';
 import type { ModelDialogMode } from './dialogs-model.js';
 
-/** Every dialog kind an original slash command can request. */
+/** Every dialog kind an original slash command can request. （オリジナルのスラッシュコマンドが要求しうる全ダイアログ種別） */
+// 【補足】`X['dialog']` はインデックスアクセス型（indexed access type）で、
+// インターフェース X の dialog プロパティの型（文字列リテラルのユニオン）を取り出す。
 export type InkDialogKind = OpenDialogActionReturn['dialog'];
 
-/** The OpenTUI dialog a routed dialog request opens. */
+/** The OpenTUI dialog a routed dialog request opens. （ルーティングされたダイアログ要求が開く OpenTUI ダイアログ） */
+// 【補足】`dialog` フィールドを判別子とする判別可能ユニオン（discriminated union）。
+// Java の sealed interface + record に近く、`dialog` の値で絞り込むと
+// その分岐で使えるフィールド（mode, matchedSessions など）が型レベルで確定する。
 export type OpenTuiDialogRequest =
   | { dialog: 'help' }
   | { dialog: 'theme' }
@@ -69,6 +100,17 @@ export type OpenTuiDialogRequest =
  * every dialog kind maps to exactly the dialog (and mode) the ink actions
  * open. Exhaustive — a new dialog kind fails the `never` check at compile
  * time.
+ *
+ * 日本語
+ * ui/hooks/slashCommandProcessor.ts の `case 'dialog'` の switch と同等の処理:
+ * すべてのダイアログ種別を、ink のアクションが開くのとまったく同じダイアログ（と mode）に
+ * 対応付ける。網羅的（exhaustive）であり、新しいダイアログ種別が追加されると
+ * `never` チェックによりコンパイル時にエラーになる。
+ *
+ * 【補足】呼び出し元: commands-dispatch.ts のダイアログ結果処理（`request: routeDialogToOpenTui(result)`）。
+ * モデル系（model / fast-model / voice-model 等）は mode を変えて同じ 'model' ダイアログに集約される。
+ * `...(cond ? { persistScope } : {})` は条件付きでプロパティを足すイディオムで、
+ * persistScope が未指定ならキー自体を持たないオブジェクトになる。
  */
 export function routeDialogToOpenTui(
   result: OpenDialogActionReturn,
@@ -90,6 +132,8 @@ export function routeDialogToOpenTui(
     case 'auth':
       // ink records the /auth result only when the command opened the dialog
       // (useAuth's openedViaCommandRef), never for the boot auth-error open.
+      // ink は /auth の結果を、コマンドがダイアログを開いた場合（useAuth の openedViaCommandRef）
+      // にだけ記録し、起動時の認証エラーで開いた場合には記録しない。
       return { dialog: 'auth', openedViaCommand: true };
     case 'trust':
       return { dialog: 'trust' };
@@ -113,6 +157,13 @@ export function routeDialogToOpenTui(
       // not expressible — OpenDialogActionReturn is one interface with a
       // union dialog field — so fail loudly if a refactor ever drops the
       // interception instead of returning a request nothing can render.
+      //
+      // 日本語
+      // ここには到達しない: commands-dispatch がルーティング前に dialog-branch を
+      // ホストアクション（handleBranch）として横取りする。コンパイル時に除外することは
+      // 表現できない — OpenDialogActionReturn は dialog フィールドがユニオン型の単一
+      // インターフェースだから — ので、リファクタリングで横取りが消えた場合に
+      // 何も描画できない要求を返すのではなく、明示的に例外を投げて気付けるようにしている。
       throw new Error(
         "'/branch' is a host action (handleBranch) and must not route to a dialog",
       );
@@ -181,13 +232,17 @@ export function routeDialogToOpenTui(
         ...(result.persistScope ? { persistScope: result.persistScope } : {}),
       };
     default: {
+      // 【補足】網羅性チェック: 全 case を処理済みなら dialog の型は never に絞り込まれる。
+      // 新しい種別が増えて case が漏れると、ここで「never に代入できない」コンパイルエラーになる。
       const unhandled: never = dialog;
       throw new Error(`Unhandled slash command dialog: ${unhandled}`);
     }
   }
 }
 
-/** Action-result kinds the original commands can produce. */
+/** Action-result kinds the original commands can produce. （オリジナルのコマンドが生み出しうるアクション結果の種別） */
+// 【補足】各値は ui/commands/types.ts の SlashCommandActionReturn の `type` に対応する
+// （'none' はコマンドが何も返さない場合）。commands-dispatch.ts がこの種別ごとに分岐処理する。
 export type SlashResultKind =
   | 'none'
   | 'message'
@@ -201,20 +256,23 @@ export type SlashResultKind =
   | 'goal_control'
   | 'stream_messages';
 
-/** Config-based gates mirrored from services/BuiltinCommandLoader.ts. */
+/** Config-based gates mirrored from services/BuiltinCommandLoader.ts. （services/BuiltinCommandLoader.ts から写した、設定に基づくゲート条件） */
+// 【補足】ゲートは「設定によってはそのコマンド自体が登録されない」条件を表す
+// （例: 'lsp' は LSP 有効時のみ、'folder-trust' はフォルダ信頼機能有効時のみ /trust を登録）。
 export type CommandGate =
   | 'workflows-or-mode'
   | 'managed-memory'
   | 'folder-trust'
   | 'lsp';
 
-/** Route entry for one built-in command module. */
+/** Route entry for one built-in command module. （組み込みコマンドモジュール 1 つ分のルートエントリ） */
+// 【補足】`readonly` は再代入禁止（Java の final フィールドに近い）。`?:` は省略可能プロパティ。
 export interface CommandRouteSpec {
   readonly name: string;
   readonly altNames?: readonly string[];
-  /** Union of result kinds across the command and its subcommands. */
+  /** Union of result kinds across the command and its subcommands. （コマンドとそのサブコマンド全体で生じる結果種別の和集合） */
   readonly results: readonly SlashResultKind[];
-  /** Dialog kinds the command may open (subset of `results` ∋ 'dialog'). */
+  /** Dialog kinds the command may open (subset of `results` ∋ 'dialog'). （コマンドが開きうるダイアログ種別。`results` に 'dialog' を含む場合の内訳） */
   readonly dialogs?: readonly InkDialogKind[];
   readonly gatedBy?: CommandGate;
 }
@@ -224,6 +282,11 @@ export interface CommandRouteSpec {
  * of BuiltinCommandLoader.ts. `/status` is aboutCommand's canonical name
  * ('about' is the alias); names with subcommands list the union of the whole
  * command tree.
+ *
+ * 日本語
+ * すべての組み込みコマンドモジュールを、BuiltinCommandLoader.ts の登録順に 1 つずつ列挙する。
+ * `/status` は aboutCommand の正規名（'about' は別名）。サブコマンドを持つものは、
+ * コマンドツリー全体の和集合を列挙している。
  */
 export const OPEN_TUI_COMMAND_ROUTES: readonly CommandRouteSpec[] = [
   { name: 'upgrade', results: ['message'] },
@@ -263,6 +326,8 @@ export const OPEN_TUI_COMMAND_ROUTES: readonly CommandRouteSpec[] = [
   },
   // /branch returns a dialog-kind result but no renderer opens a dialog for
   // it — both ink and OpenTUI intercept it as a host action (handleBranch).
+  // /branch は dialog 種別の結果を返すが、それに対してダイアログを開くレンダラーはない —
+  // ink も OpenTUI もホストアクション（handleBranch）として横取りする。
   { name: 'branch', results: ['dialog', 'message'] },
   { name: 'btw', results: ['message'] },
   { name: 'fork', results: ['message'] },
@@ -385,7 +450,7 @@ export const OPEN_TUI_COMMAND_ROUTES: readonly CommandRouteSpec[] = [
   { name: 'lsp', results: ['message'], gatedBy: 'lsp' },
 ];
 
-/** Route lookup by canonical command name. */
+/** Route lookup by canonical command name. （正規のコマンド名でルートを検索する。別名では見つからない） */
 export function commandRouteFor(name: string): CommandRouteSpec | undefined {
   return OPEN_TUI_COMMAND_ROUTES.find((route) => route.name === name);
 }

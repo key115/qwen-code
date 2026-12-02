@@ -5,14 +5,14 @@
  */
 
 /**
- *
- * 日本語
- * iTerm2 の it2 CLI コマンドを型安全に呼ぶ非同期ラッパーです。
- * it2 CLI は iTerm2 の Python API と通信します。Team の設計仕様に合わせ、AppleScript を介さず it2 を直接使います。
  * @fileoverview Type-safe async wrappers for iTerm2 it2 CLI commands.
  *
  * The it2 CLI talks to iTerm2's Python API. We use it2 directly and avoid
  * AppleScript to match the Team design spec.
+ *
+ * 日本語
+ * iTerm2 の it2 CLI コマンドを型安全に呼ぶ非同期ラッパーです。
+ * it2 CLI は iTerm2 の Python API と通信します。Team の設計仕様に合わせ、AppleScript を介さず it2 を直接使います。
  */
 
 // 【補足】このファイルの役割: macOS のターミナル iTerm2 を外部 CLI「it2」経由で操作する薄いラッパー群。

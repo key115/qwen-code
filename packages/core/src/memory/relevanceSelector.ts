@@ -80,8 +80,9 @@ const MAX_MODEL_MANIFEST_BYTES = 25_000;
  *
  * セレクターが見るのはコンパクトなヘッダーだけで、本文は見ない。
  *
- * 【補足】説明は 512 文字、キーワードは先頭 3 件・各 64 文字に切り詰め、sanitize で
- * プロンプトインジェクションや改行崩れを防ぐ。上限バイトを超える行はスキップ（continue）
+ * 【補足】説明は 512 文字、キーワードは先頭 3 件・各 64 文字に切り詰める。
+ * sanitizeAutoMemoryPromptField（structured-scan.ts）が NFKC 正規化・制御文字/書式文字の除去・
+ * 空白（改行含む）の 1 個への畳み込みを行い、1 文書 = 1 行の形式を崩さないようにする。上限バイトを超える行はスキップ（continue）
  * するので、後続の短い行は入りうる。戻り値の includedDocs は実際に manifest に載せた文書のみ。
  */
 function formatMemoryManifest(docs: ScannedAutoMemoryDocument[]): {

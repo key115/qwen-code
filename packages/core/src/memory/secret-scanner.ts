@@ -155,7 +155,9 @@ const SECRET_RULES: readonly SecretRule[] = [
   },
 
   // Crypto
-  // （暗号鍵。PEM 形式の秘密鍵ブロック全体を検出。本体長も {64,16384} で上限を設け ReDoS を防ぐ）
+  // （暗号鍵）
+  // 【補足】PEM 形式の秘密鍵ブロック全体（BEGIN〜END）を検出する。本体長は {64,16384}? で上限付き。
+  // 【推測】上限は openai-api-key と同じく ReDoS（過剰なバックトラック）対策。
   {
     id: 'private-key',
     source:

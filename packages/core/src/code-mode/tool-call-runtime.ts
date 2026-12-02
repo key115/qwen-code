@@ -94,8 +94,8 @@ export function runWithToolCallRuntime<T>(
   return context.run(runtime, fn);
 }
 
-// 【補足】fn をランタイム無しの状態で実行する（context.exit）。入れ子ツールの中で更に exec が
-// 呼ばれた場合などに、外側のランタイムが誤って引き継がれないようにするため。
+// 【補足】fn をランタイム無しの状態で実行する（context.exit）。coreToolScheduler.ts と cli の Session.ts が
+// 入れ子ツールを実行するときに使い、外側の exec のランタイムが入れ子ツールへ引き継がれないようにする。
 export function runWithoutToolCallRuntime<T>(fn: () => T): T {
   return context.exit(fn);
 }

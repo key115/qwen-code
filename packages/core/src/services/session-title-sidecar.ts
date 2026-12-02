@@ -58,7 +58,8 @@ const MAX_DISPLAY_NAME_CHARS = 256;
  * ようにしている（UTF-16 単位の `slice` ではサロゲートペアを分断する恐れもある）。
  * 【補足】`for (const codePoint of text)` は文字列をコードポイント単位で列挙する
  * （Java の String#codePoints() 相当）。絵文字などの 2 ユニット文字も 1 個として数える。
- * 呼び出し元: sessionService.ts（一覧用タイトル生成）。
+ * 呼び出し元: sessionService.ts（一覧用タイトル生成）、chatRecordingService.ts
+ * （最初のプロンプトから 'prompt' ソースのサイドカーを作るとき）。
  */
 export function truncateTitleForList(
   text: string,

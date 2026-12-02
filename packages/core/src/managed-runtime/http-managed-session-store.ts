@@ -4625,6 +4625,8 @@ function requireSameRef(
   }
 }
 
+// 【補足】エラー応答 `{ error: { code, message, ...その他スカラー } }` を解析する。形式が想定外なら
+// 汎用コード 'managed_session_store_http_error' にフォールバックする（エラー処理中に例外を増やさない）。
 async function readHttpError(response: Response): Promise<{
   code: string;
   message: string;
@@ -4656,6 +4658,7 @@ async function readHttpError(response: Response): Promise<{
   }
 }
 
+// 【補足】公開（publication）ルートの応答 JSON を最大 4 MiB までに制限して読む。
 async function readBoundedPublicationJson(
   response: Response,
 ): Promise<unknown> {
@@ -4678,6 +4681,9 @@ async function readBoundedPublicationJson(
   return JSON.parse(Buffer.concat(chunks).toString('utf8')) as unknown;
 }
 
+// 【補足】以下は unknown 型の値を検証しつつ具体的な型へ絞り込む小さなヘルパー群（asRecord, asArray, string,
+// safeCounter, digest, decodeBase64 など）。不正値はすべて corrupt()（"Managed Session Store: ..." という
+// ManagedSessionRecordError）として扱い、サーバー応答を一切信用しない方針を一貫させている。
 function asRecord(value: unknown, label: string): Record<string, unknown> {
   if (value === null || typeof value !== 'object' || Array.isArray(value)) {
     throw corrupt(`${label} must be an object.`);

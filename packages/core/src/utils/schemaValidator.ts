@@ -4,6 +4,17 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: JSON Schema によるデータ検証ユーティリティ（ライブラリ Ajv のラッパー）。
+// 主な用途は、LLM が生成したツール呼び出し引数（function call arguments）をツール実行前に検証すること。
+// LLM は `"true"`（文字列）を真偽値の代わりに出すなど型を間違えやすいため、検証に失敗した場合は
+// スキーマを見ながら値を「矯正（coercion）」して再検証する 4 段階（＋α）の補正処理を持つ。
+// 主な呼び出し元:
+// - packages/core/src/tools/tools.ts（BaseDeclarativeTool のパラメーター検証 → SchemaValidator.validate）
+// - packages/core/src/tools/execution-tool.ts、ripGrep.ts、packages/core/src/utils/sideQuery.ts
+// - packages/cli/src/config/config.ts（--json-schema の厳格コンパイル → compileStrict）
+// - packages/core/src/agents/runtime/workflow-schema.ts（compileStrict / compileIsolated）
+// draft-07（既定）と draft-2020-12（$schema で指定、rmcp 製 MCP サーバーが使用）の両方に対応する。
+
 import AjvPkg, {
   type AnySchema,
   type Ajv,
@@ -11,12 +22,16 @@ import AjvPkg, {
   type ValidateFunction,
 } from 'ajv';
 // Ajv2020 is the documented way to use draft-2020-12: https://ajv.js.org/json-schema.html#draft-2020-12
+// Ajv2020 は draft-2020-12 を使うための公式に文書化された方法。
 // eslint-disable-next-line import/no-internal-modules
 import Ajv2020Pkg from 'ajv/dist/2020.js';
 import * as addFormats from 'ajv-formats';
 import { createDebugLogger } from './debugLogger.js';
 
 // Ajv's ESM/CJS interop: use 'any' for compatibility as recommended by Ajv docs
+// Ajv の ESM/CJS 相互運用: Ajv のドキュメントの推奨どおり、互換性のため 'any' を使う。
+// 【補足】CommonJS パッケージを ESM から import すると、本体が `.default` に入る場合と入らない場合が
+// あるため、`.default || 本体` で両方に対応している。
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 const AjvClass = (AjvPkg as any).default || AjvPkg;
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -30,9 +45,18 @@ const ajvOptions = {
   // include unrecognized keywords. The JSON schema spec specifically allows
   // for the use of non-standard keywords and the spec-compliant behavior
   // is to ignore those keywords.
+  //
+  // 日本語
+  // 参照: https://ajv.js.org/options.html#strict-mode-options
+  // strictSchema は既定で true で、未知のキーワードを含む JSON Schema の使用を禁止する。
+  // JSON Schema 仕様は非標準キーワードの使用を明示的に認めており、仕様準拠の挙動は
+  // それらのキーワードを無視することである。
   strictSchema: false,
   // Ajv still validates known formats, but MCP/OpenAPI schemas often include
   // annotation-only formats like uint64 that would otherwise spam stderr.
+  // Ajv は既知の format は引き続き検証するが、MCP/OpenAPI のスキーマには uint64 のような
+  // 注釈専用の format がよく含まれ、そのままだと stderr に警告が大量に出てしまう。
+  // 【補足】そのため "unknown format " で始まる警告だけを握りつぶすロガーを渡している。
   logger: {
     // eslint-disable-next-line no-console
     log: (...args: unknown[]) => console.log(...args),
@@ -52,10 +76,14 @@ const ajvOptions = {
 };
 
 // Draft-07 validator (default)
+// Draft-07 用のバリデーター（既定）
 const ajvDefault: Ajv = new AjvClass(ajvOptions);
 
 // Draft-2020-12 validator for MCP servers using rmcp
+// rmcp を使う MCP サーバー向けの Draft-2020-12 用バリデーター
 const ajv2020: Ajv = new Ajv2020Class(ajvOptions);
+
+// 【補足】ajv-formats を登録すると "email" "uri" "date-time" などの format キーワードが検証される。
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 const addFormatsFunc = (addFormats as any).default || addFormats;
@@ -66,6 +94,11 @@ addFormatsFunc(ajv2020);
 // JSON Schema authors commonly include both `…/schema` and `…/schema#`
 // — the trailing `#` is an empty fragment and points at the same
 // document. Normalize before comparing so either form selects ajv2020.
+//
+// 日本語
+// draft-2020-12 の正規のメタスキーマ URI（rmcp 製 MCP サーバーが使用）。
+// JSON Schema の作者は `…/schema` と `…/schema#` の両方をよく書く —— 末尾の `#` は空のフラグメントで、
+// 同じドキュメントを指す。比較前に正規化し、どちらの形でも ajv2020 が選ばれるようにする。
 const DRAFT_2020_12_SCHEMA = 'https://json-schema.org/draft/2020-12/schema';
 
 function isDraft2020Uri(uri: unknown): boolean {
@@ -76,6 +109,7 @@ function isDraft2020Uri(uri: unknown): boolean {
 
 /**
  * Returns the appropriate validator based on schema's $schema field.
+ * （スキーマの $schema フィールドに応じて適切なバリデーターを返す。）
  */
 function getValidator(schema: AnySchema): Ajv {
   if (
@@ -97,15 +131,35 @@ function getValidator(schema: AnySchema): Ajv {
 // caller later mutates its own schema object. A schema that JSON text does not
 // describe exactly, such as one holding NaN or undefined, or whose copy fails
 // to compile, is compiled as Ajv always compiled it, without sharing.
+//
+// 日本語
+// Ajv はコンパイルしたすべてのスキーマを、オブジェクトの同一性（参照）をキーにプロセスの存続期間中
+// キャッシュする。呼び出しごとにツール（したがってスキーマオブジェクト）を作り直す呼び出し元があると、
+// 呼び出しのたびにコンパイル済みバリデーターが 1 つずつ増えてしまう（メモリリーク）。そこで内容の等しい
+// スキーマは 1 つのバリデーターを共有する: キーは JSON テキストで、そのテキストからパースしたコピーを
+// コンパイルする。これにより、呼び出し元が後で自分のスキーマオブジェクトを変更しても、エントリーは
+// 常にキーと一致する。JSON テキストで正確に表せないスキーマ（NaN や undefined を含むものなど）や、
+// コピーのコンパイルに失敗するスキーマは、共有せず、Ajv が従来どおりにコンパイルする。
+// 【補足】各フィールドの役割:
+// - bySchema: スキーマオブジェクト → バリデーター（WeakMap なのでオブジェクトが GC されれば消える）
+// - byText: JSON テキスト → バリデーター（内容が同じスキーマ間で共有）
+// - failedTexts: コピーのコンパイルに失敗した JSON テキスト（再試行しない）
+// - direct: 共有の対象外とし、毎回 Ajv に直接コンパイルさせるスキーマオブジェクト
 interface CompiledSchemas {
   readonly bySchema: WeakMap<object, ValidateFunction>;
   readonly byText: Map<string, ValidateFunction>;
   readonly failedTexts: Set<string>;
-  /** Schema objects that are compiled as Ajv always compiled them. */
+  /** Schema objects that are compiled as Ajv always compiled them. （Ajv が従来どおりにコンパイルするスキーマオブジェクト。） */
   readonly direct: WeakSet<object>;
 }
+// 【補足】Ajv インスタンス（draft-07 用 / 2020-12 用）ごとにキャッシュを分ける。
 const compiledSchemas = new WeakMap<Ajv, CompiledSchemas>();
 
+// 【補足】上記キャッシュを使ってスキーマをコンパイルする。手順:
+// 1. 真偽値スキーマなどオブジェクト以外はそのままコンパイル。
+// 2. 同じオブジェクトを以前見ていればその結果を返す（再シリアライズしない）。
+// 3. direct 登録済み、または JSON で正確に表せない / 以前失敗したテキストなら直接コンパイル。
+// 4. 同じ JSON テキストのバリデーターがあれば共有し、無ければコピーをコンパイルして登録する。
 function compileOnce(validator: Ajv, schema: AnySchema): ValidateFunction {
   if (typeof schema !== 'object' || schema === null) {
     return validator.compile(schema);
@@ -122,6 +176,7 @@ function compileOnce(validator: Ajv, schema: AnySchema): ValidateFunction {
   }
   // A schema object seen before is answered as it was then, without being
   // serialized again.
+  // 以前見たスキーマオブジェクトには、再シリアライズせずに当時と同じ答えを返す。
   let validate = compiled.bySchema.get(schema);
   if (validate) {
     return validate;
@@ -142,6 +197,9 @@ function compileOnce(validator: Ajv, schema: AnySchema): ValidateFunction {
       // Ajv keeps a schema object whose compile fails after its references
       // were collected, and compiles it on a later call, so such schemas
       // keep that behavior.
+      // Ajv は、参照（$ref）の収集後にコンパイルが失敗したスキーマオブジェクトを保持しておき、
+      // 後の呼び出しでコンパイルする。そのためそのようなスキーマについてはこの挙動を保つ
+      // （＝共有をやめ、元のオブジェクトを直接 Ajv に渡す）。
       compiled.failedTexts.add(key);
       compiled.direct.add(schema);
       try {
@@ -149,6 +207,8 @@ function compileOnce(validator: Ajv, schema: AnySchema): ValidateFunction {
       } catch {
         // The object fails as its copy did, or as a duplicate of the $id its
         // copy claimed first. Either way the copy's error is its own.
+        // 元のオブジェクトも、コピーと同じ理由か、コピーが先に登録した $id の重複として失敗する。
+        // どちらにせよ、報告すべきはコピーのエラーである。
         throw copyError;
       }
     }
@@ -161,11 +221,17 @@ function compileOnce(validator: Ajv, schema: AnySchema): ValidateFunction {
 /**
  * The JSON text of a value, if it describes the value exactly. The value is
  * read as data, so a Proxy or a getter is taken at what its text records.
+ *
+ * 日本語
+ * 値が JSON テキストで正確に表現できる場合、そのテキストを返す（できなければ undefined）。
+ * 値はデータとして読むので、Proxy やゲッターはテキストに記録された値として扱われる。
+ * 【補足】JSON.stringify の replacer 関数で各値を検査し、不正確な値があれば例外を投げて中断する。
  */
 function exactJsonText(value: object): string | undefined {
   try {
     return JSON.stringify(value, function (this: unknown, key, converted) {
       // `this` holds the value before any toJSON conversion.
+      // `this` は toJSON による変換前の値（親オブジェクト）を保持している。
       if (!isExactJsonValue((this as Record<string, unknown>)[key])) {
         throw new TypeError('The schema is not exact JSON.');
       }
@@ -176,6 +242,8 @@ function exactJsonText(value: object): string | undefined {
   }
 }
 
+// 【補足】値が JSON テキストへ往復しても変わらないか（NaN/Infinity・undefined・関数・独自プロトタイプ・
+// toJSON・シンボルキーや非列挙キー等が無いか）を判定する。
 function isExactJsonValue(value: unknown): boolean {
   switch (typeof value) {
     case 'string':
@@ -183,6 +251,7 @@ function isExactJsonValue(value: unknown): boolean {
       return true;
     case 'number':
       // The text writes -0 as 0, which Ajv validates alike.
+      // テキストでは -0 は 0 と書かれるが、Ajv はどちらも同じように検証する。
       return Number.isFinite(value);
     case 'object': {
       if (value === null) {
@@ -193,11 +262,15 @@ function isExactJsonValue(value: unknown): boolean {
       return (
         // Ajv's const and enum tell an object without a prototype from a
         // plain one.
+        // Ajv の const と enum は、プロトタイプを持たないオブジェクトと通常のオブジェクトを区別する。
         prototype === (array ? Array.prototype : Object.prototype) &&
         typeof (value as Record<string, unknown>)['toJSON'] !== 'function' &&
         // Only enumerable string keys reach the text, and of an array only its
         // indexes, which with its length must be all its keys: a JSON pointer
         // in a $ref can reach any key.
+        // テキストに出るのは列挙可能な文字列キーだけで、配列ならインデックスだけである。
+        // したがってそれ（配列なら length を加えたもの）がすべてのキーでなければならない:
+        // $ref 内の JSON ポインターはどのキーにも到達できるため。
         Reflect.ownKeys(value).length ===
           (array ? (value as unknown[]).length + 1 : Object.keys(value).length)
       );
@@ -210,12 +283,26 @@ function isExactJsonValue(value: unknown): boolean {
 /**
  * Simple utility to validate objects against JSON Schemas.
  * Supports both draft-07 (default) and draft-2020-12 schemas.
+ *
+ * 日本語
+ * オブジェクトを JSON Schema で検証するシンプルなユーティリティ。
+ * draft-07（既定）と draft-2020-12 の両方のスキーマに対応する。
+ * 【補足】静的メソッドだけを持つクラス（Java のユーティリティクラスに相当）。
+ * 用途別に 4 つの入口がある: validate（LLM 引数を寛容に検証・矯正）、validateStrict（信頼データの厳格検証）、
+ * compileStrict（スキーマ自体の厳格チェック）、compileIsolated（独立したバリデーターの生成）。
  */
 export class SchemaValidator {
   /**
    * Validates trusted application data without coercion or fail-open schema
    * handling. Unlike {@link validate}, this method never mutates `data` and
    * reports schema compilation failures to the caller.
+   *
+   * 日本語
+   * 信頼できるアプリケーションデータを、矯正（coercion）も、スキーマ不備時に検証を素通しする
+   * （fail-open）処理もせずに検証する。{@link validate} と異なり、このメソッドは `data` を決して変更せず、
+   * スキーマのコンパイル失敗を呼び出し元に報告する。
+   * 【補足】戻り値は null（成功）またはエラーメッセージ。allErrors: true で全エラーを列挙する。
+   * 呼び出し元の例: packages/cli/src/ui/utils/export/export-transcript-document.ts。
    */
   static validateStrict(schema: unknown, data: unknown): string | null {
     if (!schema || typeof schema !== 'object' || Array.isArray(schema)) {
@@ -250,6 +337,20 @@ export class SchemaValidator {
    * `options.allowMatchingProperties` lets a property named in `properties`
    * also match a `patternProperties` pattern, which JSON Schema permits (both
    * apply); every other strict check stays on.
+   *
+   * 日本語
+   * スキーマを厳格にコンパイルする。スキーマが不正、または我々の Ajv 設定で未対応の draft/機能を使って
+   * いればエラーメッセージを返す（{@link getValidator} 参照 —— `$schema` で draft-07 と draft-2020-12 を
+   * 切り替え、それ以外は draft-07 のコンパイラーにフォールスルーする）。成功時は null を返す。
+   * {@link validate} と異なり、コンパイル失敗を黙ってスキップしない —— 呼び出し元（例: CLI の
+   * `--json-schema` パーサー）は、不正なスキーマが実行時に何もしないまま放置されるのではなく、
+   * ユーザーに提示する必要があるため。
+   *
+   * `options.allowMatchingProperties` は、`properties` で名前を挙げたプロパティが `patternProperties` の
+   * パターンにも一致することを許す（JSON Schema では許されており、両方が適用される）。
+   * それ以外の厳格チェックはすべて有効のまま。
+   * 【補足】呼び出し元: packages/cli/src/config/config.ts（--json-schema）、
+   * packages/core/src/agents/runtime/workflow-schema.ts、openaiContentGenerator/converter.ts。
    */
   static compileStrict(
     schema: unknown,
@@ -272,12 +373,23 @@ export class SchemaValidator {
     // or anything using a custom `format`. Keep typo detection;
     // tolerate the looser-but-still-spec-valid patterns users actually
     // ship in `--json-schema`.
+    //
+    // 日本語
+    // `strictSchema: true` の専用 Ajv を使い、`propertees` のようなタイプミスを黙って無視せずエラーにする。
+    // 共有の ajvDefault/ajv2020 インスタンスは、未知の MCP キーワードで実行時検証が壊れないよう
+    // `strictSchema: false` で動いている —— その寛容さは、ユーザーが明示的に与えたスキーマには不適切で、
+    // `compileStrict` はまさに誤りを表に出すための窓口である。
+    //
+    // 意図的に `strict: true` は渡さない（`strictRequired` や `strictTypes` なども有効になってしまう）:
+    // それらの規則は JSON Schema としての妥当性を超えており、`{type:'object', required:['x']}`
+    // （対応する `properties` が無い）や独自の `format` を使うものなど、仕様上妥当なスキーマまで拒否してしまう。
+    // タイプミスの検出は保ちつつ、ユーザーが実際に `--json-schema` で使う、緩めだが仕様上妥当な書き方は許容する。
     const strictOptions = {
-      strictSchema: true, // catches unknown keywords (typos)
-      strictRequired: false, // allow `required` without `properties`
-      strictTypes: false, // allow inferred / partial type info
-      validateFormats: false, // unknown `format` values don't fail
-      allowUnionTypes: true, // type: ["a","b"]
+      strictSchema: true, // catches unknown keywords (typos) （未知のキーワード＝タイプミスを検出）
+      strictRequired: false, // allow `required` without `properties` （`properties` 無しの `required` を許可）
+      strictTypes: false, // allow inferred / partial type info （推論・部分的な型情報を許可）
+      validateFormats: false, // unknown `format` values don't fail （未知の `format` 値で失敗しない）
+      allowUnionTypes: true, // type: ["a","b"] （type の配列指定を許可）
       allowMatchingProperties: options.allowMatchingProperties === true,
     };
     const strictAjv: Ajv = isDraft2020Uri(
@@ -300,6 +412,17 @@ export class SchemaValidator {
    *
    * Once a schema object has compiled, its validator is reused, so a schema
    * object must not be changed after it has been passed here.
+   *
+   * 日本語
+   * データが schema で記述されたスキーマに適合すれば（または schema が null なら）null を返す。
+   * そうでなければエラーを説明する文字列を返す。
+   *
+   * スキーマオブジェクトが一度コンパイルされるとそのバリデーターは再利用されるので、
+   * ここに渡したスキーマオブジェクトは以後変更してはならない。
+   * 【補足】LLM のツール呼び出し引数の検証に使う主要な入口
+   * （packages/core/src/tools/tools.ts の BaseDeclarativeTool.validateToolParams など）。
+   * 注意点: 検証失敗時は data を「その場で（in place）」矯正して再検証するため、data が書き換わり得る。
+   * また、スキーマがコンパイルできない場合は検証をスキップして null（成功扱い）を返す（fail-open）。
    */
   static validate(schema: unknown | undefined, data: unknown): string | null {
     if (!schema) {
@@ -316,12 +439,19 @@ export class SchemaValidator {
     // This handles schemas using JSON Schema versions AJV doesn't support
     // (e.g., draft-2019-09, future versions).
     // This matches LenientJsonSchemaValidator behavior in mcp-client.ts.
+    //
+    // 日本語
+    // コンパイルと検証を試み、スキーマをコンパイルできなければ検証をスキップする。
+    // これは AJV が対応しない JSON Schema のバージョン（例: draft-2019-09 や将来のバージョン）を使う
+    // スキーマへの対処である。mcp-client.ts の LenientJsonSchemaValidator の挙動と一致させている。
     let validate;
     try {
       validate = compileOnce(validator, anySchema);
     } catch (error) {
       // Schema compilation failed (unsupported version, invalid $ref, etc.)
       // Skip validation rather than blocking tool usage.
+      // スキーマのコンパイルに失敗した（未対応のバージョン、不正な $ref など）。
+      // ツールの利用を妨げるより、検証をスキップする。
       debugLogger.warn(
         `Failed to compile schema (${
           (schema as Record<string, unknown>)?.['$schema'] ?? '<no $schema>'
@@ -351,6 +481,18 @@ export class SchemaValidator {
    *
    * The returned function may coerce the `data` it is given, like
    * {@link validate}. `schema` must not be changed after this call.
+   *
+   * 日本語
+   * `schema` を、それ専用のパラメーターバリデーターにコンパイルする: {@link validate} と同じ実行時オプションを
+   * 持つ新しい Ajv インスタンスを使うので、同じ 4 段階の矯正と format 規則が適用される。
+   * {@link validate} と異なり、コンパイルできないスキーマはスキップせず報告する。また Ajv のレジストリを
+   * 他のスキーマと共有しないので、別のスキーマがすでに使った `$id` を持つスキーマでも最初の呼び出しから
+   * 検証が効く。非同期スキーマ（`$async`）は拒否する: 呼び出し元は結果を同期的に読むため。
+   *
+   * 返される関数は、{@link validate} と同様に、渡された `data` を矯正（変更）することがある。
+   * この呼び出し以降、`schema` を変更してはならない。
+   * 【補足】戻り値は判別可能ユニオン: 成功なら { validate }、失敗なら { error }。
+   * 呼び出し元: packages/core/src/agents/runtime/workflow-schema.ts。
    */
   static compileIsolated(
     schema: unknown,
@@ -395,6 +537,10 @@ export class SchemaValidator {
 /**
  * Validates `data`, and when it fails, applies the four coercion passes to it
  * in place and validates again. Returns the remaining error text, or null.
+ *
+ * 日本語
+ * `data` を検証し、失敗した場合は 4 段階の矯正をその場で（in place）適用して再検証する。
+ * 残ったエラーのテキスト、または null を返す。
  */
 function validateWithCoercion(
   validator: Ajv,
@@ -443,6 +589,45 @@ function validateWithCoercion(
     // round-trip bug caused by violating this invariant.
     //
     // Coerce string boolean values ("true"/"false") to actual booleans
+    //
+    // 日本語
+    // --- 4 段階の矯正（coercion） ---
+    //
+    // 4 つのパスは固定の順序で実行する。各パスはモデル出力の特定の種類の誤りを対象とし、
+    // スキーマを考慮したスキップ判定で守られているので、現在の型がすでに受け入れられる値は決して矯正しない。
+    //
+    // 1. fixBooleanValues  — "true"/"false" → true/false
+    //    最初に実行する。文字列 → 真偽値は LLM の最も多い誤りで、かつ曖昧さが無いため:
+    //    スキーマが boolean を受け入れる場合にのみ発動する。
+    //
+    // 2. fixStringValues   — 数値/真偽値 → 文字列
+    //    2 番目に実行する。パス 1 の後の値を見る必要があるため。パス 1 が "true" → true に矯正し、
+    //    スキーマが boolean と string の両方を受け入れるなら、パス 2 はスキップする（boolean はすでに
+    //    受け入れられている）。これにより boolean → string の往復（Finding #5）を防ぐ。
+    //
+    // 3. fixStringifiedJsonValues — '["a"]' → ["a"]、'{"k":"v"}' → {k:"v"}
+    //    3 番目に実行する。JSON に見える文字列値だけを扱う。この時点で普通の文字列は文字列のまま
+    //    （パス 2 は文字列以外しか矯正しない）なので、パス 3 は再文字列化を気にせず安全にパースできる。
+    //
+    // 4. fixNumericValues  — "3"/"5.0" → 3/5.0
+    //    最後に実行する。スキーマが integer/number を受け入れ、かつ string を受け入れない場合にのみ発動する。
+    //    これはパス 2（string の受け入れが必要）と互いに排他的になる。したがってパス 2 の出力を往復させる
+    //    ことはなく、パス 3 の出力（すでに配列/オブジェクトで、文字列ではない）を見ることもない。
+    //
+    // 不変条件: パス 2〜4 は、現在の型がまだ受け入れられていない場合にのみ矯正する。パス 1（boolean）は、
+    // boolean が受け入れられるなら無条件に矯正する。boolean が有効な型であるとき、"true"/"false" という
+    // 文字列が意図的であることは無いため。往復はパス 2 が矯正前に typeIsAccepted を確認することで防がれる。
+    //
+    // 5 つ目のパスを追加したり順序を変えたりする場合は、新しいパスが先行パスの成果を打ち消さないことを
+    // 検証する必要がある。この不変条件に違反したことで起きた過去の往復バグについては Finding #5 を参照。
+    //
+    // 文字列の真偽値（"true"/"false"）を実際の真偽値に矯正する
+    // 【注意: 実装との差異】上の「パス 1 は boolean が受け入れられるなら無条件に矯正する」という説明に対し、
+    // 現在の fixBooleanValues は「boolean を受け入れ、かつ string を受け入れない」場合にのみ矯正する
+    // （文字列の "true" が正当な値であり得るため。fixBooleanValues 内のコメント参照）。
+    // 【補足】各 fix* 関数は data を直接書き換える（戻り値なし）。矯正後に再検証し、それでも失敗すれば
+    // Ajv のエラーテキスト（＋壊れた JSON 文字列の説明）を返す。このテキストはツール呼び出しエラーとして
+    // モデルに返され、モデルが引数を直して再試行する手がかりになる。
     fixBooleanValues(
       data,
       anySchema as Record<string, unknown>,
@@ -451,6 +636,9 @@ function validateWithCoercion(
     // Coerce non-string values to strings where the schema expects strings.
     // Some self-hosted LLMs return numbers or booleans for tool parameters
     // that expect strings (e.g., `old_string`, `content`).
+    // スキーマが文字列を期待する箇所で、文字列以外の値を文字列に矯正する。
+    // 一部のセルフホスト LLM は、文字列を期待するツール引数（例: `old_string`、`content`）に
+    // 数値や真偽値を返す。
     fixStringValues(
       data,
       anySchema as Record<string, unknown>,
@@ -459,6 +647,9 @@ function validateWithCoercion(
     // Coerce stringified JSON values (arrays/objects) back to their proper types.
     // Some LLMs serialize complex values as strings when the schema uses
     // anyOf/oneOf (e.g., '["url"]' instead of ["url"] for anyOf: [array, null]).
+    // 文字列化された JSON 値（配列/オブジェクト）を本来の型に戻す。
+    // 一部の LLM は、スキーマが anyOf/oneOf を使うと複合値を文字列としてシリアライズする
+    // （例: anyOf: [array, null] に対して ["url"] ではなく '["url"]'）。
     fixStringifiedJsonValues(
       data,
       anySchema as Record<string, unknown>,
@@ -467,6 +658,8 @@ function validateWithCoercion(
     // Coerce numeric strings ("3", "5.0") to actual numbers when the schema
     // expects integer/number. LLMs frequently emit numeric parameters as
     // strings which strict MCP servers (e.g. Playwright) reject.
+    // スキーマが integer/number を期待するとき、数値の文字列（"3"、"5.0"）を実際の数値に矯正する。
+    // LLM は数値の引数をよく文字列で出力し、厳格な MCP サーバー（例: Playwright）はそれを拒否する。
     fixNumericValues(data, anySchema as Record<string, unknown>);
 
     valid = validate(data);
@@ -480,8 +673,12 @@ function validateWithCoercion(
   return null;
 }
 
+// 【補足】describeBrokenJsonStrings() が付け足す説明の区切り（見出し）。
 const BROKEN_JSON_HINT_PREFIX = '\nMalformed JSON argument guidance:\n';
 
+// 【補足】検証エラーメッセージから「壊れた JSON の説明」部分を取り除いた本体だけを返す。
+// 呼び出し元: packages/core/src/core/coreToolScheduler.ts（検証エラーの再試行ループ検出）。
+// 説明部分には位置情報など毎回変わり得る内容が含まれるため、本体だけを「同じ誤りか」の判定キーにする。
 export function getSchemaValidationRetryMessage(message: string): string {
   const hintStart = message.indexOf(BROKEN_JSON_HINT_PREFIX);
   return hintStart === -1 ? message : message.slice(0, hintStart);
@@ -493,6 +690,14 @@ export function getSchemaValidationRetryMessage(message: string): string {
  * provider passed on as text (DashScope does so for buffered tool
  * arguments). "must be array" alone does not show that the text is the
  * problem, and the model resends the same text.
+ *
+ * 日本語
+ * 壊れた JSON を保持する文字列に対する `type` エラーを説明する。そのような文字列は通常、モデルが
+ * 構文エラー付きで書いた配列やオブジェクトであり、プロバイダーがそれをテキストのまま渡したものである
+ * （DashScope はバッファリングしたツール引数でそうする）。"must be array" だけではテキスト自体が問題だと
+ * 分からず、モデルは同じテキストを再送してしまう。
+ * 【補足】手順: Ajv のエラーから「array/object を期待したのに型が違った」パスを集め、そこにある値が
+ * `[` / `{` で始まる文字列で JSON.parse に失敗するなら、失敗位置付きの修正指示を英語で組み立てる。
  */
 function describeBrokenJsonStrings(
   errors: ErrorObject[],
@@ -511,6 +716,8 @@ function describeBrokenJsonStrings(
   }
 
   const notes: string[] = [];
+  // 【補足】instancePath は JSON Pointer（例: "/items/0/name"）。`~1` は `/`、`~0` は `~` のエスケープなので
+  // 戻しながら data をたどり、問題の値を取り出す。
   for (const [instancePath, types] of expectedByPath) {
     let value: unknown = data;
     for (const part of instancePath.split('/').slice(1)) {
@@ -528,10 +735,13 @@ function describeBrokenJsonStrings(
       const reason =
         parseError instanceof Error ? parseError.message : String(parseError);
       // V8 can quote input containing "position N" in errors with no offset.
+      // V8 は、オフセットの無いエラーでも "position N" を含む入力をそのまま引用することがある。
+      // （そのため末尾の厳密な形式 " at position N (line L column C)" にだけ一致させる。）
       const position = Number(
         / at position (\d+) \(line \d+ column \d+\)$/.exec(reason)?.[1],
       );
       // Parser messages may contain the argument itself. Keep only the offset.
+      // パーサーのメッセージには引数そのものが含まれ得る。オフセットだけを残す。
       const location =
         Number.isInteger(position) && position <= text.length
           ? ` at position ${position} in the trimmed text (zero-based UTF-16 offset)`
@@ -562,6 +772,15 @@ function describeBrokenJsonStrings(
  *
  * Guards against prototype pollution: only traverses own properties,
  * rejecting `__proto__`, `constructor`, `prototype`, and any non-own key.
+ *
+ * 日本語
+ * JSON Schema の `$ref` ポインターをルートスキーマに対して解決する。
+ * `#/definitions/X` と `#/$defs/X` 形式のフラグメントに対応する。
+ * 解決できなければ null を返す。
+ *
+ * プロトタイプ汚染（prototype pollution）を防ぐ: 自身のプロパティ（own property）だけをたどり、
+ * `__proto__`、`constructor`、`prototype` および自身のものでないキーをすべて拒否する。
+ * 【補足】外部 URL や別ファイルへの $ref（`#/` で始まらないもの）は扱わない。
  */
 function resolveRef(
   ref: string,
@@ -574,9 +793,12 @@ function resolveRef(
   for (const rawPart of parts) {
     if (current == null || typeof current !== 'object') return null;
     // Decode RFC 6901 JSON Pointer escape sequences: ~1 → /, ~0 → ~
+    // RFC 6901 の JSON Pointer のエスケープを復号する: ~1 → /、~0 → ~
     const part = rawPart.replace(/~1/g, '/').replace(/~0/g, '~');
     // Only traverse own properties — prevents __proto__/constructor/prototype
     // traversal that could resolve to Object.prototype or Function.prototype.
+    // 自身のプロパティだけをたどる —— Object.prototype や Function.prototype に解決されかねない
+    // __proto__/constructor/prototype のたどりを防ぐ。
     if (!Object.hasOwn(current, part)) return null;
     current = current[part];
   }
@@ -596,6 +818,12 @@ function resolveRef(
  * `$defs/A → $defs/B → $defs/C`). Returns the original schema if
  * no `$ref` or if resolution fails. Depth limit prevents infinite
  * loops from circular `$ref`.
+ *
+ * 日本語
+ * プロパティのスキーマに `$ref` があればたどって解決する。
+ * 多段の連鎖（例: `$defs/A → $defs/B → $defs/C`）に対応するため `$ref` の解決をループする。
+ * `$ref` が無い、または解決に失敗した場合は元のスキーマを返す。深さ制限（64）により、
+ * 循環する `$ref` による無限ループを防ぐ。
  */
 function resolvePropSchema(
   propSchema: Record<string, unknown> | undefined,
@@ -623,6 +851,15 @@ function resolvePropSchema(
  * - Otherwise, if `items` is present, returns the resolved `items` schema.
  * - If neither applies, returns `undefined` (no schema constraint for this
  *   position — coercion should skip this element).
+ *
+ * 日本語
+ * 配列内の指定インデックスの要素に対する実効スキーマを、`prefixItems`（draft-2020-12 のタプル検証）と
+ * `items`（全要素共通のスキーマ）の両方を考慮して求める。
+ *
+ * - `prefixItems` があり `index < prefixItems.length` なら、`prefixItems[index]` を解決したスキーマを返す。
+ * - そうでなく `items` があれば、解決した `items` スキーマを返す。
+ * - どちらも当てはまらなければ `undefined` を返す（この位置にはスキーマ制約が無い —— 矯正はこの要素を
+ *   スキップすべき）。
  */
 function resolveArrayElementSchema(
   parentSchema: Record<string, unknown>,
@@ -652,6 +889,11 @@ function resolveArrayElementSchema(
  * Collects subschemas from composition keywords (allOf, anyOf, oneOf).
  * Used to find properties/additionalProperties/items buried inside
  * composition wrappers so coercion can recurse into nested objects.
+ *
+ * 日本語
+ * 合成キーワード（allOf、anyOf、oneOf）からサブスキーマを集める。
+ * 合成のラッパーの中に埋もれた properties/additionalProperties/items を見つけ、矯正が入れ子の
+ * オブジェクトへ再帰できるようにするために使う。
  */
 function getCompositionVariants(
   schema: Record<string, unknown>,
@@ -664,6 +906,7 @@ function getCompositionVariants(
       for (const item of val) {
         if (typeof item === 'object' && item != null && !Array.isArray(item)) {
           // Resolve $ref on each variant so callers see the effective schema
+          // 呼び出し元が実効スキーマを見られるよう、各バリアントの $ref を解決する
           const resolved = rootSchema
             ? resolvePropSchema(item as Record<string, unknown>, rootSchema)
             : (item as Record<string, unknown>);
@@ -679,6 +922,10 @@ function getCompositionVariants(
  * Checks if a schema (or any of its composition keyword variants) has
  * `properties` or `additionalProperties`, indicating it defines an
  * object type that coercion should recurse into.
+ *
+ * 日本語
+ * スキーマ（またはその合成キーワードのバリアントのいずれか）が `properties` か `additionalProperties` を
+ * 持つかを確認する。持つなら、矯正が再帰すべきオブジェクト型を定義していることを示す。
  */
 function schemaHasObjectShape(
   schema: Record<string, unknown>,
@@ -695,11 +942,22 @@ function schemaHasObjectShape(
  * Collects property schemas from both top-level `properties` and from
  * composition keyword variants (allOf/anyOf/oneOf). Returns a merged
  * map so coercion can look up schemas for keys defined at any level.
+ *
+ * 日本語
+ * トップレベルの `properties` と、合成キーワードのバリアント（allOf/anyOf/oneOf）の両方から
+ * プロパティのスキーマを集める。マージしたマップを返すので、矯正はどの階層で定義されたキーの
+ * スキーマでも引ける。
+ * 【補足】この JSDoc は下の getEffectiveProperties() の説明（間に DANGEROUS_PROP_KEYS 定数が挟まっている）。
  */
 // Keys that, if assigned via bracket notation, would pollute the prototype
 // chain of a plain object. A malicious MCP schema may include any of these
 // as own keys in `properties` (e.g., via JSON.parse), and `merged[k] = v`
 // would trigger the inherited setter, replacing the prototype.
+//
+// 日本語
+// ブラケット記法で代入すると、普通のオブジェクトのプロトタイプチェーンを汚染してしまうキー。
+// 悪意ある MCP スキーマは `properties` の自身のキーとしてこれらを含み得る（例: JSON.parse 経由）。
+// その場合 `merged[k] = v` は継承されたセッターを起動し、プロトタイプを置き換えてしまう。
 const DANGEROUS_PROP_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 
 function getEffectiveProperties(
@@ -709,9 +967,14 @@ function getEffectiveProperties(
   // Use a null-prototype object so even a successful `__proto__` assignment
   // cannot mutate the prototype chain. `Object.create(null)` returns a plain
   // object with no inherited members, eliminating the attack surface.
+  // プロトタイプが null のオブジェクトを使い、`__proto__` への代入が成功してもプロトタイプチェーンを
+  // 変えられないようにする。`Object.create(null)` は継承メンバーを持たない素のオブジェクトを返すので、
+  // 攻撃面を無くせる。
   const merged: Record<string, Record<string, unknown>> = Object.create(null);
   // Properties from composition variants (resolved $ref); filled first
   // so top-level properties can override on collision.
+  // 合成バリアント（$ref 解決済み）のプロパティを先に埋め、衝突時はトップレベルのプロパティで
+  // 上書きできるようにする。
   for (const variant of getCompositionVariants(schema, rootSchema)) {
     const variantProps = variant['properties'] as
       | Record<string, Record<string, unknown>>
@@ -724,6 +987,7 @@ function getEffectiveProperties(
     }
   }
   // Top-level properties overwrite on collision (more specific)
+  // 衝突時はトップレベルのプロパティで上書きする（より具体的なため）
   const topProps = schema['properties'] as
     | Record<string, Record<string, unknown>>
     | undefined;
@@ -759,6 +1023,28 @@ function getEffectiveProperties(
  * those paths share one computation, collapsing the descent to O(depth). The
  * cache is created fresh per top-level entry (default param), so it never grows
  * unbounded or leaks across `validate()` calls.
+ *
+ * 日本語
+ * プロパティが受け入れる JSON Schema の型の集合を、`type`、`anyOf`、`oneOf`、`allOf`、`$ref` を考慮して返す。
+ * 型を解決するため、入れ子の合成キーワードにも再帰する。
+ *
+ * 注意: `allOf` は共通部分（intersection）ではなく型の和（`anyOf`/`oneOf` と同じ）として扱う。
+ * 意味的には不正確だが安全である —— 矯正を控えめにする（値を変えずに残す）方向に偏り、
+ * 誤った結果は Ajv による再検証で捕まるため。
+ *
+ * 深さ制限により、循環する `$ref` や深く入れ子になった合成キーワード（例: 10,000 段の `anyOf`）による
+ * スタックオーバーフローを防ぐ。
+ *
+ * メモ化: 結果は、1 回の再帰下降の中で、解決後のスキーマオブジェクトの同一性をキーにキャッシュされる。
+ * コンパクトなスキーマでも `$ref` を通じて指数的に分岐する型ツリーを記述できる —— 例:
+ * `$defs/Dn → anyOf: [{$ref:Dn-1}, {$ref:Dn-1}]`。メモ化が無いと、共有される各 `$defs/Dk` は
+ * そこへ到達する経路ごとに走査し直され、O(2^depth) 回の呼び出しになる（深さ 24 で約 9 秒を計測）。
+ * すべての `{$ref:Dk}` リテラルは「同じ」`Dk` オブジェクトに解決されるので、入力ではなく解決後の
+ * オブジェクトをキャッシュのキーにすれば、それらの経路が 1 回の計算を共有でき、下降は O(depth) に縮む。
+ * キャッシュはトップレベルの呼び出しごとに新規作成される（既定引数）ので、際限なく増えたり
+ * `validate()` 呼び出し間で漏れたりすることはない。
+ * 【補足】戻り値 null は「型情報が無い（enum のみ・const のみ・空スキーマ・解決不能）」を意味し、
+ * 各 fix* 関数はその場合矯正しない。
  */
 function getAcceptedTypes(
   propSchema: Record<string, unknown>,
@@ -766,20 +1052,28 @@ function getAcceptedTypes(
   depth = 0,
   // Keyed by the *resolved* schema object. Default-evaluated per top-level call
   // (callers omit it), so memoization is scoped to a single recursive descent.
+  // 「解決後の」スキーマオブジェクトをキーにする。トップレベルの呼び出しごとに既定値が評価される
+  // （呼び出し元は省略する）ので、メモ化の範囲は 1 回の再帰下降に限られる。
+  // 【補足】JS の既定引数は Java と違い「呼び出しのたびに」評価されるため、毎回新しい WeakMap になる。
   cache: WeakMap<Record<string, unknown>, Set<string> | null> = new WeakMap(),
 ): Set<string> | null {
   // Guard against stack overflow from circular $ref or deeply nested
   // composition keywords. 64 levels is far more than any real schema needs.
+  // 循環する $ref や深く入れ子の合成キーワードによるスタックオーバーフローを防ぐ。
+  // 64 段は実際のスキーマが必要とするよりはるかに多い。
   if (depth > 64) return null;
 
   let schema = propSchema;
 
   // Resolve $ref chain using resolvePropSchema (handles multi-hop chains
   // like $defs/A → $defs/B → $defs/C → {type: 'string'}).
+  // resolvePropSchema で $ref の連鎖を解決する（$defs/A → $defs/B → $defs/C → {type: 'string'} の
+  // ような多段の連鎖に対応）。
   if (typeof schema['$ref'] === 'string' && rootSchema) {
     const resolved = resolvePropSchema(propSchema, rootSchema);
     if (!resolved || typeof resolved['$ref'] === 'string') {
       // Unresolvable or partially-resolved $ref chain — skip coercion
+      // 解決できない、または途中までしか解決できない $ref の連鎖 —— 矯正をスキップする
       return null;
     }
     schema = resolved;
@@ -790,6 +1084,13 @@ function getAcceptedTypes(
   // cache — they are leaf schemas with no composition recursion to memoize.
   // A cache miss returns `undefined`; a cached `null` (schema accepts no typed
   // value) returns `null`, so the `!== undefined` check keeps both distinct.
+  //
+  // 日本語
+  // 解決後のオブジェクトでメモ化する。WeakMap のキーにできるのはオブジェクトだけなので、真偽値や
+  // プリミティブのスキーマ（例: JSON Schema の `items: true`）はキャッシュを通らない —— これらは
+  // 合成の再帰を持たない葉のスキーマで、メモ化するものが無い。
+  // キャッシュミスは `undefined` を返し、キャッシュ済みの `null`（型付きの値を受け入れないスキーマ）は
+  // `null` を返すので、`!== undefined` のチェックで両者を区別できる。
   const cacheable = typeof schema === 'object' && schema !== null;
   if (cacheable) {
     const cached = cache.get(schema);
@@ -835,13 +1136,17 @@ function getAcceptedTypes(
 /**
  * Maps a JavaScript value to its closest JSON Schema type name.
  * Used to check whether a value already satisfies the schema before coercing.
+ *
+ * 日本語
+ * JavaScript の値を、最も近い JSON Schema の型名に対応付ける。
+ * 矯正する前に、値がすでにスキーマを満たしているかを確認するために使う。
  */
 function valueToSchemaType(value: unknown): string | null {
   if (value === null) return 'null';
   if (typeof value === 'boolean') return 'boolean';
   if (typeof value === 'bigint') return 'integer';
   if (typeof value === 'number') {
-    if (!Number.isFinite(value)) return null; // NaN/Infinity — don't coerce
+    if (!Number.isFinite(value)) return null; // NaN/Infinity — don't coerce （NaN/Infinity は矯正しない）
     return Number.isInteger(value) ? 'integer' : 'number';
   }
   if (typeof value === 'string') return 'string';
@@ -855,10 +1160,16 @@ function valueToSchemaType(value: unknown): string | null {
  * Handles the integer/number subtype relationship: in JSON Schema,
  * `integer` is a subtype of `number`, so a value of type `integer`
  * is valid when the schema accepts `number`.
+ *
+ * 日本語
+ * JSON Schema の型が、与えられた集合で受け入れられるかを確認する。
+ * integer/number の部分型関係を扱う: JSON Schema では `integer` は `number` の部分型なので、
+ * スキーマが `number` を受け入れるなら `integer` 型の値も有効である。
  */
 function typeIsAccepted(valueType: string, accepted: Set<string>): boolean {
   if (accepted.has(valueType)) return true;
   // integer is a subtype of number
+  // integer は number の部分型
   if (valueType === 'integer' && accepted.has('number')) return true;
   return false;
 }
@@ -869,6 +1180,13 @@ function typeIsAccepted(valueType: string, accepted: Set<string>): boolean {
  *
  * `key` is the owning object property name, used only for debug-log context so
  * coercions inside nested arrays are visible alongside the sibling functions.
+ *
+ * 日本語
+ * プリミティブ配列中の、文字列化された JSON 要素を矯正する。
+ * 配列の配列（例: `[[1], ["[2]"]]`）向けのヘルパーとして使う。
+ *
+ * `key` は所有するオブジェクトのプロパティ名で、デバッグログの文脈にのみ使う。入れ子の配列内での
+ * 矯正も、兄弟関数のログと並べて見えるようにするため。
  */
 function fixStringifiedJsonValuesInArray(
   array: unknown[],
@@ -877,6 +1195,7 @@ function fixStringifiedJsonValuesInArray(
   key: string,
 ) {
   // Tuple validation: per-element schema resolution
+  // タプル検証: 要素ごとにスキーマを解決する
   if (Array.isArray(itemsSchema['prefixItems'])) {
     for (let i = 0; i < array.length; i++) {
       const elSchema = resolveArrayElementSchema(itemsSchema, root, i);
@@ -901,6 +1220,7 @@ function fixStringifiedJsonValuesInArray(
             }
           } catch {
             // Not valid JSON — leave unchanged
+            // 有効な JSON ではない —— 変更せずに残す
           }
         }
       }
@@ -913,6 +1233,12 @@ function fixStringifiedJsonValuesInArray(
   // getAcceptedTypes on that outer schema would return {array} and never
   // match parsed objects/primitives. Drill into .items to reach the
   // element-level schema first.
+  //
+  // 日本語
+  // 全要素共通の items スキーマ —— 呼び出し元は各サブ配列要素に対して配列レベルのスキーマを渡す
+  // （例: {type: "array", items: {type: "object"}}）。その外側のスキーマに getAcceptedTypes を使うと
+  // {array} が返り、パースしたオブジェクトやプリミティブに決して一致しない。まず .items に潜って
+  // 要素レベルのスキーマに到達する。
   const resolvedItems = resolvePropSchema(itemsSchema, root);
   if (!resolvedItems) return;
   const innerItems = resolvedItems['items'] as
@@ -945,6 +1271,7 @@ function fixStringifiedJsonValuesInArray(
         }
       } catch {
         // Not valid JSON — leave unchanged
+        // 有効な JSON ではない —— 変更せずに残す
       }
     }
   }
@@ -989,6 +1316,7 @@ function fixStringifiedJsonValues(
     if (!propSchema) continue;
 
     // Resolve $ref so we get the effective schema for recursion decisions.
+    // 再帰するかどうかの判断に実効スキーマを使えるよう、$ref を解決する。
     const resolved = resolvePropSchema(
       propSchema as Record<string, unknown>,
       root,
@@ -1012,6 +1340,7 @@ function fixStringifiedJsonValues(
     if (Array.isArray(value)) {
       if (Array.isArray(resolved['prefixItems'])) {
         // Tuple validation (prefixItems): per-element schema resolution
+        // タプル検証（prefixItems）: 要素ごとにスキーマを解決する
         for (let i = 0; i < value.length; i++) {
           const elSchema = resolveArrayElementSchema(resolved, root, i);
           if (!elSchema) continue;
@@ -1066,11 +1395,13 @@ function fixStringifiedJsonValues(
         }
       } else {
         // Uniform items schema
+        // 全要素共通の items スキーマ
         const itemsSchema = resolved['items'] as
           | Record<string, unknown>
           | undefined;
         if (itemsSchema) {
           // Resolve $ref on items schema too
+          // items スキーマの $ref も解決する
           const resolvedItems = resolvePropSchema(itemsSchema, root);
           if (!resolvedItems) continue;
           if (schemaHasObjectShape(resolvedItems, root)) {
@@ -1274,6 +1605,7 @@ function fixBooleanValues(
   depth = 0,
 ) {
   // Guard against stack overflow from deeply nested data.
+  // 深く入れ子になったデータによるスタックオーバーフローを防ぐ。
   if (depth > 64) return;
   const root = rootSchema ?? schema;
   const properties = getEffectiveProperties(schema, root);
@@ -1289,6 +1621,7 @@ function fixBooleanValues(
         : undefined);
 
     // Resolve $ref so we get the effective schema for recursion decisions.
+    // 再帰するかどうかの判断に実効スキーマを使えるよう、$ref を解決する。
     const resolved = propSchema
       ? resolvePropSchema(propSchema as Record<string, unknown>, root)
       : undefined;
@@ -1297,6 +1630,8 @@ function fixBooleanValues(
       if (Array.isArray(value)) {
         if (Array.isArray(resolved?.['prefixItems'])) {
           // Tuple validation (prefixItems): per-element schema resolution
+          // タプル検証（prefixItems）: 要素ごとにスキーマを解決する
+          // タプル検証（prefixItems）: 要素ごとにスキーマを解決する
           for (let i = 0; i < value.length; i++) {
             const elSchema = resolveArrayElementSchema(resolved!, root, i);
             if (!elSchema) continue;
@@ -1332,11 +1667,15 @@ function fixBooleanValues(
           }
         } else {
           // Uniform items schema
+          // 全要素共通の items スキーマ
+        // 全要素共通の items スキーマ
           const itemsSchema = resolved?.['items'] as
             | Record<string, unknown>
             | undefined;
           if (itemsSchema) {
             // Resolve $ref on items schema too
+            // items スキーマの $ref も解決する
+          // items スキーマの $ref も解決する
             const resolvedItems = resolvePropSchema(itemsSchema, root);
             if (!resolvedItems) continue;
             if (schemaHasObjectShape(resolvedItems, root)) {
@@ -1441,6 +1780,7 @@ function fixStringValues(
   depth = 0,
 ) {
   // Guard against stack overflow from deeply nested data.
+  // 深く入れ子になったデータによるスタックオーバーフローを防ぐ。
   if (depth > 64) return;
   const root = rootSchema ?? schema;
   const properties = getEffectiveProperties(schema, root);
@@ -1457,6 +1797,7 @@ function fixStringValues(
     if (!propSchema) continue;
 
     // Resolve $ref so we get the effective schema for recursion decisions.
+    // 再帰するかどうかの判断に実効スキーマを使えるよう、$ref を解決する。
     const resolved = resolvePropSchema(
       propSchema as Record<string, unknown>,
       root,
@@ -1468,6 +1809,8 @@ function fixStringValues(
       if (Array.isArray(value)) {
         if (Array.isArray(resolved['prefixItems'])) {
           // Tuple validation (prefixItems): per-element schema resolution
+          // タプル検証（prefixItems）: 要素ごとにスキーマを解決する
+          // タプル検証（prefixItems）: 要素ごとにスキーマを解決する
           let coerced: unknown[] | undefined;
           for (let i = 0; i < value.length; i++) {
             const elSchema = resolveArrayElementSchema(resolved, root, i);
@@ -1510,11 +1853,15 @@ function fixStringValues(
           if (coerced) data[key] = coerced;
         } else {
           // Uniform items schema
+          // 全要素共通の items スキーマ
+        // 全要素共通の items スキーマ
           const itemsSchema = resolved['items'] as
             | Record<string, unknown>
             | undefined;
           if (itemsSchema) {
             // Resolve $ref on items schema too
+            // items スキーマの $ref も解決する
+          // items スキーマの $ref も解決する
             const resolvedItems = resolvePropSchema(itemsSchema, root);
             if (resolvedItems) {
               if (schemaHasObjectShape(resolvedItems, root)) {

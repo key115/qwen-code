@@ -156,6 +156,7 @@ export function estimateContentTokens(
  * （想定幅を超えていた）。1.5 倍なら両ケースを余裕をもってカバーでき、しかも掛かるのは差分の
  * 新規コンテンツ分だけで API が報告した累計には掛からないため、通常の（CJK が多くない）
  * コンテンツで出力トークン予算を大きく削ることもない。
+ * 【補足】「ファイル冒頭」とあるが、実際に ±30% を記載しているのは上の estimateContentTokens の JSDoc。
  */
 export const CONSERVATIVE_NEW_CONTENT_SAFETY_FACTOR = 1.5;
 

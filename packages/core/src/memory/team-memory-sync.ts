@@ -17,7 +17,8 @@ import { getTeamAutoMemoryRoot } from './paths.js';
 
 // 【補足】このファイルの役割: チームメモリディレクトリ（リポジトリ内 .qwen/team-memory/）を
 // git で自動同期する（pull --ff-only → team パスのみ commit → 単一ブランチ push）。
-// 呼び出し元: packages/core/src/config/config.ts（セッション開始時、チームメモリ同期が有効な場合）。
+// 呼び出し元: packages/core/src/config/config.ts の Config.refreshHierarchicalMemory()
+// （セッション開始時などのメモリ再読込で、チームメモリ同期が有効かつ索引の安全検査を通った場合）。
 // 設計方針: ベストエフォートで例外を投げない／ユーザーの無関係な変更やコミットを決して巻き込まない／
 // ネットワーク待ちでセッション開始をハングさせない（タイムアウト・非対話化）。
 

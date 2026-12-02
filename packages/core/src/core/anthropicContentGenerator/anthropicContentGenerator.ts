@@ -13,7 +13,8 @@
 // という流れでプロバイダー差異を吸収する。
 // 生成元: packages/core/src/core/contentGenerator.ts が authType に応じて ./index.ts の
 // createAnthropicContentGenerator() を動的 import で呼び、このクラスを生成する。
-// 利用側: packages/core/src/core/geminiChat.ts / client.ts が ContentGenerator インターフェース越しに呼ぶ。
+// 利用側: packages/core/src/core/llm-chat.ts（旧 geminiChat.ts）/ client.ts / baseLlmClient.ts が
+// ContentGenerator インターフェース越しに呼ぶ。
 // 主な関心事: 認証ヘッダーの切り替え（x-api-key / Bearer）、モデル別の thinking・effort 対応、
 // ストリームの無通信監視（watchdog）、リトライ可能エラーの判定、テレメトリ報告。
 
@@ -436,7 +437,7 @@ export class AnthropicContentGenerator implements ContentGenerator {
   // 【補足】非ストリーミングで 1 回分の応答を生成する。
   // singleAttempt（retryContext: AsyncLocalStorage で上位のリトライ層から渡される）が true なら、
   // SDK 内部のリトライを無効化（maxRetries: 0）して上位層にリトライ制御を任せる。
-  // block_binding 未対応エラーなら、その機能を無効化して自分自身を再帰呼び出しで 1 回やり直す。
+  // singleAttempt でなく block_binding 未対応エラーなら、その機能を無効化して自分自身を再帰呼び出しでやり直す。
   async generateContent(
     request: GenerateContentParameters,
   ): Promise<GenerateContentResponse> {
@@ -590,7 +591,7 @@ export class AnthropicContentGenerator implements ContentGenerator {
     // ストリームを読み切るか放棄された時点で子コントローラーを中断する。これにより SDK のリクエストが
     // 解放され、子が呼び出し元のシグナルに付けたリスナーも外れる。
     // 【補足】`async function*` は非同期ジェネレーター関数。`yield*` は別のジェネレーターの出力を
-    // そのまま委譲する。まだ 1 チャンクも返していない段階で block_binding 未対応エラーになった場合のみ、
+    // そのまま委譲する。singleAttempt でなく、まだ 1 チャンクも返していない段階で block_binding 未対応エラーになった場合のみ、
     // 機能を外して最初からやり直す（途中まで返した後の再試行は出力が重複するため行わない）。
     const disableUnsupportedBlockBinding = (error: unknown) =>
       this.disableUnsupportedBlockBinding(error, anthropicRequest);
@@ -1022,8 +1023,8 @@ export class AnthropicContentGenerator implements ContentGenerator {
     // リクエストごとに計算する。`Config.setModel()` は contentGeneratorConfig をその場で書き換えるため、
     // 構築時にキャッシュすると実行中のモデル切り替えで古くなりうる。判定は軽い（URL 解析と文字列比較）。
     // 【補足】'anthropic-manual' プロファイルでは budget_tokens を max_tokens - 1 以下に抑え、
-    // 1024 未満になるなら thinking 自体を外す。thinking 有効時は temperature を 1 に固定する
-    // （Anthropic は extended thinking 時に temperature 1 以外を受け付けないため）。
+    // 1024 未満になるなら thinking 自体を外す。thinking が残り temperature が指定されていれば 1 に固定する
+    // （【推測】Anthropic は extended thinking 時に temperature 1 以外を受け付けないため）。
     const profile = this.getReasoningCapabilities()?.profile;
     if (profile === 'anthropic-manual' && thinking?.type === 'enabled') {
       const budget = Math.min(thinking.budget_tokens, sampling.max_tokens - 1);
@@ -1404,6 +1405,7 @@ export class AnthropicContentGenerator implements ContentGenerator {
    * 【補足】【注意: 実装との差異】上の説明は「'max' を 'high' に丸める」とあるが、現在の実装では
    * 本物の Anthropic に対しては anthropicSupportedEffortTiers によるモデル別の丸め（xhigh/max を
    * 対応モデルでは許可）を行い、DeepSeek ホストでは medium/xhigh を high に寄せる対応付けを行っている。
+   * また推論能力プロファイル（profile）が設定されている場合は丸めずにそのまま返す。
    */
   private resolveEffectiveEffort(
     request: GenerateContentParameters,

@@ -37,13 +37,26 @@ import { toOriginalKey } from './key-map.js';
 import { windowLineAtCaret, useLineEdit } from './line-edit.js';
 import { C } from './theme.js';
 
+// 【補足】このファイルの役割: OpenTUI 版 /extensions ダイアログの「Sources（ソース）」タブ。
+// Claude 形式のプラグインマーケットプレイス（ソース）の追加・一覧・詳細表示・更新・削除と、
+// ソース文字列（GitHub の owner/repo、git URL、npm パッケージ、ローカルパス）を直接入力しての
+// 拡張機能インストールを行う。
+// 呼び出し元: packages/cli/src/ui/opentui/dialogs-extensions.tsx の <OpenTuiExtensionSourcesTab>。
+// 「Browse」を選ぶと onBrowse(name) で Discover タブ（ExtensionDiscoverTab.tsx）へそのマーケットプレイスで
+// 絞り込んで切り替える。インストールは props.install（ExtensionAcquisition.tsx）に委譲する。
+// ビュー: list / add（マーケットプレイス追加）/ install-extension / detail / remove-confirm。
+
 const debugLogger = createDebugLogger('OPENTUI_SOURCES_TAB');
+// 【補足】表示用の文字列整形: URL 認証情報を伏せ、危険な制御文字を除き、改行を空白に置き換えて 1 行にする。
 const clean = (text: string) =>
   stripUnsafeCharacters(redactUrlCredentials(text)).replace(/[\r\n]/g, ' ');
+// 【補足】ReturnType / Awaited / [number] を組み合わせ、ExtensionManager のメソッド戻り値から型を導出している
+// （core 側で型を個別に export していなくても同じ型を使える）。
 type Source = ReturnType<ExtensionManager['getSources']>[number];
 type Marketplace = Awaited<ReturnType<ExtensionManager['loadSource']>>;
 type View = 'list' | 'add' | 'install-extension' | 'detail' | 'remove-confirm';
 type Action = 'browse' | 'update' | 'remove';
+// 【補足】一覧の 1 行。kind が heading の行は見出し（選択不可）、install/add は操作行、source はマーケットプレイス。
 interface Row extends DialogListItem<string> {
   label: string;
   kind: 'heading' | 'install' | 'add' | 'source';
@@ -99,6 +112,9 @@ export function OpenTuiExtensionSourcesTab({
   const loadSeq = useRef(0);
   const detailSeq = useRef(0);
   const mutationSeq = useRef(0);
+  // 【補足】loadSeq / detailSeq / mutationSeq は非同期処理の世代番号。処理開始時に番号を取り、
+  // 完了時に現在の番号と一致しなければ結果を捨てる（古いリクエストの遅延応答による上書きを防ぐ）。
+  // context（manager/cwd/isCurrent）が変わったら全世代を進め、進行中の処理をまとめて無効化する。
   const contextRef = useRef({ manager, cwd, isCurrent });
   if (
     contextRef.current.manager !== manager ||
@@ -120,6 +136,7 @@ export function OpenTuiExtensionSourcesTab({
   const contentWidth = Math.max(1, dialogContentWidth(width));
   const rightWidth = Math.max(0, Math.floor((contentWidth - 3) / 2));
   // Parent frame, tabs, margins, footer and a single bounded status row.
+  // 親の枠・タブ・余白・フッター、および高さ 1 行に制限したステータス行の分（計 8 行）を差し引く。
   const bodyRows = Math.max(
     0,
     (clampDialogHeight(availableTerminalHeight ?? height) ?? height) - 8,
@@ -150,6 +167,8 @@ export function OpenTuiExtensionSourcesTab({
     setInputEpoch((n) => n + 1);
     setView('list');
   }, [setView]);
+  // 【補足】キャッシュを更新してソース一覧とインストール済み拡張機能名を読み直す。
+  // refreshCache の失敗はデバッグログに残すだけで、手元にある情報で一覧を更新する。
   const reload = useCallback(async () => {
     if (!current()) return;
     const seq = ++loadSeq.current;
@@ -173,6 +192,8 @@ export function OpenTuiExtensionSourcesTab({
     return () => {
       mounted.current = false;
       // These counters invalidate pending work across effect remounts; none is a DOM ref.
+      // これらのカウンターは effect の再マウントをまたいで保留中の処理を無効化するためのもので、
+      // DOM の ref ではない（そのため lint の警告を抑止している）。
       // eslint-disable-next-line react-hooks/exhaustive-deps
       loadSeq.current++;
       // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -192,6 +213,9 @@ export function OpenTuiExtensionSourcesTab({
     });
   }, [reload, reloadSignal, current, report]);
 
+  // 【補足】マーケットプレイスの定義を読み込んで詳細表示する。update=true なら「更新」操作として扱い、
+  // 読み込めた場合は更新日時を記録して一覧を再読み込みする。ただし読み込み中にソースが削除・差し替え
+  // られていた（同名だが source が違う）場合は何もしない。
   const readDetail = async (source: Source, update = false) => {
     if (!current()) return;
     const seq = ++detailSeq.current;
@@ -250,6 +274,9 @@ export function OpenTuiExtensionSourcesTab({
     setView('detail');
     void readDetail(source);
   };
+  // 【補足】入力ビューで Enter が押されたときの処理。add ならマーケットプレイスを追加し、
+  // install-extension なら user スコープで拡張機能をインストールする。成功・警告なら一覧を
+  // 再読み込みして list ビューへ戻り、失敗ならステータスを表示して入力ビューに留まる。
   const submitInput = async (
     kind: 'add' | 'install-extension',
     value: string,
@@ -303,6 +330,8 @@ export function OpenTuiExtensionSourcesTab({
       }
     }
   };
+  // 【補足】マーケットプレイスの削除。確認画面を出している間に同名で別のソースへ置き換わっていたら
+  // 誤削除を避けるため何もせず一覧へ戻る。
   const remove = () => {
     if (!current() || busyRef.current || !detailSource) return;
     try {
@@ -332,6 +361,8 @@ export function OpenTuiExtensionSourcesTab({
     }
   };
 
+  // 【補足】一覧の行を組み立てる: 「Add new」見出し → インストール / マーケットプレイス追加 →
+  // 「Marketplaces (n)」見出し → 各ソース（右側にソース文字列と種別）。ソースが無ければ空の旨の見出し。
   const rows = useMemo(() => {
     const row = (
       key: string,
@@ -400,6 +431,7 @@ export function OpenTuiExtensionSourcesTab({
     onSelect: selectEntry,
   });
   const selected = rows[list.activeIndex];
+  // 【補足】詳細ビュー用: マーケットプレイス内のプラグインのうちインストール済みのものを最大 5 件まで表示する。
   const plugins = detailConfig?.plugins ?? [];
   const installed = plugins.filter((plugin) => installedNames.has(plugin.name));
   const preview = installed.slice(0, Math.min(5, Math.max(0, bodyRows - 8)));
@@ -456,6 +488,8 @@ export function OpenTuiExtensionSourcesTab({
     actions.length,
     3,
   );
+  // 【補足】詳細ビューの操作（browse / update / remove）を実行する。状態が不正（読み込み中、
+  // ソース表示行が 0 など画面が小さすぎる）なら無視する。
   const chooseAction = (action: Action) => {
     if (
       !isActive ||
@@ -497,6 +531,11 @@ export function OpenTuiExtensionSourcesTab({
     !busyRef.current &&
     inputVisible &&
     (view === 'add' || view === 'install-extension');
+  // 【補足】ビューごとのキー操作:
+  //   add / install-extension: Enter で送信、Esc で一覧へ、CLEAR_INPUT で入力消去、それ以外は行編集
+  //   detail: PageUp/PageDown でソース文字列をスクロール、R で再読み込み、Esc で一覧へ
+  //   remove-confirm: Y/Enter で削除、N/Esc で取消
+  //   list: d / x で選択中マーケットプレイスの削除確認へ
   useFocusedKeyboard(isActive, (event) => {
     if (!isActive || !current() || event.eventType === 'release') return;
     const key = toOriginalKey(event);
@@ -594,6 +633,8 @@ export function OpenTuiExtensionSourcesTab({
     onFooter,
   ]);
 
+  // 【補足】DialogSelect に渡すマウス操作（ホバー・クリック・ホイール）のハンドラー群を作る。
+  // <T extends ...> は Java の <T extends X> と同じ境界付きジェネリクス。
   const mouseProps = <T extends DialogListItem<unknown>>(
     select: UseDialogSelectResult<T>,
   ) => ({
@@ -615,6 +656,7 @@ export function OpenTuiExtensionSourcesTab({
     },
   });
 
+  // 【補足】以下、ビューごとの描画: 入力ビュー → 削除確認 → 詳細 → 一覧（既定）。
   if (view === 'add' || view === 'install-extension') {
     const examples = [
       ' · owner/repo (GitHub)',

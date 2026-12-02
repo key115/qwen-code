@@ -88,7 +88,7 @@ export function matchesServerPattern(name: string, pattern: string): boolean {
   }
   // 【補足】ni = name 側の位置、pi = pattern 側の位置。starPi / starNi は直近の `*` の位置と、
   // その `*` に照合を始めた name 側の位置。不一致が起きたら直近の `*` に戻り、`*` が 1 文字多く
-  // 吸収したものとして再試行する（貪欲なバックトラックを 1 段だけ保持する方式）。
+  // 吸収したものとして再試行する（戻り先として直近の `*` 1 つだけを保持する方式。`*` は空から始めて 1 文字ずつ広げる）。
   // 例: name='server-a', pattern='ser*a' → 'ser' 一致後、`*` が 'ver-' を吸収し、最後の 'a' が一致。
   let ni = 0;
   let pi = 0;

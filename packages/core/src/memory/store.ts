@@ -47,8 +47,7 @@ import {
 const debugLogger = createDebugLogger('AUTO_MEMORY_STORE');
 
 // 【補足】メタデータ（スキーマバージョン・作成/更新日時）の初期値を作る。
-// 引数 `now = new Date()` はデフォルト引数（テストで時刻を固定できるようにするため）。
-
+// 引数 `now = new Date()` はデフォルト引数（【推測】テストで時刻を固定できるようにするため）。
 export function createDefaultAutoMemoryMetadata(
   now = new Date(),
 ): AutoMemoryMetadata {
@@ -74,7 +73,8 @@ export function createDefaultAutoMemoryIndex(): string {
 }
 
 // 【補足】索引の内容とファイル統計（Stats: mtime・サイズ等）。
-// 【推測】呼び出し側は stats を変更検知やキャッシュ判定に使う。
+// config.ts の Config.recordAutoMemoryIndexRead() が stats をファイル読み取りキャッシュ
+// （getFileReadCache().recordRead）に記録する。
 export interface AutoMemoryIndexRead {
   content: string;
   stats: Stats;

@@ -138,7 +138,8 @@ export class MessageDisplayDispatcher {
    *   配線する必要はない（すべきでない）: ここでの警告は文書化された配送保証が危うい
    *   ことを意味し、デバッグログセッションが無効でも既定で見える必要がある。）
    * 【補足】signal はターンの中断シグナル（AbortSignal）。中断時は is_final を送らない。
-   * owner はフック実行の所有者情報（サブエージェント等の識別用）【推測】。
+   * owner はフック実行の所有者情報（hooks/hook-execution-context.ts の HookExecutionOwner:
+   * runtimeId / sessionId / agentId 等）で、HOOK_EXECUTION_REQUEST にそのまま載せて送る。
    */
   constructor(
     private readonly messageBus: MessageBus,

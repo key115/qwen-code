@@ -196,7 +196,7 @@ async function getMemoryFilePathsInternalForEachDir(
       // （修正: ワークスペースの探索（CWD からプロジェクトルートへの上方向スキャン）は、有効な
       // currentWorkingDirectory が与えられ、かつホームディレクトリでない場合にのみ行う。）
       // 【補足】folderTrust が false（未信頼フォルダ）ならプロジェクト内のファイルは読まない
-      // （悪意あるリポジトリの指示ファイルによるプロンプトインジェクション対策）。
+      // （悪意あるリポジトリの指示ファイルによるプロンプトインジェクション対策【推測】）。
       const resolvedCwd = path.resolve(dir);
       logger.debug(
         `Searching for ${memoryFilename} starting from CWD: ${resolvedCwd}`,

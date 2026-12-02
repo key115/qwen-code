@@ -72,7 +72,7 @@ export interface ManagedRememberResult {
 // options.scope 指定時は保存先ディレクトリを 1 つに限定し、もう一方の読み書きを禁止する文言を付ける。
 // 未指定時はメモリ種別の `<scope>` に従ってユーザー/プロジェクトを選ばせる。
 // wrapUserContent が true なら依頼内容を `<user-content>` タグで囲み、指示とデータを区別させる
-// （プロンプトインジェクション対策）。projectRoot 未指定ならディレクトリのヒントは付けない。
+// （【推測】プロンプトインジェクション対策）。projectRoot 未指定ならディレクトリのヒントは付けない。
 export function buildManagedRememberPrompt(
   fact: string,
   projectRoot?: string,

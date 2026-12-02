@@ -58,7 +58,7 @@ function lockOptions(onCompromised: () => void): lockfile.LockOptions {
  *
  * 【補足】retryContention: true のときは、他者がロック中（ELOCKED）でも stale 時間 + 2 秒の
  * 期限まで取得を繰り返す（proper-lockfile 自体の retries も 8 回、指数バックオフ付き）。
- * false なら競合時はすぐ例外になる。`for (;;)` は無限ループ（Java の while (true) と同じ）。
+ * false なら proper-lockfile の retries（8 回）を使い切った時点でそのまま例外になる。`for (;;)` は無限ループ（Java の while (true) と同じ）。
  */
 export async function acquireSessionArchiveWriteLock(
   activeTranscript: string,

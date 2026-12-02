@@ -54,6 +54,25 @@ import type {
   ToolResultSegmentStore,
 } from './managed-tool-result-store.js';
 
+// 【補足】このファイルの役割: ツール結果（主に Shell の stdout/stderr 生バイト）のセグメントを
+// ローカルファイルシステムに耐久的（durable）に保存する ToolResultSegmentStore の実装。
+// 保存先: <runtimeBaseDir>/resources/<sessionId>/managed-tool-result-segments-v1/ 配下に
+//   owner.json                         … このディレクトリを所有するセッションキー
+//   capture-<captureId>/stream-<id>/   … セグメント（segment-NNNNN/{bytes,receipt.json}）、
+//                                         published-NNNNN（公開済みマーカー）、corrupt-NNNNN（破損マーカー）、
+//                                         seal/receipt.json（完全性の確定）、quarantine-*（隔離した不正候補）
+//   published-stream-<hash> / sealed-stream-<hash> … ストリームの存在・seal の「アンカー」
+//     （ディレクトリごと消された場合でも、消失を破損として検出するための別置き記録）
+// 書き込みはすべて「一時ファイルに書いて fsync → link/rename でアトミックに配置 → 親ディレクトリを fsync」
+// の手順でクラッシュ耐性を確保している。書き込み可能モードはセッション書き込みリース（SessionWriterLease）が必須。
+// 主な利用元: local-shell-result-capture.ts / local-shell-stream-capture.ts（publish/seal）、
+// packages/cli/src/serve/managed-external-publication.ts（openWritable）、
+// managed-tool-result-store.ts のインターフェース経由での読み出し（readRange / prefix）。
+
+// 【補足】NAMESPACE: 保存ディレクトリ名（v1 は形式のバージョン）。CHUNK_BYTES: ハッシュ計算時の読み込み単位。
+// EMPTY_DIGEST: 空データの SHA-256。writableRoots: このプロセス内で書き込み用に開いている root の集合
+// （同じディレクトリに 2 つの writer が同時に存在しないようにするためのモジュール単位のガード）。
+// identityKeys: readRange で、マニフェストと期待 ID（expectedIdentity）を突き合わせるキー一覧。
 const NAMESPACE = 'managed-tool-result-segments-v1';
 const CHUNK_BYTES = 64 * 1024;
 const EMPTY_DIGEST = createHash('sha256').digest('hex');
@@ -70,7 +89,12 @@ const identityKeys = [
   'revision',
 ] as const;
 
+// 【補足】保存済みデータの破損（欠落・改ざん・サイズ変化等）を表す内部専用の例外。
+// 公開 API では投げずに 'managed_tool_result_digest_mismatch' などの拒否コードに変換して返す。
 class CorruptToolResultError extends Error {}
+
+// 【補足】ストア操作の結果は例外ではなく { status: 'ok' | 'refused' } の判別可能ユニオンで返す方針。
+// refused の戻り値型 `ToolResultStoreOutcome<never>` は「どの T の結果型にも代入できる」ことを表す。
 
 function refused(code: ToolResultStoreCode): ToolResultStoreOutcome<never> {
   return { status: 'refused', code };
@@ -80,10 +104,12 @@ function ok<T>(result: T): ToolResultStoreOutcome<T> {
   return { status: 'ok', result };
 }
 
+// 【補足】ENOENT（ファイルが存在しない）かどうか。`as NodeJS.ErrnoException` は型アサーション（キャスト）。
 function isMissing(error: unknown): boolean {
   return (error as NodeJS.ErrnoException).code === 'ENOENT';
 }
 
+// 【補足】lstat（シンボリックリンクを辿らない stat）を行い、存在しなければ undefined を返す。
 async function maybeStat(file: string) {
   try {
     return await lstat(file);
@@ -93,6 +119,8 @@ async function maybeStat(file: string) {
   }
 }
 
+// 【補足】シンボリックリンクでない実ディレクトリであることを確認する（リンク経由で外部パスへ
+// 書き込ませる攻撃・誤設定を防ぐ）。
 async function assertDirectory(directory: string): Promise<void> {
   const stat = await lstat(directory);
   if (stat.isSymbolicLink() || !stat.isDirectory()) {
@@ -102,6 +130,8 @@ async function assertDirectory(directory: string): Promise<void> {
   }
 }
 
+// 【補足】ディレクトリ自体を fsync し、作成・リンク・リネームといったエントリ変更をディスクに確定させる。
+// Windows ではディレクトリの fsync が EACCES/EINVAL/EPERM で失敗し得るため、その場合のみ無視する。
 async function syncDirectory(directory: string): Promise<void> {
   const handle = await open(directory, 'r');
   try {
@@ -120,6 +150,7 @@ async function syncDirectory(directory: string): Promise<void> {
   }
 }
 
+// 【補足】parent/name ディレクトリを（無ければ 0o700＝所有者のみアクセス可で）作成し、実ディレクトリか確認する。
 async function ensureDirectory(parent: string, name: string): Promise<string> {
   const directory = path.join(parent, name);
   if (!(await maybeStat(directory))) {
@@ -130,6 +161,7 @@ async function ensureDirectory(parent: string, name: string): Promise<string> {
   return directory;
 }
 
+// 【補足】'wx'（排他作成。既存なら失敗）・0o600 で新規ファイルを作り、書き込み後に fsync する。
 async function writeAndSync(file: string, bytes: Uint8Array): Promise<void> {
   const handle = await open(file, 'wx', 0o600);
   try {
@@ -140,6 +172,9 @@ async function writeAndSync(file: string, bytes: Uint8Array): Promise<void> {
   }
 }
 
+// 【補足】ファイルをアトミックに配置する: 一時名（.pending-<UUID>）に書いて fsync →
+// ハードリンク（link）で本来の名前を作る（既に存在すれば EEXIST で失敗＝上書きしない）→ ディレクトリ fsync →
+// 一時名を削除。rename と違い既存ファイルを置き換えないため「一度書いたら不変」を保証できる。
 async function installFile(
   directory: string,
   name: string,
@@ -156,6 +191,8 @@ async function installFile(
   }
 }
 
+// 【補足】複数ファイルを含むディレクトリをアトミックに配置する: 一時ディレクトリに全ファイルを書いて fsync →
+// 目的の名前が既にあればエラー → rename で一括配置 → 親を fsync。失敗時は一時ディレクトリを削除する。
 async function installDirectory(
   parent: string,
   name: string,
@@ -180,6 +217,8 @@ async function installDirectory(
   }
 }
 
+// 【補足】小さな記録ファイルを、シンボリックリンクを辿らずに（openNoFollow）全量読み込む。
+// サイズ上限超過・読み取り途中の切り詰め・読み取り中のサイズ変化はすべて破損として扱う。
 async function readSmallFile(file: string, maxBytes: number): Promise<Buffer> {
   const handle = await openNoFollow(file);
   try {
@@ -209,6 +248,8 @@ async function readSmallFile(file: string, maxBytes: number): Promise<Buffer> {
   }
 }
 
+// 【補足】レシート JSON を解析し、キー集合が期待どおり（過不足なし）であることだけを確認して T として返す。
+// 各値の妥当性は呼び出し側で個別に検証する。`T extends object` はジェネリクスの型制約（Java の <T extends X>）。
 function parseReceipt<T extends object>(
   bytes: Buffer,
   keys: readonly string[],
@@ -230,6 +271,9 @@ function parseReceipt<T extends object>(
   }
 }
 
+// 【補足】ファイルを 64KiB ずつ読みながら SHA-256 を計算し、長さとダイジェストが期待値と一致するか検証する。
+// onChunk を渡すと読み取ったチャンクとその位置を受け取れる（範囲読み出しでのコピーに利用）。
+// 読み取りの前後でサイズを確認し、途中で書き換えられた場合も破損として検出する。
 async function hashFile(
   file: string,
   byteLength: number,
@@ -278,6 +322,8 @@ async function hashFile(
   }
 }
 
+// 【補足】セッションリソース参照（manifest / page / content）が、指定の種類・スキーマ版・サイズ上限に合い、
+// resourceId が 1 つのパス要素（'../' 等を含まない）であることを検証する（パストラバーサル対策）。
 function assertResourceRef(
   value: unknown,
   kind: string,
@@ -301,6 +347,7 @@ function assertResourceRef(
   return ref;
 }
 
+// 【補足】セッションキーの各 ID が安定 ID の書式に合い、sessionId がディレクトリ名として安全かを検証する。
 function assertSessionKey(key: ManagedSessionKey): void {
   for (const field of ['tenantId', 'workspaceId', 'sessionId'] as const) {
     assertManagedSessionStableId(key[field], `sessionKey.${field}`);
@@ -310,7 +357,12 @@ function assertSessionKey(key: ManagedSessionKey): void {
   }
 }
 
+// 【補足】ローカルファイル版のセグメントストア。インスタンスは静的ファクトリ openWritable()（リース必須・書き込み可）
+// または openReadOnly()（別プロセスからの読み取り専用）でのみ作られる（コンストラクタは private）。
+// 全操作は enqueue() で 1 本の Promise チェーンに直列化され、書き込みモードでは各操作の前にリースの保持を確認する。
 export class LocalToolResultSegmentStore implements ToolResultSegmentStore {
+  // 【補足】closed: close() 済みか。closePromise: close() の結果（2 回目以降も同じ Promise を返す）。
+  // tail: 直列化キューの末尾。lease: 書き込みモード時のみ存在（undefined なら読み取り専用）。
   private closed = false;
   private closePromise?: Promise<void>;
   private tail: Promise<void> = Promise.resolve();
@@ -322,6 +374,9 @@ export class LocalToolResultSegmentStore implements ToolResultSegmentStore {
     private readonly lease?: SessionWriterLease,
   ) {}
 
+  // 【補足】書き込み用に開く。手順: セッションキー検証 → リースが同じセッションのものか確認 →
+  // リース保持を確認 → realpath で実パスに正規化 → 同一プロセス内の二重オープンを拒否 → ディレクトリ構造と
+  // owner.json を用意。途中で失敗したら writableRoots から外して再スローする。
   static async openWritable(options: {
     sessionKey: ManagedSessionKey;
     lease: SessionWriterLease;
@@ -358,6 +413,8 @@ export class LocalToolResultSegmentStore implements ToolResultSegmentStore {
     }
   }
 
+  // 【補足】読み取り専用で開く（リース不要・ディレクトリを作らない）。存在しなければ assertDirectory 等で失敗する。
+  // 利用例: local-shell-result-session.test-helper.ts（別プロセスからの読み出し）。
   static async openReadOnly(options: {
     runtimeBaseDir: string;
     sessionKey: ManagedSessionKey;
@@ -377,6 +434,9 @@ export class LocalToolResultSegmentStore implements ToolResultSegmentStore {
     return store;
   }
 
+  // 【補足】runtimeBase/resources/<sessionId>/<NAMESPACE> の各階層を（書き込み時は作成しつつ）確認し、
+  // owner.json の内容が今回のセッションキーと一致することを検証する。
+  // owner.json が無いのに .pending- 以外のエントリがある場合は、所有者不明のデータとみなして拒否する。
   private async openNamespace(write: boolean): Promise<void> {
     const runtimeBase = path.dirname(path.dirname(this.sessionRoot));
     await assertDirectory(runtimeBase);
@@ -418,6 +478,8 @@ export class LocalToolResultSegmentStore implements ToolResultSegmentStore {
     if (write) await syncDirectory(this.root);
   }
 
+  // 【補足】操作を直列化キューに積む。前の操作が成功・失敗のどちらで終わっても次に進めるよう、
+  // tail には結果を握りつぶした Promise を繋ぎ、呼び出し元には本来の promise（失敗も伝わる）を返す。
   private enqueue<T>(operation: () => Promise<T>): Promise<T> {
     if (this.closed) {
       return Promise.reject(
@@ -439,6 +501,8 @@ export class LocalToolResultSegmentStore implements ToolResultSegmentStore {
     return path.join(this.root, `capture-${captureId}`, `stream-${streamId}`);
   }
 
+  // 【補足】アンカーファイル名に使うトークン。captureId と streamId を NUL 区切りでハッシュし、
+  // ファイル名として安全かつ一意な値にする。
   private streamAnchorToken(captureId: string, streamId: string): string {
     const digest = createHash('sha256')
       .update(captureId)
@@ -462,6 +526,7 @@ export class LocalToolResultSegmentStore implements ToolResultSegmentStore {
     );
   }
 
+  // 【補足】「このストリームに公開済みセグメントがある」ことを示すアンカーの有無を返す（内容が違えば破損）。
   private async hasStreamAnchor(
     captureId: string,
     streamId: string,
@@ -478,6 +543,7 @@ export class LocalToolResultSegmentStore implements ToolResultSegmentStore {
     return true;
   }
 
+  // 【補足】ストリームアンカーを（無ければ）作成する。既にあればディレクトリを fsync するだけ。
   private async ensureStreamAnchor(
     captureId: string,
     streamId: string,
@@ -494,6 +560,7 @@ export class LocalToolResultSegmentStore implements ToolResultSegmentStore {
     }
   }
 
+  // 【補足】seal アンカーを読み、記録された seal 内容（セグメント数・バイト数・ダイジェスト）を返す。無ければ undefined。
   private async sealAnchor(
     captureId: string,
     streamId: string,
@@ -526,6 +593,7 @@ export class LocalToolResultSegmentStore implements ToolResultSegmentStore {
     };
   }
 
+  // 【補足】seal アンカーを作成する。既存の内容と食い違う場合は破損として例外を投げる。
   private async ensureSealAnchor(
     captureId: string,
     streamId: string,
@@ -551,6 +619,8 @@ export class LocalToolResultSegmentStore implements ToolResultSegmentStore {
     }
   }
 
+  // 【補足】ストリームディレクトリを（無ければ）作成してパスを返す。作成前に existingStream() で
+  // 「アンカーがあるのにディレクトリが消えている」破損を検出する（消えたデータを黙って作り直さないため）。
   private async ensureStream(
     captureId: string,
     streamId: string,
@@ -560,6 +630,8 @@ export class LocalToolResultSegmentStore implements ToolResultSegmentStore {
     return ensureDirectory(capture, `stream-${streamId}`);
   }
 
+  // 【補足】既存のストリームディレクトリのパスを返す。存在しなければ undefined だが、
+  // アンカー（公開済み or seal 済み）が残っている場合は消失＝破損として例外を投げる。
   private async existingStream(
     captureId: string,
     streamId: string,
@@ -593,6 +665,8 @@ export class LocalToolResultSegmentStore implements ToolResultSegmentStore {
     return stream;
   }
 
+  // 【補足】受け付けられなかった書き込み候補のバイト列を、理由（reason.json）と共に隔離ディレクトリへ保存する
+  // （後から調査できるようにするため）。ストリームディレクトリ自体が壊れている場合は root 直下に置く。
   private async quarantineCandidate(
     captureId: string,
     streamId: string,
@@ -615,6 +689,7 @@ export class LocalToolResultSegmentStore implements ToolResultSegmentStore {
     ]);
   }
 
+  // 【補足】指定番号のセグメントに破損マーカー（corrupt-NNNNN）を置く。以後そのセグメントは読み出しを拒否される。
   private async markCorrupt(stream: string, ordinal: number): Promise<void> {
     const marker = `corrupt-${ordinal.toString().padStart(5, '0')}`;
     if (!(await maybeStat(path.join(stream, marker)))) {
@@ -624,6 +699,10 @@ export class LocalToolResultSegmentStore implements ToolResultSegmentStore {
     }
   }
 
+  // 【補足】公開済みマーカー（published-NNNNN）の確認・作成。
+  // - マーカーが無い: receipt があり書き込みモードなら作成して true、そうでなければ false。
+  // - マーカーがある: 内容を検証し、receipt が渡されていれば一致を確認して true。
+  // マーカーは「このセグメントは一度公開された」ことの別置き証拠で、セグメント本体の消失検出に使う。
   private async publishedMarker(
     stream: string,
     ordinal: number,
@@ -675,6 +754,9 @@ export class LocalToolResultSegmentStore implements ToolResultSegmentStore {
     return true;
   }
 
+  // 【補足】セグメントを読み、レシートの妥当性とバイト列のダイジェストを検証して返す。
+  // 未公開（ディレクトリもマーカーも無い）なら undefined。onChunk でバイト列を逐次受け取れる。
+  // mark=true（書き込み時の検証）なら公開済みマーカーを作成し、破損を見つけたら破損マーカーを残す。
   private async readSegment(
     stream: string,
     ordinal: number,
@@ -735,6 +817,8 @@ export class LocalToolResultSegmentStore implements ToolResultSegmentStore {
     }
   }
 
+  // 【補足】ストリームの seal レシートを読み、検証して返す（無ければ undefined）。
+  // seal アンカーがあるのに seal ディレクトリが無い、または内容が食い違う場合は破損として扱う。
   private async readSeal(
     stream: string,
     captureId: string,
@@ -778,6 +862,13 @@ export class LocalToolResultSegmentStore implements ToolResultSegmentStore {
     return receipt;
   }
 
+  // 【補足】セグメント 1 個を保存する（冪等）。処理の流れ:
+  // 1. 書き込み不可（closed / リース無し）なら reject、要求が不正なら refused('invalid')。
+  // 2. expectedDigest が指定され実データと異なれば、候補を隔離して digest_mismatch。
+  // 3. 同じ番号のセグメントが既にあれば、内容が同一なら既存レシートを返し（再送の冪等処理）、異なれば隔離して conflict。
+  // 4. ストリームが既に seal 済みなら追加は不可（範囲内の番号なら破損マーカーも付ける）。
+  // 5. 新規なら segment-NNNNN ディレクトリをアトミックに配置し、公開済みマーカーとストリームアンカーを作成する。
+  // 保存済みデータの破損を検出した場合は候補を隔離して digest_mismatch を返す。
   publish(
     request: unknown,
   ): Promise<ToolResultStoreOutcome<ToolResultSegmentReceipt>> {
@@ -893,6 +984,11 @@ export class LocalToolResultSegmentStore implements ToolResultSegmentStore {
     });
   }
 
+  // 【補足】ストリームを seal（これ以上追加しないことと全体のダイジェストを確定）する（冪等）。処理の流れ:
+  // 1. 既存の seal があり内容が要求と異なれば conflict。
+  // 2. ディレクトリ内のセグメント数が要求の segmentCount と一致し、それ以上の番号のエントリが無いことを確認。
+  // 3. 0..segmentCount-1 の全セグメントを読み直して全体のバイト数と SHA-256 を再計算し、要求と照合する。
+  // 4. 新規なら seal/receipt.json を配置し、ストリームアンカーと seal アンカーを作成する。
   seal(
     request: unknown,
   ): Promise<ToolResultStoreOutcome<ToolResultSealReceipt>> {
@@ -995,6 +1091,10 @@ export class LocalToolResultSegmentStore implements ToolResultSegmentStore {
     });
   }
 
+  // 【補足】ストリームの先頭から連続して存在するセグメントの数・総バイト数・ダイジェスト・seal 済みか、を返す。
+  // 復旧時に「どこまで保存できていたか」を知るために使う【推測】。
+  // 読み取り専用モードで破損が見つかった場合は、writer の書き込み途中を読んだ可能性があるため 1 回だけ再試行する。
+  // 書き込みモードでは確認できたアンカーを補完する（以前の書き込みがアンカー作成前に中断した場合の修復）。
   prefix(request: unknown): Promise<ToolResultStoreOutcome<ToolResultPrefix>> {
     if (this.closed) {
       return Promise.reject(
@@ -1083,6 +1183,7 @@ export class LocalToolResultSegmentStore implements ToolResultSegmentStore {
     return this.enqueue(operation);
   }
 
+  // 【補足】セッションリソース（manifest / page / content）のファイルパス: <sessionRoot>/<kind>/<resourceId>。
   private async resourcePath(ref: ManagedSessionDurableRef): Promise<string> {
     await assertDirectory(this.sessionRoot);
     const directory = path.join(this.sessionRoot, ref.kind);
@@ -1090,6 +1191,7 @@ export class LocalToolResultSegmentStore implements ToolResultSegmentStore {
     return path.join(directory, ref.resourceId);
   }
 
+  // 【補足】リソースを読み、参照に記録されたバイト長・ダイジェストと一致することを検証して返す。
   private async readResource(
     ref: ManagedSessionDurableRef,
     maxBytes: number,
@@ -1116,6 +1218,13 @@ export class LocalToolResultSegmentStore implements ToolResultSegmentStore {
     return this.enqueue(() => this.readRangeInternal(request));
   }
 
+  // 【補足】マニフェストを起点に、指定ストリームの [offset, offset+length) の範囲を読み出す。手順:
+  // 1. マニフェスト参照・offset・length を検証（length は 1 セグメント分が上限）。
+  // 2. マニフェストを読み、テナント・セッション・期待 ID（identityKeys の全項目）が一致するか確認。
+  // 3. 内容が単一リソース（body.ref）なら、そのファイルをハッシュ検証しながら必要範囲をコピー。
+  // 4. ページ形式（body.pages）なら、各ページを読み、マニフェスト上の位置と整合するか確認し、
+  //    要求範囲と重なるセグメントだけを検証しながら読み出してコピーする。
+  // 破損・欠落は digest_mismatch、入力不正は invalid、ID 不一致は conflict として返す。
   private async readRangeInternal(
     request: ToolResultRangeRequest,
   ): Promise<ToolResultStoreOutcome<Buffer>> {
@@ -1243,6 +1352,8 @@ export class LocalToolResultSegmentStore implements ToolResultSegmentStore {
     }
   }
 
+  // 【補足】ストアを閉じる。新規操作は即座に拒否し、キュー中の操作の完了を待ってから
+  // writableRoots の登録を外す（以降は同じ root を再び書き込み用に開ける）。
   close(): Promise<void> {
     if (this.closePromise) return this.closePromise;
     this.closed = true;
@@ -1253,6 +1364,8 @@ export class LocalToolResultSegmentStore implements ToolResultSegmentStore {
   }
 }
 
+// 【補足】チャンク（ストリーム上の位置 position から始まる）のうち、出力範囲 [offset, offset+output.length) と
+// 重なる部分だけを output の対応位置へコピーする。
 function copyRange(
   chunk: Buffer,
   position: number,

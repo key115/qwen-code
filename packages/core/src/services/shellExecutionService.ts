@@ -12,7 +12,8 @@
 //   2. child_process（パイプ）: PTY が使えない場合や PTY を使わない呼び出しのフォールバック。
 // 主な呼び出し元: packages/core/src/tools/shell.ts（Shell ツール）の ShellExecutionService.execute()、
 // packages/core/src/tools/autofix-pr.ts の executeLaunch()、packages/core/src/sandbox/*、
-// packages/cli/src/ui/AppContainer.tsx（ユーザーの ! シェルモード、PTY への入力・リサイズ）など。
+// packages/cli/src/ui/AppContainer.tsx（PTY のリサイズ）、packages/cli/src/ui/components/ShellInputPrompt.tsx
+// （PTY への入力・スクロール）など。
 // 関連: utils/getPty.ts（PTY 実装の選択）、utils/terminalSerializer.ts（端末内容の直列化）、
 // services/conpty-host.ts（Windows ConPTY の後始末）。
 
@@ -484,8 +485,9 @@ function getMaxBufferedOutputBytes(config: ShellExecutionConfig): number {
     : DEFAULT_MAX_BUFFERED_OUTPUT_BYTES;
 }
 
-// 【補足】バイト列を文字列にデコードする。エンコーディングはバッファ内容から推定（UTF-8 か、
-// Windows の CP932 などシステムの既定コードページか）し、その結果はキャッシュされる。
+// 【補足】バイト列を文字列にデコードする。エンコーディングは utils/systemEncoding.ts の
+// getCachedEncodingForBuffer() で決める（有効な UTF-8 なら utf-8、そうでなければ CP932 などシステムの
+// 既定コードページ、または chardet による推定）。キャッシュされるのはシステムのエンコーディングの取得結果のみ。
 function decodeBufferedOutput(finalBuffer: Buffer): string {
   const fallbackEncoding = getCachedEncodingForBuffer(finalBuffer);
   return new TextDecoder(fallbackEncoding).decode(finalBuffer);
@@ -697,7 +699,7 @@ const getErrnoCode = (error: unknown): string | undefined => {
 const getErrorMessage = (error: unknown): string =>
   error instanceof Error ? error.message : String(error);
 
-// 【補足】PTY のプロセス終了時に読み取り側で必ずのように発生する EIO / EAGAIN を「想定内のエラー」と判定する。
+// 【補足】PTY のプロセス終了時に読み取り側でよく発生する EIO / EAGAIN を「想定内のエラー」と判定する。
 // これらは異常ではないので、エラーとして扱わず無視するために使う。
 const isExpectedPtyReadExitError = (error: unknown): boolean => {
   const code = getErrnoCode(error);
@@ -709,7 +711,7 @@ const isExpectedPtyReadExitError = (error: unknown): boolean => {
   return message.includes('read EIO') || message.includes('EAGAIN');
 };
 
-// 【補足】PTY が既に終了した直後にリサイズや kill を行った場合の競合（ESRCH: プロセス無し、
+// 【補足】PTY が既に終了した直後にリサイズ（resizePty）やスクロール（scrollPty）を行った場合の競合（ESRCH: プロセス無し、
 // EBADF: 不正なファイルディスクリプタ）を「想定内」と判定する。
 const isExpectedPtyExitRaceError = (error: unknown): boolean => {
   const code = getErrnoCode(error);
@@ -989,7 +991,6 @@ const windowsStrategy: ProcessCleanupStrategy = {
       pty.ptyProcess.kill();
     } catch {
       // already gone
-      // 既に終了している
       // 既に終了している
     }
     noteConPtyHostReleased(pty.ptyProcess);
@@ -1557,7 +1558,7 @@ export class ShellExecutionService {
         //   3. 初回にエンコーディングを推定してデコーダを作る（失敗したら UTF-8）。
         //   4. 先頭 4 KiB でバイナリ判定し、バイナリなら以後のテキスト処理を止める。
         //   5. streamStdout ならデコードしたチャンクをすぐ送出。そうでなければ文字列に蓄積し、
-        //      streamBufferedOutput 指定時は直近 64 KiB のスナップショットを送出する。
+        //      streamBufferedOutput 指定時は直近 65536 文字（stdout/stderr 結合・ANSI 除去後）のスナップショットを送出する。
         const handleOutput = (data: Buffer, stream: 'stdout' | 'stderr') => {
           totalOutputBytes += data.length;
           if (stream === 'stderr' && stderrTailBytes > 0 && !stderrTail) {
@@ -3971,7 +3972,7 @@ export class ShellExecutionService {
         );
         throw e;
       }
-      // 【補足】macOS のサンドボックス等で PTY の起動（posix_spawnp）が拒否された場合は、警告を出力に流してから
+      // 【補足】サンドボックスの制限等で PTY の起動（posix_spawnp）が失敗した場合は、警告を出力に流してから
       // 再 throw し、executeInternal の catch で child_process 経路へフォールバックさせる。
       // それ以外（PTY 起動後の失敗など）は二重実行を避けるため、フォールバックせずエラー結果を返す。
       if (!ptySpawned && error.message.includes('posix_spawnp failed')) {
@@ -4009,7 +4010,8 @@ export class ShellExecutionService {
    * 実行中のプロセスの疑似端末（PTY）に文字列を書き込む（キー入力の転送）。
    * - pid: 対象 PTY のプロセス ID。
    * - input: 端末に書き込む文字列。
-   * 【補足】packages/cli の対話シェル（ShellInputPrompt / AppContainer）から、ユーザーのキー入力を渡すために呼ばれる。
+   * 【補足】packages/cli/src/ui/components/ShellInputPrompt.tsx や packages/cli/src/ui/opentui/live-turn.ts から、
+   * ユーザーのキー入力を渡すために呼ばれる。
    */
   static writeToPty(pid: number, input: string): void {
     if (!this.isPtyActive(pid)) {

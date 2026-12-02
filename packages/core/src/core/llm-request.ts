@@ -34,7 +34,8 @@ export type LlmCodeRequest = PartListUnion;
 export type GeminiCodeRequest = LlmCodeRequest;
 
 // 【補足】PartListUnion を人が読める文字列に変換する。verbose: true により、
-// テキスト以外の Part（functionCall など）も省略せず説明的に文字列化される【推測】。
+// テキスト以外の Part（functionCall など）も `[Function Call: name]` のような要約表現で含まれる
+// （utils/partUtils.ts の partToString。verbose でなければテキスト以外は空文字になる）。
 // 主にログ出力やデバッグ表示向け。
 export function partListUnionToString(value: PartListUnion): string {
   return partToString(value, { verbose: true });

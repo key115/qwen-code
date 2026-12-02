@@ -12,6 +12,7 @@
 // PostToolBatch / PermissionRequest）、出力の切り詰めとディスク退避、OpenTelemetry の span 記録、
 // コードモードの入れ子呼び出しもここで扱う。全呼び出しが終端状態になると onAllToolCallsComplete で結果を返す。
 // 主な生成元: packages/cli/src/services/interactive-mod-tool-scheduler.ts（対話 UI。useReactToolScheduler.ts から利用）、
+// packages/core/src/core/agent-loop.ts（エージェントループ）、
 // packages/core/src/core/nonInteractiveToolExecutor.ts（非対話実行）、packages/core/src/agents/runtime/agent-core.ts（サブエージェント）。
 import {
   attachToolOutputRecovery,
@@ -347,7 +348,7 @@ const GATE_EXEMPT_TOOLS = new Set<string>([
 // keeps the success, combined, and timeout passes in agreement.
 //
 // 日本語
-// 各切り詰め処理が共有する persistedOutputFiles は三つの状態を区別します。書き出したファイルは再利用できます。本文が変わってファイルがなければ再利用できるファイルはありません。本文がそのままなら未判定なので、最終処理が引き続き保存できます。outputFile の有無ではなく本文が同じかで判定すると、ディスクへの書き込みに失敗してファイルのない短いプレビューを返しても、すでに切り詰めた扱いになります。一か所で判定し、成功時、複数結果をまとめるとき、タイムアウト時の扱いをそろえます。
+// 各切り詰め処理が共有する persistedOutputFiles は三つの状態を区別します。書き出したファイルは再利用できます。本文が変わってファイルがなければ再利用できるファイルはありません。本文がそのままなら未判定なので、最終処理が引き続き保存できます。outputFile の有無ではなく本文が同じかで判定すると、ディスクへの書き込みに失敗してファイルのない短いプレビューを返しても、すでに切り詰めた扱いになります。一か所で判定し、成功時の切り詰め、メタデータ追記後の合算での切り詰め、タイムアウト時の切り詰めの扱いをそろえます。
 function persistedOutputFilesForTruncation(
   beforeContent: PartListUnion,
   truncated: { content: PartListUnion; outputFile?: string },
@@ -1024,7 +1025,7 @@ export function extractToolFilePaths(
   // gating only on the canonical name closes the alias-bypass hole.
   //
   // 日本語
-  // 許可リストを確認する前に、従来の別名を正式なツール名へ正規化します。レジストリも実行時に別名を解決するので、有効化の判定でも同じ基準を使います。
+  // 許可リストを確認する前に、従来の別名（例: replace → edit、search_file_content → grep_search）を正式なツール名へ正規化します。レジストリは実行時に別名を解決するため、replace({ file_path: 'src/App.tsx' }) のような呼び出しも実際には EditTool が動きます。正式名だけで判定することで、別名を使って許可リストを回避される抜け穴を塞ぎます。
   const canonical = canonicalToolName(toolName);
   if (!FS_PATH_TOOL_NAMES.has(canonical)) {
     // Surface allowlist gaps at debug level when a non-FS tool's input
@@ -6858,8 +6859,9 @@ export class CoreToolScheduler {
       // スケジューラーが完了できるようにします（#4321 review-7 silent-failure-hunter HIGH-2。review-8 の wenshao
       // Critical 指摘で、前回の試みにあった `status === 'executing'` ガードは削除された。`setStatusInternal` は
       // 終端状態では何もしないので、無条件呼び出しで `scheduled` と `executing` 両方の前処理例外経路をカバーできる）。
-      // 【補足】ManagedRuntimeOutcomeUnknownError（管理ランタイムで結果が不明）の場合だけは、エラー状態に
-      // せずコールバックへ通知したうえで例外を再送出し、上位（呼び出し元）に判断を委ねる。
+      // 【補足】例外が ManagedRuntimeOutcomeUnknownError（管理ランタイムで結果が不明）で、かつ所有元が
+      // onManagedRuntimeOutcomeUnknown を指定している場合だけは、span を失敗として強制確定し、呼び出しを
+      // error 状態にせずコールバックへ通知したうえで例外を再送出し、上位（呼び出し元）に判断を委ねる。
       const errorMessage =
         error instanceof Error ? error.message : String(error);
       setToolSpanFailure(
@@ -6901,7 +6903,8 @@ export class CoreToolScheduler {
   // 【補足】PreToolUse フック（ツール実行前フック）を発火し、その判定結果とツール span を返す。
   // フック無効・MessageBus なし・中断済みなら undefined（フック不要）を返す。
   // ここで生成した toolUseId は preToolUseIds に保存され、後で PostToolUse と対応付けられる。
-  // 判定結果の適用は applyPreToolUse() が担当する（取得と適用を分けているのは、引数依存の検証・承認より前に適用するため）。
+  // 判定結果の適用は applyPreToolUse() が担当する。_schedule() は並行実行できるグループのフックを
+  // Promise.allSettled でまとめて発火し、その後で検証と判定の適用を要求順に行うため、取得と適用を分けている。
   private async requestPreToolUse(
     reqInfo: ToolCallRequestInfo,
     tool: AnyDeclarativeTool,
@@ -7162,7 +7165,7 @@ export class CoreToolScheduler {
 
   // 【補足】ツール実行の本体。executeSingleToolCall() から span コンテキスト内で呼ばれる。大まかな流れ:
   // 1. パス引数の正規化と PreToolUse 後に登録されたセッションフックの検出（あれば実行せず拒否）
-  // 2. ToolInvocationGuard（外部の実行ガード）による許可判定
+  // 2. config.getToolInvocationGuard() が返す実行ガード（設定されている場合のみ）による許可判定
   // 3. executing 状態へ遷移し、ツールを実行（出力ストリーミング、中断シグナル対応）
   // 4. PostToolUse / PostToolUseFailure フックの発火、結果の加工と success / error / cancelled への遷移
   private async _executeToolCallBody(
@@ -7392,6 +7395,7 @@ export class CoreToolScheduler {
     // コールバックオブジェクトを導入し、`onPid` や `onLiveOutput` などを扱えるようにすれば、
     // スケジューラーは呼び出しの種類に依存しなくなる。
     // 【補足】acquireSleepInhibitor はツール実行中に OS のスリープを抑止するハンドルを取得する（finally で解放）。
+    // スリープ抑止の設定（getPreventSystemSleepEnabled）が無効なら何もしないハンドルが返る。
     const sleepInhibitorHandle = acquireSleepInhibitor(
       this.config,
       `Qwen Code is executing tool ${canonicalName}`,
@@ -7538,7 +7542,7 @@ export class CoreToolScheduler {
           );
           this.notifyToolCallsUpdate();
         };
-        // 【補足】昇格可能な実行中シェルがこの呼び出しただ 1 つの場合だけ true（複数あるとどれを昇格するか曖昧になるため）。
+        // 【補足】昇格可能な実行中シェルがこの呼び出しただ 1 つの場合だけ true（【推測】複数あるとどれを昇格するか曖昧になるため）。
         const canPromoteForegroundShell = () => {
           const promotableShells = this.toolCalls.filter(
             (tc) =>
@@ -7732,7 +7736,8 @@ export class CoreToolScheduler {
       // 【補足】ツールの生結果が得られた後の observeProducerOutput。応答の responseParts に
       // 出力の来歴（呼び出し ID・ツール名・生サイズ・切り詰めの有無・予算）と復元用情報を付与し、
       // 診断用に「加工前（producer_input）」と「加工後（producer_output）」の境界を一度だけ記録する。
-      // replacement=true は結果がフック等で丸ごと差し替えられた場合で、生サイズや切り詰め情報は付けない。
+      // replacement=true は、応答がツール本来の結果ではなく、キャンセル応答やエラー応答（フックによる停止、
+      // 決着後の例外など）に置き換えられた場合で、生サイズや切り詰め情報は付けない。
       observeProducerOutput = (
         response: CoreToolCallResponseInfo,
         replacement = false,
@@ -8010,7 +8015,8 @@ export class CoreToolScheduler {
 
       if (cancelIfFinished()) return;
       // 【補足】後処理（フック・永続化・切り詰め等）の途中で中断された場合に、キャンセル応答で確定させるヘルパー。
-      // タイムアウトが原因の中断（決着時点で親も中断済み）は対象外で、false を返す。
+      // 中断されていない場合と、タイムアウト結果で決着した時点ですでに親シグナルも中断していた場合は false を返し、
+      // 呼び出し元はそのまま通常の後処理を続ける。
       const cancelAfterPostProcessing = (
         artifacts?: ToolArtifact[],
         preserved?: {
@@ -8214,6 +8220,8 @@ export class CoreToolScheduler {
         // 条件付きルールとスキル有効化はどちらも同じパス集合を基準にするので、和集合を調べる。さらに調査対象を
         // ツール名の許可リスト（FS_PATH_TOOL_NAMES を参照）で絞り、同じ引数名を別の意味で使う MCP ツールや
         // ファイルシステム以外のツールが有効化処理に入らないようにする。
+        // 【注意: 実装との差異】extractToolFilePaths の実装では grep_search は `path` と `glob` を使い（`filePath` は
+        // lsp のみ）、`paths` 配列は扱っていない。
         const inputPaths = extractToolFilePaths(toolName, toolInput);
         const resultPaths =
           isFilesystemPathTool(toolName) &&
@@ -9352,7 +9360,8 @@ export class CoreToolScheduler {
   // 3. PostToolBatch フックを発火し、停止・追加コンテキスト・成果物を反映
   // 4. PreToolUse 等のフックコンテキストを追記して最終予算を再適用
   // 5. span の確定、テレメトリ記録（logToolCall）、結果の記録
-  // 6. onAllToolCallsComplete コールバック（設定元は packages/cli/src/ui/hooks/useReactToolScheduler.ts、
+  // 6. onAllToolCallsComplete コールバック（設定元は packages/cli/src/services/interactive-mod-tool-scheduler.ts
+  //    （useReactToolScheduler.ts から利用）、packages/core/src/core/agent-loop.ts、
   //    packages/core/src/core/nonInteractiveToolExecutor.ts、packages/core/src/agents/runtime/agent-core.ts など）で結果を受け渡す
   // 7. finally で呼び出しごとの状態マップを掃除し、待機中のリクエストキューを処理する
   private async checkAndNotifyCompletion(): Promise<void> {
@@ -9860,7 +9869,7 @@ export class CoreToolScheduler {
   // 【補足】バッチ全体の出力予算（getToolOutputBatchBudget）を適用し、1 回の応答で LLM に返すツール出力の
   // 合計サイズを制限する（コンテキストウィンドウの保護）。実処理は finalizeToolResponses に委譲し、
   // 結果の responseParts / persistedOutputFiles / contentLength を各呼び出しに反映した新しい配列を返す。
-  // 予算が無限かつ診断も無効ならそのまま返す。
+  // 所有元のループが確定済み（isFinished）の場合や、予算が無限または 0 以下で診断も無効の場合はそのまま返す。
   private async applyBatchOutputBudget(
     completedCalls: CompletedToolCall[],
   ): Promise<CompletedToolCall[]> {
