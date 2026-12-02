@@ -141,12 +141,24 @@ export class ActiveWorkReporter {
    * taken during that prompt (a background agent it started) has to be on the
    * wire *first* or the daemon briefly sees neither fact and may reap the
    * Session.
+   *
+   * 日本語
+   * 即座に発行し、スナップショットがトランスポートに渡された時点で解決（resolve）する。
+   *
+   * 呼び出し側は、同じストリーム上の RPC レスポンスより前にスナップショットを送る順序保証に使う。
+   * プロンプト処理経路で必要になる: デーモンはプロンプトのレスポンスが届いた瞬間に自身の
+   * `pendingPromptCount` を減らすため、そのプロンプト中に取得されたホールド（開始された
+   * バックグラウンドエージェントなど）を「先に」送っておかないと、デーモンは一瞬どちらの事実も
+   * 見えない状態になり、セッションを回収してしまう可能性がある。
    */
   async flush(): Promise<void> {
     this.#coalescing = false;
     this.#publish();
     // Never reject: this is awaited on the prompt path, and a reporting
     // problem must not turn into a failed prompt for the user.
+    // 日本語
+    // 決して reject しない: これはプロンプト経路で await されるため、報告の問題が
+    // ユーザーにとってのプロンプト失敗になってはいけない。
     await this.#tail.catch(() => undefined);
   }
 
@@ -159,6 +171,11 @@ export class ActiveWorkReporter {
     }
   }
 
+  // 【補足】スナップショット発行の本体。手順:
+  // 1. listSources() で全セッションを列挙し、各セッションのホールドを収集
+  //    （有効化されたカテゴリだけに絞り込む）。
+  // 2. 収集中に例外が出たらスナップショット全体を捨てる（部分送信しない）。
+  // 3. seq を進め、#tail の Promise チェーンにつないで送信を直列化する。
   #publish(): void {
     if (this.#disposed) return;
     let sessions: ActiveWorkSnapshotV1['sessions'];
@@ -185,6 +202,12 @@ export class ActiveWorkReporter {
       // daemon to destroy live work. Sending nothing instead just lets the
       // daemon's copy age, which its freshness grading already treats as
       // untrustworthy and retains.
+      // 日本語
+      // 部分的なスナップショットを送るのではなく、スナップショット全体を破棄する。
+      // 報告にセッションが無いことは「子が解放した」、ホールド無しで報告されたセッションは
+      // 「閉じても安全」を意味するため、失敗前に集められた分だけを発行すると、デーモンに
+      // 生きている作業を破棄させてしまいかねない。何も送らなければデーモン側の情報が古くなるだけで、
+      // デーモンの鮮度判定はそれを信頼できないものとして扱い、セッションを保持する。
       debugLogger.warn(
         `active-work snapshot collection failed; skipping this report: ${
           error instanceof Error ? error.message : String(error)
@@ -209,6 +232,9 @@ export class ActiveWorkReporter {
       // A failed send needs no recovery path: the next snapshot carries the
       // whole truth again. Swallowing here is only safe *because* reports are
       // full snapshots on a fixed cadence.
+      // 日本語
+      // 送信失敗には復旧処理が要らない: 次のスナップショットが再び全情報を運ぶ。
+      // ここで例外を握りつぶしてよいのは、報告が一定周期の完全スナップショットだから「こそ」である。
       .catch(() => undefined);
   }
 }

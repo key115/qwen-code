@@ -105,12 +105,20 @@ export class TrailingThinkingTagFilter {
       }
     }
 
+    // 【補足】保留候補の開始位置（candidateStart）を決める:
+    //   - 完全な閉じタグ行があればその行頭（改行の位置）。
+    //   - 無ければ最後の改行位置（最終行が閉じタグの途中かもしれない）。直前が \r ならそこまで含める。
+    //   - 最終行が閉じタグの接頭辞でも未完成の閉じタグでもなければ -1（保留しない）。
     const closing = CLOSING_TAG_LINE.exec(this.pending);
     let candidateStart = closing?.index ?? this.pending.lastIndexOf('\n');
     if (!closing && this.pending.endsWith('\r')) {
       // The hold cannot depend on `candidateStart` still being -1: once the
       // answer has an earlier line break it comes from `lastIndexOf('\n')`,
       // and the `\r` is then released into the delivered prose.
+      // この保留は `candidateStart` がまだ -1 であることに依存してはならない。回答に前の改行が
+      // あると値は `lastIndexOf('\n')` から来るため、そのままだと `\r` が配信される本文に
+      // 出力されてしまう。
+      // 【補足】末尾が \r の場合、次のチャンクで \n が来て「\r\n</think>」となる可能性があるので保留する。
       candidateStart = Math.max(candidateStart, this.pending.length - 1);
     } else if (!closing && this.pending[candidateStart - 1] === '\r') {
       candidateStart--;
@@ -135,9 +143,18 @@ export class TrailingThinkingTagFilter {
     // ambiguous. The markup can straddle a release boundary, so test it over
     // a cumulative view of what this filter has handed over plus this call's
     // prefix -- never the withheld candidate itself.
+    //
+    // 日本語
+    // 以前に出力済みの閉じマークアップがあると、後の末尾が曖昧になる。マークアップは出力の境界を
+    // またぐ可能性があるので、このフィルターがこれまでに渡したテキストと今回の prefix を合わせた
+    // 累積ビューで検査する。保留中の候補自体は決して検査対象にしない。
     this.literalContent ||= RELEASED_CLOSING_MARKUP.test(
       this.emittedTail + prefix,
     );
+    // 【補足】保留（または除去）してよい条件: リテラルの疑いが無い・候補がある・
+    // 本文に可視テキストがある・候補が MAX_PENDING_LENGTH 以内。
+    // さらに、途中（final=false）なら保留、最後（final=true）なら「正常完了かつ完全な閉じタグ行」の
+    // 場合だけ候補を捨てて prefix のみ返す（ここでタグが実際に除去される）。
     const eligible =
       !this.literalContent &&
       candidateStart >= 0 &&
@@ -155,11 +172,17 @@ export class TrailingThinkingTagFilter {
       return prefix;
     }
 
+    // 【補足】保留しない場合: 保留分も含めて全部を出力する。
     const result = this.pending;
     this.pending = '';
     // This release hands back a region the latch above never saw (the eligible
     // branch only sees `prefix`), so a complete closer here has to arm it too:
     // otherwise the same bytes keep or lose their final closer by framing.
+    //
+    // 日本語
+    // この出力は、上のラッチが一度も見ていない領域（eligible 分岐は `prefix` しか見ない）を返す。
+    // そのため、ここに完全な閉じタグがあればラッチを立てる必要がある。そうしないと、同じバイト列でも
+    // チャンクの区切り方（framing）次第で最後の閉じタグが残ったり消えたりしてしまう。
     this.literalContent ||= RELEASED_CLOSING_MARKUP.test(
       this.emittedTail + result,
     );
@@ -174,6 +197,12 @@ export class TrailingThinkingTagFilter {
    * holds would otherwise be stranded -- and whitespace is model output. A
    * held tag fragment is deliberately left alone: draining it would leak the
    * fragment as prose.
+   *
+   * 日本語
+   * 空白だけで構成される保留分を返す。タグ付き思考への切り替え（takeover）が起きると、そのターンの
+   * 残りではこのフィルターは呼ばれなくなるため、保留中の空白は取り残されてしまう。空白もモデルの
+   * 出力である。保留中のタグ断片は意図的にそのままにする: 吐き出すと断片が本文として漏れるため。
+   * 【補足】呼び出し元: converter.ts（タグ付き思考パーサへ切り替える直前）。
    */
   drainWhitespace(): string {
     if (!/^\s+$/.test(this.pending)) return '';
@@ -189,6 +218,12 @@ export class TrailingThinkingTagFilter {
    * everything emitted rather than one call's prefix. Only released text is
    * fed here: a withheld candidate must never arm the latch, or the ordinary
    * strip would disable itself.
+   *
+   * 日本語
+   * このフィルターが利用側に渡したテキストを記録する。出力は呼び出しをまたいで分割されうるので、
+   * 「以前の閉じタグ」ラッチには 1 回の呼び出しの prefix ではなく、出力済み全体のローリングビューが
+   * 必要になる。ここに渡すのは出力済みテキストだけ: 保留中の候補でラッチを立ててしまうと、
+   * 通常の除去処理が自分自身を無効化してしまう。
    */
   private noteReleased(text: string): void {
     this.emittedTail = (this.emittedTail + text).slice(-EMITTED_TAIL_LENGTH);

@@ -8,6 +8,17 @@
 //
 // 日本語
 // Qwen Code CLI のブラジルポルトガル語（pt-BR）訳
+//
+// 【補足】このファイルの役割: CLI の UI 文言のポルトガル語辞書（TranslationDict）。
+// キーは英語の原文、値はポルトガル語訳。`{{name}}` はプレースホルダーで、
+// packages/cli/src/i18n/index.ts の t(key, params) が interpolate() で実引数に置き換える。
+// 読み込みは同ファイルの loadTranslationsAsync() が担い、~/.qwen/locales/pt.js（ユーザー上書き）→
+// ビルド済み dist/locales/pt.js → バンドル内の ./locales/pt.js の順に動的 import() で探す。
+// キーが無い場合は t() が英語のキーをそのまま返す（英語フォールバック）。
+// 値が英語のままのエントリ（例: 'Generated UI'、' (not in model registry)'）は未翻訳で、英語表示と同じになる。
+// 言語コード 'pt' は packages/cli/src/i18n/languages.ts の SupportedLanguage に定義されている。
+// 【補足】`export default { ... }` は ESM のデフォルトエクスポート。Java の static な Map 定数に近いが、
+// キーは識別子として有効なら引用符を省略できる（例: `user:`）。
 
 export default {
   user: 'usuário',

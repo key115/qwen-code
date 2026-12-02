@@ -202,6 +202,9 @@ export class SdkControlClientTransport {
 
   /**
    * Close the transport
+   *
+   * 日本語
+   * トランスポートを閉じる。【補足】開始済みの場合だけ started を落として onclose を呼ぶ。
    */
   async close(): Promise<void> {
     if (!this.started) {
@@ -218,6 +221,7 @@ export class SdkControlClientTransport {
 
   /**
    * Check if transport is started
+   * （トランスポートが開始済みかを返す）
    */
   isStarted(): boolean {
     return this.started;
@@ -225,6 +229,7 @@ export class SdkControlClientTransport {
 
   /**
    * Get server name
+   * （サーバー名を返す）
    */
   getServerName(): string {
     return this.serverName;

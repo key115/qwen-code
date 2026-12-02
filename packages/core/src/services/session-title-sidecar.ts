@@ -179,17 +179,25 @@ export function writeSessionTitleSidecar(
   }
 }
 
+// 【補足】セッション削除時などにサイドカーを消す。force: true なので存在しなくてもエラーにならない。
 export function removeSessionTitleSidecar(filePath: string): void {
   try {
     fs.rmSync(filePath, { force: true });
   } catch {
     // Best-effort cleanup; the transcript is already gone.
+    // ベストエフォートの後始末。トランスクリプト自体はすでに消えている。
   }
 }
 
 /**
  * Moves a title sidecar across archive states. A missing source is a no-op
  * because most sessions never get an explicit title.
+ *
+ * 日本語
+ * アーカイブ状態の切り替え（アーカイブ/復元）に合わせてタイトルサイドカーを移動する。
+ * 移動元が無ければ何もしない。ほとんどのセッションは明示的なタイトルを持たないため。
+ * 【補足】renameSync は別ファイルシステム間では EXDEV で失敗するので、その場合だけ
+ * コピー＋削除で代替する。それ以外のエラーは呼び出し元（sessionService.ts）へ投げる。
  */
 export function moveSessionTitleSidecar(from: string, to: string): void {
   if (!fs.existsSync(from)) return;

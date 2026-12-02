@@ -381,6 +381,8 @@ export async function startManagedCsiFileWorker(
     },
     handleManagedRuntimeJsonError,
   );
+  // 【補足】attest: ワーカー身元・コンテキスト・ストレージ・Pod・マウント観測結果をまとめた
+  // 証明レスポンスを生成し、自己検証してから返す。
   app.post(
     `${MANAGED_CSI_FILE_PREFIX}/attest`,
     ...middleware,
@@ -408,6 +410,13 @@ export async function startManagedCsiFileWorker(
     },
     handleManagedRuntimeJsonError,
   );
+  // 【補足】history: ファイル編集履歴の操作（version 5/6 のみ）。action は 3 種類:
+  // - bind: 最初の 1 回だけ composition を生成し、履歴が空であることを確認する。
+  // - prepare: 書き込み系ツール実行前に、対象ファイルの変更前バックアップを取る。
+  //   同じ resourceId の再送には保存済みの Promise を返す（冪等）。途中で失敗し状態が
+  //   変わってしまった場合は failHistory() で以後の受付を止める。
+  // - snapshot（else 節）: 現在の履歴状態を観測して返すだけ。
+  // prepare と snapshot は observationTail で直列化される。
   app.post(
     CSI_FILE_HISTORY_PATH,
     ...middleware,
@@ -603,6 +612,15 @@ export async function startManagedCsiFileWorker(
     },
     handleManagedRuntimeJsonError,
   );
+  // 【補足】execute: ツール実行（version 5/6 のみ）。手順:
+  //   1. リクエストと bind 状態・コンテキストの一致を検証（prepare 実行中は拒否）
+  //   2. readCurrentCsiNative でコントロールプレーンに保存済みの実行参照（evidence）を読み戻す
+  //   3. 入力リソースから payload を取り出し、ツール名（read_file/write_file/edit のみ）と
+  //      引数ダイジェスト（SHA-256）を照合
+  //   4. 書き込み系は prepared（履歴準備済み）の証拠が必須で、prepare 時の観測結果と一致を確認。
+  //      preparedRef が null で許されるのは read_file だけ
+  //   5. activeExecutions をカウントしながら executor.execute() で実ツールを実行
+  // 要求本文を信用せず、保存済みの正本（native）と照合することで改ざん・取り違えを防いでいる。
   app.post(
     `${MANAGED_CSI_FILE_PREFIX}/execute`,
     ...middleware,
@@ -778,6 +796,13 @@ export async function startManagedCsiFileWorker(
     },
     handleManagedRuntimeJsonError,
   );
+  // 【補足】finalize: ワーカー退役の 2 段階処理（version 6 のみ）。
+  // - operation 'observe'（pre-cut）: 受付を封鎖（sealAdmission）し、実行中の全作業の完了を待ってから、
+  //   実行状態・準備済み履歴・ファイル状態の在庫（inventory）を FROZEN_CANDIDATE として返す。
+  // - それ以外（確定）: コントロールプレーン側で pre-cut 結果のハッシュが保存済み（application cut）で
+  //   あることを確認し、在庫が凍結時から変わっていないことを再確認してからファイル/FD を閉じ、
+  //   クリーンアップ結果を DRAINED として返す。
+  // どちらも結果 Promise をキャッシュするので、同一要求の再送には同じバイト列を返す。
   app.post(
     CSI_FILE_FINALIZE_PATH,
     ...middleware,
@@ -943,6 +968,9 @@ export async function startManagedCsiFileWorker(
     },
     handleManagedRuntimeJsonError,
   );
+  // 【補足】drain: 旧来の退役手続き。'seal' で受付封鎖、'status' で状態照会。実行中の作業を
+  // 待ってから DRAINING/BLOCKED 状態とブロッカー一覧を返す（このワーカーでは常に BLOCKED 扱い）。
+  // `??=` は左辺が null/undefined のときだけ代入する演算子。
   app.post(
     `${MANAGED_CSI_FILE_PREFIX}/drain`,
     ...middleware,
@@ -1003,6 +1031,10 @@ export async function startManagedCsiFileWorker(
   server.headersTimeout = 5_000;
   server.requestTimeout = 5_000;
   server.keepAliveTimeout = 1_000;
+  // 【補足】close(): 冪等な終了処理（2 回目以降は同じ closing Promise を返す）。順序は
+  //   1. HTTP サーバー停止（既存接続も強制切断） 2. 実行中作業と finalize 処理の完了待ち
+  //   3. ツール実行器の close 4. composition（無ければマウント）の close
+  // 各段階は Promise.allSettled で失敗しても続行し、最後にまとめて AggregateError で報告する。
   let closing: Promise<void> | undefined;
   const close = () => {
     closed = true;
@@ -1038,6 +1070,9 @@ export async function startManagedCsiFileWorker(
     })();
     return closing;
   };
+  // 【補足】起動: マウントを観測して利用可能か確認し、固定ポート 43190 で全インターフェースに待受する。
+  // listen の成否は 'error' / 'listening' イベントを Promise に変換して待つ。
+  // 起動失敗時は close() で後片付けし、後片付けも失敗したら両方を AggregateError で投げる。
   try {
     originalMount = await mount.observe();
     if (!mount.isAvailable)

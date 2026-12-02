@@ -668,6 +668,15 @@ interface WorkflowRestartSource {
  * and throws a plain `Error`. Left alone that reaches the caller as an
  * internal error, which reads as a daemon fault rather than the request
  * problem it is.
+ *
+ * 日本語
+ * セッション所有のワークフロー実行を開始し、パラメータ不正はパラメータ不正として報告する。
+ *
+ * `buildSessionOwnedBackground` は、モデルがツールを呼ぶときと同じ検証（`{id, revision}` 形式でない
+ * `sourceRef` や空のスクリプトなど）を行い、素の `Error` を投げる。そのままだと呼び出し元には内部エラー
+ * として届き、本来はリクエスト側の問題なのにデーモンの障害のように見えてしまう。
+ * 【補足】そのため例外を RequestError.invalidParams（JSON-RPC の Invalid params エラー）に変換している。
+ * 実行自体は `new AbortController().signal`（誰も abort しない新規シグナル）で開始する点にも注意。
  */
 async function startSessionOwnedWorkflow(
   tool: SessionOwnedWorkflowTool,
@@ -690,6 +699,10 @@ async function startSessionOwnedWorkflow(
     // A retry resumes its run's journal, and the runner refuses one with no
     // journal to replay. That is the run's state, not a fault here, and a
     // rerun is what answers it.
+    // 日本語
+    // retry は実行のジャーナル（journal：途中経過の記録）を再生して再開するため、再生すべき
+    // ジャーナルが無い実行はランナーが拒否する。これはここでの障害ではなく実行の状態であり、
+    // 対処法は rerun（最初からの再実行）である。
     if (error instanceof WorkflowJournalUnavailableError) {
       debugLogger.debug(error.message);
       throw RequestError.invalidParams(
@@ -703,6 +716,10 @@ async function startSessionOwnedWorkflow(
     // retry from history refuses a run whose checkpoint is still there. When
     // that record cannot be written the resume does not start, and the
     // caller is told so rather than being handed a daemon fault.
+    // 日本語
+    // 履歴からの retry はチェックポイントが残っている実行を拒否するため、実行はレジストリ登録の前に
+    // 「再び実行中」として記録される。その記録が書き込めない場合は再開を開始せず、デーモン障害を
+    // 返すのではなく、その旨を呼び出し元に伝える。
     if (error instanceof WorkflowCheckpointUnwritableError) {
       debugLogger.debug(error.message);
       throw RequestError.invalidParams(
@@ -726,6 +743,10 @@ const QWEN_ACP_LOCAL_READ_ROOTS_ENV = 'QWEN_ACP_LOCAL_READ_ROOTS';
 const POSIX_TMP_LOCAL_READ_ROOT = '/tmp';
 // Must be less than SESSION_BTW_TIMEOUT_MS (60s) in bridge.ts so the child
 // aborts before the bridge's backstop timer fires.
+// 日本語
+// bridge.ts の SESSION_BTW_TIMEOUT_MS（60 秒）より短くする必要がある。ブリッジ側の
+// 最終防衛（backstop）タイマーが発火する前に、子プロセス側で先に中断させるため。
+// 【補足】BTW は「by the way」＝本筋の会話を邪魔しない横道の質問（/btw）用の生成。
 const BTW_CHILD_TIMEOUT_MS = 55_000;
 const MCP_OAUTH_START_TIMEOUT_MS = 30_000;
 const SESSION_DRAIN_TIMEOUT_MS = 30_000;
@@ -733,6 +754,7 @@ const SESSION_ID_RE = /^[0-9a-fA-F-]{32,36}$/;
 const GENERATED_UI_STATE_GET_METHOD = 'qwen/session/generated-ui/state/get';
 const GENERATED_UI_STATE_SET_METHOD = 'qwen/session/generated-ui/state/set';
 // Must be less than WORKSPACE_MEMORY_REMEMBER_TIMEOUT_MS (300s) in bridge.ts.
+// 日本語: bridge.ts の WORKSPACE_MEMORY_REMEMBER_TIMEOUT_MS（300 秒）より短くする必要がある。
 const WORKSPACE_MEMORY_REMEMBER_CHILD_TIMEOUT_MS = 295_000;
 
 function currentGoalSnapshot(
@@ -869,6 +891,7 @@ function createAcpSessionProfiler(
       span?.setAttribute(name, value);
     } catch {
       // Telemetry must not affect session creation or restore.
+      // 日本語: テレメトリ（計測）の失敗がセッション作成・復元に影響してはならない。
     }
   };
   const recordStage = (stage: AcpSessionProfileStage, start: number): void => {
@@ -963,6 +986,12 @@ const SESSION_WRITER_MESSAGES = {
  * carries absolute server paths and live pgids, neither of which belongs on
  * the daemon's error surface, so the refusal names the ledger's basename and
  * the count it could not prove. The full reason stays in the daemon log.
+ *
+ * 日本語
+ * 隔離（quarantine）理由をクライアントに見せても安全な形にする。スイープ（掃除処理）のエラー
+ * メッセージ自体にはサーバー上の絶対パスや生きているプロセスグループ ID（pgid）が含まれ、どちらも
+ * デーモンのエラー応答に載せるべきではない。そのため拒否メッセージには台帳（ledger）ファイルの
+ * ベース名と、停止を証明できなかった件数だけを載せる。完全な理由はデーモンのログに残る。
  */
 function managedQuarantineSummary(reason: Error): string {
   const failures = reason instanceof AggregateError ? reason.errors : [reason];
@@ -971,6 +1000,9 @@ function managedQuarantineSummary(reason: Error): string {
     // Nothing named a ledger or a group: a sweep-level condition (an
     // unlistable directory, a transient carry), not a ledger the client
     // could look at.
+    // 日本語
+    // 台帳もプロセスグループも特定されていない＝スイープ全体の状態（一覧できないディレクトリ、
+    // 一時的な持ち越しなど）であり、クライアントが確認できる台帳ではない。
     return 'a sweep of its Runtime ledgers did not prove the stop';
   }
   const entries = named
@@ -982,6 +1014,9 @@ function managedQuarantineSummary(reason: Error): string {
   if (named.some((failure) => failure.remaining.length === 0)) {
     // An unreadable ledger in the same batch erases nothing: the entries
     // the sweep did name still carry their basename and count.
+    // 日本語
+    // 同じバッチに読めない台帳があっても他の情報は消さない。スイープが特定できたエントリは
+    // 引き続きベース名と件数を表示する。
     entries.push('a ledger it could not read held the unproven stop');
   }
   return entries.join('; ');
@@ -1099,6 +1134,10 @@ function buildAcpLocalReadRoots(config: Config): string[] {
     // SYNC: The first group mirrors ReadFileTool's default allowed local roots,
     // including auto-memory roots. The ACP-only additions below expand only
     // local read fallback, not read_file's default permission.
+    // 日本語
+    // 同期必須（SYNC）: 最初のグループは ReadFileTool のデフォルト許可ローカルルート（自動メモリの
+    // ルートを含む）と一致させている。下の ACP 専用の追加分はローカル読み取りのフォールバック範囲を
+    // 広げるだけで、read_file ツールのデフォルト権限は広げない。
     config.storage.getProjectTempDir(),
     path.join(config.storage.getProjectDir(), 'subagents'),
     path.join(config.getSessionRuntimeBaseDir(), 'tmp'),

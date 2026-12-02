@@ -376,6 +376,8 @@ export function parseLegacyChannelMemory(raw: Buffer): ChannelMemoryDocument {
   };
 }
 
+// 【補足】新規エントリを作る。乱数部分（randomHex）と時刻（now）は呼び出し側から注入する設計で、
+// テストで決定的な値を渡せるようにしている【推測】。channel-memory.ts の addChannelMemoryEntries() 等から呼ばれる。
 export function createChannelMemoryEntry(input: {
   text: string;
   createdBy?: string;
@@ -395,6 +397,7 @@ export function createChannelMemoryEntry(input: {
   return entry;
 }
 
+// 【補足】エントリ本文を改行区切りのテキストにする（LLM へ渡す想起用テキスト）。空なら空文字列。
 export function renderChannelMemoryRecall(
   entries: readonly ChannelMemoryEntry[],
 ): string {
@@ -403,6 +406,8 @@ export function renderChannelMemoryRecall(
     : `${entries.map((entry) => entry.text).join('\n')}\n`;
 }
 
+// 【補足】書き込み前に parseDocumentValue() で再検証してから整形 JSON（末尾改行付き）にする。
+// 不正な状態のドキュメントがディスクに書かれるのを防ぐ。
 export function serializeChannelMemoryDocument(
   document: ChannelMemoryDocument,
 ): string {

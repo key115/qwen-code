@@ -1270,6 +1270,7 @@ export default {
 
   // ============================================================================
   // Commandes - Effacer
+  // コマンド - クリア
   // ============================================================================
   'Starting a new session, resetting chat, and clearing terminal.':
     "Démarrage d'une nouvelle session, réinitialisation du chat et effacement du terminal.",
@@ -1278,6 +1279,7 @@ export default {
 
   // ============================================================================
   // Commandes - Compresser
+  // コマンド - 圧縮
   // ============================================================================
   'Already compressing, wait for previous request to complete':
     'Compression déjà en cours, attendez que la demande précédente se termine',
@@ -1304,6 +1306,7 @@ export default {
     "Impossible de compresser l'historique du chat : il est trop volumineux pour la fenêtre de contexte.",
   // ============================================================================
   // Commandes - Répertoire
+  // コマンド - ディレクトリ
   // ============================================================================
   'Configuration is not available.': 'Configuration non disponible.',
   'Please provide at least one path to add.':
@@ -1323,6 +1326,7 @@ export default {
 
   // ============================================================================
   // Commandes - Documentation
+  // コマンド - ドキュメント
   // ============================================================================
   'Please open the following URL in your browser to view the documentation:\n{{url}}':
     "Veuillez ouvrir l'URL suivante dans votre navigateur pour voir la documentation :\n{{url}}",
@@ -1331,6 +1335,7 @@ export default {
 
   // ============================================================================
   // Boîtes de dialogue - Confirmation d'outil
+  // ダイアログ - ツール実行の確認
   // ============================================================================
   'Do you want to proceed?': 'Voulez-vous continuer ?',
   'Yes, allow once': 'Oui, autoriser une fois',
@@ -1367,12 +1372,14 @@ export default {
     'Autoriser l\'exécution de MCP tool "{{tool}}" depuis MCP server "{{server}}" ?',
   // ============================================================================
   // Boîtes de dialogue - Confirmation shell
+  // ダイアログ - シェル実行の確認
   // ============================================================================
   'Shell Command Execution': 'Exécution de commande shell',
   'A custom command wants to run the following shell commands:':
     'Une commande personnalisée veut exécuter les commandes shell suivantes :',
   // ============================================================================
   // Boîtes de dialogue - Bienvenue
+  // ダイアログ - ようこそ（再開時の歓迎画面）
   // ============================================================================
   'Current Plan:': 'Plan actuel :',
   'Progress: {{done}}/{{total}} tasks completed':
@@ -1447,6 +1454,7 @@ export default {
     'Valeur QWEN_DEFAULT_AUTH_TYPE invalide : "{{value}}". Valeurs valides : {{validValues}}',
   // ============================================================================
   // Boîtes de dialogue - Modèle
+  // ダイアログ - モデル
   // ============================================================================
   'Select Model': 'Sélectionner un modèle',
   ' (this project)': ' (ce projet)',
@@ -1471,6 +1479,7 @@ export default {
   unknown: 'inconnu',
   // ============================================================================
   // Boîtes de dialogue - Permissions
+  // ダイアログ - 権限
   // ============================================================================
   'Manage folder trust settings':
     'Gérer les paramètres de confiance des dossiers',
@@ -1540,6 +1549,7 @@ export default {
 
   // ============================================================================
   // Barre de statut
+  // ステータスバー
   // ============================================================================
   'Using:': 'Utilisation :',
   '{{count}} open file': '{{count}} fichier ouvert',
@@ -1558,6 +1568,7 @@ export default {
 
   // ============================================================================
   // Statut MCP
+  // MCP の状態
   // ============================================================================
   'No MCP servers configured.': 'Aucun MCP servers configuré.',
   '◌ MCP servers are starting up ({{count}} initializing)...':
@@ -1600,6 +1611,7 @@ export default {
     "Démarrage de l'authentification OAuth pour MCP server '{{name}}'...",
   // ============================================================================
   // Conseils de démarrage
+  // 起動時のヒント
   // ============================================================================
   'Tips:': 'Conseils :',
   'Use /compress when the conversation gets long to summarize history and free up context.':
@@ -1625,6 +1637,7 @@ export default {
 
   // ============================================================================
   // Écran de sortie / Stats
+  // 終了画面 / 統計
   // ============================================================================
   'Agent powering down. Goodbye!': "Agent en cours d'arrêt. Au revoir !",
   'To continue this session, run': 'Pour continuer cette session, exécutez',
@@ -1702,6 +1715,7 @@ export default {
 
   // ============================================================================
   // Migration de format de commande
+  // コマンド形式の移行
   // ============================================================================
   'Command Format Migration': 'Migration du format de commande',
   'Found {{count}} TOML command file:':
@@ -1756,15 +1770,19 @@ export default {
 
   // ============================================================================
   // Phrases de chargement
+  // 読み込み中の表示文言
   // ============================================================================
   'Waiting for user confirmation...':
     "En attente de la confirmation de l'utilisateur...",
   // ============================================================================
   // Phrases de chargement amusantes
+  // 読み込み中のユーモラスな文言（Witty Loading Phrases）
+  // 【補足】このセクションは空。【推測】以前は配列で定義していた文言を別の仕組みへ移し、見出しだけが残っている。
   // ============================================================================
 
   // ============================================================================
   // Paramètres d'extension - Saisie
+  // 拡張機能の設定 - 入力
   // ============================================================================
   'Enter value...': 'Entrer une valeur...',
   'Enter sensitive value...': 'Entrer une valeur sensible...',
@@ -1773,6 +1791,7 @@ export default {
 
   // ============================================================================
   // Outil de migration de commandes
+  // コマンド移行ツール
   // ============================================================================
   'Markdown file already exists: {{filename}}':
     'Le fichier Markdown existe déjà : {{filename}}',
@@ -1803,6 +1822,7 @@ export default {
 
   // ============================================================================
   // Extensions - Commande Explore
+  // 拡張機能 - Explore コマンド
   // ============================================================================
   'Open extensions page in your browser':
     'Ouvrir la page des extensions dans votre navigateur',
@@ -1824,6 +1844,7 @@ export default {
 
   // ============================================================================
   // Authentification du plan de codage
+  // Coding Plan の認証
   // ============================================================================
   'API key cannot be empty.': "L'API Key ne peut pas être vide.",
   'You can get your Coding Plan API key here':
@@ -1833,6 +1854,7 @@ export default {
 
   // ============================================================================
   // Configuration de clé API personnalisée
+  // カスタム API キーの設定
   // ============================================================================
   'You can configure your API key and models in settings.json':
     'Vous pouvez configurer votre API Key et vos modèles dans settings.json',

@@ -729,11 +729,26 @@ const INDEX_CACHE_MAX_BYTES = 64 * 1024 * 1024;
 // instead of thrashing between them. The 32-entry count cap stays global, so
 // an oversized entry can take a slot a warm small index held (at most three
 // oversized entries fit the class budget).
+//
+// 日本語
+// 共有予算を超える索引を一律に拒否していた頃は、大きなセッションの全ページが JSONL 全体を
+// 再解析していた（#17889）: キャッシュを最も必要とするセッションが決して入れなかった。
+// そこで大きすぎる索引には別枠の上限付き予算を与え、共有バイト予算は従来どおり小さな
+// セッションの保持量を制限しつつ、大きなセッションの索引はリクエストをまたいで生き残れるようにした。
+// 最悪の保持バイト数は両予算の合計。それでも次の場合はページごとに O(スナップショット) になる:
+// この上限を超えると見積もられた索引（短いレコードが密集すると、ファイルサイズ上限よりずっと
+// 手前で到達する）と、枠が満杯の間に拒否されたセッション（拒否することで、索引同士の入れ替わり
+// （thrashing）を避けて常駐中の索引を守る）。32 件のエントリ数上限は全体共通なので、大きな
+// エントリが温まった小さな索引の枠を奪うこともある（大きなエントリは枠予算に最大 3 件まで入る）。
 const INDEX_CACHE_OVERSIZED_MAX_BYTES = 256 * 1024 * 1024;
 // Hard refusal ceiling for dense-record index builds, decoupled from the
 // 256 MiB cache-admission budget so terse 60-120 MiB transcripts continue to
 // serve uncached (as on base) while extreme multi-million-record dense files
 // still fail closed before exhausting a 1 GiB heap.
+// 密集レコードの索引構築に対するハードな拒否上限。256 MiB のキャッシュ受け入れ予算とは
+// 切り離されており、簡潔な 60〜120 MiB のトランスクリプトは（base と同様に）キャッシュなしで
+// 提供し続けつつ、数百万レコード級の極端に密なファイルは 1 GiB のヒープを使い切る前に
+// 安全側に失敗（fail closed）させる。
 export const SESSION_TRANSCRIPT_MAX_INDEX_ESTIMATE_BYTES = 512 * 1024 * 1024;
 const INDEX_CACHE_TTL_MS = 5 * 60 * 1000;
 const INDEX_ENTRY_BASE_BYTES = 256;
@@ -832,6 +847,10 @@ interface IncrementalIndexState {
 
 // Retained alongside cached indexes only while accounted within the entry's
 // budget class; uncached indexes release their pending state automatically.
+// キャッシュ済み索引と一緒に保持されるのは、エントリの予算クラス内で計上されている間だけ。
+// キャッシュされない索引は保留中の状態を自動的に解放する。
+// 【補足】WeakMap はキー（索引オブジェクト）が GC されれば値も解放される。Java の WeakHashMap に近い。
+// IncrementalIndexState は「前回どこまで読んだか」（prefixSha256 等）を保持し、追記分だけの増分構築に使う。
 const incrementalIndexStates = new WeakMap<
   TranscriptIndex,
   IncrementalIndexState
@@ -876,6 +895,10 @@ interface SharedAbortableTask<T> {
   attach(signal?: AbortSignal): Promise<T>;
 }
 
+// 【補足】複数の呼び出し元で 1 つの非同期処理（索引構築など）を共有するための仕組み。
+// attach(signal) で待機者を登録し、各待機者は自分の AbortSignal で個別に離脱できる。
+// 待機者が 0 になった時点で処理が未完了なら内部 AbortController で実処理自体を中断する
+// （誰も結果を待っていない重い構築を無駄に続けないため）。
 function createSharedAbortableTask<T>(
   run: (signal: AbortSignal) => Promise<T>,
   onAllAborted?: () => void,
@@ -888,6 +911,8 @@ function createSharedAbortableTask<T>(
   });
   // Detaching every waiter via AbortSignal can leave the underlying run to
   // reject with AbortError after no caller is listening.
+  // AbortSignal で全待機者が離脱すると、誰も聞いていない状態で実処理が AbortError で
+  // reject し得る（未処理 reject 警告を防ぐため catch しておく）。
   promise.catch(() => undefined);
 
   const abortIfAbandoned = (reason?: unknown) => {
@@ -934,6 +959,8 @@ function createSharedAbortableTask<T>(
   };
 }
 
+// 【補足】索引のフル構築を同時に走らせる数を制限するセマフォ（既定 2）。acquire() は解放関数
+// （release）を返す Promise。待機中に signal が中断されれば待ち行列から外して reject する。
 class TranscriptBuildSemaphore {
   private active = 0;
   private readonly waiters: Array<{
@@ -1052,6 +1079,14 @@ function trimPromptTimeScopes(): void {
 // (wrong-length) key replacement in readCursorHmacKey. This is acceptable: the
 // key protects cursor integrity across workspaces, not against a local adversary
 // who can already read the key file next to the transcripts it signs.
+//
+// 日本語
+// ワークスペースごとの HMAC 署名鍵は daemon の生存期間中キャッシュされる（鍵ファイルのパスがキー）。
+// そのため鍵ファイルを外部から差し替えても反映には daemon の再起動が必要 — プロセス内での
+// 唯一の無効化は readCursorHmacKey における破損（長さ不正）鍵の置き換えだけ。これは許容範囲:
+// 鍵はワークスペース間でのカーソル完全性を守るためのもので、署名対象のトランスクリプトの隣にある
+// 鍵ファイルを既に読めるローカルの攻撃者に対する防御ではない。
+// 【補足】以下の *ForTest 変数はテストから上限値やフックを差し替えるための注入点（本番では undefined）。
 const cursorHmacKeys = new Map<string, Buffer>();
 let indexCacheMaxBytesForTest: number | undefined;
 let indexCacheOversizedMaxBytesForTest: number | undefined;
@@ -1187,6 +1222,9 @@ function appendBranchPointRecord(
   // Duplicate uuids merge strictly first-wins for identity fields, matching
   // the byUuid index and fragment aggregation, so the reader never advertises
   // a branch marker that the first-wins fork path cannot honor.
+  // 重複 uuid は byUuid 索引やフラグメント集約と同じく、識別用フィールドについては厳密に
+  // 「最初が勝つ（first-wins）」で統合する。これによりリーダーが、first-wins のフォーク経路で
+  // 実現できない分岐マーカーを提示することがなくなる。
   records.set(record.uuid, {
     ...existing,
     ...(parts.length > 0 ? { message: { parts } } : {}),
@@ -1244,6 +1282,11 @@ function isFiniteNonNegativeInteger(value: unknown): value is number {
 // value loses precision, so file identity on Windows is approximate; a bigint
 // stat would be the durable fix. Byte offsets (snapshotSize/position) are still
 // arithmetic operands and stay safe-integer via isFiniteNonNegativeInteger.
+// Windows では `Stats.ino` が 64 ビットのファイルインデックスから導出され、2^53 を
+// 日常的に超えるため、safe-integer チェックではそこで全カーソルが拒否されてしまう。2^53 を
+// 超える値は精度が落ちるので、Windows でのファイル同一性は近似的になる（恒久対策は bigint の stat）。
+// バイトオフセット（snapshotSize/position）は算術演算に使うため、引き続き
+// isFiniteNonNegativeInteger で safe-integer を要求する。
 function isFiniteNonNegativeFileId(value: unknown): value is number {
   return typeof value === 'number' && Number.isInteger(value) && value >= 0;
 }

@@ -82,6 +82,14 @@ export const LoadingIndicator: React.FC<LoadingIndicatorProps> = ({
   // re-renders on each animation frame (100ms ≈ spinner cadence). Siblings
   // like InputPrompt / Footer stay static, which eliminates terminal flicker
   // during streaming output.
+  //
+  // 日本語
+  // ストリーミング文字数のカウンターをこのコンポーネント内でアニメーションさせ、アニメーションの
+  // フレームごと（100ms ≒ スピナーの更新間隔）に再描画されるのはこのコンポーネントだけにする。
+  // InputPrompt / Footer などの兄弟コンポーネントは静止したままなので、ストリーミング出力中の
+  // ターミナルのちらつき（flicker）が解消される。
+  // 【補足】useAnimationFrame（hooks/useAnimationFrame.ts）は第 2 引数が null ならポーリングを止める。
+  // ref が未指定でもフックの呼び出し順を変えられない（React のフック規則）ため、fallbackRef を渡している。
   const fallbackRef = useRef(0);
   const animatedChars = useAnimationFrame(
     streamingCharsRef ?? fallbackRef,
@@ -95,7 +103,16 @@ export const LoadingIndicator: React.FC<LoadingIndicatorProps> = ({
   // The spinner row shows status only: phrase, timer, token estimate, and the
   // cancel affordance. Model reasoning lives in the collapsible thinking block
   // in history, not here.
+  //
+  // 日本語
+  // スピナー行はステータスのみ（フレーズ、タイマー、トークン推定値、キャンセル案内）を表示する。
+  // モデルの推論（reasoning / thinking）は履歴側の折りたたみ可能な thinking ブロックに出し、ここには出さない。
   const primaryText = currentLoadingPhrase;
+
+  // 【補足】トークン数の計算:
+  // 1. ストリーミング中の文字数を 4 で割って概算トークン数にする（厳密なトークナイザーは使わない）。
+  // 2. API から確定した candidatesTokens と足し合わせて出力トークン総数とする。
+  // 3. タイマー開始時点の値（taskStart*）を差し引き、今回のタスクで増えた分だけを t/s 計算に使う。
 
   const streamingTokens = streamingCharsRef ? Math.round(animatedChars / 4) : 0;
   const outputTokens = (candidatesTokens ?? 0) + streamingTokens;
@@ -111,6 +128,7 @@ export const LoadingIndicator: React.FC<LoadingIndicatorProps> = ({
 
   // Keep the timer's sub-second precision for rate calculations, but display
   // only completed whole seconds in the status line.
+  // 速度計算用にはタイマーの 1 秒未満の精度を保ちつつ、ステータス行には経過した整数秒だけを表示する。
   const timeStr =
     elapsedTime < 60
       ? `${Math.floor(Math.max(0, elapsedTime))}s`
@@ -136,10 +154,12 @@ export const LoadingIndicator: React.FC<LoadingIndicatorProps> = ({
       ? timerContent
       : null;
   const stackCancelAndTimer = isNarrow && Boolean(primaryText);
+  // 【補足】確認待ち（WaitingForConfirmation）中はタイマー/キャンセル案内を隠す（ツール承認ダイアログが主役のため）。
+  // 狭い端末でフレーズがある場合は、タイマーを次の行に積む（stackCancelAndTimer）。
 
   return (
     <Box paddingLeft={2} flexDirection="column">
-      {/* Main loading line */}
+      {/* Main loading line （メインのローディング行） */}
       <Box
         width="100%"
         flexDirection={isNarrow ? 'column' : 'row'}
@@ -168,7 +188,11 @@ export const LoadingIndicator: React.FC<LoadingIndicatorProps> = ({
             </Text>
           )}
         </Box>
-        {!isNarrow && <Box flexGrow={1}>{/* Spacer */}</Box>}
+        {!isNarrow && (
+          <Box flexGrow={1}>
+            {/* Spacer （余白を埋めて rightContent を右端に寄せるスペーサー） */}
+          </Box>
+        )}
         {!isNarrow && rightContent && <Box>{rightContent}</Box>}
       </Box>
       {stackCancelAndTimer && cancelAndTimerContent && (
@@ -181,6 +205,8 @@ export const LoadingIndicator: React.FC<LoadingIndicatorProps> = ({
   );
 };
 
+// 【補足】毎秒トークン数を表示用文字列にする。NaN/Infinity/0 以下は "0 t/s"、10 以上は整数、
+// 10 未満は小数 1 桁（例: 7.3 t/s）。
 function formatTokensPerSecond(tokensPerSecond: number): string {
   if (!Number.isFinite(tokensPerSecond) || tokensPerSecond <= 0) {
     return '0 t/s';

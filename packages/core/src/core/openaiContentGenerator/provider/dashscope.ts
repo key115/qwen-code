@@ -1173,6 +1173,7 @@ export class DashScopeOpenAICompatibleProvider extends DefaultOpenAICompatiblePr
 
   /**
    * Normalize content to array format
+   * （content を配列形式に正規化する。配列の場合は浅いコピーを返し、元の配列を変更しない）
    */
   private normalizeContentToArray(
     content: NonNullable<OpenAI.Chat.ChatCompletionMessageParam['content']>,
@@ -1192,6 +1193,11 @@ export class DashScopeOpenAICompatibleProvider extends DefaultOpenAICompatiblePr
    * Add cache control to the content array, skipping `excludeTail` trailing
    * blocks (the reattach region) so the breakpoint lands on the last stable
    * block instead of a regenerated trailing image.
+   *
+   * 日本語
+   * content 配列にキャッシュ制御を付ける。末尾の `excludeTail` 個のブロック（再添付領域）は飛ばし、
+   * 再生成される末尾の画像ではなく最後の安定したブロックにブレークポイントが置かれるようにする。
+   * 【補足】contentArray は（normalizeContentToArray が作ったコピーなので）その場で書き換えている。
    */
   private addCacheControlToContentArray(
     contentArray: ChatCompletionContentPartWithCache[],
@@ -1210,6 +1216,9 @@ export class DashScopeOpenAICompatibleProvider extends DefaultOpenAICompatiblePr
     // When a reattach region is being skipped, keep walking the anchor back
     // past non-text blocks (e.g. a current-turn inline image the next turn
     // textualizes) so the breakpoint lands on stable text instead of an image.
+    // 再添付領域を飛ばしている場合は、テキスト以外のブロック（例: 次のターンでテキスト化される
+    // 現在ターンのインライン画像）を越えてアンカーをさらに遡らせ、ブレークポイントが画像ではなく
+    // 安定したテキストに置かれるようにする。
     if (excludeTail > 0) {
       while (targetIndex > 0 && contentArray[targetIndex].type !== 'text') {
         targetIndex -= 1;
@@ -1217,6 +1226,7 @@ export class DashScopeOpenAICompatibleProvider extends DefaultOpenAICompatiblePr
     }
 
     // Add cache_control to the last stable content item.
+    // 最後の安定したコンテンツ項目に cache_control を付ける。
     const lastItem = contentArray[targetIndex];
     contentArray[targetIndex] = {
       ...lastItem,
@@ -1230,6 +1240,11 @@ export class DashScopeOpenAICompatibleProvider extends DefaultOpenAICompatiblePr
    * True for glm-* models (e.g. glm-4.5, glm-5.2). Uses the same `^glm-` prefix
    * convention as the GLM matchers in tokenLimits.ts, keeping model detection
    * consistent across the codebase.
+   *
+   * 日本語
+   * glm-* モデル（例: glm-4.5, glm-5.2）なら true。tokenLimits.ts の GLM 判定と同じ `^glm-` 接頭辞の
+   * 規約を使い、コードベース全体でモデル判定の一貫性を保つ。
+   * 【補足】`!!model` は値を真偽値に変換するイディオム（undefined/空文字なら false）。
    */
   private isGlmModel(model: string | undefined): boolean {
     return !!model && model.toLowerCase().startsWith('glm-');
@@ -1239,6 +1254,11 @@ export class DashScopeOpenAICompatibleProvider extends DefaultOpenAICompatiblePr
    * Whether the request is in "function-calling mode" — it declares `tools`, or
    * its history already contains a tool result / assistant tool_call. glm needs
    * one of these present to parse structured content-part arrays.
+   *
+   * 日本語
+   * リクエストが「関数呼び出しモード」かどうか — `tools` を宣言しているか、履歴に既にツール結果
+   * またはアシスタントの tool_call が含まれているか。glm が構造化されたコンテンツパート配列を
+   * 解析するには、これらのいずれかが必要である。
    */
   private hasFunctionCallingContext(
     request: OpenAI.Chat.ChatCompletionCreateParams,
@@ -1266,6 +1286,13 @@ export class DashScopeOpenAICompatibleProvider extends DefaultOpenAICompatiblePr
    * provider's flattening (separate parts read as separate blocks).
    * Only called on the flatten branch, which skips cache control, so no part
    * here carries a `cache_control` marker.
+   *
+   * 日本語
+   * テキストのみの content 配列を単純な文字列に戻し、メディアを含むパート（画像/音声など）は
+   * 配列のまま残す。glm のツール無しリクエストで使う（配列形式だとサーバー側で捨てられてしまうため）。
+   * 複数のテキストパートは空行で連結し、DeepSeek プロバイダーの平坦化と揃える
+   * （別々のパートは別々のブロックとして読まれる）。キャッシュ制御を省略する平坦化分岐でのみ
+   * 呼ばれるので、ここで扱うパートに `cache_control` マーカーが付いていることはない。
    */
   private flattenTextContent(
     messages: OpenAI.Chat.ChatCompletionMessageParam[],
@@ -1293,15 +1320,20 @@ export class DashScopeOpenAICompatibleProvider extends DefaultOpenAICompatiblePr
   /**
    * Vision-capable model patterns.
    * Supports exact matches and prefix patterns for easy extension.
+   *
+   * 日本語
+   * ビジョン対応モデルのパターン。拡張しやすいよう、完全一致と接頭辞パターンの両方に対応する。
+   * 【補足】`private static readonly` はクラス共有の読み取り専用定数（Java の private static final 相当）。
+   * ビジョンモデルと判定されると buildRequest で vl_high_resolution_images: true が付く。
    */
   private static readonly VISION_MODEL_EXACT_MATCHES = new Set(['coder-model']);
 
   private static readonly VISION_MODEL_PREFIX_PATTERNS = [
-    'qwen-vl', // qwen-vl-max, qwen-vl-max-latest, etc.
-    'qwen3-vl-plus', // qwen3-vl-plus variants
-    'qwen3.5-plus', // qwen3.5-plus (has built-in vision capabilities)
-    'qwen3.6-plus', // qwen3.6-plus (multimodal)
-    'qwen3.7-plus', // qwen3.7-plus (multimodal)
+    'qwen-vl', // qwen-vl-max, qwen-vl-max-latest, etc. （qwen-vl-max, qwen-vl-max-latest など）
+    'qwen3-vl-plus', // qwen3-vl-plus variants （qwen3-vl-plus の派生）
+    'qwen3.5-plus', // qwen3.5-plus (has built-in vision capabilities) （ビジョン機能を内蔵）
+    'qwen3.6-plus', // qwen3.6-plus (multimodal) （マルチモーダル）
+    'qwen3.7-plus', // qwen3.7-plus (multimodal) （マルチモーダル）
   ];
 
   private isVisionModel(model: string | undefined): boolean {
@@ -1312,6 +1344,7 @@ export class DashScopeOpenAICompatibleProvider extends DefaultOpenAICompatiblePr
     const normalized = model.toLowerCase();
 
     // Check exact matches
+    // 完全一致を確認
     if (
       DashScopeOpenAICompatibleProvider.VISION_MODEL_EXACT_MATCHES.has(
         normalized,
@@ -1321,6 +1354,7 @@ export class DashScopeOpenAICompatibleProvider extends DefaultOpenAICompatiblePr
     }
 
     // Check prefix patterns
+    // 接頭辞パターンを確認
     for (const prefix of DashScopeOpenAICompatibleProvider.VISION_MODEL_PREFIX_PATTERNS) {
       if (normalized.startsWith(prefix)) {
         return true;

@@ -23,6 +23,16 @@ import {
 } from './channel-memory-document.js';
 import { scanForSecrets } from './secret-scanner.js';
 
+// 【補足】このファイルの役割: チャネル（外部チャット連携）の会話スレッド単位で保存される
+// 「チャネルメモリ」の読み書き API。保存先は ~/.qwen/channels/memory/<チャネル名-ハッシュ>/<スレッドハッシュ>/CHANNEL.json。
+// - 形式の検証・シリアライズは channel-memory-document.ts に委譲
+// - 同一プロセス内の直列化（pendingMutations）と、プロセス間のファイルロック（proper-lockfile）で同時更新を防ぐ
+// - 旧形式 CHANNEL.md があれば読み込み時に変換し、初回の書き込み成功後に旧ファイルを削除する（移行）
+// - 秘密情報（API キー等）らしき文字列は secret-scanner.ts で検出して保存を拒否する
+// 主な呼び出し元: packages/channels/base/src/ChannelBase.ts（readChannelMemory / listChannelMemoryEntries /
+// updateChannelMemoryEntry など）。
+
+// 【補足】メモリの保存単位。channelName（例: チャネル種別名）+ chatId + 任意の threadId でスレッドを一意に識別する。
 export interface ChannelMemoryTarget {
   channelName: string;
   chatId: string;
@@ -55,7 +65,11 @@ export const MAX_CHANNEL_MEMORY_BYTES = 1024 * 1024;
 
 const debugLogger = createDebugLogger('CHANNEL_MEMORY');
 
+// 【補足】ディレクトリ（= 1 スレッドのメモリ）ごとの「直前の更新処理」の Promise。
+// serializeMutation() で同一プロセス内の更新を順番待ちさせるためのキュー。
 const pendingMutations = new Map<string, Promise<void>>();
+// 【補足】ファイルロックの設定。取得失敗時は指数バックオフ（50ms〜1s、最大 12 回、ランダム揺らぎ付き）で再試行し、
+// 5 秒更新されないロックは古い（stale）とみなして奪取できる。ロックが奪われた（compromised）場合は警告ログのみ。
 const LOCK_OPTIONS: lockfile.LockOptions = {
   realpath: false,
   retries: {
@@ -100,9 +114,12 @@ async function releaseLock(release: () => Promise<void>): Promise<void> {
     await release();
   } catch {
     // The write/delete already completed; stale-lock cleanup is non-fatal.
+    // 書き込み・削除はすでに完了しているので、古いロックの後片付けに失敗しても致命的ではない。
   }
 }
 
+// 【補足】新形式 CHANNEL.json の書き込み成功後に旧 CHANNEL.md を削除する。
+// 読み込み時点から内容が変わっていた（ハッシュ・バイト列が一致しない）場合は、他者の更新を消さないよう削除しない。
 async function cleanupLegacyAfterCommit(
   legacyPath: string,
   expectedBytes: Buffer,
@@ -118,9 +135,12 @@ async function cleanupLegacyAfterCommit(
     await fs.unlink(legacyPath);
   } catch {
     // Canonical data is committed; a matching legacy file is safe to retry.
+    // 正規のデータ（CHANNEL.json）はコミット済み。内容が一致する旧ファイルが残っても、次回再試行すれば安全に消せる。
   }
 }
 
+// 【補足】パス用の安全な名前を作る。チャネル名・chatId/threadId はユーザー由来の任意文字列なので、
+// そのままパスに使うとパストラバーサル（../ 等）の危険がある。可読な短いスラッグ + SHA-256 ハッシュで衝突も防ぐ。
 function safeChannelName(channelName: string): string {
   const slug = channelName.replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 20) || '_';
   const hash = createHash('sha256')

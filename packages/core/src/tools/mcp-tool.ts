@@ -1306,6 +1306,13 @@ class DiscoveredMCPToolInvocation extends BaseToolInvocation<
     }
   }
 
+  // 【補足】MCP の生の応答（functionResponse を含む Part[]）を ToolResult に変換する。手順:
+  //   1. エラー応答（isError）なら error 配下にネストされた内容を平らにする
+  //   2. 画像ブロックをサイズ上限内に縮小（boundImages）
+  //   3. MCP コンテンツブロックを Gemini の Part[] に変換（transformMcpContentToParts）
+  //   4. インライン媒体（画像/音声）のサイズを制限（clampInlineMedia）
+  //   5. 大きすぎるテキストを切り詰め、全文はファイルに退避（truncateTextParts）
+  // llmContent は LLM に渡す内容、returnDisplay は UI に表示する文字列。
   private async buildMcpToolResult(
     rawResponseParts: Part[],
     signal: AbortSignal,
@@ -1313,6 +1320,7 @@ class DiscoveredMCPToolInvocation extends BaseToolInvocation<
     const functionResponse = rawResponseParts[0]?.functionResponse;
     const response = functionResponse?.response;
     // The SDK nests the entire CallToolResult under error on failure.
+    // （失敗時、SDK は CallToolResult 全体を error の下にネストする）
     const error = response?.['error'] as typeof response;
     const isError =
       error?.['isError'] === true || error?.['isError'] === 'true';
@@ -1365,6 +1373,12 @@ class DiscoveredMCPToolInvocation extends BaseToolInvocation<
    * own ceilings and bounds any part it keeps inline, so the inline clamp must
    * not pre-empt it. `isOmniEnabled()` runs first so non-omni sessions skip
    * the dynamic import, as in `fileUtils`.
+   *
+   * 日本語
+   * omni の処理経路（`processToolResultOmniMedia`）がこの結果の画像・音声・動画の Part を引き受けるかどうか。
+   * omni は独自の上限のもとで参照としてアップロードし、インラインに残す Part も自分で制限するので、インラインの
+   * 縮小処理が先回りしてはならない。`fileUtils` と同様に `isOmniEnabled()` を先に評価し、omni でないセッションでは
+   * 動的 import（dynamic import）を省く。
    */
   private async isOmniMediaDeliveryActive(): Promise<boolean> {
     if (!this.cliConfig?.isOmniEnabled?.()) return false;
@@ -1375,6 +1389,12 @@ class DiscoveredMCPToolInvocation extends BaseToolInvocation<
   /**
    * Truncates text parts in the transformed result if they exceed the
    * configured threshold. Non-text parts (images, audio, etc.) are preserved.
+   *
+   * 日本語
+   * 変換済みの結果のうち、設定されたしきい値を超えるテキスト Part を切り詰める。テキスト以外の Part
+   * （画像、音声など）はそのまま残す。
+   * 【補足】切り詰めた場合、全文は一時ファイルに保存され（persistedOutputFiles）、LLM はプレビューと
+   * ファイルパスを受け取る【推測: truncateToolOutput の仕様に基づく】。
    */
   private async truncateTextParts(parts: Part[]): Promise<{
     parts: Part[];
@@ -1399,6 +1419,11 @@ class DiscoveredMCPToolInvocation extends BaseToolInvocation<
           // undercut the 500k char budget — many short lines (structured JSON,
           // tables) would otherwise truncate while chars remain. Consistent
           // with the shell tool's in-tool truncation.
+          // 日本語
+          // ツールごとの文字数予算。DiscoveredMCPTool.maxOutputChars と同じ（MCP サーバーは大きな構造化出力を
+          // 返すので、グローバル既定の 10 倍）。文字数のみで制限し（lines: Infinity）、グローバルの行数上限が
+          // 50 万文字の予算を下回らないようにする — さもないと短い行が多い出力（構造化 JSON や表）は、文字数に
+          // 余裕があっても切り詰められてしまう。shell ツール内部の切り詰めと同じ扱い。
           {
             layer: 'producer',
             source: 'per_tool',
@@ -1422,6 +1447,7 @@ class DiscoveredMCPToolInvocation extends BaseToolInvocation<
     };
   }
 
+  // 【補足】UI の確認画面などに表示する呼び出しの説明。引数を JSON 文字列化したもの。
   getDescription(): string {
     return safeJsonStringify(this.params);
   }
@@ -1431,6 +1457,13 @@ class DiscoveredMCPToolInvocation extends BaseToolInvocation<
  * A truncated alias keeps 28 characters up front. Require a preserved server
  * boundary: internal `__` or a trailing `_` can imitate its separator.
  * Different keys can still share this spelling; grants use the registry guard.
+ *
+ * 日本語
+ * 切り詰められた別名（エイリアス）は先頭の 28 文字を保持する。サーバーの境界が保たれていることを要件とする:
+ * 内部の `__` や末尾の `_` は区切り文字を偽装しうるため。異なるキーが同じ綴りを共有することはなおありうるので、
+ * 許可の付与にはレジストリ側のガードを使う。
+ * 【補足】旧形式のツール名は長すぎる名前を短縮していたため、権限ルールの別名として旧名を使ってよいのは、
+ * 短縮後も "mcp__<server>__" の境界が判別できる場合に限る、という判定。
  */
 function legacyReductionVouchesForServer(serverName: string): boolean {
   const serverPrefixLength = 'mcp__'.length + serverName.length;
@@ -1444,6 +1477,9 @@ function legacyReductionVouchesForServer(serverName: string): boolean {
   return !legacyServerKey.includes('__') && !legacyServerKey.endsWith('_');
 }
 
+// 【補足】MCP サーバーのツール 1 つを、Qwen Code のツール（宣言 + 呼び出し生成）として表すクラス。
+// packages/core/src/tools/mcp-client.ts のディスカバリー処理で生成され、ToolRegistry に登録される。
+// ツール名は既定で `mcp__<サーバー名>__<ツール名>`（generateValidName で API の制約に合わせて正規化）。
 export class DiscoveredMCPTool extends BaseDeclarativeTool<
   ToolParams,
   ToolResult
@@ -1451,6 +1487,10 @@ export class DiscoveredMCPTool extends BaseDeclarativeTool<
   // MCP servers often return large structured payloads; allow 10x the global
   // budget (mirrors Claude Code's MCP `maxResultSizeChars`) before the
   // scheduler offloads. truncateTextParts uses the same ceiling per text part.
+  // 日本語
+  // MCP サーバーは大きな構造化データを返すことが多いので、スケジューラーが退避する前にグローバル予算の
+  // 10 倍まで許す（Claude Code の MCP `maxResultSizeChars` に倣う）。truncateTextParts もテキスト Part ごとに
+  // 同じ上限を使う。
   override get maxOutputChars(): number {
     return 500_000;
   }
@@ -1458,6 +1498,11 @@ export class DiscoveredMCPTool extends BaseDeclarativeTool<
   /**
    * Raw identity first; keep truncated legacy aliases only with a preserved
    * server boundary. The registry checks grants for competing claimants.
+   *
+   * 日本語
+   * 生の識別名を最優先とし、切り詰められた旧形式の別名は、サーバーの境界が保たれている場合にだけ残す。
+   * 競合する名乗り手がいる場合の許可の付与はレジストリがチェックする。
+   * 【補足】権限ルール（例: settings の allow リスト）でこのツールに一致させる別名の一覧。
    */
   get permissionAliases(): readonly string[] {
     const rawLength = `mcp__${this.serverName}__${this.serverToolName}`.length;
