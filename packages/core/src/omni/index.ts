@@ -4,6 +4,17 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: omni（マルチモーダル）配信パイプラインの中核であり、omni サブパッケージの
+// 公開エントリー（バレル）でもある。中心となる processMediaForOmniDelivery() は、ローカルのメディア
+// ファイルを「認識 → 固定ポリシー（劣化）→ 転送ガード → ハッシュ → オブジェクトストアへ昇格 →
+// DashScope へアップロード」と処理し、モデルに渡す oss:// URL と開示テキスト等を返す。
+// 主な呼び出し元:
+//   - packages/core/src/utils/fileUtils.ts（read_file 等のファイル読み込み結果の omni 配信）
+//   - packages/core/src/omni/tool-result-media.ts（ツール結果に含まれるメディアの配信）
+//   - packages/cli/src/ui/hooks/atCommandProcessor.ts（@ファイル / @URL 参照の配信）
+// その他、開示 Part の組み立てヘルパー（buildAdditionalMediaParts / buildTranscriptParts）、
+// パス除去（sanitizeErrorMessage）、メディアメモリへの記録、セッション初期化（起動時回復・GC）を含む。
+
 import { createHash } from 'node:crypto';
 import path from 'node:path';
 import fs from 'node:fs/promises';
@@ -98,6 +109,8 @@ export {
 } from './download.js';
 // Circular-safe (both modules only bind functions): lets the ./omni
 // subpath entry serve the tool-result funnel without the big barrel.
+// 循環 import しても安全（どちらのモジュールも関数を束縛するだけ）: ./omni サブパスのエントリーが、
+// 大きなバレルを経由せずにツール結果の取り込み口（funnel）を提供できるようにする。
 export { processToolResultOmniMedia } from './tool-result-media.js';
 export {
   OmniUploadCache,
@@ -148,9 +161,23 @@ const debugLogger = createDebugLogger('omni');
  * catches other embedded paths (e.g. the object-store destination) with
  * separator-based — not ASCII-word-based — segment classes, so non-ASCII
  * segments still match.
+ *
+ * 日本語
+ * エラーメッセージから絶対パスの部分を取り除き、ベース名だけを残す — fs のエラーには完全なパスが
+ * 埋め込まれ（`ENOENT: … stat '/Users/x/…'`）、下のいくつかのラップはモデルに見える llmContent へ
+ * 流れるが、そこに本物のパスを含めてはならない。
+ *
+ * `knownPaths` はパターン処理の前に 2 回置換する: まずそのまま（split/join）置換する。これは正規表現では
+ * 列挙しきれないパスの形（CJK のセグメント、`~` で始まる名前や特殊文字を含むベース名）にも強い。
+ * 次に `/` と `\` を相互に置き換え可能として置換する。ファイルシステムは呼び出し側の綴りではなく、
+ * 自分が解決したとおりにパスを報告するからだ — Windows では `/Users/a/…` が `C:\Users\a\…` として返る。
+ * 最後にパターン処理が、他に埋め込まれたパス（例: オブジェクトストアの保存先）を、ASCII の単語ではなく
+ * 区切り文字に基づくセグメントのクラスで捕まえるので、非 ASCII のセグメントもマッチする。
  */
 // Exported for direct unit testing of the path shapes (visible only via the
 // module namespace; not re-exported from any barrel).
+// パスの形を直接単体テストするために export している（モジュール名前空間経由でのみ見え、
+// どのバレルからも再 export していない）。
 export function sanitizeErrorMessage(
   err: unknown,
   knownPaths: string[] = [],
@@ -167,13 +194,25 @@ export function sanitizeErrorMessage(
     // the known file shares those directories, so stripping them would take
     // the separator the pattern pass anchors on and leave its leading
     // directory in the message. The pattern pass collapses that sibling.
+    // 既知パス全体を、`/` と `\` を相互に置き換え可能としてもう一度置換し、ベース名を残す: 空白や引用符を
+    // 含む親セグメントは下のパターン処理をすり抜け、上のそのままの置換は、ファイルシステムが報告した
+    // 綴りではなく呼び出し側が渡した綴りを保持しているからだ。ディレクトリ単位ではなくパス全体に
+    // アンカーする: 既知ファイルの兄弟も同じディレクトリを共有するので、ディレクトリを取り除くと
+    // パターン処理がアンカーにする区切り文字まで消えて、先頭のディレクトリがメッセージに残ってしまう。
+    // その兄弟はパターン処理がまとめて縮める。
     const segments = known.split(/[\\/]+/).filter(Boolean);
     // A leading drive is covered by the pattern's own optional prefix, and
     // `[\\/]*` absorbs the separator run of the echo (`C:\…`, `\…`, or a
     // drive-less form) without requiring one.
+    // 先頭のドライブはパターン自身の省略可能な接頭辞でカバーされ、`[\\/]*` がエコーされた区切り文字の
+    // 連続（`C:\…`、`\…`、またはドライブなしの形）を、必須にすることなく吸収する。
     if (/^[A-Za-z]:$/.test(segments[0] ?? '')) segments.shift();
     // Without a directory to anchor on (a bare basename, or a root) there is
     // nothing the verbatim pass has not already replaced.
+    // アンカーにするディレクトリが無い場合（ベース名だけ、またはルート）は、そのままの置換で
+    // まだ置換していないものは何も無い。
+    // 【補足】各セグメントを正規表現用にエスケープし、区切り文字部分を `[\\/]+` で連結して動的に
+    // RegExp を組み立てている。
     if (segments.length >= 2) {
       const spelled = segments
         .map((segment) => segment.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
@@ -187,46 +226,62 @@ export function sanitizeErrorMessage(
   return (
     msg
       // POSIX: two or more segments then a basename → keep the basename.
+      // POSIX: 2 つ以上のセグメントの後にベース名 → ベース名だけを残す。
       .replace(/(?:\/[^/\s'"]+)+\/([^/\s'"]+)/g, '$1')
       // Windows: optional drive letter, backslash segments.
+      // Windows: 省略可能なドライブ文字と、バックスラッシュ区切りのセグメント。
       .replace(/(?:[A-Za-z]:)?(?:\\[^\\\s'"]+)+\\([^\\\s'"]+)/g, '$1')
   );
 }
 
-/** Result of the omni media delivery pipeline. */
+/** Result of the omni media delivery pipeline. （omni メディア配信パイプラインの結果） */
+// 【補足】呼び出し側（fileUtils 等）はこれを元に、[開示テキスト?, fileData(oss URL), 追加メディア…,
+// 書き起こし…] の Part 列を組み立ててモデルに渡す。
 export interface OmniMediaDelivery {
-  /** `oss://…` URL to place in fileData.fileUri. */
+  /** `oss://…` URL to place in fileData.fileUri. （fileData.fileUri に入れる `oss://…` の URL） */
   fileUri: string;
-  /** Authoritative (sniffed) MIME type for the Part. */
+  /** Authoritative (sniffed) MIME type for the Part. （Part 用の信頼できる（中身から判定した）MIME タイプ） */
   mimeType: string;
-  /** Content hash — identity of the stored object. */
+  /** Content hash — identity of the stored object. （内容のハッシュ — 保存オブジェクトの識別子） */
   sha256: string;
-  /** Recognition output, for logs/display. */
+  /** Recognition output, for logs/display. （認識結果。ログ・表示用） */
   recognized: RecognizedMedia;
-  /** Raw-resource token estimate (attached even when the guard is off). */
+  /** Raw-resource token estimate (attached even when the guard is off). （生リソースのトークン見積もり。ガードが無効でも添付される） */
   tokenEstimate: OmniTokenEstimate;
   /** Whether the content was already known to the system — object-store
    * dedup on the miss path, always true on an upload-cache hit. */
+  // 内容がシステムにとって既知だったかどうか — キャッシュミス経路ではオブジェクトストアの重複排除の
+  // 結果、アップロードキャッシュのヒット時は常に true。
   deduped: boolean;
   /** True when the oss URL came from the persistent upload cache (no
    * network transfer happened for this delivery). */
+  // oss の URL が永続アップロードキャッシュから来た場合に true（この配信ではネットワーク転送は発生していない）。
   uploadCacheHit: boolean;
   /** Disclosure text that must accompany the media Part (present iff the
    * delivered content is a lossy policy derivative). */
+  // メディア Part に必ず添えなければならない開示テキスト（配信内容が情報の失われるポリシー派生物の
+  // ときに限り存在する）。
   disclosure?: string;
   /** True when a fixed policy replaced the source with a lossy
    * derivative. */
+  // 固定ポリシーがソースを情報の失われる派生物に置き換えた場合に true。
   degraded?: boolean;
   /** Present when the transport guard could not bring the resource within
    * limits even after the transport-guard policies ran: the media was NOT
    * uploaded (`fileUri` is empty) and callers must materialize an
    * explicit-omission text Part in its place (policy design §10.2). */
+  // 転送ガードのポリシーを実行した後でも、転送ガードがリソースを上限内に収められなかった場合に存在する:
+  // メディアはアップロードされておらず（`fileUri` は空）、呼び出し側はその代わりに明示的な省略通知の
+  // テキスト Part を作らなければならない（ポリシー設計 §10.2）。
   omission?: { reason: string };
   /** Transcript-protocol text deliverables (upstream P §6.2): file
    * artifacts (`kind:'file'`, `metadata.omniRole:'transcript'`) produced
    * by fixed policies and selected for delivery. They travel as text Parts
    * after the media Part — or stand alone when the policies omitted the
    * media entirely (`fileUri` is empty and `omission` is absent). */
+  // 書き起こしプロトコルのテキスト成果物（上流 P §6.2）: 固定ポリシーが生成し、配信用に選ばれた
+  // ファイル成果物（`kind:'file'`、`metadata.omniRole:'transcript'`）。メディア Part の後にテキスト Part
+  // として続く — またはポリシーがメディアを完全に省いた場合（`fileUri` が空で `omission` も無い）は単独で配信される。
   transcripts?: Array<{ text: string; disclosure?: string }>;
   /** Media deliverables beyond the primary one — present when a
    * multi-output fixed policy (e.g. `omni_extract_keyframes`) produced
@@ -238,6 +293,12 @@ export interface OmniMediaDelivery {
    * one is withheld rather than re-derived). Callers materialize each
    * entry as [disclosure?, fileData] (or the omission notice) after the
    * primary media Part and before any transcripts. */
+  // 主たるもの以外のメディア成果物 — 複数出力の固定ポリシー（例: `omni_extract_keyframes`）がこの
+  // ソースに対して 2 つ以上のメディア派生物を生成した場合に存在する（#8187 多产物投递 = 複数成果物の配信）。
+  // 各エントリは主たるものと同じ保存／アップロードのパイプラインでアップロードされている。転送上限に
+  // 違反したエントリは、使える `fileUri` の代わりに `omission` を持つ（ポリシー設計 §10.2 — 追加の派生物は
+  // すでにポリシーの産物なので、違反したものは作り直さずに送らない）。呼び出し側は各エントリを、主たる
+  // メディア Part の後かつ書き起こしの前に、[開示?, fileData]（または省略通知）として具体化する。
   additionalMedia?: OmniAdditionalMediaDelivery[];
   /** Opaque session handle for the SOURCE media (M §5.2), present iff
    * media memory recorded it. Consumers disclose a reference next to the
@@ -245,23 +306,29 @@ export interface OmniMediaDelivery {
    * the handle for path-less media (which stands in for a path the model
    * cannot see), or — for a model-visible local file — its absolute path,
    * which recall reverses back to this handle (see `formatResourcePathText`). */
+  // ソースメディアの不透明なセッションハンドル（M §5.2）。メディアメモリが記録した場合に限り存在する。
+  // 利用側は配信内容の隣に参照を開示し、モデルが想起の要求でリソースを指名できるようにする: パスを
+  // 持たないメディアにはハンドル（モデルが見られないパスの代わり）を、モデルから見えるローカルファイル
+  // にはその絶対パスを示す。想起はそのパスをこのハンドルへ逆引きする（`formatResourcePathText` を参照）。
   resourceId?: string;
 }
 
-/** One extra media deliverable of a multi-output fixed policy. */
+/** One extra media deliverable of a multi-output fixed policy. （複数出力の固定ポリシーによる追加メディア成果物 1 件） */
 export interface OmniAdditionalMediaDelivery {
-  /** `oss://…` URL; empty iff `omission` is present. */
+  /** `oss://…` URL; empty iff `omission` is present. （`oss://…` の URL。`omission` があるときに限り空） */
   fileUri: string;
   mimeType: string;
   sha256: string;
-  /** Disclosure text that must immediately precede this media Part. */
+  /** Disclosure text that must immediately precede this media Part. （このメディア Part の直前に置かなければならない開示テキスト） */
   disclosure?: string;
   /** Present when the transport limits rejected this deliverable: it was
    * NOT uploaded and an explicit-omission text Part stands in its place. */
+  // 転送上限がこの成果物を拒否した場合に存在する: アップロードされておらず、明示的な省略通知の
+  // テキスト Part がその代わりになる。
   omission?: { reason: string };
 }
 
-/** A Part materialized from an additional media deliverable. */
+/** A Part materialized from an additional media deliverable. （追加メディア成果物から具体化した Part） */
 export type OmniAdditionalMediaPart =
   | { text: string }
   | { fileData: { fileUri: string; mimeType: string; displayName: string } };
@@ -273,6 +340,12 @@ export type OmniAdditionalMediaPart =
  * [disclosure?, fileData] (or [disclosure?, omission text]), placed after
  * the primary media Part (or its omission/transcript stand-in) and before
  * any transcript Parts. D8 adjacency applies to each pair independently.
+ *
+ * 日本語
+ * `additionalMedia` を Part として具体化する — すべての配信の利用側（fileUtils の読み込み結果、ツール
+ * 結果の取り込み口、@url の取り込み口）で共有するので、複数出力の契約は 1 つの形になる: 追加分ごとに
+ * [開示?, fileData]（または [開示?, 省略テキスト]）を、主たるメディア Part（またはその省略／書き起こしの
+ * 代替）の後かつ書き起こし Part の前に置く。D8 の隣接ルールは各ペアに独立に適用される。
  */
 export function buildAdditionalMediaParts(
   displayName: string,
@@ -305,6 +378,11 @@ export function buildAdditionalMediaParts(
  * every delivery consumer: each transcript follows its media Part (or the
  * omission notice), preceded by its own disclosure (same D8 adjacency
  * contract as media disclosures).
+ *
+ * 日本語
+ * 書き起こし成果物（§6.2）をテキスト Part として具体化する — すべての配信の利用側で共有する: 各書き起こしは
+ * そのメディア Part（または省略通知）の後に続き、その前に自身の開示を置く（メディアの開示と同じ D8 の
+ * 隣接の契約）。
  */
 export function buildTranscriptParts(
   displayName: string,
@@ -324,6 +402,9 @@ export function buildTranscriptParts(
  * surface the message instead of silently falling back to inline base64.
  * Messages must not contain absolute paths or raw upstream response
  * bodies — they can reach model-visible content. */
+// omni パイプラインの失敗時に投げられる。パイプラインは fail closed: 呼び出し側は黙ってインライン base64 に
+// フォールバックするのではなく、メッセージを表に出す。メッセージには絶対パスや上流の生のレスポンス本文を
+// 含めてはならない — モデルに見える内容に到達しうるため。
 export class OmniDeliveryError extends Error {
   constructor(message: string, options?: { cause?: unknown }) {
     super(message, options);
@@ -337,6 +418,10 @@ export { isOmniDeliveryActive } from './delivery-gate.js';
  * reports the first violation as a message instead of an exception, so
  * the Stage B guard loop can react (run guard policies / omit) while
  * configs without a processing config keep the fail-closed throw. */
+// 例外を投げない転送上限チェック: ガードの各観点を実行し、最初の違反を例外ではなくメッセージとして
+// 報告する。これにより Stage B のガードループが反応でき（ガードポリシーを実行する／省略する）、
+// 処理設定を持たない構成では fail closed の throw が維持される。
+// 【補足】OmniTransportGuardError だけを catch して violation に変換し、それ以外の例外は再 throw する。
 function evaluateTransportLimits(
   config: Config,
   recognized: RecognizedMedia,
@@ -347,6 +432,8 @@ function evaluateTransportLimits(
     // Duration is a transport limit too: downscaling can bring a long
     // file under the byte ceiling but never under a duration cap, so the
     // guard must reject it here instead of letting the provider do it.
+    // 再生時間も転送上限の 1 つ: 縮小すれば長いファイルをバイト上限以下にできても、再生時間の上限以下には
+    // 決してできないので、プロバイダーに拒否させるのではなくガードがここで拒否しなければならない。
     assertWithinDurationLimit(config, recognized, displayName);
     return {
       estimate: assertWithinTokenLimit(config, recognized, displayName),
@@ -381,6 +468,19 @@ function evaluateTransportLimits(
  * content skips both the store copy and the network transfer. Throws
  * OmniDeliveryError / OmniTransportGuardError on failure; user aborts
  * propagate untouched.
+ *
+ * 日本語
+ * omni パイプライン: 認識 → 固定ポリシー（劣化）→ 転送ガード → ハッシュ → コンテンツアドレス型ストアへ
+ * 昇格 → DashScope の一時チャネル経由でアップロード → oss:// の URL とトークン見積もりを返す。
+ *
+ * 既定のパイプラインは決して「黙って」内容を変えない: 劣化はすべて、設定された固定ポリシーが本物の
+ * メディアポリシーツールを通じて行い、情報の失われる派生物にはすべて必須の開示（決定 D8）が付き、
+ * メディア Part の隣でモデルに届く。転送ガードはポリシーの「後で」実行される（決定 D1）ので、実際に
+ * 配信されるものを判定する — ポリシーが縮小した大きすぎる元ファイルは通過しなければならず、ポリシーが
+ * 失敗した場合はガードが最後の防波堤として残る。成功したアップロードは、oss の URL の有効期間中、
+ * 永続アップロードキャッシュ（`.qwen/omni/upload-cache.json`、キーは sha256 + モデル + エンドポイント範囲）に
+ * 記憶されるので、変わっていない内容を読み直すときはストアへのコピーもネットワーク転送も省略される。
+ * 失敗時は OmniDeliveryError / OmniTransportGuardError を投げる。ユーザーによる中断はそのまま伝播する。
  */
 export async function processMediaForOmniDelivery(
   filePath: string,
@@ -393,12 +493,18 @@ export async function processMediaForOmniDelivery(
      * file's basename — callers whose input is not a user-visible path
      * (the URL funnel stages downloads under opaque temp names) pass the
      * user-recognizable name instead.
+     *
+     * 日本語
+     * ガード／エラーメッセージで使うファイル名。既定はファイルのベース名 — 入力がユーザーに見える
+     * パスではない呼び出し側（URL の取り込み口は、ダウンロードを不透明な一時名で一時保存する）は、
+     * 代わりにユーザーが認識できる名前を渡す。
      */
     displayName?: string;
     /** Provenance for fixed-policy origin matching. Defaults to 'user';
      * the tool-result funnel passes 'tool'. */
+    // 固定ポリシーの origin（出自）マッチング用の来歴。既定は 'user'。ツール結果の取り込み口は 'tool' を渡す。
     origin?: 'user' | 'tool';
-    /** Only tool reads and tool results can end an owning tool batch. */
+    /** Only tool reads and tool results can end an owning tool batch. （所属するツールバッチを終了させられるのは、ツールによる読み込みとツール結果だけ） */
     onHookStop?: (reason: string) => boolean;
     /**
      * The URL this media was downloaded from. Set by the URL funnel, whose
@@ -406,6 +512,12 @@ export async function processMediaForOmniDelivery(
      * turn — so, exactly like tool-result media, its memory identity must
      * anchor to the content-addressed object store, never to the staging
      * path. The URL itself is recorded as the version's source locator.
+     *
+     * 日本語
+     * このメディアのダウンロード元の URL。URL の取り込み口が設定する。その `filePath` は「このターンの」
+     * `finally` で削除される一時ダウンロードなので、ツール結果のメディアとまったく同様に、メモリ上の
+     * 識別情報は一時パスではなくコンテンツアドレス型のオブジェクトストアに固定しなければならない。
+     * URL そのものは版のソースロケーターとして記録される。
      */
     sourceUrl?: string;
   },
@@ -415,6 +527,8 @@ export async function processMediaForOmniDelivery(
 
   // Defense in depth: startup validation already asserted this, but the
   // pipeline can also be reached in embedders that skip Config.initialize.
+  // 多層防御: 起動時の検証ですでに確認済みだが、Config.initialize を省略する埋め込み利用者からも
+  // このパイプラインに到達しうる。
   const [ffmpeg, ffprobe] = await Promise.all([
     isFfmpegAvailable(),
     isFfprobeAvailable(),
@@ -428,6 +542,8 @@ export async function processMediaForOmniDelivery(
   // Existence pre-check with a clean caller-facing error (recognition
   // failures on a missing file read worse). The byte guard is NOT applied
   // here anymore — it judges the post-policy delivery set below.
+  // 呼び出し側向けの分かりやすいエラーで、存在を事前チェックする（存在しないファイルに対する認識失敗は
+  // 読みにくい）。バイト数のガードはもうここでは適用しない — 下でポリシー適用後の配信集合を判定する。
   await fs.stat(filePath).catch((err) => {
     throw new OmniDeliveryError(
       `Cannot stat media file ${displayName}: ${sanitizeErrorMessage(err, [filePath])}`,
@@ -435,6 +551,7 @@ export async function processMediaForOmniDelivery(
     );
   });
 
+  // 【補足】ステップ 1: 認識（ffprobe でモダリティ・MIME・メタデータを取得）。失敗は OmniDeliveryError に包む。
   let recognized: RecognizedMedia;
   try {
     recognized = await recognizeMediaFile(filePath, {
@@ -455,6 +572,10 @@ export async function processMediaForOmniDelivery(
   // (origin, apiKey) pair must never be served for another — switching
   // accounts or endpoints yields URLs the new credential may not own. The
   // fingerprint keeps raw key material out of the cache file.
+  // キャッシュはエンドポイントの認証情報ごとに分ける: ある（origin, apiKey）の組に対して発行された
+  // oss:// の URL を、別の組に対して返してはならない — アカウントやエンドポイントを切り替えると、新しい
+  // 認証情報が所有していない URL になりうるため。指紋（ハッシュの先頭 16 桁）にすることで、生の鍵の
+  // 情報をキャッシュファイルに残さない。
   const cacheScope = createHash('sha256')
     .update(`${uploadConfig.baseUrl}|${uploadConfig.apiKey}`)
     .digest('hex')
@@ -472,12 +593,18 @@ export async function processMediaForOmniDelivery(
   // run before the orchestrator: the scan deletes stale staging entries,
   // which would race this process's own live invocations. (Other
   // processes' live entries are protected by the staging grace window.)
+  // 遅延実行される 1 回限りの後片付けスキャン（期限切れの .part ファイル、昇格の孤児、隔離領域の保持期間／
+  // サイズのスイープ、サンプリングによるオブジェクト検証）。オーケストレーターより「前に」実行しなければ
+  // ならない: スキャンは古い一時領域のエントリを削除するので、このプロセス自身の実行中の呼び出しと
+  // 競合してしまうため。（他プロセスの実行中のエントリは、一時領域の猶予期間で守られる。）
   await runStartupRecoveryOnce(store, uploadCache, {
     quarantineRetentionDays: config.getOmniQuarantineRetentionDays?.(),
     quarantineMaxBytes: config.getOmniQuarantineMaxBytes?.(),
     // Corrupt-object deletion must also invalidate degradation-cache
     // entries (as source or derivative) — otherwise policy-cache.json
     // accumulates orphans that can never be served again.
+    // 破損オブジェクトの削除は、劣化キャッシュのエントリ（ソースとしても派生物としても）も無効化
+    // しなければならない — さもないと policy-cache.json に二度と提供されない孤児が溜まっていく。
     degradationCache: new OmniDegradationCache(store.getOmniRootDir()),
   });
 
@@ -485,6 +612,11 @@ export async function processMediaForOmniDelivery(
   // @-commands, tool results, the URL funnel and ACP). Structural view —
   // a config without the accessor (stub configs, embedders skipping
   // initialize) or with no policies changes nothing.
+  // 固定ポリシーによる前処理（決定 D5: この 1 か所で @ コマンド、ツール結果、URL の取り込み口、ACP を
+  // すべてカバーする）。構造的なビュー — アクセサを持たない Config（スタブ Config、initialize を省略する
+  // 埋め込み利用者）やポリシーが無い場合は何も変わらない。
+  // 【補足】`config as OmniProcessingConfigView` は型アサーション。Config をオプショナルなアクセサを持つ
+  // 最小限のインターフェースとして見ることで、未実装でも `?.()` で安全に呼べる。
   const processingConfig = (
     config as OmniProcessingConfigView
   ).getOmniProcessingConfig?.();
@@ -493,6 +625,9 @@ export async function processMediaForOmniDelivery(
   // preprocessing run and every transport-guard pass of this delivery.
   // The request namespace is computed inside the orchestrator from the
   // pending delivery set.
+  // `when` 条件用のセッション名前空間のスナップショット（ポリシー設計 §8.3）: どのポリシーの実行よりも
+  // 前に 1 回だけ取得し、この配信の前処理と、すべての転送ガードのパスで再利用する。リクエスト名前空間は
+  // 保留中の配信集合からオーケストレーター内で計算される。
   const conditionContext = processingConfig
     ? {
         session: buildSessionConditionNamespace(
@@ -508,6 +643,11 @@ export async function processMediaForOmniDelivery(
   // WorkItem → final) — uploadResource's lazy hash never re-pays it. A
   // memory failure (hash or store) never blocks delivery: collection is
   // skipped and the pipeline continues exactly as without memory.
+  // メディアメモリの収集（S5、設計 M §6）。処理設定と同じ構造的ビューのパターンで、アクセサや設定が
+  // 無ければ無効。FileRecognized の記録にはソースの内容ハッシュが「今」必要なので、ハッシュは前払いで
+  // 計算し、パイプライン（ソース → WorkItem → 最終）へ種として渡す — uploadResource の遅延ハッシュが
+  // 再計算することはない。メモリの失敗（ハッシュやストア）は決して配信をブロックしない: 収集を
+  // スキップし、パイプラインはメモリが無い場合とまったく同じに続行する。
   const memoryConfig = (config as OmniMemoryConfigView).getOmniMemoryConfig?.();
   const memoryService = memoryConfig
     ? new MediaMemoryService(store.getOmniRootDir(), {
@@ -518,6 +658,10 @@ export async function processMediaForOmniDelivery(
   // delivery is never blocked on a sweep. Memory IS the root set, so the
   // GC only exists where memory does — without it every object would read
   // as unreferenced and the sweep would empty the store on age alone.
+  // GC（ストレージ設計 §6.2）は回復の後に非同期で実行するので、最初の配信がスイープでブロックされる
+  // ことはない。メモリこそがルート集合なので、GC はメモリがある場合にだけ存在する — それが無いと、
+  // すべてのオブジェクトが参照なしと読まれ、年齢だけでスイープがストアを空にしてしまう。
+  // 【補足】`void` は戻り値の Promise を意図的に待たない（fire-and-forget）ことを示す。
   if (memoryService) {
     void runOmniGcOnce({
       store,
@@ -530,6 +674,8 @@ export async function processMediaForOmniDelivery(
       retentionDays: config.getOmniStorageRetentionDays?.() ?? 14,
       // Floor-clamped: a budget below 10× the single-media limit cannot
       // hold normal artifacts and would read as permanent suspension.
+      // 下限で切り上げる: 単一メディア上限の 10 倍未満の予算では通常の成果物を保持できず、
+      // 恒久的な停止に見えてしまう。
       maxTotalBytes:
         typeof config.getOmniStorageMaxTotalBytes === 'function'
           ? effectiveOmniStorageMaxTotalBytes(config)
@@ -541,6 +687,10 @@ export async function processMediaForOmniDelivery(
   // addressable by recall. Its annotation shows the opaque handle for
   // path-less sources; for a model-visible local file it shows the
   // absolute path instead (recall reverses either form).
+  // セッションのリソースレジストリ（M §5.2）: この配信がモデルの前に置く、メモリが把握しているすべての
+  // リソースにセッションのバインディングを与え、想起で指定できるようにする。その注釈は、パスを持たない
+  // ソースには不透明なハンドルを示し、モデルから見えるローカルファイルには代わりに絶対パスを示す
+  // （想起はどちらの形式も逆引きする）。
   const registry = memoryService
     ? (config as OmniMediaRegistryView).getOmniMediaResourceRegistry?.()
     : undefined;
@@ -549,6 +699,8 @@ export async function processMediaForOmniDelivery(
     /** Overrides the locator the handle resolves to — used for the source
      * of tool-result media, whose `filePath` is an ephemeral staging file
      * while its persistent bytes live in the object store. */
+    // ハンドルが解決するロケーターを上書きする — ツール結果のメディアのソースに使う。その `filePath` は
+    // 短命な一時ファイルで、永続的なバイト列はオブジェクトストアにあるため。
     fileRefOverride?: string,
   ): ReturnType<MediaResourceRegistry['bind']> | undefined =>
     registry && item.memoryBinding
@@ -558,6 +710,7 @@ export async function processMediaForOmniDelivery(
           mediaType: item.recognized.modality,
         })
       : undefined;
+  // 【補足】ステップ 2: メディアメモリが有効なら、ソースのハッシュを計算し「ファイルを認識した」ことを記録する。
   let sourceSha256: string | undefined;
   let sourceBinding: MediaMemoryBinding | undefined;
   let sourceFileRef = filePath;
@@ -584,9 +737,19 @@ export async function processMediaForOmniDelivery(
       // If promotion never happens (the transport guard omitted the
       // media), the ref dangles and recall says `artifact_unavailable`:
       // honest, because the bytes were genuinely not retained.
+      // ソースの永続的な識別情報。ユーザーファイルのバイト列はその場に残るので、そのパス自体が識別情報に
+      // なる（S §4）。ツール結果のファイルのパスは、取り込み口が「このターンの」`finally` で削除する一時的な
+      // `.part` なので — それを記録すると削除済みのパスに解決されるハンドルを渡すことになり（モデルが
+      // それを指すポリシーツールはすべて ENOENT になる）、実際には永続している成果物について想起が
+      // `artifact_unavailable` と報告してしまう。そのバイト列はこの同じ配信でコンテンツアドレス型の
+      // オブジェクトストアに昇格され、その場所はハッシュから導出できる — だから直接それを指名する。
+      // 昇格が起きなかった場合（転送ガードがメディアを省略した）、参照は宙に浮き、想起は
+      // `artifact_unavailable` と言う: バイト列は本当に保持されなかったのだから、それは正直な答え。
       const origin = options?.origin ?? 'user';
       // URL media shares the tool-result lifetime: its local file is a
       // staging download deleted this turn, so it anchors the same way.
+      // URL のメディアはツール結果と同じ寿命: そのローカルファイルはこのターンに削除される一時
+      // ダウンロードなので、同じ方法で固定する。
       const ephemeralSource =
         origin === 'tool' || options?.sourceUrl !== undefined;
       sourceFileRef = ephemeralSource
@@ -628,12 +791,17 @@ export async function processMediaForOmniDelivery(
   // the one disclosed to the model (M §5.2): recall requests and future
   // evidence-gathering tool calls reference the SOURCE — by its handle, or
   // by the absolute path shown for a model-visible local file.
+  // 前処理が後で配信するバイト列を派生物に置き換えても、ソースは常に想起で指定できる。モデルに開示
+  // されるのはソースのバインディング（M §5.2）: 想起の要求や将来の証拠収集のツール呼び出しは、ソースを
+  // — そのハンドルで、またはモデルから見えるローカルファイルなら示された絶対パスで — 参照する。
   const sessionResourceId = bindSessionResource(
     final,
     sourceFileRef,
   )?.resourceId;
   /** A guard verdict that carries the source handle with it, so a caller
    * withholding the bytes can still tell the model what to recall. */
+  // ソースのハンドルを携えたガードの判定。バイト列を送らない呼び出し側でも、何を想起すべきかを
+  // モデルに伝えられるようにする。
   const guardRejection = (
     message: string,
     options?: { cause?: unknown },
@@ -644,10 +812,12 @@ export async function processMediaForOmniDelivery(
     }
     return err;
   };
-  /** Media deliverables beyond the primary (multi-output fixed policies). */
+  /** Media deliverables beyond the primary (multi-output fixed policies). （主たるもの以外のメディア成果物。複数出力の固定ポリシー） */
   let extraDeliveries: PolicyDeliveryResource[] = [];
   // Transcript-protocol text deliverables (upstream P §6.2) accumulated
   // across preprocessing and guard passes; threaded into every return.
+  // 書き起こしプロトコルのテキスト成果物（上流 P §6.2）。前処理とガードのパスを通じて蓄積し、
+  // すべての return に渡す。
   const transcripts: Array<{ text: string; disclosure?: string }> = [];
   const collectTranscripts = (files: PolicyFileDelivery[]) => {
     for (const file of files) {
@@ -659,6 +829,9 @@ export async function processMediaForOmniDelivery(
   // (`fileUri: ''`), nothing to guard or upload for the primary, and the
   // collected transcripts ride along. Shared by the preprocessing and
   // transport-guard resolutions of this shape.
+  // 書き起こしだけの配信結果（§6.2）: ポリシーがメディアをテキストだけの成果物に置き換えた — メディア
+  // Part は出力されず（`fileUri: ''`）、主たるものについてガードもアップロードも不要で、集めた書き起こしが
+  // 同梱される。この形になる前処理と転送ガードの両方の決着で共有する。
   const textOnlyDelivery = (
     recognizedFinal: RecognizedMedia,
     tokenEstimate: OmniTokenEstimate,
@@ -679,6 +852,7 @@ export async function processMediaForOmniDelivery(
     resourceId: sessionResourceId,
     ...extras,
   });
+  // 【補足】ステップ 3: 固定ポリシー（設定で定義された自動前処理）を実行し、配信する成果物を決める。
   const policies = processingConfig?.fixedPolicies ?? [];
   if (policies.length > 0) {
     let deliveries: PolicyDeliveryResource[];
@@ -717,6 +891,8 @@ export async function processMediaForOmniDelivery(
     // Pure-transcript delivery (§6.2): the token estimate reports the RAW
     // resource for logs/telemetry; no media Part is emitted, so the guard
     // verdict is irrelevant.
+    // 書き起こしだけの配信（§6.2）: トークン見積もりはログ／テレメトリ用に「生の」リソースを報告する。
+    // メディア Part は出力されないので、ガードの判定は関係ない。
     if (deliveries.length === 0 && transcripts.length > 0) {
       return textOnlyDelivery(
         recognized,
@@ -730,6 +906,10 @@ export async function processMediaForOmniDelivery(
     // callers as [disclosure?, fileData] pairs after the primary Part
     // (#8187 多产物投递). Zero media deliverables without transcripts
     // remains a configuration error.
+    // S4 の配信契約では、ソースごとに主たるメディア Part を 1 つ（と任意の書き起こしテキスト Part）とする。
+    // 複数出力の固定ポリシー（例: omni_extract_keyframes）は加えて追加のメディア成果物を生み、それは
+    // `additionalMedia` で運ばれ、呼び出し側が主たる Part の後に [開示?, fileData] のペアとして具体化する
+    // （#8187 多产物投递 = 複数成果物の配信）。書き起こしも無くメディア成果物が 0 個なのは、依然として設定エラー。
     if (deliveries.length === 0) {
       throw new OmniDeliveryError(
         `Fixed policies produced 0 media deliverables for ${displayName}; exactly one is supported.`,
@@ -740,6 +920,8 @@ export async function processMediaForOmniDelivery(
     // Every delivered derivative becomes session-addressable (bind is
     // idempotent — the source keeps its already-issued handle if a no_op
     // policy passed it through unchanged).
+    // 配信されるすべての派生物を、セッションで指定可能にする（bind は冪等 — no_op ポリシーがソースを
+    // 変えずに通した場合、ソースはすでに発行済みのハンドルを保つ）。
     for (const delivery of deliveries) bindSessionResource(delivery);
   }
 
@@ -747,6 +929,9 @@ export async function processMediaForOmniDelivery(
   // primary deliverable and every additional media deliverable of a
   // multi-output policy. Derivatives arrive with their promotion hash;
   // sources are hashed at call time, after all guards.
+  // ハッシュ → アップロードキャッシュの検索 → ストアへの昇格 → アップロード。主たる成果物と、複数出力
+  // ポリシーのすべての追加メディア成果物で共有する。派生物は昇格時のハッシュを持って来る。ソースは
+  // すべてのガードの後、呼び出し時にハッシュを計算する。
   const uploadModel = uploadConfig.model;
   const uploadResource = async (
     item: PolicyDeliveryResource,
@@ -772,6 +957,10 @@ export async function processMediaForOmniDelivery(
     // holds these bytes for this model+endpoint, so neither the local copy
     // nor the upload is needed (zoom_image reads the original path, not the
     // store). Checking after putFile would pay a full-file copy per hit.
+    // ストアへの昇格より「前に」キャッシュを検索する: ヒットしたということは、サーバーがこのモデル＋
+    // エンドポイント向けにこのバイト列をすでに持っているので、ローカルのコピーもアップロードも不要
+    // （zoom_image はストアではなく元のパスを読む）。putFile の後でチェックすると、ヒットのたびに
+    // ファイル全体のコピーを払うことになる。
     const cachedUrl = await uploadCache.get(sha256, uploadModel);
     if (cachedUrl) {
       debugLogger.debug(
@@ -779,6 +968,8 @@ export async function processMediaForOmniDelivery(
       );
       // No new copy was made: the content is already known to the system
       // (a prior delivery both stored and uploaded it).
+      // 新しいコピーは作られていない: 内容はすでにシステムにとって既知
+      // （以前の配信が保存もアップロードもした）。
       return {
         fileUri: cachedUrl,
         sha256,

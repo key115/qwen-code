@@ -4,6 +4,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: HTTP API で受け取る「公開用」チャネル配信指定（delivery）の検証と、
+// 内部の配信要求（ChannelDeliveryRequest）への正規化。
+// 呼び出し元: packages/cli/src/serve/routes/session.ts・routes/scheduled-tasks.ts（リクエストボディの
+// delivery を parseChannelDelivery で検証）、serve/hosted-channel-session.ts。
+// IPC メッセージ側の定義は同ディレクトリの channel-delivery-ipc.ts にある。
+
 import {
   MAX_CHANNEL_DELIVERY_NAME_LENGTH,
   MAX_CHANNEL_DELIVERY_TARGET_ID_LENGTH,
@@ -23,6 +29,7 @@ export {
 const TRUNCATED_TEXT_SUFFIX =
   '\n\n[Channel delivery truncated because the result exceeded the delivery size limit.]';
 
+// 【補足】API クライアントが指定する配信先。{ kind: 'channel', target: { channelName, type, id } } の形。
 export interface PublicChannelDelivery {
   kind: 'channel';
   target: {
@@ -40,6 +47,9 @@ function isBoundedString(value: unknown, maxLength: number): value is string {
   );
 }
 
+// 【補足】unknown 値を検証して PublicChannelDelivery を返す。形が不正（余計なキー、長さ超過、
+// 空白のみの文字列など）なら 'channel_delivery_invalid' の ChannelDeliveryError を投げる。
+// 戻り値は検証済みフィールドだけで組み立て直し、入力オブジェクトの参照を外に漏らさない。
 export function parseChannelDelivery(value: unknown): PublicChannelDelivery {
   if (typeof value !== 'object' || value === null) {
     throw new ChannelDeliveryError(
@@ -84,6 +94,9 @@ export function parseChannelDelivery(value: unknown): PublicChannelDelivery {
   };
 }
 
+// 【補足】本文が上限を超える場合、末尾に「切り詰めた」旨の注記を付けて上限内に収める。
+// JavaScript の文字列は UTF-16 なので、切れ目が上位サロゲート（0xD800〜0xDBFF）で終わると
+// 絵文字などが壊れた片割れになる。その場合は 1 コード単位余分に削ってペアを壊さないようにする。
 export function normalizeChannelDeliveryText(text: string): string {
   if (text.length <= MAX_CHANNEL_DELIVERY_TEXT_LENGTH) return text;
   const prefixLimit =
@@ -96,6 +109,7 @@ export function normalizeChannelDeliveryText(text: string): string {
   return `${prefix}${TRUNCATED_TEXT_SUFFIX}`;
 }
 
+// 【補足】公開用の配信指定と本文から、ワーカーへ送る内部の配信要求を組み立てる。空本文はエラー。
 export function normalizeChannelDelivery(
   deliveryId: string,
   delivery: PublicChannelDelivery,

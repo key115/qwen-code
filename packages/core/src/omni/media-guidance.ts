@@ -24,7 +24,30 @@
  * server-reject swaps; one durable contract in the prompt covers all of
  * them. Kept as a leaf module (no pipeline imports) so prompt assembly
  * stays lightweight.
+ *
+ * 日本語
+ * 段階的なメディア理解（progressive media understanding）のガイダンス（システムプロンプト層）。
+ *
+ * 配信パイプラインは転送・コンテキストの上限に収まるようメディアを劣化（縮小・切り出し等）させ、
+ * 変換のたびにメディア Part の隣で開示（disclosure）する（決定 D8）。開示は「何をしたか」を述べる。
+ * このモジュールは欠けている「なぜか」と、その後の約束事を補う: 劣化はコンテキスト予算に基づく
+ * 段階的理解の戦略であり、劣化した配信は完全な内容ではなく概要・入口であること、そしてタスクが
+ * 必要とするときはモデル自身がメディアポリシーツールでより高精細・より完全な証拠を能動的に
+ * 取りに行くべきこと。
+ *
+ * セッションにつき 1 回、安定した（STABLE）システムプロンプト層として注入される
+ * （client.ts の getMainSessionSystemInstruction を参照）。開示テキストは会話の途中の予測できない
+ * 位置に届くので、配信ごとに前置きを付けると 3 つの組み立て箇所（atCommandProcessor、fileUtils、
+ * tool-result-media）で重複し、しかもサーバー拒否に反応した差し替えはカバーできない。プロンプト内の
+ * 1 つの永続的な約束事ならそれらすべてをカバーできる。プロンプト組み立てを軽量に保つため、
+ * 末端（leaf）モジュール（パイプラインを import しない）にしている。
  */
+
+// 【補足】このファイルの役割: buildOmniMediaGuidanceSection() で、システムプロンプトに入れる
+// 「# Media Delivery (Progressive Understanding)」節の文字列を組み立てる。
+// 呼び出し元: packages/core/src/core/client.ts（システムプロンプト組み立て時の mediaGuidance）。
+// 節の中身は、開示マーカーの意味・メディア参照方法・想起（recall）ツールの案内・ポリシー説明・
+// 有効なメディアツール一覧で構成され、設定に応じて一部が出し分けられる。
 
 import type { Config } from '../config/config.js';
 import { ToolNames } from '../tools/tool-names.js';
@@ -41,6 +64,10 @@ import {
 /** One-line capability summaries for the model-callable media tools.
  * Deliberately terse: the full parameter schema ships with the tool
  * declaration; this list only tells the model WHEN to reach for each. */
+// モデルが呼び出せるメディアツールの 1 行の機能要約。意図的に簡潔にしている: 完全なパラメーター
+// スキーマはツール宣言とともに送られるので、この一覧はそれぞれを「いつ」使うべきかだけを伝える。
+// 【補足】`ReadonlyArray<[string, string]>` は「[ツール名, 説明] のタプル」の読み取り専用配列。
+// 下の文字列はプロンプトに埋め込まれるモデル向けテキストなので変更しないこと。
 const MEDIA_TOOL_CAPABILITIES: ReadonlyArray<[string, string]> = [
   [
     ToolNames.OMNI_CLIP_VIDEO,
@@ -106,14 +133,27 @@ const MEDIA_TOOL_CAPABILITIES: ReadonlyArray<[string, string]> = [
  * be authored right next to the policy in settings — like a tool
  * description — and flow into the prompt automatically, rather than being
  * restated in this module.
+ *
+ * 日本語
+ * 設定済みの固定ポリシーについてのモデル向け説明を、実行順（priority の降順、id の昇順 —
+ * オーケストレーター自身の順序）に、それぞれ 1 項目の箇条書きとして返す。ポリシーは設定に
+ * `description` がある場合だけ寄与し、無いものは何も出さない。説明付きのポリシーが 1 つもなければ
+ * 空配列を返し、ガイダンス節はそのブロック全体を省略する。
+ *
+ * これにより、有効な前処理の約束事（例: 動画を劣化させずに配信するトークンしきい値と、その下に
+ * 収める方法）を、ツール説明のように設定内のポリシーの隣に書いておき、このモジュールで言い直す
+ * ことなく自動的にプロンプトへ流し込める。
  */
 function collectPolicyDescriptions(config: Config): string[] {
   const policies = config.getOmniProcessingConfig?.()?.fixedPolicies;
   if (!policies) return [];
-  return [...policies]
-    .sort((a, b) => b.priority - a.priority || a.id.localeCompare(b.id))
-    .map((p) => p.description)
-    .filter((d): d is string => typeof d === 'string' && d.length > 0);
+  return (
+    [...policies]
+      .sort((a, b) => b.priority - a.priority || a.id.localeCompare(b.id))
+      .map((p) => p.description)
+      // 【補足】`(d): d is string` は型ガード付きの filter。結果の型が string[] に絞り込まれる。
+      .filter((d): d is string => typeof d === 'string' && d.length > 0)
+  );
 }
 
 /**
@@ -126,6 +166,15 @@ function collectPolicyDescriptions(config: Config): string[] {
  * directing the model at tools the scheduler would reject teaches it a
  * dead end. With no tools enabled, the section instead instructs the
  * model to state what evidence is missing rather than extrapolate.
+ *
+ * 日本語
+ * システムプロンプト用の段階的メディア理解の節を組み立てる。omni 配信が無効なら `null` を返す
+ * （開示がモデルに届くことはないので、約束事はノイズになるだけ）。
+ *
+ * ツール一覧には `omni.processing.policyTools.<name>.modelAccess.enabled` が true のツールだけを
+ * 載せる。スケジューラーが拒否するツールにモデルを誘導すると、行き止まりを教えることになるため。
+ * 有効なツールが 1 つもない場合は、代わりに「推測で補うのではなく、どの証拠が欠けているかを
+ * 明言せよ」とモデルに指示する。
  */
 export function buildOmniMediaGuidanceSection(config: Config): string | null {
   if (!isOmniDeliveryActive(config)) return null;
@@ -139,6 +188,11 @@ export function buildOmniMediaGuidanceSection(config: Config): string | null {
   // and the media tools below take a path/handle regardless of recall mode,
   // so the model needs this to use them. (Its absence in sideQuery mode left
   // the stale per-tool schema text as the model's only instruction.)
+  // 配信されたメディアをモデルがどう参照するか。想起（recall）モードがどちらでも出力する:
+  // 【媒体路径】 / 【媒体资源】 マーカーはメモリが把握しているすべての配信に付き、下のメディアツールは
+  // 想起モードに関係なくパス／ハンドルを受け取るので、モデルがツールを使うにはこれが必要。
+  // （sideQuery モードでこれが無かったときは、古いツールごとのスキーマ文がモデル唯一の指示になっていた。）
+  // 【補足】【媒体路径】は「メディアパス」、【媒体资源】は「メディアリソース」を意味する中国語のマーカー。
   const referenceGuidance = `
 - ${OMNI_RESOURCE_PATH_TEXT_PREFIX}<absolute path>: how a local file you read is referenced. The path is shown VERBATIM — byte-for-byte the real on-disk path — so you can re-read it or point the media tools at it directly.
 - ${OMNI_RESOURCE_HANDLE_TEXT_PREFIX}<name>：<handle>: how media with no path you can see (tool results, URLs, recalled memory) is referenced — <handle> is an opaque session handle.
@@ -151,6 +205,11 @@ export function buildOmniMediaGuidanceSection(config: Config): string | null {
   // memory already holds. Only stated when recall.mode is 'active': in
   // sideQuery mode the harness injects recalled memory itself and the model
   // must not call it.
+  // 有効な想起ツールは、モードに依存する唯一の利用箇所。これは遅延ロード（ToolSearch 経由で表に出る）
+  // なので、これが無いとモデルは 【媒体路径】 / 【媒体资源】 マーカーを受け取り、この節の残りの部分に
+  // 「ポリシーツールで証拠を集めよ」と言われて、メモリがすでに持っているものをゼロから処理し直して
+  // しまう。recall.mode が 'active' のときだけ記載する。sideQuery モードではハーネス自身が想起した
+  // メモリを注入するので、モデルはこのツールを呼んではならない。
   const recallGuidance =
     config.getOmniMemoryConfig?.()?.recall.mode === 'active'
       ? `
@@ -162,6 +221,10 @@ export function buildOmniMediaGuidanceSection(config: Config): string | null {
   // carries a `description` explains what it does / when it triggers, so
   // the model can work with the pipeline (e.g. shrink a clip under the
   // native-delivery token threshold) instead of guessing at it.
+  // 有効な前処理の約束事。設定でポリシーごとに書かれ、ここで（ツール説明のように）集められる:
+  // `description` を持つ設定済みポリシーは、それぞれ何をするか／いつ発動するかを説明する。これにより
+  // モデルは推測するのではなく、パイプラインと協調して動ける（例: クリップをネイティブ配信の
+  // トークンしきい値以下に縮める）。
   const policyDescriptions = collectPolicyDescriptions(config);
   const policyGuidance =
     policyDescriptions.length > 0
@@ -171,6 +234,8 @@ The media reaching you is shaped by these automatic preprocessing policies (they
 ${policyDescriptions.map((d) => `- ${d}`).join('\n')}`
       : '';
 
+  // 【補足】有効ツールがあれば「証拠が足りなければツールで自分で取りに行け」＋ツール一覧、
+  // 無ければ「観測できなかった部分を明言せよ」という指示に切り替える。
   const toolGuidance =
     enabledTools.length > 0
       ? `- When the task needs evidence beyond what was delivered — later time ranges, finer visual detail, more frames, a fuller transcript — do not stop at the delivered subset: fetch the evidence yourself with the media tools below, then read the produced file(s) to bring them into context. Work in targeted excerpts (a specific time range or region at a time) so each request stays within limits, and iterate until you have seen enough to complete the task.
@@ -178,6 +243,8 @@ ${policyDescriptions.map((d) => `- ${d}`).join('\n')}`
 ${enabledTools.map(([name, capability]) => `  - ${name}: ${capability}`).join('\n')}`
       : `- No media tools are enabled in this session. When the delivered evidence does not cover what the task needs, say explicitly which part of the media you could not observe instead of extrapolating from the delivered subset.`;
 
+  // 【補足】最終的な節の本文。テンプレートリテラル（バッククォート文字列）で上の部品を埋め込んでいる。
+  // ここはモデルに送られるプロンプト本文そのものなので、文言を変えるとモデルの振る舞いが変わる。
   return `# Media Delivery (Progressive Understanding)
 
 Media files in this session reach you through a preprocessing pipeline that must fit them into transport and context-window limits. Large or long media is therefore delivered in reduced form on purpose: this is a progressive-understanding strategy — you first get an affordable overview, then fetch the specific higher-fidelity evidence the task needs. Every transformation is disclosed in a text part placed immediately BEFORE the media it describes:

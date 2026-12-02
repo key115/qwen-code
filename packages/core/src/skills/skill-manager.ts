@@ -4,6 +4,16 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: スキル（SKILL.md を含むディレクトリ）の発見・解析・検証・キャッシュ・
+// ファイル監視を一手に担う SkillManager クラスを定義する。
+// - packages/core/src/config/config.ts で `new SkillManager(this)` として 1 つ生成され、
+//   config.getSkillManager() 経由で SkillTool、/skills コマンド、ACP 連携
+//   （packages/cli/src/acp-integration/*）などから利用される。
+// - スキルは 4 つのレベル（project > user > extension > bundled）から収集され、
+//   同名スキルは優先度の高いレベルが勝つ。
+// - chokidar でスキルディレクトリを監視し、変更時にキャッシュを再構築して
+//   addChangeListener() で登録されたリスナーへ通知する。
+// - `paths:` を持つ条件付きスキルは SkillActivationRegistry（skill-activation.ts）で管理される。
 import { closeFileWatcher } from '../utils/file-watcher-cleanup.js';
 import * as fs from 'fs/promises';
 import * as fsSync from 'fs';
@@ -64,10 +74,20 @@ const SKILL_MANIFEST_FILE = 'SKILL.md';
 // Skills have a fixed layout (<skill-name>/SKILL.md), so depth 2 is enough to
 // detect any change. This keeps chokidar out of heavy subtrees like node_modules
 // that would otherwise exhaust file descriptors (see #3289).
+//
+// 日本語
+// スキルは固定レイアウト（<skill-name>/SKILL.md）なので、変更検知には深さ 2 で十分。
+// これにより chokidar が node_modules のような重いサブツリーに入り込み、
+// ファイルディスクリプタ（file descriptor）を枯渇させるのを防ぐ（#3289 参照）。
 export const WATCHER_MAX_DEPTH = 2;
 
 // Reject special file types (sockets, FIFOs, devices) that cannot be watched
 // and would error with EOPNOTSUPP, plus .git directories.
+//
+// 日本語
+// 監視できず EOPNOTSUPP エラーになる特殊ファイル（ソケット、FIFO、デバイス）と、
+// .git ディレクトリを監視対象から除外する。
+// 【補足】chokidar の `ignored` オプションに渡す判定関数。true を返したパスは監視されない。
 export function watcherIgnored(
   filePath: string,
   stats?: fsSync.Stats,
@@ -79,13 +99,24 @@ export function watcherIgnored(
 /**
  * Manages skill configurations stored as directories containing SKILL.md files.
  * Provides discovery, parsing, validation, and caching for skills.
+ *
+ * 日本語
+ * SKILL.md を含むディレクトリとして保存されたスキル設定を管理する。
+ * スキルの発見・解析・検証・キャッシュを提供する。
  */
 export class SkillManager {
+  // 【補足】レベルごとのスキル一覧キャッシュ。null は「まだ一度も refreshCache() が完了していない」ことを表す。
   private skillsCache: Map<SkillLevel, SkillConfig[]> | null = null;
   // Listeners may be sync or async; the type matches `addChangeListener`
   // so future async listeners get checked instead of relying on the
   // `Promise.resolve().then(listener)` runtime adapter to swallow the
   // mismatch silently.
+  //
+  // 日本語
+  // リスナーは同期でも非同期でもよい。型を `addChangeListener` と一致させておくことで、
+  // 将来の非同期リスナーも型チェックされ、`Promise.resolve().then(listener)` という
+  // 実行時アダプターが不一致を黙って吸収してしまうことに頼らずに済む。
+  // 【補足】戻り値型 `void | Promise<void>` はユニオン型（union type）。Java には直接の対応がない。
   private readonly changeListeners: Set<
     (options?: { throwOnError?: boolean }) => void | Promise<void>
   > = new Set();
@@ -96,7 +127,16 @@ export class SkillManager {
   // listener-driven second reload would be a wasted CommandService
   // rebuild. Consumed exactly once. See `notifyConfigChanged` &
   // `slashCommandProcessor.ts:416`.
+  //
+  // 日本語
+  // 一回限りのシグナル: true のとき、*次の* `notifyChangeListeners()` 実行で
+  // `slashCommandProcessor` のリロード用リスナー（および他のオプトインした利用者）に
+  // 「外部からのリロードは冗長になる」と伝える。ダイアログ側がすでに自分で
+  // `reloadCommands()` を実行しているので、リスナー起点の 2 回目のリロードは
+  // CommandService の無駄な再構築になるため。ちょうど 1 回だけ消費される。
+  // `notifyConfigChanged` と `slashCommandProcessor.ts:416` を参照。
   private slashReloadSuppressed = false;
+  // 【補足】スキルファイルのパス → 解析エラー。getParseErrors() で /skills 等の UI に表示される。
   private parseErrors: Map<string, SkillError> = new Map();
   private discoveryHasErrors = false;
   private discoveryHasReadErrors = false;
@@ -112,6 +152,13 @@ export class SkillManager {
     // See `resolveBundleDir` for the rationale behind stripping a trailing
     // `chunks/` segment when this module is hoisted into a shared esbuild
     // chunk.
+    //
+    // 日本語
+    // 同梱（bundled）スキルのディレクトリを、ディスク上の `cli.js` の兄弟
+    // （つまり `copy_bundle_assets.js` が配置する `dist/bundled/`）に固定する。
+    // このモジュールが esbuild の共有チャンクに巻き上げられた場合に末尾の
+    // `chunks/` セグメントを取り除く理由は `resolveBundleDir` を参照。
+    // 【補足】`import.meta.url` は ESM で現在のモジュールファイルの URL を得る仕組み（CommonJS の __filename 相当）。
     this.bundledSkillsDir = path.join(
       resolveBundleDir(import.meta.url),
       'bundled',
@@ -124,7 +171,14 @@ export class SkillManager {
    * resolving — callers (e.g. `matchAndActivateByPath`) can therefore wait
    * for downstream consumers like `SkillTool.refreshSkills()` to apply the
    * updated state before continuing.
-   * @returns A function to remove the listener.
+   *
+   * 日本語
+   * スキルが変化したときに呼ばれるリスナーを追加する。リスナーは Promise を返してもよく、
+   * `notifyChangeListeners` はそれを待ってから完了する。そのため呼び出し側
+   * （例: `matchAndActivateByPath`）は、`SkillTool.refreshSkills()` のような下流の利用者が
+   * 更新後の状態を反映し終えるまで待ってから処理を続けられる。
+   * 【補足】主な登録元は packages/core/src/tools/skill.ts（SkillTool）と CLI の slashCommandProcessor。
+   * @returns A function to remove the listener.（リスナーを解除する関数）
    */
   addChangeListener(
     listener: (options?: { throwOnError?: boolean }) => void | Promise<void>,
@@ -146,6 +200,16 @@ export class SkillManager {
    *
    * Returns when every listener has either resolved or hit its 30s
    * timeout, matching the disk-change path's semantics.
+   *
+   * 日本語
+   * ディスク変更以外のイベントで変更リスナーのパイプラインに再突入するための公開入口。
+   * 具体的には、ユーザーが `/skills` ダイアログで `skills.disabled` を切り替えたときに使う。
+   * `SKILL.md` ファイル自体は変わっていないので `refreshCache` は不要で、
+   * 各利用者（`SkillTool.refreshSkills`、`slashCommandProcessor` 経由のスラッシュコマンド一覧の
+   * リロード）に、更新された無効化セットで派生状態を読み直させればよい。
+   *
+   * すべてのリスナーが完了するか 30 秒のタイムアウトに達した時点で戻る。
+   * これはディスク変更経路と同じ意味論である。
    */
   async notifyConfigChanged(): Promise<void> {
     await this.notifyChangeListeners();
@@ -166,6 +230,19 @@ export class SkillManager {
    * fire-and-forget listener), doubling CommandService rebuild cost per
    * save. Listeners that DON'T reload commands are unaffected — they
    * still fire normally.
+   *
+   * 日本語
+   * 次の `notifyChangeListeners()`（通常は `notifyConfigChanged` 経由）に対し、
+   * 副作用としてスラッシュコマンド群をリロードするはずの呼び出し先はそれをスキップすべきだと伝える。
+   * 呼び出し元がすでにその処理を明示的に済ませているため。一回限りで、次の
+   * `consumeSlashReloadSuppression()` で消費され `false` に戻る。
+   *
+   * `/skills` ダイアログが使う。ダイアログは `SkillTool.refreshSkills` が依存する
+   * プロバイダー登録順序を保証するため、`notifyConfigChanged()` の「前に」`reloadCommands()` を呼ぶ。
+   * このシグナルが無いと、`slashCommandProcessor` の変更リスナーが 2 回目の `reloadCommands()` を
+   * 起動してしまい（1 回はダイアログが await し、もう 1 回は fire-and-forget のリスナーが放置する）、
+   * 保存ごとの CommandService 再構築コストが倍になる。コマンドをリロードしないリスナーは
+   * 影響を受けず、通常どおり発火する。
    */
   suppressNextSlashReload(): void {
     this.slashReloadSuppressed = true;
@@ -175,6 +252,10 @@ export class SkillManager {
    * Read-and-clear: returns `true` exactly once if the suppression flag
    * was set, then resets it. Listeners that opt into respecting the
    * signal call this in their handler.
+   *
+   * 日本語
+   * 読み取りと同時にクリアする: 抑制フラグが立っていればちょうど 1 回だけ `true` を返し、
+   * フラグをリセットする。このシグナルを尊重するリスナーはハンドラー内でこれを呼ぶ。
    */
   consumeSlashReloadSuppression(): boolean {
     if (this.slashReloadSuppressed) {
@@ -199,6 +280,19 @@ export class SkillManager {
    * cost since per-subagent SkillTool instances each register one.
    * `allSettled` (not `Promise.all`) so a single listener throwing
    * still lets the others finish.
+   *
+   * 日本語
+   * 登録済みの全変更リスナーに通知し、返された Promise を待つ。同期リスナーは即座に完了する。
+   * 非同期リスナー（例: `SkillTool.refreshSkills`）は下流の検証状態が更新されるまで
+   * アクティベーションのパイプラインを保持するので、インラインのアクティベーション通知
+   * （reminder）が追加される時点では、ランタイムは新たに有効化されたスキルを受け付ける状態になっている。
+   *
+   * リスナーは `Promise.allSettled` で並列実行される。各リスナーは独立した読み取り
+   * （共有レジストリから自分の派生状態を再構築するだけ）であり、以前のように直列化すると
+   * `matchAndActivateByPaths` の所要時間が登録リスナー数に比例して増えていた。
+   * サブエージェントごとの SkillTool インスタンスがそれぞれ 1 つ登録するため、これは実害のあるコストだった。
+   * `Promise.all` ではなく `allSettled` を使うのは、1 つのリスナーが例外を投げても
+   * 他のリスナーを最後まで走らせるため。
    */
   private async notifyChangeListeners(options?: {
     throwOnError?: boolean;
@@ -211,7 +305,16 @@ export class SkillManager {
     // caller, so dropping a slow listener after the timeout is the
     // best-effort behavior — the listener can still finish later, it
     // just no longer holds up the activation reminder.
+    //
+    // 日本語
+    // 各リスナーの待ち時間を 30 秒で打ち切る。これが無いと、ハングしたリスナー
+    // （例: 遅いスキル再読み込みで止まった `SkillTool.refreshSkills`）が
+    // `matchAndActivateByPaths` と `refreshCache` を永久に停止させてしまう。
+    // アクティベーションレジストリ自体は呼び出し元ですでに同期的に更新済みなので、
+    // タイムアウト後に遅いリスナーを待たずに進むのはベストエフォートの振る舞いとして妥当。
+    // リスナーは後で完了してもよく、単にアクティベーション通知を足止めしなくなるだけ。
     const TIMEOUT_MS = 30_000;
+    // 【補足】Promise.race で「本来の処理」と「タイムアウトで reject する Promise」を競争させる定番パターン。
     const withTimeout = (p: Promise<unknown>): Promise<unknown> => {
       // Capture the timer handle in the outer scope so the `.finally`
       // can clear it once the race settles. Without the clear, every
@@ -219,6 +322,12 @@ export class SkillManager {
       // `unref()` keeps it from blocking process exit but vitest's
       // open-handle diagnostic and any tooling that snapshots the active
       // handle set still see the pile-up under high-frequency activation.
+      //
+      // 日本語
+      // タイマーハンドルを外側のスコープに保持し、競争が決着したら `.finally` で解除できるようにする。
+      // 解除しないと、リスナーが勝つたびに 30 秒の保留タイマーが残ってしまう。
+      // `unref()` によりプロセス終了は妨げないが、vitest の open-handle 診断や
+      // アクティブハンドルを列挙するツールには、頻繁なアクティベーション時に積み上がりが見えてしまう。
       let timerId: ReturnType<typeof setTimeout> | undefined;
       const timeoutPromise = new Promise((_, reject) => {
         timerId = setTimeout(
@@ -237,6 +346,8 @@ export class SkillManager {
         if (timerId !== undefined) clearTimeout(timerId);
       });
     };
+    // 【補足】`Promise.resolve().then(...)` で包むことで、同期リスナーが同期的に throw しても
+    // reject された Promise として扱われ、allSettled で他のリスナーと同様に集約される。
     const results = await Promise.allSettled(
       Array.from(this.changeListeners).map((listener) =>
         withTimeout(
@@ -263,7 +374,8 @@ export class SkillManager {
 
   /**
    * Gets any parse errors that occurred during skill loading.
-   * @returns Map of skill paths to their parse errors.
+   * （スキル読み込み中に発生した解析エラーを取得する。）
+   * @returns Map of skill paths to their parse errors.（スキルのパス → 解析エラーの Map。内部 Map のコピーを返す）
    */
   getParseErrors(): Map<string, SkillError> {
     return new Map(this.parseErrors);
@@ -272,17 +384,23 @@ export class SkillManager {
   /**
    * Lists all available skills.
    *
-   * @param options - Filtering options
-   * @returns Array of skill configurations
+   * 日本語
+   * 利用可能な全スキルを一覧する。キャッシュが無い（または force 指定）場合は
+   * refreshCache() でディスクを走査してから返す。
+   *
+   * @param options - Filtering options（絞り込みオプション: level / force）
+   * @returns Array of skill configurations（スキル設定の配列。名前のアルファベット順）
    */
   async listSkills(options: ListSkillsOptions = {}): Promise<SkillConfig[]> {
     debugLogger.debug(
       `Listing skills${options.level ? ` at level: ${options.level}` : ''}${options.force ? ' (forced refresh)' : ''}`,
     );
     // Check if we should use cache or force refresh
+    // キャッシュを使うか、強制リフレッシュするかを判定する
     const shouldUseCache = !options.force && this.skillsCache !== null;
 
     // Initialize cache if it doesn't exist or we're forcing a refresh
+    // キャッシュが存在しないか強制リフレッシュの場合はキャッシュを初期化する
     if (!shouldUseCache) {
       debugLogger.debug('Cache miss or force refresh, reloading skills');
       await this.refreshCache();
@@ -301,22 +419,31 @@ export class SkillManager {
    * Status and diagnostics callers must use this method instead of
    * `listSkills()` so a read-only request cannot turn a cold cache into a
    * filesystem scan. `null` means no refresh has committed yet.
+   *
+   * 日本語
+   * 探索（discovery）を起動せずに、現在確定済みのキャッシュを返す。
+   *
+   * ステータス表示や診断系の呼び出し元は `listSkills()` ではなくこのメソッドを使うこと。
+   * そうすれば読み取り専用のリクエストが、空のキャッシュをきっかけにファイルシステム走査を
+   * 起こしてしまうことがない。`null` はまだ一度もリフレッシュが確定していないことを意味する。
    */
   getCachedSkills(level?: SkillLevel): SkillConfig[] | null {
     if (this.skillsCache === null) return null;
     return this.collectCachedSkills(level);
   }
 
-  /** Whether missing entries in the current cache might be discovery failures. */
+  /** Whether missing entries in the current cache might be discovery failures. （現在のキャッシュに無いエントリが、探索失敗によるものである可能性があるか） */
   hasDiscoveryErrors(): boolean {
     return this.discoveryHasErrors;
   }
 
-  /** Whether discovery could not read every enabled source. */
+  /** Whether discovery could not read every enabled source. （探索時に、有効な読み込み元の一部を読めなかったか） */
   hasDiscoveryReadErrors(): boolean {
     return this.discoveryHasReadErrors;
   }
 
+  // 【補足】キャッシュ済みスキルを優先順位に従って重複排除し、名前順で返す内部ヘルパー。
+  // listSkills() と getCachedSkills() の共通処理。
   private collectCachedSkills(level?: SkillLevel): SkillConfig[] {
     const skills: SkillConfig[] = [];
     const seenNames = new Set<string>();
@@ -325,6 +452,7 @@ export class SkillManager {
       : ['project', 'user', 'extension', 'bundled'];
 
     // Collect skills from each level (precedence: project > user > extension > bundled)
+    // 各レベルからスキルを収集する（優先順位: project > user > extension > bundled）
     for (const level of levelsToCheck) {
       const levelSkills = this.skillsCache?.get(level) || [];
       debugLogger.debug(
@@ -332,6 +460,7 @@ export class SkillManager {
       );
 
       for (const skill of levelSkills) {
+        // 【補足】同梱スキル 'generated-ui' は設定で有効化されていない限り一覧から除外する。
         if (
           level === 'bundled' &&
           skill.name === 'generated-ui' &&
@@ -339,6 +468,7 @@ export class SkillManager {
         )
           continue;
         // Skip if we've already seen this name (precedence: project > user > extension > bundled)
+        // すでに同じ名前を見ていればスキップする（先に処理した高優先レベルが勝つ）
         if (seenNames.has(skill.name)) {
           debugLogger.debug(
             `Skipping duplicate skill: ${skill.name} (${level})`,
@@ -356,6 +486,12 @@ export class SkillManager {
     // layer (skillsCommand). Keeping listSkills() name-sorted means
     // programmatic consumers — notably SkillTool's model-facing
     // `<available_skills>` description — are not reordered by priority.
+    //
+    // 日本語
+    // 常に安定したアルファベット順で返す。`priority:` が影響するのは `/skills` の一覧表示だけで、
+    // そちらは表示層（skillsCommand）で独自に優先度ソートする。listSkills() を名前順に保つことで、
+    // プログラム的な利用者（特に SkillTool がモデル向けに作る `<available_skills>` の説明文）が
+    // 優先度によって並べ替えられないようにしている。
     skills.sort((a, b) => a.name.localeCompare(b.name));
     return skills;
   }
@@ -365,9 +501,13 @@ export class SkillManager {
    * If level is specified, only searches that level.
    * If level is omitted, searches in precedence order: project > user > extension > bundled.
    *
-   * @param name - Name of the skill to load
-   * @param level - Optional level to limit search to
-   * @returns SkillConfig or null if not found
+   * 日本語
+   * 名前でスキル設定を読み込む。level を指定した場合はそのレベルだけを探す。
+   * 省略した場合は優先順位 project > user > extension > bundled の順に探す。
+   *
+   * @param name - Name of the skill to load（読み込むスキル名）
+   * @param level - Optional level to limit search to（探索を限定するレベル。省略可）
+   * @returns SkillConfig or null if not found（見つからなければ null）
    */
   async loadSkill(
     name: string,
@@ -388,6 +528,7 @@ export class SkillManager {
     }
 
     // Try project level first
+    // まず project レベルを試す
     const projectSkill = await this.findSkillByNameAtLevel(name, 'project');
     if (projectSkill) {
       debugLogger.debug(`Found skill ${name} at project level`);
@@ -395,6 +536,7 @@ export class SkillManager {
     }
 
     // Try user level
+    // 次に user レベルを試す
     const userSkill = await this.findSkillByNameAtLevel(name, 'user');
     if (userSkill) {
       debugLogger.debug(`Found skill ${name} at user level`);
@@ -402,6 +544,7 @@ export class SkillManager {
     }
 
     // Try extension level
+    // 次に extension（拡張機能）レベルを試す
     const extensionSkill = await this.findSkillByNameAtLevel(name, 'extension');
     if (extensionSkill) {
       debugLogger.debug(`Found skill ${name} at extension level`);
@@ -409,6 +552,7 @@ export class SkillManager {
     }
 
     // Try bundled level (lowest precedence)
+    // 最後に bundled（同梱）レベルを試す（最も優先度が低い）
     const bundledSkill = await this.findSkillByNameAtLevel(name, 'bundled');
     if (bundledSkill) {
       debugLogger.debug(`Found skill ${name} at bundled level`);
@@ -424,9 +568,15 @@ export class SkillManager {
    * Loads a skill with its full content, ready for runtime use.
    * This includes loading additional files from the skill directory.
    *
-   * @param name - Name of the skill to load
-   * @param level - Optional level to limit search to
-   * @returns SkillConfig or null if not found
+   * 日本語
+   * 実行時（runtime）にそのまま使える完全な内容付きでスキルを読み込む。
+   * スキルディレクトリ内の追加ファイルの読み込みも含む。
+   * 【注意: 実装との差異】現在の実装は loadSkill() / ターンスナップショットから SkillConfig を返すだけで、
+   * 追加ファイルを読み込む処理は見当たらない。
+   *
+   * @param name - Name of the skill to load（読み込むスキル名）
+   * @param level - Optional level to limit search to（探索を限定するレベル。省略可）
+   * @returns SkillConfig or null if not found（見つからなければ null）
    */
   async loadSkillForRuntime(
     name: string,
@@ -435,6 +585,10 @@ export class SkillManager {
     debugLogger.debug(
       `Loading skill for runtime: ${name}${level ? ` at level: ${level}` : ''}`,
     );
+    // 【補足】現在のターンにスキルのスナップショット（turn-skill-snapshot.ts）が固定されていれば、
+    // ディスクではなくそのスナップショットから解決する。ターン途中でスキルが変更されても、
+    // モデルに提示した一覧と実際に実行されるスキルが食い違わないようにするため。
+    // スナップショットに無い名前は bundled レベルだけフォールバックで探す。
     const snapshot = getTurnSkillSnapshot();
     if (snapshot) {
       const pinned = snapshot.skills.find((skill) => skill.name === name);
@@ -458,8 +612,11 @@ export class SkillManager {
   /**
    * Validates a skill configuration.
    *
-   * @param config - Configuration to validate
-   * @returns Validation result
+   * 日本語
+   * スキル設定を検証する（実処理は skill-load.ts の validateConfig に委譲）。
+   *
+   * @param config - Configuration to validate（検証対象の設定。Partial なので一部フィールドだけでもよい）
+   * @returns Validation result（検証結果）
    */
   validateConfig(config: Partial<SkillConfig>): SkillValidationResult {
     return validateConfig(config);
@@ -467,13 +624,27 @@ export class SkillManager {
 
   /**
    * Refreshes the skills cache by loading all skills from disk.
+   *
+   * 日本語
+   * ディスクから全スキルを読み込み直してスキルキャッシュを更新する。
+   * 【補足】処理の流れ:
+   *  1. 各レベル（セーフモードなら bundled のみ）を並列に走査してスキル一覧を作る
+   *  2. 新しいキャッシュと探索エラー状態をまとめて公開する
+   *  3. `paths:` 付き条件スキル用の SkillActivationRegistry を作り直す
+   *  4. 変更リスナーへ通知する
+   * 呼び出し元: startWatching()、ファイル監視のデバウンス後、listSkills()、
+   * packages/cli/src/config/extension-runtime-reload.ts など。
    */
   async refreshCache(options?: { throwOnError?: boolean }): Promise<void> {
     debugLogger.info('Refreshing skills cache...');
+    // 【補足】新しいキャッシュはローカル変数で組み立て、最後に一括で this.skillsCache に代入する。
+    // 走査途中の不完全な状態が他の呼び出しから見えないようにするため。
     const skillsCache = new Map<SkillLevel, SkillConfig[]>();
     this.parseErrors.clear();
     let discoveryHasErrors = false;
     let discoveryHasReadErrors = false;
+    // 【補足】探索中のエラー通知用コールバック。解析エラー（PARSE_ERROR）は「読めたが中身が不正」なので
+    // discoveryHasErrors だけを立て、それ以外（読み取り失敗など）は discoveryHasReadErrors も立てる。
     const onDiscoveryError = (error?: unknown) => {
       discoveryHasErrors = true;
       if (
@@ -487,6 +658,7 @@ export class SkillManager {
     };
 
     // Safe mode: only load bundled (system) skills
+    // セーフモードでは bundled（システム）スキルだけを読み込む
     const levels: SkillLevel[] = this.config.isSafeMode()
       ? ['bundled']
       : ['project', 'user', 'extension', 'bundled'];
@@ -496,6 +668,13 @@ export class SkillManager {
     // does not nuke the other three. Each level's own internal loop is
     // already error-isolated per skill — this guard catches errors that
     // bubble up to the level boundary.
+    //
+    // 日本語
+    // allSettled を使い、あるレベルでの回復不能なエラー（例: FS のハング、権限拒否、
+    // 削除された設定ディレクトリでの OS レベルの ENOENT）が他の 3 レベルを巻き込まないようにする。
+    // 各レベル内部のループはすでにスキル単位でエラーを隔離しており、ここではレベル境界まで
+    // 伝播してきたエラーを捕捉する。
+    // 【補足】`as const` はタプル型 readonly [SkillLevel, SkillConfig[]] として推論させるための指定。
     const settled = await Promise.allSettled(
       levels.map(async (level) => {
         const levelSkills = await this.listSkillsAtLevel(
@@ -526,6 +705,7 @@ export class SkillManager {
     }
 
     // Publish completeness with the cache produced by this scan.
+    // この走査で作ったキャッシュと一緒に、探索が完全だったかどうかの情報も公開する。
     this.discoveryHasErrors = discoveryHasErrors;
     this.discoveryHasReadErrors = discoveryHasReadErrors;
     this.skillsCache = skillsCache;
@@ -545,6 +725,21 @@ export class SkillManager {
     //    SkillTool listing entirely, so allowing path activation would only
     //    emit a misleading "<skill> is now available" reminder for a skill
     //    the model cannot then invoke.
+    //
+    // 日本語
+    // 新たに追加・削除された `paths:` フロントマター（frontmatter）が反映されるよう、
+    // アクティベーションレジストリを作り直す。以前のアクティベーション状態はリロードを跨いで引き継がれない。
+    //
+    // スキルがレジストリに入る前に 2 つのフィルターがかかる:
+    //
+    // 1. `listSkills()` と同じ優先順位（project > user > extension > bundled）でレベル間の重複を排除する。
+    //    これが無いと、隠された（下位レベルの）同名コピーの `paths` glob によって、
+    //    触れたファイルが表に見えている（上位レベルの）スキル自身の glob に一致しなくても、
+    //    そのスキルが "active" に切り替わってしまう。
+    //
+    // 2. `disable-model-invocation` のスキルを除外する。これらは SkillTool の一覧から完全に隠されているので、
+    //    パスによるアクティベーションを許すと、モデルが呼び出せないスキルについて
+    //    「<skill> が利用可能になった」という誤解を招くリマインダーを出すだけになる。
     const seenForActivation = new Set<string>();
     const eligibleForActivation: SkillConfig[] = [];
     for (const level of levels) {
@@ -561,6 +756,12 @@ export class SkillManager {
     // `/skills` UI) instead of only landing in debug logs. Otherwise
     // an author who wrote `src/***/file.tsx` sees a permanent "gated
     // by path-based activation" error with no actionable diagnostic.
+    //
+    // 日本語
+    // picomatch の glob コンパイル失敗を parseErrors 経由で表に出し、不正な `paths:` glob が
+    // debug ログだけでなく `getParseErrors()`（およびその先の `/skills` UI）に表示されるようにする。
+    // そうしないと、`src/***/file.tsx` と書いた作者には「パスベースのアクティベーションで制限中」
+    // というエラーがずっと出るだけで、対処の手がかりとなる診断が得られない。
     this.activationRegistry = new SkillActivationRegistry(
       conditional,
       this.config.getProjectRoot(),
@@ -595,6 +796,12 @@ export class SkillManager {
    * listing. Unconditional skills are always eligible; conditional skills
    * become eligible only after a tool invocation touches a file matching
    * their `paths:` globs.
+   *
+   * 日本語
+   * 指定スキルが現在 SkillTool の一覧に出せる状態かどうか。無条件スキルは常に対象。
+   * 条件付きスキルは、ツール呼び出しが `paths:` glob に一致するファイルに触れて初めて対象になる。
+   * 【補足】liveOnly が true でなければ、ターン単位のアクティベーション（turn-skill-snapshot.ts）を優先し、
+   * 無ければ常駐の activationRegistry を参照する。
    */
   isSkillActive(skill: SkillConfig, liveOnly?: boolean): boolean {
     if (!skill.paths || skill.paths.length === 0) return true;
@@ -619,6 +826,17 @@ export class SkillManager {
    * invocation finishes against the registry it started with, so a
    * returned name is consistent with the listener state that's about to
    * be observed.
+   *
+   * 日本語
+   * `paths:` glob が `filePath` に一致する条件付きスキルをアクティブにする。
+   * 戻り値はこの呼び出しで新たにアクティブになったスキル名。1 つ以上アクティブになると、
+   * 変更リスナーに通知してその完了を待つ。そのためこのメソッドが完了した時点で、
+   * 下流の利用者（特に検証状態を更新する `SkillTool.refreshSkills`）は新しい状態を反映済みであり、
+   * 呼び出し元は古い検証データと競合することなく同じターン内でアクティベーションを告知できる。
+   *
+   * アクティベーションレジストリの参照は呼び出し開始時に取得する。並行する `refreshCache` が
+   * 途中でレジストリを作り直しても、この呼び出しは開始時のレジストリに対して処理を終えるので、
+   * 返される名前はこれから観測されるリスナー状態と整合する。
    */
   async matchAndActivateByPath(filePath: string): Promise<string[]> {
     return this.matchAndActivateByPaths([filePath]);
@@ -630,6 +848,14 @@ export class SkillManager {
    * all of them. Used by `coreToolScheduler` so a single tool call that
    * names N paths (e.g. ripGrep with multiple `paths:` entries) does not
    * trigger N successive `SkillTool.refreshSkills` listener round-trips.
+   *
+   * 日本語
+   * {@link matchAndActivateByPath} のバッチ版: 複数のファイルパスについてスキルをアクティブにし、
+   * 変更リスナーは全体でちょうど 1 回だけ発火させる。`coreToolScheduler` が使い、
+   * N 個のパスを指定する 1 回のツール呼び出し（例: 複数の `paths:` を持つ ripGrep）が
+   * `SkillTool.refreshSkills` リスナーの往復を N 回連続で起こさないようにする。
+   * 【補足】ターン単位のレジストリ（turnRegistry）を使っている場合はリスナー通知をしない。
+   * ターンスナップショット側で状態が管理されるため。
    */
   async matchAndActivateByPaths(
     filePaths: readonly string[],
@@ -652,13 +878,16 @@ export class SkillManager {
     return Array.from(newlyAcrossPaths);
   }
 
-  /** Names of all conditional skills activated so far (read-only snapshot). */
+  /** Names of all conditional skills activated so far (read-only snapshot). （これまでにアクティブ化された条件付きスキル名の読み取り専用スナップショット） */
   getActivatedSkillNames(): ReadonlySet<string> {
     return this.activationRegistry?.getActivatedNames() ?? new Set();
   }
 
   /**
    * Starts watching skill directories for changes.
+   * （スキルディレクトリの変更監視を開始する。）
+   * 【補足】bare モードでは監視を始めずキャッシュ更新だけ行う。通常時は
+   * ユーザースキルディレクトリを作成 → キャッシュ更新 → キャッシュ内容に基づき監視対象を設定、の順。
    */
   async startWatching(): Promise<void> {
     if (this.watchStarted) {
@@ -684,6 +913,7 @@ export class SkillManager {
 
   /**
    * Stops watching skill directories for changes.
+   * （スキルディレクトリの変更監視を停止する。保留中のデバウンスタイマーも解除する。）
    */
   stopWatching(): void {
     debugLogger.info('Stopping skill directory watchers...');
@@ -704,10 +934,13 @@ export class SkillManager {
   /**
    * Parses a SKILL.md file and returns the configuration.
    *
-   * @param filePath - Path to the SKILL.md file
-   * @param level - Storage level
+   * 日本語
+   * SKILL.md ファイルを解析して設定を返す。
+   *
+   * @param filePath - Path to the SKILL.md file（SKILL.md のパス）
+   * @param level - Storage level（保存レベル）
    * @returns SkillConfig
-   * @throws SkillError if parsing fails
+   * @throws SkillError if parsing fails（解析に失敗した場合）
    */
   parseSkillFile(filePath: string, level: SkillLevel): Promise<SkillConfig> {
     return this.parseSkillFileInternal(filePath, level);
@@ -715,6 +948,7 @@ export class SkillManager {
 
   /**
    * Internal implementation of skill file parsing.
+   * （スキルファイル解析の内部実装。読み込み失敗は FILE_ERROR として parseErrors に記録して投げ直す。）
    */
   private async parseSkillFileInternal(
     filePath: string,
@@ -744,11 +978,18 @@ export class SkillManager {
   /**
    * Parses skill content from a string.
    *
-   * @param content - File content
-   * @param filePath - File path for error reporting
-   * @param level - Storage level
+   * 日本語
+   * 文字列からスキル内容を解析する。
+   * 【補足】SKILL.md は「`---` で囲んだ YAML フロントマター + Markdown 本文」の形式。
+   * フロントマターから name / description（必須）と各種オプション項目を取り出し、
+   * 本文はスキル呼び出し時にモデルへ渡される指示文（body）になる。
+   * packages/cli/src/serve/workspace-skill-management.ts からも直接呼ばれる。
+   *
+   * @param content - File content（ファイル内容）
+   * @param filePath - File path for error reporting（エラー報告用のファイルパス）
+   * @param level - Storage level（保存レベル）
    * @returns SkillConfig
-   * @throws SkillError if parsing fails
+   * @throws SkillError if parsing fails（解析に失敗した場合）
    */
   parseSkillContent(
     content: string,
@@ -759,6 +1000,8 @@ export class SkillManager {
       const normalizedContent = normalizeContent(content);
 
       // Split frontmatter and content
+      // フロントマターと本文を分割する
+      // 【補足】グループ 1 = `---` と `---` の間の YAML、グループ 2 = それ以降の本文。
       const frontmatterRegex = /^---\n([\s\S]*?)\n---(?:\n|$)([\s\S]*)$/;
       const match = normalizedContent.match(frontmatterRegex);
 
@@ -766,12 +1009,15 @@ export class SkillManager {
         throw new Error('Invalid format: missing YAML frontmatter');
       }
 
+      // 【補足】配列の分割代入。先頭（マッチ全体）を読み飛ばし、2 番目と 3 番目を取り出す。
       const [, frontmatterYaml, body] = match;
 
       // Parse YAML frontmatter
+      // YAML フロントマターを解析する
       const frontmatter = parseYaml(frontmatterYaml) as Record<string, unknown>;
 
       // Extract required fields
+      // 必須フィールドを取り出す
       const nameRaw = frontmatter['name'];
       const descriptionRaw = frontmatter['description'];
 
@@ -784,17 +1030,23 @@ export class SkillManager {
       }
 
       // Convert to strings
+      // 文字列に変換する
       const name = String(nameRaw);
       // Reject unsafe names early — the value flows into the SkillTool
       // description, schema enums, and the path-activation
       // <system-reminder>, all of which the model treats as trusted text.
+      // 安全でない名前を早期に拒否する。この値は SkillTool の説明文、スキーマの enum、
+      // パスアクティベーションの <system-reminder> に流れ込み、モデルはそれらを信頼できるテキストとして扱うため
+      // （プロンプトインジェクション対策）。
       validateSkillName(name);
       const description = String(descriptionRaw);
 
       // Extract optional fields
+      // 任意フィールドを取り出す
       const allowedTools = parseAllowedToolsField(frontmatter);
 
       // Extract hooks configuration
+      // フック設定を取り出す
       let hooks: SkillHooksSettings | undefined;
       const hooksRaw = frontmatter['hooks'];
       if (
@@ -807,12 +1059,15 @@ export class SkillManager {
       }
 
       // Set skillRoot to the directory containing SKILL.md
+      // skillRoot には SKILL.md を含むディレクトリを設定する
       const skillRoot = path.dirname(filePath);
       // Extract optional model field
+      // 任意の model フィールドを取り出す
       const model = parseModelField(frontmatter);
 
       // Extract argument-hint, when_to_use, disable-model-invocation, and
       // user-invocable
+      // argument-hint、when_to_use、disable-model-invocation、user-invocable を取り出す
       const argumentHint =
         typeof frontmatter['argument-hint'] === 'string'
           ? frontmatter['argument-hint']
@@ -822,6 +1077,7 @@ export class SkillManager {
           ? frontmatter['when_to_use']
           : undefined;
       const disableModelInvocationRaw = frontmatter['disable-model-invocation'];
+      // 【補足】YAML の真偽値 true と文字列 'true' の両方を受け付け、それ以外は undefined（未指定扱い）にする。
       const disableModelInvocation =
         disableModelInvocationRaw === true ||
         disableModelInvocationRaw === 'true'
@@ -831,12 +1087,19 @@ export class SkillManager {
 
       // Optional `paths` frontmatter: glob patterns that gate when this skill
       // is offered to the model (conditional skill).
+      // 任意の `paths` フロントマター: このスキルをいつモデルに提示するかを制御する glob パターン
+      // （条件付きスキル）。
       const paths = parsePathsField(frontmatter);
 
       // Optional `priority` frontmatter: higher values sort first.
       // Pass our own logger so the warning is tagged [SKILL_MANAGER]
       // rather than [SKILL_LOAD] — matches the namespace of the rest of
       // the project/user/bundled parse path.
+      //
+      // 日本語
+      // 任意の `priority` フロントマター: 値が大きいほど先に並ぶ。
+      // 警告に [SKILL_LOAD] ではなく [SKILL_MANAGER] のタグが付くよう、自前のロガーを渡す。
+      // project/user/bundled の解析経路の他の部分と名前空間を揃えるため。
       const priority = parsePriorityField(frontmatter, filePath, (msg) =>
         debugLogger.warn(msg),
       );
@@ -860,6 +1123,7 @@ export class SkillManager {
       };
 
       // Validate the parsed configuration
+      // 解析済みの設定を検証する
       const validation = this.validateConfig(config);
       if (!validation.isValid) {
         throw new Error(`Validation failed: ${validation.errors.join(', ')}`);
@@ -870,6 +1134,9 @@ export class SkillManager {
       );
       return config;
     } catch (error) {
+      // 【補足】try 内のあらゆる失敗（形式不正・必須欠落・検証失敗・YAML エラー）を PARSE_ERROR の
+      // SkillError に包み直し、parseErrors に記録してから投げる。
+      // refreshCache() の onDiscoveryError はこのコードを見て「読めたが不正」と判定する。
       const skillError = new SkillError(
         `Failed to parse skill file: ${error instanceof Error ? error.message : 'Unknown error'}`,
         SkillErrorCode.PARSE_ERROR,
@@ -882,8 +1149,13 @@ export class SkillManager {
   /**
    * Parses hooks configuration from frontmatter.
    *
-   * @param hooksRaw - Raw hooks object from frontmatter
-   * @returns Parsed SkillHooksSettings
+   * 日本語
+   * フロントマターからフック設定を解析する。
+   * 【補足】想定する形は `hooks: { <イベント名>: [ { matcher?, hooks: [ {type, ...} ] } ] }`。
+   * 不正な要素は例外にせず警告ログを出して読み飛ばす（スキル全体を無効にしないため）。
+   *
+   * @param hooksRaw - Raw hooks object from frontmatter（フロントマター上の生の hooks オブジェクト）
+   * @returns Parsed SkillHooksSettings（解析済みのフック設定）
    */
   private parseHooksConfig(
     hooksRaw: Record<string, unknown>,
@@ -891,16 +1163,19 @@ export class SkillManager {
     const hooks: SkillHooksSettings = {};
 
     // Get valid hook event names
+    // 有効なフックイベント名の一覧を取得する
     const validEvents = Object.values(HookEventName);
 
     for (const [eventName, matchersRaw] of Object.entries(hooksRaw)) {
       // Validate event name
+      // イベント名を検証する
       if (!validEvents.includes(eventName as HookEventName)) {
         debugLogger.warn(`Unknown hook event: ${eventName}, skipping`);
         continue;
       }
 
       // Parse matchers array
+      // matcher の配列を解析する
       if (!Array.isArray(matchersRaw)) {
         debugLogger.warn(`Hooks for ${eventName} must be an array, skipping`);
         continue;
@@ -931,8 +1206,14 @@ export class SkillManager {
   /**
    * Parses a single hook matcher configuration.
    *
-   * @param matcher - Raw matcher object
-   * @returns HookDefinition or null if invalid
+   * 日本語
+   * 1 つのフック matcher 設定を解析する。type が 'command'（シェルコマンド実行）または
+   * 'http'（HTTP 呼び出し）のフックだけを受け付ける。
+   * 【補足】ここでは `as` による型アサーション（Java のキャストに近いが実行時検査は無い）で
+   * 値を詰めているだけで、各フィールドの型の厳密な検証はしていない。
+   *
+   * @param matcher - Raw matcher object（生の matcher オブジェクト）
+   * @returns HookDefinition or null if invalid（不正なら null）
    */
   private parseHookMatcher(
     matcher: Record<string, unknown>,
@@ -992,8 +1273,16 @@ export class SkillManager {
   /**
    * Gets the base directory for skills at a specific level.
    *
-   * @param level - Storage level
-   * @returns Absolute directory paths
+   * 日本語
+   * 指定レベルのスキルのベースディレクトリを取得する。
+   * 【補足】
+   * - project: `<projectRoot>/<.qwen 等のプロバイダー設定ディレクトリ>/skills`（複数）
+   * - user: `~/.qwen/skills` 等 + 設定で追加されたカスタムディレクトリ
+   * - bundled: パッケージ同梱の `dist/bundled`
+   * - extension: ベースディレクトリを持たないので例外
+   *
+   * @param level - Storage level（保存レベル）
+   * @returns Absolute directory paths（絶対パスの配列）
    */
   getSkillsBaseDirs(level: SkillLevel): string[] {
     switch (level) {
@@ -1005,6 +1294,11 @@ export class SkillManager {
         // Resolve the defaults so they compare byte-equal to the path.resolve'd
         // custom dirs in the dedup below. `project` has no such comparison and
         // joins onto an already-absolute root, so it deliberately does not.
+        //
+        // 日本語
+        // 下の重複排除で path.resolve 済みのカスタムディレクトリとバイト単位で一致比較できるよう、
+        // 既定ディレクトリも resolve しておく。`project` にはそのような比較が無く、
+        // すでに絶対パスのルートに join するだけなので、意図的に resolve していない。
         const dirs = SKILL_PROVIDER_CONFIG_DIRS.map((v) =>
           path.resolve(
             v === QWEN_DIR
@@ -1041,8 +1335,12 @@ export class SkillManager {
   /**
    * Lists skills at a specific level.
    *
-   * @param level - Storage level to scan
-   * @returns Array of skill configurations
+   * 日本語
+   * 指定レベルのスキルを一覧する（ディスク走査または拡張機能からの取得）。
+   * 【補足】bare モード・設定で無効化されたレベル・「プロジェクトルート = ホーム」の project レベルは空を返す。
+   *
+   * @param level - Storage level to scan（走査する保存レベル）
+   * @returns Array of skill configurations（スキル設定の配列）
    */
   private async listSkillsAtLevel(
     level: SkillLevel,
@@ -1064,6 +1362,8 @@ export class SkillManager {
 
     // If project level is requested but project root is same as home directory,
     // return empty array to avoid conflicts between project and global skills
+    // project レベルが要求されたがプロジェクトルートがホームディレクトリと同じ場合は、
+    // project スキルとグローバル（user）スキルの衝突を避けるため空配列を返す
     if (level === 'project' && isHomeDirectory) {
       debugLogger.debug(
         'Skipping project-level skills: project root is home directory',
@@ -1081,6 +1381,11 @@ export class SkillManager {
           // non-number `priority` would silently sort at the bottom of the
           // `/skills` listing with no diagnostic. Warn here so the extension
           // author sees the same signal a SKILL.md author would.
+          //
+          // 日本語
+          // 拡張機能のスキルは parseSkillContent / validateConfig を通らないため、
+          // 数値でない `priority` は診断なしに `/skills` 一覧の最下位へ黙って並んでしまう。
+          // ここで警告し、拡張機能の作者にも SKILL.md の作者と同じシグナルが届くようにする。
           const hasInvalidPriority =
             skill.priority !== undefined &&
             (typeof skill.priority !== 'number' ||
@@ -1097,6 +1402,12 @@ export class SkillManager {
             // a skill came from. The manifest and the workspace
             // extension-skill store keep using the authored spelling;
             // `Config.isSkillEnabled` bridges the two.
+            //
+            // 日本語
+            // レジストリ上の識別名には所有者（拡張機能名）を含める。これにより `pdf` を同梱する 2 つの
+            // 拡張機能は別々の名前を提供し、読み手はスキルの出自を判別できる。マニフェストと
+            // ワークスペースの拡張スキルストアは作者が書いた表記をそのまま使い続け、
+            // `Config.isSkillEnabled` が両者の橋渡しをする。
             name: qualifySkillName(extension.name, skill.name),
             authoredName: skill.name,
             extensionName: extension.name,
@@ -1104,6 +1415,8 @@ export class SkillManager {
             // Normalize so downstream consumers reading `skill.priority`
             // (e.g. the `/skills` display sort) observe the same value
             // reflected by the warning above.
+            // 正規化して、`skill.priority` を読む下流（例: `/skills` 表示のソート）が
+            // 上の警告と同じ値（不正なら 0）を見るようにする。
             priority: hasInvalidPriority
               ? 0
               : (skill.priority as number | undefined),
@@ -1116,6 +1429,7 @@ export class SkillManager {
       return skills;
     }
 
+    // 【補足】bundled レベルは dist/bundled に加え、設定が返す generated-ui 用ディレクトリ（存在すれば）も読む。
     if (level === 'bundled') {
       const bundledDir = this.bundledSkillsDir;
       debugLogger.debug(`Loading bundled skills from: ${bundledDir}`);
@@ -1142,6 +1456,12 @@ export class SkillManager {
     // The first directory that contains a skill with a given name wins,
     // so the order defines implicit precedence (.qwen > .agent > .cursor > ...).
     // Load in parallel but fold sequentially to preserve precedence.
+    //
+    // 日本語
+    // プロバイダーディレクトリを PROVIDER_CONFIG_DIRS の順に走査する。
+    // ある名前のスキルを最初に含むディレクトリが勝つので、この順序が暗黙の優先順位
+    // （.qwen > .agent > .cursor > ...）になる。読み込みは並列に行い、畳み込み（重複排除）は
+    // 優先順位を保つため順番に行う。
     const baseDirs = this.getSkillsBaseDirs(level);
     const perDirSkills = await Promise.all(
       baseDirs.map((baseDir) => {
@@ -1168,6 +1488,10 @@ export class SkillManager {
     return skills;
   }
 
+  // 【補足】baseDir 直下の各サブディレクトリ（またはディレクトリへのシンボリックリンク）を
+  // スキルディレクトリとみなし、その中の SKILL.md を並列に解析して返す。
+  // 個々のスキルの失敗は null として捨てるので、1 つの壊れたスキルが他を巻き込まない。
+  // ディレクトリ自体が読めない場合は空配列を返す（ENOENT 以外は探索エラーとして報告）。
   async loadSkillsFromDir(
     baseDir: string,
     level: SkillLevel,
@@ -1183,6 +1507,12 @@ export class SkillManager {
       // promise settles, so the Map's insertion order reflects parse-finish
       // order, not on-disk order. Today the only consumer iterates without
       // any ordering assumption (`tools/skill.ts`); preserve that contract.
+      //
+      // 日本語
+      // 返される `loaded` 配列は Promise.all によりエントリの順序を保つが、
+      // `parseSkillFileInternal` は各 Promise の完了時に `this.parseErrors` へ書き込むので、
+      // Map の挿入順はディスク上の順ではなく解析完了順になる。現在の唯一の利用者
+      // （`tools/skill.ts`）は順序を前提とせずに走査しているので、その約束を保つこと。
       const loaded = await Promise.all(
         entries.map(async (entry) => {
           // Skip transient install artifacts (backup / staging dirs left
@@ -1195,6 +1525,15 @@ export class SkillManager {
           // anchored at the end of the entry name) so that legitimate skill
           // dirs whose names merely contain `.backup-` or `.installing-`
           // (e.g. `db.backup-2024`) are not skipped.
+          //
+          // 日本語
+          // 一時的なインストール成果物（クラッシュした再インストールが残したバックアップ／
+          // ステージング用ディレクトリ）を読み飛ばす。このフィルターが無いと、有効な SKILL.md を持つ
+          // 古い `.backup-*` 兄弟ディレクトリが重複スキルとして読み込まれ、「削除した」スキルが
+          // バックアップから復活しうる。
+          // 実際の成果物の形（エントリ名の末尾に固定した `.backup-<pid>-<timestamp>` /
+          // `.installing-<pid>-<timestamp>`）だけに一致させ、名前に `.backup-` や `.installing-` を
+          // 含むだけの正当なスキルディレクトリ（例: `db.backup-2024`）はスキップしない。
           if (
             /\.backup-\d+-\d+$/.test(entry.name) ||
             /\.installing-\d+-\d+$/.test(entry.name)
@@ -1217,6 +1556,11 @@ export class SkillManager {
           // directory. Shared with `skill-load.ts` so the two parsers
           // stay in sync. Targets pointing outside `baseDir` are
           // allowed — see `symlinkScope.ts` for the rationale.
+          //
+          // 日本語
+          // シンボリックリンクの場合は、リンク先が (a) 解決でき、(b) ディレクトリであることを確認する。
+          // `skill-load.ts` と共通化して 2 つのパーサーの挙動を揃えている。`baseDir` の外を指す
+          // リンク先も許可する（理由は `symlinkScope.ts` を参照）。
           if (isSymlink) {
             const check = await validateSymlinkTarget(skillDir);
             if (!check.ok) {
@@ -1262,6 +1606,7 @@ export class SkillManager {
         }),
       );
 
+      // 【補足】`(s): s is SkillConfig` は型ガード（type predicate）。filter 後の配列型から null を除外できる。
       return loaded.filter((s): s is SkillConfig => s !== null);
     } catch (error) {
       if (!(isNodeError(error) && error.code === 'ENOENT')) {
@@ -1272,6 +1617,7 @@ export class SkillManager {
         );
       }
       // Directory doesn't exist or can't be read
+      // ディレクトリが存在しないか読み取れない
       const errorMessage =
         error instanceof Error ? error.message : 'Unknown error';
       debugLogger.debug(
@@ -1284,9 +1630,12 @@ export class SkillManager {
   /**
    * Finds a skill by name at a specific level.
    *
-   * @param name - Name of the skill to find
-   * @param level - Storage level to search
-   * @returns SkillConfig or null if not found
+   * 日本語
+   * 指定レベルから名前でスキルを探す。
+   *
+   * @param name - Name of the skill to find（探すスキル名）
+   * @param level - Storage level to search（探索する保存レベル）
+   * @returns SkillConfig or null if not found（見つからなければ null）
    */
   private async findSkillByNameAtLevel(
     name: string,
@@ -1297,6 +1646,7 @@ export class SkillManager {
     const levelSkills = this.skillsCache?.get(level) || [];
 
     // Find the skill with matching name
+    // 名前が一致するスキルを探す（無効化された bundled の generated-ui は除外）
     return (
       levelSkills.find(
         (skill) =>
@@ -1310,6 +1660,9 @@ export class SkillManager {
 
   /**
    * Ensures the cache is populated for a specific level without loading other levels.
+   * （他のレベルを読み込まずに、指定レベルのキャッシュだけが埋まっていることを保証する。）
+   * 【補足】ここでは skillsCache を部分的に作るため、refreshCache() 前でも getCachedSkills() が
+   * null 以外を返しうる点に注意。
    */
   private async ensureLevelCache(level: SkillLevel): Promise<void> {
     if (!this.skillsCache) {
@@ -1325,6 +1678,13 @@ export class SkillManager {
   // Only watch project and user skill directories for changes.
   // Bundled skills are immutable (shipped with the package) and extension
   // skills are managed by the extension system, so neither needs watching.
+  //
+  // 日本語
+  // 変更監視するのは project と user のスキルディレクトリだけ。
+  // bundled スキルは不変（パッケージに同梱）で、extension スキルは拡張機能システムが管理するため、
+  // どちらも監視は不要。
+  // 【補足】現在存在するディレクトリだけを監視対象とし、対象外になったウォッチャーは閉じ、
+  // 新たな対象にはウォッチャーを追加する（差分更新）。イベントはすべて scheduleRefresh() へ流す。
   private updateWatchersFromCache(): void {
     if (this.config.getBareMode()) {
       return;
@@ -1378,6 +1738,8 @@ export class SkillManager {
     }
   }
 
+  // 【補足】デバウンス（debounce）: 短時間に連続するファイルイベントを 150ms 待ってまとめ、
+  // 1 回の refreshCache() + 監視対象の更新にする。
   private scheduleRefresh(): void {
     if (this.refreshTimer) {
       clearTimeout(this.refreshTimer);
@@ -1389,6 +1751,7 @@ export class SkillManager {
     }, 150);
   }
 
+  // 【補足】~/.qwen/skills が無ければ作成する。監視開始時に存在しないと監視対象に入らないため。
   private async ensureUserSkillsDir(): Promise<void> {
     const baseDir = path.join(Storage.getGlobalQwenDir(), SKILLS_CONFIG_DIR);
     try {

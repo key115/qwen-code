@@ -4,29 +4,56 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: OpenTelemetry の GenAI セマンティック規約（semantic conventions）に従い、
+// 各プロバイダー形式（OpenAI 互換 / Anthropic / Gemini = @google/genai 形式。コード上は "Llm" と呼ぶ）の
+// リクエスト・レスポンスを、共通の「正規化パート（canonical part）」JSON に変換する。
+// - 入力側: extractOpenAiContent / extractAnthropicContent / extractLlmContent が
+//   gen-ai-request.ts の reportXxxRequest() → GenAiExchangeController.beginRequest() から呼ばれ、
+//   スパン属性 gen_ai.input.messages / gen_ai.system_instructions / gen_ai.tool.definitions になる。
+// - 出力側: GenAiOutputAccumulator が非ストリーミング応答やストリーミングのチャンクを蓄積し、
+//   finalize() で gen_ai.output.messages 用の JSON 文字列を返す（GenAiExchangeController が保持）。
+// - detailed-span-attributes.ts も extractLlmContent / stringifyGenAiJson を再利用する。
+// - 設計方針: 想定外の形のデータや上限（maxLength）超過は「部分的に誤った値」を出すより、
+//   属性ごと省略（undefined を返す）する。プロンプト本文は機密を含みうるため、記録するかどうかは
+//   呼び出し側（loggingContentGenerator.ts の captureContent 判定）が決める。
 import { createDebugLogger } from '../utils/debugLogger.js';
 
+// 【補足】JSON として表現可能な値の型。ユニオン型（|）と再帰的な型定義で JSON の構造をそのまま表す
+// （Java なら sealed interface の階層で表現するところを、TypeScript では型の組み合わせで書ける）。
 type JsonPrimitive = string | number | boolean | null;
 export type JsonValue = JsonPrimitive | JsonObject | JsonValue[];
 export interface JsonObject {
   [key: string]: JsonValue;
 }
 
+// 【補足】リクエストから抽出した、スパン属性に載せる 3 種類の内容。各フィールドが undefined のときは
+// 「リクエストに該当キーが無い」か「変換に失敗した」ことを意味し、対応する属性は付与されない。
 export interface GenAiContentAttributes {
   inputMessages?: JsonObject[];
   systemInstructions?: JsonObject[];
   toolDefinitions?: JsonObject[];
 }
 
+// 【補足】OTel GenAI 規約のメッセージパート。type は 'text' / 'reasoning' / 'tool_call' /
+// 'tool_call_response' / 'blob' / 'uri' / 'file' / 'refusal' / 'audio' など。
+// JsonObject を継承しているので、type 以外に任意の JSON フィールド（content, mime_type 等）を持てる。
 interface CanonicalPart extends JsonObject {
   type: string;
 }
 
+// 【補足】パート変換の結果。role が付くのは tool_result のように「このパートはメッセージ本来の
+// ロールではなく tool ロールに属する」場合で、messages() はこれを見てメッセージを分割する。
 interface PartWithRole {
   part: CanonicalPart;
   role?: string;
 }
 
+// 【補足】ストリーミング中に組み立て途中のパート。
+// - text / reasoning / refusal: content に断片を連結していく。
+// - tool_call: id / name を保持し、arguments に JSON 文字列の断片を連結していく。
+// - それ以外（完成済みパート）: value にそのまま保持する。
+// - argumentsFromStart: Anthropic の content_block_start で input が初期値として与えられた印。
+//   最初の input_json_delta が届いた時点で初期値を捨て、差分の連結に切り替える。
 interface StreamPart {
   type: string;
   content?: string;
@@ -37,12 +64,18 @@ interface StreamPart {
   value?: CanonicalPart;
 }
 
+// 【補足】1 つの応答候補（OpenAI の choice / Gemini の candidate。Anthropic は常に 1 候補）。
+// parts は Map なので挿入順が保たれ、finalize() でその順に出力される。
+// キーの例: 'text'、'tool:0'（OpenAI のツール呼び出し index）、'block:1'（Anthropic の content block index）、
+// 'part:0:text'（Gemini のチャンク内パート位置 + type）、'part:0'（完成メッセージ）。
 interface StreamCandidate {
   role: string;
   parts: Map<string, StreamPart>;
   finishReason?: string;
 }
 
+// 【補足】JSON Schema draft-07 で有効な type 名。Gemini の Type 列挙（'STRING' などの大文字）を
+// 小文字に正規化したうえで、この集合に含まれるかを normalizeSchema() で検証する。
 const DRAFT_07_TYPES = new Set([
   'array',
   'boolean',
@@ -54,6 +87,8 @@ const DRAFT_07_TYPES = new Set([
 ]);
 const debugLogger = createDebugLogger('GEN_AI_CONTENT');
 
+// 【補足】unknown をプレーンなオブジェクト（null・配列を除く）として扱えるなら Record にして返す。
+// 外部 API の応答は型が保証されないため、このファイルでは常にこうした実行時チェックを経由して読む。
 function record(value: unknown): Record<string, unknown> | undefined {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
     ? (value as Record<string, unknown>)
@@ -64,6 +99,14 @@ function string(value: unknown): string | undefined {
   return typeof value === 'string' ? value : undefined;
 }
 
+// 【補足】任意の値を JSON 互換の値へ変換する。変換できなければ undefined（＝その属性は記録しない）。
+// - NaN / Infinity、関数、symbol、bigint などは失敗扱い。配列やオブジェクトの中に 1 つでも失敗があれば全体が失敗。
+// - toJSON() を持つ値（Date など）は JSON.stringify と同様にその結果を使う。
+// - オブジェクト内の undefined プロパティは JSON.stringify と同様にスキップする。
+// - seen は「現在の再帰経路上にあるオブジェクト」。finally で外すので、同じオブジェクトが兄弟として
+//   複数回現れるのは許容し、真の循環参照だけを検出して失敗にする。
+// - Object.defineProperty を使うのは、'__proto__' のようなキーを通常代入するとプロトタイプが
+//   書き換わってしまうのを避け、必ず自分自身のプロパティとして定義するため【推測】。
 function jsonValue(
   value: unknown,
   seen: Set<object> = new Set(),
@@ -113,6 +156,8 @@ function jsonValue(
   }
 }
 
+// 【補足】MIME タイプから OTel のモダリティ（image / video / audio / document）を決める。
+// 判定できない MIME タイプでは undefined を返し、呼び出し側（geminiPart）はそのパートを変換失敗とする。
 function modality(mimeType: string | undefined): string | undefined {
   if (mimeType?.startsWith('image/')) return 'image';
   if (mimeType?.startsWith('video/')) return 'video';
@@ -127,6 +172,10 @@ function isDataUri(value: string): boolean {
   return /^data:/i.test(value);
 }
 
+// 【補足】data URI（例: "data:image/png;base64,iVBOR..."）を blob パートに変換する。
+// base64 指定の無い data URI（URL エンコードされた生データ）は扱わず undefined を返す。
+// 呼び出し側は「data URI なのに blob にできなかった」場合、そのパート全体を変換失敗とする。
+// uri.slice(5, ...) の 5 は先頭の "data:" の文字数。
 function dataUriBlob(
   uri: string,
   contentModality: string,
@@ -162,6 +211,8 @@ function uriPart(
   };
 }
 
+// 【補足】ツール呼び出しの引数を構造化する。OpenAI では arguments が JSON 文字列なのでパースを試み、
+// 壊れた JSON（ストリーミングが途中で切れた等）の場合は文字列のまま記録する。
 function parseArguments(value: unknown): JsonValue | undefined {
   if (typeof value !== 'string') return jsonValue(value);
   try {
@@ -171,6 +222,8 @@ function parseArguments(value: unknown): JsonValue | undefined {
   }
 }
 
+// 【補足】既知の変換規則が無いパートを、type を保ったまま JSON 化して透過的に記録する
+// （例: Anthropic の redacted_thinking、プロバイダー独自のパート）。type が無ければ変換失敗。
 function genericPart(
   value: Record<string, unknown>,
 ): CanonicalPart | undefined {
@@ -183,6 +236,15 @@ function genericPart(
   return { ...converted, type };
 }
 
+// 【補足】OpenAI 互換形式（Chat Completions。一部 Responses API の input_text / output_text も）の
+// コンテンツパートを正規化パートに変換する。主な対応:
+// - 文字列 / text 系 → text、reasoning / thinking 系（DeepSeek・Qwen 等の拡張）→ reasoning
+// - image_url / video_url → data URI なら blob、それ以外は uri
+// - input_audio → blob（format が mp3 なら MIME は audio/mpeg）
+// - file → file_id があれば file、file_data が data URI なら blob、スキーム付き URI なら uri、
+//   それ以外は生の base64 とみなして blob
+// - tool_result / tool_call_response → role: 'tool' 付きの tool_call_response
+// 変換できない場合は undefined（呼び出し側でメッセージ全体を失敗扱いにする）。
 function openAiPart(value: unknown): PartWithRole | undefined {
   if (typeof value === 'string') {
     return { part: { type: 'text', content: value } };
@@ -292,6 +354,10 @@ function openAiPart(value: unknown): PartWithRole | undefined {
   return part ? { part } : undefined;
 }
 
+// 【補足】Anthropic Messages API の content block を正規化パートに変換する。
+// thinking → reasoning、tool_use → tool_call（input が引数）、tool_result → role: 'tool' 付きの
+// tool_call_response、image / document は source.type が base64 なら blob、url なら uri。
+// redacted_thinking（暗号化された思考内容）は中身を解釈できないので genericPart でそのまま記録する。
 function anthropicPart(value: unknown): PartWithRole | undefined {
   if (typeof value === 'string') {
     return { part: { type: 'text', content: value } };
@@ -373,6 +439,10 @@ function anthropicPart(value: unknown): PartWithRole | undefined {
   return part ? { part } : undefined;
 }
 
+// 【補足】Gemini（@google/genai の Part 型）を正規化パートに変換する。
+// text（thought: true なら reasoning）、functionCall → tool_call、functionResponse → tool_call_response、
+// inlineData → blob、fileData → uri。MIME タイプからモダリティを決められないものや、
+// どの既知フィールドも持たず明示的な type も無いパートは変換失敗（undefined）とする。
 function geminiPart(value: unknown): PartWithRole | undefined {
   if (typeof value === 'string') {
     return { part: { type: 'text', content: value } };
@@ -452,6 +522,19 @@ function geminiPart(value: unknown): PartWithRole | undefined {
   return part ? { part } : undefined;
 }
 
+// 【補足】プロバイダー形式のメッセージ配列を正規化メッセージ（{ role, parts, name? }）の配列に変換する。
+// convertPart はプロバイダー別のパート変換関数、roleMap はロール名の正規化
+// （OpenAI の 'function' → 'tool'、Gemini の 'model' → 'assistant' など）。処理の流れ:
+//   1. 文字列のメッセージは user のテキストメッセージとみなす。role が無いメッセージは失敗。
+//   2. content（OpenAI / Anthropic）または parts（Gemini）を配列にそろえる。
+//   3. メッセージ直下の reasoning_content 等（OpenAI 互換の拡張）を先頭の reasoning パートにする。
+//   4. 各パートを変換し、パートが別ロール（tool）を要求したら flush() してメッセージを分割する。
+//      例: Anthropic の user メッセージに tool_result と text が混在 → tool と user の 2 メッセージになる。
+//   5. refusal / audio / tool_calls（OpenAI のアシスタント側ツール呼び出し）を追加する。
+//   6. role が 'tool' でパートが全て text なら tool_call_response に置き換える
+//      （OpenAI の tool メッセージは content が単なる文字列のため）。
+//   7. 1 件も出力しなかったメッセージも parts: [] で出力し、メッセージ数を保つ。
+// どこか 1 か所でも変換に失敗したら全体を undefined にする（不完全な会話履歴を記録しないため）。
 function messages(
   values: unknown,
   convertPart: (value: unknown) => PartWithRole | undefined,
@@ -481,6 +564,7 @@ function messages(
     let currentRole = role;
     let currentParts: CanonicalPart[] = [];
     let emitted = false;
+    // 【補足】溜めたパートを 1 つのメッセージとして result に確定させるクロージャ。
     const flush = () => {
       if (currentParts.length === 0) return;
       result.push({
@@ -560,6 +644,9 @@ function messages(
   return result;
 }
 
+// 【補足】システム指示（Anthropic の system、Gemini の config.systemInstruction）をパート配列に変換する。
+// 文字列・単一パート・パート配列・{ parts: [...] } のいずれも受け付ける。
+// ロール付きパート（tool_result 等）はシステム指示として不正なので失敗にする。
 function systemParts(
   value: unknown,
   convertPart: (value: unknown) => PartWithRole | undefined,
@@ -576,6 +663,8 @@ function systemParts(
   return result;
 }
 
+// 【補足】キーの順序に依存しない比較用の正準文字列を作る（{a:1,b:2} と {b:2,a:1} が同じ文字列になる）。
+// JSON Schema の enum に重複が無いか（hasUniqueValues）を判定するために使う。
 function jsonIdentity(value: JsonValue): string {
   if (Array.isArray(value)) {
     return `[${value.map(jsonIdentity).join(',')}]`;
@@ -602,6 +691,9 @@ function isValidRegex(value: string): boolean {
   }
 }
 
+// 【補足】JSON Schema の $id / $ref / $schema 用の URI 検証。空白・制御文字や不正な % エスケープを拒否し、
+// URL として解析できるかを見る。allowReference が true なら相対参照（"#/definitions/x" 等）も許すため、
+// ダミーのベース URL（example.invalid）を基準に解決する。
 function isValidUri(value: string, allowReference: boolean): boolean {
   for (let index = 0; index < value.length; index++) {
     const code = value.charCodeAt(index);
@@ -616,9 +708,18 @@ function isValidUri(value: string, allowReference: boolean): boolean {
   }
 }
 
+// 【補足】ツールの parameters スキーマを JSON Schema draft-07 として検証・正規化する。
+// - Gemini の大文字 type（'OBJECT' 等）を小文字に直す（converted は jsonValue が作った新しいコピーなので、
+//   visit() がその場で書き換えても元のリクエストオブジェクトには影響しない）。
+// - 各キーワードの型・値の妥当性を再帰的に検査し、1 か所でも不正なら undefined を返す。
+//   その場合 definition() の parameters は undefined となり、compactUndefined() で取り除かれる
+//   （ツール定義の name / description は残る）。
+// 【推測】不正なスキーマを gen_ai.tool.definitions に出すと、トレースを受け取る下流側の検証で
+// 属性全体が拒否されうるため、厳密に draft-07 準拠のものだけを残している。
 function normalizeSchema(value: unknown): JsonValue | undefined {
   const converted = jsonValue(value);
   if (converted === undefined) return undefined;
+  // 【補足】スキーマとして有効なのは boolean（true / false スキーマ）かオブジェクト。
   function visitSchema(schema: JsonValue): boolean {
     return (
       typeof schema === 'boolean' ||
@@ -807,6 +908,7 @@ function normalizeSchema(value: unknown): JsonValue | undefined {
   return visitSchema(converted) ? converted : undefined;
 }
 
+// 【補足】ツール定義 1 件を { type, name, description?, parameters? } に組み立てる。type と name は必須。
 function definition(
   type: unknown,
   name: unknown,
@@ -826,12 +928,15 @@ function definition(
   };
 }
 
+// 【補足】値が undefined のキー（スキーマ正規化に失敗した parameters など）を取り除く。
 function compactUndefined(value: JsonObject): JsonObject {
   return Object.fromEntries(
     Object.entries(value).filter(([, item]) => item !== undefined),
   ) as JsonObject;
 }
 
+// 【補足】OpenAI の tools 配列。type: 'function' は function.{name, description, parameters} を使い、
+// それ以外（プロバイダー組み込みツール等）は type と name だけを記録する。
 function openAiTools(value: unknown): JsonObject[] | undefined {
   if (!Array.isArray(value)) return undefined;
   const result: JsonObject[] = [];
@@ -855,6 +960,7 @@ function openAiTools(value: unknown): JsonObject[] | undefined {
   return result;
 }
 
+// 【補足】Anthropic の tools 配列。スキーマは input_schema に入っている。
 function anthropicTools(value: unknown): JsonObject[] | undefined {
   if (!Array.isArray(value)) return undefined;
   const result: JsonObject[] = [];
@@ -874,6 +980,10 @@ function anthropicTools(value: unknown): JsonObject[] | undefined {
   return result;
 }
 
+// 【補足】Gemini の tools は [{ functionDeclarations: [...] }, ...] という入れ子構造なので平坦化する。
+// functionDeclarations を持たないツール（googleSearch 等）が混ざっていれば全体を失敗にする。
+// parameters と parametersJsonSchema の両方が指定されている場合はどちらが有効か曖昧なので、
+// スキーマは記録しない（parameters を undefined にする）。
 function llmTools(value: unknown): JsonObject[] | undefined {
   if (!Array.isArray(value)) return undefined;
   const result: JsonObject[] = [];
@@ -902,6 +1012,11 @@ function llmTools(value: unknown): JsonObject[] | undefined {
   return result;
 }
 
+// 【補足】以下 3 つの extractXxxContent は、プロバイダー別リクエスト本文から入力メッセージ・
+// システム指示・ツール定義を抽出する公開関数。gen-ai-request.ts の reportXxxRequest() が
+// GenAiExchangeController.beginRequest() に渡し、captureContent が有効なときだけ呼ばれる。
+// Object.hasOwn でキーの有無を確認し、キーが無ければ undefined（属性を付けない）にする。
+// OpenAI 形式ではシステム指示は messages 内の system ロールとして入るため、systemInstructions は抽出しない。
 export function extractOpenAiContent(request: object): GenAiContentAttributes {
   const value = request as Record<string, unknown>;
   return {

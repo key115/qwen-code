@@ -14,6 +14,22 @@
  * with it continues there (core `a2a-contract.ts`). The caller cannot answer
  * the agent's tool approvals: a run waiting on one reports `INPUT_REQUIRED`
  * and the workspace owner answers it in WebShell.
+ *
+ * 日本語
+ * A2A（Agent-to-Agent プロトコル）の受信側トランスポート: 公開 Agent Card と `POST /a2a/v1`
+ * （JSON-RPC）。いずれかのワークスペースでエージェント連携が有効な間だけマウントされ、
+ * 連携を無効にしているワークスペース宛てのリクエストはリクエスト単位で拒否される。
+ *
+ * タスク（task）とは、デーモンが呼び出し元のために作成するチャットセッション内での 1 回のエージェント実行。
+ * 返される `contextId` はそのセッションを指し、同じ contextId を付けた後続メッセージはそこで続行する
+ * （コアの `a2a-contract.ts`）。呼び出し元はエージェントのツール承認に応答できない: 承認待ちの実行は
+ * `INPUT_REQUIRED` を報告し、ワークスペースの所有者が WebShell で応答する。
+ *
+ * 【補足】このファイルの役割（まとめ）:
+ * - 外部エージェントからの A2A リクエストを、@a2a-js/sdk の JSON-RPC ハンドラーに橋渡しする HTTP 層。
+ * - 認証は「Bearer（グラント秘密）+ ワークスペース ID + 呼び出し元 ID + エージェント ID」ヘッダーの組で行い、
+ *   実際のタスク操作はコアの a2a-server.ts（a2aSendMessage / a2aGetTask など）に委譲する。
+ * - 登録元: packages/cli/src/serve/server.ts の registerA2ATransportRoutes() 呼び出し。
  */
 
 import {
@@ -80,6 +96,8 @@ import { getSessionAgentOrchestrator } from '../session-agents/orchestrator.js';
 import { requireTrustedWorkspaceRuntime } from '../workspace-route-runtime.js';
 import { writeStderrLine } from '../../utils/stdioHelpers.js';
 
+// 【補足】A2A エンドポイントのパスと、独自の JSON-RPC エラーコード（-32010〜-32012: 拒否・冪等性衝突・
+// エージェント利用不可）、および認証に使うカスタムヘッダー名。
 const A2A_PATH = '/a2a/v1';
 const REQUEST_REFUSED = -32010;
 const IDEMPOTENCY_CONFLICT = -32011;
@@ -89,6 +107,9 @@ const HEADER_WORKSPACE = 'x-qwen-workspace-id';
 const HEADER_CALLER = 'x-qwen-caller-id';
 const HEADER_AGENT = 'x-qwen-agent-id';
 
+// 【補足】認証済み A2A 呼び出し元を表す SDK の User 実装。リクエストごとに authenticateA2A() で生成され、
+// RPC メソッドは context.user から projectRoot・caller・agentId・セッションポートを取り出して使う。
+// assertCurrent は、認証後にワークスペースが入れ替わる/無効化された場合に処理を拒否するためのチェック関数。
 class AuthenticatedA2AUser implements User {
   readonly isAuthenticated = true;
 
@@ -106,10 +127,15 @@ class AuthenticatedA2AUser implements User {
   }
 }
 
+// 【補足】Express の Request に a2aUser プロパティを足した交差型（intersection type: `A & B`）。
 type A2ARequest = Request & { a2aUser?: AuthenticatedA2AUser };
 
 // `list()`, not `listAll()`: internal runtimes (live conversations) are not
 // workspaces an external caller can name.
+//
+// 日本語
+// `listAll()` ではなく `list()` を使う: 内部ランタイム（ライブ会話）は、外部の呼び出し元が
+// 名指しできるワークスペースではないため。
 function runtimeFor(registry: WorkspaceRegistry, workspaceId: string) {
   return registry.list().find((runtime) => runtime.workspaceId === workspaceId);
 }
@@ -126,7 +152,7 @@ function rateLimitExceeded(res: Response): void {
   });
 }
 
-/** The A2A view of a workspace's session agents. */
+/** The A2A view of a workspace's session agents. （ワークスペースのセッションエージェントを A2A から見たビュー（を作るファクトリー）。） */
 export type A2ASessionPortFactory = (
   runtime: WorkspaceRuntime,
 ) => A2ASessionPort;
@@ -135,6 +161,11 @@ export type A2ASessionPortFactory = (
  * Built per request from the runtime's current bridge and the orchestrator
  * the session-agent routes own; refuses as unavailable when that
  * orchestrator is not up (or belongs to a replaced bridge).
+ *
+ * 日本語
+ * ランタイムの現在のブリッジと、セッションエージェント用ルートが所有するオーケストレーターから
+ * リクエストごとに構築する。そのオーケストレーターが起動していない（または置き換え済みのブリッジに
+ * 属している）場合は「利用不可」として拒否する。
  */
 function defaultSessionPort(runtime: WorkspaceRuntime): A2ASessionPort {
   return createA2ASessionPort({
@@ -145,6 +176,12 @@ function defaultSessionPort(runtime: WorkspaceRuntime): A2ASessionPort {
   });
 }
 
+// 【補足】A2A 認証ミドルウェア。手順:
+// 1. 認証前に接続元 IP 単位でレート制限（総当たり対策）。
+// 2. Authorization: Bearer と各ヘッダーを読み、対象ワークスペースのランタイムを解決する。
+// 3. ワークスペースの信頼（trust）確認 → 連携有効確認 → グラント（checkA2AGrant）照合。
+// 4. 認証成功後は呼び出し元 ID 単位でもレート制限し、req.a2aUser に AuthenticatedA2AUser を設定する。
+// 認証に失敗しても 401 は返さず next() する（a2aUser 未設定のまま SDK に渡り、RPC 側で拒否される）。
 function authenticateA2A(
   registry: WorkspaceRegistry,
   rateLimiter: Pick<RateLimiterInstance, 'checkRate'> | undefined,
@@ -181,9 +218,17 @@ function authenticateA2A(
     // Trust first: the opt-in check below reads the workspace's settings, and
     // an unauthenticated request must not make the daemon read an untrusted
     // workspace's files.
+    //
+    // 日本語
+    // 信頼チェックを先に行う: 下のオプトイン確認はワークスペースの設定を読むが、未認証のリクエストが
+    // デーモンに信頼されていないワークスペースのファイルを読ませてはならないため。
     if (!requireTrustedWorkspaceRuntime(runtime, res)) return;
     // A workspace that has since opted out keeps its grants on disk; they
     // stop working with the rest of its collaboration surface.
+    //
+    // 日本語
+    // その後オプトアウトしたワークスペースのグラントはディスク上に残るが、連携機能の他の部分と一緒に
+    // 機能しなくなる。
     if (isEnabledFor !== undefined && !isEnabledFor(runtime.workspaceCwd)) {
       next();
       return;
@@ -198,6 +243,10 @@ function authenticateA2A(
     } catch (error) {
       // Same boundary as the RPC methods: a damaged grant store is logged,
       // and the unauthenticated caller learns only that the request failed.
+      //
+      // 日本語
+      // RPC メソッドと同じ境界: 壊れたグラントストアはログに記録し、未認証の呼び出し元には
+      // リクエストが失敗したことだけを伝える。
       writeStderrLine(
         `qwen serve: A2A authentication failed: ${error instanceof Error ? error.message : String(error)}`,
       );
@@ -215,6 +264,8 @@ function authenticateA2A(
       rateLimitExceeded(res);
       return;
     }
+    // 【補足】isCurrent: 認証時点のランタイム世代（generation）がまだ有効で、閉じられておらず、信頼済みで、
+    // 連携が有効なままかを判定する。認証後の各 RPC でも assertCurrent 経由で再確認される。
     const isCurrent = () => {
       const entry = registry.getEntryByWorkspaceId(runtime.workspaceId);
       return (
@@ -244,10 +295,13 @@ function authenticateA2A(
   };
 }
 
+// 【補足】SDK の userBuilder。認証ミドルウェアが設定した a2aUser があればそれを、無ければ未認証ユーザーを返す。
 async function buildUser(req: Request): Promise<User> {
   return (req as A2ARequest).a2aUser ?? new UnauthenticatedUser();
 }
 
+// 【補足】RPC ハンドラー内で認証済みユーザーを取り出す。未認証なら「拒否」エラー、認証済みでも
+// ワークスペースの状態が変わっていれば assertCurrent() が拒否エラーを投げる。
 function authenticated(context: ServerCallContext): AuthenticatedA2AUser {
   if (!(context.user instanceof AuthenticatedA2AUser)) {
     throw new JsonRpcRequestMalformedError({
@@ -259,6 +313,8 @@ function authenticated(context: ServerCallContext): AuthenticatedA2AUser {
   return context.user;
 }
 
+// 【補足】コアの A2AFailure（判別共用体）を A2A/JSON-RPC のエラーに変換して投げる。戻り値型 `never` は
+// 「この関数は決して正常に戻らない」ことを表す（必ず例外を投げる）。
 function fail(failure: A2AFailure): never {
   switch (failure.kind) {
     case 'invalid':
@@ -290,12 +346,19 @@ function fail(failure: A2AFailure): never {
       // here so that adding a member is a compile error at the one place that
       // decides what a caller is told, rather than a silent fall-through that
       // returns success for a failure.
+      //
+      // 日本語
+      // `A2AFailure` は閉じたユニオン型なので、現時点ではここに到達しない。それでもこれを置くのは、
+      // メンバーを追加したときに、呼び出し元へ何を伝えるかを決める唯一の場所でコンパイルエラーにするため。
+      // そうしないと、失敗に対して成功を返す「黙ったフォールスルー」になってしまう。
+      // 【補足】`const unreachable: never = failure` は網羅性チェック（exhaustiveness check）の定番イディオム。
       const unreachable: never = failure;
       throw new Error(`Unmapped A2A failure: ${JSON.stringify(unreachable)}`);
     }
   }
 }
 
+// 【補足】コアの Result 型（ok: true/false）から値を取り出し、失敗なら fail() で例外に変換する。
 function unwrap<T>(
   result: { ok: true; value: T } | ({ ok: false } & A2AFailure),
 ): T {
@@ -311,6 +374,7 @@ function textPart(value: string) {
   };
 }
 
+// 【補足】コアのタスクビュー（A2ATaskView）を SDK の Task 型に変換する。
 function task(view: A2ATaskView): Task {
   return {
     id: view.id,
@@ -319,6 +383,10 @@ function task(view: A2ATaskView): Task {
       state: taskStateFromJSON(view.status.state),
       // Why the task is where it is, when that needs saying: waiting on the
       // workspace owner's approval, or the error it failed with.
+      //
+      // 日本語
+      // タスクがなぜその状態にあるのか、説明が必要な場合の理由: ワークスペース所有者の承認待ち、
+      // または失敗したときのエラー。
       message: view.statusText
         ? {
             messageId: `${view.id}:status`,
@@ -334,6 +402,7 @@ function task(view: A2ATaskView): Task {
       timestamp: view.status.timestamp,
     },
     // The granted agent's reply, once the run has finished.
+    // 実行が完了した後の、許可されたエージェントの返答。
     artifacts: view.answer
       ? [
           {
@@ -351,6 +420,7 @@ function task(view: A2ATaskView): Task {
   };
 }
 
+// 【補足】Agent Card に載せるセキュリティ要件: bearer・workspace・caller・agent の 4 スキームすべてが必要。
 function securityRequirements() {
   return [
     {
@@ -364,6 +434,7 @@ function securityRequirements() {
   ];
 }
 
+// 【補足】コアの A2AAgentCard を SDK の AgentCard 型に変換し、セキュリティスキーム定義を付与する。
 function card(source: A2AAgentCard): AgentCard {
   const requirements = securityRequirements();
   return {
@@ -443,6 +514,8 @@ function card(source: A2AAgentCard): AgentCard {
   };
 }
 
+// 【補足】誰でも取得できる公開 Agent Card。スキル一覧は空で、詳細（スキル）は認証後の
+// 拡張カード（getAuthenticatedExtendedAgentCard）で呼び出し元ごとに返す。
 function publicCard(origin: string): AgentCard {
   return card({
     protocolVersion: A2A_PROTOCOL_VERSION,
@@ -470,6 +543,8 @@ function publicCard(origin: string): AgentCard {
   });
 }
 
+// 【補足】受信メッセージを検証してテキストを取り出す。user ロール・messageId 必須、既存タスクへの追加は不可、
+// テキストパートのみ対応。複数パートは改行で連結する。
 function messageText(params: Parameters<A2ARequestHandler['sendMessage']>[0]) {
   const message = params.message;
   if (!message || message.role !== Role.ROLE_USER || !message.messageId) {
@@ -480,6 +555,10 @@ function messageText(params: Parameters<A2ARequestHandler['sendMessage']>[0]) {
   }
   // A task is one agent turn; further input is a new message in the same
   // context, which starts the next turn (and task) in that chat session.
+  //
+  // 日本語
+  // タスクは 1 回のエージェントターン。追加の入力は同じコンテキスト（contextId）での新しいメッセージとして送り、
+  // それがそのチャットセッションでの次のターン（とタスク）を開始する。
   if (message.taskId) {
     fail({
       kind: 'invalid',
@@ -520,6 +599,11 @@ function unsupported(): JsonRpcUnsupportedOperationError {
  * a store failure would hand an outside caller absolute paths and other
  * callers' thread ids. Those are logged here; the caller learns only that the
  * request failed.
+ *
+ * 日本語
+ * SDK は A2A エラー以外の例外に対して、その例外自身のメッセージで応答する。そのためストアの失敗が
+ * 外部の呼び出し元に絶対パスや他の呼び出し元のスレッド ID を渡してしまいかねない。それらはここでログに
+ * 記録し、呼び出し元にはリクエストが失敗したことだけを伝える。
  */
 function withoutInternalDetail(handler: A2ARequestHandler): A2ARequestHandler {
   const methods = [
@@ -547,6 +631,9 @@ function withoutInternalDetail(handler: A2ARequestHandler): A2ARequestHandler {
   return wrapped as unknown as A2ARequestHandler;
 }
 
+// 【補足】SDK の A2ARequestHandler 実装。各メソッドは authenticated() で呼び出し元を確認し、
+// コアの a2a-server.ts の関数に委譲して結果を SDK の型に変換する。
+// ストリーミングとプッシュ通知はサポートしない（Agent Card でも false と宣言）。
 function requestHandler(): A2ARequestHandler {
   return withoutInternalDetail({
     getAgentCard: async () => publicCard('http://localhost'),
@@ -592,6 +679,8 @@ function requestHandler(): A2ARequestHandler {
       );
     },
 
+    // 【補足】listTasks: タスク一覧を contextId / 状態で絞り込み、pageToken（数値オフセット文字列）で
+    // ページングする。pageSize は 1〜100（既定 50）。
     listTasks: async (params, context): Promise<ListTasksResponse> => {
       const user = authenticated(context);
       let tasks = unwrap(
@@ -627,6 +716,8 @@ function requestHandler(): A2ARequestHandler {
       };
     },
 
+    // 【補足】cancelTask: キャンセル後もまだ動作中の実行があるか（runsStillLive）を、Qwen 独自拡張の
+    // メタデータとしてタスクに付与して返す。
     cancelTask: async (params, context) => {
       const user = authenticated(context);
       const cancelled = unwrap(
@@ -655,6 +746,11 @@ function requestHandler(): A2ARequestHandler {
     // refuses before yielding: the capability is advertised false, so a client
     // that follows the card never calls it, and one that ignores the card is
     // told rather than left waiting on a stream that will not come.
+    //
+    // 日本語
+    // インターフェースが要求するジェネレーターのシグネチャで宣言しているが、yield する前に拒否する:
+    // この機能は Agent Card で false と宣言しているので、カードに従うクライアントは呼ばない。カードを
+    // 無視するクライアントには、来ないストリームを待たせるのではなく、非対応であることを伝える。
     sendMessageStream(): AsyncGenerator<StreamResponse, void, undefined> {
       throw unsupported();
     },
@@ -676,6 +772,11 @@ function requestHandler(): A2ARequestHandler {
   });
 }
 
+// 【補足】A2A のルートを Express アプリに登録する。
+// - GET /.well-known/... : 公開 Agent Card（A2A-Version ヘッダー付き）。
+// - /a2a/v1 : 認証ミドルウェア → Content-Type の正規化（A2A 専用 MIME を application/json として扱わせる）
+//   → SDK の jsonRpcHandler。
+// rateLimiter / isEnabledFor / sessionPortFor は server.ts から注入され、テストでは差し替えられる。
 export function registerA2ATransportRoutes(
   app: Application,
   workspaceRegistry: WorkspaceRegistry,

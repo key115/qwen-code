@@ -4,6 +4,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: 複数のツール呼び出し（読み取り/検索/一覧など「折りたたみ可能」なもの）を
+// 1 行の要約（例: 「Read 3 files, searched 2 patterns」）にまとめて表示するコンパクト表示コンポーネント。
+// 行頭にグループ全体のステータスアイコン、右端に実行中ツールの経過時間、必要なら 2 行目に
+// 実行中ツールのヒント（⎿ …）を出す。
+// 主な呼び出し元: packages/cli/src/ui/components/messages/ToolGroupMessage.tsx
+//   （CompactToolGroupDisplay の描画、estimateCompactToolGroupHeight による高さ見積もり、getOverallStatus）。
+// 要約文の生成ロジック本体は ../../utils/tool-group-summary.ts にある（ここでは再エクスポートもしている）。
 import type React from 'react';
 import {
   buildToolSummary,
@@ -31,10 +38,15 @@ interface CompactToolGroupDisplayProps {
   contentWidth: number;
 }
 
+// 【補足】経過時間表示の左マージン（1 列）と、実行中に経過時間用として予約する最大幅の目安ラベル。
+// 高さ見積もりで要約テキストの折り返し幅を計算する際に使う（実際の表示は ToolElapsedTime が行う）。
 const ELAPSED_TIME_MARGIN_LEFT = 1;
 const EXECUTING_ELAPSED_TIME_RESERVED_LABEL = '99h 59m 59s';
 
 // Priority: Confirming > Executing > Error > Canceled > Pending > Success
+// 優先順位: 確認待ち > 実行中 > エラー > キャンセル > 保留 > 成功
+// 【補足】グループ内の 1 件でも上位の状態があれば、それをグループ全体の状態とする。
+// ユーザーの操作が必要な「確認待ち」を最優先で目立たせるための順序。
 export function getOverallStatus(
   toolCalls: IndividualToolCallDisplay[],
 ): ToolCallStatus {
@@ -52,6 +64,8 @@ export function getOverallStatus(
 }
 
 // Active tool priority: Confirming > Executing > last in array
+// 「アクティブなツール」の優先順位: 確認待ち > 実行中 > 配列の最後の要素
+// 【補足】ステータスアイコンのツール名や経過時間はこのツールのものを表示する。
 function getActiveTool(
   toolCalls: IndividualToolCallDisplay[],
 ): IndividualToolCallDisplay {
@@ -62,6 +76,9 @@ function getActiveTool(
   );
 }
 
+// 【補足】シェルツールの結果表示（AnsiOutputDisplay）にタイムアウト値が含まれていれば取り出す。
+// resultDisplay は string やオブジェクトなど複数の型を取りうるユニオン型のため、
+// typeof と `'ansiOutput' in display`（in 演算子による型の絞り込み＝型ガード）で判定している。
 function getShellTimeoutMs(
   tool: IndividualToolCallDisplay,
 ): number | undefined {
@@ -76,6 +93,7 @@ function getShellTimeoutMs(
   return undefined;
 }
 
+// 【補足】まだ終わっていない（実行中・保留・確認待ち）グループかどうか。要約末尾の「…」表示に使う。
 function isToolGroupActive(status: ToolCallStatus): boolean {
   return (
     status === ToolCallStatus.Executing ||
@@ -84,6 +102,9 @@ function isToolGroupActive(status: ToolCallStatus): boolean {
   );
 }
 
+// 【補足】実行中のときだけ、経過時間表示が占める幅（列数）を返す。
+// タイムアウト付きのシェルなら「(経過 · timeout 上限)」形式になるので、上限値で最大幅を見積もる。
+// stringWidth は全角文字などの表示幅を考慮した文字幅計算。
 function getElapsedTimeReservedWidth(
   tool: IndividualToolCallDisplay,
   status: ToolCallStatus,
@@ -102,6 +123,10 @@ function getElapsedTimeReservedWidth(
   return ELAPSED_TIME_MARGIN_LEFT + stringWidth(label);
 }
 
+// 【補足】実際に描画せずに、このコンパクト表示が何行になるかを見積もる。
+// ToolGroupMessage.tsx が限られたターミナル高さの配分（高さ予算）を計算するために使う。
+// 手順: 1) 要約文を作る 2) ステータスアイコン幅と経過時間幅を除いた幅で wrapAnsi により折り返す
+//       3) 折り返し後の行数 + ヒント行（あれば 1 行）を返す。
 export function estimateCompactToolGroupHeight(
   toolCalls: IndividualToolCallDisplay[],
   contentWidth: number,
@@ -127,6 +152,8 @@ export function estimateCompactToolGroupHeight(
   return Math.max(1, wrappedSummary.split('\n').length) + (hint ? 1 : 0);
 }
 
+// 【補足】React.FC<Props> は「Props を受け取り JSX を返す関数コンポーネント」の型。
+// ツール呼び出しが 0 件なら何も描画しない（null を返す）。
 export const CompactToolGroupDisplay: React.FC<
   CompactToolGroupDisplayProps
 > = ({ toolCalls, contentWidth }) => {

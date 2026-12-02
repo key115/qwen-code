@@ -5,10 +5,24 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: 同梱スキル `dataviz`（../SKILL.md, ../references/palette.md）が
+// モデルに実行させるカラーパレット検証スクリプト。グラフの系列色として使う色の配列を受け取り、
+// 1) 明度（OKLCH lightness）が表示モード（light/dark）の推奨帯に収まるか
+// 2) 背景色とのコントラスト比が十分か（WCAG 方式の相対輝度で計算）
+// 3) 色覚多様性（CVD: protanopia / deuteranopia / tritanopia）のシミュレーション下で
+//    色どうしが見分けられるか（CIE Lab 空間の距離 DeltaE）
+// を判定し、PASS / WARN / FAIL を返す。
+// CLI としても（node validate_palette.js '#1d4ed8,#b45309' --mode light）、
+// ES モジュールとしても（validatePalette() を import）使える。
+// packages/core/src/skills/bundled-skills.integration.test.ts がこのファイルの同梱（存在）を確認している。
+// 依存パッケージなしの素の JavaScript なのは、スキルの同梱ファイルとしてそのまま node で実行させるため【推測】。
+
 import { resolve } from 'node:path';
 import process from 'node:process';
 import { fileURLToPath } from 'node:url';
 
+// 【補足】表示モードごとの基準。surface はグラフ背景色（RGB）、min/maxLightness は
+// 線や棒などの「マーク」に許す OKLCH 明度の範囲、minContrast は背景に対する最小コントラスト比。
 const MODE_CONFIG = {
   light: {
     surface: [255, 255, 255],
@@ -24,6 +38,8 @@ const MODE_CONFIG = {
   },
 };
 
+// 【補足】色覚多様性（Color Vision Deficiency）を近似する 3x3 変換行列。
+// 線形 RGB に掛けて「その色覚でどう見えるか」をシミュレーションする（applyMatrix で使用）。
 const CVD_MATRICES = {
   protanopia: [
     [0.56667, 0.43333, 0],
@@ -42,8 +58,16 @@ const CVD_MATRICES = {
   ],
 };
 
+// 【補足】色数の上限。CVD チェックは色の全ペアを比較する O(n^2) なので、極端な入力を弾く【推測】。
 const MAX_PALETTE_COLORS = 50;
 
+// 【補足】パレット検証の本体。input は '#rrggbb' / '#rgb' 形式の文字列配列、options.mode は 'light' | 'dark'。
+// 戻り値は { status: 'PASS' | 'WARN' | 'FAIL', failures: string[], warnings: string[] }。
+// 処理の流れ:
+// 1. モード・色数・16 進表記の妥当性を確認（不正なら即 FAIL で返す）
+// 2. 各色の明度帯とコントラストを確認（違反は failures）、彩度が低すぎる色は warnings
+// 3. CVD 3 種それぞれで、背景とのコントラストと色ペア間の距離（DeltaE < 40）を確認（warnings）
+// 4. Set で重複メッセージを除き、failures があれば FAIL、warnings だけなら WARN、なければ PASS
 export function validatePalette(input, options = {}) {
   const mode = options.mode ?? 'light';
   const config = modeConfig(mode);
@@ -153,6 +177,8 @@ export function validatePalette(input, options = {}) {
   };
 }
 
+// 【補足】'#abc' / '#aabbcc' 形式を [r, g, b]（0〜255）に変換する。不正なら null。
+// 3 桁形式は各桁を 2 回繰り返して 6 桁相当にする（'#abc' → '#aabbcc'）。
 function parseHexColor(value) {
   if (typeof value !== 'string') return null;
   const hex = value.trim();
@@ -171,6 +197,8 @@ function normalizeHex(rgb) {
   return `#${rgb.map((channel) => channel.toString(16).padStart(2, '0')).join('')}`;
 }
 
+// 【補足】sRGB をいったん線形 RGB に戻して行列を掛け、再び sRGB（0〜255）に戻す。
+// 色の変換はガンマ補正を外した線形空間で行う必要があるため。
 function applyMatrix(rgb, matrix) {
   const linear = rgb.map(srgbChannelToLinear);
   return matrix
@@ -178,6 +206,7 @@ function applyMatrix(rgb, matrix) {
     .map(linearChannelToSrgb);
 }
 
+// 【補足】WCAG 2.x のコントラスト比 (L1 + 0.05) / (L2 + 0.05)。1〜21 の値をとる。
 function contrastRatio(left, right) {
   const l1 = relativeLuminance(left);
   const l2 = relativeLuminance(right);
@@ -191,6 +220,8 @@ function relativeLuminance(rgb) {
   return 0.2126 * r + 0.7152 * g + 0.0722 * b;
 }
 
+// 【補足】sRGB → XYZ → CIE Lab（D65 白色点）。Lab は人間の知覚差に近い距離を測れる色空間で、
+// labDistance() のユークリッド距離が DeltaE（CIE76）になる。
 function rgbToLab(rgb) {
   const [x, y, z] = rgbToXyz(rgb);
   const xn = 0.95047;
@@ -219,6 +250,7 @@ function labPivot(value) {
   return value > 0.008856 ? Math.cbrt(value) : 7.787 * value + 16 / 116;
 }
 
+// 【補足】sRGB → OKLab → OKLCH の l（明度, 0〜1）と c（彩度）を求める。色相 h は使わないので計算しない。
 function rgbToOklch(rgb) {
   const [r, g, b] = rgb.map(srgbChannelToLinear);
 
@@ -236,6 +268,8 @@ function rgbToOklch(rgb) {
   };
 }
 
+// 【補足】sRGB のガンマ補正を外す（0〜255 → 線形 0〜1）。下の linearChannelToSrgb はその逆変換で、
+// 範囲外の値は 0〜1 にクランプしてから 0〜255 の整数に丸める。
 function srgbChannelToLinear(channel) {
   const value = channel / 255;
   return value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4;
@@ -258,6 +292,8 @@ function format(value) {
   return Number(value.toFixed(3)).toString();
 }
 
+// 【補足】CLI 引数を解析する。`--mode dark` と `--mode=dark` の両形式に対応し、
+// 最初の位置引数をカンマ区切りのパレット文字列として扱う。値がなければ終了コード 2 で終了する。
 function parseArgs(argv) {
   let mode = 'light';
   let palette;
@@ -285,6 +321,7 @@ function parseArgs(argv) {
   return { palette, mode };
 }
 
+// 【補足】1 行目に status を stdout へ出し、FAIL 詳細は stderr、WARN 詳細は stdout に出す。
 function printResult(result) {
   process.stdout.write(`${result.status}\n`);
   for (const failure of result.failures) {
@@ -295,10 +332,14 @@ function printResult(result) {
   }
 }
 
+// 【補足】Object.hasOwn を使い、'toString' など Object.prototype 上の名前がモードとして通らないようにしている。
 function modeConfig(mode) {
   return Object.hasOwn(MODE_CONFIG, mode) ? MODE_CONFIG[mode] : undefined;
 }
 
+// 【補足】ESM には CommonJS の `require.main === module` がないため、実行中スクリプトのパス
+// （process.argv[1]）と自分自身のパスを比べて「CLI として直接実行されたか」を判定する。
+// import された場合はこのブロックは実行されない。終了コード: FAIL=1、それ以外=0、使い方の誤り=2。
 if (
   process.argv[1] &&
   fileURLToPath(import.meta.url) === resolve(process.argv[1])

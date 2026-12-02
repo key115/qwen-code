@@ -4,6 +4,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: ダイアログ等で使う汎用の 1 行／複数行テキスト入力欄 TextInput。
+// 編集ロジック（カーソル移動、折り返し、外部エディター起動など）は同ディレクトリの
+// text-buffer.ts の useTextBuffer に任せ、ここではキー入力の振り分けと、点滅する
+// ソフトウェアカーソル付きの描画を行う。メインのプロンプト入力欄（InputPrompt / BaseTextInput）とは別物。
+// 主な利用元: ApiKeyInput.tsx、SettingInputPrompt.tsx、PermissionsDialog.tsx、
+// messages/AskUserQuestionDialog.tsx、subagents/create/TextEntryStep.tsx など。
 import { Box, Text, useStdin } from 'ink';
 import stringWidth from 'string-width';
 import { useTextBuffer } from './text-buffer.js';
@@ -21,21 +27,24 @@ export interface TextInputProps {
   value: string;
   onChange: (text: string) => void;
   onSubmit?: (text: string) => void;
-  /** Called when Tab is pressed; if provided, prevents the default tab-insertion behaviour. */
+  /** Called when Tab is pressed; if provided, prevents the default tab-insertion behaviour. （Tab 押下時に呼ばれる。指定するとタブ文字の挿入という既定動作を行わない） */
   onTab?: (key: Key) => void;
-  /** Called when ↑ is pressed; if provided, prevents cursor-up in the buffer. */
+  /** Called when ↑ is pressed; if provided, prevents cursor-up in the buffer. （↑ 押下時に呼ばれる。指定するとバッファ内のカーソル上移動を行わない） */
   onUp?: () => void;
-  /** Called when ↓ is pressed; if provided, prevents cursor-down in the buffer. */
+  /** Called when ↓ is pressed; if provided, prevents cursor-down in the buffer. （↓ 押下時に呼ばれる。指定するとバッファ内のカーソル下移動を行わない） */
   onDown?: () => void;
   placeholder?: string;
-  height?: number; // lines in viewport; >1 enables multiline
-  isActive?: boolean; // when false, ignore keypresses
+  height?: number; // lines in viewport; >1 enables multiline （表示領域の行数。1 より大きいと複数行入力が有効）
+  isActive?: boolean; // when false, ignore keypresses （false のときキー入力を無視する）
   validationErrors?: string[];
   inputWidth?: number;
   initialCursorOffset?: number;
   ellipsizeOverflow?: boolean;
 }
 
+// 【補足】表示幅に収まらない文字列を中央で省略する（例: "abcdefghij", 7 → "ab...ij"）。
+// stringWidth は全角文字を 2 列として数える端末上の表示幅、cpSlice/cpLen はコードポイント単位
+// （サロゲートペアを壊さない）の切り出し・長さ。JavaScript の string.length は UTF-16 単位なので注意。
 function ellipsizeMiddle(text: string, width: number): string {
   if (width <= 0) return '';
   if (stringWidth(text) <= width) return text;
@@ -69,6 +78,8 @@ export function TextInput({
   const [cursorVisible, setCursorVisible] = useState(isActive);
 
   // Stabilize onChange to avoid triggering useTextBuffer's onChange effect every render
+  // onChange の参照を安定させ、useTextBuffer 側の onChange 用エフェクトが毎レンダリング発火するのを防ぐ。
+  // 【補足】最新の onChange を ref に入れておき、参照が変わらない stableOnChange 経由で呼ぶ定石。
   const onChangeRef = useRef(onChange);
   useEffect(() => {
     onChangeRef.current = onChange;
@@ -86,11 +97,14 @@ export function TextInput({
     viewport: { height, width: inputWidth },
     stdin,
     setRawMode,
+    // 【補足】パス補完などのファイルパス判定は不要なので常に false。
     isValidPath: () => false,
     onChange: stableOnChange,
     preferredEditor,
   });
 
+  // 【補足】アクティブな間、530ms ごとにカーソル表示を反転させて点滅させる。
+  // 非アクティブになるかアンマウントされるとクリーンアップで clearInterval する。
   useEffect(() => {
     if (!isActive) {
       setCursorVisible(false);
@@ -115,12 +129,17 @@ export function TextInput({
 
       // Tab completion: delegate to caller instead of inserting a tab character
       // During paste, let tab through as literal content (e.g. Excel tab-separated data)
+      //
+      // 日本語
+      // Tab 補完: タブ文字を挿入する代わりに呼び出し元へ委譲する。
+      // ペースト中は、タブを文字どおりの内容として通す（例: Excel のタブ区切りデータ）。
       if (key.name === 'tab' && !key.paste) {
         onTab?.(key);
         return;
       }
 
       // Arrow-key completion navigation: delegate to caller
+      // 矢印キーによる補完候補の移動: 呼び出し元へ委譲する。
       if (key.name === 'up' && onUp) {
         onUp();
         return;
@@ -132,6 +151,10 @@ export function TextInput({
 
       // Multiline newline insertion (Shift+Enter etc.) — check before SUBMIT
       // so that modified-Return keys aren't swallowed by the submit branch.
+      //
+      // 日本語
+      // 複数行モードでの改行挿入（Shift+Enter など）。修飾キー付きの Return が送信分岐に
+      // 吸い込まれないよう、SUBMIT より先に判定する。
       if (allowMultiline && keyMatchers[Command.NEWLINE](key)) {
         buffer.newline();
         return;
@@ -139,6 +162,10 @@ export function TextInput({
 
       // Submit on Enter (plain Return). In single-line mode any Return
       // variant submits since there is no newline concept.
+      //
+      // 日本語
+      // Enter（修飾なしの Return）で送信する。1 行モードでは改行という概念が無いので、
+      // どの種類の Return でも送信する。
       if (
         keyMatchers[Command.SUBMIT](key) ||
         (!allowMultiline && key.name === 'return')
@@ -148,6 +175,7 @@ export function TextInput({
       }
 
       // Navigation helpers
+      // カーソル移動の補助（行頭・行末）
       if (keyMatchers[Command.HOME](key)) {
         buffer.move('home');
         return;
@@ -176,6 +204,8 @@ export function TextInput({
         return;
       }
 
+      // 【補足】上のどれにも該当しないキー（通常の文字入力、Backspace、←→ など）は
+      // text-buffer の汎用ハンドラーに任せる。
       buffer.handleInput(key);
     },
     { isActive },
@@ -183,6 +213,11 @@ export function TextInput({
 
   if (!buffer) return null;
 
+  // 【補足】描画は 3 通りに分岐する:
+  //   1. 入力が空でプレースホルダーがある → プレースホルダーを灰色で表示（先頭文字にカーソル）
+  //   2. ellipsizeOverflow 指定で幅を超える → 中央を "..." で省略した 1 行表示
+  //   3. それ以外 → 表示中の各行を inputWidth まで空白で埋め、カーソル位置の文字を反転表示
+  //      （行末にカーソルがあり行が満杯なら、末尾に空白のカーソルを追加）
   const linesToRender = buffer.viewportVisualLines;
   const [cursorVisualRowAbsolute, cursorVisualColAbsolute] =
     buffer.visualCursor;

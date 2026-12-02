@@ -4,6 +4,10 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: スキルディレクトリ内のシンボリックリンク（symlink）を検証する共通関数を提供する。
+// skill-manager.ts（project/user/bundled の解析）と skill-load.ts（拡張機能の解析）の両方から
+// validateSymlinkTarget() が呼ばれ、2 つの経路の判定を一致させる。
+// リンク先がスキルディレクトリの外にあっても意図的に許可している（理由は下の JSDoc を参照）。
 import * as fs from 'fs/promises';
 
 /**
@@ -29,6 +33,29 @@ import * as fs from 'fs/promises';
  * meaningfully reducing the underlying hooks-as-shell-execution risk.
  * If a project-level containment policy is wanted later, scope it to the
  * `project` level only rather than re-enabling it everywhere.
+ *
+ * 日本語
+ * スキルディレクトリ内のシンボリックリンクのエントリを検証した結果。
+ *
+ *  - `ok: true`  → リンク先が解決でき、ディレクトリである。
+ *  - `ok: false` → `not-directory`（リンク先は存在するがファイル/ソケット等）
+ *    または `invalid`（壊れたリンク、権限拒否、stat 時の競合）。呼び出し元は警告を出してエントリを読み飛ばす。
+ *
+ * スキルディレクトリの外を指すシンボリックリンクは意図的に拒否「しない」。元々のシンボリックリンク対応
+ * （`f02225226 feat(core): add symlink support for skill manager`）は、ユーザーが
+ * 「シンボリックリンクを使ってより柔軟にスキルを整理・共有できる」ように設計された。典型的な構成は、
+ * ディスク上に 1 つのスキルリポジトリを置き、その一部を `~/.qwen/skills/` にリンクするというもの。
+ * PR #3604 はコード実行経路の緩和策として範囲外のリンク先を一律に拒否する包含チェックを追加したが、
+ * その脅威モデルは「攻撃者がシンボリックリンクは書けるが通常ファイルは書けない」状況にしか当てはまらない
+ * （単一ユーザーの `~/.qwen/skills/` ではきわめて限定的。ディレクトリへの書き込み権があれば攻撃者は
+ * 本物の `SKILL.md` を直接置けるため）。したがってこのチェックは差し引きでマイナスだった —
+ * サポート対象であるユーザー管理のシンボリックリンク運用を壊す一方、根本にある
+ * 「フックがシェル実行になる」リスクを実質的には下げなかった。
+ * 将来プロジェクトレベルの包含ポリシーが必要になったら、全体で再有効化するのではなく
+ * `project` レベルだけに限定すること。
+ *
+ * 【補足】`ok` の値で分岐する判別可能なユニオン型（discriminated union）。`if (!check.ok)` の後では
+ * TypeScript が reason / error を持つ側の型に絞り込んでくれる。
  */
 export type SymlinkTargetCheck =
   | { ok: true; realPath: string }
@@ -44,6 +71,14 @@ export type SymlinkTargetCheck =
  *
  * Used by both `skill-load.ts` (extension parser) and `skill-manager.ts`
  * (project/user/bundled parser) so the two paths stay in sync.
+ *
+ * 日本語
+ * `skillDir` にあるシンボリックリンクが (a) 解決でき、(b) ディレクトリを指していることを検証する。
+ * リンク先はディスク上のどこにあってもよい。
+ *
+ * `skill-load.ts`（拡張機能のパーサー）と `skill-manager.ts`（project/user/bundled のパーサー）の
+ * 両方が使い、2 つの経路の判定を揃える。
+ * 【補足】例外は投げず、すべて戻り値（SymlinkTargetCheck）で結果を返す。
  */
 export async function validateSymlinkTarget(
   skillDir: string,

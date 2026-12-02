@@ -13,10 +13,29 @@
  *
  * Deliberately a leaf module — imported by both the omni pipeline and the
  * OpenAI converter, so it must not pull in either side.
+ *
+ * 日本語
+ * 開示（disclosure）テキストの配信（決定 D8）: 情報が失われるポリシー派生物（縮小・切り出し等）は、
+ * 開示テキストをメディア Part の「すぐ隣」に置いてモデルに届けなければならない。こうすることで、
+ * メディアを移動させるプロバイダー変換器（splitToolMedia）がペアごと一緒に動かせ、モデルも開示を
+ * 正しいリソースに結び付けられる。
+ *
+ * 意図的に末端（leaf）モジュールにしている。omni パイプラインと OpenAI 変換器の両方から import
+ * されるので、どちらの側も引き込んではならない。
  */
+
+// 【補足】このファイルの役割: モデルに見せる「注釈テキスト」の書式と解析を一手に担う。
+// 注釈は「【マーカー】<表示名>：<本文>」形式（区切りは全角コロン `：`）。マーカー（中国語）の意味:
+//   【媒体降质】= メディア劣化の開示、【媒体省略】= メディア省略の通知、【媒体转写】= 書き起こし、
+//   【媒体资源】= セッションハンドル形式の参照、【媒体路径】= 絶対パス形式の参照。
+// 主な利用元: packages/core/src/omni/index.ts（書き手）、export.ts / memory-side-query.ts（読み手）、
+// packages/core/src/core/openaiContentGenerator/converter.ts（開示とメディアをペアで移動）。
+// これらの文字列はモデルが読むプロトコルの一部なので、値を変えると互換性が壊れる。
 
 /** Marks a text Part as a media-degradation disclosure. Converters key on
  * this prefix to keep the disclosure adjacent to its media part. */
+// テキスト Part がメディア劣化の開示であることを示す。変換器はこの接頭辞をキーにして、
+// 開示をそのメディア Part の隣に保つ。
 export const OMNI_DISCLOSURE_TEXT_PREFIX = '【媒体降质】';
 
 /**
@@ -26,12 +45,20 @@ export const OMNI_DISCLOSURE_TEXT_PREFIX = '【媒体降质】';
  * UNESCAPED separator instead of guessing; names without the separator
  * pass through unchanged, so the model-visible text is identical in the
  * common case.
+ *
+ * 日本語
+ * 注釈の文法では、表示名とペイロードを全角コロンで区切る。しかし表示名（ベース名）自体に
+ * 全角コロンが含まれることがある。書き手が名前をエスケープしておくことで、読み手は推測せずに
+ * 最初の「エスケープされていない」区切りで分割できる。区切り文字を含まない名前はそのまま通るので、
+ * よくあるケースではモデルに見えるテキストは変わらない。
+ * 【補足】例: `a：b.png` → `a\：b.png`。先にバックスラッシュ自体を `\\` に二重化してから
+ * コロンをエスケープしている（順序が逆だとエスケープ用の `\` まで二重化されてしまう）。
  */
 export function escapeAnnotationName(name: string): string {
   return name.replaceAll('\\', '\\\\').replaceAll('：', '\\：');
 }
 
-/** Inverse of {@link escapeAnnotationName}. */
+/** Inverse of {@link escapeAnnotationName}. （{@link escapeAnnotationName} の逆変換） */
 export function unescapeAnnotationName(escaped: string): string {
   return escaped.replace(/\\([\s\S])/g, '$1');
 }
@@ -40,6 +67,11 @@ export function unescapeAnnotationName(escaped: string): string {
  * Split an annotation body `<escaped-name>：<payload>` at the first
  * unescaped separator. Returns undefined when no unescaped separator
  * exists (not an annotation body).
+ *
+ * 日本語
+ * 注釈本文 `<エスケープ済み名前>：<ペイロード>` を、最初のエスケープされていない区切りで分割する。
+ * エスケープされていない区切りが無ければ（注釈本文ではない）undefined を返す。
+ * 【補足】1 文字ずつ走査し、`\` の直後の 1 文字はスキップする（escaped フラグ）単純な状態機械。
  */
 export function splitAnnotationBody(
   body: string,
@@ -73,28 +105,40 @@ export function splitAnnotationBody(
  * repeating the prefix on every one of N frames is pure noise. Anchored so
  * only a lone marker matches — the first frame's header (which begins with
  * 原视频…) does not.
+ *
+ * 日本語
+ * `<00:11>` や `<1:02:03>` のような裸のキーフレームのタイムスタンプラベル。サンプリングした
+ * 1 フレームの隣に置くテキスト（read_video のフレームごとの `<timestamp>` に倣ったもの）。
+ * 意図的に 【媒体降质】<name>： 接頭辞を付けない: 共通の劣化通知は最初のフレームのヘッダーで
+ * 1 回だけ述べられ、N フレームそれぞれに接頭辞を繰り返すのは単なるノイズだからだ。
+ * 正規表現は先頭・末尾でアンカーしているので、単独のマーカーだけがマッチし、
+ * 最初のフレームのヘッダー（原视频… =「元の動画…」で始まる）はマッチしない。
  */
 export function isKeyframeTimestampLabel(text: string): boolean {
   return /^<\d{1,2}:\d{2}(?::\d{2})?>$/.test(text);
 }
 
-/** Model-facing disclosure text for one degraded resource. */
+/** Model-facing disclosure text for one degraded resource. （劣化したリソース 1 つ分の、モデル向け開示テキスト） */
 export function formatDisclosureText(
   displayName: string,
   disclosure: string,
 ): string {
   // Bare per-frame timestamp markers are delivered clean — the one-time
   // degradation notice already rode on the first keyframe's header.
+  // フレームごとの裸のタイムスタンプマーカーはそのまま配信する。1 回限りの劣化通知は
+  // すでに最初のキーフレームのヘッダーに載っている。
   if (isKeyframeTimestampLabel(disclosure)) {
     return disclosure;
   }
   return `${OMNI_DISCLOSURE_TEXT_PREFIX}${escapeAnnotationName(displayName)}：${disclosure}`;
 }
 
-/** Whether a text is a disclosure emitted by {@link formatDisclosureText}. */
+/** Whether a text is a disclosure emitted by {@link formatDisclosureText}. （テキストが {@link formatDisclosureText} の出力した開示かどうか） */
 export function isDisclosureText(text: string): boolean {
   // Bare timestamp markers carry no prefix, but must still travel WITH their
   // image when splitToolMedia relocates media out of a tool message.
+  // 裸のタイムスタンプマーカーは接頭辞を持たないが、splitToolMedia がツールメッセージから
+  // メディアを移動させる際には、やはりその画像と一緒に移動しなければならない。
   return (
     text.startsWith(OMNI_DISCLOSURE_TEXT_PREFIX) ||
     isKeyframeTimestampLabel(text)
@@ -104,9 +148,11 @@ export function isDisclosureText(text: string): boolean {
 /** Marks a text Part as an explicit-omission notice: the transport guard
  * could not bring a resource within limits, so the media was withheld and
  * this text stands in its place (policy design §10.2). */
+// テキスト Part が明示的な省略通知であることを示す: 転送ガードがリソースを上限内に収められず、
+// メディアは送られず、このテキストがその代わりになる（ポリシー設計 §10.2）。
 export const OMNI_OMISSION_TEXT_PREFIX = '【媒体省略】';
 
-/** Model-facing omission notice for one withheld resource. */
+/** Model-facing omission notice for one withheld resource. （送信を見送ったリソース 1 つ分の、モデル向け省略通知） */
 export function formatOmissionText(
   displayName: string,
   reason: string,
@@ -118,9 +164,12 @@ export function formatOmissionText(
  * §6.2 transcript protocol, `metadata.omniRole: 'transcript'`) produced by
  * a fixed policy and delivered as text instead of (or alongside) the media
  * Part. */
+// テキスト Part がメディアの書き起こしであることを示す: 固定ポリシーが生成したテキスト派生物
+// （上流 P §6.2 の書き起こしプロトコル、`metadata.omniRole: 'transcript'`）で、メディア Part の
+// 代わりに（または並べて）テキストとして配信される。
 export const OMNI_TRANSCRIPT_TEXT_PREFIX = '【媒体转写】';
 
-/** Model-facing transcript text for one media resource. */
+/** Model-facing transcript text for one media resource. （メディアリソース 1 つ分の、モデル向け書き起こしテキスト） */
 export function formatTranscriptText(
   displayName: string,
   transcript: string,
@@ -139,6 +188,14 @@ export function formatTranscriptText(
  * is shown in `omni_recall_media_memory` (and other omni tools that accept
  * a resourceId / inputPath); recall resolves the path form back to the
  * session handle. */
+// テキスト Part が「ハンドル形式」のセッションリソース注釈（{@link formatResourceHandleText}）で
+// あることを示す: リソースに対して発行された不透明な `resourceId`（メモリ設計 M §5.2）で、
+// パスを持たないソース（ツール／URL／想起のメディア）に使う。それらの実際の場所はモデルに決して
+// 見せてはならない内部オブジェクトストアのパスだからだ。パス形式は別のマーカー
+// （{@link OMNI_RESOURCE_PATH_TEXT_PREFIX}）を使うので、`：` 区切りやバックスラッシュを正当に含みうる
+// 生の絶対パスが `<name>：<handle>` と誤読されることはない。モデルは提示された方の値を
+// `omni_recall_media_memory`（や resourceId / inputPath を受け取る他の omni ツール）で参照し、
+// 想起はパス形式をセッションハンドルに解決し直す。
 export const OMNI_RESOURCE_HANDLE_TEXT_PREFIX = '【媒体资源】';
 
 /** Marks a text Part as a session resource annotation in the PATH form
@@ -148,9 +205,14 @@ export const OMNI_RESOURCE_HANDLE_TEXT_PREFIX = '【媒体资源】';
  * marker (distinct from {@link OMNI_RESOURCE_HANDLE_TEXT_PREFIX}) lets the
  * path ride VERBATIM — never escaped — so the displayed reference is
  * byte-for-byte the real on-disk path on every OS. */
+// テキスト Part が「パス形式」のセッションリソース注釈（{@link formatResourcePathText}）であることを示す:
+// モデルから見えるローカルファイルの絶対パスで、ハンドルの代わりに表示する。モデルはすでにそのパスを
+// 知っており、再読み込みやツールへの指定を直接できるからだ。専用のマーカー
+// （{@link OMNI_RESOURCE_HANDLE_TEXT_PREFIX} とは別）があるので、パスを一切エスケープせずそのまま載せられ、
+// 表示される参照はどの OS でも実際のディスク上のパスとバイト単位で一致する。
 export const OMNI_RESOURCE_PATH_TEXT_PREFIX = '【媒体路径】';
 
-/** Model-facing resource-handle annotation for one delivered resource. */
+/** Model-facing resource-handle annotation for one delivered resource. （配信したリソース 1 つ分の、モデル向けリソースハンドル注釈） */
 export function formatResourceHandleText(
   displayName: string,
   resourceId: string,
@@ -172,6 +234,16 @@ export function formatResourceHandleText(
  * only a payload matching the exact handle grammar is accepted, so neither a
  * genuine path nor a displayName ending in a handle-shaped suffix can
  * masquerade as a real handle. */
+// {@link formatResourceHandleText} が出力したハンドル注釈から resourceId を取り出す。それ以外の
+// テキスト（パス形式を含む）なら undefined。ハンドルの文法はハーネスが発行するもの
+// （`media-<n>-<hex>`）なので、表示名（区切りを含みうる）ではなくそれをキーに解析する。
+//
+// 分割位置は {@link splitAnnotationBody} で求める「最初のエスケープされていない区切り」。表示名自体が
+// `：` を含むことがあり書き手はそれをエスケープするので、エスケープを無視した分割では誤った区切りで
+// 切ってハンドルを失ってしまう。（パス形式は上のマーカーチェックで弾かれる — 専用の
+// {@link OMNI_RESOURCE_PATH_TEXT_PREFIX} を使うため。）さらに、ハンドル文法に完全一致するペイロードだけを
+// 受け付けるので、本物のパスも、ハンドル風の接尾辞で終わる表示名も、本物のハンドルを装えない。
+// 【補足】呼び出し元: packages/core/src/omni/export.ts、memory-side-query.ts。
 export function parseResourceHandleText(text: string): string | undefined {
   if (!text.startsWith(OMNI_RESOURCE_HANDLE_TEXT_PREFIX)) return undefined;
   const split = splitAnnotationBody(
@@ -201,6 +273,20 @@ export function parseResourceHandleText(text: string): string | undefined {
  * displayed reference is byte-for-byte the on-disk path (re-readable on
  * every OS), and the marker alone tells {@link parseResourcePathText} it
  * apart from the handle form.
+ *
+ * 日本語
+ * 実際のローカルパスから再読み込みできるメディア向けの、モデル向けリソース注釈: 不透明なハンドルの
+ * 代わりに絶対パスを使う。ソースがモデルから見えるローカルファイルの場合に使う（モデルはすでに
+ * パスを持っていて read_file したりツールに指定したりできる）ので、不透明な `media-<n>-<hex>`
+ * ハンドルは冗長なノイズになる。想起（能動ツールと受動セレクターの両方）は
+ * `MediaResourceRegistry.resolveByFileRef` でパスからセッションハンドルを復元する — どちらの形式で
+ * 表示してもバインディングは登録される。パスを持たないソース（ツール／URL メディア。実際の場所は
+ * 内部オブジェクトストアのパス）はハンドル形式（{@link formatResourceHandleText}）のまま: 見せられる
+ * 有用なパスが存在しないため。
+ *
+ * パスは専用のマーカー（{@link OMNI_RESOURCE_PATH_TEXT_PREFIX}）の下にそのまま（エスケープせず）載る。
+ * そのため表示される参照はディスク上のパスとバイト単位で一致し（どの OS でも再読み込み可能）、
+ * マーカーだけで {@link parseResourcePathText} がハンドル形式と区別できる。
  */
 export function formatResourcePathText(absolutePath: string): string {
   return `${OMNI_RESOURCE_PATH_TEXT_PREFIX}${absolutePath}`;
@@ -215,12 +301,20 @@ export function formatResourcePathText(absolutePath: string): string {
  * {@link parseResourcePathText} from consuming ordinary prose that merely
  * starts with the resource prefix — `formatResourcePathText` is only ever
  * handed an absolute path.
+ *
+ * 日本語
+ * `p` がいずれかの OS の絶対ファイルシステムパスの形をしていれば true — POSIX（`/…`）、
+ * Windows のドライブ（`C:\…` / `C:/…`）、Windows の UNC（`\\host\share`）。意図的にプラットフォーム
+ * 非依存にしている: ある OS で記録された軌跡（trajectory）を別の OS で解析するので、ホストの文法しか
+ * 認識しない `node:path.isAbsolute` は判定として不適切。{@link parseResourcePathText} が、たまたま
+ * リソース接頭辞で始まるだけの普通の文章を取り込まないようにするために使う —
+ * `formatResourcePathText` には常に絶対パスしか渡されない。
  */
 export function isAbsolutePathLike(p: string): boolean {
   return (
-    p.startsWith('/') || // POSIX
-    /^[A-Za-z]:[\\/]/.test(p) || // Windows drive
-    p.startsWith('\\\\') // Windows UNC (unescaped)
+    p.startsWith('/') || // POSIX （POSIX の絶対パス）
+    /^[A-Za-z]:[\\/]/.test(p) || // Windows drive （Windows のドライブ指定）
+    p.startsWith('\\\\') // Windows UNC (unescaped) （Windows の UNC パス。実際の値はバックスラッシュ 2 個）
   );
 }
 
@@ -239,6 +333,18 @@ export function isAbsolutePathLike(p: string): boolean {
  * sufficient — a pasted absolute-path line is byte-identical to a genuine
  * annotation, so consumers that must never fabricate media (the exporter)
  * additionally gate on {@link isHarnessAnnotationPart} provenance.
+ *
+ * 日本語
+ * {@link formatResourcePathText} が出力したパス形式のリソース注釈から絶対パスを取り出す。それ以外の
+ * テキストなら undefined。パス形式専用のマーカー（{@link OMNI_RESOURCE_PATH_TEXT_PREFIX}）をキーにするので、
+ * ハンドル形式（`【媒体资源】`）は候補にならず、パスはそのまま（アンエスケープなし）で取り出される。
+ *
+ * ペイロードは絶対パスにも見えなければならない（{@link isAbsolutePathLike}）。
+ * `formatResourcePathText` は常に絶対パスしか出力せず、このガードによって、たまたまマーカーで始まる
+ * 普通の文章（貼り付けられた `【媒体路径】清单`（=「メディアパス一覧」）の行や、1 行目がそれで始まる
+ * `@` 参照ドキュメント）が注釈と誤認されるのを防ぐ。このテキスト上のガードは必要条件だが十分条件では
+ * ない — 貼り付けられた絶対パスの行は本物の注釈とバイト単位で同一なので、メディアを捏造しては
+ * ならない利用側（エクスポーター）は、加えて {@link isHarnessAnnotationPart} による出自（provenance）でも判定する。
  */
 export function parseResourcePathText(text: string): string | undefined {
   if (!text.startsWith(OMNI_RESOURCE_PATH_TEXT_PREFIX)) return undefined;
@@ -256,6 +362,16 @@ export function parseResourcePathText(text: string): string | undefined {
  * but the OpenAI converter rebuilds wire Parts by picking known fields, so
  * the tag never reaches the model API. Structural (not genai `Part`) so the
  * cycle-avoiding omni writer can return it as a plain `{ text }` shape. */
+// ハーネスが書いたパス形式の注釈 Part: {@link formatResourcePathText} のテキストに出自タグを加えたもの。
+// パス形式のテキストは、ハーネスが出力したものでもユーザーが貼り付け／`@` 参照したものでも
+// バイト単位で同一なので、テキストだけでは本物の注釈と文章を区別できない。書き手は自分の Part に
+// タグを付け、エクスポーターはこのタグが会話記録（transcript）に残っている場合だけパス形式の Part を
+// 消費する。このフィールドは記録される Content に載る（createUserContent は `thought` のように
+// 未知の Part フィールドを保持する）が、OpenAI 変換器は既知のフィールドだけを拾って送信用 Part を
+// 作り直すので、タグがモデル API に届くことはない。genai の `Part` 型ではなく構造的な型にしているのは、
+// 循環 import を避ける omni の書き手が素の `{ text }` 形状として返せるようにするため。
+// 【補足】`omniHarnessAnnotation: true` はリテラル型 true。TS は構造的型付けなので、同じ形を持つ
+// オブジェクトなら明示的な implements なしにこの型として扱える（Java の名前的型付けとの違い）。
 export interface HarnessPathAnnotationPart {
   text: string;
   omniHarnessAnnotation: true;
@@ -264,6 +380,9 @@ export interface HarnessPathAnnotationPart {
 /** Build the path-form annotation Part the writer emits, tagged with
  * {@link HarnessPathAnnotationPart} provenance. Shared by the writer and
  * tests so a test models the real emitted shape. */
+// 書き手が出力する、{@link HarnessPathAnnotationPart} の出自タグ付きのパス形式注釈 Part を作る。
+// テストが実際に出力される形をなぞれるよう、書き手とテストで共有している。
+// 【補足】呼び出し元: packages/core/src/omni/index.ts（ローカルファイル配信時の注釈）。
 export function harnessPathAnnotationPart(
   absolutePath: string,
 ): HarnessPathAnnotationPart {
@@ -275,6 +394,10 @@ export function harnessPathAnnotationPart(
 
 /** True when `part` carries the {@link HarnessPathAnnotationPart} provenance
  * tag (mirrors the exporter's `isThoughtPart` field read). */
+// `part` が {@link HarnessPathAnnotationPart} の出自タグを持っていれば true
+// （エクスポーターの `isThoughtPart` のフィールド読み取りに倣う）。
+// 【補足】引数が unknown なので、object かつ非 null を確認してから型アサーション（as）で
+// フィールドを読む。`Partial<T>` は T の全プロパティを省略可能にした型。
 export function isHarnessAnnotationPart(part: unknown): boolean {
   return (
     typeof part === 'object' &&

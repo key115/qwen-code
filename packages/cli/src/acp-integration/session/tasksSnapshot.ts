@@ -4,6 +4,14 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: セッションで動いているバックグラウンドタスク（サブエージェント・シェル・モニター・
+// ワークフロー・スケジュール済みタスク）の状態を、ACP / HTTP デーモン（serve）の状態取得 API 用の
+// JSON 形式（acp-bridge/status の ServeSession*Status 型）にシリアライズする。
+// - buildSessionTasksStatus(): メモリ上の各レジストリから現在のタスク一覧を作る（同期処理）。
+// - buildSessionAgentsStatus(): メモリ上のエージェントに加えて、ディスク上のサブエージェントのメタデータ
+//   （サイドカーファイル `agent-<id>.meta.json`）も読み、過去・停止中のエージェントも含めた一覧を作る。
+// 呼び出し元: packages/cli/src/acp-integration/acpAgent.ts の同名 private メソッド（状態取得の拡張メソッド処理）。
+// 出力は外部（クライアント）へ送るため、内部オブジェクトをそのまま渡さずスプレッド等でコピーして共有を断つ。
 import {
   buildBackgroundEntryLabel,
   getSubagentSessionDir,
@@ -38,6 +46,11 @@ import {
   type ServeSessionWorkflowTaskStatus,
 } from '@qwen-code/acp-bridge/status';
 
+// 【補足】サイドカー読み込み結果のキャッシュ（モジュールレベルのシングルトン）。
+// キー: `<ディレクトリ>\0<セッションID>`。ディレクトリの更新時刻（ナノ秒、bigint）と各メタファイルの内容
+// （JSON 文字列の署名）が変わっていなければ、前回のタスク一覧を再利用してディスク走査を省く。
+// 最大 20 エントリで、超えたら挿入順が最も古いものから捨てる（Map は挿入順を保つので簡易 LRU になる）。
+// 同時に読むメタファイルは最大 8 個（p-limit で並行数を制限し、ファイルディスクリプタの枯渇を防ぐ）。
 const MAX_AGENT_SIDECAR_CACHE_ENTRIES = 20;
 const MAX_AGENT_SIDECAR_READ_CONCURRENCY = 8;
 const agentSidecarCache = new Map<
@@ -49,6 +62,7 @@ const agentSidecarCache = new Map<
   }
 >();
 
+// 【補足】実行時間（ミリ秒）。終了していなければ now までの経過時間。負にならないよう 0 で下限を取る。
 function runtimeMs(
   entry: { startTime: number; endTime?: number },
   now: number,
@@ -56,7 +70,9 @@ function runtimeMs(
   return Math.max(0, (entry.endTime ?? now) - entry.startTime);
 }
 
-/** Include `{key: value}` in a spread only when `value` is defined; empty object otherwise. */
+/** Include `{key: value}` in a spread only when `value` is defined; empty object otherwise. （`value` が定義されているときだけスプレッドに `{key: value}` を含め、そうでなければ空オブジェクトを返す） */
+// 【補足】`{ [P in K]: V }` はマップ型（mapped type）で、キー名 K を持つオブジェクト型を表す。
+// JSON に `"key": undefined` を残さないための小道具で、このファイルの ...optionalField(...) で多用される。
 function optionalField<K extends string, V>(
   key: K,
   value: V | undefined,
@@ -66,6 +82,11 @@ function optionalField<K extends string, V>(
     : ({} as Record<string, never>);
 }
 
+// 【補足】表示するエージェントタスクを絞り込み、開始時刻順に並べる。
+// - running（実行中）はすべて残す。
+// - paused（一時停止）と、終了済み（completed / failed / cancelled）は、それぞれ新しい順に最大
+//   MAX_RETAINED_TERMINAL_AGENTS 件だけ残す（古い履歴で一覧が膨らみ続けないように）。
+// 並び替えの `a || b` は、前の比較が 0（同順）のときだけ次のキーで比較する多段ソートのイディオム。
 function retainAgentTasks(
   tasks: ServeSessionAgentTaskStatus[],
 ): ServeSessionAgentTaskStatus[] {
@@ -107,6 +128,7 @@ function retainAgentTasks(
     .sort((a, b) => a.startTime - b.startTime || a.id.localeCompare(b.id));
 }
 
+// 【補足】メモリ上のサブエージェントタスク（AgentTask）を状態 API 用の形に変換する。
 function serializeAgentTask(
   entry: AgentTask,
   now: number,
@@ -125,6 +147,8 @@ function serializeAgentTask(
     isBackgrounded: entry.isBackgrounded,
     // Nested-agent lineage for client-side tree rendering. AgentTask uses
     // `null` parentAgentId for top-level launches — normalize to absent.
+    // 日本語: クライアント側で木構造を描画するための、入れ子エージェントの系譜情報。AgentTask は
+    // トップレベルで起動したものの parentAgentId に `null` を使うので、未設定（キーなし）に正規化する。
     ...optionalField('parentAgentId', entry.parentAgentId ?? undefined),
     ...optionalField('parentName', entry.parentName),
     ...optionalField('depth', entry.depth),
@@ -145,6 +169,7 @@ function serializeAgentTask(
   };
 }
 
+// 【補足】バックグラウンドシェルタスクを変換する。ラベルには実行コマンドをそのまま使う。
 function serializeShellTask(
   entry: ShellTask,
   now: number,
@@ -167,6 +192,7 @@ function serializeShellTask(
   };
 }
 
+// 【補足】モニタータスク（コマンド出力を監視してイベント化するもの）を変換する。
 function serializeMonitorTask(
   entry: MonitorTask,
   now: number,
@@ -192,6 +218,7 @@ function serializeMonitorTask(
   };
 }
 
+// 【補足】ワークフロー定義のメタデータから予定フェーズ一覧（title と任意の detail）を取り出す。無ければ undefined。
 function plannedPhases(
   meta: WorkflowTask['meta'] | undefined,
 ): ServeSessionWorkflowTaskStatus['plannedPhases'] {
@@ -201,6 +228,9 @@ function plannedPhases(
   );
 }
 
+// 【補足】実行中（メモリ上）のワークフロー実行を変換する。ID には runId を使い、ラベルは
+// 定義名 → ワークフロー名 → 説明 → runId の順で最初に見つかったものを使う（`??` の連鎖）。
+// 配列・ネストしたオブジェクトはコピーして、送信後にレジストリ側の変更が混ざらないようにする。
 function serializeWorkflowTask(
   entry: WorkflowTask,
   now: number,
@@ -261,6 +291,8 @@ function serializeWorkflowTask(
   };
 }
 
+// 【補足】ディスクに保存された過去のワークフロー実行（スナップショット）を変換する。isHistorical: true を付け、
+// 承認待ちは常に 0、現在フェーズは記録された最後のフェーズとする。実行時間は終了時刻（無ければ開始時刻）基準。
 function serializeWorkflowSnapshot(
   snapshot: WorkflowSnapshot,
 ): ServeSessionWorkflowTaskStatus {
@@ -273,10 +305,14 @@ function serializeWorkflowSnapshot(
     // The daemon's own answer, so a client never offers a retry or rerun it
     // would refuse. `args` itself stays off the wire: it can be 256 KiB, and
     // it is the caller's data.
+    // 日本語: デーモン自身の判断結果を伝えるので、クライアントはデーモンが拒否するようなリトライや再実行を
+    // 提示しない。`args` そのものは送信しない。最大 256 KiB になり得るうえ、呼び出し元のデータだから。
     ...optionalField(
       'argsUnavailable',
       // `true as const`: the field is `true | undefined`, and a plain `true`
       // in this position widens to `boolean`.
+      // 日本語: `true as const` とする理由: このフィールドの型は `true | undefined` だが、この位置で
+      // 素の `true` を書くと型が `boolean` に広がって（widening）しまうため。
       snapshotArgsUnavailable(snapshot) === undefined
         ? undefined
         : (true as const),
@@ -332,6 +368,8 @@ function serializeWorkflowSnapshot(
   };
 }
 
+// 【補足】セッション内のスケジュール済みタスク（cron ジョブ、または '@wakeup' の自己起床）を変換する。
+// expiresAt が無限大（期限なし）なら null、次回実行時刻は cron 式から計算する。スケジューラーが無効なら enabled=false。
 function serializeSessionScheduledTask(
   job: CronJob,
   schedulerDisabled: boolean,
@@ -351,6 +389,13 @@ function serializeSessionScheduledTask(
   };
 }
 
+// 【補足】セッションのタスク一覧の状態を組み立てる。
+// 1. バックグラウンドエージェント・シェル・モニターの各レジストリから全件を変換する。
+// 2. includeWorkflows が true のときだけワークフロー（実行中＋履歴）を含める。履歴のうち
+//    メモリ上にも存在する runId は重複するので除外する。
+// 3. 全タスクを開始時刻順に並べる。
+// 4. cron が有効なら、永続化されない（durable でない＝セッション限定の）スケジュール済みタスクを作成時刻順に加える。
+// now や workflowHistory は既定値付き引数（テストで固定値を渡せるようにしている）。
 export function buildSessionTasksStatus(
   sessionId: string,
   config: Config,
@@ -409,6 +454,18 @@ export function buildSessionTasksStatus(
   };
 }
 
+// 【補足】セッションのサブエージェント一覧の状態を組み立てる（ディスク上の履歴も含む）。処理の流れ:
+// 1. サブエージェントのセッションディレクトリの mtime（ナノ秒）を取得し、キャッシュと比較する。
+//    ディレクトリ mtime が同じでも、既知のメタファイルの中身が変わり得るので、各メタファイルを読み直して
+//    JSON 署名が一致するかも確認する。一致すればキャッシュのタスク一覧を使う。
+// 2. キャッシュが使えなければ `*.meta.json` を名前順に最大 MAX_AGENT_TRACE_NODES 件列挙する。
+//    ディレクトリが無い（ENOENT）場合はサイドカーなしとして続行し、それ以外のエラーは投げる。
+// 3. 並行数を制限しながら各メタファイルを読み、型・値・ファイル名・親セッション ID を厳密に検証する。
+//    不正なものは捨て、「走査が不完全」フラグを立てる（その場合はキャッシュに保存しない）。
+// 4. フォアグラウンドで実行中のまま記録されたもの（このプロセスでは既に動いていない）は表示しない。
+//    バックグラウンドで実行中と記録されたものは、プロセス再起動などで止まっているため paused として表示する。
+// 5. 走査が完全ならキャッシュを更新し、上限超過分を古い順に捨てる。
+// 6. 最後にメモリ上の現在のエージェントタスクで上書きし（ライブ情報を優先）、retainAgentTasks で絞り込む。
 export async function buildSessionAgentsStatus(
   sessionId: string,
   config: Config,
@@ -453,6 +510,8 @@ export async function buildSessionAgentsStatus(
     if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
   }
 
+  // 【補足】pLimit は「同時実行数を制限した関数ラッパー」を作るライブラリ。Promise.all で全件を投げても、
+  // 実際に同時に走るのは最大 8 件になる（Java の固定サイズスレッドプールに投げるイメージ）。
   const limitAgentSidecarRead = pLimit(MAX_AGENT_SIDECAR_READ_CONCURRENCY);
   let sidecarScanIncomplete = false;
   await Promise.all(
@@ -551,6 +610,7 @@ export async function buildSessionAgentsStatus(
       tasks,
       metaSignatures,
     });
+    // 【補足】直前に delete → set したので、このキーは最新（末尾）になる。先頭（最古）から上限まで削る。
     while (agentSidecarCache.size > MAX_AGENT_SIDECAR_CACHE_ENTRIES) {
       const oldest = agentSidecarCache.keys().next().value;
       if (!oldest) break;

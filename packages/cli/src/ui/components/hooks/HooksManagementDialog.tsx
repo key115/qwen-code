@@ -4,6 +4,16 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: `/hooks` コマンドで開くフック管理ダイアログのルートコンポーネント。
+// - 呼び出し元: packages/cli/src/ui/components/DialogManager.tsx（onClose に uiActions.closeHooksDialog を渡す）。
+// - 責務は 3 つ:
+//   1. 設定（User / Workspace の settings.json）、有効な拡張機能、現在セッションのセッションフックから
+//      フック定義を集め、イベント → マッチャーグループ → フック設定 の表示用ツリー（HookEventDisplayInfo[]）を作る
+//   2. 画面遷移を「ナビゲーションスタック」（配列の末尾が現在のステップ）で管理する
+//      一覧（HooksListStep）→ イベント詳細（HookDetailStep）→ マッチャー詳細（HookMatcherDetailStep）→
+//      フック詳細（HookConfigDetailStep）。Esc でスタックを 1 つ戻し、最下段なら閉じる
+//   3. すべてのキー入力（↑↓ / Enter / Esc）をここで一括処理し、子ステップは表示専用にする
+// - 読み取り専用で、フックの追加・編集機能は持たない。
 import { useState, useCallback, useEffect, useMemo } from 'react';
 import { Box, Text } from 'ink';
 import { theme } from '../../semantic-colors.js';
@@ -40,8 +50,12 @@ import {
 } from './constants.js';
 import { t } from '../../../i18n/index.js';
 
+// 【補足】デバッグ用ロガー（タグ HOOKS_DIALOG）。不正なフック定義をスキップしたことなどを記録する。
 const debugLogger = createDebugLogger('HOOKS_DIALOG');
 
+// 【補足】settings.json から読んだ値（型が保証されない unknown）が、正しい形のフック設定かを確認する型ガード。
+// 戻り値の型 `config is HookConfig` により、true を返した場合は呼び出し側で HookConfig 型として扱える。
+// 種類ごとの必須フィールド: command→command 文字列、http→url 文字列、function→callback 関数、prompt→prompt 文字列。
 function isValidHookConfig(config: unknown): config is HookConfig {
   if (typeof config !== 'object' || config === null || !('type' in config)) {
     return false;
@@ -62,6 +76,8 @@ function isValidHookConfig(config: unknown): config is HookConfig {
   return false;
 }
 
+// 【補足】1 つのフック定義（{ matcher?, sequential?, hooks: [...] }）の形を検証する型ガード。
+// hooks 配列の全要素が正しいフック設定であり、matcher は文字列、sequential は真偽値である必要がある。
 function isValidHookDefinition(def: unknown): def is HookDefinition {
   if (typeof def !== 'object' || def === null) {
     return false;
@@ -84,6 +100,8 @@ function isValidHookDefinition(def: unknown): def is HookDefinition {
   return true;
 }
 
+// 【補足】settings の `hooks` セクション全体の形を確認する。イベント名をキー、定義配列を値とするオブジェクトであること。
+// HOOKS_CONFIG_FIELDS（イベントではない設定用フィールド名）に該当するキーは配列でなくても許容して読み飛ばす。
 function isValidHooksRecord(hooks: unknown): hooks is Record<string, unknown> {
   if (typeof hooks !== 'object' || hooks === null) {
     return false;
@@ -100,6 +118,8 @@ function isValidHooksRecord(hooks: unknown): hooks is Record<string, unknown> {
   return true;
 }
 
+// 【補足】指定イベントの定義配列から、形が正しいものだけを取り出す。不正なものはデバッグログに残してスキップし、
+// 1 件の不正な定義でダイアログ全体が表示できなくなるのを防ぐ。
 function getValidHookDefinitions(
   hooksRecord: Record<string, unknown>,
   eventName: string,
@@ -130,6 +150,8 @@ export function HooksManagementDialog({
   const { columns: width } = useTerminalSize();
   const boxWidth = width - 4;
 
+  // 【補足】ダイアログ全体の枠幅は端末幅から余白分を引いた値。
+  // disableAllHooks が true なら、最初のステップを「無効化案内」画面（HooksDisabledStep）にする。
   const disableAllHooks = config?.getDisableAllHooks() ?? false;
 
   const [navigationStack, setNavigationStack] = useState<string[]>([
@@ -137,6 +159,10 @@ export function HooksManagementDialog({
       ? HOOKS_MANAGEMENT_STEPS.HOOKS_DISABLED
       : HOOKS_MANAGEMENT_STEPS.HOOKS_LIST,
   ]);
+  // 【補足】状態の種類:
+  // - selectedXxxIndex: Enter で「確定」した選択（イベント / マッチャー / フック設定）。-1 は未選択
+  // - list/detail/matcherSelectedIndex: 各画面でカーソルが乗っている行（まだ確定していない）
+  // - hooks / isLoading / loadError: 集めたフック情報と読み込み状態
   const [selectedHookIndex, setSelectedHookIndex] = useState<number>(-1);
   const [selectedMatcherIndex, setSelectedMatcherIndex] = useState<number>(-1);
   const [selectedConfigIndex, setSelectedConfigIndex] = useState<number>(-1);
@@ -147,6 +173,7 @@ export function HooksManagementDialog({
   const [isLoading, setIsLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
 
+  // 【補足】ナビゲーションスタックの末尾が現在のステップ。
   const currentStep =
     navigationStack[navigationStack.length - 1] ||
     HOOKS_MANAGEMENT_STEPS.HOOKS_LIST;
@@ -169,6 +196,14 @@ export function HooksManagementDialog({
     return null;
   }, [selectedHook, selectedMatcherIndex]);
 
+  // 【補足】ダイアログ全体のキー入力ハンドラー。現在のステップごとに処理を分ける:
+  // - 読み込み中/エラー時: Esc で閉じるだけ
+  // - HOOKS_LIST: ↑↓ でカーソル移動、Enter で選択イベントを確定し HOOK_DETAIL へ、Esc で閉じる
+  // - HOOK_DETAIL: マッチャー対応イベントならマッチャーグループを選んで HOOK_MATCHER_DETAIL へ、
+  //   非対応ならフック一覧（平坦化）から選んで HOOK_CONFIG_DETAIL へ。Esc で戻る
+  // - HOOK_MATCHER_DETAIL: グループ内のフックを選んで HOOK_CONFIG_DETAIL へ
+  // - HOOK_CONFIG_DETAIL: Esc で戻るのみ
+  // 【補足】handleNavigateBack は下で const 定義されているが、このコールバックが実際に呼ばれるのは定義後（キー入力時）なので参照できる。
   useKeypress(
     (key) => {
       if (isLoading || loadError) {
@@ -289,6 +324,12 @@ export function HooksManagementDialog({
     { isActive: true },
   );
 
+  // 【補足】表示用のフック情報を集める（同期処理）。DISPLAY_HOOK_EVENTS の各イベントについて、次の順で追加する:
+  // 1. ユーザー設定（~/.qwen/settings.json）の hooks
+  // 2. ワークスペース設定（プロジェクトの .qwen/settings.json）の hooks（承認状態に応じて enabled を決める）
+  // 3. 有効な拡張機能が提供する hooks
+  // 4. 現在のセッションに動的登録されたセッションフック（一時的なもの）
+  // マッチャー対応イベントはマッチャーごとにグループ化し、非対応イベントは '*' の 1 グループにまとめる（matcherGrouping.ts）。
   const fetchHooksData = useCallback((): HookEventDisplayInfo[] => {
     if (!config) return [];
 
@@ -350,6 +391,11 @@ export function HooksManagementDialog({
                 // Match the execution accessor: pending/rejected withholds;
                 // otherwise the block runs exactly when getProjectHooks()
                 // serves it (approved, or explicitly trusted, or headless).
+                // 日本語: 実行時のアクセサーと判定をそろえる。保留中/拒否済みなら実行されない。それ以外は
+                // getProjectHooks() がこのブロックを返すとき（承認済み、明示的に信頼済み、またはヘッドレス実行）に
+                // ちょうど実行される。
+                // 【補足】プロジェクトフックは第三者のリポジトリから持ち込まれ得るため、ユーザー承認制になっている
+                // （承認ダイアログは ProjectHooksApprovalDialog.tsx）。
                 enabled:
                   !config.isProjectHooksPendingApproval() &&
                   config.getProjectHooks() !== undefined,
@@ -389,6 +435,8 @@ export function HooksManagementDialog({
         }
       }
 
+      // 【補足】セッションフックは実行中にプログラム側から登録されるもの（settings には無い）。
+      // HookSystem が初期化済みでセッション ID がある場合のみ取得する。
       const hookSystem = config.getHookSystem();
       if (hookSystem) {
         const sessionId = config.getSessionId();
@@ -424,6 +472,8 @@ export function HooksManagementDialog({
     return result;
   }, [config, settings]);
 
+  // 【補足】マウント時（および config/settings 変化で fetchHooksData が作り直されたとき）にフック情報を読み込む。
+  // 処理自体は同期だが、cancelled フラグでアンマウント後の setState を防ぐ定番の形をとっている。
   useEffect(() => {
     let cancelled = false;
     setIsLoading(true);
@@ -452,6 +502,8 @@ export function HooksManagementDialog({
     };
   }, [fetchHooksData]);
 
+  // 【補足】1 つ前のステップに戻る。スタックが 1 段しか無ければ（最初の画面なら）ダイアログを閉じる。
+  // setState に関数を渡す形（関数型更新）で、常に最新のスタックを基に計算する。
   const handleNavigateBack = useCallback(() => {
     setNavigationStack((prev) => {
       if (prev.length <= 1) {
@@ -462,6 +514,8 @@ export function HooksManagementDialog({
     });
   }, [onClose]);
 
+  // 【補足】詳細表示するフック設定を求める。マッチャー非対応イベントでは平坦化した一覧のインデックス、
+  // 対応イベントでは選択中マッチャーグループ内のインデックスとして selectedConfigIndex を解釈する。
   const selectedConfig = useMemo(() => {
     if (!selectedHook) return null;
     if (!supportsMatchers(selectedHook.event)) {
@@ -484,6 +538,7 @@ export function HooksManagementDialog({
     return null;
   }, [selectedHook, selectedMatcher, selectedConfigIndex]);
 
+  // 【補足】全イベントの設定済みフック総数。無効化案内画面（HooksDisabledStep）で表示する。
   const configuredHooksCount = useMemo(
     () =>
       hooks.reduce(
@@ -494,6 +549,7 @@ export function HooksManagementDialog({
     [hooks],
   );
 
+  // 【補足】現在のステップに応じて中身を描画する。無効化案内は読み込み状態より優先して表示する。
   const renderContent = () => {
     if (currentStep === HOOKS_MANAGEMENT_STEPS.HOOKS_DISABLED) {
       return <HooksDisabledStep configuredHooksCount={configuredHooksCount} />;

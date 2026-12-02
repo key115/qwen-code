@@ -4,6 +4,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: `qwen serve` デーモンの「リモートアクセス入口（remote-access entrance）」を管理する。
+// - 通常デーモンはループバック（127.0.0.1）で待ち受けるが、本サービスは LAN 上の別端末（スマホ等）から
+//   接続できるよう、指定ネットワークインターフェースに第 2 の HTTP(S) リスナーを動的に開閉する。
+// - 接続にはランダム生成のリモートトークン（CredentialStore.setRemoteToken）が必要で、許可するページ
+//   オリジン（Origin ヘッダー）も厳密なリストで管理する。
+// - 生成元: packages/cli/src/serve/server.ts（new RemoteAccessService）。HTTP ルートは
+//   packages/cli/src/serve/routes/remote-access.ts から enable/disable/updateOrigins/resetToken が呼ばれる。
 import { randomBytes, randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { createServer, type Server } from 'node:http';
@@ -17,6 +24,8 @@ import type { CredentialStore } from './local-control/credentials.js';
 import { tagListener } from './local-control/listener-identity.js';
 import { SOCKET_KEEPALIVE_IDLE_MS } from './socket-keepalive.js';
 
+// 【補足】このマシンの外部向け IPv4 インターフェース（internal=ループバック以外）を列挙する。
+// UI でどのアドレスにリスナーを開くか選ばせるための候補一覧になる。
 export function remoteAccessInterfaces() {
   return Object.entries(networkInterfaces()).flatMap(
     ([interfaceName, entries]) =>
@@ -26,6 +35,8 @@ export function remoteAccessInterfaces() {
   );
 }
 
+// 【補足】code にはクライアント向けの機械可読なエラーコード（'invalid_origins' 等）を入れる。
+// `readonly code` はコンストラクタ引数で宣言と代入を同時に行う TypeScript の「パラメータプロパティ」構文。
 export class RemoteAccessError extends Error {
   constructor(
     readonly code: string,
@@ -41,6 +52,8 @@ export interface RemoteAccessOptions {
   origins?: string[];
 }
 
+// 【補足】現在開いているリモートリスナーの状態。generation は有効化時とトークン再発行時に新しく採番される ID
+// （オリジン更新では変わらない）で、クライアントが接続世代の変化を検知するのに使う【推測】。
 interface ActiveEntrance {
   server: Server;
   sockets: Set<Socket>;
@@ -52,8 +65,11 @@ interface ActiveEntrance {
   origins: string[];
 }
 
+// 【補足】ローカルのページ（任意ポートの 127.0.0.1 / localhost）は常に許可オリジンに含める。
 const LOCAL_ORIGINS = ['http://127.0.0.1:*', 'http://localhost:*'];
 
+// 【補足】ユーザー入力のオリジン一覧を検証・正規化する。http/https のみ、認証情報・パス・クエリ・
+// ハッシュ・ワイルドカードを含まない「正確なオリジン」だけを受け付け、重複は Set で除去する（最大 32 件）。
 function exactOrigins(origins: string[]): string[] {
   if (origins.length > 32) {
     throw new RemoteAccessError(
@@ -88,6 +104,10 @@ function exactOrigins(origins: string[]): string[] {
   ];
 }
 
+// 【補足】リモートアクセス入口のライフサイクル（有効化・オリジン更新・トークン再発行・無効化）を管理するクラス。
+// `#active` などの `#` 付きフィールドは ECMAScript のプライベートフィールドで、実行時にも外部から参照できない
+// （TypeScript の `private` はコンパイル時チェックのみなのと異なる）。
+// #transition は操作を直列化するための Promise チェーン（#serialize 参照）。
 export class RemoteAccessService {
   #active?: ActiveEntrance;
   #transition: Promise<unknown> = Promise.resolve();
@@ -123,10 +143,17 @@ export class RemoteAccessService {
     };
   }
 
+  // 【補足】status() にトークン本体を加えて返す。トークンは機微情報なので明示的な reveal 時のみ含める。
   reveal() {
     return { ...this.status(), token: this.#active?.token };
   }
 
+  // 【補足】リモートリスナーを開く。手順:
+  // 1. 破棄中なら拒否、既に有効なら現在の状態を返す（冪等）。
+  // 2. バインドするアドレスを決定（インターフェースが 1 つだけなら自動選択）し、ポートを検証する。
+  // 3. 許可オリジンのマッチャーを作り、TLS 設定があれば HTTPS、無ければ HTTP サーバーを作る。
+  // 4. 32 バイトのランダムトークンを発行し CredentialStore に登録、WebSocket を接続して listen する。
+  // 5. 失敗時はトークン・WebSocket・ソケットをすべて後始末し、RemoteAccessError に変換して投げる。
   enable(options: RemoteAccessOptions = {}) {
     return this.#serialize(async () => {
       if (this.#disposed)
@@ -169,12 +196,15 @@ export class RemoteAccessService {
         sockets.add(socket);
         socket.once('close', () => sockets.delete(socket));
         // Same keepalive policy as the primary listener.
+        // 主リスナーと同じキープアライブ方針を適用する。
         socket.setKeepAlive(true, SOCKET_KEEPALIVE_IDLE_MS);
       });
       server.maxConnections = PAIRING_LISTENER_MAX_CONNECTIONS;
       server.headersTimeout = 10_000;
       server.requestTimeout = 30 * 60_000;
       server.keepAliveTimeout = 5000;
+      // 【補足】tagListener でこのサーバーが「リモートアクセス用リスナー」であることを記録し、
+      // 認証ミドルウェアが接続元リスナーに応じて許可オリジン等を判定できるようにする。
       tagListener(server, { kind: 'remote-access', allowedOrigins: matcher });
       this.deps.credentials.setRemoteToken(token);
       try {
@@ -191,6 +221,8 @@ export class RemoteAccessService {
             const url = new URL(
               `${tls ? 'https' : 'http'}://${address}:${bound.port}`,
             ).origin;
+            // 【補足】実際にバインドされたポート（port=0 指定時は OS が割り当て）から自身の URL を確定し、
+            // 自分自身のオリジン（'self'）も許可リストに加える。
             matcher.add('self', url);
             tagListener(server, {
               kind: 'remote-access',
@@ -224,6 +256,7 @@ export class RemoteAccessService {
             : 'Could not open the remote listener.',
         );
       }
+      // 【補足】起動後にサーバーエラーが起きたら入口を自動的に閉じる（失敗はログ等なしで握りつぶす）。
       server.on('error', () => {
         void this.disable().catch(() => {});
       });
@@ -231,6 +264,7 @@ export class RemoteAccessService {
     });
   }
 
+  // 【補足】許可オリジンを差し替える。既存接続は新しいポリシーで再認証させるため一度切断する（#disconnect）。
   updateOrigins(origins: string[]) {
     return this.#serialize(async () => {
       const active = this.#requireActive();
@@ -250,6 +284,7 @@ export class RemoteAccessService {
     });
   }
 
+  // 【補足】トークンを再発行し、旧トークンで接続していたクライアントを切断する。新トークンを含む状態を返す。
   resetToken() {
     return this.#serialize(async () => {
       const active = this.#requireActive();
@@ -261,6 +296,7 @@ export class RemoteAccessService {
     });
   }
 
+  // 【補足】リスナーを閉じる。トークンは先に無効化し、server.close() の完了（既存ソケット破棄後）を待つ。
   disable() {
     return this.#serialize(async () => {
       const active = this.#active;
@@ -277,6 +313,7 @@ export class RemoteAccessService {
     });
   }
 
+  // 【補足】デーモン終了時に呼ばれる。以降の enable() は 'daemon_draining' で拒否される。
   dispose() {
     this.#disposed = true;
     return this.disable();
@@ -288,12 +325,16 @@ export class RemoteAccessService {
     return this.#active;
   }
 
+  // 【補足】WebSocket を一度外し全ソケットを破棄してから付け直す。リスナー自体は開いたまま、
+  // 既存のクライアント接続だけを強制的に切る。
   #disconnect(active: ActiveEntrance) {
     this.deps.detachWebSocket(active.server);
     for (const socket of active.sockets) socket.destroy();
     this.deps.attachWebSocket(active.server);
   }
 
+  // 【補足】非同期操作を直列化する。前の操作の完了後に次を実行し、前の操作が失敗してもチェーンが
+  // 止まらないよう catch で握りつぶした Promise を保持する（呼び出し元には元の結果/例外が返る）。
   #serialize<T>(operation: () => Promise<T>): Promise<T> {
     const next = this.#transition.then(operation);
     this.#transition = next.catch(() => {});

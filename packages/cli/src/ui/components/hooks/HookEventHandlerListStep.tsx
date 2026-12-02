@@ -4,6 +4,10 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: マッチャー非対応のフックイベント（例: UserPromptSubmit や Stop など）の詳細画面。
+// イベントの説明ヘッダー（HookEventHeader）の下に、全マッチャーグループを平坦化したフック一覧を表示する。
+// - 呼び出し元: HookDetailStep.tsx（supportsMatchers() が false のとき）。
+// - フックが 1 件も無いときは「未設定」と settings.json の編集方法を案内する。
 import { Box, Text } from 'ink';
 import { theme } from '../../semantic-colors.js';
 import type { HookEventDisplayInfo } from './types.js';
@@ -21,6 +25,8 @@ export function HookEventHandlerListStep({
   hook,
   selectedIndex,
 }: HookEventHandlerListStepProps): React.JSX.Element {
+  // 【補足】マッチャー非対応イベントでは全フックが '*' グループに入るが、念のため全グループを平坦化して扱う。
+  // HooksManagementDialog.tsx の selectedConfig 計算も同じ getAllConfigs() を使い、インデックスを一致させている。
   const flatConfigs = getAllConfigs(hook);
   const hasConfigs = flatConfigs.length > 0;
 

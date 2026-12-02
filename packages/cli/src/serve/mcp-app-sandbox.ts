@@ -4,10 +4,18 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: MCP Apps（MCP サーバーが提供する HTML UI リソース）を Web Shell 上で
+// 安全に表示するための「サンドボックス・プロキシ」ページを配信する。
+// - 通常モード: 127.0.0.1 の別ポートに専用 HTTP サーバーを立て、ランダムな `<uuid>.localhost` ホスト
+//   （＝毎回別のオリジン）へリダイレクトして、App ごとにオリジンを分離する。
+// - data モード（mode=data）: 同じオリジンでプロキシページを返し、App 本体は data: URL の iframe で読み込む。
+// プロキシページは親（Web Shell）と内側 iframe（App）の間で postMessage を中継する。
+// 呼び出し元: packages/cli/src/serve/server.ts の mountMcpAppSandbox(app, ...)。
 import type { Application, Request } from 'express';
 import { randomUUID } from 'node:crypto';
 import { createServer } from 'node:http';
 
+// 【補足】MCP App リソースが要求する CSP（Content-Security-Policy）の許可ドメイン群。
 interface McpAppResourceCsp {
   connectDomains?: string[];
   resourceDomains?: string[];
@@ -15,10 +23,15 @@ interface McpAppResourceCsp {
   baseUriDomains?: string[];
 }
 
+// 【補足】CSP 指定のクエリ文字列長の上限と、許可するソース表現の形式
+// （http/https/ws/wss のスキーム + ホスト（先頭 `*.` のワイルドカード可）+ 任意のポートのみ）。
+// `'unsafe-*'` やセミコロンなどを混入させて CSP を書き換える攻撃（CSP インジェクション）を防ぐ。
 const MAX_CSP_QUERY_LENGTH = 8192;
 const CSP_SOURCE_PATTERN =
   /^(?:https?|wss?):\/\/(?:\*\.)?[a-z0-9.-]+(?::\d+)?$/i;
 
+// 【補足】配列のうち CSP_SOURCE_PATTERN に合う文字列だけを残す。
+// filter のコールバックの戻り値型 `domain is string` は型ガードで、結果が string[] に絞り込まれる。
 function sanitizeCspDomains(domains: unknown): string[] {
   if (!Array.isArray(domains)) return [];
   return domains.filter(
@@ -27,6 +40,7 @@ function sanitizeCspDomains(domains: unknown): string[] {
   );
 }
 
+// 【補足】クエリ `csp`（JSON 文字列）を解析し、各ドメイン配列をサニタイズして返す。不正なら undefined。
 export function parseMcpAppCsp(value: unknown): McpAppResourceCsp | undefined {
   if (typeof value !== 'string' || value.length > MAX_CSP_QUERY_LENGTH) {
     return undefined;
@@ -44,6 +58,9 @@ export function parseMcpAppCsp(value: unknown): McpAppResourceCsp | undefined {
   }
 }
 
+// 【補足】App 用の CSP ヘッダー値を組み立てる。既定は自オリジン + インラインのみで、
+// App が宣言したドメインだけを各ディレクティブに追加する。frame-src は data モードなら data: を許可、
+// それ以外は宣言が無ければ 'none'。form 送信・object・base-uri は原則禁止。
 export function buildMcpAppCsp(
   csp?: McpAppResourceCsp,
   dataMode = false,
@@ -72,6 +89,18 @@ export function buildMcpAppCsp(
   ].join('; ');
 }
 
+// 【補足】プロキシページの HTML テンプレート（String.raw のテンプレート文字列）。__HOST_ORIGIN__ と
+// __DATA_MODE__ は配信時に置換される。文字列内のコメントはページのスクリプトの一部なので触らず、
+// ここで動作を説明する:
+// 1. トップレベルで開かれた場合（iframe 内でない）は何もしない。
+// 2. 内側 iframe を sandbox 属性付きで作る。
+// 3. 親からのメッセージは origin が hostOrigin のときだけ受け付ける。
+//    'ui/notifications/sandbox-resource-ready' で App の HTML を受け取り、
+//    通常モードは srcdoc に、data モードは小さなブートストラップを data: URL で読み込ませてから
+//    postMessage で HTML 本体を渡す（巨大な App で URL が長くなりすぎるのを避けるため）。
+//    それ以外のメッセージは内側 iframe に転送する。
+// 4. 内側 iframe からのメッセージは親（hostOrigin 宛て）へ転送する。
+// 5. 準備完了を 'ui/notifications/sandbox-proxy-ready' で親に通知する。
 const MCP_APP_SANDBOX_HTML = String.raw`<!doctype html>
 <html>
   <head>
@@ -141,6 +170,10 @@ const MCP_APP_SANDBOX_HTML = String.raw`<!doctype html>
   </body>
 </html>`;
 
+// 【補足】クエリ hostOrigin（埋め込み元 Web Shell のオリジン）を検証する。
+// http/https で、値がオリジンそのもの（パス等なし）であり、ループバック（localhost・[::1]・127.x.x.x）
+// か allowsOrigin() が許可したオリジンのときだけ受け付ける。任意サイトが App を埋め込んで
+// postMessage を受け取れないようにするため。
 function parseHostOrigin(
   value: unknown,
   allowsOrigin: (origin: string) => boolean,
@@ -166,10 +199,18 @@ function parseHostOrigin(
     }
   } catch {
     // Invalid origins must not mint a sandbox document.
+    // 不正なオリジンに対してサンドボックス文書を発行してはならない。
   }
   return undefined;
 }
 
+// 【補足】`GET /mcp-app-sandbox` を登録し、後片付け用の関数（dispose）を返す。
+// - data モード: その場でプロキシページを返す。allowsOrigin は data モードでのみ参照される。
+// - 通常モード: 専用サーバーを（初回のみ）起動し、`<uuid>.localhost:<port>` ホストに一回限り・60 秒有効の
+//   エントリ（hostOrigin と CSP）を pending に登録して 302 リダイレクトする。専用サーバーは Host ヘッダーで
+//   エントリを引き、一度使ったら削除する。pending は最大 256 件で、古いものから捨てる。
+// start() は `??=` で起動 Promise をメモ化し、失敗時はリセットして次回再試行できるようにする。
+// `server.unref()` により、この補助サーバーだけではプロセスを生かし続けない。
 export function mountMcpAppSandbox(
   app: Application,
   allowsOrigin: (origin: string, req: Request) => boolean = () => false,
@@ -193,6 +234,7 @@ export function mountMcpAppSandbox(
       return;
     }
     // A consumed origin cannot be repopulated with another App or weaker CSP.
+    // 一度使われたオリジンに、別の App やより弱い CSP を再登録することはできない。
     pending.delete(host!);
     res.writeHead(200, {
       'Content-Type': 'text/html; charset=utf-8',

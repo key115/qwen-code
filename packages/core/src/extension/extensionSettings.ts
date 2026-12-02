@@ -4,6 +4,18 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: 拡張機能が qwen-extension.json の `settings` で宣言した設定値
+// （API キーなどを環境変数として拡張機能へ渡すもの）の入力・保存・読み出しを担う。
+// - 非機密（sensitive でない）設定: 拡張機能ディレクトリの `.env` ファイルに平文で保存する。
+// - 機密（sensitive）設定: OS のキーチェーン（keychain）または暗号化ファイルに保存する
+//   （HybridTokenStorage / KeychainTokenStorage / FileTokenStorage。MCP の OAuth トークン保存と共通の仕組み）。
+// - さらに v2 形式として、機密設定一式を 1 つの JSON「バンドル」としてランダムなキーで保存し、
+//   そのキーを `.qwen-extension-settings.json`（selector ファイル）に記録する。これによりインストール/更新を
+//   ステージング → commit/discard の 2 段階で安全に切り替えられる。
+// 主な呼び出し元: packages/core/src/extension/extensionManager.ts のインストール/更新処理
+// （maybePromptForSettings, getEnvContents）、packages/cli/src/commands/extensions/settings.ts
+// （updateSetting, getScopedEnvContents）、packages/cli/src/acp-integration/acpAgent.ts。
+
 import * as fs from 'node:fs/promises';
 import * as fsSync from 'node:fs';
 import { randomUUID } from 'node:crypto';
@@ -25,6 +37,11 @@ import { atomicWriteFile, atomicWriteJSON } from '../utils/atomicFileWrite.js';
 
 const debugLogger = createDebugLogger('EXT_SETTINGS');
 
+// 【補足】拡張機能のマニフェスト（qwen-extension.json）の `settings` 配列の 1 要素。
+// name/description はユーザーへの入力プロンプトに表示され、入力値は envVar という名前の環境変数として
+// 拡張機能（MCP サーバーなど）に渡される。sensitive が true なら機密扱い（キーチェーン保存・入力時マスク）。
+// 【補足】同名の interface がこのファイルの下の方でもう一度宣言されている。TypeScript では同名 interface は
+// 「宣言のマージ（declaration merging）」で 1 つに統合されるため、エラーにはならない（Java とは異なる）。
 export interface ExtensionSetting {
   name: string;
   description: string;
@@ -32,16 +49,23 @@ export interface ExtensionSetting {
   sensitive?: boolean;
 }
 
+// 【補足】envVar として許される環境変数名（英字または _ で始まり、英数字と _ のみ）。
 const ENV_VAR_NAME_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*$/;
+// 【補足】機密設定バンドルの保存先を指す selector ファイル名（拡張機能ディレクトリ直下に置く）。
 const SETTINGS_SELECTOR_FILENAME = '.qwen-extension-settings.json';
+// 【補足】機密設定バンドルのキーの接頭辞。後ろに UUID を付けて一意のキーにする。
 const SETTINGS_BUNDLE_PREFIX = '$qwen:extension-settings:v2:';
 
+// 【補足】selector ファイルの中身。どのバックエンド（キーチェーン or ファイル）の、どのキーに
+// 機密設定バンドルが保存されているかを示す。
 interface ExtensionSettingsSelector {
   version: 1;
   backend: TokenStorageType;
   bundleKey: string;
 }
 
+// 【補足】selector ファイルのパスを返す。envFilePathOverride（ステージング中の `.env` のパス）が
+// 指定されていればその隣、無ければインストール済み拡張機能ディレクトリ直下になる。
 function getSettingsSelectorPath(
   extensionName: string,
   envFilePathOverride?: string,
@@ -54,6 +78,9 @@ function getSettingsSelectorPath(
   );
 }
 
+// 【補足】インストール済み拡張機能の selector ファイルを読み、形式を検証して返す。ファイルが無ければ
+// undefined（= v2 バンドル未使用。旧形式で envVar ごとに個別保存されている）。形式不正なら例外。
+// 検証では `'version' in parsed` のような in 演算子による型の絞り込み（narrowing）を使っている。
 async function readSettingsSelector(
   extensionName: string,
 ): Promise<ExtensionSettingsSelector | undefined> {
@@ -78,6 +105,9 @@ async function readSettingsSelector(
   return parsed as ExtensionSettingsSelector;
 }
 
+// 【補足】selector に記録されたバックエンドに対応するストレージを直接生成する。HybridTokenStorage
+// （キーチェーンが使えなければファイルへフォールバック）だと環境次第で保存先が変わりうるので、
+// 保存時に実際に使われたバックエンドを固定して読み書きするために使う。
 function createSelectedStorage(
   serviceName: string,
   backend: TokenStorageType,
@@ -87,6 +117,8 @@ function createSelectedStorage(
     : new FileTokenStorage(serviceName);
 }
 
+// 【補足】selector が指す機密設定バンドル（スナップショット）と、それに紐づく個別上書き値
+// （`<bundleKey>:override:<envVar>`。updateSetting() が書く）をすべて削除する。
 async function deleteSettingsSnapshot(
   selector: ExtensionSettingsSelector,
   serviceName: string,
@@ -103,6 +135,7 @@ async function deleteSettingsSnapshot(
   }
 }
 
+// 【補足】機密設定バンドル（JSON 文字列）をパースし、「envVar → 値」の文字列マップであることを検証する。
 function parseSensitiveSettingsBundle(content: string): Record<string, string> {
   const parsed: unknown = JSON.parse(content);
   if (
@@ -116,6 +149,10 @@ function parseSensitiveSettingsBundle(content: string): Record<string, string> {
   return parsed as Record<string, string>;
 }
 
+// 【補足】settings の envVar がすべて正しい環境変数名かを検証し、不正なら例外を投げる。
+// 不正な名前を .env に書くと他の行を壊したり注入に使われたりしうるための防御【推測】。
+// extensionManager.ts のマニフェスト読み込み時と、maybePromptForSettings() の冒頭で呼ばれる。
+// `readonly ExtensionSetting[]` は読み取り専用配列型（呼び出し側の配列を変更しないことを型で保証）。
 export function validateExtensionSettingEnvVars(
   settings: readonly ExtensionSetting[] | undefined,
 ): void {
@@ -126,6 +163,7 @@ export function validateExtensionSettingEnvVars(
   }
 }
 
+// 【補足】値まで解決済みの設定 1 件（UI 表示用などに使う型）。
 export interface ResolvedExtensionSetting {
   name: string;
   envVar: string;
@@ -133,11 +171,16 @@ export interface ResolvedExtensionSetting {
   sensitive: boolean;
 }
 
+// 【補足】設定の保存スコープ。USER はユーザー全体（拡張機能ディレクトリ）、WORKSPACE は
+// カレントディレクトリ（process.cwd()）単位。値の読み出し時は WORKSPACE が USER を上書きする（getEnvContents 参照）。
 export enum ExtensionSettingScope {
   USER = 'user',
   WORKSPACE = 'workspace',
 }
 
+// 【補足】maybePromptForSettings() が返す「準備済みの設定変更」。インストール/更新が成功したら commit()
+// （遅延していたキーチェーン操作を適用し、旧スナップショットを削除）、失敗したら discard()
+// （新しく作ったスナップショットを削除）を呼ぶ。extensionManager.ts のインストール処理が使う。
 export interface PreparedExtensionSettingsMutation {
   commit(): Promise<void>;
   discard(): Promise<void>;
@@ -148,9 +191,12 @@ export interface ExtensionSetting {
   description: string;
   envVar: string;
   // NOTE: If no value is set, this setting will be considered NOT sensitive.
+  // 注意: 値が設定されていない場合、この設定は機密ではない（NOT sensitive）とみなされる。
   sensitive?: boolean;
 }
 
+// 【補足】キーチェーン上のサービス名を作る。拡張機能名 + ID で区別し、WORKSPACE スコープなら
+// さらにカレントディレクトリのパスを付けてワークスペースごとに別のエントリにする。
 const getKeychainStorageName = (
   extensionName: string,
   extensionId: string,
@@ -163,6 +209,8 @@ const getKeychainStorageName = (
   return base;
 };
 
+// 【補足】非機密設定を保存する `.env` ファイルのパス。WORKSPACE ならカレントディレクトリ直下、
+// USER なら `<ユーザー拡張機能ディレクトリ>/<拡張機能名>/.env`。
 const getEnvFilePath = (
   extensionName: string,
   scope: ExtensionSettingScope,
@@ -173,6 +221,17 @@ const getEnvFilePath = (
   return new ExtensionStorage(extensionName).getEnvFilePath();
 };
 
+// 【補足】インストール/更新時に、拡張機能が宣言した設定値をユーザーに尋ねて保存する。
+// extensionManager.ts のインストール処理から、envFilePathOverride = ステージングディレクトリの `.env`、
+// deferKeychainMutations = true で呼ばれる。処理の流れ:
+//  1. 新旧どちらにも settings が無ければ selector を消して終了。
+//  2. 新しい settings が空（旧にはあった）なら `.env` を空にし、キーチェーンの全消去を（遅延）登録。
+//  3. getSettingsChanges() で新旧の差分を求め、削除された設定を消し、新規/変更された設定だけ
+//     requestSetting でプロンプトする（変わっていない設定は previousSettings の値を引き継ぐ）。
+//  4. 非機密は `.env` に書き、機密は envVar ごとの個別保存（旧形式。遅延可）と、
+//     UUID キーのバンドル保存 + selector ファイル書き込み（v2 形式。即時）の両方を行う。
+//  5. applyOrDeferKeychainMutations() で commit/discard を持つオブジェクトを返す。
+// 戻り値が undefined のときは後始末が不要であることを意味する。
 export async function maybePromptForSettings(
   extensionConfig: ExtensionConfig,
   extensionId: string,
@@ -199,6 +258,8 @@ export async function maybePromptForSettings(
   }
   // We assume user scope here because we don't have a way to ask the user for scope during the initial setup.
   // The user can change the scope later using the `settings set` command.
+  // 初期セットアップ中にユーザーへスコープを尋ねる手段がないため、ここではユーザースコープを前提とする。
+  // ユーザーは後から `settings set` コマンドでスコープを変更できる。
   const scope = ExtensionSettingScope.USER;
   const envFilePath =
     envFilePathOverride ?? getEnvFilePath(extensionName, scope);
@@ -210,7 +271,11 @@ export async function maybePromptForSettings(
     getKeychainStorageName(extensionName, extensionId, scope),
   );
   const serviceName = getKeychainStorageName(extensionName, extensionId, scope);
+  // 【補足】previousSelector は「現在インストール済み」の拡張機能ディレクトリから読む（override を渡していない）。
+  // 更新成功時（commit）に、この旧バンドルを削除する。
   const previousSelector = await readSettingsSelector(extensionName);
+  // 【補足】キーチェーンへの変更は即実行せず関数（クロージャ）として溜めておき、deferKeychainMutations が
+  // true なら commit() 時まで実行を遅らせる。インストールが途中で失敗しても旧設定を壊さないため。
   const keychainMutations: Array<() => Promise<void>> = [];
   let newSelector: ExtensionSettingsSelector | undefined;
 
@@ -234,6 +299,7 @@ export async function maybePromptForSettings(
     previousExtensionConfig?.settings ?? [],
   );
 
+  // 【補足】スプレッド構文 `{ ...obj }` による浅いコピー。旧設定値を出発点に、差分だけを反映していく。
   const allSettings: Record<string, string> = { ...previousSettings };
 
   for (const removedEnvSetting of settingsChanges.removeEnv) {
@@ -272,7 +338,12 @@ export async function maybePromptForSettings(
 
   const envContent = formatEnvContent(nonSensitiveSettings);
 
+  // 【補足】noFollow: true はパス上のシンボリックリンクを辿らず、リンク自体を通常ファイルで置き換える指定
+  // （utils/atomicFileWrite.ts 参照）。事前に置かれたシンボリックリンク経由で別のファイルへ書かされるのを防ぐ。
   await atomicWriteFile(envFilePath, envContent, { noFollow: true });
+  // 【補足】機密設定がある場合は、全機密値を 1 つの JSON にまとめた新しいバンドルを UUID キーで保存し、
+  // そのキーとバックエンド種別を selector ファイル（パーミッション 0600）に書く。selector の書き込みに
+  // 失敗したらバンドルを削除して巻き戻す。巻き戻しも失敗したら両方のエラーを AggregateError にまとめて投げる。
   if (Object.keys(sensitiveSettings).length > 0) {
     const bundleKey = `${SETTINGS_BUNDLE_PREFIX}${randomUUID()}`;
     await keychain.setSecret(bundleKey, JSON.stringify(sensitiveSettings));
@@ -311,6 +382,12 @@ export async function maybePromptForSettings(
   );
 }
 
+// 【補足】溜めたキーチェーン操作を即時適用（defer=false）するか、commit() まで遅延（defer=true）し、
+// PreparedExtensionSettingsMutation を返す。
+// - commit(): 未適用の操作を適用し、旧バンドル（previousSelector）を削除する。
+// - discard(): 今回作った新バンドル（newSelector）を削除する。
+// applied / previousDiscarded / newDiscarded フラグで、複数回呼ばれても二重実行しない（冪等）。
+// 何もすることがなければ undefined を返す。
 async function applyOrDeferKeychainMutations(
   mutations: ReadonlyArray<() => Promise<void>>,
   defer: boolean,
@@ -347,6 +424,8 @@ async function applyOrDeferKeychainMutations(
   };
 }
 
+// 【補足】「KEY=VALUE」形式の .env テキストを生成する。値に空白を含むときだけダブルクォートで囲む
+// （値中の改行や引用符はエスケープしない点に注意）。
 function formatEnvContent(settings: Record<string, string>): string {
   let envContent = '';
   for (const [key, value] of Object.entries(settings)) {
@@ -356,6 +435,9 @@ function formatEnvContent(settings: Record<string, string>): string {
   return envContent;
 }
 
+// 【補足】ターミナルで設定値を 1 件対話入力させる既定の実装（prompts ライブラリを使用）。
+// 機密設定は 'password' 型で入力文字を伏せる。ExtensionManager に requestSetting が
+// 渡されていない場合のフォールバックとして使われる。
 export async function promptForSetting(
   setting: ExtensionSetting,
 ): Promise<string> {
@@ -367,6 +449,11 @@ export async function promptForSetting(
   return response.value;
 }
 
+// 【補足】指定スコープの設定値をすべて読み出し「envVar → 値」のマップで返す。
+//  1. `.env` を dotenv でパースして非機密値を得る。
+//  2. USER スコープで selector があれば v2 バンドルを読み、無ければ旧形式（envVar ごとの個別保存）を読む。
+//  3. 各機密設定について、override（updateSetting で後から変更された値）> バンドル > 旧形式 の優先順で値を決める。
+// selector があるのにバンドルが見つからない場合は不整合として例外を投げる。
 export async function getScopedEnvContents(
   extensionConfig: ExtensionConfig,
   extensionId: string,
@@ -423,6 +510,8 @@ export async function getScopedEnvContents(
   return customEnv;
 }
 
+// 【補足】USER と WORKSPACE の両スコープの設定値をマージして返す（同じキーは WORKSPACE が優先）。
+// 拡張機能の MCP サーバー起動時の環境変数や、更新時の旧設定値（extensionManager.ts）として使われる。
 export async function getEnvContents(
   extensionConfig: ExtensionConfig,
   extensionId: string,
@@ -445,6 +534,10 @@ export async function getEnvContents(
   return { ...userSettings, ...workspaceSettings };
 }
 
+// 【補足】設定 1 件（name または envVar で指定）を再入力させて更新する。`qwen extensions settings set`
+// （packages/cli/src/commands/extensions/settings.ts）や ACP 経由（acpAgent.ts）から呼ばれる。
+// 機密設定で v2 selector がある場合は、バンドル本体は書き換えずに `<bundleKey>:override:<envVar>` に
+// 上書き値を保存し、旧形式の個別キーにもベストエフォートで同期する。
 export async function updateSetting(
   extensionConfig: ExtensionConfig,
   extensionId: string,
@@ -507,6 +600,7 @@ export async function updateSetting(
 
   // For non-sensitive settings, we need to read the existing .env file,
   // update the value, and write it back, preserving any other values.
+  // 非機密の設定では、既存の .env ファイルを読み、値を更新して書き戻す必要がある（他の値は保持する）。
   const envFilePath = getEnvFilePath(extensionName, scope);
   let envContent = '';
   if (fsSync.existsSync(envFilePath)) {
@@ -517,6 +611,7 @@ export async function updateSetting(
   parsedEnv[settingToUpdate.envVar] = newValue;
 
   // We only want to write back the variables that are not sensitive.
+  // 書き戻すのは機密でない変数だけにしたい。
   const nonSensitiveSettings: Record<string, string> = {};
   const sensitiveEnvVars = new Set(
     settings.filter((s) => s.sensitive).map((s) => s.envVar),
@@ -531,6 +626,9 @@ export async function updateSetting(
   await atomicWriteFile(envFilePath, newEnvContent, { noFollow: true });
 }
 
+// 【補足】新旧 settings の差分。機密/非機密それぞれについて「プロンプトが必要（新規・変更）」と
+// 「削除する」設定を持つ。envVar と sensitive の両方が一致すれば同じ設定とみなす
+// （sensitive が変わった設定は、削除 + 新規として扱われ再入力になる）。
 interface settingsChanges {
   promptForSensitive: ExtensionSetting[];
   removeSensitive: ExtensionSetting[];
@@ -565,6 +663,8 @@ function getSettingsChanges(
   };
 }
 
+// 【補足】このサービス名のキーチェーンエントリをすべて削除する（拡張機能の settings が空になったとき）。
+// キーチェーンが使えない環境では何もしない。
 async function clearKeychainSettings(keychain: HybridTokenStorage) {
   if (!(await keychain.isAvailable())) {
     return;

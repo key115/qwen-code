@@ -4,6 +4,17 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: Agent View の supervisor（ワーカーセッションを束ねて管理する常駐プロセス）の
+// 「起動・接続」と「サーバー側の実行ループ」をまとめたモジュール。
+// - クライアント側: ensureAgentViewSupervisor() は既存 supervisor に接続し、いなければ
+//   自分自身（qwen CLI）を --internal-agent-view-supervisor 付きで detached 起動して準備完了を待つ。
+//   connectExistingAgentViewSupervisor() は起動はせず、既存のものにだけ接続する。
+//   主な呼び出し元: ./managed-detach.ts（ensureAgentViewSupervisor → 'adopt' RPC）。
+// - サーバー側: runAgentViewSupervisor() が Unix ドメインソケットのサーバー（./supervisor-server.ts）を立て、
+//   要求処理を ./supervisor-process.ts のハンドラーに委譲し、SIGTERM/SIGINT か shutdown 要求まで待機する。
+// - 通信は ./supervisor-client.ts の RPC ヘルパー経由。認証トークンは ./supervisor-store.ts のファイルで共有する。
+// 【補足】このリポジトリ内（テスト以外）では、INTERNAL_AGENT_VIEW_SUPERVISOR_ARG を解釈して
+// runAgentViewSupervisor() を呼ぶ箇所は見当たらない（git grep で確認）。【推測】起動側の振り分けは別変更で追加される前提。
 import { spawn, type ChildProcess } from 'node:child_process';
 import * as fs from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
@@ -36,15 +47,25 @@ import {
 } from './supervisor-store.js';
 import { buildCurrentQwenCliArgv } from './current-cli-argv.js';
 
+// 【補足】supervisor を子プロセスとして起動するときに渡す内部用フラグ（ユーザー向けではない）。
 export const INTERNAL_AGENT_VIEW_SUPERVISOR_ARG =
   '--internal-agent-view-supervisor';
 
+// 【補足】タイミング系の定数。
+// - READY_RETRIES × READY_DELAY_MS = 600 × 50ms = 最大約 30 秒、起動完了（status 応答）を待つ。
+// - MAINTENANCE_INTERVAL_MS: アイドル状態のワーカーを休止（hibernation）させる定期処理の間隔。
+// - LONG_..._TIMEOUT_MS: dispatch/send など時間のかかる RPC のタイムアウト。
+// - SHUTDOWN_TIMEOUT_MS: shutdown はワーカー停止を待つため、さらに長く取る。
 const SUPERVISOR_READY_RETRIES = 600;
 const SUPERVISOR_READY_DELAY_MS = 50;
 const SUPERVISOR_MAINTENANCE_INTERVAL_MS = 5000;
 const LONG_AGENT_VIEW_OPERATION_TIMEOUT_MS = 30_000;
 const AGENT_VIEW_SHUTDOWN_TIMEOUT_MS = 60_000;
 
+// 【補足】supervisor へのクライアントハンドル。各メソッドは同名の RPC 操作（op）に対応し、
+// ソケットパスと認証トークンを内部に保持したまま呼べる（Java でいえばリモートサービスのプロキシ）。
+// 戻り値は Promise<unknown> で、応答の型検証は呼び出し側に任される。
+// startedProcess は「このハンドル作成時に自分で起動した」場合だけ設定される。
 export interface AgentViewSupervisorClientHandle {
   socketPath: string;
   startedProcess?: ChildProcess;
@@ -70,6 +91,8 @@ export interface AgentViewSupervisorClientHandle {
   shutdown(keepWorkers?: boolean): Promise<unknown>;
 }
 
+// 【補足】globalDir はストア（~/.qwen 相当）の場所の差し替え用、spawnProcess は子プロセス起動の差し替え用。
+// どちらも主にテストで使う依存性注入（DI）の口。
 export interface EnsureAgentViewSupervisorOptions {
   globalDir?: string;
   spawnProcess?: (args: readonly string[]) => ChildProcess;
@@ -81,6 +104,13 @@ export interface RunAgentViewSupervisorOptions {
   maintenanceIntervalMs?: number;
 }
 
+// 【補足】supervisor が動いていることを保証してハンドルを返す。手順:
+// 1. まずロックなしで status を問い合わせ、応答があればそのまま接続する（高速経路）。
+// 2. 応答がなければ起動ロック（ディレクトリ作成による排他）を取り、ロック内で再確認する
+//    （ダブルチェックロッキング。複数の qwen が同時に起動しようとしても 1 つだけが spawn する）。
+// 3. それでもいなければ子プロセスを起動し、unref() で親の終了を妨げないようにしてから準備完了を待つ。
+// `...(cond ? { k: v } : {})` は「条件を満たすときだけプロパティを足す」TypeScript/JS の定型句で、
+// exactOptionalPropertyTypes 下で undefined を明示的に入れないための書き方。
 export async function ensureAgentViewSupervisor(
   options: EnsureAgentViewSupervisorOptions = {},
 ): Promise<AgentViewSupervisorClientHandle> {
@@ -116,6 +146,7 @@ export async function ensureAgentViewSupervisor(
   });
 }
 
+// 【補足】起動はせず、既に動いている supervisor にだけ接続する。いなければ undefined。
 export async function connectExistingAgentViewSupervisor(
   options: EnsureAgentViewSupervisorOptions = {},
 ): Promise<AgentViewSupervisorClientHandle | undefined> {
@@ -132,6 +163,11 @@ export async function connectExistingAgentViewSupervisor(
   );
 }
 
+// 【補足】supervisor プロセス本体のメイン処理（サーバー側）。手順:
+// 1. 起動ごとにランダムな認証トークン（UUID）を生成する。クライアントは supervisor-store のファイルから読む。
+// 2. 要求処理ハンドラー（supervisor-process.ts）とソケットサーバー（supervisor-server.ts）を作る。
+// 3. listen 後に pid・ソケットパス・トークン・プロトコル版をストアへ書き出し、クライアントが発見できるようにする。
+// 4. 終了条件（SIGTERM / SIGINT / shutdown 要求）まで Promise で待機し、最後にサーバーを閉じる。
 export async function runAgentViewSupervisor(
   options: RunAgentViewSupervisorOptions = {},
 ): Promise<void> {
@@ -140,6 +176,8 @@ export async function runAgentViewSupervisor(
   });
   const authToken = randomUUID();
   const startedAt = new Date().toISOString();
+  // 【補足】closeServer はサーバー生成前にハンドラーから参照されるため、いったん何もしない関数で初期化し、
+  // サーバー生成後に差し替える。onShutdown は応答を返し終えてから閉じるよう setImmediate で次のイベントループに回す。
   let closeRequested = false;
   let closeServer = (): Promise<void> => Promise.resolve();
   const handler = createAgentViewSupervisorHandler({
@@ -154,6 +192,9 @@ export async function runAgentViewSupervisor(
       });
     },
   });
+  // 【補足】サイドバンド（ワーカーから supervisor への通知）用の認可関数。
+  // supervisor 全体の authToken ではなく、セッションごとのワーカートークンを requireValidWorkerToken で検証する。
+  // sessionId がない・検証で例外が出た場合は false（拒否）にする fail-closed な実装。
   const authorizeSideband: AgentViewSidebandAuthorizer = async (
     _op,
     params,
@@ -176,6 +217,8 @@ export async function runAgentViewSupervisor(
     authToken,
     authorizeSideband,
   });
+  // 【補足】`??=` は「未設定（null/undefined）のときだけ代入」。close() を何度呼ばれても実際に閉じるのは 1 回で、
+  // 2 回目以降は同じ Promise を返す（冪等化）。
   let serverClosePromise: Promise<void> | undefined;
   closeServer = () => (serverClosePromise ??= server.close());
 
@@ -192,6 +235,11 @@ export async function runAgentViewSupervisor(
     },
     options,
   );
+  // 【補足】ここでプロセスが常駐する。3 つのタイマー/リスナーで終了を待つ:
+  // - maintenanceInterval: 定期的にアイドルワーカーの休止処理を回す（失敗は握りつぶす）。
+  // - onSigterm/onSigint: シグナル受信でタイマーを止め、サーバーを閉じてから resolve。
+  // - closeInterval: 25ms ごとに closeRequested（shutdown RPC で立つ）を確認し、立っていれば resolve。
+  //   シグナルハンドラーはこのとき外す（once 登録だが未発火のまま残るため）。
   await new Promise<void>((resolve) => {
     const maintenanceInterval = setInterval(() => {
       void handler.tickIdleHibernation().catch(() => {});
@@ -225,6 +273,9 @@ export async function runAgentViewSupervisor(
   await closeServer().catch(() => {});
 }
 
+// 【補足】ソケットパスと認証トークンを閉じ込めたクライアントハンドルを組み立てる。
+// 各メソッドは callAgentViewSupervisor（1 往復の RPC）を op 名付きで呼ぶだけの薄いラッパー。
+// attach は端末ストリーム、subscribe はイベント購読で、どちらも接続を張り続ける別ヘルパーを使う。
 function createSupervisorHandle(
   socketPath: string,
   startedProcess?: ChildProcess,
@@ -335,6 +386,11 @@ function createSupervisorHandle(
   };
 }
 
+// 【補足】起動した子プロセスの準備完了を待つ。Promise.race で次の 2 つを競わせる:
+// - waitForSupervisor: ソケットに status が通るまでポーリング。
+// - startupFailure: 子プロセスが error/exit したら即座に reject（30 秒待たずに失敗を返す）。
+// finally で AbortController を abort してポーリングを止め、イベントリスナーを外す（リーク防止）。
+// `new Promise<never>` は「resolve しない（失敗専用）」ことを型で表している。
 async function waitForSpawnedSupervisorReady(
   startedProcess: ChildProcess,
   socketPath: string,
@@ -379,6 +435,11 @@ function formatSupervisorStartupExit(
   return `Agent View supervisor exited before becoming ready with code ${code ?? 'unknown'}.`;
 }
 
+// 【補足】supervisor 起動の排他制御。mkdir が原子的に成功/EEXIST になる性質をロックとして使う。
+// - ロック取得成功: startSupervisor() を実行し、finally でロックディレクトリを消す。
+// - 既にロックがある: 他プロセスが起動中とみなし、準備完了を待って接続する。
+// - 待っても応答しない: 前回のプロセスが異常終了して残った古いロック（stale lock）と判断して削除し、
+//   1 回だけ（allowStaleLockCleanup=false で再帰）取り直す。無限再帰を防ぐための引数。
 async function withSupervisorStartLock(
   options: EnsureAgentViewSupervisorOptions,
   socketPath: string,
@@ -432,6 +493,8 @@ function isAlreadyExistsError(error: unknown): boolean {
   return error instanceof Error && 'code' in error && error.code === 'EEXIST';
 }
 
+// 【補足】250ms のタイムアウトで status RPC を 1 回送り、ok 応答なら到達可能とみなす。
+// ソケットが無い・接続拒否・認証失敗などはすべて false（例外を外に出さない）。
 async function canReachSupervisor(
   socketPath: string,
   options: EnsureAgentViewSupervisorOptions,
@@ -448,6 +511,8 @@ async function canReachSupervisor(
   }
 }
 
+// 【補足】期限（約 30 秒）まで 50ms 間隔で到達確認を繰り返す。中断シグナル（AbortSignal）が立てば
+// キャンセルとして例外にする（await の前後で確認し、競合に負けた側のループを早く止める）。
 async function waitForSupervisor(
   socketPath: string,
   options: EnsureAgentViewSupervisorOptions,
@@ -483,6 +548,8 @@ function requestStatus(
   );
 }
 
+// 【補足】supervisor が起動時に書き出した記録ファイル（supervisor-store.ts）から認証トークンを読む。
+// ファイルが無ければ undefined（`?.` で安全に参照）。
 async function readSupervisorAuthToken(
   options: EnsureAgentViewSupervisorOptions,
 ): Promise<string | undefined> {
@@ -493,6 +560,9 @@ async function readSupervisorAuthToken(
   )?.authToken;
 }
 
+// 【補足】現在の qwen CLI と同じ起動方法（node + エントリ）で supervisor を起動する。
+// detached: true で親とは別プロセスグループにし、stdio: 'ignore' で端末と切り離して常駐させる。
+// QWEN_CODE_NO_RELAUNCH=1 は、子プロセス側で再起動（メモリ設定などのための relaunch）をさせないための指定。
 function defaultSpawnSupervisor(args: readonly string[]): ChildProcess {
   const argv = buildCurrentQwenCliArgv(args);
   return spawn(argv[0]!, argv.slice(1), {

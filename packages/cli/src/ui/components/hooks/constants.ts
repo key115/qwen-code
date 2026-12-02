@@ -4,6 +4,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: フック管理ダイアログ（`/hooks`）で表示する、フックイベントごとの静的な説明データ集。
+// - 終了コード（exit code）の意味、一覧用の短い説明、詳細画面用の説明（フックコマンドへ渡される JSON 入力の内容）、
+//   設定元（User / Project など）の表示名、表示対象イベントの一覧、マッチャー対応可否の判定を提供する。
+// - 主な利用元: HooksManagementDialog.tsx（createEmptyHookEventInfo / DISPLAY_HOOK_EVENTS / supportsMatchers）、
+//   HookConfigDetailStep.tsx・sourceLabels.ts（getTranslatedSourceDisplayMap）。index.ts から再エクスポートもされる。
+// - 文言はすべて t() で翻訳される。関数として定義しているのは、呼び出し時点の言語設定で訳を得るため
+//   （モジュール読み込み時に定数化すると言語切替が反映されない）。
 import {
   HooksConfigSource,
   HookEventName,
@@ -14,6 +21,12 @@ import { t } from '../../../i18n/index.js';
 
 /**
  * Exit code descriptions for different hook types
+ *
+ * 日本語
+ * フックの種類（イベント）ごとの終了コードの説明。
+ * 【補足】command フックのプロセス終了コードによって挙動が変わる。一般に 0=成功、2=ブロック（stderr をモデルに渡す等）、
+ * それ以外（'Other'）=非ブロッキングのエラー（stderr をユーザーにだけ表示）。未定義のイベントは空配列を返す。
+ * `[HookEventName.Stop]: ...` のような `[式]: 値` は計算されたプロパティ名（computed property）で、enum の値をキーにしている。
  */
 export function getHookExitCodes(eventName: string): HookExitCode[] {
   const exitCodesMap: Record<string, HookExitCode[]> = {
@@ -181,6 +194,9 @@ export function getHookExitCodes(eventName: string): HookExitCode[] {
 
 /**
  * Short one-line description for hooks list view
+ *
+ * 日本語
+ * フック一覧画面（HooksListStep.tsx）に表示する 1 行の短い説明（そのイベントがいつ発火するか）。
  */
 export function getHookShortDescription(eventName: string): string {
   const descriptions: Record<string, string> = {
@@ -229,6 +245,11 @@ export function getHookShortDescription(eventName: string): string {
 
 /**
  * Detailed description for each hook event type (shown in detail view)
+ *
+ * 日本語
+ * 各フックイベントの詳細説明（詳細画面に表示）。
+ * 【補足】主に、フックコマンドの標準入力に渡される JSON のフィールドと、出力の扱いを説明している。
+ * Stop は空文字なので、HookEventHeader.tsx では説明行が表示されない。
  */
 export function getHookDescription(eventName: string): string {
   const descriptions: Record<string, string> = {
@@ -305,6 +326,10 @@ export function getHookDescription(eventName: string): string {
 
 /**
  * Source display mapping (translated)
+ *
+ * 日本語
+ * 設定元（HooksConfigSource）から表示名への対応表（翻訳済み）。
+ * 【補足】Project は「Local Settings」と表示される点に注意（プロジェクトの .qwen/settings.json を指す）。
  */
 export function getTranslatedSourceDisplayMap(): Record<
   HooksConfigSource,
@@ -319,13 +344,19 @@ export function getTranslatedSourceDisplayMap(): Record<
   };
 }
 
+// 【補足】ダイアログに表示するイベントの一覧。enum HookEventName の全値を定義順で並べる。
+// Object.values() は TS の string enum の値の配列を返す（Java の Enum.values() に相当）。
 export const DISPLAY_HOOK_EVENTS: HookEventName[] =
   Object.values(HookEventName);
 
+// 【補足】そのイベントがマッチャー（ツール名などによる絞り込み）に対応しているか。
+// 判定はコアの hookEventSupportsMatcher()（packages/core/src/hooks/hookPlanner.ts）に委譲し、実行時の挙動と一致させている。
 export function supportsMatchers(eventName: HookEventName): boolean {
   return hookEventSupportsMatcher(eventName);
 }
 
+// 【補足】フックがまだ 1 件も入っていない、イベント 1 件分の表示情報を作る。
+// HooksManagementDialog.tsx の fetchHooksData() が各イベントについて呼び、その後 matcherGroups にフックを追加していく。
 export function createEmptyHookEventInfo(
   eventName: HookEventName,
 ): HookEventDisplayInfo {

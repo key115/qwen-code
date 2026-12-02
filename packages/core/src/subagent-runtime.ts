@@ -4,6 +4,14 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: サブエージェント実行ランタイムの公開 API を集めた「バレル（barrel）」
+// モジュール。実装は持たず、agents/runtime/* などからの再エクスポートだけを行う。
+// - packages/core/package.json の exports で `@qwen-code/qwen-code-core/subagentRuntime` として
+//   公開されるサブパスのエントリポイント。
+// - packages/cli/src/external-agents/codex-subagent-executor.ts や acp-subagent-executor.ts が、
+//   core 全体（パッケージルート）を読み込まずに必要な型・値だけを import するために使う。
+// - `export type { ... }` は型だけを再エクスポートする構文で、実行時の JS には何も残らない
+//   （verbatimModuleSyntax 有効時は型と値の区別を明示する必要がある）。
 export type {
   ExternalAgentExecutor,
   ExternalAgentExecutorParams,

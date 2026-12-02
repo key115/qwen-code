@@ -17,6 +17,20 @@ import {
  * `buildWorkspaceSkillsStatus` and the daemon-local
  * `workspace-skills-status` provider so the two skill listings can never
  * drift in shape.
+ *
+ * 日本語
+ * `SkillConfig`（`SkillManager.listSkills()` が返すもの）を `/workspace/skills` の通信用（wire）
+ * ステータスへ変換する。ACP 子プロセスの `buildWorkspaceSkillsStatus` とデーモン内の
+ * `workspace-skills-status` プロバイダーの両方で共有し、2 つのスキル一覧の形が食い違わないようにする。
+ *
+ * 【補足】このファイルの役割: スキル設定 → API レスポンス形式への変換（DTO 変換に相当）。
+ * 呼び出し元: packages/cli/src/serve/workspace-skills-status.ts と packages/cli/src/acp-integration/acpAgent.ts。
+ * 引数:
+ * - disablements: 設定で無効化されたスキルの情報（名前→理由・ロックされたスコープ）
+ * - opts.disabled: 拡張機能（extension）自体が無効なら true → 理由 'inactive_extension'
+ * - opts.enabled: false なら既定で無効なスキル → 理由 'default'
+ * 戻り値では `...(条件 ? {key: v} : {})` のスプレッド構文で「条件を満たすときだけプロパティを付ける」。
+ * これにより不要なキーが undefined として JSON に現れない。
  */
 export function mapSkillConfigToStatus(
   skill: SkillConfig,

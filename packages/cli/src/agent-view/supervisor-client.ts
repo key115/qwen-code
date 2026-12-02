@@ -4,6 +4,15 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: Agent View 監視デーモン（supervisor）と通信するクライアント側。
+// 通信路は net.createConnection(socketPath) によるローカルソケット（IPC）で、プロトコルは
+// 「1 行 = 1 つの JSON（改行区切り JSON, NDJSON）」の要求/応答方式。
+// 提供する機能:
+//   - requestAgentViewSupervisor / callAgentViewSupervisor: 1 回きりの要求→応答（RPC）
+//   - subscribeAgentViewSupervisor: 変更通知（'changed' イベント）の購読
+//   - attachAgentViewSupervisorTerminal: セッションの端末にアタッチし、手元の stdin/stdout と双方向中継
+// 主な呼び出し元: supervisor-runner.ts（クライアントハンドルの各メソッド）、
+// worker-sideband.ts（ワーカーから supervisor へのイベント通知）。サーバー側は supervisor-server.ts。
 import type { Readable, Writable } from 'node:stream';
 import * as net from 'node:net';
 import { AGENT_VIEW_PROTOCOL_VERSION } from './protocol.js';
@@ -15,6 +24,7 @@ import type {
 import { bridgeAgentViewTerminal } from './terminal-bridge.js';
 import type { AgentViewTerminalBytes } from './terminal-bridge.js';
 
+// 【補足】supervisor が受け付ける操作（op）の一覧。文字列リテラルのユニオン型。
 export type AgentViewSupervisorOperation =
   | 'status'
   | 'list'
@@ -37,6 +47,8 @@ export type AgentViewSupervisorOperation =
   | 'pin'
   | 'rename';
 
+// 【補足】ソケットに書き込む要求 1 行分の形。id で応答と対応付け、protocolVersion で
+// クライアントとデーモンのバージョン不一致を検出し、authToken で認証する。
 export interface AgentViewSupervisorRequest {
   id: string;
   protocolVersion?: number;
@@ -83,6 +95,10 @@ export interface AgentViewSupervisorAdoptParams
   };
 }
 
+// 【補足】op ごとのパラメータ型と応答型の対応表（RequestMap / ResponseMap）。
+// callAgentViewSupervisor の型引数 Op からこの表を引くことで、
+// `callAgentViewSupervisor(path, 'resize', {...})` のように op に応じた引数・戻り値の型が
+// コンパイル時にチェックされる（Java ならオーバーロードを op の数だけ書くところ）。
 export interface AgentViewSupervisorRequestMap {
   status: undefined;
   list: { cwd?: string } | undefined;
@@ -132,6 +148,9 @@ export interface AgentViewSupervisorResponseMap {
   rename: unknown;
 }
 
+// 【補足】条件型（conditional type）で可変長引数の形を決める。
+// params の型が undefined を許す op（status など）なら params を省略可能に、
+// そうでなければ必須にする。結果はラベル付きタプル型で、`...args` に展開して使う。
 type AgentViewSupervisorCallArgs<Op extends AgentViewSupervisorOperation> =
   undefined extends AgentViewSupervisorRequestMap[Op]
     ? [
@@ -155,6 +174,8 @@ export interface AgentViewSupervisorSubscription {
   dispose(): void;
 }
 
+// 【補足】購読者へ送られる通知。中身は「何か変わった」ことと時刻だけで、
+// 受け取った側が 'list' を呼び直して最新状態を取得する設計【推測】。
 export interface AgentViewSupervisorEvent {
   type: 'changed';
   at: string;
@@ -170,6 +191,11 @@ export class AgentViewSupervisorClientError extends Error {
   }
 }
 
+// 【補足】ソケットに接続して要求を 1 行送り、最初の 1 行の応答を受け取って接続を閉じる低レベル関数。
+// - 既定 5 秒でタイムアウト（エラーコード 'timeout'）
+// - 応答前に切断されたら 'closed' エラー
+// - settled フラグで、タイムアウト・エラー・応答のどれが先でも 1 回だけ resolve/reject する
+// 応答の ok:false はここでは例外にせずそのまま返す（例外化は callAgentViewSupervisor の役目）。
 export async function requestAgentViewSupervisor(
   socketPath: string,
   request: AgentViewSupervisorRequest,
@@ -219,6 +245,8 @@ export async function requestAgentViewSupervisor(
     socket.on('connect', () => {
       socket.write(`${JSON.stringify(requestWithProtocol)}\n`);
     });
+    // 【補足】TCP/ソケットのデータは任意の位置で分割されて届くので、
+    // 改行が来るまでバッファーに貯めてから 1 行として解析する。
     socket.on('data', (chunk) => {
       buffer += chunk;
       const newline = buffer.indexOf('\n');
@@ -246,6 +274,8 @@ export async function requestAgentViewSupervisor(
   });
 }
 
+// 【補足】型安全な RPC 呼び出し。ジェネリクス Op に応じて引数・戻り値の型が決まる。
+// ok:false の応答は AgentViewSupervisorClientError（code 付き）として throw する。
 export async function callAgentViewSupervisor<
   Op extends AgentViewSupervisorOperation,
 >(
@@ -271,6 +301,15 @@ export async function callAgentViewSupervisor<
   );
 }
 
+// 【補足】セッションの端末にアタッチする。手順:
+//   1. 'attachStream' 要求を送り、最初の 1 行（JSON 応答）を待つ（既定 30 秒）
+//   2. 応答以降のソケット上のバイト列は PTY の生の出力ストリームになる。
+//      応答と同じチャンクに含まれていた余り（leftover）を先に stdout へ書き出す
+//   3. stdin を raw モード（キー入力を 1 文字ずつ、Ctrl+C 等も含めそのまま送る）にする
+//   4. bridgeAgentViewTerminal（terminal-bridge.ts）で stdin→ソケット、ソケット→stdout を中継。
+//      端末サイズ変更は別接続の 'resize' RPC で通知する
+//   5. 終了時に raw モードを戻し、ソケットを破棄する（try/finally で必ず実行）
+// 呼び出し元: supervisor-runner.ts のクライアントハンドルの attach。
 export async function attachAgentViewSupervisorTerminal(
   socketPath: string,
   sessionId: string,
@@ -297,6 +336,9 @@ export async function attachAgentViewSupervisorTerminal(
       );
     }
 
+    // 【補足】ソケットが閉じたら中断シグナル（AbortSignal）でブリッジを終了させる。
+    // error リスナーを空で付けるのは、未処理の 'error' イベントでプロセスが落ちるのを防ぐため
+    // （Node.js の EventEmitter は error リスナーが無いと例外を投げる）。
     const controller = new AbortController();
     socket.once('close', () => controller.abort());
     socket.on('error', () => {});
@@ -354,6 +396,11 @@ export async function attachAgentViewSupervisorTerminal(
   }
 }
 
+// 【補足】変更通知の購読。接続を張りっぱなしにし、
+//   1. 最初の 1 行はハンドシェイク応答（ok でなければエラー通知して切断）
+//   2. 以降の各行は {type:'changed', at} イベントとして onEvent に渡す
+// エラー・切断は onError に 1 回だけ通知する（dispose 後は通知しない）。
+// 戻り値の dispose() で購読を解除する。呼び出し元: supervisor-runner.ts の subscribe。
 export function subscribeAgentViewSupervisor(
   socketPath: string,
   onEvent: (event: AgentViewSupervisorEvent) => void,
@@ -467,10 +514,15 @@ export function subscribeAgentViewSupervisor(
   }
 }
 
+// 【補足】要求 ID。現在時刻 + 乱数の 16 進表記で、接続内の対応付けに足りる一意性を確保する。
 function createRequestId(): string {
   return `${Date.now()}-${Math.random().toString(16).slice(2)}`;
 }
 
+// 【補足】アタッチ要求のハンドシェイク部分。テキストではなく Buffer のまま受け取り、
+// 最初の改行（バイト値 10 = '\n'）までを JSON 応答、残りを leftover（端末出力の先頭）として返す。
+// 端末出力は任意のバイト列なので、文字列化せずバイトのまま扱う必要がある。
+// finish でリスナーを外すのは、以後のデータを bridge 側の onData に引き渡すため。
 function openAttachStream(
   socket: net.Socket,
   request: AgentViewSupervisorRequest,
@@ -556,6 +608,8 @@ function openAttachStream(
   });
 }
 
+// 【補足】stdin が TTY なら raw モードにし、元に戻す関数を返す。
+// TTY でない（パイプやテスト）場合は何もしない関数を返す。
 function setRawMode(
   stdin: Readable | AsyncIterable<AgentViewTerminalBytes>,
   enabled: boolean,
@@ -575,6 +629,8 @@ function setRawMode(
   return () => maybeTty.setRawMode?.(false);
 }
 
+// 【補足】stdout（TTY）の 'resize' イベントを購読し、端末サイズを callback に渡す関数を作る。
+// 登録直後にも 1 回現在サイズを通知し、アタッチ開始時点のサイズをワーカーに合わせる。
 function createResizeSource(stdout: Writable):
   | ((callback: (size: { columns: number; rows: number }) => void) => {
       dispose(): void;
@@ -619,6 +675,8 @@ function writeToWritable(stdout: Writable, data: Buffer): Promise<void> {
   });
 }
 
+// 【補足】応答 1 行を手書きで検証し、ok:true / ok:false の判別可能ユニオンに変換する。
+// 形が不正なら 'invalid_response' エラー。JSON.parse 自体の失敗は SyntaxError がそのまま投げられる。
 function parseSupervisorResponse(line: string): AgentViewSupervisorResponse {
   const parsed = JSON.parse(line) as unknown;
   if (!isRecord(parsed) || typeof parsed['id'] !== 'string') {

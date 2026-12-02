@@ -4,6 +4,9 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: 1 行ラベルの単一選択リスト（ラジオボタン）RadioButtonSelect を提供する。
+// 実体は BaseSelectionList.tsx の薄いラッパーで、各行の描画（renderItem）だけをここで定義する。
+// 主な利用元: IdeIntegrationNudge.tsx、shared/ScopeSelector.tsx、extensions 配下の各ダイアログなど多数。
 import type React from 'react';
 import { Text } from 'ink';
 import { theme } from '../../semantic-colors.js';
@@ -25,12 +28,16 @@ export interface RadioSelectItem<T> extends SelectionListItem<T> {
 
 /**
  * Props for the RadioButtonSelect component.
- * @template T The type of the value associated with each radio item.
+ *
+ * 日本語
+ * RadioButtonSelect コンポーネントのプロパティ。
+ *
+ * @template T The type of the value associated with each radio item. （各選択肢に紐づく値の型）
  */
 export interface RadioButtonSelectProps<T> {
   /** An array of items to display as radio options. （ラジオボタンの選択肢として表示する項目の配列。） */
   items: Array<RadioSelectItem<T>>;
-  /** The initial index selected */
+  /** The initial index selected （初期状態で選択されているインデックス） */
   initialIndex?: number;
   /** Function called when an item is selected. Receives the `value` of the selected item. （項目を選択したときに呼び、その項目の value を渡す関数。） */
   onSelect: (value: T) => void;
@@ -49,6 +56,9 @@ export interface RadioButtonSelectProps<T> {
 /**
  * A custom component that displays a list of items with radio buttons,
  * supporting scrolling and keyboard navigation.
+ *
+ * 日本語
+ * ラジオボタン付きの項目リストを表示する独自コンポーネント。スクロールとキーボード操作に対応する。
  *
  * @template T The type of the value associated with each radio item.
  */
@@ -86,6 +96,7 @@ export function RadioButtonSelect<T>({
           );
         }
         // Regular label display
+        // 通常のラベル表示
         return (
           <Text color={titleColor} wrap="truncate">
             {item.label}

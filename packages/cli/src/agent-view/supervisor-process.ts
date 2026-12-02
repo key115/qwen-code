@@ -4,6 +4,20 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: Agent View（バックグラウンドで動く複数のエージェントセッションを
+// 一覧・操作する機能）のスーパーバイザー（常駐デーモン）側の処理本体。
+// - createAgentViewSupervisorHandler() が返すハンドラーが、ソケット経由で届く要求
+//   （list / dispatch / adopt / attachStream / send / stop / remove など）を処理する。
+//   ソケットサーバー本体は ./supervisor-server.ts、起動処理は ./supervisor-runner.ts の
+//   runAgentViewSupervisor() で、そこからこのハンドラーが生成される。
+// - 各セッションのワーカー（qwen CLI 本体）は PTY ホスト（疑似端末を持つ子プロセス、
+//   ./pty-host-process.ts）の中で動く。そのハンドル管理は下部の WorkerRegistry クラスが担う。
+// - セッション状態・アクティビティ・ワーカー PID などは ./supervisor-store.ts 経由で
+//   ディスク上の JSON に永続化され、スーパーバイザーが再起動しても状態を復元できる。
+// - ワーカーからの状態通知（workerEvent）と、ワーカーへの指示（workerControl のポーリング）は
+//   「サイドバンド」通信（./worker-sideband.ts）で、トークン認証付きで行う。
+// - アイドルなセッションの休止（hibernation）と、スーパーバイザー自身の自動終了も扱う。
+
 import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
 import type { Socket } from 'node:net';
 import * as os from 'node:os';
@@ -80,6 +94,9 @@ import {
   getAgentViewActivityInputState,
 } from './presentation.js';
 
+// 【補足】セッションの作業ディレクトリを正規化する。シンボリックリンクを解決した実パス
+// （realpath）を優先し、存在しないなどで失敗したら絶対パス化だけ行う。
+// 同じディレクトリを別表記で指定しても同一セッションとして比較できるようにするため。
 function resolveSessionCwd(cwd: string): string {
   try {
     return fs.realpathSync(cwd);
@@ -88,6 +105,15 @@ function resolveSessionCwd(cwd: string): string {
   }
 }
 
+// 【補足】各種のしきい値。
+// - UNIX_SOCKET_PATH_LIMIT: Unix ドメインソケットのパス長上限（OS により約 104〜108 バイト）に
+//   余裕を持たせた値。
+// - DEFAULT_IDLE_HIBERNATION_MS: 何も操作されないセッションを休止させるまでの時間（30 分）。
+// - DEFAULT_SUPERVISOR_AUTO_EXIT_GRACE_MS: 全セッション休止後にスーパーバイザーが自動終了するまでの猶予（10 分）。
+// - DEFAULT_WORKER_READY_TIMEOUT_MS: ワーカー起動後に ready イベントを待つ上限。
+// - DEFAULT_GRACEFUL_STOP_TIMEOUT_MS / DEFAULT_HOST_EXIT_TIMEOUT_MS: 正常停止・ホスト終了を待つ上限。
+// - UNMANAGED_TOMBSTONE_RETENTION_MS: 管理外セッションの「削除済み」記録を残す期間（7 日）。
+// - DEFAULT_ATTACH_LEASE_HEARTBEAT_MS: アタッチのリース（貸与権）を延長する間隔。TTL の 1/3 ごとに更新して失効を防ぐ。
 const UNIX_SOCKET_PATH_LIMIT = 100;
 const DEFAULT_IDLE_HIBERNATION_MS = 30 * 60 * 1000;
 const DEFAULT_SUPERVISOR_AUTO_EXIT_GRACE_MS = 10 * 60 * 1000;
@@ -98,6 +124,9 @@ const UNMANAGED_TOMBSTONE_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
 const DEFAULT_ATTACH_LEASE_HEARTBEAT_MS =
   DEFAULT_AGENT_VIEW_ATTACH_LEASE_TTL_MS / 3;
 
+// 【補足】休止ポリシー。idleMs は休止までのアイドル時間、autoExit はセッションが全部休止したら
+// スーパーバイザー自身を終了させるか、autoExitGraceMs はその猶予時間。
+// supervisor-runner.ts の runAgentViewSupervisor() からオプションとして渡される。
 export interface AgentViewSupervisorHibernationPolicy {
   idleMs?: number;
   autoExit?: boolean;
@@ -115,11 +144,16 @@ export interface AgentViewSupervisorMaintenanceResult
 
 type AgentViewStoreOptions = { globalDir?: string };
 
+// 【補足】定期メンテナンス用のインターフェース。supervisor-runner.ts が setInterval で
+// tickIdleHibernation() を定期的に呼び、アイドルセッションの休止と自動終了判定を行う。
 export interface AgentViewSupervisorMaintenance {
   hibernateIdleSessions(): Promise<AgentViewSupervisorHibernationResult>;
   tickIdleHibernation(): Promise<AgentViewSupervisorMaintenanceResult>;
 }
 
+// 【補足】ワーカーの ready イベントを待っている側の情報。Java の CompletableFuture を
+// 手動で完了させるイメージで、resolve/reject を保持しておき、workerEvent で ready が届いたら呼ぶ。
+// generation は起動の世代番号で、古い起動に対する遅れた ready を誤って受理しないために使う。
 interface AgentViewWorkerReadyWaiter {
   expectedCwd: string;
   timeout: NodeJS.Timeout;
@@ -139,6 +173,9 @@ export interface AgentViewSupervisorPathOptions {
   runtimeDir?: string;
 }
 
+// 【補足】ハンドラー生成時のオプション。launchPtyHost / now / waitForWorkerReady などは
+// 主にテストで差し替えるための注入ポイント（依存性注入）。onShutdown はシャットダウン要求時に
+// supervisor-runner.ts がサーバーを閉じるためのコールバック。
 export interface AgentViewSupervisorProcessOptions
   extends AgentViewSupervisorPathOptions {
   launchPtyHost?: (
@@ -151,6 +188,14 @@ export interface AgentViewSupervisorProcessOptions
   onShutdown?: () => void | Promise<void>;
 }
 
+// 【補足】スーパーバイザーが待ち受けるソケットのパスを決める。
+// クライアント（ensureAgentViewSupervisor など）とサーバー（runAgentViewSupervisor）が
+// 同じ規則で同じパスを導くため、globalDir のハッシュからパスを決定的に作る。
+// 手順:
+// 1. Windows なら名前付きパイプ（\\.\pipe\...）を使う。
+// 2. それ以外は <daemonDir>/supervisor.sock を第一候補にする。
+// 3. パス長が上限を超えるなら、実行時ディレクトリ（既定は os.tmpdir()）配下の UID 別ディレクトリにする。
+// 4. それでも長ければ、さらに短い qav-<uid>/<digest>.sock を試し、だめなら例外。
 export function getAgentViewSupervisorSocketPath(
   options: AgentViewSupervisorPathOptions = {},
 ): string {
@@ -209,12 +254,28 @@ export function getAgentViewSupervisorSocketPath(
   );
 }
 
+// 【補足】外部公開用のファクトリー関数。戻り値の型 `A & B` は交差型（intersection type）で、
+// 両方のインターフェースを満たすことを表す（Java で 2 つのインターフェースを implements した
+// クラスを返すのに近い）。実装クラス自体は export せず隠蔽している。
+// 呼び出し元: supervisor-runner.ts の runAgentViewSupervisor()。
 export function createAgentViewSupervisorHandler(
   options: AgentViewSupervisorProcessOptions = {},
 ): AgentViewSupervisorHandler & AgentViewSupervisorMaintenance {
   return new AgentViewSupervisorProcessHandler(options);
 }
 
+// 【補足】スーパーバイザーの要求ハンドラー本体。各 public メソッドがソケットの操作名
+// （status / list / dispatch / ... ）に 1 対 1 で対応し、supervisor-server.ts から呼ばれる。
+// 主なフィールドの役割:
+// - attachSockets: セッション ID → 現在アタッチ中のクライアントソケット（1 セッション 1 アタッチ）。
+// - attachLeases: アタッチの貸与権（リース）を管理し、古いアタッチの取り残しを検出する。
+// - subscribers: 一覧の変更通知を購読しているクライアントソケット。
+// - pendingWorkerControls: ワーカーがまだ取りに来ていない制御メッセージ（prompt/answer/stop/redraw）のキュー。
+//   ワーカーは workerControl 要求でこれをポーリングして受け取る（プル型）。
+// - promptQueues / attachSetupQueues: セッション単位の非同期ロック。Promise を数珠つなぎにして
+//   同じセッションへの処理を直列化する（Java の synchronized の代わり）。
+// - activeHibernations: 休止処理中のセッション ID。
+// - workers: PTY ホストの管理を委譲する WorkerRegistry。
 class AgentViewSupervisorProcessHandler
   implements AgentViewSupervisorHandler, AgentViewSupervisorMaintenance
 {
@@ -242,6 +303,10 @@ class AgentViewSupervisorProcessHandler
   ) {
     this.socketPath = getAgentViewSupervisorSocketPath(options);
     this.startedAt = new Date().toISOString();
+    // 【補足】WorkerRegistry にはハンドラー側の状態を直接渡さず、コールバック（関数）として渡す。
+    // 順に: 変更通知、制御キューの全消去、ワーカー交換時の制御キュー整理、停止制御の保留有無、
+    // ライブなアタッチの有無、停止制御の投入、休止処理中かどうか。
+    // 相互参照を避けつつ、レジストリがハンドラーの状態を問い合わせられるようにしている。
     this.workers = new WorkerRegistry(
       options,
       () => this.notifyChanged(),
@@ -281,11 +346,15 @@ class AgentViewSupervisorProcessHandler
     return ++this.workerControlSequence;
   }
 
+  // 【補足】状態が変わったときに呼ぶ。一覧キャッシュを無効化し、購読中のクライアントへ
+  // 変更イベントを送る（クライアントはそれを受けて list を取り直す）。
   private notifyChanged(): void {
     this.snapshotCache.markDirty();
     notifyAgentViewSubscribers(this.subscribers);
   }
 
+  // 【補足】スーパーバイザーの基本情報を返す（'status' 要求）。クライアントは接続確認と
+  // プロトコルバージョンの互換性確認に使う。
   status() {
     return {
       protocolVersion: AGENT_VIEW_PROTOCOL_VERSION,
@@ -294,6 +363,13 @@ class AgentViewSupervisorProcessHandler
       startedAt: this.startedAt,
     };
   }
+  // 【補足】セッション一覧を返す（'list' 要求）。処理の流れ:
+  // 1. キャッシュ（SessionSnapshotCache）経由でディスク上の全セッションを読む。
+  // 2. 管理外（unmanaged）の古い記録は削除（GC）し、一覧から外す。
+  // 3. 削除中（removing）のものは削除を完了させて一覧から外す。
+  // 4. それ以外は、ワーカーが消えていないかの修復と、古い保留プロンプトの掃除を行う。
+  // 5. activity は秘匿情報を除いて（redact）返す。cwd 指定があれば、そのディレクトリ配下のセッションに絞る。
+  // 一覧取得のついでに状態の自己修復を行う設計なので、「読み取り」でもディスクへの書き込みが起こりうる。
   async list(params?: Record<string, unknown>) {
     const store = this.store;
     const snapshots = [];
@@ -356,6 +432,8 @@ class AgentViewSupervisorProcessHandler
     }
     const cwd = typeof params?.['cwd'] === 'string' ? params['cwd'] : undefined;
     if (!cwd) return snapshots;
+    // 【補足】指定 cwd と、セッションの projectCwd / activeCwd を、絶対パスと実パスの両方で比較する。
+    // prefix は末尾に区切り文字を付けたもので、"/a/foo" が "/a/foobar" に誤一致しないようにしている。
     const roots = [path.resolve(cwd), resolveSessionCwd(cwd)].map((root) => ({
       root,
       prefix: root.endsWith(path.sep) ? root : `${root}${path.sep}`,
@@ -375,6 +453,9 @@ class AgentViewSupervisorProcessHandler
     );
   }
 
+  // 【補足】管理外（unmanaged）セッションの記録が保持期間（7 日）を過ぎていればディレクトリごと削除する。
+  // ホスト準備ロックの中で最新状態を読み直し、updatedAt が変わっていない（その間に誰も触っていない）
+  // ことを確認してから消す、楽観的チェックの形になっている。削除したら true を返す。
   private async gcUnmanagedSession(
     snapshotState: AgentViewSessionStateFile,
   ): Promise<boolean> {
@@ -411,6 +492,9 @@ class AgentViewSupervisorProcessHandler
       return false;
     }
   }
+  // 【補足】変更通知の購読（'subscribe' 要求）。応答を 1 行の JSON（改行区切り = NDJSON）で
+  // 返したあと、ソケットを購読者に登録して開いたままにする。以後 notifyChanged() のたびに通知が流れる。
+  // ソケットが閉じるかエラーになったら購読者から外す。
   subscribe(
     _params: Record<string, unknown> | undefined,
     socket: Socket,
@@ -431,6 +515,15 @@ class AgentViewSupervisorProcessHandler
       this.subscribers.delete(socket);
     });
   }
+  // 【補足】新しいセッションを起動する（'dispatch' 要求、例: ユーザーがプロンプトを指定して
+  // バックグラウンドエージェントを開始）。処理の流れ:
+  // 1. supervisor-dispatch.ts の dispatchAgentViewSession() でセッションのディレクトリと
+  //    起動情報（launch ファイル）を作る。ready 待ちをしない設定ならプロンプトを argv に含める。
+  // 2. ホスト準備ロックの中で、ready の待機を先に登録 → ホストの識別情報を保存 → PTY ホストを起動
+  //    → PID を即座に保存 → 起動可能か再確認 → ready を待つ。
+  // 3. ready 待ちをする設定なら、ready 後にプロンプトを制御キュー経由でワーカーへ送る。
+  // 4. 一覧（roster）に登録し、変更を通知する。
+  // 失敗時は、意図的な停止による中断なら停止として記録し、それ以外は失敗（failed）として記録する。
   async dispatch(params?: Record<string, unknown>) {
     const prompt =
       typeof params?.['prompt'] === 'string' ? params['prompt'] : '';
@@ -461,6 +554,9 @@ class AgentViewSupervisorProcessHandler
           result.sessionId,
           launch.activeCwd,
         );
+        // 【補足】ready の待機はホスト起動より前に登録する（起動直後に届く ready を取りこぼさないため）。
+        // `void ready.catch(() => {})` は、後で await するまでの間に reject されても
+        // 「未処理の Promise 拒否（unhandled rejection）」としてプロセスが落ちないようにする定石。
         void ready.catch(() => {});
         const hostIdentity = this.workers.createHostIdentity(result.sessionId);
         if (hostIdentity) {
@@ -579,6 +675,15 @@ class AgentViewSupervisorProcessHandler
       throw error;
     }
   }
+  // 【補足】既存の対話セッションをスーパーバイザーの管理下に引き取る（'adopt' 要求）。
+  // 呼び出し元: managed-detach.ts（前面のセッションをバックグラウンドへ移す処理）。
+  // 処理の流れ:
+  // 1. すでに managed、または adopting でホスト/PID が生きていれば何もせず alreadyManaged を返す（冪等）。
+  // 2. 新しいワーカートークンを発行し、状態を 'adopting' として保存。
+  // 3. --resume 付きの起動情報（launch）、アクティビティ、ワーカー情報（トークンのダイジェスト）、一覧項目を書き込む。
+  // 4. PTY ホストを起動して PID を即保存し、状態を 'managed' に更新して ready を待つ。
+  // 失敗時は元の状態に戻すか（restorableState）、unmanaged + exited として記録し、一覧から外す。
+  // トークンそのものは保存せず、ダイジェスト（ハッシュ値）だけを保存する点に注意（漏えい対策）。
   async adopt(params?: Record<string, unknown>) {
     const adoption = parseAdoptParams(params);
     const store = this.store;
@@ -623,6 +728,8 @@ class AgentViewSupervisorProcessHandler
       const activeCwd = path.resolve(adoption.activeCwd);
       const projectCwd = path.resolve(adoption.projectCwd);
       const createdAt = existingState?.createdAt ?? now;
+      // 【補足】`as const` はリテラル型に固定する指定。これが無いと 'adopting' が string 型に
+      // 広がり、ユニオン型（'unmanaged' | 'adopting' | ...）のフィールドに代入できなくなる。
       const adoptingState = {
         schemaVersion: 1 as const,
         sessionId: adoption.sessionId,
@@ -764,6 +871,8 @@ class AgentViewSupervisorProcessHandler
         );
         await ensureSessionStillLaunchable(adoption.sessionId, store, host);
         this.workers.set(adoption.sessionId, host);
+        // 【補足】ここで 'managed' に昇格させる。ready より先にワーカーの state イベントが届いて
+        // processState が alive になっている可能性があるため、その場合は既存値を尊重する。
         await patchAgentViewSessionStateIf(
           adoption.sessionId,
           (existing) => ({
@@ -845,6 +954,12 @@ class AgentViewSupervisorProcessHandler
       }
     });
   }
+  // 【補足】ワーカー（PTY 内の qwen CLI）から届く状態通知を処理する（'workerEvent' 要求、サイドバンド通信）。
+  // イベントの種類: ready（起動完了）/ state（作業中・入力待ちなどの状態変化）/ heartbeat（生存通知）/
+  // detach（ワーカー側からのデタッチ要求）など。必ずワーカートークンを検証してから処理する。
+  // ready の世代番号（readyGeneration）はトークン検証などの await より前に取得しておき、
+  // 待っている間に再起動が起きても、古い起動の ready を新しい待機者に渡さないようにしている。
+  // state イベントはプロンプトキューのロック内で適用し、プロンプト投入処理との競合を防ぐ。
   async workerEvent(params?: Record<string, unknown>) {
     const event = parseWorkerEvent(params);
     const readyGeneration =
@@ -917,6 +1032,10 @@ class AgentViewSupervisorProcessHandler
     this.notifyChanged();
     return { sessionId: event.sessionId, accepted: true };
   }
+  // 【補足】ワーカーが自分宛ての制御メッセージを取りに来る（'workerControl' 要求、ポーリング）。
+  // 保留キューを取り出して空にし、prompt 以外（answer / stop / redraw）はそのまま返す。
+  // prompt については、ディスク上の activity に「未配達のキュー済みプロンプト」が記録されていれば
+  // それを正とし（スーパーバイザー再起動後でも配達できるように）、メモリ上の保留分は ID が一致する時だけ使う。
   async workerControl(params?: Record<string, unknown>) {
     const sessionId = requireSessionId(params);
     await requireKnownSession(sessionId, this.store);
@@ -953,6 +1072,14 @@ class AgentViewSupervisorProcessHandler
       return { sessionId, events };
     });
   }
+  // 【補足】クライアントの端末をセッションの PTY に接続する（'attachStream' 要求）。
+  // 処理の流れ:
+  // 1. シャットダウン中なら not_running エラー。セッション ID を管理対象の正式 ID に解決する。
+  // 2. アタッチ準備ロック → プロンプトキューロックの順に取り、その中で
+  //    prepareSessionForAttach()（必要ならホスト再接続・再起動）と beginAttach()（リース取得）を行う。
+  //    await の合間に shuttingDown が変わりうるので、各段階で再確認している。
+  // 3. ロック外で attachSessionStream() により、ソケットと PTY の双方向転送を開始する。
+  // 以後このソケットは JSON 要求ではなく端末の生データの通り道になる。
   async attachStream(
     params: Record<string, unknown> | undefined,
     socket: Socket,
@@ -1003,6 +1130,10 @@ class AgentViewSupervisorProcessHandler
     await this.attachSessionStream(sessionId, socket, requestId, prepared);
   }
 
+  // 【補足】アタッチ前に PTY ホストを使える状態にする。成功なら true、失敗ならエラーをソケットに書いて false。
+  // 順に: 取り残された古いアタッチ状態の解除 → 停止/失敗済みセッションの再起動 →
+  // メモリにホストが無ければ既存ホストへの再接続 → それも無理なら（非アクティブなら）再起動。
+  // 休止中のセッションにアタッチすると、ここで自動的に復帰（再起動）する。
   private async prepareSessionForAttach(
     sessionId: string,
     socket: Socket,
@@ -1057,6 +1188,12 @@ class AgentViewSupervisorProcessHandler
     return true;
   }
 
+  // 【補足】セッション単位の非同期ロック（Promise チェーンによる直列化）。仕組み:
+  // 1. 直前の処理の Promise（previous）に action をつなぐ。成功・失敗どちらでも次を実行する（then(action, action)）。
+  // 2. キューに保存する Promise（queued）はエラーを握りつぶしたもので、後続が前の失敗に巻き込まれない。
+  // 3. 自分が最後の待ち行列なら finally で Map から消し、メモリリークを防ぐ。
+  // 呼び出し元には action の結果（current）を返すので、エラーは呼び出し元に伝わる。
+  // `<T>` はジェネリクス（Java と同様の型パラメーター）。
   private async withAttachSetupLock<T>(
     sessionId: string,
     action: () => Promise<T>,
@@ -1077,6 +1214,9 @@ class AgentViewSupervisorProcessHandler
     return current;
   }
 
+  // 【補足】アタッチのリース（排他的な接続権）を取得する。既に別クライアントがアタッチ中なら
+  // already_attached エラー。リース取得後に失敗する経路では、必ずリースを解放してから返している。
+  // 成功すると状態を attached にし、ホストとリースの組（PreparedAttach）を返す。
   private async beginAttach(
     sessionId: string,
     socket: Socket,
@@ -1124,6 +1264,8 @@ class AgentViewSupervisorProcessHandler
     return { host, lease: leaseResult.lease };
   }
 
+  // 【補足】クライアント端末のサイズ変更を PTY に伝える（'resize' 要求）。メモリ上にホストが無ければ
+  // 既存ホストへの再接続を試み、それでも無ければ未稼働エラー。
   async resize(params?: Record<string, unknown>) {
     const sessionId = await resolveManagedSessionId(
       requireSessionId(params),
@@ -1139,6 +1281,9 @@ class AgentViewSupervisorProcessHandler
     });
     return { sessionId, resized: true };
   }
+  // 【補足】アタッチせずにセッションの状態・アクティビティ・ワーカー情報を覗き見る（'peek' 要求）。
+  // list と同様に、ワーカー消失の修復と古い保留プロンプトの掃除をついでに行い、
+  // 返す前に秘匿情報（トークン類）を redact で取り除く。live はメモリ上にホストがあるかどうか。
   async peek(params?: Record<string, unknown>) {
     const store = this.store;
     const sessionId = await resolveManagedSessionId(
@@ -1175,6 +1320,8 @@ class AgentViewSupervisorProcessHandler
       live: this.workers.has(sessionId),
     };
   }
+  // 【補足】アタッチせずにセッションへ追加のプロンプトを送る（'send' 要求）。
+  // 実際の配達はワーカーが workerControl でポーリングしたときに行われる（queuePromptForSession を参照）。
   async send(params?: Record<string, unknown>) {
     const sessionId = await resolveManagedSessionId(
       requireSessionId(params),
@@ -1185,6 +1332,7 @@ class AgentViewSupervisorProcessHandler
     this.notifyChanged();
     return { sessionId, sent: true };
   }
+  // 【補足】ワーカーが入力待ち（例: ツール実行の承認待ち）のときの回答を送る（'answer' 要求）。
   async answer(params?: Record<string, unknown>) {
     const sessionId = await resolveManagedSessionId(
       requireSessionId(params),
@@ -1195,6 +1343,9 @@ class AgentViewSupervisorProcessHandler
     this.notifyChanged();
     return { sessionId, answered: true };
   }
+  // 【補足】PTY ホストが保持している直近の端末出力を返す（'logs' 要求）。
+  // getOutput?.() はオプショナルなメソッド呼び出しで、メソッドが無ければ undefined になり、
+  // `??` で host.output（バッファ）の文字列にフォールバックする。
   async logs(params?: Record<string, unknown>) {
     const sessionId = await resolveManagedSessionId(
       requireSessionId(params),
@@ -1209,6 +1360,8 @@ class AgentViewSupervisorProcessHandler
       live: Boolean(host),
     };
   }
+  // 【補足】セッションを正常停止させる（'stop' 要求）。停止の制御メッセージをワーカーに送り、
+  // 一定時間で終わらなければ WorkerRegistry 側のフォールバックで強制終了する。
   async stop(params?: Record<string, unknown>) {
     const sessionId = await resolveManagedSessionId(
       requireSessionId(params),
@@ -1222,6 +1375,8 @@ class AgentViewSupervisorProcessHandler
     this.notifyChanged();
     return { sessionId, stopped: true };
   }
+  // 【補足】セッションを即座に強制終了する（'kill' 要求、SIGKILL）。
+  // 配達前のキュー済みプロンプトも破棄する。
   async kill(params?: Record<string, unknown>) {
     const sessionId = await resolveManagedSessionId(
       requireSessionId(params),
@@ -1234,6 +1389,9 @@ class AgentViewSupervisorProcessHandler
     this.notifyChanged();
     return { sessionId, killed: true };
   }
+  // 【補足】セッションのワーカーを再起動する（'respawn' 要求）。all=true なら管理下の全セッションが対象で、
+  // 再起動できない理由（getRespawnBlockReason）があるものや失敗したものは skipped として結果に含める。
+  // 1 件の失敗で全体を止めない作り。単一指定の場合は失敗をそのまま例外として返す。
   async respawn(params?: Record<string, unknown>) {
     const all = params?.['all'] === true;
     if (all) {
@@ -1287,6 +1445,11 @@ class AgentViewSupervisorProcessHandler
     this.notifyChanged();
     return result;
   }
+  // 【補足】セッションを Agent View の管理から外す（'remove' 要求）。手順:
+  // 1. 3 つのロック（アタッチ準備 → プロンプトキュー → ホスト準備）をこの順に取る（順序を揃えてデッドロックを防ぐ）。
+  // 2. 状態を 'removing' として先に永続化する（途中でクラッシュしても list() が削除を完了できる）。
+  // 3. アタッチ中のソケットを切断し、finishRemovingSessionLocked() でホスト終了・キュー消去・一覧削除を行う。
+  // セッションのディレクトリ自体は消さず unmanaged として残し、gcUnmanagedSession() が後で掃除する。
   async remove(params?: Record<string, unknown>) {
     const store = this.store;
     const sessionId = await resolveManagedSessionId(
@@ -1316,6 +1479,8 @@ class AgentViewSupervisorProcessHandler
     this.notifyChanged();
     return { sessionId, removed: true };
   }
+  // 【補足】削除処理の後半。呼び出し側がロックを保持している前提（名前の Locked はその意味）。
+  // ホストを終了させ、永続化されたプロンプトキューと一覧項目を消し、最後に unmanaged + exited にする。
   private async finishRemovingSessionLocked(sessionId: string): Promise<void> {
     const state = await readAgentViewSessionState(sessionId, this.store);
     if (state?.ownership !== 'removing') {
@@ -1338,6 +1503,8 @@ class AgentViewSupervisorProcessHandler
     );
   }
 
+  // 【補足】list() から呼ばれ、中断された削除（ownership が removing のまま）を完了させる。
+  // remove() と同じ順序でロックを取ってから finishRemovingSessionLocked() を呼ぶ。
   private async finishRemovingSession(sessionId: string): Promise<void> {
     return this.withAttachSetupLock(sessionId, () =>
       this.withPromptQueueLock(sessionId, () =>
@@ -1348,6 +1515,8 @@ class AgentViewSupervisorProcessHandler
       ),
     );
   }
+  // 【補足】一覧上のピン留めを切り替える（'pin' 要求）。pinned が真偽値で指定されなければ現在値を反転する。
+  // 一覧項目（roster entry）が無ければ一度だけ再登録して再試行する。
   async pin(params?: Record<string, unknown>) {
     const store = this.store;
     const sessionId = await resolveManagedSessionId(
@@ -1381,6 +1550,7 @@ class AgentViewSupervisorProcessHandler
     this.notifyChanged();
     return { sessionId, pinned: Boolean(entry.pinned) };
   }
+  // 【補足】一覧上の表示名を変更する（'rename' 要求）。空文字なら表示名を削除して既定表示に戻す。
   async rename(params?: Record<string, unknown>) {
     const store = this.store;
     const sessionId = await resolveManagedSessionId(
@@ -1417,6 +1587,7 @@ class AgentViewSupervisorProcessHandler
     this.notifyChanged();
     return { sessionId, displayName: entry.displayName ?? '' };
   }
+  // 【補足】セッション状態ファイルの内容から一覧項目を作り直す（欠落時の修復用）。
   private async republishMissingRosterEntry(sessionId: string): Promise<void> {
     const state = await readAgentViewSessionState(sessionId, this.store);
     if (!state) {
@@ -1433,6 +1604,10 @@ class AgentViewSupervisorProcessHandler
       this.store,
     );
   }
+  // 【補足】スーパーバイザーを終了させる（'shutdown' 要求）。まず shuttingDown を立てて新規アタッチを拒否し、
+  // 進行中のアタッチ準備が終わるのを待つ（Promise.allSettled は成功・失敗を問わず全部の完了を待つ）。
+  // keepWorkers=true ならワーカー（PTY ホスト）は動かしたままデーモンだけ終了する
+  // （次に起動したスーパーバイザーが reconnect で再接続できる）。そうでなければ全アタッチを切断し、全ホストを停止する。
   async shutdown(params?: Record<string, unknown>) {
     this.shuttingDown = true;
     await Promise.allSettled(this.attachSetupQueues.values());
@@ -1448,6 +1623,7 @@ class AgentViewSupervisorProcessHandler
     await this.options.onShutdown?.();
     return { shuttingDown: true, workersStopped: workerCount };
   }
+  // 【補足】アイドルセッションの休止を 1 回だけ行う（自動終了判定はしない）。主にテストや手動実行用。
   async hibernateIdleSessions() {
     const result = await this.hibernateIdleSessionsWithPolicy(
       getHibernationPolicy(this.options),
@@ -1457,6 +1633,11 @@ class AgentViewSupervisorProcessHandler
     }
     return result;
   }
+  // 【補足】定期メンテナンスの 1 回分。supervisor-runner.ts の setInterval から呼ばれる。
+  // 1. アイドルセッションを休止させる。
+  // 2. 自動終了の条件（shouldAutoExitAfterHibernation）を満たし始めた時刻を記録し、
+  //    その状態が猶予時間（autoExitGraceMs）続いたら onShutdown を呼んでスーパーバイザーを終了させる。
+  //    条件を一度でも外れたら記録をリセットする（一時的な静けさで終了しないためのデバウンス）。
   async tickIdleHibernation() {
     const policy = getHibernationPolicy(this.options);
     const hibernation = await this.hibernateIdleSessionsWithPolicy(policy);
@@ -1486,6 +1667,16 @@ class AgentViewSupervisorProcessHandler
     };
   }
 
+  // 【補足】休止処理の本体。休止 = ワーカー（PTY ホスト）を終了させてメモリ等を解放し、
+  // 状態を 'hibernated' として記録すること。次にアタッチや send があれば --resume で再起動して復帰する。
+  // 各セッションについて:
+  // 1. removing / adopting / ホストなしのものは修復処理だけ行って対象外。
+  // 2. アタッチ中・保留入力あり・停止中・アイドル条件未達（canHibernateSession）なら対象外。
+  // 3. ロック内で条件を再確認し、ピン留め（休止させない指定）も一覧を厳密に読んで確認する。
+  // 4. 'hibernating' を記録 → 最新状態で再々確認 → ホスト停止 → 'hibernated' を記録。
+  //    途中で条件が崩れたら 'alive' に戻す（ロールバック）。
+  // スナップショット取得からロック取得までの間に状態が変わりうるため、確認を何度も繰り返している。
+  // `ReturnType<typeof getHibernationPolicy>` は「関数の戻り値の型」を取り出す TypeScript の型演算。
   private async hibernateIdleSessionsWithPolicy(
     policy: ReturnType<typeof getHibernationPolicy>,
   ): Promise<AgentViewSupervisorHibernationResult> {
@@ -1669,6 +1860,11 @@ class AgentViewSupervisorProcessHandler
     return { hibernated };
   }
 
+  // 【補足】スーパーバイザーが自動終了してよいかを判定する。条件はすべて満たす必要がある:
+  // - ポリシーで autoExit が有効。
+  // - 購読者もアタッチ中のクライアントもいない（閉じたソケットは先に掃除する）。
+  // - adopt 中・削除中のセッションがない。
+  // - セッションが 1 つ以上あり、管理下のすべてが生存状態でない（休止済み・終了済みなど）。
   private async shouldAutoExitAfterHibernation(
     policy: ReturnType<typeof getHibernationPolicy>,
   ): Promise<boolean> {
@@ -1703,6 +1899,13 @@ class AgentViewSupervisorProcessHandler
     );
   }
 
+  // 【補足】アタッチ確立後の双方向転送を行う。処理の流れ:
+  // 1. 中断シグナル（AbortController）を用意し、ソケットのクローズかホスト終了で abort する。
+  //    abort が bridgeAgentViewTerminal（terminal-bridge.ts）への「デタッチせよ」の合図になる。
+  // 2. リースの TTL が切れないよう定期的にハートビートする（unref でこのタイマーがプロセス終了を妨げないようにする）。
+  // 3. ホストやリースが入れ替わっていないことを確認し、成功応答（リース情報付き）を 1 行 JSON で返す。
+  // 4. ワーカーに再描画（redraw）を依頼し、ソケットを stdin/stdout として PTY とつなぐ。
+  // 5. finally で後片付け。自分が現在のアタッチである場合だけ detached を記録しソケットを閉じる。
   private async attachSessionStream(
     sessionId: string,
     socket: Socket,
@@ -1794,6 +1997,8 @@ class AgentViewSupervisorProcessHandler
     }
   }
 
+  // 【補足】ワーカーへ画面の再描画を依頼する制御メッセージを積む。アタッチ直後に
+  // クライアント端末に現在の画面を表示させるため。sequence は単調増加の通番。
   private queueWorkerRedraw(sessionId: string): void {
     const events = this.pendingWorkerControls.get(sessionId) ?? [];
     events.push({
@@ -1804,6 +2009,7 @@ class AgentViewSupervisorProcessHandler
     this.pendingWorkerControls.set(sessionId, events);
   }
 
+  // 【補足】ワーカーへ正常停止を依頼する制御メッセージを積む（WorkerRegistry.stopSession から呼ばれる）。
   private queueWorkerStop(sessionId: string): void {
     const events = this.pendingWorkerControls.get(sessionId) ?? [];
     events.push({
@@ -1814,6 +2020,7 @@ class AgentViewSupervisorProcessHandler
     this.pendingWorkerControls.set(sessionId, events);
   }
 
+  // 【補足】プロンプトをセッションへ送る入口（send / dispatch から呼ばれる）。プロンプトキューのロック内で実行する。
   private async queuePromptForSession(
     sessionId: string,
     text: string,
@@ -1823,6 +2030,14 @@ class AgentViewSupervisorProcessHandler
     });
   }
 
+  // 【補足】プロンプト投入の本体（ロック保持前提）。手順:
+  // 1. 他所でアタッチ中なら拒否（アタッチ中は利用者が直接端末で入力するため）。
+  // 2. 停止・失敗済みなら再起動し、ワーカー消失状態を修復、古い保留プロンプトを掃除する。
+  // 3. 前のプロンプトの応答待ちなら拒否、追加入力を受け付けられる状態でなければ拒否。
+  // 4. ホストが無ければ再接続、無理なら再起動（休止からの復帰もここで起こる）。
+  // 5. ホスト準備ロック内で再確認したうえで、activity にキュー済みプロンプトを永続化し、
+  //    メモリ上の制御キューに prompt を積む。ワーカーは workerControl のポーリングで受け取る。
+  // 永続化しておくことで、スーパーバイザーが再起動しても未配達のプロンプトを配達できる。
   private async queuePromptForSessionLocked(
     sessionId: string,
     text: string,
@@ -1935,6 +2150,8 @@ class AgentViewSupervisorProcessHandler
     });
   }
 
+  // 【補足】プロンプトキュー用の非同期ロック。仕組みは withAttachSetupLock と同じ（Promise チェーンで直列化）。
+  // prompt/answer の投入、state イベントの適用、stop/kill/respawn などを同一セッション内で順番に実行させる。
   private async withPromptQueueLock<T>(
     sessionId: string,
     action: () => Promise<T>,
@@ -1955,6 +2172,7 @@ class AgentViewSupervisorProcessHandler
     return current;
   }
 
+  // 【補足】回答（answer）を送る入口。プロンプトキューのロック内で実行する。
   private async queueAnswerForSession(
     sessionId: string,
     text: string,
@@ -1964,6 +2182,11 @@ class AgentViewSupervisorProcessHandler
     });
   }
 
+  // 【補足】回答投入の本体。セッションが needs_input（入力待ち）であることが前提。
+  // - 「ソフトな質問」（soft_question、会話上の問いかけ）への回答は通常のプロンプトとして送る。
+  // - それ以外（承認待ちなどのブロッキング入力）は、待っている内容が投入時と同じか
+  //   （updatedAt / lastActivityAt / waitingFor / inputKind が変わっていないか）を確認してから answer を積む。
+  //   別の質問に対して誤って回答が届くのを防ぐため（楽観的な同時実行制御）。
   private async queueAnswerForSessionLocked(
     sessionId: string,
     text: string,
@@ -2057,18 +2280,21 @@ class AgentViewSupervisorProcessHandler
     this.pendingWorkerControls.set(sessionId, events);
   }
 
+  // 【補足】ワーカーへ未配達の入力（prompt / answer）があるか。あれば休止させない・新しい入力を拒否するなどの判断に使う。
   private hasPendingWorkerInputControl(sessionId: string): boolean {
     return (this.pendingWorkerControls.get(sessionId) ?? []).some(
       (event) => event.type === 'prompt' || event.type === 'answer',
     );
   }
 
+  // 【補足】未配達の停止依頼があるか。あれば正常停止が進行中とみなし、強制終了や結果の上書きを避ける。
   private hasPendingWorkerStopControl(sessionId: string): boolean {
     return (this.pendingWorkerControls.get(sessionId) ?? []).some(
       (event) => event.type === 'stop',
     );
   }
 
+  // 【補足】現在アタッチ中か。ソケットが登録済み、またはリースが有効（準備中を含む）なら true。
   private hasLiveAttach(sessionId: string): boolean {
     return (
       this.attachSockets.has(sessionId) ||
@@ -2076,6 +2302,9 @@ class AgentViewSupervisorProcessHandler
     );
   }
 
+  // 【補足】永続化された attachState が attached/attaching なのに、メモリ上にソケットもリースも無い場合
+  // （例: スーパーバイザーがアタッチ中にクラッシュして再起動した）に、状態を detached に直す。
+  // 修正後の状態を返す。そうでなければ入力をそのまま返す。
   private async detachIfAttachIsStale(
     state: AgentViewSessionStateFile,
   ): Promise<AgentViewSessionStateFile> {
@@ -2108,6 +2337,15 @@ class AgentViewSupervisorProcessHandler
   }
 }
 
+// 【補足】セッションごとの PTY ホスト（ワーカーを動かす子プロセス）のハンドルとライフサイクルを管理するクラス。
+// 責務: ホストの登録・取得、起動（launch）、再接続（reconnect）、停止・強制終了・退役（retire）、
+// 再起動（respawn）、ready 待ちの管理、停止のフォールバック（猶予後の強制終了）、
+// ホスト終了の監視と状態ファイルへの反映（refreshMissingWorkerState）。
+// フィールド:
+// - ptyHosts: セッション ID → ホストハンドル（このスーパーバイザーが現在つかんでいるもの）。
+// - hostSetupQueues: ホストの起動・停止を直列化するセッション単位の非同期ロック。
+// - pendingWorkerReady / bootGeneration: ready 待ちと起動の世代番号。
+// - stopFallbacks: 正常停止を依頼したホストに対する、強制終了用タイマー。
 class WorkerRegistry {
   private readonly ptyHosts = new Map<string, AgentViewPtyHostHandle>();
   private readonly hostSetupQueues = new Map<string, Promise<void>>();
@@ -2144,6 +2382,8 @@ class WorkerRegistry {
     return this.ptyHosts.get(sessionId);
   }
 
+  // 【補足】ホストを登録し、終了監視（trackHostExit）を開始する。別のホストが既に登録されていれば
+  // 二重起動のバグなので例外にする（同じホストの再登録は許可）。
   set(sessionId: string, host: AgentViewPtyHostHandle): void {
     const previous = this.ptyHosts.get(sessionId);
     if (previous && previous !== host) {
@@ -2161,6 +2401,11 @@ class WorkerRegistry {
     );
   }
 
+  // 【補足】正常停止の本体。ready 待ちがあれば停止エラーで打ち切る。
+  // - ホストがあれば: stop 制御を積み、猶予後の強制終了タイマーを仕掛け、状態を stopped（プロセスは alive）にする。
+  //   実際のプロセス終了は trackHostExit が検知して exited を記録する。
+  // - ホストが無ければ: 保存済み PID のプロセスがまだ生きている場合は、本当に自分のワーカーか確認できないので
+  //   誤って他プロセスへシグナルを送らないよう例外にする。生きていなければ PID を消して exited とする。
   private async stopSessionLocked(
     sessionId: string,
     queueStop: () => void,
@@ -2204,6 +2449,8 @@ class WorkerRegistry {
     );
   }
 
+  // 【補足】強制終了の本体。ホストがあれば指定シグナルで終了させ、無ければ残存プロセスが無いことを確認して
+  // 制御キューを消す。最後に stopped + exited を記録する。
   private async killSessionLocked(
     sessionId: string,
     signal: NodeJS.Signals,
@@ -2218,6 +2465,7 @@ class WorkerRegistry {
     await markStoppedSession(sessionId, this.store, 'exited');
   }
 
+  // 【補足】セッションのホストを退役させる（remove から呼ばれる）。kill と同様だが既定のシグナルで終了させる。
   async retireSessionLocked(sessionId: string): Promise<void> {
     const host = await this.getOrReconnectSessionHostLocked(sessionId);
     if (host) {
@@ -2229,6 +2477,10 @@ class WorkerRegistry {
     await markStoppedSession(sessionId, this.store, 'exited');
   }
 
+  // 【補足】特定のホストを終了させ、登録から外す共通処理。
+  // - preserveInput=true（respawn 時）なら、未配達の prompt/answer を後継ワーカーへ引き継ぐ。
+  // - 終了を確認できない（unreachable）場合は、状態を壊さないよう例外にする。
+  // - 登録中のホストが引数と同一のときだけ登録解除・PID 消去を行う（既に新しいホストに替わっていれば触らない）。
   async retireSessionHost(
     sessionId: string,
     host: AgentViewPtyHostHandle,
@@ -2266,6 +2518,7 @@ class WorkerRegistry {
     await this.retireSessionHost(sessionId, host);
   }
 
+  // 【補足】登録中の全ホストを並行して停止する（スーパーバイザー終了時）。戻り値は対象セッション数。
   async shutdownAll(): Promise<number> {
     const sessionIds = Array.from(this.ptyHosts.keys());
     await Promise.allSettled(
@@ -2281,6 +2534,9 @@ class WorkerRegistry {
     return sessionIds.length;
   }
 
+  // 【補足】PTY ホストを起動する。resume 用の起動情報なら最新の CLI パスなどで更新してから起動する。
+  // テストでは options.launchPtyHost の差し替え実装が使われる。本番は pty-host-process.ts の
+  // launchAgentViewPtyHostProcess() が、独立した子プロセスとしてホストを起動する。
   async launchPtyHostForSupervisor(
     launchRecord: AgentViewLaunchFile,
     store: AgentViewStoreOptions,
@@ -2299,12 +2555,19 @@ class WorkerRegistry {
     });
   }
 
+  // 【補足】ホストの識別情報（ID・接続先エンドポイント・認証トークン）を事前に作る。
+  // 起動前に保存しておくことで、スーパーバイザーが再起動してもホストへ再接続できる。テスト用の差し替え時は作らない。
   createHostIdentity(sessionId: string): AgentViewPtyHostIdentity | undefined {
     return this.options.launchPtyHost
       ? undefined
       : createAgentViewPtyHostIdentity(sessionId, this.store);
   }
 
+  // 【補足】ワーカーの ready を待つ Promise を作る。手順:
+  // 1. 既存の待機者がいれば「置き換えられた」エラーで打ち切る。
+  // 2. 起動の世代番号を 1 増やす。
+  // 3. タイムアウト付きの待機者を登録する。resolve/reject はタイマーの解除も兼ねる。
+  // `new Promise((resolve, reject) => ...)` は、コールバック型の処理を Promise に変換する定番の書き方。
   waitForWorkerReadyIfNeeded(
     sessionId: string,
     expectedCwd: string,
@@ -2355,6 +2618,9 @@ class WorkerRegistry {
     return this.bootGeneration.get(sessionId);
   }
 
+  // 【補足】届いた ready イベントが、現在の待機者に対応するものか検証する。
+  // 世代番号の不一致や作業ディレクトリ（cwd）の不一致なら待機者を失敗させ、例外を投げる。
+  // `Extract<Union, { type: 'ready' }>` はユニオン型から type が 'ready' の型だけを取り出す型演算。
   validatePendingWorkerReady(
     event: Extract<AgentViewWorkerEvent, { type: 'ready' }>,
     expectedGeneration?: number | null,
@@ -2381,6 +2647,10 @@ class WorkerRegistry {
     }
   }
 
+  // 【補足】ready 待ちを成功で完了させる。世代番号が指定され、待機者の世代と違えば何もしない
+  // （古い起動に対する ready で新しい待機者を完了させないため）。
+  // 引数の `number | null` と省略（undefined）は区別される: undefined は「世代を問わない」、
+  // null は「ready 受信時点で待機者がいなかった」ことを表し、どの世代とも一致しない。
   resolvePendingWorkerReady(
     sessionId: string,
     expectedGeneration?: number | null,
@@ -2397,6 +2667,8 @@ class WorkerRegistry {
     waiter.resolve();
   }
 
+  // 【補足】ready 待ちを失敗で完了させる。世代番号の扱いは resolvePendingWorkerReady と同じ。
+  // unknown 型のエラーは Error に包んでから渡す（TypeScript の catch 句の値は unknown 型のため）。
   rejectPendingWorkerReady(
     sessionId: string,
     error: unknown,
@@ -2420,6 +2692,10 @@ class WorkerRegistry {
     );
   }
 
+  // 【補足】保存済みのホスト接続先（hostEndpoint）と認証トークンを使い、既に動いている PTY ホストへ再接続する。
+  // スーパーバイザーが再起動（keepWorkers 付きの shutdown やクラッシュ）した後でも、
+  // ワーカーを止めずに管理を取り戻すための仕組み。expectedHostId で別ホストへの誤接続を防ぐ。
+  // 成功したら true、接続先が無いか接続に失敗したら false。
   async reconnectSessionHostLocked(sessionId: string): Promise<boolean> {
     if (this.ptyHosts.has(sessionId)) {
       return true;
@@ -2480,6 +2756,7 @@ class WorkerRegistry {
     );
   }
 
+  // 【補足】登録済みのホストを返し、無ければ再接続を試みる。どちらも無理なら undefined。
   private async getOrReconnectSessionHostLocked(
     sessionId: string,
   ): Promise<AgentViewPtyHostHandle | undefined> {
@@ -2501,6 +2778,14 @@ class WorkerRegistry {
     );
   }
 
+  // 【補足】ワーカーを再起動する本体（ロック保持前提）。ワーカーは --resume 付きで起動し直されるので、
+  // 会話履歴を引き継いで再開できる。処理の流れ:
+  // 1. 管理下のセッションか、アタッチ中でないか、再起動を妨げる理由が無いかを確認。
+  // 2. サイドバンドトークンを新しくし、resume 用の起動情報を書き直す。
+  // 3. 未配達の prompt/answer は引き継ぎ、配達済みマークは外す（新ワーカーに再配達させる）。
+  // 4. 旧ホストがあれば終了させて登録解除。無ければ保存済み PID のプロセスが残っていないことを確認。
+  // 5. 起動前に状態を 'starting' とトークンのダイジェストを永続化 → ready 待ち登録 → ホスト起動 → PID 保存 → ready を待つ。
+  // 6. 失敗したら起動したホストを片付け、失敗または停止として記録する。
   private async respawnSessionLocked(
     sessionId: string,
   ): Promise<{ sessionId: string; respawned: true }> {
@@ -2748,6 +3033,10 @@ class WorkerRegistry {
     return { sessionId, respawned: true };
   }
 
+  // 【補足】ホストの起動・停止・再接続を直列化するセッション単位の非同期ロック。仕組みは
+  // AgentViewSupervisorProcessHandler.withAttachSetupLock と同じ。ハンドラー側からも
+  // dispatch / adopt / remove / 休止処理などで使われる。ロックは再入不可なので、
+  // ロック内からは *Locked という名前のメソッドを直接呼ぶ約束になっている（再取得するとデッドロックする）。
   async withHostSetupLock<T>(
     sessionId: string,
     action: () => Promise<T>,
@@ -2768,6 +3057,8 @@ class WorkerRegistry {
     return current;
   }
 
+  // 【補足】再起動の前に旧ホストを確実に終了させる（必要なら SIGKILL まで段階的に強める）。
+  // 終了が確認できたら保存済みの PID を消す。
   private async retirePredecessorHost(
     sessionId: string,
     host: AgentViewPtyHostHandle,
@@ -2789,6 +3080,9 @@ class WorkerRegistry {
     await clearAgentViewWorkerPids(sessionId, this.store);
   }
 
+  // 【補足】保存済みのホスト/ワーカー PID のプロセスが生きていないことを確認し、PID 記録を消す。
+  // 生きていれば例外（assertNoStoredWorkerProcess）。PID は再利用されうるため、生きているプロセスが
+  // 本当に自分のワーカーか分からない。分からない以上シグナルは送らず、処理を止める（フェイルクローズ）。
   async ensureNoStoredWorkerProcess(sessionId: string): Promise<void> {
     await this.assertNoStoredWorkerProcess(sessionId);
     await clearAgentViewWorkerPids(sessionId, this.store);
@@ -2812,6 +3106,11 @@ class WorkerRegistry {
     );
   }
 
+  // 【補足】アタッチしようとしたがホストが無い場合に、必要なら再起動してアタッチ可能にする。
+  // - 起動中（starting/restarting）でまだ新しければ、二重起動を避けるため例外。
+  // - 起動中のまま長時間止まっている（stale）なら、残存プロセスが無いことを確認して failed にする。
+  // - stopped なら exited に揃える。
+  // その後、再起動を妨げる理由が無ければ respawnSessionLocked() で再起動して true、あれば false を返す。
   private async respawnSessionForAttachIfInactiveLocked(
     sessionId: string,
   ): Promise<boolean> {
@@ -2920,6 +3219,9 @@ class WorkerRegistry {
     return false;
   }
 
+  // 【補足】停止済み（stopped）または失敗（failed）のセッションを再起動して復帰させる。
+  // アタッチ時（prepareSessionForAttach）やプロンプト送信時（queuePromptForSessionLocked）に呼ばれ、
+  // 「止まったセッションに話しかけると自動で再開する」動作を実現する。再起動したら true。
   async respawnStoppedOrFailedSessionIfNeeded(
     sessionId: string,
   ): Promise<boolean> {
@@ -2989,6 +3291,10 @@ class WorkerRegistry {
     });
   }
 
+  // 【補足】ホストの終了を監視し、自発的に終了したとき状態ファイルに反映する。
+  // host.exited は終了時に解決される Promise。ready 前に終了したら ready 待ちを失敗させる。
+  // 記録はホスト準備ロック内で行い、その時点でも登録中のホストが同じ場合だけ処理する
+  // （計画的な退役や再起動では先に登録が外されるので、ここは自発的な終了の場合だけ動く）。
   private trackHostExit(sessionId: string, host: AgentViewPtyHostHandle): void {
     const generation = this.bootGeneration.get(sessionId);
     void host.exited
@@ -3037,6 +3343,9 @@ class WorkerRegistry {
       .catch(() => {});
   }
 
+  // 【補足】正常停止のフォールバック。stop 制御を送ってから一定時間（DEFAULT_GRACEFUL_STOP_TIMEOUT_MS）経っても
+  // 同じホストが登録されたままなら、強制的に退役させて exited を記録する。
+  // 同じホストに対するタイマーが既にあれば二重に仕掛けない。未配達の入力は引き継ぐ（preserveInput=true）。
   private scheduleStopFallback(
     sessionId: string,
     host: AgentViewPtyHostHandle,
@@ -3066,6 +3375,7 @@ class WorkerRegistry {
     this.stopFallbacks.set(sessionId, { host, timeout });
   }
 
+  // 【補足】停止フォールバックのタイマーを解除する。host が指定されていれば、そのホスト用のタイマーだけを解除する。
   private clearStopFallback(
     sessionId: string,
     host?: AgentViewPtyHostHandle,
@@ -3078,6 +3388,16 @@ class WorkerRegistry {
     this.stopFallbacks.delete(sessionId);
   }
 
+  // 【補足】永続化された状態と、実際のプロセスの生死を突き合わせて状態を修復する（自己修復）。
+  // list / peek / 休止処理 / 再起動など多くの場所から呼ばれる。主なケース:
+  // 1. stopped かつ alive: ホストにつながれば停止を再依頼（フォールバック付き）。プロセスが無ければ exited にする。
+  // 2. adopting のまま長時間経過: ホストにつながれば managed に昇格、無ければ unmanaged + adoption_failed。
+  // 3. hibernating: 休止処理中でなければ、ホストが生きていれば alive に戻し、死んでいれば hibernated にする。
+  // 4. alive/starting/restarting なのにホストが無い: 再接続を試み、だめでプロセスも無ければ
+  //    作業中だったものは failed（stale_worker）、それ以外は exited にする。
+  // reconnect 引数は「呼び出し側がホスト準備ロックを保持している」ことの印でもあり、
+  // 無い場合は自分でロックを取って最新状態を読み直してから再帰呼び出しする。
+  // いずれも PID が生きている限りは「死んだ」と断定しない（誤判定で状態を壊さないため）。
   async refreshMissingWorkerState(
     state: AgentViewSessionStateFile,
     reconnect?: () => Promise<boolean>,
@@ -3351,6 +3671,9 @@ class WorkerRegistry {
   }
 }
 
+// 【補足】セッション一覧（ディスク読み込み結果）の短命キャッシュ。有効期限は 1 秒で、
+// notifyChanged() が markDirty() で即座に無効化する。list 要求が短時間に集中しても
+// 毎回全セッションのファイルを読まずに済むようにするため。
 class SessionSnapshotCache {
   private snapshots: AgentViewSessionSnapshot[] | undefined;
   private expiresAt = 0;
@@ -3372,6 +3695,8 @@ class SessionSnapshotCache {
   }
 }
 
+// 【補足】ホストに正常終了を依頼する。shutdown メソッドがあればそれを使い（ホスト内のワーカーを丁寧に止める）、
+// 無ければ SIGTERM を送る。
 async function shutdownPtyHost(host: AgentViewPtyHostHandle): Promise<void> {
   if (host.shutdown) {
     await host.shutdown();
@@ -3380,6 +3705,10 @@ async function shutdownPtyHost(host: AgentViewPtyHostHandle): Promise<void> {
   host.kill('SIGTERM');
 }
 
+// 【補足】ホストを終了させ、実際に終了するまで待つ。手順:
+// 1. シグナル指定があればそれを送り、無ければ shutdownPtyHost で正常終了を依頼する。
+// 2. 終了をタイムアウト付きで待つ。
+// 3. タイムアウトしたら SIGKILL に格上げしてもう一度待つ（最初から SIGKILL なら諦めて例外）。
 async function terminatePtyHost(
   sessionId: string,
   host: AgentViewPtyHostHandle,
@@ -3399,6 +3728,8 @@ async function terminatePtyHost(
   }
 }
 
+// 【補足】host.exited とタイムアウト用の Promise を Promise.race で競わせ、先に決着した方を採用する。
+// `Promise<never>` は「決して正常に解決しない」Promise の型。finally でタイマーを必ず解除する。
 async function waitForPtyHostExit(
   sessionId: string,
   host: AgentViewPtyHostHandle,
@@ -3425,6 +3756,11 @@ async function waitForPtyHostExit(
   }
 }
 
+// 【補足】ホスト起動の前後で、セッションがまだ起動してよい状態かを確認する。
+// 起動中にユーザーが stop / remove した場合などに、起動したばかりのホストを SIGTERM で止めて
+// AgentViewSessionStoppedError を投げる（呼び出し元はこれを「意図的な停止」として扱う）。
+// allowStopped / stoppedUpdatedAt は respawn 用: 停止済みセッションの再起動は許すが、
+// 起動後に新たな停止が記録された（updatedAt が変わった）場合は中断する。
 async function ensureSessionStillLaunchable(
   sessionId: string,
   store: AgentViewStoreOptions,
@@ -3467,6 +3803,7 @@ async function ensureSessionStillLaunchable(
   }
 }
 
+// 【補足】プロセスが生存中（または生存に向かう途中）とみなす状態か。自動終了判定に使う。
 function isAliveProcessState(
   processState: AgentViewSessionStateFile['processState'],
 ): boolean {
@@ -3478,6 +3815,9 @@ function isAliveProcessState(
   );
 }
 
+// 【補足】休止の候補かどうかを判定する（ロック取得前の一次判定）。
+// 管理下であること、presentation.ts の canAgentViewHibernate()（表示上の状態が休止可能か）、
+// 既に休止・終了していないこと、保留プロンプトが無いこと、最後の活動から idleMs 以上経っていること。
 function canHibernateSession(
   snapshot: AgentViewSessionSnapshot,
   nowMs: number,
@@ -3504,6 +3844,9 @@ function canHibernateSession(
   return nowMs - activityAt >= idleMs;
 }
 
+// 【補足】状態を alive → hibernating に変える。patchAgentViewSessionStateIf は
+// supervisor-store.ts でセッション単位に直列化された「読み取り → 判定 → 書き込み」を行う関数で、
+// 判定関数が undefined を返すと書き込まない（比較してから更新する、CAS に近い使い方）。適用したら true。
 async function markSessionHibernating(
   state: AgentViewSessionStateFile,
   options: { globalDir?: string },
@@ -3541,6 +3884,7 @@ async function markSessionHibernating(
   return applied;
 }
 
+// 【補足】状態を hibernating → hibernated に変える（ホスト停止後）。仕組みは markSessionHibernating と同じ。
 async function markSessionHibernated(
   state: AgentViewSessionStateFile,
   options: { globalDir?: string },
@@ -3581,6 +3925,7 @@ async function markSessionHibernated(
   return applied;
 }
 
+// 【補足】破棄済みのソケットを集合から取り除く。JavaScript の Set/Map は反復中の削除が安全に行える。
 function pruneClosedSockets(sockets: Set<Socket>): void {
   for (const socket of sockets) {
     if (socket.destroyed) {
@@ -3597,6 +3942,7 @@ function pruneClosedSocketMap(sockets: Map<string, Socket>): void {
   }
 }
 
+// 【補足】オプションの休止ポリシーに既定値を埋めて返す。`Required<T>` は T の全プロパティを必須にする型演算。
 function getHibernationPolicy(
   options: AgentViewSupervisorProcessOptions,
 ): Required<AgentViewSupervisorHibernationPolicy> {
@@ -3609,6 +3955,8 @@ function getHibernationPolicy(
   };
 }
 
+// 【補足】購読者全員に {type:'changed'} を 1 行 JSON で送る。中身は「変わった」という合図だけで、
+// クライアントは受け取ったら list を取り直す。書き込みに失敗したソケットは購読者から外して破棄する。
 function notifyAgentViewSubscribers(subscribers: Set<Socket>): void {
   const payload = `${JSON.stringify({
     type: 'changed',
@@ -3628,6 +3976,7 @@ function notifyAgentViewSubscribers(subscribers: Set<Socket>): void {
   }
 }
 
+// 【補足】アタッチ要求へのエラー応答を書き、ソケットを閉じる（end はデータを送ってから閉じる）。
 function writeAttachError(
   socket: Socket,
   requestId: string,
@@ -3643,6 +3992,7 @@ function writeAttachError(
   );
 }
 
+// 【補足】永続化された attachState（detached / attaching / attached）を更新する。
 async function writeAttachState(
   sessionId: string,
   attachState: AgentViewSessionStateFile['attachState'],
@@ -3661,6 +4011,9 @@ async function writeAttachState(
   );
 }
 
+// 【補足】以下はキュー済みプロンプトを activity ファイルに記録・消去するためのヘルパー群。
+// 一覧表示用のプレビューは最大 500 文字に切り詰める（全文は queuedPromptText に保持し、ワーカーへの配達に使う）。
+// 値に undefined を入れたパッチは、そのフィールドを消す意味で使われている。
 const MAX_QUEUED_PROMPT_PREVIEW_CHARS = 500;
 
 function getQueuedPromptActivityPatch(
@@ -3689,6 +4042,7 @@ function getDequeuedPromptActivityPatch(): Partial<AgentViewActivityFile> {
   };
 }
 
+// 【補足】activity の queuedPromptCount を安全に数値化する（壊れた値や負数は 0 扱い）。
 function getQueuedPromptCount(
   activity: AgentViewActivityFile | undefined,
 ): number {
@@ -3704,6 +4058,8 @@ function hasPendingPrompt(
   return getQueuedPromptCount(activity) > 0;
 }
 
+// 【補足】resume 用の起動情報なら、現在の CLI 実行ファイルや引数で更新して保存し直す
+// （CLI のバージョンアップ後に古いパスで起動しないようにするため）。それ以外はそのまま返す。
 async function refreshStoredResumeWorkerLaunchIfNeeded(
   launch: AgentViewLaunchFile,
   store: { globalDir?: string },
@@ -3716,12 +4072,16 @@ async function refreshStoredResumeWorkerLaunchIfNeeded(
   return refreshed;
 }
 
+// 【補足】ready を待つかどうか。明示指定が無ければ、本物の PTY ホストを使うとき（テスト用の差し替えが無いとき）は待つ。
 function shouldWaitForWorkerReady(
   options: AgentViewSupervisorProcessOptions,
 ): boolean {
   return options.waitForWorkerReady ?? !options.launchPtyHost;
 }
 
+// 【補足】再起動してはいけない理由を文字列で返す（再起動してよければ undefined）。
+// アタッチ中、プロセスが生存中、作業中・起動中、ブロッキングな入力待ちの場合は再起動しない。
+// 実行中の作業を中断して会話を壊さないため。
 function getRespawnBlockReason(
   state: AgentViewSessionStateFile,
   activity?: AgentViewActivityFile,
@@ -3758,6 +4118,9 @@ function getRespawnBlockReason(
   return undefined;
 }
 
+// 【補足】PID のプロセスが存在するか調べる。process.kill(pid, 0) はシグナル 0（実際には何も送らない）で
+// 存在確認だけを行う Unix の定番手法。EPERM（権限なし）は「存在するが他ユーザーのもの」なので true とする。
+// 'code' in error は型ガードで、unknown 型の error から code プロパティを安全に読むために使っている。
 function isPidRunning(pid: number | undefined): boolean {
   if (!pid) return false;
   try {
@@ -3773,6 +4136,7 @@ function isPidRunning(pid: number | undefined): boolean {
   }
 }
 
+// 【補足】starting / restarting のまま ready のタイムアウトより長く経過しているか（起動が止まっているか）を判定する。
 function isStaleStartingState(
   state: AgentViewSessionStateFile,
   options: AgentViewSupervisorProcessOptions,
@@ -3792,6 +4156,8 @@ function isStaleStartingState(
   return (options.now?.() ?? new Date()).getTime() - updatedAt > timeoutMs;
 }
 
+// 【補足】起動・ready 待ちの途中でセッションが意図的に停止・削除されたことを表すエラー。
+// 呼び出し元は isStoppedError() でこれを見分け、「起動失敗（failed）」ではなく「停止」として扱う。
 class AgentViewSessionStoppedError extends Error {
   constructor(sessionId: string, kind: 'worker' | 'session') {
     super(`Agent View ${kind} ${sessionId} was stopped.`);
@@ -3803,6 +4169,8 @@ function isStoppedError(error: unknown): boolean {
   return error instanceof AgentViewSessionStoppedError;
 }
 
+// 【補足】管理下のセッションを stopped として記録する。processState は、まだプロセスが終了処理中なら
+// 'alive'、終了済みなら 'exited' を渡す。
 async function markStoppedSession(
   sessionId: string,
   options: { globalDir?: string },
@@ -3830,6 +4198,11 @@ async function markStoppedSession(
   );
 }
 
+// 【補足】ホストが自発的に終了したときの状態更新（trackHostExit から呼ばれる）。
+// 既に終端状態（stopped/failed/completed）ならそれを維持し、そうでなければ終了コード 0 なら completed、
+// それ以外（または起動中の終了）は failed にする。休止済み（hibernated）なら終了は想定どおりなので何もしない。
+// 【注意: 実装との差異】下の英語コメントは「上の読み取り（the read above）」に言及しているが、
+// この関数内には事前の読み取りは無い。判定はすべて patchAgentViewSessionStateIf のキュー内で行われる。
 async function updateExitedSession(
   sessionId: string,
   exit: Extract<AgentViewPtyHostExit, { kind: 'exited' }>,
@@ -3876,6 +4249,10 @@ async function updateExitedSession(
   }
 }
 
+// 【補足】起動失敗などで failed として記録する（code の既定は pty_launch_failed）。
+// 既に stopped/completed なら終端状態を維持し、processState だけ exited に揃える。
+// 【注意: 実装との差異】下の英語コメントの「上の読み取り（the read above）」に当たる処理は、
+// この関数内には無い（updateExitedSession と同様）。
 async function markFailedSession(
   sessionId: string,
   error: unknown,
@@ -3956,6 +4333,10 @@ async function readOrThrowIfAbsent<T>(
   );
 }
 
+// 【補足】生死判定用にワーカー情報（PID など）を読む。ファイルが存在しない（ENOENT）なら undefined を返すが、
+// 存在するのに読めない場合は短い待ち（50, 100, 150 ms）を挟んで再試行し、それでもだめなら例外にする。
+// 「読めない」を「無い」と誤判定すると、生きているプロセスを死んだと扱ってしまうため。
+// `(error as NodeJS.ErrnoException)` は型アサーション（Java のキャストに近いが実行時チェックは無い）。
 async function readAgentViewWorkerForLiveness(
   sessionId: string,
   options: AgentViewStoreOptions,
@@ -3983,6 +4364,15 @@ async function readAgentViewWorkerForLiveness(
   );
 }
 
+// 【補足】ready / state などのワーカーイベントを状態・アクティビティ・ワーカーファイルへ反映する（workerEvent から呼ばれる）。
+// 戻り値: 反映したら true、ガードにより破棄したら false。処理の流れ:
+// 1. 状態を読む（一時的に読めない場合は readOrThrowIfAbsent が再試行）。管理対象外なら例外。
+// 2. 持ち主のいない adopting 記録や、終了・休止・停止済みのセッションへの ready/state は破棄する
+//    （死んだワーカーから遅れて届いたイベントで状態を巻き戻さないため）。
+// 3. 状態を alive + 新しい sessionState に更新する（キュー内で再検証）。
+// 4. activity を更新する: 要約・待ち内容・入力の種類・最終結果・機能一覧、配達済みマークなど。
+// 5. 応答が返った（キュー済みプロンプトが処理された）と判断できれば、プロンプトのマーカーを消す。
+// 6. ワーカーファイルの最終ハートビート時刻を更新する。
 async function applyWorkerEvent(
   event: AgentViewWorkerEvent,
   options: { globalDir?: string },
@@ -4193,6 +4583,7 @@ async function applyWorkerEvent(
   return true;
 }
 
+// 【補足】heartbeat イベントの反映。状態は変えず、ワーカーファイルの lastHeartbeatAt だけを更新する。
 async function applyWorkerHeartbeatEvent(
   event: Extract<AgentViewWorkerEvent, { type: 'heartbeat' }>,
   options: { globalDir?: string },
@@ -4218,6 +4609,9 @@ async function applyWorkerHeartbeatEvent(
   );
 }
 
+// 【補足】キュー済みプロンプトのマーカー（二重送信防止の印）を消してよいかを判定する。
+// 基本方針: ワーカーがそのプロンプトを受け取り、処理を終えた（idle / needs_input / completed などに戻った）と
+// 確実に言えるときだけ消す。promptId による対応付けができればそれを優先する。
 function shouldClearPendingPrompt(
   event: AgentViewWorkerEvent,
   previousState: AgentViewSessionStateFile,
@@ -4265,6 +4659,11 @@ function shouldClearPendingPrompt(
   );
 }
 
+// 【補足】lastActivityAt（最後の活動時刻）を今の時刻に進めるべきかを判定する。
+// この時刻は休止判定（アイドル時間）と古いプロンプトマーカーの掃除の根拠になるため、
+// 意味のある変化（ready、working、状態遷移、要約・待ち内容・結果の変化、プロンプトの完了）があった時だけ進める。
+// 同じ内容の state イベントが繰り返し届いても時刻を進めない。
+// 引数は分割代入（destructuring）付きのオブジェクト 1 つで受け取る形（名前付き引数の代わり）。
 function shouldAdvanceActivityTime({
   event,
   previousState,
@@ -4336,6 +4735,8 @@ function shouldAdvanceActivityTime({
   );
 }
 
+// 【補足】ワーカーが inputKind を明示しなかったときに推定する。入力待ちで waitingFor が 'response'
+// （会話上の応答待ち）なら soft、それ以外（ツール承認待ちなど）は blocking とする。
 function inferInputKind(
   sessionState: AgentViewSessionStateFile['sessionState'],
   waitingFor: string | undefined,
@@ -4350,6 +4751,10 @@ function inferInputKind(
   return waitingFor?.toLowerCase() === 'response' ? 'soft' : 'blocking';
 }
 
+// 【補足】取り残されたキュー済みプロンプトのマーカーを掃除する（list / peek / プロンプト投入時に呼ばれる）。
+// 消さない場合: メモリ上に未配達の入力がある、promptId 付き（ワーカーからの明示的な対応付けを待つ）、
+// shouldClearStalePendingPrompt が偽。消す場合はキュー内で最新値に対して再検証してから消す。
+// 戻り値は（必要なら更新後の）activity。
 async function clearStalePendingPromptIfNeeded(
   state: AgentViewSessionStateFile,
   activity: AgentViewActivityFile | undefined,
@@ -4412,6 +4817,7 @@ async function clearStalePendingPromptIfNeeded(
   return result ?? activity;
 }
 
+// 【補足】永続化されたキュー済みプロンプトのマーカーを消す（kill / remove 時）。消したら true。
 async function clearPersistedPromptQueue(
   sessionId: string,
   store: { globalDir?: string },
@@ -4444,6 +4850,10 @@ async function clearPersistedPromptQueue(
   );
 }
 
+// 【補足】マーカーが「もう処理済み」とみなせるかの判定。入力待ち（応答待ち・soft）で、
+// 最後の活動時刻がプロンプト投入時刻より後なら、ワーカーはそのプロンプトを処理し終えたと判断する。
+// 戻り値の型 `activity is AgentViewActivityFile` はユーザー定義の型ガードで、true の場合に
+// 呼び出し元で activity が undefined でないと型が絞り込まれる。
 function shouldClearStalePendingPrompt(
   state: AgentViewSessionStateFile,
   activity: AgentViewActivityFile | undefined,
@@ -4465,6 +4875,8 @@ function shouldClearStalePendingPrompt(
   );
 }
 
+// 【補足】以下は RPC パラメーターの検証ヘルパー。params は外部から来る未検証の値なので
+// Record<string, unknown> 型で受け取り、typeof などで実行時に型を確認してから使う。
 function requireSessionId(params: Record<string, unknown> | undefined): string {
   const sessionId = params?.['sessionId'];
   if (typeof sessionId !== 'string' || sessionId.length === 0) {
@@ -4492,6 +4904,8 @@ function positiveIntegerParam(
   return Number(value);
 }
 
+// 【補足】adopt 要求のパラメーターを検証・整形する。セッション ID が '-' で始まるのを禁止しているのは、
+// --resume <id> の引数として CLI のオプションと誤認されるのを防ぐため（引数インジェクション対策）。
 function parseAdoptParams(params: Record<string, unknown> | undefined): {
   sessionId: string;
   resumeSessionId: string;
@@ -4546,6 +4960,9 @@ function parseAdoptParams(params: Record<string, unknown> | undefined): {
   };
 }
 
+// 【補足】サイドバンド経由で届いたワーカーイベントのパラメーターを検証し、型付きのイベント（判別可能なユニオン型、
+// discriminated union）に変換する。type フィールドの値（ready / heartbeat / detach / state）で形が決まり、
+// 未知の type は例外にする。`...(x !== undefined ? { x } : {})` は値があるときだけプロパティを含める定番の書き方。
 function parseWorkerEvent(
   params: Record<string, unknown> | undefined,
 ): AgentViewWorkerEvent {
@@ -4639,6 +5056,8 @@ function stringParam(
   return undefined;
 }
 
+// 【補足】配列パラメーターから文字列要素だけを取り出す。filter の `(item): item is string` は型ガードで、
+// 結果の型を string[] に絞り込む。
 function stringArrayParam(
   params: Record<string, unknown>,
   key: string,
@@ -4649,6 +5068,8 @@ function stringArrayParam(
     : [];
 }
 
+// 【補足】既存セッションを再開するためのワーカー起動引数（--resume=<id> と承認モード）を、
+// 現在の qwen CLI の起動コマンド（current-cli-argv.ts）に付けて組み立てる。
 function buildResumeWorkerArgv(
   sessionId: string,
   approvalMode?: string,
@@ -4665,6 +5086,9 @@ function buildResumeWorkerArgv(
   ]);
 }
 
+// 【補足】resume 用の起動情報を現在の環境に合わせて作り直す。実行ファイルのパス、引数、
+// サンドボックス用の環境変数を更新し、token が渡されればサイドバンド認証トークンの環境変数（QWEN_AGENT_VIEW_TOKEN）も差し替える。
+// `{ [QWEN_AGENT_VIEW_TOKEN]: token }` は計算されたプロパティ名（定数の値をキーにする書き方）。
 function refreshResumeWorkerLaunch(
   launch: AgentViewLaunchFile,
   token?: string,
@@ -4690,6 +5114,8 @@ function refreshResumeWorkerLaunch(
   };
 }
 
+// 【補足】保存されたサンドボックス設定を環境変数（QWEN_SANDBOX / QWEN_SANDBOX_IMAGE）に変換する。
+// 設定は JSON（{command, image}）の場合と、単なるコマンド名の場合があるので両方に対応する。
 function getResumeWorkerSandboxEnv(
   sandbox: string | undefined,
 ): Record<string, string> {
@@ -4718,6 +5144,7 @@ function getResumeWorkerSandboxEnv(
   return { QWEN_SANDBOX: sandbox };
 }
 
+// 【補足】新しいトークン入りの resume 用起動情報を作って保存し、それを返す（respawn から呼ばれる）。
 async function writeResumeWorkerLaunch(
   launch: AgentViewLaunchFile,
   token: string,
@@ -4728,6 +5155,7 @@ async function writeResumeWorkerLaunch(
   return resumeLaunch;
 }
 
+// 【補足】起動情報が「既存セッションの再開（--resume）」用かどうかを判定する。新形式（--resume=<id>）と旧形式の両方を認識する。
 function isResumeWorkerLaunch(launch: AgentViewLaunchFile): boolean {
   const expected = launch.resumeSessionId ?? launch.sessionId;
   if (launch.argv.includes(`--resume=${expected}`)) {
@@ -4743,6 +5171,10 @@ function isResumeWorkerLaunch(launch: AgentViewLaunchFile): boolean {
   return resumeIndex >= 0 && launch.argv[resumeIndex + 1] === expected;
 }
 
+// 【補足】ワーカーからの要求に含まれるトークンを検証する（認証）。ディスクにはトークンそのものではなく
+// ダイジェスト（ハッシュ値）だけが保存されているので、受け取ったトークンをハッシュ化して比較する。
+// 検証に失敗したら例外。呼び出し元: このファイルの workerEvent / workerControl と、
+// supervisor-runner.ts の authorizeSideband（サイドバンド要求の認可）。
 export async function requireValidWorkerToken(
   sessionId: string,
   params: Record<string, unknown> | undefined,
@@ -4765,16 +5197,20 @@ export async function requireValidWorkerToken(
   }
 }
 
+// 【補足】timingSafeEqual は比較にかかる時間が内容によらず一定になる比較関数で、
+// 処理時間の差から正解を推測するタイミング攻撃（timing attack）を防ぐ。長さが違うと例外になるため先に長さを比べている。
 function tokenDigestMatches(token: string, expectedDigest: string): boolean {
   const actual = Buffer.from(digestAgentViewWorkerToken(token), 'hex');
   const expected = Buffer.from(expectedDigest, 'hex');
   return actual.length === expected.length && timingSafeEqual(actual, expected);
 }
 
+// 【補足】値が（配列でない）プレーンなオブジェクトかを調べる型ガード。
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+// 【補足】セッションが存在し、管理下（managed）であることを確認する。そうでなければ例外。
 async function requireKnownSession(
   sessionId: string,
   options: { globalDir?: string },
@@ -4788,6 +5224,12 @@ async function requireKnownSession(
   }
 }
 
+// 【補足】ユーザーが指定したセッション ID（先頭の一部だけでもよい、git の短縮ハッシュのような使い方）を
+// 正式なセッション ID に解決する。手順:
+// 1. 完全一致するセッションがあればそれを使う（管理下でなければ例外。allowRemoving なら removing も許可）。
+// 2. 完全一致のディレクトリはあるが読めない場合は、前方一致に進まず例外（誤ったセッションを操作しないため）。
+// 3. セッションディレクトリを列挙し、大文字小文字を無視した前方一致で候補を集める。
+// 4. 候補が 1 件ならそれ、複数なら「曖昧」エラー、0 件なら「見つからない」エラー。
 async function resolveManagedSessionId(
   requestedSessionId: string,
   options: { globalDir?: string },
@@ -4876,6 +5318,7 @@ async function resolveManagedSessionId(
   throw new Error(`No Agent View session found for ${requestedSessionId}.`);
 }
 
+// 【補足】オプションからストア（supervisor-store.ts）用の設定（globalDir）だけを取り出す。
 function storeOptions(options: AgentViewSupervisorProcessOptions): {
   globalDir?: string;
 } {
@@ -4884,6 +5327,7 @@ function storeOptions(options: AgentViewSupervisorProcessOptions): {
   };
 }
 
+// 【補足】SHA-256 の先頭 12 桁（16 進）を返す。ソケットのパスやパイプ名を短く決定的に作るために使う。
 function shortHash(value: string): string {
   return createHash('sha256').update(value).digest('hex').slice(0, 12);
 }

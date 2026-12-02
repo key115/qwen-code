@@ -4,6 +4,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: SSH ランタイムのワークスペースへのファイルアップロードを、
+// 検証付き・原子的（アトミック）・冪等に行う。
+// - workspaceUploadRequest(): 要求（upload / upload-status）の検証と base64 データの復号・ハッシュ照合
+// - writeWorkspaceUpload(): 一時ファイルへ書いて fsync → ハードリンクで宛先に確定（既存ファイルは上書きしない）
+// - inspectWorkspaceUpload(): 再試行時などに、宛先が期待どおり書き込み済みかを確認する
+// 主な利用元: packages/cli/src/serve/managed-runtime-bootstrap.ts。パス検査は managed-workspace-files.ts を共用。
 import { createHash } from 'node:crypto';
 import { constants, promises as fs } from 'node:fs';
 import path from 'node:path';
@@ -15,6 +21,7 @@ import {
   type SessionWorkspaceFileScope,
 } from './managed-workspace-files.js';
 
+// 【補足】アップロードの識別情報。uploadId は UUID、sha256 は内容の 16 進ハッシュ（小文字 64 桁）。
 export interface WorkspaceUploadMetadata {
   uploadId: string;
   path: string;
@@ -22,6 +29,7 @@ export interface WorkspaceUploadMetadata {
   sha256: string;
 }
 
+// 【補足】処理結果。state は completed/failed/pending、失敗時は code に理由を入れる。
 export interface WorkspaceUploadResult extends WorkspaceUploadMetadata {
   protocolVersion: 1;
   state: 'completed' | 'failed' | 'pending';
@@ -32,6 +40,8 @@ function refuse(code: string): never {
   throw new WorkspaceFileError(`ssh_runtime_file_${code}`);
 }
 
+// 【補足】例外を failed 結果に変換する。WorkspaceFileError ならその code、EEXIST（宛先が既に存在）なら
+// ssh_runtime_file_exists、それ以外は汎用の unavailable にまとめる（内部エラー詳細は返さない）。
 function failed(metadata: WorkspaceUploadMetadata, error: unknown) {
   return workspaceUploadResult(
     metadata,
@@ -44,6 +54,9 @@ function failed(metadata: WorkspaceUploadMetadata, error: unknown) {
   );
 }
 
+// 【補足】要求を検証する。upload-status は data を持ってはならず metadata のみ返す。
+// upload は data（base64）の長さが sizeBytes から計算される長さと一致し、復号結果を再エンコードすると
+// 元の文字列に戻る（正規の base64 である）こと、sha256 が一致することを確認して bytes も返す。
 export function workspaceUploadRequest(value: unknown): {
   metadata: WorkspaceUploadMetadata;
   bytes?: Buffer;
@@ -106,6 +119,7 @@ export function workspaceUploadResult(
   };
 }
 
+// 【補足】一時ファイル名。`.qwen-managed-` 接頭辞なので workspaceFilePath() により外部からは操作・列挙できない。
 function temporaryPath(directory: string, metadata: WorkspaceUploadMetadata) {
   return path.join(directory, `.qwen-managed-upload-${metadata.uploadId}.tmp`);
 }
@@ -118,6 +132,8 @@ async function removeTemporary(temporary: string): Promise<void> {
   }
 }
 
+// 【補足】ディレクトリ自体を fsync し、リンク作成・削除などのエントリ変更をディスクに確実に反映させる
+// （クラッシュ後にファイルが消える／残る事故を防ぐ）。
 async function syncDirectory(directory: string): Promise<void> {
   const handle = await fs.open(directory, 'r');
   try {
@@ -127,6 +143,13 @@ async function syncDirectory(directory: string): Promise<void> {
   }
 }
 
+// 【補足】アップロードを書き込む手順:
+// 1. ストレージ検証（verifyStorage）と親ディレクトリの安全な解決。失敗は failed 結果で返す。
+// 2. 一時ファイルを 'wx'（排他作成。既存なら失敗）・権限 0600 で作り、書き込んで fsync。
+// 3. ディレクトリとストレージを再検証してから fs.link() で宛先にハードリンクを張る。
+//    link は宛先が既に存在すると EEXIST で失敗するため、既存ファイルを上書きせず原子的に確定できる。
+// 4. finally で一時ファイルを削除し、親ディレクトリを fsync する。
+// `Awaited<ReturnType<typeof f>>` は「関数 f の戻り値の Promise を解いた型」を得る型演算。
 export async function writeWorkspaceUpload(
   root: string,
   cwd: string,
@@ -181,6 +204,9 @@ export async function writeWorkspaceUpload(
   return result;
 }
 
+// 【補足】宛先ファイルが期待どおり完成しているかを確認する（upload-status 用）。
+// O_NOFOLLOW で開き、サイズ一致・読み取り中に変更なし（dev/ino/mtime/ctime/size）・sha256 一致なら completed。
+// ファイルが無い（ENOENT）かシンボリックリンク（ELOOP）なら未完了扱い。最後に残った一時ファイルを片付ける。
 export async function inspectWorkspaceUpload(
   root: string,
   cwd: string,

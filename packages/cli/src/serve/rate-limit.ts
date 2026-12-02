@@ -4,6 +4,14 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: `qwen serve` の HTTP デーモン用レート制限（rate limiting）を実装する。
+// - トークンバケット（token bucket）方式で、クライアントキー × ティア（prompt / mutation / read）ごとに
+//   リクエスト数を制限し、超過時は 429 と Retry-After ヘッダーを返す Express ミドルウェアを生成する。
+// - 主な呼び出し元: packages/cli/src/serve/server.ts の createServeApp 相当処理（createRateLimiter /
+//   setRateLimiter）、packages/cli/src/serve/server/rate-limiter-setup.ts。
+// - checkRate() は Express を経由しない ACP-over-HTTP / WebSocket 経路
+//   （packages/cli/src/serve/acp-http/index.ts）からも呼ばれ、同じバケットを共有する。
+// - getRateLimiter() は health ルート（routes/health.ts）や run-qwen-serve.ts でヒット数の取得に使われる。
 import type { Request, Response, NextFunction, RequestHandler } from 'express';
 import { isLoopbackBind } from './loopback-binds.js';
 import {
@@ -13,15 +21,25 @@ import {
 
 // ---------------------------------------------------------------------------
 // Types
+// 型定義
 // ---------------------------------------------------------------------------
 
+// 【補足】ティア（tier）= レート制限の区分。プロンプト送信（高コストな LLM 呼び出し）、状態変更系（mutation）、
+// 読み取り系（read）で上限を分ける。TypeScript の文字列リテラルのユニオン型で、Java の enum に近い役割。
 export type RateLimitTier = 'prompt' | 'mutation' | 'read';
 
+// 【補足】ティアごとの設定: windowMs（ミリ秒）の間に max 回まで許可する、という意味。
+// 内部ではこれを「1 ミリ秒あたり max/windowMs トークン補充」というレートに変換して使う。
 export interface RateLimitTierConfig {
   windowMs: number;
   max: number;
 }
 
+// 【補足】createRateLimiter() に渡す設定。
+// - hostname: バインド先ホスト名。ループバック（127.0.0.1 等）かどうかでクライアントキーの作り方が変わる。
+// - workspaceQualifiedAcpEnabled: /workspaces/<id>/acp パスをレート制限の対象外にするかどうか。
+// - onLimitReached: 上限到達時のログ用コールバック（サンプリングされ、suppressed は抑制された件数）。
+// - onError: ミドルウェア内部で例外が起きたときの通知先（例外時はリクエストを通す fail-open 設計）。
 export interface RateLimitConfig {
   tiers: Record<RateLimitTier, RateLimitTierConfig>;
   hostname: string;
@@ -34,9 +52,15 @@ export interface RateLimitConfig {
   onError?: (err: unknown, path: string) => void;
 }
 
+// 【補足】createRateLimiter() が返すインスタンスの公開 API。
+// - middleware: Express に app.use() で登録するミドルウェア。
+// - reset(): 全バケットと統計を消去（主にテスト用）。
+// - setDraining(true): シャットダウン中（draining）は制限をすべて無効化してリクエストを素通しする。
+// - dispose(): GC タイマーを止めてリソースを解放する。
+// - getHitCounts(): ティアごとの 429 発生回数のスナップショット。
 export interface RateLimiterInstance {
   middleware: RequestHandler;
-  /** Check rate limit without Express req/res. Returns true if allowed. */
+  /** Check rate limit without Express req/res. Returns true if allowed. （Express の req/res を使わずにレート制限を判定する。許可なら true を返す） */
   checkRate(key: string, tier: RateLimitTier): boolean;
   reset(): void;
   setDraining(v: boolean): void;
@@ -46,13 +70,20 @@ export interface RateLimiterInstance {
 
 // ---------------------------------------------------------------------------
 // Token Bucket
+// トークンバケット
 // ---------------------------------------------------------------------------
 
+// 【補足】1 つのバケットの状態。tokens は残りトークン数（小数あり）、lastRefill は最後に補充計算した時刻（ms）。
 interface TokenBucket {
   tokens: number;
   lastRefill: number;
 }
 
+// 【補足】定数の意味:
+// - MAX_BUCKETS: 保持するクライアントキー数の上限。超えた新規キーは制限せず通す（メモリ枯渇防止を優先）。
+// - GC_REQUEST_INTERVAL: 1000 リクエストごとに古いバケットを掃除する。
+// - GC_TIMER_INTERVAL_MS: リクエストが無くても 5 分ごとにタイマーで掃除する。
+// - WORKSPACE_QUALIFIED_ACP_PATH: /workspaces/<id>/acp 形式のパス（大文字小文字無視）。
 const MAX_BUCKETS = 10_000;
 const GC_REQUEST_INTERVAL = 1000;
 const GC_TIMER_INTERVAL_MS = 5 * 60 * 1000;
@@ -60,17 +91,24 @@ const WORKSPACE_QUALIFIED_ACP_PATH = /^\/workspaces\/[^/]+\/acp$/i;
 
 // ---------------------------------------------------------------------------
 // Tier Resolution
+// ティア判定
 // ---------------------------------------------------------------------------
 
+// 【補足】HTTP メソッドとパスから適用するティアを決める。null を返したリクエストはレート制限の対象外。
+// 判定順序が重要で、上から順に「除外 → prompt → 特定 POST を read 扱い → その他の非 GET は mutation → 残りは read」。
 function resolveTier(
   method: string,
   path: string,
   workspaceQualifiedAcpEnabled: boolean,
 ): RateLimitTier | null {
   // Strip trailing slash for consistent matching
+  // 末尾スラッシュを取り除き、一貫したマッチングにする
   const p = path.endsWith('/') && path.length > 1 ? path.slice(0, -1) : path;
 
   // Exempt: OPTIONS, health, heartbeat, SSE events, ACP transport
+  // 除外対象: OPTIONS（CORS プリフライト）、ヘルスチェック、ハートビート、SSE イベント購読、ACP トランスポート
+  // 【補足】これらは長時間接続や定期ポーリングで頻繁に呼ばれるため、制限するとセッション維持が壊れる。
+  // ACP トランスポートは acp-http 側で checkRate() により個別に制限される。
   if (method === 'OPTIONS') return null;
   if ((method === 'GET' || method === 'HEAD') && p === '/health') return null;
   if (
@@ -86,31 +124,41 @@ function resolveTier(
     return null;
 
   // Prompt tier
+  // プロンプトティア
   if (method === 'POST' && p.startsWith('/session/') && p.endsWith('/prompt'))
     return 'prompt';
 
+  // 【補足】catalog / live-state は POST だが副作用のない問い合わせなので read ティアとして扱う。
   if (method === 'POST' && /^\/sessions\/catalog$/i.test(p)) return 'read';
   if (method === 'POST' && /^\/sessions\/live-state$/i.test(p)) return 'read';
 
   // Mutation tier: all remaining non-GET/HEAD
+  // 変更系（mutation）ティア: 残りのすべての非 GET/HEAD リクエスト
   if (method !== 'GET' && method !== 'HEAD') return 'mutation';
 
   // Read tier: all remaining GET/HEAD
+  // 読み取り（read）ティア: 残りのすべての GET/HEAD リクエスト
   return 'read';
 }
 
 // ---------------------------------------------------------------------------
 // Key Extraction
+// キー抽出
 // ---------------------------------------------------------------------------
 
 function normalizeIp(raw: string): string {
   // Normalize IPv6-mapped IPv4 (::ffff:127.0.0.1 -> 127.0.0.1)
+  // IPv6 にマップされた IPv4 アドレスを正規化する（::ffff:127.0.0.1 -> 127.0.0.1）
   if (raw.startsWith('::ffff:')) {
     return raw.slice(7);
   }
   return raw;
 }
 
+// 【補足】リクエストからレート制限用のクライアントキーを作る関数を返す（高階関数）。
+// - X-Qwen-Client-Id ヘッダーが形式・長さ検証を通れば clientId として使う。
+// - ループバックバインド時は全員が同じ IP になるため、IP は使わず "cid:<clientId>" か "anonymous" をキーにする。
+// - それ以外は接続元 IP（+ clientId）をキーにする。X-Forwarded-For は信用しない（偽装対策）。
 export function createKeyExtractor(hostname: string): (req: Request) => string {
   const loopback = isLoopbackBind(hostname);
   return (req: Request): string => {
@@ -131,8 +179,11 @@ export function createKeyExtractor(hostname: string): (req: Request) => string {
 
 // ---------------------------------------------------------------------------
 // Sampled Logger
+// サンプリング付きロガー
 // ---------------------------------------------------------------------------
 
+// 【補足】上限到達ログが大量に出ないよう、同一（ティア, キー）について 1 回目と 100 回ごとにだけ出力し、
+// 間の件数は suppressed として次回の出力に含める。
 interface SampledLogState {
   count: number;
   suppressed: number;
@@ -175,12 +226,16 @@ function createSampledLogger(
 
 // ---------------------------------------------------------------------------
 // Factory
+// ファクトリー
 // ---------------------------------------------------------------------------
 
+// 【補足】レート制限器を生成する本体。状態（buckets, hitCounts など）はクロージャ内に閉じ込められ、
+// 返されたオブジェクトのメソッドだけから操作できる（Java の private フィールドを持つクラスに相当）。
 export function createRateLimiter(
   config: RateLimitConfig,
 ): RateLimiterInstance {
   // Defense-in-depth: reject invalid config even if CLI validation ran first.
+  // 多層防御: CLI 側の検証が先に実行済みでも、不正な設定はここでも拒否する。
   for (const [tier, cfg] of Object.entries(config.tiers) as Array<
     [RateLimitTier, RateLimitTierConfig]
   >) {
@@ -196,6 +251,8 @@ export function createRateLimiter(
     }
   }
 
+  // 【補足】buckets: クライアントキー → (ティア → バケット) の二段 Map。
+  // rates: ティアごとの補充速度（トークン/ミリ秒）。
   const buckets = new Map<string, Map<RateLimitTier, TokenBucket>>();
   const keyExtractor = createKeyExtractor(config.hostname);
   const hitCounts: Record<RateLimitTier, number> = {
@@ -217,6 +274,8 @@ export function createRateLimiter(
     : undefined;
 
   // GC: sweep stale buckets
+  // GC: 古くなったバケットを掃除する
+  // 【補足】あるキーの全ティアが windowMs の 2 倍以上補充されていなければ（＝満タンに戻っているはず）削除する。
   function sweep(): void {
     const now = Date.now();
     for (const [key, tierMap] of buckets) {
@@ -235,8 +294,10 @@ export function createRateLimiter(
 
   const gcTimer = setInterval(sweep, GC_TIMER_INTERVAL_MS);
   gcTimer.unref();
+  // 【補足】unref() により、このタイマーだけが残っていても Node.js プロセスの終了を妨げない。
 
   // Middleware — delegates to tryConsume for the shared bucket logic.
+  // ミドルウェア — バケットの共通ロジックは tryConsume に委譲する。
   const middleware: RequestHandler = (
     req: Request,
     res: Response,
@@ -259,6 +320,7 @@ export function createRateLimiter(
       }
 
       // GC sweep on request count
+      // リクエスト数に応じた GC 掃除（1000 リクエストごと）
       requestCount++;
       if (requestCount % GC_REQUEST_INTERVAL === 0) {
         sweep();
@@ -271,6 +333,7 @@ export function createRateLimiter(
         const tierConfig = config.tiers[tier];
         const rate = rates[tier];
         const bucket = buckets.get(key)?.get(tier);
+        // 【補足】トークンが 1 に回復するまでの時間を計算し、Retry-After（秒）と X-RateLimit-* ヘッダーで返す。
         const retryAfterMs = Math.ceil((1 - (bucket?.tokens ?? 0)) / rate);
         const retryAfterSec = Math.ceil(retryAfterMs / 1000);
 
@@ -289,11 +352,17 @@ export function createRateLimiter(
         });
       }
     } catch (err) {
+      // 【補足】レート制限の内部エラーでサービス自体を止めないよう、例外時は通知だけしてリクエストを通す（fail-open）。
       config.onError?.(err, req.path);
       next();
     }
   };
 
+  // 【補足】トークンを 1 つ消費できれば true（許可）。手順:
+  // 1. draining 中なら常に許可。
+  // 2. キーのバケット群が無ければ作る。ただし MAX_BUCKETS 到達時は onError で通知して許可（fail-open）。
+  // 3. 前回からの経過時間 × レートでトークンを補充（上限 max）。
+  // 4. 1 以上あれば 1 消費して許可、無ければ hitCounts を増やしログを出して拒否。
   function tryConsume(key: string, tier: RateLimitTier): boolean {
     if (draining) return true;
     const tierConfig = config.tiers[tier];
@@ -353,6 +422,8 @@ export function createRateLimiter(
   };
 }
 
+// 【補足】Express の app.locals に limiter を保存・取得するためのヘルパー。
+// server.ts で setRateLimiter() し、run-qwen-serve.ts などで getRateLimiter() して統計を参照する。
 const RATE_LIMITER_KEY = '_rateLimiter';
 
 export function setRateLimiter(

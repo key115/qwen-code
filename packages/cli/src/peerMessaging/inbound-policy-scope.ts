@@ -18,6 +18,19 @@ import { SettingScope, type LoadedSettings } from '../config/settings.js';
  * values, and the user value stands otherwise — so the answer is the scope
  * whose value is the one in force, not merely a scope that mentions the key.
  * SystemDefaults is reported as `system`: it is operator-provided too.
+ *
+ * 日本語
+ * マージ後の `agents.crossSessionInbound` 値を生み出した設定スコープはどれか。
+ *
+ * これに依存するのは「保留（hold）理由」の文言だけで、ゲート自体はマージ後の値だけを見て
+ * 判断する。スコープはマージで勝つ順に調べる — System はすべてを上書きし、workspace の値は
+ * 運用者（operator）側の値より厳しい場合にのみ生き残り、それ以外は user の値が有効 —
+ * したがって答えは「単にキーを書いているスコープ」ではなく「実際に効いている値を持つスコープ」。
+ * SystemDefaults も運用者が用意するものなので `system` として報告する。
+ *
+ * 【補足】このファイルの役割: 他セッションからの受信ポリシーの出所スコープを判定する。
+ * 呼び出し元: packages/cli/src/ui/startInteractiveUI.tsx（getPolicyScope）と
+ * packages/cli/src/ui/AppContainer.tsx。戻り値 undefined は「どのスコープにも設定が無い」。
  */
 export function inboundPolicyScope(
   settings: LoadedSettings,
@@ -27,6 +40,12 @@ export function inboundPolicyScope(
   const valueIn = (scope: SettingScope): unknown =>
     settings.forScope(scope).settings.agents?.crossSessionInbound;
 
+  // 【補足】判定手順:
+  // 1. System に値があれば常に勝つので 'system'。
+  // 2. マージ値と完全一致（isDeepStrictEqual = オブジェクトの深い比較、Java の equals 的）
+  //    するスコープを user → systemDefaults → workspace の順に探す。
+  //    workspace は信頼済み（isTrusted）かつ workspace 設定が有効な場合のみ候補になる。
+  // 3. 一致しなければ、値を持つスコープへフォールバックする。
   if (valueIn(SettingScope.System) !== undefined) return 'system';
   const user = valueIn(SettingScope.User);
   const systemDefaults = valueIn(SettingScope.SystemDefaults);

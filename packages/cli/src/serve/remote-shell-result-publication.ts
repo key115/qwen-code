@@ -4,6 +4,16 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: マネージドランタイム（managed runtime）のワーカー側で、フォアグラウンドの
+// シェルツール実行結果（stdout/stderr）を外部の「ツール結果公開サービス（managed-tool-publication）」へ
+// HTTP で送信（公開）する仕組みを提供する。
+// - コントロールプレーンが POST /internal/managed-runtime/v3/publications:install で「公開許可（grant）」
+//   を実行呼び出し（executionCallId）単位にインストールし、ワーカーはその専用トークンでのみ結果を送る。
+// - prepare() はコアの LocalShellResultCapture に渡すセグメントストア/リソースストアを組み立て、
+//   シェル出力をセグメント単位で publish → seal → finish の順に送る。
+// - 主な利用元: packages/cli/src/serve/managed-context-worker.ts（new RemoteShellResultPublisher、
+//   registerInstallRoute、selectShellCapturePublisher 経由の prepare）、
+//   managed-runtime-worker-routes.ts（PUBLICATION_INSTALL_ROUTE のルート一覧登録）。
 import { createHash, randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import type { Application, Request, Response } from 'express';
@@ -36,6 +46,8 @@ import {
 } from './managed-runtime-attestation-contract.js';
 import type { ManagedContextBoot } from './managed-context-envelope.js';
 
+// 【補足】公開許可インストール用ルートの定義（パス、プロトコル版、リクエスト/レスポンスのサイズ上限、
+// キャッシュ禁止）。Object.freeze で実行時にも変更不可にしている（Java の不変定数オブジェクトに近い）。
 export const PUBLICATION_INSTALL_ROUTE = Object.freeze({
   key: 'publication-install',
   method: 'POST',
@@ -46,6 +58,8 @@ export const PUBLICATION_INSTALL_ROUTE = Object.freeze({
   cacheControl: 'no-store',
 });
 
+// 【補足】インストール済みの公開許可。publicationToken はこの公開専用のトークンで、
+// binding にはテナント/ワークスペース/セッション/実行呼び出しなどの紐付け情報が入る。
 interface InstalledPublication {
   readonly publicationId: string;
   readonly publicationToken: string;
@@ -53,6 +67,8 @@ interface InstalledPublication {
   readonly binding: Record<string, unknown>;
 }
 
+// 【補足】公開サービスが HTTP エラーで拒否したことを表す例外。status は HTTP ステータス、code はサービスの
+// エラーコード。リトライ可否や拒否理由の変換（refusal）に使う。
 class PublicationRejection extends Error {
   constructor(
     readonly status: number,
@@ -62,6 +78,8 @@ class PublicationRejection extends Error {
   }
 }
 
+// 【補足】公開サービスの拒否のうち、ツール結果ストアの「拒否（refused）」として呼び出し元に返すべき
+// 3 種類のコードだけを抽出する。それ以外は null（＝例外として扱う）。
 function refusal(error: unknown): ToolResultStoreCode | null {
   if (!(error instanceof PublicationRejection)) return null;
   return error.code === 'managed_tool_result_invalid' ||
@@ -71,6 +89,7 @@ function refusal(error: unknown): ToolResultStoreCode | null {
     : null;
 }
 
+// 【補足】値がプレーンなオブジェクト（配列でも null でもない）であることを確認して返すヘルパー。
 function record(value: unknown): Record<string, unknown> {
   if (!value || typeof value !== 'object' || Array.isArray(value))
     throw new Error('Publication record is invalid.');
@@ -81,6 +100,8 @@ function same(left: unknown, right: unknown): boolean {
   return isDeepStrictEqual(left, right);
 }
 
+// 【補足】公開サービスのベース URL を検証する。認証情報・クエリ・ハッシュ・パスを含まないこと、
+// かつ HTTPS（ローカルホストのみ HTTP 可）であることを要求し、トークン漏洩を防ぐ。
 function endpoint(value: string): URL {
   const url = new URL(value);
   if (
@@ -99,6 +120,9 @@ function endpoint(value: string): URL {
   return url;
 }
 
+// 【補足】レスポンスボディをストリームで読み、1 MiB を超えたら中断する（巨大レスポンスによるメモリ枯渇対策）。
+// 非 2xx の場合はエラー本文の code を取り出し、quota 枯渇は特別な Error('quota_exhausted')、
+// それ以外は PublicationRejection として投げる。
 async function boundedJson(
   response: globalThis.Response,
 ): Promise<Record<string, unknown>> {
@@ -139,6 +163,8 @@ async function boundedJson(
   return body;
 }
 
+// 【補足】1 つの公開許可（grant）に対応する HTTP クライアント。
+// tail は操作を 1 つずつ順番に実行するための Promise チェーン（同一公開への操作を直列化する）。
 class PublicationClient {
   private readonly base: URL;
   private readonly key: Record<string, unknown>;
@@ -160,6 +186,8 @@ class PublicationClient {
     return url;
   }
 
+  // 【補足】公開サービスへの実 HTTP 呼び出し。body があれば POST、無ければ GET（状態問い合わせ）。
+  // リダイレクトはエラー扱い（トークンが別ホストに送られるのを防ぐ）、30 秒でタイムアウト。
   private async request(
     suffix: string,
     operationId: string,
@@ -182,6 +210,8 @@ class PublicationClient {
     return boundedJson(response);
   }
 
+  // 【補足】操作を直列化して実行する公開メソッド。前の操作（previous）の完了を待ってから実行し、
+  // 終了時に release() で次の操作を解放する（簡易な非同期ミューテックス）。
   async operation(
     suffix: string,
     operationId: string,
@@ -201,6 +231,13 @@ class PublicationClient {
     }
   }
 
+  // 【補足】1 つの操作を「冪等な操作 ID」付きで送り、完了まで追跡する。全体の期限は 30 分。手順:
+  // 1. 操作を送信する。通信失敗時は observe() で操作状態を問い合わせ、サーバー側に存在すればその状態を採用、
+  //    存在しなければリトライ可能な失敗のみ 250ms 待って再送する。
+  // 2. 状態に応じて分岐: SUCCEEDED → receipt を返す / FAILED → エラーに変換して投げる /
+  //    RETRYABLE → 送信からやり直す / EXPIRED → /recover で最大 3 回回復を試みる /
+  //    PENDING → 指数的に間隔を伸ばしながら（25ms〜250ms）ポーリングする。
+  // 操作 ID を固定して送るため、再送してもサーバー側で二重実行されない設計【推測】。
   private async performOperation(
     suffix: string,
     operationId: string,
@@ -210,6 +247,8 @@ class PublicationClient {
     const deadline = Date.now() + 30 * 60_000;
     let recoveries = 0;
     const statusPath = `/operations/${encodeURIComponent(operationId)}`;
+    // 【補足】resumableRefusal: 409 のうち、操作の期限切れ・クレーム喪失・ビジーなど「再開可能」な拒否。
+    // retryable: 429・5xx・ビジー、またはネットワークエラー（TypeError）やタイムアウト/中断。
     const resumableRefusal = (failure: PublicationRejection): boolean =>
       failure.status === 409 &&
       [
@@ -227,6 +266,7 @@ class PublicationClient {
         : failure instanceof TypeError ||
           (failure instanceof DOMException &&
             ['AbortError', 'TimeoutError'].includes(failure.name));
+    // 【補足】observe: 操作状態を GET で問い合わせる。サーバーが操作を知らなければ null を返す。
     const observe = async (): Promise<Record<string, unknown> | null> => {
       while (Date.now() < deadline) {
         try {
@@ -337,7 +377,9 @@ class PublicationClient {
   }
 }
 
-/** The selected worker receives one token, never the Session writer token. */
+/** The selected worker receives one token, never the Session writer token. （選ばれたワーカーが受け取るのは公開用トークン 1 つだけで、Session の書き込みトークン（writer token）は決して受け取らない。） */
+// 【補足】フォアグラウンドのシェル結果を公開するためのクラス。grants / clients は executionCallId をキーに
+// 公開許可と HTTP クライアントを保持する。セッション単位の書き込み権限を持たせない（最小権限）設計。
 export class RemoteShellResultPublisher {
   private readonly grants = new Map<string, InstalledPublication>();
   private readonly clients = new Map<string, PublicationClient>();
@@ -350,6 +392,10 @@ export class RemoteShellResultPublisher {
     return this.grants.has(executionCallId);
   }
 
+  // 【補足】install ルートから受け取った公開許可を厳密に検証して登録する。
+  // - ボディのキー集合・プロトコル版・ID/トークン形式・URL を検証する。
+  // - binding がこのワーカーのテナント/ワークスペースに一致し、キャプチャ方針が想定どおりか確認する。
+  // - 同じ executionCallId への再インストールは内容が完全一致する場合のみ許可（冪等）、異なれば衝突エラー。
   install(value: unknown, boot: ManagedContextBoot): void {
     const body = record(value);
     if (
@@ -400,6 +446,9 @@ export class RemoteShellResultPublisher {
       );
   }
 
+  // 【補足】シェル実行 1 回分のキャプチャを準備する。リクエストの参照情報（セッション/プロンプト/
+  // 呼び出し ID/引数ダイジェスト）が公開許可と一致することを確認し、期待される識別情報（identity）と、
+  // 公開サービスへ書き込む ToolResultSegmentStore / ManagedSessionResourceStore を組み立てて返す。
   prepare(request: LocalShellCaptureRequest): Promise<{
     identity: ToolResultExpectedIdentity;
     sink: LocalShellResultCapture;
@@ -435,6 +484,8 @@ export class RemoteShellResultPublisher {
     const client = this.clients.get(request.capture.executionCallId);
     if (!client) throw new Error('Original publication client is missing.');
     const store: ToolResultSegmentStore = {
+      // 【補足】publish: stdout/stderr の 1 セグメントを SHA-256 ダイジェスト付きで送る。
+      // 操作 ID は "seg-<stream>-<ordinal>" で決定的なので、再送しても同じセグメントとして扱われる。
       publish: async (raw) => {
         let item;
         try {
@@ -483,6 +534,7 @@ export class RemoteShellResultPublisher {
           result: { ordinal, byteLength: bytes.length, digest },
         } as const;
       },
+      // 【補足】seal: ストリームの終端（セグメント数・総バイト数・ダイジェスト）を確定させる。
       seal: async (raw) => {
         let item;
         try {
@@ -535,6 +587,8 @@ export class RemoteShellResultPublisher {
           },
         } as const;
       },
+      // 【補足】prefix: サーバー側に既に保存済みのストリーム先頭部分の状態を問い合わせる（再開用）。
+      // stdout/stderr 以外のストリームは空の未確定状態を返す。
       prefix: async (raw) => {
         let item;
         try {
@@ -585,11 +639,14 @@ export class RemoteShellResultPublisher {
           },
         };
       },
+      // 【補足】ワーカー側では範囲読み出しや close は不要/非対応。
       readRange: async () => {
         throw new Error('Worker range lookup is unavailable.');
       },
       close: async () => {},
     };
+    // 【補足】resources: 結果マニフェストやページなど大きなリソースを公開サービスに保存し、
+    // 永続参照（durable ref）を受け取る。バイト長・ダイジェストが一致しなければ衝突として例外。
     const resources: ManagedSessionResourceStore = {
       publish: async (kind, bytes) => {
         const metadata = record(JSON.parse(bytes.toString('utf8')));
@@ -624,6 +681,8 @@ export class RemoteShellResultPublisher {
     });
   }
 
+  // 【補足】キャプチャ完了時に結果エンベロープを /finish で送り、サーバーが FINISHED を確認したことと
+  // 保存内容のバイト長・ダイジェストが一致することを検証する。
   async finish(
     identity: ToolResultExpectedIdentity,
     envelope: ToolResultEnvelope,
@@ -646,6 +705,9 @@ export class RemoteShellResultPublisher {
       throw new Error('Publication finish was not confirmed.');
   }
 
+  // 【補足】公開許可インストール用の内部ルートを Express に登録する。マネージドランタイム認証
+  // （authorizeManagedRuntime）と JSON ボディ上限を通した後に install() を呼ぶ。admissionOpen が false
+  // （受付終了）または検証失敗時は、詳細を返さず 409 managed_tool_publication_conflict を返す。
   registerInstallRoute(
     app: Application,
     boot: ManagedContextBoot,

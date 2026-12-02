@@ -4,6 +4,21 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: `qwen serve` デーモンの ACP-over-HTTP（`/acp` エンドポイント）で
+// 受信した JSON-RPC メッセージを解釈し、`HttpAcpBridge`（ACP 子プロセスとの橋渡し役）や
+// ワークスペースサービスの呼び出しへ振り分ける「ディスパッチャ」本体。
+// - 中心は `AcpDispatcher` クラス。`handle()` → `handleInRuntime()` の巨大な switch で
+//   ACP 標準メソッド（session/new, session/prompt など）と Qwen 独自拡張（`_qwen/...`）を処理する。
+// - 応答は POST の HTTP レスポンスではなく、接続単位/セッション単位の長寿命ストリーム
+//   （SSE または WebSocket）へ非同期に送られる（POST 自体は 202 を返すだけ）。
+// - `pumpSessionEvents()` / `translateEvent()` はブリッジ側のイベント（BridgeEvent）を
+//   JSON-RPC 通知/リクエストに変換してセッションストリームへ流す逆方向の処理。
+// - `toRpcError()` は例外を JSON-RPC エラー（code + message + data.httpStatus）へ写像する。
+// 主な呼び出し元: packages/cli/src/serve/acp-http/index.ts（`new AcpDispatcher(...)` を生成し
+// POST /acp と GET /acp のルートから handle()/pumpSessionEvents() を呼ぶ）。
+// 関連: ./connection-registry.ts（接続・保留中リクエスト管理）、./json-rpc.ts（フレーム生成）、
+// REST 版の同等ルート（packages/cli/src/serve/routes/*, server.ts）と挙動を揃える「パリティ」が随所で意識されている。
+
 import {
   parseSessionStartupConfig,
   isSessionStartupConfigError,
@@ -41,6 +56,11 @@ import {
 // Import the permission error classes from the same module REST's
 // `sendPermissionVoteError` uses, so `instanceof` matches the class the bridge
 // actually throws (the core re-export is a distinct identity at runtime).
+// 権限関連のエラークラスは、REST の `sendPermissionVoteError` が使うのと同じモジュールから
+// import する。こうすることで `instanceof` 判定が、ブリッジが実際に throw するクラスと一致する
+// （core パッケージからの再エクスポートは実行時に別のクラス実体になってしまうため）。
+// 【補足】Java と違い JS の instanceof はクラスの「実体（コンストラクタ関数）」の同一性で判定するので、
+// 同名クラスでもモジュールが二重ロードされると false になる点への対策。
 import {
   CancelSentinelCollisionError,
   InvalidPermissionOptionError,
@@ -223,6 +243,12 @@ import {
  * Sources only the daemon itself may create a session under: `agent` sessions
  * are spawned in-process by the session-agents orchestrator, and acpAgent
  * additionally requires a persisted session-agents binding for them.
+ *
+ * 日本語
+ * デーモン自身だけがセッションを作成できる source（作成元種別）か判定する。`agent` セッションは
+ * session-agents オーケストレーターがプロセス内で起動するもので、さらに acpAgent 側は
+ * 永続化された session-agents バインディングを要求する。
+ * 【補足】session/new でクライアントがこれらの source を指定してきた場合に拒否するために使う。
  */
 function isAgentSessionSourceType(sourceType: unknown): boolean {
   return (
@@ -234,11 +260,15 @@ function isAgentSessionSourceType(sourceType: unknown): boolean {
 function errMsg(err: unknown): string {
   if (err instanceof Error) return err.message;
   // The ACP SDK rejects with the child's JSON-RPC error object, not an Error.
+  // ACP SDK は Error インスタンスではなく、子プロセスが返した JSON-RPC エラーオブジェクトで reject する。
   if (isObject(err) && typeof err['message'] === 'string')
     return err['message'];
   return String(err);
 }
 
+// 【補足】セッショントランスクリプトの「書き込み所有権（writer）」に関するエラー種別と、
+// クライアントへ返す固定メッセージの対応表。`as const` によりキーと値がリテラル型として固定され、
+// `keyof typeof SESSION_WRITER_RPC_ERRORS` で許可されたキーだけを型レベルで表現できる。
 const SESSION_WRITER_RPC_ERRORS = {
   session_writer_conflict: {
     code: SESSION_WRITER_RPC_CODES.session_writer_conflict,
@@ -258,6 +288,10 @@ const SESSION_WRITER_RPC_ERRORS = {
   },
 } as const;
 
+// 【補足】任意のエラーが writer 系エラーかを判定し、該当すれば JSON-RPC エラー形式に正規化する。
+// errorKind は `data.errorKind` か直下の `errorKind`、コードは `code` か `rpcCode` から拾い、
+// 表の期待コードと一致した場合だけ採用する（偶然 errorKind 名が同じ別エラーを誤判定しないため）。
+// メッセージは元エラーのものではなく表の固定文言に差し替える。該当しなければ undefined。
 function sessionWriterRpcError(err: unknown):
   | {
       code: number;
@@ -286,6 +320,9 @@ function sessionWriterRpcError(err: unknown):
   };
 }
 
+// 【補足】セッション復元結果の state から `generatedUi` をトップレベルと `_meta` の両方から一旦取り除き、
+// ブリッジが返した正規の generatedUi だけを両方の位置に入れ直して返す（クライアント由来・古い値の混入防止）。
+// `{ generatedUi: _x, ...rest }` は分割代入で特定キーを除外する TypeScript/JS の定番イディオム。
 function withGeneratedUiReceipt(
   generatedUi: BridgeRestoredSession['generatedUi'],
   state: Record<string, unknown> = {},
@@ -309,6 +346,8 @@ function withGeneratedUiReceipt(
 
 const debugLogger = createDebugLogger('ACP_HTTP_DISPATCH');
 
+// 【補足】`Parameters<F>[n]` は関数型 F の n 番目の引数型を取り出すユーティリティ型。
+// ブリッジのメソッドシグネチャから型を導出することで、型定義の重複を避けている。
 type PermissionResponse = Parameters<
   HttpAcpBridge['respondToSessionPermission']
 >[2];
@@ -317,6 +356,10 @@ type AddSessionArtifactInput = Parameters<
 >[1];
 
 const SESSION_SHELL_METHOD = `${QWEN_METHOD_NS}session/shell`;
+// 【補足】SSH ワークスペース（`fsFactory.sshWorkspace` が真＝リモートホスト上のワークスペース）で
+// 許可されるメソッドの一覧。ここに無いメソッドは handleInRuntime() 冒頭で
+// METHOD_NOT_FOUND（httpStatus 501）として拒否され、initialize の広告対象からも外される。
+// 詳細は dispatch-ssh.test.ts を参照。
 const SSH_METHODS = new Set([
   'authenticate',
   'session/new',
@@ -377,6 +420,9 @@ const SSH_METHODS = new Set([
 const INVALID_PERMISSION_OUTCOME_ERROR =
   '`outcome` must be `{ outcome: "cancelled" }` or `{ outcome: "selected", optionId: string }`';
 
+// 【補足】Qwen 独自拡張メソッド（`_qwen/` 名前空間）の全一覧。initialize の応答で
+// クライアントへ「使えるメソッド」として広告され（advertisedQwenVendorMethods）、
+// 応答の送り先を接続スコープのストリームに固定する CONN_ROUTED_METHODS にも含まれる。
 const ALL_QWEN_VENDOR_METHODS: readonly string[] = [
   `${QWEN_METHOD_NS}session/heartbeat`,
   `${QWEN_METHOD_NS}session/context`,
@@ -404,6 +450,7 @@ const ALL_QWEN_VENDOR_METHODS: readonly string[] = [
   `${QWEN_METHOD_NS}workspace/set_tool_enabled`,
   `${QWEN_METHOD_NS}workspace/restart_mcp_server`,
   // Wave 1: session extensions
+  // 第 1 弾: セッション拡張
   `${QWEN_METHOD_NS}session/recap`,
   `${QWEN_METHOD_NS}session/btw`,
   SESSION_SHELL_METHOD,
@@ -422,6 +469,7 @@ const ALL_QWEN_VENDOR_METHODS: readonly string[] = [
   `${QWEN_METHOD_NS}session/artifacts/add`,
   `${QWEN_METHOD_NS}session/artifacts/remove`,
   // Wave 1: memory
+  // 第 1 弾: メモリ
   `${QWEN_METHOD_NS}workspace/memory`,
   `${QWEN_METHOD_NS}workspace/memory/write`,
   `${QWEN_METHOD_NS}workspace/memory/remember`,
@@ -431,6 +479,7 @@ const ALL_QWEN_VENDOR_METHODS: readonly string[] = [
   `${QWEN_METHOD_NS}workspace/memory/dream`,
   `${QWEN_METHOD_NS}workspace/memory/dream/get`,
   // Wave 1: files
+  // 第 1 弾: ファイル操作
   `${QWEN_METHOD_NS}file/read`,
   `${QWEN_METHOD_NS}file/read_bytes`,
   `${QWEN_METHOD_NS}file/stat`,
@@ -439,11 +488,13 @@ const ALL_QWEN_VENDOR_METHODS: readonly string[] = [
   `${QWEN_METHOD_NS}file/write`,
   `${QWEN_METHOD_NS}file/edit`,
   // Wave 1: auth
+  // 第 1 弾: 認証
   `${QWEN_METHOD_NS}workspace/auth/status`,
   `${QWEN_METHOD_NS}workspace/auth/device_flow/start`,
   `${QWEN_METHOD_NS}workspace/auth/device_flow/get`,
   `${QWEN_METHOD_NS}workspace/auth/device_flow/cancel`,
   // Wave 1: remaining workspace
+  // 第 1 弾: 残りのワークスペース系
   `${QWEN_METHOD_NS}workspace/tools`,
   `${QWEN_METHOD_NS}workspace/mcp/tools`,
   `${QWEN_METHOD_NS}workspace/mcp/resources`,
@@ -453,6 +504,7 @@ const ALL_QWEN_VENDOR_METHODS: readonly string[] = [
   `${QWEN_METHOD_NS}sessions/archive`,
   `${QWEN_METHOD_NS}sessions/unarchive`,
   // Wave 2: agents
+  // 第 2 弾: エージェント（サブエージェント定義）管理
   `${QWEN_METHOD_NS}workspace/agents/list`,
   `${QWEN_METHOD_NS}workspace/agents/get`,
   `${QWEN_METHOD_NS}workspace/agents/create`,
@@ -460,6 +512,9 @@ const ALL_QWEN_VENDOR_METHODS: readonly string[] = [
   `${QWEN_METHOD_NS}workspace/agents/delete`,
 ];
 
+// 【補足】信頼済み（trusted）ワークスペースでのみ実行できるメソッド。未信頼のワークスペースでは
+// handleInRuntime() で -32003 / httpStatus 403（errorKind: untrusted_workspace）として拒否される。
+// 設定・MCP・メモリ・ファイル書き込みなど、悪意あるリポジトリに悪用され得る操作が対象。
 const TRUSTED_WORKSPACE_METHODS = new Set<string>([
   `${QWEN_METHOD_NS}workspace/mcp`,
   `${QWEN_METHOD_NS}workspace/skills`,
@@ -502,6 +557,9 @@ const TRUSTED_WORKSPACE_METHODS = new Set<string>([
   `${QWEN_METHOD_NS}workspace/session_groups/delete`,
 ]);
 
+// 【補足】ワークスペースの「世代（generation）」を変更し得るメソッド。TRUSTED_WORKSPACE_METHODS と
+// 合わせて「世代スコープ」とみなされ、handleInRuntime() は処理開始時に captureGenerationAssertion()
+// で世代が開いていることを確認する（ランタイムが閉じ/差し替え中なら即エラー）。
 const WORKSPACE_GENERATION_MUTATION_METHODS = new Set<string>([
   'session/set_config_option',
   'session/new',
@@ -535,6 +593,8 @@ const WORKSPACE_GENERATION_MUTATION_METHODS = new Set<string>([
   `${QWEN_METHOD_NS}workspace/session_groups/delete`,
 ]);
 
+// 【補足】initialize で広告する `_qwen/` メソッド一覧を返す。セッションシェル機能が無効なら
+// `_qwen/session/shell` を除外する。
 function advertisedQwenVendorMethods(
   sessionShellCommandEnabled: boolean,
 ): string[] {
@@ -547,6 +607,12 @@ function advertisedQwenVendorMethods(
  * Method names whose responses ride the CONNECTION-scoped stream (the
  * session stream may not exist yet / ownership not granted on failure).
  * Error frames must route the same way as their success path.
+ *
+ * 日本語
+ * 応答が「接続（CONNECTION）スコープ」のストリームで返るメソッド名の集合（セッション用ストリームは
+ * まだ存在しないかもしれないし、失敗時には所有権が付与されていないため）。
+ * エラーフレームも成功時と同じ経路で返さなければならない。
+ * 【補足】handleInRuntime() の catch 節で、エラー応答を sendConn / sendSession のどちらで送るかの判定に使う。
  */
 const CONN_ROUTED_METHODS = new Set<string>([
   'authenticate',
@@ -565,6 +631,12 @@ const CONN_ROUTED_METHODS = new Set<string>([
 // INVALID_PARAMS for names REST accepts (or vice versa). (Not extracted to a
 // shared module to avoid churning the 2987-line server.ts near merge; a
 // follow-up may lift all three to a `serve/limits.ts`.)
+//
+// 日本語
+// 同期必須: server.ts の MAX_TOOL_NAME_LENGTH / MAX_SERVER_NAME_LENGTH（どちらも 256）。
+// REST 側と常に同じ値に保つこと。ずれると、REST では受け付ける名前に対して ACP クライアントだけが
+// INVALID_PARAMS を受ける（あるいはその逆）。（マージ直前に 2987 行の server.ts を大きく動かさないため
+// 共有モジュールには切り出していない。後続対応で 3 つまとめて `serve/limits.ts` に移すかもしれない。）
 const MAX_NAME_LENGTH = 256;
 const DEFAULT_FILE_GLOB_MAX_RESULTS = 5000;
 const MAX_FILE_GLOB_MAX_RESULTS = 50_000;
@@ -575,6 +647,11 @@ const MAX_FILE_LINE_LIMIT = 2000;
  * route. Shared by `configOptionsFor`'s advertisement filter and the
  * setter's rejection message so the advertised set and the set reported as
  * supported cannot drift apart.
+ *
+ * 日本語
+ * この HTTP トランスポートの `session/set_config_option` が処理（ルーティング）できる設定項目 ID。
+ * `configOptionsFor` の広告フィルタと、セッターの拒否メッセージの両方で共有しているので、
+ * 「広告している集合」と「サポートしていると報告する集合」がずれることはない。
  */
 const HTTP_ACP_CONFIG_OPTION_IDS: readonly string[] = [
   'model',
@@ -582,9 +659,15 @@ const HTTP_ACP_CONFIG_OPTION_IDS: readonly string[] = [
   'workflow_mode',
 ];
 
+// 【補足】クライアントのパラメータ不正を表す内部エラー。toRpcError() で INVALID_PARAMS（-32602）に変換され、
+// メッセージはそのままクライアントへ返る（クライアント自身の入力ミスの説明なので漏えいの心配がない）。
 class AcpParamError extends Error {}
 
+// 【補足】session/new の `_meta` で指定された希望セッション ID が UUID 形式でない場合のエラー（400 相当）。
 class InvalidRequestedSessionIdError extends Error {}
+
+// 【補足】希望セッション ID を指定したのに ACP エージェントが別 ID でセッションを作った場合のエラー（500 相当）。
+// コンストラクタ引数の `readonly` はパラメータプロパティ構文で、同名の読み取り専用フィールドを自動定義する。
 
 class RequestedSessionIdNotHonoredError extends Error {
   constructor(
@@ -597,6 +680,7 @@ class RequestedSessionIdNotHonoredError extends Error {
   }
 }
 
+// 【補足】省略可能な正の整数パラメータを検証する。undefined → fallback、範囲外/非整数 → null（呼び出し側でエラー化）。
 function parseOptionalPositiveInteger(
   value: unknown,
   fallback: number,
@@ -614,6 +698,7 @@ function parseOptionalPositiveInteger(
   return value;
 }
 
+// 【補足】省略可能な整数を [min, max] で検証する。戻り値は 3 状態: undefined（未指定）/ null（不正）/ 数値。
 function parseOptionalSafeIntegerInRange(
   value: unknown,
   min: number,
@@ -636,9 +721,16 @@ function parseOptionalSafeIntegerInRange(
  * route does: when present it must be a string, ≤ PATH_MAX, and absolute.
  * Closes the body-amplification DoS the REST code documents. Returns the
  * bound workspace when omitted.
+ *
+ * 日本語
+ * 省略可能な `cwd` パラメータを REST の `POST /session` ルートと同じ方法で検証する。指定された場合は
+ * 文字列であり、PATH_MAX 以下の長さで、絶対パスでなければならない。REST 側のコードに記載されている
+ * 「リクエストボディ増幅による DoS」を防ぐ。省略時はバインド済みワークスペースを返す。
  */
 // Exported for the sandbox-translation wiring test — this is the entry
 // point for every ACP JSON-RPC `cwd` (#7139).
+// サンドボックス用パス変換の配線テストのために export している。ACP JSON-RPC の
+// あらゆる `cwd` の入口となる関数（#7139）。
 export function parseOptionalWorkspaceCwd(
   params: Record<string, unknown>,
   boundWorkspace: string,
@@ -658,6 +750,8 @@ export function parseOptionalWorkspaceCwd(
   // #7139: the shared helper maps a Windows-shaped cwd to its container
   // bind mount before the (platform-aware) absolute-path check — same as
   // the REST route.
+  // #7139: 共有ヘルパーが、Windows 形式の cwd をコンテナのバインドマウント先パスへ変換してから
+  // （プラットフォームを考慮した）絶対パス判定を行う。REST ルートと同じ処理。
   const sandboxCwd = translateAndCheckAbsoluteWorkspacePath(cwd);
   if (sandboxCwd === null) {
     throw new AcpParamError('`cwd` must be an absolute path when provided');
@@ -665,7 +759,7 @@ export function parseOptionalWorkspaceCwd(
   return sandboxCwd;
 }
 
-/** Validate a `session/prompt` body before it reaches the bridge/agent. */
+/** Validate a `session/prompt` body before it reaches the bridge/agent. （`session/prompt` の本文を、ブリッジ/エージェントに届く前に検証する。prompt は空でないオブジェクト配列＝コンテンツブロック列であること。） */
 function validatePrompt(params: Record<string, unknown>): void {
   const prompt = params['prompt'];
   if (!Array.isArray(prompt) || prompt.length === 0) {
@@ -682,6 +776,9 @@ function validatePrompt(params: Record<string, unknown>): void {
   }
 }
 
+// 【補足】権限要求（ツール実行許可など）に対するクライアントの回答を検証し、ブリッジに渡す形へ整形する。
+// 受理する outcome は `{ outcome: 'cancelled' }` か `{ outcome: 'selected', optionId: 非空文字列 }` のみ。
+// 呼び出し元: handleInRuntime() の 'session/permission' と resolveClientResponse()（同じ検証を共有）。
 function parsePermissionResponse(
   params: Record<string, unknown>,
 ): PermissionResponse {
@@ -706,6 +803,14 @@ function parsePermissionResponse(
   // `{ outcome: { outcome: 'selected', optionId: 'allow', force: true } }`) into
   // the server-side bridge call; harmless today since the bridge reads only the
   // discriminant + optionId, but a needless client-controlled surface.
+  //
+  // 日本語
+  // クライアントが送ってきたキーをそのまま転送せず、ブリッジ契約で定義されたフィールドだけを
+  // ホワイトリスト方式で通す（検証済みキーだけで組み直した `outcome` と、ACP 予約の `_meta` の素通し）。
+  // 以前の「全部コピー」方式では、クライアントが任意のトップレベル引数や `outcome` の余分なサブフィールド
+  // （例: `{ outcome: { outcome: 'selected', optionId: 'allow', force: true } }`）をサーバー側の
+  // ブリッジ呼び出しに注入できた。現状ブリッジは判別子と optionId しか読まないので無害だが、
+  // クライアントが制御できる不要な攻撃面になっていた。
   const cleanOutcome =
     outcome['outcome'] === 'cancelled'
       ? { outcome: 'cancelled' as const }
@@ -715,6 +820,9 @@ function parsePermissionResponse(
   // (AskUserQuestion). Forward it under the same shape the bridge validates —
   // an object map of string values — so dropping it doesn't silently leave the
   // agent with no submitted answers.
+  // `answers` は、ブリッジが受け付ける唯一の ACP 非標準の権限応答フィールド（AskUserQuestion 用）。
+  // ブリッジが検証するのと同じ形（文字列値のオブジェクトマップ）のときだけ転送する。
+  // これを落としてしまうと、エージェントは回答が何も提出されなかったと黙って扱ってしまう。
   const answers = params['answers'];
   if (answers !== undefined) {
     if (
@@ -726,6 +834,9 @@ function parsePermissionResponse(
       // Present but malformed: the bridge would reject it anyway, so it is
       // dropped — but log it, otherwise a client whose answers silently
       // vanished (agent sees none) has no server-side signal to chase.
+      // 存在するが形式不正: どうせブリッジが拒否するので破棄する。ただしログは残す。
+      // そうしないと、回答が黙って消えた（エージェントには何も届かない）クライアントについて、
+      // サーバー側に追跡の手がかりが何も残らない。
       writeStderrLine(
         'qwen serve: /acp session/permission dropping invalid `answers` (expected an object map of string values)',
       );
@@ -737,6 +848,9 @@ function parsePermissionResponse(
   return response as PermissionResponse;
 }
 
+// 【補足】`_qwen/session/artifacts/add` のパラメータから、成果物（artifact）登録に必要な既知フィールドだけを
+// 分割代入で抜き出してブリッジへ渡す（sessionId など余計なキーを混ぜないためのホワイトリスト）。
+// 型の妥当性検証はブリッジ側（SessionArtifactValidationError）に任せている。
 function pickSessionArtifactInput(
   params: Record<string, unknown>,
 ): AddSessionArtifactInput {
@@ -778,12 +892,24 @@ function pickSessionArtifactInput(
  * message preserved (the daemon's trust boundary is the bearer token, so
  * the operator-facing message is not a cross-tenant leak), and anything
  * unrecognized collapses to a generic INTERNAL_ERROR string.
+ *
+ * 日本語
+ * throw されたエラーを JSON-RPC のエラーコードと、クライアントに見せても安全なメッセージへ写像する。
+ * パラメータ検証エラーはそのまま返す（クライアント自身の不正入力の説明だから）。ブリッジ/内部エラーは
+ * クラス名でコード化し、メッセージは保持する（デーモンの信頼境界は Bearer トークンなので、運用者向け
+ * メッセージを返しても他テナントへの情報漏えいにはならない）。認識できないものは汎用の INTERNAL_ERROR
+ * 文字列にまとめる。
+ * 【補足】判定は上から順に instanceof / errorKind / クラス名（err.name の switch）で行う。多くの分岐で
+ * `data.httpStatus` に REST 相当の HTTP ステータスを入れており、SDK はこれで REST と同様にエラーを分類する。
+ * 呼び出し元: rpcErrorFrame()（同ファイル）、dispatch-error.test.ts で個別に検証されている。
  */
 export function toRpcError(err: unknown): {
   code: number;
   message: string;
   data?: Record<string, unknown>;
 } {
+  // 【補足】ワークスペースランタイム初期化エラーに包まれている場合は cause（原因）を取り出し、
+  // ACP 子プロセス数の上限超過なら 503（retry 可能な容量不足）として返す。
   const capacityError =
     err instanceof WorkspaceRuntimeInitializationError ? err.cause : err;
   if (capacityError instanceof AcpChildCapacityExceededError) {
@@ -803,6 +929,9 @@ export function toRpcError(err: unknown): {
     // selection the provider refused alike — so both map to the JSON-RPC
     // client-fault code. `data.httpStatus` keeps the REST-equivalent
     // status, and SDK transports key on it rather than on this code.
+    // どちらの種類も呼び出し側の入力に対する拒否（不正な設定と、プロバイダーが拒否した選択）なので、
+    // どちらも JSON-RPC のクライアント起因コードに写像する。`data.httpStatus` には REST 相当の
+    // ステータスを入れ、SDK のトランスポートはこのコードではなくそちらを見て判断する。
     return {
       code: RPC.INVALID_PARAMS,
       message: err.message,
@@ -861,6 +990,8 @@ export function toRpcError(err: unknown): {
   // Raised by the ACP child while its Managed engine is quarantined: a
   // temporary refusal, with the quarantine reason kept in the message,
   // never the resume-conflict shape the engine selector's errors take.
+  // ACP 子プロセスの Managed エンジンが隔離（quarantine）中に発生するエラー。一時的な拒否であり、
+  // 隔離理由はメッセージに残す。エンジン選択側のエラーが取る「再開時の競合」形式にはしない。
   if (
     isObject(err) &&
     isObject(err['data']) &&
@@ -876,6 +1007,7 @@ export function toRpcError(err: unknown): {
     };
   }
   // Raised by a paired host's owner selection or by the ACP child's check.
+  // ペアになったホスト側のオーナー選択、または ACP 子プロセス側のチェックで発生するエラー。
   if (
     err instanceof SessionExecutionEngineError ||
     (isObject(err) &&
@@ -1101,6 +1233,9 @@ export function toRpcError(err: unknown): {
       },
     };
   }
+  // 【補足】ここから先は err.name（クラス名文字列）で判定する。これらのクラスはこのファイルでは
+  // `import type` で型だけ参照しているか、まったく import していない（型だけの import は実行時に消えるので
+  // instanceof が使えない）。そのため名前で分岐し、必要なら `as` で型を絞り込んでいる。
   const name = err instanceof Error ? err.name : '';
   switch (name) {
     case 'SessionRestoreTimeoutError': {
@@ -1149,6 +1284,10 @@ export function toRpcError(err: unknown): {
       // clients land exactly here: they cannot distinguish a retryable fence
       // from a genuine internal error, and cannot honor the longer backoff
       // the protocol reference tells them to.
+      // この case が無いと、このフェンス（復元処理中の排他）はデフォルト分岐に落ち、コードも理由もヒントも無い
+      // 不透明な `internal` 500 になってしまう。SDK のトランスポート選択は REST より acp-ws / acp-http を
+      // 優先するので、トランスポートを固定していないクライアントはまさにここに来る。そうなると、再試行可能な
+      // フェンスと本物の内部エラーを区別できず、プロトコル仕様が指示する長めのバックオフにも従えない。
       const fenceError = err as RestoreInProgressError;
       return {
         code: RPC.INTERNAL_ERROR,
@@ -1170,6 +1309,8 @@ export function toRpcError(err: unknown): {
       // The REST twin answers this refusal 409 `trust_grant_ineffective`
       // (routes/workspace-trust.ts); without this arm ACP clients get the
       // opaque default frame and cannot branch on the refusal.
+      // REST 側の対応ルート（routes/workspace-trust.ts）はこの拒否に 409 `trust_grant_ineffective` で答える。
+      // この分岐が無いと ACP クライアントは不透明なデフォルトのフレームを受け取り、拒否理由で分岐できない。
       return {
         code: RPC.INVALID_PARAMS,
         message: errMsg(err),
@@ -1310,6 +1451,7 @@ export function toRpcError(err: unknown): {
       };
     }
     default:
+      // 【補足】未知のエラーは内部情報（スタックやパス）を漏らさないよう、固定文言の汎用エラーにする。
       return {
         code: RPC.INTERNAL_ERROR,
         message: 'Internal error',
@@ -1318,6 +1460,7 @@ export function toRpcError(err: unknown): {
   }
 }
 
+// 【補足】リクエスト id と例外から、そのまま送信できる JSON-RPC エラーフレームを作る小ヘルパー。
 function rpcErrorFrame(id: JsonRpcId, err: unknown) {
   const { code, message, data } = toRpcError(err);
   return error(id, code, message, data);
@@ -1325,25 +1468,36 @@ function rpcErrorFrame(id: JsonRpcId, err: unknown) {
 
 /**
  * The ACP protocol version this transport speaks (ACP stable = 1).
+ *
+ * 日本語
+ * このトランスポートが話す ACP プロトコルのバージョン（ACP 安定版 = 1）。
  */
 export const ACP_PROTOCOL_VERSION = 1;
 
+// 【補足】Live Voice 用「Conversations」ワークスペースのセッション隔離機能。指定されている場合、
+// 通常の session/new は拒否され、復元時はセッション専用ディレクトリを materialize（実体化）する。
+// `isSessionActive?(...)` の `?` はメソッド自体が省略可能（オプショナル）であることを示す。
 export interface LiveSessionIsolation {
   materializeConversationDirectory(sessionId: string): Promise<string>;
   isSessionActive?(sessionId: string): boolean;
 }
 
+// 【補足】`Pick<T, K>` は型 T から K のプロパティだけを抜き出す型。ここでは旧形式 standalone セッションの
+// 互換復元メソッドだけを要求し、テストで差し替えやすくしている。
 export type LegacyStandaloneSessionRestorer = Pick<
   StandaloneSessionService,
   'restoreLegacyForCompatibility'
 >;
 
+// 【補足】セッション操作に使うランタイム一式（ブリッジ・ランタイム基底ディレクトリ・ワークスペース ID）。
+// マルチワークスペース構成では getSessionRuntimeContext() が「選択中のランタイム」を返す。
 interface AcpSessionRuntimeContext {
   readonly bridge: HttpAcpBridge;
   readonly sessionRuntimeBaseDir: string;
   readonly workspaceId?: string;
 }
 
+// 【補足】session/new の approvalMode を検証する。undefined（未指定）/ null（不正値）/ 有効な ApprovalMode の 3 状態。
 function parseRequestedApprovalMode(
   value: unknown,
 ): ApprovalMode | null | undefined {
@@ -1362,6 +1516,19 @@ function parseRequestedApprovalMode(
  * `HttpAcpBridge`. Inbound client messages map to bridge calls; the
  * bridge's `BridgeEvent`s map back to JSON-RPC frames on the matching
  * session stream (see the design doc §4 translation table).
+ *
+ * 日本語
+ * HTTP トランスポートと `HttpAcpBridge` の間で JSON-RPC メッセージを中継する。クライアントからの
+ * 受信メッセージはブリッジ呼び出しに対応付けられ、ブリッジの `BridgeEvent` は対応するセッション
+ * ストリーム上の JSON-RPC フレームへ戻される（設計ドキュメント §4 の変換表を参照）。
+ * 【補足】設計ドキュメントは docs/design/daemon-acp-http/ 配下【推測】。
+ * コンストラクタはすべて「パラメータプロパティ」（`private readonly x: T` を引数に書くとフィールド定義と
+ * 代入を同時に行う TS 構文）。主な依存:
+ * - bridge: ACP 子プロセスとの橋渡し（セッション作成・プロンプト送信・イベント購読など）
+ * - workspace: ワークスペース単位の設定/MCP/権限などのサービス
+ * - registry: 接続（AcpConnection）と保留中のクライアント要求の管理
+ * - isWorkspaceTrusted / captureGenerationAssertion: 信頼判定とワークスペース世代のガード
+ * 生成元: packages/cli/src/serve/acp-http/index.ts。
  */
 export class AcpDispatcher {
   private readonly agentManager;
@@ -1393,6 +1560,7 @@ export class AcpDispatcher {
     this.agentManager = createDaemonSubagentManager(boundWorkspace);
   }
 
+  // 【補足】ワークスペースのセッション一覧キャッシュ（server.ts 側）を、指定したアーカイブ状態分だけ無効化する。
   private invalidateSessionLists(
     archiveStates: readonly SessionArchiveState[],
   ): void {
@@ -1408,6 +1576,10 @@ export class AcpDispatcher {
   // always follows the cache invalidation so a newly exposed version never
   // precedes it. Exact no-op paths (e.g. metadata rename) gate the mark on
   // an actual change via the bridge instead of using this helper.
+  // 保守的な finally 方式のセマンティクスが合うカタログ変更（delete/archive/unarchive）向けに、
+  // キャッシュ無効化とカタログ変更マークをまとめて行う。リビジョンを進めるのは常にキャッシュ無効化の後なので、
+  // 新しく公開されるバージョンが無効化より先に見えることはない。厳密な no-op になり得る経路
+  // （例: メタデータの名前変更）はこのヘルパーを使わず、ブリッジ経由で実際に変化があったときだけマークする。
   private invalidateSessionListsAndMarkCatalog(
     archiveStates: readonly SessionArchiveState[],
   ): void {
@@ -1415,6 +1587,8 @@ export class AcpDispatcher {
     this.bridge.markSessionCatalogChanged();
   }
 
+  // 【補足】mutation（非同期の変更処理）を実行し、成功・失敗にかかわらず finally で一覧キャッシュを無効化する。
+  // 失敗しても一部だけ反映された可能性があるため、常に無効化するのが安全側。
   private async runWithSessionListInvalidation<T>(
     archiveStates: readonly SessionArchiveState[],
     mutation: () => Promise<T>,
@@ -1426,6 +1600,7 @@ export class AcpDispatcher {
     }
   }
 
+  // 【補足】ワークスペースの worktree ルート設定（環境変数・信頼状態を考慮）を解決する。SessionService 生成時に使う。
   private getWorktreeRootSetting(workspaceCwd = this.boundWorkspace): string {
     return resolveWorkspaceWorktreeRootSetting(workspaceCwd, {
       environment: this.getEnv(),
@@ -1433,6 +1608,9 @@ export class AcpDispatcher {
     });
   }
 
+  // 【補足】応答をクライアントへ届けられず「孤児」になったセッションを片付ける。
+  // removePersistedSession=true なら永続化済みの記録ごと削除（誰も参照していない場合のみ）、
+  // false ならアタッチ数 0 を条件にライブセッションを kill するだけ。失敗はログのみで握りつぶす（ベストエフォート）。
   private removeOrphanSession(
     sessionId: string,
     removePersistedSession = false,
@@ -1457,6 +1635,13 @@ export class AcpDispatcher {
     });
   }
 
+  // 【補足】session/new・load・resume・fork の成功応答に付ける「配送レシート（DeliveryReceipt）」を作る。
+  // 応答フレームが実際にクライアントへ届いたかどうかで、セッション所有権を確定するか巻き戻すかを決める仕組み:
+  // - delivered: 届いた → 接続がまだ所有権を確定できる状態なら commit（binding に clientId を記録し ownSession）。
+  //   できない（別の所有者に置き換わった等）なら、セッションは消さずにクライアントだけ detach する。
+  // - outcomeUnknown: 届いたか不明 → 接続が生きていれば commit、そうでなければ detach のみ。
+  // - discarded: 届かなかった → rollback。既存セッションへのアタッチなら detach、新規作成なら孤児として削除。
+  // armInitialReplay: 初回リプレイ（読み込んだ履歴の再送）を予約する。`settled` フラグで二重確定を防ぐ。
   private ownershipReceipt(
     conn: AcpConnection,
     sessionId: string,
@@ -1474,6 +1659,7 @@ export class AcpDispatcher {
         void runtime.bridge.detachClient(sessionId, clientId).catch(() => {});
       } catch {
         // Best-effort settlement; teardown must continue settling receipts.
+        // ベストエフォートの確定処理。ここで失敗しても、後片付け（teardown）は他のレシートの確定を続けなければならない。
       }
     };
     const commit = () => {
@@ -1494,6 +1680,7 @@ export class AcpDispatcher {
           void runtime.bridge.detachClient(sessionId, clientId).catch(() => {});
         } catch {
           // Best-effort rollback; teardown must continue settling other receipts.
+          // ベストエフォートの巻き戻し。失敗しても teardown は他のレシートの確定を続けなければならない。
         }
       } else {
         try {
@@ -1504,6 +1691,7 @@ export class AcpDispatcher {
           );
         } catch {
           // Best-effort rollback; teardown must continue settling other receipts.
+          // ベストエフォートの巻き戻し。失敗しても teardown は他のレシートの確定を続けなければならない。
         }
       }
       releaseIdentity();
@@ -1550,6 +1738,10 @@ export class AcpDispatcher {
    * Build the `WorkspaceRequestContext` for workspace-scoped operations
    * routed through the workspace service. The ACP dispatch has no session
    * context, so `sessionId` is omitted.
+   *
+   * 日本語
+   * ワークスペースサービス経由で処理するワークスペーススコープの操作用に `WorkspaceRequestContext` を組み立てる。
+   * ACP のディスパッチにはセッション文脈が無いので `sessionId` は省略する。
    */
   private wsCtx(conn: AcpConnection, method: string): WorkspaceRequestContext {
     return {
@@ -1559,6 +1751,8 @@ export class AcpDispatcher {
     };
   }
 
+  // 【補足】任意の `workspaceCwd` パラメータを検証する。指定があっても、正規化後にこのディスパッチャが
+  // バインドされたワークスペースと一致しなければ WorkspaceMismatchError（別ワークスペースの操作は不可）。
   private parseBoundWorkspaceParam(params: Record<string, unknown>): string {
     const rawWorkspace =
       typeof params['workspaceCwd'] === 'string'
@@ -1576,6 +1770,8 @@ export class AcpDispatcher {
     return requestedWorkspace;
   }
 
+  // 【補足】セッション作成/復元時の `cwd` を検証する。通常は検証済みの cwd をそのまま返すが、
+  // Live セッション隔離が有効なときは、バインド済みワークスペース以外を指す cwd を拒否する。
   private parseSessionWorkspaceCwd(params: Record<string, unknown>): string {
     const requestedWorkspace = parseOptionalWorkspaceCwd(
       params,
@@ -1594,6 +1790,7 @@ export class AcpDispatcher {
     return this.boundWorkspace;
   }
 
+  // 【補足】一括操作（sessions/delete・archive・unarchive）用の sessionIds を検証し、Set で重複除去して返す（最大 100 件）。
   private parseSessionIds(params: Record<string, unknown>): string[] {
     const sessionIds = params['sessionIds'];
     if (
@@ -1627,6 +1824,8 @@ export class AcpDispatcher {
     return value;
   }
 
+  // 【補足】通話中（アクティブ）の Live Voice セッションを close/delete/archive しようとした場合に
+  // 409 相当のエラーを送り true を返す。呼び出し側は true なら処理を中断する。
   private rejectActiveLiveSessionMutation(
     conn: AcpConnection,
     id: JsonRpcId | undefined,
@@ -1674,6 +1873,17 @@ export class AcpDispatcher {
    * id. A missing id means an invariant broke (a `session/new`/`load` that
    * didn't record it) — fail loud rather than silently send an unregistered
    * id whose rejection surfaces asynchronously, far from the cause.
+   *
+   * 日本語
+   * セッション単位のブリッジ呼び出し用コンテキストを組み立てる。ブリッジが作成/アタッチ時に刻印（STAMP）した
+   * clientId をそのまま返す（接続自身の id はブリッジに登録されていないので拒否される）。また `fromLoopback`
+   * を受け渡し、`local-only` 権限ポリシーがトランスポートごとに投票を制限できるようにする
+   * （REST 側の `detectFromLoopback(req)` と対称）。
+   *
+   * 刻印済み clientId が無ければ throw する: 呼び出し元は必ず `requireOwned` の後にここへ来るので、
+   * バインディングが存在しブリッジの id を持っているはずである。id が無いのは不変条件が壊れた
+   * （それを記録しなかった `session/new`/`load` がある）ことを意味する。登録されていない id を黙って送り、
+   * 原因から遠く離れた場所で非同期に拒否が表面化するよりも、ここで大きな音を立てて失敗させる。
    */
   private sessionCtx(
     conn: AcpConnection,
@@ -1698,6 +1908,14 @@ export class AcpDispatcher {
    * can route. Raw-state surfaces (context status, REST load/resume state)
    * retain other child options but omit Workflow mode for untrusted workspaces.
    * Best-effort — `undefined` on error.
+   *
+   * 日本語
+   * この HTTP トランスポートがサポートする、セッションの ACP 形式の設定項目（model, mode, workflow_mode）を、
+   * 子プロセス自身のセッション状態から読み取って返す。このヘルパーから作られるすべての応答
+   * （`session/new`、`session/load`/`session/resume`、`session/fork`、`session/set_config_option` の結果）は、
+   * トランスポートがルーティングできる id に絞り込まれる。生の状態を返す経路（コンテキスト状態、REST の
+   * load/resume の state）は子プロセスの他の項目も残すが、未信頼ワークスペースでは Workflow モードを除く。
+   * ベストエフォートで、エラー時は `undefined`。
    */
   private async configOptionsFor(
     sessionId: string,
@@ -1716,6 +1934,8 @@ export class AcpDispatcher {
     }
   }
 
+  // 【補足】設定項目配列を HTTP_ACP_CONFIG_OPTION_IDS に含まれる id だけに絞る。さらに workflow_mode は
+  // SSH ワークスペースまたは未信頼ワークスペースでは除外する（ワークフロー機能を使わせない fail-closed）。
   private filterConfigOptions(options: unknown): unknown[] | undefined {
     return Array.isArray(options)
       ? options.filter(
@@ -1734,6 +1954,11 @@ export class AcpDispatcher {
    * Extract ACP-standard `SessionModelState` from configOptions.
    * ConfigOptions carry model info as `{ category: 'model', type: 'select',
    * currentValue, options }`. Maps to `{ currentModelId, availableModels }`.
+   *
+   * 日本語
+   * configOptions から ACP 標準の `SessionModelState` を取り出す。configOptions はモデル情報を
+   * `{ category: 'model', type: 'select', currentValue, options }` の形で持っているので、
+   * それを `{ currentModelId, availableModels }` に変換する。
    */
   private extractModelState(
     configOptions: unknown[] | undefined,
@@ -1763,6 +1988,11 @@ export class AcpDispatcher {
    * Extract ACP-standard `SessionModeState` from configOptions.
    * ConfigOptions carry mode info as `{ category: 'mode', type: 'select',
    * currentValue, options }`. Maps to `{ currentModeId, availableModes }`.
+   *
+   * 日本語
+   * configOptions から ACP 標準の `SessionModeState` を取り出す。configOptions はモード情報を
+   * `{ category: 'mode', type: 'select', currentValue, options }` の形で持っているので、
+   * それを `{ currentModeId, availableModes }` に変換する。
    */
   private extractModeState(
     configOptions: unknown[] | undefined,
@@ -1789,6 +2019,13 @@ export class AcpDispatcher {
   /**
    * Release a delivery copy. A workflow-owned request can outlive this
    * binding and is settled by the bridge when the workflow or owner ends.
+   *
+   * 日本語
+   * 配送用のコピー（放棄された権限要求）を解放する。ワークフローが所有する要求はこのバインディングより
+   * 長生きし得るため、ワークフローまたは所有者が終了したときにブリッジ側で決着させる。
+   * 【補足】通常の要求は「cancelled」で回答してブリッジの仲介役（mediator）を解放する。戻り値 true は
+   * 「解放済み（または不要）」、false は「失敗したので保留エントリを残して後で再試行すべき」を意味する。
+   * 呼び出し元: connection-registry.ts の teardown（abandonPendingForSession 等）や本ファイルの各フォールバック。
    */
   cancelAbandonedPermission(
     req: Pick<
@@ -1813,6 +2050,9 @@ export class AcpDispatcher {
       // Any OTHER failure means the mediator may still be stuck — log it AND
       // report failure so a caller can keep the pending entry for a later
       // teardown retry rather than dropping it.
+      // 「セッションは既に無い」はよくある想定内の経路（完了扱いにする）。それ以外の失敗は、仲介役（mediator）が
+      // まだ詰まったままかもしれないことを意味する。ログを出したうえで失敗を報告し、呼び出し側が保留エントリを
+      // 捨てずに残して、後の teardown で再試行できるようにする。
       const msg = errMsg(err);
       if (/not found|unknown session/i.test(msg)) return true;
       writeStderrLine(
@@ -1828,6 +2068,13 @@ export class AcpDispatcher {
    * clamp to `[1, ACP_PROTOCOL_VERSION]` — a client asking for 0/negative
    * (ACP marks V0 a pre-release fallback) or a future version gets `1`
    * rather than an echoed version we don't actually implement.
+   *
+   * 日本語
+   * 標準機能と `_qwen` 拡張機能を広告する `initialize` の結果を組み立てる。プロトコルバージョンの交渉も行う:
+   * 実装しているのは安定版 V1 だけなので `[1, ACP_PROTOCOL_VERSION]` の範囲に丸める。0 や負の値
+   * （ACP は V0 をプレリリースのフォールバックと位置づけている）や将来のバージョンを求めたクライアントには、
+   * 実装していないバージョンをオウム返しするのではなく `1` を返す。
+   * 【補足】呼び出し元は index.ts の initialize 処理（接続を発行するのはそちら側）。
    */
   buildInitializeResult(
     connectionId: string,
@@ -1844,6 +2091,8 @@ export class AcpDispatcher {
         loadSession: true,
         // Mirror acpAgent.ts promptCapabilities: #resolvePrompt handles audio
         // blocks identically to image (both become inlineData Parts).
+        // acpAgent.ts の promptCapabilities に合わせる: #resolvePrompt は audio ブロックを image と同じように
+        // 扱う（どちらも inlineData の Part になる）。
         promptCapabilities: {
           image: true,
           audio: true,
@@ -1851,10 +2100,13 @@ export class AcpDispatcher {
         },
         // Model + mode are exposed via the STANDARD `session/set_config_option`
         // (categories `model`/`mode`); advertise that here.
+        // モデルとモードは標準の `session/set_config_option`（カテゴリ `model`/`mode`）で公開するので、ここで広告する。
         configOptions: true,
         // Vendor extensions are advertised under `_meta` keyed by domain
         // (ACP convention, e.g. `_meta: { "zed.dev": … }`). Clients
         // feature-detect before calling `_qwen/…` methods.
+        // ベンダー拡張は、ドメインをキーとした `_meta` の下で広告する（ACP の慣習。例: `_meta: { "zed.dev": … }`）。
+        // クライアントは `_qwen/…` メソッドを呼ぶ前に機能検出を行う。
         _meta: {
           [QWEN_META_KEY]: {
             connectionId,
@@ -1878,6 +2130,11 @@ export class AcpDispatcher {
    * the session (prevents driving or eavesdropping on another
    * connection's session). `session/new|load|resume` are the
    * ownership-GRANTING ops and skip this.
+   *
+   * 日本語
+   * セッション単位の操作を、接続がそのセッションを所有しているかどうかでゲートする。この接続がセッションを
+   * 作成/アタッチしたことが無ければ JSON-RPC エラーを送って false を返す（他の接続のセッションを操作したり
+   * 盗聴したりするのを防ぐ）。`session/new|load|resume` は所有権を「付与する」操作なのでこのチェックを通らない。
    */
   private requireOwned(
     conn: AcpConnection,
@@ -1888,6 +2145,8 @@ export class AcpDispatcher {
     if (id === undefined) {
       // Notification (no id) for an unowned session: no wire response to
       // send, so log it — otherwise "my cancel did nothing" is undebuggable.
+      // 所有していないセッションへの通知（id 無し）: 返すべき応答が無いのでログに残す。そうしないと
+      // 「cancel が効かなかった」という問題をデバッグできない。
       writeStderrLine(
         `qwen serve: /acp notification for unowned session ${logSafe(sessionId)} (dropped)`,
       );
@@ -1903,6 +2162,8 @@ export class AcpDispatcher {
     return false;
   }
 
+  // 【補足】所有権チェックに通ったうえで、アーカイブ調整役（SessionArchiveCoordinator）の「共有ロック」下で fn を実行する。
+  // 共有ロック中は同じセッションの archive/delete（排他ロック）と並行しないので、変更途中に消される心配がない。
   private async withMutableOwned(
     conn: AcpConnection,
     sessionId: string,
@@ -1915,6 +2176,8 @@ export class AcpDispatcher {
     });
   }
 
+  // 【補足】エージェント→クライアント方向の保留中リクエスト（主に権限要求）を、まず自接続から、
+  // 無ければレジストリ全体（同じセッションを共有する兄弟接続）から探す。
   private findPendingClientRequest(
     conn: AcpConnection,
     id: string,
@@ -1931,6 +2194,10 @@ export class AcpDispatcher {
     // ConnectionRegistry.findPendingPermission), so re-matching by
     // `bridgeRequestId` could delete a sibling's entry and orphan the one we
     // just resolved. The siblings' now-moot entries are reaped at teardown.
+    // 解決済みのエントリを、`conn.pending` マップのキーで正確に削除する。複数クライアントがアタッチしている場合、
+    // 兄弟接続が同じ `bridgeRequestId` を共有する自分用の保留エントリを持つことがある
+    // （ConnectionRegistry.findPendingPermission 参照）。`bridgeRequestId` で照合し直すと兄弟のエントリを
+    // 消してしまい、今解決したばかりのエントリが孤児になり得る。兄弟側の不要になったエントリは teardown で回収される。
     conn.pending.delete(id);
   }
 
@@ -1940,6 +2207,13 @@ export class AcpDispatcher {
    * (or an unexpected vote error) from connection B must not delete connection
    * A's still-needed entry, which would stall the quorum. A connection that
    * never streamed the request holds no entry, so this is a no-op for it.
+   *
+   * 日本語
+   * `requestId` に対する保留中の権限エントリのうち、呼び出し元接続「自身の」ものだけを削除する。兄弟の共同所有者の
+   * エントリは決して消さない。合意（consensus）ポリシーでは、接続 B の投票（や想定外の投票エラー）で、まだ必要な
+   * 接続 A のエントリを消してはならない（定足数＝quorum が揃わず停止してしまう）。要求をストリームで受け取って
+   * いない接続はエントリを持たないので、その場合は何もしない。
+   * 【補足】workflowOnly=true のときはバックグラウンドワークフローの承認エントリだけを対象にする。
    */
   private dropOwnPendingPermission(
     conn: AcpConnection,
@@ -1962,6 +2236,14 @@ export class AcpDispatcher {
    * delivered asynchronously on a long-lived SSE stream per the RFD
    * (`POST` itself answers `202`). `initialize` is handled by the caller
    * (it mints the connection) and never reaches here.
+   *
+   * 日本語
+   * 受信した POST メッセージを 1 件処理する。戻り値は無い。RFD に従い、すべての応答は長寿命の SSE ストリーム上で
+   * 非同期に届けられる（`POST` 自体は `202` を返す）。`initialize` は呼び出し側（接続を発行する側）で処理されるので
+   * ここには来ない。
+   * 【補足】Storage.runWithResolvedRuntimeBaseDir() で「このワークスペースのランタイム基底ディレクトリ」を
+   * 非同期コンテキスト（AsyncLocalStorage 相当）に設定してから handleInRuntime() を実行する。
+   * こうすると、処理中に await を挟んでも内部の Storage 呼び出しが正しいディレクトリを参照できる。
    */
   async handle(
     conn: AcpConnection,
@@ -1975,6 +2257,14 @@ export class AcpDispatcher {
     );
   }
 
+  // 【補足】ディスパッチ本体。処理の流れ:
+  //  1. クライアントからの JSON-RPC「応答」（エージェント→クライアント要求への返事）なら resolveClientResponse() へ。
+  //  2. params を浅くコピーし、sessionId とヘッダーのセッション ID を検索用に正規化（大文字小文字など）。
+  //  3. 事前ゲート: SSH ワークスペースで未対応のメソッド → 501、世代スコープのメソッド → 世代が開いているか確認、
+  //     信頼必須メソッド × 未信頼ワークスペース → 403、ヘッダーと params の sessionId 不一致 → INVALID_PARAMS。
+  //  4. method ごとの switch で処理。応答は replyConn（接続ストリーム）/ replySession（セッションストリーム）で送る。
+  //  5. 例外は末尾の catch で toRpcError() によりエラーフレーム化し、成功時と同じ経路（CONN_ROUTED_METHODS で判定）で送る。
+  // id が undefined のものは JSON-RPC の「通知」（応答不要）なので、エラーでも返信せずログに留める箇所が多い。
   private async handleInRuntime(
     conn: AcpConnection,
     msg: JsonRpcInbound,
@@ -1984,11 +2274,17 @@ export class AcpDispatcher {
     // Loopback is evaluated PER REQUEST (the permission-vote POST may arrive
     // from a different peer than `initialize`), falling back to the
     // connection's initialize-time value when the caller didn't supply it.
+    // ループバック（127.0.0.1 などローカルからの接続か）はリクエストごとに判定する（権限投票の POST は
+    // `initialize` とは別のピアから届くことがある）。呼び出し側が値を渡さなかった場合は、接続の
+    // initialize 時点の値にフォールバックする。
     const loopback = reqLoopback ?? conn.fromLoopback;
 
     // A client's JSON-RPC RESPONSE (to an agent→client request) — wrapped
     // so a throwing bridge call can't reject this promise after index.ts
     // already sent `202` (which would surface as an unhandled rejection).
+    // クライアントからの JSON-RPC「応答」（エージェント→クライアント要求への返事）。try で包むことで、
+    // index.ts が既に `202` を送った後にブリッジ呼び出しが throw しても、この Promise が reject されない
+    // ようにしている（reject されると未処理の Promise 拒否＝unhandled rejection として表面化してしまう）。
     if (isResponse(msg)) {
       try {
         this.resolveClientResponse(conn, msg, loopback);
@@ -2059,6 +2355,8 @@ export class AcpDispatcher {
     // RFD §2.3: when both are present the `Acp-Session-Id` header and the
     // `sessionId` param MUST agree — reject divergence rather than let a
     // POST act on a session other than the one the header names.
+    // RFD §2.3: `Acp-Session-Id` ヘッダーと `sessionId` パラメータの両方がある場合は一致しなければならない。
+    // ヘッダーが示すのと別のセッションに POST が作用するのを許さず、不一致は拒否する。
     if (
       normalizedSessionHeader &&
       typeof params['sessionId'] === 'string' &&
@@ -2081,10 +2379,19 @@ export class AcpDispatcher {
         case 'authenticate':
           // HTTP transport authenticates via the daemon's bearer token
           // middleware; the ACP-level method is a success no-op.
+          // HTTP トランスポートはデーモンの Bearer トークンミドルウェアで認証済みなので、ACP レベルの
+          // authenticate メソッドは何もせず成功を返すだけ。
           this.replyConn(conn, id, {});
           return;
 
         case 'session/new': {
+          // 【補足】新規セッション作成。手順:
+          //  1. startupConfig / approvalMode / modelServiceId / `_meta` の希望セッション ID を検証。
+          //  2. Live 隔離ワークスペース・デーモン専用 source（agent / standalone / live）を拒否。
+          //  3. 希望 ID があれば admission（ID の予約）を取ってから bridge.spawnOrAttach() で子セッションを起動。
+          //  4. 所有権レシート付きで応答（configOptions/models/modes を含む）。配送結果に応じて所有権確定/巻き戻し。
+          //  5. finally で ID 予約を解放。
+          // 通知形式（id 無し）は応答で sessionId を返せないので拒否する。
           if (id === undefined) {
             writeStderrLine(
               'qwen serve: /acp session/new notification rejected',
@@ -2153,6 +2460,7 @@ export class AcpDispatcher {
           const sessionRuntime = this.getSessionRuntimeContext();
           // Same reservation as the REST route: only the daemon creates
           // agent-host and agent sessions.
+          // REST ルートと同じ予約: agent-host セッションと agent セッションを作れるのはデーモンだけ。
           if (isAgentSessionSourceType(params['sourceType'])) {
             conn.sendConn(
               error(
@@ -2222,6 +2530,9 @@ export class AcpDispatcher {
             // Always use sessionScope 'thread' regardless of client params.
             // The REST surface (POST /session) supports 'single' for
             // backward compat, but the ACP endpoint follows the standard.
+            // ACP 標準: session/new は必ず新しい独立したセッションを作らなければならない。
+            // クライアントのパラメータに関係なく常に sessionScope 'thread' を使う。
+            // REST 側（POST /session）は後方互換のため 'single' もサポートするが、ACP エンドポイントは標準に従う。
             const session = await sessionRuntime.bridge
               .spawnOrAttach({
                 workspaceCwd: cwd,
@@ -2243,6 +2554,10 @@ export class AcpDispatcher {
                 // applied to (a daemon-generated id otherwise leaves a
                 // listed, resumable phantom). Uncertain outcomes keep it:
                 // the close result is unknown.
+                // REST ルートに合わせる: 起動設定が確定的に拒否された場合、ライブセッションは既に閉じられているが、
+                // 起動時に永続化された記録は残っている。それを巻き戻して ID を再試行可能に保つ。その際、拒否が
+                // 実際に適用されたセッションを指定する（デーモンが生成した ID の場合、巻き戻さないと一覧に載って
+                // 再開もできる「幽霊」セッションが残る）。結果が不確実な場合は残す（close の結果が不明なため）。
                 const rejectedSessionId =
                   (isSessionStartupConfigError(error)
                     ? error.sessionId
@@ -2263,6 +2578,9 @@ export class AcpDispatcher {
                     // session stayed live) is a log line, not a throw —
                     // otherwise a permanently occupied id has no
                     // diagnostic at all.
+                    // REST ルートと同じ: 確定的な拒否でも呼び出し元にはそのエラーを返す義務があるので、巻き戻しが
+                    // 拒否された（セッションが生きたままだった）ことは throw せずログ 1 行に留める。ログすら無いと、
+                    // ID が永久に使用中になってしまった場合に診断の手がかりがまったく無い。
                     writeStderrLine(
                       `qwen serve: startup rejection recording rollback was inconclusive; the session id may stay occupied (${logSafe(rejectedSessionId)})`,
                     );
@@ -2305,6 +2623,8 @@ export class AcpDispatcher {
               // Build ACP-standard models/modes from configOptions.
               // configOptions carry model/mode as category-tagged entries;
               // the standard also expects top-level models/modes objects.
+              // configOptions から ACP 標準の models/modes を組み立てる。configOptions はモデル/モードを
+              // カテゴリ付きのエントリとして持つが、標準はトップレベルの models/modes オブジェクトも期待している。
               const models = this.extractModelState(configOptions);
               const modes = this.extractModeState(configOptions);
               this.replyOwnership(
@@ -2354,6 +2674,10 @@ export class AcpDispatcher {
 
         case 'session/load':
         case 'session/resume': {
+          // 【補足】既存セッションの読み込み（load: 履歴をリプレイ）/ 再開（resume）。
+          // 旧形式 standalone セッションなら standaloneSessionService の互換復元を使い、それ以外は
+          // ID 予約 → アーカイブ調整役の共有ロック下で永続化済みセッションを検証・復元する。
+          // close 中のセッション、接続破棄、所有権の差し替えなど多数の競合（race）を個別に処理している。
           if (id === undefined) {
             writeStderrLine(`qwen serve: /acp ${method} notification rejected`);
             return;
@@ -2385,12 +2709,18 @@ export class AcpDispatcher {
           // Reject if a session/close for this id is in flight — otherwise the
           // close's `finally` teardown would destroy the session we're about
           // to load (TOCTOU). Client should retry after the close settles.
+          // この id に対する session/close が実行中なら拒否する。そうしないと close の `finally` での後片付けが、
+          // これから読み込むセッションを破棄してしまう（TOCTOU: チェック時点と使用時点の不一致）。
+          // クライアントは close が終わってから再試行すべき。
           if (conn.closingSessions.has(sessionId)) {
             if (id !== undefined) {
               // The client's params are valid — the rejection is a server-side
               // timing race against an in-flight close, so use INTERNAL_ERROR
               // (-32603), not INVALID_PARAMS, to signal a transient/retryable
               // condition rather than a permanent parameter fault.
+              // クライアントのパラメータは正しく、拒否の理由は実行中の close とのサーバー側のタイミング競合である。
+              // そのため INVALID_PARAMS ではなく INTERNAL_ERROR（-32603）を使い、恒久的なパラメータ不正ではなく
+              // 一時的で再試行可能な状態であることを示す。
               conn.sendConn(
                 error(
                   id,
@@ -2475,6 +2805,9 @@ export class AcpDispatcher {
             // of a caller id contends on one key), so the request spelling
             // alone covers the raw-spelled batch delete/archive/unarchive
             // locks (parity with the REST restore handler).
+            // 調整役（coordinator）はロックキーを正規化する（呼び出し元 ID の大文字小文字違いはすべて同じキーで競合する）。
+            // そのためリクエストの綴りだけで、生の綴りで取られる一括 delete/archive/unarchive のロックもカバーできる
+            // （REST の復元ハンドラーと同等）。
             const restoreInRuntime = () =>
               this.archiveCoordinator.runSharedMany([sessionId], async () => {
                 assertGenerationOpen?.();
@@ -2503,6 +2836,8 @@ export class AcpDispatcher {
                 // Re-seed the persisted parent lineage so a restored sub-session
                 // still reports its parent over the ACP transport (parity with the
                 // REST restore handler); the bridge creates the entry without it.
+                // 永続化された親子関係（lineage）を再投入し、復元したサブセッションが ACP トランスポート上でも
+                // 親を報告できるようにする（REST の復元ハンドラーと同等）。ブリッジはこれ抜きでエントリを作るため。
                 const metadata = this.liveSessionIsolation
                   ? await readLoadableLiveConversationMetadata(
                       storageSessionId,
@@ -2513,6 +2848,8 @@ export class AcpDispatcher {
                 // isolated Conversations surface (parity with the REST
                 // restore handler); generic restores keep loading legacy
                 // transcripts that carry the reserved source string.
+                // 予約済みの standalone source は、隔離された Conversations 画面でのみ隠す（REST の復元ハンドラーと同等）。
+                // 汎用の復元では、予約 source 文字列を持つ旧形式のトランスクリプトも引き続き読み込む。
                 if (
                   metadata === undefined ||
                   (this.liveSessionIsolation !== undefined &&
@@ -2528,6 +2865,8 @@ export class AcpDispatcher {
                 // Agent-source sessions strip their source as the REST restore
                 // does: a restore is a person reading history, and keeping the
                 // source would let the load stand in for a dispatched run.
+                // agent source のセッションは、REST の復元と同様に source を取り除く。復元とは人が履歴を読む行為であり、
+                // source を残すと、その load がディスパッチされた実行の代わりとして扱われてしまう。
                 const restoreMetadata =
                   (this.liveSessionIsolation === undefined &&
                     isReservedStandaloneSessionSource(metadata)) ||
@@ -2539,6 +2878,9 @@ export class AcpDispatcher {
                 // materialize/discard call site keys it the same way. Hashing
                 // the persisted spelling here would strand a restored
                 // mixed-case session in a directory no later call can find.
+                // 専用ディレクトリはライブエントリに属し、ブリッジはそれを正規化済み ID で登録する。そのため他の
+                // materialize/discard 呼び出しもすべて同じキーを使う。ここで永続化時の綴りでハッシュを取ると、
+                // 大文字小文字が混在する復元セッションが、後の呼び出しから見つけられないディレクトリに取り残される。
                 const liveConversationCwd = this.liveSessionIsolation
                   ? await this.liveSessionIsolation.materializeConversationDirectory(
                       sessionId,
@@ -2565,6 +2907,10 @@ export class AcpDispatcher {
                 // Live creation and cold restore reserve this relocation before
                 // returning an id that can be prompted. An active entry has
                 // therefore already crossed the same isolation boundary.
+                // ライブ作成とコールドリストアは、プロンプト可能な ID を返す前にこの移設（relocation）を確保する。
+                // したがって、アクティブなエントリは既に同じ隔離境界を越えている。
+                // 【補足】以下、プロンプト実行中なら cwd が隔離ディレクトリであることだけ確認し、そうでなければ
+                // changeSessionCwd() で隔離ディレクトリへ移す。失敗時は detach/kill で後始末してからエラーを再送出する。
                 if (liveConversationCwd === undefined) {
                   return session;
                 }
@@ -2580,6 +2926,7 @@ export class AcpDispatcher {
                     }
                   } catch {
                     // Preserve the isolation error. Never kill an active owner.
+                    // 隔離エラーのほうを優先して残す。アクティブな所有者を kill してはならない。
                   }
                   throw new Error(
                     'Active Live session is outside its isolated conversation directory.',
@@ -2617,11 +2964,14 @@ export class AcpDispatcher {
                     }
                   } catch {
                     // Preserve the relocation error.
+                    // 移設エラーのほうを優先して残す（後始末の失敗は無視する）。
                   }
                   throw error;
                 }
                 return session;
               });
+            // 【補足】`??=` は「左辺が null/undefined のときだけ代入」する演算子。旧形式 standalone の互換復元で
+            // 既に restored が得られていれば、通常の復元処理は実行しない。
             restored ??= await runWithWorkspaceRuntimeStorage(
               sessionRuntime,
               restoreInRuntime,
@@ -2639,6 +2989,7 @@ export class AcpDispatcher {
             try {
               assertGenerationOpen?.();
               // ACP standard: load/resume response includes configOptions + models + modes
+              // ACP 標準: load/resume の応答には configOptions・models・modes を含める。
               const loadConfigOptions = await this.configOptionsFor(
                 sessionId,
                 sessionRuntime.bridge,
@@ -2668,6 +3019,8 @@ export class AcpDispatcher {
               // Teardown raced the restore — the connection was destroyed, a
               // close is in flight, or the previously-owned binding was
               // replaced while the restore response was being assembled.
+              // 後片付け（teardown）が復元と競合した: 復元応答を組み立てている間に、接続が破棄された、
+              // close が実行中になった、または以前所有していたバインディングが置き換えられた。
               const closeRaced = conn.closingSessions.has(sessionId);
               const replayArmRaced =
                 !conn.destroyed &&
@@ -2680,6 +3033,8 @@ export class AcpDispatcher {
                 // Connection-still-alive close race → tell the client to retry.
                 // Same rationale as the pre-await guard: a transient server-side
                 // race, so INTERNAL_ERROR (-32603), not INVALID_PARAMS.
+                // 接続はまだ生きているが close と競合した → クライアントに再試行を促す。await 前のガードと同じ理由で、
+                // 一時的なサーバー側の競合なので INVALID_PARAMS ではなく INTERNAL_ERROR（-32603）を使う。
                 if ((closeRaced || replayArmRaced) && !conn.destroyed) {
                   conn.sendConn(
                     error(
@@ -2748,6 +3103,9 @@ export class AcpDispatcher {
         }
 
         case 'session/list': {
+          // 【補足】ワークスペースのセッション一覧（ページング対応）。view/group/archiveState/parentSessionId/source で
+          // 絞り込み、server.ts の listWorkspaceSessionsForResponse() に委譲する（REST の一覧と同じ実装を共有）。
+          // 接続の abortSignal を渡し、接続が切れたら応答せずに終了する。
           const workspaceCwd = this.parseBoundWorkspaceParam(params);
           const cursor =
             typeof params['cursor'] === 'string' ? params['cursor'] : undefined;
@@ -2896,6 +3254,10 @@ export class AcpDispatcher {
           }
           // Close the ownership gate before the coordinator await so
           // concurrent closes from this connection cannot both reach the bridge.
+          // 調整役（coordinator）の await より前に所有権ゲートを閉じ、この接続からの同時 close が両方とも
+          // ブリッジに到達しないようにする。
+          // 【補足】close はまず排他ロックで試み、プロンプト実行中で共有ロックと衝突した場合は共有ロックで再試行する。
+          // 失敗時は、close が始まっていなければ所有権を戻し、始まっていたらセッションがまだ存在するかで判断する。
           conn.ownedSessions.delete(sessionId);
           conn.closingSessions.add(sessionId);
           let closeStarted = false;
@@ -2960,6 +3322,7 @@ export class AcpDispatcher {
 
         // ACP standard: session/fork — create a branched copy of an existing
         // session. Maps to bridge.branchSession().
+        // ACP 標準: session/fork — 既存セッションを分岐したコピーを作る。bridge.branchSession() に対応する。
         case 'session/fork': {
           if (id === undefined) {
             writeStderrLine(
@@ -3050,6 +3413,8 @@ export class AcpDispatcher {
             // Abort our local in-flight prompt controller too — cancelSession
             // tells the agent to wind down, but the HTTP-side `sendPrompt`
             // await must also be released so the session FIFO unblocks.
+            // ローカルで実行中のプロンプト用 AbortController も中断する。cancelSession はエージェントに終了を指示するが、
+            // HTTP 側の `sendPrompt` の await も解放しないと、セッションの FIFO（先入れ先出しキュー）が詰まったままになる。
             conn.sessions
               .get(sessionId)
               ?.promptAbort?.abort(getPromptCancelAbortReason(params['_meta']));
@@ -3057,6 +3422,8 @@ export class AcpDispatcher {
               sessionId,
               // Forward client-supplied cancel fields (reason/context) while
               // force-stamping sessionId — mirrors the REST surface.
+              // クライアントが指定した cancel 用フィールド（reason/context）は転送しつつ、sessionId は強制的に上書きする
+              // （REST 側と同じ）。
               { ...params, sessionId } as Parameters<
                 HttpAcpBridge['cancelSession']
               >[1],
@@ -3064,12 +3431,17 @@ export class AcpDispatcher {
             );
             // `session/cancel` is normally a notification (no id), but answer
             // the request-form so a client that sent an id isn't left hanging.
+            // `session/cancel` は通常は通知（id 無し）だが、id 付きのリクエスト形式にも応答し、
+            // id を送ったクライアントが待たされ続けないようにする。
             if (id !== undefined) this.replySession(conn, sessionId, id, {});
           });
           return;
         }
 
         case 'session/prompt': {
+          // 【補足】ユーザー入力（プロンプト）を LLM エージェントへ送る中心的なメソッド。所有権確認・共有ロック・
+          // 入力検証の後、handlePrompt() でブリッジの sendPrompt() を呼ぶ。応答（stopReason 等）は
+          // セッションストリームへ、途中経過（ストリーミング出力）は pumpSessionEvents() 経由で届く。
           const sessionId = String(params['sessionId'] ?? '');
           await this.withMutableOwned(conn, sessionId, id, async () => {
             validatePrompt(params);
@@ -3079,6 +3451,13 @@ export class AcpDispatcher {
         }
 
         case 'session/permission': {
+          // 【補足】権限要求（ツール実行の許可など）への投票を、Qwen のスコープ付きメソッドとして受け付ける。
+          // （JSON-RPC 応答として返す旧経路は resolveClientResponse()。）手順:
+          //  1. requestId と outcome を検証（400）。
+          //  2. レジストリから保留エントリを requestId で検索し、sessionId の不一致（409）や未登録（404）を判定。
+          //  3. この接続がセッションを所有しているか確認（403）。
+          //  4. bridge.respondToSessionPermission() で投票。権限系の例外は REST と同じ HTTP ステータスに写像。
+          //  5. 成功したら投票した接続自身の保留エントリだけを削除する。
           const requestId =
             typeof params['requestId'] === 'string' ? params['requestId'] : '';
           if (!requestId) {
@@ -3086,6 +3465,8 @@ export class AcpDispatcher {
             // prompt is otherwise undebuggable from the server side (the
             // legacy `resolveClientResponse` path logs its vote/cancel
             // failures the same way).
+            // 以下の失敗パターンはすべて stderr にログを出す。そうしないと、止まったままの権限プロンプトをサーバー側から
+            // デバッグできない（旧来の `resolveClientResponse` 経路も投票/キャンセルの失敗を同様にログしている）。
             writeStderrLine(
               `qwen serve: /acp session/permission rejected: \`requestId\` is required`,
             );
@@ -3107,6 +3488,9 @@ export class AcpDispatcher {
             // the same `{ httpStatus }` envelope as every other error path in
             // this handler — the outer dispatcher catch would otherwise emit a
             // plain INVALID_PARAMS with no httpStatus for SDK callers.
+            // 検証時の throw をここで構造化された 400 に写像し、このハンドラーの他のエラー経路と同じ `{ httpStatus }`
+            // の形にする。そうしないと外側のディスパッチャの catch が、SDK 呼び出し元向けの httpStatus を持たない
+            // ただの INVALID_PARAMS を出してしまう。
             if (err instanceof AcpParamError) {
               writeStderrLine(
                 `qwen serve: /acp session/permission invalid params (requestId ${logSafe(requestId)}): ${logSafe(err.message)}`,
@@ -3134,6 +3518,10 @@ export class AcpDispatcher {
           // through to `sessionIdParam`, which (a) routed `requireOwned` and
           // the bridge vote at the wrong session and (b) left the real pending
           // entry to leak until teardown. Reject the mismatch explicitly.
+          // グローバルに一意な `requestId` だけで検索し、クライアントの `sessionId` はルーティングに信用せず、保留エントリと
+          // 突き合わせて検証する。以前は `sessionId` が一致しないと `sessionIdParam` にフォールスルーし、(a) `requireOwned`
+          // とブリッジへの投票が誤ったセッションに向かい、(b) 本物の保留エントリが teardown までリークしていた。
+          // 不一致は明示的に拒否する。
           const pendingRef = this.registry?.findPendingPermission(requestId);
           if (
             sessionIdParam &&
@@ -3162,6 +3550,11 @@ export class AcpDispatcher {
           // reports the bridge's `false` as a thrown 409, whereas
           // DaemonClient/REST treat a missing request as `404 → false` (not an
           // exception). Reserve 409 for a present entry the bridge still rejects.
+          // レジストリが使える場合は、投票の前にレジストリでのヒットを必須とする。スコープ付きの `session/permission` ルートでは
+          // `sessionIdParam` が常に設定されているので、ヒットしなかった場合（不明/古い/解決済みの要求）に `sessionIdParam` と
+          // ブリッジへフォールスルーしてはならない。そうするとブリッジの `false` が throw された 409 として報告されるが、
+          // DaemonClient/REST は要求が無い場合を `404 → false`（例外ではない）として扱う。409 は「エントリは存在するが
+          // ブリッジがそれでも拒否した」場合のために取っておく。
           if (this.registry && !pendingRef) {
             writeStderrLine(
               `qwen serve: /acp session/permission vote dropped: no pending request for requestId ${logSafe(requestId)}`,
@@ -3178,6 +3571,7 @@ export class AcpDispatcher {
           }
           // The pending entry's own session is authoritative; fall back to the
           // client's `sessionId` only when there is no registry to consult.
+          // 保留エントリ自身のセッションを正とする。参照できるレジストリが無いときだけクライアントの `sessionId` を使う。
           const sessionId = pendingRef?.req.sessionId ?? sessionIdParam;
           if (!sessionId) {
             writeStderrLine(
@@ -3199,6 +3593,10 @@ export class AcpDispatcher {
           // failures by `error.data.httpStatus`, and this is the likeliest
           // cross-connection failure (right session header, no `session/new` on
           // this connection).
+          // 共通の `requireOwned` ではなくインラインで所有権を確認し、拒否時にもこのハンドラーの他のエラー経路と同じ
+          // `{ httpStatus }` の形を付ける。SDK 呼び出し元は権限投票の失敗を `error.data.httpStatus` で分類しており、
+          // これは接続をまたいだ失敗として最も起こりやすいケース（セッションヘッダーは正しいが、この接続で
+          // `session/new` をしていない）だからである。
           if (!conn.ownsSession(sessionId)) {
             writeStderrLine(
               `qwen serve: /acp session/permission vote rejected: session ${logSafe(sessionId)} not owned by this connection (requestId ${logSafe(requestId)})`,
@@ -3229,6 +3627,9 @@ export class AcpDispatcher {
             // internal error from the outer dispatcher catch: a forged optionId
             // is a 400 (the requestId is known, the option isn't), a
             // policy-denied vote is a 403 (well-formed, authenticated, refused).
+            // REST の `sendPermissionVoteError` に合わせ、ACP SDK の呼び出し元が通常の権限結果について、外側の
+            // ディスパッチャ catch による汎用の内部エラーではなく同じ形を受け取れるようにする。偽造された optionId は
+            // 400（requestId は既知だが option が不明）、ポリシーで拒否された投票は 403（形式も認証も正しいが拒否）。
             if (err instanceof InvalidPermissionOptionError) {
               writeStderrLine(
                 `qwen serve: /acp session/permission invalid option (${logSafe(sessionId)}, requestId ${logSafe(requestId)}): ${logSafe(err.message)}`,
@@ -3266,6 +3667,8 @@ export class AcpDispatcher {
               // Operator's settings name a policy whose mediator hasn't landed
               // in this build. 501 (not 500) so the SDK can say "daemon older
               // than your settings expect; upgrade".
+              // 運用者の設定が、このビルドにはまだ仲介役（mediator）が入っていないポリシーを指定している。500 ではなく
+              // 501 にすることで、SDK が「デーモンが設定の想定より古いのでアップグレードして」と伝えられる。
               writeStderrLine(
                 `qwen serve: /acp session/permission policy not implemented (${logSafe(sessionId)}, requestId ${logSafe(requestId)}): ${logSafe(err.message)}`,
               );
@@ -3284,6 +3687,8 @@ export class AcpDispatcher {
               // Agent/daemon contract violation (agent's option set includes
               // the cancel sentinel), not a client mistake — 500 with a stable
               // code so the SDK can distinguish it from unrelated internals.
+              // エージェントとデーモンの契約違反（エージェントの選択肢にキャンセル用の番兵値＝sentinel が含まれている）であり、
+              // クライアントのミスではない。安定したコード付きの 500 にして、SDK が無関係な内部エラーと区別できるようにする。
               writeStderrLine(
                 `qwen serve: /acp session/permission cancel-sentinel collision (${logSafe(sessionId)}, requestId ${logSafe(requestId)}): ${logSafe(err.message)}`,
               );
@@ -3305,6 +3710,10 @@ export class AcpDispatcher {
             // entry only if the cancel landed, else keep it for teardown to
             // retry) — then rethrow so the outer dispatcher catch maps the
             // error for the wire.
+            // 本当に想定外のブリッジ/sessionCtx の失敗: 仲介役（mediator）がエージェントのプロンプトをブロックしたまま
+            // 残っているかもしれない。旧来の `resolveClientResponse` 経路と同様に、フォールバックとしてキャンセルし
+            // （キャンセルが通った場合だけエントリを削除し、そうでなければ teardown での再試行のために残す）、
+            // その後エラーを再 throw して外側のディスパッチャ catch で通信用のエラーに写像させる。
             writeStderrLine(
               `qwen serve: /acp session/permission vote failed (${logSafe(sessionId)}, requestId ${logSafe(requestId)}): ${logSafe(errMsg(err))}`,
             );
@@ -3313,6 +3722,9 @@ export class AcpDispatcher {
             // originator. Deleting the originator's entry would stall a quorum
             // still waiting on its vote. If the voter has no own entry, leave
             // everything for teardown.
+            // 投票した接続自身のエントリだけを削除する（成功時の経路と一貫させる）。`pendingRef` は兄弟や発行元の
+            // エントリかもしれないので決して消さない。発行元のエントリを消すと、その投票をまだ待っている quorum が
+            // 止まってしまう。投票者が自分のエントリを持っていなければ、すべて teardown に任せる。
             if (
               !pendingRef?.req.backgroundWorkflowApproval &&
               this.cancelAbandonedPermission(
@@ -3333,6 +3745,11 @@ export class AcpDispatcher {
             // would (a) conflate "no pending entry" with "bridge rejected a
             // present vote" and (b) make a legitimate retry on another
             // connection fail with a misleading "no pending" error.
+            // ブリッジの仲介役には解決すべき未処理の要求が無かった（既に投票/キャンセル済み。例: 重複投票や競合する投票）。
+            // ここでレジストリのエントリを削除してはならない。旧来の `resolveClientResponse` の契約に合わせ、teardown の
+            // `abandonPendingForSession` が仲介役を解放するまで残す。今削除すると、(a)「保留エントリが無い」と
+            // 「存在する投票をブリッジが拒否した」を混同し、(b) 別の接続からの正当な再試行が「保留が無い」という
+            // 誤解を招くエラーで失敗してしまう。
             writeStderrLine(
               `qwen serve: /acp session/permission vote not accepted by bridge (${logSafe(sessionId)}, requestId ${logSafe(requestId)})`,
             );
@@ -3360,10 +3777,17 @@ export class AcpDispatcher {
           // co-owner's still-needed outbound request and could stall the quorum
           // until timeout/teardown. A cross-connection voter that never streamed
           // the request has no own entry — leave the originator's for teardown.
+          // この要求について、投票した接続「自身の」保留エントリだけを削除する。レジストリ全体での最初の一致
+          // （`pendingRef`）は兄弟接続のものかもしれないので消さない。合意ポリシーでは `respondToSessionPermission`
+          // が途中経過の「記録済み」投票でも true を返すので、ここで兄弟のエントリを消すと共同所有者のまだ必要な
+          // 送信要求が失われ、タイムアウト/teardown まで quorum が止まり得る。要求をストリームで受け取っていない
+          // 別接続からの投票者は自分のエントリを持たないので、発行元のエントリは teardown に任せる。
           this.dropOwnPendingPermission(conn, requestId);
           // Log the success too (every failure branch logs): an operator
           // grepping a stuck prompt can then tell "vote accepted here" apart
           // from "vote never arrived" or "vote landed on another connection".
+          // 成功もログに残す（失敗の分岐はすべてログしている）。止まったプロンプトを grep する運用者が、
+          // 「ここで投票が受理された」と「投票が届かなかった」「別の接続で投票された」を区別できる。
           writeStderrLine(
             `qwen serve: /acp session/permission vote accepted (${logSafe(sessionId)}, requestId ${logSafe(requestId)}, connection ${logSafe(conn.connectionId.slice(0, 8))})`,
           );
@@ -3374,6 +3798,10 @@ export class AcpDispatcher {
         // STANDARD method (SDK 0.14.1, non-`unstable_`): model + mode live
         // here under categories `model`/`mode`, routed to the existing bridge
         // setters. Replaces the old vendor `_qwen/session/set_model`.
+        // 標準メソッド（SDK 0.14.1、`unstable_` ではない）: モデルとモードはここでカテゴリ `model`/`mode` として扱い、
+        // 既存のブリッジのセッターへ振り分ける。旧来のベンダー拡張 `_qwen/session/set_model` を置き換えるもの。
+        // 【補足】configId ごとに model → setSessionModel、mode → setSessionApprovalMode（承認モード）、
+        // workflow_mode → ワークフローモードの on/off に振り分ける。それ以外の id は明示的にエラーにする。
         case 'session/set_config_option': {
           const sessionId = String(params['sessionId'] ?? '');
           await this.withMutableOwned(conn, sessionId, id, async () => {
@@ -3382,6 +3810,7 @@ export class AcpDispatcher {
             const ctx = this.sessionCtx(conn, sessionId, loopback);
             // Validate value at the boundary like REST (empty/null is rejected
             // rather than forwarded as "" to the bridge).
+            // REST と同様に境界で値を検証する（空や null は "" としてブリッジへ転送せずに拒否する）。
             if (typeof rawValue !== 'string' || rawValue.length === 0) {
               if (id !== undefined) {
                 this.replySession(
@@ -3474,6 +3903,8 @@ export class AcpDispatcher {
             } else {
               // Ids advertised by raw-state surfaces but unroutable here
               // (e.g. reasoning_effort) must fail loud, not fall into mode.
+              // 生の状態を返す経路では広告されるが、ここではルーティングできない id（例: reasoning_effort）は、
+              // mode として扱ってしまわずに明確にエラーにしなければならない。
               if (id !== undefined) {
                 this.replySession(
                   conn,
@@ -3490,6 +3921,7 @@ export class AcpDispatcher {
               return;
             }
             // Response returns the updated config option set (per ACP).
+            // 応答では更新後の設定項目一式を返す（ACP 仕様どおり）。
             const configOptions = await this.configOptionsFor(sessionId);
             assertGenerationOpen?.();
             this.replySession(conn, sessionId, id, { configOptions });
@@ -3499,6 +3931,8 @@ export class AcpDispatcher {
 
         // ACP standard: session/set_mode — dedicated method for mode changes.
         // Maps to the same bridge call as set_config_option with configId='mode'.
+        // ACP 標準: session/set_mode — モード変更専用のメソッド。configId='mode' の set_config_option と同じ
+        // ブリッジ呼び出しに対応する（ただしこちらは persist しない）。
         case 'session/set_mode': {
           const sessionId = String(params['sessionId'] ?? '');
           if (!sessionId) {
@@ -3541,6 +3975,8 @@ export class AcpDispatcher {
         // ACP standard (unstable): session/set_model — dedicated method for
         // model changes. Maps to the same bridge call as set_config_option
         // with configId='model'.
+        // ACP 標準（unstable）: session/set_model — モデル変更専用のメソッド。configId='model' の
+        // set_config_option と同じブリッジ呼び出しに対応する。
         case 'session/set_model': {
           const sessionId = String(params['sessionId'] ?? '');
           if (!sessionId) {
@@ -3575,6 +4011,8 @@ export class AcpDispatcher {
           return;
         }
 
+        // 【補足】ここから `_qwen/session/*` の独自拡張。heartbeat はクライアントの生存通知（アイドル回収の延長）。
+        // context / supported_commands は、SSH・未信頼ワークスペースではワークフロー関連情報を伏せて（redact）返す。
         case `${QWEN_METHOD_NS}session/heartbeat`: {
           const sessionId = String(params['sessionId'] ?? '');
           if (!this.requireOwned(conn, sessionId, id)) return;
@@ -3620,6 +4058,8 @@ export class AcpDispatcher {
           // Same gate as the REST metadata routes: the id becomes a sidecar
           // path component (upsertSessionPr's mkdir + JSON write), so reject
           // separator-bearing spellings before any sidecar I/O.
+          // REST のメタデータルートと同じゲート: id はサイドカーファイルのパス要素になる（upsertSessionPr の mkdir と
+          // JSON 書き込み）ので、サイドカーの I/O より前に、パス区切り文字を含む綴りを拒否する（パストラバーサル対策）。
           if (!isValidSessionId(sessionId)) {
             throw new AcpParamError('`sessionId` must be a valid session id');
           }
@@ -3640,6 +4080,12 @@ export class AcpDispatcher {
             // is best-effort: readSessionPrs rethrows non-ENOENT I/O errors
             // (EISDIR/EACCES/EIO), and an unreadable sidecar must degrade the
             // event's history, not block a pr-less rename.
+            // ブリッジのエントリはデーモン再起動、close/reload、archive/restore のたびに prs（PR 紐付け）無しで作り直され、
+            // ブリッジ自体はストレージを知らない。そのため変更の前に、永続化された紐付け履歴を読み込んで反映（hydrate）する。
+            // そうしないと応答と `session_metadata_updated` イベントの両方が、このデーモン稼働中の紐付けだけを返し、
+            // それ以前のものを黙って落としてしまう。読み込みはベストエフォート: readSessionPrs は ENOENT 以外の I/O エラー
+            // （EISDIR/EACCES/EIO）を再 throw するが、読めないサイドカーはイベントの履歴を劣化させるだけにとどめ、
+            // PR を伴わない名前変更を妨げてはならない。
             let hydratedPrs: Awaited<ReturnType<typeof readSessionPrs>>;
             try {
               hydratedPrs = await readSessionPrs(
@@ -3666,6 +4112,10 @@ export class AcpDispatcher {
               // PR — the bridge echoes `prs` whenever any binding exists, so
               // a displayName-only rename must not re-upsert (it would
               // refresh createdAt and could evict an older entry early).
+              // ブリッジは紐付けをライブメモリにしか保持しないので、デーモン再起動後も残るようサイドカーとして永続化する
+              // （REST のメタデータルートと同じ）。この呼び出しが実際に PR を紐付けた場合だけ実行する。ブリッジは何らかの
+              // 紐付けがあれば常に `prs` を返すので、displayName だけの名前変更で再 upsert してはならない
+              // （createdAt が更新され、古いエントリが早く追い出され得る）。
               const boundPr = metadata['pr'];
               if (
                 isObject(boundPr) &&
@@ -3675,6 +4125,7 @@ export class AcpDispatcher {
                 const boundState = boundPr['state'];
                 // The bridge validated the shape above; a role it accepted
                 // persists, an absent one preserves the known role.
+                // 形式は上でブリッジが検証済み。ブリッジが受け入れた role は永続化し、無ければ既知の role を保持する。
                 const boundRole = boundPr['role'];
                 const persistedPrs = (
                   await upsertSessionPr(
@@ -3702,9 +4153,13 @@ export class AcpDispatcher {
                 // sidecar caps by provenance authority — past the cap the
                 // two stores evict different entries, and every later
                 // event would serve the diverged list.
+                // ライブエントリを、正となる永続化済みリストに合わせる。ブリッジのマージは位置で上限を切るが、サイドカーは
+                // 出所の権威（provenance authority）で上限を切る。上限を超えると 2 つのストアが別々のエントリを追い出し、
+                // 以後のすべてのイベントが食い違ったリストを返すことになる。
                 this.bridge.setSessionPrs?.(sessionId, persistedPrs);
                 // Reply with the authoritative persisted list, mirroring the
                 // REST metadata routes.
+                // REST のメタデータルートと同様に、正となる永続化済みリストで応答する。
                 result = { ...result, prs: persistedPrs };
               }
             } finally {
@@ -3722,6 +4177,8 @@ export class AcpDispatcher {
           }
           // Organization is workspace-scoped UI state. It can target persisted or
           // archived sessions without a live ACP owner, matching the REST route.
+          // 整理情報（ピン留め・グループ・色）はワークスペース単位の UI 状態である。REST ルートと同様に、ライブな ACP 所有者が
+          // いない永続化済み/アーカイブ済みのセッションも対象にできる（そのため requireOwned は使わない）。
           if ('isPinned' in params && typeof params['isPinned'] !== 'boolean') {
             throw new AcpParamError('`isPinned` must be a boolean');
           }
@@ -3781,6 +4238,8 @@ export class AcpDispatcher {
           return;
         }
 
+        // 【補足】セッショングループ（サイドバー等でセッションをまとめる単位）の CRUD。変更系は一覧キャッシュを
+        // 無効化し、カタログのリビジョンを進めてクライアントに再取得を促す。
         case `${QWEN_METHOD_NS}workspace/session_groups/list`: {
           const workspaceCwd = this.parseBoundWorkspaceParam(params);
           const groups =
@@ -3836,6 +4295,7 @@ export class AcpDispatcher {
             );
           // A delete that reports `deleted: false` changed nothing and must
           // not advance the catalog version.
+          // `deleted: false` を報告した削除は何も変えていないので、カタログのバージョンを進めてはならない。
           if (deleted) {
             this.invalidateSessionListsAndMarkCatalog(['active', 'archived']);
           }
@@ -3844,6 +4304,9 @@ export class AcpDispatcher {
           return;
         }
 
+        // 【補足】以下 5 つはワークスペース状態の読み取り（MCP/スキル/プロバイダー/環境/事前チェック）。
+        // DaemonWorkspaceService に委譲し、await 後に assertGenerationOpen() で世代が変わっていないことを
+        // 確認してから応答する（応答中にランタイムが差し替わった場合の古いデータ返却を防ぐ）。
         case `${QWEN_METHOD_NS}workspace/mcp`:
           {
             const result = await this.workspace.getWorkspaceMcpStatus(
@@ -3922,6 +4385,8 @@ export class AcpDispatcher {
           return;
         }
 
+        // 【補足】ワークスペース信頼（folder trust）の変更要求。desiredState と reason を検証し、
+        // folder trust 機能自体が無効なら INVALID_REQUEST。実際の変更はワークスペースサービス側が行う。
         case `${QWEN_METHOD_NS}workspace/trust/request`: {
           const desiredState = params['desiredState'];
           if (desiredState !== 'trusted' && desiredState !== 'untrusted') {
@@ -3995,6 +4460,8 @@ export class AcpDispatcher {
           assertGenerationOpen?.();
           // No post-write assert: a grant that lands replaces this very
           // generation, so the guard closing is the success signal.
+          // 書き込み後の assert は行わない。信頼付与が反映されるとまさにこの世代が置き換わるので、ガードが閉じること
+          // 自体が成功のシグナルになる（ここで assert すると成功時に必ずエラーになってしまう）。
           const result = await this.workspace.grantWorkspaceTrust(ctx);
           this.replyConn(conn, id, result as unknown);
           return;
@@ -4009,6 +4476,9 @@ export class AcpDispatcher {
           return;
         }
 
+        // 【補足】権限ルール（allow/ask/deny）の設定。scope（user/workspace）と ruleType を検証し、
+        // 既存ルールを読み込んだうえで normalizePermissionRules() で正規化・検証してから保存する。
+        // 未信頼ワークスペースではワークスペース設定を読み込まない（skipWorkspaceSettings）。
         case `${QWEN_METHOD_NS}workspace/permissions/set`: {
           const scope = params['scope'];
           if (scope !== 'user' && scope !== 'workspace') {
@@ -4117,6 +4587,9 @@ export class AcpDispatcher {
           return;
         }
 
+        // 【補足】GitHub 連携（ワークフローファイル等）のセットアップ。ユーザーの明示的同意（consent: true）が必須。
+        // ファイル書き込みは世代ガード付きの fileOps 経由で行い、完了したらワークスペースイベントを publish する。
+        // エラーメッセージや部分結果は sanitize（ワークスペースの絶対パス等を除去）してから返す。
         case `${QWEN_METHOD_NS}workspace/setup-github`: {
           if (params['consent'] !== true) {
             if (id !== undefined) {
@@ -4261,6 +4734,7 @@ export class AcpDispatcher {
         }
 
         // ── Wave 1+2: ACP/REST parity methods ───────────────────────
+        // ── 第 1 弾 + 第 2 弾: REST と同等の機能を ACP でも提供するメソッド群 ──
 
         case `${QWEN_METHOD_NS}session/recap`: {
           const sessionId = String(params['sessionId'] ?? '');
@@ -4274,6 +4748,7 @@ export class AcpDispatcher {
           return;
         }
 
+        // 【補足】btw（"by the way"）: 進行中の会話とは別に、セッション文脈を使って脇道の質問に答えさせる機能【推測】。
         case `${QWEN_METHOD_NS}session/btw`: {
           const sessionId = String(params['sessionId'] ?? '');
           await this.withMutableOwned(conn, sessionId, id, async () => {
@@ -4304,6 +4779,8 @@ export class AcpDispatcher {
           return;
         }
 
+        // 【補足】セッションの作業ディレクトリでシェルコマンドを直接実行する。デーモン設定で有効化されている場合のみ使え、
+        // 実行内容（先頭 120 文字）は監査用に stderr へ記録する。中断にはバインディングの AbortSignal を使う。
         case `${QWEN_METHOD_NS}session/shell`: {
           const sessionId = String(params['sessionId'] ?? '');
           if (!this.sessionShellCommandEnabled) {
@@ -4381,6 +4858,8 @@ export class AcpDispatcher {
             // Same fail-closed shape as the workflow control surfaces:
             // opting in here leaks strictly more than the redacted
             // supported-commands surface on an untrusted workspace.
+            // ワークフロー制御系と同じ fail-closed（疑わしいときは閉じる）の形。未信頼ワークスペースでここをオプトイン
+            // させると、伏せ字済みの supported-commands より厳密に多くの情報が漏れてしまう。
             includeWorkflows:
               this.isWorkspaceTrusted() && params['includeWorkflows'] === true,
           });
@@ -4452,6 +4931,8 @@ export class AcpDispatcher {
           return;
         }
 
+        // 【補足】バックグラウンドタスク（サブエージェント/シェル/モニター/ワークフロー/cron）の取り消し。
+        // source は kind=cron のときだけ有効。未信頼ワークスペースのワークフローは操作させず reason: 'disabled' を返す。
         case `${QWEN_METHOD_NS}session/tasks/cancel`: {
           const sessionId = String(params['sessionId'] ?? '');
           await this.withMutableOwned(conn, sessionId, id, async () => {
@@ -4602,6 +5083,8 @@ export class AcpDispatcher {
           }
           // Same fail-closed shape as the redacted supported-commands list:
           // an untrusted workspace never reads workflow scripts.
+          // 伏せ字済みの supported-commands 一覧と同じ fail-closed の形: 未信頼ワークスペースではワークフロースクリプトを
+          // 一切読まない（workflow: null を返す）。
           const result = this.isWorkspaceTrusted()
             ? await this.bridge.getSessionSavedWorkflow(sessionId, name)
             : { v: 1, sessionId, name, workflow: null };
@@ -4665,6 +5148,8 @@ export class AcpDispatcher {
           return;
         }
 
+        // 【補足】ワークスペースのメモリ（コンテキストファイル。例: QWEN.md）への書き込み。上限 1MB、
+        // scope は workspace/global、mode は append/replace。内容が変わった場合だけ memory_changed イベントを配信する。
         case `${QWEN_METHOD_NS}workspace/memory/write`: {
           const content = params['content'];
           if (typeof content !== 'string') {
@@ -4750,11 +5235,16 @@ export class AcpDispatcher {
               });
             } catch {
               /* best-effort */
+              // ベストエフォート: イベント配信に失敗しても、本体の処理結果（既に応答済み）には影響させない。
             }
           }
           return;
         }
 
+        // 【補足】managed memory（LLM が管理する長期記憶）への remember / forget / dream は、いずれも
+        // workspaceRememberLane（非同期タスクレーン）にタスクとして積み、即座にタスク情報を返す「非同期ジョブ」方式。
+        // クライアントは対応する `.../get` メソッドで taskId を指定して進捗・結果をポーリングする。
+        // dream は記憶の整理・統合処理【推測】。エラーは extractRememberErrorCode() で公開用コードに変換して返す。
         case `${QWEN_METHOD_NS}workspace/memory/remember`: {
           const content = params['content'];
           if (typeof content !== 'string' || !content.trim()) {
@@ -5061,6 +5551,12 @@ export class AcpDispatcher {
           return;
         }
 
+        // 【補足】ここから `_qwen/file/*`（ワークスペース内ファイル操作）。共通パターン:
+        //  1. fsFactory.forRequest() でリクエスト単位のファイルシステム（監査用に route/clientId を記録）を得る。
+        //  2. fs.resolve(path, 'read'|'write') でワークスペース外へのパス脱出（パストラバーサル）等を検査して解決する。
+        //     失敗は FsError として throw され、toRpcError() で INVALID_PARAMS + errorKind/hint になる。
+        //  3. 読み取り系は件数/バイト数の上限を設け、超過分は truncated として切り詰める。
+        //  4. 書き込み系（write/edit）は TRUSTED_WORKSPACE_METHODS に属し、書き込み後に世代ガードを確認する。
         case `${QWEN_METHOD_NS}file/read`: {
           const p = String(params['path'] ?? '');
           if (!p) {
@@ -5260,6 +5756,7 @@ export class AcpDispatcher {
           });
           const resolved = await fs.resolve(p, 'read');
           const MAX_LIST = 2000;
+          // 【補足】上限 + 1 件を要求し、1 件多く返ってきたら「まだある（truncated）」と判定する定番テクニック。
           const entries = await fs.list(resolved, { maxEntries: MAX_LIST + 1 });
           const truncated = entries.length > MAX_LIST;
           this.replyConn(conn, id, {
@@ -5419,6 +5916,10 @@ export class AcpDispatcher {
           return;
         }
 
+        // 【補足】OAuth デバイスフロー（ブラウザで表示コードを入力して認証する方式）の開始/状態取得/取り消し。
+        // ユーザーコードや検証 URL などの機微な情報は、フローを開始した本人（initiatorClientId が一致する接続）にだけ
+        // 返し、それ以外の接続には id・プロバイダー・状態・期限だけに絞った「gated」ビューを返す。
+        // 取り消しも開始者本人に限る。
         case `${QWEN_METHOD_NS}workspace/auth/device_flow/start`: {
           if (!this.deviceFlowRegistry) {
             if (id !== undefined)
@@ -5584,6 +6085,8 @@ export class AcpDispatcher {
           return;
         }
 
+        // 【補足】ランタイムでの MCP（Model Context Protocol）サーバー追加/削除。設定ファイルではなく、
+        // 稼働中のワークスペースランタイムに対して動的に登録・解除する【推測】。
         case `${QWEN_METHOD_NS}workspace/mcp/servers/add`: {
           const name = String(params['name'] ?? '');
           if (!name || name.length > MAX_NAME_LENGTH) {
@@ -5641,6 +6144,9 @@ export class AcpDispatcher {
           return;
         }
 
+        // 【補足】セッションの一括 delete / archive / unarchive。所有権は不要（ワークスペース単位の管理操作）だが、
+        // TRUSTED_WORKSPACE_METHODS に含まれ信頼済みワークスペースでのみ可能。処理本体は server/session-archive.ts に
+        // 委譲し、runWithSessionListInvalidation() で成否にかかわらず一覧キャッシュを無効化する。
         case `${QWEN_METHOD_NS}sessions/delete`: {
           const ids = this.parseSessionIds(params);
           if (this.rejectActiveLiveSessionMutation(conn, id, ids)) return;
@@ -5734,6 +6240,10 @@ export class AcpDispatcher {
           return;
         }
 
+        // 【補足】ここから `_qwen/workspace/agents/*`: サブエージェント定義（名前・説明・システムプロンプト・ツール・モデル）の
+        // CRUD。scope の workspace は SubagentLevel 'project'、global は 'user' に対応する。組み込みエージェント名の上書きや
+        // 既存名との衝突は拒否し、更新時は各フィールドのサイズ上限（256KB / ツール 256 件）を検証する。
+        // 変更後は agent_changed イベントをワークスペースに配信する。
         case `${QWEN_METHOD_NS}workspace/agents/list`: {
           const agents = await this.agentManager.listSubagents({ force: true });
           assertGenerationOpen?.();
@@ -5850,6 +6360,7 @@ export class AcpDispatcher {
             });
           } catch {
             /* best-effort */
+            // ベストエフォート: イベント配信に失敗しても、本体の処理結果（既に応答済み）には影響させない。
           }
           return;
         }
@@ -5983,6 +6494,7 @@ export class AcpDispatcher {
             });
           } catch {
             /* best-effort */
+            // ベストエフォート: イベント配信に失敗しても、本体の処理結果（既に応答済み）には影響させない。
           }
           return;
         }
@@ -6036,6 +6548,7 @@ export class AcpDispatcher {
             });
           } catch {
             /* best-effort */
+            // ベストエフォート: イベント配信に失敗しても、本体の処理結果（既に応答済み）には影響させない。
           }
           return;
         }
@@ -6051,6 +6564,8 @@ export class AcpDispatcher {
     } catch (err) {
       // Full detail to stderr for the operator; a coded, client-safe shape
       // on the wire (raw bridge messages may carry internal paths/details).
+      // 運用者向けには詳細をすべて stderr に出し、通信路にはコード化されたクライアント安全な形で返す
+      // （ブリッジの生メッセージには内部パスや詳細が含まれ得るため）。
       writeStderrLine(
         `qwen serve: /acp dispatch error (${logSafe(method)}): ${logSafe(errMsg(err))}`,
       );
@@ -6061,6 +6576,9 @@ export class AcpDispatcher {
         // from `params.sessionId` would misroute conn-scoped method failures
         // (session/load|resume|close|…) to a session stream that doesn't exist
         // yet — the client waiting on the connection stream never sees them.
+        // エラーはそのメソッドの成功時と「同じ経路」で返す。`params.sessionId` から推測すると、接続スコープの
+        // メソッド（session/load|resume|close|…）の失敗を、まだ存在しないセッションストリームへ誤配送してしまい、
+        // 接続ストリームで待っているクライアントには届かない。
         const sessionId =
           typeof params['sessionId'] === 'string'
             ? (params['sessionId'] as string)
@@ -6079,6 +6597,13 @@ export class AcpDispatcher {
    * the session is unknown (torn down between ownership check and header
    * write). The `/acp` GET route advertises it as `X-Qwen-Event-Epoch`
    * BEFORE `stream.open()` flushes headers (DAEMON-001).
+   *
+   * 日本語
+   * セッションのイベントバスの現在のエポック（epoch）トークンを返す。セッションが不明な場合（所有権チェックから
+   * ヘッダー書き込みまでの間に破棄された場合）は `undefined`。`/acp` の GET ルートは、`stream.open()` がヘッダーを
+   * 送出する前に、これを `X-Qwen-Event-Epoch` として通知する（DAEMON-001）。
+   * 【補足】エポックはイベント ID 系列の「世代」。再接続時にエポックが変わっていれば、Last-Event-ID による
+   * 差分リプレイは成立しないので、クライアントは状態を再同期する必要がある。
    */
   getSessionEventEpoch(sessionId: string): string | undefined {
     try {
@@ -6091,6 +6616,17 @@ export class AcpDispatcher {
   /**
    * Bind a session-scoped SSE stream to the bridge's event stream,
    * translating each `BridgeEvent` into a JSON-RPC frame (design §4.2).
+   *
+   * 日本語
+   * セッションスコープの SSE ストリームをブリッジのイベントストリームに結び付け、各 `BridgeEvent` を
+   * JSON-RPC フレームに変換して流す（設計 §4.2）。
+   * 【補足】呼び出し元は index.ts の GET /acp（セッションストリームを開くルート）。処理の流れ:
+   *  1. 初回リプレイ待ち（session/load 直後）なら、ブリッジのリプレイスナップショット（履歴）を先に送る。
+   *  2. bridge.subscribeEvents() を `for await` で購読（lastEventId 以降のリング内イベントを再送してからライブへ）。
+   *  3. 各イベントを translateEvent() で JSON-RPC フレームに変換して送信し、遅延中の応答（deferred reply）を
+   *     配送済み ID に追いついた分だけ解放する。
+   *  4. 終了・エラー時は残った遅延応答を条件付きで吐き出し（flush）、エラー時は stream_error を送って再 throw する。
+   * signal（AbortSignal）が abort されるとストリームの切り離し（detach）を意味する。
    */
   async pumpSessionEvents(
     conn: AcpConnection,
@@ -6120,12 +6656,33 @@ export class AcpDispatcher {
       // FIRST, before the replay frames (both the `epoch_reset` and
       // `ring_evicted` paths fall through to the replay loop + `replay_complete`).
       // It is id-less, so the per-event release skips it anyway.
+      //
+      // 日本語
+      // 再開（resume）時、`attachSessionStream` は id を持たないバッファ済みの応答（例: 切断中に生成された
+      // `session/prompt` の結果）を遅延させ、それより前に出たコンテンツのチャンクの「後」に届くようにする。
+      // 遅延された各応答はウォーターマーク（`anchorId` = 生成時点のバス先頭 ID）を持ち、ポンプがその ID まで
+      // 配送し終えてから初めて解放する。配送済みの最大 ID を追跡し、コンテンツフレームを送るたびに、ポンプが
+      // 追いついた分の応答を解放する（`releaseDeferredSessionReplies`）。
+      //
+      // `replay_complete` はリプレイ範囲だけの境界である: リプレイしたフレーム内にアンカーを持つ応答を解放し、
+      // 以降の新しい応答をリプレイ窓で止めるのをやめる。リプレイ範囲より「上」にアンカーを持つ応答（再接続時点で
+      // ターンがまだ実行中で、末尾が `replay_complete` の後にライブイベントとして届く場合）は、下のイベントごとの
+      // 解放処理がそのコンテンツを配送するまで遅延し続ける。遅いリプレイ中に生成された結果が、その末尾より先に
+      // 飛び出してはならない（§1.8 W1, MsyIt）。
+      //
+      // `state_resync_required` では解放しない: EventBus はこのフレームをリプレイフレームより「先に」出す
+      // （`epoch_reset` と `ring_evicted` のどちらの経路も、リプレイのループと `replay_complete` に進む）。
+      // このフレームは id を持たないので、いずれにせよイベントごとの解放処理はこれを飛ばす。
       let lastDeliveredId = lastEventId ?? 0;
       // A `state_resync_required` means the ring evicted frames (overflow /
       // epoch reset), so an anchor event a deferred reply is waiting on may
       // never be delivered. Track it so `endReplayDeferral` can release ALL
       // deferred replies (anchor guarantee void) instead of stranding them
       // behind an unreachable watermark — the cascading-freeze fix.
+      // `state_resync_required` は、リングバッファがフレームを追い出した（あふれ/エポックのリセット）ことを意味するので、
+      // 遅延応答が待っているアンカーイベントは二度と配送されないかもしれない。これを記録しておき、`endReplayDeferral` が
+      // 到達不能なウォーターマークの後ろに応答を取り残すのではなく、遅延中の応答を「すべて」解放できるようにする
+      // （アンカーの保証は無効になる）。連鎖的なフリーズ（cascading-freeze）への修正。
       let sawEviction = false;
       let subscribeFromEventId = lastEventId;
       if (conn.hasInitialReplayPending(sessionId)) {
@@ -6135,10 +6692,15 @@ export class AcpDispatcher {
             // Compaction failed at least once for this session, so the
             // snapshot may lag behind live events. Same operator breadcrumb
             // the REST surface gets via the bus-level log (DAEMON-008).
+            // このセッションでコンパクション（圧縮）が少なくとも 1 回失敗しているので、スナップショットがライブイベントより
+            // 遅れている可能性がある。REST 側がバスレベルのログで得るのと同じ、運用者向けの手がかりを残す（DAEMON-008）。
             writeStderrLine(
               `qwen serve: /acp initial replay used a DEGRADED snapshot (compaction failure) session=${logSafe(sessionId)}; replay may be incomplete`,
             );
           }
+          // 【補足】スナップショット = 圧縮済みのターン（compactedTurns）+ 圧縮前の生ジャーナル（liveJournal）。
+          // 既に配送済みの ID 以下は飛ばし、送るたびに遅延応答の解放を試みる。最後に購読開始位置を
+          // スナップショットの最終 ID に進め、ライブ購読でイベントを重複送信しないようにする。
           const snapshotEvents = [
             ...snapshot.compactedTurns,
             ...snapshot.liveJournal,
@@ -6177,6 +6739,12 @@ export class AcpDispatcher {
       // For initial response-mode load replay, snapshot frames are emitted
       // above and EventBus subscribes from the snapshot high-water mark, so
       // events published between snapshot read and subscribe are still replayed.
+      // `lastEventId`（再接続時の `Last-Event-ID` ヘッダー由来）が EventBus のリングリプレイを駆動する: まだバッファに残って
+      // いる `id > lastEventId` のイベントを、ライブイベントが流れる前に再送し、ターン途中のプロキシ断で失われた
+      // コンテンツフレームを回復する（§1.8）。`undefined` ならこれまでどおりライブのみ。
+      // 初回のレスポンスモードの load リプレイでは、スナップショットのフレームを上で送ってあり、EventBus はスナップショットの
+      // 最高到達点（high-water mark）から購読するので、スナップショット読み取りから購読までの間に発行されたイベントも
+      // 取りこぼさずリプレイされる。
       const iterable = this.bridge.subscribeEvents(sessionId, {
         signal,
         ...(subscribeFromEventId !== undefined
@@ -6184,10 +6752,14 @@ export class AcpDispatcher {
           : {}),
         ...(epoch !== undefined ? { epoch } : {}),
       });
+      // 【補足】`for await ... of` は非同期イテラブル（AsyncIterable）を 1 件ずつ await しながら回す構文。
+      // Java の BlockingQueue を take() し続けるループに近いが、スレッドをブロックせずイベントループに制御を返す。
       for await (const event of iterable) {
         if (signal.aborted) break;
         // Count event delivery as connection activity so a long, quiet prompt
         // (no inbound HTTP) isn't reaped by the idle-TTL sweep.
+        // イベントの配送も接続のアクティビティとして数え、長く静かなプロンプト（受信 HTTP が無い）が
+        // アイドル TTL の掃除処理で回収されないようにする。
         conn.touch();
         this.translateEvent(conn, sessionId, event);
         if (event.type === 'state_resync_required') sawEviction = true;
@@ -6202,6 +6774,9 @@ export class AcpDispatcher {
           // resumed stream stating the cursor it resumed from, how far delivery
           // reached, the bus-reported replayed count, and whether the ring had
           // evicted frames (a gap the replay could not fully backfill).
+          // 「再開で欠落を回復できたか？」を判断するための運用者向けの手がかり: 再開したストリームごとに 1 行、
+          // 再開元のカーソル、どこまで配送したか、バスが報告したリプレイ件数、リングがフレームを追い出していたか
+          // （リプレイで完全には埋められなかった欠落）を出力する。
           const replayedCount = (event.data as { replayedCount?: number })
             ?.replayedCount;
           writeStderrLine(
@@ -6222,12 +6797,22 @@ export class AcpDispatcher {
       // below performs the SAME flush (a re-throw with the stream still open
       // closes it outright rather than detaching with grace, so the buffered
       // replies must be released there too — otherwise they are lost).
+      // 安全策: ライブのみの購読（カーソル無し → リプレイ境界が無い）や、境界フレーム無しの正常終了でも、まだ遅延中の
+      // ものはすべて解放する（アンカー先のコンテンツはもう届かない）。ただしこのポンプが abort された場合は除く。
+      // abort はストリームが切り離された/回収された（reclaim）ことを意味し、ここで吐き出すと、回収する側のストリームの
+      // リプレイより先に遅延応答が流れてしまう（遅延処理が防いでいる順序逆転そのものを再発させる）。その場合は回収する
+      // 側のポンプがバッファを所有し、自分のリプレイ境界の後で解放する。リプレイ途中でイテレーターがエラーになった場合は
+      // 下の catch が同じ吐き出しを行う（ストリームが開いたまま再 throw すると、猶予付きの切り離しではなく即座に閉じられる
+      // ので、そこでもバッファ済みの応答を解放しなければ失われてしまう）。
       if (!signal.aborted) conn.flushBufferedSessionFrames(sessionId);
     } catch (err) {
       // Symmetric for the SYNC `subscribeEvents` throw and a MID-STREAM
       // iterator error: surface a `stream_error` to the client, then re-throw
       // so the caller's `.catch()` closes the stream. Returning would leave a
       // zombie SSE stream (heartbeats, no events, no reconnect signal).
+      // `subscribeEvents` の同期的な throw と、ストリーム途中のイテレーターエラーを対称に扱う: クライアントに
+      // `stream_error` を通知してから再 throw し、呼び出し側の `.catch()` にストリームを閉じさせる。return してしまうと、
+      // ゾンビ化した SSE ストリーム（ハートビートだけ流れ、イベントも再接続の合図も無い）が残る。
       if (!signal.aborted) {
         // The iterator has terminated (errored), so no more content frames will
         // arrive through this pump and the ordering constraint the deferral
@@ -6238,6 +6823,11 @@ export class AcpDispatcher {
         // detach-with-grace), which would otherwise DROP the buffered replies
         // instead of preserving them for a reconnect. Same safety flush as the
         // happy-path completion above.
+        // イテレーターは（エラーで）終了したので、このポンプからコンテンツフレームはもう届かず、遅延処理が守っていた
+        // 順序の制約はもはや意味を持たない。stream_error を通知する「前に」、まだ遅延中のセッション応答を（まだ開いている）
+        // ストリームへ吐き出す: 再 throw は `onPumpSettled` を駆動し、ストリームが開いている間は `closeSessionStream` の
+        // 分岐（猶予付きの切り離しではなく完全な後片付け）に進むため、そうしないとバッファ済みの応答は再接続用に
+        // 保持されずに破棄されてしまう。上の正常終了時と同じ安全のための吐き出し。
         conn.flushBufferedSessionFrames(sessionId);
         conn.sendSession(
           sessionId,
@@ -6252,8 +6842,17 @@ export class AcpDispatcher {
     // Normal completion (iterator returned `done` — e.g. the subprocess ended
     // cleanly). The caller's `.then` closes the stream so it isn't left as a
     // zombie heartbeating with nothing more to deliver.
+    // 正常終了（イテレーターが `done` を返した。例: サブプロセスが正常終了した）。呼び出し側の `.then` がストリームを閉じるので、
+    // もう配送するものが無いのにハートビートだけ流し続けるゾンビにはならない。
   }
 
+  // 【補足】ブリッジのイベント 1 件を、イベント種別に応じた JSON-RPC フレームに変換して送る（設計 §4 の変換表）。
+  // - session_update → ACP 標準の `session/update` 通知（未信頼時はワークフロー系コマンドを伏せ、config_option_update は
+  //   この転送路で扱える設定 id だけに絞る）
+  // - permission_request → エージェント→クライアント方向の JSON-RPC「リクエスト」`session/request_permission`
+  //   （保留エントリを conn.pending に登録し、クライアントの応答または session/permission で解決される）
+  // - permission_resolved / stream_error / その他 → Qwen 独自の `_qwen/notify` 通知
+  // pumpSessionEvents() から同期的に呼ばれる（途中に await を挟まない前提の不変条件がある。下記 INVARIANT 参照）。
   private translateEvent(
     conn: AcpConnection,
     sessionId: string,
@@ -6264,6 +6863,8 @@ export class AcpDispatcher {
         // `event.data` is the ACP `SessionNotification` (params shape).
         // `event.id` is the bus cursor → SSE `id:` line for `Last-Event-ID`
         // resume (the content frames §1.8 recovers all flow through here).
+        // `event.data` は ACP の `SessionNotification`（params の形）。`event.id` はバスのカーソルで、`Last-Event-ID` による
+        // 再開のための SSE `id:` 行になる（§1.8 で回復するコンテンツフレームはすべてここを通る）。
         const shaped = this.isWorkspaceTrusted()
           ? event
           : redactWorkflowsFromAvailableCommandsEvent(event);
@@ -6322,9 +6923,15 @@ export class AcpDispatcher {
         // outlive its delivery path and block the agent forever. So deliver
         // DIRECTLY to a live stream, and if there is none, cancel (deny-safe)
         // rather than register+stall.
+        // プロンプトに紐づく権限要求は、生きているセッションストリームに必ず届かなければならない。`sendSession` 経由にすると、
+        // (a) セッションが破棄されていればフレームを黙って捨て（検索のみのため）、(b) あるいはアタッチ前のリソースガードの
+        // 後ろに置かれ、所有者の後片付けが新しく登録された保留中の投票を保持できない。どちらの場合も `pending` エントリが
+        // 配送経路より長生きし、エージェントを永久にブロックし得る。だから生きているストリームへ「直接」配送し、それが
+        // 無ければ登録して止まるのではなくキャンセルする（拒否側に倒す安全策＝deny-safe）。
         const binding = conn.sessions.get(sessionId);
         if (!binding?.stream || binding.stream.isClosed) {
           // Another binding can still receive the workflow's approval.
+          // バックグラウンドワークフローの承認は、別のバインディングがまだ受け取れるのでキャンセルしない。
           if (pending.backgroundWorkflowApproval) return;
           // KNOWN GAP (tracked as the §1.7 cross-connection permission
           // follow-up): when this fires DURING a reconnect grace window
@@ -6336,6 +6943,11 @@ export class AcpDispatcher {
           // with a transient disconnect. The structural fix (defer the
           // permission across grace) belongs with the permission-coordination
           // follow-up, not this content-stream PR.
+          // 既知の欠落（§1.7 の接続横断の権限に関する後続対応で追跡中）: 再接続の猶予期間中（`binding.graceTimer` が
+          // 設定されている）にここが発火した場合、プロンプトは意図的に生かしたままだが、権限はここでキャンセル拒否される。
+          // そのため猶予期間内に再接続したクライアントは投票できない（リングリプレイで要求は再配送されるが、仲介役は既に
+          // cancelled で解決済み）。自動拒否された権限と一時的な切断を運用者が関連づけられるよう手がかりをログに残す。
+          // 構造的な修正（猶予期間をまたいで権限を保留する）は、このコンテンツストリームの PR ではなく権限調整の後続対応で行う。
           if (binding?.graceTimer) {
             writeStderrLine(
               `qwen serve: /acp permission cancel during reconnect grace ` +
@@ -6347,6 +6959,8 @@ export class AcpDispatcher {
             // Pass the bridge-stamped clientId when the binding still exists
             // (stream closed but session live) — only `undefined` when the
             // session is fully gone.
+            // バインディングがまだ存在する（ストリームは閉じたがセッションは生きている）なら、ブリッジが刻印した clientId を
+            // 渡す。`undefined` になるのはセッションが完全に消えた場合だけ。
             binding?.clientId,
           );
           // Unlike resolveClientResponse (where the pending entry exists and
@@ -6355,6 +6969,10 @@ export class AcpDispatcher {
           // here means the mediator is stuck permanently, not just until
           // teardown. Log clearly so the operator knows there is no automatic
           // recovery; manual intervention (restart the agent session) is needed.
+          // resolveClientResponse（保留エントリが存在し teardown が再試行できる）とは違い、この経路は `conn.pending.set` の
+          // 「前に」return するので、`abandonPendingForSession` はこれを見つけられない。ここでキャンセルに失敗すると、
+          // 仲介役は teardown までではなく恒久的に詰まる。自動回復手段が無く手動対応（エージェントセッションの再起動）が
+          // 必要であることを運用者が分かるよう、明確にログを出す。
           if (!cancelled) {
             writeStderrLine(
               `qwen serve: /acp permission cancel FAILED for ${logSafe(sessionId)} (mediator stuck; no automatic recovery)`,
@@ -6383,6 +7001,20 @@ export class AcpDispatcher {
         // with the permission-coordination follow-up (§1.7), not this
         // content-stream PR, as it would add resolved-permission state to the
         // vote path.
+        //
+        // 日本語
+        // リングリプレイに対して冪等（idempotent）にする: `permission_request` は id を持つリングイベントなので、まだ回答されて
+        // いない要求より前の `Last-Event-ID` で再接続すると、ここで再送される。2 つ目の id とエントリを発行する代わりに、この
+        // ブリッジ requestId の既存の保留エントリを再利用する（追いつきのために同じ送信 id で再送する）。新たに発行すると
+        // 片方が teardown まで孤児になり、`_meta.requestId` で重複排除しないクライアントには 2 回プロンプトが出てしまう。
+        //
+        // 既知の制限（解決済み要求のリプレイ）: クライアントが既に投票済みなら、投票処理が保留エントリを消費しているので、下の
+        // 走査では一致が見つからず、新しいエントリを発行してプロンプトを再送する。再送されたプロンプトは同じ
+        // `_meta.requestId` を持つので、仕様に従うクライアント（このリプレイ経路全体が前提にしている重複排除の契約）は
+        // それと認識して捨てる。残るのは一時的な孤児の保留エントリだけで、teardown 時に `abandonPendingForSession` が回収する。
+        // 権限は前回の投票で解決済みなので、エージェントは止まらない。重複排除しないクライアント向けの完全な応答リプレイの
+        // 冪等性（解決済み requestId の LRU を持ち、記録した結果を再送する）は、投票経路に解決済み権限の状態を追加することに
+        // なるので、このコンテンツストリームの PR ではなく権限調整の後続対応（§1.7）で扱う。
         let id: string | undefined;
         for (const [existingId, p] of conn.pending) {
           if (
@@ -6404,6 +7036,11 @@ export class AcpDispatcher {
         // above and cannot be detached mid-call. Do NOT introduce an `await`
         // between that check and this send: a detach during the gap would set
         // `binding.stream = undefined` and this would throw `TypeError`.
+        // 不変条件: ここでは（`conn.sendSession` 経由ではなく）`binding.stream` に直接送っている。これが安全なのは、
+        // `translateEvent` がポンプから同期的に実行されるからに限られる。`binding.stream` は上で非 null を確認済みで、
+        // 呼び出しの途中で切り離されることはない。その確認とこの送信の間に `await` を入れてはならない。その隙間で切り離しが
+        // 起きると `binding.stream = undefined` になり、ここで `TypeError` が throw される。
+        // 【補足】`void` は戻り値の Promise を意図的に待たない（fire-and-forget）ことを示す演算子。
         void binding.stream.send(
           request(id, 'session/request_permission', {
             sessionId: data.sessionId,
@@ -6413,11 +7050,14 @@ export class AcpDispatcher {
           }),
           // Carry the bus cursor: a permission request is a real sequenced
           // event, so the client must resume past it.
+          // バスのカーソルを付ける: 権限要求は順序付けされた本物のイベントなので、クライアントはそれより後から再開しなければならない。
           event.id,
         );
         return;
       }
       case 'permission_resolved': {
+        // 【補足】権限が（他の接続での投票などで）解決された通知。バックグラウンドワークフロー承認のエントリだけを
+        // この接続の保留から消し（workflowOnly=true）、クライアントにも通知する。
         if (
           isObject(event.data) &&
           typeof event.data['requestId'] === 'string'

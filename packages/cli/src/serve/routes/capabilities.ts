@@ -4,6 +4,11 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: GET /capabilities ルートを登録する。クライアント（Web Shell・SDK）が接続直後に
+// 呼び、デーモンのプロトコル版・有効な機能（features）・各種上限・登録ワークスペース一覧・対応言語などを
+// まとめた「能力エンベロープ（CapabilitiesEnvelope）」を受け取る。
+// - 登録元: packages/cli/src/serve/server.ts の registerCapabilitiesRoutes() 呼び出し。
+// - 機能一覧は ../capabilities.ts（getAdvertisedServeFeatures / hostedPersonaServeFeatures）が決める。
 import type { Application } from 'express';
 import type { AcpSessionBridge } from '../acp-session-bridge.js';
 import {
@@ -33,6 +38,9 @@ import type {
   WorkspaceRuntime,
 } from '../workspace-registry.js';
 
+// 【補足】server.ts から注入される依存。features は呼び出しごとに currentServeFeatures() で再計算される
+// （設定変更が即時に反映されるようにするため【推測】）。hostedHarness があればホスト型ハーネス用の
+// 限定的な機能セットを広告する。
 interface RegisterCapabilitiesRoutesDeps {
   qwenCodeVersion?: string;
   mode: ServeOptions['mode'];
@@ -52,6 +60,9 @@ interface RegisterCapabilitiesRoutesDeps {
   hostedHarness?: HostedHarnessCapabilities;
 }
 
+// 【補足】ワークスペースでワークフロー機能が有効かを判定する。未信頼や SSH ワークスペースでは常に無効。
+// 環境変数 QWEN_CODE_DISABLE_WORKFLOWS=1 が最優先で無効化し、QWEN_CODE_ENABLE_WORKFLOWS=1 か
+// 設定（workflowsEnabledBySettings）で有効化される。runtime-overlay モードではデーモン環境を引き継がない。
 function workflowsEnabledForRuntime(
   runtime: WorkspaceRuntime | undefined,
   daemonEnv: Readonly<NodeJS.ProcessEnv>,
@@ -73,6 +84,9 @@ function workflowsEnabledForRuntime(
   );
 }
 
+// 【補足】ルート登録。ライブ状態ポーリング間隔は環境変数で 1 秒以上を指定でき、不正なら既定 5 秒。
+// 内部ワークスペース（ライブ会話用）は稼働中のものだけ一覧に含める。複数ワークスペース時や総数上限がある場合
+// のみセッション数の上限を広告する。
 export function registerCapabilitiesRoutes(
   app: Application,
   deps: RegisterCapabilitiesRoutesDeps,
@@ -115,11 +129,20 @@ export function registerCapabilitiesRoutes(
       modelServices: [],
       // Surface the primary workspace so clients can omit `cwd` on
       // `POST /session`; multi-workspace clients use `workspaces[]`.
+      //
+      // 日本語
+      // 主ワークスペースを示し、クライアントが `POST /session` で `cwd` を省略できるようにする。
+      // 複数ワークスペースを扱うクライアントは `workspaces[]` を使う。
       workspaceCwd: deps.boundWorkspace,
       // Advertise supported transport families so SDK clients can
       // auto-negotiate the best available transport via negotiateTransport().
+      //
+      // 日本語
+      // 対応するトランスポートの系統を広告し、SDK クライアントが negotiateTransport() で利用可能な
+      // 最適なトランスポートを自動選択できるようにする。
       transports: ['rest'],
       // Active mediation policy under the `policy` namespace.
+      // 有効な仲介（mediation）ポリシーを `policy` 名前空間の下に示す。
       policy: {
         permission:
           activePrimary?.bridge.permissionPolicy ?? deps.permissionPolicy,

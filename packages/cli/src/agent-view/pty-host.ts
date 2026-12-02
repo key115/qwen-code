@@ -4,12 +4,27 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: Agent View のワーカー（バックグラウンドで動く qwen CLI）を
+// PTY（擬似端末, pseudo terminal）上で起動・管理する低レベル層。
+// - node-pty（ネイティブモジュール）の動的ロードと利用可否チェック
+// - 起動設定ファイル（launch file）の検証 validateAgentViewLaunchConfig()
+// - PTY 上でのワーカー起動 launchAgentViewPtyHost() と操作ハンドルの提供
+// - 出力を上限付きで保持するリングバッファ BoundedOutputRing
+// 主な呼び出し元: pty-host-process.ts の runAgentViewPtyHostProcess()（PTY ホスト用の
+// 子プロセス内で launchAgentViewPtyHost を呼ぶ）。supervisor-process.ts は
+// pty-host-process.ts 経由でこの層を使い、型（AgentViewPtyHostHandle 等）も参照する。
 import { StringDecoder } from 'node:string_decoder';
 import { PTY_HOST_AUTH_TOKEN_ENV, PTY_HOST_ID_ENV } from './pty-host-env.js';
 import { AGENT_VIEW_WORKER_ENV_KEYS } from './worker-sideband.js';
 import type { AgentViewLaunchFile } from './protocol.js';
 
+// 【補足】ワーカー出力を保持する既定の上限（1 MiB）。アタッチ時の画面再現などに使う。
 export const DEFAULT_AGENT_VIEW_PTY_OUTPUT_BYTES = 1024 * 1024;
+// 【補足】ワーカーに引き継がせない環境変数。
+// - PTY ホストの認証トークン/ID: ワーカーに漏らすと権限を越えた接続が可能になる
+// - TMUX/STY(screen)/WINDOW 等: 親の端末多重化ソフトの情報。ワーカーは独自の PTY 上で動くので誤認させない
+// - COLUMNS/LINES: 端末サイズは PTY の cols/rows で決まるため、古い値を残さない
+// - NO_COLOR/FORCE_COLOR/CI: 色出力や非対話モード判定を親の設定に引きずられないようにする【推測】
 const INTERNAL_ONLY_WORKER_ENV_KEYS = new Set([
   PTY_HOST_AUTH_TOKEN_ENV,
   PTY_HOST_ID_ENV,
@@ -40,6 +55,10 @@ export interface AgentViewPtyDisposable {
   dispose(): void;
 }
 
+// 【補足】node-pty の IPty に相当する最小限のインターフェース。
+// node-pty の型に直接依存せず自前で定義しているのは、node-pty がオプションの
+// ネイティブ依存で存在しない環境があり、テストでは偽物を注入するため。
+// `pause?()` の `?` は「このメソッドは無いかもしれない」というオプショナルメソッド。
 export interface AgentViewPtyProcess {
   readonly pid: number;
   write(data: string): void;
@@ -61,6 +80,7 @@ export interface AgentViewPtyModule {
   ): AgentViewPtyProcess;
 }
 
+// 【補足】ロードした PTY モジュールとその実装名。'injected' はテストで注入したもの。
 export interface AgentViewPtyImplementation {
   module: AgentViewPtyModule;
   name: 'lydell-node-pty' | 'node-pty' | 'injected';
@@ -74,6 +94,9 @@ export type AgentViewLaunchValidationResult =
   | { ok: true; launch: AgentViewLaunchFile }
   | { ok: false; errors: string[] };
 
+// 【補足】launchAgentViewPtyHost のオプション。
+// - fakeCommand: launch.argv の代わりに実行するコマンド（テスト用）
+// - pty: 使う PTY 実装を直接指定（null なら「利用不可」を表す）。undefined なら loadPty で探す
 export interface AgentViewPtyHostOptions {
   fakeCommand?: readonly string[];
   maxOutputBytes?: number;
@@ -81,12 +104,18 @@ export interface AgentViewPtyHostOptions {
   loadPty?: () => Promise<AgentViewPtyImplementation | null>;
 }
 
+// 【補足】ホスト終了の種類: 自然終了（終了コード付き）/ kill 確認済み / シャットダウン確認済み /
+// 到達不能（dispose された、または接続が失われた）。
 export type AgentViewPtyHostExit =
   | { kind: 'exited'; exitCode: number; signal?: number }
   | { kind: 'confirmed-kill' }
   | { kind: 'confirmed-shutdown' }
   | { kind: 'unreachable' };
 
+// 【補足】起動済み PTY ホストを操作するハンドル。supervisor はこれを通じて
+// 入力書き込み・出力購読・リサイズ・停止を行う。exited は終了時に解決される Promise
+// （Java の CompletableFuture に近い）。同じ形をプロセス内（本ファイル）と
+// 別プロセス経由（pty-host-process.ts のソケット接続版）の両方で実装している。
 export interface AgentViewPtyHostHandle {
   hostId?: string;
   pid: number;
@@ -122,6 +151,12 @@ export class AgentViewLaunchConfigError extends Error {
   }
 }
 
+// 【補足】上限バイト数付きの出力バッファ（古いデータから捨てるリングバッファ的な構造）。
+// - チャンクを配列で保持し、小さいチャンクは MAX_CHUNK_BYTES(8KiB) まで結合して配列の肥大化を防ぐ
+// - 上限を超えたら先頭（古い側）から削る
+// - 削った境界が UTF-8 の多バイト文字の途中にならないよう、先頭の継続バイトを取り除く
+//   （文字化けした断片が画面に出るのを防ぐ）
+// totalBytes は累計、retainedBytes は保持中、droppedBytes は捨てた量。
 export class BoundedOutputRing {
   private static readonly MAX_CHUNK_BYTES = 8192;
 
@@ -151,6 +186,7 @@ export class BoundedOutputRing {
     const chunk = Buffer.isBuffer(data) ? data : Buffer.from(data, 'utf8');
     this.totalBytesValue += chunk.byteLength;
 
+    // 【補足】1 チャンクだけで上限以上なら、既存データを全部捨てて末尾 maxBytes だけ残す。
     if (chunk.byteLength >= this.maxBytes) {
       // Copy instead of retaining a subarray view: a view would pin the
       // entire backing ArrayBuffer of the (potentially huge) source chunk.
@@ -242,6 +278,8 @@ export class BoundedOutputRing {
   }
 }
 
+// 【補足】UTF-8 では多バイト文字の 2 バイト目以降が 0x80〜0xBF（継続バイト）になる。
+// 先頭にある継続バイトを読み飛ばし、文字の途中から始まらないようにする。
 function trimUtf8Start(buffer: Buffer): Buffer {
   let offset = 0;
   while (
@@ -267,6 +305,11 @@ export async function checkAgentViewPtyAvailability(
   return { available: true, implementationName: pty.name };
 }
 
+// 【補足】PTY 実装を動的 import で探す。Bun ランタイムでは node-pty が動かないため null。
+// @lydell/node-pty（ビルド済みバイナリ同梱のフォーク）を優先し、無ければ本家 node-pty を試す。
+// @lydell/node-pty は optionalDependencies（ネイティブバイナリのため導入失敗があり得る）、
+// node-pty は package.json に宣言されておらず環境にあれば使う。どちらも存在しない可能性が
+// あるので、失敗時は例外ではなく null を返す。
 export async function loadAgentViewPty(): Promise<AgentViewPtyImplementation | null> {
   if ('bun' in process.versions) {
     return null;
@@ -279,6 +322,9 @@ export async function loadAgentViewPty(): Promise<AgentViewPtyImplementation | n
   return importPty('node-pty', 'node-pty');
 }
 
+// 【補足】起動設定（JSON ファイルから読んだ unknown 値）を手書きで検証する。
+// エラーを 1 つ目で止めず全項目分 errors に集めて返す。検証が通れば
+// AgentViewLaunchFile 型として扱う（`as unknown as` は型を強制変換する二段キャスト）。
 export function validateAgentViewLaunchConfig(
   value: unknown,
 ): AgentViewLaunchValidationResult {
@@ -311,6 +357,12 @@ export function validateAgentViewLaunchConfig(
   return { ok: true, launch: value as unknown as AgentViewLaunchFile };
 }
 
+// 【補足】PTY 上でワーカーを起動し、操作ハンドルを返す。手順:
+//   1. 起動設定を検証（不正なら AgentViewLaunchConfigError）
+//   2. PTY 実装を取得（無ければ AgentViewPtyUnavailableError）
+//   3. 環境変数を組み立て（親の環境 + launch.env、内部専用キーを除去）
+//   4. pty.spawn で起動し、出力をリングバッファへ、終了を exited Promise へ流す
+// 呼び出し元: pty-host-process.ts の runAgentViewPtyHostProcess()。
 export async function launchAgentViewPtyHost(
   rawLaunch: unknown,
   options: AgentViewPtyHostOptions = {},
@@ -373,10 +425,15 @@ export async function launchAgentViewPtyHost(
     // 同梱バックエンドは起動直後にホストへの参照を解放する。#11497 と #11352 も参照。
     useConptyDll: process.platform === 'win32',
   });
+  // 【補足】入力はバイト列（Buffer）で届くが、node-pty の write は文字列を受け取る。
+  // StringDecoder は多バイト文字が Buffer の境界で分割されていても、
+  // 次の write まで途中のバイトを保持して正しく文字列に復元する。
   let inputDecoder = new StringDecoder('utf8');
 
   const disposables: AgentViewPtyDisposable[] = [];
   let settled = false;
+  // 【補足】exited Promise の resolve 関数を外に取り出し、自然終了（onExit）と
+  // dispose() のどちらが先に起きても 1 回だけ解決されるよう settled フラグで守る。
   let resolveExit: (exit: AgentViewPtyHostExit) => void = () => {};
   const resolveExitOnce = (exit: AgentViewPtyHostExit) => {
     if (settled) return;
@@ -400,6 +457,7 @@ export async function launchAgentViewPtyHost(
     }
   });
 
+  // 【補足】pid はホスト（このプロセス）の PID、workerPid は PTY 内のワーカーの PID。
   return {
     pid: process.pid,
     workerPid: ptyProcess.pid,
@@ -433,6 +491,8 @@ export async function launchAgentViewPtyHost(
     shutdown(): void {
       ptyProcess.kill(process.platform === 'win32' ? undefined : 'SIGTERM');
     },
+    // 【補足】アタッチし直す時などに、前のクライアントの途中バイトが残らないよう
+    // デコーダーを作り直す【推測】。
     resetInput(): void {
       inputDecoder = new StringDecoder('utf8');
     },
@@ -481,6 +541,8 @@ function validateCommand(command: readonly string[]): void {
   }
 }
 
+// 【補足】process.env の値は string | undefined なので、文字列の値だけを残す。
+// `(entry): entry is [string, string]` は型ガード関数で、filter 後の配列型を絞り込む。
 function stringProcessEnv(env: NodeJS.ProcessEnv): Record<string, string> {
   return Object.fromEntries(
     Object.entries(env).filter(
@@ -489,6 +551,7 @@ function stringProcessEnv(env: NodeJS.ProcessEnv): Record<string, string> {
   );
 }
 
+// 【補足】配列・null を除いた「普通のオブジェクト」かを判定する型ガード。
 function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }

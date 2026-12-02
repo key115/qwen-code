@@ -24,6 +24,26 @@
  * (`url`) is intentionally unsupported.
  * Each action spawns a one-shot client (the tool is stateless; a direct
  * per-call connection is the most robust option).
+ *
+ * 日本語
+ * A2UI アクションの受信エンドポイント（A2UI-over-MCP の上り方向の半分）。
+ *
+ * `POST /session/:id/a2ui-action`: Web クライアントは A2UI サーフェス上のユーザー操作
+ * （`{name, surfaceId, context}`）をデーモンに送り、デーモンはそれを UI 用 MCP サーバーの標準 `action`
+ * ツールへ中継する（クライアントが MCP と直接通信することはない）。ツールが返す継続 A2UI コマンド
+ * （EmbeddedResource、mimeType=application/a2ui+json）は、HTTP レスポンスの `{commands, fallback}` として
+ * 同期的に返される。
+ *
+ * UI サーバーの探索順序:
+ *  1. デーモンのワークスペース MCP 状態（getMcpServers で注入）— POST /workspace/mcp/servers で実行時に
+ *     登録されたサーバーも含む。名前に "a2ui" を含むサーバーが候補で、接続済みのものを優先する。
+ *  2. フォールバック: ワークスペースの `.qwen/settings.json` の `mcpServers`（デーモン状態が取得できない場合）。
+ * トランスポート: stdio（command/args）と Streamable HTTP（httpUrl）。旧来の SSE（`url`）は意図的に非対応。
+ * アクションごとに使い捨て（one-shot）のクライアントを起動する（ツールはステートレスなので、呼び出しごとの
+ * 直接接続が最も堅牢）。
+ *
+ * 【補足】登録元: packages/cli/src/serve/server.ts の registerA2uiActionRoutes() 呼び出し。
+ * A2UI は、エージェントが UI 部品（フォーム・ボタン等）を宣言的に送ってクライアントに描画させる仕組み。
  */
 
 import * as fsp from 'node:fs/promises';
@@ -42,14 +62,20 @@ import {
 } from '../workspace-route-runtime.js';
 
 const A2UI_MIME = 'application/a2ui+json';
+//
+// 日本語
+// 公式 A2UI-over-MCP ガイド（a2ui.org/guides/a2ui_over_mcp）で定められた標準のアクションツール名。
 // Standard action-tool name from the official A2UI-over-MCP guide
 // (a2ui.org/guides/a2ui_over_mcp).
 const ACTION_TOOL = 'action';
 const CALL_TIMEOUT_MS = 15_000;
+// 【補足】stdio で起動する MCP サーバーの環境変数から除去するキー。デーモンの認証トークン
+// （QWEN_SERVER_TOKEN_ENV）を子プロセスに漏らさないため。
 const SCRUBBED_STDIO_ENV_KEYS: ReadonlySet<string> = new Set([
   QWEN_SERVER_TOKEN_ENV,
 ]);
 
+// 【補足】MCP サーバー設定のうち、本ファイルが使う最小限の形（stdio なら command/args/env/cwd、HTTP なら httpUrl）。
 export interface McpServerConfigLike {
   command?: string;
   args?: string[];
@@ -58,12 +84,15 @@ export interface McpServerConfigLike {
   cwd?: string;
 }
 
+// 【補足】デーモンの MCP 状態一覧の 1 行分（サーバー名・接続状態・設定）。
 export interface McpServerCell {
   name: string;
   mcpStatus?: string;
   config?: McpServerConfigLike;
 }
 
+// 【補足】クライアントから受け取り action ツールに渡す引数と、ツール結果から抽出した返却値
+// （commands: 継続 A2UI コマンド配列または null、fallback: テキストでの代替表示）。
 export interface A2uiActionArgs {
   name: string;
   surfaceId?: string;
@@ -75,6 +104,7 @@ export interface A2uiActionResult {
   fallback: string;
 }
 
+// 【補足】MCP の callTool 結果のうち、本ファイルが参照する部分だけを表す型。
 export interface A2uiToolResult {
   isError?: boolean;
   content?: Array<{
@@ -84,13 +114,16 @@ export interface A2uiToolResult {
   }>;
 }
 
+// 【補足】registerA2uiActionRoutes() のオプション。mutate は変更系ルート用の共通ミドルウェア（認証等）を返し、
+// safeBody は安全に JSON ボディを取り出す関数。isWorkspaceTrusted / captureGenerationAssertion は
+// ワークスペースの信頼状態とランタイム世代の確認用（server.ts から注入）。
 interface RegisterA2uiActionRoutesOptions {
   boundWorkspace: string;
   mutate: () => RequestHandler;
   safeBody: (req: Request) => Record<string, unknown>;
-  /** Workspace MCP status from the daemon (includes runtime-registered servers). */
+  /** Workspace MCP status from the daemon (includes runtime-registered servers). （デーモンから得るワークスペースの MCP 状態（実行時に登録されたサーバーを含む）。） */
   getMcpServers: () => Promise<McpServerCell[]>;
-  /** Injectable for unit tests; defaults to the real one-shot MCP call. */
+  /** Injectable for unit tests; defaults to the real one-shot MCP call. （ユニットテスト用に差し替え可能。既定は実際の one-shot MCP 呼び出し。） */
   callAction?: (
     cfg: McpServerConfigLike,
     args: A2uiActionArgs,
@@ -100,7 +133,9 @@ interface RegisterA2uiActionRoutesOptions {
   captureGenerationAssertion?: () => (() => void) | undefined;
 }
 
-/** Exported for unit testing. */
+/** Exported for unit testing. （ユニットテストのためにエクスポートしている。） */
+// 【補足】設定が実際に接続可能な形か判定する: httpUrl があれば http/https の URL であること、
+// 無ければ空でない command があること。
 export function usableServerConfig(cfg?: McpServerConfigLike): boolean {
   if (!cfg) return false;
   if (typeof cfg.httpUrl === 'string') {
@@ -117,6 +152,10 @@ export function usableServerConfig(cfg?: McpServerConfigLike): boolean {
 /**
  * Fallback: read the workspace settings file directly (when the daemon
  * status is unavailable). Exported for unit testing.
+ *
+ * 日本語
+ * フォールバック: ワークスペースの設定ファイルを直接読む（デーモン状態が取得できない場合）。
+ * ユニットテストのためにエクスポートしている。
  */
 export async function findFromSettingsFile(
   workspaceCwd: string,
@@ -135,12 +174,12 @@ export async function findFromSettingsFile(
       }
     }
   } catch {
-    /* Missing/unparseable settings file -> treated as not configured. */
+    /* Missing/unparseable settings file -> treated as not configured. （設定ファイルが無い／解析できない -> 未設定として扱う。） */
   }
   return null;
 }
 
-/** Build a one-shot transport from the config shape: stdio (command) or streamable HTTP (httpUrl). */
+/** Build a one-shot transport from the config shape: stdio (command) or streamable HTTP (httpUrl). （設定の形から使い捨てのトランスポートを作る: stdio（command）または Streamable HTTP（httpUrl）。） */
 export function buildTransport(
   cfg: McpServerConfigLike,
   baseEnv: Readonly<Record<string, string | undefined>> = snapshotProcessEnv(),
@@ -151,6 +190,10 @@ export function buildTransport(
   return new StdioClientTransport({
     command: cfg.command!,
     args: cfg.args ?? [],
+    //
+    // 日本語
+    // `env` を明示的に渡すことで、SDK が実行中の process.env を読むのを防ぎつつ、
+    // デーモンの MCP stdio の挙動をコア CLI のクライアントと揃える。
     // Passing `env` prevents the SDK from reading live process.env while
     // keeping daemon MCP stdio behavior aligned with the core CLI client.
     env: buildStdioServerEnv(baseEnv, cfg.env),
@@ -158,6 +201,9 @@ export function buildTransport(
   });
 }
 
+// 【補足】stdio MCP サーバー用の環境変数を組み立てる。ベース環境から未定義値・bash のエクスポート関数
+// （BASH_FUNC_* や "()" で始まる値: Shellshock 系の悪用対策【推測】）・秘匿キーを除き、サーバー固有 env を
+// 上書きマージした後、秘匿キーを再度確実に削除する（サーバー設定側で指定されても渡さない）。
 function buildStdioServerEnv(
   baseEnv: Readonly<Record<string, string | undefined>>,
   serverEnv: Record<string, string> | undefined,
@@ -180,7 +226,9 @@ function buildStdioServerEnv(
   return merged;
 }
 
-/** Exported for unit testing the MCP content normalization rules. */
+/** Exported for unit testing the MCP content normalization rules. （MCP コンテンツの正規化ルールをユニットテストするためにエクスポートしている。） */
+// 【補足】ツール結果から、最初の application/a2ui+json リソースを継続コマンドとして、テキストブロックを
+// 連結して fallback として取り出す。isError のときはテキストを集めて例外にする。
 export function extractA2uiActionResult(
   result: A2uiToolResult,
 ): A2uiActionResult {
@@ -208,11 +256,15 @@ export function extractA2uiActionResult(
     ) {
       // Single-block semantics: the first a2ui+json resource wins; further
       // resource blocks are ignored while text blocks keep accumulating.
+      //
+      // 日本語
+      // 単一ブロックのセマンティクス: 最初の a2ui+json リソースが採用され、それ以降のリソースブロックは
+      // 無視される。一方テキストブロックは引き続き蓄積される。
       try {
         const parsed = JSON.parse(block.resource.text);
         if (Array.isArray(parsed)) commands = parsed;
       } catch {
-        /* Invalid JSON -> treated as no continuation frame. */
+        /* Invalid JSON -> treated as no continuation frame. （不正な JSON -> 継続フレーム無しとして扱う。） */
       }
     } else if (block.type === 'text' && typeof block.text === 'string') {
       fallback += block.text;
@@ -221,7 +273,9 @@ export function extractA2uiActionResult(
   return { commands, fallback };
 }
 
-/** Call the UI MCP server's action tool directly and extract the A2UI continuation commands plus fallback text. */
+/** Call the UI MCP server's action tool directly and extract the A2UI continuation commands plus fallback text. （UI 用 MCP サーバーの action ツールを直接呼び出し、A2UI の継続コマンドと代替テキストを取り出す。） */
+// 【補足】接続とツール呼び出しはそれぞれ 15 秒でタイムアウトする。finally で必ずトランスポートと
+// クライアントを閉じ、子プロセスやソケットを残さない。
 export async function callA2uiAction(
   cfg: McpServerConfigLike,
   args: A2uiActionArgs,
@@ -240,11 +294,22 @@ export async function callA2uiAction(
   } finally {
     // Close the transport explicitly as well: client.close() alone may not
     // reap a spawned stdio child when connect() failed mid-handshake.
+    //
+    // 日本語
+    // トランスポートも明示的に閉じる: ハンドシェイク途中で connect() が失敗した場合、client.close() だけでは
+    // 起動した stdio の子プロセスが回収されないことがあるため。
     await transport.close().catch(() => {});
     await client.close().catch(() => {});
   }
 }
 
+// 【補足】POST /session/:id/a2ui-action ルートを登録する。処理の流れ:
+// 1. ワークスペースが信頼されていなければ拒否し、ランタイム世代（generation）がまだ有効か確認する。
+// 2. ボディから name（必須）・surfaceId・context を取り出す。
+// 3. UI 用 MCP サーバー設定を探す（デーモン状態 → 設定ファイル）。見つからなければ 503。
+// 4. action ツールを呼び、結果を 200 で返す。失敗時は詳細をログに出し、クライアントには 502 の汎用メッセージ。
+// 各 await の後で assertGenerationOpen() を呼ぶのは、待機中にワークスペースが閉じられた/差し替えられた場合に
+// 古いランタイムの結果を返さないため。
 export function registerA2uiActionRoutes(
   app: Application,
   opts: RegisterA2uiActionRoutesOptions,
@@ -287,6 +352,9 @@ export function registerA2uiActionRoutes(
 
       // Discover the UI server: daemon status first (covers runtime
       // registration), settings file as fallback.
+      //
+      // 日本語
+      // UI サーバーを探す: まずデーモン状態（実行時の登録を含む）、フォールバックとして設定ファイル。
       let cfg: McpServerConfigLike | null = null;
       try {
         const servers = (await getMcpServers()).filter(
@@ -299,7 +367,7 @@ export function registerA2uiActionRoutes(
         cfg = (live ?? servers[0])?.config ?? null;
       } catch (error) {
         if (sendGenerationClosedError(res, error)) return;
-        /* Status unavailable -> fall through to the settings fallback. */
+        /* Status unavailable -> fall through to the settings fallback. （状態が取得できない -> 設定ファイルによるフォールバックへ進む。） */
       }
       if (!cfg) {
         cfg = await findFromSettingsFile(boundWorkspace);
@@ -330,6 +398,10 @@ export function registerA2uiActionRoutes(
         if (sendGenerationClosedError(res, err)) return;
         // Log the detail server-side; keep the client-facing message generic
         // so internal paths/commands/URLs never leak.
+        //
+        // 日本語
+        // 詳細はサーバー側でログに出し、クライアント向けメッセージは汎用的なものに保つ。
+        // 内部のパス・コマンド・URL が決して漏れないようにするため。
         writeStderrLine(
           `a2ui-action proxy failed: ${err instanceof Error ? err.message : String(err)}`,
         );

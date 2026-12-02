@@ -4,6 +4,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: デーモンの稼働状態を返す `GET /daemon/status` ルートを登録する。
+// ルート自体は薄いアダプターで、クエリ `detail`（summary | full、省略時 summary）を検証した後、
+// 実際の集計は packages/cli/src/serve/daemon-status.ts の buildDaemonStatusResponse() に委譲する。
+// 登録元は packages/cli/src/serve/server.ts（registerDaemonStatusRoutes 呼び出し）。
+// レスポンスにはセッション数、ワークスペース、SSE 接続数、レート制限、チャネルワーカー、
+// 性能メトリクス、子プロセスのヒープ方針などが含まれる（運用監視・Web UI 向け）。
 import type { Application } from 'express';
 import { writeStderrLine } from '../../utils/stdioHelpers.js';
 import type { AcpHttpHandle } from '../acp-http/index.js';
@@ -33,6 +39,11 @@ import type { LoadAdmissionSnapshot } from '../load-admission.js';
 import type { WorkspaceRegistry } from '../workspace-registry.js';
 import type { ChildHeapPolicySnapshot } from '@qwen-code/acp-bridge/childHeapPolicy';
 
+// 【補足】依存の多くが `getXxx: () => ...` という関数（ゲッター）になっているのは、
+// レート制限器や ACP ハンドルなどがルート登録より後に生成・差し替えされ得るため、
+// リクエストの時点で最新の値を取得する（遅延評価）ため。末尾 `?` の項目は機能が無効な構成では未提供。
+// `ReturnType<typeof import('...').fn>` は「その関数の戻り値型」を取り出す型演算で、
+// 型だけを動的 import 構文で参照している（実行時の import は発生しない）。
 interface RegisterDaemonStatusRoutesDeps {
   opts: ServeOptions;
   boundWorkspace: string;
@@ -69,6 +80,8 @@ export function registerDaemonStatusRoutes(
   app: Application,
   deps: RegisterDaemonStatusRoutesDeps,
 ): void {
+  // 【補足】mutate ゲートを付けない読み取り専用ルート（認証は server.ts の共通ミドルウェア側）。
+  // detail が不正なら 400、集計中の例外は標準エラーへ記録したうえで詳細を伏せて 500 を返す。
   app.get('/daemon/status', async (req, res) => {
     const detail = parseDaemonStatusDetail(req.query['detail']);
     if (!detail.ok || !detail.detail) {

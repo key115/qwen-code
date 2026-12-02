@@ -31,9 +31,20 @@ import { Override, type AllExtensionsEnablementConfig } from './override.js';
 
 const debugLogger = createDebugLogger('EXTENSION_STORE');
 
+// 【補足】文字列リテラルのユニオン型（Java の enum に近いが、実体はただの文字列）。
+// WorkspaceActivation の 'inherit' は「ワークスペース固有の指定なし＝デフォルトに従う」を明示的に記録する値。
 export type ExtensionActivation = 'enabled' | 'disabled';
 export type WorkspaceActivation = ExtensionActivation | 'inherit';
 
+// 【補足】拡張 1 件ぶんのポリシー（state.json の extensions[id] に保存される）。
+// - name: 拡張名（ストア内で大文字小文字を区別せず一意）。
+// - artifactDirectory: extensionsDir 直下の実ディレクトリ名。未設定なら name と同じ（リネーム時に旧名を保持するため）。
+// - artifactGeneration: そのアーティファクトを書き込んだストア世代。更新競合の検出に使う。
+// - declarationOnly: 未インストールだが有効/無効の設定だけ先に宣言されているエントリ（後のインストールで採用される）。
+// - preserveActivationOnNextInstall: 次回インストール時に既存の有効化設定を引き継ぐ印。
+// - defaultActivation / workspaceOverrides: ユーザー全体のデフォルトと、ワークスペース（正規化パス）ごとの上書き。
+// - skillWorkspaceOverrides: ワークスペース → スキル名 → 有効/無効。
+// - legacyPathRules: 旧 extension-enablement.json から取り込んだパスルール文字列（例: "!/foo/*"）。
 export interface ExtensionPolicy {
   name: string;
   artifactDirectory?: string;
@@ -46,6 +57,11 @@ export interface ExtensionPolicy {
   legacyPathRules?: string[];
 }
 
+// 【補足】state.json の中身全体。generation は書き込みのたびに +1 される単調増加カウンタで、
+// 楽観的な競合検出やトランザクション復旧の判定（どちらが新しいか）に使う。
+// legacyProjectionHash は最後に書き出した extension-enablement.json の SHA-256。
+// 外部（旧 CLI 等）が enablement ファイルを書き換えたかどうかをこのハッシュの不一致で検知する。
+// legacyProjectionRemainder は、ストアにポリシーが無い拡張名についての旧ルール（インストール待ち）。
 export interface ExtensionStoreSnapshot {
   version: 2;
   generation: number;
@@ -59,11 +75,15 @@ export interface ExtensionStoreBatchMutationOutcome {
   updated: boolean;
 }
 
+// 【補足】拡張の識別子。id は 64 桁の 16 進（SHA-256 由来）、name は拡張名。assertIdentity() で検証される。
 export interface ExtensionIdentity {
   id: string;
   name: string;
 }
 
+// 【補足】getActivation() の戻り値。default/workspace は設定値、effective は最終的に適用される状態、
+// source はその判定根拠（どの設定が効いたか）を表す。
+// 'cli_override' はこのファイル内では返さない（呼び出し側で CLI 引数による上書きを表現するための値と【推測】）。
 export interface ExtensionActivationResult {
   default: ExtensionActivation;
   workspace: WorkspaceActivation;
@@ -81,9 +101,17 @@ interface TurnDrainWait {
   checkOwnership?: () => void;
 }
 
+// 【補足】AsyncLocalStorage は Node.js の「非同期コンテキスト変数」。Java の ThreadLocal に相当するが、
+// スレッドではなく async/await の呼び出しチェーン単位で値が引き継がれる。
+// withExtensionTurnDrainWait() の run() 内から呼ばれた withWritableLock() だけがこの待機設定を参照できる。
 const turnDrainWait = new AsyncLocalStorage<TurnDrainWait>();
 
-/** Scope a caller's wait budget to mutations it owns. No setting or global queue is changed. */
+/** Scope a caller's wait budget to mutations it owns. No setting or global queue is changed. （呼び出し元が所有する変更操作に限って待機予算を適用する。設定やグローバルなキューは一切変更しない。） */
+// 【補足】実行中のエージェントターンが拡張を読み取り中（turn reader が存在）だと書き込みは
+// ExtensionStoreInUseError で拒否される。この関数で包むと、その拒否を milliseconds（最大 300 秒）まで
+// バックオフしながら再試行する（実際の再試行は withWritableLock() 内）。
+// signal で中断でき、checkOwnership は再試行の都度呼ばれて操作の所有権が失われていないか確認する。
+// 呼び出し元: packages/cli/src/serve/routes/workspace-extensions-controller.ts（waitForTurnDrainMs 指定時）。
 export function withExtensionTurnDrainWait<T>(
   milliseconds: number,
   signal: AbortSignal,
@@ -102,32 +130,49 @@ export function withExtensionTurnDrainWait<T>(
   );
 }
 
+// 【補足】コンストラクタ引数。すべて省略可（? はオプショナルプロパティ）。省略時は
+// ~/.qwen/extensions、~/.qwen/extension-store、extensions/extension-enablement.json を使う。テストで一時ディレクトリを渡す用途が主。
 export interface ExtensionStoreOptions {
   extensionsDir?: string;
   storeDir?: string;
   enablementPath?: string;
 }
 
+// 【補足】判別可能なユニオン型（discriminated union）。status の値で他のプロパティの有無が決まる。
+// 'empty' は「拡張が 1 つも無いと証明できた」場合のみ。不確かなら 'unknown' と理由を返す。
 export type ExtensionStoreEmptiness =
   | { status: 'empty' }
   | { status: 'installed' | 'unknown'; reason: string };
 
+// 【補足】staging: インストール/更新前に新しいアーティファクトを展開する作業場所、
+// rollback: 入れ替え前の旧アーティファクトの退避先、transactions: ジャーナル（<uuid>.json）の置き場。
 const STORE_TRANSACTION_DIRS = ['staging', 'rollback', 'transactions'];
 const STORE_FILES = new Set(['state.json', 'state.previous.json', 'lock']);
 // Temporary files left by atomicWriteJSON before publishing its target.
+// atomicWriteJSON が対象ファイルを公開（rename）する前に残す一時ファイル名のパターン。
 const JOURNAL_WRITE_LEFTOVER = /^[0-9a-f-]{36}\.json\.[0-9a-f]{12}\.tmp$/;
 const STATE_WRITE_LEFTOVER = /^state(?:\.previous)?\.json\.[0-9a-f]{12}\.tmp$/;
 
 // Hidden entries do not denote installed artifacts; they include read leases
 // and filesystem metadata such as `.DS_Store`.
+//
+// 日本語
+// 隠しエントリ（ドット始まり）はインストール済みアーティファクトを表さない。
+// 読み取りリース（turn reader のソケット等）や `.DS_Store` のようなファイルシステムのメタデータが該当する。
 function isStoreName(name: string): boolean {
   return !name.startsWith('.');
 }
 
+// 【補足】インストール時の初期有効化範囲。'user' = 全ワークスペースで有効、
+// 'workspace' = デフォルト無効にして指定ワークスペースだけ有効。
 export type InitialExtensionActivation =
   | { scope: 'user' }
   | { scope: 'workspace'; workspacePath: string };
 
+// 【補足】commitArtifact() の入力。
+// - destinationDirectory: extensionsDir 直下の配置先（直下の子でなければ拒否）。
+// - stagingDirectory: storeDir/staging 直下に用意した新アーティファクト（install/update で必須、uninstall では不可）。
+// - expectedArtifactGeneration: update 準備中に他の更新が割り込んでいないかの楽観ロック値。
 export interface CommitExtensionArtifactInput {
   operation: 'install' | 'update' | 'uninstall';
   identity: ExtensionIdentity;
@@ -137,6 +182,11 @@ export interface CommitExtensionArtifactInput {
   expectedArtifactGeneration?: number;
 }
 
+// 【補足】トランザクションジャーナル（storeDir/transactions/<transactionId>.json）。
+// commitArtifact() が作業開始前に書き、各段階で phase を更新する。プロセスがクラッシュしても
+// 次回のロック取得時に recoverTransactionsUnlocked() がこれを読み、未完了ならロールバックする（WAL に近い考え方）。
+// phase: 'prepared'（入れ替え前）→ 'artifact_swapped'（ディレクトリ入れ替え済み）→ 'state_committed'（state.json 書き込み済み）。
+// CommitExtensionArtifactInput['operation'] は「インデックスアクセス型」で、別の型のプロパティ型を参照する TS 構文。
 interface ExtensionTransactionJournal {
   version: 1;
   transactionId: string;
@@ -145,28 +195,43 @@ interface ExtensionTransactionJournal {
   destinationDirectory: string;
   stagingDirectory?: string;
   backupDirectory: string;
-  /** Absent means 'rename'. 'copy' is the Windows fallback for a locked one. */
+  /** Absent means 'rename'. 'copy' is the Windows fallback for a locked one. （未設定は 'rename' を意味する。'copy' はロックされたディレクトリに対する Windows 用のフォールバック。） */
   swapStrategy?: 'rename' | 'copy';
-  /** Absent means false. Set when a rollback could not complete. */
+  /** Absent means false. Set when a rollback could not complete. （未設定は false。ロールバックを完了できなかったときに設定される。） */
   rollbackBlocked?: boolean;
-  /** Absent means false. Set when only the transaction's teardown is owed. */
+  /** Absent means false. Set when only the transaction's teardown is owed. （未設定は false。トランザクションの後片付け（teardown）だけが残っているときに設定される。） */
   cleanupPending?: boolean;
-  /** Absent means now. Epoch ms before recovery retries the owed step. */
+  /** Absent means now. Epoch ms before recovery retries the owed step. （未設定は「今すぐ」。復旧処理が残りの手順を再試行するまでの時刻（エポックミリ秒）。） */
   rollbackRetryAt?: number;
   /** Set for a rollback mark: true when a holder may let go, false when a fault
    *  blocked the step, so a refusal never blames a held directory for a fault.
-   *  Absent on journals written before this field, and on cleanup marks. */
+   *  Absent on journals written before this field, and on cleanup marks.
+   *
+   *  日本語
+   *  ロールバック待ちの印に付ける値。保持者（ハンドルを開いているプロセス）がいずれ手放す見込みなら true、
+   *  障害（fault）で手順が阻まれたなら false。これにより、障害による拒否を「ディレクトリが掴まれている」せいだと
+   *  誤って報告しない。このフィールド導入前に書かれたジャーナルや、cleanup の印には存在しない。 */
   rollbackHeld?: boolean;
   /** Ordering key among journals of one generation: epoch ms, stamped once at
    *  creation and never recomputed, because marking a journal rewrites the
    *  file's mtime. Absent on journals written before this field, filled in from
-   *  the mtime observed on first read. */
+   *  the mtime observed on first read.
+   *
+   *  日本語
+   *  同一世代のジャーナル同士の並び順キー（エポックミリ秒）。作成時に一度だけ刻み、以後は再計算しない。
+   *  ジャーナルに印を付けるとファイルの mtime が書き換わってしまうため。
+   *  このフィールド導入前のジャーナルには無く、最初に読んだときに観測した mtime で補完される。 */
   orderMs?: number;
   previousGeneration: number;
   targetGeneration: number;
   targetSnapshot: ExtensionStoreSnapshot;
 }
 
+// 【補足】以下はストアが投げるエラー型。code プロパティで種類を判別でき、上位（CLI/serve の API 応答）でも利用される。
+// - ExtensionStoreCorruptError: state.json/ジャーナル/enablement ファイルが壊れている。
+// - ExtensionStoreBusyError: プロセス間ロック（proper-lockfile）を取得できなかった。
+// - ExtensionConflictError: 名前衝突・未インストール・世代不一致など、操作の前提が満たされない。
+// - ExtensionDirectoryLockedError: Windows で他プロセスがディレクトリを開いていて入れ替えられない。
 export class ExtensionStoreCorruptError extends Error {
   readonly code = 'extension_store_corrupt';
 
@@ -185,6 +250,8 @@ export class ExtensionStoreBusyError extends Error {
   }
 }
 
+// 【補足】ジャーナルに記録されたパスがストア管理外を指している場合のエラー（改ざん・破損対策）。
+// ExtensionStoreCorruptError のサブクラスなので、読み込み時は破損扱いで隔離（quarantine）される。
 class UnsafeRecoveredJournalError extends ExtensionStoreCorruptError {}
 
 export class ExtensionConflictError extends Error {
@@ -210,6 +277,10 @@ export class ExtensionDirectoryLockedError extends Error {
 
 // On Windows a permission denial arrives as EPERM too, so the code alone cannot
 // separate it from a held handle; a `symlink` failure can be - and is not a lock.
+//
+// 日本語
+// Windows では権限拒否も EPERM で届くため、エラーコードだけでは「ハンドルが掴まれている」状態と区別できない。
+// ただし `symlink` の失敗は区別でき、これはロックではない。
 function isDirectoryLockError(error: unknown): boolean {
   return (
     isNodeError(error) &&
@@ -224,6 +295,10 @@ function isNotFoundError(error: unknown): boolean {
 
 // Synthetic lock error for marking an older journal whose newer was deferred
 // this pass: no real lock happened, but the owed step needs its window.
+//
+// 日本語
+// 今回のパスで新しい方のジャーナルが先送りされたとき、古い方のジャーナルに印を付けるための合成ロックエラー。
+// 実際にロックが発生したわけではないが、残っている手順には再試行待ちの時間枠（window）が必要になる。
 function lockErrorFor(path: string): NodeJS.ErrnoException {
   const error = new Error('EPERM') as NodeJS.ErrnoException;
   error.code = 'EPERM';
@@ -233,6 +308,11 @@ function lockErrorFor(path: string): NodeJS.ErrnoException {
 
 // Move a journal whose restore is unrecoverable aside so the next pass
 // does not re-enter the doomed branch.
+//
+// 日本語
+// 復元不能なジャーナルを脇へ移動（隔離）し、次のパスが失敗確定の分岐に再び入らないようにする。
+// 【補足】`<journal>.json.corrupt-<uuid>` にリネームする。拡張子が .json でなくなるため、
+// 以降の走査（name.endsWith('.json')）の対象から外れる。成功なら true、リネーム失敗なら false。
 async function quarantineJournal(
   journalPath: string,
   cause: unknown,
@@ -258,6 +338,13 @@ async function quarantineJournal(
  * Whether a transaction no longer needs its rollback: its state is committed,
  * or a rollback already restored the destination and only left its backup
  * behind.
+ *
+ * 日本語
+ * トランザクションにロールバックがもう不要かどうか。状態がコミット済みであるか、
+ * ロールバックがすでに配置先を復元済みでバックアップだけが残っている場合に true。
+ * 【補足】3 つ目の条件: ロールバック未阻止で、現在の state.json の世代がジャーナルの目標世代以上なら、
+ * state_committed の phase 更新が書けなかっただけでコミット自体は済んでいると判断できる。
+ * `snapshot?.generation ?? -1` は「snapshot が null/undefined なら -1」（オプショナルチェーンと Null 合体演算子）。
  */
 function isTransactionResolved(
   journal: ExtensionTransactionJournal,
@@ -271,7 +358,7 @@ function isTransactionResolved(
   );
 }
 
-/** Total sleep one store operation may spend on lock retries. */
+/** Total sleep one store operation may spend on lock retries. （1 回のストア操作がロック再試行のスリープに使える合計時間。） */
 const LOCK_RETRY_BUDGET_MS = 1000;
 
 /**
@@ -279,14 +366,22 @@ const LOCK_RETRY_BUDGET_MS = 1000;
  * retry: far longer than a transient hold, so reads stop re-copying a held
  * tree while the directory heals on its own once the holder lets go. A
  * deadline further out than this reads as a moved clock, not a live window.
+ *
+ * 日本語
+ * ロックで阻まれたトランザクションの残り手順は、再試行までこの時間だけ待つ。一時的な保持よりはるかに長いので、
+ * 掴まれたツリーを読み取りのたびに再コピーすることを避けられ、保持者が手放せばディレクトリは自然に回復する。
+ * これより先の期限が記録されていたら、有効な待機枠ではなく「時計が動いた（巻き戻った）」と解釈する（retryDue() 参照）。
  */
 const ROLLBACK_RETRY_DELAY_MS = 5000;
 
-/** Keeps one operation's retries from scaling with the entries it walks. */
+/** Keeps one operation's retries from scaling with the entries it walks. （1 回の操作の再試行回数が、走査するエントリ数に比例して増えないようにする。） */
+// 【補足】オブジェクトにして参照渡しすることで、再帰的なツリー操作の全段で残り予算を共有する。
 interface LockRetryBudget {
   remainingMs: number;
 }
 
+// 【補足】コピー中・削除中のバックアップに付ける一時名（`<backup>.partial`）。
+// 完成したバックアップだけが本来の名前を持つので、中途半端なバックアップから復元してしまうことを防ぐ。
 function partialBackupPath(backupDirectory: string): string {
   return `${backupDirectory}.partial`;
 }
@@ -310,6 +405,9 @@ function entryKind(stats: {
   return stats.isDirectory() ? 'dir' : 'file';
 }
 
+// 【補足】同一プロセス内の排他用ミューテックス（storeDir ごとに 1 つ）。プロセス間の排他は
+// proper-lockfile のロックファイルで行う（withLock() 参照）。2 段構えにしているのは、同一プロセス内の
+// 並行 async 処理がロックファイル取得で互いにリトライし合うのを避けるため【推測】。
 const storeMutexes = new Map<string, Mutex>();
 
 function getStoreMutex(storeDir: string): Mutex {
@@ -321,6 +419,8 @@ function getStoreMutex(storeDir: string): Mutex {
   return mutex;
 }
 
+// 【補足】Override.matchesPath() と比較できる形にパスを正規化する（区切りを / に、先頭と末尾に / を付ける）。
+// 例: "C:\\work\\proj" → "/C:/work/proj/"
 function normalizeRulePath(workspacePath: string): string {
   let normalized = workspacePath.replace(/\\/g, '/');
   if (!normalized.startsWith('/')) normalized = `/${normalized}`;
@@ -328,6 +428,8 @@ function normalizeRulePath(workspacePath: string): string {
   return normalized;
 }
 
+// 【補足】ワークスペースパスを絶対パス化し、シンボリックリンクを解決した実パスにする（workspaceOverrides のキーになる）。
+// 存在しないパスは解決できないので path.resolve() の結果をそのまま使う。
 function canonicalizeWorkspacePath(workspacePath: string): string {
   const resolved = path.resolve(workspacePath);
   try {
@@ -349,6 +451,8 @@ async function readDirectoryIfPresent(
   }
 }
 
+// 【補足】レガシー投影（enablement ファイルの内容）の SHA-256。JSON.stringify はキー順に依存するため、
+// 同じ手順（buildLegacyProjection）で生成した投影同士を比較する前提。
 function projectionHash(projection: AllExtensionsEnablementConfig): string {
   return crypto
     .createHash('sha256')
@@ -356,6 +460,9 @@ function projectionHash(projection: AllExtensionsEnablementConfig): string {
     .digest('hex');
 }
 
+// 【補足】戻り値型 `projection is ...` は型ガード（type guard）。true を返した後の呼び出し側では
+// projection がその型として扱われる（Java の instanceof 後のキャスト不要化に近い）。
+// 検証内容: オブジェクトであり、拡張名が大文字小文字を無視して重複せず、各値が { overrides: string[] } であること。
 function validLegacyProjection(
   projection: unknown,
 ): projection is AllExtensionsEnablementConfig {
@@ -383,6 +490,7 @@ function validLegacyProjection(
   });
 }
 
+// 【補足】レガシー投影から拡張名（大文字小文字無視）に対応するルール配列を取り出す。無ければ空配列。
 function findLegacyRules(
   projection: AllExtensionsEnablementConfig,
   name: string,
@@ -395,6 +503,8 @@ function findLegacyRules(
   );
 }
 
+// 【補足】id（64 桁の小文字 16 進）と name（英数字・-_.のみ）を検証する。name は extensionsDir 直下の
+// ディレクトリ名にもなるため、パストラバーサル（"../" 等）を防ぐセキュリティ上の意味もある。
 function assertIdentity(identity: ExtensionIdentity): void {
   if (!/^[a-f0-9]{64}$/.test(identity.id)) {
     throw new Error(`Invalid extension id "${identity.id}".`);
@@ -404,6 +514,11 @@ function assertIdentity(identity: ExtensionIdentity): void {
   }
 }
 
+// 【補足】旧形式と同じ「パス配下すべて（サブディレクトリ含む）」のルールで有効/無効を設定する。
+// 手順:
+// 1. scopePath 配下に該当する既存の workspaceOverrides を削除（新ルールで上書きされるため）。
+// 2. 新ルール（無効なら "!<path>/*"）を作り、それと衝突・同一・子にあたる既存ルールを取り除く。
+// 3. 新ルールを末尾に追加（後のルールほど優先されるので末尾が勝つ）。
 function setLegacyPathActivation(
   policy: ExtensionPolicy,
   scopePath: string,
@@ -432,6 +547,9 @@ function setLegacyPathActivation(
   policy.legacyPathRules = rules;
 }
 
+// 【補足】ワークスペース固有の指定を解除する。ただしレガシーパスルールがそのワークスペースに一致する場合は、
+// 単に削除するとレガシールールが効いてしまうため、明示的に 'inherit'（デフォルトに従う）を記録する。
+// canonicalWorkspace はデフォルト引数（呼び出し時に評価される）。一括処理では呼び出し側で一度だけ計算して渡す。
 function clearWorkspaceActivation(
   policy: ExtensionPolicy,
   workspacePath: string,
@@ -454,6 +572,10 @@ function clearWorkspaceActivation(
   }
 }
 
+// 【補足】state.json の文字列をパースし、スキーマを手書きで厳密に検証する（Zod 等は使っていない）。
+// JSON 構文エラーもスキーマ不一致も ExtensionStoreCorruptError として投げ、withLock() 内の
+// recoverCorruptStateUnlocked() が state.previous.json やジャーナルから復旧を試みるきっかけになる。
+// ジャーナル内の targetSnapshot の検証にも再利用される（readJournalUnlocked()）。
 function parseState(
   content: string,
   statePath: string,
@@ -545,6 +667,10 @@ function parseState(
   return value as ExtensionStoreSnapshot;
 }
 
+// 【補足】拡張ストア本体。公開メソッドはすべて withLock()（プロセス内ミューテックス＋プロセス間ロックファイル）
+// の中で動き、ロック取得のたびに破損状態の復旧と未完了トランザクションの回復を先に行う。
+// 「Unlocked」で終わる private メソッドはロック保持中に呼ぶ前提で、自身ではロックを取らない。
+// ExtensionManager（packages/core/src/extension/extensionManager.ts）が 1 インスタンスを保持して使う。
 export class ExtensionStore {
   readonly extensionsDir: string;
   readonly storeDir: string;
@@ -567,6 +693,9 @@ export class ExtensionStore {
     this.lockPath = path.join(this.storeDir, 'lock');
   }
 
+  // 【補足】エージェントプラグイン（agent-plugins-v1）が永続データを置くディレクトリのパスを返す（作成はしない）。
+  // id を検証してからパスに埋め込むので、パストラバーサルを防げる。
+  // 呼び出し元: extensionManager.ts（MCP サーバー起動時などに渡す）。
   agentPluginDataRoot(extensionId: string): string {
     if (!/^[a-f0-9]{64}$/.test(extensionId)) {
       throw new Error(`Invalid extension id "${extensionId}".`);
@@ -584,6 +713,14 @@ export class ExtensionStore {
    * store's lock, recovery or initialization and without writing anything.
    * Evidence that is inconsistent, in flight or changes while it is read is
    * `unknown`, never `empty`.
+   *
+   * 日本語
+   * インストール済み拡張の集合が「空であると証明できるか」を、ストアのロック・復旧・初期化を行わず、
+   * 何も書き込まずに読み取る。矛盾している、処理途中である、読み取り中に変化した、といった証拠は
+   * 決して `empty` ではなく `unknown` とする。
+   * 【補足】読み取り前後でディレクトリ一覧と主要ファイルの stat から作った指紋（fingerprint）を比較し、
+   * 変化していれば結果を信用しない（楽観的な一貫性チェック）。例外はすべて 'unknown' に変換して返す。
+   * 呼び出し元: packages/cli/src/config/managed-compatibility.ts（管理設定の互換性判定）。
    */
   async inspectEmptiness(): Promise<ExtensionStoreEmptiness> {
     try {
@@ -609,8 +746,12 @@ export class ExtensionStore {
     }
   }
 
+  // 【補足】空判定の本体。順に (1) extensionsDir にディレクトリがあれば installed、
+  // (2) storeDir に進行中トランザクションや想定外のエントリがあれば unknown、
+  // (3) enablement ファイルの状態、(4) state.json の内容とレガシー投影ハッシュの一致、を確認する。
   private async inspectEmptinessOnce(): Promise<ExtensionStoreEmptiness> {
     // The manager loads directories only; files there are control files.
+    // マネージャーが読み込むのはディレクトリだけで、そこにあるファイルは制御用ファイルである。
     for (const entry of (await readDirectoryIfPresent(this.extensionsDir)) ??
       []) {
       const entryPath = path.join(this.extensionsDir, entry);
@@ -633,6 +774,7 @@ export class ExtensionStore {
         if (entry === 'transactions') {
           // Recovery acts only on `.json` journals. It leaves the journals it
           // quarantined, and temporary files, where they are for good.
+          // 復旧処理が扱うのは `.json` のジャーナルだけ。隔離したジャーナルや一時ファイルは恒久的にその場に残す。
           if (contents.some((name) => name.endsWith('.json'))) {
             return {
               status: 'unknown',
@@ -644,6 +786,8 @@ export class ExtensionStore {
           // An install prepares its staging directory without the lock or a
           // journal, so nothing removes one it leaves before it commits;
           // recovery clears only what a journal names.
+          // インストールはロックもジャーナルも無しにステージングディレクトリを用意するので、コミット前に
+          // 残されたものを消す仕組みは無い。復旧処理が片付けるのはジャーナルに記載されたものだけである。
           return {
             status: 'unknown',
             reason:
@@ -711,6 +855,8 @@ export class ExtensionStore {
     }
     // Legacy rules the state keeps for extensions that are not installed wait
     // for an install of that name; they enable nothing.
+    // state が保持している未インストール拡張向けのレガシールールは、その名前の拡張がインストールされるのを
+    // 待っているだけで、何も有効化しない（だから空判定を妨げない）。
     if (projectionHash(projection) !== state.legacyProjectionHash) {
       return {
         status: 'unknown',
@@ -720,6 +866,8 @@ export class ExtensionStore {
     return { status: 'empty' };
   }
 
+  // 【補足】ディレクトリ一覧（ソート済み）と、state/previous/enablement ファイルの
+  // dev:ino:size:mtimeNs:ctimeNs を連結した文字列。bigint: true でナノ秒精度の時刻を得る。
   private async emptinessFingerprint(): Promise<string> {
     const parts: string[] = [];
     for (const directory of [
@@ -750,6 +898,8 @@ export class ExtensionStore {
     return parts.join('\n');
   }
 
+  // 【補足】ディスク上で読み込んだ拡張一覧（extensions）とストアの状態を突き合わせ、必要ならポリシーを作成・修復して
+  // 最新スナップショットを返す（ロック付き）。
   async ensureInitialized(
     extensions: readonly ExtensionIdentity[],
   ): Promise<ExtensionStoreSnapshot> {
@@ -758,6 +908,10 @@ export class ExtensionStore {
     );
   }
 
+  // 【補足】ロックを保持したまま readArtifacts()（拡張ディレクトリの読み込み）と初期化を行い、
+  // 読み込んだ値とスナップショットの一貫性を保証する（途中で他プロセスがインストール等をできない）。
+  // ジェネリクス <T> は読み込み結果の型を呼び出し側が決めるためのもの。
+  // 呼び出し元: extensionManager.ts の拡張一覧読み込み処理。
   async readConsistent<T>(
     readArtifacts: () => Promise<{
       value: T;
@@ -771,6 +925,15 @@ export class ExtensionStore {
     });
   }
 
+  // 【補足】初期化・整合処理の本体（ロック保持中に呼ぶ）。大まかな流れ:
+  // 1. 読み込まれた拡張同士で名前（大文字小文字無視）が衝突していないか検証。
+  // 2. state.json がある場合:
+  //    a. id 変更・名前変更・declarationOnly エントリの採用など、ポリシーを読み込み済み拡張に合わせて付け替える。
+  //    b. enablement ファイルのハッシュが state と違う場合、どちらが新しいか（mtime）で
+  //       「state から enablement を再生成する」か「外部で編集された enablement を取り込む」かを決める。
+  //    c. ポリシーの無い拡張にはデフォルト（有効）のポリシーを作る。
+  //    d. 変更があれば generation を進めて保存。
+  // 3. state.json が無い場合: 全拡張のポリシーを新規作成し、generation 0 で保存（旧形式からの初回移行）。
   private async ensureInitializedUnlocked(
     extensions: readonly ExtensionIdentity[],
   ): Promise<ExtensionStoreSnapshot> {
@@ -807,11 +970,22 @@ export class ExtensionStore {
       // store (enforced case-insensitively on every commit), so a loaded
       // identity whose id is unknown safely claims the policy stored under
       // its name, provided no loaded extension still owns that entry.
+      //
+      // 日本語
+      // id の算出式が変わる（例: #7568 でプラグイン名がハッシュに追加された）と、インストール済み拡張が
+      // ストアの知らない id を指すようになる。この付け替え（re-key）が無いと、以下のブロックが新しい id で
+      // デフォルトのポリシーを新規作成して有効化状態をリセットしてしまい、旧ポリシーは孤児として残って、
+      // 後の update/uninstall で名前衝突ガードに引っかかる。ストア内の名前は（コミットごとに大文字小文字を
+      // 無視して強制されるため）一意なので、id が未知の読み込み済み拡張は、その名前で保存されたポリシーを
+      // 安全に引き継げる。ただし、そのエントリをまだ所有している読み込み済み拡張がいない場合に限る。
       const loadedIds = new Set(extensions.map((identity) => identity.id));
       for (const identity of extensions) {
         assertIdentity(identity);
         const directPolicy = existing.extensions[identity.id];
         if (directPolicy) {
+          // 【補足】同じ id のポリシーがあるが名前が変わった（拡張がリネームされた）ケース。
+          // 新しい名前が declarationOnly（事前宣言のみ）のエントリと一致すれば、その宣言の有効化設定を引き継いで統合する。
+          // 実ディレクトリ名は旧名のままなので artifactDirectory に旧名を記録しておく（??= は「未設定なら代入」）。
           if (directPolicy.name !== identity.name) {
             const nameOwner = Object.entries(existing.extensions).find(
               ([id, policy]) =>
@@ -848,6 +1022,7 @@ export class ExtensionStore {
             directPolicy.name = identity.name;
             changed = true;
           }
+          // 【補足】宣言のみだったエントリに実体が現れた（ストア外の手段で配置された等）ので、インストール済みに昇格する。
           if (directPolicy.declarationOnly) {
             delete directPolicy.declarationOnly;
             directPolicy.artifactGeneration = existing.generation + 1;
@@ -856,6 +1031,7 @@ export class ExtensionStore {
           }
           continue;
         }
+        // 【補足】id は未知だが、同名のポリシーが「読み込まれていない id」で残っている → 上記コメントの re-key を行う。
         const staleEntry = Object.entries(existing.extensions).find(
           ([id, policy]) =>
             !loadedIds.has(id) &&
@@ -877,13 +1053,17 @@ export class ExtensionStore {
           changed = true;
         }
       }
+      // 【補足】enablement ファイルが state から生成した内容と異なる = 誰か（旧 CLI やユーザー）が編集したか、
+      // 前回の投影書き込みが失敗した。mtime を比べて新しい方を正とする。
       if (existing.legacyProjectionHash !== projectionHash(legacy)) {
         legacyProjectionIsNewer = await this.legacyProjectionIsNewerThanState();
         if (!legacyProjectionIsNewer) {
+          // 【補足】state の方が新しい → enablement を state から書き直して修復する。
           try {
             await this.writeLegacyProjectionUnlocked(existing);
           } catch {
             // state.json remains authoritative; a later access retries repair.
+            // state.json が引き続き正。後のアクセスで修復を再試行する。
           }
           for (const identity of extensions) {
             assertIdentity(identity);
@@ -901,6 +1081,9 @@ export class ExtensionStore {
             changed = true;
           }
         } else {
+          // 【補足】enablement の方が新しい → 外部編集をストアの全ポリシー（＋読み込み済み拡張）に取り込む。
+          // importLegacyProjection() が「state から生成されるはずのルール」と差分を取り、反転したルールは
+          // 有効化状態の変更として反映、それ以外は legacyPathRules として保持する。
           const identities = new Map(
             Object.entries(existing.extensions).map(([id, policy]) => [
               id,
@@ -942,10 +1125,12 @@ export class ExtensionStore {
             }
           }
           if (!changed) {
+            // 【補足】取り込んでも state に変化が無い（書式だけ違う等）場合は、投影を書き直してハッシュを揃える。
             try {
               await this.writeLegacyProjectionUnlocked(existing);
             } catch {
               // state.json remains authoritative; a later access retries repair.
+              // state.json が引き続き正。後のアクセスで修復を再試行する。
             }
           }
         }
@@ -963,6 +1148,9 @@ export class ExtensionStore {
           changed = true;
         }
       }
+      // 【補足】ポリシーの無い拡張名についてのレガシールール（remainder）の取り込み元を決める。
+      // enablement が新しい、またはハッシュ一致（＝内容が state と同期済み）なら enablement、それ以外は既存の remainder。
+      // リネームされた拡張の旧名ルールは、別拡張のものとして残らないよう除外する。
       let remainderSource = legacyProjectionIsNewer
         ? legacy
         : importUnmappedLegacy
@@ -984,6 +1172,8 @@ export class ExtensionStore {
       }
       return existing;
     }
+    // 【補足】state.json がまだ無い（初回起動・旧バージョンからの移行）: 読み込み済み拡張すべてを既定で有効として登録し、
+    // 旧 enablement ファイルのルールは legacyPathRules に引き継ぐ。
     const policies: Record<string, ExtensionPolicy> = {};
     for (const identity of extensions) {
       assertIdentity(identity);
@@ -1006,6 +1196,8 @@ export class ExtensionStore {
     return snapshot;
   }
 
+  // 【補足】storeDir/staging/transaction-XXXXXX という一意な作業ディレクトリを作って返す（ロックは取らない）。
+  // 呼び出し元（extensionManager.ts のインストール/更新処理）がここへ新しい拡張を展開し、commitArtifact() に渡す。
   async createStagingDirectory(): Promise<string> {
     await this.prepareDirectories();
     const stagingRoot = path.join(this.storeDir, 'staging');
@@ -1013,7 +1205,12 @@ export class ExtensionStore {
     return await fsp.mkdtemp(path.join(stagingRoot, 'transaction-'));
   }
 
-  /** Reserve one verified generation atomically with all managed Store writes. */
+  /** Reserve one verified generation atomically with all managed Store writes. （ストアのすべての管理下の書き込みに対してアトミックに、検証済みの 1 世代を予約する。） */
+  // 【補足】エージェントのターン実行中に拡張が書き換わらないよう「読み取りリース」を取る。
+  // ロック中に現在の世代が expectedGeneration と一致し、未処理ジャーナルが無いことを確認してから
+  // turn-readers.ts の createExtensionTurnReader() でリースを作成する。戻り値は解放用の関数。
+  // リースがある間、writeSnapshotUnlocked()/withWritableLock() は ExtensionStoreInUseError で書き込みを拒否する。
+  // 呼び出し元: extensionManager.ts（ターン開始時）。
   async acquireTurnReader(
     expectedGeneration: number,
   ): Promise<() => Promise<void>> {
@@ -1027,6 +1224,8 @@ export class ExtensionStore {
       );
       // Unpublished temp files and Finder metadata cannot affect the installed
       // artifact. A remaining journal (including a quarantined one) can.
+      // 未公開の一時ファイルや Finder のメタデータはインストール済みアーティファクトに影響しない。
+      // 残っているジャーナル（隔離済みのものを含む）は影響しうる。
       if (
         (snapshot?.generation ?? 0) !== expectedGeneration ||
         entries.some(
@@ -1042,6 +1241,11 @@ export class ExtensionStore {
     });
   }
 
+  // 【補足】書き込み用のロック取得。withLock() の中で turn reader（実行中ターン）が無いことを確認してから write() を実行する。
+  // withExtensionTurnDrainWait() のコンテキスト（wait）がある場合のみ、reader が居て拒否されたときに
+  // 50ms から倍々（最大 500ms）で期限まで再試行する。wait が無ければ ExtensionStoreInUseError をそのまま投げる。
+  // 再試行はロックを一度手放してから行う（ロックを握ったまま待つと他の操作を塞ぐため）。
+  // `for (;;)` は無限ループ（Java の while (true) と同じ）。
   private async withWritableLock<T>(write: () => Promise<T>): Promise<T> {
     const wait = turnDrainWait.getStore();
     let retryDelay = 50;
@@ -1064,6 +1268,10 @@ export class ExtensionStore {
             throw new ExtensionStoreInUseError();
           // Only a pre-transaction refusal may be retried. Never replay a
           // callback after an artifact swap, journal write or acknowledgement.
+          // 再試行してよいのはトランザクション開始前の拒否だけ。アーティファクトの入れ替え、ジャーナル書き込み、
+          // 完了通知の後でコールバックを再実行してはならない。
+          // 【補足】busy は assertNoExtensionTurnReaders() の失敗時だけ設定されるので、write() 内部の
+          // エラーは catch 側で busy !== error となり再試行されない。
           return write();
         });
       } catch (error) {
@@ -1080,6 +1288,18 @@ export class ExtensionStore {
     }
   }
 
+  // 【補足】拡張のインストール/更新/アンインストールを、クラッシュに耐えるトランザクションとして確定させる中核メソッド。
+  // 手順:
+  // 1. 前提検証（存在有無、名前衝突、id と名前の対応、update の楽観ロック）。
+  // 2. 目標スナップショット targetSnapshot を作る（install は新規ポリシー作成または宣言エントリの採用）。
+  // 3. 同じ配置先に未解決トランザクションが無いことを確認（assertNoPendingTransaction）。
+  // 4. ジャーナルを phase='prepared' で書く。
+  // 5. 既存ディレクトリを rollback/<id> へ退避（rename。Windows でロック中なら copy に切替）。
+  // 6. staging を配置先へ移動（copy 戦略ならコピー＋不要ファイルの削除）。phase='artifact_swapped'。
+  // 7. state.json を書く（ここがコミットポイント）。phase='state_committed'。
+  // 8. バックアップ・staging・ジャーナルを削除（失敗しても次回の復旧で再試行）。
+  // 7 より前に失敗した場合はその場でロールバックし、ロールバックも失敗したら AggregateError で両方を報告する。
+  // 呼び出し元: extensionManager.ts のインストール/更新/アンインストール処理。
   async commitArtifact(
     input: CommitExtensionArtifactInput,
   ): Promise<ExtensionStoreSnapshot> {
@@ -1097,6 +1317,7 @@ export class ExtensionStore {
       );
       const journalPath = path.join(transactionsDir, `${transactionId}.json`);
       const currentPolicy = snapshot.extensions[input.identity.id];
+      // 【補足】update/uninstall では、リネーム後も実ディレクトリは旧名のままのことがあるため artifactDirectory を優先する。
       const destinationDirectory =
         input.operation !== 'install' && currentPolicy?.artifactDirectory
           ? path.join(this.extensionsDir, currentPolicy.artifactDirectory)
@@ -1121,6 +1342,9 @@ export class ExtensionStore {
           extensionId !== input.identity.id &&
           policy.name.toLowerCase() === input.identity.name.toLowerCase(),
       );
+      // 【補足】「採用可能（adoptable）」= install 時に既存ポリシーを引き継いでよいエントリ。
+      // declarationOnly（設定だけ先に宣言されたもの）か、preserveActivationOnNextInstall が付いていて
+      // 実ディレクトリが存在しないもの（外部で削除された拡張の設定を再インストール時に復活させる）。
       const currentPolicyIsAdoptable =
         input.operation === 'install' &&
         !!currentPolicy &&
@@ -1179,6 +1403,7 @@ export class ExtensionStore {
         );
       }
 
+      // 【補足】structuredClone はディープコピー。失敗時に元の snapshot を汚さないよう、複製上で目標状態を組み立てる。
       const targetSnapshot = structuredClone(snapshot);
       if (input.operation === 'install') {
         const declarationEntry = currentPolicyIsAdoptable
@@ -1197,6 +1422,7 @@ export class ExtensionStore {
           policy.artifactGeneration = targetSnapshot.generation + 1;
           targetSnapshot.extensions[input.identity.id] = policy;
         } else {
+          // 【補足】新規ポリシー。`!` は非 null アサーション（上で install には initialActivation 必須と検証済み）。
           const initial = input.initialActivation!;
           const rules = findLegacyRules(
             snapshot.legacyProjectionRemainder ?? {},
@@ -1266,6 +1492,8 @@ export class ExtensionStore {
 
       // One allowance per transaction: a transient hold spends it once, so the
       // store lock is not held longer for a tree with many held entries.
+      // 再試行の許容量はトランザクションごとに 1 つ。一時的な保持で一度消費されるので、
+      // 掴まれたエントリが多いツリーでもストアのロックを長く握り続けない。
       const swapBudget: LockRetryBudget = {
         remainingMs: LOCK_RETRY_BUDGET_MS,
       };
@@ -1275,6 +1503,9 @@ export class ExtensionStore {
           try {
             await renameWithRetry(destinationDirectory, backupDirectory, 3, 50);
           } catch (error) {
+            // 【補足】Windows では拡張を読み込んだプロセスがディレクトリを開いているとリネームできない。
+            // その場合だけ「コピーで退避し、中身を上書きする」戦略に切り替え、先にジャーナルへ記録する
+            // （ロールバック時に rename ではなく copy で戻す必要があるため）。
             if (process.platform !== 'win32' || !isDirectoryLockError(error)) {
               throw error;
             }
@@ -1290,6 +1521,7 @@ export class ExtensionStore {
               );
             }
             // The walks below refuse a linked root, so the swap must not start one.
+            // 以下のツリー走査はリンクされたルートを拒否するので、入れ替えをそのような状態で始めてはならない。
             const destinationStats = await lstatOrNull(destinationDirectory);
             if (destinationStats && !destinationStats.isDirectory()) {
               throw new Error(
@@ -1298,6 +1530,8 @@ export class ExtensionStore {
             }
             // A half-copied backup would be restored over an intact destination.
             // The failure names the extension directory; rollback paths are internal.
+            // コピー途中のバックアップが無傷の配置先に上書き復元されてしまうのを防ぐ（.partial に書いてから rename）。
+            // 失敗時のメッセージには拡張ディレクトリを示す。rollback 配下のパスは内部的なものなので出さない。
             const partialBackup = partialBackupPath(backupDirectory);
             await this.withLockHint(destinationDirectory, async () => {
               await this.removeWithRetry(partialBackup, swapBudget);
@@ -1323,6 +1557,8 @@ export class ExtensionStore {
               );
               // Copy first, then prune: deleting ahead of the copy would widen the
               // window in which a crash leaves the extension missing content.
+              // 先にコピーし、その後で不要ファイルを削除する。コピーより前に削除すると、
+              // クラッシュ時に拡張の中身が欠けた状態になる時間帯が広がってしまう。
               await this.copyTree(
                 stagingDirectory,
                 destinationDirectory,
@@ -1364,6 +1600,8 @@ export class ExtensionStore {
         } catch {
           // The snapshot generation is enough for recovery to recognize the
           // commit even if this advisory phase update could not be persisted.
+          // この参考情報としての phase 更新を保存できなくても、復旧処理はスナップショットの世代から
+          // コミット済みと判断できる（isTransactionResolved() 参照）。
         }
       } catch (error) {
         if (!stateCommitted) {
@@ -1386,11 +1624,14 @@ export class ExtensionStore {
       } catch {
         // The committed state is authoritative. Recovery retries cleanup on
         // the next store operation without reporting a false mutation failure.
+        // コミット済みの状態が正。後片付けは次のストア操作で復旧処理が再試行するので、
+        // 変更が失敗したかのような誤った報告はしない。
       }
       return targetSnapshot;
     });
   }
 
+  // 【補足】ロックを取って（＝復旧処理も済ませて）現在のスナップショットを返す。state.json が無ければ空のスナップショット。
   async readSnapshot(): Promise<ExtensionStoreSnapshot> {
     return await this.withLock(async () => {
       const snapshot = await this.readSnapshotUnlocked();
@@ -1399,6 +1640,11 @@ export class ExtensionStore {
     });
   }
 
+  // 【補足】指定ワークスペースで拡張が有効かどうかを判定する純粋関数（I/O は realpath のみ、ロック不要）。
+  // 優先順位: (1) ワークスペースの明示指定 enabled/disabled → (2) 'inherit' ならデフォルト →
+  // (3) レガシーパスルール（一致したもののうち最後のものが勝つ）→ (4) デフォルト。
+  // ポリシーが無い、または名前が一致しない場合は「有効」とみなす。
+  // 呼び出し元: extensionManager.ts（拡張の読み込み時・状態表示時）。
   getActivation(
     snapshot: ExtensionStoreSnapshot,
     extensionId: string,
@@ -1456,6 +1702,8 @@ export class ExtensionStore {
     };
   }
 
+  // 【補足】以下 set*/clear* 系はいずれも mutate()（単一）または mutateMany()（複数）に
+  // 「ポリシーをどう変えるか」のコールバックを渡す形で実装されている（Strategy パターン的な書き方）。
   async setDefaultActivation(
     identity: ExtensionIdentity,
     activation: ExtensionActivation,
@@ -1475,6 +1723,7 @@ export class ExtensionStore {
     return outcome.snapshot;
   }
 
+  // 【補足】有効化範囲を丸ごと置き換える（ワークスペース上書きとレガシールールは破棄）。
   async setActivationScope(
     identity: ExtensionIdentity,
     activation: InitialExtensionActivation,
@@ -1503,6 +1752,8 @@ export class ExtensionStore {
     });
   }
 
+  // 【補足】拡張内スキルのワークスペース別の有効/無効を返す。指定が無ければ null（呼び出し側で既定値を使う）。
+  // スキル名は前後空白除去・小文字化して比較する。Object.hasOwn はプロトタイプ由来のキーを除外するための判定。
   getSkillWorkspaceOverride(
     snapshot: ExtensionStoreSnapshot,
     extensionId: string,
@@ -1517,6 +1768,10 @@ export class ExtensionStore {
     return states && Object.hasOwn(states, name) ? states[name]! : null;
   }
 
+  // 【補足】スキルのワークスペース別設定を既存の値にマージ（スプレッド構文 `...` で浅いコピー＋上書き）して保存する。
+  // expectedArtifactGeneration が現在のアーティファクト世代と違えば、準備中に拡張が更新されたとして拒否（楽観ロック）。
+  // beforeCommit は書き込み直前に呼ばれるフックで、呼び出し側が最終確認（例外で中断）するために使う。
+  // 呼び出し元: extensionManager.ts。
   async setSkillWorkspaceOverrides(
     identity: ExtensionIdentity,
     workspacePath: string,
@@ -1563,6 +1818,8 @@ export class ExtensionStore {
     });
   }
 
+  // 【補足】mutateMany() の第 3 引数 false（declareUnknown=false）により、ストアに無い拡張は
+  // 宣言エントリを作らずスキップする（解除操作のために新しいエントリを作る意味が無いため）。
   async clearWorkspaceActivations(
     identities: readonly ExtensionIdentity[],
     workspacePath: string,
@@ -1587,6 +1844,8 @@ export class ExtensionStore {
     });
   }
 
+  // 【補足】単一拡張のポリシー変更の共通処理。書き込みロック下で最新状態を読み、インストール済み（宣言のみでない）
+  // かつ名前一致を確認してから update() を適用し、generation を進めて保存する。
   private async mutate(
     identity: ExtensionIdentity,
     update: (policy: ExtensionPolicy) => void,
@@ -1619,6 +1878,13 @@ export class ExtensionStore {
     });
   }
 
+  // 【補足】複数拡張への一括変更。mutate() と違い、未インストールの拡張にも declareUnknown=true なら
+  // declarationOnly のエントリを作って設定を先に記録できる（後のインストールで採用される）。
+  // 手順:
+  // 1. enablement ファイルが外部で更新されていれば、ensureInitializedUnlocked() と同様に取り込む。
+  // 2. 各 identity のポリシーを id → 名前の順で探し、無ければ宣言エントリを作る（または skip）。
+  // 3. 実ディレクトリが消えているインストール済みポリシーは宣言のみに格下げする。
+  // 4. update() を全ポリシーに適用して保存。対象が 0 件なら書き込まずに updated: false を返す。
   private async mutateMany(
     identities: readonly ExtensionIdentity[],
     update: (policy: ExtensionPolicy) => void,
@@ -1707,6 +1973,8 @@ export class ExtensionStore {
     });
   }
 
+  // 【補足】ポリシーに対応する拡張ディレクトリが extensionsDir に存在するか。完全一致が無ければ
+  // 大文字小文字を無視して一覧から探す（大文字小文字を区別しないファイルシステムとの差を吸収するため【推測】）。
   private async extensionArtifactExists(
     policy: ExtensionPolicy,
   ): Promise<boolean> {
@@ -1734,6 +2002,7 @@ export class ExtensionStore {
     };
   }
 
+  // 【補足】ロック無しで state.json を読む。ファイルが無ければ null、壊れていれば ExtensionStoreCorruptError。
   private async readSnapshotUnlocked(): Promise<ExtensionStoreSnapshot | null> {
     let content: string;
     try {
@@ -1745,6 +2014,7 @@ export class ExtensionStore {
     return parseState(content, this.statePath);
   }
 
+  // 【補足】旧形式の extension-enablement.json を読む。無ければ空オブジェクト、壊れていれば ExtensionStoreCorruptError。
   private async readLegacyProjection(): Promise<AllExtensionsEnablementConfig> {
     try {
       const projection: unknown = JSON.parse(
@@ -1768,6 +2038,10 @@ export class ExtensionStore {
     }
   }
 
+  // 【補足】state（V2）から旧形式の enablement 設定を生成する（旧 CLI が読める互換出力）。
+  // 各拡張について: デフォルト無効なら "!/*"（全パス無効）、続けてレガシールール、最後にワークスペースごとの
+  // 上書き（サブディレクトリを含まない完全一致ルール）を並べる。旧形式は後のルールほど優先される。
+  // Object.create(null) はプロトタイプを持たないオブジェクトで、"__proto__" 等の拡張名でも安全に辞書として使える。
   private buildLegacyProjection(
     snapshot: ExtensionStoreSnapshot,
   ): AllExtensionsEnablementConfig {
@@ -1804,6 +2078,8 @@ export class ExtensionStore {
     return projection;
   }
 
+  // 【補足】legacy のうちストアにポリシーが無い拡張名のルールだけを remainder として snapshot に保存する。
+  // 内容が変化したかどうかを返す（呼び出し側が保存の要否を判断するため）。
   private updateLegacyProjectionRemainder(
     snapshot: ExtensionStoreSnapshot,
     legacy: AllExtensionsEnablementConfig,
@@ -1827,6 +2103,17 @@ export class ExtensionStore {
     return projectionHash(previous) !== projectionHash(remainder);
   }
 
+  // 【補足】外部で編集された enablement のルール（incomingRules）を既存ポリシーへ取り込む。
+  // 1. ポリシーから本来生成されるはずのルール（generatedRules）を再現する（buildLegacyProjection と同じ規則）。
+  // 2. incoming の各ルールについて:
+  //    - 生成ルールと完全一致 → state で表現済みなので捨てる。
+  //    - 同じパスで有効/無効だけ反転 → ユーザーが切り替えたとみなし、workspaceOverrides または
+  //      defaultActivation を書き換えて捨てる（activationChanged = true）。
+  //    - それ以外 → legacyPathRules として残す（戻り値 rules）。
+  // consumed は同じ生成ルールを二重に照合しないための既使用インデックス集合。
+  // なお defaultActivation を書き換えるのは「デフォルト無効（"!/*"）が反転された」場合（→ 'enabled'）だけ。
+  // デフォルト有効の拡張に "!/*" が追加された場合は対応する生成ルールが無いので、legacyPathRules として残り、
+  // getActivation() ではレガシールールとして全パス無効に効く。
   private importLegacyProjection(
     incomingRules: readonly string[],
     policy: ExtensionPolicy | undefined,
@@ -1889,6 +2176,12 @@ export class ExtensionStore {
     return { rules, activationChanged };
   }
 
+  // 【補足】state.json の書き込み（コミットポイント）。手順:
+  // 1. 実行中ターンの読み取りリースが無いことを確認（あれば ExtensionStoreInUseError）。
+  // 2. 現在の state.json を state.previous.json にバックアップ（破損時の復旧用）。
+  // 3. 新しい state.json をアトミックに書く（一時ファイル → rename。mode 0o600 で本人のみ読み書き可、
+  //    noFollow でシンボリックリンク経由の書き込みを拒否）。
+  // 4. 互換用の enablement ファイルを書く（失敗しても無視。次回アクセスで修復）。
   private async writeSnapshotUnlocked(
     snapshot: ExtensionStoreSnapshot,
   ): Promise<void> {
@@ -1920,6 +2213,8 @@ export class ExtensionStore {
       // state.json is the commit point. A later V2-aware store access repairs
       // a stale projection instead of reporting a mutation failure after the
       // authoritative state has already changed.
+      // state.json がコミットポイント。正となる状態がすでに変わった後で変更失敗を報告するのではなく、
+      // 後で V2 対応のストアアクセスが古くなった投影を修復する。
     }
   }
 
@@ -1934,6 +2229,8 @@ export class ExtensionStore {
     });
   }
 
+  // 【補足】enablement ファイルの mtime が state.json より新しいか（ナノ秒比較）。どちらかが無ければ false。
+  // mtime が完全に同じなら、どちらが正しいか判断できないので破損扱いで例外にする。
   private async legacyProjectionIsNewerThanState(): Promise<boolean> {
     try {
       const [state, projection] = await Promise.all([
@@ -1952,6 +2249,8 @@ export class ExtensionStore {
     }
   }
 
+  // 【補足】ストア用ディレクトリを作成し、権限を 0o700（本人のみ）に揃え、ロックファイルを 0o600 で用意する。
+  // 他ユーザーから拡張の状態やジャーナルを読まれたり改ざんされたりしないためのセキュリティ対策。
   private async prepareDirectories(): Promise<void> {
     await fsp.mkdir(this.extensionsDir, { recursive: true, mode: 0o700 });
     await fsp.mkdir(this.storeDir, { recursive: true, mode: 0o700 });
@@ -1980,6 +2279,12 @@ export class ExtensionStore {
     }
   }
 
+  // 【補足】ストアの排他ロック。2 段構え:
+  // 1. プロセス内: async-mutex の runExclusive（同じ storeDir への並行 async 処理を直列化）。
+  // 2. プロセス間: proper-lockfile（lock.lock ディレクトリを作るロック）。stale=60 秒で放置ロックを奪取可能、
+  //    update=5 秒ごとに mtime を更新して生存を示す。最大 60 回リトライしても取れなければ ExtensionStoreBusyError。
+  // ロック取得後、run() の前に必ず「state.json の破損復旧」と「未完了トランザクションの復旧」を行う。
+  // finally で必ずロックを解放する（解放失敗はログのみ）。
   private async withLock<T>(run: () => Promise<T>): Promise<T> {
     return await getStoreMutex(this.storeDir).runExclusive(async () => {
       await this.prepareDirectories();
@@ -2016,6 +2321,8 @@ export class ExtensionStore {
     });
   }
 
+  // 【補足】commitArtifact() の入力パス検証。配置先は extensionsDir の直下の子、staging は storeDir/staging の直下の子
+  // でなければならない（任意パスの削除・上書きを防ぐ）。uninstall では staging を受け付けない。
   private assertArtifactPaths(input: CommitExtensionArtifactInput): void {
     this.assertArtifactDestination(input.destinationDirectory);
     if (input.operation === 'uninstall') {
@@ -2063,7 +2370,16 @@ export class ExtensionStore {
    *  comparator switching keys on a pairwise property is not a valid ordering
    *  at all. The live guard cannot stack two rollback-owed journals for one
    *  destination; this orders the stacks a copied or older-build store can
-   *  still carry on disk. */
+   *  still carry on disk.
+   *
+   *  日本語
+   *  未処理トランザクションを再実行順（新しいトランザクションが先）に並べて返す。復旧処理とコミット時のガードで共用する。
+   *  並び順のキーは、パス自身が動かせないものでなければならない（ジャーナルに印を付けると mtime が書き換わる）。
+   *  そのためストア全体で一意な targetGeneration で決め、同一世代のジャーナル同士は、そのジャーナルを最初に
+   *  観測したときに刻んだ順序キーで決める。ペアごとの性質でキーを切り替える比較関数は、そもそも正しい順序関係にならない。
+   *  稼働中のガードは 1 つの配置先にロールバック待ちのジャーナルを 2 つ積ませないが、
+   *  これはコピーされたストアや旧ビルドのストアがディスク上にまだ持ちうる積み重なりを順序付けるためのもの。
+   *  【補足】壊れたジャーナルは readRecoverableJournalUnlocked() 内で隔離され、ここでは読み飛ばされる。 */
   private async orderedPendingTransactions(
     transactionsDir: string,
   ): Promise<
@@ -2088,6 +2404,9 @@ export class ExtensionStore {
         // Stamp once, from the only evidence this store has about which of two
         // same-generation journals was written later; after that no pass reads
         // the mtime, so marking cannot reorder. Whole ms, as the schema holds.
+        // 同一世代の 2 つのジャーナルのどちらが後に書かれたかについて、このストアが持つ唯一の証拠（mtime）から
+        // 一度だけ刻む。以後どのパスも mtime を読まないので、印付けで順序が入れ替わることはない。
+        // スキーマに合わせて整数ミリ秒にする。
         orderMs = Math.floor(Number(stats.mtimeMs));
         journal.orderMs = orderMs;
         try {
@@ -2118,9 +2437,18 @@ export class ExtensionStore {
     return pending;
   }
 
+  // 【補足】未完了トランザクションの復旧（withLock() のたびに実行）。手順:
+  // 1. ジャーナルを新しい順に並べ、配置先ディレクトリごとにグループ化する。
+  // 2. 各グループを新しい順に処理:
+  //    - 解決済み（コミット済み等）→ 期限が来ていれば後片付けだけ行う（ロックで失敗したら cleanup 待ちの印）。
+  //    - 同グループの新しいジャーナルが先送り（decided）された → 古い方も同じ理由で印を付けて待たせる。
+  //    - ロールバック阻止中で再試行期限前 → 配置先が実質復元済みなら待機扱い、そうでなければ拒否例外。
+  //    - それ以外 → ロールバックを試みる。失敗したら held/fault を分類して記録する。
+  // 3. 最初に発生した復旧不能エラーを最後に投げる（他のグループの復旧は続行してから）。
   private async recoverTransactionsUnlocked(): Promise<void> {
     const transactionsDir = path.join(this.storeDir, 'transactions');
     // One allowance per recovery pass, so stacked journals cannot multiply it.
+    // 再試行の許容量は復旧パスごとに 1 つ。積み重なったジャーナルによって何倍にも増えないようにする。
     const budget: LockRetryBudget = { remainingMs: LOCK_RETRY_BUDGET_MS };
     const snapshot = await this.readSnapshotUnlocked();
     const groups = new Map<
@@ -2164,6 +2492,8 @@ export class ExtensionStore {
           // older one waits, marked under the same reason: applying an older
           // rollback first would leave the destination below the generation
           // the newer transaction was moving to.
+          // この配置先の新しいジャーナルがまだ復元を終えていないので、古い方は同じ理由の印を付けて待たせる。
+          // 古いロールバックを先に適用すると、配置先が新しいトランザクションの移行先世代より古い状態になってしまう。
           if (
             !(await this.recordPendingStep(
               journal,
@@ -2179,6 +2509,8 @@ export class ExtensionStore {
         if (journal.rollbackBlocked && !this.retryDue(journal)) {
           // A fault is no evidence the restore got anywhere, so only a held
           // step may be absorbed on the strength of its top-level entries.
+          // 障害（fault）は復元がどこまで進んだかの証拠にならない。したがってトップレベルのエントリが揃っている
+          // ことを根拠に待機扱いにしてよいのは、保持（held）で止まっている手順だけである。
           if (
             journal.rollbackHeld === false ||
             !(await this.canRetryRollback(journal))
@@ -2204,7 +2536,12 @@ export class ExtensionStore {
   /** Note why the owed step is blocked after `attemptRollback` throws: 'held'
    *  when a holder may let go, 'fault' otherwise. No answer removes the journal
    *  from the scan - only an unparseable file is quarantined, and that is
-   *  decided where the file is read. */
+   *  decided where the file is read.
+   *
+   *  日本語
+   *  `attemptRollback` が例外を投げた後、残りの手順がなぜ阻まれているかを記録する。保持者がいずれ手放しうるなら
+   *  'held'、そうでなければ 'fault'。どちらの答えでもジャーナルは走査対象から外れない。隔離されるのはパースできない
+   *  ファイルだけで、それはファイルを読む箇所で判断される。 */
   private async classifyJournal(
     journal: ExtensionTransactionJournal,
     journalPath: string,
@@ -2214,11 +2551,16 @@ export class ExtensionStore {
     if (isDirectoryLockError(error)) throw error;
     // Rollback completed but teardown failed: cleanupPending is on disk and
     // rethrowing keeps the journal as the owner of its residue.
+    // ロールバックは完了したが後片付けに失敗した場合: cleanupPending がディスクに記録済みなので、
+    // 再スローしてジャーナルを残骸の所有者のままにしておく。
     if (await this.journalCleanupPendingOnDisk(journalPath)) throw error;
     // A failed attempt is evidence about the operation, not about the journal
     // file: keep it in the scan, where it remains the only owner of the
     // rollback and staging trees, and record the owed step so a later pass
     // retries it under the window and a refusal can name it.
+    // 試行の失敗は操作についての証拠であって、ジャーナルファイルについての証拠ではない。だからジャーナルを
+    // 走査対象に残し（ロールバックツリーとステージングツリーの唯一の所有者であり続ける）、残りの手順を記録する。
+    // こうすれば後のパスが待機枠の下で再試行でき、拒否時にもその手順を示せる。
     if (
       !(await this.recordPendingStep(journal, journalPath, 'rollback', 'fault'))
     ) {
@@ -2227,6 +2569,7 @@ export class ExtensionStore {
     return 'fault';
   }
 
+  // 【補足】メモリ上のコピーではなく、ディスク上のジャーナルに cleanupPending が記録されているかを読み直して確認する。
   private async journalCleanupPendingOnDisk(
     journalPath: string,
   ): Promise<boolean> {
@@ -2240,7 +2583,12 @@ export class ExtensionStore {
 
   /** The refusal for a blocked rollback whose retry could not leave a loadable
    *  artifact: never a held-handle diagnosis for a journal that records a fault;
-   *  one written before that record existed keeps the platform rule. */
+   *  one written before that record existed keeps the platform rule.
+   *
+   *  日本語
+   *  再試行しても読み込み可能なアーティファクトを残せない、阻止中のロールバックに対する拒否エラーを作る。
+   *  障害（fault）を記録しているジャーナルに対しては決して「ハンドルが掴まれている」という診断を返さない。
+   *  その記録の導入前に書かれたジャーナルは、従来どおりプラットフォームで判断する（Windows なら DirectoryLocked）。 */
   private windowRefusal(journal: ExtensionTransactionJournal): Error {
     return journal.rollbackHeld !== false && process.platform === 'win32'
       ? new ExtensionDirectoryLockedError(journal.destinationDirectory)
@@ -2253,7 +2601,12 @@ export class ExtensionStore {
    *  is now gone. A lock-defeated restore that got its mark and can still
    *  recover returns false - deferred, not resolved. A non-lock failure,
    *  an un-landable marker, and a restore that cannot leave a loadable
-   *  artifact all throw - the recovery loop decides whether to quarantine. */
+   *  artifact all throw - the recovery loop decides whether to quarantine.
+   *
+   *  日本語
+   *  ジャーナルをロールバックして後片付けし、トランザクションが消えたかどうかを返す。ロックで復元が阻まれたが
+   *  印は付けられ、なお回復可能なら false（解決ではなく先送り）。ロック以外の失敗、印を書き込めない場合、
+   *  読み込み可能なアーティファクトを残せない復元は、いずれも例外を投げる。隔離するかどうかは復旧ループが決める。 */
   private async attemptRollback(
     journal: ExtensionTransactionJournal,
     journalPath: string,
@@ -2268,6 +2621,8 @@ export class ExtensionStore {
       debugLogger.warn('extension transaction rollback blocked:', error);
       // Marked before anything decides, so even a rollback that ends in
       // refusal has its window and later passes reject from the window check.
+      // 何かを判断する前に印を付ける。こうすれば拒否で終わるロールバックにも待機枠が設定され、
+      // 後のパスは（重いロールバックを再実行せず）待機枠のチェックで拒否できる。
       if (
         !(await this.recordPendingStep(
           journal,
@@ -2280,6 +2635,7 @@ export class ExtensionStore {
       }
       if (!(await this.canRetryRollback(journal))) {
         // The raw errno stays honest off Windows, where it may not be a hold.
+        // Windows 以外では EPERM/EBUSY が保持を意味するとは限らないので、元の errno をそのまま投げるのが正直な報告になる。
         throw process.platform === 'win32'
           ? new ExtensionDirectoryLockedError(journal.destinationDirectory, {
               cause: error,
@@ -2294,7 +2650,12 @@ export class ExtensionStore {
    *  destination already carries the backup's top-level entries, so the owed
    *  restore is effectively complete and any extra path is the disclosed
    *  residue a later prune clears. An unreadable side or an empty artifact
-   *  answers "no" - existence is not integrity. */
+   *  answers "no" - existence is not integrity.
+   *
+   *  日本語
+   *  このロールバックを再試行して、なお読み込み可能なアーティファクトを残せるかどうか。配置先がすでにバックアップの
+   *  トップレベルエントリを（同じ種類で）すべて持っていれば、残りの復元は実質完了しており、余分なパスは後の prune で
+   *  消える既知の残骸とみなせる。どちらかが読めない場合や空のアーティファクトなら「不可」と答える（存在は完全性ではない）。 */
   private async canRetryRollback(
     journal: ExtensionTransactionJournal,
   ): Promise<boolean> {
@@ -2310,7 +2671,7 @@ export class ExtensionStore {
     return true;
   }
 
-  /** The directory's top-level name to kind map, or undefined if unreadable. */
+  /** The directory's top-level name to kind map, or undefined if unreadable. （ディレクトリ直下の「名前 → 種類（link/dir/file）」のマップ。読めなければ undefined。） */
   private async topLevelEntries(
     directory: string,
   ): Promise<Map<string, 'link' | 'dir' | 'file'> | undefined> {
@@ -2322,7 +2683,9 @@ export class ExtensionStore {
     }
   }
 
-  /** Whether the persisted retry deadline on the owed step has come due. */
+  /** Whether the persisted retry deadline on the owed step has come due. （残っている手順について保存済みの再試行期限が到来したかどうか。） */
+  // 【補足】残り時間が ROLLBACK_RETRY_DELAY_MS を超えている場合も「期限到来」扱いにする。
+  // システム時計が巻き戻ると期限が異常に遠くなり、永久に再試行されなくなるのを防ぐため。
   private retryDue(journal: ExtensionTransactionJournal): boolean {
     const remainingMs = (journal.rollbackRetryAt ?? 0) - Date.now();
     return remainingMs <= 0 || remainingMs > ROLLBACK_RETRY_DELAY_MS;
@@ -2331,7 +2694,14 @@ export class ExtensionStore {
   /** Persists the step a later operation must retry. Returns whether the marker
    *  landed. `reason` decides who a later refusal blames; a failed restore waits
    *  one window either way, since an unclassified errno is no evidence that
-   *  repeating a tree-sized copy is free. */
+   *  repeating a tree-sized copy is free.
+   *
+   *  日本語
+   *  後の操作が再試行すべき手順をジャーナルに保存する。印が書き込めたかどうかを返す。`reason` は後の拒否で
+   *  誰のせいにするか（保持か障害か）を決める。失敗した復元はどちらの理由でも 1 待機枠だけ待つ。分類できない
+   *  errno は、ツリー全体の再コピーを繰り返しても無害だという証拠にはならないため。
+   *  【補足】pendingStep='rollback' なら rollbackBlocked/rollbackHeld/期限を、'cleanup' なら cleanupPending を設定し、
+   *  反対側のフィールドは undefined にする（JSON 化で消える）。 */
   private async recordPendingStep(
     journal: ExtensionTransactionJournal,
     journalPath: string,
@@ -2367,6 +2737,8 @@ export class ExtensionStore {
     }
     // Keep the caller's copy in step with disk: the same pass reads these back
     // when it decides whether an older journal of this destination may proceed.
+    // 呼び出し側のコピー（メモリ上のオブジェクト）をディスクと同期させる。同じパスの中で、この配置先の
+    // 古いジャーナルを進めてよいか判断するときにこれらの値を読み返すため。
     journal.rollbackBlocked = rollbackBlocked;
     journal.cleanupPending = cleanupPending;
     journal.rollbackRetryAt = rollbackRetryAt;
@@ -2374,7 +2746,10 @@ export class ExtensionStore {
     return true;
   }
 
-  /** A destination with an unresolved transaction must not stack another. */
+  /** A destination with an unresolved transaction must not stack another. （未解決のトランザクションがある配置先に、別のトランザクションを積み重ねてはならない。） */
+  // 【補足】commitArtifact() から呼ばれる。同じ配置先の未解決ジャーナルがあれば、その場でロールバックを試み、
+  // 解決できなければ例外（windowRefusal または元のエラー）で新しいトランザクションの開始を拒否する。
+  // 構造は recoverTransactionsUnlocked() の 1 グループ分と同様。
   private async assertNoPendingTransaction(
     destinationDirectory: string,
   ): Promise<void> {
@@ -2419,10 +2794,15 @@ export class ExtensionStore {
     }
     if (decided !== null) {
       // Still blocked after a fresh attempt, so the diagnosis is current.
+      // 新たに試行してもなお阻まれているので、この診断は現時点のものとして正しい。
       throw this.windowRefusal(deferredJournal!);
     }
   }
 
+  // 【補足】state.json が壊れている、または（previous があるのに）消えている場合の復旧。
+  // 候補: (a) phase='state_committed' のジャーナルの targetSnapshot、(b) state.previous.json。
+  // 最も世代の大きい候補で state.json と enablement を書き直す。
+  // 候補が無く、state も previous も単に存在しない（初回起動）なら何もしない。それ以外は破損として例外。
   private async recoverCorruptStateUnlocked(): Promise<void> {
     let stateMissing = false;
     try {
@@ -2493,6 +2873,8 @@ export class ExtensionStore {
     );
   }
 
+  // 【補足】ジャーナルを読み、全フィールドの型・値域、世代の整合（target = previous + 1）、targetSnapshot のスキーマ、
+  // 記録パスの安全性を検証する。どれかが不正なら ExtensionStoreCorruptError（呼び出し側で隔離される）。
   private async readJournalUnlocked(
     journalPath: string,
   ): Promise<ExtensionTransactionJournal> {
@@ -2544,6 +2926,7 @@ export class ExtensionStore {
     }
   }
 
+  // 【補足】壊れたジャーナルは隔離して undefined を返す（走査を続けられるように）。隔離にも失敗したら例外。
   private async readRecoverableJournalUnlocked(
     journalPath: string,
   ): Promise<ExtensionTransactionJournal | undefined> {
@@ -2562,6 +2945,8 @@ export class ExtensionStore {
     }
   }
 
+  // 【補足】ジャーナルのパスがすべてストア管理下（extensionsDir / rollback / staging / transactions の直下）にあり、
+  // operation と staging の有無が整合しているかを検証する。改ざんされたジャーナルによる任意パス削除を防ぐ。
   private assertRecoveredJournalPaths(
     journal: ExtensionTransactionJournal,
     journalPath: string,
@@ -2588,7 +2973,8 @@ export class ExtensionStore {
     }
   }
 
-  /** Enumerates only a real directory: `readdir` follows a link at the root. */
+  /** Enumerates only a real directory: `readdir` follows a link at the root. （実ディレクトリだけを列挙する。`readdir` はルートがリンクだとリンク先を辿ってしまうため。） */
+  // 【補足】ルートがシンボリックリンクや非ディレクトリなら undefined を返し、リンク先の中身を誤って操作しないようにする。
   private async readRealDirectory(
     directory: string,
   ): Promise<Dirent[] | undefined> {
@@ -2597,6 +2983,8 @@ export class ExtensionStore {
     return await fsp.readdir(directory, { withFileTypes: true });
   }
 
+  // 【補足】copy 戦略の後処理。配置先にあって参照元（staging またはバックアップ）に無いエントリを再帰的に削除し、
+  // 配置先の内容を参照元と一致させる（rename なら不要な作業）。
   private async pruneStalePaths(
     stagingDirectory: string,
     destinationDirectory: string,
@@ -2618,7 +3006,8 @@ export class ExtensionStore {
     }
   }
 
-  /** Removes what `fsp.cp` cannot replace, so the copy ahead of the prune runs. */
+  /** Removes what `fsp.cp` cannot replace, so the copy ahead of the prune runs. （`fsp.cp` が置き換えられないもの（種類の異なるエントリ）を削除し、prune の前のコピーが通るようにする。） */
+  // 【補足】例: 配置先ではファイルだが参照元ではディレクトリ、のように種類が食い違うエントリは cp で上書きできないので先に消す。
   private async removeKindConflicts(
     referenceDirectory: string,
     destinationDirectory: string,
@@ -2648,6 +3037,7 @@ export class ExtensionStore {
     const entries = await this.readRealDirectory(directory);
     if (!entries) {
       // A linked root: unlink it instead of emptying what it points at.
+      // ルートがリンク: リンク先を空にするのではなく、リンク自体を外す。
       await this.removeWithRetry(directory, budget);
       return;
     }
@@ -2656,7 +3046,7 @@ export class ExtensionStore {
     }
   }
 
-  /** A linked or non-directory root fails every copy over it, so replace it. */
+  /** A linked or non-directory root fails every copy over it, so replace it. （リンクや非ディレクトリのルートの上にはどのコピーも失敗するので、削除して置き換えられるようにする。） */
   private async removeNonDirectoryRoot(
     directory: string,
     budget: LockRetryBudget,
@@ -2671,6 +3061,12 @@ export class ExtensionStore {
    * Runs a filesystem step, retrying the lock errors the rename path absorbs.
    * The sleeps come out of a shared budget, so a tree whose entries are each
    * held retries each of them once instead of four times.
+   *
+   * 日本語
+   * ファイルシステム操作を実行し、rename 経路でも吸収しているロックエラー（EPERM/EBUSY）なら再試行する。
+   * スリープ時間は共有の予算から差し引くので、各エントリが掴まれているツリーでも、エントリごとに 4 回ではなく
+   * 1 回程度の再試行で済む。
+   * 【補足】待ち時間は 50→100→200ms（最大 3 回再試行）。予算が足りなければ即座に元のエラーを投げる。
    */
   private async retryLock<T>(
     step: () => Promise<T>,
@@ -2694,7 +3090,7 @@ export class ExtensionStore {
     }
   }
 
-  /** Copies a tree, keeping symlink targets verbatim. */
+  /** Copies a tree, keeping symlink targets verbatim. （ツリーをコピーする。シンボリックリンクのリンク先文字列はそのまま保つ。） */
   private async copyTree(
     sourceDirectory: string,
     destinationDirectory: string,
@@ -2729,6 +3125,7 @@ export class ExtensionStore {
     await this.withLockHint(directory, async () => {
       await this.emptyDirectory(directory, budget);
       // `rm`, not `rmdir`: emptying a linked root already unlinked it.
+      // `rmdir` ではなく `rm` を使う。ルートがリンクだった場合は、空にする段階ですでにリンクが外されているため。
       await this.removeWithRetry(directory, budget);
     });
   }
@@ -2743,6 +3140,8 @@ export class ExtensionStore {
       // The hint is actionable only where EPERM/EBUSY mean a held handle;
       // elsewhere the raw errno is the honest report, as at the sibling
       // rename sites.
+      // このヒント（「プロセスが開いているので閉じて」）が実際に役立つのは、EPERM/EBUSY が掴まれたハンドルを
+      // 意味する環境（Windows）だけ。それ以外では、兄弟の rename 箇所と同様に元の errno をそのまま報告する。
       if (process.platform === 'win32' && isDirectoryLockError(error)) {
         throw new ExtensionDirectoryLockedError(directory, { cause: error });
       }
@@ -2756,6 +3155,8 @@ export class ExtensionStore {
   ): Promise<void> {
     // Demoting the backup to the `.partial` name first means a removal that
     // dies half-way can never be restored from: the next pass sees no backup.
+    // 先にバックアップを `.partial` 名へ格下げしておくことで、途中で止まった削除から復元されることが決してなくなる
+    // （次のパスからはバックアップが存在しないように見える）。
     const partial = partialBackupPath(journal.backupDirectory);
     await this.removeWithRetry(partial, budget);
     if (await this.pathExists(journal.backupDirectory)) {
@@ -2768,6 +3169,11 @@ export class ExtensionStore {
    * Removes the journal once its rollback is done. A backup a lock error keeps
    * is retried by a later operation, so the journal stays and says which step
    * is left - re-running the restore would copy an already-restored backup.
+   *
+   * 日本語
+   * ロールバック完了後にジャーナルを削除する。ロックエラーで残ったバックアップは後の操作で再試行するので、
+   * ジャーナルは残し、どの手順が残っているかを示しておく。復元を再実行すると、すでに復元済みのバックアップを
+   * もう一度コピーすることになってしまうため。
    */
   private async finishRollback(
     journal: ExtensionTransactionJournal,
@@ -2782,6 +3188,9 @@ export class ExtensionStore {
       // error is not a lock: marking first stops a later pass restoring again
       // from a backup this call already half-deleted. A marker that cannot
       // land reports instead of leaving the journal unrecorded.
+      // ロールバックは済んでいるので、残っている手順はエラーがロックでなくても cleanup である。先に印を付けることで、
+      // この呼び出しが半分削除したバックアップから後のパスが再び復元することを防ぐ。印を書き込めなければ、
+      // ジャーナルを未記録のまま放置せずエラーを報告する。
       if (
         !(await this.recordPendingStep(
           journal,
@@ -2796,6 +3205,10 @@ export class ExtensionStore {
     }
   }
 
+  // 【補足】ジャーナルに従って配置先を取引前の状態へ戻す。
+  // - rename 戦略: バックアップがあれば配置先を削除してバックアップを rename で戻す。バックアップが無い install で
+  //   staging も消えている（＝staging が配置先へ移動済み）なら、新しく置いた配置先を削除する。
+  // - copy 戦略: 配置先を残したまま、種類の食い違いを除去 → バックアップを上書きコピー → 余分なファイルを削除。
   private async rollbackJournal(
     journal: ExtensionTransactionJournal,
     budget: LockRetryBudget,
@@ -2804,6 +3217,8 @@ export class ExtensionStore {
     const copySwap = journal.swapStrategy === 'copy';
     // Restore over the live tree: emptying first would leave a manifest-less
     // destination that still reads as installed and blocks a reinstall.
+    // 稼働中のツリーの上に復元する（copy 戦略の場合）。先に空にすると、マニフェストの無い配置先が
+    // インストール済みに見えたまま残り、再インストールを妨げてしまう。
     if (
       !copySwap &&
       (hasBackup ||
@@ -2843,7 +3258,9 @@ export class ExtensionStore {
     }
   }
 
-  /** The removals every transaction ends on, in one order, all retried. */
+  /** The removals every transaction ends on, in one order, all retried. （すべてのトランザクションの最後に行う削除処理。順序は固定で、いずれも再試行付き。） */
+  // 【補足】順序: バックアップ → staging → ジャーナル。ジャーナルを最後に消すことで、途中で失敗しても
+  // 残骸の所有者（ジャーナル）が残り、次回の復旧で再試行される。
   private async removeTransactionTeardown(
     journal: ExtensionTransactionJournal,
     journalPath: string,

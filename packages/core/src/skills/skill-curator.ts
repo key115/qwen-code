@@ -20,6 +20,21 @@ import {
 import type { SkillConfig } from './types.js';
 import { SKILL_NAME_PATTERN, validateSkillName } from './types.js';
 
+// 【補足】このファイルの役割: 「自動生成スキル（auto-skill）」のライフサイクルを管理するキュレーター。
+// auto-skill とは、エージェントが作業から学習して自動生成するプロジェクトスキル
+// （packages/core/src/memory/learn-skill-agent.ts 等が `.qwen/skills/auto-skill-<name>/SKILL.md` に作る。
+// フロントマターに `source: auto-skill` を持つ）。使われなくなったものを次の流れで整理する:
+//   active（使用中）→ 30 日無活動で stale（古い）→ 90 日無活動で archived（`.qwen/archived-skills/` へ移動）
+// ピン留め（pinned）されたスキルは自動整理の対象外。状態は `.qwen/skill-curator.json` に保存する。
+// 主な呼び出し元:
+// - packages/core/src/config/config.ts: 起動時に maybeRunAutoSkillCurator()（7 日ごとに自動実行）
+// - packages/core/src/tools/skill.ts: スキル使用時に recordAutoSkillUsage()（活動時刻と回数を記録）
+// - packages/cli/src/ui/commands/curator-command.ts: `/curator` コマンド（状態表示・手動実行・復元）
+// セキュリティ: `.qwen/` 配下はクローンしたリポジトリから悪意ある内容（シンボリックリンク、FIFO、巨大ファイル、
+// 制御文字を含む名前）が入り得るため、O_NOFOLLOW での読み込みやサイズ上限などの防御が多い。
+// 並行実行: 複数の CLI プロセスが同時に動き得るので、proper-lockfile によるファイルロックで状態更新を直列化する。
+
+// 【補足】自動実行の間隔（7 日）、stale にするまでの無活動期間（30 日）、アーカイブするまでの無活動期間（90 日）。
 export const AUTO_SKILL_CURATOR_INTERVAL_MS = 7 * 24 * 60 * 60 * 1000;
 export const AUTO_SKILL_STALE_AFTER_MS = 30 * 24 * 60 * 60 * 1000;
 export const AUTO_SKILL_ARCHIVE_AFTER_MS = 90 * 24 * 60 * 60 * 1000;
@@ -32,10 +47,15 @@ const CURATOR_STATE_FILE = 'skill-curator.json';
 const CURATOR_LOCK_FILE = 'skill-curator.lock';
 // A real state file is a few KB even with hundreds of skills. Cap the read so
 // a crafted oversized regular file cannot drive an unbounded JSON parse.
+// 本物の状態ファイルは、スキルが数百あっても数 KB 程度。読み込みに上限を設け、細工された巨大な
+// 通常ファイルによって際限のない JSON 解析が起きないようにする。
 const MAX_STATE_FILE_BYTES = 1024 * 1024;
 // A managed SKILL.md is a small frontmatter + body. Cap the read so a crafted
 // or symlinked manifest (e.g. a git-mode-120000 link to /dev/zero) cannot drive
 // an unbounded read; the ceiling is well above any real manifest.
+// 管理対象の SKILL.md は小さなフロントマター + 本文。読み込みに上限を設け、細工されたマニフェストや
+// シンボリックリンクのマニフェスト（例: /dev/zero を指す git mode 120000 のリンク）で際限のない読み込みが
+// 起きないようにする。上限は実在するどのマニフェストよりも十分大きい。
 const MAX_MANIFEST_BYTES = 4 * 1024 * 1024;
 
 // O_NOFOLLOW refuses a symlink atomically at open (ELOOP) — closing the
@@ -45,6 +65,13 @@ const MAX_MANIFEST_BYTES = 4 * 1024 * 1024;
 // reduce to plain O_RDONLY. Resolved lazily rather than at module load so the
 // node:fs constants are not touched at import time — tests that mock node:fs
 // without a `constants` export install a proxy that throws on access.
+// 日本語
+// O_NOFOLLOW は open の時点でシンボリックリンクを不可分（atomic）に拒否する（ELOOP）— 素の readFile が
+// 残す「lstat → 読み込み」間の TOCTOU（検査時と使用時のずれ）の隙を閉じる。O_NONBLOCK は FIFO で open が
+// 固まらないようにする（その後の fstat のガードが通常ファイルでないとして拒否する）。どちらの定数も、
+// それを持たないプラットフォーム（Windows）では省かれ、単なる O_RDONLY になる。モジュール読み込み時ではなく
+// 遅延して解決するのは、import 時に node:fs の constants に触れないようにするため — `constants` を
+// エクスポートしない node:fs モックを使うテストでは、アクセスすると例外を投げるプロキシが入っている。
 function noFollowReadFlags(): number {
   return (
     (fsConstants.O_RDONLY ?? 0) |
@@ -59,6 +86,13 @@ function noFollowReadFlags(): number {
  * `readFile`, this cannot be raced: a symlink swapped in after any earlier stat
  * is refused atomically at open, and the size is re-checked on the same fd that
  * is read, so a target such as /dev/zero cannot drive an unbounded read.
+ *
+ * 日本語
+ * O_NOFOLLOW で通常ファイル全体を読み、サイズ上限は開いたディスクリプターに対する fstat から取る。
+ * `lstat` のガードの後に別途 `readFile` する方式と違い、競合（レース）に負けない: 先行する stat の後で
+ * シンボリックリンクに差し替えられても open の時点で不可分に拒否され、サイズも実際に読む同じ fd で
+ * 再確認するので、/dev/zero のような対象で際限のない読み込みが起きることはない。
+ * 【補足】`import('node:fs').Stats` は型だけを参照するインライン import 型（実行時の import は発生しない）。
  */
 async function readRegularFileNoFollow(
   filePath: string,
@@ -82,8 +116,11 @@ async function readRegularFileNoFollow(
   }
 }
 
+// 【補足】自動スキルの状態。active → stale → archived と遷移し、使用や復元で active に戻る。
 type AutoSkillState = 'active' | 'stale' | 'archived';
 
+// 【補足】状態ファイルに保存する 1 スキル分の記録。日時はすべて ISO 8601 文字列。
+// lastActivityAt は無活動期間の計算の基準、useCount は使用回数、pinned は自動整理から除外するフラグ。
 interface AutoSkillRecord {
   skillName: string;
   firstSeenAt: string;
@@ -95,12 +132,14 @@ interface AutoSkillRecord {
   archivedAt?: string;
 }
 
+// 【補足】`.qwen/skill-curator.json` の全体構造。skills のキーはディレクトリ名（auto-skill-<name>）。
 interface AutoSkillCuratorState {
   version: 1;
   lastRunAt?: string;
   skills: Record<string, AutoSkillRecord>;
 }
 
+// 【補足】ディスク上で見つかった管理対象スキル 1 件の情報（スキャン結果）。modifiedAt は SKILL.md の mtime。
 interface ManagedAutoSkill {
   directoryName: string;
   skillName: string;
@@ -109,6 +148,7 @@ interface ManagedAutoSkill {
   modifiedAt: string;
 }
 
+// 【補足】以下 3 つは `/curator` コマンド（curator-command.ts）などへ返す公開用の結果型。
 export interface AutoSkillCuratorEntry {
   directoryName: string;
   skillName: string;
@@ -136,6 +176,8 @@ export interface AutoSkillCuratorRunResult {
   skippedErrors: string[];
 }
 
+// 【補足】自動実行（maybeRunAutoSkillCurator）の結果。判別可能ユニオンで、status により中身が変わる:
+// 'seeded' = 初回なので基準時刻を記録しただけ、'not_due' = 前回から 7 日経っていない、'ran' = 実行した。
 export type AutoSkillCuratorAutomaticResult =
   | { status: 'seeded'; checked: number }
   | { status: 'not_due' }
@@ -149,6 +191,9 @@ interface CuratorPaths {
   lockPath: string;
 }
 
+// 【補足】proper-lockfile の設定。ロック取得に失敗したら指数バックオフ（25ms〜500ms、ランダム化あり）で
+// 最大 8 回再試行する。10 秒更新されないロックは stale（持ち主のプロセスが死んだ）とみなして奪える。
+// realpath: false はロック対象ファイルの実在を要求しないため（lockPath 自体は作らない。withCuratorLock 参照）。
 const LOCK_OPTIONS: lockfile.LockOptions = {
   realpath: false,
   retries: {
@@ -175,6 +220,8 @@ function getCuratorPaths(projectRoot: string): CuratorPaths {
   };
 }
 
+// 【補足】Object.create(null) はプロトタイプを持たない素のオブジェクト。ディレクトリ名をキーにする辞書で、
+// `__proto__` や `constructor` といった名前が Object.prototype と衝突しないようにする（プロトタイプ汚染対策）。
 function emptyState(): AutoSkillCuratorState {
   return { version: CURATOR_STATE_VERSION, skills: Object.create(null) };
 }
@@ -200,6 +247,9 @@ function requireTimestamp(value: unknown, field: string): string {
   return value as string;
 }
 
+// 【補足】JSON.parse した値（unknown 型）を 1 項目ずつ検証して AutoSkillCuratorState に変換する。
+// 形が不正なら例外を投げる（壊れた状態ファイルを黙って受け入れない）。`...(条件 ? {...} : {})` は
+// 任意項目を「値があるときだけ」オブジェクトに含める書き方。
 function parseState(raw: unknown, statePath: string): AutoSkillCuratorState {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
     throw new Error(`Invalid auto-skill curator state at ${statePath}.`);
@@ -283,6 +333,7 @@ function parseState(raw: unknown, statePath: string): AutoSkillCuratorState {
   };
 }
 
+// 【補足】状態ファイルを安全に読む。無ければ空の状態を返す。危険なパスやサイズ超過では例外を投げる（フェイルクローズ）。
 async function readState(statePath: string): Promise<AutoSkillCuratorState> {
   let stat: import('node:fs').Stats;
   try {
@@ -295,6 +346,10 @@ async function readState(statePath: string): Promise<AutoSkillCuratorState> {
   // that is a symlink (committable via git mode 120000, e.g. pointing at
   // /dev/zero or a path outside .qwen/) or a FIFO would otherwise be followed,
   // driving an unbounded read (OOM) or blocking the CLI boot indefinitely.
+  // 日本語
+  // 書き込み側がすでに使っている noFollow/lstat のガードと同じことを読み込みでも行う: 状態ファイルが
+  // シンボリックリンク（git mode 120000 でコミット可能。例えば /dev/zero や .qwen/ の外を指す）や FIFO だと、
+  // そのままでは追従してしまい、際限のない読み込み（メモリ不足）や CLI 起動の無期限ブロックを招く。
   if (!stat.isFile() || stat.isSymbolicLink()) {
     throw new Error(`Auto-skill curator refuses unsafe path ${statePath}.`);
   }
@@ -307,6 +362,11 @@ async function readState(statePath: string): Promise<AutoSkillCuratorState> {
     // proves the path was safe at that instant, so a symlink (or a growing
     // file) swapped in before the read would otherwise be followed. The
     // O_NOFOLLOW open refuses that atomically and the fstat re-bounds the size.
+    // 日本語
+    // 素の readFile ではなく O_NOFOLLOW で読む: 上の lstat はその瞬間にパスが安全だったことを示すだけなので、
+    // 読み込み前に差し替えられたシンボリックリンク（や伸びたファイル）にはそのままだと追従してしまう。
+    // O_NOFOLLOW の open はそれを不可分に拒否し、fstat がサイズを改めて制限する。
+    // 【補足】`({ content } = await ...)` は既存の変数への分割代入。文頭の `{` がブロックと解釈されないよう括弧で囲む。
     ({ content } = await readRegularFileNoFollow(
       statePath,
       MAX_STATE_FILE_BYTES,
@@ -317,6 +377,10 @@ async function readState(statePath: string): Promise<AutoSkillCuratorState> {
     // raced into a symlink / non-regular file, grew past the cap, or hit a
     // transient I/O error such as EMFILE, EACCES, or EIO. Fail closed either
     // way, while retaining the original failure for diagnosis.
+    // 日本語
+    // ファイルは lstat のガードを通過したが、読み込みはまだ失敗し得る: シンボリックリンクや通常ファイル以外に
+    // 差し替えられた、上限を超えて伸びた、あるいは EMFILE、EACCES、EIO のような一時的な I/O エラー。
+    // いずれの場合もフェイルクローズ（安全側で失敗）にし、元の失敗は診断用に保持する（Error の cause）。
     throw new Error(`Auto-skill curator refuses unsafe path ${statePath}.`, {
       cause: error,
     });
@@ -331,6 +395,8 @@ async function readState(statePath: string): Promise<AutoSkillCuratorState> {
   }
 }
 
+// 【補足】SKILL.md のフロントマターから、自動生成スキルの名前を取り出す。`source: auto-skill` でない
+// （ユーザーが手で書いた）スキルや、名前が不正なものは undefined を返し、キュレーターの管理対象から外す。
 function parseAutoSkillName(content: string): string | undefined {
   const match = /^---[ \t]*\r?\n([\s\S]*?)\r?\n---[ \t]*(?:\r?\n|$)/.exec(
     content,
@@ -348,6 +414,7 @@ function parseAutoSkillName(content: string): string | undefined {
   return name;
 }
 
+// 【補足】管理対象のディレクトリ名か判定する: `auto-skill-` で始まり、パス区切りを含まず、許可文字だけから成る。
 function isManagedDirectoryName(directoryName: string): boolean {
   return (
     directoryName.startsWith(AUTO_SKILL_PREFIX) &&
@@ -360,10 +427,18 @@ function isManagedDirectoryName(directoryName: string): boolean {
     // verbatim by the non-interactive `/curator` output (which, unlike the TUI,
     // does not run escapeAnsiCtrlCodes) — closing a terminal control-sequence
     // injection via a crafted directory committed to a cloned repo.
+    // 日本語
+    // スキル名の文字集合（英字、数字、_ : . -）に制限する。管理対象のディレクトリは常に `auto-skill-<name>`
+    // で、`<name>` は validateSkillName を通過し、接頭辞の文字も同じ集合に含まれるので、正当に生成された
+    // ディレクトリを拒否することはない。一方、ANSI/制御バイトを含む名前は拒否する。その `directoryName` は
+    // 後で非対話の `/curator` 出力にそのまま表示され、（TUI と違って）escapeAnsiCtrlCodes を通さないため、
+    // クローンしたリポジトリにコミットされた細工ディレクトリによる端末制御シーケンスの注入を防ぐ。
     SKILL_NAME_PATTERN.test(directoryName)
   );
 }
 
+// 【補足】root/directoryName が管理対象の自動スキルなら情報を返し、そうでなければ（不在・危険・形式不正のいずれも）
+// undefined を返す。例外は投げない（catch で握りつぶす）。
 async function readManagedSkill(
   root: string,
   directoryName: string,
@@ -382,6 +457,12 @@ async function readManagedSkill(
     // clone) pointing at /dev/zero would begin an unbounded read before the
     // lstat could reject it. The O_NOFOLLOW open refuses the symlink atomically
     // and the fstat bounds the read, so a crafted manifest cannot OOM the scan.
+    // 日本語
+    // 以前の `Promise.all([lstat, readFile])` ではなく O_NOFOLLOW でマニフェストを読む。以前の方式では
+    // readFile が lstat のガードと並行して走っていたため、/dev/zero を指すシンボリックリンクの SKILL.md
+    // （git mode 120000 でクローン後も残る）が、lstat が拒否する前に際限のない読み込みを始めてしまった。
+    // O_NOFOLLOW の open はシンボリックリンクを不可分に拒否し、fstat が読み込みを制限するので、
+    // 細工されたマニフェストでスキャンがメモリ不足になることはない。
     const { content, stat: manifestStat } = await readRegularFileNoFollow(
       manifestPath,
       MAX_MANIFEST_BYTES,
@@ -400,6 +481,10 @@ async function readManagedSkill(
   }
 }
 
+// 【補足】root 直下の管理対象スキルを並列（Promise.all）に読み、ディレクトリ名順に並べて返す。
+// root 自体がシンボリックリンクなら拒否（例外）、存在しなければ空配列。
+// `(skill): skill is ManagedAutoSkill => ...` は型ガード（type predicate）で、filter 後の配列の型から
+// undefined を取り除く。
 async function scanManagedSkills(root: string): Promise<ManagedAutoSkill[]> {
   let entries: Array<import('node:fs').Dirent>;
   try {
@@ -425,6 +510,7 @@ async function scanManagedSkills(root: string): Promise<ManagedAutoSkill[]> {
     .sort((a, b) => a.directoryName.localeCompare(b.directoryName));
 }
 
+// 【補足】以下 2 つは、ディレクトリを（必要なら）作成し、それがシンボリックリンクでない本物のディレクトリかを確認する。
 async function ensureSafeQwenRoot(paths: CuratorPaths): Promise<void> {
   await fs.mkdir(paths.qwenRoot, { recursive: true });
   const stat = await fs.lstat(paths.qwenRoot);
@@ -443,6 +529,8 @@ async function ensureSafeDirectory(directory: string): Promise<void> {
   }
 }
 
+// 【補足】プロジェクト単位のファイルロックを取って operation を実行し、終わったら必ず解放する。
+// ジェネリクス <T> は operation の戻り値の型をそのまま返すため（Java の <T> T withLock(...) と同様）。
 async function withCuratorLock<T>(
   projectRoot: string,
   operation: (paths: CuratorPaths) => Promise<T>,
@@ -452,6 +540,9 @@ async function withCuratorLock<T>(
   // proper-lockfile acquires `${lockPath}.lock` with an atomic mkdir. Do not
   // create or validate `lockPath` itself: it is not the lock and would leave a
   // permanent placeholder file behind after every curator operation.
+  // 日本語
+  // proper-lockfile は不可分な mkdir で `${lockPath}.lock` を取得する。`lockPath` 自体は作成も検証もしない:
+  // それはロックではなく、作るとキュレーター操作のたびに永続的なプレースホルダーファイルが残ってしまう。
   const release = await lockfile.lock(paths.lockPath, LOCK_OPTIONS);
   try {
     return await operation(paths);
@@ -460,10 +551,13 @@ async function withCuratorLock<T>(
       await release();
     } catch {
       // The state mutation already completed; stale-lock cleanup is non-fatal.
+      // 状態の変更はすでに完了している。古いロックの後片付けに失敗しても致命的ではない。
     }
   }
 }
 
+// 【補足】状態から該当スキルの記録を取り出す。無ければ firstSeenAt を基準時刻として新規作成し、state に登録する
+// （引数の state を直接書き換える副作用あり）。既存の記録はスキル名だけ最新に更新する。
 function recordForSkill(
   state: AutoSkillCuratorState,
   skill: ManagedAutoSkill,
@@ -486,6 +580,8 @@ function recordForSkill(
   return record;
 }
 
+// 【補足】最後の活動時刻（ミリ秒）を、SKILL.md の mtime・初回発見・最終活動・最終使用の最大値として求める。
+// mtime が未来の時刻（時計のずれや細工）なら無視し、無活動期間が不当に短くならないようにする。
 function lastActivityMs(
   skill: ManagedAutoSkill,
   record: AutoSkillRecord,
@@ -518,6 +614,8 @@ function entryFor(
   };
 }
 
+// 【補足】アーカイブ移動（rename）を逆順に元へ戻す。状態ファイルの書き込みに失敗したときに、
+// ディスク上の配置と状態ファイルの内容が食い違わないようにするための補償処理。
 async function rollbackMoves(
   moved: Array<{ source: string; destination: string }>,
 ): Promise<string[]> {
@@ -532,6 +630,15 @@ async function rollbackMoves(
   return errors;
 }
 
+// 【補足】ロック取得済みの前提で、キュレーションを 1 回実行する本体。
+// 手順:
+// 1. 管理対象スキルをスキャンし、記録の無いものは seeded（新規登録）として今回は何もしない
+// 2. ピン留めは飛ばす
+// 3. 無活動期間が 90 日以上 → 再読み込みして改めて確認（スキャン後に更新された可能性）し、
+//    それでも 90 日以上なら `.qwen/archived-skills/` へ rename（移動先に同名があれば衝突としてスキップ）
+// 4. 30 日以上 → stale、30 日未満 → active に戻す
+// 5. どちらのルートにもディレクトリが無い記録を削除（状態ファイルの肥大化防止）
+// 6. 状態ファイルをアトミックに書き込む。途中で例外が出たら、移動したディレクトリを元に戻す
 async function runLocked(
   paths: CuratorPaths,
   state: AutoSkillCuratorState,
@@ -619,6 +726,10 @@ async function runLocked(
     // file does not grow without bound in long-lived projects. Check raw
     // directory presence (not eligibility) so an ineligible-but-present
     // directory keeps its record.
+    // 日本語
+    // どちらのルートにもディレクトリが存在しない記録を削除し、長く使われるプロジェクトで状態ファイルが
+    // 際限なく大きくならないようにする。（管理対象としての適格性ではなく）ディレクトリが生で存在するかを
+    // 確認するので、適格でなくても存在するディレクトリは記録を保持する。
     const listDirs = async (root: string): Promise<Set<string>> => {
       try {
         const entries = await fs.readdir(root, { withFileTypes: true });
@@ -655,6 +766,9 @@ async function runLocked(
   }
 }
 
+// 【補足】dry-run（試行）用。ロックも書き込みもせず、runLocked と同じ判定で「何が起きるか」だけを返す。
+// recordForSkill は読み込んだ state（メモリ上のコピー）を書き換えるが保存はしないので、ディスクへの副作用はない。
+// 細かな違い: runLocked はアーカイブ直前にスキルを再読み込みして再判定するが、こちらは再判定しない。
 async function previewRun(
   projectRoot: string,
   now: Date,
@@ -707,6 +821,8 @@ async function previewRun(
   return result;
 }
 
+// 【補足】手動実行の入口（`/curator` コマンドから呼ばれる）。dryRun なら previewRun、そうでなければロックを取って実行する。
+// options.now はテストで現在時刻を固定するための注入口。
 export async function runAutoSkillCurator(
   projectRoot: string,
   options: { dryRun?: boolean; now?: Date } = {},
@@ -718,6 +834,9 @@ export async function runAutoSkillCurator(
   );
 }
 
+// 【補足】起動時の自動実行の入口（config.ts の初期化処理から、auto-skill 有効かつ信頼済みフォルダーの場合に呼ばれる）。
+// 前回実行から 7 日未満なら何もしない。初回（lastRunAt なし）は既存スキルを基準時刻「今」で登録するだけで、
+// アーカイブは行わない（初めて見たスキルに猶予を与えるため）。
 export async function maybeRunAutoSkillCurator(
   projectRoot: string,
   now: Date = new Date(),
@@ -725,6 +844,11 @@ export async function maybeRunAutoSkillCurator(
   const paths = getCuratorPaths(projectRoot);
   // Fast path: readState is safe unlocked (atomic-rename writes prevent torn
   // reads), so most boots return not_due without paying for the lock.
+  // 日本語
+  // 高速経路: readState はロックなしでも安全（アトミックな rename による書き込みなので、書きかけの内容を
+  // 読むことはない）。そのため大半の起動はロックのコストを払わずに not_due を返す。
+  // 【補足】`!`（非 null アサーション）は「ここでは undefined にならない」とコンパイラに伝える。parseState で
+  // lastRunAt の形式は検証済みなので parseTimestamp は数値を返す。
   const unlocked = await readState(paths.statePath);
   if (unlocked.lastRunAt) {
     const lastRunMs = parseTimestamp(unlocked.lastRunAt)!;
@@ -750,6 +874,12 @@ export async function maybeRunAutoSkillCurator(
           // lastActivityAt with `now` would reset the inactivity clock and delay
           // the stale transition. A brand-new skill still gets a fresh `now`
           // baseline (never the old manifest mtime), keeping first-sight grace.
+          // 日本語
+          // 既存の基準値は、下で useCount/pinned/lastUsedAt を保持しているのと同じように保持する:
+          // この初回キュレーター実行の前に recordAutoSkillUsage がすでに記録を作っていた場合、
+          // firstSeenAt/lastActivityAt を `now` で上書きすると無活動の計時がリセットされ、stale への遷移が
+          // 遅れてしまう。まったく新しいスキルには（古いマニフェストの mtime ではなく）新しい `now` を基準にし、
+          // 初めて見たときの猶予を保つ。
           firstSeenAt: existing?.firstSeenAt ?? nowIso,
           lastActivityAt: existing?.lastActivityAt ?? nowIso,
           useCount: existing?.useCount ?? 0,
@@ -766,6 +896,7 @@ export async function maybeRunAutoSkillCurator(
       return { status: 'seeded', checked: skills.length };
     }
     // Re-check under lock: another process may have run while we waited.
+    // ロックの下で再確認する: ロックを待っている間に別のプロセスが実行したかもしれない（ダブルチェック）。
     const lastRunMs = parseTimestamp(state.lastRunAt)!;
     if (now.getTime() - lastRunMs < AUTO_SKILL_CURATOR_INTERVAL_MS) {
       return { status: 'not_due' };
@@ -777,6 +908,10 @@ export async function maybeRunAutoSkillCurator(
   });
 }
 
+// 【補足】スキルが使われたことを記録する（packages/core/src/tools/skill.ts から、失敗しても無視する形で呼ばれる）。
+// project レベルで、かつ `.qwen/skills/` 直下の管理対象ディレクトリの SKILL.md である場合だけ記録し、true を返す。
+// ロック取得前と取得後の 2 回チェックするのは、ロック不要なケース（大半の非自動スキル）を安く弾くためと、
+// 待っている間の変化に備えるため。使用されると状態は active に戻る。
 export async function recordAutoSkillUsage(
   projectRoot: string,
   skill: Pick<SkillConfig, 'filePath' | 'name' | 'level'>,
@@ -818,6 +953,7 @@ export async function recordAutoSkillUsage(
   });
 }
 
+// 【補足】ピン留めの設定/解除。ピン留めされたスキルは自動の stale/archive の対象外になる。
 export async function setAutoSkillPinned(
   projectRoot: string,
   directoryName: string,
@@ -844,6 +980,9 @@ export async function setAutoSkillPinned(
   });
 }
 
+// 【補足】`/curator` の状態表示用。ロックなしで読み、現在時刻から見た「実効状態」で active/stale/archived に分類する。
+// ピン留めされていれば、記録上 stale でない限り active 扱い。アーカイブ側と同名のライブスキルがあればライブ側を優先する。
+// 状態ファイルへの書き込みは行わない（recordForSkill によるメモリ上の変更は捨てられる）。
 export async function getAutoSkillCuratorStatus(
   projectRoot: string,
   now: Date = new Date(),
@@ -882,6 +1021,9 @@ export async function getAutoSkillCuratorStatus(
   return status;
 }
 
+// 【補足】アーカイブ済みスキルを `.qwen/skills/` に戻す（`/curator` コマンドから呼ばれる）。
+// 手順: 名前とアーカイブルートの安全性を確認 → 対象を読み込み → 戻し先に同名が無いことを確認 →
+// 状態を active に更新 → rename で移動 → 状態ファイルを書き込み（失敗したら rename を元に戻す）。
 export async function restoreArchivedAutoSkill(
   projectRoot: string,
   directoryName: string,
@@ -911,6 +1053,10 @@ export async function restoreArchivedAutoSkill(
       // and when it exists but is not an eligible archived skill (e.g. a
       // hand-edited manifest that lost its frontmatter). Distinguish the two so
       // a plainly-present directory is not reported as missing.
+      // 日本語
+      // readManagedSkill は、ディレクトリが存在しない場合と、存在するがアーカイブ済みスキルとして適格でない場合
+      // （例: 手で編集してフロントマターを失ったマニフェスト）の両方で undefined を返す。両者を区別し、
+      // 明らかに存在するディレクトリを「見つからない」と報告しないようにする。
       let directoryExists = true;
       try {
         await fs.lstat(path.join(paths.archiveRoot, directoryName));

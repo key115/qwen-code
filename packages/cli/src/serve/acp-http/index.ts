@@ -4,6 +4,19 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: `qwen serve` デーモンに ACP（Agent Client Protocol）の HTTP/WebSocket
+// トランスポートを取り付ける入口。エクスポート関数 mountAcpHttp() が server.ts（createServeApp 内の
+// `acpHandleRef.current = mountAcpHttp(app, primaryBridge, {...})`）から呼ばれ、次を登録する:
+//   - POST/GET/DELETE `/acp`（プライマリ・ワークスペース用。GET は SSE ストリーム）
+//   - POST/GET/DELETE `/workspaces/:workspace/acp`（Phase 4: ワークスペースごとのマウント）
+//   - HTTP サーバーの 'upgrade' リスナー（`/acp`・`/workspaces/:ws/acp` の WebSocket、`/cdp` の CDP トンネル、
+//     音声ストリームなどの追加 WS ルート、Java 管理ターミナルの転送）
+// 実際の JSON-RPC メソッド処理は dispatch.ts の AcpDispatcher、接続とストリームの状態管理は
+// connection-registry.ts の ConnectionRegistry/AcpConnection、下り送信は sse-stream.ts / ws-stream.ts が担う。
+// このファイルの主な関心事は「ルーティング」「認証・オリジン検査などのセキュリティ境界」
+// 「接続／ストリームのライフサイクル（猶予期間付きの回収・再接続）」「ワークスペースの drain（撤去中）制御」。
+// 戻り値の AcpHttpHandle は server.ts 側で破棄・メトリクス取得・ワークスペース撤去時の連携に使われる。
+
 import type { IncomingMessage } from 'node:http';
 import { TLSSocket } from 'node:tls';
 import type { Duplex } from 'node:stream';
@@ -145,7 +158,7 @@ function isActiveDrainCorrelation(
   );
 }
 
-/** Prefix of workspace-qualified WebSocket routes. */
+/** Prefix of workspace-qualified WebSocket routes. （ワークスペース指定付き WebSocket ルートの接頭辞） */
 const PLURAL_WS_PREFIX = '/workspaces/';
 const PLURAL_ACP_WS_SUFFIX = '/acp';
 const PLURAL_VOICE_WS_SUFFIX = '/voice/stream';
@@ -155,6 +168,13 @@ const PLURAL_VOICE_WS_SUFFIX = '/voice/stream';
  * Unlike `new URL(target).pathname`, this does NOT collapse `.`/`..` segments
  * or resolve percent-encoding, so a traversal like `/workspaces/%2e%2e/acp`
  * cannot be normalized into `/acp` and silently bound to the primary mount.
+ *
+ * 日本語
+ * リクエストターゲットから、生の（デコードも正規化もしていない）パス名を取り出す。
+ * `new URL(target).pathname` と違い `.`/`..` セグメントの畳み込みやパーセントエンコードの解決を行わないので、
+ * `/workspaces/%2e%2e/acp` のようなパストラバーサルが `/acp` に正規化され、黙ってプライマリのマウントに
+ * 結び付けられることがない。
+ * 【補足】やっていることは「`?`（クエリ）と `#`（フラグメント）より前を切り出す」だけ。
  */
 function rawRequestPathname(reqUrl: string | undefined): string {
   const target = reqUrl ?? '/';
@@ -173,6 +193,16 @@ function rawRequestPathname(reqUrl: string | undefined): string {
  * extra path segments (slash/backslash), and dot-segment traversal shapes --
  * including percent-encoded variants -- so decoding afterwards can never
  * reintroduce a `/` or `..` that bypassed classification.
+ *
+ * 日本語
+ * 生のリクエストターゲットのパス名を `/workspaces/<selector><suffix>`（末尾スラッシュ 1 個は任意）と照合し、
+ * エンコードされたままのセレクターを返す。形が合わなければ null。空のセレクター、余分なパスセグメント
+ * （スラッシュ／バックスラッシュ）、ドットセグメントによるトラバーサルの形（パーセントエンコード版も含む）を
+ * 拒否するので、後でデコードしても、分類をすり抜けた `/` や `..` が再び現れることはない。
+ * 【補足】例: `/workspaces/abc123/acp` → 'abc123'、`/workspaces/%2Fhome%2Fme/acp` → '%2Fhome%2Fme'
+ * （呼び出し側で decodeURIComponent して '/home/me' のパス指定として解決）、`/workspaces/../acp` → null。
+ * `%2F` は拒否しない点に注意（パスをセレクターにするために必要。デコード後の値はパスとして扱われるだけで、
+ * URL のルーティングには影響しない）。
  */
 function pluralWorkspaceRawSelector(
   rawPath: string,

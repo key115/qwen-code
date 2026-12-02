@@ -1,3 +1,11 @@
+// 【補足】このファイルの役割: 「拡張機能（extension）レベル」のスキルを読み込む軽量パーサー。
+// - loadSkillsFromDir(): 拡張機能のスキルディレクトリを走査し、各サブディレクトリの SKILL.md を解析する
+//   （呼び出し元: packages/core/src/extension/extensionManager.ts）。
+// - parseSkillContent(): SKILL.md の文字列（YAML フロントマター + Markdown 本文）を SkillConfig に変換する。
+//   拡張機能のほか、bundled-reference.ts（同梱リファレンスの本文取得）、turn-skill-snapshot.ts、
+//   extension/managed-skill-content.ts、extension/managed-package-import.ts からも使われる。
+// - project / user / bundled レベルのスキルは skill-manager.ts の SkillManager.parseSkillContent() が
+//   別途解析している（2 つのパーサーが並存している点に注意。parsePriorityField の JSDoc 参照）。
 import {
   type SkillConfig,
   type SkillValidationResult,
@@ -19,6 +27,10 @@ const debugLogger = createDebugLogger('SKILL_LOAD');
 
 const SKILL_MANIFEST_FILE = 'SKILL.md';
 
+// 【補足】baseDir 直下の各エントリを 1 つのスキルディレクトリとみなし、SKILL.md を解析して返す。
+// 個々のスキルの失敗は onError（省略可）に通知してスキップし、全体は失敗させない。
+// ENOENT（存在しない）は「スキルが無いだけ」なので onError に通知しない。
+// baseDir 自体が読めない場合も例外は投げず空配列を返す。
 export async function loadSkillsFromDir(
   baseDir: string,
   onError?: (error: unknown) => void,
@@ -38,6 +50,14 @@ export async function loadSkillsFromDir(
       // `.installing-<pid>-<timestamp>`, anchored at the end of the entry
       // name) so that legitimate skill dirs whose names merely contain
       // `.backup-` or `.installing-` (e.g. `db.backup-2024`) are not skipped.
+      //
+      // 日本語
+      // 一時的なインストール作業の残骸（再インストールがクラッシュして残ったバックアップ/ステージング
+      // ディレクトリ）を飛ばす。このフィルターがないと、有効な SKILL.md を持つ古い `.backup-*` の兄弟
+      // ディレクトリが重複スキルとして読み込まれ、「削除した」スキルがバックアップから復活しかねない。
+      // 実際の残骸の形（エントリ名の末尾に固定した `.backup-<pid>-<timestamp>` /
+      // `.installing-<pid>-<timestamp>`）だけに一致させ、名前に `.backup-` や `.installing-` を
+      // 含むだけの正当なスキルディレクトリ（例: `db.backup-2024`）は飛ばさないようにしている。
       if (
         /\.backup-\d+-\d+$/.test(entry.name) ||
         /\.installing-\d+-\d+$/.test(entry.name)
@@ -48,6 +68,10 @@ export async function loadSkillsFromDir(
 
       // Process directories and symlinks that resolve to directories.
       // Plain files are silently skipped (each skill must be a directory).
+      // 日本語
+      // ディレクトリと、ディレクトリを指すシンボリックリンクを処理する。
+      // 普通のファイルは黙って飛ばす（各スキルはディレクトリでなければならない）。
+      // 【注意: 実装との差異】「黙って」とあるが、実装は debugLogger.warn でログを出している（ユーザーへの表示はない）。
       const isDirectory = entry.isDirectory();
       const isSymlink = entry.isSymbolicLink();
 
@@ -62,6 +86,10 @@ export async function loadSkillsFromDir(
       // directory. Shared with `skill-manager.ts` so the two parsers
       // stay in sync. Targets pointing outside `baseDir` are allowed
       // — see `symlinkScope.ts` for the rationale.
+      // 日本語
+      // シンボリックリンクの場合、その先が (a) 解決でき、(b) ディレクトリであることを確認する。
+      // `skill-manager.ts` と共有しているので 2 つのパーサーの挙動がそろう。`baseDir` の外を指す
+      // リンク先も許可する — 理由は `symlinkScope.ts` を参照。
       if (isSymlink) {
         const check = await validateSymlinkTarget(skillDir);
         if (!check.ok) {
@@ -87,6 +115,7 @@ export async function loadSkillsFromDir(
 
       try {
         // Check if SKILL.md exists
+        // SKILL.md が存在するか確認する（無ければ ENOENT で下の catch に入る）
         await fs.access(skillManifest);
 
         const content = await fs.readFile(skillManifest, 'utf8');
@@ -107,6 +136,7 @@ export async function loadSkillsFromDir(
   } catch (error) {
     if (!(isNodeError(error) && error.code === 'ENOENT')) onError?.(error);
     // Directory doesn't exist or can't be read
+    // ディレクトリが存在しない、または読めない
     const errorMessage =
       error instanceof Error ? error.message : 'Unknown error';
     debugLogger.debug(
@@ -116,6 +146,10 @@ export async function loadSkillsFromDir(
   }
 }
 
+// 【補足】SKILL.md の内容を解析して SkillConfig を返す。形式不正・必須項目欠落・検証失敗では例外を投げる。
+// 返す level は常に 'extension' 固定（bundled-reference.ts などは body だけを使うので影響しない）。
+// 手順: 1) BOM/CRLF の正規化 2) `---` で囲まれたフロントマターと本文に分割 3) YAML を解析
+// 4) name/description の必須チェックと name の安全性検証 5) 任意項目の抽出 6) validateConfig() で検証。
 export function parseSkillContent(
   content: string,
   filePath: string,
@@ -123,10 +157,14 @@ export function parseSkillContent(
   debugLogger.debug(`Parsing skill content from: ${filePath}`);
 
   // Normalize content to handle BOM and CRLF line endings
+  // BOM と CRLF 改行に対応するため内容を正規化する
   const normalizedContent = normalizeContent(content);
 
   // Split frontmatter and content
   // Use (?:\n|$) to allow frontmatter ending with or without trailing newline
+  // フロントマターと本文に分割する。
+  // (?:\n|$) により、終わりの `---` の後に改行があってもなくても受け付ける。
+  // 【補足】キャプチャ 1 がフロントマターの YAML、キャプチャ 2 が本文。`[\s\S]*?` は改行を含む任意文字の最短一致。
   const frontmatterRegex = /^---\n([\s\S]*?)\n---(?:\n|$)([\s\S]*)$/;
   const match = normalizedContent.match(frontmatterRegex);
 
@@ -137,9 +175,11 @@ export function parseSkillContent(
   const [, frontmatterYaml, body] = match;
 
   // Parse YAML frontmatter
+  // YAML フロントマターを解析する（utils/yaml-parser.ts の独自パーサー）
   const frontmatter = parseYaml(frontmatterYaml) as Record<string, unknown>;
 
   // Extract required fields
+  // 必須項目を取り出す（`== null` は null と undefined の両方に一致する JS の慣用表現）
   const nameRaw = frontmatter['name'];
   const descriptionRaw = frontmatter['description'];
 
@@ -152,17 +192,24 @@ export function parseSkillContent(
   }
 
   // Convert to strings
+  // 文字列に変換する
   const name = String(nameRaw);
   // Reject unsafe names early — the value flows into the SkillTool
   // description, schema enums, and the path-activation
   // <system-reminder>, all of which the model treats as trusted text.
+  // 日本語
+  // 危険な名前は早い段階で拒否する — この値は SkillTool の説明文、スキーマの enum、パス有効化の
+  // <system-reminder> に流れ込み、モデルはそれらすべてを信頼できるテキストとして扱うため
+  // （プロンプトインジェクション対策）。
   validateSkillName(name);
   const description = String(descriptionRaw);
 
   // Extract optional fields
+  // 任意項目を取り出す
   const allowedTools = parseAllowedToolsField(frontmatter);
 
   // Extract optional model field
+  // 任意の model 項目を取り出す
   const model = parseModelField(frontmatter);
   const argumentHint =
     typeof frontmatter['argument-hint'] === 'string'
@@ -175,6 +222,11 @@ export function parseSkillContent(
   // had the flag silently stripped — and (post-paths PR) would still
   // fire path-activation reminders for a skill the model can't invoke.
   // Extract them here too so the extension and managed parsers agree.
+  // 日本語
+  // `whenToUse` と `disable-model-invocation` は、かつては skill-manager.ts の project/user/bundled 用
+  // パーサーでしか解析されていなかった。そのため拡張機能の SKILL.md に `disable-model-invocation: true`
+  // があってもフラグが黙って取り除かれ、（paths 対応の PR 以降は）モデルが呼び出せないスキルについても
+  // パス有効化のリマインダーが出てしまっていた。ここでも取り出し、拡張機能用と管理対象用のパーサーを一致させる。
   const whenToUse =
     typeof frontmatter['when_to_use'] === 'string'
       ? frontmatter['when_to_use']
@@ -188,6 +240,7 @@ export function parseSkillContent(
 
   // Optional `paths` frontmatter: glob patterns that gate when this skill
   // is offered to the model (conditional skill).
+  // 任意の `paths` フロントマター: このスキルをモデルに提示するタイミングを制御する glob パターン（条件付きスキル）。
   const paths = parsePathsField(frontmatter);
   const priority = parsePriorityField(frontmatter, filePath);
 
@@ -212,6 +265,19 @@ export function parseSkillContent(
     // skills as a security boundary. If hooks become supported here
     // they need their own extraction pass and the same managed-vs-
     // extension trust review.
+    //
+    // 日本語
+    // skillRoot を SKILL.md を含むディレクトリに設定し、拡張機能スキルのコマンドフックの環境に
+    // `QWEN_SKILL_ROOT` が設定されるようにする（registerSkillHooks.ts:116 は skillRoot が undefined だと
+    // この環境変数を設定しない）。skill-manager.ts の project/user/bundled 用パーサーと同じ扱い。
+    // 以前はこれが抜けていたため、拡張機能スキルのフックコマンド内の `$QWEN_SKILL_ROOT/scripts/...`
+    // という参照が黙って壊れていた。
+    //
+    // 注: 拡張機能用パーサーは今も `hooks:` フロントマターを取り出していない。これは別の整合作業であり、
+    // セキュリティ境界として管理対象（project/user/bundled）スキルに意図的に限定されている可能性もある。
+    // ここでフックをサポートするなら、専用の抽出処理と、管理対象と拡張機能の信頼に関する同じ審査が必要になる。
+    // 【補足】registerSkillHooks.ts の行番号（:116）は古い。基準コミット時点では 145 行目付近の
+    // `if (hook.type === 'command' && skillRoot)` で QWEN_SKILL_ROOT を設定している。
     skillRoot: path.dirname(filePath),
     body: body.trim(),
     level: 'extension',
@@ -223,6 +289,7 @@ export function parseSkillContent(
   };
 
   // Validate the parsed configuration
+  // 解析した設定を検証する
   const validation = validateConfig(config);
   if (!validation.isValid) {
     throw new Error(`Validation failed: ${validation.errors.join(', ')}`);
@@ -232,6 +299,8 @@ export function parseSkillContent(
   return config;
 }
 
+// 【補足】SkillConfig の検証。エラー（読み込み不可）と警告（読み込み可）を分けて返し、例外は投げない。
+// skill-manager.ts からも使われる。`Partial<SkillConfig>` は全プロパティを省略可能にした型。
 export function validateConfig(
   config: Partial<SkillConfig>,
 ): SkillValidationResult {
@@ -239,6 +308,7 @@ export function validateConfig(
   const warnings: string[] = [];
 
   // Check required fields
+  // 必須項目を確認する
   if (typeof config.name !== 'string') {
     errors.push('Missing or invalid "name" field');
   } else if (config.name.trim() === '') {
@@ -252,6 +322,7 @@ export function validateConfig(
   }
 
   // Validate allowedTools if present
+  // allowedTools があれば検証する
   if (config.allowedTools !== undefined) {
     if (!Array.isArray(config.allowedTools)) {
       errors.push('"allowedTools" must be an array');
@@ -273,6 +344,7 @@ export function validateConfig(
   }
 
   // Warn if body is empty
+  // 本文が空なら警告する
   if (!config.body || config.body.trim() === '') {
     warnings.push('Skill body is empty');
   }
@@ -308,6 +380,25 @@ export function validateConfig(
  * throwing — `priority` is a cosmetic ordering hint, not a load-blocking
  * field, so a typo in this single key shouldn't make a previously-working
  * skill silently disappear from the listing.
+ *
+ * 日本語
+ * スキルの任意のフロントマター項目 `priority` を解析する。
+ *
+ * 新しい任意のフロントマター項目を追加する人への注意: SKILL.md の解析ロジックは **2 か所** にある —
+ * ここの `parseSkillContent`（拡張機能スキル用）と、`skill-manager.ts` の `SkillManager.parseSkillContent`
+ * （project / user / bundled スキル用）。新しい項目は両方に配線しなければならない。さもないと拡張機能の
+ * SKILL.md の作者には項目が黙って捨てられたように見える — 以前 `whenToUse`、`disable-model-invocation`、
+ * `paths`、`priority` で起きたのと同じ退行である。`frontmatter['key']` を 2 回インラインで書くより、
+ * （この関数のように）項目の解析を共有ヘルパーに切り出すことを推奨する。
+ *
+ * 厳密な型チェック: `priority` は有限の JS 数値でなければならない。独自 YAML パーサーは `true`/`false` を
+ * JS の真偽値、`null` を `null` として返し、`Number()` はそれらすべてを黙って 1/0/0 に変換してしまう。
+ * 最初から `typeof === 'number'` でないものは、有限性を確認する前に拒否する。空文字列は使い勝手のため
+ * 省略として扱う（`paths:` の寛容な扱いと同じ）。
+ *
+ * 不正な値に対しては例外を投げず `undefined` を返す（警告は出す）— `priority` は表示順のヒントにすぎず、
+ * 読み込みを妨げる項目ではないので、このキー 1 つのタイプミスで、それまで動いていたスキルが一覧から
+ * 黙って消えるべきではない。
  */
 export function parsePriorityField(
   frontmatter: Record<string, unknown>,
@@ -317,6 +408,11 @@ export function parsePriorityField(
   // SkillManager.parseSkillContent would be tagged `[SKILL_LOAD]` —
   // misleading for log filtering. Defaults to skill-load's own logger
   // for the original (extension) call site.
+  // 日本語
+  // 警告に呼び出し側の名前空間タグを付けられるよう、ロガーを任意で受け取る。これがないと、
+  // SkillManager.parseSkillContent から出した project/user/bundled の SKILL.md に関する警告に
+  // `[SKILL_LOAD]` が付き、ログの絞り込みで紛らわしい。既定値は、元の（拡張機能の）呼び出し箇所向けに
+  // skill-load 自身のロガー。
   warn: (message: string) => void = (message) => debugLogger.warn(message),
 ): number | undefined {
   const raw = frontmatter['priority'];
@@ -340,6 +436,12 @@ export function parsePriorityField(
  * (which bypass the frontmatter parser and validateConfig) can't poison
  * ordering with `NaN` or non-number values that `(a ?? 0) - (b ?? 0)`
  * would otherwise propagate as `NaN`.
+ *
+ * 日本語
+ * ソート比較用に、スキルの優先度を有限の数値へ正規化する。`listSkills()` のソート比較関数で使われ、
+ * 拡張機能が提供するスキル（フロントマターパーサーと validateConfig を通らない）が、`NaN` や数値以外の
+ * 値で並び順を壊すのを防ぐ。そうした値は `(a ?? 0) - (b ?? 0)` ではそのまま `NaN` として伝播してしまう。
+ * 【補足】ソート比較関数が NaN を返すと Array.prototype.sort の結果が不定になるため、0 に倒している。
  */
 export function normalizeSkillPriority(priority: unknown): number {
   return typeof priority === 'number' && Number.isFinite(priority)

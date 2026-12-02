@@ -4,6 +4,10 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: フック管理ダイアログ（`/hooks`）の最下層ステップ。選択した 1 つのフック設定の
+// 詳細（イベント名・マッチャー・種類・設定元・名前・説明・コマンド/プロンプト/URL 本文）を表示する。
+// - 呼び出し元: HooksManagementDialog.tsx（HOOK_CONFIG_DETAIL ステップ）。
+// - 読み取り専用の画面で、編集は settings.json を直接書き換えるよう案内するだけ。Esc の処理も親ダイアログ側で行う。
 import { Box, Text } from 'ink';
 import { theme } from '../../semantic-colors.js';
 import { useTerminalSize } from '../../hooks/useTerminalSize.js';
@@ -20,6 +24,7 @@ interface HookConfigDetailStepProps {
   hookConfig: HookConfigDisplayInfo;
 }
 
+// 【補足】hookEvent は所属するイベントの表示情報、hookConfig は表示対象の 1 フック設定。
 export function HookConfigDetailStep({
   hookEvent,
   hookConfig,
@@ -30,6 +35,9 @@ export function HookConfigDetailStep({
 
   const isFromExtension = hookConfig.source === HooksConfigSource.Extensions;
 
+  // 【補足】以下の getXxx は config.type で分岐して該当フィールドを取り出す小関数。
+  // `hookConfig.config.type === 'command'` と比較すると、TS がユニオン型を絞り込み（narrowing）、
+  // その分岐内では command 型にしか無い `.command` プロパティに型安全にアクセスできる。
   const getHookTypeDisplay = (): string => {
     switch (hookConfig.config.type) {
       case 'command':
@@ -60,9 +68,11 @@ export function HookConfigDetailStep({
     return '';
   };
 
+  // 【補足】本文ボックスの幅は端末幅に合わせつつ最大 80 桁に制限する。
   const commandBoxWidth = Math.min(terminalWidth - 6, 80);
 
   const labelWidth = 12;
+  // 【補足】マッチャー（ツール名などで対象を絞る条件）を持てるイベントのときだけ Matcher 行を表示する。
   const showMatcher = supportsMatchers(hookEvent.event);
 
   return (

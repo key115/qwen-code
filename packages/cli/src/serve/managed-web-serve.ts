@@ -4,6 +4,11 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: 「Managed Web ゲートウェイ」モードの HTTP サーバーを起動する。
+// ブラウザ向けに Web Shell の静的アセットを配信し、Bearer トークン認証の後ろで
+// mountManagedLocalWeb()（managed-local-web.ts）によりループバック上の Java 制御プレーン（apiUrl）へ
+// 署名付きで中継する。ターミナルの WebSocket アップグレードも Java 側へ転送する。
+// 呼び出し元: packages/cli/src/commands/serve.ts（動的 import で runManagedWebServe() を呼ぶ）。
 import { readFile } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import { createServer } from 'node:http';
@@ -30,6 +35,8 @@ import {
 import { mountWebShellAssets } from './web-shell-static.js';
 import { resolveWebShellDir } from './web-shell-resolver.js';
 
+// 【補足】JSON 設定ファイルの内容。apiUrl は Java 制御プレーンのループバック origin、
+// tenantId/actorId は中継時の識別子、signingKeyFile は要求署名用の鍵ファイルの絶対パス。
 interface ManagedWebConfig {
   apiUrl: string;
   tenantId: string;
@@ -45,6 +52,10 @@ interface ManagedWebServeOptions {
   allowOrigins?: string[];
 }
 
+// 【補足】設定ファイルを読み、厳格に検証する。4 つのキーちょうど（すべて文字列）であること、
+// apiUrl が認証情報・パス・クエリ・フラグメントを持たないループバックの http origin であること、
+// tenantId/actorId が安全な文字 1〜128 文字であること、signingKeyFile が絶対パスであることを要求する。
+// 外部ホストへ署名付き要求を流してしまう事故を防ぐための制限。
 async function readConfig(file: string): Promise<ManagedWebConfig> {
   let value: unknown;
   try {
@@ -100,6 +111,16 @@ async function readConfig(file: string): Promise<ManagedWebConfig> {
   return config;
 }
 
+// 【補足】ゲートウェイを起動し、{ url, finished, close } を返す。処理の流れ:
+// 1. 設定と署名鍵を読み、ブラウザ用トークンが空でないこと・署名鍵（32 バイト以上）と別物であることを確認
+//    （同じ値だとブラウザに渡したトークンで要求を偽造できてしまうため）。
+// 2. Express を組み立てる: Host ヘッダー許可リスト → 自己 origin の扱い → CORS →
+//    静的アセット（認証前に配信）→ bearerAuth → /health・/capabilities → Java 中継 → 404。
+// 3. HTTP サーバーを listen し（port=0 なら OS が割り当てた実ポートを後から反映）、
+//    'upgrade' イベントでターミナル用パスだけを Java へ転送、それ以外のアップグレードは切断する。
+// 4. close() は一度だけ実行され（`??=` でメモ化）、全接続とアップグレード済みソケットを破棄する。
+//    finished はサーバー終了時に終了コード（0/1）で解決する Promise。
+// deps はテスト用の差し替え口（Web Shell ディレクトリ、シグナルハンドラーの登録有無）。
 export async function runManagedWebServe(
   options: ManagedWebServeOptions,
   deps: { webShellDir?: string; installSignalHandlers?: boolean } = {},
@@ -197,6 +218,8 @@ export async function runManagedWebServe(
   if (!address || typeof address === 'string')
     throw new Error('Managed Web has no TCP listener.');
   port = address.port;
+  // 【補足】`let finish!:` の `!` は「確定代入アサーション」。直後の Promise コンストラクタ内で
+  // 同期的に代入されることをコンパイラに伝える（Java には無い TypeScript 固有の構文）。
   let finish!: (code: number) => void;
   const finished = new Promise<number>((resolve) => {
     finish = resolve;
@@ -214,6 +237,8 @@ export async function runManagedWebServe(
       server.closeAllConnections();
       // Upgraded terminal sockets are not covered by closeAllConnections();
       // destroy them so a connected terminal cannot block shutdown.
+      // アップグレード済みのターミナルソケットは closeAllConnections() の対象外なので、
+      // 接続中のターミナルが終了処理を妨げないよう明示的に破棄する。
       for (const socket of upgradedSockets) socket.destroy();
       upgradedSockets.clear();
     });
@@ -226,6 +251,7 @@ export async function runManagedWebServe(
     for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP'] as const)
       process.once(signal, stop);
   }
+  // 【補足】IPv6 アドレス（':' を含む）は URL 上で `[::1]` のように角括弧で囲む必要がある。
   const host = options.hostname.includes(':')
     ? `[${options.hostname.replace(/^\[|\]$/gu, '')}]`
     : options.hostname;

@@ -4,6 +4,11 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: スキル機能全体で共有する型（SkillLevel, SkillConfig など）、
+// SKILL.md フロントマターの個別フィールドのパーサー（parseModelField, parsePathsField 等）、
+// スキル名の検証・正規化ヘルパー、エラー型 SkillError を定義する。
+// 主な利用元: skill-manager.ts、skill-load.ts（拡張機能スキルの解析）、tools/skill.ts（SkillTool）、
+// config/config.ts（isSkillEnabled での skillRestrictionNames 等）。
 import type { HookDefinition, HookEventName } from '../hooks/types.js';
 
 /**
@@ -12,12 +17,24 @@ import type { HookDefinition, HookEventName } from '../hooks/types.js';
  * - 'user': Stored in `~/.qwen/skills/` in the user's home directory
  * - 'extension': Provided by an installed extension
  * - 'bundled': Built-in skills shipped with qwen-code
+ *
+ * 日本語
+ * スキル設定の保存レベルを表す。
+ * - 'project': プロジェクトディレクトリ内の `.qwen/skills/` に保存
+ * - 'user': ユーザーのホームディレクトリの `~/.qwen/skills/` に保存
+ * - 'extension': インストール済みの拡張機能が提供
+ * - 'bundled': qwen-code に同梱された組み込みスキル
+ * 【補足】文字列リテラルのユニオン型。Java の enum に近い役割だが、実行時はただの文字列。
  */
 export type SkillLevel = 'project' | 'user' | 'extension' | 'bundled';
 
 /**
  * Hooks configuration for a skill.
  * Maps hook event names to hook definitions.
+ *
+ * 日本語
+ * スキルのフック設定。フックイベント名 → フック定義の配列への対応。
+ * 【補足】`Partial<Record<K, V>>` は「K の各キーを任意プロパティとして持つオブジェクト型」。
  */
 export type SkillHooksSettings = Partial<
   Record<HookEventName, HookDefinition[]>
@@ -27,12 +44,17 @@ export type SkillHooksSettings = Partial<
  * Core configuration for a skill as stored in SKILL.md files.
  * Each skill directory contains a SKILL.md file with YAML frontmatter
  * containing metadata, followed by markdown content describing the skill.
+ *
+ * 日本語
+ * SKILL.md ファイルに保存されるスキルの中核設定。各スキルディレクトリには SKILL.md があり、
+ * メタデータを含む YAML フロントマターの後に、スキルを説明する Markdown 本文が続く。
+ * 【補足】`?` 付きプロパティは省略可能（値は undefined になりうる）。
  */
 export interface SkillConfig {
-  /** Unique name identifier for the skill */
+  /** Unique name identifier for the skill （スキルの一意な識別名） */
   name: string;
 
-  /** Human-readable description of what this skill provides */
+  /** Human-readable description of what this skill provides （このスキルが何を提供するかの人間向け説明） */
   description: string;
 
   /**
@@ -52,6 +74,22 @@ export interface SkillConfig {
    * name added plus a restart; a tool deferred by default needs
    * `tools.visible` instead (#9827).
    * Malformed entries are ignored. See `applySkillAllowedTools`.
+   *
+   * 日本語
+   * このスキルがアクティブな間、自動承認するツールの任意リスト。
+   *
+   * 各要素は `settings.json` の `permissions.allow` と同じ構文の権限ルール文字列
+   * （例: `Bash(git *)`、`Edit`、`Read`、`mcp__server__tool`）。スキルが呼び出されると
+   * （モデルの Skill ツール経由でも、ユーザーの `/<skill>` スラッシュコマンド経由でも）、各要素が
+   * セッションスコープの allow ルールとして追加され、一致するツール呼び出しは確認なしで自動承認される。
+   *
+   * これは追加的な許可のみであり、モデルから見えるツールを隠したり制限したりはしない。
+   * また #10075 以降、`permissions.allow` はツール登録にまったく影響しない。
+   * `settings.tools.eager` の許可リストに含まれないツールは、この許可に関係なく遅延（deferred）のまま —
+   * 登録済みで `tool_search` で調べられ、`tool_call` で呼び出せる — となる。
+   * デフォルトで eager なツールが `tools.eager` から漏れている場合は名前の追加と再起動が必要で、
+   * デフォルトで遅延されるツールには代わりに `tools.visible` が必要（#9827）。
+   * 不正な要素は無視される。`applySkillAllowedTools` を参照。
    */
   allowedTools?: string[];
 
@@ -59,6 +97,10 @@ export interface SkillConfig {
    * Hooks to register when this skill is invoked.
    * Hooks are registered as session-scoped hooks that persist
    * for the duration of the session.
+   *
+   * 日本語
+   * このスキルが呼び出されたときに登録するフック。
+   * フックはセッションスコープのフックとして登録され、セッションの間ずっと有効。
    */
   hooks?: SkillHooksSettings;
   /**
@@ -67,41 +109,56 @@ export interface SkillConfig {
    * `fast`, bare model ID (e.g., `qwen-coder-plus`),
    * `authType:modelId` for cross-provider, or omitted/`inherit`
    * to use the session model.
+   *
+   * 日本語
+   * このスキルの実行時に使うモデルの任意の上書き指定。サブエージェントのモデル指定と同じ構文:
+   * `fast`、素のモデル ID（例: `qwen-coder-plus`）、別プロバイダーなら `authType:modelId`、
+   * 省略または `inherit` ならセッションのモデルを使う。
    */
   model?: string;
 
   /**
    * Storage level - determines where the configuration file is stored
+   * （保存レベル — 設定ファイルがどこに保存されているかを決める）
    */
   level: SkillLevel;
 
   /**
    * Absolute path to the skill directory containing SKILL.md
+   * （SKILL.md を含むスキルディレクトリの絶対パス）
+   * 【注意: 実装との差異】skill-manager.ts の parseSkillContent() では SKILL.md ファイル自体のパスが
+   * 入り、ディレクトリは skillRoot（= path.dirname(filePath)）に入る。
    */
   filePath: string;
 
   /**
    * Absolute path to the skill root directory (directory containing SKILL.md).
    * Used to set QWEN_SKILL_ROOT environment variable for skill hooks.
+   * （スキルのルートディレクトリ＝SKILL.md を含むディレクトリの絶対パス。
+   * スキルのフック実行時に QWEN_SKILL_ROOT 環境変数を設定するのに使う。）
    */
   skillRoot?: string;
 
   /**
    * The markdown body content from SKILL.md (after the frontmatter)
+   * （SKILL.md の Markdown 本文。フロントマターより後の部分）
    */
   body: string;
 
   /**
    * For extension-level skills: the canonical name of the providing extension
+   * （extension レベルのスキルの場合: 提供元拡張機能の正規名）
    */
   extensionName?: string;
 
-  /** Discovery parser used for an Agent Plugins v1 Skill. */
+  /** Discovery parser used for an Agent Plugins v1 Skill. （Agent Plugins v1 形式のスキルに使った探索パーサーの種別） */
   extensionSkillFormat?: 'agent-plugins-v1';
 
   /**
    * For extension-level skills: the localized display name of the providing
    * extension. Presentation only; never use this field as an identity.
+   * （extension レベルのスキルの場合: 提供元拡張機能のローカライズ済み表示名。
+   * 表示専用であり、識別子として使ってはならない。）
    */
   extensionDisplayName?: string;
 

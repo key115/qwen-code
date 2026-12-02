@@ -4,6 +4,10 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: マッチャー対応イベントで 1 つのマッチャーグループを選んだときの画面。
+// ヘッダー（イベント名 + マッチャー）の下に、そのグループに属するフック一覧（HandlerListBody）を表示する。
+// - 呼び出し元: HooksManagementDialog.tsx（HOOK_MATCHER_DETAIL ステップ）。
+// - Enter で HookConfigDetailStep.tsx（個別フックの詳細）へ進む。キー処理は親ダイアログ側。
 import { Box, Text } from 'ink';
 import { theme } from '../../semantic-colors.js';
 import type { HookEventDisplayInfo, HookMatcherDisplayInfo } from './types.js';

@@ -4,6 +4,17 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: `POST /sessions/catalog` ルートを登録する。1 回のリクエストで
+// 複数ワークスペース（最大 MAX_BATCH_WORKSPACES=20 件）のセッション一覧ページをまとめて返す
+// 「バッチ版セッション一覧」。ワークスペースごとに成功ページまたはエラーを個別に返し、
+// 1 つのワークスペースの失敗がリクエスト全体を失敗させない設計。
+// - 登録元: packages/cli/src/serve/server.ts の registerSessionCatalogRoutes(app, workspaceRegistry)
+// - 主な利用元: packages/sdk-typescript/src/daemon/DaemonClient.ts の listSessionsCatalog()
+//   （Web Shell 等のマルチワークスペース UI がサイドバーのセッション一覧に使う）
+// - 1 ワークスペース分の一覧取得本体: packages/cli/src/serve/server/session-list.ts の
+//   listWorkspaceSessionsForResponse()
+// 【補足】zod はスキーマを宣言して実行時に入力を検証するライブラリ。Java の Bean Validation に近いが、
+// 検証済みの値の TypeScript 型もスキーマから自動で推論される。
 import type { Application } from 'express';
 import { z } from 'zod';
 import { parseSessionSource } from '@qwen-code/acp-bridge';
@@ -34,8 +45,16 @@ import {
 import { runWithWorkspaceRuntimeStorage } from '../workspace-runtime-storage.js';
 import { resolveRuntimeWorktreeRootSetting } from '../server/worktree-root.js';
 
+// 【補足】同時に読み込むワークスペース数の上限（ディスク I/O を一度に集中させないため）。
 const READ_CONCURRENCY = 4;
 
+// 【補足】リクエストボディのスキーマ。
+// - workspaces: 'all'（登録済み全ワークスペース）か、{workspace: セレクタ, cursor?: 続きのページ位置} の配列
+//   （ワークスペースごとに独立したカーソルでページングする）
+// - options: 全ワークスペース共通の一覧オプション（並び順・件数・アーカイブ状態・グループ表示・
+//   親セッション・起動元（source）で絞り込み など）
+// - includeGroups: セッショングループの定義一覧も同梱するか
+// `.strict()` は未知のキーを許さない指定（タイプミスを黙って無視しないため）。
 const catalogRequestSchema = z
   .object({
     workspaces: z.union([
@@ -69,12 +88,18 @@ const catalogRequestSchema = z
   })
   .strict();
 
+// 【補足】応答の各要素（メンバー）に共通する識別情報。workspace はリクエストで指定されたセレクタ文字列を
+// そのまま返し、クライアントが要求と結果を対応付けられるようにする。
 interface CatalogMemberIdentity {
   workspace: string;
   workspaceId?: string;
   cwd?: string;
 }
 
+// 【補足】`A & (B | C)` は交差型とユニオン型の組み合わせ。識別情報に加えて
+// 「成功時のページ（＋任意の groups）」か「error オブジェクト」のどちらかを持つ。
+// Java ならサブクラス 2 つで表すところを、TypeScript では構造的な型で表現し、
+// `'error' in member` のようなプロパティ存在チェックで判別する。
 type CatalogMember = CatalogMemberIdentity &
   (
     | (ListWorkspaceSessionsResult & { groups?: SessionGroupCatalog })
@@ -85,7 +110,15 @@ export function registerSessionCatalogRoutes(
   app: Application,
   workspaceRegistry: WorkspaceRegistry,
 ): void {
+  // 【補足】処理の流れ:
+  // 1. ボディを zod で検証し、オプションの組み合わせ（group は organized ビュー専用、
+  //    parentSessionId は organized ビューと併用不可、source 指定の妥当性）を確認
+  // 2. 対象ワークスペース一覧（selections）を決定
+  // 3. クライアント切断を AbortController で検知できるようにする
+  // 4. 最大 READ_CONCURRENCY 本のワーカーで各ワークスペースを readMember() で並行に読む
+  // 5. 切断されていなければ、結果を要求順の配列 { workspaces } で返す
   app.post('/sessions/catalog', async (req, res) => {
+    // 【補足】safeParse は例外を投げず、{ success, data | error } を返す。
     const parsed = catalogRequestSchema.safeParse(req.body);
     if (!parsed.success) {
       res.status(400).json({
@@ -94,6 +127,7 @@ export function registerSessionCatalogRoutes(
       });
       return;
     }
+    // 【補足】分割代入＋デフォルト値。options が省略されていれば {}、includeGroups なら false になる。
     const { options = {}, includeGroups = false } = parsed.data;
     const source = parseSessionSource(options.sourceType, options.sourceId);
     if (
@@ -110,6 +144,8 @@ export function registerSessionCatalogRoutes(
       });
       return;
     }
+    // 【補足】'all' 指定時は登録済みワークスペースを列挙し、カーソル無し（先頭ページ）で読む。
+    // その結果 20 件を超えることがあるため、下で件数上限を再チェックする。
     const selections =
       parsed.data.workspaces === 'all'
         ? workspaceRegistry.listEntries().map((entry) => ({
@@ -125,6 +161,10 @@ export function registerSessionCatalogRoutes(
       return;
     }
 
+    // 【補足】クライアントが接続を切ったら残りの読み込みを中止するための中断コントローラ
+    // （AbortController）。req の 'aborted'、または応答完了前の res の 'close' で abort する。
+    // controller.signal は各ワークスペースの読み込みに渡され、throwIfAborted() で早期終了する。
+    // リスナーは finally で必ず外す（リーク防止）。
     const controller = new AbortController();
     const abort = () => controller.abort();
     const onClose = () => {
@@ -134,6 +174,14 @@ export function registerSessionCatalogRoutes(
     res.once('close', onClose);
     if (req.aborted || res.destroyed) abort();
 
+    // 【補足】1 ワークスペース分を読み、成功ページまたはエラーメンバーを返す（例外は外に投げない）。
+    // `(typeof selections)[number]` は「selections 配列の要素の型」を取り出す型演算。
+    // 主なエラー:
+    // - 404 workspace_not_found: セレクタに該当するワークスペースが無い
+    // - 503 workspace_runtime_unavailable: ランタイムが非アクティブ、または読み込み中に世代が入れ替わった
+    // - 403 untrusted_workspace: プライマリワークスペースが未信頼
+    // - 413 catalog_response_too_large: 1 メンバーの JSON が 512 KiB（MAX_MEMBER_BYTES）超
+    // - 400/404/500: カーソル不正・グループ未存在・ストア読み込み失敗など
     const readMember = async (
       selection: (typeof selections)[number],
     ): Promise<CatalogMember> => {

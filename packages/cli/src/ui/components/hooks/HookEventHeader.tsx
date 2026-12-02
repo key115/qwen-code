@@ -4,11 +4,16 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// 【補足】このファイルの役割: フック管理ダイアログの各詳細画面の上部に共通で表示するヘッダー部品。
+// タイトル（イベント名など）、イベントの説明、終了コード（exit code）ごとの意味の一覧を表示する。
+// - 呼び出し元: HookEventHandlerListStep.tsx / HookEventMatcherListStep.tsx / HookMatcherDetailStep.tsx。
+// - 説明文や終了コードの内容は constants.ts（getHookEventDescription など）で定義されたものが渡される。
 import { Box, Text } from 'ink';
 import { theme } from '../../semantic-colors.js';
 import type { HookEventDisplayInfo } from './types.js';
 import { t } from '../../../i18n/index.js';
 
+// 【補足】`HookEventDisplayInfo['exitCodes']` はインデックスアクセス型。既存の型からプロパティの型だけを取り出して再利用する。
 interface HookEventHeaderProps {
   title: string;
   description: string;
@@ -39,6 +44,8 @@ export function HookEventHeader({
   );
 }
 
+// 【補足】終了コードの説明ブロック。code が数値なら「Exit code N」、文字列（'Other' 等）なら「その他の終了コード」と表示。
+// 一覧が空なら null を返して何も描画しない（React では null を返すと非表示になる）。
 function ExitCodesBlock({
   exitCodes,
 }: {

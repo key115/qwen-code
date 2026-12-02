@@ -27,9 +27,22 @@ import type {
  * any violation throws {@link OmniPolicyConfigError} and MUST abort
  * startup — a mis-configured guard must never degrade into delivering
  * over-limit media.
+ *
+ * 日本語
+ * `omni.processing` の起動時正規化（ポリシー設計 §13 の該当部分 — S4 マッピング文書 §7 参照）。
+ * 生の設定が入り、既定値がすべて埋められ検証済みの {@link NormalizedOmniProcessingConfig} が出る。
+ * 違反があれば {@link OmniPolicyConfigError} を投げ、起動を「必ず」中止する —
+ * 設定を誤ったガードが、上限超過のメディアを送ってしまう状態に縮退してはならない。
+ *
+ * 【補足】このファイルの役割: settings.json の `omni.processing.*`（固定ポリシー、転送ガード、
+ * 上限値、ポリシーツール設定）を起動時に一括で厳格検証し、正規化済み設定を作る。
+ * 呼び出し元: packages/core/src/config/config.ts（ツールレジストリ生成後に
+ * normalizeOmniProcessingConfig を動的 import して呼ぶ）。結果は ./orchestrator.ts や
+ * ./model-access.ts が使う。方針は「未知キー・矛盾した設定はすべて起動時エラー（fail closed）」。
  */
 
 /** A configuration error in `omni.processing.*`. Startup-fatal. */
+/** 日本語: `omni.processing.*` の設定エラー。起動を中止させる致命的エラー。 */
 export class OmniPolicyConfigError extends Error {
   constructor(message: string) {
     super(message);
@@ -38,6 +51,9 @@ export class OmniPolicyConfigError extends Error {
 }
 
 /** Per-root derivation budget defaults (policy design §12.2). */
+/** 日本語: ルート（元メディア）ごとの派生処理予算の既定値（ポリシー設計 §12.2）。
+ * 【補足】同時処理数、出力トークン予約、派生の深さ、ポリシー実行回数、成果物数・合計バイト数（1 GiB）、
+ * 転送ガードのパス回数の上限。 */
 export const DEFAULT_OMNI_PROCESSING_LIMITS: NormalizedOmniProcessingLimits = {
   maxConcurrentResources: 1,
   reservedOutputTokens: 8192,
@@ -50,12 +66,16 @@ export const DEFAULT_OMNI_PROCESSING_LIMITS: NormalizedOmniProcessingLimits = {
 
 const GIB = 1024 * 1024 * 1024;
 /** DashScope temporary-upload per-file cap (§13 #18). */
+/** 日本語: DashScope 一時アップロードの 1 ファイルあたりの上限（§13 #18）。 */
 const MAX_UPLOAD_FILE_BYTES_CEILING = GIB;
 /** DashScope temporary uploads live 48h (§13 #19). */
+/** 日本語: DashScope の一時アップロードは 48 時間有効（§13 #19）。 */
 const MAX_URL_TTL_HOURS = 48;
 
 /** Raw fixed-policy entry shape accepted from settings. Everything
  * optional except `mediaTypes` and `toolName`; unknown keys rejected. */
+/** 日本語: 設定から受け付ける固定ポリシーエントリの生の形。`mediaTypes` と `toolName` 以外は
+ * すべて省略可能。未知のキーは拒否する。 */
 const POLICY_ENTRY_KEYS = new Set([
   'priority',
   'mediaTypes',
@@ -71,19 +91,27 @@ const POLICY_ENTRY_KEYS = new Set([
 ]);
 /** Upper bound on a policy `description` — it is injected verbatim into the
  * system prompt, so a runaway string would silently bloat every request. */
+/** 日本語: ポリシー `description` の長さ上限 — システムプロンプトにそのまま挿入されるので、
+ * 長すぎる文字列は気付かないうちにすべてのリクエストを肥大化させる。 */
 const MAX_POLICY_DESCRIPTION_CHARS = 600;
 const OUTPUT_KEYS = new Set(['reprocessMedia', 'source', 'artifacts']);
 /** Valid `kind:<…>` selector targets in `output.artifacts` — the media
  * modalities plus the non-media `file` artifact kind (transcripts). */
+/** 日本語: `output.artifacts` で有効な `kind:<…>` セレクターの対象 — メディアのモダリティ
+ * （image/video/audio）と、メディアでない `file` 成果物（文字起こし）の種類。 */
 const ARTIFACT_SELECTOR_KINDS = new Set(['image', 'video', 'audio', 'file']);
 const MODALITIES: readonly OmniModality[] = ['image', 'video', 'audio'];
 const ORIGINS: readonly FixedPolicyOrigin[] = ['user', 'tool', 'policy'];
 /** io params are harness-injected per invocation — fixed `arguments`
  * naming them would be overwritten silently, so they are rejected. */
+/** 日本語: io パラメーターは呼び出しごとにハーネスが注入する — 固定の `arguments` でそれらを
+ * 指定しても黙って上書きされるだけなので、拒否する。 */
 const RESERVED_ARGUMENT_KEYS = ['inputPath', 'outputDir', 'resourceId'];
 
 /** Policy ids feed run records and execution origins; keep them to a
  * conservative token charset. */
+/** 日本語: ポリシー id は実行記録や実行起点（execution origin）に使われるので、
+ * 保守的なトークン文字集合に制限する。 */
 const POLICY_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 
 /**
@@ -96,6 +124,15 @@ const POLICY_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
  * setup must never trigger a policy below transport limits. Returns a
  * fresh object per call: the entries flow into normalization as raw
  * settings input, which must never share mutable state across calls.
+ *
+ * 日本語
+ * システム既定のポリシー。`transportGuard.policies` としてのみ登録される（決定 D7、改訂版）:
+ * `when` を持たないので、ガード段階は最終的な送信セットがまだ転送上限を超えているときに
+ * ちょうどそれらを実行する。これにより、必須の「空でない + 3 モダリティを網羅」検証
+ * （ポリシー設計 §10.1）を満たす。システム既定の `fixedPolicies` は「無い」— 前処理は純粋に
+ * ユーザーの実験的な意味づけであり、設定ゼロの状態で転送上限未満のポリシーが発火してはならない。
+ * 呼び出しごとに新しいオブジェクトを返す: エントリは生の設定入力として正規化処理に流れ込むので、
+ * 呼び出し間で可変状態を共有してはならない。
  */
 export function systemDefaultTransportGuardPolicies(): Record<
   string,
@@ -118,28 +155,39 @@ export function systemDefaultTransportGuardPolicies(): Record<
 }
 
 /** Raw inputs to normalization, as threaded from settings. */
+/** 日本語: 設定から渡される正規化処理への生の入力。 */
 export interface RawOmniProcessingSettings {
   /** `omni.processing.fixedPolicies` (id → entry | null tombstone). */
+  /** 日本語: id → エントリ、または null（削除マーカー tombstone）。 */
   fixedPolicies?: unknown;
   /** `omni.processing.transportGuard.policies` (id → entry; tombstones
    * are a configuration error — the guard cannot be disabled). */
+  /** 日本語: id → エントリ。tombstone（null）は設定エラー — ガードは無効化できない。 */
   transportGuardPolicies?: unknown;
   /** `omni.processing.limits`. */
+  /** 日本語: 上記の設定キー（ルートごとの処理上限）。 */
   limits?: unknown;
   /** `omni.processing.policyTools`. */
+  /** 日本語: 上記の設定キー（ツールごとの settings/runtime/modelAccess）。 */
   policyTools?: OmniPolicyToolsSettings;
   /** `omni.processing.transportGuard.maxUploadFileBytes`. */
+  /** 日本語: 上記の設定キー（アップロード 1 ファイルの最大バイト数）。 */
   maxUploadFileBytes?: number;
   /** `omni.processing.transportGuard.maxEstimatedTokens`
    * (0/unset = token guard disabled). */
+  /** 日本語: 0 または未設定ならトークンガードは無効。 */
   maxEstimatedTokens?: number;
   /** `omni.delivery.upload.urlTtlHours`. */
+  /** 日本語: 上記の設定キー（アップロード URL キャッシュの有効時間、最大 48 時間）。 */
   urlTtlHours?: number;
 }
 
 /** Tool lookup surface normalization validates against (§13 #6/#14: a
  * tool that is unregistered — including excluded via tool filtering — or
  * not a media-policy tool fails normalization). */
+/** 日本語: 正規化処理が検証に使うツール参照インターフェース（§13 #6/#14: 未登録のツール —
+ * ツールフィルタで除外されたものを含む — や、メディアポリシーツールでないものは正規化に失敗する）。
+ * 【補足】本番では ToolRegistry がこの形を満たす。テストでは簡単なスタブを渡せる（構造的型付け）。 */
 export interface OmniPolicyToolLookup {
   getTool(name: string):
     | {
@@ -150,16 +198,23 @@ export interface OmniPolicyToolLookup {
          * lockedArguments and operatorOnly keys, and validating operator
          * config against the projection would reject every legitimate
          * locked/operator-only argument at startup. */
+        /** 日本語: ツールの「ネイティブ」パラメータースキーマ（DeclarativeTool の公開フィールド）—
+         * `schema` ゲッターではない: メディアポリシーツールではそのゲッターはモデル向けの射影で、
+         * lockedArguments と operatorOnly のキーを取り除いている。射影に対して運用者の設定を検証すると、
+         * 正当なロック済み/運用者専用の引数を起動時にすべて拒否してしまう。 */
         parameterSchema?: unknown;
       }
     | undefined;
 }
 
+// 【補足】戻り値型 never は「必ず例外を投げて戻らない」ことを示す。呼び出し後は TypeScript が
+// 制御フロー解析でその分岐を到達不能とみなすので、`fail()` の後の変数は型が絞り込まれる。
 function fail(message: string): never {
   throw new OmniPolicyConfigError(message);
 }
 
 /** §13 #1: unknown keys are configuration errors, never silently ignored. */
+/** 日本語: §13 #1: 未知のキーは設定エラーであり、黙って無視しない。 */
 function rejectUnknownKeys(
   record: Record<string, unknown>,
   where: string,
@@ -172,6 +227,8 @@ function rejectUnknownKeys(
   }
 }
 
+// 【補足】正の整数（allowZero 時は 0 以上の整数）であることを検証して返す。第 3 引数は
+// 分割代入＋既定値付きのオプションオブジェクト（Java の名前付き引数の代わり）。
 function requirePositiveInteger(
   value: unknown,
   where: string,
@@ -191,6 +248,8 @@ function requirePositiveInteger(
 
 /** ID-merge two policy maps: user entry replaces the whole default entry;
  * `null` tombstones (where allowed) remove it. */
+/** 日本語: 2 つのポリシーマップを id 単位で統合する: ユーザーのエントリは既定エントリ全体を置き換え、
+ * `null` の tombstone（許可されている場合）は既定エントリを削除する。 */
 function mergePolicyMaps(
   defaults: Record<string, Record<string, unknown>>,
   raw: unknown,
@@ -200,6 +259,10 @@ function mergePolicyMaps(
   // Null prototype: a raw "__proto__" key must become an ordinary own key
   // (handed to normalizePolicy, whose id pattern rejects it) instead of
   // silently re-prototyping the map through the __proto__ setter.
+  // 日本語: プロトタイプ無しのオブジェクト: 生の "__proto__" キーは、__proto__ セッター経由で
+  // マップのプロトタイプを黙って差し替えるのではなく、普通の自身のキーになる必要がある
+  // （その後 normalizePolicy に渡され、id パターンで拒否される）。
+  // 【補足】プロトタイプ汚染（prototype pollution）対策。
   const merged: Record<string, Record<string, unknown> | null> = Object.assign(
     Object.create(null),
     defaults,
@@ -229,6 +292,11 @@ function mergePolicyMaps(
   return merged as Record<string, Record<string, unknown>>;
 }
 
+// 【補足】ポリシーエントリ 1 件を検証・正規化して NormalizedFixedPolicy を返す。stage は
+// 'preprocessing'（fixedPolicies）か 'transport_guard'（転送ガード）。検証の主な流れ:
+//  1. id とキーの検証 → 2. description → 3. priority/mediaTypes/origins/各種 enum
+//  4. output（reprocessMedia/source/artifacts）→ 5. when 条件 → 6. 参照ツールの存在と記述子の整合
+//  7. artifacts セレクターがツールの出力で生成可能か → 8. 固定 arguments のスキーマ検証
 function normalizePolicy(
   id: string,
   entry: Record<string, unknown>,
@@ -238,6 +306,8 @@ function normalizePolicy(
 ): NormalizedFixedPolicy {
   // §13 #2: unique ids come free with the map shape; the charset check
   // keeps ids safe for run records and log lines.
+  // 日本語: §13 #2: id の一意性はマップの形で自動的に保証される。文字集合チェックは
+  // id を実行記録やログ行で安全に扱えるようにするため。
   if (!POLICY_ID_PATTERN.test(id)) {
     fail(
       `${where}.${id}: policy id must match ${POLICY_ID_PATTERN} ` +
@@ -245,6 +315,7 @@ function normalizePolicy(
     );
   }
   // §13 #1: strict structure — unknown keys are errors, not warnings.
+  // 日本語: §13 #1: 厳格な構造 — 未知のキーは警告ではなくエラー。
   for (const key of Object.keys(entry)) {
     if (!POLICY_ENTRY_KEYS.has(key)) {
       fail(`${where}.${id}: unknown key "${key}"`);
@@ -255,6 +326,9 @@ function normalizePolicy(
   // explaining what this policy does / when it triggers. Collected into the
   // media-guidance system-prompt section so the model learns the active
   // preprocessing contract straight from configuration.
+  // 日本語: 任意のモデル向け説明（ツールの description と同様）: このポリシーが何をするか /
+  // いつ発火するかを説明する自由記述。メディアガイダンスのシステムプロンプト節に集められ、
+  // モデルは有効な前処理の約束事を設定から直接学ぶ。
   let description: string | undefined;
   if (entry['description'] !== undefined) {
     if (typeof entry['description'] !== 'string') {
@@ -271,6 +345,8 @@ function normalizePolicy(
   }
 
   // §13 #3/#4: legal values and enums.
+  // 日本語: §13 #3/#4: 正当な値と列挙値の検証。
+  // 【補足】三項演算子の分岐内で fail()（never 型）を呼ぶことで、priority の型は number に絞られる。
   const priority =
     entry['priority'] === undefined
       ? 0
@@ -293,6 +369,8 @@ function normalizePolicy(
   }
   const mediaTypes = [...new Set(rawMediaTypes as OmniModality[])];
 
+  // 【補足】origins（どこから来たメディアに適用するか）の既定はユーザー入力とツール出力。
+  // 'policy'（ポリシーが生成した派生物）は明示指定したときだけ対象になる。
   const rawOrigins = entry['origins'] ?? ['user', 'tool'];
   if (!Array.isArray(rawOrigins) || rawOrigins.length === 0) {
     fail(`${where}.${id}.origins: must be a non-empty array`);
@@ -342,6 +420,7 @@ function normalizePolicy(
     fail(`${where}.${id}.output: must be an object`);
   }
   // §13 #23: output fields are a closed set with concrete defaults.
+  // 日本語: §13 #23: output フィールドは閉じた集合で、具体的な既定値を持つ。
   for (const key of Object.keys(rawOutput)) {
     if (!OUTPUT_KEYS.has(key)) {
       fail(`${where}.${id}.output: unknown key "${key}"`);
@@ -360,6 +439,8 @@ function normalizePolicy(
   }
   // §13 #17: transport-guard outputs must replace the offending source —
   // keeping it would re-deliver the very media the guard rejected.
+  // 日本語: §13 #17: 転送ガードの出力は問題のある元メディアを置き換えなければならない —
+  // 元を残すと、ガードが拒否したまさにそのメディアを再送してしまう。
   if (stage === 'transport_guard' && source !== 'omit') {
     fail(
       `${where}.${id}.output.source: transport guard policies must use ` +
@@ -370,6 +451,10 @@ function normalizePolicy(
   // Unconfigured defaults to include-all — the historical "every
   // derivative delivers" behavior of this stage. Selector producibility
   // (§13 #22/#24) is checked below, once the descriptor is known.
+  // 日本語: `output.artifacts` のセレクターマップ（上流 P）: セレクター → アクション。
+  // 未設定なら全件 include が既定 — この段階の従来からの「派生物はすべて送る」振る舞い。
+  // セレクターが実際に生成可能か（§13 #22/#24）は、下で記述子が分かってから検査する。
+  // 【補足】include = モデルへ送る、retain = 保存するが送らない。
   const rawArtifacts = rawOutput['artifacts'];
   let artifacts: Record<string, 'include' | 'retain'>;
   if (rawArtifacts === undefined) {
@@ -387,7 +472,7 @@ function normalizePolicy(
         );
       }
       if (selector === '*') {
-        // Default action for artifacts no other selector matches.
+        // Default action for artifacts no other selector matches. （日本語: 他のどのセレクターにも一致しない成果物に対する既定アクション。）
       } else if (selector.startsWith('kind:')) {
         const kind = selector.slice('kind:'.length);
         if (!ARTIFACT_SELECTOR_KINDS.has(kind)) {
@@ -411,11 +496,14 @@ function normalizePolicy(
   }
 
   // §13 #5: when-condition structure and field names.
+  // 日本語: §13 #5: when 条件の構造とフィールド名の検証（./conditions.ts）。
   let when: FixedPolicyCondition | undefined;
   if (entry['when'] !== undefined) {
     if (stage === 'transport_guard') {
       // Guard policies are triggered by the limit breach itself, never by
       // conditions; a `when` here would silently punch a hole in coverage.
+      // 日本語: ガードポリシーは上限超過そのものによって発火し、条件では発火しない。
+      // ここで `when` があると、網羅性に気付かれない穴が開いてしまう。
       fail(
         `${where}.${id}.when: transport guard policies must not declare ` +
           `"when" (they run exactly when transport limits are exceeded)`,
@@ -434,6 +522,8 @@ function normalizePolicy(
   // §13 #6 (+#14): the referenced tool must be registered — an excluded
   // (tools.disabled) tool is absent from the registry — and be a
   // media-policy tool.
+  // 日本語: §13 #6（+#14）: 参照されたツールは登録済みでなければならない — 除外された
+  // （tools.disabled の）ツールはレジストリに存在しない — かつメディアポリシーツールであること。
   const toolName = entry['toolName'];
   if (typeof toolName !== 'string' || toolName.length === 0) {
     fail(`${where}.${id}.toolName: must be a non-empty string`);
@@ -455,6 +545,9 @@ function normalizePolicy(
   // §13 #8: the descriptor must declare a deliverable output at all, and
   // a lossy media output obligates a disclosure text output — otherwise
   // the pipeline could degrade media with no user-visible disclosure.
+  // 日本語: §13 #8: 記述子はそもそも送信可能な出力を宣言していなければならず、非可逆（lossy）な
+  // メディア出力があるなら開示（disclosure）テキスト出力が必須 — さもないと、パイプラインが
+  // ユーザーに見える開示なしにメディアを劣化させうる。
   if (!descriptor.outputs.some((o) => o.required)) {
     fail(
       `${where}.${id}.toolName: tool "${toolName}" declares no required ` +
@@ -474,6 +567,7 @@ function normalizePolicy(
     );
   }
   // The policy's modalities must be servable by the tool.
+  // 日本語: ポリシーのモダリティはツールが扱えるものでなければならない。
   for (const m of mediaTypes) {
     if (!descriptor.inputMediaTypes.includes(m)) {
       fail(
@@ -488,11 +582,18 @@ function normalizePolicy(
   // can never match is a configuration error, not a silent no-op. #24 in
   // full: a `role:transcript` selector must point at a bounded, managed
   // UTF-8 text/plain file output.
+  // 日本語: §13 #22/#24: 設定されたすべての成果物セレクターは、ツールの記述子が実際に生成できる
+  // 出力に対応していなければならない — 決して一致しないセレクターは、黙った no-op ではなく設定エラー。
+  // #24 の全文: `role:transcript` セレクターは、上限付き・管理下の UTF-8 text/plain ファイル出力を
+  // 指していなければならない。
+  // 【補足】直後の `{ ... }` は単なるブロック文で、中の const のスコープを閉じ込めるためのもの。
   {
     const producibleKinds = new Set<string>();
     // role → declaring output spec (first declaration wins, matching the
     // outputs-order semantics of a find): one structure serves BOTH the
     // role-selector existence check and the transcript shape check below.
+    // 日本語: role → それを宣言した出力仕様（find の outputs 順の意味に合わせて最初の宣言が優先）:
+    // 1 つの構造で、下の role セレクターの存在チェックと文字起こしの形チェックの「両方」を賄う。
     const producibleRoleSpecs = new Map<
       string,
       (typeof descriptor.outputs)[number]
@@ -549,6 +650,8 @@ function normalizePolicy(
 
   // §13 #11: fixed arguments validate against the tool's io-stripped
   // tunable schema; the harness-injected io keys are reserved.
+  // 日本語: §13 #11: 固定の引数は、ツールの io を除いた調整可能スキーマで検証する。
+  // ハーネスが注入する io キーは予約済み。
   const args = entry['arguments'] ?? {};
   if (!isPlainRecord(args)) {
     fail(`${where}.${id}.arguments: must be an object`);
@@ -588,6 +691,8 @@ function normalizePolicy(
   };
 }
 
+// 【補足】limits を既定値に上書きマージする。未知のキーはエラー、値は正の整数のみ
+// （reservedOutputTokens だけは 0 可）。
 function normalizeLimits(raw: unknown): NormalizedOmniProcessingLimits {
   if (raw === undefined) {
     return { ...DEFAULT_OMNI_PROCESSING_LIMITS };
@@ -603,6 +708,7 @@ function normalizeLimits(raw: unknown): NormalizedOmniProcessingLimits {
     limits[key as keyof NormalizedOmniProcessingLimits] =
       requirePositiveInteger(value, `omni.processing.limits.${key}`, {
         // Reserving zero output tokens is odd but not incoherent.
+        // 日本語: 出力トークンをゼロ予約するのは奇妙だが、矛盾はしていない。
         allowZero: key === 'reservedOutputTokens',
       });
   }
@@ -610,6 +716,7 @@ function normalizeLimits(raw: unknown): NormalizedOmniProcessingLimits {
 }
 
 /** A numeric bound with its exclusivity, for the §11.2 range checks. */
+/** 日本語: §11.2 の範囲チェック用の、排他性（exclusive かどうか）付きの数値境界。 */
 interface NumericBound {
   value: number;
   exclusive: boolean;
@@ -618,6 +725,8 @@ interface NumericBound {
 /** Effective lower bound of a property schema: the tighter of `minimum`
  * and (numeric draft-2020) `exclusiveMinimum` — higher value wins, an
  * exclusive bound beats an inclusive one at the same value. */
+/** 日本語: プロパティスキーマの実効的な下限: `minimum` と（数値型の draft-2020）`exclusiveMinimum`
+ * のうち厳しい方 — 値が大きい方が勝ち、同じ値なら排他的な境界が包含的な境界に勝つ。 */
 function lowerBoundOf(s: Record<string, unknown>): NumericBound | undefined {
   let bound: NumericBound | undefined;
   if (typeof s['minimum'] === 'number') {
@@ -632,6 +741,8 @@ function lowerBoundOf(s: Record<string, unknown>): NumericBound | undefined {
 
 /** Effective upper bound: the tighter of `maximum` and
  * `exclusiveMaximum` — lower value wins, exclusive beats inclusive. */
+/** 日本語: 実効的な上限: `maximum` と `exclusiveMaximum` のうち厳しい方 — 値が小さい方が勝ち、
+ * 排他的が包含的に勝つ。 */
 function upperBoundOf(s: Record<string, unknown>): NumericBound | undefined {
   let bound: NumericBound | undefined;
   if (typeof s['maximum'] === 'number') {
@@ -654,6 +765,16 @@ function upperBoundOf(s: Record<string, unknown>): NumericBound | undefined {
  * `enum` subsets, numeric ranges (minimum/maximum and their exclusive
  * forms considered together), and the minLength/maxLength/
  * minItems/maxItems scalar families.
+ *
+ * 日本語
+ * §11.2 の制約「値」の狭め（narrowing）チェック: ネイティブのプロパティスキーマ 1 つと、
+ * その上にマージされる射影の上書き（model-access.ts での `{...native, ...override}`）を受け取り、
+ * マージによって「緩む」最初の制約の説明を返す。マージ後のスキーマが少なくともネイティブと同程度に
+ * 厳しければ undefined を返す。プロパティ集合のチェックを超えて、設計の「型、列挙、範囲」を
+ * カバーする: `type`、`enum` の部分集合、数値範囲（minimum/maximum とその排他形を合わせて考慮）、
+ * そして minLength/maxLength/minItems/maxItems のスカラー系。
+ * 【補足】モデルに見せるスキーマ（射影）がネイティブより緩いと、モデルが「許される」と思った値で
+ * 呼び出し、実行時の検証で毎回失敗する。それを起動時に防ぐのが目的。
  */
 function findProjectionLoosening(
   native: Record<string, unknown>,
@@ -663,6 +784,8 @@ function findProjectionLoosening(
 
   // Type may not change — a different type is a different surface, not a
   // narrowing. The one true narrowing is integer over number.
+  // 日本語: 型は変えてはならない — 違う型は狭めではなく別の面になる。唯一の真の狭めは
+  // number を integer にすること。
   if (typeof native['type'] === 'string' && merged['type'] !== native['type']) {
     if (!(native['type'] === 'number' && merged['type'] === 'integer')) {
       return (
@@ -673,6 +796,8 @@ function findProjectionLoosening(
   }
 
   // enum: the projected value set must be a subset of the native one.
+  // 日本語: enum: 射影後の値の集合はネイティブの部分集合でなければならない。
+  // 【補足】JSON.stringify で正規化して比較している（オブジェクト値も比較できるように）。
   if (Array.isArray(native['enum'])) {
     if (!Array.isArray(merged['enum'])) {
       return '"enum" replaces the native enum with a non-array';
@@ -689,6 +814,7 @@ function findProjectionLoosening(
 
   // Numeric range: the merged effective bounds may not extend past the
   // native effective bounds.
+  // 日本語: 数値範囲: マージ後の実効境界はネイティブの実効境界を越えて広がってはならない。
   const nativeLower = lowerBoundOf(native);
   if (nativeLower) {
     const mergedLower = lowerBoundOf(merged);
@@ -723,6 +849,7 @@ function findProjectionLoosening(
   }
 
   // Scalar tightness families: min* may not shrink, max* may not grow.
+  // 日本語: スカラーの厳しさ系: min* は小さくしてはならず、max* は大きくしてはならない。
   for (const key of ['minLength', 'minItems'] as const) {
     const n = native[key];
     if (typeof n !== 'number') continue;
@@ -742,6 +869,8 @@ function findProjectionLoosening(
   return undefined;
 }
 
+// 【補足】`omni.processing.policyTools`（ツールごとの settings / runtime / modelAccess）を検証する。
+// modelAccess はメディアポリシーツールをモデルから直接呼べるようにする設定で、詳細は ./model-access.ts。
 function validatePolicyTools(
   policyTools: OmniPolicyToolsSettings | undefined,
   tools: OmniPolicyToolLookup,
@@ -752,7 +881,7 @@ function validatePolicyTools(
   }
   for (const [toolName, entry] of Object.entries(policyTools)) {
     const where = `omni.processing.policyTools.${toolName}`;
-    if (entry === null) continue; // scope-merge tombstone
+    if (entry === null) continue; // scope-merge tombstone （日本語: スコープ統合時の削除マーカー（tombstone））
     if (!isPlainRecord(entry)) {
       fail(`${where}: must be an object`);
     }
@@ -765,9 +894,12 @@ function validatePolicyTools(
     // §13 #1: unknown keys are errors — a typo like "settigns" or
     // "modelaccess" would otherwise read as absent downstream and the
     // intended configuration would silently never take effect.
+    // 日本語: §13 #1: 未知のキーはエラー — "settigns" や "modelaccess" のようなタイプミスは、
+    // 下流では存在しないものとして読まれ、意図した設定が黙って効かなくなってしまう。
     rejectUnknownKeys(entry, where, ['settings', 'runtime', 'modelAccess']);
 
     // §13 #7: tool-level settings validate against the settingsSchema.
+    // 日本語: §13 #7: ツールレベルの settings は settingsSchema で検証する。
     if (entry['settings'] !== undefined) {
       if (!isPlainRecord(entry['settings'])) {
         fail(`${where}.settings: must be an object`);
@@ -795,6 +927,9 @@ function validatePolicyTools(
         // older than STAGING_GRACE_MS as crash leftovers. A tool allowed
         // to run longer than the grace window could have its live staging
         // directory deleted out from under it by another process.
+        // 日本語: §5 のステージングのライフサイクル: 起動時のスイープは STAGING_GRACE_MS より古い
+        // ステージングエントリをクラッシュの残骸として扱う。猶予期間より長く実行できるツールは、
+        // 別のプロセスによって実行中のステージングディレクトリを削除されてしまう可能性がある。
         if ((timeoutMs as number) >= STAGING_GRACE_MS) {
           fail(
             `${where}.runtime.timeoutMs: must be below the staging sweep ` +
@@ -828,6 +963,8 @@ function validatePolicyTools(
     }
     // §13 #21: a key cannot be both defaulted (model may override) and
     // locked (model must not name it) — the combination is contradictory.
+    // 日本語: §13 #21: あるキーを既定値あり（モデルが上書き可能）かつロック（モデルが指定してはならない）
+    // の両方にはできない — その組み合わせは矛盾している。
     if (isPlainRecord(defaults) && isPlainRecord(locked)) {
       const conflicts = Object.keys(defaults).filter((k) =>
         Object.prototype.hasOwnProperty.call(locked, k),
@@ -852,6 +989,11 @@ function validatePolicyTools(
     // fail EVERY invocation at build time. Catch the misconfiguration at
     // startup instead of per-call. `required` is intentionally dropped:
     // these records are partial arg sets, the io params arrive per-run.
+    // 日本語: defaultArguments/lockedArguments はすべての呼び出しの引数にマージされる
+    // （既定値 + 呼び出し元の引数 + ロック値）。そのため、ツールのネイティブスキーマが宣言していないキーや、
+    // サブスキーマが拒否する値があると、構築時に「毎回」呼び出しが失敗する。この設定ミスを呼び出しごと
+    // ではなく起動時に捕捉する。`required` は意図的に外す: これらは部分的な引数集合であり、
+    // io パラメーターは実行ごとに届くため。
     if (nativeProperties !== undefined) {
       for (const [label, record] of [
         ['defaultArguments', defaults],
@@ -874,6 +1016,8 @@ function validatePolicyTools(
     // §13 #20: the model-visible projection may only narrow the native
     // schema — a property the native schema does not declare cannot be
     // introduced by projection.
+    // 日本語: §13 #20: モデル向けの射影はネイティブスキーマを狭めることしかできない —
+    // ネイティブスキーマが宣言していないプロパティを射影で追加することはできない。
     const projection = modelAccess['parameterSchema'];
     if (projection !== undefined) {
       if (!isPlainRecord(projection)) {
@@ -901,6 +1045,10 @@ function validatePolicyTools(
       // carrying a looser bound would promise the model a range the
       // native per-call validation then rejects — the exact per-call
       // misconfiguration this startup check exists to prevent.
+      // 日本語: §11.2 の全文: 狭めはプロパティ集合だけでなく制約の「値」にも及ぶ。宣言処理は
+      // 射影された各プロパティのキーをネイティブのキーの上にマージする（model-access.ts）ので、
+      // より緩い境界を持つ上書きは、ネイティブの呼び出しごとの検証が後で拒否する範囲をモデルに
+      // 約束してしまう — まさにこの起動時チェックが防ぐための、呼び出しごとの設定ミスである。
       if (
         isPlainRecord(projection['properties']) &&
         nativeProperties !== undefined
@@ -927,12 +1075,20 @@ function validatePolicyTools(
  * Normalize and validate the full `omni.processing` configuration.
  * Called once at startup (after the tool registry exists); throws
  * {@link OmniPolicyConfigError} on any violation.
+ *
+ * 日本語
+ * `omni.processing` 設定全体を正規化・検証する。起動時に 1 回呼ばれ（ツールレジストリ生成後）、
+ * 違反があれば {@link OmniPolicyConfigError} を投げる。
+ * 【補足】呼び出し元: packages/core/src/config/config.ts。処理順: 転送ガードの数値上限 →
+ * limits → policyTools → ポリシーマップの統合（fixed は既定なし、guard はシステム既定 +
+ * ユーザー上書き）→ 各ポリシーの正規化 → ガードのモダリティ網羅性 → reprocessMedia の整合性。
  */
 export function normalizeOmniProcessingConfig(
   raw: RawOmniProcessingSettings,
   tools: OmniPolicyToolLookup,
 ): NormalizedOmniProcessingConfig {
   // §13 #18: the upload byte ceiling cannot exceed the channel's own cap.
+  // 日本語: §13 #18: アップロードのバイト上限はチャネル自身の上限を超えてはならない。
   if (raw.maxUploadFileBytes !== undefined) {
     const bytes = requirePositiveInteger(
       raw.maxUploadFileBytes,
@@ -949,6 +1105,9 @@ export function normalizeOmniProcessingConfig(
   // and guard.ts compares with `<=`/`>` — a string here would make both
   // comparisons false and silently disable the guard (fail-open). Reject
   // anything but a finite number ≥ 0 (0/unset = guard disabled).
+  // 日本語: トークンガードのしきい値: 設定の読み込みは実行時の型チェックを行わず、guard.ts は
+  // `<=`/`>` で比較する — ここが文字列だと両方の比較が false になり、ガードが黙って無効化される
+  // （fail-open）。有限の 0 以上の数値以外はすべて拒否する（0/未設定 = ガード無効）。
   if (raw.maxEstimatedTokens !== undefined) {
     const tokens = raw.maxEstimatedTokens;
     if (typeof tokens !== 'number' || !Number.isFinite(tokens) || tokens < 0) {
@@ -960,6 +1119,7 @@ export function normalizeOmniProcessingConfig(
     }
   }
   // §13 #19: cached URLs must not outlive the channel's 48h validity.
+  // 日本語: §13 #19: キャッシュした URL がチャネルの 48 時間の有効期限より長生きしてはならない。
   if (raw.urlTtlHours !== undefined) {
     const ttl = raw.urlTtlHours;
     if (
@@ -980,6 +1140,8 @@ export function normalizeOmniProcessingConfig(
 
   // No system defaults on the fixedPolicies side (D7 revised): with no
   // configuration, preprocessing has zero policies and never runs.
+  // 日本語: fixedPolicies 側にはシステム既定が無い（D7 改訂版）: 設定が無ければ、
+  // 前処理のポリシーはゼロで、決して実行されない。
   const fixedMap = mergePolicyMaps(
     {},
     raw.fixedPolicies,
@@ -1015,6 +1177,9 @@ export function normalizeOmniProcessingConfig(
   // §13 #15/#16: the merged guard set must exist and must cover every
   // modality the pipeline can deliver — a modality without a guard policy
   // would fail closed with no degradation path.
+  // 日本語: §13 #15/#16: 統合後のガードセットは存在し、パイプラインが送りうるすべての
+  // モダリティを網羅していなければならない — ガードポリシーの無いモダリティは、
+  // 縮退経路なしで fail closed（送信拒否）になってしまう。
   if (transportGuardPolicies.length === 0) {
     fail(
       'omni.processing.transportGuard.policies: must not be empty ' +
@@ -1038,6 +1203,10 @@ export function normalizeOmniProcessingConfig(
   // flag can never take effect — a silent misconfiguration, so it fails
   // like every other contradictory setting. Each stage runs with its own
   // policy set, so the check is per set.
+  // 日本語: `output.reprocessMedia` は派生物を origin 'policy' として照合に再投入する。
+  // その origin を受け付けるポリシーが 1 つも無いセットでは、このフラグは決して効果を持たない —
+  // 気付かれない設定ミスなので、他の矛盾した設定と同様にエラーにする。各段階はそれぞれの
+  // ポリシーセットで実行されるので、チェックはセットごとに行う。
   for (const [where, set] of [
     ['omni.processing.fixedPolicies', fixedPolicies],
     ['omni.processing.transportGuard.policies', transportGuardPolicies],
